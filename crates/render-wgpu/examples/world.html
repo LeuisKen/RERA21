@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>rera21 · 中继站视角验证</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#101b24;color:#f3f8f9;font:16px/1.5 system-ui,sans-serif}
+main{width:min(1280px,94%);margin:0 auto;padding:3vh 0}
+header,footer{display:flex;align-items:baseline;justify-content:space-between;gap:.5rem 1rem;flex-wrap:wrap}
+h1{font-size:clamp(1.25rem,3vw,1.9rem);margin:0 0 .85rem;font-weight:600}
+small{color:#9ec7ce;font:500 .85rem ui-monospace,monospace;letter-spacing:.04em}
+input{position:absolute;opacity:0}
+label{cursor:pointer;display:inline-block;padding:.54rem 1.1rem;margin-right:.35rem;background:#223441;border-radius:6px}
+input:checked+label{background:#ffc75e;color:#15222b;font-weight:600}
+input:focus-visible+label{outline:3px solid white;outline-offset:3px}
+figure{margin:1.1rem 0 .7rem}
+img{width:100%;display:block;border-radius:8px}
+#rts:checked~figure .eye,#eye:checked~figure .rts{display:none}
+footer{color:#bfd4db;font-size:.9rem}
+</style>
+<main>
+<header><h1>中继站 · 同一场景的两种视角</h1><small>rera21 / relay.glb / tick 41</small></header>
+<input id="rts" type="radio" name="view" checked><label for="rts">RTS 正交</label>
+<input id="eye" type="radio" name="view"><label for="eye">第一人称观察</label>
+<figure>
+<img class="rts" width="1280" src="rts.png" alt="俯视河道、桥梁、塔楼与机库">
+<img class="eye" width="1280" src="observer.png" alt="从桥头看向同一座机库">
+</figure>
+<footer><span>切换查看两张离屏渲染结果。场景静止，观察者没有操控权。</span><small>wgpu / 1280 × 800</small></footer>
+</main>
+</html>

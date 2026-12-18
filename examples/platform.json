@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "mode": "probe",
+  "gameId": "demo-001",
+  "timestamp": 1700000000000,
+  "hostMode": true,
+  "playerName": "Player-1",
+  "gservUrl": "wss://example.invalid/gserv",
+  "gameOpts": {
+    "mapId": "synthetic",
+    "seed": 42
+  }
+}

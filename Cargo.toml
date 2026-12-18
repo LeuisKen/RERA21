@@ -1,0 +1,24 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/sim", "crates/trace", "crates/probe", "crates/match", "crates/profiles",
+    "crates/assets", "crates/render-api", "crates/client", "crates/render-wgpu",
+]
+
+[workspace.dependencies]
+glam = "0.29.3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"

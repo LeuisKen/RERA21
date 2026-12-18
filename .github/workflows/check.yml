@@ -1,0 +1,33 @@
+name: Repository checks
+on: [push, pull_request]
+permissions:
+  contents: read
+concurrency:
+  group: repository-checks-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: cargo fetch --locked
+      - name: Check Rust and native/Wasm output
+        run: ./tools/check.sh
+      - name: Compile the optional GPU preview without a display
+        run: cargo clippy --locked --offline -p rera21-render-wgpu --features preview --all-targets -- -D warnings
+
+  windows-match:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - run: cargo test --locked --release -p rera21-match
+      - run: cargo build --locked --release -p rera21-match --bin rera21-match
+      - run: ./target/release/rera21-match.exe --launch examples/platform.json
