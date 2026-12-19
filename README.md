@@ -1,8 +1,10 @@
-# rera21 · Open-source Rust RTS engine
+# RERA21 · Open-source Rust RTS engine
+
+<img width="1616" height="988" alt="image" src="https://github.com/user-attachments/assets/79ef66d8-eb75-4ce5-89d3-2e3c9a94a477" />
 
 **English** · [简体中文](README.zh-CN.md) · [MIT license](LICENSE) · [Open an issue](https://github.com/ra2web/rera21/issues/new) · [Submit a pull request](https://github.com/ra2web/rera21/compare)
 
-**rera21 is an MIT-licensed real-time strategy (RTS) game engine that RA2WEB is building in Rust for native platforms and the web.** Our benchmarks are *Command & Conquer: Red Alert 2* (RA2) and *Red Alert 2: Yuri’s Revenge* (YR). We want orders to feel responsive, large battles to run smoothly, and every player to see the same outcome.
+**RERA21 is an MIT-licensed real-time strategy (RTS) game engine that RA2WEB is building in Rust for native platforms and the web.** Our benchmarks are *Command & Conquer: Red Alert 2* (RA2) and *Red Alert 2: Yuri’s Revenge* (YR). We want orders to feel responsive, large battles to run smoothly, and every player to see the same outcome.
 
 [中文简介](README.zh-CN.md) · rera21 是 RA2WEB 用 Rust 开发的开源即时战略游戏引擎，采用 MIT 许可证，以《红警2》和《红警2：尤里的复仇》为体验标杆。
 
