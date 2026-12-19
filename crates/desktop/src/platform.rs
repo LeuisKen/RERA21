@@ -56,6 +56,7 @@ pub fn run(cfg: Config) -> Result<(), String> {
         frame_ms,
         sim_ms: Vec::new(),
         draw_ms: Vec::new(),
+        move_submit_ms: Vec::new(),
         last_frame: Instant::now(),
         started: Instant::now(),
         focused: true,
@@ -96,6 +97,7 @@ struct App {
     frame_ms: Vec<f64>,
     sim_ms: Vec<f64>,
     draw_ms: Vec<f64>,
+    move_submit_ms: Vec<f64>,
     last_frame: Instant,
     started: Instant,
     focused: bool,
@@ -148,6 +150,15 @@ impl App {
             if let Err(err) = write_png(&path, &self.canvas) {
                 self.fatal = Some(err);
             }
+        }
+        if !self.move_submit_ms.is_empty() {
+            println!(
+                "move_submit samples={} p50_ms={:.3} p95_ms={:.3} p99_ms={:.3}",
+                self.move_submit_ms.len(),
+                percentile_ms(&self.move_submit_ms, 0.5),
+                percentile_ms(&self.move_submit_ms, 0.95),
+                percentile_ms(&self.move_submit_ms, 0.99),
+            );
         }
         let tail = self.frame_ms.len() * 3 / 4;
         println!(
@@ -292,7 +303,7 @@ impl App {
             held("ArrowDown") - held("ArrowUp"),
         ));
         let input_done = self.measuring().then(Instant::now);
-        self.game.frame(dt_ms, &mut self.canvas);
+        let after_submit = self.game.frame(dt_ms, &mut self.canvas);
         let pos = if self.live_input() {
             self.cursor_physical.filter(|_|self.focused).and_then(|(x,y)|logical(self.surface_w,self.surface_h,x,y))
         } else { self.pointer_logical };
@@ -308,12 +319,36 @@ impl App {
             return;
         }
 
-        // Record outliers before optional PNG encoding. These are CPU times
-        // through presentation submission, not physical display timestamps.
-        if let (Some(input_done), Some(submit)) = (input_done, submit) {
-            let end = Instant::now();
+        let submitted = submit.map(|_| Instant::now());
+        // Optional mid-run PNG: same canvas as this present, never the final path.
+        if let Err(err) = self.write_capture_if_needed() {
+            self.fail(event_loop, err);
+            return;
+        }
+
+        // Capture and present refer to the same world state. Finish this
+        // frame's ticks before handling the next input, even under rapid fire.
+        let mut post_ms = 0.0;
+        if let Some(frame) = after_submit {
+            if frame.new_move {
+                if let Some(end) = submitted {
+                    // From scripted input to submission, excluding display scanout.
+                    self.move_submit_ms.push(end.duration_since(now).as_secs_f64() * 1000.0);
+                }
+            }
+            let start = submitted.map(|_| Instant::now());
+            self.game.finish_battle_frame(frame);
+            if let Some(start) = start {
+                post_ms = start.elapsed().as_secs_f64() * 1000.0;
+                self.game.timing_ms.0 = post_ms;
+            }
+        }
+
+        // Include all simulation work in the CPU budget, excluding PNG
+        // encoding. Submission time alone measures the response to input.
+        if let (Some(input_done), Some(submit), Some(end)) = (input_done, submit, submitted) {
             let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
-            let total_ms = ms(end.duration_since(now));
+            let total_ms = ms(end.duration_since(now)) + post_ms;
             if total_ms >= 50.0 {
                 println!(
                     "slow_frame={} tick={} total_ms={total_ms:.3} input_ms={:.3} sim_ms={:.3} draw_ms={:.3} present_ms={:.3}",
@@ -321,12 +356,6 @@ impl App {
                     self.game.timing_ms.0, self.game.timing_ms.1, ms(end.duration_since(submit))
                 );
             }
-        }
-
-        // Optional mid-run PNG: same canvas as this present, never the final path.
-        if let Err(err) = self.write_capture_if_needed() {
-            self.fail(event_loop, err);
-            return;
         }
 
         // Bound samples to `--frames` only; normal play never accumulates.

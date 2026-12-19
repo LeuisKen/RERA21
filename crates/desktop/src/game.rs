@@ -118,6 +118,12 @@ pub struct Game {
     lobby_seed: Option<Option<u32>>,
 }
 
+/// The pending simulation interval belongs to exactly one presented frame.
+pub(crate) struct BattleFrame {
+    pub(crate) dt_ms: f64,
+    pub(crate) new_move: bool,
+}
+
 impl Game {
     /// Open assets; `--direct` starts a battle immediately or fails clearly.
     pub fn new(cfg: Config) -> Result<Self, String> {
@@ -323,8 +329,10 @@ impl Game {
         }
     }
 
-    /// Advance the clock, step the sim in batches of ≤8, then draw.
-    pub fn frame(&mut self, dt_ms: f64, c: &mut Canvas) {
+    /// Render current orders before advancing the battle. Use the same phase
+    /// every frame so a command cannot repeat one pose and skip the next.
+    #[must_use]
+    pub(crate) fn frame(&mut self, dt_ms: f64, c: &mut Canvas) -> Option<BattleFrame> {
         self.timing_ms = (0.0, 0.0);
         let dt_ms = if self.skip_frame_dt {
             self.skip_frame_dt = false;
@@ -335,7 +343,7 @@ impl Game {
 
         if self.is_loading() {
             self.frame_loading(c);
-            return;
+            return None;
         }
 
         if self.in_shell() {
@@ -353,12 +361,12 @@ impl Game {
             if load_ready {
                 self.queue_menu_load();
                 self.frame_loading(c);
-                return;
+                return None;
             }
             if let Some(msg) = self.message.as_deref() {
                 c.text(msg, 24, 920, 14, [255, 180, 120, 255]);
             }
-            return;
+            return None;
         }
 
         let cam_dt = if dt_ms.is_finite() && dt_ms > 0.0 {
@@ -371,22 +379,25 @@ impl Game {
             self.apply_edge_scroll(cam_dt);
         }
 
-        let running = !self.hud.paused && !self.hud.menu;
-        let start = self.cfg.frames.map(|_| std::time::Instant::now());
-        let steps = self.clock.advance(dt_ms, running, false);
-        if steps > 0 {
-            self.run_steps(steps);
-        }
-
         // Mission camera cues: wall-clock only; never advances BattleClock.
         if !self.hud.menu {
             self.apply_script_camera(cam_dt);
         }
 
-        let draw_start = start.map(|_| std::time::Instant::now());
+        let draw_start = self.cfg.frames.map(|_| std::time::Instant::now());
+        let new_move = self.target_lines.awaiting_move_frame();
         self.draw_battle(c);
-        if let (Some(t0), Some(t1)) = (start, draw_start) {
-            self.timing_ms = ((t1 - t0).as_secs_f64() * 1000.0, t1.elapsed().as_secs_f64() * 1000.0);
+        if let Some(start) = draw_start {
+            self.timing_ms.1 = start.elapsed().as_secs_f64() * 1000.0;
+        }
+        Some(BattleFrame { dt_ms, new_move })
+    }
+
+    pub(crate) fn finish_battle_frame(&mut self, frame: BattleFrame) {
+        let running = !self.hud.paused && !self.hud.menu;
+        let steps = self.clock.advance(frame.dt_ms, running, false);
+        if steps > 0 {
+            self.run_steps(steps);
         }
     }
 
@@ -1051,6 +1062,7 @@ impl Game {
             };
             if self.cfg.frames.is_some() {
                 let kind = match &intent {
+                    Some(Request::Place {..}) => "place",
                     Some(Request::Move {..}) => "move",
                     Some(Request::Attack {..}) => "attack",
                     Some(Request::Board {..}) => "board",
@@ -1061,7 +1073,11 @@ impl Game {
                     Some(_) => "other",
                     None => "no-order",
                 };
-                self.last_field_action = Some((self.tick(),kind,cell));
+                let target = match &intent {
+                    Some(Request::Place { x, y, .. }) => Some((*x, *y)),
+                    _ => cell,
+                };
+                self.last_field_action = Some((self.tick(),kind,target));
             }
             intent
         };

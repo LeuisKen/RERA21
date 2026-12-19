@@ -91,8 +91,15 @@ impl FieldPress {
     }
 
     fn quick_click(&self, x: i32, y: i32) -> bool {
+        // A projected cell is twice as wide as it is tall. Measure drift
+        // along each axis in cell units, without relaxing vertical drags.
+        let dx = x - self.origin.0;
+        let dy = y - self.origin.1;
         self.peak_sq <= HALF_W * HALF_W
-            && self.distance_sq(x, y) <= HALF_H * HALF_H
+            && dx.abs() <= HALF_W
+            && dy.abs() <= HALF_H
+            && dx * dx * HALF_H * HALF_H + dy * dy * HALF_W * HALF_W
+                <= HALF_W * HALF_W * HALF_H * HALF_H
             && self.started.elapsed() <= QUICK_PRESS
     }
 }
@@ -323,12 +330,12 @@ impl Input {
         // Mode targeting consumes the click (no select / move).
         match &self.mode {
             Mode::Place(type_id) => {
-                let tid = type_id.clone();
-                if let Some((cx, cy)) = cell {
+                if let Some(pointer) = cell {
+                    let (x, y) = crate::placement::place_spec(state, type_id).origin(pointer);
                     return Some(Request::Place {
-                        x: cx,
-                        y: cy,
-                        type_id: Some(tid),
+                        x,
+                        y,
+                        type_id: Some(type_id.clone()),
                     });
                 }
                 return None;
@@ -1445,7 +1452,7 @@ mod tests {
             unit(2, SIDE_PLAYER, KIND_INFANTRY, 1, 0),
         ]);
         let poses = [pose(1, 100, 100), pose(2, 200, 100)];
-        for (peak, end) in [(6, 6), (10, 10), (20, 0), (12, 4)] {
+        for (peak, end) in [(6, 6), (10, 10), (20, 0), (12, 4), (16, 16), (29, 29)] {
             input.down(40, 40);
             input.motion(40 + peak, 42);
             input.motion(40 + end, 40);
@@ -1462,6 +1469,12 @@ mod tests {
             }
             input.motion(40 + peak, 42);
             assert!(input.up(40 + end, 40, false, false, &st, &poses, Some((5, 6))).is_none());
+            assert_eq!(input.selected, [1]);
+        }
+        for (x, y) in [(40, 56), (71, 40), (65, 50)] {
+            input.down(40, 40);
+            input.motion(x, y);
+            assert!(input.up(x, y, false, false, &st, &poses, Some((5, 6))).is_none());
             assert_eq!(input.selected, [1]);
         }
         input.down(194, 86);
@@ -1815,6 +1828,21 @@ mod tests {
             Some(Request::Scatter { ids }) if ids == vec![1, 2]
         ));
 
+        // The card is no longer in the catalog. A ready footprint still
+        // supplies the size to both the pointer preview and place request.
+        let mut st = st;
+        if let BattleResponse::State { current, .. } = &mut st {
+            *current = Some(Box::new(rera21_match::battle::Current {
+                type_id: "GAPILE".into(),
+                remaining: 0,
+                total: 12,
+                ready: true,
+                w: 4,
+                h: 2,
+                water_bound: false,
+                adjacent: 0,
+            }));
+        }
         input.mode = Mode::Place("GAPILE".into());
         let poses: Vec<Pose> = Vec::new();
         input.down(0, 0);
@@ -1822,7 +1850,7 @@ mod tests {
         assert!(matches!(
             r,
             Some(Request::Place {
-                x: 2,
+                x: 1,
                 y: 3,
                 type_id: Some(ref t)
             }) if t == "GAPILE"

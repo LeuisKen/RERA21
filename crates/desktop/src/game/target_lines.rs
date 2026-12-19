@@ -105,6 +105,12 @@ impl TargetLines {
         }
     }
 
+    /// A newly confirmed move must be visible before a multi-tick batch
+    /// can finish it. The first draw consumes this edge, even on a re-click.
+    pub(super) fn awaiting_move_frame(&self) -> bool {
+        self.bump && !self.confirmed.is_empty()
+    }
+
     /// Paint active target lines for `selected` using the real UI clock.
     pub(super) fn draw(&mut self, c: &mut Canvas, view: DrawView<'_>, selected: &[u32]) {
         self.draw_at(c, view, selected, Instant::now());

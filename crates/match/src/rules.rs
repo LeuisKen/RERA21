@@ -62,10 +62,8 @@ const DEFAULT_OVERLOAD_FRAMES: [u16; 4] = [30, 60, 60, 60];
 const DEFAULT_QUEUE_CAPACITY: usize = 30;
 const MIN_FOUNDATION: i32 = 1;
 const MAX_FOUNDATION: i32 = 12;
-const MIN_ADJACENT: i32 = 1;
-const MAX_ADJACENT: i32 = 64;
-const DEFAULT_ADJACENT_LAND: i32 = 1;
-const DEFAULT_ADJACENT_WATER: i32 = 12;
+/// Number of empty cells permitted between foundations when Adjacent is omitted.
+pub const DEFAULT_ADJACENT: i32 = 3;
 const DEFAULT_ORE_VALUE: u32 = 25;
 const DEFAULT_GEM_VALUE: u32 = 50;
 const DEFAULT_CHRONO_HARV_TOO_FAR: u32 = 50;
@@ -433,7 +431,7 @@ impl Rules {
     }
 
     /// Whether a building may be an ally placement anchor (`EligibileForAllyBuilding`, default no).
-    /// Independent of [`Self::base_normal`]; ally reach still requires both, plus alliance + option.
+    /// An independent source of reach when shared building and diplomacy permit it.
     /// Non-buildings and unknown indices are never eligible.
     pub fn allows_ally_placement(&self, index: u16) -> bool {
         let Some(techno) = self.get_by_index(index) else {
@@ -743,7 +741,7 @@ pub struct Techno {
     pub foundation: Option<(i32, i32)>,
     /// Water-bound structure: explicit `WaterBound` wins; else building && `Naval=yes`.
     pub water_bound: bool,
-    /// Placement adjacency (`Adjacent`); legal 1..=64, else land 1 / water 12.
+    /// Maximum clear gap in cells. Zero requires contact, negative disables placement.
     pub adjacent: i32,
     /// Insignificant=yes (stored for later win/loss; combat formulas unchanged).
     pub insignificant: bool,
@@ -984,7 +982,10 @@ fn parse_techno(lookup: &SectionIndex<'_>, id: String, kind: u8, from_aircraft: 
     let no_passive = parse_no_passive(lookup, section);
     let foundation = parse_foundation(lookup.value(section, "Foundation").unwrap_or(""), kind);
     let water_bound = parse_water_bound(lookup, section, kind, &naval);
-    let adjacent = parse_adjacent(lookup.value(section, "Adjacent").unwrap_or(""), water_bound);
+    let adjacent = lookup
+        .value(section, "Adjacent")
+        .and_then(parse_i32_floor)
+        .unwrap_or(DEFAULT_ADJACENT);
     let insignificant = parse_bool(lookup.value(section, "Insignificant").unwrap_or(""), false);
     let tick_tank = parse_bool(lookup.value(section, "TickTank").unwrap_or(""), false);
     let returnable = parse_returnable(lookup, section);
@@ -2186,17 +2187,30 @@ fn parse_water_bound(
     kind == 2 && naval.naval
 }
 
-/// `Adjacent` in 1..=64 kept; else land 1 / water-bound 12.
-fn parse_adjacent(raw: &str, water_bound: bool) -> i32 {
-    let default = if water_bound {
-        DEFAULT_ADJACENT_WATER
-    } else {
-        DEFAULT_ADJACENT_LAND
-    };
-    match parse_i32_floor(raw) {
-        Some(n) if (MIN_ADJACENT..=MAX_ADJACENT).contains(&n) => n,
-        _ => default,
+/// Does any cell of a rectangular provider fall in the ring just outside
+/// the proposed foundation? Occupancy is a separate placement check.
+///
+/// An empty gap of zero allows edge and corner contact. Use wide endpoints
+/// so even the largest configured reach cannot wrap around the map.
+pub fn within_build_reach(
+    (x, y, w, h): (i32, i32, i32, i32),
+    (px, py, pw, ph): (i32, i32, i32, i32),
+    adjacent: i32,
+) -> bool {
+    if adjacent < 0 {
+        return false;
     }
+    let radius = i64::from(adjacent) + 1;
+    let extent = |start, len: i32| (i64::from(start), i64::from(start) + i64::from(len.max(1)));
+    let (left, right) = extent(x, w);
+    let (top, bottom) = extent(y, h);
+    let (a, b) = extent(px, pw);
+    let (c, d) = extent(py, ph);
+    a < right + radius
+        && b > left - radius
+        && c < bottom + radius
+        && d > top - radius
+        && (a < left || b > right || c < top || d > bottom)
 }
 
 /// GuardRange: truncate positive numbers into u16; missing / illegal / non-positive → 0.
@@ -5569,6 +5583,47 @@ mod tests {
     }
 
     #[test]
+    fn placement_reach_counts_empty_cells_between_foundations() {
+        assert!(within_build_reach((0, 0, 2, 2), (2, 0, 2, 2), 1));
+        assert!(!within_build_reach((0, 0, 1, 1), (3, 3, 1, 1), 1));
+        assert!(within_build_reach((0, 0, 4, 4), (10, 10, 1, 1), 12));
+        assert!(!within_build_reach((0, 0, 4, 4), (20, 20, 1, 1), 12));
+        let pad = (10, 10, 4, 4);
+        assert!(!within_build_reach(pad, pad, 0));
+        assert!(within_build_reach((14, 14, 1, 1), pad, 0));
+        assert!(!within_build_reach((15, 14, 1, 1), pad, 0));
+        assert!(!within_build_reach((14, 14, 1, 1), pad, -1));
+        assert!(within_build_reach((113, 10, 2, 2), pad, 99));
+        assert!(!within_build_reach((114, 10, 2, 2), pad, 99));
+        assert!(within_build_reach((113, 10, 2, 2), pad, i32::MAX));
+    }
+
+    #[test]
+    fn adjacent_reach_four_by_four_at_ten() {
+        // 4×4@(10,10) → cells [10..13]; Adjacent=2 reaches (16,16), not (17,10).
+        let pad = (10, 10, 4, 4);
+        assert!(within_build_reach((11, 11, 1, 1), pad, 0));
+        assert!(!within_build_reach(pad, (11, 11, 1, 1), 0));
+        assert!(within_build_reach((16, 16, 1, 1), pad, 2));
+        assert!(!within_build_reach((17, 10, 1, 1), pad, 2));
+        assert!(!within_build_reach((16, 16, 1, 1), pad, 1));
+        for adjacent in -1..=3 {
+            for x in 2..=21 {
+                for y in 2..=21 {
+                    let provider = (x, y, 3, 2);
+                    let expected = (x..x + 3).any(|u| {
+                        (y..y + 2).any(|v| {
+                            let distance = (10 - u).max(u - 13).max(10 - v).max(v - 13);
+                            (1..=adjacent + 1).contains(&distance)
+                        })
+                    });
+                    assert_eq!(within_build_reach(pad, provider, adjacent), expected);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn water_bound_and_adjacent_parse_defaults_overrides_and_yards() {
         let ini = sections(&[
             (
@@ -5580,8 +5635,10 @@ mod tests {
                     ("3", "LANDY"),
                     ("4", "FORCEW"),
                     ("5", "FORCEL"),
-                    ("6", "ADJBAD"),
+                    ("6", "TOUCH"),
                     ("7", "ADJOK"),
+                    ("8", "NOBUILD"),
+                    ("9", "INVALID"),
                 ],
             ),
             ("VehicleTypes", &[("0", "SHIP"), ("1", "HOVER")]),
@@ -5616,6 +5673,8 @@ mod tests {
                 ],
             ),
             ("LANDY", &[("Strength", "800"), ("Foundation", "2x2")]),
+            ("NOBUILD", &[("Strength", "800"), ("Adjacent", "-1")]),
+            ("INVALID", &[("Strength", "800"), ("Adjacent", "bad")]),
             (
                 "FORCEW",
                 &[
@@ -5634,7 +5693,7 @@ mod tests {
                 ],
             ),
             (
-                "ADJBAD",
+                "TOUCH",
                 &[("Strength", "800"), ("Naval", "yes"), ("Adjacent", "0")],
             ),
             (
@@ -5673,24 +5732,23 @@ mod tests {
 
         let land = rules.get("LANDY").unwrap();
         assert!(!land.water_bound);
-        assert_eq!(land.adjacent, DEFAULT_ADJACENT_LAND);
+        assert_eq!(land.adjacent, DEFAULT_ADJACENT);
 
-        // Explicit WaterBound=yes without Naval still marks water-bound → adjacent 12.
+        // Explicit WaterBound=yes without Naval does not alter placement reach.
         let force_w = rules.get("FORCEW").unwrap();
         assert!(force_w.water_bound);
-        assert_eq!(force_w.adjacent, DEFAULT_ADJACENT_WATER);
+        assert_eq!(force_w.adjacent, DEFAULT_ADJACENT);
 
         // Explicit WaterBound=no overrides Naval=yes default.
         let force_l = rules.get("FORCEL").unwrap();
         assert!(!force_l.water_bound);
-        assert_eq!(force_l.adjacent, DEFAULT_ADJACENT_LAND);
+        assert_eq!(force_l.adjacent, DEFAULT_ADJACENT);
         assert!(force_l.naval.naval);
 
-        // Illegal Adjacent falls back; legal value kept.
-        assert_eq!(
-            rules.get("ADJBAD").unwrap().adjacent,
-            DEFAULT_ADJACENT_WATER
-        );
+        // Explicit zero requires contact, including for water-bound structures.
+        assert_eq!(rules.get("TOUCH").unwrap().adjacent, 0);
+        assert_eq!(rules.get("NOBUILD").unwrap().adjacent, -1);
+        assert_eq!(rules.get("INVALID").unwrap().adjacent, DEFAULT_ADJACENT);
         assert_eq!(rules.get("ADJOK").unwrap().adjacent, 8);
 
         // Explicit WaterBound on a vehicle is stored; spawn mobility still uses techno.mobility.
@@ -5700,10 +5758,10 @@ mod tests {
         assert!(ship.naval.naval);
         assert_eq!(ship.mobility, 1);
 
-        // Missing WaterBound on non-building → false; illegal Adjacent → land default.
+        // Explicit wide ranges survive rules import.
         let hover = rules.get("HOVER").unwrap();
         assert!(!hover.water_bound);
-        assert_eq!(hover.adjacent, DEFAULT_ADJACENT_LAND);
+        assert_eq!(hover.adjacent, 99);
         assert_eq!(hover.mobility, 3);
     }
 

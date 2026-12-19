@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use crate::rules::within_build_reach as rects_within;
 use super::catalog::{
     PrimaryState, P_AIR, P_BUILDING, P_INFANTRY, P_SHIP, P_WAR, is_aircraft_factory,
     is_pad_aircraft,
@@ -27,63 +28,16 @@ pub(super) fn is_war_factory(techno: &Techno) -> bool {
     eq_id(&techno.factory, FACTORY_UNIT) && !techno.water_bound
 }
 
-/// Chebyshev distance between nearest cells of two footprints (overlap → 0, touch → 1).
-pub(super) fn chebyshev_rect_distance(
-    (ax, ay, aw, ah): (i32, i32, i32, i32),
-    (bx, by, bw, bh): (i32, i32, i32, i32),
-) -> i32 {
-    let aw = aw.max(1);
-    let ah = ah.max(1);
-    let bw = bw.max(1);
-    let bh = bh.max(1);
-    let a_x2 = ax.saturating_add(aw.saturating_sub(1));
-    let a_y2 = ay.saturating_add(ah.saturating_sub(1));
-    let b_x2 = bx.saturating_add(bw.saturating_sub(1));
-    let b_y2 = by.saturating_add(bh.saturating_sub(1));
-    let dx = if ax > b_x2 {
-        ax.saturating_sub(b_x2)
-    } else if bx > a_x2 {
-        bx.saturating_sub(a_x2)
-    } else {
-        0
-    };
-    let dy = if ay > b_y2 {
-        ay.saturating_sub(b_y2)
-    } else if by > a_y2 {
-        by.saturating_sub(a_y2)
-    } else {
-        0
-    };
-    dx.max(dy)
-}
-
-/// Foundations within place reach of `adjacent` (1..=64); `adjacent <= 0` never matches.
-///
-/// Reach uses inclusive far bound `origin + size + Adjacent` (matches 4×4@(10,10)
-/// Adjacent=2 → (16,16) in range, (17,10) out). Equivalent to nearest-cell
-/// Chebyshev distance `<= adjacent + 1` with distance 1 = edge/corner touch.
-pub(super) fn rects_within(
-    a: (i32, i32, i32, i32),
-    b: (i32, i32, i32, i32),
-    adjacent: i32,
-) -> bool {
-    if adjacent <= 0 {
-        return false;
-    }
-    chebyshev_rect_distance(a, b) <= adjacent.saturating_add(1)
-}
-
-/// True when `side` may contribute a placement anchor for the player.
 /// Own side always; other sides only under ally-build + living alliance.
 fn placement_anchor_side(b: &Battle, side: u8, ally_build: bool) -> bool {
     if side == SIDE_PLAYER {
         return true;
     }
-    ally_build && b.allied(SIDE_PLAYER, side)
+    ally_build && b.allied(side, SIDE_PLAYER)
 }
 
-/// Own: living BaseNormal (default yes; untyped pads still anchor).
-/// Ally: alliance + option, then both `EligibileForAllyBuilding` (default no) and BaseNormal.
+/// A normal own building grants reach directly. With ally building
+/// enabled, eligible structures grant it independently of BaseNormal.
 pub(super) fn adjacent_to_own(
     b: &Battle,
     rules: &Rules,
@@ -103,25 +57,12 @@ pub(super) fn adjacent_to_own(
             continue;
         }
         let tid = meta.get(&unit.id).and_then(|m| m.type_id.as_deref());
-        let ally = unit.side != SIDE_PLAYER;
-        if ally {
-            // Ally pads need a typed building with both flags; unknown → refuse.
-            let Some(techno) = tid.and_then(|id| rules.get(id)) else {
-                continue;
-            };
-            if !rules.allows_ally_placement(techno.index) {
-                continue;
-            }
-            if !rules.base_normal(techno.index) {
-                continue;
-            }
-        } else if let Some(id) = tid {
-            // Own typed buildings need BaseNormal; untyped pads still anchor.
-            if let Some(techno) = rules.get(id) {
-                if !rules.base_normal(techno.index) {
-                    continue;
-                }
-            }
+        let provider = tid.and_then(|id| rules.get(id));
+        let own_base = unit.side == SIDE_PLAYER
+            && provider.is_none_or(|t| rules.base_normal(t.index));
+        let shared_base = ally_build && provider.is_some_and(|t| rules.allows_ally_placement(t.index));
+        if !own_base && !shared_base {
+            continue;
         }
         let (ow, oh) = live_foundation(b, unit.id, tid);
         if rects_within((x, y, w, h), (unit.x, unit.y, ow, oh), adjacent) {
@@ -391,27 +332,6 @@ mod tests {
         assert!(!is_war_factory(&bare_yard("GAYARD", true)));
         assert!(is_war_factory(&bare_yard("GAWEAP", false)));
         assert!(!is_shipyard(&bare_yard("GAWEAP", false)));
-    }
-
-    #[test]
-    fn rects_within_land_one_and_water_twelve() {
-        assert!(rects_within((0, 0, 2, 2), (2, 0, 2, 2), 1));
-        assert!(!rects_within((0, 0, 1, 1), (3, 3, 1, 1), 1));
-        assert!(rects_within((0, 0, 4, 4), (10, 10, 1, 1), 12));
-        assert!(!rects_within((0, 0, 4, 4), (20, 20, 1, 1), 12));
-        assert!(!rects_within((0, 0, 1, 1), (0, 0, 1, 1), 0));
-    }
-
-    #[test]
-    fn adjacent_reach_four_by_four_at_ten() {
-        // 4×4@(10,10) → cells [10..13]; Adjacent=2 reaches (16,16), not (17,10).
-        let pad = (10, 10, 4, 4);
-        assert_eq!(chebyshev_rect_distance((16, 16, 1, 1), pad), 3);
-        assert_eq!(chebyshev_rect_distance((17, 10, 1, 1), pad), 4);
-        assert!(rects_within((16, 16, 1, 1), pad, 2));
-        assert!(!rects_within((17, 10, 1, 1), pad, 2));
-        assert!(!rects_within((16, 16, 1, 1), pad, 1));
-        assert_eq!(10 + 4 + 2, 16, "inclusive far bound origin+size+Adjacent");
     }
 
     #[test]

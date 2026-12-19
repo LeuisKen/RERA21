@@ -32,6 +32,8 @@ mod motion;
 #[cfg(not(target_arch = "wasm32"))]
 mod pips;
 #[cfg(not(target_arch = "wasm32"))]
+mod placement;
+#[cfg(not(target_arch = "wasm32"))]
 mod platform;
 #[cfg(not(target_arch = "wasm32"))]
 mod present;

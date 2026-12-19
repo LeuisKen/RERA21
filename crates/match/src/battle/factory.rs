@@ -32,7 +32,7 @@ use super::{Battle, Rules, Techno, Unit, UnitMeta, configure_techno};
 use rera21_sim::battle::{UnitAbilityBind, VeteranLevel};
 
 #[cfg(test)]
-use self::naval::rects_within;
+use crate::rules::within_build_reach as rects_within;
 
 const SIDE_PLAYER: u8 = 0;
 const SIDE_NEUTRAL: u8 = 3;
@@ -204,7 +204,7 @@ pub(super) struct Factory {
     /// `(vehicle, producer, rally_x, rally_y)` — continuous buffer, flushed each tick.
     pending_exit_rallies: Vec<(u32, u32, i32, i32)>,
     doorway_births: Vec<(u32, i32, i32)>,
-    /// Skirmish ally-build: place beside allied EligibileForAllyBuilding + BaseNormal pads.
+    /// Skirmish ally-build: place beside eligible allied buildings.
     ally_build: bool,
 }
 
@@ -308,7 +308,7 @@ impl Factory {
         self.extra_output = bonus;
     }
 
-    /// Enable / disable placing beside allied eligible BaseNormal buildings.
+    /// Enable / disable placing beside eligible allied buildings.
     pub(super) fn set_ally_build(&mut self, enabled: bool) {
         self.ally_build = enabled;
     }
@@ -1826,7 +1826,7 @@ fn rects_adjacent(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> bool {
 }
 
 impl super::BattleSession {
-    /// Skirmish menu ally-build: place beside allied eligible BaseNormal buildings.
+    /// Skirmish menu ally-build: place beside eligible allied buildings.
     /// Host wires this from setup flags; default off. Does not alter production queues.
     pub fn drain_doorway_births(&mut self) -> impl Iterator<Item = (u32, i32, i32)> + '_ {
         let exits = self.battle.as_mut().map(Battle::drain_shelter_exits);
@@ -8263,14 +8263,16 @@ mod tests {
                 "2": "GAWALL",
                 "3": "GAPOWR",
                 "4": "GAREFN",
-                "5": "GAGATE"
+                "5": "GAGATE",
+                "6": "GAGATE"
             },
             "units": [
                 {"id": 1, "side": 0, "kind": 2, "x": 10, "y": 10, "hp": 1000},
                 {"id": 2, "side": 0, "kind": 2, "x": 20, "y": 2, "hp": 300},
                 {"id": 3, "side": 1, "kind": 2, "x": 2, "y": 18, "hp": 750},
                 {"id": 4, "side": 1, "kind": 2, "x": 18, "y": 18, "hp": 1000},
-                {"id": 5, "side": 1, "kind": 2, "x": 2, "y": 2, "hp": 400}
+                {"id": 5, "side": 1, "kind": 2, "x": 2, "y": 2, "hp": 400},
+                {"id": 6, "side": 0, "kind": 2, "x": 2, "y": 9, "hp": 400}
             ]
         });
         let mut session = BattleSession::new();
@@ -8289,10 +8291,13 @@ mod tests {
             "wall must not anchor"
         );
 
-        // Ally pad ignored until ally-build + diplomacy.
+        // An eligible own gate still needs the shared-building option.
+        assert!(!session.placement_adjacent(4, 9, 1, 1, 2));
         assert!(!session.placement_adjacent(4, 18, 1, 1, 2));
         session.set_ally_build(true);
         assert!(session.ally_build());
+        assert!(session.placement_adjacent(4, 9, 1, 1, 2));
+        assert!(!session.placement_adjacent(4, 2, 1, 1, 2));
         assert!(
             !session.placement_adjacent(4, 18, 1, 1, 2),
             "ally-build alone does not invent alliances"
@@ -8309,15 +8314,14 @@ mod tests {
             !session.placement_adjacent(20, 18, 1, 1, 2),
             "ally BaseNormal alone is not enough"
         );
-        // EligibileForAllyBuilding=yes but BaseNormal=no → still no ally reach.
-        assert!(
-            !session.placement_adjacent(4, 2, 1, 1, 2),
-            "ally eligibility without BaseNormal does not anchor"
-        );
+        // An eligible allied gate grants reach independently of BaseNormal.
+        assert!(session.placement_adjacent(4, 2, 1, 1, 2));
         // Preview path shares adjacent_to_own with commit_place.
         assert!(session.placement_adjacent(3, 18, 1, 1, 2));
         assert!(!session.placement_adjacent(8, 18, 1, 1, 2));
         session.set_ally_build(false);
         assert!(!session.placement_adjacent(4, 18, 1, 1, 2));
+        assert!(!session.placement_adjacent(4, 9, 1, 1, 2));
+        assert!(!session.placement_adjacent(4, 2, 1, 1, 2));
     }
 }

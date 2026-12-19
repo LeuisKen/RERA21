@@ -19,6 +19,8 @@ use crate::fog::Fog;
 use crate::input::{Input, Mode};
 use crate::library::Library;
 use crate::motion::Pose;
+use crate::placement::{PlaceSpec, place_spec};
+use rera21_match::rules::within_build_reach as rects_within;
 use crate::terrain::{SURFACE_LAND, SURFACE_WATER, Terrain};
 
 const VIEW_W: i32 = 1112;
@@ -35,11 +37,6 @@ const KIND_VEHICLE: u8 = 1;
 const KIND_BASE: u8 = 2;
 const SIDE_PLAYER: u8 = 0;
 const SIDE_ENEMY: u8 = 1;
-const ADJACENT_MIN: i32 = 1;
-const ADJACENT_MAX: i32 = 64;
-const DEFAULT_LAND_ADJACENT: i32 = 1;
-const DEFAULT_WATER_ADJACENT: i32 = 12;
-const DEFAULT_MISSING_FOUNDATION: i32 = 3;
 /// Real Allied/Soviet/Yuri yards when catalog omits Foundation=.
 const CNST_MISSING_FOUNDATION: i32 = 4;
 /// Matches art ground-shadow alpha; body pixels are opaque (255).
@@ -666,6 +663,7 @@ fn draw_cursors(
     match &input.mode {
         Mode::Place(type_id) => {
             let spec = place_spec(state, type_id);
+            let (cx, cy) = spec.origin((cx, cy));
             // Whole footprint is one verdict — never paint a mixed green/red ghost.
             let ok = place_allowed(land, state, units, cx, cy, &spec, session);
             let color = if ok { PLACE_OK } else { PLACE_BAD };
@@ -715,65 +713,6 @@ fn draw_marquee(c: &mut Canvas, drag: Option<(i32, i32, i32, i32)>) {
         return;
     }
     c.outline(x0, y0, w, h, WHITE);
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct PlaceSpec {
-    w: i32,
-    h: i32,
-    water_bound: bool,
-    adjacent: i32,
-}
-
-/// Catalog / ready-current size; missing → Allied/Soviet/Yuri yard fallback 3×3.
-fn place_spec(state: &BattleResponse, type_id: &str) -> PlaceSpec {
-    let want = type_id.trim();
-    if let BattleResponse::State {
-        catalog, current, ..
-    } = state
-    {
-        if let Some(cur) = current.as_deref() {
-            if cur.type_id.eq_ignore_ascii_case(want) {
-                return place_spec_from(cur.w, cur.h, cur.water_bound, cur.adjacent);
-            }
-        }
-        if let Some(card) = catalog
-            .iter()
-            .find(|c| c.type_id.eq_ignore_ascii_case(want))
-        {
-            return place_spec_from(card.w, card.h, card.water_bound, card.adjacent);
-        }
-    }
-    place_spec_from(
-        DEFAULT_MISSING_FOUNDATION,
-        DEFAULT_MISSING_FOUNDATION,
-        false,
-        DEFAULT_LAND_ADJACENT,
-    )
-}
-
-fn place_spec_from(w: i32, h: i32, water_bound: bool, adjacent: i32) -> PlaceSpec {
-    let (w, h) = if w > 0 && h > 0 {
-        (w, h)
-    } else {
-        (DEFAULT_MISSING_FOUNDATION, DEFAULT_MISSING_FOUNDATION)
-    };
-    PlaceSpec {
-        w,
-        h,
-        water_bound,
-        adjacent: normalize_adjacent(adjacent, water_bound),
-    }
-}
-
-fn normalize_adjacent(raw: i32, water_bound: bool) -> i32 {
-    if (ADJACENT_MIN..=ADJACENT_MAX).contains(&raw) {
-        raw
-    } else if water_bound {
-        DEFAULT_WATER_ADJACENT
-    } else {
-        DEFAULT_LAND_ADJACENT
-    }
 }
 
 fn place_allowed(
@@ -932,7 +871,7 @@ fn cell_occupied(
     false
 }
 
-/// Own living buildings within place reach (match factory naval::rects_within).
+/// Own living buildings within placement reach.
 /// DTO-only path: no BaseNormal / ally-build (those need a live session).
 #[allow(clippy::too_many_arguments)] // units/catalog/session + rect + adjacent
 fn adjacent_to_own(
@@ -990,41 +929,6 @@ fn is_construction_yard(type_id: &str) -> bool {
         type_id.trim().to_ascii_uppercase().as_str(),
         "GACNST" | "NACNST" | "YACNST"
     )
-}
-
-/// Place reach matching match factory naval::rects_within (inclusive far bound
-/// `origin + size + Adjacent`; Chebyshev distance `<= adjacent + 1`).
-fn rects_within(
-    (ax, ay, aw, ah): (i32, i32, i32, i32),
-    (bx, by, bw, bh): (i32, i32, i32, i32),
-    adjacent: i32,
-) -> bool {
-    if adjacent <= 0 {
-        return false;
-    }
-    let aw = aw.max(1);
-    let ah = ah.max(1);
-    let bw = bw.max(1);
-    let bh = bh.max(1);
-    let a_x2 = ax.saturating_add(aw.saturating_sub(1));
-    let a_y2 = ay.saturating_add(ah.saturating_sub(1));
-    let b_x2 = bx.saturating_add(bw.saturating_sub(1));
-    let b_y2 = by.saturating_add(bh.saturating_sub(1));
-    let dx = if ax > b_x2 {
-        ax.saturating_sub(b_x2)
-    } else if bx > a_x2 {
-        bx.saturating_sub(a_x2)
-    } else {
-        0
-    };
-    let dy = if ay > b_y2 {
-        ay.saturating_sub(b_y2)
-    } else if by > a_y2 {
-        by.saturating_sub(a_y2)
-    } else {
-        0
-    };
-    dx.max(dy) <= adjacent.saturating_add(1)
 }
 
 fn draw_iso_cell(
@@ -1442,17 +1346,17 @@ mod tests {
                 w: 3,
                 h: 3,
                 water_bound: false,
-                adjacent: 1
+                adjacent: rera21_match::rules::DEFAULT_ADJACENT
             }
         );
     }
 
     #[test]
-    fn place_spec_normalizes_water_adjacent_default() {
+    fn water_bound_card_keeps_explicit_zero_reach() {
         let st = state_with(Vec::new(), vec![card("GAYARD", 4, 4, true, 0)]);
         let spec = place_spec(&st, "GAYARD");
         assert!(spec.water_bound);
-        assert_eq!(spec.adjacent, DEFAULT_WATER_ADJACENT);
+        assert_eq!(spec.adjacent, 0);
         assert_eq!((spec.w, spec.h), (4, 4));
     }
 
@@ -1493,7 +1397,8 @@ mod tests {
         // Touching east edge of 3×3 yard at (2,2)..(4,4).
         assert!(adjacent_to_own(&units, &catalog, None, 5, 2, 2, 2, 1));
         assert!(!adjacent_to_own(&units, &catalog, None, 8, 8, 2, 2, 1));
-        assert!(!adjacent_to_own(&units, &catalog, None, 5, 2, 2, 2, 0));
+        assert!(adjacent_to_own(&units, &catalog, None, 5, 2, 2, 2, 0));
+        assert!(!adjacent_to_own(&units, &catalog, None, 6, 2, 2, 2, 0));
         assert!(rects_within((0, 0, 2, 2), (2, 0, 2, 2), 1));
         assert!(!rects_within((0, 0, 1, 1), (3, 3, 1, 1), 1));
         // 4×4@(10,10) Adjacent=2 → (16,16) ok, (17,10) out.
@@ -1512,14 +1417,6 @@ mod tests {
         assert_eq!(unit_by_id(&units, 8).map(|u| u.kind), Some(KIND_VEHICLE));
         assert!(unit_by_id(&units, 2).is_none());
         assert!(unit_by_id(&units, 9).is_none());
-    }
-
-    #[test]
-    fn normalize_adjacent_clamps_and_defaults() {
-        assert_eq!(normalize_adjacent(1, false), 1);
-        assert_eq!(normalize_adjacent(12, true), 12);
-        assert_eq!(normalize_adjacent(0, false), DEFAULT_LAND_ADJACENT);
-        assert_eq!(normalize_adjacent(99, true), DEFAULT_WATER_ADJACENT);
     }
 
     #[test]
