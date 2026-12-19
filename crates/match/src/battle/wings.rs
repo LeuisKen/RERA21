@@ -151,8 +151,8 @@ impl Wings {
                 continue;
             }
             let mut dock = Vec::new();
-            for i in 0..carrier.air_len as usize {
-                let craft = carrier.air[i].craft;
+            for slot in &carrier.air[..carrier.air_len as usize] {
+                let craft = slot.craft;
                 if unit_alive(battle, craft) {
                     dock.push(craft);
                 }
@@ -296,8 +296,7 @@ impl Wings {
             }; MAX_WING];
             let mut keep_len = 0usize;
 
-            for i in 0..carrier.air_len as usize {
-                let mut slot = carrier.air[i];
+            for mut slot in carrier.air[..carrier.air_len as usize].iter().copied() {
                 let craft_id = slot.craft;
 
                 if !unit_alive(battle, craft_id) || battle.is_controlled(craft_id) {
