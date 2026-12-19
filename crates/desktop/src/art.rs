@@ -3,6 +3,7 @@
 mod building;
 mod effects;
 mod mining;
+mod voxel_layers;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -289,6 +290,7 @@ impl BeamBag {
 /// Loads rules/art mapping and rasters unit sprites on demand.
 pub struct Art {
     effects: effects::Effects,
+    vehicle_layers: voxel_layers::Layers,
     /// Pulsed combat beams for the active battle (isolated per `Art`).
     pub(crate) beams: BeamBag,
     theater: TheaterInfo,
@@ -324,6 +326,7 @@ impl Art {
     pub(crate) fn bare_beams_host() -> Self {
         Self {
             effects: Default::default(),
+            vehicle_layers: Default::default(),
             beams: BeamBag::default(),
             idle_action_ticks: 0,
             shovel: mining::Shovel::default(),
@@ -377,6 +380,7 @@ impl Art {
         let neutral_rgb = building::light_grey_rgb(&rules);
         let mut art = Self {
             effects: Default::default(),
+            vehicle_layers: Default::default(),
             beams: BeamBag::default(),
             idle_action_ticks: idle_action_period_ticks(&rules),
             shovel: mining::Shovel::load(lib).unwrap_or_default(),
@@ -429,6 +433,7 @@ impl Art {
 
     fn clear_sprite_cache(&mut self) {
         self.cache.clear();
+        self.vehicle_layers = Default::default();
         self.order.clear();
         self.cache_bytes = 0;
     }
@@ -877,7 +882,7 @@ impl Art {
     }
 
     fn raster_vehicle(
-        &self,
+        &mut self,
         lib: &Library,
         stem: &str,
         kit_cell: &Rc<RefCell<Option<VxlVehicleKit>>>,
@@ -890,16 +895,16 @@ impl Art {
         {
             let guard = kit_cell.borrow();
             if let Some(kit) = guard.as_ref() {
-                return raster_vehicle_kit(kit, pal, yaw, hva_frame, team);
+                return raster_vehicle_kit(kit, pal, yaw, hva_frame, team, stem, &mut self.vehicle_layers);
             }
         }
         let loaded = load_vxl_vehicle_kit(lib, stem)?;
         match self.install_vxl_kit(kit_cell, loaded) {
             None => {
                 let guard = kit_cell.borrow();
-                raster_vehicle_kit(guard.as_ref()?, pal, yaw, hva_frame, team)
+                raster_vehicle_kit(guard.as_ref()?, pal, yaw, hva_frame, team, stem, &mut self.vehicle_layers)
             }
-            Some(ephemeral) => raster_vehicle_kit(&ephemeral, pal, yaw, hva_frame, team),
+            Some(ephemeral) => raster_vehicle_kit(&ephemeral, pal, yaw, hva_frame, team, stem, &mut self.vehicle_layers),
         }
     }
 
@@ -988,7 +993,7 @@ impl Art {
             self.order.retain(|k| k != &key);
         }
         while !self.order.is_empty()
-            && (self.cache_bytes + entry.bytes > CACHE_BYTE_LIMIT
+            && (self.cache_bytes + self.vehicle_layers.bytes + entry.bytes > CACHE_BYTE_LIMIT
                 || self.cache.len() >= CACHE_ENTRY_LIMIT)
         {
             if let Some(old_key) = self.order.pop_front() {
@@ -1044,6 +1049,8 @@ fn raster_vehicle_kit(
     yaw: VehicleYaw,
     hva_frame: usize,
     team: [u8; 3],
+    stem: &str,
+    layers: &mut voxel_layers::Layers,
 ) -> Option<CachedSprite> {
     if kit.parts.is_empty() {
         return None;
@@ -1057,8 +1064,16 @@ fn raster_vehicle_kit(
     };
     let turret_rad = yaw.turret_yaw32.map(yaw32_to_rad);
     let frame = kit.animation_frame(hva_frame);
-    // Borrow cached geometry — yaw / HVA frame / palette / light apply at raster time.
+    // The hull and the rotating assembly can reuse projections independently.
+    // Single-part and clipped models still use a single depth buffer.
+    if kit.parts.len() > 1 {
+        let angles = (body_rad, turret_rad.unwrap_or(body_rad));
+        if let Some(sprite) = layers.composite(stem, &kit.parts, pal, team, angles, frame) {
+            return Some(sprite);
+        }
+    }
     rasterize_vxl(&kit.parts, pal, team, body_rad, turret_rad, frame)
+        .map(voxel_layers::Plane::sprite)
 }
 
 fn load_vxl_vehicle_kit(lib: &Library, stem: &str) -> Option<VxlVehicleKit> {
@@ -1150,7 +1165,7 @@ fn rasterize_vxl(
     body_rad: f32,
     turret_rad: Option<f32>,
     frame: usize,
-) -> Option<CachedSprite> {
+) -> Option<voxel_layers::Plane> {
     let light = light_dir_map();
     let mut body = Vec::new();
     let mut shadow = Vec::new();
@@ -1280,13 +1295,9 @@ fn rasterize_vxl(
     paint_points(
         &body, origin_x, origin_y, width, height, &mut out, &mut zbuf, &mut material,
     );
-    let image = Image::new(width, height, out).with_normals(material);
-    let bytes=image.storage_bytes();
-    Some(CachedSprite {
-        image,
-        ox: origin_x, // top-left = foot + ox, foot at model origin (0,0)
-        oy: origin_y,
-        bytes,
+    Some(voxel_layers::Plane {
+        x: origin_x, y: origin_y, w: width, h: height,
+        rgba: out, material, depth: zbuf,
     })
 }
 
@@ -4338,6 +4349,7 @@ Idle1=56,15,0,W\nIdle2=71,14,0,E\n",
         let neutral_rgb = building::light_grey_rgb(&rules);
         Art {
             effects: Default::default(),
+            vehicle_layers: Default::default(),
             beams: BeamBag::default(),
             idle_action_ticks: idle_action_period_ticks(&rules),
             shovel: mining::Shovel::default(),
@@ -4522,6 +4534,31 @@ Idle1=56,15,0,W\nIdle2=71,14,0,E\n",
             hva: None,
         };
         assert_eq!(section_matrix(&no_hva, &no_hva.sections[0], 0, 0), base);
+    }
+
+
+    #[test]
+    fn split_vehicle_projection_matches_shared_depth_buffer() {
+        let mut kit = tiny_vxl_kit(1);
+        let mut turret = tiny_vxl_kit(1).parts.pop().unwrap();
+        let s = &mut turret.sections[0];
+        s.voxels[0].color = 16;
+        s.voxels[0].normal = 5;
+        let pal = Palette::parse(&[41; 768]).unwrap();
+        let mut cache = voxel_layers::Layers::default();
+        kit.parts.push(turret);
+        let team = [240, 80, 40];
+        for body in [0, 72, 270, 513, 2059] {
+            for tur in [0, 24, 71, 723, 2801, 5130, 9959] {
+                let a = yaw32_to_rad(body);
+                let b = yaw32_to_rad(tur);
+                let expected = rasterize_vxl(&kit.parts, &pal, team, a, Some(b), 0).unwrap().sprite();
+                let got = cache.composite("vehicle", &kit.parts, &pal, team, (a,b), 0).unwrap();
+                assert_eq!((got.ox,got.oy), (expected.ox,expected.oy));
+                assert_eq!(got.image, expected.image);
+            }
+        }
+        assert_eq!(cache.entry_count(), 12);
     }
 
     fn tiny_vxl_kit(voxel_count: usize) -> VxlVehicleKit {

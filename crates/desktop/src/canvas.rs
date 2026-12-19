@@ -10,6 +10,7 @@ const SHADOW_A: u8 = 96;
 
 /// Owned RGBA8 image buffer.
 #[derive(Clone, Debug)]
+#[cfg_attr(test, derive(PartialEq))]
 pub struct Image {
     pub w: usize,
     pub h: usize,
