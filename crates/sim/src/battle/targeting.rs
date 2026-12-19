@@ -454,6 +454,7 @@ mod tests {
             minimum_256: minimum_cells.saturating_mul(256),
             launch_ticks: 0,
             acceleration_q8: 0,
+            beam: None,
         }
     }
 

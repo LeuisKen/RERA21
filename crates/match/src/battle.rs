@@ -172,6 +172,15 @@ pub struct ShotDto {
     pub style: u8,
     /// Safe SHP base name (no extension), e.g. `S_CLSN16`.
     pub anim: String,
+    /// Weapon-slot `IsRadBeam` RGB; omitted from JSON when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub beam: Option<[u8; 3]>,
+    /// Fired weapon slot (`0` primary / `1` secondary) for presentation FLH.
+    pub slot: u8,
+    /// Muzzle facing in yaw32 at fire time (`0` north, CCW).
+    pub yaw32: u16,
+    /// Hull bearing at fire time, independent of the turret swivel.
+    pub hull_yaw32: u16,
 }
 
 /// One carrier's limbo passengers in a snapshot. Omitted entirely when empty.
@@ -4430,6 +4439,9 @@ fn shroud_shot(mut shot: ShotDto, battle: &Battle, vision: &VisionState) -> Opti
     }
     if !shroud_id_visible(shot.from, battle, vision) {
         shot.from = SHROUD_CLEARED_ID;
+        shot.slot = 0;
+        shot.yaw32 = 0;
+        shot.hull_yaw32 = 0;
     }
     if !shroud_id_visible(shot.to, battle, vision) {
         shot.to = SHROUD_CLEARED_ID;
@@ -4446,6 +4458,9 @@ fn shroud_impact(mut shot: ShotDto, battle: &Battle, vision: &VisionState) -> Op
         vision.is_explored(shot.x, shot.y) && shroud_id_visible(shot.from, battle, vision);
     if !source_visible {
         shot.from = SHROUD_CLEARED_ID;
+        shot.slot = 0;
+        shot.yaw32 = 0;
+        shot.hull_yaw32 = 0;
         shot.x = shot.tx;
         shot.y = shot.ty;
     }
@@ -4467,6 +4482,10 @@ fn shot_dto(shot: &Shot) -> ShotDto {
         flight: shot.flight,
         style: shot.style,
         anim: anim_name(&shot.anim),
+        beam: shot.beam,
+        slot: shot.slot,
+        yaw32: shot.yaw32,
+        hull_yaw32: shot.hull_yaw32,
     }
 }
 
@@ -7580,7 +7599,7 @@ mod tests {
         assert!(vision.get("bits").is_some());
         assert!(encoded.get("mission").is_none());
         assert!(encoded.get("cargo").is_none());
-        // New ShotDto fields always serialize (even when empty / zero).
+        // New ShotDto fields always serialize (even when empty / zero), except beam=None.
         let shot = serde_json::to_value(ShotDto {
             from: 1,
             to: 2,
@@ -7592,12 +7611,46 @@ mod tests {
             flight: 0,
             style: 0,
             anim: String::new(),
+            beam: None,
+            slot: 0,
+            yaw32: 0,
+            hull_yaw32: 0,
         })
         .unwrap();
         assert_eq!(shot.get("tick").and_then(|v| v.as_u64()), Some(0));
         assert_eq!(shot.get("flight").and_then(|v| v.as_u64()), Some(0));
         assert_eq!(shot.get("style").and_then(|v| v.as_u64()), Some(0));
         assert_eq!(shot.get("anim").and_then(|v| v.as_str()), Some(""));
+        assert!(shot.get("beam").is_none());
+        assert_eq!(shot.get("slot").and_then(|v| v.as_u64()), Some(0));
+        assert_eq!(shot.get("yaw32").and_then(|v| v.as_u64()), Some(0));
+        let beamed = serde_json::to_value(ShotDto {
+            from: 1,
+            to: 2,
+            x: 0,
+            y: 0,
+            tx: 1,
+            ty: 1,
+            tick: 0,
+            flight: 0,
+            style: 0,
+            anim: String::new(),
+            beam: Some([17, 190, 224]),
+            slot: 1,
+            yaw32: 2880,
+            hull_yaw32: 0,
+        })
+        .unwrap();
+        assert_eq!(
+            beamed.get("beam").and_then(|v| v.as_array()).map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_u64())
+                    .collect::<Vec<_>>()
+            }),
+            Some(vec![17, 190, 224])
+        );
+        assert_eq!(beamed.get("slot").and_then(|v| v.as_u64()), Some(1));
+        assert_eq!(beamed.get("yaw32").and_then(|v| v.as_u64()), Some(2880));
     }
 
     /// DestroyedAll(house 0) ∧ ElapsedScenarioTime(1s) + LoserIs(0).
@@ -7950,6 +8003,10 @@ mod tests {
             flight: 2,
             style: 1,
             anim: String::new(),
+            beam: None,
+            slot: 0,
+            yaw32: 0,
+            hull_yaw32: 0,
         }
     }
 
@@ -8005,6 +8062,49 @@ mod tests {
             shroud_projectiles(vec![shot.clone()], vec![impact.clone()], &battle, None);
         assert_eq!(shots, vec![shot]);
         assert_eq!(impacts, vec![impact]);
+    }
+
+    #[test]
+    fn shroud_preserves_rad_beam_color() {
+        let battle = fog_battle();
+        let vision = vision_revealing(&[(1, 1), (3, 3)]);
+        let mut beamed = sample_shot(2, 3, 1, 1, 3, 3);
+        beamed.beam = Some([17, 190, 224]);
+        let (shots, _) =
+            shroud_projectiles(vec![beamed.clone()], Vec::new(), &battle, Some(&vision));
+        assert_eq!(shots.len(), 1);
+        assert_eq!(shots[0].beam, Some([17, 190, 224]));
+        let dto = shot_dto(&Shot {
+            from: 1,
+            to: 2,
+            x: 0,
+            y: 0,
+            tx: 1,
+            ty: 1,
+            tick: 3,
+            flight: 0,
+            style: 0,
+            anim: [0; 16],
+            beam: Some([9, 8, 7]),
+            slot: 1,
+            yaw32: 270 * 32,
+            hull_yaw32: 0,
+        });
+        assert_eq!(dto.beam, Some([9, 8, 7]));
+        assert_eq!(dto.slot, 1);
+        assert_eq!(dto.yaw32, 270 * 32);
+        // The trail can remain visible without disclosing a hidden firing unit.
+        let mut oriented = sample_shot(2, 3, 1, 1, 3, 3);
+        oriented.beam = Some([1, 2, 3]);
+        oriented.slot = 1;
+        oriented.yaw32 = 90 * 32;
+        oriented.hull_yaw32 = 180 * 32;
+        let (shots, _) =
+            shroud_projectiles(vec![oriented], Vec::new(), &battle, Some(&vision));
+        assert_eq!(shots[0].from, SHROUD_CLEARED_ID);
+        assert_eq!(shots[0].slot, 0);
+        assert_eq!(shots[0].yaw32, 0);
+        assert_eq!(shots[0].hull_yaw32, 0);
     }
 
     #[test]

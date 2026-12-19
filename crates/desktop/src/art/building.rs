@@ -3009,6 +3009,7 @@ ActiveAnim=GLOW\n\
         let neutral_rgb = light_grey_rgb(&rules);
         Art {
             charge_frames: Default::default(),
+            beams: Default::default(),
             theater: super::super::theater_info("temperate"),
             rules,
             art_ini,

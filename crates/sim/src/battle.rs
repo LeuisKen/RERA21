@@ -307,6 +307,14 @@ pub struct Shot {
     pub style: u8,
     /// Impact / tracer anim base name (NUL-padded SHP stem).
     pub anim: [u8; 16],
+    /// Weapon-slot `IsRadBeam` RGB at fire time; `None` when the slot is not a rad beam.
+    pub beam: Option<[u8; 3]>,
+    /// Fired weapon slot at fire time (`0` primary / `1` secondary). Presentation FLH pick.
+    pub slot: u8,
+    /// Muzzle facing in yaw32 at fire time (`0` north, CCW). Presentation FLH rotate.
+    pub yaw32: u16,
+    /// Hull bearing at fire time, independent of the turret swivel.
+    pub hull_yaw32: u16,
 }
 
 /// One C4 fuse expiry from the latest [`Battle::tick`] (typed demolish source).
@@ -1829,6 +1837,10 @@ impl Battle {
                 flight: 0,
                 style: 0,
                 anim: [0; 16],
+                beam: None,
+                slot: 0,
+                yaw32: 0,
+                hull_yaw32: 0,
             });
         }
         // Apply after collect so simultaneous fire is stable by attacker id order.
@@ -4847,6 +4859,7 @@ mod tests {
             minimum_256: minimum_cells.saturating_mul(256),
             launch_ticks: 0,
             acceleration_q8: 0,
+            beam: None,
         }
     }
 
@@ -4863,6 +4876,7 @@ mod tests {
             minimum_256: minimum_cells.saturating_mul(256),
             launch_ticks: 0,
             acceleration_q8: 0,
+            beam: None,
         }
     }
 
@@ -5025,6 +5039,7 @@ mod tests {
                 minimum_256: 3 * 256,
                 launch_ticks: 0,
                 acceleration_q8: 0,
+                beam: None,
             },
         ));
         let ai = b.index_of(1).unwrap();

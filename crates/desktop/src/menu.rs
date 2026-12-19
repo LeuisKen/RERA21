@@ -1,6 +1,7 @@
 //! Native shell menu: 800×600 logical UI scaled 8:5 onto the 1280×960 canvas.
 
 pub(crate) mod font;
+mod gallery;
 pub(crate) mod loading;
 mod maps;
 mod movie;
@@ -10,6 +11,7 @@ mod skin;
 use crate::canvas::Canvas;
 use crate::config::Config;
 use crate::library::Library;
+use gallery::Gallery;
 use maps::Catalog;
 use movie::Movie;
 use setup::Panel;
@@ -108,6 +110,7 @@ pub struct Menu {
     movie: Movie,
     panel: Panel,
     maps: Catalog,
+    gallery: Gallery,
     logic: Canvas,
     hover: (i32, i32),
     /// Rail row captured on pointer-down; release must hit the same row.
@@ -122,7 +125,7 @@ pub struct Menu {
 }
 
 impl Menu {
-    /// Build skin, movie, setup panel, and map catalog from `lib` / `cfg`.
+    /// Build skin, movie, setup panel, gallery, and map catalog from `lib` / `cfg`.
     pub fn new(lib: &Library, cfg: &Config) -> Self {
         Self {
             quit: false,
@@ -132,6 +135,7 @@ impl Menu {
             movie: Movie::new(lib),
             panel: Panel::new(lib),
             maps: Catalog::new(lib, cfg),
+            gallery: Gallery::new(lib, &cfg.profile),
             logic: Canvas {
                 w: LOGIC_W as usize,
                 h: LOGIC_H as usize,
@@ -146,7 +150,7 @@ impl Menu {
         }
     }
 
-    /// Current shell page: `main` / `single` / `setup` / `maps` / `campaign` / `options` / `notice`.
+    /// Current shell page: `main` / `single` / `setup` / `maps` / `campaign` / `options` / `gallery` / `notice`.
     pub fn page(&self) -> &str {
         self.page
     }
@@ -179,11 +183,20 @@ impl Menu {
     /// Paint the shell into the physical 1280×960 canvas. `hover` is physical pixels.
     pub fn draw(&mut self, c: &mut Canvas, cfg: &Config, hover: (i32, i32)) {
         self.tick_nav();
+        // Full-screen presentation: clip or scrolling credits; skip lobby chrome.
+        if self.gallery.playing() {
+            for px in c.pixels.chunks_exact_mut(4) {
+                px.copy_from_slice(&[0, 0, 0, 255]);
+            }
+            let _ = self.gallery.draw(c, self.ui_now_ms());
+            return;
+        }
+
         let logic_hover = to_logic(hover.0, hover.1);
         self.hover = logic_hover;
         let pressed = self.press_row.is_some() && !self.transitioning();
         let hint = if self.nav.show_labels {
-            hover_hint(self.page, logic_hover, cfg)
+            hover_hint(self.page, logic_hover, cfg, &self.gallery)
         } else {
             String::new()
         };
@@ -192,7 +205,8 @@ impl Menu {
         self.skin.base(&mut self.logic, self.page);
 
         match self.page {
-            "main" | "single" => {
+            // Gallery reuses the main-menu backdrop movie; clip/credits stop it first.
+            "main" | "single" | "gallery" => {
                 self.movie.draw(&mut self.logic);
             }
             "setup" => {
@@ -205,7 +219,7 @@ impl Menu {
             _ => {}
         }
 
-        let rows = rail_rows(self.page, cfg);
+        let rows = rail_rows(self.page, cfg, &self.gallery);
         let rail_nav = self.rail_nav(cfg);
         self.skin.rail(
             &mut self.logic,
@@ -245,14 +259,34 @@ impl Menu {
             draw_notice_body(&mut self.logic, self.notice);
         }
 
+        // Gallery list: main backdrop + rail only (no left status / filename table).
+
         // Footer shows the residual `sdbtm` band only; do not paint a local version label
         // or a black cover over stock chrome glyphs.
         present_logic(&self.logic, c);
     }
 
     /// Pointer in physical 1280×960 pixels. Returns `true` when the match should start.
-    pub fn pointer(&mut self, action: &str, x: i32, y: i32, cfg: &mut Config) -> bool {
+    /// `lib` is borrowed only for gallery clip open / availability refresh.
+    pub fn pointer(
+        &mut self,
+        action: &str,
+        x: i32,
+        y: i32,
+        cfg: &mut Config,
+        lib: &Library,
+    ) -> bool {
         self.tick_nav();
+        if self.gallery.playing() {
+            // Any click aborts the one-shot clip and returns to the gallery list.
+            if action == "up" || action == "down" || action == "right" {
+                self.gallery.abort();
+                self.press_row = None;
+                self.press_rail = false;
+            }
+            return false;
+        }
+
         let (lx, ly) = to_logic(x, y);
         self.hover = (lx, ly);
 
@@ -296,7 +330,7 @@ impl Menu {
                 if self.press_rail {
                     if let (Some(down_row), Some(up_row)) = (self.press_row, rail_row_at(lx, ly)) {
                         if down_row == up_row {
-                            start = self.activate_row(down_row, cfg);
+                            start = self.activate_row(down_row, cfg, lib);
                         }
                     }
                 } else if self.page == "setup" {
@@ -325,6 +359,15 @@ impl Menu {
     /// Keyboard (`Escape` / `Enter` / arrows…). Returns `true` when the match should start.
     pub fn key(&mut self, key: &str, cfg: &mut Config) -> bool {
         self.tick_nav();
+        if self.gallery.playing() {
+            // Space pauses credits; Escape / Enter abort without leaving the gallery page.
+            if key == " " || key == "Space" {
+                self.gallery.toggle_pause(self.ui_now_ms());
+            } else if key == "Escape" || key == "Enter" || key == "NumpadEnter" {
+                self.gallery.abort();
+            }
+            return false;
+        }
         if self.transitioning() || self.nav.load_ready {
             return false;
         }
@@ -355,8 +398,8 @@ impl Menu {
         }
     }
 
-    fn activate_row(&mut self, row: usize, cfg: &mut Config) -> bool {
-        let rows = rail_rows(self.page, cfg);
+    fn activate_row(&mut self, row: usize, cfg: &mut Config, lib: &Library) -> bool {
+        let rows = rail_rows(self.page, cfg, &self.gallery);
         let Some((_, _, enabled)) = rows.iter().find(|(r, _, _)| *r == row).copied() else {
             return false;
         };
@@ -371,7 +414,11 @@ impl Menu {
                 }
                 1 => self.show_unsupported("網際網路對戰暫不支援"),
                 2 => self.show_unsupported("區域網路對戰暫不支援"),
-                3 => self.show_unsupported("動畫及製作人員暫不支援"),
+                3 => {
+                    self.gallery.refresh(lib);
+                    self.set_page("gallery");
+                    false
+                }
                 4 => {
                     self.set_page("options");
                     false
@@ -379,6 +426,7 @@ impl Menu {
                 8 => {
                     self.quit = true;
                     self.movie.stop();
+                    self.gallery.abort();
                     false
                 }
                 _ => false,
@@ -470,6 +518,20 @@ impl Menu {
                 }
                 _ => false,
             },
+            "gallery" => match row {
+                0 | 1 | 2 => {
+                    // Feature clip / credits must not share a decoder with the backdrop.
+                    self.movie.stop();
+                    let _ = self.gallery.activate(lib, row, self.ui_now_ms());
+                    false
+                }
+                8 => {
+                    self.gallery.abort();
+                    self.set_page("main");
+                    false
+                }
+                _ => false,
+            },
             _ => false,
         }
     }
@@ -497,7 +559,8 @@ impl Menu {
                 self.set_page("setup");
                 false
             }
-            "options" | "notice" => {
+            "options" | "notice" | "gallery" => {
+                self.gallery.abort();
                 self.set_page("main");
                 false
             }
@@ -507,8 +570,9 @@ impl Menu {
 
     fn navigate_back(&mut self, _cfg: &mut Config) {
         match self.page {
-            "single" | "options" | "notice" => {
+            "single" | "options" | "notice" | "gallery" => {
                 self.notice = "";
+                self.gallery.abort();
                 self.set_page("main");
             }
             "setup" => {
@@ -569,10 +633,13 @@ impl Menu {
     }
 
     fn apply_page(&mut self, page: &'static str) {
-        let was_movie = self.page == "main" || self.page == "single";
-        let now_movie = page == "main" || page == "single";
+        let was_movie = self.page == "main" || self.page == "single" || self.page == "gallery";
+        let now_movie = page == "main" || page == "single" || page == "gallery";
         if was_movie && !now_movie {
             self.movie.stop();
+        }
+        if self.page == "gallery" && page != "gallery" {
+            self.gallery.abort();
         }
         self.page = page;
         self.press_row = None;
@@ -778,6 +845,7 @@ fn occupancy(page: &str) -> [bool; BTN_ROWS] {
             (1, "", cfg_speed < MAX_SPEED),
             (8, "", true),
         ],
+        "gallery" => &[(0, "", true), (1, "", true), (2, "", true), (8, "", true)],
         "notice" => &[(8, "", true)],
         _ => &[],
     };
@@ -865,12 +933,13 @@ fn page_title(page: &str) -> &'static str {
         "maps" => "自訂戰役",
         "campaign" => "新戰役",
         "options" => "選項",
+        "gallery" => "動畫及製作人員",
         "notice" => "暫不支援",
         _ => "",
     }
 }
 
-fn rail_rows(page: &str, cfg: &Config) -> Vec<(usize, &'static str, bool)> {
+fn rail_rows(page: &str, cfg: &Config, gallery: &Gallery) -> Vec<(usize, &'static str, bool)> {
     match page {
         "main" => vec![
             (0, "單人遊戲", true),
@@ -904,33 +973,40 @@ fn rail_rows(page: &str, cfg: &Config) -> Vec<(usize, &'static str, bool)> {
             (1, "加快速度", cfg.speed < MAX_SPEED),
             (8, "主選單", true),
         ],
+        "gallery" => gallery.rail_rows(),
         "notice" => vec![(8, "上一頁", true)],
         _ => Vec::new(),
     }
 }
 
-fn hover_hint(page: &str, hover: (i32, i32), cfg: &Config) -> String {
+fn hover_hint(page: &str, hover: (i32, i32), cfg: &Config, gallery: &Gallery) -> String {
     let Some(row) = rail_row_at(hover.0, hover.1) else {
         return if page == "options" {
             format!("遊戲速度：{}", cfg.speed)
         } else if page == "notice" {
             "此功能暫不支援，可返回主選單".into()
+        } else if page == "gallery" {
+            "選擇可播放的動畫，或返回主選單".into()
         } else {
             String::new()
         };
     };
-    let rows = rail_rows(page, cfg);
+    let rows = rail_rows(page, cfg, gallery);
     let Some((_, label, enabled)) = rows.iter().find(|(r, _, _)| *r == row) else {
         return String::new();
     };
     if !enabled {
-        return format!("{label}（暫不支援）");
+        return if page == "gallery" {
+            format!("{label}（缺少資源）")
+        } else {
+            format!("{label}（暫不支援）")
+        };
     }
     match (page, row) {
         ("main", 0) => "進入單人遊戲選單".into(),
         ("main", 1) => "網際網路對戰暫不支援".into(),
         ("main", 2) => "區域網路對戰暫不支援".into(),
-        ("main", 3) => "動畫及製作人員暫不支援".into(),
+        ("main", 3) => "播放預告、片頭或滾動名單".into(),
         ("main", 4) => "調整遊戲速度等選項".into(),
         ("main", 8) => "結束並關閉遊戲".into(),
         ("single", 0) => "瀏覽戰役任務列表".into(),
@@ -946,6 +1022,10 @@ fn hover_hint(page: &str, hover: (i32, i32), cfg: &Config) -> String {
         ("options", 0) => format!("目前速度 {}，再減慢一檔", cfg.speed),
         ("options", 1) => format!("目前速度 {}，再加快一檔", cfg.speed),
         ("options", 8) => "返回主選單".into(),
+        ("gallery", 0) => "播放預告片（renegade）".into(),
+        ("gallery", 1) => "播放片頭動畫".into(),
+        ("gallery", 2) => "滾動播放製作人員名單".into(),
+        ("gallery", 8) => "返回主選單".into(),
         ("notice", 8) => "返回主選單".into(),
         _ => (*label).into(),
     }
@@ -1189,7 +1269,7 @@ mod tests {
         )
     }
 
-    fn click_rail(menu: &mut Menu, cfg: &mut Config, row: usize) -> bool {
+    fn click_rail(menu: &mut Menu, cfg: &mut Config, lib: &Library, row: usize) -> bool {
         let ly = if row == 8 {
             RAIL_LAST_CENTER_Y
         } else {
@@ -1197,8 +1277,8 @@ mod tests {
         };
         let lx = (RAIL_X0 + RAIL_X1) / 2;
         let (px, py) = phys_of_logic(lx, ly);
-        assert!(!menu.pointer("down", px, py, cfg));
-        menu.pointer("up", px, py, cfg)
+        assert!(!menu.pointer("down", px, py, cfg, lib));
+        menu.pointer("up", px, py, cfg, lib)
     }
 
     #[test]
@@ -1245,25 +1325,25 @@ mod tests {
         assert!(!menu.quit);
 
         // Unsupported entries are normal buttons → honest notice, no fake online state.
-        assert!(!click_rail(&mut menu, &mut cfg, 1));
+        assert!(!click_rail(&mut menu, &mut cfg, &lib, 1));
         assert_eq!(menu.page(), "notice");
         assert!(!menu.notice.is_empty());
         assert_eq!(cfg.speed, speed);
         assert_eq!(cfg.map, map);
-        assert!(!click_rail(&mut menu, &mut cfg, 8));
+        assert!(!click_rail(&mut menu, &mut cfg, &lib, 8));
         assert_eq!(menu.page(), "main");
 
-        assert!(!click_rail(&mut menu, &mut cfg, 0));
+        assert!(!click_rail(&mut menu, &mut cfg, &lib, 0));
         assert_eq!(menu.page(), "single");
 
         // Load without saves stays disabled.
-        assert!(!click_rail(&mut menu, &mut cfg, 1));
+        assert!(!click_rail(&mut menu, &mut cfg, &lib, 1));
         assert_eq!(menu.page(), "single");
 
-        assert!(!click_rail(&mut menu, &mut cfg, 2));
+        assert!(!click_rail(&mut menu, &mut cfg, &lib, 2));
         assert_eq!(menu.page(), "setup");
 
-        assert!(!click_rail(&mut menu, &mut cfg, 8));
+        assert!(!click_rail(&mut menu, &mut cfg, &lib, 8));
         assert_eq!(menu.page(), "single");
 
         assert!(!menu.key("Escape", &mut cfg));
@@ -1278,12 +1358,12 @@ mod tests {
         let lib = open_yuri_lib(&root);
         let mut cfg = base_cfg(&root);
         let mut menu = Menu::new(&lib, &cfg);
-        assert!(!click_rail(&mut menu, &mut cfg, 4));
+        assert!(!click_rail(&mut menu, &mut cfg, &lib, 4));
         assert_eq!(menu.page(), "options");
 
-        assert!(!click_rail(&mut menu, &mut cfg, 1));
+        assert!(!click_rail(&mut menu, &mut cfg, &lib, 1));
         assert_eq!(cfg.speed, 7);
-        assert!(!click_rail(&mut menu, &mut cfg, 0));
+        assert!(!click_rail(&mut menu, &mut cfg, &lib, 0));
         assert_eq!(cfg.speed, 6);
 
         // Press row 1, release on row 0 → no activate.
@@ -1292,8 +1372,8 @@ mod tests {
             RAIL_Y0 + RAIL_ROW_H + RAIL_ROW_H / 2,
         );
         let (px0, py0) = phys_of_logic((RAIL_X0 + RAIL_X1) / 2, RAIL_Y0 + RAIL_ROW_H / 2);
-        assert!(!menu.pointer("down", px1, py1, &mut cfg));
-        assert!(!menu.pointer("up", px0, py0, &mut cfg));
+        assert!(!menu.pointer("down", px1, py1, &mut cfg, &lib));
+        assert!(!menu.pointer("up", px0, py0, &mut cfg, &lib));
         assert_eq!(cfg.speed, 6);
 
         let _ = fs::remove_dir_all(&root);
@@ -1307,20 +1387,20 @@ mod tests {
         let lib = open_yuri_lib(&root);
         let mut cfg = base_cfg(&root);
         let mut menu = Menu::new(&lib, &cfg);
-        assert!(!click_rail(&mut menu, &mut cfg, 0)); // main → single
-        assert!(!click_rail(&mut menu, &mut cfg, 2)); // → setup
-        assert!(!click_rail(&mut menu, &mut cfg, 2)); // → maps
+        assert!(!click_rail(&mut menu, &mut cfg, &lib, 0)); // main → single
+        assert!(!click_rail(&mut menu, &mut cfg, &lib, 2)); // → setup
+        assert!(!click_rail(&mut menu, &mut cfg, &lib, 2)); // → maps
         assert_eq!(menu.page(), "maps");
 
         // Disabled 隨機地圖.
-        assert!(!click_rail(&mut menu, &mut cfg, 1));
+        assert!(!click_rail(&mut menu, &mut cfg, &lib, 1));
         assert_eq!(menu.page(), "maps");
 
-        assert!(!click_rail(&mut menu, &mut cfg, 8)); // cancel
+        assert!(!click_rail(&mut menu, &mut cfg, &lib, 8)); // cancel
         assert_eq!(menu.page(), "setup");
 
-        assert!(!click_rail(&mut menu, &mut cfg, 2)); // maps again
-        assert!(!click_rail(&mut menu, &mut cfg, 0)); // use map
+        assert!(!click_rail(&mut menu, &mut cfg, &lib, 2)); // maps again
+        assert!(!click_rail(&mut menu, &mut cfg, &lib, 0)); // use map
         assert_eq!(menu.page(), "setup");
 
         let _ = fs::remove_dir_all(&root);
@@ -1334,10 +1414,10 @@ mod tests {
         let mut cfg = base_cfg(&root);
         cfg.map.clear();
         let mut menu = Menu::new(&lib, &cfg);
-        assert!(!click_rail(&mut menu, &mut cfg, 0));
-        assert!(!click_rail(&mut menu, &mut cfg, 2));
+        assert!(!click_rail(&mut menu, &mut cfg, &lib, 0));
+        assert!(!click_rail(&mut menu, &mut cfg, &lib, 2));
         // If catalog seeded a default map, START should enter battle.
-        let started = click_rail(&mut menu, &mut cfg, 1);
+        let started = click_rail(&mut menu, &mut cfg, &lib, 1);
         if started {
             assert!(!cfg.map.is_empty());
             assert!(!cfg.campaign);
@@ -1362,7 +1442,7 @@ mod tests {
         assert_eq!(menu.logic.w, 800);
         assert_eq!(menu.logic.h, 600);
 
-        assert!(!click_rail(&mut menu, &mut cfg, 8));
+        assert!(!click_rail(&mut menu, &mut cfg, &lib, 8));
         assert!(menu.quit);
         assert_eq!(menu.page(), "main");
         let _ = fs::remove_dir_all(&root);
@@ -1414,10 +1494,10 @@ mod tests {
         n
     }
 
-    fn click_logic(menu: &mut Menu, cfg: &mut Config, lx: i32, ly: i32) {
+    fn click_logic(menu: &mut Menu, cfg: &mut Config, lib: &Library, lx: i32, ly: i32) {
         let (px, py) = phys_of_logic(lx, ly);
-        assert!(!menu.pointer("down", px, py, cfg));
-        assert!(!menu.pointer("up", px, py, cfg));
+        assert!(!menu.pointer("down", px, py, cfg, lib));
+        assert!(!menu.pointer("up", px, py, cfg, lib));
     }
 
     #[test]
@@ -1454,8 +1534,8 @@ mod tests {
         let mut menu = Menu::new(&lib, &cfg);
         let mut canvas = Canvas::new();
 
-        assert!(!click_rail(&mut menu, &mut cfg, 0)); // main → single
-        assert!(!click_rail(&mut menu, &mut cfg, 2)); // → setup
+        assert!(!click_rail(&mut menu, &mut cfg, &lib, 0)); // main → single
+        assert!(!click_rail(&mut menu, &mut cfg, &lib, 2)); // → setup
         assert_eq!(menu.page(), "setup");
         assert_eq!(menu.maps.selected_mode_label(), "作戰");
         // Rail chrome keeps 遭遇戰模式; nameplate source must stay the mode label.
@@ -1463,20 +1543,20 @@ mod tests {
         assert_ne!(menu.maps.selected_mode_label(), page_title("setup"));
         menu.draw(&mut canvas, &cfg, (100, 100));
 
-        assert!(!click_rail(&mut menu, &mut cfg, 2)); // → maps
+        assert!(!click_rail(&mut menu, &mut cfg, &lib, 2)); // → maps
         assert_eq!(menu.page(), "maps");
         // Mode row 1 = 自由交戰 (LIST_Y0 + ROW_H + mid).
-        click_logic(&mut menu, &mut cfg, 200, 125 + 19 + 9);
+        click_logic(&mut menu, &mut cfg, &lib, 200, 125 + 19 + 9);
         assert_eq!(menu.maps.mode, 1);
-        assert!(!click_rail(&mut menu, &mut cfg, 8)); // cancel
+        assert!(!click_rail(&mut menu, &mut cfg, &lib, 8)); // cancel
         assert_eq!(menu.page(), "setup");
         assert_eq!(menu.maps.selected_mode_label(), "作戰");
         menu.draw(&mut canvas, &cfg, (100, 100));
 
-        assert!(!click_rail(&mut menu, &mut cfg, 2)); // maps again
-        click_logic(&mut menu, &mut cfg, 200, 125 + 19 + 9);
+        assert!(!click_rail(&mut menu, &mut cfg, &lib, 2)); // maps again
+        click_logic(&mut menu, &mut cfg, &lib, 200, 125 + 19 + 9);
         assert_eq!(menu.maps.mode, 1);
-        assert!(!click_rail(&mut menu, &mut cfg, 0)); // use map / commit
+        assert!(!click_rail(&mut menu, &mut cfg, &lib, 0)); // use map / commit
         assert_eq!(menu.page(), "setup");
         assert_eq!(menu.maps.selected_mode_label(), "自由交戰");
         assert_ne!(menu.maps.selected_mode_label(), page_title("setup"));
@@ -1508,17 +1588,17 @@ mod tests {
             "expected campaign entry in campaigns directory"
         );
 
-        assert!(!click_rail(&mut menu, &mut cfg, 0)); // main → single
-        assert!(!click_rail(&mut menu, &mut cfg, 0)); // → campaign
+        assert!(!click_rail(&mut menu, &mut cfg, &lib, 0)); // main → single
+        assert!(!click_rail(&mut menu, &mut cfg, &lib, 0)); // → campaign
         assert_eq!(menu.page(), "campaign");
         assert!(menu.maps.campaign);
         // Cancel campaign → single → main → single → skirmish.
-        assert!(!click_rail(&mut menu, &mut cfg, 8));
+        assert!(!click_rail(&mut menu, &mut cfg, &lib, 8));
         assert_eq!(menu.page(), "single");
         assert!(!menu.maps.campaign);
-        assert!(!click_rail(&mut menu, &mut cfg, 8)); // → main
-        assert!(!click_rail(&mut menu, &mut cfg, 0)); // → single
-        assert!(!click_rail(&mut menu, &mut cfg, 2)); // → setup
+        assert!(!click_rail(&mut menu, &mut cfg, &lib, 8)); // → main
+        assert!(!click_rail(&mut menu, &mut cfg, &lib, 0)); // → single
+        assert!(!click_rail(&mut menu, &mut cfg, &lib, 2)); // → setup
         assert_eq!(menu.page(), "setup");
         assert!(!menu.maps.campaign);
         assert_eq!(menu.maps.name(false), skirmish);
@@ -1565,16 +1645,16 @@ mod tests {
         cfg.setup.rows[0].start = 5;
         cfg.setup.rows[1].start = 5;
         let mut menu = Menu::new(&lib, &cfg);
-        assert!(!click_rail(&mut menu, &mut cfg, 0));
-        assert!(!click_rail(&mut menu, &mut cfg, 2));
-        assert!(!click_rail(&mut menu, &mut cfg, 2)); // maps
+        assert!(!click_rail(&mut menu, &mut cfg, &lib, 0));
+        assert!(!click_rail(&mut menu, &mut cfg, &lib, 2));
+        assert!(!click_rail(&mut menu, &mut cfg, &lib, 2)); // maps
         assert_eq!(menu.page(), "maps");
-        assert!(!click_rail(&mut menu, &mut cfg, 8)); // cancel
+        assert!(!click_rail(&mut menu, &mut cfg, &lib, 8)); // cancel
         assert_eq!(cfg.setup.rows[2].cpu, 2);
         assert_eq!(cfg.setup.rows[0].start, 5);
 
-        assert!(!click_rail(&mut menu, &mut cfg, 2)); // maps again
-        assert!(!click_rail(&mut menu, &mut cfg, 0)); // use map
+        assert!(!click_rail(&mut menu, &mut cfg, &lib, 2)); // maps again
+        assert!(!click_rail(&mut menu, &mut cfg, &lib, 0)); // use map
         assert_eq!(menu.page(), "setup");
         let players = menu.maps.players(false).max(2);
         assert!(players <= 2, "expected ≤2 player map, got {players}");
@@ -1654,12 +1734,12 @@ mod tests {
         let mut menu = Menu::new(&lib, &cfg);
         assert!(!menu.transitioning());
 
-        assert!(!click_rail(&mut menu, &mut cfg, 0));
+        assert!(!click_rail(&mut menu, &mut cfg, &lib, 0));
         // Retract must finish before the page (and background) swap.
         assert_eq!(menu.page(), "main");
         assert!(menu.transitioning());
         // Clicks ignored mid-transition.
-        assert!(!click_rail(&mut menu, &mut cfg, 4));
+        assert!(!click_rail(&mut menu, &mut cfg, &lib, 4));
         assert_eq!(menu.page(), "main");
 
         menu.advance_ui_clock(PHASE_MS);
@@ -1671,7 +1751,7 @@ mod tests {
         assert_eq!(menu.page(), "single");
 
         // Next navigation again requires an explicit clock advance.
-        assert!(!click_rail(&mut menu, &mut cfg, 2));
+        assert!(!click_rail(&mut menu, &mut cfg, &lib, 2));
         assert_eq!(menu.page(), "single");
         assert!(menu.transitioning());
         menu.advance_ui_clock(PHASE_MS);
@@ -1715,7 +1795,7 @@ mod tests {
         let lib = open_yuri_lib(&root);
         let mut cfg = base_cfg(&root);
         let mut menu = Menu::new(&lib, &cfg);
-        assert!(!click_rail(&mut menu, &mut cfg, 0));
+        assert!(!click_rail(&mut menu, &mut cfg, &lib, 0));
         assert_eq!(menu.page(), "single");
         assert!(!menu.transitioning());
         let _ = fs::remove_dir_all(&root);
@@ -1763,12 +1843,12 @@ mod tests {
         assert!(line0 >= PLATE_Y0 && line1 + 15 <= PLATE_Y1);
     }
 
-    fn go_setup_with_nav(menu: &mut Menu, cfg: &mut Config) {
-        assert!(!click_rail(menu, cfg, 0)); // main → single
+    fn go_setup_with_nav(menu: &mut Menu, cfg: &mut Config, lib: &Library) {
+        assert!(!click_rail(menu, cfg, lib, 0)); // main → single
         menu.advance_ui_clock(PHASE_MS);
         menu.advance_ui_clock(PHASE_MS);
         assert!(!menu.transitioning());
-        assert!(!click_rail(menu, cfg, 2)); // → setup
+        assert!(!click_rail(menu, cfg, lib, 2)); // → setup
         menu.advance_ui_clock(PHASE_MS);
         menu.advance_ui_clock(PHASE_MS);
         assert!(!menu.transitioning());
@@ -1783,10 +1863,10 @@ mod tests {
         let lib = open_yuri_lib(&root);
         let mut cfg = base_cfg(&root);
         let mut menu = Menu::new(&lib, &cfg);
-        go_setup_with_nav(&mut menu, &mut cfg);
+        go_setup_with_nav(&mut menu, &mut cfg, &lib);
 
         // Start must not hand off immediately while sheets exist.
-        assert!(!click_rail(&mut menu, &mut cfg, 1));
+        assert!(!click_rail(&mut menu, &mut cfg, &lib, 1));
         assert!(!cfg.map.is_empty());
         assert!(!cfg.campaign);
         assert_eq!(menu.page(), "setup");
@@ -1794,7 +1874,7 @@ mod tests {
         assert!(!menu.take_load_ready());
 
         // Mid-exit: clicks / Enter cannot re-arm start.
-        assert!(!click_rail(&mut menu, &mut cfg, 1));
+        assert!(!click_rail(&mut menu, &mut cfg, &lib, 1));
         assert!(!menu.key("Enter", &mut cfg));
         assert_eq!(menu.page(), "setup");
         assert!(menu.transitioning());
@@ -1816,7 +1896,7 @@ mod tests {
         let lib = open_yuri_lib(&root);
         let mut cfg = base_cfg(&root);
         let mut menu = Menu::new(&lib, &cfg);
-        go_setup_with_nav(&mut menu, &mut cfg);
+        go_setup_with_nav(&mut menu, &mut cfg, &lib);
 
         assert!(!menu.key("Enter", &mut cfg));
         assert!(menu.transitioning());
@@ -1835,13 +1915,13 @@ mod tests {
         let lib = open_yuri_lib(&root);
         let mut cfg = base_cfg(&root);
         let mut menu = Menu::new(&lib, &cfg);
-        assert!(!click_rail(&mut menu, &mut cfg, 0));
-        assert!(!click_rail(&mut menu, &mut cfg, 2));
+        assert!(!click_rail(&mut menu, &mut cfg, &lib, 0));
+        assert!(!click_rail(&mut menu, &mut cfg, &lib, 2));
         assert_eq!(menu.page(), "setup");
         assert!(!menu.transitioning());
 
         assert!(
-            click_rail(&mut menu, &mut cfg, 1),
+            click_rail(&mut menu, &mut cfg, &lib, 1),
             "missing sheets → safe direct start"
         );
         assert!(!cfg.map.is_empty());
@@ -1859,17 +1939,150 @@ mod tests {
         let lib = open_yuri_lib(&root);
         let mut cfg = base_cfg(&root);
         let mut menu = Menu::new(&lib, &cfg);
-        go_setup_with_nav(&mut menu, &mut cfg);
+        go_setup_with_nav(&mut menu, &mut cfg, &lib);
 
-        assert!(!click_rail(&mut menu, &mut cfg, 1));
+        assert!(!click_rail(&mut menu, &mut cfg, &lib, 1));
         menu.advance_ui_clock(PHASE_MS);
         assert!(menu.take_load_ready());
         // Simulate shell failing after consume: Idle setup must accept another start.
         assert!(!menu.transitioning());
-        assert!(!click_rail(&mut menu, &mut cfg, 1));
+        assert!(!click_rail(&mut menu, &mut cfg, &lib, 1));
         assert!(menu.transitioning());
         menu.advance_ui_clock(PHASE_MS);
         assert!(menu.take_load_ready());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gallery_opens_disables_missing_and_returns() {
+        let root = temp_root("gallery-nav");
+        // Synthetic presence only — never real media.
+        let nested = td_mix(&[("inside.bin", b"N")]);
+        let ra2md = td_mix(&[
+            ("cachemd.mix", nested.as_slice()),
+            ("ntrlmd.mix", nested.as_slice()),
+            ("conqmd.mix", nested.as_slice()),
+            ("genermd.mix", nested.as_slice()),
+            ("isogenmd.mix", nested.as_slice()),
+            ("cameomd.mix", nested.as_slice()),
+        ]);
+        let credits = b"Director\r\nProducer\n";
+        write_bytes(
+            &root.join("langmd.mix"),
+            &td_mix(&[
+                ("lang.ini", b"L"),
+                (super::gallery::CREDITS_YURI, credits.as_slice()),
+                (super::gallery::INTRO, b"STUB"),
+            ]),
+        );
+        write_bytes(&root.join("ra2md.mix"), &ra2md);
+        write_bytes(&root.join("multimd.mix"), &td_mix(&[("m.ini", b"M")]));
+        let lib = Library::open(&[root.to_path_buf()], "yuri").expect("open");
+        let mut cfg = base_cfg(&root);
+        let mut menu = Menu::new(&lib, &cfg);
+
+        assert!(!click_rail(&mut menu, &mut cfg, &lib, 3));
+        assert_eq!(menu.page(), "gallery");
+        // Trailer missing → disabled; intro + credits present.
+        assert!(!click_rail(&mut menu, &mut cfg, &lib, 0));
+        assert!(!menu.gallery.playing());
+        // Bad intro stub cannot start a clip session.
+        assert!(!click_rail(&mut menu, &mut cfg, &lib, 1));
+        assert!(!menu.gallery.playing());
+        // Credits text opens a scroll session.
+        assert!(!click_rail(&mut menu, &mut cfg, &lib, 2));
+        assert!(menu.gallery.playing());
+        assert!(!menu.key("Space", &mut cfg));
+        assert!(menu.gallery.paused());
+        assert!(!menu.key("Escape", &mut cfg));
+        assert!(!menu.gallery.playing());
+        assert_eq!(menu.page(), "gallery");
+        // Re-open after abort, then leave via back while idle.
+        assert!(!click_rail(&mut menu, &mut cfg, &lib, 2));
+        assert!(menu.gallery.playing());
+        assert!(!menu.key("Escape", &mut cfg));
+        assert!(!menu.gallery.playing());
+        assert!(!click_rail(&mut menu, &mut cfg, &lib, 8));
+        assert_eq!(menu.page(), "main");
+        assert!(!menu.gallery.playing());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gallery_list_keeps_rail_without_left_status_and_stops_backdrop_for_credits() {
+        let root = temp_root("gallery-credits-ui");
+        let nested = td_mix(&[("inside.bin", b"N")]);
+        let ra2md = td_mix(&[
+            ("cachemd.mix", nested.as_slice()),
+            ("ntrlmd.mix", nested.as_slice()),
+            ("conqmd.mix", nested.as_slice()),
+            ("genermd.mix", nested.as_slice()),
+            ("isogenmd.mix", nested.as_slice()),
+            ("cameomd.mix", nested.as_slice()),
+        ]);
+        let credits = b"{CREDITSTitle}\nAda\tBob\n";
+        write_bytes(
+            &root.join("langmd.mix"),
+            &td_mix(&[
+                ("lang.ini", b"L"),
+                (super::gallery::CREDITS_YURI, credits.as_slice()),
+            ]),
+        );
+        write_bytes(&root.join("ra2md.mix"), &ra2md);
+        write_bytes(&root.join("multimd.mix"), &td_mix(&[("m.ini", b"M")]));
+        // Synthetic CSF only — profile reuse of maps::load_csf.
+        let mut csf = Vec::new();
+        for v in [
+            i32::from_le_bytes(*b"CSF "),
+            3,
+            1,
+            1,
+            0,
+            0,
+        ] {
+            csf.extend_from_slice(&v.to_le_bytes());
+        }
+        csf.extend_from_slice(&i32::from_le_bytes(*b"LABL").to_le_bytes());
+        csf.extend_from_slice(&1i32.to_le_bytes());
+        let label = b"CREDITSTitle";
+        csf.extend_from_slice(&(label.len() as i32).to_le_bytes());
+        csf.extend_from_slice(label);
+        csf.extend_from_slice(&i32::from_le_bytes(*b" RTS").to_le_bytes());
+        let mut inverted = Vec::new();
+        for unit in "名单".encode_utf16() {
+            let [lo, hi] = unit.to_le_bytes();
+            inverted.push(!lo);
+            inverted.push(!hi);
+        }
+        csf.extend_from_slice(&((inverted.len() / 2) as i32).to_le_bytes());
+        csf.extend_from_slice(&inverted);
+        write_bytes(&root.join("ra2md.csf"), &csf);
+
+        let lib = Library::open(&[root.to_path_buf()], "yuri").expect("open");
+        let mut cfg = base_cfg(&root);
+        let mut menu = Menu::new(&lib, &cfg);
+        let mut canvas = Canvas::new();
+
+        assert!(!click_rail(&mut menu, &mut cfg, &lib, 3));
+        assert_eq!(menu.page(), "gallery");
+        menu.draw(&mut canvas, &cfg, (100, 100));
+        assert!(!menu.gallery.playing());
+        // List page keeps rail actions; credits file is probed but not shown as a left table.
+        let rows = menu.gallery.rail_rows();
+        assert_eq!(rows[2].1, "滾動名單");
+        assert!(rows[2].2);
+        assert_eq!(menu.gallery.credits_file(), super::gallery::CREDITS_YURI);
+
+        assert!(!click_rail(&mut menu, &mut cfg, &lib, 2));
+        assert!(menu.gallery.playing());
+        // Full-screen credits path (backdrop decoder already stopped in activate_row).
+        menu.draw(&mut canvas, &cfg, (100, 100));
+        assert!(!menu.key("Escape", &mut cfg));
+        assert!(!menu.gallery.playing());
+        menu.draw(&mut canvas, &cfg, (100, 100));
+        assert_eq!(menu.page(), "gallery");
 
         let _ = fs::remove_dir_all(&root);
     }

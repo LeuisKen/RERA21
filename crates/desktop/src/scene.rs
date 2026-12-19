@@ -2,6 +2,7 @@
 //!
 //! HUD / right panel are drawn by the caller after this function returns.
 
+mod beams;
 mod door;
 mod hazards;
 
@@ -74,6 +75,7 @@ pub fn draw(
     decor.draw_lit(c, land, cam, state, crate::lighting::FrameLight::new(session));
 
     let Some(snap) = Snapshot::from(state) else {
+        art.beams.clear();
         decor.draw_lights(c, land, cam, Some(state));
         fog.draw(c, land, cam, state);
         draw_cursors(c, land, state, input, cam, &[], session);
@@ -84,7 +86,7 @@ pub fn draw(
     let hover = draw_units(c, lib, art, &snap, input, poses, session, land);
     // Living buildings sync lamps here (create / destroy / sell); map posts stay static.
     decor.draw_lights(c, land, cam, Some(state));
-    draw_combat_fx(c, land, cam, &snap);
+    draw_combat_fx(c, land, cam, &snap, art);
     if let Some(s) = session {
         hazards::draw_charges(c, lib, art, &snap, poses, s);
     }
@@ -599,8 +601,18 @@ fn sprite_body_hit(
     a > SHADOW_ALPHA
 }
 
-fn draw_combat_fx(c: &mut Canvas, land: &Terrain, cam: (i32, i32), snap: &Snapshot<'_>) {
+fn draw_combat_fx(
+    c: &mut Canvas,
+    land: &Terrain,
+    cam: (i32, i32),
+    snap: &Snapshot<'_>,
+    art: &mut Art,
+) {
     for shot in snap.shots {
+        if shot.beam.is_some() {
+            // Pulsed RGB beam replaces the ordinary tracer; retained on `art.beams`.
+            continue;
+        }
         let a = cell_to_screen(land, cam, shot.x, shot.y);
         let b = cell_to_screen(land, cam, shot.tx, shot.ty);
         match shot.style {
@@ -615,6 +627,7 @@ fn draw_combat_fx(c: &mut Canvas, land: &Terrain, cam: (i32, i32), snap: &Snapsh
             }
         }
     }
+    beams::sync_and_draw(c, land, cam, snap, art);
     for hit in snap.impacts {
         // Prefer impact cell (tx,ty); fall back to origin if identical zeros only.
         let (ix, iy) = (hit.tx, hit.ty);
@@ -1946,6 +1959,176 @@ mod tests {
         }
         let snap = Snapshot::from(&state).expect("state");
         assert_eq!(snap.tick, 42);
+    }
+
+    #[test]
+    fn pulsed_beam_replaces_tracer_and_outlives_fire_tick() {
+        let mut art = Art::bare_beams_with_art_ini(
+            rera21_assets::ini::Ini::parse(b"[DESO]\nPrimaryFireFLH=0,0,120\n").unwrap(),
+        );
+        let land = crate::terrain::test_terrain_with_map(
+            8,
+            8,
+            [0, 0, 8, 8],
+            vec![(1, 1, 0, 13), (5, 1, 0, 13)],
+        );
+        let beam_shot = ShotDto {
+            from: 1,
+            to: 2,
+            x: 1,
+            y: 1,
+            tx: 5,
+            ty: 1,
+            tick: 3,
+            flight: 0,
+            style: 0,
+            anim: String::new(),
+            beam: Some([0, 220, 40]),
+            slot: 0,
+            yaw32: 0,
+            hull_yaw32: 0,
+        };
+        let mut state = state_with(vec![unit(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1, "DESO")], vec![]);
+        if let BattleResponse::State {
+            tick, shots, ..
+        } = &mut state
+        {
+            *tick = 3;
+            *shots = Box::new(vec![beam_shot.clone()]);
+        }
+        let snap = Snapshot::from(&state).expect("state");
+        let mut c = Canvas::new();
+        let before = c.pixels.clone();
+        draw_combat_fx(&mut c, &land, (0, 0), &snap, &mut art);
+        assert_ne!(c.pixels, before, "beam must paint on fire tick");
+        // Ordinary tracer colour must not be used when beam RGB is set.
+        let painted_tracer = c.pixels.chunks_exact(4).any(|p| p == TRACER);
+        assert!(!painted_tracer);
+        // Fire-time PrimaryFireFLH vertical is frozen on the retained beam (not feet).
+        assert_eq!(art.beams.len, 1);
+        assert_eq!(art.beams.entries[0].oy, 120);
+        // Foot cell projection still matches Terrain::world; muzzle lifts above it.
+        let src_z = land.z_at(1, 1);
+        let dst_z = land.z_at(5, 1);
+        let src3 = crate::art::beam_muzzle_world3(1, 1, src_z, 0, 120, 0);
+        let dst3 = crate::art::beam_cell_world3(5, 1, dst_z);
+        let foot = crate::art::beam_cell_world3(1, 1, src_z);
+        assert!(
+            crate::art::beam_world3_to_iso(src3.0, src3.1, src3.2).1
+                < crate::art::beam_world3_to_iso(foot.0, foot.1, foot.2).1
+        );
+        assert_eq!(
+            crate::art::beam_world3_to_iso(dst3.0, dst3.1, dst3.2),
+            land.world(5, 1)
+        );
+
+        // Later ticks: shot list empty, retained beam still draws until life ends.
+        if let BattleResponse::State {
+            tick, shots, ..
+        } = &mut state
+        {
+            *tick = 3 + crate::art::BEAM_LIFE_TICKS - 1;
+            *shots = Box::new(Vec::new());
+        }
+        let snap = Snapshot::from(&state).expect("state");
+        let mut mid = Canvas::new();
+        draw_combat_fx(&mut mid, &land, (0, 0), &snap, &mut art);
+        assert_ne!(mid.pixels, before, "beam must persist within life");
+
+        if let BattleResponse::State { tick, .. } = &mut state {
+            *tick = 3 + crate::art::BEAM_LIFE_TICKS;
+        }
+        let snap = Snapshot::from(&state).expect("state");
+        let mut done = Canvas::new();
+        draw_combat_fx(&mut done, &land, (0, 0), &snap, &mut art);
+        assert_eq!(done.pixels, before, "beam must clear after life");
+        assert_eq!(art.beams.len, 0);
+
+        // A batched step can still report a shot from its first tick.
+        if let BattleResponse::State { shots, .. } = &mut state {
+            shots.push(beam_shot);
+        }
+        let snap = Snapshot::from(&state).expect("state");
+        for _ in 0..2 {
+            draw_combat_fx(&mut done, &land, (0, 0), &snap, &mut art);
+            assert_eq!(art.beams.len, 0);
+            assert_eq!(done.pixels, before);
+        }
+    }
+
+    #[test]
+    fn pulsed_beams_isolated_across_two_art_battles() {
+        let land = crate::terrain::test_terrain_with_map(
+            8,
+            8,
+            [0, 0, 8, 8],
+            vec![(1, 1, 0, 13), (5, 1, 0, 13)],
+        );
+        let mut art_a = Art::bare_beams_host();
+        let mut art_b = Art::bare_beams_host();
+        let shot_a = ShotDto {
+            from: 1,
+            to: 2,
+            x: 1,
+            y: 1,
+            tx: 5,
+            ty: 1,
+            tick: 4,
+            flight: 0,
+            style: 0,
+            anim: String::new(),
+            beam: Some([0, 255, 0]),
+            slot: 0,
+            yaw32: 0,
+            hull_yaw32: 0,
+        };
+        let shot_b = ShotDto {
+            from: 3,
+            to: 4,
+            x: 1,
+            y: 1,
+            tx: 5,
+            ty: 1,
+            tick: 4,
+            flight: 0,
+            style: 0,
+            anim: String::new(),
+            beam: Some([255, 0, 0]),
+            slot: 0,
+            yaw32: 0,
+            hull_yaw32: 0,
+        };
+        let mut state_a = state_with(vec![], vec![]);
+        if let BattleResponse::State {
+            tick, shots, ..
+        } = &mut state_a
+        {
+            *tick = 4;
+            *shots = Box::new(vec![shot_a]);
+        }
+        let mut state_b = state_with(vec![], vec![]);
+        if let BattleResponse::State {
+            tick, shots, ..
+        } = &mut state_b
+        {
+            *tick = 4;
+            *shots = Box::new(vec![shot_b]);
+        }
+        let snap_a = Snapshot::from(&state_a).expect("a");
+        let snap_b = Snapshot::from(&state_b).expect("b");
+        let mut ca = Canvas::new();
+        let mut cb = Canvas::new();
+        draw_combat_fx(&mut ca, &land, (0, 0), &snap_a, &mut art_a);
+        draw_combat_fx(&mut cb, &land, (0, 0), &snap_b, &mut art_b);
+        assert_eq!(art_a.beams.len, 1);
+        assert_eq!(art_b.beams.len, 1);
+        assert_eq!(art_a.beams.entries[0].color, [0, 255, 0]);
+        assert_eq!(art_b.beams.entries[0].color, [255, 0, 0]);
+        // Clearing battle A must not touch battle B.
+        art_a.beams.clear();
+        assert_eq!(art_a.beams.len, 0);
+        assert_eq!(art_b.beams.len, 1);
+        assert_eq!(art_b.beams.entries[0].color, [255, 0, 0]);
     }
 
     #[test]

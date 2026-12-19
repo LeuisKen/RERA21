@@ -5,14 +5,15 @@ mod radar;
 mod radar_events;
 
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use cameo::{
     build_cameo_title, cameo_clock_frame, cameo_queue_overlay, cameo_status_word,
-    ensure_cameo_rules_meta, fallback_sort_key, guess_cameo_shp, hold_label_offset, hover_tip_box,
-    normalize_type_id, quantity_label_offset, ready_label_offset, reconcile_catalog_items,
-    resolve_cameo_shp_name, same_type_id, show_cameo_quantity, sort_key_for_card,
-    support_cameo_title, CameoRulesMeta, CameoStripOrder, TAB_DEFENSE, TAB_INFANTRY,
-    TAB_STRUCTURES, TAB_VEHICLE, TICKS_PER_SECOND,
+    clamp_cameo_page_offset, ensure_cameo_rules_meta, fallback_sort_key, guess_cameo_shp,
+    hold_label_offset, hover_tip_box, hover_tip_text_max_w, normalize_type_id,
+    quantity_label_offset, ready_label_offset, reconcile_catalog_items, resolve_cameo_shp_name,
+    same_type_id, show_cameo_quantity, sort_key_for_card, support_cameo_title, CameoRulesMeta,
+    CameoStripOrder, TAB_DEFENSE, TAB_INFANTRY, TAB_STRUCTURES, TAB_VEHICLE, TICKS_PER_SECOND,
 };
 use radar::{draw_radar_contents, radar_display_online, RadarShroudCache, VisionSnap};
 use radar_events::{marker_flash_color, RadarEventState, CUE_RADAR_EVENT};
@@ -85,6 +86,11 @@ const COLOR_BADGE_BG: [u8; 4] = [0, 0, 0, 128];
 const CLOCK_ALPHA_NUM: u16 = 1;
 const CLOCK_ALPHA_DEN: u16 = 2;
 const CAMEO_BADGE_SIZE: u32 = 10;
+const TIP_FONT_SIZE: u32 = 12;
+const TIP_PAD_X: i32 = 6;
+const TIP_PAD_Y: i32 = 4;
+const TIP_SHOW_DELAY: Duration = Duration::from_secs(1);
+const TIP_HIDE_AFTER: Duration = Duration::from_secs(10);
 
 const CHROME_NAMES: &[&str] = &[
     "credits.shp",
@@ -123,6 +129,17 @@ pub struct Hud {
     assets: Option<HudAssets>,
     hits: Vec<HitRegion>,
     tip: String,
+    /// Last painted tip plate in canvas pixels; `None` while tip is hidden.
+    tip_bounds: Option<(i32, i32, i32, i32)>,
+    /// Stable hover identity (ignores live title text such as timers).
+    tip_hover_id: TipHoverId,
+    tip_hover_at: Option<Instant>,
+    tip_shown_at: Option<Instant>,
+    tip_last_pos: Option<(i32, i32)>,
+    /// After click / 10s auto-hide: stay quiet until the pointer moves.
+    tip_suppress: bool,
+    /// Test clock; `None` uses wall `Instant::now()`.
+    tip_clock: Option<Instant>,
     icon_flashes: HashMap<String, u32>,
     last_cue_seq: u32,
     side: u8,
@@ -181,6 +198,16 @@ struct HitRegion {
     type_id: String,
     title: String,
     catch_all: bool,
+}
+
+/// Tip hover identity without per-frame `format!` / normalize allocations.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum TipHoverId {
+    #[default]
+    None,
+    Build(String),
+    Support(usize),
+    Other(i32, i32),
 }
 
 struct ShpArt {
@@ -588,33 +615,21 @@ impl Hud {
             self.draw_menu_overlay(c, speed, input.hover);
         }
 
-        // Copy only geometry + title when needed — never clone the whole HitRegion per frame.
-        // Keep `tip` across frames while the same title is hovered (skip re-clone).
-        let tip_snap = self.hit_at(input.hover.0, input.hover.1).and_then(|h| {
-            if h.catch_all {
-                return None;
-            }
-            let title = if h.title.is_empty() {
+        // Hover outline always; tip text waits real-time delay / auto-hide.
+        // Geometry only here — identity / title resolved inside update without
+        // per-frame format, normalize, or title clone unless they actually change.
+        let tip_geom = self.hit_at(input.hover.0, input.hover.1).and_then(|h| {
+            if h.catch_all || h.title.is_empty() {
                 None
-            } else if self.tip == h.title {
-                Some(None)
             } else {
-                Some(Some(h.title.clone()))
-            };
-            Some((h.x, h.y, h.w, h.h, title))
-        });
-        if let Some((hx, hy, hw, hh, title)) = tip_snap {
-            c.outline(hx, hy, hw, hh, COLOR_HOVER);
-            if let Some(new_title) = title {
-                if let Some(text) = new_title {
-                    self.tip = text;
-                }
-                draw_hover_tip(c, &self.tip, hx, hy, hw, hh);
-            } else if !self.tip.is_empty() {
-                self.tip.clear();
+                Some((h.x, h.y, h.w, h.h))
             }
-        } else if !self.tip.is_empty() {
-            self.tip.clear();
+        });
+        if let Some((hx, hy, hw, hh)) = tip_geom {
+            c.outline(hx, hy, hw, hh, COLOR_HOVER);
+            self.update_hover_tip(c, input.hover, hx, hy, hw, hh);
+        } else {
+            self.clear_hover_tip_state();
         }
 
         match &input.mode {
@@ -642,6 +657,7 @@ impl Hud {
         cam: &mut (i32, i32),
     ) -> Option<Request> {
         input.hover = (x, y);
+        self.hide_tip_on_click();
 
         if self.menu {
             if !self
@@ -925,12 +941,113 @@ impl Hud {
             "ready_label": ready_label,
             "hold_label": hold_label,
             "cards": cards,
-            "tip": self.tip
+            "tip": self.tip,
+            "tip_bounds": self.tip_bounds.map(|(x, y, w, h)| vec![x, y, w, h])
         })
     }
 
     fn push_hit(&mut self, hit: HitRegion) {
         self.hits.push(hit);
+    }
+
+    fn tip_now(&self) -> Instant {
+        self.tip_clock.unwrap_or_else(Instant::now)
+    }
+
+    fn clear_hover_tip_state(&mut self) {
+        self.tip.clear();
+        self.tip_bounds = None;
+        self.tip_hover_id = TipHoverId::None;
+        self.tip_hover_at = None;
+        self.tip_shown_at = None;
+        self.tip_last_pos = None;
+        self.tip_suppress = false;
+    }
+
+    fn hide_tip_on_click(&mut self) {
+        self.tip.clear();
+        self.tip_bounds = None;
+        self.tip_shown_at = None;
+        self.tip_suppress = true;
+    }
+
+    fn update_hover_tip(
+        &mut self,
+        c: &mut Canvas,
+        hover: (i32, i32),
+        hx: i32,
+        hy: i32,
+        hw: i32,
+        hh: i32,
+    ) {
+        let now = self.tip_now();
+        let moved = self.tip_last_pos != Some(hover);
+        let (key_changed, new_id) = match self.hit_at(hover.0, hover.1) {
+            Some(h) if !h.catch_all && !h.title.is_empty() => {
+                if tip_hover_matches(&self.tip_hover_id, h) {
+                    (false, None)
+                } else {
+                    (true, Some(tip_hover_id_from(h)))
+                }
+            }
+            _ => (true, Some(TipHoverId::None)),
+        };
+        // Pointer move or new control restarts the real-time delay / hide window.
+        if moved || key_changed {
+            self.tip_suppress = false;
+            self.tip_last_pos = Some(hover);
+            if let Some(id) = new_id {
+                self.tip_hover_id = id;
+            }
+            self.tip_hover_at = Some(now);
+            self.tip_shown_at = None;
+            self.tip.clear();
+            self.tip_bounds = None;
+        }
+
+        if self.tip_suppress {
+            return;
+        }
+
+        let hover_at = self.tip_hover_at.unwrap_or(now);
+        if now.saturating_duration_since(hover_at) < TIP_SHOW_DELAY {
+            return;
+        }
+
+        let shown_at = match self.tip_shown_at {
+            Some(t) => t,
+            None => {
+                self.tip_shown_at = Some(now);
+                now
+            }
+        };
+        if now.saturating_duration_since(shown_at) >= TIP_HIDE_AFTER {
+            self.tip.clear();
+            self.tip_bounds = None;
+            self.tip_shown_at = None;
+            self.tip_suppress = true;
+            return;
+        }
+
+        // Title may refresh (support timer) without resetting the stay window.
+        // Clone only when the visible text actually changes.
+        let title_update = match self.hit_at(hover.0, hover.1) {
+            Some(h) if !h.catch_all && !h.title.is_empty() => {
+                if self.tip == h.title {
+                    None
+                } else {
+                    Some(h.title.clone())
+                }
+            }
+            _ => {
+                self.clear_hover_tip_state();
+                return;
+            }
+        };
+        if let Some(title) = title_update {
+            self.tip = title;
+        }
+        self.tip_bounds = Some(draw_hover_tip(c, &self.tip, hx, hy, hw, hh));
     }
 
     fn hit_at(&self, x: i32, y: i32) -> Option<&HitRegion> {
@@ -1239,10 +1356,8 @@ impl Hud {
             )
         };
         let total = support_items.len() + items.len();
-        let max_offset = total.saturating_sub(slots);
-        if self.page_offset > max_offset {
-            self.page_offset = max_offset - (max_offset % CAMEO_COLUMNS);
-        }
+        self.page_offset =
+            clamp_cameo_page_offset(self.page_offset, total, slots, CAMEO_COLUMNS);
         let (ready_word, hold_word) = self.cameo_status_labels();
 
         for slot in 0..slots {
@@ -1340,10 +1455,8 @@ impl Hud {
         ch: i32,
         support: &[SupportView],
     ) {
-        let max_offset = support.len().saturating_sub(slots);
-        if self.page_offset > max_offset {
-            self.page_offset = max_offset - (max_offset % CAMEO_COLUMNS);
-        }
+        self.page_offset =
+            clamp_cameo_page_offset(self.page_offset, support.len(), slots, CAMEO_COLUMNS);
         for slot in 0..slots {
             let col = (slot % CAMEO_COLUMNS) as i32;
             let row = (slot / CAMEO_COLUMNS) as i32;
@@ -1768,9 +1881,33 @@ fn draw_quantity_label(c: &mut Canvas, label: &str, x: i32, y: i32, cw: i32) {
 }
 
 /// CJK-capable tip beside the hovered control (battle side), never covering the card.
-fn draw_hover_tip(c: &mut Canvas, tip: &str, hit_x: i32, hit_y: i32, hit_w: i32, hit_h: i32) {
-    let (x, y, w, h) = hover_tip_box(hit_x, hit_y, hit_w, hit_h, BATTLE_W, CANVAS_H);
-    crate::menu::font::label_wrap(c, tip, x, y, w, h, 12, COLOR_GOLD);
+/// Plate size follows measured wrap; returns painted bounds for debug snapshots.
+fn draw_hover_tip(
+    c: &mut Canvas,
+    tip: &str,
+    hit_x: i32,
+    hit_y: i32,
+    hit_w: i32,
+    hit_h: i32,
+) -> (i32, i32, i32, i32) {
+    let max_text_w = hover_tip_text_max_w(hit_x, BATTLE_W);
+    let (cw, ch) = crate::menu::font::measure_wrap(tip, max_text_w, TIP_FONT_SIZE);
+    let (x, y, w, h) = hover_tip_box(hit_x, hit_y, hit_w, hit_h, cw, ch, BATTLE_W, CANVAS_H);
+    c.rect(x, y, w, h, COLOR_PANEL);
+    c.outline(x, y, w, h, COLOR_PANEL_EDGE);
+    let text_w = (w - TIP_PAD_X * 2).max(1);
+    let text_h = (h - TIP_PAD_Y * 2).max(1);
+    crate::menu::font::label_wrap(
+        c,
+        tip,
+        x + TIP_PAD_X,
+        y + TIP_PAD_Y,
+        text_w,
+        text_h,
+        TIP_FONT_SIZE,
+        COLOR_GOLD,
+    );
+    (x, y, w, h)
 }
 
 fn scale_image_alpha(img: &mut Image, num: u16, den: u16) {
@@ -1785,6 +1922,28 @@ fn scale_image_alpha(img: &mut Image, num: u16, den: u16) {
 
 fn contains(hit: &HitRegion, x: i32, y: i32) -> bool {
     x >= hit.x && y >= hit.y && x < hit.x + hit.w && y < hit.y + hit.h
+}
+
+/// Stable tip identity — ignores live title text (cost / timer lines).
+fn tip_hover_id_from(hit: &HitRegion) -> TipHoverId {
+    match hit.kind {
+        HitKind::Build { .. } => TipHoverId::Build(hit.type_id.clone()),
+        HitKind::Support { index, .. } => TipHoverId::Support(index),
+        _ => TipHoverId::Other(hit.x, hit.y),
+    }
+}
+
+fn tip_hover_matches(id: &TipHoverId, hit: &HitRegion) -> bool {
+    match (id, &hit.kind) {
+        (TipHoverId::Build(stored), HitKind::Build { .. }) => same_type_id(stored, &hit.type_id),
+        (TipHoverId::Support(stored), HitKind::Support { index, .. }) => *stored == *index,
+        (TipHoverId::Other(x, y), kind)
+            if !matches!(kind, HitKind::Build { .. } | HitKind::Support { .. }) =>
+        {
+            *x == hit.x && *y == hit.y
+        }
+        _ => false,
+    }
 }
 
 fn point_in_box(p: (i32, i32), box_: (i32, i32, i32, i32)) -> bool {
@@ -2139,7 +2298,9 @@ fn icon_flash_active(flashes: &mut HashMap<String, u32>, type_id: &str, tick: u3
 
 #[cfg(test)]
 mod tests {
-    use super::cameo::{sidebar_tab, type_in_tab_queues, TAB_AIRCRAFT};
+    use super::cameo::{
+        cameo_page_max_offset, hover_tip_right, sidebar_tab, type_in_tab_queues, TAB_AIRCRAFT,
+    };
     use super::*;
     use crate::input::Input;
     use rera21_assets::map::Map;
@@ -2150,6 +2311,41 @@ mod tests {
     use std::io::Write;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    /// Arm wall-clock tip timing so tests do not sleep a real second.
+    fn settle_hover_tip(
+        hud: &mut Hud,
+        canvas: &mut Canvas,
+        lib: &Library,
+        state: &BattleResponse,
+        input: &Input,
+        land: &Terrain,
+    ) {
+        let t0 = hud.tip_clock.unwrap_or_else(Instant::now);
+        hud.tip_clock = Some(t0);
+        hud.draw(canvas, lib, state, input, 4, land, (0, 0));
+        assert!(
+            hud.tip.is_empty(),
+            "tip must stay hidden during the 1s delay"
+        );
+        hud.tip_clock = Some(t0 + TIP_SHOW_DELAY);
+        *canvas = Canvas::new();
+        hud.draw(canvas, lib, state, input, 4, land, (0, 0));
+    }
+
+    /// Slot count for the 8×8 chrome sheets produced by [`test_lib`].
+    fn test_lib_cameo_slots() -> usize {
+        let credits_h = CREDITS_FALLBACK_H;
+        let top_h = 32;
+        let radar_h = 8;
+        let side1_h = 8;
+        let side2_h = 8;
+        let side3_h = 8;
+        let first_repeater_y = credits_h + top_h + radar_h + side1_h;
+        let repeater_count = ((CANVAS_H - first_repeater_y - side3_h) / side2_h).max(0) as usize;
+        2 * repeater_count
+    }
 
     fn push_u16(buf: &mut Vec<u8>, v: u16) {
         buf.extend_from_slice(&v.to_le_bytes());
@@ -2472,12 +2668,12 @@ mod tests {
         let mut canvas = Canvas::new();
 
         input.hover = (MENU_CONTRACT_X, MENU_CONTRACT_Y);
-        hud.draw(&mut canvas, &lib, &state, &input, 4, &land, (0, 0));
+        settle_hover_tip(&mut hud, &mut canvas, &lib, &state, &input, &land);
         assert_eq!(hud.tip, "暂停菜单");
 
         input.hover = (PAUSE_CONTRACT_X, PAUSE_CONTRACT_Y);
         canvas = Canvas::new();
-        hud.draw(&mut canvas, &lib, &state, &input, 4, &land, (0, 0));
+        settle_hover_tip(&mut hud, &mut canvas, &lib, &state, &input, &land);
         assert_eq!(hud.tip, "暂停/继续");
 
         let _ = fs::remove_dir_all(&root);
@@ -3645,16 +3841,81 @@ mod tests {
 
         input.hover = (tip_hit.0 + 1, tip_hit.1 + 1);
         canvas = Canvas::new();
-        hud.draw(&mut canvas, &lib, &state, &input, 4, &land, (0, 0));
+        settle_hover_tip(&mut hud, &mut canvas, &lib, &state, &input, &land);
         assert_eq!(hud.tip, tip_title);
-        let (tx, _ty, tw, _th) = hover_tip_box(
-            tip_hit.0, tip_hit.1, tip_hit.2, tip_hit.3, BATTLE_W, CANVAS_H,
-        );
+        let (bx, _by, bw, _bh) = hud.tip_bounds.expect("tip plate bounds");
         assert!(
-            tx + tw <= tip_hit.0 - 8,
+            bx + bw <= tip_hit.0 - 6,
             "hover tip must sit clear of the card"
         );
-        assert!(tx + tw <= BATTLE_W, "hover tip stays in the battle strip");
+        assert_eq!(
+            bx + bw,
+            hover_tip_right(tip_hit.0, BATTLE_W),
+            "hover tip right edge follows card/sidebar clamp"
+        );
+        assert!(bx + bw <= BATTLE_W, "hover tip stays in the battle strip");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dual_column_hover_tips_share_sidebar_edge_and_short_width() {
+        let (root, lib) = test_lib();
+        let land = empty_land(&lib);
+        let catalog = vec![vehicle_card("MTNK", true), vehicle_card("HTNK", true)];
+        let state = state_with_queues(catalog, None, Vec::new());
+        let mut hud = Hud {
+            active_tab: TAB_VEHICLE,
+            catalog_tab_ready: true,
+            ..Hud::default()
+        };
+        let mut input = Input::default();
+        let mut canvas = Canvas::new();
+        hud.draw(&mut canvas, &lib, &state, &input, 4, &land, (0, 0));
+
+        let builds: Vec<_> = hud
+            .hits
+            .iter()
+            .filter(|h| matches!(h.kind, HitKind::Build { .. }))
+            .cloned()
+            .collect();
+        assert!(builds.len() >= 2, "need both cameo columns");
+        let left = &builds[0];
+        let right = &builds[1];
+        assert!(left.x < right.x, "column 0 then column 1");
+        assert_eq!(right.x - left.x, left.w + CAMEO_COLUMN_GAP);
+
+        // Left column tip.
+        input.hover = (left.x + 1, left.y + 1);
+        canvas = Canvas::new();
+        settle_hover_tip(&mut hud, &mut canvas, &lib, &state, &input, &land);
+        let left_bounds = hud.tip_bounds.expect("left tip");
+        let left_max = hover_tip_text_max_w(left.x, BATTLE_W);
+        let (lcw, lch) = crate::menu::font::measure_wrap(&hud.tip, left_max, TIP_FONT_SIZE);
+        let left_expect =
+            hover_tip_box(left.x, left.y, left.w, left.h, lcw, lch, BATTLE_W, CANVAS_H);
+        assert_eq!(left_bounds, left_expect);
+        assert_eq!(left_bounds.0 + left_bounds.2, BATTLE_W);
+        assert!(left_bounds.0 + left_bounds.2 <= left.x - 6);
+        assert_eq!(left_bounds.2, lcw + TIP_PAD_X * 2);
+        assert!(left_bounds.2 < 200);
+
+        // Right column tip — same seam, content-sized width.
+        input.hover = (right.x + 1, right.y + 1);
+        canvas = Canvas::new();
+        settle_hover_tip(&mut hud, &mut canvas, &lib, &state, &input, &land);
+        let right_bounds = hud.tip_bounds.expect("right tip");
+        let right_max = hover_tip_text_max_w(right.x, BATTLE_W);
+        let (rcw, rch) = crate::menu::font::measure_wrap(&hud.tip, right_max, TIP_FONT_SIZE);
+        let right_expect =
+            hover_tip_box(right.x, right.y, right.w, right.h, rcw, rch, BATTLE_W, CANVAS_H);
+        assert_eq!(right_bounds, right_expect);
+        assert_eq!(right_bounds.0 + right_bounds.2, BATTLE_W);
+        assert!(right_bounds.0 + right_bounds.2 <= right.x - 6);
+        assert_eq!(right_bounds.2, rcw + TIP_PAD_X * 2);
+        assert!(right_bounds.2 < 200);
+        assert_eq!(hover_tip_right(left.x, BATTLE_W), BATTLE_W);
+        assert_eq!(hover_tip_right(right.x, BATTLE_W), BATTLE_W);
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -4813,7 +5074,7 @@ mod tests {
         // Hover outline tip for production card.
         input.hover = (builds[1].x + 1, builds[1].y + 1);
         canvas = Canvas::new();
-        hud.draw(&mut canvas, &lib, &state, &input, 4, &land, (0, 0));
+        settle_hover_tip(&mut hud, &mut canvas, &lib, &state, &input, &land);
         assert!(
             hud.tip.contains("MTNK"),
             "hovered production cameo must set tip"
@@ -4930,7 +5191,7 @@ mod tests {
 
         input.hover = hover_mtnk;
         canvas = Canvas::new();
-        hud.draw(&mut canvas, &lib, &state, &input, 4, &land, (0, 0));
+        settle_hover_tip(&mut hud, &mut canvas, &lib, &state, &input, &land);
         assert!(hud.tip.contains("Grizzly Tank"));
         assert!(!hud.tip.contains("MTNK"));
 
@@ -4970,7 +5231,7 @@ mod tests {
 
         input.hover = (hold.x + 1, hold.y + 1);
         canvas = Canvas::new();
-        hud.draw(&mut canvas, &lib, &state, &input, 4, &land, (0, 0));
+        settle_hover_tip(&mut hud, &mut canvas, &lib, &state, &input, &land);
         assert_eq!(hud.tip, "Nuke\nHOLD 0:03");
 
         let _ = fs::remove_dir_all(&root);
@@ -5032,14 +5293,33 @@ mod tests {
 
         input.hover = (tip_hit.0 + 1, tip_hit.1 + 1);
         canvas = Canvas::new();
-        hud.draw(&mut canvas, &lib, &state, &input, 4, &land, (0, 0));
+        settle_hover_tip(&mut hud, &mut canvas, &lib, &state, &input, &land);
         assert!(hud.tip.contains("灰熊坦克"));
         assert!(hud.tip.contains('\n'));
-        let (tx, ty, tip_w, tip_h) = hover_tip_box(
-            tip_hit.0, tip_hit.1, tip_hit.2, tip_hit.3, BATTLE_W, CANVAS_H,
+        let (tx, ty, tip_w, tip_h) = hud.tip_bounds.expect("measured tip plate");
+        // Sidebar cameo: plate pins to battle/sidebar seam, not hit_x-6 (would cover chrome).
+        assert_eq!(
+            tx + tip_w,
+            BATTLE_W,
+            "short tip hugs sidebar outer edge"
         );
-        assert!(tx + tip_w <= tip_hit.0 - 8);
-        assert!(ty >= 8 && ty + tip_h <= CANVAS_H - 8);
+        assert!(tx + tip_w <= tip_hit.0 - 6, "tip never covers the icon");
+        assert_eq!(
+            hover_tip_right(tip_hit.0, BATTLE_W),
+            BATTLE_W,
+            "sidebar card clamps tip right to battle_w"
+        );
+        let max_text_w = hover_tip_text_max_w(tip_hit.0, BATTLE_W);
+        let (cw, ch) = crate::menu::font::measure_wrap(&hud.tip, max_text_w, TIP_FONT_SIZE);
+        let expected =
+            hover_tip_box(tip_hit.0, tip_hit.1, tip_hit.2, tip_hit.3, cw, ch, BATTLE_W, CANVAS_H);
+        assert_eq!(
+            (tx, ty, tip_w, tip_h),
+            expected,
+            "painted bounds match measured short-text plate"
+        );
+        assert!(tip_w < 200, "short tip must not use the max tip width");
+        assert_eq!(tip_w, cw + TIP_PAD_X * 2, "plate width = content + pad");
         // Tip is no longer pinned to the invisible bottom-left ASCII strip.
         assert!(ty < CANVAS_H - 40 || tx > 40);
 
@@ -5113,7 +5393,7 @@ mod tests {
         let mtnk = find_build_hit(&hud, "MTNK");
         input.hover = (mtnk.x + 1, mtnk.y + 1);
         canvas = Canvas::new();
-        hud.draw(&mut canvas, &lib, &state, &input, 4, &land, (0, 0));
+        settle_hover_tip(&mut hud, &mut canvas, &lib, &state, &input, &land);
         assert!(!hud.tip.is_empty());
         assert_eq!(
             hud.hits
@@ -5230,5 +5510,190 @@ mod tests {
             hud.cameo_strips.strip(TAB_VEHICLE).is_empty(),
             "clamp-to-allied side change clears strips"
         );
+    }
+
+    #[test]
+    fn dual_column_last_odd_card_pages_into_view() {
+        let (root, lib) = test_lib();
+        let land = empty_land(&lib);
+        let slots = test_lib_cameo_slots();
+        assert!(slots >= 4 && slots % 2 == 0);
+        let total = slots + 1;
+        let catalog: Vec<Card> = (0..total)
+            .map(|i| vehicle_card(&format!("V{i:03}"), true))
+            .collect();
+        let last_id = format!("V{:03}", total - 1);
+        let state = state_with_queues(catalog, None, Vec::new());
+        let mut hud = Hud {
+            active_tab: TAB_VEHICLE,
+            catalog_tab_ready: true,
+            ..Hud::default()
+        };
+        let input = Input::default();
+        let mut canvas = Canvas::new();
+
+        let max = cameo_page_max_offset(total, slots, CAMEO_COLUMNS);
+        assert_eq!(max, 2, "odd overflow must ceil-align to one column step");
+
+        hud.page_offset = 0;
+        hud.draw(&mut canvas, &lib, &state, &input, 4, &land, (0, 0));
+        assert!(
+            hud.hits
+                .iter()
+                .filter(|h| matches!(h.kind, HitKind::Build { .. }))
+                .all(|h| !same_type_id(&h.type_id, &last_id)),
+            "last odd card must start off-page"
+        );
+
+        hud.page_offset = max;
+        canvas = Canvas::new();
+        hud.draw(&mut canvas, &lib, &state, &input, 4, &land, (0, 0));
+        assert_eq!(hud.page_offset, max);
+        assert!(
+            hud.hits
+                .iter()
+                .any(|h| matches!(h.kind, HitKind::Build { .. }) && same_type_id(&h.type_id, &last_id)),
+            "page-down must reveal the last odd production card"
+        );
+
+        hud.page_offset = max + CAMEO_COLUMNS;
+        canvas = Canvas::new();
+        hud.draw(&mut canvas, &lib, &state, &input, 4, &land, (0, 0));
+        assert_eq!(hud.page_offset, max, "overscroll clamps to reachable offset");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mixed_support_production_odd_page_and_tip_timing() {
+        let (root, lib) = test_lib();
+        let land = empty_land(&lib);
+        let slots = test_lib_cameo_slots();
+        let support_n = 3;
+        let prod_n = slots - support_n + 1; // total = slots + 1 (odd overflow)
+        let catalog: Vec<Card> = (0..prod_n)
+            .map(|i| {
+                let mut card = structures_card(&format!("B{i:03}"));
+                card.tab = TAB_DEFENSE;
+                card
+            })
+            .collect();
+        let last_prod = format!("B{:03}", prod_n - 1);
+        let mut state = state_with_queues(catalog, None, Vec::new());
+        if let BattleResponse::State { support, .. } = &mut state {
+            *support = Some(
+                (0..support_n)
+                    .map(|i| {
+                        support_view(
+                            &format!("S{i}"),
+                            "GAPOWR",
+                            if i == 1 { 45 } else { 0 },
+                            150,
+                            i == 0,
+                            i == 1,
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice(),
+            );
+        }
+        let mut hud = Hud {
+            active_tab: TAB_DEFENSE,
+            catalog_tab_ready: true,
+            ..Hud::default()
+        };
+        let mut input = Input::default();
+        let mut canvas = Canvas::new();
+        let mut speed = 4u32;
+        let mut cam = (0, 0);
+
+        let total = support_n + prod_n;
+        let max = cameo_page_max_offset(total, slots, CAMEO_COLUMNS);
+        assert_eq!(max, 2);
+
+        hud.page_offset = max;
+        hud.draw(&mut canvas, &lib, &state, &input, 4, &land, (0, 0));
+        assert!(
+            hud.hits
+                .iter()
+                .any(|h| matches!(h.kind, HitKind::Build { .. }) && same_type_id(&h.type_id, &last_prod)),
+            "mixed strip must page the last odd production card"
+        );
+
+        // Tip timing uses the on-page support row (page back to the head).
+        hud.page_offset = 0;
+        canvas = Canvas::new();
+        hud.draw(&mut canvas, &lib, &state, &input, 4, &land, (0, 0));
+        let hold = support_hit_for(&hud, "S1");
+        input.hover = (hold.x + 2, hold.y + 2);
+        let t0 = Instant::now();
+        hud.tip_clock = Some(t0);
+        canvas = Canvas::new();
+        hud.draw(&mut canvas, &lib, &state, &input, 4, &land, (0, 0));
+        assert!(hud.tip.is_empty());
+        assert!(hud.tip_bounds.is_none());
+
+        hud.tip_clock = Some(t0 + TIP_SHOW_DELAY);
+        canvas = Canvas::new();
+        hud.draw(&mut canvas, &lib, &state, &input, 4, &land, (0, 0));
+        assert!(hud.tip.contains("HOLD"));
+        let bounds = hud.tip_bounds.expect("support tip plate");
+        assert!(bounds.0 + bounds.2 <= hold.x - 6);
+        assert!(bounds.0 + bounds.2 <= BATTLE_W);
+
+        let report = hud.report_controls();
+        assert_eq!(report["tip"], hud.tip);
+        assert_eq!(
+            report["tip_bounds"],
+            serde_json::json!([bounds.0, bounds.1, bounds.2, bounds.3])
+        );
+
+        // Move restarts the delay.
+        input.hover = (hold.x + 3, hold.y + 2);
+        canvas = Canvas::new();
+        hud.draw(&mut canvas, &lib, &state, &input, 4, &land, (0, 0));
+        assert!(hud.tip.is_empty(), "pointer move must hide and retime");
+
+        hud.tip_clock = Some(t0 + TIP_SHOW_DELAY + Duration::from_millis(500));
+        canvas = Canvas::new();
+        hud.draw(&mut canvas, &lib, &state, &input, 4, &land, (0, 0));
+        assert!(hud.tip.is_empty(), "retime still inside 1s delay");
+
+        hud.tip_clock = Some(t0 + TIP_SHOW_DELAY * 2);
+        canvas = Canvas::new();
+        hud.draw(&mut canvas, &lib, &state, &input, 4, &land, (0, 0));
+        assert!(!hud.tip.is_empty());
+
+        // 10s auto-hide from show time.
+        let shown = hud.tip_shown_at.expect("shown");
+        hud.tip_clock = Some(shown + TIP_HIDE_AFTER);
+        canvas = Canvas::new();
+        hud.draw(&mut canvas, &lib, &state, &input, 4, &land, (0, 0));
+        assert!(hud.tip.is_empty());
+        assert!(hud.tip_bounds.is_none());
+        assert!(hud.tip_suppress);
+
+        // Click hide while tip is visible again.
+        input.hover = (hold.x + 4, hold.y + 2);
+        hud.tip_clock = Some(shown + TIP_HIDE_AFTER + Duration::from_millis(10));
+        canvas = Canvas::new();
+        settle_hover_tip(&mut hud, &mut canvas, &lib, &state, &input, &land);
+        assert!(!hud.tip.is_empty());
+        let _ = hud.click(
+            hold.x + 4,
+            hold.y + 2,
+            &state,
+            &mut input,
+            &mut speed,
+            &land,
+            &mut cam,
+        );
+        assert!(hud.tip.is_empty());
+        assert!(hud.tip_bounds.is_none());
+        canvas = Canvas::new();
+        hud.draw(&mut canvas, &lib, &state, &input, 4, &land, (0, 0));
+        assert!(hud.tip.is_empty(), "click suppress holds until move");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

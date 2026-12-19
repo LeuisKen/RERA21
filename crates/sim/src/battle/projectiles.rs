@@ -25,6 +25,7 @@ use super::{
 /// `minimum_256`: Chebyshev×256 below this cannot fire (equal OK). `launch_ticks`: prep before travel;
 /// when positive, aim like style 1 at the launch-time ground cell and allow flight up to 1800.
 /// `acceleration_q8`: missile accel in 1/256 lepton/tick²; 0 = no ramp (immediate speed cap).
+/// `beam`: weapon-slot `IsRadBeam` RGB (independent of `RadLevel`); `None` = no beam tracer.
 #[derive(Clone, Copy, Default, Debug, Eq, PartialEq)]
 pub struct Ballistics {
     pub style: u8,
@@ -38,6 +39,8 @@ pub struct Ballistics {
     pub minimum_256: u32,
     pub launch_ticks: u16,
     pub acceleration_q8: u16,
+    /// Fire-tracer RGB when the bound weapon slot has `IsRadBeam`; else `None`.
+    pub beam: Option<[u8; 3]>,
 }
 
 /// Committed multi-shot volley on one attacker. `left == 0` means idle ([`Default`]).
@@ -372,6 +375,12 @@ impl Battle {
         }
         let rof = self.effective_rof_delay(from_id, rof);
 
+        let (yaw32, hull_yaw32) = if ballistics.beam.is_some() {
+            self.beam_bearings(ai, ti)
+        } else {
+            (0, 0)
+        };
+
         // DrainWeapon: attach power drain and skip ordinary HP / flights.
         if self.is_drain_weapon(from_id, slot) {
             let range_cells = self
@@ -385,6 +394,10 @@ impl Battle {
                 self.shot_buf[index].flight = 0;
                 self.shot_buf[index].style = 0;
                 self.shot_buf[index].anim = ballistics.anim;
+                self.shot_buf[index].beam = ballistics.beam;
+                self.shot_buf[index].slot = slot;
+                self.shot_buf[index].yaw32 = yaw32;
+                self.shot_buf[index].hull_yaw32 = hull_yaw32;
             }
             let _ = (damage, verses, targets, firer_side, from_x, from_y);
             return true;
@@ -445,6 +458,10 @@ impl Battle {
         self.shot_buf[index].flight = flight;
         self.shot_buf[index].style = if delayed { style } else { 0 };
         self.shot_buf[index].anim = ballistics.anim;
+        self.shot_buf[index].beam = ballistics.beam;
+        self.shot_buf[index].slot = slot;
+        self.shot_buf[index].yaw32 = yaw32;
+        self.shot_buf[index].hull_yaw32 = hull_yaw32;
         // One successful fire consumes one burst slot; cooldown is inter-shot delay or ROF.
         self.apply_burst_after_fire(ai, to_id, &ballistics, rof);
 
@@ -839,6 +856,24 @@ impl Battle {
         }
     }
 
+    /// Sample once while the attacker and the target are still indexed.
+    fn beam_bearings(&self, ai: usize, ti: usize) -> (u16, u16) {
+        let agent = &self.agents[ai];
+        if let Some(turret) = agent.turret {
+            let hull = agent.body.map_or(turret.body_yaw32, |body| body.yaw32);
+            return (turret.yaw32, hull);
+        }
+        let facing = agent.body.map_or_else(
+            || {
+                let dx = self.units[ti].x - self.units[ai].x;
+                let dy = self.units[ti].y - self.units[ai].y;
+                super::turret::yaw32_from_delta(dx, dy)
+            },
+            |body| body.yaw32,
+        );
+        (facing, facing)
+    }
+
     fn detonate_flight(&mut self, flight: Flight) {
         let (impact_x, impact_y, homing_alive) = self.impact_cell(&flight);
         self.projectiles.impacts.push(Shot {
@@ -852,6 +887,10 @@ impl Battle {
             flight: flight.flight,
             style: flight.style,
             anim: flight.anim,
+            beam: None,
+            slot: flight.slot,
+            yaw32: 0,
+            hull_yaw32: 0,
         });
 
         // Weapon RadLevel → radiation site at the impact cell (baseline Warhead.detonate).
@@ -1002,6 +1041,10 @@ impl Battle {
                 flight: flight.flight,
                 style: flight.style,
                 anim: flight.anim,
+                beam: None,
+                slot: flight.slot,
+                yaw32: 0,
+                hull_yaw32: 0,
             });
         }
 
@@ -1672,6 +1715,7 @@ mod tests {
             minimum_256: 0,
             launch_ticks: 0,
             acceleration_q8: 0,
+            beam: None,
         }
     }
 
@@ -1688,6 +1732,7 @@ mod tests {
             minimum_256: 0,
             launch_ticks: 0,
             acceleration_q8: 0,
+            beam: None,
         }
     }
 
@@ -1989,6 +2034,7 @@ mod tests {
                 minimum_256: 0,
                 launch_ticks: 30,
                 acceleration_q8: 0,
+                beam: None,
             },
             Ballistics::default(),
         ));
@@ -2141,6 +2187,7 @@ mod tests {
             minimum_256: 0,
             launch_ticks: 0,
             acceleration_q8: 0,
+            beam: None,
         }
     }
 
@@ -2274,6 +2321,10 @@ mod tests {
             flight: 0,
             style: 0,
             anim: [0; 16],
+            slot: 0,
+            yaw32: 0,
+            hull_yaw32: 0,
+            beam: None,
         });
         assert!(b.fire_shot(0, ai(&b, 1), ei));
         assert_eq!(hp(&b, 2), hp_enemy - 20, "hostile primary takes splash");
@@ -2321,6 +2372,10 @@ mod tests {
             flight: 0,
             style: 0,
             anim: [0; 16],
+            slot: 0,
+            yaw32: 0,
+            hull_yaw32: 0,
+            beam: None,
         });
         assert!(b.fire_shot(0, ai(&b, 1), ei));
         assert_eq!(hp(&b, 2), hp_enemy - 20);
@@ -2370,6 +2425,10 @@ mod tests {
             flight: 0,
             style: 0,
             anim: [0; 16],
+            slot: 0,
+            yaw32: 0,
+            hull_yaw32: 0,
+            beam: None,
         });
         assert!(b.fire_shot(0, ai(&b, 1), ti));
         assert!(
@@ -2417,6 +2476,10 @@ mod tests {
             flight: 0,
             style: 0,
             anim: [0; 16],
+            slot: 0,
+            yaw32: 0,
+            hull_yaw32: 0,
+            beam: None,
         });
         assert!(b.fire_shot(0, ai(&b, 1), ti));
         assert_eq!(
@@ -2469,6 +2532,7 @@ mod tests {
                 minimum_256: 0,
                 launch_ticks: 0,
                 acceleration_q8: 0,
+                beam: None,
             },
             Ballistics::default(),
         ));
@@ -2489,6 +2553,10 @@ mod tests {
             flight: 0,
             style: 0,
             anim: [0; 16],
+            slot: 0,
+            yaw32: 0,
+            hull_yaw32: 0,
+            beam: None,
         });
         assert!(b.fire_shot(0, ai(&b, 1), ei));
         assert_eq!(b.projectiles.flights.len(), 1);
@@ -3045,6 +3113,10 @@ mod tests {
             flight: 0,
             style: 0,
             anim: [0; 16],
+            slot: 0,
+            yaw32: 0,
+            hull_yaw32: 0,
+            beam: None,
         });
         b.shot_buf.push(Shot {
             from: 4,
@@ -3057,6 +3129,10 @@ mod tests {
             flight: 0,
             style: 0,
             anim: [0; 16],
+            slot: 0,
+            yaw32: 0,
+            hull_yaw32: 0,
+            beam: None,
         });
         assert!(b.fire_shot(0, ai(&b, 1), ei));
         // Victim already dead: second shot must not fire or re-record.
@@ -3153,6 +3229,7 @@ mod tests {
                 minimum_256: 0,
                 launch_ticks: 0,
                 acceleration_q8: 0,
+                beam: None,
             },
             Ballistics::default(),
         ));
@@ -3245,6 +3322,10 @@ mod tests {
             flight: 0,
             style: 0,
             anim: [0; 16],
+            slot: 0,
+            yaw32: 0,
+            hull_yaw32: 0,
+            beam: None,
         });
         assert!(b.fire_shot(0, ai(&b, 1), ei));
         assert_eq!(b.units[ei].hp, hp_before, "DrainWeapon must not deal HP");
@@ -3289,6 +3370,10 @@ mod tests {
             flight: 0,
             style: 0,
             anim: [0; 16],
+            slot: 0,
+            yaw32: 0,
+            hull_yaw32: 0,
+            beam: None,
         });
         assert!(
             !b.fire_shot(0, ai(&b, 1), ei),
@@ -3646,5 +3731,225 @@ mod tests {
         b.tick();
         assert_eq!(b.rad_site_level_at(1, 0), 0);
         assert!(!b.radiation_active());
+    }
+
+    #[test]
+    fn rad_beam_copies_from_fired_weapon_slot_independent_of_rad_level() {
+        use crate::combat::ImpactProfile;
+        let mut b = Battle::new(
+            6,
+            1,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 0, 0),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 2, 0),
+                u(3, SIDE_ENEMY, KIND_INFANTRY, 4, 0),
+            ],
+            open_map(6, 1),
+        );
+        // Dual weapons: primary rad-beam, secondary plain (and AA flyer path below).
+        assert!(b.configure(
+            1,
+            UnitSpec {
+                max_hp: 200,
+                targets: TARGETS_GROUND,
+                range_256: 5 * 256,
+                damage: 15,
+                rof: 5,
+                speed: 0,
+                armor: 0,
+                verses: [1000; 11],
+                secondary: Some(WeaponSpec {
+                    targets: TARGETS_AIR,
+                    range_256: 5 * 256,
+                    damage: 12,
+                    rof: 5,
+                    verses: [1000; 11],
+                }),
+            },
+        ));
+        assert!(b.configure(2, unarmed()));
+        assert!(b.configure(3, unarmed()));
+        let primary = Ballistics {
+            edge_1000: 1000,
+            beam: Some([17, 190, 224]),
+            ..Ballistics::default()
+        };
+        let secondary = Ballistics {
+            edge_1000: 1000,
+            beam: Some([9, 8, 7]),
+            ..Ballistics::default()
+        };
+        assert!(b.configure_ballistics(1, primary, secondary));
+        // No RadLevel site — beam must still appear.
+        assert!(b.configure_impact(1, 0, ImpactProfile::default()));
+        assert!(b.configure_impact(1, 1, ImpactProfile::default()));
+
+        let shooter = ai(&b, 1);
+        let ti = ai(&b, 2);
+        b.units[ti].hp = 200;
+        let hp0 = hp(&b, 2);
+        b.shot_buf.push(Shot {
+            from: 1,
+            to: 2,
+            x: 0,
+            y: 0,
+            tx: 2,
+            ty: 0,
+            tick: 0,
+            flight: 0,
+            style: 0,
+            anim: [0; 16],
+            slot: 0,
+            yaw32: 0,
+            hull_yaw32: 0,
+            beam: None,
+        });
+        assert!(b.fire_shot(0, shooter, ti));
+        assert_eq!(b.shots().len(), 1);
+        assert_eq!(b.shots()[0].beam, Some([17, 190, 224]));
+        assert_eq!(b.shots()[0].slot, 0, "primary slot recorded");
+        // Target east of firer → yaw32 east = 270° × 32 when unbound.
+        assert_eq!(b.shots()[0].yaw32, 270 * 32);
+        assert!(hp(&b, 2) < hp0, "ballistics damage still applies");
+        assert_eq!(b.rad_site_level_at(2, 0), 0);
+
+        // Unrelated (no beam) weapon slot leaves beam None.
+        assert!(b.configure_ballistics(
+            1,
+            Ballistics {
+                edge_1000: 1000,
+                beam: None,
+                ..Ballistics::default()
+            },
+            secondary,
+        ));
+        b.agents[shooter].cooldown = 0;
+        b.shot_buf.clear();
+        let ti3 = ai(&b, 3);
+        b.units[ti3].hp = 200;
+        b.shot_buf.push(Shot {
+            from: 1,
+            to: 3,
+            x: 0,
+            y: 0,
+            tx: 4,
+            ty: 0,
+            tick: 0,
+            flight: 0,
+            style: 0,
+            anim: [0; 16],
+            slot: 0,
+            yaw32: 0,
+            hull_yaw32: 0,
+            beam: None,
+        });
+        assert!(b.fire_shot(0, shooter, ti3));
+        assert_eq!(b.shots()[0].beam, None);
+
+        // Secondary slot colour when AA engage picks secondary.
+        let mut flyer = Battle::new(
+            6,
+            1,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 0, 0),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 2, 0),
+            ],
+            open_map(6, 1),
+        );
+        assert!(flyer.configure(
+            1,
+            UnitSpec {
+                max_hp: 200,
+                targets: TARGETS_GROUND,
+                range_256: 5 * 256,
+                damage: 15,
+                rof: 5,
+                speed: 0,
+                armor: 0,
+                verses: [1000; 11],
+                secondary: Some(WeaponSpec {
+                    targets: TARGETS_AIR,
+                    range_256: 5 * 256,
+                    damage: 12,
+                    rof: 5,
+                    verses: [1000; 11],
+                }),
+            },
+        ));
+        assert!(flyer.configure(2, unarmed()));
+        assert!(flyer.configure_ballistics(1, primary, secondary));
+        assert!(flyer.set_mobility(2, MOBILITY_FLY));
+        let fi = flyer.index_of(2).unwrap();
+        flyer.units[fi].hp = 200;
+        let hp_f = hp(&flyer, 2);
+        flyer.shot_buf.push(Shot {
+            from: 1,
+            to: 2,
+            x: 0,
+            y: 0,
+            tx: 2,
+            ty: 0,
+            tick: 0,
+            flight: 0,
+            style: 0,
+            anim: [0; 16],
+            slot: 0,
+            yaw32: 0,
+            hull_yaw32: 0,
+            beam: None,
+        });
+        assert!(flyer.fire_shot(0, flyer.index_of(1).unwrap(), fi));
+        assert_eq!(flyer.shots()[0].beam, Some([9, 8, 7]));
+        assert_eq!(flyer.shots()[0].slot, 1, "secondary AA slot recorded");
+        assert_eq!(flyer.shots()[0].yaw32, 270 * 32);
+        assert!(hp(&flyer, 2) < hp_f);
+    }
+
+    #[test]
+    fn fire_shot_records_turret_yaw_when_bound() {
+        let mut b = Battle::new(
+            4,
+            1,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 0, 0),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 2, 0),
+            ],
+            open_map(4, 1),
+        );
+        assert!(b.configure(1, gunner(20, 4)));
+        assert!(b.configure(2, unarmed()));
+        assert!(b.configure_ballistics(
+            1,
+            Ballistics {
+                edge_1000: 1000,
+                beam: Some([1, 2, 3]),
+                ..Ballistics::default()
+            },
+            Ballistics::default(),
+        ));
+        assert!(b.configure_turret(1, 0, [false, false], [true, true]));
+        assert!(b.seed_turret(1, 0)); // north
+        let shooter = ai(&b, 1);
+        let ti = ai(&b, 2);
+        b.shot_buf.push(Shot {
+            from: 1,
+            to: 2,
+            x: 0,
+            y: 0,
+            tx: 2,
+            ty: 0,
+            tick: 0,
+            flight: 0,
+            style: 0,
+            anim: [0; 16],
+            slot: 0,
+            yaw32: 0,
+            hull_yaw32: 0,
+            beam: None,
+        });
+        assert!(b.fire_shot(0, shooter, ti));
+        assert_eq!(b.shots()[0].yaw32, 0, "bound turret north wins over aim delta");
+        assert_eq!(b.shots()[0].slot, 0);
+        assert_eq!(b.shots()[0].beam, Some([1, 2, 3]));
     }
 }

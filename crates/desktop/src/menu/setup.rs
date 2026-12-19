@@ -4,7 +4,10 @@
 //! writes every interaction into the shared [`Config`].
 
 use crate::canvas::{Canvas, Image};
-use crate::config::{Config, Seat};
+use crate::config::{
+    Config, RANDOM_COUNTRY, Seat, country_display_index, country_dropdown_len,
+    country_from_dropdown, faction_for_country, seat_country_valid,
+};
 use crate::library::Library;
 use rera21_assets::pal::{Palette, Pcx};
 use rera21_assets::shp::Shp;
@@ -218,7 +221,7 @@ impl Panel {
             }
 
             if active {
-                let flag_idx = seat.country.min(10) as usize;
+                let flag_idx = country_display_index(cfg.profile.as_str(), seat.country);
                 if let Some(img) = self.flags[flag_idx].as_ref() {
                     blit_fit(
                         c,
@@ -232,7 +235,7 @@ impl Panel {
             }
 
             let country = if active {
-                COUNTRY_NAMES[seat.country.min(10) as usize]
+                COUNTRY_NAMES[country_display_index(cfg.profile.as_str(), seat.country)]
             } else {
                 ""
             };
@@ -403,7 +406,7 @@ impl Panel {
         }
 
         if let Some(open) = self.open {
-            self.draw_dropdown(c, n, open, hover);
+            self.draw_dropdown(c, cfg, n, open, hover);
         }
     }
 
@@ -453,7 +456,7 @@ impl Panel {
         }
 
         if let Some(open) = self.open {
-            if let Some(choice) = hit_dropdown_option(open, x, y, n) {
+            if let Some(choice) = hit_dropdown_option(open, x, y, n, cfg.profile.as_str()) {
                 apply_dropdown(cfg, open, choice, n);
                 self.open = None;
                 return true;
@@ -532,15 +535,23 @@ impl Panel {
         self.open == Some(OpenDrop { row, field })
     }
 
-    fn draw_dropdown(&self, c: &mut Canvas, n: usize, open: OpenDrop, hover: (i32, i32)) {
+    fn draw_dropdown(
+        &self,
+        c: &mut Canvas,
+        cfg: &Config,
+        n: usize,
+        open: OpenDrop,
+        hover: (i32, i32),
+    ) {
         let (x0, x1) = field_col(open.field);
-        let options = dropdown_options(open.field, n);
+        let options = dropdown_options(open.field, n, cfg.profile.as_str());
         let w = x1 - x0 + 1;
         let h = options as i32 * DROP_ITEM_H;
         let y0 = dropdown_y(open.row, h);
         c.rect(x0, y0, w, h, DROP_BG);
         c.outline(x0, y0, w, h, BORDER);
         let color_n = n.min(8);
+        let country_n = country_dropdown_len(cfg.profile.as_str());
         for i in 0..options {
             let iy = y0 + i as i32 * DROP_ITEM_H;
             let hot = hit(hover.0, hover.1, x0, iy, w, DROP_ITEM_H);
@@ -561,12 +572,18 @@ impl Panel {
                     );
                 }
                 Field::Country => {
-                    if let Some(img) = self.flags.get(i).and_then(|f| f.as_ref()) {
+                    // Last row is always random chrome; earlier rows stay in-pool.
+                    let show = if i + 1 >= country_n {
+                        10
+                    } else {
+                        i
+                    };
+                    if let Some(img) = self.flags.get(show).and_then(|f| f.as_ref()) {
                         blit_fit(c, img, x0 + 2, iy + 1, 20, DROP_ITEM_H - 2);
                     }
                     super::font::label(
                         c,
-                        COUNTRY_NAMES[i],
+                        COUNTRY_NAMES[show],
                         x0 + 26,
                         iy + 2,
                         w - 30,
@@ -629,11 +646,12 @@ fn field_col(field: Field) -> (i32, i32) {
     }
 }
 
-fn dropdown_options(field: Field, n: usize) -> usize {
+fn dropdown_options(field: Field, n: usize, profile: &str) -> usize {
     let seats = n.clamp(2, 8);
     match field {
         Field::Cpu => 4,
-        Field::Country => 11,
+        // Concrete pool + shared random sentinel (RA2 omits Yuri).
+        Field::Country => country_dropdown_len(profile),
         // TODO(compat): color list is seat-count capped only; taken-color filtering
         // (hide already-claimed swatches) is not ported yet.
         Field::Color => seats.min(8) + 1,
@@ -669,9 +687,15 @@ fn hit_col(x: i32, y: i32, col: (i32, i32), row_y: i32) -> bool {
     hit(x, y, col.0, row_y, col.1 - col.0 + 1, ROW_H)
 }
 
-fn hit_dropdown_option(open: OpenDrop, x: i32, y: i32, seats: usize) -> Option<usize> {
+fn hit_dropdown_option(
+    open: OpenDrop,
+    x: i32,
+    y: i32,
+    seats: usize,
+    profile: &str,
+) -> Option<usize> {
     let (x0, x1) = field_col(open.field);
-    let n = dropdown_options(open.field, seats);
+    let n = dropdown_options(open.field, seats, profile);
     let w = x1 - x0 + 1;
     let h = n as i32 * DROP_ITEM_H;
     let y0 = dropdown_y(open.row, h);
@@ -844,15 +868,11 @@ fn apply_dropdown(cfg: &mut Config, open: OpenDrop, choice: usize, n: usize) {
             }
         }
         Field::Country => {
-            let country = choice.min(10) as u8;
+            let country = country_from_dropdown(cfg.profile.as_str(), choice);
             cfg.setup.rows[row].country = country;
             if row == 0 {
                 // Korea (8) is Allied; only Yuri (9) is side 2.
-                cfg.faction = match country {
-                    4..=7 => 1,
-                    9 => 2,
-                    _ => 0,
-                };
+                cfg.faction = faction_for_country(country);
             }
         }
         Field::Color => {
@@ -1146,7 +1166,7 @@ mod tests {
         let cy = row_y(0);
         assert!(panel.pointer("down", COL_COUNTRY.0 + 8, cy + 4, &mut cfg, 4));
         assert!(panel.open.is_some());
-        let country_h = dropdown_options(Field::Country, 4) as i32 * DROP_ITEM_H;
+        let country_h = dropdown_options(Field::Country, 4, "yuri") as i32 * DROP_ITEM_H;
         let country_y0 = dropdown_y(0, country_h);
         let opt_y = country_y0 + 4 * DROP_ITEM_H + 2;
         assert!(panel.pointer("down", COL_COUNTRY.0 + 8, opt_y, &mut cfg, 4));
@@ -1159,7 +1179,7 @@ mod tests {
         cfg.setup.rows[0].color = 0;
         cfg.setup.rows[1].color = 8;
         assert!(panel.pointer("down", COL_COLOR.0 + 4, row_y(1) + 4, &mut cfg, 4));
-        let color_h = dropdown_options(Field::Color, 4) as i32 * DROP_ITEM_H;
+        let color_h = dropdown_options(Field::Color, 4, "yuri") as i32 * DROP_ITEM_H;
         let color_y0 = dropdown_y(1, color_h);
         assert!(panel.pointer("down", COL_COLOR.0 + 4, color_y0 + 2, &mut cfg, 4));
         assert_eq!(cfg.setup.rows[1].color, 0);
@@ -1169,7 +1189,7 @@ mod tests {
         cfg.setup.rows[0].start = 3;
         cfg.setup.rows[1].start = 0;
         assert!(panel.pointer("down", COL_START.0 + 4, row_y(1) + 4, &mut cfg, 4));
-        let start_h = dropdown_options(Field::Start, 4) as i32 * DROP_ITEM_H;
+        let start_h = dropdown_options(Field::Start, 4, "yuri") as i32 * DROP_ITEM_H;
         let start_y0 = dropdown_y(1, start_h);
         assert!(panel.pointer(
             "down",
@@ -1182,12 +1202,14 @@ mod tests {
         assert_eq!(cfg.setup.rows[0].start, 0);
 
         // Player-count caps: 2 seats → 3 color choices, 3 starts, 3 teams.
-        assert_eq!(dropdown_options(Field::Color, 2), 3);
-        assert_eq!(dropdown_options(Field::Start, 2), 3);
-        assert_eq!(dropdown_options(Field::Team, 2), 3);
-        assert_eq!(dropdown_options(Field::Color, 8), 9);
-        assert_eq!(dropdown_options(Field::Start, 8), 9);
-        assert_eq!(dropdown_options(Field::Team, 8), 5);
+        assert_eq!(dropdown_options(Field::Color, 2, "yuri"), 3);
+        assert_eq!(dropdown_options(Field::Start, 2, "yuri"), 3);
+        assert_eq!(dropdown_options(Field::Team, 2, "yuri"), 3);
+        assert_eq!(dropdown_options(Field::Color, 8, "yuri"), 9);
+        assert_eq!(dropdown_options(Field::Start, 8, "yuri"), 9);
+        assert_eq!(dropdown_options(Field::Team, 8, "yuri"), 5);
+        assert_eq!(dropdown_options(Field::Country, 4, "yuri"), 11);
+        assert_eq!(dropdown_options(Field::Country, 4, "ra2"), 10);
 
         // Grip right edge never past 480; runtime paint must fit "10000" in the value box.
         let gx = slider_grip_x(1.0, 10);
@@ -1294,7 +1316,7 @@ mod tests {
 
         // Close AI slot → player cleared.
         assert!(panel.pointer("down", COL_PLAYER.0 + 4, row_y(1) + 4, &mut cfg, 4));
-        let cpu_h = dropdown_options(Field::Cpu, 4) as i32 * DROP_ITEM_H;
+        let cpu_h = dropdown_options(Field::Cpu, 4, "yuri") as i32 * DROP_ITEM_H;
         let cpu_y0 = dropdown_y(1, cpu_h);
         assert!(panel.pointer("down", COL_PLAYER.0 + 4, cpu_y0 + 2, &mut cfg, 4));
         assert_eq!(cfg.setup.rows[1], Seat::default());
@@ -1364,7 +1386,7 @@ mod tests {
 
         // Change easy → hard; country/color/start/team stay put.
         assert!(panel.pointer("down", COL_PLAYER.0 + 4, row_y(1) + 4, &mut cfg, 4));
-        let cpu_h = dropdown_options(Field::Cpu, 4) as i32 * DROP_ITEM_H;
+        let cpu_h = dropdown_options(Field::Cpu, 4, "yuri") as i32 * DROP_ITEM_H;
         let cpu_y0 = dropdown_y(1, cpu_h);
         assert!(panel.pointer(
             "down",
@@ -1378,6 +1400,77 @@ mod tests {
         assert_eq!(cfg.setup.rows[1].color, 3);
         assert_eq!(cfg.setup.rows[1].start, 2);
         assert_eq!(cfg.setup.rows[1].team, 1);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ra2_country_pool_hides_yuri_for_human_and_ai() {
+        let root = temp_root("ra2-country-pool");
+        let lib = open_lib(&root);
+        let mut cfg = base_cfg(&root);
+        cfg.profile = "ra2".into();
+        let mut panel = Panel::new(&lib);
+
+        assert_eq!(dropdown_options(Field::Country, 4, "ra2"), 10);
+        assert_eq!(COUNTRY_NAMES[9], "尤里");
+        assert_eq!(COUNTRY_NAMES[10], "???");
+
+        // Human: last RA2 option is random sentinel 10, never Yuri index 9.
+        let country_h = dropdown_options(Field::Country, 4, "ra2") as i32 * DROP_ITEM_H;
+        let country_y0 = dropdown_y(0, country_h);
+        assert!(panel.pointer("down", COL_COUNTRY.0 + 8, row_y(0) + 4, &mut cfg, 4));
+        assert!(panel.pointer(
+            "down",
+            COL_COUNTRY.0 + 8,
+            country_y0 + 9 * DROP_ITEM_H + 2,
+            &mut cfg,
+            4
+        ));
+        assert_eq!(cfg.setup.rows[0].country, RANDOM_COUNTRY);
+        assert_eq!(cfg.faction, 0);
+        assert!(seat_country_valid("ra2", cfg.setup.rows[0].country));
+        assert_eq!(
+            country_display_index("ra2", cfg.setup.rows[0].country),
+            10
+        );
+        assert_eq!(
+            COUNTRY_NAMES[country_display_index("ra2", cfg.setup.rows[0].country)],
+            "???"
+        );
+
+        // Korea (index 8) stays Allied on RA2; there is no 9th concrete country.
+        apply_dropdown(
+            &mut cfg,
+            OpenDrop {
+                row: 0,
+                field: Field::Country,
+            },
+            8,
+            4,
+        );
+        assert_eq!(cfg.setup.rows[0].country, 8);
+        assert_eq!(cfg.faction, 0);
+        assert_eq!(country_display_index("ra2", 8), 8);
+        assert_eq!(COUNTRY_NAMES[8], "韓國");
+
+        // AI seat uses the same pool: last click writes RANDOM_COUNTRY.
+        assert!(panel.pointer("down", COL_COUNTRY.0 + 8, row_y(1) + 4, &mut cfg, 4));
+        let ai_y0 = dropdown_y(1, country_h);
+        assert!(panel.pointer(
+            "down",
+            COL_COUNTRY.0 + 8,
+            ai_y0 + 9 * DROP_ITEM_H + 2,
+            &mut cfg,
+            4
+        ));
+        assert_eq!(cfg.setup.rows[1].country, RANDOM_COUNTRY);
+        assert!(seat_country_valid("ra2", cfg.setup.rows[1].country));
+
+        // Out-of-pool Yuri index must not paint as Yuri under RA2.
+        cfg.setup.rows[0].country = 9;
+        assert_eq!(country_display_index("ra2", 9), 10);
+        assert_eq!(COUNTRY_NAMES[country_display_index("ra2", 9)], "???");
 
         let _ = fs::remove_dir_all(&root);
     }

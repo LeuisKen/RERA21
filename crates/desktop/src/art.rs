@@ -52,6 +52,12 @@ const UNIT_SCALE: f32 = 0.707_106_77 / HALF_W; // cos(45°)/30
 const HEIGHT: f32 = HALF_W * 1.224_744_9; // 30 * sqrt(1.5)
 /// First-cell diamond top vertex relative to the tile-center pose.
 pub(crate) const BUILDING_TOP_DY: i32 = 15;
+/// Ground / amplitude space for pulsed combat beams (one map tile).
+pub(crate) const BEAM_LEPTONS_PER_TILE: f64 = 256.0;
+/// Beam lifetime in simulation ticks (1s at base 15 Hz).
+pub(crate) const BEAM_LIFE_TICKS: u32 = 15;
+/// Soft cap on retained beams for one battle `Art`.
+pub(crate) const BEAM_CAP: usize = 64;
 const FOUNDATION_MIN: i32 = 1;
 const FOUNDATION_MAX: i32 = 12;
 const HEIGHT_MAX: i32 = 64;
@@ -235,9 +241,79 @@ struct VehicleYaw {
     turret_yaw32: Option<u16>,
 }
 
+/// One retained pulsed beam (fixed slots on [`BeamBag`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BeamEntry {
+    pub from: u32,
+    pub to: u32,
+    pub fire_tick: u32,
+    pub x: i32,
+    pub y: i32,
+    pub tx: i32,
+    pub ty: i32,
+    /// World lepton offsets from fire-cell centre (FLH×facing), fixed at ingest.
+    pub ox: i32,
+    pub oy: i32,
+    pub oz: i32,
+    pub color: [u8; 3],
+}
+
+impl Default for BeamEntry {
+    fn default() -> Self {
+        Self {
+            from: 0,
+            to: 0,
+            fire_tick: 0,
+            x: 0,
+            y: 0,
+            tx: 0,
+            ty: 0,
+            ox: 0,
+            oy: 0,
+            oz: 0,
+            color: [0; 3],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BeamMount {
+    pub sockets: [Option<(i32, i32, i32)>; 2],
+    pub turret: i32,
+}
+
+/// Per-battle pulsed-beam retain bag — owned by [`Art`], no process globals.
+#[derive(Clone, Debug)]
+pub(crate) struct BeamBag {
+    mounts: HashMap<String, BeamMount>,
+    pub entries: [BeamEntry; BEAM_CAP],
+    pub len: usize,
+    pub last_tick: u32,
+}
+
+impl Default for BeamBag {
+    fn default() -> Self {
+        Self {
+            mounts: HashMap::new(),
+            entries: [BeamEntry::default(); BEAM_CAP],
+            len: 0,
+            last_tick: 0,
+        }
+    }
+}
+
+impl BeamBag {
+    pub(crate) fn clear(&mut self) {
+        self.len = 0;
+        self.last_tick = 0;
+    }
+}
+
 /// Loads rules/art mapping and rasters unit sprites on demand.
 pub struct Art {
     pub(crate) charge_frames: std::cell::OnceCell<Vec<Image>>,
+    /// Pulsed combat beams for the active battle (isolated per `Art`).
+    pub(crate) beams: BeamBag,
     theater: TheaterInfo,
     rules: Ini,
     art_ini: Ini,
@@ -266,6 +342,40 @@ pub struct Art {
 }
 
 impl Art {
+    /// Empty host for combat-FX tests — only [`Self::beams`] is meaningful.
+    #[cfg(test)]
+    pub(crate) fn bare_beams_host() -> Self {
+        Self {
+            charge_frames: Default::default(),
+            beams: BeamBag::default(),
+            idle_action_ticks: 0,
+            shovel: mining::Shovel::default(),
+            theater: theater_info("temperate"),
+            rules: Ini::default(),
+            art_ini: Ini::default(),
+            palette: None,
+            player_color: 0,
+            seat_colors: [None; 10],
+            pips: crate::pips::Pips::default(),
+            neutral_rgb: [240, 240, 240],
+            types: HashMap::new(),
+            shapes: RefCell::new(HashMap::new()),
+            building_plans: RefCell::new(HashMap::new()),
+            cache: HashMap::new(),
+            order: VecDeque::new(),
+            cache_bytes: 0,
+            key_buf: String::new(),
+        }
+    }
+
+    /// Test host with authored `art.ini` text for FLH lookup (no kind guess).
+    #[cfg(test)]
+    pub(crate) fn bare_beams_with_art_ini(art_ini: Ini) -> Self {
+        let mut art = Self::bare_beams_host();
+        art.art_ini = art_ini;
+        art
+    }
+
     /// Loads art(md)/rules(md) and the theater unit palette. Missing assets soft-fail.
     pub fn new(lib: &Library, profile: &str, theater: &str) -> Self {
         let is_ra2 = profile.eq_ignore_ascii_case("ra2");
@@ -290,6 +400,7 @@ impl Art {
         let neutral_rgb = building::light_grey_rgb(&rules);
         let mut art = Self {
             charge_frames: Default::default(),
+            beams: BeamBag::default(),
             idle_action_ticks: idle_action_period_ticks(&rules),
             shovel: mining::Shovel::load(lib).unwrap_or_default(),
             theater,
@@ -2598,9 +2709,371 @@ fn eq_ignore(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b)
 }
 
+/// `cos(π/4) / cos(π/6)` — vertical lepton → tile-height scale.
+pub(crate) fn beam_z_scale() -> f64 {
+    std::f64::consts::FRAC_1_SQRT_2 / (std::f64::consts::PI / 6.0).cos()
+}
+
+/// Tile height steps → world Y (same space as beam amplitude).
+pub(crate) fn beam_tile_height_to_world(height: f64) -> f64 {
+    height * (BEAM_LEPTONS_PER_TILE / 2.0) * beam_z_scale()
+}
+
+/// World Y → tile height steps.
+pub(crate) fn beam_world_to_tile_height(y: f64) -> f64 {
+    y / ((BEAM_LEPTONS_PER_TILE / 2.0) * beam_z_scale())
+}
+
+/// Truncate toward zero to one decimal place.
+pub(crate) fn beam_trunc1(value: f64) -> f64 {
+    if value == 0.0 {
+        return value;
+    }
+    if value >= 0.0 {
+        (value * 10.0).floor() / 10.0
+    } else {
+        (value * 10.0).ceil() / 10.0
+    }
+}
+
+/// Wave amplitude in lepton-Y for elapsed sim ticks since fire (`0..BEAM_LIFE_TICKS`).
+pub(crate) fn beam_amplitude(elapsed_ticks: u32) -> f64 {
+    let life = f64::from(BEAM_LIFE_TICKS);
+    let elapsed = f64::from(elapsed_ticks.min(BEAM_LIFE_TICKS));
+    let time_left = (1.0 - elapsed / life).max(0.0);
+    beam_trunc1((BEAM_LEPTONS_PER_TILE / 6.0) * (1.0 - time_left))
+}
+
+/// Cell centre in lepton world `(X, Y-up, Z)` using terrain height steps.
+pub(crate) fn beam_cell_world3(cell_x: i32, cell_y: i32, height_steps: u8) -> (f64, f64, f64) {
+    (
+        f64::from(cell_x) * BEAM_LEPTONS_PER_TILE,
+        beam_tile_height_to_world(f64::from(height_steps)),
+        f64::from(cell_y) * BEAM_LEPTONS_PER_TILE,
+    )
+}
+
+/// Art.ini `PrimaryFireFLH` / `SecondaryFireFLH`: `forward,lateral,vertical` leptons.
+/// Missing / empty / short → `None` (caller falls back to foot cell).
+pub(crate) fn parse_fire_flh(raw: Option<&str>) -> Option<(i32, i32, i32)> {
+    let text = raw?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let mut parts = text.split(',');
+    let forward = parse_flh_component(parts.next()?)?;
+    let lateral = parse_flh_component(parts.next()?)?;
+    let vertical = parse_flh_component(parts.next()?)?;
+    parts.next().is_none().then_some((forward, lateral, vertical))
+}
+
+fn parse_flh_component(raw: &str) -> Option<i32> {
+    let n: f64 = raw.trim().parse().ok()?;
+    // Reject runaway offsets before the distance-based wave sampler sees them.
+    if !(f64::from(i16::MIN)..=f64::from(i16::MAX)).contains(&n) {
+        return None;
+    }
+    Some(n.trunc() as i32)
+}
+
+/// Art.ini `TurretOffset` leptons along hull forward; absent / invalid → 0.
+pub(crate) fn parse_turret_offset(raw: Option<&str>) -> i32 {
+    parse_flh_component(raw.unwrap_or("")).unwrap_or(0)
+}
+
+/// Rotate FLH map-plane `(lateral, forward)` by muzzle facing (yaw32, 0=north CCW).
+/// Returns map-plane `(x, y)` before world remap (`world_z = -y`).
+pub(crate) fn beam_rotate_muzzle(lateral: i32, forward: i32, yaw32: u16) -> (f64, f64) {
+    let deg = f64::from((yaw32 % 11_520) / 32);
+    let rad = deg.to_radians();
+    let (sin, cos) = rad.sin_cos();
+    let lat = f64::from(lateral);
+    let fwd = f64::from(forward);
+    (lat * cos - fwd * sin, lat * sin + fwd * cos)
+}
+
+/// World lepton delta from cell centre for one muzzle (FLH + optional turret offset).
+/// `yaw32` rotates FLH; `body_yaw32` rotates `TurretOffset` (same as muzzle when equal).
+pub(crate) fn beam_muzzle_world_delta(
+    forward: i32,
+    lateral: i32,
+    vertical: i32,
+    yaw32: u16,
+    turret_offset: i32,
+    body_yaw32: u16,
+) -> (i32, i32, i32) {
+    let (mut mx, mut my) = beam_rotate_muzzle(lateral, forward, yaw32);
+    if turret_offset != 0 {
+        let (tx, ty) = beam_rotate_muzzle(0, turret_offset, body_yaw32);
+        mx += tx;
+        my += ty;
+    }
+    (mx.round() as i32, vertical, (-my).round() as i32)
+}
+
+/// Cell centre + muzzle delta → lepton world `(X, Y-up, Z)`.
+pub(crate) fn beam_muzzle_world3(
+    cell_x: i32,
+    cell_y: i32,
+    height_steps: u8,
+    ox: i32,
+    oy: i32,
+    oz: i32,
+) -> (f64, f64, f64) {
+    let base = beam_cell_world3(cell_x, cell_y, height_steps);
+    (
+        base.0 + f64::from(ox),
+        base.1 + f64::from(oy),
+        base.2 + f64::from(oz),
+    )
+}
+
+impl Art {
+    pub(crate) fn beam_mount(&mut self, type_id: &str) -> BeamMount {
+        if let Some(&mount) = self.beams.mounts.get(type_id) {
+            return mount;
+        }
+        let mount = BeamMount {
+            sockets: [self.fire_flh(type_id, 0), self.fire_flh(type_id, 1)],
+            turret: self.turret_offset_leptons(type_id),
+        };
+        self.beams.mounts.insert(type_id.to_owned(), mount);
+        mount
+    }
+
+    /// `PrimaryFireFLH` / `SecondaryFireFLH` for a type id via art section resolve.
+    /// Empty / synthetic / missing key → `None` (no kind guess).
+    pub(crate) fn fire_flh(&self, type_id: &str, slot: u8) -> Option<(i32, i32, i32)> {
+        let raw = type_id.trim();
+        if raw.is_empty() || is_synthetic(raw) {
+            return None;
+        }
+        let rules_name = resolve_rules_image(&self.rules, raw);
+        let art_name = resolve_art_section(&self.art_ini, &rules_name, raw);
+        let key = if slot == 0 {
+            "PrimaryFireFLH"
+        } else {
+            "SecondaryFireFLH"
+        };
+        parse_fire_flh(self.art_ini.get(&art_name, key))
+            .or_else(|| parse_fire_flh(self.art_ini.get(raw, key)))
+    }
+
+    /// `TurretOffset` leptons for a type id; missing → 0.
+    pub(crate) fn turret_offset_leptons(&self, type_id: &str) -> i32 {
+        let raw = type_id.trim();
+        if raw.is_empty() || is_synthetic(raw) {
+            return 0;
+        }
+        let rules_name = resolve_rules_image(&self.rules, raw);
+        let art_name = resolve_art_section(&self.art_ini, &rules_name, raw);
+        parse_turret_offset(
+            self.art_ini
+                .get(&art_name, "TurretOffset")
+                .or_else(|| self.art_ini.get(raw, "TurretOffset")),
+        )
+    }
+}
+
+/// Project lepton world `(X, Y-up, Z)` to iso world pixels (camera applied by caller).
+pub(crate) fn beam_world3_to_iso(x: f64, y: f64, z: f64) -> (i32, i32) {
+    let rx = x / BEAM_LEPTONS_PER_TILE;
+    let ry = z / BEAM_LEPTONS_PER_TILE;
+    let h = beam_world_to_tile_height(y);
+    let wx = ((rx - ry) * f64::from(HALF_W)).round() as i32;
+    let wy = ((rx + ry - h) * f64::from(HALF_H)).round() as i32;
+    (wx, wy)
+}
+
+/// Visit waveform samples without heap allocation.
+/// `sample_count = 15 * distance_tiles`; Y gets `amplitude * sin(...)`.
+pub(crate) fn beam_for_each_wave_point(
+    source: (f64, f64, f64),
+    target: (f64, f64, f64),
+    amplitude: f64,
+    mut visit: impl FnMut(f64, f64, f64),
+) {
+    let dx = target.0 - source.0;
+    let dy = target.1 - source.1;
+    let dz = target.2 - source.2;
+    let len = (dx * dx + dy * dy + dz * dz).sqrt();
+    if !(len > 0.0) {
+        visit(source.0, source.1, source.2);
+        return;
+    }
+    let distance = len / BEAM_LEPTONS_PER_TILE;
+    let sample_count = 15.0 * distance;
+    if !(sample_count > 0.0) {
+        visit(source.0, source.1, source.2);
+        visit(target.0, target.1, target.2);
+        return;
+    }
+    let mut index = 0i32;
+    while f64::from(index) <= sample_count {
+        let progress = f64::from(index) / sample_count;
+        let y = source.1
+            + dy * progress
+            + amplitude
+                * (progress * distance * (BEAM_LEPTONS_PER_TILE / std::f64::consts::PI)).sin();
+        visit(
+            source.0 + dx * progress,
+            y,
+            source.2 + dz * progress,
+        );
+        index += 1;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn beam_amplitude_grows_over_life_and_truncates() {
+        assert_eq!(beam_amplitude(0), 0.0);
+        // Mid-life: (256/6)*(7/15) → trunc1.
+        let mid = beam_trunc1((BEAM_LEPTONS_PER_TILE / 6.0) * (7.0 / 15.0));
+        assert_eq!(beam_amplitude(7), mid);
+        let full = beam_trunc1(BEAM_LEPTONS_PER_TILE / 6.0);
+        assert_eq!(beam_amplitude(BEAM_LIFE_TICKS), full);
+        assert_eq!(beam_trunc1(42.666), 42.6);
+    }
+
+    #[test]
+    fn beam_world_height_round_trips_and_iso_lifts() {
+        let y = beam_tile_height_to_world(2.0);
+        assert!((beam_world_to_tile_height(y) - 2.0).abs() < 1e-9);
+        let flat = beam_world3_to_iso(0.0, 0.0, 0.0);
+        let lifted = beam_world3_to_iso(0.0, y, 0.0);
+        // Higher world Y → smaller iso wy (toward top of screen).
+        assert!(lifted.1 < flat.1);
+        assert_eq!(flat.0, lifted.0);
+    }
+
+    #[test]
+    fn beam_wave_reaches_target_on_integer_tile_span() {
+        let source = beam_cell_world3(0, 0, 0);
+        let target = beam_cell_world3(2, 0, 0);
+        let mut count = 0usize;
+        let mut last = source;
+        let mut first_y = source.1;
+        beam_for_each_wave_point(source, target, 0.0, |x, y, z| {
+            if count == 0 {
+                first_y = y;
+            }
+            last = (x, y, z);
+            count += 1;
+        });
+        assert!(count > 2);
+        assert!((last.0 - target.0).abs() < 1e-6);
+        assert!((last.1 - target.1).abs() < 1e-6);
+        assert!((last.2 - target.2).abs() < 1e-6);
+        assert!((first_y - source.1).abs() < 1e-9);
+        // Non-zero amplitude displaces mid-span Y only.
+        let mut mid_y = 0.0;
+        let mut i = 0usize;
+        let mut n = 0usize;
+        beam_for_each_wave_point(source, target, 40.0, |_, y, _| {
+            n += 1;
+            let _ = y;
+        });
+        beam_for_each_wave_point(source, target, 40.0, |_, y, _| {
+            if i == n / 2 {
+                mid_y = y;
+            }
+            i += 1;
+        });
+        assert!(mid_y.abs() > 1.0);
+    }
+
+    #[test]
+    fn beam_flat_endpoints_match_terrain_world_formula() {
+        // `Terrain::world` = `((x-y)*30, (x+y-z)*15)` — same as beam iso at amp 0.
+        for (cx, cy, z) in [(0i32, 0i32, 0u8), (3, 1, 2), (5, 5, 4)] {
+            let w3 = beam_cell_world3(cx, cy, z);
+            let iso = beam_world3_to_iso(w3.0, w3.1, w3.2);
+            let expect = (
+                (cx - cy) * 30,
+                (cx + cy - i32::from(z)) * 15,
+            );
+            assert_eq!(iso, expect);
+        }
+    }
+
+    #[test]
+    fn fire_flh_parse_direction_height_and_defaults() {
+        assert_eq!(parse_fire_flh(None), None);
+        assert_eq!(parse_fire_flh(Some("")), None);
+        assert_eq!(parse_fire_flh(Some("1,2")), None);
+        for raw in ["2,1,0,9", "NaN,0,0", "-1e30,0,0", "0,0,1e40"] {
+            assert_eq!(parse_fire_flh(Some(raw)), None);
+        }
+        assert_eq!(parse_turret_offset(Some("1e40")), 0);
+        assert_eq!(parse_fire_flh(Some("10,20,30")), Some((10, 20, 30)));
+        assert_eq!(parse_fire_flh(Some("10.9, -4.1, 80")), Some((10, -4, 80)));
+        assert_eq!(parse_turret_offset(None), 0);
+        assert_eq!(parse_turret_offset(Some("128")), 128);
+
+        // North (yaw 0): forward → −world Z; lateral → +world X; vertical lifts Y.
+        let north = beam_muzzle_world_delta(100, 40, 80, 0, 0, 0);
+        assert_eq!(north, (40, 80, -100));
+        // East (270°): forward → +world X.
+        let east = beam_muzzle_world_delta(100, 0, 0, 270 * 32, 0, 0);
+        assert_eq!(east.0, 100);
+        assert_eq!(east.1, 0);
+        assert!(east.2.abs() <= 1, "east forward stays on X: {east:?}");
+        // Height only: iso wy decreases vs foot cell.
+        let foot = beam_muzzle_world3(2, 3, 0, 0, 0, 0);
+        let lifted = beam_muzzle_world3(2, 3, 0, 0, 80, 0);
+        let foot_iso = beam_world3_to_iso(foot.0, foot.1, foot.2);
+        let lift_iso = beam_world3_to_iso(lifted.0, lifted.1, lifted.2);
+        assert!(lift_iso.1 < foot_iso.1);
+        assert_eq!(lift_iso.0, foot_iso.0);
+    }
+
+    #[test]
+    fn art_fire_flh_picks_slot_without_kind_guess() {
+        let art = Art::bare_beams_with_art_ini(
+            Ini::parse(
+                b"[DESO]\nPrimaryFireFLH=0,0,120\nSecondaryFireFLH=5,5,40\nTurretOffset=16\n",
+            )
+            .unwrap(),
+        );
+        assert_eq!(art.fire_flh("DESO", 0), Some((0, 0, 120)));
+        assert_eq!(art.fire_flh("DESO", 1), Some((5, 5, 40)));
+        assert_eq!(art.turret_offset_leptons("DESO"), 16);
+        assert_eq!(art.fire_flh("MISSING", 0), None);
+        assert_eq!(art.fire_flh("", 0), None);
+        assert_eq!(art.turret_offset_leptons("MISSING"), 0);
+    }
+
+    #[test]
+    fn beam_bags_on_separate_art_do_not_alias() {
+        let mut a = BeamBag::default();
+        let mut b = BeamBag::default();
+        a.entries[0] = BeamEntry {
+            from: 1,
+            to: 2,
+            fire_tick: 9,
+            x: 0,
+            y: 0,
+            tx: 1,
+            ty: 0,
+            ox: 0,
+            oy: 0,
+            oz: 0,
+            color: [0, 255, 0],
+        };
+        a.len = 1;
+        a.last_tick = 9;
+        assert_eq!(b.len, 0);
+        a.clear();
+        assert_eq!(a.len, 0);
+        assert_eq!(b.len, 0);
+        b.entries[0].color = [255, 0, 0];
+        b.len = 1;
+        assert_ne!(a.len, b.len);
+    }
 
     #[test]
     fn facing_north_and_east_map_to_vxl_yaw() {
@@ -3846,6 +4319,7 @@ Idle1=56,15,0,W\nIdle2=71,14,0,E\n",
         let neutral_rgb = building::light_grey_rgb(&rules);
         Art {
             charge_frames: Default::default(),
+            beams: BeamBag::default(),
             idle_action_ticks: idle_action_period_ticks(&rules),
             shovel: mining::Shovel::default(),
             theater: theater_info("temperate"),

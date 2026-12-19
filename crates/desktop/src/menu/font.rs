@@ -100,6 +100,47 @@ pub fn wrap_plain(s: &str, width: i32, mut advance: impl FnMut(char) -> i32) -> 
     wrap_measured(&measured, width)
 }
 
+/// Line step used by [`label_wrap`] / [`measure_wrap`] (size + 1px gap).
+pub fn wrap_line_height(size: u32) -> i32 {
+    (size as i32).saturating_add(WRAP_LINE_GAP).max(1)
+}
+
+/// Measure wrapped text with the same glyph advances as [`label_wrap`].
+///
+/// Returns `(content_w, content_h)` for the ink box after wrapping to `max_w`.
+/// Short strings shrink below `max_w`; empty / invalid inputs yield `(0, 0)`.
+pub fn measure_wrap(s: &str, max_w: i32, size: u32) -> (i32, i32) {
+    if size == 0 || max_w <= 0 || s.is_empty() {
+        return (0, 0);
+    }
+    let line_h = wrap_line_height(size);
+    if let Some(m) = with_engine_value(|eng| eng.measure_wrapped(s, max_w, line_h, size)) {
+        return m;
+    }
+    let adv = fallback_advance(size);
+    let lines = wrap_plain(s, max_w, |_| adv);
+    measure_lines_width_height(&lines, line_h, |line| {
+        (line.chars().count() as i32).saturating_mul(adv)
+    })
+}
+
+fn measure_lines_width_height(
+    lines: &[String],
+    line_h: i32,
+    mut line_width: impl FnMut(&str) -> i32,
+) -> (i32, i32) {
+    if lines.is_empty() {
+        return (0, 0);
+    }
+    let width = lines
+        .iter()
+        .map(|line| line_width(line).max(0))
+        .max()
+        .unwrap_or(0);
+    let height = (lines.len() as i32).saturating_mul(line_h.max(1));
+    (width, height)
+}
+
 struct CachedGlyph {
     mask: Vec<u8>,
     left: i32,
@@ -125,8 +166,12 @@ enum EngineSlot {
 static ENGINE: Mutex<Option<EngineSlot>> = Mutex::new(None);
 
 fn with_engine(f: impl FnOnce(&mut FontEngine)) -> bool {
+    with_engine_value(f).is_some()
+}
+
+fn with_engine_value<R>(f: impl FnOnce(&mut FontEngine) -> R) -> Option<R> {
     let Ok(mut guard) = ENGINE.lock() else {
-        return false;
+        return None;
     };
     if guard.is_none() {
         *guard = Some(match FontEngine::load() {
@@ -135,11 +180,8 @@ fn with_engine(f: impl FnOnce(&mut FontEngine)) -> bool {
         });
     }
     match guard.as_mut() {
-        Some(EngineSlot::Ready(eng)) => {
-            f(eng.as_mut());
-            true
-        }
-        _ => false,
+        Some(EngineSlot::Ready(eng)) => Some(f(eng.as_mut())),
+        _ => None,
     }
 }
 
@@ -177,18 +219,7 @@ impl FontEngine {
         size: u32,
         color: [u8; 4],
     ) {
-        let measured: Vec<(char, i32)> = s
-            .chars()
-            .map(|ch| {
-                let a = if ch == '\n' || ch == '\r' {
-                    0
-                } else {
-                    self.glyph_advance(ch, size)
-                };
-                (ch, a)
-            })
-            .collect();
-        let lines = wrap_measured(&measured, w);
+        let lines = self.wrap_lines(s, w, size);
         let box_bottom = y.saturating_add(max_h);
         for (i, line) in lines.iter().enumerate() {
             let ly = y.saturating_add((i as i32).saturating_mul(line_h));
@@ -200,6 +231,39 @@ impl FontEngine {
             }
             self.draw(c, line, x, ly, w, size, false, color, Some(box_bottom));
         }
+    }
+
+    fn measure_wrapped(&mut self, s: &str, max_w: i32, line_h: i32, size: u32) -> (i32, i32) {
+        let lines = self.wrap_lines(s, max_w, size);
+        let mut width = 0i32;
+        for line in &lines {
+            let mut w = 0i32;
+            for ch in line.chars() {
+                w = w.saturating_add(self.glyph_advance(ch, size).max(0));
+            }
+            width = width.max(w);
+        }
+        let height = if lines.is_empty() {
+            0
+        } else {
+            (lines.len() as i32).saturating_mul(line_h.max(1))
+        };
+        (width, height)
+    }
+
+    fn wrap_lines(&mut self, s: &str, max_w: i32, size: u32) -> Vec<String> {
+        let measured: Vec<(char, i32)> = s
+            .chars()
+            .map(|ch| {
+                let a = if ch == '\n' || ch == '\r' {
+                    0
+                } else {
+                    self.glyph_advance(ch, size)
+                };
+                (ch, a)
+            })
+            .collect();
+        wrap_measured(&measured, max_w)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -699,5 +763,22 @@ mod tests {
             lines.len() >= 3,
             "newline + long token should wrap: {lines:?}"
         );
+    }
+
+    #[test]
+    fn measure_wrap_shrinks_short_text_and_wraps_long() {
+        let short = measure_wrap("就绪", 280, 12);
+        assert!(short.0 > 0 && short.0 < 280, "short tip must hug content: {short:?}");
+        assert_eq!(short.1, wrap_line_height(12));
+
+        let long = measure_wrap("abcdefghijklmnopqrstuvwxyzABCDEF", 40, 12);
+        assert!(long.0 <= 40, "wrapped width must stay in max: {long:?}");
+        assert!(
+            long.1 >= wrap_line_height(12) * 2,
+            "long ASCII must wrap to multiple lines: {long:?}"
+        );
+
+        assert_eq!(measure_wrap("", 40, 12), (0, 0));
+        assert_eq!(measure_wrap("x", 0, 12), (0, 0));
     }
 }

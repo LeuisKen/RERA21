@@ -551,7 +551,8 @@ impl Game {
             let Some(menu) = self.menu.as_mut() else {
                 return;
             };
-            let start = menu.pointer(action, x, y, &mut self.cfg);
+            // Borrow Library only for gallery open / availability refresh.
+            let start = menu.pointer(action, x, y, &mut self.cfg, &self.lib);
             if menu.quit {
                 self.quit = true;
                 return;

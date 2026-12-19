@@ -780,9 +780,16 @@ where
 
 /// Classic (non-stock) starting mix: vehicles take 2/3 share, rest infantry.
 ///
+/// Budget is the exact ratio `(Σcost × UnitCount) / n`. Of that, 2/3 is split
+/// evenly across available basic vehicles; the remainder is split evenly across
+/// the rest. Intermediate shares keep their denominators — only the per-type
+/// purchase count applies `div_ceil`. Wide integers carry the fractional
+/// remainder and guard overflow; the count is narrowed to `u32` last.
+///
 /// `pool_mask` selects which combatant-owned types feed the average cost
 /// (shared across seats). `country_mask` filters the lines actually drawn for
 /// one seat. When `pool_mask == 0`, the country mask is used for both.
+/// Ownership, `allowed_multiplayer`, and zero-cost rows are filtered out.
 pub fn generate_classic_lines(
     unit_count: u32,
     vehicle_indices: &[u16],
@@ -801,23 +808,27 @@ pub fn generate_classic_lines(
     let pool: Vec<StartCandidate> = rules
         .iter()
         .copied()
-        .filter(|r| r.owners & avg_mask != 0 && r.allowed_multiplayer)
+        .filter(|r| r.owners & avg_mask != 0 && r.allowed_multiplayer && r.cost > 0)
         .collect();
     if pool.is_empty() {
         return Vec::new();
     }
-    let total_cost: u32 = pool.iter().map(|r| r.cost).sum();
-    let average_cost = (total_cost / pool.len() as u32).saturating_mul(unit_count);
+    // Exact budget ratio Σcost×UnitCount / n — denominator kept until div_ceil.
+    let total_cost = pool.iter().fold(0i128, |acc, r| acc.saturating_add(i128::from(r.cost)));
+    let pool_n = pool.len() as i128;
+    let units = i128::from(unit_count);
+    // rem = (total_cost × units) / pool_n after vehicle spend.
+    let mut rem_num = total_cost.saturating_mul(units);
+    let rem_den = pool_n;
 
     let available: Vec<StartCandidate> = rules
         .iter()
         .copied()
-        .filter(|r| r.owners & country_mask != 0 && r.allowed_multiplayer)
+        .filter(|r| r.owners & country_mask != 0 && r.allowed_multiplayer && r.cost > 0)
         .collect();
     if available.is_empty() {
         return Vec::new();
     }
-    let mut remaining = average_cost as i64;
     let mut lines = Vec::new();
 
     let vehicles: Vec<StartCandidate> = available
@@ -826,18 +837,23 @@ pub fn generate_classic_lines(
         .filter(|r| vehicle_indices.contains(&r.name_index))
         .collect();
     if !vehicles.is_empty() {
-        let share_num = 2i64;
-        let share_den = 3i64 * vehicles.len() as i64;
+        // Per-vehicle share = (2/3) × budget / v = (2 × Σ × U) / (3 × n × v).
+        let v = vehicles.len() as i128;
+        let share_num = rem_num.saturating_mul(2);
+        let share_den = rem_den.saturating_mul(3).saturating_mul(v);
         for b in &vehicles {
-            if remaining <= 0 {
+            if rem_num <= 0 {
                 break;
             }
-            let slice = (share_num * average_cost as i64) / share_den;
-            let count = ((slice + i64::from(b.cost) - 1) / i64::from(b.cost.max(1))).max(0) as u32;
+            let cost = i128::from(b.cost);
+            let count = div_ceil_count(share_num, share_den.saturating_mul(cost));
             if count == 0 {
                 continue;
             }
-            remaining -= i64::from(count.saturating_mul(b.cost));
+            // rem_num/rem_den -= count × cost  →  rem_num -= count × cost × rem_den
+            rem_num = rem_num.saturating_sub(
+                i128::from(count).saturating_mul(cost).saturating_mul(rem_den),
+            );
             lines.push(StartingLine {
                 name_index: b.name_index,
                 kind: StartKind::Vehicle,
@@ -851,25 +867,46 @@ pub fn generate_classic_lines(
         .copied()
         .filter(|r| !vehicle_indices.contains(&r.name_index))
         .collect();
-    if !others.is_empty() && remaining > 0 {
-        let per = remaining / others.len() as i64;
-        for o in &others {
-            if remaining <= 0 {
+    if !others.is_empty() && rem_num > 0 {
+        // Freeze the per-type share before spending it. Only the stop condition
+        // depends on the running balance.
+        let share_num = rem_num;
+        let share_den = rem_den.saturating_mul(others.len() as i128);
+        for other in &others {
+            if rem_num <= 0 {
                 break;
             }
-            let count = ((per + i64::from(o.cost) - 1) / i64::from(o.cost.max(1))).max(0) as u32;
+            let cost = i128::from(other.cost);
+            let count = div_ceil_count(share_num, share_den.saturating_mul(cost));
             if count == 0 {
                 continue;
             }
-            remaining -= i64::from(count.saturating_mul(o.cost));
+            rem_num = rem_num.saturating_sub(
+                i128::from(count).saturating_mul(cost).saturating_mul(rem_den),
+            );
             lines.push(StartingLine {
-                name_index: o.name_index,
-                kind: o.kind,
+                name_index: other.name_index,
+                kind: other.kind,
                 count,
             });
         }
     }
     lines
+}
+
+/// `ceil(num / den)` as `u32`, or 0 when non-positive. Narrows only here.
+fn div_ceil_count(num: i128, den: i128) -> u32 {
+    if num <= 0 || den <= 0 {
+        return 0;
+    }
+    let q = num.saturating_add(den.saturating_sub(1)) / den;
+    if q <= 0 {
+        0
+    } else if q >= i128::from(u32::MAX) {
+        u32::MAX
+    } else {
+        q as u32
+    }
 }
 
 /// Opening AI credit grant: `trunc(credits × coefficient_percent / 100)`.
@@ -1670,5 +1707,234 @@ mod tests {
         let seats = resolve_seats(&drafts, 5, 8, 4, &coords, &mut rng).unwrap();
         assert_eq!(seats[0].start, 1);
         assert_eq!(seats[1].start, 4);
+    }
+
+    /// Same-faction classic mix: vehicle 700 + infantry 201, UnitCount 7 → 4 / 2.
+    ///
+    /// ceil((2×901×7)/(3×2×700))=4; rem (6307−5600)/2 → ceil(707/(2×201))=2.
+    #[test]
+    fn classic_cost_same_faction_vehicle_infantry_ratio() {
+        let rules = [
+            StartCandidate {
+                name_index: 10,
+                kind: StartKind::Vehicle,
+                cost: 700,
+                tech_level: 1,
+                allowed_multiplayer: true,
+                owners: 0b1,
+            },
+            StartCandidate {
+                name_index: 20,
+                kind: StartKind::Infantry,
+                cost: 201,
+                tech_level: 1,
+                allowed_multiplayer: true,
+                owners: 0b1,
+            },
+        ];
+        let lines = generate_classic_lines(7, &[10], &rules, 0b1, 0b1);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(
+            lines[0],
+            StartingLine {
+                name_index: 10,
+                kind: StartKind::Vehicle,
+                count: 4,
+            }
+        );
+        assert_eq!(
+            lines[1],
+            StartingLine {
+                name_index: 20,
+                kind: StartKind::Infantry,
+                count: 2,
+            }
+        );
+    }
+
+    /// Mid-share trunc would yield 1 vehicle + 1 infantry; kept denominator → 2 / 0.
+    /// ceil((2×1051×2)/(3×2×700))=ceil(4204/4200)=2; rem negative → no infantry.
+    #[test]
+    fn classic_cost_vehicle_share_keeps_denominator() {
+        let rules = [
+            StartCandidate {
+                name_index: 10,
+                kind: StartKind::Vehicle,
+                cost: 700,
+                tech_level: 1,
+                allowed_multiplayer: true,
+                owners: 0b1,
+            },
+            StartCandidate {
+                name_index: 20,
+                kind: StartKind::Infantry,
+                cost: 351,
+                tech_level: 1,
+                allowed_multiplayer: true,
+                owners: 0b1,
+            },
+        ];
+        let lines = generate_classic_lines(2, &[10], &rules, 0b1, 0b1);
+        assert_eq!(
+            lines,
+            vec![StartingLine {
+                name_index: 10,
+                kind: StartKind::Vehicle,
+                count: 2,
+            }]
+        );
+    }
+
+    #[test]
+    fn classic_infantry_share_is_fixed_after_vehicle_purchases() {
+        let vehicle = StartCandidate {
+            name_index: 10,
+            kind: StartKind::Vehicle,
+            cost: 600,
+            tech_level: 1,
+            allowed_multiplayer: true,
+            owners: 1,
+        };
+        let first = StartCandidate {
+            name_index: 11,
+            kind: StartKind::Infantry,
+            cost: 100,
+            ..vehicle
+        };
+        let second = StartCandidate { name_index: 12, ..first };
+        let lines = generate_classic_lines(9, &[10], &[vehicle, first, second], 1, 1);
+        assert_eq!(
+            lines.iter().map(|l| (l.name_index, l.count)).collect::<Vec<_>>(),
+            [(10, 3), (11, 3), (12, 3)]
+        );
+    }
+
+    /// Budget trunc to 700 leaves rem 0; fractional rem 1/2 still ceil-buys one infantry.
+    #[test]
+    fn classic_cost_fractional_remainder_buys_infantry() {
+        let rules = [
+            StartCandidate {
+                name_index: 10,
+                kind: StartKind::Vehicle,
+                cost: 700,
+                tech_level: 1,
+                allowed_multiplayer: true,
+                owners: 0b1,
+            },
+            StartCandidate {
+                name_index: 20,
+                kind: StartKind::Infantry,
+                cost: 701,
+                tech_level: 1,
+                allowed_multiplayer: true,
+                owners: 0b1,
+            },
+        ];
+        let lines = generate_classic_lines(1, &[10], &rules, 0b1, 0b1);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(
+            lines[0],
+            StartingLine {
+                name_index: 10,
+                kind: StartKind::Vehicle,
+                count: 1,
+            }
+        );
+        assert_eq!(
+            lines[1],
+            StartingLine {
+                name_index: 20,
+                kind: StartKind::Infantry,
+                count: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn classic_cost_edges_ownership_disable_zero_and_empty() {
+        let owned = [
+            StartCandidate {
+                name_index: 1,
+                kind: StartKind::Vehicle,
+                cost: 700,
+                tech_level: 1,
+                allowed_multiplayer: true,
+                owners: 0b1,
+            },
+            StartCandidate {
+                name_index: 2,
+                kind: StartKind::Infantry,
+                cost: 201,
+                tech_level: 1,
+                allowed_multiplayer: true,
+                owners: 0b1,
+            },
+            // Foreign owner — ignored for this seat / pool.
+            StartCandidate {
+                name_index: 3,
+                kind: StartKind::Vehicle,
+                cost: 50,
+                tech_level: 1,
+                allowed_multiplayer: true,
+                owners: 0b10,
+            },
+            // Disabled multiplayer.
+            StartCandidate {
+                name_index: 4,
+                kind: StartKind::Infantry,
+                cost: 100,
+                tech_level: 1,
+                allowed_multiplayer: false,
+                owners: 0b1,
+            },
+            // Zero cost — excluded from average and purchases.
+            StartCandidate {
+                name_index: 5,
+                kind: StartKind::Infantry,
+                cost: 0,
+                tech_level: 1,
+                allowed_multiplayer: true,
+                owners: 0b1,
+            },
+        ];
+        assert!(generate_classic_lines(7, &[1], &owned, 0, 0b1).is_empty());
+        assert!(generate_classic_lines(0, &[1], &owned, 0b1, 0b1).is_empty());
+
+        let lines = generate_classic_lines(7, &[1], &owned, 0b1, 0b1);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].name_index, 1);
+        assert_eq!(lines[0].count, 4);
+        assert_eq!(lines[1].name_index, 2);
+        assert_eq!(lines[1].count, 2);
+        assert!(lines.iter().all(|l| l.name_index != 3 && l.name_index != 4 && l.name_index != 5));
+
+        // Infantry-only: full budget goes to the remainder pool.
+        let infantry_only = [
+            StartCandidate {
+                name_index: 20,
+                kind: StartKind::Infantry,
+                cost: 201,
+                tech_level: 1,
+                allowed_multiplayer: true,
+                owners: 0b1,
+            },
+        ];
+        let only = generate_classic_lines(7, &[], &infantry_only, 0b1, 0b1);
+        assert_eq!(only.len(), 1);
+        // budget = (201×7)/1 = 1407; ceil(1407/201)=7
+        assert_eq!(only[0].count, 7);
+
+        // All zero-cost → empty (no budget pool).
+        let zeros = [
+            StartCandidate {
+                name_index: 9,
+                kind: StartKind::Vehicle,
+                cost: 0,
+                tech_level: 1,
+                allowed_multiplayer: true,
+                owners: 0b1,
+            },
+        ];
+        assert!(generate_classic_lines(5, &[9], &zeros, 0b1, 0b1).is_empty());
     }
 }

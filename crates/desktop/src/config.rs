@@ -7,12 +7,22 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
 
-const DEFAULT_MAP: &str = "XMP29U2.map";
 const DEFAULT_PROFILE: &str = "yuri";
+const DEFAULT_MAP_YURI: &str = "XMP29U2.map";
+const DEFAULT_MAP_RA2: &str = "MP29U2.map";
 const DEFAULT_SPEED: u32 = 6;
 const DEFAULT_FACTION: u8 = 0;
 const MAX_SPEED: u32 = 9;
 const MAX_FACTION: u8 = 2;
+
+/// Default skirmish map for a rules pack (RA2 stock vs Yuri expansion).
+pub fn default_map_for_profile(profile: &str) -> &'static str {
+    if profile.eq_ignore_ascii_case("ra2") {
+        DEFAULT_MAP_RA2
+    } else {
+        DEFAULT_MAP_YURI
+    }
+}
 
 /// Wire / lobby sentinel: random country (matches match opening).
 pub const RANDOM_COUNTRY: u8 = 10;
@@ -213,6 +223,50 @@ pub fn country_count_for_profile(profile: &str) -> u8 {
     }
 }
 
+/// Highest CLI / lobby faction kit for `profile` (RA2 Allied/Soviet only).
+pub fn max_faction_for_profile(profile: &str) -> u8 {
+    // Yuri country index 9 exists only when the pool includes it.
+    if country_count_for_profile(profile) > 9 {
+        2
+    } else {
+        1
+    }
+}
+
+/// Dropdown length: concrete countries plus one random sentinel row.
+pub fn country_dropdown_len(profile: &str) -> usize {
+    usize::from(country_count_for_profile(profile)).saturating_add(1)
+}
+
+/// Map a country dropdown index onto wire country (`RANDOM_COUNTRY` for last).
+pub fn country_from_dropdown(profile: &str, choice: usize) -> u8 {
+    let count = country_count_for_profile(profile);
+    if (choice as u8) >= count {
+        RANDOM_COUNTRY
+    } else {
+        choice as u8
+    }
+}
+
+/// Index into flag / name tables (0..=9 countries, 10 = random `???`).
+pub fn country_display_index(profile: &str, country: u8) -> usize {
+    if country == RANDOM_COUNTRY {
+        return 10;
+    }
+    let count = country_count_for_profile(profile);
+    if country < count {
+        usize::from(country)
+    } else {
+        // Out-of-pool (e.g. Yuri on RA2): show random chrome, not a false Yuri pick.
+        10
+    }
+}
+
+/// Wire country is concrete in-pool or the shared random sentinel.
+pub fn seat_country_valid(profile: &str, country: u8) -> bool {
+    country == RANDOM_COUNTRY || country < country_count_for_profile(profile)
+}
+
 /// Map CLI faction side 0/1/2 onto chief seat country America / Russia / Yuri.
 fn chief_country_for_faction(faction: u8) -> u8 {
     match faction {
@@ -279,7 +333,7 @@ fn parse_from(
     assets_env: Option<std::ffi::OsString>,
 ) -> Result<Config, String> {
     let mut profile = DEFAULT_PROFILE.to_string();
-    let mut map = DEFAULT_MAP.to_string();
+    let mut map = None;
     let mut campaign = false;
     let mut faction = DEFAULT_FACTION;
     let mut speed = DEFAULT_SPEED;
@@ -327,10 +381,10 @@ fn parse_from(
                 let value = args
                     .get(i)
                     .ok_or_else(|| "missing --map value".to_string())?;
-                map = parse_map(value)?;
+                map = Some(parse_map(value)?);
             }
             flag if flag.starts_with("--map=") => {
-                map = parse_map(&flag["--map=".len()..])?;
+                map = Some(parse_map(&flag["--map=".len()..])?);
             }
             "--speed" => {
                 i += 1;
@@ -406,6 +460,14 @@ fn parse_from(
     }
 
     let roots = resolve_roots(&assets, assets_env)?;
+    let max_faction = max_faction_for_profile(&profile);
+    if faction > max_faction {
+        return Err(format!(
+            "--faction must be 0..{max_faction} for profile '{profile}', got {faction}"
+        ));
+    }
+    // Profile default only when `--map` was omitted; never rewrite an explicit path.
+    let map = map.unwrap_or_else(|| default_map_for_profile(&profile).to_string());
     setup.rows[0].country = chief_country_for_faction(faction);
     setup.seed = seed;
     Ok(Config {
@@ -534,6 +596,8 @@ fn parse_path_value(value: &str, flag: &str) -> Result<PathBuf, String> {
 }
 
 fn print_help() {
+    let yuri_map = default_map_for_profile("yuri");
+    let ra2_map = default_map_for_profile("ra2");
     println!(
         "\
 rera21-desktop — native Red Alert 2 / Yuri's Revenge shell
@@ -541,11 +605,11 @@ rera21-desktop — native Red Alert 2 / Yuri's Revenge shell
 Options:
   --assets DIR          Asset root (repeatable). Overrides RERA21_ASSETS.
   --profile yuri|ra2    Rules pack (default: yuri)
-  --map NAME            Map file (default: {DEFAULT_MAP})
+  --map NAME            Map file (default: {yuri_map} for yuri, {ra2_map} for ra2)
   --campaign            Treat map as a campaign mission
   --direct              Skip the menu and start immediately
   --speed N             Playback gear 0..{MAX_SPEED} (default: {DEFAULT_SPEED})
-  --faction N           Player side 0..{MAX_FACTION} (default: {DEFAULT_FACTION})
+  --faction N           Player side 0..1 (ra2) or 0..2 (yuri); default {DEFAULT_FACTION}
   --frames N            Exit after N presented frames
   --snapshot PATH       Write a PNG snapshot path when frames complete
   --script PATH         Optional scripted input path
@@ -585,6 +649,7 @@ mod tests {
         let cfg = parse_from(args(&["--assets", root.to_str().unwrap()]), None).unwrap();
         assert_eq!(cfg.roots, vec![root]);
         assert_eq!(cfg.profile, "yuri");
+        assert_eq!(cfg.map, default_map_for_profile("yuri"));
         assert_eq!(cfg.map, "XMP29U2.map");
         assert!(!cfg.campaign);
         assert!(!cfg.direct);
@@ -605,6 +670,73 @@ mod tests {
         for seat in &cfg.setup.rows[2..] {
             assert_eq!(seat.cpu, 0);
         }
+    }
+
+    #[test]
+    fn profile_selects_stock_or_expansion_default_map() {
+        assert_eq!(default_map_for_profile("yuri"), "XMP29U2.map");
+        assert_eq!(default_map_for_profile("ra2"), "MP29U2.map");
+        assert_eq!(default_map_for_profile("RA2"), "MP29U2.map");
+        let root = temp_dir("profile-map");
+        let root_s = root.to_str().unwrap().to_string();
+        let yuri = parse_from(args(&["--assets", &root_s]), None).unwrap();
+        assert_eq!(yuri.map, "XMP29U2.map");
+        let ra2 = parse_from(args(&["--assets", &root_s, "--profile=ra2"]), None).unwrap();
+        assert_eq!(ra2.profile, "ra2");
+        assert_eq!(ra2.map, "MP29U2.map");
+        // Profile after other flags still picks the pack default when --map is absent.
+        let late = parse_from(
+            args(&["--assets", &root_s, "--direct", "--profile", "ra2"]),
+            None,
+        )
+        .unwrap();
+        assert!(late.direct);
+        assert_eq!(late.map, "MP29U2.map");
+    }
+
+    #[test]
+    fn explicit_map_is_never_replaced_by_profile_default() {
+        let root = temp_dir("explicit-map");
+        let root_s = root.to_str().unwrap().to_string();
+        let keep = parse_from(
+            args(&[
+                "--assets",
+                &root_s,
+                "--profile=ra2",
+                "--map",
+                "XMP29U2.map",
+            ]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(keep.profile, "ra2");
+        assert_eq!(keep.map, "XMP29U2.map");
+        let mission = parse_from(
+            args(&[
+                "--assets",
+                &root_s,
+                "--profile=ra2",
+                "--map=all01.map",
+                "--campaign",
+            ]),
+            None,
+        )
+        .unwrap();
+        assert!(mission.campaign);
+        assert_eq!(mission.map, "all01.map");
+        // Order: --map before --profile must still keep the explicit path.
+        let ordered = parse_from(
+            args(&[
+                "--assets",
+                &root_s,
+                "--map=custom.mpr",
+                "--profile=yuri",
+            ]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(ordered.map, "custom.mpr");
+        assert_ne!(ordered.map, default_map_for_profile("yuri"));
     }
 
     #[test]
@@ -671,7 +803,7 @@ mod tests {
                 "--direct",
                 "--speed=3",
                 "--faction",
-                "2",
+                "1",
                 "--frames=12",
                 "--snapshot",
                 "out.png",
@@ -686,8 +818,8 @@ mod tests {
         assert!(cfg.campaign);
         assert!(cfg.direct);
         assert_eq!(cfg.speed, 3);
-        assert_eq!(cfg.faction, 2);
-        assert_eq!(cfg.setup.rows[0].country, 9);
+        assert_eq!(cfg.faction, 1);
+        assert_eq!(cfg.setup.rows[0].country, 4);
         assert_eq!(cfg.frames, Some(12));
         assert_eq!(cfg.snapshot.as_deref(), Some(Path::new("out.png")));
         assert_eq!(cfg.script.as_deref(), Some(Path::new("play.txt")));
@@ -726,7 +858,21 @@ mod tests {
         assert!(parse_from(args(&["--speed", "0", "--assets", &root_s]), None).is_ok());
         assert!(parse_from(args(&["--speed", "9", "--assets", &root_s]), None).is_ok());
         assert!(parse_from(args(&["--faction", "0", "--assets", &root_s]), None).is_ok());
+        // Default profile is yuri: faction 2 (Yuri) remains legal.
         assert!(parse_from(args(&["--faction", "2", "--assets", &root_s]), None).is_ok());
+        // RA2 has no Yuri kit — faction 2 must fail even though the raw range is 0..2.
+        let err = parse_from(
+            args(&["--assets", &root_s, "--profile=ra2", "--faction", "2"]),
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("--faction"));
+        assert!(err.contains("ra2"));
+        assert!(parse_from(
+            args(&["--assets", &root_s, "--profile=ra2", "--faction", "1"]),
+            None
+        )
+        .is_ok());
     }
 
     #[test]
@@ -939,5 +1085,51 @@ mod tests {
         assert_eq!(faction_for_country(4), 1);
         assert_eq!(faction_for_country(9), 2);
         assert_eq!(faction_for_country(RANDOM_COUNTRY), 0);
+    }
+
+    #[test]
+    fn ra2_country_pool_rejects_yuri_faction_and_maps_dropdown() {
+        assert_eq!(country_count_for_profile("ra2"), 9);
+        assert_eq!(country_count_for_profile("yuri"), 10);
+        assert_eq!(max_faction_for_profile("ra2"), 1);
+        assert_eq!(max_faction_for_profile("yuri"), 2);
+        assert_eq!(country_dropdown_len("ra2"), 10);
+        assert_eq!(country_dropdown_len("yuri"), 11);
+
+        // Last dropdown row is always the shared random sentinel (not country_count).
+        assert_eq!(country_from_dropdown("ra2", 9), RANDOM_COUNTRY);
+        assert_eq!(country_from_dropdown("ra2", 8), 8); // Korea
+        assert_eq!(country_from_dropdown("yuri", 9), 9); // Yuri
+        assert_eq!(country_from_dropdown("yuri", 10), RANDOM_COUNTRY);
+
+        assert!(seat_country_valid("ra2", 8));
+        assert!(seat_country_valid("ra2", RANDOM_COUNTRY));
+        assert!(!seat_country_valid("ra2", 9)); // Yuri index is out of RA2 pool
+        assert!(seat_country_valid("yuri", 9));
+        assert!(seat_country_valid("yuri", RANDOM_COUNTRY));
+
+        assert_eq!(country_display_index("ra2", 8), 8);
+        assert_eq!(country_display_index("ra2", RANDOM_COUNTRY), 10);
+        assert_eq!(country_display_index("ra2", 9), 10); // hide invalid Yuri as ???
+        assert_eq!(country_display_index("yuri", 9), 9);
+        assert_eq!(country_display_index("yuri", RANDOM_COUNTRY), 10);
+
+        let root = temp_dir("ra2-faction");
+        let root_s = root.to_str().unwrap().to_string();
+        // Order-independent: faction before profile still rejects Yuri on RA2.
+        let err = parse_from(
+            args(&["--assets", &root_s, "--faction=2", "--profile", "ra2"]),
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("ra2"));
+        let soviet = parse_from(
+            args(&["--assets", &root_s, "--faction=1", "--profile=ra2"]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(soviet.faction, 1);
+        assert_eq!(soviet.setup.rows[0].country, 4);
+        assert!(seat_country_valid("ra2", soviet.setup.rows[0].country));
     }
 }

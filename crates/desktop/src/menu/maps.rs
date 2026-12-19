@@ -5,7 +5,7 @@
 //! never retains raw map bytes or decodes the full battlefield.
 
 use crate::canvas::{Canvas, Image};
-use crate::config::Config;
+use crate::config::{Config, default_map_for_profile};
 use crate::library::Library;
 use rera21_assets::ini::Ini;
 use rera21_assets::map;
@@ -55,8 +55,6 @@ const DIGIT_INK: [u8; 4] = [0, 0, 0, 255];
 const MODE_LABELS: [&str; 3] = ["作戰", "自由交戰", "小隊聯盟"];
 /// GameMode tags matching common MultiMaps entries (real filter strings).
 const MODE_TAGS: [&str; 3] = ["standard", "meatgrind", "unholyalliance"];
-
-const DEFAULT_MAP: &str = "xmp29u2.map";
 
 const SCROLL_UP_NAMES: &[&str] = &["uparrowr.pcx"];
 const SCROLL_DOWN_NAMES: &[&str] = &["dnarrowr.pcx"];
@@ -133,9 +131,12 @@ impl Catalog {
         };
         cat.rebuild_filter();
         if cfg.campaign {
-            cat.apply_name(DEFAULT_MAP, true);
-        } else {
+            // Mission maps stay on cfg; skirmish lobby seeds the profile default.
+            cat.apply_name(default_map_for_profile(profile), true);
+        } else if !cfg.map.is_empty() {
             cat.apply_name(&cfg.map, true);
+        } else {
+            cat.apply_name(default_map_for_profile(profile), true);
         }
         cat.opened = false;
         cat
@@ -532,6 +533,21 @@ impl Catalog {
                 return true;
             }
         }
+        // Explicit / already-selected / mission paths must not be silently swapped.
+        if !key.is_empty() {
+            self.selected = 0;
+            self.candidate_name = name.to_string();
+            self.candidate_label = basename_display(name);
+            self.candidate_players = 0;
+            self.candidate_preview = None;
+            if commit {
+                self.committed_name = self.candidate_name.clone();
+                self.committed_label = self.candidate_label.clone();
+                self.committed_players = self.candidate_players;
+                self.committed_preview = None;
+            }
+            return false;
+        }
         if !self.filtered.is_empty() {
             self.select_index(0);
             if commit {
@@ -586,6 +602,13 @@ fn mode_matches(modes: &[String], tag: &str) -> bool {
         return true;
     }
     modes.iter().any(|m| m.eq_ignore_ascii_case(tag))
+}
+
+fn promote_default_map(order: &mut [String], profile: &str) {
+    let prefer = basename_key(default_map_for_profile(profile));
+    if let Some(pos) = order.iter().position(|n| basename_key(n) == prefer) {
+        order[..=pos].rotate_right(1);
+    }
 }
 
 fn collect_skirmish(lib: &Library, profile: &str, csf: &HashMap<String, String>) -> Vec<Entry> {
@@ -652,11 +675,7 @@ fn collect_skirmish(lib: &Library, profile: &str, csf: &HashMap<String, String>)
         );
     }
 
-    // Preferred first item when present.
-    if let Some(pos) = order.iter().position(|n| basename_key(n) == DEFAULT_MAP) {
-        let first = order.remove(pos);
-        order.insert(0, first);
-    }
+    promote_default_map(&mut order, profile);
 
     order
         .into_iter()
@@ -1014,7 +1033,7 @@ fn read_missions(lib: &Library, profile: &str) -> Option<Ini> {
     Ini::parse(&bytes).ok()
 }
 
-fn load_csf(lib: &Library, profile: &str) -> HashMap<String, String> {
+pub(super) fn load_csf(lib: &Library, profile: &str) -> HashMap<String, String> {
     let mut out = HashMap::new();
     for name in csf_files(profile) {
         if !lib.has(name) {
@@ -1474,6 +1493,62 @@ mod tests {
         assert_eq!(cat.display_label(true), "阿尔法");
         assert_eq!(cat.name(false), "maps/beta.map");
         assert_eq!(cat.display_label(false), "贝塔");
+    }
+
+    #[test]
+    fn profile_default_map_matches_cli_and_is_preferred_basename() {
+        assert_eq!(default_map_for_profile("yuri"), "XMP29U2.map");
+        assert_eq!(default_map_for_profile("ra2"), "MP29U2.map");
+        assert_eq!(basename_key(default_map_for_profile("yuri")), "xmp29u2.map");
+        assert_eq!(basename_key(default_map_for_profile("ra2")), "mp29u2.map");
+        // Catalog reorder uses the same key the CLI / direct start would pick.
+        let mut order: Vec<String> = vec![
+            "maps/other.map".into(),
+            "maps/MP29U2.map".into(),
+            "maps/XMP29U2.map".into(),
+        ];
+        promote_default_map(&mut order, "ra2");
+        assert_eq!(basename_key(&order[0]), "mp29u2.map");
+        assert_eq!(order[1], "maps/other.map");
+        promote_default_map(&mut order, "yuri");
+        assert_eq!(basename_key(&order[0]), "xmp29u2.map");
+        assert_eq!(order[1], "maps/MP29U2.map");
+        promote_default_map(&mut order[1..], "yuri");
+        assert_eq!(order[1], "maps/MP29U2.map");
+    }
+
+    #[test]
+    fn apply_name_keeps_explicit_path_instead_of_silent_catalog_swap() {
+        let mut cat = empty_catalog();
+        cat.skirmish = vec![
+            Entry {
+                name: "maps/first.map".into(),
+                label: "第一".into(),
+                modes: Vec::new(),
+                players: 2,
+                preview: None,
+            },
+            Entry {
+                name: "maps/second.map".into(),
+                label: "第二".into(),
+                modes: Vec::new(),
+                players: 4,
+                preview: None,
+            },
+        ];
+        cat.rebuild_filter();
+        // Unmatched explicit / mission / already-selected path must stay put.
+        assert!(!cat.apply_name("maps/custom.mpr", true));
+        assert_eq!(cat.committed_name, "maps/custom.mpr");
+        assert_eq!(cat.candidate_name, "maps/custom.mpr");
+        assert_ne!(cat.committed_name, "maps/first.map");
+        // Empty name may fall back to the first filtered row.
+        assert!(cat.apply_name("", true));
+        assert_eq!(cat.committed_name, "maps/first.map");
+        // Already-selected path that is in the list still wins over defaults.
+        assert!(cat.apply_name("maps/second.map", true));
+        assert_eq!(cat.committed_name, "maps/second.map");
+        assert_eq!(cat.committed_players, 4);
     }
 
     #[test]

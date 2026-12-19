@@ -492,7 +492,7 @@ pub struct RadiationGlobals {
 impl Default for RadiationGlobals {
     fn default() -> Self {
         Self {
-            color: [0, 255, 0],
+            color: DEFAULT_RAD_COLOR,
             duration_multiple: 1,
             application_delay: 15,
             level_max: 500,
@@ -504,6 +504,24 @@ impl Default for RadiationGlobals {
             site_warhead: String::new(),
         }
     }
+}
+
+/// Classic `[Radiation] RadColor` when the key is missing / unparsable.
+/// Shared by ground radiation tint and non-temporal `IsRadBeam` tracers.
+pub(super) const DEFAULT_RAD_COLOR: [u8; 3] = [0, 255, 0];
+
+/// Strict `R,G,B` → RGB; wrong arity / non-u8 → `default`. No heap.
+pub(super) fn parse_rgb_triplet(raw: &str, default: [u8; 3]) -> [u8; 3] {
+    let mut parts = raw.split(',').map(|s| s.trim().parse::<u8>().ok());
+    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some(Some(r)), Some(Some(g)), Some(Some(b)), None) => [r, g, b],
+        _ => default,
+    }
+}
+
+/// `[Radiation] RadColor` with classic green default. Beam + ground share this entry.
+pub(super) fn parse_rad_color(raw: &str) -> [u8; 3] {
+    parse_rgb_triplet(raw, DEFAULT_RAD_COLOR)
 }
 
 impl RadiationGlobals {
@@ -1458,14 +1476,7 @@ fn parse_mineral(lookup: &SectionIndex<'_>) -> MineralGlobals {
 /// `[Radiation]` → milliscale factors (0.2 → 200) and delay / cap knobs.
 pub(super) fn parse_radiation(lookup: &SectionIndex<'_>) -> RadiationGlobals {
     let mut r = RadiationGlobals::default();
-    if let Some(raw) = lookup.value("Radiation", "RadColor") {
-        let mut parts = raw.split(',').map(|s| s.trim().parse::<u8>().ok());
-        if let (Some(Some(red)), Some(Some(green)), Some(Some(blue)), None) =
-            (parts.next(), parts.next(), parts.next(), parts.next())
-        {
-            r.color = [red, green, blue];
-        }
-    }
+    r.color = parse_rad_color(lookup.value("Radiation", "RadColor").unwrap_or(""));
     r.duration_multiple = parse_u16_clamped(
         lookup
             .value("Radiation", "RadDurationMultiple")
@@ -1780,6 +1791,41 @@ mod tests {
         let sim = g.to_rules();
         assert_eq!(sim.level_factor, 200);
         assert_eq!(rules.radiation.level_factor, 200);
+    }
+
+    #[test]
+    fn rad_color_entry_custom_and_illegal_match_ground_defaults() {
+        assert_eq!(
+            super::parse_rad_color("17, 190, 224"),
+            [17, 190, 224]
+        );
+        assert_eq!(
+            super::parse_rad_color(""),
+            super::DEFAULT_RAD_COLOR
+        );
+        assert_eq!(
+            super::parse_rad_color("1,2"),
+            super::DEFAULT_RAD_COLOR
+        );
+        assert_eq!(
+            super::parse_rad_color("1,2,3,4"),
+            super::DEFAULT_RAD_COLOR
+        );
+        assert_eq!(
+            super::parse_rad_color("x,y,z"),
+            super::DEFAULT_RAD_COLOR
+        );
+        // Ground path: illegal RadColor keeps classic green.
+        let bad = Rules::new(&sections(&[(
+            "Radiation",
+            &[("RadColor", "256,0,0")],
+        )]));
+        assert_eq!(bad.general.radiation.color, super::DEFAULT_RAD_COLOR);
+        let custom = Rules::new(&sections(&[(
+            "Radiation",
+            &[("RadColor", "40, 50, 60")],
+        )]));
+        assert_eq!(custom.general.radiation.color, [40, 50, 60]);
     }
 
     #[test]

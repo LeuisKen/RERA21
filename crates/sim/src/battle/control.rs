@@ -1298,6 +1298,7 @@ mod tests {
                 minimum_256: 0,
                 launch_ticks: 0,
                 acceleration_q8: 0,
+                beam: None,
             },
             Ballistics::default(),
         ));
@@ -1319,6 +1320,10 @@ mod tests {
             flight: 0,
             style: 0,
             anim: [0; 16],
+            slot: 0,
+            yaw32: 0,
+            hull_yaw32: 0,
+            beam: None,
         });
         assert!(b.fire_shot(0, gun, victim));
 

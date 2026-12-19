@@ -30,6 +30,8 @@ pub struct WeaponFlags {
     pub fire_in_transport: bool,
     pub decloak_to_fire: bool,
     pub cell_rangefinding: bool,
+    /// `IsRadBeam` — fire tracer colour (independent of `RadLevel`).
+    pub is_rad_beam: bool,
     /// Burst shots; 0/1 = single-shot path.
     pub burst: u8,
     /// MinimumRange cells as 256ths.
@@ -324,6 +326,7 @@ fn parse_weapon_flags(lookup: &SectionIndex<'_>, weapon: &str) -> WeaponFlags {
             lookup.value(weapon, "CellRangefinding").unwrap_or(""),
             false,
         ),
+        is_rad_beam: parse_bool(lookup.value(weapon, "IsRadBeam").unwrap_or(""), false),
         burst: parse_u8_range(lookup.value(weapon, "Burst").unwrap_or(""), 0, 0, MAX_BURST),
         minimum_256: missiles::minimum_range_256(lookup.value(weapon, "MinimumRange").unwrap_or("")),
     }
@@ -602,8 +605,30 @@ pub(crate) fn parse_ballistics(
     ballistics.burst = parse_u8_range(lookup.value(weapon, "Burst").unwrap_or(""), 0, 0, MAX_BURST);
     ballistics.burst_delays = *burst_delays;
 
+    // IsRadBeam reads the weapon slot itself — not unit name, not RadLevel.
+    if parse_bool(lookup.value(weapon, "IsRadBeam").unwrap_or(""), false) {
+        let temporal = !warhead.is_empty()
+            && parse_bool(lookup.value(warhead, "Temporal").unwrap_or(""), false);
+        ballistics.beam = Some(if temporal {
+            // ChronoBeamColor stays on its own key + default.
+            super::general::parse_rgb_triplet(
+                lookup
+                    .value("AudioVisual", "ChronoBeamColor")
+                    .unwrap_or(""),
+                DEFAULT_CHRONO_BEAM,
+            )
+        } else {
+            super::general::parse_rad_color(
+                lookup.value("Radiation", "RadColor").unwrap_or(""),
+            )
+        });
+    }
+
     ballistics
 }
+
+/// Classic `[AudioVisual] ChronoBeamColor` default when the key is missing / unparsable.
+const DEFAULT_CHRONO_BEAM: [u8; 3] = [128, 200, 255];
 
 /// Projectile AA defaults false, AG defaults true → targets 0/1/2/3.
 pub(super) fn projectile_targets(lookup: &SectionIndex<'_>, weapon: &str) -> u8 {
@@ -811,5 +836,315 @@ mod tests {
         let spec = super::weapon_to_spec(elite);
         assert_eq!(spec.damage, 40);
         assert_eq!(spec.range_256, 6 * 256);
+    }
+
+    #[test]
+    fn rad_beam_reads_weapon_slot_colors_not_unit_or_rad_level() {
+        let ini = sections(&[
+            ("InfantryTypes", &[("0", "Desolator"), ("1", "Chrono")]),
+            (
+                "Radiation",
+                &[("RadColor", "17, 190, 224")],
+            ),
+            (
+                "AudioVisual",
+                &[("ChronoBeamColor", "9, 8, 7")],
+            ),
+            (
+                "Desolator",
+                &[
+                    ("Strength", "150"),
+                    ("Primary", "RadBeamGun"),
+                    ("Secondary", "PlainGun"),
+                ],
+            ),
+            (
+                "Chrono",
+                &[
+                    ("Strength", "100"),
+                    ("Primary", "TemporalBeam"),
+                    ("Secondary", "CustomBeam"),
+                ],
+            ),
+            (
+                "RadBeamGun",
+                &[
+                    ("Damage", "30"),
+                    ("Range", "5"),
+                    ("ROF", "20"),
+                    ("Warhead", "RadWH"),
+                    ("IsRadBeam", "yes"),
+                    // RadLevel absent — beam must still resolve.
+                ],
+            ),
+            (
+                "PlainGun",
+                &[
+                    ("Damage", "10"),
+                    ("Range", "4"),
+                    ("ROF", "15"),
+                    ("Warhead", "RadWH"),
+                    ("RadLevel", "200"),
+                ],
+            ),
+            (
+                "TemporalBeam",
+                &[
+                    ("Damage", "25"),
+                    ("Range", "5"),
+                    ("ROF", "20"),
+                    ("Warhead", "ChronoWH"),
+                    ("IsRadBeam", "yes"),
+                ],
+            ),
+            (
+                "CustomBeam",
+                &[
+                    ("Damage", "15"),
+                    ("Range", "5"),
+                    ("ROF", "20"),
+                    ("Warhead", "RadWH"),
+                    ("IsRadBeam", "yes"),
+                ],
+            ),
+            (
+                "RadWH",
+                &[
+                    (
+                        "Verses",
+                        "100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%",
+                    ),
+                    ("CellSpread", "1"),
+                ],
+            ),
+            (
+                "ChronoWH",
+                &[
+                    (
+                        "Verses",
+                        "100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%",
+                    ),
+                    ("Temporal", "yes"),
+                ],
+            ),
+        ]);
+        // Override CustomBeam colour via a second Radiation parse path: rebuild with custom
+        // RadColor only for the custom case by checking Temporal vs default separately.
+        let rules = Rules::new(&ini);
+        let flags_primary = rules.weapons.flags("RadBeamGun").expect("flags");
+        assert!(flags_primary.is_rad_beam);
+        let flags_plain = rules.weapons.flags("PlainGun").expect("plain");
+        assert!(!flags_plain.is_rad_beam);
+
+        let des = rules.get("Desolator").unwrap();
+        let primary = des.primary.as_ref().unwrap();
+        assert_eq!(primary.ballistics.beam, Some([17, 190, 224]));
+        let secondary = des.secondary.as_ref().unwrap();
+        assert_eq!(secondary.ballistics.beam, None);
+        // PlainGun carries RadLevel site data but no beam.
+        assert!(secondary.radiation.is_some());
+        assert!(primary.radiation.is_none());
+
+        let chrono = rules.get("Chrono").unwrap();
+        let temporal = chrono.primary.as_ref().unwrap();
+        assert_eq!(temporal.ballistics.beam, Some([9, 8, 7]));
+        let custom = chrono.secondary.as_ref().unwrap();
+        // Non-temporal IsRadBeam still uses Radiation.RadColor (shared section).
+        assert_eq!(custom.ballistics.beam, Some([17, 190, 224]));
+    }
+
+    #[test]
+    fn rad_beam_falls_back_to_classic_defaults_when_colors_missing() {
+        let ini = sections(&[
+            ("InfantryTypes", &[("0", "A")]),
+            (
+                "A",
+                &[
+                    ("Strength", "100"),
+                    ("Primary", "BeamA"),
+                    ("Secondary", "BeamB"),
+                ],
+            ),
+            (
+                "BeamA",
+                &[
+                    ("Damage", "10"),
+                    ("Range", "3"),
+                    ("ROF", "10"),
+                    ("Warhead", "WH"),
+                    ("IsRadBeam", "yes"),
+                ],
+            ),
+            (
+                "BeamB",
+                &[
+                    ("Damage", "10"),
+                    ("Range", "3"),
+                    ("ROF", "10"),
+                    ("Warhead", "TWH"),
+                    ("IsRadBeam", "yes"),
+                ],
+            ),
+            (
+                "WH",
+                &[(
+                    "Verses",
+                    "100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%",
+                )],
+            ),
+            (
+                "TWH",
+                &[
+                    (
+                        "Verses",
+                        "100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%",
+                    ),
+                    ("Temporal", "yes"),
+                ],
+            ),
+        ]);
+        let rules = Rules::new(&ini);
+        let unit = rules.get("A").unwrap();
+        assert_eq!(
+            unit.primary.as_ref().unwrap().ballistics.beam,
+            Some(super::super::general::DEFAULT_RAD_COLOR)
+        );
+        assert_eq!(
+            unit.secondary.as_ref().unwrap().ballistics.beam,
+            Some([128, 200, 255])
+        );
+    }
+
+    #[test]
+    fn rad_color_beam_and_ground_paths_agree_custom_and_illegal() {
+        let custom = Rules::new(&sections(&[
+            ("InfantryTypes", &[("0", "D")]),
+            ("Radiation", &[("RadColor", "11, 22, 33")]),
+            (
+                "AudioVisual",
+                &[("ChronoBeamColor", "9, 8, 7")],
+            ),
+            (
+                "D",
+                &[
+                    ("Strength", "100"),
+                    ("Primary", "RadBeam"),
+                    ("Secondary", "ChronoBeam"),
+                ],
+            ),
+            (
+                "RadBeam",
+                &[
+                    ("Damage", "10"),
+                    ("Range", "3"),
+                    ("ROF", "10"),
+                    ("Warhead", "RadWH"),
+                    ("IsRadBeam", "yes"),
+                ],
+            ),
+            (
+                "ChronoBeam",
+                &[
+                    ("Damage", "10"),
+                    ("Range", "3"),
+                    ("ROF", "10"),
+                    ("Warhead", "ChronoWH"),
+                    ("IsRadBeam", "yes"),
+                ],
+            ),
+            (
+                "RadWH",
+                &[(
+                    "Verses",
+                    "100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%",
+                )],
+            ),
+            (
+                "ChronoWH",
+                &[
+                    (
+                        "Verses",
+                        "100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%",
+                    ),
+                    ("Temporal", "yes"),
+                ],
+            ),
+        ]));
+        assert_eq!(custom.general.radiation.color, [11, 22, 33]);
+        let d = custom.get("D").unwrap();
+        assert_eq!(
+            d.primary.as_ref().unwrap().ballistics.beam,
+            Some([11, 22, 33])
+        );
+        // ChronoBeamColor remains independent of RadColor.
+        assert_eq!(
+            d.secondary.as_ref().unwrap().ballistics.beam,
+            Some([9, 8, 7])
+        );
+
+        let illegal = Rules::new(&sections(&[
+            ("InfantryTypes", &[("0", "E")]),
+            ("Radiation", &[("RadColor", "nope")]),
+            (
+                "AudioVisual",
+                &[("ChronoBeamColor", "1,2")],
+            ),
+            (
+                "E",
+                &[
+                    ("Strength", "100"),
+                    ("Primary", "RadBeam"),
+                    ("Secondary", "ChronoBeam"),
+                ],
+            ),
+            (
+                "RadBeam",
+                &[
+                    ("Damage", "10"),
+                    ("Range", "3"),
+                    ("ROF", "10"),
+                    ("Warhead", "RadWH"),
+                    ("IsRadBeam", "yes"),
+                ],
+            ),
+            (
+                "ChronoBeam",
+                &[
+                    ("Damage", "10"),
+                    ("Range", "3"),
+                    ("ROF", "10"),
+                    ("Warhead", "ChronoWH"),
+                    ("IsRadBeam", "yes"),
+                ],
+            ),
+            (
+                "RadWH",
+                &[(
+                    "Verses",
+                    "100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%",
+                )],
+            ),
+            (
+                "ChronoWH",
+                &[
+                    (
+                        "Verses",
+                        "100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%",
+                    ),
+                    ("Temporal", "yes"),
+                ],
+            ),
+        ]));
+        let expected = super::super::general::DEFAULT_RAD_COLOR;
+        assert_eq!(illegal.general.radiation.color, expected);
+        let e = illegal.get("E").unwrap();
+        assert_eq!(
+            e.primary.as_ref().unwrap().ballistics.beam,
+            Some(expected)
+        );
+        assert_eq!(
+            e.secondary.as_ref().unwrap().ballistics.beam,
+            Some(super::DEFAULT_CHRONO_BEAM)
+        );
     }
 }
