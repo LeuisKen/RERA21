@@ -943,13 +943,12 @@ fn digit_body_pixel_count(digit: u8) -> usize {
 /// - Colors / teams that still fit the new seat count are kept; invalid ones reset.
 fn normalize_setup(cfg: &mut Config, players: usize) {
     let n = players.clamp(2, 8);
-    for i in n..8 {
-        cfg.setup.rows[i].cpu = 0;
+    for seat in &mut cfg.setup.rows[n..8] {
+        seat.cpu = 0;
     }
     let max_color = n.min(8) as u8;
     let max_team = n.min(4) as u8;
-    for i in 0..n {
-        let seat = &mut cfg.setup.rows[i];
+    for seat in &mut cfg.setup.rows[..n] {
         if seat.start > n as u8 {
             seat.start = 0;
         }
@@ -961,18 +960,18 @@ fn normalize_setup(cfg: &mut Config, players: usize) {
         }
     }
     let mut used = [false; 9];
-    for i in 0..n {
-        let active = i == 0 || cfg.setup.rows[i].cpu > 0;
+    for (i, seat) in cfg.setup.rows[..n].iter_mut().enumerate() {
+        let active = i == 0 || seat.cpu > 0;
         if !active {
             continue;
         }
-        let start = cfg.setup.rows[i].start;
+        let start = seat.start;
         if start == 0 {
             continue;
         }
         let idx = start as usize;
         if idx >= used.len() || used[idx] {
-            cfg.setup.rows[i].start = 0;
+            seat.start = 0;
         } else {
             used[idx] = true;
         }

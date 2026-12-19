@@ -174,9 +174,8 @@ impl Panel {
             super::font::label(c, title, x, HEADER_Y, 80, HEADER_SIZE, false, YELLOW);
         }
 
-        for row in 0..n {
+        for (row, &seat) in cfg.setup.rows[..n].iter().enumerate() {
             let y = row_y(row);
-            let seat = cfg.setup.rows[row];
             let active = seat_active(row, seat);
             draw_cell_border(c, COL_PLAYER.0, y, COL_PLAYER.1 - COL_PLAYER.0 + 1, ROW_H);
             draw_cell_border(c, COL_FLAG.0, y, COL_FLAG.1 - COL_FLAG.0 + 1, ROW_H);
@@ -484,9 +483,8 @@ impl Panel {
             }
         }
 
-        for row in 0..n {
+        for (row, &seat) in cfg.setup.rows[..n].iter().enumerate() {
             let ry = row_y(row);
-            let seat = cfg.setup.rows[row];
             let active = seat_active(row, seat);
 
             if row > 0 && hit_col(x, y, COL_PLAYER, ry) {
@@ -900,11 +898,10 @@ fn assign_start(cfg: &mut Config, row: usize, start: u8, n: usize) {
 }
 
 fn find_color_owner(cfg: &Config, color: u8, except: usize, n: usize) -> Option<usize> {
-    for i in 0..n {
+    for (i, &seat) in cfg.setup.rows[..n].iter().enumerate() {
         if i == except {
             continue;
         }
-        let seat = cfg.setup.rows[i];
         if seat_active(i, seat) && seat.color == color {
             return Some(i);
         }
@@ -913,11 +910,10 @@ fn find_color_owner(cfg: &Config, color: u8, except: usize, n: usize) -> Option<
 }
 
 fn find_start_owner(cfg: &Config, start: u8, except: usize, n: usize) -> Option<usize> {
-    for i in 0..n {
+    for (i, &seat) in cfg.setup.rows[..n].iter().enumerate() {
         if i == except {
             continue;
         }
-        let seat = cfg.setup.rows[i];
         if seat_active(i, seat) && seat.start == start {
             return Some(i);
         }

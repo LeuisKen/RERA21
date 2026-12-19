@@ -443,8 +443,7 @@ fn collect_seats(cfg: &Config, csf: &HashMap<String, String>, players: usize) ->
     let n = players.clamp(2, 8);
     let colors = cfg.setup.resolved_colors();
     let mut out = Vec::new();
-    for row in 0..n {
-        let seat = cfg.setup.rows[row];
+    for (row, &seat) in cfg.setup.rows[..n].iter().enumerate() {
         if !seat_active(row, seat) {
             continue;
         }

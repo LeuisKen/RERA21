@@ -1251,8 +1251,8 @@ mod tests {
             "one launch must empty all ready pads"
         );
         assert_eq!(wings.carriers[&1].hangar_len, 0);
-        for i in 0..2 {
-            let id = wings.carriers[&1].air[i].craft;
+        for slot in &wings.carriers[&1].air[..2] {
+            let id = slot.craft;
             assert_eq!(battle.sortie_home(id), Some(1));
             assert!(meta.contains_key(&id));
         }
