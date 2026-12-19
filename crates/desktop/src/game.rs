@@ -974,6 +974,7 @@ impl Game {
                 let kind = match &intent {
                     Some(Request::Move {..}) => "move",
                     Some(Request::Attack {..}) => "attack",
+                    Some(Request::Board {..}) => "board",
                     Some(Request::Garrison {..}) => "garrison",
                     Some(Request::Capture {..}) => "capture",
                     Some(Request::Deploy {..}) => "deploy",
@@ -1107,7 +1108,7 @@ impl Game {
             if let Some(s) = self.session.as_ref() {
                 match s.contextual_order(&self.input.selected, t.id) {
                     Some(Request::PlantCharge { .. }) => return Icon::Attack,
-                    Some(Request::Capture { .. }) => return Icon::Enter,
+                    Some(Request::Capture { .. } | Request::Board { .. }) => return Icon::Enter,
                     Some(Request::EngineerRepair { .. }) => return Icon::Repair(true),
                     Some(Request::Unload { .. } | Request::Deploy { .. }) => return Icon::Deploy,
                     _ => {}

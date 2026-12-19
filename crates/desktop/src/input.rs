@@ -448,18 +448,6 @@ impl Input {
             }
         }
         if let Some(mine) = hit_unit(px, py, |s| s == SIDE_PLAYER, world, None) {
-            if !shift
-                && !self.selected.is_empty()
-                && can_board_carrier(&mine, &self.selected, world.units, world.cargo)
-            {
-                let riders = board_riders(&mine, &self.selected, world.units, world.cargo);
-                if !riders.is_empty() {
-                    return Some(Request::Board {
-                        ids: riders,
-                        target: mine.id,
-                    });
-                }
-            }
             // After board: own shelter garrison when session admission passes.
             if !shift && !self.selected.is_empty() {
                 if let Some(session) = world.session {
@@ -669,17 +657,6 @@ impl Input {
             });
         }
         if !attack_move {
-            if let Some(ally) = hit_unit(px, py, |s| s == SIDE_PLAYER, world, None) {
-                if can_board_carrier(&ally, &ids, world.units, world.cargo) {
-                    let riders = board_riders(&ally, &ids, world.units, world.cargo);
-                    if !riders.is_empty() {
-                        return Some(Request::Board {
-                            ids: riders,
-                            target: ally.id,
-                        });
-                    }
-                }
-            }
             // After friendly board: garrison neutral/own shelters when admission passes.
             // Before engineer capture so shelters are not mis-issued as Capture.
             if let Some(session) = world.session {
@@ -1226,52 +1203,6 @@ fn carrier_has_cargo(cargo: Option<&[CargoDto]>, id: u32) -> bool {
             .iter()
             .any(|c| c.carrier == id && !c.passengers.is_empty())
     })
-}
-
-fn can_board_carrier(
-    carrier: &UnitDto,
-    selected: &[u32],
-    units: &[UnitDto],
-    cargo: Option<&[CargoDto]>,
-) -> bool {
-    if carrier.side != SIDE_PLAYER || carrier.hp <= 0 || carrier.kind != KIND_VEHICLE {
-        return false;
-    }
-    if is_mcv(carrier) {
-        return false;
-    }
-    // Without rules Passengers flags, only offer board when infantry are selected.
-    !board_riders(carrier, selected, units, cargo).is_empty()
-}
-
-fn board_riders(
-    carrier: &UnitDto,
-    selected: &[u32],
-    units: &[UnitDto],
-    cargo: Option<&[CargoDto]>,
-) -> Vec<u32> {
-    let target = carrier.id;
-    let mut riders = Vec::new();
-    for &id in selected {
-        if id == target {
-            continue;
-        }
-        let Some(unit) = units.iter().find(|u| u.id == id) else {
-            continue;
-        };
-        if unit.side != SIDE_PLAYER || unit.hp <= 0 {
-            continue;
-        }
-        // Prefer infantry passengers; vehicles boarding vehicles need rules data.
-        if unit.kind != KIND_INFANTRY || unit.sortie {
-            continue;
-        }
-        if unit_is_passenger(cargo, id) {
-            continue;
-        }
-        riders.push(id);
-    }
-    riders
 }
 
 fn first_selected_engineer(ids: &[u32], units: &[UnitDto]) -> Option<u32> {
@@ -2652,6 +2583,64 @@ mod tests {
             "expected state, got {started:?}"
         );
         (session, started)
+    }
+
+    #[test]
+    fn mixed_move_near_selected_vehicle_does_not_attempt_boarding() {
+        let mut input = Input {
+            selected: vec![1, 2],
+            ..Default::default()
+        };
+        let st = state(vec![
+            unit(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+            unit(2, SIDE_PLAYER, KIND_VEHICLE, 1, 0),
+        ]);
+        let poses = [pose(1, 220, 200), pose(2, 300, 200)];
+        input.down(300, 200);
+        let order = input.up(300, 200, false, false, &st, &poses, Some((1, 0)));
+        assert!(matches!(order, Some(Request::Move { ids, x: 1, y: 0 }) if ids == [1, 2]));
+        assert_eq!(input.selected, [1, 2]);
+    }
+
+    #[test]
+    fn boarding_click_uses_live_capacity_and_pending_seats() {
+        let start = serde_json::json!({
+            "op":"start", "profileId":"ra2", "width":16, "height":12, "blocked":[],
+            "credits":10000,
+            "rules":{
+                "InfantryTypes":[["0","GI"]],
+                "VehicleTypes":[["0","TRUCK"],["1","TANK"]],
+                "GI":[["Strength","125"],["Speed","4"],["Size","1"]],
+                "TRUCK":[["Strength","300"],["Speed","6"],["Passengers","1"]],
+                "TANK":[["Strength","300"],["Speed","6"]]
+            },
+            "types":{"1":"GI","2":"TRUCK","3":"TANK","4":"GI","5":"TANK"},
+            "units":[
+                {"id":1,"side":0,"kind":0,"x":2,"y":2,"hp":100},
+                {"id":2,"side":0,"kind":1,"x":6,"y":2,"hp":200},
+                {"id":3,"side":0,"kind":1,"x":4,"y":1,"hp":200},
+                {"id":4,"side":0,"kind":0,"x":1,"y":1,"hp":100},
+                {"id":5,"side":1,"kind":1,"x":12,"y":8,"hp":200}
+            ]
+        });
+        let mut session = BattleSession::new();
+        let st = session.handle(&serde_json::to_vec(&start).unwrap());
+        assert!(matches!(st, BattleResponse::State { .. }), "{st:?}");
+        assert!(session.contextual_order(&[1], 3).is_none());
+        assert!(session.contextual_order(&[1, 2], 2).is_none());
+        let mut input = Input {
+            selected: vec![1, 4],
+            ..Default::default()
+        };
+        let poses = [pose(1, 200, 200), pose(2, 450, 200), pose(3, 350, 100),
+                     pose(4, 100, 100), pose(5, 750, 500)];
+        input.down(450, 200);
+        let order = input.release_gated(
+            450, 200, false, false, &st, &poses, Some((6, 2)), Some(&session), &|_, _| true,
+        ).unwrap();
+        assert!(matches!(&order, Request::Board { ids, target: 2 } if ids == &[1]));
+        assert!(matches!(session.dispatch(order), BattleResponse::State { .. }));
+        assert!(session.contextual_order(&[4], 2).is_none());
     }
 
     #[test]

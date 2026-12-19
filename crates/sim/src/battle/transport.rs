@@ -294,38 +294,65 @@ impl Battle {
             .count()
     }
 
+    /// Seats include passengers already walking to this host.
+    fn boarding_room(&self, target: u32, capacity: u8) -> Option<(Unit, u32)> {
+        if self.winner.is_some() || capacity == 0 {
+            return None;
+        }
+        let ti = self.index_of(target)?;
+        let carrier = self.units[ti];
+        if carrier.side != SIDE_PLAYER
+            || carrier.hp <= 0
+            || carrier.kind != KIND_TANK
+            || self.agents[ti].mobility == MOBILITY_FLY
+            || !self.transport_carrier_idle(ti)
+            || self.transport_pending_passenger(target)
+        {
+            return None;
+        }
+        let room = u32::from(capacity).saturating_sub(self.transport_occupied_size(target));
+        (room > 0).then_some((carrier, room))
+    }
+
+    /// Preview a mixed selection in selection order, without reserving any seats.
+    pub fn boarding_candidates(
+        &self,
+        target: u32,
+        capacity: u8,
+        size_limit: u8,
+        riders: impl Iterator<Item = (u32, u8)>,
+    ) -> Vec<u32> {
+        let mut ids = Vec::new();
+        let Some((_, mut room)) = self.boarding_room(target, capacity) else {
+            return ids;
+        };
+        for (id, size) in riders {
+            if u32::from(size) <= room
+                && self.board_passenger_ok(SIDE_PLAYER, id, size, target, size_limit)
+                && !ids.contains(&id)
+            {
+                ids.push(id);
+                room -= u32::from(size);
+                if room == 0 {
+                    break;
+                }
+            }
+        }
+        ids
+    }
+
     /// Atomically order living player passengers to board a living player tank.
     /// `ids` are `(unit_id, size)`; `capacity` / `size_limit` come from Techno.
     /// Rejects foreign / dead / flyer / building / nesting / overload without mutation.
     /// Player API rejects flying carriers (baseline EnterTransport Air-zone gate);
     /// campaign / script boarding uses [`Self::scenario_board_one`] instead.
     pub fn board(&mut self, ids: &[(u32, u8)], target: u32, capacity: u8, size_limit: u8) -> bool {
-        if self.winner.is_some() || ids.is_empty() || capacity == 0 {
+        if ids.is_empty() || ids.len() > usize::from(capacity) {
             return false;
         }
-        // Headcount above seat capacity is always overload (each size ≥ 1 when accepted).
-        if ids.len() > usize::from(capacity) {
-            return false;
-        }
-        let Some(ti) = self.index_of(target) else {
+        let Some((carrier, room)) = self.boarding_room(target, capacity) else {
             return false;
         };
-        let carrier = self.units[ti];
-        if carrier.side != SIDE_PLAYER || carrier.hp <= 0 || carrier.kind != KIND_TANK {
-            return false;
-        }
-        // c3459be contract: player board never accepts Air-zone hosts.
-        if self.agents[ti].mobility == MOBILITY_FLY {
-            return false;
-        }
-        // Player reservations require an idle host (moving / mid-stride rejected).
-        if !self.transport_carrier_idle(ti) {
-            return false;
-        }
-        // Reverse nesting: a unit already waiting to board cannot serve as a carrier.
-        if self.transport_pending_passenger(target) {
-            return false;
-        }
 
         // Dedup + validate every passenger before any mutation.
         let mut seen: Vec<u32> = Vec::with_capacity(ids.len());
@@ -341,8 +368,7 @@ impl Battle {
             new_size = new_size.saturating_add(u32::from(size));
         }
 
-        let occupied = self.transport_occupied_size(target);
-        if occupied.saturating_add(new_size) > u32::from(capacity) {
+        if new_size > room {
             return false;
         }
 

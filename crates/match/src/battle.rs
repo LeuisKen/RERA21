@@ -994,6 +994,18 @@ impl BattleSession {
                 return Some(Request::PlantCharge { id: *id, target });
             }
         }
+        if tgt.kind == rera21_sim::battle::KIND_TANK
+            && !ids.contains(&target)
+            && player_owned(battle, &[target])
+        {
+            let rules = self.rules.as_ref()?;
+            let host = techno_for(&self.unit_meta, rules, target)?;
+            let riders = ids.iter().filter_map(|&id| {
+                Some((id, techno_for(&self.unit_meta, rules, id)?.size))
+            });
+            let ids = battle.boarding_candidates(target, host.passengers, host.size_limit, riders);
+            return (!ids.is_empty()).then_some(Request::Board { ids, target });
+        }
         if tgt.kind == KIND_BASE {
             for &id in ids {
                 match battle.engineer_target(id, target) {
