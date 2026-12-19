@@ -3,9 +3,11 @@
 mod building;
 mod mining;
 
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::f32::consts::PI;
 use std::fmt::Write as _;
+use std::rc::Rc;
 
 use rera21_assets::ini::Ini;
 use rera21_assets::pal::Palette;
@@ -60,6 +62,9 @@ const CACHE_BYTE_LIMIT: usize = 48 * 1024 * 1024;
 const CACHE_ENTRY_LIMIT: usize = 256;
 const TYPE_CACHE_LIMIT: usize = 128;
 const SHAPE_CACHE_LIMIT: usize = 128;
+/// Soft cap on total resident parsed VXL+HVA geometry for one [`Art`].
+/// Entry count still follows `TYPE_CACHE_LIMIT`; over-budget loads still raster once.
+const VXL_KIT_BYTE_LIMIT: usize = 16 * 1024 * 1024;
 const PRIORITY_TYPES: &[&str] = &[
     "MCV", "AMCV", "SMCV", "PCV", "MTNK", "GTNK", "E1", "GI", "GACNST", "NACNST", "YACNST",
 ];
@@ -176,6 +181,9 @@ enum TypeKind {
     },
     VehicleVxl {
         stem: String,
+        /// Parsed geometry for this type; `Rc` shares across pose clones, `RefCell`
+        /// lets the Art-wide byte budget drop a resident kit without replacing the type.
+        kit: Rc<RefCell<Option<VxlVehicleKit>>>,
     },
     VehicleShp {
         shp: String,
@@ -245,9 +253,9 @@ pub struct Art {
     neutral_rgb: [u8; 3],
     types: HashMap<String, Option<TypeArt>>,
     /// Cached `(Foundation w, h, art Height)` by normalized type id.
-    shapes: std::cell::RefCell<HashMap<String, (i32, i32, i32)>>,
+    shapes: RefCell<HashMap<String, (i32, i32, i32)>>,
     /// Building overlay / buildup metadata (independent of sprite RGBA cache).
-    building_plans: std::cell::RefCell<building::BuildingPlanCache>,
+    building_plans: RefCell<building::BuildingPlanCache>,
     pub(super) cache: HashMap<String, CachedSprite>,
     order: VecDeque<String>,
     cache_bytes: usize,
@@ -294,8 +302,8 @@ impl Art {
             pips: crate::pips::Pips::load(lib, profile),
             neutral_rgb,
             types: HashMap::new(),
-            shapes: std::cell::RefCell::new(HashMap::new()),
-            building_plans: std::cell::RefCell::new(HashMap::new()),
+            shapes: RefCell::new(HashMap::new()),
+            building_plans: RefCell::new(HashMap::new()),
             cache: HashMap::new(),
             order: VecDeque::new(),
             cache_bytes: 0,
@@ -535,7 +543,7 @@ impl Art {
                     ShpAnchor::Infantry,
                 )
             }
-            TypeKind::VehicleVxl { stem } => {
+            TypeKind::VehicleVxl { stem, kit } => {
                 let hva_frame = if pose.frame == 0 {
                     0
                 } else {
@@ -544,6 +552,7 @@ impl Art {
                 self.raster_vehicle(
                     lib,
                     &stem,
+                    &kit,
                     VehicleYaw {
                         facing8: pose.facing,
                         chassis_yaw32: pose.chassis_yaw32,
@@ -673,7 +682,10 @@ impl Art {
                 return None;
             }
             return Some(TypeArt {
-                kind: TypeKind::VehicleVxl { stem },
+                kind: TypeKind::VehicleVxl {
+                    stem,
+                    kit: Rc::new(RefCell::new(None)),
+                },
             });
         }
 
@@ -766,53 +778,106 @@ impl Art {
         &self,
         lib: &Library,
         stem: &str,
+        kit_cell: &Rc<RefCell<Option<VxlVehicleKit>>>,
         yaw: VehicleYaw,
         hva_frame: usize,
         team: [u8; 3],
     ) -> Option<CachedSprite> {
         let pal = self.palette.as_ref()?;
-        let mut parts = Vec::new();
-        parts.push(load_vxl_part(
-            lib,
-            &format!("{stem}.vxl"),
-            &format!("{stem}.hva"),
-        )?);
-        // First part keeps body facing; tur + barl share absolute turret yaw when present.
-        if let Some(p) = load_vxl_part(lib, &format!("{stem}tur.vxl"), &format!("{stem}tur.hva")) {
-            parts.push(p);
-        }
-        if let Some(p) = load_vxl_part(lib, &format!("{stem}barl.vxl"), &format!("{stem}barl.hva"))
+        // Hit: borrow retained geometry only — no type-table walk.
         {
-            parts.push(p);
+            let guard = kit_cell.borrow();
+            if let Some(kit) = guard.as_ref() {
+                return raster_vehicle_kit(kit, pal, yaw, hva_frame, team);
+            }
         }
-        if parts.is_empty() {
+        let loaded = load_vxl_vehicle_kit(lib, stem)?;
+        match self.install_vxl_kit(kit_cell, loaded) {
+            None => {
+                let guard = kit_cell.borrow();
+                raster_vehicle_kit(guard.as_ref()?, pal, yaw, hva_frame, team)
+            }
+            Some(ephemeral) => raster_vehicle_kit(&ephemeral, pal, yaw, hva_frame, team),
+        }
+    }
+
+    /// Sum of parsed VXL kit bytes currently retained on type entries.
+    fn resident_vxl_kit_bytes(&self) -> usize {
+        self.types
+            .values()
+            .filter_map(|entry| entry.as_ref())
+            .filter_map(|type_art| match &type_art.kind {
+                TypeKind::VehicleVxl { kit, .. } => {
+                    kit.borrow().as_ref().map(|parsed| parsed.bytes)
+                }
+                _ => None,
+            })
+            .fold(0usize, usize::saturating_add)
+    }
+
+    /// Drop one non-priority resident kit (not `skip`). Returns whether anything was freed.
+    fn evict_one_resident_vxl_kit(&self, skip: &Rc<RefCell<Option<VxlVehicleKit>>>) -> bool {
+        let victim = self.types.iter().find_map(|(key, entry)| {
+            let type_art = entry.as_ref()?;
+            match &type_art.kind {
+                TypeKind::VehicleVxl { kit, .. } => {
+                    if Rc::ptr_eq(kit, skip) || kit.borrow().is_none() {
+                        return None;
+                    }
+                    if PRIORITY_TYPES.contains(&key.as_str()) {
+                        return None;
+                    }
+                    Some(key.clone())
+                }
+                _ => None,
+            }
+        });
+        let Some(key) = victim else {
+            return false;
+        };
+        match self.types.get(&key) {
+            Some(Some(TypeArt {
+                kind: TypeKind::VehicleVxl { kit, .. },
+            })) => kit.borrow_mut().take().is_some(),
+            _ => false,
+        }
+    }
+
+    fn make_room_for_vxl_kit(&self, skip: &Rc<RefCell<Option<VxlVehicleKit>>>, need: usize) {
+        while self.resident_vxl_kit_bytes().saturating_add(need) > VXL_KIT_BYTE_LIMIT {
+            if !self.evict_one_resident_vxl_kit(skip) {
+                break;
+            }
+        }
+    }
+
+    /// Retain `loaded` under the Art-wide byte budget when possible.
+    ///
+    /// Returns `None` when the kit was stored in `kit_cell`, or `Some(loaded)` when the
+    /// budget still cannot hold it after eviction — caller must raster the ephemeral kit.
+    fn install_vxl_kit(
+        &self,
+        kit_cell: &Rc<RefCell<Option<VxlVehicleKit>>>,
+        loaded: VxlVehicleKit,
+    ) -> Option<VxlVehicleKit> {
+        if kit_cell.borrow().is_some() {
             return None;
         }
-        // Driving and scripted turns use the same absolute angles as the turret.
-        // TODO(compat): no between-tick spinVelocity interpolation clock; discrete sim
-        // yaw32 only until a shared render interp source exists.
-        let body_rad = match yaw.chassis_yaw32 {
-            Some(chassis) => yaw32_to_rad(chassis),
-            None => facing8_to_rad(yaw.facing8),
-        };
-        let turret_rad = yaw.turret_yaw32.map(yaw32_to_rad);
-        let frame = {
-            let mut count = 1usize;
-            for part in &parts {
-                if let Some(h) = &part.hva {
-                    count = count.max(h.frames.len());
-                }
-            }
-            if count == 0 { 0 } else { hva_frame % count }
-        };
-        rasterize_vxl(
-            &parts,
-            pal,
-            team,
-            body_rad,
-            turret_rad,
-            frame,
-        )
+        // An uncacheable vehicle must not evict every other vehicle on each turn.
+        if loaded.bytes > VXL_KIT_BYTE_LIMIT {
+            return Some(loaded);
+        }
+        self.make_room_for_vxl_kit(kit_cell, loaded.bytes);
+        if self
+            .resident_vxl_kit_bytes()
+            .saturating_add(loaded.bytes)
+            <= VXL_KIT_BYTE_LIMIT
+        {
+            *kit_cell.borrow_mut() = Some(loaded);
+            None
+        } else {
+            Some(loaded)
+        }
     }
 
     pub(super) fn insert_cache(&mut self, key: String, entry: CachedSprite) {
@@ -836,9 +901,66 @@ impl Art {
     }
 }
 
+#[derive(Debug)]
 struct VxlPart {
     sections: Vec<Section>,
     hva: Option<Hva>,
+}
+
+/// One vehicle stem's body (+ optional turret / barrel) after a single parse pass.
+#[derive(Debug)]
+struct VxlVehicleKit {
+    parts: Vec<VxlPart>,
+    bytes: usize,
+}
+
+fn raster_vehicle_kit(
+    kit: &VxlVehicleKit,
+    pal: &Palette,
+    yaw: VehicleYaw,
+    hva_frame: usize,
+    team: [u8; 3],
+) -> Option<CachedSprite> {
+    if kit.parts.is_empty() {
+        return None;
+    }
+    // Driving and scripted turns use the same absolute angles as the turret.
+    // TODO(compat): no between-tick spinVelocity interpolation clock; discrete sim
+    // yaw32 only until a shared render interp source exists.
+    let body_rad = match yaw.chassis_yaw32 {
+        Some(chassis) => yaw32_to_rad(chassis),
+        None => facing8_to_rad(yaw.facing8),
+    };
+    let turret_rad = yaw.turret_yaw32.map(yaw32_to_rad);
+    let frame = {
+        let mut count = 1usize;
+        for part in &kit.parts {
+            if let Some(h) = &part.hva {
+                count = count.max(h.frames.len());
+            }
+        }
+        if count == 0 { 0 } else { hva_frame % count }
+    };
+    // Borrow cached geometry — yaw / HVA frame / palette / light apply at raster time.
+    rasterize_vxl(&kit.parts, pal, team, body_rad, turret_rad, frame)
+}
+
+fn load_vxl_vehicle_kit(lib: &Library, stem: &str) -> Option<VxlVehicleKit> {
+    let mut parts = Vec::with_capacity(3);
+    parts.push(load_vxl_part(
+        lib,
+        &format!("{stem}.vxl"),
+        &format!("{stem}.hva"),
+    )?);
+    // First part keeps body facing; tur + barl share absolute turret yaw when present.
+    if let Some(p) = load_vxl_part(lib, &format!("{stem}tur.vxl"), &format!("{stem}tur.hva")) {
+        parts.push(p);
+    }
+    if let Some(p) = load_vxl_part(lib, &format!("{stem}barl.vxl"), &format!("{stem}barl.hva")) {
+        parts.push(p);
+    }
+    let bytes = vxl_storage_bytes(&parts);
+    Some(VxlVehicleKit { parts, bytes })
 }
 
 fn load_vxl_part(lib: &Library, vxl_name: &str, hva_name: &str) -> Option<VxlPart> {
@@ -862,6 +984,33 @@ fn load_vxl_part(lib: &Library, vxl_name: &str, hva_name: &str) -> Option<VxlPar
         sections: vxl.sections,
         hva,
     })
+}
+
+/// Count backing allocations once on decode, including unused voxel capacity
+/// and the outer arrays of names and animation frames.
+fn vxl_storage_bytes(parts: &Vec<VxlPart>) -> usize {
+    fn allocated<T>(v: &Vec<T>) -> usize {
+        v.capacity().saturating_mul(std::mem::size_of::<T>())
+    }
+    let mut n = allocated(parts);
+    for part in parts {
+        n = n.saturating_add(allocated(&part.sections));
+        for section in &part.sections {
+            n = n.saturating_add(section.name.capacity())
+                .saturating_add(allocated(&section.voxels));
+        }
+        if let Some(hva) = &part.hva {
+            n = n.saturating_add(allocated(&hva.names))
+                .saturating_add(allocated(&hva.frames));
+            for name in &hva.names {
+                n = n.saturating_add(name.capacity());
+            }
+            for frame in &hva.frames {
+                n = n.saturating_add(allocated(frame));
+            }
+        }
+    }
+    n
 }
 
 #[derive(Clone, Copy)]
@@ -3708,8 +3857,8 @@ Idle1=56,15,0,W\nIdle2=71,14,0,E\n",
             pips: crate::pips::Pips::default(),
             neutral_rgb,
             types: HashMap::new(),
-            shapes: std::cell::RefCell::new(HashMap::new()),
-            building_plans: std::cell::RefCell::new(HashMap::new()),
+            shapes: RefCell::new(HashMap::new()),
+            building_plans: RefCell::new(HashMap::new()),
             cache: HashMap::new(),
             order: VecDeque::new(),
             cache_bytes: 0,
@@ -3880,6 +4029,207 @@ Idle1=56,15,0,W\nIdle2=71,14,0,E\n",
             hva: None,
         };
         assert_eq!(section_matrix(&no_hva, &no_hva.sections[0], 0, 0), base);
+    }
+
+    fn tiny_vxl_kit(voxel_count: usize) -> VxlVehicleKit {
+        let voxels = vec![
+            rera21_assets::voxel::Voxel {
+                x: 0,
+                y: 0,
+                z: 0,
+                color: 7,
+                normal: 1,
+            };
+            voxel_count.max(1)
+        ];
+        let part = VxlPart {
+            sections: vec![Section {
+                name: "body".into(),
+                size: [1, 1, 1],
+                min: [0.0, 0.0, 0.0],
+                max: [1.0, 1.0, 1.0],
+                scale: 1.0,
+                transform: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                normals_mode: 2,
+                voxels,
+            }],
+            hva: Some(Hva {
+                names: vec!["body".into()],
+                frames: vec![vec![[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]]],
+            }),
+        };
+        let parts = vec![part];
+        let bytes = vxl_storage_bytes(&parts);
+        VxlVehicleKit { parts, bytes }
+    }
+
+    fn vehicle_vxl_type(stem: &str) -> TypeArt {
+        TypeArt {
+            kind: TypeKind::VehicleVxl {
+                stem: stem.to_ascii_lowercase(),
+                kit: Rc::new(RefCell::new(None)),
+            },
+        }
+    }
+
+    fn type_kit_cell(art: &Art, key: &str) -> Rc<RefCell<Option<VxlVehicleKit>>> {
+        match art.types.get(key) {
+            Some(Some(TypeArt {
+                kind: TypeKind::VehicleVxl { kit, .. },
+            })) => Rc::clone(kit),
+            _ => panic!("missing vehicle vxl type {key}"),
+        }
+    }
+
+    #[test]
+    fn vxl_kit_reuses_parsed_parts_across_type_clones() {
+        let cell = Rc::new(RefCell::new(None));
+        let kit = tiny_vxl_kit(4);
+        let sections_ptr = kit.parts[0].sections.as_ptr();
+        let voxels_ptr = kit.parts[0].sections[0].voxels.as_ptr();
+        let hva_frames = kit.parts[0]
+            .hva
+            .as_ref()
+            .map(|h| h.frames.len())
+            .unwrap_or(0);
+        *cell.borrow_mut() = Some(kit);
+        let a = TypeArt {
+            kind: TypeKind::VehicleVxl {
+                stem: "mtnk".into(),
+                kit: Rc::clone(&cell),
+            },
+        };
+        let b = a.clone();
+        match (&a.kind, &b.kind) {
+            (
+                TypeKind::VehicleVxl { kit: ka, .. },
+                TypeKind::VehicleVxl { kit: kb, .. },
+            ) => {
+                assert!(Rc::ptr_eq(ka, kb));
+                let guard = ka.borrow();
+                let hit = guard.as_ref().expect("parsed");
+                // Same allocation — pose path clones TypeArt, not voxel buffers.
+                assert_eq!(hit.parts[0].sections.as_ptr(), sections_ptr);
+                assert_eq!(hit.parts[0].sections[0].voxels.as_ptr(), voxels_ptr);
+                assert_eq!(
+                    hit.parts[0].hva.as_ref().map(|h| h.frames.len()),
+                    Some(hva_frames)
+                );
+            }
+            _ => panic!("expected vehicle vxl"),
+        }
+    }
+
+    #[test]
+    fn vxl_kit_budget_evicts_via_install_and_oversize_still_draws() {
+        let mut art = test_art(Ini::default(), Ini::default());
+        // Production type keys are normalize_id (ASCII uppercase).
+        let chunk = VXL_KIT_BYTE_LIMIT / 3 + 32;
+        for i in 0..3 {
+            let id = format!("XV{i}");
+            art.types
+                .insert(id.clone(), Some(vehicle_vxl_type(&id.to_ascii_lowercase())));
+            let cell = type_kit_cell(&art, &id);
+            let mut kit = tiny_vxl_kit(1);
+            kit.bytes = chunk;
+            assert!(
+                art.install_vxl_kit(&cell, kit).is_none(),
+                "under-budget chunk must retain"
+            );
+        }
+        assert!(art.resident_vxl_kit_bytes() <= VXL_KIT_BYTE_LIMIT);
+        assert_eq!(
+            [
+                type_kit_cell(&art, "XV0").borrow().is_some(),
+                type_kit_cell(&art, "XV1").borrow().is_some(),
+                type_kit_cell(&art, "XV2").borrow().is_some(),
+            ]
+            .into_iter()
+            .filter(|&live| live)
+            .count(),
+            2,
+            "third install must evict one non-priority resident via production path"
+        );
+
+        // Priority type keeps geometry while later installs reclaim other slots.
+        art.types
+            .insert("MTNK".into(), Some(vehicle_vxl_type("mtnk")));
+        let priority = type_kit_cell(&art, "MTNK");
+        assert!(art.install_vxl_kit(&priority, tiny_vxl_kit(2)).is_none());
+        for i in 0..4 {
+            let id = format!("ZV{i}");
+            art.types
+                .insert(id.clone(), Some(vehicle_vxl_type(&id.to_ascii_lowercase())));
+            let cell = type_kit_cell(&art, &id);
+            let mut kit = tiny_vxl_kit(1);
+            kit.bytes = chunk;
+            let _ = art.install_vxl_kit(&cell, kit);
+        }
+        assert!(priority.borrow().is_some(), "priority kit retained");
+        assert!(art.resident_vxl_kit_bytes() <= VXL_KIT_BYTE_LIMIT);
+
+        // Single kit above the Art budget still rasters (ephemeral, not retained).
+        let mut huge = tiny_vxl_kit(3);
+        huge.bytes = VXL_KIT_BYTE_LIMIT.saturating_add(64);
+        let hva_frames = huge.parts[0]
+            .hva
+            .as_ref()
+            .map(|h| h.frames.len())
+            .unwrap_or(0);
+        art.types
+            .insert("HEAVY".into(), Some(vehicle_vxl_type("heavy")));
+        let heavy_cell = type_kit_cell(&art, "HEAVY");
+        let before = art.resident_vxl_kit_bytes();
+        let ephemeral = art
+            .install_vxl_kit(&heavy_cell, huge)
+            .expect("oversize must stay ephemeral");
+        assert_eq!(art.resident_vxl_kit_bytes(), before);
+        assert!(heavy_cell.borrow().is_none());
+        assert!(!ephemeral.parts.is_empty());
+        assert_eq!(
+            ephemeral.parts[0].hva.as_ref().map(|h| h.frames.len()),
+            Some(hva_frames)
+        );
+        assert!(art.resident_vxl_kit_bytes() <= VXL_KIT_BYTE_LIMIT);
+
+        // Hit path: retained kit stays put without needing another install walk outcome.
+        let again = art.install_vxl_kit(&priority, tiny_vxl_kit(9));
+        assert!(again.is_none());
+        assert!(priority.borrow().is_some());
+        assert_eq!(
+            priority.borrow().as_ref().map(|k| k.parts[0].sections[0].voxels.len()),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn vxl_kit_survives_sprite_tint_clear_and_keeps_yaw_split() {
+        let mut art = test_art(Ini::default(), Ini::default());
+        art.types
+            .insert("GTNK".into(), Some(vehicle_vxl_type("gtnk")));
+        let cell = type_kit_cell(&art, "GTNK");
+        assert!(art.install_vxl_kit(&cell, tiny_vxl_kit(3)).is_none());
+        seed_cache(&mut art);
+        assert_eq!(art.cache.len(), 1);
+        art.set_player_color(4);
+        assert!(art.cache.is_empty());
+        // Geometry kit is on the type entry — tint clear must not drop it.
+        assert!(cell.borrow().is_some());
+        assert!(Rc::strong_count(&cell) >= 1);
+        let body = facing8_to_rad(2);
+        let tur = yaw32_to_rad(90 * 32);
+        assert!((part_yaw_rad(0, body, Some(tur)) - body).abs() < 1e-6);
+        assert!((part_yaw_rad(1, body, Some(tur)) - tur).abs() < 1e-6);
+    }
+
+    #[test]
+    fn vxl_storage_charges_spare_capacity_without_counting_voxels_twice() {
+        let mut kit = tiny_vxl_kit(10);
+        let voxels = &mut kit.parts[0].sections[0].voxels;
+        let before = voxels.capacity();
+        voxels.reserve_exact(100);
+        let growth = (voxels.capacity() - before) * std::mem::size_of_val(&voxels[0]);
+        assert_eq!(vxl_storage_bytes(&kit.parts), kit.bytes + growth);
     }
 
     #[test]

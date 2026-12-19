@@ -3,7 +3,8 @@
 //!
 //! Multi-faction fog: [`VisionBank`] owns one [`VisionState`] per combatant side.
 //! Explored cells use a contiguous LSB-first bit plane; gap darken uses 32×32
-//! chunks allocated on demand (no per-seat dense `u16` grid). Shared-vision
+//! chunks allocated on demand (no per-seat dense `u16` grid). Disk reveal paints
+//! per-row bit spans (already-lit spans are mask checks only). Shared-vision
 //! merge runs only on alliance form — never a per-frame full copy.
 //!
 //! Detection / gap / radar helpers live in [`detection`].
@@ -169,6 +170,54 @@ impl ExploredPlane {
             }
         }
         true
+    }
+
+    /// OR bits in inclusive index range `[start, end]`. Already-set spans are a
+    /// cheap mask check (no write) — the stationary-sight hot path.
+    fn or_span(&mut self, start: usize, end: usize) -> bool {
+        self.apply_span(start, end, true)
+    }
+
+    /// Clear bits in inclusive index range `[start, end]`.
+    fn clear_span(&mut self, start: usize, end: usize) -> bool {
+        self.apply_span(start, end, false)
+    }
+
+    fn apply_span(&mut self, start: usize, end: usize, value: bool) -> bool {
+        let cells = self.cells();
+        if self.bytes.is_empty() || start >= cells {
+            return false;
+        }
+        let end = end.min(cells - 1);
+        if end < start {
+            return false;
+        }
+        let mut changed = false;
+        let mut i = start;
+        while i <= end {
+            let byte_i = i / 8;
+            let bit = i % 8;
+            let Some(byte) = self.bytes.get_mut(byte_i) else {
+                break;
+            };
+            let n = (8 - bit).min(end - i + 1);
+            let mask = if n == 8 {
+                0xFFu8
+            } else {
+                ((1u8 << n) - 1) << bit
+            };
+            if value {
+                if (*byte & mask) != mask {
+                    *byte |= mask;
+                    changed = true;
+                }
+            } else if (*byte & mask) != 0 {
+                *byte &= !mask;
+                changed = true;
+            }
+            i += n;
+        }
+        changed
     }
 }
 
@@ -645,8 +694,7 @@ impl VisionState {
 
     fn paint_disk(&mut self, cx: i32, cy: i32, radius: i32, value: bool) -> bool {
         let radius = radius.max(0);
-        let mut changed = false;
-        // Bounding square first (r=0 → centre cell only), then Euclidean filter.
+        // Bounding square, then per-row Euclidean span (same cells as cell-wise).
         let min_x = cx.saturating_sub(radius).max(0);
         let max_x = cx.saturating_add(radius).min(self.width.saturating_sub(1));
         let min_y = cy.saturating_sub(radius).max(0);
@@ -655,6 +703,50 @@ impl VisionState {
             return false;
         }
         // dx²+dy² <= r²+1 (r=1 keeps the 8-neighbourhood). u64 avoids overflow on huge r.
+        let r = u64::from(u32::try_from(radius).unwrap_or(0));
+        let limit = r.saturating_mul(r).saturating_add(1);
+        let width = self.width as usize;
+        let mut changed = false;
+        for y in min_y..=max_y {
+            let dy = u64::from(y.abs_diff(cy));
+            let dy2 = dy.saturating_mul(dy);
+            if dy2 > limit {
+                continue;
+            }
+            let remain = limit - dy2;
+            let dx_max = match i32::try_from(remain.isqrt()) {
+                Ok(v) => v,
+                Err(_) => i32::MAX,
+            };
+            let lo = cx.saturating_sub(dx_max).max(min_x);
+            let hi = cx.saturating_add(dx_max).min(max_x);
+            if lo > hi {
+                continue;
+            }
+            let row = (y as usize).saturating_mul(width);
+            let start = row.saturating_add(lo as usize);
+            let end = row.saturating_add(hi as usize);
+            changed |= if value {
+                self.explored.or_span(start, end)
+            } else {
+                self.explored.clear_span(start, end)
+            };
+        }
+        changed
+    }
+
+    /// Reference per-cell disk paint (tests only). Same geometry as [`Self::paint_disk`].
+    #[cfg(test)]
+    fn paint_disk_cellwise(&mut self, cx: i32, cy: i32, radius: i32, value: bool) -> bool {
+        let radius = radius.max(0);
+        let mut changed = false;
+        let min_x = cx.saturating_sub(radius).max(0);
+        let max_x = cx.saturating_add(radius).min(self.width.saturating_sub(1));
+        let min_y = cy.saturating_sub(radius).max(0);
+        let max_y = cy.saturating_add(radius).min(self.height.saturating_sub(1));
+        if min_x > max_x || min_y > max_y {
+            return false;
+        }
         let r = u64::from(u32::try_from(radius).unwrap_or(0));
         let limit = r.saturating_mul(r).saturating_add(1);
         for y in min_y..=max_y {
@@ -1215,5 +1307,136 @@ mod tests {
         let bits = vision.dto().bits;
         assert!(!bits.is_empty());
         assert_eq!(vision.dto().bits, bits);
+    }
+
+    #[test]
+    fn span_paint_matches_cellwise_across_radii_and_edges() {
+        let cases = [
+            (5, 5, 2, 2, 0, true),
+            (5, 5, 2, 2, 1, true),
+            (11, 11, 5, 5, 4, true),
+            (4, 3, 0, 0, 2, true),
+            (4, 4, -1, -1, 1, true),
+            (6, 6, 1, 1, 3, true),
+            (8, 5, 7, 4, 2, true),
+            (3, 2, 1, 0, i32::MAX, true),
+            (7, 7, 3, 3, 2, false),
+            (9, 4, 0, 2, 5, false),
+        ];
+        for (w, h, cx, cy, radius, value) in cases {
+            let mut fast = VisionState::new(w, h);
+            let mut slow = VisionState::new(w, h);
+            if !value {
+                // Seed explored so clear has something to flip.
+                fast.set_all(true);
+                slow.set_all(true);
+            }
+            let a = fast.paint_disk(cx, cy, radius, value);
+            let b = slow.paint_disk_cellwise(cx, cy, radius, value);
+            assert_eq!(a, b, "changed flag w={w} h={h} c=({cx},{cy}) r={radius}");
+            assert_eq!(
+                fast.explored.bytes, slow.explored.bytes,
+                "bits w={w} h={h} c=({cx},{cy}) r={radius} value={value}"
+            );
+        }
+    }
+
+    #[test]
+    fn stationary_refresh_skips_revision_after_full_disk() {
+        let source = SightSource {
+            x: 4,
+            y: 4,
+            radius: 3,
+            footprint_w: 1,
+            footprint_h: 1,
+        };
+        let mut vision = VisionState::new(12, 12);
+        vision.refresh_from(&[source]);
+        let rev = vision.revision();
+        let bits = vision.explored.bytes.clone();
+        // Unmoved source: span OR sees all bits set → no revision churn.
+        for _ in 0..8 {
+            vision.refresh_from(&[source]);
+        }
+        assert_eq!(vision.revision(), rev);
+        assert_eq!(vision.explored.bytes, bits);
+    }
+
+    #[test]
+    fn reshroud_then_stationary_source_re_reveals() {
+        let source = SightSource {
+            x: 5,
+            y: 5,
+            radius: 2,
+            footprint_w: 1,
+            footprint_h: 1,
+        };
+        let mut vision = VisionState::new(12, 12);
+        vision.refresh_from(&[source]);
+        assert!(vision.is_explored(5, 5));
+        assert!(vision.is_explored(7, 5));
+        // Gap-style clear must not freeze fog as permanently lit.
+        assert!(vision.hide_disk(5, 5, 2));
+        assert!(!vision.is_explored(5, 5));
+        assert!(!vision.is_explored(7, 5));
+        let rev = vision.revision();
+        vision.refresh_from(&[source]);
+        assert!(vision.is_explored(5, 5));
+        assert!(vision.is_explored(7, 5));
+        assert!(vision.revision() > rev);
+    }
+
+    #[test]
+    fn footprint_span_paint_matches_cellwise() {
+        let mut fast = VisionState::new(14, 14);
+        let mut slow = VisionState::new(14, 14);
+        let source = SightSource {
+            x: 3,
+            y: 4,
+            radius: 2,
+            footprint_w: 3,
+            footprint_h: 2,
+        };
+        assert_eq!(
+            fast.paint_source(&source),
+            {
+                let mut changed = false;
+                let radius = source.radius.max(0);
+                let fw = source.footprint_w.max(1);
+                let fh = source.footprint_h.max(1);
+                for oy in 0..fh {
+                    for ox in 0..fw {
+                        let cx = source.x.saturating_add(ox);
+                        let cy = source.y.saturating_add(oy);
+                        if slow.paint_disk_cellwise(cx, cy, radius, true) {
+                            changed = true;
+                        }
+                    }
+                }
+                changed
+            }
+        );
+        assert_eq!(fast.explored.bytes, slow.explored.bytes);
+    }
+
+    #[test]
+    fn shared_merge_and_hide_still_match_cellwise_seed() {
+        let mut fast = VisionState::new(8, 8);
+        let mut slow = VisionState::new(8, 8);
+        for (cx, cy, r) in [(1, 1, 2), (6, 2, 1), (4, 5, 3)] {
+            fast.paint_disk(cx, cy, r, true);
+            slow.paint_disk_cellwise(cx, cy, r, true);
+        }
+        assert_eq!(fast.explored.bytes, slow.explored.bytes);
+        fast.paint_disk(4, 5, 2, false);
+        slow.paint_disk_cellwise(4, 5, 2, false);
+        assert_eq!(fast.explored.bytes, slow.explored.bytes);
+        let mut peer = VisionState::new(8, 8);
+        peer.paint_disk_cellwise(0, 7, 1, true);
+        assert_eq!(
+            fast.merge_explored_from(&peer),
+            slow.merge_explored_from(&peer)
+        );
+        assert_eq!(fast.explored.bytes, slow.explored.bytes);
     }
 }

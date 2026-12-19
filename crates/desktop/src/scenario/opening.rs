@@ -3,7 +3,7 @@
 //! MCV spawn stays in `scenario.rs` (counted separately). Escorts use the
 //! stock-economy spend (Yuri) or classic cost-share lines (RA2).
 
-use crate::config::{Seat, Setup};
+use crate::config::{RANDOM_COUNTRY, Seat, Setup};
 use crate::menu::loading::COUNTRY_KEYS;
 use rera21_match::battle::{OpeningBudget, OpeningPlan, OpeningSeat};
 use rera21_match::mission::Sections;
@@ -155,17 +155,19 @@ fn country_key(country: u8) -> &'static str {
     COUNTRY_KEYS[usize::from(country.min(9))]
 }
 
+/// Seat countries must already be concrete (`0..=9`); sentinel falls back to 0.
+fn concrete_country(country: u8) -> u8 {
+    if country == RANDOM_COUNTRY || country > 9 {
+        0
+    } else {
+        country
+    }
+}
+
 fn resolved_country_ids(active: &[(usize, Seat)]) -> Vec<String> {
     active
         .iter()
-        .map(|(row, seat)| {
-            let c = if seat.country <= 9 {
-                seat.country
-            } else {
-                (*row % 10) as u8
-            };
-            country_key(c).to_string()
-        })
+        .map(|(_, seat)| country_key(concrete_country(seat.country)).to_string())
         .collect()
 }
 
@@ -179,11 +181,7 @@ fn build_plan(
         .iter()
         .enumerate()
         .map(|(i, &(row, seat))| {
-            let country = if seat.country <= 9 {
-                seat.country
-            } else {
-                (row % 10) as u8
-            };
+            let country = concrete_country(seat.country);
             OpeningSeat {
                 side: Setup::side_for_row(row),
                 team: seat.team,
@@ -421,6 +419,32 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn resolved_countries_drive_budget_owners_not_seat_row() {
+        let sections = sample_sections();
+        let mut setup = Setup::default();
+        setup.unit_count = 4;
+        // Row 1 would have been forced to country 1 under seat_row % 10; use Russia (4).
+        setup.rows[0].country = 0;
+        setup.rows[0].start = 1;
+        setup.rows[1].cpu = 2;
+        setup.rows[1].country = 4;
+        setup.rows[1].start = 2;
+        setup.rows[1].team = 2;
+        let active = vec![(0, setup.rows[0]), (1, setup.rows[1])];
+        let ids = resolved_country_ids(&active);
+        assert_eq!(ids[0], "Americans");
+        assert_eq!(ids[1], "Russians");
+        let plan = build_plan(&setup, "map", &active, true).expect("plan");
+        assert_eq!(plan.seats[1].country, 4);
+        let rules = Rules::new(&sections);
+        let lines = plan.classic_lines_for(&rules, &ids[1], &["Americans", "Russians"]);
+        assert!(
+            lines.iter().any(|(id, _, _)| id == "HTNK" || id == "E2"),
+            "Russia seat must pull Soviet-owned opening stock"
+        );
     }
 
     #[test]

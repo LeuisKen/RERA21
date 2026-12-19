@@ -204,6 +204,8 @@ pub(super) fn load_art_hud(
     motion.update(state);
     let mut input = Input::default();
     let mut hud = Hud::default();
+    // Sidebar chrome / cameo sort follow the opening local faction (same as mount_side).
+    hud.set_side(cfg.faction);
     if !cfg.campaign {
         let colors = cfg.setup.resolved_colors();
         art.set_seat_colors(colors);
@@ -414,5 +416,14 @@ mod tests {
         assert!(startup_facings.is_empty());
         assert_eq!(taken.get(&11), Some(&192));
         let _motion = Motion::with_initial_facings(taken);
+    }
+
+    #[test]
+    fn sidebar_reports_opening_faction() {
+        let mut hud = Hud::default();
+        for (faction, expected) in [(0, 0), (1, 1), (2, 2), (99, 0)] {
+            hud.set_side(faction);
+            assert_eq!(hud.report_controls()["side"], expected);
+        }
     }
 }

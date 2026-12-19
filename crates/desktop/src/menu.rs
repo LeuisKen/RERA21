@@ -1,6 +1,6 @@
 //! Native shell menu: 800×600 logical UI scaled 8:5 onto the 1280×960 canvas.
 
-mod font;
+pub(crate) mod font;
 pub(crate) mod loading;
 mod maps;
 mod movie;

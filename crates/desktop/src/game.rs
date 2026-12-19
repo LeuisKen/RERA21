@@ -7,7 +7,9 @@ mod target_lines;
 
 use crate::art::Art;
 use crate::canvas::Canvas;
-use crate::config::{Config, Setup};
+use crate::config::{
+    Config, Setup, country_count_for_profile, faction_for_country,
+};
 use crate::decor::Decor;
 use crate::fog::Fog;
 use crate::hud::Hud;
@@ -22,6 +24,7 @@ use camera::CampaignCamera;
 use chrono::ChronoScreen;
 use rera21_match::battle::{
     BattleResponse, BattleSession, Card, Current, QueueView, Request, UnitDto,
+    fresh_skirmish_seed,
 };
 use rera21_match::clock::BattleClock;
 use startup::{Parts, Startup};
@@ -108,6 +111,11 @@ pub struct Game {
     chrono: ChronoScreen,
     /// Campaign cues 48 / 112; cleared on leave / reopen.
     script_cam: CampaignCamera,
+    /// Lobby country picks (incl. random sentinel) restored after skirmish.
+    lobby_countries: Option<[u8; 8]>,
+    lobby_faction: Option<u8>,
+    /// Lobby `setup.seed` (CLI / unset) restored after skirmish so rematch re-arms.
+    lobby_seed: Option<Option<u32>>,
 }
 
 impl Game {
@@ -159,6 +167,9 @@ impl Game {
             target_lines: TargetLines::default(),
             chrono: ChronoScreen::default(),
             script_cam: CampaignCamera::default(),
+            lobby_countries: None,
+            lobby_faction: None,
+            lobby_seed: None,
         };
         if game.direct {
             game.begin_battle()
@@ -407,6 +418,7 @@ impl Game {
         let (vision, production, catalog) = self.report_acceptance_fields();
         let page = self.report_page();
         let seats = report_seats(&self.cfg.setup);
+        let match_seed = self.cfg.match_seed();
         let credits = if self.in_shell() || self.is_loading() {
             self.cfg.setup.credits
         } else {
@@ -497,6 +509,7 @@ impl Game {
             "catalog": catalog,
             "page": page,
             "map": self.cfg.map,
+            "seed": match_seed,
             "unitCount": self.cfg.setup.unit_count,
             "faction": self.cfg.faction,
             "flags": self.cfg.setup.flags,
@@ -506,7 +519,7 @@ impl Game {
             "loadingPercent": loading_percent,
         });
         serde_json::to_string(&value).unwrap_or_else(|_| {
-            "{\"tick\":0,\"speed\":0,\"paused\":false,\"menu\":true,\"hud_menu\":false,\"mode\":\"normal\",\"message\":null,\"selected\":[],\"credits\":0,\"cam\":[0,0],\"winner\":null,\"units\":[],\"vision\":null,\"production\":[],\"catalog\":[],\"page\":\"main\",\"map\":\"\",\"unitCount\":0,\"faction\":0,\"flags\":[true,true,true,true,true],\"seats\":[],\"visibleSides\":{},\"transitioning\":false,\"loadingPercent\":null}".into()
+            "{\"tick\":0,\"speed\":0,\"paused\":false,\"menu\":true,\"hud_menu\":false,\"mode\":\"normal\",\"message\":null,\"selected\":[],\"credits\":0,\"cam\":[0,0],\"winner\":null,\"units\":[],\"vision\":null,\"production\":[],\"catalog\":[],\"page\":\"main\",\"map\":\"\",\"seed\":0,\"unitCount\":0,\"faction\":0,\"flags\":[true,true,true,true,true],\"seats\":[],\"visibleSides\":{},\"transitioning\":false,\"loadingPercent\":null}".into()
         })
     }
 }
@@ -570,6 +583,7 @@ impl Game {
 
     /// Menu start: build loading screen at 0%/3%; real work runs in [`Self::frame`].
     fn queue_menu_load(&mut self) {
+        self.commit_skirmish_countries();
         let screen = {
             let Some(menu) = self.menu.as_ref() else {
                 if let Err(err) = self.begin_battle() {
@@ -586,9 +600,55 @@ impl Game {
 
     /// `--direct` (and fallback) sync path using the same stage helpers.
     fn begin_battle(&mut self) -> Result<(), String> {
-        let parts = startup::prepare_sync(&mut self.lib, &self.cfg)?;
-        self.deliver_parts(parts);
-        Ok(())
+        self.commit_skirmish_countries();
+        match startup::prepare_sync(&mut self.lib, &self.cfg) {
+            Ok(parts) => {
+                self.deliver_parts(parts);
+                Ok(())
+            }
+            Err(err) => {
+                self.restore_lobby_countries();
+                Err(err)
+            }
+        }
+    }
+
+    /// Fill random countries once before loading / direct start; keep lobby picks.
+    fn commit_skirmish_countries(&mut self) {
+        if self.cfg.campaign || self.lobby_countries.is_some() {
+            return;
+        }
+        let mut saved = [0u8; 8];
+        for (i, seat) in self.cfg.setup.rows.iter().enumerate() {
+            saved[i] = seat.country;
+        }
+        self.lobby_countries = Some(saved);
+        self.lobby_faction = Some(self.cfg.faction);
+        self.lobby_seed = Some(self.cfg.setup.seed);
+        // Interactive local skirmish: one recordable seed per start; rematch re-draws.
+        self.cfg
+            .ensure_recordable_skirmish_seed(fresh_skirmish_seed());
+        let resolved = self.cfg.setup.resolve_random_countries(
+            self.cfg.match_seed(),
+            country_count_for_profile(&self.cfg.profile),
+        );
+        self.cfg.setup.apply_countries(&resolved);
+        self.cfg.faction = faction_for_country(self.cfg.setup.rows[0].country);
+    }
+
+    /// Restore menu random sentinel / fixed picks after battle or failed load.
+    fn restore_lobby_countries(&mut self) {
+        if let Some(saved) = self.lobby_countries.take() {
+            for (i, country) in saved.into_iter().enumerate() {
+                self.cfg.setup.rows[i].country = country;
+            }
+        }
+        if let Some(faction) = self.lobby_faction.take() {
+            self.cfg.faction = faction;
+        }
+        if let Some(seed) = self.lobby_seed.take() {
+            self.cfg.setup.seed = seed;
+        }
     }
 
     fn deliver_parts(&mut self, parts: Parts) {
@@ -651,6 +711,7 @@ impl Game {
                         self.draw_battle(c);
                     }
                     Err(err) => {
+                        self.restore_lobby_countries();
                         self.message = Some(err);
                         self.draw_shell_message(c);
                     }
@@ -687,6 +748,7 @@ impl Game {
             Ok(_) => {}
             Err(err) => {
                 self.startup = None;
+                self.restore_lobby_countries();
                 self.message = Some(err);
                 // Fail back to menu + error on the same frame.
                 self.draw_shell_message(c);
@@ -724,6 +786,8 @@ impl Game {
         self.target_lines = TargetLines::default();
         self.chrono.release();
         self.script_cam.clear();
+        // Restore Random sentinel / fixed lobby picks before Menu rebuild.
+        self.restore_lobby_countries();
         // Lobby chrome is always Allied; --direct never rebuilds a Menu.
         let _ = self.lib.select_side(0);
         self.menu = if self.direct {
@@ -2321,6 +2385,83 @@ mod tests {
         assert_eq!(seats[2]["country"], 9);
         assert_eq!(seats[2]["team"], 1);
         assert_eq!(seats[2]["start"], 1);
+    }
+
+    #[test]
+    fn report_seats_show_seeded_random_country_not_sentinel() {
+        let mut setup = Setup::default();
+        setup.seed = Some(42);
+        setup.rows[1].country = crate::config::RANDOM_COUNTRY;
+        let resolved =
+            setup.resolve_random_countries(42, country_count_for_profile("yuri"));
+        setup.apply_countries(&resolved);
+        let seats = report_seats(&setup);
+        assert_eq!(seats[0]["country"], 0);
+        assert_ne!(seats[1]["country"], crate::config::RANDOM_COUNTRY);
+        assert!(seats[1]["country"].as_u64().unwrap() < 10);
+        // Same seed reproduces.
+        let again =
+            Setup::default().resolve_random_countries(42, country_count_for_profile("yuri"));
+        assert_eq!(again[1], resolved[1]);
+    }
+
+    #[test]
+    fn interactive_skirmish_seed_restores_then_rearms_for_rematch() {
+        // Mirrors commit_skirmish_countries / restore_lobby_countries seed policy
+        // without constructing a full Game (assets not required).
+        let mut cfg = Config {
+            roots: Vec::new(),
+            profile: "yuri".into(),
+            map: "XMP29U2.map".into(),
+            campaign: false,
+            faction: 0,
+            speed: 6,
+            direct: false,
+            frames: None,
+            snapshot: None,
+            script: None,
+            setup: Setup::default(),
+        };
+        cfg.setup.rows[1].country = crate::config::RANDOM_COUNTRY;
+        let mut lobby_countries = [0u8; 8];
+        for (i, seat) in cfg.setup.rows.iter().enumerate() {
+            lobby_countries[i] = seat.country;
+        }
+        let lobby_faction = cfg.faction;
+        let lobby_seed = cfg.setup.seed;
+        cfg.ensure_recordable_skirmish_seed(fresh_skirmish_seed());
+        let first_seed = cfg.match_seed();
+        assert!(cfg.setup.seed.is_some());
+        let count = country_count_for_profile("yuri");
+        let first = cfg.setup.resolve_random_countries(first_seed, count);
+        cfg.setup.apply_countries(&first);
+        assert_ne!(cfg.setup.rows[1].country, crate::config::RANDOM_COUNTRY);
+
+        // Leave battle → lobby picks + unset seed.
+        for (i, country) in lobby_countries.into_iter().enumerate() {
+            cfg.setup.rows[i].country = country;
+        }
+        cfg.faction = lobby_faction;
+        cfg.setup.seed = lobby_seed;
+        assert_eq!(cfg.setup.seed, None);
+        assert_eq!(cfg.setup.rows[1].country, crate::config::RANDOM_COUNTRY);
+
+        // Rematch on the same map gets a new recordable seed.
+        cfg.ensure_recordable_skirmish_seed(fresh_skirmish_seed());
+        let second_seed = cfg.match_seed();
+        assert!(cfg.setup.seed.is_some());
+        assert_ne!(second_seed, first_seed);
+        let second = cfg.setup.resolve_random_countries(second_seed, count);
+        assert_ne!(second[1], crate::config::RANDOM_COUNTRY);
+        assert!(second[1] < count);
+
+        // --frames automation keeps the map-hash fallback (no host seed).
+        cfg.setup.seed = None;
+        cfg.frames = Some(8);
+        let hashed = cfg.match_seed();
+        cfg.ensure_recordable_skirmish_seed(fresh_skirmish_seed());
+        assert_eq!(cfg.setup.seed, None);
+        assert_eq!(cfg.match_seed(), hashed);
     }
 
     #[test]

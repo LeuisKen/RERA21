@@ -1,5 +1,7 @@
 //! CLI / environment configuration for the native desktop binary.
 
+use rera21_match::battle::Random;
+use rera21_profiles::classic;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -11,6 +13,9 @@ const DEFAULT_SPEED: u32 = 6;
 const DEFAULT_FACTION: u8 = 0;
 const MAX_SPEED: u32 = 9;
 const MAX_FACTION: u8 = 2;
+
+/// Wire / lobby sentinel: random country (matches match opening).
+pub const RANDOM_COUNTRY: u8 = 10;
 
 /// One skirmish seat: human (row 0, `cpu == 0`) or AI / closed.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
@@ -36,6 +41,8 @@ pub struct Setup {
     /// [2] crates, [3] superweapons, [4] ally-build. [0] and [4] affect skirmish.
     pub flags: [bool; 5],
     pub rows: [Seat; 8],
+    /// Explicit `--seed`, or a once-per-start host seed; `None` → CRC32 of map name.
+    pub seed: Option<u32>,
 }
 
 impl Default for Setup {
@@ -65,6 +72,7 @@ impl Default for Setup {
             // Flags 1 through 3 currently stay menu-only.
             flags: [true; 5],
             rows,
+            seed: None,
         }
     }
 }
@@ -77,6 +85,39 @@ impl Setup {
             1 => 1,
             2..=7 => (row as u8).saturating_add(2),
             _ => 0,
+        }
+    }
+
+    /// Resolve `RANDOM_COUNTRY` for enabled seats once from `seed`.
+    ///
+    /// Each random seat draws `0..=country_count-1` in row order via match
+    /// [`Random`]. Fixed picks and closed seats are left unchanged. Does not
+    /// mutate `self`.
+    pub fn resolve_random_countries(&self, seed: u32, country_count: u8) -> [u8; 8] {
+        let cap = country_count.max(1);
+        let mut rng = Random::from_seed(seed);
+        let mut out = [0u8; 8];
+        for (row, seat) in self.rows.iter().enumerate() {
+            if !seat_active(row, *seat) {
+                out[row] = seat.country;
+                continue;
+            }
+            if seat.country == RANDOM_COUNTRY {
+                out[row] = rng.range_inclusive(0, u32::from(cap.saturating_sub(1))) as u8;
+            } else {
+                out[row] = seat.country;
+            }
+        }
+        out
+    }
+
+    /// Write resolved countries onto enabled seats only (closed rows untouched).
+    pub fn apply_countries(&mut self, countries: &[u8; 8]) {
+        for (row, seat) in self.rows.iter_mut().enumerate() {
+            if !seat_active(row, *seat) {
+                continue;
+            }
+            seat.country = countries[row];
         }
     }
 
@@ -163,12 +204,31 @@ fn seat_active(row: usize, seat: Seat) -> bool {
     row == 0 || seat.cpu > 0
 }
 
+/// Multiplayer country pool size for random draws (RA2=9, Yuri=10).
+pub fn country_count_for_profile(profile: &str) -> u8 {
+    if profile.eq_ignore_ascii_case("ra2") {
+        classic::RA2.module.opening.country_count
+    } else {
+        classic::YURI.module.opening.country_count
+    }
+}
+
 /// Map CLI faction side 0/1/2 onto chief seat country America / Russia / Yuri.
 fn chief_country_for_faction(faction: u8) -> u8 {
     match faction {
         0 => 0,
         1 => 4,
         2 => 9,
+        _ => 0,
+    }
+}
+
+/// Country index → faction kit (Allied / Soviet / Yuri).
+pub fn faction_for_country(country: u8) -> u8 {
+    match country {
+        0..=3 | 8 => 0,
+        4..=7 => 1,
+        9 => 2,
         _ => 0,
     }
 }
@@ -194,6 +254,24 @@ impl Config {
     pub fn parse() -> Result<Self, String> {
         parse_from(env::args().skip(1), env::var_os("RERA21_ASSETS"))
     }
+
+    /// Match identity seed: recorded `setup.seed`, else CRC32 of the trimmed map name.
+    pub fn match_seed(&self) -> u32 {
+        self.setup
+            .seed
+            .unwrap_or_else(|| crc32fast::hash(self.map.trim().as_bytes()))
+    }
+
+    /// Interactive local skirmish without `--seed`: install a recordable host seed.
+    ///
+    /// No-op for campaign, an explicit `--seed`, or `--frames` automation (keeps
+    /// the map-hash fallback so unattended playback stays stable).
+    pub fn ensure_recordable_skirmish_seed(&mut self, host_seed: u32) {
+        if self.campaign || self.setup.seed.is_some() || self.frames.is_some() {
+            return;
+        }
+        self.setup.seed = Some(if host_seed == 0 { 0xC1A1 } else { host_seed });
+    }
 }
 
 fn parse_from(
@@ -209,6 +287,7 @@ fn parse_from(
     let mut frames = None;
     let mut snapshot = None;
     let mut script = None;
+    let mut seed = None;
     let mut setup = Setup::default();
     let mut assets = Vec::new();
 
@@ -306,6 +385,16 @@ fn parse_from(
             flag if flag.starts_with("--script=") => {
                 script = Some(parse_path_value(&flag["--script=".len()..], "--script")?);
             }
+            "--seed" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "missing --seed value".to_string())?;
+                seed = Some(parse_u32(value, "--seed")?);
+            }
+            flag if flag.starts_with("--seed=") => {
+                seed = Some(parse_u32(&flag["--seed=".len()..], "--seed")?);
+            }
             other if other.starts_with('-') => {
                 return Err(format!("unknown option '{other}'"));
             }
@@ -318,6 +407,7 @@ fn parse_from(
 
     let roots = resolve_roots(&assets, assets_env)?;
     setup.rows[0].country = chief_country_for_faction(faction);
+    setup.seed = seed;
     Ok(Config {
         roots,
         profile,
@@ -459,6 +549,7 @@ Options:
   --frames N            Exit after N presented frames
   --snapshot PATH       Write a PNG snapshot path when frames complete
   --script PATH         Optional scripted input path
+  --seed N              Match seed (interactive: fresh per start; --frames: map CRC)
   -h, --help            Show this help
 
 Asset roots (first match wins):
@@ -502,6 +593,7 @@ mod tests {
         assert_eq!(cfg.frames, None);
         assert_eq!(cfg.snapshot, None);
         assert_eq!(cfg.script, None);
+        assert_eq!(cfg.setup.seed, None);
         assert_eq!(cfg.setup.credits, 10_000);
         assert_eq!(cfg.setup.unit_count, 10);
         assert_eq!(cfg.setup.flags, [true; 5]);
@@ -715,5 +807,137 @@ mod tests {
         // Closed / unused sides are never allies.
         assert!(!setup.allied_to_player(4));
         assert!(!setup.allied_to_player(3));
+    }
+
+    #[test]
+    fn seed_flag_overrides_map_hash_for_match_seed() {
+        let root = temp_dir("seed-flag");
+        let root_s = root.to_str().unwrap().to_string();
+        let cfg = parse_from(
+            args(&["--assets", &root_s, "--map", "XMP29U2.map", "--seed", "42"]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(cfg.setup.seed, Some(42));
+        assert_eq!(cfg.match_seed(), 42);
+        let hashed = parse_from(args(&["--assets", &root_s, "--map", "XMP29U2.map"]), None).unwrap();
+        assert_eq!(hashed.setup.seed, None);
+        assert_eq!(hashed.match_seed(), crc32fast::hash(b"XMP29U2.map"));
+        assert_ne!(hashed.match_seed(), 42);
+    }
+
+    #[test]
+    fn recordable_skirmish_seed_arms_once_skips_seed_frames_campaign() {
+        let root = temp_dir("recordable-seed");
+        let root_s = root.to_str().unwrap().to_string();
+        let mut interactive =
+            parse_from(args(&["--assets", &root_s, "--map", "XMP29U2.map"]), None).unwrap();
+        assert_eq!(interactive.setup.seed, None);
+        interactive.ensure_recordable_skirmish_seed(77);
+        assert_eq!(interactive.setup.seed, Some(77));
+        assert_eq!(interactive.match_seed(), 77);
+        // Second arm must not overwrite an already-recorded seed.
+        interactive.ensure_recordable_skirmish_seed(99);
+        assert_eq!(interactive.setup.seed, Some(77));
+
+        let mut explicit = parse_from(
+            args(&["--assets", &root_s, "--map", "XMP29U2.map", "--seed", "42"]),
+            None,
+        )
+        .unwrap();
+        explicit.ensure_recordable_skirmish_seed(77);
+        assert_eq!(explicit.setup.seed, Some(42));
+        assert_eq!(explicit.match_seed(), 42);
+
+        let mut frames = parse_from(
+            args(&["--assets", &root_s, "--map", "XMP29U2.map", "--frames", "3"]),
+            None,
+        )
+        .unwrap();
+        frames.ensure_recordable_skirmish_seed(77);
+        assert_eq!(frames.setup.seed, None);
+        assert_eq!(frames.match_seed(), crc32fast::hash(b"XMP29U2.map"));
+
+        let mut campaign = parse_from(
+            args(&["--assets", &root_s, "--map", "all01umd.map", "--campaign"]),
+            None,
+        )
+        .unwrap();
+        campaign.ensure_recordable_skirmish_seed(77);
+        assert_eq!(campaign.setup.seed, None);
+    }
+
+    #[test]
+    fn resolve_random_countries_matches_exported_random_stream() {
+        let mut setup = Setup::default();
+        setup.rows[1].country = RANDOM_COUNTRY;
+        let count = country_count_for_profile("yuri");
+        let seed = 12345u32;
+        let filled = setup.resolve_random_countries(seed, count);
+        let mut rng = Random::from_seed(seed);
+        let expected = rng.range_inclusive(0, u32::from(count.saturating_sub(1))) as u8;
+        assert_eq!(filled[1], expected);
+        assert_eq!(filled[0], 0);
+    }
+
+    #[test]
+    fn resolve_random_countries_uses_seed_keeps_fixed_and_closed() {
+        let mut setup = Setup::default();
+        setup.rows[0].country = 4; // fixed Soviet
+        setup.rows[1].country = RANDOM_COUNTRY;
+        setup.rows[1].cpu = 2;
+        setup.rows[2].cpu = 1;
+        setup.rows[2].country = RANDOM_COUNTRY;
+        setup.rows[3].cpu = 0;
+        setup.rows[3].country = RANDOM_COUNTRY; // closed — untouched
+        let count = country_count_for_profile("yuri");
+        assert_eq!(count, 10);
+        let a = setup.resolve_random_countries(7, count);
+        let b = setup.resolve_random_countries(7, count);
+        assert_eq!(a, b);
+        assert_eq!(a[0], 4);
+        assert_ne!(a[1], RANDOM_COUNTRY);
+        assert!(a[1] < count);
+        assert_ne!(a[2], RANDOM_COUNTRY);
+        assert!(a[2] < count);
+        assert_eq!(a[3], RANDOM_COUNTRY);
+        // Different seed must be able to change a random seat (not seat-row locked).
+        let other = setup.resolve_random_countries(99_001, count);
+        assert_eq!(other[0], 4);
+        assert!(other[1] < count);
+        // Seat-row stand-in would force row1 → 1; a real draw must not always do that.
+        let mut saw_non_row = false;
+        for seed in [1u32, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12] {
+            let c = setup.resolve_random_countries(seed, count);
+            if c[1] != 1 {
+                saw_non_row = true;
+                break;
+            }
+        }
+        assert!(saw_non_row, "random country must not stay locked to seat row");
+        setup.apply_countries(&a);
+        assert_eq!(setup.rows[0].country, 4);
+        assert_eq!(setup.rows[1].country, a[1]);
+        assert_eq!(setup.rows[3].country, RANDOM_COUNTRY);
+    }
+
+    #[test]
+    fn ra2_country_pool_excludes_yuri_index_from_random_draws() {
+        let mut setup = Setup::default();
+        setup.rows[1].country = RANDOM_COUNTRY;
+        let count = country_count_for_profile("ra2");
+        assert_eq!(count, 9);
+        for seed in 0..64u32 {
+            let c = setup.resolve_random_countries(seed, count);
+            assert!(c[1] < 9, "ra2 random must stay in 0..8");
+        }
+    }
+
+    #[test]
+    fn faction_for_country_matches_kits() {
+        assert_eq!(faction_for_country(0), 0);
+        assert_eq!(faction_for_country(4), 1);
+        assert_eq!(faction_for_country(9), 2);
+        assert_eq!(faction_for_country(RANDOM_COUNTRY), 0);
     }
 }

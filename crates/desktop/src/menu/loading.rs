@@ -5,7 +5,7 @@
 //! art soft-fails. Integrator declares `mod loading` in the parent menu module.
 
 use crate::canvas::{Canvas, Image};
-use crate::config::{Config, Seat, Setup};
+use crate::config::{Config, Seat, Setup, country_count_for_profile};
 use crate::library::Library;
 use rera21_assets::pal::{Palette, parse_csf};
 use rera21_assets::shp::Shp;
@@ -204,7 +204,8 @@ impl LoadingScreen {
         preview: Option<Image>,
         players: usize,
     ) -> Self {
-        let local_country = resolve_country(cfg.setup.rows[0].country, 0);
+        let countries = skirmish_countries(cfg);
+        let local_country = countries[0];
         let accent = accent_for_country(local_country);
         let (shp, pal) = country_assets(local_country, cfg.profile.as_str());
         let background = load_shp_frame(lib, shp, pal, 0);
@@ -496,14 +497,12 @@ fn seat_active(row: usize, seat: Seat) -> bool {
     row == 0 || seat.cpu > 0
 }
 
-fn resolve_country(country: u8, seat_row: usize) -> u8 {
-    if country <= 9 {
-        country
-    } else {
-        // TODO(compat): country 10 uses seat_row % 10 as a deterministic stand-in.
-        // Full replacement needs the recorded random-country draw used at match start.
-        (seat_row % 10) as u8
-    }
+/// Same one-shot match-seed draw as scenario / battle (idempotent if already concrete).
+fn skirmish_countries(cfg: &Config) -> [u8; 8] {
+    cfg.setup.resolve_random_countries(
+        cfg.match_seed(),
+        country_count_for_profile(&cfg.profile),
+    )
 }
 
 fn country_assets(country: u8, profile: &str) -> (&'static str, &'static str) {
@@ -977,6 +976,43 @@ mod tests {
         assert_eq!(accent_for_country(8), ALLIED_ACCENT);
         assert_eq!(accent_for_country(4), SOVIET_ACCENT);
         assert_eq!(accent_for_country(9), YURI_ACCENT);
+    }
+
+    #[test]
+    fn skirmish_countries_follow_match_seed_not_seat_row() {
+        let mut cfg = Config {
+            roots: vec![],
+            profile: "yuri".into(),
+            map: "load.map".into(),
+            campaign: false,
+            faction: 0,
+            speed: 6,
+            direct: false,
+            frames: None,
+            snapshot: None,
+            script: None,
+            setup: Setup::default(),
+        };
+        cfg.setup.seed = Some(77);
+        cfg.setup.rows[0].country = crate::config::RANDOM_COUNTRY;
+        cfg.setup.rows[1].country = crate::config::RANDOM_COUNTRY;
+        let a = skirmish_countries(&cfg);
+        let b = skirmish_countries(&cfg);
+        assert_eq!(a, b);
+        assert_ne!(a[0], crate::config::RANDOM_COUNTRY);
+        assert!(a[0] < 10);
+        assert!(a[1] < 10);
+        // Not locked to seat index.
+        let mut differed = false;
+        for seed in 1..40u32 {
+            cfg.setup.seed = Some(seed);
+            let c = skirmish_countries(&cfg);
+            if c[1] != 1 {
+                differed = true;
+                break;
+            }
+        }
+        assert!(differed);
     }
 
     #[test]

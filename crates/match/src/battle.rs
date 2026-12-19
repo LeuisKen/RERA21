@@ -34,10 +34,10 @@ use rera21_sim::battle::{
 };
 use rera21_sim::orders::OrderKind;
 use rera21_sim::orders::admission::{Limits, QueueUpdate};
-use rera21_sim::time::random::Random;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use vision::{
     RadarHud, SightSource, VisionDto, VisionState, ally_reveal_applies, ingest_sim_radar,
     shares_live_sight, sight_radius, sim_unit_visible_to_player, sync_detection_after_tick,
@@ -55,6 +55,8 @@ pub use opening::{
 };
 pub use settlement::{ExitKind, LifeEvent};
 pub use rera21_sim::battle::{InfantryStance, OrderTarget};
+/// Deterministic draw used by openings and local country fills.
+pub use rera21_sim::time::random::Random;
 
 const MIN_SIZE: i32 = 1;
 const MAX_SIZE: i32 = 2048;
@@ -72,6 +74,28 @@ const SIDE_PASSIVE: u8 = 2;
 const SKIRMISH_SIDE_MAX: u8 = 162;
 /// Superweapon id cap; matches rules section/techno name limit.
 const MAX_SUPPORT_KEY: usize = 256;
+
+/// Monotonic salt so two host starts in the same millisecond still diverge.
+static SKIRMISH_SEED_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Once-per-start host seed for interactive local skirmish (wall clock + salt).
+///
+/// Desktop records this on `Setup.seed` so the report can reproduce the draw.
+/// Simulation hot paths must keep using an already-resolved seed, never this helper.
+pub fn fresh_skirmish_seed() -> u32 {
+    let salt = SKIRMISH_SEED_SEQ.fetch_add(1, Ordering::Relaxed);
+    #[cfg(not(target_arch = "wasm32"))]
+    let stamp = {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(1)
+    };
+    #[cfg(target_arch = "wasm32")]
+    let stamp = salt.wrapping_mul(2_654_435_769);
+    Random::from_parts(salt, stamp).state()
+}
 
 /// One skirmish seat in a multi-side start. Empty `skirmishSeats` keeps legacy 0/1 mode.
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -10235,6 +10259,21 @@ mod tests {
         }))
         .expect("start with simulationSeed");
         assert_eq!(seeded.simulation_seed, 5489);
+    }
+
+    #[test]
+    fn fresh_skirmish_seed_is_nonzero_and_diverges() {
+        let a = fresh_skirmish_seed();
+        let b = fresh_skirmish_seed();
+        assert_ne!(a, 0);
+        assert_ne!(b, 0);
+        assert_ne!(a, b);
+        // Exported Random must accept the host seed for country-range draws.
+        let mut rng = Random::from_seed(a);
+        let draw = rng.range_inclusive(0, 9);
+        assert!(draw <= 9);
+        let mut again = Random::from_seed(a);
+        assert_eq!(again.range_inclusive(0, 9), draw);
     }
 
     #[test]

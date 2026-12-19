@@ -8,7 +8,9 @@ mod opening;
 mod sites;
 
 use crate::campaign;
-use crate::config::{Config, Seat, Setup};
+use crate::config::{
+    Config, RANDOM_COUNTRY, Seat, Setup, country_count_for_profile, faction_for_country,
+};
 use crate::library::Library;
 use crate::terrain::{SURFACE_BLOCKED, SURFACE_LAND, SURFACE_VOID, SURFACE_WATER, Terrain};
 use base64::Engine;
@@ -120,12 +122,19 @@ pub fn load(lib: &Library, cfg: &Config) -> Result<LoadedScenario, String> {
         return Err(format!("map size {width}x{height} exceeds session limits"));
     }
 
+    // Skirmish: resolve random countries once from the match seed before faction /
+    // MCV / escort / tech ownership so loading and battle share one draw.
+    let skirmish_setup = if cfg.campaign {
+        None
+    } else {
+        Some(resolved_skirmish_setup(cfg))
+    };
     let faction = if cfg.campaign {
         clamp_faction(cfg.faction)
     } else {
-        player_faction_from_setup(&cfg.setup)
+        player_faction_from_setup(skirmish_setup.as_ref().unwrap_or(&cfg.setup))
     };
-    let simulation_seed = local_simulation_seed(map_name);
+    let simulation_seed = cfg.match_seed();
     let mut req = StartRequest {
         profile_id: profile.to_string(),
         width,
@@ -136,8 +145,7 @@ pub fn load(lib: &Library, cfg: &Config) -> Result<LoadedScenario, String> {
         faction,
         // Skirmish + campaign: shroud on; large maps follow match::vision capacity.
         shroud: true,
-        // TODO(compat): offline sessions use map_name as the match identity;
-        // other global RNG consumers are not unified yet — not full sync.
+        // Offline sessions use --seed or map_name CRC as the match identity.
         simulation_seed,
         ..StartRequest::default()
     };
@@ -151,6 +159,7 @@ pub fn load(lib: &Library, cfg: &Config) -> Result<LoadedScenario, String> {
     let mut initial_facings = if cfg.campaign {
         campaign::populate(&mut req, &map_ini, &land)?
     } else {
+        let setup = skirmish_setup.as_ref().unwrap_or(&cfg.setup);
         // Skirmish: reserve start cells, entityize neutral sites first so escort
         // rings avoid them, then place faction MCVs / budgeted escorts.
         let rules_ref = req.rules.as_ref();
@@ -159,7 +168,7 @@ pub fn load(lib: &Library, cfg: &Config) -> Result<LoadedScenario, String> {
             &map_ini,
             width,
             height,
-            &cfg.setup,
+            setup,
             rules_ref,
             profile,
             map_name,
@@ -170,8 +179,8 @@ pub fn load(lib: &Library, cfg: &Config) -> Result<LoadedScenario, String> {
         req.types = types;
         req.foundations = foundations;
         req.skirmish_ai = req.rules.is_some();
-        req.skirmish_seats = skirmish_seat_list(&cfg.setup)?;
-        let country = resolve_country(cfg.setup.rows[0].country, 0);
+        req.skirmish_seats = skirmish_seat_list(setup)?;
+        let country = concrete_country(setup.rows[0].country);
         req.player_country = Some(crate::menu::loading::COUNTRY_KEYS[country as usize].into());
         // MCV redeploy, crates and superweapons still need rule overrides.
         site_facings
@@ -418,6 +427,17 @@ fn local_simulation_seed(map_name: &str) -> u32 {
     crc32fast::hash(map_name.as_bytes())
 }
 
+/// Clone setup and fill `RANDOM_COUNTRY` once from the match seed.
+fn resolved_skirmish_setup(cfg: &Config) -> Setup {
+    let mut setup = cfg.setup.clone();
+    let resolved = setup.resolve_random_countries(
+        cfg.match_seed(),
+        country_count_for_profile(&cfg.profile),
+    );
+    setup.apply_countries(&resolved);
+    setup
+}
+
 /// Skirmish inherits menu credits; campaign keeps `None` for scenario funds.
 fn resolve_starting_credits(campaign: bool, setup_credits: u32) -> Option<u32> {
     if campaign { None } else { Some(setup_credits) }
@@ -428,30 +448,17 @@ fn resolve_short_game(campaign: bool, flags: [bool; 5]) -> bool {
     !campaign && flags[0]
 }
 
-/// Country 0..9 → faction; 10 (random) must be resolved first.
-fn country_to_faction(country: u8) -> u8 {
-    match country {
-        0..=3 | 8 => 0, // America / France / Germany / Britain / Korea
-        4..=7 => 1,     // Russia / Cuba / Libya / Iraq
-        9 => 2,         // Yuri
-        _ => 0,
-    }
-}
-
-fn resolve_country(country: u8, seat_row: usize) -> u8 {
-    if country <= 9 {
-        country
+/// Concrete country index for kits / CSF (sentinel collapses to America).
+fn concrete_country(country: u8) -> u8 {
+    if country == RANDOM_COUNTRY || country > 9 {
+        0
     } else {
-        // TODO(compat): country 10 uses seat_row % 10 as a deterministic stand-in.
-        // Full replacement needs the recorded random-country draw (allowed set per
-        // profile, RNG seed source, and any exclusion of already-picked countries).
-        (seat_row % 10) as u8
+        country
     }
 }
 
 fn player_faction_from_setup(setup: &Setup) -> u8 {
-    let country = resolve_country(setup.rows[0].country, 0);
-    country_to_faction(country)
+    faction_for_country(concrete_country(setup.rows[0].country))
 }
 
 /// Human on row 0 plus every enabled CPU seat (cpu > 0). Never drops extras.
@@ -1707,8 +1714,8 @@ fn skirmish_units_with_sites(
     }
 
     for (i, (row, seat)) in seats.iter().enumerate() {
-        let country = resolve_country(seat.country, *row);
-        let fac = country_to_faction(country);
+        let country = concrete_country(seat.country);
+        let fac = faction_for_country(country);
         let side = Setup::side_for_row(*row);
         // Every enabled seat opens as a deployable faction MCV (never a pre-built yard).
         place_skirmish_mcv(
@@ -2211,21 +2218,53 @@ mod tests {
 
     #[test]
     fn country_maps_to_faction_and_player_setup() {
-        assert_eq!(country_to_faction(0), 0);
-        assert_eq!(country_to_faction(3), 0);
-        assert_eq!(country_to_faction(8), 0);
-        assert_eq!(country_to_faction(4), 1);
-        assert_eq!(country_to_faction(7), 1);
-        assert_eq!(country_to_faction(9), 2);
-        assert_eq!(resolve_country(10, 4), 4);
-        assert_eq!(resolve_country(9, 1), 9);
+        assert_eq!(faction_for_country(0), 0);
+        assert_eq!(faction_for_country(3), 0);
+        assert_eq!(faction_for_country(8), 0);
+        assert_eq!(faction_for_country(4), 1);
+        assert_eq!(faction_for_country(7), 1);
+        assert_eq!(faction_for_country(9), 2);
+        assert_eq!(concrete_country(9), 9);
+        assert_eq!(concrete_country(RANDOM_COUNTRY), 0);
         let mut setup = Setup::default();
         setup.rows[0].country = 4;
         assert_eq!(player_faction_from_setup(&setup), 1);
         setup.rows[0].country = 9;
         assert_eq!(player_faction_from_setup(&setup), 2);
-        setup.rows[0].country = 10;
-        assert_eq!(player_faction_from_setup(&setup), 0); // row0 → country 0
+        setup.rows[0].country = RANDOM_COUNTRY;
+        assert_eq!(player_faction_from_setup(&setup), 0);
+    }
+
+    #[test]
+    fn resolved_skirmish_setup_fills_random_from_match_seed() {
+        let mut cfg = Config {
+            roots: vec![],
+            profile: "yuri".into(),
+            map: "seeded.map".into(),
+            campaign: false,
+            faction: 0,
+            speed: 6,
+            direct: false,
+            frames: None,
+            snapshot: None,
+            script: None,
+            setup: Setup::default(),
+        };
+        cfg.setup.seed = Some(12345);
+        cfg.setup.rows[0].country = 0;
+        cfg.setup.rows[1].country = RANDOM_COUNTRY;
+        cfg.setup.rows[1].cpu = 2;
+        let a = resolved_skirmish_setup(&cfg);
+        let b = resolved_skirmish_setup(&cfg);
+        assert_eq!(a.rows[1].country, b.rows[1].country);
+        assert_ne!(a.rows[1].country, RANDOM_COUNTRY);
+        assert!(a.rows[1].country < 10);
+        assert_eq!(a.rows[0].country, 0);
+        // Explicit seed overrides map hash.
+        assert_eq!(cfg.match_seed(), 12345);
+        assert_eq!(local_simulation_seed("seeded.map"), crc32fast::hash(b"seeded.map"));
+        cfg.setup.seed = None;
+        assert_eq!(cfg.match_seed(), local_simulation_seed("seeded.map"));
     }
 
     #[test]

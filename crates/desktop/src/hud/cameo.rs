@@ -69,23 +69,19 @@ pub(super) struct CameoStripOrder {
 
 impl CameoStripOrder {
     #[cfg(test)]
-    fn strip(&self, tab: u8) -> &[String] {
+    pub(super) fn strip(&self, tab: u8) -> &[String] {
         &self.strips[usize::from(sidebar_tab(tab))]
     }
 }
 
-fn card_visible(
-    card: &Card,
-    tab: u8,
-    queues: &[QueueView],
-    current: Option<&Current>,
-) -> bool {
+fn card_visible(card: &Card, tab: u8, queues: &[QueueView], current: Option<&Current>) -> bool {
     sidebar_tab(card.tab) == tab
-        && (card.unlocked || if queues.is_empty() {
-            current.is_some_and(|head| same_type_id(&head.type_id, &card.type_id))
-        } else {
-            type_in_tab_queues(queues, tab, &card.type_id)
-        })
+        && (card.unlocked
+            || if queues.is_empty() {
+                current.is_some_and(|head| same_type_id(&head.type_id, &card.type_id))
+            } else {
+                type_in_tab_queues(queues, tab, &card.type_id)
+            })
 }
 
 #[cfg(test)]
@@ -123,7 +119,9 @@ pub(super) fn reconcile_catalog_items<'a>(
     // constant. Validate the cached positions against live identities in linear time.
     if positions.len() == strip.len()
         && positions.iter().zip(strip.iter()).all(|(&pos, id)| {
-            catalog.get(pos).is_some_and(|c| same_type_id(id, &c.type_id) && shown(c))
+            catalog
+                .get(pos)
+                .is_some_and(|c| same_type_id(id, &c.type_id) && shown(c))
         })
         && catalog.iter().filter(|c| shown(c)).count() == strip.len()
     {
@@ -132,24 +130,34 @@ pub(super) fn reconcile_catalog_items<'a>(
 
     // Only membership changes need comparison keys. Resolve ties in admission
     // order from the rules list, independently of the catalog's lookup order.
-    let mut visible: Vec<_> = catalog.iter().enumerate()
+    let mut visible: Vec<_> = catalog
+        .iter()
+        .enumerate()
         .filter(|(_, card)| shown(card))
         .map(|(pos, card)| (pos, normalize_type_id(&card.type_id), key_of(card)))
         .collect();
     visible.sort_by_key(|(_, _, key)| key.registry_index);
     strip.retain(|id| visible.iter().any(|(_, live, _)| live == id));
     positions.clear();
-    positions.extend(strip.iter().filter_map(|id| visible.iter().position(|(_, live, _)| id == live)));
+    positions.extend(
+        strip
+            .iter()
+            .filter_map(|id| visible.iter().position(|(_, live, _)| id == live)),
+    );
     for (i, (_, id, key)) in visible.iter().enumerate() {
         if id.is_empty() || strip.contains(id) {
             continue;
         }
-        let at = positions.iter().position(|&j| {
-            let prior = &visible[j].2;
-            // With no registry the catalog itself is the only ordering evidence.
-            key.inserts_before(prior) && (key.registry_index != usize::MAX
-                || prior.registry_index != usize::MAX || !prior.inserts_before(key))
-        })
+        let at = positions
+            .iter()
+            .position(|&j| {
+                let prior = &visible[j].2;
+                // With no registry the catalog itself is the only ordering evidence.
+                key.inserts_before(prior)
+                    && (key.registry_index != usize::MAX
+                        || prior.registry_index != usize::MAX
+                        || !prior.inserts_before(key))
+            })
             .unwrap_or(strip.len());
         strip.insert(at, id.clone());
         positions.insert(at, i);
@@ -195,11 +203,16 @@ pub(super) fn resolve_cameo_rules_meta(
         .get(&id, "TechLevel")
         .and_then(parse_ini_i32)
         .unwrap_or(0);
-    let registry_index = ["BuildingTypes", "InfantryTypes", "VehicleTypes", "AircraftTypes"]
-        .into_iter()
-        .filter_map(|name| rules.section(name))
-        .find_map(|rows| rows.iter().position(|(_, value)| same_type_id(value, &id)))
-        .unwrap_or(usize::MAX);
+    let registry_index = [
+        "BuildingTypes",
+        "InfantryTypes",
+        "VehicleTypes",
+        "AircraftTypes",
+    ]
+    .into_iter()
+    .filter_map(|name| rules.section(name))
+    .find_map(|rows| rows.iter().position(|(_, value)| same_type_id(value, &id)))
+    .unwrap_or(usize::MAX);
     let name = techno_display_name(Some(rules), Some(csf), &id);
     CameoRulesMeta {
         registry_index,
@@ -293,12 +306,7 @@ impl CameoSortKey {
         self.name
             .encode_utf16()
             .take_while(|unit| *unit != 0)
-            .cmp(
-                other
-                    .name
-                    .encode_utf16()
-                    .take_while(|unit| *unit != 0),
-            )
+            .cmp(other.name.encode_utf16().take_while(|unit| *unit != 0))
             != Ordering::Greater
     }
 }
@@ -315,9 +323,7 @@ fn ini_flag_yes(raw: Option<&str>) -> bool {
     let Some(v) = raw.map(str::trim) else {
         return false;
     };
-    v.eq_ignore_ascii_case("yes")
-        || v.eq_ignore_ascii_case("true")
-        || v == "1"
+    v.eq_ignore_ascii_case("yes") || v.eq_ignore_ascii_case("true") || v == "1"
 }
 
 /// Match a cameo to its production queue among same-panel records (head first, else items).
@@ -422,30 +428,113 @@ pub(super) fn show_cameo_quantity(queued_count: usize, is_head: bool) -> bool {
     }
 }
 
-/// Hover / tip text uses the display label — never a bare internal id when Name exists.
-pub(super) fn build_cameo_title(label: &str, cost: u32, enabled: bool, ready: bool) -> String {
+/// Hover / tip text uses the display label — never a bare internal id when a name exists.
+/// Name and price stay on separate lines; `ready_label` is TXT_READY (or fallback).
+/// `unlocked` is tech/producer gate; busy / unfunded (`enabled=false`) must not read as locked.
+pub(super) fn build_cameo_title(
+    label: &str,
+    cost: u32,
+    unlocked: bool,
+    ready: bool,
+    ready_label: &str,
+) -> String {
     let label = label.trim();
     let label = if label.is_empty() { "???" } else { label };
+    let ready_word = {
+        let t = ready_label.trim();
+        if t.is_empty() {
+            "READY"
+        } else {
+            t
+        }
+    };
     if ready {
         if cost > 0 {
-            format!("{label} 就绪 ${cost}")
+            format!("{label} {ready_word}\n${cost}")
         } else {
-            format!("{label} 就绪")
+            format!("{label} {ready_word}")
         }
-    } else if !enabled {
+    } else if !unlocked {
         format!("{label} 未解锁")
     } else if cost > 0 {
-        format!("{label} ${cost}")
+        format!("{label}\n${cost}")
     } else {
         label.to_string()
     }
 }
 
+/// Local offset for the HOLD marker inside a cameo cell.
+/// Always on the top row; with quantity (`quantity > 1`) sit top-left so the
+/// top-right count stays readable; otherwise top-center like a lone pause mark.
+pub(super) fn hold_label_offset(
+    cw: i32,
+    _ch: i32,
+    label_w: i32,
+    _size: i32,
+    quantity: usize,
+) -> (i32, i32) {
+    let show_qty = quantity > 1;
+    let ox = if show_qty {
+        1
+    } else {
+        (cw - label_w).max(0) / 2
+    };
+    (ox, 1)
+}
+
+/// Top-center READY badge inset (1px from the card rim).
+pub(super) fn ready_label_offset(cw: i32, label_w: i32) -> (i32, i32) {
+    ((cw - label_w).max(0) / 2, 1)
+}
+
+/// Top-right quantity band inset: right-edge aligned, 1px from the card rim.
+pub(super) fn quantity_label_offset(cw: i32, label_w: i32) -> (i32, i32) {
+    ((cw - label_w - 1).max(0), 1)
+}
+
+/// CSF status word with English fallback when the language table omits the key.
+pub(super) fn cameo_status_word(
+    csf: Option<&HashMap<String, String>>,
+    key: &str,
+    fallback: &str,
+) -> String {
+    csf.and_then(|table| lookup_csf(table, key))
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| fallback.to_string())
+}
+
+/// Tip box immediately left of a hit, clamped to the battle strip; never overlaps the card.
+/// Returns `(x, y, max_w, max_h)` for wrapped font drawing.
+pub(super) fn hover_tip_box(
+    hit_x: i32,
+    hit_y: i32,
+    _hit_w: i32,
+    _hit_h: i32,
+    battle_w: i32,
+    canvas_h: i32,
+) -> (i32, i32, i32, i32) {
+    const GAP: i32 = 8;
+    const MARGIN: i32 = 8;
+    const MAX_TIP_W: i32 = 280;
+    const MAX_TIP_H: i32 = 48;
+    let right = (hit_x - GAP)
+        .min(battle_w.saturating_sub(MARGIN))
+        .max(MARGIN);
+    let max_w = (right - MARGIN).clamp(40, MAX_TIP_W);
+    let x = (right - max_w).max(MARGIN);
+    let max_h = MAX_TIP_H.min(canvas_h.saturating_sub(MARGIN * 2).max(1));
+    let y = hit_y.clamp(MARGIN, canvas_h.saturating_sub(max_h + MARGIN));
+    (x, y, max_w, max_h)
+}
+
 /// Hover title for support — never includes build cost; timer uses ceil(ticks/15).
+/// READY / HOLD words come from the language table (caller resolves TXT_* fallbacks).
 pub(super) fn support_cameo_title(
     rules: Option<&Ini>,
     csf: Option<&HashMap<String, String>>,
     item: &SupportView,
+    ready_label: &str,
+    hold_label: &str,
 ) -> String {
     let resolved = techno_display_name(rules, csf, &item.key);
     let label = if resolved.is_empty() {
@@ -453,17 +542,33 @@ pub(super) fn support_cameo_title(
     } else {
         resolved.as_str()
     };
+    let ready_word = {
+        let t = ready_label.trim();
+        if t.is_empty() {
+            "READY"
+        } else {
+            t
+        }
+    };
+    let hold_word = {
+        let t = hold_label.trim();
+        if t.is_empty() {
+            "HOLD"
+        } else {
+            t
+        }
+    };
     if item.ready {
-        format!("{label}\nREADY")
+        format!("{label}\n{ready_word}")
     } else if item.paused {
-        format!("{label}\nHOLD {}", format_support_timer(item.remaining))
+        format!("{label}\n{hold_word} {}", format_support_timer(item.remaining))
     } else {
         format!("{label}\n{}", format_support_timer(item.remaining))
     }
 }
 
 /// Localized techno label for sort + hover.
-/// Plaintext Name/UIName first; CSF keys (`Name:…` / `UIName=`) via the string table.
+/// Prefer `UIName` (plaintext, then mounted CSF); fall back to `Name` / `Name:{id}`.
 /// Returns empty when nothing resolves — callers keep type id for tips, empty for sort.
 pub(super) fn techno_display_name(
     rules: Option<&Ini>,
@@ -477,14 +582,14 @@ pub(super) fn techno_display_name(
     let Some(rules) = rules else {
         return String::new();
     };
-    if let Some(name) = plaintext_ini_label(rules, id, "Name") {
-        return name;
-    }
     if let Some(ui) = plaintext_ini_label(rules, id, "UIName") {
         return ui;
     }
     if let Some(hit) = resolve_ini_csf_label(rules, csf, id, "UIName") {
         return hit;
+    }
+    if let Some(name) = plaintext_ini_label(rules, id, "Name") {
+        return name;
     }
     if let Some(hit) = resolve_ini_csf_label(rules, csf, id, "Name") {
         return hit;
@@ -566,7 +671,11 @@ pub(super) fn same_type_id(a: &str, b: &str) -> bool {
     a.trim().eq_ignore_ascii_case(b.trim())
 }
 
-pub(super) fn resolve_cameo_shp_name(art_ini: &Ini, rules_ini: &Ini, type_id: &str) -> Option<String> {
+pub(super) fn resolve_cameo_shp_name(
+    art_ini: &Ini,
+    rules_ini: &Ini,
+    type_id: &str,
+) -> Option<String> {
     let id = normalize_type_id(type_id);
     if id.is_empty() {
         return None;
@@ -709,7 +818,12 @@ mod tests {
         orca.cost = 1000;
         let mut soviet = card("HTNK", TAB_VEHICLE, true);
         soviet.cost = 800;
-        let catalog = vec![orca.clone(), destroyer.clone(), soviet.clone(), allied_tank.clone()];
+        let catalog = vec![
+            orca.clone(),
+            destroyer.clone(),
+            soviet.clone(),
+            allied_tank.clone(),
+        ];
 
         let rules = Ini::parse(
             b"[MTNK]\nAIBasePlanningSide=0\nTechLevel=2\nName=Grizzly Tank\n\
@@ -747,11 +861,7 @@ mod tests {
         let mut cache2 = HashMap::new();
         ensure_cameo_rules_meta(&mut cache2, &rules2, &csf, &catalog2);
         let items2 = collect_catalog_items(&catalog2, TAB_VEHICLE, &[], None, |c| {
-            sort_key_for_card(
-                c,
-                cache2.get(&normalize_type_id(&c.type_id)).unwrap(),
-                0,
-            )
+            sort_key_for_card(c, cache2.get(&normalize_type_id(&c.type_id)).unwrap(), 0)
         });
         assert_eq!(
             items2
@@ -762,10 +872,10 @@ mod tests {
         );
 
         assert_eq!(
-            build_cameo_title("Grizzly Tank", 700, true, false),
-            "Grizzly Tank $700"
+            build_cameo_title("Grizzly Tank", 700, true, false, "READY"),
+            "Grizzly Tank\n$700"
         );
-        assert!(!build_cameo_title("Grizzly Tank", 700, true, true).contains("MTNK"));
+        assert!(!build_cameo_title("Grizzly Tank", 700, true, true, "READY").contains("MTNK"));
     }
 
     #[test]
@@ -786,25 +896,18 @@ mod tests {
         let mut cache = HashMap::new();
         ensure_cameo_rules_meta(&mut cache, &rules, &csf, &catalog);
         let items = collect_catalog_items(&catalog, TAB_VEHICLE, &[], None, |c| {
-            sort_key_for_card(
-                c,
-                cache.get(&normalize_type_id(&c.type_id)).unwrap(),
-                0,
-            )
+            sort_key_for_card(c, cache.get(&normalize_type_id(&c.type_id)).unwrap(), 0)
         });
         assert_eq!(
-            items
-                .iter()
-                .map(|c| c.type_id.as_str())
-                .collect::<Vec<_>>(),
+            items.iter().map(|c| c.type_id.as_str()).collect::<Vec<_>>(),
             ["MTNK", "DEST"]
         );
         assert_eq!(cache.get("MTNK").map(|m| m.name.as_str()), Some("灰熊坦克"));
         assert_eq!(
-            build_cameo_title(&cache["MTNK"].name, 700, true, false),
-            "灰熊坦克 $700"
+            build_cameo_title(&cache["MTNK"].name, 700, true, false, "READY"),
+            "灰熊坦克\n$700"
         );
-        assert!(!build_cameo_title(&cache["MTNK"].name, 700, true, false).contains("MTNK"));
+        assert!(!build_cameo_title(&cache["MTNK"].name, 700, true, false, "READY").contains("MTNK"));
     }
 
     #[test]
@@ -862,6 +965,105 @@ mod tests {
     }
 
     #[test]
+    fn busy_unlocked_title_keeps_cost_not_locked_mark() {
+        // Factory busy / unfunded clears `enabled` while tech gate stays unlocked.
+        assert_eq!(
+            build_cameo_title("灰熊坦克", 700, true, false, "就绪"),
+            "灰熊坦克\n$700"
+        );
+        assert!(!build_cameo_title("灰熊坦克", 700, true, false, "就绪").contains("未解锁"));
+        assert_eq!(
+            build_cameo_title("建造场", 0, false, false, "就绪"),
+            "建造场 未解锁"
+        );
+        assert!(build_cameo_title("灰熊坦克", 700, true, true, "就绪").contains("就绪"));
+        assert!(build_cameo_title("灰熊坦克", 700, true, true, "就绪").contains('\n'));
+    }
+
+    #[test]
+    fn uiname_beats_plaintext_name_then_csf_fallback() {
+        let rules = Ini::parse(
+            b"[MTNK]\nUIName=Name:MTNK\nName=Grizzly Tank\n\
+              [DEST]\nName=Destroyer\n\
+              [ORCA]\nUIName=Harrier Plain\nName=Harrier\n",
+        )
+        .unwrap();
+        let mut csf = HashMap::new();
+        csf.insert("name:mtnk".into(), "灰熊坦克".into());
+        assert_eq!(
+            techno_display_name(Some(&rules), Some(&csf), "MTNK"),
+            "灰熊坦克"
+        );
+        assert_eq!(
+            techno_display_name(Some(&rules), Some(&csf), "DEST"),
+            "Destroyer"
+        );
+        assert_eq!(
+            techno_display_name(Some(&rules), Some(&csf), "ORCA"),
+            "Harrier Plain"
+        );
+    }
+
+    #[test]
+    fn hold_offset_top_left_with_quantity_and_tip_stays_left_of_card() {
+        let (ox, oy) = hold_label_offset(60, 48, 32, 10, 1);
+        assert_eq!((ox, oy), ((60 - 32) / 2, 1));
+        let (ox_q, oy_q) = hold_label_offset(60, 48, 32, 10, 3);
+        // Paused + quantity: HOLD top-left; quantity uses the top-right band.
+        assert_eq!((ox_q, oy_q), (1, 1));
+        assert_eq!(ready_label_offset(60, 32), ((60 - 32) / 2, 1));
+
+        // Quantity hugs the card's top-right rim (1px inset), not a loose -12 slot.
+        assert_eq!(quantity_label_offset(60, 6), (53, 1));
+        assert_eq!(quantity_label_offset(60, 12), (47, 1));
+        assert_eq!(quantity_label_offset(10, 20), (0, 1));
+
+        let (tx, ty, tw, th) = hover_tip_box(1134, 400, 60, 48, 1112, 960);
+        assert!(tx + tw <= 1134 - 8, "tip must not cover the cameo");
+        assert!(tx + tw <= 1112, "tip stays in the battle strip");
+        assert!(ty >= 8 && ty + th <= 960 - 8);
+        assert!(tw >= 40 && th >= 16);
+    }
+
+    #[test]
+    fn ready_and_hold_titles_mark_pause_without_cost_on_support() {
+        assert!(build_cameo_title("灰熊坦克", 700, true, true, "就绪").contains("就绪"));
+        assert!(build_cameo_title("灰熊坦克", 700, true, true, "就绪").contains("$700"));
+        assert_eq!(
+            build_cameo_title("灰熊坦克", 700, true, true, "就绪"),
+            "灰熊坦克 就绪\n$700"
+        );
+        let hold = SupportView {
+            key: "Nuke".into(),
+            kind: "nuke",
+            icon: "nukeicon".into(),
+            remaining: 45,
+            total: 150,
+            ready: false,
+            paused: true,
+        };
+        assert_eq!(
+            support_cameo_title(None, None, &hold, "READY", "HOLD"),
+            "Nuke\nHOLD 0:03"
+        );
+        let ready = SupportView {
+            key: "ParaDrop".into(),
+            kind: "paradrop",
+            icon: "paraicon".into(),
+            remaining: 0,
+            total: 150,
+            ready: true,
+            paused: false,
+        };
+        assert_eq!(
+            support_cameo_title(None, None, &ready, "READY", "HOLD"),
+            "ParaDrop\nREADY"
+        );
+        assert!(!show_cameo_quantity(1, true));
+        assert!(show_cameo_quantity(2, true));
+    }
+
+    #[test]
     fn clock_frame_and_support_hover_titles() {
         assert_eq!(cameo_clock_frame(10, 10, 8), 1);
         assert_eq!(cameo_clock_frame(5, 10, 8), 4);
@@ -883,7 +1085,10 @@ mod tests {
             ready: true,
             paused: false,
         };
-        assert_eq!(support_cameo_title(None, None, &ready), "ParaDrop\nREADY");
+        assert_eq!(
+            support_cameo_title(None, None, &ready, "就绪", "暂停"),
+            "ParaDrop\n就绪"
+        );
 
         let hold = SupportView {
             key: "Nuke".into(),
@@ -894,7 +1099,10 @@ mod tests {
             ready: false,
             paused: true,
         };
-        assert_eq!(support_cameo_title(None, None, &hold), "Nuke\nHOLD 0:03");
+        assert_eq!(
+            support_cameo_title(None, None, &hold, "就绪", "暂停"),
+            "Nuke\n暂停 0:03"
+        );
 
         let charge = SupportView {
             key: "IronCurtain".into(),
@@ -905,15 +1113,21 @@ mod tests {
             ready: false,
             paused: false,
         };
-        assert_eq!(support_cameo_title(None, None, &charge), "IronCurtain\n0:02");
+        assert_eq!(
+            support_cameo_title(None, None, &charge, "READY", "HOLD"),
+            "IronCurtain\n0:02"
+        );
+        assert_eq!(cameo_status_word(None, "TXT_READY", "READY"), "READY");
+        let mut csf = HashMap::new();
+        csf.insert("txt_ready".into(), "就绪".into());
+        csf.insert("txt_hold".into(), String::new());
+        assert_eq!(cameo_status_word(Some(&csf), "TXT_READY", "READY"), "就绪");
+        assert_eq!(cameo_status_word(Some(&csf), "TXT_HOLD", "HOLD"), "HOLD");
     }
 
     #[test]
     fn cameo_name_prefers_art_cameo_field() {
-        let art = Ini::parse(
-            b"[GAPOWR]\nCameo=gapowricon\n[GAAIRC]\nCameo=gaaircicon\n",
-        )
-        .unwrap();
+        let art = Ini::parse(b"[GAPOWR]\nCameo=gapowricon\n[GAAIRC]\nCameo=gaaircicon\n").unwrap();
         let rules = Ini::parse(b"[GARADR]\nImage=GAAIRC\n").unwrap();
         assert_eq!(
             resolve_cameo_shp_name(&art, &rules, "GAPOWR").as_deref(),
@@ -934,17 +1148,10 @@ mod tests {
         let catalog = vec![cheap.clone(), pricey.clone()];
         let mut strips = CameoStripOrder::default();
         let mut key_calls = 0u32;
-        let first = reconcile_catalog_items(
-            &mut strips,
-            &catalog,
-            TAB_VEHICLE,
-            &[],
-            None,
-            |c| {
-                key_calls += 1;
-                fallback_sort_key(c)
-            },
-        );
+        let first = reconcile_catalog_items(&mut strips, &catalog, TAB_VEHICLE, &[], None, |c| {
+            key_calls += 1;
+            fallback_sort_key(c)
+        });
         assert_eq!(
             first.iter().map(|c| c.type_id.as_str()).collect::<Vec<_>>(),
             ["MTNK", "HTNK"]
@@ -957,17 +1164,11 @@ mod tests {
         inverted[0].cost = 2000;
         inverted[1].cost = 100;
         key_calls = 0;
-        let stable = reconcile_catalog_items(
-            &mut strips_cost,
-            &inverted,
-            TAB_VEHICLE,
-            &[],
-            None,
-            |c| {
+        let stable =
+            reconcile_catalog_items(&mut strips_cost, &inverted, TAB_VEHICLE, &[], None, |c| {
                 key_calls += 1;
                 fallback_sort_key(c)
-            },
-        );
+            });
         assert_eq!(
             stable
                 .iter()
@@ -985,14 +1186,8 @@ mod tests {
             registry_index: grown.iter().position(|r| r.type_id == c.type_id).unwrap(),
             ..fallback_sort_key(c)
         };
-        let after = reconcile_catalog_items(
-            &mut strips,
-            &grown,
-            TAB_VEHICLE,
-            &[],
-            None,
-            with_registry,
-        );
+        let after =
+            reconcile_catalog_items(&mut strips, &grown, TAB_VEHICLE, &[], None, with_registry);
         assert_eq!(
             after.iter().map(|c| c.type_id.as_str()).collect::<Vec<_>>(),
             ["APOC", "MTNK", "HTNK"]
