@@ -449,6 +449,7 @@ impl Grid {
     ///
     /// `crush_walls`: Track / explicit crush treats Wall land as Clear.
     /// `on_bridge`: consult bridge land; missing bridge land → blocked.
+    #[inline]
     pub fn passable_speed(
         &self,
         x: i32,
@@ -499,6 +500,7 @@ impl Grid {
     /// callers must re-query with `from_bridge`/`to_bridge` cleared rather than
     /// treating a bridge request as an implicit ground fallback (otherwise
     /// unequal decks look open and units take the ordinary ground shortcut).
+    #[inline]
     pub fn edge_ok(
         &self,
         from: (i32, i32),

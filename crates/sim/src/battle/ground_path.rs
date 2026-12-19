@@ -685,7 +685,9 @@ impl Battle {
             return true;
         }
 
-        while let Some(cur) = self.bfs_queue.pop_front() {
+        // Only connectivity and component size matter to this probe. Following
+        // the frontier first usually reaches the budget with fewer edge tests.
+        while let Some(cur) = self.bfs_queue.pop_back() {
             let cur_u = cur as usize;
             if cur_u == start_node {
                 return false;
@@ -715,23 +717,17 @@ impl Battle {
                         if from_bridge && !has_bridge {
                             continue;
                         }
-                        if !self.ground_fact_standable(ni, from_bridge, mover) {
-                            continue;
-                        }
-                        let Some(arrive) = self.ground_edge_arrive_deck_mut(
-                            ni,
-                            cur_cell,
-                            from_bridge,
-                            cur_bridge,
-                            mover,
-                        ) else {
-                            continue;
-                        };
-                        if arrive != cur_bridge {
-                            continue;
-                        }
                         let pred = pack_deck(ni, from_bridge);
                         if self.ground_path.seen[pred] == stamp {
+                            continue;
+                        }
+                        // Every queued destination already passed the standability
+                        // test for this mover. Only the incoming edge is new.
+                        let grid = self.ground_path.terrain.as_ref().unwrap();
+                        if !matches!(
+                            grid.edge_ok((nx, ny), from_bridge, (cx, cy), cur_bridge),
+                            EdgeLink::Open { .. }
+                        ) || !self.ground_fact_standable(ni, from_bridge, mover) {
                             continue;
                         }
                         if visited >= SEALED_PROBE_BUDGET {
@@ -742,15 +738,12 @@ impl Battle {
                         visited += 1;
                     }
                 } else {
-                    if !self.ground_fact_standable(ni, false, mover) {
+                    if self.bfs_seen[ni] == stamp || !self.ground_fact_standable(ni, false, mover) {
                         continue;
                     }
-                    let Some(_arrive) =
-                        self.ground_edge_arrive_mut(ni, cur_cell, false, mover)
-                    else {
-                        continue;
-                    };
-                    if self.bfs_seen[ni] == stamp {
+                    if !self.ground_levels.is_empty()
+                        && self.ground_levels[ni].abs_diff(self.ground_levels[cur_cell]) > 1
+                    {
                         continue;
                     }
                     if visited >= SEALED_PROBE_BUDGET {
@@ -904,25 +897,28 @@ impl Battle {
                         if want_bridge && !has_bridge {
                             continue;
                         }
-                        // Every legal edge has positive cost. A cheaper path to this
-                        // exact deck already dominates any arrival through the current node.
                         let node = pack_deck(ni, want_bridge);
-                        if self.ground_path.seen[node] == stamp && self.ground_path.g[node] <= g {
-                            continue;
+                        if self.ground_path.seen[node] == stamp {
+                            // Every reached node except the start has a known
+                            // destination speed. The start always has cost zero.
+                            let old = self.ground_path.g[node];
+                            if old <= g || old <= g.saturating_add(edge_cost_from_speed(
+                                base, self.ground_path.fact_speed[node],
+                            )) {
+                                continue;
+                            }
                         }
-                        let Some(arrive) = self.ground_edge_arrive_deck_mut(
-                            cur_cell,
-                            ni,
-                            cur_bridge,
-                            want_bridge,
-                            mover,
-                        ) else {
+                        let grid = self.ground_path.terrain.as_ref().unwrap();
+                        let EdgeLink::Open { to_bridge: arrive, .. } =
+                            grid.edge_ok((cx, cy), cur_bridge, (nx, ny), want_bridge)
+                        else {
                             continue;
                         };
-                        if arrive != want_bridge {
+                        let (standable, speed) = self.ground_fact_get(ni, arrive, mover);
+                        if !standable {
                             continue;
                         }
-                        let step = self.ground_fact_edge_cost(ni, arrive, base, mover);
+                        let step = edge_cost_from_speed(base, speed);
                         self.ground_astar_relax(
                             cur,
                             ni,
@@ -1240,6 +1236,7 @@ impl Battle {
         self.ground_fact_get(cell, on_bridge, mover).0
     }
 
+    #[inline]
     fn ground_fact_get(
         &mut self,
         cell: usize,
@@ -1270,6 +1267,7 @@ impl Battle {
     }
 
     /// Standability + destination land speed (once per probe; facts cache the pair).
+    #[inline]
     fn ground_cell_probe(
         &self,
         cell: usize,
@@ -1486,6 +1484,9 @@ fn parent_travel(parent: i32, cx: i32, cy: i32, width: i32) -> Option<(i32, i32)
 /// Destination land-speed scales an octile base (`ceil(base·1000 / speed)`).
 #[inline]
 fn edge_cost_from_speed(base: u32, speed: u16) -> u32 {
+    if speed == 1000 {
+        return base;
+    }
     if speed == 0 {
         return 0;
     }

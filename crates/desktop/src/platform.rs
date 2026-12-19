@@ -57,6 +57,9 @@ pub fn run(cfg: Config) -> Result<(), String> {
         frame_ms,
         sim_ms: Vec::new(),
         draw_ms: Vec::new(),
+        present_ms: Vec::new(),
+        event_gap_ms: Vec::new(),
+        work_ended: None,
         move_submit_ms: Vec::new(),
         last_frame: Instant::now(),
         started: Instant::now(),
@@ -99,6 +102,9 @@ struct App {
     frame_ms: Vec<f64>,
     sim_ms: Vec<f64>,
     draw_ms: Vec<f64>,
+    present_ms: Vec<f64>,
+    event_gap_ms: Vec<f64>,
+    work_ended: Option<Instant>,
     move_submit_ms: Vec<f64>,
     last_frame: Instant,
     started: Instant,
@@ -165,6 +171,12 @@ impl App {
             );
         }
         let tail = self.frame_ms.len() * 3 / 4;
+        println!(
+            "pacing p95_present_ms={:.3} p95_event_gap_ms={:.3} tail_p95_present_ms={:.3} tail_p95_event_gap_ms={:.3}",
+            percentile_ms(&self.present_ms, 0.95), percentile_ms(&self.event_gap_ms, 0.95),
+            percentile_ms(&self.present_ms[tail..], 0.95),
+            percentile_ms(&self.event_gap_ms[tail..], 0.95),
+        );
         println!(
             "profile p95_sim_ms={:.3} p95_draw_ms={:.3} tail_p95_ms={:.3} tail_p95_sim_ms={:.3} tail_p95_draw_ms={:.3} p99_ms={:.3} over50={}",
             percentile_ms(&self.sim_ms, 0.95), percentile_ms(&self.draw_ms, 0.95),
@@ -365,13 +377,15 @@ impl App {
                     self.game.timing_ms.0, self.game.timing_ms.1, ms(end.duration_since(submit))
                 );
             }
-        }
-
-        // Bound samples to `--frames` only; normal play never accumulates.
-        if self.measuring() {
+            // Measure only scripted runs. The gap includes event dispatch and
+            // waiting for another redraw, excluding the previous frame's work.
+            let gap = self.work_ended.map_or(0.0, |t| ms(now.duration_since(t)));
+            self.present_ms.push(ms(end.duration_since(submit)));
+            self.event_gap_ms.push(gap);
             self.frame_ms.push(wall_ms);
             self.sim_ms.push(self.game.timing_ms.0);
             self.draw_ms.push(self.game.timing_ms.1);
+            self.work_ended = Some(Instant::now());
         }
         self.presented = self.presented.saturating_add(1);
 
