@@ -257,6 +257,73 @@ impl Battle {
         true
     }
 
+    /// Warm occupancy then report whether `(x,y)` is terrain-passable and layer-free for `mode`.
+    /// Shared by FreeUnit ring probes; does not spiral or mutate units.
+    pub fn spawn_cell_open(&mut self, x: i32, y: i32, mode: u8) -> bool {
+        if mode > super::MOBILITY_AMPHIBIOUS {
+            return false;
+        }
+        self.ensure_occupancy();
+        self.spawn_cell_open_ready(x, y, mode)
+    }
+
+    /// Same legality as [`Battle::spawn_cell_open`] after occupancy is already warm.
+    pub fn spawn_cell_open_ready(&self, x: i32, y: i32, mode: u8) -> bool {
+        if mode > super::MOBILITY_AMPHIBIOUS {
+            return false;
+        }
+        if !self.terrain_passable(x, y, mode) {
+            return false;
+        }
+        match self.cell_index(x, y) {
+            Some(i) => self.layer_mark(i, mode) == 0,
+            None => false,
+        }
+    }
+
+    /// Place `unit` exactly at its `(x,y)` when open for `mode`. No spiral search.
+    /// Same id / cap / bounds gates as [`Battle::reinforce_as`]; leaves reinforce defaults alone.
+    pub fn reinforce_exact(&mut self, unit: Unit, mode: u8) -> bool {
+        if mode > super::MOBILITY_AMPHIBIOUS {
+            return false;
+        }
+        if unit.hp <= 0 {
+            return false;
+        }
+        if self.units.len() + self.carried_count() >= UNIT_CAP {
+            return false;
+        }
+        if self.index_of(unit.id).is_some() || self.is_carried(unit.id) {
+            return false;
+        }
+        let max_id = self
+            .units
+            .iter()
+            .map(|u| u.id)
+            .chain(self.passengers().map(|(_, u)| u.id))
+            .max()
+            .unwrap_or(0);
+        if unit.id <= max_id {
+            return false;
+        }
+        if unit.x == i32::MIN || unit.y == i32::MIN || unit.x == i32::MAX || unit.y == i32::MAX {
+            return false;
+        }
+        self.ensure_occupancy();
+        if !self.spawn_cell_open_ready(unit.x, unit.y, mode) {
+            return false;
+        }
+        let id = unit.id;
+        let x = unit.x;
+        let y = unit.y;
+        let pos = self.units.partition_point(|u| u.id < id);
+        self.units.insert(pos, unit);
+        self.agents.insert(pos, agent_with_mobility(mode));
+        self.note_spawned_id(id);
+        self.occ_note_insert(pos, x, y);
+        true
+    }
+
     pub fn credits(&self) -> u32 {
         let Some(p) = self.production.as_ref() else {
             return 0;
@@ -925,6 +992,29 @@ mod tests {
         assert_eq!(b.cancel(), Err("disabled"));
         assert_eq!(b.repair(1), Err("disabled"));
         b.production_tick(); // no-op
+    }
+
+    #[test]
+    fn spawn_cell_open_and_reinforce_exact_keep_spiral_defaults() {
+        let mut b = duel_bases();
+        let land = super::super::MOBILITY_LAND;
+        // Bases occupy (1,1) and (6,6); open cell stays exact.
+        assert!(b.spawn_cell_open(3, 3, land));
+        assert!(!b.spawn_cell_open(1, 1, land), "base cell closed");
+        let exact = u(3, SIDE_PLAYER, KIND_INFANTRY, 3, 3);
+        assert!(b.reinforce_exact(exact, land));
+        let placed = b.units().iter().find(|u| u.id == 3).unwrap();
+        assert_eq!((placed.x, placed.y), (3, 3));
+        // Occupied request: exact fails; reinforce_as still spirals (default unchanged).
+        let blocked = u(4, SIDE_PLAYER, KIND_INFANTRY, 3, 3);
+        assert!(!b.reinforce_exact(blocked, land));
+        assert!(b.reinforce_as(u(4, SIDE_PLAYER, KIND_INFANTRY, 3, 3), land));
+        let shifted = b.units().iter().find(|u| u.id == 4).unwrap();
+        assert_ne!(
+            (shifted.x, shifted.y),
+            (3, 3),
+            "spiral path still relocates"
+        );
     }
 
     #[test]

@@ -92,6 +92,15 @@ pub struct Rules {
     harvester_units: Vec<String>,
     /// AI.BuildRefinery ordered names (plannable ore pad candidates).
     build_refinery: Vec<String>,
+    /// Miner `Dock=` allow-lists keyed by miner `Techno.index`.
+    /// Absent = unrestricted. Present (even empty) = restricted to listed building indices.
+    dock_allows: BTreeMap<u16, Vec<u16>>,
+    /// Building `Techno.index` → FreeUnit target `Techno.index` (Vehicle, else Infantry).
+    free_units: BTreeMap<u16, u16>,
+    /// `Techno.index` → Soylent credits (0 / absent → use Cost as purchase value).
+    soylents: BTreeMap<u16, u32>,
+    /// AircraftTypes entries — excluded from FreeUnit Vehicle resolution.
+    aircraft_ids: BTreeSet<u16>,
 }
 
 impl Default for Rules {
@@ -115,6 +124,10 @@ impl Default for Rules {
             resource_flags: BTreeMap::new(),
             harvester_units: Vec::new(),
             build_refinery: Vec::new(),
+            dock_allows: BTreeMap::new(),
+            free_units: BTreeMap::new(),
+            soylents: BTreeMap::new(),
+            aircraft_ids: BTreeSet::new(),
         }
     }
 }
@@ -145,6 +158,9 @@ impl Rules {
         }
         let factory_tables = factory_lane::build_tables(&lookup, &by_id);
         let resource_tables = resource_economy::build_tables(&lookup, &by_id);
+        let dock_allows = parse_dock_allows(&lookup, &by_id);
+        let aircraft_ids = collect_aircraft_ids(&lookup, &by_id);
+        let (free_units, soylents) = parse_free_units_and_soylents(&lookup, &by_id, &aircraft_ids);
         Self {
             by_id,
             overload: parse_overload(&lookup),
@@ -176,6 +192,10 @@ impl Rules {
             resource_flags: resource_tables.flags,
             harvester_units: resource_tables.harvester_units,
             build_refinery: resource_tables.build_refinery,
+            dock_allows,
+            free_units,
+            soylents,
+            aircraft_ids,
         }
     }
 
@@ -229,6 +249,35 @@ impl Rules {
     /// First AI.BuildRefinery building owned by `faction`, if any.
     pub(crate) fn buildable_refinery_for(&self, faction: u8) -> Option<&Techno> {
         resource_economy::buildable_refinery_for(&self.by_id, &self.build_refinery, faction)
+    }
+
+    /// Miner `Dock=` allow-list as building [`Techno::index`] values.
+    ///
+    /// `None` = unrestricted (missing or empty Dock). `Some` = restricted to those
+    /// indices; an empty slice means a non-empty Dock whose names were all unknown.
+    pub fn dock_allow_list(&self, miner_type_id: &str) -> Option<&[u16]> {
+        let techno = self.get(miner_type_id)?;
+        self.dock_allows.get(&techno.index).map(Vec::as_slice)
+    }
+
+    /// FreeUnit target for a building type: Vehicle first, else Infantry.
+    /// Missing / empty / aircraft / building / unknown → `None` (no grant, no refund).
+    pub fn free_unit_of(&self, building_type_id: &str) -> Option<&Techno> {
+        let building = self.get(building_type_id)?;
+        let &target = self.free_units.get(&building.index)?;
+        let techno = self.get_by_index(target)?;
+        if self.aircraft_ids.contains(&techno.index) {
+            return None;
+        }
+        Some(techno)
+    }
+
+    /// Soylent when set and non-zero; otherwise the techno Cost (purchase value).
+    pub fn soylent_or_cost(&self, techno: &Techno) -> u32 {
+        match self.soylents.get(&techno.index).copied() {
+            Some(v) if v > 0 => v,
+            _ => techno.cost,
+        }
     }
 }
 
@@ -966,6 +1015,67 @@ fn parse_buildup_ticks(lookup: &SectionIndex<'_>) -> u32 {
         .unwrap_or(0)
 }
 
+/// AircraftTypes ids present in `by_id` after ingest (FreeUnit must not treat these as Vehicle).
+fn collect_aircraft_ids(
+    lookup: &SectionIndex<'_>,
+    by_id: &BTreeMap<String, Techno>,
+) -> BTreeSet<u16> {
+    let mut out = BTreeSet::new();
+    let Some(list) = lookup.get("AircraftTypes") else {
+        return out;
+    };
+    for (_idx, type_name) in list {
+        let id = clamp_name(type_name.trim());
+        if id.is_empty() {
+            continue;
+        }
+        if let Some(techno) = map_get_normalized(by_id, &id) {
+            out.insert(techno.index);
+        }
+    }
+    out
+}
+
+/// Resolve building FreeUnit targets and per-techno Soylent once at rules load.
+///
+/// FreeUnit: prefer Vehicle (non-aircraft kind 1), else Infantry (kind 0). Missing /
+/// empty / building / aircraft / unknown → omitted (no grant path).
+fn parse_free_units_and_soylents(
+    lookup: &SectionIndex<'_>,
+    by_id: &BTreeMap<String, Techno>,
+    aircraft_ids: &BTreeSet<u16>,
+) -> (BTreeMap<u16, u16>, BTreeMap<u16, u32>) {
+    let mut free_units = BTreeMap::new();
+    let mut soylents = BTreeMap::new();
+    for techno in by_id.values() {
+        let section = techno.id.as_str();
+        if let Some(v) = parse_u32_clamped(lookup.value(section, "Soylent").unwrap_or("")) {
+            if v > 0 {
+                soylents.insert(techno.index, v);
+            }
+        }
+        if techno.kind != 2 {
+            continue;
+        }
+        let raw = clamp_name(lookup.value(section, "FreeUnit").unwrap_or("").trim());
+        if raw.is_empty() {
+            continue;
+        }
+        let Some(target) = map_get_normalized(by_id, &raw) else {
+            continue;
+        };
+        let ok = match target.kind {
+            0 => true,
+            1 => !aircraft_ids.contains(&target.index),
+            _ => false,
+        };
+        if ok {
+            free_units.insert(techno.index, target.index);
+        }
+    }
+    (free_units, soylents)
+}
+
 /// General.ChronoHarvTooFarDistance → max chrono recall cells; missing/illegal → 50.
 /// 0 disables; values above 2048 clamp to 2048.
 fn parse_chrono_harv_too_far(lookup: &SectionIndex<'_>) -> u32 {
@@ -1358,6 +1468,35 @@ pub(super) fn parse_list(raw: &str) -> Vec<String> {
         if !item.is_empty() {
             out.push(item);
         }
+    }
+    out
+}
+
+/// Resolve each techno's `Dock=` into an ordered compact building-index list.
+/// Missing/empty Dock → omit (unrestricted). Non-empty with all unknown names → empty Vec (still restricted).
+fn parse_dock_allows(
+    lookup: &SectionIndex<'_>,
+    by_id: &BTreeMap<String, Techno>,
+) -> BTreeMap<u16, Vec<u16>> {
+    let mut out = BTreeMap::new();
+    for techno in by_id.values() {
+        let Some(raw) = lookup.value(techno.id.as_str(), "Dock") else {
+            continue;
+        };
+        let names = parse_list(raw);
+        if names.is_empty() {
+            continue;
+        }
+        let mut indices = Vec::with_capacity(names.len().min(MAX_LIST));
+        for name in names {
+            let Some(target) = map_get_normalized(by_id, &name) else {
+                continue;
+            };
+            if !indices.contains(&target.index) {
+                indices.push(target.index);
+            }
+        }
+        out.insert(techno.index, indices);
     }
     out
 }
@@ -4753,6 +4892,7 @@ mod tests {
     #[test]
     fn general_buildup_time_ticks() {
         assert_eq!(Rules::default().buildup_ticks, 0);
+        assert!(Rules::default().free_unit_of("GAREFN").is_none());
         assert_eq!(Rules::new(&Sections::new()).buildup_ticks, 0);
 
         // Actual General.BuildupTime=.06 → floor(0.06 × 900) = 54.
@@ -4775,6 +4915,55 @@ mod tests {
             Rules::new(&sections(&[("General", &[("BuildupTime", "abc")])])).buildup_ticks,
             0
         );
+    }
+
+    #[test]
+    fn free_unit_resolves_vehicle_then_infantry_rejects_invalid() {
+        let rules = Rules::new(&sections(&[
+            (
+                "BuildingTypes",
+                &[("0", "GAREFN"), ("1", "GAPILL"), ("2", "BADPAD")],
+            ),
+            ("InfantryTypes", &[("0", "E1"), ("1", "ENGINEER")]),
+            ("VehicleTypes", &[("0", "CMIN")]),
+            ("AircraftTypes", &[("0", "ORCA")]),
+            (
+                "GAREFN",
+                &[("Strength", "800"), ("FreeUnit", "CMIN"), ("Cost", "2000")],
+            ),
+            (
+                "GAPILL",
+                &[("Strength", "400"), ("FreeUnit", "E1"), ("Cost", "400")],
+            ),
+            (
+                "BADPAD",
+                &[("Strength", "800"), ("FreeUnit", "ORCA"), ("Cost", "1000")],
+            ),
+            (
+                "CMIN",
+                &[("Strength", "240"), ("Cost", "1400"), ("Soylent", "700")],
+            ),
+            ("E1", &[("Strength", "100"), ("Cost", "200")]),
+            ("ENGINEER", &[("Strength", "100"), ("Cost", "500")]),
+            ("ORCA", &[("Strength", "200"), ("Cost", "1000")]),
+        ]));
+        assert_eq!(
+            rules.free_unit_of("GAREFN").map(|t| t.id.as_str()),
+            Some("CMIN")
+        );
+        assert_eq!(
+            rules.free_unit_of("GAPILL").map(|t| t.id.as_str()),
+            Some("E1")
+        );
+        assert!(
+            rules.free_unit_of("BADPAD").is_none(),
+            "aircraft FreeUnit ignored"
+        );
+        assert!(rules.free_unit_of("MISSING").is_none());
+        let cmin = rules.get("CMIN").unwrap();
+        assert_eq!(rules.soylent_or_cost(cmin), 700);
+        let e1 = rules.get("E1").unwrap();
+        assert_eq!(rules.soylent_or_cost(e1), 200, "missing Soylent → Cost");
     }
 
     #[test]
@@ -5122,5 +5311,85 @@ mod tests {
         assert_eq!(rot_to_step32(1.5), 68);
         assert_eq!(rot_to_step32(-2.0), 0);
         assert_eq!(rot_to_step32(f64::NAN), 0);
+    }
+
+    #[test]
+    fn dock_allow_list_empty_default_unrestricted_unknown_not_empty() {
+        assert!(Rules::default().dock_allow_list("HARV").is_none());
+
+        let missing = Rules::new(&sections(&[
+            ("VehicleTypes", &[("0", "HARV")]),
+            ("BuildingTypes", &[("0", "GAREFN")]),
+            ("HARV", &[("Harvester", "yes"), ("Storage", "20")]),
+            ("GAREFN", &[("Refinery", "yes")]),
+        ]));
+        assert!(missing.dock_allow_list("HARV").is_none());
+        assert!(missing.dock_allow_list("harv").is_none());
+
+        let blank = Rules::new(&sections(&[
+            ("VehicleTypes", &[("0", "HARV")]),
+            ("BuildingTypes", &[("0", "GAREFN")]),
+            (
+                "HARV",
+                &[("Harvester", "yes"), ("Storage", "20"), ("Dock", "")],
+            ),
+            ("GAREFN", &[("Refinery", "yes")]),
+        ]));
+        assert!(blank.dock_allow_list("HARV").is_none());
+
+        let unknown = Rules::new(&sections(&[
+            ("VehicleTypes", &[("0", "HARV")]),
+            ("BuildingTypes", &[("0", "GAREFN")]),
+            (
+                "HARV",
+                &[
+                    ("Harvester", "yes"),
+                    ("Storage", "20"),
+                    ("Dock", "NOPE,ALSOMISSING"),
+                ],
+            ),
+            ("GAREFN", &[("Refinery", "yes")]),
+        ]));
+        let allow = unknown
+            .dock_allow_list("HARV")
+            .expect("non-empty Dock stays restricted");
+        assert!(
+            allow.is_empty(),
+            "all-unknown Dock must not become unrestricted"
+        );
+    }
+
+    #[test]
+    fn dock_allow_list_custom_mixed_case_ordered_compact() {
+        let rules = Rules::new(&sections(&[
+            ("VehicleTypes", &[("0", "CUSTMIN"), ("1", "HARV")]),
+            (
+                "BuildingTypes",
+                &[("0", "CUSTREF"), ("1", "GAREFN"), ("2", "NAREFN")],
+            ),
+            (
+                "CUSTMIN",
+                &[
+                    ("Harvester", "yes"),
+                    ("Storage", "10"),
+                    ("Dock", "narefn,CUSTREF,NoPe,garefn,CUSTREF"),
+                ],
+            ),
+            ("HARV", &[("Harvester", "yes"), ("Storage", "20")]),
+            ("CUSTREF", &[("Refinery", "yes")]),
+            ("GAREFN", &[("Refinery", "yes")]),
+            ("NAREFN", &[("Refinery", "yes")]),
+        ]));
+
+        let allow = rules.dock_allow_list("custmin").expect("Dock present");
+        let narefn = rules.get("NAREFN").unwrap().index;
+        let custref = rules.get("CUSTREF").unwrap().index;
+        let garefn = rules.get("GAREFN").unwrap().index;
+        assert_eq!(
+            allow,
+            &[narefn, custref, garefn],
+            "INI order, skip unknown, dedupe"
+        );
+        assert!(rules.dock_allow_list("HARV").is_none());
     }
 }

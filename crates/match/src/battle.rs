@@ -1843,11 +1843,28 @@ impl BattleSession {
         let mut income = [0u32; 256];
         self.facilities
             .tick_by_side(battle, &self.unit_meta, &mut income);
-        self.factory
-            .tick(battle, rules, &mut self.unit_meta, &mut self.next_id);
+        self.factory.tick_with_side_income(
+            battle,
+            rules,
+            &mut self.unit_meta,
+            &mut self.next_id,
+            Some(&mut income),
+        );
         // Computer harvest once when any AI seat is live; then feed each Opponent.
         // Defeated seats stay skipped for the rest of the match.
         if !self.opponents.is_empty() {
+            // Before per-AI income/tick: sweep every AI FreeUnit queue (including
+            // defeated seats) via side income so A→B ownership refunds land on the
+            // completion-time owner. Per-AI tick then sees an empty Ready set.
+            for i in 0..self.opponents.len() {
+                self.opponents[i].sweep_pending_into(
+                    battle,
+                    rules,
+                    &mut self.unit_meta,
+                    &mut self.next_id,
+                    &mut income,
+                );
+            }
             self.harvest
                 .tick_opponents(battle, rules, &self.unit_meta, &mut income);
             for i in 0..self.opponents.len() {

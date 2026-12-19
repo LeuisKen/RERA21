@@ -43,7 +43,7 @@ const SIDE_NEUTRAL: u8 = 3;
 /// Desktop skirmish seats map to sides 0, 1, 4..=9.
 const SKIRMISH_SIDE_SLOTS: usize = 10;
 
-/// Interaction mode for place / repair / sell / attack-move targeting.
+/// Interaction mode for place / repair / sell / attack-move / support targeting.
 #[derive(Default, Clone, Debug, PartialEq, Eq)]
 pub enum Mode {
     #[default]
@@ -51,6 +51,8 @@ pub enum Mode {
     Repair,
     Sell,
     Place(String),
+    /// Independent support targeting; holds `SupportView.key` as-is (set once on arm).
+    Support(String),
     AttackMove,
 }
 
@@ -139,7 +141,7 @@ impl Input {
         }
     }
 
-    /// Right-button: exit place/repair/sell/attack-move, else clear selection.
+    /// Right-button: exit place/repair/sell/support/attack-move, else clear selection.
     /// Never issues a ground move.
     pub fn cancel(&mut self) {
         self.press = None;
@@ -284,6 +286,14 @@ impl Input {
                         y: cy,
                         type_id: Some(tid),
                     });
+                }
+                return None;
+            }
+            Mode::Support(key) => {
+                // One Support request per confirming playable-cell click; key is the armed value.
+                let key = key.clone();
+                if let Some((cx, cy)) = cell {
+                    return Some(Request::Support { key, x: cx, y: cy });
                 }
                 return None;
             }
@@ -1375,6 +1385,7 @@ mod tests {
             y,
             facing: 0,
             frame: 0,
+            flash_q8: 0,
         }
     }
 
@@ -1641,6 +1652,48 @@ mod tests {
         ));
         input.cancel();
         assert_eq!(input.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn support_mode_map_click_emits_once_cancel_clears_without_move() {
+        let mut input = Input {
+            selected: vec![1],
+            mode: Mode::Support("ParaDrop".into()),
+            ..Default::default()
+        };
+        let st = state(vec![unit(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0)]);
+        let poses: Vec<Pose> = Vec::new();
+
+        // Off-map / non-playable cell: no request, mode stays armed.
+        input.down(10, 10);
+        assert!(input.up(10, 10, false, false, &st, &poses, None).is_none());
+        assert_eq!(input.mode, Mode::Support("ParaDrop".into()));
+
+        // Playable cell: exactly one Support request with the armed key.
+        input.down(20, 20);
+        let r = input.up(20, 20, false, false, &st, &poses, Some((7, 8)));
+        assert!(matches!(
+            r,
+            Some(Request::Support {
+                ref key,
+                x: 7,
+                y: 8
+            }) if key == "ParaDrop"
+        ));
+        // Mode exit is the caller's receipt handler; release itself does not clear.
+        assert_eq!(input.mode, Mode::Support("ParaDrop".into()));
+        assert_eq!(input.selected, vec![1], "support click must not reselect");
+
+        // Right-click cancel: no move request, selection kept, mode cleared.
+        input.cancel();
+        assert_eq!(input.mode, Mode::Normal);
+        assert_eq!(input.selected, vec![1]);
+
+        // Esc clears support targeting the same way.
+        input.mode = Mode::Support("AmerParaDrop".into());
+        assert!(input.key("Escape", &st).is_none());
+        assert_eq!(input.mode, Mode::Normal);
+        assert_eq!(input.selected, vec![1]);
     }
 
     #[test]

@@ -15,6 +15,12 @@ const FACINGS: u8 = 8;
 // this clock (art also clamps frame≤6). Static idle-turn is not driven — facing only
 // updates on cell travel. Replace when authored walk length / turn sequences are wired.
 const WALK_FRAMES: u32 = 6;
+/// Target-click flash (HighlightAnimRunner): rate=5fps, loop frames 0..=1, loopCount=2.
+/// At 15 sim ticks/s → 3 ticks per anim frame; map `flash_until` only arms the pulse.
+const FLASH_TICKS_PER_FRAME: u32 = 3;
+const FLASH_FRAME_SLOTS: u32 = 4;
+/// Q8 of maxAmount 0.5 — `rgb' = rgb + rgb*q8/256` (palette extraLight).
+const FLASH_Q8_ON: u8 = 128;
 
 /// Screen footpoint pose for one living unit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,6 +30,8 @@ pub struct Pose {
     pub y: i32,
     pub facing: u8,
     pub frame: u32,
+    /// Target-click body highlight in Q8 (`0` off, `128` = 0.5); never map-duration glow.
+    pub flash_q8: u8,
 }
 
 #[derive(Clone, Debug)]
@@ -38,6 +46,13 @@ struct Track {
     moving: bool,
     kind: u8,
     type_id: String,
+    /// Last `flash_until` that armed a click play (`0` = never).
+    flash_armed: u32,
+    /// Sim tick when the current click flash started; `None` when idle.
+    flash_start: Option<u32>,
+    /// Generation stamped by the latest [`Motion::update`] that listed this id.
+    /// Not sim tick: same tick may sync more than once as fog lists change.
+    seen_gen: u32,
 }
 
 /// Motion tracker: call [`Motion::update`] on each battle snapshot, then
@@ -47,6 +62,8 @@ pub struct Motion {
     tracks: HashMap<u32, Track>,
     /// Raw map facings `0..255` for scenario units; removed on first Track create.
     initial_facings: HashMap<u32, u8>,
+    /// Monotonic visit stamp for retain (independent of sim tick).
+    visit_gen: u32,
 }
 
 impl Motion {
@@ -55,6 +72,7 @@ impl Motion {
         Self {
             tracks: HashMap::new(),
             initial_facings,
+            visit_gen: 0,
         }
     }
 
@@ -64,12 +82,13 @@ impl Motion {
             return;
         };
         let tick = *tick;
-        let mut live = HashMap::with_capacity(units.len());
+        // Fresh visit stamp per sync so same-tick fog list changes still prune correctly.
+        self.visit_gen = self.visit_gen.wrapping_add(1);
+        let visit_id = self.visit_gen;
         for unit in units.iter() {
-            live.insert(unit.id, ());
-            self.sync_unit(tick, unit);
+            self.sync_unit(tick, visit_id, unit);
         }
-        self.tracks.retain(|id, _| live.contains_key(id));
+        self.tracks.retain(|_, track| track.seen_gen == visit_id);
     }
 
     /// Interpolated screen footpoints using master-clock `alpha` in `0..1`.
@@ -90,9 +109,16 @@ impl Motion {
             if unit.hp <= 0 {
                 continue;
             }
-            let (mx, my, facing, frame) = match self.tracks.get(&unit.id) {
-                Some(track) => sample_track(track, tick, frac, unit),
-                None => (f64::from(unit.x), f64::from(unit.y), 0u8, 0u32),
+            let (mx, my, facing, frame, flash_q8) = match self.tracks.get(&unit.id) {
+                Some(track) => {
+                    let (mx, my, facing, frame) = sample_track(track, tick, frac, unit);
+                    let flash_q8 = track
+                        .flash_start
+                        .map(|start| flash_q8_at(start, tick))
+                        .unwrap_or(0);
+                    (mx, my, facing, frame, flash_q8)
+                }
+                None => (f64::from(unit.x), f64::from(unit.y), 0u8, 0u32, 0u8),
             };
             let (sx, sy) = map_to_screen(land, mx, my, cam);
             out.push(Pose {
@@ -101,18 +127,51 @@ impl Motion {
                 y: sy,
                 facing,
                 frame,
+                flash_q8,
             });
         }
         out
     }
 
-    fn sync_unit(&mut self, tick: u32, unit: &UnitDto) {
-        let type_id = unit_type_id(unit);
+    /// Arm a short target-click flash from a new valid `flash_until` pulse.
+    ///
+    /// Map duration is only the exclusive-end trigger; it never drives a sustained
+    /// veteran/elite glow. Identical `flash_until` does not replay; in-flight pulses
+    /// of the same kind do not reset. Skip-frame safe via absolute start tick.
+    fn sync_flash(track: &mut Track, tick: u32, unit: &UnitDto) {
+        if let Some(start) = track.flash_start {
+            if flash_finished(start, tick) {
+                track.flash_start = None;
+            }
+        }
+        if track.flash_start.is_some() {
+            // Running: remember a later exclusive end without restarting the play.
+            if unit.flash_until > track.flash_armed {
+                track.flash_armed = unit.flash_until;
+            }
+            return;
+        }
+        if unit.hp <= 0 {
+            return;
+        }
+        // Exclusive end: `flash_until > tick` is live; same armed value never replays.
+        if unit.flash_until > tick && unit.flash_until != track.flash_armed {
+            track.flash_start = Some(tick);
+            track.flash_armed = unit.flash_until;
+        }
+    }
+
+    fn sync_unit(&mut self, tick: u32, visit_id: u32, unit: &UnitDto) {
+        let incoming = unit_type_key(unit);
         let kind = unit.kind;
         if let Some(track) = self.tracks.get_mut(&unit.id) {
-            if track.type_id != type_id || track.kind != kind {
+            track.seen_gen = visit_id;
+            if !track.type_id.eq_ignore_ascii_case(incoming) || track.kind != kind {
                 // Morph / recycle: snap pose; do not re-apply consumed scene facing.
-                *track = Track::snap(unit, type_id, 0);
+                // Fresh Track clears flash so recycled ids never inherit the prior play.
+                *track = Track::snap(unit, normalize_type_id(incoming), 0);
+                track.seen_gen = visit_id;
+                Self::sync_flash(track, tick, unit);
                 return;
             }
             if track.cell_x == unit.x && track.cell_y == unit.y {
@@ -121,6 +180,7 @@ impl Motion {
                     track.moving = false;
                     track.stride_dur = 0;
                 }
+                Self::sync_flash(track, tick, unit);
                 return;
             }
             let dx = unit.x - track.cell_x;
@@ -141,7 +201,8 @@ impl Motion {
                 track.stride_dur = 0;
                 track.moving = false;
                 track.kind = kind;
-                track.type_id = type_id;
+                // Same type (case-insensitive): keep stored uppercase String.
+                Self::sync_flash(track, tick, unit);
                 return;
             }
             let old_x = track.cell_x;
@@ -186,7 +247,7 @@ impl Motion {
                 track.moving = true;
             }
             track.kind = kind;
-            track.type_id = type_id;
+            Self::sync_flash(track, tick, unit);
         } else {
             // First Track only: consume raw scene facing so fogged ids cannot steal
             // it early, and re-visible units do not reset to the authored value.
@@ -195,8 +256,10 @@ impl Motion {
                 .remove(&unit.id)
                 .map(map_facing_from_raw)
                 .unwrap_or(0);
-            self.tracks
-                .insert(unit.id, Track::snap(unit, type_id, facing));
+            let mut track = Track::snap(unit, normalize_type_id(incoming), facing);
+            track.seen_gen = visit_id;
+            Self::sync_flash(&mut track, tick, unit);
+            self.tracks.insert(unit.id, track);
         }
     }
 }
@@ -216,8 +279,24 @@ impl Track {
             moving: false,
             kind: unit.kind,
             type_id,
+            flash_armed: 0,
+            flash_start: None,
+            seen_gen: 0,
         }
     }
+}
+
+fn flash_finished(start: u32, tick: u32) -> bool {
+    tick.saturating_sub(start) >= FLASH_TICKS_PER_FRAME.saturating_mul(FLASH_FRAME_SLOTS)
+}
+
+/// Alternating 0.5 / 0 for two loops: slots 0,1,0,1 then off.
+fn flash_q8_at(start: u32, tick: u32) -> u8 {
+    let slot = tick.saturating_sub(start) / FLASH_TICKS_PER_FRAME;
+    if slot >= FLASH_FRAME_SLOTS {
+        return 0;
+    }
+    if (slot & 1) == 0 { FLASH_Q8_ON } else { 0 }
 }
 
 fn sample_track(track: &Track, tick: u32, frac: f64, unit: &UnitDto) -> (f64, f64, u8, u32) {
@@ -253,12 +332,12 @@ fn walk_frame(progress: f64, moving: bool) -> u32 {
     1 + ((progress * f64::from(WALK_FRAMES)).floor() as u32) % WALK_FRAMES
 }
 
-fn unit_type_id(unit: &UnitDto) -> String {
-    unit.type_id
-        .as_deref()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_uppercase()
+fn unit_type_key(unit: &UnitDto) -> &str {
+    unit.type_id.as_deref().unwrap_or("").trim()
+}
+
+fn normalize_type_id(key: &str) -> String {
+    key.to_ascii_uppercase()
 }
 
 fn map_to_screen(land: &Terrain, rx: f64, ry: f64, cam: (i32, i32)) -> (i32, i32) {
@@ -748,6 +827,278 @@ mod tests {
         assert!(!track.moving);
     }
 
+    #[test]
+    fn target_click_flash_starts_once_and_expires() {
+        let mut motion = Motion::default();
+        let mut u = infantry(1, 2, 2);
+        motion.update(&state_with(10, vec![u.clone()]));
+        assert_eq!(motion.tracks.get(&1).expect("track").flash_start, None);
+
+        // New valid exclusive-end pulse arms a single click play (not map duration).
+        u.flash_until = 40;
+        motion.update(&state_with(10, vec![u.clone()]));
+        let track = motion.tracks.get(&1).expect("armed");
+        assert_eq!(track.flash_start, Some(10));
+        assert_eq!(track.flash_armed, 40);
+        assert_eq!(flash_q8_at(10, 10), FLASH_Q8_ON);
+        assert_eq!(flash_q8_at(10, 12), FLASH_Q8_ON);
+        assert_eq!(flash_q8_at(10, 13), 0); // restore slot
+        assert_eq!(flash_q8_at(10, 16), FLASH_Q8_ON);
+        assert_eq!(flash_q8_at(10, 19), 0);
+        assert!(flash_finished(10, 22));
+        assert_eq!(flash_q8_at(10, 22), 0);
+
+        motion.update(&state_with(22, vec![u.clone()]));
+        assert_eq!(motion.tracks.get(&1).expect("done").flash_start, None);
+
+        // Same flash_until must not replay after the click anim ends.
+        motion.update(&state_with(23, vec![u.clone()]));
+        assert_eq!(motion.tracks.get(&1).expect("no replay").flash_start, None);
+    }
+
+    #[test]
+    fn target_click_same_until_and_in_flight_do_not_reset() {
+        let mut motion = Motion::default();
+        let mut u = infantry(2, 1, 1);
+        u.flash_until = 30;
+        motion.update(&state_with(5, vec![u.clone()]));
+        assert_eq!(motion.tracks.get(&2).expect("start").flash_start, Some(5));
+
+        // Identical pulse while running: keep original start.
+        motion.update(&state_with(6, vec![u.clone()]));
+        assert_eq!(motion.tracks.get(&2).expect("same").flash_start, Some(5));
+
+        // Later exclusive end of the same kind: remember but do not restart.
+        u.flash_until = 50;
+        motion.update(&state_with(7, vec![u.clone()]));
+        let track = motion.tracks.get(&2).expect("extend");
+        assert_eq!(track.flash_start, Some(5));
+        assert_eq!(track.flash_armed, 50);
+    }
+
+    #[test]
+    fn target_click_missed_expired_and_dead_never_show() {
+        let mut motion = Motion::default();
+        // Missed: first sight after exclusive end → no arm.
+        let mut missed = infantry(3, 0, 0);
+        missed.flash_until = 8;
+        motion.update(&state_with(8, vec![missed]));
+        assert_eq!(motion.tracks.get(&3).expect("missed").flash_start, None);
+        assert_eq!(motion.tracks.get(&3).expect("missed").flash_armed, 0);
+
+        // Dead unit with a live until: track may exist from prior life, but no arm.
+        let mut live = infantry(4, 4, 4);
+        motion.update(&state_with(1, vec![live.clone()]));
+        live.hp = 0;
+        live.flash_until = 20;
+        motion.update(&state_with(2, vec![live.clone()]));
+        assert_eq!(motion.tracks.get(&4).expect("dead").flash_start, None);
+
+        // poses skips hp<=0 even if a start were somehow set.
+        live.hp = 0;
+        let land = flat_land();
+        let poses = motion.poses(&state_with(2, vec![live]), &land, (0, 0), 0.0);
+        assert!(poses.iter().all(|p| p.id != 4));
+
+        // Invisible: leave the snapshot mid-flash → track dropped (no ghost).
+        let mut shown = infantry(7, 2, 2);
+        shown.flash_until = 80;
+        motion.update(&state_with(30, vec![shown.clone()]));
+        assert!(motion.tracks.get(&7).expect("shown").flash_start.is_some());
+        motion.update(&state_with(31, vec![]));
+        assert!(!motion.tracks.contains_key(&7));
+        // Reappear after expiry with stale until → still no flash.
+        shown.flash_until = 31;
+        motion.update(&state_with(32, vec![shown]));
+        assert_eq!(motion.tracks.get(&7).expect("reappear").flash_start, None);
+    }
+
+    #[test]
+    fn target_click_skip_frames_and_stopped_clock() {
+        let mut motion = Motion::default();
+        let mut u = infantry(5, 3, 3);
+        u.flash_until = 100;
+        motion.update(&state_with(0, vec![u.clone()]));
+        assert_eq!(motion.tracks.get(&5).expect("arm").flash_start, Some(0));
+
+        // Skip several ticks in one update: absolute start keeps phase.
+        motion.update(&state_with(7, vec![u.clone()]));
+        assert_eq!(motion.tracks.get(&5).expect("skip").flash_start, Some(0));
+        // elapsed 7 → slot 2 (0-based) → highlight on.
+        assert_eq!(flash_q8_at(0, 7), FLASH_Q8_ON);
+
+        // Stop-clock: same tick again does not advance or restart.
+        motion.update(&state_with(7, vec![u.clone()]));
+        assert_eq!(motion.tracks.get(&5).expect("pause").flash_start, Some(0));
+        let land = flat_land();
+        let poses = motion.poses(&state_with(7, vec![u.clone()]), &land, (0, 0), 0.0);
+        assert_eq!(poses[0].flash_q8, FLASH_Q8_ON);
+
+        // New pulse after finish.
+        motion.update(&state_with(12, vec![u.clone()]));
+        assert_eq!(motion.tracks.get(&5).expect("ended").flash_start, None);
+        u.flash_until = 200;
+        motion.update(&state_with(13, vec![u]));
+        assert_eq!(motion.tracks.get(&5).expect("rearm").flash_start, Some(13));
+    }
+
+    #[test]
+    fn target_click_poses_expose_flash_q8_for_body_blit() {
+        let mut motion = Motion::default();
+        let mut u = infantry(6, 1, 1);
+        u.flash_until = 60;
+        motion.update(&state_with(20, vec![u.clone()]));
+        let land = flat_land();
+        let on = motion.poses(&state_with(20, vec![u.clone()]), &land, (0, 0), 0.0);
+        assert_eq!(on[0].flash_q8, FLASH_Q8_ON);
+        let off = motion.poses(&state_with(23, vec![u]), &land, (0, 0), 0.0);
+        assert_eq!(off[0].flash_q8, 0);
+    }
+
+    #[test]
+    fn update_same_tick_remove_reappear_clears_flash() {
+        let mut motion = Motion::default();
+        let mut u = infantry(11, 2, 2);
+        u.flash_until = 80;
+        // Arm a click play, then drop from fog at the same sim tick.
+        motion.update(&state_with(15, vec![u.clone()]));
+        assert_eq!(motion.tracks.get(&11).expect("armed").flash_start, Some(15));
+        assert_eq!(motion.tracks.get(&11).expect("armed").flash_armed, 80);
+        motion.update(&state_with(15, vec![]));
+        assert!(!motion.tracks.contains_key(&11));
+
+        // Reappear same tick: recycled id must not inherit the prior flash play.
+        // Stale exclusive end equal to current tick is not live (`flash_until > tick`).
+        u.flash_until = 15;
+        motion.update(&state_with(15, vec![u.clone()]));
+        let track = motion.tracks.get(&11).expect("reappear");
+        assert_eq!(track.flash_start, None);
+        assert_eq!(track.flash_armed, 0);
+        assert_eq!(track.cell_x, 2);
+        assert_eq!(track.cell_y, 2);
+
+        // A fresh live pulse after recycle still arms normally.
+        u.flash_until = 90;
+        motion.update(&state_with(15, vec![u]));
+        assert_eq!(motion.tracks.get(&11).expect("rearm").flash_start, Some(15));
+        assert_eq!(motion.tracks.get(&11).expect("rearm").flash_armed, 90);
+    }
+
+    #[test]
+    fn update_case_only_type_id_keeps_track_and_string() {
+        let mut motion = Motion::default();
+        let mut u = infantry(12, 4, 4);
+        u.type_id = Some("E1".into());
+        motion.update(&state_with(1, vec![u.clone()]));
+        let ptr_before = motion.tracks.get(&12).expect("spawn").type_id.as_ptr();
+        let face_before = motion.tracks.get(&12).expect("spawn").facing;
+
+        // Case-only change: no morph reset; reuse stored uppercase String.
+        u.type_id = Some("e1".into());
+        motion.update(&state_with(2, vec![u.clone()]));
+        let track = motion.tracks.get(&12).expect("same");
+        assert_eq!(track.type_id, "E1");
+        assert_eq!(track.type_id.as_ptr(), ptr_before);
+        assert_eq!(track.facing, face_before);
+        assert!(!track.moving);
+        assert_eq!(track.flash_start, None);
+
+        // Whitespace-trimmed equivalent also keeps the buffer.
+        u.type_id = Some("  E1  ".into());
+        motion.update(&state_with(3, vec![u]));
+        let track = motion.tracks.get(&12).expect("trim");
+        assert_eq!(track.type_id.as_ptr(), ptr_before);
+        assert_eq!(track.type_id, "E1");
+    }
+
+    #[test]
+    fn update_real_morph_resets_pose_and_flash() {
+        let mut motion = Motion::default();
+        let mut u = infantry(13, 3, 3);
+        u.flash_until = 50;
+        motion.update(&state_with(5, vec![u.clone()]));
+        // Start a stride so morph must clear walk state.
+        u.x = 4;
+        u.stride = 6;
+        u.stride_age = 0;
+        u.flash_until = 50;
+        motion.update(&state_with(6, vec![u.clone()]));
+        {
+            let track = motion.tracks.get(&13).expect("moving");
+            assert!(track.moving);
+            assert_eq!(track.facing, 2);
+            assert_eq!(track.flash_start, Some(5));
+            assert_eq!(track.type_id, "E1");
+        }
+
+        // Real type change: snap pose (no inherited walk/flash start); store new name.
+        // Live `flash_until` is re-evaluated on the fresh Track (new start, not old).
+        u.type_id = Some("e2".into());
+        u.stride = 0;
+        u.stride_age = 0;
+        u.flash_until = 50;
+        motion.update(&state_with(7, vec![u.clone()]));
+        let track = motion.tracks.get(&13).expect("morph");
+        assert_eq!(track.type_id, "E2");
+        assert_eq!(track.cell_x, 4);
+        assert_eq!(track.from_x, 4.0);
+        assert!(!track.moving);
+        assert_eq!(track.stride_dur, 0);
+        assert_eq!(track.facing, 0); // snap facing; scene facing already consumed
+        assert_eq!(track.flash_start, Some(7));
+        assert_eq!(track.flash_armed, 50);
+
+        // Kind change alone is also a recycle/morph.
+        u.kind = 1;
+        u.flash_until = 50;
+        motion.update(&state_with(8, vec![u]));
+        let track = motion.tracks.get(&13).expect("kind morph");
+        assert_eq!(track.kind, 1);
+        assert_eq!(track.type_id, "E2");
+        assert_eq!(track.facing, 0);
+        assert!(!track.moving);
+        // Fresh snap then re-arm from the still-live until (start is morph tick).
+        assert_eq!(track.flash_start, Some(8));
+        assert_eq!(track.flash_armed, 50);
+    }
+
+    #[test]
+    fn update_march_keeps_click_flash_overlay() {
+        let mut motion = Motion::default();
+        let mut u = infantry(14, 5, 5);
+        motion.update(&state_with(10, vec![u.clone()]));
+
+        // Click highlight while standing.
+        u.flash_until = 40;
+        motion.update(&state_with(10, vec![u.clone()]));
+        assert_eq!(motion.tracks.get(&14).expect("flash").flash_start, Some(10));
+
+        // Begin east stride without resetting the in-flight click play.
+        u.x = 6;
+        u.stride = 8;
+        u.stride_age = 0;
+        motion.update(&state_with(11, vec![u.clone()]));
+        let track = motion.tracks.get(&14).expect("march");
+        assert!(track.moving);
+        assert_eq!(track.facing, 2);
+        assert_eq!(track.flash_start, Some(10));
+        assert_eq!(track.flash_armed, 40);
+        assert_eq!(flash_q8_at(10, 11), FLASH_Q8_ON);
+
+        let land = flat_land();
+        let poses = motion.poses(&state_with(11, vec![u.clone()]), &land, (0, 0), 0.0);
+        assert_eq!(poses.len(), 1);
+        assert_eq!(poses[0].flash_q8, FLASH_Q8_ON);
+        assert!(poses[0].frame > 0, "walk frame while marching");
+        assert_eq!(poses[0].facing, 2);
+
+        // Mid-stride progress still overlays the same click phase.
+        let (_mx, _my, face, frame) = sample_track(track, 11, 0.0, &u);
+        assert_eq!(face, 2);
+        assert!(frame > 0);
+        assert_eq!(flash_q8_at(10, 13), 0); // restore slot under the stride
+    }
+
     fn infantry(id: u32, x: i32, y: i32) -> UnitDto {
         UnitDto {
             id,
@@ -764,6 +1115,15 @@ mod tests {
             stride_age: 0,
             flash_until: 0,
         }
+    }
+
+    fn flat_land() -> Terrain {
+        crate::terrain::test_terrain_with_map(
+            16,
+            16,
+            [0, 0, 14, 14],
+            vec![(1, 1, 0, 0), (2, 2, 0, 0), (3, 3, 0, 0), (4, 4, 0, 0)],
+        )
     }
 
     fn state_with(tick: u32, units: Vec<UnitDto>) -> BattleResponse {

@@ -189,7 +189,12 @@ pub(super) fn blit_factory_door_sandwich(
     else {
         return false;
     };
-    c.blit(under, ctx.factory_pose.x + uox, ctx.factory_pose.y + uoy);
+    c.blit_flash(
+        under,
+        ctx.factory_pose.x + uox,
+        ctx.factory_pose.y + uoy,
+        ctx.factory_pose.flash_q8,
+    );
 
     if ctx.plan.paint_vehicle {
         if let Some(vpose) = ctx.poses.iter().find(|p| p.id == ctx.plan.vehicle_id) {
@@ -206,7 +211,7 @@ pub(super) fn blit_factory_door_sandwich(
                         vpose.frame,
                         turret_yaw,
                     ) {
-                        c.blit(img, vpose.x + ox, vpose.y + oy);
+                        c.blit_flash(img, vpose.x + ox, vpose.y + oy, vpose.flash_q8);
                     } else {
                         note_missing(vtype);
                     }
@@ -222,7 +227,12 @@ pub(super) fn blit_factory_door_sandwich(
         // front vanishes mid-frame leave under and treat as handled (no double body).
         return true;
     };
-    c.blit(front, ctx.factory_pose.x + fox, ctx.factory_pose.y + foy);
+    c.blit_flash(
+        front,
+        ctx.factory_pose.x + fox,
+        ctx.factory_pose.y + foy,
+        ctx.factory_pose.flash_q8,
+    );
     true
 }
 
@@ -320,6 +330,7 @@ mod tests {
             y: 100,
             facing: 0,
             frame: 2,
+            flash_q8: 0,
         }];
         assert!(delivery_product_present(&[], &poses, 9).is_none());
         let mut tank = unit(9, SIDE_PLAYER, KIND_VEHICLE, 0, 0, "MTNK");
@@ -354,6 +365,7 @@ mod tests {
             y: 100,
             facing: 0,
             frame: 2,
+            flash_q8: 0,
         }];
         let mut tank = unit(9, SIDE_PLAYER, KIND_VEHICLE, 0, 0, "MTNK");
         tank.hp = 240;

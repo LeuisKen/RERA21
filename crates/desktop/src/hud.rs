@@ -140,6 +140,10 @@ pub struct Hud {
     radar_extent: Option<(i32, i32)>,
     /// Mission cue 55 radar alerts (dedupe / expiry / visibility).
     radar_events: RadarEventState,
+    /// Support list keys cached only when the live list identity changes.
+    support_keys: Vec<String>,
+    /// Support tip icons parallel to `support_keys` (no per-hit string copy).
+    support_icons: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -158,6 +162,13 @@ enum HitKind {
         is_head: bool,
         queued: bool,
         enabled: bool,
+    },
+    /// Sidebar support cameo by live list index; key resolved at click time.
+    Support {
+        index: usize,
+        ready: bool,
+        paused: bool,
+        remaining: u32,
     },
     SpeedDown,
     SpeedUp,
@@ -417,6 +428,7 @@ impl Hud {
         let support_list = support.as_ref().map(|s| s.as_ref()).unwrap_or(&[]);
         let has_catalog = !catalog.is_empty();
         let has_support = !support_list.is_empty();
+        self.sync_support_cache(support_list);
         self.sync_active_tab(has_catalog, has_support);
 
         let tab_names = ["tab00.shp", "tab01.shp", "tab02.shp", "tab03.shp"];
@@ -546,8 +558,18 @@ impl Hud {
         if let Some(hit) = self.hit_at(input.hover.0, input.hover.1) {
             if !hit.catch_all {
                 c.outline(hit.x, hit.y, hit.w, hit.h, COLOR_HOVER);
-                if !hit.title.is_empty() {
-                    self.tip = hit.title.clone();
+                let tip_src = match hit.kind {
+                    HitKind::Support { index, .. } => self
+                        .support_icons
+                        .get(index)
+                        .map(String::as_str)
+                        .unwrap_or(""),
+                    _ => hit.title.as_str(),
+                };
+                if !tip_src.is_empty() {
+                    if self.tip != tip_src {
+                        self.tip = tip_src.to_string();
+                    }
                     c.text(&self.tip, 16, CANVAS_H - 28, 12, COLOR_GOLD);
                 }
             }
@@ -561,7 +583,7 @@ impl Hud {
                 c.text(&label, 16, 8, 12, COLOR_GOLD);
             }
             Mode::AttackMove => c.text("ATTACK MOVE", BATTLE_W / 2 - 60, 8, 14, COLOR_GOLD),
-            Mode::Normal => {}
+            Mode::Normal | Mode::Support(_) => {}
         }
     }
 
@@ -588,7 +610,7 @@ impl Hud {
                 self.rebuild_menu_hits(*speed);
             }
             if let Some(hit) = self.hit_at(x, y).cloned() {
-                return self.handle_hit(&hit, input, speed, land, cam, x, y);
+                return self.handle_hit(&hit, state, input, speed, land, cam, x, y);
             }
             return None;
         }
@@ -598,8 +620,7 @@ impl Hud {
         }
 
         let hit = self.hit_at(x, y).cloned()?;
-        let _ = state;
-        self.handle_hit(&hit, input, speed, land, cam, x, y)
+        self.handle_hit(&hit, state, input, speed, land, cam, x, y)
     }
 
     /// Right-click on HUD: pause / cancel queued production; otherwise consume.
@@ -647,6 +668,7 @@ impl Hud {
     fn handle_hit(
         &mut self,
         hit: &HitRegion,
+        state: &BattleResponse,
         input: &mut Input,
         speed: &mut u32,
         land: &Terrain,
@@ -750,6 +772,34 @@ impl Hud {
                     return None;
                 }
                 Some(Request::Build { type_id })
+            }
+            HitKind::Support {
+                index,
+                ready,
+                paused,
+                remaining,
+            } => {
+                // Snapshot gate first; live state.support validates key + availability.
+                if !(ready && !paused && remaining == 0) {
+                    return None;
+                }
+                let BattleResponse::State {
+                    support: Some(items),
+                    ..
+                } = state
+                else {
+                    return None;
+                };
+                let item = items.get(index)?;
+                // Refuse when list order drifted since the last draw cache refresh.
+                if self.support_keys.get(index).map(String::as_str) != Some(item.key.as_str()) {
+                    return None;
+                }
+                if !(item.ready && !item.paused && item.remaining == 0) {
+                    return None;
+                }
+                input.mode = Mode::Support(item.key.clone());
+                None
             }
             HitKind::Consume => None,
         }
@@ -915,6 +965,30 @@ impl Hud {
         if !has_support {
             self.page_offset = 0;
         }
+    }
+
+    /// Refresh support tip/key cache only when the live list identity changes.
+    fn sync_support_cache(&mut self, support: &[SupportView]) {
+        let same = self.support_keys.len() == support.len()
+            && self
+                .support_keys
+                .iter()
+                .zip(support.iter())
+                .all(|(k, s)| k == &s.key)
+            && self
+                .support_icons
+                .iter()
+                .zip(support.iter())
+                .all(|(icon, s)| icon == &s.icon);
+        if same {
+            return;
+        }
+        self.support_keys.clear();
+        self.support_icons.clear();
+        self.support_keys
+            .extend(support.iter().map(|s| s.key.clone()));
+        self.support_icons
+            .extend(support.iter().map(|s| s.icon.clone()));
     }
 
     fn draw_fallback_strip(&mut self, c: &mut Canvas) {
@@ -1113,7 +1187,7 @@ impl Hud {
             let y = origin_y + (CAMEO_ROW_GAP + ch) * row;
             let index = self.page_offset + slot;
             if index < support_items.len() {
-                self.paint_support_slot(c, lib, x, y, cw, ch, &support_items[index]);
+                self.paint_support_slot(c, lib, x, y, cw, ch, index, &support_items[index]);
                 continue;
             }
             let Some(item) = items.get(index - support_items.len()) else {
@@ -1212,8 +1286,9 @@ impl Hud {
             let row = (slot / CAMEO_COLUMNS) as i32;
             let x = origin_x + (CAMEO_COLUMN_GAP + cw) * col;
             let y = origin_y + (CAMEO_ROW_GAP + ch) * row;
-            if let Some(item) = support.get(self.page_offset + slot) {
-                self.paint_support_slot(c, lib, x, y, cw, ch, item);
+            let index = self.page_offset + slot;
+            if let Some(item) = support.get(index) {
+                self.paint_support_slot(c, lib, x, y, cw, ch, index, item);
             } else {
                 self.push_hit(region(x, y, cw, ch, HitKind::Consume, "", ""));
             }
@@ -1229,6 +1304,7 @@ impl Hud {
         y: i32,
         cw: i32,
         ch: i32,
+        index: usize,
         item: &SupportView,
     ) {
         self.blit_cameo_or_label(c, lib, &item.icon, x, y, cw, ch);
@@ -1241,7 +1317,22 @@ impl Hud {
         } else if item.paused {
             draw_hold_label(c, x, y, cw, ch, 1);
         }
-        self.push_hit(region(x, y, cw, ch, HitKind::Consume, &item.key, &item.key));
+        // Index + availability only — key/icon live in the support cache, not per hit.
+        self.push_hit(HitRegion {
+            x,
+            y,
+            w: cw,
+            h: ch,
+            kind: HitKind::Support {
+                index,
+                ready: item.ready,
+                paused: item.paused,
+                remaining: item.remaining,
+            },
+            type_id: String::new(),
+            title: String::new(),
+            catch_all: false,
+        });
     }
 
     /// Blit cached `gclock2.shp` progress frame (0.5 α baked at load). No solid rect fallback.
@@ -1698,7 +1789,7 @@ fn hit_priority(hit: &HitRegion) -> u8 {
         return 1;
     }
     match hit.kind {
-        HitKind::Build { .. } => 5,
+        HitKind::Build { .. } | HitKind::Support { .. } => 5,
         HitKind::Repair | HitKind::Sell => 4,
         HitKind::Consume => 2,
         _ => 3,
@@ -4068,12 +4159,7 @@ mod tests {
         let input = Input::default();
         let mut canvas = Canvas::new();
         hud.draw(&mut canvas, &lib, &state, &input, 4, &land, (0, 0));
-        let slot = hud
-            .hits
-            .iter()
-            .find(|h| h.title == "ParaDrop")
-            .cloned()
-            .expect("support slot");
+        let slot = support_hit_for(&hud, "ParaDrop");
         let src_rgb = [252u8, 224, 80];
         let cameo_fallback = [26u8, 26, 24];
         assert_eq!(
@@ -4081,6 +4167,282 @@ mod tests {
             expected_half_blend_on_opaque(cameo_fallback, src_rgb),
             "support progress shares cameo clock frames"
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn support_view(
+        key: &str,
+        icon: &str,
+        remaining: u32,
+        total: u32,
+        ready: bool,
+        paused: bool,
+    ) -> SupportView {
+        SupportView {
+            key: key.into(),
+            kind: "paradrop",
+            icon: icon.into(),
+            remaining,
+            total,
+            ready,
+            paused,
+        }
+    }
+
+    fn support_hit_for(hud: &Hud, key: &str) -> HitRegion {
+        let index = hud
+            .support_keys
+            .iter()
+            .position(|k| k == key)
+            .unwrap_or_else(|| panic!("cached support key {key}"));
+        hud.hits
+            .iter()
+            .find(|h| matches!(h.kind, HitKind::Support { index: i, .. } if i == index))
+            .cloned()
+            .unwrap_or_else(|| panic!("support hit for {key}"))
+    }
+
+    #[test]
+    fn support_ready_hit_arms_mode_unready_and_paused_block() {
+        let (root, lib) = test_lib();
+        let land = empty_land(&lib);
+        let mut state = state_with(0, 0, Vec::new());
+        if let BattleResponse::State { support, .. } = &mut state {
+            *support = Some(
+                vec![
+                    support_view("ParaDrop", "GAPOWR", 0, 10, true, false),
+                    support_view("AmerParaDrop", "GAPILE", 3, 10, false, false),
+                    support_view("ChronoLegion", "GACNST", 0, 10, false, true),
+                ]
+                .into_boxed_slice(),
+            );
+        }
+        let mut hud = Hud {
+            active_tab: TAB_DEFENSE,
+            catalog_tab_ready: false,
+            ..Hud::default()
+        };
+        let mut input = Input::default();
+        let mut speed = 4u32;
+        let mut cam = (0, 0);
+        let mut canvas = Canvas::new();
+        hud.draw(&mut canvas, &lib, &state, &input, speed, &land, cam);
+
+        // First support icon is ParaDrop at list index 0.
+        let ready = support_hit_for(&hud, "ParaDrop");
+        assert!(matches!(
+            ready.kind,
+            HitKind::Support {
+                index: 0,
+                ready: true,
+                paused: false,
+                remaining: 0
+            }
+        ));
+        let charging = support_hit_for(&hud, "AmerParaDrop");
+        let paused = support_hit_for(&hud, "ChronoLegion");
+
+        assert!(matches!(
+            charging.kind,
+            HitKind::Support {
+                index: 1,
+                ready: false,
+                remaining: 3,
+                ..
+            }
+        ));
+        assert!(matches!(
+            paused.kind,
+            HitKind::Support {
+                index: 2,
+                ready: false,
+                paused: true,
+                remaining: 0
+            }
+        ));
+
+        let _ = hud.click(
+            charging.x, charging.y, &state, &mut input, &mut speed, &land, &mut cam,
+        );
+        assert_eq!(input.mode, Mode::Normal, "charging must not arm");
+
+        let _ = hud.click(
+            paused.x, paused.y, &state, &mut input, &mut speed, &land, &mut cam,
+        );
+        assert_eq!(input.mode, Mode::Normal, "paused must not arm");
+
+        let _ = hud.click(
+            ready.x, ready.y, &state, &mut input, &mut speed, &land, &mut cam,
+        );
+        assert_eq!(
+            input.mode,
+            Mode::Support("ParaDrop".into()),
+            "ready hit arms with live key"
+        );
+
+        // Same-screen second ready power keeps its own key (no name guess).
+        if let BattleResponse::State { support, .. } = &mut state {
+            *support = Some(
+                vec![
+                    support_view("ParaDrop", "GAPOWR", 0, 10, true, false),
+                    support_view("AmerParaDrop", "GAPILE", 0, 10, true, false),
+                ]
+                .into_boxed_slice(),
+            );
+        }
+        hud.draw(&mut canvas, &lib, &state, &input, speed, &land, cam);
+        let other = support_hit_for(&hud, "AmerParaDrop");
+        let _ = hud.click(
+            other.x, other.y, &state, &mut input, &mut speed, &land, &mut cam,
+        );
+        assert_eq!(input.mode, Mode::Support("AmerParaDrop".into()));
+
+        // HUD hit → map click → one Request::Support with the armed key.
+        let poses: Vec<crate::motion::Pose> = Vec::new();
+        input.down(40, 40);
+        let req = input.up(40, 40, false, false, &state, &poses, Some((5, 6)));
+        assert!(matches!(
+            req,
+            Some(Request::Support {
+                ref key,
+                x: 5,
+                y: 6
+            }) if key == "AmerParaDrop"
+        ));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn support_hud_draw_click_map_release_chain_cancel_and_stale() {
+        let (root, lib) = test_lib();
+        let land = empty_land(&lib);
+        let mut state = state_with(0, 0, Vec::new());
+        if let BattleResponse::State { support, .. } = &mut state {
+            *support = Some(
+                vec![
+                    support_view("ParaDrop", "GAPOWR", 0, 10, true, false),
+                    support_view("AmerParaDrop", "GAPILE", 0, 10, true, false),
+                ]
+                .into_boxed_slice(),
+            );
+        }
+        let mut hud = Hud {
+            active_tab: TAB_DEFENSE,
+            catalog_tab_ready: false,
+            ..Hud::default()
+        };
+        let mut input = Input::default();
+        let mut speed = 4u32;
+        let mut cam = (0, 0);
+        let mut canvas = Canvas::new();
+        let poses: Vec<crate::motion::Pose> = Vec::new();
+
+        // Real Hud.draw → first support click → map release emits once.
+        hud.draw(&mut canvas, &lib, &state, &input, speed, &land, cam);
+        let first = support_hit_for(&hud, "ParaDrop");
+        let _ = hud.click(
+            first.x, first.y, &state, &mut input, &mut speed, &land, &mut cam,
+        );
+        assert_eq!(input.mode, Mode::Support("ParaDrop".into()));
+        input.down(30, 30);
+        let fired = input.up(30, 30, false, false, &state, &poses, Some((4, 5)));
+        assert!(matches!(
+            fired,
+            Some(Request::Support {
+                ref key,
+                x: 4,
+                y: 5
+            }) if key == "ParaDrop"
+        ));
+
+        // Esc cancel: subsequent map release must not emit a support command.
+        assert!(input.key("Escape", &state).is_none());
+        assert_eq!(input.mode, Mode::Normal);
+        input.down(30, 30);
+        assert!(
+            input
+                .up(30, 30, false, false, &state, &poses, Some((4, 5)))
+                .is_none(),
+            "Esc cancel must drop stale support release"
+        );
+
+        // Re-arm then right-click cancel: same no-emit guarantee.
+        hud.draw(&mut canvas, &lib, &state, &input, speed, &land, cam);
+        let again = support_hit_for(&hud, "ParaDrop");
+        let _ = hud.click(
+            again.x, again.y, &state, &mut input, &mut speed, &land, &mut cam,
+        );
+        assert_eq!(input.mode, Mode::Support("ParaDrop".into()));
+        input.cancel();
+        assert_eq!(input.mode, Mode::Normal);
+        input.down(30, 30);
+        assert!(
+            input
+                .up(30, 30, false, false, &state, &poses, Some((8, 9)))
+                .is_none(),
+            "RMB cancel must drop stale support release"
+        );
+
+        // Stale availability: drawn ready, live state unready → click must not arm.
+        hud.draw(&mut canvas, &lib, &state, &input, speed, &land, cam);
+        let stale_slot = support_hit_for(&hud, "ParaDrop");
+        if let BattleResponse::State { support, .. } = &mut state {
+            *support = Some(
+                vec![
+                    support_view("ParaDrop", "GAPOWR", 4, 10, false, false),
+                    support_view("AmerParaDrop", "GAPILE", 0, 10, true, false),
+                ]
+                .into_boxed_slice(),
+            );
+        }
+        let _ = hud.click(
+            stale_slot.x,
+            stale_slot.y,
+            &state,
+            &mut input,
+            &mut speed,
+            &land,
+            &mut cam,
+        );
+        assert_eq!(input.mode, Mode::Normal, "unready live state must not arm");
+
+        // Stale order: drawn [Para, Amer], live swapped without redraw → refuse wrong key.
+        if let BattleResponse::State { support, .. } = &mut state {
+            *support = Some(
+                vec![
+                    support_view("ParaDrop", "GAPOWR", 0, 10, true, false),
+                    support_view("AmerParaDrop", "GAPILE", 0, 10, true, false),
+                ]
+                .into_boxed_slice(),
+            );
+        }
+        hud.draw(&mut canvas, &lib, &state, &input, speed, &land, cam);
+        let para_slot = support_hit_for(&hud, "ParaDrop");
+        if let BattleResponse::State { support, .. } = &mut state {
+            *support = Some(
+                vec![
+                    support_view("AmerParaDrop", "GAPILE", 0, 10, true, false),
+                    support_view("ParaDrop", "GAPOWR", 0, 10, true, false),
+                ]
+                .into_boxed_slice(),
+            );
+        }
+        let _ = hud.click(
+            para_slot.x,
+            para_slot.y,
+            &state,
+            &mut input,
+            &mut speed,
+            &land,
+            &mut cam,
+        );
+        assert_eq!(
+            input.mode,
+            Mode::Normal,
+            "list reorder must not arm a different support"
+        );
+
         let _ = fs::remove_dir_all(&root);
     }
 

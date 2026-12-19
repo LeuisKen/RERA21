@@ -872,6 +872,7 @@ impl Game {
 
     fn dispatch(&mut self, request: Request) {
         let placing = matches!(request, Request::Place { .. });
+        let supporting = matches!(request, Request::Support { .. });
         // Capture ids before move: successful Move records real order cells; Stop /
         // Guard / Attack / AttackMove drop remembered Move trails (no attack leak).
         let move_ids = match &request {
@@ -895,7 +896,12 @@ impl Game {
                 if placing {
                     apply_place_outcome(&mut self.input.mode, true);
                 }
+                // Successful Support exits targeting; reject keeps Mode::Support for retry.
+                if supporting {
+                    apply_support_outcome(&mut self.input.mode, true);
+                }
                 sync_selection_after_state(&mut self.input, &resp);
+                sync_support_mode_after_state(&mut self.input, &resp);
                 self.motion.update(&resp);
                 self.state = Some(resp);
                 self.message = None;
@@ -918,6 +924,9 @@ impl Game {
             BattleResponse::Error { error } => {
                 if placing {
                     apply_place_outcome(&mut self.input.mode, false);
+                }
+                if supporting {
+                    apply_support_outcome(&mut self.input.mode, false);
                 }
                 self.message = Some(error.to_string());
             }
@@ -1216,6 +1225,7 @@ fn mode_json(mode: &Mode) -> serde_json::Value {
         Mode::Repair => serde_json::json!("repair"),
         Mode::Sell => serde_json::json!("sell"),
         Mode::Place(id) => serde_json::json!({ "place": id }),
+        Mode::Support(key) => serde_json::json!({ "support": key }),
         Mode::AttackMove => serde_json::json!("attack_move"),
     }
 }
@@ -1247,6 +1257,33 @@ fn menu_close_pause_state(pause_held: bool) -> (bool, bool) {
 fn apply_place_outcome(mode: &mut Mode, success: bool) {
     if success && matches!(mode, Mode::Place(_)) {
         *mode = Mode::Normal;
+    }
+}
+
+/// After a Support dispatch: success leaves targeting; failure keeps Support for retry.
+fn apply_support_outcome(mode: &mut Mode, success: bool) {
+    if success && matches!(mode, Mode::Support(_)) {
+        *mode = Mode::Normal;
+    }
+}
+
+/// Drop stale Support targeting when the armed key is missing, unready, paused, or charging.
+/// Compares in place — no per-frame key clone into a new Mode.
+fn sync_support_mode_after_state(input: &mut Input, resp: &BattleResponse) {
+    let Mode::Support(key) = &input.mode else {
+        return;
+    };
+    let BattleResponse::State { support, .. } = resp else {
+        input.mode = Mode::Normal;
+        return;
+    };
+    let armed = support.as_ref().is_some_and(|items| {
+        items
+            .iter()
+            .any(|s| s.key == *key && s.ready && !s.paused && s.remaining == 0)
+    });
+    if !armed {
+        input.mode = Mode::Normal;
     }
 }
 
@@ -1651,6 +1688,10 @@ mod tests {
             serde_json::json!({ "place": "GAPOWR" })
         );
         assert_eq!(
+            mode_json(&Mode::Support("ParaDrop".into())),
+            serde_json::json!({ "support": "ParaDrop" })
+        );
+        assert_eq!(
             mode_json(&Mode::AttackMove),
             serde_json::json!("attack_move")
         );
@@ -1702,6 +1743,108 @@ mod tests {
         let mut other = Mode::Repair;
         apply_place_outcome(&mut other, true);
         assert_eq!(other, Mode::Repair);
+    }
+
+    #[test]
+    fn support_outcome_and_stale_key_reset() {
+        use rera21_match::battle::support::SupportView;
+
+        let mut mode = Mode::Support("ParaDrop".into());
+        apply_support_outcome(&mut mode, false);
+        assert_eq!(mode, Mode::Support("ParaDrop".into()));
+        apply_support_outcome(&mut mode, true);
+        assert_eq!(mode, Mode::Normal);
+
+        let mut other = Mode::Place("GAPOWR".into());
+        apply_support_outcome(&mut other, true);
+        assert_eq!(other, Mode::Place("GAPOWR".into()));
+
+        fn support_state(items: Option<Vec<SupportView>>) -> BattleResponse {
+            BattleResponse::State {
+                tick: 0,
+                winner: None,
+                units: Box::new(Vec::new()),
+                credits: 0,
+                queue: Box::new(Vec::new()),
+                remaining: 0,
+                stock: false,
+                shots: Box::new(Vec::new()),
+                impacts: None,
+                catalog: Box::new(Vec::new()),
+                current: None,
+                queues: None,
+                power: rera21_match::battle::Power::default(),
+                depleted: Box::new(Vec::new()),
+                vision: None,
+                mission: None,
+                cargo: None,
+                controls: None,
+                deployed: None,
+                support: items.map(Vec::into_boxed_slice),
+                descents: None,
+            }
+        }
+
+        let ready = SupportView {
+            key: "ParaDrop".into(),
+            kind: "paradrop",
+            icon: "GAPOWR".into(),
+            remaining: 0,
+            total: 10,
+            ready: true,
+            paused: false,
+        };
+        let mut input = Input::default();
+        input.mode = Mode::Support("ParaDrop".into());
+        sync_support_mode_after_state(&mut input, &support_state(Some(vec![ready])));
+        assert_eq!(input.mode, Mode::Support("ParaDrop".into()));
+
+        // Unready / paused / charging / missing key / empty support → drop armed mode.
+        let paused = SupportView {
+            key: "ParaDrop".into(),
+            kind: "paradrop",
+            icon: "GAPOWR".into(),
+            remaining: 0,
+            total: 10,
+            ready: false,
+            paused: true,
+        };
+        sync_support_mode_after_state(&mut input, &support_state(Some(vec![paused])));
+        assert_eq!(input.mode, Mode::Normal);
+
+        input.mode = Mode::Support("ParaDrop".into());
+        let charging = SupportView {
+            key: "ParaDrop".into(),
+            kind: "paradrop",
+            icon: "GAPOWR".into(),
+            remaining: 4,
+            total: 10,
+            ready: false,
+            paused: false,
+        };
+        sync_support_mode_after_state(&mut input, &support_state(Some(vec![charging])));
+        assert_eq!(input.mode, Mode::Normal);
+
+        input.mode = Mode::Support("ParaDrop".into());
+        let other_key = SupportView {
+            key: "AmerParaDrop".into(),
+            kind: "paradrop",
+            icon: "GAPILE".into(),
+            remaining: 0,
+            total: 10,
+            ready: true,
+            paused: false,
+        };
+        sync_support_mode_after_state(&mut input, &support_state(Some(vec![other_key])));
+        assert_eq!(
+            input.mode,
+            Mode::Normal,
+            "foreign key must not keep targeting"
+        );
+
+        input.mode = Mode::Support("ParaDrop".into());
+        sync_support_mode_after_state(&mut input, &support_state(None));
+        assert_eq!(input.mode, Mode::Normal, "battle reset / withdrawn support");
     }
 
     #[test]

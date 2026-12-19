@@ -65,6 +65,20 @@ impl Flashes {
         self.push_pending(Pending::Building { type_id, until });
     }
 
+    /// Flash specific unit ids (script action 50). Instance-scoped via `flash_until`;
+    /// does not expand to other groups of the same TeamType and never emits cell arrays.
+    pub(super) fn flash_ids(&mut self, ids: &[u32], tick: u32, duration: u32) {
+        let duration = duration.min(MAX_FLASH_DURATION);
+        if duration == 0 || ids.is_empty() {
+            return;
+        }
+        let until = tick.saturating_add(duration);
+        for &id in ids {
+            self.set_until(id, until);
+        }
+        self.prune_cap();
+    }
+
     /// Resolve pending flashes against living units / team members at `tick`.
     ///
     /// Drops bound entries with exclusive end `until <= tick` before the idle check so
@@ -212,6 +226,22 @@ mod tests {
         assert_eq!(flashes.flash_until(7), 25);
         assert_eq!(flashes.flash_until(8), 25);
         assert_eq!(flashes.flash_until(99), 0);
+    }
+
+    #[test]
+    fn flash_ids_sets_instance_members_only_and_rejects_zero() {
+        let mut flashes = Flashes::new();
+        flashes.flash_ids(&[3, 5], 10, 0);
+        assert_eq!(flashes.flash_until(3), 0);
+        flashes.flash_ids(&[3, 5], 10, 15);
+        assert_eq!(flashes.flash_until(3), 25);
+        assert_eq!(flashes.flash_until(5), 25);
+        assert_eq!(flashes.flash_until(9), 0);
+        // Later deadline wins; earlier must not shrink.
+        flashes.flash_ids(&[3], 12, 5); // until 17
+        assert_eq!(flashes.flash_until(3), 25);
+        flashes.flash_ids(&[3], 20, 20); // until 40
+        assert_eq!(flashes.flash_until(3), 40);
     }
 
     #[test]

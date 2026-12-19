@@ -1,8 +1,10 @@
 //! C4 demolition: configure fuse / vulnerability, approach footprint edge, plant, detonate.
 //! Reuses engineer edge BFS; does not rebuild occupancy or consume the planter.
+//! Sparse active-building tracking; first planter id/owner win; typed fuse results.
 
 use super::{
-    Battle, KIND_BASE, KIND_INFANTRY, Order, SIDE_ALLY, SIDE_ENEMY, SIDE_NEUTRAL, SIDE_PLAYER,
+    Battle, Demolition, KIND_BASE, KIND_INFANTRY, Order, SIDE_ALLY, SIDE_ENEMY, SIDE_NEUTRAL,
+    SIDE_PLAYER,
 };
 
 impl Battle {
@@ -19,12 +21,30 @@ impl Battle {
         true
     }
 
-    /// Whether `id` currently holds a planted C4 charge.
+    /// Whether `id` currently holds a planted C4 charge (`setCharge` / `hasCharge`).
+    /// `Some(_)` including `Some(0)` is armed — unlike Timer `activeTicks > 0` only.
     pub fn charged(&self, id: u32) -> bool {
         match self.index_of(id) {
             Some(i) => self.agents[i].charge_until.is_some(),
             None => false,
         }
+    }
+
+    /// Drop a planted charge (`clearCharge`): timer + first-attacker provenance.
+    pub fn clear_charge(&mut self, id: u32) -> bool {
+        let Some(i) = self.index_of(id) else {
+            return false;
+        };
+        if self.agents[i].charge_until.is_none() {
+            return false;
+        }
+        self.clear_charge_at(i);
+        true
+    }
+
+    /// Fuse-expiry demolitions recorded during the latest [`Battle::tick`].
+    pub fn demolitions(&self) -> &[Demolition] {
+        &self.demolitions
     }
 
     /// Explicit player C4 order against a living empty neutral shelter.
@@ -126,9 +146,11 @@ impl Battle {
         self.capture_attack_approach_goal(ui, ti)
     }
 
-    /// Plant on an adjacent legal pair: first fuse sets absolute `charge_until`
-    /// (`delay == 0` → current tick); later plants leave the timer alone.
-    /// Planter drops Attack → Idle and survives. No-op when not adjacent.
+    /// Plant on an adjacent legal pair (`setCharge`).
+    /// First positive fuse sets absolute `charge_until` plus first attacker id/owner;
+    /// repeats leave the timer and provenance alone. Non-positive delay does not arm
+    /// (sell stays unblocked via [`Battle::charged`]). Planter always drops Attack →
+    /// Idle and survives. No-op when not adjacent.
     pub(super) fn plant_c4(&mut self, ui: usize, ti: usize) {
         if !self.c4_pair(ui, ti) {
             return;
@@ -139,27 +161,93 @@ impl Battle {
         if !self.adjacent_to_capture_target(ui, ti) {
             return;
         }
+        // TODO(compat): baseline EnterBuildingTask interior enter / invuln gate before
+        // setCharge; edge-adjacent plant stands in until those traits exist here.
         if self.agents[ti].charge_until.is_none() {
             let delay = self.agents[ui].c4_delay.unwrap_or(0);
-            self.agents[ti].charge_until = Some(self.tick.saturating_add(delay));
+            // Non-positive duration: no arm, no sparse insert, planter still idles.
+            if delay > 0 {
+                let target_id = self.units[ti].id;
+                self.agents[ti].charge_until = Some(self.tick.saturating_add(delay));
+                self.agents[ti].charge_attacker = Some(self.units[ui].id);
+                self.agents[ti].charge_owner = Some(self.units[ui].side);
+                self.charge_insert(target_id);
+            }
         }
         self.agents[ui].order = Order::Idle;
         self.agents[ui].retaliate = false;
         self.clear_maneuver(ui);
     }
 
-    /// Detonate charges whose absolute deadline has been reached (`hp = 0` for cull).
+    /// Advance active fuses (`Timer.tick` / `onTick`): sparse id order only.
+    /// Empty `charges` is O(1). Expired living targets take `hp = 0` for cull and
+    /// append a typed [`Demolition`] (no forged Shot / damage numbers).
     pub(super) fn tick_charges(&mut self) {
+        if self.charges.is_empty() {
+            return;
+        }
         let now = self.tick;
-        let n = self.units.len();
-        let mut i = 0;
+        let mut w = 0usize;
+        let n = self.charges.len();
+        let mut i = 0usize;
         while i < n {
-            if let Some(until) = self.agents[i].charge_until {
-                if now >= until && self.units[i].hp > 0 {
-                    self.units[i].hp = 0;
-                }
-            }
+            let id = self.charges[i];
             i = i.saturating_add(1);
+            let Some(ti) = self.index_of(id) else {
+                // Dead / culled / id gone: drop stale sparse entry (safe under reuse).
+                continue;
+            };
+            let Some(until) = self.agents[ti].charge_until else {
+                // Cleared or never armed on this occupant: drop.
+                continue;
+            };
+            if self.units[ti].hp <= 0 {
+                // Already dying by other means: drop charge provenance with the corpse.
+                self.clear_charge_fields(ti);
+                continue;
+            }
+            if now < until {
+                self.charges[w] = id;
+                w = w.saturating_add(1);
+                continue;
+            }
+            // TODO(compat): baseline skips destroy while invulnerableTrait is active;
+            // bridge buildings take cabHutTrait.demolishBridge instead of DeathType.Demolish.
+            let attacker = self.agents[ti].charge_attacker.unwrap_or(0);
+            let owner = self.agents[ti].charge_owner.unwrap_or(self.units[ti].side);
+            self.clear_charge_fields(ti);
+            self.units[ti].hp = 0;
+            self.demolitions.push(Demolition {
+                target: id,
+                attacker,
+                owner,
+            });
+        }
+        self.charges.truncate(w);
+    }
+
+    fn clear_charge_at(&mut self, ti: usize) {
+        let id = self.units[ti].id;
+        self.clear_charge_fields(ti);
+        self.charge_remove(id);
+    }
+
+    fn clear_charge_fields(&mut self, ti: usize) {
+        self.agents[ti].charge_until = None;
+        self.agents[ti].charge_attacker = None;
+        self.agents[ti].charge_owner = None;
+    }
+
+    fn charge_insert(&mut self, id: u32) {
+        match self.charges.binary_search(&id) {
+            Ok(_) => {}
+            Err(i) => self.charges.insert(i, id),
+        }
+    }
+
+    fn charge_remove(&mut self, id: u32) {
+        if let Ok(i) = self.charges.binary_search(&id) {
+            self.charges.remove(i);
         }
     }
 }
@@ -167,8 +255,8 @@ impl Battle {
 #[cfg(test)]
 mod tests {
     use super::super::{
-        KIND_BASE, KIND_INFANTRY, KIND_TANK, MOBILITY_AMPHIBIOUS, Order, Quarters, SIDE_ALLY,
-        SIDE_ENEMY, SIDE_NEUTRAL, SIDE_PLAYER, Unit, default_hp, maneuvers::Maneuver,
+        Demolition, KIND_BASE, KIND_INFANTRY, KIND_TANK, MOBILITY_AMPHIBIOUS, Order, Quarters,
+        SIDE_ALLY, SIDE_ENEMY, SIDE_NEUTRAL, SIDE_PLAYER, Unit, default_hp, maneuvers::Maneuver,
     };
     use super::*;
     use alloc::vec;
@@ -489,6 +577,243 @@ mod tests {
         assert!(
             b.c4_pair(ui, b.index_of(3).unwrap()),
             "hostile side 4 C4-ok"
+        );
+    }
+
+    #[test]
+    fn zero_delay_does_not_arm_or_block_sell() {
+        let mut b = Battle::new(
+            6,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                u(2, SIDE_NEUTRAL, KIND_BASE, 2, 1),
+            ],
+            open_map(6, 4),
+        );
+        b.set_campaign(true);
+        assert!(b.configure_c4(1, Some(0), false));
+        assert!(b.configure_c4(2, None, true));
+        assert!(b.configure_quarters(2, shelter(2)));
+        assert!(b.demolish(1, 2));
+        b.tick();
+        assert!(!b.charged(2), "non-positive fuse must not arm");
+        assert!(b.charges.is_empty(), "sparse list stays empty");
+        assert!(
+            matches!(b.agents[b.index_of(1).unwrap()].order, Order::Idle),
+            "planter still completes plant step"
+        );
+        assert!(
+            b.units().iter().any(|x| x.id == 1 && x.hp > 0),
+            "planter not consumed"
+        );
+        // Sell gates (match layer) key off charged(); unarmed ⇒ not blocked.
+        assert!(!b.charged(2));
+    }
+
+    #[test]
+    fn repeat_plant_keeps_first_attacker_and_fuse() {
+        let mut b = Battle::new(
+            8,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                u(2, SIDE_ENEMY, KIND_BASE, 2, 1),
+                u(3, SIDE_PLAYER, KIND_INFANTRY, 2, 2),
+            ],
+            open_map(8, 4),
+        );
+        assert!(b.configure_c4(1, Some(5), false));
+        assert!(b.configure_c4(3, Some(1), false));
+        assert!(b.configure_c4(2, None, true));
+        let ui = b.index_of(1).unwrap();
+        let ti = b.index_of(2).unwrap();
+        let uj = b.index_of(3).unwrap();
+        b.agents[ui].order = Order::Attack { target: 2 };
+        b.plant_c4(ui, ti);
+        assert!(b.charged(2));
+        let until = b.agents[ti].charge_until;
+        assert_eq!(b.agents[ti].charge_attacker, Some(1));
+        assert_eq!(b.agents[ti].charge_owner, Some(SIDE_PLAYER));
+        // Second planter with a shorter fuse must not refresh or steal ownership.
+        b.agents[uj].order = Order::Attack { target: 2 };
+        b.plant_c4(uj, ti);
+        assert_eq!(b.agents[ti].charge_until, until);
+        assert_eq!(b.agents[ti].charge_attacker, Some(1));
+        assert_eq!(b.agents[ti].charge_owner, Some(SIDE_PLAYER));
+        assert_eq!(b.charges, vec![2]);
+        assert!(matches!(
+            b.agents[b.index_of(3).unwrap()].order,
+            Order::Idle
+        ));
+    }
+
+    #[test]
+    fn fuse_expiry_records_typed_demolition() {
+        let mut b = Battle::new(
+            6,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                u(2, SIDE_ENEMY, KIND_BASE, 2, 1),
+            ],
+            open_map(6, 4),
+        );
+        assert!(b.configure_c4(1, Some(2), false));
+        assert!(b.configure_c4(2, None, true));
+        let ui = b.index_of(1).unwrap();
+        let ti = b.index_of(2).unwrap();
+        b.agents[ui].order = Order::Attack { target: 2 };
+        b.plant_c4(ui, ti);
+        assert!(b.charged(2));
+        assert!(b.demolitions().is_empty());
+        b.tick();
+        assert!(b.charged(2), "still armed before deadline");
+        assert!(b.demolitions().is_empty());
+        b.tick();
+        assert!(
+            !b.units().iter().any(|x| x.id == 2 && x.hp > 0),
+            "deadline destroys the building"
+        );
+        assert_eq!(
+            b.demolitions(),
+            &[Demolition {
+                target: 2,
+                attacker: 1,
+                owner: SIDE_PLAYER,
+            }]
+        );
+        assert!(b.charges.is_empty());
+        assert!(b.shots().is_empty(), "demolition must not forge Shot rows");
+    }
+
+    #[test]
+    fn early_remove_and_id_reuse_does_not_hit_new_occupant() {
+        // Target id must exceed every survivor after cull so reinforce accepts reuse.
+        let mut b = Battle::new(
+            8,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                u(9, SIDE_ENEMY, KIND_BASE, 2, 1),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 7, 1),
+            ],
+            open_map(8, 4),
+        );
+        assert!(b.configure_c4(1, Some(4), false));
+        assert!(b.configure_c4(9, None, true));
+        let ui = b.index_of(1).unwrap();
+        let ti = b.index_of(9).unwrap();
+        b.agents[ui].order = Order::Attack { target: 9 };
+        b.plant_c4(ui, ti);
+        assert!(b.charged(9));
+        // Premature death before fuse: no Demolition, sparse entry dropped on tick.
+        b.units[ti].hp = 0;
+        b.tick();
+        assert!(b.index_of(9).is_none());
+        assert!(b.demolitions().is_empty());
+        assert!(!b.charges.contains(&9));
+        // Reuse id 9 for a fresh vulnerable building (9 > survivors 1,2).
+        assert!(b.reinforce(u(9, SIDE_ENEMY, KIND_BASE, 2, 1)));
+        assert!(b.configure_c4(9, None, true));
+        assert!(!b.charged(9), "reuse must start uncharged");
+        b.tick();
+        b.tick();
+        b.tick();
+        b.tick();
+        assert!(
+            b.units().iter().any(|x| x.id == 9 && x.hp > 0),
+            "reused id must not inherit the old fuse"
+        );
+        assert!(
+            b.demolitions().iter().all(|d| d.target != 9),
+            "stale fuse must not attribute demolition to the new occupant"
+        );
+    }
+
+    #[test]
+    fn multi_target_batch_tick_stable_id_order() {
+        let mut b = Battle::new(
+            10,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                u(2, SIDE_ENEMY, KIND_BASE, 2, 1),
+                u(3, SIDE_PLAYER, KIND_INFANTRY, 4, 1),
+                u(5, SIDE_ENEMY, KIND_BASE, 5, 1),
+                u(4, SIDE_PLAYER, KIND_INFANTRY, 7, 1),
+                u(8, SIDE_ENEMY, KIND_BASE, 8, 1),
+            ],
+            open_map(10, 4),
+        );
+        assert!(b.configure_c4(1, Some(1), false));
+        assert!(b.configure_c4(3, Some(1), false));
+        assert!(b.configure_c4(4, Some(1), false));
+        assert!(b.configure_c4(2, None, true));
+        assert!(b.configure_c4(5, None, true));
+        assert!(b.configure_c4(8, None, true));
+        // Plant in non-id order; sparse list must still advance by stable id.
+        for (planter, target) in [(4, 8), (1, 2), (3, 5)] {
+            let ui = b.index_of(planter).unwrap();
+            let ti = b.index_of(target).unwrap();
+            b.agents[ui].order = Order::Attack { target };
+            b.plant_c4(ui, ti);
+        }
+        assert_eq!(b.charges, vec![2, 5, 8]);
+        b.tick();
+        assert_eq!(
+            b.demolitions(),
+            &[
+                Demolition {
+                    target: 2,
+                    attacker: 1,
+                    owner: SIDE_PLAYER,
+                },
+                Demolition {
+                    target: 5,
+                    attacker: 3,
+                    owner: SIDE_PLAYER,
+                },
+                Demolition {
+                    target: 8,
+                    attacker: 4,
+                    owner: SIDE_PLAYER,
+                },
+            ]
+        );
+        assert!(b.charges.is_empty());
+        // Same batch again with clear_charge mid-way must stay consistent for leftovers.
+        let mut b2 = Battle::new(
+            10,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                u(2, SIDE_ENEMY, KIND_BASE, 2, 1),
+                u(3, SIDE_PLAYER, KIND_INFANTRY, 4, 1),
+                u(5, SIDE_ENEMY, KIND_BASE, 5, 1),
+            ],
+            open_map(10, 4),
+        );
+        assert!(b2.configure_c4(1, Some(1), false));
+        assert!(b2.configure_c4(3, Some(1), false));
+        assert!(b2.configure_c4(2, None, true));
+        assert!(b2.configure_c4(5, None, true));
+        for (planter, target) in [(1, 2), (3, 5)] {
+            let ui = b2.index_of(planter).unwrap();
+            let ti = b2.index_of(target).unwrap();
+            b2.agents[ui].order = Order::Attack { target };
+            b2.plant_c4(ui, ti);
+        }
+        assert!(b2.clear_charge(2));
+        assert!(!b2.charged(2));
+        b2.tick();
+        assert_eq!(
+            b2.demolitions(),
+            &[Demolition {
+                target: 5,
+                attacker: 3,
+                owner: SIDE_PLAYER,
+            }]
         );
     }
 }

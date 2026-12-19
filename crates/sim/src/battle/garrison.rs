@@ -6,8 +6,8 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use super::{
-    Ballistics, Battle, KIND_BASE, KIND_INFANTRY, MOBILITY_FLY, MOBILITY_LAND, Order, SIDE_NEUTRAL,
-    SIDE_PLAYER, UNIT_CAP, UnitSpec, WeaponSpec, maneuvers::Maneuver,
+    Ballistics, Battle, KIND_BASE, KIND_INFANTRY, MOBILITY_FLY, MOBILITY_LAND, Order, SIDE_ALLY,
+    SIDE_ENEMY, SIDE_NEUTRAL, SIDE_PLAYER, UNIT_CAP, UnitSpec, WeaponSpec, maneuvers::Maneuver,
 };
 
 /// Sentinel: shelter has not recorded a claim-side yet.
@@ -75,45 +75,37 @@ impl Battle {
         let Some(batch) = self.garrison_admission(ids, target) else {
             return false;
         };
+        self.commit_garrison_batch(&batch, target, false)
+    }
 
-        self.ensure_occupancy();
-        for &id in &batch {
-            let Some(ui) = self.index_of(id) else {
-                return false;
-            };
-            let Some(ti) = self.index_of(target) else {
-                return false;
-            };
-            if !self.adjacent_to_capture_target(ui, ti)
-                && self.capture_approach_cell(ui, ti).is_none()
-            {
-                return false;
-            }
-        }
+    /// Read-only structural admission for campaign script enter (action 64).
+    ///
+    /// Allows any combatant side. Does **not** relax [`Self::can_garrison`] /
+    /// [`Self::garrison`] player authorization. House / passive ownership is
+    /// checked by the script layer via `owner_by_unit` before issuing.
+    pub fn script_garrison_ok(&self, id: u32, target: u32) -> bool {
+        self.script_garrison_admission(id, target).is_some()
+    }
 
-        // Commit: cancel competing orders, then assign targets in stable id order.
-        self.cancel_boarding(&batch);
-        self.cancel_capture(&batch);
-        for &id in &batch {
-            let Some(ui) = self.index_of(id) else {
-                continue;
-            };
-            let Some(ti) = self.index_of(target) else {
-                break;
-            };
-            self.leave_stance(ui);
-            self.clear_maneuver(ui);
-            self.agents[ui].garrison_target = Some(target);
-            self.agents[ui].retaliate = false;
-            if self.adjacent_to_capture_target(ui, ti) {
-                self.agents[ui].order = Order::Idle;
-            } else if let Some((x, y)) = self.capture_approach_cell(ui, ti) {
-                self.agents[ui].order = Order::Move { x, y };
-            } else {
-                self.clear_garrison_at(ui);
-            }
+    /// Campaign script: order one living occupier into a shelter (walk-in, no teleport).
+    ///
+    /// Non-player sides may enter when structural admission passes. Player
+    /// [`Self::garrison`] / [`Self::can_garrison`] stay player-gated.
+    pub fn script_garrison(&mut self, id: u32, target: u32) -> bool {
+        if !self.campaign || self.winner.is_some() {
+            return false;
         }
-        true
+        let Some(uid) = self.script_garrison_admission(id, target) else {
+            return false;
+        };
+        self.commit_garrison_batch(&[uid], target, true)
+    }
+
+    /// Pending garrison approach target for `id`, if any.
+    pub fn garrison_target_of(&self, id: u32) -> Option<u32> {
+        self.index_of(id)
+            .and_then(|i| self.agents.get(i))
+            .and_then(|a| a.garrison_target)
     }
 
     /// Unload shelter cargo onto footprint-perimeter free cells; restore neutral when empty.
@@ -192,7 +184,10 @@ impl Battle {
                 ui += 1;
                 continue;
             };
-            if !self.garrison_occupant_ok(ui) {
+            // Script-issued approaches may be non-player; re-validate before door.
+            // TODO(compat): embark House identity still uses side (+ first cargo side);
+            // Mission owner_by_unit equality is enforced at script issue time only.
+            if !self.script_occupant_ok(ui) {
                 self.clear_garrison_at(ui);
                 ui += 1;
                 continue;
@@ -202,12 +197,12 @@ impl Battle {
                 ui += 1;
                 continue;
             };
-            if !self.shelter_enterable(ti) {
+            let occ_side = self.units[ui].side;
+            if !self.shelter_structure_ok(ti) || !self.shelter_side_permits(ti, occ_side) {
                 self.clear_garrison_at(ui);
                 ui += 1;
                 continue;
             }
-            let occ_side = self.units[ui].side;
             if !self.shelter_accepts_side(target, occ_side) {
                 self.clear_garrison_at(ui);
                 ui += 1;
@@ -350,7 +345,11 @@ impl Battle {
             return None;
         }
         let ti = self.index_of(target)?;
-        if !self.shelter_enterable(ti) {
+        if !self.shelter_structure_ok(ti) {
+            return None;
+        }
+        // Player path: only neutral / player shelters (same as prior side gate).
+        if !self.shelter_side_permits(ti, SIDE_PLAYER) {
             return None;
         }
         let capacity = match self.agents[ti].quarters.as_ref() {
@@ -377,6 +376,7 @@ impl Battle {
 
         for &id in &batch {
             let ui = self.index_of(id)?;
+            // Player authorization — not relaxed for script paths.
             if !self.garrison_occupant_ok(ui) {
                 return None;
             }
@@ -386,6 +386,82 @@ impl Battle {
             }
         }
         Some(batch)
+    }
+
+    /// Single-unit script admission (any combatant side). No House map here.
+    fn script_garrison_admission(&self, id: u32, target: u32) -> Option<u32> {
+        if self.winner.is_some() {
+            return None;
+        }
+        let ti = self.index_of(target)?;
+        if !self.shelter_structure_ok(ti) {
+            return None;
+        }
+        let capacity = match self.agents[ti].quarters.as_ref() {
+            Some(q) if q.capacity > 0 => u32::from(q.capacity),
+            _ => return None,
+        };
+        let ui = self.index_of(id)?;
+        if !self.script_occupant_ok(ui) {
+            return None;
+        }
+        let occ_side = self.units[ui].side;
+        if !self.shelter_side_permits(ti, occ_side) {
+            return None;
+        }
+        if !self.shelter_accepts_side(target, occ_side) {
+            return None;
+        }
+        let batch = [id];
+        let cargo = self.shelter_cargo_count(target);
+        let reserved = self.shelter_reserved_excluding(target, &batch);
+        if cargo.saturating_add(reserved).saturating_add(1) > capacity {
+            return None;
+        }
+        Some(id)
+    }
+
+    /// Commit approach / adjacent idle for a pre-validated batch (stable id order).
+    fn commit_garrison_batch(&mut self, batch: &[u32], target: u32, path_outside: bool) -> bool {
+        self.ensure_occupancy();
+        for &id in batch {
+            let Some(ui) = self.index_of(id) else {
+                return false;
+            };
+            let Some(ti) = self.index_of(target) else {
+                return false;
+            };
+            if !self.adjacent_to_capture_target(ui, ti)
+                && self.capture_approach_cell(ui, ti).is_none()
+            {
+                return false;
+            }
+        }
+
+        self.cancel_boarding(batch);
+        self.cancel_capture(batch);
+        for &id in batch {
+            let Some(ui) = self.index_of(id) else {
+                continue;
+            };
+            let Some(ti) = self.index_of(target) else {
+                break;
+            };
+            self.leave_stance(ui);
+            self.clear_maneuver(ui);
+            self.agents[ui].garrison_target = Some(target);
+            self.agents[ui].retaliate = false;
+            // Script approaches may leave the playable mask; player garrison does not.
+            self.agents[ui].path_outside = path_outside;
+            if self.adjacent_to_capture_target(ui, ti) {
+                self.agents[ui].order = Order::Idle;
+            } else if let Some((x, y)) = self.capture_approach_cell(ui, ti) {
+                self.agents[ui].order = Order::Move { x, y };
+            } else {
+                self.clear_garrison_at(ui);
+            }
+        }
+        true
     }
 
     fn is_shelter_unit(&self, ui: usize) -> bool {
@@ -402,13 +478,12 @@ impl Battle {
             .is_some_and(|q| q.capacity > 0)
     }
 
-    fn shelter_enterable(&self, ti: usize) -> bool {
+    /// Shelter structure gates shared by player and script paths.
+    ///
+    /// TODO(compat): YR Ready / warped-out / playfield-bounds gates are not applied
+    /// (RA2 CanBeOccupiedBy only). Morph / exact height checks stay at the script layer.
+    fn shelter_structure_ok(&self, ti: usize) -> bool {
         if !self.is_shelter_unit(ti) {
-            return false;
-        }
-        let side = self.units[ti].side;
-        // RA2: own house or civilian/passive (neutral). No YR warp / build-status gates.
-        if side != SIDE_NEUTRAL && side != SIDE_PLAYER {
             return false;
         }
         if self.at_or_below_red(ti) {
@@ -418,6 +493,12 @@ impl Battle {
             return false;
         }
         true
+    }
+
+    /// Neutral / multiplay-passive or same side as the occupant (House refined by scripts).
+    fn shelter_side_permits(&self, ti: usize, occ_side: u8) -> bool {
+        let side = self.units[ti].side;
+        side == SIDE_NEUTRAL || side == occ_side
     }
 
     /// First living passenger side for `carrier`, if any.
@@ -435,12 +516,27 @@ impl Battle {
         }
     }
 
+    /// Player-only occupant gate for [`Self::can_garrison`] / [`Self::garrison`].
     fn garrison_occupant_ok(&self, ui: usize) -> bool {
         if ui >= self.units.len() {
             return false;
         }
+        if self.units[ui].side != SIDE_PLAYER {
+            return false;
+        }
+        self.script_occupant_ok(ui)
+    }
+
+    /// Occupier infantry of any combatant side (shared by script issue + tick).
+    fn script_occupant_ok(&self, ui: usize) -> bool {
+        if ui >= self.units.len() {
+            return false;
+        }
         let u = self.units[ui];
-        if u.side != SIDE_PLAYER || u.hp <= 0 || u.kind != KIND_INFANTRY {
+        if !matches!(u.side, SIDE_PLAYER | SIDE_ENEMY | SIDE_ALLY) {
+            return false;
+        }
+        if u.hp <= 0 || u.kind != KIND_INFANTRY {
             return false;
         }
         if self.agents[ui].mobility == MOBILITY_FLY {
@@ -1232,5 +1328,121 @@ mod tests {
         if let Some(ui) = b.index_of(3) {
             assert!(b.agents[ui].garrison_target.is_none());
         }
+    }
+
+    #[test]
+    fn script_garrison_non_player_embarks_and_claims_neutral() {
+        let mut b = open_battle(vec![
+            Unit {
+                id: 1,
+                side: SIDE_NEUTRAL,
+                x: 4,
+                y: 4,
+                hp: 800,
+                kind: KIND_BASE,
+            },
+            Unit {
+                id: 2,
+                side: SIDE_ENEMY,
+                x: 3,
+                y: 4,
+                hp: 100,
+                kind: KIND_INFANTRY,
+            },
+        ]);
+        b.set_campaign(true);
+        assert!(b.configure_quarters(1, quarters_building(3, true, 25)));
+        assert!(b.configure_quarters(2, quarters_occupier(5, 15)));
+        // Player path still rejects enemy occupants.
+        assert!(!b.can_garrison(&[2], 1));
+        assert!(!b.garrison(&[2], 1));
+        assert!(b.script_garrison_ok(2, 1));
+        assert!(b.script_garrison(2, 1));
+        assert_eq!(b.garrison_target_of(2), Some(1));
+        b.tick_garrisons();
+        let bi = b.index_of(1).unwrap();
+        assert_eq!(b.units[bi].side, SIDE_ENEMY);
+        assert!(b.is_carried(2));
+        assert_eq!(b.shelter_cargo_count(1), 1);
+    }
+
+    #[test]
+    fn script_garrison_rejects_enemy_house_building_for_player_side_mismatch() {
+        let mut b = open_battle(vec![
+            Unit {
+                id: 1,
+                side: SIDE_ENEMY,
+                x: 4,
+                y: 4,
+                hp: 800,
+                kind: KIND_BASE,
+            },
+            Unit {
+                id: 2,
+                side: SIDE_PLAYER,
+                x: 3,
+                y: 4,
+                hp: 100,
+                kind: KIND_INFANTRY,
+            },
+            Unit {
+                id: 3,
+                side: SIDE_ENEMY,
+                x: 5,
+                y: 4,
+                hp: 100,
+                kind: KIND_INFANTRY,
+            },
+        ]);
+        b.set_campaign(true);
+        assert!(b.configure_quarters(1, quarters_building(5, false, 25)));
+        assert!(b.configure_quarters(2, quarters_occupier(5, 10)));
+        assert!(b.configure_quarters(3, quarters_occupier(5, 10)));
+        // Player APIs reject enemy shelters; script admits same-side enemy only.
+        assert!(!b.can_garrison(&[2], 1));
+        assert!(!b.script_garrison_ok(2, 1));
+        assert!(b.script_garrison_ok(3, 1));
+        assert!(b.script_garrison(3, 1));
+        b.tick_garrisons();
+        assert!(b.is_carried(3));
+        assert_eq!(b.units[b.index_of(1).unwrap()].side, SIDE_ENEMY);
+    }
+
+    #[test]
+    fn script_garrison_capacity_counts_reservations() {
+        let mut b = open_battle(vec![
+            Unit {
+                id: 1,
+                side: SIDE_NEUTRAL,
+                x: 4,
+                y: 4,
+                hp: 800,
+                kind: KIND_BASE,
+            },
+            Unit {
+                id: 2,
+                side: SIDE_ENEMY,
+                x: 3,
+                y: 4,
+                hp: 100,
+                kind: KIND_INFANTRY,
+            },
+            Unit {
+                id: 3,
+                side: SIDE_ENEMY,
+                x: 5,
+                y: 4,
+                hp: 100,
+                kind: KIND_INFANTRY,
+            },
+        ]);
+        b.set_campaign(true);
+        assert!(b.configure_quarters(1, quarters_building(1, false, 25)));
+        assert!(b.configure_quarters(2, quarters_occupier(5, 10)));
+        assert!(b.configure_quarters(3, quarters_occupier(5, 10)));
+        assert!(b.script_garrison(2, 1));
+        assert!(!b.script_garrison_ok(3, 1), "reservation fills capacity");
+        assert!(!b.script_garrison(3, 1));
+        assert!(b.garrison_target_of(3).is_none());
     }
 }

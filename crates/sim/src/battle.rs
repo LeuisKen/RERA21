@@ -271,6 +271,18 @@ pub struct Shot {
     pub anim: [u8; 16],
 }
 
+/// One C4 fuse expiry from the latest [`Battle::tick`] (typed demolish source).
+/// Campaign / trigger consumers read this instead of forged [`Shot`] rows.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Demolition {
+    /// Building that reached fuse expiry.
+    pub target: u32,
+    /// First planter unit id (stable; may already be dead).
+    pub attacker: u32,
+    /// First planter side at plant time.
+    pub owner: u8,
+}
+
 /// Default hit points by kind: infantry 100, tank 240, base 800.
 pub fn default_hp(kind: u8) -> i32 {
     match kind {
@@ -342,7 +354,12 @@ struct Agent {
     /// Building accepts C4 charges.
     pub(super) can_c4: bool,
     /// Absolute tick when a planted charge detonates (`None` = uncharged).
+    /// `Some(0)` still counts as armed (unlike Timer `activeTicks > 0` only).
     pub(super) charge_until: Option<u32>,
+    /// First successful planter id while `charge_until` is set.
+    pub(super) charge_attacker: Option<u32>,
+    /// First successful planter side while `charge_until` is set.
+    pub(super) charge_owner: Option<u8>,
     /// Garrison / occupy profile (`None` = ordinary unit).
     pub(super) quarters: Option<Box<Quarters>>,
     /// Active garrison approach target building id, if any.
@@ -402,6 +419,8 @@ fn idle_agent() -> Agent {
         c4_delay: None,
         can_c4: false,
         charge_until: None,
+        charge_attacker: None,
+        charge_owner: None,
         quarters: None,
         garrison_target: None,
         stance: None,
@@ -529,6 +548,10 @@ pub struct Battle {
     factory_aprons: Vec<u32>,
     /// Sparse in-progress factory vehicle exits (sorted by producer id).
     factory_exits: Vec<factory_exit::FactoryExit>,
+    /// Sparse active C4 building ids (sorted). Empty → O(1) [`Battle::tick_charges`].
+    charges: Vec<u32>,
+    /// Fuse-expiry demolitions from the latest tick (compact reuse buffer).
+    demolitions: Vec<Demolition>,
 }
 
 impl Battle {
@@ -584,6 +607,8 @@ impl Battle {
             path_playable_gate: false,
             factory_aprons: Vec::new(),
             factory_exits: Vec::new(),
+            charges: Vec::new(),
+            demolitions: Vec::new(),
         };
         battle.rebuild_occupancy();
         battle.refresh_winner();
@@ -1126,6 +1151,7 @@ impl Battle {
         self.tick = self.tick.saturating_add(1);
         self.shot_buf.clear();
         self.launches.clear();
+        self.demolitions.clear();
 
         // Detonate expired C4 before units act; hp=0 corpses skip fire and cull later.
         self.tick_charges();

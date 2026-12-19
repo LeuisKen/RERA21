@@ -5,6 +5,8 @@ const CANVAS_H: usize = 960;
 const FONT_W: i32 = 5;
 const FONT_H: i32 = 7;
 const FONT_ADV: i32 = 6;
+/// Ground-shadow alpha baked by art (`SHADOW_A`); body pixels stay above this.
+const SHADOW_A: u8 = 96;
 
 /// Owned RGBA8 image buffer.
 #[derive(Clone, Debug)]
@@ -92,6 +94,21 @@ impl Canvas {
     }
 
     pub fn blit(&mut self, img: &Image, x: i32, y: i32) {
+        self.blit_flash(img, x, y, 0);
+    }
+
+    /// Body blit with optional target-click extraLight (`flash_q8` in Q8).
+    ///
+    /// `flash_q8 == 0` reuses the ordinary zero-alloc opaque-row fast path.
+    /// Transparent pixels stay skipped; ground shadows (`RGB=0`, `α≤96`) are
+    /// blended unchanged. Body RGB uses `c + c*q8/256` (palette extraLight);
+    /// alpha is preserved. Does not rewrite palette caches or allocate.
+    ///
+    /// TODO(compat): applies SHP-style `diffuse += extraLight * diffuse` only.
+    /// Real per-unit base extraLight / ambientIntensity (VXL multiplyVxl) and
+    /// multi-layer material branches are not available on this software path —
+    /// replace when lighting samples are plumbed to the blit stack.
+    pub fn blit_flash(&mut self, img: &Image, x: i32, y: i32, flash_q8: u8) {
         if img.w == 0 || img.h == 0 {
             return;
         }
@@ -121,11 +138,35 @@ impl Canvas {
             let src_row = &img.pixels[src_off..src_off + bytes];
             let dst_row = &mut self.pixels[dst_off..dst_off + bytes];
 
-            if row_fully_opaque(src_row) {
-                dst_row.copy_from_slice(src_row);
-            } else {
-                for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+            if flash_q8 == 0 {
+                if row_fully_opaque(src_row) {
+                    dst_row.copy_from_slice(src_row);
+                } else {
+                    for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                        blend_over(d, s);
+                    }
+                }
+                continue;
+            }
+
+            for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                if s[3] == 0 {
+                    continue;
+                }
+                if is_ground_shadow(s) {
                     blend_over(d, s);
+                    continue;
+                }
+                let lit = [
+                    lighten_channel(s[0], flash_q8),
+                    lighten_channel(s[1], flash_q8),
+                    lighten_channel(s[2], flash_q8),
+                    s[3],
+                ];
+                if lit[3] == 255 {
+                    d.copy_from_slice(&lit);
+                } else {
+                    blend_over(d, &lit);
                 }
             }
         }
@@ -192,6 +233,17 @@ impl Default for Canvas {
 
 fn row_fully_opaque(row: &[u8]) -> bool {
     row.chunks_exact(4).all(|p| p[3] == 255)
+}
+
+fn is_ground_shadow(px: &[u8]) -> bool {
+    px[0] == 0 && px[1] == 0 && px[2] == 0 && px[3] > 0 && px[3] <= SHADOW_A
+}
+
+/// `c + c*q8/256` saturating — matches palette `diffuse += extraLight * diffuse`.
+fn lighten_channel(c: u8, q8: u8) -> u8 {
+    let c = u16::from(c);
+    let add = (c * u16::from(q8)) / 256;
+    (c + add).min(255) as u8
 }
 
 /// Porter-Duff source-over for straight (non-premultiplied) RGBA8.
@@ -526,6 +578,59 @@ mod tests {
         assert_eq!(px(&c, 2, 3), [0, 255, 0, 255]);
         assert_eq!(px(&c, 3, 3), [7, 7, 7, 255]);
         assert_eq!(px(&c, 4, 3), [0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn blit_flash_lights_body_skips_shadow_and_restores_via_zero() {
+        let mut c = Canvas::new();
+        c.clear([10, 10, 10, 255]);
+        // 2×2: opaque body, transparent, semi body, ground shadow.
+        let img = Image::new(
+            2,
+            2,
+            vec![
+                100, 50, 0, 255, // body
+                0, 0, 0, 0, // transparent
+                80, 40, 20, 128, // semi
+                0, 0, 0, SHADOW_A, // shadow
+            ],
+        );
+        c.blit_flash(&img, 1, 1, 128);
+        // 100 + 100*128/256 = 150
+        assert_eq!(px(&c, 1, 1), [150, 75, 0, 255]);
+        assert_eq!(px(&c, 2, 1), [10, 10, 10, 255], "transparent keeps dst");
+        // lit semi then blend-over opaque dst
+        let lit_r = lighten_channel(80, 128);
+        let lit_g = lighten_channel(40, 128);
+        let lit_b = lighten_channel(20, 128);
+        let mut expect = [10, 10, 10, 255];
+        blend_over(&mut expect, &[lit_r, lit_g, lit_b, 128]);
+        assert_eq!(px(&c, 1, 2), expect);
+        // Shadow unchanged RGB/A path (blended as original black@96).
+        let mut shadow_dst = [10, 10, 10, 255];
+        blend_over(&mut shadow_dst, &[0, 0, 0, SHADOW_A]);
+        assert_eq!(px(&c, 2, 2), shadow_dst);
+
+        // flash_q8=0 restores ordinary blit colors (no lighten).
+        let mut plain = Canvas::new();
+        plain.clear([10, 10, 10, 255]);
+        plain.blit(&img, 1, 1);
+        let mut zero = Canvas::new();
+        zero.clear([10, 10, 10, 255]);
+        zero.blit_flash(&img, 1, 1, 0);
+        assert_eq!(zero.pixels, plain.pixels);
+    }
+
+    #[test]
+    fn blit_flash_clips_edges_like_blit() {
+        let mut c = Canvas::new();
+        c.clear([0, 0, 0, 255]);
+        let img = Image::new(4, 4, [40, 40, 40, 255].repeat(16));
+        c.blit_flash(&img, -2, -1, 128);
+        // 40 + 40*128/256 = 60
+        assert_eq!(px(&c, 0, 0), [60, 60, 60, 255]);
+        assert_eq!(px(&c, 1, 2), [60, 60, 60, 255]);
+        assert_eq!(px(&c, 2, 0), [0, 0, 0, 255]);
     }
 
     #[test]

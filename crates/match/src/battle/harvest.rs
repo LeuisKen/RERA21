@@ -495,7 +495,8 @@ impl Harvest {
         }
 
         if has_cargo {
-            if let Some((rx, ry)) = find_refinery(b, rules, meta, step.pos.0, step.pos.1, step.side)
+            if let Some((rx, ry)) =
+                find_refinery(b, rules, meta, step.pos.0, step.pos.1, step.side, step.id)
             {
                 if let Some(miner) = self.miners.get_mut(&step.id) {
                     miner.target_ref = Some((rx, ry));
@@ -724,7 +725,7 @@ impl Harvest {
         // before full / empty / retarget (including final clear and full load).
         if profiled {
             let has_refinery =
-                find_refinery(b, rules, meta, step.pos.0, step.pos.1, step.side).is_some();
+                find_refinery(b, rules, meta, step.pos.0, step.pos.1, step.side, step.id).is_some();
             if has_refinery {
                 if let Some(miner) = self.miners.get_mut(&step.id) {
                     miner.gather_resume_tick = Some(step.tick.saturating_add(MAP_GATHER_GAP));
@@ -856,7 +857,8 @@ impl Harvest {
                 return true;
             }
             if cargo > 0
-                && find_refinery(b, rules, meta, step.pos.0, step.pos.1, step.side).is_some()
+                && find_refinery(b, rules, meta, step.pos.0, step.pos.1, step.side, step.id)
+                    .is_some()
             {
                 if let Some(miner) = self.miners.get_mut(&step.id) {
                     miner.phase = Phase::Idle;
@@ -875,7 +877,9 @@ impl Harvest {
         }
 
         // Legacy: return load or seek another patch.
-        if cargo > 0 && find_refinery(b, rules, meta, step.pos.0, step.pos.1, step.side).is_some() {
+        if cargo > 0
+            && find_refinery(b, rules, meta, step.pos.0, step.pos.1, step.side, step.id).is_some()
+        {
             if let Some(miner) = self.miners.get_mut(&step.id) {
                 miner.phase = Phase::Idle;
                 miner.target_ore = None;
@@ -934,8 +938,8 @@ impl Harvest {
 
         let cached = self.miners.get(&step.id).and_then(|m| m.target_ref);
         let (rx, ry) = match cached {
-            Some(t) if refinery_still_valid(b, rules, meta, t.0, t.1, step.side) => t,
-            _ => match find_refinery(b, rules, meta, step.pos.0, step.pos.1, step.side) {
+            Some(t) if refinery_still_valid(b, rules, meta, t.0, t.1, step.side, step.id) => t,
+            _ => match find_refinery(b, rules, meta, step.pos.0, step.pos.1, step.side, step.id) {
                 Some(t) => {
                     if let Some(miner) = self.miners.get_mut(&step.id) {
                         miner.target_ref = Some(t);
@@ -953,7 +957,7 @@ impl Harvest {
             },
         };
 
-        let (fw, fh) = refinery_footprint_at(b, rules, meta, rx, ry, step.side);
+        let (fw, fh) = refinery_footprint_at(b, rules, meta, rx, ry, step.side, step.id);
         // Near = within REFINERY_NEAR of the real footprint edge (not anchor-only / not map 0,0).
         if dist_to_rect(step.pos.0, step.pos.1, rx, ry, fw, fh) <= REFINERY_NEAR {
             if let Some(miner) = self.miners.get_mut(&step.id) {
@@ -1041,8 +1045,8 @@ impl Harvest {
         }
 
         let dock_ok = match target {
-            Some((rx, ry)) if refinery_still_valid(b, rules, meta, rx, ry, side) => {
-                let (fw, fh) = refinery_footprint_at(b, rules, meta, rx, ry, side);
+            Some((rx, ry)) if refinery_still_valid(b, rules, meta, rx, ry, side, id) => {
+                let (fw, fh) = refinery_footprint_at(b, rules, meta, rx, ry, side, id);
                 dist_to_rect(pos.0, pos.1, rx, ry, fw, fh) <= REFINERY_NEAR
             }
             _ => false,
@@ -1248,12 +1252,14 @@ fn refinery_footprint_at(
     ax: i32,
     ay: i32,
     side: u8,
+    miner_id: u32,
 ) -> (i32, i32) {
+    let allowed = miner_dock_allow(rules, meta, miner_id);
     for unit in b.units() {
         if unit.x != ax || unit.y != ay {
             continue;
         }
-        if !is_ready_mining_dock(b, rules, meta, unit, side) {
+        if !is_ready_mining_dock(b, rules, meta, unit, side, allowed) {
             continue;
         }
         let Some(type_id) = meta.get(&unit.id).and_then(|m| m.type_id.as_deref()) else {
@@ -1279,14 +1285,27 @@ fn apply_owner_change(miner: &mut Miner, new_side: u8) {
     miner.phase = Phase::Idle;
 }
 
+/// Miner `Dock=` as building techno indices; `None` = unrestricted.
+fn miner_dock_allow<'a>(
+    rules: &'a Rules,
+    meta: &HashMap<u32, UnitMeta>,
+    miner_id: u32,
+) -> Option<&'a [u16]> {
+    meta.get(&miner_id)
+        .and_then(|m| m.type_id.as_deref())
+        .and_then(|type_id| rules.dock_allow_list(type_id))
+}
+
 /// Unified ready-dock gate for find / continue-lock / approach / settle.
-/// Alive, finished buildup, same owner (not allies), refinery-capable type.
+/// Alive, finished buildup, same owner (not allies), refinery-capable type,
+/// and miner Dock allow-list when present.
 fn is_ready_mining_dock(
     b: &Battle,
     rules: &Rules,
     meta: &HashMap<u32, UnitMeta>,
     unit: &Unit,
     owner_side: u8,
+    allowed: Option<&[u16]>,
 ) -> bool {
     if unit.hp <= 0 || unit.side != owner_side {
         return false;
@@ -1301,8 +1320,15 @@ fn is_ready_mining_dock(
     if b.buildup(unit.id).is_some() {
         return false;
     }
-    // TODO(compat): Dock allow-list (`rules.dock`) not applied — miner Dock list
-    // is not on UnitMeta yet; replace when that slice is wired.
+    // Miner Dock allow-list: missing/empty = unrestricted; present filters by building index.
+    if let Some(allow) = allowed {
+        let Some(building) = rules.get(type_id) else {
+            return false;
+        };
+        if !allow.contains(&building.index) {
+            return false;
+        }
+    }
     // TODO(compat): Warp-out active state not applied — no warped-out agent flag
     // is exposed on Battle here; gate when that state is available.
     true
@@ -1315,10 +1341,12 @@ fn find_refinery(
     x: i32,
     y: i32,
     side: u8,
+    miner_id: u32,
 ) -> Option<(i32, i32)> {
+    let allowed = miner_dock_allow(rules, meta, miner_id);
     let mut best: Option<(i32, i32, i32)> = None; // dist, rx, ry (anchor)
     for unit in b.units() {
-        if !is_ready_mining_dock(b, rules, meta, unit, side) {
+        if !is_ready_mining_dock(b, rules, meta, unit, side, allowed) {
             continue;
         }
         let Some(type_id) = meta.get(&unit.id).and_then(|m| m.type_id.as_deref()) else {
@@ -1344,10 +1372,12 @@ fn refinery_still_valid(
     x: i32,
     y: i32,
     side: u8,
+    miner_id: u32,
 ) -> bool {
-    b.units()
-        .iter()
-        .any(|unit| unit.x == x && unit.y == y && is_ready_mining_dock(b, rules, meta, unit, side))
+    let allowed = miner_dock_allow(rules, meta, miner_id);
+    b.units().iter().any(|unit| {
+        unit.x == x && unit.y == y && is_ready_mining_dock(b, rules, meta, unit, side, allowed)
+    })
 }
 
 #[cfg(test)]
@@ -4001,5 +4031,427 @@ mod tests {
             ],
         );
         Rules::new(&sections)
+    }
+
+    /// Custom miner Dock= with mixed-case far pad only; near GAREFN is not allowed.
+    fn dock_filter_rules(dock: &str) -> Rules {
+        let mut sections: Sections = BTreeMap::new();
+        sections.insert(
+            "VehicleTypes".into(),
+            vec![("0".into(), "CUSTMIN".into()), ("1".into(), "HARV".into())],
+        );
+        sections.insert(
+            "BuildingTypes".into(),
+            vec![
+                ("0".into(), "CUSTREF".into()),
+                ("1".into(), "GAREFN".into()),
+                ("2".into(), "NAREFN".into()),
+            ],
+        );
+        sections.insert("Riparius".into(), vec![("Value".into(), "25".into())]);
+        sections.insert(
+            "CUSTMIN".into(),
+            vec![
+                ("Strength".into(), "1000".into()),
+                ("Harvester".into(), "yes".into()),
+                ("Storage".into(), "2".into()),
+                ("Speed".into(), "4".into()),
+                ("Dock".into(), dock.into()),
+            ],
+        );
+        sections.insert(
+            "HARV".into(),
+            vec![
+                ("Strength".into(), "1000".into()),
+                ("Harvester".into(), "yes".into()),
+                ("Storage".into(), "2".into()),
+                ("Speed".into(), "4".into()),
+            ],
+        );
+        sections.insert(
+            "CUSTREF".into(),
+            vec![
+                ("Strength".into(), "1000".into()),
+                ("Refinery".into(), "yes".into()),
+                ("Foundation".into(), "4x3".into()),
+            ],
+        );
+        sections.insert(
+            "GAREFN".into(),
+            vec![
+                ("Strength".into(), "1000".into()),
+                ("Refinery".into(), "yes".into()),
+            ],
+        );
+        sections.insert(
+            "NAREFN".into(),
+            vec![
+                ("Strength".into(), "1000".into()),
+                ("Refinery".into(), "yes".into()),
+            ],
+        );
+        Rules::new(&sections)
+    }
+
+    #[test]
+    fn dock_allow_rejects_near_wrong_type_keeps_far_allowed() {
+        // Dock=NaReFn (mixed case): near GAREFN rejected, far NAREFN selected.
+        let rules = dock_filter_rules("NaReFn");
+        let narefn = rules.get("NAREFN").unwrap().index;
+        assert_eq!(rules.dock_allow_list("CUSTMIN"), Some(&[narefn][..]));
+
+        let mut meta = HashMap::new();
+        insert_meta(&mut meta, 1, "CUSTMIN");
+        insert_meta(&mut meta, 2, "GAREFN");
+        insert_meta(&mut meta, 3, "NAREFN");
+
+        // Near GAREFN at (2,2); far NAREFN at (2,8). Miner at dock edge of near pad.
+        let units = vec![
+            Unit {
+                id: 1,
+                side: SIDE_PLAYER,
+                x: 6,
+                y: 3,
+                hp: 100,
+                kind: KIND_TANK,
+            },
+            Unit {
+                id: 2,
+                side: SIDE_PLAYER,
+                x: 2,
+                y: 2,
+                hp: 800,
+                kind: KIND_BASE,
+            },
+            Unit {
+                id: 3,
+                side: SIDE_PLAYER,
+                x: 2,
+                y: 8,
+                hp: 800,
+                kind: KIND_BASE,
+            },
+        ];
+        let mut b = open_battle(units);
+        b.set_campaign(true);
+        let chosen = find_refinery(&b, &rules, &meta, 6, 3, SIDE_PLAYER, 1);
+        assert_eq!(chosen, Some((2, 8)), "must skip nearer disallowed pad");
+        assert!(
+            !refinery_still_valid(&b, &rules, &meta, 2, 2, SIDE_PLAYER, 1),
+            "near GAREFN must fail Dock filter"
+        );
+        assert!(refinery_still_valid(
+            &b,
+            &rules,
+            &meta,
+            2,
+            8,
+            SIDE_PLAYER,
+            1
+        ));
+    }
+
+    #[test]
+    fn dock_allow_unknown_list_keeps_cargo_no_income() {
+        let rules = dock_filter_rules("NOPE,ALSOMISSING");
+        assert_eq!(rules.dock_allow_list("CUSTMIN"), Some(&[][..]));
+
+        let mut meta = HashMap::new();
+        insert_meta(&mut meta, 1, "CUSTMIN");
+        insert_meta(&mut meta, 2, "GAREFN");
+
+        let units = vec![
+            Unit {
+                id: 1,
+                side: SIDE_PLAYER,
+                x: 6,
+                y: 3,
+                hp: 100,
+                kind: KIND_TANK,
+            },
+            Unit {
+                id: 2,
+                side: SIDE_PLAYER,
+                x: 2,
+                y: 2,
+                hp: 800,
+                kind: KIND_BASE,
+            },
+        ];
+        let mut b = open_battle(units);
+        b.set_campaign(true);
+        let before = b.credits();
+        let mut harvest = Harvest::new(&[]);
+        harvest.miners.insert(1, {
+            let mut m = Miner::new(
+                6,
+                3,
+                0,
+                SIDE_PLAYER,
+                Some(MinerProfile {
+                    storage: 2,
+                    teleporter: false,
+                    max_recall: 50,
+                }),
+            );
+            m.cargo = 40;
+            m.loads = 2;
+            m.phase = Phase::Unloading;
+            m.target_ref = Some((2, 2));
+            m
+        });
+
+        harvest.tick(&mut b, &rules, &meta);
+        assert_eq!(b.credits(), before, "all-unknown Dock must not credit");
+        assert_eq!(harvest.miners.get(&1).map(|m| m.cargo), Some(40));
+        assert!(
+            find_refinery(&b, &rules, &meta, 6, 3, SIDE_PLAYER, 1).is_none(),
+            "no allowed pad → keep cargo and wait"
+        );
+    }
+
+    #[test]
+    fn dock_allow_reselects_when_cached_pad_fails_filter() {
+        let rules = dock_filter_rules("CUSTREF");
+        let mut meta = HashMap::new();
+        insert_meta(&mut meta, 1, "CUSTMIN");
+        insert_meta(&mut meta, 2, "GAREFN");
+        insert_meta(&mut meta, 3, "CUSTREF");
+
+        let units = vec![
+            Unit {
+                id: 1,
+                side: SIDE_PLAYER,
+                x: 6,
+                y: 3,
+                hp: 100,
+                kind: KIND_TANK,
+            },
+            Unit {
+                id: 2,
+                side: SIDE_PLAYER,
+                x: 2,
+                y: 2,
+                hp: 800,
+                kind: KIND_BASE,
+            },
+            Unit {
+                id: 3,
+                side: SIDE_PLAYER,
+                x: 2,
+                y: 8,
+                hp: 800,
+                kind: KIND_BASE,
+            },
+        ];
+        let mut b = open_battle(units);
+        b.set_campaign(true);
+        let mut harvest = Harvest::new(&[]);
+        harvest.miners.insert(1, {
+            let mut m = Miner::new(
+                6,
+                3,
+                0,
+                SIDE_PLAYER,
+                Some(MinerProfile {
+                    storage: 2,
+                    teleporter: false,
+                    max_recall: 50,
+                }),
+            );
+            m.cargo = 25;
+            m.loads = 1;
+            m.phase = Phase::MovingToRefinery;
+            // Cached disallowed pad must be dropped and CUSTREF reselected.
+            m.target_ref = Some((2, 2));
+            m
+        });
+
+        harvest.tick(&mut b, &rules, &meta);
+        assert_eq!(
+            harvest.miners.get(&1).and_then(|m| m.target_ref),
+            Some((2, 8)),
+            "must reselect allowed CUSTREF after cached GAREFN fails Dock"
+        );
+    }
+
+    #[test]
+    fn dock_allow_replaced_pad_cannot_bypass_on_settle() {
+        // Miner allows only CUSTREF; settle under a GAREFN at the cached coords must not credit.
+        let rules = dock_filter_rules("CUSTREF");
+        let mut meta = HashMap::new();
+        insert_meta(&mut meta, 1, "CUSTMIN");
+        // Pad at (2,2) is GAREFN — replaced/wrong type vs Dock allow-list.
+        insert_meta(&mut meta, 2, "GAREFN");
+
+        let units = vec![
+            Unit {
+                id: 1,
+                side: SIDE_PLAYER,
+                x: 6,
+                y: 3,
+                hp: 100,
+                kind: KIND_TANK,
+            },
+            Unit {
+                id: 2,
+                side: SIDE_PLAYER,
+                x: 2,
+                y: 2,
+                hp: 800,
+                kind: KIND_BASE,
+            },
+        ];
+        let mut b = open_battle(units);
+        b.set_campaign(true);
+        let before = b.credits();
+        let mut harvest = Harvest::new(&[]);
+        harvest.miners.insert(1, {
+            let mut m = Miner::new(
+                6,
+                3,
+                0,
+                SIDE_PLAYER,
+                Some(MinerProfile {
+                    storage: 2,
+                    teleporter: false,
+                    max_recall: 50,
+                }),
+            );
+            m.cargo = 50;
+            m.loads = 2;
+            m.phase = Phase::Unloading;
+            m.target_ref = Some((2, 2));
+            m
+        });
+
+        harvest.tick(&mut b, &rules, &meta);
+        assert_eq!(
+            b.credits(),
+            before,
+            "replaced disallowed pad must not settle"
+        );
+        assert_eq!(harvest.miners.get(&1).map(|m| m.cargo), Some(50));
+    }
+
+    #[test]
+    fn dock_allow_tick_income_only_on_allowed_pad() {
+        let rules = dock_filter_rules("garefn");
+        assert!(rules.dock_allow_list("CUSTMIN").is_some());
+
+        let mut meta = HashMap::new();
+        insert_meta(&mut meta, 1, "CUSTMIN");
+        insert_meta(&mut meta, 2, "GAREFN");
+        insert_meta(&mut meta, 3, "NAREFN");
+
+        let units = vec![
+            Unit {
+                id: 1,
+                side: SIDE_PLAYER,
+                x: 6,
+                y: 3,
+                hp: 100,
+                kind: KIND_TANK,
+            },
+            Unit {
+                id: 2,
+                side: SIDE_PLAYER,
+                x: 2,
+                y: 2,
+                hp: 800,
+                kind: KIND_BASE,
+            },
+            Unit {
+                id: 3,
+                side: SIDE_PLAYER,
+                x: 2,
+                y: 8,
+                hp: 800,
+                kind: KIND_BASE,
+            },
+        ];
+        let mut b = open_battle(units);
+        b.set_campaign(true);
+        let before = b.credits();
+        let mut harvest = Harvest::new(&[]);
+        harvest.miners.insert(1, {
+            let mut m = Miner::new(
+                6,
+                3,
+                0,
+                SIDE_PLAYER,
+                Some(MinerProfile {
+                    storage: 2,
+                    teleporter: false,
+                    max_recall: 50,
+                }),
+            );
+            m.cargo = 75;
+            m.loads = 2;
+            m.phase = Phase::Unloading;
+            m.target_ref = Some((2, 2));
+            m
+        });
+
+        harvest.tick(&mut b, &rules, &meta);
+        assert_eq!(
+            b.credits(),
+            before + 75,
+            "allowed GAREFN must grant real tick income"
+        );
+        assert_eq!(harvest.miners.get(&1).map(|m| m.cargo), Some(0));
+
+        // Same cargo under disallowed NAREFN at its edge must not grant.
+        let units2 = vec![
+            Unit {
+                id: 1,
+                side: SIDE_PLAYER,
+                x: 6,
+                y: 9,
+                hp: 100,
+                kind: KIND_TANK,
+            },
+            Unit {
+                id: 2,
+                side: SIDE_PLAYER,
+                x: 2,
+                y: 2,
+                hp: 800,
+                kind: KIND_BASE,
+            },
+            Unit {
+                id: 3,
+                side: SIDE_PLAYER,
+                x: 2,
+                y: 8,
+                hp: 800,
+                kind: KIND_BASE,
+            },
+        ];
+        let mut b2 = open_battle(units2);
+        b2.set_campaign(true);
+        let before2 = b2.credits();
+        let mut harvest2 = Harvest::new(&[]);
+        harvest2.miners.insert(1, {
+            let mut m = Miner::new(
+                6,
+                9,
+                0,
+                SIDE_PLAYER,
+                Some(MinerProfile {
+                    storage: 2,
+                    teleporter: false,
+                    max_recall: 50,
+                }),
+            );
+            m.cargo = 40;
+            m.loads = 2;
+            m.phase = Phase::Unloading;
+            m.target_ref = Some((2, 8));
+            m
+        });
+        harvest2.tick(&mut b2, &rules, &meta);
+        assert_eq!(b2.credits(), before2, "disallowed NAREFN must not grant");
+        assert_eq!(harvest2.miners.get(&1).map(|m| m.cargo), Some(40));
     }
 }

@@ -702,8 +702,37 @@ impl Mission {
             &self.owner_by_unit,
             &self.house_pop_index,
         );
-        self.scripted
-            .tick_with_targets(battle, &mut self.locals, &self.world.building_ordinals);
+        let tick = battle.tick_count();
+        let Mission {
+            scripted,
+            locals,
+            world,
+            owner_by_unit,
+            flashes,
+            cues,
+            cue_seq,
+            house_by_id,
+            house_pop_index,
+            player_keys,
+            ally_keys,
+            ..
+        } = self;
+        scripted.tick_with_targets(
+            battle,
+            locals,
+            &world.building_ordinals,
+            &mut scripts::ScriptFx {
+                owner_by_unit,
+                flashes,
+                cues,
+                cue_seq,
+                tick,
+                house_by_id,
+                house_pop_index,
+                player_keys,
+                ally_keys,
+            },
+        );
     }
 
     /// Bind a battle unit id to a map House name for DestroyedAll* conditions.
@@ -5059,5 +5088,359 @@ mod tests {
             mission.status().texts.iter().any(|t| t == "NEAR_OK"),
             "real EnterTile near waypoint must fire"
         );
+    }
+
+    #[test]
+    fn tick_teams_change_house_center_view_and_flash_via_mission_entry() {
+        let secs = sections(&[
+            ("Basic", &[("Player", "Greece")]),
+            ("Greece", &[("Country", "Greeks"), ("Allies", "Greece")]),
+            ("Soviets", &[("Country", "Russians"), ("Allies", "Soviets")]),
+            ("Cuba", &[("Country", "Consortium"), ("Allies", "Soviets")]),
+            (
+                "Houses",
+                &[("0", "Greece"), ("1", "Soviets"), ("2", "Cuba")],
+            ),
+            ("ScriptTypes", &[("0", "scTeam")]),
+            (
+                "scTeam",
+                &[
+                    ("0", "34,4"), // CenterViewOnTeam
+                    ("1", "50,9"), // Flash
+                    ("2", "20,2"), // ChangeHouse → Cuba (same side, different House)
+                    ("3", "5,2"),  // stay live for snapshot
+                ],
+            ),
+            ("TeamTypes", &[("0", "tm")]),
+            ("tm", &[("Script", "scTeam")]),
+        ]);
+        let mut mission = Mission::new(&secs);
+        let group = mission.scripted.start("tm", 1);
+        assert_ne!(group, 0);
+        let mut battle = rera21_sim::battle::Battle::new(
+            20,
+            20,
+            vec![
+                rera21_sim::battle::Unit {
+                    id: 1,
+                    side: 1,
+                    x: 6,
+                    y: 5,
+                    hp: rera21_sim::battle::default_hp(rera21_sim::battle::KIND_INFANTRY),
+                    kind: rera21_sim::battle::KIND_INFANTRY,
+                },
+                rera21_sim::battle::Unit {
+                    id: 2,
+                    side: 1,
+                    x: 7,
+                    y: 5,
+                    hp: rera21_sim::battle::default_hp(rera21_sim::battle::KIND_INFANTRY),
+                    kind: rera21_sim::battle::KIND_INFANTRY,
+                },
+            ],
+            vec![false; 20 * 20],
+        );
+        battle.set_campaign(true);
+        mission.bind_arrival(group, 1);
+        mission.bind_arrival(group, 2);
+        mission.register_owner(1, "Soviets");
+        mission.register_owner(2, "Soviets");
+
+        let tick = battle.tick_count();
+        mission.tick_teams(&mut battle);
+
+        let cues = &mission.status().cues;
+        assert_eq!(cues.len(), 1);
+        assert_eq!(cues[0].kind, 48);
+        assert_eq!(cues[0].value, "4");
+        assert_eq!(cues[0].x, Some(6));
+        assert_eq!(cues[0].y, Some(5));
+
+        assert_eq!(mission.flash_until(1), tick.saturating_add(9));
+        assert_eq!(mission.flash_until(2), tick.saturating_add(9));
+        assert!(mission.owns(1, "Cuba"));
+        assert!(mission.owns(2, "Cuba"));
+        assert_eq!(battle.units().iter().find(|u| u.id == 1).unwrap().side, 1);
+        assert!(mission.scripted.busy(1));
+        assert!(mission.scripted.group_alive(group));
+    }
+
+    #[test]
+    fn tick_teams_flash_param_zero_arms_click_pulse_not_map_duration() {
+        // Script 50 with param 0: one snapshot click pulse (exclusive end tick+1).
+        // Must not follow map actions 104/131 (positive duration only / no-op on 0).
+        // Instance-bound limiting is covered in scripts tests; this gates the Mission entry.
+        let secs = sections(&[
+            ("Basic", &[("Player", "Greece")]),
+            ("Greece", &[("Country", "Greeks"), ("Allies", "Greece")]),
+            ("Soviets", &[("Country", "Russians"), ("Allies", "Soviets")]),
+            ("Houses", &[("0", "Greece"), ("1", "Soviets")]),
+            ("ScriptTypes", &[("0", "scPulse")]),
+            ("scPulse", &[("0", "50,0"), ("1", "5,2")]),
+            ("TeamTypes", &[("0", "tm")]),
+            ("tm", &[("Script", "scPulse")]),
+        ]);
+        let mut mission = Mission::new(&secs);
+        let pulse_g = mission.scripted.start("tm", 1);
+        assert_ne!(pulse_g, 0);
+        let mut battle = rera21_sim::battle::Battle::new(
+            20,
+            20,
+            vec![
+                rera21_sim::battle::Unit {
+                    id: 1,
+                    side: 1,
+                    x: 4,
+                    y: 4,
+                    hp: rera21_sim::battle::default_hp(rera21_sim::battle::KIND_INFANTRY),
+                    kind: rera21_sim::battle::KIND_INFANTRY,
+                },
+                rera21_sim::battle::Unit {
+                    id: 2,
+                    side: 1,
+                    x: 5,
+                    y: 4,
+                    hp: rera21_sim::battle::default_hp(rera21_sim::battle::KIND_INFANTRY),
+                    kind: rera21_sim::battle::KIND_INFANTRY,
+                },
+            ],
+            vec![false; 20 * 20],
+        );
+        battle.set_campaign(true);
+        mission.bind_arrival(pulse_g, 1);
+        mission.bind_arrival(pulse_g, 2);
+        mission.register_owner(1, "Soviets");
+        mission.register_owner(2, "Soviets");
+
+        let tick = battle.tick_count();
+        mission.tick_teams(&mut battle);
+
+        assert_eq!(mission.flash_until(1), tick.saturating_add(1));
+        assert_eq!(mission.flash_until(2), tick.saturating_add(1));
+        assert_eq!(mission.flash_until(99), 0, "unbound id stays dark");
+        assert!(
+            mission.status().cues.is_empty(),
+            "param-0 flash must not emit coordinate cues"
+        );
+    }
+
+    #[test]
+    fn tick_teams_change_house_sees_late_register_slot_and_exact_owner() {
+        // Simulates house_by_id ahead of pop slots (countries resolve / late register):
+        // copied Teams tables would miss the new slot; ScriptFx borrows Mission truth.
+        let secs = sections(&[
+            ("Basic", &[("Player", "Greece")]),
+            ("Greece", &[("Country", "Greeks"), ("Allies", "Greece")]),
+            ("Soviets", &[("Country", "Russians"), ("Allies", "Soviets")]),
+            ("Houses", &[("0", "Greece"), ("1", "Soviets")]),
+            ("ScriptTypes", &[("0", "scLate")]),
+            (
+                "scLate",
+                &[
+                    ("0", "20,9"), // ChangeHouse → LateHouse (id injected below)
+                    ("1", "5,2"),
+                ],
+            ),
+            ("TeamTypes", &[("0", "tm")]),
+            ("tm", &[("Script", "scLate")]),
+        ]);
+        let mut mission = Mission::new(&secs);
+        // House id present, but no pop slot until late register_owner.
+        mission.house_by_id.insert(9, "LATEHOUSE".into());
+
+        let group = mission.scripted.start("tm", 1);
+        assert_ne!(group, 0);
+        let mut battle = rera21_sim::battle::Battle::new(
+            20,
+            20,
+            vec![
+                rera21_sim::battle::Unit {
+                    id: 1,
+                    side: 1,
+                    x: 4,
+                    y: 4,
+                    hp: rera21_sim::battle::default_hp(rera21_sim::battle::KIND_INFANTRY),
+                    kind: rera21_sim::battle::KIND_INFANTRY,
+                },
+                rera21_sim::battle::Unit {
+                    id: 2,
+                    side: 1,
+                    x: 5,
+                    y: 4,
+                    hp: rera21_sim::battle::default_hp(rera21_sim::battle::KIND_INFANTRY),
+                    kind: rera21_sim::battle::KIND_INFANTRY,
+                },
+            ],
+            vec![false; 20 * 20],
+        );
+        battle.set_campaign(true);
+        mission.bind_arrival(group, 1);
+        mission.bind_arrival(group, 2);
+        mission.register_owner(1, "Soviets");
+        mission.register_owner(2, "Soviets");
+        let soviets_slot = *mission.owner_by_unit.get(&1).expect("soviets owner");
+
+        // Unrecognized target (id 9 has no pop slot yet): owners and side stay put.
+        mission.tick_teams(&mut battle);
+        assert_eq!(mission.owner_by_unit.get(&1), Some(&soviets_slot));
+        assert_eq!(mission.owner_by_unit.get(&2), Some(&soviets_slot));
+        assert_eq!(battle.units().iter().find(|u| u.id == 1).unwrap().side, 1);
+        assert!(
+            mission.scripted.group_alive(group),
+            "unresolved ChangeHouse still advances into Guard"
+        );
+
+        // Late register creates the valid slot; next instance must see Mission truth.
+        mission.register_owner(3, "LateHouse");
+        let late_slot = *mission
+            .house_pop_index
+            .get("LATEHOUSE")
+            .expect("late pop slot");
+        assert_ne!(late_slot, soviets_slot);
+
+        let again = mission.scripted.start("tm", 1);
+        assert_ne!(again, 0);
+        battle = rera21_sim::battle::Battle::new(
+            20,
+            20,
+            vec![
+                rera21_sim::battle::Unit {
+                    id: 11,
+                    side: 1,
+                    x: 6,
+                    y: 6,
+                    hp: rera21_sim::battle::default_hp(rera21_sim::battle::KIND_INFANTRY),
+                    kind: rera21_sim::battle::KIND_INFANTRY,
+                },
+                rera21_sim::battle::Unit {
+                    id: 12,
+                    side: 1,
+                    x: 7,
+                    y: 6,
+                    hp: rera21_sim::battle::default_hp(rera21_sim::battle::KIND_INFANTRY),
+                    kind: rera21_sim::battle::KIND_INFANTRY,
+                },
+            ],
+            vec![false; 20 * 20],
+        );
+        battle.set_campaign(true);
+        mission.bind_arrival(again, 11);
+        mission.bind_arrival(again, 12);
+        mission.register_owner(11, "Soviets");
+        mission.register_owner(12, "Soviets");
+
+        // Exact owner: only bound members move to the late slot; same-side transfer.
+        mission.tick_teams(&mut battle);
+        assert_eq!(mission.owner_by_unit.get(&11), Some(&late_slot));
+        assert_eq!(mission.owner_by_unit.get(&12), Some(&late_slot));
+        assert!(mission.owns(11, "LateHouse"));
+        assert!(mission.owns(12, "LateHouse"));
+        assert_eq!(
+            battle.units().iter().find(|u| u.id == 11).unwrap().side,
+            1,
+            "LateHouse is non-player → enemy side retained"
+        );
+        // Prior instance owners untouched by the second team's ChangeHouse.
+        assert_eq!(mission.owner_by_unit.get(&1), Some(&soviets_slot));
+        assert_eq!(mission.owner_by_unit.get(&2), Some(&soviets_slot));
+        assert!(mission.scripted.busy(11));
+    }
+
+    #[test]
+    fn tick_teams_enter_nearest_occupiable_via_mission_entry() {
+        let secs = sections(&[
+            ("Basic", &[("Player", "Greece")]),
+            ("Greece", &[("Country", "Greeks"), ("Allies", "Greece")]),
+            ("Soviets", &[("Country", "Russians"), ("Allies", "Soviets")]),
+            ("Houses", &[("0", "Greece"), ("1", "Soviets")]),
+            ("ScriptTypes", &[("0", "scEnter")]),
+            (
+                "scEnter",
+                &[
+                    ("0", "64,0"), // EnterNearestOccupiableBuilding
+                    ("1", "39,5"),
+                ],
+            ),
+            ("TeamTypes", &[("0", "tm")]),
+            ("tm", &[("Script", "scEnter")]),
+        ]);
+        let mut mission = Mission::new(&secs);
+        let group = mission.scripted.start("tm", 1);
+        assert_ne!(group, 0);
+        let mut battle = rera21_sim::battle::Battle::new(
+            20,
+            20,
+            vec![
+                rera21_sim::battle::Unit {
+                    id: 10,
+                    side: rera21_sim::battle::SIDE_NEUTRAL,
+                    x: 5,
+                    y: 5,
+                    hp: rera21_sim::battle::default_hp(rera21_sim::battle::KIND_BASE),
+                    kind: rera21_sim::battle::KIND_BASE,
+                },
+                rera21_sim::battle::Unit {
+                    id: 1,
+                    side: 1,
+                    x: 4,
+                    y: 5,
+                    hp: rera21_sim::battle::default_hp(rera21_sim::battle::KIND_INFANTRY),
+                    kind: rera21_sim::battle::KIND_INFANTRY,
+                },
+                rera21_sim::battle::Unit {
+                    id: 2,
+                    side: 1,
+                    x: 6,
+                    y: 5,
+                    hp: rera21_sim::battle::default_hp(rera21_sim::battle::KIND_INFANTRY),
+                    kind: rera21_sim::battle::KIND_INFANTRY,
+                },
+            ],
+            vec![false; 20 * 20],
+        );
+        battle.set_campaign(true);
+        assert!(battle.configure_quarters(
+            10,
+            rera21_sim::battle::Quarters {
+                capacity: 2,
+                map_garrison: true,
+                red_percent: 25,
+                ..rera21_sim::battle::Quarters::default()
+            },
+        ));
+        assert!(battle.configure_quarters(
+            1,
+            rera21_sim::battle::Quarters {
+                occupier: true,
+                ..rera21_sim::battle::Quarters::default()
+            },
+        ));
+        assert!(battle.configure_quarters(
+            2,
+            rera21_sim::battle::Quarters {
+                occupier: true,
+                ..rera21_sim::battle::Quarters::default()
+            },
+        ));
+        mission.bind_arrival(group, 1);
+        mission.bind_arrival(group, 2);
+        mission.register_owner(1, "Soviets");
+        mission.register_owner(2, "Soviets");
+
+        mission.tick_teams(&mut battle);
+        assert_eq!(battle.garrison_target_of(1), Some(10));
+        assert_eq!(battle.garrison_target_of(2), Some(10));
+        assert!(
+            !mission.scripted.group_alive(group),
+            "all members detached → instance released"
+        );
+        assert!(!mission.scripted.busy(1));
+        assert!(!mission.scripted.busy(2));
+        // Player garrison auth stays closed for enemy occupants.
+        assert!(!battle.can_garrison(&[1], 10));
+        battle.tick();
+        assert!(battle.is_carried(1));
+        assert!(battle.is_carried(2));
+        assert_eq!(battle.units().iter().find(|u| u.id == 10).unwrap().side, 1);
     }
 }

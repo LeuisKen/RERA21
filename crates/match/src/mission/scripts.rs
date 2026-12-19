@@ -7,7 +7,7 @@ mod objectives;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use rera21_sim::battle::{
-    Battle, KIND_BASE, KIND_INFANTRY, KIND_TANK, SIDE_ALLY, SIDE_ENEMY, SIDE_PLAYER,
+    Battle, KIND_BASE, KIND_INFANTRY, KIND_TANK, SIDE_ALLY, SIDE_ENEMY, SIDE_NEUTRAL, SIDE_PLAYER,
     TICKS_PER_SECOND,
 };
 
@@ -32,16 +32,76 @@ const ACT_LOAD: u32 = 14;
 const ACT_PATROL: u32 = 16;
 const ACT_CHANGE_SCRIPT: u32 = 17;
 const ACT_CHANGE_TEAM: u32 = 18;
+const ACT_CHANGE_HOUSE: u32 = 20;
+const ACT_CENTER_VIEW: u32 = 34;
 const ACT_DELETE_TEAM: u32 = 37;
 const ACT_SET_LOCAL: u32 = 39;
 const ACT_CLEAR_LOCAL: u32 = 40;
 const ACT_ATTACK_ENEMY_BUILDING: u32 = 46;
 const ACT_MOVE_ENEMY_BUILDING: u32 = 47;
 const ACT_SUCCESS: u32 = 49;
+const ACT_FLASH: u32 = 50;
 const ACT_GATHER_ENEMY: u32 = 53;
 const ACT_GATHER_BASE: u32 = 54;
 const ACT_MOVE_OWN_BUILDING: u32 = 58;
 const ACT_ATTACK_BUILDING_WP: u32 = 59;
+/// EnterNearestOccupiableBuilding — not 60–63 (grinder / bunker / reactor / battle bunker).
+const ACT_ENTER_NEAREST: u32 = 64;
+
+/// Mission flash / cue / owner / House tables borrowed for one `tick_teams` pass.
+/// House maps are Mission truth for the ScriptFx lifetime — no Teams-side copies.
+pub(super) struct ScriptFx<'a> {
+    pub owner_by_unit: &'a mut HashMap<u32, usize>,
+    pub flashes: &'a mut super::flashes::Flashes,
+    pub cues: &'a mut Vec<super::MissionCue>,
+    pub cue_seq: &'a mut u32,
+    pub tick: u32,
+    pub house_by_id: &'a HashMap<i64, String>,
+    pub house_pop_index: &'a HashMap<String, usize>,
+    pub player_keys: &'a HashSet<String>,
+    pub ally_keys: &'a HashSet<String>,
+}
+
+impl ScriptFx<'_> {
+    fn push_camera_cue(&mut self, speed: i32, x: i32, y: i32) {
+        // Trigger action 48 path: kind + speed value + cell; fog-safe presentation only.
+        *self.cue_seq = self.cue_seq.saturating_add(1);
+        self.cues.push(super::MissionCue {
+            seq: *self.cue_seq,
+            tick: self.tick,
+            kind: 48,
+            value: speed.to_string(),
+            x: Some(x),
+            y: Some(y),
+            duration: None,
+        });
+        while self.cues.len() > 32 {
+            self.cues.remove(0);
+        }
+    }
+
+    /// Same polarity as `effects::effect_side` / `Mission::side_of` for ChangeHouse.
+    fn house_side(&self, owner: &str) -> u8 {
+        let key = normalize(owner);
+        if key == "NEUTRAL" || key == "SPECIAL" {
+            // effects.rs SIDE_NON_ENEMY == SIDE_ALLY
+            SIDE_ALLY
+        } else if self.player_keys.contains(&key) {
+            SIDE_PLAYER
+        } else if self.ally_keys.contains(&key) {
+            SIDE_ALLY
+        } else {
+            SIDE_ENEMY
+        }
+    }
+
+    fn resolve_house(&self, house_id: i64) -> Option<(usize, u8)> {
+        let owner = self.house_by_id.get(&house_id)?;
+        let slot = *self.house_pop_index.get(&normalize(owner))?;
+        let side = self.house_side(owner);
+        Some((slot, side))
+    }
+}
 
 #[derive(Clone)]
 struct ScriptDef {
@@ -344,7 +404,25 @@ impl Teams {
     #[cfg(test)]
     pub(super) fn tick(&mut self, battle: &mut Battle, locals: &mut HashMap<u32, bool>) {
         let empty = HashMap::new();
-        self.tick_with_targets(battle, locals, &empty);
+        let empty_by_id: HashMap<i64, String> = HashMap::new();
+        let empty_pop: HashMap<String, usize> = HashMap::new();
+        let empty_keys = HashSet::new();
+        let mut owner_by_unit = HashMap::new();
+        let mut flashes = super::flashes::Flashes::new();
+        let mut cues = Vec::new();
+        let mut cue_seq = 0u32;
+        let mut fx = ScriptFx {
+            owner_by_unit: &mut owner_by_unit,
+            flashes: &mut flashes,
+            cues: &mut cues,
+            cue_seq: &mut cue_seq,
+            tick: battle.tick_count(),
+            house_by_id: &empty_by_id,
+            house_pop_index: &empty_pop,
+            player_keys: &empty_keys,
+            ally_keys: &empty_keys,
+        };
+        self.tick_with_targets(battle, locals, &empty, &mut fx);
     }
 
     pub(super) fn tick_with_targets(
@@ -352,6 +430,7 @@ impl Teams {
         battle: &mut Battle,
         locals: &mut HashMap<u32, bool>,
         ordinals: &HashMap<u32, usize>,
+        fx: &mut ScriptFx<'_>,
     ) {
         self.prune_members(battle);
         self.scratch_ids.clear();
@@ -361,7 +440,7 @@ impl Teams {
             let mut steps = 0u32;
             while steps < MAX_STEPS_PER_TICK {
                 steps = steps.saturating_add(1);
-                let cont = self.step_group(group_id, battle, locals, ordinals);
+                let cont = self.step_group(group_id, battle, locals, ordinals, fx);
                 if !cont {
                     break;
                 }
@@ -441,6 +520,7 @@ impl Teams {
         battle: &mut Battle,
         locals: &mut HashMap<u32, bool>,
         ordinals: &HashMap<u32, usize>,
+        fx: &mut ScriptFx<'_>,
     ) -> bool {
         // Full reinforcement: one instant load once members exist, before any line.
         let (preload, preload_side) = {
@@ -895,6 +975,73 @@ impl Teams {
                 self.apply_change_team(group_id, action.param, battle, side);
                 false
             }
+            ACT_CHANGE_HOUSE => {
+                // Real campaign house transfer: scenario_transfer + owner register.
+                // Do not detach_orders (finish_transfer would unload this script).
+                // Same owner / invalid house id still advances so the line completes
+                // and frees TeamType.Max on the final line for continuous replacements.
+                self.apply_change_house(group_id, action.param, battle, fx);
+                true
+            }
+            ACT_CENTER_VIEW => {
+                // Leader-once in the group interpreter: first living bound member cell
+                // + speed param into presentation cue kind 48 (MoveCamera path).
+                if self.load_bound_members(group_id) {
+                    let members = std::mem::take(&mut self.scratch_members);
+                    let anchor = first_living_cell(battle, &members);
+                    self.scratch_members = members;
+                    if let Some((x, y)) = anchor {
+                        fx.push_camera_cue(action.param, x, y);
+                    }
+                }
+                if let Some(g) = self.groups.get_mut(&group_id) {
+                    g.index = index.saturating_add(1);
+                    g.phase = Phase::Ready;
+                }
+                true
+            }
+            ACT_FLASH => {
+                // Instance members only (not other same-TeamType groups); fog-safe
+                // flash_until, never a hidden-unit coordinate array cue.
+                // Param 0: one click pulse via snapshot (exclusive end tick+1), not map
+                // 104/131 positive-duration flash. Positive param keeps authored length.
+                if self.load_bound_members(group_id) {
+                    let members = std::mem::take(&mut self.scratch_members);
+                    self.scratch_ids.clear();
+                    {
+                        let units = battle.units();
+                        for &uid in &members {
+                            if battle.is_carried(uid) {
+                                continue;
+                            }
+                            let alive = units
+                                .binary_search_by_key(&uid, |u| u.id)
+                                .ok()
+                                .is_some_and(|i| units[i].hp > 0);
+                            if alive {
+                                self.scratch_ids.push(uid);
+                            }
+                        }
+                    }
+                    if action.param >= 0 {
+                        let duration = if action.param > 0 {
+                            (action.param as u32).min(3600)
+                        } else {
+                            1
+                        };
+                        let ids = std::mem::take(&mut self.scratch_ids);
+                        fx.flashes.flash_ids(&ids, fx.tick, duration);
+                        self.scratch_ids = ids;
+                    }
+                    self.scratch_members = members;
+                    self.scratch_ids.clear();
+                }
+                if let Some(g) = self.groups.get_mut(&group_id) {
+                    g.index = index.saturating_add(1);
+                    g.phase = Phase::Ready;
+                }
+                true
+            }
             ACT_ATTACK_ENEMY_BUILDING | ACT_ATTACK_BUILDING_WP => {
                 if !self.load_members(group_id) {
                     if let Some(g) = self.groups.get_mut(&group_id) {
@@ -967,6 +1114,10 @@ impl Teams {
                     }
                 }
             }
+            ACT_ENTER_NEAREST => {
+                self.apply_enter_nearest(group_id, battle, side, fx);
+                false
+            }
             _ => {
                 if let Some(g) = self.groups.get_mut(&group_id) {
                     g.index = index.saturating_add(1);
@@ -1009,6 +1160,147 @@ impl Teams {
             g.snap_carriers.clear();
             g.snap_passengers.clear();
         }
+    }
+
+    /// ChangeHouse (20): transfer bound living members to the House id when it
+    /// resolves and differs from the current owner. Keeps script membership and
+    /// advances so a one-line ChangeHouse still releases the instance.
+    fn apply_change_house(
+        &mut self,
+        group_id: u32,
+        param: i32,
+        battle: &mut Battle,
+        fx: &mut ScriptFx<'_>,
+    ) {
+        let resolved = fx.resolve_house(param as i64);
+
+        if let Some((slot, new_side)) = resolved {
+            self.scratch_ids.clear();
+            if self.load_bound_members(group_id) {
+                let members = std::mem::take(&mut self.scratch_members);
+                {
+                    let units = battle.units();
+                    for &uid in &members {
+                        let alive = units
+                            .binary_search_by_key(&uid, |u| u.id)
+                            .ok()
+                            .is_some_and(|i| units[i].hp > 0);
+                        if !alive {
+                            continue;
+                        }
+                        // Exact House identity: same side + different House still transfers.
+                        if fx.owner_by_unit.get(&uid).copied() == Some(slot) {
+                            continue;
+                        }
+                        self.scratch_ids.push(uid);
+                    }
+                }
+                if !self.scratch_ids.is_empty() {
+                    let ids = std::mem::take(&mut self.scratch_ids);
+                    // scenario_transfer clears stale orders; do not detach script binding.
+                    let transferred = battle.scenario_transfer(&ids, new_side);
+                    for &id in &transferred {
+                        // Owner register without detach_orders (keeps script binding).
+                        fx.owner_by_unit.insert(id, slot);
+                    }
+                    if !transferred.is_empty() {
+                        if let Some(g) = self.groups.get_mut(&group_id) {
+                            g.side = new_side;
+                        }
+                    }
+                    self.scratch_ids = ids;
+                }
+                self.scratch_members = members;
+            }
+            self.scratch_ids.clear();
+        }
+
+        if let Some(g) = self.groups.get_mut(&group_id) {
+            g.index = g.index.saturating_add(1);
+            g.phase = Phase::Ready;
+        }
+    }
+
+    /// EnterNearestOccupiableBuilding (64): each living member independently picks a
+    /// globally admissible shelter by foundation-center distance (larger id wins ties),
+    /// issues a real walk-in garrison order, and detaches on success. Members without a
+    /// target cancel prior orders, wait one tick, then continue to the next line. An
+    /// emptied instance releases TeamType.Max.
+    ///
+    /// TODO(compat): YR Ready/warp/playfield gates, morph/deploy-before-enter, and exact
+    /// native height in rescue coords are not modelled; House re-check at embark stays
+    /// side-based inside the sim (owner_by_unit equality is enforced here at issue time).
+    fn apply_enter_nearest(
+        &mut self,
+        group_id: u32,
+        battle: &mut Battle,
+        side: u8,
+        fx: &mut ScriptFx<'_>,
+    ) {
+        if !self.load_bound_members(group_id) {
+            if let Some(g) = self.groups.get_mut(&group_id) {
+                g.done = true;
+            }
+            return;
+        }
+        let members = std::mem::take(&mut self.scratch_members);
+        self.scratch_ids.clear();
+        // Reuse emptied scratch_members as the remain buffer (no third Vec).
+        for &uid in &members {
+            let alive = {
+                let units = battle.units();
+                units
+                    .binary_search_by_key(&uid, |u| u.id)
+                    .ok()
+                    .is_some_and(|i| units[i].hp > 0)
+            };
+            if !alive || battle.is_carried(uid) {
+                continue;
+            }
+            match find_nearest_occupiable(battle, fx, uid) {
+                Some(target) if battle.script_garrison(uid, target) => {
+                    self.scratch_ids.push(uid);
+                }
+                _ => {
+                    self.scratch_members.push(uid);
+                }
+            }
+        }
+        let entered = std::mem::take(&mut self.scratch_ids);
+        let mut remain = std::mem::take(&mut self.scratch_members);
+        if !entered.is_empty() {
+            self.detach(&entered);
+        }
+        // Return scratch_ids after take so capacity is not discarded.
+        self.scratch_ids = entered;
+        self.scratch_ids.clear();
+        self.scratch_members = members;
+
+        if remain.is_empty() {
+            if let Some(g) = self.groups.get_mut(&group_id) {
+                if g.members.is_empty() {
+                    g.done = true;
+                } else {
+                    // Detached successes only; advance past this line for any stray binds.
+                    g.index = g.index.saturating_add(1);
+                    g.phase = Phase::Ready;
+                }
+            }
+            // Reclaim empty remain alloc into scratch_ids.
+            self.scratch_ids.append(&mut remain);
+            self.scratch_ids.clear();
+            return;
+        }
+
+        // No target: cancel old commands (clears garrison_target via script_stop).
+        battle.script_stop(side, &remain);
+        let end_tick = battle.tick_count().saturating_add(1);
+        if let Some(g) = self.groups.get_mut(&group_id) {
+            g.phase = Phase::Guarding { end_tick };
+        }
+        // Reclaim remain alloc into scratch_ids after stop consumes the ids.
+        self.scratch_ids.append(&mut remain);
+        self.scratch_ids.clear();
     }
 
     /// ChangeTeam (18): replace TeamTypes by list index; transfer living same-side members.
@@ -1177,6 +1469,119 @@ impl Teams {
     }
 }
 
+/// Pick the nearest admissible shelter for script 64. One roster pass; scalar best only.
+fn find_nearest_occupiable(battle: &Battle, fx: &ScriptFx<'_>, unit_id: u32) -> Option<u32> {
+    let units = battle.units();
+    let ui = units.binary_search_by_key(&unit_id, |u| u.id).ok()?;
+    if units[ui].hp <= 0 {
+        return None;
+    }
+    let origin = rescue_center(battle, &units[ui]);
+    let mut best_id: Option<u32> = None;
+    let mut best_dist = u32::MAX;
+    for b in units {
+        if b.hp <= 0 || b.kind != KIND_BASE || b.id == unit_id {
+            continue;
+        }
+        if !script_building_owner_ok(battle, fx, unit_id, b.id, b.side) {
+            continue;
+        }
+        if !battle.script_garrison_ok(unit_id, b.id) {
+            continue;
+        }
+        let dist = native_team_distance(origin, rescue_center(battle, b));
+        let take = match best_id {
+            None => true,
+            Some(cur) => dist < best_dist || (dist == best_dist && b.id > cur),
+        };
+        if take {
+            best_id = Some(b.id);
+            best_dist = dist;
+        }
+    }
+    best_id
+}
+
+/// Same owner via `owner_by_unit`, or neutral/passive building. Never guess unknown owners.
+fn script_building_owner_ok(
+    battle: &Battle,
+    fx: &ScriptFx<'_>,
+    unit_id: u32,
+    building_id: u32,
+    building_side: u8,
+) -> bool {
+    if building_side == SIDE_NEUTRAL {
+        return first_cargo_owner_ok(battle, fx, unit_id, building_id);
+    }
+    let (Some(u_own), Some(b_own)) = (
+        fx.owner_by_unit.get(&unit_id).copied(),
+        fx.owner_by_unit.get(&building_id).copied(),
+    ) else {
+        return false;
+    };
+    if u_own != b_own {
+        return false;
+    }
+    first_cargo_owner_ok(battle, fx, unit_id, building_id)
+}
+
+fn first_cargo_owner_ok(
+    battle: &Battle,
+    fx: &ScriptFx<'_>,
+    unit_id: u32,
+    building_id: u32,
+) -> bool {
+    let Some((_, pass)) = battle
+        .passengers()
+        .find(|(c, u)| *c == building_id && u.hp > 0)
+    else {
+        return true;
+    };
+    match (
+        fx.owner_by_unit.get(&unit_id).copied(),
+        fx.owner_by_unit.get(&pass.id).copied(),
+    ) {
+        (Some(a), Some(b)) => a == b,
+        // Occupied shelter without known House identities: do not guess.
+        _ => false,
+    }
+}
+
+/// Foundation / cell center in leptons: `x*256 + w*128` (Building center offset +
+/// tile origin). Infantry uses the same 1×1 cell-center formula.
+/// TODO(compat): terrain height (*104 tile height) and infantry subcell offsets
+/// are not modelled; replace when nativeRescueObjectCoords height/subcell land.
+fn rescue_center(battle: &Battle, u: &rera21_sim::battle::Unit) -> (i32, i32, i32) {
+    let (w, h) = if u.kind == KIND_BASE {
+        battle.structure_size(u.id).unwrap_or((1, 1))
+    } else {
+        (1, 1)
+    };
+    let cx =
+        u.x.saturating_mul(256)
+            .saturating_add(w.saturating_mul(128));
+    let cy =
+        u.y.saturating_mul(256)
+            .saturating_add(h.saturating_mul(128));
+    (cx, cy, 0)
+}
+
+fn native_team_distance(from: (i32, i32, i32), to: (i32, i32, i32)) -> u32 {
+    let dx = i64::from(to.0).saturating_sub(i64::from(from.0));
+    let dy = i64::from(to.1).saturating_sub(i64::from(from.1));
+    let dz = i64::from(to.2).saturating_sub(i64::from(from.2));
+    let sq = dx
+        .saturating_mul(dx)
+        .saturating_add(dy.saturating_mul(dy))
+        .saturating_add(dz.saturating_mul(dz));
+    if sq <= 0 {
+        return 0;
+    }
+    // TODO(compat): nativeSqrtApprox (float-bit chopped root) not modelled;
+    // std integer isqrt until the approx table/bit path is wired.
+    (sq as u64).isqrt() as u32
+}
+
 fn team_all_idle(battle: &Battle, members: &[u32]) -> bool {
     if members.is_empty() {
         return false;
@@ -1255,12 +1660,23 @@ fn pick_waypoint_enemy(battle: &Battle, side: u8, x: i32, y: i32) -> Option<u32>
 }
 
 pub(super) fn team_anchor(battle: &Battle, members: &[u32]) -> (i32, i32) {
+    first_living_cell(battle, members).unwrap_or((0, 0))
+}
+
+/// First living on-map member cell (CenterViewOnTeam leader tile).
+fn first_living_cell(battle: &Battle, members: &[u32]) -> Option<(i32, i32)> {
+    let units = battle.units();
     for &id in members {
-        if let Some(u) = battle.units().iter().find(|u| u.id == id && u.hp > 0) {
-            return (u.x, u.y);
+        if battle.is_carried(id) {
+            continue;
+        }
+        if let Ok(i) = units.binary_search_by_key(&id, |u| u.id) {
+            if units[i].hp > 0 {
+                return Some((units[i].x, units[i].y));
+            }
         }
     }
-    (0, 0)
+    None
 }
 
 struct SectionIndex<'a> {
@@ -2172,5 +2588,951 @@ mod tests {
         assert!(activate_held_script(&mut teams, group));
         teams.tick(&mut battle, &mut locals);
         assert_eq!(locals.get(&11), Some(&true));
+    }
+
+    fn run_fx(
+        teams: &mut Teams,
+        battle: &mut Battle,
+        locals: &mut HashMap<u32, bool>,
+        fx: &mut ScriptFx<'_>,
+    ) {
+        let empty = HashMap::new();
+        fx.tick = battle.tick_count();
+        teams.tick_with_targets(battle, locals, &empty, fx);
+    }
+
+    #[test]
+    fn change_house_transfers_same_side_different_house_and_continues() {
+        let secs = sections(&[
+            ("ScriptTypes", &[("0", "sc")]),
+            // ChangeHouse → Cuba, set local, then Guard keeps binding past same-tick release.
+            ("sc", &[("0", "20,2"), ("1", "39,7"), ("2", "5,1")]),
+            ("TeamTypes", &[("0", "tm")]),
+            ("tm", &[("Script", "sc")]),
+        ]);
+        let mut teams = Teams::new(&secs);
+        let mut house_by_id = HashMap::new();
+        house_by_id.insert(1, "SOVIETS".into());
+        house_by_id.insert(2, "CUBA".into());
+        let mut house_pop_index = HashMap::new();
+        house_pop_index.insert("SOVIETS".into(), 0);
+        house_pop_index.insert("CUBA".into(), 1);
+        let player_keys = HashSet::new();
+        let ally_keys = HashSet::new();
+
+        let group = teams.start("tm", SIDE_ENEMY);
+        let mut battle = campaign_battle(vec![
+            unit(1, SIDE_ENEMY, KIND_INFANTRY, 4, 4),
+            unit(2, SIDE_ENEMY, KIND_INFANTRY, 5, 5),
+        ]);
+        teams.attach(group, 1);
+        teams.attach(group, 2);
+
+        let mut owner_by_unit = HashMap::new();
+        owner_by_unit.insert(1, 0);
+        owner_by_unit.insert(2, 0);
+        let mut flashes = super::super::flashes::Flashes::new();
+        let mut cues = Vec::new();
+        let mut cue_seq = 0u32;
+        let mut locals = HashMap::new();
+        {
+            let mut fx = ScriptFx {
+                owner_by_unit: &mut owner_by_unit,
+                flashes: &mut flashes,
+                cues: &mut cues,
+                cue_seq: &mut cue_seq,
+                tick: battle.tick_count(),
+                house_by_id: &house_by_id,
+                house_pop_index: &house_pop_index,
+                player_keys: &player_keys,
+                ally_keys: &ally_keys,
+            };
+            run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
+        };
+
+        assert_eq!(battle.units()[0].side, SIDE_ENEMY);
+        assert_eq!(owner_by_unit.get(&1), Some(&1));
+        assert_eq!(owner_by_unit.get(&2), Some(&1));
+        assert_eq!(locals.get(&7), Some(&true), "must continue to next line");
+        assert!(teams.busy(1));
+        assert_eq!(teams.groups.get(&group).unwrap().side, SIDE_ENEMY);
+
+        // Wait out Guard(1s) so the instance actually releases after the keep-alive line.
+        for _ in 0..(TICKS_PER_SECOND - 1) {
+            battle.tick();
+            let mut fx = ScriptFx {
+                owner_by_unit: &mut owner_by_unit,
+                flashes: &mut flashes,
+                cues: &mut cues,
+                cue_seq: &mut cue_seq,
+                tick: battle.tick_count(),
+                house_by_id: &house_by_id,
+                house_pop_index: &house_pop_index,
+                player_keys: &player_keys,
+                ally_keys: &ally_keys,
+            };
+            run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
+            assert!(teams.busy(1));
+        }
+        battle.tick();
+        {
+            let mut fx = ScriptFx {
+                owner_by_unit: &mut owner_by_unit,
+                flashes: &mut flashes,
+                cues: &mut cues,
+                cue_seq: &mut cue_seq,
+                tick: battle.tick_count(),
+                house_by_id: &house_by_id,
+                house_pop_index: &house_pop_index,
+                player_keys: &player_keys,
+                ally_keys: &ally_keys,
+            };
+            run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
+        };
+        assert!(!teams.busy(1), "guard end must release binding");
+        assert!(!teams.groups.contains_key(&group));
+    }
+
+    #[test]
+    fn change_house_same_owner_or_invalid_still_advances_without_detach() {
+        let secs = sections(&[
+            ("ScriptTypes", &[("0", "sc")]),
+            (
+                "sc",
+                &[
+                    ("0", "20,1"),  // already Soviets
+                    ("1", "20,99"), // invalid house id
+                    ("2", "39,3"),
+                    ("3", "5,1"), // Guard keeps binding past same-tick release
+                ],
+            ),
+            ("TeamTypes", &[("0", "tm")]),
+            ("tm", &[("Script", "sc")]),
+        ]);
+        let mut teams = Teams::new(&secs);
+        let mut house_by_id = HashMap::new();
+        house_by_id.insert(1, "SOVIETS".into());
+        let mut house_pop_index = HashMap::new();
+        house_pop_index.insert("SOVIETS".into(), 0);
+        let player_keys = HashSet::new();
+        let ally_keys = HashSet::new();
+
+        let group = teams.start("tm", SIDE_ENEMY);
+        let mut battle = campaign_battle(vec![unit(1, SIDE_ENEMY, KIND_INFANTRY, 1, 1)]);
+        teams.attach(group, 1);
+
+        let mut owner_by_unit = HashMap::new();
+        owner_by_unit.insert(1, 0);
+        let mut flashes = super::super::flashes::Flashes::new();
+        let mut cues = Vec::new();
+        let mut cue_seq = 0u32;
+        let mut locals = HashMap::new();
+        {
+            let mut fx = ScriptFx {
+                owner_by_unit: &mut owner_by_unit,
+                flashes: &mut flashes,
+                cues: &mut cues,
+                cue_seq: &mut cue_seq,
+                tick: battle.tick_count(),
+                house_by_id: &house_by_id,
+                house_pop_index: &house_pop_index,
+                player_keys: &player_keys,
+                ally_keys: &ally_keys,
+            };
+            run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
+        };
+        assert_eq!(owner_by_unit.get(&1), Some(&0));
+        assert_eq!(locals.get(&3), Some(&true));
+        assert!(teams.busy(1), "script must stay bound");
+
+        // Wait out Guard(1s) so the instance actually releases after the keep-alive line.
+        for _ in 0..(TICKS_PER_SECOND - 1) {
+            battle.tick();
+            let mut fx = ScriptFx {
+                owner_by_unit: &mut owner_by_unit,
+                flashes: &mut flashes,
+                cues: &mut cues,
+                cue_seq: &mut cue_seq,
+                tick: battle.tick_count(),
+                house_by_id: &house_by_id,
+                house_pop_index: &house_pop_index,
+                player_keys: &player_keys,
+                ally_keys: &ally_keys,
+            };
+            run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
+            assert!(teams.busy(1), "script must stay bound");
+        }
+        battle.tick();
+        {
+            let mut fx = ScriptFx {
+                owner_by_unit: &mut owner_by_unit,
+                flashes: &mut flashes,
+                cues: &mut cues,
+                cue_seq: &mut cue_seq,
+                tick: battle.tick_count(),
+                house_by_id: &house_by_id,
+                house_pop_index: &house_pop_index,
+                player_keys: &player_keys,
+                ally_keys: &ally_keys,
+            };
+            run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
+        };
+        assert!(!teams.busy(1), "guard end must release binding");
+        assert!(!teams.groups.contains_key(&group));
+        assert_eq!(owner_by_unit.get(&1), Some(&0));
+    }
+
+    #[test]
+    fn change_house_final_line_releases_for_replacement() {
+        let secs = sections(&[
+            ("ScriptTypes", &[("0", "sc")]),
+            ("sc", &[("0", "20,0")]), // sole line → player house
+            ("TeamTypes", &[("0", "tm")]),
+            ("tm", &[("Script", "sc")]),
+        ]);
+        let mut teams = Teams::new(&secs);
+        let mut house_by_id = HashMap::new();
+        house_by_id.insert(0, "GREECE".into());
+        let mut house_pop_index = HashMap::new();
+        house_pop_index.insert("GREECE".into(), 0);
+        let mut player_keys = HashSet::new();
+        player_keys.insert("GREECE".into());
+        let ally_keys = HashSet::new();
+
+        let first = teams.start("tm", SIDE_ENEMY);
+        let mut battle = campaign_battle(vec![unit(1, SIDE_ENEMY, KIND_INFANTRY, 2, 2)]);
+        teams.attach(first, 1);
+
+        let mut owner_by_unit = HashMap::new();
+        owner_by_unit.insert(1, 1);
+        let mut flashes = super::super::flashes::Flashes::new();
+        let mut cues = Vec::new();
+        let mut cue_seq = 0u32;
+        let mut locals = HashMap::new();
+        {
+            let mut fx = ScriptFx {
+                owner_by_unit: &mut owner_by_unit,
+                flashes: &mut flashes,
+                cues: &mut cues,
+                cue_seq: &mut cue_seq,
+                tick: battle.tick_count(),
+                house_by_id: &house_by_id,
+                house_pop_index: &house_pop_index,
+                player_keys: &player_keys,
+                ally_keys: &ally_keys,
+            };
+            run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
+        };
+        assert!(!teams.busy(1), "final ChangeHouse must free TeamType.Max");
+        assert!(!teams.groups.contains_key(&first));
+        assert_eq!(battle.units()[0].side, SIDE_PLAYER);
+        assert_eq!(owner_by_unit.get(&1), Some(&0));
+
+        // Continuous replacement: a new instance can occupy the freed slot path.
+        let again = teams.start("tm", SIDE_ENEMY);
+        assert_ne!(again, 0);
+        battle = campaign_battle(vec![unit(9, SIDE_ENEMY, KIND_INFANTRY, 3, 3)]);
+        teams.attach(again, 9);
+        owner_by_unit.insert(9, 1);
+        {
+            let mut fx = ScriptFx {
+                owner_by_unit: &mut owner_by_unit,
+                flashes: &mut flashes,
+                cues: &mut cues,
+                cue_seq: &mut cue_seq,
+                tick: battle.tick_count(),
+                house_by_id: &house_by_id,
+                house_pop_index: &house_pop_index,
+                player_keys: &player_keys,
+                ally_keys: &ally_keys,
+            };
+            run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
+        };
+        assert!(!teams.busy(9));
+        assert_eq!(battle.units()[0].side, SIDE_PLAYER);
+    }
+
+    #[test]
+    fn center_view_emits_camera_cue_from_first_living_member() {
+        let secs = sections(&[
+            ("ScriptTypes", &[("0", "sc")]),
+            ("sc", &[("0", "34,5"), ("1", "39,1")]),
+            ("TeamTypes", &[("0", "tm")]),
+            ("tm", &[("Script", "sc")]),
+        ]);
+        let mut teams = Teams::new(&secs);
+        let group = teams.start("tm", SIDE_ENEMY);
+        let mut battle = campaign_battle(vec![
+            unit(1, SIDE_ENEMY, KIND_INFANTRY, 8, 7),
+            unit(2, SIDE_ENEMY, KIND_INFANTRY, 1, 1),
+        ]);
+        teams.attach(group, 1);
+        teams.attach(group, 2);
+        // Leader must be alive before fatal scenario_damage; kill_scenario_ids removes the dead.
+        assert!(
+            battle
+                .units()
+                .iter()
+                .find(|u| u.id == 1)
+                .is_some_and(|u| u.hp > 0),
+            "lead member must be alive before removal"
+        );
+        for _ in 0..20 {
+            battle.scenario_damage(8, 7, 100);
+        }
+        assert!(
+            battle.units().iter().find(|u| u.id == 1).is_none(),
+            "fatal scenario_damage must remove the lead member"
+        );
+        assert_eq!(battle.units().len(), 1, "only the second member remains");
+        assert_eq!(battle.units()[0].id, 2);
+        assert_eq!((battle.units()[0].x, battle.units()[0].y), (1, 1));
+
+        let empty_by_id = HashMap::new();
+        let empty_pop = HashMap::new();
+        let empty_keys = HashSet::new();
+        let mut owner_by_unit = HashMap::new();
+        let mut flashes = super::super::flashes::Flashes::new();
+        let mut cues = Vec::new();
+        let mut cue_seq = 0u32;
+        let mut locals = HashMap::new();
+        {
+            let mut fx = ScriptFx {
+                owner_by_unit: &mut owner_by_unit,
+                flashes: &mut flashes,
+                cues: &mut cues,
+                cue_seq: &mut cue_seq,
+                tick: battle.tick_count(),
+                house_by_id: &empty_by_id,
+                house_pop_index: &empty_pop,
+                player_keys: &empty_keys,
+                ally_keys: &empty_keys,
+            };
+            run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
+        };
+        assert_eq!(cues.len(), 1);
+        assert_eq!(cues[0].kind, 48);
+        assert_eq!(cues[0].value, "5");
+        assert_eq!(cues[0].x, Some(1));
+        assert_eq!(cues[0].y, Some(1));
+        assert_eq!(locals.get(&1), Some(&true));
+    }
+
+    #[test]
+    fn flash_only_current_instance_members_not_sibling_teamtype() {
+        let secs = sections(&[
+            ("ScriptTypes", &[("0", "scFlash"), ("1", "scIdle")]),
+            ("scFlash", &[("0", "50,12"), ("1", "5,5")]),
+            ("scIdle", &[("0", "5,5")]),
+            ("TeamTypes", &[("0", "tm")]),
+            ("tm", &[("Script", "scFlash")]),
+        ]);
+        // Two instances share TeamType id "tm"; only the flashing group's members light up.
+        let mut teams = Teams::new(&secs);
+        let flash_g = teams.start("tm", SIDE_ENEMY);
+        let other_g = {
+            let g = teams.start("tm", SIDE_ENEMY);
+            if let Some(group) = teams.groups.get_mut(&g) {
+                group.script = 1;
+            }
+            g
+        };
+        let mut battle = campaign_battle(vec![
+            unit(1, SIDE_ENEMY, KIND_INFANTRY, 2, 2),
+            unit(2, SIDE_ENEMY, KIND_INFANTRY, 3, 3),
+            unit(3, SIDE_ENEMY, KIND_INFANTRY, 4, 4),
+        ]);
+        teams.attach(flash_g, 1);
+        teams.attach(flash_g, 2);
+        teams.attach(other_g, 3);
+
+        let empty_by_id = HashMap::new();
+        let empty_pop = HashMap::new();
+        let empty_keys = HashSet::new();
+        let mut owner_by_unit = HashMap::new();
+        let mut flashes = super::super::flashes::Flashes::new();
+        let mut cues = Vec::new();
+        let mut cue_seq = 0u32;
+        let mut locals = HashMap::new();
+        let tick = battle.tick_count();
+        {
+            let mut fx = ScriptFx {
+                owner_by_unit: &mut owner_by_unit,
+                flashes: &mut flashes,
+                cues: &mut cues,
+                cue_seq: &mut cue_seq,
+                tick: battle.tick_count(),
+                house_by_id: &empty_by_id,
+                house_pop_index: &empty_pop,
+                player_keys: &empty_keys,
+                ally_keys: &empty_keys,
+            };
+            run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
+        };
+        assert_eq!(flashes.flash_until(1), tick.saturating_add(12));
+        assert_eq!(flashes.flash_until(2), tick.saturating_add(12));
+        assert_eq!(
+            flashes.flash_until(3),
+            0,
+            "sibling TeamType group must stay dark"
+        );
+        assert!(cues.is_empty(), "flash must not emit coordinate cues");
+        assert!(teams.busy(1));
+        assert!(teams.busy(3));
+    }
+
+    #[test]
+    fn player_detach_drops_member_while_flash_and_house_stay_consistent() {
+        let secs = sections(&[
+            ("ScriptTypes", &[("0", "sc")]),
+            ("sc", &[("0", "50,8"), ("1", "20,0"), ("2", "5,2")]),
+            ("TeamTypes", &[("0", "tm")]),
+            ("tm", &[("Script", "sc")]),
+        ]);
+        let mut teams = Teams::new(&secs);
+        let mut house_by_id = HashMap::new();
+        house_by_id.insert(0, "GREECE".into());
+        let mut house_pop_index = HashMap::new();
+        house_pop_index.insert("GREECE".into(), 0);
+        let mut player_keys = HashSet::new();
+        player_keys.insert("GREECE".into());
+        let ally_keys = HashSet::new();
+
+        let group = teams.start("tm", SIDE_ENEMY);
+        let mut battle = campaign_battle(vec![
+            unit(1, SIDE_ENEMY, KIND_INFANTRY, 2, 2),
+            unit(2, SIDE_ENEMY, KIND_INFANTRY, 3, 3),
+        ]);
+        teams.attach(group, 1);
+        teams.attach(group, 2);
+        teams.detach(&[2]);
+
+        let mut owner_by_unit = HashMap::new();
+        owner_by_unit.insert(1, 1);
+        owner_by_unit.insert(2, 1);
+        let mut flashes = super::super::flashes::Flashes::new();
+        let mut cues = Vec::new();
+        let mut cue_seq = 0u32;
+        let mut locals = HashMap::new();
+        let tick = battle.tick_count();
+        {
+            let mut fx = ScriptFx {
+                owner_by_unit: &mut owner_by_unit,
+                flashes: &mut flashes,
+                cues: &mut cues,
+                cue_seq: &mut cue_seq,
+                tick: battle.tick_count(),
+                house_by_id: &house_by_id,
+                house_pop_index: &house_pop_index,
+                player_keys: &player_keys,
+                ally_keys: &ally_keys,
+            };
+            run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
+        };
+        assert_eq!(flashes.flash_until(1), tick.saturating_add(8));
+        assert_eq!(flashes.flash_until(2), 0, "detached member must not flash");
+        assert_eq!(owner_by_unit.get(&1), Some(&0));
+        assert_eq!(
+            owner_by_unit.get(&2),
+            Some(&1),
+            "detached keeps prior house"
+        );
+        assert_eq!(
+            battle.units().iter().find(|u| u.id == 1).unwrap().side,
+            SIDE_PLAYER
+        );
+        assert_eq!(
+            battle.units().iter().find(|u| u.id == 2).unwrap().side,
+            SIDE_ENEMY
+        );
+        assert!(teams.busy(1));
+        assert!(!teams.busy(2));
+    }
+
+    fn quarters_building(cap: u8) -> rera21_sim::battle::Quarters {
+        rera21_sim::battle::Quarters {
+            capacity: cap,
+            can_fire: false,
+            red_percent: 25,
+            map_garrison: true,
+            ..rera21_sim::battle::Quarters::default()
+        }
+    }
+
+    fn quarters_occupier() -> rera21_sim::battle::Quarters {
+        rera21_sim::battle::Quarters {
+            occupier: true,
+            ..rera21_sim::battle::Quarters::default()
+        }
+    }
+
+    #[test]
+    fn enter_nearest_non_player_detaches_walks_in_and_releases_instance() {
+        let secs = sections(&[
+            ("ScriptTypes", &[("0", "sc")]),
+            ("sc", &[("0", "64,0")]),
+            ("TeamTypes", &[("0", "tm")]),
+            ("tm", &[("Script", "sc")]),
+        ]);
+        let mut teams = Teams::new(&secs);
+        let group = teams.start("tm", SIDE_ENEMY);
+        let mut battle = campaign_battle(vec![
+            unit(10, SIDE_NEUTRAL, KIND_BASE, 4, 4),
+            unit(1, SIDE_ENEMY, KIND_INFANTRY, 3, 4),
+            unit(2, SIDE_PLAYER, KIND_INFANTRY, 0, 0), // keep campaign roster non-empty
+        ]);
+        assert!(battle.configure_quarters(10, quarters_building(3)));
+        assert!(battle.configure_quarters(1, quarters_occupier()));
+        teams.attach(group, 1);
+
+        let mut owner_by_unit = HashMap::new();
+        owner_by_unit.insert(1, 1);
+        // Neutral shelter: no building owner required.
+        let empty_by_id = HashMap::new();
+        let empty_pop = HashMap::new();
+        let empty_keys = HashSet::new();
+        let mut flashes = super::super::flashes::Flashes::new();
+        let mut cues = Vec::new();
+        let mut cue_seq = 0u32;
+        let mut locals = HashMap::new();
+        {
+            let mut fx = ScriptFx {
+                owner_by_unit: &mut owner_by_unit,
+                flashes: &mut flashes,
+                cues: &mut cues,
+                cue_seq: &mut cue_seq,
+                tick: battle.tick_count(),
+                house_by_id: &empty_by_id,
+                house_pop_index: &empty_pop,
+                player_keys: &empty_keys,
+                ally_keys: &empty_keys,
+            };
+            run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
+        }
+        assert_eq!(battle.garrison_target_of(1), Some(10));
+        assert!(!teams.busy(1), "success detaches and frees TeamType.Max");
+        assert!(!teams.groups.contains_key(&group));
+        // Player APIs stay gated.
+        assert!(!battle.can_garrison(&[1], 10));
+        battle.tick();
+        assert!(battle.is_carried(1));
+        assert_eq!(
+            battle.units().iter().find(|u| u.id == 10).unwrap().side,
+            SIDE_ENEMY
+        );
+    }
+
+    #[test]
+    fn enter_nearest_same_side_different_house_rejected_no_guess() {
+        let secs = sections(&[
+            ("ScriptTypes", &[("0", "sc")]),
+            ("sc", &[("0", "64,0"), ("1", "39,4")]),
+            ("TeamTypes", &[("0", "tm")]),
+            ("tm", &[("Script", "sc")]),
+        ]);
+        let mut teams = Teams::new(&secs);
+        let group = teams.start("tm", SIDE_ENEMY);
+        let mut battle = campaign_battle(vec![
+            unit(20, SIDE_ENEMY, KIND_BASE, 4, 4),
+            unit(1, SIDE_ENEMY, KIND_INFANTRY, 3, 4),
+        ]);
+        assert!(battle.configure_quarters(20, quarters_building(3)));
+        assert!(battle.configure_quarters(1, quarters_occupier()));
+        teams.attach(group, 1);
+
+        let mut owner_by_unit = HashMap::new();
+        owner_by_unit.insert(1, 0); // House A
+        owner_by_unit.insert(20, 1); // House B — same side, different House
+        let empty_by_id = HashMap::new();
+        let empty_pop = HashMap::new();
+        let empty_keys = HashSet::new();
+        let mut flashes = super::super::flashes::Flashes::new();
+        let mut cues = Vec::new();
+        let mut cue_seq = 0u32;
+        let mut locals = HashMap::new();
+        {
+            let mut fx = ScriptFx {
+                owner_by_unit: &mut owner_by_unit,
+                flashes: &mut flashes,
+                cues: &mut cues,
+                cue_seq: &mut cue_seq,
+                tick: battle.tick_count(),
+                house_by_id: &empty_by_id,
+                house_pop_index: &empty_pop,
+                player_keys: &empty_keys,
+                ally_keys: &empty_keys,
+            };
+            run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
+        }
+        assert!(battle.garrison_target_of(1).is_none());
+        assert!(teams.busy(1), "no target keeps member for wait");
+        // Wait one tick then continue.
+        battle.tick();
+        {
+            let mut fx = ScriptFx {
+                owner_by_unit: &mut owner_by_unit,
+                flashes: &mut flashes,
+                cues: &mut cues,
+                cue_seq: &mut cue_seq,
+                tick: battle.tick_count(),
+                house_by_id: &empty_by_id,
+                house_pop_index: &empty_pop,
+                player_keys: &empty_keys,
+                ally_keys: &empty_keys,
+            };
+            run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
+        }
+        assert_eq!(locals.get(&4), Some(&true));
+    }
+
+    #[test]
+    fn enter_nearest_center_tie_breaks_to_larger_id() {
+        let secs = sections(&[
+            ("ScriptTypes", &[("0", "sc")]),
+            ("sc", &[("0", "64,0")]),
+            ("TeamTypes", &[("0", "tm")]),
+            ("tm", &[("Script", "sc")]),
+        ]);
+        let mut teams = Teams::new(&secs);
+        let group = teams.start("tm", SIDE_ENEMY);
+        // Equal foundation-center distance from (4,4): buildings at (2,4) and (6,4).
+        let mut battle = campaign_battle(vec![
+            unit(5, SIDE_NEUTRAL, KIND_BASE, 2, 4),
+            unit(9, SIDE_NEUTRAL, KIND_BASE, 6, 4),
+            unit(1, SIDE_ENEMY, KIND_INFANTRY, 4, 4),
+        ]);
+        assert!(battle.configure_quarters(5, quarters_building(2)));
+        assert!(battle.configure_quarters(9, quarters_building(2)));
+        assert!(battle.configure_quarters(1, quarters_occupier()));
+        teams.attach(group, 1);
+        let mut owner_by_unit = HashMap::new();
+        owner_by_unit.insert(1, 0);
+        let empty_by_id = HashMap::new();
+        let empty_pop = HashMap::new();
+        let empty_keys = HashSet::new();
+        let mut flashes = super::super::flashes::Flashes::new();
+        let mut cues = Vec::new();
+        let mut cue_seq = 0u32;
+        let mut locals = HashMap::new();
+        {
+            let mut fx = ScriptFx {
+                owner_by_unit: &mut owner_by_unit,
+                flashes: &mut flashes,
+                cues: &mut cues,
+                cue_seq: &mut cue_seq,
+                tick: battle.tick_count(),
+                house_by_id: &empty_by_id,
+                house_pop_index: &empty_pop,
+                player_keys: &empty_keys,
+                ally_keys: &empty_keys,
+            };
+            run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
+        }
+        assert_eq!(
+            battle.garrison_target_of(1),
+            Some(9),
+            "equal distance prefers larger building id"
+        );
+    }
+
+    #[test]
+    fn enter_nearest_half_cell_center_prefers_closer_not_larger_id() {
+        // Occupier at (4,4); id=9 is 2×1 at (1,4) → 2.5 cells left; id=5 is 1×1 at
+        // (6,4) → 2 cells right. Floor ((x+w/2)*256) ties and wrongly picks id=9.
+        let secs = sections(&[
+            ("ScriptTypes", &[("0", "sc")]),
+            ("sc", &[("0", "64,0")]),
+            ("TeamTypes", &[("0", "tm")]),
+            ("tm", &[("Script", "sc")]),
+        ]);
+        let mut teams = Teams::new(&secs);
+        let group = teams.start("tm", SIDE_ENEMY);
+        let mut battle = campaign_battle(vec![
+            unit(9, SIDE_NEUTRAL, KIND_BASE, 1, 4),
+            unit(5, SIDE_NEUTRAL, KIND_BASE, 6, 4),
+            unit(1, SIDE_ENEMY, KIND_INFANTRY, 4, 4),
+        ]);
+        assert!(
+            battle.reserve_structure(9, 2, 1),
+            "bind real 2×1 foundation for id=9"
+        );
+        assert!(
+            battle.reserve_structure(5, 1, 1),
+            "bind real 1×1 foundation for id=5"
+        );
+        assert_eq!(battle.structure_size(9), Some((2, 1)));
+        assert_eq!(battle.structure_size(5), Some((1, 1)));
+        assert!(battle.configure_quarters(9, quarters_building(2)));
+        assert!(battle.configure_quarters(5, quarters_building(2)));
+        assert!(battle.configure_quarters(1, quarters_occupier()));
+        teams.attach(group, 1);
+        let mut owner_by_unit = HashMap::new();
+        owner_by_unit.insert(1, 0);
+        let empty_by_id = HashMap::new();
+        let empty_pop = HashMap::new();
+        let empty_keys = HashSet::new();
+        let mut flashes = super::super::flashes::Flashes::new();
+        let mut cues = Vec::new();
+        let mut cue_seq = 0u32;
+        let mut locals = HashMap::new();
+        {
+            let mut fx = ScriptFx {
+                owner_by_unit: &mut owner_by_unit,
+                flashes: &mut flashes,
+                cues: &mut cues,
+                cue_seq: &mut cue_seq,
+                tick: battle.tick_count(),
+                house_by_id: &empty_by_id,
+                house_pop_index: &empty_pop,
+                player_keys: &empty_keys,
+                ally_keys: &empty_keys,
+            };
+            run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
+        }
+        assert_eq!(
+            battle.garrison_target_of(1),
+            Some(5),
+            "half-cell centers: closer 1×1 (id=5) beats farther 2×1 (id=9)"
+        );
+    }
+
+    #[test]
+    fn flash_param_zero_click_pulse_instance_bound_only() {
+        let secs = sections(&[
+            ("ScriptTypes", &[("0", "scFlash"), ("1", "scIdle")]),
+            ("scFlash", &[("0", "50,0"), ("1", "5,5")]),
+            ("scIdle", &[("0", "5,5")]),
+            ("TeamTypes", &[("0", "tm")]),
+            ("tm", &[("Script", "scFlash")]),
+        ]);
+        let mut teams = Teams::new(&secs);
+        let flash_g = teams.start("tm", SIDE_ENEMY);
+        let other_g = {
+            let g = teams.start("tm", SIDE_ENEMY);
+            if let Some(group) = teams.groups.get_mut(&g) {
+                group.script = 1;
+            }
+            g
+        };
+        let mut battle = campaign_battle(vec![
+            unit(1, SIDE_ENEMY, KIND_INFANTRY, 2, 2),
+            unit(2, SIDE_ENEMY, KIND_INFANTRY, 3, 3),
+            unit(3, SIDE_ENEMY, KIND_INFANTRY, 4, 4),
+        ]);
+        teams.attach(flash_g, 1);
+        teams.attach(flash_g, 2);
+        teams.attach(other_g, 3);
+
+        let empty_by_id = HashMap::new();
+        let empty_pop = HashMap::new();
+        let empty_keys = HashSet::new();
+        let mut owner_by_unit = HashMap::new();
+        let mut flashes = super::super::flashes::Flashes::new();
+        let mut cues = Vec::new();
+        let mut cue_seq = 0u32;
+        let mut locals = HashMap::new();
+        let tick = battle.tick_count();
+        {
+            let mut fx = ScriptFx {
+                owner_by_unit: &mut owner_by_unit,
+                flashes: &mut flashes,
+                cues: &mut cues,
+                cue_seq: &mut cue_seq,
+                tick: battle.tick_count(),
+                house_by_id: &empty_by_id,
+                house_pop_index: &empty_pop,
+                player_keys: &empty_keys,
+                ally_keys: &empty_keys,
+            };
+            run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
+        };
+        // Param 0 arms a one-tick exclusive click pulse (not a map-duration extend).
+        assert_eq!(flashes.flash_until(1), tick.saturating_add(1));
+        assert_eq!(flashes.flash_until(2), tick.saturating_add(1));
+        assert_eq!(
+            flashes.flash_until(3),
+            0,
+            "sibling TeamType instance must stay dark on param-0 pulse"
+        );
+        assert!(cues.is_empty(), "flash must not emit coordinate cues");
+    }
+
+    #[test]
+    fn enter_nearest_mixed_members_capacity_and_no_target() {
+        let secs = sections(&[
+            ("ScriptTypes", &[("0", "sc")]),
+            ("sc", &[("0", "64,0"), ("1", "39,8")]),
+            ("TeamTypes", &[("0", "tm")]),
+            ("tm", &[("Script", "sc")]),
+        ]);
+        let mut teams = Teams::new(&secs);
+        let group = teams.start("tm", SIDE_ENEMY);
+        let mut battle = campaign_battle(vec![
+            unit(10, SIDE_NEUTRAL, KIND_BASE, 5, 5),
+            unit(1, SIDE_ENEMY, KIND_INFANTRY, 4, 5),
+            unit(2, SIDE_ENEMY, KIND_INFANTRY, 6, 5),
+            unit(3, SIDE_ENEMY, KIND_TANK, 3, 5), // cannot garrison
+        ]);
+        assert!(battle.configure_quarters(10, quarters_building(1)));
+        assert!(battle.configure_quarters(1, quarters_occupier()));
+        assert!(battle.configure_quarters(2, quarters_occupier()));
+        teams.attach(group, 1);
+        teams.attach(group, 2);
+        teams.attach(group, 3);
+
+        let mut owner_by_unit = HashMap::new();
+        owner_by_unit.insert(1, 0);
+        owner_by_unit.insert(2, 0);
+        owner_by_unit.insert(3, 0);
+        let empty_by_id = HashMap::new();
+        let empty_pop = HashMap::new();
+        let empty_keys = HashSet::new();
+        let mut flashes = super::super::flashes::Flashes::new();
+        let mut cues = Vec::new();
+        let mut cue_seq = 0u32;
+        let mut locals = HashMap::new();
+        {
+            let mut fx = ScriptFx {
+                owner_by_unit: &mut owner_by_unit,
+                flashes: &mut flashes,
+                cues: &mut cues,
+                cue_seq: &mut cue_seq,
+                tick: battle.tick_count(),
+                house_by_id: &empty_by_id,
+                house_pop_index: &empty_pop,
+                player_keys: &empty_keys,
+                ally_keys: &empty_keys,
+            };
+            run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
+        }
+        // Capacity 1: first successful member detaches; others remain for wait.
+        let entered =
+            battle.garrison_target_of(1).is_some() || battle.garrison_target_of(2).is_some();
+        assert!(entered);
+        assert!(
+            battle.garrison_target_of(1).is_some() ^ battle.garrison_target_of(2).is_some(),
+            "only one seat"
+        );
+        assert!(battle.garrison_target_of(3).is_none());
+        assert!(teams.busy(3));
+        assert!(!teams.busy(1) || !teams.busy(2));
+
+        battle.tick();
+        {
+            let mut fx = ScriptFx {
+                owner_by_unit: &mut owner_by_unit,
+                flashes: &mut flashes,
+                cues: &mut cues,
+                cue_seq: &mut cue_seq,
+                tick: battle.tick_count(),
+                house_by_id: &empty_by_id,
+                house_pop_index: &empty_pop,
+                player_keys: &empty_keys,
+                ally_keys: &empty_keys,
+            };
+            run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
+        }
+        assert_eq!(
+            locals.get(&8),
+            Some(&true),
+            "remainders continue after wait"
+        );
+
+        // Pure no-target: 60–63 must not be treated as 64.
+        let secs2 = sections(&[
+            ("ScriptTypes", &[("0", "sc2")]),
+            ("sc2", &[("0", "60,0"), ("1", "39,2")]),
+            ("TeamTypes", &[("0", "tm2")]),
+            ("tm2", &[("Script", "sc2")]),
+        ]);
+        let mut teams2 = Teams::new(&secs2);
+        let g2 = teams2.start("tm2", SIDE_ENEMY);
+        let mut b2 = campaign_battle(vec![unit(7, SIDE_ENEMY, KIND_INFANTRY, 1, 1)]);
+        teams2.attach(g2, 7);
+        let mut owners2 = HashMap::new();
+        let mut flashes2 = super::super::flashes::Flashes::new();
+        let mut cues2 = Vec::new();
+        let mut cue_seq2 = 0u32;
+        let mut locals2 = HashMap::new();
+        {
+            let mut fx = ScriptFx {
+                owner_by_unit: &mut owners2,
+                flashes: &mut flashes2,
+                cues: &mut cues2,
+                cue_seq: &mut cue_seq2,
+                tick: b2.tick_count(),
+                house_by_id: &empty_by_id,
+                house_pop_index: &empty_pop,
+                player_keys: &empty_keys,
+                ally_keys: &empty_keys,
+            };
+            run_fx(&mut teams2, &mut b2, &mut locals2, &mut fx);
+        }
+        assert!(
+            b2.garrison_target_of(7).is_none(),
+            "action 60 must not enter nearest"
+        );
+        assert_eq!(locals2.get(&2), Some(&true));
+    }
+
+    #[test]
+    fn enter_nearest_player_rejects_enemy_shelter() {
+        let secs = sections(&[
+            ("ScriptTypes", &[("0", "sc")]),
+            ("sc", &[("0", "64,0"), ("1", "39,1")]),
+            ("TeamTypes", &[("0", "tm")]),
+            ("tm", &[("Script", "sc")]),
+        ]);
+        let mut teams = Teams::new(&secs);
+        let group = teams.start("tm", SIDE_PLAYER);
+        let mut battle = campaign_battle(vec![
+            unit(10, SIDE_ENEMY, KIND_BASE, 4, 4),
+            unit(1, SIDE_PLAYER, KIND_INFANTRY, 3, 4),
+        ]);
+        assert!(battle.configure_quarters(10, quarters_building(3)));
+        assert!(battle.configure_quarters(1, quarters_occupier()));
+        teams.attach(group, 1);
+        let mut owner_by_unit = HashMap::new();
+        owner_by_unit.insert(1, 0);
+        owner_by_unit.insert(10, 1);
+        let empty_by_id = HashMap::new();
+        let empty_pop = HashMap::new();
+        let empty_keys = HashSet::new();
+        let mut flashes = super::super::flashes::Flashes::new();
+        let mut cues = Vec::new();
+        let mut cue_seq = 0u32;
+        let mut locals = HashMap::new();
+        {
+            let mut fx = ScriptFx {
+                owner_by_unit: &mut owner_by_unit,
+                flashes: &mut flashes,
+                cues: &mut cues,
+                cue_seq: &mut cue_seq,
+                tick: battle.tick_count(),
+                house_by_id: &empty_by_id,
+                house_pop_index: &empty_pop,
+                player_keys: &empty_keys,
+                ally_keys: &empty_keys,
+            };
+            run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
+        }
+        assert!(battle.garrison_target_of(1).is_none());
+        assert!(!battle.can_garrison(&[1], 10));
+        battle.tick();
+        {
+            let mut fx = ScriptFx {
+                owner_by_unit: &mut owner_by_unit,
+                flashes: &mut flashes,
+                cues: &mut cues,
+                cue_seq: &mut cue_seq,
+                tick: battle.tick_count(),
+                house_by_id: &empty_by_id,
+                house_pop_index: &empty_pop,
+                player_keys: &empty_keys,
+                ally_keys: &empty_keys,
+            };
+            run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
+        }
+        assert_eq!(locals.get(&1), Some(&true));
     }
 }

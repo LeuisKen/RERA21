@@ -149,6 +149,7 @@ fn draw_units(
         let damaged = art.building_damaged(unit.hp, unit_hp_max(unit));
         if let Some((img, ox, oy)) = art.building_bib(lib, type_id, unit.side, damaged) {
             // Independent bib ox/oy from Art — same pose foot as the body.
+            // Bib pads stay unlit; target-click highlight is body-only.
             c.blit(img, pose.x + ox, pose.y + oy);
         }
         if let Some(session) = session {
@@ -217,7 +218,8 @@ fn draw_units(
                 unit_sprite(lib, art, unit, &pose, snap.tick, session, &type_id)
             {
                 // Sprite already embeds soft shadow + real shape for SHP/VXL.
-                c.blit(img, pose.x + ox, pose.y + oy);
+                // Target-click flash lights body pixels only (shadows untouched).
+                c.blit_flash(img, pose.x + ox, pose.y + oy, pose.flash_q8);
                 drew = true;
             } else {
                 note_missing(&type_id);
@@ -546,6 +548,13 @@ fn draw_cursors(
                     draw_iso_cell(c, land, cam, cx + dx, cy + dy, color, true);
                 }
             }
+        }
+        // TODO(compat): Para / DominateMini cursor art not wired yet. Support
+        // targeting temporarily reuses the AttackMove cell outline (MOVE_ATTACK)
+        // as a drop-point indicator only — replace with stock Para pointer frames
+        // when those resources are available; do not invent new cursor art here.
+        Mode::Support(_) => {
+            draw_iso_cell(c, land, cam, cx, cy, MOVE_ATTACK, false);
         }
         Mode::AttackMove if !input.selected.is_empty() => {
             draw_iso_cell(c, land, cam, cx, cy, MOVE_ATTACK, false);
@@ -1215,6 +1224,7 @@ mod tests {
                 y: 50,
                 facing: 0,
                 frame: 0,
+                flash_q8: 0,
             },
             Pose {
                 id: 1,
@@ -1222,6 +1232,7 @@ mod tests {
                 y: 40,
                 facing: 0,
                 frame: 0,
+                flash_q8: 0,
             },
             Pose {
                 id: 3,
@@ -1229,6 +1240,7 @@ mod tests {
                 y: 50,
                 facing: 0,
                 frame: 0,
+                flash_q8: 0,
             },
         ];
         poses.sort_by(depth_ord);
@@ -1535,6 +1547,61 @@ mod tests {
         assert!(allow_hover(None, (20, 20)));
         assert!(!allow_hover(None, (-1, 10)));
         assert!(!allow_hover(None, (VIEW_W, 10)));
+    }
+
+    #[test]
+    fn support_targeting_reuses_attack_move_cell_tint() {
+        // Production draw_cursors pixels: Support drop hint == AttackMove tint.
+        // TODO(compat): still the temporary MOVE_ATTACK outline until Para cursor
+        // resources exist — this asserts the current stand-in, not final art.
+        let land = crate::terrain::test_terrain_with_map(8, 8, [0, 0, 8, 8], vec![(2, 2, 0, 13)]);
+        let state = state_with(vec![], vec![]);
+        let cam = (0, 0);
+        let (wx, wy) = land.world(2, 2);
+        let hover = world_to_screen(cam, (wx, wy));
+        assert_eq!(land.pick(wx, wy), Some((2, 2)));
+
+        let mut input = Input::default();
+        input.hover = hover;
+        input.mode = Mode::Support("ParaDrop".into());
+        let mut support_canvas = Canvas::new();
+        support_canvas.clear([0, 0, 0, 255]);
+        draw_cursors(&mut support_canvas, &land, &state, &input, cam, &[], None);
+
+        input.mode = Mode::AttackMove;
+        input.selected = vec![1];
+        let mut attack_canvas = Canvas::new();
+        attack_canvas.clear([0, 0, 0, 255]);
+        draw_cursors(&mut attack_canvas, &land, &state, &input, cam, &[], None);
+        assert_eq!(
+            support_canvas.pixels, attack_canvas.pixels,
+            "Support drop hint must match AttackMove cell tint pixels"
+        );
+        assert!(
+            support_canvas
+                .pixels
+                .chunks_exact(4)
+                .any(|px| px == MOVE_ATTACK.as_slice()),
+            "Support draw_cursors must paint MOVE_ATTACK"
+        );
+
+        // Normal move ghost uses MOVE_OK and must differ when a mobile is selected.
+        input.mode = Mode::Normal;
+        let units = [unit(1, SIDE_PLAYER, KIND_INFANTRY, 2, 2, "E1")];
+        let mut normal_canvas = Canvas::new();
+        normal_canvas.clear([0, 0, 0, 255]);
+        draw_cursors(&mut normal_canvas, &land, &state, &input, cam, &units, None);
+        assert_ne!(
+            support_canvas.pixels, normal_canvas.pixels,
+            "Support tint must not equal Normal move ghost"
+        );
+        assert!(
+            normal_canvas
+                .pixels
+                .chunks_exact(4)
+                .any(|px| px == MOVE_OK.as_slice()),
+            "Normal mobile selection paints MOVE_OK"
+        );
     }
 
     #[test]
@@ -1906,6 +1973,27 @@ mod tests {
     }
 
     #[test]
+    fn hidden_offscreen_units_skip_body_blit_gate() {
+        // draw_units only blits when unit_in_view; flash_q8 must not paint ghosts.
+        // Infantry/vehicle gate is unit_near_view (Art unused for that kind).
+        assert!(!unit_near_view(-500, -500));
+        assert!(!unit_near_view(VIEW_W + 400, VIEW_H + 400));
+        assert!(unit_near_view(100, 100));
+        let flash_pose = Pose {
+            id: 1,
+            x: -500,
+            y: -500,
+            facing: 0,
+            frame: 0,
+            flash_q8: 128,
+        };
+        assert!(
+            !unit_near_view(flash_pose.x, flash_pose.y),
+            "off-screen flash pose must fail the body blit gate"
+        );
+    }
+
+    #[test]
     fn factory_door_path_keeps_bib_and_gates_product_dedup() {
         // Bib underlay stays up while the door sandwich owns the body + product.
         let mut factory = unit(1, SIDE_PLAYER, KIND_BASE, 0, 0, "GAWEAP");
@@ -1924,6 +2012,7 @@ mod tests {
             y: 40,
             facing: 0,
             frame: 0,
+            flash_q8: 0,
         }];
         let mut tank = unit(9, SIDE_PLAYER, KIND_VEHICLE, 0, 0, "MTNK");
         tank.hp = 240;

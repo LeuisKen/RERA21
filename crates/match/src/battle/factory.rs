@@ -28,6 +28,7 @@ use crate::rules::faction_owns;
 use self::naval::rects_within;
 
 const SIDE_PLAYER: u8 = 0;
+const SIDE_NEUTRAL: u8 = 3;
 const KIND_INFANTRY: u8 = 0;
 const KIND_VEHICLE: u8 = 1;
 const KIND_BUILDING: u8 = 2;
@@ -149,6 +150,8 @@ pub(super) struct Factory {
     pending_refund: u32,
     /// True when `Rules.build_rate` is Some — progressive charge, no upfront spend.
     progressive: bool,
+    /// Sparse building ids awaiting one-shot FreeUnit on BuildUp→Ready.
+    pending_free: Vec<u32>,
 }
 
 impl Default for Factory {
@@ -169,6 +172,7 @@ impl Default for Factory {
             queue_capacity: 30,
             pending_refund: 0,
             progressive: false,
+            pending_free: Vec::new(),
         }
     }
 }
@@ -354,6 +358,8 @@ impl Factory {
         Ok(())
     }
 
+    /// Test-only wrapper; production uses [`Self::tick_with_side_income`].
+    #[cfg(test)]
     pub(super) fn tick(
         &mut self,
         b: &mut Battle,
@@ -361,10 +367,24 @@ impl Factory {
         meta: &mut HashMap<u32, UnitMeta>,
         next_id: &mut u32,
     ) {
+        self.tick_with_side_income(b, rules, meta, next_id, None);
+    }
+
+    /// Session economy path: FreeUnit blocked refunds can land in `income[owner_side]`.
+    pub(super) fn tick_with_side_income(
+        &mut self,
+        b: &mut Battle,
+        rules: &Rules,
+        meta: &mut HashMap<u32, UnitMeta>,
+        next_id: &mut u32,
+        income: Option<&mut [u32; 256]>,
+    ) {
         // Idle frames still need power / ownership / credit gates (destroy, income, base).
         // Catalog rebuilds on owned_sig change; progressive T syncs on producer/power change.
         self.refresh(b, rules, meta);
         self.flush_refund(b);
+        // FreeUnit: consume sparse ready buildings after battle.tick advanced buildup.
+        self.deliver_pending_free(b, rules, meta, next_id, income);
         let any_active = self
             .tabs
             .iter()
@@ -414,7 +434,8 @@ impl Factory {
             }
             (qi as usize, job.clone())
         };
-        commit_place(b, rules, meta, next_id, (x, y), &job)?;
+        let placed = commit_place(b, rules, meta, next_id, (x, y), &job)?;
+        self.note_free_unit(b, rules, meta, next_id, placed);
         let _ = self.tabs[qi].items.pop_front();
         self.tabs[qi].paused = false;
         if self.tabs.iter().all(|q| q.is_empty()) {
@@ -446,7 +467,8 @@ impl Factory {
             }
             head.clone()
         };
-        commit_place(b, rules, meta, next_id, cell, &job)?;
+        let placed = commit_place(b, rules, meta, next_id, cell, &job)?;
+        self.note_free_unit(b, rules, meta, next_id, placed);
         let _ = self.tabs[qi].items.pop_front();
         self.tabs[qi].paused = false;
         if self.tabs.iter().all(|q| q.is_empty()) {
@@ -1050,13 +1072,283 @@ pub(super) fn live_foundation(b: &Battle, id: u32, type_id: Option<&str>) -> (i3
     }
 }
 
-pub(super) fn free_unit_for(refinery_id: &str) -> Option<&'static str> {
-    match refinery_id.to_ascii_uppercase().as_str() {
-        "GAREFN" => Some("CMIN"),
-        "NAREFN" => Some("HARV"),
-        "YAREFN" => Some("SMIN"),
-        _ => None,
+/// Rules FreeUnit target for a just-built building type (Vehicle, else Infantry).
+pub(super) fn free_unit_for<'a>(rules: &'a Rules, building_type: &str) -> Option<&'a Techno> {
+    rules.free_unit_of(building_type)
+}
+
+/// FreeUnit refund sink keyed by the building's owner side at delivery time.
+/// Player → ledger grant. Matching AI bag or side-income slot → that sink. Else drop.
+pub(super) struct FreeCredit<'a> {
+    ai_side: Option<u8>,
+    ai_bag: Option<&'a mut u32>,
+    income: Option<&'a mut [u32; 256]>,
+}
+
+impl<'a> FreeCredit<'a> {
+    pub(super) fn player() -> Self {
+        Self {
+            ai_side: None,
+            ai_bag: None,
+            income: None,
+        }
     }
+
+    pub(super) fn ai(side: u8, bag: &'a mut u32) -> Self {
+        Self {
+            ai_side: Some(side),
+            ai_bag: Some(bag),
+            income: None,
+        }
+    }
+
+    pub(super) fn sides(income: &'a mut [u32; 256]) -> Self {
+        Self {
+            ai_side: None,
+            ai_bag: None,
+            income: Some(income),
+        }
+    }
+
+    fn refund(&mut self, b: &mut Battle, owner_side: u8, amount: u32) {
+        if amount == 0 || owner_side == SIDE_NEUTRAL {
+            return;
+        }
+        if owner_side == SIDE_PLAYER {
+            b.grant(amount);
+            return;
+        }
+        if self.ai_side == Some(owner_side) {
+            if let Some(bag) = self.ai_bag.as_mut() {
+                **bag = bag.saturating_add(amount);
+                return;
+            }
+        }
+        if let Some(income) = self.income.as_mut() {
+            let i = usize::from(owner_side);
+            if i < income.len() {
+                income[i] = income[i].saturating_add(amount);
+            }
+        }
+        // Unknown receiver — do not mispay the original queue owner.
+    }
+}
+
+/// Living unit by sorted id (binary search); hp must be > 0.
+pub(super) fn live_unit(b: &Battle, id: u32) -> Option<Unit> {
+    let units = b.units();
+    let i = units.binary_search_by_key(&id, |u| u.id).ok()?;
+    let u = units[i];
+    (u.hp > 0).then_some(u)
+}
+
+/// Sparse pending FreeUnit: keep capacity, drop dead/sold/neutral, deliver Ready once.
+pub(super) fn sweep_pending_free(
+    pending: &mut Vec<u32>,
+    b: &mut Battle,
+    rules: &Rules,
+    meta: &mut HashMap<u32, UnitMeta>,
+    next_id: &mut u32,
+    credit: &mut FreeCredit<'_>,
+) {
+    if pending.is_empty() {
+        return;
+    }
+    let mut keep = 0usize;
+    let end = pending.len();
+    for idx in 0..end {
+        let building_id = pending[idx];
+        let Some(unit) = live_unit(b, building_id) else {
+            continue;
+        };
+        if unit.side == SIDE_NEUTRAL {
+            continue;
+        }
+        if b.buildup(building_id).is_some() {
+            pending[keep] = building_id;
+            keep = keep.saturating_add(1);
+            continue;
+        }
+        deliver_free_unit(b, rules, meta, next_id, building_id, credit);
+    }
+    pending.truncate(keep);
+}
+
+impl Factory {
+    /// Register sparse FreeUnit for a just-placed building; deliver now if already Ready.
+    fn note_free_unit(
+        &mut self,
+        b: &mut Battle,
+        rules: &Rules,
+        meta: &mut HashMap<u32, UnitMeta>,
+        next_id: &mut u32,
+        building_id: u32,
+    ) {
+        let Some(unit) = live_unit(b, building_id) else {
+            return;
+        };
+        if unit.side == SIDE_NEUTRAL {
+            return;
+        }
+        let tid = meta
+            .get(&building_id)
+            .and_then(|m| m.type_id.as_deref())
+            .unwrap_or("");
+        if free_unit_for(rules, tid).is_none() {
+            return;
+        }
+        // Zero-length buildup is already Ready — deliver once immediately.
+        if b.buildup(building_id).is_none() {
+            let mut credit = FreeCredit::player();
+            deliver_free_unit(b, rules, meta, next_id, building_id, &mut credit);
+        } else {
+            self.pending_free.push(building_id);
+        }
+    }
+
+    /// One-shot FreeUnit for buildings that left BuildUp this frame (sparse pending only).
+    fn deliver_pending_free(
+        &mut self,
+        b: &mut Battle,
+        rules: &Rules,
+        meta: &mut HashMap<u32, UnitMeta>,
+        next_id: &mut u32,
+        income: Option<&mut [u32; 256]>,
+    ) {
+        let mut credit = match income {
+            Some(slots) => FreeCredit::sides(slots),
+            None => FreeCredit::player(),
+        };
+        sweep_pending_free(&mut self.pending_free, b, rules, meta, next_id, &mut credit);
+    }
+}
+
+/// Deliver FreeUnit once for a Ready non-neutral building, or refund Soylent/Cost when blocked.
+pub(super) fn deliver_free_unit(
+    b: &mut Battle,
+    rules: &Rules,
+    meta: &mut HashMap<u32, UnitMeta>,
+    next_id: &mut u32,
+    building_id: u32,
+    credit: &mut FreeCredit<'_>,
+) {
+    let Some(unit) = live_unit(b, building_id) else {
+        return;
+    };
+    if unit.side == SIDE_NEUTRAL || unit.kind != KIND_BUILDING {
+        return;
+    }
+    let tid = meta
+        .get(&building_id)
+        .and_then(|m| m.type_id.as_deref())
+        .unwrap_or("");
+    let Some(free) = free_unit_for(rules, tid) else {
+        return;
+    };
+    let foundation = live_foundation(b, building_id, Some(tid));
+    let mode = free.mobility;
+    // TODO(compat): overlay preference and ground-height gap need Battle/Harvest
+    // queries not yet exposed to match; when levels/overlays are unbound the ring
+    // walk matches the no-overlay / no-height baseline path. Replace when those
+    // reads are available on Battle.
+    let cell = radial_back_first_tile(b, (unit.x, unit.y), foundation, mode);
+    let placed = cell
+        .map(|at| spawn_named_exact_side(b, rules, meta, next_id, &free.id, at, unit.side).is_ok())
+        .unwrap_or(false);
+    if !placed {
+        // Ring blocked, unit cap, or exact cell rejected — refund once to current owner.
+        let refund = rules.soylent_or_cost(free);
+        credit.refund(b, unit.side, refund);
+    }
+}
+
+/// Foundation ring at distance 1, back-first edge order (RadialBackFirstTileFinder).
+/// Uses mobility / occupancy spawn legality — not building `can_place`.
+fn radial_back_first_tile(
+    b: &mut Battle,
+    anchor: (i32, i32),
+    foundation: (i32, i32),
+    mode: u8,
+) -> Option<(i32, i32)> {
+    let (sx, sy) = anchor;
+    let (fw, fh) = foundation;
+    if fw <= 0 || fh <= 0 {
+        return None;
+    }
+    // One occupancy refresh for the whole ring walk.
+    let _ = b.spawn_cell_open(sx, sy, mode);
+    let min_rx = sx.saturating_sub(1);
+    let min_ry = sy.saturating_sub(1);
+    let max_rx = sx.saturating_add(fw);
+    let max_ry = sy.saturating_add(fh);
+    let mut fallback: Option<(i32, i32)> = None;
+    let mut consider = |battle: &Battle, x: i32, y: i32| -> Option<(i32, i32)> {
+        if !battle.spawn_cell_open_ready(x, y, mode) {
+            return None;
+        }
+        if fallback.is_none() {
+            fallback = Some((x, y));
+        }
+        // Prefer first legal cell; overlay filter is TODO(compat) above.
+        Some((x, y))
+    };
+    // Left edge (skip corners owned by top/bottom walks).
+    let mut ry = min_ry.saturating_add(1);
+    while ry < max_ry {
+        if let Some(cell) = consider(b, min_rx, ry) {
+            return Some(cell);
+        }
+        let next = ry.saturating_add(1);
+        if next == ry {
+            break;
+        }
+        ry = next;
+    }
+    // Top edge.
+    let mut rx = min_rx;
+    while rx < max_rx {
+        if let Some(cell) = consider(b, rx, min_ry) {
+            return Some(cell);
+        }
+        let next = rx.saturating_add(1);
+        if next == rx {
+            break;
+        }
+        rx = next;
+    }
+    // Right edge (descending, includes min_ry corner).
+    if max_ry > min_ry {
+        ry = max_ry.saturating_sub(1);
+        loop {
+            if let Some(cell) = consider(b, max_rx, ry) {
+                return Some(cell);
+            }
+            if ry <= min_ry {
+                break;
+            }
+            let next = ry.saturating_sub(1);
+            if next == ry {
+                break;
+            }
+            ry = next;
+        }
+    }
+    // Bottom edge (descending, includes min_rx corner).
+    rx = max_rx;
+    loop {
+        if let Some(cell) = consider(b, rx, max_ry) {
+            return Some(cell);
+        }
+        if rx <= min_rx {
+            break;
+        }
+        let next = rx.saturating_sub(1);
+        if next == rx {
+            break;
+        }
+        rx = next;
+    }
+    fallback
 }
 
 fn has_factory_for(owned: &[String], rules: &Rules, techno: &Techno) -> bool {
@@ -1142,7 +1434,7 @@ fn commit_place(
     next_id: &mut u32,
     cell: (i32, i32),
     job: &Job,
-) -> Result<(), &'static str> {
+) -> Result<u32, &'static str> {
     let (x, y) = cell;
     let w = job.w;
     let h = job.h;
@@ -1200,12 +1492,7 @@ fn commit_place(
     register_apron_if_needed(b, rules, meta, id);
     let _ = b.begin_buildup(id, rules.buildup_ticks);
     *next_id = next_id.saturating_add(1);
-    // TODO(compat): FreeUnit still spawns during buildup; full ready-gated free-unit
-    // timing is not restored here.
-    if let Some(free) = free_unit_for(&job.type_id) {
-        let _ = spawn_named_near(b, rules, meta, next_id, free, x, y);
-    }
-    Ok(())
+    Ok(id)
 }
 
 fn spawn_mobile(
@@ -1241,6 +1528,43 @@ fn spawn_named_near(
     x: i32,
     y: i32,
 ) -> Result<(), &'static str> {
+    spawn_named_near_side(b, rules, meta, next_id, type_id, (x, y), SIDE_PLAYER).map(|_| ())
+}
+
+fn spawn_named_near_side(
+    b: &mut Battle,
+    rules: &Rules,
+    meta: &mut HashMap<u32, UnitMeta>,
+    next_id: &mut u32,
+    type_id: &str,
+    cell: (i32, i32),
+    side: u8,
+) -> Result<u32, &'static str> {
+    spawn_named_at(b, rules, meta, next_id, type_id, cell, (side, false))
+}
+
+/// FreeUnit path: exact cell only (no reinforce spiral beyond the chosen ring cell).
+fn spawn_named_exact_side(
+    b: &mut Battle,
+    rules: &Rules,
+    meta: &mut HashMap<u32, UnitMeta>,
+    next_id: &mut u32,
+    type_id: &str,
+    cell: (i32, i32),
+    side: u8,
+) -> Result<u32, &'static str> {
+    spawn_named_at(b, rules, meta, next_id, type_id, cell, (side, true))
+}
+
+fn spawn_named_at(
+    b: &mut Battle,
+    rules: &Rules,
+    meta: &mut HashMap<u32, UnitMeta>,
+    next_id: &mut u32,
+    type_id: &str,
+    cell: (i32, i32),
+    side_exact: (u8, bool),
+) -> Result<u32, &'static str> {
     let techno = rules.get(type_id).ok_or("invalid_type")?;
     if !advance_next_id(b, meta, next_id) {
         return Err("unit_cap");
@@ -1248,15 +1572,22 @@ fn spawn_named_near(
     let id = *next_id;
     let hp = techno.strength.max(1);
     let kind = techno.kind.min(2);
+    let (x, y) = cell;
+    let (side, exact) = side_exact;
     let unit = Unit {
         id,
-        side: SIDE_PLAYER,
+        side,
         x,
         y,
         hp,
         kind,
     };
-    if !b.reinforce_as(unit, techno.mobility) {
+    let placed = if exact {
+        b.reinforce_exact(unit, techno.mobility)
+    } else {
+        b.reinforce_as(unit, techno.mobility)
+    };
+    if !placed {
         return Err("cannot_place");
     }
     meta.insert(
@@ -1269,7 +1600,7 @@ fn spawn_named_near(
     );
     let _ = configure_techno(b, id, techno);
     *next_id = next_id.saturating_add(1);
-    Ok(())
+    Ok(id)
 }
 
 fn advance_next_id(b: &Battle, meta: &HashMap<u32, UnitMeta>, next_id: &mut u32) -> bool {
@@ -1291,7 +1622,7 @@ fn eq_id(a: &str, b: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::queues::{Q_LAND, Q_NAVAL, TAB_COUNT};
+    use super::queues::{Q_LAND, Q_NAVAL, Q_STRUCTURES, TAB_COUNT};
     use super::*;
 
     fn sections(entries: &[(&str, &[(&str, &str)])]) -> crate::rules::Sections {
@@ -1369,6 +1700,7 @@ mod tests {
                     ("Power", "-50"),
                     ("Prerequisite", "POWER"),
                     ("Refinery", "yes"),
+                    ("FreeUnit", "CMIN"),
                     ("Owner", "British,French,Germans,Americans,Alliance"),
                     ("TechLevel", "1"),
                     ("Sight", "4"),
@@ -6091,5 +6423,634 @@ mod tests {
         assert!(factory.tabs[Q_LAND].is_empty());
         assert_eq!(b.units().len(), units_before + 1, "no second spawn");
         assert_eq!(b.credits(), credits_blocked);
+    }
+
+    fn count_type(meta: &HashMap<u32, UnitMeta>, tid: &str) -> usize {
+        meta.values()
+            .filter(|m| m.type_id.as_deref().is_some_and(|t| eq_id(t, tid)))
+            .count()
+    }
+
+    fn place_ready_refinery(
+        factory: &mut Factory,
+        b: &mut Battle,
+        rules: &Rules,
+        meta: &mut HashMap<u32, UnitMeta>,
+        next_id: &mut u32,
+        cell: (i32, i32),
+    ) {
+        assert!(factory.build(b, "GAREFN").is_ok());
+        let total = factory.tabs[Q_STRUCTURES]
+            .head()
+            .map(|j| j.total)
+            .unwrap_or(1);
+        for _ in 0..total {
+            factory.tick(b, rules, meta, next_id);
+        }
+        assert!(
+            factory
+                .place(b, rules, meta, next_id, cell.0, cell.1)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn free_unit_player_zero_buildup_delivers_once_on_place() {
+        let rules = allied_rules();
+        assert_eq!(rules.buildup_ticks, 0);
+        assert!(rules.free_unit_of("GAREFN").is_some());
+        let (mut b, mut meta, mut next_id) = yard_battle();
+        seed_building(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+            10,
+            "GAPOWR",
+            (6, 2),
+        );
+        let mut factory = Factory::new(0);
+        factory.refresh(&b, &rules, &meta);
+        let before = count_type(&meta, "CMIN");
+        place_ready_refinery(
+            &mut factory,
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+            (6, 5),
+        );
+        assert_eq!(
+            count_type(&meta, "CMIN"),
+            before + 1,
+            "ready path grants miner"
+        );
+        // Second place of another FreeUnit building would need another refinery job;
+        // same building must not double-grant on later ticks.
+        let mid = count_type(&meta, "CMIN");
+        for _ in 0..8 {
+            factory.tick(&mut b, &rules, &mut meta, &mut next_id);
+        }
+        assert_eq!(count_type(&meta, "CMIN"), mid, "no repeat grant");
+    }
+
+    #[test]
+    fn free_unit_waits_buildup_then_delivers_once_on_ready() {
+        let rules = allied_buildup_rules();
+        assert!(rules.buildup_ticks > 0);
+        let (mut b, mut meta, mut next_id) = yard_battle();
+        b.set_campaign(true);
+        seed_building(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+            10,
+            "GAPOWR",
+            (6, 2),
+        );
+        let mut factory = Factory::new(0);
+        factory.refresh(&b, &rules, &meta);
+        place_ready_refinery(
+            &mut factory,
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+            (6, 5),
+        );
+        let refn = b
+            .units()
+            .iter()
+            .find(|u| {
+                meta.get(&u.id)
+                    .and_then(|m| m.type_id.as_deref())
+                    .is_some_and(|t| eq_id(t, "GAREFN"))
+            })
+            .map(|u| u.id)
+            .expect("refinery placed");
+        assert!(b.buildup(refn).is_some(), "still building up");
+        assert_eq!(count_type(&meta, "CMIN"), 0, "no grant during buildup");
+        let wait = rules.buildup_ticks.saturating_add(1);
+        for _ in 0..wait {
+            b.tick();
+            factory.tick(&mut b, &rules, &mut meta, &mut next_id);
+        }
+        assert!(b.buildup(refn).is_none(), "ready");
+        assert_eq!(count_type(&meta, "CMIN"), 1, "single grant on ready");
+        for _ in 0..8 {
+            b.tick();
+            factory.tick(&mut b, &rules, &mut meta, &mut next_id);
+        }
+        assert_eq!(count_type(&meta, "CMIN"), 1, "batch ticks do not re-grant");
+    }
+
+    #[test]
+    fn free_unit_lost_during_buildup_drops_without_grant() {
+        let rules = allied_buildup_rules();
+        let (mut b, mut meta, mut next_id) = yard_battle();
+        b.set_campaign(true);
+        seed_building(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+            10,
+            "GAPOWR",
+            (6, 2),
+        );
+        let mut factory = Factory::new(0);
+        factory.refresh(&b, &rules, &meta);
+        place_ready_refinery(
+            &mut factory,
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+            (6, 5),
+        );
+        let refn = b
+            .units()
+            .iter()
+            .find(|u| {
+                meta.get(&u.id)
+                    .and_then(|m| m.type_id.as_deref())
+                    .is_some_and(|t| eq_id(t, "GAREFN"))
+            })
+            .map(|u| u.id)
+            .unwrap();
+        assert!(factory.pending_free.contains(&refn));
+        assert!(b.remove_structure(refn));
+        meta.remove(&refn);
+        factory.tick(&mut b, &rules, &mut meta, &mut next_id);
+        assert!(factory.pending_free.is_empty());
+        assert_eq!(count_type(&meta, "CMIN"), 0);
+        assert_eq!(b.credits(), 10_000 - 2000, "only refinery was charged");
+    }
+
+    #[test]
+    fn free_unit_invalid_and_non_mining_types() {
+        // Invalid FreeUnit (building target) → no grant.
+        let bad = Rules::new(&sections(&[
+            (
+                "BuildingTypes",
+                &[("0", "GACNST"), ("1", "GAPOWR"), ("2", "BADPAD")],
+            ),
+            ("VehicleTypes", &[("0", "CMIN")]),
+            (
+                "GACNST",
+                &[
+                    ("Strength", "1000"),
+                    ("Factory", "BuildingType"),
+                    ("Owner", "British,French,Germans,Americans,Alliance"),
+                    ("TechLevel", "-1"),
+                ],
+            ),
+            (
+                "GAPOWR",
+                &[
+                    ("Strength", "750"),
+                    ("Cost", "800"),
+                    ("Power", "200"),
+                    ("Owner", "British,French,Germans,Americans,Alliance"),
+                    ("TechLevel", "1"),
+                ],
+            ),
+            (
+                "BADPAD",
+                &[
+                    ("Strength", "800"),
+                    ("Cost", "100"),
+                    ("Power", "-10"),
+                    ("Prerequisite", "POWER"),
+                    ("FreeUnit", "GAPOWR"),
+                    ("Owner", "British,French,Germans,Americans,Alliance"),
+                    ("TechLevel", "1"),
+                ],
+            ),
+            (
+                "CMIN",
+                &[("Strength", "240"), ("Cost", "1400"), ("Harvester", "yes")],
+            ),
+        ]));
+        assert!(bad.free_unit_of("BADPAD").is_none());
+
+        // Infantry FreeUnit (non-mining) still delivers the infantry once.
+        let inf = Rules::new(&sections(&[
+            (
+                "BuildingTypes",
+                &[("0", "GACNST"), ("1", "GAPOWR"), ("2", "GAPILE")],
+            ),
+            ("InfantryTypes", &[("0", "E1")]),
+            (
+                "GACNST",
+                &[
+                    ("Strength", "1000"),
+                    ("Factory", "BuildingType"),
+                    ("Owner", "British,French,Germans,Americans,Alliance"),
+                    ("TechLevel", "-1"),
+                ],
+            ),
+            (
+                "GAPOWR",
+                &[
+                    ("Strength", "750"),
+                    ("Cost", "800"),
+                    ("Power", "200"),
+                    ("Owner", "British,French,Germans,Americans,Alliance"),
+                    ("TechLevel", "1"),
+                ],
+            ),
+            (
+                "GAPILE",
+                &[
+                    ("Strength", "500"),
+                    ("Cost", "500"),
+                    ("Power", "-20"),
+                    ("Prerequisite", "POWER"),
+                    ("Factory", "InfantryType"),
+                    ("FreeUnit", "E1"),
+                    ("Owner", "British,French,Germans,Americans,Alliance"),
+                    ("TechLevel", "1"),
+                ],
+            ),
+            (
+                "E1",
+                &[
+                    ("Strength", "100"),
+                    ("Cost", "200"),
+                    ("Owner", "British,French,Germans,Americans,Alliance"),
+                    ("TechLevel", "1"),
+                ],
+            ),
+        ]));
+        let (mut b, mut meta, mut next_id) = yard_battle();
+        seed_building(&mut b, &inf, &mut meta, &mut next_id, 10, "GAPOWR", (6, 2));
+        let mut factory = Factory::new(0);
+        factory.refresh(&b, &inf, &meta);
+        assert!(factory.build(&mut b, "GAPILE").is_ok());
+        let total = factory.tabs[Q_STRUCTURES].head().unwrap().total;
+        for _ in 0..total {
+            factory.tick(&mut b, &inf, &mut meta, &mut next_id);
+        }
+        assert!(
+            factory
+                .place(&mut b, &inf, &mut meta, &mut next_id, 6, 5)
+                .is_ok()
+        );
+        assert_eq!(
+            count_type(&meta, "E1"),
+            1,
+            "non-mining FreeUnit still grants"
+        );
+        assert_eq!(count_type(&meta, "CMIN"), 0);
+    }
+
+    #[test]
+    fn free_unit_blocked_ring_refunds_soylent_or_cost() {
+        let rules = Rules::new(&sections(&[
+            ("BuildingTypes", &[("0", "TINY")]),
+            ("VehicleTypes", &[("0", "CMIN")]),
+            (
+                "TINY",
+                &[
+                    ("Strength", "800"),
+                    ("Cost", "100"),
+                    ("FreeUnit", "CMIN"),
+                    ("Foundation", "1x1"),
+                ],
+            ),
+            (
+                "CMIN",
+                &[
+                    ("Strength", "240"),
+                    ("Cost", "1400"),
+                    ("Soylent", "777"),
+                    ("Harvester", "yes"),
+                ],
+            ),
+        ]));
+        // Seal every ring cell around a 1×1 at (1,1) with living infantry.
+        let mut units = vec![Unit {
+            id: 1,
+            side: SIDE_PLAYER,
+            x: 1,
+            y: 1,
+            hp: 800,
+            kind: KIND_BUILDING,
+        }];
+        let mut uid = 2u32;
+        for y in 0..3 {
+            for x in 0..3 {
+                if x == 1 && y == 1 {
+                    continue;
+                }
+                units.push(Unit {
+                    id: uid,
+                    side: SIDE_PLAYER,
+                    x,
+                    y,
+                    hp: 100,
+                    kind: KIND_INFANTRY,
+                });
+                uid += 1;
+            }
+        }
+        let mut b = Battle::new(3, 3, units, vec![false; 9]);
+        b.set_economy(5_000);
+        let mut meta = HashMap::new();
+        meta.insert(
+            1,
+            UnitMeta {
+                type_id: Some("TINY".into()),
+                max_hp: Some(800),
+                sight: Some(1),
+            },
+        );
+        assert!(b.reserve_structure(1, 1, 1));
+        let before = b.credits();
+        let mut next_id = uid;
+        let mut credit = FreeCredit::player();
+        deliver_free_unit(&mut b, &rules, &mut meta, &mut next_id, 1, &mut credit);
+        assert_eq!(count_type(&meta, "CMIN"), 0, "sealed ring grants nothing");
+        assert_eq!(b.credits(), before + 777, "Soylent refund to owner");
+    }
+
+    #[test]
+    fn free_unit_capture_blocked_refunds_new_owner_not_old_queue() {
+        let rules = Rules::new(&sections(&[
+            ("BuildingTypes", &[("0", "TINY")]),
+            ("VehicleTypes", &[("0", "CMIN")]),
+            (
+                "TINY",
+                &[
+                    ("Strength", "800"),
+                    ("Cost", "100"),
+                    ("FreeUnit", "CMIN"),
+                    ("Foundation", "1x1"),
+                ],
+            ),
+            (
+                "CMIN",
+                &[
+                    ("Strength", "240"),
+                    ("Cost", "1400"),
+                    ("Soylent", "555"),
+                    ("Harvester", "yes"),
+                ],
+            ),
+        ]));
+        // Seal ring around 1×1 at (1,1).
+        let mut units = vec![Unit {
+            id: 1,
+            side: SIDE_PLAYER,
+            x: 1,
+            y: 1,
+            hp: 800,
+            kind: KIND_BUILDING,
+        }];
+        let mut uid = 2u32;
+        for y in 0..3 {
+            for x in 0..3 {
+                if x == 1 && y == 1 {
+                    continue;
+                }
+                units.push(Unit {
+                    id: uid,
+                    side: SIDE_PLAYER,
+                    x,
+                    y,
+                    hp: 100,
+                    kind: KIND_INFANTRY,
+                });
+                uid += 1;
+            }
+        }
+        let mut b = Battle::new(3, 3, units, vec![false; 9]);
+        b.set_economy(5_000);
+        b.set_campaign(true);
+        let mut meta = HashMap::new();
+        meta.insert(
+            1,
+            UnitMeta {
+                type_id: Some("TINY".into()),
+                max_hp: Some(800),
+                sight: Some(1),
+            },
+        );
+        assert!(b.reserve_structure(1, 1, 1));
+        // Capture during buildup window: owner becomes AI side 1 before delivery.
+        let transferred = b.scenario_transfer(&[1], 1);
+        assert_eq!(transferred, vec![1]);
+        assert_eq!(live_unit(&b, 1).map(|u| u.side), Some(1));
+        let player_before = b.credits();
+        let mut ai_bag = 100u32;
+        let mut income = [0u32; 256];
+        let mut next_id = uid;
+        // Old player queue sink must not receive; AI bag for side 1 must.
+        let mut credit = FreeCredit::ai(1, &mut ai_bag);
+        deliver_free_unit(&mut b, &rules, &mut meta, &mut next_id, 1, &mut credit);
+        assert_eq!(count_type(&meta, "CMIN"), 0);
+        assert_eq!(b.credits(), player_before, "must not refund former owner");
+        assert_eq!(ai_bag, 100 + 555, "refund follows capture owner");
+
+        // Unknown AI side (ally) with only player sink: drop, never mispay player.
+        assert!(b.scenario_transfer(&[1], 2).contains(&1));
+        let mut credit_drop = FreeCredit::player();
+        deliver_free_unit(&mut b, &rules, &mut meta, &mut next_id, 1, &mut credit_drop);
+        assert_eq!(
+            b.credits(),
+            player_before,
+            "unknown receiver must not grant"
+        );
+
+        // Side-income route after player→AI: income[1] gets refund, player untouched.
+        assert!(b.scenario_transfer(&[1], 1).contains(&1));
+        let mut credit_sides = FreeCredit::sides(&mut income);
+        deliver_free_unit(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+            1,
+            &mut credit_sides,
+        );
+        assert_eq!(income[1], 555);
+        assert_eq!(b.credits(), player_before);
+    }
+
+    #[test]
+    fn free_unit_capture_then_open_ring_spawns_for_new_owner() {
+        let rules = Rules::new(&sections(&[
+            ("General", &[("BuildupTime", ".06")]),
+            (
+                "BuildingTypes",
+                &[("0", "GACNST"), ("1", "GAPOWR"), ("2", "GAREFN")],
+            ),
+            ("VehicleTypes", &[("0", "CMIN")]),
+            (
+                "GACNST",
+                &[
+                    ("Strength", "1000"),
+                    ("Factory", "BuildingType"),
+                    ("Owner", "British,French,Germans,Americans,Alliance"),
+                    ("TechLevel", "-1"),
+                ],
+            ),
+            (
+                "GAPOWR",
+                &[
+                    ("Strength", "750"),
+                    ("Cost", "800"),
+                    ("Power", "200"),
+                    ("Owner", "British,French,Germans,Americans,Alliance"),
+                    ("TechLevel", "1"),
+                ],
+            ),
+            (
+                "GAREFN",
+                &[
+                    ("Strength", "1000"),
+                    ("Cost", "2000"),
+                    ("Power", "-40"),
+                    ("Prerequisite", "POWER"),
+                    ("Refinery", "yes"),
+                    ("FreeUnit", "CMIN"),
+                    ("Owner", "British,French,Germans,Americans,Alliance"),
+                    ("TechLevel", "1"),
+                    ("Foundation", "3x3"),
+                ],
+            ),
+            (
+                "CMIN",
+                &[("Strength", "240"), ("Cost", "1400"), ("Harvester", "yes")],
+            ),
+        ]));
+        let (mut b, mut meta, mut next_id) = yard_battle();
+        b.set_campaign(true);
+        seed_building(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+            10,
+            "GAPOWR",
+            (6, 2),
+        );
+        let mut factory = Factory::new(0);
+        factory.refresh(&b, &rules, &meta);
+        place_ready_refinery(
+            &mut factory,
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+            (6, 5),
+        );
+        let refn = b
+            .units()
+            .iter()
+            .find(|u| {
+                meta.get(&u.id)
+                    .and_then(|m| m.type_id.as_deref())
+                    .is_some_and(|t| eq_id(t, "GAREFN"))
+            })
+            .map(|u| u.id)
+            .unwrap();
+        assert!(factory.pending_free.contains(&refn));
+        assert!(b.buildup(refn).is_some());
+        // Transfer to AI during buildup; delivery must spawn on AI side.
+        assert!(b.scenario_transfer(&[refn], 1).contains(&refn));
+        let wait = rules.buildup_ticks.saturating_add(2);
+        for _ in 0..wait {
+            b.tick();
+            factory.tick(&mut b, &rules, &mut meta, &mut next_id);
+        }
+        let miner = b.units().iter().find(|u| {
+            meta.get(&u.id)
+                .and_then(|m| m.type_id.as_deref())
+                .is_some_and(|t| eq_id(t, "CMIN"))
+        });
+        let miner = miner.expect("FreeUnit after capture");
+        assert_eq!(miner.side, 1, "spawn follows new owner");
+        assert_eq!(count_type(&meta, "CMIN"), 1);
+    }
+
+    #[test]
+    fn free_unit_exact_ring_does_not_spiral_past_distance_one() {
+        let rules = Rules::new(&sections(&[
+            ("BuildingTypes", &[("0", "TINY")]),
+            ("VehicleTypes", &[("0", "CMIN")]),
+            (
+                "TINY",
+                &[
+                    ("Strength", "800"),
+                    ("Cost", "100"),
+                    ("FreeUnit", "CMIN"),
+                    ("Foundation", "1x1"),
+                ],
+            ),
+            (
+                "CMIN",
+                &[
+                    ("Strength", "240"),
+                    ("Cost", "1400"),
+                    ("Soylent", "321"),
+                    ("Harvester", "yes"),
+                ],
+            ),
+        ]));
+        // 5×5 map: building at (2,2). Seal distance-1 ring; leave (0,0) open on ring 2.
+        let mut units = vec![Unit {
+            id: 1,
+            side: SIDE_PLAYER,
+            x: 2,
+            y: 2,
+            hp: 800,
+            kind: KIND_BUILDING,
+        }];
+        let mut uid = 2u32;
+        for y in 1..4 {
+            for x in 1..4 {
+                if x == 2 && y == 2 {
+                    continue;
+                }
+                units.push(Unit {
+                    id: uid,
+                    side: SIDE_PLAYER,
+                    x,
+                    y,
+                    hp: 100,
+                    kind: KIND_INFANTRY,
+                });
+                uid += 1;
+            }
+        }
+        let mut b = Battle::new(5, 5, units, vec![false; 25]);
+        b.set_economy(2_000);
+        let mut meta = HashMap::new();
+        meta.insert(
+            1,
+            UnitMeta {
+                type_id: Some("TINY".into()),
+                max_hp: Some(800),
+                sight: Some(1),
+            },
+        );
+        assert!(b.reserve_structure(1, 1, 1));
+        let before = b.credits();
+        let mut next_id = uid;
+        let mut credit = FreeCredit::player();
+        deliver_free_unit(&mut b, &rules, &mut meta, &mut next_id, 1, &mut credit);
+        assert_eq!(count_type(&meta, "CMIN"), 0, "must not spiral to ring 2");
+        assert_eq!(b.credits(), before + 321, "blocked ring refunds");
+        // No unit landed on the open outer cell.
+        assert!(
+            b.units()
+                .iter()
+                .filter(|u| u.hp > 0 && u.kind != KIND_BUILDING)
+                .all(|u| !(u.x == 0 && u.y == 0)),
+            "outer free cell must stay empty"
+        );
     }
 }

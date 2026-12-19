@@ -4,11 +4,13 @@
 use std::collections::HashMap;
 
 use super::factory::{
-    free_unit_for, live_foundation, meets_prerequisites, techno_foundation, ticks_for,
+    FreeCredit, deliver_free_unit, free_unit_for, live_foundation, live_unit, meets_prerequisites,
+    sweep_pending_free, techno_foundation, ticks_for,
 };
 use super::{Battle, Rules, Techno, Unit, UnitMeta, advance_next_id, configure_techno};
 
 const SIDE_ENEMY: u8 = 1;
+const SIDE_NEUTRAL: u8 = 3;
 const KIND_INFANTRY: u8 = 0;
 const KIND_VEHICLE: u8 = 1;
 const KIND_BUILDING: u8 = 2;
@@ -58,6 +60,8 @@ pub(super) struct Opponent {
     power_drain: i32,
     produced_inf: u32,
     produced_veh: u32,
+    /// Sparse building ids awaiting one-shot FreeUnit on BuildUp→Ready.
+    pending_free: Vec<u32>,
 }
 
 impl Opponent {
@@ -95,6 +99,9 @@ impl Opponent {
         income: u32,
     ) {
         self.credits = self.credits.saturating_add(income);
+        // FreeUnit after battle.tick (session) or same-frame place with zero buildup.
+        // Session path may have already swept via [`Self::sweep_pending_into`]; empty is a no-op.
+        self.deliver_pending_free(b, rules, meta, next_id);
         self.guard_job(b, rules, meta);
         self.progress_job(b, rules, meta, next_id);
         if self.job.as_ref().is_some_and(|j| j.ready) {
@@ -112,6 +119,24 @@ impl Opponent {
                 self.plan(b, rules, meta);
             }
         }
+    }
+
+    /// Session economy: deliver Ready FreeUnits from this queue into side income slots
+    /// so blocked refunds follow the building's owner at completion (including after
+    /// A→B transfer or when the original seat is skipped as defeated).
+    pub(super) fn sweep_pending_into(
+        &mut self,
+        b: &mut Battle,
+        rules: &Rules,
+        meta: &mut HashMap<u32, UnitMeta>,
+        next_id: &mut u32,
+        income: &mut [u32; 256],
+    ) {
+        if self.pending_free.is_empty() {
+            return;
+        }
+        let mut credit = FreeCredit::sides(income);
+        sweep_pending_free(&mut self.pending_free, b, rules, meta, next_id, &mut credit);
     }
 }
 
@@ -445,17 +470,51 @@ impl Opponent {
         *next_id = next_id.saturating_add(1);
         self.job = None;
         self.low_power_skip = false;
-
-        // TODO(compat): FreeUnit still spawns during buildup; ready-gated free-unit
-        // timing is not restored here.
-        if let Some(free) = free_unit_for(&type_id) {
-            if let Some(hid) = spawn_named_near(b, rules, meta, next_id, free, (x, y), self.side) {
-                b.set_worker(hid, true);
-            }
-        }
+        self.note_free_unit(b, rules, meta, next_id, id);
 
         // Keep power / ownership current for the same frame's follow-up plan gates.
         self.refresh(b, rules, meta);
+    }
+
+    /// Register sparse FreeUnit for a just-placed building; deliver now if already Ready.
+    fn note_free_unit(
+        &mut self,
+        b: &mut Battle,
+        rules: &Rules,
+        meta: &mut HashMap<u32, UnitMeta>,
+        next_id: &mut u32,
+        building_id: u32,
+    ) {
+        let Some(unit) = live_unit(b, building_id) else {
+            return;
+        };
+        if unit.side == SIDE_NEUTRAL {
+            return;
+        }
+        let tid = meta
+            .get(&building_id)
+            .and_then(|m| m.type_id.as_deref())
+            .unwrap_or("");
+        if free_unit_for(rules, tid).is_none() {
+            return;
+        }
+        if b.buildup(building_id).is_none() {
+            let mut credit = FreeCredit::ai(self.side, &mut self.credits);
+            deliver_free_unit(b, rules, meta, next_id, building_id, &mut credit);
+        } else {
+            self.pending_free.push(building_id);
+        }
+    }
+
+    fn deliver_pending_free(
+        &mut self,
+        b: &mut Battle,
+        rules: &Rules,
+        meta: &mut HashMap<u32, UnitMeta>,
+        next_id: &mut u32,
+    ) {
+        let mut credit = FreeCredit::ai(self.side, &mut self.credits);
+        sweep_pending_free(&mut self.pending_free, b, rules, meta, next_id, &mut credit);
     }
 
     /// Configured skirmish: queue standard miner or refinery UndeploysInto to quota.
@@ -973,6 +1032,7 @@ mod tests {
                     ("Prerequisite", "POWER"),
                     ("Refinery", "yes"),
                     ("ResourceDestination", "yes"),
+                    ("FreeUnit", "CMIN"),
                     ("Owner", "British,French,Germans,Americans,Alliance"),
                     ("TechLevel", "1"),
                     ("Sight", "4"),
@@ -1091,6 +1151,7 @@ mod tests {
                     ("Power", "-50"),
                     ("Prerequisite", "POWER"),
                     ("Refinery", "yes"),
+                    ("FreeUnit", "HARV"),
                     ("Owner", "Russians,Confederation,Africans,Arabs,Latin"),
                     ("TechLevel", "1"),
                     ("Sight", "4"),
@@ -1290,6 +1351,520 @@ mod tests {
         assert_eq!(b.credits(), player_credits);
         assert!(ai.credits < 10_000 - 800 - 2000);
         assert_eq!(ai.faction, 0);
+    }
+
+    fn allied_free_unit_buildup_rules() -> Rules {
+        Rules::new(&sections(&[
+            (
+                "General",
+                &[("HarvesterUnit", "CMIN"), ("BuildupTime", ".06")],
+            ),
+            ("AI", &[("BuildRefinery", "GAREFN")]),
+            (
+                "BuildingTypes",
+                &[
+                    ("0", "GACNST"),
+                    ("1", "GAPOWR"),
+                    ("2", "GAPILE"),
+                    ("3", "GAREFN"),
+                    ("4", "GAWEAP"),
+                ],
+            ),
+            ("InfantryTypes", &[("0", "E1")]),
+            ("VehicleTypes", &[("0", "MTNK"), ("1", "CMIN")]),
+            (
+                "GACNST",
+                &[
+                    ("Strength", "1000"),
+                    ("Factory", "BuildingType"),
+                    ("ConstructionYard", "yes"),
+                    ("Owner", "British,French,Germans,Americans,Alliance"),
+                    ("TechLevel", "-1"),
+                ],
+            ),
+            (
+                "GAPOWR",
+                &[
+                    ("Strength", "750"),
+                    ("Cost", "800"),
+                    ("Power", "200"),
+                    ("Prerequisite", "GACNST"),
+                    ("Owner", "British,French,Germans,Americans,Alliance"),
+                    ("TechLevel", "1"),
+                ],
+            ),
+            (
+                "GAPILE",
+                &[
+                    ("Strength", "500"),
+                    ("Cost", "500"),
+                    ("Prerequisite", "POWER"),
+                    ("Factory", "InfantryType"),
+                    ("Owner", "British,French,Germans,Americans,Alliance"),
+                    ("TechLevel", "1"),
+                ],
+            ),
+            (
+                "GAREFN",
+                &[
+                    ("Strength", "1000"),
+                    ("Cost", "2000"),
+                    ("Prerequisite", "POWER"),
+                    ("Refinery", "yes"),
+                    ("FreeUnit", "CMIN"),
+                    ("Owner", "British,French,Germans,Americans,Alliance"),
+                    ("TechLevel", "1"),
+                ],
+            ),
+            (
+                "GAWEAP",
+                &[
+                    ("Strength", "1000"),
+                    ("Cost", "2000"),
+                    ("Prerequisite", "BARRACKS,PROC"),
+                    ("Factory", "UnitType"),
+                    ("Owner", "British,French,Germans,Americans,Alliance"),
+                    ("TechLevel", "2"),
+                ],
+            ),
+            (
+                "E1",
+                &[
+                    ("Strength", "125"),
+                    ("Cost", "200"),
+                    ("Prerequisite", "BARRACKS"),
+                    ("Owner", "British,French,Germans,Americans,Alliance"),
+                    ("TechLevel", "1"),
+                ],
+            ),
+            (
+                "MTNK",
+                &[
+                    ("Strength", "300"),
+                    ("Cost", "700"),
+                    ("Prerequisite", "FACTORY"),
+                    ("Owner", "British,French,Germans,Americans,Alliance"),
+                    ("TechLevel", "2"),
+                ],
+            ),
+            (
+                "CMIN",
+                &[
+                    ("Strength", "1000"),
+                    ("Cost", "1400"),
+                    ("Harvester", "yes"),
+                    ("Prerequisite", "PROC"),
+                    ("Owner", "British,French,Germans,Americans,Alliance"),
+                    ("TechLevel", "1"),
+                ],
+            ),
+        ]))
+    }
+
+    #[test]
+    fn free_unit_ai_buildup_waits_then_grants_once_with_battle_ticks() {
+        let rules = allied_free_unit_buildup_rules();
+        assert!(rules.buildup_ticks > 0);
+        let (mut b, mut meta, mut next_id) = skirmish_with_yards("GACNST", 1000);
+        b.set_campaign(true);
+        seed_enemy_building(&mut b, &rules, &mut meta, &mut next_id, "GAPOWR", (6, 2));
+        let mut ai = Opponent::new(10_000);
+        ai.refresh(&b, &rules, &meta);
+        assert!(ai.try_start(&rules, "GAREFN"));
+        // Same ai.tick that sets ready also try_places and clears the job — observe place.
+        let place_budget = ai
+            .job
+            .as_ref()
+            .map(|j| j.remaining.saturating_add(16))
+            .unwrap_or(16);
+        for _ in 0..place_budget {
+            if enemy_has(&meta, &b, "GAREFN") {
+                break;
+            }
+            b.tick();
+            ai.tick(&mut b, &rules, &mut meta, &mut next_id, 0);
+        }
+        assert!(enemy_has(&meta, &b, "GAREFN"));
+        let refn = b
+            .units()
+            .iter()
+            .find(|u| {
+                u.side == SIDE_ENEMY
+                    && meta
+                        .get(&u.id)
+                        .and_then(|m| m.type_id.as_deref())
+                        .is_some_and(|t| eq_id(t, "GAREFN"))
+            })
+            .map(|u| u.id)
+            .unwrap();
+        assert!(
+            b.buildup(refn).is_some(),
+            "new building must still be in buildup"
+        );
+        assert!(
+            !enemy_has(&meta, &b, "CMIN"),
+            "AI must not grant during buildup"
+        );
+        let wait = rules.buildup_ticks.saturating_add(2);
+        for _ in 0..wait {
+            b.tick();
+            ai.tick(&mut b, &rules, &mut meta, &mut next_id, 0);
+        }
+        assert!(enemy_has(&meta, &b, "CMIN"), "AI FreeUnit after ready");
+        let miners = b
+            .units()
+            .iter()
+            .filter(|u| {
+                u.side == SIDE_ENEMY
+                    && meta
+                        .get(&u.id)
+                        .and_then(|m| m.type_id.as_deref())
+                        .is_some_and(|t| eq_id(t, "CMIN"))
+            })
+            .count();
+        assert_eq!(miners, 1);
+    }
+
+    #[test]
+    fn free_unit_ai_capture_to_player_spawns_for_player_not_ai_bag() {
+        let rules = allied_free_unit_buildup_rules();
+        assert!(rules.buildup_ticks > 0);
+        let (mut b, mut meta, mut next_id) = skirmish_with_yards("GACNST", 1000);
+        b.set_campaign(true);
+        seed_enemy_building(&mut b, &rules, &mut meta, &mut next_id, "GAPOWR", (6, 2));
+        let mut ai = Opponent::new(10_000);
+        ai.refresh(&b, &rules, &meta);
+        assert!(ai.try_start(&rules, "GAREFN"));
+        // Same ai.tick that sets ready also try_places and clears the job — observe place.
+        let place_budget = ai
+            .job
+            .as_ref()
+            .map(|j| j.remaining.saturating_add(16))
+            .unwrap_or(16);
+        for _ in 0..place_budget {
+            if enemy_has(&meta, &b, "GAREFN") {
+                break;
+            }
+            b.tick();
+            ai.tick(&mut b, &rules, &mut meta, &mut next_id, 0);
+        }
+        assert!(enemy_has(&meta, &b, "GAREFN"));
+        let refn = b
+            .units()
+            .iter()
+            .find(|u| {
+                u.side == SIDE_ENEMY
+                    && meta
+                        .get(&u.id)
+                        .and_then(|m| m.type_id.as_deref())
+                        .is_some_and(|t| eq_id(t, "GAREFN"))
+            })
+            .map(|u| u.id)
+            .expect("AI refinery");
+        assert!(
+            b.buildup(refn).is_some(),
+            "new building must still be in buildup"
+        );
+        assert!(
+            !enemy_has(&meta, &b, "CMIN"),
+            "AI must not grant during buildup"
+        );
+        assert!(ai.pending_free.contains(&refn));
+        // Capture to player during buildup.
+        assert!(b.scenario_transfer(&[refn], SIDE_PLAYER).contains(&refn));
+        let player_before = b.credits();
+        let ai_before = ai.credits;
+        // Post-capture: session-style b.tick + sweep_pending_into only.
+        // Full ai.tick would plan every PLAN_INTERVAL and re-buy the lost GAREFN.
+        let wait = rules.buildup_ticks.saturating_add(2);
+        let mut income = [0u32; 256];
+        let mut granted = false;
+        for _ in 0..wait {
+            if b.buildup(refn).is_some() {
+                assert!(
+                    !b.units().iter().any(|u| {
+                        meta.get(&u.id)
+                            .and_then(|m| m.type_id.as_deref())
+                            .is_some_and(|t| eq_id(t, "CMIN"))
+                    }),
+                    "no FreeUnit before buildup complete"
+                );
+                assert!(ai.pending_free.contains(&refn));
+            }
+            b.tick();
+            ai.sweep_pending_into(&mut b, &rules, &mut meta, &mut next_id, &mut income);
+            if !granted
+                && b.units().iter().any(|u| {
+                    meta.get(&u.id)
+                        .and_then(|m| m.type_id.as_deref())
+                        .is_some_and(|t| eq_id(t, "CMIN"))
+                })
+            {
+                granted = true;
+                assert!(b.buildup(refn).is_none(), "grant only after Ready");
+            }
+        }
+        assert!(granted, "FreeUnit after AI→player capture");
+        let miner = b
+            .units()
+            .iter()
+            .find(|u| {
+                meta.get(&u.id)
+                    .and_then(|m| m.type_id.as_deref())
+                    .is_some_and(|t| eq_id(t, "CMIN"))
+            })
+            .expect("FreeUnit after AI→player capture");
+        assert_eq!(miner.side, SIDE_PLAYER, "spawn follows player owner");
+        assert_eq!(b.credits(), player_before, "success path does not refund");
+        assert_eq!(ai.credits, ai_before, "AI bag untouched on success");
+        assert_eq!(
+            income[usize::from(SIDE_PLAYER)],
+            0,
+            "player side income no refund"
+        );
+        assert_eq!(
+            income[usize::from(SIDE_ENEMY)],
+            0,
+            "AI side income no refund"
+        );
+        assert!(ai.pending_free.is_empty());
+        let miners = b
+            .units()
+            .iter()
+            .filter(|u| {
+                meta.get(&u.id)
+                    .and_then(|m| m.type_id.as_deref())
+                    .is_some_and(|t| eq_id(t, "CMIN"))
+            })
+            .count();
+        assert_eq!(miners, 1, "transfer + complete grants once");
+    }
+
+    /// A starts FreeUnit buildup; ownership moves to B before Ready; sealed ring refunds
+    /// Soylent to B via side income. Covers receiver before/after A in the seat list,
+    /// no double pay on repeat sweep+tick, and A/player never receive the refund.
+    #[test]
+    fn free_unit_ai_a_to_b_blocked_refund_via_sides_order_independent() {
+        const SIDE_A: u8 = 1;
+        const SIDE_B: u8 = 2;
+        let rules = Rules::new(&sections(&[
+            ("General", &[("BuildupTime", ".06")]),
+            ("BuildingTypes", &[("0", "TINY")]),
+            ("VehicleTypes", &[("0", "CMIN")]),
+            (
+                "TINY",
+                &[
+                    ("Strength", "800"),
+                    ("Cost", "100"),
+                    ("FreeUnit", "CMIN"),
+                    ("Foundation", "1x1"),
+                ],
+            ),
+            (
+                "CMIN",
+                &[
+                    ("Strength", "240"),
+                    ("Cost", "1400"),
+                    ("Soylent", "555"),
+                    ("Harvester", "yes"),
+                ],
+            ),
+        ]));
+        assert!(rules.buildup_ticks > 0);
+
+        for b_before_a in [false, true] {
+            // Seal every ring cell around 1×1 at (1,1).
+            let mut units = vec![Unit {
+                id: 1,
+                side: SIDE_A,
+                x: 1,
+                y: 1,
+                hp: 800,
+                kind: KIND_BUILDING,
+            }];
+            let mut uid = 2u32;
+            for y in 0..3 {
+                for x in 0..3 {
+                    if x == 1 && y == 1 {
+                        continue;
+                    }
+                    units.push(Unit {
+                        id: uid,
+                        side: SIDE_A,
+                        x,
+                        y,
+                        hp: 100,
+                        kind: KIND_INFANTRY,
+                    });
+                    uid += 1;
+                }
+            }
+            let mut b = Battle::new(3, 3, units, vec![false; 9]);
+            b.set_economy(5_000);
+            b.set_campaign(true);
+            let mut meta = HashMap::new();
+            meta.insert(
+                1,
+                UnitMeta {
+                    type_id: Some("TINY".into()),
+                    max_hp: Some(800),
+                    sight: Some(1),
+                },
+            );
+            assert!(b.reserve_structure(1, 1, 1));
+            assert!(b.begin_buildup(1, rules.buildup_ticks));
+
+            let mut a = Opponent::for_side(1_000, SIDE_A, 2);
+            let mut c = Opponent::for_side(2_000, SIDE_B, 2);
+            a.pending_free.push(1);
+            // Ownership flips to B while still in A's pending queue.
+            assert!(b.scenario_transfer(&[1], SIDE_B).contains(&1));
+            assert_eq!(live_unit(&b, 1).map(|u| u.side), Some(SIDE_B));
+
+            let player_before = b.credits();
+            let a_before = a.credits;
+            let b_before = c.credits;
+            let mut next_id = uid;
+            let wait = rules.buildup_ticks.saturating_add(2);
+            for _ in 0..wait {
+                b.tick();
+            }
+            assert!(b.buildup(1).is_none(), "buildup must finish");
+
+            // Session order: sweep every pending queue into side income, then claim+tick.
+            let mut income = [0u32; 256];
+            if b_before_a {
+                c.sweep_pending_into(&mut b, &rules, &mut meta, &mut next_id, &mut income);
+                a.sweep_pending_into(&mut b, &rules, &mut meta, &mut next_id, &mut income);
+            } else {
+                a.sweep_pending_into(&mut b, &rules, &mut meta, &mut next_id, &mut income);
+                c.sweep_pending_into(&mut b, &rules, &mut meta, &mut next_id, &mut income);
+            }
+            assert_eq!(income[usize::from(SIDE_B)], 555, "refund follows B owner");
+            assert_eq!(income[usize::from(SIDE_A)], 0, "A must not receive");
+            assert_eq!(b.credits(), player_before, "player ledger untouched");
+
+            if b_before_a {
+                let gained_b = income[usize::from(SIDE_B)];
+                c.tick(&mut b, &rules, &mut meta, &mut next_id, gained_b);
+                let gained_a = income[usize::from(SIDE_A)];
+                a.tick(&mut b, &rules, &mut meta, &mut next_id, gained_a);
+            } else {
+                let gained_a = income[usize::from(SIDE_A)];
+                a.tick(&mut b, &rules, &mut meta, &mut next_id, gained_a);
+                let gained_b = income[usize::from(SIDE_B)];
+                c.tick(&mut b, &rules, &mut meta, &mut next_id, gained_b);
+            }
+            assert_eq!(a.credits, a_before, "original holder must not gain");
+            assert_eq!(c.credits, b_before + 555, "B receives Soylent refund");
+            assert_eq!(b.credits(), player_before);
+            assert!(a.pending_free.is_empty());
+
+            // Repeat sweep+tick: no second refund.
+            let mut income2 = [0u32; 256];
+            a.sweep_pending_into(&mut b, &rules, &mut meta, &mut next_id, &mut income2);
+            c.sweep_pending_into(&mut b, &rules, &mut meta, &mut next_id, &mut income2);
+            assert_eq!(income2[usize::from(SIDE_B)], 0);
+            assert_eq!(income2[usize::from(SIDE_A)], 0);
+            let a_mid = a.credits;
+            let b_mid = c.credits;
+            a.tick(&mut b, &rules, &mut meta, &mut next_id, 0);
+            c.tick(&mut b, &rules, &mut meta, &mut next_id, 0);
+            assert_eq!(a.credits, a_mid);
+            assert_eq!(c.credits, b_mid);
+            assert_eq!(b.credits(), player_before);
+        }
+    }
+
+    /// Original holder skipped (defeated seat): pending still on A, owner is B —
+    /// session-style sides sweep still pays B without ticking A.
+    #[test]
+    fn free_unit_ai_a_defeated_pending_refunds_b_via_sides_without_a_tick() {
+        const SIDE_A: u8 = 1;
+        const SIDE_B: u8 = 2;
+        let rules = Rules::new(&sections(&[
+            ("BuildingTypes", &[("0", "TINY")]),
+            ("VehicleTypes", &[("0", "CMIN")]),
+            (
+                "TINY",
+                &[
+                    ("Strength", "800"),
+                    ("Cost", "100"),
+                    ("FreeUnit", "CMIN"),
+                    ("Foundation", "1x1"),
+                ],
+            ),
+            (
+                "CMIN",
+                &[
+                    ("Strength", "240"),
+                    ("Cost", "1400"),
+                    ("Soylent", "321"),
+                    ("Harvester", "yes"),
+                ],
+            ),
+        ]));
+        let mut units = vec![Unit {
+            id: 1,
+            side: SIDE_A,
+            x: 1,
+            y: 1,
+            hp: 800,
+            kind: KIND_BUILDING,
+        }];
+        let mut uid = 2u32;
+        for y in 0..3 {
+            for x in 0..3 {
+                if x == 1 && y == 1 {
+                    continue;
+                }
+                units.push(Unit {
+                    id: uid,
+                    side: SIDE_A,
+                    x,
+                    y,
+                    hp: 100,
+                    kind: KIND_INFANTRY,
+                });
+                uid += 1;
+            }
+        }
+        let mut b = Battle::new(3, 3, units, vec![false; 9]);
+        b.set_economy(4_000);
+        b.set_campaign(true);
+        let mut meta = HashMap::new();
+        meta.insert(
+            1,
+            UnitMeta {
+                type_id: Some("TINY".into()),
+                max_hp: Some(800),
+                sight: Some(1),
+            },
+        );
+        assert!(b.reserve_structure(1, 1, 1));
+        let mut a = Opponent::for_side(500, SIDE_A, 2);
+        let mut c = Opponent::for_side(800, SIDE_B, 2);
+        a.pending_free.push(1);
+        assert!(b.scenario_transfer(&[1], SIDE_B).contains(&1));
+        let player_before = b.credits();
+        let a_before = a.credits;
+        let mut next_id = uid;
+        let mut income = [0u32; 256];
+        // Defeated A is not ticked; only its pending queue is swept.
+        a.sweep_pending_into(&mut b, &rules, &mut meta, &mut next_id, &mut income);
+        assert_eq!(income[usize::from(SIDE_B)], 321);
+        assert_eq!(income[usize::from(SIDE_A)], 0);
+        c.tick(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+            income[usize::from(SIDE_B)],
+        );
+        assert_eq!(a.credits, a_before, "defeated A bag untouched");
+        assert_eq!(c.credits, 800 + 321);
+        assert_eq!(b.credits(), player_before);
+        assert!(a.pending_free.is_empty());
     }
 
     #[test]

@@ -761,6 +761,7 @@ mod tests {
                 y: 20,
                 facing: 0,
                 frame: 0,
+                flash_q8: 0,
             },
             Pose {
                 id: 5,
@@ -768,6 +769,7 @@ mod tests {
                 y: 40,
                 facing: 0,
                 frame: 0,
+                flash_q8: 0,
             },
             Pose {
                 id: 9,
@@ -775,6 +777,7 @@ mod tests {
                 y: 60,
                 facing: 0,
                 frame: 0,
+                flash_q8: 0,
             },
         ];
         assert_eq!(pose_xy(&poses, 5), Some((30, 40)));
