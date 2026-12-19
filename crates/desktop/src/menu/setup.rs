@@ -426,12 +426,7 @@ impl Panel {
                 }
                 false
             }
-            "up" => {
-                if self.drag.take().is_some() {
-                    return true;
-                }
-                false
-            }
+            "up" => self.drag.take().is_some(),
             "move" => {
                 if let Some(kind) = self.drag {
                     apply_slider(cfg, kind, x);

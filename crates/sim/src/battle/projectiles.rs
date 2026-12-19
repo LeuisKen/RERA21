@@ -651,10 +651,7 @@ impl Battle {
             return false;
         }
         let air = self.agents[vi].mobility == MOBILITY_FLY;
-        if !targets_match(flight.targets, air) {
-            return false;
-        }
-        true
+        targets_match(flight.targets, air)
     }
 
     fn retaliate_from_primary(&mut self, flight: &Flight) {

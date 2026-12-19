@@ -1746,10 +1746,7 @@ fn parse_ignore_auto(
         .and_then(parse_i32_floor)
         .unwrap_or(0);
     // Positive SpecialThreatValue on non-buildings stays auto-targetable.
-    if special > 0 && kind != 2 {
-        return false;
-    }
-    true
+    special <= 0 || kind == 2
 }
 
 pub(super) fn parse_number(raw: &str) -> Option<f64> {

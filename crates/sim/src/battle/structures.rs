@@ -650,10 +650,7 @@ impl Battle {
         let Some(y1) = y.checked_add(h) else {
             return false;
         };
-        if x < 0 || y < 0 || x1 > self.width || y1 > self.height {
-            return false;
-        }
-        true
+        x >= 0 && y >= 0 && x1 <= self.width && y1 <= self.height
     }
 
     /// Land building rules: in-bounds, not blocked, not void, not water.
