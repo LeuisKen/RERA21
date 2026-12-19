@@ -676,12 +676,8 @@ pub fn loco_kind_for(techno: &Techno, kind: u8, mobility: u8) -> u8 {
     if mobility == MOBILITY_FLY {
         return 5; // Winged
     }
-    if techno.movement_scale == 65 {
-        // Ship / Vehicle / Chrono share scale 65 — naval profile covers water.
-        if kind == KIND_INFANTRY {
-            return 0;
-        }
-        return 1; // Drive
+    if let Some(class) = techno.locomotor {
+        return class as u8;
     }
     if mobility == MOBILITY_WATER {
         return 1;

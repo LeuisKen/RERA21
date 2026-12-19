@@ -3,6 +3,8 @@
 //! Tracks authoritative `stride` / `stride_age` between adjacent cells with linear
 //! map lerp (no per-cell brake). Non-adjacent jumps snap. Facing is 8-way
 //! clockwise with 0 = north and 2 = east.
+//! Live vehicle poses use the two drive samples for planar position while
+//! retaining the track's height, facing, animation and click feedback.
 //!
 //! Bridge deck lift uses match [`BattleSession::deck_elevation`]: only units
 //! actually on a live deck rise above ground `z`. Enter/exit strides lerp the
@@ -20,6 +22,7 @@ use std::collections::HashMap;
 
 const ORIGIN_X: i32 = 556;
 const ORIGIN_Y: i32 = 480;
+const KIND_VEHICLE: u8 = 1;
 /// Matches terrain isometric half-height so deck elev shares the cell `z` scale.
 const TILE_HALF_H: i32 = 15;
 const FACINGS: u8 = 8;
@@ -149,7 +152,7 @@ impl Motion {
         cam: (i32, i32),
         alpha: f64,
     ) -> Vec<Pose> {
-        self.sample_poses(state, land, cam, alpha, |_, _, _| 0)
+        self.sample_poses(state, land, cam, alpha, |_, _, _| 0, |_| None)
     }
 
     /// Like [`Self::poses`], lifting untracked feet via match deck elev.
@@ -161,9 +164,14 @@ impl Motion {
         alpha: f64,
         session: &BattleSession,
     ) -> Vec<Pose> {
-        self.sample_poses(state, land, cam, alpha, |id, x, y| {
-            session.deck_elevation(id, x, y)
-        })
+        self.sample_poses(
+            state,
+            land,
+            cam,
+            alpha,
+            |id, x, y| session.deck_elevation(id, x, y),
+            |id| session.drive_offsets_256(id),
+        )
     }
 
     fn sync_snapshot(
@@ -197,6 +205,7 @@ impl Motion {
         cam: (i32, i32),
         alpha: f64,
         mut deck: impl FnMut(u32, i32, i32) -> u8,
+        mut drive: impl FnMut(u32) -> Option<[(i16, i16); 2]>,
     ) -> Vec<Pose> {
         let BattleResponse::State { tick, units, cargo, .. } = state else {
             return Vec::new();
@@ -230,7 +239,17 @@ impl Motion {
                     0u8,
                 ),
             };
-            let (sx, sy) = map_to_screen(land, mx, my, cam, elev);
+            // A vehicle can drive within one cell before its first grid step.
+            // The session supplies samples only while the drive is active.
+            let offsets = if unit.kind == KIND_VEHICLE {
+                drive(unit.id)
+            } else {
+                None
+            };
+            let (sx, sy) = match offsets {
+                Some(samples) => drive_to_screen(land, unit, samples, frac, cam, elev),
+                None => map_to_screen(land, mx, my, cam, elev),
+            };
             out.push(Pose {
                 id: unit.id,
                 x: sx,
@@ -551,6 +570,26 @@ fn map_to_screen(land: &Terrain, rx: f64, ry: f64, cam: (i32, i32), elev: f64) -
     (
         (wx.round() as i32) - cam.0 + ORIGIN_X,
         (wy - lift).round() as i32 - cam.1 + ORIGIN_Y,
+    )
+}
+
+/// Both offsets use the snapshot's cell center, even across a cell boundary.
+/// Project at full precision before flooring the final screen coordinates.
+fn drive_to_screen(
+    land: &Terrain,
+    unit: &UnitDto,
+    [from, to]: [(i16, i16); 2],
+    frac: f64,
+    cam: (i32, i32),
+    elev: f64,
+) -> (i32, i32) {
+    let rx = f64::from(unit.x) + lerp(f64::from(from.0), f64::from(to.0), frac) / 256.0;
+    let ry = f64::from(unit.y) + lerp(f64::from(from.1), f64::from(to.1), frac) / 256.0;
+    let (wx, wy) = project_map_frac(|x, y| land.world(x, y), rx, ry);
+    let lift = elev * f64::from(TILE_HALF_H);
+    (
+        wx.floor() as i32 - cam.0 + ORIGIN_X,
+        (wy - lift).floor() as i32 - cam.1 + ORIGIN_Y,
     )
 }
 
@@ -1497,6 +1536,109 @@ mod tests {
             [0, 0, 14, 14],
             vec![(1, 1, 0, 0), (2, 2, 0, 0), (3, 3, 0, 0), (4, 4, 0, 0)],
         )
+    }
+
+    fn vehicle(id: u32, x: i32, y: i32) -> UnitDto {
+        UnitDto {
+            kind: KIND_VEHICLE,
+            type_id: Some("MTNK".into()),
+            ..infantry(id, x, y)
+        }
+    }
+
+    #[test]
+    fn drive_uses_fractional_offsets_before_a_grid_step_and_floors_projection() {
+        let mut motion = Motion::default();
+        let land = flat_land();
+        let state = state_with(8, vec![vehicle(1, 4, 4)]);
+        motion.update(&state);
+        let cam = (123, 91);
+        let (cx, cy) = map_to_screen(&land, 4.0, 4.0, cam, 0.0);
+        let sample = |alpha| {
+            let pose = motion.sample_poses(
+                &state,
+                &land,
+                cam,
+                alpha,
+                |_, _, _| 0,
+                |_| Some([(1, -25), (2, -50)]),
+            )[0];
+            (pose.x - cx, pose.y - cy)
+        };
+        assert_eq!(sample(0.0), (3, -2));
+        assert_eq!(sample(0.5), (4, -3));
+        assert_eq!(sample(1.0), (6, -3));
+        assert_eq!(sample(f64::NAN), sample(0.0));
+        assert_eq!(sample(1.5), sample(1.0));
+        let standalone = motion.poses(&state, &land, cam, 0.5)[0];
+        assert_eq!((standalone.x, standalone.y), (cx, cy));
+    }
+
+    #[test]
+    fn drive_crosses_cell_boundaries_without_reapplying_stride() {
+        let mut motion = Motion::default();
+        let land = flat_land();
+        let before = state_with(20, vec![vehicle(1, 4, 4)]);
+        motion.update(&before);
+        let end = motion.sample_poses(
+            &before,
+            &land,
+            (0, 0),
+            1.0,
+            |_, _, _| 0,
+            |_| Some([(0, -235), (0, -261)]),
+        )[0];
+        let mut next = vehicle(1, 4, 3);
+        next.stride = 8;
+        let after = state_with(21, vec![next]);
+        motion.update(&after);
+        let start = motion.sample_poses(
+            &after,
+            &land,
+            (0, 0),
+            0.0,
+            |_, _, _| 0,
+            |_| Some([(0, -5), (0, -31)]),
+        )[0];
+        assert_eq!((end.x, end.y), (start.x, start.y));
+        assert!(start.frame > 0);
+        assert_eq!(start.facing, 0);
+        let (cx, cy) = map_to_screen(&land, 4.0, 3.0, (0, 0), 0.0);
+        assert_eq!((start.x - cx, start.y - cy), (0, -1));
+    }
+
+    #[test]
+    fn drive_keeps_deck_and_walk_while_missing_samples_keep_the_snap() {
+        let mut motion = Motion::default();
+        let land = flat_land();
+        motion.update(&state_with(0, vec![vehicle(1, 3, 4), vehicle(2, 1, 1)]));
+        let mut moving = vehicle(1, 4, 4);
+        moving.stride = 8;
+        moving.stride_age = 4;
+        moving.flash_until = 16;
+        let mut dead = vehicle(4, 4, 4);
+        dead.hp = 0;
+        let state = state_with(5, vec![moving, vehicle(2, 6, 5), infantry(3, 4, 4), dead]);
+        motion.update_with_deck_fn(&state, |id, _, _| if id == 1 { 4 } else { 0 });
+        let fallback = motion.poses(&state, &land, (0, 0), 0.0);
+        let driven = motion.sample_poses(
+            &state,
+            &land,
+            (0, 0),
+            0.0,
+            |_, _, _| 0,
+            |id| match id {
+                1 => Some([(1, -25), (2, -50)]),
+                2 => None,
+                _ => panic!("unexpected drive lookup for {id}"),
+            },
+        );
+        assert_eq!(driven.len(), 3);
+        assert_eq!(driven[1..], fallback[1..]);
+        let snapped = map_to_screen(&land, 6.0, 5.0, (0, 0), 0.0);
+        assert_eq!((driven[1].x, driven[1].y), snapped);
+        let (x, y) = map_to_screen(&land, 4.0, 4.0, (0, 0), 2.0);
+        assert_eq!(driven[0], Pose { x: x + 3, y: y - 2, ..fallback[0] });
     }
 
     fn state_with(tick: u32, units: Vec<UnitDto>) -> BattleResponse {

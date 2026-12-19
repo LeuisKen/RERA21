@@ -36,6 +36,54 @@ pub(super) struct Turret {
     pub guided: [bool; 2],
     /// Per weapon slot: omni-fire skips the aim gate.
     pub omni: [bool; 2],
+    travel: DriveTurn,
+}
+
+/// A drive turn samples a fixed arc at integer ticks. Keeping the quotient
+/// and the time left avoids accumulating rounding errors in display angles.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct DriveTurn {
+    delta_per_tick: i16,
+    remaining: u16,
+}
+
+impl DriveTurn {
+    // The movement circle runs clockwise. Display yaw runs counterclockwise.
+    fn heading(yaw32: u16) -> u16 {
+        (((u32::from(yaw32) * 256 + 22) / 45) as u16).wrapping_neg()
+    }
+
+    fn begin(from: u16, to: u16, step32: u16) -> Self {
+        // The signed half turn takes the negative arc on the movement circle.
+        let diff = to.wrapping_sub(from) as i16;
+        let rate = ((u32::from(step32.min(127 * 45)) * 256 + 22) / 45) as u16;
+        let remaining = diff.unsigned_abs().checked_div(rate).unwrap_or(0);
+        let delta_per_tick = i32::from(diff).checked_div(i32::from(remaining)).unwrap_or(0) as i16;
+        Self { delta_per_tick, remaining }
+    }
+
+    /// A barrel slewing toward a movement destination breaks an exact
+    /// half-turn tie clockwise. The independently steered hull turns left.
+    fn barrel(from: u16, to: u16, step32: u16) -> Self {
+        let mut arc = Self::begin(from, to, step32);
+        if to.wrapping_sub(from) == 32768 {
+            arc.delta_per_tick = arc.delta_per_tick.wrapping_neg();
+        }
+        arc
+    }
+
+    fn advance(&mut self) {
+        self.remaining = self.remaining.saturating_sub(1);
+    }
+
+    fn sample(self, to: u16) -> u16 {
+        to.wrapping_sub((self.delta_per_tick as u16).wrapping_mul(self.remaining))
+    }
+
+    fn yaw(self, desired: u16) -> u16 {
+        let raw = self.sample(Self::heading(desired));
+        (((u32::from(raw.wrapping_neg()) * 45 + 128) / 256) % u32::from(YAW_CIRCLE)) as u16
+    }
 }
 
 /// Hull facing / scripted body turn. Absent ⇒ no body-turn binding (turret hull
@@ -50,6 +98,7 @@ pub(super) struct BodyTurn {
     pub turning: bool,
     /// Script actually changed facing; cleared on move / morph / appear.
     pub scripted: bool,
+    drive: DriveTurn,
 }
 
 /// Stop an in-progress scripted body turn without clearing yaw / scripted overlay.
@@ -58,6 +107,7 @@ pub(super) struct BodyTurn {
 pub(super) fn cancel_body_turning(slot: &mut Option<BodyTurn>) {
     if let Some(body) = slot.as_mut() {
         body.turning = false;
+        body.drive = DriveTurn::default();
     }
 }
 
@@ -95,6 +145,7 @@ impl Battle {
                     step32,
                     guided,
                     omni,
+                    travel: DriveTurn::default(),
                 });
             }
         }
@@ -122,6 +173,7 @@ impl Battle {
                     step32,
                     turning: false,
                     scripted: false,
+                    drive: DriveTurn::default(),
                 });
             }
         }
@@ -150,6 +202,7 @@ impl Battle {
             body.yaw32 = yaw;
             body.desired_yaw32 = yaw;
             body.turning = false;
+            body.drive = DriveTurn::default();
             body.scripted = false;
         }
         if let Some(tur) = self.agents[i].turret.as_mut() {
@@ -170,6 +223,7 @@ impl Battle {
             body.yaw32 = yaw;
             body.desired_yaw32 = yaw;
             body.turning = false;
+            body.drive = DriveTurn::default();
             body.scripted = true;
             self.sync_turret_hull(i, yaw);
         }
@@ -230,6 +284,7 @@ impl Battle {
                     step32: 0,
                     turning: false,
                     scripted: false,
+                    drive: DriveTurn::default(),
                 });
             }
             let (step32, yaw_now) = match self.agents[i].body {
@@ -238,6 +293,7 @@ impl Battle {
             };
             let mut sync_hull = None;
             if let Some(body) = self.agents[i].body.as_mut() {
+                body.drive = DriveTurn::default();
                 body.desired_yaw32 = desired;
                 if step32 == 0 {
                     if yaw_now != desired {
@@ -281,6 +337,7 @@ impl Battle {
         tur.body_yaw32 = yaw;
         tur.yaw32 = yaw;
         tur.desired_yaw32 = yaw;
+        tur.travel = DriveTurn::default();
         true
     }
 
@@ -296,13 +353,54 @@ impl Battle {
         self.agents.get(i)?.body.map(|b| b.yaw32)
     }
 
-    /// Ground drive: face `(dx,dy)` before committing the cell step.
-    /// Unbound hulls return true (legacy snap-on-commit). `step32 == 0` snaps and
-    /// allows the step immediately. Positive ROT starts a non-scripted TurnTask and
-    /// holds the step until yaw matches (completion flag may still be set).
-    /// Active scripted ForceFacing keeps its desired yaw (incl. north wrap) and
-    /// still holds the cell step until that TurnTask completes.
+    /// Keep a physical turn when replacing the destination. A scripted
+    /// facing or standing attack aim yields to a new movement order.
+    pub(super) fn accept_move_facing(&mut self, ui: usize) {
+        if let Some(body) = self.agents[ui].body.as_mut() {
+            if body.drive.remaining == 0 {
+                body.turning = false;
+                body.scripted = false;
+            }
+        }
+    }
+
+    /// Advance once before choosing the next cell. No new path search or
+    /// change of turn destination is needed while the chassis is turning.
+    pub(super) fn waiting_for_drive_turn(&mut self, ui: usize) -> bool {
+        let Some(body) = self.agents[ui].body.as_mut() else { return false };
+        if body.drive.remaining == 0 {
+            return false;
+        }
+        body.drive.remaining -= 1;
+        body.yaw32 = body.drive.yaw(body.desired_yaw32);
+        body.turning = body.drive.remaining != 0;
+        let (yaw, pending) = (body.yaw32, body.turning);
+        self.sync_turret_hull(ui, yaw);
+        pending
+    }
+
+    fn begin_drive_turn(&mut self, ui: usize, desired: u16, rolling: bool) {
+        let Some(body) = self.agents[ui].body.as_mut() else { return };
+        body.drive = DriveTurn::begin(
+            DriveTurn::heading(body.yaw32), DriveTurn::heading(desired), body.step32,
+        );
+        // On a track boundary this tick already covers the terminal sample.
+        // From rest the first sample is at elapsed time zero.
+        if rolling {
+            body.drive.advance();
+        }
+        body.desired_yaw32 = desired;
+        body.yaw32 = body.drive.yaw(desired);
+        body.turning = body.drive.remaining != 0;
+        body.scripted = false;
+        let yaw = body.yaw32;
+        self.sync_turret_hull(ui, yaw);
+    }
+
+    /// A fresh drive turn uses this tick for facing, even for a sub-tick
+    /// angle. The first aligned check can then admit the vehicle.
     pub(super) fn prepare_drive_step(&mut self, ui: usize, dx: i32, dy: i32) -> bool {
+        let rolling = self.agents[ui].motion.pace > 0;
         if !self.drive_facing_blocks(ui, dx, dy) {
             return true;
         }
@@ -315,6 +413,10 @@ impl Battle {
             return false;
         }
         let desired = yaw32_from_delta(dx, dy);
+        if self.is_ground_drive(ui) {
+            self.begin_drive_turn(ui, desired, rolling);
+            return false;
+        }
         if step32 == 0 {
             if let Some(body) = self.agents[ui].body.as_mut() {
                 body.yaw32 = desired;
@@ -357,10 +459,24 @@ impl Battle {
                         }
                         _ => Some(body),
                     },
+                    Order::Move { x, y } if self.is_ground_drive(ui) => {
+                        // The turret follows a new move target immediately, even
+                        // while the chassis must finish the committed track.
+                        let unit = &self.units[ui];
+                        let delta = (x - unit.x, y - unit.y);
+                        if delta == (0, 0) {
+                            Some(body)
+                        } else {
+                            Some(yaw32_from_delta(delta.0, delta.1))
+                        }
+                    }
                     Order::Idle | Order::Move { .. } => Some(body),
                 };
                 if let (Some(yaw), Some(tur)) = (next, self.agents[ui].turret.as_mut()) {
-                    tur.desired_yaw32 = yaw;
+                    if tur.desired_yaw32 != yaw {
+                        tur.travel = DriveTurn::default();
+                        tur.desired_yaw32 = yaw;
+                    }
                 }
                 continue;
             }
@@ -371,7 +487,7 @@ impl Battle {
             let Some(body) = self.agents[ui].body else {
                 continue;
             };
-            if body.scripted && body.turning {
+            if body.drive.remaining != 0 || (body.scripted && body.turning) {
                 continue;
             }
             let target = match self.agents[ui].order {
@@ -435,13 +551,28 @@ impl Battle {
             if self.units[ui].hp <= 0 {
                 continue;
             }
+            let travel = matches!(self.agents[ui].order, Order::Move { .. }) && self.is_ground_drive(ui);
             if let Some(tur) = self.agents[ui].turret.as_mut() {
-                tur.yaw32 = turn_toward(tur.yaw32, tur.desired_yaw32, tur.step32);
+                if travel && tur.yaw32 != tur.desired_yaw32 {
+                    if tur.travel.remaining == 0 {
+                        tur.travel = DriveTurn::barrel(
+                            DriveTurn::heading(tur.yaw32),
+                            DriveTurn::heading(tur.desired_yaw32),
+                            tur.step32,
+                        );
+                    } else {
+                        tur.travel.advance();
+                    }
+                    tur.yaw32 = tur.travel.yaw(tur.desired_yaw32);
+                } else {
+                    tur.travel = DriveTurn::default();
+                    tur.yaw32 = turn_toward(tur.yaw32, tur.desired_yaw32, tur.step32);
+                }
             }
             let Some(body) = self.agents[ui].body else {
                 continue;
             };
-            if !body.turning {
+            if !body.turning || body.drive.remaining != 0 {
                 continue;
             }
             if body.yaw32 == body.desired_yaw32 {
@@ -458,24 +589,34 @@ impl Battle {
         }
     }
 
-    /// Update hull facing after a successful cell step (`dx`,`dy` of that step).
-    pub(super) fn note_turret_body_step(&mut self, ui: usize, dx: i32, dy: i32) {
-        if dx == 0 && dy == 0 {
-            return;
-        }
-        let yaw = yaw32_from_delta(dx, dy);
-        if let Some(tur) = self.agents[ui].turret.as_mut() {
-            // Bound hulls face the step via prepare_drive_step before commit;
-            // turret hull slot still tracks the committed cell facing here.
-            // TODO(compat): sub-cell locomotor facing is not part of the kernel yet.
-            tur.body_yaw32 = yaw;
-        }
+    pub(super) fn set_rolling_heading(&mut self, ui: usize, yaw: u16) {
         if let Some(body) = self.agents[ui].body.as_mut() {
             body.yaw32 = yaw;
             body.desired_yaw32 = yaw;
             body.turning = false;
             body.scripted = false;
+            body.drive = DriveTurn::default();
         }
+        self.sync_turret_hull(ui, yaw);
+    }
+
+    /// Update hull facing after a successful cell step (`dx`,`dy` of that step).
+    pub(super) fn note_turret_body_step(&mut self, ui: usize, dx: i32, dy: i32) {
+        if dx == 0 && dy == 0 {
+            return;
+        }
+        if self.agents[ui].motion.track.bending() {
+            return;
+        }
+        let yaw = yaw32_from_delta(dx, dy);
+        if self.is_ground_drive(ui)
+            && self.agents[ui].body.is_some_and(|body| body.yaw32 != yaw)
+        {
+            // A rolling bend admitted by the drive advances alongside the stride.
+            self.begin_drive_turn(ui, yaw, true);
+            return;
+        }
+        self.set_rolling_heading(ui, yaw);
     }
 
     /// Clear scripted body overlay (move / morph).
@@ -486,6 +627,7 @@ impl Battle {
         if let Some(body) = self.agents[ui].body.as_mut() {
             body.scripted = false;
             body.turning = false;
+            body.drive = DriveTurn::default();
         }
     }
 
@@ -1288,6 +1430,7 @@ mod tests {
             body.yaw32 = 11_160;
             body.desired_yaw32 = 11_160;
             body.turning = false;
+            body.drive = DriveTurn::default();
             body.scripted = false;
             body.step32 = STEP_ROT8;
         }
@@ -1475,6 +1618,87 @@ mod tests {
         }
         assert!(stepped, "drive resumes after facing the waypoint");
         assert_eq!(w.body_yaw32(1), Some(270 * 32), "hull faces east on commit");
+    }
+
+    #[test]
+    fn drive_heading_uses_remaining_time_and_signed_half_turn() {
+        for (octants, ticks) in [(1, 6), (2, 12), (3, 19), (4, 25)] {
+            let mut arc = DriveTurn::begin(0, 8192 * octants, 5 * 45);
+            assert_eq!(arc.remaining, ticks);
+            arc.remaining = 0;
+            assert_eq!(arc.sample(8192 * octants), 8192 * octants);
+        }
+        for (from, to, start, next) in [
+            (0, 16384, 4, 1369), (0, 49152, 65532, 64167),
+            (16384, 49152, 16366, 15056), (16385, 49152, 16402, 17712),
+        ] {
+            let mut arc = DriveTurn::begin(from, to, 5 * 45);
+            assert_eq!(arc.sample(to), start);
+            arc.remaining -= 1;
+            assert_eq!(arc.sample(to), next);
+        }
+        assert_eq!(DriveTurn::begin(16385, 16384, 225).remaining, 0);
+        assert_eq!(DriveTurn::begin(0, 16384, 0).sample(16384), 16384);
+    }
+
+    #[test]
+    fn rolling_reversal_turns_the_barrel_first_and_finishes_the_current_stride() {
+        let mut b = Battle::new(12, 18, vec![
+            u(1, SIDE_PLAYER, KIND_TANK, 5, 9),
+            u(2, SIDE_ENEMY, KIND_INFANTRY, 11, 17),
+        ], open_map(12, 18));
+        let mut spec = armed(1, 0, 30);
+        spec.speed = 7;
+        assert!(b.configure(1, spec));
+        assert!(b.configure(2, unarmed()));
+        assert!(b.configure_motion(1, 65));
+        assert!(b.configure_body_turn(1, 225));
+        assert!(b.configure_turret(1, 225, [false; 2], [false; 2]));
+        b.move_to(&[1], 5, 5);
+        for _ in 0..21 { b.tick(); }
+        assert_eq!(b.units()[0].y, 6);
+        b.move_to(&[1], 5, 12);
+        for elapsed in 0..=33 {
+            b.tick();
+            let bin = |yaw: u16| ((yaw + 180) / 360) % 32;
+            let steps = |n: u16| (n.min(25) * 16 + 12) / 25;
+            assert_eq!(bin(b.turret_yaw32(1).unwrap()), (32 - steps(elapsed)) % 32);
+            assert_eq!(bin(b.body_yaw32(1).unwrap()), steps(elapsed.saturating_sub(8)));
+            assert_eq!(b.units()[0].y, if elapsed < 33 { 6 } else { 7 });
+        }
+    }
+
+    #[test]
+    fn replacing_a_drive_order_preserves_the_turn_and_skips_old_destination() {
+        let mut b = Battle::new(20, 5, vec![
+            u(1, SIDE_PLAYER, KIND_TANK, 9, 2),
+            u(2, SIDE_ENEMY, KIND_INFANTRY, 19, 4),
+        ], open_map(20, 5));
+        let mut stats = armed(1, 0, 30);
+        stats.speed = 7;
+        assert!(b.configure(1, stats));
+        assert!(b.configure(2, unarmed()));
+        assert!(b.configure_motion(1, 65));
+        assert!(b.configure_body_turn(1, 5 * 45));
+        assert!(b.seed_body_yaw(1, 0));
+        b.move_to(&[1], 15, 2);
+        for frame in 0..12 {
+            if frame == 4 || frame == 7 {
+                b.move_to(&[1], 2, 2);
+                assert!(matches!(b.player_order_target(1), Some(super::super::OrderTarget::Move { x: 2, y: 2 })));
+            }
+            b.tick();
+            assert_eq!(b.units()[0].x, 9);
+            let yaw = DriveTurn::begin(0, 16384, 225);
+            assert_eq!(b.body_yaw32(1), Some(DriveTurn { remaining: 12 - frame, ..yaw }.yaw(8640)));
+        }
+        for _ in 0..25 {
+            b.tick();
+            assert_eq!(b.units()[0].x, 9);
+        }
+        b.tick();
+        assert_eq!(b.units()[0].x, 8);
+        assert_eq!(b.body_yaw32(1), Some(2880));
     }
 
     #[test]

@@ -582,8 +582,8 @@ pub struct General {
     pub flight_level: u16,
     pub cloak_delay: u16,
     pub cloaking_stages: u16,
-    /// CloseEnough cells; missing → 0.
-    pub close_enough: u16,
+    /// Preserve fractional cell radii for movement, in 1/256 cell units.
+    pub close_enough_256: u32,
     pub reveal_trigger_radius: u16,
     pub psychic_reveal_radius: u16,
     pub tree_strength: i32,
@@ -637,7 +637,7 @@ impl Default for General {
             flight_level: 0,
             cloak_delay: 0,
             cloaking_stages: 9,
-            close_enough: 0,
+            close_enough_256: 576,
             reveal_trigger_radius: 0,
             psychic_reveal_radius: 0,
             tree_strength: 0,
@@ -716,8 +716,9 @@ impl General {
         )
         .unwrap_or(9)
         .max(1);
-        g.close_enough =
-            parse_u16_clamped(lookup.value("General", "CloseEnough").unwrap_or("")).unwrap_or(0);
+        if let Some(radius) = lookup.value("General", "CloseEnough").and_then(parse_number) {
+            g.close_enough_256 = (radius * 256.0).clamp(0.0, u32::MAX as f64) as u32;
+        }
         g.reveal_trigger_radius = parse_u16_clamped(
             lookup
                 .value("General", "RevealTriggerRadius")

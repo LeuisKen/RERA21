@@ -1,19 +1,14 @@
 //! Selected-unit Move / Attack target lines on the native battlefield.
 //!
-//! Wall-clock visibility window; geometry tracks interpolated poses and camera
-//! without restarting the timer. Parent `game` wires `mod target_lines`.
-//!
-//! After a successful explicit Move, destinations are remembered by stable id so
-//! the last adjacent stride can still paint while the sim has already gone Idle
-//! but the footpoint is still interpolating. Each successful Move also bumps the
-//! show window so rapid destination changes (including re-clicks of the same
-//! cell) refresh green lines without waiting for a selection change.
+//! Explicit selection and order gestures open a 25-tick window. Rendering
+//! samples the latest visible target and interpolated pose without extending it.
+//! Accepted moves replace the visible target on the next simulation step.
+//! Confirmed Move cells keep the final stride visible during interpolation.
 
 use crate::canvas::Canvas;
 use crate::motion::Pose;
 use crate::terrain::Terrain;
-use rera21_match::battle::{BattleSession, OrderTarget, UnitDto};
-use std::time::{Duration, Instant};
+use rera21_match::battle::{BattleSession, OrderTarget, Request, UnitDto};
 
 const VIEW_W: i32 = 1112;
 const VIEW_H: i32 = 960;
@@ -21,19 +16,9 @@ const ORIGIN_X: i32 = 556;
 const ORIGIN_Y: i32 = 480;
 /// Endpoint marker edge length in screen pixels (centered on the footpoint).
 const HEAD: i32 = 3;
-/// Wall-clock show window after selection or active-order config changes.
-const SHOW_MS: u64 = 1000;
+pub(super) const SHOW_TICKS: u32 = 25;
 const MOVE_COLOR: [u8; 4] = [0, 170, 0, 255];
 const ATTACK_COLOR: [u8; 4] = [173, 0, 0, 255];
-
-#[derive(Clone, Copy, Debug)]
-struct Seg {
-    x0: i32,
-    y0: i32,
-    x1: i32,
-    y1: i32,
-    attack: bool,
-}
 
 /// Battlefield slices needed to project one frame of target lines.
 ///
@@ -44,47 +29,135 @@ pub(super) struct DrawView<'a> {
     pub(super) poses: &'a [Pose],
     pub(super) units: &'a [UnitDto],
     pub(super) session: &'a BattleSession,
+    pub(super) tick: u32,
     pub(super) match_over: bool,
+}
+
+/// A tick alone cannot distinguish two orders in the same simulation step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct MoveStamp {
+    pub(super) tick: u32,
+    pub(super) serial: u32,
+}
+
+/// On the input tick the previous order still supplies the line. Keep world
+/// targets so both ends follow the moving units and camera on every redraw.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingMove {
+    stamp: MoveStamp,
+    previous: Option<OrderTarget>,
+    previous_trail: Option<(i32, i32)>,
+    previous_unpainted: Option<MoveStamp>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ConfirmedMove {
+    id: u32,
+    cell: (i32, i32),
+    /// Retired by the first visible stroke after the input tick.
+    pending: Option<PendingMove>,
 }
 
 /// Per-frame overlay of active player Move / Attack orders for the selection.
 #[derive(Default)]
 pub(super) struct TargetLines {
-    show_start: Option<Instant>,
-    selection: Vec<u32>,
-    orders: Vec<(u32, OrderTarget)>,
-    /// Explicit Move cells recorded after a successful `Request::Move`, keyed by id.
-    confirmed: Vec<(u32, i32, i32)>,
-    /// Set by [`Self::remember_moves`]; next draw restarts the wall-clock window.
-    bump: bool,
-    /// Reused segment list for the current frame (avoids per-frame alloc).
-    scratch: Vec<Seg>,
-    /// Reused order snapshot while comparing against [`Self::orders`].
-    next_orders: Vec<(u32, OrderTarget)>,
+    start_tick: Option<u32>,
+    next_serial: u32,
+    /// Explicit Move cells recorded after a successful order, keyed by id.
+    confirmed: Vec<ConfirmedMove>,
+    /// Reused across dispatches. Rejected orders leave confirmed lines intact.
+    before_move: Vec<(u32, PendingMove)>,
     /// Reused sorted-id scratch for prune / batch clear (selected is not sorted).
     id_scratch: Vec<u32>,
 }
 
 impl TargetLines {
-    /// Record real `player_order_target` Move cells right after a successful Move.
-    ///
-    /// Does not guess the click cell. Units that did not receive a Move are dropped.
-    /// Marks [`Self::bump`] when any Move cell is stored so the next draw restarts
-    /// the show window even if the resolved target cell is unchanged.
-    pub(super) fn remember_moves(&mut self, session: &BattleSession, ids: &[u32]) {
-        let mut stored = false;
+    fn active(&self, tick: u32) -> bool {
+        self.start_tick
+            .is_some_and(|start| tick.wrapping_sub(start) < SHOW_TICKS)
+    }
+
+    /// Count from the input tick, including it even if the first paint is delayed.
+    pub(super) fn restart(&mut self, tick: u32) {
+        if !self.active(tick) {
+            self.confirmed.clear();
+        }
+        self.start_tick = Some(tick);
+    }
+
+    /// Reissuing an identical order is a new gesture. Simulation steps and
+    /// production requests may change targets, but never restart the window.
+    pub(super) fn on_dispatch(&mut self, request: &Request, tick: u32) {
+        if matches!(
+            request,
+            Request::Move { .. }
+                | Request::Attack { .. }
+                | Request::Stop { .. }
+                | Request::AttackMove { .. }
+                | Request::Guard { .. }
+                | Request::Scatter { .. }
+                | Request::Deploy { .. }
+                | Request::DeploySelected { .. }
+                | Request::Board { .. }
+                | Request::Unload { .. }
+                | Request::Capture { .. }
+                | Request::PlantCharge { .. }
+                | Request::EngineerRepair { .. }
+                | Request::Demolish { .. }
+                | Request::Garrison { .. }
+        ) {
+            self.restart(tick);
+        }
+    }
+
+    /// Snapshot before dispatch mutates the session. Repeated moves within
+    /// one tick all share the same prior image; only the last destination wins.
+    pub(super) fn prepare_moves(&mut self, session: &BattleSession, ids: &[u32], tick: u32) {
+        self.before_move.clear();
+        let stamp = MoveStamp {
+            tick,
+            serial: self.next_serial,
+        };
+        self.next_serial = self.next_serial.wrapping_add(1);
+        let active = self.active(tick);
         for &id in ids {
+            let prior = active
+                .then(|| confirmed_move(&self.confirmed, id))
+                .flatten();
+            let pending = prior.and_then(|m| m.pending);
+            let old = pending
+                .filter(|p| p.stamp.tick == tick)
+                .map(|p| PendingMove { stamp, ..p })
+                .unwrap_or_else(|| PendingMove {
+                    stamp,
+                    previous: active.then(|| session.player_order_target(id)).flatten(),
+                    previous_trail: prior.map(|m| m.cell),
+                    previous_unpainted: pending.map(|p| p.stamp),
+                });
+            self.before_move.push((id, old));
+        }
+    }
+
+    /// Record the assigned cells after a successful order, including formations.
+    pub(super) fn remember_moves(&mut self, session: &BattleSession) -> Option<MoveStamp> {
+        let mut accepted = None;
+        for (id, pending) in self.before_move.drain(..) {
             match session.player_order_target(id) {
                 Some(OrderTarget::Move { x, y }) => {
-                    upsert_confirmed(&mut self.confirmed, id, x, y);
-                    stored = true;
+                    accepted = Some(pending.stamp);
+                    upsert_confirmed(
+                        &mut self.confirmed,
+                        ConfirmedMove {
+                            id,
+                            cell: (x, y),
+                            pending: Some(pending),
+                        },
+                    );
                 }
                 _ => remove_confirmed(&mut self.confirmed, id),
             }
         }
-        if stored {
-            self.bump = true;
-        }
+        accepted
     }
 
     /// Drop remembered Move cells (Stop / Guard / Attack / AttackMove / replace).
@@ -99,119 +172,108 @@ impl TargetLines {
                 kill.extend_from_slice(ids);
                 kill.sort_unstable();
                 self.confirmed
-                    .retain(|(id, _, _)| kill.binary_search(id).is_err());
+                    .retain(|m| kill.binary_search(&m.id).is_err());
                 self.id_scratch = kill;
             }
         }
     }
 
-    /// A newly confirmed move must be visible before a multi-tick batch
-    /// can finish it. The first draw consumes this edge, even on a re-click.
-    pub(super) fn awaiting_move_frame(&self) -> bool {
-        self.bump && !self.confirmed.is_empty()
+    fn begin_frame(&mut self, tick: u32, match_over: bool) -> bool {
+        if self.active(tick) && !match_over {
+            return true;
+        }
+        self.start_tick = None;
+        self.confirmed.clear();
+        false
     }
 
-    /// Paint active target lines for `selected` using the real UI clock.
-    pub(super) fn draw(&mut self, c: &mut Canvas, view: DrawView<'_>, selected: &[u32]) {
-        self.draw_at(c, view, selected, Instant::now());
-    }
-
-    fn draw_at(&mut self, c: &mut Canvas, view: DrawView<'_>, selected: &[u32], now: Instant) {
-        self.scratch.clear();
-        self.next_orders.clear();
-
-        if view.match_over {
-            self.confirmed.clear();
-        } else {
-            // Deselect / death: keep the map keyed only by currently selected living ids.
-            let mut sorted = std::mem::take(&mut self.id_scratch);
-            sorted.clear();
-            sorted.extend_from_slice(selected);
-            sorted.sort_unstable();
-            prune_confirmed(&mut self.confirmed, &sorted, view.units);
-            self.id_scratch = sorted;
+    /// True only on the first visible paint of a newly accepted move.
+    pub(super) fn draw(
+        &mut self,
+        c: &mut Canvas,
+        view: DrawView<'_>,
+        selected: &[u32],
+        mut first_paint: impl FnMut(MoveStamp),
+    ) -> bool {
+        if !self.begin_frame(view.tick, view.match_over) {
+            return false;
+        }
+        if !self.confirmed.is_empty() {
+            self.id_scratch.clear();
+            self.id_scratch.extend_from_slice(selected);
+            self.id_scratch.sort_unstable();
+            prune_confirmed(&mut self.confirmed, &self.id_scratch, view.units, view.tick);
         }
 
+        let mut new_move = false;
         for &id in selected {
-            let Some(order) = resolve_order(&mut self.confirmed, &view, id) else {
+            let confirmation = self.confirmed.binary_search_by_key(&id, |m| m.id).ok();
+            let saved = confirmation.map(|index| self.confirmed[index]);
+            let prior = saved
+                .and_then(|m| m.pending)
+                .filter(|p| p.stamp.tick == view.tick);
+            let order = match prior {
+                Some(p) => p.previous.or_else(|| trail(&view, id, p.previous_trail?)),
+                None => view
+                    .session
+                    .player_order_target(id)
+                    .or_else(|| trail(&view, id, saved?.cell)),
+            };
+            let Some(order) = order else {
+                if prior.is_none() && confirmation.is_some() {
+                    remove_confirmed(&mut self.confirmed, id);
+                }
                 continue;
             };
             let Some((x0, y0)) = pose_xy(view.poses, id) else {
                 // Selection / unit no longer posed → drop immediately.
                 continue;
             };
-            let (x1, y1, attack) = match order {
+            let (x1, y1, color) = match order {
                 OrderTarget::Move { x, y } => {
                     let lift = view.session.deck_elevation(id, x, y);
                     let world = view.land.world_lifted(x, y, lift);
                     let (sx, sy) = world_to_screen(view.cam, world);
-                    (sx, sy, false)
+                    (sx, sy, MOVE_COLOR)
                 }
                 OrderTarget::Attack { target } => {
                     let Some((tx, ty)) = pose_xy(view.poses, target) else {
                         // Shrouded / missing / dead target pose → drop immediately.
                         continue;
                     };
-                    (tx, ty, true)
+                    (tx, ty, ATTACK_COLOR)
                 }
             };
-            self.next_orders.push((id, order));
-            self.scratch.push(Seg {
-                x0,
-                y0,
-                x1,
-                y1,
-                attack,
-            });
-        }
-
-        // Stable id order so multi-select compare is independent of click order.
-        self.next_orders.sort_unstable_by_key(|(id, _)| *id);
-
-        let force = std::mem::take(&mut self.bump);
-        sync_timer(
-            &mut self.show_start,
-            &mut self.selection,
-            &mut self.orders,
-            selected,
-            &self.next_orders,
-            now,
-            force,
-        );
-
-        if !is_showing(self.show_start, now) {
-            if self.show_start.is_some() {
-                self.show_start = None;
+            let painted = paint_segment(c, x0, y0, x1, y1, color);
+            if !painted || !matches!(order, OrderTarget::Move { .. }) {
+                continue;
             }
-            return;
+            let Some(index) = confirmation else {
+                continue;
+            };
+            let pending = &mut self.confirmed[index].pending;
+            let Some(p) = pending.as_mut() else {
+                continue;
+            };
+            // Consecutive commands can arrive before the previous move has
+            // had a chance to paint. Attribute that stroke to its own input.
+            let stamp = if p.stamp.tick == view.tick {
+                p.previous_unpainted.take()
+            } else {
+                pending.take().map(|p| p.stamp)
+            };
+            if let Some(stamp) = stamp {
+                first_paint(stamp);
+                new_move = true;
+            }
         }
-
-        for seg in &self.scratch {
-            let color = if seg.attack { ATTACK_COLOR } else { MOVE_COLOR };
-            paint_segment(c, seg.x0, seg.y0, seg.x1, seg.y1, color);
-        }
+        new_move
     }
 }
 
-/// Prefer the live visible order; otherwise trailing last-step Move only.
-fn resolve_order(
-    confirmed: &mut Vec<(u32, i32, i32)>,
-    view: &DrawView<'_>,
-    id: u32,
-) -> Option<OrderTarget> {
-    if let Some(order) = view.session.player_order_target(id) {
-        return Some(order);
-    }
-    if view.match_over {
-        return None;
-    }
-    let (dx, dy) = confirmed_xy(confirmed, id)?;
-    let unit = unit_by_id(view.units, id)?;
-    if !trailing_last_step(unit, dx, dy, view) {
-        remove_confirmed(confirmed, id);
-        return None;
-    }
-    Some(OrderTarget::Move { x: dx, y: dy })
+fn trail(view: &DrawView<'_>, id: u32, (x, y): (i32, i32)) -> Option<OrderTarget> {
+    trailing_last_step(unit_by_id(view.units, id)?, x, y, view)
+        .then_some(OrderTarget::Move { x, y })
 }
 
 /// Player-owned and living — mind-controlled / dead units must not keep a trail.
@@ -221,12 +283,7 @@ fn trailing_owner_ok(unit: &UnitDto) -> bool {
 
 /// Explicit Move memory may paint only while the unit sits on the stored cell,
 /// still has stride, and the footpoint has not finished walking there.
-fn trailing_last_step(
-    unit: &UnitDto,
-    dest_x: i32,
-    dest_y: i32,
-    view: &DrawView<'_>,
-) -> bool {
+fn trailing_last_step(unit: &UnitDto, dest_x: i32, dest_y: i32, view: &DrawView<'_>) -> bool {
     if !trailing_owner_ok(unit) {
         return false;
     }
@@ -258,89 +315,35 @@ fn trailing_pose_lag(
     hp > 0 && stride > 0 && unit_xy == dest_xy && pose != dest_screen
 }
 
-fn sync_timer(
-    show_start: &mut Option<Instant>,
-    prev_selection: &mut Vec<u32>,
-    prev_orders: &mut Vec<(u32, OrderTarget)>,
-    selected: &[u32],
-    orders: &[(u32, OrderTarget)],
-    now: Instant,
-    force: bool,
-) {
-    let selection_changed = prev_selection.as_slice() != selected;
-    if selection_changed {
-        prev_selection.clear();
-        prev_selection.extend_from_slice(selected);
-        prev_orders.clear();
-        prev_orders.extend_from_slice(orders);
-        *show_start = if orders.is_empty() { None } else { Some(now) };
-        return;
-    }
-
-    if force {
-        prev_orders.clear();
-        prev_orders.extend_from_slice(orders);
-        *show_start = if orders.is_empty() { None } else { Some(now) };
-        return;
-    }
-
-    if prev_orders.as_slice() == orders {
-        return;
-    }
-
-    // Same selection: restart only when a new or replaced valid target appears.
-    // Both slices are id-sorted; binary search instead of linear find.
-    let has_new_or_changed = orders.iter().any(|(id, order)| {
-        match prev_orders.binary_search_by_key(id, |(pid, _)| *pid) {
-            Ok(i) => prev_orders[i].1 != *order,
-            Err(_) => true,
-        }
-    });
-
-    prev_orders.clear();
-    prev_orders.extend_from_slice(orders);
-    if orders.is_empty() {
-        *show_start = None;
-    } else if has_new_or_changed {
-        *show_start = Some(now);
-    }
-    // Pure reductions keep the existing window for remaining unchanged targets.
-}
-
-fn is_showing(show_start: Option<Instant>, now: Instant) -> bool {
-    match show_start {
-        Some(start) => now.saturating_duration_since(start) < Duration::from_millis(SHOW_MS),
-        None => false,
+fn upsert_confirmed(confirmed: &mut Vec<ConfirmedMove>, movement: ConfirmedMove) {
+    match confirmed.binary_search_by_key(&movement.id, |m| m.id) {
+        Ok(i) => confirmed[i] = movement,
+        Err(i) => confirmed.insert(i, movement),
     }
 }
 
-fn upsert_confirmed(confirmed: &mut Vec<(u32, i32, i32)>, id: u32, x: i32, y: i32) {
-    match confirmed.binary_search_by_key(&id, |e| e.0) {
-        Ok(i) => confirmed[i] = (id, x, y),
-        Err(i) => confirmed.insert(i, (id, x, y)),
-    }
-}
-
-fn remove_confirmed(confirmed: &mut Vec<(u32, i32, i32)>, id: u32) {
-    if let Ok(i) = confirmed.binary_search_by_key(&id, |e| e.0) {
+fn remove_confirmed(confirmed: &mut Vec<ConfirmedMove>, id: u32) {
+    if let Ok(i) = confirmed.binary_search_by_key(&id, |m| m.id) {
         confirmed.remove(i);
     }
 }
 
-fn confirmed_xy(confirmed: &[(u32, i32, i32)], id: u32) -> Option<(i32, i32)> {
-    let i = confirmed.binary_search_by_key(&id, |e| e.0).ok()?;
-    Some((confirmed[i].1, confirmed[i].2))
+fn confirmed_move(confirmed: &[ConfirmedMove], id: u32) -> Option<&ConfirmedMove> {
+    let i = confirmed.binary_search_by_key(&id, |m| m.id).ok()?;
+    Some(&confirmed[i])
 }
 
-/// `selected_sorted` must be ascending; callers sort into a reused scratch buffer.
+/// A temporary deselection must not expose a move early on same-tick recall.
 fn prune_confirmed(
-    confirmed: &mut Vec<(u32, i32, i32)>,
+    confirmed: &mut Vec<ConfirmedMove>,
     selected_sorted: &[u32],
     units: &[UnitDto],
+    tick: u32,
 ) {
-    confirmed.retain(|(id, _, _)| {
-        selected_sorted.binary_search(id).is_ok()
-            && unit_by_id(units, *id).is_some_and(|u| u.hp > 0)
+    confirmed.retain(|m| {
+        (selected_sorted.binary_search(&m.id).is_ok()
+            || m.pending.is_some_and(|p| p.stamp.tick == tick))
+            && unit_by_id(units, m.id).is_some_and(trailing_owner_ok)
     });
 }
 
@@ -361,29 +364,31 @@ fn world_to_screen(cam: (i32, i32), world: (i32, i32)) -> (i32, i32) {
     (world.0 - cam.0 + ORIGIN_X, world.1 - cam.1 + ORIGIN_Y)
 }
 
-fn paint_segment(c: &mut Canvas, x0: i32, y0: i32, x1: i32, y1: i32, color: [u8; 4]) {
-    draw_line(c, x0, y0, x1, y1, color);
-    paint_head(c, x0, y0, color);
-    paint_head(c, x1, y1, color);
+fn paint_segment(c: &mut Canvas, x0: i32, y0: i32, x1: i32, y1: i32, color: [u8; 4]) -> bool {
+    let painted = draw_line(c, x0, y0, x1, y1, color);
+    painted | paint_head(c, x0, y0, color) | paint_head(c, x1, y1, color)
 }
 
-fn paint_head(c: &mut Canvas, cx: i32, cy: i32, color: [u8; 4]) {
+fn paint_head(c: &mut Canvas, cx: i32, cy: i32, color: [u8; 4]) -> bool {
+    let mut painted = false;
     let half = HEAD / 2;
     for dy in -half..=half {
         for dx in -half..=half {
-            put_field(c, cx + dx, cy + dy, color);
+            painted |= put_field(c, cx + dx, cy + dy, color);
         }
     }
+    painted
 }
 
-fn draw_line(c: &mut Canvas, mut x0: i32, mut y0: i32, x1: i32, y1: i32, color: [u8; 4]) {
+fn draw_line(c: &mut Canvas, mut x0: i32, mut y0: i32, x1: i32, y1: i32, color: [u8; 4]) -> bool {
+    let mut painted = false;
     let dx = (x1 - x0).abs();
     let sx = if x0 < x1 { 1 } else { -1 };
     let dy = -(y1 - y0).abs();
     let sy = if y0 < y1 { 1 } else { -1 };
     let mut err = dx + dy;
     loop {
-        put_field(c, x0, y0, color);
+        painted |= put_field(c, x0, y0, color);
         if x0 == x1 && y0 == y1 {
             break;
         }
@@ -397,17 +402,19 @@ fn draw_line(c: &mut Canvas, mut x0: i32, mut y0: i32, x1: i32, y1: i32, color: 
             y0 += sy;
         }
     }
+    painted
 }
 
-fn put_field(c: &mut Canvas, x: i32, y: i32, color: [u8; 4]) {
+fn put_field(c: &mut Canvas, x: i32, y: i32, color: [u8; 4]) -> bool {
     if x < 0 || y < 0 || x >= VIEW_W || y >= VIEW_H {
-        return;
+        return false;
     }
     if (x as usize) >= c.w || (y as usize) >= c.h {
-        return;
+        return false;
     }
     let i = (y as usize * c.w + x as usize) * 4;
     c.pixels[i..i + 4].copy_from_slice(&color);
+    true
 }
 
 #[cfg(test)]
@@ -446,16 +453,32 @@ mod tests {
     }
 
     #[test]
-    fn show_window_is_one_second_wall_clock() {
-        assert_eq!(SHOW_MS, 1000);
-        let start = Instant::now();
-        assert!(is_showing(Some(start), start));
-        assert!(is_showing(Some(start), start + Duration::from_millis(999)));
-        assert!(!is_showing(
-            Some(start),
-            start + Duration::from_millis(1000)
-        ));
-        assert!(!is_showing(None, start));
+    fn window_counts_simulation_ticks_including_the_input_tick() {
+        let mut lines = TargetLines::default();
+        assert!(!lines.begin_frame(40, false));
+        lines.restart(40);
+        for tick in 40..65 {
+            for _ in 0..5 {
+                // Pausing or rendering more often consumes no extra ticks.
+                assert!(lines.begin_frame(tick, false));
+            }
+        }
+        assert!(!lines.begin_frame(65, false));
+
+        // Late first paint cannot shift the deadline.
+        lines.restart(70);
+        assert!(!lines.begin_frame(95, false));
+    }
+
+    #[test]
+    fn tick_wrap_and_match_end_close_the_window() {
+        let mut lines = TargetLines::default();
+        lines.restart(u32::MAX - 9);
+        assert!(lines.begin_frame(14, false));
+        assert!(!lines.begin_frame(15, false));
+        lines.restart(16);
+        assert!(!lines.begin_frame(16, true));
+        assert!(!lines.begin_frame(17, false));
     }
 
     #[test]
@@ -497,198 +520,244 @@ mod tests {
     }
 
     #[test]
-    fn selection_or_order_change_restarts_timer_pose_does_not() {
-        let now = Instant::now();
-        let mut show = None;
-        let mut selection = Vec::new();
-        let mut orders = Vec::new();
-
-        let selected = [1u32];
-        let active = [(1u32, OrderTarget::Move { x: 4, y: 2 })];
-        sync_timer(
-            &mut show,
-            &mut selection,
-            &mut orders,
-            &selected,
-            &active,
-            now,
-            false,
-        );
-        assert_eq!(show, Some(now));
-
-        let later = now + Duration::from_millis(400);
-        // Same selection / order snapshot: continuous move / camera must not refresh.
-        sync_timer(
-            &mut show,
-            &mut selection,
-            &mut orders,
-            &selected,
-            &active,
-            later,
-            false,
-        );
-        assert_eq!(show, Some(now));
-        assert!(is_showing(show, later));
-
-        let moved = [(1u32, OrderTarget::Move { x: 8, y: 2 })];
-        let refresh = now + Duration::from_millis(500);
-        sync_timer(
-            &mut show,
-            &mut selection,
-            &mut orders,
-            &selected,
-            &moved,
-            refresh,
-            false,
-        );
-        assert_eq!(show, Some(refresh));
-
-        // Target / order lost → clear immediately; do not keep a stale config.
-        let cleared = now + Duration::from_millis(600);
-        sync_timer(
-            &mut show,
-            &mut selection,
-            &mut orders,
-            &selected,
-            &[],
-            cleared,
-            false,
-        );
-        assert_eq!(show, None);
-        assert!(orders.is_empty());
-
-        // Selection cleared while an order was active.
-        sync_timer(
-            &mut show,
-            &mut selection,
-            &mut orders,
-            &selected,
-            &active,
-            cleared,
-            false,
-        );
-        assert_eq!(show, Some(cleared));
-        sync_timer(
-            &mut show,
-            &mut selection,
-            &mut orders,
-            &[],
-            &[],
-            cleared + Duration::from_millis(10),
-            false,
-        );
-        assert_eq!(show, None);
-        assert!(selection.is_empty());
+    fn repeated_selection_and_identical_orders_each_get_a_fresh_window() {
+        let mut lines = TargetLines::default();
+        lines.restart(0);
+        lines.restart(20);
+        assert!(lines.begin_frame(44, false));
+        for order in [
+            Request::Move {
+                ids: vec![1],
+                x: 4,
+                y: 2,
+            },
+            Request::Attack {
+                ids: vec![1],
+                target: 2,
+            },
+        ] {
+            lines.on_dispatch(&order, 50);
+            assert!(lines.begin_frame(50, false));
+            lines.on_dispatch(&order, 70);
+            assert!(lines.begin_frame(94, false));
+            assert!(!lines.begin_frame(95, false));
+        }
     }
 
     #[test]
-    fn force_bump_restarts_same_destination_window() {
-        let now = Instant::now();
-        let mut show = None;
-        let mut selection = Vec::new();
-        let mut orders = Vec::new();
-        let selected = [1u32];
-        let active = [(1u32, OrderTarget::Move { x: 4, y: 2 })];
-        sync_timer(
-            &mut show,
-            &mut selection,
-            &mut orders,
-            &selected,
-            &active,
-            now,
-            false,
-        );
-        assert_eq!(show, Some(now));
+    fn simulation_and_production_do_not_extend_an_active_window() {
+        let mut lines = TargetLines::default();
+        lines.restart(5);
+        let step = Request::Step {
+            ticks: 1,
+            selected: vec![1],
+        };
+        lines.on_dispatch(&step, 22);
+        lines.on_dispatch(&Request::Produce { kind: 1 }, 29);
+        assert!(!lines.begin_frame(30, false));
+        lines.on_dispatch(&step, 31);
+        assert!(!lines.begin_frame(31, false));
+    }
 
-        // Same resolved cell after the window expired: without force, stay dark.
-        let expired = now + Duration::from_millis(1200);
-        sync_timer(
-            &mut show,
-            &mut selection,
-            &mut orders,
-            &selected,
-            &active,
-            expired,
-            false,
-        );
-        assert_eq!(show, Some(now));
-        assert!(!is_showing(show, expired));
+    struct OverlayTest {
+        land: Terrain,
+        session: BattleSession,
+        lines: TargetLines,
+        canvas: Canvas,
+        cam: (i32, i32),
+        source: (i32, i32),
+        painted: Option<MoveStamp>,
+    }
 
-        // Explicit Move bump (remember_moves) restarts even when the cell matches.
-        let bumped = expired + Duration::from_millis(50);
-        sync_timer(
-            &mut show,
-            &mut selection,
-            &mut orders,
-            &selected,
-            &active,
-            bumped,
-            true,
-        );
-        assert_eq!(show, Some(bumped));
-        assert!(is_showing(show, bumped));
+    impl OverlayTest {
+        fn new() -> Self {
+            let mut session = BattleSession::new();
+            let start = br#"{
+                "op":"start","profileId":"ra2","width":8,"height":6,"blocked":[],
+                "units":[
+                    {"id":1,"side":0,"kind":0,"x":1,"y":1,"hp":100},
+                    {"id":2,"side":1,"kind":1,"x":6,"y":4,"hp":240},
+                    {"id":3,"side":0,"kind":2,"x":0,"y":0,"hp":800}
+                ]
+            }"#;
+            assert!(matches!(
+                session.handle(start),
+                rera21_match::battle::BattleResponse::State { .. }
+            ));
+            Self {
+                land: crate::terrain::test_terrain_with_map(
+                    8,
+                    6,
+                    [0, 0, 8, 6],
+                    vec![(1, 1, 0, 0), (4, 2, 0, 0), (2, 4, 0, 0)],
+                ),
+                session,
+                lines: TargetLines::default(),
+                canvas: Canvas::new(),
+                cam: (0, 0),
+                source: (ORIGIN_X, ORIGIN_Y),
+                painted: None,
+            }
+        }
+
+        fn issue(&mut self, tick: u32, x: i32, y: i32) {
+            let order = Request::Move { ids: vec![1], x, y };
+            self.lines.prepare_moves(&self.session, &[1], tick);
+            self.lines.on_dispatch(&order, tick);
+            assert!(matches!(
+                self.session.dispatch(order),
+                rera21_match::battle::BattleResponse::State { .. }
+            ));
+            assert_eq!(self.lines.remember_moves(&self.session).unwrap().tick, tick);
+            assert_eq!(
+                self.session.player_order_target(1),
+                Some(OrderTarget::Move { x, y })
+            );
+        }
+
+        fn draw(&mut self, tick: u32, selected: &[u32]) -> bool {
+            let poses = [Pose {
+                id: 1,
+                x: self.source.0 - self.cam.0,
+                y: self.source.1 - self.cam.1,
+                facing: 0,
+                frame: 0,
+                flash_q8: 0,
+                idle_ticks: 0,
+                occupied: false,
+            }];
+            self.canvas.clear([0, 0, 0, 255]);
+            self.painted = None;
+            self.lines.draw(
+                &mut self.canvas,
+                DrawView {
+                    land: &self.land,
+                    cam: self.cam,
+                    poses: &poses,
+                    units: &[unit(1, 1, 1, 0)],
+                    session: &self.session,
+                    tick,
+                    match_over: false,
+                },
+                selected,
+                |stamp| self.painted = Some(stamp),
+            )
+        }
+
+        fn endpoint(&self, x: i32, y: i32) -> bool {
+            let (sx, sy) = world_to_screen(self.cam, self.land.world(x, y));
+            pixel(&self.canvas, sx, sy) == MOVE_COLOR
+        }
     }
 
     #[test]
-    fn multi_select_order_reduction_does_not_restart_timer() {
-        let now = Instant::now();
-        let mut show = None;
-        let mut selection = Vec::new();
-        let mut orders = Vec::new();
-        let selected = [1u32, 2, 3];
-        let both = [
-            (1u32, OrderTarget::Move { x: 4, y: 2 }),
-            (2u32, OrderTarget::Attack { target: 9 }),
-            (3u32, OrderTarget::Move { x: 8, y: 1 }),
-        ];
-        sync_timer(
-            &mut show,
-            &mut selection,
-            &mut orders,
-            &selected,
-            &both,
-            now,
-            false,
-        );
-        assert_eq!(show, Some(now));
+    fn release_is_immediate_but_line_switches_once_after_simulation_advances() {
+        let mut t = OverlayTest::new();
+        t.issue(0, 4, 2);
+        for _ in 0..3 {
+            assert!(!t.draw(0, &[1]));
+            assert!(!t.endpoint(4, 2));
+        }
+        let step = Request::Step {
+            ticks: 1,
+            selected: vec![1],
+        };
+        let rera21_match::battle::BattleResponse::State { tick, .. } = t.session.dispatch(step)
+        else {
+            panic!("expected a running battle");
+        };
+        assert_eq!(tick, 1);
+        assert!(t.draw(tick, &[1]));
+        assert!(t.endpoint(4, 2));
+        assert!(!t.draw(tick, &[1]));
 
-        // One old target ends; remaining targets unchanged → keep the window.
-        let later = now + Duration::from_millis(350);
-        let reduced = [
-            (1u32, OrderTarget::Move { x: 4, y: 2 }),
-            (3u32, OrderTarget::Move { x: 8, y: 1 }),
-        ];
-        sync_timer(
-            &mut show,
-            &mut selection,
-            &mut orders,
-            &selected,
-            &reduced,
-            later,
-            false,
-        );
-        assert_eq!(show, Some(now));
-        assert_eq!(orders, reduced);
-
-        // A genuinely new target still restarts.
-        let refreshed = now + Duration::from_millis(400);
-        let with_new = [
-            (1u32, OrderTarget::Move { x: 4, y: 2 }),
-            (3u32, OrderTarget::Move { x: 8, y: 1 }),
-            (2u32, OrderTarget::Move { x: 1, y: 1 }),
-        ];
-        sync_timer(
-            &mut show,
-            &mut selection,
-            &mut orders,
-            &selected,
-            &with_new,
-            refreshed,
-            false,
-        );
-        assert_eq!(show, Some(refreshed));
+        t.issue(1, 2, 4);
+        t.cam = (11, -25);
+        t.source = (491, 426);
+        assert!(!t.draw(1, &[1]));
+        assert!(t.endpoint(4, 2));
+        assert!(!t.endpoint(2, 4));
+        assert_eq!(pixel(&t.canvas, 480, 451), MOVE_COLOR);
+        assert!(t.draw(2, &[1]));
+        assert!(!t.endpoint(4, 2));
+        assert!(t.endpoint(2, 4));
     }
 
+    #[test]
+    fn same_tick_retarget_and_selection_do_not_reveal_intermediate_orders() {
+        let mut t = OverlayTest::new();
+        t.issue(0, 4, 2);
+        assert!(t.draw(1, &[1]));
+        t.issue(2, 3, 3);
+        t.issue(2, 2, 4);
+        t.lines.restart(2);
+        assert!(!t.draw(2, &[]));
+        assert!(!t.draw(2, &[1]));
+        assert!(t.endpoint(4, 2));
+        assert!(!t.endpoint(3, 3));
+        assert!(!t.endpoint(2, 4));
+        assert!(t.draw(3, &[1]));
+        assert_eq!(t.painted, Some(MoveStamp { tick: 2, serial: 2 }));
+        assert!(t.endpoint(2, 4));
+        assert!(!t.endpoint(3, 3));
+        assert!(!t.draw(3, &[1]));
+    }
+
+    #[test]
+    fn consecutive_steps_can_each_paint_a_move_before_the_next_takes_over() {
+        let mut t = OverlayTest::new();
+        t.issue(0, 4, 2);
+        t.issue(1, 2, 4);
+        assert!(t.draw(1, &[1]));
+        assert_eq!(t.painted, Some(MoveStamp { tick: 0, serial: 0 }));
+        assert!(t.endpoint(4, 2));
+        assert!(!t.draw(1, &[1]));
+        assert_eq!(t.painted, None);
+        assert!(t.draw(2, &[1]));
+        assert_eq!(t.painted, Some(MoveStamp { tick: 1, serial: 1 }));
+        assert!(t.endpoint(2, 4));
+    }
+
+    #[test]
+    fn expired_targets_stay_hidden_and_clipped_paints_do_not_signal_submission() {
+        let mut t = OverlayTest::new();
+        t.issue(0, 4, 2);
+        assert!(t.draw(1, &[1]));
+        t.issue(25, 2, 4);
+        assert!(!t.draw(25, &[1]));
+        assert!(!t.endpoint(4, 2));
+        assert!(!t.endpoint(2, 4));
+        t.cam = (1200, 0);
+        assert!(!t.draw(26, &[1]));
+        t.cam = (0, 0);
+        assert!(t.draw(26, &[1]));
+        assert!(t.endpoint(2, 4));
+        assert!(!t.draw(26, &[1]));
+    }
+
+    #[test]
+    fn live_destinations_update_pixels_without_restarting_the_window() {
+        let mut t = OverlayTest::new();
+        t.issue(0, 4, 2);
+        assert!(t.draw(1, &[1]));
+        // A destination update from the simulation bypasses player dispatch.
+        let reroute = Request::Move {
+            ids: vec![1],
+            x: 2,
+            y: 4,
+        };
+        assert!(matches!(
+            t.session.dispatch(reroute),
+            rera21_match::battle::BattleResponse::State { .. }
+        ));
+        assert!(!t.draw(24, &[1]));
+        assert!(t.endpoint(2, 4));
+        assert!(!t.draw(25, &[1]));
+        assert!(!t.endpoint(2, 4));
+        t.lines.restart(26);
+        assert!(!t.draw(26, &[1]));
+        assert!(t.endpoint(2, 4));
+    }
 
     #[test]
     fn adjacent_last_step_trails_only_while_stride_and_pose_lag() {
@@ -755,34 +824,52 @@ mod tests {
         assert!(!trailing_owner_ok(&controlled));
     }
 
+    fn saved(id: u32, x: i32, y: i32) -> ConfirmedMove {
+        ConfirmedMove {
+            id,
+            cell: (x, y),
+            pending: None,
+        }
+    }
+
     #[test]
     fn true_stop_clears_confirmed_so_trailing_cannot_revive() {
         let mut lines = TargetLines::default();
-        upsert_confirmed(&mut lines.confirmed, 7, 51, 90);
-        upsert_confirmed(&mut lines.confirmed, 3, 10, 10);
-        assert_eq!(confirmed_xy(&lines.confirmed, 7), Some((51, 90)));
+        upsert_confirmed(&mut lines.confirmed, saved(7, 51, 90));
+        upsert_confirmed(&mut lines.confirmed, saved(3, 10, 10));
+        assert_eq!(
+            confirmed_move(&lines.confirmed, 7).map(|m| m.cell),
+            Some((51, 90))
+        );
 
         lines.clear_confirmed(&[7]);
-        assert_eq!(confirmed_xy(&lines.confirmed, 7), None);
-        assert_eq!(confirmed_xy(&lines.confirmed, 3), Some((10, 10)));
+        assert_eq!(confirmed_move(&lines.confirmed, 7).map(|m| m.cell), None);
+        assert_eq!(
+            confirmed_move(&lines.confirmed, 3).map(|m| m.cell),
+            Some((10, 10))
+        );
         // Stopped unit keeps stride visually, but without confirmed Move memory
         // resolve_order will not invent a green line from pose lag alone.
-        assert!(confirmed_xy(&lines.confirmed, 7).is_none());
+        assert!(
+            confirmed_move(&lines.confirmed, 7)
+                .map(|m| m.cell)
+                .is_none()
+        );
     }
 
     #[test]
     fn clear_confirmed_batch_single_retain() {
         let mut lines = TargetLines::default();
-        upsert_confirmed(&mut lines.confirmed, 1, 1, 1);
-        upsert_confirmed(&mut lines.confirmed, 2, 2, 2);
-        upsert_confirmed(&mut lines.confirmed, 3, 3, 3);
-        upsert_confirmed(&mut lines.confirmed, 4, 4, 4);
+        upsert_confirmed(&mut lines.confirmed, saved(1, 1, 1));
+        upsert_confirmed(&mut lines.confirmed, saved(2, 2, 2));
+        upsert_confirmed(&mut lines.confirmed, saved(3, 3, 3));
+        upsert_confirmed(&mut lines.confirmed, saved(4, 4, 4));
         // Unsorted multi-id clear: one retain, survivors stay sorted.
         lines.clear_confirmed(&[4, 1, 3]);
-        assert_eq!(lines.confirmed, vec![(2, 2, 2)]);
+        assert_eq!(lines.confirmed, vec![saved(2, 2, 2)]);
         // Empty / single-id paths still work after a batch clear.
         lines.clear_confirmed(&[]);
-        assert_eq!(lines.confirmed, vec![(2, 2, 2)]);
+        assert_eq!(lines.confirmed, vec![saved(2, 2, 2)]);
         lines.clear_confirmed(&[2]);
         assert!(lines.confirmed.is_empty());
     }
@@ -790,17 +877,17 @@ mod tests {
     #[test]
     fn confirmed_moves_reuse_stable_id_slots_and_sort() {
         let mut confirmed = Vec::new();
-        upsert_confirmed(&mut confirmed, 9, 1, 1);
-        upsert_confirmed(&mut confirmed, 2, 4, 5);
-        upsert_confirmed(&mut confirmed, 9, 8, 8);
-        assert_eq!(confirmed, vec![(2, 4, 5), (9, 8, 8)]);
+        upsert_confirmed(&mut confirmed, saved(9, 1, 1));
+        upsert_confirmed(&mut confirmed, saved(2, 4, 5));
+        upsert_confirmed(&mut confirmed, saved(9, 8, 8));
+        assert_eq!(confirmed, vec![saved(2, 4, 5), saved(9, 8, 8)]);
         remove_confirmed(&mut confirmed, 2);
-        assert_eq!(confirmed, vec![(9, 8, 8)]);
+        assert_eq!(confirmed, vec![saved(9, 8, 8)]);
     }
 
     #[test]
     fn prune_drops_deselected_and_dead_confirmed() {
-        let mut confirmed = vec![(1, 4, 2), (2, 5, 5), (3, 1, 1)];
+        let mut confirmed = vec![saved(1, 4, 2), saved(2, 5, 5), saved(3, 1, 1)];
         let units = [unit(1, 4, 2, 2), unit(2, 5, 5, 0), {
             let mut dead = unit(3, 1, 1, 1);
             dead.hp = 0;
@@ -809,21 +896,21 @@ mod tests {
         // Callers sort selected into a scratch buffer; do not assume click order.
         let mut selected = [3u32, 1];
         selected.sort_unstable();
-        prune_confirmed(&mut confirmed, &selected, &units);
+        prune_confirmed(&mut confirmed, &selected, &units, 0);
         // 2 deselected, 3 dead → only living selected id 1 remains.
-        assert_eq!(confirmed, vec![(1, 4, 2)]);
+        assert_eq!(confirmed, vec![saved(1, 4, 2)]);
     }
 
     #[test]
     fn prune_binary_searches_sorted_selection_not_click_order() {
-        let mut confirmed = vec![(2, 0, 0), (5, 1, 1), (9, 2, 2)];
+        let mut confirmed = vec![saved(2, 0, 0), saved(5, 1, 1), saved(9, 2, 2)];
         let units = [unit(2, 0, 0, 1), unit(5, 1, 1, 1), unit(9, 2, 2, 1)];
         // Multi-select click order is descending; sorted scratch is required.
         let mut selected = [9u32, 2];
         selected.sort_unstable();
         assert_eq!(selected, [2, 9]);
-        prune_confirmed(&mut confirmed, &selected, &units);
-        assert_eq!(confirmed, vec![(2, 0, 0), (9, 2, 2)]);
+        prune_confirmed(&mut confirmed, &selected, &units, 0);
+        assert_eq!(confirmed, vec![saved(2, 0, 0), saved(9, 2, 2)]);
     }
 
     #[test]

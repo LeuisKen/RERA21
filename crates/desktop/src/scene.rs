@@ -697,21 +697,14 @@ fn draw_marquee(c: &mut Canvas, drag: Option<(i32, i32, i32, i32)>) {
     let Some((x0, y0, x1, y1)) = drag else {
         return;
     };
-    let (x, y, mut w, mut h) = marquee_rect(x0, y0, x1, y1);
+    let (x, y, w, h) = marquee_rect(x0, y0, x1, y1);
     // Pure point: input may still hold a drag, but nothing to paint.
     if w <= 0 && h <= 0 {
         return;
     }
-    // Axis-aligned long drag (one side zero) → 1px solid line via outline.
-    if w <= 0 {
-        w = 1;
-    }
-    if h <= 0 {
-        h = 1;
-    }
-    // White solid 1px unfilled box; clamp to battlefield only (never right strip).
-    let x1 = (x + w).min(VIEW_W);
-    let y1 = (y + h).min(VIEW_H);
+    // The release pixel belongs to the same inclusive band used for picking.
+    let x1 = (x + w).saturating_add(1).min(VIEW_W);
+    let y1 = (y + h).saturating_add(1).min(VIEW_H);
     let x0 = x.max(0);
     let y0 = y.max(0);
     let w = x1 - x0;
@@ -2393,13 +2386,15 @@ mod tests {
         // Horizontal long drag (h=0) → 1px white line.
         draw_marquee(&mut c, Some((40, 40, 44, 40)));
         assert_eq!(px(&c, 40, 40), WHITE);
-        assert_eq!(px(&c, 43, 40), WHITE);
+        assert_eq!(px(&c, 44, 40), WHITE);
+        assert_eq!(px(&c, 45, 40), [0, 0, 0, 255]);
         assert_eq!(px(&c, 40, 41), [0, 0, 0, 255]);
         // Reverse vertical long drag (w=0) → 1px white line.
         c.clear([0, 0, 0, 255]);
         draw_marquee(&mut c, Some((50, 80, 50, 60)));
         assert_eq!(px(&c, 50, 60), WHITE);
-        assert_eq!(px(&c, 50, 79), WHITE);
+        assert_eq!(px(&c, 50, 80), WHITE);
+        assert_eq!(px(&c, 50, 81), [0, 0, 0, 255]);
         assert_eq!(px(&c, 51, 60), [0, 0, 0, 255]);
         // Pure point stays blank.
         c.clear([0, 0, 0, 255]);

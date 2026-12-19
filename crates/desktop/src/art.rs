@@ -1035,6 +1035,11 @@ impl VxlVehicleKit {
         pose.frame = if frame == 0 { 0 } else { frame as u32 + 1 };
         if pose.chassis_yaw32.is_some() {
             pose.facing = 0;
+            // Chassis and barrel choose their own display bin. The simulation
+            // keeps its full angle for movement and firing.
+            let display = |yaw: u16| ((yaw % YAW32_CIRCLE + 180) / 360 * 360) % YAW32_CIRCLE;
+            pose.chassis_yaw32 = pose.chassis_yaw32.map(display);
+            pose.turret_yaw32 = pose.turret_yaw32.map(display);
         }
         if self.parts.len() == 1 {
             pose.turret_yaw32 = None;
@@ -4620,8 +4625,14 @@ Idle1=56,15,0,W\nIdle2=71,14,0,E\n",
         pose.frame = 6;
         pose.turret_yaw32 = Some(1800);
         assert_eq!(kit.effective_pose(pose), idle);
+        assert_eq!(idle.chassis_yaw32, Some(1080));
         pose.chassis_yaw32 = Some(1201);
+        assert_eq!(kit.effective_pose(pose), idle);
+        pose.chassis_yaw32 = Some(1260);
+        assert_eq!(kit.effective_pose(pose).chassis_yaw32, Some(1440));
         assert_ne!(kit.effective_pose(pose), idle);
+        pose.chassis_yaw32 = Some(11519);
+        assert_eq!(kit.effective_pose(pose).chassis_yaw32, Some(0));
         pose.chassis_yaw32 = None;
         assert_eq!(kit.effective_pose(pose).facing, 4);
         let hva = kit.parts[0].hva.as_mut().unwrap();

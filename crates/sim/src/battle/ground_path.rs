@@ -109,6 +109,8 @@ pub(super) struct Scratch {
     islands: IslandBank,
     /// Deck flag of the last successful [`Battle::ground_step`] arrival.
     last_arrive_bridge: bool,
+    /// Second cell of a legal ground bend from the latest search, if any.
+    following: Option<(i32, i32)>,
     /// Per-search cell/deck fact generation (standable + land speed).
     fact_gen: u32,
     /// Stamp parallel to [`Self::fact_ok`] / [`Self::fact_speed`] (dual = 2× cells).
@@ -121,6 +123,7 @@ pub(super) struct Scratch {
 
 impl Scratch {
     fn invalidate_caches(&mut self) {
+        self.following = None;
         self.islands.invalidate();
         // Drop fact generation so a later search cannot read pre-edit standability.
         self.fact_gen = self.fact_gen.wrapping_add(1);
@@ -274,6 +277,51 @@ impl Battle {
         self.ground_path.last_arrive_bridge
     }
 
+    /// Read immediately after a successful ground step. Only an admitted
+    /// two-edge turn has a continuation; straight lines need no reservation.
+    pub(super) fn following_ground_step(&self) -> Option<(i32, i32)> {
+        self.ground_path.following
+    }
+
+    /// A curve must stay on one ground level. Even a route below a bridge
+    /// uses the ordinary per-edge deck resolution instead of a curve.
+    fn drive_ground_level(&self, cell: usize) -> Option<u8> {
+        if let Some(grid) = self.terrain_grid() {
+            let tile = grid.cells().get(cell)?;
+            return (!tile.has_bridge()).then_some(tile.z);
+        }
+        Some(self.ground_levels.get(cell).copied().unwrap_or(0))
+    }
+
+    /// Recheck the committed exit against live occupancy and terrain,
+    /// bypassing the previous search's per-cell facts.
+    pub(super) fn ground_drive_edge_open(&self, ui: usize, to: (i32, i32)) -> bool {
+        let Some(u) = self.units.get(ui) else {
+            return false;
+        };
+        if u.hp <= 0
+            || !self.is_ground_drive(ui)
+            || self.unit_on_bridge(u.id)
+            || u.x.abs_diff(to.0).max(u.y.abs_diff(to.1)) != 1
+        {
+            return false;
+        }
+        let (Some(from), Some(dest)) = (self.cell_index(u.x, u.y), self.cell_index(to.0, to.1))
+        else {
+            return false;
+        };
+        let a = &self.agents[ui];
+        let outside = a.path_outside && matches!(a.order, Order::Move { .. });
+        if !outside && !self.cell_playable(to.0, to.1) {
+            return false;
+        }
+        let Some(level) = self.drive_ground_level(from) else {
+            return false;
+        };
+        self.drive_ground_level(dest) == Some(level)
+            && self.ground_edge_ok(from, dest, MOBILITY_LAND, u.id)
+    }
+
     /// Borrow the bound terrain grid, if any.
     pub fn terrain_grid(&self) -> Option<&TerrainGrid> {
         self.ground_path.terrain.as_ref()
@@ -421,6 +469,7 @@ impl Battle {
         goal: (i32, i32),
         id: u32,
     ) -> Option<(i32, i32)> {
+        self.ground_path.following = None;
         if start == goal {
             return None;
         }
@@ -970,7 +1019,9 @@ impl Battle {
         } else {
             return None;
         };
-        // Walk parents back to the step after start.
+        // Keep the child of the first step as we backtrack. No additional
+        // search or path allocation is needed to look ahead one turn.
+        let mut second = None;
         let mut cur = end_node as i32;
         let mut prev = if dual {
             self.ground_path.parent[end_node]
@@ -978,6 +1029,7 @@ impl Battle {
             self.bfs_parent[end_node]
         };
         while prev >= 0 && prev != start_node as i32 {
+            second = Some(cur as usize);
             cur = prev;
             prev = if dual {
                 self.ground_path.parent[cur as usize]
@@ -994,7 +1046,32 @@ impl Battle {
             (cur as usize, false)
         };
         self.ground_path.last_arrive_bridge = step_bridge;
-        Some(self.cell_xy(step_cell))
+        let first = self.cell_xy(step_cell);
+        if !start_bridge && !step_bridge && mover.mode == MOBILITY_LAND && !mover.infantry {
+            if let Some(node) = second {
+                let (exit, bridge) = if dual {
+                    unpack_deck(node)
+                } else {
+                    (node, false)
+                };
+                let next = self.cell_xy(exit);
+                let a = (first.0 - start.0, first.1 - start.1);
+                let b = (next.0 - first.0, next.1 - first.1);
+                // Both edges were admitted by this search. Keep only
+                // non-straight 45° or 90° turns on flat, open ground.
+                if !bridge
+                    && a != b
+                    && a.0 * b.0 + a.1 * b.1 >= 0
+                    && self.drive_ground_level(start_i).is_some_and(|level| {
+                        self.drive_ground_level(step_cell) == Some(level)
+                            && self.drive_ground_level(exit) == Some(level)
+                    })
+                {
+                    self.ground_path.following = Some(next);
+                }
+            }
+        }
+        Some(first)
     }
 
     /// Legacy single-deck edge probe (tests / callers without deck state).
@@ -1529,6 +1606,101 @@ mod tests {
 
     fn cell(w: i32, x: i32, y: i32) -> usize {
         (y as usize) * (w as usize) + (x as usize)
+    }
+
+    #[test]
+    fn drive_bend_uses_the_second_parent_edge_and_expires_on_the_next_search() {
+        use crate::map::terrain::Grid;
+        for detailed in [false, true] {
+            let mut blocked = vec![true; 15];
+            for (x, y) in [(0, 0), (1, 0), (2, 1), (3, 1), (4, 2)] {
+                blocked[cell(5, x, y)] = false;
+            }
+            let mut b = Battle::new(5, 3, vec![u(1, SIDE_PLAYER, KIND_TANK, 0, 0)], blocked);
+            if detailed {
+                let mut grid = Grid::default();
+                grid.resize(5, 3);
+                assert!(b.bind_terrain(grid));
+            }
+            assert_eq!(b.ground_step((0, 0), (4, 2), 1), Some((1, 0)));
+            assert_eq!(b.following_ground_step(), Some((2, 1)));
+            assert_eq!(b.ground_step((0, 0), (1, 0), 1), Some((1, 0)));
+            assert_eq!(b.following_ground_step(), None);
+            assert_eq!(b.ground_step((0, 0), (4, 2), 1), Some((1, 0)));
+            assert_eq!(b.following_ground_step(), Some((2, 1)));
+            assert_eq!(b.ground_step((0, 0), (0, 0), 1), None);
+            assert_eq!(b.following_ground_step(), None);
+        }
+    }
+
+    #[test]
+    fn drive_bend_does_not_reserve_two_straight_edges_before_a_later_turn() {
+        let mut blocked = vec![true; 8];
+        for (x, y) in [(0, 0), (1, 0), (2, 0), (3, 1)] {
+            blocked[cell(4, x, y)] = false;
+        }
+        let mut b = Battle::new(4, 2, vec![u(1, SIDE_PLAYER, KIND_TANK, 0, 0)], blocked);
+        assert_eq!(b.ground_step((0, 0), (3, 1), 1), Some((1, 0)));
+        assert_eq!(b.following_ground_step(), None);
+        assert_eq!(b.ground_step((0, 0), (2, 0), 1), Some((1, 0)));
+        assert_eq!(b.following_ground_step(), None);
+    }
+
+    #[test]
+    fn drive_bend_only_reserves_level_ground_without_bridges() {
+        use crate::map::terrain::{BridgeDeck, Grid};
+        let mut blocked = open_map(3, 2);
+        blocked[cell(3, 1, 0)] = true;
+        let mut b = Battle::new(3, 2, vec![u(1, SIDE_PLAYER, KIND_TANK, 0, 0)], blocked);
+        let mut grid = Grid::default();
+        grid.resize(3, 2);
+        assert!(b.bind_terrain(grid.clone()));
+        assert_eq!(b.ground_step((0, 0), (2, 0), 1), Some((1, 1)));
+        assert_eq!(b.following_ground_step(), Some((2, 0)));
+        grid.get_mut(2, 0).unwrap().z = 1;
+        assert!(b.bind_terrain(grid.clone()));
+        assert_eq!(b.ground_step((0, 0), (2, 0), 1), Some((1, 1)));
+        assert_eq!(b.following_ground_step(), None);
+        grid.get_mut(2, 0).unwrap().z = 0;
+        assert!(grid.set_bridge(1, 1, BridgeDeck::Low, 0, None));
+        assert!(b.bind_terrain(grid));
+        assert_eq!(b.ground_step((0, 0), (2, 0), 1), Some((1, 1)));
+        assert_eq!(b.following_ground_step(), None);
+    }
+
+    #[test]
+    fn drive_exit_rechecks_occupants_bounds_playable_and_surface() {
+        use crate::map::terrain::{BridgeDeck, Grid, LandKind};
+        let mut b = Battle::new(
+            4,
+            3,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 1, 1),
+                u(2, SIDE_PLAYER, KIND_TANK, 2, 1),
+            ],
+            open_map(4, 3),
+        );
+        assert!(b.configure_motion(1, 65));
+        assert!(!b.ground_drive_edge_open(0, (1, 1)));
+        assert!(!b.ground_drive_edge_open(0, (3, 1)));
+        assert!(!b.ground_drive_edge_open(0, (i32::MIN, 1)));
+        assert!(!b.ground_drive_edge_open(0, (2, 1)));
+        assert!(b.set_mobility(2, MOBILITY_FLY));
+        assert!(b.ground_drive_edge_open(0, (2, 1)));
+        let mut playable = vec![true; 12];
+        playable[cell(4, 2, 1)] = false;
+        assert!(b.set_playable(playable));
+        assert!(!b.ground_drive_edge_open(0, (2, 1)));
+        let mut grid = Grid::default();
+        grid.resize(4, 3);
+        assert!(grid.set_bridge(1, 2, BridgeDeck::High, 4, None));
+        grid.get_mut(0, 2).unwrap().z = 1;
+        assert!(b.bind_terrain(grid));
+        assert!(!b.ground_drive_edge_open(0, (1, 2)));
+        assert!(!b.ground_drive_edge_open(0, (0, 2)));
+        assert!(b.ground_drive_edge_open(0, (2, 2)));
+        b.terrain_grid_mut().unwrap().get_mut(2, 2).unwrap().land = LandKind::Rock;
+        assert!(!b.ground_drive_edge_open(0, (2, 2)));
     }
 
     #[test]

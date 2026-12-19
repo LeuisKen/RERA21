@@ -1,0 +1,287 @@
+//! Ground vehicle responses after a failed path probe.
+
+use super::{Battle, MOBILITY_LAND, Order, turret::yaw32_from_delta};
+use crate::map::terrain::{EdgeLink, SpeedClass};
+
+const CELL: u64 = 256;
+const LEVEL: u64 = 104;
+const TUNNEL_TERRAIN: u8 = 5;
+const OCTANT: u16 = 45 * 32;
+
+impl Battle {
+    /// Configure CloseEnough in world units (256 per map cell).
+    pub fn set_drive_stop_radius(&mut self, radius: u32) {
+        self.drive_stop_radius = radius;
+    }
+
+    /// Only a blocked move may settle short of its destination. Compare
+    /// three-dimensional cell centres, with a strict upper bound.
+    pub(super) fn drive_can_settle(&self, ui: usize, gx: i32, gy: i32) -> bool {
+        let Some(u) = self.units.get(ui) else {
+            return false;
+        };
+        if u.hp <= 0 || !self.is_ground_drive(ui) {
+            return false;
+        }
+        let (Some(from), Some(to)) = (self.cell_index(u.x, u.y), self.cell_index(gx, gy)) else {
+            return false;
+        };
+        let dz = if let Some(grid) = self.terrain_grid() {
+            let start = &grid.cells()[from];
+            let goal = &grid.cells()[to];
+            if start.terrain == TUNNEL_TERRAIN {
+                return false;
+            }
+            start
+                .height(self.unit_on_bridge(u.id))
+                .abs_diff(goal.height(goal.has_bridge()))
+        } else if self.ground_levels.is_empty() {
+            0
+        } else {
+            u16::from(self.ground_levels[from].abs_diff(self.ground_levels[to]))
+        };
+        if dz >= 2 {
+            return false;
+        }
+        let radius = u64::from(self.drive_stop_radius);
+        let dx = u64::from(u.x.abs_diff(gx)) * CELL;
+        let dy = u64::from(u.y.abs_diff(gy)) * CELL;
+        let dz = u64::from(dz) * LEVEL;
+        if dx >= radius || dy >= radius {
+            return false;
+        }
+        (dx * dx).saturating_add(dy * dy).saturating_add(dz * dz) < radius * radius
+    }
+
+    /// A failed search has no path head to query. Inspect only adjacent
+    /// exits toward the requested cell, using the live layer marks. A
+    /// newly issued move counts even before that peer's first tick.
+    pub(super) fn wait_for_friendly_traffic(&self, ui: usize, gx: i32, gy: i32) -> bool {
+        let Some(u) = self.units.get(ui) else {
+            return false;
+        };
+        if u.hp <= 0 || !self.is_ground_drive(ui) || !self.in_bounds(gx, gy) {
+            return false;
+        }
+        let Some(from) = self.cell_index(u.x, u.y) else {
+            return false;
+        };
+        let on_bridge = self.unit_on_bridge(u.id);
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                if i64::from(dx) * i64::from(gx - u.x) + i64::from(dy) * i64::from(gy - u.y) <= 0 {
+                    continue;
+                }
+                let (x, y) = (u.x + dx, u.y + dy);
+                let Some(cell) = self.cell_index(x, y) else {
+                    continue;
+                };
+                let Some(mark) = self.layer_mark(cell, MOBILITY_LAND).checked_sub(1) else {
+                    continue;
+                };
+                let other = usize::from(mark);
+                let Some(peer) = self.units.get(other) else {
+                    continue;
+                };
+                if peer.hp <= 0
+                    || (peer.x, peer.y) != (x, y)
+                    || !self.unit_mobile(other)
+                    || !self.allied(u.side, peer.side)
+                    || self.unit_on_bridge(peer.id) != on_bridge
+                    || !self.terrain_passable_at(cell, MOBILITY_LAND)
+                    || (!self.agents[ui].path_outside && !self.cell_playable(x, y))
+                {
+                    continue;
+                }
+                let a = &self.agents[other];
+                let navigating =
+                    matches!(a.order, Order::Move { x: tx, y: ty } if (tx, ty) != (x, y));
+                if !navigating
+                    && a.move_cooldown == 0
+                    && !a.body.is_some_and(|b| b.turning)
+                    && !self.factory_delivering(other)
+                {
+                    continue;
+                }
+                if let Some(grid) = self.terrain_grid() {
+                    if grid.edge_ok((u.x, u.y), on_bridge, (x, y), on_bridge) == EdgeLink::Blocked
+                        || grid.passable_speed(
+                            x,
+                            y,
+                            SpeedClass::Track,
+                            false,
+                            on_bridge,
+                            self.crush_walls(),
+                        ) == 0
+                    {
+                        continue;
+                    }
+                } else if !self.ground_levels.is_empty()
+                    && self.ground_levels[from].abs_diff(self.ground_levels[cell]) >= 2
+                {
+                    continue;
+                }
+                // A head-on encounter counts as a hard obstruction.
+                if let (Some(ours), Some(theirs)) = (self.agents[ui].body, a.body) {
+                    let ahead = yaw32_from_delta(dx, dy) / OCTANT;
+                    // Opposite facings break half-octant ties in opposite directions.
+                    if (ours.yaw32 + OCTANT / 2 - 1) / OCTANT % 8 == ahead
+                        && (theirs.yaw32 + OCTANT / 2) / OCTANT % 8 == (ahead + 4) % 8
+                    {
+                        continue;
+                    }
+                }
+                return true;
+            }
+        }
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{
+        Battle, KIND_BASE, KIND_TANK, MOBILITY_FLY, Order, OrderTarget, SIDE_ALLY, SIDE_ENEMY,
+        SIDE_PLAYER, Unit,
+    };
+    use crate::map::terrain::{BridgeDeck, Grid};
+    use alloc::vec;
+
+    fn tank(id: u32, x: i32, y: i32) -> Unit {
+        Unit {
+            id,
+            x,
+            y,
+            kind: KIND_TANK,
+            side: SIDE_PLAYER,
+            hp: 100,
+        }
+    }
+
+    fn boxed_vehicle() -> Battle {
+        let mut units = vec![tank(1, 3, 3)];
+        for y in 2..=4 {
+            for x in 2..=4 {
+                if (x, y) != (3, 3) {
+                    units.push(tank(units.len() as u32 + 1, x, y));
+                }
+            }
+        }
+        units.push(Unit {
+            id: 10,
+            x: 9,
+            y: 6,
+            kind: KIND_BASE,
+            side: SIDE_ENEMY,
+            hp: 1000,
+        });
+        let mut b = Battle::new(10, 7, units, vec![false; 70]);
+        for id in 1..=9 {
+            assert!(b.configure_motion(id, 65));
+        }
+        b
+    }
+
+    #[test]
+    fn blocked_centre_keeps_its_move_while_the_surrounding_squad_leaves() {
+        let mut b = boxed_vehicle();
+        b.move_to(&[1], 5, 3);
+        b.move_to(&[2, 3, 4, 5, 6, 7, 8, 9], 7, 3);
+        assert!(b.wait_for_friendly_traffic(0, 5, 3));
+        b.tick();
+        assert_eq!((b.units()[0].x, b.units()[0].y), (3, 3));
+        assert_eq!(
+            b.player_order_target(1),
+            Some(OrderTarget::Move { x: 5, y: 3 })
+        );
+    }
+
+    #[test]
+    fn waiting_vehicle_uses_the_first_opening_without_another_command() {
+        let mut b = boxed_vehicle();
+        b.move_to(&[1], 5, 3);
+        b.move_to(&[6], 7, 3);
+        b.tick();
+        assert_eq!((b.units()[0].x, b.units()[0].y), (3, 3));
+        assert_eq!((b.units()[5].x, b.units()[5].y), (5, 3));
+        b.tick();
+        assert_eq!((b.units()[0].x, b.units()[0].y), (4, 3));
+    }
+
+    #[test]
+    fn parked_squad_only_stops_blocked_vehicles_inside_the_radius() {
+        for (goal, stops) in [
+            ((5, 3), true),
+            ((5, 4), true),
+            ((5, 5), false),
+            ((6, 3), false),
+        ] {
+            let mut b = boxed_vehicle();
+            b.move_to(&[1], goal.0, goal.1);
+            assert!(!b.wait_for_friendly_traffic(0, goal.0, goal.1));
+            b.tick();
+            assert_eq!(b.player_order_target(1).is_none(), stops);
+        }
+    }
+
+    #[test]
+    fn stop_radius_is_strict_and_measured_in_three_dimensions() {
+        let mut b = boxed_vehicle();
+        b.set_drive_stop_radius(512);
+        assert!(!b.drive_can_settle(0, 5, 3));
+        b.set_drive_stop_radius(513);
+        assert!(b.drive_can_settle(0, 5, 3));
+        b.set_drive_stop_radius(576);
+        assert!(b.drive_can_settle(0, 5, 4));
+        let mut levels = vec![0; 70];
+        levels[45] = 1;
+        levels[34] = 2;
+        assert!(b.set_ground_levels(levels));
+        assert!(!b.drive_can_settle(0, 5, 4));
+        b.set_drive_stop_radius(u32::MAX);
+        assert!(!b.drive_can_settle(0, 4, 3));
+        assert!(!b.drive_can_settle(0, i32::MAX, 3));
+        b.set_drive_stop_radius(0);
+        assert!(!b.drive_can_settle(0, 4, 4));
+    }
+
+    #[test]
+    fn bridge_deck_and_tunnel_affect_the_stop_band() {
+        let mut b = boxed_vehicle();
+        let mut grid = Grid::default();
+        grid.resize(10, 7);
+        assert!(grid.set_bridge(3, 3, BridgeDeck::High, 4, None));
+        assert!(grid.set_bridge(4, 3, BridgeDeck::High, 4, None));
+        assert!(b.bind_terrain(grid));
+        assert!(!b.drive_can_settle(0, 4, 3));
+        assert!(b.set_loco_bridge(1, true));
+        assert!(b.drive_can_settle(0, 4, 3));
+        b.terrain_grid_mut().unwrap().get_mut(3, 3).unwrap().terrain = super::TUNNEL_TERRAIN;
+        assert!(!b.drive_can_settle(0, 4, 3));
+    }
+
+    #[test]
+    fn traffic_requires_a_live_allied_ground_mover_on_the_approach() {
+        let mut b = boxed_vehicle();
+        let east = b.index_of(6).unwrap();
+        assert_eq!((b.units[east].x, b.units[east].y), (4, 3));
+        b.agents[east].order = Order::Move { x: 7, y: 3 };
+        assert!(!b.wait_for_friendly_traffic(0, 1, 3));
+        b.units[east].side = SIDE_ENEMY;
+        assert!(!b.wait_for_friendly_traffic(0, 5, 3));
+        b.units[east].side = SIDE_ALLY;
+        assert!(b.wait_for_friendly_traffic(0, 5, 3));
+        b.agents[east].order = Order::Idle;
+        b.agents[east].move_cooldown = 1;
+        assert!(b.wait_for_friendly_traffic(0, 5, 3));
+        assert!(b.configure_body_turn(1, 225));
+        assert!(b.configure_body_turn(6, 225));
+        assert!(b.seed_body_yaw(1, 64));
+        assert!(b.seed_body_yaw(6, 192));
+        assert!(!b.wait_for_friendly_traffic(0, 5, 3));
+        assert!(b.seed_body_yaw(6, 64));
+        assert!(b.wait_for_friendly_traffic(0, 5, 3));
+        assert!(b.set_mobility(6, MOBILITY_FLY));
+        assert!(!b.wait_for_friendly_traffic(0, 5, 3));
+    }
+}

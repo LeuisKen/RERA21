@@ -9,6 +9,8 @@ mod control;
 mod demolition;
 mod detection;
 mod diplomacy;
+mod drive;
+mod drive_stop;
 mod effects;
 mod engineers;
 mod entry;
@@ -588,6 +590,7 @@ pub struct Battle {
     skirmish_end_managed: bool,
     /// Skirmish hold/defend AI (local fire + delayed map chase). Off by default.
     base_ai: bool,
+    drive_stop_radius: u32,
     /// YR-style garrison admission (buildup ready + center playable). Default off.
     strict_garrison: bool,
     production: Option<production::Production>,
@@ -692,6 +695,7 @@ impl Battle {
             campaign_events: Vec::new(),
             skirmish_end_managed: false,
             base_ai: false,
+            drive_stop_radius: 576,
             strict_garrison: false,
             production: None,
             structures: Vec::new(),
@@ -1079,7 +1083,7 @@ impl Battle {
                 let (dx, dy) = self.dests[n];
                 // Active move undeploys braced infantry before leaving the cell.
                 self.leave_stance(i);
-                turret::cancel_body_turning(&mut self.agents[i].body);
+                self.accept_move_facing(i);
                 self.agents[i].order = Order::Move { x: dx, y: dy };
                 self.agents[i].retaliate = false;
                 self.agents[i].path_outside = false;
@@ -1615,10 +1619,12 @@ impl Battle {
             if self.factory_delivering(ui) {
                 continue;
             }
-            if self.agents[ui].move_cooldown > 0 {
+            let exit = self.advance_drive_path(ui);
+            if self.waiting_for_drive_turn(ui) || self.agents[ui].move_cooldown > 0 {
                 continue;
             }
             let goal = match self.agents[ui].order {
+                _ if exit.is_some() => exit,
                 Order::Move { x, y } => Some((x, y)),
                 Order::Attack { target } | Order::Guard { target } => {
                     let guard = matches!(self.agents[ui].order, Order::Guard { .. });
@@ -1710,6 +1716,7 @@ impl Battle {
             // Scaled garrison Move-Inside: step onto the target footprint without
             // rewriting shared path helpers; ignore only that shelter's mark.
             let (stepped, entering) = self.with_path_playable_gate(restrict, |b| {
+                if let Some(step) = exit { return (Some(step), false); }
                 match b.garrison_ingress_step(ui) {
                     Some(n) => (Some(n), true),
                     None => (b.next_step_ungated(ux, uy, gx, gy, uid), false),
@@ -1720,6 +1727,9 @@ impl Battle {
                 // DriveLocomotor: hold the cell until the bound hull faces the step.
                 if !self.prepare_drive_step(ui, dx, dy) {
                     continue;
+                }
+                if !entering && exit.is_none() {
+                    self.admit_drive_bend(ui, (nx, ny));
                 }
                 let from = self.cell_index(ux, uy);
                 let to = self.cell_index(nx, ny);
@@ -1753,7 +1763,7 @@ impl Battle {
                 if self.agents[ui].motion.scale > 0 && self.agents[ui].mobility != MOBILITY_FLY {
                     // A direct doorway step has no path result. Never inherit
                     // the previous mover's deck flag from the path scratchpad.
-                    let on_bridge = !entering && self.last_path_on_bridge();
+                    let on_bridge = !entering && exit.is_none() && self.last_path_on_bridge();
                     let _ = self.set_loco_bridge(uid, on_bridge);
                 }
                 self.note_turret_body_step(ui, dx, dy);
@@ -1761,7 +1771,13 @@ impl Battle {
                 if matches!(self.agents[ui].order, Order::Move { x, y } if x == nx && y == ny) {
                     self.agents[ui].order = Order::Idle;
                     self.agents[ui].path_outside = false;
-                    self.clear_maneuver(ui);
+                    // The last cell is reserved before its visible stride
+                    // ends. Preserve a running bend through that last stride.
+                    if self.is_ground_drive(ui) {
+                        self.agents[ui].maneuver = maneuvers::Maneuver::None;
+                    } else {
+                        self.clear_maneuver(ui);
+                    }
                 }
             } else if matches!(self.agents[ui].order, Order::Move { .. }) {
                 // Unreachable / blocked: settle near the order cell; keep far Move
@@ -1771,7 +1787,11 @@ impl Battle {
                         .is_some_and(|(ox, oy)| ox == ux && oy == uy)
                 });
                 let dist = chebyshev(ux, uy, gx, gy);
-                let near = dist <= 4;
+                let driving = self.is_ground_drive(ui);
+                if driving && self.wait_for_friendly_traffic(ui, gx, gy) {
+                    continue;
+                }
+                let near = if driving { self.drive_can_settle(ui, gx, gy) } else { dist <= 4 };
                 // Near plain Move sealed by unit formation: retarget to a better
                 // reachable empty cell so the next tick uses ordinary pathing.
                 // Terrain seals / already-on-open yield None and fall through.
@@ -1784,7 +1804,7 @@ impl Battle {
                         continue;
                     }
                 }
-                if on_open || near {
+                if (on_open && !driving) || near {
                     self.agents[ui].order = Order::Idle;
                     self.agents[ui].path_outside = false;
                     self.clear_maneuver(ui);

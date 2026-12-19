@@ -354,8 +354,10 @@ impl App {
         if let Some(frame) = after_submit {
             if frame.new_move {
                 if let Some(end) = submitted {
-                    // From scripted input to submission, excluding display scanout.
-                    self.move_submit_ms.push(end.duration_since(now).as_secs_f64() * 1000.0);
+                    // A later input can already be queued when this order first appears.
+                    self.game.drain_move_inputs(|release| {
+                        self.move_submit_ms.push(end.duration_since(release).as_secs_f64() * 1000.0);
+                    });
                 }
             }
             let start = submitted.map(|_| Instant::now());

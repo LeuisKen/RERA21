@@ -315,6 +315,8 @@ impl Battle {
         self.agents[i].motion.kind = kind as u8;
         self.agents[i].motion.carry = 0;
         self.agents[i].motion.pace = 0;
+        self.agents[i].motion.track_clock = false;
+        self.agents[i].motion.track = Default::default();
         match kind {
             LocomotorKind::Jumpjet | LocomotorKind::Winged => {
                 if self.agents[i].motion.zone == MoveZone::Air as u8 {
@@ -351,7 +353,8 @@ impl Battle {
         if self.units[i].hp <= 0 {
             return false;
         }
-        let mut f = self.agents[i].motion.flags & (FLAG_ON_BRIDGE | FLAG_ACCELERATES | FLAG_STEP_PENDING);
+        let mut f =
+            self.agents[i].motion.flags & (FLAG_ON_BRIDGE | FLAG_ACCELERATES | FLAG_STEP_PENDING);
         f &= !FLAG_STEP_PENDING;
         if crusher {
             f |= FLAG_CRUSHER;
@@ -374,12 +377,25 @@ impl Battle {
 
     /// Bind Drive acceleration. `factor_permille` is AccelerationFactor×1000 (default 30 = 0.03).
     /// `accelerates == false` → pace snaps to base each step. Zero factor = 零倍率 (no ramp).
-    pub fn configure_drive_accel(&mut self, id: u32, accelerates: bool, factor_permille: u16) -> bool {
+    pub fn configure_drive_accel(
+        &mut self,
+        id: u32,
+        accelerates: bool,
+        factor_permille: u16,
+    ) -> bool {
         let Some(i) = self.index_of(id) else {
             return false;
         };
         if self.units[i].hp <= 0 {
             return false;
+        }
+        let was_accelerating = self.agents[i].motion.flags & FLAG_ACCELERATES != 0;
+        if was_accelerating != accelerates && self.is_ground_drive(i) {
+            // The two drive clocks store their carry in different units.
+            self.agents[i].motion.track_clock = false;
+            self.agents[i].motion.track = Default::default();
+            self.agents[i].motion.carry = 0;
+            self.agents[i].motion.pace = 0;
         }
         if accelerates {
             self.agents[i].motion.flags |= FLAG_ACCELERATES;
@@ -607,13 +623,7 @@ impl Battle {
         // Drive/Hover carry-over leptons are owned by inertia commit — do not clear here.
     }
 
-    /// Terrain speed multiplier (0..1000) for the unit's current cell.
-    /// Zero-rate tiles fall back to `last_tile` (or 1000), matching baseline
-    /// `lastTileSpeed || 1` — never invent a fake fixed stretch.
-    pub fn tile_speed_permille(&mut self, ui: usize) -> u16 {
-        if ui >= self.units.len() {
-            return 1000;
-        }
+    fn raw_tile_speed(&self, ui: usize) -> u16 {
         let u = self.units[ui];
         let Some(grid) = self.terrain_grid() else {
             return 1000;
@@ -625,14 +635,44 @@ impl Battle {
             let p = self.unit_crush_profile(ui);
             p.crush_walls || p.crusher
         };
-        let s = grid.passable_speed(u.x, u.y, speed, infantry, on_bridge, crush);
+        grid.passable_speed(u.x, u.y, speed, infantry, on_bridge, crush)
+    }
+
+    /// Budget for an admitted ground drive segment. Combine land, grade
+    /// and damage as one fraction so only the final pace is truncated.
+    pub(super) fn drive_track_pace(&self, ui: usize, speed: u16) -> u16 {
+        let u = self.units[ui];
+        let m = &self.agents[ui].motion;
+        let downhill = m.flags & FLAG_STEP_PENDING != 0
+            && self.terrain_grid().is_some_and(|grid| {
+                let from = grid.get(i32::from(m.from_x), i32::from(m.from_y));
+                let to = grid.get(u.x, u.y);
+                from.zip(to).is_some_and(|(from, to)| {
+                    from.height(m.from_bridge) > to.height(m.flags & FLAG_ON_BRIDGE != 0)
+                })
+            });
+        let land = u32::from(self.raw_tile_speed(ui).min(1000));
+        // Stock grades are 1 uphill and 6/5 downhill. A zero product
+        // substitutes half speed here only, never for path admission.
+        let grade = if downhill { 6 } else { 5 };
+        let terrain = if land == 0 { 2500 } else { land * grade };
+        let yellow = i64::from(self.ability_globals().condition_yellow_1000);
+        let damaged = i64::from(u.hp) * 1000 <= i64::from(self.unit_max_hp(ui)) * yellow;
+        let health = if damaged { 3 } else { 4 };
+        let pace = u32::from(speed) * terrain * health / (1000 * 5 * 4);
+        pace.clamp(1, u32::from(u16::MAX)) as u16
+    }
+
+    /// Terrain speed multiplier for movers whose zero-rate fallback uses
+    /// the previous nonzero tile (or full speed on their first tile).
+    pub fn tile_speed_permille(&mut self, ui: usize) -> u16 {
+        if ui >= self.units.len() || self.terrain_grid().is_none() {
+            return 1000;
+        }
+        let s = self.raw_tile_speed(ui);
         if s == 0 {
             let last = self.agents[ui].motion.last_tile;
-            if last == 0 {
-                1000
-            } else {
-                last
-            }
+            if last == 0 { 1000 } else { last }
         } else {
             self.agents[ui].motion.last_tile = s;
             s
@@ -662,7 +702,20 @@ impl Battle {
         let Some(body) = self.agents.get(ui).and_then(|a| a.body) else {
             return false;
         };
-        body.yaw32 != super::super::turret::yaw32_from_delta(dx, dy)
+        if body.scripted && body.turning {
+            return true;
+        }
+        let desired = super::super::turret::yaw32_from_delta(dx, dy);
+        let arc = super::yaw32_arc_abs(body.yaw32, desired);
+        if arc == 0 {
+            return false;
+        }
+        // A fixed-speed vehicle may steer through an admitted two-cell
+        // bend. A fresh order at the end of a straight needs a new heading.
+        if self.fixed_ground_drive(ui) {
+            return !self.agents[ui].motion.track.exiting();
+        }
+        self.agents[ui].motion.pace == 0 || arc >= 2880
     }
 
     /// Desired hull facing degrees for a cell step.
@@ -779,8 +832,7 @@ impl Battle {
                 continue;
             }
             let target = CrushTarget {
-                crushable: t.kind == KIND_INFANTRY
-                    || (t.kind == KIND_TANK && profile.omni_crusher),
+                crushable: t.kind == KIND_INFANTRY || (t.kind == KIND_TANK && profile.omni_crusher),
                 wall: false,
                 deployed: self.is_deployed(t.id),
                 deployed_crushable: true,

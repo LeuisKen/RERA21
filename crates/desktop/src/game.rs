@@ -30,7 +30,7 @@ use rera21_match::clock::BattleClock;
 use startup::{Parts, Startup};
 use std::collections::BTreeMap;
 use std::time::Instant;
-use target_lines::{DrawView, TargetLines};
+use target_lines::{DrawView, MoveStamp, TargetLines};
 
 const BATTLE_W: i32 = 1112;
 const BATTLE_H: i32 = 960;
@@ -64,7 +64,8 @@ pub struct Game {
     pub quit: bool,
     pointer: Option<crate::cursor::Pointer>,
     pub(crate) timing_ms: (f64, f64),
-    // Only populated for scripted desktop runs. Retains no unit identifiers or input history.
+    /// Only allocated for scripted measurement runs.
+    move_inputs: Option<Box<MoveInputs>>,
     last_field_action: Option<(u32, &'static str, Option<(i32,i32)>)>,
     pointer_icon: crate::cursor::Icon,
     // Reuse the topmost opaque sprite hit from the frame the player just saw.
@@ -124,6 +125,42 @@ pub(crate) struct BattleFrame {
     pub(crate) new_move: bool,
 }
 
+#[derive(Clone, Copy)]
+struct MoveInput {
+    stamp: MoveStamp,
+    released: Instant,
+    painted: bool,
+}
+
+/// Fixed measurement storage for one line window. Overflow drops a stale
+/// sample. A slot is never reused to time an unrelated visible command.
+#[derive(Default)]
+struct MoveInputs {
+    slots: [Option<MoveInput>; target_lines::SHOW_TICKS as usize],
+}
+
+impl MoveInputs {
+    fn record(&mut self, stamp: MoveStamp, released: Instant) {
+        let index = stamp.serial as usize % self.slots.len();
+        self.slots[index] = Some(MoveInput { stamp, released, painted: false });
+    }
+
+    fn mark_painted(&mut self, stamp: MoveStamp) {
+        let index = stamp.serial as usize % self.slots.len();
+        if let Some(input) = self.slots[index].as_mut().filter(|m| m.stamp == stamp) {
+            input.painted = true;
+        }
+    }
+
+    fn drain_painted(&mut self, mut submit: impl FnMut(Instant)) {
+        for slot in &mut self.slots {
+            if let Some(input) = slot.take_if(|input| input.painted) {
+                submit(input.released);
+            }
+        }
+    }
+}
+
 impl Game {
     /// Open assets; `--direct` starts a battle immediately or fails clearly.
     pub fn new(cfg: Config) -> Result<Self, String> {
@@ -142,6 +179,7 @@ impl Game {
             pointer: crate::cursor::Pointer::load(&lib, cfg.profile.eq_ignore_ascii_case("yuri")),
             timing_ms: (0.0, 0.0),
             last_field_action: None,
+            move_inputs: cfg.frames.map(|_| Box::<MoveInputs>::default()),
             pointer_icon: Default::default(),
             body_hit: None,
             cfg,
@@ -326,6 +364,8 @@ impl Game {
                 };
                 if let Some(req) = req {
                     self.dispatch(req);
+                } else if crate::input::recalls_group(key) {
+                    self.target_lines.restart(self.tick());
                 }
             }
         }
@@ -387,8 +427,7 @@ impl Game {
         }
 
         let draw_start = self.cfg.frames.map(|_| std::time::Instant::now());
-        let new_move = self.target_lines.awaiting_move_frame();
-        self.draw_battle(c);
+        let new_move = self.draw_battle(c);
         if let Some(start) = draw_start {
             self.timing_ms.1 = start.elapsed().as_secs_f64() * 1000.0;
         }
@@ -400,6 +439,12 @@ impl Game {
         let steps = self.clock.advance(frame.dt_ms, running, false);
         if steps > 0 {
             self.run_steps(steps);
+        }
+    }
+
+    pub(crate) fn drain_move_inputs(&mut self, submit: impl FnMut(Instant)) {
+        if let Some(inputs) = self.move_inputs.as_mut() {
+            inputs.drain_painted(submit);
         }
     }
 
@@ -708,6 +753,9 @@ impl Game {
         self.message = None;
         self.startup = None;
         self.target_lines = TargetLines::default();
+        if let Some(inputs) = self.move_inputs.as_mut() {
+            inputs.slots.fill(None);
+        }
         self.chrono.release();
         self.script_cam.clear();
         // Drop menu only on real delivery (stops movie / clears backdrop clocks).
@@ -1028,9 +1076,10 @@ impl Game {
     }
 
     fn field_up(&mut self, x: i32, y: i32, shift: bool, ctrl: bool) {
+        let input_at = self.cfg.frames.map(|_| std::time::Instant::now());
         let alpha = self.clock.alpha();
         let cam = self.cam;
-        let (px, py) = self.input.click_position(x, y);
+        let (px, py) = (x, y);
         let (wx, wy) = screen_to_world(cam, px, py);
         let req = {
             let Some(state) = self.state.as_ref() else {
@@ -1051,23 +1100,10 @@ impl Game {
             } else {
                 None
             };
-            let context = self.body_hit
-                .filter(|&(hx, hy, _)| !shift && !ctrl && !self.input.crossed_drag_threshold(x, y)
-                    && matches!(self.input.mode, crate::input::Mode::Normal)
-                    && px.abs_diff(hx) <= 2 && py.abs_diff(hy) <= 2)
-                .and_then(|(_, _, id)| {
-                    session.contextual_order(&self.input.selected, id).or_else(|| {
-                        session.can_garrison(&self.input.selected, id).then(|| Request::Garrison {
-                            ids: self.input.selected.clone(), target: id,
-                        })
-                    })
-                });
-            let intent = if context.is_some() {
-                self.abort_field_gesture();
-                context
-            } else {
-                self.input.release(x, y, shift, ctrl, state, &poses, cell, session, land)
-            };
+            let sprite_hit = self.body_hit
+                .filter(|&(hx, hy, _)| hx == x && hy == y)
+                .map(|(_, _, id)| id);
+            let intent = self.input.release(x, y, shift, ctrl, state, &poses, cell, session, land, sprite_hit);
             if self.cfg.frames.is_some() {
                 let kind = match &intent {
                     Some(Request::Place {..}) => "place",
@@ -1090,7 +1126,10 @@ impl Game {
             intent
         };
         if let Some(req) = req {
-            self.dispatch(req);
+            self.dispatch_at(req, input_at);
+        } else if self.input.mode == Mode::Normal {
+            // Explicit click / marquee, including a repeat of the same selection.
+            self.target_lines.restart(self.tick());
         }
     }
 
@@ -1106,16 +1145,26 @@ impl Game {
     }
 
     fn dispatch(&mut self, request: Request) {
+        self.dispatch_at(request, None);
+    }
+
+    fn dispatch_at(&mut self, request: Request, input_at: Option<Instant>) {
+        let tick = self.tick();
         let placing = matches!(request, Request::Place { .. });
         let supporting = matches!(request, Request::Support { .. });
-        // Capture ids before move: successful Move records real order cells; Stop /
-        // Guard / Attack / AttackMove drop remembered Move trails (no attack leak).
-        // Garrison remaps to the shelter interior via session overlays; treat it
-        // like Move so remembered trails keep the inside aim (not cleared blank).
-        let move_ids = match &request {
-            Request::Move { ids, .. } | Request::Garrison { ids, .. } => Some(ids.clone()),
-            _ => None,
+        // Keep the old target for the current tick. The simulation still
+        // receives the command immediately, including shelter approaches.
+        let moving = match &request {
+            Request::Move { ids, .. } | Request::Garrison { ids, .. } => {
+                let Some(session) = self.session.as_ref() else {
+                    return;
+                };
+                self.target_lines.prepare_moves(session, ids, tick);
+                true
+            }
+            _ => false,
         };
+        self.target_lines.on_dispatch(&request, tick);
         let clear_trail_ids = match &request {
             Request::Stop { ids }
             | Request::Guard { ids }
@@ -1156,9 +1205,14 @@ impl Game {
                     self.target_lines.clear_confirmed(&ids);
                 }
                 // After Move succeeds and before the next Step: store assigned cells.
-                if let Some(ids) = move_ids {
+                if moving {
                     if let Some(session) = self.session.as_ref() {
-                        self.target_lines.remember_moves(session, &ids);
+                        let stamp = self.target_lines.remember_moves(session);
+                        if let (Some(inputs), Some(stamp), Some(released)) =
+                            (self.move_inputs.as_mut(), stamp, input_at)
+                        {
+                            inputs.record(stamp, released);
+                        }
                     }
                 }
                 // Local harvest frame deltas → decor (click / step success; no full rescan).
@@ -1239,11 +1293,11 @@ impl Game {
         } else {Icon::Blocked}
     }
 
-    fn draw_battle(&mut self, c: &mut Canvas) {
+    fn draw_battle(&mut self, c: &mut Canvas) -> bool {
         if self.state.is_none() || self.land.is_none() || self.art.is_none() || self.decor.is_none()
         {
             c.clear([0, 0, 0, 255]);
-            return;
+            return false;
         }
         let alpha = self.clock.alpha();
         let speed = self.clock.speed();
@@ -1272,7 +1326,7 @@ impl Game {
         );
         self.body_hit = self.hover.zip(hovered).map(|((x,y),id)| (x,y,id));
         self.pointer_icon = self.field_icon(hovered);
-        if let (Some(land), Some(session), Some(BattleResponse::State { units, winner, .. })) = (
+        let new_move = if let (Some(land), Some(session), Some(BattleResponse::State { units, winner, tick, .. })) = (
             self.land.as_ref(),
             self.session.as_ref(),
             self.state.as_ref(),
@@ -1285,11 +1339,19 @@ impl Game {
                     poses: &poses,
                     units,
                     session,
+                    tick: *tick,
                     match_over: winner.is_some(),
                 },
                 &self.input.selected,
-            );
-        }
+                |stamp| {
+                    if let Some(inputs) = self.move_inputs.as_mut() {
+                        inputs.mark_painted(stamp);
+                    }
+                },
+            )
+        } else {
+            false
+        };
         // Action 127 chrono screen: battlefield view only, before bar / sidebar HUD.
         let chrono_phase = self.session.as_ref().and_then(|s| s.chrono_screen_phase());
         self.chrono.apply(c, chrono_phase);
@@ -1311,6 +1373,7 @@ impl Game {
                 c, msg, 16, 16, BATTLE_W - 32, BATTLE_H - 48, 14, [255, 160, 96, 255],
             );
         }
+        new_move
     }
 
     /// Acceptance-only: vision revision/explored, production queues, buildable catalog.
@@ -1747,6 +1810,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn painted_moves_match_their_own_release_once_even_across_ticks() {
+        let mut inputs = MoveInputs::default();
+        let first = MoveStamp { tick: 10, serial: 0 };
+        let next = MoveStamp { tick: 11, serial: 1 };
+        let release = Instant::now();
+        let later = release + std::time::Duration::from_millis(8);
+        inputs.record(first, release);
+        inputs.record(next, later);
+        inputs.mark_painted(first);
+        inputs.mark_painted(first);
+        let mut observed = Vec::new();
+        inputs.drain_painted(|at| observed.push(at));
+        assert_eq!(observed, [release]);
+        inputs.mark_painted(first);
+        inputs.mark_painted(next);
+        inputs.drain_painted(|at| observed.push(at));
+        assert_eq!(observed, [release, later]);
+    }
+
+    #[test]
+    fn reused_measurement_slots_never_count_an_older_order() {
+        let mut inputs = MoveInputs::default();
+        let old = MoveStamp { tick: 6, serial: 0 };
+        let new = MoveStamp { tick: 6, serial: target_lines::SHOW_TICKS };
+        let release = Instant::now();
+        inputs.record(old, release);
+        inputs.record(new, release);
+        inputs.mark_painted(old);
+        inputs.drain_painted(|_| panic!("unrelated command"));
+        inputs.mark_painted(new);
+        let mut observed = None;
+        inputs.drain_painted(|at| observed = Some(at));
+        assert_eq!(observed, Some(release));
+    }
+
+    #[test]
     fn held_camera_moves_by_elapsed_time_at_multiple_refresh_rates() {
         for rate in [30, 60, 120, 144] {
             let mut carry = (0.0, 0.0);
@@ -1948,6 +2047,15 @@ mod tests {
         // Other bar hotkeys ignore Ctrl for assign (keyboard chords stay Digit-only).
         assert_eq!(bar_command_key("KeyT", true), "KeyT");
         assert_eq!(bar_command_key("KeyD", true), "KeyD");
+    }
+
+    #[test]
+    fn only_group_recall_and_append_refresh_lines_from_selection_hotkeys() {
+        use crate::input::recalls_group;
+        assert!(recalls_group(&bar_command_key("Digit1", false)));
+        assert!(recalls_group("Shift+Digit9"));
+        assert!(!recalls_group(&bar_command_key("Digit1", true)));
+        assert!(!recalls_group("KeyT"));
     }
 
     #[test]

@@ -887,6 +887,16 @@ impl BattleSession {
         unit_visible(u,self.vision.as_ref(),b).then_some(view)
     }
 
+    /// Current and upcoming ground offsets for one visible drive track.
+    pub fn drive_offsets_256(&self, id: u32) -> Option<[(i16, i16); 2]> {
+        let battle = self.battle.as_ref()?;
+        let unit = unit_by_sorted_id(battle.units(), id)?;
+        if !unit_visible(unit, self.vision.as_ref(), battle) {
+            return None;
+        }
+        battle.drive_offsets_256(id)
+    }
+
     /// Absolute vehicle hull angle, including turns before the next movement step.
     pub fn body_yaw32(&self, id: u32) -> Option<u16> {
         let battle = self.battle.as_ref()?;
@@ -1182,6 +1192,23 @@ impl BattleSession {
         battle.structure_size(id)
     }
 
+    /// Classification for an already projected object. Hidden units are not
+    /// exposed. A drawn building can consume a band without joining the group.
+    pub fn marquee_candidate(&self, id: u32) -> Option<bool> {
+        let battle = self.battle.as_ref()?;
+        let unit = unit_by_sorted_id(battle.units(), id)?;
+        if unit.hp <= 0 || !unit_visible(unit, self.vision.as_ref(), battle) {
+            return None;
+        }
+        let building = unit.kind == KIND_BASE;
+        let Some(techno) = self.rules.as_ref().and_then(|r| techno_for(&self.unit_meta, r, id)) else {
+            return Some(!building);
+        };
+        let selectable = techno.marquee?;
+        Some(selectable && (!building || (!techno.undeploys_into.is_empty()
+            && battle.structure_size(id) == Some((1, 1)))))
+    }
+
     /// Bind native map ore overlays at tick 0 only.
     ///
     /// Each row is `[rx, ry, raw_data, price_per_portion]`. Validates the whole
@@ -1327,6 +1354,9 @@ impl BattleSession {
         }
         // Profile flag only — never infer from economy / filename / faction.
         prepared.set_strict_garrison(profile.module.strict_garrison);
+        if let Some(rules) = &rules {
+            prepared.set_drive_stop_radius(rules.general.close_enough_256);
+        }
         prepared.enable_production(stock);
         if req.campaign {
             prepared.set_campaign(true);
@@ -5453,6 +5483,18 @@ fn configure_techno(battle:&mut Battle, id:u32, techno:&Techno) -> bool {
     if !battle.configure_lift(id, techno.passengers, techno.size_limit, techno.size) {
         return false;
     }
+    // Bind once per spawn or morph. A shared scale alone cannot
+    // distinguish a ground drive from a teleport or hover locomotor.
+    if let Some(kind) = techno.locomotor {
+        if !battle.configure_locomotor(id, kind) {
+            return false;
+        }
+        if !battle.configure_drive_accel(
+            id, techno.drive_acceleration.is_some(), techno.drive_acceleration.unwrap_or(0),
+        ) {
+            return false;
+        }
+    }
     if !battle.configure_motion(id, techno.movement_scale) {
         return false;
     }
@@ -6830,6 +6872,9 @@ mod tests {
             naval: NavalProfile::default(),
             wing: None,
             movement_scale: 0,
+            locomotor: None,
+            drive_acceleration: None,
+            marquee: Some(true),
             ignore_auto: false,
             unsellable: false,
             c4_delay: None,
@@ -6912,6 +6957,9 @@ mod tests {
             naval,
             wing: None,
             movement_scale: 0,
+            locomotor: None,
+            drive_acceleration: None,
+            marquee: Some(true),
             ignore_auto: false,
             unsellable: false,
             c4_delay: None,

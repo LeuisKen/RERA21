@@ -3,15 +3,9 @@
 //! Live play uses [`Input::release`] with a read-only [`BattleSession`] and
 //! [`Terrain`]: building picks prefer `structure_size`, and select / box / orders
 //! gate on playable feet. Left-click selects own units; drag past [`DRAG_PX`]
-//! records a hollow marquee (drawn elsewhere). Slight pointer jitter under that
-//! threshold stays a click so rapid ground re-orders are not swallowed. With a
-//! live selection, a click on an already-selected body prefers the ground /
-//! combat order at that pixel (near-body move) instead of re-selecting; Shift,
-//! board, garrison, and sole double-select deploy / unload keep their classic
-//! paths. Box-select takes own controllable objects (vision-filtered unit list
-//! order unchanged): a sole building hit stays selectable; multi-hit drops base
-//! buildings. Empty marquee keeps the prior selection (no deselect / no move).
-//! Shift marquee appends as a union (no toggle-off). Right-click clears mode or
+//! records a hollow marquee. The release point determines the click target.
+//! A non-additive empty marquee falls through to ordinary click handling.
+//! Shift adds to the selection. Right-click clears mode or
 //! selection without issuing move. KeyA enters [`Mode::AttackMove`] when own
 //! mobile troops are selected (ground left-click issues; right-click cancels).
 //! Control groups: `Ctrl+Digit0..9` store, `Digit0..9` recall, `Shift+Digit`
@@ -20,24 +14,15 @@
 //! board, and Ctrl+Shift attack-move follow the classic desktop path.
 
 use std::collections::HashSet;
-use std::time::{Duration, Instant};
 
 use crate::motion::Pose;
 use crate::terrain::Terrain;
 use rera21_match::battle::{BattleResponse, BattleSession, Card, CargoDto, Request, UnitDto};
 
-/// Marquee threshold in screen pixels — above classic 3px so click jitter
-/// does not turn rapid destination changes into empty box-selects.
-const DRAG_PX: i32 = 6;
-/// Vehicle (and non-infantry mobile) foot-centred marquee half-extents.
-const BOX_HALF_W: i32 = 18;
-const BOX_HALF_H: i32 = 12;
-/// Infantry body AABB relative to foot: width 16, from foot−26 to foot+2.
-const INF_BOX_HALF_W: i32 = 8;
-const INF_BOX_UP: i32 = 26;
-const INF_BOX_DOWN: i32 = 2;
-/// Screen-radius pick for living infantry / vehicles only — never buildings.
-const UNIT_HIT: i32 = 28;
+/// The first integral pointer distance greater than four starts a marquee.
+const DRAG_PX: i32 = 5;
+/// Mobile picking uses a vertically elongated ellipse around the projected anchor.
+const PICK_SCORE: u32 = 200;
 /// Flat isometric cell half-extents (matches terrain / scene diamonds).
 const HALF_W: i32 = 30;
 const HALF_H: i32 = 15;
@@ -71,36 +56,18 @@ struct SkirmishTable {
     allied: [bool; SKIRMISH_SIDE_SLOTS],
 }
 
-/// Marquee preview and final intent are separate. A quick small excursion over
-/// empty ground can still be a click. A larger excursion commits to selection,
-/// even if the pointer subsequently doubles back.
 #[derive(Debug)]
 struct FieldPress {
     origin: (i32, i32),
-    started: Instant,
-    peak_sq: i32,
+    dragging: bool,
 }
 
-const QUICK_PRESS: Duration = Duration::from_millis(180);
-
 impl FieldPress {
-    fn distance_sq(&self, x: i32, y: i32) -> i32 {
-        let dx = x - self.origin.0;
-        let dy = y - self.origin.1;
-        dx * dx + dy * dy
-    }
-
-    fn quick_click(&self, x: i32, y: i32) -> bool {
-        // A projected cell is twice as wide as it is tall. Measure drift
-        // along each axis in cell units, without relaxing vertical drags.
-        let dx = x - self.origin.0;
-        let dy = y - self.origin.1;
-        self.peak_sq <= HALF_W * HALF_W
-            && dx.abs() <= HALF_W
-            && dy.abs() <= HALF_H
-            && dx * dx * HALF_H * HALF_H + dy * dy * HALF_W * HALF_W
-                <= HALF_W * HALF_W * HALF_H * HALF_H
-            && self.started.elapsed() <= QUICK_PRESS
+    fn is_drag(&self, x: i32, y: i32) -> bool {
+        let dx = x.abs_diff(self.origin.0);
+        let dy = y.abs_diff(self.origin.1);
+        self.dragging || dx >= DRAG_PX as u32 || dy >= DRAG_PX as u32
+            || dx * dx + dy * dy >= (DRAG_PX * DRAG_PX) as u32
     }
 }
 
@@ -162,8 +129,7 @@ impl Input {
         self.hover = (x, y);
         self.press = Some(FieldPress {
             origin: (x, y),
-            started: Instant::now(),
-            peak_sq: 0,
+            dragging: false,
         });
         self.drag = None;
     }
@@ -174,25 +140,8 @@ impl Input {
         let Some(press) = self.press.as_mut() else {
             return;
         };
-        let dist = press.distance_sq(x, y);
-        press.peak_sq = press.peak_sq.max(dist);
-        let (x0, y0) = press.origin;
-        self.drag = (dist >= DRAG_PX * DRAG_PX).then_some((x0, y0, x, y));
-    }
-
-    /// Normal clicks pick the body and its ground cell at the same position.
-    /// Armed tools (placement, support, etc.) confirm at the release position.
-    pub(crate) fn click_position(&self, x: i32, y: i32) -> (i32, i32) {
-        match (&self.mode, &self.press) {
-            (Mode::Normal, Some(press)) => press.origin,
-            _ => (x, y),
-        }
-    }
-
-    pub(crate) fn crossed_drag_threshold(&self, x: i32, y: i32) -> bool {
-        self.press.as_ref().is_some_and(|p| {
-            p.peak_sq.max(p.distance_sq(x, y)) >= DRAG_PX * DRAG_PX
-        })
+        press.dragging = press.is_drag(x, y);
+        self.drag = press.dragging.then_some((press.origin.0, press.origin.1, x, y));
     }
 
     /// Right-button: exit place/repair/sell/support/attack-move, else clear selection.
@@ -226,6 +175,7 @@ impl Input {
         cell: Option<(i32, i32)>,
         session: &BattleSession,
         land: &Terrain,
+        sprite_hit: Option<u32>,
     ) -> Option<Request> {
         self.finish(
             x,
@@ -237,6 +187,7 @@ impl Input {
             cell,
             Some(session),
             Some(land),
+            sprite_hit,
             #[cfg(test)]
             None,
         )
@@ -255,7 +206,7 @@ impl Input {
         poses: &[Pose],
         cell: Option<(i32, i32)>,
     ) -> Option<Request> {
-        self.finish(x, y, shift, ctrl, state, poses, cell, None, None, None)
+        self.finish(x, y, shift, ctrl, state, poses, cell, None, None, None, None)
     }
 
     /// Test helper: optional session size + explicit feet predicate (no Terrain load).
@@ -283,6 +234,7 @@ impl Input {
             cell,
             session,
             None,
+            None,
             Some(feet_ok),
         )
     }
@@ -299,6 +251,7 @@ impl Input {
         cell: Option<(i32, i32)>,
         session: Option<&BattleSession>,
         land: Option<&Terrain>,
+        sprite_hit: Option<u32>,
         #[cfg(test)] feet_gate: Option<&dyn Fn(i32, i32) -> bool>,
     ) -> Option<Request> {
         self.hover = (x, y);
@@ -385,26 +338,27 @@ impl Input {
             Mode::Normal => {}
         }
 
-        let (px, py) = press.as_ref().map_or((x, y), |p| p.origin);
-        if let Some(press) = press {
-            let end_sq = press.distance_sq(x, y);
-            if press.peak_sq.max(end_sq) >= DRAG_PX * DRAG_PX {
-                // Keep genuine tight selections, including Shift-add. A folded
-                // marquee has no area; a wide or slow drag still consumes it.
-                let quick_order = !shift && !ctrl && !self.selected.is_empty()
-                    && press.quick_click(x, y);
-                if end_sq >= DRAG_PX * DRAG_PX
-                    && self.box_select((px, py), (x, y), shift, quick_order, &world)
-                {
-                    return None;
-                }
-                if !quick_order {
-                    return None;
-                }
+        if let Some(press) = press.filter(|p| p.is_drag(x, y)) {
+            if self.box_select(press.origin, (x, y), shift, &world) || shift {
+                return None;
             }
         }
 
-        let intent = self.handle_click(px, py, shift, ctrl, &world, cell);
+        // A sprite hit may refine the ordinary click only after a marquee
+        // has declined it. The cell, body and context all refer to mouse-up.
+        if !shift && !ctrl {
+            if let (Some(session), Some(id)) = (session, sprite_hit) {
+                if let Some(order) = session.contextual_order(&self.selected, id).or_else(|| {
+                    session.can_garrison(&self.selected, id).then(|| Request::Garrison {
+                        ids: self.selected.clone(), target: id,
+                    })
+                }) {
+                    self.last_select = None;
+                    return Some(order);
+                }
+            }
+        }
+        let intent = self.handle_click(x, y, shift, ctrl, &world, cell);
         if intent.is_some() {
             // An intervening order ends a double-select gesture.
             self.last_select = None;
@@ -619,74 +573,61 @@ impl Input {
         }
     }
 
+    /// An object under the band can consume it even when it cannot join the group.
+    /// Only inspect visible poses, never query hidden units to classify an empty band.
     fn box_select(
         &mut self,
         (x0, y0): (i32, i32),
         (x1, y1): (i32, i32),
         additive: bool,
-        quick_order: bool,
         world: &WorldView<'_>,
     ) -> bool {
-        let (min_x, max_x) = if x0 <= x1 { (x0, x1) } else { (x1, x0) };
-        let (min_y, max_y) = if y0 <= y1 { (y0, y1) } else { (y1, y0) };
-        let box_r = Rect {
-            x: min_x,
-            y: min_y,
-            w: max_x - min_x,
-            h: max_y - min_y,
-        };
-        // Own controllable only; `units` already carries fog/vision filtering.
-        // Direct UnitDto checks + one passenger set (no per-unit units.iter().any).
+        let xs = x0.min(x1)..=x0.max(x1);
+        let ys = y0.min(y1)..=y0.max(y1);
         let passengers = passenger_id_set(world.cargo);
-        let mut hits: Vec<(u32, u8)> = Vec::new();
+        let mut caught = false;
+        let mut prior = None;
+        // The two snapshots are in id order. Walk them once even for a full-screen band.
+        let mut poses = world.poses.iter().peekable();
         for unit in world.units {
-            if !unit_dto_controllable(unit, passengers.as_ref()) {
+            if unit.hp <= 0 || unit.sortie || !feet_playable(unit, world)
+                || passengers.as_ref().is_some_and(|p| p.contains(&unit.id)) {
                 continue;
             }
-            if !feet_playable(unit, world) {
-                continue;
+            while poses.peek().is_some_and(|p| p.id < unit.id) {
+                poses.next();
             }
-            let Some(pose) = pose_by_id(world.poses, unit.id) else {
-                continue;
+            let Some(pose) = poses.peek().filter(|p| p.id == unit.id) else { continue };
+            let building = unit.kind == KIND_BASE;
+            let (x, y) = if building {
+                let (w, h) = foundation_size(unit, world.catalog, world.session);
+                building_art_center(pose, w, h)
+            } else {
+                (pose.x, pose.y)
             };
-            let bounds = match unit.kind {
-                KIND_INFANTRY | KIND_VEHICLE => mobile_box_bounds(pose, unit.kind),
-                KIND_BASE => {
-                    let (fw, fh) = foundation_size(unit, world.catalog, world.session);
-                    building_box_bounds(pose, fw, fh)
-                }
-                _ => continue,
-            };
-            if rects_overlap(box_r, bounds) {
-                hits.push((unit.id, unit.kind));
+            if !xs.contains(&x) || !ys.contains(&y) {
+                continue;
             }
-        }
-        // Sole candidate may be a building; multi-hit drops base buildings.
-        if hits.len() > 1 {
-            hits.retain(|(_, kind)| *kind != KIND_BASE);
-        }
-        // A small flick over the issuing squad should not collapse it to
-        // whoever happened to be crossing the destination during mouse-up.
-        if hits.is_empty()
-            || (quick_order && hits.iter().all(|(id, _)| self.selected.contains(id)))
-        {
-            return false;
-        }
-        self.last_select = None;
-        if !additive {
-            // Replace: collect hit order directly (no Vec.contains).
-            self.selected.clear();
-            self.selected.extend(hits.into_iter().map(|(id, _)| id));
-        } else {
-            // Shift marquee: one prior-selected set; append ∪ dedupe in hit order.
-            let prior: HashSet<u32> = self.selected.iter().copied().collect();
-            for (id, _) in hits {
-                if !prior.contains(&id) {
-                    self.selected.push(id);
+            let selectable = match world.session {
+                Some(session) => session.marquee_candidate(unit.id),
+                None => Some(!building),
+            };
+            let Some(selectable) = selectable else { continue };
+            if !caught {
+                caught = true;
+                self.last_select = None;
+                if additive {
+                    prior = Some(self.selected.iter().copied().collect::<HashSet<_>>());
+                } else {
+                    self.selected.clear();
                 }
             }
+            if selectable && unit.side == SIDE_PLAYER
+                && !prior.as_ref().is_some_and(|s| s.contains(&unit.id)) {
+                self.selected.push(unit.id);
+            }
         }
-        true
+        caught
     }
 
     fn issue_command_at(
@@ -926,6 +867,10 @@ enum GroupOp {
     Append,
 }
 
+pub(crate) fn recalls_group(key: &str) -> bool {
+    control_group_slot(key).is_some_and(|slot| matches!(slot.op, GroupOp::Recall | GroupOp::Append))
+}
+
 fn control_group_slot(key: &str) -> Option<GroupSlot> {
     if let Some(rest) = key.strip_prefix("Ctrl+") {
         return digit_index(rest).map(|index| GroupSlot {
@@ -971,14 +916,6 @@ fn unit_is_controllable(units: &[UnitDto], cargo: Option<&[CargoDto]>, id: u32) 
     u.side == SIDE_PLAYER && u.hp > 0 && !u.sortie && !unit_is_passenger(cargo, id)
 }
 
-/// Controllable check on a shared unit row (box-select hot path).
-fn unit_dto_controllable(unit: &UnitDto, passengers: Option<&HashSet<u32>>) -> bool {
-    unit.side == SIDE_PLAYER
-        && unit.hp > 0
-        && !unit.sortie
-        && !passengers.is_some_and(|set| set.contains(&unit.id))
-}
-
 /// One-shot passenger id set when cargo is non-empty; `None` skips membership tests.
 fn passenger_id_set(cargo: Option<&[CargoDto]>) -> Option<HashSet<u32>> {
     let entries = cargo?;
@@ -1018,57 +955,10 @@ fn feet_playable(unit: &UnitDto, world: &WorldView<'_>) -> bool {
     }
 }
 
-#[derive(Clone, Copy)]
-struct Rect {
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-}
-
-fn rects_overlap(a: Rect, b: Rect) -> bool {
-    a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y
-}
-
 /// Lookup in id-ascending [`Motion::poses`] (dead ids omitted; sparse ok).
 fn pose_by_id(poses: &[Pose], id: u32) -> Option<&Pose> {
     let i = poses.binary_search_by_key(&id, |p| p.id).ok()?;
     Some(&poses[i])
-}
-
-/// Marquee AABB for one mobile: infantry uses visible body, vehicles stay foot-centred.
-fn mobile_box_bounds(pose: &Pose, kind: u8) -> Rect {
-    if kind == KIND_INFANTRY {
-        Rect {
-            x: pose.x - INF_BOX_HALF_W,
-            y: pose.y - INF_BOX_UP,
-            w: INF_BOX_HALF_W * 2,
-            h: INF_BOX_UP + INF_BOX_DOWN,
-        }
-    } else {
-        Rect {
-            x: pose.x - BOX_HALF_W,
-            y: pose.y - BOX_HALF_H,
-            w: BOX_HALF_W * 2,
-            h: BOX_HALF_H * 2,
-        }
-    }
-}
-
-/// Marquee AABB covering the isometric building hit volume (foundation + roof).
-fn building_box_bounds(pose: &Pose, fw: i32, fh: i32) -> Rect {
-    let fw = fw.max(1);
-    let fh = fh.max(1);
-    let (cx, cy) = building_art_center(pose, fw, fh);
-    let hw = (fw + fh) * HALF_W / 2;
-    let hh = (fw + fh) * HALF_H / 2;
-    let roof = HALF_H;
-    Rect {
-        x: cx - hw,
-        y: cy - hh - roof,
-        w: hw * 2,
-        h: hh * 2 + roof,
-    }
 }
 
 /// Setup row → raw owner side (0, 1, then 4..=9). Matches desktop seat contract.
@@ -1083,8 +973,7 @@ fn seat_side_for_row(row: usize) -> u8 {
 
 /// Pick a living unit under the cursor whose side passes `side_ok` (one scan).
 ///
-/// Mobile troops use a radius-[`UNIT_HIT`] circle. Buildings never use that
-/// circle: foundation prefers [`BattleSession::structure_size`], else catalog
+/// Mobile troops use a projected distance score. For buildings the foundation prefers [`BattleSession::structure_size`], else catalog
 /// [`Card::w`]/[`Card::h`] (else type table), then an isometric base diamond
 /// extruded upward covers roof + sides. Nearer hits win; any in-range mobile
 /// beats a background building. Targets whose map feet fail playable are skipped.
@@ -1104,7 +993,7 @@ fn hit_unit(
         Some(k) => k == KIND_BASE,
     };
 
-    let mut best_mobile: Option<(i32, usize)> = None;
+    let mut best_mobile: Option<(u32, usize)> = None;
     if allow_mobile {
         for (idx, unit) in world.units.iter().enumerate() {
             if !side_ok(unit.side) || unit.hp <= 0 || unit.sortie {
@@ -1124,14 +1013,13 @@ fn hit_unit(
             let Some(pose) = pose_by_id(world.poses, unit.id) else {
                 continue;
             };
-            let dx = pose.x - px;
-            let dy = pose.y - py;
-            // Reject outside the pick radius before squaring (avoids i32 overflow).
-            if dx.abs() > UNIT_HIT || dy.abs() > UNIT_HIT {
+            let dx = pose.x.abs_diff(px);
+            let dy = pose.y.abs_diff(py);
+            if dx > 14 || dy > 19 {
                 continue;
             }
-            let dist2 = dx * dx + dy * dy;
-            if dist2 > UNIT_HIT * UNIT_HIT {
+            let dist2 = dx * dx + dy * dy / 2;
+            if dist2 >= PICK_SCORE || unit_is_passenger(world.cargo, unit.id) {
                 continue;
             }
             if best_mobile.as_ref().is_none_or(|(d, _)| dist2 < *d) {
@@ -1162,7 +1050,7 @@ fn hit_unit(
             continue;
         };
         let (fw, fh) = foundation_size(unit, world.catalog, world.session);
-        if !building_hit(px, py, pose, fw, fh) {
+        if !building_hit(px, py, pose, fw, fh) || unit_is_passenger(world.cargo, unit.id) {
             continue;
         }
         let (cx, cy) = building_art_center(pose, fw, fh);
@@ -1431,7 +1319,7 @@ mod tests {
             unit(2, SIDE_PLAYER, KIND_VEHICLE, 1, 0),
         ]);
         let poses = [pose(1, 100, 100), pose(2, 200, 100)];
-        // Real empty marquees (past DRAG_PX) keep selection; no move / no clear.
+        // Releasing off the playable surface preserves the group without issuing a move.
         for end in [310, 450] {
             input.down(300, 280);
             input.motion(end, 290);
@@ -1445,62 +1333,55 @@ mod tests {
     }
 
     #[test]
-    fn rapid_empty_jitter_retargets_but_real_marquee_wins() {
-        let mut input = Input { selected: vec![1], ..Default::default() };
-        let st = state(vec![
-            unit(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
-            unit(2, SIDE_PLAYER, KIND_INFANTRY, 1, 0),
-        ]);
+    fn empty_bands_dispatch_at_release_even_after_long_flicks() {
+        let mut input = Input { selected: vec![1, 2], ..Default::default() };
+        let st = state(vec![unit(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+                            unit(2, SIDE_PLAYER, KIND_VEHICLE, 1, 0)]);
         let poses = [pose(1, 100, 100), pose(2, 200, 100)];
-        for (peak, end) in [(6, 6), (10, 10), (20, 0), (12, 4), (16, 16), (29, 29)] {
-            input.down(40, 40);
-            input.motion(40 + peak, 42);
-            input.motion(40 + end, 40);
-            assert_eq!(input.click_position(40 + end, 40), (40, 40));
-            let req = input.up(40 + end, 40, false, false, &st, &poses, Some((5, 6)));
-            assert!(matches!(req, Some(Request::Move { x: 5, y: 6, .. })));
-            assert_eq!(input.selected, [1]);
+        for (dx, dy) in [(-101,-4),(-57,8),(-133,4),(-120,-6),(0,16),(31,0),(25,10),(0,0)] {
+            input.down(800, 500);
+            input.motion(620, 500);
+            input.motion(800 + dx, 500 + dy);
+            assert!(input.drag.is_some());
+            let req = input.up(800 + dx, 500 + dy, false, false, &st, &poses, Some((5, 6)));
+            assert!(matches!(req, Some(Request::Move { ids, x: 5, y: 6 }) if ids == [1, 2]));
             assert!(input.drag.is_none());
         }
-        for (peak, end, slow) in [(10, 10, true), (80, 0, false), (80, 80, false)] {
-            input.down(40, 40);
-            if slow {
-                input.press.as_mut().unwrap().started -= QUICK_PRESS + Duration::from_millis(1);
-            }
-            input.motion(40 + peak, 42);
-            assert!(input.up(40 + end, 40, false, false, &st, &poses, Some((5, 6))).is_none());
-            assert_eq!(input.selected, [1]);
-        }
-        for (x, y) in [(40, 56), (71, 40), (65, 50)] {
-            input.down(40, 40);
-            input.motion(x, y);
-            assert!(input.up(x, y, false, false, &st, &poses, Some((5, 6))).is_none());
-            assert_eq!(input.selected, [1]);
-        }
-        input.down(194, 86);
-        input.motion(204, 90);
-        assert!(input.up(204, 90, false, false, &st, &poses, Some((5, 6))).is_none());
-        assert_eq!(input.selected, [2]);
+        input.down(800, 500);
+        assert!(input.up(640, 500, true, false, &st, &poses, Some((5, 6))).is_none());
+        assert_eq!(input.selected, [1, 2]);
     }
 
     #[test]
-    fn flick_over_own_moving_squad_does_not_reselect_one_member() {
+    fn band_latches_at_five_and_only_empty_bands_fall_through() {
         let mut input = Input { selected: vec![1, 2], ..Default::default() };
-        let st = state(vec![
-            unit(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
-            unit(2, SIDE_PLAYER, KIND_VEHICLE, 1, 0),
-        ]);
-        let poses = [pose(1, 100, 100), pose(2, 200, 100)];
-        input.down(96, 98);
-        input.motion(106, 100);
-        let req = input.up(106, 100, false, false, &st, &poses, Some((7, 5)));
-        assert!(matches!(req, Some(Request::Move { ids, x: 7, y: 5 }) if ids == [1, 2]));
-        assert_eq!(input.selected, [1, 2]);
-        input.down(96, 98);
-        input.motion(106, 100);
-        input.press.as_mut().unwrap().started -= Duration::from_secs(1);
-        assert!(input.up(106, 100, false, false, &st, &poses, Some((7, 5))).is_none());
+        let st = state(vec![unit(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+                            unit(2, SIDE_PLAYER, KIND_VEHICLE, 1, 0),
+                            unit(3, SIDE_ENEMY, KIND_VEHICLE, 2, 0)]);
+        let poses = [pose(1, 100, 100), pose(2, 200, 100), pose(3, 300, 100)];
+        input.down(96, 100);
+        input.motion(99, 104);
+        assert!(input.drag.is_some());
+        input.motion(100, 100);
+        assert!(input.drag.is_some());
+        assert!(input.up(100, 100, false, false, &st, &poses, Some((7, 5))).is_none());
         assert_eq!(input.selected, [1]);
+        input.down(320, 120);
+        assert!(input.up(300, 100, false, false, &st, &poses, Some((7, 5))).is_none());
+        assert!(input.selected.is_empty());
+    }
+
+    #[test]
+    fn click_score_and_special_action_are_decided_at_release() {
+        let st = state(vec![unit(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+                            unit(2, SIDE_ENEMY, KIND_VEHICLE, 1, 0)]);
+        let poses = [pose(1, 100, 100), pose(2, 200, 100)];
+        for (x, y, attack) in [(186,100,true),(185,100,false),(200,119,true),(200,120,false)] {
+            let mut input = Input { selected: vec![1], ..Default::default() };
+            input.down(if x < 200 { 371 - x } else { x }, y);
+            let req = input.up(x, y, false, false, &st, &poses, Some((5, 6)));
+            assert_eq!(matches!(req, Some(Request::Attack{target: 2, ..})), attack);
+        }
     }
 
     #[test]
@@ -1552,7 +1433,7 @@ mod tests {
             unit(2, SIDE_PLAYER, KIND_INFANTRY, 1, 0),
             unit(3, SIDE_PLAYER, KIND_INFANTRY, 2, 0),
         ]);
-        // Click inside UNIT_HIT of an already-selected foot → Move, keep multi-select.
+        // Click near an already-selected foot → Move, keep multi-select.
         let poses = [pose(1, 200, 200), pose(2, 400, 200), pose(3, 500, 200)];
         input.down(210, 205);
         let r = input.up(210, 205, false, false, &st, &poses, Some((7, 8)));
@@ -1686,8 +1567,8 @@ mod tests {
     }
 
     #[test]
-    fn box_select_sole_building_and_shift_union() {
-        // Sole building under marquee → allow select.
+    fn ordinary_building_consumes_band_without_joining_group() {
+        // Ordinary buildings use click selection.
         let sole_units = vec![with_type(unit(3, SIDE_PLAYER, KIND_BASE, 10, 10), "GACNST")];
         let sole_poses = vec![pose(3, 400, 400)];
         let sole_st = state(sole_units);
@@ -1696,7 +1577,7 @@ mod tests {
         input.motion(500, 500);
         let req = input.up(500, 500, false, false, &sole_st, &sole_poses, None);
         assert!(req.is_none());
-        assert_eq!(input.selected, vec![3], "sole building stays selectable");
+        assert!(input.selected.is_empty());
 
         // Building + mobile under one marquee → drop base building.
         let mixed = vec![
@@ -1717,12 +1598,12 @@ mod tests {
             "multi-hit must drop base building"
         );
 
-        // Shift union keeps prior selection while appending a sole building.
+        // Shift preserves prior selection over ordinary buildings.
         input.selected = vec![1];
         input.down(300, 300);
         input.motion(500, 500);
         let _ = input.up(500, 500, true, false, &sole_st, &sole_poses, None);
-        assert_eq!(input.selected, vec![1, 3], "shift union with sole building");
+        assert_eq!(input.selected, [1]);
     }
 
     #[test]
@@ -2271,45 +2152,19 @@ mod tests {
     }
 
     #[test]
-    fn tight_box_selects_infantry_body_above_foot() {
-        // Foot (390,345); body ~y318..345. Marquee (380,315)→(402,332) misses
-        // foot-centred ±12 (y333..) but must hit body AABB (foot−26 .. foot+2).
+    fn marquee_uses_inclusive_anchors_in_both_directions() {
         let mut input = Input::default();
-        let units = vec![
-            unit(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
-            unit(2, SIDE_PLAYER, KIND_VEHICLE, 1, 0),
-        ];
-        let poses = vec![pose(1, 390, 345), pose(2, 390, 345)];
-        let st = state(units);
-        input.down(380, 315);
-        input.motion(402, 332);
-        let _ = input.up(402, 332, false, false, &st, &poses, None);
-        assert_eq!(
-            input.selected,
-            vec![1],
-            "tight upper box hits infantry body"
-        );
-        assert!(
-            !input.selected.contains(&2),
-            "vehicle keeps foot-centred bounds and misses"
-        );
-
-        // Reverse drag and a tall vertical strip still select the GI.
-        input.selected.clear();
-        input.down(402, 332);
-        input.motion(380, 315);
-        let _ = input.up(380, 315, false, false, &st, &poses, None);
-        assert_eq!(input.selected, vec![1], "reverse marquee still hits body");
-
-        input.selected.clear();
-        input.down(388, 300);
-        input.motion(392, 350);
-        let _ = input.up(392, 350, false, false, &st, &poses, None);
-        assert!(input.selected.contains(&1), "vertical strip covers body");
-        assert!(
-            input.selected.contains(&2),
-            "vertical strip also covers vehicle"
-        );
+        let st = state(vec![unit(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+                            unit(2, SIDE_PLAYER, KIND_VEHICLE, 1, 0)]);
+        let poses = [pose(1, 390, 345), pose(2, 390, 355)];
+        for (a,b) in [(345,355), (355,345)] {
+            input.down(390, a);
+            input.up(390, b, false, false, &st, &poses, None);
+            assert_eq!(input.selected, [1,2]);
+        }
+        input.down(380, 320);
+        input.up(390, 345, false, false, &st, &poses, None);
+        assert_eq!(input.selected, [1]);
     }
 
     #[test]
@@ -2359,7 +2214,7 @@ mod tests {
         let _ = input.up(0, 0, false, false, &st, &poses, None);
         assert!(
             input.selected.is_empty(),
-            "60k-px feet stay outside UNIT_HIT without overflow"
+            "far feet cannot overflow the pick score"
         );
 
         // Box-select sparse far GI via body bounds.
@@ -2565,7 +2420,7 @@ mod tests {
             Some(&session),
             &|_, _| true,
         );
-        assert_eq!(input.selected, vec![1], "box uses structure_size bounds");
+        assert!(input.selected.is_empty(), "roof overlap alone is not a band hit");
     }
 
     #[test]

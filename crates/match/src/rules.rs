@@ -35,7 +35,7 @@ pub(crate) use weapons::{parse_ballistics, resolve_weapon};
 use std::collections::{BTreeMap, BTreeSet};
 
 use rera21_sim::battle::{
-    Ballistics, CrateRules, NavalProfile, Overload, PowerupKind, PowerupWeight, Quarters,
+    Ballistics, CrateRules, LocomotorKind, NavalProfile, Overload, PowerupKind, PowerupWeight, Quarters,
     RadiationRules, Special, WeaponSpec,
 };
 
@@ -725,6 +725,13 @@ pub struct Techno {
     pub wing: Option<WingRules>,
     /// Motion scale from Locomotor: Ship/Vehicle/Chrono=65, other known=100, missing/unknown=0.
     pub movement_scale: u8,
+    /// Handles sharing a scale still have different facing and terrain rules.
+    pub locomotor: Option<LocomotorKind>,
+    /// Per-tick acceleration in thousandths, absent for constant-speed vehicles.
+    pub drive_acceleration: Option<u16>,
+    /// Hidden objects do not consume a marquee. Some visible objects do,
+    /// even though they cannot join the selection.
+    pub marquee: Option<bool>,
     /// Skip for automatic acquisition (LegalTarget=no / Insignificant / low ThreatPosed).
     pub ignore_auto: bool,
     /// Player sell refused when true (Unsellable=yes).
@@ -973,7 +980,15 @@ fn parse_techno(lookup: &SectionIndex<'_>, id: String, kind: u8, from_aircraft: 
     let special = parse_special(lookup, section);
     let quarters = parse_quarters(lookup, section, kind, &burst_delays);
     let naval = parse_naval(lookup, section, &primary, &secondary);
-    let movement_scale = parse_movement_scale(lookup.value(section, "Locomotor").unwrap_or(""));
+    let (movement_scale, locomotor) = parse_locomotor(lookup.value(section, "Locomotor").unwrap_or(""));
+    let drive_acceleration = (locomotor == Some(LocomotorKind::Drive)
+        && parse_bool(lookup.value(section, "Accelerates").unwrap_or(""), false))
+        .then(|| {
+            let factor = lookup.value(section, "AccelerationFactor").and_then(parse_number).unwrap_or(0.03);
+            (factor * 1000.0).round().clamp(0.0, u16::MAX as f64) as u16
+        });
+    let marquee = (!is_explicit_yes(lookup.value(section, "InvisibleInGame")))
+        .then(|| parse_bool(lookup.value(section, "Selectable").unwrap_or(""), true));
     let ignore_auto = parse_ignore_auto(lookup, section, kind, from_aircraft, harvester);
     let unsellable = is_explicit_yes(lookup.value(section, "Unsellable"));
     let c4_delay = parse_c4_delay(lookup, section, kind);
@@ -1032,6 +1047,9 @@ fn parse_techno(lookup: &SectionIndex<'_>, id: String, kind: u8, from_aircraft: 
         naval,
         wing,
         movement_scale,
+        locomotor,
+        drive_acceleration,
+        marquee,
         ignore_auto,
         unsellable,
         c4_delay,
@@ -1909,26 +1927,10 @@ fn default_base_units() -> Vec<String> {
         .collect()
 }
 
-/// Locomotor name or full CLSID → movement scale. Missing / unknown → 0 (legacy).
-/// Ship / Vehicle / Chrono → 65; other known locomotor types → 100.
-fn parse_movement_scale(raw: &str) -> u8 {
+/// Resolve the movement class and its scale together at rules import.
+fn parse_locomotor(raw: &str) -> (u8, Option<LocomotorKind>) {
+    use LocomotorKind::*;
     let value = raw.trim();
-    if value.is_empty() {
-        return 0;
-    }
-    // Direct type names (case-insensitive).
-    if eq_key(value, "Ship") || eq_key(value, "Vehicle") || eq_key(value, "Chrono") {
-        return 65;
-    }
-    if eq_key(value, "Aircraft")
-        || eq_key(value, "Hover")
-        || eq_key(value, "Infantry")
-        || eq_key(value, "Jumpjet")
-        || eq_key(value, "Missile")
-        || eq_key(value, "Statue")
-    {
-        return 100;
-    }
     // Full CLSID strings from standard locomotor assets (match rules layer only).
     const SHIP: &str = "{2BEA74E1-7CCA-11d3-BE14-00104B62A16C}";
     const VEHICLE: &str = "{4A582741-9839-11d1-B709-00A024DDAFD1}";
@@ -1938,18 +1940,24 @@ fn parse_movement_scale(raw: &str) -> u8 {
     const INFANTRY: &str = "{4A582744-9839-11d1-B709-00A024DDAFD1}";
     const JUMPJET: &str = "{92612C46-F71F-11d1-AC9F-006008055BB5}";
     const MISSILE: &str = "{B7B49766-E576-11d3-9BD9-00104B972FE8}";
-    if eq_key(value, SHIP) || eq_key(value, VEHICLE) || eq_key(value, CHRONO) {
-        return 65;
+    for (name, clsid, scale, kind) in [
+        ("Vehicle", VEHICLE, 65, Drive),
+        ("Ship", SHIP, 65, Drive),
+        ("Chrono", CHRONO, 65, Chrono),
+        ("Infantry", INFANTRY, 100, Foot),
+        ("Hover", HOVER, 100, Hover),
+        ("Jumpjet", JUMPJET, 100, Jumpjet),
+        ("Aircraft", AIRCRAFT, 100, Winged),
+        ("Missile", MISSILE, 100, Missile),
+    ] {
+        if eq_key(value, name) || eq_key(value, clsid) {
+            return (scale, Some(kind));
+        }
     }
-    if eq_key(value, AIRCRAFT)
-        || eq_key(value, HOVER)
-        || eq_key(value, INFANTRY)
-        || eq_key(value, JUMPJET)
-        || eq_key(value, MISSILE)
-    {
-        return 100;
+    if eq_key(value, "Statue") {
+        return (100, None);
     }
-    0
+    (0, None)
 }
 
 /// Mobility: 0 land, 1 water, 2 fly, 3 amphibious.
@@ -2822,7 +2830,7 @@ mod tests {
             ),
             ("InfantryTypes", &[("0", "FOOTU")]),
             ("SHIPU", &[("Locomotor", "Ship"), ("Speed", "6")]),
-            ("TANKU", &[("Locomotor", "vehicle"), ("Speed", "6")]),
+            ("TANKU", &[("Locomotor", "vehicle"), ("Speed", "6"), ("Accelerates", "yes"), ("AccelerationFactor", "0.01")]),
             ("CHRONOU", &[("Locomotor", "Chrono"), ("Speed", "10")]),
             ("HOVERU", &[("Locomotor", "Hover"), ("Speed", "8")]),
             ("FOOTU", &[("Locomotor", "Infantry"), ("Speed", "4")]),
@@ -2841,6 +2849,11 @@ mod tests {
         assert_eq!(rules.get("SHIPU").unwrap().movement_scale, 65);
         assert_eq!(rules.get("SHIPU").unwrap().speed, 6);
         assert_eq!(rules.get("TANKU").unwrap().movement_scale, 65);
+        assert_eq!(rules.get("TANKU").unwrap().locomotor, Some(LocomotorKind::Drive));
+        assert_eq!(rules.get("TANKU").unwrap().drive_acceleration, Some(10));
+        assert_eq!(rules.get("CLSIDSHIP").unwrap().drive_acceleration, None);
+        assert_eq!(rules.get("CHRONOU").unwrap().locomotor, Some(LocomotorKind::Chrono));
+        assert_eq!(rules.get("CLSIDINF").unwrap().locomotor, Some(LocomotorKind::Foot));
         assert_eq!(rules.get("CHRONOU").unwrap().movement_scale, 65);
         assert_eq!(rules.get("HOVERU").unwrap().movement_scale, 100);
         assert_eq!(rules.get("FOOTU").unwrap().movement_scale, 100);
