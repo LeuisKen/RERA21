@@ -57,6 +57,8 @@ pub struct Card {
     pub ticks: u32,
     pub w: i32,
     pub h: i32,
+    /// Prerequisites and production facilities are available, even while busy.
+    pub unlocked: bool,
     pub enabled: bool,
     /// Water-bound buildings expose placement adjacency for the UI.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -733,6 +735,7 @@ impl Factory {
                 ticks,
                 w,
                 h,
+                unlocked: false,
                 enabled: false,
                 water_bound: techno.water_bound,
                 adjacent: techno.adjacent,
@@ -789,6 +792,7 @@ impl Factory {
             let queue_full = full.get(qi).copied().unwrap_or(true);
             // Progressive path: enqueue without full-balance gate; charge happens per tick.
             let funded = self.progressive || credits >= card.cost;
+            card.unlocked = gated;
             card.enabled = gated && !queue_full && funded;
         }
     }
@@ -1062,7 +1066,7 @@ pub(super) fn foundation_of(type_id: &str, kind: u8) -> (i32, i32) {
         "YAREFN" => (2, 2),
         "GAWEAP" | "NAWEAP" | "YAWEAP" => (5, 3),
         "GAYARD" | "NAYARD" | "YAYARD" => (4, 4),
-        "GAAIRC" => (3, 2),
+        "GAAIRC" | "AMRADR" => (3, 2),
         "NARADR" => (2, 2),
         "GATECH" | "YATECH" => (3, 2),
         "NATECH" => (3, 3),
@@ -2018,6 +2022,7 @@ mod tests {
             ticks: 15,
             w: 2,
             h: 2,
+            unlocked: true,
             enabled: true,
             water_bound: false,
             adjacent: 1,
@@ -2035,6 +2040,7 @@ mod tests {
             ticks: 15,
             w: 4,
             h: 4,
+            unlocked: true,
             enabled: true,
             water_bound: true,
             adjacent: 12,
@@ -2084,6 +2090,7 @@ mod tests {
         assert_eq!(foundation_of("GAREFN", 2), (4, 3));
         assert_eq!(foundation_of("YAREFN", 2), (2, 2));
         assert_eq!(foundation_of("GAAIRC", 2), (3, 2));
+        assert_eq!(foundation_of("AMRADR", 2), (3, 2));
         assert_eq!(foundation_of("NARADR", 2), (2, 2));
         assert_eq!(foundation_of("GATECH", 2), (3, 2));
         assert_eq!(foundation_of("NATECH", 2), (3, 3));

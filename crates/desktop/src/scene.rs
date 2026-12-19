@@ -1245,6 +1245,7 @@ mod tests {
             ticks: 1,
             w,
             h,
+            unlocked: true,
             enabled: true,
             water_bound,
             adjacent,

@@ -31,6 +31,10 @@ pub struct Tile {
     pub height: u8,
     pub terrain: u8,
     pub ramp: u8,
+    /// Minimap left-face RGB (header bytes after ramp; raw file octets).
+    pub radar_left: [u8; 3],
+    /// Minimap right-face RGB (immediately after [`Self::radar_left`]).
+    pub radar_right: [u8; 3],
     pub pixels: Vec<u8>,
     pub extra: Vec<u8>,
     pub z: Vec<u8>,
@@ -156,7 +160,18 @@ fn parse_tile(
     let height = data[offset + 40];
     let terrain = data[offset + 41];
     let ramp = data[offset + 42];
-    // Radar colours (6) + padding (3) are consumed for alignment only.
+    // Radar left/right RGB are stored as three octets each (signed on disk;
+    // read as raw bytes so −1 → 255). Three pad bytes follow for alignment.
+    let radar_left = [
+        data[offset + 43],
+        data[offset + 44],
+        data[offset + 45],
+    ];
+    let radar_right = [
+        data[offset + 46],
+        data[offset + 47],
+        data[offset + 48],
+    ];
     let mut cursor = offset
         .checked_add(TILE_HEADER)
         .ok_or_else(|| "tmp tile header overflow".to_string())?;
@@ -228,6 +243,8 @@ fn parse_tile(
         height,
         terrain,
         ramp,
+        radar_left,
+        radar_right,
         pixels,
         extra,
         z,
@@ -378,6 +395,8 @@ mod tests {
         height: u8,
         terrain: u8,
         ramp: u8,
+        radar_left: [u8; 3],
+        radar_right: [u8; 3],
     }
 
     fn tile_header(spec: TileHeaderSpec) -> Vec<u8> {
@@ -395,7 +414,9 @@ mod tests {
         h.push(spec.height);
         h.push(spec.terrain);
         h.push(spec.ramp);
-        h.extend_from_slice(&[0; 9]);
+        h.extend_from_slice(&spec.radar_left);
+        h.extend_from_slice(&spec.radar_right);
+        h.extend_from_slice(&[0; 3]);
         assert_eq!(h.len(), TILE_HEADER);
         h
     }
@@ -428,6 +449,8 @@ mod tests {
             height: 7,
             terrain: 9,
             ramp: 2,
+            radar_left: [10, 20, 30],
+            radar_right: [40, 50, 60],
         }));
         file.extend_from_slice(&packed);
 
@@ -445,6 +468,8 @@ mod tests {
         assert_eq!(tile.height, 7);
         assert_eq!(tile.terrain, 9);
         assert_eq!(tile.ramp, 2);
+        assert_eq!(tile.radar_left, [10, 20, 30]);
+        assert_eq!(tile.radar_right, [40, 50, 60]);
         assert_eq!(tile.extra_x, 0);
         assert_eq!(tile.extra_y, 0);
         assert_eq!(tile.pixels.len(), bw * bh);
@@ -488,6 +513,8 @@ mod tests {
             height: 0,
             terrain: 0,
             ramp: 0,
+            radar_left: [0, 0, 0],
+            radar_right: [0, 0, 0],
         }));
         file.extend_from_slice(&packed);
 
@@ -528,6 +555,8 @@ mod tests {
             height: 1,
             terrain: 2,
             ramp: 3,
+            radar_left: [1, 2, 3],
+            radar_right: [4, 5, 6],
         }));
         file.extend_from_slice(&packed);
         file.extend_from_slice(&packed_z);
@@ -535,6 +564,8 @@ mod tests {
         file.extend_from_slice(&extra_z);
 
         let tile = Tmp::parse(&file).unwrap().tiles[0].clone().unwrap();
+        assert_eq!(tile.radar_left, [1, 2, 3]);
+        assert_eq!(tile.radar_right, [4, 5, 6]);
         assert_eq!(tile.extra_x, -1);
         assert_eq!(tile.extra_y, -2);
         assert_eq!(tile.extra_width, 2);
@@ -576,6 +607,8 @@ mod tests {
             height: 0,
             terrain: 0,
             ramp: 0,
+            radar_left: [0, 0, 0],
+            radar_right: [0, 0, 0],
         }));
         file.extend_from_slice(&packed);
         file.extend_from_slice(&packed_z);
@@ -618,6 +651,8 @@ mod tests {
             height: 0,
             terrain: 0,
             ramp: 0,
+            radar_left: [0, 0, 0],
+            radar_right: [0, 0, 0],
         }));
         file.extend_from_slice(&packed);
 
@@ -654,6 +689,8 @@ mod tests {
             height: 1,
             terrain: 2,
             ramp: 3,
+            radar_left: [7, 8, 9],
+            radar_right: [10, 11, 12],
         }));
         file.extend_from_slice(&packed);
 
@@ -697,10 +734,45 @@ mod tests {
             height: 0,
             terrain: 0,
             ramp: 0,
+            radar_left: [0, 0, 0],
+            radar_right: [0, 0, 0],
         }));
         file.extend_from_slice(&[1, 2, 3]);
         let err = Tmp::parse(&file).unwrap_err();
         assert!(err.contains("truncated") || err.contains("pixels"), "{err}");
+    }
+
+    #[test]
+    fn parse_keeps_signed_radar_octets_as_rgb_bytes() {
+        // Disk Int8 −1 / −128 round-trip as unsigned 255 / 128.
+        let bw = 8usize;
+        let bh = 4usize;
+        let packed = pack_pattern(bw, bh, |_| 1);
+        let mut file = Vec::new();
+        push_i32(&mut file, 1);
+        push_i32(&mut file, 1);
+        push_i32(&mut file, bw as i32);
+        push_i32(&mut file, bh as i32);
+        push_u32(&mut file, 20);
+        file.extend(tile_header(TileHeaderSpec {
+            x: 0,
+            y: 0,
+            damaged: 0,
+            extra_x: 0,
+            extra_y: 0,
+            extra_w: 0,
+            extra_h: 0,
+            flags: 0,
+            height: 0,
+            terrain: 0,
+            ramp: 0,
+            radar_left: [255, 128, 0],
+            radar_right: [1, 2, 254],
+        }));
+        file.extend_from_slice(&packed);
+        let tile = Tmp::parse(&file).unwrap().tiles[0].clone().unwrap();
+        assert_eq!(tile.radar_left, [255, 128, 0]);
+        assert_eq!(tile.radar_right, [1, 2, 254]);
     }
 
     #[test]

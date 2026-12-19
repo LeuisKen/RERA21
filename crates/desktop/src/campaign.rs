@@ -808,7 +808,7 @@ fn known_foundation(type_id: &str) -> (i32, i32) {
         "YAREFN" => (2, 2),
         "GAWEAP" | "NAWEAP" | "YAWEAP" => (5, 3),
         "GAYARD" | "NAYARD" | "YAYARD" => (4, 4),
-        "GAAIRC" => (3, 2),
+        "GAAIRC" | "AMRADR" => (3, 2),
         "NARADR" => (2, 2),
         "GATECH" | "YATECH" => (3, 2),
         "NATECH" => (3, 3),

@@ -24,6 +24,8 @@ const ORIGIN_Y: i32 = 480;
 const VIEW_PAD: i32 = 160;
 const CELL_BUCKET: i32 = 16;
 const PICK_RADIUS: i32 = 3;
+/// Cap for the isometric dx/dy radar raster (matches sidebar plate sizing).
+const RADAR_CAP: i32 = 256;
 
 const TERRAIN_TUNNEL: u8 = 5;
 const TERRAIN_ROCK1: u8 = 7;
@@ -54,6 +56,10 @@ struct Art {
     bh: i32,
     terrain: u8,
     ramp: u8,
+    /// Minimap left-face RGB (halved TMP header, or palette fallback).
+    color_left: [u8; 3],
+    /// Minimap right-face RGB (halved TMP header, or palette fallback).
+    color_right: [u8; 3],
 }
 
 struct Cell {
@@ -84,6 +90,14 @@ pub struct Terrain {
     play_b: PlayRect,
     /// Initial neutral building footprints by anchor cell (not path blockers).
     sites: HashMap<(i32, i32), (i32, i32)>,
+    /// Cached dx/dy radar raster (terrain colours only; shroud applied by HUD).
+    radar: Image,
+    /// Floor scale used when painting / picking the radar plate.
+    radar_scale: f64,
+    radar_max_dx: i32,
+    radar_max_dy: i32,
+    /// `(dx, dy) → (rx, ry)` for click reverse without a full-map walk.
+    by_dxdy: HashMap<(i32, i32), (i32, i32)>,
 }
 
 impl Terrain {
@@ -223,6 +237,13 @@ impl Terrain {
         let cam_l = bounds::cam_rect(raw, map_h, cut);
         let play_b = bounds::play_rect(cam_l);
 
+        let mut by_dxdy: HashMap<(i32, i32), (i32, i32)> = HashMap::with_capacity(cells.len());
+        for cell in &cells {
+            by_dxdy.insert((cell.dx, cell.dy), (cell.rx, cell.ry));
+        }
+        let (radar, radar_scale, radar_max_dx, radar_max_dy) =
+            build_radar_image(&cells, &arts, map.width, map.height);
+
         let out = Self {
             map,
             missing,
@@ -234,6 +255,11 @@ impl Terrain {
             cam_l,
             play_b,
             sites: HashMap::new(),
+            radar,
+            radar_scale,
+            radar_max_dx,
+            radar_max_dy,
+            by_dxdy,
         };
         // Soft miss count is for load reporting only — never invent tiles.
         if out.missing > 0 {
@@ -338,6 +364,106 @@ impl Terrain {
     /// Match-local height cap from load (`tiles` max `z`; 0 when empty).
     pub fn max_z(&self) -> u8 {
         self.max_z
+    }
+
+    /// Cached radar terrain plate (black where unexplored / empty). Built once at load.
+    pub fn radar_image(&self) -> &Image {
+        &self.radar
+    }
+
+    /// Floor scale used by [`Self::radar_image`] and click reverse.
+    pub fn radar_scale(&self) -> f64 {
+        self.radar_scale
+    }
+
+    /// Radar raster size `(width, height)` in plate pixels.
+    pub fn radar_size(&self) -> (i32, i32) {
+        (self.radar.w as i32, self.radar.h as i32)
+    }
+
+    /// Packed isometric extent `(max_dx, max_dy)` for the radar plate.
+    pub fn radar_extent(&self) -> (i32, i32) {
+        (self.radar_max_dx, self.radar_max_dy)
+    }
+
+    /// Aspect-fit the plate into a minimap inset: `(ox, oy, dw, dh)` in inset space.
+    ///
+    /// Preserves plate proportions (letterbox) so click / unit / camera stay aligned.
+    pub fn radar_fit_rect(&self, mini_w: i32, mini_h: i32) -> (i32, i32, i32, i32) {
+        let (rw, rh) = self.radar_size();
+        aspect_fit_rect(rw, rh, mini_w, mini_h)
+    }
+
+    /// `(dx, dy)` for map cell `(rx, ry)`, if the cell was loaded.
+    pub fn cell_dx_dy(&self, rx: i32, ry: i32) -> Option<(i32, i32)> {
+        self.by_cell
+            .get(&(rx, ry))
+            .map(|&i| (self.cells[i].dx, self.cells[i].dy))
+    }
+
+    /// Reverse a radar-local pixel to a legal `(rx, ry)` without scanning the map.
+    pub fn pick_radar_cell(
+        &self,
+        local_x: i32,
+        local_y: i32,
+        mini_w: i32,
+        mini_h: i32,
+    ) -> Option<(i32, i32)> {
+        let (rw, rh) = self.radar_size();
+        if mini_w <= 0 || mini_h <= 0 || rw <= 0 || rh <= 0 {
+            return None;
+        }
+        let (ox, oy, dw, dh) = aspect_fit_rect(rw, rh, mini_w, mini_h);
+        if dw <= 0 || dh <= 0 {
+            return None;
+        }
+        let fx = local_x - ox;
+        let fy = local_y - oy;
+        if fx < 0 || fy < 0 || fx >= dw || fy >= dh {
+            return None;
+        }
+        let mut rx_pix = ((fx as f64 / dw as f64) * rw as f64) as i32;
+        let mut ry_pix = ((fy as f64 / dh as f64) * rh as f64) as i32;
+        rx_pix = rx_pix.clamp(0, rw - 1);
+        ry_pix = ry_pix.clamp(0, rh - 1);
+        let scale = self.radar_scale;
+        if !(scale > 0.0) {
+            return self.by_dxdy.get(&(rx_pix, ry_pix)).copied();
+        }
+        if (scale - 1.0).abs() < f64::EPSILON {
+            if let Some(cell) = self.by_dxdy.get(&(rx_pix, ry_pix)) {
+                return Some(*cell);
+            }
+            return self.by_dxdy.get(&(rx_pix - 1, ry_pix)).copied();
+        }
+        let approx_dx = ((rx_pix as f64) / scale).round() as i32;
+        let approx_dy = ((ry_pix as f64) / scale).round() as i32;
+        let radius = ((1.0 / scale).ceil() as i32 + 1).max(1);
+        let max_dx = self.radar_max_dx;
+        let max_dy = self.radar_max_dy;
+        let mut best = None;
+        let mut best_dist = f64::INFINITY;
+        for dy in (approx_dy - radius).max(0)..=(approx_dy + radius).min(max_dy) {
+            if ((dy as f64) * scale) as i32 != ry_pix {
+                continue;
+            }
+            for dx in (approx_dx - radius).max(0)..=(approx_dx + radius).min(max_dx) {
+                if ((dx as f64) * scale) as i32 != rx_pix {
+                    continue;
+                }
+                let Some(&(rx, ry)) = self.by_dxdy.get(&(dx, dy)) else {
+                    continue;
+                };
+                let ddx = dx as f64 - rx_pix as f64 / scale;
+                let ddy = dy as f64 - ry_pix as f64 / scale;
+                let dist = ddx * ddx + ddy * ddy;
+                if dist < best_dist {
+                    best_dist = dist;
+                    best = Some((rx, ry));
+                }
+            }
+        }
+        best
     }
 
     /// Draw visible tiles onto `c`. `cam` is battlefield-center world pixels;
@@ -600,6 +726,7 @@ fn compose_art(bw: usize, bh: usize, tile: &TmpTile, palette: &Palette) -> Resul
             palette,
         );
     }
+    let (color_left, color_right) = resolve_radar_colors(tile, &tile.pixels[..main_len], palette);
     Ok(Art {
         image: Image::new(cw, ch, pixels),
         ox,
@@ -608,7 +735,157 @@ fn compose_art(bw: usize, bh: usize, tile: &TmpTile, palette: &Palette) -> Resul
         bh: bh as i32,
         terrain: tile.terrain,
         ramp: tile.ramp,
+        color_left,
+        color_right,
     })
+}
+
+/// Prefer halved TMP header colours; fall back to palette average when both faces are empty.
+fn resolve_radar_colors(tile: &TmpTile, indices: &[u8], palette: &Palette) -> ([u8; 3], [u8; 3]) {
+    let left_raw = tile.radar_left;
+    let right_raw = tile.radar_right;
+    if radar_rgb_invalid(left_raw) && radar_rgb_invalid(right_raw) {
+        let sample = sample_radar_color(indices, palette);
+        return (sample, sample);
+    }
+    let left = if radar_rgb_invalid(left_raw) {
+        half_rgb(right_raw)
+    } else {
+        half_rgb(left_raw)
+    };
+    let right = if radar_rgb_invalid(right_raw) {
+        left
+    } else {
+        half_rgb(right_raw)
+    };
+    (left, right)
+}
+
+#[inline]
+fn radar_rgb_invalid(rgb: [u8; 3]) -> bool {
+    rgb == [0, 0, 0]
+}
+
+#[inline]
+fn half_rgb(rgb: [u8; 3]) -> [u8; 3] {
+    [rgb[0] >> 1, rgb[1] >> 1, rgb[2] >> 1]
+}
+
+/// Average opaque palette samples from indexed TMP main data (radar plate colour).
+fn sample_radar_color(indices: &[u8], palette: &Palette) -> [u8; 3] {
+    let n = indices.len();
+    if n == 0 {
+        return [0, 0, 0];
+    }
+    let step = (n / 64).max(1);
+    let mut r = 0u32;
+    let mut g = 0u32;
+    let mut b = 0u32;
+    let mut c = 0u32;
+    let mut i = 0usize;
+    while i < n {
+        let idx = indices[i];
+        if idx != 0 {
+            let rgba = palette.rgba(idx, None);
+            if rgba[3] != 0 {
+                r = r.saturating_add(u32::from(rgba[0]));
+                g = g.saturating_add(u32::from(rgba[1]));
+                b = b.saturating_add(u32::from(rgba[2]));
+                c = c.saturating_add(1);
+            }
+        }
+        i = i.saturating_add(step);
+    }
+    if c == 0 {
+        [0, 0, 0]
+    } else {
+        [(r / c) as u8, (g / c) as u8, (b / c) as u8]
+    }
+}
+
+/// Letterbox `src` into `dst` while preserving aspect. Returns `(ox, oy, dw, dh)`.
+fn aspect_fit_rect(sw: i32, sh: i32, dw: i32, dh: i32) -> (i32, i32, i32, i32) {
+    if sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0 {
+        return (0, 0, dw.max(0), dh.max(0));
+    }
+    let aspect = sh as f64 / sw as f64;
+    if (dh as f64) / (dw as f64) <= aspect {
+        let fit_w = ((dh as f64) / aspect).floor() as i32;
+        let fit_w = fit_w.clamp(1, dw);
+        ((dw - fit_w) / 2, 0, fit_w, dh)
+    } else {
+        let fit_h = ((dw as f64) * aspect).floor() as i32;
+        let fit_h = fit_h.clamp(1, dh);
+        (0, (dh - fit_h) / 2, dw, fit_h)
+    }
+}
+
+/// Build the dx/dy radar raster once.
+///
+/// Each cell paints left at `floor(dx*scale)` and right through `floor((dx+1)*scale)`
+/// so a scale below 1 still covers the strip between neighbouring cells.
+fn build_radar_image(
+    cells: &[Cell],
+    arts: &[Art],
+    map_width: usize,
+    map_height: usize,
+) -> (Image, f64, i32, i32) {
+    let mut max_dx = 0i32;
+    let mut max_dy = 0i32;
+    for cell in cells {
+        max_dx = max_dx.max(cell.dx);
+        max_dy = max_dy.max(cell.dy);
+    }
+    let grid_w = (max_dx + 1)
+        .max((map_width as i32).saturating_mul(2))
+        .max(1);
+    let grid_h = (max_dy + 1)
+        .max((map_height as i32).saturating_mul(2))
+        .max(1);
+    let scale = (RADAR_CAP as f64 / grid_w.max(grid_h) as f64).min(1.0);
+    let rw = ((grid_w as f64) * scale).ceil().max(1.0) as i32;
+    let rh = ((grid_h as f64) * scale).ceil().max(1.0) as i32;
+    let mut pixels = vec![0u8; (rw as usize).saturating_mul(rh as usize).saturating_mul(4)];
+    for cell in cells {
+        let (left, right) = arts
+            .get(cell.art)
+            .map(|a| (a.color_left, a.color_right))
+            .unwrap_or(([0, 0, 0], [0, 0, 0]));
+        let y = ((cell.dy as f64 * scale) as i32).clamp(0, rh - 1);
+        let x0 = ((cell.dx as f64 * scale) as i32).clamp(0, rw - 1);
+        let x1 = (((cell.dx as f64 + 1.0) * scale) as i32).clamp(0, rw - 1);
+        if x1 <= x0 {
+            put_radar_pixel(&mut pixels, rw, x0, y, left);
+        } else {
+            let mid = x0 + (x1 - x0 + 1) / 2;
+            for x in x0..mid {
+                put_radar_pixel(&mut pixels, rw, x, y, left);
+            }
+            for x in mid..=x1.min(rw - 1) {
+                put_radar_pixel(&mut pixels, rw, x, y, right);
+            }
+        }
+    }
+    (
+        Image::new(rw as usize, rh as usize, pixels),
+        scale,
+        max_dx,
+        max_dy,
+    )
+}
+
+fn put_radar_pixel(pixels: &mut [u8], rw: i32, x: i32, y: i32, rgb: [u8; 3]) {
+    if x < 0 || y < 0 || rw <= 0 {
+        return;
+    }
+    let i = ((y as usize).saturating_mul(rw as usize).saturating_add(x as usize)).saturating_mul(4);
+    if i + 3 >= pixels.len() {
+        return;
+    }
+    pixels[i] = rgb[0];
+    pixels[i + 1] = rgb[1];
+    pixels[i + 2] = rgb[2];
+    pixels[i + 3] = 255;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -729,16 +1006,11 @@ pub(crate) fn test_terrain_with_map(
     let mut out_cells = Vec::new();
     let mut by_cell: HashMap<(i32, i32), usize> = HashMap::new();
     let mut buckets: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
+    let mut by_dxdy: HashMap<(i32, i32), (i32, i32)> = HashMap::new();
     let mut max_z = 0u8;
-    let arts = vec![Art {
-        image: Image::new(1, 1, vec![0, 0, 0, 0]),
-        ox: 0,
-        oy: 0,
-        bw: 1,
-        bh: 1,
-        terrain: 0,
-        ramp: 0,
-    }];
+    // One art slot per distinct terrain class so radar colours stay distinguishable.
+    let mut art_for_terrain: HashMap<u8, usize> = HashMap::new();
+    let mut arts: Vec<Art> = Vec::new();
     for (rx, ry, z, terrain) in cells {
         let dx = rx - ry + width - 1;
         let dy = rx + ry - width - 1;
@@ -751,6 +1023,22 @@ pub(crate) fn test_terrain_with_map(
             sub: 0,
             z,
         });
+        let art = *art_for_terrain.entry(terrain).or_insert_with(|| {
+            let id = arts.len();
+            let color = synthetic_radar_color(terrain);
+            arts.push(Art {
+                image: Image::new(1, 1, vec![color[0], color[1], color[2], 255]),
+                ox: 0,
+                oy: 0,
+                bw: 1,
+                bh: 1,
+                terrain,
+                ramp: 0,
+                color_left: color,
+                color_right: color,
+            });
+            id
+        });
         let order = (rx + ry) * 1024 + i32::from(z);
         let idx = out_cells.len();
         out_cells.push(Cell {
@@ -761,17 +1049,33 @@ pub(crate) fn test_terrain_with_map(
             z,
             terrain,
             ramp: 0,
-            art: 0,
+            art,
             order,
         });
         by_cell.insert((rx, ry), idx);
+        by_dxdy.insert((dx, dy), (rx, ry));
         buckets.entry(bucket_key(rx, ry)).or_default().push(idx);
         max_z = max_z.max(z);
+    }
+    if arts.is_empty() {
+        arts.push(Art {
+            image: Image::new(1, 1, vec![0, 0, 0, 0]),
+            ox: 0,
+            oy: 0,
+            bw: 1,
+            bh: 1,
+            terrain: 0,
+            ramp: 0,
+            color_left: [0, 0, 0],
+            color_right: [0, 0, 0],
+        });
     }
     let cut = bounds::cutoff_from_tiles(width, map.tiles.iter().map(|t| (t.dx, t.dy, t.z)));
     let raw = bounds::clamp_raw_local(width, local);
     let cam_l = bounds::cam_rect(raw, height, cut);
     let play_b = bounds::play_rect(cam_l);
+    let (radar, radar_scale, radar_max_dx, radar_max_dy) =
+        build_radar_image(&out_cells, &arts, map.width, map.height);
     Terrain {
         map,
         missing: 0,
@@ -783,6 +1087,25 @@ pub(crate) fn test_terrain_with_map(
         cam_l,
         play_b,
         sites: HashMap::new(),
+        radar,
+        radar_scale,
+        radar_max_dx,
+        radar_max_dy,
+        by_dxdy,
+    }
+}
+
+#[cfg(test)]
+fn synthetic_radar_color(terrain: u8) -> [u8; 3] {
+    match terrain {
+        TERRAIN_WATER => [40, 90, 200],
+        TERRAIN_ROCK1 | TERRAIN_ROCK2 | TERRAIN_CLIFF | TERRAIN_TUNNEL => [90, 80, 70],
+        0 => [48, 140, 48],
+        t => [
+            t.wrapping_mul(37).saturating_add(40),
+            t.wrapping_mul(17).saturating_add(60),
+            t.wrapping_mul(11).saturating_add(50),
+        ],
     }
 }
 
@@ -904,6 +1227,8 @@ mod tests {
             height: 0,
             terrain: 13,
             ramp: 0,
+            radar_left: [100, 120, 80],
+            radar_right: [90, 110, 70],
             pixels: vec![1, 0, 0, 1],
             extra: vec![2, 2],
             z: Vec::new(),
@@ -918,6 +1243,78 @@ mod tests {
         // Main pixel (0,0) lands at (ox,oy) with palette index 1.
         let o = ((art.oy as usize) * art.image.w + art.ox as usize) * 4;
         assert_eq!(&art.image.pixels[o..o + 4], &[10, 20, 30, 255]);
+        // Header RGB is halved for the radar plate.
+        assert_eq!(art.color_left, [50, 60, 40]);
+        assert_eq!(art.color_right, [45, 55, 35]);
+    }
+
+    #[test]
+    fn resolve_radar_colors_falls_back_when_header_is_black() {
+        let mut colors = [[0u8; 3]; 256];
+        colors[1] = [80, 100, 120];
+        let pal = Palette { colors };
+        let tile = TmpTile {
+            x: 0,
+            y: 0,
+            extra_x: 0,
+            extra_y: 0,
+            extra_width: 0,
+            extra_height: 0,
+            height: 0,
+            terrain: 0,
+            ramp: 0,
+            radar_left: [0, 0, 0],
+            radar_right: [0, 0, 0],
+            pixels: vec![1, 1, 1, 1],
+            extra: Vec::new(),
+            z: Vec::new(),
+            extra_z: Vec::new(),
+        };
+        let (left, right) = resolve_radar_colors(&tile, &tile.pixels, &pal);
+        assert_eq!(left, [80, 100, 120]);
+        assert_eq!(right, left);
+    }
+
+    #[test]
+    fn radar_dual_face_paints_left_then_right_at_scale_one() {
+        let arts = vec![Art {
+            image: Image::new(1, 1, vec![0, 0, 0, 0]),
+            ox: 0,
+            oy: 0,
+            bw: 1,
+            bh: 1,
+            terrain: 0,
+            ramp: 0,
+            color_left: [10, 20, 30],
+            color_right: [40, 50, 60],
+        }];
+        let cells = vec![Cell {
+            rx: 6,
+            ry: 6,
+            dx: 7,
+            dy: 3,
+            z: 0,
+            terrain: 0,
+            ramp: 0,
+            art: 0,
+            order: 0,
+        }];
+        let (img, scale, _, _) = build_radar_image(&cells, &arts, 8, 8);
+        assert!((scale - 1.0).abs() < f64::EPSILON);
+        let x = 7;
+        let y = 3;
+        let i = ((y as usize) * img.w + x) * 4;
+        assert_eq!(&img.pixels[i..i + 3], &[10, 20, 30]);
+        let i2 = ((y as usize) * img.w + x + 1) * 4;
+        assert_eq!(&img.pixels[i2..i2 + 3], &[40, 50, 60]);
+    }
+
+    #[test]
+    fn aspect_fit_letterboxes_wide_inset() {
+        let (ox, oy, dw, dh) = aspect_fit_rect(100, 50, 200, 50);
+        assert_eq!((ox, oy, dw, dh), (50, 0, 100, 50));
+        let (ox2, oy2, dw2, dh2) = aspect_fit_rect(50, 100, 50, 200);
+        assert_eq!((ox2, oy2, dw2, dh2), (0, 50, 50, 100));
     }
 
     #[test]
@@ -1022,6 +1419,35 @@ mod tests {
         assert_eq!(lim0.0, lim0.1);
         let lim_huge = land.camera_limits(i32::MAX / 8, i32::MAX / 8);
         assert_eq!(lim_huge.0, lim_huge.1);
+    }
+
+    #[test]
+    fn radar_plate_paints_terrain_color_and_scale1_covers_x_plus_one() {
+        // W=8 → dx=rx-ry+7; (0,0) packs dx=7 dy=-1 (skipped). Use (6,6)→dx=7,dy=3.
+        let land = terrain_with_map(
+            8,
+            8,
+            [0, 0, 8, 8],
+            vec![(6, 6, 0, 0), (6, 7, 0, TERRAIN_WATER)],
+        );
+        let (rw, rh) = land.radar_size();
+        assert!(rw > 0 && rh > 0);
+        assert!((land.radar_scale() - 1.0).abs() < f64::EPSILON || land.radar_scale() <= 1.0);
+        let img = land.radar_image();
+        let (dx, dy) = land.cell_dx_dy(6, 6).expect("cell");
+        let x = ((dx as f64 * land.radar_scale()) as i32).clamp(0, rw - 1);
+        let y = ((dy as f64 * land.radar_scale()) as i32).clamp(0, rh - 1);
+        let i = ((y as usize) * img.w + x as usize) * 4;
+        assert_eq!(&img.pixels[i..i + 3], &synthetic_radar_color(0));
+        if (land.radar_scale() - 1.0).abs() < f64::EPSILON && x + 1 < rw {
+            let i2 = ((y as usize) * img.w + (x as usize + 1)) * 4;
+            assert_eq!(&img.pixels[i2..i2 + 3], &synthetic_radar_color(0));
+        }
+        // Pick round-trips the painted pixel.
+        let (mw, mh) = (rw.max(1), rh.max(1));
+        let lx = x * mw / rw;
+        let ly = y * mh / rh;
+        assert_eq!(land.pick_radar_cell(lx, ly, mw, mh), Some((6, 6)));
     }
 
     #[test]

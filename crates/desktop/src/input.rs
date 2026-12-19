@@ -336,8 +336,6 @@ impl Input {
 
         if moved {
             if let Some((x0, y0, x1, y1)) = drag.or_else(|| press.map(|(a, b)| (a, b, x, y))) {
-                // TODO(compat): empty marquee release may still need default-click
-                // fall-through; keep non-falling clear/select-only path for now.
                 self.box_select(x0, y0, x1, y1, shift, &world);
             }
             return None;
@@ -569,6 +567,10 @@ impl Input {
         // Sole candidate may be a building; multi-hit drops base buildings.
         if hits.len() > 1 {
             hits.retain(|(_, kind)| *kind != KIND_BASE);
+        }
+        // An empty drag is not an explicit deselect or a ground order.
+        if hits.is_empty() {
+            return;
         }
         self.last_select = None;
         if !additive {
@@ -1122,7 +1124,7 @@ fn known_building_foundation(type_id: &str) -> (i32, i32) {
         "YAREFN" => (2, 2),
         "GAWEAP" | "NAWEAP" | "YAWEAP" => (5, 3),
         "GAYARD" | "NAYARD" | "YAYARD" => (4, 4),
-        "GAAIRC" => (3, 2),
+        "GAAIRC" | "AMRADR" => (3, 2),
         "NARADR" => (2, 2),
         "GATECH" | "YATECH" => (3, 2),
         "NATECH" => (3, 3),
@@ -1354,6 +1356,7 @@ mod tests {
             ticks: 1,
             w,
             h,
+            unlocked: true,
             enabled: true,
             water_bound: false,
             adjacent: 1,
@@ -1369,6 +1372,24 @@ mod tests {
             frame: 0,
             flash_q8: 0,
         }
+    }
+
+    #[test]
+    fn empty_drag_preserves_group_and_subsequent_box_replaces_it() {
+        let mut input = Input { selected: vec![1], ..Default::default() };
+        let st = state(vec![unit(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+                            unit(2, SIDE_PLAYER, KIND_VEHICLE, 1, 0)]);
+        let poses = [pose(1, 100, 100), pose(2, 200, 100)];
+        for end in [304, 450] {
+            input.down(300, 280);
+            input.motion(end, 290);
+            assert!(input.up(end, 290, false, false, &st, &poses, None).is_none());
+            assert_eq!(input.selected, [1]);
+        }
+        input.down(186, 80);
+        input.motion(216, 104);
+        input.up(216, 104, false, false, &st, &poses, None);
+        assert_eq!(input.selected, [2]);
     }
 
     #[test]
