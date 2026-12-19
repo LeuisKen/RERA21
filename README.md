@@ -1,6 +1,6 @@
 # RERA21 · Open-source Rust RTS engine
 
-<img width="1616" height="988" alt="image" src="https://github.com/user-attachments/assets/79ef66d8-eb75-4ce5-89d3-2e3c9a94a477" />
+<img width="714" height="128" alt="image" src="https://github.com/user-attachments/assets/c200bcb8-9281-4db8-915a-97fcc2419bee" />
 
 **English** · [简体中文](README.zh-CN.md) · [MIT license](LICENSE) · [Open an issue](https://github.com/ra2web/rera21/issues/new) · [Submit a pull request](https://github.com/ra2web/rera21/compare)
 
