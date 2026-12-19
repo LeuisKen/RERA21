@@ -6,6 +6,10 @@
 
 [中文简介](README.zh-CN.md) · rera21 是 RA2WEB 用 Rust 开发的开源即时战略游戏引擎，采用 MIT 许可证，以《红警2》和《红警2：尤里的复仇》为体验标杆。
 
+2026.12.19 开发中截图
+<img width="2034" height="1532" alt="image" src="https://github.com/user-attachments/assets/5b7ddf0a-3bc6-4999-969a-2c8872b0358a" />
+
+
 **Can I play it yet?** You can try skirmishes in the native macOS client with game files you own or have permission to use. Campaign support is in progress. Live multiplayer is unavailable.
 
 ## Can I build a commercial game with rera21?
