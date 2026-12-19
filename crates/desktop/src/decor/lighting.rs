@@ -5,6 +5,11 @@
 //! then dst±src*dst with finite clamps, viewport clip only (never HUD strip),
 //! and no per-pixel heap alloc.
 //!
+//! Static and live lamps share one projected-pattern path keyed by sheet +
+//! visibility (same recipe). Patterns have hard byte + entry caps, admit only
+//! when the budget already fits (no eviction thrash), and never store canvas /
+//! terrain results; full or oversized visibility falls back to live sampling.
+//!
 //! Static lamp sheets are an independent additive layer: callers paint them via
 //! [`draw_lamps`] / `Decor::draw_lights` and must not feed them through
 //! `FrameLight` gain (that would double-tint the glow).
@@ -14,6 +19,7 @@
 
 use crate::canvas::{Canvas, Image};
 use crate::terrain::Terrain;
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 use super::{ORIGIN_X, ORIGIN_Y, VIEW_H, VIEW_W};
@@ -23,6 +29,12 @@ const HALF_H: f64 = 15.0;
 pub const CELL_LEPTONS: f64 = 256.0;
 const LAMP_TEX: usize = 32;
 const LAMP_RADIUS: f64 = 16.0;
+/// Total retained projected RGB patterns (never canvas / terrain).
+const STAMP_CACHE_BYTES: usize = 24 * 1024 * 1024;
+/// Single pattern above this is not retained; blit uses the live sample path.
+const STAMP_MAX_BYTES: usize = 10 * 1024 * 1024;
+/// Hard cap on retained patterns; never evict to make room (avoids rebake thrash).
+const STAMP_CACHE_ENTRIES: usize = 8;
 
 /// One placed ground lamp (pre-resolved texture index).
 #[derive(Clone, Debug)]
@@ -75,6 +87,83 @@ pub struct Lamps {
     pub items: Vec<Lamp>,
     pub textures: Vec<Image>,
     tex_keys: HashMap<u32, usize>,
+    /// Projected RGB patterns for (sheet, visibility); hard-capped, lazy.
+    stamps: RefCell<StampCache>,
+}
+
+/// Recipe key for a projected lamp pattern (sheet index + visibility bits).
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct StampKey {
+    tex: u32,
+    vis_bits: u64,
+}
+
+/// Pre-projected lamp RGB for local screen offsets in `[-half_w, half_w) × [-half_h, half_h)`.
+#[derive(Clone, Debug)]
+struct LampStamp {
+    half_w: i64,
+    half_h: i64,
+    /// Row-major RGB; zero triple skips the same way as a live black sample.
+    rgb: Vec<u8>,
+}
+
+impl LampStamp {
+    #[inline]
+    fn bytes(&self) -> usize {
+        self.rgb.len()
+    }
+
+    #[inline]
+    fn sample(&self, lx: i64, ly: i64) -> (u8, u8, u8) {
+        let ix = (lx + self.half_w) as usize;
+        let iy = (ly + self.half_h) as usize;
+        let w = (self.half_w as usize).saturating_mul(2);
+        let i = (iy * w + ix) * 3;
+        (self.rgb[i], self.rgb[i + 1], self.rgb[i + 2])
+    }
+}
+
+/// Projected-pattern table with hard byte + entry budgets (admit-only, no eviction).
+#[derive(Clone, Debug, Default)]
+struct StampCache {
+    map: HashMap<StampKey, LampStamp>,
+    bytes: usize,
+    /// Successful bakes (tests assert admit-full paths do not rebake).
+    #[cfg(test)]
+    bakes: usize,
+}
+
+impl StampCache {
+    /// Ensure a projected pattern is retained. `false` → caller must sample live.
+    ///
+    /// Budget is checked *before* baking. When full, keep existing entries and
+    /// fall through to live sampling — never evict/rebuild under pressure.
+    fn ensure(&mut self, key: StampKey, tex: &Image, visibility: f64) -> bool {
+        if self.map.contains_key(&key) {
+            return true;
+        }
+        let Some((_hw, _hh, need)) = stamp_dims(visibility) else {
+            return false;
+        };
+        if need > STAMP_MAX_BYTES
+            || need > STAMP_CACHE_BYTES
+            || self.map.len() >= STAMP_CACHE_ENTRIES
+            || self.bytes.saturating_add(need) > STAMP_CACHE_BYTES
+        {
+            return false;
+        }
+        let Some(stamp) = bake_lamp_stamp(tex, visibility) else {
+            return false;
+        };
+        debug_assert_eq!(stamp.bytes(), need);
+        self.bytes = self.bytes.saturating_add(stamp.bytes());
+        #[cfg(test)]
+        {
+            self.bakes += 1;
+        }
+        self.map.insert(key, stamp);
+        true
+    }
 }
 
 impl Lamps {
@@ -298,56 +387,188 @@ pub fn draw_lamp_items(
         let Some(tex) = lamps.textures.get(lamp.tex) else {
             continue;
         };
-        blit_lamp(c, land, cam, lamp, tex);
+        blit_lamp(c, land, cam, lamp, tex, &lamps.stamps);
     }
 }
 
-fn blit_lamp(c: &mut Canvas, land: &Terrain, cam: (i32, i32), lamp: &Lamp, tex: &Image) {
+fn blit_lamp(
+    c: &mut Canvas,
+    land: &Terrain,
+    cam: (i32, i32),
+    lamp: &Lamp,
+    tex: &Image,
+    stamps: &RefCell<StampCache>,
+) {
     let (wx, wy) = super::project_point(land, lamp.rx, lamp.ry);
     // i64 screen math avoids i32::MAX+1 wrap when visibility/extents are extreme.
     let cx = i64::from(wx) - i64::from(cam.0) + i64::from(ORIGIN_X);
     let cy = i64::from(wy) - i64::from(cam.1) + i64::from(ORIGIN_Y);
-    let r_cells = lamp.visibility / CELL_LEPTONS;
-    if !r_cells.is_finite() || r_cells <= 0.0 {
+    blit_lamp_at(c, cx, cy, lamp, tex, Some(stamps));
+}
+
+/// Shared blit at a resolved screen center. `stamps = None` forces live sampling.
+fn blit_lamp_at(
+    c: &mut Canvas,
+    cx: i64,
+    cy: i64,
+    lamp: &Lamp,
+    tex: &Image,
+    stamps: Option<&RefCell<StampCache>>,
+) {
+    let Some((half_w_f, half_h_f, inv_span)) = lamp_extent(lamp.visibility) else {
         return;
-    }
-    // Iso AABB of the ±r ground square (60/30 px per cell).
-    let half_w_f = (60.0 * r_cells).ceil() + 1.0;
-    let half_h_f = (30.0 * r_cells).ceil() + 1.0;
-    if !half_w_f.is_finite() || !half_h_f.is_finite() || half_w_f <= 0.0 || half_h_f <= 0.0 {
-        return;
-    }
+    };
     let (x0, y0, x1, y1) = lamp_view_rect(cx, cy, half_w_f, half_h_f);
     // Distant / miss: do not walk the battle viewport for this lamp.
     if x0 >= x1 || y0 >= y1 {
         return;
     }
-    let inv_span = 1.0 / (2.0 * lamp.visibility);
-    if !inv_span.is_finite() {
-        return;
+    if let Some(cell) = stamps {
+        let key = StampKey {
+            tex: lamp.tex as u32,
+            vis_bits: lamp.visibility.to_bits(),
+        };
+        // Bake under a short mutable borrow, then release before writing the canvas.
+        let hit = cell.borrow_mut().ensure(key, tex, lamp.visibility);
+        if hit {
+            let cache = cell.borrow();
+            if let Some(stamp) = cache.map.get(&key) {
+                blit_lamp_stamp(c, cx, cy, x0, y0, x1, y1, stamp, lamp.positive);
+                return;
+            }
+        }
     }
+    blit_lamp_live(c, cx, cy, x0, y0, x1, y1, tex, inv_span, lamp.positive);
+}
+
+fn lamp_extent(visibility: f64) -> Option<(f64, f64, f64)> {
+    let r_cells = visibility / CELL_LEPTONS;
+    if !r_cells.is_finite() || r_cells <= 0.0 {
+        return None;
+    }
+    // Iso AABB of the ±r ground square (60/30 px per cell).
+    let half_w_f = (60.0 * r_cells).ceil() + 1.0;
+    let half_h_f = (30.0 * r_cells).ceil() + 1.0;
+    if !half_w_f.is_finite() || !half_h_f.is_finite() || half_w_f <= 0.0 || half_h_f <= 0.0 {
+        return None;
+    }
+    let inv_span = 1.0 / (2.0 * visibility);
+    if !inv_span.is_finite() {
+        return None;
+    }
+    Some((half_w_f, half_h_f, inv_span))
+}
+
+/// Same UV + bilinear recipe as the live path, for one local pixel offset.
+#[inline]
+fn sample_lamp_local(tex: &Image, inv_span: f64, lx: i64, ly: i64) -> (u8, u8, u8) {
+    let dwx = lx as f64 + 0.5;
+    let dwy = ly as f64 + 0.5;
+    let a = dwx / HALF_W;
+    let b = dwy / HALF_H;
+    let drx = (a + b) * 0.5;
+    let dry = (b - a) * 0.5;
+    let u = drx * CELL_LEPTONS * inv_span + 0.5;
+    let v = dry * CELL_LEPTONS * inv_span + 0.5;
+    if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) {
+        return (0, 0, 0);
+    }
+    sample_lamp_bilinear(tex, u, v)
+}
+
+/// Byte size of a projected pattern without allocating pixels.
+fn stamp_dims(visibility: f64) -> Option<(i64, i64, usize)> {
+    let (half_w_f, half_h_f, _) = lamp_extent(visibility)?;
+    // Past this, extents already collapse to the full view — do not retain.
+    let huge = f64::from(i32::MAX / 2);
+    if half_w_f >= huge || half_h_f >= huge {
+        return None;
+    }
+    let half_w = half_w_f as i64;
+    let half_h = half_h_f as i64;
+    if half_w <= 0 || half_h <= 0 {
+        return None;
+    }
+    let w = usize::try_from(half_w.checked_mul(2)?).ok()?;
+    let h = usize::try_from(half_h.checked_mul(2)?).ok()?;
+    let need = w.checked_mul(h)?.checked_mul(3)?;
+    if need > STAMP_MAX_BYTES || need > STAMP_CACHE_BYTES {
+        return None;
+    }
+    Some((half_w, half_h, need))
+}
+
+fn bake_lamp_stamp(tex: &Image, visibility: f64) -> Option<LampStamp> {
+    let (half_w, half_h, need) = stamp_dims(visibility)?;
+    let (_, _, inv_span) = lamp_extent(visibility)?;
+    let w = (half_w as usize).saturating_mul(2);
+    let mut rgb = vec![0u8; need];
+    for ly in -half_h..half_h {
+        let row = ((ly + half_h) as usize) * w * 3;
+        for lx in -half_w..half_w {
+            let (sr, sg, sb) = sample_lamp_local(tex, inv_span, lx, ly);
+            let i = row + ((lx + half_w) as usize) * 3;
+            rgb[i] = sr;
+            rgb[i + 1] = sg;
+            rgb[i + 2] = sb;
+        }
+    }
+    Some(LampStamp { half_w, half_h, rgb })
+}
+
+fn blit_lamp_stamp(
+    c: &mut Canvas,
+    cx: i64,
+    cy: i64,
+    x0: i64,
+    y0: i64,
+    x1: i64,
+    y1: i64,
+    stamp: &LampStamp,
+    positive: bool,
+) {
     let cw = c.w;
     for sy in y0..y1 {
+        let ly = sy - cy;
         let row = sy as usize * cw * 4;
         for sx in x0..x1 {
-            let dwx = (i64::from(sx) - cx) as f64 + 0.5;
-            let dwy = (i64::from(sy) - cy) as f64 + 0.5;
-            let a = dwx / HALF_W;
-            let b = dwy / HALF_H;
-            let drx = (a + b) * 0.5;
-            let dry = (b - a) * 0.5;
-            let u = drx * CELL_LEPTONS * inv_span + 0.5;
-            let v = dry * CELL_LEPTONS * inv_span + 0.5;
-            if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) {
-                continue;
-            }
-            let (sr, sg, sb) = sample_lamp_bilinear(tex, u, v);
+            let lx = sx - cx;
+            let (sr, sg, sb) = stamp.sample(lx, ly);
             if sr | sg | sb == 0 {
                 continue;
             }
             let di = row + sx as usize * 4;
             let dst = &mut c.pixels[di..di + 4];
-            blend_lamp(dst, sr, sg, sb, lamp.positive);
+            blend_lamp(dst, sr, sg, sb, positive);
+        }
+    }
+}
+
+fn blit_lamp_live(
+    c: &mut Canvas,
+    cx: i64,
+    cy: i64,
+    x0: i64,
+    y0: i64,
+    x1: i64,
+    y1: i64,
+    tex: &Image,
+    inv_span: f64,
+    positive: bool,
+) {
+    let cw = c.w;
+    for sy in y0..y1 {
+        let row = sy as usize * cw * 4;
+        for sx in x0..x1 {
+            let lx = sx - cx;
+            let ly = sy - cy;
+            let (sr, sg, sb) = sample_lamp_local(tex, inv_span, lx, ly);
+            if sr | sg | sb == 0 {
+                continue;
+            }
+            let di = row + sx as usize * 4;
+            let dst = &mut c.pixels[di..di + 4];
+            blend_lamp(dst, sr, sg, sb, positive);
         }
     }
 }
@@ -723,5 +944,246 @@ mod tests {
         let mut anim = LightHints::default();
         anim.anim_palette = true;
         assert_eq!(resolve_object_mode(ObjectKind::Building, &anim), Mode::None);
+    }
+
+    fn fill_view(c: &mut Canvas, rgb: [u8; 3]) {
+        for y in 0..VIEW_H as usize {
+            for x in 0..VIEW_W as usize {
+                let i = (y * c.w + x) * 4;
+                c.pixels[i] = rgb[0];
+                c.pixels[i + 1] = rgb[1];
+                c.pixels[i + 2] = rgb[2];
+                c.pixels[i + 3] = 255;
+            }
+        }
+    }
+
+    fn sample_fixture_lamp(visibility: f64, positive: bool) -> (Image, Lamp) {
+        let tex = make_lamp_texture(0.9, 0.45, 0.1);
+        let lamp = Lamp {
+            rx: 0.0,
+            ry: 0.0,
+            visibility,
+            tex: 0,
+            positive,
+        };
+        (tex, lamp)
+    }
+
+    #[test]
+    fn projected_stamp_matches_live_local_samples() {
+        let (tex, lamp) = sample_fixture_lamp(256.0, true);
+        let stamp = bake_lamp_stamp(&tex, lamp.visibility).expect("small stamp");
+        let inv_span = 1.0 / (2.0 * lamp.visibility);
+        for ly in -stamp.half_h..stamp.half_h {
+            for lx in -stamp.half_w..stamp.half_w {
+                let live = sample_lamp_local(&tex, inv_span, lx, ly);
+                let baked = stamp.sample(lx, ly);
+                assert_eq!(baked, live, "lx={lx} ly={ly}");
+            }
+        }
+    }
+
+    #[test]
+    fn stamp_blit_matches_live_canvas_pixels() {
+        let (tex, lamp) = sample_fixture_lamp(256.0, true);
+        let cx = 200i64;
+        let cy = 200i64;
+        let mut live_c = Canvas::new();
+        let mut stamp_c = Canvas::new();
+        fill_view(&mut live_c, [40, 50, 60]);
+        fill_view(&mut stamp_c, [40, 50, 60]);
+        blit_lamp_at(&mut live_c, cx, cy, &lamp, &tex, None);
+        let stamps = RefCell::new(StampCache::default());
+        blit_lamp_at(&mut stamp_c, cx, cy, &lamp, &tex, Some(&stamps));
+        assert_eq!(
+            live_c.pixels[..VIEW_H as usize * live_c.w * 4],
+            stamp_c.pixels[..VIEW_H as usize * stamp_c.w * 4],
+            "stamp path must match live sampling byte-for-byte in the battle view"
+        );
+        assert_eq!(stamps.borrow().map.len(), 1);
+        // Second draw reuses the same recipe entry.
+        blit_lamp_at(&mut stamp_c, cx + 10, cy + 4, &lamp, &tex, Some(&stamps));
+        assert_eq!(stamps.borrow().map.len(), 1);
+    }
+
+    #[test]
+    fn positive_then_negative_blend_order_matches_with_stamp() {
+        let tex = make_lamp_texture(0.9, 0.45, 0.1);
+        let pos = Lamp {
+            rx: 0.0,
+            ry: 0.0,
+            visibility: 256.0,
+            tex: 0,
+            positive: true,
+        };
+        let neg = Lamp {
+            positive: false,
+            ..pos.clone()
+        };
+        let cx = 300i64;
+        let cy = 300i64;
+        let mut live_c = Canvas::new();
+        let mut stamp_c = Canvas::new();
+        fill_view(&mut live_c, [180, 120, 90]);
+        fill_view(&mut stamp_c, [180, 120, 90]);
+        blit_lamp_at(&mut live_c, cx, cy, &pos, &tex, None);
+        blit_lamp_at(&mut live_c, cx, cy, &neg, &tex, None);
+        let stamps = RefCell::new(StampCache::default());
+        blit_lamp_at(&mut stamp_c, cx, cy, &pos, &tex, Some(&stamps));
+        blit_lamp_at(&mut stamp_c, cx, cy, &neg, &tex, Some(&stamps));
+        assert_eq!(
+            live_c.pixels[..VIEW_H as usize * live_c.w * 4],
+            stamp_c.pixels[..VIEW_H as usize * stamp_c.w * 4]
+        );
+        // One pattern shared by +/−; polarity is applied only at blend time.
+        assert_eq!(stamps.borrow().map.len(), 1);
+    }
+
+    #[test]
+    fn same_recipe_reuses_stamp_across_placements() {
+        let mut lamps = Lamps::default();
+        let mut rules = HashMap::new();
+        rules.insert("LightIntensity".into(), "0.2".into());
+        rules.insert("LightVisibility".into(), "256".into());
+        rules.insert("LightRedTint".into(), "1".into());
+        rules.insert("LightGreenTint".into(), "1".into());
+        rules.insert("LightBlueTint".into(), "1".into());
+        let recipe = lamps.recipe_from_rules(&rules, (1, 1)).expect("recipe");
+        lamps.push_recipe(recipe, 1.0, 1.0);
+        lamps.push_recipe(recipe, 8.0, 9.0);
+        let tex = &lamps.textures[recipe.tex];
+        let a = recipe.to_lamp(1.0, 1.0);
+        let b = recipe.to_lamp(8.0, 9.0);
+        let mut c = Canvas::new();
+        fill_view(&mut c, [20, 20, 20]);
+        blit_lamp_at(&mut c, 100, 100, &a, tex, Some(&lamps.stamps));
+        blit_lamp_at(&mut c, 400, 400, &b, tex, Some(&lamps.stamps));
+        assert_eq!(lamps.stamps.borrow().map.len(), 1);
+        // Dynamic remove / re-add must not require a new pattern.
+        lamps.items.pop();
+        lamps.push_recipe(recipe, 3.0, 4.0);
+        blit_lamp_at(
+            &mut c,
+            220,
+            220,
+            &lamps.items[1],
+            &lamps.textures[recipe.tex],
+            Some(&lamps.stamps),
+        );
+        assert_eq!(lamps.stamps.borrow().map.len(), 1);
+    }
+
+    #[test]
+    fn oversized_visibility_skips_stamp_keeps_live_pixels() {
+        let (tex, lamp) = sample_fixture_lamp(f64::from(i32::MAX), true);
+        assert!(
+            bake_lamp_stamp(&tex, lamp.visibility).is_none(),
+            "huge visibility must not retain a pattern"
+        );
+        let mut live_c = Canvas::new();
+        let mut stamp_c = Canvas::new();
+        fill_view(&mut live_c, [10, 20, 30]);
+        fill_view(&mut stamp_c, [10, 20, 30]);
+        let cx = 100i64;
+        let cy = 100i64;
+        blit_lamp_at(&mut live_c, cx, cy, &lamp, &tex, None);
+        let stamps = RefCell::new(StampCache::default());
+        blit_lamp_at(&mut stamp_c, cx, cy, &lamp, &tex, Some(&stamps));
+        assert!(stamps.borrow().map.is_empty());
+        assert_eq!(
+            live_c.pixels[..VIEW_H as usize * live_c.w * 4],
+            stamp_c.pixels[..VIEW_H as usize * stamp_c.w * 4],
+            "fallback live path must still paint"
+        );
+    }
+
+    #[test]
+    fn stamp_dims_accounts_5000_before_bake() {
+        let (_, _, need) = stamp_dims(5000.0).expect("5000 dims");
+        assert!(need <= STAMP_MAX_BYTES);
+        assert!(need * 3 <= STAMP_CACHE_BYTES, "three 5000 patterns must fit");
+        assert!(
+            need * 4 > STAMP_CACHE_BYTES,
+            "four 5000 patterns must exceed the hard byte budget"
+        );
+    }
+
+    #[test]
+    fn four_large_lamps_admit_without_evict_thrash() {
+        // Four distinct 5000-radius sheets: budget admits a prefix, rest stay live.
+        let mut lamps = Lamps::default();
+        let colors = [(0.9, 0.1, 0.1), (0.1, 0.9, 0.1), (0.1, 0.1, 0.9), (0.9, 0.9, 0.1)];
+        let mut items = Vec::new();
+        for (i, &(r, g, b)) in colors.iter().enumerate() {
+            let mut rules = HashMap::new();
+            rules.insert("LightIntensity".into(), "0.2".into());
+            rules.insert("LightVisibility".into(), "5000".into());
+            rules.insert("LightRedTint".into(), r.to_string());
+            rules.insert("LightGreenTint".into(), g.to_string());
+            rules.insert("LightBlueTint".into(), b.to_string());
+            let recipe = lamps.recipe_from_rules(&rules, (1, 1)).expect("recipe");
+            assert_eq!(recipe.tex, i, "each tint must own a sheet");
+            items.push(recipe.to_lamp(f64::from(i as i32), 0.0));
+        }
+        let (_, _, need) = stamp_dims(5000.0).expect("dims");
+        let admit = STAMP_CACHE_BYTES / need;
+        assert!(admit >= 2 && admit < 4);
+
+        let mut live_c = Canvas::new();
+        let mut stamp_c = Canvas::new();
+        fill_view(&mut live_c, [32, 32, 32]);
+        fill_view(&mut stamp_c, [32, 32, 32]);
+        for (i, lamp) in items.iter().enumerate() {
+            let tex = &lamps.textures[lamp.tex];
+            let cx = 180i64 + (i as i64) * 40;
+            let cy = 200i64;
+            blit_lamp_at(&mut live_c, cx, cy, lamp, tex, None);
+            blit_lamp_at(&mut stamp_c, cx, cy, lamp, tex, Some(&lamps.stamps));
+        }
+        let cache = lamps.stamps.borrow();
+        assert_eq!(cache.map.len(), admit);
+        assert_eq!(cache.bakes, admit);
+        assert!(cache.bytes + need > STAMP_CACHE_BYTES);
+        assert_eq!(
+            live_c.pixels[..VIEW_H as usize * live_c.w * 4],
+            stamp_c.pixels[..VIEW_H as usize * stamp_c.w * 4]
+        );
+
+        // Re-draw the rejected large lamp: no eviction, no extra bake.
+        let rejected = &items[admit];
+        let tex = &lamps.textures[rejected.tex];
+        drop(cache);
+        blit_lamp_at(&mut stamp_c, 500, 500, rejected, tex, Some(&lamps.stamps));
+        let cache = lamps.stamps.borrow();
+        assert_eq!(cache.map.len(), admit);
+        assert_eq!(cache.bakes, admit, "full budget must not rebake");
+    }
+
+    #[test]
+    fn entry_cap_skips_bake_without_eviction() {
+        let mut cache = StampCache::default();
+        let tex = make_lamp_texture(0.8, 0.4, 0.2);
+        // Tiny patterns so the entry cap binds before the byte budget.
+        for i in 0..STAMP_CACHE_ENTRIES {
+            let vis = 64.0 + f64::from(i as u32);
+            let key = StampKey {
+                tex: 0,
+                vis_bits: vis.to_bits(),
+            };
+            assert!(cache.ensure(key, &tex, vis), "admit {i}");
+        }
+        assert_eq!(cache.map.len(), STAMP_CACHE_ENTRIES);
+        assert_eq!(cache.bakes, STAMP_CACHE_ENTRIES);
+        let bytes_before = cache.bytes;
+        let overflow_vis = 64.0 + f64::from(STAMP_CACHE_ENTRIES as u32);
+        let overflow = StampKey {
+            tex: 0,
+            vis_bits: overflow_vis.to_bits(),
+        };
+        assert!(!cache.ensure(overflow, &tex, overflow_vis));
+        assert_eq!(cache.map.len(), STAMP_CACHE_ENTRIES);
+        assert_eq!(cache.bytes, bytes_before);
+        assert_eq!(cache.bakes, STAMP_CACHE_ENTRIES, "entry cap must not thrash");
     }
 }
