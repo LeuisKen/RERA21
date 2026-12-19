@@ -10,6 +10,7 @@ use rera21_assets::ini::Ini;
 use rera21_assets::pal::Palette;
 use rera21_assets::shp::Shp;
 use rera21_assets::voxel::{Hva, Section, Vxl};
+use rera21_match::battle::InfantryStance;
 
 use crate::canvas::Image;
 use crate::library::Library;
@@ -142,7 +143,7 @@ pub(super) struct CachedSprite {
     pub(super) bytes: usize,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Seq {
     start: usize,
     frames: usize,
@@ -159,6 +160,10 @@ enum TypeKind {
         walk: Seq,
         /// Authored Panic frames; `frames == 0` means missing / clamped out → Walk fallback.
         panic: Seq,
+        /// Deploy / Deployed / Undeploy from Art Sequence; empty = missing (no forge).
+        deploy: Seq,
+        deployed: Seq,
+        undeploy: Seq,
     },
     VehicleVxl {
         stem: String,
@@ -186,6 +191,9 @@ struct TypeArt {
 /// `facing` is 8-way for SHP remap and unscripted VXL. `chassis_yaw32` is absolute
 /// hull aim in 1/32° when a scripted vehicle overlay is active; `None` keeps travel
 /// facing. `turret_yaw32` is absolute barrel aim; `None` shares body yaw.
+/// `stance` ages Deploy / Deployed / Undeploy from the last successful brace swap;
+/// vehicles and buildings ignore it. Cache keys use resolved sequence slots and
+/// finite anim indices — never raw `elapsed`, tick, or unit id.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SpritePose {
     pub kind: u8,
@@ -195,6 +203,7 @@ pub struct SpritePose {
     pub turret_yaw32: Option<u16>,
     pub chassis_yaw32: Option<u16>,
     pub panicked: bool,
+    pub stance: Option<InfantryStance>,
 }
 
 /// VXL chassis / turret yaw for [`Art::raster_vehicle`].
@@ -376,6 +385,7 @@ impl Art {
                 turret_yaw32,
                 chassis_yaw32: None,
                 panicked: false,
+                stance: None,
             },
         )
     }
@@ -386,6 +396,11 @@ impl Art {
     /// falls back to Walk then Ready — never invents frames. Cache keys isolate Panic
     /// from Walk so a panic blit cannot reuse a Walk raster. Scripted vehicle chassis
     /// yaw stays in 1/32° for VXL; SHP paths still remaps `facing` to eight directions.
+    ///
+    /// Infantry `stance` plays Deploy / Undeploy at one SHP frame per sim tick
+    /// (`AnimProps.defaultRate` = 15 with base 15 ticks/s), then Deployed at two ticks
+    /// per frame when looping. Missing transitions jump to the target pose; missing
+    /// Deployed falls back to Ready. Vehicles / buildings ignore `stance`.
     pub fn sprite_pose(
         &mut self,
         lib: &Library,
@@ -400,7 +415,9 @@ impl Art {
         // SHP Walk sequences with frames>6 never reach anim≥6 via this path; replace when
         // authored walk length drives the rhythm. Extra lighting paths remain unwired —
         // do not change the 6-frame pace.
-        let pose = SpritePose {
+        // TODO(compat): DeployedFire / DeployedIdle / special idle / fire sequences are
+        // not selected here — replace when firing and idle fidget consume stance.
+        let mut pose = SpritePose {
             kind: pose.kind,
             side: pose.side,
             facing: pose.facing % FACINGS,
@@ -408,8 +425,15 @@ impl Art {
             turret_yaw32: pose.turret_yaw32.map(|y| y % YAW32_CIRCLE),
             chassis_yaw32: pose.chassis_yaw32.map(|y| y % YAW32_CIRCLE),
             panicked: pose.panicked,
+            stance: pose.stance,
         };
-        write_sprite_cache_key(&mut self.key_buf, tid, pose);
+        let stance_tag = infantry_stance_cache_tag(self, lib, tid, pose);
+        // Deployed sheet missing: static Ready only — clear move/panic so keys match Ready.
+        if pose.stance.is_some_and(|s| s.deployed) && stance_tag.is_none() {
+            pose.frame = 0;
+            pose.panicked = false;
+        }
+        write_sprite_cache_key(&mut self.key_buf, tid, pose, stance_tag);
         if !self.cache.contains_key(&self.key_buf) {
             // Miss: own a key for the map; hit path never clones.
             let key = self.key_buf.clone();
@@ -440,9 +464,23 @@ impl Art {
                 ready,
                 walk,
                 panic,
+                deploy,
+                deployed,
+                undeploy,
             } => {
-                let (seq, anim, _) =
-                    pick_infantry_seq(ready, walk, panic, pose.frame, pose.panicked);
+                let (seq, anim, _) = pick_infantry_draw(
+                    InfantrySeqs {
+                        ready,
+                        walk,
+                        panic,
+                        deploy,
+                        deployed,
+                        undeploy,
+                    },
+                    pose.frame,
+                    pose.panicked,
+                    pose.stance,
+                );
                 // shadow_start mirrors body frame count when shadows are present.
                 let body_count = if shadow_start > 0 { shadow_start } else { 0 };
                 let body = sequence_frame(
@@ -635,14 +673,17 @@ impl Art {
         }
 
         // Infantry
-        let (ready, walk, panic) = infantry_sequence(&self.art_ini, &art_name, body_count);
+        let seqs = infantry_sequence(&self.art_ini, &art_name, body_count);
         Some(TypeArt {
             kind: TypeKind::Infantry {
                 shp,
                 shadow_start,
-                ready,
-                walk,
-                panic,
+                ready: seqs.ready,
+                walk: seqs.walk,
+                panic: seqs.panic,
+                deploy: seqs.deploy,
+                deployed: seqs.deployed,
+                undeploy: seqs.undeploy,
             },
         })
     }
@@ -1267,22 +1308,125 @@ fn part_yaw_rad(part_index: usize, body_rad: f32, turret_rad: Option<f32>) -> f3
 /// Turret / chassis yaw included only when present (prior entry budget).
 /// Unscripted keys match the historical shape (no `|b` / `|t`). Moving infantry Panic
 /// (`kind` infantry + `panicked` + `frame > 0`) appends `|P` so it never hits Walk.
+/// Active Deploy / Deployed / Undeploy append `|D` / `|S` / `|U` plus finite anim.
 #[cfg(test)]
 fn sprite_cache_key(type_id: &str, pose: SpritePose) -> String {
     let mut buf = String::new();
-    write_sprite_cache_key(&mut buf, type_id, pose);
+    write_sprite_cache_key(&mut buf, type_id, pose, None);
     buf
 }
 
+#[cfg(test)]
+fn sprite_cache_key_stance(
+    type_id: &str,
+    pose: SpritePose,
+    stance_tag: Option<(u8, usize)>,
+) -> String {
+    let mut buf = String::new();
+    write_sprite_cache_key(&mut buf, type_id, pose, stance_tag);
+    buf
+}
+
+/// Stance cache slot tags: Deploy / Deployed / Undeploy (finite anim only).
+const STANCE_TAG_DEPLOY: u8 = 0;
+const STANCE_TAG_DEPLOYED: u8 = 1;
+const STANCE_TAG_UNDEPLOY: u8 = 2;
+
+/// Resolve infantry stance into a cache tag without putting `elapsed` in the key.
+///
+/// Hot path: units already in `types` (positive or negative) reuse `key_buf` for an
+/// uppercase id lookup — no `normalize_id` String. Misses fall through to
+/// [`Art::resolve_type`]. `key_buf` is then cleared by [`write_sprite_cache_key`].
+fn infantry_stance_cache_tag(
+    art: &mut Art,
+    lib: &Library,
+    type_id: &str,
+    pose: SpritePose,
+) -> Option<(u8, usize)> {
+    if pose.kind != KIND_INFANTRY {
+        return None;
+    }
+    let stance = pose.stance?;
+    let (deploy, deployed, undeploy) = match infantry_brace_seqs_from_types(art, type_id) {
+        TypesBraceHit::Hit(deploy, deployed, undeploy) => (deploy, deployed, undeploy),
+        TypesBraceHit::Negative => return None,
+        TypesBraceHit::Miss => {
+            let type_art = art.resolve_type(lib, type_id, pose.kind)?;
+            match &type_art.kind {
+                TypeKind::Infantry {
+                    deploy,
+                    deployed,
+                    undeploy,
+                    ..
+                } => (*deploy, *deployed, *undeploy),
+                _ => return None,
+            }
+        }
+    };
+    stance_cache_parts(stance, deploy, deployed, undeploy)
+}
+
+/// Result of a no-alloc `types` lookup for Deploy / Deployed / Undeploy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TypesBraceHit {
+    /// Positive infantry entry — deploy / deployed / undeploy.
+    Hit(Seq, Seq, Seq),
+    /// Negative cache or non-infantry entry — do not resolve again.
+    Negative,
+    /// Absent from `types` — caller may [`Art::resolve_type`].
+    Miss,
+}
+
+/// Borrow brace sequences from `types` via `key_buf` (trim + ASCII uppercase, no alloc).
+fn infantry_brace_seqs_from_types(art: &mut Art, type_id: &str) -> TypesBraceHit {
+    art.key_buf.clear();
+    art.key_buf.push_str(type_id.trim());
+    art.key_buf.make_ascii_uppercase();
+    match art.types.get(art.key_buf.as_str()) {
+        Some(None) => TypesBraceHit::Negative,
+        Some(Some(type_art)) => match &type_art.kind {
+            TypeKind::Infantry {
+                deploy,
+                deployed,
+                undeploy,
+                ..
+            } => TypesBraceHit::Hit(*deploy, *deployed, *undeploy),
+            _ => TypesBraceHit::Negative,
+        },
+        None => TypesBraceHit::Miss,
+    }
+}
+
+fn stance_cache_parts(
+    stance: InfantryStance,
+    deploy: Seq,
+    deployed: Seq,
+    undeploy: Seq,
+) -> Option<(u8, usize)> {
+    match stance_draw(stance, deploy, deployed, undeploy) {
+        StanceDraw::Deploy(anim) => Some((STANCE_TAG_DEPLOY, anim)),
+        StanceDraw::Deployed(anim) => Some((STANCE_TAG_DEPLOYED, anim)),
+        StanceDraw::Undeploy(anim) => Some((STANCE_TAG_UNDEPLOY, anim)),
+        StanceDraw::Ordinary => None,
+    }
+}
+
 /// Write a normalized ordinary-sprite key into `buf` (clears first; no ID truncation).
-fn write_sprite_cache_key(buf: &mut String, type_id: &str, pose: SpritePose) {
+/// `stance_tag` is `(slot, anim)` with anim already bounded to the sequence length.
+fn write_sprite_cache_key(
+    buf: &mut String,
+    type_id: &str,
+    pose: SpritePose,
+    stance_tag: Option<(u8, usize)>,
+) {
     buf.clear();
     let id_start = buf.len();
     buf.push_str(type_id.trim());
     buf[id_start..].make_ascii_uppercase();
     let face = pose.facing % FACINGS;
     let frame = pose.frame;
-    let panic_slot = pose.kind == KIND_INFANTRY && pose.panicked && frame > 0;
+    let panic_slot =
+        stance_tag.is_none() && pose.kind == KIND_INFANTRY && pose.panicked && frame > 0;
     let panic_tag = if panic_slot { "|P" } else { "" };
     let _ = write!(buf, "|{}|{}|{}|{}", pose.kind, pose.side, face, frame);
     match (pose.chassis_yaw32, pose.turret_yaw32) {
@@ -1305,6 +1449,83 @@ fn write_sprite_cache_key(buf: &mut String, type_id: &str, pose: SpritePose) {
             buf.push_str(panic_tag);
         }
     }
+    if let Some((slot, anim)) = stance_tag {
+        match slot {
+            STANCE_TAG_DEPLOY => {
+                let _ = write!(buf, "|D{}", anim);
+            }
+            STANCE_TAG_DEPLOYED => {
+                let _ = write!(buf, "|S{}", anim);
+            }
+            STANCE_TAG_UNDEPLOY => {
+                let _ = write!(buf, "|U{}", anim);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Active brace sequence draw (or ordinary Ready/Walk/Panic).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StanceDraw {
+    Ordinary,
+    Deploy(usize),
+    Deployed(usize),
+    Undeploy(usize),
+}
+
+/// Deploy / Undeploy: one SHP frame per sim tick (`defaultRate` 15 @ 15 ticks/s).
+/// Deployed loop: two ticks per frame (`defaultRate / 2`). Missing transition → target pose.
+fn stance_draw(stance: InfantryStance, deploy: Seq, deployed: Seq, undeploy: Seq) -> StanceDraw {
+    let elapsed = stance.elapsed as usize;
+    if stance.deployed {
+        if deploy.frames > 0 && elapsed < deploy.frames {
+            return StanceDraw::Deploy(elapsed);
+        }
+        if deployed.frames > 0 {
+            let after = if deploy.frames > 0 {
+                elapsed.saturating_sub(deploy.frames)
+            } else {
+                elapsed
+            };
+            return StanceDraw::Deployed((after / 2) % deployed.frames);
+        }
+        // No Deployed sheet → ordinary Ready static (shared fast-path key).
+        return StanceDraw::Ordinary;
+    }
+    if undeploy.frames > 0 && elapsed < undeploy.frames {
+        return StanceDraw::Undeploy(elapsed);
+    }
+    StanceDraw::Ordinary
+}
+
+/// Infantry still / move / brace sequence pick (ground Ready / Walk / Panic / Deploy*).
+///
+/// Order matches move-branch of findSequence for non-prone ground when stance is idle:
+/// still → Ready; moving + panicked with authored Panic → Panic; else Walk; else Ready.
+/// Brace: Deploy then Deployed while `deployed`; Undeploy then Ready/Walk/Panic when not.
+/// Facing remap stays inside [`sequence_frame`] once (no second reverse).
+/// Returns `(seq, anim, used_panic)`.
+fn pick_infantry_draw(
+    seqs: InfantrySeqs,
+    frame: u32,
+    panicked: bool,
+    stance: Option<InfantryStance>,
+) -> (Seq, usize, bool) {
+    if let Some(st) = stance {
+        match stance_draw(st, seqs.deploy, seqs.deployed, seqs.undeploy) {
+            StanceDraw::Deploy(anim) => return (seqs.deploy, anim, false),
+            StanceDraw::Deployed(anim) => return (seqs.deployed, anim, false),
+            StanceDraw::Undeploy(anim) => return (seqs.undeploy, anim, false),
+            StanceDraw::Ordinary => {
+                // Still marked deployed but no Deployed sheet → real static Ready.
+                if st.deployed {
+                    return (seqs.ready, 0, false);
+                }
+            }
+        }
+    }
+    pick_infantry_seq(seqs.ready, seqs.walk, seqs.panic, frame, panicked)
 }
 
 /// Infantry still / move sequence pick (ground Ready / Walk / Panic).
@@ -1694,7 +1915,25 @@ fn in_type_list(ini: &Ini, section: &str, name: &str) -> bool {
         .any(|(_, v)| v.trim().eq_ignore_ascii_case(&want))
 }
 
-fn infantry_sequence(art: &Ini, art_name: &str, body_count: usize) -> (Seq, Seq, Seq) {
+#[derive(Clone, Copy, Debug)]
+struct InfantrySeqs {
+    ready: Seq,
+    walk: Seq,
+    panic: Seq,
+    deploy: Seq,
+    deployed: Seq,
+    undeploy: Seq,
+}
+
+fn empty_seq() -> Seq {
+    Seq {
+        start: 0,
+        frames: 0,
+        facing_mult: 0,
+    }
+}
+
+fn infantry_sequence(art: &Ini, art_name: &str, body_count: usize) -> InfantrySeqs {
     let mut ready = Seq {
         start: 0,
         frames: 1,
@@ -1705,12 +1944,11 @@ fn infantry_sequence(art: &Ini, art_name: &str, body_count: usize) -> (Seq, Seq,
         frames: 1,
         facing_mult: 1,
     };
-    // Missing Panic stays empty (frames=0) — never forge from Walk/Ready.
-    let mut panic = Seq {
-        start: 0,
-        frames: 0,
-        facing_mult: 0,
-    };
+    // Missing Panic / Deploy* stay empty (frames=0) — never forge from Walk/Ready.
+    let mut panic = empty_seq();
+    let mut deploy = empty_seq();
+    let mut deployed = empty_seq();
+    let mut undeploy = empty_seq();
     if let Some(seq_name) = art
         .get(art_name, "Sequence")
         .or_else(|| art.get(art_name, "sequence"))
@@ -1730,13 +1968,25 @@ fn infantry_sequence(art: &Ini, art_name: &str, body_count: usize) -> (Seq, Seq,
             if let Some(raw) = art.get(seq_name, "Panic") {
                 panic = parse_seq(raw);
             }
+            if let Some(raw) = art.get(seq_name, "Deploy") {
+                deploy = parse_seq(raw);
+            }
+            if let Some(raw) = art.get(seq_name, "Deployed") {
+                deployed = parse_seq(raw);
+            }
+            if let Some(raw) = art.get(seq_name, "Undeploy") {
+                undeploy = parse_seq(raw);
+            }
         }
     }
-    (
-        clamp_seq(ready, body_count),
-        clamp_seq(walk, body_count),
-        clamp_seq(panic, body_count),
-    )
+    InfantrySeqs {
+        ready: clamp_seq(ready, body_count),
+        walk: clamp_seq(walk, body_count),
+        panic: clamp_seq(panic, body_count),
+        deploy: clamp_seq(deploy, body_count),
+        deployed: clamp_seq(deployed, body_count),
+        undeploy: clamp_seq(undeploy, body_count),
+    }
 }
 
 fn vehicle_shp_sequence(art: &Ini, art_name: &str, body_count: usize) -> (usize, usize, usize) {
@@ -1997,6 +2247,60 @@ mod tests {
             turret_yaw32,
             chassis_yaw32,
             panicked,
+            stance: None,
+        }
+    }
+
+    fn stance_pose(
+        facing: u8,
+        frame: u32,
+        panicked: bool,
+        stance: Option<InfantryStance>,
+    ) -> SpritePose {
+        SpritePose {
+            kind: KIND_INFANTRY,
+            side: 0,
+            facing,
+            frame,
+            turret_yaw32: None,
+            chassis_yaw32: None,
+            panicked,
+            stance,
+        }
+    }
+
+    fn sample_brace_seqs() -> InfantrySeqs {
+        InfantrySeqs {
+            ready: Seq {
+                start: 0,
+                frames: 1,
+                facing_mult: 1,
+            },
+            walk: Seq {
+                start: 8,
+                frames: 6,
+                facing_mult: 6,
+            },
+            panic: Seq {
+                start: 56,
+                frames: 6,
+                facing_mult: 6,
+            },
+            deploy: Seq {
+                start: 100,
+                frames: 4,
+                facing_mult: 4,
+            },
+            deployed: Seq {
+                start: 140,
+                frames: 3,
+                facing_mult: 3,
+            },
+            undeploy: Seq {
+                start: 160,
+                frames: 5,
+                facing_mult: 5,
+            },
         }
     }
 
@@ -2062,7 +2366,7 @@ mod tests {
         let pose = cache_pose(1, 0, 0, 0, None, None, false);
         let mut buf = String::new();
         let long = format!("{}{}", "ab", "c".repeat(400));
-        write_sprite_cache_key(&mut buf, &long, pose);
+        write_sprite_cache_key(&mut buf, &long, pose, None);
         let first = buf.clone();
         let cap_after_long = buf.capacity();
         assert!(
@@ -2071,11 +2375,11 @@ mod tests {
         );
         assert!(first.contains("|1|0|0|0"));
         // Second write of the same key reuses capacity (hit-path scratch).
-        write_sprite_cache_key(&mut buf, &long, pose);
+        write_sprite_cache_key(&mut buf, &long, pose, None);
         assert_eq!(buf, first);
         assert!(buf.capacity() >= cap_after_long);
         // Case fold matches owned helper; mixed case collapses.
-        write_sprite_cache_key(&mut buf, "mtnk", pose);
+        write_sprite_cache_key(&mut buf, "mtnk", pose, None);
         assert_eq!(buf, sprite_cache_key("MTNK", pose));
         assert_eq!(
             sprite_cache_key("MtNk", pose),
@@ -2083,7 +2387,12 @@ mod tests {
         );
         // Shorter id after a long one still reuses the buffer allocation.
         let cap = buf.capacity();
-        write_sprite_cache_key(&mut buf, "e1", cache_pose(0, 0, 2, 3, None, None, false));
+        write_sprite_cache_key(
+            &mut buf,
+            "e1",
+            cache_pose(0, 0, 2, 3, None, None, false),
+            None,
+        );
         assert_eq!(buf, "E1|0|0|2|3");
         assert_eq!(buf.capacity(), cap);
     }
@@ -2129,14 +2438,12 @@ mod tests {
             facing_mult: 6,
         };
         // Still: Ready regardless of panic flag.
-        let (seq, anim, used) =
-            pick_infantry_seq(ready.clone(), walk.clone(), panic.clone(), 0, true);
+        let (seq, anim, used) = pick_infantry_seq(ready, walk, panic, 0, true);
         assert_eq!(seq.start, 0);
         assert_eq!(anim, 0);
         assert!(!used);
         // Moving + panicked → Panic; same facing path via sequence_frame (no second reverse).
-        let (seq, anim, used) =
-            pick_infantry_seq(ready.clone(), walk.clone(), panic.clone(), 3, true);
+        let (seq, anim, used) = pick_infantry_seq(ready, walk, panic, 3, true);
         assert!(used);
         assert_eq!(seq.start, 56);
         assert_eq!(anim, 2);
@@ -2145,8 +2452,7 @@ mod tests {
             56 + 7 * 6 + 2
         );
         // Moving without panic → Walk.
-        let (seq, anim, used) =
-            pick_infantry_seq(ready.clone(), walk.clone(), panic.clone(), 3, false);
+        let (seq, anim, used) = pick_infantry_seq(ready, walk, panic, 3, false);
         assert!(!used);
         assert_eq!(seq.start, 8);
         assert_eq!(anim, 2);
@@ -2156,8 +2462,7 @@ mod tests {
             frames: 0,
             facing_mult: 0,
         };
-        let (seq, anim, used) =
-            pick_infantry_seq(ready.clone(), walk.clone(), empty.clone(), 4, true);
+        let (seq, anim, used) = pick_infantry_seq(ready, walk, empty, 4, true);
         assert!(!used);
         assert_eq!(seq.start, 8);
         assert_eq!(anim, 3);
@@ -2179,30 +2484,572 @@ mod tests {
             b"[E1]\nSequence=E1Sequence\n[E1Sequence]\nReady=0,1,1\nWalk=8,6,6\nPanic=56,6,6\n",
         )
         .expect("ini");
-        let (ready, walk, panic) = infantry_sequence(&art, "E1", 128);
-        assert_eq!(ready.start, 0);
-        assert_eq!(walk.start, 8);
-        assert_eq!(walk.frames, 6);
-        assert_eq!(panic.start, 56);
-        assert_eq!(panic.frames, 6);
-        assert_eq!(panic.facing_mult, 6);
+        let seqs = infantry_sequence(&art, "E1", 128);
+        assert_eq!(seqs.ready.start, 0);
+        assert_eq!(seqs.walk.start, 8);
+        assert_eq!(seqs.walk.frames, 6);
+        assert_eq!(seqs.panic.start, 56);
+        assert_eq!(seqs.panic.frames, 6);
+        assert_eq!(seqs.panic.facing_mult, 6);
+        assert_eq!(seqs.deploy.frames, 0);
+        assert_eq!(seqs.deployed.frames, 0);
+        assert_eq!(seqs.undeploy.frames, 0);
 
         let no_panic =
             Ini::parse(b"[E1]\nSequence=E1Sequence\n[E1Sequence]\nReady=0,1,1\nWalk=8,6,6\n")
                 .expect("ini");
-        let (_, _, panic) = infantry_sequence(&no_panic, "E1", 128);
-        assert_eq!(panic.frames, 0, "missing Panic must not forge frames");
+        let seqs = infantry_sequence(&no_panic, "E1", 128);
+        assert_eq!(seqs.panic.frames, 0, "missing Panic must not forge frames");
 
         // Out-of-range Panic clamps to empty usable frames.
         let oob = Ini::parse(
             b"[E1]\nSequence=E1Sequence\n[E1Sequence]\nReady=0,1,1\nWalk=8,6,6\nPanic=120,6,6\n",
         )
         .expect("ini");
-        let (_, _, panic) = infantry_sequence(&oob, "E1", 64);
+        let seqs = infantry_sequence(&oob, "E1", 64);
         assert_eq!(
-            panic.frames, 0,
+            seqs.panic.frames, 0,
             "Panic past body sheet must clamp to unusable frames"
         );
+    }
+
+    #[test]
+    fn infantry_sequence_reads_deploy_slots_once() {
+        let art = Ini::parse(
+            b"[E1]\nSequence=E1Sequence\n[E1Sequence]\nReady=0,1,1\nWalk=8,6,6\n\
+Deploy=100,4,4\nDeployed=140,3,3\nUndeploy=160,5,5\n",
+        )
+        .expect("ini");
+        let seqs = infantry_sequence(&art, "E1", 256);
+        assert_eq!(seqs.deploy.start, 100);
+        assert_eq!(seqs.deploy.frames, 4);
+        assert_eq!(seqs.deploy.facing_mult, 4);
+        assert_eq!(seqs.deployed.start, 140);
+        assert_eq!(seqs.deployed.frames, 3);
+        assert_eq!(seqs.undeploy.start, 160);
+        assert_eq!(seqs.undeploy.frames, 5);
+        // Illegal / missing brace keys stay empty — no Ready forge.
+        let partial = Ini::parse(
+            b"[E1]\nSequence=E1Sequence\n[E1Sequence]\nReady=0,1,1\nWalk=8,6,6\nDeployed=140,3,3\n",
+        )
+        .expect("ini");
+        let seqs = infantry_sequence(&partial, "E1", 256);
+        assert_eq!(seqs.deploy.frames, 0);
+        assert_eq!(seqs.deployed.frames, 3);
+        assert_eq!(seqs.undeploy.frames, 0);
+        let oob =
+            Ini::parse(b"[E1]\nSequence=E1Sequence\n[E1Sequence]\nReady=0,1,1\nDeploy=200,4,4\n")
+                .expect("ini");
+        let seqs = infantry_sequence(&oob, "E1", 64);
+        assert_eq!(seqs.deploy.frames, 0, "Deploy past sheet clamps empty");
+    }
+
+    #[test]
+    fn pick_infantry_deploy_transition_end_and_deployed_loop() {
+        let seqs = sample_brace_seqs();
+        // elapsed=0 → first Deploy frame.
+        let (seq, anim, used) = pick_infantry_draw(
+            seqs,
+            0,
+            false,
+            Some(InfantryStance {
+                deployed: true,
+                elapsed: 0,
+            }),
+        );
+        assert!(!used);
+        assert_eq!(seq.start, 100);
+        assert_eq!(anim, 0);
+        // Last Deploy frame.
+        let (seq, anim, _) = pick_infantry_draw(
+            seqs,
+            0,
+            false,
+            Some(InfantryStance {
+                deployed: true,
+                elapsed: 3,
+            }),
+        );
+        assert_eq!(seq.start, 100);
+        assert_eq!(anim, 3);
+        // Complete → Deployed at two ticks per frame.
+        let (seq, anim, _) = pick_infantry_draw(
+            seqs,
+            0,
+            false,
+            Some(InfantryStance {
+                deployed: true,
+                elapsed: 4,
+            }),
+        );
+        assert_eq!(seq.start, 140);
+        assert_eq!(anim, 0);
+        let (seq, anim, _) = pick_infantry_draw(
+            seqs,
+            0,
+            false,
+            Some(InfantryStance {
+                deployed: true,
+                elapsed: 5,
+            }),
+        );
+        assert_eq!(seq.start, 140);
+        assert_eq!(anim, 0);
+        let (seq, anim, _) = pick_infantry_draw(
+            seqs,
+            0,
+            false,
+            Some(InfantryStance {
+                deployed: true,
+                elapsed: 6,
+            }),
+        );
+        assert_eq!(seq.start, 140);
+        assert_eq!(anim, 1);
+        // Absurd elapsed still bounded by Deployed length.
+        let (seq, anim, _) = pick_infantry_draw(
+            seqs,
+            0,
+            false,
+            Some(InfantryStance {
+                deployed: true,
+                elapsed: u32::MAX,
+            }),
+        );
+        assert_eq!(seq.start, 140);
+        assert!(anim < 3);
+        // Facing remap uses Deployed stride for distinct orientations.
+        assert_ne!(
+            sequence_frame(seq.start, seq.frames, seq.facing_mult, 0, anim, 0),
+            sequence_frame(seq.start, seq.frames, seq.facing_mult, 2, anim, 0)
+        );
+    }
+
+    #[test]
+    fn pick_infantry_undeploy_restore_and_missing_slots() {
+        let seqs = sample_brace_seqs();
+        // Undeploy mid-transition.
+        let (seq, anim, used) = pick_infantry_draw(
+            seqs,
+            0,
+            false,
+            Some(InfantryStance {
+                deployed: false,
+                elapsed: 2,
+            }),
+        );
+        assert!(!used);
+        assert_eq!(seq.start, 160);
+        assert_eq!(anim, 2);
+        // Complete Undeploy → Ready (still).
+        let (seq, anim, used) = pick_infantry_draw(
+            seqs,
+            0,
+            false,
+            Some(InfantryStance {
+                deployed: false,
+                elapsed: 5,
+            }),
+        );
+        assert!(!used);
+        assert_eq!(seq.start, 0);
+        assert_eq!(anim, 0);
+        // After Undeploy, walk + panic restore.
+        let (seq, anim, used) = pick_infantry_draw(
+            seqs,
+            3,
+            true,
+            Some(InfantryStance {
+                deployed: false,
+                elapsed: 20,
+            }),
+        );
+        assert!(used);
+        assert_eq!(seq.start, 56);
+        assert_eq!(anim, 2);
+        // Missing Deploy → jump straight to Deployed.
+        let mut no_deploy = seqs;
+        no_deploy.deploy = empty_seq();
+        let (seq, anim, _) = pick_infantry_draw(
+            no_deploy,
+            0,
+            false,
+            Some(InfantryStance {
+                deployed: true,
+                elapsed: 0,
+            }),
+        );
+        assert_eq!(seq.start, 140);
+        assert_eq!(anim, 0);
+        // Missing Deployed → Ready static fallback (even if a walk frame is posed).
+        let mut no_deployed = seqs;
+        no_deployed.deployed = empty_seq();
+        let (seq, anim, _) = pick_infantry_draw(
+            no_deployed,
+            3,
+            true,
+            Some(InfantryStance {
+                deployed: true,
+                elapsed: 10,
+            }),
+        );
+        assert_eq!(seq.start, 0);
+        assert_eq!(anim, 0);
+        assert_eq!(
+            stance_cache_parts(
+                InfantryStance {
+                    deployed: true,
+                    elapsed: 10,
+                },
+                seqs.deploy,
+                empty_seq(),
+                seqs.undeploy,
+            ),
+            None,
+            "missing Deployed must reuse ordinary Ready key"
+        );
+        // Missing Undeploy → immediate Ready/Walk.
+        let mut no_undeploy = seqs;
+        no_undeploy.undeploy = empty_seq();
+        let (seq, anim, _) = pick_infantry_draw(
+            no_undeploy,
+            2,
+            false,
+            Some(InfantryStance {
+                deployed: false,
+                elapsed: 0,
+            }),
+        );
+        assert_eq!(seq.start, 8);
+        assert_eq!(anim, 1);
+        // No stance → original fast path.
+        let (seq, anim, used) = pick_infantry_draw(seqs, 0, false, None);
+        assert!(!used);
+        assert_eq!(seq.start, 0);
+        assert_eq!(anim, 0);
+    }
+
+    #[test]
+    fn stance_cache_keys_bound_slots_without_elapsed() {
+        let seqs = sample_brace_seqs();
+        let deploy = seqs.deploy;
+        let deployed = seqs.deployed;
+        let undeploy = seqs.undeploy;
+        // Deploy start / end / Deployed share finite tags — never raw elapsed.
+        let d0 = stance_cache_parts(
+            InfantryStance {
+                deployed: true,
+                elapsed: 0,
+            },
+            deploy,
+            deployed,
+            undeploy,
+        );
+        let d_last = stance_cache_parts(
+            InfantryStance {
+                deployed: true,
+                elapsed: 3,
+            },
+            deploy,
+            deployed,
+            undeploy,
+        );
+        let s0 = stance_cache_parts(
+            InfantryStance {
+                deployed: true,
+                elapsed: 4,
+            },
+            deploy,
+            deployed,
+            undeploy,
+        );
+        let s1 = stance_cache_parts(
+            InfantryStance {
+                deployed: true,
+                elapsed: 6,
+            },
+            deploy,
+            deployed,
+            undeploy,
+        );
+        let s_huge = stance_cache_parts(
+            InfantryStance {
+                deployed: true,
+                elapsed: 10_000,
+            },
+            deploy,
+            deployed,
+            undeploy,
+        );
+        assert_eq!(d0, Some((STANCE_TAG_DEPLOY, 0)));
+        assert_eq!(d_last, Some((STANCE_TAG_DEPLOY, 3)));
+        assert_eq!(s0, Some((STANCE_TAG_DEPLOYED, 0)));
+        assert_eq!(s1, Some((STANCE_TAG_DEPLOYED, 1)));
+        assert_eq!(
+            s_huge,
+            Some((STANCE_TAG_DEPLOYED, (10_000usize - 4) / 2 % 3))
+        );
+        let k0 = sprite_cache_key_stance("E1", stance_pose(2, 0, false, None), d0);
+        let k_last = sprite_cache_key_stance("E1", stance_pose(2, 0, false, None), d_last);
+        let ks0 = sprite_cache_key_stance("E1", stance_pose(2, 0, false, None), s0);
+        assert!(k0.ends_with("|D0"));
+        assert!(k_last.ends_with("|D3"));
+        assert!(ks0.ends_with("|S0"));
+        assert_ne!(k0, k_last);
+        assert_ne!(k0, ks0);
+        assert!(!k0.contains("10000"));
+        assert!(!ks0.contains("|P"));
+        // Undeploy complete → ordinary path (no stance tag).
+        assert_eq!(
+            stance_cache_parts(
+                InfantryStance {
+                    deployed: false,
+                    elapsed: 5,
+                },
+                deploy,
+                deployed,
+                undeploy,
+            ),
+            None
+        );
+        // Distinct facings keep separate Deployed keys; Ready vs Panic still isolated.
+        let face0 = sprite_cache_key_stance(
+            "E1",
+            stance_pose(0, 0, false, None),
+            Some((STANCE_TAG_DEPLOYED, 1)),
+        );
+        let face2 = sprite_cache_key_stance(
+            "E1",
+            stance_pose(2, 0, false, None),
+            Some((STANCE_TAG_DEPLOYED, 1)),
+        );
+        assert_ne!(face0, face2);
+        let ready_key = sprite_cache_key("E1", stance_pose(2, 0, false, None));
+        let panic_key = sprite_cache_key("E1", stance_pose(2, 3, true, None));
+        assert_ne!(ready_key, panic_key);
+        assert!(panic_key.ends_with("|P"));
+        assert!(!ready_key.contains("|P"));
+        assert!(!ready_key.contains("|D"));
+        assert!(!ready_key.contains("|S"));
+        // Vehicle pose with a stance value must not grow infantry tags via ordinary writer.
+        let veh = sprite_cache_key_stance("MTNK", cache_pose(1, 0, 0, 0, None, None, false), None);
+        assert!(!veh.contains("|D"));
+        assert!(!veh.contains("|S"));
+        assert!(!veh.contains("|U"));
+        // Finite Deployed anim cardinality ≤ sequence length.
+        let mut seen = [false; 3];
+        for elapsed in 4u32..40 {
+            let tag = stance_cache_parts(
+                InfantryStance {
+                    deployed: true,
+                    elapsed,
+                },
+                deploy,
+                deployed,
+                undeploy,
+            )
+            .expect("deployed tag");
+            assert_eq!(tag.0, STANCE_TAG_DEPLOYED);
+            assert!(tag.1 < 3);
+            seen[tag.1] = true;
+        }
+        assert!(seen.iter().all(|&v| v));
+    }
+
+    #[test]
+    fn infantry_stance_types_hot_hit_multi_case_negative_and_ready() {
+        // Seeded types hit via key_buf (trim + uppercase) — no resolve, no new map keys.
+        let seqs = sample_brace_seqs();
+        let mut art = test_art(Ini::default(), Ini::default());
+        art.types.insert(
+            "E1".into(),
+            Some(TypeArt {
+                kind: TypeKind::Infantry {
+                    shp: "e1.shp".into(),
+                    shadow_start: 0,
+                    ready: seqs.ready,
+                    walk: seqs.walk,
+                    panic: seqs.panic,
+                    deploy: seqs.deploy,
+                    deployed: seqs.deployed,
+                    undeploy: seqs.undeploy,
+                },
+            }),
+        );
+        art.types.insert("GONE".into(), None);
+        let before = art.types.len();
+        let deploy_pose = stance_pose(
+            2,
+            0,
+            false,
+            Some(InfantryStance {
+                deployed: true,
+                elapsed: 1,
+            }),
+        );
+        // Multi-case / whitespace ids share the same brace sequences.
+        for id in ["E1", "e1", " E1 ", "e1\t"] {
+            assert_eq!(
+                infantry_brace_seqs_from_types(&mut art, id),
+                TypesBraceHit::Hit(seqs.deploy, seqs.deployed, seqs.undeploy),
+                "hot hit id {id:?}"
+            );
+            let tag = stance_cache_parts(
+                deploy_pose.stance.expect("stance"),
+                seqs.deploy,
+                seqs.deployed,
+                seqs.undeploy,
+            );
+            assert_eq!(tag, Some((STANCE_TAG_DEPLOY, 1)));
+            // key_buf holds normalized id after lookup; sprite writer clears and reuses it.
+            assert_eq!(art.key_buf, "E1");
+            write_sprite_cache_key(&mut art.key_buf, id, deploy_pose, tag);
+            assert!(art.key_buf.starts_with("E1|"));
+            assert!(art.key_buf.ends_with("|D1"));
+        }
+        assert_eq!(art.types.len(), before, "hot hits must not grow types");
+        // Negative cache: present None → Negative, never treated as miss.
+        assert_eq!(
+            infantry_brace_seqs_from_types(&mut art, "gone"),
+            TypesBraceHit::Negative
+        );
+        assert_eq!(
+            infantry_brace_seqs_from_types(&mut art, "Gone"),
+            TypesBraceHit::Negative
+        );
+        assert_eq!(art.types.len(), before);
+        // True miss stays Miss so caller may resolve once.
+        assert_eq!(
+            infantry_brace_seqs_from_types(&mut art, "e2"),
+            TypesBraceHit::Miss
+        );
+        // Finite Deploy frames then Deployed loop; Undeploy end → Ready ordinary.
+        let (seq, anim, _) = pick_infantry_draw(
+            seqs,
+            0,
+            false,
+            Some(InfantryStance {
+                deployed: true,
+                elapsed: 0,
+            }),
+        );
+        assert_eq!((seq.start, anim), (100, 0));
+        let (seq, anim, _) = pick_infantry_draw(
+            seqs,
+            0,
+            false,
+            Some(InfantryStance {
+                deployed: true,
+                elapsed: 4,
+            }),
+        );
+        assert_eq!((seq.start, anim), (140, 0));
+        let (seq, anim, used) = pick_infantry_draw(
+            seqs,
+            0,
+            false,
+            Some(InfantryStance {
+                deployed: false,
+                elapsed: 5,
+            }),
+        );
+        assert!(!used);
+        assert_eq!((seq.start, anim), (0, 0), "retract done → Ready");
+        assert_eq!(
+            stance_cache_parts(
+                InfantryStance {
+                    deployed: false,
+                    elapsed: 5,
+                },
+                seqs.deploy,
+                seqs.deployed,
+                seqs.undeploy,
+            ),
+            None
+        );
+        // Missing Deployed → Ready fallback matches empty-seq pick.
+        let mut missing = seqs;
+        missing.deployed = empty_seq();
+        let (seq, anim, _) = pick_infantry_draw(
+            missing,
+            2,
+            true,
+            Some(InfantryStance {
+                deployed: true,
+                elapsed: 9,
+            }),
+        );
+        assert_eq!((seq.start, anim), (0, 0));
+        assert_eq!(
+            stance_cache_parts(
+                InfantryStance {
+                    deployed: true,
+                    elapsed: 9,
+                },
+                missing.deploy,
+                missing.deployed,
+                missing.undeploy,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn infantry_sequence_keeps_authored_deploy_triple_fields() {
+        // Authored triple values stay as parsed — no material-name hardcode.
+        let art = Ini::parse(
+            b"[GI]\nSequence=GISequence\n[GISequence]\nReady=0,1,1\nWalk=8,6,6\n\
+Deploy=300,15,0\nDeployed=292,1,1\nUndeploy=276,2,2\n",
+        )
+        .expect("ini");
+        let seqs = infantry_sequence(&art, "GI", 512);
+        assert_eq!(seqs.deploy, parse_seq("300,15,0"));
+        assert_eq!(seqs.deployed, parse_seq("292,1,1"));
+        assert_eq!(seqs.undeploy, parse_seq("276,2,2"));
+        let (seq, anim, _) = pick_infantry_draw(
+            seqs,
+            0,
+            false,
+            Some(InfantryStance {
+                deployed: true,
+                elapsed: 0,
+            }),
+        );
+        assert_eq!(seq.start, 300);
+        assert_eq!(anim, 0);
+        let (seq, anim, _) = pick_infantry_draw(
+            seqs,
+            0,
+            false,
+            Some(InfantryStance {
+                deployed: true,
+                elapsed: 15,
+            }),
+        );
+        assert_eq!(seq.start, 292);
+        assert_eq!(anim, 0);
+        let (seq, anim, _) = pick_infantry_draw(
+            seqs,
+            0,
+            false,
+            Some(InfantryStance {
+                deployed: false,
+                elapsed: 1,
+            }),
+        );
+        assert_eq!(seq.start, 276);
+        assert_eq!(anim, 1);
+        let (seq, anim, _) = pick_infantry_draw(
+            seqs,
+            0,
+            false,
+            Some(InfantryStance {
+                deployed: false,
+                elapsed: 2,
+            }),
+        );
+        assert_eq!(seq.start, 0);
+        assert_eq!(anim, 0);
     }
 
     #[test]

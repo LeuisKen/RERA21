@@ -1,6 +1,7 @@
 //! Infantry deploy / brace stance: stash secondary weapon + ballistics and swap with primary.
 //! Non-area DeployFire infantry (E1/GGI). Parent owns `Agent::stance`, move-site `leave_stance`,
 //! and match/web wiring. Area-fire deploy loops stay out of this module.
+//! Successful swaps record the absolute battle tick so native render can age Deploy / Undeploy.
 
 use alloc::boxed::Box;
 
@@ -9,13 +10,25 @@ use super::{
     maneuvers::Maneuver,
 };
 
+/// Strongly typed infantry deploy / undeploy age for native render consumers.
+///
+/// `elapsed` is whole sim ticks since the last successful stance swap (0 on that tick).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct InfantryStance {
+    pub deployed: bool,
+    pub elapsed: u32,
+}
+
 /// Stashed alternate weapon / ballistics for a brace-capable infantry unit.
 /// `deployed` is true while the alternate profile occupies the primary slots.
+/// `switched_at` is the absolute [`Battle::tick`] of the last successful swap;
+/// `None` until the first successful toggle / leave swap (configure starts empty).
 #[derive(Clone, Debug)]
 pub(super) struct Stance {
     weapon: WeaponSpec,
     ballistics: Ballistics,
     deployed: bool,
+    switched_at: Option<u32>,
 }
 
 impl Battle {
@@ -49,6 +62,7 @@ impl Battle {
             weapon: secondary,
             ballistics: stash_ballistics,
             deployed: false,
+            switched_at: None,
         }));
         true
     }
@@ -94,6 +108,23 @@ impl Battle {
         }
     }
 
+    /// Living infantry that has successfully swapped stance at least once.
+    /// Missing / dead / non-infantry / never swapped → `None`. Age is sim ticks
+    /// since that last successful swap (0 on the swap tick); no wall clock.
+    pub fn infantry_stance(&self, id: u32) -> Option<InfantryStance> {
+        let i = self.index_of(id)?;
+        let u = self.units[i];
+        if u.hp <= 0 || u.kind != KIND_INFANTRY {
+            return None;
+        }
+        let stance = self.agents[i].stance.as_ref()?;
+        let switched_at = stance.switched_at?;
+        Some(InfantryStance {
+            deployed: stance.deployed,
+            elapsed: self.tick.saturating_sub(switched_at),
+        })
+    }
+
     /// True when a living player infantry has brace stance and is not mind-controlled.
     /// Used to classify DeploySelected toggle candidates from shared pre-exec state.
     pub fn can_toggle_stance(&self, id: u32) -> bool {
@@ -134,7 +165,10 @@ impl Battle {
     }
 
     /// Swap primary weapon + primary ballistics with the stance stash; flip `deployed`.
+    /// Records the current battle tick once so Deploy / Undeploy age resets here only
+    /// (explicit toggle and move-site leave); repeated leave on an undeployed unit is a no-op.
     fn swap_stance_at(&mut self, i: usize) {
+        let tick = self.tick;
         let agent = &mut self.agents[i];
         let Some(mut stance) = agent.stance.take() else {
             return;
@@ -148,6 +182,7 @@ impl Battle {
         stance.weapon = current;
         core::mem::swap(&mut agent.ballistics[0], &mut stance.ballistics);
         stance.deployed = !stance.deployed;
+        stance.switched_at = Some(tick);
         // Stance change cancels a committed burst; fire cooldown stays (caller / toggle).
         agent.burst = Default::default();
         agent.stance = Some(stance);
@@ -522,5 +557,245 @@ mod tests {
             b.agents[b.index_of(1).unwrap()].order,
             Order::Idle
         ));
+    }
+
+    #[test]
+    fn infantry_stance_single_unit_records_swap_age() {
+        let mut b = Battle::new(
+            6,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                u(9, SIDE_ENEMY, KIND_INFANTRY, 5, 3),
+            ],
+            open_map(6, 4),
+        );
+        ready_brace(&mut b, 1);
+        assert_eq!(b.infantry_stance(1), None, "configure starts empty");
+
+        assert!(b.toggle_stance(1));
+        assert_eq!(
+            b.infantry_stance(1),
+            Some(InfantryStance {
+                deployed: true,
+                elapsed: 0
+            })
+        );
+        assert!(b.is_deployed(1));
+        assert_eq!(primary_damage(&b, 1), 25);
+
+        b.tick();
+        assert_eq!(
+            b.infantry_stance(1),
+            Some(InfantryStance {
+                deployed: true,
+                elapsed: 1
+            })
+        );
+        b.tick();
+        assert_eq!(
+            b.infantry_stance(1),
+            Some(InfantryStance {
+                deployed: true,
+                elapsed: 2
+            })
+        );
+    }
+
+    #[test]
+    fn infantry_stance_rapid_toggles_reset_elapsed() {
+        let mut b = Battle::new(
+            6,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                u(9, SIDE_ENEMY, KIND_INFANTRY, 5, 3),
+            ],
+            open_map(6, 4),
+        );
+        ready_brace(&mut b, 1);
+
+        // Toggle must neither reset nor inflate fire cooldown (equality, not a zero prior).
+        let cool0 = b.agents[b.index_of(1).unwrap()].cooldown;
+        assert!(b.toggle_stance(1));
+        assert_eq!(b.agents[b.index_of(1).unwrap()].cooldown, cool0);
+        b.tick();
+        b.tick();
+        assert_eq!(
+            b.infantry_stance(1),
+            Some(InfantryStance {
+                deployed: true,
+                elapsed: 2
+            })
+        );
+
+        let cool1 = b.agents[b.index_of(1).unwrap()].cooldown;
+        assert!(b.toggle_stance(1));
+        assert_eq!(b.agents[b.index_of(1).unwrap()].cooldown, cool1);
+        assert_eq!(
+            b.infantry_stance(1),
+            Some(InfantryStance {
+                deployed: false,
+                elapsed: 0
+            })
+        );
+        assert_eq!(primary_damage(&b, 1), 10);
+
+        b.tick();
+        // Non-zero cooldown must survive the swap while the primary profile flips.
+        let i = b.index_of(1).unwrap();
+        b.agents[i].cooldown = 12;
+        let cool2 = b.agents[i].cooldown;
+        assert!(cool2 > 0);
+        assert!(b.toggle_stance(1));
+        assert_eq!(b.agents[b.index_of(1).unwrap()].cooldown, cool2);
+        assert_eq!(
+            b.infantry_stance(1),
+            Some(InfantryStance {
+                deployed: true,
+                elapsed: 0
+            })
+        );
+        assert_eq!(primary_damage(&b, 1), 25);
+        assert_eq!(primary_anim_prefix(&b, 1), *b"SECOND\0");
+    }
+
+    #[test]
+    fn infantry_stance_move_undeploy_resets_age_repeat_leave_does_not() {
+        let mut b = Battle::new(
+            6,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                u(9, SIDE_ENEMY, KIND_INFANTRY, 5, 3),
+            ],
+            open_map(6, 4),
+        );
+        ready_brace(&mut b, 1);
+        assert!(b.toggle_stance(1));
+        b.tick();
+        b.tick();
+        assert_eq!(
+            b.infantry_stance(1),
+            Some(InfantryStance {
+                deployed: true,
+                elapsed: 2
+            })
+        );
+
+        b.move_to(&[1], 4, 1);
+        assert!(!b.is_deployed(1));
+        assert_eq!(
+            b.infantry_stance(1),
+            Some(InfantryStance {
+                deployed: false,
+                elapsed: 0
+            }),
+            "move-site leave is a successful swap"
+        );
+        assert_eq!(primary_damage(&b, 1), 10);
+
+        b.tick();
+        assert_eq!(
+            b.infantry_stance(1),
+            Some(InfantryStance {
+                deployed: false,
+                elapsed: 1
+            })
+        );
+
+        // Already undeployed: leave must not restart Deploy / Undeploy age.
+        let i = b.index_of(1).unwrap();
+        b.leave_stance(i);
+        b.leave_stance(i);
+        assert_eq!(
+            b.infantry_stance(1),
+            Some(InfantryStance {
+                deployed: false,
+                elapsed: 1
+            }),
+            "repeat leave must not restart animation age"
+        );
+    }
+
+    #[test]
+    fn infantry_stance_idle_advances_and_rejects_invalid() {
+        let mut b = Battle::new(
+            8,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                u(2, SIDE_PLAYER, KIND_TANK, 2, 1),
+                u(3, SIDE_ENEMY, KIND_INFANTRY, 3, 1),
+                u(4, SIDE_PLAYER, KIND_INFANTRY, 4, 1),
+                u(9, SIDE_ENEMY, KIND_INFANTRY, 7, 3),
+            ],
+            open_map(8, 4),
+        );
+        ready_brace(&mut b, 1);
+        ready_brace(&mut b, 3);
+        assert!(b.configure(2, dual_infantry()));
+        assert!(b.configure(4, dual_infantry()));
+
+        assert_eq!(b.infantry_stance(1), None);
+        assert_eq!(b.infantry_stance(99), None);
+        assert_eq!(b.infantry_stance(2), None, "non-infantry");
+        assert_eq!(b.infantry_stance(3), None, "enemy never swapped");
+        assert_eq!(b.infantry_stance(4), None, "no stance box");
+
+        assert!(b.toggle_stance(1));
+        for _ in 0..5 {
+            b.tick();
+        }
+        assert_eq!(
+            b.infantry_stance(1),
+            Some(InfantryStance {
+                deployed: true,
+                elapsed: 5
+            })
+        );
+        assert!(b.is_deployed(1));
+        assert_eq!(primary_damage(&b, 1), 25);
+
+        let dead = b.index_of(1).unwrap();
+        b.units[dead].hp = 0;
+        // Living-only view blanks; slot query still sees the braced stash until cull.
+        assert_eq!(b.infantry_stance(1), None, "dead after swap");
+        assert!(b.is_deployed(1), "is_deployed reads slot, not alive filter");
+        assert!(
+            b.agents[dead]
+                .stance
+                .as_ref()
+                .is_some_and(|s| s.deployed && s.switched_at.is_some()),
+            "stance slot retained while corpse present"
+        );
+        assert!(!b.can_toggle_stance(1));
+        assert!(!b.toggle_stance(1), "dead cannot toggle");
+        assert_eq!(
+            primary_damage(&b, 1),
+            25,
+            "dead toggle must not swap weapons"
+        );
+        // Clear any prior auto-engage so rejection of new orders is unambiguous.
+        b.agents[dead].order = Order::Idle;
+        b.move_to(&[1], 6, 1);
+        b.attack(&[1], 9);
+        assert!(
+            matches!(b.agents[dead].order, Order::Idle),
+            "dead cannot take move/attack orders"
+        );
+        assert_eq!(
+            b.index_of(1),
+            Some(dead),
+            "corpse still indexed before cull"
+        );
+
+        // Normal tick cull removes the entity; slot queries then miss.
+        b.tick();
+        assert_eq!(b.index_of(1), None, "culled after one tick");
+        assert_eq!(b.infantry_stance(1), None);
+        assert!(!b.is_deployed(1));
+        assert!(!b.can_toggle_stance(1));
+        assert!(!b.toggle_stance(1));
     }
 }

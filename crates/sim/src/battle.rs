@@ -39,6 +39,7 @@ pub use gattling::{SpinProfile, SpinStage};
 pub use naval::NavalProfile;
 pub use projectiles::Ballistics;
 pub use sorties::AirLaunch;
+pub use stance::InfantryStance;
 
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};

@@ -30,7 +30,7 @@ use crate::mission::{Arrival, Mission, MissionStatus, Sections as MissionSection
 use crate::rules::{Rules, Techno};
 
 pub use factory::{Card, Current, Power, QueueView};
-pub use rera21_sim::battle::OrderTarget;
+pub use rera21_sim::battle::{InfantryStance, OrderTarget};
 
 const MIN_SIZE: i32 = 1;
 const MAX_SIZE: i32 = 2048;

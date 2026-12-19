@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 use base64::Engine;
-use rera21_match::battle::{BattleResponse, BattleSession, Card, ShotDto, UnitDto};
+use rera21_match::battle::{BattleResponse, BattleSession, Card, InfantryStance, ShotDto, UnitDto};
 
 use crate::art::{Art, SpritePose};
 use crate::canvas::{Canvas, Image};
@@ -501,6 +501,8 @@ fn unit_sprite<'a>(
     let (facing, chassis_yaw32) = unit_body_facing(session, unit, pose);
     // Panic only for moving infantry that need it; session already gates shroud.
     let panicked = infantry_move_panicked(session, unit, pose);
+    // Deploy / undeploy age: infantry + session only; includes undeploy (deployed=false).
+    let stance = unit_infantry_stance(session, unit);
     art.sprite_pose(
         lib,
         type_id,
@@ -512,6 +514,7 @@ fn unit_sprite<'a>(
             turret_yaw32: turret_yaw,
             chassis_yaw32,
             panicked,
+            stance,
         },
     )
 }
@@ -524,6 +527,18 @@ fn infantry_move_panicked(session: Option<&BattleSession>, unit: &UnitDto, pose:
         return false;
     }
     session.is_some_and(|s| s.unit_panicked(unit.id))
+}
+
+/// Deploy / undeploy age for the shared draw + hover sprite path.
+///
+/// Non-infantry and missing session skip the query (no roster scan). When a session
+/// exists, forwards [`BattleSession::infantry_stance`] so undeploy transitions
+/// (`deployed == false`) still reach [`SpritePose`].
+fn unit_infantry_stance(session: Option<&BattleSession>, unit: &UnitDto) -> Option<InfantryStance> {
+    if unit.kind != KIND_INFANTRY {
+        return None;
+    }
+    session.and_then(|s| s.infantry_stance(unit.id))
 }
 
 fn hoverable_unit(unit: &UnitDto) -> bool {
@@ -1639,6 +1654,145 @@ mod tests {
             resolve_body_facing(KIND_INFANTRY, 2, Some(90 * 32)),
             (6, None),
             "turn overlay must remain after panic wiring"
+        );
+    }
+
+    #[test]
+    fn unit_infantry_stance_routes_infantry_session_only() {
+        // Draw + hover share unit_sprite → unit_infantry_stance; no roster scan.
+        let infantry = unit(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0, "GI");
+        let vehicle = unit(2, SIDE_PLAYER, KIND_VEHICLE, 1, 0, "MTNK");
+        let base = unit(3, SIDE_PLAYER, KIND_BASE, 2, 0, "GACNST");
+        // No session → never invent stance for any kind.
+        assert_eq!(unit_infantry_stance(None, &infantry), None);
+        assert_eq!(unit_infantry_stance(None, &vehicle), None);
+        assert_eq!(unit_infantry_stance(None, &base), None);
+
+        let mut session = BattleSession::new();
+        // Remote living enemy keeps the match open so DeploySelected can expand / pack.
+        let start = serde_json::json!({
+            "op": "start",
+            "profileId": "ra2",
+            "width": 10,
+            "height": 8,
+            "blocked": [],
+            "faction": 0,
+            "rules": {
+                "InfantryTypes": [["0", "GI"]],
+                "VehicleTypes": [["0", "HTK"]],
+                "BuildingTypes": [["0", "GACNST"]],
+                "GI": [
+                    ["Strength", "125"],
+                    ["Speed", "4"],
+                    ["Sight", "5"],
+                    ["Armor", "none"],
+                    ["Primary", "M60"],
+                    ["Secondary", "Para"],
+                    ["Deployer", "yes"],
+                    ["DeployFire", "yes"]
+                ],
+                "HTK": [
+                    ["Strength", "300"],
+                    ["Speed", "6"],
+                    ["Sight", "6"],
+                    ["Armor", "heavy"],
+                    ["Primary", "105mm"]
+                ],
+                "GACNST": [
+                    ["Strength", "1000"],
+                    ["Cost", "5000"],
+                    ["Power", "0"],
+                    ["Sight", "8"],
+                    ["Armor", "concrete"],
+                    ["Factory", "BuildingType"],
+                    ["ConstructionYard", "yes"],
+                    ["Owner", "British,French,Germans,Americans,Alliance"],
+                    ["TechLevel", "-1"]
+                ],
+                "M60": [
+                    ["Damage", "15"],
+                    ["Range", "4"],
+                    ["ROF", "20"],
+                    ["Warhead", "SA"]
+                ],
+                "Para": [
+                    ["Damage", "20"],
+                    ["Range", "5"],
+                    ["ROF", "40"],
+                    ["Warhead", "SA"]
+                ],
+                "105mm": [
+                    ["Damage", "40"],
+                    ["Range", "4"],
+                    ["ROF", "40"],
+                    ["Warhead", "AP"]
+                ],
+                "SA": [["Verses", "100%,100%,100%,50%,25%,100%,100%,100%,100%,100%,100%"]],
+                "AP": [["Verses", "20%,20%,20%,80%,100%,100%,10%,100%,50%,100%,100%"]]
+            },
+            "types": { "1": "GI", "2": "HTK", "4": "GI", "9": "GACNST" },
+            "units": [
+                {"id": 1, "side": 0, "kind": 0, "x": 2, "y": 2, "hp": 100},
+                {"id": 2, "side": 0, "kind": 1, "x": 4, "y": 3, "hp": 240},
+                {"id": 4, "side": 1, "kind": 0, "x": 9, "y": 7, "hp": 100},
+                {"id": 9, "side": 0, "kind": 2, "x": 0, "y": 0, "hp": 800}
+            ]
+        });
+        let started = session.handle(&serde_json::to_vec(&start).unwrap());
+        assert!(
+            matches!(started, BattleResponse::State { .. }),
+            "{started:?}"
+        );
+        if let BattleResponse::State { winner, .. } = &started {
+            assert!(winner.is_none(), "remote enemy must keep the match open");
+        }
+
+        // Pre-swap and non-infantry stay None through the shared entry.
+        assert_eq!(unit_infantry_stance(Some(&session), &infantry), None);
+        assert_eq!(unit_infantry_stance(Some(&session), &vehicle), None);
+        assert_eq!(unit_infantry_stance(Some(&session), &base), None);
+
+        let expanded = session.handle(
+            &serde_json::to_vec(&serde_json::json!({"op": "deploySelected", "ids": [1, 2]}))
+                .unwrap(),
+        );
+        assert!(
+            matches!(expanded, BattleResponse::State { .. }),
+            "{expanded:?}"
+        );
+        assert_eq!(
+            unit_infantry_stance(Some(&session), &infantry),
+            Some(InfantryStance {
+                deployed: true,
+                elapsed: 0
+            }),
+            "draw path must see deploy age"
+        );
+        assert_eq!(
+            unit_infantry_stance(Some(&session), &vehicle),
+            None,
+            "vehicle must not query stance"
+        );
+
+        // Undeploy transition: deployed_snapshot clears, but SpritePose still gets age.
+        let packed = session.handle(
+            &serde_json::to_vec(&serde_json::json!({"op": "deploySelected", "ids": [1]})).unwrap(),
+        );
+        let BattleResponse::State {
+            deployed, winner, ..
+        } = &packed
+        else {
+            panic!("expected state, got {packed:?}");
+        };
+        assert!(winner.is_none(), "toggle path must stay playable");
+        assert!(deployed.as_ref().is_none_or(|ids| !ids.contains(&1)));
+        assert_eq!(
+            unit_infantry_stance(Some(&session), &infantry),
+            Some(InfantryStance {
+                deployed: false,
+                elapsed: 0
+            }),
+            "undeploy transition must reach SpritePose"
         );
     }
 
