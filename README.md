@@ -8,6 +8,8 @@
 
 2026.12.19 开发中截图
 <img width="2034" height="1532" alt="image" src="https://github.com/user-attachments/assets/5b7ddf0a-3bc6-4999-969a-2c8872b0358a" />
+<img width="1224" height="910" alt="image" src="https://github.com/user-attachments/assets/6f8796df-9aad-47c2-910a-3de8cc65be9d" />
+
 
 
 **Can I play it yet?** You can try skirmishes in the native macOS client with game files you own or have permission to use. Campaign support is in progress. Live multiplayer is unavailable.
