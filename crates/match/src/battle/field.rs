@@ -541,6 +541,7 @@ fn bind_rad_site_warhead(battle: &mut Battle, rules: Option<&Rules>) {
         verses[i] = v;
     }
     battle.set_rad_site_warhead(verses, wh.radiation);
+    battle.set_site_death(wh.infantry_death);
 }
 
 fn ambient_from_rules(rules: Option<&Rules>) -> (u16, u16) {

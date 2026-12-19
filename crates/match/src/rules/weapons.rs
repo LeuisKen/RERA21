@@ -41,6 +41,9 @@ pub struct WeaponFlags {
 /// Warhead combat / special flags resolved once per named warhead.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WarheadProfile {
+    /// Infantry death sequence selected by the killing warhead.
+    pub infantry_death: u8,
+    pub impact_anim: [u8; 16],
     pub name: String,
     pub verses: Vec<i32>,
     pub affects_allies: bool,
@@ -355,6 +358,11 @@ fn parse_warhead(lookup: &SectionIndex<'_>, id: &str) -> WarheadProfile {
         .unwrap_or(1000)
         .clamp(0, i32::from(u16::MAX)) as u16;
     WarheadProfile {
+        infantry_death: lookup
+            .value(id, "InfDeath")
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0),
+        impact_anim: super::parse_anim_list_first(lookup.value(id, "AnimList").unwrap_or("")),
         name: id.to_string(),
         verses,
         affects_allies: parse_bool(lookup.value(id, "AffectsAllies").unwrap_or("yes"), true),
@@ -691,6 +699,22 @@ mod tests {
             );
         }
         map
+    }
+
+    #[test]
+    fn death_and_impact_are_selected_by_warhead() {
+        let ini = sections(&[
+            ("Warheads", &[("0", "Site"), ("1", "Charge"), ("2", "Plain")]),
+            ("Site", &[("InfDeath", "7")]),
+            ("Charge", &[("InfDeath", "6"), ("AnimList", "FLASH,SMOKE")]),
+            ("Plain", &[("Verses", "100%")]),
+        ]);
+        let rules = Rules::new(&ini);
+        assert_eq!(rules.weapons.warhead("Site").unwrap().infantry_death, 7);
+        assert_eq!(rules.weapons.warhead("Plain").unwrap().infantry_death, 0);
+        let charge = rules.weapons.warhead("Charge").unwrap();
+        assert_eq!(charge.infantry_death, 6);
+        assert!(charge.impact_anim[..5].eq_ignore_ascii_case(b"FLASH"));
     }
 
     #[test]

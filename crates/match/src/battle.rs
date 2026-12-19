@@ -54,7 +54,7 @@ pub use opening::{
     plan_opening_at, reorder_starts_farthest,
 };
 pub use settlement::{ExitKind, LifeEvent};
-pub use rera21_sim::battle::{InfantryStance, OrderTarget};
+pub use rera21_sim::battle::{CombatVisual, CombatVisualKind, InfantryStance, OrderTarget};
 /// Deterministic draw used by openings and local country fills.
 pub use rera21_sim::time::random::Random;
 
@@ -506,6 +506,7 @@ struct UnitMeta {
 /// One live battle per match instance. Failed `start` keeps the previous fight.
 pub struct BattleSession {
     battle: Option<Battle>,
+    visuals: Vec<(CombatVisual, Option<String>)>,
     /// Profile economy flag retained for every snapshot after a successful start.
     stock: bool,
     width: i32,
@@ -573,6 +574,7 @@ impl Default for BattleSession {
     fn default() -> Self {
         Self {
             battle: None,
+            visuals: Vec::new(),
             stock: false,
             width: 0,
             height: 0,
@@ -1003,6 +1005,13 @@ impl BattleSession {
 
     pub fn radiation_at(&self, x: i32, y: i32) -> u16 {
         self.battle.as_ref().map_or(0, |b| b.rad_level_at(x, y))
+    }
+
+    pub fn charge_animation(&self) -> Option<&str> {
+        let rules = self.rules.as_ref()?;
+        let animation = &rules.warhead(&rules.general.combat.ivan_warhead)?.impact_anim;
+        let name = core::str::from_utf8(animation).ok()?.trim_end_matches('\0');
+        (!name.is_empty()).then_some(name)
     }
 
     pub fn charge_duration(&self) -> u32 {
@@ -1619,6 +1628,7 @@ impl BattleSession {
         let allow_pause = profile.module.opening.allow_pause && !req.campaign;
 
         self.battle = Some(prepared);
+        self.visuals.clear();
         self.stock = stock;
         self.width = req.width;
         self.height = req.height;
@@ -1675,6 +1685,7 @@ impl BattleSession {
         }
         // Bound presentation events even when the host does not consume them.
         drop(self.drain_doorway_births());
+        self.visuals.clear();
         // Locked at batch entry: drop selected for the whole step so unlock mid-batch
         // (action 47) cannot apply a selection injected while locked.
         let selected: &[u32] = if self.mission.as_ref().is_some_and(Mission::input_locked) {
@@ -1863,9 +1874,26 @@ impl BattleSession {
         }
     }
 
-    fn collect_tick_fx(&self, shots: &mut Vec<ShotDto>, impacts: &mut Vec<ShotDto>) {
+    /// Drain only the last step batch. Each event carries its original tick
+    /// even when the client advances several ticks between presentations.
+    pub fn drain_combat_visuals(&mut self) -> impl Iterator<Item = (CombatVisual, Option<String>)> + '_ {
+        self.visuals.drain(..)
+    }
+
+    fn collect_tick_fx(&mut self, shots: &mut Vec<ShotDto>, impacts: &mut Vec<ShotDto>) {
         let battle = self.battle.as_ref().expect("session present");
         let vision = self.vision.as_ref();
+        for &event in battle.combat_visuals() {
+            if vision.is_some_and(|v| !v.is_explored(event.x, event.y)) {
+                continue;
+            }
+            let name = match event.kind {
+                CombatVisualKind::ChargeBlast => self.charge_animation().map(str::to_owned),
+                CombatVisualKind::InfantryDeath(1 | 2) => self.unit_meta.get(&event.target).and_then(|m| m.type_id.clone()),
+                _ => None,
+            };
+            self.visuals.push((event, name));
+        }
         append_visible_fx(shots, battle.shots(), battle, vision, shroud_shot);
         append_visible_fx(impacts, battle.impacts(), battle, vision, shroud_impact);
     }

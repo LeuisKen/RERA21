@@ -77,6 +77,7 @@ pub fn draw(
     fog: &mut Fog,
     session: Option<&BattleSession>,
 ) -> Option<u32> {
+    art.reset_effect_report();
     decor.draw_lit(c, land, cam, state, crate::lighting::FrameLight::new(session));
 
     let Some(snap) = Snapshot::from(state) else {
@@ -92,6 +93,7 @@ pub fn draw(
     // Living buildings sync lamps here (create / destroy / sell); map posts stay static.
     decor.draw_lights(c, land, cam, Some(state));
     draw_combat_fx(c, land, cam, &snap, art);
+    art.paint_combat(c, land, cam, snap.tick);
     if let Some(s) = session {
         hazards::draw_charges(c, lib, art, &snap, poses, s);
     }
@@ -247,6 +249,12 @@ fn draw_units(
             } else {
                 note_missing(&type_id);
             }
+        }
+
+        if drew && unit.kind == KIND_BASE && art.building_damaged(unit.hp, unit_hp_max(unit))
+            && unit_buildup(session, unit).is_none()
+        {
+            art.paint_damage_fires(c, lib, &type_id, unit.id, snap.tick, (pose.x, pose.y));
         }
 
         if !drew && !type_id.is_empty() && !is_synthetic(&type_id) {

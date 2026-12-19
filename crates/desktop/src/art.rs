@@ -1,6 +1,7 @@
 //! Unit/building artwork: SHP frames and VXL+HVA isometric soft-raster.
 
 mod building;
+mod effects;
 mod mining;
 
 use std::cell::RefCell;
@@ -287,7 +288,7 @@ impl BeamBag {
 
 /// Loads rules/art mapping and rasters unit sprites on demand.
 pub struct Art {
-    pub(crate) charge_frames: std::cell::OnceCell<Vec<Image>>,
+    effects: effects::Effects,
     /// Pulsed combat beams for the active battle (isolated per `Art`).
     pub(crate) beams: BeamBag,
     theater: TheaterInfo,
@@ -322,7 +323,7 @@ impl Art {
     #[cfg(test)]
     pub(crate) fn bare_beams_host() -> Self {
         Self {
-            charge_frames: Default::default(),
+            effects: Default::default(),
             beams: BeamBag::default(),
             idle_action_ticks: 0,
             shovel: mining::Shovel::default(),
@@ -375,7 +376,7 @@ impl Art {
         let palette = load_unit_palette(lib, &theater);
         let neutral_rgb = building::light_grey_rgb(&rules);
         let mut art = Self {
-            charge_frames: Default::default(),
+            effects: Default::default(),
             beams: BeamBag::default(),
             idle_action_ticks: idle_action_period_ticks(&rules),
             shovel: mining::Shovel::load(lib).unwrap_or_default(),
@@ -4336,7 +4337,7 @@ Idle1=56,15,0,W\nIdle2=71,14,0,E\n",
     fn test_art(rules: Ini, art_ini: Ini) -> Art {
         let neutral_rgb = building::light_grey_rgb(&rules);
         Art {
-            charge_frames: Default::default(),
+            effects: Default::default(),
             beams: BeamBag::default(),
             idle_action_ticks: idle_action_period_ticks(&rules),
             shovel: mining::Shovel::default(),

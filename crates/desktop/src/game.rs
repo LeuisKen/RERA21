@@ -408,6 +408,11 @@ impl Game {
         }
     }
 
+    pub(crate) fn drew_effect(&self, name: &str, first: usize) -> bool {
+        !self.in_shell() && !self.is_loading()
+            && self.art.as_ref().is_some_and(|art| art.drew_effect(name, first))
+    }
+
     /// Single-line acceptance JSON; built only here (never on the hot path).
     pub fn report(&self) -> String {
         let tick = self.tick();
@@ -492,6 +497,7 @@ impl Game {
             "orders":orders,
             "fieldAction":self.last_field_action,
             "charges":charges,
+            "drawnEffects": self.art.as_ref().map(Art::effect_report),
             "cursor":format!("{:?}",self.pointer_icon),
             "hoverTarget":self.body_hit.map(|(_,_,id)|id),
             "pointerArt":self.pointer.is_some(),
@@ -1138,6 +1144,9 @@ impl Game {
                 // Fast-forward may replace state several times before draw — retain beams now.
                 if let (Some(art), Some(land)) = (self.art.as_mut(), self.land.as_ref()) {
                     scene::retain_combat_beams(art, land, &resp);
+                    for (event, tid) in session.drain_combat_visuals() {
+                        art.note_combat(&self.lib, event, tid.as_deref());
+                    }
                 }
                 self.state = Some(resp);
                 self.message = None;

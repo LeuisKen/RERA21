@@ -52,6 +52,7 @@ pub fn run(cfg: Config) -> Result<(), String> {
         frames_limit,
         snapshot,
         capture_frames,
+        effect_captures: Vec::new(),
         presented: 0,
         frame_ms,
         sim_ms: Vec::new(),
@@ -93,6 +94,7 @@ struct App {
     snapshot: Option<PathBuf>,
     /// Zero-based frames to PNG after present; empty when capture is inactive.
     capture_frames: HashSet<u32>,
+    effect_captures: Vec<(String, usize)>,
     presented: u32,
     frame_ms: Vec<f64>,
     sim_ms: Vec<f64>,
@@ -132,6 +134,8 @@ enum ScriptKind {
     Report,
     /// Save this presented frame beside `--snapshot` as `{stem}-f{frame}.png`.
     Capture,
+    /// Arm a single capture for the first presentation at or past a clip frame.
+    CaptureEffect(String, usize),
 }
 
 impl App {
@@ -270,6 +274,11 @@ impl App {
                         self.presented,
                         self.game.report()
                     );
+                }
+                ScriptKind::CaptureEffect(name, first) => {
+                    if self.frames_limit.is_some() && self.snapshot.is_some() {
+                        self.effect_captures.push((name, first));
+                    }
                 }
                 ScriptKind::Capture => {
                     // Planned at startup; write happens after present succeeds.
@@ -489,11 +498,14 @@ impl App {
     }
 
     /// After a successful present: write `{stem}-f{presented}.png` when planned.
-    fn write_capture_if_needed(&self) -> Result<(), String> {
-        if self.capture_frames.is_empty() {
+    fn write_capture_if_needed(&mut self) -> Result<(), String> {
+        if self.capture_frames.is_empty() && self.effect_captures.is_empty() {
             return Ok(());
         }
-        if !self.capture_frames.contains(&self.presented) {
+        let before = self.effect_captures.len();
+        self.effect_captures
+            .retain(|(name, first)| !self.game.drew_effect(name, *first));
+        if before == self.effect_captures.len() && !self.capture_frames.contains(&self.presented) {
             return Ok(());
         }
         let Some(base) = self.snapshot.as_ref() else {
@@ -758,7 +770,7 @@ fn capture_frame_path(snapshot: &Path, frame: u32) -> PathBuf {
 }
 
 /// Unique capture frames when `--frames`/`--script`/`--snapshot` are all set; else empty.
-/// Duplicate same-frame lines merge; more than 32 unique frames is an error.
+/// Fixed frames merge. Each effect trigger reserves one additional PNG.
 fn plan_capture_frames(
     script: &[ScriptEvent],
     has_frames: bool,
@@ -768,12 +780,16 @@ fn plan_capture_frames(
         return Ok(HashSet::new());
     }
     let mut frames = HashSet::new();
+    let mut triggers = 0;
     for event in script {
-        if event.kind != ScriptKind::Capture {
-            continue;
+        match event.kind {
+            ScriptKind::Capture => {
+                frames.insert(event.frame);
+            }
+            ScriptKind::CaptureEffect(..) => triggers += 1,
+            _ => continue,
         }
-        frames.insert(event.frame);
-        if frames.len() > 32 {
+        if frames.len() + triggers > 32 {
             return Err("capture allows at most 32 frames".into());
         }
     }
@@ -858,6 +874,20 @@ fn parse_script_line(line: &str) -> Result<ScriptEvent, String> {
             Ok(ScriptEvent {
                 frame,
                 kind: ScriptKind::Report,
+            })
+        }
+        "capture-effect" => {
+            let name = parts.next().ok_or("missing clip name")?;
+            let first = parts
+                .next()
+                .and_then(|v| v.parse::<usize>().ok())
+                .ok_or("missing or invalid clip frame")?;
+            if parts.next().is_some() {
+                return Err("capture-effect takes a clip name and frame".into());
+            }
+            Ok(ScriptEvent {
+                frame,
+                kind: ScriptKind::CaptureEffect(name.to_owned(), first),
             })
         }
         "capture" => {
@@ -1013,6 +1043,20 @@ mod tests {
         assert!(matches!(script[1].kind, ScriptKind::Capture));
         assert_eq!(script[2].frame, 18);
         assert!(matches!(script[2].kind, ScriptKind::Capture));
+    }
+
+    #[test]
+    fn capture_effect_needs_a_clip_frame_and_shares_the_png_budget() {
+        let mut script = parse_script("2 capture-effect BURST 4\n").unwrap();
+        assert_eq!(script[0].kind, ScriptKind::CaptureEffect("BURST".into(), 4));
+        assert!(parse_script("0 capture-effect BURST").is_err());
+        assert!(parse_script("0 capture-effect BURST 0 file.png").is_err());
+        assert!(plan_capture_frames(&script, true, true).unwrap().is_empty());
+        for frame in 0..32 {
+            script.push(ScriptEvent { frame, kind: ScriptKind::Capture });
+        }
+        assert!(plan_capture_frames(&script, true, true).is_err());
+        assert!(plan_capture_frames(&script, false, true).unwrap().is_empty());
     }
 
     #[test]

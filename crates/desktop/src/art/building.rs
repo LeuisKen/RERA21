@@ -1119,7 +1119,7 @@ fn resolve_anim_art_config(
     default_shadow: bool,
 ) -> AnimArtConfig {
     let original = active_name.trim();
-    let mut visited = HashMap::new();
+    let mut visited = HashSet::new();
     let mut name = original.to_string();
     let mut image_stem = original.to_string();
     let mut use_theater = false;
@@ -1132,20 +1132,36 @@ fn resolve_anim_art_config(
     let mut reverse = false;
     let mut loop_count: i32 = -1; // building overlays typically loop; art may override
     let mut use_normal_light = false;
-    let mut saw_section = false;
+    let mut sections = Vec::new();
 
-    while !name.is_empty() {
-        let key = name.to_ascii_lowercase();
-        if visited.contains_key(&key) {
-            break;
-        }
-        visited.insert(key.clone(), ());
-
+    while !name.is_empty() && visited.insert(name.to_ascii_lowercase()) {
         let Some(section) = art_ini.section(&name) else {
             break;
         };
-        saw_section = true;
+        sections.push(section);
+        let image = section_get(Some(section), "Image")
+            .or_else(|| section_get(Some(section), "image"))
+            .map(str::trim)
+            .unwrap_or("");
+        if image.is_empty() || eq_ignore(image, "none") || eq_ignore(image, "null") {
+            break;
+        }
+        image_stem = image
+            .trim_end_matches(".shp")
+            .trim_end_matches(".SHP")
+            .to_string();
+        if image_stem.eq_ignore_ascii_case(&name) {
+            break;
+        }
+        if art_ini.section(&image_stem).is_none() {
+            break;
+        }
+        name = image_stem.clone();
+    }
 
+    // Shared sheets supply defaults. The selected overlay owns its frame
+    // range and can override the animation that names the underlying image.
+    for section in sections.into_iter().rev() {
         if flag_yes(section_get(Some(section), "Theater"))
             || flag_yes(section_get(Some(section), "theater"))
         {
@@ -1202,30 +1218,6 @@ fn resolve_anim_art_config(
         // Declaring the property selects independent animation lighting,
         // including an explicit false value. An absent key inherits the body.
         use_normal_light |= section.iter().any(|(k,_)| k.eq_ignore_ascii_case("UseNormalLight"));
-
-        let image = section_get(Some(section), "Image")
-            .or_else(|| section_get(Some(section), "image"))
-            .map(str::trim)
-            .unwrap_or("");
-        if image.is_empty() || eq_ignore(image, "none") || eq_ignore(image, "null") {
-            break;
-        }
-        image_stem = image
-            .trim_end_matches(".shp")
-            .trim_end_matches(".SHP")
-            .to_string();
-        if image_stem.eq_ignore_ascii_case(&name) {
-            break;
-        }
-        if art_ini.section(&image_stem).is_none() {
-            break;
-        }
-        name = image_stem.clone();
-    }
-
-    if !saw_section {
-        // No art subsection — keep authored name as image stem (buildup default shadow).
-        image_stem = original.to_string();
     }
 
     AnimArtConfig {
@@ -1787,6 +1779,26 @@ ActiveAnim=GLOW\n\
         assert_eq!(specs[1].y, -8);
         assert!(specs[1].pause_unpowered);
         assert!(specs[1].hide_unpowered);
+    }
+
+    #[test]
+    fn shared_sheet_keeps_the_selected_damage_sequence() {
+        let art = Ini::parse(
+            b"[PLANT_D]\nImage=PLANT_A\nStart=19\nLoopStart=19\nLoopEnd=37\nRate=300\n\
+              [PLANT_A]\nImage=PLANT_A\nStart=0\nLoopStart=0\nLoopEnd=18\nRate=150\nShadow=yes\n",
+        )
+        .unwrap();
+        let damaged = resolve_anim_art_config(&art, "PLANT_D", false);
+        let normal = resolve_anim_art_config(&art, "PLANT_A", false);
+        assert_eq!(damaged.image_stem, normal.image_stem);
+        assert!(damaged.has_shadow);
+        assert_eq!((damaged.start, damaged.rate), (Some(19), 300));
+        let healthy = resolve_anim_frame_range(&normal, 38);
+        let hit = resolve_anim_frame_range(&damaged, 38);
+        for tick in 0..120 {
+            assert!((0..18).contains(&anim_frame(healthy, tick)));
+            assert!((19..37).contains(&anim_frame(hit, tick)));
+        }
     }
 
     #[test]
@@ -3008,7 +3020,7 @@ ActiveAnim=GLOW\n\
         pal[5] = 20;
         let neutral_rgb = light_grey_rgb(&rules);
         Art {
-            charge_frames: Default::default(),
+            effects: Default::default(),
             beams: Default::default(),
             theater: super::super::theater_info("temperate"),
             rules,

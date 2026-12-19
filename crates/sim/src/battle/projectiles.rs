@@ -133,6 +133,7 @@ struct Flight {
     affects_allies: bool,
     /// Weapon slot used at fire time (warhead / impact profile).
     slot: u8,
+    infantry_death: u8,
     collision: ImpactCollision,
     wall: bool,
     wall_absolute: bool,
@@ -487,6 +488,7 @@ impl Battle {
             edge_1000: ballistics.edge_1000,
             affects_allies,
             slot,
+            infantry_death: self.warhead_effects(from_id, slot).infantry_death,
             collision,
             wall: impact.wall,
             wall_absolute: impact.wall_absolute,
@@ -594,6 +596,7 @@ impl Battle {
             edge_1000: ballistics.edge_1000,
             affects_allies: ballistics.affects_allies,
             slot: 0,
+            infantry_death: self.warhead_effects(from_id, 0).infantry_death,
             collision: ImpactCollision::None,
             wall: false,
             wall_absolute: false,
@@ -1013,6 +1016,7 @@ impl Battle {
             // First living→dead combat kill only; attacker is flight firer (splash included).
             // Mutual exclusion: already-dead victims skipped above; non-lethal skips here.
             if before > 0 && after <= 0 {
+                self.infantry_fell(vi, flight.infantry_death);
                 self.record_campaign_event(super::CampaignEvent::Destroyed {
                     id: victim_id,
                     attacker: flight.from_id,
@@ -1396,6 +1400,7 @@ impl Battle {
                 edge_1000: 1000,
                 affects_allies: false,
                 slot: parent.slot,
+                infantry_death: parent.infantry_death,
                 collision: ImpactCollision::None,
                 wall: false,
                 wall_absolute: false,
@@ -1458,6 +1463,7 @@ impl Battle {
                 edge_1000: 1000,
                 affects_allies: false,
                 slot: parent.slot,
+                infantry_death: parent.infantry_death,
                 collision: ImpactCollision::None,
                 wall: false,
                 wall_absolute: false,
@@ -3407,6 +3413,7 @@ mod tests {
         ));
         // Aim at empty bridge cell via inaccurate? Direct flight aim at bridge.
         let flight = Flight {
+            infantry_death: 1,
             due_tick: 0,
             from_id: 1,
             to_id: 2,

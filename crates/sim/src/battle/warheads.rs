@@ -27,6 +27,7 @@ use super::super::{
 /// Aligns with match `WarheadProfile` gates plus psychedelic (berserk).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct WarheadEffects {
+    pub infantry_death: u8,
     pub mind_control: bool,
     pub temporal: bool,
     pub parasite: bool,

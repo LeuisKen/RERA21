@@ -21,6 +21,7 @@ impl Battle {
         self.begin_wound_tick();
         self.tick = self.tick.saturating_add(1);
         self.shot_buf.clear();
+        self.combat_visuals.clear();
         self.launches.clear();
         self.demolitions.clear();
         // Pad ability rows for any append-only spawn that skipped insert hooks.

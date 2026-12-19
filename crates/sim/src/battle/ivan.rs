@@ -135,6 +135,7 @@ impl Battle {
         }
         let cx = self.units[ti].x;
         let cy = self.units[ti].y;
+        self.emit_visual(ti, super::CombatVisualKind::ChargeBlast);
         let profile = self.charge_profile();
         let spread = profile.spread_256;
         let edge = profile.edge_1000;
@@ -194,6 +195,7 @@ impl Battle {
             }
             self.push_campaign_health_change_pre_clear(id, vi, before, after, true);
             if before > 0 && after == 0 {
+                self.infantry_fell(vi, self.charge_death);
                 self.record_campaign_event(super::CampaignEvent::Destroyed { id, attacker });
                 let _ = self.abilities_note_kill(attacker, id, false);
             }
@@ -476,6 +478,12 @@ mod tests {
         let neighbor_before = b.units[b.index_of(3).unwrap()].hp;
         b.tick_status();
         assert!(!b.has_ivan_charge(2));
+        let mut blasts = b.combat_visuals().iter().filter(|e| {
+            e.kind == crate::battle::CombatVisualKind::ChargeBlast
+        });
+        let blast = blasts.next().unwrap();
+        assert_eq!((blast.target, blast.x, blast.y), (2, 2, 1));
+        assert!(blasts.next().is_none());
         let neighbor_after = b.index_of(3).map(|i| b.units[i].hp).unwrap_or(0);
         assert!(
             neighbor_after < neighbor_before,

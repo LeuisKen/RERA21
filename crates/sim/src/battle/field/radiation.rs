@@ -907,7 +907,10 @@ impl Battle {
                 }
                 // Source-free DoT through the shared HP / wound / destroy pipeline.
                 // Modifiers already applied once above — do not re-verse here.
-                let _ = self.power_damage(id, applied, 0, 0, true);
+                let dealt = self.power_damage(id, applied, 0, 0, true);
+                if dealt > 0 && self.units[ui].hp <= 0 {
+                    self.infantry_fell(ui, self.site_death);
+                }
             }
             self.field.radiation.scratch = victims;
         }
@@ -1058,6 +1061,39 @@ mod tests {
             20,
             "delay 0 reapplies full milliscale dose every tick after arm"
         );
+    }
+
+    #[test]
+    fn radiation_records_only_lethal_infantry_doses_before_culling() {
+        use crate::battle::CombatVisualKind;
+        let mut b = Battle::new(
+            6, 6,
+            vec![
+                u(1, SIDE_ENEMY, KIND_INFANTRY, 1, 1),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 2, 1),
+                u(3, SIDE_PLAYER, KIND_INFANTRY, 5, 5),
+            ],
+            open_map(6, 6),
+        );
+        b.set_site_death(7);
+        b.set_radiation_rules(RadiationRules {
+            application_delay: 1,
+            level_factor: 1000,
+            level_max: 500,
+            ..RadiationRules::default()
+        });
+        assert!(b.field_set_rad_immune(2, true));
+        assert!(b.create_rad_site(1, 1, 500, 3));
+        b.tick_field();
+        assert!(b.combat_visuals().is_empty());
+        b.tick_field();
+        let events = b.combat_visuals();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, CombatVisualKind::InfantryDeath(7));
+        assert_eq!((events[0].target, events[0].x, events[0].y), (1, 1, 1));
+        assert!(b.units[b.index_of(2).unwrap()].hp > 0);
+        b.tick_field();
+        assert_eq!(b.combat_visuals().len(), 1);
     }
 
     #[test]

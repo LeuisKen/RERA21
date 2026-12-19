@@ -120,6 +120,25 @@ pub const TARGETS_AIR: u8 = 2;
 /// Weapon / unit may engage any target class.
 pub const TARGETS_ALL: u8 = 3;
 
+/// One-shot visual emitted at the impact, before dead units are removed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CombatVisualKind {
+    InfantryDeath(u8),
+    ChargeBlast,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CombatVisual {
+    pub tick: u32,
+    pub target: u32,
+    pub x: i32,
+    pub y: i32,
+    pub deck: u8,
+    pub side: u8,
+    pub footprint: (i32, i32),
+    pub kind: CombatVisualKind,
+}
+
 /// Public unit snapshot. Internal orders live only inside [`Battle`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Unit {
@@ -596,6 +615,10 @@ pub struct Battle {
     order_ids: Vec<u32>,
     dests: Vec<(i32, i32)>,
     shot_buf: Vec<Shot>,
+    // Presentation data only. Never consumed by targeting or random streams.
+    combat_visuals: Vec<CombatVisual>,
+    site_death: u8,
+    charge_death: u8,
     /// Wing launch requests from the latest combat apply phase (see [`sorties`]).
     launches: Vec<AirLaunch>,
     /// In-flight rounds and impact/hit scratch (see [`projectiles::Projectiles`]).
@@ -684,6 +707,9 @@ impl Battle {
             order_ids: Vec::new(),
             dests: Vec::new(),
             shot_buf: Vec::new(),
+            combat_visuals: Vec::new(),
+            site_death: 0,
+            charge_death: 0,
             launches: Vec::new(),
             projectiles: projectiles::Projectiles::default(),
             targeting: TargetingState::try_new(width.max(0), height.max(0)),
@@ -969,6 +995,47 @@ impl Battle {
     /// Shots executed in the most recent combat phase of [`Battle::tick`].
     pub fn shots(&self) -> &[Shot] {
         &self.shot_buf
+    }
+
+    pub fn combat_visuals(&self) -> &[CombatVisual] {
+        &self.combat_visuals
+    }
+
+    pub fn set_site_death(&mut self, code: u8) {
+        self.site_death = code;
+    }
+
+    pub fn set_charge_death(&mut self, code: u8) {
+        self.charge_death = code;
+    }
+
+    fn infantry_fell(&mut self, ui: usize, code: u8) {
+        if code != 0 && self.units[ui].kind == KIND_INFANTRY {
+            self.emit_visual(ui, CombatVisualKind::InfantryDeath(code));
+        }
+    }
+
+    fn emit_visual(&mut self, ui: usize, kind: CombatVisualKind) {
+        let unit = self.units[ui];
+        let deck = self.terrain_grid()
+            .and_then(|grid| grid.get(unit.x, unit.y))
+            .filter(|cell| cell.has_bridge() && self.unit_on_bridge(unit.id))
+            .map_or(0, |cell| cell.bridge_elev);
+        let footprint = if unit.kind == KIND_BASE {
+            self.footprint(unit.id).map_or((1, 1), |f| (f.w, f.h))
+        } else {
+            (1, 1)
+        };
+        self.combat_visuals.push(CombatVisual {
+            tick: self.tick,
+            target: unit.id,
+            x: unit.x,
+            y: unit.y,
+            deck,
+            side: unit.side,
+            footprint,
+            kind,
+        });
     }
 
     /// Logical tick counter after construction / steps.

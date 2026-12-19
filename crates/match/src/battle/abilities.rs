@@ -580,6 +580,7 @@ impl SessionAbilities {
                 *out = *value;
             }
             battle.set_ivan_detonation(verses, profile.spread_256, profile.edge_1000);
+            battle.set_charge_death(profile.infantry_death);
         }
         // C4 overload verses when the named warhead exists.
         if !c.c4_warhead.is_empty() {
