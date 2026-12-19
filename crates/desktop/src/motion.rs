@@ -4,6 +4,10 @@
 //! map lerp (no per-cell brake). Non-adjacent jumps snap. Facing is 8-way
 //! clockwise with 0 = north and 2 = east.
 //!
+//! Bridge deck lift uses match [`BattleSession::deck_elevation`]: only units
+//! actually on a live deck rise above ground `z`. Enter/exit strides lerp the
+//! lift; collapse / under-deck peers stay at ground.
+//!
 //! Barracks exits that skip the door cell under multi-tick sampling can be seeded
 //! via [`Motion::note_doorway_births`] + [`doorway`] (presentation only).
 
@@ -11,11 +15,13 @@ mod doorway;
 
 
 use crate::terrain::Terrain;
-use rera21_match::battle::{BattleResponse, UnitDto};
+use rera21_match::battle::{BattleResponse, BattleSession, UnitDto};
 use std::collections::HashMap;
 
 const ORIGIN_X: i32 = 556;
 const ORIGIN_Y: i32 = 480;
+/// Matches terrain isometric half-height so deck elev shares the cell `z` scale.
+const TILE_HALF_H: i32 = 15;
 const FACINGS: u8 = 8;
 // TODO(compat): fixed 6-frame walk rhythm; SHP Walk sequences with frames>6 truncate to
 // this clock (art also clamps frame≤6). Motion still only updates facing on cell travel;
@@ -48,6 +54,10 @@ struct Track {
     cell_y: i32,
     from_x: f64,
     from_y: f64,
+    /// Deck elev at stride origin (match `bridge_elev` while on deck, else 0).
+    from_elev: u8,
+    /// Deck elev at current cell; refreshed on stand / collapse.
+    to_elev: u8,
     start_tick: u32,
     idle_since: u32,
     stride_dur: u16,
@@ -107,7 +117,60 @@ impl Motion {
     }
 
     /// Sync tracks from the latest battle snapshot (stride / age / cell).
+    ///
+    /// Deck elev stays 0 — prefer [`Self::update_with_session`] in a live match.
+    #[cfg(test)]
     pub fn update(&mut self, state: &BattleResponse) {
+        self.sync_snapshot(state, |_, _, _| 0);
+    }
+
+    /// Sync tracks and stamp each unit's match deck elev for screen lift.
+    pub fn update_with_session(&mut self, state: &BattleResponse, session: &BattleSession) {
+        self.sync_snapshot(state, |id, x, y| session.deck_elevation(id, x, y));
+    }
+
+    /// Test helper: stamp deck elev without a live [`BattleSession`].
+    #[cfg(test)]
+    pub(crate) fn update_with_deck_fn(
+        &mut self,
+        state: &BattleResponse,
+        deck: impl FnMut(u32, i32, i32) -> u8,
+    ) {
+        self.sync_snapshot(state, deck);
+    }
+
+    /// Interpolated screen footpoints using master-clock `alpha` in `0..1`.
+    ///
+    /// Deck lift comes from tracks stamped by [`Self::update_with_session`].
+    pub fn poses(
+        &self,
+        state: &BattleResponse,
+        land: &Terrain,
+        cam: (i32, i32),
+        alpha: f64,
+    ) -> Vec<Pose> {
+        self.sample_poses(state, land, cam, alpha, |_, _, _| 0)
+    }
+
+    /// Like [`Self::poses`], lifting untracked feet via match deck elev.
+    pub fn poses_with_session(
+        &self,
+        state: &BattleResponse,
+        land: &Terrain,
+        cam: (i32, i32),
+        alpha: f64,
+        session: &BattleSession,
+    ) -> Vec<Pose> {
+        self.sample_poses(state, land, cam, alpha, |id, x, y| {
+            session.deck_elevation(id, x, y)
+        })
+    }
+
+    fn sync_snapshot(
+        &mut self,
+        state: &BattleResponse,
+        mut deck: impl FnMut(u32, i32, i32) -> u8,
+    ) {
         let BattleResponse::State { tick, units, shots, .. } = state else {
             return;
         };
@@ -116,7 +179,7 @@ impl Motion {
         self.visit_gen = self.visit_gen.wrapping_add(1);
         let visit_id = self.visit_gen;
         for unit in units.iter() {
-            self.sync_unit(tick, visit_id, unit);
+            self.sync_unit(tick, visit_id, unit, &mut deck);
         }
         for shot in shots.iter() {
             if let Some(track)=self.tracks.get_mut(&shot.from) {
@@ -127,13 +190,13 @@ impl Motion {
         self.doorway_births.clear();
     }
 
-    /// Interpolated screen footpoints using master-clock `alpha` in `0..1`.
-    pub fn poses(
+    fn sample_poses(
         &self,
         state: &BattleResponse,
         land: &Terrain,
         cam: (i32, i32),
         alpha: f64,
+        mut deck: impl FnMut(u32, i32, i32) -> u8,
     ) -> Vec<Pose> {
         let BattleResponse::State { tick, units, cargo, .. } = state else {
             return Vec::new();
@@ -146,9 +209,9 @@ impl Motion {
                 continue;
             }
             let mut idle_ticks=0;
-            let (mx, my, facing, frame, flash_q8) = match self.tracks.get(&unit.id) {
+            let (mx, my, elev, facing, frame, flash_q8) = match self.tracks.get(&unit.id) {
                 Some(track) => {
-                    let (mx, my, facing, frame) = sample_track(track, tick, frac, unit);
+                    let (mx, my, elev, facing, frame) = sample_track(track, tick, frac, unit);
                     if frame==0 {
                         idle_ticks=tick.saturating_sub(track.idle_since);
                     }
@@ -156,11 +219,18 @@ impl Motion {
                         .flash_start
                         .map(|start| flash_q8_at(start, tick))
                         .unwrap_or(0);
-                    (mx, my, facing, frame, flash_q8)
+                    (mx, my, elev, facing, frame, flash_q8)
                 }
-                None => (f64::from(unit.x), f64::from(unit.y), 0u8, 0u32, 0u8),
+                None => (
+                    f64::from(unit.x),
+                    f64::from(unit.y),
+                    f64::from(deck(unit.id, unit.x, unit.y)),
+                    0u8,
+                    0u32,
+                    0u8,
+                ),
             };
-            let (sx, sy) = map_to_screen(land, mx, my, cam);
+            let (sx, sy) = map_to_screen(land, mx, my, cam, elev);
             out.push(Pose {
                 id: unit.id,
                 x: sx,
@@ -204,15 +274,22 @@ impl Motion {
         }
     }
 
-    fn sync_unit(&mut self, tick: u32, visit_id: u32, unit: &UnitDto) {
+    fn sync_unit(
+        &mut self,
+        tick: u32,
+        visit_id: u32,
+        unit: &UnitDto,
+        deck: &mut impl FnMut(u32, i32, i32) -> u8,
+    ) {
         let incoming = unit_type_key(unit);
         let kind = unit.kind;
+        let elev = deck(unit.id, unit.x, unit.y);
         if let Some(track) = self.tracks.get_mut(&unit.id) {
             track.seen_gen = visit_id;
             if !track.type_id.eq_ignore_ascii_case(incoming) || track.kind != kind {
                 // Morph / recycle: snap pose; do not re-apply consumed scene facing.
                 // Fresh Track clears flash so recycled ids never inherit the prior play.
-                *track = Track::snap(unit, normalize_type_id(incoming), 0);
+                *track = Track::snap(unit, normalize_type_id(incoming), 0, elev);
                 track.idle_since=tick;
                 track.seen_gen = visit_id;
                 Self::sync_flash(track, tick, unit);
@@ -220,10 +297,16 @@ impl Motion {
             }
             if track.cell_x == unit.x && track.cell_y == unit.y {
                 // Same cell: drop walk once the authoritative stride cooldown ends.
+                // Refresh destination elev so collapse / under-deck peers snap down.
+                if track.to_elev != elev {
+                    track.from_elev = elev;
+                    track.to_elev = elev;
+                }
                 if unit.stride == 0 {
                     if track.moving { track.idle_since=tick; }
                     track.moving = false;
                     track.stride_dur = 0;
+                    track.from_elev = elev;
                 }
                 Self::sync_flash(track, tick, unit);
                 return;
@@ -243,6 +326,8 @@ impl Motion {
                 track.cell_y = unit.y;
                 track.from_x = f64::from(unit.x);
                 track.from_y = f64::from(unit.y);
+                track.from_elev = elev;
+                track.to_elev = elev;
                 track.start_tick = 0;
                 track.stride_dur = 0;
                 track.moving = false;
@@ -260,8 +345,10 @@ impl Motion {
                 // Authoritative stride: always old cell → new cell; age anchors start.
                 track.from_x = f64::from(old_x);
                 track.from_y = f64::from(old_y);
+                track.from_elev = track.to_elev;
                 track.cell_x = unit.x;
                 track.cell_y = unit.y;
+                track.to_elev = elev;
                 track.start_tick = stride_step_start_tick(tick, unit.stride_age);
                 track.stride_dur = unit.stride;
                 track.moving = true;
@@ -275,6 +362,7 @@ impl Motion {
                 if prior >= 1.0 {
                     track.from_x = f64::from(old_x);
                     track.from_y = f64::from(old_y);
+                    track.from_elev = track.to_elev;
                 } else {
                     let caught = stride_map_point(
                         track.from_x,
@@ -285,9 +373,11 @@ impl Motion {
                     );
                     track.from_x = caught.0;
                     track.from_y = caught.1;
+                    track.from_elev = lerp_elev_u8(track.from_elev, track.to_elev, prior);
                 }
                 track.cell_x = unit.x;
                 track.cell_y = unit.y;
+                track.to_elev = elev;
                 track.start_tick = tick;
                 track.stride_dur = 1;
                 track.moving = true;
@@ -315,14 +405,15 @@ impl Motion {
                         seed.cell_x.saturating_sub(seed.from_x),
                         seed.cell_y.saturating_sub(seed.from_y),
                     );
-                    Track::from_doorway(unit, type_id, facing, seed)
+                    let from_elev = deck(unit.id, seed.from_x, seed.from_y);
+                    Track::from_doorway(unit, type_id, facing, seed, from_elev, elev)
                 } else {
                     let facing = self
                         .initial_facings
                         .remove(&unit.id)
                         .map(map_facing_from_raw)
                         .unwrap_or(0);
-                    Track::snap(unit, type_id, facing)
+                    Track::snap(unit, type_id, facing, elev)
                 }
             } else {
                 // First Track only: consume raw scene facing so fogged ids cannot steal
@@ -332,7 +423,7 @@ impl Motion {
                     .remove(&unit.id)
                     .map(map_facing_from_raw)
                     .unwrap_or(0);
-                Track::snap(unit, type_id, facing)
+                Track::snap(unit, type_id, facing, elev)
             };
             track.idle_since = tick;
             track.seen_gen = visit_id;
@@ -343,12 +434,14 @@ impl Motion {
 }
 
 impl Track {
-    fn snap(unit: &UnitDto, type_id: String, facing: u8) -> Self {
+    fn snap(unit: &UnitDto, type_id: String, facing: u8, elev: u8) -> Self {
         Self {
             cell_x: unit.x,
             cell_y: unit.y,
             from_x: f64::from(unit.x),
             from_y: f64::from(unit.y),
+            from_elev: elev,
+            to_elev: elev,
             start_tick: 0,
             idle_since: 0,
             stride_dur: 0,
@@ -369,12 +462,16 @@ impl Track {
         type_id: String,
         facing: u8,
         seed: doorway::DoorwaySeed,
+        from_elev: u8,
+        to_elev: u8,
     ) -> Self {
         Self {
             cell_x: seed.cell_x,
             cell_y: seed.cell_y,
             from_x: f64::from(seed.from_x),
             from_y: f64::from(seed.from_y),
+            from_elev,
+            to_elev,
             start_tick: seed.start_tick,
             idle_since: 0,
             stride_dur: seed.stride_dur,
@@ -402,7 +499,7 @@ fn flash_q8_at(start: u32, tick: u32) -> u8 {
     if (slot & 1) == 0 { FLASH_Q8_ON } else { 0 }
 }
 
-fn sample_track(track: &Track, tick: u32, frac: f64, unit: &UnitDto) -> (f64, f64, u8, u32) {
+fn sample_track(track: &Track, tick: u32, frac: f64, unit: &UnitDto) -> (f64, f64, f64, u8, u32) {
     let dur = if track.stride_dur > 0 {
         track.stride_dur
     } else {
@@ -421,11 +518,16 @@ fn sample_track(track: &Track, tick: u32, frac: f64, unit: &UnitDto) -> (f64, f6
         f64::from(track.cell_y),
         t,
     );
+    let elev = lerp(
+        f64::from(track.from_elev),
+        f64::from(track.to_elev),
+        t,
+    );
     let moving = track.moving && t < 1.0;
     // Persist last travel facing through stop / stride cooldown (UnitDto has no face yet).
     let facing = track.facing;
     let frame = walk_frame(t, moving || (unit.stride > 0 && t < 1.0));
-    (mx, my, facing, frame)
+    (mx, my, elev, facing, frame)
 }
 
 fn walk_frame(progress: f64, moving: bool) -> u32 {
@@ -443,12 +545,18 @@ fn normalize_type_id(key: &str) -> String {
     key.to_ascii_uppercase()
 }
 
-fn map_to_screen(land: &Terrain, rx: f64, ry: f64, cam: (i32, i32)) -> (i32, i32) {
+fn map_to_screen(land: &Terrain, rx: f64, ry: f64, cam: (i32, i32), elev: f64) -> (i32, i32) {
     let (wx, wy) = project_map_frac(|x, y| land.world(x, y), rx, ry);
+    let lift = elev * f64::from(TILE_HALF_H);
     (
         (wx.round() as i32) - cam.0 + ORIGIN_X,
-        (wy.round() as i32) - cam.1 + ORIGIN_Y,
+        (wy - lift).round() as i32 - cam.1 + ORIGIN_Y,
     )
+}
+
+fn lerp_elev_u8(from: u8, to: u8, t: f64) -> u8 {
+    let v = lerp(f64::from(from), f64::from(to), clamp01(t));
+    v.round().clamp(0.0, 255.0) as u8
 }
 
 /// Bilinear map→world via cell-corner `world` samples (continuous under frac).
@@ -902,7 +1010,7 @@ mod tests {
                 let track = motion.tracks.get(&id).expect("moving track");
                 assert_eq!(track.facing, want_face);
                 assert!(track.moving);
-                let (mx, my, face, frame) = sample_track(track, 4, 0.0, &u1);
+                let (mx, my, _, face, frame) = sample_track(track, 4, 0.0, &u1);
                 assert_eq!(face, want_face);
                 assert!(frame > 0, "walk frame while moving");
                 assert!((mx - f64::from(8)).abs() > 1e-9 || (my - f64::from(8)).abs() > 1e-9);
@@ -916,7 +1024,7 @@ mod tests {
             assert!(!track.moving);
             assert_eq!(track.stride_dur, 0);
             assert_eq!(track.facing, want_face, "idle keeps last travel face");
-            let (_mx, _my, face, frame) = sample_track(track, 20, 0.0, &u2);
+            let (_mx, _my, _, face, frame) = sample_track(track, 20, 0.0, &u2);
             assert_eq!(face, want_face);
             assert_eq!(frame, 0, "walk frame resets on stand");
             assert_eq!(track.facing, want_face);
@@ -956,7 +1064,7 @@ mod tests {
             let track = motion.tracks.get(&3).expect("cooldown");
             assert_eq!(track.cell_x, 3);
             assert_eq!(track.facing, 2);
-            let (_mx, _my, face, _) = sample_track(track, 6, 0.0, &u_cool);
+            let (_mx, _my, _, face, _) = sample_track(track, 6, 0.0, &u_cool);
             assert_eq!(face, 2);
         }
 
@@ -969,7 +1077,7 @@ mod tests {
         assert!(!track.moving);
         assert_eq!(track.stride_dur, 0);
         assert_eq!(track.facing, 2);
-        let (_mx, _my, face, frame) = sample_track(track, 10, 0.0, &u_idle);
+        let (_mx, _my, _, face, frame) = sample_track(track, 10, 0.0, &u_idle);
         assert_eq!(face, 2);
         assert_eq!(frame, 0);
     }
@@ -994,7 +1102,7 @@ mod tests {
         assert!(!track.moving);
         assert_eq!(track.stride_dur, 0);
         assert_eq!(track.facing, 2);
-        let (mx, my, face, frame) = sample_track(track, 8, 0.0, &u1);
+        let (mx, my, _, face, frame) = sample_track(track, 8, 0.0, &u1);
         assert_eq!((mx, my), (6.0, 4.0));
         assert_eq!(face, 2);
         assert_eq!(frame, 0);
@@ -1277,7 +1385,7 @@ mod tests {
         assert_eq!(poses[0].facing, 2);
 
         // Mid-stride progress still overlays the same click phase.
-        let (_mx, _my, face, frame) = sample_track(track, 11, 0.0, &u);
+        let (_mx, _my, _, face, frame) = sample_track(track, 11, 0.0, &u);
         assert_eq!(face, 2);
         assert!(frame > 0);
         assert_eq!(flash_q8_at(10, 13), 0); // restore slot under the stride
@@ -1305,7 +1413,7 @@ mod tests {
 
         let p = stride_progress(20, track.start_tick, track.stride_dur, 0.0);
         assert!((p - 0.25).abs() < 1e-12);
-        let (mx, my, face, frame) = sample_track(track, 20, 0.0, &u);
+        let (mx, my, _, face, frame) = sample_track(track, 20, 0.0, &u);
         assert!((mx - 7.0).abs() < 1e-12);
         assert!((my - 5.25).abs() < 1e-12, "must not flash at exterior y=6");
         assert_eq!(face, 4);
@@ -1333,7 +1441,7 @@ mod tests {
         assert_eq!(track.stride_dur, 1);
         assert!(track.moving);
         assert_eq!(track.facing, 4);
-        let (mx, my, _, _) = sample_track(track, 40, 0.0, &infantry(22, 7, 6));
+        let (mx, my, _, _, _) = sample_track(track, 40, 0.0, &infantry(22, 7, 6));
         assert!((mx - 7.0).abs() < 1e-12);
         assert!((my - 5.0).abs() < 1e-12, "alpha 0 starts on the door");
     }
@@ -1450,5 +1558,120 @@ mod tests {
         assert!(!motion.tracks.contains_key(&30));
         let empty = motion.poses(&state_with(2, vec![]), &land, (0, 0), 0.5);
         assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn deck_pose_lifts_high_bridge_by_half_h_times_elev() {
+        let mut motion = Motion::default();
+        let land = flat_land();
+        let u = infantry(1, 4, 4);
+        // High-bridge deck elev 4 → 60px screen lift (same scale as cell z).
+        motion.update_with_deck_fn(&state_with(0, vec![u.clone()]), |_, _, _| 4);
+        let track = motion.tracks.get(&1).expect("track");
+        assert_eq!(track.to_elev, 4);
+        let poses = motion.poses(&state_with(0, vec![u.clone()]), &land, (0, 0), 0.0);
+        let flat = map_to_screen(&land, 4.0, 4.0, (0, 0), 0.0);
+        let lifted = map_to_screen(&land, 4.0, 4.0, (0, 0), 4.0);
+        assert_eq!((poses[0].x, poses[0].y), lifted);
+        assert_eq!(flat.1 - lifted.1, TILE_HALF_H * 4);
+        assert_eq!(lifted.0, flat.0, "deck lift is vertical only");
+    }
+
+    #[test]
+    fn deck_enter_and_exit_lerp_elev_with_stride() {
+        let mut motion = Motion::default();
+        let land = flat_land();
+        let mut u = infantry(2, 3, 4);
+        motion.update_with_deck_fn(&state_with(0, vec![u.clone()]), |_, _, _| 0);
+        assert_eq!(motion.tracks.get(&2).expect("ground").to_elev, 0);
+
+        // Enter high deck: ground → elev 4 across an 8-tick stride.
+        u.x = 4;
+        u.stride = 8;
+        u.stride_age = 0;
+        motion.update_with_deck_fn(&state_with(1, vec![u.clone()]), |_, _, _| 4);
+        let track = motion.tracks.get(&2).expect("enter");
+        assert_eq!(track.from_elev, 0);
+        assert_eq!(track.to_elev, 4);
+        let (_, _, mid_elev, ..) = sample_track(track, 1, 0.0, &u);
+        // age 0 at start_tick 1 → progress 0; advance age via tick.
+        let (_, _, half_elev, ..) = sample_track(track, 5, 0.0, &u);
+        assert!((mid_elev - 0.0).abs() < 1e-9);
+        assert!((half_elev - 2.0).abs() < 1e-9, "mid-stride elev {half_elev}");
+        let enter_pose = {
+            let (mx, my, elev, ..) = sample_track(track, 5, 0.0, &u);
+            map_to_screen(&land, mx, my, (0, 0), elev)
+        };
+        let ground_mid = map_to_screen(&land, 3.5, 4.0, (0, 0), 0.0);
+        assert_eq!(ground_mid.1 - enter_pose.1, TILE_HALF_H * 2);
+
+        // Arrive / stand on deck, then exit back to ground.
+        u.stride = 0;
+        motion.update_with_deck_fn(&state_with(10, vec![u.clone()]), |_, _, _| 4);
+        assert_eq!(motion.tracks.get(&2).expect("on deck").to_elev, 4);
+
+        u.x = 3;
+        u.stride = 8;
+        u.stride_age = 0;
+        motion.update_with_deck_fn(&state_with(11, vec![u.clone()]), |_, _, _| 0);
+        let exit = motion.tracks.get(&2).expect("exit");
+        assert_eq!(exit.from_elev, 4);
+        assert_eq!(exit.to_elev, 0);
+        let (_, _, exit_half, ..) = sample_track(exit, 15, 0.0, &u);
+        assert!((exit_half - 2.0).abs() < 1e-9, "exit mid elev {exit_half}");
+    }
+
+    #[test]
+    fn deck_collapse_and_under_bridge_peer_stay_at_ground() {
+        let mut motion = Motion::default();
+        let land = flat_land();
+        // Unit on deck.
+        let on_deck = infantry(3, 4, 4);
+        motion.update_with_deck_fn(&state_with(0, vec![on_deck.clone()]), |id, _, _| {
+            if id == 3 {
+                4
+            } else {
+                0
+            }
+        });
+        assert_eq!(motion.tracks.get(&3).expect("deck").to_elev, 4);
+
+        // Collapse: same cell, match reports elev 0 → snap down (no leftover lift).
+        motion.update_with_deck_fn(&state_with(1, vec![on_deck.clone()]), |_, _, _| 0);
+        let collapsed = motion.tracks.get(&3).expect("collapsed");
+        assert_eq!(collapsed.from_elev, 0);
+        assert_eq!(collapsed.to_elev, 0);
+        let pose = motion.poses(&state_with(1, vec![on_deck.clone()]), &land, (0, 0), 0.0);
+        let flat = map_to_screen(&land, 4.0, 4.0, (0, 0), 0.0);
+        assert_eq!((pose[0].x, pose[0].y), flat);
+
+        // Same-cell under-deck peer never receives deck elev (id-gated lookup).
+        let under = infantry(4, 4, 4);
+        motion.update_with_deck_fn(
+            &state_with(2, vec![on_deck.clone(), under.clone()]),
+            |id, _, _| if id == 3 { 4 } else { 0 },
+        );
+        assert_eq!(motion.tracks.get(&3).expect("deck again").to_elev, 4);
+        assert_eq!(motion.tracks.get(&4).expect("under").to_elev, 0);
+        let poses = motion.poses(
+            &state_with(2, vec![on_deck, under]),
+            &land,
+            (0, 0),
+            0.0,
+        );
+        let deck_y = poses.iter().find(|p| p.id == 3).expect("deck pose").y;
+        let under_y = poses.iter().find(|p| p.id == 4).expect("under pose").y;
+        assert_eq!(under_y - deck_y, TILE_HALF_H * 4);
+    }
+
+    #[test]
+    fn map_to_screen_deck_matches_world_z_scale() {
+        let land = flat_land();
+        let (x0, y0) = map_to_screen(&land, 2.0, 2.0, (0, 0), 0.0);
+        let (x1, y1) = map_to_screen(&land, 2.0, 2.0, (0, 0), 4.0);
+        assert_eq!(x0, x1);
+        assert_eq!(y0 - y1, TILE_HALF_H * 4);
+        assert_eq!(lerp_elev_u8(0, 4, 0.5), 2);
+        assert_eq!(lerp_elev_u8(4, 0, 0.25), 3);
     }
 }

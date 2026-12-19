@@ -429,6 +429,7 @@ impl Game {
             Some(s) => serde_json::json!(s.percent),
             None => serde_json::Value::Null,
         };
+        let (beams, shot_beams) = report_beam_counts(self.art.as_ref(), self.state.as_ref());
         let mut vehicles=Vec::new();
         let mut unlocked=Vec::new();
         let mut occupied=Vec::new();
@@ -517,9 +518,11 @@ impl Game {
             "visibleSides": visible_sides,
             "transitioning": transitioning,
             "loadingPercent": loading_percent,
+            "beams": beams,
+            "shotBeams": shot_beams,
         });
         serde_json::to_string(&value).unwrap_or_else(|_| {
-            "{\"tick\":0,\"speed\":0,\"paused\":false,\"menu\":true,\"hud_menu\":false,\"mode\":\"normal\",\"message\":null,\"selected\":[],\"credits\":0,\"cam\":[0,0],\"winner\":null,\"units\":[],\"vision\":null,\"production\":[],\"catalog\":[],\"page\":\"main\",\"map\":\"\",\"seed\":0,\"unitCount\":0,\"faction\":0,\"flags\":[true,true,true,true,true],\"seats\":[],\"visibleSides\":{},\"transitioning\":false,\"loadingPercent\":null}".into()
+            "{\"tick\":0,\"speed\":0,\"paused\":false,\"menu\":true,\"hud_menu\":false,\"mode\":\"normal\",\"message\":null,\"selected\":[],\"credits\":0,\"cam\":[0,0],\"winner\":null,\"units\":[],\"vision\":null,\"production\":[],\"catalog\":[],\"page\":\"main\",\"map\":\"\",\"seed\":0,\"unitCount\":0,\"faction\":0,\"flags\":[true,true,true,true,true],\"seats\":[],\"visibleSides\":{},\"transitioning\":false,\"loadingPercent\":null,\"beams\":0,\"shotBeams\":0}".into()
         })
     }
 }
@@ -1008,7 +1011,8 @@ impl Game {
     fn field_up(&mut self, x: i32, y: i32, shift: bool, ctrl: bool) {
         let alpha = self.clock.alpha();
         let cam = self.cam;
-        let (wx, wy) = screen_to_world(cam, x, y);
+        let (px, py) = self.input.click_position(x, y);
+        let (wx, wy) = screen_to_world(cam, px, py);
         let req = {
             let Some(state) = self.state.as_ref() else {
                 return;
@@ -1019,19 +1023,19 @@ impl Game {
             let Some(session) = self.session.as_ref() else {
                 return;
             };
-            let poses = self.motion.poses(state, land, cam, alpha);
+            let poses = self.motion.poses_with_session(state, land, cam, alpha, session);
             // Ground orders stay on playable cells; unit/building picks use feet
             // via Input::release (roof in view with foundation in B still hits).
-            let cell = if (0..BATTLE_W).contains(&x) && (0..BATTLE_H).contains(&y) {
+            let cell = if (0..BATTLE_W).contains(&px) && (0..BATTLE_H).contains(&py) {
                 land.pick(wx, wy)
                     .filter(|&(cx, cy)| land.in_playable(cx, cy))
             } else {
                 None
             };
             let context = self.body_hit
-                .filter(|&(hx, hy, _)| !shift && !ctrl && self.input.drag.is_none()
+                .filter(|&(hx, hy, _)| !shift && !ctrl && !self.input.crossed_drag_threshold(x, y)
                     && matches!(self.input.mode, crate::input::Mode::Normal)
-                    && x.abs_diff(hx) <= 2 && y.abs_diff(hy) <= 2)
+                    && px.abs_diff(hx) <= 2 && py.abs_diff(hy) <= 2)
                 .and_then(|(_, _, id)| {
                     session.contextual_order(&self.input.selected, id).or_else(|| {
                         session.can_garrison(&self.input.selected, id).then(|| Request::Garrison {
@@ -1114,7 +1118,11 @@ impl Game {
                 sync_selection_after_state(&mut self.input, &resp);
                 sync_support_mode_after_state(&mut self.input, &resp);
                 self.motion.note_doorway_births(session.drain_doorway_births());
-                self.motion.update(&resp);
+                self.motion.update_with_session(&resp, session);
+                // Fast-forward may replace state several times before draw — retain beams now.
+                if let (Some(art), Some(land)) = (self.art.as_mut(), self.land.as_ref()) {
+                    scene::retain_combat_beams(art, land, &resp);
+                }
                 self.state = Some(resp);
                 self.message = None;
                 if let Some(ids) = clear_trail_ids {
@@ -1216,7 +1224,10 @@ impl Game {
         let poses = {
             let state = self.state.as_ref().unwrap();
             let land = self.land.as_ref().unwrap();
-            self.motion.poses(state, land, cam, alpha)
+            match self.session.as_ref() {
+                Some(session) => self.motion.poses_with_session(state, land, cam, alpha, session),
+                None => self.motion.poses(state, land, cam, alpha),
+            }
         };
         self.ground.paint(c, self.land.as_ref().unwrap(), cam, crate::lighting::FrameLight::new(self.session.as_ref()));
         let hovered = scene::draw(
@@ -1326,8 +1337,16 @@ impl Game {
             Some(w) => serde_json::json!(*w),
             None => serde_json::Value::Null,
         };
-        let poses: Vec<Pose> = match (self.state.as_ref(), self.land.as_ref()) {
-            (Some(state), Some(land)) => {
+        let poses: Vec<Pose> = match (self.state.as_ref(), self.land.as_ref(), self.session.as_ref())
+        {
+            (Some(state), Some(land), Some(session)) => self.motion.poses_with_session(
+                state,
+                land,
+                self.cam,
+                self.clock.alpha(),
+                session,
+            ),
+            (Some(state), Some(land), None) => {
                 self.motion.poses(state, land, self.cam, self.clock.alpha())
             }
             _ => Vec::new(),
@@ -1378,6 +1397,18 @@ fn report_seats(setup: &Setup) -> Vec<serde_json::Value> {
         }));
     }
     seats
+}
+
+/// Acceptance counters: retained active beams vs beam-tagged shots in the live snapshot.
+fn report_beam_counts(art: Option<&Art>, state: Option<&BattleResponse>) -> (usize, usize) {
+    let beams = art.map(|a| a.beams.len()).unwrap_or(0);
+    let shot_beams = match state {
+        Some(BattleResponse::State { shots, .. }) => {
+            shots.iter().filter(|s| s.beam.is_some()).count()
+        }
+        _ => 0,
+    };
+    (beams, shot_beams)
 }
 
 /// Living visible units counted by raw `side` (state is already fog-filtered).
@@ -2253,6 +2284,90 @@ mod tests {
     }
 
     #[test]
+    fn report_beam_counts_expose_retained_and_snapshot() {
+        use rera21_match::battle::{Power, ShotDto};
+        assert_eq!(report_beam_counts(None, None), (0, 0));
+        let mut art = Art::bare_beams_host();
+        art.beams.entries.push(crate::art::BeamEntry {
+            from: 1,
+            to: 2,
+            fire_tick: 3,
+            x: 0,
+            y: 0,
+            tx: 1,
+            ty: 0,
+            source_lift: 0,
+            target_lift: 0,
+            ox: 0,
+            oy: 0,
+            oz: 0,
+            color: [0, 255, 0],
+        });
+        let shots = vec![
+            ShotDto {
+                from: 1,
+                to: 2,
+                x: 0,
+                y: 0,
+                tx: 1,
+                ty: 0,
+                tick: 3,
+                flight: 0,
+                style: 0,
+                anim: String::new(),
+                beam: Some([0, 255, 0]),
+                slot: 0,
+                yaw32: 0,
+                hull_yaw32: 0,
+                source_lift: 0,
+                target_lift: 0,
+            },
+            ShotDto {
+                from: 3,
+                to: 4,
+                x: 0,
+                y: 0,
+                tx: 1,
+                ty: 0,
+                tick: 3,
+                flight: 0,
+                style: 0,
+                anim: String::new(),
+                beam: None,
+                slot: 0,
+                yaw32: 0,
+                hull_yaw32: 0,
+                source_lift: 0,
+                target_lift: 0,
+            },
+        ];
+        let state = BattleResponse::State {
+            tick: 3,
+            winner: None,
+            units: Box::new(Vec::new()),
+            credits: 0,
+            queue: Box::new(Vec::new()),
+            remaining: 0,
+            stock: false,
+            shots: Box::new(shots),
+            impacts: None,
+            catalog: Box::new(Vec::new()),
+            current: None,
+            queues: None,
+            power: Power::default(),
+            depleted: Box::new(Vec::new()),
+            vision: None,
+            mission: None,
+            cargo: None,
+            controls: None,
+            deployed: None,
+            support: None,
+            descents: None,
+        };
+        assert_eq!(report_beam_counts(Some(&art), Some(&state)), (1, 1));
+    }
+
+    #[test]
     fn report_vision_fields_null_when_absent() {
         assert_eq!(
             report_vision_fields(0, 0, 0, false),
@@ -2522,5 +2637,67 @@ mod tests {
         assert!(sides.get("1").is_none(), "dead units must not count");
         // Still above the units[] report cap of 30.
         assert_eq!(20 + 15 + 1, 36);
+    }
+
+    #[test]
+    fn report_and_pick_share_deck_lifted_screen_feet() {
+        // Report sx/sy and field pick feet both come from Motion poses; deck elev
+        // must raise Y by TILE_HALF_H per level so click/report stay aligned.
+        let land = crate::terrain::test_terrain_with_map(
+            16,
+            16,
+            [0, 0, 14, 14],
+            vec![(4, 4, 0, 0)],
+        );
+        let unit = UnitDto {
+            id: 7,
+            side: 0,
+            kind: 0,
+            x: 4,
+            y: 4,
+            hp: 100,
+            type_id: Some("E1".into()),
+            max_hp: Some(100),
+            sight: None,
+            sortie: false,
+            stride: 0,
+            stride_age: 0,
+            flash_until: 0,
+        };
+        let state = BattleResponse::State {
+            tick: 0,
+            winner: None,
+            units: Box::new(vec![unit.clone()]),
+            credits: 0,
+            queue: Box::new(Vec::new()),
+            remaining: 0,
+            stock: false,
+            shots: Box::new(Vec::new()),
+            impacts: None,
+            catalog: Box::new(Vec::new()),
+            current: None,
+            queues: None,
+            power: rera21_match::battle::Power::default(),
+            depleted: Box::new(Vec::new()),
+            vision: None,
+            mission: None,
+            cargo: None,
+            controls: None,
+            deployed: None,
+            support: None,
+            descents: None,
+        };
+        let mut motion = Motion::default();
+        motion.update_with_deck_fn(&state, |_, _, _| 4);
+        let poses = motion.poses(&state, &land, (0, 0), 0.0);
+        assert_eq!(poses.len(), 1);
+        // Same mapping report_battle_fields uses: pose feet → unit row sx/sy.
+        let (sx, sy) = (poses[0].x, poses[0].y);
+        motion.update_with_deck_fn(&state, |_, _, _| 0);
+        let ground = motion.poses(&state, &land, (0, 0), 0.0);
+        assert_eq!(ground[0].x, sx);
+        assert_eq!(ground[0].y - sy, TILE_HALF_H * 4);
+        // Pick/hit boxes consume the same lifted feet as report.
+        assert_eq!((poses[0].x, poses[0].y), (sx, sy));
     }
 }

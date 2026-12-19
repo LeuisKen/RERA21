@@ -136,10 +136,8 @@ impl TargetLines {
             };
             let (x1, y1, attack) = match order {
                 OrderTarget::Move { x, y } => {
-                    // TODO(compat): no independent bridge-deck height; `land.world`
-                    // uses cell z only until bridge elevation is available on the
-                    // terrain query path — then replace this Move endpoint.
-                    let world = view.land.world(x, y);
+                    let lift = view.session.deck_elevation(id, x, y);
+                    let world = view.land.world_lifted(x, y, lift);
                     let (sx, sy) = world_to_screen(view.cam, world);
                     (sx, sy, false)
                 }
@@ -203,7 +201,7 @@ fn resolve_order(
     }
     let (dx, dy) = confirmed_xy(confirmed, id)?;
     let unit = unit_by_id(view.units, id)?;
-    if !trailing_last_step(unit, dx, dy, view.poses, view.land, view.cam) {
+    if !trailing_last_step(unit, dx, dy, view) {
         remove_confirmed(confirmed, id);
         return None;
     }
@@ -221,18 +219,17 @@ fn trailing_last_step(
     unit: &UnitDto,
     dest_x: i32,
     dest_y: i32,
-    poses: &[Pose],
-    land: &Terrain,
-    cam: (i32, i32),
+    view: &DrawView<'_>,
 ) -> bool {
     if !trailing_owner_ok(unit) {
         return false;
     }
-    let Some((px, py)) = pose_xy(poses, unit.id) else {
+    let Some((px, py)) = pose_xy(view.poses, unit.id) else {
         return false;
     };
-    let world = land.world(dest_x, dest_y);
-    let dest_screen = world_to_screen(cam, world);
+    let lift = view.session.deck_elevation(unit.id, dest_x, dest_y);
+    let world = view.land.world_lifted(dest_x, dest_y, lift);
+    let dest_screen = world_to_screen(view.cam, world);
     trailing_pose_lag(
         unit.hp,
         unit.stride,

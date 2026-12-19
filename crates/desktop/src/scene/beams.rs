@@ -6,7 +6,7 @@
 use rera21_match::battle::{ShotDto, UnitDto};
 
 use crate::art::{
-    Art, BEAM_CAP, BEAM_LIFE_TICKS, BeamBag, BeamEntry, beam_amplitude, beam_for_each_wave_point,
+    Art, BEAM_LIFE_TICKS, BeamBag, BeamEntry, beam_amplitude, beam_for_each_wave_point,
     beam_muzzle_world3, beam_muzzle_world_delta, beam_world3_to_iso,
 };
 use crate::canvas::Canvas;
@@ -25,14 +25,17 @@ pub(super) fn sync_and_draw(
     snap: &Snapshot<'_>,
     art: &mut Art,
 ) {
-    if snap.tick < art.beams.last_tick {
-        art.beams.clear();
+    retain(art, land, snap);
+    for beam in &art.beams.entries {
+        draw_one(c, land, cam, beam, snap.tick);
     }
-    art.beams.last_tick = snap.tick;
+}
 
-    // Expire before admitting new fire events.
-    expire(&mut art.beams, snap.tick);
-
+/// Fast-forward mid-batch retain: admit beams without painting.
+pub(super) fn retain(art: &mut Art, land: &Terrain, snap: &Snapshot<'_>) {
+    if !begin_tick(&mut art.beams, snap.tick) {
+        return;
+    }
     for shot in snap.shots {
         if shot.beam.is_none() || snap.tick.wrapping_sub(shot.tick) >= BEAM_LIFE_TICKS {
             continue;
@@ -41,16 +44,22 @@ pub(super) fn sync_and_draw(
         let dx = (ox + 128).div_euclid(256);
         let dy = (oz + 128).div_euclid(256);
         if (dx != 0 || dy != 0) && land.cell_dx_dy(shot.x + dx, shot.y + dy).is_none() {
-            ingest(&mut art.beams, shot, 0, 0, 0);
+            push_beam(&mut art.beams, shot, 0, 0, 0);
         } else {
-            ingest(&mut art.beams, shot, ox, oy, oz);
+            push_beam(&mut art.beams, shot, ox, oy, oz);
         }
     }
+}
 
-    for i in 0..art.beams.len {
-        let beam = art.beams.entries[i];
-        draw_one(c, land, cam, &beam, snap.tick);
+/// The same snapshot may be presented more than once, including tick zero.
+fn begin_tick(bag: &mut BeamBag, now: u32) -> bool {
+    match bag.synced_tick {
+        Some(tick) if tick == now => return false,
+        Some(tick) if tick > now => bag.clear(),
+        _ => expire(bag, now),
     }
+    bag.synced_tick = Some(now);
+    true
 }
 
 /// Fire-time muzzle lepton delta from Art FLH + shot slot/yaw. No type → feet (0,0,0).
@@ -82,34 +91,17 @@ fn unit_type_id(units: &[UnitDto], id: u32) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
-fn ingest(bag: &mut BeamBag, shot: &ShotDto, ox: i32, oy: i32, oz: i32) {
+/// Admit without scanning the bag (caller gates redraw via `synced_tick`).
+fn push_beam(bag: &mut BeamBag, shot: &ShotDto, ox: i32, oy: i32, oz: i32) {
     let Some(color) = shot.beam else {
         return;
     };
-    for i in 0..bag.len {
-        let e = &bag.entries[i];
-        if e.from == shot.from
-            && e.to == shot.to
-            && e.fire_tick == shot.tick
-            && e.x == shot.x
-            && e.y == shot.y
-            && e.tx == shot.tx
-            && e.ty == shot.ty
-        {
-            return;
-        }
-    }
-    // At capacity: drop the oldest fire tick, then keep the new one.
-    if bag.len >= BEAM_CAP {
-        evict_oldest(bag);
-    }
-    if bag.len >= BEAM_CAP {
-        return;
-    }
-    bag.entries[bag.len] = BeamEntry {
+    bag.entries.push(BeamEntry {
         from: shot.from,
         to: shot.to,
         fire_tick: shot.tick,
+        source_lift: shot.source_lift,
+        target_lift: shot.target_lift,
         x: shot.x,
         y: shot.y,
         tx: shot.tx,
@@ -118,41 +110,17 @@ fn ingest(bag: &mut BeamBag, shot: &ShotDto, ox: i32, oy: i32, oz: i32) {
         oy,
         oz,
         color,
-    };
-    bag.len += 1;
-}
-
-fn evict_oldest(bag: &mut BeamBag) {
-    if bag.len == 0 {
-        return;
-    }
-    let mut oldest = 0usize;
-    for i in 1..bag.len {
-        if bag.entries[i].fire_tick < bag.entries[oldest].fire_tick {
-            oldest = i;
-        }
-    }
-    bag.len -= 1;
-    if oldest < bag.len {
-        bag.entries[oldest] = bag.entries[bag.len];
-    }
+    });
 }
 
 fn expire(bag: &mut BeamBag, now: u32) {
-    let mut w = 0usize;
-    for r in 0..bag.len {
-        let beam = bag.entries[r];
-        if now.saturating_sub(beam.fire_tick) < BEAM_LIFE_TICKS {
-            bag.entries[w] = beam;
-            w += 1;
-        }
-    }
-    bag.len = w;
+    bag.entries
+        .retain(|beam| now.saturating_sub(beam.fire_tick) < BEAM_LIFE_TICKS);
 }
 
 fn draw_one(c: &mut Canvas, land: &Terrain, cam: (i32, i32), beam: &BeamEntry, now: u32) {
-    let src_z = land.z_at(beam.x, beam.y);
-    let dst_z = land.z_at(beam.tx, beam.ty);
+    let src_z = land.z_at(beam.x, beam.y).saturating_add(beam.source_lift);
+    let dst_z = land.z_at(beam.tx, beam.ty).saturating_add(beam.target_lift);
     let source = beam_muzzle_world3(beam.x, beam.y, src_z, beam.ox, beam.oy, beam.oz);
     let target = beam_muzzle_world3(beam.tx, beam.ty, dst_z, 0, 0, 0);
     let src_iso = beam_world3_to_iso(source.0, source.1, source.2);
@@ -167,9 +135,9 @@ fn draw_one(c: &mut Canvas, land: &Terrain, cam: (i32, i32), beam: &BeamEntry, n
     let amplitude = beam_amplitude(elapsed);
     // Flat foot endpoints (zero FLH) must match `Terrain::world`.
     if beam.ox == 0 && beam.oy == 0 && beam.oz == 0 {
-        debug_assert_eq!(src_iso, land.world(beam.x, beam.y));
+        debug_assert_eq!(src_iso, land.world_lifted(beam.x, beam.y, beam.source_lift));
     }
-    debug_assert_eq!(dst_iso, land.world(beam.tx, beam.ty));
+    debug_assert_eq!(dst_iso, land.world_lifted(beam.tx, beam.ty, beam.target_lift));
 
     let color = [beam.color[0], beam.color[1], beam.color[2], 255];
     let mut prev: Option<(i32, i32)> = None;
@@ -199,6 +167,7 @@ fn segment_may_show(a: (i32, i32), b: (i32, i32)) -> bool {
 mod tests {
     use super::*;
     use crate::art::{BEAM_LEPTONS_PER_TILE, beam_trunc1};
+    use crate::canvas::Canvas;
     use rera21_assets::ini::Ini;
 
     fn shot_beam(tick: u32, from: u32, color: [u8; 3]) -> ShotDto {
@@ -217,6 +186,8 @@ mod tests {
             slot: 0,
             yaw32: 0,
             hull_yaw32: 0,
+            source_lift: 0,
+            target_lift: 0,
         }
     }
 
@@ -236,6 +207,8 @@ mod tests {
             slot: 0,
             yaw32: 0,
             hull_yaw32: 0,
+            source_lift: 0,
+            target_lift: 0,
         }
     }
 
@@ -258,52 +231,47 @@ mod tests {
     }
 
     #[test]
-    fn retain_dedupe_expire_and_rewind() {
+    fn retain_expire_and_rewind() {
         let mut bag = BeamBag::default();
         let a = shot_beam(10, 1, [0, 255, 0]);
-        ingest(&mut bag, &a, 0, 0, 0);
-        ingest(&mut bag, &a, 0, 0, 0);
-        ingest(&mut bag, &shot_tracer(10), 0, 0, 0);
-        assert_eq!(bag.len, 1);
+        push_beam(&mut bag, &a, 0, 0, 0);
+        push_beam(&mut bag, &shot_tracer(10), 0, 0, 0);
+        assert_eq!(bag.len(), 1);
 
         expire(&mut bag, 10 + BEAM_LIFE_TICKS - 1);
-        assert_eq!(bag.len, 1);
+        assert_eq!(bag.len(), 1);
         expire(&mut bag, 10 + BEAM_LIFE_TICKS);
-        assert_eq!(bag.len, 0);
+        assert_eq!(bag.len(), 0);
 
-        ingest(&mut bag, &shot_beam(20, 2, [255, 0, 0]), 0, 0, 0);
-        bag.last_tick = 20;
-        assert_eq!(bag.len, 1);
-        let now = 5u32;
-        if now < bag.last_tick {
-            bag.clear();
-        }
-        assert_eq!(bag.len, 0);
+        push_beam(&mut bag, &shot_beam(20, 2, [255, 0, 0]), 0, 0, 0);
+        assert!(begin_tick(&mut bag, 20));
+        assert_eq!(bag.len(), 1);
+        assert!(begin_tick(&mut bag, 0));
+        assert_eq!(bag.len(), 0);
+        assert!(!begin_tick(&mut bag, 0));
+        assert!(begin_tick(&mut BeamBag::default(), 0));
     }
 
     #[test]
-    fn cap_evicts_oldest_without_sort() {
+    fn bag_grows_with_active_events() {
         let mut bag = BeamBag::default();
-        for i in 0..(BEAM_CAP as u32 + 5) {
-            ingest(&mut bag, &shot_beam(i, i, [1, 2, 3]), 0, 0, 0);
+        let n = 512;
+        for i in 0..(n as u32) {
+            push_beam(&mut bag, &shot_beam(5, i, [1, 2, 3]), 0, 0, 0);
         }
-        assert_eq!(bag.len, BEAM_CAP);
-        let min_tick = (0..bag.len)
-            .map(|i| bag.entries[i].fire_tick)
-            .min()
-            .unwrap();
-        assert_eq!(min_tick, 5);
+        assert_eq!(bag.len(), n);
+        assert!(bag.entries.capacity() >= n);
     }
 
     #[test]
     fn expire_before_ingest_drops_stale_then_keeps_new() {
         let mut bag = BeamBag::default();
-        ingest(&mut bag, &shot_beam(1, 1, [9, 9, 9]), 0, 0, 0);
-        assert_eq!(bag.len, 1);
+        push_beam(&mut bag, &shot_beam(1, 1, [9, 9, 9]), 0, 0, 0);
+        assert_eq!(bag.len(), 1);
         expire(&mut bag, 1 + BEAM_LIFE_TICKS);
-        assert_eq!(bag.len, 0);
-        ingest(&mut bag, &shot_beam(20, 2, [1, 2, 3]), 0, 0, 0);
-        assert_eq!(bag.len, 1);
+        assert_eq!(bag.len(), 0);
+        push_beam(&mut bag, &shot_beam(20, 2, [1, 2, 3]), 0, 0, 0);
+        assert_eq!(bag.len(), 1);
         assert_eq!(bag.entries[0].fire_tick, 20);
     }
 
@@ -311,17 +279,17 @@ mod tests {
     fn two_bags_stay_isolated() {
         let mut a = BeamBag::default();
         let mut b = BeamBag::default();
-        ingest(&mut a, &shot_beam(3, 1, [0, 255, 0]), 0, 0, 0);
-        assert_eq!(a.len, 1);
-        assert_eq!(b.len, 0);
-        ingest(&mut b, &shot_beam(7, 2, [255, 0, 0]), 0, 0, 0);
-        assert_eq!(a.len, 1);
-        assert_eq!(b.len, 1);
+        push_beam(&mut a, &shot_beam(3, 1, [0, 255, 0]), 0, 0, 0);
+        assert_eq!(a.len(), 1);
+        assert_eq!(b.len(), 0);
+        push_beam(&mut b, &shot_beam(7, 2, [255, 0, 0]), 0, 0, 0);
+        assert_eq!(a.len(), 1);
+        assert_eq!(b.len(), 1);
         assert_eq!(a.entries[0].color, [0, 255, 0]);
         assert_eq!(b.entries[0].color, [255, 0, 0]);
         a.clear();
-        assert_eq!(a.len, 0);
-        assert_eq!(b.len, 1);
+        assert_eq!(a.len(), 0);
+        assert_eq!(b.len(), 1);
     }
 
     #[test]
@@ -378,7 +346,7 @@ mod tests {
 
         // Ingest freezes muzzle offsets for the beam lifetime.
         let mut bag = BeamBag::default();
-        ingest(&mut bag, &primary, ox, oy, oz);
+        push_beam(&mut bag, &primary, ox, oy, oz);
         assert_eq!(bag.entries[0].oy, 120);
         assert_eq!(bag.entries[0].ox, 0);
     }
@@ -410,5 +378,31 @@ mod tests {
         assert_eq!(e.0, 100);
         assert_eq!(e.1, 0);
         assert!(e.2.abs() <= 1);
+    }
+
+    #[test]
+    fn redraw_same_tick_does_not_duplicate_without_dedupe_scan() {
+        let land = crate::terrain::test_terrain_with_map(
+            8,
+            8,
+            [0, 0, 8, 8],
+            vec![(1, 1, 0, 13), (4, 1, 0, 13)],
+        );
+        let mut art = Art::bare_beams_host();
+        let shots = vec![shot_beam(3, 1, [0, 255, 0]), shot_beam(3, 2, [255, 0, 0])];
+        let units = [unit(1, None), unit(2, None)];
+        let snap = Snapshot {
+            tick: 3,
+            units: &units,
+            shots: &shots,
+            impacts: &[],
+        };
+        let mut c = Canvas::new();
+        sync_and_draw(&mut c, &land, (0, 0), &snap, &mut art);
+        assert_eq!(art.beams.len(), 2);
+        let cap = art.beams.entries.capacity();
+        sync_and_draw(&mut c, &land, (0, 0), &snap, &mut art);
+        assert_eq!(art.beams.len(), 2, "redraw must not double-admit");
+        assert_eq!(art.beams.entries.capacity(), cap, "steady redraw keeps capacity");
     }
 }

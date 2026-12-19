@@ -194,14 +194,14 @@ pub(super) fn load_art_hud(
     cfg: &Config,
     land: &Terrain,
     state: &BattleResponse,
-    _map_ini: &Ini,
+    session: &BattleSession,
     initial_facings: HashMap<u32, u8>,
 ) -> ArtHudBundle {
     let mut art = Art::new(lib, &cfg.profile, &land.map.theater);
     art.set_player_color(cfg.setup.rows[0].color);
     // Cached voxel rasters use neutral light. The live scene applies the map once.
     let mut motion = Motion::with_initial_facings(initial_facings);
-    motion.update(state);
+    motion.update_with_session(state, session);
     let mut input = Input::default();
     let mut hud = Hud::default();
     // Sidebar chrome / cameo sort follow the opening local faction (same as mount_side).
@@ -234,7 +234,7 @@ pub(super) fn prepare_sync(lib: &mut Library, cfg: &Config) -> Result<Parts, Str
         input,
         hud,
         bar,
-    } = load_art_hud(lib, cfg, &land, &state, &map_ini, initial_facings);
+    } = load_art_hud(lib, cfg, &land, &state, &session, initial_facings);
     Ok(Parts {
         land,
         session,
@@ -317,12 +317,9 @@ pub(super) fn advance(
                 .state
                 .as_ref()
                 .ok_or_else(|| "startup art without state".to_string())?;
-            let map_ini = startup
-                .map_ini
-                .as_ref()
-                .ok_or_else(|| "startup art without map_ini".to_string())?;
             let initial_facings = std::mem::take(&mut startup.initial_facings);
-            let bundle = load_art_hud(lib, cfg, land, state, map_ini, initial_facings);
+            let session = startup.session.as_ref().ok_or("startup missing session")?;
+            let bundle = load_art_hud(lib, cfg, land, state, session, initial_facings);
             startup.art = Some(bundle.art);
             startup.fog = Some(bundle.fog);
             startup.motion = Some(bundle.motion);

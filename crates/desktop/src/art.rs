@@ -56,8 +56,6 @@ pub(crate) const BUILDING_TOP_DY: i32 = 15;
 pub(crate) const BEAM_LEPTONS_PER_TILE: f64 = 256.0;
 /// Beam lifetime in simulation ticks (1s at base 15 Hz).
 pub(crate) const BEAM_LIFE_TICKS: u32 = 15;
-/// Soft cap on retained beams for one battle `Art`.
-pub(crate) const BEAM_CAP: usize = 64;
 const FOUNDATION_MIN: i32 = 1;
 const FOUNDATION_MAX: i32 = 12;
 const HEIGHT_MAX: i32 = 64;
@@ -241,8 +239,8 @@ struct VehicleYaw {
     turret_yaw32: Option<u16>,
 }
 
-/// One retained pulsed beam (fixed slots on [`BeamBag`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// One retained pulsed beam (slots grow with active events on [`BeamBag`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct BeamEntry {
     pub from: u32,
     pub to: u32,
@@ -251,29 +249,13 @@ pub(crate) struct BeamEntry {
     pub y: i32,
     pub tx: i32,
     pub ty: i32,
+    pub source_lift: u8,
+    pub target_lift: u8,
     /// World lepton offsets from fire-cell centre (FLH×facing), fixed at ingest.
     pub ox: i32,
     pub oy: i32,
     pub oz: i32,
     pub color: [u8; 3],
-}
-
-impl Default for BeamEntry {
-    fn default() -> Self {
-        Self {
-            from: 0,
-            to: 0,
-            fire_tick: 0,
-            x: 0,
-            y: 0,
-            tx: 0,
-            ty: 0,
-            ox: 0,
-            oy: 0,
-            oz: 0,
-            color: [0; 3],
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -283,29 +265,23 @@ pub(crate) struct BeamMount {
 }
 
 /// Per-battle pulsed-beam retain bag — owned by [`Art`], no process globals.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct BeamBag {
     mounts: HashMap<String, BeamMount>,
-    pub entries: [BeamEntry; BEAM_CAP],
-    pub len: usize,
-    pub last_tick: u32,
-}
-
-impl Default for BeamBag {
-    fn default() -> Self {
-        Self {
-            mounts: HashMap::new(),
-            entries: [BeamEntry::default(); BEAM_CAP],
-            len: 0,
-            last_tick: 0,
-        }
-    }
+    /// Active beams; capacity reused across frames (no per-frame alloc on steady load).
+    pub entries: Vec<BeamEntry>,
+    /// Snapshot tick whose shots were already ingested — redraw skips re-admit.
+    pub synced_tick: Option<u32>,
 }
 
 impl BeamBag {
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
     pub(crate) fn clear(&mut self) {
-        self.len = 0;
-        self.last_tick = 0;
+        self.entries.clear();
+        self.synced_tick = None;
     }
 }
 
@@ -558,6 +534,20 @@ impl Art {
             stance: pose.stance,
             idle: pose.idle,
         };
+        // Walking frames and eight-way facings may map to the exact same VXL
+        // pose. Reuse the parsed kit to avoid rasterizing those duplicates.
+        if pose.kind == KIND_VEHICLE {
+            self.key_buf.clear();
+            self.key_buf.push_str(tid);
+            self.key_buf.make_ascii_uppercase();
+            if let Some(Some(TypeArt { kind: TypeKind::VehicleVxl { kit, .. } })) =
+                self.types.get(&self.key_buf)
+            {
+                if let Some(kit) = kit.borrow().as_ref() {
+                    pose = kit.effective_pose(pose);
+                }
+            }
+        }
         let stance_tag = infantry_stance_cache_tag(self, lib, tid, pose);
         // Deployed sheet missing: static Ready only — clear move/panic so keys match Ready.
         if pose.stance.is_some_and(|s| s.deployed) && stance_tag.is_none() {
@@ -1025,6 +1015,28 @@ struct VxlVehicleKit {
     bytes: usize,
 }
 
+impl VxlVehicleKit {
+    fn animation_frame(&self, frame: usize) -> usize {
+        let period = self.parts.iter()
+            .filter_map(|part| part.hva.as_ref().map(|h| h.frames.len()))
+            .max().unwrap_or(1).max(1);
+        frame % period
+    }
+
+    fn effective_pose(&self, mut pose: SpritePose) -> SpritePose {
+        let frame = self.animation_frame(pose.frame.saturating_sub(1) as usize);
+        // Both the idle pose and the first movement frame use HVA frame zero.
+        pose.frame = if frame == 0 { 0 } else { frame as u32 + 1 };
+        if pose.chassis_yaw32.is_some() {
+            pose.facing = 0;
+        }
+        if self.parts.len() == 1 {
+            pose.turret_yaw32 = None;
+        }
+        pose
+    }
+}
+
 fn raster_vehicle_kit(
     kit: &VxlVehicleKit,
     pal: &Palette,
@@ -1043,15 +1055,7 @@ fn raster_vehicle_kit(
         None => facing8_to_rad(yaw.facing8),
     };
     let turret_rad = yaw.turret_yaw32.map(yaw32_to_rad);
-    let frame = {
-        let mut count = 1usize;
-        for part in &kit.parts {
-            if let Some(h) = &part.hva {
-                count = count.max(h.frames.len());
-            }
-        }
-        if count == 0 { 0 } else { hva_frame % count }
-    };
+    let frame = kit.animation_frame(hva_frame);
     // Borrow cached geometry — yaw / HVA frame / palette / light apply at raster time.
     rasterize_vxl(&kit.parts, pal, team, body_rad, turret_rad, frame)
 }
@@ -3051,7 +3055,7 @@ mod tests {
     fn beam_bags_on_separate_art_do_not_alias() {
         let mut a = BeamBag::default();
         let mut b = BeamBag::default();
-        a.entries[0] = BeamEntry {
+        a.entries.push(BeamEntry {
             from: 1,
             to: 2,
             fire_tick: 9,
@@ -3059,20 +3063,34 @@ mod tests {
             y: 0,
             tx: 1,
             ty: 0,
+            source_lift: 0,
+            target_lift: 0,
             ox: 0,
             oy: 0,
             oz: 0,
             color: [0, 255, 0],
-        };
-        a.len = 1;
-        a.last_tick = 9;
-        assert_eq!(b.len, 0);
+        });
+        a.synced_tick = Some(9);
+        assert_eq!(b.len(), 0);
         a.clear();
-        assert_eq!(a.len, 0);
-        assert_eq!(b.len, 0);
-        b.entries[0].color = [255, 0, 0];
-        b.len = 1;
-        assert_ne!(a.len, b.len);
+        assert_eq!(a.len(), 0);
+        assert_eq!(b.len(), 0);
+        b.entries.push(BeamEntry {
+            from: 0,
+            to: 0,
+            fire_tick: 0,
+            x: 0,
+            y: 0,
+            tx: 0,
+            ty: 0,
+            source_lift: 0,
+            target_lift: 0,
+            ox: 0,
+            oy: 0,
+            oz: 0,
+            color: [255, 0, 0],
+        });
+        assert_ne!(a.len(), b.len());
     }
 
     #[test]
@@ -4553,6 +4571,29 @@ Idle1=56,15,0,W\nIdle2=71,14,0,E\n",
             })) => Rc::clone(kit),
             _ => panic!("missing vehicle vxl type {key}"),
         }
+    }
+
+    #[test]
+    fn vehicle_pose_reuses_only_equivalent_rasters() {
+        let mut kit = tiny_vxl_kit(1);
+        let mut pose = cache_pose(KIND_VEHICLE, 0, 1, 0, Some(600), Some(1200), false);
+        let idle = kit.effective_pose(pose);
+        pose.facing = 4;
+        pose.frame = 6;
+        pose.turret_yaw32 = Some(1800);
+        assert_eq!(kit.effective_pose(pose), idle);
+        pose.chassis_yaw32 = Some(1201);
+        assert_ne!(kit.effective_pose(pose), idle);
+        pose.chassis_yaw32 = None;
+        assert_eq!(kit.effective_pose(pose).facing, 4);
+        let hva = kit.parts[0].hva.as_mut().unwrap();
+        hva.frames.push(hva.frames[0].clone());
+        kit.parts.push(VxlPart { sections: vec![], hva: None });
+        let animated = kit.effective_pose(pose);
+        assert_eq!(animated.frame, 2);
+        assert_eq!(animated.turret_yaw32, Some(1800));
+        pose.frame = 5;
+        assert_eq!(kit.effective_pose(pose).frame, 0);
     }
 
     #[test]

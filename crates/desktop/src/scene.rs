@@ -55,6 +55,14 @@ const HIT_CORE: [u8; 4] = [255, 140, 60, 255];
 const PLACE_OK: [u8; 4] = [80, 220, 120, 200];
 const PLACE_BAD: [u8; 4] = [220, 70, 70, 200];
 
+/// Admit pulsed beams from a step snapshot without painting (fast-forward batches).
+pub fn retain_combat_beams(art: &mut Art, land: &Terrain, state: &BattleResponse) {
+    let Some(snap) = Snapshot::from(state) else {
+        return;
+    };
+    beams::retain(art, land, &snap);
+}
+
 /// Draw the world below shroud, then placement hints and the selection marquee.
 /// Does not paint the right-hand HUD strip.
 /// `session` supplies per-visible-vehicle turret yaw; `None` keeps body-only sprites.
@@ -613,8 +621,8 @@ fn draw_combat_fx(
             // Pulsed RGB beam replaces the ordinary tracer; retained on `art.beams`.
             continue;
         }
-        let a = cell_to_screen(land, cam, shot.x, shot.y);
-        let b = cell_to_screen(land, cam, shot.tx, shot.ty);
+        let a = world_to_screen(cam, land.world_lifted(shot.x, shot.y, shot.source_lift));
+        let b = world_to_screen(cam, land.world_lifted(shot.tx, shot.ty, shot.target_lift));
         match shot.style {
             1 => draw_arc_shell(c, a, b),
             2 => {
@@ -631,7 +639,7 @@ fn draw_combat_fx(
     for hit in snap.impacts {
         // Prefer impact cell (tx,ty); fall back to origin if identical zeros only.
         let (ix, iy) = (hit.tx, hit.ty);
-        let p = cell_to_screen(land, cam, ix, iy);
+        let p = world_to_screen(cam, land.world_lifted(ix, iy, hit.target_lift));
         draw_hit_burst(c, p.0, p.1 - 4);
     }
 }
@@ -1052,10 +1060,6 @@ fn cell_frac_to_screen(land: &Terrain, cam: (i32, i32), x: f64, y: f64) -> (i32,
     let wx = ((x - y) * f64::from(HALF_W)).round() as i32;
     let wy = ((x + y - f64::from(z)) * f64::from(HALF_H)).round() as i32;
     world_to_screen(cam, (wx, wy))
-}
-
-fn cell_to_screen(land: &Terrain, cam: (i32, i32), x: i32, y: i32) -> (i32, i32) {
-    world_to_screen(cam, land.world(x, y))
 }
 
 fn world_to_screen(cam: (i32, i32), world: (i32, i32)) -> (i32, i32) {
@@ -1987,6 +1991,8 @@ mod tests {
             slot: 0,
             yaw32: 0,
             hull_yaw32: 0,
+            source_lift: 0,
+            target_lift: 0,
         };
         let mut state = state_with(vec![unit(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1, "DESO")], vec![]);
         if let BattleResponse::State {
@@ -2005,7 +2011,7 @@ mod tests {
         let painted_tracer = c.pixels.chunks_exact(4).any(|p| p == TRACER);
         assert!(!painted_tracer);
         // Fire-time PrimaryFireFLH vertical is frozen on the retained beam (not feet).
-        assert_eq!(art.beams.len, 1);
+        assert_eq!(art.beams.len(), 1);
         assert_eq!(art.beams.entries[0].oy, 120);
         // Foot cell projection still matches Terrain::world; muzzle lifts above it.
         let src_z = land.z_at(1, 1);
@@ -2042,7 +2048,7 @@ mod tests {
         let mut done = Canvas::new();
         draw_combat_fx(&mut done, &land, (0, 0), &snap, &mut art);
         assert_eq!(done.pixels, before, "beam must clear after life");
-        assert_eq!(art.beams.len, 0);
+        assert_eq!(art.beams.len(), 0);
 
         // A batched step can still report a shot from its first tick.
         if let BattleResponse::State { shots, .. } = &mut state {
@@ -2051,9 +2057,91 @@ mod tests {
         let snap = Snapshot::from(&state).expect("state");
         for _ in 0..2 {
             draw_combat_fx(&mut done, &land, (0, 0), &snap, &mut art);
-            assert_eq!(art.beams.len, 0);
+            assert_eq!(art.beams.len(), 0);
             assert_eq!(done.pixels, before);
         }
+    }
+
+    #[test]
+    fn dense_beams_and_mixed_tracers_retain_at_least_171() {
+        let land = crate::terrain::test_terrain_with_map(
+            16,
+            16,
+            [0, 0, 16, 16],
+            (0..16)
+                .flat_map(|y| (0..16).map(move |x| (x, y, 0, 13)))
+                .collect(),
+        );
+        let mut art = Art::bare_beams_host();
+        const DENSE: usize = 171;
+        let mut shots = Vec::with_capacity(DENSE + 40);
+        for i in 0..DENSE {
+            shots.push(ShotDto {
+                from: 1 + i as u32,
+                to: 2 + i as u32,
+                x: (i % 14) as i32 + 1,
+                y: 1,
+                tx: (i % 14) as i32 + 1,
+                ty: 4,
+                tick: 5,
+                flight: 0,
+                style: 0,
+                anim: String::new(),
+                beam: Some([0, 220, 40]),
+                slot: 0,
+                yaw32: 0,
+                hull_yaw32: 0,
+                source_lift: 0,
+                target_lift: 0,
+            });
+        }
+        // Mixed ordinary tracers share the snapshot; beams must not be capped at 64.
+        for i in 0..40 {
+            shots.push(ShotDto {
+                from: 900 + i as u32,
+                to: 901 + i as u32,
+                x: 2,
+                y: 2,
+                tx: 6,
+                ty: 2,
+                tick: 5,
+                flight: 0,
+                style: 0,
+                anim: String::new(),
+                beam: None,
+                slot: 0,
+                yaw32: 0,
+                hull_yaw32: 0,
+                source_lift: 0,
+                target_lift: 0,
+            });
+        }
+        let mut state = state_with(vec![], vec![]);
+        if let BattleResponse::State {
+            tick, shots: out, ..
+        } = &mut state
+        {
+            *tick = 5;
+            *out = Box::new(shots);
+        }
+        let snap = Snapshot::from(&state).expect("state");
+        let mut c = Canvas::new();
+        let before = c.pixels.clone();
+        draw_combat_fx(&mut c, &land, (0, 0), &snap, &mut art);
+        assert_eq!(art.beams.len(), DENSE, "active beam count must follow events");
+        assert!(
+            art.beams.entries.capacity() >= DENSE,
+            "bag grows with active volume"
+        );
+        assert_ne!(c.pixels, before, "dense beams must paint");
+        let painted_tracer = c.pixels.chunks_exact(4).any(|p| p == TRACER);
+        assert!(painted_tracer, "mixed ordinary tracers still draw");
+        // Redraw same snap: no duplicate admit.
+        draw_combat_fx(&mut c, &land, (0, 0), &snap, &mut art);
+        assert_eq!(art.beams.len(), DENSE);
+        // Mid-batch retain API keeps the same bag without a second walk for dedupe.
+        retain_combat_beams(&mut art, &land, &state);
+        assert_eq!(art.beams.len(), DENSE);
     }
 
     #[test]
@@ -2081,6 +2169,8 @@ mod tests {
             slot: 0,
             yaw32: 0,
             hull_yaw32: 0,
+            source_lift: 0,
+            target_lift: 0,
         };
         let shot_b = ShotDto {
             from: 3,
@@ -2097,6 +2187,8 @@ mod tests {
             slot: 0,
             yaw32: 0,
             hull_yaw32: 0,
+            source_lift: 0,
+            target_lift: 0,
         };
         let mut state_a = state_with(vec![], vec![]);
         if let BattleResponse::State {
@@ -2120,14 +2212,14 @@ mod tests {
         let mut cb = Canvas::new();
         draw_combat_fx(&mut ca, &land, (0, 0), &snap_a, &mut art_a);
         draw_combat_fx(&mut cb, &land, (0, 0), &snap_b, &mut art_b);
-        assert_eq!(art_a.beams.len, 1);
-        assert_eq!(art_b.beams.len, 1);
+        assert_eq!(art_a.beams.len(), 1);
+        assert_eq!(art_b.beams.len(), 1);
         assert_eq!(art_a.beams.entries[0].color, [0, 255, 0]);
         assert_eq!(art_b.beams.entries[0].color, [255, 0, 0]);
         // Clearing battle A must not touch battle B.
         art_a.beams.clear();
-        assert_eq!(art_a.beams.len, 0);
-        assert_eq!(art_b.beams.len, 1);
+        assert_eq!(art_a.beams.len(), 0);
+        assert_eq!(art_b.beams.len(), 1);
         assert_eq!(art_b.beams.entries[0].color, [255, 0, 0]);
     }
 

@@ -291,6 +291,7 @@ impl App {
             held("ArrowRight") - held("ArrowLeft"),
             held("ArrowDown") - held("ArrowUp"),
         ));
+        let input_done = self.measuring().then(Instant::now);
         self.game.frame(dt_ms, &mut self.canvas);
         let pos = if self.live_input() {
             self.cursor_physical.filter(|_|self.focused).and_then(|(x,y)|logical(self.surface_w,self.surface_h,x,y))
@@ -298,12 +299,28 @@ impl App {
         let painted=pos.is_some_and(|p|self.game.draw_pointer(&mut self.canvas,p,wall_ms));
         self.set_cursor_hidden(painted && self.live_input());
 
+        let submit = input_done.map(|_| Instant::now());
         let Some(presenter) = self.presenter.as_mut() else {
             return;
         };
         if let Err(err) = presenter.present(&self.canvas.pixels) {
             self.fail(event_loop, err);
             return;
+        }
+
+        // Record outliers before optional PNG encoding. These are CPU times
+        // through presentation submission, not physical display timestamps.
+        if let (Some(input_done), Some(submit)) = (input_done, submit) {
+            let end = Instant::now();
+            let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
+            let total_ms = ms(end.duration_since(now));
+            if total_ms >= 50.0 {
+                println!(
+                    "slow_frame={} tick={} total_ms={total_ms:.3} input_ms={:.3} sim_ms={:.3} draw_ms={:.3} present_ms={:.3}",
+                    self.presented, self.game.tick(), ms(input_done.duration_since(now)),
+                    self.game.timing_ms.0, self.game.timing_ms.1, ms(end.duration_since(submit))
+                );
+            }
         }
 
         // Optional mid-run PNG: same canvas as this present, never the final path.

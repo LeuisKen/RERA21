@@ -63,7 +63,6 @@ const MAX_SIZE: i32 = 2048;
 const MAX_UNITS: usize = 4096;
 const MIN_TICKS: u32 = 1;
 const MAX_TICKS: u32 = 8;
-const MAX_SHOTS: usize = 128;
 const VERSE_SLOTS: usize = 11;
 const SKIRMISH_ECONOMY_CREDITS: u32 = 10_000;
 const MIN_FOUNDATION: i32 = 1;
@@ -138,6 +137,10 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+fn is_zero_u8(value: &u8) -> bool {
+    *value == 0
+}
+
 fn is_zero_u16(value: &u16) -> bool {
     *value == 0
 }
@@ -181,6 +184,11 @@ pub struct ShotDto {
     pub yaw32: u16,
     /// Hull bearing at fire time, independent of the turret swivel.
     pub hull_yaw32: u16,
+    /// Height above the ground at the time of this event, in terrain steps.
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub source_lift: u8,
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub target_lift: u8,
 }
 
 /// One carrier's limbo passengers in a snapshot. Omitted entirely when empty.
@@ -977,10 +985,7 @@ impl BattleSession {
 
     /// Render the bridge deck only for a unit actually travelling on it.
     pub fn deck_elevation(&self, id: u32, x: i32, y: i32) -> u8 {
-        let Some(battle) = self.battle.as_ref() else { return 0 };
-        if !battle.unit_on_bridge(id) { return 0; }
-        battle.terrain_grid().and_then(|grid| grid.get(x,y))
-            .filter(|cell| cell.has_bridge()).map_or(0, |cell| cell.bridge_elev)
+        self.battle.as_ref().map_or(0, |battle| deck_lift(battle, id, x, y))
     }
 
     pub fn radiation_revision(&self) -> u64 {
@@ -1821,30 +1826,12 @@ impl BattleSession {
             }
             // Drain field grants + ability pulses once (no second field/ability tick).
             self.tick_session_bindings();
-            {
-                let battle = self.battle.as_ref().unwrap();
-                // Accumulate each tick independently up to MAX_SHOTS (no prior-tick replay).
-                if shots.len() < MAX_SHOTS {
-                    for shot in battle.shots() {
-                        if shots.len() >= MAX_SHOTS {
-                            break;
-                        }
-                        shots.push(shot_dto(shot));
-                    }
-                }
-                if impacts.len() < MAX_SHOTS {
-                    for shot in battle.impacts() {
-                        if impacts.len() >= MAX_SHOTS {
-                            break;
-                        }
-                        impacts.push(shot_dto(shot));
-                    }
-                }
-            }
             // Ended this tick: skip mission + economy; keep this frame, stop the batch.
             // Later steps also no-op at the guard above (sim ticks stay frozen).
             if self.campaign_ended() {
+                // Filter FX under the terminal vision for this fire tick.
                 self.refresh_session_vision();
+                self.collect_tick_fx(&mut shots, &mut impacts);
                 break;
             }
             let sight = self.apply_mission_tick(selected);
@@ -1860,12 +1847,27 @@ impl BattleSession {
             if let Some(vision) = self.vision.as_mut() {
                 apply_sight_effects(vision, sight);
             }
+            // Accumulate after this tick's vision so shroud matches fire-time sight,
+            // not a later re-cover in the same fast-forward batch.
+            self.collect_tick_fx(&mut shots, &mut impacts);
             // Mission/rewards/texts for the ending frame are kept; stop further iterations.
             if self.campaign_ended() {
                 break;
             }
         }
-        self.snapshot_shots(shots, impacts)
+        // Multi-tick batches must respect both event-time and final visibility.
+        if ticks == 1 {
+            self.snapshot_visible(shots, impacts)
+        } else {
+            self.snapshot_shots(shots, impacts)
+        }
+    }
+
+    fn collect_tick_fx(&self, shots: &mut Vec<ShotDto>, impacts: &mut Vec<ShotDto>) {
+        let battle = self.battle.as_ref().expect("session present");
+        let vision = self.vision.as_ref();
+        append_visible_fx(shots, battle.shots(), battle, vision, shroud_shot);
+        append_visible_fx(impacts, battle.impacts(), battle, vision, shroud_impact);
     }
 
     fn campaign_ended(&self) -> bool {
@@ -4061,6 +4063,18 @@ impl BattleSession {
 
     fn snapshot_shots(&self, shots: Vec<ShotDto>, impacts: Vec<ShotDto>) -> BattleResponse {
         let battle = self.battle.as_ref().expect("session present");
+        let vision = self.vision.as_ref();
+        let (shots, impacts) = shroud_projectiles(shots, impacts, battle, vision);
+        self.snapshot_visible(shots, impacts)
+    }
+
+    /// Build a state response from FX that were already shroud-filtered (or empty).
+    fn snapshot_visible(
+        &self,
+        shots: Vec<ShotDto>,
+        impacts: Vec<ShotDto>,
+    ) -> BattleResponse {
+        let battle = self.battle.as_ref().expect("session present");
         let (catalog, current, power) = self.factory.view();
         let queues = self.factory.queues();
         let queues = if queues.is_empty() {
@@ -4092,7 +4106,6 @@ impl BattleSession {
                 )
             })
             .collect();
-        let (shots, impacts) = shroud_projectiles(shots, impacts, battle, vision);
         let impacts = if impacts.is_empty() {
             None
         } else {
@@ -4442,9 +4455,11 @@ fn shroud_shot(mut shot: ShotDto, battle: &Battle, vision: &VisionState) -> Opti
         shot.slot = 0;
         shot.yaw32 = 0;
         shot.hull_yaw32 = 0;
+        shot.source_lift = 0;
     }
     if !shroud_id_visible(shot.to, battle, vision) {
         shot.to = SHROUD_CLEARED_ID;
+        shot.target_lift = 0;
     }
     Some(shot)
 }
@@ -4461,13 +4476,42 @@ fn shroud_impact(mut shot: ShotDto, battle: &Battle, vision: &VisionState) -> Op
         shot.slot = 0;
         shot.yaw32 = 0;
         shot.hull_yaw32 = 0;
+        shot.source_lift = 0;
         shot.x = shot.tx;
         shot.y = shot.ty;
     }
     if !shroud_id_visible(shot.to, battle, vision) {
         shot.to = SHROUD_CLEARED_ID;
+        shot.target_lift = 0;
     }
     Some(shot)
+}
+
+fn deck_lift(battle: &Battle, id: u32, x: i32, y: i32) -> u8 {
+    let Some(cell) = battle.terrain_grid().and_then(|grid| grid.get(x, y)) else {
+        return 0;
+    };
+    if cell.has_bridge() && battle.unit_on_bridge(id) { cell.bridge_elev } else { 0 }
+}
+
+/// Event volume follows the simulated volley. Preserve order and allow neither
+/// ordinary fire nor hidden shots to displace a later visible effect.
+fn append_visible_fx(
+    out: &mut Vec<ShotDto>,
+    events: &[Shot],
+    battle: &Battle,
+    vision: Option<&VisionState>,
+    filter: impl Fn(ShotDto, &Battle, &VisionState) -> Option<ShotDto>,
+) {
+    out.extend(events.iter().filter_map(|event| {
+        let mut dto = shot_dto(event);
+        dto.source_lift = deck_lift(battle, dto.from, dto.x, dto.y);
+        dto.target_lift = deck_lift(battle, dto.to, dto.tx, dto.ty);
+        match vision {
+            Some(vision) => filter(dto, battle, vision),
+            None => Some(dto),
+        }
+    }));
 }
 
 fn shot_dto(shot: &Shot) -> ShotDto {
@@ -4486,6 +4530,8 @@ fn shot_dto(shot: &Shot) -> ShotDto {
         slot: shot.slot,
         yaw32: shot.yaw32,
         hull_yaw32: shot.hull_yaw32,
+        source_lift: 0,
+        target_lift: 0,
     }
 }
 
@@ -6230,7 +6276,7 @@ mod tests {
         let BattleResponse::State { shots, .. } = stepped else {
             panic!("expected state, got {stepped:?}");
         };
-        assert!(shots.len() <= MAX_SHOTS);
+        assert!(shots.iter().all(|shot| shot.tick <= 2));
     }
 
     fn encode_blocked_bits(width: i32, height: i32, set: &[usize]) -> String {
@@ -7615,6 +7661,8 @@ mod tests {
             slot: 0,
             yaw32: 0,
             hull_yaw32: 0,
+            source_lift: 0,
+            target_lift: 0,
         })
         .unwrap();
         assert_eq!(shot.get("tick").and_then(|v| v.as_u64()), Some(0));
@@ -7639,6 +7687,8 @@ mod tests {
             slot: 1,
             yaw32: 2880,
             hull_yaw32: 0,
+            source_lift: 0,
+            target_lift: 0,
         })
         .unwrap();
         assert_eq!(
@@ -8007,6 +8057,8 @@ mod tests {
             slot: 0,
             yaw32: 0,
             hull_yaw32: 0,
+            source_lift: 0,
+            target_lift: 0,
         }
     }
 
@@ -8097,6 +8149,7 @@ mod tests {
         let mut oriented = sample_shot(2, 3, 1, 1, 3, 3);
         oriented.beam = Some([1, 2, 3]);
         oriented.slot = 1;
+        oriented.source_lift = 4;
         oriented.yaw32 = 90 * 32;
         oriented.hull_yaw32 = 180 * 32;
         let (shots, _) =
@@ -8105,6 +8158,34 @@ mod tests {
         assert_eq!(shots[0].slot, 0);
         assert_eq!(shots[0].yaw32, 0);
         assert_eq!(shots[0].hull_yaw32, 0);
+        assert_eq!(shots[0].source_lift, 0);
+    }
+
+    #[test]
+    fn dense_mixed_volley_preserves_every_visible_event_in_order() {
+        let battle = fog_battle();
+        let vision = vision_revealing(&[(1, 1), (3, 3)]);
+        let shot = Shot {
+            from: 1, to: 3, x: 1, y: 1, tx: 3, ty: 3, tick: 5,
+            flight: 0, style: 0, anim: [0; 16], beam: None,
+            slot: 0, yaw32: 0, hull_yaw32: 0,
+        };
+        let mut events = vec![shot; 200];
+        events.push(Shot { tx: 7, ty: 5, ..shot });
+        events.extend((0..171).map(|i| Shot { beam: Some([i, 220, 40]), ..shot }));
+        let mut shots = Vec::new();
+        append_visible_fx(&mut shots, &events, &battle, Some(&vision), shroud_shot);
+        assert_eq!(shots.len(), 371);
+        assert!(shots[..200].iter().all(|s| s.beam.is_none()));
+        for (i, effect) in shots[200..].iter().enumerate() {
+            assert_eq!(effect.beam, Some([i as u8, 220, 40]));
+        }
+        let mut impacts = Vec::new();
+        append_visible_fx(&mut impacts, &events, &battle, Some(&vision), shroud_impact);
+        assert_eq!(impacts.len(), 371);
+        let covered = VisionState::new(8, 6);
+        let (shots, impacts) = shroud_projectiles(shots, impacts, &battle, Some(&covered));
+        assert!(shots.is_empty() && impacts.is_empty());
     }
 
     #[test]

@@ -20,6 +20,7 @@
 //! board, and Ctrl+Shift attack-move follow the classic desktop path.
 
 use std::collections::HashSet;
+use std::time::{Duration, Instant};
 
 use crate::motion::Pose;
 use crate::terrain::Terrain;
@@ -70,6 +71,32 @@ struct SkirmishTable {
     allied: [bool; SKIRMISH_SIDE_SLOTS],
 }
 
+/// Marquee preview and final intent are separate. A quick small excursion over
+/// empty ground can still be a click. A larger excursion commits to selection,
+/// even if the pointer subsequently doubles back.
+#[derive(Debug)]
+struct FieldPress {
+    origin: (i32, i32),
+    started: Instant,
+    peak_sq: i32,
+}
+
+const QUICK_PRESS: Duration = Duration::from_millis(180);
+
+impl FieldPress {
+    fn distance_sq(&self, x: i32, y: i32) -> i32 {
+        let dx = x - self.origin.0;
+        let dy = y - self.origin.1;
+        dx * dx + dy * dy
+    }
+
+    fn quick_click(&self, x: i32, y: i32) -> bool {
+        self.peak_sq <= HALF_W * HALF_W
+            && self.distance_sq(x, y) <= HALF_H * HALF_H
+            && self.started.elapsed() <= QUICK_PRESS
+    }
+}
+
 /// Pointer / selection state consumed by scene and HUD.
 #[derive(Default, Debug)]
 pub struct Input {
@@ -80,8 +107,7 @@ pub struct Input {
     pub drag: Option<(i32, i32, i32, i32)>,
     pub hover: (i32, i32),
     pub mode: Mode,
-    press: Option<(i32, i32)>,
-    moved: bool,
+    press: Option<FieldPress>,
     /// Last sole-selected id for MCV double-select deploy.
     last_select: Option<u32>,
     /// Skirmish friend/foe by side; `None` keeps legacy enemy=1.
@@ -127,32 +153,45 @@ impl Input {
     /// Left-button press on the battlefield.
     pub fn down(&mut self, x: i32, y: i32) {
         self.hover = (x, y);
-        self.press = Some((x, y));
-        self.moved = false;
+        self.press = Some(FieldPress {
+            origin: (x, y),
+            started: Instant::now(),
+            peak_sq: 0,
+        });
         self.drag = None;
     }
 
     /// Pointer move: updates hover and opens the marquee after [`DRAG_PX`].
     pub fn motion(&mut self, x: i32, y: i32) {
         self.hover = (x, y);
-        let Some((x0, y0)) = self.press else {
+        let Some(press) = self.press.as_mut() else {
             return;
         };
-        let dx = x - x0;
-        let dy = y - y0;
-        if !self.moved && dx * dx + dy * dy >= DRAG_PX * DRAG_PX {
-            self.moved = true;
+        let dist = press.distance_sq(x, y);
+        press.peak_sq = press.peak_sq.max(dist);
+        let (x0, y0) = press.origin;
+        self.drag = (dist >= DRAG_PX * DRAG_PX).then_some((x0, y0, x, y));
+    }
+
+    /// Normal clicks pick the body and its ground cell at the same position.
+    /// Armed tools (placement, support, etc.) confirm at the release position.
+    pub(crate) fn click_position(&self, x: i32, y: i32) -> (i32, i32) {
+        match (&self.mode, &self.press) {
+            (Mode::Normal, Some(press)) => press.origin,
+            _ => (x, y),
         }
-        if self.moved {
-            self.drag = Some((x0, y0, x, y));
-        }
+    }
+
+    pub(crate) fn crossed_drag_threshold(&self, x: i32, y: i32) -> bool {
+        self.press.as_ref().is_some_and(|p| {
+            p.peak_sq.max(p.distance_sq(x, y)) >= DRAG_PX * DRAG_PX
+        })
     }
 
     /// Right-button: exit place/repair/sell/support/attack-move, else clear selection.
     /// Never issues a ground move.
     pub fn cancel(&mut self) {
         self.press = None;
-        self.moved = false;
         self.drag = None;
         if self.mode != Mode::Normal {
             self.mode = Mode::Normal;
@@ -257,9 +296,7 @@ impl Input {
     ) -> Option<Request> {
         self.hover = (x, y);
         let press = self.press.take();
-        let moved = self.moved;
-        let drag = self.drag.take();
-        self.moved = false;
+        self.drag = None;
 
         let BattleResponse::State {
             units,
@@ -341,15 +378,31 @@ impl Input {
             Mode::Normal => {}
         }
 
-        if moved {
-            if let Some((x0, y0, x1, y1)) = drag.or_else(|| press.map(|(a, b)| (a, b, x, y))) {
-                self.box_select(x0, y0, x1, y1, shift, &world);
+        let (px, py) = press.as_ref().map_or((x, y), |p| p.origin);
+        if let Some(press) = press {
+            let end_sq = press.distance_sq(x, y);
+            if press.peak_sq.max(end_sq) >= DRAG_PX * DRAG_PX {
+                // Keep genuine tight selections, including Shift-add. A folded
+                // marquee has no area; a wide or slow drag still consumes it.
+                let quick_order = !shift && !ctrl && !self.selected.is_empty()
+                    && press.quick_click(x, y);
+                if end_sq >= DRAG_PX * DRAG_PX
+                    && self.box_select((px, py), (x, y), shift, quick_order, &world)
+                {
+                    return None;
+                }
+                if !quick_order {
+                    return None;
+                }
             }
-            return None;
         }
 
-        let (px, py) = press.unwrap_or((x, y));
-        self.handle_click(px, py, shift, ctrl, &world, cell)
+        let intent = self.handle_click(px, py, shift, ctrl, &world, cell);
+        if intent.is_some() {
+            // An intervening order ends a double-select gesture.
+            self.last_select = None;
+        }
+        intent
     }
 
     /// Hotkeys: winit `KeyCode` Debug names, plus chord literals
@@ -561,13 +614,12 @@ impl Input {
 
     fn box_select(
         &mut self,
-        x0: i32,
-        y0: i32,
-        x1: i32,
-        y1: i32,
+        (x0, y0): (i32, i32),
+        (x1, y1): (i32, i32),
         additive: bool,
+        quick_order: bool,
         world: &WorldView<'_>,
-    ) {
+    ) -> bool {
         let (min_x, max_x) = if x0 <= x1 { (x0, x1) } else { (x1, x0) };
         let (min_y, max_y) = if y0 <= y1 { (y0, y1) } else { (y1, y0) };
         let box_r = Rect {
@@ -606,9 +658,12 @@ impl Input {
         if hits.len() > 1 {
             hits.retain(|(_, kind)| *kind != KIND_BASE);
         }
-        // An empty drag is not an explicit deselect or a ground order.
-        if hits.is_empty() {
-            return;
+        // A small flick over the issuing squad should not collapse it to
+        // whoever happened to be crossing the destination during mouse-up.
+        if hits.is_empty()
+            || (quick_order && hits.iter().all(|(id, _)| self.selected.contains(id)))
+        {
+            return false;
         }
         self.last_select = None;
         if !additive {
@@ -624,6 +679,7 @@ impl Input {
                 }
             }
         }
+        true
     }
 
     fn issue_command_at(
@@ -1379,6 +1435,59 @@ mod tests {
         input.motion(216, 104);
         input.up(216, 104, false, false, &st, &poses, None);
         assert_eq!(input.selected, [2]);
+    }
+
+    #[test]
+    fn rapid_empty_jitter_retargets_but_real_marquee_wins() {
+        let mut input = Input { selected: vec![1], ..Default::default() };
+        let st = state(vec![
+            unit(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+            unit(2, SIDE_PLAYER, KIND_INFANTRY, 1, 0),
+        ]);
+        let poses = [pose(1, 100, 100), pose(2, 200, 100)];
+        for (peak, end) in [(6, 6), (10, 10), (20, 0), (12, 4)] {
+            input.down(40, 40);
+            input.motion(40 + peak, 42);
+            input.motion(40 + end, 40);
+            assert_eq!(input.click_position(40 + end, 40), (40, 40));
+            let req = input.up(40 + end, 40, false, false, &st, &poses, Some((5, 6)));
+            assert!(matches!(req, Some(Request::Move { x: 5, y: 6, .. })));
+            assert_eq!(input.selected, [1]);
+            assert!(input.drag.is_none());
+        }
+        for (peak, end, slow) in [(10, 10, true), (80, 0, false), (80, 80, false)] {
+            input.down(40, 40);
+            if slow {
+                input.press.as_mut().unwrap().started -= QUICK_PRESS + Duration::from_millis(1);
+            }
+            input.motion(40 + peak, 42);
+            assert!(input.up(40 + end, 40, false, false, &st, &poses, Some((5, 6))).is_none());
+            assert_eq!(input.selected, [1]);
+        }
+        input.down(194, 86);
+        input.motion(204, 90);
+        assert!(input.up(204, 90, false, false, &st, &poses, Some((5, 6))).is_none());
+        assert_eq!(input.selected, [2]);
+    }
+
+    #[test]
+    fn flick_over_own_moving_squad_does_not_reselect_one_member() {
+        let mut input = Input { selected: vec![1, 2], ..Default::default() };
+        let st = state(vec![
+            unit(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+            unit(2, SIDE_PLAYER, KIND_VEHICLE, 1, 0),
+        ]);
+        let poses = [pose(1, 100, 100), pose(2, 200, 100)];
+        input.down(96, 98);
+        input.motion(106, 100);
+        let req = input.up(106, 100, false, false, &st, &poses, Some((7, 5)));
+        assert!(matches!(req, Some(Request::Move { ids, x: 7, y: 5 }) if ids == [1, 2]));
+        assert_eq!(input.selected, [1, 2]);
+        input.down(96, 98);
+        input.motion(106, 100);
+        input.press.as_mut().unwrap().started -= Duration::from_secs(1);
+        assert!(input.up(106, 100, false, false, &st, &poses, Some((7, 5))).is_none());
+        assert_eq!(input.selected, [1]);
     }
 
     #[test]

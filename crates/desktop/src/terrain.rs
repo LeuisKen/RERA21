@@ -332,8 +332,12 @@ impl Terrain {
 
     /// Cell → world pixel: `((x-y)*30, (x+y-z)*15)`.
     pub fn world(&self, x: i32, y: i32) -> (i32, i32) {
-        let z = i32::from(self.z_at(x, y));
-        world_point(x, y, z)
+        self.world_lifted(x, y, 0)
+    }
+
+    /// A bridge and the ground below it share a map cell.
+    pub(crate) fn world_lifted(&self, x: i32, y: i32, lift: u8) -> (i32, i32) {
+        world_point(x, y, i32::from(self.z_at(x, y)) + i32::from(lift))
     }
 
     /// Inverse pick in world pixels → cell, or `None`.
