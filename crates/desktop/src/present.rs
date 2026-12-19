@@ -1,6 +1,7 @@
 //! Native GPU present path: upload fixed 1280x960 RGBA8 sRGB frames to a
 //! letterboxed, nearest-filtered fullscreen triangle on a wgpu surface.
 
+use crate::{canvas::Canvas, menu::font::Overlay};
 use std::sync::Arc;
 
 use winit::window::Window;
@@ -36,9 +37,18 @@ fn vs(@builtin(vertex_index) i: u32) -> VOut {
 @group(0) @binding(0) var samp: sampler;
 @group(0) @binding(1) var tex: texture_2d<f32>;
 
+@group(0) @binding(2) var labels: texture_2d<f32>;
+
 @fragment
 fn fs(in: VOut) -> @location(0) vec4f {
-    return textureSampleLevel(tex, samp, in.uv, 0.0);
+    let art = textureSampleLevel(tex, samp, in.uv, 0.0);
+    let ink = textureSampleLevel(labels, samp, in.uv, 0.0);
+    if ink.a == 0.0 {return art;}
+    // Grayscale glyph coverage is premultiplied in display space. Keep the
+    // exact same edge intensity on sRGB surfaces and in exported snapshots.
+    let bg = select(1.055 * pow(art.rgb, vec3f(1.0 / 2.4)) - 0.055, art.rgb * 12.92, art.rgb <= vec3f(0.0031308));
+    let rgb = ink.rgb + bg * (1.0 - ink.a);
+    return vec4f(select(pow((rgb + 0.055) / 1.055, vec3f(2.4)), rgb / 12.92, rgb <= vec3f(0.04045)), 1.0);
 }
 "#;
 
@@ -92,6 +102,10 @@ pub struct Presenter {
     pipeline: wgpu::RenderPipeline,
     bind_group: wgpu::BindGroup,
     content: wgpu::Texture,
+    sampler: wgpu::Sampler,
+    layout: wgpu::BindGroupLayout,
+    text_texture: wgpu::Texture,
+    overlay: Overlay,
     width: u32,
     height: u32,
 }
@@ -173,6 +187,16 @@ impl Presenter {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -220,7 +244,6 @@ impl Presenter {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        let content_view = content.create_view(&wgpu::TextureViewDescriptor::default());
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("content-nearest"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -231,21 +254,8 @@ impl Presenter {
             mipmap_filter: wgpu::FilterMode::Nearest,
             ..Default::default()
         });
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("present-bind"),
-            layout: &bind_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::Sampler(&sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&content_view),
-                },
-            ],
-        });
-
+        let (overlay, text_texture, bind_group) =
+            Self::layers(&device, &bind_layout, &sampler, &content, width, height);
         Ok(Self {
             surface,
             device,
@@ -254,9 +264,64 @@ impl Presenter {
             pipeline,
             bind_group,
             content,
+            sampler,
+            layout: bind_layout,
+            text_texture,
+            overlay,
             width: size.width,
             height: size.height,
         })
+    }
+
+    fn layers(
+        device: &wgpu::Device,
+        bind_layout: &wgpu::BindGroupLayout,
+        sampler: &wgpu::Sampler,
+        content: &wgpu::Texture,
+        width: u32,
+        height: u32,
+    ) -> (Overlay, wgpu::Texture, wgpu::BindGroup) {
+        let (_, _, dw, dh) = fit(width, height).unwrap_or((0, 0, 1, 1));
+        let (dw, dh) = (dw.max(1), dh.max(1));
+        let text_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("native labels"),
+            size: wgpu::Extent3d {
+                width: dw,
+                height: dh,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let content_view = content.create_view(&wgpu::TextureViewDescriptor::default());
+        let text_view = text_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("present-bind"),
+            layout: bind_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&content_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&text_view),
+                },
+            ],
+        });
+
+        (Overlay::new(dw, dh), text_texture, bind_group)
+    }
+    pub fn capture(&self, c: &Canvas) -> Canvas {
+        self.overlay.capture(c)
     }
 
     /// Update the swapchain to the physical window size.
@@ -272,7 +337,8 @@ impl Presenter {
     }
 
     /// Upload a full 1280x960 RGBA8 frame and present it letterboxed.
-    pub fn present(&mut self, rgba: &[u8]) -> Result<(), String> {
+    pub fn present(&mut self, canvas: &Canvas) -> Result<(), String> {
+        let rgba = &canvas.pixels;
         if rgba.len() != CONTENT_BYTES {
             return Err(format!(
                 "rgba length {} != expected {}",
@@ -284,6 +350,22 @@ impl Presenter {
             return Ok(());
         }
 
+        // Allocate at most once per presented frame, even during a live resize.
+        if let Some((_, _, w, h)) = fit(self.width, self.height) {
+            if (w, h) != (self.text_texture.width(), self.text_texture.height()) {
+                (self.overlay, self.text_texture, self.bind_group) = Self::layers(
+                    &self.device,
+                    &self.layout,
+                    &self.sampler,
+                    &self.content,
+                    self.width,
+                    self.height,
+                );
+            }
+        }
+        if self.overlay.update(&canvas.labels) {
+            self.overlay.upload(&self.queue, &self.text_texture);
+        }
         self.queue.write_texture(
             self.content.as_image_copy(),
             rgba,

@@ -51,6 +51,7 @@ impl Image {
 /// Fixed 1280×960 RGBA8 drawing surface.
 #[derive(Clone, Debug)]
 pub struct Canvas {
+    pub(crate) labels: crate::menu::font::Labels,
     pub w: usize,
     pub h: usize,
     pub pixels: Vec<u8>,
@@ -59,6 +60,7 @@ pub struct Canvas {
 impl Canvas {
     pub fn new() -> Self {
         Self {
+            labels: Default::default(),
             w: CANVAS_W,
             h: CANVAS_H,
             pixels: vec![0; CANVAS_W * CANVAS_H * 4],
@@ -66,6 +68,7 @@ impl Canvas {
     }
 
     pub fn clear(&mut self, c: [u8; 4]) {
+        self.labels.clear();
         for px in self.pixels.chunks_exact_mut(4) {
             px.copy_from_slice(&c);
         }
@@ -215,6 +218,15 @@ impl Canvas {
         if size == 0 {
             return;
         }
+        if self.labels.active {
+            let width = (self.w as i32).saturating_sub(x);
+            crate::menu::font::label(self, s, x, y, width, size, false, c);
+            return;
+        }
+        self.bitmap_text(s,x,y,size,c);
+    }
+
+    pub(crate) fn bitmap_text(&mut self, s: &str, x: i32, y: i32, size: u32, c: [u8; 4]) {
         let size = size as i32;
         let mut cursor = x;
         for ch in s.chars() {

@@ -157,7 +157,7 @@ impl App {
         }
         self.finished = true;
         if let Some(path) = self.snapshot.take() {
-            if let Err(err) = write_png(&path, &self.canvas) {
+            if let Err(err) = self.write_canvas(&path) {
                 self.fatal = Some(err);
             }
         }
@@ -324,6 +324,7 @@ impl App {
             held("ArrowDown") - held("ArrowUp"),
         ));
         let input_done = self.measuring().then(Instant::now);
+        self.canvas.labels.begin();
         let after_submit = self.game.frame(dt_ms, &mut self.canvas);
         let pos = if self.live_input() {
             self.cursor_physical.filter(|_|self.focused).and_then(|(x,y)|logical(self.surface_w,self.surface_h,x,y))
@@ -335,7 +336,7 @@ impl App {
         let Some(presenter) = self.presenter.as_mut() else {
             return;
         };
-        if let Err(err) = presenter.present(&self.canvas.pixels) {
+        if let Err(err) = presenter.present(&self.canvas) {
             self.fail(event_loop, err);
             return;
         }
@@ -511,6 +512,14 @@ impl App {
         }
     }
 
+    fn write_canvas(&self, path: &Path) -> Result<(), String> {
+        if let Some(presenter) = &self.presenter {
+            write_png(path, &presenter.capture(&self.canvas))
+        } else {
+            write_png(path, &self.canvas)
+        }
+    }
+
     /// After a successful present: write `{stem}-f{presented}.png` when planned.
     fn write_capture_if_needed(&mut self) -> Result<(), String> {
         if self.capture_frames.is_empty() && self.effect_captures.is_empty() {
@@ -525,7 +534,7 @@ impl App {
         let Some(base) = self.snapshot.as_ref() else {
             return Ok(());
         };
-        write_png(&capture_frame_path(base, self.presented), &self.canvas)?;
+        self.write_canvas(&capture_frame_path(base, self.presented))?;
         // Script reports run before stepping. Pair each PNG with the state
         // actually presented, including camera scroll and any ticks just run.
         println!("captured={} {}", self.presented, self.game.report());

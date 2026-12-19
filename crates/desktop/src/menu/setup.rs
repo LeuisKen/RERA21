@@ -548,6 +548,7 @@ impl Panel {
         let w = x1 - x0 + 1;
         let h = options as i32 * DROP_ITEM_H;
         let y0 = dropdown_y(open.row, h);
+        c.labels.cover(x0, y0, w, h, c.w as i32);
         c.rect(x0, y0, w, h, DROP_BG);
         c.outline(x0, y0, w, h, BORDER);
         let color_n = n.min(8);
@@ -1141,6 +1142,7 @@ mod tests {
 
     fn logic_canvas() -> Canvas {
         Canvas {
+            labels: Default::default(),
             w: 800,
             h: 600,
             pixels: vec![0; 800 * 600 * 4],

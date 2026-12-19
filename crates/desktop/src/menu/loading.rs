@@ -166,6 +166,7 @@ impl LoadingScreen {
     /// Resolve art, CSF strings, seats, and map preview once (never per frame).
     pub(crate) fn new(lib: &Library, cfg: &Config, menu: &super::Menu) -> Self {
         let logic = RefCell::new(Canvas {
+            labels: Default::default(),
             w: LOGIC_W as usize,
             h: LOGIC_H as usize,
             pixels: vec![0; (LOGIC_W as usize) * (LOGIC_H as usize) * 4],
@@ -186,6 +187,8 @@ impl LoadingScreen {
     pub(crate) fn draw(&self, c: &mut Canvas, percent: u8) {
         let pct = percent.min(100);
         let mut logic = self.logic.borrow_mut();
+        std::mem::swap(&mut logic.labels, &mut c.labels);
+        logic.labels.clear();
         clear_black(&mut logic);
         if self.campaign {
             self.paint_campaign(&mut logic, pct);
@@ -193,6 +196,7 @@ impl LoadingScreen {
             self.paint_skirmish(&mut logic, pct);
         }
         super::present_logic(&logic, c);
+        std::mem::swap(&mut logic.labels, &mut c.labels);
     }
 
     fn build_skirmish(
@@ -1069,6 +1073,7 @@ mod tests {
         let screen = LoadingScreen {
             campaign: false,
             logic: RefCell::new(Canvas {
+                labels: Default::default(),
                 w: LOGIC_W as usize,
                 h: LOGIC_H as usize,
                 pixels: vec![0; (LOGIC_W as usize) * (LOGIC_H as usize) * 4],
@@ -1112,6 +1117,7 @@ mod tests {
         let screen = LoadingScreen {
             campaign: true,
             logic: RefCell::new(Canvas {
+                labels: Default::default(),
                 w: LOGIC_W as usize,
                 h: LOGIC_H as usize,
                 pixels: vec![0; (LOGIC_W as usize) * (LOGIC_H as usize) * 4],

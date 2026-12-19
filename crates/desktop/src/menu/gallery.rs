@@ -640,6 +640,7 @@ mod tests {
         assert!(g.play(&lib, Slot::Credits, 0));
         assert!(g.playing());
         let mut c = Canvas {
+            labels: Default::default(),
             w: 200,
             h: 100,
             pixels: vec![0; 200 * 100 * 4],
@@ -661,6 +662,7 @@ mod tests {
         let mut g = Gallery::new(&lib, "yuri");
         assert!(g.play(&lib, Slot::Credits, 0));
         let mut c = Canvas {
+            labels: Default::default(),
             w: 160,
             h: 80,
             pixels: vec![0; 160 * 80 * 4],
@@ -698,6 +700,7 @@ mod tests {
         assert!(!g.paused());
 
         let mut c = Canvas {
+            labels: Default::default(),
             w: 200,
             h: 100,
             pixels: vec![0; 200 * 100 * 4],

@@ -260,8 +260,7 @@ fn draw_units(
         if !drew && !type_id.is_empty() && !is_synthetic(&type_id) {
             // Conspicuous type id — never invent faction placeholder art.
             let label = type_id.to_ascii_uppercase();
-            let tw = (label.len() as i32) * 6;
-            c.text(&label, pose.x - tw / 2, pose.y - 18, 8, MISSING_LABEL);
+            crate::menu::font::world_label(c, &label, pose.x, pose.y - 18, 8, MISSING_LABEL);
         }
     }
 

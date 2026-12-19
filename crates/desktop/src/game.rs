@@ -1307,7 +1307,9 @@ impl Game {
             cam,
         );
         if let Some(msg) = self.message.as_deref() {
-            c.text(msg, 16, 16, 14, [255, 160, 96, 255]);
+            crate::menu::font::label_wrap(
+                c, msg, 16, 16, BATTLE_W - 32, BATTLE_H - 48, 14, [255, 160, 96, 255],
+            );
         }
     }
 

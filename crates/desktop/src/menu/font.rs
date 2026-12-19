@@ -1,4 +1,4 @@
-//! Native menu text via swash alpha masks (system CJK fonts, canvas fallback).
+//! Desktop text for menus, in-game controls and messages. Glyphs use system font outlines.
 
 use crate::canvas::Canvas;
 use std::collections::HashMap;
@@ -8,8 +8,8 @@ use swash::scale::{Render, ScaleContext, Source, StrikeWith};
 use swash::zeno::Format;
 use swash::{CacheKey, FontDataRef, FontRef, GlyphId};
 
-const SHADOW: [u8; 4] = [0, 0, 0, 255];
-const SHADOW_DX: i32 = 1;
+const SHADOW: [u8; 4] = [0, 0, 0, 89];
+const SHADOW_DX: i32 = 0;
 const SHADOW_DY: i32 = 1;
 /// Line step for wrapped runs: size 14 → 15 so three lines fit in ~46px.
 const WRAP_LINE_GAP: i32 = 1;
@@ -38,7 +38,21 @@ pub fn label(
         return;
     }
     if !with_engine(|eng| eng.draw(c, s, x, y, w, size, center, color, None)) {
-        c.text(s, x, y, size, color);
+        c.bitmap_text(s, x, y, size, color);
+    }
+}
+
+pub(crate) fn line_width(s: &str, size: u32) -> i32 {
+    with_engine_value(|eng| eng.fitting(s, size, i32::MAX).1)
+        .unwrap_or_else(|| (s.chars().count() as i32).saturating_mul(fallback_advance(size)))
+}
+
+/// A missing sprite's identifier belongs to the scene, below fog and interface chrome.
+pub(crate) fn world_label(c: &mut Canvas, s: &str, cx: i32, y: i32, size: u32, color: [u8; 4]) {
+    let width = line_width(s, size);
+    let x = cx - width / 2;
+    if !with_engine(|eng| eng.paint(c, s, x, y, width, size, false, color, None, 1.0)) {
+        c.bitmap_text(s, x, y, size, color);
     }
 }
 
@@ -73,7 +87,7 @@ pub fn label_wrap(
                 break;
             }
             if !line.is_empty() {
-                c.text(line, x, ly, size, color);
+                c.bitmap_text(line, x, ly, size, color);
             }
         }
     }
@@ -141,21 +155,322 @@ fn measure_lines_width_height(
     (width, height)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Op {
+    Line {
+        text: std::ops::Range<usize>,
+        x: i32,
+        y: i32,
+        w: i32,
+        size: u32,
+        center: bool,
+        color: [u8; 4],
+        bottom: Option<i32>,
+        grid: i32,
+    },
+    Cover {
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        grid: i32,
+    },
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Labels {
+    pub active: bool,
+    // All lines share a reusable UTF-8 buffer, even across a menu transition.
+    text: String,
+    ops: Vec<Op>,
+}
+
+impl Labels {
+    #[allow(clippy::too_many_arguments)]
+    fn line(
+        &mut self,
+        text: &str,
+        x: i32,
+        y: i32,
+        w: i32,
+        size: u32,
+        center: bool,
+        color: [u8; 4],
+        bottom: Option<i32>,
+        grid: i32,
+    ) {
+        let start = self.text.len();
+        self.text.push_str(text);
+        self.ops.push(Op::Line {
+            text: start..self.text.len(),
+            x,
+            y,
+            w,
+            size,
+            center,
+            color,
+            bottom,
+            grid,
+        });
+    }
+
+    pub fn begin(&mut self) {
+        self.active = true;
+        self.clear();
+    }
+    pub fn clear(&mut self) {
+        self.text.clear();
+        self.ops.clear();
+    }
+    fn intersects(&self, x: i32, y: i32, w: i32, h: i32, grid: i32) -> bool {
+        self.ops.iter().any(|op| {
+            let Op::Line {
+                x: lx,
+                y: ly,
+                w: lw,
+                size,
+                grid: lg,
+                ..
+            } = *op
+            else {
+                return false;
+            };
+            let g = i64::from(grid);
+            let l = i64::from(lg);
+            i64::from(x) * l < i64::from(lx + lw) * g
+                && i64::from(x + w) * l > i64::from(lx) * g
+                && i64::from(y) * l < i64::from(ly + size as i32 + 4) * g
+                && i64::from(y + h) * l > i64::from(ly - 1) * g
+        })
+    }
+    pub fn cover(&mut self, x: i32, y: i32, w: i32, h: i32, grid: i32) {
+        if self.active && self.intersects(x, y, w, h, grid) {
+            self.ops.push(Op::Cover { x, y, w, h, grid });
+        }
+    }
+    pub fn cursor(&mut self, img: &crate::canvas::Image, x: i32, y: i32) {
+        if !self.active || !self.intersects(x, y, img.w as i32, img.h as i32, 1280) {
+            return;
+        }
+        let w = img.w;
+        let h = img.h;
+        let stride = w * 4;
+        for row in 0..h {
+            let mut run_start: Option<usize> = None;
+            for col in 0..w {
+                let idx = row * stride + col * 4;
+                let a = img.pixels[idx + 3];
+                if a != 0 {
+                    if run_start.is_none() {
+                        run_start = Some(col);
+                    }
+                } else {
+                    if let Some(start) = run_start.take() {
+                        self.ops.push(Op::Cover {
+                            x: x + start as i32,
+                            y: y + row as i32,
+                            w: (col - start) as i32,
+                            h: 1,
+                            grid: 1280,
+                        });
+                    }
+                }
+            }
+            if let Some(start) = run_start {
+                self.ops.push(Op::Cover {
+                    x: x + start as i32,
+                    y: y + row as i32,
+                    w: (w - start) as i32,
+                    h: 1,
+                    grid: 1280,
+                });
+            }
+        }
+    }
+}
+/// Cached native-pixel layer. Only upload tiles that contained or will contain ink.
+/// Static menus remain cached while their background movie keeps advancing.
+pub(crate) struct Overlay {
+    pub pixels: Canvas,
+    last: Labels,
+    touched: Vec<bool>,
+    dirty: Vec<bool>,
+}
+const TILE: usize = 128;
+impl Overlay {
+    pub fn new(w: u32, h: u32) -> Self {
+        let (w, h) = (w as usize, h as usize);
+        let n = w.div_ceil(TILE) * h.div_ceil(TILE);
+        Self {
+            pixels: Canvas {
+                w,
+                h,
+                pixels: vec![0; w * h * 4],
+                labels: Labels::default(),
+            },
+            last: Labels::default(),
+            touched: vec![false; n],
+            dirty: vec![false; n],
+        }
+    }
+
+    pub fn update(&mut self, labels: &Labels) -> bool {
+        if self.last == *labels {
+            return false;
+        }
+        self.last.active = labels.active;
+        self.last.text.clone_from(&labels.text);
+        self.last.ops.clone_from(&labels.ops);
+        let c = &mut self.pixels;
+        let stride = c.w.div_ceil(TILE);
+        self.dirty.copy_from_slice(&self.touched);
+        for (index, bit) in self.touched.iter_mut().enumerate() {
+            if !*bit {
+                continue;
+            }
+            *bit = false;
+            let x0 = index % stride * TILE;
+            let y0 = index / stride * TILE;
+            let x1 = (x0 + TILE).min(c.w);
+            for y in y0..(y0 + TILE).min(c.h) {
+                c.pixels[(y * c.w + x0) * 4..(y * c.w + x1) * 4].fill(0);
+            }
+        }
+        if labels.ops.is_empty() {
+            return true;
+        }
+        with_engine(|eng| {
+            if eng.last_width != c.w {
+                eng.glyphs.clear();
+                eng.last_width = c.w;
+            }
+            for op in &labels.ops {
+                match *op {
+                    Op::Line {
+                        ref text,
+                        x,
+                        y,
+                        w,
+                        size,
+                        center,
+                        color,
+                        bottom,
+                        grid,
+                    } => {
+                        let scale = c.w as f32 / grid as f32;
+                        let px = |n: i32| (n as f32 * scale).round().max(0.0) as usize;
+                        let x1 = px(x + w).min(c.w);
+                        let y1 = px(y + size as i32 + 4).min(c.h);
+                        for j in px(y - 1) / TILE..y1.div_ceil(TILE) {
+                            for i in px(x) / TILE..x1.div_ceil(TILE) {
+                                self.touched[j * stride + i] = true;
+                                self.dirty[j * stride + i] = true;
+                            }
+                        }
+                        eng.paint(
+                            c,
+                            &labels.text[text.clone()],
+                            x,
+                            y,
+                            w,
+                            size,
+                            center,
+                            color,
+                            bottom,
+                            scale,
+                        );
+                    }
+                    Op::Cover { x, y, w, h, grid } => {
+                        // Match nearest texel sampling including non-integer viewport ratios.
+                        let edge = |n: i32, dim: usize, src: i32| {
+                            ((f64::from(n) * dim as f64 / f64::from(src) - 0.5).ceil() as usize)
+                                .min(dim)
+                        };
+                        let (x0, x1) = (edge(x, c.w, grid), edge(x + w, c.w, grid));
+                        for row in edge(y, c.h, grid * 3 / 4)..edge(y + h, c.h, grid * 3 / 4) {
+                            c.pixels[(row * c.w + x0) * 4..(row * c.w + x1) * 4].fill(0);
+                        }
+                    }
+                }
+            }
+        });
+        true
+    }
+    pub fn upload(&self, queue: &wgpu::Queue, texture: &wgpu::Texture) {
+        let c = &self.pixels;
+        for (row, bits) in self.dirty.chunks(c.w.div_ceil(TILE)).enumerate() {
+            let mut i = 0;
+            while i < bits.len() {
+                if !bits[i] {
+                    i += 1;
+                    continue;
+                }
+                let x = i * TILE;
+                while i < bits.len() && bits[i] {
+                    i += 1;
+                }
+                let y = row * TILE;
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        origin: wgpu::Origin3d {
+                            x: x as u32,
+                            y: y as u32,
+                            z: 0,
+                        },
+                        ..texture.as_image_copy()
+                    },
+                    &c.pixels,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: ((y * c.w + x) * 4) as u64,
+                        bytes_per_row: Some((c.w * 4) as u32),
+                        rows_per_image: None,
+                    },
+                    wgpu::Extent3d {
+                        width: ((i * TILE).min(c.w) - x) as u32,
+                        height: TILE.min(c.h - y) as u32,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
+        }
+    }
+    /// Script captures use the same native coverage and nearest art as the window.
+    pub fn capture(&self, base: &Canvas) -> Canvas {
+        let mut out = self.pixels.clone();
+        let (w, h) = (out.w, out.h);
+        for (y, row) in out.pixels.chunks_exact_mut(w * 4).enumerate() {
+            let sy = (2 * y + 1) * base.h / (2 * h);
+            for (x, p) in row.chunks_exact_mut(4).enumerate() {
+                let sx = (2 * x + 1) * base.w / (2 * w);
+                let i = (sy * base.w + sx) * 4;
+                let inv = 255 - u32::from(p[3]);
+                for k in 0..3 {
+                    p[k] = p[k]
+                        .saturating_add(((u32::from(base.pixels[i + k]) * inv + 127) / 255) as u8);
+                }
+                p[3] = 255;
+            }
+        }
+        out
+    }
+}
+
 struct CachedGlyph {
     mask: Vec<u8>,
     left: i32,
     top: i32,
     width: u32,
     height: u32,
-    advance: i32,
 }
 
 struct FontEngine {
     data: Vec<u8>,
     offset: u32,
     key: CacheKey,
+    last_width: usize,
     context: ScaleContext,
     glyphs: HashMap<(GlyphId, u32), CachedGlyph>,
+    advances: HashMap<(char, u32), i32>,
 }
 
 enum EngineSlot {
@@ -193,8 +508,10 @@ impl FontEngine {
             offset: font.offset,
             key: font.key,
             data,
+            last_width: 0,
             context: ScaleContext::new(),
             glyphs: HashMap::new(),
+            advances: HashMap::new(),
         })
     }
 
@@ -234,6 +551,10 @@ impl FontEngine {
     }
 
     fn measure_wrapped(&mut self, s: &str, max_w: i32, line_h: i32, size: u32) -> (i32, i32) {
+        let (end, width) = self.fitting(s, size, max_w);
+        if end == s.len() {
+            return (width, line_h);
+        }
         let lines = self.wrap_lines(s, max_w, size);
         let mut width = 0i32;
         for line in &lines {
@@ -279,62 +600,109 @@ impl FontEngine {
         color: [u8; 4],
         clip_bottom: Option<i32>,
     ) {
-        let baseline = {
-            let metrics = self.font_ref().metrics(&[]).scale(size as f32);
-            y + metrics.ascent.round() as i32
-        };
-        // Horizontal clip is hard; vertical allows descent + 1px shadow.
+        if c.labels.active {
+            let (end, advance) = self.fitting(s, size, w);
+            if end == 0 {
+                return;
+            }
+            // Leave space for overhang without invalidating a whole row of the HUD.
+            let width = if center {
+                w
+            } else {
+                w.min(advance.saturating_add(2))
+            };
+            c.labels.line(
+                &s[..end],
+                x,
+                y,
+                width,
+                size,
+                center,
+                color,
+                clip_bottom,
+                c.w as i32,
+            );
+            return;
+        }
+        self.paint(c, s, x, y, w, size, center, color, clip_bottom, 1.0);
+    }
+
+    // Layout and wrapping are stable across monitors. Only the final glyph is
+    // rasterized at the drawable's pixel density, never a resized bitmap.
+    #[allow(clippy::too_many_arguments)]
+    fn paint(
+        &mut self,
+        c: &mut Canvas,
+        s: &str,
+        x: i32,
+        y: i32,
+        w: i32,
+        size: u32,
+        center: bool,
+        color: [u8; 4],
+        clip_bottom: Option<i32>,
+        scale: f32,
+    ) {
+        let px = |n: i32| (n as f32 * scale).round() as i32;
+        let ppem = px(size as i32).max(1) as u32;
+        // Center the em square, including the font's natural descent. The legacy
+        // label coordinates specify the top of the em, not the full line box.
+        let metrics = self.font_ref().metrics(&[]).scale(ppem as f32);
+        let baseline =
+            px(y) + ((metrics.ascent - metrics.descent + ppem as f32) * 0.5).round() as i32;
         let mut bottom = y.saturating_add(size as i32).saturating_add(4);
         if let Some(limit) = clip_bottom {
             bottom = bottom.min(limit);
         }
-        let clip = (x, y - 1, x.saturating_add(w), bottom);
-
-        let mut advances = Vec::with_capacity(s.chars().count());
-        let mut total = 0i32;
-        for ch in s.chars() {
-            let adv = self.glyph_advance(ch, size);
-            if total.saturating_add(adv) > w {
-                break;
+        let clip = (px(x), px(y - 1), px(x.saturating_add(w)), px(bottom));
+        let (end, total) = self.fitting(s, size, w);
+        let mut pen = x as f32 + if center { (w - total) as f32 * 0.5 } else { 0. };
+        for ch in s[..end].chars() {
+            let pen_px = (pen * scale).round() as i32;
+            pen += self.glyph_advance(ch, size) as f32;
+            let Some(gid) = mapped_glyph(&self.font_ref(), ch) else {
+                continue;
+            };
+            if let Some(g) = self.glyph(gid, ppem) {
+                blit_mask(c, g, pen_px, baseline, SHADOW, clip, SHADOW_DX, SHADOW_DY);
+                blit_mask(c, g, pen_px, baseline, color, clip, 0, 0);
             }
-            advances.push((ch, adv));
-            total = total.saturating_add(adv);
-        }
-
-        let mut pen = if center {
-            x + (w - total).max(0) / 2
-        } else {
-            x
-        };
-
-        for (ch, adv) in advances {
-            let gid = mapped_glyph(&self.font_ref(), ch);
-            if let Some(gid) = gid {
-                if let Some(g) = self.glyph(gid, size) {
-                    blit_mask(c, g, pen, baseline, SHADOW, clip, SHADOW_DX, SHADOW_DY);
-                    blit_mask(c, g, pen, baseline, color, clip, 0, 0);
-                }
-            }
-            pen = pen.saturating_add(adv);
         }
     }
 
-    fn glyph_advance(&mut self, ch: char, size: u32) -> i32 {
-        let Some(gid) = mapped_glyph(&self.font_ref(), ch) else {
-            return if ch == ' ' {
-                (size as i32 / 3).max(1)
-            } else {
-                0
-            };
-        };
-        if let Some(g) = self.glyph(gid, size) {
-            return g.advance;
+    fn fitting(&mut self, text: &str, size: u32, max_width: i32) -> (usize, i32) {
+        let mut width = 0;
+        let mut consumed = 0;
+        for (idx, ch) in text.char_indices() {
+            if matches!(ch, '\n' | '\r') {
+                break;
+            }
+            let adv = self.glyph_advance(ch, size);
+            if adv > max_width - width {
+                break;
+            }
+            width += adv;
+            consumed = idx + ch.len_utf8();
         }
-        self.font_ref()
-            .glyph_metrics(&[])
-            .scale(size as f32)
-            .advance_width(gid)
-            .round() as i32
+        (consumed, width)
+    }
+    fn glyph_advance(&mut self, ch: char, size: u32) -> i32 {
+        if let Some(width) = self.advances.get(&(ch, size)) {
+            return *width;
+        }
+        let font = self.font_ref();
+        let advance = match mapped_glyph(&font, ch) {
+            Some(gid) => font
+                .glyph_metrics(&[])
+                .scale(size as f32)
+                .advance_width(gid)
+                .round()
+                .max(0.0) as i32,
+            None if ch == ' ' => (size as i32 / 3).max(1),
+            None => 0,
+        };
+        self.advances.insert((ch, size), advance);
+        advance
     }
 
     fn glyph(&mut self, gid: GlyphId, size: u32) -> Option<&CachedGlyph> {
@@ -499,34 +867,21 @@ fn rasterize(
         .render(&mut scaler, gid)?;
 
     if image.content != Content::Mask || image.placement.width == 0 || image.placement.height == 0 {
-        // Still usable for advance if mask empty (e.g. space).
-        let advance = font
-            .glyph_metrics(&[])
-            .scale(ppem)
-            .advance_width(gid)
-            .round() as i32;
         return Some(CachedGlyph {
             mask: Vec::new(),
             left: 0,
             top: 0,
             width: 0,
             height: 0,
-            advance,
         });
     }
 
-    let advance = font
-        .glyph_metrics(&[])
-        .scale(ppem)
-        .advance_width(gid)
-        .round() as i32;
     Some(CachedGlyph {
         mask: image.data,
         left: image.placement.left,
         top: image.placement.top,
         width: image.placement.width,
         height: image.placement.height,
-        advance,
     })
 }
 
@@ -575,16 +930,13 @@ fn blit_mask(
 fn blend_pixel(c: &mut Canvas, x: usize, y: usize, color: [u8; 4], cover: u8) {
     let i = (y * c.w + x) * 4;
     let dst = &mut c.pixels[i..i + 4];
-    let a = cover as u32;
-    if a >= 255 {
-        dst.copy_from_slice(&color);
-        return;
-    }
+    // Text tiles are transparent and store premultiplied color, including the shadow.
+    let a = (u32::from(cover) * u32::from(color[3]) + 127) / 255;
     let inv = 255 - a;
-    dst[0] = ((color[0] as u32 * a + dst[0] as u32 * inv) / 255) as u8;
-    dst[1] = ((color[1] as u32 * a + dst[1] as u32 * inv) / 255) as u8;
-    dst[2] = ((color[2] as u32 * a + dst[2] as u32 * inv) / 255) as u8;
-    dst[3] = 255;
+    for k in 0..3 {
+        dst[k] = ((u32::from(color[k]) * a + u32::from(dst[k]) * inv + 127) / 255) as u8;
+    }
+    dst[3] = (a + (u32::from(dst[3]) * inv + 127) / 255) as u8;
 }
 
 fn load_font_bytes() -> Option<(Vec<u8>, usize)> {
@@ -592,6 +944,10 @@ fn load_font_bytes() -> Option<(Vec<u8>, usize)> {
         if let Some(pair) = read_face(&path) {
             return Some(pair);
         }
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(pair) = system_regular() {
+        return Some(pair);
     }
     for path in candidate_paths() {
         if let Some(pair) = read_face(path) {
@@ -601,10 +957,63 @@ fn load_font_bytes() -> Option<(Vec<u8>, usize)> {
     None
 }
 
+#[cfg(target_os = "macos")]
+fn system_regular() -> Option<(Vec<u8>, usize)> {
+    use std::path::{Path, PathBuf};
+    for path in [
+        "/System/Library/Fonts",
+        "/System/Library/Fonts/Supplemental",
+        "/Library/Fonts",
+    ] {
+        if let Some(pair) = read_ttc(Path::new(path), "PingFang.ttc") {
+            return Some(pair);
+        }
+    }
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir("/System/Library/AssetsV2") {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with("com_apple_MobileAsset_Font") {
+                if let Ok(dir) = std::fs::read_dir(entry.path()) {
+                    for sub in dir.flatten() {
+                        let asset = sub.path();
+                        if asset.extension().is_some_and(|s| s == "asset") {
+                            roots.push(asset.join("AssetData"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    roots.sort_unstable();
+    roots.iter().find_map(|dir| read_ttc(dir, "PingFang.ttc"))
+}
+#[cfg(target_os = "macos")]
+fn read_ttc(dir: &std::path::Path, file_name: &str) -> Option<(Vec<u8>, usize)> {
+    let path = dir.join(file_name);
+    let data = std::fs::read(&path).ok()?;
+    let index = regular_face(&data)?;
+    // Validate the selected face before handing it back.
+    let _ = FontRef::from_index(&data, index)?;
+    Some((data, index))
+}
+
+#[cfg(target_os = "macos")]
+fn regular_face(data: &[u8]) -> Option<usize> {
+    let fonts = FontDataRef::new(data)?;
+    fonts.fonts().position(|face| {
+        face.localized_strings()
+            .find_by_id(swash::StringId::PostScript, None)
+            .is_some_and(|name| name.to_string() == "PingFangSC-Regular")
+    })
+}
+
 fn candidate_paths() -> &'static [&'static str] {
     &[
-        "/System/Library/Fonts/STHeiti Medium.ttc",
         "/System/Library/Fonts/STHeiti Light.ttc",
+        "/System/Library/Fonts/STHeiti Medium.ttc",
         "/System/Library/Fonts/Hiragino Sans GB.ttc",
         "/Library/Fonts/Arial Unicode.ttf",
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
@@ -642,9 +1051,9 @@ fn pick_index(data: &[u8]) -> Option<usize> {
             continue;
         }
         let weight = font.attributes().weight().0 as i32;
-        // Prefer Medium (~500) with CJK coverage.
+        // Prefer Regular (~400) with CJK coverage.
         let score = if has_cjk { 10_000 } else { 0 } + if has_ascii { 100 } else { 0 }
-            - (weight - 500).abs();
+            - (weight - 400).abs();
         match best {
             Some((_, s)) if s >= score => {}
             _ => best = Some((i, score)),
@@ -656,6 +1065,132 @@ fn pick_index(data: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_utf8_lines_reuse_storage_and_stop_at_the_row_edge() {
+        if with_engine_value(|_| ()).is_none() {
+            return;
+        }
+        let mut c = Canvas::new();
+        c.labels.begin();
+        let msg = "HUD 123";
+        c.text(msg, 2, 20, 14, [255; 4]);
+        assert_eq!(&c.labels.text, msg);
+        assert!(!c.labels.intersects(700, 20, 32, 16, 1280));
+        let n = c.labels.text.capacity();
+        c.labels.begin();
+        assert_eq!(c.labels.text.capacity(), n);
+        label(
+            &mut c,
+            "A中B",
+            0,
+            14,
+            line_width("A中", 14),
+            14,
+            false,
+            [255; 4],
+        );
+        assert_eq!(&c.labels.text, "A中");
+        c.labels.begin();
+        world_label(&mut c, "UNIT", 120, 80, 14, [255; 4]);
+        assert!(c.labels.ops.is_empty());
+        assert!(c.pixels.iter().any(|&v| v > 0));
+        c.clear([0, 0, 0, 255]);
+        let mut layer = Overlay::new(1280, 960);
+        layer.update(&c.labels);
+        assert_eq!(layer.capture(&c).pixels, c.pixels);
+    }
+
+    #[test]
+    fn regular_shadow_composes_premultiplied_coverage() {
+        let mut c = Canvas {
+            labels: Default::default(),
+            w: 1,
+            h: 1,
+            pixels: vec![0; 4],
+        };
+        blend_pixel(&mut c, 0, 0, SHADOW, 255);
+        assert_eq!(c.pixels, [0, 0, 0, 89]);
+        blend_pixel(&mut c, 0, 0, [255, 214, 0, 255], 128);
+        assert_eq!(c.pixels, [128, 107, 0, 172]);
+    }
+
+    #[test]
+    fn native_ink_is_cached_then_erased_on_transition() {
+        if with_engine_value(|_| ()).is_none() {
+            return;
+        }
+        let mut q = Labels::default();
+        q.begin();
+        q.line(
+            "Test",
+            640,
+            201,
+            144,
+            15,
+            true,
+            [255, 214, 0, 255],
+            None,
+            800,
+        );
+        let mut layer = Overlay::new(1120, 840);
+        assert!(layer.update(&q));
+        assert!(layer.pixels.pixels.chunks_exact(4).any(|p| p[0] > 180));
+        assert!(!layer.update(&q));
+        q.cover(630, 195, 170, 42, 800);
+        assert!(layer.update(&q));
+        assert!(layer.pixels.pixels.iter().all(|&v| v == 0));
+        q.begin();
+        q.line(
+            "Test",
+            640,
+            201,
+            144,
+            15,
+            true,
+            [255, 214, 0, 255],
+            None,
+            800,
+        );
+        assert!(layer.update(&q));
+        q.begin();
+        assert!(layer.update(&q));
+        assert!(layer.pixels.pixels.iter().all(|&v| v == 0));
+        assert!(layer.dirty.iter().any(|b| *b));
+    }
+
+    #[test]
+    fn native_cursor_preserves_transparent_gaps_over_text() {
+        let mut q = Labels::default();
+        q.begin();
+        q.line("Text", 100, 100, 80, 15, false, [255; 4], None, 800);
+        let mut pixels = vec![255; 12];
+        pixels[7] = 0;
+        let img = crate::canvas::Image::new(3, 1, pixels);
+        q.cursor(&img, 0, 0);
+        assert_eq!(q.ops.len(), 1);
+        q.cursor(&img, 160, 160);
+        assert!(matches!(q.ops[1], Op::Cover { x: 160, w: 1, .. }));
+        assert!(matches!(q.ops[2], Op::Cover { x: 162, w: 1, .. }));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn installed_regular_face_is_selected_by_name() {
+        if std::env::var_os("RERA21_FONT").is_some() || system_regular().is_none() {
+            return;
+        }
+        let actual = with_engine_value(|eng| {
+            eng.font_ref()
+                .localized_strings()
+                .find_by_id(swash::StringId::PostScript, None)
+                .unwrap()
+                .to_string()
+        })
+        .unwrap();
+        assert_eq!(actual, "PingFangSC-Regular");
+        println!("selected face {actual}");
+    }
 
     fn unit_adv(ch: char) -> i32 {
         if ch == ' ' {
@@ -740,6 +1275,7 @@ mod tests {
     #[test]
     fn label_wrap_smoke_handles_newline_and_long_token() {
         let mut c = Canvas {
+            labels: Default::default(),
             w: 64,
             h: 64,
             pixels: vec![0; 64 * 64 * 4],
@@ -768,7 +1304,10 @@ mod tests {
     #[test]
     fn measure_wrap_shrinks_short_text_and_wraps_long() {
         let short = measure_wrap("就绪", 280, 12);
-        assert!(short.0 > 0 && short.0 < 280, "short tip must hug content: {short:?}");
+        assert!(
+            short.0 > 0 && short.0 < 280,
+            "short tip must hug content: {short:?}"
+        );
         assert_eq!(short.1, wrap_line_height(12));
 
         let long = measure_wrap("abcdefghijklmnopqrstuvwxyzABCDEF", 40, 12);

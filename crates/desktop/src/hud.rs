@@ -1647,18 +1647,32 @@ impl Hud {
         let Some(mission) = mission else {
             return;
         };
+        let text_w = BATTLE_W - 32;
         let mut y = 48i32;
+        let timer = mission.timer_seconds.map(|secs| {
+            let label = mission.timer_label.as_deref().unwrap_or("TIMER");
+            format!("{label} {}", format_timer_secs(secs))
+        });
+        let bottom = CANVAS_H - 32;
+        let timer_height = timer.as_deref()
+            .map(|s| crate::menu::font::measure_wrap(s, text_w, 12).1.min(bottom - y))
+            .unwrap_or(0);
+        let end = bottom - timer_height;
         for text in mission.texts.iter().take(4) {
             if text.is_empty() {
                 continue;
             }
-            c.text(text, 16, y, 12, COLOR_TEXT);
-            y += 16;
+            let (_, h) = crate::menu::font::measure_wrap(text, text_w, 12);
+            let room = end - y - 3;
+            if room < 12 {
+                break;
+            }
+            let height = h.min(room);
+            crate::menu::font::label_wrap(c, text, 16, y, text_w, height, 12, COLOR_TEXT);
+            y += height + 3;
         }
-        if let Some(secs) = mission.timer_seconds {
-            let label = mission.timer_label.as_deref().unwrap_or("TIMER");
-            let clock = format!("{label} {}", format_timer_secs(secs));
-            c.text(&clock, 16, y, 12, COLOR_GOLD);
+        if let Some(clock) = timer {
+            crate::menu::font::label_wrap(c, &clock, 16, y, text_w, timer_height, 12, COLOR_GOLD);
         }
     }
 
@@ -1668,6 +1682,7 @@ impl Hud {
         let ph = 220i32;
         let px = (BATTLE_W - pw) / 2;
         let py = (CANVAS_H - ph) / 2;
+        c.labels.cover(px, py, pw, ph, c.w as i32);
         c.rect(px, py, pw, ph, COLOR_PANEL);
         c.outline(px, py, pw, ph, COLOR_PANEL_EDGE);
         c.text("MENU", px + 24, py + 20, 18, COLOR_GOLD);
@@ -1920,6 +1935,7 @@ fn draw_hover_tip(
     let max_text_w = hover_tip_text_max_w(hit_x, BATTLE_W);
     let (cw, ch) = crate::menu::font::measure_wrap(tip, max_text_w, TIP_FONT_SIZE);
     let (x, y, w, h) = hover_tip_box(hit_x, hit_y, hit_w, hit_h, cw, ch, BATTLE_W, CANVAS_H);
+    c.labels.cover(x, y, w, h, c.w as i32);
     c.rect(x, y, w, h, COLOR_PANEL);
     c.outline(x, y, w, h, COLOR_PANEL_EDGE);
     let text_w = (w - TIP_PAD_X * 2).max(1);
@@ -2077,8 +2093,7 @@ fn draw_button(c: &mut Canvas, box_: (i32, i32, i32, i32), label: &str, hover: (
         },
     );
     c.outline(x, y, w, h, if hot { COLOR_HOVER } else { COLOR_PANEL_EDGE });
-    let tx = x + (w - text_width(label, 12)) / 2;
-    c.text(label, tx, y + h / 2 - 4, 12, COLOR_TEXT);
+    crate::menu::font::label(c, label, x, y + (h - 14) / 2, w, 14, true, COLOR_TEXT);
 }
 
 fn layout_minimap(sx: i32, radar_top: i32, radar_w: i32, radar_h: i32) -> (i32, i32, i32, i32) {
@@ -2140,8 +2155,7 @@ fn format_timer_secs(secs: u32) -> String {
 }
 
 fn text_width(s: &str, size: u32) -> i32 {
-    let adv = (size as i32 * 6) / 7;
-    s.chars().count() as i32 * adv.max(1)
+    crate::menu::font::line_width(s, size)
 }
 
 fn truncate_label(s: &str, max: usize) -> String {
@@ -2860,6 +2874,29 @@ mod tests {
             stride_age: 0,
             flash_until: 0,
         }
+    }
+
+    #[test]
+    fn native_mission_message_wraps_before_the_sidebar_and_keeps_timer() {
+        let mut mission = mission_radar_offline(false);
+        mission.texts = vec!["First line\n".to_owned() + &"long message ".repeat(35)];
+        mission.timer_seconds = Some(90);
+        let mut c = Canvas::new();
+        c.labels.begin();
+        Hud::default().draw_mission_texts(&mut c, Some(&mission));
+        let mut overlay = crate::menu::font::Overlay::new(1280, 960);
+        overlay.update(&c.labels);
+        let frame = overlay.capture(&c);
+        let mut lines = 0;
+        let mut timer = false;
+        for row in frame.pixels.chunks_exact(frame.w * 4) {
+            assert!(row[BATTLE_W as usize * 4..].chunks_exact(4).all(|p| p[..3] == [0; 3]));
+            if row.chunks_exact(4).any(|p| p[2] > 125) {
+                lines += 1;
+            }
+            timer |= row.chunks_exact(4).any(|p| p[0] > 160 && p[2] < 130);
+        }
+        assert!(lines > 16 && timer);
     }
 
     fn mission_radar_offline(offline: bool) -> MissionStatus {

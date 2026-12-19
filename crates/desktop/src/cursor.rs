@@ -107,8 +107,11 @@ impl Pointer {
             .and_then(Option::as_ref)
             .filter(|_| base != 0)
         {
-            c.blit(img, x - img.w as i32 / 2, y - img.h as i32 / 2);
+            let (left, top) = (x - img.w as i32 / 2, y - img.h as i32 / 2);
+            c.labels.cursor(img, left, top);
+            c.blit(img, left, top);
         } else if let Some(Some(img)) = self.frames.first() {
+            c.labels.cursor(img, x, y);
             c.blit(img, x, y);
         }
     }

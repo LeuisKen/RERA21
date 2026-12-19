@@ -137,6 +137,7 @@ impl Menu {
             maps: Catalog::new(lib, cfg),
             gallery: Gallery::new(lib, &cfg.profile),
             logic: Canvas {
+                labels: Default::default(),
                 w: LOGIC_W as usize,
                 h: LOGIC_H as usize,
                 pixels: vec![0; (LOGIC_W as usize) * (LOGIC_H as usize) * 4],
@@ -201,6 +202,8 @@ impl Menu {
             String::new()
         };
 
+        std::mem::swap(&mut self.logic.labels, &mut c.labels);
+        self.logic.labels.clear();
         clear_logic(&mut self.logic);
         self.skin.base(&mut self.logic, self.page);
 
@@ -264,6 +267,7 @@ impl Menu {
         // Footer shows the residual `sdbtm` band only; do not paint a local version label
         // or a black cover over stock chrome glyphs.
         present_logic(&self.logic, c);
+        std::mem::swap(&mut self.logic.labels, &mut c.labels);
     }
 
     /// Pointer in physical 1280×960 pixels. Returns `true` when the match should start.
@@ -1503,6 +1507,7 @@ mod tests {
     #[test]
     fn draw_nameplate_keeps_background_and_uses_two_band_lines() {
         let mut c = Canvas {
+            labels: Default::default(),
             w: LOGIC_W as usize,
             h: LOGIC_H as usize,
             pixels: vec![0; (LOGIC_W as usize) * (LOGIC_H as usize) * 4],

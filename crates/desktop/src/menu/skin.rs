@@ -312,9 +312,9 @@ impl Skin {
                 super::font::label(
                     c,
                     labels[row],
-                    BTN_OVERLAY_X,
+                    RAIL_X,
                     y + (BTN_ROW_H - BTN_TEXT_SIZE as i32) / 2,
-                    RAIL_X + RAIL_W - BTN_OVERLAY_X,
+                    RAIL_W,
                     BTN_TEXT_SIZE,
                     true,
                     YELLOW,
@@ -815,6 +815,7 @@ mod tests {
         let lib = open_yuri_lib(&root);
         let mut skin = Skin::new(&lib);
         let mut c = Canvas {
+            labels: Default::default(),
             w: LOGIC_W as usize,
             h: LOGIC_H as usize,
             pixels: vec![0; (LOGIC_W as usize) * (LOGIC_H as usize) * 4],
@@ -853,6 +854,7 @@ mod tests {
         let lib = open_yuri_lib(&root);
         let mut skin = Skin::new(&lib);
         let mut c = Canvas {
+            labels: Default::default(),
             w: LOGIC_W as usize,
             h: LOGIC_H as usize,
             pixels: vec![0; (LOGIC_W as usize) * (LOGIC_H as usize) * 4],
@@ -889,6 +891,7 @@ mod tests {
         let lib = open_yuri_lib(&root);
         let mut skin = Skin::new(&lib);
         let mut c = Canvas {
+            labels: Default::default(),
             w: LOGIC_W as usize,
             h: LOGIC_H as usize,
             pixels: vec![0; (LOGIC_W as usize) * (LOGIC_H as usize) * 4],
