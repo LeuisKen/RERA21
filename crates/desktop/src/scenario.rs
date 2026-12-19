@@ -1,7 +1,8 @@
-//! Native map → typed [`StartRequest`] → [`BattleSession::dispatch`].
+//! Native map → typed [`StartRequest`] → [`BattleSession::start_native`].
 //!
 //! Loads real map/rules/art INI through [`Library`], builds terrain masks and
-//! skirmish/campaign start payloads, then starts the shared match session.
+//! skirmish/campaign start payloads, then starts the shared match session with
+//! playable / ground / facing binds before the first script tick.
 
 mod sites;
 
@@ -13,7 +14,7 @@ use base64::Engine;
 use rera21_assets::ini::Ini;
 use rera21_assets::map::{Map, Overlay};
 use rera21_match::battle::{
-    BattleResponse, BattleSession, Request, SkirmishSeat, StartRequest, UnitDto,
+    BattleResponse, BattleSession, NativeOpening, SkirmishSeat, StartRequest, UnitDto,
 };
 use rera21_match::mission::Sections;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -131,6 +132,9 @@ pub fn load(lib: &Library, cfg: &Config) -> Result<LoadedScenario, String> {
         faction,
         // Skirmish + campaign: shroud on; large maps follow match::vision capacity.
         shroud: true,
+        // TODO(compat): offline sessions use map_name as the match identity;
+        // other global RNG consumers are not unified yet — not full sync.
+        simulation_seed: local_simulation_seed(map_name),
         ..StartRequest::default()
     };
 
@@ -211,26 +215,28 @@ pub fn load(lib: &Library, cfg: &Config) -> Result<LoadedScenario, String> {
     }
 
     let mut session = BattleSession::new();
-    let response = session.dispatch(Request::Start(Box::new(req)));
+    // Playable / height / facings bind inside start_native after reserve and before
+    // mission.advance(0) / tick_teams so opening ForceFacing / scatter see real map
+    // yaw (not a post-script overwrite). Pass facings by borrow — no full-table clone.
+    // Degree remap of authored map bytes is owned elsewhere — pass facings as-is.
+    let levels = collect_ground_levels(&land.map, width, height);
+    let playable = collect_playable_mask(&land, width, height);
+    let response = session.start_native(
+        req,
+        NativeOpening {
+            playable,
+            ground_levels: levels,
+            facings: &initial_facings,
+        },
+    );
     if matches!(&response, BattleResponse::Error { .. }) {
         return Err(format!("start rejected: {response:?}"));
     }
-    // Real map tile.z into the live battle; wrong length is refused (no side effect).
-    let levels = collect_ground_levels(&land.map, width, height);
-    if !session.set_ground_levels(levels) {
-        return Err("ground levels rejected".into());
-    }
-    // Tick-0 playable mask only; never rewrites void / blocked / vision / scripts.
-    let playable = collect_playable_mask(&land, width, height);
-    if !session.set_playable(playable) {
-        return Err("playable mask rejected".into());
-    }
-    // Tick-0 local ore cells: [rx, ry, raw data, credits per share].
+    // Tick-0 local ore cells: [rx, ry, raw data, credits per share] (unchanged path).
     if !session.set_map_ore(&ore) {
         return Err("map ore rejected".into());
     }
-    // Tick-0 map facings → body / turret yaw (non-turret ids ignored by sim).
-    session.seed_turrets(&initial_facings);
+    // initial_facings returned for the desktop motion tracker (not re-seeded).
     Ok((land, session, response, map_ini, initial_facings))
 }
 
@@ -302,6 +308,13 @@ fn normalize_profile(profile: &str) -> &'static str {
 
 fn clamp_faction(faction: u8) -> u8 {
     if faction > 2 { 0 } else { faction }
+}
+
+/// Local match identity → repeatable seed when no platform gameId is present.
+///
+/// Non-numeric identifiers use the same CRC32 path as the game PRNG factory.
+fn local_simulation_seed(map_name: &str) -> u32 {
+    crc32fast::hash(map_name.as_bytes())
 }
 
 /// Skirmish inherits menu credits; campaign keeps `None` for scenario funds.
@@ -1987,6 +2000,24 @@ mod tests {
         assert_eq!(req.starting_credits, Some(15_000));
         req.starting_credits = resolve_starting_credits(true, 15_000);
         assert!(req.starting_credits.is_none());
+    }
+
+    #[test]
+    fn local_simulation_seed_hashes_map_name_repeatably() {
+        // Default StartRequest leaves seed 0 until load fills it from map_name.
+        assert_eq!(StartRequest::default().simulation_seed, 0);
+        let a = local_simulation_seed("campaign/all01umd.map");
+        let b = local_simulation_seed("campaign/all01umd.map");
+        let c = local_simulation_seed("campaign/sov01umd.map");
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+        assert_eq!(a, crc32fast::hash(b"campaign/all01umd.map"));
+        // Load path assigns the helper result onto StartRequest.simulation_seed.
+        let req = StartRequest {
+            simulation_seed: local_simulation_seed("maps/foo.map"),
+            ..StartRequest::default()
+        };
+        assert_eq!(req.simulation_seed, crc32fast::hash(b"maps/foo.map"));
     }
 
     #[test]

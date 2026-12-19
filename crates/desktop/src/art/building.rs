@@ -2373,6 +2373,7 @@ mod tests {
             cache: HashMap::new(),
             order: std::collections::VecDeque::new(),
             cache_bytes: 0,
+            key_buf: String::new(),
         }
     }
 

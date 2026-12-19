@@ -709,29 +709,11 @@ impl Input {
             }
             return Some(Request::Deploy { id });
         }
-        // Multi-select: deploy first undeployed brace / MCV in selection order.
-        for &id in &self.selected {
-            if let Some(unit) = units.iter().find(|u| u.id == id) {
-                if is_mcv(unit) {
-                    return Some(Request::Deploy { id });
-                }
-                if is_brace_capable(unit, deployed) {
-                    let braced = deployed.is_some_and(|d| d.contains(&id));
-                    if !braced {
-                        return Some(Request::Deploy { id });
-                    }
-                }
-            }
-        }
-        // All braced → pack first.
-        for &id in &self.selected {
-            if let Some(unit) = units.iter().find(|u| u.id == id) {
-                if is_brace_capable(unit, deployed) {
-                    return Some(Request::Deploy { id });
-                }
-            }
-        }
-        None
+        // Multi-select: one DeploySelected; match filters by live orderable state.
+        // Do not guess unit names here — keep stable selection order as-is.
+        Some(Request::DeploySelected {
+            ids: self.selected.clone(),
+        })
     }
 
     /// After a successful State: drop dead / missing / boarded / uncontrollable
@@ -1652,6 +1634,73 @@ mod tests {
         ));
         input.cancel();
         assert_eq!(input.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn key_d_multi_deploy_selected_single_unload_and_deploy() {
+        // Multi-select: one DeploySelected with stable selection order (no name filter).
+        let mut input = Input {
+            selected: vec![3, 1, 2],
+            ..Default::default()
+        };
+        let st = state(vec![
+            with_type(unit(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0), "GI"),
+            with_type(unit(2, SIDE_PLAYER, KIND_INFANTRY, 1, 0), "E1"),
+            with_type(unit(3, SIDE_PLAYER, KIND_VEHICLE, 2, 0), "AMCV"),
+        ]);
+        assert!(matches!(
+            input.key("KeyD", &st),
+            Some(Request::DeploySelected { ids }) if ids == vec![3, 1, 2]
+        ));
+
+        // Single MCV / brace → Deploy; loaded carrier → Unload.
+        input.selected = vec![3];
+        assert!(matches!(
+            input.key("KeyD", &st),
+            Some(Request::Deploy { id: 3 })
+        ));
+        input.selected = vec![1];
+        assert!(matches!(
+            input.key("KeyD", &st),
+            Some(Request::Deploy { id: 1 })
+        ));
+
+        let st_cargo = state_with_catalog_cargo(
+            vec![
+                with_type(unit(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0), "GI"),
+                with_type(unit(4, SIDE_PLAYER, KIND_VEHICLE, 1, 0), "APC"),
+            ],
+            Vec::new(),
+            Some(vec![CargoDto {
+                carrier: 4,
+                passengers: vec![1],
+                used: 1,
+            }]),
+        );
+        input.selected = vec![4];
+        assert!(matches!(
+            input.key("KeyD", &st_cargo),
+            Some(Request::Unload { id: 4 })
+        ));
+        // Multi still uses DeploySelected even when one id is a carrier.
+        input.selected = vec![4, 3];
+        // Prune drops boarded passenger 1 if present; keep carrier+MCV.
+        let st_multi = state_with_catalog_cargo(
+            vec![
+                with_type(unit(3, SIDE_PLAYER, KIND_VEHICLE, 2, 0), "AMCV"),
+                with_type(unit(4, SIDE_PLAYER, KIND_VEHICLE, 1, 0), "APC"),
+            ],
+            Vec::new(),
+            Some(vec![CargoDto {
+                carrier: 4,
+                passengers: vec![9],
+                used: 1,
+            }]),
+        );
+        assert!(matches!(
+            input.key("KeyD", &st_multi),
+            Some(Request::DeploySelected { ids }) if ids == vec![4, 3]
+        ));
     }
 
     #[test]

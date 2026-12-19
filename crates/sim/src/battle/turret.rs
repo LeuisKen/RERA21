@@ -2,6 +2,10 @@
 //! Parent owns `Agent::turret`, aims before `resolve_combat`, turns after, and
 //! updates body yaw on cell steps. Callers bind via [`Battle::configure_turret`] /
 //! [`Battle::seed_turret`]; units without a turret keep legacy fire behaviour.
+//!
+//! Hull / scripted body turn is a separate optional binding (`Agent::body`) driven
+//! by [`Battle::configure_body_turn`] / [`Battle::script_force_facing`]. Barrel
+//! facing is never force-synced when the hull turns.
 
 use super::{Battle, Order};
 
@@ -13,6 +17,8 @@ const GATE_NORMAL: u16 = 360;
 const GATE_GUIDED: u16 = 1_440;
 /// Degrees → yaw32.
 const YAW_PER_DEG: u16 = 32;
+/// Octant → degrees (and yaw32 via `× YAW_PER_DEG`).
+const DEG_PER_OCTANT: u16 = 45;
 
 /// Live turret state for one agent. Absent ⇒ no facing gate.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -31,10 +37,35 @@ pub(super) struct Turret {
     pub omni: [bool; 2],
 }
 
+/// Hull facing / scripted body turn. Absent ⇒ no body-turn binding (turret hull
+/// may still track displacement via [`Turret::body_yaw32`] alone).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct BodyTurn {
+    pub yaw32: u16,
+    pub desired_yaw32: u16,
+    /// Max turn per tick in yaw32 (`ROT × 45`); `0` snaps immediately.
+    pub step32: u16,
+    /// Active script turn (TurnTask analogue).
+    pub turning: bool,
+    /// Script actually changed facing; cleared on move / morph / appear.
+    pub scripted: bool,
+}
+
+/// Stop an in-progress scripted body turn without clearing yaw / scripted overlay.
+/// Order loops pass only the agent `body` field (no full `&mut Battle`).
+#[inline]
+pub(super) fn cancel_body_turning(slot: &mut Option<BodyTurn>) {
+    if let Some(body) = slot.as_mut() {
+        body.turning = false;
+    }
+}
+
 impl Battle {
     /// Bind independent turret turn / gate flags on a living unit.
     /// Does not change HP, weapons, or `Unit` / `UnitSpec`. Default facing is north (0)
-    /// until [`Battle::seed_turret`] or a move updates the hull.
+    /// until [`Battle::seed_turret`] or a move updates the hull. When a body-turn
+    /// binding already recorded a hull yaw, that value seeds the new turret hull
+    /// instead of unconditionally forcing north.
     pub fn configure_turret(
         &mut self,
         id: u32,
@@ -55,10 +86,11 @@ impl Battle {
                 tur.omni = omni;
             }
             None => {
+                let hull = self.agents[i].body.map(|b| b.yaw32).unwrap_or(0);
                 self.agents[i].turret = Some(Turret {
-                    body_yaw32: 0,
-                    yaw32: 0,
-                    desired_yaw32: 0,
+                    body_yaw32: hull,
+                    yaw32: hull,
+                    desired_yaw32: hull,
                     step32,
                     guided,
                     omni,
@@ -68,8 +100,139 @@ impl Battle {
         true
     }
 
+    /// Bind hull turn rate on a living unit. Preserves any prior yaw; does not
+    /// force north or sync the barrel. `step32` is already-converted `ROT × 45`.
+    pub fn configure_body_turn(&mut self, id: u32, step32: u16) -> bool {
+        let Some(i) = self.index_of(id) else {
+            return false;
+        };
+        if self.units[i].hp <= 0 {
+            return false;
+        }
+        match self.agents[i].body.as_mut() {
+            Some(body) => {
+                body.step32 = step32;
+            }
+            None => {
+                let yaw = self.agents[i].turret.map(|t| t.body_yaw32).unwrap_or(0);
+                self.agents[i].body = Some(BodyTurn {
+                    yaw32: yaw,
+                    desired_yaw32: yaw,
+                    step32,
+                    turning: false,
+                    scripted: false,
+                });
+            }
+        }
+        true
+    }
+
+    /// Tick-0 only: set hull yaw from map facing byte `0..=255`.
+    /// Raw is a 256-step clockwise circle (0N/64E/128S/192W); sim yaw32 is CCW, so
+    /// `yaw32 = wrapping_neg(raw) × 45`. Does not move the barrel. Requires a prior
+    /// [`Battle::configure_body_turn`].
+    pub fn seed_body_yaw(&mut self, id: u32, raw: u8) -> bool {
+        if self.tick != 0 {
+            return false;
+        }
+        let Some(i) = self.index_of(id) else {
+            return false;
+        };
+        if self.units[i].hp <= 0 {
+            return false;
+        }
+        let yaw = yaw32_from_raw_facing(raw);
+        {
+            let Some(body) = self.agents[i].body.as_mut() else {
+                return false;
+            };
+            body.yaw32 = yaw;
+            body.desired_yaw32 = yaw;
+            body.turning = false;
+            body.scripted = false;
+        }
+        if let Some(tur) = self.agents[i].turret.as_mut() {
+            tur.body_yaw32 = yaw;
+        }
+        true
+    }
+
+    /// Scripted hull yaw for presentation. `Some` only after a script actually
+    /// changed facing, until the next move / morph / appear clears it.
+    pub fn scripted_body_yaw32(&self, id: u32) -> Option<u16> {
+        let i = self.index_of(id)?;
+        let body = self.agents.get(i)?.body?;
+        if body.scripted {
+            Some(body.yaw32)
+        } else {
+            None
+        }
+    }
+
+    /// True when the unit has no active scripted body turn (missing / idle).
+    pub fn body_turn_idle(&self, id: u32) -> bool {
+        match self.index_of(id).and_then(|i| self.agents.get(i)?.body) {
+            Some(body) => !body.turning,
+            None => true,
+        }
+    }
+
+    /// Campaign ForceFacing: map octant (low 3 bits, clockwise) → sim yaw32
+    /// (counter-clockwise, 0 north). `step32 == 0` snaps; positive steps use
+    /// [`turn_toward`]. Does not force-sync the barrel.
+    pub fn script_force_facing(&mut self, side: u8, ids: &[u32], facing: i32) {
+        if !self.campaign || self.winner.is_some() {
+            return;
+        }
+        let desired = yaw32_from_facing_octant(facing);
+        for &id in ids {
+            let Some(i) = self.index_of(id) else {
+                continue;
+            };
+            if self.units[i].side != side || self.units[i].hp <= 0 {
+                continue;
+            }
+            if self.agents[i].body.is_none() {
+                let yaw = self.agents[i].turret.map(|t| t.body_yaw32).unwrap_or(0);
+                self.agents[i].body = Some(BodyTurn {
+                    yaw32: yaw,
+                    desired_yaw32: yaw,
+                    step32: 0,
+                    turning: false,
+                    scripted: false,
+                });
+            }
+            let (step32, yaw_now) = match self.agents[i].body {
+                Some(b) => (b.step32, b.yaw32),
+                None => continue,
+            };
+            let mut sync_hull = None;
+            if let Some(body) = self.agents[i].body.as_mut() {
+                body.desired_yaw32 = desired;
+                if step32 == 0 {
+                    if yaw_now != desired {
+                        body.yaw32 = desired;
+                        body.scripted = true;
+                        sync_hull = Some(desired);
+                    }
+                    body.turning = false;
+                } else if yaw_now == desired {
+                    // Already facing: TurnTask completes on the first check.
+                    body.turning = false;
+                } else {
+                    body.turning = true;
+                    body.scripted = true;
+                }
+            }
+            if let Some(yaw) = sync_hull {
+                self.sync_turret_hull(i, yaw);
+            }
+        }
+    }
+
     /// Tick-0 only: set hull and turret from map facing byte `0..=255`.
-    /// That byte is a 256-step full circle (not degrees, not octants): `yaw32 = raw × 45`.
+    /// That byte is a 256-step clockwise circle (not degrees, not octants); sim yaw32
+    /// is CCW so `yaw32 = wrapping_neg(raw) × 45` (0N/64E/128S/192W).
     /// Requires a prior [`Battle::configure_turret`].
     pub fn seed_turret(&mut self, id: u32, raw: u8) -> bool {
         if self.tick != 0 {
@@ -132,16 +295,36 @@ impl Battle {
         }
     }
 
-    /// One shortest-arc step (or instant snap when `step32 == 0`) after the fire check.
+    /// One shortest-arc turret step after the fire check, then one body-turn step
+    /// (TurnTask / FacingUtil) on the same living unit. Body runs even without a
+    /// turret; unbound / idle units take only the `turning` gate (no yaw math).
+    /// Body completes only on a later check once already facing — arrival tick
+    /// stays `turning`.
     pub(super) fn turn_turrets(&mut self) {
         for ui in 0..self.units.len() {
-            let Some(tur) = self.agents[ui].turret.as_mut() else {
-                continue;
-            };
             if self.units[ui].hp <= 0 {
                 continue;
             }
-            tur.yaw32 = turn_toward(tur.yaw32, tur.desired_yaw32, tur.step32);
+            if let Some(tur) = self.agents[ui].turret.as_mut() {
+                tur.yaw32 = turn_toward(tur.yaw32, tur.desired_yaw32, tur.step32);
+            }
+            let Some(body) = self.agents[ui].body else {
+                continue;
+            };
+            if !body.turning {
+                continue;
+            }
+            if body.yaw32 == body.desired_yaw32 {
+                if let Some(b) = self.agents[ui].body.as_mut() {
+                    b.turning = false;
+                }
+                continue;
+            }
+            let next = turn_toward(body.yaw32, body.desired_yaw32, body.step32);
+            if let Some(b) = self.agents[ui].body.as_mut() {
+                b.yaw32 = next;
+            }
+            self.sync_turret_hull(ui, next);
         }
     }
 
@@ -150,12 +333,36 @@ impl Battle {
         if dx == 0 && dy == 0 {
             return;
         }
-        let Some(tur) = self.agents[ui].turret.as_mut() else {
-            return;
-        };
-        // TODO(compat): hull yaw updates on cell commit only; replace when
-        // sub-cell locomotor facing is part of the battle kernel.
-        tur.body_yaw32 = yaw32_from_delta(dx, dy);
+        let yaw = yaw32_from_delta(dx, dy);
+        if let Some(tur) = self.agents[ui].turret.as_mut() {
+            // TODO(compat): hull yaw updates on cell commit only; replace when
+            // sub-cell locomotor facing is part of the battle kernel.
+            tur.body_yaw32 = yaw;
+        }
+        if let Some(body) = self.agents[ui].body.as_mut() {
+            body.yaw32 = yaw;
+            body.desired_yaw32 = yaw;
+            body.turning = false;
+            body.scripted = false;
+        }
+    }
+
+    /// Clear scripted body overlay (move / morph).
+    /// TODO(compat): factory-exit / reinforce "appear" should also clear when that
+    /// delivery path owns the same living agent; new spawns already start with
+    /// `body: None`.
+    pub(super) fn clear_scripted_body(&mut self, ui: usize) {
+        if let Some(body) = self.agents[ui].body.as_mut() {
+            body.scripted = false;
+            body.turning = false;
+        }
+    }
+
+    /// Write hull yaw into the turret body slot only — never the barrel.
+    fn sync_turret_hull(&mut self, ui: usize, yaw: u16) {
+        if let Some(tur) = self.agents[ui].turret.as_mut() {
+            tur.body_yaw32 = yaw;
+        }
     }
 
     /// Fire-aim gate for a selected engage pair. No turret / omni ⇒ allow.
@@ -180,9 +387,20 @@ impl Battle {
     }
 }
 
-/// Map facing `0..=255` → yaw32. Full 256-step circle: `yaw32 = raw × 45` (not `× 32`).
+/// Map facing `0..=255` → yaw32 (CCW, 0 north).
+///
+/// Map bytes are a 256-step clockwise circle (0N/64E/128S/192W). Sim facing is the
+/// same circle read counter-clockwise, so negate over the 256 period then scale:
+/// `yaw32 = wrapping_neg(raw) × 45` (not `raw × 45`, not `× 32`).
 fn yaw32_from_raw_facing(raw: u8) -> u16 {
-    u16::from(raw) * 45
+    u16::from(raw.wrapping_neg()) * 45
+}
+
+/// TeamType ForceFacing octant (clockwise low 3 bits) → sim yaw32 (CCW, 0 north).
+fn yaw32_from_facing_octant(facing: i32) -> u16 {
+    let oct = (facing & 7) as u16;
+    let deg = ((8 - oct) % 8) * DEG_PER_OCTANT;
+    deg.wrapping_mul(YAW_PER_DEG) % YAW_CIRCLE
 }
 
 /// Target / step facing: `(-round(atan2(dy,dx)°) - 90)` normalized, in yaw32.
@@ -626,14 +844,30 @@ mod tests {
 
     #[test]
     fn raw_facing_byte_is_256_circle_not_octant() {
+        // Clockwise map raw → CCW yaw32 via 256-period negate (0N/64E/128S/192W).
         assert_eq!(yaw32_from_raw_facing(0), 0);
-        assert_eq!(yaw32_from_raw_facing(64), 64 * 45); // 2880 = 90°
-        assert_eq!(yaw32_from_raw_facing(128), 128 * 45); // 5760 = 180°
-        assert_eq!(yaw32_from_raw_facing(192), 192 * 45); // 8640 = 270°
-        assert_eq!(yaw32_from_raw_facing(255), 11_475);
-        // Octant mistake would map raw 2 → 90°; correct map is 90 yaw32 only.
-        assert_eq!(yaw32_from_raw_facing(2), 90);
+        assert_eq!(yaw32_from_raw_facing(64), 192 * 45); // 8640 = 270° east
+        assert_eq!(yaw32_from_raw_facing(128), 128 * 45); // 5760 = 180° south
+        assert_eq!(yaw32_from_raw_facing(192), 64 * 45); // 2880 = 90° west
+        assert_eq!(yaw32_from_raw_facing(255), 45);
+        // Non-cardinal samples: still 256-step scale, never octant×90°×32.
+        assert_eq!(yaw32_from_raw_facing(2), 254 * 45);
+        assert_eq!(yaw32_from_raw_facing(42), 214 * 45);
         assert_ne!(yaw32_from_raw_facing(2), 90u16 * 32);
+        assert_ne!(yaw32_from_raw_facing(42), 90u16 * 32);
+        // Full byte domain: negate is involution and never uses raw×45.
+        for raw in 0u8..=255 {
+            let yaw = yaw32_from_raw_facing(raw);
+            assert_eq!(yaw, u16::from(raw.wrapping_neg()) * 45);
+            assert_eq!(yaw % YAW_CIRCLE, yaw);
+            if raw != 0 && raw != 128 {
+                assert_ne!(
+                    yaw,
+                    u16::from(raw) * 45,
+                    "raw {raw} must not positive-scale"
+                );
+            }
+        }
     }
 
     #[test]
@@ -780,11 +1014,12 @@ mod tests {
             "foe present only to keep the match open"
         );
         assert!(b.configure_turret(1, STEP_ROT8, [false, false], [false, false]));
-        // Raw 128 → 180° south (not octant index 4).
+        // Raw 128 → 180° south (self-inverse under 256 negate; not octant index 4).
         assert!(b.seed_turret(1, 128));
         assert_eq!(b.turret_yaw32(1), Some(128 * 45));
         let tur = b.agents[b.index_of(1).unwrap()].turret.unwrap();
         assert_eq!(tur.body_yaw32, 180 * 32);
+        assert_eq!(tur.yaw32, tur.body_yaw32, "seed aligns barrel with hull");
         assert_eq!(b.tick_count(), 0);
         assert_eq!(b.winner(), None);
         b.tick();
@@ -834,5 +1069,250 @@ mod tests {
         b.tick();
         let tur = b.agents[b.index_of(1).unwrap()].turret.unwrap();
         assert_eq!(tur.body_yaw32, 270 * 32, "step east faces east");
+    }
+
+    #[test]
+    fn zero_step_body_snaps_without_blocking_move() {
+        let mut b = Battle::new(
+            8,
+            3,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 7, 1),
+            ],
+            open_map(8, 3),
+        );
+        b.set_campaign(true);
+        assert!(b.configure_body_turn(1, 0));
+        assert!(b.seed_body_yaw(1, 0));
+        assert_eq!(b.scripted_body_yaw32(1), None);
+        // Octant 2 → west/east web 270° → yaw32 8640.
+        b.script_force_facing(SIDE_PLAYER, &[1], 2);
+        assert!(b.body_turn_idle(1));
+        assert_eq!(b.scripted_body_yaw32(1), Some(270 * 32));
+        b.script_move(SIDE_PLAYER, &[1], 4, 1);
+        assert!(!b.order_idle(1), "zero-ROT snap must not block later move");
+        b.tick();
+        let u = b.units().iter().find(|u| u.id == 1).unwrap();
+        assert_ne!((u.x, u.y), (1, 1), "infantry must advance after snap");
+        assert_eq!(
+            b.scripted_body_yaw32(1),
+            None,
+            "move clears scripted overlay"
+        );
+    }
+
+    #[test]
+    fn slow_body_turn_crosses_north_and_half_circle_forward() {
+        let mut b = Battle::new(
+            4,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 1, 1),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 3, 3),
+            ],
+            open_map(4, 4),
+        );
+        b.set_campaign(true);
+        // ROT 1 → step32 = 45 (1.40625°/tick).
+        const STEP_ROT1: u16 = 45;
+        assert!(b.configure_body_turn(1, STEP_ROT1));
+        assert!(b.seed_body_yaw(1, 0));
+        // Half circle: octant 4 → south 180°.
+        b.script_force_facing(SIDE_PLAYER, &[1], 4);
+        assert!(!b.body_turn_idle(1));
+        b.tick();
+        let yaw = b.scripted_body_yaw32(1).unwrap();
+        assert_eq!(yaw, STEP_ROT1, "180° tie turns positive");
+        // Cross north: start near 359°, face octant 1 (315° web? wait octant 1 → 315°).
+        // Reset via seed is tick-0 only; snap with step 0 then reconfigure.
+        assert!(b.configure_body_turn(1, 0));
+        b.script_force_facing(SIDE_PLAYER, &[1], 0);
+        // Set near-circle via raw-equivalent: octant stay, write yaw by slow path.
+        // Use large step to place at 11_160 then turn toward 360 (octant faces east? 2→270).
+        // Place at 11_160 (348.75°) facing octant with desired 360 yaw32 (11.25°).
+        assert!(b.configure_body_turn(1, STEP_ROT8));
+        {
+            let i = b.index_of(1).unwrap();
+            let body = b.agents[i].body.as_mut().unwrap();
+            body.yaw32 = 11_160;
+            body.desired_yaw32 = 11_160;
+            body.turning = false;
+            body.scripted = false;
+            body.step32 = STEP_ROT8;
+        }
+        // Desired 360: from 11160 short arc crosses 0.
+        {
+            let i = b.index_of(1).unwrap();
+            let body = b.agents[i].body.as_mut().unwrap();
+            body.desired_yaw32 = 360;
+            body.turning = true;
+            body.scripted = true;
+        }
+        b.tick();
+        assert_eq!(b.scripted_body_yaw32(1), Some(0));
+        b.tick();
+        assert_eq!(b.scripted_body_yaw32(1), Some(360));
+        b.tick();
+        assert!(b.body_turn_idle(1), "completes on next check after arrival");
+    }
+
+    #[test]
+    fn body_turn_keeps_turret_barrel_independent() {
+        let mut b = Battle::new(
+            3,
+            6,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 1, 1),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 1, 5),
+            ],
+            open_map(3, 6),
+        );
+        b.set_campaign(true);
+        assert!(b.configure(1, armed(6, 10, 30)));
+        assert!(b.configure(2, unarmed()));
+        assert!(b.configure_turret(1, STEP_ROT8, [false, false], [false, false]));
+        assert!(b.configure_body_turn(1, STEP_ROT8));
+        assert!(b.seed_turret(1, 0));
+        assert!(b.seed_body_yaw(1, 0));
+        let barrel_before = b.turret_yaw32(1).unwrap();
+        // Turret tracks the southern foe; hull ForceFacing turns east (octant 2).
+        b.attack(&[1], 2);
+        b.script_force_facing(SIDE_PLAYER, &[1], 2);
+        b.tick();
+        let barrel = b.turret_yaw32(1).unwrap();
+        let body = b.scripted_body_yaw32(1).unwrap();
+        assert_ne!(barrel, body, "barrel must not force-sync to hull");
+        assert_eq!(
+            barrel,
+            barrel_before + STEP_ROT8,
+            "turret still turns toward foe"
+        );
+        // East (270°) shortest arc from north is westward → 11160 after one ROT8 step.
+        assert_eq!(
+            body,
+            YAW_CIRCLE - STEP_ROT8,
+            "hull turns toward east independently"
+        );
+        let tur = b.agents[b.index_of(1).unwrap()].turret.unwrap();
+        assert_eq!(tur.body_yaw32, body, "hull slot tracks scripted body");
+        assert_ne!(tur.yaw32, tur.body_yaw32);
+    }
+
+    #[test]
+    fn unscripted_unit_has_no_scripted_body_yaw() {
+        let mut b = Battle::new(
+            3,
+            3,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 1, 1),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 2, 2),
+            ],
+            open_map(3, 3),
+        );
+        assert!(b.configure_body_turn(1, STEP_ROT8));
+        assert!(b.seed_body_yaw(1, 64));
+        assert_eq!(b.scripted_body_yaw32(1), None, "seed alone is not scripted");
+        assert_eq!(b.tick_count(), 0);
+        b.tick();
+        assert!(!b.seed_body_yaw(1, 128), "seed_body_yaw only on tick 0");
+    }
+
+    #[test]
+    fn facing_octant_conversion_is_counterclockwise() {
+        assert_eq!(yaw32_from_facing_octant(0), 0);
+        assert_eq!(yaw32_from_facing_octant(2), 270 * 32);
+        assert_eq!(yaw32_from_facing_octant(4), 180 * 32);
+        assert_eq!(yaw32_from_facing_octant(6), 90 * 32);
+        assert_eq!(yaw32_from_facing_octant(1), 315 * 32);
+        assert_eq!(yaw32_from_facing_octant(8), 0, "low 3 bits only");
+    }
+
+    #[test]
+    fn raw_64_192_same_facing_idle_opposite_turns_hull_not_barrel() {
+        // raw 64 → east; raw 192 → west. Octant 2 = east, 6 = west (unchanged converter).
+        assert_eq!(yaw32_from_raw_facing(64), yaw32_from_facing_octant(2));
+        assert_eq!(yaw32_from_raw_facing(192), yaw32_from_facing_octant(6));
+        assert_eq!(yaw32_from_raw_facing(42), 214 * 45);
+        assert_eq!(yaw32_from_raw_facing(2), 254 * 45);
+
+        let mut b = Battle::new(
+            6,
+            3,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 1, 1),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 5, 1),
+            ],
+            open_map(6, 3),
+        );
+        b.set_campaign(true);
+        assert!(b.configure(1, armed(1, 0, 30)));
+        assert!(b.configure(2, unarmed()));
+        assert!(b.configure_turret(1, STEP_ROT8, [false, false], [false, false]));
+        assert!(b.configure_body_turn(1, STEP_ROT8));
+        assert!(b.seed_turret(1, 64));
+        assert!(b.seed_body_yaw(1, 64));
+        {
+            let tur = b.agents[b.index_of(1).unwrap()].turret.unwrap();
+            assert_eq!(tur.body_yaw32, 270 * 32);
+            assert_eq!(tur.yaw32, 270 * 32);
+        }
+
+        // Same bearing as seed: TurnTask completes immediately; barrel untouched.
+        let barrel_before = b.turret_yaw32(1).unwrap();
+        b.script_force_facing(SIDE_PLAYER, &[1], 2);
+        assert!(b.body_turn_idle(1), "raw 64 already faces octant 2");
+        assert_eq!(b.scripted_body_yaw32(1), None);
+        assert_eq!(b.turret_yaw32(1), Some(barrel_before));
+
+        // Opposite bearing needs a hull turn; barrel stays independent.
+        b.script_force_facing(SIDE_PLAYER, &[1], 6);
+        assert!(!b.body_turn_idle(1), "raw 64 vs octant 6 must turn");
+        assert_eq!(b.scripted_body_yaw32(1), Some(270 * 32));
+        b.tick();
+        let body = b.scripted_body_yaw32(1).unwrap();
+        let barrel = b.turret_yaw32(1).unwrap();
+        assert_ne!(body, 270 * 32, "hull advances toward west");
+        assert_eq!(
+            barrel, barrel_before,
+            "idle barrel does not follow hull step"
+        );
+        let tur = b.agents[b.index_of(1).unwrap()].turret.unwrap();
+        assert_eq!(tur.body_yaw32, body);
+
+        // Fresh seed west + travel east: hull adopts step facing (east).
+        let mut w = Battle::new(
+            6,
+            3,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 1, 1),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 5, 1),
+            ],
+            open_map(6, 3),
+        );
+        w.set_campaign(true);
+        assert!(w.configure(1, armed(1, 0, 30)));
+        assert!(w.configure(2, unarmed()));
+        assert!(w.configure_turret(1, STEP_ROT8, [false, false], [false, false]));
+        assert!(w.configure_body_turn(1, STEP_ROT8));
+        assert!(w.seed_turret(1, 192));
+        assert!(w.seed_body_yaw(1, 192));
+        {
+            let tur = w.agents[w.index_of(1).unwrap()].turret.unwrap();
+            assert_eq!(tur.body_yaw32, 90 * 32);
+            assert_eq!(tur.yaw32, 90 * 32);
+        }
+        w.script_force_facing(SIDE_PLAYER, &[1], 6);
+        assert!(w.body_turn_idle(1), "raw 192 already faces octant 6");
+        w.script_force_facing(SIDE_PLAYER, &[1], 2);
+        assert!(!w.body_turn_idle(1), "raw 192 vs octant 2 must turn");
+        w.move_to(&[1], 3, 1);
+        w.tick();
+        let tur = w.agents[w.index_of(1).unwrap()].turret.unwrap();
+        assert_eq!(
+            tur.body_yaw32,
+            270 * 32,
+            "east step overrides west seed on hull"
+        );
     }
 }

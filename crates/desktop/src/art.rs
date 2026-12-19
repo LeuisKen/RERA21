@@ -4,6 +4,7 @@ mod building;
 
 use std::collections::{HashMap, VecDeque};
 use std::f32::consts::PI;
+use std::fmt::Write as _;
 
 use rera21_assets::ini::Ini;
 use rera21_assets::pal::Palette;
@@ -156,6 +157,8 @@ enum TypeKind {
         shadow_start: usize,
         ready: Seq,
         walk: Seq,
+        /// Authored Panic frames; `frames == 0` means missing / clamped out → Walk fallback.
+        panic: Seq,
     },
     VehicleVxl {
         stem: String,
@@ -176,6 +179,30 @@ enum TypeKind {
 #[derive(Clone, Debug)]
 struct TypeArt {
     kind: TypeKind,
+}
+
+/// Normalized pose for [`Art::sprite_pose`], cache key, and render.
+///
+/// `facing` is 8-way for SHP remap and unscripted VXL. `chassis_yaw32` is absolute
+/// hull aim in 1/32° when a scripted vehicle overlay is active; `None` keeps travel
+/// facing. `turret_yaw32` is absolute barrel aim; `None` shares body yaw.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpritePose {
+    pub kind: u8,
+    pub side: u8,
+    pub facing: u8,
+    pub frame: u32,
+    pub turret_yaw32: Option<u16>,
+    pub chassis_yaw32: Option<u16>,
+    pub panicked: bool,
+}
+
+/// VXL chassis / turret yaw for [`Art::raster_vehicle`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct VehicleYaw {
+    facing8: u8,
+    chassis_yaw32: Option<u16>,
+    turret_yaw32: Option<u16>,
 }
 
 /// Loads rules/art mapping and rasters unit sprites on demand.
@@ -203,6 +230,8 @@ pub struct Art {
     pub(super) cache: HashMap<String, CachedSprite>,
     order: VecDeque<String>,
     cache_bytes: usize,
+    /// Scratch for ordinary sprite keys; hit path reuses capacity (no fresh String).
+    key_buf: String,
 }
 
 impl Art {
@@ -245,6 +274,7 @@ impl Art {
             cache: HashMap::new(),
             order: VecDeque::new(),
             cache_bytes: 0,
+            key_buf: String::new(),
         };
         art.set_player_color(0);
         for id in PRIORITY_TYPES {
@@ -323,7 +353,8 @@ impl Art {
     /// Returns a cached sprite and top-left offset relative to the footpoint.
     /// `facing` is 8-way clockwise (0=north, 2=east). `frame` 0=stand, 1..=6 walk.
     /// `turret_yaw32` is absolute aim in 1/32° (0 north, 90 west); `None` keeps body yaw.
-    #[allow(clippy::too_many_arguments)] // public sprite lookup keeps kind/side/facing/frame/turret
+    /// Factory / door callers keep this multi-arg surface; prefer [`Art::sprite_pose`].
+    #[allow(clippy::too_many_arguments)] // door/factory keep kind/side/facing/frame/turret args
     pub fn sprite(
         &mut self,
         lib: &Library,
@@ -334,60 +365,91 @@ impl Art {
         frame: u32,
         turret_yaw32: Option<u16>,
     ) -> Option<(&Image, i32, i32)> {
+        self.sprite_pose(
+            lib,
+            type_id,
+            SpritePose {
+                kind,
+                side,
+                facing,
+                frame,
+                turret_yaw32,
+                chassis_yaw32: None,
+                panicked: false,
+            },
+        )
+    }
+
+    /// Same as [`Art::sprite`], with infantry Panic and optional scripted VXL chassis yaw.
+    ///
+    /// Still frames (`frame == 0`) keep Ready even when panicked. Missing / empty Panic
+    /// falls back to Walk then Ready — never invents frames. Cache keys isolate Panic
+    /// from Walk so a panic blit cannot reuse a Walk raster. Scripted vehicle chassis
+    /// yaw stays in 1/32° for VXL; SHP paths still remaps `facing` to eight directions.
+    pub fn sprite_pose(
+        &mut self,
+        lib: &Library,
+        type_id: &str,
+        pose: SpritePose,
+    ) -> Option<(&Image, i32, i32)> {
         let tid = type_id.trim();
         if tid.is_empty() {
             return None;
         }
-        let face = facing % FACINGS;
         // TODO(compat): client walk clock is fixed at 6 (matches motion WALK_FRAMES).
         // SHP Walk sequences with frames>6 never reach anim≥6 via this path; replace when
         // authored walk length drives the rhythm. Extra lighting paths remain unwired —
         // do not change the 6-frame pace.
-        let frame = frame.min(6);
-        let key = sprite_cache_key(tid, kind, side, face, frame, turret_yaw32);
-        if !self.cache.contains_key(&key) {
-            let rendered = self.render_sprite(lib, tid, kind, side, face, frame, turret_yaw32)?;
-            self.insert_cache(key.clone(), rendered);
+        let pose = SpritePose {
+            kind: pose.kind,
+            side: pose.side,
+            facing: pose.facing % FACINGS,
+            frame: pose.frame.min(6),
+            turret_yaw32: pose.turret_yaw32.map(|y| y % YAW32_CIRCLE),
+            chassis_yaw32: pose.chassis_yaw32.map(|y| y % YAW32_CIRCLE),
+            panicked: pose.panicked,
+        };
+        write_sprite_cache_key(&mut self.key_buf, tid, pose);
+        if !self.cache.contains_key(&self.key_buf) {
+            // Miss: own a key for the map; hit path never clones.
+            let key = self.key_buf.clone();
+            let rendered = self.render_sprite(lib, tid, pose)?;
+            self.insert_cache(key, rendered);
         }
-        let entry = self.cache.get(&key)?;
+        let entry = self.cache.get(&self.key_buf)?;
         Some((&entry.image, entry.ox, entry.oy))
     }
 
-    #[allow(clippy::too_many_arguments)] // mirrors public sprite() argument surface
     fn render_sprite(
         &mut self,
         lib: &Library,
         type_id: &str,
-        kind: u8,
-        side: u8,
-        facing: u8,
-        frame: u32,
-        turret_yaw32: Option<u16>,
+        pose: SpritePose,
     ) -> Option<CachedSprite> {
-        let art = self.resolve_type(lib, type_id, kind)?.clone();
-        let team = team_rgb(side, self.player_color, &self.seat_colors, self.neutral_rgb);
+        let art = self.resolve_type(lib, type_id, pose.kind)?.clone();
+        let team = team_rgb(
+            pose.side,
+            self.player_color,
+            &self.seat_colors,
+            self.neutral_rgb,
+        );
         match art.kind {
             TypeKind::Infantry {
                 shp,
                 shadow_start,
                 ready,
                 walk,
+                panic,
             } => {
-                let (seq, anim) = if frame == 0 {
-                    (ready, 0usize)
-                } else if walk.frames > 0 {
-                    let anim = (frame as usize - 1) % walk.frames;
-                    (walk, anim)
-                } else {
-                    (ready, 0usize)
-                };
+                let (seq, anim, _) =
+                    pick_infantry_seq(ready, walk, panic, pose.frame, pose.panicked);
                 // shadow_start mirrors body frame count when shadows are present.
                 let body_count = if shadow_start > 0 { shadow_start } else { 0 };
                 let body = sequence_frame(
                     seq.start,
                     seq.frames,
                     seq.facing_mult,
-                    facing,
+                    pose.facing,
                     anim,
                     body_count,
                 );
@@ -401,8 +463,22 @@ impl Art {
                 )
             }
             TypeKind::VehicleVxl { stem } => {
-                let hva_frame = if frame == 0 { 0 } else { (frame - 1) as usize };
-                self.raster_vehicle(lib, &stem, facing, turret_yaw32, hva_frame, team)
+                let hva_frame = if pose.frame == 0 {
+                    0
+                } else {
+                    (pose.frame - 1) as usize
+                };
+                self.raster_vehicle(
+                    lib,
+                    &stem,
+                    VehicleYaw {
+                        facing8: pose.facing,
+                        chassis_yaw32: pose.chassis_yaw32,
+                        turret_yaw32: pose.turret_yaw32,
+                    },
+                    hva_frame,
+                    team,
+                )
             }
             TypeKind::VehicleShp {
                 shp,
@@ -412,11 +488,11 @@ impl Art {
                 facings,
             } => {
                 let facings = facings.max(1);
-                let f = vehicle_shp_facing(facing, facings);
-                let anim = if frame == 0 || frames == 0 {
+                let f = vehicle_shp_facing(pose.facing, facings);
+                let anim = if pose.frame == 0 || frames == 0 {
                     0
                 } else {
-                    (frame as usize - 1) % frames
+                    (pose.frame as usize - 1) % frames
                 };
                 let body = start + f * frames.max(1) + anim;
                 self.raster_shp(
@@ -559,13 +635,14 @@ impl Art {
         }
 
         // Infantry
-        let (ready, walk) = infantry_sequence(&self.art_ini, &art_name, body_count);
+        let (ready, walk, panic) = infantry_sequence(&self.art_ini, &art_name, body_count);
         Some(TypeArt {
             kind: TypeKind::Infantry {
                 shp,
                 shadow_start,
                 ready,
                 walk,
+                panic,
             },
         })
     }
@@ -609,8 +686,7 @@ impl Art {
         &self,
         lib: &Library,
         stem: &str,
-        facing8: u8,
-        turret_yaw32: Option<u16>,
+        yaw: VehicleYaw,
         hva_frame: usize,
         team: [u8; 3],
     ) -> Option<CachedSprite> {
@@ -632,8 +708,15 @@ impl Art {
         if parts.is_empty() {
             return None;
         }
-        let body_rad = facing8_to_rad(facing8);
-        let turret_rad = turret_yaw32.map(yaw32_to_rad);
+        // Scripted hull: chassis uses absolute yaw32 (same formula as turret). Unscripted
+        // travel keeps the historical 8-way discrete path. SHP vehicles never reach here.
+        // TODO(compat): no between-tick spinVelocity interpolation clock; discrete sim
+        // yaw32 only until a shared render interp source exists.
+        let body_rad = match yaw.chassis_yaw32 {
+            Some(chassis) => yaw32_to_rad(chassis),
+            None => facing8_to_rad(yaw.facing8),
+        };
+        let turret_rad = yaw.turret_yaw32.map(yaw32_to_rad);
         let frame = {
             let mut count = 1usize;
             for part in &parts {
@@ -1180,34 +1263,75 @@ fn part_yaw_rad(part_index: usize, body_rad: f32, turret_rad: Option<f32>) -> f3
     }
 }
 
-/// Sprite cache key; turret yaw included only when present (keeps prior entry budget).
-fn sprite_cache_key(
-    type_id: &str,
-    kind: u8,
-    side: u8,
-    facing: u8,
-    frame: u32,
-    turret_yaw32: Option<u16>,
-) -> String {
-    match turret_yaw32 {
-        Some(yaw) => format!(
-            "{}|{}|{}|{}|{}|t{}",
-            normalize_id(type_id),
-            kind,
-            side,
-            facing % FACINGS,
-            frame,
-            yaw % YAW32_CIRCLE
-        ),
-        None => format!(
-            "{}|{}|{}|{}|{}",
-            normalize_id(type_id),
-            kind,
-            side,
-            facing % FACINGS,
-            frame
-        ),
+/// Test-only owned-key helper; production reuses `write_sprite_cache_key` into a buffer.
+/// Turret / chassis yaw included only when present (prior entry budget).
+/// Unscripted keys match the historical shape (no `|b` / `|t`). Moving infantry Panic
+/// (`kind` infantry + `panicked` + `frame > 0`) appends `|P` so it never hits Walk.
+#[cfg(test)]
+fn sprite_cache_key(type_id: &str, pose: SpritePose) -> String {
+    let mut buf = String::new();
+    write_sprite_cache_key(&mut buf, type_id, pose);
+    buf
+}
+
+/// Write a normalized ordinary-sprite key into `buf` (clears first; no ID truncation).
+fn write_sprite_cache_key(buf: &mut String, type_id: &str, pose: SpritePose) {
+    buf.clear();
+    let id_start = buf.len();
+    buf.push_str(type_id.trim());
+    buf[id_start..].make_ascii_uppercase();
+    let face = pose.facing % FACINGS;
+    let frame = pose.frame;
+    let panic_slot = pose.kind == KIND_INFANTRY && pose.panicked && frame > 0;
+    let panic_tag = if panic_slot { "|P" } else { "" };
+    let _ = write!(buf, "|{}|{}|{}|{}", pose.kind, pose.side, face, frame);
+    match (pose.chassis_yaw32, pose.turret_yaw32) {
+        (Some(body), Some(tur)) => {
+            let _ = write!(
+                buf,
+                "|b{}|t{}{}",
+                body % YAW32_CIRCLE,
+                tur % YAW32_CIRCLE,
+                panic_tag
+            );
+        }
+        (Some(body), None) => {
+            let _ = write!(buf, "|b{}{}", body % YAW32_CIRCLE, panic_tag);
+        }
+        (None, Some(tur)) => {
+            let _ = write!(buf, "|t{}{}", tur % YAW32_CIRCLE, panic_tag);
+        }
+        (None, None) => {
+            buf.push_str(panic_tag);
+        }
     }
+}
+
+/// Infantry still / move sequence pick (ground Ready / Walk / Panic).
+///
+/// Order matches move-branch of findSequence for non-prone ground: still → Ready;
+/// moving + panicked with authored Panic → Panic; else Walk; else Ready.
+/// Facing remap stays inside [`sequence_frame`] once (no second reverse).
+/// Returns `(seq, anim, used_panic)`.
+fn pick_infantry_seq(
+    ready: Seq,
+    walk: Seq,
+    panic: Seq,
+    frame: u32,
+    panicked: bool,
+) -> (Seq, usize, bool) {
+    if frame == 0 {
+        return (ready, 0, false);
+    }
+    if panicked && panic.frames > 0 {
+        let anim = (frame as usize - 1) % panic.frames;
+        return (panic, anim, true);
+    }
+    if walk.frames > 0 {
+        let anim = (frame as usize - 1) % walk.frames;
+        return (walk, anim, false);
+    }
+    (ready, 0, false)
 }
 
 /// Map facing 0 = north (−Y), clockwise → infantry SHP facing index.
@@ -1570,7 +1694,7 @@ fn in_type_list(ini: &Ini, section: &str, name: &str) -> bool {
         .any(|(_, v)| v.trim().eq_ignore_ascii_case(&want))
 }
 
-fn infantry_sequence(art: &Ini, art_name: &str, body_count: usize) -> (Seq, Seq) {
+fn infantry_sequence(art: &Ini, art_name: &str, body_count: usize) -> (Seq, Seq, Seq) {
     let mut ready = Seq {
         start: 0,
         frames: 1,
@@ -1580,6 +1704,12 @@ fn infantry_sequence(art: &Ini, art_name: &str, body_count: usize) -> (Seq, Seq)
         start: 0,
         frames: 1,
         facing_mult: 1,
+    };
+    // Missing Panic stays empty (frames=0) — never forge from Walk/Ready.
+    let mut panic = Seq {
+        start: 0,
+        frames: 0,
+        facing_mult: 0,
     };
     if let Some(seq_name) = art
         .get(art_name, "Sequence")
@@ -1597,9 +1727,16 @@ fn infantry_sequence(art: &Ini, art_name: &str, body_count: usize) -> (Seq, Seq)
                     .or_else(|| art.get(seq_name, "Ready"))
                     .unwrap_or("0,1,1"),
             );
+            if let Some(raw) = art.get(seq_name, "Panic") {
+                panic = parse_seq(raw);
+            }
         }
     }
-    (clamp_seq(ready, body_count), clamp_seq(walk, body_count))
+    (
+        clamp_seq(ready, body_count),
+        clamp_seq(walk, body_count),
+        clamp_seq(panic, body_count),
+    )
 }
 
 fn vehicle_shp_sequence(art: &Ini, art_name: &str, body_count: usize) -> (usize, usize, usize) {
@@ -1843,12 +1980,32 @@ mod tests {
         assert!((part_yaw_rad(2, body, None) - body).abs() < 1e-6);
     }
 
+    fn cache_pose(
+        kind: u8,
+        side: u8,
+        facing: u8,
+        frame: u32,
+        turret_yaw32: Option<u16>,
+        chassis_yaw32: Option<u16>,
+        panicked: bool,
+    ) -> SpritePose {
+        SpritePose {
+            kind,
+            side,
+            facing,
+            frame,
+            turret_yaw32,
+            chassis_yaw32,
+            panicked,
+        }
+    }
+
     #[test]
     fn sprite_cache_key_includes_turret_yaw_under_limits() {
-        let a = sprite_cache_key("MTNK", 1, 0, 0, 0, Some(0));
-        let b = sprite_cache_key("MTNK", 1, 0, 0, 0, Some(90 * 32));
-        let c = sprite_cache_key("MTNK", 1, 0, 0, 0, None);
-        let again = sprite_cache_key("mtnk", 1, 0, 0, 0, Some(0));
+        let a = sprite_cache_key("MTNK", cache_pose(1, 0, 0, 0, Some(0), None, false));
+        let b = sprite_cache_key("MTNK", cache_pose(1, 0, 0, 0, Some(90 * 32), None, false));
+        let c = sprite_cache_key("MTNK", cache_pose(1, 0, 0, 0, None, None, false));
+        let again = sprite_cache_key("mtnk", cache_pose(1, 0, 0, 0, Some(0), None, false));
         assert_ne!(a, b);
         assert_ne!(a, c);
         assert_eq!(a, again);
@@ -1861,6 +2018,191 @@ mod tests {
         // Entry / byte caps stay the historical ceilings.
         assert_eq!(CACHE_ENTRY_LIMIT, 256);
         assert_eq!(CACHE_BYTE_LIMIT, 48 * 1024 * 1024);
+    }
+
+    #[test]
+    fn sprite_cache_key_isolates_panic_slot_from_walk() {
+        let walk = sprite_cache_key("E1", cache_pose(0, 0, 2, 3, None, None, false));
+        let panic = sprite_cache_key("E1", cache_pose(0, 0, 2, 3, None, None, true));
+        let stand_panic = sprite_cache_key("E1", cache_pose(0, 0, 2, 0, None, None, true));
+        let stand = sprite_cache_key("E1", cache_pose(0, 0, 2, 0, None, None, false));
+        assert_ne!(walk, panic, "Panic move must not reuse Walk cache key");
+        assert!(panic.ends_with("|P"));
+        assert!(!walk.contains("|P"));
+        // Still frames keep Ready key even when panicked (no `|P` at frame 0).
+        assert_eq!(stand, stand_panic);
+        assert!(!stand_panic.contains("|P"));
+    }
+
+    #[test]
+    fn sprite_cache_key_distinguishes_chassis_within_octant() {
+        // Same 8-way facing, different scripted hull → distinct VXL cache slots.
+        let octant = 0u8; // north octant
+        let a = sprite_cache_key("MTNK", cache_pose(1, 0, octant, 0, Some(0), Some(0), false));
+        let mid = sprite_cache_key(
+            "MTNK",
+            cache_pose(1, 0, octant, 0, Some(0), Some(11 * 32 + 16), false),
+        );
+        let wrap = sprite_cache_key(
+            "MTNK",
+            cache_pose(1, 0, octant, 0, Some(0), Some(YAW32_CIRCLE), false),
+        );
+        assert_ne!(a, mid, "mid-angle chassis must not collide with cardinal");
+        assert_eq!(a, wrap, "full-circle chassis yaw normalizes");
+        assert!(a.contains("|b0"));
+        assert!(mid.contains("|b"));
+        // Unscripted key shape unchanged (no |b).
+        let plain = sprite_cache_key("MTNK", cache_pose(1, 0, octant, 0, None, None, false));
+        assert!(!plain.contains("|b"));
+        assert!(!plain.contains("|t"));
+    }
+
+    #[test]
+    fn sprite_cache_key_reuses_buffer_case_and_long_id() {
+        let pose = cache_pose(1, 0, 0, 0, None, None, false);
+        let mut buf = String::new();
+        let long = format!("{}{}", "ab", "c".repeat(400));
+        write_sprite_cache_key(&mut buf, &long, pose);
+        let first = buf.clone();
+        let cap_after_long = buf.capacity();
+        assert!(
+            first.starts_with(&long.to_ascii_uppercase()),
+            "overlong id must not truncate"
+        );
+        assert!(first.contains("|1|0|0|0"));
+        // Second write of the same key reuses capacity (hit-path scratch).
+        write_sprite_cache_key(&mut buf, &long, pose);
+        assert_eq!(buf, first);
+        assert!(buf.capacity() >= cap_after_long);
+        // Case fold matches owned helper; mixed case collapses.
+        write_sprite_cache_key(&mut buf, "mtnk", pose);
+        assert_eq!(buf, sprite_cache_key("MTNK", pose));
+        assert_eq!(
+            sprite_cache_key("MtNk", pose),
+            sprite_cache_key("mtnk", pose)
+        );
+        // Shorter id after a long one still reuses the buffer allocation.
+        let cap = buf.capacity();
+        write_sprite_cache_key(&mut buf, "e1", cache_pose(0, 0, 2, 3, None, None, false));
+        assert_eq!(buf, "E1|0|0|2|3");
+        assert_eq!(buf.capacity(), cap);
+    }
+
+    #[test]
+    fn chassis_yaw32_mid_angles_differ_from_facing8() {
+        // Orthogonal / non-45° hull keep absolute aim; 8-way path would snap.
+        let same =
+            |a: f32, b: f32| (a.cos() - b.cos()).abs() < 1e-4 && (a.sin() - b.sin()).abs() < 1e-4;
+        let mid = 22 * 32 + 16; // 22.5°
+        let ortho = 90 * 32; // west
+        let body_mid = yaw32_to_rad(mid);
+        let body_ortho = yaw32_to_rad(ortho);
+        assert!(!same(body_mid, facing8_to_rad(0)));
+        assert!(same(body_ortho, facing8_to_rad(6)));
+        // Same turret, different chassis → part 0 moves, tur/barl stay.
+        let tur = yaw32_to_rad(45 * 32);
+        assert!((part_yaw_rad(0, body_mid, Some(tur)) - body_mid).abs() < 1e-6);
+        assert!((part_yaw_rad(0, body_ortho, Some(tur)) - body_ortho).abs() < 1e-6);
+        assert!((part_yaw_rad(1, body_mid, Some(tur)) - tur).abs() < 1e-6);
+        assert!((part_yaw_rad(1, body_ortho, Some(tur)) - tur).abs() < 1e-6);
+        assert!(!same(
+            part_yaw_rad(0, body_mid, Some(tur)),
+            part_yaw_rad(0, body_ortho, Some(tur))
+        ));
+    }
+
+    #[test]
+    fn pick_infantry_seq_moving_panic_still_and_fallback() {
+        let ready = Seq {
+            start: 0,
+            frames: 1,
+            facing_mult: 1,
+        };
+        let walk = Seq {
+            start: 8,
+            frames: 6,
+            facing_mult: 6,
+        };
+        let panic = Seq {
+            start: 56,
+            frames: 6,
+            facing_mult: 6,
+        };
+        // Still: Ready regardless of panic flag.
+        let (seq, anim, used) =
+            pick_infantry_seq(ready.clone(), walk.clone(), panic.clone(), 0, true);
+        assert_eq!(seq.start, 0);
+        assert_eq!(anim, 0);
+        assert!(!used);
+        // Moving + panicked → Panic; same facing path via sequence_frame (no second reverse).
+        let (seq, anim, used) =
+            pick_infantry_seq(ready.clone(), walk.clone(), panic.clone(), 3, true);
+        assert!(used);
+        assert_eq!(seq.start, 56);
+        assert_eq!(anim, 2);
+        assert_eq!(
+            sequence_frame(seq.start, seq.frames, seq.facing_mult, 0, anim, 0),
+            56 + 7 * 6 + 2
+        );
+        // Moving without panic → Walk.
+        let (seq, anim, used) =
+            pick_infantry_seq(ready.clone(), walk.clone(), panic.clone(), 3, false);
+        assert!(!used);
+        assert_eq!(seq.start, 8);
+        assert_eq!(anim, 2);
+        // Panic missing / frames 0 → Walk fallback.
+        let empty = Seq {
+            start: 0,
+            frames: 0,
+            facing_mult: 0,
+        };
+        let (seq, anim, used) =
+            pick_infantry_seq(ready.clone(), walk.clone(), empty.clone(), 4, true);
+        assert!(!used);
+        assert_eq!(seq.start, 8);
+        assert_eq!(anim, 3);
+        // Walk also empty → Ready.
+        let no_walk = Seq {
+            start: 0,
+            frames: 0,
+            facing_mult: 0,
+        };
+        let (seq, anim, used) = pick_infantry_seq(ready, no_walk, empty, 2, true);
+        assert!(!used);
+        assert_eq!(seq.start, 0);
+        assert_eq!(anim, 0);
+    }
+
+    #[test]
+    fn infantry_sequence_reads_panic_or_leaves_empty() {
+        let art = Ini::parse(
+            b"[E1]\nSequence=E1Sequence\n[E1Sequence]\nReady=0,1,1\nWalk=8,6,6\nPanic=56,6,6\n",
+        )
+        .expect("ini");
+        let (ready, walk, panic) = infantry_sequence(&art, "E1", 128);
+        assert_eq!(ready.start, 0);
+        assert_eq!(walk.start, 8);
+        assert_eq!(walk.frames, 6);
+        assert_eq!(panic.start, 56);
+        assert_eq!(panic.frames, 6);
+        assert_eq!(panic.facing_mult, 6);
+
+        let no_panic =
+            Ini::parse(b"[E1]\nSequence=E1Sequence\n[E1Sequence]\nReady=0,1,1\nWalk=8,6,6\n")
+                .expect("ini");
+        let (_, _, panic) = infantry_sequence(&no_panic, "E1", 128);
+        assert_eq!(panic.frames, 0, "missing Panic must not forge frames");
+
+        // Out-of-range Panic clamps to empty usable frames.
+        let oob = Ini::parse(
+            b"[E1]\nSequence=E1Sequence\n[E1Sequence]\nReady=0,1,1\nWalk=8,6,6\nPanic=120,6,6\n",
+        )
+        .expect("ini");
+        let (_, _, panic) = infantry_sequence(&oob, "E1", 64);
+        assert_eq!(
+            panic.frames, 0,
+            "Panic past body sheet must clamp to unusable frames"
+        );
     }
 
     #[test]
@@ -2025,6 +2367,7 @@ mod tests {
             cache: HashMap::new(),
             order: VecDeque::new(),
             cache_bytes: 0,
+            key_buf: String::new(),
         }
     }
 

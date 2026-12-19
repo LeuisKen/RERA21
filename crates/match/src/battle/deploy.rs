@@ -3,7 +3,7 @@
 //! packing follows the building's `UndeploysInto` (no bidirectional pair required).
 //! Relies on `Battle::morph_unit` for atomic occupancy; configures after success.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::factory::{self, Factory};
 use super::{Battle, Rules, Techno, UnitMeta, configure_techno};
@@ -37,10 +37,7 @@ pub(super) fn try_deploy(
     if battle.winner().is_some() {
         return Err("invalid_request");
     }
-    let unit = battle
-        .units()
-        .iter()
-        .find(|u| u.id == id)
+    let unit = super::unit_by_sorted_id(battle.units(), id)
         .copied()
         .ok_or("invalid_request")?;
     if unit.side != SIDE_PLAYER || unit.hp <= 0 {
@@ -133,7 +130,7 @@ pub(super) fn deploy_idle_ai(
     }
 
     let (w, h) = factory::techno_foundation(target);
-    let Some(unit) = b.units().iter().find(|u| u.id == id).copied() else {
+    let Some(unit) = super::unit_by_sorted_id(b.units(), id).copied() else {
         return;
     };
     if unit.hp <= 0 || unit.side != side || unit.kind != KIND_VEHICLE {
@@ -373,6 +370,85 @@ fn scale_morph_hp(hp: i32, old_max: i32, new_max: i32) -> i32 {
     scaled.clamp(1, i64::from(new_max)) as i32
 }
 
+/// DeploySelected plan action frozen from shared pre-exec state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DeploySelectedAction {
+    /// Brace / deployerTrait-style toggle (prefer undeployed; else pack all).
+    Toggle,
+    /// MCV↔yard morph via [`try_deploy`].
+    Morph,
+    /// Loaded transport / shelter evacuate.
+    Unload,
+}
+
+/// True when a living player unit has a resolvable MCV expand / yard pack pair.
+/// Uses an already-resolved roster unit (no second id lookup).
+pub(super) fn can_morph_unit(
+    battle: &Battle,
+    rules: &Rules,
+    meta: &HashMap<u32, UnitMeta>,
+    unit: &rera21_sim::battle::Unit,
+) -> bool {
+    if battle.winner().is_some() {
+        return false;
+    }
+    if unit.side != SIDE_PLAYER || unit.hp <= 0 {
+        return false;
+    }
+    let Some(type_id) = meta.get(&unit.id).and_then(|m| m.type_id.as_deref()) else {
+        return false;
+    };
+    let Some(from) = rules.get(type_id) else {
+        return false;
+    };
+    resolve_pair(from, rules).is_some()
+}
+
+/// Split classified DeploySelected rows: passthrough first, then filtered toggles.
+/// Relative order within each class follows the input (stable selection order).
+/// One scan records whether any toggle is undeployed, then appends kept toggles
+/// in place — no parallel id tables / HashSet filter.
+pub(super) fn order_deploy_selected(
+    classified: &[(u32, DeploySelectedAction)],
+    toggle_undeployed: impl Fn(u32) -> bool,
+) -> Vec<(u32, DeploySelectedAction)> {
+    let mut out = Vec::with_capacity(classified.len());
+    let mut any_undeployed_toggle = false;
+    for &(id, action) in classified {
+        match action {
+            DeploySelectedAction::Toggle => {
+                if toggle_undeployed(id) {
+                    any_undeployed_toggle = true;
+                }
+            }
+            DeploySelectedAction::Morph | DeploySelectedAction::Unload => {
+                out.push((id, action));
+            }
+        }
+    }
+    for &(id, action) in classified {
+        if action != DeploySelectedAction::Toggle {
+            continue;
+        }
+        if !any_undeployed_toggle || toggle_undeployed(id) {
+            out.push((id, action));
+        }
+    }
+    out
+}
+
+/// Deduplicate ids while preserving first-seen selection order.
+pub(super) fn dedupe_stable(ids: &[u32]) -> Vec<u32> {
+    let mut out = Vec::with_capacity(ids.len());
+    let mut seen = HashSet::with_capacity(ids.len());
+    for &id in ids {
+        if seen.insert(id) {
+            out.push(id);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -558,6 +634,53 @@ mod tests {
         assert_eq!(scale_morph_hp(500, 1000, 2000), 1000);
         assert_eq!(scale_morph_hp(1, 1000, 1000), 1);
         assert_eq!(scale_morph_hp(1000, 1000, 1000), 1000);
+    }
+
+    #[test]
+    fn select_toggle_prefers_undeployed_else_packs_all() {
+        use DeploySelectedAction::Toggle;
+        let mixed = [(1u32, Toggle), (2, Toggle), (3, Toggle)];
+        assert_eq!(
+            order_deploy_selected(&mixed, |id| id == 2 || id == 3),
+            vec![(2, Toggle), (3, Toggle)],
+            "mixed: only undeployed toggles"
+        );
+        assert_eq!(
+            order_deploy_selected(&mixed, |_| false),
+            vec![(1, Toggle), (2, Toggle), (3, Toggle)],
+            "all expanded: pack entire toggle set"
+        );
+        assert_eq!(dedupe_stable(&[3, 1, 3, 2, 1]), vec![3, 1, 2]);
+    }
+
+    #[test]
+    fn order_deploy_selected_passthrough_then_filtered_toggles() {
+        use DeploySelectedAction::{Morph, Toggle, Unload};
+        let classified = [
+            (1, Toggle),
+            (2, Morph),
+            (3, Toggle),
+            (4, Unload),
+            (5, Toggle),
+        ];
+        // 1 deployed, 3+5 undeployed → passthrough 2,4 then toggles 3,5.
+        let plan = order_deploy_selected(&classified, |id| id == 3 || id == 5);
+        assert_eq!(
+            plan,
+            vec![(2, Morph), (4, Unload), (3, Toggle), (5, Toggle)]
+        );
+        // All toggles deployed → keep every toggle after passthrough.
+        let all_braced = order_deploy_selected(&classified, |_| false);
+        assert_eq!(
+            all_braced,
+            vec![
+                (2, Morph),
+                (4, Unload),
+                (1, Toggle),
+                (3, Toggle),
+                (5, Toggle)
+            ]
+        );
     }
 
     #[test]

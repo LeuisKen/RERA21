@@ -390,6 +390,8 @@ struct Agent {
     no_passive: bool,
     /// Independent turret aim (`None` = no facing gate). See [`turret`].
     turret: Option<turret::Turret>,
+    /// Hull facing / scripted body turn (`None` = no body-turn binding). See [`turret`].
+    body: Option<turret::BodyTurn>,
     /// Kind-2 buildup: `(start_tick, total_ticks)`. `None` = ready / never started.
     /// See [`buildup`].
     buildup: Option<(u32, u32)>,
@@ -436,6 +438,7 @@ fn idle_agent() -> Agent {
         guard_range: 0,
         no_passive: false,
         turret: None,
+        body: None,
         buildup: None,
         path_outside: false,
         factory_producer: None,
@@ -761,6 +764,8 @@ impl Battle {
         // Morph / rebind also clears spin-up and any committed burst.
         self.agents[i].spin = None;
         self.agents[i].burst = projectiles::BurstState::default();
+        // Morph ends scripted body overlay (move / appear share the same clear).
+        self.clear_scripted_body(i);
         true
     }
 
@@ -856,6 +861,7 @@ impl Battle {
                 let (dx, dy) = self.dests[n];
                 // Active move undeploys braced infantry before leaving the cell.
                 self.leave_stance(i);
+                turret::cancel_body_turning(&mut self.agents[i].body);
                 self.agents[i].order = Order::Move { x: dx, y: dy };
                 self.agents[i].retaliate = false;
                 self.agents[i].path_outside = false;
@@ -901,8 +907,11 @@ impl Battle {
         // cancel_capture idles — must run before assigning Attack.
         self.cancel_boarding_for_orders();
         self.cancel_engineer_for_orders();
-        for &id in &self.order_ids {
+        // Index walk: cancel only the body field (no &order_ids + &mut self).
+        for n in 0..self.order_ids.len() {
+            let id = self.order_ids[n];
             if let Some(i) = self.index_of(id) {
+                turret::cancel_body_turning(&mut self.agents[i].body);
                 self.agents[i].order = Order::Attack { target };
                 self.agents[i].retaliate = false;
                 self.agents[i].path_outside = false;
@@ -1011,6 +1020,7 @@ impl Battle {
                 let (dx, dy) = self.dests[n];
                 // script_move / ai_move: braced units undeploy on a valid move order.
                 self.leave_stance(i);
+                turret::cancel_body_turning(&mut self.agents[i].body);
                 self.agents[i].order = Order::Move { x: dx, y: dy };
                 self.agents[i].retaliate = false;
                 self.agents[i].path_outside = allow_outside;
@@ -1066,8 +1076,11 @@ impl Battle {
             return;
         }
         self.cancel_boarding_for_orders();
-        for &id in &self.order_ids {
+        // Index walk: cancel only the body field (no &order_ids + &mut self).
+        for n in 0..self.order_ids.len() {
+            let id = self.order_ids[n];
             if let Some(i) = self.index_of(id) {
+                turret::cancel_body_turning(&mut self.agents[i].body);
                 self.agents[i].order = Order::Attack { target };
                 self.agents[i].retaliate = false;
                 self.agents[i].path_outside = false;
@@ -1100,6 +1113,7 @@ impl Battle {
         for k in 0..n {
             let id = self.order_ids[k];
             if let Some(i) = self.index_of(id) {
+                turret::cancel_body_turning(&mut self.agents[i].body);
                 self.agents[i].order = Order::Idle;
                 self.agents[i].retaliate = false;
                 self.agents[i].path_outside = false;
@@ -1178,6 +1192,7 @@ impl Battle {
         // Aim before combat (gate uses pre-turn facing); turn after the fire check.
         self.aim_turrets();
         self.resolve_combat();
+        // Turret step then body TurnTask step in one pass (see turn_turrets).
         self.turn_turrets();
         self.cull_dead();
         self.cull_passengers();

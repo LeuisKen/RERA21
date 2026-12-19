@@ -373,6 +373,9 @@ pub struct Techno {
     /// Turret=yes non-aircraft vehicle: `Some(step32)` with step32 = round(ROT×45) in 1/32°.
     /// `Some(0)` means instant turn; `None` means no turret bind.
     pub turret: Option<u16>,
+    /// Hull turn for infantry / non-aircraft vehicles: `Some(round(ROT×45))` in 1/32°.
+    /// Missing / zero ROT → `Some(0)` (snap). Buildings and AircraftTypes → `None`.
+    pub body_turn: Option<u16>,
 }
 
 /// Carrier hangar: which gun slots spawn craft, and reload / regen timers.
@@ -572,6 +575,7 @@ fn parse_techno(lookup: &SectionIndex<'_>, id: String, kind: u8, from_aircraft: 
         false,
     );
     let turret = parse_turret_step32(lookup, section, kind, from_aircraft);
+    let body_turn = parse_body_turn_step32(lookup, section, kind, from_aircraft);
 
     Techno {
         id,
@@ -624,6 +628,7 @@ fn parse_techno(lookup: &SectionIndex<'_>, id: String, kind: u8, from_aircraft: 
         can_be_occupied,
         construction_yard,
         turret,
+        body_turn,
     }
 }
 
@@ -638,6 +643,21 @@ fn parse_turret_step32(
         return None;
     }
     if !parse_bool(lookup.value(section, "Turret").unwrap_or(""), false) {
+        return None;
+    }
+    let rot = parse_number(lookup.value(section, "ROT").unwrap_or("")).unwrap_or(0.0);
+    Some(rot_to_step32(rot))
+}
+
+/// Infantry / VehicleTypes hull ROT → `Some(round(ROT×45))`; buildings / aircraft → `None`.
+/// Independent of Turret=; zero / missing ROT stays `Some(0)` (snap).
+fn parse_body_turn_step32(
+    lookup: &SectionIndex<'_>,
+    section: &str,
+    kind: u8,
+    from_aircraft: bool,
+) -> Option<u16> {
+    if from_aircraft || kind >= 2 {
         return None;
     }
     let rot = parse_number(lookup.value(section, "ROT").unwrap_or("")).unwrap_or(0.0);
@@ -5238,26 +5258,40 @@ mod tests {
 
         let tank = rules.get("TANK").unwrap();
         assert_eq!(tank.turret, Some(360));
+        assert_eq!(
+            tank.body_turn,
+            Some(360),
+            "hull ROT independent of turret bind"
+        );
         assert!(!tank.primary.as_ref().unwrap().guided);
         assert!(!tank.primary.as_ref().unwrap().omni);
 
         let inst = rules.get("INST").unwrap();
         assert_eq!(inst.turret, Some(0));
+        assert_eq!(inst.body_turn, Some(0), "missing hull ROT stays 0");
         assert!(inst.primary.as_ref().unwrap().guided);
         assert!(inst.primary.as_ref().unwrap().omni);
 
         assert_eq!(rules.get("BARE").unwrap().turret, None);
+        assert_eq!(
+            rules.get("BARE").unwrap().body_turn,
+            Some(0),
+            "no-turret vehicle still reads hull ROT"
+        );
         // 1.5×45 = 67.5 → effective round 68.
         assert_eq!(rules.get("FRAC").unwrap().turret, Some(68));
+        assert_eq!(rules.get("FRAC").unwrap().body_turn, Some(68));
 
         let prom = rules.get("PROM").unwrap();
         assert_eq!(prom.turret, Some(180));
+        assert_eq!(prom.body_turn, Some(180));
         assert!(prom.primary.is_none());
         assert!(prom.secondary.as_ref().unwrap().guided);
         assert!(prom.secondary.as_ref().unwrap().omni);
 
         let dual = rules.get("DUAL").unwrap();
         assert_eq!(dual.turret, Some(90));
+        assert_eq!(dual.body_turn, Some(90));
         assert!(!dual.primary.as_ref().unwrap().guided);
         assert!(!dual.primary.as_ref().unwrap().omni);
         assert!(dual.secondary.as_ref().unwrap().guided);
@@ -5265,7 +5299,13 @@ mod tests {
 
         // Aircraft / infantry never bind turrets even with Turret=yes.
         assert_eq!(rules.get("ORCA").unwrap().turret, None);
+        assert_eq!(rules.get("ORCA").unwrap().body_turn, None);
         assert_eq!(rules.get("E1").unwrap().turret, None);
+        assert_eq!(
+            rules.get("E1").unwrap().body_turn,
+            Some(360),
+            "infantry hull ROT without turret"
+        );
 
         // Arcing / Inviso keep guided from projectile ROT, not ballistics style.
         let style = Rules::new(&sections(&[
@@ -5308,6 +5348,65 @@ mod tests {
         assert_eq!(rot_to_step32(1.5), 68);
         assert_eq!(rot_to_step32(-2.0), 0);
         assert_eq!(rot_to_step32(f64::NAN), 0);
+    }
+
+    #[test]
+    fn body_turn_from_real_rules_independent_of_turret() {
+        let rules = Rules::new(&sections(&[
+            ("InfantryTypes", &[("0", "E1"), ("1", "SNIPE")]),
+            ("VehicleTypes", &[("0", "MTNK"), ("1", "HARV")]),
+            ("AircraftTypes", &[("0", "ORCA")]),
+            ("BuildingTypes", &[("0", "GACNST")]),
+            ("E1", &[("Strength", "125"), ("Primary", "M60")]),
+            (
+                "SNIPE",
+                &[("Strength", "125"), ("ROT", "5"), ("Primary", "M60")],
+            ),
+            (
+                "MTNK",
+                &[
+                    ("Strength", "300"),
+                    ("Turret", "yes"),
+                    ("ROT", "5"),
+                    ("Primary", "M60"),
+                ],
+            ),
+            (
+                "HARV",
+                &[("Strength", "1000"), ("ROT", "3"), ("Harvester", "yes")],
+            ),
+            (
+                "ORCA",
+                &[("Strength", "150"), ("ROT", "8"), ("Primary", "M60")],
+            ),
+            (
+                "GACNST",
+                &[
+                    ("Strength", "1000"),
+                    ("ROT", "8"),
+                    ("ConstructionYard", "yes"),
+                ],
+            ),
+            (
+                "M60",
+                &[
+                    ("Damage", "15"),
+                    ("Range", "4"),
+                    ("ROF", "20"),
+                    ("Projectile", "Bullet"),
+                ],
+            ),
+            ("Bullet", &[("AG", "yes")]),
+        ]));
+        assert_eq!(rules.get("E1").unwrap().body_turn, Some(0));
+        assert_eq!(rules.get("E1").unwrap().turret, None);
+        assert_eq!(rules.get("SNIPE").unwrap().body_turn, Some(225));
+        assert_eq!(rules.get("MTNK").unwrap().body_turn, Some(225));
+        assert_eq!(rules.get("MTNK").unwrap().turret, Some(225));
+        assert_eq!(rules.get("HARV").unwrap().body_turn, Some(135));
+        assert_eq!(rules.get("HARV").unwrap().turret, None);
+        assert_eq!(rules.get("ORCA").unwrap().body_turn, None);
+        assert_eq!(rules.get("GACNST").unwrap().body_turn, None);
     }
 
     #[test]

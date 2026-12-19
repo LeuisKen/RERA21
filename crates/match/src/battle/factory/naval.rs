@@ -207,6 +207,7 @@ mod tests {
             can_be_occupied: false,
             construction_yard: false,
             turret: None,
+            body_turn: None,
         }
     }
 
@@ -265,6 +266,7 @@ mod tests {
             can_be_occupied: false,
             construction_yard: false,
             turret: None,
+            body_turn: None,
         }
     }
 

@@ -32,11 +32,15 @@ const ACT_LOAD: u32 = 14;
 const ACT_PATROL: u32 = 16;
 const ACT_CHANGE_SCRIPT: u32 = 17;
 const ACT_CHANGE_TEAM: u32 = 18;
+const ACT_PANIC: u32 = 19;
 const ACT_CHANGE_HOUSE: u32 = 20;
+const ACT_SCATTER: u32 = 21;
 const ACT_CENTER_VIEW: u32 = 34;
 const ACT_DELETE_TEAM: u32 = 37;
 const ACT_SET_LOCAL: u32 = 39;
 const ACT_CLEAR_LOCAL: u32 = 40;
+const ACT_UNPANIC: u32 = 41;
+const ACT_FORCE_FACING: u32 = 42;
 const ACT_ATTACK_ENEMY_BUILDING: u32 = 46;
 const ACT_MOVE_ENEMY_BUILDING: u32 = 47;
 const ACT_SUCCESS: u32 = 49;
@@ -150,6 +154,10 @@ enum Phase {
     Unloading { policy: u8, issued: bool },
     /// LoadOntoTransport (14): board until done or timed out.
     Loading { waited: u32, issued: bool },
+    /// ForceFacing (42): turn already issued in Ready; advance when all bound idle.
+    Turning,
+    /// Panic (19) / Scatter (21): moves issued once; advance when tracked movers settle.
+    Scattering,
     /// ChangeScript attached a replacement; cursor stays at -1 until a separate
     /// legitimate script start. Production Advance / runScript is not wired above
     /// this interpreter, so the hold persists across ticks (no auto line-0).
@@ -175,6 +183,8 @@ struct Group {
     snap_carriers: Vec<u32>,
     /// Cabin members snapshotted when unload (8) begins.
     snap_passengers: Vec<u32>,
+    /// Members that successfully received a Panic/Scatter move this line (per group).
+    scatter_movers: Vec<u32>,
 }
 
 /// Live TeamType script instances keyed by group id (`0` reserved = none).
@@ -191,6 +201,8 @@ pub(super) struct Teams {
     /// Reused across ticks / in-frame steps to avoid per-step Vec allocs.
     scratch_ids: Vec<u32>,
     scratch_members: Vec<u32>,
+    /// One mission-wide MT19937 stream for scripted scatter picks (not per group).
+    rng: super::script_rng::ScriptRng,
 }
 
 impl Teams {
@@ -209,7 +221,14 @@ impl Teams {
             next_group: 1,
             scratch_ids: Vec::new(),
             scratch_members: Vec::new(),
+            rng: super::script_rng::ScriptRng::new(0),
         }
+    }
+
+    /// Reset the campaign script RNG once per mission load / replay.
+    /// Never re-seed per member or per script line.
+    pub(super) fn set_script_seed(&mut self, seed: u32) {
+        self.rng = super::script_rng::ScriptRng::new(seed);
     }
 
     /// Allocate a group for `team_id`. Returns `0` when the team has no usable script
@@ -253,6 +272,7 @@ impl Teams {
                 preload: false,
                 snap_carriers: Vec::new(),
                 snap_passengers: Vec::new(),
+                scatter_movers: Vec::new(),
             },
         );
         id
@@ -785,6 +805,43 @@ impl Teams {
                 }
                 return false;
             }
+            Phase::Turning => {
+                if !self.load_bound_members(group_id) {
+                    if let Some(g) = self.groups.get_mut(&group_id) {
+                        g.done = true;
+                    }
+                    return false;
+                }
+                let members = std::mem::take(&mut self.scratch_members);
+                if team_all_body_idle(battle, &members) {
+                    self.scratch_members = members;
+                    if let Some(g) = self.groups.get_mut(&group_id) {
+                        g.index = index.saturating_add(1);
+                        g.phase = Phase::Ready;
+                    }
+                    return true;
+                }
+                self.scratch_members = members;
+                return false;
+            }
+            Phase::Scattering => {
+                // Wait on tracked movers only — no re-draw, no full-group copy.
+                let settled = {
+                    let Some(g) = self.groups.get(&group_id) else {
+                        return false;
+                    };
+                    scatter_movers_settled(battle, &self.unit_group, group_id, &g.scatter_movers)
+                };
+                if settled {
+                    if let Some(g) = self.groups.get_mut(&group_id) {
+                        g.scatter_movers.clear();
+                        g.index = index.saturating_add(1);
+                        g.phase = Phase::Ready;
+                    }
+                    return true;
+                }
+                return false;
+            }
             Phase::ScriptHold | Phase::LineHold => {
                 // Parked: ChangeScript Reset / failed indexed replace. No auto line-0;
                 // ScriptHold exits only via a separate legitimate start (not wired yet).
@@ -876,6 +933,52 @@ impl Teams {
                     g.phase = Phase::Ready;
                 }
                 true
+            }
+            ACT_PANIC => self.dispatch_scatter(group_id, battle, side, index, true),
+            ACT_SCATTER => self.dispatch_scatter(group_id, battle, side, index, false),
+            ACT_UNPANIC => {
+                // Unpanic (41): clear infantry panic only; no move; advance same step.
+                if !self.load_bound_members(group_id) {
+                    if let Some(g) = self.groups.get_mut(&group_id) {
+                        g.done = true;
+                    }
+                    return false;
+                }
+                let members = std::mem::take(&mut self.scratch_members);
+                for &id in &members {
+                    let _ = battle.set_script_panic(side, id, false);
+                }
+                self.scratch_members = members;
+                if let Some(g) = self.groups.get_mut(&group_id) {
+                    g.index = index.saturating_add(1);
+                    g.phase = Phase::Ready;
+                }
+                true
+            }
+            ACT_FORCE_FACING => {
+                // ForceFacing: issue once per member; zero-ROT snaps and may advance
+                // same step; positive ROT waits without re-dispatching completed units.
+                if !self.load_bound_members(group_id) {
+                    if let Some(g) = self.groups.get_mut(&group_id) {
+                        g.done = true;
+                    }
+                    return false;
+                }
+                let members = std::mem::take(&mut self.scratch_members);
+                battle.script_force_facing(side, &members, action.param);
+                let idle = team_all_body_idle(battle, &members);
+                self.scratch_members = members;
+                if idle {
+                    if let Some(g) = self.groups.get_mut(&group_id) {
+                        g.index = index.saturating_add(1);
+                        g.phase = Phase::Ready;
+                    }
+                    return true;
+                }
+                if let Some(g) = self.groups.get_mut(&group_id) {
+                    g.phase = Phase::Turning;
+                }
+                false
             }
             ACT_ATTACK => {
                 if !self.load_members(group_id) {
@@ -1159,7 +1262,67 @@ impl Teams {
             g.preload = false;
             g.snap_carriers.clear();
             g.snap_passengers.clear();
+            g.scatter_movers.clear();
         }
+    }
+
+    /// Panic (19) / Scatter (21): infantry panic (19 only), then one scatter draw per
+    /// bound member in stable roster order. Tracks successful movers; waits without
+    /// re-picking. Empty / all-settled issue advances the same step (no forced delay).
+    fn dispatch_scatter(
+        &mut self,
+        group_id: u32,
+        battle: &mut Battle,
+        side: u8,
+        index: usize,
+        set_panic: bool,
+    ) -> bool {
+        if !self.load_bound_members(group_id) {
+            if let Some(g) = self.groups.get_mut(&group_id) {
+                g.scatter_movers.clear();
+                g.done = true;
+            }
+            return false;
+        }
+        let members = std::mem::take(&mut self.scratch_members);
+        if set_panic {
+            for &id in &members {
+                let _ = battle.set_script_panic(side, id, true);
+            }
+        }
+        // Write successes straight into the group buffer — tick_with_targets already
+        // took scratch_ids, so a side buffer here would be copied then dropped.
+        if let Some(g) = self.groups.get_mut(&group_id) {
+            g.scatter_movers.clear();
+        }
+        for &id in &members {
+            let ok = battle.script_scatter_one(side, id, &mut |upper| self.rng.pick(upper));
+            if ok {
+                if let Some(g) = self.groups.get_mut(&group_id) {
+                    g.scatter_movers.push(id);
+                }
+            }
+        }
+        let settled = {
+            let Some(g) = self.groups.get(&group_id) else {
+                self.scratch_members = members;
+                return false;
+            };
+            scatter_movers_settled(battle, &self.unit_group, group_id, &g.scatter_movers)
+        };
+        self.scratch_members = members;
+        if settled {
+            if let Some(g) = self.groups.get_mut(&group_id) {
+                g.scatter_movers.clear();
+                g.index = index.saturating_add(1);
+                g.phase = Phase::Ready;
+            }
+            return true;
+        }
+        if let Some(g) = self.groups.get_mut(&group_id) {
+            g.phase = Phase::Scattering;
+        }
+        false
     }
 
     /// ChangeHouse (20): transfer bound living members to the House id when it
@@ -1379,6 +1542,7 @@ impl Teams {
             g.phase = Phase::LineHold;
             g.snap_carriers.clear();
             g.snap_passengers.clear();
+            g.scatter_movers.clear();
         }
 
         let new_id = self.next_group;
@@ -1405,6 +1569,7 @@ impl Teams {
                 preload: false,
                 snap_carriers: Vec::new(),
                 snap_passengers: Vec::new(),
+                scatter_movers: Vec::new(),
             },
         );
         self.scratch_members.clear();
@@ -1595,6 +1760,44 @@ fn team_all_idle(battle: &Battle, members: &[u32]) -> bool {
         }
     }
     // Cabin-only members are ignored so move / attack lines are not stuck.
+    true
+}
+
+fn team_all_body_idle(battle: &Battle, members: &[u32]) -> bool {
+    if members.is_empty() {
+        return false;
+    }
+    for &id in members {
+        if battle.is_carried(id) {
+            continue;
+        }
+        if !battle.body_turn_idle(id) {
+            return false;
+        }
+    }
+    true
+}
+
+/// True when every still-bound scatter mover has finished this move / stride cool.
+///
+/// Uses `Battle::script_scatter_pending`: missing, dead, and boarded (off the
+/// sorted active roster) clear without a cargo scan; auto Guard / Attack after
+/// the last stride must not keep the line waiting. Detached / taken-over ids are
+/// skipped via `unit_group`. Scale-0 (no stride) waits only while Move remains.
+fn scatter_movers_settled(
+    battle: &Battle,
+    unit_group: &HashMap<u32, u32>,
+    group_id: u32,
+    movers: &[u32],
+) -> bool {
+    for &id in movers {
+        if unit_group.get(&id) != Some(&group_id) {
+            continue;
+        }
+        if battle.script_scatter_pending(id) {
+            return false;
+        }
+    }
     true
 }
 
@@ -3534,5 +3737,758 @@ mod tests {
             run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
         }
         assert_eq!(locals.get(&1), Some(&true));
+    }
+
+    #[test]
+    fn force_facing_zero_step_infantry_then_move_not_blocked() {
+        let secs = sections(&[
+            ("Waypoints", &[("0", "2002")]), // (2,2)
+            ("ScriptTypes", &[("0", "sc")]),
+            (
+                "sc",
+                &[
+                    ("0", "42,2"), // ForceFacing east octant
+                    ("1", "3,0"),  // MoveToWaypoint
+                    ("2", "39,1"), // set local when move line advances
+                ],
+            ),
+            ("TeamTypes", &[("0", "tm")]),
+            ("tm", &[("Script", "sc")]),
+        ]);
+        let mut teams = Teams::new(&secs);
+        let group = teams.start("tm", SIDE_ENEMY);
+        let mut battle = campaign_battle(vec![unit(1, SIDE_ENEMY, KIND_INFANTRY, 0, 0)]);
+        assert!(battle.configure_body_turn(1, 0));
+        teams.attach(group, 1);
+        let mut locals = HashMap::new();
+        // Snap facing and advance to move in the same script step.
+        teams.tick(&mut battle, &mut locals);
+        assert!(battle.body_turn_idle(1));
+        assert_eq!(battle.scripted_body_yaw32(1), Some(270 * 32));
+        assert!(
+            !battle.order_idle(1),
+            "move must issue after zero-ROT facing"
+        );
+        for _ in 0..MOVE_TIMEOUT_TICKS {
+            battle.tick();
+            teams.tick(&mut battle, &mut locals);
+            if locals.get(&1) == Some(&true) {
+                return;
+            }
+        }
+        panic!("zero-step ForceFacing must not block the following move");
+    }
+
+    #[test]
+    fn force_facing_slow_vehicle_waits_without_redispatch() {
+        let secs = sections(&[
+            ("ScriptTypes", &[("0", "sc")]),
+            (
+                "sc",
+                &[
+                    ("0", "42,4"), // face south
+                    ("1", "39,9"),
+                ],
+            ),
+            ("TeamTypes", &[("0", "tm")]),
+            ("tm", &[("Script", "sc")]),
+        ]);
+        let mut teams = Teams::new(&secs);
+        let group = teams.start("tm", SIDE_ENEMY);
+        let mut battle = campaign_battle(vec![
+            unit(1, SIDE_ENEMY, KIND_TANK, 1, 1),
+            unit(2, SIDE_PLAYER, KIND_INFANTRY, 8, 8),
+        ]);
+        // Keep the match open (two sides) while the tank turns.
+        const STEP: u16 = 8 * 45;
+        assert!(battle.configure_body_turn(1, STEP));
+        teams.attach(group, 1);
+        let mut locals = HashMap::new();
+        teams.tick(&mut battle, &mut locals);
+        assert!(!battle.body_turn_idle(1));
+        assert!(!locals.contains_key(&9), "must wait for the turn");
+        let yaw_after_issue = battle.scripted_body_yaw32(1);
+        // Second script tick without battle.tick must not re-apply / snap.
+        teams.tick(&mut battle, &mut locals);
+        assert_eq!(
+            battle.scripted_body_yaw32(1),
+            yaw_after_issue,
+            "completed members must not be re-turned without a sim step"
+        );
+        for _ in 0..32 {
+            battle.tick();
+            teams.tick(&mut battle, &mut locals);
+            if locals.get(&9) == Some(&true) {
+                assert!(battle.body_turn_idle(1));
+                assert_eq!(battle.scripted_body_yaw32(1), Some(180 * 32));
+                return;
+            }
+        }
+        panic!("slow ForceFacing must complete and advance");
+    }
+
+    #[test]
+    fn force_facing_member_detach_does_not_stuck_team() {
+        let secs = sections(&[
+            ("ScriptTypes", &[("0", "sc")]),
+            ("sc", &[("0", "42,4"), ("1", "39,3")]),
+            ("TeamTypes", &[("0", "tm")]),
+            ("tm", &[("Script", "sc")]),
+        ]);
+        let mut teams = Teams::new(&secs);
+        let group = teams.start("tm", SIDE_ENEMY);
+        let mut battle = campaign_battle(vec![
+            unit(1, SIDE_ENEMY, KIND_TANK, 1, 1),
+            unit(2, SIDE_ENEMY, KIND_TANK, 2, 1),
+            unit(3, SIDE_PLAYER, KIND_INFANTRY, 9, 9),
+        ]);
+        const STEP: u16 = 45; // slow so the line is still Turning when we detach
+        assert!(battle.configure_body_turn(1, STEP));
+        assert!(battle.configure_body_turn(2, STEP));
+        teams.attach(group, 1);
+        teams.attach(group, 2);
+        let mut locals = HashMap::new();
+        teams.tick(&mut battle, &mut locals);
+        assert!(!battle.body_turn_idle(1));
+        teams.detach(&[1]);
+        // Remaining member continues; detached must not block the group.
+        for _ in 0..200 {
+            battle.tick();
+            teams.tick(&mut battle, &mut locals);
+            if locals.get(&3) == Some(&true) {
+                assert!(!teams.busy(1), "detached member leaves the group");
+                assert!(battle.body_turn_idle(2));
+                return;
+            }
+        }
+        panic!("member detach must not stuck ForceFacing");
+    }
+
+    #[test]
+    fn force_facing_preserves_independent_turret_and_old_idle_path() {
+        let secs = sections(&[
+            ("ScriptTypes", &[("0", "sc")]),
+            ("sc", &[("0", "42,2"), ("1", "5,1")]), // face then guard
+            ("TeamTypes", &[("0", "tm")]),
+            ("tm", &[("Script", "sc")]),
+        ]);
+        let mut teams = Teams::new(&secs);
+        let group = teams.start("tm", SIDE_ENEMY);
+        let mut battle = campaign_battle(vec![
+            unit(1, SIDE_ENEMY, KIND_TANK, 1, 1),
+            unit(2, SIDE_PLAYER, KIND_INFANTRY, 1, 5),
+        ]);
+        const STEP: u16 = 8 * 45;
+        assert!(battle.configure_turret(1, STEP, [false, false], [false, false]));
+        assert!(battle.configure_body_turn(1, 0));
+        assert!(battle.seed_turret(1, 0));
+        let barrel0 = battle.turret_yaw32(1).unwrap();
+        teams.attach(group, 1);
+        let mut locals = HashMap::new();
+        teams.tick(&mut battle, &mut locals);
+        assert_eq!(battle.scripted_body_yaw32(1), Some(270 * 32));
+        assert_eq!(
+            battle.turret_yaw32(1),
+            Some(barrel0),
+            "ForceFacing must not force-sync the barrel"
+        );
+        // Guard line entered; turret idle return-to-body still uses hull.
+        assert!(matches!(
+            teams.groups.get(&group).map(|g| g.phase),
+            Some(Phase::Guarding { .. })
+        ));
+    }
+
+    #[test]
+    fn force_facing_non_campaign_does_not_stuck() {
+        let secs = sections(&[
+            ("ScriptTypes", &[("0", "sc")]),
+            ("sc", &[("0", "42,4"), ("1", "39,5")]),
+            ("TeamTypes", &[("0", "tm")]),
+            ("tm", &[("Script", "sc")]),
+        ]);
+        let mut teams = Teams::new(&secs);
+        let group = teams.start("tm", SIDE_ENEMY);
+        let mut battle = Battle::new(
+            40,
+            40,
+            vec![
+                unit(1, SIDE_ENEMY, KIND_TANK, 1, 1),
+                unit(2, SIDE_PLAYER, KIND_INFANTRY, 5, 5),
+            ],
+            vec![false; 40 * 40],
+        );
+        // Deliberately not campaign: script_force_facing is a no-op.
+        assert!(battle.configure_body_turn(1, 8 * 45));
+        teams.attach(group, 1);
+        let mut locals = HashMap::new();
+        teams.tick(&mut battle, &mut locals);
+        assert_eq!(
+            locals.get(&5),
+            Some(&true),
+            "non-campaign facing must advance without sticking"
+        );
+        assert_eq!(battle.scripted_body_yaw32(1), None);
+    }
+
+    fn mobile_spec(speed: u16) -> rera21_sim::battle::UnitSpec {
+        rera21_sim::battle::UnitSpec {
+            max_hp: 100,
+            targets: 0,
+            range_256: 0,
+            damage: 0,
+            rof: 0,
+            speed,
+            armor: 0,
+            verses: [0; 11],
+            secondary: None,
+        }
+    }
+
+    fn wait_local(
+        teams: &mut Teams,
+        battle: &mut Battle,
+        locals: &mut HashMap<u32, bool>,
+        key: u32,
+    ) {
+        for _ in 0..MOVE_TIMEOUT_TICKS {
+            battle.tick();
+            teams.tick(battle, locals);
+            if locals.get(&key) == Some(&true) {
+                return;
+            }
+        }
+        panic!("script local {key} must advance");
+    }
+
+    #[test]
+    fn panic_scatter_unpanic_multi_member_from_script_entry() {
+        // 19 Panic → 21 Scatter → 41 Unpanic → set local via real TeamTypes entry.
+        let secs = sections(&[
+            ("ScriptTypes", &[("0", "sc")]),
+            (
+                "sc",
+                &[("0", "19,0"), ("1", "21,0"), ("2", "41,0"), ("3", "39,7")],
+            ),
+            ("TeamTypes", &[("0", "tm")]),
+            ("tm", &[("Script", "sc")]),
+        ]);
+        let mut teams = Teams::new(&secs);
+        teams.set_script_seed(11);
+        let group = teams.start("tm", SIDE_ENEMY);
+        let mut battle = campaign_battle(vec![
+            unit(1, SIDE_ENEMY, KIND_INFANTRY, 4, 4),
+            unit(2, SIDE_ENEMY, KIND_INFANTRY, 5, 4),
+            unit(3, SIDE_ENEMY, KIND_TANK, 6, 4),
+            unit(9, SIDE_PLAYER, KIND_BASE, 20, 20),
+        ]);
+        assert!(battle.configure(1, mobile_spec(12)));
+        assert!(battle.configure(2, mobile_spec(12)));
+        assert!(battle.configure(3, mobile_spec(12)));
+        teams.attach(group, 1);
+        teams.attach(group, 2);
+        teams.attach(group, 3);
+        let mut locals = HashMap::new();
+
+        // Panic line: infantry flagged, movers issued once.
+        teams.tick(&mut battle, &mut locals);
+        assert!(battle.unit_panicked(1));
+        assert!(battle.unit_panicked(2));
+        assert!(
+            !battle.unit_panicked(3),
+            "vehicles must not take script panic"
+        );
+        assert!(
+            matches!(
+                teams.groups.get(&group).map(|g| g.phase),
+                Some(Phase::Scattering)
+            ),
+            "panic must wait on issued movers"
+        );
+        // Second script tick without battle step must not re-issue / clear orders.
+        let busy1 = !battle.order_idle(1);
+        let busy2 = !battle.order_idle(2);
+        teams.tick(&mut battle, &mut locals);
+        assert_eq!(!battle.order_idle(1), busy1);
+        assert_eq!(!battle.order_idle(2), busy2);
+
+        wait_local(&mut teams, &mut battle, &mut locals, 7);
+        assert!(
+            !battle.unit_panicked(1),
+            "Unpanic must clear infantry panic"
+        );
+        assert!(!battle.unit_panicked(2));
+        assert!(!battle.unit_panicked(3));
+        assert!(battle.order_idle(1));
+        assert!(battle.order_idle(2));
+        assert!(battle.order_idle(3));
+    }
+
+    #[test]
+    fn scatter_completes_then_advances_without_forced_delay() {
+        let secs = sections(&[
+            ("ScriptTypes", &[("0", "sc")]),
+            ("sc", &[("0", "21,0"), ("1", "39,3")]),
+            ("TeamTypes", &[("0", "tm")]),
+            ("tm", &[("Script", "sc")]),
+        ]);
+        let mut teams = Teams::new(&secs);
+        teams.set_script_seed(3);
+        let group = teams.start("tm", SIDE_ENEMY);
+        let mut battle = campaign_battle(vec![
+            unit(1, SIDE_ENEMY, KIND_INFANTRY, 5, 5),
+            unit(9, SIDE_PLAYER, KIND_BASE, 20, 20),
+        ]);
+        assert!(battle.configure(1, mobile_spec(8)));
+        teams.attach(group, 1);
+        let mut locals = HashMap::new();
+        teams.tick(&mut battle, &mut locals);
+        assert!(!battle.order_idle(1));
+        assert!(!locals.contains_key(&3));
+        let start = battle
+            .units()
+            .iter()
+            .find(|u| u.id == 1)
+            .map(|u| (u.x, u.y));
+        wait_local(&mut teams, &mut battle, &mut locals, 3);
+        let end = battle
+            .units()
+            .iter()
+            .find(|u| u.id == 1)
+            .map(|u| (u.x, u.y));
+        assert_ne!(start, end, "scatter must move off the start cell");
+        assert!(battle.order_idle(1));
+    }
+
+    #[test]
+    fn panic_vehicle_does_not_overspeed_while_infantry_does() {
+        // Seed 0: infantry (2,2)→(3,2) and tank (6,2)→(7,2) are both ortho.
+        // speed=12 / scale=100: panic pace 24 → stride 5; vehicle pace 12 → 9.
+        let secs = sections(&[
+            ("ScriptTypes", &[("0", "sc")]),
+            ("sc", &[("0", "19,0"), ("1", "39,1")]),
+            ("TeamTypes", &[("0", "tm")]),
+            ("tm", &[("Script", "sc")]),
+        ]);
+        let mut teams = Teams::new(&secs);
+        teams.set_script_seed(0);
+        let group = teams.start("tm", SIDE_ENEMY);
+        let mut battle = campaign_battle(vec![
+            unit(1, SIDE_ENEMY, KIND_INFANTRY, 2, 2),
+            unit(2, SIDE_ENEMY, KIND_TANK, 6, 2),
+            unit(9, SIDE_PLAYER, KIND_BASE, 20, 20),
+        ]);
+        assert!(battle.configure(1, mobile_spec(12)));
+        assert!(battle.configure(2, mobile_spec(12)));
+        assert!(battle.configure_motion(1, 100));
+        assert!(battle.configure_motion(2, 100));
+        teams.attach(group, 1);
+        teams.attach(group, 2);
+        let mut locals = HashMap::new();
+        teams.tick(&mut battle, &mut locals);
+        assert!(battle.unit_panicked(1));
+        assert!(!battle.unit_panicked(2));
+        // Drive one sim step so strides commit under panic.
+        battle.tick();
+        let inf_pos = battle
+            .units()
+            .iter()
+            .find(|u| u.id == 1)
+            .map(|u| (u.x, u.y));
+        let tank_pos = battle
+            .units()
+            .iter()
+            .find(|u| u.id == 2)
+            .map(|u| (u.x, u.y));
+        assert_eq!(inf_pos, Some((3, 2)));
+        assert_eq!(tank_pos, Some((7, 2)));
+        let inf_stride = battle.stride_ticks(1);
+        let tank_stride = battle.stride_ticks(2);
+        assert_eq!(inf_stride, 5, "panicked infantry ortho stride");
+        assert_eq!(tank_stride, 9, "vehicle ortho stride without panic");
+        assert!(
+            inf_stride < tank_stride,
+            "panicked infantry stride {inf_stride} must be shorter than vehicle {tank_stride}"
+        );
+        assert!(
+            !battle.unit_panicked(2),
+            "vehicles must not take script panic"
+        );
+        wait_local(&mut teams, &mut battle, &mut locals, 1);
+        assert!(!battle.unit_panicked(2));
+    }
+
+    #[test]
+    fn scatter_no_cell_or_fly_advances_without_stuck() {
+        let secs = sections(&[
+            ("ScriptTypes", &[("0", "sc")]),
+            ("sc", &[("0", "21,0"), ("1", "39,4")]),
+            ("TeamTypes", &[("0", "tm")]),
+            ("tm", &[("Script", "sc")]),
+        ]);
+        let mut teams = Teams::new(&secs);
+        let group = teams.start("tm", SIDE_ENEMY);
+        let mut battle = campaign_battle(vec![
+            unit(1, SIDE_ENEMY, KIND_INFANTRY, 1, 1),
+            unit(9, SIDE_PLAYER, KIND_BASE, 8, 8),
+        ]);
+        assert!(battle.configure(1, mobile_spec(8)));
+        assert!(battle.set_mobility(1, rera21_sim::battle::MOBILITY_FLY));
+        teams.attach(group, 1);
+        let mut locals = HashMap::new();
+        teams.tick(&mut battle, &mut locals);
+        assert_eq!(
+            locals.get(&4),
+            Some(&true),
+            "fly / no-cell scatter must advance same step"
+        );
+        assert!(battle.order_idle(1));
+    }
+
+    #[test]
+    fn scatter_member_detach_does_not_stuck_team() {
+        let secs = sections(&[
+            ("ScriptTypes", &[("0", "sc")]),
+            ("sc", &[("0", "21,0"), ("1", "39,8")]),
+            ("TeamTypes", &[("0", "tm")]),
+            ("tm", &[("Script", "sc")]),
+        ]);
+        let mut teams = Teams::new(&secs);
+        teams.set_script_seed(2);
+        let group = teams.start("tm", SIDE_ENEMY);
+        let mut battle = campaign_battle(vec![
+            unit(1, SIDE_ENEMY, KIND_INFANTRY, 3, 3),
+            unit(2, SIDE_ENEMY, KIND_INFANTRY, 4, 3),
+            unit(9, SIDE_PLAYER, KIND_BASE, 20, 20),
+        ]);
+        assert!(battle.configure(1, mobile_spec(4)));
+        assert!(battle.configure(2, mobile_spec(4)));
+        teams.attach(group, 1);
+        teams.attach(group, 2);
+        let mut locals = HashMap::new();
+        teams.tick(&mut battle, &mut locals);
+        assert!(matches!(
+            teams.groups.get(&group).map(|g| g.phase),
+            Some(Phase::Scattering)
+        ));
+        teams.detach(&[1]);
+        wait_local(&mut teams, &mut battle, &mut locals, 8);
+        assert!(!teams.busy(1));
+        assert!(teams.busy(2) || locals.get(&8) == Some(&true));
+    }
+
+    #[test]
+    fn same_script_seed_replays_scatter_trajectory() {
+        let secs = sections(&[
+            ("ScriptTypes", &[("0", "sc")]),
+            ("sc", &[("0", "21,0"), ("1", "39,2")]),
+            ("TeamTypes", &[("0", "tm")]),
+            ("tm", &[("Script", "sc")]),
+        ]);
+        let run = |seed: u32| -> Vec<(i32, i32)> {
+            let mut teams = Teams::new(&secs);
+            teams.set_script_seed(seed);
+            let group = teams.start("tm", SIDE_ENEMY);
+            let mut battle = campaign_battle(vec![
+                unit(1, SIDE_ENEMY, KIND_INFANTRY, 5, 5),
+                unit(9, SIDE_PLAYER, KIND_BASE, 20, 20),
+            ]);
+            assert!(battle.configure(1, mobile_spec(8)));
+            teams.attach(group, 1);
+            let mut locals = HashMap::new();
+            let mut path = Vec::new();
+            path.push(
+                battle
+                    .units()
+                    .iter()
+                    .find(|u| u.id == 1)
+                    .map(|u| (u.x, u.y))
+                    .unwrap(),
+            );
+            teams.tick(&mut battle, &mut locals);
+            for _ in 0..MOVE_TIMEOUT_TICKS {
+                battle.tick();
+                let pos = battle
+                    .units()
+                    .iter()
+                    .find(|u| u.id == 1)
+                    .map(|u| (u.x, u.y))
+                    .unwrap();
+                if path.last() != Some(&pos) {
+                    path.push(pos);
+                }
+                teams.tick(&mut battle, &mut locals);
+                if locals.get(&2) == Some(&true) {
+                    break;
+                }
+            }
+            assert_eq!(locals.get(&2), Some(&true));
+            path
+        };
+        let a = run(77);
+        let b = run(77);
+        assert_eq!(a, b, "identical seeds must replay the same scatter path");
+        let _other = run(78); // different seed consumes its own stream; no path claim
+    }
+
+    #[test]
+    fn unpanic_recovers_without_issuing_move() {
+        let secs = sections(&[
+            ("ScriptTypes", &[("0", "sc")]),
+            ("sc", &[("0", "19,0"), ("1", "41,0"), ("2", "39,6")]),
+            ("TeamTypes", &[("0", "tm")]),
+            ("tm", &[("Script", "sc")]),
+        ]);
+        let mut teams = Teams::new(&secs);
+        teams.set_script_seed(9);
+        let group = teams.start("tm", SIDE_ENEMY);
+        let mut battle = campaign_battle(vec![
+            unit(1, SIDE_ENEMY, KIND_INFANTRY, 4, 4),
+            unit(9, SIDE_PLAYER, KIND_BASE, 20, 20),
+        ]);
+        assert!(battle.configure(1, mobile_spec(8)));
+        teams.attach(group, 1);
+        let mut locals = HashMap::new();
+        teams.tick(&mut battle, &mut locals);
+        assert!(battle.unit_panicked(1));
+        wait_local(&mut teams, &mut battle, &mut locals, 6);
+        assert!(
+            !battle.unit_panicked(1),
+            "41 must clear panic after scatter settles"
+        );
+        let pos = battle
+            .units()
+            .iter()
+            .find(|u| u.id == 1)
+            .map(|u| (u.x, u.y));
+        // Unpanic itself issues no further move after recovery.
+        teams.tick(&mut battle, &mut locals);
+        assert_eq!(
+            battle
+                .units()
+                .iter()
+                .find(|u| u.id == 1)
+                .map(|u| (u.x, u.y)),
+            pos
+        );
+        assert!(battle.order_idle(1));
+    }
+
+    #[test]
+    fn panic_holds_until_scaled_stride_before_unpanic_local() {
+        // 19 Panic → 41 Unpanic → set local. Seed 0 prefers ortho east (5,4).
+        // speed=10 / scale=100 under panic → first ortho stride = 5.
+        let secs = sections(&[
+            ("ScriptTypes", &[("0", "sc")]),
+            ("sc", &[("0", "19,0"), ("1", "41,0"), ("2", "39,11")]),
+            ("TeamTypes", &[("0", "tm")]),
+            ("tm", &[("Script", "sc")]),
+        ]);
+        let mut teams = Teams::new(&secs);
+        teams.set_script_seed(0);
+        let group = teams.start("tm", SIDE_ENEMY);
+        let mut battle = campaign_battle(vec![
+            unit(1, SIDE_ENEMY, KIND_INFANTRY, 4, 4),
+            unit(9, SIDE_PLAYER, KIND_BASE, 20, 20),
+        ]);
+        assert!(battle.configure(1, mobile_spec(10)));
+        assert!(battle.configure_motion(1, 100));
+        teams.attach(group, 1);
+        let mut locals = HashMap::new();
+
+        teams.tick(&mut battle, &mut locals);
+        assert!(battle.unit_panicked(1));
+        assert!(
+            matches!(
+                teams.groups.get(&group).map(|g| g.phase),
+                Some(Phase::Scattering)
+            ),
+            "panic must enter Scattering while the mover is in flight"
+        );
+        assert!(!locals.contains_key(&11));
+
+        // First real step lands the ortho cell and arms stride=5.
+        battle.tick();
+        let pos = battle
+            .units()
+            .iter()
+            .find(|u| u.id == 1)
+            .map(|u| (u.x, u.y))
+            .unwrap();
+        assert_eq!(pos, (5, 4), "seed 0 must pick the east ortho cell");
+        assert_eq!(
+            battle.stride_ticks(1),
+            5,
+            "panic ortho stride must be 5 at scale=100 speed=10"
+        );
+        assert!(
+            battle.script_scatter_pending(1),
+            "arrival tick must stay pending while last stride cools"
+        );
+
+        // Script tick during cool must not clear panic or set the local.
+        teams.tick(&mut battle, &mut locals);
+        assert!(
+            battle.unit_panicked(1),
+            "panic must hold through stride cool"
+        );
+        assert!(
+            !locals.contains_key(&11),
+            "local must wait until scatter pending clears"
+        );
+        assert!(
+            matches!(
+                teams.groups.get(&group).map(|g| g.phase),
+                Some(Phase::Scattering)
+            ),
+            "must remain Scattering until stride completes"
+        );
+
+        wait_local(&mut teams, &mut battle, &mut locals, 11);
+        assert!(
+            !battle.unit_panicked(1),
+            "41 clears panic only after settle"
+        );
+        assert!(!battle.script_scatter_pending(1));
+        assert_eq!(battle.stride_ticks(1), 0);
+        assert!(battle.order_idle(1));
+    }
+
+    #[test]
+    fn scatter_height_blocked_ground_advances_without_stuck() {
+        // Ground member with every neighbour height-blocked: no cell → same-step advance.
+        let secs = sections(&[
+            ("ScriptTypes", &[("0", "sc")]),
+            ("sc", &[("0", "21,0"), ("1", "39,12")]),
+            ("TeamTypes", &[("0", "tm")]),
+            ("tm", &[("Script", "sc")]),
+        ]);
+        let mut teams = Teams::new(&secs);
+        let group = teams.start("tm", SIDE_ENEMY);
+        let mut battle = campaign_battle(vec![
+            unit(1, SIDE_ENEMY, KIND_INFANTRY, 2, 2),
+            unit(9, SIDE_PLAYER, KIND_BASE, 20, 20),
+        ]);
+        assert!(battle.configure(1, mobile_spec(8)));
+        let mut levels = vec![0u8; 40 * 40];
+        levels[2 * 40 + 2] = 2;
+        for dy in -1i32..=1 {
+            for dx in -1i32..=1 {
+                if dx == 0 && dy == 0 {
+                    continue;
+                }
+                let x = (2 + dx) as usize;
+                let y = (2 + dy) as usize;
+                levels[y * 40 + x] = 4; // abs delta 2 → ineligible
+            }
+        }
+        assert!(battle.set_ground_levels(levels));
+        teams.attach(group, 1);
+        let mut locals = HashMap::new();
+        let start = battle
+            .units()
+            .iter()
+            .find(|u| u.id == 1)
+            .map(|u| (u.x, u.y));
+        teams.tick(&mut battle, &mut locals);
+        assert_eq!(
+            locals.get(&12),
+            Some(&true),
+            "height-blocked ground scatter must advance same step"
+        );
+        assert!(battle.order_idle(1));
+        assert_eq!(
+            battle
+                .units()
+                .iter()
+                .find(|u| u.id == 1)
+                .map(|u| (u.x, u.y)),
+            start,
+            "no destination must leave the unit unmoved"
+        );
+    }
+
+    #[test]
+    fn scatter_finished_member_guard_does_not_block_peers() {
+        // Faster mover settles first; a follow-up Attack (auto Guard path) without
+        // in-transit stride must not hold the shared Scatter line for the peer.
+        let secs = sections(&[
+            ("ScriptTypes", &[("0", "sc")]),
+            ("sc", &[("0", "21,0"), ("1", "39,13")]),
+            ("TeamTypes", &[("0", "tm")]),
+            ("tm", &[("Script", "sc")]),
+        ]);
+        let mut teams = Teams::new(&secs);
+        teams.set_script_seed(3);
+        let group = teams.start("tm", SIDE_ENEMY);
+        let mut battle = campaign_battle(vec![
+            unit(1, SIDE_ENEMY, KIND_INFANTRY, 3, 3),
+            unit(2, SIDE_ENEMY, KIND_INFANTRY, 8, 3),
+            unit(9, SIDE_PLAYER, KIND_BASE, 20, 20),
+        ]);
+        // Armed so a post-settle Attack can stick (unarmed configure rejects engage).
+        assert!(battle.configure(
+            1,
+            rera21_sim::battle::UnitSpec {
+                max_hp: 100,
+                targets: rera21_sim::battle::TARGETS_GROUND,
+                range_256: 40 * 256,
+                damage: 10,
+                rof: 15,
+                speed: 20,
+                armor: 0,
+                verses: [1000; 11],
+                secondary: None,
+            },
+        ));
+        assert!(battle.configure(2, mobile_spec(4)));
+        assert!(battle.configure_motion(1, 100));
+        assert!(battle.configure_motion(2, 100));
+        teams.attach(group, 1);
+        teams.attach(group, 2);
+        let mut locals = HashMap::new();
+        teams.tick(&mut battle, &mut locals);
+        assert!(matches!(
+            teams.groups.get(&group).map(|g| g.phase),
+            Some(Phase::Scattering)
+        ));
+
+        // Drain the fast mover; leave the slow one still pending.
+        let mut fast_settled = false;
+        for _ in 0..64 {
+            battle.tick();
+            if !battle.script_scatter_pending(1) && battle.script_scatter_pending(2) {
+                fast_settled = true;
+                break;
+            }
+        }
+        assert!(
+            fast_settled,
+            "fast mover must settle while slow peer is still pending"
+        );
+        // Finished member acquires a non-Move order with no last-stride cool.
+        battle.script_attack(SIDE_ENEMY, &[1], 9);
+        assert!(
+            !battle.order_idle(1),
+            "finished member must be busy on a non-scatter order"
+        );
+        assert!(
+            !battle.script_scatter_pending(1),
+            "Attack without stride cool must not count as scatter-pending"
+        );
+        assert!(battle.script_scatter_pending(2));
+
+        teams.tick(&mut battle, &mut locals);
+        assert!(
+            matches!(
+                teams.groups.get(&group).map(|g| g.phase),
+                Some(Phase::Scattering)
+            ),
+            "peer still moving must keep Scattering"
+        );
+        assert!(!locals.contains_key(&13));
+
+        wait_local(&mut teams, &mut battle, &mut locals, 13);
+        assert!(!battle.script_scatter_pending(2));
     }
 }

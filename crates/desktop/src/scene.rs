@@ -10,7 +10,7 @@ use std::sync::Mutex;
 use base64::Engine;
 use rera21_match::battle::{BattleResponse, BattleSession, Card, ShotDto, UnitDto};
 
-use crate::art::Art;
+use crate::art::{Art, SpritePose};
 use crate::canvas::{Canvas, Image};
 use crate::decor::Decor;
 use crate::fog::Fog;
@@ -305,7 +305,7 @@ fn should_show_pips(selected: bool, hover_id: Option<u32>, unit_id: u32) -> bool
 
 /// One hoverable combatant under the cursor via opaque sprite pixels.
 /// Marquee drag never picks a hover target.
-/// Sprite lookup matches draw (same facing + turret yaw) so alpha hits align.
+/// Sprite lookup matches draw (same facing + chassis/turret yaw) so alpha hits align.
 #[allow(clippy::too_many_arguments)] // lib/art/units/poses/order/input/session/tick/door_skip
 fn pick_hover_id(
     lib: &Library,
@@ -360,6 +360,54 @@ fn unit_turret_yaw(session: Option<&BattleSession>, unit: &UnitDto) -> Option<u1
         return None;
     }
     session.and_then(|s| s.turret_yaw32(unit.id))
+}
+
+/// Body facing + optional VXL chassis yaw for draw/hover (one session query).
+///
+/// Only infantry / vehicles with a session scripted overlay override `pose.facing`.
+/// Move clears that overlay in sim, so ordinary travel keeps motion facing.
+/// Vehicles keep absolute `chassis_yaw32` for VXL; SHP still uses the 8-way facing.
+fn unit_body_facing(
+    session: Option<&BattleSession>,
+    unit: &UnitDto,
+    pose: &Pose,
+) -> (u8, Option<u16>) {
+    resolve_body_facing(
+        unit.kind,
+        pose.facing,
+        session.and_then(|s| {
+            if unit.kind == KIND_INFANTRY || unit.kind == KIND_VEHICLE {
+                s.scripted_body_yaw32(unit.id)
+            } else {
+                None
+            }
+        }),
+    )
+}
+
+/// Pure facing resolve for tests — `scripted_yaw32` already visibility-gated.
+/// Returns `(facing8, chassis_yaw32)`; chassis is `Some` only for scripted vehicles.
+fn resolve_body_facing(
+    kind: u8,
+    pose_facing: u8,
+    scripted_yaw32: Option<u16>,
+) -> (u8, Option<u16>) {
+    if kind != KIND_INFANTRY && kind != KIND_VEHICLE {
+        return (pose_facing, None);
+    }
+    match scripted_yaw32 {
+        Some(yaw) => {
+            let facing = crate::motion::map_facing_from_yaw32(yaw);
+            let chassis = if kind == KIND_VEHICLE {
+                Some(yaw)
+            } else {
+                // Infantry stay on SHP eight-way remap; no continuous chassis slot.
+                None
+            };
+            (facing, chassis)
+        }
+        None => (pose_facing, None),
+    }
 }
 
 /// Visible building buildup `(elapsed, total)` from match; `None` when ready / hidden.
@@ -450,15 +498,32 @@ fn unit_sprite<'a>(
         return art.building_sprite(lib, type_id, unit.side, tick, buildup, damaged, delivery);
     }
     let turret_yaw = unit_turret_yaw(session, unit);
-    art.sprite(
+    let (facing, chassis_yaw32) = unit_body_facing(session, unit, pose);
+    // Panic only for moving infantry that need it; session already gates shroud.
+    let panicked = infantry_move_panicked(session, unit, pose);
+    art.sprite_pose(
         lib,
         type_id,
-        unit.kind,
-        unit.side,
-        pose.facing,
-        pose.frame,
-        turret_yaw,
+        SpritePose {
+            kind: unit.kind,
+            side: unit.side,
+            facing,
+            frame: pose.frame,
+            turret_yaw32: turret_yaw,
+            chassis_yaw32,
+            panicked,
+        },
     )
+}
+
+/// Query script Panic only for moving infantry. Non-infantry / still / no session skip.
+///
+/// Does not scan the roster — one id lookup when the drawn pose is already a walk frame.
+fn infantry_move_panicked(session: Option<&BattleSession>, unit: &UnitDto, pose: &Pose) -> bool {
+    if unit.kind != KIND_INFANTRY || pose.frame == 0 {
+        return false;
+    }
+    session.is_some_and(|s| s.unit_panicked(unit.id))
 }
 
 fn hoverable_unit(unit: &UnitDto) -> bool {
@@ -1466,6 +1531,118 @@ mod tests {
     }
 
     #[test]
+    fn body_facing_uses_scripted_yaw_else_travel_pose() {
+        // Eight cardinal/diagonal ForceFacing yaws → map facing; travel pose untouched.
+        let travel = 2u8; // east from motion
+        assert_eq!(
+            resolve_body_facing(KIND_INFANTRY, travel, None),
+            (travel, None)
+        );
+        assert_eq!(
+            resolve_body_facing(KIND_VEHICLE, travel, None),
+            (travel, None)
+        );
+        assert_eq!(
+            resolve_body_facing(KIND_BASE, travel, Some(90 * 32)),
+            (travel, None),
+            "buildings never take scripted hull facing"
+        );
+        assert_eq!(
+            resolve_body_facing(KIND_INFANTRY, travel, Some(0)),
+            (0, None),
+            "infantry scripted turns stay SHP eight-way"
+        );
+        assert_eq!(
+            resolve_body_facing(KIND_VEHICLE, travel, Some(90 * 32)),
+            (6, Some(90 * 32)),
+            "vehicle keeps absolute chassis yaw"
+        );
+        assert_eq!(
+            resolve_body_facing(KIND_INFANTRY, travel, Some(270 * 32)),
+            (2, None)
+        );
+        assert_eq!(
+            resolve_body_facing(KIND_VEHICLE, travel, Some(180 * 32)),
+            (4, Some(180 * 32))
+        );
+        // No session → unit_body_facing keeps pose (draw must not invent north).
+        let pose = Pose {
+            id: 1,
+            x: 0,
+            y: 0,
+            facing: travel,
+            frame: 0,
+            flash_q8: 0,
+        };
+        let infantry = unit(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0, "E1");
+        assert_eq!(unit_body_facing(None, &infantry, &pose), (travel, None));
+    }
+
+    #[test]
+    fn scripted_vehicle_chassis_keeps_mid_angles() {
+        // 0 / orthogonal / non-45° mid angles: facing8 for SHP, chassis for VXL.
+        let travel = 4u8;
+        assert_eq!(
+            resolve_body_facing(KIND_VEHICLE, travel, Some(0)),
+            (0, Some(0))
+        );
+        assert_eq!(
+            resolve_body_facing(KIND_VEHICLE, travel, Some(90 * 32)),
+            (6, Some(90 * 32))
+        );
+        let mid = 22 * 32 + 16; // 22.5° — same north octant as 0 for SHP remap boundary
+        let (face, chassis) = resolve_body_facing(KIND_VEHICLE, travel, Some(mid));
+        assert_eq!(chassis, Some(mid), "mid-angle chassis must not snap");
+        assert_eq!(
+            face,
+            crate::motion::map_facing_from_yaw32(mid),
+            "SHP / eight-way remap still from yaw32"
+        );
+        // Same turret intent, different chassis — facing may match octant, chassis differs.
+        let a = resolve_body_facing(KIND_VEHICLE, travel, Some(0));
+        let b = resolve_body_facing(KIND_VEHICLE, travel, Some(mid));
+        assert_ne!(a.1, b.1);
+        // Counter: unscripted vehicle / infantry never invent chassis yaw.
+        assert_eq!(resolve_body_facing(KIND_VEHICLE, travel, None).1, None);
+        assert_eq!(
+            resolve_body_facing(KIND_INFANTRY, travel, Some(mid)).1,
+            None
+        );
+    }
+
+    #[test]
+    fn infantry_move_panicked_only_for_moving_infantry() {
+        let stand = Pose {
+            id: 1,
+            x: 0,
+            y: 0,
+            facing: 2,
+            frame: 0,
+            flash_q8: 0,
+        };
+        let walk = Pose {
+            id: 1,
+            x: 0,
+            y: 0,
+            facing: 2,
+            frame: 3,
+            flash_q8: 0,
+        };
+        let infantry = unit(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0, "E1");
+        let vehicle = unit(2, SIDE_PLAYER, KIND_VEHICLE, 0, 0, "MTNK");
+        // No session → never invent panic; standing infantry skips the query path.
+        assert!(!infantry_move_panicked(None, &infantry, &stand));
+        assert!(!infantry_move_panicked(None, &infantry, &walk));
+        assert!(!infantry_move_panicked(None, &vehicle, &walk));
+        // Scripted hull facing must stay independent of panic gating.
+        assert_eq!(
+            resolve_body_facing(KIND_INFANTRY, 2, Some(90 * 32)),
+            (6, None),
+            "turn overlay must remain after panic wiring"
+        );
+    }
+
+    #[test]
     fn place_terrain_requires_playable_before_surface() {
         // Mirrors place_terrain_ok gate order: out-of-playable fails before surface class.
         fn gated(in_playable: bool, surf: u8, water_bound: bool) -> bool {
@@ -1821,6 +1998,33 @@ mod tests {
         }
         let snap = Snapshot::from(&state).expect("state");
         assert_eq!(snap.tick, tick);
+    }
+
+    #[test]
+    fn hover_and_draw_share_vehicle_chassis_and_turret_inputs() {
+        // Draw + pick both call unit_sprite → same facing/chassis/turret resolve.
+        let vehicle = unit(2, SIDE_PLAYER, KIND_VEHICLE, 1, 0, "MTNK");
+        let infantry = unit(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0, "E1");
+        let pose = Pose {
+            id: 2,
+            x: 0,
+            y: 0,
+            facing: 2,
+            frame: 0,
+            flash_q8: 0,
+        };
+        // No session: no turret / chassis leak; travel facing only.
+        assert_eq!(unit_turret_yaw(None, &vehicle), None);
+        assert_eq!(unit_body_facing(None, &vehicle, &pose), (2, None));
+        assert_eq!(unit_turret_yaw(None, &infantry), None);
+        // Scripted mid-angle + turret would both flow through unit_sprite (visibility
+        // already gated inside session.scripted_body_yaw32 / turret_yaw32).
+        let mid = 22 * 32 + 16;
+        let (face, chassis) = resolve_body_facing(KIND_VEHICLE, pose.facing, Some(mid));
+        assert_eq!(chassis, Some(mid));
+        assert_eq!(face, crate::motion::map_facing_from_yaw32(mid));
+        assert!(hoverable_unit(&vehicle));
+        assert!(!hoverable_unit(&unit(9, 3, KIND_VEHICLE, 0, 0, "MTNK")));
     }
 
     #[test]

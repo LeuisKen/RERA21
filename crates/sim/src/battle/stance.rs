@@ -94,6 +94,15 @@ impl Battle {
         }
     }
 
+    /// True when a living player infantry has brace stance and is not mind-controlled.
+    /// Used to classify DeploySelected toggle candidates from shared pre-exec state.
+    pub fn can_toggle_stance(&self, id: u32) -> bool {
+        match self.index_of(id) {
+            Some(i) => self.toggle_stance_eligible(i),
+            None => false,
+        }
+    }
+
     /// Index-based brace check for move / order sites.
     pub(super) fn is_braced(&self, ui: usize) -> bool {
         self.agents
@@ -249,6 +258,33 @@ mod tests {
         [
             anim[0], anim[1], anim[2], anim[3], anim[4], anim[5], anim[6],
         ]
+    }
+
+    #[test]
+    fn can_toggle_stance_matches_eligible_player_brace() {
+        let mut b = Battle::new(
+            6,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 2, 1),
+                u(3, SIDE_PLAYER, KIND_TANK, 3, 1),
+            ],
+            open_map(6, 4),
+        );
+        assert!(!b.can_toggle_stance(1), "no stance yet");
+        ready_brace(&mut b, 1);
+        assert!(b.can_toggle_stance(1));
+        ready_brace(&mut b, 2);
+        assert!(
+            !b.can_toggle_stance(2),
+            "enemy brace is not player-toggleable"
+        );
+        assert!(!b.can_toggle_stance(3));
+        assert!(!b.can_toggle_stance(99));
+        let dead = b.index_of(1).unwrap();
+        b.units[dead].hp = 0;
+        assert!(!b.can_toggle_stance(1));
     }
 
     #[test]

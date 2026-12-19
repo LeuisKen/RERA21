@@ -16,6 +16,7 @@ mod flashes;
 mod grid;
 mod losses;
 mod recruit;
+mod script_rng;
 mod scripts;
 mod world;
 
@@ -594,6 +595,14 @@ impl Mission {
             .world
             .bind_house_slots(&mission.house_by_id, &mission.house_pop_index);
         mission
+    }
+
+    /// Reset the campaign script RNG once per mission load / replay.
+    ///
+    /// Forwards to `scripted.set_script_seed`; never re-seeds per member or per
+    /// script line. Teams owns the stream.
+    pub(crate) fn set_script_seed(&mut self, seed: u32) {
+        self.scripted.set_script_seed(seed);
     }
 
     #[inline]

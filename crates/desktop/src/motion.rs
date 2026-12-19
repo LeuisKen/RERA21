@@ -12,8 +12,8 @@ const ORIGIN_X: i32 = 556;
 const ORIGIN_Y: i32 = 480;
 const FACINGS: u8 = 8;
 // TODO(compat): fixed 6-frame walk rhythm; SHP Walk sequences with frames>6 truncate to
-// this clock (art also clamps frame≤6). Static idle-turn is not driven — facing only
-// updates on cell travel. Replace when authored walk length / turn sequences are wired.
+// this clock (art also clamps frame≤6). Motion still only updates facing on cell travel;
+// scene overlays scripted hull yaw on draw. Replace walk clock when authored lengths wire.
 const WALK_FRAMES: u32 = 6;
 /// Target-click flash (HighlightAnimRunner): rate=5fps, loop frames 0..=1, loopCount=2.
 /// At 15 sim ticks/s → 3 ticks per anim frame; map `flash_until` only arms the pulse.
@@ -408,16 +408,25 @@ fn facing_from_delta(dx: i32, dy: i32) -> u8 {
 
 /// Raw map facing `0..255` (256 = full turn, 32 = one of eight) → map facing 0..7.
 ///
-/// Degrees use clockwise map encoding. Infantry SHP index matches
-/// `round(((direction - 45 + 360) % 360) / 45) % 8`; invert the existing SHP
-/// remap `[7,6,5,4,3,2,1,0]` once so Motion stores map facing (0=north) and art
-/// can apply that remap without a second mirror on the raw value.
+/// Map bytes are clockwise (0N/64E/128S/192W). Sim / draw yaw is CCW, so negate
+/// over the 256 period (`yaw32 = wrapping_neg(raw) × 45`) then reuse the yaw32
+/// octant quantizer — one integer path, no float mirror on the raw value.
 fn map_facing_from_raw(raw: u8) -> u8 {
-    let direction = f64::from(raw) * (360.0 / 256.0);
-    let shifted = (direction - 45.0).rem_euclid(360.0);
-    let shp = (shifted / 45.0).round() as i32;
-    let shp = shp.rem_euclid(i32::from(FACINGS));
-    (i32::from(FACINGS) - 1 - shp) as u8
+    map_facing_from_yaw32(u16::from(raw.wrapping_neg()).wrapping_mul(45))
+}
+
+/// Absolute hull yaw in 1/32° (CCW, 0 north) → map facing 0..7 (clockwise).
+///
+/// Same octant convention as [`map_facing_from_raw`] when
+/// `yaw32 = wrapping_neg(raw) × 45`. Quantizes once with integer half-up
+/// rounding (no float on the draw path).
+pub(crate) fn map_facing_from_yaw32(yaw32: u16) -> u8 {
+    const CIRCLE: u32 = 11_520; // 360° × 32
+    const OCTANT: u32 = 1_440; // 45° × 32
+    let yaw = u32::from(yaw32) % CIRCLE;
+    let shifted = (yaw + CIRCLE - OCTANT) % CIRCLE;
+    let shp = ((shifted + OCTANT / 2) / OCTANT) % u32::from(FACINGS);
+    (u32::from(FACINGS) - 1 - shp) as u8
 }
 
 fn lerp(a: f64, b: f64, t: f64) -> f64 {
@@ -449,13 +458,57 @@ mod tests {
 
     #[test]
     fn raw_map_facing_cardinals_and_wrap() {
-        // 0/32/64/128/192/255 → map facing after infantry formula + SHP remap invert.
+        // 0N/64E/128S/192W after 256-period negate → clockwise map facing.
         assert_eq!(map_facing_from_raw(0), 0);
-        assert_eq!(map_facing_from_raw(32), 7);
-        assert_eq!(map_facing_from_raw(64), 6);
+        assert_eq!(map_facing_from_raw(32), 1);
+        assert_eq!(map_facing_from_raw(64), 2);
         assert_eq!(map_facing_from_raw(128), 4);
-        assert_eq!(map_facing_from_raw(192), 2);
+        assert_eq!(map_facing_from_raw(192), 6);
         assert_eq!(map_facing_from_raw(255), 0);
+        assert_eq!(map_facing_from_raw(2), 0);
+        assert_eq!(map_facing_from_raw(42), 1);
+        // Full 256-byte domain stays in 0..7 and matches yaw32 bridge.
+        for raw in 0u8..=255 {
+            let face = map_facing_from_raw(raw);
+            assert!(face < FACINGS, "raw {raw}");
+            let yaw = u16::from(raw.wrapping_neg()).wrapping_mul(45);
+            assert_eq!(map_facing_from_yaw32(yaw), face, "raw {raw}");
+        }
+    }
+
+    #[test]
+    fn yaw32_eight_way_and_half_step_boundary() {
+        // ForceFacing octants (CCW deg×32) → clockwise map facing.
+        assert_eq!(map_facing_from_yaw32(0), 0); // N
+        assert_eq!(map_facing_from_yaw32(315 * 32), 1); // NE
+        assert_eq!(map_facing_from_yaw32(270 * 32), 2); // E
+        assert_eq!(map_facing_from_yaw32(225 * 32), 3); // SE
+        assert_eq!(map_facing_from_yaw32(180 * 32), 4); // S
+        assert_eq!(map_facing_from_yaw32(135 * 32), 5); // SW
+        assert_eq!(map_facing_from_yaw32(90 * 32), 6); // W
+        assert_eq!(map_facing_from_yaw32(45 * 32), 7); // NW
+
+        // Exact half-octant (22.5°): half-up toward the next SHP bucket, then invert.
+        assert_eq!(map_facing_from_yaw32(720), 7); // 22.5° → same as raw 240 after negate
+        assert_eq!(map_facing_from_yaw32(719), 0); // just below half-step stays north
+        assert_eq!(map_facing_from_yaw32(721), 7);
+        assert_eq!(map_facing_from_raw(240), 7);
+        assert_eq!(map_facing_from_raw(241), 0);
+        // Opposite half-step (337.5°): raw 16 after negate lands on the boundary.
+        assert_eq!(map_facing_from_yaw32(10_800), 0);
+        assert_eq!(map_facing_from_yaw32(10_799), 1);
+        assert_eq!(map_facing_from_raw(16), 0);
+        assert_eq!(map_facing_from_raw(17), 1);
+
+        // Seed wrapping_neg(raw)×45 path matches map_facing_from_raw for cardinals.
+        for raw in [0u8, 2, 32, 42, 64, 128, 192, 255] {
+            let yaw = u16::from(raw.wrapping_neg()).wrapping_mul(45);
+            assert_eq!(
+                map_facing_from_yaw32(yaw),
+                map_facing_from_raw(raw),
+                "raw {raw}"
+            );
+        }
     }
 
     #[test]
@@ -478,14 +531,14 @@ mod tests {
         ];
         motion.update(&state_with(0, first.clone()));
         assert_eq!(motion.tracks.get(&1).expect("1").facing, 0);
-        assert_eq!(motion.tracks.get(&2).expect("2").facing, 7);
-        assert_eq!(motion.tracks.get(&3).expect("3").facing, 6);
+        assert_eq!(motion.tracks.get(&2).expect("2").facing, 1);
+        assert_eq!(motion.tracks.get(&3).expect("3").facing, 2);
         assert_eq!(motion.tracks.get(&4).expect("4").facing, 4);
-        assert_eq!(motion.tracks.get(&5).expect("5").facing, 2);
+        assert_eq!(motion.tracks.get(&5).expect("5").facing, 6);
         assert_eq!(motion.tracks.get(&6).expect("6").facing, 0);
         assert!(motion.initial_facings.is_empty());
 
-        // Travel east: overrides scene facing; default Motion path unchanged.
+        // Travel east: same as raw-64 seed facing; overrides only when delta changes it.
         let mut u1 = first[0].clone();
         u1.x = 3;
         u1.stride = 4;
@@ -511,8 +564,36 @@ mod tests {
         assert!(motion.initial_facings.contains_key(&9));
         assert_eq!(motion.tracks.get(&1).expect("other").facing, 0);
         motion.update(&state_with(1, vec![infantry(9, 4, 4)]));
-        assert_eq!(motion.tracks.get(&9).expect("reveal").facing, 2);
+        assert_eq!(motion.tracks.get(&9).expect("reveal").facing, 6);
         assert!(!motion.initial_facings.contains_key(&9));
+    }
+
+    #[test]
+    fn raw_64_192_new_track_matches_same_and_opposite_travel() {
+        let mut initials = HashMap::new();
+        initials.insert(1, 64u8);
+        initials.insert(2, 192u8);
+        let mut motion = Motion::with_initial_facings(initials);
+        motion.update(&state_with(0, vec![infantry(1, 4, 4), infantry(2, 6, 4)]));
+        assert_eq!(motion.tracks.get(&1).expect("east seed").facing, 2);
+        assert_eq!(motion.tracks.get(&2).expect("west seed").facing, 6);
+
+        // Same-direction travel keeps seeded facing.
+        let mut east = infantry(1, 4, 4);
+        east.x = 5;
+        east.stride = 4;
+        east.stride_age = 0;
+        motion.update(&state_with(1, vec![east, infantry(2, 6, 4)]));
+        assert_eq!(motion.tracks.get(&1).expect("east travel").facing, 2);
+
+        // Opposite travel overrides west seed to east.
+        let mut west = infantry(2, 6, 4);
+        west.x = 7;
+        west.stride = 4;
+        west.stride_age = 0;
+        motion.update(&state_with(2, vec![infantry(1, 5, 4), west]));
+        assert_eq!(motion.tracks.get(&2).expect("west→east").facing, 2);
+        assert_eq!(motion.tracks.get(&1).expect("hold").facing, 2);
     }
 
     #[test]

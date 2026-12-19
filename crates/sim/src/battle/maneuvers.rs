@@ -1,9 +1,9 @@
-//! Attack-move, hold-ground guard, and scatter maneuvers for player orders.
+//! Attack-move, hold-ground guard, player scatter, and campaign script scatter.
 //! Parent `Battle` owns `Agent::maneuver`, tick wiring, and clear sites.
 
 use alloc::vec::Vec;
 
-use super::{Battle, KIND_BASE, MOBILITY_FLY, Order, SIDE_ENEMY, SIDE_PLAYER, chebyshev};
+use super::{Battle, KIND_BASE, MOBILITY_FLY, Order, SIDE_ENEMY, SIDE_PLAYER, chebyshev, turret};
 
 /// Persistent route / stance layered on top of [`Order`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -182,6 +182,195 @@ impl Battle {
             self.agents[i].sleeping = false;
             self.agents[i].hunting = false;
         }
+    }
+
+    /// Campaign script scatter for one same-side living ground mobile.
+    ///
+    /// Selects a cell from a fixed 3×3 stack pool (Chebyshev radius 1, center
+    /// included then discarded when drawn) via `pick`, preferring an unblocked
+    /// playable in-bounds candidate, then issues a single-unit Move without
+    /// formation or `script_move` path-outside. Unplayable / off-map draws
+    /// still consume a pick. `true` only when a Move order is issued.
+    ///
+    /// `pick(n)` must return `0..=n` inclusive (`n` = current pool length). The
+    /// final pool entry is taken without calling `pick`; a draw of `n` is an
+    /// empty draw and is retried with a hard cap against infinite loops.
+    pub fn script_scatter_one(
+        &mut self,
+        side: u8,
+        id: u32,
+        pick: &mut impl FnMut(u32) -> u32,
+    ) -> bool {
+        if !self.campaign || self.winner.is_some() {
+            return false;
+        }
+        let Some(i) = self.index_of(id) else {
+            return false;
+        };
+        let u = self.units[i];
+        if u.side != side || u.hp <= 0 {
+            return false;
+        }
+        if !self.unit_mobile(i) || u.kind == KIND_BASE {
+            return false;
+        }
+        if self.agents[i].mobility == MOBILITY_FLY {
+            return false;
+        }
+
+        let ux = u.x;
+        let uy = u.y;
+        let mode = self.agents[i].mobility;
+        self.ensure_occupancy();
+        let Some((dx, dy)) = self.script_scatter_pick_cell(ux, uy, mode, id, pick) else {
+            return false;
+        };
+
+        // Direct single-unit Move: no formation assign, no path_outside.
+        self.cancel_boarding(&[id]);
+        self.leave_stance(i);
+        turret::cancel_body_turning(&mut self.agents[i].body);
+        self.agents[i].order = Order::Move { x: dx, y: dy };
+        self.agents[i].retaliate = false;
+        self.agents[i].path_outside = false;
+        self.agents[i].maneuver = Maneuver::None;
+        true
+    }
+
+    /// Whether a previously issued script scatter Move for `id` is still in flight.
+    ///
+    /// One `index_of`: missing / dead / boarded (limbo, not on the active roster)
+    /// → `false` without scanning cargo. `true` while `Order::Move` remains, or
+    /// while the last cell's effective scaled stride is still cooling. Auto
+    /// Guard / Attack without that in-transit stride must not keep this pending.
+    pub fn script_scatter_pending(&self, id: u32) -> bool {
+        let Some(i) = self.index_of(id) else {
+            return false;
+        };
+        if self.units[i].hp <= 0 {
+            return false;
+        }
+        if matches!(self.agents[i].order, Order::Move { .. }) {
+            return true;
+        }
+        let a = &self.agents[i];
+        // Last-cell scaled stride still cooling (same gate as stride_ticks > 0).
+        a.motion.scale != 0 && a.move_cooldown != 0 && a.motion.stride != 0
+    }
+
+    /// 3×3 without-replacement pool around `(ux, uy)`. Prefers passable,
+    /// unoccupied cells; falls back to the last playable in-bounds non-center
+    /// draw. Unplayable / off-map draws still consume a pick and never become
+    /// destinations (path gate may be off for other script moves).
+    fn script_scatter_pick_cell(
+        &self,
+        ux: i32,
+        uy: i32,
+        mode: u8,
+        self_id: u32,
+        pick: &mut impl FnMut(u32) -> u32,
+    ) -> Option<(i32, i32)> {
+        // Fixed stack order: offset 0..8 row-major over [-1,+1]² (center = 4).
+        let mut pool = [0u8, 1, 2, 3, 4, 5, 6, 7, 8];
+        let mut len: u32 = 9;
+        let mut selected: Option<(i32, i32)> = None;
+        // Bound empty draws so a stuck pick cannot spin forever.
+        let mut empty_budget: u32 = 64;
+
+        while len > 0 {
+            let index = if len == 1 {
+                0
+            } else {
+                let mut index = pick(len);
+                while index >= len {
+                    if empty_budget == 0 {
+                        // Exhausted safe retries: stop drawing; keep best so far.
+                        return selected;
+                    }
+                    empty_budget -= 1;
+                    index = pick(len);
+                }
+                index
+            };
+
+            let offset = pool[index as usize];
+            // Preserve remaining order (splice semantics).
+            let mut i = index as usize;
+            while i + 1 < len as usize {
+                pool[i] = pool[i + 1];
+                i += 1;
+            }
+            len -= 1;
+
+            let ox = i32::from(offset % 3);
+            let oy = i32::from(offset / 3);
+            let tx = ux - 1 + ox;
+            let ty = uy - 1 + oy;
+
+            // Center stays in the pool but is discarded when drawn.
+            if tx == ux && ty == uy {
+                continue;
+            }
+            // Storage rectangle plus playable mask. Invalid cells still burn
+            // this draw and must not overwrite a prior blocked fallback.
+            if !self.in_bounds(tx, ty) || !self.cell_playable(tx, ty) {
+                continue;
+            }
+            // Ordinary ground height: same rule as ground_edge_ok / isEligibleTile
+            // (abs delta must be < 2). Empty ground_levels keeps flat behaviour.
+            // Filter before recording a blocked fallback candidate.
+            if !self.script_scatter_ground_height_ok(ux, uy, tx, ty) {
+                continue;
+            }
+            // TODO(compat): bridge upper/lower elevation eligibility needs
+            // bridge/layer surfaces; without them only ordinary ground_levels
+            // deltas are checked (no fabricated bridge paths).
+            // TODO(compat): deploy-delay undeploy gating needs undeployDelay;
+            // brace undeploy still uses leave_stance only after a destination
+            // is chosen.
+            selected = Some((tx, ty));
+
+            if self.script_scatter_cell_clear(tx, ty, mode, self_id) {
+                return Some((tx, ty));
+            }
+        }
+
+        selected
+    }
+
+    /// Ordinary ground height gate for scatter candidates. Empty `ground_levels`
+    /// → unrestricted (flat). Otherwise `|z(from) - z(to)| < 2`.
+    fn script_scatter_ground_height_ok(&self, fx: i32, fy: i32, tx: i32, ty: i32) -> bool {
+        if self.ground_levels.is_empty() {
+            return true;
+        }
+        let Some(from) = self.cell_index(fx, fy) else {
+            return false;
+        };
+        let Some(to) = self.cell_index(tx, ty) else {
+            return false;
+        };
+        self.ground_levels[from].abs_diff(self.ground_levels[to]) < 2
+    }
+
+    /// Unblocked candidate: terrain-passable and free of other living occupants
+    /// on this mobility layer (self mark ignored).
+    fn script_scatter_cell_clear(&self, x: i32, y: i32, mode: u8, self_id: u32) -> bool {
+        if !self.terrain_passable(x, y, mode) {
+            return false;
+        }
+        let Some(cell) = self.cell_index(x, y) else {
+            return false;
+        };
+        let mark = self.layer_mark(cell, mode);
+        if mark == 0 {
+            return true;
+        }
+        let oi = (mark as usize).saturating_sub(1);
+        if oi >= self.units.len() || self.units[oi].hp <= 0 {
+            return false;
+        }
+        self.units[oi].id == self_id
     }
 
     /// Clear maneuver state by agent index.
@@ -762,5 +951,747 @@ mod tests {
 
         b.scatter(&[3]);
         assert!(!b.is_deployed(3), "scatter undeploys");
+    }
+
+    /// Scripted pick sequence: each call consumes the next value (no clamp).
+    struct Picks<'a> {
+        values: &'a [u32],
+        at: usize,
+        calls: u32,
+    }
+
+    impl<'a> Picks<'a> {
+        fn new(values: &'a [u32]) -> Self {
+            Self {
+                values,
+                at: 0,
+                calls: 0,
+            }
+        }
+
+        fn call(&mut self, _n: u32) -> u32 {
+            self.calls = self.calls.saturating_add(1);
+            let v = self.values.get(self.at).copied().unwrap_or(0);
+            self.at = self.at.saturating_add(1);
+            v
+        }
+    }
+
+    fn camp_open(w: i32, h: i32, units: Vec<Unit>) -> Battle {
+        let mut b = Battle::new(w, h, units, open_map(w, h));
+        b.set_campaign(true);
+        b
+    }
+
+    fn order_xy(b: &Battle, id: u32) -> Option<(i32, i32)> {
+        let i = b.index_of(id)?;
+        match b.agents[i].order {
+            Order::Move { x, y } => Some((x, y)),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn script_scatter_one_eight_directions_and_real_step() {
+        // Offset index → (dx, dy) for radius-1 row-major pool.
+        let dirs: [(u32, i32, i32); 8] = [
+            (0, -1, -1),
+            (1, 0, -1),
+            (2, 1, -1),
+            (3, -1, 0),
+            (5, 1, 0),
+            (6, -1, 1),
+            (7, 0, 1),
+            (8, 1, 1),
+        ];
+        for (offset, dx, dy) in dirs {
+            let mut b = camp_open(
+                7,
+                7,
+                vec![
+                    u(1, SIDE_PLAYER, KIND_INFANTRY, 3, 3),
+                    u(9, SIDE_ENEMY, KIND_BASE, 6, 6),
+                ],
+            );
+            assert!(b.configure(1, unarmed_mobile()));
+            // Non-zero scale selects the real ground 8-neighbor step path.
+            assert!(b.configure_motion(1, 100));
+            let pick_vals = [offset];
+            let mut picks = Picks::new(&pick_vals);
+            assert!(b.script_scatter_one(SIDE_PLAYER, 1, &mut |n| picks.call(n)));
+            assert_eq!(order_xy(&b, 1), Some((3 + dx, 3 + dy)));
+            // One legal step on open ground (including diagonals).
+            b.tick();
+            let u1 = b.units().iter().find(|x| x.id == 1).unwrap();
+            assert_eq!((u1.x, u1.y), (3 + dx, 3 + dy));
+        }
+    }
+
+    #[test]
+    fn script_scatter_one_discards_center_then_moves() {
+        let mut b = camp_open(
+            5,
+            5,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 2, 2),
+                u(9, SIDE_ENEMY, KIND_BASE, 4, 4),
+            ],
+        );
+        assert!(b.configure(1, unarmed_mobile()));
+        // Draw center (index 4), then east (offset 5 now at index 4).
+        let mut picks = Picks::new(&[4, 4]);
+        assert!(b.script_scatter_one(SIDE_PLAYER, 1, &mut |n| picks.call(n)));
+        assert_eq!(order_xy(&b, 1), Some((3, 2)));
+        assert!(picks.calls >= 2);
+    }
+
+    #[test]
+    fn script_scatter_one_skips_oob_empty_draw_and_last_unsampled() {
+        // Corner unit: NW pool cells are OOB; empty draw then a valid east cell.
+        let mut b = camp_open(
+            4,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+                u(9, SIDE_ENEMY, KIND_BASE, 3, 3),
+            ],
+        );
+        assert!(b.configure(1, unarmed_mobile()));
+        // len=9 empty draw (9), then index 5 → offset 5 → (1,0).
+        let mut picks = Picks::new(&[9, 5]);
+        assert!(b.script_scatter_one(SIDE_PLAYER, 1, &mut |n| picks.call(n)));
+        assert_eq!(order_xy(&b, 1), Some((1, 0)));
+
+        // Last entry is taken without calling pick: corner unit, block the two
+        // earlier in-bounds neighbors so only SE remains when len==1.
+        let mut terrain = open_map(3, 3);
+        terrain[1] = true; // (1,0)
+        terrain[3] = true; // (0,1)
+        let mut b2 = Battle::new(
+            3,
+            3,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+                u(9, SIDE_ENEMY, KIND_BASE, 2, 2),
+            ],
+            terrain,
+        );
+        b2.set_campaign(true);
+        assert!(b2.configure(1, unarmed_mobile()));
+        // Remove 8 of 9 via head index; leave offset 8 → (1,1).
+        let drain = [0u32, 0, 0, 0, 0, 0, 0, 0];
+        let mut picks2 = Picks::new(&drain);
+        let before = picks2.calls;
+        assert!(b2.script_scatter_one(SIDE_PLAYER, 1, &mut |n| picks2.call(n)));
+        assert_eq!(picks2.calls, before + 8);
+        assert_eq!(order_xy(&b2, 1), Some((1, 1)));
+    }
+
+    #[test]
+    fn script_scatter_one_prefers_clear_over_blocked_and_fallback() {
+        // (3,2) blocked terrain; (4,3) occupied; prefer clear (2,3) via pick order.
+        let mut blocked = open_map(7, 7);
+        blocked[2 * 7 + 3] = true; // (3,2)
+        let mut b = Battle::new(
+            7,
+            7,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 3, 3),
+                u(2, SIDE_PLAYER, KIND_INFANTRY, 4, 3),
+                u(9, SIDE_ENEMY, KIND_BASE, 6, 6),
+            ],
+            blocked,
+        );
+        b.set_campaign(true);
+        assert!(b.configure(1, unarmed_mobile()));
+        assert!(b.configure(
+            2,
+            UnitSpec {
+                max_hp: 100,
+                targets: 0,
+                range_256: 0,
+                damage: 0,
+                rof: 0,
+                speed: 0,
+                armor: 0,
+                verses: [0; 11],
+                secondary: None,
+            },
+        ));
+        // First draw offset 1 → (3,2) blocked; then offset 5 → (4,3) occupied;
+        // then offset 3 → (2,3) clear.
+        // Pool shifts after each splice: pick 1 → offset 1; pick 4 → offset 5;
+        // pick 2 → offset 3.
+        let mut picks = Picks::new(&[1, 4, 2]);
+        assert!(b.script_scatter_one(SIDE_PLAYER, 1, &mut |n| picks.call(n)));
+        assert_eq!(order_xy(&b, 1), Some((2, 3)), "must prefer clear cell");
+
+        // All yielded neighbors blocked/occupied → still issues Move to last draw.
+        let mut wall = open_map(3, 3);
+        for cell in wall.iter_mut() {
+            *cell = true;
+        }
+        wall[4] = false; // only center free (1,1)
+        let mut stuck = Battle::new(
+            3,
+            3,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                u(9, SIDE_ENEMY, KIND_BASE, 0, 0),
+            ],
+            wall,
+        );
+        stuck.set_campaign(true);
+        // Enemy base sits on blocked cell occupancy; neighbors are blocked terrain.
+        assert!(stuck.configure(1, unarmed_mobile()));
+        // First draw east (offset 5); later default head draws (0) leave SE last.
+        let mut picks_fb = Picks::new(&[5]);
+        assert!(stuck.script_scatter_one(SIDE_PLAYER, 1, &mut |n| picks_fb.call(n)));
+        assert_eq!(
+            order_xy(&stuck, 1),
+            Some((2, 2)),
+            "default-0 drain keeps SE fallback"
+        );
+
+        // Explicit sequence leaves east as the unsampled final entry.
+        let mut wall_e = open_map(3, 3);
+        for cell in wall_e.iter_mut() {
+            *cell = true;
+        }
+        wall_e[4] = false; // only center free (1,1)
+        let mut leave_east = Battle::new(
+            3,
+            3,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                u(9, SIDE_ENEMY, KIND_BASE, 0, 0),
+            ],
+            wall_e,
+        );
+        leave_east.set_campaign(true);
+        assert!(leave_east.configure(1, unarmed_mobile()));
+        // [0,0,0,0,0,1,1,1] removes all but offset 5; len==1 takes east without pick.
+        let leave = [0u32, 0, 0, 0, 0, 1, 1, 1];
+        let mut picks_e = Picks::new(&leave);
+        let before_e = picks_e.calls;
+        assert!(leave_east.script_scatter_one(SIDE_PLAYER, 1, &mut |n| picks_e.call(n)));
+        assert_eq!(picks_e.calls, before_e + 8, "final cell must not re-draw");
+        assert_eq!(order_xy(&leave_east, 1), Some((2, 1)));
+    }
+
+    #[test]
+    fn script_scatter_one_rejects_fly_control_dead_side_and_no_cell() {
+        let mut b = camp_open(
+            5,
+            5,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 2, 2),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 1, 2),
+                u(3, SIDE_PLAYER, KIND_INFANTRY, 3, 2),
+                u(9, SIDE_ENEMY, KIND_BASE, 4, 4),
+            ],
+        );
+        assert!(b.configure(1, unarmed_mobile()));
+        assert!(b.configure(2, unarmed_mobile()));
+        assert!(b.configure(3, unarmed_mobile()));
+        assert!(b.set_mobility(3, MOBILITY_FLY));
+
+        let mut idle = Picks::new(&[5]);
+        let order1 = b.agents[b.index_of(1).unwrap()].order;
+
+        // Non-campaign / wrong side / missing / fly.
+        b.set_campaign(false);
+        assert!(!b.script_scatter_one(SIDE_PLAYER, 1, &mut |n| idle.call(n)));
+        b.set_campaign(true);
+        assert!(!b.script_scatter_one(SIDE_ENEMY, 1, &mut |n| idle.call(n)));
+        assert!(!b.script_scatter_one(SIDE_PLAYER, 99, &mut |n| idle.call(n)));
+        assert!(!b.script_scatter_one(SIDE_PLAYER, 3, &mut |n| idle.call(n)));
+        assert_eq!(b.agents[b.index_of(1).unwrap()].order, order1);
+        assert!(b.order_idle(3));
+
+        // Dead.
+        let i2 = b.index_of(2).unwrap();
+        b.units[i2].hp = 0;
+        assert!(!b.script_scatter_one(SIDE_ENEMY, 2, &mut |n| idle.call(n)));
+
+        // Mind-controlled: side flips; old side rejected, new side may scatter.
+        let mut mc = camp_open(
+            6,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 2, 1),
+                u(9, SIDE_ENEMY, KIND_BASE, 5, 3),
+            ],
+        );
+        let verses = [1000; 11];
+        assert!(mc.configure(
+            1,
+            UnitSpec {
+                max_hp: 100,
+                targets: TARGETS_ALL,
+                range_256: 3 * 256,
+                damage: 1,
+                rof: 12,
+                speed: 4,
+                armor: 0,
+                verses,
+                secondary: None,
+            },
+        ));
+        assert!(mc.configure_special(
+            1,
+            super::super::Special {
+                capacity: 1,
+                ..super::super::Special::default()
+            },
+        ));
+        assert!(mc.configure(2, unarmed_mobile()));
+        let ai = mc.index_of(1).unwrap();
+        let ti = mc.index_of(2).unwrap();
+        assert!(mc.control_fire(ai, ti));
+        assert!(mc.is_controlled(2));
+        assert_eq!(mc.units[mc.index_of(2).unwrap()].side, SIDE_PLAYER);
+        let mut p_old = Picks::new(&[5]);
+        assert!(!mc.script_scatter_one(SIDE_ENEMY, 2, &mut |n| p_old.call(n)));
+        let mut p_new = Picks::new(&[5]);
+        assert!(mc.script_scatter_one(SIDE_PLAYER, 2, &mut |n| p_new.call(n)));
+        assert_eq!(order_xy(&mc, 2), Some((3, 1)));
+
+        // 1×1 map: only center in pool → discarded → no cell.
+        let mut tiny = camp_open(
+            1,
+            1,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+                u(9, SIDE_ENEMY, KIND_BASE, 0, 0),
+            ],
+        );
+        assert!(tiny.configure(1, unarmed_mobile()));
+        let mut p_none = Picks::new(&[0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(!tiny.script_scatter_one(SIDE_PLAYER, 1, &mut |n| p_none.call(n)));
+        assert!(tiny.order_idle(1));
+    }
+
+    #[test]
+    fn script_scatter_one_leaves_player_scatter_path_intact() {
+        let mut b = camp_open(
+            9,
+            9,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 4, 4),
+                u(2, SIDE_PLAYER, KIND_INFANTRY, 4, 4),
+                u(9, SIDE_ENEMY, KIND_BASE, 8, 8),
+            ],
+        );
+        b.scatter(&[1, 2]);
+        let mut cells = Vec::new();
+        for id in [1u32, 2] {
+            let Order::Move { x, y } = b.agents[b.index_of(id).unwrap()].order else {
+                panic!("player scatter must still assign Move");
+            };
+            cells.push((x, y));
+        }
+        cells.sort_unstable();
+        cells.dedup();
+        assert_eq!(cells.len(), 2);
+
+        // Script path is independent and does not use group-center scatter.
+        let mut s = camp_open(
+            5,
+            5,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 2, 2),
+                u(9, SIDE_ENEMY, KIND_BASE, 4, 4),
+            ],
+        );
+        assert!(s.configure(1, unarmed_mobile()));
+        let mut picks = Picks::new(&[5]);
+        assert!(s.script_scatter_one(SIDE_PLAYER, 1, &mut |n| picks.call(n)));
+        assert_eq!(order_xy(&s, 1), Some((3, 2)));
+        assert!(!s.agents[s.index_of(1).unwrap()].path_outside);
+    }
+
+    #[test]
+    fn script_scatter_one_immobile_and_ended_reject() {
+        let mut b = camp_open(
+            4,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                u(9, SIDE_ENEMY, KIND_BASE, 3, 3),
+            ],
+        );
+        assert!(b.configure(
+            1,
+            UnitSpec {
+                max_hp: 100,
+                targets: 0,
+                range_256: 0,
+                damage: 0,
+                rof: 0,
+                speed: 0,
+                armor: 0,
+                verses: [0; 11],
+                secondary: None,
+            },
+        ));
+        let mut picks = Picks::new(&[5]);
+        assert!(!b.script_scatter_one(SIDE_PLAYER, 1, &mut |n| picks.call(n)));
+
+        let mut done = camp_open(
+            4,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                u(9, SIDE_ENEMY, KIND_BASE, 3, 3),
+            ],
+        );
+        assert!(done.configure(1, unarmed_mobile()));
+        done.end_campaign(SIDE_PLAYER);
+        assert!(!done.script_scatter_one(SIDE_PLAYER, 1, &mut |n| picks.call(n)));
+    }
+
+    #[test]
+    fn script_scatter_one_playable_mask_excludes_and_preserves_fallback() {
+        // Non-rect mask: only a plus-shaped playable region around (2,2).
+        // Neighbors NW/NE/SW/SE are in-bounds storage but unplayable.
+        let mut mask = vec![false; 5 * 5];
+        for &(x, y) in &[(2, 1), (1, 2), (2, 2), (3, 2), (2, 3)] {
+            mask[(y as usize) * 5 + (x as usize)] = true;
+        }
+        let mut b = Battle::new(
+            5,
+            5,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 2, 2),
+                u(9, SIDE_ENEMY, KIND_BASE, 4, 4),
+            ],
+            open_map(5, 5),
+        );
+        b.set_campaign(true);
+        assert!(b.set_playable(mask));
+        assert!(b.configure(1, unarmed_mobile()));
+
+        // Draw unplayable NW (offset 0) then playable east (offset 5).
+        // Pool after removing offset 0: [1,2,3,4,5,6,7,8]; index 4 → offset 5.
+        let mut picks = Picks::new(&[0, 4]);
+        assert!(b.script_scatter_one(SIDE_PLAYER, 1, &mut |n| picks.call(n)));
+        assert_eq!(order_xy(&b, 1), Some((3, 2)));
+        assert!(!b.agents[b.index_of(1).unwrap()].path_outside);
+        b.tick();
+        let u1 = b.units().iter().find(|x| x.id == 1).unwrap();
+        assert_eq!(
+            (u1.x, u1.y),
+            (3, 2),
+            "must actually step onto playable cell"
+        );
+
+        // Sole legal neighbor: only east playable among the eight.
+        let mut sole = vec![false; 5 * 5];
+        sole[2 * 5 + 2] = true; // center
+        sole[2 * 5 + 3] = true; // (3,2)
+        let mut b_sole = Battle::new(
+            5,
+            5,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 2, 2),
+                u(9, SIDE_ENEMY, KIND_BASE, 4, 4),
+            ],
+            open_map(5, 5),
+        );
+        b_sole.set_campaign(true);
+        assert!(b_sole.set_playable(sole));
+        assert!(b_sole.configure(1, unarmed_mobile()));
+        // Drain head until only offset 5 remains among playable draws; pick east early.
+        let mut p_sole = Picks::new(&[5]);
+        assert!(b_sole.script_scatter_one(SIDE_PLAYER, 1, &mut |n| p_sole.call(n)));
+        assert_eq!(order_xy(&b_sole, 1), Some((3, 2)));
+
+        // Center playable, every neighbor unplayable → no destination.
+        let mut island = vec![false; 5 * 5];
+        island[2 * 5 + 2] = true;
+        let mut b_none = Battle::new(
+            5,
+            5,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 2, 2),
+                u(9, SIDE_ENEMY, KIND_BASE, 4, 4),
+            ],
+            open_map(5, 5),
+        );
+        b_none.set_campaign(true);
+        assert!(b_none.set_playable(island));
+        assert!(b_none.configure(1, unarmed_mobile()));
+        let mut p_none = Picks::new(&[0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(!b_none.script_scatter_one(SIDE_PLAYER, 1, &mut |n| p_none.call(n)));
+        assert!(b_none.order_idle(1));
+
+        // Blocked playable fallback must survive later unplayable empty draws.
+        // Only center + east are playable; east is blocked terrain. Other
+        // in-bounds neighbors stay open but unplayable so later draws cannot
+        // become a clear destination or overwrite the blocked fallback.
+        let mut fb_mask = vec![false; 5 * 5];
+        fb_mask[2 * 5 + 2] = true; // center
+        fb_mask[2 * 5 + 3] = true; // (3,2)
+        let mut fb_terrain = open_map(5, 5);
+        fb_terrain[2 * 5 + 3] = true; // (3,2) blocked
+        let mut b_fb = Battle::new(
+            5,
+            5,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 2, 2),
+                u(9, SIDE_ENEMY, KIND_BASE, 4, 4),
+            ],
+            fb_terrain,
+        );
+        b_fb.set_campaign(true);
+        assert!(b_fb.set_playable(fb_mask));
+        assert!(b_fb.configure(1, unarmed_mobile()));
+        // First: offset 5 → (3,2) blocked playable fallback.
+        // Then: offset 0 → (1,1) in-bounds unplayable open — must not replace.
+        // Remaining draws exhaust without a clear playable cell.
+        let mut p_fb = Picks::new(&[5, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(b_fb.script_scatter_one(SIDE_PLAYER, 1, &mut |n| p_fb.call(n)));
+        assert_eq!(
+            order_xy(&b_fb, 1),
+            Some((3, 2)),
+            "unplayable empty must not displace blocked playable fallback"
+        );
+
+        // Empty-draw budget must terminate (no infinite loop on stuck pick).
+        let mut stuck_calls = 0u32;
+        let mut b_loop = camp_open(
+            3,
+            3,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                u(9, SIDE_ENEMY, KIND_BASE, 2, 2),
+            ],
+        );
+        assert!(b_loop.configure(1, unarmed_mobile()));
+        let _ = b_loop.script_scatter_one(SIDE_PLAYER, 1, &mut |_n| {
+            stuck_calls = stuck_calls.saturating_add(1);
+            255
+        });
+        assert!(
+            stuck_calls <= 65,
+            "empty-draw budget must bound pick retries, got {stuck_calls}"
+        );
+    }
+
+    #[test]
+    fn script_scatter_pending_waits_completes_and_death() {
+        let mut b = camp_open(
+            7,
+            7,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 3, 3),
+                u(9, SIDE_ENEMY, KIND_BASE, 6, 6),
+            ],
+        );
+        assert!(b.configure(1, unarmed_mobile()));
+        assert!(b.configure_motion(1, 100));
+        assert!(!b.script_scatter_pending(1));
+        assert!(!b.script_scatter_pending(99), "missing id is not pending");
+
+        let pick_vals = [5u32]; // east (4,3)
+        let mut picks = Picks::new(&pick_vals);
+        assert!(b.script_scatter_one(SIDE_PLAYER, 1, &mut |n| picks.call(n)));
+        assert!(
+            b.script_scatter_pending(1),
+            "issued Move must keep scatter pending"
+        );
+        assert_eq!(order_xy(&b, 1), Some((4, 3)));
+
+        // Drive the real step; arrival may clear Move while scaled stride cools.
+        b.tick();
+        let u1 = b.units().iter().find(|x| x.id == 1).unwrap();
+        assert_eq!((u1.x, u1.y), (4, 3));
+        assert!(
+            b.script_scatter_pending(1),
+            "arrival tick must stay pending while Move or last stride cools"
+        );
+
+        // Drain cooldown / settle without re-issuing.
+        for _ in 0..32 {
+            if !b.script_scatter_pending(1) {
+                break;
+            }
+            b.tick();
+        }
+        assert!(
+            !b.script_scatter_pending(1),
+            "settled idle unit must clear pending"
+        );
+        assert!(b.order_idle(1));
+
+        // Auto Guard / Attack without this move's in-transit stride must not block.
+        let i = b.index_of(1).unwrap();
+        b.agents[i].order = Order::Guard { target: 9 };
+        b.agents[i].move_cooldown = 0;
+        b.agents[i].motion.stride = 0;
+        assert!(
+            !b.script_scatter_pending(1),
+            "auto Guard without stride cool must not stay pending"
+        );
+        b.agents[i].order = Order::Attack { target: 9 };
+        assert!(
+            !b.script_scatter_pending(1),
+            "auto Attack without stride cool must not stay pending"
+        );
+        // Scaled last-stride cool alone still counts as pending.
+        b.agents[i].order = Order::Idle;
+        b.agents[i].move_cooldown = 3;
+        b.agents[i].motion.stride = 3;
+        assert!(b.script_scatter_pending(1));
+
+        // Death clears pending.
+        b.units[i].hp = 0;
+        assert!(!b.script_scatter_pending(1));
+    }
+
+    #[test]
+    fn script_scatter_height_delta_one_ok_two_blocked_fallback_and_none() {
+        // Height delta 1: east cell eligible and preferred.
+        let mut b = camp_open(
+            5,
+            5,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 2, 2),
+                u(9, SIDE_ENEMY, KIND_BASE, 4, 4),
+            ],
+        );
+        assert!(b.configure(1, unarmed_mobile()));
+        let mut levels = vec![2u8; 25];
+        levels[2 * 5 + 3] = 3; // (3,2) delta 1
+        assert!(b.set_ground_levels(levels));
+        let pick_vals = [5u32];
+        let mut picks = Picks::new(&pick_vals);
+        assert!(b.script_scatter_one(SIDE_PLAYER, 1, &mut |n| picks.call(n)));
+        assert_eq!(order_xy(&b, 1), Some((3, 2)));
+
+        // Height delta 2: east rejected; next clear west (delta 0) wins.
+        let mut b2 = camp_open(
+            5,
+            5,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 2, 2),
+                u(9, SIDE_ENEMY, KIND_BASE, 4, 4),
+            ],
+        );
+        assert!(b2.configure(1, unarmed_mobile()));
+        let mut levels2 = vec![2u8; 25];
+        levels2[2 * 5 + 3] = 4; // (3,2) cliff vs start
+        assert!(b2.set_ground_levels(levels2));
+        // First draw east (offset 5) burned as height-ineligible; then west (offset 3).
+        // After removing offset 5 at index 5: pool [0,1,2,3,4,6,7,8]; index 3 → offset 3.
+        let pick_vals2 = [5u32, 3];
+        let mut picks2 = Picks::new(&pick_vals2);
+        assert!(b2.script_scatter_one(SIDE_PLAYER, 1, &mut |n| picks2.call(n)));
+        assert_eq!(order_xy(&b2, 1), Some((1, 2)));
+
+        // Only east blocked; other neighbors same height and clear → prefer NW (1,1).
+        let mut terrain = open_map(5, 5);
+        terrain[2 * 5 + 3] = true; // (3,2) blocked
+        let mut stuck = Battle::new(
+            5,
+            5,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 2, 2),
+                u(9, SIDE_ENEMY, KIND_BASE, 4, 4),
+            ],
+            terrain,
+        );
+        stuck.set_campaign(true);
+        assert!(stuck.configure(1, unarmed_mobile()));
+        let mut levels_fb = vec![1u8; 25];
+        levels_fb[2 * 5 + 3] = 2; // delta 1 keeps east height-ok but blocked
+        assert!(stuck.set_ground_levels(levels_fb));
+        let pick_fb = [5u32];
+        let mut picks_fb = Picks::new(&pick_fb);
+        assert!(stuck.script_scatter_one(SIDE_PLAYER, 1, &mut |n| picks_fb.call(n)));
+        assert_eq!(
+            order_xy(&stuck, 1),
+            Some((1, 1)),
+            "clear same-height neighbor preferred over blocked east"
+        );
+
+        // Other neighbors cliffed (delta >= 2); only east height-ok but blocked → fallback.
+        let mut terrain_e = open_map(5, 5);
+        terrain_e[2 * 5 + 3] = true; // (3,2) blocked
+        let mut only_east = Battle::new(
+            5,
+            5,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 2, 2),
+                u(9, SIDE_ENEMY, KIND_BASE, 4, 4),
+            ],
+            terrain_e,
+        );
+        only_east.set_campaign(true);
+        assert!(only_east.configure(1, unarmed_mobile()));
+        let mut levels_e = vec![0u8; 25];
+        levels_e[2 * 5 + 2] = 2; // start
+        for &(x, y) in &[(1, 1), (2, 1), (3, 1), (1, 2), (1, 3), (2, 3), (3, 3)] {
+            levels_e[(y as usize) * 5 + (x as usize)] = 0; // delta 2 cliffs
+        }
+        levels_e[2 * 5 + 3] = 3; // east delta 1, still blocked
+        assert!(only_east.set_ground_levels(levels_e));
+        let pick_only = [5u32];
+        let mut picks_only = Picks::new(&pick_only);
+        assert!(only_east.script_scatter_one(SIDE_PLAYER, 1, &mut |n| picks_only.call(n)));
+        assert_eq!(
+            order_xy(&only_east, 1),
+            Some((3, 2)),
+            "sole height-ok blocked cell remains fallback"
+        );
+
+        // All eight neighbors cliffed → no destination.
+        let mut none = camp_open(
+            5,
+            5,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 2, 2),
+                u(9, SIDE_ENEMY, KIND_BASE, 4, 4),
+            ],
+        );
+        assert!(none.configure(1, unarmed_mobile()));
+        let mut cliff = vec![0u8; 25];
+        cliff[2 * 5 + 2] = 0; // start
+        for &(x, y) in &[
+            (1, 1),
+            (2, 1),
+            (3, 1),
+            (1, 2),
+            (3, 2),
+            (1, 3),
+            (2, 3),
+            (3, 3),
+        ] {
+            cliff[(y as usize) * 5 + (x as usize)] = 2; // delta 2
+        }
+        assert!(none.set_ground_levels(cliff));
+        let pick_none = [0u32, 0, 0, 0, 0, 0, 0, 0, 0];
+        let mut picks_none = Picks::new(&pick_none);
+        assert!(!none.script_scatter_one(SIDE_PLAYER, 1, &mut |n| picks_none.call(n)));
+        assert!(none.order_idle(1));
+        assert!(!none.script_scatter_pending(1));
+
+        // Empty ground_levels keeps flat behaviour (no height gate).
+        let mut flat = camp_open(
+            5,
+            5,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 2, 2),
+                u(9, SIDE_ENEMY, KIND_BASE, 4, 4),
+            ],
+        );
+        assert!(flat.configure(1, unarmed_mobile()));
+        assert!(flat.ground_levels.is_empty());
+        let pick_flat = [5u32];
+        let mut picks_flat = Picks::new(&pick_flat);
+        assert!(flat.script_scatter_one(SIDE_PLAYER, 1, &mut |n| picks_flat.call(n)));
+        assert_eq!(order_xy(&flat, 1), Some((3, 2)));
     }
 }
