@@ -10,9 +10,11 @@ publish.workspace = true
 crate-type = ["rlib", "cdylib"]
 
 [dependencies]
+base64 = "0.22"
 http = "1"
 rera21-probe = { path = "../probe" }
 rera21-profiles = { path = "../profiles" }
+rera21-sim = { path = "../sim" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 

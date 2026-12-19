@@ -1,0 +1,1058 @@
+//! Native OS window loop: winit ApplicationHandler, wgpu present, scripted input.
+
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+use winit::application::ApplicationHandler;
+use winit::dpi::{LogicalSize, PhysicalSize, Size};
+use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::keyboard::{ModifiersState, PhysicalKey};
+use winit::window::{Window, WindowId};
+
+use crate::canvas::Canvas;
+use crate::config::Config;
+use crate::game::Game;
+use crate::present::{CONTENT_HEIGHT, CONTENT_WIDTH, Presenter, logical};
+
+/// Run the desktop shell until the window closes, the game quits, or `--frames` completes.
+pub fn run(cfg: Config) -> Result<(), String> {
+    let frames_limit = cfg.frames;
+    let snapshot = cfg.snapshot.clone();
+    let script = match &cfg.script {
+        Some(path) => load_script(path)?,
+        None => Vec::new(),
+    };
+
+    // Mid-run captures activate only with `--frames` + `--script` + `--snapshot`.
+    let capture_frames = plan_capture_frames(&script, frames_limit.is_some(), snapshot.is_some())?;
+
+    let game = Game::new(cfg)?;
+    let event_loop = EventLoop::new().map_err(|e| format!("event loop: {e}"))?;
+    event_loop.set_control_flow(ControlFlow::Wait);
+
+    // Only `--frames` measurement keeps wall samples; capacity is the bound.
+    let frame_ms = match frames_limit {
+        Some(n) => Vec::with_capacity(n as usize),
+        None => Vec::new(),
+    };
+
+    let mut app = App {
+        game,
+        canvas: Canvas::new(),
+        window: None,
+        presenter: None,
+        surface_w: CONTENT_WIDTH,
+        surface_h: CONTENT_HEIGHT,
+        script,
+        script_index: 0,
+        frames_limit,
+        snapshot,
+        capture_frames,
+        presented: 0,
+        frame_ms,
+        last_frame: Instant::now(),
+        started: Instant::now(),
+        focused: true,
+        dragging: false,
+        cursor_physical: None,
+        pointer_logical: None,
+        pressed: HashSet::new(),
+        modifiers: ModifiersState::empty(),
+        fatal: None,
+        finished: false,
+    };
+
+    event_loop
+        .run_app(&mut app)
+        .map_err(|e| format!("event loop: {e}"))?;
+
+    if let Some(err) = app.fatal {
+        return Err(err);
+    }
+    Ok(())
+}
+
+struct App {
+    game: Game,
+    canvas: Canvas,
+    window: Option<Arc<Window>>,
+    presenter: Option<Presenter>,
+    surface_w: u32,
+    surface_h: u32,
+    script: Vec<ScriptEvent>,
+    script_index: usize,
+    frames_limit: Option<u32>,
+    snapshot: Option<PathBuf>,
+    /// Zero-based frames to PNG after present; empty when capture is inactive.
+    capture_frames: HashSet<u32>,
+    presented: u32,
+    frame_ms: Vec<f64>,
+    last_frame: Instant,
+    started: Instant,
+    focused: bool,
+    dragging: bool,
+    cursor_physical: Option<(f64, f64)>,
+    pointer_logical: Option<(i32, i32)>,
+    pressed: HashSet<String>,
+    modifiers: ModifiersState,
+    fatal: Option<String>,
+    finished: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ScriptEvent {
+    frame: u32,
+    kind: ScriptKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ScriptKind {
+    Pointer {
+        action: String,
+        x: i32,
+        y: i32,
+        shift: bool,
+        ctrl: bool,
+    },
+    Key(String),
+    Report,
+    /// Save this presented frame beside `--snapshot` as `{stem}-f{frame}.png`.
+    Capture,
+}
+
+impl App {
+    fn fail(&mut self, event_loop: &ActiveEventLoop, err: String) {
+        self.fatal = Some(err);
+        self.finished = true;
+        event_loop.exit();
+    }
+
+    fn finish_frames(&mut self, event_loop: &ActiveEventLoop) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        if let Some(path) = self.snapshot.take() {
+            if let Err(err) = write_png(&path, &self.canvas) {
+                self.fatal = Some(err);
+            }
+        }
+        print_run_report(
+            self.presented,
+            self.surface_w,
+            self.surface_h,
+            self.started.elapsed().as_secs_f64() * 1000.0,
+            self.game.tick(),
+            &self.frame_ms,
+        );
+        event_loop.exit();
+    }
+
+    /// `--frames` measurement / scripted acceptance: keep wall time even unfocused.
+    fn measuring(&self) -> bool {
+        self.frames_limit.is_some()
+    }
+
+    /// Live OS pointer/key drives the game only when no script is loaded.
+    fn live_input(&self) -> bool {
+        self.script.is_empty()
+    }
+
+    fn clear_presses(&mut self) {
+        self.pressed.clear();
+        self.modifiers = ModifiersState::empty();
+        if self.dragging {
+            self.cancel_drag();
+        }
+    }
+
+    fn shift(&self) -> bool {
+        self.modifiers.shift_key()
+    }
+
+    fn ctrl(&self) -> bool {
+        self.modifiers.control_key()
+    }
+
+    fn cancel_drag(&mut self) {
+        if !self.dragging {
+            return;
+        }
+        let (x, y) = self.pointer_logical.unwrap_or((0, 0));
+        self.game.pointer("right", x, y, self.shift(), self.ctrl());
+        self.dragging = false;
+    }
+
+    fn apply_script_for_frame(&mut self) {
+        let frame = self.presented;
+        while self.script_index < self.script.len() {
+            let event = &self.script[self.script_index];
+            if event.frame > frame {
+                break;
+            }
+            if event.frame < frame {
+                self.script_index += 1;
+                continue;
+            }
+            let kind = event.kind.clone();
+            self.script_index += 1;
+            match kind {
+                ScriptKind::Pointer {
+                    action,
+                    x,
+                    y,
+                    shift,
+                    ctrl,
+                } => {
+                    if action == "down" {
+                        self.dragging = true;
+                    } else if action == "up" || action == "right" {
+                        self.dragging = false;
+                    }
+                    self.pointer_logical = Some((x, y));
+                    self.game.pointer(&action, x, y, shift, ctrl);
+                }
+                ScriptKind::Key(key) => {
+                    self.game.key(&key);
+                }
+                ScriptKind::Report => {
+                    // `presented` is the zero-based frame about to be drawn.
+                    let elapsed_ms = self.started.elapsed().as_secs_f64() * 1000.0;
+                    println!(
+                        "frame={} {} elapsed_ms={elapsed_ms:.3}",
+                        self.presented,
+                        self.game.report()
+                    );
+                }
+                ScriptKind::Capture => {
+                    // Planned at startup; write happens after present succeeds.
+                }
+            }
+        }
+    }
+
+    fn render_frame(&mut self, event_loop: &ActiveEventLoop) {
+        if self.finished {
+            return;
+        }
+        if let Some(limit) = self.frames_limit {
+            if self.presented >= limit {
+                self.finish_frames(event_loop);
+                return;
+            }
+        }
+
+        let now = Instant::now();
+        let wall_ms = now.duration_since(self.last_frame).as_secs_f64() * 1000.0;
+        // Normal play: focus lost freezes the clock (no catch-up on resume).
+        // `--frames` measurement: always advance by real wall time.
+        let dt_ms = frame_delta_ms(self.focused, self.measuring(), wall_ms);
+        self.last_frame = now;
+
+        self.apply_script_for_frame();
+        self.game.frame(dt_ms, &mut self.canvas);
+
+        let Some(presenter) = self.presenter.as_mut() else {
+            return;
+        };
+        if let Err(err) = presenter.present(&self.canvas.pixels) {
+            self.fail(event_loop, err);
+            return;
+        }
+
+        // Optional mid-run PNG: same canvas as this present, never the final path.
+        if let Err(err) = self.write_capture_if_needed() {
+            self.fail(event_loop, err);
+            return;
+        }
+
+        // Bound samples to `--frames` only; normal play never accumulates.
+        if self.measuring() {
+            self.frame_ms.push(wall_ms);
+        }
+        self.presented = self.presented.saturating_add(1);
+
+        if self.game.quit {
+            if self.frames_limit.is_some() {
+                self.finish_frames(event_loop);
+            } else {
+                self.finished = true;
+                event_loop.exit();
+            }
+            return;
+        }
+
+        if let Some(limit) = self.frames_limit {
+            if self.presented >= limit {
+                self.finish_frames(event_loop);
+            }
+        }
+    }
+
+    fn on_cursor(&mut self, x: f64, y: f64) {
+        self.cursor_physical = Some((x, y));
+        // Scripted runs own pointer events; OS moves must not fight them.
+        if !self.live_input() {
+            return;
+        }
+        match logical(self.surface_w, self.surface_h, x, y) {
+            Some((lx, ly)) => {
+                self.pointer_logical = Some((lx, ly));
+                self.game.pointer("move", lx, ly, self.shift(), self.ctrl());
+            }
+            None if self.dragging => {
+                // Left-button box select capture: leaving the content area cancels.
+                self.cancel_drag();
+            }
+            None => {}
+        }
+    }
+
+    fn on_mouse(&mut self, state: ElementState, button: MouseButton) {
+        if !self.live_input() {
+            return;
+        }
+        let logical_pos = self
+            .cursor_physical
+            .and_then(|(x, y)| logical(self.surface_w, self.surface_h, x, y));
+
+        match (button, state) {
+            (MouseButton::Left, ElementState::Pressed) => {
+                if let Some((lx, ly)) = logical_pos {
+                    self.pointer_logical = Some((lx, ly));
+                    self.dragging = true;
+                    self.game.pointer("down", lx, ly, self.shift(), self.ctrl());
+                }
+            }
+            (MouseButton::Left, ElementState::Released) => {
+                if !self.dragging {
+                    return;
+                }
+                match logical_pos {
+                    Some((lx, ly)) => {
+                        self.pointer_logical = Some((lx, ly));
+                        self.dragging = false;
+                        self.game.pointer("up", lx, ly, self.shift(), self.ctrl());
+                    }
+                    None => {
+                        // Release outside content: cancel instead of committing.
+                        self.cancel_drag();
+                    }
+                }
+            }
+            (MouseButton::Right, ElementState::Pressed) => {
+                self.dragging = false;
+                if let Some((lx, ly)) = logical_pos.or(self.pointer_logical) {
+                    self.pointer_logical = Some((lx, ly));
+                    self.game
+                        .pointer("right", lx, ly, self.shift(), self.ctrl());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn on_key(&mut self, event: KeyEvent) {
+        if !self.live_input() {
+            return;
+        }
+        let Some(name) = key_code_name(event.physical_key) else {
+            return;
+        };
+        match event.state {
+            ElementState::Pressed => {
+                let arrow = name.starts_with("Arrow");
+                if event.repeat && !arrow {
+                    return;
+                }
+                self.pressed.insert(name.clone());
+                // Digit chords become Ctrl+/Shift+ literals for Input::key / scripts.
+                let key = battle_key_name(&name, self.modifiers);
+                self.game.key(&key);
+            }
+            ElementState::Released => {
+                self.pressed.remove(&name);
+            }
+        }
+    }
+
+    /// Vertical wheel → `ArrowUp` / `ArrowDown` via `Game::key`.
+    /// No public `in_shell`; always forward (battle pans, shell uses the same keys).
+    fn on_wheel(&mut self, delta: MouseScrollDelta) {
+        if !self.live_input() {
+            return;
+        }
+        if let Some(key) = wheel_arrow_key(delta) {
+            self.game.key(key);
+        }
+    }
+
+    /// After a successful present: write `{stem}-f{presented}.png` when planned.
+    fn write_capture_if_needed(&self) -> Result<(), String> {
+        if self.capture_frames.is_empty() {
+            return Ok(());
+        }
+        if !self.capture_frames.contains(&self.presented) {
+            return Ok(());
+        }
+        let Some(base) = self.snapshot.as_ref() else {
+            return Ok(());
+        };
+        write_png(&capture_frame_path(base, self.presented), &self.canvas)
+    }
+}
+
+impl ApplicationHandler for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+
+        let size = adapted_window_size(event_loop, self.measuring());
+        let attrs = Window::default_attributes()
+            .with_title("rera21")
+            .with_inner_size(size);
+        let window = match event_loop.create_window(attrs) {
+            Ok(w) => Arc::new(w),
+            Err(err) => {
+                self.fail(event_loop, format!("create window: {err}"));
+                return;
+            }
+        };
+
+        let inner = window.inner_size();
+        self.surface_w = inner.width;
+        self.surface_h = inner.height;
+
+        let presenter = match Presenter::new(Arc::clone(&window)) {
+            Ok(p) => p,
+            Err(err) => {
+                self.fail(event_loop, err);
+                return;
+            }
+        };
+
+        self.started = Instant::now();
+        self.last_frame = Instant::now();
+        self.window = Some(window);
+        self.presenter = Some(presenter);
+
+        if let Some(window) = self.window.as_ref() {
+            window.request_redraw();
+        }
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        _window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        if self.finished {
+            return;
+        }
+
+        match event {
+            WindowEvent::CloseRequested => {
+                self.finished = true;
+                event_loop.exit();
+            }
+            WindowEvent::Resized(size) => {
+                self.surface_w = size.width;
+                self.surface_h = size.height;
+                if let Some(presenter) = self.presenter.as_mut() {
+                    presenter.resize(size.width, size.height);
+                }
+                if let Some(window) = self.window.as_ref() {
+                    window.request_redraw();
+                }
+            }
+            WindowEvent::Focused(focused) => {
+                if self.measuring() {
+                    // Script / `--frames` runs keep wall time; do not clear
+                    // script-owned drag/keys when the OS steals focus.
+                    self.focused = focused;
+                    if focused {
+                        if let Some(window) = self.window.as_ref() {
+                            window.request_redraw();
+                        }
+                    }
+                } else if focused {
+                    self.focused = true;
+                    // Resume without catching up time spent unfocused.
+                    self.last_frame = Instant::now();
+                    if let Some(window) = self.window.as_ref() {
+                        window.request_redraw();
+                    }
+                } else {
+                    self.focused = false;
+                    self.clear_presses();
+                    self.last_frame = Instant::now();
+                }
+            }
+            WindowEvent::ModifiersChanged(modifiers) => {
+                // Still track OS modifiers; script events carry their own flags.
+                self.modifiers = modifiers.state();
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.on_cursor(position.x, position.y);
+            }
+            WindowEvent::CursorLeft { .. } => {
+                self.cursor_physical = None;
+                if self.live_input() && self.dragging {
+                    self.cancel_drag();
+                }
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                self.on_mouse(state, button);
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                self.on_wheel(delta);
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                self.on_key(event);
+            }
+            WindowEvent::RedrawRequested => {
+                if let Some(window) = self.window.as_ref() {
+                    window.pre_present_notify();
+                }
+                self.render_frame(event_loop);
+            }
+            _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.finished {
+            return;
+        }
+        // Continuous presents while focused (or under --frames). Idle otherwise.
+        if self.focused || self.frames_limit.is_some() {
+            if let Some(window) = self.window.as_ref() {
+                window.request_redraw();
+            }
+        }
+        event_loop.set_control_flow(ControlFlow::Wait);
+    }
+}
+
+/// Measurement / script: fixed 1280×960 **physical** pixels.
+/// Live client: 1280×960 **logical** points (HiDPI-aware), scaled to fit, ≥800×600 when possible.
+fn adapted_window_size(event_loop: &ActiveEventLoop, measuring: bool) -> Size {
+    if measuring {
+        return Size::Physical(PhysicalSize::new(CONTENT_WIDTH, CONTENT_HEIGHT));
+    }
+
+    let (max_w, max_h) = match event_loop.primary_monitor() {
+        Some(monitor) => {
+            let scale = monitor.scale_factor().max(0.1);
+            let size = monitor.size();
+            // Decoration margin in logical points so the window fits the desktop.
+            let max_w = (f64::from(size.width) / scale - 32.0).max(320.0);
+            let max_h = (f64::from(size.height) / scale - 64.0).max(240.0);
+            (max_w, max_h)
+        }
+        None => (f64::from(CONTENT_WIDTH), f64::from(CONTENT_HEIGHT)),
+    };
+    Size::Logical(live_window_logical(max_w, max_h))
+}
+
+/// Largest ≤1280×960 logical 4:3 box that fits; prefer ≥800×600 when the display allows.
+fn live_window_logical(max_w: f64, max_h: f64) -> LogicalSize<f64> {
+    const TARGET_W: f64 = CONTENT_WIDTH as f64;
+    const TARGET_H: f64 = CONTENT_HEIGHT as f64;
+    const MIN_W: f64 = 800.0;
+    const MIN_H: f64 = 600.0;
+
+    let fit = (max_w / TARGET_W).min(max_h / TARGET_H).max(0.0);
+    let mut scale = fit.min(1.0);
+
+    // HiDPI used to open Physical(1280×960) as a tiny logical window; floor at 800×600.
+    if max_w >= MIN_W && max_h >= MIN_H {
+        let min_scale = (MIN_W / TARGET_W).max(MIN_H / TARGET_H);
+        if scale < min_scale {
+            scale = min_scale.min(fit);
+        }
+    }
+
+    if scale <= 0.0 {
+        scale = (max_w / TARGET_W).min(max_h / TARGET_H).max(0.01);
+    }
+
+    LogicalSize::new(TARGET_W * scale, TARGET_H * scale)
+}
+
+/// Map vertical wheel motion to arrow keys. Positive Y → up (winit convention).
+fn wheel_arrow_key(delta: MouseScrollDelta) -> Option<&'static str> {
+    let dy = match delta {
+        MouseScrollDelta::LineDelta(_, y) => f64::from(y),
+        MouseScrollDelta::PixelDelta(pos) => pos.y,
+    };
+    if dy > 0.0 {
+        Some("ArrowUp")
+    } else if dy < 0.0 {
+        Some("ArrowDown")
+    } else {
+        None
+    }
+}
+
+fn key_code_name(physical: PhysicalKey) -> Option<String> {
+    match physical {
+        PhysicalKey::Code(code) => Some(format!("{code:?}")),
+        PhysicalKey::Unidentified(_) => None,
+    }
+}
+
+/// Map physical Digit + modifiers to `Ctrl+DigitN` / `Shift+DigitN` / `DigitN`.
+/// Other keys keep their winit Debug name. Ctrl wins over Shift when both held.
+fn battle_key_name(physical_name: &str, modifiers: ModifiersState) -> String {
+    if physical_name.starts_with("Digit") {
+        if modifiers.control_key() {
+            return format!("Ctrl+{physical_name}");
+        }
+        if modifiers.shift_key() {
+            return format!("Shift+{physical_name}");
+        }
+    }
+    physical_name.to_string()
+}
+
+fn write_png(path: &Path, canvas: &Canvas) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| format!("snapshot mkdir: {e}"))?;
+        }
+    }
+    let file = fs::File::create(path).map_err(|e| format!("snapshot create: {e}"))?;
+    let mut encoder = png::Encoder::new(file, canvas.w as u32, canvas.h as u32);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder
+        .write_header()
+        .map_err(|e| format!("snapshot header: {e}"))?;
+    writer
+        .write_image_data(&canvas.pixels)
+        .map_err(|e| format!("snapshot data: {e}"))?;
+    writer
+        .finish()
+        .map_err(|e| format!("snapshot finish: {e}"))?;
+    Ok(())
+}
+
+/// Sibling of `--snapshot`: `{stem}-f{frame}.png` in the same directory.
+fn capture_frame_path(snapshot: &Path, frame: u32) -> PathBuf {
+    let parent = snapshot.parent().unwrap_or_else(|| Path::new(""));
+    let stem = snapshot
+        .file_stem()
+        .map(|s| s.to_string_lossy())
+        .unwrap_or_default();
+    parent.join(format!("{stem}-f{frame}.png"))
+}
+
+/// Unique capture frames when `--frames`/`--script`/`--snapshot` are all set; else empty.
+/// Duplicate same-frame lines merge; more than 32 unique frames is an error.
+fn plan_capture_frames(
+    script: &[ScriptEvent],
+    has_frames: bool,
+    has_snapshot: bool,
+) -> Result<HashSet<u32>, String> {
+    if !has_frames || !has_snapshot {
+        return Ok(HashSet::new());
+    }
+    let mut frames = HashSet::new();
+    for event in script {
+        if event.kind != ScriptKind::Capture {
+            continue;
+        }
+        frames.insert(event.frame);
+        if frames.len() > 32 {
+            return Err("capture allows at most 32 frames".into());
+        }
+    }
+    Ok(frames)
+}
+
+/// Wall delta applied to the sim: measuring runs ignore focus; normal play freezes.
+fn frame_delta_ms(focused: bool, measuring: bool, wall_ms: f64) -> f64 {
+    if focused || measuring { wall_ms } else { 0.0 }
+}
+
+fn print_run_report(
+    frames: u32,
+    resolution_w: u32,
+    resolution_h: u32,
+    elapsed_ms: f64,
+    tick: u32,
+    frame_ms: &[f64],
+) {
+    let fps = if elapsed_ms > 0.0 {
+        f64::from(frames) * 1000.0 / elapsed_ms
+    } else {
+        0.0
+    };
+    let p95 = percentile_ms(frame_ms, 0.95);
+    let (sample_lo, sample_hi) = p95_sample_range(frame_ms.len());
+    println!(
+        "frames={frames} resolution={resolution_w}x{resolution_h} elapsed_ms={elapsed_ms:.3} \
+         tick={tick} fps={fps:.3} p95_ms={p95:.3} p95_samples={sample_lo}..{sample_hi}"
+    );
+}
+
+/// Inclusive-exclusive index range of samples feeding p95 (`0..n`, empty → `0..0`).
+fn p95_sample_range(sample_count: usize) -> (usize, usize) {
+    (0, sample_count)
+}
+
+fn percentile_ms(samples: &[f64], p: f64) -> f64 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let mut sorted = samples.to_vec();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let rank = (p * sorted.len() as f64).ceil() as usize;
+    let idx = rank.saturating_sub(1).min(sorted.len() - 1);
+    sorted[idx]
+}
+
+fn load_script(path: &Path) -> Result<Vec<ScriptEvent>, String> {
+    let text = fs::read_to_string(path).map_err(|e| format!("script read: {e}"))?;
+    parse_script(&text)
+}
+
+fn parse_script(text: &str) -> Result<Vec<ScriptEvent>, String> {
+    let mut events = Vec::new();
+    for (line_no, raw) in text.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let event =
+            parse_script_line(line).map_err(|e| format!("script line {}: {e}", line_no + 1))?;
+        events.push(event);
+    }
+    events.sort_by_key(|e| e.frame);
+    Ok(events)
+}
+
+fn parse_script_line(line: &str) -> Result<ScriptEvent, String> {
+    let mut parts = line.split_whitespace();
+    let frame_tok = parts.next().ok_or_else(|| "missing frame".to_string())?;
+    let frame: u32 = frame_tok
+        .parse()
+        .map_err(|_| format!("invalid frame '{frame_tok}'"))?;
+    let action = parts.next().ok_or_else(|| "missing action".to_string())?;
+
+    match action {
+        "report" => {
+            if parts.next().is_some() {
+                return Err("report takes no arguments".into());
+            }
+            Ok(ScriptEvent {
+                frame,
+                kind: ScriptKind::Report,
+            })
+        }
+        "capture" => {
+            // No script-supplied path: output is derived from `--snapshot` only.
+            if parts.next().is_some() {
+                return Err("capture takes no arguments".into());
+            }
+            Ok(ScriptEvent {
+                frame,
+                kind: ScriptKind::Capture,
+            })
+        }
+        "key" => {
+            let key = parts
+                .next()
+                .ok_or_else(|| "key requires KeyCode name".to_string())?;
+            if parts.next().is_some() {
+                return Err("key takes a single KeyCode name".into());
+            }
+            if key.is_empty() || key.starts_with('-') {
+                return Err(format!("invalid key '{key}'"));
+            }
+            Ok(ScriptEvent {
+                frame,
+                kind: ScriptKind::Key(key.to_string()),
+            })
+        }
+        "move" | "down" | "up" | "right" => {
+            let x_tok = parts.next().ok_or_else(|| format!("{action} requires x"))?;
+            let y_tok = parts.next().ok_or_else(|| format!("{action} requires y"))?;
+            let x: i32 = x_tok.parse().map_err(|_| format!("invalid x '{x_tok}'"))?;
+            let y: i32 = y_tok.parse().map_err(|_| format!("invalid y '{y_tok}'"))?;
+            let mut shift = false;
+            let mut ctrl = false;
+            for flag in parts {
+                match flag {
+                    "shift" => shift = true,
+                    "ctrl" => ctrl = true,
+                    other => return Err(format!("unknown pointer flag '{other}'")),
+                }
+            }
+            Ok(ScriptEvent {
+                frame,
+                kind: ScriptKind::Pointer {
+                    action: action.to_string(),
+                    x,
+                    y,
+                    shift,
+                    ctrl,
+                },
+            })
+        }
+        other => Err(format!("unknown action '{other}'")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_script_accepts_pointer_key_report() {
+        let script = parse_script(
+            "\
+0 move 10 20
+0 down 10 20 shift
+1 up 11 21 shift ctrl
+2 right 0 0
+3 key KeyD
+4 report
+",
+        )
+        .unwrap();
+        assert_eq!(script.len(), 6);
+        assert_eq!(script[0].frame, 0);
+        assert!(matches!(
+            &script[0].kind,
+            ScriptKind::Pointer {
+                action,
+                x: 10,
+                y: 20,
+                shift: false,
+                ctrl: false
+            } if action == "move"
+        ));
+        assert!(matches!(
+            &script[1].kind,
+            ScriptKind::Pointer {
+                action,
+                shift: true,
+                ctrl: false,
+                ..
+            } if action == "down"
+        ));
+        assert!(matches!(
+            &script[2].kind,
+            ScriptKind::Pointer {
+                action,
+                shift: true,
+                ctrl: true,
+                ..
+            } if action == "up"
+        ));
+        assert!(matches!(&script[4].kind, ScriptKind::Key(k) if k == "KeyD"));
+        assert!(matches!(&script[5].kind, ScriptKind::Report));
+    }
+
+    #[test]
+    fn parse_script_rejects_illegal_lines() {
+        assert!(parse_script("x move 1 2").is_err());
+        assert!(parse_script("0 jump 1 2").is_err());
+        assert!(parse_script("0 down 1").is_err());
+        assert!(parse_script("0 key").is_err());
+        assert!(parse_script("0 key KeyD extra").is_err());
+        assert!(parse_script("0 report now").is_err());
+        assert!(parse_script("0 move 1 2 alt").is_err());
+    }
+
+    #[test]
+    fn parse_script_accepts_capture() {
+        let script = parse_script("18 capture\n4 report\n18 capture\n").unwrap();
+        assert_eq!(script.len(), 3);
+        assert_eq!(script[0].frame, 4);
+        assert!(matches!(script[0].kind, ScriptKind::Report));
+        assert_eq!(script[1].frame, 18);
+        assert!(matches!(script[1].kind, ScriptKind::Capture));
+        assert_eq!(script[2].frame, 18);
+        assert!(matches!(script[2].kind, ScriptKind::Capture));
+    }
+
+    #[test]
+    fn parse_script_rejects_capture_path() {
+        assert!(parse_script("18 capture out.png").is_err());
+        assert!(parse_script("0 capture ./shots/a.png").is_err());
+        assert!(parse_script("1 capture extra").is_err());
+    }
+
+    #[test]
+    fn capture_frame_path_uses_stem_beside_snapshot() {
+        assert_eq!(
+            capture_frame_path(Path::new("out.png"), 18),
+            PathBuf::from("out-f18.png")
+        );
+        assert_eq!(
+            capture_frame_path(Path::new("artifacts/shot.png"), 0),
+            PathBuf::from("artifacts/shot-f0.png")
+        );
+        assert_eq!(
+            capture_frame_path(Path::new("/tmp/menu.png"), 7),
+            PathBuf::from("/tmp/menu-f7.png")
+        );
+    }
+
+    #[test]
+    fn plan_capture_merges_duplicates_caps_at_32_and_needs_flags() {
+        let script = parse_script("1 capture\n1 capture\n2 capture\n").unwrap();
+        let planned = plan_capture_frames(&script, true, true).unwrap();
+        assert_eq!(planned.len(), 2);
+        assert!(planned.contains(&1));
+        assert!(planned.contains(&2));
+        assert!(
+            plan_capture_frames(&script, false, true)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            plan_capture_frames(&script, true, false)
+                .unwrap()
+                .is_empty()
+        );
+
+        let mut many = String::new();
+        for frame in 0..33u32 {
+            many.push_str(&format!("{frame} capture\n"));
+        }
+        let too_many = parse_script(&many).unwrap();
+        assert!(plan_capture_frames(&too_many, true, true).is_err());
+        let ok32 = parse_script(
+            &(0..32u32)
+                .map(|f| format!("{f} capture"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .unwrap();
+        assert_eq!(plan_capture_frames(&ok32, true, true).unwrap().len(), 32);
+    }
+
+    #[test]
+    fn parse_script_sorts_by_zero_based_frame() {
+        let script = parse_script("2 report\n0 key KeyA\n1 move 1 2\n").unwrap();
+        assert_eq!(
+            script.iter().map(|e| e.frame).collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
+    }
+
+    #[test]
+    fn percentile_p95_matches_nearest_rank() {
+        let samples = [10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0, 90.0, 100.0];
+        assert_eq!(percentile_ms(&samples, 0.95), 100.0);
+        assert_eq!(percentile_ms(&[], 0.95), 0.0);
+        assert_eq!(percentile_ms(&[7.0], 0.95), 7.0);
+    }
+
+    #[test]
+    fn p95_sample_range_is_zero_based_half_open() {
+        assert_eq!(p95_sample_range(0), (0, 0));
+        assert_eq!(p95_sample_range(12), (0, 12));
+    }
+
+    #[test]
+    fn frame_delta_advances_when_measuring_even_if_unfocused() {
+        assert_eq!(frame_delta_ms(false, true, 16.5), 16.5);
+        assert_eq!(frame_delta_ms(true, true, 16.5), 16.5);
+        assert_eq!(frame_delta_ms(false, false, 16.5), 0.0);
+        assert_eq!(frame_delta_ms(true, false, 16.5), 16.5);
+    }
+
+    #[test]
+    fn key_code_debug_names_match_winit() {
+        use winit::keyboard::KeyCode;
+        assert_eq!(
+            key_code_name(PhysicalKey::Code(KeyCode::KeyD)).as_deref(),
+            Some("KeyD")
+        );
+        assert_eq!(
+            key_code_name(PhysicalKey::Code(KeyCode::ArrowLeft)).as_deref(),
+            Some("ArrowLeft")
+        );
+    }
+
+    #[test]
+    fn battle_key_maps_digit_chords_and_scripts_accept_literals() {
+        let none = ModifiersState::empty();
+        let mut ctrl = ModifiersState::empty();
+        ctrl.set(ModifiersState::CONTROL, true);
+        let mut shift = ModifiersState::empty();
+        shift.set(ModifiersState::SHIFT, true);
+        let mut both = ModifiersState::empty();
+        both.set(ModifiersState::CONTROL, true);
+        both.set(ModifiersState::SHIFT, true);
+
+        assert_eq!(battle_key_name("Digit1", none), "Digit1");
+        assert_eq!(battle_key_name("Digit1", ctrl), "Ctrl+Digit1");
+        assert_eq!(battle_key_name("Digit1", shift), "Shift+Digit1");
+        assert_eq!(
+            battle_key_name("Digit1", both),
+            "Ctrl+Digit1",
+            "Ctrl wins over Shift"
+        );
+        assert_eq!(battle_key_name("KeyT", ctrl), "KeyT");
+
+        let script = parse_script("0 key Ctrl+Digit1\n1 key Shift+Digit9\n2 key Digit0\n").unwrap();
+        assert!(matches!(&script[0].kind, ScriptKind::Key(k) if k == "Ctrl+Digit1"));
+        assert!(matches!(&script[1].kind, ScriptKind::Key(k) if k == "Shift+Digit9"));
+        assert!(matches!(&script[2].kind, ScriptKind::Key(k) if k == "Digit0"));
+    }
+
+    #[test]
+    fn wheel_vertical_maps_to_arrow_keys() {
+        assert_eq!(
+            wheel_arrow_key(MouseScrollDelta::LineDelta(0.0, 1.0)),
+            Some("ArrowUp")
+        );
+        assert_eq!(
+            wheel_arrow_key(MouseScrollDelta::LineDelta(0.0, -1.0)),
+            Some("ArrowDown")
+        );
+        assert_eq!(wheel_arrow_key(MouseScrollDelta::LineDelta(3.0, 0.0)), None);
+        assert_eq!(
+            wheel_arrow_key(MouseScrollDelta::PixelDelta(
+                winit::dpi::PhysicalPosition::new(0.0, 12.0)
+            )),
+            Some("ArrowUp")
+        );
+        assert_eq!(
+            wheel_arrow_key(MouseScrollDelta::PixelDelta(
+                winit::dpi::PhysicalPosition::new(0.0, -4.0)
+            )),
+            Some("ArrowDown")
+        );
+    }
+
+    #[test]
+    fn live_window_prefers_canvas_logical_and_floors_at_800x600() {
+        let full = live_window_logical(1920.0, 1200.0);
+        assert_eq!(full.width, 1280.0);
+        assert_eq!(full.height, 960.0);
+
+        // Same 4:3 as the canvas: largest fit stays ≥800×600 when the display allows.
+        let tight = live_window_logical(900.0, 700.0);
+        assert!((tight.width - 900.0).abs() < 0.01);
+        assert!((tight.height - 675.0).abs() < 0.01);
+        assert!(tight.width >= 800.0 && tight.height >= 600.0);
+
+        let tiny = live_window_logical(640.0, 480.0);
+        assert!(tiny.width <= 640.0 + 0.01);
+        assert!(tiny.height <= 480.0 + 0.01);
+        assert!((tiny.width / tiny.height - 1280.0 / 960.0).abs() < 0.001);
+    }
+}

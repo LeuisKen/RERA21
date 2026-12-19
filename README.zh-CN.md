@@ -4,7 +4,7 @@
 
 **rera21 是 RA2WEB 用 Rust 开发的开源即时战略（RTS）游戏引擎，采用 MIT 许可证，面向原生客户端和浏览器。** 我们以《红色警戒2》（红警2，RA2）和《红色警戒2：尤里的复仇》（YR）为体验标杆。我们的目标是让你在超大地图上同时调动多支部队时，操作依然跟手、画面保持流畅，所有玩家看到的战局始终一致。
 
-**现在能玩吗？** 目前还不能开局游玩。现阶段可以测试原生端和 WebAssembly（Wasm）端的启动接口，运行 Rust 空间查询基准，也可以试用静态 GLB 模型导入与双视角渲染。
+**现在能玩吗？** macOS 原生客户端已可试玩遭遇战。请使用自己拥有或获准使用的游戏资源。战役支持仍在开发，线上对战尚未开放。
 
 ## 可以用 rera21 做商业游戏吗？
 
@@ -40,15 +40,26 @@
 
 请在 PR 或 Issue 里留下你希望展示的名字或昵称。如果你在其他地方介绍了项目，可以[把链接或简短说明发给我们](https://github.com/ra2web/rera21/issues/new?title=贡献者署名)。我们会在项目致谢中写明你的名字和所做的贡献。希望匿名也可以告诉我们。
 
-## 如何在本地运行？
+## 在 macOS 上运行原生客户端
 
-准备 Git、[rustup](https://rustup.rs/)、Node.js 22 或更新版本以及 POSIX shell。在仓库根目录运行以下命令。[工具链配置](rust-toolchain.toml)会选择稳定版 Rust、Clippy、rustfmt 和 Wasm 编译目标。检查使用合成数据，无需安装游戏。
+安装 [rustup](https://rustup.rs/)，在仓库根目录执行以下命令。将最后一行的路径换成游戏资源所在的文件夹。仓库不包含商业游戏素材。
 
-```sh
+~~~sh
 cargo fetch --locked
-./tools/check.sh
-cargo bench --locked -p rera21-sim --bench spatial
-```
+./tools/desktop.sh --help
+./tools/desktop.sh --assets "/path/to/game" --profile yuri
+~~~
+
+可以将配置名换为 `ra2`，或添加 `--direct` 跳过大厅。首次启动会编译客户端。
+
+### 怎样快速检查 Rust 代码？
+
+第一条命令只扫描源码。第二条命令做类型和 lint 检查，可能生成依赖缓存。完整检查用 `./tools/check.sh`，需要 Node.js 22 或更新版本。
+
+~~~sh
+./tools/check-desktop.sh --source-only
+cargo clippy --locked --offline --release --no-deps --all-targets -j1 -p rera21-sim -p rera21-match -p rera21-desktop -- -D warnings
+~~~
 
 ### 第一阶段会交付什么？
 
@@ -62,7 +73,7 @@ cargo run --locked -p rera21-render-wgpu --features preview --example world
 
 ### 如何切换 RA2 和尤里的复仇？
 
-[游戏注册表](crates/profiles/src/lib.rs)提供 `ra2` 和 `yuri` 两项配置，复用经典 RTS 模块。平台可先查询列表，再用 v2 的 profileId 按局选择。原有 v1 默认为 Yuri，返回格式不变。其他类型的游戏可以定义自己的启动选项和会话数据。当前可校验参数、运行合成探针，正式资源挂载与对局尚在开发。
+[游戏注册表](crates/profiles/src/lib.rs)提供 `ra2` 和 `yuri` 两项配置，复用经典 RTS 模块。平台可先查询列表，再用 v2 的 profileId 按局选择。原有 v1 默认为 Yuri，返回格式不变。其他类型的游戏可以定义自己的启动选项和会话数据。独立启动接口可校验参数并运行合成探针，在线对局仍在开发。
 
 ```sh
 cargo run --locked -p rera21-match -- --list-profiles

@@ -1,0 +1,2004 @@
+//! Native desktop match shell: menu ↔ battle, clocked steps, input routing, report.
+
+mod camera;
+mod chrono;
+mod startup;
+mod target_lines;
+
+use crate::art::Art;
+use crate::canvas::Canvas;
+use crate::config::{Config, Setup};
+use crate::decor::Decor;
+use crate::fog::Fog;
+use crate::hud::Hud;
+use crate::input::{Input, Mode};
+use crate::library::Library;
+use crate::menu::Menu;
+use crate::menu::loading::LoadingScreen;
+use crate::motion::{Motion, Pose};
+use crate::scene;
+use crate::terrain::Terrain;
+use camera::CampaignCamera;
+use chrono::ChronoScreen;
+use rera21_match::battle::{
+    BattleResponse, BattleSession, Card, Current, QueueView, Request, UnitDto,
+};
+use rera21_match::clock::BattleClock;
+use startup::{Parts, Startup};
+use std::collections::BTreeMap;
+use std::time::Instant;
+use target_lines::{DrawView, TargetLines};
+
+const BATTLE_W: i32 = 1112;
+const BATTLE_H: i32 = 960;
+const CAM_ORIGIN_X: i32 = 556;
+const CAM_ORIGIN_Y: i32 = 480;
+#[cfg(test)]
+const TILE_HALF_W: i32 = 30;
+#[cfg(test)]
+const TILE_HALF_H: i32 = 15;
+const EDGE_PX: i32 = 28;
+const EDGE_SPEED: f64 = 0.55;
+const CAM_KEY_STEP: i32 = 48;
+const MAX_STEP_BATCH: u32 = 8;
+const REPORT_UNITS: usize = 30;
+const MAX_SPEED: u32 = 9;
+const BAR_Y0: i32 = 928;
+/// Bottommost pixels that still allow downward edge-pan over bar buttons.
+const BAR_EDGE_DOWN_PX: i32 = 3;
+
+/// Where the active left-button gesture began (blocks cross-HUD misfires).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PressOrigin {
+    Field,
+    Hud,
+    /// Battlefield bottom command strip (`0..1112`, `928..960`).
+    Bar,
+}
+
+/// Orchestrates library, menu, battle session, HUD, motion, and the battle clock.
+pub struct Game {
+    pub quit: bool,
+    cfg: Config,
+    lib: Library,
+    /// Absent in `--direct` and while a battle is loaded (frees movie/skin resources).
+    menu: Option<Menu>,
+    /// `None` until the first pointer event — avoids edge-pan from the (0,0) default.
+    hover: Option<(i32, i32)>,
+    message: Option<String>,
+    session: Option<BattleSession>,
+    land: Option<Terrain>,
+    state: Option<BattleResponse>,
+    art: Option<Art>,
+    /// Map overlays / terrain objects; cleared on leave / reopen.
+    decor: Option<Decor>,
+    /// Viewport shroud; reset with `Default` on leave / reopen.
+    fog: Fog,
+    input: Input,
+    motion: Motion,
+    hud: Hud,
+    /// Bottom command bar; loaded after `select_side`, released on leave.
+    bar: Option<crate::bottom::Bar>,
+    clock: BattleClock,
+    cam: (i32, i32),
+    /// Precomputed camera clamp range `(min, max)`; equal ends lock to map center.
+    cam_lim: ((i32, i32), (i32, i32)),
+    /// True when launched with `--direct` (return-to-menu becomes quit).
+    direct: bool,
+    press_origin: Option<PressOrigin>,
+    /// Drop the next `frame` dt so load/menu rebuild wall time does not jump the clock.
+    skip_frame_dt: bool,
+    /// `paused` snapshot taken when the in-battle menu opens; restored on leave.
+    pause_held: bool,
+    /// Menu→battle staged load; absent for `--direct` and after delivery.
+    startup: Option<Startup>,
+    /// Selected-unit Move/Attack overlays; cleared on leave / reopen.
+    target_lines: TargetLines,
+    /// Action 127 chrono screen overlay; released on leave / reopen / idle.
+    chrono: ChronoScreen,
+    /// Campaign cues 48 / 112; cleared on leave / reopen.
+    script_cam: CampaignCamera,
+}
+
+impl Game {
+    /// Open assets; `--direct` starts a battle immediately or fails clearly.
+    pub fn new(cfg: Config) -> Result<Self, String> {
+        let lib = Library::open(&cfg.roots, &cfg.profile)?;
+        let direct = cfg.direct;
+        // Direct mode never builds a Menu (avoids starting the backdrop decoder).
+        let menu = if direct {
+            None
+        } else {
+            Some(Menu::new(&lib, &cfg))
+        };
+        let mut clock = BattleClock::default();
+        clock.set_local_speed(cfg.speed);
+        let mut game = Self {
+            quit: false,
+            cfg,
+            lib,
+            menu,
+            hover: None,
+            message: None,
+            session: None,
+            land: None,
+            state: None,
+            art: None,
+            decor: None,
+            fog: Fog::default(),
+            input: Input::default(),
+            motion: Motion::default(),
+            hud: Hud::default(),
+            bar: None,
+            clock,
+            cam: (0_i32, 0_i32),
+            cam_lim: ((0_i32, 0_i32), (0_i32, 0_i32)),
+            direct,
+            press_origin: None,
+            skip_frame_dt: false,
+            pause_held: false,
+            startup: None,
+            target_lines: TargetLines::default(),
+            chrono: ChronoScreen::default(),
+            script_cam: CampaignCamera::default(),
+        };
+        if game.direct {
+            game.begin_battle()
+                .map_err(|e| format!("direct start failed: {e}"))?;
+        }
+        Ok(game)
+    }
+
+    /// Pointer actions: `"move"` / `"down"` / `"up"` / `"right"`.
+    pub fn pointer(&mut self, action: &str, x: i32, y: i32, shift: bool, ctrl: bool) {
+        self.hover = Some((x, y));
+        if self.is_loading() {
+            // Loading blocks menu and battlefield input.
+            self.press_origin = None;
+            return;
+        }
+        if self.in_shell() {
+            self.press_origin = None;
+            self.shell_pointer(action, x, y);
+            return;
+        }
+
+        let zone = pointer_zone(x, y, self.hud.menu);
+        let block_field = self.hud.menu || self.hud.paused;
+
+        match action {
+            "move" => {
+                if zone == PressOrigin::Field && !block_field {
+                    self.input.motion(x, y);
+                } else {
+                    self.input.hover = (x, y);
+                    // Crossing into HUD / bar / overlay mid-drag: drop the marquee paint.
+                    if self.press_origin == Some(PressOrigin::Field) {
+                        self.input.drag = None;
+                    }
+                }
+            }
+            "down" => {
+                if block_field && zone == PressOrigin::Field {
+                    // Pause / menu must not start a battlefield gesture.
+                    self.press_origin = None;
+                } else if zone == PressOrigin::Hud {
+                    // Drop any prior field press/marquee; selection/mode are preserved.
+                    self.abort_field_gesture();
+                    self.press_origin = Some(PressOrigin::Hud);
+                } else if zone == PressOrigin::Bar {
+                    // Bottom strip is its own origin — no field/HUD cross-fire.
+                    self.abort_field_gesture();
+                    self.press_origin = Some(PressOrigin::Bar);
+                } else {
+                    self.press_origin = Some(PressOrigin::Field);
+                    self.input.down(x, y);
+                }
+            }
+            "up" => {
+                let origin = self.press_origin.take();
+                match origin {
+                    Some(PressOrigin::Field) if zone == PressOrigin::Field && !block_field => {
+                        self.field_up(x, y, shift, ctrl);
+                    }
+                    Some(PressOrigin::Field) => {
+                        // Field → HUD / bar / overlay / pause: no button, no leftover drag.
+                        self.abort_field_gesture();
+                    }
+                    Some(PressOrigin::Hud) if zone == PressOrigin::Hud => {
+                        self.hud_pointer(x, y);
+                    }
+                    Some(PressOrigin::Hud) => {
+                        // HUD → field/bar: no select / move (and no HUD click).
+                    }
+                    Some(PressOrigin::Bar) if zone == PressOrigin::Bar => {
+                        self.bar_pointer(x, y, ctrl);
+                    }
+                    Some(PressOrigin::Bar) => {
+                        // Bar → field/HUD: consume without firing a command.
+                    }
+                    None => {
+                        // Spurious release: still clear any stale marquee.
+                        self.input.drag = None;
+                    }
+                }
+            }
+            "right" => {
+                self.press_origin = None;
+                let zone = pointer_zone(x, y, self.hud.menu);
+                if zone == PressOrigin::Hud {
+                    // Sidebar production pause/cancel; empty chrome consumes — no ground order.
+                    // Preserve selection (and Place unless cancel matches the placing type).
+                    self.abort_field_gesture();
+                    let req = self.hud.right_click(x, y, &mut self.input);
+                    if let Some(req) = req {
+                        self.dispatch(req);
+                    }
+                } else if zone == PressOrigin::Bar {
+                    // Bottom chrome consumes right-click; still exit targeting modes.
+                    self.abort_field_gesture();
+                    self.input.cancel();
+                } else {
+                    // Battlefield: exit modes / clear selection — never ground-move.
+                    self.input.cancel();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Keyboard: winit `KeyCode` Debug text (`Escape`, `Equal`, `KeyD`, …).
+    pub fn key(&mut self, key: &str) {
+        if self.is_loading() {
+            return;
+        }
+        if self.in_shell() {
+            self.shell_key(key);
+            return;
+        }
+        match key {
+            "Escape" => self.on_escape(),
+            "Equal" | "NumpadEqual" => self.adjust_speed(1),
+            "Minus" | "NumpadSubtract" => self.adjust_speed(-1),
+            // screen = world − cam + offset → ArrowRight / down increase cam.
+            "ArrowLeft" => self.pan_cam(-CAM_KEY_STEP, 0),
+            "ArrowRight" => self.pan_cam(CAM_KEY_STEP, 0),
+            "ArrowUp" => self.pan_cam(0, -CAM_KEY_STEP),
+            "ArrowDown" => self.pan_cam(0, CAM_KEY_STEP),
+            // H: jump camera to own MCV / base; selection and modes stay intact.
+            "KeyH" => self.focus_player_base_cam(),
+            _ => {
+                if self.hud.menu || self.hud.paused {
+                    return;
+                }
+                let req = {
+                    let Some(state) = self.state.as_ref() else {
+                        return;
+                    };
+                    self.input.key(key, state)
+                };
+                if let Some(req) = req {
+                    self.dispatch(req);
+                }
+            }
+        }
+    }
+
+    /// Advance the clock, step the sim in batches of ≤8, then draw.
+    pub fn frame(&mut self, dt_ms: f64, c: &mut Canvas) {
+        let dt_ms = if self.skip_frame_dt {
+            self.skip_frame_dt = false;
+            0.0
+        } else {
+            dt_ms
+        };
+
+        if self.is_loading() {
+            self.frame_loading(c);
+            return;
+        }
+
+        if self.in_shell() {
+            c.clear([12, 14, 22, 255]);
+            let load_ready = if let Some(menu) = self.menu.as_mut() {
+                if menu.quit {
+                    self.quit = true;
+                }
+                menu.draw(c, &self.cfg, self.hover.unwrap_or((0, 0)));
+                // Setup ExitOut finished: one-shot signal for queue_menu_load.
+                menu.take_load_ready()
+            } else {
+                false
+            };
+            if load_ready {
+                self.queue_menu_load();
+                self.frame_loading(c);
+                return;
+            }
+            if let Some(msg) = self.message.as_deref() {
+                c.text(msg, 24, 920, 14, [255, 180, 120, 255]);
+            }
+            return;
+        }
+
+        let cam_dt = if dt_ms.is_finite() && dt_ms > 0.0 {
+            dt_ms.min(100.0)
+        } else {
+            0.0
+        };
+        // Unfocused frames pass dt_ms == 0; no hover yet → no edge pan.
+        if !self.hud.menu && !self.hud.paused && cam_dt > 0.0 {
+            self.apply_edge_scroll(cam_dt);
+        }
+
+        let running = !self.hud.paused && !self.hud.menu;
+        let steps = self.clock.advance(dt_ms, running, false);
+        if steps > 0 {
+            self.run_steps(steps);
+        }
+
+        // Mission camera cues: wall-clock only; never advances BattleClock.
+        if !self.hud.menu {
+            self.apply_script_camera(cam_dt);
+        }
+
+        self.draw_battle(c);
+    }
+
+    pub fn tick(&self) -> u32 {
+        match self.state.as_ref() {
+            Some(BattleResponse::State { tick, .. }) => *tick,
+            _ => 0,
+        }
+    }
+
+    /// Single-line acceptance JSON; built only here (never on the hot path).
+    pub fn report(&self) -> String {
+        let tick = self.tick();
+        let speed = if self.in_shell() || self.is_loading() {
+            self.cfg.speed
+        } else {
+            self.clock.speed()
+        };
+        let paused = self.hud.paused;
+        let menu = self.in_shell() || self.is_loading() || self.hud.menu;
+        let hud_menu = self.hud.menu;
+        let selected = &self.input.selected;
+        let mode = mode_json(&self.input.mode);
+        let message = match self.message.as_deref() {
+            Some(m) => serde_json::json!(m),
+            None => serde_json::Value::Null,
+        };
+        let (battle_credits, winner, unit_rows, visible_sides) = self.report_battle_fields();
+        let (vision, production, catalog) = self.report_acceptance_fields();
+        let page = self.report_page();
+        let seats = report_seats(&self.cfg.setup);
+        let credits = if self.in_shell() || self.is_loading() {
+            self.cfg.setup.credits
+        } else {
+            battle_credits
+        };
+        let transitioning = self.menu.as_ref().map(Menu::transitioning).unwrap_or(false);
+        let loading_percent = match self.startup.as_ref() {
+            Some(s) => serde_json::json!(s.percent),
+            None => serde_json::Value::Null,
+        };
+        let value = serde_json::json!({
+            "tick": tick,
+            "speed": speed,
+            "paused": paused,
+            "menu": menu,
+            "hud_menu": hud_menu,
+            "mode": mode,
+            "message": message,
+            "selected": selected,
+            "credits": credits,
+            "cam": [self.cam.0, self.cam.1],
+            "winner": winner,
+            "units": unit_rows,
+            "vision": vision,
+            "production": production,
+            "catalog": catalog,
+            "page": page,
+            "map": self.cfg.map,
+            "unitCount": self.cfg.setup.unit_count,
+            "faction": self.cfg.faction,
+            "flags": self.cfg.setup.flags,
+            "seats": seats,
+            "visibleSides": visible_sides,
+            "transitioning": transitioning,
+            "loadingPercent": loading_percent,
+        });
+        serde_json::to_string(&value).unwrap_or_else(|_| {
+            "{\"tick\":0,\"speed\":0,\"paused\":false,\"menu\":true,\"hud_menu\":false,\"mode\":\"normal\",\"message\":null,\"selected\":[],\"credits\":0,\"cam\":[0,0],\"winner\":null,\"units\":[],\"vision\":null,\"production\":[],\"catalog\":[],\"page\":\"main\",\"map\":\"\",\"unitCount\":0,\"faction\":0,\"flags\":[true,true,true,true,true],\"seats\":[],\"visibleSides\":{},\"transitioning\":false,\"loadingPercent\":null}".into()
+        })
+    }
+}
+
+impl Game {
+    fn in_shell(&self) -> bool {
+        self.session.is_none() && self.startup.is_none()
+    }
+
+    fn is_loading(&self) -> bool {
+        self.startup.is_some()
+    }
+
+    fn report_page(&self) -> &str {
+        if self.is_loading() {
+            return "loading";
+        }
+        if !self.in_shell() {
+            return "battle";
+        }
+        match self.menu.as_ref() {
+            Some(menu) => menu.page(),
+            None => "main",
+        }
+    }
+
+    fn shell_pointer(&mut self, action: &str, x: i32, y: i32) {
+        let start = {
+            let Some(menu) = self.menu.as_mut() else {
+                return;
+            };
+            let start = menu.pointer(action, x, y, &mut self.cfg);
+            if menu.quit {
+                self.quit = true;
+                return;
+            }
+            // Instant start (no sheets / campaign) or ExitOut already complete.
+            start || menu.take_load_ready()
+        };
+        if start {
+            self.queue_menu_load();
+        }
+    }
+
+    fn shell_key(&mut self, key: &str) {
+        let start = {
+            let Some(menu) = self.menu.as_mut() else {
+                return;
+            };
+            let start = menu.key(key, &mut self.cfg);
+            if menu.quit {
+                self.quit = true;
+                return;
+            }
+            start || menu.take_load_ready()
+        };
+        if start {
+            self.queue_menu_load();
+        }
+    }
+
+    /// Menu start: build loading screen at 0%/3%; real work runs in [`Self::frame`].
+    fn queue_menu_load(&mut self) {
+        let screen = {
+            let Some(menu) = self.menu.as_ref() else {
+                if let Err(err) = self.begin_battle() {
+                    self.message = Some(err);
+                }
+                return;
+            };
+            LoadingScreen::new(&self.lib, &self.cfg, menu)
+        };
+        self.startup = Some(Startup::begin(screen, self.cfg.campaign));
+        self.message = None;
+        self.press_origin = None;
+    }
+
+    /// `--direct` (and fallback) sync path using the same stage helpers.
+    fn begin_battle(&mut self) -> Result<(), String> {
+        let parts = startup::prepare_sync(&mut self.lib, &self.cfg)?;
+        self.deliver_parts(parts);
+        Ok(())
+    }
+
+    fn deliver_parts(&mut self, parts: Parts) {
+        let Parts {
+            land,
+            session,
+            state,
+            decor,
+            art,
+            fog,
+            motion,
+            input,
+            hud,
+            bar,
+        } = parts;
+        let lim = land.camera_limits(CAM_ORIGIN_X * 2, CAM_ORIGIN_Y * 2);
+        let mut cam = center_camera(&land, &state);
+        cam = clamp_cam(lim, cam);
+        self.clock.set_local_speed(self.cfg.speed);
+        self.clock.reset();
+        self.land = Some(land);
+        self.session = Some(session);
+        self.state = Some(state);
+        self.decor = Some(decor);
+        self.fog = fog;
+        self.motion = motion;
+        self.input = input;
+        self.hud = hud;
+        self.art = Some(art);
+        self.bar = Some(bar);
+        self.cam_lim = lim;
+        self.cam = cam;
+        self.message = None;
+        self.startup = None;
+        self.target_lines = TargetLines::default();
+        self.chrono.release();
+        self.script_cam.clear();
+        // Drop menu only on real delivery (stops movie / clears backdrop clocks).
+        self.menu = None;
+        self.press_origin = None;
+        self.hover = None;
+        self.skip_frame_dt = true;
+        self.pause_held = false;
+    }
+
+    /// Staged load: paint percent, then one real stage under the 15Hz gate.
+    fn frame_loading(&mut self, c: &mut Canvas) {
+        // Deliver only after a frame has already painted 100%.
+        if self
+            .startup
+            .as_ref()
+            .is_some_and(|s| s.step == startup::Step::Deliver)
+        {
+            match self.startup.take() {
+                Some(startup) => match startup.into_parts() {
+                    Ok(parts) => {
+                        self.deliver_parts(parts);
+                        self.draw_battle(c);
+                    }
+                    Err(err) => {
+                        self.message = Some(err);
+                        self.draw_shell_message(c);
+                    }
+                },
+                None => self.draw_shell_message(c),
+            }
+            return;
+        }
+
+        if self
+            .startup
+            .as_ref()
+            .is_some_and(|s| s.step == startup::Step::ShowDone)
+        {
+            // Ensure this frame paints 100% before Deliver is armed.
+            if let Some(startup) = self.startup.as_mut() {
+                startup.bump(startup::PCT_DONE);
+            }
+        }
+
+        if let Some(startup) = self.startup.as_ref() {
+            c.clear([12, 14, 22, 255]);
+            startup.draw(c);
+        }
+
+        let now = Instant::now();
+        let result = {
+            let Some(startup) = self.startup.as_mut() else {
+                return;
+            };
+            startup::advance(startup, &mut self.lib, &self.cfg, now)
+        };
+        match result {
+            Ok(_) => {}
+            Err(err) => {
+                self.startup = None;
+                self.message = Some(err);
+                // Fail back to menu + error on the same frame.
+                self.draw_shell_message(c);
+            }
+        }
+    }
+
+    fn draw_shell_message(&mut self, c: &mut Canvas) {
+        c.clear([12, 14, 22, 255]);
+        if let Some(menu) = self.menu.as_mut() {
+            menu.draw(c, &self.cfg, self.hover.unwrap_or((0, 0)));
+        }
+        if let Some(msg) = self.message.as_deref() {
+            c.text(msg, 24, 920, 14, [255, 180, 120, 255]);
+        }
+    }
+
+    fn leave_battle(&mut self) {
+        self.session = None;
+        self.land = None;
+        self.state = None;
+        self.art = None;
+        self.decor = None;
+        self.fog = Fog::default();
+        self.input = Input::default();
+        self.motion = Motion::default();
+        self.hud = Hud::default();
+        self.bar = None;
+        self.cam = (0_i32, 0_i32);
+        self.cam_lim = ((0_i32, 0_i32), (0_i32, 0_i32));
+        self.clock.set_local_speed(self.cfg.speed);
+        self.clock.reset();
+        self.startup = None;
+        self.target_lines = TargetLines::default();
+        self.chrono.release();
+        self.script_cam.clear();
+        // Lobby chrome is always Allied; --direct never rebuilds a Menu.
+        let _ = self.lib.select_side(0);
+        self.menu = if self.direct {
+            None
+        } else {
+            Some(Menu::new(&self.lib, &self.cfg))
+        };
+        self.message = None;
+        self.press_origin = None;
+        self.hover = None;
+        self.skip_frame_dt = true;
+        self.pause_held = false;
+    }
+
+    fn handle_return_to_menu(&mut self) {
+        if !self.hud.return_to_menu {
+            return;
+        }
+        self.hud.return_to_menu = false;
+        if self.direct {
+            self.quit = true;
+        } else {
+            self.leave_battle();
+        }
+    }
+
+    fn on_escape(&mut self) {
+        if self.in_shell() {
+            return;
+        }
+        if self.input.mode != Mode::Normal {
+            self.input.mode = Mode::Normal;
+            return;
+        }
+        if self.hud.menu {
+            self.close_battle_menu();
+        } else {
+            self.open_battle_menu();
+        }
+    }
+
+    /// Open the in-battle overlay; remember pause so leave can restore it.
+    fn open_battle_menu(&mut self) {
+        if self.hud.menu {
+            return;
+        }
+        let (held, menu, paused) = menu_open_pause_state(self.hud.paused);
+        self.pause_held = held;
+        self.hud.menu = menu;
+        self.hud.paused = paused;
+    }
+
+    /// Leave the overlay (Esc or Continue); restore pre-menu pause. Speed stays.
+    fn close_battle_menu(&mut self) {
+        if !self.hud.menu {
+            return;
+        }
+        let (menu, paused) = menu_close_pause_state(self.pause_held);
+        self.hud.menu = menu;
+        self.hud.paused = paused;
+    }
+
+    /// Center on own construction yard or MCV without touching selection / mode.
+    fn focus_player_base_cam(&mut self) {
+        if self.in_shell() || self.hud.menu {
+            return;
+        }
+        let Some(state) = self.state.as_ref() else {
+            return;
+        };
+        let Some(land) = self.land.as_ref() else {
+            return;
+        };
+        let BattleResponse::State { units, .. } = state else {
+            return;
+        };
+        let Some(cell) = focus_base_or_mcv(units) else {
+            return;
+        };
+        let cam = land.world(cell.0, cell.1);
+        self.script_cam.cancel_manual();
+        self.cam = clamp_cam(self.cam_lim, cam);
+    }
+
+    /// Drain MissionStatus cues 48 / 112 into `self.cam` (presentation only).
+    fn apply_script_camera(&mut self, dt_ms: f64) {
+        let Some(land) = self.land.as_ref() else {
+            return;
+        };
+        let mission = match self.state.as_ref() {
+            Some(BattleResponse::State { mission, .. }) => mission.as_deref(),
+            _ => None,
+        };
+        self.cam = self
+            .script_cam
+            .apply(self.cam, self.cam_lim, land, mission, dt_ms);
+    }
+
+    fn adjust_speed(&mut self, delta: i32) {
+        let cur = self.clock.speed() as i32;
+        let next = (cur + delta).clamp(0, MAX_SPEED as i32) as u32;
+        self.clock.set_local_speed(next);
+        self.cfg.speed = next;
+    }
+
+    fn pan_cam(&mut self, dx: i32, dy: i32) {
+        if self.in_shell() || self.hud.menu {
+            return;
+        }
+        self.script_cam.cancel_manual();
+        self.cam.0 = self.cam.0.wrapping_add(dx);
+        self.cam.1 = self.cam.1.wrapping_add(dy);
+        self.cam = clamp_cam(self.cam_lim, self.cam);
+    }
+
+    fn apply_edge_scroll(&mut self, dt_ms: f64) {
+        if self.in_shell() {
+            return;
+        }
+        let Some((x, y)) = self.hover else {
+            return;
+        };
+        if !(0..BATTLE_W).contains(&x) || !(0..BATTLE_H).contains(&y) {
+            return;
+        }
+        if self.input.drag.is_some() || self.press_origin.is_some() {
+            return;
+        }
+        let speed = (EDGE_SPEED * dt_ms).round() as i32;
+        if speed == 0 {
+            return;
+        }
+        let over_button = self.bar.as_ref().and_then(|bar| bar.hit(x, y)).is_some();
+        let (dx, dy) = edge_scroll_delta(x, y, speed, over_button);
+        if dx != 0 || dy != 0 {
+            self.pan_cam(dx, dy);
+        }
+    }
+
+    /// Bottom-bar click → same hotkeys as keyboard (`Digit1`, `Ctrl+Digit1`, …).
+    fn bar_pointer(&mut self, x: i32, y: i32, ctrl: bool) {
+        let Some(cmd) = self.bar.as_ref().and_then(|bar| bar.hit(x, y)) else {
+            return;
+        };
+        let key = bar_command_key(cmd, ctrl);
+        self.key(&key);
+    }
+
+    fn abort_field_gesture(&mut self) {
+        // Clear press/drag without wiping selection or interaction mode.
+        let selected = std::mem::take(&mut self.input.selected);
+        let mode = self.input.mode.clone();
+        self.input.cancel();
+        self.input.selected = selected;
+        self.input.mode = mode;
+        self.input.drag = None;
+    }
+
+    fn hud_pointer(&mut self, x: i32, y: i32) {
+        let was_menu = self.hud.menu;
+        let was_paused = self.hud.paused;
+        let mut speed = self.clock.speed();
+        let cam_before = self.cam;
+        let req = {
+            let Some(state) = self.state.as_ref() else {
+                return;
+            };
+            let Some(land) = self.land.as_ref() else {
+                return;
+            };
+            self.hud.click(
+                x,
+                y,
+                state,
+                &mut self.input,
+                &mut speed,
+                land,
+                &mut self.cam,
+            )
+        };
+        // HUD Menu / Continue mutate pause directly — align with Esc restore rules.
+        if !was_menu && self.hud.menu {
+            let (held, _menu, paused) = menu_open_pause_state(was_paused);
+            self.pause_held = held;
+            self.hud.paused = paused;
+        } else if was_menu && !self.hud.menu && !self.hud.return_to_menu {
+            let (_menu, paused) = menu_close_pause_state(self.pause_held);
+            self.hud.paused = paused;
+        }
+        if self.cam != cam_before {
+            self.script_cam.cancel_manual();
+        }
+        self.cam = clamp_cam(self.cam_lim, self.cam);
+        if speed != self.clock.speed() {
+            self.clock.set_local_speed(speed);
+            self.cfg.speed = speed;
+        }
+        if let Some(req) = req {
+            self.dispatch(req);
+        }
+        self.handle_return_to_menu();
+    }
+
+    fn field_up(&mut self, x: i32, y: i32, shift: bool, ctrl: bool) {
+        let alpha = self.clock.alpha();
+        let cam = self.cam;
+        let (wx, wy) = screen_to_world(cam, x, y);
+        let req = {
+            let Some(state) = self.state.as_ref() else {
+                return;
+            };
+            let Some(land) = self.land.as_ref() else {
+                return;
+            };
+            let Some(session) = self.session.as_ref() else {
+                return;
+            };
+            let poses = self.motion.poses(state, land, cam, alpha);
+            // Ground orders stay on playable cells; unit/building picks use feet
+            // via Input::release (roof in view with foundation in B still hits).
+            let cell = if (0..BATTLE_W).contains(&x) && (0..BATTLE_H).contains(&y) {
+                land.pick(wx, wy)
+                    .filter(|&(cx, cy)| land.in_playable(cx, cy))
+            } else {
+                None
+            };
+            self.input
+                .release(x, y, shift, ctrl, state, &poses, cell, session, land)
+        };
+        if let Some(req) = req {
+            self.dispatch(req);
+        }
+    }
+
+    fn run_steps(&mut self, steps: u32) {
+        // Re-read selection each batch so mid-burst deaths drop from Step orders.
+        for n in step_batches(steps) {
+            if self.hud.paused || self.hud.menu || self.session.is_none() {
+                break;
+            }
+            let selected = self.input.selected.clone();
+            self.dispatch(Request::Step { ticks: n, selected });
+        }
+    }
+
+    fn dispatch(&mut self, request: Request) {
+        let placing = matches!(request, Request::Place { .. });
+        // Capture ids before move: successful Move records real order cells; Stop /
+        // Guard / Attack / AttackMove drop remembered Move trails (no attack leak).
+        let move_ids = match &request {
+            Request::Move { ids, .. } => Some(ids.clone()),
+            _ => None,
+        };
+        let clear_trail_ids = match &request {
+            Request::Stop { ids }
+            | Request::Guard { ids }
+            | Request::Attack { ids, .. }
+            | Request::AttackMove { ids, .. } => Some(ids.clone()),
+            _ => None,
+        };
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        let resp = session.dispatch(request);
+        match resp {
+            BattleResponse::State { .. } => {
+                // Successful Place exits targeting; reject keeps Mode::Place for retry.
+                if placing {
+                    apply_place_outcome(&mut self.input.mode, true);
+                }
+                sync_selection_after_state(&mut self.input, &resp);
+                self.motion.update(&resp);
+                self.state = Some(resp);
+                self.message = None;
+                if let Some(ids) = clear_trail_ids {
+                    self.target_lines.clear_confirmed(&ids);
+                }
+                // After Move succeeds and before the next Step: store assigned cells.
+                if let Some(ids) = move_ids {
+                    if let Some(session) = self.session.as_ref() {
+                        self.target_lines.remember_moves(session, &ids);
+                    }
+                }
+                // Local harvest frame deltas → decor (click / step success; no full rescan).
+                if let (Some(session), Some(decor)) = (self.session.as_mut(), self.decor.as_mut()) {
+                    session.drain_ore_updates(|x, y, frame| {
+                        decor.apply_ore_update(x, y, frame);
+                    });
+                }
+            }
+            BattleResponse::Error { error } => {
+                if placing {
+                    apply_place_outcome(&mut self.input.mode, false);
+                }
+                self.message = Some(error.to_string());
+            }
+        }
+    }
+
+    fn draw_battle(&mut self, c: &mut Canvas) {
+        if self.state.is_none() || self.land.is_none() || self.art.is_none() || self.decor.is_none()
+        {
+            c.clear([0, 0, 0, 255]);
+            return;
+        }
+        let alpha = self.clock.alpha();
+        let speed = self.clock.speed();
+        let cam = self.cam;
+        let poses = {
+            let state = self.state.as_ref().unwrap();
+            let land = self.land.as_ref().unwrap();
+            self.motion.poses(state, land, cam, alpha)
+        };
+        c.clear([0, 0, 0, 255]);
+        scene::draw(
+            c,
+            &self.lib,
+            self.art.as_mut().unwrap(),
+            self.land.as_ref().unwrap(),
+            self.state.as_ref().unwrap(),
+            &self.input,
+            cam,
+            &poses,
+            self.decor.as_ref().unwrap(),
+            &mut self.fog,
+            self.session.as_ref(),
+        );
+        if let (Some(land), Some(session), Some(BattleResponse::State { units, winner, .. })) = (
+            self.land.as_ref(),
+            self.session.as_ref(),
+            self.state.as_ref(),
+        ) {
+            self.target_lines.draw(
+                c,
+                DrawView {
+                    land,
+                    cam,
+                    poses: &poses,
+                    units,
+                    session,
+                    match_over: winner.is_some(),
+                },
+                &self.input.selected,
+            );
+        }
+        // Action 127 chrono screen: battlefield view only, before bar / sidebar HUD.
+        let chrono_phase = self.session.as_ref().and_then(|s| s.chrono_screen_phase());
+        self.chrono.apply(c, chrono_phase);
+        // Bottom bar above the scene, under the menu overlay drawn by Hud.
+        if let Some(bar) = self.bar.as_ref() {
+            bar.draw(c, self.hover.unwrap_or((-1, -1)));
+        }
+        self.hud.draw(
+            c,
+            &self.lib,
+            self.state.as_ref().unwrap(),
+            &self.input,
+            speed,
+            self.land.as_ref().unwrap(),
+            cam,
+        );
+        if let Some(msg) = self.message.as_deref() {
+            c.text(msg, 16, 16, 14, [255, 160, 96, 255]);
+        }
+    }
+
+    /// Acceptance-only: vision revision/explored, production queues, buildable catalog.
+    fn report_acceptance_fields(
+        &self,
+    ) -> (
+        serde_json::Value,
+        Vec<serde_json::Value>,
+        Vec<serde_json::Value>,
+    ) {
+        let Some(BattleResponse::State {
+            vision,
+            current,
+            queues,
+            catalog,
+            ..
+        }) = self.state.as_ref()
+        else {
+            return (serde_json::Value::Null, Vec::new(), Vec::new());
+        };
+        let vision_json = match vision.as_deref() {
+            Some(v) => report_vision_fields(v.revision, v.width, v.height, true),
+            None => report_vision_fields(0, 0, 0, false),
+        };
+        let production = report_production(queues.as_deref(), current.as_deref());
+        let cards = report_buildable_catalog(catalog.as_slice());
+        (vision_json, production, cards)
+    }
+
+    fn report_battle_fields(
+        &self,
+    ) -> (
+        u32,
+        serde_json::Value,
+        Vec<serde_json::Value>,
+        serde_json::Value,
+    ) {
+        let Some(BattleResponse::State {
+            credits,
+            winner,
+            units,
+            ..
+        }) = self.state.as_ref()
+        else {
+            return (
+                0,
+                serde_json::Value::Null,
+                Vec::new(),
+                serde_json::json!({}),
+            );
+        };
+        let winner_json = match winner {
+            Some(w) => serde_json::json!(*w),
+            None => serde_json::Value::Null,
+        };
+        let poses: Vec<Pose> = match (self.state.as_ref(), self.land.as_ref()) {
+            (Some(state), Some(land)) => {
+                self.motion.poses(state, land, self.cam, self.clock.alpha())
+            }
+            _ => Vec::new(),
+        };
+        let mut rows = Vec::new();
+        for unit in units.iter().take(REPORT_UNITS) {
+            let (sx, sy) = poses
+                .iter()
+                .find(|p| p.id == unit.id)
+                .map(|p| (p.x, p.y))
+                .unwrap_or((0, 0));
+            let type_id = match unit.type_id.as_deref() {
+                Some(t) => serde_json::json!(t),
+                None => serde_json::Value::Null,
+            };
+            rows.push(serde_json::json!([
+                unit.id, type_id, unit.side, unit.x, unit.y, unit.hp, sx, sy
+            ]));
+        }
+        // Full fog-filtered unit list (not capped by REPORT_UNITS).
+        let visible_sides = report_visible_sides(units);
+        (*credits, winner_json, rows, visible_sides)
+    }
+}
+
+/// Active setup rows for `--script report`: color is the post-assignment index.
+fn report_seats(setup: &Setup) -> Vec<serde_json::Value> {
+    let colors = setup.resolved_colors();
+    let mut seats = Vec::new();
+    for (row, seat) in setup.rows.iter().enumerate() {
+        if row > 0 && seat.cpu == 0 {
+            continue;
+        }
+        let side = Setup::side_for_row(row);
+        let color = colors
+            .get(usize::from(side))
+            .copied()
+            .flatten()
+            .unwrap_or(0);
+        seats.push(serde_json::json!({
+            "row": row,
+            "side": side,
+            "cpu": seat.cpu,
+            "country": seat.country,
+            "team": seat.team,
+            "color": color,
+            "start": seat.start,
+        }));
+    }
+    seats
+}
+
+/// Living visible units counted by raw `side` (state is already fog-filtered).
+fn report_visible_sides(units: &[UnitDto]) -> serde_json::Value {
+    let mut counts = BTreeMap::<u8, u32>::new();
+    for unit in units {
+        if unit.hp <= 0 {
+            continue;
+        }
+        *counts.entry(unit.side).or_insert(0) += 1;
+    }
+    let mut map = serde_json::Map::new();
+    for (side, n) in counts {
+        map.insert(side.to_string(), serde_json::json!(n));
+    }
+    serde_json::Value::Object(map)
+}
+
+/// Acceptance JSON: vision revision + explored status (active shroud transport).
+fn report_vision_fields(
+    revision: u32,
+    width: i32,
+    height: i32,
+    present: bool,
+) -> serde_json::Value {
+    if !present {
+        return serde_json::Value::Null;
+    }
+    serde_json::json!({
+        "revision": revision,
+        "explored": true,
+        "width": width,
+        "height": height,
+    })
+}
+
+/// Production queue rows for acceptance: type / paused / ready / remaining.
+fn report_production(
+    queues: Option<&[QueueView]>,
+    current: Option<&Current>,
+) -> Vec<serde_json::Value> {
+    if let Some(queues) = queues {
+        return queues
+            .iter()
+            .map(|q| {
+                serde_json::json!({
+                    "typeId": q.head.type_id,
+                    "paused": q.paused,
+                    "ready": q.head.ready,
+                    "remaining": q.head.remaining,
+                })
+            })
+            .collect();
+    }
+    if let Some(cur) = current {
+        return vec![serde_json::json!({
+            "typeId": cur.type_id,
+            "paused": false,
+            "ready": cur.ready,
+            "remaining": cur.remaining,
+        })];
+    }
+    Vec::new()
+}
+
+/// Enabled production cards (buildable list) for acceptance only.
+fn report_buildable_catalog(catalog: &[Card]) -> Vec<serde_json::Value> {
+    catalog
+        .iter()
+        .filter(|c| c.enabled)
+        .map(|c| serde_json::json!(c.type_id))
+        .collect()
+}
+
+fn pointer_zone(x: i32, y: i32, menu: bool) -> PressOrigin {
+    if menu || x >= BATTLE_W {
+        PressOrigin::Hud
+    } else if (BAR_Y0..BATTLE_H).contains(&y) {
+        PressOrigin::Bar
+    } else {
+        PressOrigin::Field
+    }
+}
+
+/// Map a bottom-bar hit to the keyboard chord `Input::key` expects.
+fn bar_command_key(cmd: &str, ctrl: bool) -> String {
+    if ctrl && matches!(cmd, "Digit1" | "Digit2") {
+        format!("Ctrl+{cmd}")
+    } else {
+        cmd.to_string()
+    }
+}
+
+/// Edge-pan deltas. Buttons suppress pan; bottommost [`BAR_EDGE_DOWN_PX`] still pan down.
+fn edge_scroll_delta(x: i32, y: i32, speed: i32, over_button: bool) -> (i32, i32) {
+    let mut dx = 0;
+    let mut dy = 0;
+    if x < EDGE_PX && !over_button {
+        dx -= speed;
+    } else if x > BATTLE_W - EDGE_PX && !over_button {
+        dx += speed;
+    }
+    if y < EDGE_PX && !over_button {
+        dy -= speed;
+    } else if y > BATTLE_H - EDGE_PX && (y >= BATTLE_H - BAR_EDGE_DOWN_PX || !over_button) {
+        dy += speed;
+    }
+    (dx, dy)
+}
+
+fn screen_to_world(cam: (i32, i32), sx: i32, sy: i32) -> (i32, i32) {
+    (sx + cam.0 - CAM_ORIGIN_X, sy + cam.1 - CAM_ORIGIN_Y)
+}
+
+fn mode_json(mode: &Mode) -> serde_json::Value {
+    match mode {
+        Mode::Normal => serde_json::json!("normal"),
+        Mode::Repair => serde_json::json!("repair"),
+        Mode::Sell => serde_json::json!("sell"),
+        Mode::Place(id) => serde_json::json!({ "place": id }),
+        Mode::AttackMove => serde_json::json!("attack_move"),
+    }
+}
+
+/// Clamp camera so the full battlefield view stays inside map projection bounds.
+///
+/// Limits are precomputed once per battle (`Terrain::camera_limits`) — edge pan
+/// must not walk tiles every frame.
+fn clamp_cam(lim: ((i32, i32), (i32, i32)), cam: (i32, i32)) -> (i32, i32) {
+    let ((min_x, min_y), (max_x, max_y)) = lim;
+    (
+        cam.0.clamp(min_x.min(max_x), min_x.max(max_x)),
+        cam.1.clamp(min_y.min(max_y), min_y.max(max_y)),
+    )
+}
+
+/// Snapshot pause when opening the in-battle menu; overlay always pauses.
+/// Returns `(pause_held, menu, paused)`.
+fn menu_open_pause_state(was_paused: bool) -> (bool, bool, bool) {
+    (was_paused, true, true)
+}
+
+/// Leave the overlay; restore the pause snapshot. Returns `(menu, paused)`.
+fn menu_close_pause_state(pause_held: bool) -> (bool, bool) {
+    (false, pause_held)
+}
+
+/// After a Place dispatch: success leaves targeting; failure keeps Place for retry.
+fn apply_place_outcome(mode: &mut Mode, success: bool) {
+    if success && matches!(mode, Mode::Place(_)) {
+        *mode = Mode::Normal;
+    }
+}
+
+/// Successful State: filter the live selection against active controllable units.
+fn sync_selection_after_state(input: &mut Input, resp: &BattleResponse) {
+    let BattleResponse::State { units, cargo, .. } = resp else {
+        return;
+    };
+    input.sync_live_selection(units, cargo.as_deref());
+}
+
+/// Historical full-map camera AABB helper retained for regression tests.
+/// Live battles use [`Terrain::camera_limits`] with view `(1112, 960)`.
+#[cfg(test)]
+fn cam_limits_wh(w: i32, h: i32, max_z: i32) -> ((i32, i32), (i32, i32)) {
+    if w <= 0 || h <= 0 {
+        return ((0_i32, 0_i32), (0_i32, 0_i32));
+    }
+    let max_z = max_z.max(0);
+    // IsoMapPack grid is `2w-1` wide / `h` tall; last even-column dy is `2h-2`.
+    let dx_max = w.saturating_mul(2).saturating_sub(2);
+    let dy_max = h.saturating_mul(2).saturating_sub(2);
+    // Cell-center projection extremes (dx/dy grid from map packing).
+    let wx_min = TILE_HALF_W * (1 - w);
+    let wx_max = TILE_HALF_W * (dx_max + 1 - w);
+    let wy_min = TILE_HALF_H * (w + 1 - max_z);
+    let wy_max = TILE_HALF_H * (dy_max + w + 1);
+    // Half-cell inset into the map (keep view off outer diamond void).
+    let left = wx_min + TILE_HALF_W;
+    let right = wx_max - TILE_HALF_W;
+    let top = wy_min + TILE_HALF_H;
+    let bottom = wy_max - TILE_HALF_H;
+    let mid_x = (left + right) / 2;
+    let mid_y = (top + bottom) / 2;
+    let span_x = right - left;
+    let span_y = bottom - top;
+    let view_w = CAM_ORIGIN_X * 2;
+    let view_h = CAM_ORIGIN_Y * 2;
+    let (min_cx, max_cx) = if span_x <= view_w {
+        (mid_x, mid_x)
+    } else {
+        (left + CAM_ORIGIN_X, right - CAM_ORIGIN_X)
+    };
+    let (min_cy, max_cy) = if span_y <= view_h {
+        (mid_y, mid_y)
+    } else {
+        (top + CAM_ORIGIN_Y, bottom - CAM_ORIGIN_Y)
+    };
+    ((min_cx, min_cy), (max_cx, max_cy))
+}
+
+/// Prefer a living player base (kind 2), else any living player unit.
+fn center_camera(land: &Terrain, state: &BattleResponse) -> (i32, i32) {
+    let BattleResponse::State { units, .. } = state else {
+        return (0_i32, 0_i32);
+    };
+    if let Some(cell) = focus_base_or_mcv(units) {
+        return land.world(cell.0, cell.1);
+    }
+    if let Some(cell) = focus_cell(units, false) {
+        return land.world(cell.0, cell.1);
+    }
+    (0_i32, 0_i32)
+}
+
+fn focus_cell(units: &[rera21_match::battle::UnitDto], bases_only: bool) -> Option<(i32, i32)> {
+    for u in units {
+        if u.side != 0 || u.hp <= 0 {
+            continue;
+        }
+        if bases_only && u.kind != 2 {
+            continue;
+        }
+        return Some((u.x, u.y));
+    }
+    None
+}
+
+/// Own living construction yard (kind 2), else own MCV — used by KeyH / start cam.
+fn focus_base_or_mcv(units: &[rera21_match::battle::UnitDto]) -> Option<(i32, i32)> {
+    if let Some(cell) = focus_cell(units, true) {
+        return Some(cell);
+    }
+    for u in units {
+        if u.side != 0 || u.hp <= 0 {
+            continue;
+        }
+        if unit_is_mcv(u) {
+            return Some((u.x, u.y));
+        }
+    }
+    None
+}
+
+fn unit_is_mcv(unit: &rera21_match::battle::UnitDto) -> bool {
+    let tid = unit
+        .type_id
+        .as_deref()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_uppercase();
+    matches!(tid.as_str(), "MCV" | "AMCV" | "SMCV" | "PCV")
+}
+
+/// Split a clock burst into `Request::Step` batch sizes (1..=8) without a temp `Vec`.
+fn step_batches(total: u32) -> impl Iterator<Item = u32> {
+    let full = total / MAX_STEP_BATCH;
+    let rem = total % MAX_STEP_BATCH;
+    (0..full)
+        .map(|_| MAX_STEP_BATCH)
+        .chain(core::iter::once(rem).filter(|&n| n > 0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn step_batches_split_at_eight() {
+        assert_eq!(step_batches(0).collect::<Vec<_>>(), Vec::<u32>::new());
+        assert_eq!(step_batches(1).collect::<Vec<_>>(), vec![1]);
+        assert_eq!(step_batches(8).collect::<Vec<_>>(), vec![8]);
+        assert_eq!(step_batches(9).collect::<Vec<_>>(), vec![8, 1]);
+        assert_eq!(step_batches(24).collect::<Vec<_>>(), vec![8, 8, 8]);
+    }
+
+    #[test]
+    fn focus_prefers_player_base_then_unit() {
+        use rera21_match::battle::UnitDto;
+        let units = vec![
+            UnitDto {
+                id: 1,
+                side: 0,
+                kind: 0,
+                x: 3,
+                y: 4,
+                hp: 100,
+                type_id: None,
+                max_hp: None,
+                sight: None,
+                sortie: false,
+                stride: 0,
+                stride_age: 0,
+                flash_until: 0,
+            },
+            UnitDto {
+                id: 2,
+                side: 0,
+                kind: 2,
+                x: 10,
+                y: 12,
+                hp: 800,
+                type_id: None,
+                max_hp: None,
+                sight: None,
+                sortie: false,
+                stride: 0,
+                stride_age: 0,
+                flash_until: 0,
+            },
+            UnitDto {
+                id: 3,
+                side: 1,
+                kind: 2,
+                x: 99,
+                y: 99,
+                hp: 800,
+                type_id: None,
+                max_hp: None,
+                sight: None,
+                sortie: false,
+                stride: 0,
+                stride_age: 0,
+                flash_until: 0,
+            },
+        ];
+        assert_eq!(focus_cell(&units, true), Some((10, 12)));
+        assert_eq!(focus_cell(&units, false), Some((3, 4)));
+        assert_eq!(focus_base_or_mcv(&units), Some((10, 12)));
+        let dead_only = vec![UnitDto {
+            id: 9,
+            side: 0,
+            kind: 2,
+            x: 1,
+            y: 1,
+            hp: 0,
+            type_id: None,
+            max_hp: None,
+            sight: None,
+            sortie: false,
+            stride: 0,
+            stride_age: 0,
+            flash_until: 0,
+        }];
+        assert_eq!(focus_cell(&dead_only, true), None);
+        assert_eq!(focus_base_or_mcv(&dead_only), None);
+    }
+
+    #[test]
+    fn focus_base_or_mcv_falls_back_to_living_mcv() {
+        use rera21_match::battle::UnitDto;
+        let units = vec![
+            UnitDto {
+                id: 1,
+                side: 0,
+                kind: 1,
+                x: 7,
+                y: 8,
+                hp: 1000,
+                type_id: Some("AMCV".into()),
+                max_hp: None,
+                sight: None,
+                sortie: false,
+                stride: 0,
+                stride_age: 0,
+                flash_until: 0,
+            },
+            UnitDto {
+                id: 2,
+                side: 0,
+                kind: 0,
+                x: 1,
+                y: 1,
+                hp: 100,
+                type_id: Some("E1".into()),
+                max_hp: None,
+                sight: None,
+                sortie: false,
+                stride: 0,
+                stride_age: 0,
+                flash_until: 0,
+            },
+            UnitDto {
+                id: 3,
+                side: 0,
+                kind: 2,
+                x: 9,
+                y: 9,
+                hp: 0,
+                type_id: None,
+                max_hp: None,
+                sight: None,
+                sortie: false,
+                stride: 0,
+                stride_age: 0,
+                flash_until: 0,
+            },
+        ];
+        assert_eq!(focus_base_or_mcv(&units), Some((7, 8)));
+        assert!(unit_is_mcv(&units[0]));
+        assert!(!unit_is_mcv(&units[1]));
+    }
+
+    #[test]
+    fn battle_field_bounds_use_range_contains() {
+        assert!((0..BATTLE_W).contains(&0));
+        assert!((0..BATTLE_W).contains(&(BATTLE_W - 1)));
+        assert!(!(0..BATTLE_W).contains(&BATTLE_W));
+        assert!((0..BATTLE_H).contains(&0));
+        assert!(!(0..BATTLE_H).contains(&BATTLE_H));
+    }
+
+    #[test]
+    fn menu_pause_held_restores_prior_pause() {
+        // Production open/close helpers: Esc / Continue restore prior pause.
+        let (held, menu, paused) = menu_open_pause_state(false);
+        assert!(menu && paused && !held);
+        let (menu, paused) = menu_close_pause_state(held);
+        assert!(!menu && !paused);
+
+        let (held, menu, paused) = menu_open_pause_state(true);
+        assert!(menu && paused && held);
+        let (menu, paused) = menu_close_pause_state(held);
+        assert!(!menu && paused);
+    }
+
+    #[test]
+    fn screen_world_round_trip_origin() {
+        let cam = (100, 200);
+        let (wx, wy) = screen_to_world(cam, CAM_ORIGIN_X, CAM_ORIGIN_Y);
+        assert_eq!((wx, wy), cam);
+    }
+
+    #[test]
+    fn pointer_zone_sidebar_and_menu_are_hud() {
+        assert_eq!(pointer_zone(100, 100, false), PressOrigin::Field);
+        assert_eq!(pointer_zone(BATTLE_W, 100, false), PressOrigin::Hud);
+        assert_eq!(pointer_zone(100, 100, true), PressOrigin::Hud);
+        // Bottom strip is its own origin; menu still wins over the strip.
+        assert_eq!(pointer_zone(100, BAR_Y0, false), PressOrigin::Bar);
+        assert_eq!(pointer_zone(100, BATTLE_H - 1, false), PressOrigin::Bar);
+        assert_eq!(pointer_zone(100, BAR_Y0 - 1, false), PressOrigin::Field);
+        assert_eq!(pointer_zone(100, BAR_Y0, true), PressOrigin::Hud);
+    }
+
+    #[test]
+    fn bar_command_key_assigns_groups_with_ctrl() {
+        assert_eq!(bar_command_key("Digit1", false), "Digit1");
+        assert_eq!(bar_command_key("Digit2", false), "Digit2");
+        assert_eq!(bar_command_key("Digit1", true), "Ctrl+Digit1");
+        assert_eq!(bar_command_key("Digit2", true), "Ctrl+Digit2");
+        // Other bar hotkeys ignore Ctrl for assign (keyboard chords stay Digit-only).
+        assert_eq!(bar_command_key("KeyT", true), "KeyT");
+        assert_eq!(bar_command_key("KeyD", true), "KeyD");
+    }
+
+    #[test]
+    fn local_speed_max_is_nine() {
+        assert_eq!(MAX_SPEED, 9);
+        let mut clock = BattleClock::default();
+        clock.set_local_speed(9);
+        assert_eq!(clock.speed(), 9);
+        clock.set_local_speed(MAX_SPEED + 1);
+        assert_eq!(clock.speed(), 9);
+    }
+
+    #[test]
+    fn cam_pan_signs_match_world_minus_cam() {
+        // Increasing cam.x moves the view rightward under screen = world − cam + offset.
+        let mut cam = (0_i32, 0_i32);
+        cam.0 = cam.0.wrapping_add(CAM_KEY_STEP);
+        cam.1 = cam.1.wrapping_add(CAM_KEY_STEP);
+        assert_eq!(cam, (CAM_KEY_STEP, CAM_KEY_STEP));
+        let right_edge_dx = CAM_KEY_STEP; // same sign as ArrowRight
+        let bottom_edge_dy = CAM_KEY_STEP;
+        assert!(right_edge_dx > 0 && bottom_edge_dy > 0);
+    }
+
+    #[test]
+    fn camera_limits_view_args_match_battlefield() {
+        // Live path: land.camera_limits(CAM_ORIGIN_X*2, CAM_ORIGIN_Y*2).
+        assert_eq!(CAM_ORIGIN_X * 2, BATTLE_W);
+        assert_eq!(CAM_ORIGIN_Y * 2, BATTLE_H);
+    }
+
+    #[test]
+    fn field_pick_keeps_only_playable_cells() {
+        fn keep(picked: Option<(i32, i32)>, playable: bool) -> Option<(i32, i32)> {
+            picked.filter(|_| playable)
+        }
+        assert_eq!(keep(Some((4, 5)), true), Some((4, 5)));
+        assert_eq!(keep(Some((4, 5)), false), None);
+        assert_eq!(keep(None, true), None);
+    }
+
+    #[test]
+    fn cam_limits_small_map_locks_center() {
+        // Tiny map: both axes smaller than one screen → center only.
+        let lim = cam_limits_wh(2, 2, 0);
+        assert_eq!(lim.0, lim.1);
+        let cam = clamp_cam(lim, (9999, -9999));
+        assert_eq!(cam, lim.0);
+    }
+
+    #[test]
+    fn cam_limits_large_map_clamps_view_inside_inset() {
+        // Wide map: camera may travel, but view edges stay inside half-cell inset.
+        let lim = cam_limits_wh(50, 50, 4);
+        assert!(lim.0.0 < lim.1.0);
+        assert!(lim.0.1 < lim.1.1);
+        let cam = clamp_cam(lim, (i32::MIN / 4, i32::MAX / 4));
+        assert_eq!(cam.0, lim.0.0);
+        assert_eq!(cam.1, lim.1.1);
+        // Half-width 556 / half-height 480 must fit inside inset AABB.
+        let w = 50_i32;
+        let h = 50_i32;
+        let max_z = 4_i32;
+        let dx_max = w * 2 - 2;
+        let dy_max = h * 2 - 2;
+        let left = TILE_HALF_W * (1 - w) + TILE_HALF_W;
+        let right = TILE_HALF_W * (dx_max + 1 - w) - TILE_HALF_W;
+        let top = TILE_HALF_H * (w + 1 - max_z) + TILE_HALF_H;
+        let bottom = TILE_HALF_H * (dy_max + w + 1) - TILE_HALF_H;
+        assert_eq!(lim.0.0, left + CAM_ORIGIN_X);
+        assert_eq!(lim.1.0, right - CAM_ORIGIN_X);
+        assert_eq!(lim.0.1, top + CAM_ORIGIN_Y);
+        assert_eq!(lim.1.1, bottom - CAM_ORIGIN_Y);
+        // Packing extremes match IsoMapPack even-column range (not 2w-1 / 2h-1).
+        assert_eq!(dx_max, 98);
+        assert_eq!(dy_max, 98);
+        // One half-cell tighter than the old 2w-1 / 2h-1 AABB (15px bottom/right).
+        let old_right = TILE_HALF_W * ((w * 2 - 1) + 1 - w) - TILE_HALF_W;
+        let old_bottom = TILE_HALF_H * ((h * 2 - 1) + w + 1) - TILE_HALF_H;
+        assert_eq!(old_right - right, TILE_HALF_W);
+        assert_eq!(old_bottom - bottom, TILE_HALF_H);
+    }
+
+    #[test]
+    fn clamp_cam_preserves_in_range() {
+        let lim = ((10_i32, 20_i32), (100_i32, 200_i32));
+        assert_eq!(clamp_cam(lim, (40, 50)), (40, 50));
+        assert_eq!(clamp_cam(lim, (-1, 500)), (10, 200));
+    }
+
+    #[test]
+    fn mode_json_covers_variants() {
+        assert_eq!(mode_json(&Mode::Normal), serde_json::json!("normal"));
+        assert_eq!(mode_json(&Mode::Repair), serde_json::json!("repair"));
+        assert_eq!(mode_json(&Mode::Sell), serde_json::json!("sell"));
+        assert_eq!(
+            mode_json(&Mode::Place("GAPOWR".into())),
+            serde_json::json!({ "place": "GAPOWR" })
+        );
+        assert_eq!(
+            mode_json(&Mode::AttackMove),
+            serde_json::json!("attack_move")
+        );
+    }
+
+    #[test]
+    fn loading_page_and_percent_contract() {
+        // page=loading while startup is active; initial percents from startup helpers.
+        assert_eq!(startup::initial_percent(false), 0);
+        assert_eq!(startup::initial_percent(true), 3);
+        assert_eq!(startup::PCT_DONE, 100);
+        // Real stage sequence: skirmish/campaign start → mount → scenario → decor → art → done.
+        let skirmish = [
+            startup::initial_percent(false),
+            startup::PCT_MOUNT,
+            startup::PCT_SCENARIO,
+            startup::PCT_DECOR,
+            startup::PCT_ART,
+            startup::PCT_DONE,
+        ];
+        for w in skirmish.windows(2) {
+            assert!(w[0] < w[1], "{} then {}", w[0], w[1]);
+        }
+        let campaign = [
+            startup::initial_percent(true),
+            startup::PCT_MOUNT,
+            startup::PCT_SCENARIO,
+            startup::PCT_DECOR,
+            startup::PCT_ART,
+            startup::PCT_DONE,
+        ];
+        for w in campaign.windows(2) {
+            assert!(w[0] < w[1], "{} then {}", w[0], w[1]);
+        }
+        // Skirmish setup ExitOut hands off into this same 0% gate — never PCT_MOUNT
+        // and never a live session on the first loading paint.
+        assert_eq!(startup::initial_percent(false), 0);
+        assert!(startup::initial_percent(false) < startup::PCT_MOUNT);
+    }
+
+    #[test]
+    fn place_success_exits_mode_reject_keeps_it() {
+        let mut mode = Mode::Place("GAPOWR".into());
+        apply_place_outcome(&mut mode, false);
+        assert_eq!(mode, Mode::Place("GAPOWR".into()));
+        apply_place_outcome(&mut mode, true);
+        assert_eq!(mode, Mode::Normal);
+
+        let mut other = Mode::Repair;
+        apply_place_outcome(&mut other, true);
+        assert_eq!(other, Mode::Repair);
+    }
+
+    #[test]
+    fn state_dispatch_filters_selection_not_groups() {
+        use rera21_match::battle::{CargoDto, Power, UnitDto};
+        fn tank(id: u32, hp: i32) -> UnitDto {
+            UnitDto {
+                id,
+                side: 0,
+                kind: 1,
+                x: id as i32,
+                y: 0,
+                hp,
+                type_id: None,
+                max_hp: None,
+                sight: None,
+                sortie: false,
+                stride: 0,
+                stride_age: 0,
+                flash_until: 0,
+            }
+        }
+        let mut input = Input::default();
+        input.selected = vec![1, 2, 3];
+        input.groups[1] = vec![1, 2, 3];
+        let resp = BattleResponse::State {
+            tick: 1,
+            winner: None,
+            units: Box::new(vec![tank(1, 240), tank(2, 0), tank(3, 240)]),
+            credits: 0,
+            queue: Box::new(Vec::new()),
+            remaining: 0,
+            stock: false,
+            shots: Box::new(Vec::new()),
+            impacts: None,
+            catalog: Box::new(Vec::new()),
+            current: None,
+            queues: None,
+            power: Power::default(),
+            depleted: Box::new(Vec::new()),
+            vision: None,
+            mission: None,
+            cargo: Some(
+                vec![CargoDto {
+                    carrier: 1,
+                    passengers: vec![3],
+                    used: 1,
+                }]
+                .into_boxed_slice(),
+            ),
+            controls: None,
+            deployed: None,
+            support: None,
+            descents: None,
+        };
+        sync_selection_after_state(&mut input, &resp);
+        assert_eq!(
+            input.selected,
+            vec![1],
+            "dead + boarded dropped after State"
+        );
+        assert_eq!(input.groups[1], vec![1, 2, 3], "group semantics untouched");
+
+        // Error responses must not touch selection.
+        input.selected = vec![1, 9];
+        sync_selection_after_state(
+            &mut input,
+            &BattleResponse::Error {
+                error: "no_session",
+            },
+        );
+        assert_eq!(input.selected, vec![1, 9]);
+    }
+
+    #[test]
+    fn edge_scroll_signs_match_arrow_keys() {
+        // Right / bottom edges must increase cam (same as ArrowRight / ArrowDown).
+        let (dx, dy) = edge_scroll_delta(BATTLE_W - 1, BATTLE_H - 1, 4, false);
+        assert_eq!((dx, dy), (4, 4));
+    }
+
+    #[test]
+    fn edge_scroll_blocks_bar_buttons_except_bottom_three() {
+        let speed = 4;
+        // Over a button mid-strip: no pan, including near the usual edge band.
+        assert_eq!(
+            edge_scroll_delta(40, BATTLE_H - EDGE_PX + 1, speed, true),
+            (0, 0)
+        );
+        assert_eq!(
+            edge_scroll_delta(EDGE_PX - 1, BAR_Y0 + 1, speed, true),
+            (0, 0)
+        );
+        // Bottommost 3px still allow downward pan over buttons; left/right stay blocked.
+        let y_allow = BATTLE_H - BAR_EDGE_DOWN_PX;
+        assert_eq!(edge_scroll_delta(40, y_allow, speed, true), (0, speed));
+        assert_eq!(
+            edge_scroll_delta(EDGE_PX - 1, y_allow, speed, true),
+            (0, speed)
+        );
+        // Without a button under the cursor, chrome / empty strip still pans down.
+        assert_eq!(
+            edge_scroll_delta(BATTLE_W / 2, BATTLE_H - EDGE_PX + 1, speed, false),
+            (0, speed)
+        );
+    }
+
+    #[test]
+    fn report_vision_fields_null_when_absent() {
+        assert_eq!(
+            report_vision_fields(0, 0, 0, false),
+            serde_json::Value::Null
+        );
+        assert_eq!(
+            report_vision_fields(3, 64, 64, true),
+            serde_json::json!({
+                "revision": 3,
+                "explored": true,
+                "width": 64,
+                "height": 64,
+            })
+        );
+    }
+
+    #[test]
+    fn report_production_prefers_queues_then_current() {
+        let queues = [QueueView {
+            tab: 0,
+            head: Current {
+                type_id: "GAPOWR".into(),
+                remaining: 40,
+                total: 100,
+                ready: false,
+                w: 2,
+                h: 2,
+                water_bound: false,
+                adjacent: 1,
+            },
+            paused: true,
+            items: vec!["GAPOWR".into()],
+        }];
+        let rows = report_production(Some(&queues), None);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["typeId"], "GAPOWR");
+        assert_eq!(rows[0]["paused"], true);
+        assert_eq!(rows[0]["ready"], false);
+        assert_eq!(rows[0]["remaining"], 40);
+
+        let cur = Current {
+            type_id: "E1".into(),
+            remaining: 0,
+            total: 10,
+            ready: true,
+            w: 1,
+            h: 1,
+            water_bound: false,
+            adjacent: 1,
+        };
+        let from_current = report_production(None, Some(&cur));
+        assert_eq!(from_current.len(), 1);
+        assert_eq!(from_current[0]["typeId"], "E1");
+        assert_eq!(from_current[0]["paused"], false);
+        assert_eq!(from_current[0]["ready"], true);
+        assert_eq!(from_current[0]["remaining"], 0);
+        assert!(report_production(None, None).is_empty());
+    }
+
+    #[test]
+    fn report_buildable_catalog_lists_enabled_only() {
+        let catalog = vec![
+            Card {
+                type_id: "GAPOWR".into(),
+                kind: 2,
+                tab: 0,
+                cost: 800,
+                ticks: 100,
+                w: 2,
+                h: 2,
+                enabled: true,
+                water_bound: false,
+                adjacent: 1,
+            },
+            Card {
+                type_id: "GACNST".into(),
+                kind: 2,
+                tab: 0,
+                cost: 3000,
+                ticks: 200,
+                w: 3,
+                h: 3,
+                enabled: false,
+                water_bound: false,
+                adjacent: 1,
+            },
+        ];
+        assert_eq!(
+            report_buildable_catalog(&catalog),
+            vec![serde_json::json!("GAPOWR")]
+        );
+    }
+
+    #[test]
+    fn report_seats_lists_active_rows_with_resolved_color() {
+        let mut setup = Setup::default();
+        setup.rows[0].color = 2;
+        setup.rows[0].team = 1;
+        setup.rows[1].cpu = 1;
+        setup.rows[1].color = 8; // random → first free after 2
+        setup.rows[1].country = 4;
+        setup.rows[1].team = 0;
+        setup.rows[1].start = 3;
+        setup.rows[3].cpu = 2;
+        setup.rows[3].color = 5;
+        setup.rows[3].country = 9;
+        setup.rows[3].team = 1;
+        setup.rows[3].start = 1;
+        // Closed row must not appear.
+        setup.rows[2].cpu = 0;
+        setup.rows[2].color = 7;
+
+        let seats = report_seats(&setup);
+        assert_eq!(seats.len(), 3);
+        assert_eq!(seats[0]["row"], 0);
+        assert_eq!(seats[0]["side"], 0);
+        assert_eq!(seats[0]["color"], 2);
+        assert_eq!(seats[0]["team"], 1);
+        assert_eq!(seats[1]["row"], 1);
+        assert_eq!(seats[1]["side"], 1);
+        assert_eq!(seats[1]["cpu"], 1);
+        assert_eq!(seats[1]["country"], 4);
+        assert_eq!(seats[1]["start"], 3);
+        assert_eq!(seats[1]["color"], 0); // first free after fixed 2
+        assert_eq!(seats[2]["row"], 3);
+        assert_eq!(seats[2]["side"], 5);
+        assert_eq!(seats[2]["color"], 5);
+        assert_eq!(seats[2]["cpu"], 2);
+        assert_eq!(seats[2]["country"], 9);
+        assert_eq!(seats[2]["team"], 1);
+        assert_eq!(seats[2]["start"], 1);
+    }
+
+    #[test]
+    fn report_visible_sides_counts_all_living_not_capped_at_thirty() {
+        let mut units = Vec::new();
+        for i in 0..35 {
+            units.push(UnitDto {
+                id: i,
+                side: if i < 20 { 0 } else { 4 },
+                kind: 0,
+                x: 0,
+                y: 0,
+                hp: 100,
+                type_id: None,
+                max_hp: None,
+                sight: None,
+                sortie: false,
+                stride: 0,
+                stride_age: 0,
+                flash_until: 0,
+            });
+        }
+        units.push(UnitDto {
+            id: 99,
+            side: 1,
+            kind: 0,
+            x: 0,
+            y: 0,
+            hp: 0,
+            type_id: None,
+            max_hp: None,
+            sight: None,
+            sortie: false,
+            stride: 0,
+            stride_age: 0,
+            flash_until: 0,
+        });
+        units.push(UnitDto {
+            id: 100,
+            side: 3,
+            kind: 0,
+            x: 0,
+            y: 0,
+            hp: 50,
+            type_id: None,
+            max_hp: None,
+            sight: None,
+            sortie: false,
+            stride: 0,
+            stride_age: 0,
+            flash_until: 0,
+        });
+        let sides = report_visible_sides(&units);
+        assert_eq!(sides["0"], 20);
+        assert_eq!(sides["4"], 15);
+        assert_eq!(sides["3"], 1);
+        assert!(sides.get("1").is_none(), "dead units must not count");
+        // Still above the units[] report cap of 30.
+        assert_eq!(20 + 15 + 1, 36);
+    }
+}

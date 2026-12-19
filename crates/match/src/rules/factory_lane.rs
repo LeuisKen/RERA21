@@ -1,0 +1,425 @@
+//! Ground war-factory exit lane knobs: ExitCoord cells, Bib apron, DeployTime delay.
+//! Side tables keyed by [`Techno::index`]; no fields added to Techno.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use super::{
+    SectionIndex, Techno, eq_key, parse_bool, parse_nonneg_minutes_ticks_900, parse_number,
+};
+
+/// Relative-cell exit start, Bib apron flag, and deploy wait for a ground weapons factory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FactoryLane {
+    /// Relative start cell from ExitCoord; `None` → foundation center `(w/2, h/2)` floor.
+    pub(crate) offset: Option<(i32, i32)>,
+    /// `Bib=yes`: easternmost foundation column is the passable apron / door end.
+    pub(crate) apron: bool,
+    /// `floor(DeployTime × 900)` ticks before the vehicle may leave the factory.
+    pub(crate) delay: u32,
+}
+
+/// Sparse side tables filled once while building [`super::Rules`].
+pub(super) struct FactoryTables {
+    pub lanes: BTreeMap<u16, FactoryLane>,
+    pub considered_aircraft: BTreeSet<u16>,
+}
+
+/// Scan indexed technos: ground factories → lane map; ConsideredAircraft=yes → flag set.
+pub(super) fn build_tables(
+    lookup: &SectionIndex<'_>,
+    by_id: &BTreeMap<String, Techno>,
+) -> FactoryTables {
+    let mut lanes = BTreeMap::new();
+    let mut considered_aircraft = BTreeSet::new();
+    for techno in by_id.values() {
+        if parse_bool(
+            lookup
+                .value(techno.id.as_str(), "ConsideredAircraft")
+                .unwrap_or(""),
+            false,
+        ) {
+            considered_aircraft.insert(techno.index);
+        }
+        if let Some(lane) = parse_ground_factory_lane(lookup, techno) {
+            lanes.insert(techno.index, lane);
+        }
+    }
+    FactoryTables {
+        lanes,
+        considered_aircraft,
+    }
+}
+
+/// Factory=UnitType + WeaponsFactory=yes + Naval not true → ground war-factory lane.
+fn parse_ground_factory_lane(lookup: &SectionIndex<'_>, techno: &Techno) -> Option<FactoryLane> {
+    if !eq_key(techno.factory.as_str(), "UnitType") {
+        return None;
+    }
+    if !parse_bool(
+        lookup
+            .value(techno.id.as_str(), "WeaponsFactory")
+            .unwrap_or(""),
+        false,
+    ) {
+        return None;
+    }
+    if techno.naval.naval {
+        return None;
+    }
+    let section = techno.id.as_str();
+    let offset = parse_exit_coord_cells(lookup.value(section, "ExitCoord").unwrap_or(""));
+    let apron = parse_bool(lookup.value(section, "Bib").unwrap_or(""), false);
+    let delay = parse_nonneg_minutes_ticks_900(lookup.value(section, "DeployTime").unwrap_or(""))
+        .unwrap_or(0);
+    Some(FactoryLane {
+        offset,
+        apron,
+        delay,
+    })
+}
+
+/// ExitCoord triple → relative cells via `floor((128 + lepton) / 256)`.
+/// Missing / wrong arity / non-finite / overflow → `None` (caller uses foundation center).
+fn parse_exit_coord_cells(raw: &str) -> Option<(i32, i32)> {
+    let value = raw.trim();
+    if value.is_empty() {
+        return None;
+    }
+    let mut parts = value.split(',');
+    let x_raw = parts.next()?.trim();
+    let y_raw = parts.next()?.trim();
+    let z_raw = parts.next()?.trim();
+    if parts.next().is_some() {
+        return None;
+    }
+    if x_raw.is_empty() || y_raw.is_empty() || z_raw.is_empty() {
+        return None;
+    }
+    let x = parse_number(x_raw).filter(|n| n.is_finite())?;
+    let y = parse_number(y_raw).filter(|n| n.is_finite())?;
+    // Third component required for a valid triple; relative cells use x/y only.
+    let _z = parse_number(z_raw).filter(|n| n.is_finite())?;
+    let lx = floor_to_i64(x)?;
+    let ly = floor_to_i64(y)?;
+    let cx = leptons_to_rel_cell(lx)?;
+    let cy = leptons_to_rel_cell(ly)?;
+    Some((cx, cy))
+}
+
+/// `floor(n)` into i64; non-finite already filtered; out-of-range → None.
+fn floor_to_i64(n: f64) -> Option<i64> {
+    let f = n.floor();
+    if !f.is_finite() {
+        return None;
+    }
+    // Reject values outside i64 before cast.
+    if f < i64::MIN as f64 || f > i64::MAX as f64 {
+        return None;
+    }
+    Some(f as i64)
+}
+
+/// Relative cell: `floor((128 + leptons) / 256)` with checked add and Euclidean floor.
+fn leptons_to_rel_cell(leptons: i64) -> Option<i32> {
+    let sum = leptons.checked_add(128)?;
+    let cell = sum.div_euclid(256);
+    if cell < i64::from(i32::MIN) || cell > i64::from(i32::MAX) {
+        return None;
+    }
+    Some(cell as i32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Rules, Sections};
+    use super::{FactoryLane, leptons_to_rel_cell, parse_exit_coord_cells};
+
+    fn sections(entries: &[(&str, &[(&str, &str)])]) -> Sections {
+        let mut map = Sections::new();
+        for (name, pairs) in entries {
+            map.insert(
+                (*name).to_string(),
+                pairs
+                    .iter()
+                    .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                    .collect(),
+            );
+        }
+        map
+    }
+
+    #[test]
+    fn real_war_factory_exit_offset_apron_and_delay() {
+        // Verified 5x3 ground factory: ExitCoord 512,256,0 → (2,1); Bib door end x=4; .044 → 39.
+        let ini = sections(&[
+            ("BuildingTypes", &[("0", "GAWEAP")]),
+            ("VehicleTypes", &[("0", "MTNK"), ("1", "BEAG")]),
+            (
+                "GAWEAP",
+                &[
+                    ("Strength", "1000"),
+                    ("Foundation", "5x3"),
+                    ("Factory", "UnitType"),
+                    ("WeaponsFactory", "yes"),
+                    ("Bib", "yes"),
+                    ("ExitCoord", "512,256,0"),
+                    ("DeployTime", ".044"),
+                ],
+            ),
+            ("MTNK", &[("Strength", "240"), ("Speed", "6")]),
+            (
+                "BEAG",
+                &[
+                    ("Strength", "240"),
+                    ("Speed", "8"),
+                    ("ConsideredAircraft", "yes"),
+                ],
+            ),
+        ]);
+        let rules = Rules::new(&ini);
+        let fact = rules.get("GAWEAP").unwrap();
+        assert_eq!(fact.foundation, Some((5, 3)));
+        let lane = rules
+            .factory_lane(fact.index)
+            .expect("ground weapons factory lane");
+        assert_eq!(
+            lane,
+            FactoryLane {
+                offset: Some((2, 1)),
+                apron: true,
+                delay: 39,
+            }
+        );
+        // Door parking relative x = w - 1 when apron (Bib).
+        let (w, _h) = fact.foundation.unwrap();
+        let (sx, sy) = lane.offset.unwrap();
+        assert_eq!((w - 1, sy), (4, 1));
+        assert_eq!((sx, sy), (2, 1));
+
+        let tank = rules.get("MTNK").unwrap();
+        assert!(!rules.considered_aircraft(tank.index));
+        let air = rules.get("BEAG").unwrap();
+        assert!(rules.considered_aircraft(air.index));
+    }
+
+    #[test]
+    fn malformed_exit_coord_falls_back_to_none_center() {
+        let ini = sections(&[
+            (
+                "BuildingTypes",
+                &[("0", "BAD1"), ("1", "BAD2"), ("2", "BAD3"), ("3", "OK")],
+            ),
+            (
+                "BAD1",
+                &[
+                    ("Strength", "800"),
+                    ("Foundation", "4x3"),
+                    ("Factory", "UnitType"),
+                    ("WeaponsFactory", "yes"),
+                    ("ExitCoord", "512,256"),
+                    ("DeployTime", "0"),
+                ],
+            ),
+            (
+                "BAD2",
+                &[
+                    ("Strength", "800"),
+                    ("Foundation", "4x3"),
+                    ("Factory", "UnitType"),
+                    ("WeaponsFactory", "yes"),
+                    ("ExitCoord", "abc,1,0"),
+                    ("DeployTime", "1"),
+                ],
+            ),
+            (
+                "BAD3",
+                &[
+                    ("Strength", "800"),
+                    ("Foundation", "4x3"),
+                    ("Factory", "UnitType"),
+                    ("WeaponsFactory", "yes"),
+                    ("ExitCoord", "1,2,3,4"),
+                    ("DeployTime", ".03"),
+                ],
+            ),
+            (
+                "OK",
+                &[
+                    ("Strength", "800"),
+                    ("Foundation", "4x3"),
+                    ("Factory", "UnitType"),
+                    ("WeaponsFactory", "yes"),
+                    // Missing ExitCoord → center.
+                    ("Bib", "no"),
+                    ("DeployTime", "0"),
+                ],
+            ),
+        ]);
+        let rules = Rules::new(&ini);
+        for id in ["BAD1", "BAD2", "BAD3", "OK"] {
+            let t = rules.get(id).unwrap();
+            let lane = rules.factory_lane(t.index).unwrap();
+            assert_eq!(lane.offset, None, "{id} uses center fallback");
+        }
+        assert_eq!(
+            rules
+                .factory_lane(rules.get("BAD3").unwrap().index)
+                .unwrap()
+                .delay,
+            27
+        );
+        assert!(
+            !rules
+                .factory_lane(rules.get("OK").unwrap().index)
+                .unwrap()
+                .apron
+        );
+    }
+
+    #[test]
+    fn naval_and_non_factory_excluded() {
+        let ini = sections(&[
+            (
+                "BuildingTypes",
+                &[
+                    ("0", "NAVAL"),
+                    ("1", "YARD"),
+                    ("2", "NOWEAP"),
+                    ("3", "LAND"),
+                ],
+            ),
+            (
+                "NAVAL",
+                &[
+                    ("Strength", "1000"),
+                    ("Foundation", "4x4"),
+                    ("Factory", "UnitType"),
+                    ("WeaponsFactory", "yes"),
+                    ("Naval", "yes"),
+                    ("ExitCoord", "512,256,0"),
+                    ("DeployTime", ".044"),
+                ],
+            ),
+            (
+                "YARD",
+                &[
+                    ("Strength", "1000"),
+                    ("Foundation", "4x4"),
+                    ("Factory", "BuildingType"),
+                    ("WeaponsFactory", "yes"),
+                ],
+            ),
+            (
+                "NOWEAP",
+                &[
+                    ("Strength", "1000"),
+                    ("Foundation", "5x3"),
+                    ("Factory", "UnitType"),
+                    ("WeaponsFactory", "no"),
+                    ("ExitCoord", "512,256,0"),
+                ],
+            ),
+            (
+                "LAND",
+                &[
+                    ("Strength", "1000"),
+                    ("Foundation", "5x3"),
+                    ("Factory", "UnitType"),
+                    ("WeaponsFactory", "yes"),
+                    ("Naval", "no"),
+                    ("Bib", "yes"),
+                    ("ExitCoord", "512,256,0"),
+                    ("DeployTime", ".044"),
+                ],
+            ),
+        ]);
+        let rules = Rules::new(&ini);
+        assert!(
+            rules
+                .factory_lane(rules.get("NAVAL").unwrap().index)
+                .is_none()
+        );
+        assert!(
+            rules
+                .factory_lane(rules.get("YARD").unwrap().index)
+                .is_none()
+        );
+        assert!(
+            rules
+                .factory_lane(rules.get("NOWEAP").unwrap().index)
+                .is_none()
+        );
+        let land = rules
+            .factory_lane(rules.get("LAND").unwrap().index)
+            .unwrap();
+        assert_eq!(land.offset, Some((2, 1)));
+        assert!(land.apron);
+        assert_eq!(land.delay, 39);
+    }
+
+    #[test]
+    fn case_insensitive_factory_keys() {
+        let ini = sections(&[
+            ("BuildingTypes", &[("0", "Weap")]),
+            ("VehicleTypes", &[("0", "AirThing")]),
+            (
+                "Weap",
+                &[
+                    ("Strength", "1000"),
+                    ("Foundation", "5x3"),
+                    ("Factory", "unittype"),
+                    ("WeaponsFactory", "YES"),
+                    ("Bib", "Yes"),
+                    ("ExitCoord", " 512 , 256 , 0 "),
+                    ("DeployTime", "0.044"),
+                ],
+            ),
+            (
+                "AirThing",
+                &[("Strength", "100"), ("ConsideredAircraft", "YES")],
+            ),
+        ]);
+        let rules = Rules::new(&ini);
+        let lane = rules
+            .factory_lane(rules.get("Weap").unwrap().index)
+            .expect("case-folded UnitType factory");
+        assert_eq!(lane.offset, Some((2, 1)));
+        assert!(lane.apron);
+        assert_eq!(lane.delay, 39);
+        assert!(rules.considered_aircraft(rules.get("AirThing").unwrap().index));
+    }
+
+    #[test]
+    fn index_bounds_and_negative_exit_floor() {
+        let ini = sections(&[
+            ("BuildingTypes", &[("0", "NEG")]),
+            (
+                "NEG",
+                &[
+                    ("Strength", "800"),
+                    ("Foundation", "3x3"),
+                    ("Factory", "UnitType"),
+                    ("WeaponsFactory", "yes"),
+                    // -385 → floor((128-385)/256) = floor(-257/256) = -2
+                    ("ExitCoord", "-385,-129,0"),
+                    ("DeployTime", "0"),
+                ],
+            ),
+        ]);
+        let rules = Rules::new(&ini);
+        let idx = rules.get("NEG").unwrap().index;
+        assert_eq!(rules.factory_lane(idx).unwrap().offset, Some((-2, -1)));
+        // Out-of-range techno index.
+        assert!(rules.factory_lane(u16::MAX).is_none());
+        assert!(!rules.considered_aircraft(u16::MAX));
+        assert!(!rules.considered_aircraft(idx));
+
+        assert_eq!(leptons_to_rel_cell(512), Some(2));
+        assert_eq!(leptons_to_rel_cell(256), Some(1));
+        assert_eq!(leptons_to_rel_cell(-385), Some(-2));
+        assert_eq!(leptons_to_rel_cell(-129), Some(-1));
+        // Overflowing lepton sum → None (malformed center path).
+        assert_eq!(parse_exit_coord_cells(&format!("{},0,0", i64::MAX)), None);
+        assert_eq!(leptons_to_rel_cell(i64::MAX), None);
+    }
+}

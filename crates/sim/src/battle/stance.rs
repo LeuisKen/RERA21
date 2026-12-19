@@ -1,0 +1,490 @@
+//! Infantry deploy / brace stance: stash secondary weapon + ballistics and swap with primary.
+//! Non-area DeployFire infantry (E1/GGI). Parent owns `Agent::stance`, move-site `leave_stance`,
+//! and match/web wiring. Area-fire deploy loops stay out of this module.
+
+use alloc::boxed::Box;
+
+use super::{
+    Ballistics, Battle, KIND_INFANTRY, Order, SIDE_PLAYER, UnitSpec, WeaponSpec,
+    maneuvers::Maneuver,
+};
+
+/// Stashed alternate weapon / ballistics for a brace-capable infantry unit.
+/// `deployed` is true while the alternate profile occupies the primary slots.
+#[derive(Clone, Debug)]
+pub(super) struct Stance {
+    weapon: WeaponSpec,
+    ballistics: Ballistics,
+    deployed: bool,
+}
+
+impl Battle {
+    /// Enable brace capability after configure / ballistics / special.
+    /// `enabled == true` takes `spec.secondary` and secondary ballistics as the
+    /// undeployed stash (primary stays active). `enabled == false` leaves ordinary
+    /// units unchanged. Rejects without partial writes.
+    pub fn configure_stance(&mut self, id: u32, enabled: bool) -> bool {
+        let Some(i) = self.index_of(id) else {
+            return false;
+        };
+        if self.units[i].hp <= 0 {
+            return false;
+        }
+        if !enabled {
+            return true;
+        }
+        if self.units[i].kind != KIND_INFANTRY {
+            return false;
+        }
+        let agent = &mut self.agents[i];
+        let Some(spec) = agent.spec.as_mut() else {
+            return false;
+        };
+        let Some(secondary) = spec.secondary.take() else {
+            return false;
+        };
+        let stash_ballistics = agent.ballistics[1];
+        agent.ballistics[1] = Ballistics::default();
+        agent.stance = Some(Box::new(Stance {
+            weapon: secondary,
+            ballistics: stash_ballistics,
+            deployed: false,
+        }));
+        true
+    }
+
+    /// Toggle deploy stance for a living player infantry that is not mind-controlled.
+    /// Clears orders, cancels boarding / capture / maneuvers, keeps fire cooldown,
+    /// and swaps the active primary with the stashed profile. Atomic on failure.
+    pub fn toggle_stance(&mut self, id: u32) -> bool {
+        if self.winner.is_some() {
+            return false;
+        }
+        let Some(i) = self.index_of(id) else {
+            return false;
+        };
+        if !self.toggle_stance_eligible(i) {
+            return false;
+        }
+
+        self.cancel_boarding(&[id]);
+        self.cancel_capture(&[id]);
+        self.cancel_garrison(&[id]);
+
+        let Some(i) = self.index_of(id) else {
+            return false;
+        };
+        if !self.toggle_stance_eligible(i) {
+            return false;
+        }
+
+        self.agents[i].order = Order::Idle;
+        self.agents[i].retaliate = false;
+        self.agents[i].maneuver = Maneuver::None;
+        // Fire cooldown is intentionally preserved across the swap.
+        self.swap_stance_at(i);
+        true
+    }
+
+    /// Whether unit `id` is currently in the deployed / braced profile.
+    pub fn is_deployed(&self, id: u32) -> bool {
+        match self.index_of(id) {
+            Some(ui) => self.is_braced(ui),
+            None => false,
+        }
+    }
+
+    /// Index-based brace check for move / order sites.
+    pub(super) fn is_braced(&self, ui: usize) -> bool {
+        self.agents
+            .get(ui)
+            .and_then(|a| a.stance.as_ref())
+            .is_some_and(|s| s.deployed)
+    }
+
+    /// Switch a braced unit back to its primary weapon profile (no order changes).
+    pub(super) fn leave_stance(&mut self, ui: usize) {
+        if !self.is_braced(ui) {
+            return;
+        }
+        self.swap_stance_at(ui);
+    }
+
+    fn toggle_stance_eligible(&self, i: usize) -> bool {
+        let u = self.units[i];
+        if u.hp <= 0 || u.side != SIDE_PLAYER || u.kind != KIND_INFANTRY {
+            return false;
+        }
+        if self.is_controlled(u.id) {
+            return false;
+        }
+        if self.agents[i].stance.is_none() {
+            return false;
+        }
+        self.agents[i].spec.is_some()
+    }
+
+    /// Swap primary weapon + primary ballistics with the stance stash; flip `deployed`.
+    fn swap_stance_at(&mut self, i: usize) {
+        let agent = &mut self.agents[i];
+        let Some(mut stance) = agent.stance.take() else {
+            return;
+        };
+        let Some(spec) = agent.spec.as_mut() else {
+            agent.stance = Some(stance);
+            return;
+        };
+        let current = primary_as_weapon(spec);
+        apply_primary(spec, stance.weapon);
+        stance.weapon = current;
+        core::mem::swap(&mut agent.ballistics[0], &mut stance.ballistics);
+        stance.deployed = !stance.deployed;
+        // Stance change cancels a committed burst; fire cooldown stays (caller / toggle).
+        agent.burst = Default::default();
+        agent.stance = Some(stance);
+    }
+}
+
+fn primary_as_weapon(spec: &UnitSpec) -> WeaponSpec {
+    WeaponSpec {
+        targets: spec.targets,
+        range_256: spec.range_256,
+        damage: spec.damage,
+        rof: spec.rof,
+        verses: spec.verses,
+    }
+}
+
+fn apply_primary(spec: &mut UnitSpec, w: WeaponSpec) {
+    spec.targets = w.targets;
+    spec.range_256 = w.range_256;
+    spec.damage = w.damage;
+    spec.rof = w.rof;
+    spec.verses = w.verses;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{
+        KIND_BASE, KIND_INFANTRY, KIND_TANK, SIDE_ENEMY, SIDE_PLAYER, Special, TARGETS_GROUND,
+        Unit, UnitSpec, WeaponSpec, default_hp, maneuvers::Maneuver,
+    };
+    use super::*;
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    fn u(id: u32, side: u8, kind: u8, x: i32, y: i32) -> Unit {
+        Unit {
+            id,
+            side,
+            x,
+            y,
+            hp: default_hp(kind),
+            kind,
+        }
+    }
+
+    fn open_map(w: i32, h: i32) -> Vec<bool> {
+        vec![false; (w * h) as usize]
+    }
+
+    fn dual_infantry() -> UnitSpec {
+        UnitSpec {
+            max_hp: 100,
+            targets: TARGETS_GROUND,
+            range_256: 3 * 256,
+            damage: 10,
+            rof: 8,
+            speed: 4,
+            armor: 0,
+            verses: [1000; 11],
+            secondary: Some(WeaponSpec {
+                targets: TARGETS_GROUND,
+                range_256: 5 * 256,
+                damage: 25,
+                rof: 14,
+                verses: [1000; 11],
+            }),
+        }
+    }
+
+    fn primary_ballistics() -> Ballistics {
+        Ballistics {
+            style: 0,
+            speed_256: 0,
+            spread_256: 0,
+            edge_1000: 1000,
+            affects_allies: false,
+            anim: *b"PRIMARY\0\0\0\0\0\0\0\0\0",
+            ..Default::default()
+        }
+    }
+
+    fn secondary_ballistics() -> Ballistics {
+        Ballistics {
+            style: 1,
+            speed_256: 256,
+            spread_256: 0,
+            edge_1000: 1000,
+            affects_allies: false,
+            anim: *b"SECOND\0\0\0\0\0\0\0\0\0\0",
+            ..Default::default()
+        }
+    }
+
+    fn ready_brace(b: &mut Battle, id: u32) {
+        assert!(b.configure(id, dual_infantry()));
+        assert!(b.configure_ballistics(id, primary_ballistics(), secondary_ballistics()));
+        assert!(b.configure_stance(id, true));
+    }
+
+    fn primary_damage(b: &Battle, id: u32) -> i32 {
+        let i = b.index_of(id).unwrap();
+        b.agents[i].spec.as_ref().unwrap().damage
+    }
+
+    fn primary_anim_prefix(b: &Battle, id: u32) -> [u8; 7] {
+        let i = b.index_of(id).unwrap();
+        let anim = b.agents[i].ballistics[0].anim;
+        [
+            anim[0], anim[1], anim[2], anim[3], anim[4], anim[5], anim[6],
+        ]
+    }
+
+    #[test]
+    fn configure_stance_stashes_secondary_keeps_primary() {
+        let mut b = Battle::new(
+            6,
+            4,
+            vec![u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1)],
+            open_map(6, 4),
+        );
+        ready_brace(&mut b, 1);
+        let i = b.index_of(1).unwrap();
+        let spec = b.agents[i].spec.as_ref().unwrap();
+        assert!(spec.secondary.is_none());
+        assert_eq!(spec.damage, 10);
+        assert_eq!(spec.range_256, 3 * 256);
+        assert!(!b.is_deployed(1));
+        assert!(!b.is_braced(i));
+        assert_eq!(primary_anim_prefix(&b, 1), *b"PRIMARY");
+        assert_eq!(b.agents[i].ballistics[1], Ballistics::default());
+    }
+
+    #[test]
+    fn toggle_swaps_weapon_and_ballistics_preserves_cooldown() {
+        let mut b = Battle::new(
+            6,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                u(9, SIDE_ENEMY, KIND_INFANTRY, 5, 3),
+            ],
+            open_map(6, 4),
+        );
+        ready_brace(&mut b, 1);
+        let i = b.index_of(1).unwrap();
+        b.agents[i].order = Order::Attack { target: 99 };
+        b.agents[i].maneuver = Maneuver::Hold;
+        b.agents[i].cooldown = 7;
+        b.agents[i].retaliate = true;
+
+        assert!(b.toggle_stance(1));
+        assert!(b.is_deployed(1));
+        assert_eq!(primary_damage(&b, 1), 25);
+        assert_eq!(primary_anim_prefix(&b, 1), *b"SECOND\0");
+        let i = b.index_of(1).unwrap();
+        assert!(matches!(b.agents[i].order, Order::Idle));
+        assert_eq!(b.agents[i].maneuver, Maneuver::None);
+        assert!(!b.agents[i].retaliate);
+        assert_eq!(b.agents[i].cooldown, 7);
+
+        assert!(b.toggle_stance(1));
+        assert!(!b.is_deployed(1));
+        assert_eq!(primary_damage(&b, 1), 10);
+        assert_eq!(primary_anim_prefix(&b, 1), *b"PRIMARY");
+        assert_eq!(b.agents[b.index_of(1).unwrap()].cooldown, 7);
+    }
+
+    #[test]
+    fn leave_stance_restores_primary_without_clearing_order() {
+        let mut b = Battle::new(
+            6,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                u(9, SIDE_ENEMY, KIND_INFANTRY, 5, 3),
+            ],
+            open_map(6, 4),
+        );
+        ready_brace(&mut b, 1);
+        assert!(b.toggle_stance(1));
+        let i = b.index_of(1).unwrap();
+        b.agents[i].order = Order::Move { x: 4, y: 1 };
+        b.agents[i].cooldown = 3;
+
+        b.leave_stance(i);
+        assert!(!b.is_deployed(1));
+        assert_eq!(primary_damage(&b, 1), 10);
+        assert!(matches!(
+            b.agents[b.index_of(1).unwrap()].order,
+            Order::Move { x: 4, y: 1 }
+        ));
+        assert_eq!(b.agents[b.index_of(1).unwrap()].cooldown, 3);
+
+        // Already undeployed: no-op.
+        b.leave_stance(b.index_of(1).unwrap());
+        assert_eq!(primary_damage(&b, 1), 10);
+    }
+
+    #[test]
+    fn configure_and_toggle_reject_without_partial_mutation() {
+        let mut b = Battle::new(
+            8,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 1),
+                u(2, SIDE_PLAYER, KIND_TANK, 1, 1),
+                u(3, SIDE_ENEMY, KIND_INFANTRY, 2, 1),
+                u(4, SIDE_PLAYER, KIND_INFANTRY, 3, 1),
+                u(5, SIDE_PLAYER, KIND_BASE, 4, 1),
+            ],
+            open_map(8, 4),
+        );
+
+        // enabled=false: living unit ok, no stance installed.
+        assert!(b.configure_stance(1, false));
+        assert!(b.agents[b.index_of(1).unwrap()].stance.is_none());
+
+        // Missing / dead.
+        assert!(!b.configure_stance(99, true));
+        let dead = b.index_of(4).unwrap();
+        b.units[dead].hp = 0;
+        assert!(!b.configure_stance(4, true));
+        assert!(b.agents[b.index_of(4).unwrap()].stance.is_none());
+
+        // Tank / base cannot brace.
+        assert!(b.configure(2, dual_infantry()));
+        assert!(!b.configure_stance(2, true));
+        assert!(b.agents[b.index_of(2).unwrap()].stance.is_none());
+        assert!(
+            b.agents[b.index_of(2).unwrap()]
+                .spec
+                .as_ref()
+                .unwrap()
+                .secondary
+                .is_some()
+        );
+
+        // Infantry without secondary.
+        assert!(b.configure(
+            1,
+            UnitSpec {
+                secondary: None,
+                ..dual_infantry()
+            },
+        ));
+        assert!(!b.configure_stance(1, true));
+        assert!(b.agents[b.index_of(1).unwrap()].stance.is_none());
+
+        // Enemy can be configured by match, but player toggle rejects.
+        ready_brace(&mut b, 3);
+        assert!(!b.is_deployed(3));
+        assert!(!b.toggle_stance(3));
+        assert!(!b.is_deployed(3));
+        assert_eq!(primary_damage(&b, 3), 10);
+
+        // Player without stance.
+        assert!(b.configure(1, dual_infantry()));
+        assert!(!b.toggle_stance(1));
+    }
+
+    #[test]
+    fn toggle_rejects_mind_controlled_and_cancels_capture() {
+        let mut b = Battle::new(
+            8,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 2, 1),
+                u(3, SIDE_PLAYER, KIND_INFANTRY, 3, 1),
+                u(4, SIDE_ENEMY, KIND_BASE, 5, 1),
+            ],
+            open_map(8, 4),
+        );
+        // Controller acquires unit 2; configure brace on the victim after transfer.
+        assert!(b.configure(
+            1,
+            UnitSpec {
+                max_hp: 100,
+                targets: TARGETS_GROUND,
+                range_256: 5 * 256,
+                damage: 1,
+                rof: 12,
+                speed: 4,
+                armor: 0,
+                verses: [1000; 11],
+                secondary: None,
+            },
+        ));
+        assert!(b.configure_special(
+            1,
+            Special {
+                capacity: 1,
+                ..Special::default()
+            },
+        ));
+        let ai = b.index_of(1).unwrap();
+        let ti = b.index_of(2).unwrap();
+        assert!(b.control_fire(ai, ti));
+        assert!(b.is_controlled(2));
+        // Victim is now player-side under control — brace setup then toggle must fail.
+        ready_brace(&mut b, 2);
+        assert!(!b.toggle_stance(2));
+        assert!(!b.is_deployed(2));
+        assert_eq!(primary_damage(&b, 2), 10);
+
+        // Capture cancel on successful toggle.
+        ready_brace(&mut b, 3);
+        let engineer = b.index_of(3).unwrap();
+        b.agents[engineer].special.engineer = true;
+        let base = b.index_of(4).unwrap();
+        b.agents[base].special.capturable = true;
+        assert!(b.capture(3, 4));
+        assert!(b.agents[b.index_of(3).unwrap()].engineer_target.is_some());
+        assert!(b.toggle_stance(3));
+        assert!(b.is_deployed(3));
+        assert!(b.agents[b.index_of(3).unwrap()].engineer_target.is_none());
+        assert!(matches!(
+            b.agents[b.index_of(3).unwrap()].order,
+            Order::Idle
+        ));
+    }
+
+    #[test]
+    fn toggle_cancels_boarding_reservation() {
+        let mut b = Battle::new(
+            6,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 1),
+                u(3, SIDE_PLAYER, KIND_TANK, 3, 1),
+                u(9, SIDE_ENEMY, KIND_INFANTRY, 5, 3),
+            ],
+            open_map(6, 4),
+        );
+        ready_brace(&mut b, 1);
+        assert!(b.board(&[(1, 1)], 3, 2, 1));
+        assert!(b.toggle_stance(1));
+        assert!(b.is_deployed(1));
+        assert!(
+            b.index_of(1).is_some(),
+            "passenger must remain on map after cancel"
+        );
+        assert!(!b.is_carried(1));
+        assert!(matches!(
+            b.agents[b.index_of(1).unwrap()].order,
+            Order::Idle
+        ));
+    }
+}

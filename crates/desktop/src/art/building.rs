@@ -1,0 +1,2492 @@
+//! Dynamic building overlays: Idle/Active layers, Buildup progress, LightGrey neutrals.
+//!
+//! Timing uses battle ticks only. Building-factory delivery drives ProductionAnim once
+//! (replacing Idle, keeping Active). BibShape is a separate underlay via `building_bib`
+//! (scene draws it before bodies). Ground factory doors use `factory_door` (UnderDoor
+//! behind the vehicle / Deploying+Active in front). Roof doors / Powered are not wired yet.
+
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+
+use rera21_assets::ini::Ini;
+
+use super::{
+    Art, BUILDING_TOP_DY, CachedSprite, MAX_CANVAS, ShpAnchor, TYPE_CACHE_LIMIT, TheaterInfo,
+    eq_ignore, flag_no, flag_yes, normalize_id, resolve_art_section, resolve_image_stem,
+    resolve_rules_image, resolve_shp, team_rgb,
+};
+use crate::canvas::Image;
+use crate::library::Library;
+
+/// Frames/minute default: rate 900 advances one frame per tick.
+const DEFAULT_RATE: u32 = 900;
+
+/// Ready-state overlay keys (body drawn separately). Bib / Production / doors omitted.
+const LAYER_KEYS: &[&str] = &[
+    "IdleAnim",
+    "ActiveAnim",
+    "ActiveAnimTwo",
+    "ActiveAnimThree",
+    "ActiveAnimFour",
+];
+
+/// Active stack drawn with DeployingAnim on the factory-door front layer.
+const ACTIVE_LAYER_KEYS: &[&str] = &[
+    "ActiveAnim",
+    "ActiveAnimTwo",
+    "ActiveAnimThree",
+    "ActiveAnimFour",
+];
+
+const DEFAULT_NEUTRAL: [u8; 3] = [240, 240, 240]; // LightGrey HSV 0,0,240
+const NUM_BOUND: i32 = 1_000_000;
+const META_CACHE_LIMIT: usize = TYPE_CACHE_LIMIT;
+
+#[derive(Clone, Debug)]
+struct LayerSpec {
+    key: &'static str,
+    name: String,
+    damaged: String,
+    x: i32,
+    y: i32,
+}
+
+#[derive(Clone, Debug)]
+struct AnimVariant {
+    shp: String,
+    shadow_start: usize,
+    start: usize,
+    count: usize,
+    rate: u32,
+    reverse: bool,
+    loop_count: i32,
+}
+
+#[derive(Clone, Debug)]
+struct OverlayLayer {
+    key: &'static str,
+    x: i32,
+    y: i32,
+    normal: AnimVariant,
+    damaged: Option<AnimVariant>,
+}
+
+/// Independent BibShape underlay (own canvas; never composited into `building_sprite`).
+#[derive(Clone, Debug)]
+struct BibLayer {
+    shp: String,
+    shadow_start: usize,
+    /// Non-shadow body frames (1 → damaged stays on frame 0).
+    body_frames: usize,
+}
+
+/// Ground factory door pair: both layers required or the plan omits doors entirely.
+#[derive(Clone, Debug)]
+struct FactoryDoorLayers {
+    /// UnderDoorAnim — rear ground layer (behind the exiting vehicle).
+    under: OverlayLayer,
+    /// DeployingAnim — front door sheet; `factory_door(..., front=true)` adds Active…Four.
+    deploying: OverlayLayer,
+}
+
+#[derive(Debug)]
+pub(super) struct BuildingPlan {
+    body_shp: String,
+    body_shadow: usize,
+    body_frames: usize,
+    /// Optional BibShape apron; drawn by `building_bib`, not the body composite.
+    bib: Option<BibLayer>,
+    /// Buildup name from art; default Shadow=yes even without a subsection.
+    buildup: Option<AnimVariant>,
+    /// Construction-yard delivery crane; absent when art omits ProductionAnim.
+    production: Option<OverlayLayer>,
+    /// Ground DeployingAnim + UnderDoorAnim; both must resolve or `None`.
+    door: Option<FactoryDoorLayers>,
+    overlays: Vec<OverlayLayer>,
+}
+
+pub(super) type BuildingPlanCache = HashMap<String, Option<Rc<BuildingPlan>>>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AnimTiming {
+    start: usize,
+    count: usize,
+    rate: u32,
+    reverse: bool,
+    loop_count: i32,
+}
+
+impl Art {
+    /// Multilayer building sprite (body + Idle/Active…, or Buildup-only).
+    /// `buildup` is `(elapsed, total)` from `BattleSession::buildup`; `None` = ready.
+    /// `delivery` is sim ticks since a building-factory Delivering event (`0` = start);
+    /// `None` keeps Idle. Finite ProductionAnim LoopCount completion restores Idle.
+    /// Does not use the mobile walk-frame cap of 6.
+    /// Cache keys use visible frame / damage / side / buildup / production — never raw tick.
+    #[allow(clippy::too_many_arguments)] // side/tick + buildup + damage + delivery
+    pub fn building_sprite(
+        &mut self,
+        lib: &Library,
+        type_id: &str,
+        side: u8,
+        tick: u32,
+        buildup: Option<(u32, u32)>,
+        damaged: bool,
+        delivery: Option<u32>,
+    ) -> Option<(&Image, i32, i32)> {
+        let tid = type_id.trim();
+        if tid.is_empty() {
+            return None;
+        }
+        let team = team_rgb(side, self.player_color, &self.seat_colors, self.neutral_rgb);
+        let plan = self.building_plan(lib, tid)?;
+
+        let key = building_cache_key(tid, side, tick, buildup, damaged, delivery, &plan);
+        if !self.cache.contains_key(&key) {
+            let rendered = render_building(
+                self, lib, &plan, side, team, tick, buildup, damaged, delivery,
+            )?;
+            self.insert_cache(key.clone(), rendered);
+        }
+        let entry = self.cache.get(&key)?;
+        Some((&entry.image, entry.ox, entry.oy))
+    }
+
+    /// Independent BibShape apron underlay (own canvas, Building anchor).
+    /// Scene draws this before vehicles and the building body; never merged into
+    /// `building_sprite` or hit tests. Missing BibShape / SHP → `None`.
+    /// Frame is static: normal 0, damaged 1 when the non-shadow half has it.
+    pub fn building_bib(
+        &mut self,
+        lib: &Library,
+        type_id: &str,
+        side: u8,
+        damaged: bool,
+    ) -> Option<(&Image, i32, i32)> {
+        let tid = type_id.trim();
+        if tid.is_empty() {
+            return None;
+        }
+        let plan = self.building_plan(lib, tid)?;
+        let bib = plan.bib.as_ref()?;
+        let frame = bib_frame(damaged, bib.body_frames);
+        let key = bib_cache_key(&bib.shp, side, damaged, frame, bib.shadow_start);
+        if !self.cache.contains_key(&key) {
+            let team = team_rgb(side, self.player_color, &self.seat_colors, self.neutral_rgb);
+            let rendered = self.raster_shp(
+                lib,
+                &bib.shp,
+                frame,
+                bib.shadow_start,
+                Some(team),
+                ShpAnchor::Building,
+            )?;
+            self.insert_cache(key.clone(), rendered);
+        }
+        let entry = self.cache.get(&key)?;
+        Some((&entry.image, entry.ox, entry.oy))
+    }
+
+    /// Damaged overlay substitution when hp/max ≤ AudioVisual ConditionYellow (default 0.5).
+    pub fn building_damaged(&self, hp: i32, max_hp: i32) -> bool {
+        is_damaged(&self.rules, hp, max_hp)
+    }
+
+    /// Ground factory door layers while Delivering a land vehicle.
+    /// `time` is `(battle tick, delivery elapsed)`; door sheets advance by elapsed,
+    /// Active overlays on the front layer keep using tick. `front == false` returns
+    /// UnderDoorAnim alone; `front == true` returns DeployingAnim composited with
+    /// ActiveAnim…Four. Body and Idle are not drawn here — caller sandwiches the
+    /// vehicle between the two layers and keeps Bib via `building_bib`.
+    /// Missing either door art, or failure to rasterize either layer → `None` for
+    /// both `front` values (caller falls back to the regular building sprite).
+    pub fn factory_door(
+        &mut self,
+        lib: &Library,
+        type_id: &str,
+        side: u8,
+        damaged: bool,
+        time: (u32, u32),
+        front: bool,
+    ) -> Option<(&Image, i32, i32)> {
+        let tid = type_id.trim();
+        if tid.is_empty() {
+            return None;
+        }
+        let (tick, elapsed) = time;
+        let team = team_rgb(side, self.player_color, &self.seat_colors, self.neutral_rgb);
+        let plan = self.building_plan(lib, tid)?;
+        let doors = plan.door.as_ref()?;
+
+        let time = (tick, elapsed);
+        let under_key = factory_door_cache_key(tid, side, damaged, false, time, &plan)?;
+        let front_key = factory_door_cache_key(tid, side, damaged, true, time, &plan)?;
+
+        let need_under = !self.cache.contains_key(&under_key);
+        let need_front = !self.cache.contains_key(&front_key);
+        if need_under || need_front {
+            let under = render_factory_door_under(self, lib, doors, side, team, damaged, elapsed);
+            let face = render_factory_door_front(self, lib, &plan, side, team, damaged, time);
+            match (under, face) {
+                (Some(u), Some(f)) => {
+                    if need_under {
+                        self.insert_cache(under_key.clone(), u);
+                    }
+                    if need_front {
+                        self.insert_cache(front_key.clone(), f);
+                    }
+                }
+                _ => {
+                    // Either layer unusable → neither front nor under may be served.
+                    self.cache.remove(&under_key);
+                    self.cache.remove(&front_key);
+                    return None;
+                }
+            }
+        }
+
+        let key = if front { &front_key } else { &under_key };
+        let entry = self.cache.get(key)?;
+        Some((&entry.image, entry.ox, entry.oy))
+    }
+
+    fn building_plan(&mut self, lib: &Library, type_id: &str) -> Option<Rc<BuildingPlan>> {
+        let key = normalize_id(type_id);
+        if let Some(hit) = self.building_plans.borrow().get(&key) {
+            return hit.clone();
+        }
+        let plan = load_building_plan(lib, &self.rules, &self.art_ini, &self.theater, type_id)
+            .map(Rc::new);
+        {
+            let mut plans = self.building_plans.borrow_mut();
+            if plans.len() >= META_CACHE_LIMIT {
+                let victim = plans.keys().next().cloned();
+                if let Some(v) = victim {
+                    plans.remove(&v);
+                }
+            }
+            plans.insert(key, plan.clone());
+        }
+        plan
+    }
+}
+
+/// Composite cache key: side, damage, buildup/overlay/production visible frames — not absolute tick.
+fn building_cache_key(
+    type_id: &str,
+    side: u8,
+    tick: u32,
+    buildup: Option<(u32, u32)>,
+    damaged: bool,
+    delivery: Option<u32>,
+    plan: &BuildingPlan,
+) -> String {
+    let mut key = format!("b|{}|{}|{}", normalize_id(type_id), side, damaged as u8);
+    if let Some((elapsed, total)) = buildup {
+        let frames = plan.buildup.as_ref().map(|b| b.count.max(1)).unwrap_or(1);
+        let frame = buildup_frame(frames, elapsed, total);
+        // Progress frame only — not raw elapsed/tick (avoids per-tick cache misses).
+        key.push_str(&format!("|u{frame}"));
+    } else {
+        let prod_frame = playing_production_frame(plan, damaged, delivery);
+        for layer in &plan.overlays {
+            if layer.key == "IdleAnim" && prod_frame.is_some() {
+                // Production replaces Idle for this composite — omit idle frame from key.
+                continue;
+            }
+            let v = if damaged {
+                layer.damaged.as_ref().unwrap_or(&layer.normal)
+            } else {
+                &layer.normal
+            };
+            let frame = anim_frame(timing_of(v), tick);
+            key.push_str(&format!("|{}:{frame}", layer.key));
+        }
+        if let Some(frame) = prod_frame {
+            key.push_str(&format!("|ProductionAnim:{frame}"));
+        }
+        let body_frame = if damaged && plan.body_frames > 1 {
+            1
+        } else {
+            0
+        };
+        key.push_str(&format!("|body:{body_frame}"));
+    }
+    key
+}
+
+/// Independent layer raster key (shared body across overlay frame changes).
+fn layer_raster_key(shp: &str, frame: usize, shadow_start: usize, side: u8) -> String {
+    format!("L|{shp}|{frame}|{shadow_start}|{side}")
+}
+
+fn timing_of(v: &AnimVariant) -> AnimTiming {
+    AnimTiming {
+        start: v.start,
+        count: v.count.max(1),
+        rate: v.rate,
+        reverse: v.reverse,
+        loop_count: v.loop_count,
+    }
+}
+
+#[allow(clippy::too_many_arguments)] // plan + side/team + tick-derived frames + buildup + delivery
+fn render_building(
+    art: &mut Art,
+    lib: &Library,
+    plan: &BuildingPlan,
+    side: u8,
+    team: [u8; 3],
+    tick: u32,
+    buildup: Option<(u32, u32)>,
+    damaged: bool,
+    delivery: Option<u32>,
+) -> Option<CachedSprite> {
+    // Buildup in progress: only buildup layer; missing art falls back to ready body.
+    if let Some((elapsed, total)) = buildup {
+        if let Some(b) = plan.buildup.as_ref() {
+            let frame = buildup_frame(b.count.max(1), elapsed, total);
+            let layer =
+                cached_layer_blit(art, lib, &b.shp, frame, b.shadow_start, side, team, 0, 0)?;
+            return Some(layer_to_cached(layer));
+        }
+        // Missing buildup resource → ready body only (no overlays while "building").
+        let body = cached_layer_blit(
+            art,
+            lib,
+            &plan.body_shp,
+            0,
+            plan.body_shadow,
+            side,
+            team,
+            0,
+            0,
+        )?;
+        return Some(layer_to_cached(body));
+    }
+
+    // Ready: body + IdleAnim (or ProductionAnim while delivering) + ActiveAnim…Four.
+    // BibShape is drawn separately via `building_bib` (not composited here).
+    // Ground factory doors are drawn via `factory_door`, not this composite.
+    // TODO(compat): SpecialAnim / roof factory doors / Powered pause-hide /
+    // garrisoned substitutes are not drawn yet — replace when those session
+    // signals and art keys are wired on this path.
+    let mut parts: Vec<LayerBlit> = Vec::new();
+    let body_frame = if damaged && plan.body_frames > 1 {
+        1
+    } else {
+        0
+    };
+    let body = cached_layer_blit(
+        art,
+        lib,
+        &plan.body_shp,
+        body_frame,
+        plan.body_shadow,
+        side,
+        team,
+        0,
+        0,
+    )?;
+    parts.push(body);
+
+    let prod_frame = playing_production_frame(plan, damaged, delivery);
+    let mut prod_pending = prod_frame.and_then(|frame| {
+        let layer = plan.production.as_ref()?;
+        let v = if damaged {
+            layer.damaged.as_ref().unwrap_or(&layer.normal)
+        } else {
+            &layer.normal
+        };
+        cached_layer_blit(
+            art,
+            lib,
+            &v.shp,
+            frame,
+            v.shadow_start,
+            side,
+            team,
+            layer.x,
+            layer.y,
+        )
+    });
+
+    for layer in &plan.overlays {
+        if layer.key == "IdleAnim" {
+            if let Some(blit) = prod_pending.take() {
+                // Delivery replaces Idle; Active layers stay.
+                parts.push(blit);
+                continue;
+            }
+        }
+        let v = if damaged {
+            layer.damaged.as_ref().unwrap_or(&layer.normal)
+        } else {
+            &layer.normal
+        };
+        let frame = anim_frame(timing_of(v), tick);
+        if let Some(blit) = cached_layer_blit(
+            art,
+            lib,
+            &v.shp,
+            frame,
+            v.shadow_start,
+            side,
+            team,
+            layer.x,
+            layer.y,
+        ) {
+            parts.push(blit);
+        }
+        // Missing optional overlay: skip (keep body / other layers).
+    }
+    // No IdleAnim slot: still draw production above body when delivering.
+    if let Some(blit) = prod_pending {
+        parts.insert(1.min(parts.len()), blit);
+    }
+
+    Some(composite_layers(parts))
+}
+
+struct LayerBlit {
+    image: Image,
+    ox: i32,
+    oy: i32,
+}
+
+/// Raster one SHP sheet frame; reuse Art sprite cache so static bodies are not re-parsed.
+#[allow(clippy::too_many_arguments)] // shp + frame + shadow + side/team + overlay offset
+fn cached_layer_blit(
+    art: &mut Art,
+    lib: &Library,
+    shp_name: &str,
+    body: usize,
+    shadow_start: usize,
+    side: u8,
+    team: [u8; 3],
+    x_off: i32,
+    y_off: i32,
+) -> Option<LayerBlit> {
+    let key = layer_raster_key(shp_name, body, shadow_start, side);
+    if let Some(hit) = art.cache.get(&key) {
+        return Some(LayerBlit {
+            image: hit.image.clone(),
+            ox: hit.ox.saturating_add(x_off),
+            oy: hit.oy.saturating_add(y_off),
+        });
+    }
+    let sprite = art.raster_shp(
+        lib,
+        shp_name,
+        body,
+        shadow_start,
+        Some(team),
+        ShpAnchor::Building,
+    )?;
+    let blit = LayerBlit {
+        image: sprite.image.clone(),
+        ox: sprite.ox.saturating_add(x_off),
+        oy: sprite.oy.saturating_add(y_off),
+    };
+    // Store unoffset sheet; overlay X/Y applied at blit time so combinations share the body.
+    art.insert_cache(key, sprite);
+    Some(blit)
+}
+
+fn layer_to_cached(layer: LayerBlit) -> CachedSprite {
+    let bytes = layer.image.pixels.len();
+    CachedSprite {
+        image: layer.image,
+        ox: layer.ox,
+        oy: layer.oy,
+        bytes,
+    }
+}
+
+fn composite_layers(parts: Vec<LayerBlit>) -> CachedSprite {
+    if parts.is_empty() {
+        return CachedSprite {
+            image: Image::new(1, 1, vec![0, 0, 0, 0]),
+            ox: 0,
+            oy: -BUILDING_TOP_DY,
+            bytes: 4,
+        };
+    }
+    if parts.len() == 1 {
+        return layer_to_cached(parts.into_iter().next().unwrap());
+    }
+
+    let mut min_x = i32::MAX;
+    let mut min_y = i32::MAX;
+    let mut max_x = i32::MIN;
+    let mut max_y = i32::MIN;
+    for p in &parts {
+        min_x = min_x.min(p.ox);
+        min_y = min_y.min(p.oy);
+        max_x = max_x.max(p.ox.saturating_add(p.image.w as i32));
+        max_y = max_y.max(p.oy.saturating_add(p.image.h as i32));
+    }
+    let width = (max_x.saturating_sub(min_x)).max(1) as usize;
+    let height = (max_y.saturating_sub(min_y)).max(1) as usize;
+    // Cap runaway composites.
+    let width = width.min(MAX_CANVAS);
+    let height = height.min(MAX_CANVAS);
+    let mut pixels = vec![0u8; width.saturating_mul(height).saturating_mul(4)];
+
+    for p in &parts {
+        blit_image(
+            &mut pixels,
+            width,
+            height,
+            &p.image,
+            p.ox.saturating_sub(min_x),
+            p.oy.saturating_sub(min_y),
+        );
+    }
+
+    let bytes = pixels.len();
+    CachedSprite {
+        image: Image::new(width, height, pixels),
+        ox: min_x,
+        oy: min_y,
+        bytes,
+    }
+}
+
+fn blit_image(out: &mut [u8], out_w: usize, out_h: usize, src: &Image, dx: i32, dy: i32) {
+    for y in 0..src.h {
+        let oy = dy.saturating_add(y as i32);
+        if oy < 0 || oy as usize >= out_h {
+            continue;
+        }
+        for x in 0..src.w {
+            let ox = dx.saturating_add(x as i32);
+            if ox < 0 || ox as usize >= out_w {
+                continue;
+            }
+            let si = (y * src.w + x) * 4;
+            let a = src.pixels[si + 3];
+            if a == 0 {
+                continue;
+            }
+            let di = (oy as usize * out_w + ox as usize) * 4;
+            // Later layers overwrite; soft shadows only fill empty.
+            if a <= 96 && out[di + 3] != 0 {
+                continue;
+            }
+            out[di] = src.pixels[si];
+            out[di + 1] = src.pixels[si + 1];
+            out[di + 2] = src.pixels[si + 2];
+            out[di + 3] = a;
+        }
+    }
+}
+
+fn load_building_plan(
+    lib: &Library,
+    rules: &Ini,
+    art_ini: &Ini,
+    theater: &TheaterInfo,
+    type_id: &str,
+) -> Option<BuildingPlan> {
+    let raw = type_id.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let rules_name = resolve_rules_image(rules, raw);
+    let art_name = resolve_art_section(art_ini, &rules_name, raw);
+    let image_stem = resolve_image_stem(art_ini, rules, &art_name, raw);
+    if image_stem.is_empty() || eq_ignore(&image_stem, "none") || eq_ignore(&image_stem, "null") {
+        return None;
+    }
+    let use_theater =
+        flag_yes(art_ini.get(&art_name, "Theater")) || flag_yes(art_ini.get(&art_name, "theater"));
+    let body_shp = resolve_shp(lib, &image_stem, use_theater, theater)?;
+    let body_bytes = lib.read(&body_shp).ok()?;
+    let body_parsed = rera21_assets::shp::Shp::parse(&body_bytes).ok()?;
+    let frame_count = body_parsed.frame_count();
+    let has_shadow =
+        !flag_no(art_ini.get(&art_name, "Shadow")) && !flag_no(art_ini.get(&art_name, "HasShadow"));
+    let body_shadow = if has_shadow && frame_count >= 2 && frame_count % 2 == 0 {
+        frame_count / 2
+    } else {
+        0
+    };
+    let body_frames = if body_shadow > 0 {
+        body_shadow
+    } else {
+        frame_count.max(1)
+    };
+
+    let section = art_ini.section(&art_name);
+    let bib = resolve_bib_layer(lib, art_ini, theater, section, use_theater, has_shadow);
+    let buildup = resolve_buildup_variant(lib, art_ini, theater, section);
+    let production = load_named_overlay_layer(lib, art_ini, theater, section, "ProductionAnim");
+    let door = load_factory_door_layers(lib, art_ini, theater, section);
+
+    let specs = layer_specs(section);
+    let mut overlays = Vec::new();
+    for spec in specs {
+        let Some(normal) = load_anim_variant(lib, art_ini, theater, &spec.name, false) else {
+            continue;
+        };
+        let damaged = if spec.damaged.is_empty() {
+            None
+        } else {
+            load_anim_variant(lib, art_ini, theater, &spec.damaged, false)
+        };
+        overlays.push(OverlayLayer {
+            key: spec.key,
+            x: spec.x,
+            y: spec.y,
+            normal,
+            damaged,
+        });
+    }
+
+    Some(BuildingPlan {
+        body_shp,
+        body_shadow,
+        body_frames,
+        bib,
+        buildup,
+        production,
+        door,
+        overlays,
+    })
+}
+
+/// BibShape underlay metadata: parent Theater / Shadow, optional Image redirect stem.
+fn resolve_bib_layer(
+    lib: &Library,
+    art_ini: &Ini,
+    theater: &TheaterInfo,
+    section: Option<&[(String, String)]>,
+    parent_use_theater: bool,
+    parent_has_shadow: bool,
+) -> Option<BibLayer> {
+    let raw = clean_name(section_get(section, "BibShape"))?;
+    let authored = strip_shape_ext(&raw);
+    if authored.is_empty() || eq_ignore(&authored, "none") || eq_ignore(&authored, "null") {
+        return None;
+    }
+    let image_stem = resolve_bib_image_stem(art_ini, &authored);
+    let shp = resolve_shp(lib, &image_stem, parent_use_theater, theater)?;
+    let bytes = lib.read(&shp).ok()?;
+    let parsed = rera21_assets::shp::Shp::parse(&bytes).ok()?;
+    let frame_count = parsed.frame_count();
+    let shadow_start = if parent_has_shadow && frame_count >= 2 && frame_count % 2 == 0 {
+        frame_count / 2
+    } else {
+        0
+    };
+    let body_frames = if shadow_start > 0 {
+        shadow_start
+    } else {
+        frame_count.max(1)
+    };
+    Some(BibLayer {
+        shp,
+        shadow_start,
+        body_frames,
+    })
+}
+
+/// Follow BibShape art subsection `Image=` redirects; missing subsection keeps the stem.
+fn resolve_bib_image_stem(art_ini: &Ini, authored: &str) -> String {
+    let mut stem = strip_shape_ext(authored);
+    if stem.is_empty() {
+        return stem;
+    }
+    let mut visited = HashSet::new();
+
+    loop {
+        let key = stem.to_ascii_lowercase();
+        if !visited.insert(key) {
+            break;
+        }
+
+        let Some(section) = art_ini.section(&stem) else {
+            break;
+        };
+
+        // section_get already matches Image keys case-insensitively.
+        let image = section_get(Some(section), "Image")
+            .map(str::trim)
+            .unwrap_or("");
+        if image.is_empty() || eq_ignore(image, "none") || eq_ignore(image, "null") {
+            break;
+        }
+        let next = strip_shape_ext(image);
+        if next.is_empty() || next.eq_ignore_ascii_case(&stem) {
+            if !next.is_empty() {
+                stem = next;
+            }
+            break;
+        }
+        stem = next;
+    }
+    stem
+}
+
+fn strip_shape_ext(name: &str) -> String {
+    let name = name.trim();
+    if let Some((stem, ext)) = name.rsplit_once('.') {
+        if ext.eq_ignore_ascii_case("shp") || ext.eq_ignore_ascii_case("vxl") {
+            return stem.to_string();
+        }
+    }
+    name.to_string()
+}
+
+/// Static bib body frame: damaged uses 1 only when the non-shadow half has it.
+fn bib_frame(damaged: bool, body_frames: usize) -> usize {
+    if damaged && body_frames > 1 { 1 } else { 0 }
+}
+
+/// Cache key: side + damage + asset + frame (+ shadow half for raster identity).
+fn bib_cache_key(shp: &str, side: u8, damaged: bool, frame: usize, shadow_start: usize) -> String {
+    format!(
+        "bib|{}|{}|{}|{}|{}",
+        shp, side, damaged as u8, frame, shadow_start
+    )
+}
+
+/// Optional named overlay (+ Damaged / X / Y) from the building art section.
+fn load_named_overlay_layer(
+    lib: &Library,
+    art_ini: &Ini,
+    theater: &TheaterInfo,
+    section: Option<&[(String, String)]>,
+    key: &'static str,
+) -> Option<OverlayLayer> {
+    let name = clean_name(section_get(section, key))?;
+    let normal = load_anim_variant(lib, art_ini, theater, &name, false)?;
+    let damaged_name =
+        clean_name(section_get(section, &format!("{key}Damaged"))).unwrap_or_default();
+    let damaged = if damaged_name.is_empty() {
+        None
+    } else {
+        load_anim_variant(lib, art_ini, theater, &damaged_name, false)
+    };
+    Some(OverlayLayer {
+        key,
+        x: bounded_i32(section_get(section, &format!("{key}X")), 0),
+        y: bounded_i32(section_get(section, &format!("{key}Y")), 0),
+        normal,
+        damaged,
+    })
+}
+
+/// Ground factory doors require both DeployingAnim and UnderDoorAnim with resolvable SHP.
+fn load_factory_door_layers(
+    lib: &Library,
+    art_ini: &Ini,
+    theater: &TheaterInfo,
+    section: Option<&[(String, String)]>,
+) -> Option<FactoryDoorLayers> {
+    let under = load_named_overlay_layer(lib, art_ini, theater, section, "UnderDoorAnim")?;
+    let deploying = load_named_overlay_layer(lib, art_ini, theater, section, "DeployingAnim")?;
+    Some(FactoryDoorLayers { under, deploying })
+}
+
+/// Visible door-sheet frame from delivery `elapsed` (holds last on finite LoopCount).
+fn door_layer_frame(layer: &OverlayLayer, damaged: bool, elapsed: u32) -> usize {
+    let v = if damaged {
+        layer.damaged.as_ref().unwrap_or(&layer.normal)
+    } else {
+        &layer.normal
+    };
+    anim_frame(timing_of(v), elapsed)
+}
+
+fn overlay_variant(layer: &OverlayLayer, damaged: bool) -> &AnimVariant {
+    if damaged {
+        layer.damaged.as_ref().unwrap_or(&layer.normal)
+    } else {
+        &layer.normal
+    }
+}
+
+/// Cache key for one factory-door canvas: visible frames only — never raw tick/elapsed.
+fn factory_door_cache_key(
+    type_id: &str,
+    side: u8,
+    damaged: bool,
+    front: bool,
+    time: (u32, u32),
+    plan: &BuildingPlan,
+) -> Option<String> {
+    let doors = plan.door.as_ref()?;
+    let (tick, elapsed) = time;
+    let mut key = format!(
+        "fd|{}|{}|{}|{}",
+        normalize_id(type_id),
+        side,
+        damaged as u8,
+        front as u8
+    );
+    if front {
+        let deploy = door_layer_frame(&doors.deploying, damaged, elapsed);
+        key.push_str(&format!("|DeployingAnim:{deploy}"));
+        for layer in &plan.overlays {
+            if !ACTIVE_LAYER_KEYS.contains(&layer.key) {
+                continue;
+            }
+            let v = overlay_variant(layer, damaged);
+            let frame = anim_frame(timing_of(v), tick);
+            key.push_str(&format!("|{}:{frame}", layer.key));
+        }
+    } else {
+        let under = door_layer_frame(&doors.under, damaged, elapsed);
+        key.push_str(&format!("|UnderDoorAnim:{under}"));
+    }
+    Some(key)
+}
+
+fn render_factory_door_under(
+    art: &mut Art,
+    lib: &Library,
+    doors: &FactoryDoorLayers,
+    side: u8,
+    team: [u8; 3],
+    damaged: bool,
+    elapsed: u32,
+) -> Option<CachedSprite> {
+    let layer = &doors.under;
+    let v = overlay_variant(layer, damaged);
+    let frame = door_layer_frame(layer, damaged, elapsed);
+    let blit = cached_layer_blit(
+        art,
+        lib,
+        &v.shp,
+        frame,
+        v.shadow_start,
+        side,
+        team,
+        layer.x,
+        layer.y,
+    )?;
+    Some(layer_to_cached(blit))
+}
+
+fn render_factory_door_front(
+    art: &mut Art,
+    lib: &Library,
+    plan: &BuildingPlan,
+    side: u8,
+    team: [u8; 3],
+    damaged: bool,
+    time: (u32, u32),
+) -> Option<CachedSprite> {
+    let doors = plan.door.as_ref()?;
+    let (tick, elapsed) = time;
+    let mut parts: Vec<LayerBlit> = Vec::new();
+    let layer = &doors.deploying;
+    let v = overlay_variant(layer, damaged);
+    let frame = door_layer_frame(layer, damaged, elapsed);
+    let deploy = cached_layer_blit(
+        art,
+        lib,
+        &v.shp,
+        frame,
+        v.shadow_start,
+        side,
+        team,
+        layer.x,
+        layer.y,
+    )?;
+    parts.push(deploy);
+
+    for overlay in &plan.overlays {
+        if !ACTIVE_LAYER_KEYS.contains(&overlay.key) {
+            continue;
+        }
+        let av = overlay_variant(overlay, damaged);
+        let aframe = anim_frame(timing_of(av), tick);
+        if let Some(blit) = cached_layer_blit(
+            art,
+            lib,
+            &av.shp,
+            aframe,
+            av.shadow_start,
+            side,
+            team,
+            overlay.x,
+            overlay.y,
+        ) {
+            parts.push(blit);
+        }
+    }
+
+    Some(composite_layers(parts))
+}
+
+/// Visible production frame while delivering, or `None` when idle / finished / missing art.
+fn playing_production_frame(
+    plan: &BuildingPlan,
+    damaged: bool,
+    delivery: Option<u32>,
+) -> Option<usize> {
+    let elapsed = delivery?;
+    let layer = plan.production.as_ref()?;
+    let v = if damaged {
+        layer.damaged.as_ref().unwrap_or(&layer.normal)
+    } else {
+        &layer.normal
+    };
+    production_frame(timing_of(v), elapsed)
+}
+
+fn resolve_buildup_variant(
+    lib: &Library,
+    art_ini: &Ini,
+    theater: &TheaterInfo,
+    section: Option<&[(String, String)]>,
+) -> Option<AnimVariant> {
+    let name = clean_name(section_get(section, "Buildup"))?;
+    // Default Shadow=yes for buildup even when the anim subsection is missing.
+    load_anim_variant(lib, art_ini, theater, &name, true)
+}
+
+fn load_anim_variant(
+    lib: &Library,
+    art_ini: &Ini,
+    theater: &TheaterInfo,
+    active_name: &str,
+    default_shadow: bool,
+) -> Option<AnimVariant> {
+    let cfg = resolve_anim_art_config(art_ini, active_name, default_shadow);
+    let shp = resolve_shp(lib, &cfg.image_stem, cfg.use_theater, theater)?;
+    let bytes = lib.read(&shp).ok()?;
+    let parsed = rera21_assets::shp::Shp::parse(&bytes).ok()?;
+    let frame_count = parsed.frame_count();
+    let shadow_start = if cfg.has_shadow && frame_count >= 2 && frame_count % 2 == 0 {
+        frame_count / 2
+    } else {
+        0
+    };
+    let body_count = if shadow_start > 0 {
+        shadow_start
+    } else {
+        frame_count
+    };
+    let range = resolve_anim_frame_range(&cfg, body_count.max(1));
+    Some(AnimVariant {
+        shp,
+        shadow_start,
+        start: range.start,
+        count: range.count,
+        rate: cfg.rate,
+        reverse: cfg.reverse,
+        loop_count: cfg.loop_count,
+    })
+}
+
+#[derive(Clone, Debug)]
+struct AnimArtConfig {
+    image_stem: String,
+    use_theater: bool,
+    has_shadow: bool,
+    start: Option<i32>,
+    end: Option<i32>,
+    loop_start: Option<i32>,
+    loop_end: Option<i32>,
+    rate: u32,
+    reverse: bool,
+    loop_count: i32,
+}
+
+fn resolve_anim_art_config(
+    art_ini: &Ini,
+    active_name: &str,
+    default_shadow: bool,
+) -> AnimArtConfig {
+    let original = active_name.trim();
+    let mut visited = HashMap::new();
+    let mut name = original.to_string();
+    let mut image_stem = original.to_string();
+    let mut use_theater = false;
+    let mut has_shadow = default_shadow;
+    let mut start = None;
+    let mut end = None;
+    let mut loop_start = None;
+    let mut loop_end = None;
+    let mut rate = DEFAULT_RATE;
+    let mut reverse = false;
+    let mut loop_count: i32 = -1; // building overlays typically loop; art may override
+    let mut saw_section = false;
+
+    while !name.is_empty() {
+        let key = name.to_ascii_lowercase();
+        if visited.contains_key(&key) {
+            break;
+        }
+        visited.insert(key.clone(), ());
+
+        let Some(section) = art_ini.section(&name) else {
+            break;
+        };
+        saw_section = true;
+
+        if flag_yes(section_get(Some(section), "Theater"))
+            || flag_yes(section_get(Some(section), "theater"))
+        {
+            use_theater = true;
+        } else if flag_no(section_get(Some(section), "Theater"))
+            || flag_no(section_get(Some(section), "theater"))
+        {
+            use_theater = false;
+        }
+
+        if flag_yes(section_get(Some(section), "Shadow"))
+            || flag_yes(section_get(Some(section), "HasShadow"))
+            || flag_yes(section_get(Some(section), "shadow"))
+        {
+            has_shadow = true;
+        } else if flag_no(section_get(Some(section), "Shadow"))
+            || flag_no(section_get(Some(section), "HasShadow"))
+            || flag_no(section_get(Some(section), "shadow"))
+        {
+            has_shadow = false;
+        }
+
+        if flag_yes(section_get(Some(section), "Reverse"))
+            || flag_yes(section_get(Some(section), "reverse"))
+        {
+            reverse = true;
+        } else if flag_no(section_get(Some(section), "Reverse"))
+            || flag_no(section_get(Some(section), "reverse"))
+        {
+            reverse = false;
+        }
+
+        if let Some(v) = parse_optional_i32(section_get(Some(section), "Start")) {
+            start = Some(v);
+        }
+        if let Some(v) = parse_optional_i32(section_get(Some(section), "End")) {
+            end = Some(v);
+        }
+        if let Some(v) = parse_optional_i32(section_get(Some(section), "LoopStart")) {
+            loop_start = Some(v);
+        }
+        if let Some(v) = parse_optional_i32(section_get(Some(section), "LoopEnd")) {
+            loop_end = Some(v);
+        }
+        if let Some(v) = parse_optional_i32(section_get(Some(section), "LoopCount")) {
+            loop_count = v;
+        }
+        if let Some(r) = parse_optional_i32(section_get(Some(section), "Rate")) {
+            if r > 0 {
+                rate = r as u32;
+            }
+        }
+
+        let image = section_get(Some(section), "Image")
+            .or_else(|| section_get(Some(section), "image"))
+            .map(str::trim)
+            .unwrap_or("");
+        if image.is_empty() || eq_ignore(image, "none") || eq_ignore(image, "null") {
+            break;
+        }
+        image_stem = image
+            .trim_end_matches(".shp")
+            .trim_end_matches(".SHP")
+            .to_string();
+        if image_stem.eq_ignore_ascii_case(&name) {
+            break;
+        }
+        if art_ini.section(&image_stem).is_none() {
+            break;
+        }
+        name = image_stem.clone();
+    }
+
+    if !saw_section {
+        // No art subsection — keep authored name as image stem (buildup default shadow).
+        image_stem = original.to_string();
+    }
+
+    AnimArtConfig {
+        image_stem,
+        use_theater,
+        has_shadow,
+        start,
+        end,
+        loop_start,
+        loop_end,
+        rate,
+        reverse,
+        loop_count,
+    }
+}
+
+fn resolve_anim_frame_range(cfg: &AnimArtConfig, body_count: usize) -> AnimTiming {
+    let limit = body_count.max(1);
+    let mut start = 0usize;
+    let mut last = limit - 1;
+
+    if cfg.loop_start.is_some() || cfg.loop_end.is_some() {
+        start = cfg.loop_start.or(cfg.start).unwrap_or(0).max(0) as usize;
+        if let Some(le) = cfg.loop_end {
+            last = (le - 1).max(0) as usize;
+        } else if let Some(e) = cfg.end {
+            last = e.max(0) as usize;
+        }
+    } else if cfg.start.is_some() || cfg.end.is_some() {
+        start = cfg.start.unwrap_or(0).max(0) as usize;
+        if let Some(e) = cfg.end {
+            last = e.max(0) as usize;
+        }
+    }
+
+    start = start.min(limit - 1);
+    last = last.clamp(start, limit - 1);
+    AnimTiming {
+        start,
+        count: (last - start + 1).max(1),
+        rate: cfg.rate,
+        reverse: cfg.reverse,
+        loop_count: cfg.loop_count,
+    }
+}
+
+/// Collect Idle/Active overlay specs from a building art section.
+fn layer_specs(section: Option<&[(String, String)]>) -> Vec<LayerSpec> {
+    let mut out = Vec::new();
+    for key in LAYER_KEYS {
+        let name = match clean_name(section_get(section, key)) {
+            Some(n) => n,
+            None => continue,
+        };
+        let damaged =
+            clean_name(section_get(section, &format!("{key}Damaged"))).unwrap_or_default();
+        let x = bounded_i32(section_get(section, &format!("{key}X")), 0);
+        let y = bounded_i32(section_get(section, &format!("{key}Y")), 0);
+        out.push(LayerSpec {
+            key,
+            name,
+            damaged,
+            x,
+            y,
+        });
+    }
+    out
+}
+
+/// Absolute SHP frame for a looping / finite layer from battle `tick` (not wall clock).
+fn anim_frame(timing: AnimTiming, tick: u32) -> usize {
+    let start = timing.start;
+    let count = timing.count.max(1);
+    let rate = timing.rate;
+    let reverse = timing.reverse;
+    let loop_count = timing.loop_count;
+
+    let steps = if rate == 0 {
+        0u32
+    } else {
+        ((tick as u64).saturating_mul(rate as u64) / 900) as u32
+    };
+
+    let rel = if loop_count < 0 {
+        (steps as usize) % count
+    } else if loop_count == 0 {
+        0
+    } else {
+        let total = (loop_count as u32).saturating_mul(count as u32);
+        if total == 0 {
+            0
+        } else if steps >= total {
+            count - 1
+        } else {
+            (steps as usize) % count
+        }
+    };
+
+    let frame = if reverse {
+        start + count - 1 - rel
+    } else {
+        start + rel
+    };
+    frame.clamp(start, start + count - 1)
+}
+
+/// Production delivery frame from sim `elapsed` ticks (`Rate*elapsed/900`).
+/// Finite `LoopCount` completion returns `None` so Idle resumes (no last-frame hold).
+fn production_frame(timing: AnimTiming, elapsed: u32) -> Option<usize> {
+    let start = timing.start;
+    let count = timing.count.max(1);
+    let rate = timing.rate;
+    let reverse = timing.reverse;
+    let loop_count = timing.loop_count;
+
+    let steps = if rate == 0 {
+        0u32
+    } else {
+        ((elapsed as u64).saturating_mul(rate as u64) / 900) as u32
+    };
+
+    let rel = if loop_count < 0 {
+        (steps as usize) % count
+    } else if loop_count == 0 {
+        0
+    } else {
+        let total = (loop_count as u32).saturating_mul(count as u32);
+        if total == 0 || steps >= total {
+            return None;
+        }
+        (steps as usize) % count
+    };
+
+    let frame = if reverse {
+        start + count - 1 - rel
+    } else {
+        start + rel
+    };
+    Some(frame.clamp(start, start + count - 1))
+}
+
+/// Buildup progress frame: `floor(frames * elapsed / total)` clamped to last.
+fn buildup_frame(frame_count: usize, elapsed: u32, total: u32) -> usize {
+    let frames = frame_count.max(1);
+    if total == 0 {
+        return frames - 1;
+    }
+    let elapsed = elapsed.min(total);
+    let idx = ((frames as u64).saturating_mul(elapsed as u64) / total as u64) as usize;
+    idx.min(frames - 1)
+}
+
+fn is_damaged(rules: &Ini, hp: i32, max_hp: i32) -> bool {
+    if hp <= 0 || max_hp <= 0 {
+        return false;
+    }
+    let yellow = parse_ratio(
+        rules
+            .get("AudioVisual", "ConditionYellow")
+            .or_else(|| rules.get("AudioVisual", "conditionYellow")),
+        0.5,
+    );
+    (hp as f64 / max_hp as f64) <= yellow
+}
+
+/// Neutral side-3 tint from rules `[Colors] LightGrey` HSV (0..255). Falls back to 0,0,240.
+pub(super) fn light_grey_rgb(rules: &Ini) -> [u8; 3] {
+    let raw = rules
+        .get("Colors", "LightGrey")
+        .or_else(|| rules.get("Colors", "LightGray"))
+        .unwrap_or("0,0,240");
+    hsv_to_rgb(raw).unwrap_or(DEFAULT_NEUTRAL)
+}
+
+fn hsv_to_rgb(text: &str) -> Option<[u8; 3]> {
+    let mut parts = text.split(',').map(|s| s.trim());
+    let h = parts.next()?.parse::<f64>().ok()?;
+    let s = parts.next()?.parse::<f64>().ok()?;
+    let v = parts.next()?.parse::<f64>().ok()?;
+    Some(hsv255_to_rgb(h, s, v))
+}
+
+fn hsv255_to_rgb(hue: f64, saturation: f64, value: f64) -> [u8; 3] {
+    let mut hue = ((hue / 255.0) * 360.0) % 360.0;
+    if hue < 0.0 {
+        hue += 360.0;
+    }
+    let value = value / 255.0;
+    let saturation = saturation / 255.0;
+    let (r, g, b) = if saturation == 0.0 {
+        (value, value, value)
+    } else {
+        let sector = hue / 60.0;
+        let sector_index = sector.floor() as i32;
+        let sector_fraction = sector - sector_index as f64;
+        let p = value * (1.0 - saturation);
+        let q = value * (1.0 - saturation * sector_fraction);
+        let t = value * (1.0 - saturation * (1.0 - sector_fraction));
+        match sector_index {
+            0 => (value, t, p),
+            1 => (q, value, p),
+            2 => (p, value, t),
+            3 => (p, q, value),
+            4 => (t, p, value),
+            _ => (value, p, q),
+        }
+    };
+    [
+        (255.0 * r).floor().clamp(0.0, 255.0) as u8,
+        (255.0 * g).floor().clamp(0.0, 255.0) as u8,
+        (255.0 * b).floor().clamp(0.0, 255.0) as u8,
+    ]
+}
+
+fn section_get<'a>(section: Option<&'a [(String, String)]>, key: &str) -> Option<&'a str> {
+    let entries = section?;
+    entries
+        .iter()
+        .rev()
+        .find(|(k, _)| k.eq_ignore_ascii_case(key))
+        .map(|(_, v)| v.as_str())
+}
+
+fn clean_name(raw: Option<&str>) -> Option<String> {
+    let s = raw?.trim();
+    if s.is_empty() || eq_ignore(s, "none") || eq_ignore(s, "null") || eq_ignore(s, "<none>") {
+        return None;
+    }
+    Some(s.to_string())
+}
+
+fn bounded_i32(raw: Option<&str>, fallback: i32) -> i32 {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return fallback;
+    };
+    let Ok(n) = s.parse::<f64>() else {
+        return fallback;
+    };
+    if !n.is_finite() {
+        return fallback;
+    }
+    let n = n.trunc() as i64;
+    n.clamp(-NUM_BOUND as i64, NUM_BOUND as i64) as i32
+}
+
+fn parse_optional_i32(raw: Option<&str>) -> Option<i32> {
+    let s = raw?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    s.parse::<f64>().ok().map(|n| n.trunc() as i32)
+}
+
+fn parse_ratio(raw: Option<&str>, fallback: f64) -> f64 {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return fallback;
+    };
+    match s.parse::<f64>() {
+        Ok(n) if n.is_finite() && (0.0..=1.0).contains(&n) => n,
+        _ => fallback,
+    }
+}
+
+/// Expose timing constructor for tests.
+#[cfg(test)]
+fn timing(start: usize, count: usize, rate: u32, reverse: bool, loop_count: i32) -> AnimTiming {
+    AnimTiming {
+        start,
+        count,
+        rate,
+        reverse,
+        loop_count,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rera21_assets::pal::Palette;
+    use std::fs::{self, File};
+    use std::io::Write;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn anim_frame_default_rate_one_per_tick_and_stays_in_range() {
+        assert_eq!(anim_frame(timing(2, 4, DEFAULT_RATE, false, -1), 0), 2);
+        assert_eq!(anim_frame(timing(2, 4, DEFAULT_RATE, false, -1), 1), 3);
+        assert_eq!(anim_frame(timing(2, 4, DEFAULT_RATE, false, -1), 3), 5);
+        assert_eq!(anim_frame(timing(2, 4, DEFAULT_RATE, false, -1), 4), 2);
+        assert_eq!(anim_frame(timing(0, 1, DEFAULT_RATE, false, -1), 5), 0);
+    }
+
+    #[test]
+    fn anim_frame_rate_reverse_and_finite_loop() {
+        // rate 450 → half speed
+        assert_eq!(anim_frame(timing(0, 3, 450, false, -1), 0), 0);
+        assert_eq!(anim_frame(timing(0, 3, 450, false, -1), 1), 0);
+        assert_eq!(anim_frame(timing(0, 3, 450, false, -1), 2), 1);
+        assert_eq!(anim_frame(timing(10, 4, DEFAULT_RATE, true, -1), 0), 13);
+        assert_eq!(anim_frame(timing(10, 4, DEFAULT_RATE, true, -1), 1), 12);
+        // LoopCount=1 plays once then holds last
+        assert_eq!(anim_frame(timing(0, 3, DEFAULT_RATE, false, 1), 0), 0);
+        assert_eq!(anim_frame(timing(0, 3, DEFAULT_RATE, false, 1), 2), 2);
+        assert_eq!(anim_frame(timing(0, 3, DEFAULT_RATE, false, 1), 9), 2);
+        // rate 0 freezes
+        assert_eq!(anim_frame(timing(5, 8, 0, false, -1), 100), 5);
+    }
+
+    #[test]
+    fn buildup_frame_progress_clamps_to_last() {
+        assert_eq!(buildup_frame(10, 0, 100), 0);
+        assert_eq!(buildup_frame(10, 50, 100), 5);
+        assert_eq!(buildup_frame(10, 100, 100), 9);
+        assert_eq!(buildup_frame(10, 999, 100), 9);
+        assert_eq!(buildup_frame(1, 0, 5), 0);
+        assert_eq!(buildup_frame(32, 0, 64), 0);
+        assert_eq!(buildup_frame(32, 63, 64), 31);
+    }
+
+    #[test]
+    fn buildup_default_shadow_flag_in_config_without_section() {
+        let art = Ini::parse(b"").unwrap();
+        let cfg = resolve_anim_art_config(&art, "GACNSTMK", true);
+        assert!(
+            cfg.has_shadow,
+            "buildup defaults Shadow=yes without subsection"
+        );
+        assert_eq!(cfg.image_stem, "GACNSTMK");
+        assert_eq!(cfg.rate, DEFAULT_RATE);
+    }
+
+    #[test]
+    fn layer_specs_preset_idle_and_active_stack_with_offsets() {
+        let art = Ini::parse(
+            b"[DOCK]\nIdleAnim=mockidle\nActiveAnimThree=mockcrane\n\
+              ActiveAnimThreeX=4\nActiveAnimThreeY=-8\nActiveAnimFour=none\n\
+              ActiveAnimThreeDamaged=mockcrane_d\n",
+        )
+        .unwrap();
+        let specs = layer_specs(art.section("DOCK"));
+        assert_eq!(specs.len(), 2);
+        assert_eq!(specs[0].key, "IdleAnim");
+        assert_eq!(specs[0].name, "mockidle");
+        assert_eq!(specs[1].key, "ActiveAnimThree");
+        assert_eq!(specs[1].name, "mockcrane");
+        assert_eq!(specs[1].damaged, "mockcrane_d");
+        assert_eq!(specs[1].x, 4);
+        assert_eq!(specs[1].y, -8);
+    }
+
+    #[test]
+    fn oil_well_style_rates_from_anim_sections() {
+        let art = Ini::parse(
+            b"[CAOILD_A]\nLoopCount=-1\nRate=220\nShadow=yes\n\
+              [CAOILD_F]\nLoopCount=-1\nRate=300\n",
+        )
+        .unwrap();
+        let a = resolve_anim_art_config(&art, "CAOILD_A", false);
+        let f = resolve_anim_art_config(&art, "CAOILD_F", false);
+        assert_eq!(a.rate, 220);
+        assert!(a.has_shadow);
+        assert_eq!(a.loop_count, -1);
+        assert_eq!(f.rate, 300);
+        assert!(!f.has_shadow);
+        // 32-frame / 16-frame loops stay in range under those rates
+        assert_eq!(anim_frame(timing(0, 32, a.rate, false, -1), 0), 0);
+        assert!(anim_frame(timing(0, 32, a.rate, false, -1), 900) < 32);
+        assert!(anim_frame(timing(0, 16, f.rate, false, -1), 900) < 16);
+    }
+
+    #[test]
+    fn loop_end_exclusive_and_start_end_inclusive() {
+        let mut cfg = AnimArtConfig {
+            image_stem: "x".into(),
+            use_theater: false,
+            has_shadow: false,
+            start: Some(0),
+            end: Some(9),
+            loop_start: Some(0),
+            loop_end: Some(58),
+            rate: DEFAULT_RATE,
+            reverse: false,
+            loop_count: -1,
+        };
+        let r = resolve_anim_frame_range(&cfg, 58);
+        assert_eq!(r.start, 0);
+        assert_eq!(r.count, 58); // LoopEnd 58 exclusive → last index 57 → 58 frames
+        cfg.loop_start = None;
+        cfg.loop_end = None;
+        cfg.start = Some(2);
+        cfg.end = Some(4);
+        let r2 = resolve_anim_frame_range(&cfg, 10);
+        assert_eq!(r2.start, 2);
+        assert_eq!(r2.count, 3);
+    }
+
+    #[test]
+    fn light_grey_hsv_not_purple_or_red() {
+        let rules = Ini::parse(b"[Colors]\nLightGrey=0,0,240\n").unwrap();
+        assert_eq!(light_grey_rgb(&rules), [240, 240, 240]);
+        assert_eq!(hsv_to_rgb("0,0,240"), Some([240, 240, 240]));
+        let missing = Ini::parse(b"").unwrap();
+        assert_eq!(light_grey_rgb(&missing), DEFAULT_NEUTRAL);
+        // Must not be the old purple / enemy red defaults
+        assert_ne!(light_grey_rgb(&rules), [164, 68, 212]);
+        assert_ne!(light_grey_rgb(&rules), [252, 0, 0]);
+    }
+
+    #[test]
+    fn building_anchor_matches_shared_offset() {
+        let (ox, oy) = super::super::building_sprite_offset(40, 48);
+        assert_eq!(ox, -20);
+        assert_eq!(oy, -24 - BUILDING_TOP_DY);
+    }
+
+    fn sample_plan(rate: u32, count: usize) -> BuildingPlan {
+        BuildingPlan {
+            body_shp: "body.shp".into(),
+            body_shadow: 0,
+            body_frames: 2,
+            bib: None,
+            buildup: Some(AnimVariant {
+                shp: "mk.shp".into(),
+                shadow_start: 0,
+                start: 0,
+                count: 10,
+                rate: DEFAULT_RATE,
+                reverse: false,
+                loop_count: 1,
+            }),
+            production: None,
+            door: None,
+            overlays: vec![OverlayLayer {
+                key: "IdleAnim",
+                x: 0,
+                y: 0,
+                normal: AnimVariant {
+                    shp: "idle.shp".into(),
+                    shadow_start: 0,
+                    start: 0,
+                    count,
+                    rate,
+                    reverse: false,
+                    loop_count: -1,
+                },
+                damaged: None,
+            }],
+        }
+    }
+
+    fn sample_door_layers(rate: u32, count: usize) -> FactoryDoorLayers {
+        FactoryDoorLayers {
+            under: OverlayLayer {
+                key: "UnderDoorAnim",
+                x: -2,
+                y: 1,
+                normal: AnimVariant {
+                    shp: "under.shp".into(),
+                    shadow_start: 0,
+                    start: 0,
+                    count,
+                    rate,
+                    reverse: false,
+                    loop_count: -1,
+                },
+                damaged: Some(AnimVariant {
+                    shp: "under_d.shp".into(),
+                    shadow_start: 0,
+                    start: 0,
+                    count,
+                    rate,
+                    reverse: false,
+                    loop_count: -1,
+                }),
+            },
+            deploying: OverlayLayer {
+                key: "DeployingAnim",
+                x: 3,
+                y: -4,
+                normal: AnimVariant {
+                    shp: "deploy.shp".into(),
+                    shadow_start: 0,
+                    start: 0,
+                    count,
+                    rate,
+                    reverse: false,
+                    loop_count: -1,
+                },
+                damaged: Some(AnimVariant {
+                    shp: "deploy_d.shp".into(),
+                    shadow_start: 0,
+                    start: 0,
+                    count,
+                    rate,
+                    reverse: false,
+                    loop_count: -1,
+                }),
+            },
+        }
+    }
+
+    fn sample_plan_with_production(rate: u32, count: usize, loop_count: i32) -> BuildingPlan {
+        let mut plan = sample_plan(DEFAULT_RATE, 4);
+        plan.production = Some(OverlayLayer {
+            key: "ProductionAnim",
+            x: 0,
+            y: 0,
+            normal: AnimVariant {
+                shp: "prod.shp".into(),
+                shadow_start: 0,
+                start: 0,
+                count,
+                rate,
+                reverse: false,
+                loop_count,
+            },
+            damaged: None,
+        });
+        // Active stays while production replaces Idle.
+        plan.overlays.push(OverlayLayer {
+            key: "ActiveAnim",
+            x: 1,
+            y: -2,
+            normal: AnimVariant {
+                shp: "active.shp".into(),
+                shadow_start: 0,
+                start: 0,
+                count: 2,
+                rate: DEFAULT_RATE,
+                reverse: false,
+                loop_count: -1,
+            },
+            damaged: None,
+        });
+        plan
+    }
+
+    #[test]
+    fn building_cache_key_reuses_when_tick_keeps_same_frame() {
+        // rate 450 → half speed: ticks 0 and 1 share visible frame 0.
+        let plan = sample_plan(450, 4);
+        let a = building_cache_key("GAPOWR", 0, 0, None, false, None, &plan);
+        let b = building_cache_key("GAPOWR", 0, 1, None, false, None, &plan);
+        assert_eq!(a, b);
+        assert!(a.contains("IdleAnim:0"));
+        // Tick 2 advances the idle frame → new key.
+        let c = building_cache_key("GAPOWR", 0, 2, None, false, None, &plan);
+        assert_ne!(a, c);
+        assert!(c.contains("IdleAnim:1"));
+        // rate 0 freezes: distant ticks must still share one key (raw tick not keyed).
+        let frozen = sample_plan(0, 4);
+        let t0 = building_cache_key("GAPOWR", 0, 0, None, false, None, &frozen);
+        let t_far = building_cache_key("GAPOWR", 0, 99_999, None, false, None, &frozen);
+        assert_eq!(t0, t_far);
+        assert!(!t0.contains("99999"));
+        assert!(!t0.contains("99_999"));
+    }
+
+    #[test]
+    fn building_cache_key_updates_for_damage_side_and_buildup() {
+        let plan = sample_plan(DEFAULT_RATE, 4);
+        let ready = building_cache_key("GACNST", 0, 5, None, false, None, &plan);
+        let dmg = building_cache_key("GACNST", 0, 5, None, true, None, &plan);
+        let other_side = building_cache_key("GACNST", 1, 5, None, false, None, &plan);
+        assert_ne!(ready, dmg);
+        assert_ne!(ready, other_side);
+        assert!(dmg.contains("|body:1"));
+        assert!(ready.contains("|body:0"));
+
+        let u0 = building_cache_key("GACNST", 0, 0, Some((0, 100)), false, None, &plan);
+        let u0_again = building_cache_key("GACNST", 0, 99, Some((5, 100)), false, None, &plan);
+        // elapsed 0 and 5 with 10 frames / total 100 → both frame 0; tick ignored in buildup.
+        assert_eq!(u0, u0_again);
+        assert!(u0.contains("|u0"));
+        let u5 = building_cache_key("GACNST", 0, 0, Some((50, 100)), false, None, &plan);
+        assert_ne!(u0, u5);
+        assert!(u5.contains("|u5"));
+    }
+
+    #[test]
+    fn production_frame_starts_at_zero_and_advances_by_rate() {
+        // Rate 200 → steps = elapsed*200/900; frame 0 until elapsed >= 5.
+        let t = timing(0, 20, 200, false, 1);
+        assert_eq!(production_frame(t, 0), Some(0));
+        assert_eq!(production_frame(t, 4), Some(0));
+        assert_eq!(production_frame(t, 5), Some(1));
+        // LoopEnd-exclusive counts: 20 / 21 / 18 frames with LoopCount=1 Rate=200.
+        assert_eq!(
+            resolve_anim_frame_range(
+                &AnimArtConfig {
+                    image_stem: "p".into(),
+                    use_theater: false,
+                    has_shadow: true,
+                    start: None,
+                    end: None,
+                    loop_start: Some(0),
+                    loop_end: Some(20),
+                    rate: 200,
+                    reverse: false,
+                    loop_count: 1,
+                },
+                40
+            )
+            .count,
+            20
+        );
+        assert_eq!(
+            resolve_anim_frame_range(
+                &AnimArtConfig {
+                    image_stem: "p".into(),
+                    use_theater: false,
+                    has_shadow: true,
+                    start: None,
+                    end: None,
+                    loop_start: Some(0),
+                    loop_end: Some(21),
+                    rate: 200,
+                    reverse: false,
+                    loop_count: 1,
+                },
+                42
+            )
+            .count,
+            21
+        );
+        assert_eq!(
+            resolve_anim_frame_range(
+                &AnimArtConfig {
+                    image_stem: "p".into(),
+                    use_theater: false,
+                    has_shadow: true,
+                    start: None,
+                    end: None,
+                    loop_start: Some(0),
+                    loop_end: Some(18),
+                    rate: 200,
+                    reverse: false,
+                    loop_count: 1,
+                },
+                36
+            )
+            .count,
+            18
+        );
+    }
+
+    #[test]
+    fn production_frame_hides_after_finite_loop_not_last_frame() {
+        // 20 frames × LoopCount=1 × Rate=200 → done when steps >= 20 (elapsed >= 90).
+        let t = timing(0, 20, 200, false, 1);
+        assert_eq!(production_frame(t, 89), Some(19));
+        assert_eq!(production_frame(t, 90), None);
+        assert_eq!(production_frame(t, 200), None);
+        // Holding last frame would be wrong — Idle must resume.
+        assert_ne!(production_frame(t, 90), Some(19));
+    }
+
+    #[test]
+    fn building_cache_key_reuses_production_frame_and_restores_idle() {
+        let plan = sample_plan_with_production(200, 20, 1);
+        // elapsed 0 and 4 share production frame 0; raw elapsed not in key.
+        let a = building_cache_key("YARD", 0, 10, None, false, Some(0), &plan);
+        let b = building_cache_key("YARD", 0, 10, None, false, Some(4), &plan);
+        assert_eq!(a, b);
+        assert!(a.contains("ProductionAnim:0"));
+        assert!(!a.contains("IdleAnim:"));
+        assert!(a.contains("ActiveAnim:"));
+        // Frame advance changes key once.
+        let c = building_cache_key("YARD", 0, 10, None, false, Some(5), &plan);
+        assert_ne!(a, c);
+        assert!(c.contains("ProductionAnim:1"));
+        // Finished delivery → Idle path (no ProductionAnim segment).
+        let done = building_cache_key("YARD", 0, 10, None, false, Some(90), &plan);
+        let idle = building_cache_key("YARD", 0, 10, None, false, None, &plan);
+        assert_eq!(done, idle);
+        assert!(done.contains("IdleAnim:"));
+        assert!(!done.contains("ProductionAnim:"));
+    }
+
+    #[test]
+    fn building_cache_key_no_delivery_falls_back_to_idle() {
+        let plan = sample_plan_with_production(200, 20, 1);
+        let none = building_cache_key("YARD", 0, 3, None, false, None, &plan);
+        assert!(none.contains("IdleAnim:"));
+        assert!(!none.contains("ProductionAnim:"));
+        assert!(none.contains("ActiveAnim:"));
+        // Missing production art also ignores delivery elapsed.
+        let bare = sample_plan(DEFAULT_RATE, 4);
+        let ignored = building_cache_key("YARD", 0, 3, None, false, Some(0), &bare);
+        let ready = building_cache_key("YARD", 0, 3, None, false, None, &bare);
+        assert_eq!(ignored, ready);
+        assert!(ignored.contains("IdleAnim:"));
+    }
+
+    #[test]
+    fn layer_raster_key_ignores_overlay_offset_for_body_reuse() {
+        let a = layer_raster_key("gapowr.shp", 0, 4, 0);
+        let b = layer_raster_key("gapowr.shp", 0, 4, 0);
+        let c = layer_raster_key("gapowr.shp", 1, 4, 0);
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+        assert!(a.starts_with("L|"));
+    }
+
+    #[test]
+    fn building_plan_cache_shares_rc_without_deep_copy() {
+        let mut plans: BuildingPlanCache = HashMap::new();
+        let plan = Rc::new(sample_plan(DEFAULT_RATE, 2));
+        plans.insert("GAPOWR".into(), Some(Rc::clone(&plan)));
+        let hit = plans.get("GAPOWR").cloned().unwrap().unwrap();
+        assert!(Rc::ptr_eq(&plan, &hit));
+        // Local plan + map entry + hit clone share one allocation.
+        assert_eq!(Rc::strong_count(&plan), 3);
+        drop(hit);
+        assert_eq!(Rc::strong_count(&plan), 2);
+        assert!(Rc::ptr_eq(
+            &plan,
+            plans.get("GAPOWR").unwrap().as_ref().unwrap(),
+        ));
+    }
+
+    #[test]
+    fn damaged_threshold_uses_condition_yellow() {
+        let rules = Ini::parse(b"[AudioVisual]\nConditionYellow=0.5\n").unwrap();
+        assert!(!is_damaged(&rules, 800, 800));
+        assert!(!is_damaged(&rules, 401, 800));
+        assert!(is_damaged(&rules, 400, 800));
+        assert!(is_damaged(&rules, 1, 800));
+    }
+
+    #[test]
+    fn bib_frame_static_not_anim_loop() {
+        assert_eq!(bib_frame(false, 4), 0);
+        assert_eq!(bib_frame(true, 4), 1);
+        assert_eq!(bib_frame(true, 1), 0);
+        assert_eq!(bib_frame(true, 0), 0);
+        // Damaged never walks past frame 1 even with many body frames.
+        assert_eq!(bib_frame(true, 8), 1);
+    }
+
+    #[test]
+    fn bib_cache_key_splits_side_damage_asset_frame() {
+        let a = bib_cache_key("apron.shp", 0, false, 0, 2);
+        let b = bib_cache_key("apron.shp", 0, true, 1, 2);
+        let c = bib_cache_key("apron.shp", 1, false, 0, 2);
+        let d = bib_cache_key("other.shp", 0, false, 0, 2);
+        assert_ne!(a, b);
+        assert_ne!(a, c);
+        assert_ne!(a, d);
+        assert!(a.starts_with("bib|"));
+        assert!(a.contains("|0|0|0|2"));
+        assert!(b.contains("|0|1|1|2"));
+        // Distinct from body layer / composite prefixes.
+        assert!(!a.starts_with("L|"));
+        assert!(!a.starts_with("b|"));
+    }
+
+    #[test]
+    fn strip_shape_ext_multibyte_and_last_ext_only() {
+        // Pure multibyte name without extension must not panic or mutate.
+        assert_eq!(strip_shape_ext("建筑底座"), "建筑底座");
+        // Only the last .shp/.vxl is stripped; prior segments stay (mixed case ok).
+        assert_eq!(strip_shape_ext("底座.多段.SHp"), "底座.多段");
+        assert_eq!(strip_shape_ext("底座.多段.VxL"), "底座.多段");
+        // Non-shape last extension is left intact.
+        assert_eq!(strip_shape_ext("底座.多段.ini"), "底座.多段.ini");
+        // Existing ASCII / mixed-case shape ext behavior preserved.
+        assert_eq!(strip_shape_ext("MOCKBIB.SHP"), "MOCKBIB");
+        assert_eq!(strip_shape_ext("mockbib.sHp"), "mockbib");
+        assert_eq!(strip_shape_ext("  mock.vxl  "), "mock");
+    }
+
+    #[test]
+    fn bib_image_stem_with_and_without_subsection() {
+        // No art subsection → authored stem kept.
+        let bare = Ini::parse(b"").unwrap();
+        assert_eq!(resolve_bib_image_stem(&bare, "MOCKBIB"), "MOCKBIB");
+
+        // Subsection with Image redirect → follow stem (even if target has no section).
+        let redirected = Ini::parse(b"[MOCKBIB]\nImage=REDIRBIB\n").unwrap();
+        assert_eq!(resolve_bib_image_stem(&redirected, "MOCKBIB"), "REDIRBIB");
+
+        // Chain stops at leaf without further Image.
+        let chain =
+            Ini::parse(b"[MOCKBIB]\nImage=MIDBIB\n[MIDBIB]\nImage=LEAFBIB\n[LEAFBIB]\nShadow=no\n")
+                .unwrap();
+        assert_eq!(resolve_bib_image_stem(&chain, "MOCKBIB"), "LEAFBIB");
+
+        // Extension stripped from authored / Image values.
+        let ext = Ini::parse(b"[MOCKBIB]\nImage=REDIRBIB.shp\n").unwrap();
+        assert_eq!(resolve_bib_image_stem(&ext, "MOCKBIB.SHP"), "REDIRBIB");
+
+        // Mixed-case extension on entry / Image still normalizes.
+        let mixed = Ini::parse(b"[MOCKBIB]\nImage=REDIRBIB.sHp\n").unwrap();
+        assert_eq!(resolve_bib_image_stem(&mixed, "MOCKBIB.sHp"), "REDIRBIB");
+
+        // Empty / none / null Image keeps the authored stem (missing redirect).
+        let empty = Ini::parse(b"[MOCKBIB]\nImage=\n").unwrap();
+        assert_eq!(resolve_bib_image_stem(&empty, "MOCKBIB"), "MOCKBIB");
+        let none_img = Ini::parse(b"[MOCKBIB]\nImage=none\n").unwrap();
+        assert_eq!(resolve_bib_image_stem(&none_img, "MOCKBIB"), "MOCKBIB");
+        let null_img = Ini::parse(b"[MOCKBIB]\nImage=null\n").unwrap();
+        assert_eq!(resolve_bib_image_stem(&null_img, "MOCKBIB"), "MOCKBIB");
+
+        // Cyclic Image redirects stop via visited; result is the cycle entry stem.
+        let cycle = Ini::parse(b"[MOCKBIB]\nImage=MIDBIB\n[MIDBIB]\nImage=MOCKBIB\n").unwrap();
+        assert_eq!(resolve_bib_image_stem(&cycle, "MOCKBIB"), "MOCKBIB");
+    }
+
+    #[test]
+    fn bib_layer_missing_shape_or_file_is_none() {
+        let (_root, lib) = bib_fixture_lib(&[("mockbody.shp", &raw_shp(4, 4, &[&[1u8; 16]]))]);
+        let art = Ini::parse(b"[MOCKBLD]\nFoundation=1x1\n").unwrap();
+        let theater = super::super::theater_info("temperate");
+        assert!(
+            resolve_bib_layer(&lib, &art, &theater, art.section("MOCKBLD"), false, true).is_none(),
+            "no BibShape key"
+        );
+        let art_missing = Ini::parse(b"[MOCKBLD]\nBibShape=MISSINGBIB\n").unwrap();
+        assert!(
+            resolve_bib_layer(
+                &lib,
+                &art_missing,
+                &theater,
+                art_missing.section("MOCKBLD"),
+                false,
+                true
+            )
+            .is_none(),
+            "missing SHP stays None"
+        );
+        let art_none = Ini::parse(b"[MOCKBLD]\nBibShape=none\n").unwrap();
+        assert!(
+            resolve_bib_layer(
+                &lib,
+                &art_none,
+                &theater,
+                art_none.section("MOCKBLD"),
+                false,
+                true
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn bib_layer_single_frame_and_damage_shadow_split() {
+        let px = [1u8; 16];
+        // 1 body frame, no shadow half → damaged stays 0.
+        let single = raw_shp(4, 4, &[&px]);
+        // 2 body + 2 shadow with parent Shadow.
+        let split = raw_shp(4, 4, &[&px, &px, &px, &px]);
+        let (_root, lib) = bib_fixture_lib(&[
+            ("mockbody.shp", &raw_shp(4, 4, &[&px, &px])),
+            ("singlebib.shp", &single),
+            ("splitbib.shp", &split),
+        ]);
+        let theater = super::super::theater_info("temperate");
+
+        let art_single = Ini::parse(b"[MOCKBLD]\nBibShape=SINGLEBIB\nShadow=yes\n").unwrap();
+        let one = resolve_bib_layer(
+            &lib,
+            &art_single,
+            &theater,
+            art_single.section("MOCKBLD"),
+            false,
+            true,
+        )
+        .expect("single bib");
+        assert_eq!(one.shadow_start, 0);
+        assert_eq!(one.body_frames, 1);
+        assert_eq!(bib_frame(true, one.body_frames), 0);
+
+        let art_split = Ini::parse(b"[MOCKBLD]\nBibShape=SPLITBIB\nShadow=yes\n").unwrap();
+        let two = resolve_bib_layer(
+            &lib,
+            &art_split,
+            &theater,
+            art_split.section("MOCKBLD"),
+            false,
+            true,
+        )
+        .expect("split bib");
+        assert_eq!(two.shadow_start, 2);
+        assert_eq!(two.body_frames, 2);
+        assert_eq!(bib_frame(false, two.body_frames), 0);
+        assert_eq!(bib_frame(true, two.body_frames), 1);
+
+        // Parent Shadow=no → no half-page even with even frame count.
+        let art_noshadow = Ini::parse(b"[MOCKBLD]\nBibShape=SPLITBIB\nShadow=no\n").unwrap();
+        let flat = resolve_bib_layer(
+            &lib,
+            &art_noshadow,
+            &theater,
+            art_noshadow.section("MOCKBLD"),
+            false,
+            false,
+        )
+        .expect("no parent shadow");
+        assert_eq!(flat.shadow_start, 0);
+        assert_eq!(flat.body_frames, 4);
+    }
+
+    #[test]
+    fn bib_layer_theater_ext_and_image_redirect() {
+        let px = [2u8; 16];
+        let (_root, lib) = bib_fixture_lib(&[
+            ("mockbody.shp", &raw_shp(4, 4, &[&px])),
+            ("apronbib.tem", &raw_shp(6, 6, &[&[3u8; 36]])),
+            ("leafbib.shp", &raw_shp(5, 5, &[&[4u8; 25]])),
+        ]);
+        let theater = super::super::theater_info("temperate");
+
+        let art_tem = Ini::parse(b"[MOCKBLD]\nTheater=yes\nBibShape=APRONBIB\n").unwrap();
+        let tem = resolve_bib_layer(
+            &lib,
+            &art_tem,
+            &theater,
+            art_tem.section("MOCKBLD"),
+            true,
+            true,
+        )
+        .expect("theater bib");
+        assert_eq!(tem.shp, "apronbib.tem");
+
+        let art_redir =
+            Ini::parse(b"[MOCKBLD]\nBibShape=APRONBIB\n[APRONBIB]\nImage=LEAFBIB\n").unwrap();
+        let redir = resolve_bib_layer(
+            &lib,
+            &art_redir,
+            &theater,
+            art_redir.section("MOCKBLD"),
+            false,
+            true,
+        )
+        .expect("redirect bib");
+        assert_eq!(redir.shp, "leafbib.shp");
+    }
+
+    #[test]
+    fn building_bib_independent_canvas_and_cache_hit() {
+        let body_px = [1u8; 4 * 4];
+        let bib_px = [5u8; 8 * 8];
+        let (_root, lib) = bib_fixture_lib(&[
+            ("mockbld.shp", &raw_shp(4, 4, &[&body_px, &body_px])),
+            (
+                "mockbib.shp",
+                &raw_shp(8, 8, &[&bib_px, &bib_px, &bib_px, &bib_px]),
+            ),
+        ]);
+        let rules = Ini::parse(b"[MOCKBLD]\nImage=MOCKBLD\n").unwrap();
+        let art_ini =
+            Ini::parse(b"[MOCKBLD]\nFoundation=1x1\nBibShape=MOCKBIB\nShadow=yes\n").unwrap();
+        let mut art = test_art_with_palette(rules, art_ini);
+
+        let (bib_img, ox, oy) = art
+            .building_bib(&lib, "MOCKBLD", 0, false)
+            .expect("bib draw");
+        assert_eq!(bib_img.w, 8);
+        assert_eq!(bib_img.h, 8);
+        let (expect_ox, expect_oy) = super::super::building_sprite_offset(8, 8);
+        assert_eq!((ox, oy), (expect_ox, expect_oy));
+
+        // Cache hit returns borrowed same dimensions; no second key for same inputs.
+        let before = art.cache.len();
+        let (again, _, _) = art
+            .building_bib(&lib, "MOCKBLD", 0, false)
+            .expect("bib cache hit");
+        assert_eq!(again.w, 8);
+        assert_eq!(art.cache.len(), before);
+
+        // Damaged selects frame 1 — distinct cache entry.
+        let _ = art
+            .building_bib(&lib, "MOCKBLD", 0, true)
+            .expect("damaged bib");
+        assert!(art.cache.len() > before);
+
+        // Body composite stays independent (no bib pixels / size).
+        let (body, _, _) = art
+            .building_sprite(&lib, "MOCKBLD", 0, 0, None, false, None)
+            .expect("body");
+        assert_eq!(body.w, 4);
+        assert_eq!(body.h, 4);
+
+        // No BibShape → None; body still draws.
+        let rules2 = Ini::parse(b"[NOBIB]\nImage=NOBIB\n").unwrap();
+        let art2 = Ini::parse(b"[NOBIB]\nFoundation=1x1\nShadow=yes\n").unwrap();
+        let (_root2, lib2) = bib_fixture_lib(&[("nobib.shp", &raw_shp(4, 4, &[&body_px]))]);
+        let mut art_nobib = test_art_with_palette(rules2, art2);
+        assert!(art_nobib.building_bib(&lib2, "NOBIB", 0, false).is_none());
+        assert!(
+            art_nobib
+                .building_sprite(&lib2, "NOBIB", 0, 0, None, false, None)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn factory_door_cache_key_uses_frames_not_raw_time() {
+        let mut plan = sample_plan(450, 4);
+        plan.door = Some(sample_door_layers(450, 4));
+        plan.overlays.push(OverlayLayer {
+            key: "ActiveAnim",
+            x: 0,
+            y: 0,
+            normal: AnimVariant {
+                shp: "active.shp".into(),
+                shadow_start: 0,
+                start: 0,
+                count: 4,
+                rate: 450,
+                reverse: false,
+                loop_count: -1,
+            },
+            damaged: None,
+        });
+
+        // rate 450 → ticks/elapsed 0 and 1 share visible frame 0.
+        let under_a =
+            factory_door_cache_key("GAWEAP", 0, false, false, (0, 0), &plan).expect("under");
+        let under_b =
+            factory_door_cache_key("GAWEAP", 0, false, false, (99, 1), &plan).expect("under");
+        assert_eq!(under_a, under_b);
+        assert!(under_a.contains("UnderDoorAnim:0"));
+        assert!(!under_a.contains("|99"));
+        assert!(!under_a.contains("ActiveAnim:"));
+
+        let front_a =
+            factory_door_cache_key("GAWEAP", 0, false, true, (0, 0), &plan).expect("front");
+        let front_b =
+            factory_door_cache_key("GAWEAP", 0, false, true, (1, 1), &plan).expect("front");
+        assert_eq!(front_a, front_b);
+        assert!(front_a.contains("DeployingAnim:0"));
+        assert!(front_a.contains("ActiveAnim:0"));
+        assert!(!front_a.contains("IdleAnim:"));
+
+        // Frame advance on door elapsed changes under key; tick alone does not.
+        let under_next =
+            factory_door_cache_key("GAWEAP", 0, false, false, (0, 2), &plan).expect("under");
+        assert_ne!(under_a, under_next);
+        assert!(under_next.contains("UnderDoorAnim:1"));
+
+        // Damaged selects damaged door sheets in the key identity via damaged flag.
+        let dmg = factory_door_cache_key("GAWEAP", 0, true, false, (0, 0), &plan).expect("dmg");
+        assert_ne!(under_a, dmg);
+        assert!(dmg.contains("|1|0|"));
+    }
+
+    #[test]
+    fn factory_door_plan_requires_both_layers() {
+        let px = [1u8; 16];
+        let (_root, lib) = bib_fixture_lib(&[
+            ("mockweap.shp", &raw_shp(4, 4, &[&px, &px])),
+            ("underdoor.shp", &raw_shp(4, 4, &[&px, &px, &px, &px])),
+            ("deploydoor.shp", &raw_shp(4, 4, &[&px, &px, &px, &px])),
+        ]);
+        let theater = super::super::theater_info("temperate");
+
+        let both = Ini::parse(
+            b"[MOCKWEAP]\nFoundation=1x1\nUnderDoorAnim=UNDERDOOR\nDeployingAnim=DEPLOYDOOR\n\
+              [UNDERDOOR]\nLoopCount=-1\nRate=900\n\
+              [DEPLOYDOOR]\nLoopCount=-1\nRate=900\n",
+        )
+        .unwrap();
+        let doors = load_factory_door_layers(&lib, &both, &theater, both.section("MOCKWEAP"))
+            .expect("both doors");
+        assert_eq!(doors.under.key, "UnderDoorAnim");
+        assert_eq!(doors.deploying.key, "DeployingAnim");
+
+        let only_under = Ini::parse(
+            b"[MOCKWEAP]\nFoundation=1x1\nUnderDoorAnim=UNDERDOOR\n\
+              [UNDERDOOR]\nLoopCount=-1\nRate=900\n",
+        )
+        .unwrap();
+        assert!(
+            load_factory_door_layers(&lib, &only_under, &theater, only_under.section("MOCKWEAP"))
+                .is_none()
+        );
+
+        let only_deploy = Ini::parse(
+            b"[MOCKWEAP]\nFoundation=1x1\nDeployingAnim=DEPLOYDOOR\n\
+              [DEPLOYDOOR]\nLoopCount=-1\nRate=900\n",
+        )
+        .unwrap();
+        assert!(
+            load_factory_door_layers(
+                &lib,
+                &only_deploy,
+                &theater,
+                only_deploy.section("MOCKWEAP")
+            )
+            .is_none()
+        );
+
+        let missing_shp = Ini::parse(
+            b"[MOCKWEAP]\nFoundation=1x1\nUnderDoorAnim=UNDERDOOR\nDeployingAnim=NOSUCH\n\
+              [UNDERDOOR]\nLoopCount=-1\nRate=900\n\
+              [NOSUCH]\nLoopCount=-1\nRate=900\n",
+        )
+        .unwrap();
+        assert!(
+            load_factory_door_layers(
+                &lib,
+                &missing_shp,
+                &theater,
+                missing_shp.section("MOCKWEAP")
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn factory_door_layers_damaged_anim_offsets_and_fallback() {
+        let body = [1u8; 4 * 4];
+        let under = [2u8; 6 * 6];
+        let deploy = [3u8; 8 * 8];
+        let under_d = [4u8; 6 * 6];
+        let deploy_d = [5u8; 8 * 8];
+        let active = [6u8; 5 * 5];
+        let (_root, lib) = bib_fixture_lib(&[
+            ("mockweap.shp", &raw_shp(4, 4, &[&body, &body])),
+            (
+                "underdoor.shp",
+                &raw_shp(6, 6, &[&under, &under, &under, &under]),
+            ),
+            (
+                "deploydoor.shp",
+                &raw_shp(8, 8, &[&deploy, &deploy, &deploy, &deploy]),
+            ),
+            (
+                "underdoord.shp",
+                &raw_shp(6, 6, &[&under_d, &under_d, &under_d, &under_d]),
+            ),
+            (
+                "deploydoord.shp",
+                &raw_shp(8, 8, &[&deploy_d, &deploy_d, &deploy_d, &deploy_d]),
+            ),
+            (
+                "mockactive.shp",
+                &raw_shp(5, 5, &[&active, &active, &active, &active]),
+            ),
+        ]);
+        let rules = Ini::parse(b"[MOCKWEAP]\nImage=MOCKWEAP\n").unwrap();
+        let art_ini = Ini::parse(
+            b"[MOCKWEAP]\nFoundation=1x1\nShadow=yes\n\
+              UnderDoorAnim=UNDERDOOR\nUnderDoorAnimX=-2\nUnderDoorAnimY=1\n\
+              UnderDoorAnimDamaged=UNDERDOORD\n\
+              DeployingAnim=DEPLOYDOOR\nDeployingAnimX=3\nDeployingAnimY=-4\n\
+              DeployingAnimDamaged=DEPLOYDOORD\n\
+              ActiveAnim=MOCKACTIVE\nActiveAnimX=1\nActiveAnimY=-1\n\
+              IdleAnim=MOCKACTIVE\n\
+              [UNDERDOOR]\nLoopCount=-1\nRate=900\n\
+              [UNDERDOORD]\nLoopCount=-1\nRate=900\n\
+              [DEPLOYDOOR]\nLoopCount=-1\nRate=450\n\
+              [DEPLOYDOORD]\nLoopCount=-1\nRate=450\n\
+              [MOCKACTIVE]\nLoopCount=-1\nRate=900\n",
+        )
+        .unwrap();
+        let mut art = test_art_with_palette(rules, art_ini);
+
+        let (back, box_, boy) = art
+            .factory_door(&lib, "MOCKWEAP", 0, false, (0, 0), false)
+            .expect("under door");
+        assert_eq!(back.w, 6);
+        assert_eq!(back.h, 6);
+        let (expect_ox, expect_oy) = super::super::building_sprite_offset(6, 6);
+        assert_eq!(
+            (box_, boy),
+            (expect_ox.saturating_add(-2), expect_oy.saturating_add(1))
+        );
+
+        let (face, fox, foy) = art
+            .factory_door(&lib, "MOCKWEAP", 0, false, (0, 0), true)
+            .expect("front door");
+        // Deploying 8x8 at (3,-4) plus Active 5x5 at (1,-1) → composite spans both.
+        assert!(face.w >= 8);
+        assert!(face.h >= 8);
+        let (deploy_ox, deploy_oy) = super::super::building_sprite_offset(8, 8);
+        let (active_ox, active_oy) = super::super::building_sprite_offset(5, 5);
+        let expect_fox = deploy_ox.saturating_add(3).min(active_ox.saturating_add(1));
+        let expect_foy = deploy_oy
+            .saturating_add(-4)
+            .min(active_oy.saturating_add(-1));
+        assert_eq!((fox, foy), (expect_fox, expect_foy));
+
+        // Damaged substitutes door sheets; still returns both layers.
+        let before = art.cache.len();
+        let (back_d, _, _) = art
+            .factory_door(&lib, "MOCKWEAP", 0, true, (0, 0), false)
+            .expect("damaged under");
+        assert_eq!(back_d.w, 6);
+        let (face_d, _, _) = art
+            .factory_door(&lib, "MOCKWEAP", 0, true, (0, 0), true)
+            .expect("damaged front");
+        assert!(face_d.w >= 8);
+        assert!(art.cache.len() > before);
+
+        // Door frame advances with delivery elapsed (rate 900 → 1 frame/tick).
+        let plan = art.building_plan(&lib, "MOCKWEAP").unwrap();
+        let key0 = factory_door_cache_key("MOCKWEAP", 0, false, false, (10, 0), &plan).unwrap();
+        let key1 = factory_door_cache_key("MOCKWEAP", 0, false, false, (10, 1), &plan).unwrap();
+        assert_ne!(key0, key1);
+        assert!(key0.contains("UnderDoorAnim:0"));
+        assert!(key1.contains("UnderDoorAnim:1"));
+
+        // Front Active advances with tick; Deploying stays on elapsed frame 0 (rate 450).
+        let f0 = factory_door_cache_key("MOCKWEAP", 0, false, true, (0, 0), &plan).unwrap();
+        let f1 = factory_door_cache_key("MOCKWEAP", 0, false, true, (1, 0), &plan).unwrap();
+        assert_ne!(f0, f1);
+        assert!(f0.contains("ActiveAnim:0"));
+        assert!(f1.contains("ActiveAnim:1"));
+        assert!(f0.contains("DeployingAnim:0"));
+        assert!(f1.contains("DeployingAnim:0"));
+
+        // Missing door art → None both sides; regular body still available.
+        let rules2 = Ini::parse(b"[NODOOR]\nImage=NODOOR\n").unwrap();
+        let art2 = Ini::parse(b"[NODOOR]\nFoundation=1x1\nShadow=yes\n").unwrap();
+        let (_root2, lib2) = bib_fixture_lib(&[("nodoor.shp", &raw_shp(4, 4, &[&body]))]);
+        let mut art_nodoor = test_art_with_palette(rules2, art2);
+        assert!(
+            art_nodoor
+                .factory_door(&lib2, "NODOOR", 0, false, (0, 0), false)
+                .is_none()
+        );
+        assert!(
+            art_nodoor
+                .factory_door(&lib2, "NODOOR", 0, false, (0, 0), true)
+                .is_none()
+        );
+        assert!(
+            art_nodoor
+                .building_sprite(&lib2, "NODOOR", 0, 0, None, false, None)
+                .is_some()
+        );
+
+        // Cache hit: same door inputs do not grow the cache.
+        let cached_before = art.cache.len();
+        let _ = art
+            .factory_door(&lib, "MOCKWEAP", 0, false, (0, 0), false)
+            .expect("under cache hit");
+        let _ = art
+            .factory_door(&lib, "MOCKWEAP", 0, false, (0, 0), true)
+            .expect("front cache hit");
+        assert_eq!(art.cache.len(), cached_before);
+    }
+
+    fn test_art_with_palette(rules: Ini, art_ini: Ini) -> Art {
+        let mut pal = [0u8; 768];
+        pal[3] = 63;
+        pal[4] = 56;
+        pal[5] = 20;
+        let neutral_rgb = light_grey_rgb(&rules);
+        Art {
+            theater: super::super::theater_info("temperate"),
+            rules,
+            art_ini,
+            palette: Some(Palette::parse(&pal).expect("pal")),
+            player_color: 0,
+            seat_colors: [None; 10],
+            map_light_intensity: 1.0,
+            pips: crate::pips::Pips::default(),
+            neutral_rgb,
+            types: HashMap::new(),
+            shapes: std::cell::RefCell::new(HashMap::new()),
+            building_plans: std::cell::RefCell::new(HashMap::new()),
+            cache: HashMap::new(),
+            order: std::collections::VecDeque::new(),
+            cache_bytes: 0,
+        }
+    }
+
+    fn raw_shp(w: i16, h: i16, frames: &[&[u8]]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&0i16.to_le_bytes());
+        bytes.extend_from_slice(&w.to_le_bytes());
+        bytes.extend_from_slice(&h.to_le_bytes());
+        bytes.extend_from_slice(&(frames.len() as i16).to_le_bytes());
+        let header_end = 8 + frames.len() * 24;
+        let mut payloads = Vec::new();
+        for pixels in frames {
+            let offset = (header_end + payloads.len()) as i32;
+            bytes.extend_from_slice(&0i16.to_le_bytes());
+            bytes.extend_from_slice(&0i16.to_le_bytes());
+            bytes.extend_from_slice(&w.to_le_bytes());
+            bytes.extend_from_slice(&h.to_le_bytes());
+            bytes.push(1);
+            bytes.extend_from_slice(&[0, 0, 0]);
+            bytes.extend_from_slice(&0i32.to_le_bytes());
+            bytes.extend_from_slice(&0i32.to_le_bytes());
+            bytes.extend_from_slice(&offset.to_le_bytes());
+            payloads.extend_from_slice(pixels);
+        }
+        bytes.extend_from_slice(&payloads);
+        bytes
+    }
+
+    fn push_u16(buf: &mut Vec<u8>, v: u16) {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn push_u32(buf: &mut Vec<u8>, v: u32) {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn td_mix(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        push_u16(&mut bytes, files.len() as u16);
+        let data_size: u32 = files.iter().map(|(_, p)| p.len() as u32).sum();
+        push_u32(&mut bytes, data_size);
+        let mut rel = 0u32;
+        for (name, payload) in files {
+            push_u32(&mut bytes, rera21_assets::mix::hash_filename(name));
+            push_u32(&mut bytes, rel);
+            push_u32(&mut bytes, payload.len() as u32);
+            rel = rel.saturating_add(payload.len() as u32);
+        }
+        for (_, payload) in files {
+            bytes.extend_from_slice(payload);
+        }
+        bytes
+    }
+
+    fn write_bytes(path: &Path, bytes: &[u8]) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        let mut f = File::create(path).unwrap();
+        f.write_all(bytes).unwrap();
+    }
+
+    /// Owns one exclusively created fixture directory; Drop removes only that path.
+    struct BibFixtureRoot {
+        path: PathBuf,
+    }
+
+    impl Drop for BibFixtureRoot {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn bib_fixture_lib(extra: &[(&str, &[u8])]) -> (BibFixtureRoot, Library) {
+        use std::io::ErrorKind;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+
+        let root = loop {
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let mut candidate = std::env::temp_dir();
+            candidate.push(format!("rera21-bib-{}-{}", std::process::id(), n));
+            match fs::create_dir(&candidate) {
+                Ok(()) => break candidate,
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+                Err(err) => panic!("create bib fixture dir: {err}"),
+            }
+        };
+
+        let nested = td_mix(&[("c.ini", b"1")]);
+        write_bytes(
+            &root.join("language.mix"),
+            &td_mix(&[("cache.mix", nested.as_slice())]),
+        );
+        write_bytes(
+            &root.join("ra2.mix"),
+            &td_mix(&[
+                ("cache.mix", nested.as_slice()),
+                ("load.mix", nested.as_slice()),
+                ("local.mix", nested.as_slice()),
+                ("neutral.mix", nested.as_slice()),
+                ("conquer.mix", nested.as_slice()),
+                ("generic.mix", nested.as_slice()),
+                ("isogen.mix", nested.as_slice()),
+                ("cameo.mix", nested.as_slice()),
+            ]),
+        );
+        write_bytes(&root.join("multi.mix"), &td_mix(&[("m.ini", b"1")]));
+
+        for (name, bytes) in extra {
+            write_bytes(&root.join(name), bytes);
+        }
+
+        let lib = Library::open(std::slice::from_ref(&root), "ra2").expect("open bib fixture");
+        (BibFixtureRoot { path: root }, lib)
+    }
+}

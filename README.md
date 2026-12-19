@@ -6,7 +6,7 @@
 
 [中文简介](README.zh-CN.md) · rera21 是 RA2WEB 用 Rust 开发的开源即时战略游戏引擎，采用 MIT 许可证，以《红警2》和《红警2：尤里的复仇》为体验标杆。
 
-**Can I play it yet?** There’s no playable client or live multiplayer yet. You can test the native and WebAssembly (Wasm) launch interfaces, run the Rust spatial benchmark, or render a static GLB scene through two cameras.
+**Can I play it yet?** You can try skirmishes in the native macOS client with game files you own or have permission to use. Campaign support is in progress. Live multiplayer is unavailable.
 
 ## Can I build a commercial game with rera21?
 
@@ -42,15 +42,26 @@ We credit **everyone who contributes**, including people who share the project, 
 
 Tell us the name or handle you want us to use in the PR or issue. If your contribution happened elsewhere, [send us a link or a short description](https://github.com/ra2web/rera21/issues/new?title=Contributor%20credit). We’ll include your name and what you contributed in the project credits. You can also choose to remain anonymous.
 
-## Try the engine tools
+## Run the native client on macOS
 
-From the repository root, use Git, [rustup](https://rustup.rs/), Node.js 22 or later, and a POSIX shell. The [Rust toolchain configuration](rust-toolchain.toml) selects stable Rust, Clippy, rustfmt, and the Wasm target. The checks use synthetic data and require no game installation.
+Install [rustup](https://rustup.rs/) and run the commands below from the project root. Replace the path in the last command with your game data directory. Commercial game assets are distributed separately.
 
-```sh
+~~~sh
 cargo fetch --locked
-./tools/check.sh
-cargo bench --locked -p rera21-sim --bench spatial
-```
+./tools/desktop.sh --help
+./tools/desktop.sh --assets "/path/to/game" --profile yuri
+~~~
+
+Use `--profile ra2` to select the other profile. Add `--direct` to skip the lobby. The first run compiles the client.
+
+### How do I check Rust changes quickly?
+
+The first command scans source files only. The second checks types and lints and can cache dependencies. The full suite in `./tools/check.sh` also requires Node.js 22 or newer.
+
+~~~sh
+./tools/check-desktop.sh --source-only
+cargo clippy --locked --offline --release --no-deps --all-targets -j1 -p rera21-sim -p rera21-match -p rera21-desktop -- -D warnings
+~~~
 
 ### What does the first phase cover?
 
@@ -64,7 +75,7 @@ cargo run --locked -p rera21-render-wgpu --features preview --example world
 
 ### How do I switch between RA2 and Yuri?
 
-The [game catalog](crates/profiles/src/lib.rs) registers `ra2` and `yuri` with the same classic RTS module. A platform can discover profiles and select one per match using the v2 launch protocol. The v1 request keeps its existing event format and defaults to Yuri. Other game types can supply their own options and session data. Current builds validate requests and run a synthetic probe. Playable sessions and game asset loading are still in development.
+The [game catalog](crates/profiles/src/lib.rs) registers `ra2` and `yuri` with the same classic RTS module. A platform can discover profiles and select one per match using the v2 launch protocol. The v1 request keeps its existing event format and defaults to Yuri. Other game types can supply their own options and session data. The standalone launch interface validates requests and runs a synthetic probe. Online sessions are in development.
 
 ```sh
 cargo run --locked -p rera21-match -- --list-profiles

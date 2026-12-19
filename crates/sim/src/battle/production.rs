@@ -1,0 +1,1103 @@
+//! Player production, economy, repair, stop, and light enemy reinforce logic.
+//! Parent `Battle` owns registration (`production` field) and calls [`Battle::production_tick`].
+
+use crate::economy::ledger::{Entry, Ledger};
+use alloc::vec::Vec;
+
+use super::{
+    Agent, Battle, KIND_BASE, KIND_INFANTRY, KIND_TANK, Order, SIDE_ENEMY, SIDE_PLAYER, UNIT_CAP,
+    Unit, default_hp,
+};
+
+const INITIAL_CREDITS: u64 = 2000;
+const INCOME_INTERVAL: u32 = 60;
+const INCOME_AMOUNT: u64 = 100;
+const STOCK_CAP: u64 = 500;
+const QUEUE_CAP: usize = 8;
+const REPAIR_COST: u64 = 50;
+const REPAIR_HEAL: i32 = 100;
+const ENEMY_REINFORCE_INTERVAL: u32 = 300;
+const STALEMATE_LIMIT: u32 = 90;
+/// Soft cap so periodic enemy trains cannot pile forever.
+const ENEMY_MOBILE_SOFT_CAP: usize = 6;
+
+/// Per-battle production / economy state. Absent until [`Battle::enable_production`].
+pub(super) struct Production {
+    stock_mode: bool,
+    /// Warehouse credits in stock mode (capped). Spend hits stock before ledger balance.
+    stock: u64,
+    ledger: Ledger,
+    queue: Vec<u8>,
+    remaining: u32,
+    next_id: u32,
+    income_counter: u32,
+    enemy_counter: u32,
+    stalemate_counter: u32,
+    /// After [`Battle::set_economy`]: no timed income, auto reinforce, or stalemate break.
+    economy_locked: bool,
+}
+
+impl Production {
+    fn new(stock_mode: bool, next_id: u32) -> Self {
+        Self {
+            stock_mode,
+            stock: 0,
+            ledger: Ledger {
+                balance: INITIAL_CREDITS,
+                production: 0,
+                repairs: 0,
+                refunded: 0,
+            },
+            queue: Vec::new(),
+            remaining: 0,
+            next_id,
+            income_counter: 0,
+            enemy_counter: 0,
+            stalemate_counter: 0,
+            economy_locked: false,
+        }
+    }
+
+    fn available(&self) -> u64 {
+        if self.stock_mode {
+            self.ledger.balance.saturating_add(self.stock)
+        } else {
+            self.ledger.balance
+        }
+    }
+
+    fn grant_income(&mut self, amount: u64) {
+        if amount == 0 {
+            return;
+        }
+        if self.stock_mode {
+            let room = STOCK_CAP.saturating_sub(self.stock);
+            let to_stock = amount.min(room);
+            self.stock = self.stock.saturating_add(to_stock);
+            let rest = amount - to_stock;
+            if rest > 0 {
+                self.ledger.balance = self.ledger.balance.saturating_add(rest);
+            }
+        } else {
+            self.ledger.balance = self.ledger.balance.saturating_add(amount);
+        }
+    }
+
+    /// Pay `amount` for production. Stock mode drains warehouse first, then ledger.
+    fn pay_produce(&mut self, amount: u64) -> bool {
+        if self.available() < amount {
+            return false;
+        }
+        if self.stock_mode && self.stock > 0 {
+            let take = self.stock.min(amount);
+            self.stock -= take;
+            self.ledger.balance = self.ledger.balance.saturating_add(take);
+        }
+        self.ledger.apply(Entry::Produce(amount))
+    }
+
+    /// Pay `amount` for repair with the same stock-first rule.
+    fn pay_repair(&mut self, amount: u64) -> bool {
+        if self.available() < amount {
+            return false;
+        }
+        if self.stock_mode && self.stock > 0 {
+            let take = self.stock.min(amount);
+            self.stock -= take;
+            self.ledger.balance = self.ledger.balance.saturating_add(take);
+        }
+        self.ledger.apply(Entry::Repair(amount))
+    }
+
+    fn refund(&mut self, amount: u64) {
+        let _ = self.ledger.apply(Entry::Refund(amount));
+    }
+
+    fn refund_queue(&mut self) {
+        while let Some(kind) = self.queue.pop() {
+            if let Some(cost) = kind_cost(kind) {
+                self.refund(cost);
+            }
+        }
+        self.remaining = 0;
+    }
+}
+
+fn kind_cost(kind: u8) -> Option<u64> {
+    match kind {
+        KIND_INFANTRY => Some(100),
+        KIND_TANK => Some(500),
+        _ => None,
+    }
+}
+
+fn kind_build_time(kind: u8) -> Option<u32> {
+    match kind {
+        KIND_INFANTRY => Some(45),
+        KIND_TANK => Some(105),
+        _ => None,
+    }
+}
+
+fn agent_with_mobility(mode: u8) -> Agent {
+    let mut a = super::idle_agent();
+    a.mobility = mode;
+    a
+}
+
+impl Battle {
+    /// Enable production/economy for this battle. `stock` selects stock-resources income rules.
+    pub fn enable_production(&mut self, stock: bool) {
+        let next_id = self
+            .units
+            .iter()
+            .map(|u| u.id)
+            .chain(self.passengers().map(|(_, u)| u.id))
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        self.production = Some(Production::new(stock, next_id));
+    }
+
+    /// Script the economy: set ledger credits and disable timed income, auto reinforce,
+    /// and stalemate break. Without this call, classic production timers stay active.
+    /// Ensures a production ledger exists; `credits()` reflects the real available balance.
+    pub fn set_economy(&mut self, credits: u32) {
+        if self.production.is_none() {
+            self.enable_production(false);
+        }
+        let p = self.production.as_mut().unwrap();
+        p.economy_locked = true;
+        p.stock = 0;
+        p.ledger.balance = u64::from(credits);
+        p.income_counter = 0;
+        p.enemy_counter = 0;
+        p.stalemate_counter = 0;
+    }
+
+    /// Spend from the production ledger (stock-first when stock mode). `amount == 0` succeeds.
+    pub fn spend(&mut self, amount: u32) -> bool {
+        let Some(p) = self.production.as_mut() else {
+            return false;
+        };
+        if amount == 0 {
+            return true;
+        }
+        p.pay_produce(u64::from(amount))
+    }
+
+    /// Grant credits through the production ledger / stock income path.
+    pub fn grant(&mut self, amount: u32) {
+        let Some(p) = self.production.as_mut() else {
+            return;
+        };
+        p.grant_income(u64::from(amount));
+    }
+
+    /// One production/economy step. Parent calls this after `cull_dead`, before `refresh_winner`.
+    pub(super) fn production_tick(&mut self) {
+        if self.production.is_none() {
+            return;
+        }
+        self.refund_if_player_base_lost();
+        self.tick_income();
+        self.tick_player_queue();
+        self.tick_enemy_reinforce();
+        self.tick_stalemate_break();
+    }
+
+    /// Insert a scripted reinforcement near `unit`'s requested cell (land mobility).
+    /// Requires a living unit with a fresh id strictly above the current max id.
+    /// Finds an unoccupied legal cell nearby; never displaces occupants.
+    /// Updates agents, occupancy, and production `next_id` when present.
+    pub fn reinforce(&mut self, unit: Unit) -> bool {
+        self.reinforce_as(unit, super::MOBILITY_LAND)
+    }
+
+    /// Like [`Battle::reinforce`] but places with the given mobility mode (0–3).
+    pub fn reinforce_as(&mut self, mut unit: Unit, mode: u8) -> bool {
+        if mode > super::MOBILITY_AMPHIBIOUS {
+            return false;
+        }
+        if unit.hp <= 0 {
+            return false;
+        }
+        if self.units.len() + self.carried_count() >= UNIT_CAP {
+            return false;
+        }
+        if self.index_of(unit.id).is_some() || self.is_carried(unit.id) {
+            return false;
+        }
+        let max_id = self
+            .units
+            .iter()
+            .map(|u| u.id)
+            .chain(self.passengers().map(|(_, u)| u.id))
+            .max()
+            .unwrap_or(0);
+        if unit.id <= max_id {
+            return false;
+        }
+        if unit.x == i32::MIN || unit.y == i32::MIN || unit.x == i32::MAX || unit.y == i32::MAX {
+            return false;
+        }
+        // Occupancy is kept in sync across ticks/inserts; rebuild only if dirty.
+        self.ensure_occupancy();
+        let Some((x, y)) = self.first_free_spiral_open_for(unit.x, unit.y, mode) else {
+            return false;
+        };
+        unit.x = x;
+        unit.y = y;
+        let id = unit.id;
+        let pos = self.units.partition_point(|u| u.id < id);
+        self.units.insert(pos, unit);
+        self.agents.insert(pos, agent_with_mobility(mode));
+        self.note_spawned_id(id);
+        self.occ_note_insert(pos, x, y);
+        true
+    }
+
+    pub fn credits(&self) -> u32 {
+        let Some(p) = self.production.as_ref() else {
+            return 0;
+        };
+        u32::try_from(p.available()).unwrap_or(u32::MAX)
+    }
+
+    pub fn queue(&self) -> &[u8] {
+        self.production
+            .as_ref()
+            .map(|p| p.queue.as_slice())
+            .unwrap_or(&[])
+    }
+
+    pub fn remaining(&self) -> u32 {
+        self.production.as_ref().map(|p| p.remaining).unwrap_or(0)
+    }
+
+    /// Stock-resources economy flag passed to [`Battle::enable_production`].
+    pub fn stock(&self) -> bool {
+        self.production
+            .as_ref()
+            .map(|p| p.stock_mode)
+            .unwrap_or(false)
+    }
+
+    pub fn produce(&mut self, kind: u8) -> Result<(), &'static str> {
+        if self.production.is_none() {
+            return Err("disabled");
+        }
+        if self.winner.is_some() {
+            return Err("finished");
+        }
+        let cost = kind_cost(kind).ok_or("invalid_kind")?;
+        let build = kind_build_time(kind).ok_or("invalid_kind")?;
+        if !self.has_living_base(SIDE_PLAYER) {
+            return Err("no_base");
+        }
+        let p = self.production.as_ref().unwrap();
+        if p.queue.len() >= QUEUE_CAP {
+            return Err("queue_full");
+        }
+        if p.available() < cost {
+            return Err("no_credits");
+        }
+        let p = self.production.as_mut().unwrap();
+        if !p.pay_produce(cost) {
+            return Err("no_credits");
+        }
+        let was_empty = p.queue.is_empty();
+        p.queue.push(kind);
+        if was_empty {
+            p.remaining = build;
+        }
+        Ok(())
+    }
+
+    pub fn cancel(&mut self) -> Result<(), &'static str> {
+        if self.production.is_none() {
+            return Err("disabled");
+        }
+        if self.winner.is_some() {
+            return Err("finished");
+        }
+        let p = self.production.as_mut().unwrap();
+        let Some(kind) = p.queue.pop() else {
+            return Err("empty_queue");
+        };
+        if let Some(cost) = kind_cost(kind) {
+            p.refund(cost);
+        }
+        // Tail cancel only; head timer unchanged when other items remain.
+        if p.queue.is_empty() {
+            p.remaining = 0;
+        }
+        Ok(())
+    }
+
+    pub fn repair(&mut self, id: u32) -> Result<(), &'static str> {
+        if self.production.is_none() {
+            return Err("disabled");
+        }
+        if self.winner.is_some() {
+            return Err("finished");
+        }
+        let Some(index) = self.index_of(id) else {
+            return Err("invalid_target");
+        };
+        let unit = self.units[index];
+        if unit.side != SIDE_PLAYER || unit.hp <= 0 {
+            return Err("invalid_target");
+        }
+        let cap = self.unit_max_hp(index);
+        if unit.hp >= cap {
+            return Err("full_health");
+        }
+        {
+            let p = self.production.as_ref().unwrap();
+            if p.available() < REPAIR_COST {
+                return Err("no_credits");
+            }
+        }
+        {
+            let p = self.production.as_mut().unwrap();
+            if !p.pay_repair(REPAIR_COST) {
+                return Err("no_credits");
+            }
+        }
+        let hp = self.units[index].hp.saturating_add(REPAIR_HEAL);
+        self.units[index].hp = if hp > cap { cap } else { hp };
+        Ok(())
+    }
+
+    /// Clear orders on living player units. Works even when production is disabled.
+    ///
+    /// Does not cancel an in-progress war-factory lane delivery: that state lives on
+    /// `factory_exits` / `Agent::factory_producer` until the door stride finishes.
+    pub fn stop(&mut self, ids: &[u32]) {
+        if self.winner.is_some() {
+            return;
+        }
+        self.order_ids.clear();
+        for &id in ids {
+            if let Some(i) = self.index_of(id) {
+                let u = self.units[i];
+                if u.side == SIDE_PLAYER && u.hp > 0 {
+                    self.order_ids.push(id);
+                }
+            }
+        }
+        if self.order_ids.is_empty() {
+            return;
+        }
+        self.cancel_boarding_for_orders();
+        self.cancel_engineer_for_orders();
+        // Index loop: extract id first so clear_maneuver does not fight order_ids borrow.
+        let n = self.order_ids.len();
+        for k in 0..n {
+            let id = self.order_ids[k];
+            if let Some(i) = self.index_of(id) {
+                self.agents[i].order = Order::Idle;
+                self.agents[i].retaliate = false;
+                self.clear_maneuver(i);
+            }
+        }
+    }
+
+    /// Advance production `next_id` after an exact factory exit spawn (no spiral).
+    pub(super) fn note_spawned_id(&mut self, id: u32) {
+        if let Some(p) = self.production.as_mut() {
+            if p.next_id <= id {
+                p.next_id = id.saturating_add(1);
+            }
+        }
+    }
+
+    fn has_living_base(&self, side: u8) -> bool {
+        self.units
+            .iter()
+            .any(|u| u.side == side && u.kind == KIND_BASE && u.hp > 0)
+    }
+
+    fn living_base_cell(&self, side: u8) -> Option<(i32, i32)> {
+        self.units
+            .iter()
+            .find(|u| u.side == side && u.kind == KIND_BASE && u.hp > 0)
+            .map(|u| (u.x, u.y))
+    }
+
+    fn only_bases_alive(&self) -> bool {
+        let mut any = false;
+        for u in &self.units {
+            if u.hp <= 0 {
+                continue;
+            }
+            any = true;
+            if u.kind != KIND_BASE {
+                return false;
+            }
+        }
+        any && self.has_living_base(SIDE_PLAYER) && self.has_living_base(SIDE_ENEMY)
+    }
+
+    fn enemy_mobile_count(&self) -> usize {
+        self.units
+            .iter()
+            .filter(|u| u.side == SIDE_ENEMY && u.hp > 0 && u.kind != KIND_BASE)
+            .count()
+    }
+
+    fn refund_if_player_base_lost(&mut self) {
+        if self.has_living_base(SIDE_PLAYER) {
+            return;
+        }
+        if let Some(p) = self.production.as_mut() {
+            if !p.queue.is_empty() {
+                p.refund_queue();
+            }
+        }
+    }
+
+    fn tick_income(&mut self) {
+        // Campaign funds are scripted; no periodic passive income.
+        if self.campaign {
+            return;
+        }
+        let Some(p) = self.production.as_mut() else {
+            return;
+        };
+        if p.economy_locked {
+            return;
+        }
+        p.income_counter = p.income_counter.saturating_add(1);
+        if p.income_counter >= INCOME_INTERVAL {
+            p.income_counter = 0;
+            p.grant_income(INCOME_AMOUNT);
+        }
+    }
+
+    fn tick_player_queue(&mut self) {
+        if !self.has_living_base(SIDE_PLAYER) {
+            return;
+        }
+        let (kind, ready) = {
+            let Some(p) = self.production.as_mut() else {
+                return;
+            };
+            if p.queue.is_empty() {
+                return;
+            }
+            if p.remaining > 0 {
+                p.remaining -= 1;
+            }
+            let kind = p.queue[0];
+            (kind, p.remaining == 0)
+        };
+        if !ready {
+            return;
+        }
+        if !self.try_spawn_unit(SIDE_PLAYER, kind, Order::Idle) {
+            // Keep the head order while egress is blocked.
+            return;
+        }
+        let Some(p) = self.production.as_mut() else {
+            return;
+        };
+        p.queue.remove(0);
+        if let Some(&next) = p.queue.first() {
+            p.remaining = kind_build_time(next).unwrap_or(0);
+        } else {
+            p.remaining = 0;
+        }
+    }
+
+    fn tick_enemy_reinforce(&mut self) {
+        // Campaign troops come only from scripted reinforce / story triggers.
+        if self.campaign {
+            return;
+        }
+        if !self.has_living_base(SIDE_ENEMY) {
+            return;
+        }
+        if self.winner.is_some() {
+            return;
+        }
+        {
+            let Some(p) = self.production.as_mut() else {
+                return;
+            };
+            if p.economy_locked {
+                return;
+            }
+            p.enemy_counter = p.enemy_counter.saturating_add(1);
+            if p.enemy_counter < ENEMY_REINFORCE_INTERVAL {
+                return;
+            }
+            p.enemy_counter = 0;
+        }
+        if self.enemy_mobile_count() >= ENEMY_MOBILE_SOFT_CAP {
+            return;
+        }
+        if self.units.len() + self.carried_count() >= UNIT_CAP {
+            return;
+        }
+        let _ = self.try_spawn_unit(SIDE_ENEMY, KIND_INFANTRY, Order::Idle);
+    }
+
+    fn tick_stalemate_break(&mut self) {
+        if self.campaign {
+            return;
+        }
+        if self.winner.is_some() {
+            return;
+        }
+        let stalemate = self.only_bases_alive();
+        {
+            let Some(p) = self.production.as_mut() else {
+                return;
+            };
+            if p.economy_locked {
+                return;
+            }
+            if !stalemate {
+                p.stalemate_counter = 0;
+                return;
+            }
+            p.stalemate_counter = p.stalemate_counter.saturating_add(1);
+            if p.stalemate_counter < STALEMATE_LIMIT {
+                return;
+            }
+            p.stalemate_counter = 0;
+        }
+        if self.units.len() + self.carried_count() >= UNIT_CAP {
+            return;
+        }
+        let target = self
+            .units
+            .iter()
+            .find(|u| u.side == SIDE_PLAYER && u.kind == KIND_BASE && u.hp > 0)
+            .map(|u| u.id);
+        let order = match target {
+            Some(id) => Order::Attack { target: id },
+            None => Order::Idle,
+        };
+        let _ = self.try_spawn_unit(SIDE_ENEMY, KIND_TANK, order);
+    }
+
+    fn try_spawn_unit(&mut self, side: u8, kind: u8, order: Order) -> bool {
+        if self.units.len() + self.carried_count() >= UNIT_CAP {
+            return false;
+        }
+        let Some((bx, by)) = self.living_base_cell(side) else {
+            return false;
+        };
+        self.ensure_occupancy();
+        // Occupancy already marks the base cell; spiral skips it without cloning the map.
+        let Some((x, y)) = self.first_free_spiral_open(bx, by) else {
+            return false;
+        };
+        self.insert_spawned(side, kind, x, y, order)
+    }
+
+    fn insert_spawned(&mut self, side: u8, kind: u8, x: i32, y: i32, order: Order) -> bool {
+        let id = {
+            let Some(p) = self.production.as_mut() else {
+                return false;
+            };
+            let id = p.next_id;
+            p.next_id = p.next_id.saturating_add(1);
+            id
+        };
+        let unit = Unit {
+            id,
+            side,
+            x,
+            y,
+            hp: default_hp(kind),
+            kind,
+        };
+        let mut agent = super::idle_agent();
+        agent.order = order;
+        let pos = self.units.partition_point(|u| u.id < id);
+        self.units.insert(pos, unit);
+        self.agents.insert(pos, agent);
+        self.occ_note_insert(pos, x, y);
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    fn u(id: u32, side: u8, kind: u8, x: i32, y: i32) -> Unit {
+        Unit {
+            id,
+            side,
+            x,
+            y,
+            hp: default_hp(kind),
+            kind,
+        }
+    }
+
+    fn open_map(w: i32, h: i32) -> Vec<bool> {
+        vec![false; (w * h) as usize]
+    }
+
+    fn duel_bases() -> Battle {
+        let w = 8;
+        let h = 8;
+        let mut b = Battle::new(
+            w,
+            h,
+            vec![
+                u(1, SIDE_PLAYER, KIND_BASE, 1, 1),
+                u(2, SIDE_ENEMY, KIND_BASE, 6, 6),
+            ],
+            open_map(w, h),
+        );
+        b.enable_production(false);
+        b
+    }
+
+    #[test]
+    fn enable_starts_with_credits_and_empty_queue() {
+        let b = duel_bases();
+        assert_eq!(b.credits(), 2000);
+        assert!(b.queue().is_empty());
+        assert_eq!(b.remaining(), 0);
+    }
+
+    #[test]
+    fn produce_infantry_charges_and_completes() {
+        let mut b = duel_bases();
+        assert_eq!(b.produce(KIND_INFANTRY), Ok(()));
+        assert_eq!(b.credits(), 1900);
+        assert_eq!(b.queue(), &[KIND_INFANTRY]);
+        assert_eq!(b.remaining(), 45);
+        for _ in 0..45 {
+            b.production_tick();
+        }
+        assert!(b.queue().is_empty());
+        assert_eq!(b.remaining(), 0);
+        let spawned = b.units().iter().find(|u| u.id == 3).unwrap();
+        assert_eq!(spawned.side, SIDE_PLAYER);
+        assert_eq!(spawned.kind, KIND_INFANTRY);
+        assert!(b.units().windows(2).all(|w| w[0].id < w[1].id));
+    }
+
+    #[test]
+    fn produce_tank_costs_and_build_time() {
+        let mut b = duel_bases();
+        assert_eq!(b.produce(KIND_TANK), Ok(()));
+        assert_eq!(b.credits(), 1500);
+        assert_eq!(b.remaining(), 105);
+        assert_eq!(b.produce(KIND_BASE), Err("invalid_kind"));
+    }
+
+    #[test]
+    fn cancel_refunds_tail_only() {
+        let mut b = duel_bases();
+        assert_eq!(b.produce(KIND_INFANTRY), Ok(()));
+        assert_eq!(b.produce(KIND_TANK), Ok(()));
+        assert_eq!(b.credits(), 1400);
+        assert_eq!(b.queue(), &[KIND_INFANTRY, KIND_TANK]);
+        let rem = b.remaining();
+        assert_eq!(b.cancel(), Ok(()));
+        assert_eq!(b.queue(), &[KIND_INFANTRY]);
+        assert_eq!(b.remaining(), rem);
+        assert_eq!(b.credits(), 1900);
+        assert_eq!(b.cancel(), Ok(()));
+        assert!(b.queue().is_empty());
+        assert_eq!(b.remaining(), 0);
+        assert_eq!(b.credits(), 2000);
+        assert_eq!(b.cancel(), Err("empty_queue"));
+    }
+
+    #[test]
+    fn queue_cap_and_no_base() {
+        let mut b = duel_bases();
+        for _ in 0..QUEUE_CAP {
+            assert_eq!(b.produce(KIND_INFANTRY), Ok(()));
+        }
+        assert_eq!(b.produce(KIND_INFANTRY), Err("queue_full"));
+
+        let w = 4;
+        let h = 4;
+        let mut lone = Battle::new(
+            w,
+            h,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+                u(2, SIDE_ENEMY, KIND_BASE, 3, 3),
+            ],
+            open_map(w, h),
+        );
+        lone.enable_production(false);
+        assert_eq!(lone.produce(KIND_INFANTRY), Err("no_base"));
+    }
+
+    #[test]
+    fn base_loss_refunds_queue() {
+        let mut b = duel_bases();
+        assert_eq!(b.produce(KIND_TANK), Ok(()));
+        assert_eq!(b.credits(), 1500);
+        // Destroy player base directly.
+        if let Some(i) = b.units.iter().position(|u| u.id == 1) {
+            b.units[i].hp = 0;
+        }
+        b.cull_dead();
+        b.production_tick();
+        assert!(b.queue().is_empty());
+        assert_eq!(b.credits(), 2000);
+    }
+
+    #[test]
+    fn blocked_egress_keeps_order() {
+        let w = 3;
+        let h = 3;
+        // Every cell blocked except the two base tiles, so player egress cannot place.
+        let mut blocked = vec![true; (w * h) as usize];
+        blocked[w as usize] = false; // player base
+        blocked[(w + 2) as usize] = false; // enemy base
+        let mut b = Battle::new(
+            w,
+            h,
+            vec![
+                u(1, SIDE_PLAYER, KIND_BASE, 0, 1),
+                u(2, SIDE_ENEMY, KIND_BASE, 2, 1),
+            ],
+            blocked,
+        );
+        b.enable_production(false);
+        assert_eq!(b.produce(KIND_INFANTRY), Ok(()));
+        for _ in 0..45 {
+            b.production_tick();
+        }
+        assert_eq!(b.queue(), &[KIND_INFANTRY]);
+        assert_eq!(b.remaining(), 0);
+        assert_eq!(
+            b.units().iter().filter(|u| u.side == SIDE_PLAYER).count(),
+            1
+        );
+    }
+
+    #[test]
+    fn repair_heals_and_stop_clears_orders() {
+        let mut b = duel_bases();
+        // Add a wounded infantry.
+        let pos = b.units.partition_point(|u| u.id < 3);
+        b.units.insert(
+            pos,
+            Unit {
+                id: 3,
+                side: SIDE_PLAYER,
+                x: 2,
+                y: 1,
+                hp: 40,
+                kind: KIND_INFANTRY,
+            },
+        );
+        b.agents.insert(pos, super::super::idle_agent());
+        b.agents[pos].order = Order::Move { x: 5, y: 5 };
+        b.rebuild_occupancy();
+        // Refresh next_id after manual insert.
+        if let Some(p) = b.production.as_mut() {
+            p.next_id = 4;
+        }
+
+        assert_eq!(b.repair(3), Ok(()));
+        assert_eq!(b.credits(), 1950);
+        // 40 + 100 heal, capped by default infantry HP.
+        assert_eq!(b.units().iter().find(|u| u.id == 3).unwrap().hp, 100);
+        assert_eq!(b.repair(3), Err("full_health"));
+
+        b.stop(&[3]);
+        let i = b.units.iter().position(|u| u.id == 3).unwrap();
+        assert_eq!(b.agents[i].order, Order::Idle);
+    }
+
+    #[test]
+    fn stock_mode_income_and_spend_order() {
+        let mut b = duel_bases();
+        b.enable_production(true);
+        assert_eq!(b.credits(), 2000);
+        // Drain cash via produces so stock receives income alone.
+        for _ in 0..20 {
+            let _ = b.produce(KIND_INFANTRY);
+        }
+        // Cancel everything to clear queue without waiting; refund restores balance.
+        while b.cancel().is_ok() {}
+        // Spend down balance near zero then watch stock fill.
+        // Re-enable clean stock scenario:
+        b.enable_production(true);
+        assert_eq!(b.produce(KIND_TANK), Ok(())); // 1500 left in balance, stock 0
+        assert_eq!(b.credits(), 1500);
+        for _ in 0..60 {
+            b.production_tick();
+        }
+        // Income 100 went to stock first; credits = balance + stock.
+        assert_eq!(b.credits(), 1600);
+        let stock = b.production.as_ref().unwrap().stock;
+        let balance = b.production.as_ref().unwrap().ledger.balance;
+        assert_eq!(stock, 100);
+        assert_eq!(balance, 1500);
+
+        // Fill stock to cap then overflow to balance.
+        b.enable_production(true);
+        for _ in 0..(STOCK_CAP as u32 / INCOME_AMOUNT as u32) {
+            for _ in 0..INCOME_INTERVAL {
+                b.production_tick();
+            }
+        }
+        assert_eq!(b.production.as_ref().unwrap().stock, STOCK_CAP);
+        let credits_at_cap = b.credits();
+        for _ in 0..INCOME_INTERVAL {
+            b.production_tick();
+        }
+        assert_eq!(b.production.as_ref().unwrap().stock, STOCK_CAP);
+        assert_eq!(b.credits(), credits_at_cap + INCOME_AMOUNT as u32);
+
+        // Payment spends stock before balance.
+        b.enable_production(true);
+        // Inject stock without touching balance.
+        b.production.as_mut().unwrap().stock = 80;
+        let bal_before = b.production.as_ref().unwrap().ledger.balance;
+        assert_eq!(b.produce(KIND_INFANTRY), Ok(())); // cost 100
+        let p = b.production.as_ref().unwrap();
+        assert_eq!(p.stock, 0);
+        assert_eq!(p.ledger.balance, bal_before - 20);
+    }
+
+    #[test]
+    fn income_every_sixty_frames_classic() {
+        let mut b = duel_bases();
+        for _ in 0..59 {
+            b.production_tick();
+            assert_eq!(b.credits(), 2000);
+        }
+        b.production_tick();
+        assert_eq!(b.credits(), 2100);
+    }
+
+    #[test]
+    fn stalemate_spawns_enemy_breaker() {
+        let mut b = duel_bases();
+        for _ in 0..STALEMATE_LIMIT {
+            b.production_tick();
+        }
+        assert!(
+            b.units()
+                .iter()
+                .any(|u| u.side == SIDE_ENEMY && u.kind == KIND_TANK),
+            "enemy tank should break base-only stalemate"
+        );
+    }
+
+    #[test]
+    fn enemy_reinforce_respects_soft_cap() {
+        let mut b = duel_bases();
+        // Many reinforce intervals; mobiles stay within soft cap (+ at most one stalemate tank).
+        for _ in 0..(ENEMY_REINFORCE_INTERVAL * 20) {
+            b.production_tick();
+        }
+        assert!(b.enemy_mobile_count() <= ENEMY_MOBILE_SOFT_CAP + 1);
+        assert!(b.enemy_mobile_count() >= 1);
+    }
+
+    #[test]
+    fn disabled_without_enable() {
+        let w = 4;
+        let h = 4;
+        let mut b = Battle::new(
+            w,
+            h,
+            vec![
+                u(1, SIDE_PLAYER, KIND_BASE, 0, 0),
+                u(2, SIDE_ENEMY, KIND_BASE, 3, 3),
+            ],
+            open_map(w, h),
+        );
+        assert_eq!(b.credits(), 0);
+        assert_eq!(b.produce(KIND_INFANTRY), Err("disabled"));
+        assert_eq!(b.cancel(), Err("disabled"));
+        assert_eq!(b.repair(1), Err("disabled"));
+        b.production_tick(); // no-op
+    }
+
+    #[test]
+    fn reinforce_places_nearby_rejects_bad_ids_and_bumps_next_id() {
+        let mut b = duel_bases();
+        let occupied = Unit {
+            id: 3,
+            side: SIDE_PLAYER,
+            x: 1,
+            y: 1,
+            hp: default_hp(KIND_INFANTRY),
+            kind: KIND_INFANTRY,
+        };
+        // Base already on (1,1); request same cell — must shift to a free neighbor.
+        assert!(b.reinforce(occupied));
+        let placed = b.units().iter().find(|u| u.id == 3).unwrap();
+        assert_ne!((placed.x, placed.y), (1, 1));
+        assert!(b.units().windows(2).all(|w| w[0].id < w[1].id));
+        assert_eq!(b.production.as_ref().unwrap().next_id, 4);
+
+        assert!(!b.reinforce(u(3, SIDE_PLAYER, KIND_INFANTRY, 2, 2))); // duplicate
+        assert!(!b.reinforce(u(2, SIDE_PLAYER, KIND_INFANTRY, 2, 2))); // not > max
+        assert!(!b.reinforce(Unit {
+            id: 10,
+            side: SIDE_PLAYER,
+            x: 2,
+            y: 2,
+            hp: 0,
+            kind: KIND_INFANTRY,
+        }));
+        assert!(b.reinforce(u(10, SIDE_PLAYER, KIND_INFANTRY, 2, 2)));
+        assert_eq!(b.production.as_ref().unwrap().next_id, 11);
+        // Later produce must not reuse reinforced ids.
+        assert_eq!(b.produce(KIND_INFANTRY), Ok(()));
+        for _ in 0..45 {
+            b.production_tick();
+        }
+        assert!(b.units().iter().any(|u| u.id == 11));
+        assert!(b.units().windows(2).all(|w| w[0].id < w[1].id));
+    }
+
+    #[test]
+    fn reinforce_fails_when_no_free_cell() {
+        let w = 1;
+        let h = 1;
+        let mut b = Battle::new(
+            w,
+            h,
+            vec![u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0)],
+            open_map(w, h),
+        );
+        assert!(!b.reinforce(u(2, SIDE_ENEMY, KIND_INFANTRY, 0, 0)));
+        assert_eq!(b.units().len(), 1);
+    }
+
+    #[test]
+    fn campaign_production_has_no_auto_reinforce_or_extra_grant() {
+        let mut b = duel_bases();
+        b.set_campaign(true);
+        let credits0 = b.credits();
+        let n0 = b.units().len();
+        for _ in 0..600 {
+            b.tick += 1;
+            b.production_tick();
+        }
+        // Campaign: credits frozen for 600 frames; no timed enemy trains.
+        assert_eq!(b.credits(), credits0);
+        assert_eq!(b.units().len(), n0);
+        assert_eq!(b.enemy_mobile_count(), 0);
+    }
+
+    #[test]
+    fn repair_respects_configured_max_hp() {
+        let mut b = duel_bases();
+        let pos = b.units.partition_point(|u| u.id < 3);
+        b.units.insert(
+            pos,
+            Unit {
+                id: 3,
+                side: SIDE_PLAYER,
+                x: 2,
+                y: 1,
+                hp: 40,
+                kind: KIND_INFANTRY,
+            },
+        );
+        b.agents.insert(pos, super::super::idle_agent());
+        b.rebuild_occupancy();
+        assert!(b.configure(
+            3,
+            crate::battle::UnitSpec {
+                max_hp: 60,
+                range_256: 3 * 256,
+                damage: 12,
+                rof: 8,
+                speed: 4,
+                armor: 0,
+                verses: [1000; 11],
+                targets: 3,
+                secondary: None,
+            },
+        ));
+        assert_eq!(b.repair(3), Ok(()));
+        // 40 + 100 heal, capped by configured max_hp 60 (not kind default 100).
+        assert_eq!(b.units().iter().find(|u| u.id == 3).unwrap().hp, 60);
+    }
+
+    #[test]
+    fn unit_cap_constant_is_4096() {
+        assert_eq!(UNIT_CAP, 4096);
+    }
+
+    #[test]
+    fn set_economy_locks_income_reinforce_and_stalemate() {
+        let mut b = duel_bases();
+        b.set_economy(500);
+        assert_eq!(b.credits(), 500);
+        let n0 = b.units().len();
+        for _ in 0..600 {
+            b.production_tick();
+        }
+        assert_eq!(b.credits(), 500, "no timed income after set_economy");
+        assert_eq!(b.units().len(), n0, "no auto reinforce / stalemate spawn");
+        assert_eq!(b.enemy_mobile_count(), 0);
+    }
+
+    #[test]
+    fn set_economy_absent_production_still_exposes_balance() {
+        let w = 4;
+        let h = 4;
+        let mut b = Battle::new(
+            w,
+            h,
+            vec![
+                u(1, SIDE_PLAYER, KIND_BASE, 0, 0),
+                u(2, SIDE_ENEMY, KIND_BASE, 3, 3),
+            ],
+            open_map(w, h),
+        );
+        assert_eq!(b.credits(), 0);
+        b.set_economy(1200);
+        assert_eq!(b.credits(), 1200);
+        assert!(b.spend(200));
+        assert_eq!(b.credits(), 1000);
+        assert!(!b.spend(5000));
+        assert_eq!(b.credits(), 1000);
+        b.grant(50);
+        assert_eq!(b.credits(), 1050);
+        assert!(b.spend(0));
+    }
+
+    #[test]
+    fn without_set_economy_classic_income_still_runs() {
+        let mut b = duel_bases();
+        for _ in 0..INCOME_INTERVAL {
+            b.production_tick();
+        }
+        assert_eq!(b.credits(), 2100);
+    }
+
+    #[test]
+    fn spend_and_grant_require_production() {
+        let mut b = Battle::new(
+            2,
+            2,
+            vec![
+                u(1, SIDE_PLAYER, KIND_BASE, 0, 0),
+                u(2, SIDE_ENEMY, KIND_BASE, 1, 1),
+            ],
+            open_map(2, 2),
+        );
+        assert!(!b.spend(1));
+        b.grant(99);
+        assert_eq!(b.credits(), 0);
+    }
+}

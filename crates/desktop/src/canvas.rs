@@ -1,0 +1,676 @@
+//! Fixed-size RGBA8 software canvas and image blit helpers.
+
+const CANVAS_W: usize = 1280;
+const CANVAS_H: usize = 960;
+const FONT_W: i32 = 5;
+const FONT_H: i32 = 7;
+const FONT_ADV: i32 = 6;
+
+/// Owned RGBA8 image buffer.
+#[derive(Clone, Debug)]
+pub struct Image {
+    pub w: usize,
+    pub h: usize,
+    pub pixels: Vec<u8>,
+}
+
+impl Image {
+    pub fn new(w: usize, h: usize, mut pixels: Vec<u8>) -> Self {
+        let need = w.saturating_mul(h).saturating_mul(4);
+        if pixels.len() != need {
+            pixels.resize(need, 0);
+        }
+        Self { w, h, pixels }
+    }
+}
+
+/// Fixed 1280×960 RGBA8 drawing surface.
+#[derive(Clone, Debug)]
+pub struct Canvas {
+    pub w: usize,
+    pub h: usize,
+    pub pixels: Vec<u8>,
+}
+
+impl Canvas {
+    pub fn new() -> Self {
+        Self {
+            w: CANVAS_W,
+            h: CANVAS_H,
+            pixels: vec![0; CANVAS_W * CANVAS_H * 4],
+        }
+    }
+
+    pub fn clear(&mut self, c: [u8; 4]) {
+        for px in self.pixels.chunks_exact_mut(4) {
+            px.copy_from_slice(&c);
+        }
+    }
+
+    pub fn rect(&mut self, x: i32, y: i32, w: i32, h: i32, c: [u8; 4]) {
+        if c[3] == 0 {
+            return;
+        }
+        let Some((x0, y0, x1, y1)) = clip_bounds(x, y, w, h, self.w, self.h) else {
+            return;
+        };
+        let opaque = c[3] == 255;
+        for py in y0..y1 {
+            let row = py as usize * self.w * 4;
+            for px in x0..x1 {
+                let i = row + px as usize * 4;
+                let dst = &mut self.pixels[i..i + 4];
+                if opaque {
+                    dst.copy_from_slice(&c);
+                } else {
+                    blend_over(dst, &c);
+                }
+            }
+        }
+    }
+
+    pub fn outline(&mut self, x: i32, y: i32, w: i32, h: i32, c: [u8; 4]) {
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        if w == 1 && h == 1 {
+            self.put(x, y, c);
+            return;
+        }
+        if h == 1 {
+            self.h_line(x, y, w, c);
+            return;
+        }
+        if w == 1 {
+            self.v_line(x, y, h, c);
+            return;
+        }
+        self.h_line(x, y, w, c);
+        self.h_line(x, y + h - 1, w, c);
+        self.v_line(x, y + 1, h - 2, c);
+        self.v_line(x + w - 1, y + 1, h - 2, c);
+    }
+
+    pub fn blit(&mut self, img: &Image, x: i32, y: i32) {
+        if img.w == 0 || img.h == 0 {
+            return;
+        }
+        let iw = img.w as i32;
+        let ih = img.h as i32;
+        let cw = self.w as i32;
+        let ch = self.h as i32;
+
+        let dst_x0 = x.max(0);
+        let dst_y0 = y.max(0);
+        let dst_x1 = x.saturating_add(iw).min(cw);
+        let dst_y1 = y.saturating_add(ih).min(ch);
+        if dst_x0 >= dst_x1 || dst_y0 >= dst_y1 {
+            return;
+        }
+
+        let src_x0 = dst_x0 - x;
+        let src_y0 = dst_y0 - y;
+        let copy_w = dst_x1 - dst_x0;
+
+        for row in 0..(dst_y1 - dst_y0) {
+            let sy = (src_y0 + row) as usize;
+            let dy = (dst_y0 + row) as usize;
+            let src_off = (sy * img.w + src_x0 as usize) * 4;
+            let dst_off = (dy * self.w + dst_x0 as usize) * 4;
+            let bytes = (copy_w as usize) * 4;
+            let src_row = &img.pixels[src_off..src_off + bytes];
+            let dst_row = &mut self.pixels[dst_off..dst_off + bytes];
+
+            if row_fully_opaque(src_row) {
+                dst_row.copy_from_slice(src_row);
+            } else {
+                for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                    blend_over(d, s);
+                }
+            }
+        }
+    }
+
+    pub fn text(&mut self, s: &str, x: i32, y: i32, size: u32, c: [u8; 4]) {
+        if size == 0 {
+            return;
+        }
+        let size = size as i32;
+        let mut cursor = x;
+        for ch in s.chars() {
+            let ch = ch.to_ascii_uppercase();
+            if let Some(rows) = glyph(ch) {
+                for gy in 0..FONT_H {
+                    let (y0, y1) = span(gy, FONT_H, size);
+                    if y1 <= y0 {
+                        continue;
+                    }
+                    let bits = rows[gy as usize];
+                    for gx in 0..FONT_W {
+                        if bits & (1 << (FONT_W - 1 - gx)) == 0 {
+                            continue;
+                        }
+                        let (x0, x1) = span(gx, FONT_W, size * FONT_W / FONT_H);
+                        if x1 <= x0 {
+                            continue;
+                        }
+                        self.rect(cursor + x0, y + y0, x1 - x0, y1 - y0, c);
+                    }
+                }
+            }
+            cursor = cursor.saturating_add(size * FONT_ADV / FONT_H);
+        }
+    }
+
+    fn put(&mut self, x: i32, y: i32, c: [u8; 4]) {
+        if x < 0 || y < 0 {
+            return;
+        }
+        let x = x as usize;
+        let y = y as usize;
+        if x >= self.w || y >= self.h {
+            return;
+        }
+        let i = (y * self.w + x) * 4;
+        blend_over(&mut self.pixels[i..i + 4], &c);
+    }
+
+    fn h_line(&mut self, x: i32, y: i32, w: i32, c: [u8; 4]) {
+        self.rect(x, y, w, 1, c);
+    }
+
+    fn v_line(&mut self, x: i32, y: i32, h: i32, c: [u8; 4]) {
+        self.rect(x, y, 1, h, c);
+    }
+}
+
+impl Default for Canvas {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn row_fully_opaque(row: &[u8]) -> bool {
+    row.chunks_exact(4).all(|p| p[3] == 255)
+}
+
+/// Porter-Duff source-over for straight (non-premultiplied) RGBA8.
+///
+/// Fast paths: source α=0 keeps destination; source α=255 copies; destination
+/// α=0 keeps source (including α); opaque destination blends RGB only.
+fn blend_over(dst: &mut [u8], src: &[u8]) {
+    let src_a = src[3];
+    if src_a == 0 {
+        return;
+    }
+    if src_a == 255 {
+        dst.copy_from_slice(src);
+        return;
+    }
+    let sa = u32::from(src_a);
+    let da = u32::from(dst[3]);
+    if da == 0 {
+        dst.copy_from_slice(src);
+        return;
+    }
+    let inv = 255 - sa;
+    if da == 255 {
+        // Opaque destination: blend RGB only; alpha stays 255.
+        dst[0] = ((u32::from(src[0]) * sa + u32::from(dst[0]) * inv) / 255) as u8;
+        dst[1] = ((u32::from(src[1]) * sa + u32::from(dst[1]) * inv) / 255) as u8;
+        dst[2] = ((u32::from(src[2]) * sa + u32::from(dst[2]) * inv) / 255) as u8;
+        dst[3] = 255;
+        return;
+    }
+    // Semi-over-semi: unquantized denom = sa*255 + da*inv; RGB/A round to nearest.
+    let denom = sa * 255 + da * inv;
+    if denom == 0 {
+        return;
+    }
+    for k in 0..3 {
+        let s = u32::from(src[k]);
+        let d = u32::from(dst[k]);
+        let num = s * sa * 255 + d * da * inv;
+        dst[k] = ((num + denom / 2) / denom).min(255) as u8;
+    }
+    dst[3] = ((denom + 127) / 255).min(255) as u8;
+}
+
+fn clip_bounds(
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    cw: usize,
+    ch: usize,
+) -> Option<(i32, i32, i32, i32)> {
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let cw = cw as i32;
+    let ch = ch as i32;
+    let x0 = x.max(0);
+    let y0 = y.max(0);
+    let x1 = x.saturating_add(w).min(cw);
+    let y1 = y.saturating_add(h).min(ch);
+    if x0 >= x1 || y0 >= y1 {
+        None
+    } else {
+        Some((x0, y0, x1, y1))
+    }
+}
+
+fn span(i: i32, n: i32, total: i32) -> (i32, i32) {
+    if n <= 0 || total <= 0 {
+        return (0, 0);
+    }
+    (i * total / n, (i + 1) * total / n)
+}
+
+/// Original 5×7 ASCII bitmaps (rows top→bottom, bit4 = leftmost).
+fn glyph(ch: char) -> Option<[u8; 7]> {
+    Some(match ch {
+        ' ' => [0, 0, 0, 0, 0, 0, 0],
+        '!' => [0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0, 0b00100],
+        '"' => [0b01010, 0b01010, 0b01010, 0, 0, 0, 0],
+        '#' => [
+            0b01010, 0b01010, 0b11111, 0b01010, 0b11111, 0b01010, 0b01010,
+        ],
+        '$' => [
+            0b00100, 0b01111, 0b10100, 0b01110, 0b00101, 0b11110, 0b00100,
+        ],
+        '%' => [
+            0b11001, 0b11010, 0b00010, 0b00100, 0b01000, 0b01011, 0b10011,
+        ],
+        '&' => [
+            0b01100, 0b10010, 0b10100, 0b01000, 0b10101, 0b10010, 0b01101,
+        ],
+        '\'' => [0b00100, 0b00100, 0b00100, 0, 0, 0, 0],
+        '(' => [
+            0b00010, 0b00100, 0b01000, 0b01000, 0b01000, 0b00100, 0b00010,
+        ],
+        ')' => [
+            0b01000, 0b00100, 0b00010, 0b00010, 0b00010, 0b00100, 0b01000,
+        ],
+        '*' => [0b00000, 0b00100, 0b10101, 0b01110, 0b10101, 0b00100, 0],
+        '+' => [0, 0b00100, 0b00100, 0b11111, 0b00100, 0b00100, 0],
+        ',' => [0, 0, 0, 0, 0b00100, 0b00100, 0b01000],
+        '-' => [0, 0, 0, 0b11111, 0, 0, 0],
+        '.' => [0, 0, 0, 0, 0, 0, 0b00100],
+        '/' => [
+            0b00001, 0b00010, 0b00010, 0b00100, 0b01000, 0b01000, 0b10000,
+        ],
+        '0' => [
+            0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110,
+        ],
+        '1' => [
+            0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110,
+        ],
+        '2' => [
+            0b01110, 0b10001, 0b00001, 0b00010, 0b00100, 0b01000, 0b11111,
+        ],
+        '3' => [
+            0b11111, 0b00010, 0b00100, 0b00010, 0b00001, 0b10001, 0b01110,
+        ],
+        '4' => [
+            0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010,
+        ],
+        '5' => [
+            0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110,
+        ],
+        '6' => [
+            0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110,
+        ],
+        '7' => [
+            0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000,
+        ],
+        '8' => [
+            0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110,
+        ],
+        '9' => [
+            0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100,
+        ],
+        ':' => [0, 0b00100, 0, 0, 0, 0b00100, 0],
+        ';' => [0, 0b00100, 0, 0, 0b00100, 0b00100, 0b01000],
+        '<' => [
+            0b00010, 0b00100, 0b01000, 0b10000, 0b01000, 0b00100, 0b00010,
+        ],
+        '=' => [0, 0b11111, 0, 0b11111, 0, 0, 0],
+        '>' => [
+            0b01000, 0b00100, 0b00010, 0b00001, 0b00010, 0b00100, 0b01000,
+        ],
+        '?' => [0b01110, 0b10001, 0b00001, 0b00010, 0b00100, 0, 0b00100],
+        '@' => [
+            0b01110, 0b10001, 0b10111, 0b10101, 0b10110, 0b10000, 0b01110,
+        ],
+        'A' => [
+            0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001,
+        ],
+        'B' => [
+            0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110,
+        ],
+        'C' => [
+            0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110,
+        ],
+        'D' => [
+            0b11110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11110,
+        ],
+        'E' => [
+            0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111,
+        ],
+        'F' => [
+            0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000,
+        ],
+        'G' => [
+            0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01110,
+        ],
+        'H' => [
+            0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001,
+        ],
+        'I' => [
+            0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110,
+        ],
+        'J' => [
+            0b00001, 0b00001, 0b00001, 0b00001, 0b10001, 0b10001, 0b01110,
+        ],
+        'K' => [
+            0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001,
+        ],
+        'L' => [
+            0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111,
+        ],
+        'M' => [
+            0b10001, 0b11011, 0b10101, 0b10001, 0b10001, 0b10001, 0b10001,
+        ],
+        'N' => [
+            0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001,
+        ],
+        'O' => [
+            0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110,
+        ],
+        'P' => [
+            0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000,
+        ],
+        'Q' => [
+            0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101,
+        ],
+        'R' => [
+            0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001,
+        ],
+        'S' => [
+            0b01110, 0b10001, 0b10000, 0b01110, 0b00001, 0b10001, 0b01110,
+        ],
+        'T' => [
+            0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100,
+        ],
+        'U' => [
+            0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110,
+        ],
+        'V' => [
+            0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100,
+        ],
+        'W' => [
+            0b10001, 0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b01010,
+        ],
+        'X' => [
+            0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001,
+        ],
+        'Y' => [
+            0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100,
+        ],
+        'Z' => [
+            0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111,
+        ],
+        '[' => [
+            0b01110, 0b01000, 0b01000, 0b01000, 0b01000, 0b01000, 0b01110,
+        ],
+        '\\' => [
+            0b10000, 0b01000, 0b01000, 0b00100, 0b00010, 0b00010, 0b00001,
+        ],
+        ']' => [
+            0b01110, 0b00010, 0b00010, 0b00010, 0b00010, 0b00010, 0b01110,
+        ],
+        '^' => [0b00100, 0b01010, 0b10001, 0, 0, 0, 0],
+        '_' => [0, 0, 0, 0, 0, 0, 0b11111],
+        '`' => [0b01000, 0b00100, 0, 0, 0, 0, 0],
+        '{' => [
+            0b00010, 0b00100, 0b00100, 0b01000, 0b00100, 0b00100, 0b00010,
+        ],
+        '|' => [
+            0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100,
+        ],
+        '}' => [
+            0b01000, 0b00100, 0b00100, 0b00010, 0b00100, 0b00100, 0b01000,
+        ],
+        '~' => [0, 0b01000, 0b10101, 0b00010, 0, 0, 0],
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn px(c: &Canvas, x: usize, y: usize) -> [u8; 4] {
+        let i = (y * c.w + x) * 4;
+        [
+            c.pixels[i],
+            c.pixels[i + 1],
+            c.pixels[i + 2],
+            c.pixels[i + 3],
+        ]
+    }
+
+    #[test]
+    fn new_canvas_is_fixed_size() {
+        let c = Canvas::new();
+        assert_eq!(c.w, 1280);
+        assert_eq!(c.h, 960);
+        assert_eq!(c.pixels.len(), 1280 * 960 * 4);
+    }
+
+    #[test]
+    fn clear_fills_every_pixel() {
+        let mut c = Canvas::new();
+        c.clear([1, 2, 3, 255]);
+        assert_eq!(px(&c, 0, 0), [1, 2, 3, 255]);
+        assert_eq!(px(&c, 1279, 959), [1, 2, 3, 255]);
+        assert_eq!(px(&c, 640, 480), [1, 2, 3, 255]);
+    }
+
+    #[test]
+    fn rect_clips_all_four_edges() {
+        let mut c = Canvas::new();
+        c.clear([0, 0, 0, 255]);
+        c.rect(-4, -3, 10, 8, [9, 8, 7, 255]);
+        assert_eq!(px(&c, 0, 0), [9, 8, 7, 255]);
+        assert_eq!(px(&c, 5, 4), [9, 8, 7, 255]);
+        assert_eq!(px(&c, 6, 0), [0, 0, 0, 255]);
+        assert_eq!(px(&c, 0, 5), [0, 0, 0, 255]);
+
+        c.rect(1275, 955, 20, 20, [4, 5, 6, 255]);
+        assert_eq!(px(&c, 1279, 959), [4, 5, 6, 255]);
+        assert_eq!(px(&c, 1274, 959), [0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn outline_is_hollow_one_pixel() {
+        let mut c = Canvas::new();
+        c.clear([0, 0, 0, 0]);
+        c.outline(10, 10, 5, 4, [255, 0, 0, 255]);
+        assert_eq!(px(&c, 10, 10), [255, 0, 0, 255]);
+        assert_eq!(px(&c, 14, 13), [255, 0, 0, 255]);
+        assert_eq!(px(&c, 11, 11), [0, 0, 0, 0]);
+        assert_eq!(px(&c, 12, 12), [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn blit_skips_transparent_and_fast_copies_opaque_rows() {
+        let mut c = Canvas::new();
+        c.clear([7, 7, 7, 255]);
+
+        let mut pixels = Vec::new();
+        // row 0: fully opaque red
+        for _ in 0..3 {
+            pixels.extend_from_slice(&[255, 0, 0, 255]);
+        }
+        // row 1: mixed — transparent center
+        pixels.extend_from_slice(&[0, 255, 0, 255]);
+        pixels.extend_from_slice(&[0, 0, 0, 0]);
+        pixels.extend_from_slice(&[0, 0, 255, 255]);
+
+        let img = Image::new(3, 2, pixels);
+        c.blit(&img, 2, 2);
+        assert_eq!(px(&c, 2, 2), [255, 0, 0, 255]);
+        assert_eq!(px(&c, 4, 2), [255, 0, 0, 255]);
+        assert_eq!(px(&c, 2, 3), [0, 255, 0, 255]);
+        assert_eq!(px(&c, 3, 3), [7, 7, 7, 255]);
+        assert_eq!(px(&c, 4, 3), [0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn blit_clips_when_partially_offscreen() {
+        let mut c = Canvas::new();
+        c.clear([0, 0, 0, 255]);
+        let img = Image::new(4, 4, [11, 22, 33, 255].repeat(16));
+        c.blit(&img, -2, -1);
+        assert_eq!(px(&c, 0, 0), [11, 22, 33, 255]);
+        assert_eq!(px(&c, 1, 2), [11, 22, 33, 255]);
+        assert_eq!(px(&c, 2, 0), [0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn rect_blends_semitransparent_over_opaque_destination() {
+        let mut c = Canvas::new();
+        c.clear([100, 50, 0, 255]);
+        c.rect(3, 4, 2, 1, [0, 0, 200, 128]);
+        // opaque-dst path: (s*sa + d*inv) / 255, alpha stays 255
+        assert_eq!(px(&c, 3, 4), [49, 24, 100, 255]);
+        assert_eq!(px(&c, 4, 4), [49, 24, 100, 255]);
+        assert_eq!(px(&c, 5, 4), [100, 50, 0, 255]);
+        assert_eq!(px(&c, 3, 5), [100, 50, 0, 255]);
+    }
+
+    #[test]
+    fn transparent_source_keeps_destination_color_and_alpha() {
+        let mut c = Canvas::new();
+        c.clear([9, 8, 7, 200]);
+        c.rect(1, 1, 3, 2, [255, 0, 0, 0]);
+        assert_eq!(px(&c, 1, 1), [9, 8, 7, 200]);
+
+        let img = Image::new(1, 1, vec![1, 2, 3, 0]);
+        c.blit(&img, 10, 10);
+        assert_eq!(px(&c, 10, 10), [9, 8, 7, 200]);
+
+        c.outline(20, 20, 1, 1, [4, 5, 6, 0]);
+        assert_eq!(px(&c, 20, 20), [9, 8, 7, 200]);
+    }
+
+    #[test]
+    fn transparent_destination_keeps_source_alpha() {
+        // Menus clear to transparent; first draw must retain source α.
+        let mut c = Canvas::new();
+        c.clear([0, 0, 0, 0]);
+        c.rect(0, 0, 1, 1, [40, 50, 60, 128]);
+        assert_eq!(px(&c, 0, 0), [40, 50, 60, 128]);
+
+        let img = Image::new(1, 1, vec![10, 20, 30, 64]);
+        c.blit(&img, 2, 2);
+        assert_eq!(px(&c, 2, 2), [10, 20, 30, 64]);
+    }
+
+    #[test]
+    fn blend_over_two_semitransparent_pixels() {
+        let mut c = Canvas::new();
+        c.clear([0, 0, 0, 0]);
+        c.rect(0, 0, 1, 1, [255, 0, 0, 128]);
+        c.rect(0, 0, 1, 1, [0, 0, 255, 128]);
+        // denom = 128*255 + 128*127 = 48896
+        // a = round(48896/255) = 192
+        // r = round((255*128*127)/48896) = 85
+        // b = round((255*128*255)/48896) = 170
+        assert_eq!(px(&c, 0, 0), [85, 0, 170, 192]);
+    }
+
+    #[test]
+    fn clear_still_assigns_without_blending() {
+        let mut c = Canvas::new();
+        c.rect(0, 0, 2, 2, [255, 0, 0, 128]);
+        c.clear([0, 0, 0, 0]);
+        assert_eq!(px(&c, 0, 0), [0, 0, 0, 0]);
+        assert_eq!(px(&c, 1, 1), [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn rect_clip_still_applies_with_blended_fill() {
+        let mut c = Canvas::new();
+        c.clear([1, 1, 1, 255]);
+        c.rect(-2, -2, 4, 4, [0, 0, 255, 128]);
+        assert_eq!(px(&c, 0, 0), [0, 0, 128, 255]);
+        assert_eq!(px(&c, 1, 1), [0, 0, 128, 255]);
+        assert_eq!(px(&c, 2, 0), [1, 1, 1, 255]);
+        assert_eq!(px(&c, 0, 2), [1, 1, 1, 255]);
+    }
+
+    #[test]
+    fn text_maps_lowercase_and_respects_size_height() {
+        let mut c = Canvas::new();
+        c.clear([0, 0, 0, 0]);
+        c.text("a", 0, 0, 7, [255, 255, 255, 255]);
+
+        let mut upper = Canvas::new();
+        upper.clear([0, 0, 0, 0]);
+        upper.text("A", 0, 0, 7, [255, 255, 255, 255]);
+        assert_eq!(c.pixels, upper.pixels);
+
+        let mut tall = Canvas::new();
+        tall.clear([0, 0, 0, 0]);
+        tall.text("A", 0, 0, 14, [255, 255, 255, 255]);
+        let mut any = false;
+        for y in 0..14 {
+            for x in 0..10 {
+                if px(&tall, x, y)[3] != 0 {
+                    any = true;
+                }
+            }
+        }
+        assert!(any);
+        // Glyph target height is `size`; row 14 must stay empty at origin.
+        for x in 0..10 {
+            assert_eq!(px(&tall, x, 14)[3], 0);
+        }
+    }
+
+    #[test]
+    fn text_digits_and_punctuation_draw() {
+        let mut c = Canvas::new();
+        c.clear([0, 0, 0, 0]);
+        c.text("9:!", 1, 1, 7, [1, 2, 3, 255]);
+        let mut lit = 0usize;
+        for y in 1..8 {
+            for x in 1..20 {
+                if px(&c, x, y) == [1, 2, 3, 255] {
+                    lit += 1;
+                }
+            }
+        }
+        assert!(lit > 10);
+    }
+
+    #[test]
+    fn image_new_resizes_pixel_buffer() {
+        let img = Image::new(2, 2, vec![1, 2, 3, 4]);
+        assert_eq!(img.pixels.len(), 16);
+        assert_eq!(&img.pixels[..4], &[1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn non_positive_rect_is_noop() {
+        let mut c = Canvas::new();
+        c.clear([5, 5, 5, 255]);
+        c.rect(10, 10, 0, 4, [9, 9, 9, 255]);
+        c.rect(10, 10, 4, -1, [9, 9, 9, 255]);
+        c.outline(10, 10, 0, 4, [9, 9, 9, 255]);
+        assert_eq!(px(&c, 10, 10), [5, 5, 5, 255]);
+    }
+}

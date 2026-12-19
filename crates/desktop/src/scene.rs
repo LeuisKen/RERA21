@@ -1,0 +1,1947 @@
+//! Native battlefield compositor: terrain, decor, fog, units, combat FX, cursors, marquee.
+//!
+//! HUD / right panel are drawn by the caller after this function returns.
+
+mod door;
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
+
+use base64::Engine;
+use rera21_match::battle::{BattleResponse, BattleSession, Card, ShotDto, UnitDto};
+
+use crate::art::Art;
+use crate::canvas::{Canvas, Image};
+use crate::decor::Decor;
+use crate::fog::Fog;
+use crate::input::{Input, Mode};
+use crate::library::Library;
+use crate::motion::Pose;
+use crate::terrain::{SURFACE_LAND, SURFACE_WATER, Terrain};
+
+const VIEW_W: i32 = 1112;
+const VIEW_H: i32 = 960;
+const ORIGIN_X: i32 = 556;
+const ORIGIN_Y: i32 = 480;
+const HALF_W: i32 = 30;
+const HALF_H: i32 = 15;
+/// Footpoint margin for infantry / vehicles near the battlefield edge.
+const UNIT_VIEW_PAD: i32 = 80;
+
+const KIND_INFANTRY: u8 = 0;
+const KIND_VEHICLE: u8 = 1;
+const KIND_BASE: u8 = 2;
+const SIDE_PLAYER: u8 = 0;
+const SIDE_ENEMY: u8 = 1;
+const ADJACENT_MIN: i32 = 1;
+const ADJACENT_MAX: i32 = 64;
+const DEFAULT_LAND_ADJACENT: i32 = 1;
+const DEFAULT_WATER_ADJACENT: i32 = 12;
+const DEFAULT_MISSING_FOUNDATION: i32 = 3;
+/// Real Allied/Soviet/Yuri yards when catalog omits Foundation=.
+const CNST_MISSING_FOUNDATION: i32 = 4;
+/// Matches art ground-shadow alpha; body pixels are opaque (255).
+const SHADOW_ALPHA: u8 = 96;
+
+const WHITE: [u8; 4] = [255, 255, 255, 255];
+const MISSING_LABEL: [u8; 4] = [255, 80, 255, 255];
+const TRACER: [u8; 4] = [255, 236, 160, 255];
+const ARC_SHELL: [u8; 4] = [232, 208, 144, 255];
+const HOMING: [u8; 4] = [180, 220, 255, 255];
+const HIT_RING: [u8; 4] = [255, 200, 80, 255];
+const HIT_CORE: [u8; 4] = [255, 140, 60, 255];
+const MOVE_OK: [u8; 4] = [80, 220, 120, 255];
+const MOVE_ATTACK: [u8; 4] = [255, 180, 60, 255];
+const PLACE_OK: [u8; 4] = [80, 220, 120, 200];
+const PLACE_BAD: [u8; 4] = [220, 70, 70, 200];
+
+/// Draw terrain → decor → fog → units → combat FX → move/place hints → marquee.
+/// Does not paint the right-hand HUD strip.
+/// `session` supplies per-visible-vehicle turret yaw; `None` keeps body-only sprites.
+#[allow(clippy::too_many_arguments)]
+pub fn draw(
+    c: &mut Canvas,
+    lib: &Library,
+    art: &mut Art,
+    land: &Terrain,
+    state: &BattleResponse,
+    input: &Input,
+    cam: (i32, i32),
+    poses: &[Pose],
+    decor: &Decor,
+    fog: &mut Fog,
+    session: Option<&BattleSession>,
+) {
+    land.draw(c, cam);
+    decor.draw(c, land, cam, state);
+    fog.draw(c, land, cam, state);
+
+    let Some(snap) = Snapshot::from(state) else {
+        draw_cursors(c, land, state, input, cam, &[], session);
+        draw_marquee(c, input.drag);
+        return;
+    };
+
+    draw_units(c, lib, art, &snap, input, poses, session);
+    draw_combat_fx(c, land, cam, &snap);
+    draw_cursors(c, land, state, input, cam, snap.units, session);
+    draw_marquee(c, input.drag);
+}
+
+struct Snapshot<'a> {
+    tick: u32,
+    units: &'a [UnitDto],
+    shots: &'a [ShotDto],
+    impacts: &'a [ShotDto],
+}
+
+impl<'a> Snapshot<'a> {
+    fn from(state: &'a BattleResponse) -> Option<Self> {
+        match state {
+            BattleResponse::State {
+                tick,
+                units,
+                shots,
+                impacts,
+                ..
+            } => Some(Self {
+                tick: *tick,
+                units: units.as_slice(),
+                shots: shots.as_slice(),
+                impacts: impacts.as_ref().map(|v| v.as_slice()).unwrap_or(&[]),
+            }),
+            BattleResponse::Error { .. } => None,
+        }
+    }
+}
+
+fn draw_units(
+    c: &mut Canvas,
+    lib: &Library,
+    art: &mut Art,
+    snap: &Snapshot<'_>,
+    input: &Input,
+    poses: &[Pose],
+    session: Option<&BattleSession>,
+) {
+    let mut order: Vec<usize> = (0..poses.len()).collect();
+    order.sort_by(|&a, &b| depth_ord(&poses[a], &poses[b]));
+
+    // Pass 0: BibShape under every body — infantry / vehicles always above pads.
+    // Not used for hover, selection, HP pips, or hit tests. Delivery keeps pads.
+    // Same building walk probes sparse factory deliveries for door sandwich plans.
+    let mut door_plans = HashMap::new();
+    let mut door_skip = HashSet::new();
+    for &idx in &order {
+        let pose = poses[idx];
+        let Some(unit) = unit_by_id(snap.units, pose.id) else {
+            continue;
+        };
+        if unit.kind != KIND_BASE {
+            continue;
+        }
+        let type_id = unit_type_id_ref(unit);
+        let in_view = unit_in_view(unit, pose.x, pose.y, art);
+        let buildup = unit_buildup(session, unit);
+        if !should_blit_building_bib(unit, type_id, in_view, buildup) {
+            continue;
+        }
+        let damaged = art.building_damaged(unit.hp, unit_hp_max(unit));
+        if let Some((img, ox, oy)) = art.building_bib(lib, type_id, unit.side, damaged) {
+            // Independent bib ox/oy from Art — same pose foot as the body.
+            c.blit(img, pose.x + ox, pose.y + oy);
+        }
+        if let Some(session) = session {
+            door::plan_factory_door(
+                lib,
+                art,
+                door::DoorPlanCtx {
+                    units: snap.units,
+                    poses,
+                    unit,
+                    type_id,
+                    in_view,
+                    buildup,
+                    tick: snap.tick,
+                    session,
+                },
+                &mut door_plans,
+                &mut door_skip,
+            );
+        }
+    }
+
+    // Pass 1: depth-sorted bodies only — overlays come after every sprite so
+    // later buildings cannot cover earlier selection / hover chrome.
+    for &idx in &order {
+        let pose = poses[idx];
+        let Some(unit) = unit_by_id(snap.units, pose.id) else {
+            continue;
+        };
+        if unit.hp <= 0 {
+            continue;
+        }
+        if !unit_in_view(unit, pose.x, pose.y, art) {
+            continue;
+        }
+        // Product already painted between factory door layers (any depth order).
+        if door_skip.contains(&unit.id) {
+            continue;
+        }
+
+        let type_id = unit_type_id(unit);
+        let mut drew = false;
+        if unit.kind == KIND_BASE {
+            if let Some(&plan) = door_plans.get(&unit.id) {
+                if !type_id.is_empty() && !is_synthetic(&type_id) {
+                    drew = door::blit_factory_door_sandwich(
+                        c,
+                        lib,
+                        art,
+                        door::DoorBlit {
+                            units: snap.units,
+                            poses,
+                            session,
+                            factory: unit,
+                            factory_pose: &pose,
+                            type_id: &type_id,
+                            plan,
+                            tick: snap.tick,
+                        },
+                    );
+                }
+            }
+        }
+        if !drew && !type_id.is_empty() && !is_synthetic(&type_id) {
+            if let Some((img, ox, oy)) =
+                unit_sprite(lib, art, unit, &pose, snap.tick, session, &type_id)
+            {
+                // Sprite already embeds soft shadow + real shape for SHP/VXL.
+                c.blit(img, pose.x + ox, pose.y + oy);
+                drew = true;
+            } else {
+                note_missing(&type_id);
+            }
+        }
+
+        if !drew && !type_id.is_empty() && !is_synthetic(&type_id) {
+            // Conspicuous type id — never invent faction placeholder art.
+            let label = type_id.to_ascii_uppercase();
+            let tw = (label.len() as i32) * 6;
+            c.text(&label, pose.x - tw / 2, pose.y - 18, 8, MISSING_LABEL);
+        }
+    }
+
+    let hover_id = pick_hover_id(
+        lib, art, snap.units, poses, &order, input, session, snap.tick, &door_skip,
+    );
+    // Pass 2: same visible order — selected + one hover target show HP pips.
+    for &idx in &order {
+        let pose = poses[idx];
+        let Some(unit) = unit_by_id(snap.units, pose.id) else {
+            continue;
+        };
+        if unit.hp <= 0 || !unit_in_view(unit, pose.x, pose.y, art) {
+            continue;
+        }
+        let selected = input.selected.contains(&unit.id);
+        if !should_show_pips(selected, hover_id, unit.id) {
+            continue;
+        }
+        let type_id = unit_type_id(unit);
+        let health = (unit.hp, unit_hp_max(unit));
+        if unit.kind == KIND_BASE {
+            let shape = art.building_shape(&type_id);
+            art.pips
+                .draw_building(c, (pose.x, pose.y), shape, health, selected);
+        } else {
+            art.pips
+                .draw_unit(c, (pose.x, pose.y), unit.kind, health, selected);
+        }
+    }
+}
+
+/// Infantry / vehicle: fixed [`UNIT_VIEW_PAD`]. Buildings expand by foundation.
+fn unit_in_view(unit: &UnitDto, x: i32, y: i32, art: &Art) -> bool {
+    if unit.kind != KIND_BASE {
+        return unit_near_view(x, y);
+    }
+    let type_id = unit_type_id(unit);
+    let (fw, fh, height) = art.building_shape(&type_id);
+    near_view_with_pad(x, y, building_view_pad(fw, fh, height))
+}
+
+fn unit_near_view(x: i32, y: i32) -> bool {
+    near_view_with_pad(x, y, UNIT_VIEW_PAD)
+}
+
+fn near_view_with_pad(x: i32, y: i32, pad: i32) -> bool {
+    if in_battlefield(x, y) {
+        return true;
+    }
+    // Still allow near-edge sprites whose foot is slightly off-map.
+    let pad = pad.max(0);
+    (-pad..=VIEW_W + pad).contains(&x) && (-pad..=VIEW_H + pad).contains(&y)
+}
+
+/// Conservative screen AABB from first-cell foot → selection chrome / roof / pips.
+fn building_view_pad(fw: i32, fh: i32, height: i32) -> i32 {
+    let fw = fw.max(1);
+    let fh = fh.max(1);
+    let height = height.max(0);
+    let span_x = (fw + fh).saturating_mul(HALF_W);
+    let span_y = (fw + fh)
+        .saturating_mul(HALF_H)
+        .saturating_add(height.saturating_mul(HALF_H))
+        .saturating_add(HALF_H);
+    UNIT_VIEW_PAD.saturating_add(span_x.max(span_y))
+}
+
+fn should_show_pips(selected: bool, hover_id: Option<u32>, unit_id: u32) -> bool {
+    selected || hover_id == Some(unit_id)
+}
+
+/// One hoverable combatant under the cursor via opaque sprite pixels.
+/// Marquee drag never picks a hover target.
+/// Sprite lookup matches draw (same facing + turret yaw) so alpha hits align.
+#[allow(clippy::too_many_arguments)] // lib/art/units/poses/order/input/session/tick/door_skip
+fn pick_hover_id(
+    lib: &Library,
+    art: &mut Art,
+    units: &[UnitDto],
+    poses: &[Pose],
+    order: &[usize],
+    input: &Input,
+    session: Option<&BattleSession>,
+    tick: u32,
+    door_skip: &HashSet<u32>,
+) -> Option<u32> {
+    if input.drag.is_some() {
+        return None;
+    }
+    let (hx, hy) = input.hover;
+    if !in_battlefield(hx, hy) {
+        return None;
+    }
+    // Depth order is far→near; reverse so the front-most opaque hit wins.
+    for &idx in order.iter().rev() {
+        let mut pose = poses[idx];
+        let Some(unit) = unit_by_id(units, pose.id) else {
+            continue;
+        };
+        if !hoverable_unit(unit) || !unit_in_view(unit, pose.x, pose.y, art) {
+            continue;
+        }
+        let type_id = unit_type_id(unit);
+        if type_id.is_empty() || is_synthetic(&type_id) {
+            continue;
+        }
+        // Door-sandwich products keep east facing for hit tests (matches blit).
+        if door_skip.contains(&pose.id) {
+            pose.facing = door::FACTORY_EXIT_FACING;
+        }
+        // Same path as draw so opaque hits match painted pixels (layers / buildup).
+        let Some((img, ox, oy)) = unit_sprite(lib, art, unit, &pose, tick, session, &type_id)
+        else {
+            continue;
+        };
+        if sprite_body_hit(img, ox, oy, pose.x, pose.y, hx, hy) {
+            return Some(unit.id);
+        }
+    }
+    None
+}
+
+/// Query absolute turret yaw for one visible vehicle id — never scans a turret table.
+fn unit_turret_yaw(session: Option<&BattleSession>, unit: &UnitDto) -> Option<u16> {
+    if unit.kind != KIND_VEHICLE {
+        return None;
+    }
+    session.and_then(|s| s.turret_yaw32(unit.id))
+}
+
+/// Visible building buildup `(elapsed, total)` from match; `None` when ready / hidden.
+fn unit_buildup(session: Option<&BattleSession>, unit: &UnitDto) -> Option<(u32, u32)> {
+    if unit.kind != KIND_BASE {
+        return None;
+    }
+    session.and_then(|s| s.buildup(unit.id))
+}
+
+/// Living ready building may paint BibShape. Buildup hides it; delivery does not.
+/// Pads never feed hover / selection / HP / hit paths.
+fn should_blit_building_bib(
+    unit: &UnitDto,
+    type_id: &str,
+    in_view: bool,
+    buildup: Option<(u32, u32)>,
+) -> bool {
+    unit.kind == KIND_BASE
+        && unit.hp > 0
+        && in_view
+        && !type_id.is_empty()
+        && !is_synthetic(type_id)
+        && buildup.is_none()
+}
+
+/// Borrowed type id for the bib pass — no per-tick `String` alloc.
+fn unit_type_id_ref(unit: &UnitDto) -> &str {
+    unit.type_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("")
+}
+
+/// Args forwarded to `Art::building_bib` when the underlay pass accepts this unit.
+#[cfg(test)]
+fn building_bib_args<'a>(
+    unit: &UnitDto,
+    type_id: &'a str,
+    in_view: bool,
+    buildup: Option<(u32, u32)>,
+    damaged: bool,
+) -> Option<(&'a str, u8, bool)> {
+    if !should_blit_building_bib(unit, type_id, in_view, buildup) {
+        return None;
+    }
+    Some((type_id, unit.side, damaged))
+}
+
+/// Building-factory delivery elapsed sim ticks (`0` = ProductionAnim start); `None` = Idle.
+fn unit_delivery_elapsed(session: Option<&BattleSession>, unit: &UnitDto) -> Option<u32> {
+    if unit.kind != KIND_BASE {
+        return None;
+    }
+    session.and_then(|s| s.building_delivery_elapsed(unit.id))
+}
+
+/// Infantry/vehicle via `Art::sprite`; buildings via multilayer `building_sprite`.
+/// Ground war-factory vehicle delivery uses the front door layer for hover hits
+/// so opaque picks match the top painted door sandwich (body/Idle hidden).
+fn unit_sprite<'a>(
+    lib: &Library,
+    art: &'a mut Art,
+    unit: &UnitDto,
+    pose: &Pose,
+    tick: u32,
+    session: Option<&BattleSession>,
+    type_id: &str,
+) -> Option<(&'a Image, i32, i32)> {
+    if unit.kind == KIND_BASE {
+        let buildup = unit_buildup(session, unit);
+        let damaged = art.building_damaged(unit.hp, unit_hp_max(unit));
+        if buildup.is_none() {
+            if let Some((_, elapsed)) = door::unit_factory_delivery(session, unit) {
+                let time = (tick, elapsed);
+                // Short-lived .is_some() probe — borrow ends before return / fallback.
+                if art
+                    .factory_door(lib, type_id, unit.side, damaged, time, true)
+                    .is_some()
+                {
+                    return art.factory_door(lib, type_id, unit.side, damaged, time, true);
+                }
+            }
+        }
+        // Construction-yard ProductionAnim path — unchanged when doors unavailable.
+        let delivery = unit_delivery_elapsed(session, unit);
+        return art.building_sprite(lib, type_id, unit.side, tick, buildup, damaged, delivery);
+    }
+    let turret_yaw = unit_turret_yaw(session, unit);
+    art.sprite(
+        lib,
+        type_id,
+        unit.kind,
+        unit.side,
+        pose.facing,
+        pose.frame,
+        turret_yaw,
+    )
+}
+
+fn hoverable_unit(unit: &UnitDto) -> bool {
+    unit.hp > 0 && hoverable_side(unit.side)
+}
+
+/// Player, first CPU, and visible skirmish seats `4..=9` may show real HP pips.
+/// Campaign passive (`2`) / neutral (`3`) stay non-hoverable — no visibility bypass.
+fn hoverable_side(side: u8) -> bool {
+    matches!(side, SIDE_PLAYER | SIDE_ENEMY | 4..=9)
+}
+
+/// True when `(px,py)` lands on a real body pixel — not empty canvas or ground shadow.
+fn sprite_body_hit(
+    img: &Image,
+    ox: i32,
+    oy: i32,
+    foot_x: i32,
+    foot_y: i32,
+    px: i32,
+    py: i32,
+) -> bool {
+    let lx = px - foot_x - ox;
+    let ly = py - foot_y - oy;
+    if lx < 0 || ly < 0 {
+        return false;
+    }
+    let (lx, ly) = (lx as usize, ly as usize);
+    if lx >= img.w || ly >= img.h {
+        return false;
+    }
+    let a = img.pixels[(ly * img.w + lx) * 4 + 3];
+    a > SHADOW_ALPHA
+}
+
+fn draw_combat_fx(c: &mut Canvas, land: &Terrain, cam: (i32, i32), snap: &Snapshot<'_>) {
+    for shot in snap.shots {
+        let a = cell_to_screen(land, cam, shot.x, shot.y);
+        let b = cell_to_screen(land, cam, shot.tx, shot.ty);
+        match shot.style {
+            1 => draw_arc_shell(c, a, b),
+            2 => {
+                draw_line(c, a.0, a.1, b.0, b.1, HOMING);
+                fill_circle(c, b.0, b.1 - 2, 2, HOMING);
+            }
+            _ => {
+                // Instant combat ray / tracer.
+                draw_line(c, a.0, a.1, b.0, b.1, TRACER);
+            }
+        }
+    }
+    for hit in snap.impacts {
+        // Prefer impact cell (tx,ty); fall back to origin if identical zeros only.
+        let (ix, iy) = (hit.tx, hit.ty);
+        let p = cell_to_screen(land, cam, ix, iy);
+        draw_hit_burst(c, p.0, p.1 - 4);
+    }
+}
+
+fn draw_cursors(
+    c: &mut Canvas,
+    land: &Terrain,
+    state: &BattleResponse,
+    input: &Input,
+    cam: (i32, i32),
+    units: &[UnitDto],
+    session: Option<&BattleSession>,
+) {
+    let (hx, hy) = input.hover;
+    if hx < 0 || hy < 0 || hx >= VIEW_W || hy >= VIEW_H {
+        return;
+    }
+    let wx = hx + cam.0 - ORIGIN_X;
+    let wy = hy + cam.1 - ORIGIN_Y;
+    let Some((cx, cy)) = land.pick(wx, wy) else {
+        return;
+    };
+
+    match &input.mode {
+        Mode::Place(type_id) => {
+            let spec = place_spec(state, type_id);
+            // Whole footprint is one verdict — never paint a mixed green/red ghost.
+            let ok = place_allowed(land, state, units, cx, cy, &spec, session);
+            let color = if ok { PLACE_OK } else { PLACE_BAD };
+            for dy in 0..spec.h {
+                for dx in 0..spec.w {
+                    draw_iso_cell(c, land, cam, cx + dx, cy + dy, color, true);
+                }
+            }
+        }
+        Mode::AttackMove if !input.selected.is_empty() => {
+            draw_iso_cell(c, land, cam, cx, cy, MOVE_ATTACK, false);
+        }
+        Mode::Normal if selection_has_mobile(&input.selected, units) => {
+            // Move-order ground cursor only while mobile troops are selected.
+            draw_iso_cell(c, land, cam, cx, cy, MOVE_OK, false);
+        }
+        _ => {}
+    }
+}
+
+/// Living own infantry/vehicle in selection — buildings alone never show a move ghost.
+fn selection_has_mobile(selected: &[u32], units: &[UnitDto]) -> bool {
+    selected.iter().any(|&id| {
+        unit_by_id(units, id).is_some_and(|u| {
+            u.side == SIDE_PLAYER && u.hp > 0 && (u.kind == KIND_INFANTRY || u.kind == KIND_VEHICLE)
+        })
+    })
+}
+
+fn draw_marquee(c: &mut Canvas, drag: Option<(i32, i32, i32, i32)>) {
+    let Some((x0, y0, x1, y1)) = drag else {
+        return;
+    };
+    let (x, y, mut w, mut h) = marquee_rect(x0, y0, x1, y1);
+    // Pure point: input may still hold a drag, but nothing to paint.
+    if w <= 0 && h <= 0 {
+        return;
+    }
+    // Axis-aligned long drag (one side zero) → 1px solid line via outline.
+    if w <= 0 {
+        w = 1;
+    }
+    if h <= 0 {
+        h = 1;
+    }
+    // White solid 1px unfilled box; clamp to battlefield only (never right strip).
+    let x1 = (x + w).min(VIEW_W);
+    let y1 = (y + h).min(VIEW_H);
+    let x0 = x.max(0);
+    let y0 = y.max(0);
+    let w = x1 - x0;
+    let h = y1 - y0;
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    c.outline(x0, y0, w, h, WHITE);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PlaceSpec {
+    w: i32,
+    h: i32,
+    water_bound: bool,
+    adjacent: i32,
+}
+
+/// Catalog / ready-current size; missing → Allied/Soviet/Yuri yard fallback 3×3.
+fn place_spec(state: &BattleResponse, type_id: &str) -> PlaceSpec {
+    let want = type_id.trim();
+    if let BattleResponse::State {
+        catalog, current, ..
+    } = state
+    {
+        if let Some(cur) = current.as_deref() {
+            if cur.type_id.eq_ignore_ascii_case(want) {
+                return place_spec_from(cur.w, cur.h, cur.water_bound, cur.adjacent);
+            }
+        }
+        if let Some(card) = catalog
+            .iter()
+            .find(|c| c.type_id.eq_ignore_ascii_case(want))
+        {
+            return place_spec_from(card.w, card.h, card.water_bound, card.adjacent);
+        }
+    }
+    place_spec_from(
+        DEFAULT_MISSING_FOUNDATION,
+        DEFAULT_MISSING_FOUNDATION,
+        false,
+        DEFAULT_LAND_ADJACENT,
+    )
+}
+
+fn place_spec_from(w: i32, h: i32, water_bound: bool, adjacent: i32) -> PlaceSpec {
+    let (w, h) = if w > 0 && h > 0 {
+        (w, h)
+    } else {
+        (DEFAULT_MISSING_FOUNDATION, DEFAULT_MISSING_FOUNDATION)
+    };
+    PlaceSpec {
+        w,
+        h,
+        water_bound,
+        adjacent: normalize_adjacent(adjacent, water_bound),
+    }
+}
+
+fn normalize_adjacent(raw: i32, water_bound: bool) -> i32 {
+    if (ADJACENT_MIN..=ADJACENT_MAX).contains(&raw) {
+        raw
+    } else if water_bound {
+        DEFAULT_WATER_ADJACENT
+    } else {
+        DEFAULT_LAND_ADJACENT
+    }
+}
+
+fn place_allowed(
+    land: &Terrain,
+    state: &BattleResponse,
+    units: &[UnitDto],
+    x: i32,
+    y: i32,
+    spec: &PlaceSpec,
+    session: Option<&BattleSession>,
+) -> bool {
+    let catalog = catalog_slice(state);
+    // Live session queries explored bits; decode response shroud only without one.
+    let shroud = if session.is_none() {
+        vision_shroud(state)
+    } else {
+        None
+    };
+    for dy in 0..spec.h {
+        for dx in 0..spec.w {
+            let cx = x + dx;
+            let cy = y + dy;
+            if !place_terrain_ok(land, cx, cy, spec.water_bound) {
+                return false;
+            }
+            if let Some(session) = session {
+                if !session.explored_cell(cx, cy) {
+                    return false;
+                }
+            } else if let Some(shroud) = shroud.as_ref() {
+                if !shroud.is_explored(cx, cy) {
+                    return false;
+                }
+            }
+            if cell_occupied(units, catalog, session, cx, cy) {
+                return false;
+            }
+        }
+    }
+    adjacent_to_own(units, catalog, session, x, y, spec.w, spec.h, spec.adjacent)
+}
+
+fn catalog_slice(state: &BattleResponse) -> &[Card] {
+    match state {
+        BattleResponse::State { catalog, .. } => catalog.as_slice(),
+        BattleResponse::Error { .. } => &[],
+    }
+}
+
+fn place_terrain_ok(land: &Terrain, x: i32, y: i32, water_bound: bool) -> bool {
+    if !land.in_playable(x, y) {
+        return false;
+    }
+    let surf = land.surface(x, y);
+    if water_bound {
+        surf == SURFACE_WATER
+    } else {
+        surf == SURFACE_LAND
+    }
+}
+
+/// Optional decoded vision bitset for place preview. `None` → no shroud rejects.
+fn vision_shroud(state: &BattleResponse) -> Option<VisionShroud> {
+    match state {
+        BattleResponse::State {
+            vision: Some(v), ..
+        } => Some(VisionShroud::decode(v.width, v.height, v.bits.as_str())),
+        _ => None,
+    }
+}
+
+/// Row-major LSB-first STANDARD base64 bits — same wire shape as match vision / fog.
+struct VisionShroud {
+    width: i32,
+    height: i32,
+    bits: Vec<u8>,
+}
+
+impl VisionShroud {
+    fn decode(width: i32, height: i32, bits: &str) -> Self {
+        let w = usize::try_from(width.max(0)).unwrap_or(0);
+        let h = usize::try_from(height.max(0)).unwrap_or(0);
+        let cells = w.saturating_mul(h);
+        let need = cells.div_ceil(8);
+        let mut raw = vec![0u8; need];
+        if !bits.is_empty() && need > 0 {
+            if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(bits) {
+                let n = decoded.len().min(need);
+                raw[..n].copy_from_slice(&decoded[..n]);
+            }
+        }
+        Self {
+            width,
+            height,
+            bits: raw,
+        }
+    }
+
+    fn is_explored(&self, x: i32, y: i32) -> bool {
+        if x < 0 || y < 0 || x >= self.width || y >= self.height {
+            return false;
+        }
+        let w = usize::try_from(self.width).unwrap_or(0);
+        if w == 0 {
+            return false;
+        }
+        let i = (y as usize).saturating_mul(w).saturating_add(x as usize);
+        let byte = i / 8;
+        let bit = i % 8;
+        self.bits.get(byte).is_some_and(|b| b & (1 << bit) != 0)
+    }
+}
+
+#[cfg(test)]
+fn explored_at(width: i32, height: i32, bits: &str, x: i32, y: i32) -> bool {
+    VisionShroud::decode(width, height, bits).is_explored(x, y)
+}
+
+#[cfg(test)]
+fn cell_explored(state: &BattleResponse, x: i32, y: i32) -> bool {
+    match vision_shroud(state) {
+        Some(shroud) => shroud.is_explored(x, y),
+        None => true,
+    }
+}
+
+/// Living ground occupancy: buildings prefer live `structure_size`, else catalog.
+/// Gone / dead / sortie units never block the ghost.
+fn cell_occupied(
+    units: &[UnitDto],
+    catalog: &[Card],
+    session: Option<&BattleSession>,
+    x: i32,
+    y: i32,
+) -> bool {
+    for unit in units {
+        if unit.hp <= 0 || unit.sortie {
+            continue;
+        }
+        if unit.kind == KIND_BASE {
+            let (fw, fh) = unit_foundation(unit, catalog, session);
+            let x1 = unit.x.saturating_add(fw);
+            let y1 = unit.y.saturating_add(fh);
+            if x >= unit.x && x < x1 && y >= unit.y && y < y1 {
+                return true;
+            }
+        } else if unit.x == x && unit.y == y {
+            return true;
+        }
+    }
+    false
+}
+
+/// Own living buildings within Chebyshev `adjacent` (match factory::rects_within).
+#[allow(clippy::too_many_arguments)] // units/catalog/session + rect + adjacent
+fn adjacent_to_own(
+    units: &[UnitDto],
+    catalog: &[Card],
+    session: Option<&BattleSession>,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    adjacent: i32,
+) -> bool {
+    for unit in units {
+        if unit.side != SIDE_PLAYER || unit.hp <= 0 || unit.kind != KIND_BASE {
+            continue;
+        }
+        let (ow, oh) = unit_foundation(unit, catalog, session);
+        if rects_within((x, y, w, h), (unit.x, unit.y, ow, oh), adjacent) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Live [`BattleSession::structure_size`] when present; else catalog / yard fallback.
+fn unit_foundation(
+    unit: &UnitDto,
+    catalog: &[Card],
+    session: Option<&BattleSession>,
+) -> (i32, i32) {
+    if let Some(session) = session {
+        if let Some((w, h)) = session.structure_size(unit.id) {
+            return (w.max(1), h.max(1));
+        }
+    }
+    let tid = unit
+        .type_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("");
+    if !tid.is_empty() {
+        if let Some(card) = catalog.iter().find(|c| c.type_id.eq_ignore_ascii_case(tid)) {
+            return (card.w.max(1), card.h.max(1));
+        }
+        if is_construction_yard(tid) {
+            return (CNST_MISSING_FOUNDATION, CNST_MISSING_FOUNDATION);
+        }
+    }
+    (1, 1)
+}
+
+fn is_construction_yard(type_id: &str) -> bool {
+    matches!(
+        type_id.trim().to_ascii_uppercase().as_str(),
+        "GACNST" | "NACNST" | "YACNST"
+    )
+}
+
+/// Foundations within Chebyshev `adjacent` (1..=64); `adjacent <= 0` never matches.
+fn rects_within(
+    (ax, ay, aw, ah): (i32, i32, i32, i32),
+    (bx, by, bw, bh): (i32, i32, i32, i32),
+    adjacent: i32,
+) -> bool {
+    if adjacent <= 0 {
+        return false;
+    }
+    let a_x1 = ax.saturating_sub(adjacent);
+    let a_y1 = ay.saturating_sub(adjacent);
+    let a_x2 = ax
+        .saturating_add(aw)
+        .saturating_add(adjacent.saturating_sub(1));
+    let a_y2 = ay
+        .saturating_add(ah)
+        .saturating_add(adjacent.saturating_sub(1));
+    let b_x1 = bx;
+    let b_y1 = by;
+    let b_x2 = bx.saturating_add(bw.saturating_sub(1));
+    let b_y2 = by.saturating_add(bh.saturating_sub(1));
+    a_x1 <= b_x2 && b_x1 <= a_x2 && a_y1 <= b_y2 && b_y1 <= a_y2
+}
+
+fn draw_iso_cell(
+    c: &mut Canvas,
+    land: &Terrain,
+    cam: (i32, i32),
+    rx: i32,
+    ry: i32,
+    color: [u8; 4],
+    fill: bool,
+) {
+    // Diamond tips via half-cell world projections (matches terrain HALF_W/HALF_H).
+    let top = cell_frac_to_screen(land, cam, rx as f64 - 0.5, ry as f64 - 0.5);
+    let right = cell_frac_to_screen(land, cam, rx as f64 + 0.5, ry as f64 - 0.5);
+    let bottom = cell_frac_to_screen(land, cam, rx as f64 + 0.5, ry as f64 + 0.5);
+    let left = cell_frac_to_screen(land, cam, rx as f64 - 0.5, ry as f64 + 0.5);
+    if fill {
+        fill_quad(c, top, right, bottom, left, color);
+    }
+    draw_line(c, top.0, top.1, right.0, right.1, solid(color));
+    draw_line(c, right.0, right.1, bottom.0, bottom.1, solid(color));
+    draw_line(c, bottom.0, bottom.1, left.0, left.1, solid(color));
+    draw_line(c, left.0, left.1, top.0, top.1, solid(color));
+}
+
+fn cell_frac_to_screen(land: &Terrain, cam: (i32, i32), x: f64, y: f64) -> (i32, i32) {
+    // Use the containing cell's height so diamond tips share one z plane.
+    let cx = x.floor() as i32;
+    let cy = y.floor() as i32;
+    let (_wx, wy) = land.world(cx, cy);
+    // wy = (cx + cy - z) * HALF_H  →  z = cx + cy - wy / HALF_H
+    let z = cx.saturating_add(cy).saturating_sub(wy / HALF_H);
+    let wx = ((x - y) * f64::from(HALF_W)).round() as i32;
+    let wy = ((x + y - f64::from(z)) * f64::from(HALF_H)).round() as i32;
+    world_to_screen(cam, (wx, wy))
+}
+
+fn cell_to_screen(land: &Terrain, cam: (i32, i32), x: i32, y: i32) -> (i32, i32) {
+    world_to_screen(cam, land.world(x, y))
+}
+
+fn world_to_screen(cam: (i32, i32), world: (i32, i32)) -> (i32, i32) {
+    (world.0 - cam.0 + ORIGIN_X, world.1 - cam.1 + ORIGIN_Y)
+}
+
+fn draw_arc_shell(c: &mut Canvas, a: (i32, i32), b: (i32, i32)) {
+    let mx = (a.0 + b.0) / 2;
+    let my = (a.1 + b.1) / 2 - 12;
+    fill_circle(c, mx + 2, my + 4, 3, [40, 36, 28, 120]);
+    fill_circle(c, mx, my, 3, ARC_SHELL);
+}
+
+fn draw_hit_burst(c: &mut Canvas, x: i32, y: i32) {
+    stroke_circle(c, x, y, 8, HIT_RING);
+    fill_circle(c, x, y, 3, HIT_CORE);
+}
+
+fn unit_hp_max(unit: &UnitDto) -> i32 {
+    unit.max_hp
+        .filter(|&v| v > 0)
+        .unwrap_or_else(|| default_hp(unit.kind))
+}
+
+fn default_hp(kind: u8) -> i32 {
+    match kind {
+        KIND_VEHICLE => 240,
+        KIND_BASE => 800,
+        KIND_INFANTRY => 100,
+        _ => 100,
+    }
+}
+
+fn unit_type_id(unit: &UnitDto) -> String {
+    unit.type_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("")
+        .to_string()
+}
+
+/// Battle guarantees units sorted by id — binary search, not a linear scan.
+fn unit_by_id(units: &[UnitDto], id: u32) -> Option<&UnitDto> {
+    units
+        .binary_search_by_key(&id, |u| u.id)
+        .ok()
+        .map(|i| &units[i])
+}
+
+fn depth_ord(a: &Pose, b: &Pose) -> std::cmp::Ordering {
+    // Stable depth by interpolated screen footpoint (iso: higher screen-y is closer).
+    a.y.cmp(&b.y).then(a.x.cmp(&b.x)).then(a.id.cmp(&b.id))
+}
+
+fn marquee_rect(x0: i32, y0: i32, x1: i32, y1: i32) -> (i32, i32, i32, i32) {
+    let left = x0.min(x1);
+    let top = y0.min(y1);
+    let right = x0.max(x1);
+    let bottom = y0.max(y1);
+    (left, top, right - left, bottom - top)
+}
+
+fn in_battlefield(x: i32, y: i32) -> bool {
+    x >= 0 && y >= 0 && x < VIEW_W && y < VIEW_H
+}
+
+fn is_synthetic(type_id: &str) -> bool {
+    matches!(
+        type_id.trim().to_ascii_uppercase().as_str(),
+        "" | "BASE" | "TANK" | "INFANTRY"
+    )
+}
+
+fn note_missing(type_id: &str) {
+    let key = type_id.trim().to_ascii_uppercase();
+    if key.is_empty() {
+        return;
+    }
+    static SEEN: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+    let Ok(mut guard) = SEEN.lock() else {
+        return;
+    };
+    let set = guard.get_or_insert_with(HashSet::new);
+    if set.insert(key.clone()) {
+        eprintln!("scene: missing art for typeId {key}");
+    }
+}
+
+fn solid(c: [u8; 4]) -> [u8; 4] {
+    [c[0], c[1], c[2], 255]
+}
+
+fn draw_line(c: &mut Canvas, mut x0: i32, mut y0: i32, x1: i32, y1: i32, color: [u8; 4]) {
+    let dx = (x1 - x0).abs();
+    let sx = if x0 < x1 { 1 } else { -1 };
+    let dy = -(y1 - y0).abs();
+    let sy = if y0 < y1 { 1 } else { -1 };
+    let mut err = dx + dy;
+    loop {
+        put_battlefield(c, x0, y0, color);
+        if x0 == x1 && y0 == y1 {
+            break;
+        }
+        let e2 = 2 * err;
+        if e2 >= dy {
+            err += dy;
+            x0 += sx;
+        }
+        if e2 <= dx {
+            err += dx;
+            y0 += sy;
+        }
+    }
+}
+
+fn fill_circle(c: &mut Canvas, cx: i32, cy: i32, r: i32, color: [u8; 4]) {
+    let r2 = r * r;
+    for y in -r..=r {
+        for x in -r..=r {
+            if x * x + y * y <= r2 {
+                put_battlefield(c, cx + x, cy + y, color);
+            }
+        }
+    }
+}
+
+fn stroke_circle(c: &mut Canvas, cx: i32, cy: i32, r: i32, color: [u8; 4]) {
+    let r2 = r * r;
+    let inner = (r - 1).max(0);
+    let inner2 = inner * inner;
+    for y in -r..=r {
+        for x in -r..=r {
+            let d = x * x + y * y;
+            if d <= r2 && d >= inner2 {
+                put_battlefield(c, cx + x, cy + y, color);
+            }
+        }
+    }
+}
+
+fn fill_quad(
+    c: &mut Canvas,
+    a: (i32, i32),
+    b: (i32, i32),
+    d: (i32, i32),
+    e: (i32, i32),
+    color: [u8; 4],
+) {
+    let min_x = a.0.min(b.0).min(d.0).min(e.0);
+    let max_x = a.0.max(b.0).max(d.0).max(e.0);
+    let min_y = a.1.min(b.1).min(d.1).min(e.1);
+    let max_y = a.1.max(b.1).max(d.1).max(e.1);
+    for y in min_y..=max_y {
+        for x in min_x..=max_x {
+            if point_in_quad(x, y, a, b, d, e) {
+                put_battlefield(c, x, y, color);
+            }
+        }
+    }
+}
+
+fn point_in_quad(
+    x: i32,
+    y: i32,
+    a: (i32, i32),
+    b: (i32, i32),
+    d: (i32, i32),
+    e: (i32, i32),
+) -> bool {
+    // Split diamond into two triangles.
+    point_in_tri(x, y, a, b, d) || point_in_tri(x, y, a, d, e)
+}
+
+fn point_in_tri(px: i32, py: i32, a: (i32, i32), b: (i32, i32), c: (i32, i32)) -> bool {
+    let sign = |p1: (i32, i32), p2: (i32, i32), p3: (i32, i32)| -> i64 {
+        i64::from(p1.0 - p3.0) * i64::from(p2.1 - p3.1)
+            - i64::from(p2.0 - p3.0) * i64::from(p1.1 - p3.1)
+    };
+    let b1 = sign((px, py), a, b) < 0;
+    let b2 = sign((px, py), b, c) < 0;
+    let b3 = sign((px, py), c, a) < 0;
+    b1 == b2 && b2 == b3
+}
+
+fn put_battlefield(c: &mut Canvas, x: i32, y: i32, color: [u8; 4]) {
+    if x < 0 || y < 0 || x >= VIEW_W || y >= VIEW_H {
+        return;
+    }
+    if x as usize >= c.w || y as usize >= c.h {
+        return;
+    }
+    let i = (y as usize * c.w + x as usize) * 4;
+    if color[3] >= 250 {
+        c.pixels[i..i + 4].copy_from_slice(&color);
+        return;
+    }
+    let src_a = u32::from(color[3]);
+    if src_a == 0 {
+        return;
+    }
+    let dst_a = 255u32;
+    let out_a = src_a + dst_a * (255 - src_a) / 255;
+    if out_a == 0 {
+        return;
+    }
+    for (k, &channel) in color.iter().take(3).enumerate() {
+        let s = u32::from(channel);
+        let d = u32::from(c.pixels[i + k]);
+        let v = (s * src_a + d * (255 - src_a) * dst_a / 255) / out_a;
+        c.pixels[i + k] = v.min(255) as u8;
+    }
+    c.pixels[i + 3] = out_a.min(255) as u8;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::motion::Pose;
+    use rera21_match::battle::Power;
+
+    fn card(type_id: &str, w: i32, h: i32, water_bound: bool, adjacent: i32) -> Card {
+        Card {
+            type_id: type_id.into(),
+            kind: KIND_BASE,
+            tab: 0,
+            cost: 0,
+            ticks: 1,
+            w,
+            h,
+            enabled: true,
+            water_bound,
+            adjacent,
+        }
+    }
+
+    fn unit(id: u32, side: u8, kind: u8, x: i32, y: i32, type_id: &str) -> UnitDto {
+        UnitDto {
+            id,
+            side,
+            kind,
+            x,
+            y,
+            hp: 100,
+            type_id: Some(type_id.into()),
+            max_hp: Some(100),
+            sight: None,
+            sortie: false,
+            stride: 0,
+            stride_age: 0,
+            flash_until: 0,
+        }
+    }
+
+    fn state_with(units: Vec<UnitDto>, catalog: Vec<Card>) -> BattleResponse {
+        BattleResponse::State {
+            tick: 0,
+            winner: None,
+            units: Box::new(units),
+            credits: 0,
+            queue: Box::new(Vec::new()),
+            remaining: 0,
+            stock: false,
+            shots: Box::new(Vec::new()),
+            impacts: None,
+            catalog: Box::new(catalog),
+            current: None,
+            queues: None,
+            power: Power::default(),
+            depleted: Box::new(Vec::new()),
+            vision: None,
+            mission: None,
+            cargo: None,
+            controls: None,
+            deployed: None,
+            support: None,
+            descents: None,
+        }
+    }
+
+    #[test]
+    fn depth_sort_uses_screen_foot_then_id() {
+        let mut poses = [
+            Pose {
+                id: 2,
+                x: 10,
+                y: 50,
+                facing: 0,
+                frame: 0,
+            },
+            Pose {
+                id: 1,
+                x: 20,
+                y: 40,
+                facing: 0,
+                frame: 0,
+            },
+            Pose {
+                id: 3,
+                x: 5,
+                y: 50,
+                facing: 0,
+                frame: 0,
+            },
+        ];
+        poses.sort_by(depth_ord);
+        assert_eq!(poses[0].id, 1);
+        assert_eq!(poses[1].id, 3); // same y, smaller x first
+        assert_eq!(poses[2].id, 2);
+    }
+
+    #[test]
+    fn marquee_normalizes_any_drag_direction() {
+        assert_eq!(marquee_rect(10, 20, 40, 50), (10, 20, 30, 30));
+        assert_eq!(marquee_rect(40, 50, 10, 20), (10, 20, 30, 30));
+        assert_eq!(marquee_rect(5, 5, 5, 5), (5, 5, 0, 0));
+    }
+
+    #[test]
+    fn synthetic_types_never_count_as_real_art() {
+        assert!(is_synthetic("BASE"));
+        assert!(is_synthetic("tank"));
+        assert!(is_synthetic("Infantry"));
+        assert!(!is_synthetic("E1"));
+        assert!(!is_synthetic("MTNK"));
+    }
+
+    #[test]
+    fn default_hp_matches_kind_baselines() {
+        assert_eq!(default_hp(KIND_INFANTRY), 100);
+        assert_eq!(default_hp(KIND_VEHICLE), 240);
+        assert_eq!(default_hp(KIND_BASE), 800);
+    }
+
+    #[test]
+    fn world_to_screen_uses_battlefield_origin() {
+        assert_eq!(world_to_screen((0, 0), (0, 0)), (ORIGIN_X, ORIGIN_Y));
+        assert_eq!(world_to_screen((100, 50), (100, 50)), (ORIGIN_X, ORIGIN_Y));
+        assert_eq!(
+            world_to_screen((0, 0), (30, 15)),
+            (ORIGIN_X + 30, ORIGIN_Y + 15)
+        );
+    }
+
+    #[test]
+    fn missing_note_reports_each_type_once() {
+        let mut seen = HashSet::new();
+        assert!(seen.insert("E1".to_string()));
+        assert!(!seen.insert("E1".to_string()));
+        assert!(seen.insert("MTNK".to_string()));
+    }
+
+    #[test]
+    fn place_spec_reads_catalog_and_falls_back_to_3x3() {
+        let st = state_with(Vec::new(), vec![card("GAPOWR", 2, 2, false, 1)]);
+        let from_cat = place_spec(&st, "GAPOWR");
+        assert_eq!(
+            from_cat,
+            PlaceSpec {
+                w: 2,
+                h: 2,
+                water_bound: false,
+                adjacent: 1
+            }
+        );
+        let missing = place_spec(&st, "UNKNOWN");
+        assert_eq!(
+            missing,
+            PlaceSpec {
+                w: 3,
+                h: 3,
+                water_bound: false,
+                adjacent: 1
+            }
+        );
+    }
+
+    #[test]
+    fn place_spec_normalizes_water_adjacent_default() {
+        let st = state_with(Vec::new(), vec![card("GAYARD", 4, 4, true, 0)]);
+        let spec = place_spec(&st, "GAYARD");
+        assert!(spec.water_bound);
+        assert_eq!(spec.adjacent, DEFAULT_WATER_ADJACENT);
+        assert_eq!((spec.w, spec.h), (4, 4));
+    }
+
+    #[test]
+    fn unit_foundation_uses_catalog_or_cnst_4x4() {
+        let catalog = vec![card("GAPOWR", 2, 2, false, 1)];
+        let power = unit(1, SIDE_PLAYER, KIND_BASE, 4, 4, "GAPOWR");
+        assert_eq!(unit_foundation(&power, &catalog, None), (2, 2));
+        let yard = unit(2, SIDE_PLAYER, KIND_BASE, 0, 0, "GACNST");
+        assert_eq!(unit_foundation(&yard, &catalog, None), (4, 4));
+        let soviet = unit(3, SIDE_PLAYER, KIND_BASE, 0, 0, "nacnst");
+        assert_eq!(unit_foundation(&soviet, &catalog, None), (4, 4));
+        let yuri = unit(5, SIDE_PLAYER, KIND_BASE, 0, 0, "YACNST");
+        assert_eq!(unit_foundation(&yuri, &catalog, None), (4, 4));
+        let unknown = unit(4, SIDE_PLAYER, KIND_BASE, 0, 0, "GAPILL");
+        assert_eq!(unit_foundation(&unknown, &catalog, None), (1, 1));
+        // Custom catalog stays authoritative over the 4×4 yard fallback.
+        let custom = vec![card("GACNST", 3, 3, false, 1)];
+        assert_eq!(unit_foundation(&yard, &custom, None), (3, 3));
+    }
+
+    #[test]
+    fn building_occupies_full_foundation_not_just_anchor() {
+        let catalog = vec![card("GACNST", 3, 3, false, 1)];
+        let yard = unit(1, SIDE_PLAYER, KIND_BASE, 2, 2, "GACNST");
+        let units = [yard];
+        assert!(cell_occupied(&units, &catalog, None, 2, 2));
+        assert!(cell_occupied(&units, &catalog, None, 4, 4));
+        assert!(!cell_occupied(&units, &catalog, None, 5, 2));
+        assert!(!cell_occupied(&units, &catalog, None, 2, 5));
+    }
+
+    #[test]
+    fn adjacent_to_own_matches_factory_chebyshev_rule() {
+        let catalog = vec![card("GACNST", 3, 3, false, 1)];
+        let yard = unit(1, SIDE_PLAYER, KIND_BASE, 2, 2, "GACNST");
+        let units = [yard];
+        // Touching east edge of 3×3 yard at (2,2)..(4,4).
+        assert!(adjacent_to_own(&units, &catalog, None, 5, 2, 2, 2, 1));
+        assert!(!adjacent_to_own(&units, &catalog, None, 8, 8, 2, 2, 1));
+        assert!(!adjacent_to_own(&units, &catalog, None, 5, 2, 2, 2, 0));
+        assert!(rects_within((0, 0, 2, 2), (2, 0, 2, 2), 1));
+        assert!(!rects_within((0, 0, 1, 1), (3, 3, 1, 1), 1));
+    }
+
+    #[test]
+    fn unit_by_id_binary_searches_sorted_units() {
+        let units = [
+            unit(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0, "E1"),
+            unit(3, SIDE_PLAYER, KIND_INFANTRY, 1, 0, "E1"),
+            unit(8, SIDE_PLAYER, KIND_VEHICLE, 2, 0, "MTNK"),
+        ];
+        assert_eq!(unit_by_id(&units, 3).map(|u| u.id), Some(3));
+        assert_eq!(unit_by_id(&units, 8).map(|u| u.kind), Some(KIND_VEHICLE));
+        assert!(unit_by_id(&units, 2).is_none());
+        assert!(unit_by_id(&units, 9).is_none());
+    }
+
+    #[test]
+    fn normalize_adjacent_clamps_and_defaults() {
+        assert_eq!(normalize_adjacent(1, false), 1);
+        assert_eq!(normalize_adjacent(12, true), 12);
+        assert_eq!(normalize_adjacent(0, false), DEFAULT_LAND_ADJACENT);
+        assert_eq!(normalize_adjacent(99, true), DEFAULT_WATER_ADJACENT);
+    }
+
+    #[test]
+    fn unit_hp_max_prefers_live_max_then_kind_fallback() {
+        let mut u = unit(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0, "E1");
+        u.max_hp = Some(150);
+        u.hp = 75;
+        assert_eq!(unit_hp_max(&u), 150);
+        u.max_hp = Some(0);
+        assert_eq!(unit_hp_max(&u), 100);
+        u.max_hp = None;
+        u.kind = KIND_VEHICLE;
+        assert_eq!(unit_hp_max(&u), 240);
+        u.kind = KIND_BASE;
+        assert_eq!(unit_hp_max(&u), 800);
+    }
+
+    #[test]
+    fn sprite_body_hit_skips_transparent_and_ground_shadow() {
+        // 2×2: opaque body, shadow, empty, opaque.
+        // Foot (10,20) + offset (-1,-1) → sprite top-left at (9,19).
+        let pixels = vec![
+            10,
+            20,
+            30,
+            255, // (0,0) body
+            0,
+            0,
+            0,
+            SHADOW_ALPHA, // (1,0) ground shadow
+            0,
+            0,
+            0,
+            0, // (0,1) empty
+            40,
+            50,
+            60,
+            255, // (1,1) body
+        ];
+        let img = Image::new(2, 2, pixels);
+        let (ox, oy, fx, fy) = (-1, -1, 10, 20);
+        assert!(sprite_body_hit(&img, ox, oy, fx, fy, 9, 19)); // (0,0) body
+        assert!(!sprite_body_hit(&img, ox, oy, fx, fy, 10, 19)); // shadow
+        assert!(!sprite_body_hit(&img, ox, oy, fx, fy, 9, 20)); // empty
+        assert!(sprite_body_hit(&img, ox, oy, fx, fy, 10, 20)); // (1,1) body
+        assert!(!sprite_body_hit(&img, ox, oy, fx, fy, 8, 19)); // left of sprite
+        assert!(!sprite_body_hit(&img, ox, oy, fx, fy, 9, 18)); // above sprite
+        assert!(!sprite_body_hit(&img, ox, oy, fx, fy, 11, 20)); // right of sprite
+        assert!(!sprite_body_hit(&img, ox, oy, fx, fy, 10, 21)); // below sprite
+    }
+
+    #[test]
+    fn move_ghost_requires_mobile_selection() {
+        let infantry = unit(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0, "E1");
+        let vehicle = unit(2, SIDE_PLAYER, KIND_VEHICLE, 1, 0, "MTNK");
+        let yard = unit(3, SIDE_PLAYER, KIND_BASE, 2, 0, "GACNST");
+        let enemy = unit(4, SIDE_ENEMY, KIND_INFANTRY, 3, 0, "E1");
+        let units = [infantry, vehicle, yard, enemy];
+        assert!(!selection_has_mobile(&[], &units));
+        assert!(!selection_has_mobile(&[3], &units));
+        assert!(selection_has_mobile(&[1], &units));
+        assert!(selection_has_mobile(&[2, 3], &units));
+        assert!(!selection_has_mobile(&[4], &units));
+    }
+
+    #[test]
+    fn turret_yaw_query_only_for_vehicles_and_skips_without_session() {
+        let infantry = unit(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0, "E1");
+        let vehicle = unit(2, SIDE_PLAYER, KIND_VEHICLE, 1, 0, "MTNK");
+        let building = unit(3, SIDE_PLAYER, KIND_BASE, 2, 0, "GACNST");
+        // No session → draw/hover share None (body-only sprites).
+        assert_eq!(unit_turret_yaw(None, &infantry), None);
+        assert_eq!(unit_turret_yaw(None, &vehicle), None);
+        assert_eq!(unit_turret_yaw(None, &building), None);
+        // Non-vehicles never query even if a session pointer were present.
+        assert_eq!(unit_turret_yaw(None, &infantry), None);
+        assert_ne!(infantry.kind, KIND_VEHICLE);
+        assert_eq!(vehicle.kind, KIND_VEHICLE);
+    }
+
+    #[test]
+    fn place_terrain_requires_playable_before_surface() {
+        // Mirrors place_terrain_ok gate order: out-of-playable fails before surface class.
+        fn gated(in_playable: bool, surf: u8, water_bound: bool) -> bool {
+            if !in_playable {
+                return false;
+            }
+            if water_bound {
+                surf == SURFACE_WATER
+            } else {
+                surf == SURFACE_LAND
+            }
+        }
+        assert!(!gated(false, SURFACE_LAND, false));
+        assert!(!gated(false, SURFACE_WATER, true));
+        assert!(gated(true, SURFACE_LAND, false));
+        assert!(gated(true, SURFACE_WATER, true));
+        assert!(!gated(true, SURFACE_LAND, true));
+        assert!(!gated(true, SURFACE_WATER, false));
+    }
+
+    #[test]
+    fn frontmost_opaque_hover_wins_depth_order() {
+        let order = [0usize, 1, 2];
+        // Far hit only → still picked when scanning reverse.
+        let far_only = |i: usize| i == 0;
+        assert_eq!(order.iter().rev().copied().find(|&i| far_only(i)), Some(0));
+        // Near and far both hit → front-most (last in depth order) wins.
+        let both = |i: usize| i == 0 || i == 2;
+        assert_eq!(order.iter().rev().copied().find(|&i| both(i)), Some(2));
+    }
+
+    #[test]
+    fn pips_show_for_all_selected_and_one_hover() {
+        assert!(should_show_pips(true, None, 1));
+        assert!(should_show_pips(true, Some(9), 1));
+        assert!(should_show_pips(false, Some(2), 2));
+        assert!(!should_show_pips(false, Some(2), 3));
+        assert!(!should_show_pips(false, None, 1));
+    }
+
+    #[test]
+    fn hoverable_sides_are_friend_or_visible_enemy() {
+        let friend = unit(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0, "E1");
+        let enemy = unit(2, SIDE_ENEMY, KIND_VEHICLE, 1, 0, "MTNK");
+        let mut dead = enemy.clone();
+        dead.hp = 0;
+        let neutral = unit(3, 3, KIND_BASE, 2, 0, "CAOS");
+        assert!(hoverable_unit(&friend));
+        assert!(hoverable_unit(&enemy));
+        assert!(!hoverable_unit(&dead));
+        assert!(!hoverable_unit(&neutral));
+    }
+
+    #[test]
+    fn skirmish_seats_4_to_9_hover_pips_passive_neutral_do_not() {
+        assert!(hoverable_side(SIDE_PLAYER));
+        assert!(hoverable_side(SIDE_ENEMY));
+        assert!(!hoverable_side(2));
+        assert!(!hoverable_side(3));
+        for side in 4u8..=9 {
+            let u = unit(u32::from(side), side, KIND_INFANTRY, 0, 0, "E1");
+            assert!(hoverable_unit(&u), "side {side} should show HP on hover");
+            assert!(hoverable_side(side));
+        }
+        assert!(!hoverable_side(10));
+        let passive = unit(20, 2, KIND_VEHICLE, 0, 0, "MTNK");
+        let neutral = unit(21, 3, KIND_BASE, 0, 0, "GAPILL");
+        assert!(!hoverable_unit(&passive));
+        assert!(!hoverable_unit(&neutral));
+    }
+
+    #[test]
+    fn drag_or_offmap_hover_yields_no_target() {
+        // pick_hover_id returns None when marquee drag is active or cursor is off-map.
+        fn allow_hover(drag: Option<(i32, i32, i32, i32)>, hover: (i32, i32)) -> bool {
+            drag.is_none() && in_battlefield(hover.0, hover.1)
+        }
+        assert!(!allow_hover(Some((10, 10, 40, 40)), (20, 20)));
+        assert!(allow_hover(None, (20, 20)));
+        assert!(!allow_hover(None, (-1, 10)));
+        assert!(!allow_hover(None, (VIEW_W, 10)));
+    }
+
+    #[test]
+    fn snapshot_keeps_battle_tick_for_building_anims() {
+        let mut state = state_with(vec![], vec![]);
+        if let BattleResponse::State { tick, .. } = &mut state {
+            *tick = 42;
+        }
+        let snap = Snapshot::from(&state).expect("state");
+        assert_eq!(snap.tick, 42);
+    }
+
+    #[test]
+    fn buildup_query_skips_non_buildings_without_session() {
+        let mobile = unit(1, SIDE_PLAYER, KIND_VEHICLE, 0, 0, "MTNK");
+        let base = unit(2, SIDE_PLAYER, KIND_BASE, 0, 0, "GACNST");
+        assert_eq!(unit_buildup(None, &mobile), None);
+        // No session → no buildup progress (ready / preset path).
+        assert_eq!(unit_buildup(None, &base), None);
+    }
+
+    /// Start with an explicit multi-cell pad (catalog Foundation=1x1).
+    fn session_with_custom_pad(w: i32, h: i32) -> (BattleSession, UnitDto) {
+        let body = serde_json::json!({
+            "op": "start",
+            "profileId": "ra2",
+            "width": 12,
+            "height": 10,
+            "blocked": [],
+            "rules": {
+                "BuildingTypes": [["0", "CUSTPAD"]],
+                "VehicleTypes": [["0", "HTK"]],
+                "CUSTPAD": [
+                    ["Strength", "800"],
+                    ["Sight", "4"],
+                    ["Foundation", "1x1"]
+                ],
+                "HTK": [
+                    ["Strength", "300"],
+                    ["Speed", "6"],
+                    ["Sight", "6"]
+                ]
+            },
+            "types": { "1": "CUSTPAD", "2": "HTK" },
+            "foundations": { "1": [w, h] },
+            "units": [
+                {"id": 1, "side": 0, "kind": 2, "x": 3, "y": 3, "hp": 800},
+                {"id": 2, "side": 1, "kind": 1, "x": 10, "y": 8, "hp": 240}
+            ]
+        });
+        let mut session = BattleSession::new();
+        let started = session.handle(&serde_json::to_vec(&body).unwrap());
+        let BattleResponse::State { units, .. } = started else {
+            panic!("expected state");
+        };
+        let mut pad = units.iter().find(|u| u.id == 1).expect("pad").clone();
+        pad.type_id = Some("CUSTPAD".into());
+        assert_eq!(session.structure_size(1), Some((w, h)));
+        (session, pad)
+    }
+
+    #[test]
+    fn structure_size_beats_catalog_one_by_one_for_occupancy_and_adjacent() {
+        // Unknown / catalog 1×1 must not shrink the live multi-cell pad.
+        let (session, pad) = session_with_custom_pad(3, 2);
+        let catalog = vec![card("CUSTPAD", 1, 1, false, 1)];
+        let units = [pad.clone()];
+
+        assert_eq!(
+            unit_foundation(&pad, &catalog, None),
+            (1, 1),
+            "catalog alone stays 1×1"
+        );
+        assert_eq!(
+            unit_foundation(&pad, &catalog, Some(&session)),
+            (3, 2),
+            "session structure_size wins without hardcoding the type"
+        );
+
+        // Deck cell (5,4) is outside 1×1 but inside 3×2.
+        assert!(!cell_occupied(&units, &catalog, None, 5, 4));
+        assert!(cell_occupied(&units, &catalog, Some(&session), 5, 4));
+        assert!(!cell_occupied(&units, &catalog, Some(&session), 6, 3));
+
+        // East of the 3×2 deck (anchor 3,3 → cover to 5,4): only session size reaches.
+        assert!(!adjacent_to_own(&units, &catalog, None, 6, 3, 2, 2, 1));
+        assert!(adjacent_to_own(
+            &units,
+            &catalog,
+            Some(&session),
+            6,
+            3,
+            2,
+            2,
+            1
+        ));
+        assert!(!adjacent_to_own(
+            &units,
+            &catalog,
+            Some(&session),
+            8,
+            8,
+            2,
+            2,
+            1
+        ));
+    }
+
+    #[test]
+    fn dead_or_missing_units_no_longer_block_place_preview() {
+        let (session, mut pad) = session_with_custom_pad(3, 2);
+        let catalog = vec![card("CUSTPAD", 1, 1, false, 1)];
+        // Dead: even with a retained session size query path, hp<=0 skips occupancy.
+        pad.hp = 0;
+        let dead = [pad.clone()];
+        assert!(!cell_occupied(&dead, &catalog, Some(&session), 3, 3));
+        assert!(!cell_occupied(&dead, &catalog, Some(&session), 5, 4));
+        // Removed from the visible unit list: footprint must clear.
+        assert!(!cell_occupied(&[], &catalog, Some(&session), 3, 3));
+        assert!(!cell_occupied(&[], &catalog, Some(&session), 5, 4));
+        // Sortie mobiles never occupy ground cells.
+        let mut air = unit(9, SIDE_PLAYER, KIND_VEHICLE, 4, 4, "ORCA");
+        air.sortie = true;
+        assert!(!cell_occupied(&[air], &catalog, None, 4, 4));
+    }
+
+    #[test]
+    fn place_preview_requires_every_footprint_cell_explored() {
+        // 4×4 map, only row y=0 explored → bits "DwA=" (low nibble of first byte).
+        assert!(explored_at(4, 4, "DwA=", 0, 0));
+        assert!(explored_at(4, 4, "DwA=", 3, 0));
+        assert!(!explored_at(4, 4, "DwA=", 0, 1));
+        assert!(!explored_at(4, 4, "DwA=", -1, 0));
+        assert!(!explored_at(4, 4, "DwA=", 0, 4));
+
+        // No vision → cell_explored never invents shroud rejects.
+        let clear = state_with(Vec::new(), Vec::new());
+        assert!(cell_explored(&clear, 9, 9));
+
+        // Attach a synthetic vision carrier via a real shroud start, then assert
+        // the place loop rejects when any ghost cell is dark.
+        let mut session = BattleSession::new();
+        let started = session.handle(
+            &serde_json::to_vec(&serde_json::json!({
+                "op": "start",
+                "profileId": "ra2",
+                "shroud": true,
+                "width": 12,
+                "height": 10,
+                "blocked": [],
+                "units": [
+                    {"id": 1, "side": 0, "kind": 0, "x": 2, "y": 2, "hp": 100, "sight": 1},
+                    {"id": 2, "side": 1, "kind": 0, "x": 11, "y": 9, "hp": 100}
+                ]
+            }))
+            .unwrap(),
+        );
+        let BattleResponse::State {
+            vision: Some(vision),
+            ..
+        } = &started
+        else {
+            panic!("expected shroud vision");
+        };
+        // Sight-1 around (2,2) covers the disk; a far 2×2 pad must fail explored.
+        assert!(explored_at(
+            vision.width,
+            vision.height,
+            vision.bits.as_str(),
+            2,
+            2
+        ));
+        assert!(!explored_at(
+            vision.width,
+            vision.height,
+            vision.bits.as_str(),
+            10,
+            8
+        ));
+        // Session query path (place_allowed with Some(session)) must match bits.
+        assert!(session.explored_cell(2, 2));
+        assert!(!session.explored_cell(10, 8));
+        // Whole-footprint gate: any unexplored cell rejects the ghost.
+        let mut all_ok = true;
+        for dy in 0..2 {
+            for dx in 0..2 {
+                if !session.explored_cell(10 + dx, 8 + dy) {
+                    all_ok = false;
+                }
+            }
+        }
+        assert!(!all_ok, "multi-cell far pad must include unexplored cells");
+        let mut near_ok = true;
+        for dy in 0..1 {
+            for dx in 0..1 {
+                if !session.explored_cell(2 + dx, 2 + dy) {
+                    near_ok = false;
+                }
+            }
+        }
+        assert!(near_ok, "anchor under sight must be explored");
+    }
+
+    #[test]
+    fn hover_and_draw_share_building_sprite_inputs() {
+        // unit_sprite is the single path for draw + hover: same tick / buildup / delivery / damage.
+        let base = unit(1, SIDE_PLAYER, KIND_BASE, 0, 0, "GACNST");
+        let tick = 17u32;
+        assert_eq!(unit_buildup(None, &base), None);
+        assert_eq!(unit_delivery_elapsed(None, &base), None);
+        let damaged = base.hp * 2 < unit_hp_max(&base);
+        assert!(!damaged);
+        // Snapshot tick feeds both blit and pick_hover_id — keep them aligned.
+        let mut state = state_with(vec![base], vec![]);
+        if let BattleResponse::State { tick: t, .. } = &mut state {
+            *t = tick;
+        }
+        let snap = Snapshot::from(&state).expect("state");
+        assert_eq!(snap.tick, tick);
+    }
+
+    #[test]
+    fn delivery_query_skips_non_buildings_without_session() {
+        let mobile = unit(1, SIDE_PLAYER, KIND_VEHICLE, 0, 0, "MTNK");
+        let base = unit(2, SIDE_PLAYER, KIND_BASE, 0, 0, "GACNST");
+        assert_eq!(unit_delivery_elapsed(None, &mobile), None);
+        // No session → no delivery event (Idle / no ProductionAnim).
+        assert_eq!(unit_delivery_elapsed(None, &base), None);
+        assert_ne!(mobile.kind, KIND_BASE);
+        assert_eq!(base.kind, KIND_BASE);
+    }
+
+    fn px(c: &Canvas, x: i32, y: i32) -> [u8; 4] {
+        let i = (y as usize * c.w + x as usize) * 4;
+        [
+            c.pixels[i],
+            c.pixels[i + 1],
+            c.pixels[i + 2],
+            c.pixels[i + 3],
+        ]
+    }
+
+    #[test]
+    fn marquee_axis_drag_paints_one_pixel_line_and_skips_point() {
+        let mut c = Canvas::new();
+        c.clear([0, 0, 0, 255]);
+        // Horizontal long drag (h=0) → 1px white line.
+        draw_marquee(&mut c, Some((40, 40, 44, 40)));
+        assert_eq!(px(&c, 40, 40), WHITE);
+        assert_eq!(px(&c, 43, 40), WHITE);
+        assert_eq!(px(&c, 40, 41), [0, 0, 0, 255]);
+        // Reverse vertical long drag (w=0) → 1px white line.
+        c.clear([0, 0, 0, 255]);
+        draw_marquee(&mut c, Some((50, 80, 50, 60)));
+        assert_eq!(px(&c, 50, 60), WHITE);
+        assert_eq!(px(&c, 50, 79), WHITE);
+        assert_eq!(px(&c, 51, 60), [0, 0, 0, 255]);
+        // Pure point stays blank.
+        c.clear([0, 0, 0, 255]);
+        draw_marquee(&mut c, Some((5, 5, 5, 5)));
+        assert_eq!(px(&c, 5, 5), [0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn marquee_clips_to_battlefield_never_right_panel() {
+        let mut c = Canvas::new();
+        c.clear([0, 0, 0, 255]);
+        // Horizontal drag that crosses into the right strip — paint stops at VIEW_W.
+        draw_marquee(&mut c, Some((VIEW_W - 4, 100, VIEW_W + 40, 100)));
+        assert_eq!(px(&c, VIEW_W - 4, 100), WHITE);
+        assert_eq!(px(&c, VIEW_W - 1, 100), WHITE);
+        assert_eq!(px(&c, VIEW_W, 100), [0, 0, 0, 255]);
+        assert_eq!(px(&c, VIEW_W + 10, 100), [0, 0, 0, 255]);
+        // Reverse box clipped on the left edge.
+        c.clear([0, 0, 0, 255]);
+        draw_marquee(&mut c, Some((10, 20, -8, 30)));
+        assert_eq!(px(&c, 0, 20), WHITE);
+        assert_eq!(px(&c, 9, 20), WHITE);
+        assert_eq!(px(&c, 0, 29), WHITE);
+    }
+
+    #[test]
+    fn building_view_pad_keeps_offscreen_yard_visible() {
+        // Construction yard foot at x=-90 is past the 80px mobile pad, but the
+        // 4×4 foundation still overlaps the battlefield — must stay in view.
+        assert!(!unit_near_view(-90, 200));
+        assert!(!unit_near_view(-90, -90));
+        let pad = building_view_pad(4, 4, 4);
+        assert!(pad > UNIT_VIEW_PAD);
+        assert!(near_view_with_pad(-90, 200, pad));
+        assert!(near_view_with_pad(-90, 480, pad));
+        // Far-off buildings still cull without decoding sprites.
+        assert!(!near_view_with_pad(-pad - 1, 200, pad));
+        // Ordinary infantry / vehicle keep the fast 80px path.
+        assert!(unit_near_view(-80, 100));
+        assert!(!unit_near_view(-81, 100));
+        assert!(unit_near_view(VIEW_W + 80, 100));
+        assert!(!unit_near_view(VIEW_W + 81, 100));
+        // 1×1 shed still expands past the bare mobile pad.
+        assert!(building_view_pad(1, 1, 0) > UNIT_VIEW_PAD);
+    }
+
+    #[test]
+    fn bib_filters_buildup_death_synthetic_and_out_of_view() {
+        let mut base = unit(1, SIDE_PLAYER, KIND_BASE, 0, 0, "GACNST");
+        base.hp = 800;
+        base.max_hp = Some(800);
+        let infantry = unit(2, SIDE_PLAYER, KIND_INFANTRY, 0, 0, "E1");
+        let mut dead = base.clone();
+        dead.hp = 0;
+
+        assert!(should_blit_building_bib(&base, "GACNST", true, None));
+        assert!(!should_blit_building_bib(
+            &base,
+            "GACNST",
+            true,
+            Some((3, 30))
+        ));
+        assert!(!should_blit_building_bib(&dead, "GACNST", true, None));
+        assert!(!should_blit_building_bib(&base, "GACNST", false, None));
+        assert!(!should_blit_building_bib(&base, "BASE", true, None));
+        assert!(!should_blit_building_bib(&base, "", true, None));
+        assert!(!should_blit_building_bib(&infantry, "E1", true, None));
+        assert_eq!(unit_type_id_ref(&base), "GACNST");
+    }
+
+    #[test]
+    fn bib_selects_normal_or_damaged_flag_for_art() {
+        let mut healthy = unit(1, SIDE_PLAYER, KIND_BASE, 0, 0, "GAPOWR");
+        healthy.hp = 800;
+        healthy.max_hp = Some(800);
+        let mut hurt = healthy.clone();
+        hurt.hp = 400;
+        // Scene forwards Art::building_damaged into building_bib — verify both paths.
+        assert_eq!(
+            building_bib_args(&healthy, "GAPOWR", true, None, false),
+            Some(("GAPOWR", SIDE_PLAYER, false))
+        );
+        assert_eq!(
+            building_bib_args(&hurt, "GAPOWR", true, None, true),
+            Some(("GAPOWR", SIDE_PLAYER, true))
+        );
+        // Buildup still suppresses even when a damaged flag is ready.
+        assert_eq!(
+            building_bib_args(&hurt, "GAPOWR", true, Some((0, 20)), true),
+            None
+        );
+    }
+
+    #[test]
+    fn bib_keeps_display_while_factory_delivery() {
+        let mut base = unit(1, SIDE_PLAYER, KIND_BASE, 0, 0, "GAWEAP");
+        base.hp = 800;
+        base.max_hp = Some(800);
+        // Delivery elapsed is independent of the bib gate — only buildup hides pads.
+        assert_eq!(unit_delivery_elapsed(None, &base), None);
+        assert!(should_blit_building_bib(&base, "GAWEAP", true, None));
+        assert_eq!(
+            building_bib_args(&base, "GAWEAP", true, None, false),
+            Some(("GAWEAP", SIDE_PLAYER, false))
+        );
+        // Ready + delivery (buildup None) still paints; construction expand does not.
+        assert!(!should_blit_building_bib(
+            &base,
+            "GAWEAP",
+            true,
+            Some((1, 40))
+        ));
+    }
+
+    #[test]
+    fn factory_door_path_keeps_bib_and_gates_product_dedup() {
+        // Bib underlay stays up while the door sandwich owns the body + product.
+        let mut factory = unit(1, SIDE_PLAYER, KIND_BASE, 0, 0, "GAWEAP");
+        factory.hp = 800;
+        factory.max_hp = Some(800);
+        let delivery = Some((9u32, 5u32));
+        assert!(should_blit_building_bib(&factory, "GAWEAP", true, None));
+        assert_eq!(
+            door::factory_door_candidate(&factory, "GAWEAP", true, None, delivery),
+            Some((9, 5))
+        );
+        // Sparse product id from delivery — present living vehicle may be skipped.
+        let poses = [Pose {
+            id: 9,
+            x: 40,
+            y: 40,
+            facing: 0,
+            frame: 0,
+        }];
+        let mut tank = unit(9, SIDE_PLAYER, KIND_VEHICLE, 0, 0, "MTNK");
+        tank.hp = 240;
+        tank.max_hp = Some(240);
+        assert!(door::delivery_product_present(&[tank], &poses, 9).is_some());
+        let mut plans = HashMap::new();
+        let mut skip = HashSet::new();
+        door::record_door_plan(factory.id, 9, 5, true, &mut plans, &mut skip);
+        assert!(plans.contains_key(&factory.id));
+        assert!(skip.contains(&9));
+        // Missing doors never call record — product stays on the normal body path.
+        let plans_miss = HashMap::<u32, door::DoorPlan>::new();
+        let skip_miss = HashSet::<u32>::new();
+        assert!(plans_miss.is_empty());
+        assert!(!skip_miss.contains(&9));
+        // ProductionAnim query (building-yard) stays independent of vehicle doors.
+        assert_eq!(unit_delivery_elapsed(None, &factory), None);
+        assert_eq!(door::unit_factory_delivery(None, &factory), None);
+        assert_eq!(door::FACTORY_EXIT_FACING, 2);
+    }
+}

@@ -1,0 +1,925 @@
+//! Player engineer capture of enemy capturable buildings and neutral capturable sites.
+//! Neutral sites require `special.capturable` and no garrison capacity (not shelters).
+//! Approach picks one footprint-edge cell; ticks keep a valid edge Move (no map-wide search).
+//! Parent owns `Agent::engineer_target` / `special`, tick wiring, and Special defaults.
+
+use super::{
+    Battle, KIND_BASE, KIND_INFANTRY, MOBILITY_FLY, Order, SIDE_ENEMY, SIDE_NEUTRAL, SIDE_PLAYER,
+    chebyshev, maneuvers::Maneuver, neighbors4,
+};
+
+/// Chebyshev distance to the footprint beyond which Attack-style approach (C4)
+/// chases the building anchor via ordinary `next_step` instead of edge BFS.
+/// Matches the monotone cutoff in `next_step` so far legs stay cheap on large maps.
+const ATTACK_EDGE_BFS_RANGE: i32 = 8;
+
+impl Battle {
+    /// Order a living player engineer to capture a living enemy capturable building
+    /// or a neutral capturable site (`SIDE_NEUTRAL`, capturable, capacity 0).
+    /// On success: cancels boarding, clears maneuver, stores `engineer_target`, and
+    /// issues an approach move to a reachable empty footprint-edge cell when not adjacent.
+    /// Consumption happens on a later [`Self::tick_engineers`] once Chebyshev-adjacent.
+    pub fn capture(&mut self, id: u32, target: u32) -> bool {
+        if self.winner.is_some() {
+            return false;
+        }
+        let Some(ui) = self.index_of(id) else {
+            return false;
+        };
+        if !self.capture_engineer_ok(ui) {
+            return false;
+        }
+        let Some(ti) = self.index_of(target) else {
+            return false;
+        };
+        if !self.capture_building_ok(ti) {
+            return false;
+        }
+
+        let adjacent = self.adjacent_to_capture_target(ui, ti);
+        let approach = if adjacent {
+            None
+        } else {
+            self.ensure_occupancy();
+            let cell = self.capture_approach_cell(ui, ti);
+            if cell.is_none() {
+                return false;
+            }
+            cell
+        };
+
+        self.cancel_boarding(&[id]);
+        self.cancel_garrison(&[id]);
+        // Re-resolve after boarding / garrison cancel (indices stay stable; id lookup is cheap).
+        let Some(ui) = self.index_of(id) else {
+            return false;
+        };
+        self.clear_maneuver(ui);
+        self.agents[ui].engineer_target = Some(target);
+        self.agents[ui].retaliate = false;
+        match approach {
+            Some((x, y)) => {
+                self.agents[ui].order = Order::Move { x, y };
+            }
+            None => {
+                self.agents[ui].order = Order::Idle;
+            }
+        }
+        true
+    }
+
+    /// Advance pending captures: drop invalid targets; when adjacent, consume the
+    /// engineer (`hp = 0` for this tick's cull) and permanently flip the building
+    /// to [`SIDE_PLAYER`] while keeping id / hp / footprint.
+    pub(super) fn tick_engineers(&mut self) {
+        let mut ui = 0;
+        while ui < self.units.len() {
+            let Some(target) = self.agents[ui].engineer_target else {
+                ui += 1;
+                continue;
+            };
+            if !self.capture_engineer_ok(ui) {
+                self.clear_capture_at(ui);
+                ui += 1;
+                continue;
+            }
+            let Some(ti) = self.index_of(target) else {
+                self.clear_capture_at(ui);
+                ui += 1;
+                continue;
+            };
+            if !self.capture_building_ok(ti) {
+                self.clear_capture_at(ui);
+                ui += 1;
+                continue;
+            }
+            if !self.adjacent_to_capture_target(ui, ti) {
+                self.ensure_occupancy();
+                // Keep a still-valid edge Move; do not re-pick every tick.
+                if self.capture_move_still_valid(ui, ti) {
+                    ui += 1;
+                    continue;
+                }
+                if let Some((x, y)) = self.capture_approach_cell(ui, ti) {
+                    self.ensure_capture_move(ui, x, y);
+                } else {
+                    self.clear_capture_at(ui);
+                }
+                ui += 1;
+                continue;
+            }
+            self.apply_capture(ui, ti);
+            ui += 1;
+        }
+    }
+
+    /// Clear `engineer_target` (and idle) only for the given unit ids.
+    pub(super) fn cancel_capture(&mut self, ids: &[u32]) {
+        if ids.is_empty() {
+            return;
+        }
+        for &id in ids {
+            if let Some(ui) = self.index_of(id) {
+                if self.agents[ui].engineer_target.is_some() {
+                    self.clear_capture_at(ui);
+                }
+            }
+        }
+    }
+
+    fn capture_engineer_ok(&self, ui: usize) -> bool {
+        if ui >= self.units.len() {
+            return false;
+        }
+        let u = self.units[ui];
+        if u.side != SIDE_PLAYER || u.hp <= 0 || u.kind != KIND_INFANTRY {
+            return false;
+        }
+        if !self.agents[ui].special.engineer {
+            return false;
+        }
+        if self.agents[ui].mobility == MOBILITY_FLY {
+            return false;
+        }
+        if self.is_controlled(u.id) {
+            return false;
+        }
+        true
+    }
+
+    fn capture_building_ok(&self, ti: usize) -> bool {
+        if ti >= self.units.len() {
+            return false;
+        }
+        let u = self.units[ti];
+        if u.hp <= 0 || u.kind != KIND_BASE {
+            return false;
+        }
+        if !self.agents[ti].special.capturable {
+            return false;
+        }
+        if self.is_controlled(u.id) {
+            return false;
+        }
+        match u.side {
+            // Neutral / special map sites only: Capturable=yes and no garrison capacity.
+            // Ordinary shelters (capacity > 0) stay on the garrison path.
+            SIDE_NEUTRAL => {
+                let capacity = self.agents[ti]
+                    .quarters
+                    .as_ref()
+                    .map(|q| q.capacity)
+                    .unwrap_or(0);
+                capacity == 0
+            }
+            // Player engineers only reach here; configured skirmish uses hostile (#4 ok).
+            side if self.skirmish_configured() => self.hostile(SIDE_PLAYER, side),
+            SIDE_ENEMY => true,
+            _ => false,
+        }
+    }
+
+    /// Chebyshev ≤ 1 to the building footprint via O(1) rectangle clamp.
+    pub(super) fn adjacent_to_capture_target(&self, ui: usize, ti: usize) -> bool {
+        let eng = self.units[ui];
+        let (bx, by, w, h) = self.capture_footprint(ti);
+        dist_to_rect(eng.x, eng.y, bx, by, w, h) <= 1
+    }
+
+    fn capture_footprint(&self, ti: usize) -> (i32, i32, i32, i32) {
+        let b = self.units[ti];
+        match self.footprint(b.id) {
+            Some(fp) => (b.x, b.y, fp.w.max(1), fp.h.max(1)),
+            None => (b.x, b.y, 1, 1),
+        }
+    }
+
+    /// Goal for footprint approach while an Attack order is held (C4).
+    ///
+    /// - Sticky: reuse a still-valid edge pinned in [`Maneuver::Advance`] so a detour
+    ///   that temporarily leaves the near band does not flip back to the anchor
+    ///   (avoids oscillation when the near ring is partly sealed).
+    /// - Far (`dist > ATTACK_EDGE_BFS_RANGE`): building anchor — ordinary `next_step`
+    ///   (monotone / field) walks toward the structure without a per-step map flood.
+    /// - Near: existing edge BFS; pin the result in `Advance` (no new Agent fields).
+    ///
+    /// Island / water edges stay correct because standability uses the unit's mobility
+    /// (amphibious may stand on water cells of the outer ring).
+    pub(super) fn capture_attack_approach_goal(
+        &mut self,
+        ui: usize,
+        ti: usize,
+    ) -> Option<(i32, i32)> {
+        self.ensure_occupancy();
+        if let Some(edge) = self.capture_pinned_edge(ui, ti) {
+            return Some(edge);
+        }
+        let (bx, by, w, h) = self.capture_footprint(ti);
+        let u = self.units[ui];
+        let dist = dist_to_rect(u.x, u.y, bx, by, w, h);
+        if dist > ATTACK_EDGE_BFS_RANGE {
+            // Drop a stale Advance pin; Hold / None stay untouched.
+            if matches!(self.agents[ui].maneuver, Maneuver::Advance { .. }) {
+                self.agents[ui].maneuver = Maneuver::None;
+            }
+            return Some((bx, by));
+        }
+        let (x, y) = self.capture_approach_cell(ui, ti)?;
+        self.agents[ui].maneuver = Maneuver::Advance { x, y };
+        Some((x, y))
+    }
+
+    /// Still-valid edge coordinates stored in [`Maneuver::Advance`], if any.
+    fn capture_pinned_edge(&self, ui: usize, ti: usize) -> Option<(i32, i32)> {
+        let Maneuver::Advance { x, y } = self.agents[ui].maneuver else {
+            return None;
+        };
+        if self.capture_edge_cell_valid(ui, ti, x, y) {
+            Some((x, y))
+        } else {
+            None
+        }
+    }
+
+    /// First *reachable* empty terrain-passable cell on the footprint outer ring by
+    /// 4-neighbour BFS distance from the engineer (FIFO + stable N,E,S,W ties).
+    /// Stops at the first hit — no full-map flood, no building interior, no water/walls.
+    /// Order / re-path only; not a per-tick hot path when the edge Move stays valid.
+    pub(super) fn capture_approach_cell(&mut self, ui: usize, ti: usize) -> Option<(i32, i32)> {
+        let eng = self.units[ui];
+        let self_id = eng.id;
+        let mode = self.agents[ui].mobility;
+        let (bx, by, w, h) = self.capture_footprint(ti);
+        let start = self.cell_index(eng.x, eng.y)?;
+
+        self.bfs_stamp = self.bfs_stamp.wrapping_add(1);
+        if self.bfs_stamp == 0 {
+            self.bfs_seen.fill(0);
+            self.bfs_stamp = 1;
+        }
+        self.bfs_queue.clear();
+        self.bfs_seen[start] = self.bfs_stamp;
+        self.bfs_queue.push_back(start as i32);
+
+        while let Some(cur) = self.bfs_queue.pop_front() {
+            let (cx, cy) = self.cell_xy(cur as usize);
+            // Goal check on pop: first standable footprint-edge cell is shortest.
+            if !cell_in_rect(cx, cy, bx, by, w, h)
+                && dist_to_rect(cx, cy, bx, by, w, h) == 1
+                && self.capture_edge_standable(cx, cy, mode, self_id)
+            {
+                return Some((cx, cy));
+            }
+            for (nx, ny) in neighbors4(cx, cy) {
+                if cell_in_rect(nx, ny, bx, by, w, h) {
+                    continue;
+                }
+                if !self.terrain_passable(nx, ny, mode) {
+                    continue;
+                }
+                let Some(ni) = self.cell_index(nx, ny) else {
+                    continue;
+                };
+                if self.bfs_seen[ni] == self.bfs_stamp {
+                    continue;
+                }
+                let occ = self.occ[ni];
+                if occ != 0 {
+                    let oi = (occ as usize).saturating_sub(1);
+                    if oi < self.units.len() && self.units[oi].id != self_id {
+                        continue;
+                    }
+                }
+                self.bfs_seen[ni] = self.bfs_stamp;
+                self.bfs_queue.push_back(ni as i32);
+            }
+        }
+        None
+    }
+
+    fn capture_edge_standable(&self, x: i32, y: i32, mode: u8, self_id: u32) -> bool {
+        if !self.terrain_passable(x, y, mode) {
+            return false;
+        }
+        let Some(i) = self.cell_index(x, y) else {
+            return false;
+        };
+        let occ = self.occ[i];
+        if occ == 0 {
+            return true;
+        }
+        let oi = (occ as usize).saturating_sub(1);
+        oi < self.units.len() && self.units[oi].id == self_id
+    }
+
+    /// True when the current Move still targets a standable footprint-edge cell.
+    pub(super) fn capture_move_still_valid(&self, ui: usize, ti: usize) -> bool {
+        let Order::Move { x, y } = self.agents[ui].order else {
+            return false;
+        };
+        self.capture_edge_cell_valid(ui, ti, x, y)
+    }
+
+    /// Standable footprint outer-ring cell for `ui` against building `ti`.
+    pub(super) fn capture_edge_cell_valid(&self, ui: usize, ti: usize, x: i32, y: i32) -> bool {
+        let mode = self.agents[ui].mobility;
+        let self_id = self.units[ui].id;
+        let (bx, by, w, h) = self.capture_footprint(ti);
+        if cell_in_rect(x, y, bx, by, w, h) {
+            return false;
+        }
+        if dist_to_rect(x, y, bx, by, w, h) != 1 {
+            return false;
+        }
+        self.capture_edge_standable(x, y, mode, self_id)
+    }
+
+    fn ensure_capture_move(&mut self, ui: usize, x: i32, y: i32) {
+        match self.agents[ui].order {
+            Order::Move { x: ox, y: oy } if ox == x && oy == y => {}
+            _ => {
+                self.agents[ui].order = Order::Move { x, y };
+                self.agents[ui].retaliate = false;
+            }
+        }
+    }
+
+    fn clear_capture_at(&mut self, ui: usize) {
+        if ui >= self.agents.len() {
+            return;
+        }
+        self.agents[ui].engineer_target = None;
+        self.agents[ui].order = Order::Idle;
+        self.agents[ui].retaliate = false;
+        self.clear_maneuver(ui);
+    }
+
+    fn apply_capture(&mut self, eng_ui: usize, building_ui: usize) {
+        let building_id = self.units[building_ui].id;
+        // Flip ownership; keep hp / id / footprint.
+        self.units[building_ui].side = SIDE_PLAYER;
+        self.agents[building_ui].order = Order::Idle;
+        self.agents[building_ui].retaliate = false;
+        self.agents[building_ui].engineer_target = None;
+        self.clear_maneuver(building_ui);
+
+        // Consume engineer this tick; cull_dead removes the corpse later.
+        self.units[eng_ui].hp = 0;
+        self.agents[eng_ui].engineer_target = None;
+        self.agents[eng_ui].order = Order::Idle;
+        self.agents[eng_ui].retaliate = false;
+        self.clear_maneuver(eng_ui);
+
+        // Other engineers targeting this building lose the order (now friendly).
+        let n = self.agents.len();
+        let mut i = 0;
+        while i < n {
+            if self.agents[i].engineer_target == Some(building_id) {
+                self.clear_capture_at(i);
+            }
+            i = i.saturating_add(1);
+        }
+    }
+}
+
+/// Chebyshev distance from `(px,py)` to the axis-aligned footprint rectangle.
+fn dist_to_rect(px: i32, py: i32, bx: i32, by: i32, w: i32, h: i32) -> i32 {
+    let x2 = bx.saturating_add(w).saturating_sub(1);
+    let y2 = by.saturating_add(h).saturating_sub(1);
+    let cx = if px < bx {
+        bx
+    } else if px > x2 {
+        x2
+    } else {
+        px
+    };
+    let cy = if py < by {
+        by
+    } else if py > y2 {
+        y2
+    } else {
+        py
+    };
+    chebyshev(px, py, cx, cy)
+}
+
+fn cell_in_rect(x: i32, y: i32, ox: i32, oy: i32, w: i32, h: i32) -> bool {
+    x >= ox && y >= oy && x < ox.saturating_add(w) && y < oy.saturating_add(h)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{KIND_TANK, MOBILITY_FLY, SIDE_ALLY, Unit, default_hp};
+    use super::*;
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    fn u(id: u32, side: u8, kind: u8, x: i32, y: i32) -> Unit {
+        Unit {
+            id,
+            side,
+            x,
+            y,
+            hp: default_hp(kind),
+            kind,
+        }
+    }
+
+    fn open_map(w: i32, h: i32) -> Vec<bool> {
+        vec![false; (w * h) as usize]
+    }
+
+    fn mark_engineer(b: &mut Battle, id: u32) {
+        let i = b.index_of(id).unwrap();
+        b.agents[i].special.engineer = true;
+    }
+
+    fn mark_capturable(b: &mut Battle, id: u32) {
+        let i = b.index_of(id).unwrap();
+        b.agents[i].special.capturable = true;
+    }
+
+    #[test]
+    fn adjacent_capture_consumes_engineer_and_flips_building() {
+        let mut b = Battle::new(
+            6,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                u(2, SIDE_ENEMY, KIND_BASE, 2, 1),
+            ],
+            open_map(6, 4),
+        );
+        mark_engineer(&mut b, 1);
+        mark_capturable(&mut b, 2);
+        let building_hp = b.units().iter().find(|x| x.id == 2).unwrap().hp;
+
+        assert!(b.capture(1, 2));
+        assert_eq!(b.agents[b.index_of(1).unwrap()].engineer_target, Some(2));
+        // Not consumed inside capture — only on the engineer tick.
+        assert!(b.units().iter().any(|x| x.id == 1 && x.hp > 0));
+        assert_eq!(
+            b.units().iter().find(|x| x.id == 2).unwrap().side,
+            SIDE_ENEMY
+        );
+
+        b.tick_engineers();
+        assert!(
+            b.units().iter().any(|x| x.id == 1 && x.hp <= 0),
+            "engineer hp cleared for cull"
+        );
+        let building = b.units().iter().find(|x| x.id == 2).unwrap();
+        assert_eq!(building.side, SIDE_PLAYER);
+        assert_eq!(building.hp, building_hp);
+        assert_eq!(building.kind, KIND_BASE);
+        assert!(b.agents[b.index_of(1).unwrap()].engineer_target.is_none());
+    }
+
+    #[test]
+    fn distant_capture_sets_edge_move_without_remote_consume() {
+        let mut b = Battle::new(
+            10,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 1),
+                u(2, SIDE_ENEMY, KIND_BASE, 6, 1),
+            ],
+            open_map(10, 4),
+        );
+        mark_engineer(&mut b, 1);
+        mark_capturable(&mut b, 2);
+        assert!(b.capture(1, 2));
+        let i = b.index_of(1).unwrap();
+        assert!(matches!(b.agents[i].order, Order::Move { .. }));
+        b.tick_engineers();
+        assert!(
+            b.units().iter().any(|x| x.id == 1 && x.hp > 0),
+            "must not consume while not adjacent"
+        );
+        assert_eq!(
+            b.units().iter().find(|x| x.id == 2).unwrap().side,
+            SIDE_ENEMY
+        );
+    }
+
+    #[test]
+    fn capture_rejects_invalid_pairs() {
+        let mut b = Battle::new(
+            8,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                u(2, SIDE_PLAYER, KIND_INFANTRY, 0, 1),
+                u(3, SIDE_ENEMY, KIND_BASE, 2, 1),
+                u(4, SIDE_ENEMY, KIND_BASE, 4, 1),
+                u(5, SIDE_ENEMY, KIND_INFANTRY, 5, 1),
+                u(6, SIDE_PLAYER, KIND_TANK, 6, 1),
+                u(7, SIDE_ALLY, KIND_BASE, 7, 1),
+                u(8, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+            ],
+            open_map(8, 4),
+        );
+        mark_engineer(&mut b, 1);
+        mark_engineer(&mut b, 8);
+        mark_capturable(&mut b, 3);
+        mark_capturable(&mut b, 7);
+        let fly = b.index_of(8).unwrap();
+        b.agents[fly].mobility = MOBILITY_FLY;
+
+        assert!(!b.capture(2, 3), "non-engineer infantry");
+        assert!(!b.capture(1, 4), "building not capturable");
+        assert!(!b.capture(1, 5), "infantry is not a building");
+        assert!(!b.capture(6, 3), "tank cannot capture");
+        assert!(!b.capture(1, 7), "ally building");
+        assert!(!b.capture(8, 3), "flying engineer");
+        assert!(!b.capture(1, 99), "missing target");
+        assert!(!b.capture(99, 3), "missing engineer");
+
+        // Dead engineer / building.
+        let ei = b.index_of(1).unwrap();
+        b.units[ei].hp = 0;
+        assert!(!b.capture(1, 3));
+        b.units[ei].hp = default_hp(KIND_INFANTRY);
+        let bi = b.index_of(3).unwrap();
+        b.units[bi].hp = 0;
+        assert!(!b.capture(1, 3));
+    }
+
+    #[test]
+    fn cancel_capture_clears_only_listed_ids() {
+        let mut b = Battle::new(
+            8,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 1),
+                u(2, SIDE_PLAYER, KIND_INFANTRY, 0, 2),
+                u(3, SIDE_ENEMY, KIND_BASE, 5, 1),
+                u(4, SIDE_ENEMY, KIND_BASE, 5, 2),
+            ],
+            open_map(8, 4),
+        );
+        mark_engineer(&mut b, 1);
+        mark_engineer(&mut b, 2);
+        mark_capturable(&mut b, 3);
+        mark_capturable(&mut b, 4);
+        assert!(b.capture(1, 3));
+        assert!(b.capture(2, 4));
+        b.cancel_capture(&[1]);
+        assert!(b.agents[b.index_of(1).unwrap()].engineer_target.is_none());
+        assert_eq!(b.agents[b.index_of(2).unwrap()].engineer_target, Some(4));
+        assert!(b.units().iter().all(|x| x.hp > 0));
+    }
+
+    #[test]
+    fn second_engineer_does_not_double_consume() {
+        let mut b = Battle::new(
+            6,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                u(2, SIDE_PLAYER, KIND_INFANTRY, 3, 1),
+                u(3, SIDE_ENEMY, KIND_BASE, 2, 1),
+            ],
+            open_map(6, 4),
+        );
+        mark_engineer(&mut b, 1);
+        mark_engineer(&mut b, 2);
+        mark_capturable(&mut b, 3);
+        assert!(b.capture(1, 3));
+        assert!(b.capture(2, 3));
+        b.tick_engineers();
+        let dead = b
+            .units()
+            .iter()
+            .filter(|x| x.kind == KIND_INFANTRY && x.hp <= 0)
+            .count();
+        assert_eq!(dead, 1, "exactly one engineer consumed");
+        assert_eq!(
+            b.units().iter().find(|x| x.id == 3).unwrap().side,
+            SIDE_PLAYER
+        );
+        // Surviving engineer must have dropped the now-invalid target.
+        let alive = b
+            .units()
+            .iter()
+            .find(|x| x.kind == KIND_INFANTRY && x.hp > 0)
+            .unwrap();
+        assert!(
+            b.agents[b.index_of(alive.id).unwrap()]
+                .engineer_target
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn footprint_edge_approach_for_large_building() {
+        let mut b = Battle::new(
+            10,
+            10,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+                u(2, SIDE_ENEMY, KIND_BASE, 4, 4),
+            ],
+            open_map(10, 10),
+        );
+        mark_engineer(&mut b, 1);
+        mark_capturable(&mut b, 2);
+        assert!(b.reserve_structure(2, 4, 4));
+        assert!(b.capture(1, 2));
+        let Order::Move { x, y } = b.agents[b.index_of(1).unwrap()].order else {
+            panic!("expected approach move");
+        };
+        // Destination must sit on the Chebyshev-1 ring of the 4×4 footprint.
+        let on_ring = (3..=8).contains(&x)
+            && (3..=8).contains(&y)
+            && !((4..=7).contains(&x) && (4..=7).contains(&y));
+        assert!(on_ring, "approach ({x},{y}) must be footprint edge");
+        // Still remote: no consume.
+        b.tick_engineers();
+        assert!(b.units().iter().any(|u| u.id == 1 && u.hp > 0));
+        assert_eq!(
+            b.units().iter().find(|u| u.id == 2).unwrap().side,
+            SIDE_ENEMY
+        );
+    }
+
+    #[test]
+    fn tick_engineers_empty_is_noop() {
+        let mut b = Battle::new(
+            4,
+            4,
+            vec![u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0)],
+            open_map(4, 4),
+        );
+        b.tick_engineers();
+        assert_eq!(b.units().len(), 1);
+    }
+
+    #[test]
+    fn invalid_target_mid_approach_clears_order() {
+        let mut b = Battle::new(
+            8,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 1),
+                u(2, SIDE_ENEMY, KIND_BASE, 5, 1),
+            ],
+            open_map(8, 4),
+        );
+        mark_engineer(&mut b, 1);
+        mark_capturable(&mut b, 2);
+        assert!(b.capture(1, 2));
+        let bi = b.index_of(2).unwrap();
+        b.units[bi].hp = 0;
+        b.tick_engineers();
+        assert!(b.agents[b.index_of(1).unwrap()].engineer_target.is_none());
+        assert!(b.units().iter().any(|x| x.id == 1 && x.hp > 0));
+    }
+
+    #[test]
+    fn wall_nearest_edge_unreachable_picks_reachable_alternative() {
+        // Pocket (3,0) is the Chebyshev-nearest edge but sealed by walls;
+        // (5,0) remains reachable via the open bottom row.
+        // Row0: E . # . B .
+        // Row1: . . # # # .
+        // Row2: . . . . . .
+        let w = 7;
+        let h = 3;
+        let mut blocked = open_map(w, h);
+        for &(x, y) in &[(2, 0), (2, 1), (3, 1), (4, 1), (5, 1)] {
+            blocked[(y * w + x) as usize] = true;
+        }
+        let mut b = Battle::new(
+            w,
+            h,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+                u(2, SIDE_ENEMY, KIND_BASE, 4, 0),
+            ],
+            blocked,
+        );
+        mark_engineer(&mut b, 1);
+        mark_capturable(&mut b, 2);
+        assert!(b.capture(1, 2), "reachable far edge must allow order");
+        let Order::Move { x, y } = b.agents[b.index_of(1).unwrap()].order else {
+            panic!("expected approach move");
+        };
+        assert_ne!((x, y), (3, 0), "must not target sealed nearest edge");
+        assert_eq!((x, y), (5, 0), "expected reachable alternative edge");
+        b.tick_engineers();
+        assert!(
+            b.units().iter().any(|u| u.id == 1 && u.hp > 0),
+            "no remote consume"
+        );
+        assert_eq!(
+            b.units().iter().find(|u| u.id == 2).unwrap().side,
+            SIDE_ENEMY
+        );
+    }
+
+    #[test]
+    fn wall_two_entrances_picks_shorter_bfs_not_chebyshev() {
+        // U-pocket around the building: top edge (4,1) and bottom (4,3) share
+        // Chebyshev distance 4 from E, but bottom is 5 BFS steps vs top's 9.
+        // Old Chebyshev+(y,x) tie-break would pick (4,1); BFS must pick (4,3).
+        // Row0: . . . . . .
+        // Row1: . # # # . .
+        // Row2: . # . # B .
+        // Row3: . # . # . .
+        // Row4: E . . . . .
+        let w = 6;
+        let h = 5;
+        let mut blocked = open_map(w, h);
+        for &(x, y) in &[(1, 1), (2, 1), (3, 1), (1, 2), (3, 2), (1, 3), (3, 3)] {
+            blocked[(y * w + x) as usize] = true;
+        }
+        let mut b = Battle::new(
+            w,
+            h,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 4),
+                u(2, SIDE_ENEMY, KIND_BASE, 4, 2),
+            ],
+            blocked,
+        );
+        mark_engineer(&mut b, 1);
+        mark_capturable(&mut b, 2);
+        assert!(b.capture(1, 2), "shorter entrance must allow order");
+        let Order::Move { x, y } = b.agents[b.index_of(1).unwrap()].order else {
+            panic!("expected approach move");
+        };
+        assert_ne!(
+            (x, y),
+            (4, 1),
+            "must not prefer equal-Chebyshev long top path"
+        );
+        assert_eq!((x, y), (4, 3), "expected shorter BFS bottom entrance");
+    }
+
+    #[test]
+    fn tick_keeps_existing_valid_edge_move() {
+        let mut b = Battle::new(
+            10,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 1),
+                u(2, SIDE_ENEMY, KIND_BASE, 6, 1),
+            ],
+            open_map(10, 4),
+        );
+        mark_engineer(&mut b, 1);
+        mark_capturable(&mut b, 2);
+        assert!(b.capture(1, 2));
+        let ei = b.index_of(1).unwrap();
+        // Far-side edge is valid but not nearest; tick must not re-pick (5,1).
+        b.agents[ei].order = Order::Move { x: 7, y: 1 };
+        b.tick_engineers();
+        assert!(
+            matches!(b.agents[ei].order, Order::Move { x: 7, y: 1 }),
+            "valid edge Move must be kept"
+        );
+        assert_eq!(b.agents[ei].engineer_target, Some(2));
+        assert!(b.units().iter().any(|u| u.id == 1 && u.hp > 0));
+    }
+
+    #[test]
+    fn large_footprint_adjacent_via_corner_clamp() {
+        let mut b = Battle::new(
+            10,
+            10,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 3, 3),
+                u(2, SIDE_ENEMY, KIND_BASE, 4, 4),
+            ],
+            open_map(10, 10),
+        );
+        mark_engineer(&mut b, 1);
+        mark_capturable(&mut b, 2);
+        assert!(b.reserve_structure(2, 4, 4));
+        // (3,3) is Chebyshev-1 to footprint corner (4,4).
+        assert!(b.capture(1, 2));
+        assert!(matches!(
+            b.agents[b.index_of(1).unwrap()].order,
+            Order::Idle
+        ));
+        b.tick_engineers();
+        assert!(b.units().iter().any(|u| u.id == 1 && u.hp <= 0));
+        assert_eq!(
+            b.units().iter().find(|u| u.id == 2).unwrap().side,
+            SIDE_PLAYER
+        );
+    }
+
+    #[test]
+    fn neutral_capturable_site_consumes_engineer_keeps_id() {
+        // Campaign so a lone neutral site does not auto-settle skirmish win/loss.
+        let mut b = Battle::new(
+            6,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                u(2, SIDE_NEUTRAL, KIND_BASE, 2, 1),
+            ],
+            open_map(6, 4),
+        );
+        b.set_campaign(true);
+        mark_engineer(&mut b, 1);
+        mark_capturable(&mut b, 2);
+        let building_hp = b.units().iter().find(|x| x.id == 2).unwrap().hp;
+
+        assert!(b.capture(1, 2));
+        b.tick_engineers();
+        assert!(
+            b.units().iter().any(|x| x.id == 1 && x.hp <= 0),
+            "engineer consumed"
+        );
+        let building = b.units().iter().find(|x| x.id == 2).expect("id kept");
+        assert_eq!(building.id, 2, "occupancy id unchanged");
+        assert_eq!(building.side, SIDE_PLAYER);
+        assert_eq!(building.hp, building_hp);
+        assert_eq!(building.kind, KIND_BASE);
+    }
+
+    #[test]
+    fn neutral_shelter_and_illegal_targets_reject_capture() {
+        let mut b = Battle::new(
+            8,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                u(2, SIDE_NEUTRAL, KIND_BASE, 2, 1),
+                u(3, SIDE_NEUTRAL, KIND_BASE, 4, 1),
+                u(4, SIDE_NEUTRAL, KIND_INFANTRY, 5, 1),
+                u(5, SIDE_ALLY, KIND_BASE, 6, 1),
+            ],
+            open_map(8, 4),
+        );
+        b.set_campaign(true);
+        mark_engineer(&mut b, 1);
+        mark_capturable(&mut b, 2);
+        mark_capturable(&mut b, 3);
+        mark_capturable(&mut b, 5);
+        // Shelter: capacity > 0 blocks capture even when Capturable is set.
+        assert!(b.configure_quarters(
+            2,
+            crate::battle::Quarters {
+                capacity: 5,
+                ..Default::default()
+            }
+        ));
+
+        assert!(!b.capture(1, 2), "garrison shelter is not a capture site");
+        assert!(b.capture(1, 3), "capacity-0 capturable neutral ok");
+        b.cancel_capture(&[1]);
+        assert!(!b.capture(1, 4), "neutral infantry is not a building");
+        assert!(!b.capture(1, 5), "ally building");
+        // Non-capturable neutral base.
+        let ni = b.index_of(3).unwrap();
+        b.agents[ni].special.capturable = false;
+        assert!(!b.capture(1, 3), "ordinary house rejected");
+    }
+
+    #[test]
+    fn uncaptured_neutral_does_not_count_as_enemy() {
+        let mut b = Battle::new(
+            4,
+            2,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+                u(2, SIDE_NEUTRAL, KIND_BASE, 2, 0),
+            ],
+            open_map(4, 2),
+        );
+        mark_engineer(&mut b, 1);
+        mark_capturable(&mut b, 2);
+        // Skirmish: only player + neutral ⇒ player win; neutral is not an enemy.
+        assert_eq!(b.winner(), Some(SIDE_PLAYER));
+        assert!(!b.capture(1, 2), "ended battle rejects capture");
+    }
+
+    #[test]
+    fn skirmish_capture_accepts_side_four_rejects_teammate() {
+        let mut b = Battle::new(
+            10,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                u(2, SIDE_ENEMY, KIND_BASE, 5, 1),
+                u(3, 4, KIND_BASE, 2, 1),
+            ],
+            open_map(10, 4),
+        );
+        // Player allies with seat 1; seat 4 is hostile.
+        assert!(b.set_skirmish_teams(&[(0, 1), (1, 1), (4, 0)]));
+        mark_engineer(&mut b, 1);
+        mark_capturable(&mut b, 2);
+        mark_capturable(&mut b, 3);
+        assert!(!b.capture(1, 2), "same-team building blocked");
+        assert!(b.capture(1, 3), "hostile side 4 capturable");
+        b.tick_engineers();
+        assert_eq!(
+            b.units().iter().find(|u| u.id == 3).unwrap().side,
+            SIDE_PLAYER
+        );
+    }
+}

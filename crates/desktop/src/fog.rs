@@ -1,0 +1,1206 @@
+//! Viewport fog-of-war from `BattleResponse.vision`.
+//!
+//! Explored bits stay lit (FogOfWar=no). With player `shroud.shp`, explored cells
+//! beside unexplored neighbours stamp soft edge frames; unexplored cells stay
+//! opaque iso diamonds with height bridges. Without the SHP, `Default` keeps the
+//! soft-diamond fallback. A single 1112×960 alpha mask is rebuilt only when
+//! vision revision/size or camera changes — never full-map scans or per-pixel
+//! `Terrain::pick`.
+
+use crate::canvas::Canvas;
+use crate::library::Library;
+use crate::terrain::Terrain;
+use base64::Engine;
+use rera21_assets::shp::Shp;
+use rera21_match::battle::BattleResponse;
+use std::sync::OnceLock;
+
+const VIEW_W: i32 = 1112;
+const VIEW_H: i32 = 960;
+const ORIGIN_X: i32 = 556;
+const ORIGIN_Y: i32 = 480;
+const HALF_W: i32 = 30;
+const HALF_H: i32 = 15;
+const VIEW_PAD: i32 = 160;
+/// Soft rim past the iso diamond edge (manhattan units) — fallback path only.
+const SOFT: f32 = 0.42;
+/// Max bitset cells retained (matches match-side map cap).
+const MAX_CELLS: usize = 2048 * 2048;
+/// Seal half-extents slightly past the hard iso diamond.
+const SEAL_HW: f32 = HALF_W as f32 + 0.5;
+const SEAL_HH: f32 = HALF_H as f32 + 0.5;
+const SHROUD_FILE: &str = "shroud.shp";
+const SHROUD_FRAME_MAX: usize = 46;
+
+/// Corner-only atlas frames for bit packs NW=1, NE=2, SE=4, SW=8.
+const CORNER_ONLY: [u8; 16] = [
+    0, 32, 33, 36, 34, 44, 37, 40, 35, 39, 45, 43, 38, 42, 41, 46,
+];
+/// Single north edge plus south-side corners, then clockwise rotations.
+const EDGE_SE: [u8; 4] = [16, 17, 19, 21];
+const EDGE_SW: [u8; 4] = [24, 25, 26, 27];
+const EDGE_BOTH_SOUTH: [u8; 4] = [28, 29, 30, 31];
+/// Adjacent north+east edges with the opposite corner, then clockwise rotations.
+const ADJACENT_CORNER: [u8; 4] = [18, 20, 23, 22];
+
+/// One pre-baked fog-alpha sheet (higher = more blackout).
+#[derive(Clone, Debug)]
+struct ShroudFrame {
+    w: i32,
+    h: i32,
+    alphas: Vec<u8>,
+}
+
+/// Cached battlefield shroud overlay.
+#[derive(Debug, Default)]
+pub struct Fog {
+    /// Viewport alpha mask (`VIEW_W * VIEW_H`); empty when idle.
+    mask: Vec<u8>,
+    /// Decoded LSB bitset (1 = explored).
+    bits: Vec<u8>,
+    width: i32,
+    height: i32,
+    revision: u32,
+    cam: Option<(i32, i32)>,
+    /// Increments when the viewport mask is regenerated.
+    rebuilds: u32,
+    /// Frames `0..=46` from `shroud.shp`; `None` keeps the diamond fallback.
+    frames: Option<Vec<ShroudFrame>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct VisionKey {
+    width: i32,
+    height: i32,
+    revision: u32,
+}
+
+/// Pre-rasterized soft iso diamond: fixed row stride, alpha rim.
+struct DiamondPatch {
+    w: i32,
+    h: i32,
+    /// Center column/row inside the patch.
+    ox: i32,
+    oy: i32,
+    /// Row-major alphas; stride = `w`.
+    alphas: Vec<u8>,
+}
+
+impl Fog {
+    /// Load `shroud.shp` once per battle into greyscale fog masks.
+    /// Missing or invalid art falls back to the soft-diamond path.
+    pub fn new(lib: &Library) -> Self {
+        Self {
+            frames: load_shroud_frames(lib),
+            ..Self::default()
+        }
+    }
+
+    /// Paint shroud into the battle viewport (`0..1112 × 0..960`). Skips when
+    /// `state` has no vision. Never writes the HUD strip (`x >= 1112`).
+    pub fn draw(
+        &mut self,
+        c: &mut Canvas,
+        land: &Terrain,
+        cam: (i32, i32),
+        state: &BattleResponse,
+    ) {
+        let Some(key) = vision_key(state) else {
+            self.release();
+            return;
+        };
+        if key.width <= 0 || key.height <= 0 {
+            self.release();
+            return;
+        }
+        let cells = cells_len(key.width, key.height);
+        if cells == 0 || cells > MAX_CELLS {
+            self.release();
+            return;
+        }
+
+        let bits_stale = self.width != key.width
+            || self.height != key.height
+            || self.revision != key.revision
+            || self.bits.len() != cells.div_ceil(8);
+        if bits_stale {
+            let Some(raw) = vision_bits(state) else {
+                self.release();
+                return;
+            };
+            self.bits = decode_explored_bits(raw, cells);
+            self.width = key.width;
+            self.height = key.height;
+            self.revision = key.revision;
+            self.cam = None;
+        }
+
+        let mask_stale = bits_stale || self.cam != Some(cam) || self.mask.len() != mask_len();
+        if mask_stale {
+            self.ensure_mask();
+            self.rebuild_mask(land, cam);
+            self.cam = Some(cam);
+            self.rebuilds = self.rebuilds.saturating_add(1);
+        }
+
+        apply_mask(c, &self.mask);
+    }
+
+    fn release(&mut self) {
+        self.mask.clear();
+        self.mask.shrink_to_fit();
+        self.bits.clear();
+        self.bits.shrink_to_fit();
+        self.width = 0;
+        self.height = 0;
+        self.revision = 0;
+        self.cam = None;
+    }
+
+    fn ensure_mask(&mut self) {
+        let n = mask_len();
+        if self.mask.len() != n {
+            self.mask.clear();
+            self.mask.resize(n, 0);
+        } else {
+            self.mask.fill(0);
+        }
+    }
+
+    fn rebuild_mask(&mut self, land: &Terrain, cam: (i32, i32)) {
+        let max_z = i32::from(land.max_z());
+        let (min_rx, max_rx, min_ry, max_ry) = cell_range_for_view(cam, max_z);
+        let hw = HALF_W as f32;
+        let hh = HALF_H as f32;
+        let left = -VIEW_PAD as f32;
+        let right = (VIEW_W + VIEW_PAD) as f32;
+        let top = -VIEW_PAD as f32;
+        let bottom = (VIEW_H + VIEW_PAD) as f32;
+        // Split so mask mutates without overlapping the frames borrow.
+        let frames = self.frames.take();
+        let use_shp = frames.is_some();
+
+        for ry in min_ry..=max_ry {
+            for rx in min_rx..=max_rx {
+                let (sx, sy) = cell_screen(land, rx, ry, cam);
+                let off = (sx as f32) + hw < left
+                    || (sx as f32) - hw > right
+                    || (sy as f32) + hh < top
+                    || (sy as f32) - hh > bottom;
+                let unexplored = self.unexplored(rx, ry);
+
+                if unexplored {
+                    if !off {
+                        if use_shp {
+                            stamp_solid_diamond(&mut self.mask, sx, sy);
+                        } else {
+                            // Soft outer rim bleeds into explored neighbours.
+                            stamp_diamond(&mut self.mask, sx, sy);
+                        }
+                    }
+                    // Height bridges: seal cliff gaps between contiguous fog cells.
+                    if self.unexplored(rx + 1, ry) {
+                        let next = cell_screen(land, rx + 1, ry, cam);
+                        fill_height_bridge(&mut self.mask, (sx, sy), next, BridgeAxis::East);
+                    }
+                    if self.unexplored(rx, ry + 1) {
+                        let next = cell_screen(land, rx, ry + 1, cam);
+                        fill_height_bridge(&mut self.mask, (sx, sy), next, BridgeAxis::South);
+                    }
+                    continue;
+                }
+
+                if !use_shp || off {
+                    continue;
+                }
+                let frame = shroud_frame_index(
+                    false,
+                    [
+                        self.unexplored(rx, ry - 1),
+                        self.unexplored(rx + 1, ry),
+                        self.unexplored(rx, ry + 1),
+                        self.unexplored(rx - 1, ry),
+                    ],
+                    [
+                        self.unexplored(rx - 1, ry - 1),
+                        self.unexplored(rx + 1, ry - 1),
+                        self.unexplored(rx + 1, ry + 1),
+                        self.unexplored(rx - 1, ry + 1),
+                    ],
+                );
+                if frame == 0 {
+                    continue;
+                }
+                if let Some(art) = frames.as_ref().and_then(|f| f.get(usize::from(frame))) {
+                    stamp_frame(&mut self.mask, art, sx, sy);
+                }
+            }
+        }
+        self.frames = frames;
+    }
+
+    fn unexplored(&self, x: i32, y: i32) -> bool {
+        if x < 0 || y < 0 || x >= self.width || y >= self.height {
+            return true;
+        }
+        let i = (y as usize) * (self.width as usize) + (x as usize);
+        let byte = i / 8;
+        let bit = i % 8;
+        if byte >= self.bits.len() {
+            return true;
+        }
+        self.bits[byte] & (1 << bit) == 0
+    }
+}
+
+#[derive(Clone, Copy)]
+enum BridgeAxis {
+    East,
+    South,
+}
+
+fn vision_key(state: &BattleResponse) -> Option<VisionKey> {
+    match state {
+        BattleResponse::State {
+            vision: Some(v), ..
+        } => Some(VisionKey {
+            width: v.width,
+            height: v.height,
+            revision: v.revision,
+        }),
+        _ => None,
+    }
+}
+
+fn vision_bits(state: &BattleResponse) -> Option<&str> {
+    match state {
+        BattleResponse::State {
+            vision: Some(v), ..
+        } => Some(v.bits.as_str()),
+        _ => None,
+    }
+}
+
+fn cells_len(width: i32, height: i32) -> usize {
+    let w = usize::try_from(width.max(0)).unwrap_or(0);
+    let h = usize::try_from(height.max(0)).unwrap_or(0);
+    w.saturating_mul(h)
+}
+
+fn mask_len() -> usize {
+    (VIEW_W as usize).saturating_mul(VIEW_H as usize)
+}
+
+fn decode_explored_bits(b64: &str, cells: usize) -> Vec<u8> {
+    let need = cells.div_ceil(8);
+    let mut out = vec![0u8; need];
+    if b64.is_empty() || need == 0 {
+        return out;
+    }
+    if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(b64) {
+        let n = raw.len().min(need);
+        out[..n].copy_from_slice(&raw[..n]);
+    }
+    out
+}
+
+fn cell_screen(land: &Terrain, rx: i32, ry: i32, cam: (i32, i32)) -> (i32, i32) {
+    let (wx, wy) = land.world(rx, ry);
+    (wx - cam.0 + ORIGIN_X, wy - cam.1 + ORIGIN_Y)
+}
+
+fn cell_range_for_view(cam: (i32, i32), max_z: i32) -> (i32, i32, i32, i32) {
+    let corners = [(0, 0), (VIEW_W, 0), (0, VIEW_H), (VIEW_W, VIEW_H)];
+    let mut min_rx = f64::INFINITY;
+    let mut max_rx = f64::NEG_INFINITY;
+    let mut min_ry = f64::INFINITY;
+    let mut max_ry = f64::NEG_INFINITY;
+    for z_assume in [0_i32, max_z.max(0)] {
+        for &(px, py) in &corners {
+            let wx = px + cam.0 - ORIGIN_X;
+            let wy = py + cam.1 - ORIGIN_Y;
+            let (rx, ry) = world_to_cell(wx, wy, z_assume);
+            min_rx = min_rx.min(rx);
+            max_rx = max_rx.max(rx);
+            min_ry = min_ry.min(ry);
+            max_ry = max_ry.max(ry);
+        }
+    }
+    let margin = 2 + (VIEW_PAD + HALF_H - 1) / HALF_H;
+    (
+        (min_rx.floor() as i32).saturating_sub(margin),
+        (max_rx.ceil() as i32).saturating_add(margin),
+        (min_ry.floor() as i32).saturating_sub(margin),
+        (max_ry.ceil() as i32).saturating_add(margin),
+    )
+}
+
+fn world_to_cell(wx: i32, wy: i32, z_assume: i32) -> (f64, f64) {
+    let a = f64::from(wx) / f64::from(HALF_W);
+    let b = f64::from(wy) / f64::from(HALF_H) + f64::from(z_assume);
+    ((a + b) * 0.5, (b - a) * 0.5)
+}
+
+fn diamond_patch() -> &'static DiamondPatch {
+    static PATCH: OnceLock<DiamondPatch> = OnceLock::new();
+    PATCH.get_or_init(|| {
+        let hw = SEAL_HW;
+        let hh = SEAL_HH;
+        let soft = SOFT;
+        let pad = ((hw.max(hh) * (1.0 + soft)).ceil() as i32) + 1;
+        let w = pad * 2 + 1;
+        let h = w;
+        let ox = pad;
+        let oy = pad;
+        let mut alphas = vec![0u8; (w as usize) * (h as usize)];
+        for py in 0..h {
+            for px in 0..w {
+                let mx = ((px - ox) as f32 + 0.5).abs() / hw;
+                let my = ((py - oy) as f32 + 0.5).abs() / hh;
+                let m = mx + my;
+                let alpha = if m <= 1.0 {
+                    255
+                } else if m < 1.0 + soft {
+                    (((1.0 + soft - m) / soft) * 255.0) as u8
+                } else {
+                    0
+                };
+                alphas[(py as usize) * (w as usize) + (px as usize)] = alpha;
+            }
+        }
+        DiamondPatch {
+            w,
+            h,
+            ox,
+            oy,
+            alphas,
+        }
+    })
+}
+
+/// Stamp an unexplored iso diamond from the pre-rasterized soft patch.
+fn stamp_diamond(mask: &mut [u8], cx: i32, cy: i32) {
+    let patch = diamond_patch();
+    let stride = patch.w as usize;
+    let dx0 = cx - patch.ox;
+    let dy0 = cy - patch.oy;
+    let x0 = dx0.max(0);
+    let y0 = dy0.max(0);
+    let x1 = (dx0 + patch.w).min(VIEW_W);
+    let y1 = (dy0 + patch.h).min(VIEW_H);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    for py in y0..y1 {
+        let src_row = ((py - dy0) as usize) * stride;
+        for px in x0..x1 {
+            let alpha = patch.alphas[src_row + (px - dx0) as usize];
+            if alpha != 0 {
+                max_blend(mask, px, py, alpha);
+            }
+        }
+    }
+}
+
+/// Opaque iso diamond for SHP path unexplored cells (edges come from frames).
+fn stamp_solid_diamond(mask: &mut [u8], cx: i32, cy: i32) {
+    let hw = SEAL_HW;
+    let hh = SEAL_HH;
+    let x0 = ((cx as f32) - hw).floor() as i32;
+    let x1 = ((cx as f32) + hw).ceil() as i32 + 1;
+    let y0 = ((cy as f32) - hh).floor() as i32;
+    let y1 = ((cy as f32) + hh).ceil() as i32 + 1;
+    let x0 = x0.max(0);
+    let y0 = y0.max(0);
+    let x1 = x1.min(VIEW_W);
+    let y1 = y1.min(VIEW_H);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    for py in y0..y1 {
+        for px in x0..x1 {
+            let mx = ((px as f32 + 0.5) - cx as f32).abs() / hw;
+            let my = ((py as f32 + 0.5) - cy as f32).abs() / hh;
+            if mx + my <= 1.0 {
+                max_blend(mask, px, py, 255);
+            }
+        }
+    }
+}
+
+fn stamp_frame(mask: &mut [u8], frame: &ShroudFrame, cx: i32, cy: i32) {
+    let dx0 = cx - frame.w / 2;
+    let dy0 = cy - frame.h / 2;
+    let x0 = dx0.max(0);
+    let y0 = dy0.max(0);
+    let x1 = (dx0 + frame.w).min(VIEW_W);
+    let y1 = (dy0 + frame.h).min(VIEW_H);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let stride = frame.w as usize;
+    for py in y0..y1 {
+        let src_row = ((py - dy0) as usize) * stride;
+        for px in x0..x1 {
+            let alpha = frame.alphas[src_row + (px - dx0) as usize];
+            if alpha != 0 {
+                max_blend(mask, px, py, alpha);
+            }
+        }
+    }
+}
+
+fn fill_height_bridge(mask: &mut [u8], a: (i32, i32), b: (i32, i32), axis: BridgeAxis) {
+    // Coplanar neighbours (Δsx=30, Δsy=15) already share diamond edges — no bridge.
+    if (b.0 - a.0).abs() == HALF_W && (b.1 - a.1).abs() == HALF_H {
+        return;
+    }
+    let hw = SEAL_HW;
+    let hh = SEAL_HH;
+    let (sx0, sy0) = a;
+    let (sx1, sy1) = b;
+    let (ax0, ay0, ax1, ay1, bx0, by0, bx1, by1) = match axis {
+        BridgeAxis::East => (
+            sx0 as f32 + hw,
+            sy0 as f32,
+            sx0 as f32,
+            sy0 as f32 + hh,
+            sx1 as f32,
+            sy1 as f32 - hh,
+            sx1 as f32 - hw,
+            sy1 as f32,
+        ),
+        BridgeAxis::South => (
+            sx0 as f32 - hw,
+            sy0 as f32,
+            sx0 as f32,
+            sy0 as f32 + hh,
+            sx1 as f32,
+            sy1 as f32 - hh,
+            sx1 as f32 + hw,
+            sy1 as f32,
+        ),
+    };
+    if (ax0 - bx0).abs() < 0.01
+        && (ay0 - by0).abs() < 0.01
+        && (ax1 - bx1).abs() < 0.01
+        && (ay1 - by1).abs() < 0.01
+    {
+        return;
+    }
+    fill_tri(mask, (ax0, ay0), (ax1, ay1), (bx1, by1), 255);
+    fill_tri(mask, (ax0, ay0), (bx1, by1), (bx0, by0), 255);
+}
+
+fn fill_tri(mask: &mut [u8], a: (f32, f32), b: (f32, f32), c: (f32, f32), alpha: u8) {
+    let min_x = a.0.min(b.0).min(c.0).floor() as i32;
+    let max_x = a.0.max(b.0).max(c.0).ceil() as i32;
+    let min_y = a.1.min(b.1).min(c.1).floor() as i32;
+    let max_y = a.1.max(b.1).max(c.1).ceil() as i32;
+    let x0 = min_x.max(0);
+    let y0 = min_y.max(0);
+    let x1 = (max_x + 1).min(VIEW_W);
+    let y1 = (max_y + 1).min(VIEW_H);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let area = edge(a, b, c);
+    if area.abs() < 1e-3 {
+        return;
+    }
+    for py in y0..y1 {
+        for px in x0..x1 {
+            let p = (px as f32 + 0.5, py as f32 + 0.5);
+            let w0 = edge(b, c, p);
+            let w1 = edge(c, a, p);
+            let w2 = edge(a, b, p);
+            if (w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0) || (w0 <= 0.0 && w1 <= 0.0 && w2 <= 0.0) {
+                max_blend(mask, px, py, alpha);
+            }
+        }
+    }
+}
+
+fn edge(a: (f32, f32), b: (f32, f32), c: (f32, f32)) -> f32 {
+    (c.0 - a.0) * (b.1 - a.1) - (c.1 - a.1) * (b.0 - a.0)
+}
+
+fn max_blend(mask: &mut [u8], x: i32, y: i32, alpha: u8) {
+    if x < 0 || y < 0 || x >= VIEW_W || y >= VIEW_H {
+        return;
+    }
+    let i = (y as usize) * (VIEW_W as usize) + (x as usize);
+    if i < mask.len() && alpha > mask[i] {
+        mask[i] = alpha;
+    }
+}
+
+fn apply_mask(c: &mut Canvas, mask: &[u8]) {
+    let cw = c.w;
+    let ch = c.h;
+    let mw = VIEW_W as usize;
+    let mh = VIEW_H as usize;
+    if mask.len() < mw.saturating_mul(mh) || cw == 0 || ch == 0 {
+        return;
+    }
+    let y_end = mh.min(ch);
+    let x_end = mw.min(cw);
+    for y in 0..y_end {
+        let row_m = y * mw;
+        let row_c = y * cw * 4;
+        for x in 0..x_end {
+            let a = mask[row_m + x];
+            if a == 0 {
+                continue;
+            }
+            let i = row_c + x * 4;
+            if a == 255 {
+                c.pixels[i] = 0;
+                c.pixels[i + 1] = 0;
+                c.pixels[i + 2] = 0;
+                c.pixels[i + 3] = 255;
+            } else {
+                let keep = u16::from(255 - a);
+                c.pixels[i] = ((u16::from(c.pixels[i]) * keep) / 255) as u8;
+                c.pixels[i + 1] = ((u16::from(c.pixels[i + 1]) * keep) / 255) as u8;
+                c.pixels[i + 2] = ((u16::from(c.pixels[i + 2]) * keep) / 255) as u8;
+                c.pixels[i + 3] = 255;
+            }
+        }
+    }
+}
+
+/// Neighbourhood → atlas frame. Unexplored center is always 15.
+fn shroud_frame_index(center: bool, edges: [bool; 4], corners: [bool; 4]) -> u8 {
+    if center {
+        return 15;
+    }
+
+    let mut corners = corners;
+    for i in 0..4 {
+        if edges[i] {
+            corners[i] = false;
+            corners[(i + 1) % 4] = false;
+        }
+    }
+
+    let edge_bits = pack4(edges);
+    let corner_bits = pack4(corners);
+    if corner_bits == 0 {
+        return edge_bits;
+    }
+    if edge_bits == 0 {
+        return CORNER_ONLY[usize::from(corner_bits)];
+    }
+
+    let edge_count = edges.iter().filter(|&&edge| edge).count();
+    match edge_count {
+        1 => single_edge_frame(edges, corners),
+        2 => adjacent_edge_frame(edges),
+        _ => edge_bits,
+    }
+}
+
+fn pack4(flags: [bool; 4]) -> u8 {
+    u8::from(flags[0])
+        | (u8::from(flags[1]) << 1)
+        | (u8::from(flags[2]) << 2)
+        | (u8::from(flags[3]) << 3)
+}
+
+fn single_edge_frame(mut edges: [bool; 4], mut corners: [bool; 4]) -> u8 {
+    let mut rot = 0usize;
+    while !edges[0] {
+        edges.rotate_left(1);
+        corners.rotate_left(1);
+        rot += 1;
+    }
+    let table = match (corners[2], corners[3]) {
+        (true, false) => EDGE_SE,
+        (false, true) => EDGE_SW,
+        (true, true) => EDGE_BOTH_SOUTH,
+        (false, false) => return pack4(edges),
+    };
+    table[rot & 3]
+}
+
+fn adjacent_edge_frame(mut edges: [bool; 4]) -> u8 {
+    let mut rot = 0usize;
+    while !(edges[0] && edges[1]) {
+        edges.rotate_left(1);
+        rot += 1;
+        if rot == 4 {
+            return pack4(edges);
+        }
+    }
+    ADJACENT_CORNER[rot]
+}
+
+fn load_shroud_frames(lib: &Library) -> Option<Vec<ShroudFrame>> {
+    if !lib.has(SHROUD_FILE) {
+        return None;
+    }
+    let bytes = lib.read(SHROUD_FILE).ok()?;
+    let shp = Shp::parse(&bytes).ok()?;
+    if shp.frame_count() <= SHROUD_FRAME_MAX || shp.width == 0 || shp.height == 0 {
+        return None;
+    }
+    let sheet_w = shp.width;
+    let sheet_h = shp.height;
+    let mut frames = Vec::with_capacity(SHROUD_FRAME_MAX + 1);
+    for index in 0..=SHROUD_FRAME_MAX {
+        let fr = shp.frame(index).ok()?;
+        let mut alphas = vec![0u8; sheet_w.saturating_mul(sheet_h)];
+        if fr.width > 0 && fr.height > 0 && fr.pixels.len() >= fr.width.saturating_mul(fr.height) {
+            for row in 0..fr.height {
+                let dy = fr.y + row as i32;
+                if dy < 0 || dy as usize >= sheet_h {
+                    continue;
+                }
+                for col in 0..fr.width {
+                    let dx = fr.x + col as i32;
+                    if dx < 0 || dx as usize >= sheet_w {
+                        continue;
+                    }
+                    let idx = fr.pixels[row * fr.width + col];
+                    let a = palette_fog_alpha(idx);
+                    if a != 0 {
+                        alphas[dy as usize * sheet_w + dx as usize] = a;
+                    }
+                }
+            }
+        }
+        if index == 15 {
+            seal_unexplored_frame(&mut alphas, sheet_w, sheet_h);
+        }
+        frames.push(ShroudFrame {
+            w: sheet_w as i32,
+            h: sheet_h as i32,
+            alphas,
+        });
+    }
+    Some(frames)
+}
+
+/// Palette → fog alpha. Index 0 / 254 clear; ≤2 black; ≥127 clear; else (idx−2)/125.
+fn palette_fog_alpha(idx: u8) -> u8 {
+    if idx == 0 || idx == 254 {
+        return 0;
+    }
+    if idx <= 2 {
+        return 255;
+    }
+    if idx >= 127 {
+        return 0;
+    }
+    let grey = (u32::from(idx) - 2) * 255 / 125;
+    (255u32.saturating_sub(grey.min(255))) as u8
+}
+
+fn seal_unexplored_frame(alphas: &mut [u8], width: usize, height: usize) {
+    if width == 0 || height == 0 || alphas.len() < width.saturating_mul(height) {
+        return;
+    }
+    let hw = width as f32 * 0.5;
+    let hh = height as f32 * 0.5;
+    let cx = width as f32 * 0.5;
+    let cy = height as f32 * 0.5;
+    let limit = 1.0 + 1.0 / hw.min(hh);
+    for y in 0..height {
+        let py = (y as f32 + 0.5 - cy) / hh;
+        for x in 0..width {
+            let px = (x as f32 + 0.5 - cx) / hw;
+            if px.abs() + py.abs() > limit {
+                continue;
+            }
+            alphas[y * width + x] = 255;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::library::Library;
+    use rera21_assets::map::Map;
+    use rera21_match::battle::{BattleResponse, BattleSession};
+    use serde_json::json;
+    use std::collections::BTreeMap;
+    use std::fs::{self, File};
+    use std::io::Write;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn push_u16(buf: &mut Vec<u8>, v: u16) {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn push_u32(buf: &mut Vec<u8>, v: u32) {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn td_mix(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        push_u16(&mut bytes, files.len() as u16);
+        let data_size: u32 = files.iter().map(|(_, p)| p.len() as u32).sum();
+        push_u32(&mut bytes, data_size);
+        let mut rel = 0u32;
+        for (name, payload) in files {
+            push_u32(&mut bytes, rera21_assets::mix::hash_filename(name));
+            push_u32(&mut bytes, rel);
+            push_u32(&mut bytes, payload.len() as u32);
+            rel = rel.saturating_add(payload.len() as u32);
+        }
+        for (_, payload) in files {
+            bytes.extend_from_slice(payload);
+        }
+        bytes
+    }
+
+    fn write_bytes(path: &std::path::Path, bytes: &[u8]) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        let mut f = File::create(path).unwrap();
+        f.write_all(bytes).unwrap();
+    }
+
+    fn temp_root(label: &str) -> PathBuf {
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut dir = std::env::temp_dir();
+        dir.push(format!("rera21-fog-{}-{}-{}", label, std::process::id(), n));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn test_lib() -> (PathBuf, Library) {
+        let root = temp_root("fog");
+        let nested = td_mix(&[("c.ini", b"1")]);
+        write_bytes(
+            &root.join("language.mix"),
+            &td_mix(&[("cache.mix", nested.as_slice())]),
+        );
+        write_bytes(
+            &root.join("ra2.mix"),
+            &td_mix(&[
+                ("cache.mix", nested.as_slice()),
+                ("load.mix", nested.as_slice()),
+                ("local.mix", nested.as_slice()),
+                ("neutral.mix", nested.as_slice()),
+                ("conquer.mix", nested.as_slice()),
+                ("generic.mix", nested.as_slice()),
+                ("isogen.mix", nested.as_slice()),
+                ("cameo.mix", nested.as_slice()),
+            ]),
+        );
+        write_bytes(&root.join("multi.mix"), &td_mix(&[("m.ini", b"1")]));
+        write_bytes(&root.join("isotem.pal"), &[0u8; 768]);
+        write_bytes(
+            &root.join("temperat.ini"),
+            b"[TileSet0000]\nFileName=clear\nTilesInSet=1\nSetName=Clear\n",
+        );
+        let lib = Library::open(std::slice::from_ref(&root), "ra2").expect("open");
+        (root, lib)
+    }
+
+    fn empty_land(lib: &Library) -> Terrain {
+        let map = Map {
+            width: 12,
+            height: 10,
+            theater: "TEMPERATE".into(),
+            local: [0, 0, 12, 10],
+            tiles: Vec::new(),
+            waypoints: BTreeMap::new(),
+            overlays: Vec::new(),
+        };
+        Terrain::load(lib, "ra2", map).expect("terrain")
+    }
+
+    fn shroud_state(player: (i32, i32), sight: u16) -> BattleResponse {
+        let mut session = BattleSession::new();
+        let body = json!({
+            "op": "start",
+            "profileId": "ra2",
+            "shroud": true,
+            "width": 12,
+            "height": 10,
+            "blocked": [],
+            "units": [
+                {"id": 1, "side": 0, "kind": 0, "x": player.0, "y": player.1, "hp": 100, "sight": sight},
+                {"id": 2, "side": 1, "kind": 0, "x": 11, "y": 9, "hp": 100}
+            ]
+        });
+        session.handle(&serde_json::to_vec(&body).unwrap())
+    }
+
+    fn px(c: &Canvas, x: usize, y: usize) -> [u8; 4] {
+        let i = (y * c.w + x) * 4;
+        [
+            c.pixels[i],
+            c.pixels[i + 1],
+            c.pixels[i + 2],
+            c.pixels[i + 3],
+        ]
+    }
+
+    fn cam_for_cell(land: &Terrain, x: i32, y: i32) -> (i32, i32) {
+        land.world(x, y)
+    }
+
+    /// Synthetic 60×30 shroud sheet: frames 0..=46 (+pad to 47).
+    fn synthetic_shroud_shp() -> Vec<u8> {
+        const W: i16 = 60;
+        const H: i16 = 30;
+        let n = (SHROUD_FRAME_MAX + 1) as i16;
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&0i16.to_le_bytes());
+        bytes.extend_from_slice(&W.to_le_bytes());
+        bytes.extend_from_slice(&H.to_le_bytes());
+        bytes.extend_from_slice(&n.to_le_bytes());
+        let header_end = 8 + (n as usize) * 24;
+        let mut payloads = Vec::new();
+        for frame in 0..n {
+            let pixels = synthetic_frame_pixels(frame as usize, W as usize, H as usize);
+            let offset = (header_end + payloads.len()) as i32;
+            bytes.extend_from_slice(&0i16.to_le_bytes());
+            bytes.extend_from_slice(&0i16.to_le_bytes());
+            bytes.extend_from_slice(&W.to_le_bytes());
+            bytes.extend_from_slice(&H.to_le_bytes());
+            bytes.push(1);
+            bytes.extend_from_slice(&[0, 0, 0]);
+            bytes.extend_from_slice(&0i32.to_le_bytes());
+            bytes.extend_from_slice(&0i32.to_le_bytes());
+            bytes.extend_from_slice(&offset.to_le_bytes());
+            payloads.extend_from_slice(&pixels);
+        }
+        bytes.extend_from_slice(&payloads);
+        bytes
+    }
+
+    fn synthetic_frame_pixels(frame: usize, w: usize, h: usize) -> Vec<u8> {
+        let mut px = vec![254u8; w * h];
+        match frame {
+            0 => {}
+            15 => px.fill(1),
+            // North edge: dark band on the top half, clear below — soft mid row.
+            1 => {
+                for y in 0..h {
+                    let idx = if y < h / 3 {
+                        1u8
+                    } else if y < (h * 2) / 3 {
+                        40u8
+                    } else {
+                        200u8
+                    };
+                    for x in 0..w {
+                        px[y * w + x] = idx;
+                    }
+                }
+            }
+            _ => {
+                // Mild partial so unused frames still decode.
+                for y in 0..h {
+                    for x in 0..w {
+                        px[y * w + x] = if (x + y) % 5 == 0 { 40 } else { 200 };
+                    }
+                }
+            }
+        }
+        px
+    }
+
+    fn test_lib_with_shroud() -> (PathBuf, Library) {
+        let (root, _) = test_lib();
+        write_bytes(&root.join(SHROUD_FILE), &synthetic_shroud_shp());
+        let lib = Library::open(std::slice::from_ref(&root), "ra2").expect("open");
+        (root, lib)
+    }
+
+    #[test]
+    fn no_vision_skips_and_leaves_canvas() {
+        let (root, lib) = test_lib();
+        let land = empty_land(&lib);
+        let mut fog = Fog::default();
+        let mut c = Canvas::new();
+        c.clear([40, 50, 60, 255]);
+        let state = BattleResponse::State {
+            tick: 0,
+            winner: None,
+            units: Box::new(Vec::new()),
+            credits: 0,
+            queue: Box::new(Vec::new()),
+            remaining: 0,
+            stock: false,
+            shots: Box::new(Vec::new()),
+            impacts: None,
+            catalog: Box::new(Vec::new()),
+            current: None,
+            queues: None,
+            power: rera21_match::battle::Power::default(),
+            depleted: Box::new(Vec::new()),
+            vision: None,
+            mission: None,
+            cargo: None,
+            controls: None,
+            deployed: None,
+            support: None,
+            descents: None,
+        };
+        fog.draw(&mut c, &land, (0, 0), &state);
+        assert_eq!(fog.rebuilds, 0);
+        assert!(fog.mask.is_empty());
+        assert_eq!(px(&c, 100, 100), [40, 50, 60, 255]);
+        assert_eq!(px(&c, 1200, 10), [40, 50, 60, 255]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn top_boundary_keeps_hud_and_can_fog_y0() {
+        let (root, lib) = test_lib();
+        let land = empty_land(&lib);
+        // Sight at bottom-left leaves the top of the map fogged.
+        let state = shroud_state((1, 8), 1);
+        assert!(matches!(
+            &state,
+            BattleResponse::State {
+                vision: Some(_),
+                ..
+            }
+        ));
+        let cam = cam_for_cell(&land, 2, 0);
+        let mut fog = Fog::default();
+        let mut c = Canvas::new();
+        c.clear([90, 80, 70, 255]);
+        // Sentinel HUD column.
+        for y in 0..960 {
+            let i = (y * c.w + 1200) * 4;
+            c.pixels[i..i + 4].copy_from_slice(&[1, 2, 3, 255]);
+        }
+        fog.draw(&mut c, &land, cam, &state);
+        assert!(fog.rebuilds >= 1);
+        // Top battle row must be dark somewhere (unexplored projects to view).
+        let mut top_dark = false;
+        for x in 0..(VIEW_W as usize) {
+            let p = px(&c, x, 0);
+            if p[0] < 40 && p[1] < 40 && p[2] < 40 {
+                top_dark = true;
+                break;
+            }
+        }
+        assert!(top_dark, "expected fog on top battle edge");
+        assert_eq!(px(&c, 1200, 0), [1, 2, 3, 255], "HUD must stay clear");
+        assert_eq!(px(&c, 1200, 480), [1, 2, 3, 255]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scroll_rebuilds_mask_and_shifts_fog() {
+        let (root, lib) = test_lib();
+        let land = empty_land(&lib);
+        let state = shroud_state((2, 2), 1);
+        let cam_a = cam_for_cell(&land, 2, 2);
+        let cam_b = (cam_a.0 + 120, cam_a.1 + 60);
+        let mut fog = Fog::default();
+        let mut c = Canvas::new();
+        c.clear([200, 200, 200, 255]);
+        fog.draw(&mut c, &land, cam_a, &state);
+        let first = fog.rebuilds;
+        let sample_a = px(&c, 556, 480);
+        c.clear([200, 200, 200, 255]);
+        fog.draw(&mut c, &land, cam_b, &state);
+        assert!(fog.rebuilds > first, "camera pan must rebuild mask");
+        let sample_b = px(&c, 556, 480);
+        // Center cell was explored under cam_a; after pan the same screen point
+        // looks at a different world cell and should not match the prior sample.
+        assert_ne!(sample_a, sample_b);
+        // Height cap is Terrain::max_z (load-time); Fog does not re-scan tiles.
+        assert_eq!(land.max_z(), 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mask_cache_reuses_same_vision_and_camera() {
+        let (root, lib) = test_lib();
+        let land = empty_land(&lib);
+        let state = shroud_state((3, 3), 2);
+        let cam = cam_for_cell(&land, 3, 3);
+        let mut fog = Fog::default();
+        let mut c = Canvas::new();
+        c.clear([30, 30, 30, 255]);
+        fog.draw(&mut c, &land, cam, &state);
+        let after_first = fog.rebuilds;
+        assert!(after_first >= 1);
+        let mask_snapshot = fog.mask.clone();
+        c.clear([30, 30, 30, 255]);
+        fog.draw(&mut c, &land, cam, &state);
+        assert_eq!(
+            fog.rebuilds, after_first,
+            "unchanged cam/revision must hit cache"
+        );
+        assert_eq!(fog.mask, mask_snapshot);
+        // Explored pocket under the camera must not be solid black.
+        let center = px(&c, 556, 480);
+        assert!(
+            center[0] + center[1] + center[2] > 0,
+            "explored cell must stay lit"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cell_screen_matches_terrain_iso_projection() {
+        let (root, lib) = test_lib();
+        let land = empty_land(&lib);
+        let cam = (40, -20);
+        // Empty map → z=0; same formula as `Terrain::world`: ((x-y)*30, (x+y)*15).
+        for (rx, ry) in [(0, 0), (2, 5), (7, 3), (11, 9)] {
+            let (wx, wy) = land.world(rx, ry);
+            assert_eq!(wx, (rx - ry) * HALF_W);
+            assert_eq!(wy, (rx + ry) * HALF_H);
+            let (sx, sy) = cell_screen(&land, rx, ry, cam);
+            assert_eq!(sx, wx - cam.0 + ORIGIN_X);
+            assert_eq!(sy, wy - cam.1 + ORIGIN_Y);
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn diamond_patch_keeps_opaque_core_and_soft_rim() {
+        let patch = diamond_patch();
+        assert!(patch.w > 0 && patch.h > 0);
+        assert_eq!(patch.alphas.len(), (patch.w as usize) * (patch.h as usize));
+        let core = patch.alphas[(patch.oy as usize) * (patch.w as usize) + (patch.ox as usize)];
+        assert_eq!(core, 255, "diamond center must be opaque");
+        let mut soft = 0u32;
+        let mut hard = 0u32;
+        for &a in &patch.alphas {
+            if a == 255 {
+                hard += 1;
+            } else if a > 0 {
+                soft += 1;
+            }
+        }
+        assert!(hard > 0, "need solid diamond body");
+        assert!(soft > 0, "soft rim alphas must remain");
+    }
+
+    #[test]
+    fn coplanar_bridge_is_skipped() {
+        let mut mask = vec![0u8; mask_len()];
+        let before = mask.clone();
+        // Flat east neighbour: Δsx=30, Δsy=15.
+        fill_height_bridge(
+            &mut mask,
+            (400, 400),
+            (400 + HALF_W, 400 + HALF_H),
+            BridgeAxis::East,
+        );
+        assert_eq!(mask, before, "coplanar east must not fill");
+        // Flat south neighbour: Δsx=-30, Δsy=15.
+        fill_height_bridge(
+            &mut mask,
+            (400, 400),
+            (400 - HALF_W, 400 + HALF_H),
+            BridgeAxis::South,
+        );
+        assert_eq!(mask, before, "coplanar south must not fill");
+        // Height gap (Δsy != 15) must still bridge.
+        fill_height_bridge(
+            &mut mask,
+            (400, 400),
+            (400 + HALF_W, 400 + HALF_H + 30),
+            BridgeAxis::East,
+        );
+        assert_ne!(mask, before, "cliff gap must seal");
+    }
+
+    #[test]
+    fn fog_new_loads_shroud_frames_and_default_falls_back() {
+        let (root, lib) = test_lib_with_shroud();
+        let fog = Fog::new(&lib);
+        let frames = fog.frames.as_ref().expect("shroud frames");
+        assert_eq!(frames.len(), SHROUD_FRAME_MAX + 1);
+        assert_eq!(frames[0].w, 60);
+        assert_eq!(frames[0].h, 30);
+        assert!(frames[0].alphas.iter().all(|&a| a == 0), "frame 0 clear");
+        assert!(
+            frames[15].alphas.iter().filter(|&&a| a == 255).count() > 100,
+            "frame 15 sealed black"
+        );
+        // Mid palette index 40 → partial fog alpha.
+        assert!(palette_fog_alpha(40) > 0 && palette_fog_alpha(40) < 255);
+        assert_eq!(palette_fog_alpha(0), 0);
+        assert_eq!(palette_fog_alpha(254), 0);
+        assert_eq!(palette_fog_alpha(1), 255);
+        assert_eq!(palette_fog_alpha(127), 0);
+        let fallback = Fog::default();
+        assert!(fallback.frames.is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fog_new_without_shroud_keeps_fallback() {
+        let (root, lib) = test_lib();
+        let fog = Fog::new(&lib);
+        assert!(fog.frames.is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shroud_frame_index_matches_neighbourhood_rules() {
+        assert_eq!(shroud_frame_index(true, [false; 4], [false; 4]), 15);
+        assert_eq!(shroud_frame_index(false, [false; 4], [false; 4]), 0);
+        assert_eq!(
+            shroud_frame_index(false, [true, false, false, false], [false; 4]),
+            1
+        );
+        assert_eq!(
+            shroud_frame_index(false, [false; 4], [true, true, true, true]),
+            46
+        );
+        // North+east claim NE; leftover SW → frame 18.
+        assert_eq!(
+            shroud_frame_index(false, [true, true, false, false], [true, true, true, true]),
+            18
+        );
+        // North edge + SE corner only → 16.
+        assert_eq!(
+            shroud_frame_index(
+                false,
+                [true, false, false, false],
+                [false, false, true, false]
+            ),
+            16
+        );
+    }
+
+    #[test]
+    fn shp_path_stamps_soft_edge_on_explored_border() {
+        let (root, lib) = test_lib_with_shroud();
+        let land = empty_land(&lib);
+        // Sight 1 around (2,2): neighbour cells stay explored with shrouded edges.
+        let state = shroud_state((2, 2), 1);
+        let cam = cam_for_cell(&land, 2, 2);
+        let mut fog = Fog::new(&lib);
+        assert!(fog.frames.is_some());
+        let mut c = Canvas::new();
+        c.clear([180, 180, 180, 255]);
+        fog.draw(&mut c, &land, cam, &state);
+        assert!(fog.rebuilds >= 1);
+        // Explored pocket stays lit at camera centre.
+        let center = px(&c, 556, 480);
+        assert!(
+            center[0] + center[1] + center[2] > 0,
+            "explored centre must stay lit"
+        );
+        // Mask must carry soft (non-0/255) alphas from edge frames somewhere.
+        let soft = fog.mask.iter().filter(|&&a| a > 0 && a < 255).count();
+        assert!(soft > 0, "SHP edge frames must leave soft mask alphas");
+        // Unexplored far from the pocket stays fully dark in the mask.
+        let dark = fog.mask.iter().filter(|&&a| a == 255).count();
+        assert!(dark > 0, "unexplored cells must seal opaque");
+        let _ = fs::remove_dir_all(&root);
+    }
+}

@@ -1,0 +1,489 @@
+//! Text INI reader for rules, maps, and theater tile-set tables.
+
+const MAX_INPUT: usize = 8 * 1024 * 1024;
+const MAX_SECTIONS: usize = 8192;
+const MAX_ENTRIES_TOTAL: usize = 200_000;
+const MAX_LINE: usize = 64 * 1024;
+const MAX_TILE_SETS: usize = 4096;
+
+/// One theater tile-set block with a running global tile index base.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TileSet {
+    pub first: usize,
+    pub count: usize,
+    pub file: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone)]
+struct Section {
+    name: String,
+    entries: Vec<(String, String)>,
+}
+
+/// Parsed INI document: ordered sections, case-insensitive lookup.
+#[derive(Debug, Clone, Default)]
+pub struct Ini {
+    sections: Vec<Section>,
+}
+
+impl Ini {
+    pub fn parse(data: &[u8]) -> Result<Self, String> {
+        if data.len() > MAX_INPUT {
+            return Err("ini input too large".into());
+        }
+
+        let text = decode_text(data);
+        let mut ini = Ini {
+            sections: Vec::new(),
+        };
+        let mut current: Option<usize> = None;
+        let mut entry_total = 0usize;
+
+        for raw_line in split_lines(&text) {
+            if raw_line.len() > MAX_LINE {
+                return Err("ini line too long".into());
+            }
+            let line = raw_line.trim_end_matches(['\r', '\n']);
+            if line.is_empty() {
+                continue;
+            }
+            if is_full_line_comment(line) {
+                continue;
+            }
+
+            let line = strip_section_trailing_comment(line);
+            if let Some(name) = parse_section_header(line) {
+                let name = unescape_token(name);
+                if name.len() > MAX_LINE {
+                    return Err("ini section name too long".into());
+                }
+                current = Some(ini.find_or_create_section(&name)?);
+                continue;
+            }
+
+            let Some((key_raw, value_raw, has_eq)) = parse_key_line(line) else {
+                continue;
+            };
+            let mut key = unescape_token(key_raw);
+            let value = if has_eq {
+                unescape_token(value_raw)
+            } else {
+                String::new()
+            };
+
+            let section_idx = match current {
+                Some(idx) => idx,
+                None => {
+                    // Keys before any section go into an empty-named root section.
+                    let idx = ini.find_or_create_section("")?;
+                    current = Some(idx);
+                    idx
+                }
+            };
+
+            let is_array = key.len() >= 2 && key.ends_with("[]");
+            if is_array {
+                key.truncate(key.len() - 2);
+            }
+            let is_plus = !is_array && key.ends_with('+');
+            if is_plus {
+                key.pop();
+            }
+            if key.is_empty() {
+                continue;
+            }
+
+            entry_total = entry_total
+                .checked_add(1)
+                .ok_or_else(|| "ini entry count overflow".to_string())?;
+            if entry_total > MAX_ENTRIES_TOTAL {
+                return Err("ini too many entries".into());
+            }
+
+            let section = &mut ini.sections[section_idx];
+            if is_array {
+                section.entries.push((key, value));
+            } else if is_plus {
+                match find_entry_index(&section.entries, &key) {
+                    Some(idx) => {
+                        let existing = &mut section.entries[idx].1;
+                        if existing.is_empty() {
+                            *existing = value;
+                        } else {
+                            existing.push(',');
+                            existing.push_str(&value);
+                        }
+                    }
+                    None => section.entries.push((key, value)),
+                }
+            } else {
+                match find_entry_index(&section.entries, &key) {
+                    Some(idx) => section.entries[idx].1 = value,
+                    None => section.entries.push((key, value)),
+                }
+            }
+        }
+
+        Ok(ini)
+    }
+
+    pub fn get(&self, section: &str, key: &str) -> Option<&str> {
+        let sec = self.find_section(section)?;
+        // Last matching key wins (covers overrides and repeated array keys).
+        sec.entries
+            .iter()
+            .rev()
+            .find(|(k, _)| eq_key(k, key))
+            .map(|(_, v)| v.as_str())
+    }
+
+    pub fn section(&self, name: &str) -> Option<&[(String, String)]> {
+        self.find_section(name).map(|sec| sec.entries.as_slice())
+    }
+
+    pub fn names(&self) -> impl Iterator<Item = &str> + '_ {
+        self.sections.iter().map(|sec| sec.name.as_str())
+    }
+
+    pub fn merge(&mut self, other: &Self) {
+        for other_sec in &other.sections {
+            let idx = match self
+                .sections
+                .iter()
+                .position(|sec| eq_key(&sec.name, &other_sec.name))
+            {
+                Some(idx) => idx,
+                None => {
+                    if self.sections.len() >= MAX_SECTIONS {
+                        return;
+                    }
+                    self.sections.push(Section {
+                        name: other_sec.name.clone(),
+                        entries: Vec::new(),
+                    });
+                    self.sections.len() - 1
+                }
+            };
+            let target = &mut self.sections[idx];
+            for (key, value) in &other_sec.entries {
+                match find_entry_index(&target.entries, key) {
+                    Some(at) => target.entries[at].1 = value.clone(),
+                    None => {
+                        if target.entries.len() >= MAX_ENTRIES_TOTAL {
+                            return;
+                        }
+                        target.entries.push((key.clone(), value.clone()));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Read `[TileSet0000]`, `[TileSet0001]`, … in numeric order and accumulate tile indices.
+    pub fn tile_sets(&self) -> Vec<TileSet> {
+        let mut indexed: Vec<(u32, &Section)> = Vec::new();
+        for sec in &self.sections {
+            if let Some(n) = parse_tile_set_index(&sec.name) {
+                indexed.push((n, sec));
+            }
+        }
+        indexed.sort_by_key(|(n, _)| *n);
+
+        let mut out = Vec::new();
+        let mut next_first: usize = 0;
+        for (_, sec) in indexed {
+            if out.len() >= MAX_TILE_SETS {
+                break;
+            }
+            let file = entry_get(sec, "FileName").unwrap_or("").to_string();
+            let name = entry_get(sec, "SetName").unwrap_or("").to_string();
+            let count = entry_get(sec, "TilesInSet")
+                .and_then(parse_usize_saturating)
+                .unwrap_or(0);
+            let first = next_first;
+            next_first = next_first.saturating_add(count);
+            out.push(TileSet {
+                first,
+                count,
+                file,
+                name,
+            });
+        }
+        out
+    }
+
+    fn find_section(&self, name: &str) -> Option<&Section> {
+        self.sections.iter().find(|sec| eq_key(&sec.name, name))
+    }
+
+    fn find_or_create_section(&mut self, name: &str) -> Result<usize, String> {
+        if let Some(idx) = self.sections.iter().position(|sec| eq_key(&sec.name, name)) {
+            return Ok(idx);
+        }
+        if self.sections.len() >= MAX_SECTIONS {
+            return Err("ini too many sections".into());
+        }
+        self.sections.push(Section {
+            name: name.to_string(),
+            entries: Vec::new(),
+        });
+        Ok(self.sections.len() - 1)
+    }
+}
+
+fn decode_text(data: &[u8]) -> String {
+    let bytes = if data.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        &data[3..]
+    } else {
+        data
+    };
+    // Lossy UTF-8 keeps every ASCII byte intact when multi-byte runs are invalid.
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn split_lines(text: &str) -> impl Iterator<Item = &str> {
+    text.split(&['\r', '\n'][..])
+        .filter(|line| !line.is_empty())
+}
+
+fn is_full_line_comment(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    trimmed.starts_with(';') || trimmed.starts_with('#')
+}
+
+fn strip_section_trailing_comment(line: &str) -> &str {
+    // `[Name] ; note` / `[Name] // note` / `[Name] # note` → `[Name]`
+    if !line.trim_start().starts_with('[') {
+        return line;
+    }
+    let Some(close) = line.find(']') else {
+        return line;
+    };
+    let after = &line[close + 1..];
+    let after_trim = after.trim_start();
+    if after_trim.starts_with(';') || after_trim.starts_with('#') || after_trim.starts_with("//") {
+        line[..close + 1].trim_end()
+    } else {
+        line
+    }
+}
+
+fn parse_section_header(line: &str) -> Option<&str> {
+    let line = line.trim();
+    if !line.starts_with('[') || !line.ends_with(']') {
+        return None;
+    }
+    Some(&line[1..line.len() - 1])
+}
+
+fn parse_key_line(line: &str) -> Option<(&str, &str, bool)> {
+    let line = line.trim();
+    if line.is_empty() || line.starts_with('[') {
+        return None;
+    }
+    if let Some(eq) = line.find('=') {
+        Some((&line[..eq], &line[eq + 1..], true))
+    } else {
+        Some((line, "", false))
+    }
+}
+
+fn unescape_token(raw: &str) -> String {
+    let value = raw.trim();
+    if is_quoted(value) {
+        return value[1..value.len() - 1].to_string();
+    }
+
+    let mut out = String::with_capacity(value.len());
+    let mut escaped = false;
+    for ch in value.chars() {
+        if escaped {
+            if ch == '\\' || ch == ';' || ch == '#' {
+                out.push(ch);
+            } else {
+                out.push('\\');
+                out.push(ch);
+            }
+            escaped = false;
+        } else if ch == ';' {
+            break;
+        } else if ch == '\\' {
+            escaped = true;
+        } else {
+            out.push(ch);
+        }
+    }
+    if escaped {
+        out.push('\\');
+    }
+    out.trim().to_string()
+}
+
+fn is_quoted(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() >= 2
+        && ((bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"')
+            || (bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\''))
+}
+
+fn eq_key(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
+}
+
+fn find_entry_index(entries: &[(String, String)], key: &str) -> Option<usize> {
+    entries.iter().position(|(k, _)| eq_key(k, key))
+}
+
+fn entry_get<'a>(sec: &'a Section, key: &str) -> Option<&'a str> {
+    sec.entries
+        .iter()
+        .rev()
+        .find(|(k, _)| eq_key(k, key))
+        .map(|(_, v)| v.as_str())
+}
+
+fn parse_tile_set_index(name: &str) -> Option<u32> {
+    let name = name.trim();
+    if name.len() < 8 || !name.as_bytes()[..7].eq_ignore_ascii_case(b"TileSet") {
+        return None;
+    }
+    let digits = &name[7..];
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u32>().ok()
+}
+
+fn parse_usize_saturating(raw: &str) -> Option<usize> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let mut n: usize = 0;
+    for b in raw.bytes() {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        n = n.saturating_mul(10).saturating_add(usize::from(b - b'0'));
+    }
+    Some(n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_sections_keys_comments_and_casefold() {
+        let text = b"\
+; header comment\n\
+[General]\n\
+Name=Alpha\n\
+Empty=\n\
+BareKey\n\
+Name=Beta\n\
+# hash comment\n\
+[Other] ; trailing\n\
+Value=1 ; inline\n\
+[general]\n\
+Extra=yes\n\
+";
+        let ini = Ini::parse(text).expect("parse");
+        assert_eq!(ini.names().collect::<Vec<_>>(), vec!["General", "Other"]);
+        assert_eq!(ini.get("GENERAL", "name"), Some("Beta"));
+        assert_eq!(ini.get("General", "Empty"), Some(""));
+        assert_eq!(ini.get("General", "BareKey"), Some(""));
+        assert_eq!(ini.get("General", "Extra"), Some("yes"));
+        assert_eq!(ini.get("Other", "Value"), Some("1"));
+        let pairs = ini.section("general").expect("section");
+        assert!(pairs.iter().any(|(k, v)| eq_key(k, "Extra") && v == "yes"));
+    }
+
+    #[test]
+    fn plus_keys_arrays_bom_and_tile_sets() {
+        let mut bytes = vec![0xEF, 0xBB, 0xBF];
+        bytes.extend_from_slice(
+            b"[List]\n\
+Item+=a\n\
+Item+=b\n\
+Tags[]=one\n\
+Tags[]=two\n\
+[TileSet0001]\n\
+FileName=b.tem\n\
+TilesInSet=2\n\
+SetName=Second\n\
+[TileSet0000]\n\
+FileName=a.tem\n\
+TilesInSet=3\n\
+SetName=First\n\
+",
+        );
+        let ini = Ini::parse(&bytes).expect("parse");
+        assert_eq!(ini.get("List", "Item"), Some("a,b"));
+        let list = ini.section("List").unwrap();
+        let tags: Vec<_> = list
+            .iter()
+            .filter(|(k, _)| eq_key(k, "Tags"))
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(tags, vec!["one", "two"]);
+
+        let sets = ini.tile_sets();
+        assert_eq!(sets.len(), 2);
+        assert_eq!(
+            sets[0],
+            TileSet {
+                first: 0,
+                count: 3,
+                file: "a.tem".into(),
+                name: "First".into(),
+            }
+        );
+        assert_eq!(
+            sets[1],
+            TileSet {
+                first: 3,
+                count: 2,
+                file: "b.tem".into(),
+                name: "Second".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn merge_overrides_and_preserves_order() {
+        let mut a = Ini::parse(b"[A]\nK=1\n[B]\nX=9\n").unwrap();
+        let b = Ini::parse(b"[A]\nK=2\nN=3\n[C]\nZ=0\n").unwrap();
+        a.merge(&b);
+        assert_eq!(a.names().collect::<Vec<_>>(), vec!["A", "B", "C"]);
+        assert_eq!(a.get("A", "K"), Some("2"));
+        assert_eq!(a.get("A", "N"), Some("3"));
+        assert_eq!(a.get("B", "X"), Some("9"));
+        assert_eq!(a.get("C", "Z"), Some("0"));
+    }
+
+    #[test]
+    fn truncated_empty_and_non_utf8_preserve_ascii() {
+        assert!(Ini::parse(b"").unwrap().names().next().is_none());
+        // Incomplete last line still yields the prior key; no panic.
+        let ini = Ini::parse(b"[S]\nOk=1\nBroken").unwrap();
+        assert_eq!(ini.get("S", "Ok"), Some("1"));
+        assert_eq!(ini.get("S", "Broken"), Some(""));
+
+        // Invalid UTF-8 trail after ASCII must not wipe the key/value ASCII.
+        let mut data = b"[S]\nKey=".to_vec();
+        data.extend_from_slice(&[0xE4, 0x00]); // truncated multi-byte then NUL-ish ascii area
+        data.extend_from_slice(b"Tail\n");
+        let ini = Ini::parse(&data).unwrap();
+        let value = ini.get("S", "Key").expect("value");
+        assert!(value.contains("Tail"), "ascii tail kept: {value:?}");
+        assert!(ini.get("S", "Key").is_some());
+    }
+
+    #[test]
+    fn rejects_oversized_input() {
+        let huge = vec![b'A'; MAX_INPUT + 1];
+        assert_eq!(Ini::parse(&huge).unwrap_err(), "ini input too large");
+    }
+}

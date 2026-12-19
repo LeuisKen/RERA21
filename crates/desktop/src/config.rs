@@ -1,0 +1,720 @@
+//! CLI / environment configuration for the native desktop binary.
+
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process;
+
+const DEFAULT_MAP: &str = "XMP29U2.map";
+const DEFAULT_PROFILE: &str = "yuri";
+const DEFAULT_SPEED: u32 = 6;
+const DEFAULT_FACTION: u8 = 0;
+const MAX_SPEED: u32 = 9;
+const MAX_FACTION: u8 = 2;
+
+/// One skirmish seat: human (row 0, `cpu == 0`) or AI / closed.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct Seat {
+    /// 0 off (or human on row 0), 1 easy, 2 medium, 3 hard.
+    pub cpu: u8,
+    /// 0 America .. 9 Yuri, 10 random.
+    pub country: u8,
+    /// 0..7 fixed colors, 8 random.
+    pub color: u8,
+    /// 0 random, 1..8 start locations.
+    pub start: u8,
+    /// 0 none, 1..4 teams.
+    pub team: u8,
+}
+
+/// Skirmish setup shared by the menu and battle start.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Setup {
+    pub credits: u32,
+    pub unit_count: u8,
+    /// Setup checkboxes: [0] short/quick game (wired), [1] MCV redeploy,
+    /// [2] crates, [3] superweapons, [4] ally-build. Only [0] reaches StartRequest.
+    pub flags: [bool; 5],
+    pub rows: [Seat; 8],
+}
+
+impl Default for Setup {
+    fn default() -> Self {
+        let mut rows = [Seat::default(); 8];
+        // TODO(compat): unsaved player defaults fix country=America and color=blue.
+        // Full replacement needs persisted last-used country/color (and whether a
+        // missing prefs file should still force America/blue vs profile defaults).
+        rows[0] = Seat {
+            cpu: 0,
+            country: 0,
+            color: 0,
+            start: 0,
+            team: 0,
+        };
+        // Seat 1: medium CPU, random country / color; remaining seats closed.
+        rows[1] = Seat {
+            cpu: 2,
+            country: 10,
+            color: 8,
+            start: 0,
+            team: 0,
+        };
+        Self {
+            credits: 10_000,
+            unit_count: 10,
+            // TODO(compat): flags[1..=4] (MCV redeploy / crates / superweapons /
+            // ally-build) stay menu-only; do not treat them as battle-effective.
+            flags: [true; 5],
+            rows,
+        }
+    }
+}
+
+impl Setup {
+    /// Map setup row → raw owner side: 0→0, 1→1, 2..=7→4..=9.
+    pub fn side_for_row(row: usize) -> u8 {
+        match row {
+            0 => 0,
+            1 => 1,
+            2..=7 => (row as u8).saturating_add(2),
+            _ => 0,
+        }
+    }
+
+    /// Resolved 0..7 color index per raw side (length 10). Closed seats stay `None`.
+    ///
+    /// Fixed colors are claimed first so an earlier random seat cannot take a
+    /// later fixed pick; conflicts and random seats then fill leftover colors
+    /// in ascending order.
+    pub fn resolved_colors(&self) -> [Option<u8>; 10] {
+        let mut out = [None; 10];
+        let mut used = [false; 8];
+        let mut pending = [false; 8];
+
+        for (row, seat) in self.rows.iter().enumerate() {
+            if !seat_active(row, *seat) {
+                continue;
+            }
+            let side = usize::from(Self::side_for_row(row));
+            if side >= out.len() {
+                continue;
+            }
+            if seat.color < 8 {
+                let color = usize::from(seat.color);
+                if !used[color] {
+                    used[color] = true;
+                    out[side] = Some(seat.color);
+                } else {
+                    pending[row] = true;
+                }
+            } else {
+                pending[row] = true;
+            }
+        }
+
+        // TODO(compat): random/conflict seats take ascending leftover color indices.
+        // Full replacement needs the recorded random-color draw order, conflict
+        // policy when a fixed pick collides, and whether closed seats reserve hues.
+        let mut next = 0usize;
+        for (row, _) in self.rows.iter().enumerate() {
+            if !pending[row] {
+                continue;
+            }
+            let side = usize::from(Self::side_for_row(row));
+            if side >= out.len() {
+                continue;
+            }
+            while next < used.len() && used[next] {
+                next = next.saturating_add(1);
+            }
+            if next >= used.len() {
+                break;
+            }
+            used[next] = true;
+            out[side] = Some(next as u8);
+            next = next.saturating_add(1);
+        }
+        out
+    }
+
+    /// True when `side` shares a non-zero team with the human seat (or is side 0).
+    /// Test-only helper for seat/team assertions; production paths use sim diplomacy.
+    #[cfg(test)]
+    pub fn allied_to_player(&self, side: u8) -> bool {
+        if side == 0 {
+            return true;
+        }
+        let player_team = self.rows[0].team;
+        if player_team == 0 {
+            return false;
+        }
+        for (row, seat) in self.rows.iter().enumerate() {
+            if !seat_active(row, *seat) {
+                continue;
+            }
+            if Self::side_for_row(row) == side {
+                return seat.team == player_team;
+            }
+        }
+        false
+    }
+}
+
+fn seat_active(row: usize, seat: Seat) -> bool {
+    row == 0 || seat.cpu > 0
+}
+
+/// Map CLI faction side 0/1/2 onto chief seat country America / Russia / Yuri.
+fn chief_country_for_faction(faction: u8) -> u8 {
+    match faction {
+        0 => 0,
+        1 => 4,
+        2 => 9,
+        _ => 0,
+    }
+}
+
+/// Parsed launch configuration for the desktop shell.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Config {
+    pub roots: Vec<PathBuf>,
+    pub profile: String,
+    pub map: String,
+    pub campaign: bool,
+    pub faction: u8,
+    pub speed: u32,
+    pub direct: bool,
+    pub frames: Option<u32>,
+    pub snapshot: Option<PathBuf>,
+    pub script: Option<PathBuf>,
+    pub setup: Setup,
+}
+
+impl Config {
+    /// Parse process arguments and asset roots (`--assets` / `RERA21_ASSETS` / defaults).
+    pub fn parse() -> Result<Self, String> {
+        parse_from(env::args().skip(1), env::var_os("RERA21_ASSETS"))
+    }
+}
+
+fn parse_from(
+    args: impl IntoIterator<Item = String>,
+    assets_env: Option<std::ffi::OsString>,
+) -> Result<Config, String> {
+    let mut profile = DEFAULT_PROFILE.to_string();
+    let mut map = DEFAULT_MAP.to_string();
+    let mut campaign = false;
+    let mut faction = DEFAULT_FACTION;
+    let mut speed = DEFAULT_SPEED;
+    let mut direct = false;
+    let mut frames = None;
+    let mut snapshot = None;
+    let mut script = None;
+    let mut setup = Setup::default();
+    let mut assets = Vec::new();
+
+    let args: Vec<String> = args.into_iter().collect();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        match arg {
+            "-h" | "--help" => {
+                print_help();
+                process::exit(0);
+            }
+            "--campaign" => campaign = true,
+            "--direct" => direct = true,
+            "--assets" => {
+                i += 1;
+                let dir = args
+                    .get(i)
+                    .ok_or_else(|| "missing --assets value".to_string())?;
+                assets.push(parse_assets_dir(dir)?);
+            }
+            flag if flag.starts_with("--assets=") => {
+                assets.push(parse_assets_dir(&flag["--assets=".len()..])?);
+            }
+            "--profile" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "missing --profile value".to_string())?;
+                profile = parse_profile(value)?;
+            }
+            flag if flag.starts_with("--profile=") => {
+                profile = parse_profile(&flag["--profile=".len()..])?;
+            }
+            "--map" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "missing --map value".to_string())?;
+                map = parse_map(value)?;
+            }
+            flag if flag.starts_with("--map=") => {
+                map = parse_map(&flag["--map=".len()..])?;
+            }
+            "--speed" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "missing --speed value".to_string())?;
+                speed = parse_speed(value)?;
+            }
+            flag if flag.starts_with("--speed=") => {
+                speed = parse_speed(&flag["--speed=".len()..])?;
+            }
+            "--faction" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "missing --faction value".to_string())?;
+                faction = parse_faction(value)?;
+            }
+            flag if flag.starts_with("--faction=") => {
+                faction = parse_faction(&flag["--faction=".len()..])?;
+            }
+            "--frames" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "missing --frames value".to_string())?;
+                frames = Some(parse_u32(value, "--frames")?);
+            }
+            flag if flag.starts_with("--frames=") => {
+                frames = Some(parse_u32(&flag["--frames=".len()..], "--frames")?);
+            }
+            "--snapshot" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "missing --snapshot value".to_string())?;
+                snapshot = Some(parse_path_value(value, "--snapshot")?);
+            }
+            flag if flag.starts_with("--snapshot=") => {
+                snapshot = Some(parse_path_value(
+                    &flag["--snapshot=".len()..],
+                    "--snapshot",
+                )?);
+            }
+            "--script" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "missing --script value".to_string())?;
+                script = Some(parse_path_value(value, "--script")?);
+            }
+            flag if flag.starts_with("--script=") => {
+                script = Some(parse_path_value(&flag["--script=".len()..], "--script")?);
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown option '{other}'"));
+            }
+            other => {
+                return Err(format!("unexpected argument '{other}'"));
+            }
+        }
+        i += 1;
+    }
+
+    let roots = resolve_roots(&assets, assets_env)?;
+    setup.rows[0].country = chief_country_for_faction(faction);
+    Ok(Config {
+        roots,
+        profile,
+        map,
+        campaign,
+        faction,
+        speed,
+        direct,
+        frames,
+        snapshot,
+        script,
+        setup,
+    })
+}
+
+fn resolve_roots(
+    cli_assets: &[PathBuf],
+    assets_env: Option<std::ffi::OsString>,
+) -> Result<Vec<PathBuf>, String> {
+    if !cli_assets.is_empty() {
+        return Ok(cli_assets.to_vec());
+    }
+    if let Some(raw) = assets_env {
+        let paths: Vec<PathBuf> = env::split_paths(&raw)
+            .filter(|p| !p.as_os_str().is_empty())
+            .collect();
+        if paths.is_empty() {
+            return Err("RERA21_ASSETS is empty".into());
+        }
+        let existing: Vec<PathBuf> = paths.into_iter().filter(|p| is_existing_dir(p)).collect();
+        if existing.is_empty() {
+            return Err("RERA21_ASSETS has no existing directories".into());
+        }
+        return Ok(existing);
+    }
+    let defaults = default_roots();
+    if defaults.is_empty() {
+        return Err(
+            "no asset roots: pass --assets DIR, set RERA21_ASSETS, or provide ./assets|./game"
+                .into(),
+        );
+    }
+    Ok(defaults)
+}
+
+fn default_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let mut push = |path: PathBuf| {
+        if is_existing_dir(&path) && !roots.iter().any(|p| p == &path) {
+            roots.push(path);
+        }
+    };
+    // Relative cwd probes from the card; never hard-code machine-absolute paths.
+    push(PathBuf::from("./assets"));
+    push(PathBuf::from("./game"));
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            push(dir.join("assets"));
+            push(dir.join("game"));
+        }
+    }
+    roots
+}
+
+fn is_existing_dir(path: &Path) -> bool {
+    match fs::metadata(path) {
+        Ok(meta) => meta.is_dir(),
+        Err(_) => false,
+    }
+}
+
+fn parse_assets_dir(value: &str) -> Result<PathBuf, String> {
+    if value.is_empty() || value.starts_with('-') {
+        return Err(format!("invalid --assets value '{value}'"));
+    }
+    let path = PathBuf::from(value);
+    if !is_existing_dir(&path) {
+        return Err(format!("--assets directory not found: {value}"));
+    }
+    Ok(path)
+}
+
+fn parse_profile(value: &str) -> Result<String, String> {
+    match value {
+        "yuri" | "ra2" => Ok(value.to_string()),
+        _ => Err(format!("unknown profile '{value}' (use yuri or ra2)")),
+    }
+}
+
+fn parse_map(value: &str) -> Result<String, String> {
+    if value.is_empty() || value.starts_with('-') {
+        return Err(format!("invalid --map value '{value}'"));
+    }
+    Ok(value.to_string())
+}
+
+fn parse_speed(value: &str) -> Result<u32, String> {
+    let speed = parse_u32(value, "--speed")?;
+    if speed > MAX_SPEED {
+        return Err(format!("--speed must be 0..{MAX_SPEED}, got {speed}"));
+    }
+    Ok(speed)
+}
+
+fn parse_faction(value: &str) -> Result<u8, String> {
+    let faction = parse_u32(value, "--faction")?;
+    if faction > u32::from(MAX_FACTION) {
+        return Err(format!("--faction must be 0..{MAX_FACTION}, got {faction}"));
+    }
+    Ok(faction as u8)
+}
+
+fn parse_u32(value: &str, flag: &str) -> Result<u32, String> {
+    value
+        .parse::<u32>()
+        .map_err(|_| format!("invalid {flag} value '{value}'"))
+}
+
+fn parse_path_value(value: &str, flag: &str) -> Result<PathBuf, String> {
+    if value.is_empty() || value.starts_with('-') {
+        return Err(format!("invalid {flag} value '{value}'"));
+    }
+    Ok(PathBuf::from(value))
+}
+
+fn print_help() {
+    println!(
+        "\
+rera21-desktop — native Red Alert 2 / Yuri's Revenge shell
+
+Options:
+  --assets DIR          Asset root (repeatable). Overrides RERA21_ASSETS.
+  --profile yuri|ra2    Rules pack (default: yuri)
+  --map NAME            Map file (default: {DEFAULT_MAP})
+  --campaign            Treat map as a campaign mission
+  --direct              Skip the menu and start immediately
+  --speed N             Playback gear 0..{MAX_SPEED} (default: {DEFAULT_SPEED})
+  --faction N           Player side 0..{MAX_FACTION} (default: {DEFAULT_FACTION})
+  --frames N            Exit after N presented frames
+  --snapshot PATH       Write a PNG snapshot path when frames complete
+  --script PATH         Optional scripted input path
+  -h, --help            Show this help
+
+Asset roots (first match wins):
+  1. repeated --assets DIR
+  2. RERA21_ASSETS (std::env::split_paths)
+  3. existing ./assets, ./game, and assets/game beside the executable
+"
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn temp_dir(label: &str) -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut dir = env::temp_dir();
+        dir.push(format!("rera21-config-{}-{}-{}", label, process::id(), n));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn defaults_with_explicit_assets() {
+        let root = temp_dir("defaults");
+        let cfg = parse_from(args(&["--assets", root.to_str().unwrap()]), None).unwrap();
+        assert_eq!(cfg.roots, vec![root]);
+        assert_eq!(cfg.profile, "yuri");
+        assert_eq!(cfg.map, "XMP29U2.map");
+        assert!(!cfg.campaign);
+        assert!(!cfg.direct);
+        assert_eq!(cfg.faction, 0);
+        assert_eq!(cfg.speed, 6);
+        assert_eq!(cfg.frames, None);
+        assert_eq!(cfg.snapshot, None);
+        assert_eq!(cfg.script, None);
+        assert_eq!(cfg.setup.credits, 10_000);
+        assert_eq!(cfg.setup.unit_count, 10);
+        assert_eq!(cfg.setup.flags, [true; 5]);
+        assert_eq!(cfg.setup.rows[0].country, 0);
+        assert_eq!(cfg.setup.rows[0].color, 0);
+        assert_eq!(cfg.setup.rows[0].cpu, 0);
+        assert_eq!(cfg.setup.rows[1].cpu, 2);
+        assert_eq!(cfg.setup.rows[1].country, 10);
+        for seat in &cfg.setup.rows[2..] {
+            assert_eq!(seat.cpu, 0);
+        }
+    }
+
+    #[test]
+    fn setup_default_matches_skirmish_seed() {
+        let setup = Setup::default();
+        assert_eq!(setup.credits, 10_000);
+        assert_eq!(setup.unit_count, 10);
+        assert_eq!(setup.flags, [true; 5]);
+        assert_eq!(
+            setup.rows[0],
+            Seat {
+                cpu: 0,
+                country: 0,
+                color: 0,
+                start: 0,
+                team: 0,
+            }
+        );
+        // Unsaved lobby: first computer is medium; remaining seats stay closed.
+        assert_eq!(setup.rows[1].cpu, 2);
+        assert_eq!(setup.rows[1].country, 10);
+        assert_eq!(setup.rows[1].color, 8);
+        assert_eq!(setup.rows[2], Seat::default());
+        assert_eq!(setup.rows[7], Seat::default());
+        for seat in &setup.rows[2..] {
+            assert_eq!(seat.cpu, 0);
+        }
+    }
+
+    #[test]
+    fn faction_sets_chief_country_to_america_russia_or_yuri() {
+        let root = temp_dir("faction-country");
+        let root_s = root.to_str().unwrap().to_string();
+        let allied = parse_from(args(&["--assets", &root_s, "--faction", "0"]), None).unwrap();
+        assert_eq!(allied.faction, 0);
+        assert_eq!(allied.setup.rows[0].country, 0);
+        let soviet = parse_from(args(&["--assets", &root_s, "--faction=1"]), None).unwrap();
+        assert_eq!(soviet.faction, 1);
+        assert_eq!(soviet.setup.rows[0].country, 4);
+        let yuri = parse_from(args(&["--assets", &root_s, "--faction", "2"]), None).unwrap();
+        assert_eq!(yuri.faction, 2);
+        assert_eq!(yuri.setup.rows[0].country, 9);
+        // Other seats and setup fields stay on defaults.
+        assert_eq!(yuri.setup.rows[1].cpu, 2);
+        assert_eq!(yuri.setup.rows[1].country, 10);
+        assert_eq!(yuri.setup.credits, 10_000);
+        assert_eq!(yuri.speed, 6);
+    }
+
+    #[test]
+    fn repeated_assets_and_flags() {
+        let a = temp_dir("a");
+        let b = temp_dir("b");
+        let cfg = parse_from(
+            args(&[
+                "--assets",
+                a.to_str().unwrap(),
+                "--assets",
+                b.to_str().unwrap(),
+                "--profile=ra2",
+                "--map",
+                "SOV01T.map",
+                "--campaign",
+                "--direct",
+                "--speed=3",
+                "--faction",
+                "2",
+                "--frames=12",
+                "--snapshot",
+                "out.png",
+                "--script=play.txt",
+            ]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(cfg.roots, vec![a, b]);
+        assert_eq!(cfg.profile, "ra2");
+        assert_eq!(cfg.map, "SOV01T.map");
+        assert!(cfg.campaign);
+        assert!(cfg.direct);
+        assert_eq!(cfg.speed, 3);
+        assert_eq!(cfg.faction, 2);
+        assert_eq!(cfg.setup.rows[0].country, 9);
+        assert_eq!(cfg.frames, Some(12));
+        assert_eq!(cfg.snapshot.as_deref(), Some(Path::new("out.png")));
+        assert_eq!(cfg.script.as_deref(), Some(Path::new("play.txt")));
+    }
+
+    #[test]
+    fn assets_env_split_paths_when_cli_omitted() {
+        let a = temp_dir("env-a");
+        let b = temp_dir("env-b");
+        let joined = env::join_paths([a.as_os_str(), b.as_os_str()]).unwrap();
+        let cfg = parse_from(args(&[]), Some(joined)).unwrap();
+        assert_eq!(cfg.roots, vec![a, b]);
+    }
+
+    #[test]
+    fn cli_assets_override_env() {
+        let cli = temp_dir("cli");
+        let env_root = temp_dir("env");
+        let joined = env::join_paths([env_root.as_os_str()]).unwrap();
+        let cfg = parse_from(args(&["--assets", cli.to_str().unwrap()]), Some(joined)).unwrap();
+        assert_eq!(cfg.roots, vec![cli]);
+    }
+
+    #[test]
+    fn rejects_illegal_values() {
+        let root = temp_dir("bad");
+        let root_s = root.to_str().unwrap().to_string();
+        assert!(parse_from(args(&["--profile", "nope"]), None).is_err());
+        assert!(parse_from(args(&["--speed", "10"]), None).is_err());
+        assert!(parse_from(args(&["--faction=3"]), None).is_err());
+        assert!(parse_from(args(&["--assets", "/no/such/rera21-assets"]), None).is_err());
+        assert!(parse_from(args(&["--assets"]), None).is_err());
+        assert!(parse_from(args(&["--frames", "-1"]), None).is_err());
+        assert!(parse_from(args(&["--mystery"]), None).is_err());
+        assert!(parse_from(args(&["orphan"]), None).is_err());
+        assert!(parse_from(args(&["--speed", "0", "--assets", &root_s]), None).is_ok());
+        assert!(parse_from(args(&["--speed", "9", "--assets", &root_s]), None).is_ok());
+        assert!(parse_from(args(&["--faction", "0", "--assets", &root_s]), None).is_ok());
+        assert!(parse_from(args(&["--faction", "2", "--assets", &root_s]), None).is_ok());
+    }
+
+    #[test]
+    fn speed_nine_is_accepted_local_extreme() {
+        let root = temp_dir("speed-nine");
+        let root_s = root.to_str().unwrap().to_string();
+        let cfg = parse_from(args(&["--assets", &root_s, "--speed=9"]), None).unwrap();
+        assert_eq!(cfg.speed, 9);
+        let maxed = parse_from(args(&["--assets", &root_s, "--speed", "9"]), None).unwrap();
+        assert_eq!(maxed.speed, 9);
+    }
+
+    #[test]
+    fn empty_env_assets_errors() {
+        let err = parse_from(args(&[]), Some(std::ffi::OsString::new())).unwrap_err();
+        assert!(err.contains("RERA21_ASSETS"));
+    }
+
+    #[test]
+    fn side_for_row_maps_human_first_cpu_and_extra_seats() {
+        assert_eq!(Setup::side_for_row(0), 0);
+        assert_eq!(Setup::side_for_row(1), 1);
+        assert_eq!(Setup::side_for_row(2), 4);
+        assert_eq!(Setup::side_for_row(3), 5);
+        assert_eq!(Setup::side_for_row(7), 9);
+        assert_eq!(Setup::side_for_row(99), 0);
+    }
+
+    #[test]
+    fn resolved_colors_skip_closed_reserve_fixed_then_fill_random() {
+        let mut setup = Setup::default();
+        // Closed row 2 must stay None even with a leftover color value.
+        setup.rows[2].color = 3;
+        setup.rows[2].cpu = 0;
+
+        let colors = setup.resolved_colors();
+        assert_eq!(colors[0], Some(0));
+        assert_eq!(colors[1], Some(1)); // random seat takes first free after fixed 0
+        assert_eq!(colors[2], None);
+        assert_eq!(colors[3], None);
+        assert_eq!(colors[4], None);
+
+        // Later fixed color 3 must survive an earlier random seat.
+        setup.rows[0].color = 8;
+        setup.rows[1].cpu = 1;
+        setup.rows[1].color = 3;
+        let colors = setup.resolved_colors();
+        assert_eq!(colors[1], Some(3));
+        assert_eq!(colors[0], Some(0));
+        assert_ne!(colors[0], Some(3));
+
+        // Conflict on a fixed color: first seat keeps it, later seat gets leftover.
+        setup.rows[0].color = 2;
+        setup.rows[1].color = 2;
+        setup.rows[3].cpu = 2;
+        setup.rows[3].color = 8;
+        let colors = setup.resolved_colors();
+        assert_eq!(colors[0], Some(2));
+        assert_eq!(colors[1], Some(0));
+        assert_eq!(colors[5], Some(1)); // row 3 → side 5
+        assert_eq!(colors[4], None); // closed row 2 → side 4
+    }
+
+    #[test]
+    fn allied_to_player_requires_matching_nonzero_team() {
+        let mut setup = Setup::default();
+        setup.rows[0].team = 0;
+        setup.rows[1].team = 1;
+        assert!(setup.allied_to_player(0));
+        assert!(!setup.allied_to_player(1));
+
+        setup.rows[0].team = 2;
+        setup.rows[1].team = 2;
+        assert!(setup.allied_to_player(1));
+
+        setup.rows[1].team = 3;
+        assert!(!setup.allied_to_player(1));
+        // Closed / unused sides are never allies.
+        assert!(!setup.allied_to_player(4));
+        assert!(!setup.allied_to_player(3));
+    }
+}

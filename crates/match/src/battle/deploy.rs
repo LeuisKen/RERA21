@@ -1,0 +1,1785 @@
+//! MCV deploy / undeploy for the V2 JSON battle surface.
+//! Rule-driven: known MCVs expand via `DeploysInto` into yards / war factories;
+//! packing follows the building's `UndeploysInto` (no bidirectional pair required).
+//! Relies on `Battle::morph_unit` for atomic occupancy; configures after success.
+
+use std::collections::HashMap;
+
+use super::factory::{self, Factory};
+use super::{Battle, Rules, Techno, UnitMeta, configure_techno};
+
+const SIDE_PLAYER: u8 = 0;
+const KIND_VEHICLE: u8 = 1;
+const KIND_BUILDING: u8 = 2;
+/// Skirmish AI MCV parking search when the current cell cannot expand.
+const AI_DEPLOY_RADIUS: i32 = 12;
+
+/// Known mobile construction vehicles that may expand via `DeploysInto`.
+const ALLOWED_MCVS: &[&str] = &["AMCV", "SMCV", "PCV"];
+
+/// Construction yards (4×4) and war factories (5×3) that custom maps may target.
+const ALLOWED_STRUCTURES: &[&str] = &["GACNST", "NACNST", "YACNST", "GAWEAP", "NAWEAP", "YAWEAP"];
+
+/// Hardcoded yard ids when a techno entry is missing from rules.
+/// TODO(compat): drop once every living structure always resolves a techno.
+const FALLBACK_CONYARD_IDS: &[&str] = &["GACNST", "NACNST", "YACNST"];
+
+/// Deploy or undeploy a living player MCV / construction yard.
+/// On success: morph, then reconfigure, set mobility, refresh factory.
+/// Failures leave battle / meta / factory unchanged.
+pub(super) fn try_deploy(
+    battle: &mut Battle,
+    rules: &Rules,
+    factory: &mut Factory,
+    meta: &mut HashMap<u32, UnitMeta>,
+    id: u32,
+) -> Result<(), &'static str> {
+    if battle.winner().is_some() {
+        return Err("invalid_request");
+    }
+    let unit = battle
+        .units()
+        .iter()
+        .find(|u| u.id == id)
+        .copied()
+        .ok_or("invalid_request")?;
+    if unit.side != SIDE_PLAYER || unit.hp <= 0 {
+        return Err("invalid_request");
+    }
+    let type_id = meta
+        .get(&id)
+        .and_then(|m| m.type_id.as_deref())
+        .ok_or("invalid_request")?;
+    let from = rules.get(type_id).ok_or("invalid_request")?;
+    let plan = resolve_pair(from, rules).ok_or("invalid_request")?;
+
+    // Packing up while expanding or a structure/unit job is queued is forbidden.
+    if !plan.deploying {
+        if battle.buildup(id).is_some() {
+            return Err("busy");
+        }
+        let (_, current, _) = factory.view();
+        if current.is_some() {
+            return Err("busy");
+        }
+    }
+
+    let old_max = meta
+        .get(&id)
+        .and_then(|m| m.max_hp)
+        .filter(|&v| v > 0)
+        .unwrap_or(from.strength)
+        .max(1);
+    let new_max = plan.target.strength.max(1);
+    let new_hp = scale_morph_hp(unit.hp, old_max, new_max);
+    let (w, h) = factory::techno_foundation(plan.target);
+    let (nx, ny) = if plan.deploying {
+        (unit.x.saturating_sub(1), unit.y.saturating_sub(1))
+    } else {
+        (unit.x.saturating_add(1), unit.y.saturating_add(1))
+    };
+
+    if !battle.morph_unit(id, nx, ny, plan.target.kind, new_hp, w, h) {
+        return Err("cannot_place");
+    }
+
+    meta.insert(
+        id,
+        UnitMeta {
+            type_id: Some(plan.target.id.clone()),
+            max_hp: Some(new_max),
+            sight: Some(plan.target.sight),
+        },
+    );
+    let _ = configure_techno(battle, id, plan.target);
+    let _ = battle.set_mobility(id, plan.target.mobility);
+    if plan.deploying {
+        let _ = battle.begin_buildup(id, rules.buildup_ticks);
+    }
+    factory.refresh(battle, rules, meta);
+    Ok(())
+}
+
+/// Configured skirmish AI: expand the first idle BaseUnit with `DeploysInto` when this
+/// side has no construction yard. Never touches the player [`Factory`].
+///
+/// On a free cell: morph via [`Battle::deploy_ai_base`], then meta / configure / mobility.
+/// When blocked: issue [`Battle::ai_move_for`] toward a nearer legal parking cell (radius
+/// 1..=12); later idle ticks retry. Does not teleport.
+pub(super) fn deploy_idle_ai(
+    b: &mut Battle,
+    rules: &Rules,
+    meta: &mut HashMap<u32, UnitMeta>,
+    side: u8,
+) {
+    if !b.skirmish_configured() || side == SIDE_PLAYER || !b.is_combatant(side) {
+        return;
+    }
+    if side_has_construction_yard(b, rules, meta, side) {
+        return;
+    }
+
+    let Some((id, vx, vy, from_key, into_key)) = find_idle_base_unit(b, rules, meta, side) else {
+        return;
+    };
+    let Some(from) = rules.get(&from_key) else {
+        return;
+    };
+    let Some(target) = rules.get(&into_key) else {
+        return;
+    };
+    if target.kind != KIND_BUILDING {
+        return;
+    }
+
+    let (w, h) = factory::techno_foundation(target);
+    let Some(unit) = b.units().iter().find(|u| u.id == id).copied() else {
+        return;
+    };
+    if unit.hp <= 0 || unit.side != side || unit.kind != KIND_VEHICLE {
+        return;
+    }
+
+    let old_max = meta
+        .get(&id)
+        .and_then(|m| m.max_hp)
+        .filter(|&v| v > 0)
+        .unwrap_or(from.strength)
+        .max(1);
+    let new_max = target.strength.max(1);
+    let new_hp = scale_morph_hp(unit.hp, old_max, new_max);
+
+    if b.can_deploy_ai_at(side, id, vx, vy, w, h) {
+        if !b.deploy_ai_base(side, id, new_hp, w, h) {
+            return;
+        }
+        meta.insert(
+            id,
+            UnitMeta {
+                type_id: Some(target.id.clone()),
+                max_hp: Some(new_max),
+                sight: Some(target.sight),
+            },
+        );
+        let _ = configure_techno(b, id, target);
+        let _ = b.set_mobility(id, target.mobility);
+        let _ = b.begin_buildup(id, rules.buildup_ticks);
+        return;
+    }
+
+    // TODO(compat): deploy animation / move-task sequencing not wired; idle retry only.
+    if let Some((nx, ny)) = find_ai_deploy_parking(b, side, id, (vx, vy), (w, h)) {
+        b.ai_move_for(side, &[id], nx, ny);
+    }
+}
+
+/// First living idle BaseUnit on `side` with a non-empty `DeploysInto` target.
+fn find_idle_base_unit(
+    b: &Battle,
+    rules: &Rules,
+    meta: &HashMap<u32, UnitMeta>,
+    side: u8,
+) -> Option<(u32, i32, i32, String, String)> {
+    for unit in b.units() {
+        if unit.side != side || unit.hp <= 0 || unit.kind != KIND_VEHICLE {
+            continue;
+        }
+        if !b.order_idle(unit.id) {
+            continue;
+        }
+        let Some(tid) = meta.get(&unit.id).and_then(|m| m.type_id.as_deref()) else {
+            continue;
+        };
+        if !is_base_unit(rules, tid) {
+            continue;
+        }
+        let Some(from) = rules.get(tid) else {
+            continue;
+        };
+        if from.deploys_into.is_empty() {
+            continue;
+        }
+        return Some((
+            unit.id,
+            unit.x,
+            unit.y,
+            from.id.clone(),
+            from.deploys_into.clone(),
+        ));
+    }
+    None
+}
+
+fn side_has_construction_yard(
+    b: &Battle,
+    rules: &Rules,
+    meta: &HashMap<u32, UnitMeta>,
+    side: u8,
+) -> bool {
+    for unit in b.units() {
+        if unit.side != side || unit.hp <= 0 || unit.kind != KIND_BUILDING {
+            continue;
+        }
+        let Some(tid) = meta.get(&unit.id).and_then(|m| m.type_id.as_deref()) else {
+            continue;
+        };
+        if is_construction_yard(rules, tid) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_construction_yard(rules: &Rules, type_id: &str) -> bool {
+    if let Some(t) = rules.get(type_id) {
+        return t.construction_yard;
+    }
+    // TODO(compat): hardcoded yard ids when techno entry is missing.
+    FALLBACK_CONYARD_IDS.iter().any(|&id| eq_id(type_id, id))
+}
+
+fn is_base_unit(rules: &Rules, type_id: &str) -> bool {
+    rules.base_units.iter().any(|id| eq_id(id, type_id))
+}
+
+/// First parking cell on rings 1..=12 where an AI yard would fit.
+///
+/// Visit order matches RadialTileFinder for a 1×1 foundation: each Chebyshev
+/// ring walks max-y right-to-left, then max-x top-to-bottom (excluding the
+/// corner already visited), then min-y left-to-right (excluding max-x), then
+/// min-x bottom-to-top (excluding both corners). Returns the first probe that
+/// passes [`Battle::can_deploy_ai_at`]; does not prefer same-ring min(y, x).
+fn find_ai_deploy_parking(
+    b: &Battle,
+    side: u8,
+    id: u32,
+    (ox, oy): (i32, i32),
+    (w, h): (i32, i32),
+) -> Option<(i32, i32)> {
+    for r in 1..=AI_DEPLOY_RADIUS {
+        let Some(min_rx) = ox.checked_sub(r) else {
+            continue;
+        };
+        let Some(max_rx) = ox.checked_add(r) else {
+            continue;
+        };
+        let Some(min_ry) = oy.checked_sub(r) else {
+            continue;
+        };
+        let Some(max_ry) = oy.checked_add(r) else {
+            continue;
+        };
+
+        // max-y edge: rx = max_rx … min_rx
+        let mut rx = max_rx;
+        loop {
+            if b.can_deploy_ai_at(side, id, rx, max_ry, w, h) {
+                return Some((rx, max_ry));
+            }
+            if rx == min_rx {
+                break;
+            }
+            rx -= 1;
+        }
+        // max-x edge: ry = max_ry-1 … min_ry
+        let mut ry = max_ry - 1;
+        loop {
+            if b.can_deploy_ai_at(side, id, max_rx, ry, w, h) {
+                return Some((max_rx, ry));
+            }
+            if ry == min_ry {
+                break;
+            }
+            ry -= 1;
+        }
+        // min-y edge: rx = min_rx … max_rx-1
+        rx = min_rx;
+        while rx < max_rx {
+            if b.can_deploy_ai_at(side, id, rx, min_ry, w, h) {
+                return Some((rx, min_ry));
+            }
+            rx += 1;
+        }
+        // min-x edge: ry = min_ry+1 … max_ry-1
+        ry = min_ry + 1;
+        while ry < max_ry {
+            if b.can_deploy_ai_at(side, id, min_rx, ry, w, h) {
+                return Some((min_rx, ry));
+            }
+            ry += 1;
+        }
+    }
+    None
+}
+
+struct DeployPlan<'a> {
+    target: &'a Techno,
+    /// `true` = vehicle → building (expand); `false` = building → vehicle (pack).
+    deploying: bool,
+}
+
+fn resolve_pair<'a>(from: &'a Techno, rules: &'a Rules) -> Option<DeployPlan<'a>> {
+    // Expand: known MCV → `DeploysInto` target (no reverse-link required).
+    if !from.deploys_into.is_empty() {
+        if !is_allowed_mcv(&from.id) || from.kind != KIND_VEHICLE {
+            return None;
+        }
+        let target = rules.get(&from.deploys_into)?;
+        if target.kind != KIND_BUILDING || !is_allowed_structure(&target.id) {
+            return None;
+        }
+        return Some(DeployPlan {
+            target,
+            deploying: true,
+        });
+    }
+    // Pack: structure → its `UndeploysInto` (empty forbidden; may differ from deployer).
+    if !from.undeploys_into.is_empty() {
+        if !is_allowed_structure(&from.id) || from.kind != KIND_BUILDING {
+            return None;
+        }
+        let target = rules.get(&from.undeploys_into)?;
+        if target.kind != KIND_VEHICLE || !is_allowed_mcv(&target.id) {
+            return None;
+        }
+        return Some(DeployPlan {
+            target,
+            deploying: false,
+        });
+    }
+    None
+}
+
+fn is_allowed_mcv(id: &str) -> bool {
+    ALLOWED_MCVS.iter().any(|&v| eq_id(id, v))
+}
+
+fn is_allowed_structure(id: &str) -> bool {
+    ALLOWED_STRUCTURES.iter().any(|&s| eq_id(id, s))
+}
+
+fn eq_id(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
+}
+
+fn scale_morph_hp(hp: i32, old_max: i32, new_max: i32) -> i32 {
+    if hp <= 0 {
+        return 0;
+    }
+    if old_max <= 0 || new_max <= 0 {
+        return hp.max(1);
+    }
+    let scaled = (i64::from(hp) * i64::from(new_max)) / i64::from(old_max);
+    scaled.clamp(1, i64::from(new_max)) as i32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::battle::{BattleResponse, BattleSession};
+    use crate::rules::Sections;
+    use rera21_sim::battle::Unit;
+    use serde_json::json;
+    use std::collections::BTreeMap;
+
+    fn handle(session: &mut BattleSession, value: &serde_json::Value) -> BattleResponse {
+        session.handle(&serde_json::to_vec(value).unwrap())
+    }
+
+    fn deploy_rules() -> Sections {
+        let mut sections: Sections = BTreeMap::new();
+        sections.insert(
+            "VehicleTypes".into(),
+            vec![
+                ("0".into(), "AMCV".into()),
+                ("1".into(), "SMCV".into()),
+                ("2".into(), "PCV".into()),
+                ("3".into(), "HTK".into()),
+            ],
+        );
+        sections.insert(
+            "BuildingTypes".into(),
+            vec![
+                ("0".into(), "GACNST".into()),
+                ("1".into(), "NACNST".into()),
+                ("2".into(), "YACNST".into()),
+            ],
+        );
+        // Paired MCV↔yard entries keep DeploysInto / UndeploysInto mutual.
+        // Owner/Cost/TechLevel mirror factory fixtures so build gates stay usable.
+        sections.insert(
+            "AMCV".into(),
+            vec![
+                ("Strength".into(), "1000".into()),
+                ("Cost".into(), "5000".into()),
+                ("Speed".into(), "4".into()),
+                ("Sight".into(), "6".into()),
+                ("Armor".into(), "light".into()),
+                (
+                    "Owner".into(),
+                    "British,French,Germans,Americans,Alliance".into(),
+                ),
+                ("TechLevel".into(), "-1".into()),
+                ("DeploysInto".into(), "GACNST".into()),
+            ],
+        );
+        sections.insert(
+            "GACNST".into(),
+            vec![
+                ("Strength".into(), "1000".into()),
+                ("Cost".into(), "5000".into()),
+                ("Power".into(), "0".into()),
+                ("Sight".into(), "8".into()),
+                ("Armor".into(), "concrete".into()),
+                ("Factory".into(), "BuildingType".into()),
+                ("ConstructionYard".into(), "yes".into()),
+                (
+                    "Owner".into(),
+                    "British,French,Germans,Americans,Alliance".into(),
+                ),
+                ("TechLevel".into(), "-1".into()),
+                ("UndeploysInto".into(), "AMCV".into()),
+            ],
+        );
+        sections.insert(
+            "SMCV".into(),
+            vec![
+                ("Strength".into(), "1000".into()),
+                ("Cost".into(), "5000".into()),
+                ("Speed".into(), "4".into()),
+                ("Sight".into(), "6".into()),
+                ("Armor".into(), "light".into()),
+                (
+                    "Owner".into(),
+                    "Russians,Confederation,Africans,Arabs,Latin".into(),
+                ),
+                ("TechLevel".into(), "-1".into()),
+                ("DeploysInto".into(), "NACNST".into()),
+            ],
+        );
+        sections.insert(
+            "NACNST".into(),
+            vec![
+                ("Strength".into(), "1000".into()),
+                ("Cost".into(), "5000".into()),
+                ("Power".into(), "0".into()),
+                ("Sight".into(), "8".into()),
+                ("Armor".into(), "concrete".into()),
+                ("Factory".into(), "BuildingType".into()),
+                ("ConstructionYard".into(), "yes".into()),
+                (
+                    "Owner".into(),
+                    "Russians,Confederation,Africans,Arabs,Latin".into(),
+                ),
+                ("TechLevel".into(), "-1".into()),
+                ("UndeploysInto".into(), "SMCV".into()),
+            ],
+        );
+        sections.insert(
+            "PCV".into(),
+            vec![
+                ("Strength".into(), "1000".into()),
+                ("Cost".into(), "5000".into()),
+                ("Speed".into(), "4".into()),
+                ("Sight".into(), "6".into()),
+                ("Armor".into(), "light".into()),
+                ("Owner".into(), "YuriCountry,Yuri".into()),
+                ("TechLevel".into(), "-1".into()),
+                ("DeploysInto".into(), "YACNST".into()),
+            ],
+        );
+        sections.insert(
+            "YACNST".into(),
+            vec![
+                ("Strength".into(), "1000".into()),
+                ("Cost".into(), "5000".into()),
+                ("Power".into(), "0".into()),
+                ("Sight".into(), "8".into()),
+                ("Armor".into(), "concrete".into()),
+                ("Factory".into(), "BuildingType".into()),
+                ("ConstructionYard".into(), "yes".into()),
+                ("Owner".into(), "YuriCountry,Yuri".into()),
+                ("TechLevel".into(), "-1".into()),
+                ("UndeploysInto".into(), "PCV".into()),
+            ],
+        );
+        sections.insert(
+            "HTK".into(),
+            vec![
+                ("Strength".into(), "300".into()),
+                ("Speed".into(), "6".into()),
+                ("Sight".into(), "6".into()),
+                ("Armor".into(), "heavy".into()),
+            ],
+        );
+        sections
+    }
+
+    fn start_with_mcv(baseline_hp: i32) -> serde_json::Value {
+        // MCV at (3,3) → yard origin (2,2) covering 4×4 inside a 10×10 open map.
+        // `baseline_hp` is kind-1 DTO scale (240 = full Strength).
+        json!({
+            "op": "start",
+            "profileId": "ra2",
+            "width": 10,
+            "height": 10,
+            "blocked": [],
+            "faction": 0,
+            "rules": deploy_rules(),
+            "types": { "1": "AMCV", "2": "HTK" },
+            "units": [
+                {"id": 1, "side": 0, "kind": 1, "x": 3, "y": 3, "hp": baseline_hp},
+                {"id": 2, "side": 1, "kind": 1, "x": 9, "y": 9, "hp": 240}
+            ]
+        })
+    }
+
+    fn start_with_yard(baseline_hp: i32) -> serde_json::Value {
+        // Yard top-left (2,2) for 4×4; `baseline_hp` is kind-2 DTO scale (800 = full).
+        json!({
+            "op": "start",
+            "profileId": "ra2",
+            "width": 10,
+            "height": 10,
+            "blocked": [],
+            "faction": 0,
+            "rules": deploy_rules(),
+            "types": { "1": "GACNST", "2": "HTK" },
+            "units": [
+                {"id": 1, "side": 0, "kind": 2, "x": 2, "y": 2, "hp": baseline_hp},
+                {"id": 2, "side": 1, "kind": 1, "x": 9, "y": 9, "hp": 240}
+            ]
+        })
+    }
+
+    #[test]
+    fn scale_morph_hp_preserves_ratio() {
+        assert_eq!(scale_morph_hp(500, 1000, 1000), 500);
+        assert_eq!(scale_morph_hp(500, 1000, 2000), 1000);
+        assert_eq!(scale_morph_hp(1, 1000, 1000), 1);
+        assert_eq!(scale_morph_hp(1000, 1000, 1000), 1000);
+    }
+
+    #[test]
+    fn deploy_amcv_succeeds_and_round_trips() {
+        let mut session = BattleSession::new();
+        let started = handle(&mut session, &start_with_mcv(240));
+        let BattleResponse::State { units, .. } = started else {
+            panic!("expected state, got {started:?}");
+        };
+        let mcv = units.iter().find(|u| u.id == 1).unwrap();
+        assert_eq!(mcv.type_id.as_deref(), Some("AMCV"));
+        assert_eq!((mcv.x, mcv.y), (3, 3));
+        assert_eq!(mcv.hp, 1000);
+
+        let deployed = handle(&mut session, &json!({"op": "deploy", "id": 1}));
+        let BattleResponse::State { units, .. } = deployed else {
+            panic!("expected state, got {deployed:?}");
+        };
+        let yard = units.iter().find(|u| u.id == 1).unwrap();
+        assert_eq!(yard.type_id.as_deref(), Some("GACNST"));
+        assert_eq!(yard.kind, 2);
+        assert_eq!((yard.x, yard.y), (2, 2));
+        assert_eq!(yard.side, 0);
+        assert_eq!(yard.hp, 1000);
+        assert_eq!(yard.max_hp, Some(1000));
+        assert_eq!(yard.sight, Some(8));
+
+        let packed = handle(&mut session, &json!({"op": "deploy", "id": 1}));
+        let BattleResponse::State { units, .. } = packed else {
+            panic!("expected state, got {packed:?}");
+        };
+        let mcv = units.iter().find(|u| u.id == 1).unwrap();
+        assert_eq!(mcv.type_id.as_deref(), Some("AMCV"));
+        assert_eq!(mcv.kind, 1);
+        assert_eq!((mcv.x, mcv.y), (3, 3));
+        assert_eq!(mcv.hp, 1000);
+    }
+
+    #[test]
+    fn deploy_preserves_hp_ratio() {
+        let mut session = BattleSession::new();
+        // Baseline kind-1 hp 240 → Strength 1000; half baseline 120 → 500.
+        handle(&mut session, &start_with_mcv(120));
+        let before = handle(&mut session, &json!({"op": "state"}));
+        let BattleResponse::State { units, .. } = before else {
+            panic!("expected state");
+        };
+        let hp_before = units.iter().find(|u| u.id == 1).unwrap().hp;
+        assert_eq!(hp_before, 500);
+
+        let deployed = handle(&mut session, &json!({"op": "deploy", "id": 1}));
+        let BattleResponse::State { units, .. } = deployed else {
+            panic!("expected state, got {deployed:?}");
+        };
+        let yard = units.iter().find(|u| u.id == 1).unwrap();
+        assert_eq!(yard.hp, 500);
+        assert_eq!(yard.max_hp, Some(1000));
+    }
+
+    #[test]
+    fn deploy_rejects_bad_id_without_mutating() {
+        let mut session = BattleSession::new();
+        handle(&mut session, &start_with_mcv(240));
+        let before = handle(&mut session, &json!({"op": "state"}));
+        assert_eq!(
+            handle(&mut session, &json!({"op": "deploy", "id": 99})),
+            BattleResponse::error("invalid_request")
+        );
+        assert_eq!(
+            handle(&mut session, &json!({"op": "deploy", "id": 2})),
+            BattleResponse::error("invalid_request")
+        );
+        assert_eq!(handle(&mut session, &json!({"op": "state"})), before);
+    }
+
+    #[test]
+    fn deploy_fails_when_footprint_blocked() {
+        let mut session = BattleSession::new();
+        // Block one cell of the would-be 4×4 at (2,2)-(5,5); index = y * width + x.
+        let mut body = start_with_mcv(240);
+        body["blocked"] = json!([2 * 10 + 4]); // (4,2)
+        handle(&mut session, &body);
+        let before = handle(&mut session, &json!({"op": "state"}));
+        assert_eq!(
+            handle(&mut session, &json!({"op": "deploy", "id": 1})),
+            BattleResponse::error("cannot_place")
+        );
+        assert_eq!(handle(&mut session, &json!({"op": "state"})), before);
+    }
+
+    #[test]
+    fn undeploy_rejects_while_build_job_pending() {
+        let mut session = BattleSession::new();
+        let mut body = start_with_yard(800);
+        let mut rules = deploy_rules();
+        rules
+            .get_mut("BuildingTypes")
+            .unwrap()
+            .push(("3".into(), "GAPOWR".into()));
+        // Allied power card aligned with factory / Node deploy fixtures.
+        rules.insert(
+            "GAPOWR".into(),
+            vec![
+                ("Strength".into(), "750".into()),
+                ("Cost".into(), "800".into()),
+                ("Power".into(), "200".into()),
+                ("Sight".into(), "4".into()),
+                (
+                    "Owner".into(),
+                    "British,French,Germans,Americans,Alliance".into(),
+                ),
+                ("Prerequisite".into(), "GACNST".into()),
+                ("TechLevel".into(), "1".into()),
+                ("BuildCat".into(), "Power".into()),
+            ],
+        );
+        body["rules"] = json!(rules);
+        handle(&mut session, &body);
+        let built = handle(&mut session, &json!({"op": "build", "typeId": "GAPOWR"}));
+        assert!(
+            matches!(built, BattleResponse::State { .. }),
+            "build should start: {built:?}"
+        );
+        let before = handle(&mut session, &json!({"op": "state"}));
+        let BattleResponse::State { current, units, .. } = &before else {
+            panic!("expected state");
+        };
+        assert!(current.is_some());
+        assert_eq!(
+            units.iter().find(|u| u.id == 1).unwrap().type_id.as_deref(),
+            Some("GACNST")
+        );
+        assert_eq!(
+            handle(&mut session, &json!({"op": "deploy", "id": 1})),
+            BattleResponse::error("busy")
+        );
+        assert_eq!(handle(&mut session, &json!({"op": "state"})), before);
+    }
+
+    #[test]
+    fn non_pair_type_rejects_deploy() {
+        let mut session = BattleSession::new();
+        let body = json!({
+            "op": "start",
+            "profileId": "ra2",
+            "width": 10,
+            "height": 10,
+            "blocked": [],
+            "faction": 0,
+            "rules": deploy_rules(),
+            "types": { "1": "HTK", "2": "HTK" },
+            "units": [
+                {"id": 1, "side": 0, "kind": 1, "x": 3, "y": 3, "hp": 240},
+                {"id": 2, "side": 1, "kind": 1, "x": 9, "y": 9, "hp": 240}
+            ]
+        });
+        handle(&mut session, &body);
+        let before = handle(&mut session, &json!({"op": "state"}));
+        assert_eq!(
+            handle(&mut session, &json!({"op": "deploy", "id": 1})),
+            BattleResponse::error("invalid_request")
+        );
+        assert_eq!(handle(&mut session, &json!({"op": "state"})), before);
+    }
+
+    /// Custom map: AMCV expands into GAWEAP without a reverse `UndeploysInto` match.
+    fn one_way_weap_rules() -> Sections {
+        let mut sections: Sections = BTreeMap::new();
+        sections.insert(
+            "VehicleTypes".into(),
+            vec![
+                ("0".into(), "AMCV".into()),
+                ("1".into(), "SMCV".into()),
+                ("2".into(), "HTK".into()),
+            ],
+        );
+        sections.insert("BuildingTypes".into(), vec![("0".into(), "GAWEAP".into())]);
+        sections.insert(
+            "AMCV".into(),
+            vec![
+                ("Strength".into(), "1000".into()),
+                ("Cost".into(), "5000".into()),
+                ("Speed".into(), "4".into()),
+                ("Sight".into(), "6".into()),
+                ("Armor".into(), "light".into()),
+                (
+                    "Owner".into(),
+                    "British,French,Germans,Americans,Alliance".into(),
+                ),
+                ("TechLevel".into(), "-1".into()),
+                ("DeploysInto".into(), "GAWEAP".into()),
+            ],
+        );
+        // Pack target differs from deployer — one-way expand must still succeed.
+        sections.insert(
+            "GAWEAP".into(),
+            vec![
+                ("Strength".into(), "1000".into()),
+                ("Cost".into(), "2000".into()),
+                ("Power".into(), "-30".into()),
+                ("Sight".into(), "4".into()),
+                ("Armor".into(), "concrete".into()),
+                ("Factory".into(), "UnitType".into()),
+                (
+                    "Owner".into(),
+                    "British,French,Germans,Americans,Alliance".into(),
+                ),
+                ("TechLevel".into(), "2".into()),
+                ("UndeploysInto".into(), "SMCV".into()),
+            ],
+        );
+        sections.insert(
+            "SMCV".into(),
+            vec![
+                ("Strength".into(), "1000".into()),
+                ("Cost".into(), "5000".into()),
+                ("Speed".into(), "4".into()),
+                ("Sight".into(), "6".into()),
+                ("Armor".into(), "light".into()),
+                (
+                    "Owner".into(),
+                    "Russians,Confederation,Africans,Arabs,Latin".into(),
+                ),
+                ("TechLevel".into(), "-1".into()),
+            ],
+        );
+        sections.insert(
+            "HTK".into(),
+            vec![
+                ("Strength".into(), "300".into()),
+                ("Speed".into(), "6".into()),
+                ("Sight".into(), "6".into()),
+                ("Armor".into(), "heavy".into()),
+            ],
+        );
+        sections
+    }
+
+    /// PCV may expand into NACNST; packing follows NACNST → SMCV.
+    fn asymmetric_pcv_nacnst_rules() -> Sections {
+        let mut sections: Sections = BTreeMap::new();
+        sections.insert(
+            "VehicleTypes".into(),
+            vec![
+                ("0".into(), "PCV".into()),
+                ("1".into(), "SMCV".into()),
+                ("2".into(), "HTK".into()),
+            ],
+        );
+        sections.insert("BuildingTypes".into(), vec![("0".into(), "NACNST".into())]);
+        sections.insert(
+            "PCV".into(),
+            vec![
+                ("Strength".into(), "1000".into()),
+                ("Cost".into(), "5000".into()),
+                ("Speed".into(), "4".into()),
+                ("Sight".into(), "6".into()),
+                ("Armor".into(), "light".into()),
+                ("Owner".into(), "YuriCountry,Yuri".into()),
+                ("TechLevel".into(), "-1".into()),
+                ("DeploysInto".into(), "NACNST".into()),
+            ],
+        );
+        sections.insert(
+            "NACNST".into(),
+            vec![
+                ("Strength".into(), "1000".into()),
+                ("Cost".into(), "5000".into()),
+                ("Power".into(), "0".into()),
+                ("Sight".into(), "8".into()),
+                ("Armor".into(), "concrete".into()),
+                ("Factory".into(), "BuildingType".into()),
+                ("ConstructionYard".into(), "yes".into()),
+                (
+                    "Owner".into(),
+                    "Russians,Confederation,Africans,Arabs,Latin".into(),
+                ),
+                ("TechLevel".into(), "-1".into()),
+                ("UndeploysInto".into(), "SMCV".into()),
+            ],
+        );
+        sections.insert(
+            "SMCV".into(),
+            vec![
+                ("Strength".into(), "1000".into()),
+                ("Cost".into(), "5000".into()),
+                ("Speed".into(), "4".into()),
+                ("Sight".into(), "6".into()),
+                ("Armor".into(), "light".into()),
+                (
+                    "Owner".into(),
+                    "Russians,Confederation,Africans,Arabs,Latin".into(),
+                ),
+                ("TechLevel".into(), "-1".into()),
+            ],
+        );
+        sections.insert(
+            "HTK".into(),
+            vec![
+                ("Strength".into(), "300".into()),
+                ("Speed".into(), "6".into()),
+                ("Sight".into(), "6".into()),
+                ("Armor".into(), "heavy".into()),
+            ],
+        );
+        sections
+    }
+
+    #[test]
+    fn one_way_deploy_ignores_missing_reverse_link() {
+        let mut session = BattleSession::new();
+        let body = json!({
+            "op": "start",
+            "profileId": "ra2",
+            "width": 12,
+            "height": 12,
+            "blocked": [],
+            "faction": 0,
+            "rules": one_way_weap_rules(),
+            "types": { "1": "AMCV", "2": "HTK" },
+            "units": [
+                {"id": 1, "side": 0, "kind": 1, "x": 3, "y": 3, "hp": 240},
+                {"id": 2, "side": 1, "kind": 1, "x": 11, "y": 11, "hp": 240}
+            ]
+        });
+        handle(&mut session, &body);
+        let deployed = handle(&mut session, &json!({"op": "deploy", "id": 1}));
+        let BattleResponse::State { units, .. } = deployed else {
+            panic!("expected state, got {deployed:?}");
+        };
+        let weap = units.iter().find(|u| u.id == 1).unwrap();
+        assert_eq!(weap.type_id.as_deref(), Some("GAWEAP"));
+        assert_eq!(weap.kind, 2);
+        assert_eq!((weap.x, weap.y), (2, 2));
+    }
+
+    #[test]
+    fn asymmetric_undeploy_follows_building_undeploys_into() {
+        let mut session = BattleSession::new();
+        let body = json!({
+            "op": "start",
+            "profileId": "ra2",
+            "width": 10,
+            "height": 10,
+            "blocked": [],
+            "faction": 2,
+            "rules": asymmetric_pcv_nacnst_rules(),
+            "types": { "1": "PCV", "2": "HTK" },
+            "units": [
+                {"id": 1, "side": 0, "kind": 1, "x": 3, "y": 3, "hp": 240},
+                {"id": 2, "side": 1, "kind": 1, "x": 9, "y": 9, "hp": 240}
+            ]
+        });
+        handle(&mut session, &body);
+        let deployed = handle(&mut session, &json!({"op": "deploy", "id": 1}));
+        let BattleResponse::State { units, .. } = deployed else {
+            panic!("expected state, got {deployed:?}");
+        };
+        assert_eq!(
+            units.iter().find(|u| u.id == 1).unwrap().type_id.as_deref(),
+            Some("NACNST")
+        );
+
+        let packed = handle(&mut session, &json!({"op": "deploy", "id": 1}));
+        let BattleResponse::State { units, .. } = packed else {
+            panic!("expected state, got {packed:?}");
+        };
+        let mcv = units.iter().find(|u| u.id == 1).unwrap();
+        assert_eq!(mcv.type_id.as_deref(), Some("SMCV"));
+        assert_eq!(mcv.kind, 1);
+        assert_eq!((mcv.x, mcv.y), (3, 3));
+    }
+
+    #[test]
+    fn war_factory_deploy_uses_5x3_occupancy() {
+        let mut session = BattleSession::new();
+        // (6,2) sits in a 5×3 at (2,2) but outside a 4×4 — proves foundation width.
+        let body = json!({
+            "op": "start",
+            "profileId": "ra2",
+            "width": 12,
+            "height": 12,
+            "blocked": [2 * 12 + 6],
+            "faction": 0,
+            "rules": one_way_weap_rules(),
+            "types": { "1": "AMCV", "2": "HTK" },
+            "units": [
+                {"id": 1, "side": 0, "kind": 1, "x": 3, "y": 3, "hp": 240},
+                {"id": 2, "side": 1, "kind": 1, "x": 11, "y": 11, "hp": 240}
+            ]
+        });
+        handle(&mut session, &body);
+        let before = handle(&mut session, &json!({"op": "state"}));
+        assert_eq!(
+            handle(&mut session, &json!({"op": "deploy", "id": 1})),
+            BattleResponse::error("cannot_place")
+        );
+        assert_eq!(handle(&mut session, &json!({"op": "state"})), before);
+
+        // Clear the far cell: 5×3 expand must succeed and anchor at (2,2).
+        let mut session = BattleSession::new();
+        let open = json!({
+            "op": "start",
+            "profileId": "ra2",
+            "width": 12,
+            "height": 12,
+            "blocked": [],
+            "faction": 0,
+            "rules": one_way_weap_rules(),
+            "types": { "1": "AMCV", "2": "HTK" },
+            "units": [
+                {"id": 1, "side": 0, "kind": 1, "x": 3, "y": 3, "hp": 240},
+                {"id": 2, "side": 1, "kind": 1, "x": 11, "y": 11, "hp": 240}
+            ]
+        });
+        handle(&mut session, &open);
+        let deployed = handle(&mut session, &json!({"op": "deploy", "id": 1}));
+        let BattleResponse::State { units, .. } = deployed else {
+            panic!("expected state, got {deployed:?}");
+        };
+        let weap = units.iter().find(|u| u.id == 1).unwrap();
+        assert_eq!(weap.type_id.as_deref(), Some("GAWEAP"));
+        assert_eq!(weap.kind, 2);
+        assert_eq!((weap.x, weap.y), (2, 2));
+        assert_eq!(factory::foundation_of("GAWEAP", 2), (5, 3));
+    }
+
+    #[test]
+    fn empty_undeploys_into_rejects_pack() {
+        let mut session = BattleSession::new();
+        let mut rules = deploy_rules();
+        // Strip UndeploysInto — packing must refuse rather than invent a vehicle.
+        rules.insert(
+            "GACNST".into(),
+            vec![
+                ("Strength".into(), "1000".into()),
+                ("Cost".into(), "5000".into()),
+                ("Power".into(), "0".into()),
+                ("Sight".into(), "8".into()),
+                ("Armor".into(), "concrete".into()),
+                ("Factory".into(), "BuildingType".into()),
+                ("ConstructionYard".into(), "yes".into()),
+                (
+                    "Owner".into(),
+                    "British,French,Germans,Americans,Alliance".into(),
+                ),
+                ("TechLevel".into(), "-1".into()),
+            ],
+        );
+        let body = json!({
+            "op": "start",
+            "profileId": "ra2",
+            "width": 10,
+            "height": 10,
+            "blocked": [],
+            "faction": 0,
+            "rules": rules,
+            "types": { "1": "GACNST", "2": "HTK" },
+            "units": [
+                {"id": 1, "side": 0, "kind": 2, "x": 2, "y": 2, "hp": 800},
+                {"id": 2, "side": 1, "kind": 1, "x": 9, "y": 9, "hp": 240}
+            ]
+        });
+        handle(&mut session, &body);
+        let before = handle(&mut session, &json!({"op": "state"}));
+        assert_eq!(
+            handle(&mut session, &json!({"op": "deploy", "id": 1})),
+            BattleResponse::error("invalid_request")
+        );
+        assert_eq!(handle(&mut session, &json!({"op": "state"})), before);
+    }
+
+    #[test]
+    fn rejects_deploy_into_disallowed_structure() {
+        let mut session = BattleSession::new();
+        let mut rules = deploy_rules();
+        rules
+            .get_mut("BuildingTypes")
+            .unwrap()
+            .push(("3".into(), "GAPOWR".into()));
+        rules.insert(
+            "GAPOWR".into(),
+            vec![
+                ("Strength".into(), "750".into()),
+                ("Cost".into(), "800".into()),
+                ("Power".into(), "200".into()),
+                ("Sight".into(), "4".into()),
+                (
+                    "Owner".into(),
+                    "British,French,Germans,Americans,Alliance".into(),
+                ),
+                ("TechLevel".into(), "1".into()),
+            ],
+        );
+        // Rewrite AMCV to target a power plant — not an allowed expand destination.
+        rules.insert(
+            "AMCV".into(),
+            vec![
+                ("Strength".into(), "1000".into()),
+                ("Cost".into(), "5000".into()),
+                ("Speed".into(), "4".into()),
+                ("Sight".into(), "6".into()),
+                ("Armor".into(), "light".into()),
+                (
+                    "Owner".into(),
+                    "British,French,Germans,Americans,Alliance".into(),
+                ),
+                ("TechLevel".into(), "-1".into()),
+                ("DeploysInto".into(), "GAPOWR".into()),
+            ],
+        );
+        let body = json!({
+            "op": "start",
+            "profileId": "ra2",
+            "width": 10,
+            "height": 10,
+            "blocked": [],
+            "faction": 0,
+            "rules": rules,
+            "types": { "1": "AMCV", "2": "HTK" },
+            "units": [
+                {"id": 1, "side": 0, "kind": 1, "x": 3, "y": 3, "hp": 240},
+                {"id": 2, "side": 1, "kind": 1, "x": 9, "y": 9, "hp": 240}
+            ]
+        });
+        handle(&mut session, &body);
+        let before = handle(&mut session, &json!({"op": "state"}));
+        assert_eq!(
+            handle(&mut session, &json!({"op": "deploy", "id": 1})),
+            BattleResponse::error("invalid_request")
+        );
+        assert_eq!(handle(&mut session, &json!({"op": "state"})), before);
+    }
+
+    fn ai_rules() -> Rules {
+        Rules::new(&deploy_rules())
+    }
+
+    fn skirmish_with_ai_mcv(
+        ai_side: u8,
+        mcv: &str,
+        vx: i32,
+        vy: i32,
+        hp: i32,
+    ) -> (Battle, HashMap<u32, UnitMeta>, Rules) {
+        // Distant player yard keeps the match from auto-resolving.
+        let units = vec![
+            Unit {
+                id: 1,
+                side: SIDE_PLAYER,
+                x: 28,
+                y: 28,
+                hp: 1000,
+                kind: KIND_BUILDING,
+            },
+            Unit {
+                id: 2,
+                side: ai_side,
+                x: vx,
+                y: vy,
+                hp,
+                kind: KIND_VEHICLE,
+            },
+        ];
+        let mut b = Battle::new(32, 32, units, vec![false; 32 * 32]);
+        assert!(b.reserve_structure(1, 4, 4));
+        assert!(b.set_skirmish_teams(&[(SIDE_PLAYER, 0), (ai_side, 0)]));
+        let mut meta = HashMap::new();
+        meta.insert(
+            1,
+            UnitMeta {
+                type_id: Some("GACNST".into()),
+                max_hp: Some(1000),
+                sight: Some(8),
+            },
+        );
+        meta.insert(
+            2,
+            UnitMeta {
+                type_id: Some(mcv.into()),
+                max_hp: Some(1000),
+                sight: Some(6),
+            },
+        );
+        (b, meta, ai_rules())
+    }
+
+    #[test]
+    fn deploy_idle_ai_skips_when_side_already_has_yard() {
+        let (mut b, mut meta, rules) = skirmish_with_ai_mcv(1, "AMCV", 5, 5, 1000);
+        // Own ConstructionYard=yes present — MCV must stay put and idle.
+        assert!(rules.get("GACNST").is_some_and(|t| t.construction_yard));
+        assert!(b.reinforce(Unit {
+            id: 3,
+            side: 1,
+            x: 12,
+            y: 12,
+            hp: 1000,
+            kind: KIND_BUILDING,
+        }));
+        assert!(b.reserve_structure(3, 4, 4));
+        meta.insert(
+            3,
+            UnitMeta {
+                type_id: Some("GACNST".into()),
+                max_hp: Some(1000),
+                sight: Some(8),
+            },
+        );
+        deploy_idle_ai(&mut b, &rules, &mut meta, 1);
+        let mcv = b.units().iter().find(|u| u.id == 2).unwrap();
+        assert_eq!(mcv.kind, KIND_VEHICLE);
+        assert_eq!((mcv.x, mcv.y), (5, 5));
+        assert_eq!(
+            meta.get(&2).and_then(|m| m.type_id.as_deref()),
+            Some("AMCV")
+        );
+        assert!(b.order_idle(2));
+    }
+
+    #[test]
+    fn deploy_idle_ai_war_factory_is_not_construction_yard() {
+        // Ordinary factory (Factory=UnitType, no ConstructionYard) must not block expand.
+        let (mut b, mut meta, _) = skirmish_with_ai_mcv(1, "AMCV", 5, 5, 1000);
+        assert!(b.reinforce(Unit {
+            id: 3,
+            side: 1,
+            x: 12,
+            y: 12,
+            hp: 1000,
+            kind: KIND_BUILDING,
+        }));
+        assert!(b.reserve_structure(3, 5, 3));
+        meta.insert(
+            3,
+            UnitMeta {
+                type_id: Some("GAWEAP".into()),
+                max_hp: Some(1000),
+                sight: Some(4),
+            },
+        );
+        // Inject a war-factory techno without ConstructionYard=yes.
+        let mut sections = deploy_rules();
+        sections
+            .get_mut("BuildingTypes")
+            .unwrap()
+            .push(("3".into(), "GAWEAP".into()));
+        sections.insert(
+            "GAWEAP".into(),
+            vec![
+                ("Strength".into(), "1000".into()),
+                ("Cost".into(), "2000".into()),
+                ("Power".into(), "-30".into()),
+                ("Sight".into(), "4".into()),
+                ("Armor".into(), "concrete".into()),
+                ("Factory".into(), "UnitType".into()),
+                (
+                    "Owner".into(),
+                    "British,French,Germans,Americans,Alliance".into(),
+                ),
+                ("TechLevel".into(), "2".into()),
+            ],
+        );
+        let rules = Rules::new(&sections);
+        assert!(!rules.get("GAWEAP").unwrap().construction_yard);
+        assert!(rules.get("GACNST").unwrap().construction_yard);
+
+        deploy_idle_ai(&mut b, &rules, &mut meta, 1);
+        let yard = b.units().iter().find(|u| u.id == 2).unwrap();
+        assert_eq!(yard.kind, KIND_BUILDING);
+        assert_eq!(
+            meta.get(&2).and_then(|m| m.type_id.as_deref()),
+            Some("GACNST"),
+            "war factory alone must not count as a construction yard"
+        );
+    }
+
+    #[test]
+    fn deploy_idle_ai_rejects_player_and_foreign_side() {
+        // Side 1 is a same-team ally of the player; only side 4 is hostile.
+        let units = vec![
+            Unit {
+                id: 1,
+                side: SIDE_PLAYER,
+                x: 28,
+                y: 28,
+                hp: 1000,
+                kind: KIND_BUILDING,
+            },
+            Unit {
+                id: 2,
+                side: 1,
+                x: 5,
+                y: 5,
+                hp: 1000,
+                kind: KIND_VEHICLE,
+            },
+            Unit {
+                id: 3,
+                side: 4,
+                x: 20,
+                y: 5,
+                hp: 240,
+                kind: KIND_VEHICLE,
+            },
+        ];
+        let mut b = Battle::new(32, 32, units, vec![false; 32 * 32]);
+        assert!(b.reserve_structure(1, 4, 4));
+        assert!(b.set_skirmish_teams(&[(SIDE_PLAYER, 1), (1, 1), (4, 0)]));
+        let rules = ai_rules();
+        let mut meta = HashMap::new();
+        meta.insert(
+            1,
+            UnitMeta {
+                type_id: Some("GACNST".into()),
+                max_hp: Some(1000),
+                sight: Some(8),
+            },
+        );
+        meta.insert(
+            2,
+            UnitMeta {
+                type_id: Some("AMCV".into()),
+                max_hp: Some(1000),
+                sight: Some(6),
+            },
+        );
+        meta.insert(
+            3,
+            UnitMeta {
+                type_id: Some("HTK".into()),
+                max_hp: Some(300),
+                sight: Some(6),
+            },
+        );
+
+        // Player seat must not expand via the AI path.
+        deploy_idle_ai(&mut b, &rules, &mut meta, SIDE_PLAYER);
+        // Hostile seat must not morph the ally MCV on side 1.
+        deploy_idle_ai(&mut b, &rules, &mut meta, 4);
+        let mcv = b.units().iter().find(|u| u.id == 2).unwrap();
+        assert_eq!(mcv.kind, KIND_VEHICLE);
+        assert_eq!((mcv.x, mcv.y), (5, 5));
+        assert_eq!(
+            meta.get(&2).and_then(|m| m.type_id.as_deref()),
+            Some("AMCV")
+        );
+        assert!(b.order_idle(2));
+    }
+
+    #[test]
+    fn deploy_idle_ai_updates_hp_and_type_per_faction() {
+        let (mut allied, mut allied_meta, rules) = skirmish_with_ai_mcv(1, "AMCV", 5, 5, 500);
+        deploy_idle_ai(&mut allied, &rules, &mut allied_meta, 1);
+        let yard = allied.units().iter().find(|u| u.id == 2).unwrap();
+        assert_eq!(yard.kind, KIND_BUILDING);
+        assert_eq!((yard.x, yard.y), (4, 4));
+        assert_eq!(yard.hp, 500);
+        assert_eq!(
+            allied_meta.get(&2).and_then(|m| m.type_id.as_deref()),
+            Some("GACNST")
+        );
+        assert_eq!(allied_meta.get(&2).and_then(|m| m.max_hp), Some(1000));
+
+        let (mut soviet, mut soviet_meta, rules) = skirmish_with_ai_mcv(1, "SMCV", 5, 5, 500);
+        deploy_idle_ai(&mut soviet, &rules, &mut soviet_meta, 1);
+        let yard = soviet.units().iter().find(|u| u.id == 2).unwrap();
+        assert_eq!(yard.kind, KIND_BUILDING);
+        assert_eq!(yard.hp, 500);
+        assert_eq!(
+            soviet_meta.get(&2).and_then(|m| m.type_id.as_deref()),
+            Some("NACNST")
+        );
+    }
+
+    #[test]
+    fn deploy_idle_ai_moves_when_blocked_without_teleport() {
+        // Corner cell cannot expand (underflow); must move, never snap elsewhere.
+        let (mut b, mut meta, rules) = skirmish_with_ai_mcv(1, "AMCV", 0, 0, 1000);
+        assert!(!b.can_deploy_ai_at(1, 2, 0, 0, 4, 4));
+        assert_eq!(
+            find_ai_deploy_parking(&b, 1, 2, (0, 0), (4, 4)),
+            Some((1, 1)),
+            "corner ring-1 annular first is (1,1), not min(y,x) among leftovers"
+        );
+        deploy_idle_ai(&mut b, &rules, &mut meta, 1);
+        let mcv = b.units().iter().find(|u| u.id == 2).unwrap();
+        assert_eq!(mcv.kind, KIND_VEHICLE);
+        assert_eq!((mcv.x, mcv.y), (0, 0), "blocked expand must not teleport");
+        assert_eq!(
+            meta.get(&2).and_then(|m| m.type_id.as_deref()),
+            Some("AMCV")
+        );
+        assert!(
+            !b.order_idle(2),
+            "AI must receive a move toward a legal cell"
+        );
+        assert!(
+            b.buildup(2).is_none(),
+            "failed expand must not start buildup"
+        );
+        // Still busy: second tick must not re-select or teleport.
+        deploy_idle_ai(&mut b, &rules, &mut meta, 1);
+        let mcv = b.units().iter().find(|u| u.id == 2).unwrap();
+        assert_eq!((mcv.x, mcv.y), (0, 0));
+        assert_eq!(mcv.kind, KIND_VEHICLE);
+        assert!(!b.order_idle(2));
+    }
+
+    #[test]
+    fn ai_parking_prefers_annular_first_over_same_ring_min_yx() {
+        // Block in-place yard at (1,1); several ring-1 cells remain deployable.
+        // Annular order hits (2,2) first; same-ring min(y,x) would pick (2,1).
+        let mut blocked = vec![false; 32 * 32];
+        blocked[0] = true; // yard cell for vehicle (1,1)
+        let units = vec![
+            Unit {
+                id: 1,
+                side: SIDE_PLAYER,
+                x: 28,
+                y: 28,
+                hp: 1000,
+                kind: KIND_BUILDING,
+            },
+            Unit {
+                id: 2,
+                side: 1,
+                x: 1,
+                y: 1,
+                hp: 1000,
+                kind: KIND_VEHICLE,
+            },
+        ];
+        let mut b = Battle::new(32, 32, units, blocked);
+        assert!(b.reserve_structure(1, 4, 4));
+        assert!(b.set_skirmish_teams(&[(SIDE_PLAYER, 0), (1, 0)]));
+        assert!(!b.can_deploy_ai_at(1, 2, 1, 1, 4, 4));
+        assert!(b.can_deploy_ai_at(1, 2, 2, 2, 4, 4));
+        assert!(b.can_deploy_ai_at(1, 2, 2, 1, 4, 4));
+        assert_eq!(
+            find_ai_deploy_parking(&b, 1, 2, (1, 1), (4, 4)),
+            Some((2, 2)),
+            "must not fall back to same-ring min(y,x)=(2,1)"
+        );
+        // Repeat attempt: identical candidate.
+        assert_eq!(
+            find_ai_deploy_parking(&b, 1, 2, (1, 1), (4, 4)),
+            Some((2, 2))
+        );
+    }
+
+    #[test]
+    fn ai_parking_clips_out_of_bounds_ring_cells() {
+        // Left edge: ring-1 visits negative x, then lands on (1, oy+1).
+        let (b, _meta, _rules) = skirmish_with_ai_mcv(1, "AMCV", 0, 8, 1000);
+        assert!(!b.can_deploy_ai_at(1, 2, 0, 8, 4, 4));
+        assert_eq!(
+            find_ai_deploy_parking(&b, 1, 2, (0, 8), (4, 4)),
+            Some((1, 9)),
+            "clipped ring skips OOB then takes annular first in-bounds deployable"
+        );
+
+        // 4×4 yard needs vehicle in [1,29]² on a 32×32 map; far corners need r=2.
+        // Player yard sits at (14,14) so it does not steal inward corner parking.
+        for &(ox, oy, expect) in &[
+            (0, 0, (1, 1)),
+            (31, 0, (29, 2)),
+            (0, 31, (2, 29)),
+            (31, 31, (29, 29)),
+        ] {
+            let units = vec![
+                Unit {
+                    id: 1,
+                    side: SIDE_PLAYER,
+                    x: 14,
+                    y: 14,
+                    hp: 1000,
+                    kind: KIND_BUILDING,
+                },
+                Unit {
+                    id: 2,
+                    side: 1,
+                    x: ox,
+                    y: oy,
+                    hp: 1000,
+                    kind: KIND_VEHICLE,
+                },
+            ];
+            let mut b = Battle::new(32, 32, units, vec![false; 32 * 32]);
+            assert!(b.reserve_structure(1, 4, 4));
+            assert!(b.set_skirmish_teams(&[(SIDE_PLAYER, 0), (1, 0)]));
+            assert!(
+                !b.can_deploy_ai_at(1, 2, ox, oy, 4, 4),
+                "corner ({ox},{oy}) must not expand in place"
+            );
+            assert_eq!(
+                find_ai_deploy_parking(&b, 1, 2, (ox, oy), (4, 4)),
+                Some(expect),
+                "corner ({ox},{oy})"
+            );
+        }
+    }
+
+    #[test]
+    fn ai_parking_returns_none_when_no_cell_fits() {
+        // 3×3 map: 4×4 yard never fits inside radius 12.
+        let units = vec![
+            Unit {
+                id: 1,
+                side: SIDE_PLAYER,
+                x: 0,
+                y: 0,
+                hp: 1000,
+                kind: KIND_BUILDING,
+            },
+            Unit {
+                id: 2,
+                side: 1,
+                x: 1,
+                y: 1,
+                hp: 1000,
+                kind: KIND_VEHICLE,
+            },
+        ];
+        let mut b = Battle::new(3, 3, units, vec![false; 9]);
+        assert!(b.reserve_structure(1, 1, 1));
+        assert!(b.set_skirmish_teams(&[(SIDE_PLAYER, 0), (1, 0)]));
+        assert!(!b.can_deploy_ai_at(1, 2, 1, 1, 4, 4));
+        assert_eq!(find_ai_deploy_parking(&b, 1, 2, (1, 1), (4, 4)), None);
+
+        let rules = ai_rules();
+        let mut meta = HashMap::new();
+        meta.insert(
+            1,
+            UnitMeta {
+                type_id: Some("GACNST".into()),
+                max_hp: Some(1000),
+                sight: Some(8),
+            },
+        );
+        meta.insert(
+            2,
+            UnitMeta {
+                type_id: Some("AMCV".into()),
+                max_hp: Some(1000),
+                sight: Some(6),
+            },
+        );
+        deploy_idle_ai(&mut b, &rules, &mut meta, 1);
+        let mcv = b.units().iter().find(|u| u.id == 2).unwrap();
+        assert_eq!(mcv.kind, KIND_VEHICLE);
+        assert_eq!((mcv.x, mcv.y), (1, 1));
+        assert!(b.order_idle(2), "undeployable must not issue a move");
+        // Repeat: still idle, still no move.
+        deploy_idle_ai(&mut b, &rules, &mut meta, 1);
+        assert!(b.order_idle(2));
+        assert_eq!(
+            meta.get(&2).and_then(|m| m.type_id.as_deref()),
+            Some("AMCV")
+        );
+    }
+
+    #[test]
+    fn ai_parking_open_ring_starts_at_max_corner() {
+        // Block only the current cell's yard so search runs; open ring-1 → (6,6).
+        let mut blocked = vec![false; 32 * 32];
+        // Vehicle at (5,5) → yard (4,4)-(7,7); block (4,4) to fail in-place expand.
+        blocked[4 * 32 + 4] = true;
+        let units = vec![
+            Unit {
+                id: 1,
+                side: SIDE_PLAYER,
+                x: 28,
+                y: 28,
+                hp: 1000,
+                kind: KIND_BUILDING,
+            },
+            Unit {
+                id: 2,
+                side: 1,
+                x: 5,
+                y: 5,
+                hp: 1000,
+                kind: KIND_VEHICLE,
+            },
+        ];
+        let mut b = Battle::new(32, 32, units, blocked);
+        assert!(b.reserve_structure(1, 4, 4));
+        assert!(b.set_skirmish_teams(&[(SIDE_PLAYER, 0), (1, 0)]));
+        assert!(!b.can_deploy_ai_at(1, 2, 5, 5, 4, 4));
+        assert_eq!(
+            find_ai_deploy_parking(&b, 1, 2, (5, 5), (4, 4)),
+            Some((6, 6)),
+            "annular first on open ring-1 is (ox+r, oy+r)"
+        );
+        // First attempt through the production entry issues a move; repeat while
+        // busy must not morph or teleport.
+        let rules = ai_rules();
+        let mut meta = HashMap::new();
+        meta.insert(
+            1,
+            UnitMeta {
+                type_id: Some("GACNST".into()),
+                max_hp: Some(1000),
+                sight: Some(8),
+            },
+        );
+        meta.insert(
+            2,
+            UnitMeta {
+                type_id: Some("AMCV".into()),
+                max_hp: Some(1000),
+                sight: Some(6),
+            },
+        );
+        deploy_idle_ai(&mut b, &rules, &mut meta, 1);
+        assert!(!b.order_idle(2));
+        assert_eq!(
+            b.units()
+                .iter()
+                .find(|u| u.id == 2)
+                .map(|u| (u.x, u.y, u.kind)),
+            Some((5, 5, KIND_VEHICLE))
+        );
+        deploy_idle_ai(&mut b, &rules, &mut meta, 1);
+        assert!(!b.order_idle(2));
+        assert_eq!(
+            b.units()
+                .iter()
+                .find(|u| u.id == 2)
+                .map(|u| (u.x, u.y, u.kind)),
+            Some((5, 5, KIND_VEHICLE))
+        );
+    }
+
+    fn buildup_rules() -> Rules {
+        let mut sections = deploy_rules();
+        sections.insert("General".into(), vec![("BuildupTime".into(), ".06".into())]);
+        Rules::new(&sections)
+    }
+
+    fn player_mcv_battle(rules: &Rules) -> (Battle, HashMap<u32, UnitMeta>, Factory) {
+        let units = vec![
+            Unit {
+                id: 1,
+                side: SIDE_PLAYER,
+                x: 3,
+                y: 3,
+                hp: 1000,
+                kind: KIND_VEHICLE,
+            },
+            Unit {
+                id: 2,
+                side: 1,
+                x: 9,
+                y: 9,
+                hp: 240,
+                kind: KIND_VEHICLE,
+            },
+        ];
+        // Living side-1 HTK at the far corner keeps refresh_winner open across real ticks;
+        // neither seat is armed here, so combat cannot settle or strip the yard early.
+        let b = Battle::new(10, 10, units, vec![false; 100]);
+        let mut meta = HashMap::new();
+        meta.insert(
+            1,
+            UnitMeta {
+                type_id: Some("AMCV".into()),
+                max_hp: Some(1000),
+                sight: Some(6),
+            },
+        );
+        meta.insert(
+            2,
+            UnitMeta {
+                type_id: Some("HTK".into()),
+                max_hp: Some(300),
+                sight: Some(6),
+            },
+        );
+        let mut factory = Factory::new(0);
+        factory.refresh(&b, rules, &meta);
+        (b, meta, factory)
+    }
+
+    /// Field snapshot for [`UnitMeta`] (no Eq/Debug on the struct).
+    fn meta_snap(
+        meta: &HashMap<u32, UnitMeta>,
+        id: u32,
+    ) -> Option<(Option<String>, Option<i32>, Option<u16>)> {
+        meta.get(&id)
+            .map(|m| (m.type_id.clone(), m.max_hp, m.sight))
+    }
+
+    #[test]
+    fn deploy_success_starts_buildup_blocks_pack_until_ready() {
+        let rules = buildup_rules();
+        assert_eq!(rules.buildup_ticks, 54);
+        let (mut b, mut meta, mut factory) = player_mcv_battle(&rules);
+
+        assert!(try_deploy(&mut b, &rules, &mut factory, &mut meta, 1).is_ok());
+        assert_eq!(
+            meta.get(&1).and_then(|m| m.type_id.as_deref()),
+            Some("GACNST")
+        );
+        assert_eq!(b.structure_size(1), Some((4, 4)), "footprint retained");
+        assert_eq!(b.buildup(1), Some((0, 54)));
+
+        // Pack while expanding is rejected; state unchanged.
+        let before = (
+            b.units().iter().find(|u| u.id == 1).copied(),
+            meta_snap(&meta, 1),
+            b.buildup(1),
+        );
+        assert_eq!(
+            try_deploy(&mut b, &rules, &mut factory, &mut meta, 1),
+            Err("busy")
+        );
+        assert_eq!(
+            (
+                b.units().iter().find(|u| u.id == 1).copied(),
+                meta_snap(&meta, 1),
+                b.buildup(1),
+            ),
+            before
+        );
+        assert_eq!(
+            meta_snap(&meta, 1),
+            Some((Some("GACNST".into()), Some(1000), Some(8)))
+        );
+
+        // T+n still waiting; T+n+1 ready. Real ticks only — fixture must not settle early.
+        for _ in 0..54 {
+            b.tick();
+            assert!(b.winner().is_none(), "hostile must keep the match open");
+            assert!(
+                b.units().iter().any(|u| u.id == 1 && u.hp > 0),
+                "yard must survive buildup ticks"
+            );
+            assert!(
+                b.units().iter().any(|u| u.id == 2 && u.hp > 0),
+                "hostile must survive buildup ticks"
+            );
+            assert!(b.buildup(1).is_some());
+        }
+        b.tick();
+        assert_eq!(b.buildup(1), None);
+        assert!(b.winner().is_none());
+
+        assert!(try_deploy(&mut b, &rules, &mut factory, &mut meta, 1).is_ok());
+        assert_eq!(
+            meta_snap(&meta, 1),
+            Some((Some("AMCV".into()), Some(1000), Some(6)))
+        );
+        assert!(b.buildup(1).is_none(), "pack must not start buildup");
+    }
+
+    #[test]
+    fn deploy_failure_does_not_begin_buildup() {
+        let rules = buildup_rules();
+        let units = vec![
+            Unit {
+                id: 1,
+                side: SIDE_PLAYER,
+                x: 3,
+                y: 3,
+                hp: 1000,
+                kind: KIND_VEHICLE,
+            },
+            Unit {
+                id: 2,
+                side: 1,
+                x: 9,
+                y: 9,
+                hp: 240,
+                kind: KIND_VEHICLE,
+            },
+        ];
+        // Block one cell of the would-be 4×4 at (2,2)-(5,5).
+        let mut blocked = vec![false; 100];
+        blocked[2 * 10 + 4] = true;
+        let mut b = Battle::new(10, 10, units, blocked);
+        let mut meta = HashMap::new();
+        meta.insert(
+            1,
+            UnitMeta {
+                type_id: Some("AMCV".into()),
+                max_hp: Some(1000),
+                sight: Some(6),
+            },
+        );
+        meta.insert(
+            2,
+            UnitMeta {
+                type_id: Some("HTK".into()),
+                max_hp: Some(300),
+                sight: Some(6),
+            },
+        );
+        let mut factory = Factory::new(0);
+        factory.refresh(&b, &rules, &meta);
+        assert_eq!(
+            try_deploy(&mut b, &rules, &mut factory, &mut meta, 1),
+            Err("cannot_place")
+        );
+        assert!(b.buildup(1).is_none());
+        assert_eq!(
+            meta.get(&1).and_then(|m| m.type_id.as_deref()),
+            Some("AMCV")
+        );
+    }
+
+    #[test]
+    fn deploy_idle_ai_starts_buildup_on_success() {
+        let rules = buildup_rules();
+        let (mut b, mut meta, _) = skirmish_with_ai_mcv(1, "AMCV", 5, 5, 1000);
+        deploy_idle_ai(&mut b, &rules, &mut meta, 1);
+        assert_eq!(
+            meta.get(&2).and_then(|m| m.type_id.as_deref()),
+            Some("GACNST")
+        );
+        assert_eq!(b.buildup(2), Some((0, 54)));
+        assert_eq!(b.structure_size(2), Some((4, 4)));
+    }
+}

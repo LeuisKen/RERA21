@@ -1,0 +1,563 @@
+//! Local battle clock: untrusted wall deltas → bounded sim steps.
+//! No system time, graphics, or extra crates. Sim still uses 15 ticks = 1 game second.
+
+/// Playback levels 0..8 → sim ticks per real second. 7/8 are local high-speed.
+/// Level 9 (via `set_local_speed` only) is native extreme: 900 tick/s.
+const SPEED_HZ: [u32; 10] = [10, 12, 15, 20, 30, 45, 60, 120, 300, 900];
+const MAX_STEPS_NORMAL: u32 = 8;
+const MAX_STEPS_FAST: u32 = 24;
+const MAX_STEPS_EXTREME: u32 = 48;
+const FAST_FORWARD_HZ: u32 = 120;
+/// Nudge past IEEE edges so a carry just under an integer still fires.
+const STEP_EPS: f64 = 1e-9;
+const DEFAULT_LEVEL: u32 = 6;
+const SHARED_MAX_LEVEL: u32 = 8;
+const LOCAL_MAX_LEVEL: u32 = 9;
+
+/// Deterministic wall-delta accumulator. Speed only remaps real time onto ticks.
+#[derive(Debug)]
+pub struct BattleClock {
+    level: u32,
+    /// Accumulator in tick units (1 = one sim step). Fractional part is alpha.
+    acc: f64,
+}
+
+impl Default for BattleClock {
+    fn default() -> Self {
+        Self {
+            level: DEFAULT_LEVEL,
+            acc: 0.0,
+        }
+    }
+}
+
+impl BattleClock {
+    /// Clamp to 0..8. Non-finite → default level 6; otherwise truncate toward zero.
+    pub fn set_speed(&mut self, level: f64) {
+        self.level = clamp_shared_level(level);
+    }
+
+    /// Native single-player gears 0..9. Levels 0..8 match `set_speed`; 9 is extreme local.
+    pub fn set_local_speed(&mut self, level: u32) {
+        self.level = if level > LOCAL_MAX_LEVEL {
+            LOCAL_MAX_LEVEL
+        } else {
+            level
+        };
+    }
+
+    pub fn speed(&self) -> u32 {
+        self.level
+    }
+
+    pub fn hz(&self) -> u32 {
+        SPEED_HZ[self.level as usize]
+    }
+
+    /// Clear fractional remainder only; keep the current speed level.
+    pub fn reset(&mut self) {
+        self.acc = 0.0;
+    }
+
+    pub fn alpha(&self) -> f64 {
+        if !self.acc.is_finite() || self.acc <= 0.0 {
+            0.0
+        } else if self.acc >= 1.0 {
+            1.0
+        } else {
+            self.acc
+        }
+    }
+
+    /// Emit 0..8 steps (0..24 at 7/8, 0..48 at local 9). Long frames drop excess debt, keep fraction.
+    /// `running == false` freezes remainder. Non-finite / negative `delta_ms` is a no-op.
+    /// Oversized products that overflow to non-finite reset the accumulator and emit 0.
+    pub fn advance(&mut self, delta_ms: f64, running: bool, fast: bool) -> u32 {
+        if !running {
+            return 0;
+        }
+        if !delta_ms.is_finite() {
+            return 0;
+        }
+        if delta_ms > 0.0 {
+            let hz = if fast {
+                FAST_FORWARD_HZ
+            } else {
+                SPEED_HZ[self.level as usize]
+            };
+            // Multiply first so huge deltas overflow to non-finite (hz/1000 < 1 would not).
+            let add = (delta_ms * f64::from(hz)) / 1000.0;
+            if !add.is_finite() {
+                self.acc = 0.0;
+                return 0;
+            }
+            self.acc += add;
+        } else if delta_ms < 0.0 {
+            return 0;
+        }
+
+        if !self.acc.is_finite() {
+            self.acc = 0.0;
+            return 0;
+        }
+
+        let mut whole = (self.acc + STEP_EPS).floor();
+        if whole < 0.0 {
+            whole = 0.0;
+        }
+
+        let max_steps = max_steps_for(self.level);
+
+        if whole > f64::from(max_steps) {
+            // Cap and drop runaway debt; keep only the sub-tick remainder.
+            self.acc -= whole;
+            if self.acc < 0.0 {
+                self.acc = 0.0;
+            }
+            if self.acc >= 1.0 {
+                self.acc -= self.acc.floor();
+            }
+            return max_steps;
+        }
+
+        self.acc -= whole;
+        if self.acc < 0.0 {
+            self.acc = 0.0;
+        }
+        whole as u32
+    }
+}
+
+fn max_steps_for(level: u32) -> u32 {
+    if level >= LOCAL_MAX_LEVEL {
+        MAX_STEPS_EXTREME
+    } else if level >= 7 {
+        MAX_STEPS_FAST
+    } else {
+        MAX_STEPS_NORMAL
+    }
+}
+
+fn clamp_shared_level(value: f64) -> u32 {
+    if !value.is_finite() {
+        return DEFAULT_LEVEL;
+    }
+    let i = value.trunc() as i64;
+    if i < 0 {
+        0
+    } else if i > i64::from(SHARED_MAX_LEVEL) {
+        SHARED_MAX_LEVEL
+    } else {
+        i as u32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const REFRESH_HZ: [u32; 5] = [30, 60, 75, 120, 144];
+    const ONE_MINUTE_MS: f64 = 60_000.0;
+    const TICKS_PER_GAME_SEC: u32 = 15;
+
+    fn clock_at(level: f64) -> BattleClock {
+        let mut c = BattleClock::default();
+        c.set_speed(level);
+        c
+    }
+
+    fn clock_local(level: u32) -> BattleClock {
+        let mut c = BattleClock::default();
+        c.set_local_speed(level);
+        c
+    }
+
+    #[test]
+    fn default_is_speed_six_with_zero_alpha() {
+        let mut c = BattleClock::default();
+        assert_eq!(c.speed(), 6);
+        assert_eq!(c.hz(), 60);
+        assert_eq!(c.alpha(), 0.0);
+        assert_eq!(c.advance(0.0, true, false), 0);
+    }
+
+    #[test]
+    fn set_speed_clamps_and_maps_hz() {
+        let mut c = clock_at(3.0);
+        assert_eq!(c.speed(), 3);
+        assert_eq!(c.hz(), 20);
+
+        c.set_speed(-2.0);
+        assert_eq!(c.speed(), 0);
+        assert_eq!(c.hz(), 10);
+
+        c.set_speed(99.0);
+        assert_eq!(c.speed(), 8);
+        assert_eq!(c.hz(), 300);
+
+        c.set_speed(f64::NAN);
+        assert_eq!(c.speed(), 6);
+
+        c.set_speed(2.9);
+        assert_eq!(c.speed(), 2);
+        assert_eq!(c.hz(), 15);
+
+        c.set_speed(f64::INFINITY);
+        assert_eq!(c.speed(), 6);
+        c.set_speed(f64::NEG_INFINITY);
+        assert_eq!(c.speed(), 6);
+    }
+
+    #[test]
+    fn half_tick_keeps_alpha_then_emits_one() {
+        let mut c = clock_at(6.0);
+        assert_eq!(c.advance(1000.0 / 60.0 / 2.0, true, false), 0);
+        assert!(c.alpha() > 0.49 && c.alpha() < 0.51);
+
+        assert_eq!(c.advance(1000.0 / 60.0 / 2.0, true, false), 1);
+        assert!(c.alpha() >= 0.0 && c.alpha() < 0.05);
+
+        assert_eq!(c.advance(10_000.0, true, false), MAX_STEPS_NORMAL);
+        assert!(c.alpha() >= 0.0 && c.alpha() <= 1.0);
+        assert!(c.advance(1000.0 / 60.0, true, false) <= 1);
+    }
+
+    #[test]
+    fn pause_freezes_remainder_reset_clears_alpha_only() {
+        let mut c = clock_at(6.0);
+        c.advance(1000.0 / 60.0 / 2.0, true, false);
+        let frozen = c.alpha();
+        assert!(frozen > 0.0);
+
+        assert_eq!(c.advance(1000.0, false, false), 0);
+        assert!((c.alpha() - frozen).abs() < 1e-9);
+        assert_eq!(c.advance(500.0, false, false), 0);
+        assert!((c.alpha() - frozen).abs() < 1e-9);
+
+        c.set_speed(3.0);
+        c.reset();
+        assert_eq!(c.alpha(), 0.0);
+        assert_eq!(c.speed(), 3);
+        assert_eq!(c.advance(0.0, true, false), 0);
+    }
+
+    #[test]
+    fn non_finite_or_negative_delta_does_not_corrupt() {
+        let mut c = clock_at(6.0);
+        c.advance(1000.0 / 60.0 / 2.0, true, false);
+        let mid = c.alpha();
+
+        assert_eq!(c.advance(f64::NAN, true, false), 0);
+        assert_eq!(c.advance(f64::INFINITY, true, false), 0);
+        assert_eq!(c.advance(f64::NEG_INFINITY, true, false), 0);
+        assert_eq!(c.advance(-5.0, true, false), 0);
+        assert!((c.alpha() - mid).abs() < 1e-9);
+
+        assert_eq!(c.advance(1000.0 / 60.0 / 2.0, true, false), 1);
+    }
+
+    #[test]
+    fn fast_forward_is_fixed_120hz() {
+        let mut c = clock_at(0.0);
+        assert_eq!(
+            c.advance(1000.0 / f64::from(FAST_FORWARD_HZ), true, true),
+            1
+        );
+        assert!(c.alpha() < 1e-6);
+        assert_eq!(
+            c.advance(2.0 * (1000.0 / f64::from(FAST_FORWARD_HZ)), true, true),
+            2
+        );
+    }
+
+    #[test]
+    fn hidden_tab_recovery_caps_without_debt() {
+        let mut c = clock_at(6.0);
+        assert_eq!(c.advance(5_000.0, true, false), MAX_STEPS_NORMAL);
+        assert!(c.alpha() >= 0.0 && c.alpha() <= 1.0);
+        let mut got = 0u32;
+        for _ in 0..60 {
+            got += c.advance(1000.0 / 60.0, true, false);
+        }
+        assert_eq!(got, 60);
+    }
+
+    #[test]
+    fn same_tick_count_is_same_game_time_at_every_speed() {
+        let ticks = 45u32;
+        for level in 0u32..=8 {
+            let mut c = clock_at(f64::from(level));
+            let period = 1000.0 / f64::from(c.hz());
+            let mut emitted = 0u32;
+            while emitted < ticks {
+                emitted += c.advance(period, true, false);
+            }
+            assert_eq!(emitted, ticks);
+            assert_eq!(emitted / TICKS_PER_GAME_SEC, 3);
+        }
+    }
+
+    #[test]
+    fn speed_change_mid_stream_keeps_beat() {
+        let mut c = clock_at(6.0);
+        let mut total = 0u32;
+        for _ in 0..30 {
+            total += c.advance(1000.0 / 60.0, true, false);
+        }
+        assert_eq!(total, 30);
+
+        c.set_speed(2.0);
+        assert_eq!(c.advance(1000.0 / 60.0, true, false), 0);
+        assert_eq!(c.advance(1000.0 / 60.0, true, false), 0);
+        assert_eq!(c.advance(1000.0 / 60.0, true, false), 0);
+        assert_eq!(c.advance(1000.0 / 60.0, true, false), 1);
+        total += 1;
+
+        c.set_speed(6.0);
+        for _ in 0..15 {
+            total += c.advance(1000.0 / 60.0, true, false);
+        }
+        assert_eq!(total, 46);
+
+        c.set_speed(7.0);
+        assert_eq!(c.advance(1000.0 / 60.0, true, false), 2);
+        c.set_speed(8.0);
+        assert_eq!(c.advance(1000.0 / 60.0, true, false), 5);
+    }
+
+    #[test]
+    fn one_minute_multi_refresh_zero_drift_speed_six() {
+        let sim_hz = 60u32;
+        let expect = (ONE_MINUTE_MS * f64::from(sim_hz) / 1000.0) as u32;
+        assert_eq!(expect, 3600);
+
+        for &refresh in &REFRESH_HZ {
+            let mut c = clock_at(6.0);
+            let frame_ms = 1000.0 / f64::from(refresh);
+            let frames = ((ONE_MINUTE_MS * f64::from(refresh)) / 1000.0).round() as u32;
+            let mut ticks = 0u32;
+            for _ in 0..frames {
+                ticks += c.advance(frame_ms, true, false);
+            }
+            ticks += c.advance(0.0, true, false);
+            assert_eq!(
+                ticks,
+                expect,
+                "refresh {refresh}Hz → {ticks} (want {expect}), alpha={}",
+                c.alpha()
+            );
+            assert_eq!(ticks / TICKS_PER_GAME_SEC, 240);
+        }
+    }
+
+    #[test]
+    fn one_minute_multi_refresh_zero_drift_fast_tiers() {
+        for level in [7u32, 8] {
+            let sim_hz = SPEED_HZ[level as usize];
+            let expect = (ONE_MINUTE_MS * f64::from(sim_hz) / 1000.0) as u32;
+            assert_eq!(expect, if level == 7 { 7200 } else { 18000 });
+
+            for &refresh in &REFRESH_HZ {
+                let mut c = clock_at(f64::from(level));
+                let frame_ms = 1000.0 / f64::from(refresh);
+                let frames = ((ONE_MINUTE_MS * f64::from(refresh)) / 1000.0).round() as u32;
+                let mut ticks = 0u32;
+                for _ in 0..frames {
+                    let step = c.advance(frame_ms, true, false);
+                    assert!(
+                        step <= MAX_STEPS_FAST,
+                        "level {level} refresh {refresh}Hz step {step}"
+                    );
+                    ticks += step;
+                }
+                ticks += c.advance(0.0, true, false);
+                assert_eq!(
+                    ticks,
+                    expect,
+                    "level {level} refresh {refresh}Hz → {ticks} (want {expect}), alpha={}",
+                    c.alpha()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn step_caps_differ_for_normal_and_fast_tiers() {
+        for level in 0u32..=6 {
+            let mut c = clock_at(f64::from(level));
+            assert_eq!(c.advance(60_000.0, true, false), MAX_STEPS_NORMAL);
+            assert!(c.alpha() >= 0.0 && c.alpha() <= 1.0);
+            assert!(c.advance(1000.0 / f64::from(c.hz()), true, false) <= 1);
+        }
+        for level in [7u32, 8] {
+            let mut c = clock_at(f64::from(level));
+            assert_eq!(c.advance(60_000.0, true, false), MAX_STEPS_FAST);
+            assert!(c.alpha() >= 0.0 && c.alpha() <= 1.0);
+            assert!(c.advance(1000.0 / f64::from(c.hz()), true, false) <= 1);
+        }
+    }
+
+    #[test]
+    fn speed_switch_preserves_remainder_forward() {
+        let mut c = clock_at(6.0);
+        c.advance(1000.0 / 60.0 / 2.0, true, false);
+        let mid = c.alpha();
+        assert!(mid > 0.4 && mid < 0.6);
+
+        c.set_speed(7.0);
+        assert!((c.alpha() - mid).abs() < 1e-9);
+        assert_eq!(c.advance(1000.0 / 120.0 / 2.0, true, false), 1);
+
+        c.set_speed(8.0);
+        c.advance(1000.0 / 300.0 / 2.0, true, false);
+        let a8 = c.alpha();
+        assert!(a8 > 0.0);
+
+        c.set_speed(4.0);
+        assert!((c.alpha() - a8).abs() < 1e-9);
+        assert_eq!(c.advance(0.0, false, false), 0);
+        assert!((c.alpha() - a8).abs() < 1e-9);
+    }
+
+    #[test]
+    fn extreme_long_frames_cap_without_backlog() {
+        let mut c6 = clock_at(6.0);
+        c6.advance(1000.0 / 60.0 / 3.0, true, false);
+        assert_eq!(c6.advance(120_000.0, true, false), MAX_STEPS_NORMAL);
+        assert!(c6.alpha() >= 0.0 && c6.alpha() < 1.0);
+        assert!(c6.advance(1.0, true, false) <= 1);
+
+        let mut c8 = clock_at(8.0);
+        assert_eq!(c8.advance(1_000_000.0, true, false), MAX_STEPS_FAST);
+        let rem = c8.alpha();
+        assert!((0.0..1.0).contains(&rem));
+        assert!(c8.advance(1000.0 / 300.0, true, false) <= 1);
+        assert!(c8.alpha() >= 0.0 && c8.alpha() <= 1.0);
+    }
+
+    #[test]
+    fn float_boundary_repeated_near_period_does_not_miss() {
+        let mut c = clock_at(6.0);
+        let period = 1000.0 / 60.0;
+        let mut ticks = 0u32;
+        for _ in 0..600 {
+            ticks += c.advance(period, true, false);
+        }
+        assert_eq!(ticks, 600);
+    }
+
+    #[test]
+    fn two_clocks_are_independent() {
+        let mut a = clock_at(6.0);
+        let mut b = clock_at(2.0);
+        a.advance(1000.0 / 60.0 / 2.0, true, false);
+        assert!(a.alpha() > 0.4);
+        assert_eq!(b.alpha(), 0.0);
+        assert_eq!(b.advance(1000.0 / 15.0, true, false), 1);
+        assert!(a.alpha() > 0.4);
+        assert_eq!(a.speed(), 6);
+        assert_eq!(b.speed(), 2);
+        a.reset();
+        assert_eq!(a.alpha(), 0.0);
+        assert_eq!(b.hz(), 15);
+    }
+
+    #[test]
+    fn overflow_acc_resets_without_emitting() {
+        let mut c = clock_at(8.0);
+        // Push accumulator into non-finite territory via huge delta.
+        assert_eq!(c.advance(f64::MAX, true, false), 0);
+        assert_eq!(c.alpha(), 0.0);
+        assert_eq!(c.advance(1000.0 / 300.0, true, false), 1);
+    }
+
+    #[test]
+    fn set_local_speed_maps_zero_through_nine() {
+        let mut c = BattleClock::default();
+        for level in 0u32..=8 {
+            c.set_local_speed(level);
+            assert_eq!(c.speed(), level);
+            assert_eq!(c.hz(), SPEED_HZ[level as usize]);
+        }
+        c.set_local_speed(9);
+        assert_eq!(c.speed(), 9);
+        assert_eq!(c.hz(), 900);
+
+        c.set_local_speed(99);
+        assert_eq!(c.speed(), 9);
+        assert_eq!(c.hz(), 900);
+
+        // Shared setter still cannot open gear 9.
+        c.set_speed(9.0);
+        assert_eq!(c.speed(), 8);
+        assert_eq!(c.hz(), 300);
+    }
+
+    #[test]
+    fn local_extreme_caps_at_forty_eight_without_debt() {
+        let mut c = clock_local(9);
+        assert_eq!(c.advance(60_000.0, true, false), MAX_STEPS_EXTREME);
+        assert!(c.alpha() >= 0.0 && c.alpha() < 1.0);
+        assert!(c.advance(1000.0 / 900.0, true, false) <= 1);
+
+        c.advance(1000.0 / 900.0 / 3.0, true, false);
+        assert_eq!(c.advance(1_000_000.0, true, false), MAX_STEPS_EXTREME);
+        assert!(c.alpha() >= 0.0 && c.alpha() < 1.0);
+    }
+
+    #[test]
+    fn local_extreme_switch_and_pause_keep_alpha() {
+        let mut c = clock_local(6);
+        c.advance(1000.0 / 60.0 / 2.0, true, false);
+        let mid = c.alpha();
+        assert!(mid > 0.4 && mid < 0.6);
+
+        c.set_local_speed(9);
+        assert_eq!(c.speed(), 9);
+        assert_eq!(c.hz(), 900);
+        assert!((c.alpha() - mid).abs() < 1e-9);
+
+        assert_eq!(c.advance(1000.0, false, false), 0);
+        assert!((c.alpha() - mid).abs() < 1e-9);
+
+        // Finish the half tick at extreme Hz; remainder must clear cleanly.
+        let need_ms = (1.0 - mid) * 1000.0 / 900.0;
+        assert_eq!(c.advance(need_ms, true, false), 1);
+        assert!(c.alpha() < 0.05);
+
+        c.set_local_speed(4);
+        c.advance(1000.0 / 30.0 / 2.0, true, false);
+        let a4 = c.alpha();
+        assert!(a4 > 0.0);
+        assert_eq!(c.advance(0.0, false, false), 0);
+        assert!((c.alpha() - a4).abs() < 1e-9);
+    }
+
+    #[test]
+    fn one_minute_30_60_120_zero_drift_local_extreme() {
+        const LOCAL_REFRESH: [u32; 3] = [30, 60, 120];
+        let sim_hz = 900u32;
+        let expect = (ONE_MINUTE_MS * f64::from(sim_hz) / 1000.0) as u32;
+        assert_eq!(expect, 54_000);
+
+        for &refresh in &LOCAL_REFRESH {
+            let mut c = clock_local(9);
+            let frame_ms = 1000.0 / f64::from(refresh);
+            let frames = ((ONE_MINUTE_MS * f64::from(refresh)) / 1000.0).round() as u32;
+            let mut ticks = 0u32;
+            for _ in 0..frames {
+                let step = c.advance(frame_ms, true, false);
+                assert!(step <= MAX_STEPS_EXTREME, "refresh {refresh}Hz step {step}");
+                ticks += step;
+            }
+            ticks += c.advance(0.0, true, false);
+            assert_eq!(
+                ticks,
+                expect,
+                "refresh {refresh}Hz → {ticks} (want {expect}), alpha={}",
+                c.alpha()
+            );
+            assert_eq!(ticks / TICKS_PER_GAME_SEC, 3_600);
+        }
+    }
+}

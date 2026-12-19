@@ -9,6 +9,7 @@
 
 extern crate alloc;
 
+pub mod battle;
 pub mod combat;
 pub mod economy;
 pub mod map;

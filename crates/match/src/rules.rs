@@ -1,0 +1,5126 @@
+//! Compact techno rules index over pre-parsed INI sections.
+
+mod build_rate;
+mod factory_lane;
+mod missiles;
+mod resource_economy;
+mod wing;
+
+pub use build_rate::BuildRate;
+pub(crate) use factory_lane::FactoryLane;
+pub(crate) use resource_economy::ResourceFlags;
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use rera21_sim::battle::{Ballistics, NavalProfile, Overload, Quarters, Special, WeaponSpec};
+
+/// Ordered INI sections: section name → `(key, value)` entries.
+pub type Sections = BTreeMap<String, Vec<(String, String)>>;
+
+const MAX_TECHNOS: usize = 8_192;
+pub(super) const MAX_NAME: usize = 256;
+const MAX_VALUE: usize = 4_096;
+const MAX_LIST: usize = 64;
+const MAX_VERSES: usize = 32;
+const MAX_SIGHT: u16 = 11;
+const MAX_SPIN_STAGES: usize = 8;
+pub(super) const MAX_BURST: u8 = 8;
+const MAX_BURST_DELAYS: usize = 7;
+const MAX_OCCUPANTS: u8 = 32;
+const DEFAULT_CONDITION_RED: u8 = 25;
+const DEFAULT_OCCUPY_RANGE_CELLS: i32 = 5;
+const VERSE_SLOTS: usize = 11;
+
+const DEFAULT_OVERLOAD_COUNT: [u16; 4] = [3, 6, 10, 50];
+const DEFAULT_OVERLOAD_DAMAGE: [u16; 4] = [0, 50, 100, 500];
+const DEFAULT_OVERLOAD_FRAMES: [u16; 4] = [30, 60, 60, 60];
+const DEFAULT_QUEUE_CAPACITY: usize = 30;
+const MIN_FOUNDATION: i32 = 1;
+const MAX_FOUNDATION: i32 = 12;
+const MIN_ADJACENT: i32 = 1;
+const MAX_ADJACENT: i32 = 64;
+const DEFAULT_ADJACENT_LAND: i32 = 1;
+const DEFAULT_ADJACENT_WATER: i32 = 12;
+const DEFAULT_ORE_VALUE: u32 = 25;
+const DEFAULT_GEM_VALUE: u32 = 50;
+const DEFAULT_CHRONO_HARV_TOO_FAR: u32 = 50;
+const MAX_CHRONO_HARV_TOO_FAR: u32 = 2_048;
+const MAX_MINER_STORAGE: u32 = 65_535;
+/// Hard / medium / easy.
+const DEFAULT_HARVESTERS_PER_REFINERY: [u32; 3] = [2, 2, 1];
+/// Hard / medium / easy.
+const DEFAULT_AI_SLAVE_MINER_NUMBER: [u32; 3] = [4, 3, 2];
+/// TODO(compat): temporary three-faction MCV ids when General.BaseUnit is empty.
+const DEFAULT_BASE_UNIT_IDS: &[&str] = &["AMCV", "SMCV", "PCV"];
+
+/// Indexed techno types from Infantry / Vehicle / Aircraft / Building lists.
+#[derive(Debug)]
+pub struct Rules {
+    /// Lowercased id → techno.
+    by_id: BTreeMap<String, Techno>,
+    /// CombatDamage Overload*= tables (Mastermind).
+    pub overload: Overload,
+    /// Infantry/vehicle queue slots: General.MaximumQueuedObjects + 1 (default 30, clamp 1..=64).
+    pub queue_capacity: usize,
+    /// Non-flying VehicleTypes miners with valid Storage (lowercased id).
+    miners: BTreeMap<String, MinerProfile>,
+    /// Riparius.Value credits per ore unit (default 25).
+    pub ore_value: u32,
+    /// Cruentus.Value credits per gem unit (default 50).
+    pub gem_value: u32,
+    /// General.BaseUnit comma list; empty → three-faction MCV fallback.
+    pub base_units: Vec<String>,
+    /// General.HarvestersPerRefinery hard/medium/easy (default [2,2,1]).
+    pub harvesters_per_refinery: [u32; 3],
+    /// General.AISlaveMinerNumber hard/medium/easy (default [4,3,2]).
+    pub ai_slave_miner_number: [u32; 3],
+    /// General.BuildupTime minutes → floor(minutes × 900) blocking ticks (default 0).
+    pub buildup_ticks: u32,
+    /// Production charge cadence when General.BuildSpeed > 0; else None (legacy entry).
+    pub build_rate: Option<BuildRate>,
+    /// General.PrerequisiteProcAlternate comma vehicle names; empty → no PROC vehicle substitute.
+    pub proc_alternate: Vec<String>,
+    /// Normalized keys in stable Techno.index order (BTreeMap iteration).
+    index_keys: Vec<String>,
+    /// Ground weapons-factory exit knobs keyed by Techno.index.
+    factory_lanes: BTreeMap<u16, FactoryLane>,
+    /// Techno.index values with ConsideredAircraft=yes.
+    considered_aircraft_ids: BTreeSet<u16>,
+    /// ResourceDestination / ResourceGatherer keyed by Techno.index.
+    resource_flags: BTreeMap<u16, ResourceFlags>,
+    /// General.HarvesterUnit ordered names (standard miner candidates).
+    harvester_units: Vec<String>,
+    /// AI.BuildRefinery ordered names (plannable ore pad candidates).
+    build_refinery: Vec<String>,
+}
+
+impl Default for Rules {
+    fn default() -> Self {
+        Self {
+            by_id: BTreeMap::new(),
+            overload: Overload::default(),
+            queue_capacity: DEFAULT_QUEUE_CAPACITY,
+            miners: BTreeMap::new(),
+            ore_value: DEFAULT_ORE_VALUE,
+            gem_value: DEFAULT_GEM_VALUE,
+            base_units: default_base_units(),
+            harvesters_per_refinery: DEFAULT_HARVESTERS_PER_REFINERY,
+            ai_slave_miner_number: DEFAULT_AI_SLAVE_MINER_NUMBER,
+            buildup_ticks: 0,
+            build_rate: None,
+            proc_alternate: Vec::new(),
+            index_keys: Vec::new(),
+            factory_lanes: BTreeMap::new(),
+            considered_aircraft_ids: BTreeSet::new(),
+            resource_flags: BTreeMap::new(),
+            harvester_units: Vec::new(),
+            build_refinery: Vec::new(),
+        }
+    }
+}
+
+impl Rules {
+    /// Build an index from INI-like sections. Malformed or oversized input is skipped or clamped.
+    pub fn new(sections: &Sections) -> Self {
+        let lookup = SectionIndex::build(sections);
+        let mut by_id = BTreeMap::new();
+
+        // kind: 0 infantry, 1 vehicle/aircraft, 2 building
+        ingest_types(&lookup, "InfantryTypes", 0, false, &mut by_id);
+        ingest_types(&lookup, "VehicleTypes", 1, false, &mut by_id);
+        ingest_types(&lookup, "AircraftTypes", 1, true, &mut by_id);
+        ingest_types(&lookup, "BuildingTypes", 2, false, &mut by_id);
+
+        let max_recall = parse_chrono_harv_too_far(&lookup);
+        let proc_alternate = parse_list(
+            lookup
+                .value("General", "PrerequisiteProcAlternate")
+                .unwrap_or(""),
+        );
+        let mut index_keys = Vec::with_capacity(by_id.len());
+        for (i, (key, techno)) in by_id.iter_mut().enumerate() {
+            let idx = i.min(usize::from(u16::MAX)) as u16;
+            techno.index = idx;
+            index_keys.push(key.clone());
+        }
+        let factory_tables = factory_lane::build_tables(&lookup, &by_id);
+        let resource_tables = resource_economy::build_tables(&lookup, &by_id);
+        Self {
+            by_id,
+            overload: parse_overload(&lookup),
+            queue_capacity: parse_queue_capacity(&lookup),
+            miners: parse_miner_profiles(&lookup, max_recall),
+            ore_value: parse_ore_gem_value(
+                lookup.value("Riparius", "Value").unwrap_or(""),
+                DEFAULT_ORE_VALUE,
+            ),
+            gem_value: parse_ore_gem_value(
+                lookup.value("Cruentus", "Value").unwrap_or(""),
+                DEFAULT_GEM_VALUE,
+            ),
+            base_units: parse_base_units(&lookup),
+            harvesters_per_refinery: parse_difficulty_triple(
+                lookup.value("General", "HarvestersPerRefinery"),
+                DEFAULT_HARVESTERS_PER_REFINERY,
+            ),
+            ai_slave_miner_number: parse_difficulty_triple(
+                lookup.value("General", "AISlaveMinerNumber"),
+                DEFAULT_AI_SLAVE_MINER_NUMBER,
+            ),
+            buildup_ticks: parse_buildup_ticks(&lookup),
+            build_rate: BuildRate::new(&lookup),
+            proc_alternate,
+            index_keys,
+            factory_lanes: factory_tables.lanes,
+            considered_aircraft_ids: factory_tables.considered_aircraft,
+            resource_flags: resource_tables.flags,
+            harvester_units: resource_tables.harvester_units,
+            build_refinery: resource_tables.build_refinery,
+        }
+    }
+
+    /// Case-insensitive techno lookup by type id.
+    pub fn get(&self, id: &str) -> Option<&Techno> {
+        map_get_normalized(&self.by_id, id)
+    }
+
+    /// Techno at stable `Techno.index` (Rules build order by lowercased id).
+    pub fn get_by_index(&self, index: u16) -> Option<&Techno> {
+        self.index_keys
+            .get(usize::from(index))
+            .and_then(|key| self.by_id.get(key))
+    }
+
+    /// True when `type_id` matches General.PrerequisiteProcAlternate (vehicle substitute for PROC).
+    pub fn is_proc_alternate(&self, type_id: &str) -> bool {
+        self.proc_alternate.iter().any(|name| eq_key(name, type_id))
+    }
+
+    /// Case-insensitive miner profile for a non-flying harvest vehicle with valid Storage.
+    pub fn miner_profile(&self, id: &str) -> Option<MinerProfile> {
+        map_get_normalized(&self.miners, id).copied()
+    }
+
+    /// Stable iteration over indexed technos (sorted by lowercased id).
+    pub fn iter(&self) -> impl Iterator<Item = &Techno> {
+        self.by_id.values()
+    }
+
+    /// Ground weapons-factory exit lane for `Techno.index`, if any.
+    pub(crate) fn factory_lane(&self, index: u16) -> Option<FactoryLane> {
+        self.factory_lanes.get(&index).copied()
+    }
+
+    /// True when the techno at `index` has ConsideredAircraft=yes.
+    pub(crate) fn considered_aircraft(&self, index: u16) -> bool {
+        self.considered_aircraft_ids.contains(&index)
+    }
+
+    /// ResourceDestination / ResourceGatherer flags for `Techno.index`.
+    pub(crate) fn resource_flags(&self, index: u16) -> ResourceFlags {
+        self.resource_flags.get(&index).copied().unwrap_or_default()
+    }
+
+    /// First General.HarvesterUnit vehicle owned by `faction`, if any.
+    pub(crate) fn standard_miner_for(&self, faction: u8) -> Option<&Techno> {
+        resource_economy::standard_miner_for(&self.by_id, &self.harvester_units, faction)
+    }
+
+    /// First AI.BuildRefinery building owned by `faction`, if any.
+    pub(crate) fn buildable_refinery_for(&self, faction: u8) -> Option<&Techno> {
+        resource_economy::buildable_refinery_for(&self.by_id, &self.build_refinery, faction)
+    }
+}
+
+/// Per-type harvester capacity / chrono recall knobs (parsed once from rules).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MinerProfile {
+    pub storage: u32,
+    pub teleporter: bool,
+    pub max_recall: u32,
+}
+
+/// One techno type after field extraction and weapon/warhead resolution.
+#[derive(Debug, Clone)]
+pub struct Techno {
+    pub id: String,
+    /// Stable index within one `Rules` instance (lowercased id order); set in `Rules::new`.
+    pub index: u16,
+    pub kind: u8,
+    pub strength: i32,
+    pub speed: u16,
+    pub sight: u16,
+    pub cost: u32,
+    pub power: i32,
+    pub image: String,
+    pub owner: Vec<String>,
+    pub prerequisites: Vec<String>,
+    pub armor: String,
+    pub primary: Option<Weapon>,
+    pub secondary: Option<Weapon>,
+    pub harvester: bool,
+    pub refinery: bool,
+    pub factory: String,
+    /// 0 land, 1 water, 2 fly, 3 amphibious.
+    pub mobility: u8,
+    pub tech_level: i32,
+    pub build_cat: String,
+    pub deploys_into: String,
+    pub undeploys_into: String,
+    /// Transport capacity (Passengers). Default 0; clamped to 0..=64.
+    pub passengers: u8,
+    /// Passenger footprint (Size). Default 1; clamped to 1..=64.
+    pub size: u8,
+    /// Max passenger Size accepted (SizeLimit). Default 1; clamped to 1..=64.
+    pub size_limit: u8,
+    /// Open-topped cargo fire (OpenTopped). Default false.
+    pub open_topped: bool,
+    /// DeployFire brace stance (Deployer+DeployFire infantry with dual non-area, non-MC weapons).
+    pub brace: bool,
+    /// Mind-control / engineer / capture flags for battle specials.
+    pub special: Special,
+    /// Gattling spin profile when IsGattling parses to a valid 2..=8 stage ladder.
+    pub spin: Option<SpinRules>,
+    /// Shelter / occupier profile from CanBeOccupied / Occupier / CombatDamage.
+    pub quarters: Quarters,
+    /// Land / naval weapon-routing flags for sim `configure_naval`.
+    pub naval: NavalProfile,
+    /// Carrier wing deck when a Spawner launches Spawned (non-missile) aircraft.
+    pub wing: Option<WingRules>,
+    /// Motion scale from Locomotor: Ship/Vehicle/Chrono=65, other known=100, missing/unknown=0.
+    pub movement_scale: u8,
+    /// Skip for automatic acquisition (LegalTarget=no / Insignificant / low ThreatPosed).
+    pub ignore_auto: bool,
+    /// Player sell refused when true (Unsellable=yes).
+    pub unsellable: bool,
+    /// C4=yes infantry: floor(CombatDamage.C4Delay minutes × 900) ticks; else None.
+    pub c4_delay: Option<u32>,
+    /// Buildings only: CanC4 (default yes) unless Wall / InvisibleInGame / Immune.
+    pub can_c4: bool,
+    /// Auto-acquire Chebyshev cells from GuardRange; 0 keeps weapon-range detect.
+    pub guard_range: u16,
+    /// True when CanPassiveAquire/Acquire is explicitly no — skip automatic new targets.
+    pub no_passive: bool,
+    /// Building footprint from rules `Foundation=WxH` (each axis 1..=12). Units ignore.
+    pub foundation: Option<(i32, i32)>,
+    /// Water-bound structure: explicit `WaterBound` wins; else building && `Naval=yes`.
+    pub water_bound: bool,
+    /// Placement adjacency (`Adjacent`); legal 1..=64, else land 1 / water 12.
+    pub adjacent: i32,
+    /// Insignificant=yes (stored for later win/loss; combat formulas unchanged).
+    pub insignificant: bool,
+    /// TickTank=yes.
+    pub tick_tank: bool,
+    /// Returnable explicit value, else General.ReturnStructures (default false).
+    pub returnable: bool,
+    /// NeedsEngineer=yes (also forces Sight=6 while parsing).
+    pub needs_engineer: bool,
+    /// Wall=yes.
+    pub wall: bool,
+    /// CanBeOccupied=yes (default false).
+    pub can_be_occupied: bool,
+    /// ConstructionYard=yes (default false).
+    pub construction_yard: bool,
+    /// Turret=yes non-aircraft vehicle: `Some(step32)` with step32 = round(ROT×45) in 1/32°.
+    /// `Some(0)` means instant turn; `None` means no turret bind.
+    pub turret: Option<u16>,
+}
+
+/// Carrier hangar: which gun slots spawn craft, and reload / regen timers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WingRules {
+    /// Bit0 = primary, bit1 = secondary (after weapon_pair promotion).
+    pub slots: u8,
+    pub aircraft: String,
+    /// Host `SpawnsNumber`: hangar berths (craft slots), clamped 1..=8.
+    pub count: u8,
+    /// Aircraft-section `Ammo`: bombs each craft may drop, clamped 1..=8 (default 1).
+    pub ammo: u8,
+    pub reload: u16,
+    pub regen: u16,
+}
+
+/// Gattling stage ladder: threshold plus ground/air weapon pair per stage.
+#[derive(Debug, Clone)]
+pub struct SpinRules {
+    pub stages: Vec<(u32, Weapon, Weapon)>,
+    pub up: u16,
+    pub down: u16,
+}
+
+/// Resolved weapon with warhead verses as integer millipercent (1000 = 100%).
+/// `targets`: 0 none, 1 ground(+water), 2 air, 3 both — from Projectile AA/AG.
+#[derive(Debug, Clone)]
+pub struct Weapon {
+    pub damage: i32,
+    pub range_256: i32,
+    pub rof: u16,
+    pub warhead: String,
+    pub verses: Vec<i32>,
+    pub targets: u8,
+    pub ballistics: Ballistics,
+    /// Projectile ROT nonzero (not ballistics style) — missile-style aim gate.
+    pub guided: bool,
+    /// Weapon OmniFire — skip facing gate when firing.
+    pub omni: bool,
+}
+
+pub(super) struct SectionIndex<'a> {
+    /// lowercased section name → entries
+    map: BTreeMap<String, &'a [(String, String)]>,
+}
+
+impl<'a> SectionIndex<'a> {
+    fn build(sections: &'a Sections) -> Self {
+        let mut map = BTreeMap::new();
+        for (name, entries) in sections {
+            if name.len() > MAX_NAME {
+                continue;
+            }
+            map.insert(normalize_key(name), entries.as_slice());
+        }
+        Self { map }
+    }
+
+    pub(super) fn get(&self, name: &str) -> Option<&'a [(String, String)]> {
+        map_get_normalized(&self.map, name).copied()
+    }
+
+    pub(super) fn value(&self, section: &str, key: &str) -> Option<&'a str> {
+        let entries = self.get(section)?;
+        // Last matching key wins.
+        entries
+            .iter()
+            .rev()
+            .find(|(k, _)| eq_key(k, key))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+fn ingest_types(
+    lookup: &SectionIndex<'_>,
+    list_name: &str,
+    kind: u8,
+    from_aircraft: bool,
+    out: &mut BTreeMap<String, Techno>,
+) {
+    let Some(list) = lookup.get(list_name) else {
+        return;
+    };
+    let mut seen = BTreeMap::<String, ()>::new();
+    for (_idx, type_name) in list {
+        if out.len() >= MAX_TECHNOS {
+            break;
+        }
+        let trimmed = type_name.trim();
+        if trimmed.is_empty() || trimmed.len() > MAX_NAME {
+            continue;
+        }
+        let id = clamp_name(trimmed);
+        if id.is_empty() {
+            continue;
+        }
+        let key = normalize_key(&id);
+        if seen.insert(key.clone(), ()).is_some() {
+            continue;
+        }
+        let techno = parse_techno(lookup, id, kind, from_aircraft);
+        out.insert(key, techno);
+    }
+}
+
+fn parse_techno(lookup: &SectionIndex<'_>, id: String, kind: u8, from_aircraft: bool) -> Techno {
+    let section = id.as_str();
+    let strength = parse_i32_floor(lookup.value(section, "Strength").unwrap_or("")).unwrap_or(0);
+    let speed = parse_u16_clamped(lookup.value(section, "Speed").unwrap_or("")).unwrap_or(0);
+    let needs_engineer = parse_bool(lookup.value(section, "NeedsEngineer").unwrap_or(""), false);
+    let sight_raw = parse_number(lookup.value(section, "Sight").unwrap_or(""))
+        .map(|n| n.trunc() as i64)
+        .unwrap_or(1);
+    let sight = if needs_engineer {
+        6
+    } else {
+        sight_raw.clamp(0, i64::from(MAX_SIGHT)) as u16
+    };
+    let cost = parse_u32_clamped(lookup.value(section, "Cost").unwrap_or("")).unwrap_or(0);
+    let power = parse_i32_floor(lookup.value(section, "Power").unwrap_or("")).unwrap_or(0);
+    let image_raw = lookup.value(section, "Image").unwrap_or("").trim();
+    let image = if image_raw.is_empty() {
+        id.clone()
+    } else {
+        clamp_name(image_raw)
+    };
+    let owner = parse_list(lookup.value(section, "Owner").unwrap_or(""));
+    let prerequisites = parse_list(lookup.value(section, "Prerequisite").unwrap_or(""));
+    let armor = clamp_name(lookup.value(section, "Armor").unwrap_or("").trim());
+    let burst_delays = parse_burst_delays(lookup.value(section, "BurstDelay").unwrap_or(""));
+    let mut primary = resolve_weapon(
+        lookup,
+        lookup.value(section, "Primary").unwrap_or(""),
+        &burst_delays,
+        Some(section),
+    );
+    let mut secondary = resolve_weapon(
+        lookup,
+        lookup.value(section, "Secondary").unwrap_or(""),
+        &burst_delays,
+        Some(section),
+    );
+    let spin = parse_spin(lookup, section, &burst_delays);
+    if let Some((_, first, second)) = spin.as_ref().and_then(|r| r.stages.first()) {
+        primary = Some(first.clone());
+        secondary = Some(second.clone());
+    }
+    // Wing slots follow pre-strip weapon_pair occupancy (carriers are not Spawned).
+    let wing = wing::parse_wing(lookup, section, primary.is_some(), secondary.is_some());
+    // Spawned=yes non-missile craft: Primary only (no collision Secondary).
+    if wing::strip_spawned_secondary(lookup, section) {
+        secondary = None;
+    }
+    let harvester = parse_bool(lookup.value(section, "Harvester").unwrap_or(""), false)
+        || parse_bool(
+            lookup.value(section, "ResourceGatherer").unwrap_or(""),
+            false,
+        );
+    let refinery = parse_bool(lookup.value(section, "Refinery").unwrap_or(""), false);
+    let factory = clamp_name(lookup.value(section, "Factory").unwrap_or("").trim());
+    let mobility = parse_mobility(lookup, section, from_aircraft);
+    let tech_level = parse_i32_floor(lookup.value(section, "TechLevel").unwrap_or("")).unwrap_or(0);
+    let build_cat = clamp_name(lookup.value(section, "BuildCat").unwrap_or("").trim());
+    let deploys_into = clamp_name(lookup.value(section, "DeploysInto").unwrap_or("").trim());
+    let undeploys_into = clamp_name(lookup.value(section, "UndeploysInto").unwrap_or("").trim());
+    let passengers = parse_u8_range(lookup.value(section, "Passengers").unwrap_or(""), 0, 0, 64);
+    let size = parse_u8_range(lookup.value(section, "Size").unwrap_or(""), 1, 1, 64);
+    let size_limit = parse_u8_range(lookup.value(section, "SizeLimit").unwrap_or(""), 1, 1, 64);
+    let open_topped = parse_bool(lookup.value(section, "OpenTopped").unwrap_or(""), false);
+    let brace = parse_brace(
+        lookup,
+        section,
+        kind,
+        primary.is_some(),
+        secondary.is_some(),
+    );
+    let special = parse_special(lookup, section);
+    let quarters = parse_quarters(lookup, section, kind, &burst_delays);
+    let naval = parse_naval(lookup, section, &primary, &secondary);
+    let movement_scale = parse_movement_scale(lookup.value(section, "Locomotor").unwrap_or(""));
+    let ignore_auto = parse_ignore_auto(lookup, section, kind, from_aircraft, harvester);
+    let unsellable = is_explicit_yes(lookup.value(section, "Unsellable"));
+    let c4_delay = parse_c4_delay(lookup, section, kind);
+    let can_c4 = parse_can_c4(lookup, section, kind);
+    let guard_range = parse_guard_range(lookup.value(section, "GuardRange").unwrap_or(""));
+    let no_passive = parse_no_passive(lookup, section);
+    let foundation = parse_foundation(lookup.value(section, "Foundation").unwrap_or(""), kind);
+    let water_bound = parse_water_bound(lookup, section, kind, &naval);
+    let adjacent = parse_adjacent(lookup.value(section, "Adjacent").unwrap_or(""), water_bound);
+    let insignificant = parse_bool(lookup.value(section, "Insignificant").unwrap_or(""), false);
+    let tick_tank = parse_bool(lookup.value(section, "TickTank").unwrap_or(""), false);
+    let returnable = parse_returnable(lookup, section);
+    let wall = parse_bool(lookup.value(section, "Wall").unwrap_or(""), false);
+    let can_be_occupied = parse_bool(lookup.value(section, "CanBeOccupied").unwrap_or(""), false);
+    let construction_yard = parse_bool(
+        lookup.value(section, "ConstructionYard").unwrap_or(""),
+        false,
+    );
+    let turret = parse_turret_step32(lookup, section, kind, from_aircraft);
+
+    Techno {
+        id,
+        index: 0,
+        kind,
+        strength,
+        speed,
+        sight,
+        cost,
+        power,
+        image,
+        owner,
+        prerequisites,
+        armor,
+        primary,
+        secondary,
+        harvester,
+        refinery,
+        factory,
+        mobility,
+        tech_level,
+        build_cat,
+        deploys_into,
+        undeploys_into,
+        passengers,
+        size,
+        size_limit,
+        open_topped,
+        brace,
+        special,
+        spin,
+        quarters,
+        naval,
+        wing,
+        movement_scale,
+        ignore_auto,
+        unsellable,
+        c4_delay,
+        can_c4,
+        guard_range,
+        no_passive,
+        foundation,
+        water_bound,
+        adjacent,
+        insignificant,
+        tick_tank,
+        returnable,
+        needs_engineer,
+        wall,
+        can_be_occupied,
+        construction_yard,
+        turret,
+    }
+}
+
+/// VehicleTypes only: Turret=yes → round(ROT×45) as 1/32° step (default ROT 0 → step 0).
+fn parse_turret_step32(
+    lookup: &SectionIndex<'_>,
+    section: &str,
+    kind: u8,
+    from_aircraft: bool,
+) -> Option<u16> {
+    if kind != 1 || from_aircraft {
+        return None;
+    }
+    if !parse_bool(lookup.value(section, "Turret").unwrap_or(""), false) {
+        return None;
+    }
+    let rot = parse_number(lookup.value(section, "ROT").unwrap_or("")).unwrap_or(0.0);
+    Some(rot_to_step32(rot))
+}
+
+/// Effective round of ROT×45 into 1/32° units; non-finite / negative → 0.
+fn rot_to_step32(rot: f64) -> u16 {
+    if !rot.is_finite() {
+        return 0;
+    }
+    let stepped = (rot * 45.0).round();
+    if !stepped.is_finite() || stepped <= 0.0 {
+        0
+    } else if stepped >= f64::from(u16::MAX) {
+        u16::MAX
+    } else {
+        stepped as u16
+    }
+}
+
+/// Returnable explicit yes/no wins; otherwise General.ReturnStructures (default false).
+fn parse_returnable(lookup: &SectionIndex<'_>, section: &str) -> bool {
+    let raw = lookup.value(section, "Returnable");
+    if is_explicit_yes(raw) {
+        return true;
+    }
+    if is_explicit_no(raw) {
+        return false;
+    }
+    parse_bool(
+        lookup.value("General", "ReturnStructures").unwrap_or(""),
+        false,
+    )
+}
+
+/// LandTargeting / NavalTargeting and surface flags. Missing keys → default (0 / false).
+/// `promoted` is set when only secondary resolves (lone-secondary elevation).
+fn parse_naval(
+    lookup: &SectionIndex<'_>,
+    section: &str,
+    primary: &Option<Weapon>,
+    secondary: &Option<Weapon>,
+) -> NavalProfile {
+    let speed_type = lookup.value(section, "SpeedType").unwrap_or("").trim();
+    NavalProfile {
+        land: parse_u8_range(
+            lookup.value(section, "LandTargeting").unwrap_or(""),
+            0,
+            0,
+            2,
+        ),
+        sea: parse_u8_range(
+            lookup.value(section, "NavalTargeting").unwrap_or(""),
+            0,
+            0,
+            7,
+        ),
+        underwater: parse_bool(lookup.value(section, "Underwater").unwrap_or(""), false),
+        organic: parse_bool(lookup.value(section, "Organic").unwrap_or(""), false),
+        unnatural: parse_bool(lookup.value(section, "Unnatural").unwrap_or(""), false),
+        naval: parse_bool(lookup.value(section, "Naval").unwrap_or(""), false),
+        floats: eq_key(speed_type, "Float"),
+        spawned: parse_bool(lookup.value(section, "Spawned").unwrap_or(""), false),
+        promoted: primary.is_none() && secondary.is_some(),
+    }
+}
+
+/// Shelter capacity / occupier weapon profile. Ordinary technos stay [`Quarters::default`].
+fn parse_quarters(
+    lookup: &SectionIndex<'_>,
+    section: &str,
+    kind: u8,
+    burst_delays: &[u8; MAX_BURST_DELAYS],
+) -> Quarters {
+    let mut quarters = Quarters::default();
+
+    // Buildings: CanBeOccupied + MaxNumberOccupants in 1..=32.
+    if kind == 2 {
+        let can_be_occupied =
+            parse_bool(lookup.value(section, "CanBeOccupied").unwrap_or(""), false);
+        if can_be_occupied {
+            let max = parse_number(lookup.value(section, "MaxNumberOccupants").unwrap_or(""))
+                .map(|n| n.trunc() as i64)
+                .unwrap_or(0);
+            if (1..=i64::from(MAX_OCCUPANTS)).contains(&max) {
+                quarters.capacity = max as u8;
+                // Missing CanOccupyFire → RA2-compatible allow fire.
+                quarters.can_fire = match lookup.value(section, "CanOccupyFire") {
+                    None => true,
+                    Some(raw) if raw.trim().is_empty() => true,
+                    Some(raw) => parse_bool(raw, true),
+                };
+                quarters.red_percent = parse_condition_red(lookup);
+            }
+        }
+    }
+
+    // Infantry only: Occupier + OccupyWeapon (else Primary) with CombatDamage multipliers.
+    if kind == 0 && parse_bool(lookup.value(section, "Occupier").unwrap_or(""), false) {
+        quarters.occupier = true;
+        if let Some((weapon, ballistics)) = parse_occupy_weapon(lookup, section, burst_delays) {
+            quarters.weapon = Some(weapon);
+            quarters.ballistics = ballistics;
+        }
+    }
+
+    quarters
+}
+
+fn parse_condition_red(lookup: &SectionIndex<'_>) -> u8 {
+    let raw = lookup
+        .value("AudioVisual", "ConditionRed")
+        .unwrap_or("")
+        .trim();
+    if raw.is_empty() {
+        return DEFAULT_CONDITION_RED;
+    }
+    let stripped = raw.strip_suffix('%').unwrap_or(raw).trim();
+    match parse_number(stripped) {
+        None => DEFAULT_CONDITION_RED,
+        Some(n) => n.trunc().clamp(0.0, 100.0) as u8,
+    }
+}
+
+fn parse_occupy_weapon(
+    lookup: &SectionIndex<'_>,
+    section: &str,
+    burst_delays: &[u8; MAX_BURST_DELAYS],
+) -> Option<(WeaponSpec, Ballistics)> {
+    let occupy = lookup.value(section, "OccupyWeapon").unwrap_or("").trim();
+    let primary = lookup.value(section, "Primary").unwrap_or("").trim();
+    let name = if !occupy.is_empty() && !eq_key(occupy, "none") {
+        occupy
+    } else {
+        primary
+    };
+    let weapon = resolve_weapon(lookup, name, burst_delays, Some(section))?;
+
+    let range_cells = parse_number(
+        lookup
+            .value("CombatDamage", "OccupyWeaponRange")
+            .unwrap_or(""),
+    )
+    .map(|n| n.trunc() as i64)
+    .unwrap_or(i64::from(DEFAULT_OCCUPY_RANGE_CELLS))
+    .clamp(0, i64::from(i32::MAX) / 256);
+    let range_256 = clamp_i32(range_cells * 256);
+
+    let dmg_mult = parse_number(
+        lookup
+            .value("CombatDamage", "OccupyDamageMultiplier")
+            .unwrap_or(""),
+    )
+    .unwrap_or(1.0);
+    let damage = clamp_i32(((weapon.damage as f64) * dmg_mult).trunc() as i64);
+
+    let rof_mult = parse_number(
+        lookup
+            .value("CombatDamage", "OccupyROFMultiplier")
+            .unwrap_or(""),
+    )
+    .filter(|n| *n > 0.0)
+    .unwrap_or(1.0);
+    let rof =
+        ((f64::from(weapon.rof) / rof_mult).trunc() as i64).clamp(0, i64::from(u16::MAX)) as u16;
+
+    let mut verses = [1000; VERSE_SLOTS];
+    for (i, &v) in weapon.verses.iter().take(VERSE_SLOTS).enumerate() {
+        verses[i] = v;
+    }
+
+    Some((
+        WeaponSpec {
+            targets: weapon.targets,
+            range_256,
+            damage,
+            rof,
+            verses,
+        },
+        weapon.ballistics,
+    ))
+}
+
+/// IsGattling ladder from WeaponCount / WeaponStages / Weapon1..16 / Stage1..8 / RateUp|Down.
+/// Requires 2..=8 stages with strictly increasing thresholds and both weapons per pair.
+/// Bad or incomplete configs return None so Primary/Secondary stay as ordinary weapons.
+fn parse_spin(
+    lookup: &SectionIndex<'_>,
+    section: &str,
+    burst_delays: &[u8; MAX_BURST_DELAYS],
+) -> Option<SpinRules> {
+    if !parse_bool(lookup.value(section, "IsGattling").unwrap_or(""), false) {
+        return None;
+    }
+    let weapon_count = parse_number(lookup.value(section, "WeaponCount").unwrap_or(""))
+        .map(|n| n.trunc() as i64)
+        .unwrap_or(0)
+        .clamp(0, 16) as usize;
+    let stage_cap = parse_number(lookup.value(section, "WeaponStages").unwrap_or(""))
+        .map(|n| n.trunc() as i64)
+        .unwrap_or(1)
+        .clamp(0, i64::from(MAX_SPIN_STAGES as u32)) as usize;
+    let n = (weapon_count / 2).min(stage_cap).min(MAX_SPIN_STAGES);
+    if n < 2 {
+        return None;
+    }
+
+    let mut stages = Vec::with_capacity(n);
+    let mut prev: Option<u32> = None;
+    for i in 0..n {
+        let stage_key = format!("Stage{}", i + 1);
+        let threshold = parse_u32_clamped(lookup.value(section, &stage_key).unwrap_or(""))?;
+        if let Some(p) = prev {
+            if threshold <= p {
+                return None;
+            }
+        }
+        prev = Some(threshold);
+
+        let primary_key = format!("Weapon{}", i * 2 + 1);
+        let secondary_key = format!("Weapon{}", i * 2 + 2);
+        let primary = resolve_weapon(
+            lookup,
+            lookup.value(section, &primary_key).unwrap_or(""),
+            burst_delays,
+            Some(section),
+        )?;
+        let secondary = resolve_weapon(
+            lookup,
+            lookup.value(section, &secondary_key).unwrap_or(""),
+            burst_delays,
+            Some(section),
+        )?;
+        stages.push((threshold, primary, secondary));
+    }
+
+    let up = parse_u16_clamped(lookup.value(section, "RateUp").unwrap_or("")).unwrap_or(0);
+    let down = parse_u16_clamped(lookup.value(section, "RateDown").unwrap_or("")).unwrap_or(0);
+    Some(SpinRules { stages, up, down })
+}
+
+/// Unit BurstDelay CSV → up to seven inter-shot delays (0 = runtime 3..5 fallback).
+fn parse_burst_delays(raw: &str) -> [u8; MAX_BURST_DELAYS] {
+    let mut out = [0u8; MAX_BURST_DELAYS];
+    for (i, part) in split_list(raw).take(MAX_BURST_DELAYS).enumerate() {
+        out[i] = parse_u8_range(part, 0, 0, u8::MAX);
+    }
+    out
+}
+
+/// Infantry Deployer=yes + DeployFire=yes with both weapons, rejecting Secondary
+/// AreaFire (e.g. RadEruptionWeapon) and mind-control warheads on either weapon.
+fn parse_brace(
+    lookup: &SectionIndex<'_>,
+    section: &str,
+    kind: u8,
+    has_primary: bool,
+    has_secondary: bool,
+) -> bool {
+    if kind != 0 || !has_primary || !has_secondary {
+        return false;
+    }
+    if !parse_bool(lookup.value(section, "Deployer").unwrap_or(""), false) {
+        return false;
+    }
+    if !parse_bool(lookup.value(section, "DeployFire").unwrap_or(""), false) {
+        return false;
+    }
+    if weapon_has_area_fire(lookup, lookup.value(section, "Secondary").unwrap_or("")) {
+        return false;
+    }
+    if weapon_has_mind_control(lookup, lookup.value(section, "Primary").unwrap_or(""))
+        || weapon_has_mind_control(lookup, lookup.value(section, "Secondary").unwrap_or(""))
+    {
+        return false;
+    }
+    true
+}
+
+fn weapon_has_area_fire(lookup: &SectionIndex<'_>, raw: &str) -> bool {
+    let name = raw.trim();
+    if name.is_empty() || eq_key(name, "none") {
+        return false;
+    }
+    let weapon = clamp_name(name);
+    parse_bool(lookup.value(&weapon, "AreaFire").unwrap_or(""), false)
+}
+
+fn weapon_has_mind_control(lookup: &SectionIndex<'_>, raw: &str) -> bool {
+    let name = raw.trim();
+    if name.is_empty() || eq_key(name, "none") {
+        return false;
+    }
+    let weapon = clamp_name(name);
+    let warhead = clamp_name(lookup.value(&weapon, "Warhead").unwrap_or("").trim());
+    if warhead.is_empty() {
+        return false;
+    }
+    parse_bool(lookup.value(&warhead, "MindControl").unwrap_or(""), false)
+}
+
+/// Mind-control capacity only when Primary warhead has MindControl=yes.
+fn parse_special(lookup: &SectionIndex<'_>, section: &str) -> Special {
+    let mut special = Special {
+        immune: parse_bool(
+            lookup.value(section, "ImmuneToPsionics").unwrap_or(""),
+            false,
+        ),
+        powered: parse_bool(lookup.value(section, "Powered").unwrap_or(""), false),
+        engineer: parse_bool(lookup.value(section, "Engineer").unwrap_or(""), false),
+        capturable: parse_bool(lookup.value(section, "Capturable").unwrap_or(""), false),
+        ..Default::default()
+    };
+
+    let primary = lookup.value(section, "Primary").unwrap_or("").trim();
+    if primary.is_empty() || eq_key(primary, "none") {
+        return special;
+    }
+    let weapon = clamp_name(primary);
+    let warhead = clamp_name(lookup.value(&weapon, "Warhead").unwrap_or("").trim());
+    if warhead.is_empty() || !parse_bool(lookup.value(&warhead, "MindControl").unwrap_or(""), false)
+    {
+        return special;
+    }
+    let damage = parse_i32_floor(lookup.value(&weapon, "Damage").unwrap_or("")).unwrap_or(0);
+    special.capacity = damage.clamp(1, 64) as u8;
+    special.infinite = parse_bool(
+        lookup.value(&weapon, "InfiniteMindControl").unwrap_or(""),
+        false,
+    );
+    special
+}
+
+/// CombatDamage OverloadCount / OverloadDamage / OverloadFrames → four u16 slots.
+fn parse_overload(lookup: &SectionIndex<'_>) -> Overload {
+    Overload {
+        count: parse_u16_quad(
+            lookup.value("CombatDamage", "OverloadCount").unwrap_or(""),
+            DEFAULT_OVERLOAD_COUNT,
+        ),
+        damage: parse_u16_quad(
+            lookup.value("CombatDamage", "OverloadDamage").unwrap_or(""),
+            DEFAULT_OVERLOAD_DAMAGE,
+        ),
+        frames: parse_u16_quad(
+            lookup.value("CombatDamage", "OverloadFrames").unwrap_or(""),
+            DEFAULT_OVERLOAD_FRAMES,
+        ),
+    }
+}
+
+/// General.MaximumQueuedObjects + 1 → queue capacity; missing/illegal → 30; clamp 1..=64.
+fn parse_queue_capacity(lookup: &SectionIndex<'_>) -> usize {
+    match parse_number(
+        lookup
+            .value("General", "MaximumQueuedObjects")
+            .unwrap_or(""),
+    ) {
+        None => DEFAULT_QUEUE_CAPACITY,
+        Some(n) => {
+            let v = n.trunc() as i64;
+            if v < 0 {
+                DEFAULT_QUEUE_CAPACITY
+            } else {
+                (v as u64).saturating_add(1).clamp(1, 64) as usize
+            }
+        }
+    }
+}
+
+/// General.BuildupTime minutes → floor(minutes × 900) ticks; missing/illegal → 0.
+fn parse_buildup_ticks(lookup: &SectionIndex<'_>) -> u32 {
+    parse_nonneg_minutes_ticks_900(lookup.value("General", "BuildupTime").unwrap_or(""))
+        .unwrap_or(0)
+}
+
+/// General.ChronoHarvTooFarDistance → max chrono recall cells; missing/illegal → 50.
+/// 0 disables; values above 2048 clamp to 2048.
+fn parse_chrono_harv_too_far(lookup: &SectionIndex<'_>) -> u32 {
+    match parse_number(
+        lookup
+            .value("General", "ChronoHarvTooFarDistance")
+            .unwrap_or(""),
+    ) {
+        None => DEFAULT_CHRONO_HARV_TOO_FAR,
+        Some(n) => {
+            let v = n.trunc() as i64;
+            if v < 0 {
+                DEFAULT_CHRONO_HARV_TOO_FAR
+            } else if v > i64::from(MAX_CHRONO_HARV_TOO_FAR) {
+                MAX_CHRONO_HARV_TOO_FAR
+            } else {
+                v as u32
+            }
+        }
+    }
+}
+
+/// Riparius/Cruentus `Value`: trim, strict decimal integer in 1..=65535, else `default`.
+fn parse_ore_gem_value(raw: &str, default: u32) -> u32 {
+    parse_strict_u32_1_to_65535(raw).unwrap_or(default)
+}
+
+/// VehicleTypes-only miners: Harvester=yes or id CMIN/HARV, non-flying, Storage 1..=65535.
+fn parse_miner_profiles(
+    lookup: &SectionIndex<'_>,
+    max_recall: u32,
+) -> BTreeMap<String, MinerProfile> {
+    let mut miners = BTreeMap::new();
+    let Some(list) = lookup.get("VehicleTypes") else {
+        return miners;
+    };
+    let mut seen = BTreeMap::<String, ()>::new();
+    for (_idx, type_name) in list {
+        let trimmed = type_name.trim();
+        if trimmed.is_empty() || trimmed.len() > MAX_NAME {
+            continue;
+        }
+        let id = clamp_name(trimmed);
+        if id.is_empty() {
+            continue;
+        }
+        let key = normalize_key(&id);
+        if seen.insert(key.clone(), ()).is_some() {
+            continue;
+        }
+        let section = id.as_str();
+        let named = eq_key(section, "CMIN") || eq_key(section, "HARV");
+        let harvester = parse_bool(lookup.value(section, "Harvester").unwrap_or(""), false);
+        if !harvester && !named {
+            continue;
+        }
+        // Aircraft list is separate; still reject MovementZone=Fly vehicles.
+        if parse_mobility(lookup, section, false) == 2 {
+            continue;
+        }
+        let Some(storage) =
+            parse_strict_u32_1_to_65535(lookup.value(section, "Storage").unwrap_or(""))
+        else {
+            continue;
+        };
+        let teleporter = parse_bool(lookup.value(section, "Teleporter").unwrap_or(""), false);
+        miners.insert(
+            key,
+            MinerProfile {
+                storage,
+                teleporter,
+                max_recall,
+            },
+        );
+    }
+    miners
+}
+
+/// Strict decimal digits only, value in 1..=65535 (Storage / ore / gem Value).
+fn parse_strict_u32_1_to_65535(raw: &str) -> Option<u32> {
+    let value = raw.trim();
+    if value.is_empty() || value.len() > MAX_VALUE {
+        return None;
+    }
+    if !value.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let v: u32 = value.parse().ok()?;
+    if (1..=MAX_MINER_STORAGE).contains(&v) {
+        Some(v)
+    } else {
+        None
+    }
+}
+
+/// Comma list into four slots; missing / bad entries keep the matching default.
+fn parse_u16_quad(raw: &str, defaults: [u16; 4]) -> [u16; 4] {
+    let mut out = defaults;
+    for (i, part) in split_list(raw).take(4).enumerate() {
+        if let Some(v) = parse_u16_clamped(part) {
+            out[i] = v;
+        }
+    }
+    out
+}
+
+fn default_base_units() -> Vec<String> {
+    // TODO(compat): temporary three-faction MCV ids until General.BaseUnit is always present.
+    DEFAULT_BASE_UNIT_IDS
+        .iter()
+        .map(|id| (*id).to_string())
+        .collect()
+}
+
+/// General.BaseUnit comma list; empty / missing → three-faction MCV fallback.
+fn parse_base_units(lookup: &SectionIndex<'_>) -> Vec<String> {
+    let list = parse_list(lookup.value("General", "BaseUnit").unwrap_or(""));
+    if list.is_empty() {
+        return default_base_units();
+    }
+    list
+}
+
+/// Hard/medium/easy triple: missing key → `defaults`; key present with short list → 0 for gaps.
+fn parse_difficulty_triple(raw: Option<&str>, defaults: [u32; 3]) -> [u32; 3] {
+    let Some(raw) = raw else {
+        return defaults;
+    };
+    let mut out = [0u32; 3];
+    for (i, part) in split_list(raw).take(3).enumerate() {
+        out[i] = parse_u32_clamped(part).unwrap_or(0);
+    }
+    out
+}
+
+/// Locomotor name or full CLSID → movement scale. Missing / unknown → 0 (legacy).
+/// Ship / Vehicle / Chrono → 65; other known locomotor types → 100.
+fn parse_movement_scale(raw: &str) -> u8 {
+    let value = raw.trim();
+    if value.is_empty() {
+        return 0;
+    }
+    // Direct type names (case-insensitive).
+    if eq_key(value, "Ship") || eq_key(value, "Vehicle") || eq_key(value, "Chrono") {
+        return 65;
+    }
+    if eq_key(value, "Aircraft")
+        || eq_key(value, "Hover")
+        || eq_key(value, "Infantry")
+        || eq_key(value, "Jumpjet")
+        || eq_key(value, "Missile")
+        || eq_key(value, "Statue")
+    {
+        return 100;
+    }
+    // Full CLSID strings from standard locomotor assets (match rules layer only).
+    const SHIP: &str = "{2BEA74E1-7CCA-11d3-BE14-00104B62A16C}";
+    const VEHICLE: &str = "{4A582741-9839-11d1-B709-00A024DDAFD1}";
+    const CHRONO: &str = "{4A582747-9839-11d1-B709-00A024DDAFD1}";
+    const AIRCRAFT: &str = "{4A582746-9839-11d1-B709-00A024DDAFD1}";
+    const HOVER: &str = "{4A582742-9839-11d1-B709-00A024DDAFD1}";
+    const INFANTRY: &str = "{4A582744-9839-11d1-B709-00A024DDAFD1}";
+    const JUMPJET: &str = "{92612C46-F71F-11d1-AC9F-006008055BB5}";
+    const MISSILE: &str = "{B7B49766-E576-11d3-9BD9-00104B972FE8}";
+    if eq_key(value, SHIP) || eq_key(value, VEHICLE) || eq_key(value, CHRONO) {
+        return 65;
+    }
+    if eq_key(value, AIRCRAFT)
+        || eq_key(value, HOVER)
+        || eq_key(value, INFANTRY)
+        || eq_key(value, JUMPJET)
+        || eq_key(value, MISSILE)
+    {
+        return 100;
+    }
+    0
+}
+
+/// Mobility: 0 land, 1 water, 2 fly, 3 amphibious.
+/// Flight wins; Amphibious/Hover beat Naval=yes; then water/float/naval; else land.
+fn parse_mobility(lookup: &SectionIndex<'_>, section: &str, from_aircraft: bool) -> u8 {
+    let zone = lookup.value(section, "MovementZone").unwrap_or("").trim();
+    let speed_type = lookup.value(section, "SpeedType").unwrap_or("").trim();
+    let naval = parse_bool(lookup.value(section, "Naval").unwrap_or(""), false);
+
+    if from_aircraft || eq_key(zone, "Fly") {
+        return 2;
+    }
+    if amphibious_zone(zone) || eq_key(speed_type, "Hover") || eq_key(zone, "Hover") {
+        return 3;
+    }
+    if eq_key(zone, "Water") || eq_key(speed_type, "Float") || naval {
+        return 1;
+    }
+    0
+}
+
+fn amphibious_zone(zone: &str) -> bool {
+    let lower = zone.to_ascii_lowercase();
+    lower == "amphibious" || lower.starts_with("amphibious")
+}
+
+pub(super) fn resolve_weapon(
+    lookup: &SectionIndex<'_>,
+    raw: &str,
+    burst_delays: &[u8; MAX_BURST_DELAYS],
+    host: Option<&str>,
+) -> Option<Weapon> {
+    let name = raw.trim();
+    if name.is_empty() || eq_key(name, "none") {
+        return None;
+    }
+    let name = clamp_name(name);
+    let damage = parse_i32_floor(lookup.value(&name, "Damage").unwrap_or("")).unwrap_or(0);
+    let range = parse_number(lookup.value(&name, "Range").unwrap_or("")).unwrap_or(0.0);
+    let range_256 = if (range + 2.0).abs() < f64::EPSILON {
+        i32::MAX
+    } else {
+        clamp_i32((range * 256.0).trunc() as i64)
+    };
+    let rof = parse_u16_clamped(lookup.value(&name, "ROF").unwrap_or("")).unwrap_or(0);
+    let warhead = clamp_name(lookup.value(&name, "Warhead").unwrap_or("").trim());
+    let verses = if warhead.is_empty() {
+        Vec::new()
+    } else {
+        parse_verses(lookup.value(&warhead, "Verses").unwrap_or(""))
+    };
+    let targets = projectile_targets(lookup, &name);
+    let guided = projectile_rot_nonzero(lookup, &name);
+    let omni = parse_bool(lookup.value(&name, "OmniFire").unwrap_or(""), false);
+    let mut ballistics = parse_ballistics(lookup, &name, &warhead, burst_delays);
+    ballistics.minimum_256 =
+        missiles::minimum_range_256(lookup.value(&name, "MinimumRange").unwrap_or(""));
+    let mut weapon = Weapon {
+        damage,
+        range_256,
+        rof,
+        warhead,
+        verses,
+        targets,
+        ballistics,
+        guided,
+        omni,
+    };
+    if let Some(host) = host {
+        missiles::overlay_spawned_missile(lookup, host, &name, &mut weapon);
+        wing::overlay_wing_launcher(lookup, host, &name, &mut weapon);
+    }
+    Some(weapon)
+}
+
+/// Projectile / warhead → [`Ballistics`].
+/// Arcing → style 1 / speed 96; else ROT>0 and not Inviso/laser/bolt → style 2;
+/// otherwise instant. Warhead supplies spread, edge, allies, and first safe AnimList name.
+/// Weapon Burst (0/1 = single, max 8) and owning-unit BurstDelay CSV fill burst fields.
+fn parse_ballistics(
+    lookup: &SectionIndex<'_>,
+    weapon: &str,
+    warhead: &str,
+    burst_delays: &[u8; MAX_BURST_DELAYS],
+) -> Ballistics {
+    let mut ballistics = Ballistics::default();
+
+    let proj = lookup.value(weapon, "Projectile").unwrap_or("").trim();
+    if !proj.is_empty() && !eq_key(proj, "none") {
+        let arcing = parse_bool(lookup.value(proj, "Arcing").unwrap_or(""), false);
+        if arcing {
+            ballistics.style = 1;
+            ballistics.speed_256 = 96;
+        } else {
+            let rot = parse_number(lookup.value(proj, "ROT").unwrap_or("")).unwrap_or(0.0);
+            let inviso = parse_bool(lookup.value(proj, "Inviso").unwrap_or(""), false);
+            let is_laser = parse_bool(lookup.value(weapon, "IsLaser").unwrap_or(""), false);
+            let is_bolt = parse_bool(lookup.value(weapon, "IsElectricBolt").unwrap_or(""), false);
+            if rot > 0.0 && !inviso && !is_laser && !is_bolt {
+                ballistics.style = 2;
+                let speed =
+                    parse_number(lookup.value(weapon, "Speed").unwrap_or("")).unwrap_or(0.0);
+                let raw = (256.0 * speed / 100.0).trunc() as i64;
+                ballistics.speed_256 = raw.clamp(1, 256) as u16;
+            }
+        }
+    }
+
+    if !warhead.is_empty() {
+        // Keep fractional cells (e.g. .3 / .5 / 2.7); clamp 0..=8, then round(cells * 256).
+        let cells = parse_number(lookup.value(warhead, "CellSpread").unwrap_or(""))
+            .unwrap_or(0.0)
+            .clamp(0.0, 8.0);
+        ballistics.spread_256 = (cells * 256.0).round() as u16;
+
+        let edge_raw = lookup.value(warhead, "PercentAtMax").unwrap_or("").trim();
+        let edge = if edge_raw.is_empty() {
+            1000
+        } else {
+            parse_millipercent(edge_raw).unwrap_or(1000)
+        };
+        ballistics.edge_1000 = edge.clamp(0, i32::from(u16::MAX)) as u16;
+
+        ballistics.affects_allies =
+            parse_bool(lookup.value(warhead, "AffectsAllies").unwrap_or(""), true);
+        ballistics.anim = parse_anim_list_first(lookup.value(warhead, "AnimList").unwrap_or(""));
+    }
+
+    // Missing Burst keeps 0 (single-shot old path). Explicit 0/1 also single; clamp to 8.
+    ballistics.burst = parse_u8_range(lookup.value(weapon, "Burst").unwrap_or(""), 0, 0, MAX_BURST);
+    ballistics.burst_delays = *burst_delays;
+
+    ballistics
+}
+
+/// First AnimList entry that is a safe SHP basename (1..=16 of `[A-Za-z0-9_-]`), zero-padded.
+pub(super) fn parse_anim_list_first(raw: &str) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    for part in split_list(raw) {
+        if let Some(name) = safe_shp_basename(part) {
+            let bytes = name.as_bytes();
+            out[..bytes.len()].copy_from_slice(bytes);
+            break;
+        }
+    }
+    out
+}
+
+fn safe_shp_basename(raw: &str) -> Option<&str> {
+    let name = raw.trim();
+    let len = name.len();
+    if !(1..=16).contains(&len) {
+        return None;
+    }
+    if !name
+        .bytes()
+        .all(|b| matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
+    {
+        return None;
+    }
+    Some(name)
+}
+
+/// Projectile AA defaults false, AG defaults true → targets 0/1/2/3.
+fn projectile_targets(lookup: &SectionIndex<'_>, weapon: &str) -> u8 {
+    let proj = lookup.value(weapon, "Projectile").unwrap_or("").trim();
+    let (aa, ag) = if proj.is_empty() || eq_key(proj, "none") {
+        (false, true)
+    } else {
+        let aa = parse_bool(lookup.value(proj, "AA").unwrap_or(""), false);
+        let ag = parse_bool(lookup.value(proj, "AG").unwrap_or(""), true);
+        (aa, ag)
+    };
+    match (ag, aa) {
+        (true, true) => 3,
+        (true, false) => 1,
+        (false, true) => 2,
+        (false, false) => 0,
+    }
+}
+
+/// True when the weapon's Projectile has a nonzero ROT (style is not consulted).
+fn projectile_rot_nonzero(lookup: &SectionIndex<'_>, weapon: &str) -> bool {
+    let proj = lookup.value(weapon, "Projectile").unwrap_or("").trim();
+    if proj.is_empty() || eq_key(proj, "none") {
+        return false;
+    }
+    match parse_number(lookup.value(proj, "ROT").unwrap_or("")) {
+        Some(rot) => rot != 0.0,
+        None => false,
+    }
+}
+
+pub(super) fn parse_verses(raw: &str) -> Vec<i32> {
+    let mut out = Vec::new();
+    for part in split_list(raw) {
+        if out.len() >= MAX_VERSES {
+            break;
+        }
+        if let Some(v) = parse_millipercent(part) {
+            out.push(v);
+        }
+    }
+    out
+}
+
+pub(super) fn parse_list(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in split_list(raw) {
+        if out.len() >= MAX_LIST {
+            break;
+        }
+        let item = clamp_name(part);
+        if !item.is_empty() {
+            out.push(item);
+        }
+    }
+    out
+}
+
+fn split_list(raw: &str) -> impl Iterator<Item = &str> {
+    let trimmed = raw.trim().trim_end_matches(',');
+    trimmed.split(',').filter_map(|part| {
+        let p = part.trim();
+        if p.is_empty() { None } else { Some(p) }
+    })
+}
+
+pub(super) fn parse_bool(raw: &str, default: bool) -> bool {
+    let value = raw.trim();
+    if value.is_empty() {
+        return default;
+    }
+    let lower = value.to_ascii_lowercase();
+    if matches!(lower.as_str(), "yes" | "1" | "true" | "on") {
+        return true;
+    }
+    if matches!(lower.as_str(), "no" | "0" | "false" | "off") {
+        return false;
+    }
+    default
+}
+
+/// True only when the value is an explicit affirmative (case-insensitive).
+fn is_explicit_yes(raw: Option<&str>) -> bool {
+    let Some(value) = raw else {
+        return false;
+    };
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "yes" | "1" | "true" | "on"
+    )
+}
+
+/// True only when the value is an explicit negative (case-insensitive).
+fn is_explicit_no(raw: Option<&str>) -> bool {
+    let Some(value) = raw else {
+        return false;
+    };
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "no" | "0" | "false" | "off"
+    )
+}
+
+/// Infantry with C4=yes → Some(floor(CombatDamage.C4Delay × 900)); missing delay → 0.
+fn parse_c4_delay(lookup: &SectionIndex<'_>, section: &str, kind: u8) -> Option<u32> {
+    if kind != 0 || !is_explicit_yes(lookup.value(section, "C4")) {
+        return None;
+    }
+    let raw = lookup.value("CombatDamage", "C4Delay").unwrap_or("");
+    Some(parse_nonneg_minutes_ticks_900(raw).unwrap_or(0))
+}
+
+/// Buildings: CanC4 defaults yes; Wall / InvisibleInGame / Immune=yes → false.
+fn parse_can_c4(lookup: &SectionIndex<'_>, section: &str, kind: u8) -> bool {
+    if kind != 2 {
+        return false;
+    }
+    if is_explicit_yes(lookup.value(section, "Wall"))
+        || is_explicit_yes(lookup.value(section, "InvisibleInGame"))
+        || is_explicit_yes(lookup.value(section, "Immune"))
+    {
+        return false;
+    }
+    parse_bool(lookup.value(section, "CanC4").unwrap_or(""), true)
+}
+
+/// Buildings only: `Foundation=WxH` with each axis in 1..=12. Units / malformed → None.
+fn parse_foundation(raw: &str, kind: u8) -> Option<(i32, i32)> {
+    if kind != 2 {
+        return None;
+    }
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower.len() > MAX_VALUE {
+        return None;
+    }
+    let (left, right) = lower.split_once('x')?;
+    let w: i32 = left.trim().parse().ok()?;
+    let h: i32 = right.trim().parse().ok()?;
+    if !(MIN_FOUNDATION..=MAX_FOUNDATION).contains(&w)
+        || !(MIN_FOUNDATION..=MAX_FOUNDATION).contains(&h)
+    {
+        return None;
+    }
+    Some((w, h))
+}
+
+/// Explicit `WaterBound` yes/no wins; otherwise building && naval.naval.
+fn parse_water_bound(
+    lookup: &SectionIndex<'_>,
+    section: &str,
+    kind: u8,
+    naval: &NavalProfile,
+) -> bool {
+    let raw = lookup.value(section, "WaterBound");
+    if is_explicit_yes(raw) {
+        return true;
+    }
+    if is_explicit_no(raw) {
+        return false;
+    }
+    kind == 2 && naval.naval
+}
+
+/// `Adjacent` in 1..=64 kept; else land 1 / water-bound 12.
+fn parse_adjacent(raw: &str, water_bound: bool) -> i32 {
+    let default = if water_bound {
+        DEFAULT_ADJACENT_WATER
+    } else {
+        DEFAULT_ADJACENT_LAND
+    };
+    match parse_i32_floor(raw) {
+        Some(n) if (MIN_ADJACENT..=MAX_ADJACENT).contains(&n) => n,
+        _ => default,
+    }
+}
+
+/// GuardRange: truncate positive numbers into u16; missing / illegal / non-positive → 0.
+fn parse_guard_range(raw: &str) -> u16 {
+    match parse_number(raw) {
+        Some(n) if n > 0.0 && n.is_finite() => {
+            let v = n.trunc() as i64;
+            if v <= 0 {
+                0
+            } else if v >= i64::from(u16::MAX) {
+                u16::MAX
+            } else {
+                v as u16
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// CanPassiveAquire=no (canonical spelling) or CanPassiveAcquire=no → true; else false.
+fn parse_no_passive(lookup: &SectionIndex<'_>, section: &str) -> bool {
+    let raw = lookup
+        .value(section, "CanPassiveAquire")
+        .or_else(|| lookup.value(section, "CanPassiveAcquire"));
+    is_explicit_no(raw)
+}
+
+/// Non-negative decimal minutes → floor(minutes × 900) ticks without f64.
+/// Accepts `.03` / `0.03`; saturates on overflow; illegal / empty → None.
+pub(super) fn parse_nonneg_minutes_ticks_900(raw: &str) -> Option<u32> {
+    let value = raw.trim();
+    if value.is_empty() || value.len() > MAX_VALUE {
+        return None;
+    }
+    if value.starts_with('-') || value.starts_with('+') {
+        return None;
+    }
+
+    let (whole_str, frac_str) = match value.split_once('.') {
+        Some((whole, frac)) => (whole, frac),
+        None => (value, ""),
+    };
+    if whole_str.is_empty() && frac_str.is_empty() {
+        return None;
+    }
+    if !whole_str.is_empty() && !whole_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if !frac_str.is_empty() && !frac_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+
+    // u32::MAX / 900 ≈ 4_772_183; longer wholes saturate.
+    const MAX_WHOLE_DIGITS: usize = 7;
+    if whole_str.len() > MAX_WHOLE_DIGITS {
+        return Some(u32::MAX);
+    }
+
+    let whole: u64 = if whole_str.is_empty() {
+        0
+    } else {
+        whole_str.parse().ok()?
+    };
+    let whole_ticks = match whole.checked_mul(900) {
+        Some(v) => v,
+        None => return Some(u32::MAX),
+    };
+
+    let frac_ticks = if frac_str.is_empty() {
+        0u64
+    } else if frac_str.len() > 18 {
+        // Excess fractional digits: keep leading precision, ignore the tail.
+        let head = &frac_str[..18];
+        let frac: u64 = head.parse().ok()?;
+        let scale = 10u64.pow(18);
+        match frac.checked_mul(900) {
+            Some(n) => n / scale,
+            None => return Some(u32::MAX),
+        }
+    } else {
+        let frac: u64 = frac_str.parse().ok()?;
+        let scale = 10u64.pow(frac_str.len() as u32);
+        match frac.checked_mul(900) {
+            Some(n) => n / scale,
+            None => return Some(u32::MAX),
+        }
+    };
+
+    let total = whole_ticks.saturating_add(frac_ticks);
+    if total >= u64::from(u32::MAX) {
+        Some(u32::MAX)
+    } else {
+        Some(total as u32)
+    }
+}
+
+/// Auto-acquire skip: LegalTarget=no, Insignificant=yes, or explicit ThreatPosed<=1
+/// (except harvester / aircraft / positive SpecialThreatValue non-building).
+/// Missing ThreatPosed without an explicit forbid keeps ignore_auto=false.
+fn parse_ignore_auto(
+    lookup: &SectionIndex<'_>,
+    section: &str,
+    kind: u8,
+    from_aircraft: bool,
+    harvester: bool,
+) -> bool {
+    if is_explicit_no(lookup.value(section, "LegalTarget")) {
+        return true;
+    }
+    if is_explicit_yes(lookup.value(section, "Insignificant")) {
+        return true;
+    }
+    let Some(threat_raw) = lookup.value(section, "ThreatPosed") else {
+        return false;
+    };
+    let Some(threat) = parse_i32_floor(threat_raw) else {
+        return false;
+    };
+    if threat > 1 {
+        return false;
+    }
+    if harvester || from_aircraft {
+        return false;
+    }
+    let special = lookup
+        .value(section, "SpecialThreatValue")
+        .and_then(parse_i32_floor)
+        .unwrap_or(0);
+    // Positive SpecialThreatValue on non-buildings stays auto-targetable.
+    if special > 0 && kind != 2 {
+        return false;
+    }
+    true
+}
+
+pub(super) fn parse_number(raw: &str) -> Option<f64> {
+    let value = raw.trim();
+    if value.is_empty() || value.len() > MAX_VALUE {
+        return None;
+    }
+    if let Some(rest) = value.strip_suffix('%') {
+        let n: f64 = rest.trim().parse().ok()?;
+        if !n.is_finite() {
+            return None;
+        }
+        Some(n / 100.0)
+    } else {
+        let n: f64 = value.parse().ok()?;
+        if !n.is_finite() {
+            return None;
+        }
+        Some(n)
+    }
+}
+
+/// Verses / fixed ratios as integer millipercent (100% → 1000).
+pub(super) fn parse_millipercent(raw: &str) -> Option<i32> {
+    let value = raw.trim();
+    if value.is_empty() || value.len() > MAX_VALUE {
+        return None;
+    }
+    let milli = if let Some(rest) = value.strip_suffix('%') {
+        let n: f64 = rest.trim().parse().ok()?;
+        if !n.is_finite() {
+            return None;
+        }
+        (n * 10.0).round() as i64
+    } else {
+        let n: f64 = value.parse().ok()?;
+        if !n.is_finite() {
+            return None;
+        }
+        (n * 1000.0).round() as i64
+    };
+    Some(clamp_i32(milli))
+}
+
+pub(super) fn parse_i32_floor(raw: &str) -> Option<i32> {
+    let n = parse_number(raw)?;
+    Some(clamp_i32(n.floor() as i64))
+}
+
+pub(super) fn parse_u16_clamped(raw: &str) -> Option<u16> {
+    let n = parse_number(raw)?;
+    let v = n.trunc() as i64;
+    Some(v.clamp(0, i64::from(u16::MAX)) as u16)
+}
+
+fn parse_u32_clamped(raw: &str) -> Option<u32> {
+    let n = parse_number(raw)?;
+    let v = n.trunc() as i64;
+    if v <= 0 {
+        Some(0)
+    } else if v >= i64::from(u32::MAX) {
+        Some(u32::MAX)
+    } else {
+        Some(v as u32)
+    }
+}
+
+/// Truncate then clamp into `[min, max]`; empty / non-finite → `default`.
+fn parse_u8_range(raw: &str, default: u8, min: u8, max: u8) -> u8 {
+    match parse_number(raw) {
+        None => default,
+        Some(n) => {
+            let v = n.trunc() as i64;
+            v.clamp(i64::from(min), i64::from(max)) as u8
+        }
+    }
+}
+
+fn clamp_i32(v: i64) -> i32 {
+    v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+}
+
+pub(super) fn clamp_name(raw: &str) -> String {
+    let mut s = String::new();
+    for (i, ch) in raw.chars().enumerate() {
+        if i >= MAX_NAME {
+            break;
+        }
+        if ch.is_control() {
+            continue;
+        }
+        s.push(ch);
+    }
+    s
+}
+
+pub(super) fn normalize_key(name: &str) -> String {
+    name.trim().to_ascii_lowercase()
+}
+
+/// `BTreeMap` get with `normalize_key` semantics without allocating on common ASCII ids.
+///
+/// Trimmed ASCII names of length `<= MAX_NAME` use a borrowed or stack-lowercased key.
+/// Non-ASCII and overlong inputs keep the allocating `normalize_key` slow path.
+fn map_get_normalized<'a, V>(map: &'a BTreeMap<String, V>, name: &str) -> Option<&'a V> {
+    let trimmed = name.trim();
+    if trimmed.len() <= MAX_NAME && trimmed.is_ascii() {
+        if trimmed.bytes().all(|b| !b.is_ascii_uppercase()) {
+            return map.get::<str>(trimmed);
+        }
+        let mut buf = [0u8; MAX_NAME];
+        let len = trimmed.len();
+        buf[..len].copy_from_slice(trimmed.as_bytes());
+        let lower = &mut buf[..len];
+        lower.make_ascii_lowercase();
+        if let Ok(key) = std::str::from_utf8(lower) {
+            return map.get::<str>(key);
+        }
+    }
+    map.get::<str>(&normalize_key(name))
+}
+
+pub(super) fn eq_key(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
+}
+
+/// TODO(compat): house lists cover only three factions; replace with real country
+/// tables later — do not invent countries.
+pub(crate) fn faction_houses(faction: u8) -> &'static [&'static str] {
+    match faction {
+        1 => &[
+            "Soviets",
+            "Russians",
+            "Confederation",
+            "Africans",
+            "Arabs",
+            "Latin",
+        ],
+        2 => &["YuriCountry", "Yuri"],
+        _ => &[
+            "Allies",
+            "Americans",
+            "Alliance",
+            "British",
+            "French",
+            "Germans",
+            "Korean",
+            "Greeks",
+        ],
+    }
+}
+
+/// True when `techno.owner` is empty or intersects [`faction_houses`] (case-insensitive).
+pub(crate) fn faction_owns(faction: u8, techno: &Techno) -> bool {
+    if techno.owner.is_empty() {
+        return true;
+    }
+    let houses = faction_houses(faction);
+    techno
+        .owner
+        .iter()
+        .any(|o| houses.iter().any(|h| eq_key(o, h)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sections(entries: &[(&str, &[(&str, &str)])]) -> Sections {
+        let mut map = Sections::new();
+        for (name, pairs) in entries {
+            map.insert(
+                (*name).to_string(),
+                pairs
+                    .iter()
+                    .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                    .collect(),
+            );
+        }
+        map
+    }
+
+    #[test]
+    fn movement_scale_from_locomotor_names_and_clsids() {
+        let ini = sections(&[
+            (
+                "VehicleTypes",
+                &[
+                    ("0", "SHIPU"),
+                    ("1", "TANKU"),
+                    ("2", "CHRONOU"),
+                    ("3", "HOVERU"),
+                    ("4", "CLSIDSHIP"),
+                    ("5", "CLSIDINF"),
+                    ("6", "UNKNOWNLOC"),
+                    ("7", "EMPTYLOC"),
+                ],
+            ),
+            ("InfantryTypes", &[("0", "FOOTU")]),
+            ("SHIPU", &[("Locomotor", "Ship"), ("Speed", "6")]),
+            ("TANKU", &[("Locomotor", "vehicle"), ("Speed", "6")]),
+            ("CHRONOU", &[("Locomotor", "Chrono"), ("Speed", "10")]),
+            ("HOVERU", &[("Locomotor", "Hover"), ("Speed", "8")]),
+            ("FOOTU", &[("Locomotor", "Infantry"), ("Speed", "4")]),
+            (
+                "CLSIDSHIP",
+                &[("Locomotor", "{2BEA74E1-7CCA-11d3-BE14-00104B62A16C}")],
+            ),
+            (
+                "CLSIDINF",
+                &[("Locomotor", "{4A582744-9839-11d1-B709-00A024DDAFD1}")],
+            ),
+            ("UNKNOWNLOC", &[("Locomotor", "WarpDrive"), ("Speed", "5")]),
+            ("EMPTYLOC", &[("Speed", "5")]),
+        ]);
+        let rules = Rules::new(&ini);
+        assert_eq!(rules.get("SHIPU").unwrap().movement_scale, 65);
+        assert_eq!(rules.get("SHIPU").unwrap().speed, 6);
+        assert_eq!(rules.get("TANKU").unwrap().movement_scale, 65);
+        assert_eq!(rules.get("CHRONOU").unwrap().movement_scale, 65);
+        assert_eq!(rules.get("HOVERU").unwrap().movement_scale, 100);
+        assert_eq!(rules.get("FOOTU").unwrap().movement_scale, 100);
+        assert_eq!(rules.get("CLSIDSHIP").unwrap().movement_scale, 65);
+        assert_eq!(rules.get("CLSIDINF").unwrap().movement_scale, 100);
+        assert_eq!(rules.get("UNKNOWNLOC").unwrap().movement_scale, 0);
+        assert_eq!(rules.get("UNKNOWNLOC").unwrap().speed, 5);
+        assert_eq!(rules.get("EMPTYLOC").unwrap().movement_scale, 0);
+    }
+
+    #[test]
+    fn indexes_kinds_weapons_and_millipercent_verses() {
+        let ini = sections(&[
+            ("InfantryTypes", &[("0", "E1"), ("1", "ENGINEER")]),
+            ("VehicleTypes", &[("0", "HARV")]),
+            ("AircraftTypes", &[("0", "ORCA")]),
+            ("BuildingTypes", &[("0", "GAREFN"), ("1", "FACT")]),
+            (
+                "E1",
+                &[
+                    ("Strength", "125"),
+                    ("Speed", "4"),
+                    ("Sight", "5"),
+                    ("Cost", "200"),
+                    ("Power", "0"),
+                    ("Image", "E1"),
+                    ("Owner", "British,French"),
+                    ("Prerequisite", "BARRACKS,PROC"),
+                    ("Armor", "none"),
+                    ("Primary", "M1Carbine"),
+                    ("Secondary", "none"),
+                ],
+            ),
+            (
+                "ENGINEER",
+                &[
+                    ("Strength", "50"),
+                    ("NeedsEngineer", "yes"),
+                    ("Sight", "99"),
+                    ("Primary", "none"),
+                ],
+            ),
+            (
+                "HARV",
+                &[
+                    ("Strength", "1000"),
+                    ("ResourceGatherer", "yes"),
+                    ("Harvester", "no"),
+                    ("Speed", "3"),
+                    ("Armor", "heavy"),
+                ],
+            ),
+            (
+                "ORCA",
+                &[("Strength", "150"), ("Speed", "14"), ("Sight", "8")],
+            ),
+            (
+                "GAREFN",
+                &[
+                    ("Strength", "1000"),
+                    ("Refinery", "yes"),
+                    ("Power", "-50"),
+                    ("Cost", "2000"),
+                    ("Factory", ""),
+                ],
+            ),
+            (
+                "FACT",
+                &[
+                    ("Strength", "1000"),
+                    ("Factory", "BuildingType"),
+                    ("Armor", "wood"),
+                ],
+            ),
+            (
+                "M1Carbine",
+                &[
+                    ("Damage", "25"),
+                    ("Range", "5.5"),
+                    ("ROF", "20"),
+                    ("Warhead", "SA"),
+                ],
+            ),
+            ("SA", &[("Verses", "100%,100%,100%,50%,25%,100%")]),
+        ]);
+
+        let rules = Rules::new(&ini);
+        let e1 = rules.get("e1").expect("case-insensitive get");
+        assert_eq!(e1.kind, 0);
+        assert_eq!(e1.strength, 125);
+        assert_eq!(e1.speed, 4);
+        assert_eq!(e1.sight, 5);
+        assert_eq!(e1.cost, 200);
+        assert_eq!(e1.owner, vec!["British", "French"]);
+        assert_eq!(e1.prerequisites, vec!["BARRACKS", "PROC"]);
+        assert_eq!(e1.mobility, 0);
+        assert_eq!(e1.movement_scale, 0);
+        assert_eq!(e1.tech_level, 0);
+        assert_eq!(e1.build_cat, "");
+        assert_eq!(e1.deploys_into, "");
+        assert_eq!(e1.undeploys_into, "");
+        assert_eq!(e1.passengers, 0);
+        assert_eq!(e1.size, 1);
+        assert_eq!(e1.size_limit, 1);
+        assert!(!e1.open_topped);
+        assert!(!e1.brace);
+        assert_eq!(e1.special, Special::default());
+        assert_eq!(e1.naval, NavalProfile::default());
+        assert!(e1.spin.is_none());
+        assert!(e1.secondary.is_none());
+        let primary = e1.primary.as_ref().expect("primary");
+        assert_eq!(primary.damage, 25);
+        assert_eq!(primary.range_256, 1408);
+        assert_eq!(primary.rof, 20);
+        assert_eq!(primary.warhead, "SA");
+        assert_eq!(primary.verses, vec![1000, 1000, 1000, 500, 250, 1000]);
+        // Missing Projectile → AA=false, AG=true → ground.
+        assert_eq!(primary.targets, 1);
+        // No projectile traits → instant; warhead defaults for edge / allies.
+        assert_eq!(primary.ballistics.style, 0);
+        assert_eq!(primary.ballistics.speed_256, 0);
+        assert_eq!(primary.ballistics.spread_256, 0);
+        assert_eq!(primary.ballistics.edge_1000, 1000);
+        assert!(primary.ballistics.affects_allies);
+        assert_eq!(primary.ballistics.anim, [0u8; 16]);
+        // Missing Burst / BurstDelay → single-shot defaults.
+        assert_eq!(primary.ballistics.burst, 0);
+        assert_eq!(primary.ballistics.burst_delays, [0u8; 7]);
+        // Missing MinimumRange; not a missile launcher.
+        assert_eq!(primary.ballistics.minimum_256, 0);
+        assert_eq!(primary.ballistics.launch_ticks, 0);
+
+        let eng = rules.get("ENGINEER").unwrap();
+        assert_eq!(eng.sight, 6);
+        assert!(eng.primary.is_none());
+        // NeedsEngineer ≠ Engineer; no special flags without explicit keys.
+        assert!(!eng.special.engineer);
+        assert_eq!(
+            rules.overload,
+            Overload {
+                count: DEFAULT_OVERLOAD_COUNT,
+                damage: DEFAULT_OVERLOAD_DAMAGE,
+                frames: DEFAULT_OVERLOAD_FRAMES,
+            }
+        );
+
+        assert_eq!(rules.get("HARV").unwrap().kind, 1);
+        assert!(rules.get("HARV").unwrap().harvester);
+        assert_eq!(rules.get("ORCA").unwrap().kind, 1);
+        assert_eq!(rules.get("ORCA").unwrap().mobility, 2);
+
+        let refinery = rules.get("GAREFN").unwrap();
+        assert_eq!(refinery.kind, 2);
+        assert!(refinery.refinery);
+        assert_eq!(refinery.power, -50);
+
+        let fact = rules.get("FACT").unwrap();
+        assert_eq!(fact.factory, "BuildingType");
+        assert_eq!(fact.armor, "wood");
+        assert_eq!(fact.image, "FACT");
+
+        let ids: Vec<_> = rules.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["E1", "ENGINEER", "FACT", "GAREFN", "HARV", "ORCA"]
+        );
+    }
+
+    #[test]
+    fn mobility_zones_and_production_fields() {
+        let ini = sections(&[
+            ("InfantryTypes", &[("0", "SEAL"), ("1", "FLIER")]),
+            (
+                "VehicleTypes",
+                &[
+                    ("0", "DEST"),
+                    ("1", "HOVER"),
+                    ("2", "AMP"),
+                    ("3", "LAND"),
+                    ("4", "AMPNAV"),
+                ],
+            ),
+            ("AircraftTypes", &[("0", "ORCA")]),
+            (
+                "SEAL",
+                &[
+                    ("MovementZone", "Water"),
+                    ("TechLevel", "9"),
+                    ("BuildCat", "Soldier"),
+                ],
+            ),
+            (
+                "FLIER",
+                &[
+                    ("MovementZone", "Fly"),
+                    ("SpeedType", "Hover"),
+                    ("Naval", "yes"),
+                ],
+            ),
+            ("DEST", &[("SpeedType", "Float"), ("Naval", "no")]),
+            ("HOVER", &[("SpeedType", "Hover")]),
+            (
+                "AMP",
+                &[
+                    ("MovementZone", "AmphibiousDestroyer"),
+                    ("DeploysInto", "FORT"),
+                    ("UndeploysInto", "AMP"),
+                ],
+            ),
+            ("LAND", &[("MovementZone", "Normal"), ("Naval", "yes")]),
+            // Amphibious / Hover must beat Naval=yes.
+            (
+                "AMPNAV",
+                &[("MovementZone", "Amphibious"), ("Naval", "yes")],
+            ),
+            ("ORCA", &[("MovementZone", "Normal")]),
+        ]);
+        let rules = Rules::new(&ini);
+
+        assert_eq!(rules.get("SEAL").unwrap().mobility, 1);
+        assert_eq!(rules.get("SEAL").unwrap().tech_level, 9);
+        assert_eq!(rules.get("SEAL").unwrap().build_cat, "Soldier");
+
+        // Explicit Fly wins over Hover / Naval.
+        assert_eq!(rules.get("FLIER").unwrap().mobility, 2);
+
+        assert_eq!(rules.get("DEST").unwrap().mobility, 1);
+        assert_eq!(rules.get("HOVER").unwrap().mobility, 3);
+        assert_eq!(rules.get("AMP").unwrap().mobility, 3);
+        assert_eq!(rules.get("AMP").unwrap().deploys_into, "FORT");
+        assert_eq!(rules.get("AMP").unwrap().undeploys_into, "AMP");
+
+        // Naval=yes without fly/water/amphibious zone → water.
+        assert_eq!(rules.get("LAND").unwrap().mobility, 1);
+        assert_eq!(rules.get("AMPNAV").unwrap().mobility, 3);
+
+        // AircraftTypes forces fly even if MovementZone is land-like.
+        assert_eq!(rules.get("ORCA").unwrap().mobility, 2);
+
+        assert_eq!(rules.iter().count(), 8);
+    }
+
+    #[test]
+    fn transport_fields_defaults_clamp_and_open_topped() {
+        let ini = sections(&[
+            (
+                "VehicleTypes",
+                &[
+                    ("0", "BARE"),
+                    ("1", "APC"),
+                    ("2", "HUGE"),
+                    ("3", "ZERO"),
+                    ("4", "BAD"),
+                ],
+            ),
+            ("BARE", &[("Strength", "100")]),
+            (
+                "APC",
+                &[
+                    ("Passengers", "5"),
+                    ("Size", "2"),
+                    ("SizeLimit", "3"),
+                    ("OpenTopped", "yes"),
+                ],
+            ),
+            (
+                "HUGE",
+                &[
+                    ("Passengers", "999"),
+                    ("Size", "100"),
+                    ("SizeLimit", "80"),
+                    ("OpenTopped", "1"),
+                ],
+            ),
+            (
+                "ZERO",
+                &[
+                    ("Passengers", "0"),
+                    ("Size", "0"),
+                    ("SizeLimit", "0"),
+                    ("OpenTopped", "no"),
+                ],
+            ),
+            (
+                "BAD",
+                &[
+                    ("Passengers", "not-a-number"),
+                    ("Size", ""),
+                    ("SizeLimit", "1e309"),
+                    ("OpenTopped", "maybe"),
+                ],
+            ),
+        ]);
+        let rules = Rules::new(&ini);
+
+        let bare = rules.get("BARE").unwrap();
+        assert_eq!(bare.passengers, 0);
+        assert_eq!(bare.size, 1);
+        assert_eq!(bare.size_limit, 1);
+        assert!(!bare.open_topped);
+
+        let apc = rules.get("APC").unwrap();
+        assert_eq!(apc.passengers, 5);
+        assert_eq!(apc.size, 2);
+        assert_eq!(apc.size_limit, 3);
+        assert!(apc.open_topped);
+
+        let huge = rules.get("HUGE").unwrap();
+        assert_eq!(huge.passengers, 64);
+        assert_eq!(huge.size, 64);
+        assert_eq!(huge.size_limit, 64);
+        assert!(huge.open_topped);
+
+        // Size / SizeLimit floor at 1; Passengers may be 0.
+        let zero = rules.get("ZERO").unwrap();
+        assert_eq!(zero.passengers, 0);
+        assert_eq!(zero.size, 1);
+        assert_eq!(zero.size_limit, 1);
+        assert!(!zero.open_topped);
+
+        let bad = rules.get("BAD").unwrap();
+        assert_eq!(bad.passengers, 0);
+        assert_eq!(bad.size, 1);
+        assert_eq!(bad.size_limit, 1);
+        assert!(!bad.open_topped);
+    }
+
+    #[test]
+    fn defaults_infinite_range_and_decimal_verses() {
+        let ini = sections(&[
+            ("InfantryTypes", &[("0", "SNIPER")]),
+            (
+                "SNIPER",
+                &[("Primary", "AWP"), ("Secondary", "None"), ("Sight", "")],
+            ),
+            (
+                "AWP",
+                &[
+                    ("Damage", "125"),
+                    ("Range", "-2"),
+                    ("ROF", "60"),
+                    ("Warhead", "HollowPoint"),
+                ],
+            ),
+            ("HollowPoint", &[("Verses", "1,0.5,0%,200%")]),
+        ]);
+        let rules = Rules::new(&ini);
+        let sniper = rules.get("SNIPER").unwrap();
+        assert_eq!(sniper.sight, 1);
+        let gun = sniper.primary.as_ref().unwrap();
+        assert_eq!(gun.range_256, i32::MAX);
+        assert_eq!(gun.verses, vec![1000, 500, 0, 2000]);
+        assert_eq!(gun.targets, 1);
+        assert!(sniper.secondary.is_none());
+    }
+
+    #[test]
+    fn armor_verses_percent_and_decimal_literals() {
+        // Percent form: 100% → 1000, 0% → 0. Decimal form: 0.5 → 500.
+        assert_eq!(parse_millipercent("100%"), Some(1000));
+        assert_eq!(parse_millipercent("0%"), Some(0));
+        assert_eq!(parse_millipercent("0.5"), Some(500));
+
+        let ini = sections(&[
+            ("InfantryTypes", &[("0", "GI")]),
+            ("GI", &[("Primary", "M16"), ("Armor", "none")]),
+            (
+                "M16",
+                &[
+                    ("Damage", "15"),
+                    ("Range", "4"),
+                    ("ROF", "15"),
+                    ("Warhead", "SAArmor"),
+                ],
+            ),
+            ("SAArmor", &[("Verses", "100%,0%,0.5")]),
+        ]);
+        let rules = Rules::new(&ini);
+        let gi = rules.get("GI").unwrap();
+        assert_eq!(gi.armor, "none");
+        let gun = gi.primary.as_ref().unwrap();
+        assert_eq!(gun.verses, vec![1000, 0, 500]);
+    }
+
+    #[test]
+    fn clamps_malicious_values_and_skips_blank_types() {
+        let huge = "X".repeat(MAX_NAME + 50);
+        let owners = format!("{}B", "A,".repeat(MAX_LIST + 5));
+        let verses = std::iter::repeat_n("50%,", MAX_VERSES + 5).collect::<String>();
+        let ini = sections(&[
+            (
+                "VehicleTypes",
+                &[("0", ""), ("1", "TANK"), ("2", huge.as_str())],
+            ),
+            (
+                "TANK",
+                &[
+                    ("Strength", "999999999999"),
+                    ("Speed", "-3"),
+                    ("Sight", "100"),
+                    ("Cost", "-10"),
+                    ("Owner", owners.as_str()),
+                    ("Primary", "Boom"),
+                ],
+            ),
+            (
+                "Boom",
+                &[
+                    ("Damage", "not-a-number"),
+                    ("Range", "1e309"),
+                    ("ROF", "999999"),
+                    ("Warhead", "WH"),
+                ],
+            ),
+            ("WH", &[("Verses", verses.as_str())]),
+        ]);
+        let rules = Rules::new(&ini);
+        assert!(rules.get("").is_none());
+        let tank = rules.get("TANK").unwrap();
+        assert_eq!(tank.strength, i32::MAX);
+        assert_eq!(tank.speed, 0);
+        assert_eq!(tank.sight, MAX_SIGHT);
+        assert_eq!(tank.cost, 0);
+        assert!(tank.owner.len() <= MAX_LIST);
+        let gun = tank.primary.as_ref().unwrap();
+        assert_eq!(gun.damage, 0);
+        assert_eq!(gun.rof, u16::MAX);
+        assert!(gun.verses.len() <= MAX_VERSES);
+        assert!(gun.verses.iter().all(|&v| v == 500));
+        assert!(rules.get(&huge).is_none());
+        assert_eq!(rules.get("TANK").map(|t| t.id.as_str()), Some("TANK"));
+    }
+
+    #[test]
+    fn empty_sections_yield_empty_index() {
+        let rules = Rules::new(&Sections::new());
+        assert!(rules.get("E1").is_none());
+        let _ = Rules::default();
+    }
+
+    #[test]
+    fn normalized_lookup_matches_normalize_key() {
+        let ini = sections(&[
+            (
+                "VehicleTypes",
+                &[("0", "HARV"), ("1", "CMIN"), ("2", "MTNK")],
+            ),
+            ("HARV", &[("Storage", "40"), ("Harvester", "yes")]),
+            ("CMIN", &[("Storage", "20"), ("Harvester", "yes")]),
+            ("MTNK", &[("Strength", "100")]),
+            ("General", &[("ChronoHarvTooFar", "50")]),
+        ]);
+        let rules = Rules::new(&ini);
+        let index = SectionIndex::build(&ini);
+
+        let cases = [
+            "HARV", "harv", "Harv", "  HARV  ", "\tCmin\n", "mtnk", "MTNK", "", "   ", "missing",
+            "MISSING", "hárv", "哈RV",
+        ];
+        for id in cases {
+            let key = normalize_key(id);
+            assert_eq!(
+                rules.get(id).map(|t| t.id.as_str()),
+                rules.by_id.get(&key).map(|t| t.id.as_str()),
+                "Rules::get({id:?})"
+            );
+            assert_eq!(
+                rules.miner_profile(id),
+                rules.miners.get(&key).copied(),
+                "miner_profile({id:?})"
+            );
+            assert_eq!(
+                index.get(id).map(|e| e.len()),
+                index.map.get(&key).map(|e| e.len()),
+                "SectionIndex::get({id:?})"
+            );
+        }
+
+        let overlong = format!("  {}  ", "Z".repeat(MAX_NAME + 8));
+        let over_key = normalize_key(&overlong);
+        assert_eq!(
+            rules.get(&overlong).map(|t| t.id.as_str()),
+            rules.by_id.get(&over_key).map(|t| t.id.as_str())
+        );
+        assert_eq!(
+            rules.miner_profile(&overlong),
+            rules.miners.get(&over_key).copied()
+        );
+        assert_eq!(
+            index.get(&overlong).map(|e| e.len()),
+            index.map.get(&over_key).map(|e| e.len())
+        );
+
+        // Exact stack-bound ASCII length still matches normalize_key.
+        let bound = "a".repeat(MAX_NAME);
+        let bound_key = normalize_key(&bound);
+        assert_eq!(
+            rules.get(&bound).map(|t| t.id.as_str()),
+            rules.by_id.get(&bound_key).map(|t| t.id.as_str())
+        );
+        assert_eq!(
+            index.get(&bound).map(|e| e.len()),
+            index.map.get(&bound_key).map(|e| e.len())
+        );
+    }
+
+    #[test]
+    fn queue_capacity_default_and_general_maximum() {
+        assert_eq!(Rules::default().queue_capacity, 30);
+        assert_eq!(Rules::new(&Sections::new()).queue_capacity, 30);
+        // Both RA2/YR rules use MaximumQueuedObjects=29 → capacity 30.
+        let rules = Rules::new(&sections(&[("General", &[("MaximumQueuedObjects", "29")])]));
+        assert_eq!(rules.queue_capacity, 30);
+    }
+
+    #[test]
+    fn queue_capacity_zero_clamp_and_illegal() {
+        assert_eq!(
+            Rules::new(&sections(&[("General", &[("MaximumQueuedObjects", "0")])])).queue_capacity,
+            1
+        );
+        assert_eq!(
+            Rules::new(&sections(&[(
+                "General",
+                &[("MaximumQueuedObjects", "100")]
+            )]))
+            .queue_capacity,
+            64
+        );
+        assert_eq!(
+            Rules::new(&sections(&[("General", &[("MaximumQueuedObjects", "-1")])])).queue_capacity,
+            30
+        );
+        assert_eq!(
+            Rules::new(&sections(&[(
+                "General",
+                &[("MaximumQueuedObjects", "bad")]
+            )]))
+            .queue_capacity,
+            30
+        );
+    }
+
+    #[test]
+    fn projectile_aa_ag_defaults_and_case() {
+        let ini = sections(&[
+            (
+                "VehicleTypes",
+                &[
+                    ("0", "AGONLY"),
+                    ("1", "AAONLY"),
+                    ("2", "BOTH"),
+                    ("3", "NEITHER"),
+                ],
+            ),
+            ("AGONLY", &[("Primary", "GroundGun")]),
+            ("AAONLY", &[("Primary", "FlakGun")]),
+            ("BOTH", &[("Primary", "FlexGun")]),
+            ("NEITHER", &[("Primary", "DummyGun")]),
+            (
+                "GroundGun",
+                &[
+                    ("Damage", "10"),
+                    ("Range", "5"),
+                    ("ROF", "10"),
+                    ("Projectile", "GroundProj"),
+                ],
+            ),
+            (
+                "FlakGun",
+                &[
+                    ("Damage", "15"),
+                    ("Range", "8"),
+                    ("ROF", "12"),
+                    ("Projectile", "FlakProj"),
+                ],
+            ),
+            (
+                "FlexGun",
+                &[
+                    ("Damage", "20"),
+                    ("Range", "6"),
+                    ("ROF", "15"),
+                    ("Projectile", "FlexProj"),
+                ],
+            ),
+            (
+                "DummyGun",
+                &[
+                    ("Damage", "1"),
+                    ("Range", "1"),
+                    ("ROF", "1"),
+                    ("Projectile", "DummyProj"),
+                ],
+            ),
+            // AG omitted → default true; AA omitted → default false.
+            ("GroundProj", &[]),
+            // Case-insensitive AA=yes, AG=no → air only.
+            ("FlakProj", &[("AA", "Yes"), ("AG", "NO")]),
+            ("FlexProj", &[("aa", "1"), ("ag", "true")]),
+            ("DummyProj", &[("AA", "false"), ("AG", "0")]),
+        ]);
+        let rules = Rules::new(&ini);
+        assert_eq!(
+            rules
+                .get("AGONLY")
+                .unwrap()
+                .primary
+                .as_ref()
+                .unwrap()
+                .targets,
+            1
+        );
+        assert_eq!(
+            rules
+                .get("AAONLY")
+                .unwrap()
+                .primary
+                .as_ref()
+                .unwrap()
+                .targets,
+            2
+        );
+        assert_eq!(
+            rules.get("BOTH").unwrap().primary.as_ref().unwrap().targets,
+            3
+        );
+        assert_eq!(
+            rules
+                .get("NEITHER")
+                .unwrap()
+                .primary
+                .as_ref()
+                .unwrap()
+                .targets,
+            0
+        );
+    }
+
+    #[test]
+    fn ballistics_arcing_homing_instant_and_warhead_fields() {
+        let ini = sections(&[
+            (
+                "VehicleTypes",
+                &[
+                    ("0", "ARC"),
+                    ("1", "HOM"),
+                    ("2", "INV"),
+                    ("3", "LAS"),
+                    ("4", "BOLT"),
+                    ("5", "BARE"),
+                    ("6", "FRAC3"),
+                    ("7", "FRAC5"),
+                ],
+            ),
+            ("ARC", &[("Primary", "ArcGun")]),
+            ("HOM", &[("Primary", "HomGun")]),
+            ("INV", &[("Primary", "InvGun")]),
+            ("LAS", &[("Primary", "LasGun")]),
+            ("BOLT", &[("Primary", "BoltGun")]),
+            ("BARE", &[("Primary", "BareGun")]),
+            ("FRAC3", &[("Primary", "Frac3Gun")]),
+            ("FRAC5", &[("Primary", "Frac5Gun")]),
+            (
+                "ArcGun",
+                &[
+                    ("Damage", "50"),
+                    ("Range", "8"),
+                    ("ROF", "40"),
+                    ("Speed", "100"),
+                    ("Projectile", "ArcProj"),
+                    ("Warhead", "SpreadWh"),
+                ],
+            ),
+            (
+                "HomGun",
+                &[
+                    ("Damage", "30"),
+                    ("Range", "6"),
+                    ("ROF", "20"),
+                    ("Speed", "50"),
+                    ("Projectile", "HomProj"),
+                    ("Warhead", "AllyWh"),
+                ],
+            ),
+            (
+                "InvGun",
+                &[
+                    ("Damage", "10"),
+                    ("Range", "5"),
+                    ("ROF", "10"),
+                    ("Speed", "80"),
+                    ("Projectile", "InvProj"),
+                    ("Warhead", "SA"),
+                ],
+            ),
+            (
+                "LasGun",
+                &[
+                    ("Damage", "40"),
+                    ("Range", "7"),
+                    ("ROF", "15"),
+                    ("Speed", "100"),
+                    ("IsLaser", "yes"),
+                    ("Projectile", "HomProj"),
+                    ("Warhead", "SA"),
+                ],
+            ),
+            (
+                "BoltGun",
+                &[
+                    ("Damage", "40"),
+                    ("Range", "7"),
+                    ("ROF", "15"),
+                    ("Speed", "100"),
+                    ("IsElectricBolt", "true"),
+                    ("Projectile", "HomProj"),
+                    ("Warhead", "SA"),
+                ],
+            ),
+            (
+                "BareGun",
+                &[
+                    ("Damage", "5"),
+                    ("Range", "3"),
+                    ("ROF", "10"),
+                    ("Projectile", "none"),
+                ],
+            ),
+            (
+                "Frac3Gun",
+                &[
+                    ("Damage", "1"),
+                    ("Range", "1"),
+                    ("ROF", "1"),
+                    ("Projectile", "none"),
+                    ("Warhead", "Frac3Wh"),
+                ],
+            ),
+            (
+                "Frac5Gun",
+                &[
+                    ("Damage", "1"),
+                    ("Range", "1"),
+                    ("ROF", "1"),
+                    ("Projectile", "none"),
+                    ("Warhead", "Frac5Wh"),
+                ],
+            ),
+            // Arcing wins over ROT; speed forced to 96.
+            ("ArcProj", &[("Arcing", "yes"), ("ROT", "5"), ("AA", "no")]),
+            ("HomProj", &[("ROT", "3"), ("AG", "yes")]),
+            ("InvProj", &[("ROT", "8"), ("Inviso", "yes")]),
+            (
+                "SpreadWh",
+                &[
+                    ("Verses", "100%"),
+                    ("CellSpread", "2.7"),
+                    ("PercentAtMax", ".5"),
+                    ("AffectsAllies", "no"),
+                    ("AnimList", "bad name!,S_CLSN16,OTHER"),
+                ],
+            ),
+            (
+                "AllyWh",
+                &[
+                    ("Verses", "100%"),
+                    ("CellSpread", "99"),
+                    ("PercentAtMax", ""),
+                    ("AnimList", "TOOLONGNAMEABCDEFG,OK-Name_1"),
+                ],
+            ),
+            (
+                "Frac3Wh",
+                &[
+                    ("Verses", "100%"),
+                    ("CellSpread", ".3"),
+                    ("PercentAtMax", ".5"),
+                ],
+            ),
+            ("Frac5Wh", &[("Verses", "100%"), ("CellSpread", ".5")]),
+            ("SA", &[("Verses", "100%")]),
+        ]);
+        let rules = Rules::new(&ini);
+
+        let arc = rules.get("ARC").unwrap().primary.as_ref().unwrap();
+        assert_eq!(arc.ballistics.style, 1);
+        assert_eq!(arc.ballistics.speed_256, 96);
+        // 2.7 * 256 = 691.2 → round → 691 (must not trunc to 2 cells first).
+        assert_eq!(arc.ballistics.spread_256, 691);
+        // PercentAtMax=.5 → 500 millipercent.
+        assert_eq!(arc.ballistics.edge_1000, 500);
+        assert!(!arc.ballistics.affects_allies);
+        let mut anim = [0u8; 16];
+        anim[..8].copy_from_slice(b"S_CLSN16");
+        assert_eq!(arc.ballistics.anim, anim);
+        // ROF / verses unchanged by ballistics parsing.
+        assert_eq!(arc.rof, 40);
+        assert_eq!(arc.verses, vec![1000]);
+
+        let hom = rules.get("HOM").unwrap().primary.as_ref().unwrap();
+        assert_eq!(hom.ballistics.style, 2);
+        // 256 * 50 / 100 = 128
+        assert_eq!(hom.ballistics.speed_256, 128);
+        // CellSpread clamps to 8 cells.
+        assert_eq!(hom.ballistics.spread_256, 8 * 256);
+        // Empty PercentAtMax → default 1 → 1000.
+        assert_eq!(hom.ballistics.edge_1000, 1000);
+        assert!(hom.ballistics.affects_allies);
+        let mut anim2 = [0u8; 16];
+        anim2[..9].copy_from_slice(b"OK-Name_1");
+        assert_eq!(hom.ballistics.anim, anim2);
+
+        // .3 * 256 = 76.8 → 77; PercentAtMax=.5 → 500.
+        let frac3 = rules.get("FRAC3").unwrap().primary.as_ref().unwrap();
+        assert_eq!(frac3.ballistics.spread_256, 77);
+        assert_eq!(frac3.ballistics.edge_1000, 500);
+        // .5 * 256 = 128.
+        let frac5 = rules.get("FRAC5").unwrap().primary.as_ref().unwrap();
+        assert_eq!(frac5.ballistics.spread_256, 128);
+
+        assert_eq!(
+            rules
+                .get("INV")
+                .unwrap()
+                .primary
+                .as_ref()
+                .unwrap()
+                .ballistics
+                .style,
+            0
+        );
+        assert_eq!(
+            rules
+                .get("LAS")
+                .unwrap()
+                .primary
+                .as_ref()
+                .unwrap()
+                .ballistics
+                .style,
+            0
+        );
+        assert_eq!(
+            rules
+                .get("BOLT")
+                .unwrap()
+                .primary
+                .as_ref()
+                .unwrap()
+                .ballistics
+                .style,
+            0
+        );
+
+        let bare = rules.get("BARE").unwrap().primary.as_ref().unwrap();
+        assert_eq!(bare.ballistics, Ballistics::default());
+    }
+
+    #[test]
+    fn ballistics_speed_clamp_and_malformed_warhead() {
+        let ini = sections(&[
+            (
+                "VehicleTypes",
+                &[("0", "FAST"), ("1", "SLOW"), ("2", "JUNK")],
+            ),
+            ("FAST", &[("Primary", "FastGun")]),
+            ("SLOW", &[("Primary", "SlowGun")]),
+            ("JUNK", &[("Primary", "JunkGun")]),
+            (
+                "FastGun",
+                &[
+                    ("Damage", "1"),
+                    ("Range", "1"),
+                    ("ROF", "1"),
+                    ("Speed", "200"),
+                    ("Projectile", "Track"),
+                    ("Warhead", "Weird"),
+                ],
+            ),
+            (
+                "SlowGun",
+                &[
+                    ("Damage", "1"),
+                    ("Range", "1"),
+                    ("ROF", "1"),
+                    ("Speed", "0"),
+                    ("Projectile", "Track"),
+                    ("Warhead", "Weird"),
+                ],
+            ),
+            (
+                "JunkGun",
+                &[
+                    ("Damage", "1"),
+                    ("Range", "1"),
+                    ("ROF", "1"),
+                    ("Speed", "not-a-speed"),
+                    ("Projectile", "Track"),
+                    ("Warhead", "Weird"),
+                ],
+            ),
+            ("Track", &[("ROT", "1")]),
+            (
+                "Weird",
+                &[
+                    ("CellSpread", "nope"),
+                    ("PercentAtMax", "NaN"),
+                    ("AffectsAllies", "maybe"),
+                    ("AnimList", "..,x.shp,"),
+                ],
+            ),
+        ]);
+        let rules = Rules::new(&ini);
+
+        let fast = rules.get("FAST").unwrap().primary.as_ref().unwrap();
+        assert_eq!(fast.ballistics.style, 2);
+        assert_eq!(fast.ballistics.speed_256, 256);
+        assert_eq!(fast.ballistics.spread_256, 0);
+        // Malformed PercentAtMax falls back to default millipercent.
+        assert_eq!(fast.ballistics.edge_1000, 1000);
+        // Unrecognized AffectsAllies token keeps default true.
+        assert!(fast.ballistics.affects_allies);
+        assert_eq!(fast.ballistics.anim, [0u8; 16]);
+
+        let slow = rules.get("SLOW").unwrap().primary.as_ref().unwrap();
+        assert_eq!(slow.ballistics.style, 2);
+        assert_eq!(slow.ballistics.speed_256, 1);
+
+        let junk = rules.get("JUNK").unwrap().primary.as_ref().unwrap();
+        assert_eq!(junk.ballistics.style, 2);
+        assert_eq!(junk.ballistics.speed_256, 1);
+    }
+
+    #[test]
+    fn special_mind_control_capacity_flags_and_non_mc() {
+        let ini = sections(&[
+            (
+                "InfantryTypes",
+                &[
+                    ("0", "YURI"),
+                    ("1", "MASTER"),
+                    ("2", "GI"),
+                    ("3", "ENG"),
+                    ("4", "WEAK"),
+                    ("5", "STRONG"),
+                ],
+            ),
+            ("BuildingTypes", &[("0", "GAGAP")]),
+            (
+                "YURI",
+                &[
+                    ("Primary", "Psychic"),
+                    ("ImmuneToPsionics", "yes"),
+                    ("Powered", "yes"),
+                ],
+            ),
+            (
+                "MASTER",
+                &[
+                    ("Primary", "InfiniteWave"),
+                    ("Engineer", "no"),
+                    ("Capturable", "no"),
+                ],
+            ),
+            ("GI", &[("Primary", "M1Carbine")]),
+            (
+                "ENG",
+                &[
+                    ("Engineer", "yes"),
+                    ("NeedsEngineer", "yes"),
+                    ("Primary", "none"),
+                ],
+            ),
+            ("WEAK", &[("Primary", "TinyMC")]),
+            ("STRONG", &[("Primary", "HugeMC")]),
+            (
+                "GAGAP",
+                &[
+                    ("Capturable", "yes"),
+                    ("Powered", "1"),
+                    ("ImmuneToPsionics", "true"),
+                ],
+            ),
+            (
+                "Psychic",
+                &[
+                    ("Damage", "3"),
+                    ("Range", "7"),
+                    ("ROF", "50"),
+                    ("Warhead", "Controller"),
+                ],
+            ),
+            (
+                "InfiniteWave",
+                &[
+                    ("Damage", "1"),
+                    ("Range", "8"),
+                    ("ROF", "10"),
+                    ("Warhead", "Controller"),
+                    ("InfiniteMindControl", "yes"),
+                ],
+            ),
+            (
+                "M1Carbine",
+                &[
+                    ("Damage", "25"),
+                    ("Range", "5"),
+                    ("ROF", "20"),
+                    ("Warhead", "SA"),
+                    ("InfiniteMindControl", "yes"),
+                ],
+            ),
+            (
+                "TinyMC",
+                &[
+                    ("Damage", "0"),
+                    ("Range", "5"),
+                    ("ROF", "10"),
+                    ("Warhead", "Controller"),
+                ],
+            ),
+            (
+                "HugeMC",
+                &[
+                    ("Damage", "999"),
+                    ("Range", "5"),
+                    ("ROF", "10"),
+                    ("Warhead", "Controller"),
+                    ("InfiniteMindControl", "maybe"),
+                ],
+            ),
+            ("Controller", &[("MindControl", "yes"), ("Verses", "100%")]),
+            ("SA", &[("Verses", "100%"), ("MindControl", "no")]),
+        ]);
+        let rules = Rules::new(&ini);
+
+        let yuri = rules.get("YURI").unwrap();
+        assert_eq!(yuri.special.capacity, 3);
+        assert!(!yuri.special.infinite);
+        assert!(yuri.special.immune);
+        assert!(yuri.special.powered);
+        assert!(!yuri.special.engineer);
+        assert!(!yuri.special.capturable);
+
+        let master = rules.get("MASTER").unwrap();
+        assert_eq!(master.special.capacity, 1);
+        assert!(master.special.infinite);
+
+        // Non-MC warhead: capacity stays 0 even if InfiniteMindControl is set.
+        let gi = rules.get("GI").unwrap();
+        assert_eq!(gi.special, Special::default());
+
+        let eng = rules.get("ENG").unwrap();
+        assert!(eng.special.engineer);
+        assert_eq!(eng.special.capacity, 0);
+
+        // Damage 0 → clamp to 1; oversized → 64; bad InfiniteMindControl → false.
+        assert_eq!(rules.get("WEAK").unwrap().special.capacity, 1);
+        let strong = rules.get("STRONG").unwrap();
+        assert_eq!(strong.special.capacity, 64);
+        assert!(!strong.special.infinite);
+
+        let gap = rules.get("GAGAP").unwrap();
+        assert!(gap.special.capturable);
+        assert!(gap.special.powered);
+        assert!(gap.special.immune);
+        assert_eq!(gap.special.capacity, 0);
+    }
+
+    #[test]
+    fn brace_deploy_fire_infantry_and_rejections() {
+        let ini = sections(&[
+            (
+                "InfantryTypes",
+                &[
+                    ("0", "GI"),
+                    ("1", "ggi"),
+                    ("2", "NOSEc"),
+                    ("3", "MCUNIT"),
+                    ("4", "DESO"),
+                    ("5", "NODEP"),
+                    ("6", "NOFIRE"),
+                ],
+            ),
+            ("VehicleTypes", &[("0", "TANKDEP")]),
+            // Deployer + DeployFire + both weapons → brace (case / bool tokens).
+            (
+                "GI",
+                &[
+                    ("Primary", "M60"),
+                    ("Secondary", "Para"),
+                    ("Deployer", "YES"),
+                    ("DeployFire", "1"),
+                ],
+            ),
+            (
+                "ggi",
+                &[
+                    ("Primary", "GuardianGun"),
+                    ("Secondary", "GuardianFlak"),
+                    ("Deployer", "true"),
+                    ("DeployFire", "on"),
+                ],
+            ),
+            // Has Deployer/DeployFire but Secondary=none → no brace.
+            (
+                "NOSEc",
+                &[
+                    ("Primary", "M60"),
+                    ("Secondary", "none"),
+                    ("Deployer", "yes"),
+                    ("DeployFire", "yes"),
+                ],
+            ),
+            // Mind-control primary warhead → reject.
+            (
+                "MCUNIT",
+                &[
+                    ("Primary", "Psychic"),
+                    ("Secondary", "Para"),
+                    ("Deployer", "yes"),
+                    ("DeployFire", "yes"),
+                ],
+            ),
+            // Secondary AreaFire (RadEruptionWeapon-style) → reject.
+            (
+                "DESO",
+                &[
+                    ("Primary", "RadBeamWeapon"),
+                    ("Secondary", "RadEruptionWeapon"),
+                    ("Deployer", "yes"),
+                    ("DeployFire", "yes"),
+                ],
+            ),
+            (
+                "NODEP",
+                &[
+                    ("Primary", "M60"),
+                    ("Secondary", "Para"),
+                    ("Deployer", "no"),
+                    ("DeployFire", "yes"),
+                ],
+            ),
+            (
+                "NOFIRE",
+                &[
+                    ("Primary", "M60"),
+                    ("Secondary", "Para"),
+                    ("Deployer", "yes"),
+                    ("DeployFire", "false"),
+                ],
+            ),
+            // Non-infantry with the same flags → no brace.
+            (
+                "TANKDEP",
+                &[
+                    ("Primary", "M60"),
+                    ("Secondary", "Para"),
+                    ("Deployer", "yes"),
+                    ("DeployFire", "yes"),
+                ],
+            ),
+            (
+                "M60",
+                &[
+                    ("Damage", "25"),
+                    ("Range", "5"),
+                    ("ROF", "20"),
+                    ("Warhead", "SA"),
+                ],
+            ),
+            (
+                "Para",
+                &[
+                    ("Damage", "15"),
+                    ("Range", "6"),
+                    ("ROF", "40"),
+                    ("Warhead", "SA"),
+                ],
+            ),
+            (
+                "GuardianGun",
+                &[
+                    ("Damage", "30"),
+                    ("Range", "5"),
+                    ("ROF", "20"),
+                    ("Warhead", "SA"),
+                ],
+            ),
+            (
+                "GuardianFlak",
+                &[
+                    ("Damage", "20"),
+                    ("Range", "8"),
+                    ("ROF", "15"),
+                    ("Warhead", "SA"),
+                ],
+            ),
+            (
+                "Psychic",
+                &[
+                    ("Damage", "3"),
+                    ("Range", "7"),
+                    ("ROF", "50"),
+                    ("Warhead", "Controller"),
+                ],
+            ),
+            (
+                "RadBeamWeapon",
+                &[
+                    ("Damage", "50"),
+                    ("Range", "3"),
+                    ("ROF", "50"),
+                    ("Warhead", "SA"),
+                ],
+            ),
+            (
+                "RadEruptionWeapon",
+                &[
+                    ("Damage", "1"),
+                    ("Range", "1"),
+                    ("ROF", "100"),
+                    ("Warhead", "SA"),
+                    ("AreaFire", "yes"),
+                ],
+            ),
+            ("Controller", &[("MindControl", "yes"), ("Verses", "100%")]),
+            ("SA", &[("Verses", "100%"), ("MindControl", "no")]),
+        ]);
+        let rules = Rules::new(&ini);
+
+        assert!(rules.get("GI").unwrap().brace);
+        assert!(rules.get("GGI").unwrap().brace);
+        assert!(!rules.get("NOSEc").unwrap().brace);
+        assert!(!rules.get("MCUNIT").unwrap().brace);
+        assert!(!rules.get("DESO").unwrap().brace);
+        assert!(!rules.get("NODEP").unwrap().brace);
+        assert!(!rules.get("NOFIRE").unwrap().brace);
+        assert!(!rules.get("TANKDEP").unwrap().brace);
+        assert_eq!(rules.get("TANKDEP").unwrap().kind, 1);
+    }
+
+    #[test]
+    fn brace_rejects_secondary_mind_control_and_area_fire_case() {
+        let ini = sections(&[
+            ("InfantryTypes", &[("0", "SECMC"), ("1", "AREACASE")]),
+            (
+                "SECMC",
+                &[
+                    ("Primary", "M60"),
+                    ("Secondary", "PsiGun"),
+                    ("Deployer", "yes"),
+                    ("DeployFire", "yes"),
+                ],
+            ),
+            (
+                "AREACASE",
+                &[
+                    ("Primary", "M60"),
+                    ("Secondary", "AreaGun"),
+                    ("Deployer", "yes"),
+                    ("DeployFire", "yes"),
+                ],
+            ),
+            (
+                "M60",
+                &[
+                    ("Damage", "25"),
+                    ("Range", "5"),
+                    ("ROF", "20"),
+                    ("Warhead", "SA"),
+                ],
+            ),
+            (
+                "PsiGun",
+                &[
+                    ("Damage", "2"),
+                    ("Range", "5"),
+                    ("ROF", "40"),
+                    ("Warhead", "Controller"),
+                ],
+            ),
+            // AreaFire case / alt bool token must still reject.
+            (
+                "AreaGun",
+                &[
+                    ("Damage", "1"),
+                    ("Range", "1"),
+                    ("ROF", "10"),
+                    ("Warhead", "SA"),
+                    ("areafire", "TRUE"),
+                ],
+            ),
+            ("Controller", &[("MindControl", "YES"), ("Verses", "100%")]),
+            ("SA", &[("Verses", "100%")]),
+        ]);
+        let rules = Rules::new(&ini);
+        assert!(!rules.get("SECMC").unwrap().brace);
+        assert!(!rules.get("AREACASE").unwrap().brace);
+    }
+
+    #[test]
+    fn overload_defaults_partial_and_malformed() {
+        // Missing CombatDamage → stock defaults.
+        let bare = Rules::new(&sections(&[("InfantryTypes", &[("0", "E1")]), ("E1", &[])]));
+        assert_eq!(bare.overload.count, DEFAULT_OVERLOAD_COUNT);
+        assert_eq!(bare.overload.damage, DEFAULT_OVERLOAD_DAMAGE);
+        assert_eq!(bare.overload.frames, DEFAULT_OVERLOAD_FRAMES);
+
+        let custom = Rules::new(&sections(&[(
+            "CombatDamage",
+            &[
+                ("OverloadCount", "1,2,3,4"),
+                ("OverloadDamage", "10,20,30,40"),
+                ("OverloadFrames", "5,15,25,35"),
+            ],
+        )]));
+        assert_eq!(custom.overload.count, [1, 2, 3, 4]);
+        assert_eq!(custom.overload.damage, [10, 20, 30, 40]);
+        assert_eq!(custom.overload.frames, [5, 15, 25, 35]);
+
+        // Partial list keeps trailing defaults; bad tokens keep that slot's default.
+        let partial = Rules::new(&sections(&[(
+            "CombatDamage",
+            &[
+                ("OverloadCount", "7,8"),
+                ("OverloadDamage", "bad,11,12"),
+                ("OverloadFrames", "9,nope,11,12,99,100"),
+            ],
+        )]));
+        assert_eq!(partial.overload.count, [7, 8, 10, 50]);
+        assert_eq!(partial.overload.damage, [0, 11, 12, 500]);
+        assert_eq!(partial.overload.frames, [9, 60, 11, 12]);
+
+        // Empty keys / non-finite → full defaults for that array.
+        let junk = Rules::new(&sections(&[(
+            "CombatDamage",
+            &[
+                ("OverloadCount", ""),
+                ("OverloadDamage", "1e309,NaN"),
+                ("OverloadFrames", ",,"),
+            ],
+        )]));
+        assert_eq!(junk.overload.count, DEFAULT_OVERLOAD_COUNT);
+        assert_eq!(junk.overload.damage, DEFAULT_OVERLOAD_DAMAGE);
+        assert_eq!(junk.overload.frames, DEFAULT_OVERLOAD_FRAMES);
+
+        assert_eq!(
+            Rules::default().overload,
+            Overload {
+                count: DEFAULT_OVERLOAD_COUNT,
+                damage: DEFAULT_OVERLOAD_DAMAGE,
+                frames: DEFAULT_OVERLOAD_FRAMES,
+            }
+        );
+    }
+
+    #[test]
+    fn burst_and_burst_delay_csv_on_weapons() {
+        let ini = sections(&[
+            (
+                "VehicleTypes",
+                &[("0", "BURSTER"), ("1", "CLAMP"), ("2", "BARE")],
+            ),
+            (
+                "BURSTER",
+                &[
+                    ("Primary", "DoubleTap"),
+                    ("Secondary", "Single"),
+                    ("BurstDelay", "3,7,9"),
+                ],
+            ),
+            (
+                "CLAMP",
+                &[
+                    ("Primary", "HugeBurst"),
+                    ("BurstDelay", "1,2,3,4,5,6,7,8,9"),
+                ],
+            ),
+            ("BARE", &[("Primary", "Plain")]),
+            (
+                "DoubleTap",
+                &[
+                    ("Damage", "10"),
+                    ("Range", "4"),
+                    ("ROF", "30"),
+                    ("Warhead", "SA"),
+                    ("Burst", "2"),
+                ],
+            ),
+            (
+                "Single",
+                &[
+                    ("Damage", "5"),
+                    ("Range", "3"),
+                    ("ROF", "15"),
+                    ("Warhead", "SA"),
+                    ("Burst", "1"),
+                ],
+            ),
+            (
+                "HugeBurst",
+                &[
+                    ("Damage", "1"),
+                    ("Range", "1"),
+                    ("ROF", "1"),
+                    ("Warhead", "SA"),
+                    ("Burst", "99"),
+                ],
+            ),
+            (
+                "Plain",
+                &[
+                    ("Damage", "1"),
+                    ("Range", "1"),
+                    ("ROF", "1"),
+                    ("Warhead", "SA"),
+                ],
+            ),
+            ("SA", &[("Verses", "100%")]),
+        ]);
+        let rules = Rules::new(&ini);
+
+        let burster = rules.get("BURSTER").unwrap();
+        let primary = burster.primary.as_ref().unwrap();
+        assert_eq!(primary.ballistics.burst, 2);
+        assert_eq!(primary.ballistics.burst_delays, [3, 7, 9, 0, 0, 0, 0]);
+        let secondary = burster.secondary.as_ref().unwrap();
+        assert_eq!(secondary.ballistics.burst, 1);
+        assert_eq!(secondary.ballistics.burst_delays, [3, 7, 9, 0, 0, 0, 0]);
+
+        let clamp = rules.get("CLAMP").unwrap().primary.as_ref().unwrap();
+        assert_eq!(clamp.ballistics.burst, 8);
+        assert_eq!(clamp.ballistics.burst_delays, [1, 2, 3, 4, 5, 6, 7]);
+
+        let bare = rules.get("BARE").unwrap().primary.as_ref().unwrap();
+        assert_eq!(bare.ballistics.burst, 0);
+        assert_eq!(bare.ballistics.burst_delays, [0u8; 7]);
+        assert!(rules.get("BARE").unwrap().spin.is_none());
+    }
+
+    #[test]
+    fn yaggun_numbered_weapons_three_stages_without_primary() {
+        // YAGGUN-style: no Primary/Secondary, Weapon1..6 + Stage 200/400/600.
+        let ini = sections(&[
+            ("BuildingTypes", &[("0", "YAGGUN")]),
+            (
+                "YAGGUN",
+                &[
+                    ("IsGattling", "yes"),
+                    ("WeaponCount", "6"),
+                    ("WeaponStages", "3"),
+                    ("Weapon1", "AGGun1"),
+                    ("Weapon2", "AGGun1A"),
+                    ("Weapon3", "AGGun2"),
+                    ("Weapon4", "AGGun2A"),
+                    ("Weapon5", "AGGun3"),
+                    ("Weapon6", "AGGun3A"),
+                    ("Stage1", "200"),
+                    ("Stage2", "400"),
+                    ("Stage3", "600"),
+                    ("RateUp", "2"),
+                    ("RateDown", "1"),
+                    ("Primary", "none"),
+                    ("Secondary", "none"),
+                ],
+            ),
+            (
+                "AGGun1",
+                &[
+                    ("Damage", "20"),
+                    ("Range", "6"),
+                    ("ROF", "20"),
+                    ("Warhead", "SA"),
+                    ("Burst", "2"),
+                ],
+            ),
+            (
+                "AGGun1A",
+                &[
+                    ("Damage", "15"),
+                    ("Range", "6"),
+                    ("ROF", "20"),
+                    ("Warhead", "SA"),
+                ],
+            ),
+            (
+                "AGGun2",
+                &[
+                    ("Damage", "25"),
+                    ("Range", "6"),
+                    ("ROF", "15"),
+                    ("Warhead", "SA"),
+                ],
+            ),
+            (
+                "AGGun2A",
+                &[
+                    ("Damage", "18"),
+                    ("Range", "6"),
+                    ("ROF", "15"),
+                    ("Warhead", "SA"),
+                ],
+            ),
+            (
+                "AGGun3",
+                &[
+                    ("Damage", "30"),
+                    ("Range", "6"),
+                    ("ROF", "10"),
+                    ("Warhead", "SA"),
+                ],
+            ),
+            (
+                "AGGun3A",
+                &[
+                    ("Damage", "22"),
+                    ("Range", "6"),
+                    ("ROF", "10"),
+                    ("Warhead", "SA"),
+                ],
+            ),
+            ("SA", &[("Verses", "100%")]),
+        ]);
+        let rules = Rules::new(&ini);
+        let gun = rules.get("YAGGUN").unwrap();
+        let spin = gun.spin.as_ref().expect("yaggun spin");
+        assert_eq!(spin.stages.len(), 3);
+        assert_eq!(spin.up, 2);
+        assert_eq!(spin.down, 1);
+        assert_eq!(spin.stages[0].0, 200);
+        assert_eq!(spin.stages[1].0, 400);
+        assert_eq!(spin.stages[2].0, 600);
+        assert_eq!(spin.stages[0].1.damage, 20);
+        assert_eq!(spin.stages[0].2.damage, 15);
+        assert_eq!(spin.stages[2].1.damage, 30);
+        // Active primary/secondary are the first numbered pair.
+        assert_eq!(gun.primary.as_ref().unwrap().damage, 20);
+        assert_eq!(gun.secondary.as_ref().unwrap().damage, 15);
+        assert_eq!(gun.primary.as_ref().unwrap().ballistics.burst, 2);
+    }
+
+    #[test]
+    fn ytnk_prefers_numbered_weapons_over_primary_secondary() {
+        let ini = sections(&[
+            ("VehicleTypes", &[("0", "YTNK")]),
+            (
+                "YTNK",
+                &[
+                    ("IsGattling", "YES"),
+                    ("WeaponCount", "4"),
+                    ("WeaponStages", "2"),
+                    ("Primary", "LegacyGun"),
+                    ("Secondary", "LegacyAir"),
+                    ("Weapon1", "TankGun1"),
+                    ("Weapon2", "TankGun1A"),
+                    ("Weapon3", "TankGun2"),
+                    ("Weapon4", "TankGun2A"),
+                    ("Stage1", "100"),
+                    ("Stage2", "300"),
+                    ("RateUp", "1"),
+                    ("RateDown", "2"),
+                    ("BurstDelay", "3"),
+                ],
+            ),
+            (
+                "LegacyGun",
+                &[
+                    ("Damage", "99"),
+                    ("Range", "5"),
+                    ("ROF", "20"),
+                    ("Warhead", "SA"),
+                ],
+            ),
+            (
+                "LegacyAir",
+                &[
+                    ("Damage", "88"),
+                    ("Range", "5"),
+                    ("ROF", "20"),
+                    ("Warhead", "SA"),
+                ],
+            ),
+            (
+                "TankGun1",
+                &[
+                    ("Damage", "40"),
+                    ("Range", "5"),
+                    ("ROF", "20"),
+                    ("Warhead", "SA"),
+                    ("Burst", "2"),
+                ],
+            ),
+            (
+                "TankGun1A",
+                &[
+                    ("Damage", "30"),
+                    ("Range", "5"),
+                    ("ROF", "20"),
+                    ("Warhead", "SA"),
+                ],
+            ),
+            (
+                "TankGun2",
+                &[
+                    ("Damage", "50"),
+                    ("Range", "5"),
+                    ("ROF", "10"),
+                    ("Warhead", "SA"),
+                ],
+            ),
+            (
+                "TankGun2A",
+                &[
+                    ("Damage", "35"),
+                    ("Range", "5"),
+                    ("ROF", "10"),
+                    ("Warhead", "SA"),
+                ],
+            ),
+            ("SA", &[("Verses", "100%")]),
+        ]);
+        let rules = Rules::new(&ini);
+        let tank = rules.get("YTNK").unwrap();
+        let spin = tank.spin.as_ref().expect("ytnk spin");
+        assert_eq!(spin.stages.len(), 2);
+        assert_eq!(spin.stages[0].1.damage, 40);
+        assert_eq!(spin.stages[0].2.damage, 30);
+        assert_eq!(spin.stages[1].0, 300);
+        // Numbered pair wins over Primary/Secondary names.
+        assert_eq!(tank.primary.as_ref().unwrap().damage, 40);
+        assert_eq!(tank.secondary.as_ref().unwrap().damage, 30);
+        assert_ne!(tank.primary.as_ref().unwrap().damage, 99);
+        assert_eq!(tank.primary.as_ref().unwrap().ballistics.burst_delays[0], 3);
+        assert_eq!(tank.primary.as_ref().unwrap().ballistics.burst, 2);
+    }
+
+    #[test]
+    fn gattling_bad_or_non_increasing_falls_back_to_ordinary_weapons() {
+        let ini = sections(&[
+            (
+                "VehicleTypes",
+                &[
+                    ("0", "BADSTAGE"),
+                    ("1", "ONESLOT"),
+                    ("2", "MISSING"),
+                    ("3", "NOFLAG"),
+                ],
+            ),
+            (
+                "BADSTAGE",
+                &[
+                    ("IsGattling", "yes"),
+                    ("WeaponCount", "4"),
+                    ("WeaponStages", "2"),
+                    ("Primary", "OrdGun"),
+                    ("Secondary", "OrdAir"),
+                    ("Weapon1", "G1"),
+                    ("Weapon2", "G1A"),
+                    ("Weapon3", "G2"),
+                    ("Weapon4", "G2A"),
+                    ("Stage1", "400"),
+                    ("Stage2", "200"),
+                ],
+            ),
+            (
+                "ONESLOT",
+                &[
+                    ("IsGattling", "yes"),
+                    ("WeaponCount", "2"),
+                    ("WeaponStages", "1"),
+                    ("Primary", "OrdGun"),
+                    ("Weapon1", "G1"),
+                    ("Weapon2", "G1A"),
+                    ("Stage1", "100"),
+                ],
+            ),
+            (
+                "MISSING",
+                &[
+                    ("IsGattling", "yes"),
+                    ("WeaponCount", "4"),
+                    ("WeaponStages", "2"),
+                    ("Primary", "OrdGun"),
+                    ("Weapon1", "G1"),
+                    ("Weapon2", "none"),
+                    ("Weapon3", "G2"),
+                    ("Weapon4", "G2A"),
+                    ("Stage1", "100"),
+                    ("Stage2", "200"),
+                ],
+            ),
+            (
+                "NOFLAG",
+                &[
+                    ("WeaponCount", "4"),
+                    ("WeaponStages", "2"),
+                    ("Primary", "OrdGun"),
+                    ("Weapon1", "G1"),
+                    ("Weapon2", "G1A"),
+                    ("Weapon3", "G2"),
+                    ("Weapon4", "G2A"),
+                    ("Stage1", "100"),
+                    ("Stage2", "200"),
+                ],
+            ),
+            (
+                "OrdGun",
+                &[
+                    ("Damage", "11"),
+                    ("Range", "4"),
+                    ("ROF", "20"),
+                    ("Warhead", "SA"),
+                ],
+            ),
+            (
+                "OrdAir",
+                &[
+                    ("Damage", "12"),
+                    ("Range", "4"),
+                    ("ROF", "20"),
+                    ("Warhead", "SA"),
+                ],
+            ),
+            (
+                "G1",
+                &[
+                    ("Damage", "21"),
+                    ("Range", "4"),
+                    ("ROF", "20"),
+                    ("Warhead", "SA"),
+                ],
+            ),
+            (
+                "G1A",
+                &[
+                    ("Damage", "22"),
+                    ("Range", "4"),
+                    ("ROF", "20"),
+                    ("Warhead", "SA"),
+                ],
+            ),
+            (
+                "G2",
+                &[
+                    ("Damage", "23"),
+                    ("Range", "4"),
+                    ("ROF", "20"),
+                    ("Warhead", "SA"),
+                ],
+            ),
+            (
+                "G2A",
+                &[
+                    ("Damage", "24"),
+                    ("Range", "4"),
+                    ("ROF", "20"),
+                    ("Warhead", "SA"),
+                ],
+            ),
+            ("SA", &[("Verses", "100%")]),
+        ]);
+        let rules = Rules::new(&ini);
+
+        let bad = rules.get("BADSTAGE").unwrap();
+        assert!(bad.spin.is_none());
+        assert_eq!(bad.primary.as_ref().unwrap().damage, 11);
+        assert_eq!(bad.secondary.as_ref().unwrap().damage, 12);
+
+        assert!(rules.get("ONESLOT").unwrap().spin.is_none());
+        assert_eq!(
+            rules
+                .get("ONESLOT")
+                .unwrap()
+                .primary
+                .as_ref()
+                .unwrap()
+                .damage,
+            11
+        );
+
+        assert!(rules.get("MISSING").unwrap().spin.is_none());
+        assert_eq!(
+            rules
+                .get("MISSING")
+                .unwrap()
+                .primary
+                .as_ref()
+                .unwrap()
+                .damage,
+            11
+        );
+
+        assert!(rules.get("NOFLAG").unwrap().spin.is_none());
+        assert_eq!(
+            rules
+                .get("NOFLAG")
+                .unwrap()
+                .primary
+                .as_ref()
+                .unwrap()
+                .damage,
+            11
+        );
+    }
+
+    #[test]
+    fn gattling_stage_cap_eight_and_rate_defaults() {
+        let ini = sections(&[
+            ("VehicleTypes", &[("0", "OCTO")]),
+            (
+                "OCTO",
+                &[
+                    ("IsGattling", "true"),
+                    ("WeaponCount", "20"),
+                    ("WeaponStages", "9"),
+                    ("RateUp", ""),
+                    ("RateDown", "bad"),
+                    ("Weapon1", "W1"),
+                    ("Weapon2", "W2"),
+                    ("Weapon3", "W3"),
+                    ("Weapon4", "W4"),
+                    ("Weapon5", "W5"),
+                    ("Weapon6", "W6"),
+                    ("Weapon7", "W7"),
+                    ("Weapon8", "W8"),
+                    ("Weapon9", "W9"),
+                    ("Weapon10", "W10"),
+                    ("Weapon11", "W11"),
+                    ("Weapon12", "W12"),
+                    ("Weapon13", "W13"),
+                    ("Weapon14", "W14"),
+                    ("Weapon15", "W15"),
+                    ("Weapon16", "W16"),
+                    ("Stage1", "10"),
+                    ("Stage2", "20"),
+                    ("Stage3", "30"),
+                    ("Stage4", "40"),
+                    ("Stage5", "50"),
+                    ("Stage6", "60"),
+                    ("Stage7", "70"),
+                    ("Stage8", "80"),
+                    ("Stage9", "90"),
+                ],
+            ),
+            (
+                "W1",
+                &[
+                    ("Damage", "1"),
+                    ("Range", "1"),
+                    ("ROF", "1"),
+                    ("Warhead", "SA"),
+                ],
+            ),
+            (
+                "W2",
+                &[
+                    ("Damage", "2"),
+                    ("Range", "1"),
+                    ("ROF", "1"),
+                    ("Warhead", "SA"),
+                ],
+            ),
+            (
+                "W3",
+                &[
+                    ("Damage", "3"),
+                    ("Range", "1"),
+                    ("ROF", "1"),
+                    ("Warhead", "SA"),
+                ],
+            ),
+            (
+                "W4",
+                &[
+                    ("Damage", "4"),
+                    ("Range", "1"),
+                    ("ROF", "1"),
+                    ("Warhead", "SA"),
+                ],
+            ),
+            (
+                "W5",
+                &[
+                    ("Damage", "5"),
+                    ("Range", "1"),
+                    ("ROF", "1"),
+                    ("Warhead", "SA"),
+                ],
+            ),
+            (
+                "W6",
+                &[
+                    ("Damage", "6"),
+                    ("Range", "1"),
+                    ("ROF", "1"),
+                    ("Warhead", "SA"),
+                ],
+            ),
+            (
+                "W7",
+                &[
+                    ("Damage", "7"),
+                    ("Range", "1"),
+                    ("ROF", "1"),
+                    ("Warhead", "SA"),
+                ],
+            ),
+            (
+                "W8",
+                &[
+                    ("Damage", "8"),
+                    ("Range", "1"),
+                    ("ROF", "1"),
+                    ("Warhead", "SA"),
+                ],
+            ),
+            (
+                "W9",
+                &[
+                    ("Damage", "9"),
+                    ("Range", "1"),
+                    ("ROF", "1"),
+                    ("Warhead", "SA"),
+                ],
+            ),
+            (
+                "W10",
+                &[
+                    ("Damage", "10"),
+                    ("Range", "1"),
+                    ("ROF", "1"),
+                    ("Warhead", "SA"),
+                ],
+            ),
+            (
+                "W11",
+                &[
+                    ("Damage", "11"),
+                    ("Range", "1"),
+                    ("ROF", "1"),
+                    ("Warhead", "SA"),
+                ],
+            ),
+            (
+                "W12",
+                &[
+                    ("Damage", "12"),
+                    ("Range", "1"),
+                    ("ROF", "1"),
+                    ("Warhead", "SA"),
+                ],
+            ),
+            (
+                "W13",
+                &[
+                    ("Damage", "13"),
+                    ("Range", "1"),
+                    ("ROF", "1"),
+                    ("Warhead", "SA"),
+                ],
+            ),
+            (
+                "W14",
+                &[
+                    ("Damage", "14"),
+                    ("Range", "1"),
+                    ("ROF", "1"),
+                    ("Warhead", "SA"),
+                ],
+            ),
+            (
+                "W15",
+                &[
+                    ("Damage", "15"),
+                    ("Range", "1"),
+                    ("ROF", "1"),
+                    ("Warhead", "SA"),
+                ],
+            ),
+            (
+                "W16",
+                &[
+                    ("Damage", "16"),
+                    ("Range", "1"),
+                    ("ROF", "1"),
+                    ("Warhead", "SA"),
+                ],
+            ),
+            ("SA", &[("Verses", "100%")]),
+        ]);
+        let rules = Rules::new(&ini);
+        let octo = rules.get("OCTO").unwrap();
+        let spin = octo.spin.as_ref().expect("8-stage spin");
+        assert_eq!(spin.stages.len(), 8);
+        assert_eq!(spin.stages[7].0, 80);
+        assert_eq!(spin.stages[7].1.damage, 15);
+        assert_eq!(spin.stages[7].2.damage, 16);
+        assert_eq!(spin.up, 0);
+        assert_eq!(spin.down, 0);
+        assert_eq!(octo.primary.as_ref().unwrap().damage, 1);
+        assert_eq!(octo.secondary.as_ref().unwrap().damage, 2);
+    }
+
+    #[test]
+    fn quarters_shelter_capacity_fire_and_condition_red() {
+        let ini = sections(&[
+            (
+                "BuildingTypes",
+                &[("0", "CIVH"), ("1", "BAD"), ("2", "NOFIRE")],
+            ),
+            (
+                "CIVH",
+                &[
+                    ("CanBeOccupied", "yes"),
+                    ("MaxNumberOccupants", "10"),
+                    ("Strength", "400"),
+                ],
+            ),
+            (
+                "BAD",
+                &[
+                    ("CanBeOccupied", "yes"),
+                    ("MaxNumberOccupants", "0"),
+                    ("Strength", "100"),
+                ],
+            ),
+            (
+                "NOFIRE",
+                &[
+                    ("CanBeOccupied", "yes"),
+                    ("MaxNumberOccupants", "5"),
+                    ("CanOccupyFire", "no"),
+                    ("Strength", "100"),
+                ],
+            ),
+            ("AudioVisual", &[("ConditionRed", "40%")]),
+        ]);
+        let rules = Rules::new(&ini);
+        let civ = rules.get("CIVH").unwrap();
+        assert_eq!(civ.quarters.capacity, 10);
+        assert!(civ.quarters.can_fire); // missing CanOccupyFire → RA2
+        assert_eq!(civ.quarters.red_percent, 40);
+        assert!(!civ.quarters.occupier);
+        assert!(civ.quarters.weapon.is_none());
+
+        assert_eq!(rules.get("BAD").unwrap().quarters, Quarters::default());
+        let nofire = rules.get("NOFIRE").unwrap();
+        assert_eq!(nofire.quarters.capacity, 5);
+        assert!(!nofire.quarters.can_fire);
+        assert_eq!(nofire.quarters.red_percent, 40);
+    }
+
+    #[test]
+    fn quarters_occupier_prefers_occupy_weapon_and_combat_damage() {
+        let ini = sections(&[
+            ("InfantryTypes", &[("0", "GI"), ("1", "E1")]),
+            (
+                "GI",
+                &[
+                    ("Occupier", "yes"),
+                    ("OccupyWeapon", "Para"),
+                    ("Primary", "M1"),
+                    ("Strength", "125"),
+                ],
+            ),
+            (
+                "E1",
+                &[("Occupier", "yes"), ("Primary", "M1"), ("Strength", "125")],
+            ),
+            (
+                "Para",
+                &[
+                    ("Damage", "20"),
+                    ("Range", "3"),
+                    ("ROF", "40"),
+                    ("Warhead", "SA"),
+                ],
+            ),
+            (
+                "M1",
+                &[
+                    ("Damage", "25"),
+                    ("Range", "5"),
+                    ("ROF", "20"),
+                    ("Warhead", "SA"),
+                ],
+            ),
+            ("SA", &[("Verses", "100%,50%")]),
+            (
+                "CombatDamage",
+                &[
+                    ("OccupyWeaponRange", "7"),
+                    ("OccupyDamageMultiplier", "2"),
+                    ("OccupyROFMultiplier", "2"),
+                ],
+            ),
+        ]);
+        let rules = Rules::new(&ini);
+        let gi = rules.get("GI").unwrap();
+        assert!(gi.quarters.occupier);
+        let w = gi.quarters.weapon.as_ref().unwrap();
+        assert_eq!(w.damage, 40); // 20 * 2
+        assert_eq!(w.range_256, 7 * 256);
+        assert_eq!(w.rof, 20); // 40 / 2
+        assert_eq!(w.verses[0], 1000);
+        assert_eq!(w.verses[1], 500);
+
+        let e1 = rules.get("E1").unwrap();
+        let pw = e1.quarters.weapon.as_ref().unwrap();
+        assert_eq!(pw.damage, 50); // Primary 25 * 2
+        assert_eq!(pw.rof, 10); // 20 / 2
+    }
+
+    #[test]
+    fn quarters_defaults_and_non_infantry_occupier() {
+        let ini = sections(&[
+            ("InfantryTypes", &[("0", "DOG")]),
+            ("VehicleTypes", &[("0", "MTNK")]),
+            ("BuildingTypes", &[("0", "GAPILE")]),
+            ("DOG", &[("Strength", "50"), ("Primary", "none")]),
+            (
+                "MTNK",
+                &[
+                    ("Occupier", "yes"),
+                    ("Strength", "300"),
+                    ("Primary", "120mm"),
+                ],
+            ),
+            (
+                "GAPILE",
+                &[("Strength", "1000"), ("Factory", "InfantryType")],
+            ),
+            (
+                "120mm",
+                &[
+                    ("Damage", "100"),
+                    ("Range", "5"),
+                    ("ROF", "50"),
+                    ("Warhead", "AP"),
+                ],
+            ),
+            ("AP", &[("Verses", "100%")]),
+        ]);
+        let rules = Rules::new(&ini);
+        assert_eq!(rules.get("DOG").unwrap().quarters, Quarters::default());
+        assert_eq!(rules.get("MTNK").unwrap().quarters, Quarters::default());
+        assert_eq!(rules.get("GAPILE").unwrap().quarters, Quarters::default());
+        // Missing AudioVisual.ConditionRed → default 25 on a valid shelter.
+        let shelter = sections(&[
+            ("BuildingTypes", &[("0", "CABIN")]),
+            (
+                "CABIN",
+                &[
+                    ("CanBeOccupied", "yes"),
+                    ("MaxNumberOccupants", "5"),
+                    ("Strength", "200"),
+                ],
+            ),
+        ]);
+        assert_eq!(
+            Rules::new(&shelter)
+                .get("CABIN")
+                .unwrap()
+                .quarters
+                .red_percent,
+            25
+        );
+    }
+
+    #[test]
+    fn naval_profile_parses_land_sea_flags_and_promotion() {
+        let ini = sections(&[
+            (
+                "InfantryTypes",
+                &[("0", "L2"), ("1", "SPAWN"), ("2", "BARE")],
+            ),
+            ("VehicleTypes", &[("0", "SUB"), ("1", "ORG"), ("2", "SEC")]),
+            ("BuildingTypes", &[("0", "FLOATB")]),
+            (
+                "L2",
+                &[
+                    ("Strength", "100"),
+                    ("LandTargeting", "2"),
+                    ("NavalTargeting", "5"),
+                    ("Primary", "Gun"),
+                    ("Secondary", "Gun"),
+                ],
+            ),
+            (
+                "SPAWN",
+                &[
+                    ("Strength", "100"),
+                    ("LandTargeting", "0"),
+                    ("NavalTargeting", "1"),
+                    ("Spawned", "yes"),
+                    ("Primary", "Gun"),
+                    ("Secondary", "Gun"),
+                ],
+            ),
+            ("BARE", &[("Strength", "50")]),
+            (
+                "SUB",
+                &[
+                    ("Strength", "400"),
+                    ("Naval", "yes"),
+                    ("Underwater", "yes"),
+                    ("NavalTargeting", "9"),
+                    ("LandTargeting", "7"),
+                    ("Primary", "Gun"),
+                ],
+            ),
+            (
+                "ORG",
+                &[
+                    ("Strength", "400"),
+                    ("Naval", "yes"),
+                    ("Organic", "yes"),
+                    ("Unnatural", "yes"),
+                    ("Primary", "Gun"),
+                ],
+            ),
+            (
+                "SEC",
+                &[
+                    ("Strength", "200"),
+                    ("Secondary", "Gun"),
+                    ("NavalTargeting", "4"),
+                ],
+            ),
+            (
+                "FLOATB",
+                &[
+                    ("Strength", "800"),
+                    ("Naval", "yes"),
+                    ("SpeedType", "Float"),
+                    ("Primary", "none"),
+                ],
+            ),
+            (
+                "Gun",
+                &[
+                    ("Damage", "10"),
+                    ("Range", "5"),
+                    ("ROF", "20"),
+                    ("Warhead", "SA"),
+                ],
+            ),
+            ("SA", &[("Verses", "100%")]),
+        ]);
+        let rules = Rules::new(&ini);
+
+        let l2 = rules.get("L2").unwrap();
+        assert_eq!(l2.naval.land, 2);
+        assert_eq!(l2.naval.sea, 5);
+        assert!(!l2.naval.promoted);
+        assert!(!l2.naval.spawned);
+
+        let spawn = rules.get("SPAWN").unwrap();
+        assert!(spawn.naval.spawned);
+        assert_eq!(spawn.naval.sea, 1);
+
+        assert_eq!(rules.get("BARE").unwrap().naval, NavalProfile::default());
+
+        let sub = rules.get("SUB").unwrap();
+        assert!(sub.naval.naval);
+        assert!(sub.naval.underwater);
+        // Out-of-range LandTargeting / NavalTargeting clamp into 0..=2 / 0..=7.
+        assert_eq!(sub.naval.land, 2);
+        assert_eq!(sub.naval.sea, 7);
+
+        let org = rules.get("ORG").unwrap();
+        assert!(org.naval.organic);
+        assert!(org.naval.unnatural);
+        assert!(org.naval.naval);
+
+        let sec = rules.get("SEC").unwrap();
+        assert!(sec.naval.promoted);
+        assert!(sec.primary.is_none());
+        assert!(sec.secondary.is_some());
+        assert_eq!(sec.naval.sea, 4);
+
+        let floatb = rules.get("FLOATB").unwrap();
+        assert!(floatb.naval.floats);
+        assert!(floatb.naval.naval);
+        assert!(!floatb.naval.promoted);
+    }
+
+    #[test]
+    fn ignore_auto_and_unsellable_from_ini_flags() {
+        let ini = sections(&[
+            (
+                "InfantryTypes",
+                &[("0", "BARE"), ("1", "LEGNO"), ("2", "INSIG")],
+            ),
+            (
+                "VehicleTypes",
+                &[
+                    ("0", "LOWTH"),
+                    ("1", "HIGHTH"),
+                    ("2", "HARV"),
+                    ("3", "SPECV"),
+                    ("4", "UNSELL"),
+                ],
+            ),
+            ("AircraftTypes", &[("0", "ORCA")]),
+            ("BuildingTypes", &[("0", "SPECB"), ("1", "LOWB")]),
+            ("BARE", &[("Strength", "100")]),
+            ("LEGNO", &[("legaltarget", "No")]),
+            ("INSIG", &[("INSIGNIFICANT", "YES")]),
+            ("LOWTH", &[("ThreatPosed", "1")]),
+            ("HIGHTH", &[("ThreatPosed", "2")]),
+            ("HARV", &[("Harvester", "yes"), ("ThreatPosed", "0")]),
+            (
+                "SPECV",
+                &[("ThreatPosed", "1"), ("SpecialThreatValue", "5")],
+            ),
+            ("ORCA", &[("ThreatPosed", "0")]),
+            (
+                "SPECB",
+                &[("ThreatPosed", "1"), ("SpecialThreatValue", "5")],
+            ),
+            ("LOWB", &[("ThreatPosed", "0")]),
+            ("UNSELL", &[("Unsellable", "yes"), ("ThreatPosed", "10")]),
+        ]);
+        let rules = Rules::new(&ini);
+
+        // Missing forbid keys → original auto-target behaviour.
+        let bare = rules.get("BARE").unwrap();
+        assert!(!bare.ignore_auto);
+        assert!(!bare.unsellable);
+
+        assert!(rules.get("LEGNO").unwrap().ignore_auto);
+        assert!(rules.get("INSIG").unwrap().ignore_auto);
+        assert!(rules.get("LOWTH").unwrap().ignore_auto);
+        assert!(!rules.get("HIGHTH").unwrap().ignore_auto);
+
+        // Explicit low ThreatPosed exemptions.
+        assert!(!rules.get("HARV").unwrap().ignore_auto);
+        assert!(!rules.get("ORCA").unwrap().ignore_auto);
+        assert!(!rules.get("SPECV").unwrap().ignore_auto);
+        // Buildings keep the low-threat ignore even with SpecialThreatValue.
+        assert!(rules.get("SPECB").unwrap().ignore_auto);
+        assert!(rules.get("LOWB").unwrap().ignore_auto);
+
+        let unsell = rules.get("UNSELL").unwrap();
+        assert!(unsell.unsellable);
+        assert!(!unsell.ignore_auto);
+    }
+
+    #[test]
+    fn c4_delay_and_can_c4_from_ini() {
+        let ini = sections(&[
+            (
+                "InfantryTypes",
+                &[("0", "SEAL"), ("1", "TANY"), ("2", "E1")],
+            ),
+            ("VehicleTypes", &[("0", "TANK")]),
+            (
+                "BuildingTypes",
+                &[
+                    ("0", "GAPILE"),
+                    ("1", "WALL"),
+                    ("2", "INVIS"),
+                    ("3", "IMMUNE"),
+                    ("4", "NOC4"),
+                ],
+            ),
+            ("CombatDamage", &[("C4Delay", ".03")]),
+            ("SEAL", &[("C4", "yes"), ("Strength", "100")]),
+            ("TANY", &[("C4", "yes"), ("Strength", "125")]),
+            ("E1", &[("Strength", "125")]),
+            ("TANK", &[("C4", "yes"), ("Strength", "300")]),
+            ("GAPILE", &[("Strength", "1000")]),
+            ("WALL", &[("Wall", "yes"), ("Strength", "100")]),
+            ("INVIS", &[("InvisibleInGame", "yes"), ("Strength", "100")]),
+            (
+                "IMMUNE",
+                &[("Immune", "yes"), ("CanC4", "yes"), ("Strength", "100")],
+            ),
+            ("NOC4", &[("CanC4", "no"), ("Strength", "100")]),
+        ]);
+        let rules = Rules::new(&ini);
+
+        // .03 minutes × 900 → 27 ticks; C4 infantry only.
+        assert_eq!(rules.get("SEAL").unwrap().c4_delay, Some(27));
+        assert!(!rules.get("SEAL").unwrap().can_c4);
+        assert_eq!(rules.get("TANY").unwrap().c4_delay, Some(27));
+        assert_eq!(rules.get("E1").unwrap().c4_delay, None);
+        assert!(!rules.get("E1").unwrap().can_c4);
+
+        // Vehicle C4=yes does not grant delay; can_c4 stays false.
+        assert_eq!(rules.get("TANK").unwrap().c4_delay, None);
+        assert!(!rules.get("TANK").unwrap().can_c4);
+
+        // Buildings: CanC4 default yes; Wall / InvisibleInGame / Immune / CanC4=no → false.
+        assert!(rules.get("GAPILE").unwrap().can_c4);
+        assert_eq!(rules.get("GAPILE").unwrap().c4_delay, None);
+        assert!(!rules.get("WALL").unwrap().can_c4);
+        assert!(!rules.get("INVIS").unwrap().can_c4);
+        assert!(!rules.get("IMMUNE").unwrap().can_c4);
+        assert!(!rules.get("NOC4").unwrap().can_c4);
+
+        // Illegal / negative CombatDamage.C4Delay → default 0 ticks.
+        let bad = Rules::new(&sections(&[
+            ("InfantryTypes", &[("0", "BADC4")]),
+            ("CombatDamage", &[("C4Delay", "not-a-number")]),
+            ("BADC4", &[("C4", "yes")]),
+        ]));
+        assert_eq!(bad.get("BADC4").unwrap().c4_delay, Some(0));
+
+        let neg = Rules::new(&sections(&[
+            ("InfantryTypes", &[("0", "NEGC4")]),
+            ("CombatDamage", &[("C4Delay", "-0.03")]),
+            ("NEGC4", &[("C4", "yes")]),
+        ]));
+        assert_eq!(neg.get("NEGC4").unwrap().c4_delay, Some(0));
+    }
+
+    #[test]
+    fn c4_delay_integer_decimal_and_saturation() {
+        assert_eq!(parse_nonneg_minutes_ticks_900(".03"), Some(27));
+        assert_eq!(parse_nonneg_minutes_ticks_900("0.03"), Some(27));
+        assert_eq!(parse_nonneg_minutes_ticks_900("0.030"), Some(27));
+        assert_eq!(parse_nonneg_minutes_ticks_900("1"), Some(900));
+        assert_eq!(parse_nonneg_minutes_ticks_900("0"), Some(0));
+        assert_eq!(parse_nonneg_minutes_ticks_900(""), None);
+        assert_eq!(parse_nonneg_minutes_ticks_900("-1"), None);
+        assert_eq!(parse_nonneg_minutes_ticks_900("+1"), None);
+        assert_eq!(parse_nonneg_minutes_ticks_900("."), None);
+        assert_eq!(parse_nonneg_minutes_ticks_900("1.2.3"), None);
+        assert_eq!(parse_nonneg_minutes_ticks_900("abc"), None);
+        // Overflow saturates to u32::MAX (whole digits beyond safe range).
+        assert_eq!(parse_nonneg_minutes_ticks_900("99999999"), Some(u32::MAX));
+
+        // Missing CombatDamage.C4Delay → Some(0) for C4 infantry.
+        let missing = Rules::new(&sections(&[
+            ("InfantryTypes", &[("0", "SEAL")]),
+            ("SEAL", &[("C4", "yes")]),
+        ]));
+        assert_eq!(missing.get("SEAL").unwrap().c4_delay, Some(0));
+
+        // 0.03 form via CombatDamage.
+        let dotted = Rules::new(&sections(&[
+            ("InfantryTypes", &[("0", "SEAL")]),
+            ("CombatDamage", &[("C4Delay", "0.03")]),
+            ("SEAL", &[("C4", "yes")]),
+        ]));
+        assert_eq!(dotted.get("SEAL").unwrap().c4_delay, Some(27));
+    }
+
+    #[test]
+    fn guard_range_and_no_passive_from_ini() {
+        let ini = sections(&[
+            (
+                "InfantryTypes",
+                &[
+                    ("0", "BARE"),
+                    ("1", "GR10"),
+                    ("2", "GRFRAC"),
+                    ("3", "GRBAD"),
+                    ("4", "GRZERO"),
+                    ("5", "NOPASS"),
+                    ("6", "PASSYES"),
+                    ("7", "ACQUIRE"),
+                    ("8", "MIXCASE"),
+                ],
+            ),
+            ("BARE", &[("Strength", "100")]),
+            ("GR10", &[("GuardRange", "10"), ("Strength", "100")]),
+            ("GRFRAC", &[("GuardRange", "10.9"), ("Strength", "100")]),
+            (
+                "GRBAD",
+                &[("GuardRange", "not-a-number"), ("Strength", "100")],
+            ),
+            ("GRZERO", &[("GuardRange", "0"), ("Strength", "100")]),
+            ("NOPASS", &[("CanPassiveAquire", "no"), ("Strength", "100")]),
+            (
+                "PASSYES",
+                &[("CanPassiveAquire", "yes"), ("Strength", "100")],
+            ),
+            (
+                "ACQUIRE",
+                &[("CanPassiveAcquire", "no"), ("Strength", "100")],
+            ),
+            (
+                "MIXCASE",
+                &[
+                    ("guardrange", "25"),
+                    ("canpassiveaquire", "No"),
+                    ("Strength", "100"),
+                ],
+            ),
+        ]);
+        let rules = Rules::new(&ini);
+
+        // Defaults: missing → 0 / false (keep weapon-range auto detect, allow passive).
+        let bare = rules.get("BARE").unwrap();
+        assert_eq!(bare.guard_range, 0);
+        assert!(!bare.no_passive);
+
+        // Positive range truncates; illegal / zero stay 0.
+        assert_eq!(rules.get("GR10").unwrap().guard_range, 10);
+        assert_eq!(rules.get("GRFRAC").unwrap().guard_range, 10);
+        assert_eq!(rules.get("GRBAD").unwrap().guard_range, 0);
+        assert_eq!(rules.get("GRZERO").unwrap().guard_range, 0);
+
+        // Explicit CanPassiveAquire=no; yes / missing stay false.
+        assert!(rules.get("NOPASS").unwrap().no_passive);
+        assert!(!rules.get("PASSYES").unwrap().no_passive);
+        // Alternate spelling CanPassiveAcquire.
+        assert!(rules.get("ACQUIRE").unwrap().no_passive);
+
+        // Key / value case folded via eq_key / is_explicit_no.
+        let mix = rules.get("MIXCASE").unwrap();
+        assert_eq!(mix.guard_range, 25);
+        assert!(mix.no_passive);
+    }
+
+    #[test]
+    fn foundation_parses_buildings_ignores_units_and_rejects_invalid() {
+        let ini = sections(&[
+            (
+                "BuildingTypes",
+                &[
+                    ("0", "OK32"),
+                    ("1", "SPACED"),
+                    ("2", "UPPER"),
+                    ("3", "ZERO"),
+                    ("4", "OVER"),
+                    ("5", "BAD"),
+                    ("6", "MISSING"),
+                ],
+            ),
+            ("InfantryTypes", &[("0", "FOOT"), ("1", "FOOTF")]),
+            ("VehicleTypes", &[("0", "TANKF")]),
+            ("OK32", &[("Foundation", "3x2"), ("Strength", "800")]),
+            ("SPACED", &[("Foundation", " 4 x 3 "), ("Strength", "800")]),
+            ("UPPER", &[("Foundation", "2X2"), ("Strength", "800")]),
+            ("ZERO", &[("Foundation", "0x2"), ("Strength", "800")]),
+            ("OVER", &[("Foundation", "13x2"), ("Strength", "800")]),
+            ("BAD", &[("Foundation", "wide"), ("Strength", "800")]),
+            ("MISSING", &[("Strength", "800")]),
+            ("FOOT", &[("Strength", "100")]),
+            ("FOOTF", &[("Foundation", "2x2"), ("Strength", "100")]),
+            ("TANKF", &[("Foundation", "3x3"), ("Strength", "240")]),
+        ]);
+        let rules = Rules::new(&ini);
+
+        assert_eq!(rules.get("OK32").unwrap().foundation, Some((3, 2)));
+        assert_eq!(rules.get("SPACED").unwrap().foundation, Some((4, 3)));
+        assert_eq!(rules.get("UPPER").unwrap().foundation, Some((2, 2)));
+        assert_eq!(rules.get("ZERO").unwrap().foundation, None);
+        assert_eq!(rules.get("OVER").unwrap().foundation, None);
+        assert_eq!(rules.get("BAD").unwrap().foundation, None);
+        assert_eq!(rules.get("MISSING").unwrap().foundation, None);
+        // Infantry / vehicles ignore Foundation even when present.
+        assert_eq!(rules.get("FOOT").unwrap().foundation, None);
+        assert_eq!(rules.get("FOOTF").unwrap().foundation, None);
+        assert_eq!(rules.get("TANKF").unwrap().foundation, None);
+    }
+
+    #[test]
+    fn water_bound_and_adjacent_parse_defaults_overrides_and_yards() {
+        let ini = sections(&[
+            (
+                "BuildingTypes",
+                &[
+                    ("0", "GAYARD"),
+                    ("1", "NAYARD"),
+                    ("2", "YAYARD"),
+                    ("3", "LANDY"),
+                    ("4", "FORCEW"),
+                    ("5", "FORCEL"),
+                    ("6", "ADJBAD"),
+                    ("7", "ADJOK"),
+                ],
+            ),
+            ("VehicleTypes", &[("0", "SHIP"), ("1", "HOVER")]),
+            (
+                "GAYARD",
+                &[
+                    ("Strength", "1000"),
+                    ("Foundation", "4x4"),
+                    ("Adjacent", "12"),
+                    ("Factory", "UnitType"),
+                    ("Naval", "yes"),
+                ],
+            ),
+            (
+                "NAYARD",
+                &[
+                    ("Strength", "1000"),
+                    ("Foundation", "4x4"),
+                    ("Adjacent", "12"),
+                    ("Factory", "UnitType"),
+                    ("Naval", "yes"),
+                ],
+            ),
+            (
+                "YAYARD",
+                &[
+                    ("Strength", "1000"),
+                    ("Foundation", "4x4"),
+                    ("Adjacent", "12"),
+                    ("Factory", "UnitType"),
+                    ("Naval", "yes"),
+                ],
+            ),
+            ("LANDY", &[("Strength", "800"), ("Foundation", "2x2")]),
+            (
+                "FORCEW",
+                &[
+                    ("Strength", "800"),
+                    ("Foundation", "2x2"),
+                    ("WaterBound", "yes"),
+                ],
+            ),
+            (
+                "FORCEL",
+                &[
+                    ("Strength", "800"),
+                    ("Foundation", "2x2"),
+                    ("Naval", "yes"),
+                    ("WaterBound", "no"),
+                ],
+            ),
+            (
+                "ADJBAD",
+                &[("Strength", "800"), ("Naval", "yes"), ("Adjacent", "0")],
+            ),
+            (
+                "ADJOK",
+                &[("Strength", "800"), ("Naval", "yes"), ("Adjacent", "8")],
+            ),
+            (
+                "SHIP",
+                &[
+                    ("Strength", "400"),
+                    ("Naval", "yes"),
+                    ("WaterBound", "yes"),
+                    ("Adjacent", "20"),
+                ],
+            ),
+            (
+                "HOVER",
+                &[
+                    ("Strength", "300"),
+                    ("SpeedType", "Hover"),
+                    ("Adjacent", "99"),
+                ],
+            ),
+        ]);
+        let rules = Rules::new(&ini);
+
+        for id in ["GAYARD", "NAYARD", "YAYARD"] {
+            let yard = rules.get(id).unwrap();
+            assert_eq!(yard.foundation, Some((4, 4)), "{id}");
+            assert_eq!(yard.factory, "UnitType", "{id}");
+            assert!(yard.naval.naval, "{id}");
+            assert!(yard.water_bound, "{id}");
+            assert_eq!(yard.adjacent, 12, "{id}");
+            assert_eq!(yard.mobility, 1, "{id}");
+        }
+
+        let land = rules.get("LANDY").unwrap();
+        assert!(!land.water_bound);
+        assert_eq!(land.adjacent, DEFAULT_ADJACENT_LAND);
+
+        // Explicit WaterBound=yes without Naval still marks water-bound → adjacent 12.
+        let force_w = rules.get("FORCEW").unwrap();
+        assert!(force_w.water_bound);
+        assert_eq!(force_w.adjacent, DEFAULT_ADJACENT_WATER);
+
+        // Explicit WaterBound=no overrides Naval=yes default.
+        let force_l = rules.get("FORCEL").unwrap();
+        assert!(!force_l.water_bound);
+        assert_eq!(force_l.adjacent, DEFAULT_ADJACENT_LAND);
+        assert!(force_l.naval.naval);
+
+        // Illegal Adjacent falls back; legal value kept.
+        assert_eq!(
+            rules.get("ADJBAD").unwrap().adjacent,
+            DEFAULT_ADJACENT_WATER
+        );
+        assert_eq!(rules.get("ADJOK").unwrap().adjacent, 8);
+
+        // Explicit WaterBound on a vehicle is stored; spawn mobility still uses techno.mobility.
+        let ship = rules.get("SHIP").unwrap();
+        assert!(ship.water_bound);
+        assert_eq!(ship.adjacent, 20);
+        assert!(ship.naval.naval);
+        assert_eq!(ship.mobility, 1);
+
+        // Missing WaterBound on non-building → false; illegal Adjacent → land default.
+        let hover = rules.get("HOVER").unwrap();
+        assert!(!hover.water_bound);
+        assert_eq!(hover.adjacent, DEFAULT_ADJACENT_LAND);
+        assert_eq!(hover.mobility, 3);
+    }
+
+    #[test]
+    fn miner_profile_defaults_case_and_named_ids() {
+        assert_eq!(Rules::default().ore_value, DEFAULT_ORE_VALUE);
+        assert_eq!(Rules::default().gem_value, DEFAULT_GEM_VALUE);
+        assert!(Rules::default().miner_profile("HARV").is_none());
+
+        let empty = Rules::new(&Sections::new());
+        assert_eq!(empty.ore_value, DEFAULT_ORE_VALUE);
+        assert_eq!(empty.gem_value, DEFAULT_GEM_VALUE);
+        assert!(empty.miner_profile("cmin").is_none());
+
+        let ini = sections(&[
+            ("VehicleTypes", &[("0", "HARV"), ("1", "CMIN")]),
+            ("HARV", &[("Harvester", "no"), ("Storage", "28")]),
+            ("CMIN", &[("Storage", "40"), ("Teleporter", "yes")]),
+        ]);
+        let rules = Rules::new(&ini);
+        // Named CMIN/HARV qualify without Harvester=yes when Storage is valid.
+        let harv = rules.miner_profile("harv").expect("case-insensitive");
+        assert_eq!(
+            harv,
+            MinerProfile {
+                storage: 28,
+                teleporter: false,
+                max_recall: DEFAULT_CHRONO_HARV_TOO_FAR,
+            }
+        );
+        let cmin = rules.miner_profile("CMIN").unwrap();
+        assert_eq!(cmin.storage, 40);
+        assert!(cmin.teleporter);
+        assert_eq!(cmin.max_recall, DEFAULT_CHRONO_HARV_TOO_FAR);
+    }
+
+    #[test]
+    fn miner_profile_excludes_buildings_flyers_and_missing_storage() {
+        let ini = sections(&[
+            (
+                "VehicleTypes",
+                &[("0", "HARV"), ("1", "FLYMIN"), ("2", "NOST")],
+            ),
+            ("BuildingTypes", &[("0", "HARV"), ("1", "CMIN")]),
+            (
+                "HARV",
+                &[
+                    ("Harvester", "yes"),
+                    ("Storage", "28"),
+                    ("Foundation", "4x3"),
+                    ("Refinery", "yes"),
+                ],
+            ),
+            (
+                "FLYMIN",
+                &[
+                    ("Harvester", "yes"),
+                    ("Storage", "20"),
+                    ("MovementZone", "Fly"),
+                ],
+            ),
+            ("NOST", &[("Harvester", "yes")]),
+            ("CMIN", &[("Storage", "99"), ("Harvester", "yes")]),
+        ]);
+        let rules = Rules::new(&ini);
+        // BuildingTypes overwrite techno HARV, but miner map only scans VehicleTypes.
+        assert_eq!(rules.get("HARV").unwrap().kind, 2);
+        assert_eq!(
+            rules.miner_profile("HARV"),
+            Some(MinerProfile {
+                storage: 28,
+                teleporter: false,
+                max_recall: DEFAULT_CHRONO_HARV_TOO_FAR,
+            })
+        );
+        // Building-only CMIN never entered VehicleTypes → no miner profile.
+        assert!(rules.miner_profile("CMIN").is_none());
+        assert!(rules.miner_profile("FLYMIN").is_none());
+        assert!(rules.miner_profile("NOST").is_none());
+    }
+
+    #[test]
+    fn miner_profile_mixed_custom_and_malformed() {
+        let ini = sections(&[
+            ("General", &[("ChronoHarvTooFarDistance", "120")]),
+            (
+                "VehicleTypes",
+                &[
+                    ("0", "CUST"),
+                    ("1", "BADST"),
+                    ("2", "ZERO"),
+                    ("3", "HUGE"),
+                    ("4", "MTNK"),
+                    ("5", "HARV"),
+                ],
+            ),
+            (
+                "CUST",
+                &[
+                    ("Harvester", "yes"),
+                    ("Storage", "16"),
+                    ("Teleporter", "yes"),
+                ],
+            ),
+            ("BADST", &[("Harvester", "yes"), ("Storage", "12.5")]),
+            ("ZERO", &[("Harvester", "yes"), ("Storage", "0")]),
+            ("HUGE", &[("Harvester", "yes"), ("Storage", "65536")]),
+            ("MTNK", &[("Storage", "10")]),
+            ("HARV", &[("Storage", "28"), ("Teleporter", "no")]),
+            ("Riparius", &[("Value", "30")]),
+            ("Cruentus", &[("Value", "60")]),
+        ]);
+        let rules = Rules::new(&ini);
+        assert_eq!(rules.ore_value, 30);
+        assert_eq!(rules.gem_value, 60);
+        assert_eq!(
+            rules.miner_profile("CUST"),
+            Some(MinerProfile {
+                storage: 16,
+                teleporter: true,
+                max_recall: 120,
+            })
+        );
+        assert_eq!(
+            rules.miner_profile("HARV"),
+            Some(MinerProfile {
+                storage: 28,
+                teleporter: false,
+                max_recall: 120,
+            })
+        );
+        assert!(rules.miner_profile("BADST").is_none());
+        assert!(rules.miner_profile("ZERO").is_none());
+        assert!(rules.miner_profile("HUGE").is_none());
+        // Non-harvester without CMIN/HARV id → no profile even with Storage.
+        assert!(rules.miner_profile("MTNK").is_none());
+
+        let malformed = Rules::new(&sections(&[
+            ("General", &[("ChronoHarvTooFarDistance", "-1")]),
+            ("Riparius", &[("Value", "0")]),
+            ("Cruentus", &[("Value", "65536")]),
+            ("VehicleTypes", &[("0", "CMIN")]),
+            ("CMIN", &[("Storage", "bad"), ("Teleporter", "maybe")]),
+        ]));
+        assert_eq!(malformed.ore_value, DEFAULT_ORE_VALUE);
+        assert_eq!(malformed.gem_value, DEFAULT_GEM_VALUE);
+        assert!(malformed.miner_profile("CMIN").is_none());
+
+        let clamped = Rules::new(&sections(&[
+            ("General", &[("ChronoHarvTooFarDistance", "9999")]),
+            ("Riparius", &[("value", " 7 ")]),
+            ("Cruentus", &[("VALUE", "1")]),
+            ("VehicleTypes", &[("0", "CMIN")]),
+            ("CMIN", &[("harvester", "YES"), ("storage", "65535")]),
+        ]));
+        assert_eq!(clamped.ore_value, 7);
+        assert_eq!(clamped.gem_value, 1);
+        assert_eq!(
+            clamped.miner_profile("cmin"),
+            Some(MinerProfile {
+                storage: 65535,
+                teleporter: false,
+                max_recall: MAX_CHRONO_HARV_TOO_FAR,
+            })
+        );
+
+        let disabled = Rules::new(&sections(&[
+            ("General", &[("ChronoHarvTooFarDistance", "0")]),
+            ("VehicleTypes", &[("0", "HARV")]),
+            ("HARV", &[("Storage", "1")]),
+        ]));
+        assert_eq!(
+            disabled.miner_profile("HARV").map(|p| p.max_recall),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn general_prerequisite_proc_alternate_list() {
+        assert!(Rules::default().proc_alternate.is_empty());
+        assert!(Rules::new(&Sections::new()).proc_alternate.is_empty());
+        assert!(
+            Rules::new(&sections(&[(
+                "General",
+                &[("PrerequisiteProcAlternate", "")]
+            )]))
+            .proc_alternate
+            .is_empty()
+        );
+        let smine = Rules::new(&sections(&[(
+            "General",
+            &[("PrerequisiteProcAlternate", "SMIN")],
+        )]));
+        assert_eq!(smine.proc_alternate, vec!["SMIN"]);
+        assert!(smine.is_proc_alternate("smin"));
+        assert!(!smine.is_proc_alternate("HARV"));
+        let multi = Rules::new(&sections(&[(
+            "General",
+            &[("PrerequisiteProcAlternate", "SMIN, CustomAlt ,HARV")],
+        )]));
+        assert_eq!(multi.proc_alternate, vec!["SMIN", "CustomAlt", "HARV"]);
+        assert!(multi.is_proc_alternate("customalt"));
+        // Indexed technos expose stable get_by_index matching BTreeMap order.
+        let indexed = Rules::new(&sections(&[
+            ("BuildingTypes", &[("0", "GAPOWR"), ("1", "GACNST")]),
+            ("GAPOWR", &[("Strength", "1")]),
+            ("GACNST", &[("Strength", "1")]),
+        ]));
+        let a = indexed.get("GACNST").unwrap();
+        let b = indexed.get("GAPOWR").unwrap();
+        assert_eq!(
+            indexed.get_by_index(a.index).map(|t| t.id.as_str()),
+            Some("GACNST")
+        );
+        assert_eq!(
+            indexed.get_by_index(b.index).map(|t| t.id.as_str()),
+            Some("GAPOWR")
+        );
+        assert!(a.index != b.index);
+    }
+
+    #[test]
+    fn general_buildup_time_ticks() {
+        assert_eq!(Rules::default().buildup_ticks, 0);
+        assert_eq!(Rules::new(&Sections::new()).buildup_ticks, 0);
+
+        // Actual General.BuildupTime=.06 → floor(0.06 × 900) = 54.
+        let rules = Rules::new(&sections(&[("General", &[("BuildupTime", ".06")])]));
+        assert_eq!(rules.buildup_ticks, 54);
+        assert_eq!(
+            Rules::new(&sections(&[("General", &[("BuildupTime", "0.06")])])).buildup_ticks,
+            54
+        );
+        assert_eq!(
+            Rules::new(&sections(&[("General", &[("BuildupTime", "0")])])).buildup_ticks,
+            0
+        );
+        // Illegal / negative → default 0 (same as missing).
+        assert_eq!(
+            Rules::new(&sections(&[("General", &[("BuildupTime", "-1")])])).buildup_ticks,
+            0
+        );
+        assert_eq!(
+            Rules::new(&sections(&[("General", &[("BuildupTime", "abc")])])).buildup_ticks,
+            0
+        );
+    }
+
+    #[test]
+    fn general_base_units_and_difficulty_triples() {
+        let defaults = Rules::default();
+        assert_eq!(defaults.base_units, vec!["AMCV", "SMCV", "PCV"]);
+        assert_eq!(
+            defaults.harvesters_per_refinery,
+            DEFAULT_HARVESTERS_PER_REFINERY
+        );
+        assert_eq!(
+            defaults.ai_slave_miner_number,
+            DEFAULT_AI_SLAVE_MINER_NUMBER
+        );
+        assert_eq!(defaults.buildup_ticks, 0);
+
+        let empty = Rules::new(&Sections::new());
+        assert_eq!(empty.base_units, vec!["AMCV", "SMCV", "PCV"]);
+        assert_eq!(
+            empty.harvesters_per_refinery,
+            DEFAULT_HARVESTERS_PER_REFINERY
+        );
+        assert_eq!(empty.ai_slave_miner_number, DEFAULT_AI_SLAVE_MINER_NUMBER);
+        assert_eq!(empty.buildup_ticks, 0);
+
+        let blank = Rules::new(&sections(&[(
+            "General",
+            &[
+                ("BaseUnit", ""),
+                ("HarvestersPerRefinery", ""),
+                ("AISlaveMinerNumber", ""),
+            ],
+        )]));
+        assert_eq!(blank.base_units, vec!["AMCV", "SMCV", "PCV"]);
+        assert_eq!(blank.harvesters_per_refinery, [0, 0, 0]);
+        assert_eq!(blank.ai_slave_miner_number, [0, 0, 0]);
+
+        let custom = Rules::new(&sections(&[(
+            "General",
+            &[
+                ("BaseUnit", "amcv, CustomMCV ,SMCV"),
+                ("HarvestersPerRefinery", "3,1"),
+                ("AISlaveMinerNumber", "5,4,2"),
+            ],
+        )]));
+        assert_eq!(custom.base_units, vec!["amcv", "CustomMCV", "SMCV"]);
+        assert_eq!(custom.harvesters_per_refinery, [3, 1, 0]);
+        assert_eq!(custom.ai_slave_miner_number, [5, 4, 2]);
+
+        let junk = Rules::new(&sections(&[(
+            "General",
+            &[
+                ("HarvestersPerRefinery", "2,bad,1"),
+                ("AISlaveMinerNumber", "x"),
+            ],
+        )]));
+        assert_eq!(junk.harvesters_per_refinery, [2, 0, 1]);
+        assert_eq!(junk.ai_slave_miner_number, [0, 0, 0]);
+        assert_eq!(junk.base_units, vec!["AMCV", "SMCV", "PCV"]);
+    }
+
+    #[test]
+    fn techno_stores_insignificant_tick_tank_returnable_needs_engineer_wall() {
+        let ini = sections(&[
+            ("InfantryTypes", &[("0", "BARE"), ("1", "NEED")]),
+            ("VehicleTypes", &[("0", "TICK"), ("1", "RET")]),
+            ("BuildingTypes", &[("0", "WALL"), ("1", "INSIG")]),
+            ("BARE", &[("Strength", "100")]),
+            (
+                "NEED",
+                &[
+                    ("NeedsEngineer", "yes"),
+                    ("Sight", "2"),
+                    ("Strength", "100"),
+                ],
+            ),
+            ("TICK", &[("TickTank", "yes"), ("Strength", "200")]),
+            ("RET", &[("Returnable", "yes"), ("Strength", "200")]),
+            ("WALL", &[("Wall", "yes"), ("Strength", "100")]),
+            ("INSIG", &[("Insignificant", "yes"), ("Strength", "50")]),
+        ]);
+        let rules = Rules::new(&ini);
+
+        let bare = rules.get("BARE").unwrap();
+        assert!(!bare.insignificant);
+        assert!(!bare.tick_tank);
+        assert!(!bare.returnable);
+        assert!(!bare.needs_engineer);
+        assert!(!bare.wall);
+
+        let need = rules.get("NEED").unwrap();
+        assert!(need.needs_engineer);
+        assert_eq!(need.sight, 6);
+        assert!(!need.wall);
+
+        assert!(rules.get("TICK").unwrap().tick_tank);
+        assert!(rules.get("RET").unwrap().returnable);
+
+        let wall = rules.get("WALL").unwrap();
+        assert!(wall.wall);
+        assert!(!wall.can_c4);
+
+        let insig = rules.get("INSIG").unwrap();
+        assert!(insig.insignificant);
+        assert!(insig.ignore_auto);
+        assert!(!insig.tick_tank);
+    }
+
+    #[test]
+    fn techno_can_be_occupied_construction_yard_returnable_fallback() {
+        let defaults = Rules::new(&sections(&[
+            ("BuildingTypes", &[("0", "BARE"), ("1", "GAPH")]),
+            (
+                "VehicleTypes",
+                &[("0", "YARD"), ("1", "KEEP"), ("2", "FORCE")],
+            ),
+            ("BARE", &[("Strength", "100")]),
+            (
+                "GAPH",
+                &[
+                    ("CanBeOccupied", "yes"),
+                    ("MaxNumberOccupants", "5"),
+                    ("Strength", "200"),
+                ],
+            ),
+            ("YARD", &[("ConstructionYard", "yes"), ("Strength", "1000")]),
+            ("KEEP", &[("Strength", "200")]),
+            ("FORCE", &[("Returnable", "no"), ("Strength", "200")]),
+            ("General", &[("ReturnStructures", "yes")]),
+        ]));
+
+        let bare = defaults.get("BARE").unwrap();
+        assert!(!bare.can_be_occupied);
+        assert!(!bare.construction_yard);
+
+        let gaph = defaults.get("GAPH").unwrap();
+        assert!(gaph.can_be_occupied);
+        assert!(!gaph.construction_yard);
+        assert_eq!(gaph.quarters.capacity, 5);
+
+        assert!(defaults.get("YARD").unwrap().construction_yard);
+        assert!(!defaults.get("YARD").unwrap().can_be_occupied);
+
+        // Missing Returnable → General.ReturnStructures=yes.
+        assert!(defaults.get("KEEP").unwrap().returnable);
+        // Explicit Returnable=no wins over ReturnStructures=yes.
+        assert!(!defaults.get("FORCE").unwrap().returnable);
+
+        let off = Rules::new(&sections(&[
+            ("VehicleTypes", &[("0", "RET"), ("1", "PLAIN")]),
+            ("RET", &[("Returnable", "yes"), ("Strength", "200")]),
+            ("PLAIN", &[("Strength", "200")]),
+            ("General", &[("ReturnStructures", "no")]),
+        ]));
+        // Explicit Returnable=yes wins over ReturnStructures=no.
+        assert!(off.get("RET").unwrap().returnable);
+        // Missing Returnable + ReturnStructures=no → false.
+        assert!(!off.get("PLAIN").unwrap().returnable);
+
+        let empty = Rules::new(&sections(&[
+            ("BuildingTypes", &[("0", "NONE")]),
+            ("NONE", &[("Strength", "50")]),
+        ]));
+        let none = empty.get("NONE").unwrap();
+        assert!(!none.can_be_occupied);
+        assert!(!none.construction_yard);
+        assert!(!none.returnable);
+    }
+
+    #[test]
+    fn turret_step_guided_omni_from_real_rules() {
+        let ini = sections(&[
+            (
+                "VehicleTypes",
+                &[
+                    ("0", "TANK"),
+                    ("1", "INST"),
+                    ("2", "BARE"),
+                    ("3", "FRAC"),
+                    ("4", "PROM"),
+                    ("5", "DUAL"),
+                ],
+            ),
+            ("AircraftTypes", &[("0", "ORCA")]),
+            ("InfantryTypes", &[("0", "E1")]),
+            (
+                "TANK",
+                &[
+                    ("Turret", "yes"),
+                    ("ROT", "8"),
+                    ("Primary", "Gun"),
+                    ("Secondary", "none"),
+                    ("Strength", "300"),
+                ],
+            ),
+            (
+                "INST",
+                &[
+                    ("Turret", "yes"),
+                    ("Primary", "OmniGun"),
+                    ("Strength", "200"),
+                ],
+            ),
+            ("BARE", &[("Strength", "200"), ("Primary", "Gun")]),
+            (
+                "FRAC",
+                &[
+                    ("Turret", "yes"),
+                    ("ROT", "1.5"),
+                    ("Primary", "Gun"),
+                    ("Strength", "200"),
+                ],
+            ),
+            (
+                "PROM",
+                &[
+                    ("Turret", "yes"),
+                    ("ROT", "4"),
+                    ("Primary", "none"),
+                    ("Secondary", "OmniGun"),
+                    ("Strength", "200"),
+                ],
+            ),
+            (
+                "DUAL",
+                &[
+                    ("Turret", "yes"),
+                    ("ROT", "2"),
+                    ("Primary", "Gun"),
+                    ("Secondary", "OmniGun"),
+                    ("Strength", "200"),
+                ],
+            ),
+            (
+                "ORCA",
+                &[
+                    ("Turret", "yes"),
+                    ("ROT", "8"),
+                    ("Primary", "Gun"),
+                    ("Strength", "150"),
+                ],
+            ),
+            (
+                "E1",
+                &[
+                    ("Turret", "yes"),
+                    ("ROT", "8"),
+                    ("Primary", "Gun"),
+                    ("Strength", "125"),
+                ],
+            ),
+            (
+                "Gun",
+                &[
+                    ("Damage", "25"),
+                    ("Range", "5"),
+                    ("ROF", "20"),
+                    ("Projectile", "Shell"),
+                ],
+            ),
+            (
+                "OmniGun",
+                &[
+                    ("Damage", "15"),
+                    ("Range", "4"),
+                    ("ROF", "15"),
+                    ("OmniFire", "yes"),
+                    ("Projectile", "Track"),
+                ],
+            ),
+            ("Shell", &[("AG", "yes")]),
+            ("Track", &[("ROT", "3"), ("AG", "yes")]),
+        ]);
+        let rules = Rules::new(&ini);
+
+        let tank = rules.get("TANK").unwrap();
+        assert_eq!(tank.turret, Some(360));
+        assert!(!tank.primary.as_ref().unwrap().guided);
+        assert!(!tank.primary.as_ref().unwrap().omni);
+
+        let inst = rules.get("INST").unwrap();
+        assert_eq!(inst.turret, Some(0));
+        assert!(inst.primary.as_ref().unwrap().guided);
+        assert!(inst.primary.as_ref().unwrap().omni);
+
+        assert_eq!(rules.get("BARE").unwrap().turret, None);
+        // 1.5×45 = 67.5 → effective round 68.
+        assert_eq!(rules.get("FRAC").unwrap().turret, Some(68));
+
+        let prom = rules.get("PROM").unwrap();
+        assert_eq!(prom.turret, Some(180));
+        assert!(prom.primary.is_none());
+        assert!(prom.secondary.as_ref().unwrap().guided);
+        assert!(prom.secondary.as_ref().unwrap().omni);
+
+        let dual = rules.get("DUAL").unwrap();
+        assert_eq!(dual.turret, Some(90));
+        assert!(!dual.primary.as_ref().unwrap().guided);
+        assert!(!dual.primary.as_ref().unwrap().omni);
+        assert!(dual.secondary.as_ref().unwrap().guided);
+        assert!(dual.secondary.as_ref().unwrap().omni);
+
+        // Aircraft / infantry never bind turrets even with Turret=yes.
+        assert_eq!(rules.get("ORCA").unwrap().turret, None);
+        assert_eq!(rules.get("E1").unwrap().turret, None);
+
+        // Arcing / Inviso keep guided from projectile ROT, not ballistics style.
+        let style = Rules::new(&sections(&[
+            ("VehicleTypes", &[("0", "ARC"), ("1", "INV")]),
+            ("ARC", &[("Primary", "ArcGun"), ("Strength", "100")]),
+            ("INV", &[("Primary", "InvGun"), ("Strength", "100")]),
+            (
+                "ArcGun",
+                &[
+                    ("Damage", "10"),
+                    ("Range", "5"),
+                    ("ROF", "10"),
+                    ("Projectile", "ArcProj"),
+                ],
+            ),
+            (
+                "InvGun",
+                &[
+                    ("Damage", "10"),
+                    ("Range", "5"),
+                    ("ROF", "10"),
+                    ("Projectile", "InvProj"),
+                ],
+            ),
+            ("ArcProj", &[("Arcing", "yes"), ("ROT", "5"), ("AA", "no")]),
+            ("InvProj", &[("ROT", "8"), ("Inviso", "yes")]),
+        ]));
+        let arc = style.get("ARC").unwrap().primary.as_ref().unwrap();
+        assert_eq!(arc.ballistics.style, 1);
+        assert!(arc.guided);
+        let inv = style.get("INV").unwrap().primary.as_ref().unwrap();
+        assert_eq!(inv.ballistics.style, 0);
+        assert!(inv.guided);
+    }
+
+    #[test]
+    fn rot_to_step32_rounds_and_clamps() {
+        assert_eq!(rot_to_step32(0.0), 0);
+        assert_eq!(rot_to_step32(8.0), 360);
+        assert_eq!(rot_to_step32(1.5), 68);
+        assert_eq!(rot_to_step32(-2.0), 0);
+        assert_eq!(rot_to_step32(f64::NAN), 0);
+    }
+}

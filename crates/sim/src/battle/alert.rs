@@ -1,0 +1,400 @@
+//! Campaign sleep / wake / hunt: hold fire, resume, and staggered map-wide seek.
+
+use super::{Battle, KIND_BASE, Order, SIDE_ENEMY, SIDE_PLAYER, chebyshev, maneuvers::Maneuver};
+
+/// Idle hunt retries are spaced 15 ticks apart, dispersed by unit id.
+const HUNT_RETRY_PERIOD: u32 = 15;
+
+impl Battle {
+    /// Mark living non-building units as sleeping (suppresses autonomous fire).
+    /// No-op outside an active campaign.
+    pub fn scenario_sleep(&mut self, ids: &[u32]) {
+        if !self.campaign || self.winner.is_some() {
+            return;
+        }
+        for &id in ids {
+            let Some(i) = self.index_of(id) else {
+                continue;
+            };
+            let u = self.units[i];
+            if u.hp <= 0 || u.kind == KIND_BASE {
+                continue;
+            }
+            self.agents[i].sleeping = true;
+            self.agents[i].retaliate = false;
+        }
+    }
+
+    /// Clear sleep only on units that are already marked sleeping.
+    /// Active (non-sleeping) units are left unchanged.
+    pub fn scenario_wake(&mut self, ids: &[u32]) {
+        if !self.campaign || self.winner.is_some() {
+            return;
+        }
+        for &id in ids {
+            let Some(i) = self.index_of(id) else {
+                continue;
+            };
+            let u = self.units[i];
+            if u.hp <= 0 || u.kind == KIND_BASE {
+                continue;
+            }
+            if !self.agents[i].sleeping {
+                continue;
+            }
+            self.agents[i].sleeping = false;
+        }
+    }
+
+    /// Cancel orders / board / garrison / capture and begin map-wide hunt.
+    /// Side 0↔1 only; skips workers, unarmed units, and buildings.
+    /// Acquires once immediately; later idle retries are staggered in [`tick_hunters`].
+    pub fn scenario_hunt(&mut self, ids: &[u32]) {
+        if !self.campaign || self.winner.is_some() || ids.is_empty() {
+            return;
+        }
+        self.order_ids.clear();
+        for &id in ids {
+            let Some(i) = self.index_of(id) else {
+                continue;
+            };
+            let u = self.units[i];
+            if u.hp <= 0 || u.kind == KIND_BASE {
+                continue;
+            }
+            if u.side != SIDE_PLAYER && u.side != SIDE_ENEMY {
+                continue;
+            }
+            if self.agents[i].worker || !self.has_weapon(i) {
+                continue;
+            }
+            self.order_ids.push(id);
+        }
+        self.order_ids.sort_unstable();
+        self.order_ids.dedup();
+        if self.order_ids.is_empty() {
+            return;
+        }
+        let selected = core::mem::take(&mut self.order_ids);
+        self.cancel_boarding(&selected);
+        self.cancel_garrison(&selected);
+        self.cancel_capture(&selected);
+        for &id in &selected {
+            let Some(i) = self.index_of(id) else {
+                continue;
+            };
+            self.agents[i].garrison_target = None;
+            self.agents[i].engineer_target = None;
+            self.agents[i].sleeping = false;
+            self.agents[i].hunting = true;
+            self.agents[i].retaliate = false;
+            self.agents[i].maneuver = Maneuver::None;
+            if let Some(target) = self.hunt_nearest_foe(i) {
+                self.agents[i].order = Order::Attack { target };
+            } else {
+                self.agents[i].order = Order::Idle;
+            }
+        }
+    }
+
+    /// Persist hunt: keep a valid Attack, else idle-retry on a 15-tick id cadence.
+    pub(super) fn tick_hunters(&mut self) {
+        if !self.campaign || self.winner.is_some() {
+            return;
+        }
+        for ui in 0..self.units.len() {
+            if !self.agents[ui].hunting {
+                continue;
+            }
+            if self.units[ui].hp <= 0 || self.units[ui].kind == KIND_BASE {
+                self.agents[ui].hunting = false;
+                continue;
+            }
+            let side = self.units[ui].side;
+            if side != SIDE_PLAYER && side != SIDE_ENEMY {
+                self.agents[ui].hunting = false;
+                continue;
+            }
+            if let Order::Attack { target } = self.agents[ui].order {
+                if let Some(ti) = self.index_of(target) {
+                    if self.units[ti].hp > 0 && self.can_engage_target(ui, ti) {
+                        continue;
+                    }
+                }
+                self.agents[ui].order = Order::Idle;
+            }
+            if !matches!(self.agents[ui].order, Order::Idle) {
+                continue;
+            }
+            if self.agents[ui].worker || !self.has_weapon(ui) {
+                continue;
+            }
+            let id = self.units[ui].id;
+            if self.tick % HUNT_RETRY_PERIOD != id % HUNT_RETRY_PERIOD {
+                continue;
+            }
+            if let Some(target) = self.hunt_nearest_foe(ui) {
+                self.agents[ui].order = Order::Attack { target };
+                self.agents[ui].retaliate = false;
+                self.agents[ui].maneuver = Maneuver::None;
+            }
+        }
+    }
+
+    /// Nearest engageable combatant foe (Chebyshev; equal distance → smaller id).
+    /// Skips targets that fail [`Battle::can_engage_target`] (weapon / captive rules).
+    fn hunt_nearest_foe(&self, ui: usize) -> Option<u32> {
+        if !self.has_weapon(ui) || self.agents[ui].worker {
+            return None;
+        }
+        if self.agents[ui].special.capacity > 0 && !self.control_can_auto_acquire(ui) {
+            return None;
+        }
+        let foe = match self.units[ui].side {
+            SIDE_PLAYER => SIDE_ENEMY,
+            SIDE_ENEMY => SIDE_PLAYER,
+            _ => return None,
+        };
+        let ux = self.units[ui].x;
+        let uy = self.units[ui].y;
+        let mut best: Option<(i32, u32)> = None;
+        for (ti, u) in self.units.iter().enumerate() {
+            if u.side != foe || u.hp <= 0 {
+                continue;
+            }
+            if !self.can_engage_target(ui, ti) {
+                continue;
+            }
+            let d = chebyshev(ux, uy, u.x, u.y);
+            let better = match best {
+                None => true,
+                Some((bd, bid)) => d < bd || (d == bd && u.id < bid),
+            };
+            if better {
+                best = Some((d, u.id));
+            }
+        }
+        best.map(|(_, id)| id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{
+        KIND_BASE, KIND_INFANTRY, MOBILITY_FLY, Order, SIDE_ALLY, SIDE_ENEMY, SIDE_PLAYER, Unit,
+        UnitSpec, default_hp,
+    };
+    use crate::battle::Battle;
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    fn u(id: u32, side: u8, kind: u8, x: i32, y: i32) -> Unit {
+        Unit {
+            id,
+            side,
+            x,
+            y,
+            hp: default_hp(kind),
+            kind,
+        }
+    }
+
+    fn open_map(w: i32, h: i32) -> Vec<bool> {
+        vec![false; (w as usize).saturating_mul(h as usize)]
+    }
+
+    fn gun(range_cells: i32, damage: i32) -> UnitSpec {
+        UnitSpec {
+            max_hp: 100,
+            targets: 1,
+            range_256: range_cells.saturating_mul(256),
+            damage,
+            rof: 8,
+            speed: 5,
+            armor: 0,
+            verses: [1000; 11],
+            secondary: None,
+        }
+    }
+
+    #[test]
+    fn sleep_wake_only_marked_and_campaign_gated() {
+        let mut b = Battle::new(
+            8,
+            1,
+            vec![
+                u(1, SIDE_ENEMY, KIND_INFANTRY, 0, 0),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 2, 0),
+                u(3, SIDE_ENEMY, KIND_BASE, 4, 0),
+                u(4, SIDE_PLAYER, KIND_INFANTRY, 6, 0),
+            ],
+            open_map(8, 1),
+        );
+        b.scenario_sleep(&[1, 2, 3]);
+        assert!(!b.agents[b.index_of(1).unwrap()].sleeping);
+        b.set_campaign(true);
+        b.scenario_sleep(&[1, 2, 3, 4]);
+        assert!(b.agents[b.index_of(1).unwrap()].sleeping);
+        assert!(b.agents[b.index_of(2).unwrap()].sleeping);
+        assert!(
+            !b.agents[b.index_of(3).unwrap()].sleeping,
+            "buildings ignore sleep"
+        );
+        assert!(b.agents[b.index_of(4).unwrap()].sleeping);
+
+        // Wake only clears marked sleepers; active unit 4 stays sleeping until listed
+        // while non-sleeper stays untouched when woken without the flag.
+        let i2 = b.index_of(2).unwrap();
+        b.agents[i2].sleeping = false;
+        b.agents[i2].order = Order::Attack { target: 4 };
+        b.scenario_wake(&[1, 2]);
+        assert!(!b.agents[b.index_of(1).unwrap()].sleeping);
+        assert!(
+            matches!(
+                b.agents[b.index_of(2).unwrap()].order,
+                Order::Attack { target: 4 }
+            ),
+            "wake must not rewrite active non-sleepers"
+        );
+        assert!(b.agents[b.index_of(4).unwrap()].sleeping);
+        b.scenario_wake(&[4]);
+        assert!(!b.agents[b.index_of(4).unwrap()].sleeping);
+
+        b.end_campaign(SIDE_PLAYER);
+        b.scenario_sleep(&[1]);
+        assert!(!b.agents[b.index_of(1).unwrap()].sleeping);
+    }
+
+    #[test]
+    fn hunt_nearest_engageable_skips_worker_ally_and_invalid_weapon() {
+        let mut b = Battle::new(
+            16,
+            1,
+            vec![
+                u(1, SIDE_ENEMY, KIND_INFANTRY, 0, 0),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 1, 0),
+                u(3, SIDE_ALLY, KIND_INFANTRY, 2, 0),
+                u(4, SIDE_PLAYER, KIND_INFANTRY, 3, 0),
+                u(5, SIDE_PLAYER, KIND_INFANTRY, 10, 0),
+                u(6, SIDE_PLAYER, KIND_INFANTRY, 4, 0),
+            ],
+            open_map(16, 1),
+        );
+        b.set_campaign(true);
+        assert!(b.configure(1, gun(5, 12)));
+        assert!(b.configure(2, gun(5, 12)));
+        assert!(b.configure(3, gun(5, 12)));
+        assert!(b.configure(4, gun(5, 12)));
+        assert!(b.configure(5, gun(5, 12)));
+        // Ground-only gun: flyer 6 is illegal; land 4 is farther but valid.
+        assert!(b.set_mobility(6, MOBILITY_FLY));
+        assert!(b.configure(
+            1,
+            UnitSpec {
+                max_hp: 100,
+                targets: 1,
+                range_256: 12 * 256,
+                damage: 12,
+                rof: 8,
+                speed: 5,
+                armor: 0,
+                verses: [1000; 11],
+                secondary: None,
+            },
+        ));
+        b.set_worker(2, true);
+
+        b.scenario_hunt(&[1, 2, 3]);
+        let a1 = &b.agents[b.index_of(1).unwrap()];
+        assert!(a1.hunting);
+        assert!(matches!(a1.order, Order::Attack { target: 4 }));
+        assert!(
+            !b.agents[b.index_of(2).unwrap()].hunting,
+            "workers skip hunt"
+        );
+        assert!(
+            !b.agents[b.index_of(3).unwrap()].hunting,
+            "side2 must not hunt"
+        );
+
+        // Equal distance: smaller id wins (player 4 and a twin at same cell is N/A;
+        // place two foes same dist via different axes).
+        let mut tie = Battle::new(
+            5,
+            5,
+            vec![
+                u(10, SIDE_ENEMY, KIND_INFANTRY, 2, 2),
+                u(20, SIDE_PLAYER, KIND_INFANTRY, 2, 0),
+                u(7, SIDE_PLAYER, KIND_INFANTRY, 0, 2),
+            ],
+            open_map(5, 5),
+        );
+        tie.set_campaign(true);
+        assert!(tie.configure(10, gun(8, 10)));
+        assert!(tie.configure(20, gun(8, 10)));
+        assert!(tie.configure(7, gun(8, 10)));
+        tie.scenario_hunt(&[10]);
+        assert!(matches!(
+            tie.agents[tie.index_of(10).unwrap()].order,
+            Order::Attack { target: 7 }
+        ));
+    }
+
+    #[test]
+    fn hunt_reacquires_after_target_loss_on_stagger() {
+        let mut b = Battle::new(
+            12,
+            1,
+            vec![
+                u(15, SIDE_ENEMY, KIND_INFANTRY, 0, 0),
+                u(2, SIDE_PLAYER, KIND_INFANTRY, 2, 0),
+                u(8, SIDE_PLAYER, KIND_INFANTRY, 9, 0),
+            ],
+            open_map(12, 1),
+        );
+        b.set_campaign(true);
+        assert!(b.configure(15, gun(4, 20)));
+        assert!(b.configure(2, gun(4, 20)));
+        assert!(b.configure(8, gun(4, 20)));
+        b.scenario_hunt(&[15]);
+        assert!(matches!(
+            b.agents[b.index_of(15).unwrap()].order,
+            Order::Attack { target: 2 }
+        ));
+
+        // Simulate quarry death → idle; retry only when tick ≡ id (mod 15).
+        let hi = b.index_of(15).unwrap();
+        b.agents[hi].order = Order::Idle;
+        let ti = b.index_of(2).unwrap();
+        b.units[ti].hp = 0;
+        b.tick = 1;
+        b.tick_hunters();
+        assert!(
+            b.order_idle(15),
+            "off-cadence idle must not rescan every tick"
+        );
+        b.tick = 15; // 15 % 15 == 15 % 15
+        b.tick_hunters();
+        assert!(matches!(
+            b.agents[b.index_of(15).unwrap()].order,
+            Order::Attack { target: 8 }
+        ));
+    }
+
+    #[test]
+    fn hunt_ignored_outside_campaign() {
+        let mut b = Battle::new(
+            6,
+            1,
+            vec![
+                u(1, SIDE_ENEMY, KIND_INFANTRY, 0, 0),
+                u(2, SIDE_PLAYER, KIND_INFANTRY, 3, 0),
+            ],
+            open_map(6, 1),
+        );
+        assert!(b.configure(1, gun(5, 10)));
+        b.scenario_hunt(&[1]);
+        assert!(!b.agents[b.index_of(1).unwrap()].hunting);
+        assert!(b.order_idle(1));
+    }
+}

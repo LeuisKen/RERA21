@@ -1,0 +1,2527 @@
+//! Native map → typed [`StartRequest`] → [`BattleSession::dispatch`].
+//!
+//! Loads real map/rules/art INI through [`Library`], builds terrain masks and
+//! skirmish/campaign start payloads, then starts the shared match session.
+
+mod sites;
+
+use crate::campaign;
+use crate::config::{Config, Seat, Setup};
+use crate::library::Library;
+use crate::terrain::{SURFACE_BLOCKED, SURFACE_LAND, SURFACE_VOID, SURFACE_WATER, Terrain};
+use base64::Engine;
+use rera21_assets::ini::Ini;
+use rera21_assets::map::{Map, Overlay};
+use rera21_match::battle::{
+    BattleResponse, BattleSession, Request, SkirmishSeat, StartRequest, UnitDto,
+};
+use rera21_match::mission::Sections;
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+const MAX_DIM: i32 = 2048;
+const KIND_INFANTRY: u8 = 0;
+const KIND_TANK: u8 = 1;
+const KIND_BASE: u8 = 2;
+const HP_INFANTRY: i32 = 100;
+const HP_TANK: i32 = 240;
+const HP_BASE: i32 = 800;
+const BASE_FOOTPRINT: i32 = 4;
+const FORMATION_MIN: i32 = 3;
+const FORMATION_MAX: i32 = 5;
+const DEPLOY_ANCHOR_OFFSET: i32 = 1;
+const ORE_STAGE_CREDITS: u32 = 25;
+const GEM_STAGE_CREDITS: u32 = 50;
+const FOUNDATION_MIN: i32 = 1;
+const FOUNDATION_MAX: i32 = 12;
+const ORE_VALUE_MAX_LEN: usize = 5;
+const MAX_SKIRMISH_MOBILES: u8 = 10;
+const SKIRMISH_START_SLOTS: u8 = 8;
+
+/// Faction index 0 allied / 1 soviet / 2 yuri.
+struct FactionKit {
+    base: &'static str,
+    mcv: &'static str,
+    tank: &'static str,
+    infantry: &'static str,
+}
+
+const FACTION_SKIRMISH: [FactionKit; 3] = [
+    FactionKit {
+        base: "GACNST",
+        mcv: "AMCV",
+        tank: "MTNK",
+        infantry: "E1",
+    },
+    FactionKit {
+        base: "NACNST",
+        mcv: "SMCV",
+        tank: "HTNK",
+        infantry: "E2",
+    },
+    FactionKit {
+        base: "YACNST",
+        mcv: "PCV",
+        tank: "LTNK",
+        infantry: "INIT",
+    },
+];
+
+/// Loaded session tuple: terrain, match session, start response, map INI, and
+/// campaign initial facings (final unit id → map facing `0..255`). Non-campaign
+/// loads use an empty facing map.
+pub type LoadedScenario = (
+    Terrain,
+    BattleSession,
+    BattleResponse,
+    Ini,
+    HashMap<u32, u8>,
+);
+
+/// Load map + rules, build a typed start request, and dispatch into a new session.
+///
+/// Local skirmish and campaign both set `StartRequest.shroud` so fog can consume
+/// `match::vision` (large maps limited by that carrier). Returns the parsed map
+/// [`Ini`] for decor/render. Skirmish reads [`Config::setup`]: player faction
+/// follows seat country, starts use seat locations (random fills unused 1..8
+/// slots without reuse), and mobile count scales the classic 2-tank / 4-infantry
+/// mix for `0..=10` (MCV still present at 0). Every enabled seat opens as a
+/// faction MCV on its map start cell (waypoint is the MCV cell, not yard
+/// top-left); optional escort pads use MCV−offset when that footprint is free.
+/// Each seat keeps its country kit and raw [`Setup::side_for_row`] owner.
+/// Opening funds use `setup.credits` via `starting_credits` (campaign leaves
+/// `None`). `short_game` uses [`resolve_short_game`]. Skirmish fills
+/// `skirmish_seats` from enabled rows; same-team setups with no hostile opponent
+/// are rejected. Campaign paths leave seats empty.
+pub fn load(lib: &Library, cfg: &Config) -> Result<LoadedScenario, String> {
+    let profile = normalize_profile(&cfg.profile);
+    let map_name = cfg.map.trim();
+    if map_name.is_empty() {
+        return Err("missing map name".into());
+    }
+
+    let map_bytes = lib.read(map_name)?;
+    let map = Map::parse(&map_bytes).map_err(|e| format!("{map_name}: {e}"))?;
+    let map_ini = Ini::parse(&map_bytes).map_err(|e| format!("{map_name}: {e}"))?;
+    let mut land = Terrain::load(lib, profile, map)?;
+
+    let mut rules = load_rules_sections(lib, profile)?;
+    let map_sections = ini_to_sections(&map_ini);
+    rules = apply_map_rules_overlay(rules, &map_sections);
+    if let Some(art) = load_art_sections_optional(lib, profile) {
+        rules = merge_art_foundations(rules, &art);
+    }
+
+    let (mut width, mut height) = grid_size(&land.map, &[]);
+    if width < 1 || height < 1 || width > MAX_DIM || height > MAX_DIM {
+        return Err(format!("map size {width}x{height} exceeds session limits"));
+    }
+
+    let faction = if cfg.campaign {
+        clamp_faction(cfg.faction)
+    } else {
+        player_faction_from_setup(&cfg.setup)
+    };
+    let mut req = StartRequest {
+        profile_id: profile.to_string(),
+        width,
+        height,
+        blocked: Vec::new(),
+        campaign: cfg.campaign,
+        rules: Some(rules),
+        faction,
+        // Skirmish + campaign: shroud on; large maps follow match::vision capacity.
+        shroud: true,
+        ..StartRequest::default()
+    };
+
+    let mut initial_facings = if cfg.campaign {
+        campaign::populate(&mut req, &map_ini, &land)?
+    } else {
+        // Skirmish: reserve start cells, entityize neutral sites first so escort
+        // rings avoid them, then place faction MCVs / mobiles.
+        let rules_ref = req.rules.as_ref();
+        let (units, types, foundations, site_facings) =
+            skirmish_units_with_sites(&mut land, &map_ini, width, height, &cfg.setup, rules_ref)?;
+        req.units = units;
+        req.types = types;
+        req.foundations = foundations;
+        req.skirmish_ai = req.rules.is_some();
+        req.skirmish_seats = skirmish_seat_list(&cfg.setup)?;
+        // TODO(compat): flags[1..=4] (MCV redeploy / crates / superweapons /
+        // ally-build) are not applied to StartRequest or battle rules yet.
+        site_facings
+    };
+    if cfg.campaign {
+        // Campaign neutrals after houses so existing pads are not duplicated.
+        // Use dims populate resolved (may exceed the initial tile bbox).
+        width = req.width;
+        height = req.height;
+        let mut occupied = HashSet::new();
+        sites::claim_existing_units(&mut occupied, &req.units, &req.foundations);
+        let mut owners = std::mem::take(&mut req.owners);
+        let mut object_tags = std::mem::take(&mut req.object_tags);
+        sites::adopt_neutral_sites(
+            &mut land,
+            &map_ini,
+            req.rules.as_ref(),
+            width,
+            height,
+            &mut sites::SiteOut {
+                occupied: &mut occupied,
+                units: &mut req.units,
+                types: &mut req.types,
+                foundations: &mut req.foundations,
+                facings: &mut initial_facings,
+                owners: Some(&mut owners),
+                object_tags: Some(&mut object_tags),
+            },
+        );
+        req.owners = owners;
+        req.object_tags = object_tags;
+    }
+    // Skirmish: player and opponent share setup credits. Campaign: scenario funds.
+    req.starting_credits = resolve_starting_credits(cfg.campaign, cfg.setup.credits);
+    req.short_game = resolve_short_game(cfg.campaign, cfg.setup.flags);
+
+    // Expand the board so every authored / placed cell stays in-bounds.
+    expand_grid_for_units(&mut width, &mut height, &req.units);
+    expand_grid_for_map(&mut width, &mut height, &land.map);
+    if width < 1 || height < 1 || width > MAX_DIM || height > MAX_DIM {
+        return Err(format!("map size {width}x{height} exceeds session limits"));
+    }
+    req.width = width;
+    req.height = height;
+
+    // Native path: raw data + unit price via set_map_ore (not StartRequest.ore/gem_cells).
+    // Generic JSON StartRequest::ore stays the traditional credit-amount ABI elsewhere.
+    let ore = collect_ore_list(&land.map, width, height, req.rules.as_ref());
+
+    let (blocked_bits, water_bits, void_bits, has_water, has_void) =
+        encode_surface_masks(width, height, &land);
+    req.blocked_bits = blocked_bits;
+    if has_water {
+        req.water_bits = water_bits;
+    }
+    if has_void {
+        req.void_bits = void_bits;
+    }
+
+    if req.units.is_empty() {
+        return Err("no valid units for session".into());
+    }
+
+    let mut session = BattleSession::new();
+    let response = session.dispatch(Request::Start(Box::new(req)));
+    if matches!(&response, BattleResponse::Error { .. }) {
+        return Err(format!("start rejected: {response:?}"));
+    }
+    // Real map tile.z into the live battle; wrong length is refused (no side effect).
+    let levels = collect_ground_levels(&land.map, width, height);
+    if !session.set_ground_levels(levels) {
+        return Err("ground levels rejected".into());
+    }
+    // Tick-0 playable mask only; never rewrites void / blocked / vision / scripts.
+    let playable = collect_playable_mask(&land, width, height);
+    if !session.set_playable(playable) {
+        return Err("playable mask rejected".into());
+    }
+    // Tick-0 local ore cells: [rx, ry, raw data, credits per share].
+    if !session.set_map_ore(&ore) {
+        return Err("map ore rejected".into());
+    }
+    // Tick-0 map facings → body / turret yaw (non-turret ids ignored by sim).
+    session.seed_turrets(&initial_facings);
+    Ok((land, session, response, map_ini, initial_facings))
+}
+
+/// Row-major playable mask from terrain `in_playable` for the final battle grid.
+///
+/// Length is always `width.saturating_mul(height)` when both axes are positive;
+/// non-positive grids yield an empty vec. Does not mutate land or invent void.
+fn collect_playable_mask(land: &Terrain, width: i32, height: i32) -> Vec<bool> {
+    let cells = if width > 0 && height > 0 {
+        (width as usize).saturating_mul(height as usize)
+    } else {
+        0
+    };
+    let mut out = Vec::with_capacity(cells);
+    if width < 1 || height < 1 {
+        return out;
+    }
+    for y in 0..height {
+        for x in 0..width {
+            out.push(land.in_playable(x, y));
+        }
+    }
+    out
+}
+
+/// Row-major ground height from map tiles for the final battle grid.
+///
+/// Uses isometric cell coords `(tile.rx, tile.ry)` and height `tile.z` — the same
+/// fields terrain keeps in its cell table. Never treats projection pixels
+/// (`dx`/`dy`) or world blit offsets as height. Out-of-bounds tiles are skipped;
+/// cells with no tile stay `0`. Length is always `width.saturating_mul(height)`.
+///
+/// TODO(compat): bridge upper/lower packs that share one `(rx, ry)` keep a single
+/// layer only (taller `z` wins). Dual-deck bridge pathing is out of scope here.
+fn collect_ground_levels(map: &Map, width: i32, height: i32) -> Vec<u8> {
+    let cells = if width > 0 && height > 0 {
+        (width as usize).saturating_mul(height as usize)
+    } else {
+        0
+    };
+    let mut levels = vec![0u8; cells];
+    if width < 1 || height < 1 {
+        return levels;
+    }
+    let w = width as usize;
+    for tile in &map.tiles {
+        if tile.rx < 0 || tile.ry < 0 || tile.rx >= width || tile.ry >= height {
+            continue;
+        }
+        let idx = (tile.ry as usize).saturating_mul(w) + (tile.rx as usize);
+        if idx >= levels.len() {
+            continue;
+        }
+        // One height per cell index; prefer the taller pack when stacks collide.
+        if tile.z >= levels[idx] {
+            levels[idx] = tile.z;
+        }
+    }
+    levels
+}
+
+fn normalize_profile(profile: &str) -> &'static str {
+    if profile.eq_ignore_ascii_case("ra2") {
+        "ra2"
+    } else {
+        "yuri"
+    }
+}
+
+fn clamp_faction(faction: u8) -> u8 {
+    if faction > 2 { 0 } else { faction }
+}
+
+/// Skirmish inherits menu credits; campaign keeps `None` for scenario funds.
+fn resolve_starting_credits(campaign: bool, setup_credits: u32) -> Option<u32> {
+    if campaign { None } else { Some(setup_credits) }
+}
+
+/// Skirmish short-game follows `flags[0]`; campaign always stays off.
+fn resolve_short_game(campaign: bool, flags: [bool; 5]) -> bool {
+    !campaign && flags[0]
+}
+
+/// Country 0..9 → faction; 10 (random) must be resolved first.
+fn country_to_faction(country: u8) -> u8 {
+    match country {
+        0..=3 | 8 => 0, // America / France / Germany / Britain / Korea
+        4..=7 => 1,     // Russia / Cuba / Libya / Iraq
+        9 => 2,         // Yuri
+        _ => 0,
+    }
+}
+
+fn resolve_country(country: u8, seat_row: usize) -> u8 {
+    if country <= 9 {
+        country
+    } else {
+        // TODO(compat): country 10 uses seat_row % 10 as a deterministic stand-in.
+        // Full replacement needs the recorded random-country draw (allowed set per
+        // profile, RNG seed source, and any exclusion of already-picked countries).
+        (seat_row % 10) as u8
+    }
+}
+
+fn player_faction_from_setup(setup: &Setup) -> u8 {
+    let country = resolve_country(setup.rows[0].country, 0);
+    country_to_faction(country)
+}
+
+/// Scale the classic 6-mobile mix (2 tanks + 4 infantry) across `0..=10`.
+fn skirmish_mobile_kinds(unit_count: u8) -> Vec<u8> {
+    // TODO(compat): opening escorts use a fixed 2-tank / 4-infantry ratio scaled by
+    // unit_count. Full replacement needs cost-budgeted random tech picks: starting
+    // credits, allowed unit tables per country, and per-difficulty budget rules.
+    let n = usize::from(unit_count.min(MAX_SKIRMISH_MOBILES));
+    let tanks = (n * 2) / 6;
+    let infantry = n.saturating_sub(tanks);
+    let mut out = Vec::with_capacity(n);
+    out.extend(std::iter::repeat_n(KIND_TANK, tanks));
+    out.extend(std::iter::repeat_n(KIND_INFANTRY, infantry));
+    out
+}
+
+/// Human on row 0 plus every enabled CPU seat (cpu > 0). Never drops extras.
+/// Rejects setups where every computer shares the player's non-zero team.
+fn active_skirmish_seats(setup: &Setup) -> Result<Vec<(usize, Seat)>, String> {
+    let mut seats = Vec::with_capacity(8);
+    seats.push((0, setup.rows[0]));
+    let mut cpus = 0usize;
+    for (row, seat) in setup.rows.iter().enumerate().skip(1) {
+        if seat.cpu == 0 {
+            continue;
+        }
+        seats.push((row, *seat));
+        cpus = cpus.saturating_add(1);
+    }
+    if cpus == 0 {
+        return Err("skirmish requires at least one computer opponent".into());
+    }
+    if !has_hostile_skirmish_opponent(&seats) {
+        return Err(
+            "skirmish needs a hostile opponent (all computer seats share the player's team)".into(),
+        );
+    }
+    Ok(seats)
+}
+
+fn teams_allied(a: u8, b: u8) -> bool {
+    a != 0 && a == b
+}
+
+fn has_hostile_skirmish_opponent(seats: &[(usize, Seat)]) -> bool {
+    let player_team = seats
+        .iter()
+        .find(|(row, _)| *row == 0)
+        .map(|(_, seat)| seat.team)
+        .unwrap_or(0);
+    seats
+        .iter()
+        .any(|(row, seat)| *row != 0 && !teams_allied(player_team, seat.team))
+}
+
+/// Enabled human + CPU rows as match `SkirmishSeat` entries (raw side / team / cpu).
+fn skirmish_seat_list(setup: &Setup) -> Result<Vec<SkirmishSeat>, String> {
+    let seats = active_skirmish_seats(setup)?;
+    Ok(seats
+        .into_iter()
+        .map(|(row, seat)| SkirmishSeat {
+            side: Setup::side_for_row(row),
+            team: seat.team,
+            cpu: if row == 0 { 0 } else { seat.cpu },
+        })
+        .collect())
+}
+
+fn start_waypoint_id(start: u8) -> Option<u32> {
+    if (1..=SKIRMISH_START_SLOTS).contains(&start) {
+        Some(u32::from(start - 1))
+    } else {
+        None
+    }
+}
+
+/// Available multiplayer starts: waypoints 0..7 present on the map.
+fn available_start_waypoints(map: &Map) -> Vec<u32> {
+    (0..u32::from(SKIRMISH_START_SLOTS))
+        .filter(|id| map.waypoints.contains_key(id))
+        .collect()
+}
+
+/// Honour fixed starts first; fill random / unset from unused ids without reuse.
+fn assign_start_origins(map: &Map, seats: &[(usize, Seat)]) -> Result<Vec<(i32, i32)>, String> {
+    let available = available_start_waypoints(map);
+    if available.is_empty() {
+        return Err("skirmish requires start waypoints 0..7".into());
+    }
+
+    let mut claimed: HashSet<u32> = HashSet::new();
+    let mut assigned: Vec<Option<u32>> = vec![None; seats.len()];
+
+    for (i, (row, seat)) in seats.iter().enumerate() {
+        let Some(wp) = start_waypoint_id(seat.start) else {
+            continue;
+        };
+        if !map.waypoints.contains_key(&wp) {
+            return Err(format!(
+                "skirmish seat {row}: start {} missing waypoint {wp}",
+                seat.start
+            ));
+        }
+        if !claimed.insert(wp) {
+            return Err(format!(
+                "skirmish seat {row}: start {} already taken",
+                seat.start
+            ));
+        }
+        assigned[i] = Some(wp);
+    }
+
+    let mut free: Vec<u32> = available
+        .into_iter()
+        .filter(|id| !claimed.contains(id))
+        .collect();
+    free.sort_unstable();
+
+    // TODO(compat): unset / random starts take the lowest free waypoint id in
+    // ascending order. Full replacement needs the recorded random-start shuffle,
+    // conflict policy, and whether map player-count trims the candidate pool.
+    for (i, (row, _)) in seats.iter().enumerate() {
+        if assigned[i].is_some() {
+            continue;
+        }
+        let Some(wp) = free.first().copied() else {
+            return Err(format!(
+                "skirmish seat {row}: no free start location (need {} distinct starts)",
+                seats.len()
+            ));
+        };
+        free.remove(0);
+        claimed.insert(wp);
+        assigned[i] = Some(wp);
+    }
+
+    let mut origins = Vec::with_capacity(seats.len());
+    for wp in assigned {
+        let id = wp.expect("start assigned");
+        let pt = waypoint_at(map, id).ok_or_else(|| format!("skirmish missing waypoint {id}"))?;
+        origins.push(pt);
+    }
+    Ok(origins)
+}
+
+fn faction_kit(faction: u8) -> &'static FactionKit {
+    &FACTION_SKIRMISH[usize::from(clamp_faction(faction))]
+}
+
+fn skirmish_type_id(faction: u8, kind: u8) -> &'static str {
+    let kit = faction_kit(faction);
+    match kind {
+        KIND_BASE => kit.base,
+        KIND_TANK => kit.tank,
+        _ => kit.infantry,
+    }
+}
+
+fn hp_for(kind: u8) -> i32 {
+    match kind {
+        KIND_BASE => HP_BASE,
+        KIND_TANK => HP_TANK,
+        _ => HP_INFANTRY,
+    }
+}
+
+fn unit_dto(id: u32, side: u8, kind: u8, x: i32, y: i32) -> UnitDto {
+    UnitDto {
+        id,
+        side,
+        kind,
+        x,
+        y,
+        hp: hp_for(kind),
+        type_id: None,
+        max_hp: None,
+        sight: None,
+        sortie: false,
+        stride: 0,
+        stride_age: 0,
+        flash_until: 0,
+    }
+}
+
+/// Cover every tile and waypoint cell with `width = max_rx + 1`, `height = max_ry + 1`.
+fn grid_size(map: &Map, extra: &[(i32, i32)]) -> (i32, i32) {
+    let mut max_rx = 0i32;
+    let mut max_ry = 0i32;
+    for tile in &map.tiles {
+        if tile.rx > max_rx {
+            max_rx = tile.rx;
+        }
+        if tile.ry > max_ry {
+            max_ry = tile.ry;
+        }
+    }
+    for pt in map.waypoints.values() {
+        if pt.0 > max_rx {
+            max_rx = pt.0;
+        }
+        if pt.1 > max_ry {
+            max_ry = pt.1;
+        }
+    }
+    for &(rx, ry) in extra {
+        if rx > max_rx {
+            max_rx = rx;
+        }
+        if ry > max_ry {
+            max_ry = ry;
+        }
+    }
+    (max_rx.saturating_add(1), max_ry.saturating_add(1))
+}
+
+fn expand_grid_for_map(width: &mut i32, height: &mut i32, map: &Map) {
+    let (w, h) = grid_size(map, &[]);
+    if w > *width {
+        *width = w;
+    }
+    if h > *height {
+        *height = h;
+    }
+}
+
+fn expand_grid_for_units(width: &mut i32, height: &mut i32, units: &[UnitDto]) {
+    for u in units {
+        let need_w = u.x.saturating_add(1);
+        let need_h = u.y.saturating_add(1);
+        if need_w > *width {
+            *width = need_w;
+        }
+        if need_h > *height {
+            *height = need_h;
+        }
+    }
+}
+
+fn ini_to_sections(ini: &Ini) -> Sections {
+    let mut out = Sections::new();
+    for name in ini.names() {
+        if name.is_empty() {
+            continue;
+        }
+        let Some(entries) = ini.section(name) else {
+            continue;
+        };
+        out.insert(name.to_string(), entries.to_vec());
+    }
+    out
+}
+
+fn load_rules_sections(lib: &Library, profile: &str) -> Result<Sections, String> {
+    let names: &[&str] = if profile == "ra2" {
+        &["rules.ini", "rulesmd.ini"]
+    } else {
+        &["rulesmd.ini", "rules.ini"]
+    };
+    let mut failures = Vec::new();
+    for name in names {
+        match lib.read(name) {
+            Ok(bytes) => match Ini::parse(&bytes) {
+                Ok(ini) => {
+                    let sections = ini_to_sections(&ini);
+                    if !sections.is_empty() {
+                        return Ok(sections);
+                    }
+                    failures.push(format!("{name}: ini sections missing"));
+                }
+                Err(e) => failures.push(format!("{name}: {e}")),
+            },
+            Err(e) => failures.push(format!("{name}: {e}")),
+        }
+    }
+    Err(format!(
+        "missing rules ({}); {}",
+        names.join(" or "),
+        failures.join("; ")
+    ))
+}
+
+fn load_art_sections_optional(lib: &Library, profile: &str) -> Option<Sections> {
+    let names: &[&str] = if profile == "ra2" {
+        &["art.ini", "artmd.ini"]
+    } else {
+        &["artmd.ini", "art.ini"]
+    };
+    for name in names {
+        let Ok(bytes) = lib.read(name) else {
+            continue;
+        };
+        let Ok(ini) = Ini::parse(&bytes) else {
+            continue;
+        };
+        let sections = ini_to_sections(&ini);
+        if !sections.is_empty() {
+            return Some(sections);
+        }
+    }
+    None
+}
+
+fn is_type_list_section_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "infantrytypes"
+            | "vehicletypes"
+            | "aircrafttypes"
+            | "buildingtypes"
+            | "overlaytypes"
+            | "terraintypes"
+            | "smudgetypes"
+            | "voxelanims"
+            | "particlesystems"
+            | "particles"
+            | "animations"
+            | "warheads"
+            | "superweapontypes"
+            | "tiberiums"
+            | "projectiles"
+    ) || lower.ends_with("types")
+}
+
+fn find_section_key<'a>(sections: &'a Sections, name: &str) -> Option<&'a str> {
+    if let Some((key, _)) = sections.get_key_value(name) {
+        return Some(key.as_str());
+    }
+    let lower = name.to_ascii_lowercase();
+    sections
+        .keys()
+        .find(|k| k.eq_ignore_ascii_case(&lower))
+        .map(String::as_str)
+}
+
+fn type_names_from_entries(entries: &[(String, String)]) -> HashSet<String> {
+    let mut names = HashSet::new();
+    for (_, value) in entries {
+        let name = value.trim().to_ascii_lowercase();
+        if !name.is_empty() {
+            names.insert(name);
+        }
+    }
+    names
+}
+
+fn is_safe_list_key(key: &str) -> bool {
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    trimmed.parse::<u64>().ok().is_some_and(|n| {
+        // Mirror JS Number.isSafeInteger for non-negative list keys.
+        n <= 9_007_199_254_740_991 && trimmed == n.to_string()
+    })
+}
+
+fn merge_type_list_entries(target: &mut Vec<(String, String)>, overlay: &[(String, String)]) {
+    let mut used_keys: HashSet<String> = HashSet::new();
+    let mut used_names: HashSet<String> = HashSet::new();
+    let mut next_key: u64 = 0;
+
+    for (key, value) in target.iter() {
+        used_keys.insert(key.clone());
+        let name = value.trim().to_ascii_lowercase();
+        if !name.is_empty() {
+            used_names.insert(name);
+        }
+        if is_safe_list_key(key) {
+            if let Ok(n) = key.trim().parse::<u64>() {
+                if n >= next_key {
+                    next_key = n.saturating_add(1);
+                }
+            }
+        }
+    }
+
+    for (map_key, value) in overlay {
+        let name = value.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let name_lower = name.to_ascii_lowercase();
+        if used_names.contains(&name_lower) {
+            continue;
+        }
+
+        let key_str = if is_safe_list_key(map_key) {
+            let n = map_key.trim().parse::<u64>().unwrap_or(0);
+            let canon = n.to_string();
+            if !used_keys.contains(&canon) {
+                Some(canon)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let key_str = match key_str {
+            Some(k) => k,
+            None => {
+                while used_keys.contains(&next_key.to_string()) {
+                    if next_key == u64::MAX {
+                        break;
+                    }
+                    next_key += 1;
+                }
+                if used_keys.contains(&next_key.to_string()) {
+                    continue;
+                }
+                next_key.to_string()
+            }
+        };
+
+        used_keys.insert(key_str.clone());
+        used_names.insert(name_lower);
+        if is_safe_list_key(&key_str) {
+            if let Ok(assigned) = key_str.parse::<u64>() {
+                if assigned >= next_key {
+                    next_key = assigned.saturating_add(1);
+                }
+            }
+        }
+        target.push((key_str, name.to_string()));
+    }
+}
+
+fn merge_section_entries(target: &mut Vec<(String, String)>, overlay: &[(String, String)]) {
+    let mut index: HashMap<String, usize> = HashMap::new();
+    for (i, (key, _)) in target.iter().enumerate() {
+        index.insert(key.to_ascii_lowercase(), i);
+    }
+    for (key, value) in overlay {
+        let lower = key.to_ascii_lowercase();
+        if let Some(&at) = index.get(&lower) {
+            target[at].1 = value.clone();
+        } else {
+            index.insert(lower, target.len());
+            target.push((key.clone(), value.clone()));
+        }
+    }
+}
+
+/// Merge map INI onto base rules without pulling bulky script sections in.
+fn apply_map_rules_overlay(base: Sections, map: &Sections) -> Sections {
+    if map.is_empty() {
+        return base;
+    }
+    let mut out = base;
+    let mut base_index: HashMap<String, String> = HashMap::new();
+    for key in out.keys() {
+        base_index.insert(key.to_ascii_lowercase(), key.clone());
+    }
+
+    let mut new_type_ids: HashSet<String> = HashSet::new();
+
+    for (map_key, map_entries) in map {
+        let lower = map_key.to_ascii_lowercase();
+        let Some(base_key) = base_index.get(&lower).cloned() else {
+            continue;
+        };
+        let Some(target) = out.get_mut(&base_key) else {
+            continue;
+        };
+        if lower == "countries" || is_type_list_section_name(&base_key) {
+            let track = lower != "countries";
+            let before = if track {
+                Some(type_names_from_entries(target))
+            } else {
+                None
+            };
+            merge_type_list_entries(target, map_entries);
+            if let Some(before) = before {
+                for name in type_names_from_entries(target) {
+                    if !before.contains(&name) {
+                        new_type_ids.insert(name);
+                    }
+                }
+            }
+        } else {
+            merge_section_entries(target, map_entries);
+        }
+    }
+
+    for (map_key, map_entries) in map {
+        let lower = map_key.to_ascii_lowercase();
+        if base_index.contains_key(&lower) {
+            continue;
+        }
+        if !new_type_ids.contains(&lower) {
+            continue;
+        }
+        out.insert(map_key.clone(), map_entries.clone());
+        base_index.insert(lower, map_key.clone());
+    }
+
+    out
+}
+
+fn parse_valid_foundation(text: &str) -> Option<(i32, i32)> {
+    let lower = text.trim().to_ascii_lowercase();
+    let (left, right) = lower.split_once('x')?;
+    let w: i32 = left.trim().parse().ok()?;
+    let h: i32 = right.trim().parse().ok()?;
+    if w < FOUNDATION_MIN || h < FOUNDATION_MIN || w > FOUNDATION_MAX || h > FOUNDATION_MAX {
+        return None;
+    }
+    Some((w, h))
+}
+
+fn valid_foundation_from_entries(entries: &[(String, String)]) -> bool {
+    entries
+        .iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case("foundation") && parse_valid_foundation(v).is_some())
+}
+
+fn set_foundation_entry(entries: &mut Vec<(String, String)>, text: &str) {
+    for (key, value) in entries.iter_mut() {
+        if key.eq_ignore_ascii_case("foundation") {
+            *key = "Foundation".into();
+            *value = text.to_string();
+            return;
+        }
+    }
+    entries.push(("Foundation".into(), text.to_string()));
+}
+
+fn entries_field_map(entries: &[(String, String)]) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    for (k, v) in entries {
+        out.insert(k.clone(), v.clone());
+    }
+    out
+}
+
+fn index_art_sections(art: &Sections) -> HashMap<String, HashMap<String, String>> {
+    let mut map = HashMap::new();
+    for (key, entries) in art {
+        let lower = key.to_ascii_lowercase();
+        if map.contains_key(&lower) {
+            continue;
+        }
+        map.insert(lower, entries_field_map(entries));
+    }
+    map
+}
+
+fn resolve_art_section_name(
+    art_index: &HashMap<String, HashMap<String, String>>,
+    type_name: &str,
+    rules_image: Option<&str>,
+) -> Option<String> {
+    if art_index.is_empty() {
+        return None;
+    }
+    let mut queued = HashSet::new();
+    let mut candidates = Vec::new();
+    let mut push = |name: &str| {
+        let n = name.trim();
+        if n.is_empty() || n.eq_ignore_ascii_case("none") || n.eq_ignore_ascii_case("null") {
+            return;
+        }
+        let lower = n.to_ascii_lowercase();
+        if queued.insert(lower) {
+            candidates.push(n.to_string());
+        }
+    };
+    if let Some(img) = rules_image {
+        push(img);
+    }
+    push(type_name);
+
+    let mut chosen = None;
+    for name in &candidates {
+        if art_index.contains_key(&name.to_ascii_lowercase()) {
+            chosen = Some(name.clone());
+            break;
+        }
+    }
+    let mut current = chosen?;
+    let mut seen = HashSet::new();
+    seen.insert(current.to_ascii_lowercase());
+    while let Some(art) = art_index.get(&current.to_ascii_lowercase()) {
+        let next = art
+            .get("Image")
+            .or_else(|| art.get("image"))
+            .map(String::as_str)
+            .unwrap_or("")
+            .trim();
+        if next.is_empty() || next.eq_ignore_ascii_case("none") || next.eq_ignore_ascii_case("null")
+        {
+            break;
+        }
+        let lower = next.to_ascii_lowercase();
+        if seen.contains(&lower) || !art_index.contains_key(&lower) {
+            break;
+        }
+        seen.insert(lower);
+        current = next.to_string();
+    }
+    Some(current)
+}
+
+fn merge_art_foundations(rules: Sections, art: &Sections) -> Sections {
+    let art_index = index_art_sections(art);
+    if art_index.is_empty() {
+        return rules;
+    }
+    let Some(list_key) = find_section_key(&rules, "BuildingTypes").map(str::to_string) else {
+        return rules;
+    };
+    let building_list = rules.get(&list_key).cloned().unwrap_or_default();
+    if building_list.is_empty() {
+        return rules;
+    }
+
+    let mut writes: Vec<(String, String)> = Vec::new();
+    let mut seen_types = HashSet::new();
+    for (_, type_id_raw) in &building_list {
+        let type_id = type_id_raw.trim();
+        if type_id.is_empty() {
+            continue;
+        }
+        let type_lower = type_id.to_ascii_lowercase();
+        if !seen_types.insert(type_lower) {
+            continue;
+        }
+        let section_key = find_section_key(&rules, type_id).map(str::to_string);
+        let entries = section_key
+            .as_ref()
+            .and_then(|k| rules.get(k))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        if valid_foundation_from_entries(entries) {
+            continue;
+        }
+        let fields = entries_field_map(entries);
+        let rules_image = fields
+            .get("Image")
+            .or_else(|| fields.get("image"))
+            .map(String::as_str);
+        let Some(art_name) = resolve_art_section_name(&art_index, type_id, rules_image) else {
+            continue;
+        };
+        let Some(art_fields) = art_index.get(&art_name.to_ascii_lowercase()) else {
+            continue;
+        };
+        let foundation_text = art_fields
+            .get("Foundation")
+            .or_else(|| art_fields.get("foundation"))
+            .map(String::as_str)
+            .unwrap_or("");
+        let Some((w, h)) = parse_valid_foundation(foundation_text) else {
+            continue;
+        };
+        writes.push((type_id.to_string(), format!("{w}x{h}")));
+    }
+
+    if writes.is_empty() {
+        return rules;
+    }
+
+    let mut out = rules;
+    for (type_id, text) in writes {
+        let key = match find_section_key(&out, &type_id).map(str::to_string) {
+            Some(k) => k,
+            None => {
+                out.insert(type_id.clone(), Vec::new());
+                type_id.clone()
+            }
+        };
+        let Some(entries) = out.get_mut(&key) else {
+            continue;
+        };
+        if valid_foundation_from_entries(entries) {
+            continue;
+        }
+        set_foundation_entry(entries, &text);
+    }
+    out
+}
+
+fn section_field<'a>(
+    sections: Option<&'a Sections>,
+    section: &str,
+    field: &str,
+) -> Option<&'a str> {
+    let sections = sections?;
+    let key = find_section_key(sections, section)?;
+    let entries = sections.get(key)?;
+    entries
+        .iter()
+        .rev()
+        .find(|(k, _)| k.eq_ignore_ascii_case(field))
+        .map(|(_, v)| v.as_str())
+}
+
+fn parse_ore_gem_value(raw: &str, fallback: u32) -> u32 {
+    let value = raw.trim();
+    if value.is_empty() || value.len() > ORE_VALUE_MAX_LEN {
+        return fallback;
+    }
+    if !value.bytes().all(|b| b.is_ascii_digit()) {
+        return fallback;
+    }
+    match value.parse::<u32>() {
+        Ok(n) if (1..=65535).contains(&n) => n,
+        _ => fallback,
+    }
+}
+
+/// Per-share credits for each Tiberium band (rules Value, map overlay applied).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OreUnitPrices {
+    riparius: u32,
+    cruentus: u32,
+    vinifera: u32,
+    aboreus: u32,
+}
+
+fn resolve_ore_unit_prices(rules: Option<&Sections>) -> OreUnitPrices {
+    let riparius = parse_ore_gem_value(
+        section_field(rules, "Riparius", "Value").unwrap_or(""),
+        ORE_STAGE_CREDITS,
+    );
+    let cruentus = parse_ore_gem_value(
+        section_field(rules, "Cruentus", "Value").unwrap_or(""),
+        GEM_STAGE_CREDITS,
+    );
+    // TODO(compat): Vinifera/Aboreus lack a verified default Value; when missing or
+    // malformed they temporarily reuse the ordinary (Riparius) unit price until
+    // those defaults are wired from rules.
+    let vinifera = parse_ore_gem_value(
+        section_field(rules, "Vinifera", "Value").unwrap_or(""),
+        riparius,
+    );
+    let aboreus = parse_ore_gem_value(
+        section_field(rules, "Aboreus", "Value").unwrap_or(""),
+        riparius,
+    );
+    OreUnitPrices {
+        riparius,
+        cruentus,
+        vinifera,
+        aboreus,
+    }
+}
+
+fn in_ore_range(id: u8, lo: u8, hi: u8) -> bool {
+    id >= lo && id <= hi
+}
+
+/// Unit price for an ore overlay id; check order matches verified band priority.
+///
+/// Riparius 102..=127, Cruentus 27..=38, Vinifera 128..=146, Aboreus 147..=166.
+fn ore_unit_price_for_id(id: u8, prices: &OreUnitPrices) -> Option<u32> {
+    if in_ore_range(id, 102, 127) {
+        Some(prices.riparius)
+    } else if in_ore_range(id, 27, 38) {
+        Some(prices.cruentus)
+    } else if in_ore_range(id, 128, 146) {
+        Some(prices.vinifera)
+    } else if in_ore_range(id, 147, 166) {
+        Some(prices.aboreus)
+    } else {
+        None
+    }
+}
+
+/// Bounded, deduped, y-then-x ore cells as `[rx, ry, raw data, unit price]`.
+///
+/// Includes `data == 0` cells (raw frame is the live stock; zero is still a cell).
+fn collect_ore_list(map: &Map, width: i32, height: i32, rules: Option<&Sections>) -> Vec<[i32; 4]> {
+    let prices = resolve_ore_unit_prices(rules);
+    // Dedup by cell (first overlay wins); order later by y then x.
+    let mut by_cell: HashMap<(i32, i32), [i32; 4]> = HashMap::new();
+
+    for Overlay { rx, ry, id, data } in &map.overlays {
+        if *rx < 0 || *ry < 0 || *rx >= width || *ry >= height {
+            continue;
+        }
+        let Some(unit_price) = ore_unit_price_for_id(*id, &prices) else {
+            continue;
+        };
+        by_cell
+            .entry((*rx, *ry))
+            .or_insert([*rx, *ry, i32::from(*data), unit_price as i32]);
+    }
+
+    let mut ore: Vec<[i32; 4]> = by_cell.into_values().collect();
+    ore.sort_unstable_by_key(|cell| (cell[1], cell[0]));
+    ore
+}
+
+fn cell_key(x: i32, y: i32) -> u64 {
+    (u64::from(x as u32) << 32) | u64::from(y as u32)
+}
+
+fn cell_land_blocked(land: &Terrain, x: i32, y: i32) -> bool {
+    land.surface(x, y) == SURFACE_BLOCKED
+}
+
+fn cell_water(land: &Terrain, x: i32, y: i32) -> bool {
+    land.surface(x, y) == SURFACE_WATER
+}
+
+fn cell_void(land: &Terrain, x: i32, y: i32) -> bool {
+    land.surface(x, y) == SURFACE_VOID
+}
+
+fn cell_placement_blocked(land: &Terrain, x: i32, y: i32) -> bool {
+    match land.surface(x, y) {
+        SURFACE_LAND => false,
+        SURFACE_VOID | SURFACE_WATER | SURFACE_BLOCKED => true,
+        _ => true,
+    }
+}
+
+fn encode_bits(
+    width: i32,
+    height: i32,
+    mut is_set: impl FnMut(i32, i32) -> bool,
+) -> (String, bool) {
+    let cells = (width as usize).saturating_mul(height as usize);
+    let mut raw = vec![0u8; cells.div_ceil(8)];
+    let mut any = false;
+    for i in 0..cells {
+        let x = (i % width as usize) as i32;
+        let y = (i / width as usize) as i32;
+        if is_set(x, y) {
+            raw[i >> 3] |= 1 << (i & 7);
+            any = true;
+        }
+    }
+    (base64::engine::general_purpose::STANDARD.encode(raw), any)
+}
+
+fn encode_surface_masks(
+    width: i32,
+    height: i32,
+    land: &Terrain,
+) -> (String, String, String, bool, bool) {
+    let (blocked, _) = encode_bits(width, height, |x, y| cell_land_blocked(land, x, y));
+    let (water, has_water) = encode_bits(width, height, |x, y| cell_water(land, x, y));
+    let (void_bits, has_void) = encode_bits(width, height, |x, y| cell_void(land, x, y));
+    (blocked, water, void_bits, has_water, has_void)
+}
+
+fn waypoint_at(map: &Map, id: u32) -> Option<(i32, i32)> {
+    map.waypoints.get(&id).copied()
+}
+
+fn deploys_into_of(rules: Option<&Sections>, type_id: &str) -> String {
+    section_field(rules, type_id, "DeploysInto")
+        .unwrap_or("")
+        .trim()
+        .to_string()
+}
+
+fn deploy_pad_size(deploys_into: &str) -> (i32, i32) {
+    let id = deploys_into.trim().to_ascii_uppercase();
+    if matches!(id.as_str(), "GAWEAP" | "NAWEAP" | "YAWEAP") {
+        (5, 3)
+    } else {
+        (BASE_FOOTPRINT, BASE_FOOTPRINT)
+    }
+}
+
+fn reserve_base_footprint(
+    occupied: &mut HashSet<u64>,
+    bx: i32,
+    by: i32,
+    width: i32,
+    height: i32,
+    fw: i32,
+    fh: i32,
+) {
+    for dy in 0..fh {
+        for dx in 0..fw {
+            let x = bx + dx;
+            let y = by + dy;
+            if x < 0 || y < 0 || x >= width || y >= height {
+                continue;
+            }
+            occupied.insert(cell_key(x, y));
+        }
+    }
+}
+
+/// Map start cells point at the MCV itself; escort pads use MCV − offset as
+/// top-left, clamped so a border spawn does not invent a negative anchor.
+fn mcv_pad_top_left(mcv_x: i32, mcv_y: i32) -> (i32, i32) {
+    (
+        mcv_x.saturating_sub(DEPLOY_ANCHOR_OFFSET).max(0),
+        mcv_y.saturating_sub(DEPLOY_ANCHOR_OFFSET).max(0),
+    )
+}
+
+/// True when the authored start cell itself is in-bounds and walkable.
+fn skirmish_origin_legal(
+    width: i32,
+    height: i32,
+    origin: (i32, i32),
+    mut is_blocked: impl FnMut(i32, i32) -> bool,
+) -> bool {
+    let (x, y) = origin;
+    x >= 0 && y >= 0 && x < width && y < height && !is_blocked(x, y)
+}
+
+/// Deploy-pad clear check that tolerates the seat's own MCV cell already marked.
+fn mcv_pad_clear(
+    size: (i32, i32),
+    pad: (i32, i32),
+    footprint: (i32, i32),
+    mcv: (i32, i32),
+    occupied: &HashSet<u64>,
+    mut is_blocked: impl FnMut(i32, i32) -> bool,
+) -> bool {
+    let (width, height) = size;
+    let (bx, by) = pad;
+    let (fw, fh) = footprint;
+    if fw < 1 || fh < 1 {
+        return false;
+    }
+    for dy in 0..fh {
+        for dx in 0..fw {
+            let x = bx + dx;
+            let y = by + dy;
+            if x < 0 || y < 0 || x >= width || y >= height {
+                return false;
+            }
+            if (x, y) != mcv && occupied.contains(&cell_key(x, y)) {
+                return false;
+            }
+            if is_blocked(x, y) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn chebyshev_to_footprint(x: i32, y: i32, bx: i32, by: i32, fw: i32, fh: i32) -> i32 {
+    let dx = if x < bx {
+        bx - x
+    } else if x >= bx + fw {
+        x - (bx + fw - 1)
+    } else {
+        0
+    };
+    let dy = if y < by {
+        by - y
+    } else if y >= by + fh {
+        y - (by + fh - 1)
+    } else {
+        0
+    };
+    dx.max(dy)
+}
+
+/// Integer center of the reserved deploy pad (used for octant bucketing).
+fn formation_pad_center(bx: i32, by: i32, fw: i32, fh: i32) -> (i32, i32) {
+    (bx.saturating_add(fw / 2), by.saturating_add(fh / 2))
+}
+
+/// Local scan window: pad expanded by [`FORMATION_MAX`] and clipped to the board.
+fn formation_search_bounds(
+    bx: i32,
+    by: i32,
+    fw: i32,
+    fh: i32,
+    width: i32,
+    height: i32,
+) -> (i32, i32, i32, i32) {
+    let x0 = bx.saturating_sub(FORMATION_MAX).max(0);
+    let y0 = by.saturating_sub(FORMATION_MAX).max(0);
+    let x1 = bx
+        .saturating_add(fw.saturating_sub(1))
+        .saturating_add(FORMATION_MAX)
+        .min(width.saturating_sub(1).max(0));
+    let y1 = by
+        .saturating_add(fh.saturating_sub(1))
+        .saturating_add(FORMATION_MAX)
+        .min(height.saturating_sub(1).max(0));
+    (x0, y0, x1, y1)
+}
+
+/// Eight compass wedges from pad center. Equal-length integer approximations
+/// of unit vectors keep 45° cones balanced under i64 max-dot (E SE S SW W NW N NE).
+fn formation_dir8(dx: i32, dy: i32) -> usize {
+    // Length ≈ 1000: cardinals (1000,0); diagonals ≈ 1000/√2 → 707.
+    const DIR8: [(i32, i32); 8] = [
+        (1000, 0),
+        (707, 707),
+        (0, 1000),
+        (-707, 707),
+        (-1000, 0),
+        (-707, -707),
+        (0, -1000),
+        (707, -707),
+    ];
+    let mut best_i = 0usize;
+    let mut best = i64::MIN;
+    for (i, &(ux, uy)) in DIR8.iter().enumerate() {
+        let dot = i64::from(dx) * i64::from(ux) + i64::from(dy) * i64::from(uy);
+        if dot > best {
+            best = dot;
+            best_i = i;
+        }
+    }
+    best_i
+}
+
+/// Disperse `need` slots around the pad: ring [`FORMATION_MIN`]..=[`FORMATION_MAX`],
+/// eight-direction round-robin, deterministic within each wedge.
+///
+/// `size` / `pad` / `footprint` are tuples so the call stays under clippy's
+/// argument limit while keeping the uniform eight-wedge formation.
+fn select_formation_slots(
+    size: (i32, i32),
+    pad: (i32, i32),
+    occupied: &HashSet<u64>,
+    need: usize,
+    footprint: (i32, i32),
+    mut is_blocked: impl FnMut(i32, i32) -> bool,
+) -> Vec<(i32, i32)> {
+    let (width, height) = size;
+    let (bx, by) = pad;
+    let (fw, fh) = footprint;
+    if need == 0 || width < 1 || height < 1 || fw < 1 || fh < 1 {
+        return Vec::new();
+    }
+
+    let (cx, cy) = formation_pad_center(bx, by, fw, fh);
+    let (x0, y0, x1, y1) = formation_search_bounds(bx, by, fw, fh, width, height);
+    if x1 < x0 || y1 < y0 {
+        return Vec::new();
+    }
+
+    let mut buckets: [Vec<(i32, i32, i32)>; 8] = [
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    ];
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            let dist = chebyshev_to_footprint(x, y, bx, by, fw, fh);
+            if !(FORMATION_MIN..=FORMATION_MAX).contains(&dist) {
+                continue;
+            }
+            if occupied.contains(&cell_key(x, y)) {
+                continue;
+            }
+            if is_blocked(x, y) {
+                continue;
+            }
+            let dir = formation_dir8(x.saturating_sub(cx), y.saturating_sub(cy));
+            buckets[dir].push((x, y, dist));
+        }
+    }
+    for bucket in &mut buckets {
+        bucket.sort_by(|a, b| a.2.cmp(&b.2).then(a.1.cmp(&b.1)).then(a.0.cmp(&b.0)));
+    }
+
+    let mut heads = [0usize; 8];
+    let mut out = Vec::with_capacity(need);
+    let mut dir = 0usize;
+    while out.len() < need {
+        let mut progressed = false;
+        for _ in 0..8 {
+            if heads[dir] < buckets[dir].len() {
+                let (x, y, _) = buckets[dir][heads[dir]];
+                heads[dir] += 1;
+                out.push((x, y));
+                progressed = true;
+                dir = (dir + 1) % 8;
+                if out.len() >= need {
+                    break;
+                }
+            } else {
+                dir = (dir + 1) % 8;
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+    out
+}
+
+/// Orderly, dispersed slots at Chebyshev distance 3..5 from the reserved deploy pad.
+///
+/// Scans only the local pad neighbourhood (not the whole map) and round-robins
+/// eight compass directions so starting tanks and infantry do not collapse onto
+/// one diagonal edge.
+fn collect_formation_slots(
+    land: &Terrain,
+    size: (i32, i32),
+    pad: (i32, i32),
+    occupied: &HashSet<u64>,
+    need: usize,
+    footprint: (i32, i32),
+) -> Vec<(i32, i32)> {
+    select_formation_slots(size, pad, occupied, need, footprint, |x, y| {
+        cell_placement_blocked(land, x, y)
+    })
+}
+
+/// Register one faction MCV on the authored start cell (MCV position, not yard TL).
+fn register_skirmish_mcv(
+    units: &mut Vec<UnitDto>,
+    types: &mut BTreeMap<String, String>,
+    next_id: &mut u32,
+    side: u8,
+    fac: u8,
+    mcv_cell: (i32, i32),
+) {
+    let kit = faction_kit(fac);
+    let base_id = *next_id;
+    *next_id = next_id.saturating_add(1);
+    units.push(unit_dto(base_id, side, KIND_TANK, mcv_cell.0, mcv_cell.1));
+    types.insert(base_id.to_string(), kit.mcv.to_string());
+}
+
+#[allow(clippy::too_many_arguments)]
+fn place_skirmish_side(
+    land: &Terrain,
+    width: i32,
+    height: i32,
+    occupied: &mut HashSet<u64>,
+    units: &mut Vec<UnitDto>,
+    types: &mut BTreeMap<String, String>,
+    next_id: &mut u32,
+    seat_row: usize,
+    side: u8,
+    origin: (i32, i32),
+    fac: u8,
+    mobile_kinds: &[u8],
+    rules: Option<&Sections>,
+) -> Result<(), String> {
+    let (ox, oy) = origin;
+    // Spawn is the MCV cell; illegal single cell fails — never search/teleport.
+    if !skirmish_origin_legal(width, height, origin, |x, y| {
+        cell_placement_blocked(land, x, y)
+    }) {
+        return Err(format!(
+            "skirmish seat {seat_row}: start cell {ox},{oy} is not a legal MCV spawn"
+        ));
+    }
+    occupied.insert(cell_key(ox, oy));
+    register_skirmish_mcv(units, types, next_id, side, fac, origin);
+
+    let need = mobile_kinds.len();
+    if need == 0 {
+        return Ok(());
+    }
+
+    // Escorts only: reserve pad at MCV−offset when that footprint is free.
+    let kit = faction_kit(fac);
+    let (fw, fh) = deploy_pad_size(&deploys_into_of(rules, kit.mcv));
+    let pad = mcv_pad_top_left(ox, oy);
+    let pad_ok = mcv_pad_clear((width, height), pad, (fw, fh), origin, occupied, |x, y| {
+        cell_placement_blocked(land, x, y)
+    });
+    if !pad_ok {
+        // Neighbours blocked: keep the MCV start; AI finds deploy space later.
+        return Ok(());
+    }
+    reserve_base_footprint(occupied, pad.0, pad.1, width, height, fw, fh);
+
+    let spots = collect_formation_slots(land, (width, height), pad, occupied, need, (fw, fh));
+    if spots.len() < need {
+        // Pad reserved but ring incomplete — still open with the MCV alone.
+        return Ok(());
+    }
+    for (i, kind) in mobile_kinds.iter().enumerate() {
+        let (x, y) = spots[i];
+        occupied.insert(cell_key(x, y));
+        let id = *next_id;
+        *next_id = next_id.saturating_add(1);
+        let type_id = skirmish_type_id(fac, *kind);
+        units.push(unit_dto(id, side, *kind, x, y));
+        types.insert(id.to_string(), type_id.to_string());
+    }
+    Ok(())
+}
+
+/// Skirmish start payload: units, type map, foundations, tick-0 facings.
+type SkirmishStartUnits = (
+    Vec<UnitDto>,
+    BTreeMap<String, String>,
+    BTreeMap<String, [i32; 2]>,
+    HashMap<u32, u8>,
+);
+
+/// Skirmish start: neutral sites first (formation avoidance), then seat MCVs.
+fn skirmish_units_with_sites(
+    land: &mut Terrain,
+    map_ini: &Ini,
+    width: i32,
+    height: i32,
+    setup: &Setup,
+    rules: Option<&Sections>,
+) -> Result<SkirmishStartUnits, String> {
+    // Each enabled seat keeps its raw side from Setup::side_for_row (empty rows skipped).
+    let seats = active_skirmish_seats(setup)?;
+    let origins = assign_start_origins(&land.map, &seats)?;
+    let mobile_kinds = skirmish_mobile_kinds(setup.unit_count);
+
+    let mut occupied = HashSet::new();
+    // Hold every seat's MCV start so sites and escort rings cannot steal them.
+    for &(x, y) in &origins {
+        occupied.insert(cell_key(x, y));
+    }
+    let mut units = Vec::new();
+    let mut types = BTreeMap::new();
+    let mut foundations = BTreeMap::new();
+    let mut facings = HashMap::new();
+
+    // Entityize Neutral/Special/Civilian capturable / shelter pads before escorts.
+    // Skirmish keeps owners / object_tags unset (campaign binds those maps).
+    sites::adopt_neutral_sites(
+        land,
+        map_ini,
+        rules,
+        width,
+        height,
+        &mut sites::SiteOut {
+            occupied: &mut occupied,
+            units: &mut units,
+            types: &mut types,
+            foundations: &mut foundations,
+            facings: &mut facings,
+            owners: None,
+            object_tags: None,
+        },
+    );
+
+    let mut next_id: u32 = 1;
+    for u in &units {
+        if u.id >= next_id {
+            next_id = u.id.saturating_add(1);
+        }
+    }
+
+    for (i, (row, seat)) in seats.iter().enumerate() {
+        let country = resolve_country(seat.country, *row);
+        let fac = country_to_faction(country);
+        let side = Setup::side_for_row(*row);
+        // Every enabled seat opens as a deployable faction MCV (never a pre-built yard).
+        place_skirmish_side(
+            land,
+            width,
+            height,
+            &mut occupied,
+            &mut units,
+            &mut types,
+            &mut next_id,
+            *row,
+            side,
+            origins[i],
+            fac,
+            &mobile_kinds,
+            rules,
+        )?;
+    }
+    Ok((units, types, foundations, facings))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rera21_assets::map::MapTile;
+
+    fn empty_map() -> Map {
+        Map {
+            width: 8,
+            height: 8,
+            theater: "TEMPERATE".into(),
+            local: [0, 0, 8, 8],
+            tiles: Vec::new(),
+            waypoints: BTreeMap::new(),
+            overlays: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn grid_size_covers_tiles_and_waypoints() {
+        let mut map = empty_map();
+        map.tiles.push(MapTile {
+            rx: 3,
+            ry: 5,
+            dx: 0,
+            dy: 0,
+            index: 0,
+            sub: 0,
+            z: 0,
+        });
+        map.waypoints.insert(0, (7, 1));
+        assert_eq!(grid_size(&map, &[]), (8, 6));
+        assert_eq!(grid_size(&map, &[(9, 10)]), (10, 11));
+    }
+
+    #[test]
+    fn collect_ground_levels_row_major_tile_z_skips_oob() {
+        let mut map = empty_map();
+        // In-bounds heights at (0,0) and (1,2); projection pixels must not become z.
+        map.tiles.push(MapTile {
+            rx: 0,
+            ry: 0,
+            dx: 99,
+            dy: 88,
+            index: 0,
+            sub: 0,
+            z: 2,
+        });
+        map.tiles.push(MapTile {
+            rx: 1,
+            ry: 2,
+            dx: 77,
+            dy: 66,
+            index: 0,
+            sub: 0,
+            z: 4,
+        });
+        // Out of bounds for an 8×8 grid.
+        map.tiles.push(MapTile {
+            rx: 8,
+            ry: 0,
+            dx: 0,
+            dy: 0,
+            index: 0,
+            sub: 0,
+            z: 9,
+        });
+        map.tiles.push(MapTile {
+            rx: -1,
+            ry: 1,
+            dx: 0,
+            dy: 0,
+            index: 0,
+            sub: 0,
+            z: 7,
+        });
+        map.tiles.push(MapTile {
+            rx: 0,
+            ry: 8,
+            dx: 0,
+            dy: 0,
+            index: 0,
+            sub: 0,
+            z: 5,
+        });
+
+        let levels = collect_ground_levels(&map, 8, 8);
+        assert_eq!(levels.len(), 64);
+        assert_eq!(levels[0], 2);
+        assert_eq!(levels[2 * 8 + 1], 4);
+        assert_eq!(levels.iter().filter(|&&z| z != 0).count(), 2);
+        assert!(!levels.contains(&99));
+        assert!(!levels.contains(&88));
+        assert!(!levels.contains(&9));
+        assert!(!levels.contains(&7));
+        assert!(!levels.contains(&5));
+    }
+
+    #[test]
+    fn collect_ground_levels_bridge_keeps_single_taller_layer() {
+        let mut map = empty_map();
+        // Same cell, two packs: only one layer is retained (taller z).
+        map.tiles.push(MapTile {
+            rx: 3,
+            ry: 4,
+            dx: 0,
+            dy: 0,
+            index: 0,
+            sub: 0,
+            z: 1,
+        });
+        map.tiles.push(MapTile {
+            rx: 3,
+            ry: 4,
+            dx: 0,
+            dy: 0,
+            index: 0,
+            sub: 0,
+            z: 3,
+        });
+        map.tiles.push(MapTile {
+            rx: 3,
+            ry: 4,
+            dx: 0,
+            dy: 0,
+            index: 0,
+            sub: 0,
+            z: 2,
+        });
+        let levels = collect_ground_levels(&map, 8, 8);
+        assert_eq!(levels.len(), 64);
+        assert_eq!(levels[4 * 8 + 3], 3);
+    }
+
+    #[test]
+    fn collect_ground_levels_empty_or_nonpositive_grid() {
+        let map = empty_map();
+        assert!(collect_ground_levels(&map, 4, 3).iter().all(|&z| z == 0));
+        assert_eq!(collect_ground_levels(&map, 4, 3).len(), 12);
+        assert!(collect_ground_levels(&map, 0, 5).is_empty());
+        assert!(collect_ground_levels(&map, 5, 0).is_empty());
+        assert!(collect_ground_levels(&map, -1, 2).is_empty());
+    }
+
+    #[test]
+    fn encode_bits_sets_first_and_last_cells() {
+        let (bits, any) = encode_bits(4, 2, |x, y| (x == 0 && y == 0) || (x == 3 && y == 1));
+        assert!(any);
+        let raw = base64::engine::general_purpose::STANDARD
+            .decode(&bits)
+            .expect("base64");
+        assert_eq!(raw.len(), 1);
+        assert_eq!(raw[0] & 1, 1);
+        assert_eq!(raw[0] & (1 << 7), 1 << 7);
+    }
+
+    #[test]
+    fn ore_overlay_ids_and_prices() {
+        // Four distinct prices so band membership is asserted via the production path.
+        let bands = OreUnitPrices {
+            riparius: 11,
+            cruentus: 22,
+            vinifera: 33,
+            aboreus: 44,
+        };
+        assert_eq!(ore_unit_price_for_id(27, &bands), Some(22));
+        assert_eq!(ore_unit_price_for_id(38, &bands), Some(22));
+        assert_eq!(ore_unit_price_for_id(39, &bands), None);
+        assert_eq!(ore_unit_price_for_id(102, &bands), Some(11));
+        assert_eq!(ore_unit_price_for_id(127, &bands), Some(11)); // Riparius end (not Vinifera)
+        assert_eq!(ore_unit_price_for_id(128, &bands), Some(33)); // Vinifera start
+        assert_eq!(ore_unit_price_for_id(146, &bands), Some(33));
+        assert_eq!(ore_unit_price_for_id(147, &bands), Some(44));
+        assert_eq!(ore_unit_price_for_id(166, &bands), Some(44));
+        assert_eq!(ore_unit_price_for_id(167, &bands), None);
+        assert_eq!(ore_unit_price_for_id(150, &bands), Some(44));
+        assert_eq!(ore_unit_price_for_id(10, &bands), None);
+        assert_eq!(ore_unit_price_for_id(101, &bands), None);
+        assert_eq!(ore_unit_price_for_id(26, &bands), None);
+        assert_eq!(parse_ore_gem_value("25", 1), 25);
+        assert_eq!(parse_ore_gem_value("0", 25), 25);
+        assert_eq!(parse_ore_gem_value("abc", 25), 25);
+        assert_eq!(parse_ore_gem_value("65536", 25), 25);
+        let prices = resolve_ore_unit_prices(None);
+        assert_eq!(prices.riparius, ORE_STAGE_CREDITS);
+        assert_eq!(prices.cruentus, GEM_STAGE_CREDITS);
+        // Missing Vinifera/Aboreus Value → ordinary ore price (temporary).
+        assert_eq!(prices.vinifera, ORE_STAGE_CREDITS);
+        assert_eq!(prices.aboreus, ORE_STAGE_CREDITS);
+        assert_eq!(ore_unit_price_for_id(127, &prices), Some(ORE_STAGE_CREDITS));
+        assert_eq!(ore_unit_price_for_id(128, &prices), Some(ORE_STAGE_CREDITS));
+        assert_eq!(ore_unit_price_for_id(30, &prices), Some(GEM_STAGE_CREDITS));
+    }
+
+    #[test]
+    fn collect_ore_keeps_raw_data_and_unit_price() {
+        let mut map = empty_map();
+        map.overlays.push(Overlay {
+            rx: 1,
+            ry: 2,
+            id: 30, // Cruentus
+            data: 3,
+        });
+        map.overlays.push(Overlay {
+            rx: 2,
+            ry: 2,
+            id: 110, // Riparius
+            data: 1,
+        });
+        let mut rules = Sections::new();
+        rules.insert("Riparius".into(), vec![("Value".into(), "10".into())]);
+        rules.insert("Cruentus".into(), vec![("Value".into(), "20".into())]);
+        let ore = collect_ore_list(&map, 8, 8, Some(&rules));
+        assert_eq!(ore, vec![[1, 2, 3, 20], [2, 2, 1, 10]]);
+    }
+
+    #[test]
+    fn collect_ore_includes_data_zero_skips_oob_dedups_and_orders() {
+        let mut map = empty_map();
+        // data=0 must remain (raw frame, not data+1 stock).
+        map.overlays.push(Overlay {
+            rx: 3,
+            ry: 1,
+            id: 102,
+            data: 0,
+        });
+        // Out of bounds for 8×8.
+        map.overlays.push(Overlay {
+            rx: 8,
+            ry: 0,
+            id: 110,
+            data: 5,
+        });
+        map.overlays.push(Overlay {
+            rx: -1,
+            ry: 1,
+            id: 110,
+            data: 5,
+        });
+        // Same cell: first overlay wins (Riparius price 10, data 2).
+        map.overlays.push(Overlay {
+            rx: 4,
+            ry: 1,
+            id: 110,
+            data: 2,
+        });
+        map.overlays.push(Overlay {
+            rx: 4,
+            ry: 1,
+            id: 30,
+            data: 9,
+        });
+        // Later y sorts after; same y orders by x.
+        map.overlays.push(Overlay {
+            rx: 1,
+            ry: 2,
+            id: 128, // Vinifera
+            data: 4,
+        });
+        map.overlays.push(Overlay {
+            rx: 0,
+            ry: 2,
+            id: 150, // Aboreus
+            data: 6,
+        });
+        let mut rules = Sections::new();
+        rules.insert("Riparius".into(), vec![("Value".into(), "10".into())]);
+        rules.insert("Cruentus".into(), vec![("Value".into(), "20".into())]);
+        // Explicit Vinifera/Aboreus Values must win over the Riparius fallback.
+        rules.insert("Vinifera".into(), vec![("Value".into(), "7".into())]);
+        rules.insert("Aboreus".into(), vec![("Value".into(), "11".into())]);
+        let ore = collect_ore_list(&map, 8, 8, Some(&rules));
+        assert_eq!(
+            ore,
+            vec![[3, 1, 0, 10], [4, 1, 2, 10], [0, 2, 6, 11], [1, 2, 4, 7],]
+        );
+    }
+
+    #[test]
+    fn collect_ore_vinifera_aboreus_fallback_to_riparius_price() {
+        let mut map = empty_map();
+        map.overlays.push(Overlay {
+            rx: 1,
+            ry: 1,
+            id: 130,
+            data: 2,
+        });
+        map.overlays.push(Overlay {
+            rx: 2,
+            ry: 1,
+            id: 160,
+            data: 3,
+        });
+        let mut rules = Sections::new();
+        rules.insert("Riparius".into(), vec![("Value".into(), "15".into())]);
+        // No Vinifera/Aboreus Value → temporary ordinary-ore price.
+        let ore = collect_ore_list(&map, 8, 8, Some(&rules));
+        assert_eq!(ore, vec![[1, 1, 2, 15], [2, 1, 3, 15]]);
+    }
+
+    #[test]
+    fn map_rules_overlay_merges_existing_and_new_types() {
+        let mut base = Sections::new();
+        base.insert("BuildingTypes".into(), vec![("0".into(), "GACNST".into())]);
+        base.insert("GACNST".into(), vec![("Strength".into(), "1000".into())]);
+        let mut map = Sections::new();
+        map.insert(
+            "BuildingTypes".into(),
+            vec![("0".into(), "GACNST".into()), ("1".into(), "NAWEAP".into())],
+        );
+        map.insert("GACNST".into(), vec![("Strength".into(), "2000".into())]);
+        map.insert("NAWEAP".into(), vec![("Foundation".into(), "5x3".into())]);
+        // Unlisted bulky section must stay out.
+        map.insert("ScriptTypes".into(), vec![("0".into(), "ignored".into())]);
+
+        let out = apply_map_rules_overlay(base, &map);
+        assert_eq!(
+            out.get("GACNST")
+                .and_then(|e| e.first())
+                .map(|p| p.1.as_str()),
+            Some("2000")
+        );
+        let list = out.get("BuildingTypes").expect("list");
+        assert!(list.iter().any(|(_, v)| v == "NAWEAP"));
+        assert!(out.contains_key("NAWEAP"));
+        assert!(!out.contains_key("ScriptTypes"));
+    }
+
+    #[test]
+    fn art_foundation_fills_missing_building_foundation() {
+        let mut rules = Sections::new();
+        rules.insert("BuildingTypes".into(), vec![("0".into(), "GACNST".into())]);
+        rules.insert("GACNST".into(), vec![("Image".into(), "GACNST".into())]);
+        let mut art = Sections::new();
+        art.insert("GACNST".into(), vec![("Foundation".into(), "4x4".into())]);
+        let out = merge_art_foundations(rules, &art);
+        assert!(valid_foundation_from_entries(
+            out.get("GACNST").map(Vec::as_slice).unwrap_or(&[])
+        ));
+    }
+
+    #[test]
+    fn deploy_pad_and_chebyshev_edges() {
+        assert_eq!(deploy_pad_size("GAWEAP"), (5, 3));
+        assert_eq!(deploy_pad_size("GACNST"), (4, 4));
+        // Anchor (2,2) size 4x4 covers [2..=5]×[2..=5].
+        assert_eq!(chebyshev_to_footprint(0, 0, 2, 2, 4, 4), 2);
+        assert_eq!(chebyshev_to_footprint(5, 5, 2, 2, 4, 4), 0);
+        assert_eq!(chebyshev_to_footprint(6, 6, 2, 2, 4, 4), 1);
+        assert_eq!(chebyshev_to_footprint(3, 3, 2, 2, 4, 4), 0);
+    }
+
+    #[test]
+    fn faction_kits_and_clamp() {
+        assert_eq!(faction_kit(0).mcv, "AMCV");
+        assert_eq!(faction_kit(1).base, "NACNST");
+        assert_eq!(faction_kit(2).infantry, "INIT");
+        assert_eq!(clamp_faction(9), 0);
+    }
+
+    #[test]
+    fn starting_credits_follow_setup_only_outside_campaign() {
+        assert_eq!(resolve_starting_credits(false, 10_000), Some(10_000));
+        assert_eq!(resolve_starting_credits(false, 5_000), Some(5_000));
+        assert_eq!(resolve_starting_credits(false, 0), Some(0));
+        assert_eq!(resolve_starting_credits(false, 100_000), Some(100_000));
+        assert_eq!(resolve_starting_credits(true, 10_000), None);
+        assert_eq!(resolve_starting_credits(true, 50_000), None);
+        // Default StartRequest leaves credits unset until resolve runs.
+        let mut req = StartRequest::default();
+        assert!(req.starting_credits.is_none());
+        req.starting_credits = resolve_starting_credits(false, 15_000);
+        assert_eq!(req.starting_credits, Some(15_000));
+        req.starting_credits = resolve_starting_credits(true, 15_000);
+        assert!(req.starting_credits.is_none());
+    }
+
+    #[test]
+    fn short_game_follows_flag0_only_outside_campaign() {
+        let on = [true, false, false, false, false];
+        let off = [false, true, true, true, true];
+        assert!(resolve_short_game(false, on));
+        assert!(!resolve_short_game(false, off));
+        assert!(!resolve_short_game(true, on));
+        assert!(!resolve_short_game(true, [true; 5]));
+        // Shared load path: resolve_short_game(cfg.campaign, cfg.setup.flags).
+        let mut req = StartRequest::default();
+        assert!(!req.short_game);
+        req.short_game = resolve_short_game(false, on);
+        assert!(req.short_game);
+        req.short_game = resolve_short_game(false, off);
+        assert!(!req.short_game);
+        req.short_game = resolve_short_game(true, on);
+        assert!(!req.short_game);
+    }
+
+    #[test]
+    fn country_maps_to_faction_and_player_setup() {
+        assert_eq!(country_to_faction(0), 0);
+        assert_eq!(country_to_faction(3), 0);
+        assert_eq!(country_to_faction(8), 0);
+        assert_eq!(country_to_faction(4), 1);
+        assert_eq!(country_to_faction(7), 1);
+        assert_eq!(country_to_faction(9), 2);
+        assert_eq!(resolve_country(10, 4), 4);
+        assert_eq!(resolve_country(9, 1), 9);
+        let mut setup = Setup::default();
+        setup.rows[0].country = 4;
+        assert_eq!(player_faction_from_setup(&setup), 1);
+        setup.rows[0].country = 9;
+        assert_eq!(player_faction_from_setup(&setup), 2);
+        setup.rows[0].country = 10;
+        assert_eq!(player_faction_from_setup(&setup), 0); // row0 → country 0
+    }
+
+    #[test]
+    fn mobile_kinds_scale_classic_two_tank_four_infantry_ratio() {
+        assert!(skirmish_mobile_kinds(0).is_empty());
+        assert_eq!(skirmish_mobile_kinds(1), vec![KIND_INFANTRY]);
+        assert_eq!(
+            skirmish_mobile_kinds(6),
+            vec![
+                KIND_TANK,
+                KIND_TANK,
+                KIND_INFANTRY,
+                KIND_INFANTRY,
+                KIND_INFANTRY,
+                KIND_INFANTRY
+            ]
+        );
+        let ten = skirmish_mobile_kinds(10);
+        assert_eq!(ten.len(), 10);
+        assert_eq!(ten.iter().filter(|&&k| k == KIND_TANK).count(), 3);
+        assert_eq!(ten.iter().filter(|&&k| k == KIND_INFANTRY).count(), 7);
+        assert_eq!(skirmish_mobile_kinds(99).len(), 10);
+    }
+
+    #[test]
+    fn active_seats_require_cpu_and_keep_every_enabled_row() {
+        let mut setup = Setup::default();
+        for seat in &mut setup.rows {
+            seat.cpu = 0;
+        }
+        assert!(
+            active_skirmish_seats(&setup)
+                .unwrap_err()
+                .contains("at least one computer")
+        );
+
+        setup.rows[1].cpu = 1;
+        setup.rows[3].cpu = 2;
+        setup.rows[3].country = 9;
+        setup.rows[3].start = 4;
+        setup.rows[3].team = 2;
+        let seats = active_skirmish_seats(&setup).expect("cpus");
+        assert_eq!(seats.len(), 3);
+        assert_eq!(seats[0].0, 0);
+        assert_eq!(seats[1].0, 1);
+        assert_eq!(seats[2].0, 3);
+        assert_eq!(seats[2].1.country, 9);
+        assert_eq!(seats[2].1.team, 2);
+    }
+
+    #[test]
+    fn empty_seat_skips_side_one_and_maps_extra_cpu_to_side_four() {
+        let mut setup = Setup::default();
+        setup.rows[1].cpu = 0; // close first computer row
+        setup.rows[2].cpu = 1;
+        setup.rows[2].country = 4;
+        setup.rows[2].team = 0;
+        let seats = active_skirmish_seats(&setup).expect("skip empty");
+        assert_eq!(seats.len(), 2);
+        assert_eq!(seats[0].0, 0);
+        assert_eq!(seats[1].0, 2);
+        assert_eq!(Setup::side_for_row(seats[0].0), 0);
+        assert_eq!(Setup::side_for_row(seats[1].0), 4);
+
+        let list = skirmish_seat_list(&setup).expect("seats");
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].side, 0);
+        assert_eq!(list[0].cpu, 0);
+        assert_eq!(list[1].side, 4);
+        assert_eq!(list[1].cpu, 1);
+        assert_eq!(list[1].team, 0);
+    }
+
+    #[test]
+    fn same_team_only_setup_is_rejected_with_clear_message() {
+        let mut setup = Setup::default();
+        setup.rows[0].team = 1;
+        setup.rows[1].cpu = 2;
+        setup.rows[1].team = 1;
+        let err = active_skirmish_seats(&setup).unwrap_err();
+        assert!(err.contains("hostile opponent"), "{err}");
+        assert!(err.contains("team"), "{err}");
+
+        // Ally computers plus one independent enemy remain legal.
+        setup.rows[2].cpu = 1;
+        setup.rows[2].team = 0;
+        let seats = active_skirmish_seats(&setup).expect("has enemy");
+        assert_eq!(seats.len(), 3);
+        let list = skirmish_seat_list(&setup).expect("list");
+        assert_eq!(list[0].team, 1);
+        assert_eq!(list[1].side, 1);
+        assert_eq!(list[1].team, 1);
+        assert_eq!(list[2].side, 4);
+        assert_eq!(list[2].team, 0);
+        assert!(setup.allied_to_player(1));
+        assert!(!setup.allied_to_player(4));
+    }
+
+    #[test]
+    fn skirmish_seat_list_distinguishes_cpu_and_preserves_raw_sides() {
+        let mut setup = Setup::default();
+        setup.rows[1].cpu = 3;
+        setup.rows[1].team = 0;
+        setup.rows[4].cpu = 1;
+        setup.rows[4].team = 2;
+        let list = skirmish_seat_list(&setup).expect("multi");
+        assert_eq!(list.len(), 3);
+        assert_eq!(list[0].side, 0);
+        assert_eq!(list[0].team, 0);
+        assert_eq!(list[0].cpu, 0);
+        assert_eq!(list[1].side, 1);
+        assert_eq!(list[1].team, 0);
+        assert_eq!(list[1].cpu, 3);
+        assert_eq!(list[2].side, 6); // row 4 → side 6
+        assert_eq!(list[2].team, 2);
+        assert_eq!(list[2].cpu, 1);
+    }
+
+    #[test]
+    fn start_origins_honour_fixed_slots_dedup_and_random_fill() {
+        let mut map = empty_map();
+        for id in 0..4u32 {
+            map.waypoints.insert(id, ((id as i32) * 10, 1));
+        }
+        let seats = [
+            (
+                0,
+                Seat {
+                    start: 1,
+                    ..Seat::default()
+                },
+            ),
+            (
+                1,
+                Seat {
+                    cpu: 1,
+                    start: 0,
+                    ..Seat::default()
+                },
+            ),
+            (
+                2,
+                Seat {
+                    cpu: 1,
+                    start: 3,
+                    ..Seat::default()
+                },
+            ),
+        ];
+        let origins = assign_start_origins(&map, &seats).expect("origins");
+        assert_eq!(origins[0], (0, 1)); // start 1 → wp0
+        assert_eq!(origins[2], (20, 1)); // start 3 → wp2
+        // Random seat takes the lowest free waypoint (wp1).
+        assert_eq!(origins[1], (10, 1));
+
+        let dup = [
+            (
+                0,
+                Seat {
+                    start: 2,
+                    ..Seat::default()
+                },
+            ),
+            (
+                1,
+                Seat {
+                    cpu: 1,
+                    start: 2,
+                    ..Seat::default()
+                },
+            ),
+        ];
+        let err = assign_start_origins(&map, &dup).unwrap_err();
+        assert!(err.contains("already taken"), "{err}");
+
+        let missing = [
+            (
+                0,
+                Seat {
+                    start: 8,
+                    ..Seat::default()
+                },
+            ),
+            (
+                1,
+                Seat {
+                    cpu: 1,
+                    start: 0,
+                    ..Seat::default()
+                },
+            ),
+        ];
+        let err = assign_start_origins(&map, &missing).unwrap_err();
+        assert!(err.contains("missing waypoint"), "{err}");
+
+        let crowded = [
+            (
+                0,
+                Seat {
+                    start: 0,
+                    ..Seat::default()
+                },
+            ),
+            (
+                1,
+                Seat {
+                    cpu: 1,
+                    start: 0,
+                    ..Seat::default()
+                },
+            ),
+            (
+                2,
+                Seat {
+                    cpu: 1,
+                    start: 0,
+                    ..Seat::default()
+                },
+            ),
+            (
+                3,
+                Seat {
+                    cpu: 1,
+                    start: 0,
+                    ..Seat::default()
+                },
+            ),
+            (
+                4,
+                Seat {
+                    cpu: 1,
+                    start: 0,
+                    ..Seat::default()
+                },
+            ),
+        ];
+        let err = assign_start_origins(&map, &crowded).unwrap_err();
+        assert!(err.contains("no free start"), "{err}");
+    }
+
+    #[test]
+    fn ini_to_sections_keeps_entry_order() {
+        let ini = Ini::parse(b"[Alpha]\nB=2\nA=1\n[Beta]\nZ=9\n").expect("ini");
+        let sections = ini_to_sections(&ini);
+        assert_eq!(
+            sections.get("Alpha").map(Vec::as_slice),
+            Some([("B".into(), "2".into()), ("A".into(), "1".into())].as_slice())
+        );
+        assert!(sections.contains_key("Beta"));
+    }
+
+    #[test]
+    fn formation_search_stays_near_pad_not_whole_map() {
+        let (x0, y0, x1, y1) = formation_search_bounds(20, 30, 4, 4, 200, 200);
+        assert_eq!((x0, y0), (20 - FORMATION_MAX, 30 - FORMATION_MAX));
+        assert_eq!(
+            (x1, y1),
+            (20 + 4 - 1 + FORMATION_MAX, 30 + 4 - 1 + FORMATION_MAX)
+        );
+        // Clipped to board edges.
+        let (cx0, cy0, cx1, cy1) = formation_search_bounds(0, 0, 4, 4, 8, 8);
+        assert_eq!((cx0, cy0), (0, 0));
+        assert!(cx1 < 8 && cy1 < 8);
+        assert!(cx1 <= 4 - 1 + FORMATION_MAX);
+    }
+
+    #[test]
+    fn formation_dir8_covers_eight_compass_wedges() {
+        assert_eq!(formation_dir8(5, 0), 0); // E
+        assert_eq!(formation_dir8(4, 4), 1); // SE
+        assert_eq!(formation_dir8(0, 5), 2); // S
+        assert_eq!(formation_dir8(-4, 4), 3); // SW
+        assert_eq!(formation_dir8(-5, 0), 4); // W
+        assert_eq!(formation_dir8(-4, -4), 5); // NW
+        assert_eq!(formation_dir8(0, -5), 6); // N
+        assert_eq!(formation_dir8(4, -4), 7); // NE
+        assert_eq!(formation_pad_center(10, 20, 4, 4), (12, 22));
+        assert_eq!(formation_pad_center(10, 20, 5, 3), (12, 21));
+    }
+
+    #[test]
+    fn formation_slots_disperse_across_directions_not_one_diagonal() {
+        let occupied = HashSet::new();
+        let open = |_x: i32, _y: i32| false;
+        let bx = 16;
+        let by = 16;
+        let fw = 4;
+        let fh = 4;
+        let (cx, cy) = formation_pad_center(bx, by, fw, fh);
+        let need = 8;
+        let spots = select_formation_slots((64, 64), (bx, by), &occupied, need, (fw, fh), open);
+        assert_eq!(spots.len(), need);
+
+        let mut dirs = HashSet::new();
+        for &(x, y) in &spots {
+            let dist = chebyshev_to_footprint(x, y, bx, by, fw, fh);
+            assert!(
+                (FORMATION_MIN..=FORMATION_MAX).contains(&dist),
+                "slot {x},{y} dist {dist} outside ring"
+            );
+            dirs.insert(formation_dir8(x - cx, y - cy));
+        }
+        assert_eq!(
+            dirs.len(),
+            8,
+            "prefer eight distinct directions, got {dirs:?}"
+        );
+
+        // Old sort-by-(dist,y,x) collapsed onto one diagonal edge; refuse that.
+        let d0 = spots[0].0 - spots[0].1;
+        let s0 = spots[0].0 + spots[0].1;
+        let all_main = spots.iter().all(|&(x, y)| x - y == d0);
+        let all_anti = spots.iter().all(|&(x, y)| x + y == s0);
+        assert!(
+            !all_main && !all_anti,
+            "slots must not lie on one straight diagonal: {spots:?}"
+        );
+
+        // Classic 2 tanks + 4 infantry: six headcount, first two (vehicles) apart.
+        let six = select_formation_slots((64, 64), (bx, by), &occupied, 6, (fw, fh), open);
+        assert_eq!(six.len(), 6);
+        let tank_a = formation_dir8(six[0].0 - cx, six[0].1 - cy);
+        let tank_b = formation_dir8(six[1].0 - cx, six[1].1 - cy);
+        assert_ne!(tank_a, tank_b, "starting vehicles share a direction");
+        let mut infantry_dirs = HashSet::new();
+        for &(x, y) in &six[2..] {
+            infantry_dirs.insert(formation_dir8(x - cx, y - cy));
+        }
+        assert!(
+            infantry_dirs.len() >= 3,
+            "infantry squad should fan out, got {infantry_dirs:?}"
+        );
+    }
+
+    #[test]
+    fn formation_slots_skip_blocked_occupied_and_stay_deterministic() {
+        let mut occupied = HashSet::new();
+        // Block the natural east pick at dist 3 from a 4x4 pad at (16,16):
+        // pad covers [16..=19]×[16..=19]; east ring starts at x=22.
+        occupied.insert(cell_key(22, 17));
+        occupied.insert(cell_key(22, 18));
+        let blocked_cells: HashSet<(i32, i32)> =
+            [(22, 16), (23, 17), (24, 18)].into_iter().collect();
+        let is_blocked = |x: i32, y: i32| blocked_cells.contains(&(x, y));
+
+        let a = select_formation_slots((48, 48), (16, 16), &occupied, 6, (4, 4), is_blocked);
+        let b = select_formation_slots((48, 48), (16, 16), &occupied, 6, (4, 4), is_blocked);
+        assert_eq!(a, b, "deterministic");
+        assert_eq!(a.len(), 6);
+        for &(x, y) in &a {
+            assert!(!occupied.contains(&cell_key(x, y)));
+            assert!(!blocked_cells.contains(&(x, y)));
+            assert!((0..48).contains(&x) && (0..48).contains(&y));
+            let dist = chebyshev_to_footprint(x, y, 16, 16, 4, 4);
+            assert!((FORMATION_MIN..=FORMATION_MAX).contains(&dist));
+        }
+
+        // Tiny board: never walks off-map; may return fewer than requested.
+        let tight =
+            select_formation_slots((6, 6), (1, 1), &HashSet::new(), 8, (2, 2), |_x, _y| false);
+        assert!(tight.len() <= 8);
+        for &(x, y) in &tight {
+            assert!((0..6).contains(&x) && (0..6).contains(&y));
+        }
+    }
+
+    #[test]
+    fn formation_slots_zero_need_and_full_block_are_empty() {
+        assert!(
+            select_formation_slots((32, 32), (8, 8), &HashSet::new(), 0, (4, 4), |_, _| false)
+                .is_empty()
+        );
+        let none =
+            select_formation_slots((32, 32), (8, 8), &HashSet::new(), 4, (4, 4), |_, _| true);
+        assert!(none.is_empty());
+    }
+
+    #[test]
+    fn skirmish_opens_as_faction_mcv_for_player_and_extra_seats() {
+        // Slider 0: escorts empty; each seat still registers a faction MCV.
+        assert!(skirmish_mobile_kinds(0).is_empty());
+        assert_eq!(DEPLOY_ANCHOR_OFFSET, 1);
+
+        let mut units = Vec::new();
+        let mut types = BTreeMap::new();
+        let mut next_id = 1u32;
+
+        // Human (side 0, Allied) + skipped first CPU row + extra seat (side 4, Soviet).
+        // Start coords are the MCV cell itself — no +1,+1 shift.
+        register_skirmish_mcv(&mut units, &mut types, &mut next_id, 0, 0, (10, 20));
+        register_skirmish_mcv(&mut units, &mut types, &mut next_id, 4, 1, (40, 50));
+        register_skirmish_mcv(&mut units, &mut types, &mut next_id, 5, 2, (7, 9));
+
+        assert_eq!(units.len(), 3);
+        assert_eq!(units[0].side, 0);
+        assert_eq!(units[0].kind, KIND_TANK);
+        assert_eq!((units[0].x, units[0].y), (10, 20));
+        assert_eq!(units[0].hp, HP_TANK);
+        assert_eq!(types.get("1").map(String::as_str), Some("AMCV"));
+
+        assert_eq!(units[1].side, 4);
+        assert_eq!(units[1].kind, KIND_TANK);
+        assert_eq!((units[1].x, units[1].y), (40, 50));
+        assert_eq!(types.get("2").map(String::as_str), Some("SMCV"));
+
+        assert_eq!(units[2].side, 5);
+        assert_eq!((units[2].x, units[2].y), (7, 9));
+        assert_eq!(types.get("3").map(String::as_str), Some("PCV"));
+
+        // Never open as a pre-built construction yard.
+        for tid in types.values() {
+            assert!(
+                matches!(tid.as_str(), "AMCV" | "SMCV" | "PCV"),
+                "expected MCV type, got {tid}"
+            );
+            assert!(!matches!(tid.as_str(), "GACNST" | "NACNST" | "YACNST"));
+        }
+        for fac in 0..=2u8 {
+            let kit = faction_kit(fac);
+            assert_ne!(kit.mcv, kit.base);
+        }
+    }
+
+    #[test]
+    fn mcv_pad_top_left_uses_offset_and_stays_in_bounds() {
+        assert_eq!(mcv_pad_top_left(10, 20), (9, 19));
+        assert_eq!(mcv_pad_top_left(1, 1), (0, 0));
+        assert_eq!(mcv_pad_top_left(0, 0), (0, 0));
+        assert_eq!(mcv_pad_top_left(0, 5), (0, 4));
+    }
+
+    #[test]
+    fn legal_origin_allows_start_when_neighbours_blocked() {
+        let origin = (5, 5);
+        let blocked: HashSet<(i32, i32)> = [
+            (4, 4),
+            (4, 5),
+            (4, 6),
+            (5, 4),
+            (5, 6),
+            (6, 4),
+            (6, 5),
+            (6, 6),
+        ]
+        .into_iter()
+        .collect();
+        let is_blocked = |x: i32, y: i32| blocked.contains(&(x, y));
+        assert!(skirmish_origin_legal(32, 32, origin, is_blocked));
+        assert!(!skirmish_origin_legal(32, 32, (4, 4), is_blocked));
+        assert!(!skirmish_origin_legal(32, 32, (-1, 0), |_, _| false));
+        assert!(!skirmish_origin_legal(8, 8, (8, 0), |_, _| false));
+
+        let mut occupied = HashSet::new();
+        occupied.insert(cell_key(origin.0, origin.1));
+        // Full pad around MCV−1 is blocked → escorts skip; origin itself stays legal.
+        assert!(!mcv_pad_clear(
+            (32, 32),
+            mcv_pad_top_left(origin.0, origin.1),
+            (4, 4),
+            origin,
+            &occupied,
+            is_blocked,
+        ));
+        // Illegal origin must not invent a substitute cell.
+        assert!(!skirmish_origin_legal(32, 32, (5, 4), is_blocked));
+        assert_eq!(mcv_pad_top_left(5, 4), (4, 3)); // helper only; spawn path rejects
+    }
+
+    #[test]
+    fn escort_pad_clear_keeps_other_seat_mcv_starts_reserved() {
+        let a = (10, 10);
+        let b = (12, 11); // inside A's 4x4 pad at (9,9)
+        let mut occupied = HashSet::new();
+        occupied.insert(cell_key(a.0, a.1));
+        occupied.insert(cell_key(b.0, b.1));
+        let open = |_x: i32, _y: i32| false;
+        assert!(
+            !mcv_pad_clear(
+                (64, 64),
+                mcv_pad_top_left(a.0, a.1),
+                (4, 4),
+                a,
+                &occupied,
+                open
+            ),
+            "other seat MCV start inside pad must block reservation"
+        );
+        // Isolated seat with free pad still reserves.
+        let c = (30, 30);
+        occupied.insert(cell_key(c.0, c.1));
+        assert!(mcv_pad_clear(
+            (64, 64),
+            mcv_pad_top_left(c.0, c.1),
+            (4, 4),
+            c,
+            &occupied,
+            open
+        ));
+    }
+}

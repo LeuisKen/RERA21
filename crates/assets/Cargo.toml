@@ -12,6 +12,12 @@ workspace = true
 [dependencies]
 glam.workspace = true
 gltf = { version = "1.4.1", default-features = false, features = ["utils"] }
+base64 = "0.22"
+crc32fast = "1.5"
+blowfish = "0.9.1"
+num-bigint = "0.4"
+lzokay = { version = "2.0.1", default-features = false, features = ["decompress"] }
+png = "0.18"
 
 [dev-dependencies]
 serde_json = "1"

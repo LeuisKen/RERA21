@@ -4,6 +4,11 @@ use rera21_profiles::{Catalog, GameModule, classic};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, value::RawValue};
 
+pub mod battle;
+pub mod clock;
+pub mod mission;
+pub mod rules;
+
 #[cfg(target_arch = "wasm32")]
 mod wasm;
 

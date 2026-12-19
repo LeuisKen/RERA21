@@ -1,0 +1,54 @@
+//! rera21-desktop binary entry: native shell only; wasm32 is explicitly unsupported.
+
+#[cfg(not(target_arch = "wasm32"))]
+mod art;
+#[cfg(not(target_arch = "wasm32"))]
+mod bottom;
+#[cfg(not(target_arch = "wasm32"))]
+mod campaign;
+#[cfg(not(target_arch = "wasm32"))]
+mod canvas;
+#[cfg(not(target_arch = "wasm32"))]
+mod config;
+#[cfg(not(target_arch = "wasm32"))]
+mod decor;
+#[cfg(not(target_arch = "wasm32"))]
+mod fog;
+#[cfg(not(target_arch = "wasm32"))]
+mod game;
+#[cfg(not(target_arch = "wasm32"))]
+mod hud;
+#[cfg(not(target_arch = "wasm32"))]
+mod input;
+#[cfg(not(target_arch = "wasm32"))]
+mod library;
+#[cfg(not(target_arch = "wasm32"))]
+mod menu;
+#[cfg(not(target_arch = "wasm32"))]
+mod motion;
+#[cfg(not(target_arch = "wasm32"))]
+mod pips;
+#[cfg(not(target_arch = "wasm32"))]
+mod platform;
+#[cfg(not(target_arch = "wasm32"))]
+mod present;
+#[cfg(not(target_arch = "wasm32"))]
+mod scenario;
+#[cfg(not(target_arch = "wasm32"))]
+mod scene;
+#[cfg(not(target_arch = "wasm32"))]
+mod terrain;
+
+#[cfg(not(target_arch = "wasm32"))]
+fn main() {
+    if let Err(err) = config::Config::parse().and_then(platform::run) {
+        eprintln!("{err}");
+        std::process::exit(1);
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn main() {
+    eprintln!("rera21-desktop does not support the wasm32 target");
+    std::process::exit(1);
+}

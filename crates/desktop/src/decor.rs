@@ -1,0 +1,3328 @@
+//! Map overlays, terrain objects, and neutral structures.
+//!
+//! OverlayTypes plus rules(md)/art(md), theater SHP with overlay/iso/unit/anim
+//! palettes, pre-cached frames (keyed by file + palette), and cell-bucket culling.
+//! Missing art is skipped (never invented); load never panics.
+
+mod lighting;
+
+use crate::canvas::{Canvas, Image};
+use crate::library::Library;
+use crate::terrain::Terrain;
+use lighting::{Lamps, draw_lamps, is_invisible_in_game, is_pure_lightpost};
+use rera21_assets::ini::Ini;
+use rera21_assets::pal::Palette;
+use rera21_assets::shp::Shp;
+use rera21_match::battle::BattleResponse;
+use std::collections::{HashMap, HashSet};
+
+const VIEW_W: i32 = 1112;
+const VIEW_H: i32 = 960;
+const ORIGIN_X: i32 = 556;
+const ORIGIN_Y: i32 = 480;
+const VIEW_PAD: i32 = 160;
+const CELL_BUCKET: i32 = 16;
+/// Soft black shadow cover over terrain (~0.55 of 255).
+const SHADOW_COVER: u8 = 140;
+/// Standard ore/gem body frames prewarmed per SHP+palette (0..=11).
+const ORE_PREWARM_LAST: usize = 11;
+
+const BRIDGE_LOW_WOOD: (i32, i32) = (74, 99);
+const BRIDGE_LOW_CONCRETE: (i32, i32) = (205, 230);
+const BRIDGE_HIGH_CONCRETE: (i32, i32) = (24, 25);
+const BRIDGE_HIGH_WOOD: (i32, i32) = (237, 238);
+const BRIDGE_PLACEHOLDERS: [i32; 4] = [100, 101, 231, 232];
+
+const ORE_CRUENTUS: (i32, i32) = (27, 38);
+const ORE_RIPARIUS: (i32, i32) = (102, 127);
+const ORE_VINIFERA: (i32, i32) = (127, 146);
+const ORE_ABOREUS: (i32, i32) = (147, 166);
+
+struct TheaterSpec {
+    iso: &'static str,
+    overlay: &'static str,
+    unit: &'static str,
+    lib: &'static str,
+    ext: &'static str,
+    new_theater: char,
+}
+
+#[derive(Clone, Copy)]
+enum Kind {
+    Overlay,
+    Terrain,
+    Building,
+}
+
+struct ObjectArt {
+    image: String,
+    theater: bool,
+    terrain_palette: bool,
+    should_use_cell_drawer: bool,
+    anim_palette: bool,
+    alt_palette: bool,
+    custom_palette: Option<String>,
+    has_shadow: bool,
+    foundation: String,
+}
+
+struct DrawItem {
+    /// Fractional cell for projection (bridge / foundation centers).
+    rx: f64,
+    ry: f64,
+    /// Integer cell for depleted checks and bucket keys.
+    cell_rx: i32,
+    cell_ry: i32,
+    depth: f64,
+    shadow_start: usize,
+    /// 0.5 low bridge, 0.75 default HUD lift.
+    anchor_y: f64,
+    ore: bool,
+    /// Cleared by `apply_ore_update(..., None)`; ignored when not ore.
+    ore_gone: bool,
+    /// Index into `Decor::ore_sheets` for ore/gem body sequences; `usize::MAX` = none.
+    ore_sheet: usize,
+    /// Index into `frames` for the body sprite; `usize::MAX` = missing.
+    body: usize,
+    /// Optional shadow mask index in `frames`.
+    shadow: usize,
+}
+
+/// Pre-loaded map decor sprites (ore/gems, trees/rocks, neutral buildings).
+#[derive(Default)]
+pub struct Decor {
+    items: Vec<DrawItem>,
+    buckets: HashMap<(i32, i32), Vec<usize>>,
+    frames: Vec<Image>,
+    /// Shared ore/gem body frame ids; cells store an index into this table.
+    ore_sheets: Vec<Vec<usize>>,
+    max_z: u8,
+    /// Ground lamps from all Structures (including pure / invisible posts).
+    lamps: Lamps,
+}
+
+impl Decor {
+    /// Resolve OverlayTypes / Terrain / neutral Structures into cached frames.
+    /// Soft-fails on missing theater, palette, or SHP — never panics or invents art.
+    pub fn load(lib: &Library, profile: &str, land: &Terrain, ini: &Ini) -> Self {
+        let profile = normalize_profile(profile);
+        let theater_key = land.map.theater.trim().to_ascii_lowercase();
+        let Some(theater) = resolve_theater(&theater_key, profile) else {
+            return Self::default();
+        };
+        let theater = &theater;
+
+        let rules = load_ini_chain(
+            lib,
+            if profile == "ra2" {
+                &["rules.ini", "rulesmd.ini"]
+            } else {
+                &["rulesmd.ini", "rules.ini"]
+            },
+        );
+        let art_ini = load_ini_chain(
+            lib,
+            if profile == "ra2" {
+                &["art.ini", "artmd.ini"]
+            } else {
+                &["artmd.ini", "art.ini"]
+            },
+        );
+
+        // Load real palette files on demand; never invent substitute colors.
+        let unit_pal_name = resolve_unit_palette_name(lib, theater);
+        let mut palettes: HashMap<String, Palette> = HashMap::new();
+
+        let overlay_names = build_overlay_names(&rules);
+        let mut items: Vec<DrawItem> = Vec::new();
+        let mut frame_index: HashMap<String, usize> = HashMap::new();
+        let mut frames: Vec<Image> = Vec::new();
+        let mut shp_cache: HashMap<String, Vec<u8>> = HashMap::new();
+        let mut ore_sheets: Vec<Vec<usize>> = Vec::new();
+        let mut ore_sheet_keys: HashMap<String, usize> = HashMap::new();
+
+        for overlay in &land.map.overlays {
+            let rx = overlay.rx;
+            let ry = overlay.ry;
+            let id = i32::from(overlay.id);
+            let data = i32::from(overlay.data);
+
+            if is_bridge_placeholder(id) {
+                continue;
+            }
+
+            if is_low_bridge(id) || is_high_bridge(id) {
+                let type_name = overlay_names.get(&id).cloned().unwrap_or_default();
+                if type_name.is_empty() {
+                    continue;
+                }
+                let rules_fields = section_map(&rules, &type_name);
+                let art = resolve_object_art(&art_ini, &type_name, Kind::Overlay, &rules_fields);
+                let foundation = foundation_for_bridge(id, &art.foundation);
+                let low = is_low_bridge(id);
+                if !should_draw_bridge_piece(id, data) {
+                    continue;
+                }
+                let Some(shp) = resolve_shp(lib, &art, theater) else {
+                    continue;
+                };
+                let pal_name = resolve_palette_name(
+                    theater,
+                    &unit_pal_name,
+                    &art,
+                    &rules_fields,
+                    Kind::Overlay,
+                );
+                let Some(pal) = cached_palette(lib, &pal_name, &mut palettes) else {
+                    continue;
+                };
+                let frame = if low { 1 } else { data.max(0) as usize };
+                let shadow_hint: i32 = if low { 0 } else { -1 };
+                let (body, shadow, shadow_start) = warm_item(
+                    lib,
+                    &shp,
+                    frame,
+                    shadow_hint,
+                    None,
+                    art.has_shadow,
+                    &pal_name,
+                    pal,
+                    &mut shp_cache,
+                    &mut frame_index,
+                    &mut frames,
+                );
+                if body == usize::MAX {
+                    continue;
+                }
+                let (frx, fry) = if low {
+                    (f64::from(rx), f64::from(ry))
+                } else {
+                    (
+                        f64::from(rx) + f64::from(foundation.0 - 1) * 0.5,
+                        f64::from(ry) + f64::from(foundation.1 - 1) * 0.5,
+                    )
+                };
+                items.push(DrawItem {
+                    rx: frx,
+                    ry: fry,
+                    cell_rx: rx,
+                    cell_ry: ry,
+                    depth: f64::from(rx + ry) + if is_high_bridge(id) { 0.5 } else { 0.25 },
+                    shadow_start,
+                    anchor_y: if low { 0.5 } else { 0.75 },
+                    ore: false,
+                    ore_gone: false,
+                    ore_sheet: usize::MAX,
+                    body,
+                    shadow,
+                });
+                continue;
+            }
+
+            let Some(type_name) = overlay_names.get(&id).cloned() else {
+                continue;
+            };
+            if type_name.is_empty() {
+                continue;
+            }
+            let rules_fields = section_map(&rules, &type_name);
+            let is_wall = flag_yes(rules_fields.get("Wall")) || flag_yes(rules_fields.get("wall"));
+            let gem = is_gem_overlay(id);
+            let ore = is_ore_overlay(id);
+            if !is_wall && !gem && !ore {
+                continue;
+            }
+            // TODO(compat): drop Tiberium when a Terrain object shares the cell once
+            // sim exposes that overlap; do not delete resources from decor alone.
+            let tiberium =
+                flag_yes(rules_fields.get("Tiberium")) || flag_yes(rules_fields.get("tiberium"));
+            let (art, art_rules) = resolve_tiberium_pattern_art(
+                lib,
+                theater,
+                &art_ini,
+                &overlay_names,
+                &rules,
+                id,
+                rx,
+                ry,
+                land.map.width as i32,
+                &type_name,
+                &rules_fields,
+                tiberium,
+            );
+            let Some(shp) = resolve_shp(lib, &art, theater) else {
+                continue;
+            };
+            let pal_name =
+                resolve_palette_name(theater, &unit_pal_name, &art, &art_rules, Kind::Overlay);
+            let Some(pal) = cached_palette(lib, &pal_name, &mut palettes) else {
+                continue;
+            };
+            let damage_levels = if is_wall {
+                parse_positive_i32(art_rules.get("DamageLevels"))
+                    .or_else(|| parse_positive_i32(art_rules.get("damageLevels")))
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let wall_meta = if is_wall {
+                Some((damage_levels, art.has_shadow))
+            } else {
+                None
+            };
+            let is_ore_cell = gem || ore;
+            let (body, shadow, shadow_start, ore_sheet) = if is_ore_cell {
+                let (body, sheet) = warm_ore_sheet(
+                    lib,
+                    &shp,
+                    data.max(0) as usize,
+                    &pal_name,
+                    pal,
+                    &mut shp_cache,
+                    &mut frame_index,
+                    &mut frames,
+                    &mut ore_sheets,
+                    &mut ore_sheet_keys,
+                );
+                (body, usize::MAX, 0, sheet)
+            } else {
+                let (body, shadow, shadow_start) = warm_item(
+                    lib,
+                    &shp,
+                    data.max(0) as usize,
+                    0,
+                    wall_meta,
+                    art.has_shadow,
+                    &pal_name,
+                    pal,
+                    &mut shp_cache,
+                    &mut frame_index,
+                    &mut frames,
+                );
+                (body, shadow, shadow_start, usize::MAX)
+            };
+            if body == usize::MAX {
+                continue;
+            }
+            items.push(DrawItem {
+                rx: f64::from(rx),
+                ry: f64::from(ry),
+                cell_rx: rx,
+                cell_ry: ry,
+                depth: f64::from(rx + ry)
+                    + if is_wall {
+                        0.2
+                    } else if gem {
+                        0.08
+                    } else {
+                        0.05
+                    },
+                shadow_start,
+                anchor_y: 0.75,
+                ore: is_ore_cell,
+                ore_gone: false,
+                ore_sheet,
+                body,
+                shadow,
+            });
+        }
+
+        if let Some(entries) = ini.section("Terrain") {
+            for (key, value) in entries {
+                let Ok(cell) = key.trim().parse::<i32>() else {
+                    continue;
+                };
+                let rx = ((cell % 1000) + 1000) % 1000;
+                let ry = cell.div_euclid(1000);
+                let type_name = value.trim();
+                if type_name.is_empty() {
+                    continue;
+                }
+                let rules_fields = rules_for_placed_type(&rules, ini, type_name);
+                let art = resolve_object_art(&art_ini, type_name, Kind::Terrain, &rules_fields);
+                let Some(shp) = resolve_shp(lib, &art, theater) else {
+                    continue;
+                };
+                let pal_name = resolve_palette_name(
+                    theater,
+                    &unit_pal_name,
+                    &art,
+                    &rules_fields,
+                    Kind::Terrain,
+                );
+                let Some(pal) = cached_palette(lib, &pal_name, &mut palettes) else {
+                    continue;
+                };
+                let shadow_hint: i32 = if art.has_shadow { -1 } else { 0 };
+                let (body, shadow, shadow_start) = warm_item(
+                    lib,
+                    &shp,
+                    0,
+                    shadow_hint,
+                    None,
+                    art.has_shadow,
+                    &pal_name,
+                    pal,
+                    &mut shp_cache,
+                    &mut frame_index,
+                    &mut frames,
+                );
+                if body == usize::MAX {
+                    continue;
+                }
+                items.push(DrawItem {
+                    rx: f64::from(rx),
+                    ry: f64::from(ry),
+                    cell_rx: rx,
+                    cell_ry: ry,
+                    depth: f64::from(rx + ry) + 0.3,
+                    shadow_start,
+                    anchor_y: 0.75,
+                    ore: false,
+                    ore_gone: false,
+                    ore_sheet: usize::MAX,
+                    body,
+                    shadow,
+                });
+            }
+        }
+
+        let mut lamps = Lamps::default();
+        if let Some(entries) = ini.section("Structures") {
+            for (_, value) in entries {
+                let fields: Vec<&str> = value.split(',').map(|s| s.trim()).collect();
+                if fields.len() < 5 {
+                    continue;
+                }
+                let owner = fields[0];
+                let type_name = fields[1];
+                if type_name.is_empty() {
+                    continue;
+                }
+                let rx = parse_i32(fields[3]);
+                let ry = parse_i32(fields[4]);
+                // Lights first for every Structures row (merge map overrides), then model.
+                let rules_fields = rules_for_placed_type(&rules, ini, type_name);
+                let art = resolve_object_art(&art_ini, type_name, Kind::Building, &rules_fields);
+                let foundation = parse_foundation(&art.foundation);
+                let frx = f64::from(rx) + f64::from(foundation.0 - 1) * 0.5;
+                let fry = f64::from(ry) + f64::from(foundation.1 - 1) * 0.5;
+                lamps.push_from_rules(&rules_fields, frx, fry);
+
+                let hide_model = is_invisible_in_game(&rules_fields)
+                    || is_pure_lightpost(&rules_fields, type_name);
+                if hide_model {
+                    continue;
+                }
+                // Live side-3 entity already owns this anchor — skip static SHP ghost.
+                if land.site_size(rx, ry).is_some() {
+                    continue;
+                }
+                if !is_neutral_owner(owner) {
+                    // Player / enemy campaign structures are battle units — skip duplicate art.
+                    continue;
+                }
+                let Some(shp) = resolve_shp(lib, &art, theater) else {
+                    continue;
+                };
+                let pal_name = resolve_palette_name(
+                    theater,
+                    &unit_pal_name,
+                    &art,
+                    &rules_fields,
+                    Kind::Building,
+                );
+                let Some(pal) = cached_palette(lib, &pal_name, &mut palettes) else {
+                    continue;
+                };
+                let shadow_hint: i32 = if art.has_shadow { -1 } else { 0 };
+                let (body, shadow, shadow_start) = warm_item(
+                    lib,
+                    &shp,
+                    0,
+                    shadow_hint,
+                    None,
+                    art.has_shadow,
+                    &pal_name,
+                    pal,
+                    &mut shp_cache,
+                    &mut frame_index,
+                    &mut frames,
+                );
+                if body == usize::MAX {
+                    continue;
+                }
+                items.push(DrawItem {
+                    rx: frx,
+                    ry: fry,
+                    cell_rx: rx,
+                    cell_ry: ry,
+                    depth: f64::from(rx + ry + foundation.0 + foundation.1),
+                    shadow_start,
+                    anchor_y: 0.75,
+                    ore: false,
+                    ore_gone: false,
+                    ore_sheet: usize::MAX,
+                    body,
+                    shadow,
+                });
+            }
+        }
+
+        items.sort_by(|a, b| {
+            a.depth
+                .partial_cmp(&b.depth)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(a.cell_rx.cmp(&b.cell_rx))
+                .then(a.cell_ry.cmp(&b.cell_ry))
+        });
+
+        let mut buckets: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
+        for (i, item) in items.iter().enumerate() {
+            buckets
+                .entry(bucket_key(item.cell_rx, item.cell_ry))
+                .or_default()
+                .push(i);
+        }
+
+        let max_z = land_max_z(land);
+        Self {
+            items,
+            buckets,
+            frames,
+            ore_sheets,
+            max_z,
+            lamps,
+        }
+    }
+
+    /// Switch ore/gem body frame at `(x, y)` from a prewarmed SHP+palette sheet.
+    /// `Some(0)` still draws; `None` hides ore on that cell only. No disk I/O.
+    pub fn apply_ore_update(&mut self, x: i32, y: i32, frame: Option<u8>) {
+        let Self {
+            buckets,
+            items,
+            ore_sheets,
+            ..
+        } = self;
+        let Some(bucket) = buckets.get(&bucket_key(x, y)) else {
+            return;
+        };
+        for &idx in bucket {
+            let item = &mut items[idx];
+            if !item.ore || item.cell_rx != x || item.cell_ry != y {
+                continue;
+            }
+            match frame {
+                None => {
+                    item.ore_gone = true;
+                }
+                Some(f) => {
+                    item.ore_gone = false;
+                    let sheet_id = item.ore_sheet;
+                    if sheet_id == usize::MAX {
+                        continue;
+                    }
+                    let Some(sheet) = ore_sheets.get(sheet_id) else {
+                        continue;
+                    };
+                    if sheet.is_empty() {
+                        continue;
+                    }
+                    let fi = usize::from(f).min(sheet.len() - 1);
+                    item.body = sheet[fi];
+                }
+            }
+        }
+    }
+
+    /// Blit visible decor. Ore/gem cells listed in `state.depleted` are skipped.
+    /// Ground lamps still run when `items` is empty.
+    pub fn draw(&self, c: &mut Canvas, land: &Terrain, cam: (i32, i32), state: &BattleResponse) {
+        if !self.items.is_empty() {
+            let depleted = depleted_cells(state);
+            let range = cell_range_for_view(cam, self.max_z);
+            let left = -VIEW_PAD;
+            let right = VIEW_W + VIEW_PAD;
+            let top = -VIEW_PAD;
+            let bottom = VIEW_H + VIEW_PAD;
+            let bx0 = floor_div(range.0, CELL_BUCKET);
+            let bx1 = floor_div(range.1, CELL_BUCKET);
+            let by0 = floor_div(range.2, CELL_BUCKET);
+            let by1 = floor_div(range.3, CELL_BUCKET);
+
+            let mut visible: Vec<usize> = Vec::new();
+            for by in by0..=by1 {
+                for bx in bx0..=bx1 {
+                    let Some(bucket) = self.buckets.get(&(bx, by)) else {
+                        continue;
+                    };
+                    for &idx in bucket {
+                        let item = &self.items[idx];
+                        if item.cell_rx < range.0
+                            || item.cell_rx > range.1
+                            || item.cell_ry < range.2
+                            || item.cell_ry > range.3
+                        {
+                            continue;
+                        }
+                        if item.ore
+                            && (item.ore_gone || depleted.contains(&(item.cell_rx, item.cell_ry)))
+                        {
+                            continue;
+                        }
+                        let (wx, wy) = project_point(land, item.rx, item.ry);
+                        let sx = wx - cam.0 + ORIGIN_X;
+                        let sy = wy - cam.1 + ORIGIN_Y;
+                        if sx < left || sx > right || sy < top || sy > bottom {
+                            continue;
+                        }
+                        visible.push(idx);
+                    }
+                }
+            }
+            visible.sort_by(|&a, &b| {
+                let ia = &self.items[a];
+                let ib = &self.items[b];
+                ia.depth
+                    .partial_cmp(&ib.depth)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then(ia.cell_rx.cmp(&ib.cell_rx))
+                    .then(ia.cell_ry.cmp(&ib.cell_ry))
+            });
+
+            for idx in visible {
+                let item = &self.items[idx];
+                if item.body >= self.frames.len() {
+                    continue;
+                }
+                let body = &self.frames[item.body];
+                let (wx, wy) = project_point(land, item.rx, item.ry);
+                let sx = wx - cam.0 + ORIGIN_X;
+                let sy = wy - cam.1 + ORIGIN_Y;
+                let dw = body.w as i32;
+                let dh = body.h as i32;
+                let dx = sx - dw / 2;
+                let dy = sy - ((dh as f64) * item.anchor_y).round() as i32;
+                if dx + dw < 0 || dy + dh < 0 || dx > VIEW_W || dy > VIEW_H {
+                    continue;
+                }
+                if item.shadow_start > 0 && item.shadow < self.frames.len() {
+                    blit_shadow(c, &self.frames[item.shadow], dx, dy);
+                }
+                c.blit(body, dx, dy);
+            }
+        }
+        self.draw_lights(c, land, cam);
+    }
+
+    /// Paint cached ground lamps into the battle viewport (not the HUD strip).
+    pub fn draw_lights(&self, c: &mut Canvas, land: &Terrain, cam: (i32, i32)) {
+        draw_lamps(&self.lamps, c, land, cam);
+    }
+}
+
+fn land_max_z(_land: &Terrain) -> u8 {
+    // `Terrain` keeps max_z private; a modest pad covers typical overlays.
+    8
+}
+
+fn depleted_cells(state: &BattleResponse) -> HashSet<(i32, i32)> {
+    match state {
+        BattleResponse::State { depleted, .. } => depleted.iter().map(|c| (c[0], c[1])).collect(),
+        BattleResponse::Error { .. } => HashSet::new(),
+    }
+}
+
+fn normalize_profile(profile: &str) -> &'static str {
+    if profile.eq_ignore_ascii_case("ra2") {
+        "ra2"
+    } else {
+        "yuri"
+    }
+}
+
+fn resolve_theater(theater: &str, profile: &str) -> Option<TheaterSpec> {
+    let spec = match theater {
+        "temperate" => TheaterSpec {
+            iso: "isotem.pal",
+            overlay: "temperat.pal",
+            unit: "unittem.pal",
+            lib: "libtem.pal",
+            ext: ".tem",
+            new_theater: 't',
+        },
+        "snow" => TheaterSpec {
+            iso: "isosno.pal",
+            overlay: "snow.pal",
+            unit: "unitsno.pal",
+            lib: "libsno.pal",
+            ext: ".sno",
+            new_theater: 'a',
+        },
+        "urban" => TheaterSpec {
+            iso: "isourb.pal",
+            overlay: "urban.pal",
+            unit: "uniturb.pal",
+            lib: "liburb.pal",
+            ext: ".urb",
+            new_theater: 'u',
+        },
+        "newurban" if profile == "yuri" => TheaterSpec {
+            iso: "isoubn.pal",
+            overlay: "urbann.pal",
+            unit: "unitubn.pal",
+            lib: "libubn.pal",
+            ext: ".ubn",
+            new_theater: 'n',
+        },
+        "desert" if profile == "yuri" => TheaterSpec {
+            iso: "isodes.pal",
+            overlay: "desert.pal",
+            unit: "unitdes.pal",
+            lib: "libdes.pal",
+            ext: ".des",
+            new_theater: 'd',
+        },
+        "lunar" if profile == "yuri" => TheaterSpec {
+            iso: "isolun.pal",
+            overlay: "lunar.pal",
+            unit: "unitlun.pal",
+            lib: "liblun.pal",
+            ext: ".lun",
+            new_theater: 'l',
+        },
+        _ => return None,
+    };
+    Some(spec)
+}
+
+fn load_ini_chain(lib: &Library, names: &[&str]) -> Ini {
+    for name in names {
+        if !lib.has(name) {
+            continue;
+        }
+        if let Ok(bytes) = lib.read(name) {
+            if let Ok(ini) = Ini::parse(&bytes) {
+                return ini;
+            }
+        }
+    }
+    Ini::default()
+}
+
+fn load_palette(lib: &Library, name: &str) -> Option<Palette> {
+    if !lib.has(name) {
+        return None;
+    }
+    let bytes = lib.read(name).ok()?;
+    Palette::parse(&bytes).ok()
+}
+
+/// Cache palettes by file name (not by cell). Missing files yield `None` —
+/// callers must skip rather than invent substitute colors.
+fn cached_palette<'a>(
+    lib: &Library,
+    name: &str,
+    cache: &'a mut HashMap<String, Palette>,
+) -> Option<&'a Palette> {
+    let key = name.to_ascii_lowercase();
+    if !cache.contains_key(&key) {
+        // TODO(compat): when the real palette file is absent, skip the sprite;
+        // do not synthesize a stand-in palette or silently reuse iso/unit.
+        let pal = load_palette(lib, name)?;
+        cache.insert(key.clone(), pal);
+    }
+    cache.get(&key)
+}
+
+fn resolve_unit_palette_name(lib: &Library, theater: &TheaterSpec) -> String {
+    let preferred = theater.unit;
+    if lib.has(preferred) {
+        return preferred.to_string();
+    }
+    if preferred != "unittem.pal" && lib.has("unittem.pal") {
+        return "unittem.pal".to_string();
+    }
+    preferred.to_string()
+}
+
+fn build_overlay_names(rules: &Ini) -> HashMap<i32, String> {
+    let mut map = HashMap::new();
+    let mut seen = HashSet::new();
+    let mut next = 0i32;
+    let Some(entries) = rules.section("OverlayTypes") else {
+        return map;
+    };
+    for (key, value) in entries {
+        if key.trim().parse::<i32>().is_err() {
+            continue;
+        }
+        let name = value.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let lower = name.to_ascii_lowercase();
+        if !seen.insert(lower) {
+            continue;
+        }
+        map.insert(next, name.to_string());
+        next = next.saturating_add(1);
+    }
+    map
+}
+
+fn section_map(ini: &Ini, name: &str) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    if let Some(entries) = ini.section(name) {
+        for (k, v) in entries {
+            out.insert(k.clone(), v.clone());
+        }
+    }
+    out
+}
+
+fn rules_for_placed_type(rules: &Ini, map: &Ini, type_name: &str) -> HashMap<String, String> {
+    let mut base = section_map(rules, type_name);
+    let local = section_map(map, type_name);
+    if local.is_empty() {
+        return base;
+    }
+    let mut index: HashMap<String, String> = HashMap::new();
+    for key in base.keys() {
+        index.insert(key.to_ascii_lowercase(), key.clone());
+    }
+    for (key, value) in local {
+        let lower = key.to_ascii_lowercase();
+        if let Some(existing) = index.get(&lower) {
+            base.insert(existing.clone(), value);
+        } else {
+            index.insert(lower, key.clone());
+            base.insert(key, value);
+        }
+    }
+    base
+}
+
+fn resolve_art_section_name(
+    art_ini: &Ini,
+    type_name: &str,
+    rules: &HashMap<String, String>,
+) -> String {
+    let mut queued = HashSet::new();
+    let mut candidates = Vec::new();
+    let mut push = |name: &str| {
+        let n = name.trim();
+        if n.is_empty() || eq_ignore(n, "none") || eq_ignore(n, "null") {
+            return;
+        }
+        let lower = n.to_ascii_lowercase();
+        if queued.insert(lower) {
+            candidates.push(n.to_string());
+        }
+    };
+    if let Some(img) = rules.get("Image").or_else(|| rules.get("image")) {
+        push(img);
+    }
+    push(type_name);
+
+    let mut chosen = type_name.trim().to_string();
+    for name in &candidates {
+        if art_ini.section(name).is_some() {
+            chosen = name.clone();
+            break;
+        }
+    }
+
+    let mut seen = HashSet::new();
+    seen.insert(chosen.to_ascii_lowercase());
+    let mut current = chosen;
+    loop {
+        let next = art_ini
+            .get(&current, "Image")
+            .or_else(|| art_ini.get(&current, "image"))
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if next.is_empty() || eq_ignore(&next, "none") || eq_ignore(&next, "null") {
+            break;
+        }
+        let lower = next.to_ascii_lowercase();
+        if !seen.insert(lower) {
+            break;
+        }
+        if art_ini.section(&next).is_none() {
+            break;
+        }
+        current = next;
+    }
+    current
+}
+
+fn resolve_object_art(
+    art_ini: &Ini,
+    type_name: &str,
+    _kind: Kind,
+    rules: &HashMap<String, String>,
+) -> ObjectArt {
+    let art_name = resolve_art_section_name(art_ini, type_name, rules);
+    let section = section_map(art_ini, &art_name);
+    let image = section
+        .get("Image")
+        .or_else(|| section.get("image"))
+        .or_else(|| rules.get("Image"))
+        .or_else(|| rules.get("image"))
+        .cloned()
+        .unwrap_or_else(|| art_name.clone());
+    let image = {
+        let t = image.trim();
+        if t.is_empty() {
+            type_name.to_string()
+        } else {
+            t.to_string()
+        }
+    };
+    // Theater extension only when Theater=yes; undeclared prefers .shp.
+    let theater = flag_yes(section.get("Theater")) || flag_yes(section.get("theater"));
+    let terrain_palette =
+        flag_yes(section.get("TerrainPalette")) || flag_yes(section.get("terrainPalette"));
+    let should_use_cell_drawer = flag_yes(section.get("ShouldUseCellDrawer"))
+        || flag_yes(section.get("shouldUseCellDrawer"));
+    let anim_palette = flag_yes(section.get("AnimPalette")) || flag_yes(section.get("animPalette"));
+    let alt_palette = flag_yes(section.get("AltPalette")) || flag_yes(section.get("altPalette"));
+    let custom_palette = section
+        .get("Palette")
+        .or_else(|| section.get("palette"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && !eq_ignore(s, "none") && !eq_ignore(s, "null"));
+    let has_shadow = !flag_no(section.get("Shadow"))
+        && !flag_no(section.get("HasShadow"))
+        && !flag_no(section.get("shadow"));
+    let foundation = section
+        .get("Foundation")
+        .or_else(|| section.get("foundation"))
+        .cloned()
+        .unwrap_or_else(|| "1x1".into());
+    ObjectArt {
+        image,
+        theater,
+        terrain_palette,
+        should_use_cell_drawer,
+        anim_palette,
+        alt_palette,
+        custom_palette,
+        has_shadow,
+        foundation,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TibType {
+    Riparius,
+    Cruentus,
+    Vinifera,
+    Aboreus,
+}
+
+/// Display cell from map cell: dx = rx - ry + width - 1, dy = rx + ry - width - 1.
+fn map_display_pos(rx: i32, ry: i32, map_width: i32) -> (i32, i32) {
+    let dx = rx - ry + map_width - 1;
+    let dy = rx + ry - map_width - 1;
+    (dx, dy)
+}
+
+/// Truncating (signed) remainder matching JS `%` on floats.
+fn trunc_rem(a: f64, b: f64) -> f64 {
+    a - (a / b).trunc() * b
+}
+
+/// OreSpread 12-variant offset via float half-cell rem + floor (JS-compatible).
+fn ore_spread_offset(dx: i32, dy: i32) -> i32 {
+    let dx = f64::from(dx);
+    let dy = f64::from(dy);
+    let term_y = trunc_rem(
+        trunc_rem((dy - 9.0) / 2.0, 12.0) * trunc_rem((dy - 8.0) / 2.0, 12.0),
+        12.0,
+    );
+    let term_x = trunc_rem(
+        trunc_rem((dx - 13.0) / 2.0, 12.0) * trunc_rem((dx - 12.0) / 2.0, 12.0),
+        12.0,
+    );
+    let floored = (term_y - term_x + 120_000.0).floor();
+    trunc_rem(floored, 12.0) as i32
+}
+
+/// ID 127 is Riparius first (range check order), then Vinifera would also cover it.
+fn get_overlay_tib_type(overlay_id: i32) -> Option<TibType> {
+    if in_range(overlay_id, ORE_RIPARIUS) {
+        Some(TibType::Riparius)
+    } else if in_range(overlay_id, ORE_CRUENTUS) {
+        Some(TibType::Cruentus)
+    } else if in_range(overlay_id, ORE_VINIFERA) {
+        Some(TibType::Vinifera)
+    } else if in_range(overlay_id, ORE_ABOREUS) {
+        Some(TibType::Aboreus)
+    } else {
+        None
+    }
+}
+
+fn ore_spread_overlay_id(tib: TibType, dx: i32, dy: i32) -> i32 {
+    let offset = ore_spread_offset(dx, dy);
+    match tib {
+        TibType::Riparius => ORE_RIPARIUS.0 + offset,
+        TibType::Cruentus => ORE_CRUENTUS.0 + offset,
+        TibType::Vinifera => ORE_VINIFERA.0 + offset,
+        TibType::Aboreus => ORE_ABOREUS.0 + offset,
+    }
+}
+
+/// For Tiberium=yes, pick the position-based pattern overlay; keep original when
+/// the replacement type or SHP is missing so ore never disappears.
+#[allow(clippy::too_many_arguments)]
+fn resolve_tiberium_pattern_art(
+    lib: &Library,
+    theater: &TheaterSpec,
+    art_ini: &Ini,
+    overlay_names: &HashMap<i32, String>,
+    rules: &Ini,
+    overlay_id: i32,
+    rx: i32,
+    ry: i32,
+    map_width: i32,
+    type_name: &str,
+    rules_fields: &HashMap<String, String>,
+    tiberium: bool,
+) -> (ObjectArt, HashMap<String, String>) {
+    let original = (
+        resolve_object_art(art_ini, type_name, Kind::Overlay, rules_fields),
+        rules_fields.clone(),
+    );
+    if !tiberium {
+        return original;
+    }
+    let Some(tib) = get_overlay_tib_type(overlay_id) else {
+        return original;
+    };
+    let (dx, dy) = map_display_pos(rx, ry, map_width);
+    let pattern_id = ore_spread_overlay_id(tib, dx, dy);
+    if pattern_id == overlay_id {
+        return original;
+    }
+    let Some(pat_name) = overlay_names.get(&pattern_id) else {
+        return original;
+    };
+    if pat_name.is_empty() {
+        return original;
+    }
+    let pat_rules = section_map(rules, pat_name);
+    let pat_art = resolve_object_art(art_ini, pat_name, Kind::Overlay, &pat_rules);
+    // Missing replacement art → keep original pattern/file.
+    if resolve_shp(lib, &pat_art, theater).is_none() {
+        return original;
+    }
+    (pat_art, pat_rules)
+}
+
+/// Palette file for an object, matching art/rules priority then type defaults.
+/// Overlay default is the theater overlay pal (not iso); walls / ore trees → unit.
+fn resolve_palette_name(
+    theater: &TheaterSpec,
+    unit_pal: &str,
+    art: &ObjectArt,
+    rules: &HashMap<String, String>,
+    kind: Kind,
+) -> String {
+    #[derive(Clone)]
+    enum Choice {
+        Iso,
+        Overlay,
+        Unit,
+        Anim,
+        Custom(String),
+    }
+
+    let mut choice: Option<Choice> = None;
+
+    if matches!(kind, Kind::Overlay)
+        && (flag_yes(rules.get("NoUseTileLandType")) || flag_yes(rules.get("noUseTileLandType")))
+    {
+        choice = Some(Choice::Iso);
+    }
+
+    if art.terrain_palette || art.should_use_cell_drawer {
+        choice = Some(Choice::Iso);
+    } else if art.anim_palette {
+        choice = Some(Choice::Anim);
+    } else if let Some(ref name) = art.custom_palette {
+        choice = Some(Choice::Custom(name.clone()));
+    }
+
+    if art.alt_palette {
+        choice = Some(Choice::Unit);
+    }
+
+    let wall = flag_yes(rules.get("Wall")) || flag_yes(rules.get("wall"));
+    let gate = flag_yes(rules.get("Gate")) || flag_yes(rules.get("gate"));
+    let spawns = flag_yes(rules.get("SpawnsTiberium")) || flag_yes(rules.get("spawnsTiberium"));
+    let veins = flag_yes(rules.get("IsVeins"))
+        || flag_yes(rules.get("isVeins"))
+        || flag_yes(rules.get("Veins"))
+        || flag_yes(rules.get("veins"));
+    let veinhole = flag_yes(rules.get("IsVeinholeMonster"))
+        || flag_yes(rules.get("isVeinholeMonster"))
+        || flag_yes(rules.get("Veinhole"))
+        || flag_yes(rules.get("veinhole"));
+    let crate_flag = flag_yes(rules.get("Crate")) || flag_yes(rules.get("crate"));
+    let land = rules
+        .get("Land")
+        .or_else(|| rules.get("land"))
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+
+    // Wall applies to overlays and techno/buildings.
+    if wall && matches!(kind, Kind::Overlay | Kind::Building) {
+        choice = Some(Choice::Unit);
+    }
+    // Gate applies to terrain and techno/buildings.
+    if gate && matches!(kind, Kind::Terrain | Kind::Building) {
+        choice = Some(Choice::Unit);
+    }
+    // Ore trees: terrain SpawnsTiberium → unit.
+    if spawns && matches!(kind, Kind::Terrain) {
+        choice = Some(Choice::Unit);
+    }
+
+    if matches!(kind, Kind::Overlay) {
+        if veins || veinhole {
+            choice = Some(Choice::Unit);
+        }
+        // Tiberium only clears lighting in the baseline; palette stays on the
+        // type default (overlay). Decor has no lighting pass yet.
+        // TODO(compat): apply theater lighting once a decor lighting path exists;
+        // Tiberium/veins already request LightingType::None there.
+        if land == "railroad" || crate_flag {
+            choice = Some(Choice::Iso);
+        }
+    }
+
+    let resolved = choice.unwrap_or(match kind {
+        Kind::Overlay => Choice::Overlay,
+        Kind::Terrain => Choice::Iso,
+        Kind::Building => Choice::Unit,
+    });
+
+    match resolved {
+        Choice::Iso => theater.iso.to_string(),
+        Choice::Overlay => theater.overlay.to_string(),
+        Choice::Unit => unit_pal.to_string(),
+        Choice::Anim => "anim.pal".to_string(),
+        Choice::Custom(name) => {
+            if eq_ignore(&name, "lib") {
+                theater.lib.to_string()
+            } else {
+                format!("{}.pal", name.trim().to_ascii_lowercase())
+            }
+        }
+    }
+}
+
+fn resolve_shp(lib: &Library, art: &ObjectArt, theater: &TheaterSpec) -> Option<String> {
+    let stem = art.image.trim();
+    if stem.is_empty() {
+        return None;
+    }
+    let stem_l = stem.to_ascii_lowercase();
+    if art.theater {
+        // Theater=yes: theater extension first, then .shp.
+        let mut file = format!("{}{}", stem_l, theater.ext);
+        file = apply_new_theater_if_needed(lib, stem, &file, theater);
+        if lib.has(&file) {
+            return Some(file);
+        }
+        let plain = format!("{stem_l}.shp");
+        let swapped = apply_new_theater_if_needed(lib, stem, &plain, theater);
+        if lib.has(&swapped) {
+            return Some(swapped);
+        }
+        if lib.has(&plain) {
+            return Some(plain);
+        }
+        return None;
+    }
+    // Undeclared Theater: prefer .shp.
+    let plain = format!("{stem_l}.shp");
+    let swapped = apply_new_theater_if_needed(lib, stem, &plain, theater);
+    if lib.has(&swapped) {
+        return Some(swapped);
+    }
+    if lib.has(&plain) {
+        return Some(plain);
+    }
+    // Compat: when only a theater-extension file exists, keep that fallback.
+    let mut file = format!("{}{}", stem_l, theater.ext);
+    file = apply_new_theater_if_needed(lib, stem, &file, theater);
+    if lib.has(&file) {
+        return Some(file);
+    }
+    None
+}
+
+fn apply_new_theater_if_needed(
+    lib: &Library,
+    image_name: &str,
+    filename: &str,
+    theater: &TheaterSpec,
+) -> String {
+    let raw = image_name.as_bytes();
+    if raw.len() < 2 {
+        return filename.to_string();
+    }
+    let c0 = (raw[0] as char).to_ascii_uppercase();
+    let c1 = (raw[1] as char).to_ascii_uppercase();
+    if !"GNCY".contains(c0) || !"ATUDLN".contains(c1) {
+        return filename.to_string();
+    }
+    apply_new_theater(lib, filename, theater)
+}
+
+fn apply_new_theater(lib: &Library, filename: &str, theater: &TheaterSpec) -> String {
+    let lower = filename.to_ascii_lowercase();
+    if lower.len() < 2 {
+        return lower;
+    }
+    let head = &lower[..1];
+    let rest = &lower[2..];
+    let preferred = format!("{}{}{}", head, theater.new_theater, rest);
+    if lib.has(&preferred) {
+        return preferred;
+    }
+    let generic = format!("{head}g{rest}");
+    if lib.has(&generic) {
+        return generic;
+    }
+    lower
+}
+
+fn cached_shp_bytes<'a>(
+    lib: &Library,
+    shp_name: &str,
+    shp_cache: &'a mut HashMap<String, Vec<u8>>,
+) -> Option<&'a [u8]> {
+    if !shp_cache.contains_key(shp_name) {
+        let bytes = lib.read(shp_name).ok()?;
+        shp_cache.insert(shp_name.to_string(), bytes);
+    }
+    shp_cache.get(shp_name).map(|b| b.as_slice())
+}
+
+fn ore_sheet_key(shp: &str, pal: &str) -> String {
+    format!("{}\0{}", shp.to_ascii_lowercase(), pal.to_ascii_lowercase())
+}
+
+/// Prewarm shared ore/gem body frames for one SHP+palette (0..=11, plus `want`
+/// when a longer custom sheet is in use). Reuses cached SHP bytes; no per-cell pixels.
+#[allow(clippy::too_many_arguments)]
+fn warm_ore_sheet(
+    lib: &Library,
+    shp_name: &str,
+    want_frame: usize,
+    pal_name: &str,
+    pal: &Palette,
+    shp_cache: &mut HashMap<String, Vec<u8>>,
+    frame_index: &mut HashMap<String, usize>,
+    frames: &mut Vec<Image>,
+    ore_sheets: &mut Vec<Vec<usize>>,
+    ore_sheet_keys: &mut HashMap<String, usize>,
+) -> (usize, usize) {
+    let key = ore_sheet_key(shp_name, pal_name);
+    if let Some(&sheet_id) = ore_sheet_keys.get(&key) {
+        let sheet = &ore_sheets[sheet_id];
+        if !sheet.is_empty() && want_frame < sheet.len() {
+            return (sheet[want_frame], sheet_id);
+        }
+    }
+
+    let Some(bytes) = cached_shp_bytes(lib, shp_name, shp_cache) else {
+        return (usize::MAX, usize::MAX);
+    };
+    let Ok(shp) = Shp::parse(bytes) else {
+        return (usize::MAX, usize::MAX);
+    };
+    let count = shp.frame_count();
+    if count == 0 {
+        return (usize::MAX, usize::MAX);
+    }
+    // Ore path keeps shadow_hint=0 — entire sheet is body frames.
+    let body_count = count;
+    let last_std = ORE_PREWARM_LAST.min(body_count.saturating_sub(1));
+    let last_want = want_frame.min(body_count.saturating_sub(1));
+    let last_need = last_std.max(last_want);
+
+    let sheet_id = if let Some(&id) = ore_sheet_keys.get(&key) {
+        id
+    } else {
+        let id = ore_sheets.len();
+        ore_sheets.push(Vec::new());
+        ore_sheet_keys.insert(key, id);
+        id
+    };
+    let sheet = &mut ore_sheets[sheet_id];
+    while sheet.len() <= last_need {
+        let frame = sheet.len();
+        let body_key = frame_key(shp_name, frame, "body", pal_name);
+        let id = if let Some(&id) = frame_index.get(&body_key) {
+            id
+        } else {
+            let Ok(fr) = shp.frame(frame) else {
+                return (usize::MAX, usize::MAX);
+            };
+            let img = raster_frame(&shp, &fr, pal, false);
+            let id = frames.len();
+            frames.push(img);
+            frame_index.insert(body_key, id);
+            id
+        };
+        sheet.push(id);
+    }
+
+    let body = sheet[last_want];
+    (body, sheet_id)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn warm_item(
+    lib: &Library,
+    shp_name: &str,
+    want_frame: usize,
+    shadow_hint: i32,
+    wall_meta: Option<(i32, bool)>,
+    has_shadow: bool,
+    pal_name: &str,
+    pal: &Palette,
+    shp_cache: &mut HashMap<String, Vec<u8>>,
+    frame_index: &mut HashMap<String, usize>,
+    frames: &mut Vec<Image>,
+) -> (usize, usize, usize) {
+    let Some(bytes) = cached_shp_bytes(lib, shp_name, shp_cache) else {
+        return (usize::MAX, usize::MAX, 0);
+    };
+    let Ok(shp) = Shp::parse(bytes) else {
+        return (usize::MAX, usize::MAX, 0);
+    };
+    let count = shp.frame_count();
+    if count == 0 {
+        return (usize::MAX, usize::MAX, 0);
+    }
+
+    let mut shadow_start = if let Some((dl, wall_shadow)) = wall_meta {
+        if dl > 0 && count == (32 * dl as usize) && wall_shadow {
+            count / 2
+        } else {
+            0
+        }
+    } else if shadow_hint < 0 {
+        if has_shadow && count >= 2 && count % 2 == 0 {
+            count / 2
+        } else {
+            0
+        }
+    } else {
+        shadow_hint.max(0) as usize
+    };
+
+    let body_count = if shadow_start > 0 {
+        shadow_start
+    } else {
+        count
+    };
+    let frame = want_frame.min(body_count.saturating_sub(1));
+
+    let body_key = frame_key(shp_name, frame, "body", pal_name);
+    let body = if let Some(&id) = frame_index.get(&body_key) {
+        id
+    } else {
+        let Ok(fr) = shp.frame(frame) else {
+            return (usize::MAX, usize::MAX, 0);
+        };
+        let img = raster_frame(&shp, &fr, pal, false);
+        let id = frames.len();
+        frames.push(img);
+        frame_index.insert(body_key, id);
+        id
+    };
+
+    let mut shadow = usize::MAX;
+    if shadow_start > 0 {
+        let shadow_idx = shadow_start + frame;
+        if shadow_idx < count {
+            let shadow_key = frame_key(shp_name, shadow_idx, "shadow", pal_name);
+            shadow = if let Some(&id) = frame_index.get(&shadow_key) {
+                id
+            } else {
+                match shp.frame(shadow_idx) {
+                    Ok(fr) => {
+                        let img = raster_frame(&shp, &fr, pal, true);
+                        let id = frames.len();
+                        frames.push(img);
+                        frame_index.insert(shadow_key, id);
+                        id
+                    }
+                    Err(_) => {
+                        shadow_start = 0;
+                        usize::MAX
+                    }
+                }
+            };
+        } else {
+            shadow_start = 0;
+        }
+    }
+
+    (body, shadow, shadow_start)
+}
+
+fn frame_key(shp: &str, index: usize, kind: &str, pal: &str) -> String {
+    format!(
+        "{}\0{index}\0{kind}\0{}",
+        shp.to_ascii_lowercase(),
+        pal.to_ascii_lowercase()
+    )
+}
+
+fn raster_frame(
+    shp: &Shp<'_>,
+    fr: &rera21_assets::shp::Frame,
+    pal: &Palette,
+    as_shadow: bool,
+) -> Image {
+    let sheet_w = shp.width.max(1);
+    let sheet_h = shp.height.max(1);
+    let mut pixels = vec![0u8; sheet_w.saturating_mul(sheet_h).saturating_mul(4)];
+    for row in 0..fr.height {
+        let dy = fr.y + row as i32;
+        if dy < 0 || dy as usize >= sheet_h {
+            continue;
+        }
+        for col in 0..fr.width {
+            let dx = fr.x + col as i32;
+            if dx < 0 || dx as usize >= sheet_w {
+                continue;
+            }
+            let idx = fr.pixels[row * fr.width + col];
+            if idx == 0 {
+                continue;
+            }
+            let di = (dy as usize * sheet_w + dx as usize) * 4;
+            if as_shadow {
+                pixels[di] = 0;
+                pixels[di + 1] = 0;
+                pixels[di + 2] = 0;
+                pixels[di + 3] = SHADOW_COVER;
+            } else {
+                let rgba = pal.rgba(idx, None);
+                if rgba[3] == 0 {
+                    continue;
+                }
+                pixels[di..di + 4].copy_from_slice(&rgba);
+            }
+        }
+    }
+    Image::new(sheet_w, sheet_h, pixels)
+}
+
+fn blit_shadow(c: &mut Canvas, img: &Image, x: i32, y: i32) {
+    if img.w == 0 || img.h == 0 {
+        return;
+    }
+    let iw = img.w as i32;
+    let ih = img.h as i32;
+    let cw = c.w as i32;
+    let ch = c.h as i32;
+    let dst_x0 = x.max(0);
+    let dst_y0 = y.max(0);
+    let dst_x1 = x.saturating_add(iw).min(cw);
+    let dst_y1 = y.saturating_add(ih).min(ch);
+    if dst_x0 >= dst_x1 || dst_y0 >= dst_y1 {
+        return;
+    }
+    let src_x0 = dst_x0 - x;
+    let src_y0 = dst_y0 - y;
+    for row in 0..(dst_y1 - dst_y0) {
+        let sy = (src_y0 + row) as usize;
+        let dy = (dst_y0 + row) as usize;
+        for col in 0..(dst_x1 - dst_x0) {
+            let sx = (src_x0 + col) as usize;
+            let dx = (dst_x0 + col) as usize;
+            let si = (sy * img.w + sx) * 4;
+            let cover = img.pixels[si + 3];
+            if cover == 0 {
+                continue;
+            }
+            let di = (dy * c.w + dx) * 4;
+            let a = u32::from(cover);
+            let inv = 255 - a;
+            let dst = &mut c.pixels[di..di + 4];
+            dst[0] = ((dst[0] as u32 * inv) / 255) as u8;
+            dst[1] = ((dst[1] as u32 * inv) / 255) as u8;
+            dst[2] = ((dst[2] as u32 * inv) / 255) as u8;
+            dst[3] = 255;
+        }
+    }
+}
+
+fn project_point(land: &Terrain, rx: f64, ry: f64) -> (i32, i32) {
+    let x0 = rx.floor() as i32;
+    let y0 = ry.floor() as i32;
+    let fx = (rx - f64::from(x0)).clamp(0.0, 1.0);
+    let fy = (ry - f64::from(y0)).clamp(0.0, 1.0);
+    if fx == 0.0 && fy == 0.0 {
+        return land.world(x0, y0);
+    }
+    let p00 = land.world(x0, y0);
+    let p10 = land.world(x0 + 1, y0);
+    let p01 = land.world(x0, y0 + 1);
+    let p11 = land.world(x0 + 1, y0 + 1);
+    let x = lerp(
+        lerp(f64::from(p00.0), f64::from(p10.0), fx),
+        lerp(f64::from(p01.0), f64::from(p11.0), fx),
+        fy,
+    );
+    let y = lerp(
+        lerp(f64::from(p00.1), f64::from(p10.1), fx),
+        lerp(f64::from(p01.1), f64::from(p11.1), fx),
+        fy,
+    );
+    (x.round() as i32, y.round() as i32)
+}
+
+fn cell_range_for_view(cam: (i32, i32), max_z: u8) -> (i32, i32, i32, i32) {
+    const HALF_W: f64 = 30.0;
+    const HALF_H: f64 = 15.0;
+    let corners = [(0, 0), (VIEW_W, 0), (0, VIEW_H), (VIEW_W, VIEW_H)];
+    let mut min_rx = f64::INFINITY;
+    let mut max_rx = f64::NEG_INFINITY;
+    let mut min_ry = f64::INFINITY;
+    let mut max_ry = f64::NEG_INFINITY;
+    for z_assume in [0_i32, i32::from(max_z)] {
+        for &(px, py) in &corners {
+            let wx = f64::from(px + cam.0 - ORIGIN_X);
+            let wy = f64::from(py + cam.1 - ORIGIN_Y);
+            let a = wx / HALF_W;
+            let b = wy / HALF_H + f64::from(z_assume);
+            let rx = (a + b) * 0.5;
+            let ry = (b - a) * 0.5;
+            min_rx = min_rx.min(rx);
+            max_rx = max_rx.max(rx);
+            min_ry = min_ry.min(ry);
+            max_ry = max_ry.max(ry);
+        }
+    }
+    let pad = 4 + i32::from(max_z);
+    (
+        min_rx.floor() as i32 - pad,
+        max_rx.ceil() as i32 + pad,
+        min_ry.floor() as i32 - pad,
+        max_ry.ceil() as i32 + pad,
+    )
+}
+
+fn bucket_key(rx: i32, ry: i32) -> (i32, i32) {
+    (floor_div(rx, CELL_BUCKET), floor_div(ry, CELL_BUCKET))
+}
+
+fn floor_div(v: i32, d: i32) -> i32 {
+    if v >= 0 { v / d } else { -(((-v) + d - 1) / d) }
+}
+
+fn lerp(a: f64, b: f64, t: f64) -> f64 {
+    a + (b - a) * t
+}
+
+fn parse_foundation(text: &str) -> (i32, i32) {
+    let lower = text.trim().to_ascii_lowercase();
+    let mut parts = lower.split('x');
+    let w = parts
+        .next()
+        .and_then(|s| s.trim().parse::<i32>().ok())
+        .unwrap_or(1)
+        .max(1);
+    let h = parts
+        .next()
+        .and_then(|s| s.trim().parse::<i32>().ok())
+        .unwrap_or(1)
+        .max(1);
+    (w, h)
+}
+
+fn foundation_for_bridge(id: i32, art_foundation: &str) -> (i32, i32) {
+    let parsed = parse_foundation(art_foundation);
+    if parsed.0 > 1 || parsed.1 > 1 {
+        return parsed;
+    }
+    if is_low_bridge(id) {
+        return if is_x_bridge(id) { (1, 3) } else { (3, 1) };
+    }
+    if is_high_bridge(id) {
+        return if is_x_bridge(id) { (1, 2) } else { (2, 1) };
+    }
+    (1, 1)
+}
+
+fn should_draw_bridge_piece(id: i32, data: i32) -> bool {
+    if !is_low_bridge(id) {
+        return true;
+    }
+    data == 1
+}
+
+fn is_low_bridge(id: i32) -> bool {
+    in_range(id, BRIDGE_LOW_WOOD) || in_range(id, BRIDGE_LOW_CONCRETE)
+}
+
+fn is_high_bridge(id: i32) -> bool {
+    in_range(id, BRIDGE_HIGH_CONCRETE) || in_range(id, BRIDGE_HIGH_WOOD)
+}
+
+fn is_bridge_placeholder(id: i32) -> bool {
+    BRIDGE_PLACEHOLDERS.contains(&id)
+}
+
+fn is_x_bridge(id: i32) -> bool {
+    if id == BRIDGE_HIGH_WOOD.0 || id == BRIDGE_HIGH_CONCRETE.0 {
+        return true;
+    }
+    for (lo, _) in [BRIDGE_LOW_WOOD, BRIDGE_LOW_CONCRETE] {
+        if in_range(id, (lo, lo + 8)) || in_range(id, (lo + 18, lo + 21)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_gem_overlay(id: i32) -> bool {
+    in_range(id, ORE_CRUENTUS)
+}
+
+fn is_ore_overlay(id: i32) -> bool {
+    in_range(id, ORE_RIPARIUS)
+        || in_range(id, ORE_VINIFERA)
+        || in_range(id, ORE_ABOREUS)
+        || in_range(id, ORE_CRUENTUS)
+}
+
+fn in_range(id: i32, range: (i32, i32)) -> bool {
+    id >= range.0 && id <= range.1
+}
+
+fn is_neutral_owner(owner: &str) -> bool {
+    matches!(
+        owner.trim().to_ascii_lowercase().as_str(),
+        "neutral" | "special" | "civilian"
+    )
+}
+
+fn flag_yes(value: Option<&String>) -> bool {
+    match value {
+        Some(v) => {
+            let s = v.trim().to_ascii_lowercase();
+            s == "yes" || s == "true" || s == "1" || s == "on"
+        }
+        None => false,
+    }
+}
+
+fn flag_no(value: Option<&String>) -> bool {
+    match value {
+        Some(v) => {
+            let s = v.trim().to_ascii_lowercase();
+            s == "no" || s == "false" || s == "0" || s == "off"
+        }
+        None => false,
+    }
+}
+
+fn eq_ignore(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
+}
+
+fn parse_i32(raw: &str) -> i32 {
+    raw.trim().parse::<i32>().unwrap_or(0)
+}
+
+fn parse_positive_i32(value: Option<&String>) -> Option<i32> {
+    let v = value?.trim().parse::<i32>().ok()?;
+    if v > 0 { Some(v) } else { None }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rera21_assets::map::{Map, Overlay};
+    use rera21_assets::mix;
+    use rera21_match::battle::Power;
+    use std::collections::BTreeMap;
+    use std::fs::{self, File};
+    use std::io::Write;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn push_u16(buf: &mut Vec<u8>, v: u16) {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    fn push_u32(buf: &mut Vec<u8>, v: u32) {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn td_mix(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        push_u16(&mut bytes, files.len() as u16);
+        let data_size: u32 = files.iter().map(|(_, p)| p.len() as u32).sum();
+        push_u32(&mut bytes, data_size);
+        let mut rel = 0u32;
+        for (name, payload) in files {
+            push_u32(&mut bytes, mix::hash_filename(name));
+            push_u32(&mut bytes, rel);
+            push_u32(&mut bytes, payload.len() as u32);
+            rel = rel.saturating_add(payload.len() as u32);
+        }
+        for (_, payload) in files {
+            bytes.extend_from_slice(payload);
+        }
+        bytes
+    }
+
+    fn write_bytes(path: &Path, bytes: &[u8]) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        let mut f = File::create(path).unwrap();
+        f.write_all(bytes).unwrap();
+    }
+
+    fn raw_shp(w: i16, h: i16, frames: &[&[u8]]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&0i16.to_le_bytes());
+        bytes.extend_from_slice(&w.to_le_bytes());
+        bytes.extend_from_slice(&h.to_le_bytes());
+        bytes.extend_from_slice(&(frames.len() as i16).to_le_bytes());
+        let header_end = 8 + frames.len() * 24;
+        let mut payloads = Vec::new();
+        for pixels in frames {
+            let offset = (header_end + payloads.len()) as i32;
+            bytes.extend_from_slice(&0i16.to_le_bytes());
+            bytes.extend_from_slice(&0i16.to_le_bytes());
+            bytes.extend_from_slice(&w.to_le_bytes());
+            bytes.extend_from_slice(&h.to_le_bytes());
+            bytes.push(1);
+            bytes.extend_from_slice(&[0, 0, 0]);
+            bytes.extend_from_slice(&0i32.to_le_bytes());
+            bytes.extend_from_slice(&0i32.to_le_bytes());
+            bytes.extend_from_slice(&offset.to_le_bytes());
+            payloads.extend_from_slice(pixels);
+        }
+        bytes.extend_from_slice(&payloads);
+        bytes
+    }
+
+    fn solid_pal() -> [u8; 768] {
+        // Index 1 → warm brown (legacy fixtures).
+        rgb_pal(63, 56, 20)
+    }
+
+    /// 6-bit RGB for palette index 1 (scaled ×4 when parsed).
+    fn rgb_pal(r: u8, g: u8, b: u8) -> [u8; 768] {
+        let mut pal = [0u8; 768];
+        pal[3] = r;
+        pal[4] = g;
+        pal[5] = b;
+        pal
+    }
+
+    fn rgba8(r6: u8, g6: u8, b6: u8) -> [u8; 4] {
+        [
+            r6.saturating_mul(4),
+            g6.saturating_mul(4),
+            b6.saturating_mul(4),
+            255,
+        ]
+    }
+
+    fn temp_root(label: &str) -> PathBuf {
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut dir = std::env::temp_dir();
+        dir.push(format!(
+            "rera21-decor-{}-{}-{}",
+            label,
+            std::process::id(),
+            n
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_ra2_mixes(root: &Path) {
+        let nested = td_mix(&[("c.ini", b"1")]);
+        write_bytes(
+            &root.join("language.mix"),
+            &td_mix(&[("cache.mix", nested.as_slice())]),
+        );
+        write_bytes(
+            &root.join("ra2.mix"),
+            &td_mix(&[
+                ("cache.mix", nested.as_slice()),
+                ("load.mix", nested.as_slice()),
+                ("local.mix", nested.as_slice()),
+                ("neutral.mix", nested.as_slice()),
+                ("conquer.mix", nested.as_slice()),
+                ("generic.mix", nested.as_slice()),
+                ("isogen.mix", nested.as_slice()),
+                ("cameo.mix", nested.as_slice()),
+            ]),
+        );
+        write_bytes(&root.join("multi.mix"), &td_mix(&[("m.ini", b"1")]));
+    }
+
+    fn bare_land(theater: &str, overlays: Vec<(i32, i32, u8, u8)>) -> Terrain {
+        let map = Map {
+            width: 8,
+            height: 8,
+            theater: theater.into(),
+            local: [0, 0, 8, 8],
+            tiles: Vec::new(),
+            waypoints: BTreeMap::new(),
+            overlays: overlays
+                .into_iter()
+                .map(|(rx, ry, id, data)| Overlay { rx, ry, id, data })
+                .collect(),
+        };
+        let root = temp_root("land");
+        write_ra2_mixes(&root);
+        write_bytes(&root.join("isotem.pal"), &solid_pal());
+        write_bytes(
+            &root.join("temperat.ini"),
+            b"[TileSet0000]\nFileName=clear\nTilesInSet=1\nSetName=Clear\n",
+        );
+        let lib = Library::open(std::slice::from_ref(&root), "ra2").expect("open");
+        let land = Terrain::load(&lib, "ra2", map).expect("empty terrain");
+        let _ = fs::remove_dir_all(&root);
+        land
+    }
+
+    fn state_depleted(cells: Vec<[i32; 2]>) -> BattleResponse {
+        BattleResponse::State {
+            tick: 0,
+            winner: None,
+            units: Box::new(Vec::new()),
+            credits: 0,
+            queue: Box::new(Vec::new()),
+            remaining: 0,
+            stock: false,
+            shots: Box::new(Vec::new()),
+            impacts: None,
+            catalog: Box::new(Vec::new()),
+            current: None,
+            queues: None,
+            power: Power::default(),
+            depleted: Box::new(cells),
+            vision: None,
+            mission: None,
+            cargo: None,
+            controls: None,
+            deployed: None,
+            support: None,
+            descents: None,
+        }
+    }
+
+    fn fixture_lib() -> (PathBuf, Library) {
+        fixture_lib_with_art(None)
+    }
+
+    /// Distinct index-1 colors: iso red, overlay green, unit blue, anim yellow, custom magenta.
+    fn fixture_lib_with_art(extra_art: Option<&str>) -> (PathBuf, Library) {
+        let root = temp_root("decor");
+        write_ra2_mixes(&root);
+        write_bytes(&root.join("isotem.pal"), &rgb_pal(63, 0, 0));
+        write_bytes(&root.join("temperat.pal"), &rgb_pal(0, 63, 0));
+        write_bytes(&root.join("unittem.pal"), &rgb_pal(0, 0, 63));
+        write_bytes(&root.join("anim.pal"), &rgb_pal(63, 63, 0));
+        write_bytes(&root.join("custom.pal"), &rgb_pal(63, 0, 63));
+        write_bytes(&root.join("libtem.pal"), &rgb_pal(0, 63, 63));
+        write_bytes(
+            &root.join("temperat.ini"),
+            b"[TileSet0000]\nFileName=clear\nTilesInSet=1\nSetName=Clear\n",
+        );
+
+        // OverlayTypes: id 27 = CRUENTUS (gem), id 10 = GAWALL.
+        let mut rules = String::from("[OverlayTypes]\n");
+        for i in 0..40 {
+            if i == 27 {
+                rules.push_str(&format!("{i}=CRUENTUS\n"));
+            } else if i == 10 {
+                rules.push_str(&format!("{i}=GAWALL\n"));
+            } else {
+                rules.push_str(&format!("{i}=OV{i}\n"));
+            }
+        }
+        rules.push_str("[CRUENTUS]\nImage=CRUENTUS\nTiberium=yes\n");
+        rules.push_str("[GAWALL]\nImage=GAWALL\nWall=yes\nDamageLevels=1\n");
+        rules.push_str("[TREE01]\nImage=TREE01\n");
+        rules.push_str("[ORETREE]\nImage=ORETREE\nSpawnsTiberium=yes\n");
+        rules.push_str("[CABHUT]\nImage=CABHUT\n");
+        rules.push_str("[GACNST]\nImage=GACNST\n");
+        rules.push_str("[RAIL1]\nImage=RAIL1\nLand=Railroad\n");
+        rules.push_str("[CRATE1]\nImage=CRATE1\nCrate=yes\n");
+        write_bytes(&root.join("rules.ini"), rules.as_bytes());
+
+        let mut art = String::from(
+            "[CRUENTUS]\nImage=CRUENTUS\nTheater=yes\n\
+[GAWALL]\nImage=GAWALL\nTheater=yes\n\
+[TREE01]\nImage=TREE01\nTheater=yes\nShadow=yes\n\
+[ORETREE]\nImage=ORETREE\nTheater=yes\nShadow=yes\n\
+[CABHUT]\nImage=CABHUT\nFoundation=1x1\nShadow=yes\n\
+[GACNST]\nImage=GACNST\nFoundation=4x4\n\
+[RAIL1]\nImage=RAIL1\nTheater=yes\n\
+[CRATE1]\nImage=CRATE1\nTheater=yes\n\
+[OVISO]\nImage=OVISO\nTheater=yes\nTerrainPalette=yes\n\
+[OVANIM]\nImage=OVANIM\nTheater=yes\nAnimPalette=yes\n\
+[OVCUST]\nImage=OVCUST\nTheater=yes\nPalette=custom\n\
+[OVALT]\nImage=OVALT\nTheater=yes\nAltPalette=yes\n\
+",
+        );
+        if let Some(extra) = extra_art {
+            art.push_str(extra);
+        }
+        write_bytes(&root.join("art.ini"), art.as_bytes());
+
+        let px = [1u8; 16];
+        // Body + shadow halves (2 frames).
+        let shp2 = raw_shp(4, 4, &[&px, &px]);
+        for name in [
+            "cruentus.tem",
+            "gawall.tem",
+            "tree01.tem",
+            "oretree.tem",
+            "cabhut.shp",
+            "gacnst.shp",
+            "rail1.tem",
+            "crate1.tem",
+            "oviso.tem",
+            "ovanim.tem",
+            "ovcust.tem",
+            "ovalt.tem",
+        ] {
+            write_bytes(&root.join(name), &shp2);
+        }
+
+        let lib = Library::open(std::slice::from_ref(&root), "ra2").expect("open");
+        (root, lib)
+    }
+
+    fn first_non_bg_pixel(c: &Canvas, bg: [u8; 4]) -> Option<[u8; 4]> {
+        c.pixels.chunks_exact(4).find_map(|p| {
+            let pix = [p[0], p[1], p[2], p[3]];
+            if pix != bg { Some(pix) } else { None }
+        })
+    }
+
+    fn bare_art() -> ObjectArt {
+        ObjectArt {
+            image: "X".into(),
+            theater: true,
+            terrain_palette: false,
+            should_use_cell_drawer: false,
+            anim_palette: false,
+            alt_palette: false,
+            custom_palette: None,
+            has_shadow: false,
+            foundation: "1x1".into(),
+        }
+    }
+
+    fn ensure_ra2_theater_assets(root: &Path, theater: &str) {
+        let key = theater.trim().to_ascii_lowercase();
+        let spec = resolve_theater(&key, "ra2").expect("theater");
+        write_bytes(&root.join(spec.overlay), &rgb_pal(0, 63, 0));
+        write_bytes(&root.join(spec.iso), &rgb_pal(63, 0, 0));
+        write_bytes(&root.join(spec.unit), &rgb_pal(0, 0, 63));
+        let ini = match key.as_str() {
+            "temperate" => "temperat.ini",
+            "snow" => "snow.ini",
+            "urban" => "urban.ini",
+            _ => panic!("ra2 theater {theater}"),
+        };
+        write_bytes(
+            &root.join(ini),
+            b"[TileSet0000]\nFileName=clear\nTilesInSet=1\nSetName=Clear\n",
+        );
+        let shp = raw_shp(4, 4, &[&[1u8; 16], &[1u8; 16]]);
+        write_bytes(&root.join(format!("cruentus{}", spec.ext)), &shp);
+        write_bytes(&root.join(format!("gawall{}", spec.ext)), &shp);
+    }
+
+    #[test]
+    fn default_is_empty_and_draw_is_noop() {
+        let decor = Decor::default();
+        assert!(decor.items.is_empty());
+        let land = bare_land("TEMPERATE", vec![]);
+        let mut c = Canvas::new();
+        c.clear([10, 20, 30, 255]);
+        let before = c.pixels.clone();
+        decor.draw(&mut c, &land, (0, 0), &state_depleted(vec![]));
+        assert_eq!(c.pixels, before);
+    }
+
+    #[test]
+    fn load_ore_terrain_and_neutral_skips_campaign_house() {
+        let (root, lib) = fixture_lib();
+        let land = {
+            let map = Map {
+                width: 8,
+                height: 8,
+                theater: "TEMPERATE".into(),
+                local: [0, 0, 8, 8],
+                tiles: Vec::new(),
+                waypoints: BTreeMap::new(),
+                overlays: vec![Overlay {
+                    rx: 2,
+                    ry: 3,
+                    id: 27,
+                    data: 0,
+                }],
+            };
+            Terrain::load(&lib, "ra2", map).expect("land")
+        };
+        let map_ini = Ini::parse(
+            b"[Terrain]\n5005=TREE01\n\
+[Structures]\n0=Neutral,CABHUT,256,4,5,0\n1=Americans,GACNST,256,6,6,0\n",
+        )
+        .expect("ini");
+        let decor = Decor::load(&lib, "ra2", &land, &map_ini);
+        // Gem overlay + tree + neutral hut; Americans yard skipped (campaign unit).
+        assert_eq!(decor.items.len(), 3);
+        assert!(
+            decor
+                .items
+                .iter()
+                .any(|i| i.ore && i.cell_rx == 2 && i.cell_ry == 3)
+        );
+        assert!(
+            decor
+                .items
+                .iter()
+                .any(|i| !i.ore && i.cell_rx == 5 && i.cell_ry == 5)
+        );
+        assert!(decor.items.iter().any(|i| i.cell_rx == 4 && i.cell_ry == 5));
+        assert!(!decor.items.iter().any(|i| i.cell_rx == 6 && i.cell_ry == 6));
+        assert!(!decor.frames.is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn depleted_ore_skips_blit_tree_remains() {
+        let (root, lib) = fixture_lib();
+        let land = {
+            let map = Map {
+                width: 8,
+                height: 8,
+                theater: "TEMPERATE".into(),
+                local: [0, 0, 8, 8],
+                tiles: Vec::new(),
+                waypoints: BTreeMap::new(),
+                overlays: vec![Overlay {
+                    rx: 0,
+                    ry: 0,
+                    id: 27,
+                    data: 1,
+                }],
+            };
+            Terrain::load(&lib, "ra2", map).expect("land")
+        };
+        // Tree on a different cell so we can tell them apart.
+        let map_ini = Ini::parse(b"[Terrain]\n1000=TREE01\n").expect("ini");
+        let decor = Decor::load(&lib, "ra2", &land, &map_ini);
+        assert_eq!(decor.items.len(), 2);
+
+        let mut c = Canvas::new();
+        c.clear([40, 40, 40, 255]);
+        // Cam centered so (0,0) world projects near origin.
+        let cam = land.world(0, 0);
+        decor.draw(&mut c, &land, cam, &state_depleted(vec![]));
+        let with_ore = c.pixels.iter().filter(|&&b| b != 40).count();
+
+        c.clear([40, 40, 40, 255]);
+        decor.draw(&mut c, &land, cam, &state_depleted(vec![[0, 0]]));
+        let without_ore = c.pixels.iter().filter(|&&b| b != 40).count();
+        assert!(
+            with_ore > without_ore,
+            "ore should add pixels ({with_ore} vs {without_ore})"
+        );
+        assert!(without_ore > 0, "tree should still draw");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn missing_shp_does_not_panic_or_invent() {
+        let (root, lib) = fixture_lib();
+        let land = {
+            let map = Map {
+                width: 4,
+                height: 4,
+                theater: "TEMPERATE".into(),
+                local: [0, 0, 4, 4],
+                tiles: Vec::new(),
+                waypoints: BTreeMap::new(),
+                overlays: vec![Overlay {
+                    rx: 1,
+                    ry: 1,
+                    id: 5, // OV5 — no SHP on disk
+                    data: 0,
+                }],
+            };
+            Terrain::load(&lib, "ra2", map).expect("land")
+        };
+        // OV5 is not wall/gem/ore → skipped. Missing tree SHP also skipped.
+        let map_ini = Ini::parse(b"[Terrain]\n2001=MISSINGTREE\n").expect("ini");
+        let decor = Decor::load(&lib, "ra2", &land, &map_ini);
+        assert!(decor.items.is_empty());
+        let mut c = Canvas::new();
+        decor.draw(&mut c, &land, (0, 0), &state_depleted(vec![]));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn theater_and_overlay_helpers() {
+        assert!(resolve_theater("temperate", "ra2").is_some());
+        assert!(resolve_theater("desert", "ra2").is_none());
+        assert!(resolve_theater("desert", "yuri").is_some());
+        assert!(is_gem_overlay(27));
+        assert!(is_ore_overlay(110));
+        assert!(!is_ore_overlay(10));
+        assert!(is_neutral_owner("Neutral"));
+        assert!(!is_neutral_owner("Americans"));
+        assert_eq!(parse_foundation("2x3"), (2, 3));
+        assert_eq!(floor_div(-17, 16), -2);
+    }
+
+    #[test]
+    fn six_theater_overlay_palette_defaults() {
+        let cases = [
+            ("temperate", "ra2", "temperat.pal"),
+            ("snow", "ra2", "snow.pal"),
+            ("urban", "ra2", "urban.pal"),
+            ("newurban", "yuri", "urbann.pal"),
+            ("desert", "yuri", "desert.pal"),
+            ("lunar", "yuri", "lunar.pal"),
+        ];
+        for (theater, profile, overlay_pal) in cases {
+            let spec = resolve_theater(theater, profile).expect(theater);
+            assert_eq!(spec.overlay, overlay_pal);
+            let name = resolve_palette_name(
+                &spec,
+                spec.unit,
+                &bare_art(),
+                &HashMap::new(),
+                Kind::Overlay,
+            );
+            assert_eq!(name, overlay_pal, "{theater} overlay default");
+            let terrain = resolve_palette_name(
+                &spec,
+                spec.unit,
+                &bare_art(),
+                &HashMap::new(),
+                Kind::Terrain,
+            );
+            assert_eq!(terrain, spec.iso, "{theater} terrain default iso");
+            let building = resolve_palette_name(
+                &spec,
+                spec.unit,
+                &bare_art(),
+                &HashMap::new(),
+                Kind::Building,
+            );
+            assert_eq!(building, spec.unit, "{theater} building default unit");
+        }
+    }
+
+    #[test]
+    fn palette_priority_overrides() {
+        let spec = resolve_theater("temperate", "ra2").unwrap();
+        let unit = spec.unit;
+
+        let mut art = bare_art();
+        art.terrain_palette = true;
+        assert_eq!(
+            resolve_palette_name(&spec, unit, &art, &HashMap::new(), Kind::Overlay),
+            "isotem.pal"
+        );
+
+        art = bare_art();
+        art.should_use_cell_drawer = true;
+        assert_eq!(
+            resolve_palette_name(&spec, unit, &art, &HashMap::new(), Kind::Overlay),
+            "isotem.pal"
+        );
+
+        art = bare_art();
+        art.anim_palette = true;
+        assert_eq!(
+            resolve_palette_name(&spec, unit, &art, &HashMap::new(), Kind::Overlay),
+            "anim.pal"
+        );
+
+        art = bare_art();
+        art.custom_palette = Some("custom".into());
+        assert_eq!(
+            resolve_palette_name(&spec, unit, &art, &HashMap::new(), Kind::Overlay),
+            "custom.pal"
+        );
+
+        art = bare_art();
+        art.custom_palette = Some("lib".into());
+        assert_eq!(
+            resolve_palette_name(&spec, unit, &art, &HashMap::new(), Kind::Overlay),
+            "libtem.pal"
+        );
+
+        art = bare_art();
+        art.alt_palette = true;
+        assert_eq!(
+            resolve_palette_name(&spec, unit, &art, &HashMap::new(), Kind::Overlay),
+            unit
+        );
+
+        // Wall wins over TerrainPalette.
+        art = bare_art();
+        art.terrain_palette = true;
+        let mut rules = HashMap::new();
+        rules.insert("Wall".into(), "yes".into());
+        assert_eq!(
+            resolve_palette_name(&spec, unit, &art, &rules, Kind::Overlay),
+            unit
+        );
+
+        // Ore tree.
+        rules = HashMap::new();
+        rules.insert("SpawnsTiberium".into(), "yes".into());
+        assert_eq!(
+            resolve_palette_name(&spec, unit, &bare_art(), &rules, Kind::Terrain),
+            unit
+        );
+
+        // Railroad / crate → iso.
+        rules = HashMap::new();
+        rules.insert("Land".into(), "Railroad".into());
+        assert_eq!(
+            resolve_palette_name(&spec, unit, &bare_art(), &rules, Kind::Overlay),
+            "isotem.pal"
+        );
+        rules = HashMap::new();
+        rules.insert("Crate".into(), "yes".into());
+        assert_eq!(
+            resolve_palette_name(&spec, unit, &bare_art(), &rules, Kind::Overlay),
+            "isotem.pal"
+        );
+
+        // Tiberium does not change palette (overlay default).
+        rules = HashMap::new();
+        rules.insert("Tiberium".into(), "yes".into());
+        assert_eq!(
+            resolve_palette_name(&spec, unit, &bare_art(), &rules, Kind::Overlay),
+            "temperat.pal"
+        );
+
+        // Gate → unit on terrain.
+        rules = HashMap::new();
+        rules.insert("Gate".into(), "yes".into());
+        assert_eq!(
+            resolve_palette_name(&spec, unit, &bare_art(), &rules, Kind::Terrain),
+            unit
+        );
+    }
+
+    #[test]
+    fn bucket_cull_skips_far_cells() {
+        let (root, lib) = fixture_lib();
+        let land = {
+            let map = Map {
+                width: 64,
+                height: 64,
+                theater: "TEMPERATE".into(),
+                local: [0, 0, 64, 64],
+                tiles: Vec::new(),
+                waypoints: BTreeMap::new(),
+                overlays: vec![Overlay {
+                    rx: 50,
+                    ry: 50,
+                    id: 27,
+                    data: 0,
+                }],
+            };
+            Terrain::load(&lib, "ra2", map).expect("land")
+        };
+        let map_ini = Ini::default();
+        let decor = Decor::load(&lib, "ra2", &land, &map_ini);
+        assert_eq!(decor.items.len(), 1);
+        let mut c = Canvas::new();
+        c.clear([7, 7, 7, 255]);
+        // Camera at (0,0) world — cell 50,50 is far outside the 1112×960 view.
+        decor.draw(&mut c, &land, (0, 0), &state_depleted(vec![]));
+        assert!(
+            c.pixels.chunks_exact(4).all(|p| p == [7, 7, 7, 255]),
+            "far overlay must be culled"
+        );
+
+        // Same object with camera on its cell must appear (positive cull check).
+        c.clear([7, 7, 7, 255]);
+        let cam = land.world(50, 50);
+        decor.draw(&mut c, &land, cam, &state_depleted(vec![]));
+        assert!(
+            c.pixels.chunks_exact(4).any(|p| p != [7, 7, 7, 255]),
+            "overlay in viewport must draw"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pixel_ore_wall_tree_and_ore_tree_use_distinct_palettes() {
+        let (root, lib) = fixture_lib();
+        let land = {
+            let map = Map {
+                width: 8,
+                height: 8,
+                theater: "TEMPERATE".into(),
+                local: [0, 0, 8, 8],
+                tiles: Vec::new(),
+                waypoints: BTreeMap::new(),
+                overlays: vec![
+                    Overlay {
+                        rx: 0,
+                        ry: 0,
+                        id: 27,
+                        data: 0,
+                    },
+                    Overlay {
+                        rx: 1,
+                        ry: 0,
+                        id: 10,
+                        data: 0,
+                    },
+                ],
+            };
+            Terrain::load(&lib, "ra2", map).expect("land")
+        };
+        let map_ini = Ini::parse(b"[Terrain]\n2000=TREE01\n3000=ORETREE\n").expect("ini");
+        let decor = Decor::load(&lib, "ra2", &land, &map_ini);
+        assert_eq!(decor.items.len(), 4);
+
+        let bg = [1, 2, 3, 255];
+        let sample = |rx: i32, ry: i32| {
+            let mut c = Canvas::new();
+            c.clear(bg);
+            // Draw only the matching cell by culling others via camera on that cell
+            // and checking the body frame color baked at load time.
+            let item = decor
+                .items
+                .iter()
+                .find(|i| i.cell_rx == rx && i.cell_ry == ry)
+                .expect("item");
+            let body = &decor.frames[item.body];
+            body.pixels.chunks_exact(4).find_map(|p| {
+                if p[3] > 0 {
+                    Some([p[0], p[1], p[2], p[3]])
+                } else {
+                    None
+                }
+            })
+        };
+
+        assert_eq!(sample(0, 0), Some(rgba8(0, 63, 0)), "ore → overlay pal");
+        assert_eq!(sample(1, 0), Some(rgba8(0, 0, 63)), "wall → unit pal");
+        assert_eq!(sample(0, 2), Some(rgba8(63, 0, 0)), "tree → iso pal");
+        assert_eq!(sample(0, 3), Some(rgba8(0, 0, 63)), "ore tree → unit pal");
+
+        // Live blit of a gem-only map paints overlay green (not iso red).
+        let gem_land = {
+            let map = Map {
+                width: 8,
+                height: 8,
+                theater: "TEMPERATE".into(),
+                local: [0, 0, 8, 8],
+                tiles: Vec::new(),
+                waypoints: BTreeMap::new(),
+                overlays: vec![Overlay {
+                    rx: 0,
+                    ry: 0,
+                    id: 27,
+                    data: 0,
+                }],
+            };
+            Terrain::load(&lib, "ra2", map).expect("gem land")
+        };
+        let gem_decor = Decor::load(&lib, "ra2", &gem_land, &Ini::default());
+        let mut c = Canvas::new();
+        c.clear(bg);
+        let cam = gem_land.world(0, 0);
+        gem_decor.draw(&mut c, &gem_land, cam, &state_depleted(vec![]));
+        let pix = first_non_bg_pixel(&c, bg).expect("drawn");
+        assert_eq!(pix, rgba8(0, 63, 0), "blit uses overlay palette");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pixel_explicit_art_palette_overrides() {
+        let (root, lib) = fixture_lib();
+        // Remap gem art entries via type alias sections already in art.ini;
+        // place overlays that use OV* art by temporarily pointing CRUENTUS Image.
+        // Direct frame bake through resolve + warm path: load four decor items
+        // using Terrain types that carry explicit palette flags.
+        let land = {
+            let map = Map {
+                width: 8,
+                height: 8,
+                theater: "TEMPERATE".into(),
+                local: [0, 0, 8, 8],
+                tiles: Vec::new(),
+                waypoints: BTreeMap::new(),
+                overlays: Vec::new(),
+            };
+            Terrain::load(&lib, "ra2", map).expect("land")
+        };
+        // Register override types as Terrain so they load without wall/ore filter.
+        let map_ini = Ini::parse(
+            b"[Terrain]\n\
+1000=OVISO\n\
+2000=OVANIM\n\
+3000=OVCUST\n\
+4000=OVALT\n",
+        )
+        .expect("ini");
+        // Terrain rules need Image + art; OVISO etc. are in art.ini. Add rules stubs.
+        // rules.ini already lacks these — rules_for_placed_type still finds art via type name.
+        let decor = Decor::load(&lib, "ra2", &land, &map_ini);
+        assert_eq!(decor.items.len(), 4);
+        let color = |rx: i32, ry: i32| {
+            let item = decor
+                .items
+                .iter()
+                .find(|i| i.cell_rx == rx && i.cell_ry == ry)
+                .expect("item");
+            decor.frames[item.body]
+                .pixels
+                .chunks_exact(4)
+                .find_map(|p| {
+                    if p[3] > 0 {
+                        Some([p[0], p[1], p[2], p[3]])
+                    } else {
+                        None
+                    }
+                })
+        };
+        assert_eq!(color(0, 1), Some(rgba8(63, 0, 0)), "TerrainPalette → iso");
+        assert_eq!(color(0, 2), Some(rgba8(63, 63, 0)), "AnimPalette → anim");
+        assert_eq!(color(0, 3), Some(rgba8(63, 0, 63)), "Palette=custom");
+        assert_eq!(color(0, 4), Some(rgba8(0, 0, 63)), "AltPalette → unit");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pixel_snow_and_urban_ore_use_theater_overlay_pal() {
+        for theater in ["SNOW", "URBAN"] {
+            let root = temp_root("theater");
+            write_ra2_mixes(&root);
+            // Reuse temperate rules/art/shp from fixture pattern.
+            let (base, _) = fixture_lib();
+            for name in [
+                "rules.ini",
+                "art.ini",
+                "cruentus.tem",
+                "gawall.tem",
+                "tree01.tem",
+                "oretree.tem",
+                "cabhut.shp",
+                "gacnst.shp",
+                "anim.pal",
+                "custom.pal",
+                "libtem.pal",
+            ] {
+                if base.join(name).exists() {
+                    fs::copy(base.join(name), root.join(name)).unwrap();
+                }
+            }
+            ensure_ra2_theater_assets(&root, theater);
+            let lib = Library::open(std::slice::from_ref(&root), "ra2").expect("open");
+            let land = {
+                let map = Map {
+                    width: 8,
+                    height: 8,
+                    theater: theater.into(),
+                    local: [0, 0, 8, 8],
+                    tiles: Vec::new(),
+                    waypoints: BTreeMap::new(),
+                    overlays: vec![Overlay {
+                        rx: 0,
+                        ry: 0,
+                        id: 27,
+                        data: 0,
+                    }],
+                };
+                Terrain::load(&lib, "ra2", map).expect("land")
+            };
+            let decor = Decor::load(&lib, "ra2", &land, &Ini::default());
+            assert_eq!(decor.items.len(), 1, "{theater}");
+            let body = &decor.frames[decor.items[0].body];
+            let pix = body.pixels.chunks_exact(4).find_map(|p| {
+                if p[3] > 0 {
+                    Some([p[0], p[1], p[2], p[3]])
+                } else {
+                    None
+                }
+            });
+            assert_eq!(pix, Some(rgba8(0, 63, 0)), "{theater} ore overlay pal");
+            let _ = fs::remove_dir_all(&root);
+            let _ = fs::remove_dir_all(&base);
+        }
+    }
+
+    #[test]
+    fn frame_cache_key_separates_palette() {
+        assert_ne!(
+            frame_key("a.tem", 0, "body", "temperat.pal"),
+            frame_key("a.tem", 0, "body", "isotem.pal")
+        );
+        assert_eq!(
+            frame_key("A.TEM", 1, "body", "UnitTem.PAL"),
+            frame_key("a.tem", 1, "body", "unittem.pal")
+        );
+    }
+
+    #[test]
+    fn map_display_and_ore_spread_dx_dy_variants() {
+        assert_eq!(map_display_pos(0, 0, 8), (7, -9));
+        assert_eq!(map_display_pos(2, 3, 8), (6, -4));
+        assert_eq!(map_display_pos(5, 5, 8), (7, 1));
+        assert_eq!(ore_spread_offset(7, -9), 9);
+        assert_eq!(ore_spread_offset(6, -4), 4);
+        assert_eq!(ore_spread_offset(7, 1), 6);
+        assert_eq!(ore_spread_offset(8, -8), 3);
+        assert_ne!(
+            ore_spread_overlay_id(TibType::Cruentus, 7, -9),
+            ore_spread_overlay_id(TibType::Cruentus, 6, -4)
+        );
+        assert_eq!(ore_spread_overlay_id(TibType::Cruentus, 7, -9), 36);
+        assert_eq!(ore_spread_overlay_id(TibType::Cruentus, 6, -4), 31);
+    }
+
+    #[test]
+    fn overlay_id_127_prefers_riparius() {
+        assert_eq!(get_overlay_tib_type(127), Some(TibType::Riparius));
+        assert_eq!(get_overlay_tib_type(126), Some(TibType::Riparius));
+        assert_eq!(get_overlay_tib_type(128), Some(TibType::Vinifera));
+        assert_eq!(get_overlay_tib_type(27), Some(TibType::Cruentus));
+        let (dx, dy) = map_display_pos(0, 0, 8);
+        assert_eq!(
+            ore_spread_overlay_id(get_overlay_tib_type(127).unwrap(), dx, dy),
+            ORE_RIPARIUS.0 + ore_spread_offset(dx, dy)
+        );
+        assert_eq!(ore_spread_overlay_id(TibType::Riparius, dx, dy), 111);
+    }
+
+    #[test]
+    fn same_cell_different_ore_ids_use_own_bases() {
+        let (dx, dy) = map_display_pos(2, 3, 8);
+        let off = ore_spread_offset(dx, dy);
+        assert_eq!(ore_spread_overlay_id(TibType::Riparius, dx, dy), 102 + off);
+        assert_eq!(ore_spread_overlay_id(TibType::Cruentus, dx, dy), 27 + off);
+        assert_eq!(ore_spread_overlay_id(TibType::Vinifera, dx, dy), 127 + off);
+        assert_eq!(ore_spread_overlay_id(TibType::Aboreus, dx, dy), 147 + off);
+        assert_ne!(
+            ore_spread_overlay_id(TibType::Riparius, dx, dy),
+            ore_spread_overlay_id(TibType::Cruentus, dx, dy)
+        );
+    }
+
+    #[test]
+    fn theater_yes_prefers_theater_ext_undeclared_prefers_shp() {
+        let root = temp_root("shp-prio");
+        write_ra2_mixes(&root);
+        write_bytes(&root.join("isotem.pal"), &solid_pal());
+        write_bytes(
+            &root.join("temperat.ini"),
+            b"[TileSet0000]\nFileName=clear\nTilesInSet=1\nSetName=Clear\n",
+        );
+        let px = [1u8; 16];
+        let shp = raw_shp(4, 4, &[&px, &px]);
+        // Both extensions present for THEATORE / PLAINORE.
+        write_bytes(&root.join("theatore.tem"), &shp);
+        write_bytes(&root.join("theatore.shp"), &shp);
+        write_bytes(&root.join("plainore.tem"), &shp);
+        write_bytes(&root.join("plainore.shp"), &shp);
+        // Only theater file for FALLBACKORE.
+        write_bytes(&root.join("fallbackore.tem"), &shp);
+        let lib = Library::open(std::slice::from_ref(&root), "ra2").expect("open");
+        let theater = resolve_theater("temperate", "ra2").unwrap();
+
+        let mut yes = bare_art();
+        yes.image = "THEATORE".into();
+        yes.theater = true;
+        assert_eq!(
+            resolve_shp(&lib, &yes, &theater).as_deref(),
+            Some("theatore.tem")
+        );
+
+        let mut no = bare_art();
+        no.image = "PLAINORE".into();
+        no.theater = false;
+        assert_eq!(
+            resolve_shp(&lib, &no, &theater).as_deref(),
+            Some("plainore.shp")
+        );
+
+        let mut only_tem = bare_art();
+        only_tem.image = "FALLBACKORE".into();
+        only_tem.theater = false;
+        assert_eq!(
+            resolve_shp(&lib, &only_tem, &theater).as_deref(),
+            Some("fallbackore.tem"),
+            "undeclared keeps theater-ext compat fallback"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tiberium_pattern_remaps_by_cell_keeps_data_frame() {
+        let root = temp_root("ore-pattern");
+        write_ra2_mixes(&root);
+        write_bytes(&root.join("isotem.pal"), &rgb_pal(63, 0, 0));
+        write_bytes(&root.join("temperat.pal"), &rgb_pal(0, 63, 0));
+        write_bytes(&root.join("unittem.pal"), &rgb_pal(0, 0, 63));
+        write_bytes(
+            &root.join("temperat.ini"),
+            b"[TileSet0000]\nFileName=clear\nTilesInSet=1\nSetName=Clear\n",
+        );
+
+        let mut rules = String::from("[OverlayTypes]\n");
+        for i in 0..40 {
+            if (27..=38).contains(&i) {
+                rules.push_str(&format!("{i}=GEM{i}\n"));
+            } else {
+                rules.push_str(&format!("{i}=OV{i}\n"));
+            }
+        }
+        for i in 27..=38 {
+            rules.push_str(&format!("[GEM{i}]\nImage=GEM{i}\nTiberium=yes\n"));
+        }
+        write_bytes(&root.join("rules.ini"), rules.as_bytes());
+
+        // Shadow=no keeps both SHP frames as body (ore path already uses
+        // shadow_hint=0; avoid accidental half-sheet shadow split).
+        let mut art = String::new();
+        for i in 27..=38 {
+            art.push_str(&format!("[GEM{i}]\nImage=GEM{i}\nTheater=yes\nShadow=no\n"));
+        }
+        write_bytes(&root.join("art.ini"), art.as_bytes());
+
+        // Two recognizable body frames per pattern: index 0 is transparent;
+        // frame0 marks variant slot, frame1 marks variant+8 (mod 16).
+        // Expected: gem31 → slots 4 / 12; gem36 → slots 9 / 1.
+        for i in 27..=38 {
+            let mark = (i as usize - 27).min(15);
+            let mut frame0 = [0u8; 16];
+            let mut frame1 = [0u8; 16];
+            frame0[mark] = 1;
+            frame1[(mark + 8) % 16] = 1;
+            let file = raw_shp(4, 4, &[&frame0, &frame1]);
+            write_bytes(&root.join(format!("gem{i}.tem")), &file);
+        }
+
+        let lib = Library::open(std::slice::from_ref(&root), "ra2").expect("open");
+        let land = {
+            let map = Map {
+                width: 8,
+                height: 8,
+                theater: "TEMPERATE".into(),
+                local: [0, 0, 8, 8],
+                tiles: Vec::new(),
+                waypoints: BTreeMap::new(),
+                overlays: vec![
+                    // Same original id 27; pattern ids differ by cell (36 vs 31).
+                    Overlay {
+                        rx: 0,
+                        ry: 0,
+                        id: 27,
+                        data: 1,
+                    },
+                    Overlay {
+                        rx: 2,
+                        ry: 3,
+                        id: 27,
+                        data: 1,
+                    },
+                    // Same cell (2,3), id 30 → same Cruentus pattern 31; data=1
+                    // reuses the same cached body frame as id 27 above.
+                    Overlay {
+                        rx: 2,
+                        ry: 3,
+                        id: 30,
+                        data: 1,
+                    },
+                    // Same variant 31, data=0 → different body frame index.
+                    Overlay {
+                        rx: 2,
+                        ry: 3,
+                        id: 30,
+                        data: 0,
+                    },
+                ],
+            };
+            Terrain::load(&lib, "ra2", map).expect("land")
+        };
+        let decor = Decor::load(&lib, "ra2", &land, &Ini::default());
+        assert_eq!(decor.items.len(), 4);
+
+        let bodies_at = |rx: i32, ry: i32| -> Vec<usize> {
+            decor
+                .items
+                .iter()
+                .filter(|i| i.cell_rx == rx && i.cell_ry == ry && i.ore)
+                .map(|i| i.body)
+                .collect()
+        };
+        let a = bodies_at(0, 0);
+        let b = bodies_at(2, 3);
+        assert_eq!(a.len(), 1);
+        assert_eq!(b.len(), 3);
+        // body is a per-frame cache index, not a file id.
+        // (0,0)→36 data=1 and (2,3)→31 data=1 use different pattern frames.
+        assert_ne!(a[0], b[0]);
+        // Same cell, ids 27/30 both remap to pattern 31 with data=1 → same frame.
+        assert_eq!(b[0], b[1]);
+        // data=0 keeps the same variant SHP but a distinct frame index.
+        assert_ne!(b[0], b[2]);
+
+        let overlay_green = rgba8(0, 63, 0);
+        let opaque_slots = |body: usize| -> Vec<(usize, [u8; 4])> {
+            decor.frames[body]
+                .pixels
+                .chunks_exact(4)
+                .enumerate()
+                .filter_map(|(i, p)| {
+                    if p[3] == 0 {
+                        None
+                    } else {
+                        Some((i, [p[0], p[1], p[2], p[3]]))
+                    }
+                })
+                .collect()
+        };
+        // Pattern 36 / data=1 → opaque only at slot 1 (not shadow cover).
+        let pix36 = opaque_slots(a[0]);
+        assert_eq!(pix36, vec![(1, overlay_green)]);
+        // Pattern 31 / data=1 → opaque only at slot 12.
+        let pix31_d1 = opaque_slots(b[0]);
+        assert_eq!(pix31_d1, vec![(12, overlay_green)]);
+        assert_eq!(opaque_slots(b[1]), pix31_d1);
+        // Pattern 31 / data=0 → opaque only at slot 4.
+        let pix31_d0 = opaque_slots(b[2]);
+        assert_eq!(pix31_d0, vec![(4, overlay_green)]);
+        assert_ne!(pix36, pix31_d1);
+        assert_ne!(pix31_d0, pix31_d1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn missing_pattern_art_falls_back_to_original() {
+        let (root, lib) = fixture_lib();
+        let land = {
+            let map = Map {
+                width: 8,
+                height: 8,
+                theater: "TEMPERATE".into(),
+                local: [0, 0, 8, 8],
+                tiles: Vec::new(),
+                waypoints: BTreeMap::new(),
+                overlays: vec![Overlay {
+                    rx: 0,
+                    ry: 0,
+                    id: 27,
+                    data: 0,
+                }],
+            };
+            Terrain::load(&lib, "ra2", map).expect("land")
+        };
+        // Pattern id 36 has no SHP in fixture_lib → must keep CRUENTUS.
+        let decor = Decor::load(&lib, "ra2", &land, &Ini::default());
+        assert_eq!(decor.items.len(), 1);
+        assert!(decor.items[0].ore);
+        assert!(!decor.frames.is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn apply_ore_update_swaps_pixels_none_hides_keeps_neighbors() {
+        let root = temp_root("ore-update");
+        write_ra2_mixes(&root);
+        write_bytes(&root.join("isotem.pal"), &rgb_pal(63, 0, 0));
+        write_bytes(&root.join("temperat.pal"), &rgb_pal(0, 63, 0));
+        write_bytes(&root.join("unittem.pal"), &rgb_pal(0, 0, 63));
+        write_bytes(
+            &root.join("temperat.ini"),
+            b"[TileSet0000]\nFileName=clear\nTilesInSet=1\nSetName=Clear\n",
+        );
+
+        let mut rules = String::from("[OverlayTypes]\n");
+        for i in 0..40 {
+            if i == 27 {
+                rules.push_str("27=CRUENTUS\n");
+            } else {
+                rules.push_str(&format!("{i}=OV{i}\n"));
+            }
+        }
+        rules.push_str("[CRUENTUS]\nImage=CRUENTUS\nTiberium=yes\n");
+        rules.push_str("[TREE01]\nImage=TREE01\n");
+        write_bytes(&root.join("rules.ini"), rules.as_bytes());
+        write_bytes(
+            &root.join("art.ini"),
+            b"[CRUENTUS]\nImage=CRUENTUS\nTheater=yes\nShadow=no\n\
+[TREE01]\nImage=TREE01\nTheater=yes\nShadow=no\n",
+        );
+
+        // 12 body frames; frame n paints only slot n (unique pixel fingerprint).
+        let mut frames: Vec<[u8; 16]> = Vec::new();
+        let mut frame_refs: Vec<&[u8]> = Vec::new();
+        for i in 0..12 {
+            let mut px = [0u8; 16];
+            px[i] = 1;
+            frames.push(px);
+        }
+        for px in &frames {
+            frame_refs.push(px.as_slice());
+        }
+        let ore_shp = raw_shp(4, 4, &frame_refs);
+        write_bytes(&root.join("cruentus.tem"), &ore_shp);
+        // Distinct tree mark at slot 15 so same-cell tree stays visible after ore None.
+        let mut tree_px = [0u8; 16];
+        tree_px[15] = 1;
+        write_bytes(
+            &root.join("tree01.tem"),
+            &raw_shp(4, 4, &[&tree_px, &tree_px]),
+        );
+
+        let lib = Library::open(std::slice::from_ref(&root), "ra2").expect("open");
+        let land = {
+            let map = Map {
+                width: 8,
+                height: 8,
+                theater: "TEMPERATE".into(),
+                local: [0, 0, 8, 8],
+                tiles: Vec::new(),
+                waypoints: BTreeMap::new(),
+                overlays: vec![
+                    Overlay {
+                        rx: 0,
+                        ry: 0,
+                        id: 27,
+                        data: 5,
+                    },
+                    Overlay {
+                        rx: 1,
+                        ry: 0,
+                        id: 27,
+                        data: 7,
+                    },
+                ],
+            };
+            Terrain::load(&lib, "ra2", map).expect("land")
+        };
+        // Tree shares (0,0) with ore — update must not clear it.
+        let map_ini = Ini::parse(b"[Terrain]\n0=TREE01\n").expect("ini");
+        let mut decor = Decor::load(&lib, "ra2", &land, &map_ini);
+        assert_eq!(decor.items.iter().filter(|i| i.ore).count(), 2);
+        assert!(
+            decor
+                .items
+                .iter()
+                .any(|i| !i.ore && i.cell_rx == 0 && i.cell_ry == 0)
+        );
+        // Shared sheet prewarms 0..=11 once for both cells.
+        assert_eq!(decor.ore_sheets.len(), 1);
+        assert_eq!(decor.ore_sheets[0].len(), 12);
+
+        let overlay_green = rgba8(0, 63, 0);
+        let opaque_slots = |decor: &Decor, body: usize| -> Vec<(usize, [u8; 4])> {
+            decor.frames[body]
+                .pixels
+                .chunks_exact(4)
+                .enumerate()
+                .filter_map(|(i, p)| {
+                    if p[3] == 0 {
+                        None
+                    } else {
+                        Some((i, [p[0], p[1], p[2], p[3]]))
+                    }
+                })
+                .collect()
+        };
+        fn ore_at(decor: &Decor, rx: i32, ry: i32) -> &DrawItem {
+            decor
+                .items
+                .iter()
+                .find(|i| i.ore && i.cell_rx == rx && i.cell_ry == ry)
+                .expect("ore")
+        }
+
+        assert_eq!(
+            opaque_slots(&decor, ore_at(&decor, 0, 0).body),
+            vec![(5, overlay_green)]
+        );
+        assert_eq!(
+            opaque_slots(&decor, ore_at(&decor, 1, 0).body),
+            vec![(7, overlay_green)]
+        );
+
+        let neighbor_body_before = ore_at(&decor, 1, 0).body;
+        let tree_body_before = decor
+            .items
+            .iter()
+            .find(|i| !i.ore && i.cell_rx == 0 && i.cell_ry == 0)
+            .expect("tree")
+            .body;
+
+        decor.apply_ore_update(0, 0, Some(3));
+        assert!(!ore_at(&decor, 0, 0).ore_gone);
+        assert_eq!(
+            opaque_slots(&decor, ore_at(&decor, 0, 0).body),
+            vec![(3, overlay_green)]
+        );
+        assert_eq!(ore_at(&decor, 1, 0).body, neighbor_body_before);
+        assert_eq!(
+            decor
+                .items
+                .iter()
+                .find(|i| !i.ore && i.cell_rx == 0 && i.cell_ry == 0)
+                .expect("tree")
+                .body,
+            tree_body_before
+        );
+
+        // Some(0) must remain drawable.
+        decor.apply_ore_update(0, 0, Some(0));
+        assert!(!ore_at(&decor, 0, 0).ore_gone);
+        assert_eq!(
+            opaque_slots(&decor, ore_at(&decor, 0, 0).body),
+            vec![(0, overlay_green)]
+        );
+
+        let bg = [9, 9, 9, 255];
+        let mut c = Canvas::new();
+        c.clear(bg);
+        let cam = land.world(0, 0);
+        decor.draw(&mut c, &land, cam, &state_depleted(vec![]));
+        assert!(
+            c.pixels.chunks_exact(4).any(|p| p == overlay_green),
+            "Some(0) must still blit ore"
+        );
+
+        decor.apply_ore_update(0, 0, None);
+        assert!(ore_at(&decor, 0, 0).ore_gone);
+        assert!(!ore_at(&decor, 1, 0).ore_gone);
+
+        c.clear(bg);
+        decor.draw(&mut c, &land, cam, &state_depleted(vec![]));
+        // Tree (iso red) remains on the cleared ore cell; neighbor ore untouched.
+        let tree_red = rgba8(63, 0, 0);
+        assert!(
+            c.pixels.chunks_exact(4).any(|p| p == tree_red),
+            "same-cell tree must remain after ore None"
+        );
+        assert_eq!(
+            opaque_slots(&decor, ore_at(&decor, 1, 0).body),
+            vec![(7, overlay_green)]
+        );
+
+        // Neighbor still draws when camera is on its cell.
+        c.clear(bg);
+        let cam1 = land.world(1, 0);
+        decor.draw(&mut c, &land, cam1, &state_depleted(vec![]));
+        assert!(
+            c.pixels.chunks_exact(4).any(|p| p == overlay_green),
+            "neighbor ore must keep drawing"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn apply_ore_update_clamps_past_sheet_and_ignores_non_ore_cells() {
+        let (root, lib) = fixture_lib();
+        let land = {
+            let map = Map {
+                width: 8,
+                height: 8,
+                theater: "TEMPERATE".into(),
+                local: [0, 0, 8, 8],
+                tiles: Vec::new(),
+                waypoints: BTreeMap::new(),
+                overlays: vec![Overlay {
+                    rx: 2,
+                    ry: 2,
+                    id: 27,
+                    data: 0,
+                }],
+            };
+            Terrain::load(&lib, "ra2", map).expect("land")
+        };
+        let map_ini = Ini::parse(b"[Terrain]\n3003=TREE01\n").expect("ini");
+        let mut decor = Decor::load(&lib, "ra2", &land, &map_ini);
+        let tree_body = decor
+            .items
+            .iter()
+            .find(|i| !i.ore && i.cell_rx == 3 && i.cell_ry == 3)
+            .expect("tree")
+            .body;
+        let ore_body = decor.items.iter().find(|i| i.ore).expect("ore").body;
+        // Fixture SHP has 2 body frames → sheet length 2; out-of-range clamps.
+        decor.apply_ore_update(2, 2, Some(200));
+        let ore = decor.items.iter().find(|i| i.ore).expect("ore");
+        assert!(!ore.ore_gone);
+        assert_ne!(ore.body, ore_body);
+        assert_eq!(decor.ore_sheets.first().map(|s| s.len()), Some(2));
+        // Non-ore cell update is a no-op.
+        decor.apply_ore_update(3, 3, None);
+        assert_eq!(
+            decor
+                .items
+                .iter()
+                .find(|i| !i.ore && i.cell_rx == 3 && i.cell_ry == 3)
+                .expect("tree")
+                .body,
+            tree_body
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn fixture_lib_with_lights() -> (PathBuf, Library) {
+        let (root, _) = fixture_lib();
+        // Rebuild library after appending light rules / art / SHP.
+        let mut rules = fs::read_to_string(root.join("rules.ini")).unwrap();
+        rules.push_str(
+            "[GALITE]\nImage=GALITE\nInvisibleInGame=yes\nLightVisibility=5000\n\
+LightIntensity=0.05\nLightRedTint=1\nLightGreenTint=1\nLightBlueTint=1\n\
+[POSLAMP]\nImage=CABHUT\nLightVisibility=512\nLightIntensity=0.2\n\
+LightRedTint=1\nLightGreenTint=0.5\nLightBlueTint=0.25\n\
+[NEGLAMP]\nImage=CABHUT\nLightVisibility=512\nLightIntensity=-0.2\n\
+LightRedTint=1\nLightGreenTint=1\nLightBlueTint=1\n\
+[INVISLIT]\nImage=CABHUT\nInvisibleInGame=yes\nLightVisibility=512\n\
+LightIntensity=0.15\n\
+[MAPLIT]\nImage=GALITE\nInvisibleInGame=yes\nLightVisibility=256\n\
+LightIntensity=0.01\nLightRedTint=1\nLightGreenTint=1\nLightBlueTint=1\n",
+        );
+        write_bytes(&root.join("rules.ini"), rules.as_bytes());
+        let mut art = fs::read_to_string(root.join("art.ini")).unwrap();
+        art.push_str(
+            "[GALITE]\nImage=GALITE\nFoundation=1x1\n\
+[POSLAMP]\nImage=CABHUT\nFoundation=1x1\nShadow=yes\n\
+[NEGLAMP]\nImage=CABHUT\nFoundation=1x1\nShadow=yes\n\
+[INVISLIT]\nImage=CABHUT\nFoundation=1x1\nShadow=yes\n\
+[MAPLIT]\nImage=GALITE\nFoundation=1x1\n",
+        );
+        write_bytes(&root.join("art.ini"), art.as_bytes());
+        let shp = raw_shp(4, 4, &[&[1u8; 16], &[1u8; 16]]);
+        write_bytes(&root.join("galite.shp"), &shp);
+        let lib = Library::open(std::slice::from_ref(&root), "ra2").expect("open");
+        (root, lib)
+    }
+
+    fn pixel_at(c: &Canvas, x: i32, y: i32) -> [u8; 4] {
+        let i = (y as usize * c.w + x as usize) * 4;
+        [
+            c.pixels[i],
+            c.pixels[i + 1],
+            c.pixels[i + 2],
+            c.pixels[i + 3],
+        ]
+    }
+
+    #[test]
+    fn map_override_changes_light_intensity_and_tint() {
+        let (root, lib) = fixture_lib_with_lights();
+        let land = bare_land("TEMPERATE", vec![]);
+        let base = Ini::parse(b"[Structures]\n0=Neutral,MAPLIT,256,2,2,0\n").expect("ini");
+        let over = Ini::parse(
+            b"[MAPLIT]\nLightIntensity=0.4\nLightRedTint=2\nLightGreenTint=0\nLightBlueTint=0\n\
+[Structures]\n0=Neutral,MAPLIT,256,2,2,0\n",
+        )
+        .expect("ini");
+        let decor_base = Decor::load(&lib, "ra2", &land, &base);
+        let decor_over = Decor::load(&lib, "ra2", &land, &over);
+        assert_eq!(decor_base.lamps.items.len(), 1);
+        assert_eq!(decor_over.lamps.items.len(), 1);
+        assert_eq!(decor_base.lamps.textures.len(), 1);
+        assert_eq!(decor_over.lamps.textures.len(), 1);
+        // Override intensity/tint must bake a different cached sheet.
+        assert_ne!(
+            decor_base.lamps.textures[0].pixels,
+            decor_over.lamps.textures[0].pixels
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn positive_and_negative_lamps_brighten_or_darken() {
+        let (root, lib) = fixture_lib_with_lights();
+        let land = bare_land("TEMPERATE", vec![]);
+        let pos = Ini::parse(b"[Structures]\n0=Neutral,POSLAMP,256,1,1,0\n").expect("ini");
+        let neg = Ini::parse(b"[Structures]\n0=Neutral,NEGLAMP,256,1,1,0\n").expect("ini");
+        let decor_pos = Decor::load(&lib, "ra2", &land, &pos);
+        let decor_neg = Decor::load(&lib, "ra2", &land, &neg);
+        assert_eq!(decor_pos.lamps.items.len(), 1);
+        assert!(decor_pos.lamps.items[0].positive);
+        assert_eq!(decor_neg.lamps.items.len(), 1);
+        assert!(!decor_neg.lamps.items[0].positive);
+
+        let cam = land.world(1, 1);
+        let bg = [80u8, 80, 80, 255];
+        let mut c = Canvas::new();
+        c.clear(bg);
+        decor_pos.draw_lights(&mut c, &land, cam);
+        let (wx, wy) = {
+            let (a, b) = land.world(1, 1);
+            (a - cam.0 + ORIGIN_X, b - cam.1 + ORIGIN_Y)
+        };
+        let lit = pixel_at(&c, wx, wy);
+        assert!(lit[0] > bg[0] || lit[1] > bg[1] || lit[2] > bg[2]);
+
+        c.clear(bg);
+        decor_neg.draw_lights(&mut c, &land, cam);
+        let dim = pixel_at(&c, wx, wy);
+        assert!(dim[0] < bg[0] || dim[1] < bg[1] || dim[2] < bg[2]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn light_radius_reaches_near_cell_not_far() {
+        let (root, lib) = fixture_lib_with_lights();
+        let land = bare_land("TEMPERATE", vec![]);
+        // Visibility 512 leptons = 2 cells half-extent.
+        let map_ini = Ini::parse(b"[Structures]\n0=Neutral,POSLAMP,256,2,2,0\n").expect("ini");
+        let decor = Decor::load(&lib, "ra2", &land, &map_ini);
+        assert_eq!(decor.lamps.items[0].visibility, 512.0);
+        let cam = land.world(2, 2);
+        let bg = [60u8, 60, 60, 255];
+        let mut c = Canvas::new();
+        c.clear(bg);
+        decor.draw_lights(&mut c, &land, cam);
+        let near = {
+            let (wx, wy) = land.world(2, 2);
+            pixel_at(&c, wx - cam.0 + ORIGIN_X, wy - cam.1 + ORIGIN_Y)
+        };
+        assert!(near != bg, "center must receive light");
+        // Three cells east is outside a ±2-cell (512 lepton) square, still on-screen.
+        let far = {
+            let (wx, wy) = land.world(5, 2);
+            pixel_at(&c, wx - cam.0 + ORIGIN_X, wy - cam.1 + ORIGIN_Y)
+        };
+        assert_eq!(far, bg, "cell outside lamp radius must stay unlit");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lights_outside_viewport_do_not_paint() {
+        let (root, lib) = fixture_lib_with_lights();
+        let land = bare_land("TEMPERATE", vec![]);
+        let map_ini = Ini::parse(b"[Structures]\n0=Neutral,POSLAMP,256,2,2,0\n").expect("ini");
+        let decor = Decor::load(&lib, "ra2", &land, &map_ini);
+        let mut c = Canvas::new();
+        let bg = [55u8, 55, 55, 255];
+        c.clear(bg);
+        let before = c.pixels.clone();
+        // Camera centered far away — lamp AABB misses the 1112×960 view.
+        let cam = land.world(80, 80);
+        decor.draw_lights(&mut c, &land, cam);
+        assert_eq!(
+            c.pixels, before,
+            "off-screen lamp must leave canvas unchanged"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn galite_and_invisible_lights_have_no_model_pixels() {
+        let (root, lib) = fixture_lib_with_lights();
+        let land = bare_land("TEMPERATE", vec![]);
+        let map_ini = Ini::parse(
+            b"[Structures]\n0=Neutral,GALITE,256,3,3,0\n1=Neutral,INVISLIT,256,4,4,0\n\
+2=Americans,GALITE,256,5,5,0\n",
+        )
+        .expect("ini");
+        let decor = Decor::load(&lib, "ra2", &land, &map_ini);
+        // Three lamps (all Structures), zero body items (pure / invisible).
+        assert_eq!(decor.lamps.items.len(), 3);
+        assert!(decor.items.is_empty());
+        assert!(decor.frames.is_empty());
+
+        let mut c = Canvas::new();
+        let bg = [40u8, 40, 40, 255];
+        c.clear(bg);
+        let cam = land.world(3, 3);
+        decor.draw(&mut c, &land, cam, &state_depleted(vec![]));
+        // Fixture body color is unit-palette blue (0,0,252) — must not appear.
+        let body_blue = rgba8(0, 0, 63);
+        assert!(
+            c.pixels.chunks_exact(4).all(|p| {
+                let pix = [p[0], p[1], p[2], p[3]];
+                pix != body_blue
+            }),
+            "pure/invisible lamps must not blit structure SHP pixels"
+        );
+        // Light still modulates the clear color near the post.
+        let (wx, wy) = land.world(3, 3);
+        let lit = pixel_at(&c, wx - cam.0 + ORIGIN_X, wy - cam.1 + ORIGIN_Y);
+        assert_ne!(lit, bg);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn draw_lights_runs_when_items_empty() {
+        let (root, lib) = fixture_lib_with_lights();
+        let land = bare_land("TEMPERATE", vec![]);
+        let map_ini = Ini::parse(b"[Structures]\n0=Neutral,GALITE,256,1,1,0\n").expect("ini");
+        let decor = Decor::load(&lib, "ra2", &land, &map_ini);
+        assert!(decor.items.is_empty());
+        assert_eq!(decor.lamps.items.len(), 1);
+        let mut c = Canvas::new();
+        let bg = [70u8, 70, 70, 255];
+        c.clear(bg);
+        let cam = land.world(1, 1);
+        decor.draw(&mut c, &land, cam, &state_depleted(vec![]));
+        assert!(c.pixels.chunks_exact(4).any(|p| p != [70, 70, 70, 255]));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn site_size_skips_static_model_keeps_other_decor_and_lamps() {
+        let (root, lib) = fixture_lib_with_lights();
+        let mut land = bare_land("TEMPERATE", vec![]);
+        // Synthetic map: entityized hut at (4,5), plain hut at (7,7), tree, glowing hut.
+        land.mark_site(4, 5, 1, 1);
+        let map_ini = Ini::parse(
+            b"[Terrain]\n5005=TREE01\n\
+[Structures]\n0=Neutral,CABHUT,256,4,5,0\n1=Neutral,CABHUT,256,7,7,0\n\
+2=Neutral,POSLAMP,256,2,2,0\n3=Neutral,GALITE,256,3,3,0\n",
+        )
+        .expect("ini");
+        let decor = Decor::load(&lib, "ra2", &land, &map_ini);
+        assert!(
+            !decor.items.iter().any(|i| i.cell_rx == 4 && i.cell_ry == 5),
+            "site_size anchor must not keep a static building ghost"
+        );
+        assert!(
+            decor
+                .items
+                .iter()
+                .any(|i| !i.ore && i.cell_rx == 7 && i.cell_ry == 7),
+            "unmarked neutral hut must still draw"
+        );
+        assert!(
+            decor
+                .items
+                .iter()
+                .any(|i| !i.ore && i.cell_rx == 5 && i.cell_ry == 5),
+            "terrain tree must not be dropped"
+        );
+        // Visible glowing building keeps its SHP body; pure GALITE does not.
+        assert!(
+            decor.items.iter().any(|i| i.cell_rx == 2 && i.cell_ry == 2),
+            "visible lit building must keep its entity art"
+        );
+        assert!(
+            !decor.items.iter().any(|i| i.cell_rx == 3 && i.cell_ry == 3),
+            "pure light post must stay model-less"
+        );
+        assert_eq!(decor.lamps.items.len(), 2, "POSLAMP + GALITE lamps");
+        // mark_site must not be treated as path / surface mutation by decor.
+        assert_eq!(land.site_size(4, 5), Some((1, 1)));
+        assert_eq!(land.site_size(7, 7), None);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn site_size_lit_building_keeps_lamp_without_static_body() {
+        let (root, lib) = fixture_lib_with_lights();
+        let mut land = bare_land("TEMPERATE", vec![]);
+        land.mark_site(2, 2, 1, 1);
+        let map_ini = Ini::parse(b"[Structures]\n0=Neutral,POSLAMP,256,2,2,0\n").expect("ini");
+        let decor = Decor::load(&lib, "ra2", &land, &map_ini);
+        assert_eq!(decor.lamps.items.len(), 1);
+        assert!(
+            decor.items.is_empty(),
+            "entityized lit building must not leave a static SHP double"
+        );
+        let cam = land.world(2, 2);
+        let bg = [90u8, 90, 90, 255];
+        let mut c = Canvas::new();
+        c.clear(bg);
+        decor.draw_lights(&mut c, &land, cam);
+        let (wx, wy) = land.world(2, 2);
+        let lit = pixel_at(&c, wx - cam.0 + ORIGIN_X, wy - cam.1 + ORIGIN_Y);
+        assert_ne!(lit, bg, "lamp still modulates after model skip");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn huge_visibility_clips_to_view_and_spares_hud_strip() {
+        let (root, lib) = fixture_lib_with_lights();
+        let land = bare_land("TEMPERATE", vec![]);
+        // Oversized LightVisibility via map override — must not overflow or paint HUD.
+        let map_ini = Ini::parse(
+            b"[POSLAMP]\nLightVisibility=2147483647\n\
+[Structures]\n0=Neutral,POSLAMP,256,2,2,0\n",
+        )
+        .expect("ini");
+        let decor = Decor::load(&lib, "ra2", &land, &map_ini);
+        assert_eq!(decor.lamps.items.len(), 1);
+        assert_eq!(decor.lamps.items[0].visibility, 2_147_483_647.0);
+
+        let mut c = Canvas::new();
+        let bg = [45u8, 45, 45, 255];
+        let hud = [9u8, 8, 7, 255];
+        c.clear(bg);
+        // HUD strip is x >= VIEW_W (1112) on the 1280-wide canvas.
+        for y in 0..960 {
+            for x in 1112..1280 {
+                let i = (y * c.w + x) * 4;
+                c.pixels[i..i + 4].copy_from_slice(&hud);
+            }
+        }
+        let cam = land.world(2, 2);
+        decor.draw_lights(&mut c, &land, cam);
+        for y in 0i32..960 {
+            for x in 1112i32..1280 {
+                assert_eq!(pixel_at(&c, x, y), hud, "HUD strip must stay untouched");
+            }
+        }
+        let (wx, wy) = land.world(2, 2);
+        let lit = pixel_at(&c, wx - cam.0 + ORIGIN_X, wy - cam.1 + ORIGIN_Y);
+        assert_ne!(lit, bg, "center inside view still receives light");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn distant_small_lamp_does_not_scan_paint() {
+        let (root, lib) = fixture_lib_with_lights();
+        let land = bare_land("TEMPERATE", vec![]);
+        let map_ini = Ini::parse(b"[Structures]\n0=Neutral,POSLAMP,256,2,2,0\n").expect("ini");
+        let decor = Decor::load(&lib, "ra2", &land, &map_ini);
+        let mut c = Canvas::new();
+        let bg = [33u8, 33, 33, 255];
+        c.clear(bg);
+        let before = c.pixels.clone();
+        // Camera far from the lamp; finite 512-lepton AABB must miss the view.
+        let cam = land.world(90, 90);
+        decor.draw_lights(&mut c, &land, cam);
+        assert_eq!(c.pixels, before);
+        let _ = fs::remove_dir_all(&root);
+    }
+}

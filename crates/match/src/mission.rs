@@ -1,0 +1,5063 @@
+//! Native campaign trigger scheduler: timer / variable / population gates to
+//! reinforcement arrivals, scripted sight, mission text, countdown timer, and
+//! win/lose outcomes.
+//! Runtime wiring is out of scope; only
+//! `Mission::{new,advance,drain_sight,status,register_owner,observe_population,
+//! observe_types,bind_arrival,detach_orders,tick_teams}`,
+//! `Arrival`, `SightEffect`, `MissionCue`, and `MissionStatus` are public.
+//! `configure_world` / `observe_world` / `observe_focus` / `bind_flashes` /
+//! `flash_until` are `pub(crate)` for the match battle loop.
+
+mod construction;
+mod countries;
+mod delays;
+mod effects;
+mod flashes;
+mod grid;
+mod losses;
+mod recruit;
+mod scripts;
+mod world;
+
+pub(crate) use construction::{BaseNode, BasePlan};
+pub(crate) use effects::WorldEffect;
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::mem;
+
+use rera21_sim::battle::{KIND_BASE, SIDE_PLAYER, Unit};
+
+/// Pre-parsed INI sections: name → ordered `(key, value)` pairs.
+pub type Sections = BTreeMap<String, Vec<(String, String)>>;
+
+/// One TaskForce line ready to spawn at a map cell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Arrival {
+    pub type_id: String,
+    pub owner: String,
+    pub side: u8,
+    pub x: i32,
+    pub y: i32,
+    pub count: u16,
+    /// Scripted team instance from `Teams::start_arrival`; `0` means no script.
+    pub group: u32,
+}
+
+/// Queued shroud change from trigger actions 16 / 17 / 18 / 51 / 101.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SightEffect {
+    RevealAll,
+    Reset,
+    Reveal { x: i32, y: i32, radius: i32 },
+    Hide { x: i32, y: i32, radius: i32 },
+}
+
+/// One presentation cue from a fired trigger action (sound / speech / camera / radar).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MissionCue {
+    pub seq: u32,
+    pub tick: u32,
+    pub kind: u32,
+    pub value: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub x: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub y: Option<i32>,
+    /// Exclusive flash length in ticks; only action 115 sets this.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration: Option<u32>,
+}
+
+/// Campaign HUD / end-state snapshot. `winner`: `0` player win, `1` player lose.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MissionStatus {
+    pub winner: Option<u8>,
+    pub timer_seconds: Option<u32>,
+    pub timer_label: Option<String>,
+    pub texts: Vec<String>,
+    pub revision: u32,
+    /// Recent presentation cues; omitted from JSON when empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cues: Vec<MissionCue>,
+    /// Combined mission input lock (manual 46/47 and/or chrono screen); omit when false.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub input_locked: bool,
+    /// Chrono screen whiteness 0..=255 (action 127); omitted when 0.
+    #[serde(skip_serializing_if = "is_u8_zero")]
+    pub chrono_white: u8,
+    /// Local-player radar blackout (action 139); omitted when false.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub radar_offline: bool,
+}
+
+/// Absolute 15 Hz campaign trigger clock over map INI sections.
+pub struct Mission {
+    triggers: Vec<TriggerInst>,
+    by_id: HashMap<String, usize>,
+    /// Discrete event triggers (incl. 25/26 / 38..=43) before state polls; INI order within each group.
+    run_order: Vec<usize>,
+    /// Reused each `advance` so candidate filtering does not allocate or re-sort.
+    candidates: Vec<usize>,
+    teams: HashMap<String, TeamDef>,
+    task_forces: HashMap<String, Vec<TaskEntry>>,
+    waypoints: HashMap<u32, (i32, i32)>,
+    locals: HashMap<u32, bool>,
+    /// Per-mission global flags (actions 28/29, events 27/28); never shared with locals.
+    globals: HashMap<u32, bool>,
+    /// CreateTeam / DestroyTeam recruitment queue (actions 4 / 5).
+    recruits: recruit::Recruiter,
+    /// Live scripted team instances; group `0` is unused.
+    scripted: scripts::Teams,
+    player_keys: HashSet<String>,
+    ally_keys: HashSet<String>,
+    /// CountryType / Houses index → normalized house key for WinnerIs / LoserIs.
+    house_by_id: HashMap<i64, String>,
+    /// Normalized house name → dense population slot (stable, no per-frame string clones).
+    house_pop_index: HashMap<String, usize>,
+    /// Living unit / building counts and whether the house ever appeared on-map.
+    house_pops: Vec<HousePop>,
+    /// Unit id → house population slot from `register_owner` / side-0 default.
+    owner_by_unit: HashMap<u32, usize>,
+    /// Slot for `Basic.Player` when unregistered side-0 units appear.
+    basic_player_idx: Option<usize>,
+    /// Latest player credits from `observe_population` (CreditsExceed).
+    player_credits: u32,
+    /// Live counts for tech types referenced by events 60 / 61 only.
+    tech_types: HashMap<String, TechTypeObs>,
+    last_tick: Option<u32>,
+    sight: Vec<SightEffect>,
+    winner: Option<u8>,
+    texts: Vec<String>,
+    text_revision: u32,
+    /// Presentation cues (actions 19/21/48/55/99/112/116); capped, seq from 1.
+    cues: Vec<MissionCue>,
+    /// Last issued cue seq within this mission instance (0 = none yet).
+    cue_seq: u32,
+    timer_remaining_ticks: Option<u32>,
+    timer_running: bool,
+    timer_label: Option<String>,
+    /// One-advance pulse for MissionTimerExpired (event 14).
+    timer_expire_pulse: bool,
+    /// Cell / object tag pulses and building-exists checks (events 1/6/7/…).
+    world: world::WorldEvents,
+    /// Queued world mutations from trigger actions (drained by the battle loop).
+    effects: Vec<WorldEffect>,
+    /// AI base plans from map house nodes; action 3 enables a non-player house plan.
+    pub(crate) plans: Vec<BasePlan>,
+    /// Starting kind-2 buildings for RestoreStartingBuildings (130): house slot, type, cell.
+    initial_bases: Vec<(usize, String, i32, i32)>,
+    /// True after the one-shot backup (or when the map never uses action 130).
+    bases_captured: bool,
+    /// Per-house power / factory observation for events 17 / 30 / 58.
+    grid: grid::Grid,
+    /// Persistent unit/building loss & sale conditions (events 15 / 16 / 55 / 56).
+    losses: losses::Losses,
+    /// Deterministic relative delay windows for event 51.
+    delays: delays::Delays,
+    /// Manual campaign input lock from actions 46 / 47 (independent of chrono).
+    input_locked: bool,
+    /// Action 127 chrono screen: `(start_tick, duration_ticks)`.
+    chrono_screen: Option<(u32, u32)>,
+    /// Action 139 radar blackout exclusive end tick (local player only).
+    radar_offline_until: Option<u32>,
+    /// Fog-safe unit flashes from actions 104 / 131.
+    flashes: flashes::Flashes,
+    /// Selected campaign difficulty bit (`DIFF_*`); compared to each trigger's allow bits.
+    difficulty_mask: u8,
+}
+
+#[derive(Clone, Copy, Default)]
+struct TechTypeObs {
+    count: u32,
+    known: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+struct HousePop {
+    units: u32,
+    buildings: u32,
+    ever_seen: bool,
+}
+
+#[derive(Clone)]
+struct TeamDef {
+    house: String,
+    task_force: String,
+    waypoint: Option<u32>,
+    transport_waypoint: Option<u32>,
+}
+
+#[derive(Clone)]
+struct TaskEntry {
+    count: u16,
+    type_id: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum RepeatMode {
+    OnceAny,
+    OnceAll,
+    /// Tag repeat type 2: re-arm after firing (relative timer / world pulses).
+    Repeat,
+}
+
+#[derive(Clone)]
+pub(super) struct TriggerEvent {
+    pub(super) kind: u32,
+    pub(super) param: i64,
+    /// Extra unit/type id when `paramKind == 2` (events 60 / 61).
+    pub(super) type_name: Option<String>,
+}
+
+#[derive(Clone)]
+struct TriggerAction {
+    kind: u32,
+    /// Seven FA2/YR action parameters (P1..P7).
+    params: [String; 7],
+}
+
+struct TriggerInst {
+    disabled: bool,
+    finished: bool,
+    /// Permanent remove (actions 12 / 70); EnableTrigger / ForceTrigger cannot revive.
+    destroyed: bool,
+    repeat: RepeatMode,
+    events: Vec<TriggerEvent>,
+    actions: Vec<TriggerAction>,
+    /// True when any condition is a discrete entry/capture/destroy pulse (not a state poll).
+    event_driven: bool,
+    /// Raw `[Triggers]` house field (fields[0]) before population resolution.
+    owner_name: String,
+    /// Population slot for `[Triggers]` house (field 0); used by events 32 / 57 / 19..=22 / 34.
+    owner_house: Option<usize>,
+    /// Tick at which the relative timer (event 13) started or last re-armed.
+    timer_origin: u32,
+    /// Edge latch so timer / always events do not re-fire every tick until reset.
+    fired_edge: bool,
+    /// Blocks ForceTrigger / candidate re-entry from running the same id twice in one tick.
+    last_executed_tick: Option<u32>,
+    execution_count: u32,
+    /// INI difficulty allow bits: `DIFF_EASY` / `DIFF_NORMAL` / `DIFF_HARD` (fields 4/5/6).
+    difficulty_bits: u8,
+}
+
+/// Discrete transaction events: resolve before state predicates such as BuildingNotExists.
+fn is_discrete_event(kind: u32) -> bool {
+    matches!(
+        kind,
+        1 | 59 | 6 | 44 | 7 | 29 | 48 | 19 | 20 | 21 | 22 | 25 | 26 | 34 | 38..=43
+    )
+}
+
+const TICKS_PER_SECOND: u32 = 15;
+const MAX_FORCE_DEPTH: u32 = 32;
+const MAX_ARRIVALS_PER_ADVANCE: usize = 256;
+const MAX_TRIGGER_FIRES_PER_ADVANCE: u32 = 64;
+const MAX_STATUS_TEXTS: usize = 6;
+const MAX_STATUS_CUES: usize = 32;
+/// Trigger / mission difficulty allow bits (INI fields 4 / 5 / 6).
+const DIFF_EASY: u8 = 1 << 0;
+const DIFF_NORMAL: u8 = 1 << 1;
+const DIFF_HARD: u8 = 1 << 2;
+const MAX_CUE_VALUE_CHARS: usize = 64;
+const MAX_TIMER_SECONDS: u32 = 1_000_000;
+/// Cap authored event/action counts before `Vec::with_capacity` trusts the INI.
+const MAX_EVENTS_PER_TRIGGER: usize = 64;
+const MAX_ACTIONS_PER_TRIGGER: usize = 64;
+/// Stock GeneralRules fallback when rules INI omits RevealTriggerRadius (capped at 10 there).
+const DEFAULT_REVEAL_TRIGGER_RADIUS: i32 = 9;
+
+impl Mission {
+    /// Build with default campaign difficulty `normal`.
+    pub fn new(sections: &Sections) -> Self {
+        Self::from_sections(sections, "normal")
+    }
+
+    fn from_sections(sections: &Sections, difficulty: &str) -> Self {
+        let difficulty_mask = parse_difficulty_mask(difficulty);
+        let index = SectionIndex::new(sections);
+        let player_house = index
+            .get("Basic")
+            .and_then(|e| entry(e, "Player"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let mut house_meta: HashMap<String, HouseMeta> = HashMap::new();
+        if let Some(list) = index.get("Houses") {
+            for (_, name) in list {
+                let name = name.trim();
+                if name.is_empty() || is_none(name) {
+                    continue;
+                }
+                let meta = read_house(&index, name);
+                house_meta.insert(normalize(name), meta);
+            }
+        }
+        // Named house sections may exist without a [Houses] index entry.
+        for sec_name in sections.keys() {
+            if house_meta.contains_key(&normalize(sec_name)) {
+                continue;
+            }
+            if index
+                .get(sec_name)
+                .is_some_and(|e| entry(e, "Country").is_some())
+            {
+                let meta = read_house(&index, sec_name);
+                house_meta.insert(normalize(sec_name), meta);
+            }
+        }
+
+        let mut player_keys = HashSet::new();
+        let mut ally_keys = HashSet::new();
+        if let Some(ref ph) = player_house {
+            let key = normalize(ph);
+            player_keys.insert(key.clone());
+            if let Some(meta) = house_meta.get(&key) {
+                for a in &meta.aliases {
+                    player_keys.insert(a.clone());
+                }
+                for ally in &meta.allies {
+                    ally_keys.insert(ally.clone());
+                    if let Some(am) = house_meta.get(ally) {
+                        for a in &am.aliases {
+                            ally_keys.insert(a.clone());
+                        }
+                    }
+                }
+            } else {
+                // Bare Basic.Player with only a Country-style name.
+                player_keys.insert(key);
+            }
+        }
+        // Player keys are not allies of themselves.
+        for p in &player_keys {
+            ally_keys.remove(p);
+        }
+
+        let house_by_id = build_house_id_index(&index, &house_meta);
+
+        // One population slot per house; every alias shares the slot so register_owner
+        // ("Greeks") matches house_by_id ("Greece") without per-frame string work.
+        let mut house_pop_index = HashMap::new();
+        let mut house_pops = Vec::new();
+        let mut house_keys: Vec<&String> = house_meta.keys().collect();
+        house_keys.sort();
+        for key in house_keys {
+            let idx = ensure_house_pop_slot(&mut house_pop_index, &mut house_pops, key);
+            if let Some(meta) = house_meta.get(key) {
+                for alias in &meta.aliases {
+                    house_pop_index.entry(alias.clone()).or_insert(idx);
+                }
+            }
+        }
+        let basic_player_idx = player_house.as_ref().map(|ph| {
+            let key = normalize(ph);
+            if let Some(&idx) = house_pop_index.get(&key) {
+                idx
+            } else {
+                ensure_house_pop_slot(&mut house_pop_index, &mut house_pops, ph)
+            }
+        });
+
+        let mut waypoints = HashMap::new();
+        if let Some(entries) = index.get("Waypoints") {
+            for (k, v) in entries {
+                let Ok(number) = k.trim().parse::<u32>() else {
+                    continue;
+                };
+                let Ok(cell) = v.trim().parse::<i64>() else {
+                    continue;
+                };
+                if !(0..i64::from(i32::MAX)).contains(&cell) {
+                    continue;
+                };
+                let cell = cell as i32;
+                let ry = cell / 1000;
+                let rx = cell - ry * 1000;
+                waypoints.insert(number, (rx, ry));
+            }
+        }
+
+        let mut task_forces = HashMap::new();
+        if let Some(list) = index.get("TaskForces") {
+            for (_, id) in list {
+                let id = id.trim();
+                if id.is_empty() || is_none(id) {
+                    continue;
+                }
+                if let Some(entries) = read_task_force(&index, id) {
+                    task_forces.insert(normalize(id), entries);
+                }
+            }
+        }
+
+        let mut teams = HashMap::new();
+        if let Some(list) = index.get("TeamTypes") {
+            for (_, id) in list {
+                let id = id.trim();
+                if id.is_empty() || is_none(id) {
+                    continue;
+                }
+                if let Some(team) = read_team(&index, id) {
+                    teams.insert(normalize(id), team);
+                }
+            }
+        }
+
+        let mut locals = HashMap::new();
+        if let Some(entries) = index.get("VariableNames") {
+            for (k, v) in entries {
+                let Ok(idx) = k.trim().parse::<u32>() else {
+                    continue;
+                };
+                let mut parts = v.splitn(2, ',');
+                let _name = parts.next();
+                let raw = parts.next().unwrap_or("0").trim();
+                let value = matches!(raw, "1" | "true" | "yes" | "on");
+                locals.insert(idx, value);
+            }
+        }
+
+        let tags_by_id = read_tags(&index);
+        let events_by = read_events(&index);
+        let actions_by = read_actions(&index);
+
+        let mut triggers = Vec::new();
+        let mut by_id = HashMap::new();
+        if let Some(entries) = index.get("Triggers") {
+            for (id, value) in entries {
+                let id = id.trim();
+                if id.is_empty() || by_id.contains_key(&normalize(id)) {
+                    continue;
+                }
+                let fields: Vec<&str> = value.split(',').map(str::trim).collect();
+                // HOUSE,ATTACHED_TRIGGER_ID,NAME,DISABLED,EASY,NORMAL,HARD,_
+                if fields.len() < 8 {
+                    continue;
+                }
+                let disabled = parse_bool_flag(fields[3]);
+                // Fields 4/5/6 = easy/normal/hard. All-off rows are omitted.
+                // Wrong-difficulty rows stay in `by_id` so Tags can walk attached chains.
+                let mut difficulty_bits = 0u8;
+                if parse_bool_flag(fields[4]) {
+                    difficulty_bits |= DIFF_EASY;
+                }
+                if parse_bool_flag(fields[5]) {
+                    difficulty_bits |= DIFF_NORMAL;
+                }
+                if parse_bool_flag(fields[6]) {
+                    difficulty_bits |= DIFF_HARD;
+                }
+                if difficulty_bits == 0 {
+                    continue;
+                }
+                // Tags=repeat,name,TRIGGER_ID — match the third field, not the trigger name.
+                let repeat = tags_by_id
+                    .get(&normalize(id))
+                    .copied()
+                    .unwrap_or(RepeatMode::OnceAny);
+                let owner_raw = fields[0];
+                let owner_house = if owner_raw.is_empty() || is_none(owner_raw) {
+                    None
+                } else {
+                    house_pop_index.get(&normalize(owner_raw)).copied()
+                };
+                let key = normalize(id);
+                let events = events_by.get(&key).cloned().unwrap_or_default();
+                let actions = actions_by.get(&key).cloned().unwrap_or_default();
+                let event_driven = events.iter().any(|ev| is_discrete_event(ev.kind));
+                by_id.insert(key, triggers.len());
+                triggers.push(TriggerInst {
+                    disabled,
+                    finished: false,
+                    destroyed: false,
+                    repeat,
+                    events,
+                    actions,
+                    event_driven,
+                    owner_name: owner_raw.to_string(),
+                    owner_house,
+                    timer_origin: 0,
+                    fired_edge: false,
+                    last_executed_tick: None,
+                    execution_count: 0,
+                    difficulty_bits,
+                });
+            }
+        }
+
+        // Stable order once: discrete pulses before state polls; preserve INI order in each group.
+        let mut run_order = Vec::with_capacity(triggers.len());
+        for (i, t) in triggers.iter().enumerate() {
+            if t.event_driven {
+                run_order.push(i);
+            }
+        }
+        for (i, t) in triggers.iter().enumerate() {
+            if !t.event_driven {
+                run_order.push(i);
+            }
+        }
+        let candidates = Vec::with_capacity(triggers.len());
+
+        let world = world::WorldEvents::new(sections, &by_id);
+
+        let recruits = recruit::Recruiter::new(sections);
+        let scripted = scripts::Teams::new(sections);
+
+        // Only types named by TechTypeExists / DoesNotExist (60 / 61) are counted.
+        let mut tech_types = HashMap::new();
+        for trigger in &triggers {
+            for ev in &trigger.events {
+                if !matches!(ev.kind, 60 | 61) {
+                    continue;
+                }
+                let Some(ref name) = ev.type_name else {
+                    continue;
+                };
+                let key = normalize(name);
+                if key.is_empty() {
+                    continue;
+                }
+                tech_types.entry(key).or_insert(TechTypeObs::default());
+            }
+        }
+
+        // Maps without RestoreStartingBuildings (130) skip the one-shot base backup.
+        let needs_base_backup = triggers
+            .iter()
+            .any(|t| t.actions.iter().any(|a| a.kind == 130));
+
+        Self {
+            triggers,
+            by_id,
+            run_order,
+            candidates,
+            teams,
+            task_forces,
+            waypoints,
+            locals,
+            globals: HashMap::new(),
+            recruits,
+            scripted,
+            player_keys,
+            ally_keys,
+            house_by_id,
+            house_pop_index,
+            house_pops,
+            owner_by_unit: HashMap::new(),
+            basic_player_idx,
+            player_credits: 0,
+            tech_types,
+            last_tick: None,
+            sight: Vec::new(),
+            winner: None,
+            texts: Vec::new(),
+            text_revision: 0,
+            cues: Vec::new(),
+            cue_seq: 0,
+            timer_remaining_ticks: None,
+            timer_running: false,
+            timer_label: None,
+            timer_expire_pulse: false,
+            world,
+            effects: Vec::new(),
+            plans: construction::read_plans(&index),
+            initial_bases: Vec::new(),
+            bases_captured: !needs_base_backup,
+            grid: grid::Grid::default(),
+            losses: losses::Losses::default(),
+            delays: delays::Delays::default(),
+            input_locked: false,
+            chrono_screen: None,
+            radar_offline_until: None,
+            flashes: flashes::Flashes::new(),
+            difficulty_mask,
+        }
+    }
+
+    /// Like `new`, with campaign `difficulty` (`easy`|`normal`|`hard`), then optionally
+    /// replace `house_by_id` from rules+map Countries and rebind world house slots.
+    pub(crate) fn with_rules(
+        sections: &Sections,
+        rule_sections: Option<&Sections>,
+        difficulty: &str,
+    ) -> Self {
+        let mut mission = Self::from_sections(sections, difficulty);
+        if let Some(index) = countries::resolve(sections, rule_sections) {
+            mission.house_by_id = index;
+        }
+        mission
+            .world
+            .bind_house_slots(&mission.house_by_id, &mission.house_pop_index);
+        mission
+    }
+
+    #[inline]
+    fn difficulty_allows(&self, idx: usize) -> bool {
+        self.triggers
+            .get(idx)
+            .is_some_and(|t| (t.difficulty_bits & self.difficulty_mask) != 0)
+    }
+
+    /// Bind object tags / rules indexes for world pulse events before tick 0.
+    pub(crate) fn configure_world(
+        &mut self,
+        rule_sections: Option<&Sections>,
+        object_tags: &BTreeMap<String, String>,
+    ) {
+        self.world.configure(rule_sections, object_tags);
+        self.losses.configure(rule_sections);
+    }
+
+    /// Refresh cell/object pulses from the live battle before `advance`.
+    ///
+    /// `resolve` returns `(type_id, is_airborne)` for a unit id when known.
+    pub(crate) fn observe_world<'a>(
+        &mut self,
+        battle: &rera21_sim::battle::Battle,
+        resolve: impl Fn(u32) -> Option<(&'a str, bool)>,
+    ) {
+        if !self.bases_captured {
+            self.capture_initial_bases(battle, &resolve);
+        }
+        self.recruits.observe(battle, &resolve);
+        self.world.observe(battle, resolve, &self.owner_by_unit);
+    }
+
+    /// One-shot backup of living, registered kind-2 buildings (id order).
+    ///
+    /// Uses `owner_by_unit` slots and `resolve` type ids only — never side.
+    fn capture_initial_bases<'a>(
+        &mut self,
+        battle: &rera21_sim::battle::Battle,
+        resolve: &impl Fn(u32) -> Option<(&'a str, bool)>,
+    ) {
+        let mut rows: Vec<(u32, usize, String, i32, i32)> = Vec::new();
+        for unit in battle.units() {
+            if unit.hp <= 0 || unit.kind != KIND_BASE {
+                continue;
+            }
+            let Some(&slot) = self.owner_by_unit.get(&unit.id) else {
+                continue;
+            };
+            let Some((type_id, _)) = resolve(unit.id) else {
+                continue;
+            };
+            rows.push((unit.id, slot, type_id.to_string(), unit.x, unit.y));
+        }
+        rows.sort_unstable_by_key(|row| row.0);
+        self.initial_bases = rows
+            .into_iter()
+            .map(|(_, slot, type_id, x, y)| (slot, type_id, x, y))
+            .collect();
+        self.bases_captured = true;
+    }
+
+    /// Starting buildings for `owner` as reverse-order `(type_id, x, y)` copies.
+    pub(crate) fn starting_bases(&self, owner: &str) -> Vec<(String, i32, i32)> {
+        let owner = owner.trim();
+        if owner.is_empty() || is_none(owner) {
+            return Vec::new();
+        }
+        let Some(&slot) = self.house_pop_index.get(&normalize(owner)) else {
+            return Vec::new();
+        };
+        let mut out: Vec<(String, i32, i32)> = self
+            .initial_bases
+            .iter()
+            .filter(|(s, ..)| *s == slot)
+            .map(|(_, type_id, x, y)| (type_id.clone(), *x, *y))
+            .collect();
+        out.reverse();
+        out
+    }
+
+    /// Refresh discovery / selection / new-building focus pulses (events 4 / 33 / 19).
+    ///
+    /// Call after `observe_world` and before `advance`, using the prior frame's shroud.
+    pub(crate) fn observe_focus(&mut self, selected: &[u32], explored: impl Fn(i32, i32) -> bool) {
+        self.world.observe_focus(selected, explored);
+    }
+
+    /// Attach a spawned unit to a scripted reinforce group (`0` is a no-op).
+    pub fn bind_arrival(&mut self, group: u32, id: u32) {
+        self.scripted.attach(group, id);
+    }
+
+    /// Drop units from scripted team control (player order takeover).
+    pub fn detach_orders(&mut self, ids: &[u32]) {
+        self.recruits.detach(ids);
+        self.scripted.detach(ids);
+    }
+
+    /// Advance scripted team orders against the campaign battle.
+    pub fn tick_teams(&mut self, battle: &mut rera21_sim::battle::Battle) {
+        self.recruits.run(
+            battle,
+            &mut self.scripted,
+            &self.owner_by_unit,
+            &self.house_pop_index,
+        );
+        self.scripted
+            .tick_with_targets(battle, &mut self.locals, &self.world.building_ordinals);
+    }
+
+    /// Bind a battle unit id to a map House name for DestroyedAll* conditions.
+    pub fn register_owner(&mut self, id: u32, name: &str) {
+        let name = name.trim();
+        if name.is_empty() || is_none(name) {
+            return;
+        }
+        let idx = ensure_house_pop_slot(&mut self.house_pop_index, &mut self.house_pops, name);
+        self.owner_by_unit.insert(id, idx);
+    }
+
+    /// Refresh per-house living counts and player credits before `advance`.
+    ///
+    /// Unregistered side-0 units default to `Basic.Player`. Other sides are
+    /// ignored unless `register_owner` named their House — never guessed.
+    pub fn observe_population(&mut self, units: &[Unit], credits: u32) {
+        self.player_credits = credits;
+        for pop in &mut self.house_pops {
+            pop.units = 0;
+            pop.buildings = 0;
+        }
+        for unit in units {
+            if unit.hp <= 0 {
+                continue;
+            }
+            let idx = if let Some(&idx) = self.owner_by_unit.get(&unit.id) {
+                idx
+            } else if unit.side == SIDE_PLAYER {
+                let Some(idx) = self.basic_player_idx else {
+                    continue;
+                };
+                self.owner_by_unit.insert(unit.id, idx);
+                idx
+            } else {
+                continue;
+            };
+            let Some(pop) = self.house_pops.get_mut(idx) else {
+                continue;
+            };
+            pop.ever_seen = true;
+            if unit.kind == KIND_BASE {
+                pop.buildings = pop.buildings.saturating_add(1);
+            } else {
+                pop.units = pop.units.saturating_add(1);
+            }
+        }
+    }
+
+    /// Refresh global tech-type live counts before `advance` (including tick 0).
+    ///
+    /// `live` is the sequence of `unit_meta.type_id.as_deref()` for every living
+    /// unit that has a type id — no unit/type clones. Only types named by
+    /// events 60 / 61 are tallied. Types missing from `rules` stay unknown and
+    /// never satisfy those conditions.
+    pub fn observe_types<'a>(
+        &mut self,
+        rules: Option<&crate::rules::Rules>,
+        live: impl Iterator<Item = &'a str>,
+    ) {
+        for obs in self.tech_types.values_mut() {
+            obs.count = 0;
+            obs.known = false;
+        }
+        if let Some(rules) = rules {
+            for (name, obs) in &mut self.tech_types {
+                obs.known = rules.get(name).is_some();
+            }
+        }
+        if self.tech_types.is_empty() {
+            return;
+        }
+        for tid in live {
+            let key = normalize(tid);
+            if let Some(obs) = self.tech_types.get_mut(&key) {
+                obs.count = obs.count.saturating_add(1);
+            }
+        }
+    }
+
+    /// Take and clear scripted sight effects queued by `advance` / force chains.
+    pub fn drain_sight(&mut self) -> Vec<SightEffect> {
+        std::mem::take(&mut self.sight)
+    }
+
+    /// Campaign outcome / timer / recent CSF text keys for the match boundary.
+    pub fn status(&self) -> MissionStatus {
+        let tick = self.last_tick.unwrap_or(0);
+        MissionStatus {
+            winner: self.winner,
+            timer_seconds: self
+                .timer_remaining_ticks
+                .map(|ticks| ticks / TICKS_PER_SECOND),
+            timer_label: self.timer_label.clone(),
+            texts: self.texts.clone(),
+            revision: self.text_revision,
+            cues: self.cues.clone(),
+            input_locked: self.input_locked(),
+            chrono_white: self.chrono_white_at(tick),
+            radar_offline: self.radar_offline_at(tick),
+        }
+    }
+
+    /// Campaign end flag without cloning `status` texts / cues.
+    pub(crate) fn winner(&self) -> Option<u8> {
+        self.winner
+    }
+
+    /// Whether campaign actions have locked player battle input.
+    ///
+    /// Manual lock (46/47) and chrono screen (127) stack independently: unlocking
+    /// with 47 does not clear an active chrono lock, and chrono expiry does not
+    /// clear a manual lock.
+    pub(crate) fn input_locked(&self) -> bool {
+        self.input_locked
+            || self
+                .last_tick
+                .is_some_and(|tick| self.chrono_locks_at(tick))
+    }
+
+    pub fn advance(&mut self, tick: u32) -> Vec<Arrival> {
+        if self.last_tick.is_some_and(|last| tick < last) {
+            return Vec::new();
+        }
+        let prev = self.last_tick;
+        self.last_tick = Some(tick);
+        if let Some(prev) = prev {
+            self.tick_mission_timer(tick.saturating_sub(prev));
+        }
+        self.expire_timed_effects(tick);
+
+        let mut arrivals = Vec::new();
+        let mut fires = 0u32;
+
+        // Snapshot runnable ids in precomputed order so EnableTrigger cannot run a
+        // later entry this tick; discrete destroy/entry pulses still outrank state polls.
+        self.candidates.clear();
+        for &idx in &self.run_order {
+            let t = &self.triggers[idx];
+            if !t.finished
+                && !t.disabled
+                && !t.destroyed
+                && (t.difficulty_bits & self.difficulty_mask) != 0
+            {
+                self.candidates.push(idx);
+            }
+        }
+        let candidates = mem::take(&mut self.candidates);
+
+        for idx in candidates.iter().copied() {
+            if fires >= MAX_TRIGGER_FIRES_PER_ADVANCE || arrivals.len() >= MAX_ARRIVALS_PER_ADVANCE
+            {
+                break;
+            }
+            if !self.conditions_met(idx, tick) {
+                continue;
+            }
+            // OnceAll world progress advances only after every other gate holds.
+            if !self.world.consume(idx, &self.triggers[idx].events) {
+                continue;
+            }
+            self.fire_trigger(idx, tick, 0, &mut arrivals, &mut fires);
+        }
+
+        self.candidates = candidates;
+        self.timer_expire_pulse = false;
+        self.world.clear();
+        arrivals
+    }
+
+    fn conditions_met(&self, idx: usize, tick: u32) -> bool {
+        let t = &self.triggers[idx];
+        if t.finished
+            || t.disabled
+            || t.destroyed
+            || (t.difficulty_bits & self.difficulty_mask) == 0
+        {
+            return false;
+        }
+        if t.events.is_empty() {
+            return false;
+        }
+        let mut any_known = false;
+        for (event_index, ev) in t.events.iter().enumerate() {
+            match ev.kind {
+                8 => {
+                    // AnyEvent: always true, but edge-latched with the trigger.
+                    any_known = true;
+                }
+                13 => {
+                    // ElapsedTime: seconds × 15 Hz, strict > (e.g. 3s → tick 46).
+                    any_known = true;
+                    let threshold =
+                        (ev.param.max(0) as u64).saturating_mul(TICKS_PER_SECOND as u64);
+                    let elapsed = tick.saturating_sub(t.timer_origin) as u64;
+                    if !(elapsed > threshold) {
+                        return false;
+                    }
+                }
+                51 => {
+                    // RandomDelay: relative to timer_origin; window via delays.
+                    any_known = true;
+                    if !self
+                        .delays
+                        .ready(idx, event_index, tick, t.timer_origin, ev.param)
+                    {
+                        return false;
+                    }
+                }
+                17 | 30 | 58 => {
+                    // Low power / no factories — house grid observation.
+                    any_known = true;
+                    if !self.grid_matches(idx, ev.kind, ev.param) {
+                        return false;
+                    }
+                }
+                15 | 16 | 55 | 56 => {
+                    // Persistent loss / sale conditions — not discrete pulses.
+                    any_known = true;
+                    if !self.loss_matches(idx, ev.kind, ev.param) {
+                        return false;
+                    }
+                }
+                47 => {
+                    // ElapsedScenarioTime: same unit/comparison against absolute tick.
+                    any_known = true;
+                    let threshold =
+                        (ev.param.max(0) as u64).saturating_mul(TICKS_PER_SECOND as u64);
+                    if !((tick as u64) > threshold) {
+                        return false;
+                    }
+                }
+                27 => {
+                    // GlobalIsSet: per-mission global flag default false.
+                    any_known = true;
+                    let id = ev.param.max(0) as u32;
+                    if !self.globals.get(&id).copied().unwrap_or(false) {
+                        return false;
+                    }
+                }
+                28 => {
+                    // GlobalIsCleared: true while the global flag is unset.
+                    any_known = true;
+                    let id = ev.param.max(0) as u32;
+                    if self.globals.get(&id).copied().unwrap_or(false) {
+                        return false;
+                    }
+                }
+                36 => {
+                    any_known = true;
+                    let id = ev.param.max(0) as u32;
+                    if !self.locals.get(&id).copied().unwrap_or(false) {
+                        return false;
+                    }
+                }
+                37 => {
+                    any_known = true;
+                    let id = ev.param.max(0) as u32;
+                    if self.locals.get(&id).copied().unwrap_or(false) {
+                        return false;
+                    }
+                }
+                14 => {
+                    // MissionTimerExpired: one-advance pulse when countdown hits zero.
+                    any_known = true;
+                    if !self.timer_expire_pulse {
+                        return false;
+                    }
+                }
+                9 => {
+                    // DestroyedAllUnits: infantry + vehicles for named house.
+                    any_known = true;
+                    if !self.house_population_cleared(ev.param, PopCheck::Units) {
+                        return false;
+                    }
+                }
+                10 => {
+                    // DestroyedAllBuildings: kind-2 bases for named house.
+                    any_known = true;
+                    if !self.house_population_cleared(ev.param, PopCheck::Buildings) {
+                        return false;
+                    }
+                }
+                11 => {
+                    // DestroyedAll: every tracked object for named house.
+                    any_known = true;
+                    if !self.house_population_cleared(ev.param, PopCheck::All) {
+                        return false;
+                    }
+                }
+                12 => {
+                    // CreditsExceed: player credits strictly greater than threshold.
+                    any_known = true;
+                    let threshold = ev.param.max(0) as u32;
+                    if !(self.player_credits > threshold) {
+                        return false;
+                    }
+                }
+                52 => {
+                    // CreditsBelow: player credits strictly less than threshold.
+                    any_known = true;
+                    let threshold = ev.param.max(0) as u32;
+                    if !(self.player_credits < threshold) {
+                        return false;
+                    }
+                }
+                1
+                | 59
+                | 6
+                | 44
+                | 7
+                | 29
+                | 48
+                | 32
+                | 57
+                | 4
+                | 33
+                | 19
+                | 20
+                | 21
+                | 22
+                | 25
+                | 26
+                | 34
+                | 38..=43 => {
+                    // World pulses / produce / near-waypoint / line / health / focus.
+                    any_known = true;
+                    if !self.world_event_matches(idx, ev) {
+                        return false;
+                    }
+                }
+                60 => {
+                    // TechTypeExists: known rules type, global count >= P2 and at least one.
+                    any_known = true;
+                    if !self.tech_type_exists(ev) {
+                        return false;
+                    }
+                }
+                61 => {
+                    // TechTypeDoesNotExist: known rules type with zero living globally.
+                    any_known = true;
+                    if !self.tech_type_absent(ev) {
+                        return false;
+                    }
+                }
+                // Unsupported preconditions must block — never skip into a false win.
+                _ => return false,
+            }
+        }
+        if !any_known {
+            return false;
+        }
+        // Edge latch: after a successful fire until reset, timers/AnyEvent stay held off.
+        if t.fired_edge {
+            return false;
+        }
+        true
+    }
+
+    /// Resolve the `house` argument for `world.matches` without inventing slots.
+    ///
+    /// Events 1 / 59 / 44 / 25 / 26: `param` is a house id (`-1` → wildcard `None`).
+    /// Events 32 / 57 / 19 / 20 / 21 / 22 / 34: trigger owner house slot.
+    /// Events 4 / 33 / 38..=43 and other world kinds pass `None`.
+    /// Unresolved house / missing owner never counts as satisfied.
+    fn world_event_matches(&self, idx: usize, ev: &TriggerEvent) -> bool {
+        let house = match ev.kind {
+            1 | 59 | 44 | 25 | 26 => {
+                if ev.param == -1 {
+                    None
+                } else {
+                    let Some(key) = self.house_by_id.get(&ev.param) else {
+                        return false;
+                    };
+                    let Some(&slot) = self.house_pop_index.get(key) else {
+                        return false;
+                    };
+                    Some(slot)
+                }
+            }
+            32 | 57 | 19 | 20 | 21 | 22 | 34 => {
+                let Some(slot) = self.triggers.get(idx).and_then(|t| t.owner_house) else {
+                    return false;
+                };
+                Some(slot)
+            }
+            _ => None,
+        };
+        self.world.matches(idx, ev.kind, ev.param, house)
+    }
+
+    /// True only when the house resolved, has appeared on-map, and matching stock is gone.
+    fn house_population_cleared(&self, house_id: i64, check: PopCheck) -> bool {
+        let Some(key) = self.house_by_id.get(&house_id) else {
+            return false;
+        };
+        let Some(&idx) = self.house_pop_index.get(key) else {
+            return false;
+        };
+        let Some(pop) = self.house_pops.get(idx) else {
+            return false;
+        };
+        if !pop.ever_seen {
+            return false;
+        }
+        match check {
+            PopCheck::Units => pop.units == 0,
+            PopCheck::Buildings => pop.buildings == 0,
+            PopCheck::All => pop.units == 0 && pop.buildings == 0,
+        }
+    }
+
+    fn tech_type_obs(&self, ev: &TriggerEvent) -> Option<&TechTypeObs> {
+        let name = ev.type_name.as_deref()?;
+        let obs = self.tech_types.get(&normalize(name))?;
+        if !obs.known {
+            return None;
+        }
+        Some(obs)
+    }
+
+    fn tech_type_exists(&self, ev: &TriggerEvent) -> bool {
+        let Some(obs) = self.tech_type_obs(ev) else {
+            return false;
+        };
+        let need = (ev.param.max(0) as u32).max(1);
+        obs.count >= need
+    }
+
+    fn tech_type_absent(&self, ev: &TriggerEvent) -> bool {
+        let Some(obs) = self.tech_type_obs(ev) else {
+            return false;
+        };
+        obs.count == 0
+    }
+
+    fn fire_trigger(
+        &mut self,
+        idx: usize,
+        tick: u32,
+        depth: u32,
+        arrivals: &mut Vec<Arrival>,
+        fires: &mut u32,
+    ) {
+        if depth > MAX_FORCE_DEPTH || *fires >= MAX_TRIGGER_FIRES_PER_ADVANCE {
+            return;
+        }
+        if idx >= self.triggers.len() {
+            return;
+        }
+        {
+            let t = &self.triggers[idx];
+            if t.finished
+                || t.disabled
+                || t.destroyed
+                || (t.difficulty_bits & self.difficulty_mask) == 0
+                || t.last_executed_tick == Some(tick)
+            {
+                return;
+            }
+        }
+
+        self.triggers[idx].execution_count = self.triggers[idx].execution_count.saturating_add(1);
+        self.triggers[idx].fired_edge = true;
+        self.triggers[idx].last_executed_tick = Some(tick);
+        *fires += 1;
+
+        let actions = self.triggers[idx].actions.clone();
+        // Attached-trigger chains may inherit the parent's tag repeat mode.
+        let repeat = self.world.repeat(idx).unwrap_or(self.triggers[idx].repeat);
+
+        for action in actions {
+            if arrivals.len() >= MAX_ARRIVALS_PER_ADVANCE {
+                break;
+            }
+            self.run_action(idx, &action, tick, depth, arrivals, fires);
+        }
+
+        match repeat {
+            RepeatMode::Repeat => {
+                // Re-arm relative timers and world pulse events. Level checks /
+                // AnyEvent / scenario-time stay latched so they cannot spam.
+                self.triggers[idx].timer_origin = tick;
+                let rearm = self.triggers[idx].events.iter().any(|event| {
+                    matches!(
+                        event.kind,
+                        13 | 51 | 1 | 59 | 6 | 44 | 7 | 29 | 48 | 19 | 25 | 26 | 38..=43
+                    )
+                });
+                self.triggers[idx].fired_edge = !rearm;
+            }
+            RepeatMode::OnceAny | RepeatMode::OnceAll => {
+                self.triggers[idx].finished = true;
+            }
+        }
+    }
+
+    /// Native ForceTrigger: execute actions without condition or disabled checks.
+    /// Out-of-difficulty targets stay dormant (cannot be force-run).
+    fn force_trigger(
+        &mut self,
+        idx: usize,
+        tick: u32,
+        depth: u32,
+        arrivals: &mut Vec<Arrival>,
+        fires: &mut u32,
+    ) {
+        if depth > MAX_FORCE_DEPTH || *fires >= MAX_TRIGGER_FIRES_PER_ADVANCE {
+            return;
+        }
+        if idx >= self.triggers.len() {
+            return;
+        }
+        if self.triggers[idx].destroyed {
+            return;
+        }
+        if !self.difficulty_allows(idx) {
+            return;
+        }
+        // Same-tick re-entry (candidate + Force, or Force self-loop) must not re-run.
+        if self.triggers[idx].last_executed_tick == Some(tick) {
+            return;
+        }
+        self.triggers[idx].execution_count = self.triggers[idx].execution_count.saturating_add(1);
+        self.triggers[idx].last_executed_tick = Some(tick);
+        *fires += 1;
+        let actions = self.triggers[idx].actions.clone();
+        for action in actions {
+            if arrivals.len() >= MAX_ARRIVALS_PER_ADVANCE {
+                break;
+            }
+            self.run_action(idx, &action, tick, depth, arrivals, fires);
+        }
+    }
+
+    fn run_action(
+        &mut self,
+        idx: usize,
+        action: &TriggerAction,
+        tick: u32,
+        depth: u32,
+        arrivals: &mut Vec<Arrival>,
+        fires: &mut u32,
+    ) {
+        match action.kind {
+            7 => {
+                // ReinforcementTeam: TeamType waypoint / transport waypoint.
+                self.reinforce(&action.params[1], None, arrivals);
+            }
+            80 => {
+                // Reinforcement: optional action waypoint (P7), numeric or alpha.
+                let wp = parse_alpha_waypoint(&action.params[6]);
+                self.reinforce(&action.params[1], wp, arrivals);
+            }
+            107 => {
+                // ReinforcementByChrono: same spawn as 80, cue only when units arrive.
+                let wp = parse_alpha_waypoint(&action.params[6]);
+                let before = arrivals.len();
+                self.reinforce(&action.params[1], wp, arrivals);
+                if arrivals.len() > before {
+                    let landed = &arrivals[before];
+                    self.push_cue(
+                        tick,
+                        107,
+                        String::new(),
+                        Some(landed.x),
+                        Some(landed.y),
+                        None,
+                    );
+                }
+            }
+            127 => {
+                // StartChronoScreenEffect: P2 = positive duration ticks.
+                if let Some(d) = parse_positive_ticks(&action.params[1]) {
+                    self.chrono_screen = Some((tick, d));
+                }
+            }
+            139 => {
+                // BlackoutRadar: only when trigger owner is the local player.
+                if let Some(d) = parse_positive_ticks(&action.params[1]) {
+                    let owner = self.triggers[idx].owner_name.trim();
+                    if !owner.is_empty()
+                        && !is_none(owner)
+                        && self.player_keys.contains(&normalize(owner))
+                    {
+                        self.radar_offline_until = Some(tick.saturating_add(d));
+                    }
+                }
+            }
+            1 => {
+                // WinnerIs: named house (CountryType / Houses id) wins.
+                let house_id = parse_i64(&action.params[1]).unwrap_or(0);
+                self.apply_scenario_end(true, house_id);
+            }
+            2 => {
+                // LoserIs: named house loses.
+                let house_id = parse_i64(&action.params[1]).unwrap_or(0);
+                self.apply_scenario_end(false, house_id);
+            }
+            11 => {
+                // TextTrigger: raw CSF key in P2.
+                self.push_text(&action.params[1]);
+            }
+            22 => {
+                // ForceTrigger: run actions now; ignore disabled / gates.
+                if let Some(idx) = self.find_trigger(&action.params[1]) {
+                    self.force_trigger(idx, tick, depth + 1, arrivals, fires);
+                }
+            }
+            23 => {
+                self.timer_running = self.timer_remaining_ticks.is_some_and(|t| t > 0);
+            }
+            24 => {
+                self.timer_running = false;
+            }
+            25 => {
+                let secs = parse_timer_seconds(&action.params[1]);
+                self.add_timer_seconds(secs);
+            }
+            26 => {
+                let secs = parse_timer_seconds(&action.params[1]);
+                self.add_timer_seconds(-secs);
+            }
+            27 => {
+                let secs = parse_timer_seconds(&action.params[1]).max(0) as u32;
+                self.set_timer_seconds(secs);
+                self.timer_running = true;
+                if self.timer_remaining_ticks == Some(0) {
+                    self.timer_expire_pulse = true;
+                    self.timer_running = false;
+                }
+            }
+            103 => {
+                // TimerText: raw CSF / label key in P2.
+                let raw = action.params[1].trim();
+                if raw.is_empty() || is_none(raw) {
+                    self.timer_label = None;
+                } else {
+                    self.timer_label = Some(raw.to_string());
+                }
+            }
+            53 => {
+                // EnableTrigger — ordinary checks wait until the next advance.
+                // Already-enabled (and not finished) must not zero the relative timer.
+                // Out-of-difficulty targets cannot be re-armed.
+                // Permanently destroyed triggers (12 / 70) stay dead.
+                // Finished (non-destroyed) OnceAll rebuilds the full init target set;
+                // mid-Disable before finished keeps deducted OnceAll progress.
+                // Cumulative diagnostics (execution_count) are never cleared here.
+                if let Some(idx) = self.find_trigger(&action.params[1]) {
+                    if !self.difficulty_allows(idx) {
+                        // leave dormant
+                    } else if self.triggers[idx].destroyed {
+                        // permanent — leave alone
+                    } else {
+                        let was_finished = {
+                            let t = &mut self.triggers[idx];
+                            if !t.disabled && !t.finished {
+                                // leave timer_origin / fired_edge alone
+                                false
+                            } else {
+                                let was_finished = t.finished;
+                                t.disabled = false;
+                                t.timer_origin = tick;
+                                t.fired_edge = false;
+                                if was_finished {
+                                    t.finished = false;
+                                }
+                                was_finished
+                            }
+                        };
+                        if was_finished {
+                            self.world.restart_once_all(idx);
+                        }
+                    }
+                }
+            }
+            54 => {
+                if let Some(idx) = self.find_trigger(&action.params[1]) {
+                    self.triggers[idx].disabled = true;
+                }
+            }
+            12 => {
+                // DestroyTrigger — permanent; index retained.
+                if let Some(idx) = self.find_trigger(&action.params[1]) {
+                    self.destroy_trigger_permanent(idx);
+                }
+            }
+            70 => {
+                // DestroyTag: P2 = tag id; permanently destroy every bound / attached trigger.
+                let tag = action.params[1].as_str();
+                let n = self.triggers.len();
+                for i in 0..n {
+                    if self.world.has_tag(i, tag) {
+                        self.destroy_trigger_permanent(i);
+                    }
+                }
+            }
+            46 => {
+                // LockInput.
+                self.input_locked = true;
+            }
+            47 => {
+                // UnlockInput.
+                self.input_locked = false;
+            }
+            4 | 5 => {
+                // CreateTeam / DestroyTeam — queue via recruiter (P2 = TeamType id).
+                self.recruits.queue(action.kind, &action.params[1]);
+            }
+            28 => {
+                // GlobalSet: variable index in P2; illegal / negative skipped.
+                if let Some(id) = parse_variable_index(&action.params[1]) {
+                    self.globals.insert(id, true);
+                }
+            }
+            29 => {
+                // GlobalClear: variable index in P2; illegal / negative skipped.
+                if let Some(id) = parse_variable_index(&action.params[1]) {
+                    self.globals.insert(id, false);
+                }
+            }
+            56 => {
+                // LocalSet: variable index in P2; illegal / negative skipped.
+                if let Some(id) = parse_variable_index(&action.params[1]) {
+                    self.locals.insert(id, true);
+                }
+            }
+            57 => {
+                // LocalClear: variable index in P2; illegal / negative skipped.
+                if let Some(id) = parse_variable_index(&action.params[1]) {
+                    self.locals.insert(id, false);
+                }
+            }
+            16 => {
+                // RevealMap.
+                self.sight.push(SightEffect::RevealAll);
+            }
+            17 | 18 => {
+                // RevealAroundWaypoint / RevealWaypointZone — same radius+waypoint decode.
+                if let Some((x, y)) = self.waypoint_xy_from_action_param(&action.params[1]) {
+                    self.sight.push(SightEffect::Reveal {
+                        x,
+                        y,
+                        radius: DEFAULT_REVEAL_TRIGGER_RADIUS,
+                    });
+                }
+            }
+            51 => {
+                // ReshroudMap.
+                self.sight.push(SightEffect::Reset);
+            }
+            101 => {
+                // UnrevealAroundWaypoint.
+                if let Some((x, y)) = self.waypoint_xy_from_action_param(&action.params[1]) {
+                    self.sight.push(SightEffect::Hide {
+                        x,
+                        y,
+                        radius: DEFAULT_REVEAL_TRIGGER_RADIUS,
+                    });
+                }
+            }
+            19 => {
+                // PlaySoundFx: sound name in P2; no map cell.
+                if let Some(value) = sanitize_cue_value(&action.params[1]) {
+                    self.push_cue(tick, 19, value, None, None, None);
+                }
+            }
+            21 => {
+                // PlaySpeech: EVA / speech id in P2; no map cell.
+                if let Some(value) = sanitize_cue_value(&action.params[1]) {
+                    self.push_cue(tick, 21, value, None, None, None);
+                }
+            }
+            99 => {
+                // PlaySoundFxAt: sound in P2, waypoint in P7 only.
+                if let Some(value) = sanitize_cue_value(&action.params[1]) {
+                    if let Some((x, y)) = self.waypoint_xy_from_action_param(&action.params[6]) {
+                        self.push_cue(tick, 99, value, Some(x), Some(y), None);
+                    }
+                }
+            }
+            116 => {
+                // StopSoundsAt: waypoint in P7 only; value optional.
+                if let Some((x, y)) = self.waypoint_xy_from_action_param(&action.params[6]) {
+                    let value = sanitize_cue_value(&action.params[1]).unwrap_or_default();
+                    self.push_cue(tick, 116, value, Some(x), Some(y), None);
+                }
+            }
+            48 | 112 => {
+                // MoveCamera / CenterCamera: P7 waypoint, fall back to P2.
+                if let Some((x, y)) = self
+                    .waypoint_xy_from_action_param(&action.params[6])
+                    .or_else(|| self.waypoint_xy_from_action_param(&action.params[1]))
+                {
+                    let value = sanitize_cue_value(&action.params[1]).unwrap_or_default();
+                    self.push_cue(tick, action.kind, value, Some(x), Some(y), None);
+                }
+            }
+            55 => {
+                // CreateRadarEvent: type in P2, waypoint in P7 only.
+                if let Some(value) = sanitize_cue_value(&action.params[1]) {
+                    if let Some((x, y)) = self.waypoint_xy_from_action_param(&action.params[6]) {
+                        self.push_cue(tick, 55, value, Some(x), Some(y), None);
+                    }
+                }
+            }
+            41 => {
+                // Play animation at waypoint: P2 = 0-based Animations index, P7 = waypoint.
+                if let Some(index) = flashes::parse_anim_index(&action.params[1]) {
+                    if let Some((x, y)) = self.waypoint_xy_from_action_param(&action.params[6]) {
+                        self.push_cue(tick, 41, index.to_string(), Some(x), Some(y), None);
+                    }
+                }
+            }
+            114 => {
+                // Sidebar tab: P2 = slot 0..=3; no map cell.
+                if let Some(slot) = flashes::parse_sidebar_slot(&action.params[1]) {
+                    self.push_cue(tick, 114, slot.to_string(), None, None, None);
+                }
+            }
+            115 => {
+                // Flash sidebar cameo: P2 = type name, P7 = duration ticks (0/invalid → no flash).
+                if let Some(value) = sanitize_cue_value(&action.params[1]) {
+                    let duration = flashes::parse_flash_duration(&action.params[6]);
+                    self.push_cue(tick, 115, value, None, None, duration);
+                }
+            }
+            104 => {
+                // Flash TeamType members: fog-safe via flashUntil, never a raw cue.
+                if let Some(duration) = flashes::parse_flash_duration(&action.params[6]) {
+                    self.flashes.queue_team(&action.params[1], tick, duration);
+                }
+            }
+            131 => {
+                // Flash BuildingType instances alive at bind: fog-safe, never a raw cue.
+                if let Some(duration) = flashes::parse_flash_duration(&action.params[6]) {
+                    self.flashes
+                        .queue_building(&action.params[1], tick, duration);
+                }
+            }
+            3 | 6 | 9 | 14 | 32 | 36 | 60 | 63 | 81 | 111 | 119..=122 | 125 | 128 | 130 => {
+                self.queue_effect(idx, action);
+            }
+            // 67 AnnounceWin / 68 AnnounceLose are EVA-only and must not set winner.
+            _ => {}
+        }
+    }
+
+    fn waypoint_xy_from_action_param(&self, raw: &str) -> Option<(i32, i32)> {
+        let wp = parse_waypoint_number(raw).or_else(|| parse_alpha_waypoint(raw))?;
+        self.waypoints.get(&wp).copied()
+    }
+
+    fn find_trigger(&self, raw: &str) -> Option<usize> {
+        let id = raw.trim();
+        if id.is_empty() || is_none(id) {
+            return None;
+        }
+        self.by_id.get(&normalize(id)).copied()
+    }
+
+    /// Permanent destroy (DestroyTrigger / DestroyTag). Keeps index order.
+    fn destroy_trigger_permanent(&mut self, idx: usize) {
+        if idx >= self.triggers.len() {
+            return;
+        }
+        let t = &mut self.triggers[idx];
+        t.finished = true;
+        t.disabled = true;
+        t.destroyed = true;
+    }
+
+    fn reinforce(
+        &mut self,
+        team_raw: &str,
+        action_wp: Option<u32>,
+        arrivals: &mut Vec<Arrival>,
+    ) -> bool {
+        let team_id = team_raw.trim();
+        if team_id.is_empty() || is_none(team_id) {
+            return false;
+        }
+        let Some(team) = self.teams.get(&normalize(team_id)) else {
+            return false;
+        };
+        let tf_key = normalize(&team.task_force);
+        let Some(wp) = action_wp.or(team.waypoint).or(team.transport_waypoint) else {
+            return false;
+        };
+        let Some(&(x, y)) = self.waypoints.get(&wp) else {
+            return false;
+        };
+        let owner = team.house.clone();
+        let side = self.side_of(&owner);
+        // Validate without cloning the TaskForce; re-borrow after `scripted.start_arrival`.
+        match self.task_forces.get(&tf_key) {
+            Some(entries) if !entries.is_empty() => {}
+            _ => return false,
+        }
+        // One Team reinforce (all TaskForce lines) shares a single script instance.
+        // Full=yes reinforcement groups preload cargo before the first script step.
+        let group = self.scripted.start_arrival(team_id, side);
+        let Some(entries) = self.task_forces.get(&tf_key) else {
+            return false;
+        };
+        let before = arrivals.len();
+        for entry in entries {
+            if entry.count == 0 || arrivals.len() >= MAX_ARRIVALS_PER_ADVANCE {
+                break;
+            }
+            arrivals.push(Arrival {
+                type_id: entry.type_id.clone(),
+                owner: owner.clone(),
+                side,
+                x,
+                y,
+                count: entry.count,
+                group,
+            });
+        }
+        arrivals.len() > before
+    }
+
+    fn expire_timed_effects(&mut self, tick: u32) {
+        if self.chrono_screen.is_some() && !self.chrono_locks_at(tick) {
+            self.chrono_screen = None;
+        }
+        if self.radar_offline_until.is_some_and(|until| tick >= until) {
+            self.radar_offline_until = None;
+        }
+    }
+
+    fn chrono_locks_at(&self, tick: u32) -> bool {
+        let Some((start, d)) = self.chrono_screen else {
+            return false;
+        };
+        let age = u64::from(tick.saturating_sub(start));
+        let total = u64::from(d).saturating_mul(2).saturating_add(45);
+        age < total
+    }
+
+    fn chrono_white_at(&self, tick: u32) -> u8 {
+        let Some((start, d)) = self.chrono_screen else {
+            return 0;
+        };
+        if d == 0 {
+            return 0;
+        }
+        let age = u64::from(tick.saturating_sub(start));
+        let d64 = u64::from(d);
+        let total = d64.saturating_mul(2).saturating_add(45);
+        if age >= total {
+            return 0;
+        }
+        if age < d64 {
+            // Fade in over the first `d` ticks: 0 → approaching 255.
+            ((age * 255) / d64) as u8
+        } else if age < d64 + 45 {
+            255
+        } else {
+            // Fade out over the last `d` ticks.
+            let step = total - age;
+            ((step * 255) / d64).min(255) as u8
+        }
+    }
+
+    /// Host-local chrono screen phase `(start_tick, age, duration)` at `tick`.
+    ///
+    /// Active only for action 127 with `duration > 0` and
+    /// `0 <= age < 2 * duration + 45` (wide-int upper bound). Age is
+    /// `tick.saturating_sub(start)`. Does not mutate status, timers, or locks.
+    pub(crate) fn chrono_screen_phase(&self, tick: u32) -> Option<(u32, u32, u32)> {
+        let (start, d) = self.chrono_screen?;
+        if d == 0 {
+            return None;
+        }
+        let age = tick.saturating_sub(start);
+        let total = u64::from(d).saturating_mul(2).saturating_add(45);
+        if u64::from(age) >= total {
+            return None;
+        }
+        Some((start, age, d))
+    }
+
+    fn radar_offline_at(&self, tick: u32) -> bool {
+        self.radar_offline_until.is_some_and(|until| tick < until)
+    }
+
+    fn side_of(&self, owner: &str) -> u8 {
+        let key = normalize(owner);
+        if self.player_keys.contains(&key) {
+            0
+        } else if self.ally_keys.contains(&key) {
+            2
+        } else {
+            1
+        }
+    }
+
+    fn apply_scenario_end(&mut self, declare_win_for_named: bool, house_id: i64) {
+        if self.winner.is_some() {
+            return;
+        }
+        let player_won = match self.named_side_includes_player(house_id) {
+            Some(on_named) => {
+                if declare_win_for_named {
+                    on_named
+                } else {
+                    !on_named
+                }
+            }
+            // No resolvable house (and not -1): keep the authored win/lose polarity.
+            None => declare_win_for_named,
+        };
+        self.winner = Some(if player_won { 0 } else { 1 });
+    }
+
+    /// `Some(true)` when local player is the named house or allied with it.
+    /// `None` when the house id cannot be resolved (caller keeps raw polarity).
+    fn named_side_includes_player(&self, house_id: i64) -> Option<bool> {
+        if self.player_keys.is_empty() {
+            return None;
+        }
+        if house_id == -1 {
+            return Some(true);
+        }
+        let key = self.house_by_id.get(&house_id)?;
+        Some(self.player_keys.contains(key) || self.ally_keys.contains(key))
+    }
+
+    fn push_text(&mut self, raw: &str) {
+        let key = raw.trim();
+        if key.is_empty() || is_none(key) {
+            return;
+        }
+        self.texts.push(key.to_string());
+        while self.texts.len() > MAX_STATUS_TEXTS {
+            self.texts.remove(0);
+        }
+        self.text_revision = self.text_revision.saturating_add(1);
+    }
+
+    fn push_cue(
+        &mut self,
+        tick: u32,
+        kind: u32,
+        value: String,
+        x: Option<i32>,
+        y: Option<i32>,
+        duration: Option<u32>,
+    ) {
+        self.cue_seq = self.cue_seq.saturating_add(1);
+        self.cues.push(MissionCue {
+            seq: self.cue_seq,
+            tick,
+            kind,
+            value,
+            x,
+            y,
+            duration,
+        });
+        while self.cues.len() > MAX_STATUS_CUES {
+            self.cues.remove(0);
+        }
+    }
+
+    /// Bind pending 104 / 131 flashes to living units after same-tick arrivals.
+    ///
+    /// `units` yields `(id, kind, typeId)`; action 131 only binds `kind == 2`.
+    pub(crate) fn bind_flashes<'a>(
+        &mut self,
+        tick: u32,
+        units: impl Iterator<Item = (u32, u8, &'a str)>,
+    ) {
+        let scripted = &self.scripted;
+        self.flashes
+            .bind(tick, units, |team_id| scripted.members_for_flash(team_id));
+    }
+
+    /// Exclusive flash end tick for `id`, or 0 when unbound / expired by caller.
+    pub(crate) fn flash_until(&self, id: u32) -> u32 {
+        self.flashes.flash_until(id)
+    }
+
+    fn set_timer_seconds(&mut self, seconds: u32) {
+        let seconds = seconds.min(MAX_TIMER_SECONDS);
+        self.timer_remaining_ticks = Some(seconds.saturating_mul(TICKS_PER_SECOND));
+    }
+
+    fn add_timer_seconds(&mut self, delta: i64) {
+        let cur_ticks = self.timer_remaining_ticks.unwrap_or(0) as i64;
+        let delta_ticks = delta.saturating_mul(TICKS_PER_SECOND as i64);
+        let max_ticks = (MAX_TIMER_SECONDS as i64).saturating_mul(TICKS_PER_SECOND as i64);
+        let next = cur_ticks.saturating_add(delta_ticks).clamp(0, max_ticks) as u32;
+        self.timer_remaining_ticks = Some(next);
+        if self.timer_running && next == 0 {
+            self.timer_expire_pulse = true;
+            self.timer_running = false;
+        }
+    }
+
+    fn tick_mission_timer(&mut self, delta_ticks: u32) {
+        if !self.timer_running || delta_ticks == 0 {
+            return;
+        }
+        let Some(remaining) = self.timer_remaining_ticks else {
+            self.timer_running = false;
+            return;
+        };
+        if remaining == 0 {
+            self.timer_running = false;
+            return;
+        }
+        let next = remaining.saturating_sub(delta_ticks);
+        self.timer_remaining_ticks = Some(next);
+        if next == 0 {
+            self.timer_expire_pulse = true;
+            self.timer_running = false;
+        }
+    }
+}
+
+struct HouseMeta {
+    aliases: Vec<String>,
+    allies: Vec<String>,
+}
+
+struct SectionIndex<'a> {
+    map: HashMap<String, &'a [(String, String)]>,
+}
+
+impl<'a> SectionIndex<'a> {
+    fn new(sections: &'a Sections) -> Self {
+        let mut map = HashMap::new();
+        for (name, entries) in sections {
+            map.insert(normalize(name), entries.as_slice());
+        }
+        Self { map }
+    }
+
+    fn get(&self, name: &str) -> Option<&'a [(String, String)]> {
+        self.map.get(&normalize(name)).copied()
+    }
+}
+
+fn read_house(index: &SectionIndex<'_>, name: &str) -> HouseMeta {
+    let mut aliases = vec![normalize(name)];
+    let mut allies = Vec::new();
+    if let Some(entries) = index.get(name) {
+        if let Some(country) = entry(entries, "Country") {
+            let country = country.trim();
+            if !country.is_empty() && !is_none(country) {
+                aliases.push(normalize(country));
+            }
+        }
+        if let Some(parent) = entry(entries, "ParentCountry") {
+            let parent = parent.trim();
+            if !parent.is_empty() && !is_none(parent) {
+                aliases.push(normalize(parent));
+            }
+        }
+        if let Some(raw) = entry(entries, "Allies") {
+            for part in raw.split(',') {
+                let part = part.trim();
+                if part.is_empty() || is_none(part) {
+                    continue;
+                }
+                allies.push(normalize(part));
+            }
+        }
+    }
+    HouseMeta { aliases, allies }
+}
+
+#[derive(Clone, Copy)]
+enum PopCheck {
+    Units,
+    Buildings,
+    All,
+}
+
+fn ensure_house_pop_slot(
+    index: &mut HashMap<String, usize>,
+    pops: &mut Vec<HousePop>,
+    name: &str,
+) -> usize {
+    let key = normalize(name);
+    if let Some(&idx) = index.get(&key) {
+        return idx;
+    }
+    let idx = pops.len();
+    pops.push(HousePop::default());
+    index.insert(key, idx);
+    idx
+}
+
+/// Map CountryType / Houses numeric ids to normalized house keys for ScenarioEnd.
+///
+/// Explicit `[Houses]` ids always win over colliding `[Countries]` slots — a custom
+/// Countries.0 must not steal Houses.0 (player) for LoserIs / DestroyedAll.
+fn build_house_id_index(
+    index: &SectionIndex<'_>,
+    house_meta: &HashMap<String, HouseMeta>,
+) -> HashMap<i64, String> {
+    let mut out = HashMap::new();
+    let mut country_id_by_name: HashMap<String, i64> = HashMap::new();
+    if let Some(list) = index.get("Countries") {
+        for (slot, (k, name)) in list.iter().enumerate() {
+            let name = name.trim();
+            if name.is_empty() || is_none(name) {
+                continue;
+            }
+            let id = parse_i64(k).unwrap_or(slot as i64);
+            country_id_by_name.insert(normalize(name), id);
+        }
+    }
+    // CountryType fallbacks first; walk [Houses] in authored order (not HashMap).
+    if let Some(list) = index.get("Houses") {
+        for (_, name) in list {
+            let name = name.trim();
+            if name.is_empty() || is_none(name) {
+                continue;
+            }
+            let key = normalize(name);
+            if let Some(meta) = house_meta.get(&key) {
+                for alias in &meta.aliases {
+                    if let Some(&cid) = country_id_by_name.get(alias) {
+                        out.entry(cid).or_insert_with(|| key.clone());
+                    }
+                }
+            }
+        }
+    } else {
+        // Named house sections without a [Houses] list: stable BTree key order via caller.
+        let mut keys: Vec<&String> = house_meta.keys().collect();
+        keys.sort();
+        for key in keys {
+            if let Some(meta) = house_meta.get(key) {
+                for alias in &meta.aliases {
+                    if let Some(&cid) = country_id_by_name.get(alias) {
+                        out.entry(cid).or_insert_with(|| key.clone());
+                    }
+                }
+            }
+        }
+    }
+    // [Houses] explicit ids overwrite any CountryType collision.
+    if let Some(list) = index.get("Houses") {
+        for (slot, (k, name)) in list.iter().enumerate() {
+            let name = name.trim();
+            if name.is_empty() || is_none(name) {
+                continue;
+            }
+            let key = normalize(name);
+            let id = parse_i64(k).unwrap_or(slot as i64);
+            out.insert(id, key);
+        }
+    }
+    out
+}
+
+fn parse_timer_seconds(raw: &str) -> i64 {
+    parse_i64(raw)
+        .unwrap_or(0)
+        .clamp(-(MAX_TIMER_SECONDS as i64), MAX_TIMER_SECONDS as i64)
+}
+
+fn read_task_force(index: &SectionIndex<'_>, id: &str) -> Option<Vec<TaskEntry>> {
+    let entries = index.get(id)?;
+    let mut out = Vec::new();
+    for slot in 0..6 {
+        let Some(raw) = entry(entries, &slot.to_string()) else {
+            continue;
+        };
+        let mut parts = raw.splitn(2, ',');
+        let count = parse_i64(parts.next().unwrap_or("")).unwrap_or(0);
+        let type_id = parts.next().unwrap_or("").trim();
+        if count <= 0 || type_id.is_empty() || is_none(type_id) {
+            continue;
+        }
+        let count = count.min(u16::MAX as i64) as u16;
+        out.push(TaskEntry {
+            count,
+            type_id: type_id.to_string(),
+        });
+    }
+    Some(out)
+}
+
+fn read_team(index: &SectionIndex<'_>, id: &str) -> Option<TeamDef> {
+    let entries = index.get(id)?;
+    let house = entry(entries, "House")
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !is_none(s))
+        .unwrap_or("")
+        .to_string();
+    let task_force = entry(entries, "TaskForce")
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !is_none(s))?
+        .to_string();
+    let waypoint = entry(entries, "Waypoint").and_then(parse_alpha_waypoint);
+    let transport_waypoint = entry(entries, "TransportWaypoint").and_then(parse_alpha_waypoint);
+    Some(TeamDef {
+        house,
+        task_force,
+        waypoint,
+        transport_waypoint,
+    })
+}
+
+fn read_tags(index: &SectionIndex<'_>) -> HashMap<String, RepeatMode> {
+    let mut out = HashMap::new();
+    let Some(entries) = index.get("Tags") else {
+        return out;
+    };
+    for (_id, value) in entries {
+        let fields: Vec<&str> = value.split(',').map(str::trim).collect();
+        // REPEAT,NAME,TRIGGER_ID — keyed by trigger id (third field).
+        if fields.len() < 3 {
+            continue;
+        }
+        let trigger_id = fields[2];
+        if trigger_id.is_empty() || is_none(trigger_id) {
+            continue;
+        }
+        let repeat = match fields[0] {
+            "1" => RepeatMode::OnceAll,
+            "2" => RepeatMode::Repeat,
+            _ => RepeatMode::OnceAny,
+        };
+        out.insert(normalize(trigger_id), repeat);
+    }
+    out
+}
+
+fn read_events(index: &SectionIndex<'_>) -> HashMap<String, Vec<TriggerEvent>> {
+    let mut out = HashMap::new();
+    let Some(entries) = index.get("Events") else {
+        return out;
+    };
+    for (id, value) in entries {
+        let Some(parsed) = parse_events(value) else {
+            continue;
+        };
+        out.insert(normalize(id), parsed);
+    }
+    out
+}
+
+fn read_actions(index: &SectionIndex<'_>) -> HashMap<String, Vec<TriggerAction>> {
+    let mut out = HashMap::new();
+    let Some(entries) = index.get("Actions") else {
+        return out;
+    };
+    for (id, value) in entries {
+        let Some(parsed) = parse_actions(value) else {
+            continue;
+        };
+        out.insert(normalize(id), parsed);
+    }
+    out
+}
+
+fn parse_events(value: &str) -> Option<Vec<TriggerEvent>> {
+    let tokens: Vec<&str> = value.split(',').map(str::trim).collect();
+    if tokens.is_empty() {
+        return None;
+    }
+    let count = parse_i64(tokens[0])?.max(0) as usize;
+    if count == 0 {
+        return Some(Vec::new());
+    }
+    if count > MAX_EVENTS_PER_TRIGGER {
+        return None;
+    }
+    // Variable-length: type, paramKind, then 1 param (or 2 when paramKind == 2).
+    // Lower-bound tokens before allocating; each event needs at least 3 fields.
+    let rest_len = tokens.len().saturating_sub(1);
+    if rest_len < count.saturating_mul(3) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(count);
+    let mut i = 1usize;
+    for _ in 0..count {
+        if i + 1 >= tokens.len() {
+            return None;
+        }
+        let kind = parse_i64(tokens[i])?.max(0) as u32;
+        let param_kind = parse_i64(tokens[i + 1]).unwrap_or(0);
+        i += 2;
+        let n_params: usize = if param_kind == 2 { 2 } else { 1 };
+        if i + n_params > tokens.len() {
+            return None;
+        }
+        // Elapsed conditions read the first data param (not paramKind).
+        let param = parse_i64(tokens[i]).unwrap_or(0);
+        let type_name = if n_params == 2 {
+            let raw = tokens[i + 1].trim();
+            if raw.is_empty() || is_none(raw) {
+                None
+            } else {
+                Some(raw.to_string())
+            }
+        } else {
+            None
+        };
+        i += n_params;
+        out.push(TriggerEvent {
+            kind,
+            param,
+            type_name,
+        });
+    }
+    Some(out)
+}
+
+fn parse_actions(value: &str) -> Option<Vec<TriggerAction>> {
+    let tokens: Vec<&str> = value.split(',').map(str::trim).collect();
+    if tokens.is_empty() {
+        return None;
+    }
+    let count = parse_i64(tokens[0])?.max(0) as usize;
+    if count == 0 {
+        return Some(Vec::new());
+    }
+    if count > MAX_ACTIONS_PER_TRIGGER {
+        return None;
+    }
+    // Each action: type + 7 parameters.
+    let stride = 8;
+    let rest = &tokens[1..];
+    if rest.len() < count.saturating_mul(stride) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let base = i * stride;
+        let kind = parse_i64(rest[base])?.max(0) as u32;
+        let mut params = std::array::from_fn(|_| String::new());
+        for (p, slot) in params.iter_mut().enumerate() {
+            *slot = rest[base + 1 + p].to_string();
+        }
+        out.push(TriggerAction { kind, params });
+    }
+    Some(out)
+}
+
+fn parse_alpha_waypoint(raw: &str) -> Option<u32> {
+    let s = raw.trim();
+    if s.is_empty() || is_none(s) {
+        return None;
+    }
+    if let Ok(n) = s.parse::<u32>() {
+        return Some(n);
+    }
+    let upper = s.to_ascii_uppercase();
+    if upper.is_empty() || !upper.chars().all(|c| c.is_ascii_alphabetic()) {
+        return None;
+    }
+    let mut n: u32 = 0;
+    for c in upper.chars() {
+        let digit = (c as u32) - ('A' as u32) + 1;
+        n = n.saturating_mul(26).saturating_add(digit);
+    }
+    Some(n.saturating_sub(1))
+}
+
+/// Positive tick count for chrono / radar durations; reject zero, negative, non-numeric.
+fn parse_positive_ticks(raw: &str) -> Option<u32> {
+    let n = parse_i64(raw)?;
+    if n <= 0 {
+        return None;
+    }
+    u32::try_from(n).ok()
+}
+
+fn is_u8_zero(v: &u8) -> bool {
+    *v == 0
+}
+
+fn parse_waypoint_number(raw: &str) -> Option<u32> {
+    let s = raw.trim();
+    if s.is_empty() || is_none(s) {
+        return None;
+    }
+    parse_i64(s).and_then(|n| u32::try_from(n).ok())
+}
+
+fn entry<'a>(entries: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    entries
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(key))
+        .map(|(_, v)| v.as_str())
+}
+
+fn normalize(s: &str) -> String {
+    s.trim().to_ascii_uppercase()
+}
+
+fn is_none(s: &str) -> bool {
+    s.eq_ignore_ascii_case("none") || s.eq_ignore_ascii_case("<none>")
+}
+
+fn parse_bool_flag(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() {
+        return false;
+    }
+    matches!(t.as_bytes()[0].to_ascii_uppercase(), b'1' | b'T' | b'Y')
+}
+
+/// Map campaign difficulty string to a single `DIFF_*` bit. Unknown → normal.
+fn parse_difficulty_mask(raw: &str) -> u8 {
+    match raw.trim() {
+        "easy" => DIFF_EASY,
+        "hard" => DIFF_HARD,
+        _ => DIFF_NORMAL,
+    }
+}
+
+fn parse_i64(s: &str) -> Option<i64> {
+    let t = s.trim();
+    if t.is_empty() {
+        return None;
+    }
+    t.parse::<i64>().ok()
+}
+
+/// Action P2 variable index: reject non-numeric and negative values (do not write).
+fn parse_variable_index(raw: &str) -> Option<u32> {
+    let n = parse_i64(raw)?;
+    u32::try_from(n).ok()
+}
+
+/// Trim / length-cap cue payload; reject blank and `<none>`.
+fn sanitize_cue_value(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    if t.is_empty() || is_none(t) {
+        return None;
+    }
+    let mut out = String::new();
+    for (i, ch) in t.chars().enumerate() {
+        if i >= MAX_CUE_VALUE_CHARS {
+            break;
+        }
+        out.push(ch);
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sections(rows: &[(&str, &[(&str, &str)])]) -> Sections {
+        let mut map = Sections::new();
+        for (name, entries) in rows {
+            map.insert(
+                (*name).to_string(),
+                entries
+                    .iter()
+                    .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                    .collect(),
+            );
+        }
+        map
+    }
+
+    fn action_line(kind: u32, team: &str, waypoint: &str) -> String {
+        // count, type, p1..p7
+        format!("1,{kind},0,{team},0,0,0,0,{waypoint}")
+    }
+
+    #[test]
+    fn scenario_timer_reinforces_via_action7_and_alpha_waypoint() {
+        let secs = sections(&[
+            ("Basic", &[("Player", "Greece")]),
+            (
+                "Greece",
+                &[("Country", "Greeks"), ("Allies", "Greece,GoodGuy")],
+            ),
+            ("Soviets", &[("Country", "Russians"), ("Allies", "Soviets")]),
+            (
+                "Houses",
+                &[("0", "Greece"), ("1", "Soviets"), ("2", "GoodGuy")],
+            ),
+            (
+                "GoodGuy",
+                &[("Country", "Greeks"), ("Allies", "Greece,GoodGuy")],
+            ),
+            ("Waypoints", &[("0", "1005"), ("26", "20030")]), // AA → 26, (30,20)
+            ("TaskForces", &[("0", "tf1")]),
+            ("tf1", &[("0", "3,E1"), ("1", "1,HTK")]),
+            ("TeamTypes", &[("0", "team1")]),
+            (
+                "team1",
+                &[
+                    ("House", "Soviets"),
+                    ("TaskForce", "tf1"),
+                    ("Waypoint", "AA"),
+                ],
+            ),
+            ("Tags", &[("tag1", "0,Timer,trig1")]),
+            ("Triggers", &[("trig1", "Soviets,<none>,Rein,0,1,1,1,0")]),
+            // Events=1,47,0,1 → 1s × 15 Hz, strict > → fires at tick 16.
+            ("Events", &[("trig1", "1,47,0,1")]),
+            ("Actions", &[("trig1", &action_line(7, "team1", "A"))]),
+        ]);
+        let mut mission = Mission::new(&secs);
+        assert!(mission.advance(15).is_empty());
+        let got = mission.advance(16);
+        assert_eq!(got.len(), 2);
+        assert_eq!(
+            got[0],
+            Arrival {
+                type_id: "E1".into(),
+                owner: "Soviets".into(),
+                side: 1,
+                x: 30,
+                y: 20,
+                count: 3,
+                group: 0,
+            }
+        );
+        assert_eq!(got[1].group, got[0].group);
+        assert_eq!(got[1].type_id, "HTK");
+        assert_eq!(got[1].side, 1);
+        // One-shot: no repeat.
+        assert!(mission.advance(32).is_empty());
+    }
+
+    #[test]
+    fn relative_three_seconds_fires_at_tick_46_not_zero_or_270() {
+        // Real map form Events=1,13,0,3: paramKind then seconds — not type-marker-as-value,
+        // not ×6 Westwood tenths. Strict > at 15 Hz → first fire at tick 46.
+        let secs = sections(&[
+            ("Basic", &[("Player", "Greece")]),
+            ("Greece", &[("Country", "Greeks"), ("Allies", "Greece")]),
+            ("Houses", &[("0", "Greece")]),
+            ("Waypoints", &[("0", "1001")]),
+            ("TaskForces", &[("0", "tf")]),
+            ("tf", &[("0", "1,E1")]),
+            ("TeamTypes", &[("0", "tm")]),
+            (
+                "tm",
+                &[("House", "Greece"), ("TaskForce", "tf"), ("Waypoint", "A")],
+            ),
+            ("Tags", &[("t", "0,n,trig")]),
+            ("Triggers", &[("trig", "Greece,<none>,n,0,1,1,1,0")]),
+            ("Events", &[("trig", "1,13,0,3")]),
+            ("Actions", &[("trig", &action_line(7, "tm", "A"))]),
+        ]);
+        let mut mission = Mission::new(&secs);
+        assert!(mission.advance(0).is_empty());
+        assert!(mission.advance(45).is_empty());
+        let got = mission.advance(46);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].type_id, "E1");
+        assert!(mission.advance(47).is_empty());
+    }
+
+    #[test]
+    fn repeat_relative_timer_rearms_without_per_tick_spam() {
+        let secs = sections(&[
+            ("Basic", &[("Player", "Greece")]),
+            ("Greece", &[("Country", "Greeks"), ("Allies", "Greece")]),
+            ("Houses", &[("0", "Greece")]),
+            ("Waypoints", &[("0", "1001")]),
+            ("TaskForces", &[("0", "tf")]),
+            ("tf", &[("0", "1,DOG")]),
+            ("TeamTypes", &[("0", "tm")]),
+            (
+                "tm",
+                &[("House", "Greece"), ("TaskForce", "tf"), ("Waypoint", "A")],
+            ),
+            ("Tags", &[("t", "2,n,trig")]), // Repeat
+            ("Triggers", &[("trig", "Greece,<none>,n,0,1,1,1,0")]),
+            ("Events", &[("trig", "1,13,0,1")]),
+            ("Actions", &[("trig", &action_line(7, "tm", "A"))]),
+        ]);
+        let mut mission = Mission::new(&secs);
+        assert!(mission.advance(15).is_empty());
+        assert_eq!(mission.advance(16).len(), 1);
+        assert!(mission.advance(17).is_empty());
+        assert!(mission.advance(31).is_empty());
+        assert_eq!(mission.advance(32).len(), 1);
+    }
+
+    #[test]
+    fn enable_already_active_does_not_rezero_relative_timer() {
+        let secs = sections(&[
+            ("Basic", &[("Player", "Greece")]),
+            ("Greece", &[("Country", "Greeks"), ("Allies", "Greece")]),
+            ("Houses", &[("0", "Greece")]),
+            ("Waypoints", &[("0", "1001")]),
+            ("TaskForces", &[("0", "tf")]),
+            ("tf", &[("0", "1,SHAD")]),
+            ("TeamTypes", &[("0", "tm")]),
+            (
+                "tm",
+                &[("House", "Greece"), ("TaskForce", "tf"), ("Waypoint", "A")],
+            ),
+            ("Tags", &[("t0", "0,n,late"), ("t1", "0,n,nudge")]),
+            (
+                "Triggers",
+                &[
+                    ("late", "Greece,<none>,n,0,1,1,1,0"),
+                    ("nudge", "Greece,<none>,n,0,1,1,1,0"),
+                ],
+            ),
+            (
+                "Events",
+                &[
+                    ("late", "1,13,0,3"),
+                    ("nudge", "1,47,0,1"), // at tick 16, EnableTrigger late again
+                ],
+            ),
+            (
+                "Actions",
+                &[
+                    ("late", &action_line(7, "tm", "A")),
+                    ("nudge", "1,53,0,late,0,0,0,0,A"),
+                ],
+            ),
+        ]);
+        let mut mission = Mission::new(&secs);
+        // Nudge enable at 16 must not restart the 3s relative clock from mission start.
+        assert!(mission.advance(16).is_empty());
+        assert!(mission.advance(45).is_empty());
+        assert_eq!(mission.advance(46).len(), 1);
+    }
+
+    #[test]
+    fn parse_events_supports_param_kind_two_extension() {
+        let secs = sections(&[
+            ("Basic", &[("Player", "Greece")]),
+            ("Greece", &[("Country", "Greeks"), ("Allies", "Greece")]),
+            ("Houses", &[("0", "Greece")]),
+            ("Waypoints", &[("0", "1001")]),
+            ("TaskForces", &[("0", "tf")]),
+            ("tf", &[("0", "1,E2")]),
+            ("TeamTypes", &[("0", "tm")]),
+            (
+                "tm",
+                &[("House", "Greece"), ("TaskForce", "tf"), ("Waypoint", "A")],
+            ),
+            ("Tags", &[("t", "0,n,trig")]),
+            ("Triggers", &[("trig", "Greece,<none>,n,0,1,1,1,0")]),
+            // type 47, paramKind 2 consumes two data fields; first data field is seconds.
+            ("Events", &[("trig", "1,47,2,1,9")]),
+            ("Actions", &[("trig", &action_line(7, "tm", "A"))]),
+        ]);
+        let mut mission = Mission::new(&secs);
+        assert!(mission.advance(15).is_empty());
+        assert_eq!(mission.advance(16).len(), 1);
+    }
+
+    #[test]
+    fn action80_uses_explicit_waypoint_and_ally_side() {
+        let secs = sections(&[
+            ("Basic", &[("Player", "Greece")]),
+            (
+                "Greece",
+                &[("Country", "Greeks"), ("Allies", "Greece,GoodGuy")],
+            ),
+            (
+                "GoodGuy",
+                &[("Country", "Greeks"), ("Allies", "Greece,GoodGuy")],
+            ),
+            ("Houses", &[("0", "Greece"), ("1", "GoodGuy")]),
+            ("Waypoints", &[("5", "7008")]), // (8,7)
+            ("TaskForces", &[("0", "tf")]),
+            ("tf", &[("0", "2,ENGINEER")]),
+            ("TeamTypes", &[("0", "allyteam")]),
+            (
+                "allyteam",
+                &[
+                    ("House", "GoodGuy"),
+                    ("TaskForce", "tf"),
+                    ("Waypoint", "A"), // ignored when action supplies P7
+                ],
+            ),
+            ("Tags", &[("t", "0,n,trig")]),
+            ("Triggers", &[("trig", "GoodGuy,<none>,n,0,1,1,1,0")]),
+            ("Events", &[("trig", "1,8,0,0")]), // AnyEvent
+            ("Actions", &[("trig", &action_line(80, "allyteam", "5"))]),
+        ]);
+        let mut mission = Mission::new(&secs);
+        let got = mission.advance(0);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].side, 2);
+        assert_eq!(got[0].x, 8);
+        assert_eq!(got[0].y, 7);
+        assert_eq!(got[0].owner, "GoodGuy");
+    }
+
+    #[test]
+    fn action80_alpha_waypoint_overrides_team_default() {
+        // P7 "AA" must beat TeamTypes Waypoint "A"; parse_waypoint_number alone drops letters.
+        let secs = sections(&[
+            ("Basic", &[("Player", "Greece")]),
+            ("Greece", &[("Country", "Greeks"), ("Allies", "Greece")]),
+            ("Houses", &[("0", "Greece")]),
+            ("Waypoints", &[("0", "1001"), ("26", "20030")]), // A=(1,1), AA=(30,20)
+            ("TaskForces", &[("0", "tf")]),
+            ("tf", &[("0", "1,E1")]),
+            ("TeamTypes", &[("0", "tm")]),
+            (
+                "tm",
+                &[("House", "Greece"), ("TaskForce", "tf"), ("Waypoint", "A")],
+            ),
+            ("Tags", &[("t", "0,n,trig")]),
+            ("Triggers", &[("trig", "Greece,<none>,n,0,1,1,1,0")]),
+            ("Events", &[("trig", "1,8,0,0")]),
+            ("Actions", &[("trig", &action_line(80, "tm", "AA"))]),
+        ]);
+        let mut mission = Mission::new(&secs);
+        let got = mission.advance(0);
+        assert_eq!(got.len(), 1);
+        assert_eq!((got[0].x, got[0].y), (30, 20));
+    }
+
+    #[test]
+    fn action7_keeps_team_default_when_p7_is_letter() {
+        // Action 7 ignores P7 and lands on the team waypoint.
+        let secs = sections(&[
+            ("Basic", &[("Player", "Greece")]),
+            ("Greece", &[("Country", "Greeks"), ("Allies", "Greece")]),
+            ("Houses", &[("0", "Greece")]),
+            ("Waypoints", &[("0", "1001"), ("26", "20030")]),
+            ("TaskForces", &[("0", "tf")]),
+            ("tf", &[("0", "1,E1")]),
+            ("TeamTypes", &[("0", "tm")]),
+            (
+                "tm",
+                &[("House", "Greece"), ("TaskForce", "tf"), ("Waypoint", "A")],
+            ),
+            ("Tags", &[("t", "0,n,trig")]),
+            ("Triggers", &[("trig", "Greece,<none>,n,0,1,1,1,0")]),
+            ("Events", &[("trig", "1,8,0,0")]),
+            ("Actions", &[("trig", &action_line(7, "tm", "AA"))]),
+        ]);
+        let mut mission = Mission::new(&secs);
+        let got = mission.advance(0);
+        assert_eq!(got.len(), 1);
+        assert_eq!((got[0].x, got[0].y), (1, 1));
+    }
+
+    #[test]
+    fn action107_lands_at_alpha_waypoint_and_pushes_cue() {
+        let secs = sections(&[
+            ("Basic", &[("Player", "Greece")]),
+            ("Greece", &[("Country", "Greeks"), ("Allies", "Greece")]),
+            ("Houses", &[("0", "Greece")]),
+            ("Waypoints", &[("0", "1001"), ("26", "20030")]),
+            ("TaskForces", &[("0", "tf")]),
+            ("tf", &[("0", "1,E1")]),
+            ("TeamTypes", &[("0", "tm")]),
+            (
+                "tm",
+                &[("House", "Greece"), ("TaskForce", "tf"), ("Waypoint", "A")],
+            ),
+            ("Tags", &[("t", "0,n,trig")]),
+            ("Triggers", &[("trig", "Greece,<none>,n,0,1,1,1,0")]),
+            ("Events", &[("trig", "1,8,0,0")]),
+            ("Actions", &[("trig", &action_line(107, "tm", "AA"))]),
+        ]);
+        let mut mission = Mission::new(&secs);
+        let got = mission.advance(0);
+        assert_eq!(got.len(), 1);
+        assert_eq!((got[0].x, got[0].y), (30, 20));
+        let st = mission.status();
+        assert_eq!(st.cues.len(), 1);
+        assert_eq!(st.cues[0].kind, 107);
+        assert_eq!(st.cues[0].value, "");
+        assert_eq!(st.cues[0].x, Some(30));
+        assert_eq!(st.cues[0].y, Some(20));
+    }
+
+    #[test]
+    fn chrono_screen_stacks_with_manual_lock_and_expires_without_47() {
+        let secs = sections(&[
+            ("Basic", &[("Player", "Greece")]),
+            ("Greece", &[("Country", "Greeks"), ("Allies", "Greece")]),
+            ("Houses", &[("0", "Greece")]),
+            ("Tags", &[("t", "0,n,trig")]),
+            ("Triggers", &[("trig", "Greece,<none>,n,0,1,1,1,0")]),
+            ("Events", &[("trig", "1,8,0,0")]),
+            // P2 duration = 2 → total lock window 2*2+45 = 49 ticks.
+            ("Actions", &[("trig", "1,127,0,2,0,0,0,0,A")]),
+        ]);
+        let mut mission = Mission::new(&secs);
+        mission.advance(10);
+        assert!(mission.input_locked());
+        let st = mission.status();
+        assert!(st.input_locked);
+        assert_eq!(st.chrono_white, 0); // age 0 → fade-in starts at 0
+        mission.advance(11);
+        assert_eq!(mission.status().chrono_white, 127); // age 1 of 2 → 255/2
+        mission.advance(12);
+        assert_eq!(mission.status().chrono_white, 255); // white hold
+        // Manual unlock must not clear chrono lock.
+        mission.input_locked = false;
+        assert!(mission.input_locked());
+        // Manual lock stacks: set then chrono still active.
+        mission.input_locked = true;
+        assert!(mission.input_locked());
+        mission.input_locked = false;
+        // Last active tick: start=10, total=49 → age 48 at tick 58.
+        mission.advance(58);
+        assert!(mission.input_locked());
+        assert_eq!(mission.status().chrono_white, 127); // fade-out step=1 → 255/2
+        mission.advance(59);
+        assert!(!mission.input_locked());
+        assert_eq!(mission.status().chrono_white, 0);
+        assert!(!mission.status().input_locked);
+    }
+
+    #[test]
+    fn radar_offline_only_for_local_player_and_auto_restores() {
+        let local = sections(&[
+            ("Basic", &[("Player", "Greece")]),
+            ("Greece", &[("Country", "Greeks"), ("Allies", "Greece")]),
+            ("Soviets", &[("Country", "Russians"), ("Allies", "Soviets")]),
+            ("Houses", &[("0", "Greece"), ("1", "Soviets")]),
+            ("Tags", &[("t", "0,n,trig")]),
+            ("Triggers", &[("trig", "Greece,<none>,n,0,1,1,1,0")]),
+            ("Events", &[("trig", "1,8,0,0")]),
+            ("Actions", &[("trig", "1,139,0,3,0,0,0,0,A")]),
+        ]);
+        let mut mission = Mission::new(&local);
+        mission.advance(5);
+        assert!(mission.status().radar_offline);
+        mission.advance(7);
+        assert!(mission.status().radar_offline); // until = 5+3 = 8
+        mission.advance(8);
+        assert!(!mission.status().radar_offline);
+
+        let enemy = sections(&[
+            ("Basic", &[("Player", "Greece")]),
+            ("Greece", &[("Country", "Greeks"), ("Allies", "Greece")]),
+            ("Soviets", &[("Country", "Russians"), ("Allies", "Soviets")]),
+            ("Houses", &[("0", "Greece"), ("1", "Soviets")]),
+            ("Tags", &[("t", "0,n,trig")]),
+            ("Triggers", &[("trig", "Soviets,<none>,n,0,1,1,1,0")]),
+            ("Events", &[("trig", "1,8,0,0")]),
+            ("Actions", &[("trig", "1,139,0,3,0,0,0,0,A")]),
+        ]);
+        let mut enemy_mission = Mission::new(&enemy);
+        enemy_mission.advance(5);
+        assert!(!enemy_mission.status().radar_offline);
+    }
+
+    #[test]
+    fn chrono_and_radar_ignore_non_positive_durations() {
+        let secs = sections(&[
+            ("Basic", &[("Player", "Greece")]),
+            ("Greece", &[("Country", "Greeks"), ("Allies", "Greece")]),
+            ("Houses", &[("0", "Greece")]),
+            (
+                "Tags",
+                &[("ta", "0,a,zero"), ("tb", "0,b,neg"), ("tc", "0,c,bad")],
+            ),
+            (
+                "Triggers",
+                &[
+                    ("zero", "Greece,<none>,n,0,1,1,1,0"),
+                    ("neg", "Greece,<none>,n,0,1,1,1,0"),
+                    ("bad", "Greece,<none>,n,0,1,1,1,0"),
+                ],
+            ),
+            (
+                "Events",
+                &[("zero", "1,8,0,0"), ("neg", "1,8,0,0"), ("bad", "1,8,0,0")],
+            ),
+            (
+                "Actions",
+                &[
+                    ("zero", "1,127,0,0,0,0,0,0,A"),
+                    ("neg", "1,139,0,-1,0,0,0,0,A"),
+                    ("bad", "1,127,0,x,0,0,0,0,A"),
+                ],
+            ),
+        ]);
+        let mut mission = Mission::new(&secs);
+        mission.advance(0);
+        assert!(!mission.input_locked());
+        assert_eq!(mission.status().chrono_white, 0);
+        assert!(!mission.status().radar_offline);
+    }
+
+    #[test]
+    fn player_side_zero_and_transport_waypoint_fallback() {
+        let secs = sections(&[
+            ("Basic", &[("Player", "Greece")]),
+            ("Greece", &[("Country", "Greeks"), ("Allies", "Greece")]),
+            ("Houses", &[("0", "Greece")]),
+            ("Waypoints", &[("3", "4002")]),
+            ("TaskForces", &[("0", "tf")]),
+            ("tf", &[("0", "1,MTNK")]),
+            ("TeamTypes", &[("0", "pt")]),
+            (
+                "pt",
+                &[
+                    ("House", "Greeks"), // country alias of player
+                    ("TaskForce", "tf"),
+                    ("TransportWaypoint", "D"), // D = 3
+                ],
+            ),
+            ("Tags", &[("t", "0,n,trig")]),
+            ("Triggers", &[("trig", "Greece,<none>,n,0,1,1,1,0")]),
+            ("Events", &[("trig", "1,8,0,0")]),
+            ("Actions", &[("trig", &action_line(7, "pt", "0"))]),
+        ]);
+        let mut mission = Mission::new(&secs);
+        let got = mission.advance(0);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].side, 0);
+        assert_eq!((got[0].x, got[0].y), (2, 4));
+    }
+
+    #[test]
+    fn enable_disable_force_and_local_variable_gate() {
+        let secs = sections(&[
+            ("Basic", &[("Player", "Greece")]),
+            ("Greece", &[("Country", "Greeks"), ("Allies", "Greece")]),
+            ("Soviets", &[("Country", "Russians"), ("Allies", "Soviets")]),
+            ("Houses", &[("0", "Greece"), ("1", "Soviets")]),
+            ("Waypoints", &[("0", "1001")]),
+            ("TaskForces", &[("0", "tf")]),
+            ("tf", &[("0", "4,E2")]),
+            ("TeamTypes", &[("0", "enemy")]),
+            (
+                "enemy",
+                &[("House", "Soviets"), ("TaskForce", "tf"), ("Waypoint", "A")],
+            ),
+            ("VariableNames", &[("3", "flag,0")]),
+            (
+                "Tags",
+                &[
+                    ("ta", "0,a,armed"),
+                    ("tb", "0,b,body"),
+                    ("tc", "0,c,control"),
+                ],
+            ),
+            (
+                "Triggers",
+                &[
+                    // Initially disabled body.
+                    ("body", "Soviets,<none>,body,1,1,1,1,0"),
+                    // Controller: when local 3 set, enable body then force it.
+                    ("control", "Greece,<none>,ctrl,0,1,1,1,0"),
+                    // Arm: set local 3 after one second.
+                    ("armed", "Greece,<none>,arm,0,1,1,1,0"),
+                ],
+            ),
+            (
+                "Events",
+                &[
+                    ("body", "1,36,0,3"), // LocalIsSet 3
+                    ("control", "1,36,0,3"),
+                    ("armed", "1,47,0,1"),
+                ],
+            ),
+            (
+                "Actions",
+                &[
+                    ("body", &action_line(7, "enemy", "A")),
+                    ("control", "2,53,0,body,0,0,0,0,A,22,0,body,0,0,0,0,A"),
+                    // Real map layout: kind,P1,P2… — LocalSet index is P2 (params[1]).
+                    ("armed", "1,56,0,3,0,0,0,0,A"),
+                ],
+            ),
+        ]);
+        let mut mission = Mission::new(&secs);
+        assert!(mission.advance(0).is_empty());
+        // At t=16 armed sets local; control runs on the next advance.
+        assert!(mission.advance(16).is_empty());
+        let got = mission.advance(17);
+        // control enables+forces body → reinforcement
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].count, 4);
+        assert_eq!(got[0].type_id, "E2");
+    }
+
+    #[test]
+    fn local_set_clear_read_p2_and_reject_illegal_indexes() {
+        // Real layout 1,56,0,47,… writes locals[47]; artificial 1,56,47,0,… must not.
+        let set_secs = sections(&[
+            ("Basic", &[("Player", "Greece")]),
+            ("Greece", &[("Country", "Greeks"), ("Allies", "Greece")]),
+            ("Houses", &[("0", "Greece")]),
+            ("VariableNames", &[("47", "flag,0")]),
+            ("Tags", &[("ts", "0,n,set"), ("tw", "0,n,wrong")]),
+            (
+                "Triggers",
+                &[
+                    ("set", "Greece,<none>,n,0,1,1,1,0"),
+                    ("wrong", "Greece,<none>,n,0,1,1,1,0"),
+                ],
+            ),
+            ("Events", &[("set", "1,8,0,0"), ("wrong", "1,47,0,1")]),
+            (
+                "Actions",
+                &[
+                    ("set", "1,56,0,47,0,0,0,0,A"),
+                    // ElapsedScenarioTime 1s so wrong runs after set; P1 holds 47 by mistake.
+                    ("wrong", "1,56,47,0,0,0,0,0,A"),
+                ],
+            ),
+        ]);
+        let mut mission = Mission::new(&set_secs);
+        assert!(!mission.locals.get(&47).copied().unwrap_or(false));
+        let _ = mission.advance(0);
+        assert!(
+            mission.locals.get(&47).copied().unwrap_or(false),
+            "LocalSet must read P2"
+        );
+        // wrong trigger still blocked by elapsed gate.
+        assert!(!mission.locals.get(&0).copied().unwrap_or(false));
+        let _ = mission.advance(16);
+        // Wrong layout writes params[1]=0, never 47-from-P1.
+        assert!(mission.locals.get(&0).copied().unwrap_or(false));
+        assert!(mission.locals.get(&47).copied().unwrap_or(false));
+
+        let clear_secs = sections(&[
+            ("Basic", &[("Player", "Greece")]),
+            ("Greece", &[("Country", "Greeks"), ("Allies", "Greece")]),
+            ("Houses", &[("0", "Greece")]),
+            ("VariableNames", &[("47", "flag,1")]),
+            ("Tags", &[("tc", "0,n,clear"), ("tg", "0,n,gate")]),
+            (
+                "Triggers",
+                &[
+                    ("clear", "Greece,<none>,n,0,1,1,1,0"),
+                    ("gate", "Greece,<none>,n,0,1,1,1,0"),
+                ],
+            ),
+            ("Events", &[("clear", "1,36,0,47"), ("gate", "1,37,0,47")]),
+            (
+                "Actions",
+                &[
+                    ("clear", "1,57,0,47,0,0,0,0,A"),
+                    ("gate", "1,11,0,CLEARED,0,0,0,0,A"),
+                ],
+            ),
+        ]);
+        let mut cleared = Mission::new(&clear_secs);
+        assert!(cleared.locals.get(&47).copied().unwrap_or(false));
+        let _ = cleared.advance(0);
+        // Same tick: LocalIsSet clears 47, then LocalIsCleared posts text.
+        assert!(!cleared.locals.get(&47).copied().unwrap_or(false));
+        assert!(cleared.texts.iter().any(|t| t == "CLEARED"));
+
+        let bad_secs = sections(&[
+            ("Basic", &[("Player", "Greece")]),
+            ("Greece", &[("Country", "Greeks"), ("Allies", "Greece")]),
+            ("Houses", &[("0", "Greece")]),
+            ("Tags", &[("tn", "0,n,neg"), ("tg", "0,n,garbage")]),
+            (
+                "Triggers",
+                &[
+                    ("neg", "Greece,<none>,n,0,1,1,1,0"),
+                    ("garbage", "Greece,<none>,n,0,1,1,1,0"),
+                ],
+            ),
+            ("Events", &[("neg", "1,8,0,0"), ("garbage", "1,8,0,0")]),
+            (
+                "Actions",
+                &[
+                    ("neg", "1,56,0,-3,0,0,0,0,A"),
+                    ("garbage", "1,56,0,abc,0,0,0,0,A"),
+                ],
+            ),
+        ]);
+        let mut bad = Mission::new(&bad_secs);
+        let _ = bad.advance(0);
+        assert!(!bad.locals.contains_key(&0));
+        assert!(bad.locals.values().all(|&v| !v));
+    }
+
+    #[test]
+    fn global_set_clear_independent_of_locals_and_other_missions() {
+        let secs = sections(&[
+            ("Basic", &[("Player", "Greece")]),
+            ("Greece", &[("Country", "Greeks"), ("Allies", "Greece")]),
+            ("Houses", &[("0", "Greece")]),
+            ("VariableNames", &[("5", "localFlag,0")]),
+            (
+                "Tags",
+                &[
+                    ("ta", "0,n,arm"),
+                    ("tb", "0,n,when_set"),
+                    ("tc", "0,n,after_clear"),
+                ],
+            ),
+            (
+                "Triggers",
+                &[
+                    ("arm", "Greece,<none>,n,0,1,1,1,0"),
+                    ("when_set", "Greece,<none>,n,0,1,1,1,0"),
+                    ("after_clear", "Greece,<none>,n,0,1,1,1,0"),
+                ],
+            ),
+            (
+                "Events",
+                &[
+                    ("arm", "1,8,0,0"),
+                    ("when_set", "1,27,0,5"),
+                    ("after_clear", "1,28,0,5"),
+                ],
+            ),
+            (
+                "Actions",
+                &[
+                    // GlobalSet P2=5 plus LocalSet P2=5 — distinct stores.
+                    ("arm", "2,28,0,5,0,0,0,0,A,56,0,5,0,0,0,0,A"),
+                    ("when_set", "2,11,0,GSET,0,0,0,0,A,29,0,5,0,0,0,0,A"),
+                    ("after_clear", "1,11,0,GCLEAR,0,0,0,0,A"),
+                ],
+            ),
+        ]);
+        let mut mission = Mission::new(&secs);
+        assert!(!mission.globals.get(&5).copied().unwrap_or(false));
+        let _ = mission.advance(0);
+        assert!(mission.texts.iter().any(|t| t == "GSET"));
+        assert!(mission.texts.iter().any(|t| t == "GCLEAR"));
+        assert!(!mission.globals.get(&5).copied().unwrap_or(false));
+        assert!(
+            mission.locals.get(&5).copied().unwrap_or(false),
+            "GlobalClear must not touch locals"
+        );
+
+        let other = Mission::new(&secs);
+        assert!(
+            !other.globals.get(&5).copied().unwrap_or(false),
+            "globals must not leak across Mission instances"
+        );
+        assert!(!other.locals.get(&5).copied().unwrap_or(false));
+    }
+
+    #[test]
+    fn unknown_event_blocks_even_with_any_event_or_timer() {
+        let secs = sections(&[
+            ("Basic", &[("Player", "Greece")]),
+            ("Greece", &[("Country", "Greeks"), ("Allies", "Greece")]),
+            ("Houses", &[("0", "Greece")]),
+            ("Waypoints", &[("0", "1001")]),
+            ("TaskForces", &[("0", "tf")]),
+            ("tf", &[("0", "1,DOG")]),
+            ("TeamTypes", &[("0", "ok")]),
+            (
+                "ok",
+                &[("House", "Greece"), ("TaskForce", "tf"), ("Waypoint", "A")],
+            ),
+            ("Tags", &[("t1", "0,n,mixed"), ("t2", "0,n,timed")]),
+            (
+                "Triggers",
+                &[
+                    ("mixed", "Greece,<none>,n,0,1,1,1,0"),
+                    ("timed", "Greece,<none>,n,0,1,1,1,0"),
+                ],
+            ),
+            // Unsupported 99 must not be ignored beside AnyEvent or ElapsedTime.
+            (
+                "Events",
+                &[("mixed", "2,99,0,0,8,0,0"), ("timed", "2,99,0,0,13,0,1")],
+            ),
+            (
+                "Actions",
+                &[
+                    ("mixed", &action_line(7, "ok", "A")),
+                    ("timed", &action_line(7, "ok", "A")),
+                ],
+            ),
+        ]);
+        let mut mission = Mission::new(&secs);
+        assert!(mission.advance(0).is_empty());
+        assert!(mission.advance(16).is_empty());
+    }
+
+    #[test]
+    fn missing_taskforce_and_malformed_trigger_lines_are_skipped() {
+        let secs = sections(&[
+            ("Basic", &[("Player", "Greece")]),
+            ("Greece", &[("Country", "Greeks"), ("Allies", "Greece")]),
+            ("Houses", &[("0", "Greece")]),
+            ("Waypoints", &[("0", "1001")]),
+            ("TaskForces", &[("0", "tf")]),
+            ("tf", &[("0", "1,DOG")]),
+            ("TeamTypes", &[("0", "ok"), ("1", "bad")]),
+            (
+                "ok",
+                &[("House", "Greece"), ("TaskForce", "tf"), ("Waypoint", "A")],
+            ),
+            (
+                "bad",
+                &[
+                    ("House", "Greece"),
+                    ("TaskForce", "missing"),
+                    ("Waypoint", "A"),
+                ],
+            ),
+            ("Tags", &[("t1", "0,n,good"), ("t2", "0,n,broken")]),
+            (
+                "Triggers",
+                &[
+                    ("good", "Greece,<none>,n,0,1,1,1,0"),
+                    ("broken", "nope"), // malformed
+                ],
+            ),
+            ("Events", &[("good", "1,8,0,0")]),
+            (
+                "Actions",
+                &[("good", "2,7,0,bad,0,0,0,0,A,7,0,ok,0,0,0,0,A")],
+            ),
+        ]);
+        let mut mission = Mission::new(&secs);
+        let got = mission.advance(0);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].type_id, "DOG");
+    }
+
+    #[test]
+    fn relative_timer_starts_when_enabled_and_force_depth_is_bounded() {
+        let secs = sections(&[
+            ("Basic", &[("Player", "Greece")]),
+            ("Greece", &[("Country", "Greeks"), ("Allies", "Greece")]),
+            ("Houses", &[("0", "Greece")]),
+            ("Waypoints", &[("0", "1001")]),
+            ("TaskForces", &[("0", "tf")]),
+            ("tf", &[("0", "1,SHAD")]),
+            ("TeamTypes", &[("0", "tm")]),
+            (
+                "tm",
+                &[("House", "Greece"), ("TaskForce", "tf"), ("Waypoint", "A")],
+            ),
+            ("Tags", &[("t0", "0,n,late"), ("t1", "0,n,loop")]),
+            (
+                "Triggers",
+                &[
+                    ("late", "Greece,<none>,n,1,1,1,1,0"), // disabled; event 13 relative
+                    ("loop", "Greece,<none>,n,0,1,1,1,0"),
+                ],
+            ),
+            ("Events", &[("late", "1,13,0,1"), ("loop", "1,8,0,0")]),
+            (
+                "Actions",
+                &[
+                    ("late", &action_line(7, "tm", "A")),
+                    // Mutual force would recurse forever without a depth cap.
+                    ("loop", "2,22,0,loop,0,0,0,0,A,53,0,late,0,0,0,0,A"),
+                ],
+            ),
+        ]);
+        let mut mission = Mission::new(&secs);
+        let _ = mission.advance(0); // enables late via loop force chain; no arrival yet
+        assert!(mission.advance(15).is_empty());
+        let got = mission.advance(16);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].type_id, "SHAD");
+    }
+
+    #[test]
+    fn alphabetic_waypoint_codec_matches_catalog() {
+        assert_eq!(parse_alpha_waypoint("A"), Some(0));
+        assert_eq!(parse_alpha_waypoint("Z"), Some(25));
+        assert_eq!(parse_alpha_waypoint("AA"), Some(26));
+        assert_eq!(parse_alpha_waypoint("AB"), Some(27));
+    }
+
+    fn sight_action(kind: u32, waypoint_p2: &str) -> String {
+        // Real maps store reveal/unreveal waypoint in P2 (params[1]), e.g. 1,17,0,99,0,0,0,0,A
+        format!("1,{kind},0,{waypoint_p2},0,0,0,0,A")
+    }
+
+    fn sight_mission(actions: &str) -> Mission {
+        let secs = sections(&[
+            ("Basic", &[("Player", "Greece")]),
+            ("Greece", &[("Country", "Greeks"), ("Allies", "Greece")]),
+            ("Houses", &[("0", "Greece")]),
+            // Waypoint 5 → (8,7); 26/AA → (30,20)
+            ("Waypoints", &[("5", "7008"), ("26", "20030")]),
+            ("Tags", &[("t", "0,n,trig")]),
+            ("Triggers", &[("trig", "Greece,<none>,n,0,1,1,1,0")]),
+            ("Events", &[("trig", "1,8,0,0")]),
+            ("Actions", &[("trig", actions)]),
+        ]);
+        Mission::new(&secs)
+    }
+
+    #[test]
+    fn reveal_map_and_reshroud_queue_global_sight_effects() {
+        let mut mission = sight_mission("2,16,0,0,0,0,0,0,A,51,0,0,0,0,0,0,A");
+        assert!(mission.advance(0).is_empty());
+        let effects = mission.drain_sight();
+        assert_eq!(effects, vec![SightEffect::RevealAll, SightEffect::Reset]);
+        assert!(mission.drain_sight().is_empty());
+    }
+
+    #[test]
+    fn reveal_around_and_zone_use_waypoint_p2_and_default_radius() {
+        // 17 at waypoint 5; 18 (zone) shares RevealAroundWaypointExecutor at 26.
+        let mut mission = sight_mission("2,17,0,5,0,0,0,0,A,18,0,26,0,0,0,0,A");
+        assert!(mission.advance(0).is_empty());
+        assert_eq!(
+            mission.drain_sight(),
+            vec![
+                SightEffect::Reveal {
+                    x: 8,
+                    y: 7,
+                    radius: 9
+                },
+                SightEffect::Reveal {
+                    x: 30,
+                    y: 20,
+                    radius: 9
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn unreveal_around_waypoint_queues_hide_and_skips_unknown_wp() {
+        let mut mission = sight_mission("2,101,0,5,0,0,0,0,A,101,0,99,0,0,0,0,A");
+        assert!(mission.advance(0).is_empty());
+        assert_eq!(
+            mission.drain_sight(),
+            vec![SightEffect::Hide {
+                x: 8,
+                y: 7,
+                radius: 9
+            }]
+        );
+    }
+
+    #[test]
+    fn sight_effects_accumulate_until_drained_across_advances() {
+        let secs = sections(&[
+            ("Basic", &[("Player", "Greece")]),
+            ("Greece", &[("Country", "Greeks"), ("Allies", "Greece")]),
+            ("Houses", &[("0", "Greece")]),
+            ("Waypoints", &[("0", "1001")]),
+            ("Tags", &[("t0", "0,n,first"), ("t1", "2,n,pulse")]),
+            (
+                "Triggers",
+                &[
+                    ("first", "Greece,<none>,n,0,1,1,1,0"),
+                    ("pulse", "Greece,<none>,n,0,1,1,1,0"),
+                ],
+            ),
+            ("Events", &[("first", "1,8,0,0"), ("pulse", "1,13,0,1")]),
+            (
+                "Actions",
+                &[
+                    ("first", "1,16,0,0,0,0,0,0,A"),
+                    ("pulse", "1,17,0,0,0,0,0,0,A"),
+                ],
+            ),
+        ]);
+        let mut mission = Mission::new(&secs);
+        let _ = mission.advance(0);
+        assert_eq!(mission.drain_sight(), vec![SightEffect::RevealAll]);
+        assert!(mission.advance(16).is_empty());
+        assert_eq!(
+            mission.drain_sight(),
+            vec![SightEffect::Reveal {
+                x: 1,
+                y: 1,
+                radius: 9
+            }]
+        );
+    }
+
+    #[test]
+    fn alpha_waypoint_in_p2_resolves_like_numeric() {
+        let mut mission = sight_mission(&sight_action(17, "AA"));
+        assert!(mission.advance(0).is_empty());
+        assert_eq!(
+            mission.drain_sight(),
+            vec![SightEffect::Reveal {
+                x: 30,
+                y: 20,
+                radius: 9
+            }]
+        );
+    }
+
+    fn end_action(kind: u32, house_id: &str) -> String {
+        format!("1,{kind},0,{house_id},0,0,0,0,A")
+    }
+
+    fn two_house_mission(actions: &str) -> Mission {
+        let secs = sections(&[
+            ("Basic", &[("Player", "Greece")]),
+            (
+                "Greece",
+                &[("Country", "Greeks"), ("Allies", "Greece,GoodGuy")],
+            ),
+            (
+                "GoodGuy",
+                &[("Country", "Greeks"), ("Allies", "Greece,GoodGuy")],
+            ),
+            ("Soviets", &[("Country", "Russians"), ("Allies", "Soviets")]),
+            (
+                "Houses",
+                &[("0", "Greece"), ("1", "Soviets"), ("2", "GoodGuy")],
+            ),
+            ("Tags", &[("t", "0,n,trig")]),
+            ("Triggers", &[("trig", "Greece,<none>,n,0,1,1,1,0")]),
+            ("Events", &[("trig", "1,8,0,0")]),
+            ("Actions", &[("trig", actions)]),
+        ]);
+        Mission::new(&secs)
+    }
+
+    #[test]
+    fn winner_is_player_house_sets_status_zero() {
+        let mut mission = two_house_mission(&end_action(1, "0"));
+        assert_eq!(mission.status().winner, None);
+        let _ = mission.advance(0);
+        assert_eq!(mission.status().winner, Some(0));
+    }
+
+    #[test]
+    fn winner_is_enemy_house_is_player_loss() {
+        let mut mission = two_house_mission(&end_action(1, "1"));
+        let _ = mission.advance(0);
+        assert_eq!(mission.status().winner, Some(1));
+    }
+
+    #[test]
+    fn loser_is_enemy_is_player_win_and_sticky() {
+        // LoserIs(Soviets) → player win; same-tick WinnerIs(Soviets) would lose if not sticky.
+        let mut mission = two_house_mission("2,2,0,1,0,0,0,0,A,1,0,1,0,0,0,0,A");
+        let _ = mission.advance(0);
+        assert_eq!(mission.status().winner, Some(0));
+    }
+
+    #[test]
+    fn loser_is_player_ally_is_player_loss() {
+        // GoodGuy is allied with Basic.Player → LoserIs(2) means player loses.
+        let mut mission = two_house_mission(&end_action(2, "2"));
+        let _ = mission.advance(0);
+        assert_eq!(mission.status().winner, Some(1));
+    }
+
+    #[test]
+    fn announce_win_lose_do_not_set_winner() {
+        let mut mission = two_house_mission("2,67,0,0,0,0,0,0,A,68,0,0,0,0,0,0,A");
+        let _ = mission.advance(0);
+        assert_eq!(mission.status().winner, None);
+    }
+
+    #[test]
+    fn text_trigger_keeps_last_six_keys_and_bumps_revision() {
+        let keys: Vec<String> = (0..8).map(|i| format!("TXT_{i}")).collect();
+        let mut parts = vec!["8".to_string()];
+        for key in &keys {
+            parts.push(format!("11,0,{key},0,0,0,0,A"));
+        }
+        let actions = parts.join(",");
+        let mut mission = two_house_mission(&actions);
+        assert_eq!(mission.status().revision, 0);
+        let _ = mission.advance(0);
+        let st = mission.status();
+        assert_eq!(st.revision, 8);
+        assert_eq!(
+            st.texts,
+            vec![
+                "TXT_2".to_owned(),
+                "TXT_3".to_owned(),
+                "TXT_4".to_owned(),
+                "TXT_5".to_owned(),
+                "TXT_6".to_owned(),
+                "TXT_7".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn mission_timer_set_stop_extend_and_event14() {
+        let secs = sections(&[
+            ("Basic", &[("Player", "Greece")]),
+            ("Greece", &[("Country", "Greeks"), ("Allies", "Greece")]),
+            ("Houses", &[("0", "Greece")]),
+            ("Waypoints", &[("0", "1001")]),
+            ("TaskForces", &[("0", "tf")]),
+            ("tf", &[("0", "1,E1")]),
+            ("TeamTypes", &[("0", "tm")]),
+            (
+                "tm",
+                &[("House", "Greece"), ("TaskForce", "tf"), ("Waypoint", "A")],
+            ),
+            (
+                "Tags",
+                &[("t0", "0,n,arm"), ("t1", "0,n,pause"), ("t2", "0,n,done")],
+            ),
+            (
+                "Triggers",
+                &[
+                    ("arm", "Greece,<none>,n,0,1,1,1,0"),
+                    ("pause", "Greece,<none>,n,0,1,1,1,0"),
+                    ("done", "Greece,<none>,n,0,1,1,1,0"),
+                ],
+            ),
+            (
+                "Events",
+                &[
+                    ("arm", "1,8,0,0"),
+                    ("pause", "1,47,0,1"),
+                    ("done", "1,14,0,0"),
+                ],
+            ),
+            (
+                "Actions",
+                &[
+                    // TimerText + TimerSet 3s (auto-start) then stop immediately.
+                    (
+                        "arm",
+                        "3,103,0,TIMER_KEY,0,0,0,0,A,27,0,3,0,0,0,0,A,24,0,0,0,0,0,0,A",
+                    ),
+                    // At 1s: start again and extend +1 → 4s from the frozen 3s value.
+                    ("pause", "2,23,0,0,0,0,0,0,A,25,0,1,0,0,0,0,A"),
+                    ("done", &action_line(7, "tm", "A")),
+                ],
+            ),
+        ]);
+        let mut mission = Mission::new(&secs);
+        let _ = mission.advance(0);
+        let st = mission.status();
+        assert_eq!(st.timer_label.as_deref(), Some("TIMER_KEY"));
+        assert_eq!(st.timer_seconds, Some(3));
+        assert!(st.winner.is_none());
+
+        // Stopped: wall time alone must not expire or shrink the countdown.
+        assert!(mission.advance(15).is_empty());
+        assert_eq!(mission.status().timer_seconds, Some(3));
+
+        // pause at tick 16: start + extend → 4 seconds, then run down.
+        assert!(mission.advance(16).is_empty());
+        assert_eq!(mission.status().timer_seconds, Some(4));
+        let expire_at = 16 + 15 * 4;
+        assert!(mission.advance(expire_at - 1).is_empty());
+        let got = mission.advance(expire_at);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].type_id, "E1");
+        assert_eq!(mission.status().timer_seconds, Some(0));
+    }
+
+    #[test]
+    fn timer_shorten_while_stopped_reaches_zero() {
+        let secs = sections(&[
+            ("Basic", &[("Player", "Greece")]),
+            ("Greece", &[("Country", "Greeks"), ("Allies", "Greece")]),
+            ("Houses", &[("0", "Greece")]),
+            ("Tags", &[("t0", "0,n,arm"), ("t1", "0,n,cut")]),
+            (
+                "Triggers",
+                &[
+                    ("arm", "Greece,<none>,n,0,1,1,1,0"),
+                    ("cut", "Greece,<none>,n,0,1,1,1,0"),
+                ],
+            ),
+            ("Events", &[("arm", "1,8,0,0"), ("cut", "1,47,0,1")]),
+            (
+                "Actions",
+                &[
+                    // Set 5s, stop, and show text — wall clock must not consume the timer.
+                    (
+                        "arm",
+                        "3,27,0,5,0,0,0,0,A,24,0,0,0,0,0,0,A,11,0,HELLO,0,0,0,0,A",
+                    ),
+                    ("cut", "1,26,0,5,0,0,0,0,A"),
+                ],
+            ),
+        ]);
+        let mut mission = Mission::new(&secs);
+        let _ = mission.advance(0);
+        assert_eq!(mission.status().texts, vec!["HELLO".to_string()]);
+        assert_eq!(mission.status().revision, 1);
+        assert_eq!(mission.status().timer_seconds, Some(5));
+        let _ = mission.advance(16);
+        assert_eq!(mission.status().timer_seconds, Some(0));
+    }
+
+    fn pop_unit(id: u32, side: u8, kind: u8, hp: i32) -> Unit {
+        Unit {
+            id,
+            side,
+            x: 0,
+            y: 0,
+            hp,
+            kind,
+        }
+    }
+
+    /// Houses.0=Player vs Countries.0=ExtraCountry — LoserIs(0) must hit the player house.
+    fn houses_vs_countries_sections(events: &str, actions: &str) -> Sections {
+        sections(&[
+            ("Basic", &[("Player", "Player")]),
+            ("Player", &[("Country", "Americans"), ("Allies", "Player")]),
+            (
+                "ExtraCountry",
+                &[("Country", "ExtraCountry"), ("Allies", "ExtraCountry")],
+            ),
+            ("Soviets", &[("Country", "Russians"), ("Allies", "Soviets")]),
+            (
+                "Houses",
+                &[("0", "Player"), ("1", "Soviets"), ("2", "ExtraCountry")],
+            ),
+            (
+                "Countries",
+                &[("0", "ExtraCountry"), ("1", "Americans"), ("2", "Russians")],
+            ),
+            ("Waypoints", &[("0", "1001")]),
+            ("TaskForces", &[("0", "tf")]),
+            ("tf", &[("0", "1,E1")]),
+            ("TeamTypes", &[("0", "tm")]),
+            (
+                "tm",
+                &[("House", "Soviets"), ("TaskForce", "tf"), ("Waypoint", "A")],
+            ),
+            ("Tags", &[("t", "1,n,trig")]), // OnceAll — AND all events
+            ("Triggers", &[("trig", "Player,<none>,n,0,1,1,1,0")]),
+            ("Events", &[("trig", events)]),
+            ("Actions", &[("trig", actions)]),
+        ])
+    }
+
+    #[test]
+    fn houses_id_outranks_countries_for_loser_is() {
+        // Timer-only LoserIs(0): Countries.0 is ExtraCountry, but Houses.0 is Player.
+        let secs = houses_vs_countries_sections("1,13,0,1", &end_action(2, "0"));
+        let mut mission = Mission::new(&secs);
+        mission.observe_population(
+            &[pop_unit(
+                1,
+                SIDE_PLAYER,
+                rera21_sim::battle::KIND_INFANTRY,
+                100,
+            )],
+            0,
+        );
+        assert!(mission.advance(0).is_empty());
+        assert_eq!(mission.status().winner, None);
+        let _ = mission.advance(16);
+        // LoserIs(Player) → player loss.
+        assert_eq!(mission.status().winner, Some(1));
+    }
+
+    #[test]
+    fn destroyed_all_and_timer_wait_until_house_cleared() {
+        // Real map form: Events=2,11,0,0,13,0,1 with LoserIs(0).
+        let secs = houses_vs_countries_sections("2,11,0,0,13,0,1", &end_action(2, "0"));
+        let mut mission = Mission::new(&secs);
+        mission.register_owner(1, "Player");
+        mission.register_owner(2, "Player");
+        let living = [
+            pop_unit(1, SIDE_PLAYER, rera21_sim::battle::KIND_INFANTRY, 100),
+            pop_unit(2, SIDE_PLAYER, rera21_sim::battle::KIND_BASE, 800),
+        ];
+        mission.observe_population(&living, 0);
+        assert!(mission.advance(0).is_empty());
+        // Timer alone must not settle while the player still has objects.
+        mission.observe_population(&living, 0);
+        assert!(mission.advance(16).is_empty());
+        assert_eq!(mission.status().winner, None);
+
+        // Clear population → DestroyedAll(0) + elapsed timer → LoserIs.
+        mission.observe_population(&[], 0);
+        let got = mission.advance(17);
+        assert!(got.is_empty());
+        assert_eq!(mission.status().winner, Some(1));
+    }
+
+    #[test]
+    fn destroyed_all_never_seen_house_does_not_fire() {
+        let secs = houses_vs_countries_sections("1,11,0,0", &end_action(2, "0"));
+        let mut mission = Mission::new(&secs);
+        // No register / observe for Player — missing data must not infer wiped.
+        mission.observe_population(&[], 0);
+        assert!(mission.advance(0).is_empty());
+        assert_eq!(mission.status().winner, None);
+    }
+
+    #[test]
+    fn reinforcement_only_start_does_not_instant_lose() {
+        // No initial player objects; DestroyedAll(player) must stay false until seen.
+        let secs = houses_vs_countries_sections("1,11,0,0", "2,2,0,0,0,0,0,0,A,7,0,tm,0,0,0,0,A");
+        let mut mission = Mission::new(&secs);
+        mission.observe_population(&[], 0);
+        assert!(mission.advance(0).is_empty());
+        assert_eq!(mission.status().winner, None);
+    }
+
+    #[test]
+    fn units_buildings_and_credits_conditions() {
+        let secs = sections(&[
+            ("Basic", &[("Player", "Greece")]),
+            ("Greece", &[("Country", "Greeks"), ("Allies", "Greece")]),
+            ("Soviets", &[("Country", "Russians"), ("Allies", "Soviets")]),
+            ("Houses", &[("0", "Greece"), ("1", "Soviets")]),
+            ("Waypoints", &[("0", "1001")]),
+            ("TaskForces", &[("0", "tf")]),
+            ("tf", &[("0", "1,E1")]),
+            ("TeamTypes", &[("0", "tm")]),
+            (
+                "tm",
+                &[("House", "Greece"), ("TaskForce", "tf"), ("Waypoint", "A")],
+            ),
+            (
+                "Tags",
+                &[
+                    ("tu", "0,n,units"),
+                    ("tb", "0,n,builds"),
+                    ("tc", "0,n,creds"),
+                ],
+            ),
+            (
+                "Triggers",
+                &[
+                    ("units", "Greece,<none>,n,0,1,1,1,0"),
+                    ("builds", "Greece,<none>,n,0,1,1,1,0"),
+                    ("creds", "Greece,<none>,n,0,1,1,1,0"),
+                ],
+            ),
+            (
+                "Events",
+                &[
+                    ("units", "1,9,0,1"),    // DestroyedAllUnits Soviets
+                    ("builds", "1,10,0,1"),  // DestroyedAllBuildings Soviets
+                    ("creds", "1,12,0,500"), // CreditsExceed 500
+                ],
+            ),
+            (
+                "Actions",
+                &[
+                    ("units", &action_line(7, "tm", "A")),
+                    ("builds", "1,11,0,BASES_GONE,0,0,0,0,A"),
+                    ("creds", "1,11,0,RICH,0,0,0,0,A"),
+                ],
+            ),
+        ]);
+        let mut mission = Mission::new(&secs);
+        mission.register_owner(10, "Soviets");
+        mission.register_owner(11, "Soviets");
+        // Tank + base: neither destroy condition holds; credits still low.
+        mission.observe_population(
+            &[
+                pop_unit(10, 1, rera21_sim::battle::KIND_TANK, 100),
+                pop_unit(11, 1, rera21_sim::battle::KIND_BASE, 800),
+            ],
+            100,
+        );
+        assert!(mission.advance(0).is_empty());
+        assert!(mission.status().texts.is_empty());
+
+        // Clear units only → event 9 reinforce; buildings remain so event 10 waits.
+        mission.observe_population(&[pop_unit(11, 1, rera21_sim::battle::KIND_BASE, 800)], 100);
+        let got = mission.advance(1);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].type_id, "E1");
+        assert!(mission.status().texts.is_empty());
+
+        // Clear buildings → event 10 text; credits still low.
+        mission.observe_population(&[], 100);
+        let _ = mission.advance(2);
+        assert_eq!(mission.status().texts, vec!["BASES_GONE".to_string()]);
+
+        // CreditsExceed strict >: 500 is not enough, 501 is.
+        mission.observe_population(&[], 500);
+        let _ = mission.advance(3);
+        assert_eq!(mission.status().texts, vec!["BASES_GONE".to_string()]);
+        mission.observe_population(&[], 501);
+        let _ = mission.advance(4);
+        assert_eq!(
+            mission.status().texts,
+            vec!["BASES_GONE".to_string(), "RICH".to_string()]
+        );
+    }
+
+    #[test]
+    fn side0_defaults_to_basic_player_other_sides_not_guessed() {
+        let secs = houses_vs_countries_sections("1,11,0,0", &end_action(2, "0"));
+        let mut mission = Mission::new(&secs);
+        // Unregistered side-0 counts as Player; unregistered enemy must not.
+        mission.observe_population(
+            &[
+                pop_unit(1, SIDE_PLAYER, rera21_sim::battle::KIND_INFANTRY, 100),
+                pop_unit(9, 1, rera21_sim::battle::KIND_INFANTRY, 100),
+            ],
+            0,
+        );
+        assert!(mission.advance(0).is_empty());
+        assert_eq!(mission.status().winner, None);
+        // Drop only the player unit — DestroyedAll(Player) fires even if orphan enemy remains.
+        mission.observe_population(&[pop_unit(9, 1, rera21_sim::battle::KIND_INFANTRY, 100)], 0);
+        let _ = mission.advance(1);
+        assert_eq!(mission.status().winner, Some(1));
+    }
+
+    #[test]
+    fn destroy_then_timed_reinforce_still_spawns() {
+        let secs = sections(&[
+            ("Basic", &[("Player", "Greece")]),
+            ("Greece", &[("Country", "Greeks"), ("Allies", "Greece")]),
+            ("Soviets", &[("Country", "Russians"), ("Allies", "Soviets")]),
+            ("Houses", &[("0", "Greece"), ("1", "Soviets")]),
+            ("Waypoints", &[("0", "1001")]),
+            ("TaskForces", &[("0", "tf")]),
+            ("tf", &[("0", "2,HTK")]),
+            ("TeamTypes", &[("0", "tm")]),
+            (
+                "tm",
+                &[("House", "Soviets"), ("TaskForce", "tf"), ("Waypoint", "A")],
+            ),
+            ("Tags", &[("t", "1,n,trig")]),
+            ("Triggers", &[("trig", "Greece,<none>,n,0,1,1,1,0")]),
+            // DestroyedAllUnits(Soviets) AND 1s timer → reinforce.
+            ("Events", &[("trig", "2,9,0,1,13,0,1")]),
+            ("Actions", &[("trig", &action_line(7, "tm", "A"))]),
+        ]);
+        let mut mission = Mission::new(&secs);
+        mission.register_owner(5, "Soviets");
+        mission.observe_population(&[pop_unit(5, 1, rera21_sim::battle::KIND_INFANTRY, 50)], 0);
+        assert!(mission.advance(0).is_empty());
+        mission.observe_population(&[pop_unit(5, 1, rera21_sim::battle::KIND_INFANTRY, 50)], 0);
+        assert!(mission.advance(16).is_empty());
+        mission.observe_population(&[], 0);
+        let got = mission.advance(17);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].type_id, "HTK");
+        assert_eq!(got[0].count, 2);
+        assert_eq!(got[0].owner, "Soviets");
+    }
+
+    fn tech_mission(events: &str) -> (Mission, crate::rules::Rules) {
+        let secs = sections(&[
+            ("Basic", &[("Player", "Greece")]),
+            ("Greece", &[("Country", "Greeks"), ("Allies", "Greece")]),
+            ("Soviets", &[("Country", "Russians"), ("Allies", "Soviets")]),
+            ("Houses", &[("0", "Greece"), ("1", "Soviets")]),
+            ("Waypoints", &[("0", "1001")]),
+            ("TaskForces", &[("0", "tf")]),
+            ("tf", &[("0", "1,CARRIER")]),
+            ("TeamTypes", &[("0", "tm")]),
+            (
+                "tm",
+                &[("House", "Greece"), ("TaskForce", "tf"), ("Waypoint", "A")],
+            ),
+            ("Tags", &[("t", "0,n,trig")]),
+            ("Triggers", &[("trig", "Greece,<none>,n,0,1,1,1,0")]),
+            ("Events", &[("trig", events)]),
+            ("Actions", &[("trig", &action_line(7, "tm", "A"))]),
+            ("AircraftTypes", &[("0", "CARRIER")]),
+            ("CARRIER", &[("Strength", "100"), ("Cost", "1")]),
+        ]);
+        let rules = crate::rules::Rules::new(&secs);
+        (Mission::new(&secs), rules)
+    }
+
+    #[test]
+    fn tech_type_absent_carrier_reinforces_when_none_live() {
+        // Real map form: Events=1,61,2,0,CARRIER
+        let (mut mission, rules) = tech_mission("1,61,2,0,CARRIER");
+        mission.observe_types(Some(&rules), std::iter::empty());
+        let got = mission.advance(0);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].type_id, "CARRIER");
+    }
+
+    #[test]
+    fn tech_type_absent_does_not_fire_while_carrier_lives() {
+        let (mut mission, rules) = tech_mission("1,61,2,0,CARRIER");
+        mission.observe_types(Some(&rules), ["CARRIER"].into_iter());
+        assert!(mission.advance(0).is_empty());
+    }
+
+    #[test]
+    fn tech_type_unknown_never_fires_exists_or_absent() {
+        let secs = sections(&[
+            ("Basic", &[("Player", "Greece")]),
+            ("Greece", &[("Country", "Greeks"), ("Allies", "Greece")]),
+            ("Houses", &[("0", "Greece")]),
+            ("Waypoints", &[("0", "1001")]),
+            ("TaskForces", &[("0", "tf")]),
+            ("tf", &[("0", "1,E1")]),
+            ("TeamTypes", &[("0", "tm")]),
+            (
+                "tm",
+                &[("House", "Greece"), ("TaskForce", "tf"), ("Waypoint", "A")],
+            ),
+            ("Tags", &[("ta", "0,n,abs"), ("te", "0,n,ex")]),
+            (
+                "Triggers",
+                &[
+                    ("abs", "Greece,<none>,n,0,1,1,1,0"),
+                    ("ex", "Greece,<none>,n,0,1,1,1,0"),
+                ],
+            ),
+            (
+                "Events",
+                &[("abs", "1,61,2,0,MISSING"), ("ex", "1,60,2,1,MISSING")],
+            ),
+            (
+                "Actions",
+                &[
+                    ("abs", &action_line(7, "tm", "A")),
+                    ("ex", &action_line(7, "tm", "A")),
+                ],
+            ),
+            ("InfantryTypes", &[("0", "E1")]),
+            ("E1", &[("Strength", "100")]),
+        ]);
+        let rules = crate::rules::Rules::new(&secs);
+        let mut mission = Mission::new(&secs);
+        mission.observe_types(Some(&rules), std::iter::empty());
+        assert!(mission.advance(0).is_empty());
+        mission.observe_types(Some(&rules), ["MISSING"].into_iter());
+        assert!(mission.advance(1).is_empty());
+    }
+
+    #[test]
+    fn tech_type_exists_counts_globally_across_sides() {
+        let (mut mission, rules) = tech_mission("1,60,2,2,CARRIER");
+        // One each side — global tally must reach 2.
+        mission.observe_types(Some(&rules), ["CARRIER", "carrier"].into_iter());
+        let got = mission.advance(0);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].type_id, "CARRIER");
+    }
+
+    #[test]
+    fn tech_type_exists_requires_at_least_one_even_when_p2_zero() {
+        let (mut mission, rules) = tech_mission("1,60,2,0,CARRIER");
+        mission.observe_types(Some(&rules), std::iter::empty());
+        assert!(mission.advance(0).is_empty());
+        mission.observe_types(Some(&rules), ["CARRIER"].into_iter());
+        assert_eq!(mission.advance(1).len(), 1);
+    }
+
+    #[test]
+    fn tech_type_param_kind_two_does_not_squeeze_following_event() {
+        // type string must not steal tokens from the next event (AnyEvent → reinforce).
+        let secs = sections(&[
+            ("Basic", &[("Player", "Greece")]),
+            ("Greece", &[("Country", "Greeks"), ("Allies", "Greece")]),
+            ("Houses", &[("0", "Greece")]),
+            ("Waypoints", &[("0", "1001")]),
+            ("TaskForces", &[("0", "tf")]),
+            ("tf", &[("0", "1,E1")]),
+            ("TeamTypes", &[("0", "tm")]),
+            (
+                "tm",
+                &[("House", "Greece"), ("TaskForce", "tf"), ("Waypoint", "A")],
+            ),
+            ("Tags", &[("t", "0,n,trig")]),
+            ("Triggers", &[("trig", "Greece,<none>,n,0,1,1,1,0")]),
+            ("Events", &[("trig", "2,61,2,0,CARRIER,8,0,0")]),
+            ("Actions", &[("trig", &action_line(7, "tm", "A"))]),
+            ("AircraftTypes", &[("0", "CARRIER")]),
+            ("CARRIER", &[("Strength", "100")]),
+        ]);
+        let rules = crate::rules::Rules::new(&secs);
+        let mut mission = Mission::new(&secs);
+        // CARRIER present → event 61 false → AND AnyEvent must not fire.
+        mission.observe_types(Some(&rules), ["CARRIER"].into_iter());
+        assert!(mission.advance(0).is_empty());
+        // Clear CARRIER → both events true → reinforce.
+        mission.observe_types(Some(&rules), std::iter::empty());
+        assert_eq!(mission.advance(1).len(), 1);
+    }
+
+    #[test]
+    fn parse_events_rejects_oversized_count_before_allocate() {
+        let secs = sections(&[
+            ("Basic", &[("Player", "Greece")]),
+            ("Greece", &[("Country", "Greeks"), ("Allies", "Greece")]),
+            ("Houses", &[("0", "Greece")]),
+            ("Waypoints", &[("0", "1001")]),
+            ("TaskForces", &[("0", "tf")]),
+            ("tf", &[("0", "1,E1")]),
+            ("TeamTypes", &[("0", "tm")]),
+            (
+                "tm",
+                &[("House", "Greece"), ("TaskForce", "tf"), ("Waypoint", "A")],
+            ),
+            ("Tags", &[("t", "0,n,trig")]),
+            ("Triggers", &[("trig", "Greece,<none>,n,0,1,1,1,0")]),
+            // Claim 999 events with almost no tokens — must not allocate / fire.
+            ("Events", &[("trig", "999,8,0,0")]),
+            ("Actions", &[("trig", &action_line(7, "tm", "A"))]),
+        ]);
+        let mut mission = Mission::new(&secs);
+        assert!(mission.advance(0).is_empty());
+    }
+
+    #[test]
+    fn parse_actions_rejects_oversized_count_before_allocate() {
+        let secs = sections(&[
+            ("Basic", &[("Player", "Greece")]),
+            ("Greece", &[("Country", "Greeks"), ("Allies", "Greece")]),
+            ("Houses", &[("0", "Greece")]),
+            ("Waypoints", &[("0", "1001")]),
+            ("TaskForces", &[("0", "tf")]),
+            ("tf", &[("0", "1,E1")]),
+            ("TeamTypes", &[("0", "tm")]),
+            (
+                "tm",
+                &[("House", "Greece"), ("TaskForce", "tf"), ("Waypoint", "A")],
+            ),
+            ("Tags", &[("t", "0,n,trig")]),
+            ("Triggers", &[("trig", "Greece,<none>,n,0,1,1,1,0")]),
+            ("Events", &[("trig", "1,8,0,0")]),
+            // Claim 999 actions with one action's worth of tokens.
+            ("Actions", &[("trig", "999,7,0,tm,0,0,0,0,A")]),
+        ]);
+        let mut mission = Mission::new(&secs);
+        assert!(mission.advance(0).is_empty());
+    }
+
+    #[test]
+    fn observe_types_without_rules_keeps_conditions_false() {
+        let (mut mission, _rules) = tech_mission("1,61,2,0,CARRIER");
+        mission.observe_types(None, std::iter::empty());
+        assert!(mission.advance(0).is_empty());
+    }
+
+    #[test]
+    fn credits_below_strict_less_than_threshold() {
+        let secs = sections(&[
+            ("Basic", &[("Player", "Greece")]),
+            ("Greece", &[("Country", "Greeks"), ("Allies", "Greece")]),
+            ("Houses", &[("0", "Greece")]),
+            ("Waypoints", &[("0", "1001")]),
+            ("TaskForces", &[("0", "tf")]),
+            ("tf", &[("0", "1,E1")]),
+            ("TeamTypes", &[("0", "tm")]),
+            (
+                "tm",
+                &[("House", "Greece"), ("TaskForce", "tf"), ("Waypoint", "A")],
+            ),
+            ("Tags", &[("t", "0,n,creds")]),
+            ("Triggers", &[("creds", "Greece,<none>,n,0,1,1,1,0")]),
+            ("Events", &[("creds", "1,52,0,500")]), // CreditsBelow 500
+            ("Actions", &[("creds", "1,11,0,POOR,0,0,0,0,A")]),
+        ]);
+        let mut mission = Mission::new(&secs);
+        mission.configure_world(None, &BTreeMap::new());
+        // Equal must not fire; strict < only.
+        mission.observe_population(&[], 500);
+        assert!(mission.advance(0).is_empty());
+        assert!(mission.status().texts.is_empty());
+        mission.observe_population(&[], 499);
+        let _ = mission.advance(1);
+        assert_eq!(mission.status().texts, vec!["POOR".to_string()]);
+    }
+
+    #[test]
+    fn unresolved_house_world_enter_does_not_fire() {
+        // Event 1 with house id 99 missing from Houses — must stay false even with AnyEvent AND.
+        let secs = sections(&[
+            ("Basic", &[("Player", "Greece")]),
+            ("Greece", &[("Country", "Greeks"), ("Allies", "Greece")]),
+            ("Houses", &[("0", "Greece")]),
+            ("Waypoints", &[("0", "1001")]),
+            ("TaskForces", &[("0", "tf")]),
+            ("tf", &[("0", "1,E1")]),
+            ("TeamTypes", &[("0", "tm")]),
+            (
+                "tm",
+                &[("House", "Greece"), ("TaskForce", "tf"), ("Waypoint", "A")],
+            ),
+            ("Tags", &[("t", "0,n,trig")]),
+            ("Triggers", &[("trig", "Greece,<none>,n,0,1,1,1,0")]),
+            ("Events", &[("trig", "2,1,0,99,8,0,0")]),
+            ("Actions", &[("trig", &action_line(7, "tm", "A"))]),
+        ]);
+        let mut mission = Mission::new(&secs);
+        mission.configure_world(None, &BTreeMap::new());
+        let battle = rera21_sim::battle::Battle::new(4, 4, Vec::new(), vec![false; 16]);
+        mission.observe_population(&[], 0);
+        mission.observe_world(&battle, |_| None);
+        assert!(mission.advance(0).is_empty());
+    }
+
+    #[test]
+    fn building_exists_unresolved_owner_house_blocks() {
+        // Trigger house "Ghost" is not in house_pop_index → event 32 must not fire.
+        let secs = sections(&[
+            ("Basic", &[("Player", "Greece")]),
+            ("Greece", &[("Country", "Greeks"), ("Allies", "Greece")]),
+            ("Houses", &[("0", "Greece")]),
+            ("Waypoints", &[("0", "1001")]),
+            ("TaskForces", &[("0", "tf")]),
+            ("tf", &[("0", "1,E1")]),
+            ("TeamTypes", &[("0", "tm")]),
+            (
+                "tm",
+                &[("House", "Greece"), ("TaskForce", "tf"), ("Waypoint", "A")],
+            ),
+            ("Tags", &[("t", "0,n,trig")]),
+            ("Triggers", &[("trig", "Ghost,<none>,n,0,1,1,1,0")]),
+            ("Events", &[("trig", "1,32,0,0")]),
+            ("Actions", &[("trig", &action_line(7, "tm", "A"))]),
+        ]);
+        let mut mission = Mission::new(&secs);
+        mission.configure_world(None, &BTreeMap::new());
+        let battle = rera21_sim::battle::Battle::new(4, 4, Vec::new(), vec![false; 16]);
+        mission.observe_population(&[], 0);
+        mission.observe_world(&battle, |_| None);
+        assert!(mission.advance(0).is_empty());
+    }
+
+    #[test]
+    fn world_pulse_and_timer_require_both_gates() {
+        // EnteredBy(any house) AND 1s timer — timer alone must not reinforce.
+        let secs = sections(&[
+            ("Basic", &[("Player", "Greece")]),
+            ("Greece", &[("Country", "Greeks"), ("Allies", "Greece")]),
+            ("Houses", &[("0", "Greece")]),
+            ("Waypoints", &[("0", "1001")]),
+            ("TaskForces", &[("0", "tf")]),
+            ("tf", &[("0", "1,E1")]),
+            ("TeamTypes", &[("0", "tm")]),
+            (
+                "tm",
+                &[("House", "Greece"), ("TaskForce", "tf"), ("Waypoint", "A")],
+            ),
+            ("Tags", &[("t", "0,n,trig")]),
+            ("Triggers", &[("trig", "Greece,<none>,n,0,1,1,1,0")]),
+            ("Events", &[("trig", "2,1,0,-1,13,0,1")]),
+            ("Actions", &[("trig", &action_line(7, "tm", "A"))]),
+        ]);
+        let mut mission = Mission::new(&secs);
+        mission.configure_world(None, &BTreeMap::new());
+        let battle = rera21_sim::battle::Battle::new(4, 4, Vec::new(), vec![false; 16]);
+        mission.observe_population(&[], 0);
+        mission.observe_world(&battle, |_| None);
+        assert!(mission.advance(0).is_empty());
+        mission.observe_population(&[], 0);
+        mission.observe_world(&battle, |_| None);
+        // No enter pulse → timer expiry alone must not fire.
+        assert!(mission.advance(16).is_empty());
+    }
+
+    #[test]
+    fn unknown_event_still_blocks_with_world_sibling() {
+        let secs = sections(&[
+            ("Basic", &[("Player", "Greece")]),
+            ("Greece", &[("Country", "Greeks"), ("Allies", "Greece")]),
+            ("Houses", &[("0", "Greece")]),
+            ("Waypoints", &[("0", "1001")]),
+            ("TaskForces", &[("0", "tf")]),
+            ("tf", &[("0", "1,E1")]),
+            ("TeamTypes", &[("0", "tm")]),
+            (
+                "tm",
+                &[("House", "Greece"), ("TaskForce", "tf"), ("Waypoint", "A")],
+            ),
+            ("Tags", &[("t", "0,n,trig")]),
+            ("Triggers", &[("trig", "Greece,<none>,n,0,1,1,1,0")]),
+            // Unknown 99 AND AnyEvent — must never reinforce.
+            ("Events", &[("trig", "2,99,0,0,8,0,0")]),
+            ("Actions", &[("trig", &action_line(7, "tm", "A"))]),
+        ]);
+        let mut mission = Mission::new(&secs);
+        mission.configure_world(None, &BTreeMap::new());
+        assert!(mission.advance(0).is_empty());
+    }
+
+    fn cue_action(kind: u32, p2: &str, p7: &str) -> String {
+        format!("1,{kind},0,{p2},0,0,0,0,{p7}")
+    }
+
+    fn cue_mission(actions: &str) -> Mission {
+        let secs = sections(&[
+            ("Basic", &[("Player", "Greece")]),
+            ("Greece", &[("Country", "Greeks"), ("Allies", "Greece")]),
+            ("Houses", &[("0", "Greece")]),
+            ("Waypoints", &[("0", "1001"), ("5", "7008")]),
+            ("Tags", &[("t", "0,n,trig")]),
+            ("Triggers", &[("trig", "Greece,<none>,n,0,1,1,1,0")]),
+            ("Events", &[("trig", "1,8,0,0")]),
+            ("Actions", &[("trig", actions)]),
+        ]);
+        Mission::new(&secs)
+    }
+
+    #[test]
+    fn presentation_cues_emit_on_fire_and_keep_seq_across_frames() {
+        // Tick 0: sound + speech; later relative timer fires camera at P7.
+        let secs = sections(&[
+            ("Basic", &[("Player", "Greece")]),
+            ("Greece", &[("Country", "Greeks"), ("Allies", "Greece")]),
+            ("Houses", &[("0", "Greece")]),
+            ("Waypoints", &[("0", "1001"), ("5", "7008")]),
+            ("Tags", &[("t0", "0,n,now"), ("t1", "0,n,later")]),
+            (
+                "Triggers",
+                &[
+                    ("now", "Greece,<none>,n,0,1,1,1,0"),
+                    ("later", "Greece,<none>,n,0,1,1,1,0"),
+                ],
+            ),
+            ("Events", &[("now", "1,8,0,0"), ("later", "1,13,0,1")]),
+            (
+                "Actions",
+                &[
+                    ("now", "2,19,0,GUN13,0,0,0,0,A,21,0,EVA_QUAI,0,0,0,0,A"),
+                    ("later", &cue_action(48, "0", "5")),
+                ],
+            ),
+        ]);
+        let mut mission = Mission::new(&secs);
+        assert_eq!(mission.winner(), None);
+        assert!(mission.status().cues.is_empty());
+        let rev0 = mission.status().revision;
+        let _ = mission.advance(0);
+        let st0 = mission.status();
+        assert_eq!(st0.cues.len(), 2);
+        assert_eq!(st0.cues[0].seq, 1);
+        assert_eq!(st0.cues[0].tick, 0);
+        assert_eq!(st0.cues[0].kind, 19);
+        assert_eq!(st0.cues[0].value, "GUN13");
+        assert_eq!(st0.cues[0].x, None);
+        assert_eq!(st0.cues[1].seq, 2);
+        assert_eq!(st0.cues[1].kind, 21);
+        assert_eq!(st0.cues[1].value, "EVA_QUAI");
+        assert_eq!(st0.revision, rev0, "cues must not bump text_revision");
+        let _ = mission.advance(15);
+        assert_eq!(mission.status().cues.len(), 2);
+        let _ = mission.advance(16);
+        let st1 = mission.status();
+        assert_eq!(st1.cues.len(), 3);
+        assert_eq!(st1.cues[2].seq, 3);
+        assert_eq!(st1.cues[2].tick, 16);
+        assert_eq!(st1.cues[2].kind, 48);
+        assert_eq!(st1.cues[2].x, Some(8));
+        assert_eq!(st1.cues[2].y, Some(7));
+        // Same snapshot again: seqs unchanged (no duplicate emission).
+        assert_eq!(mission.status().cues[2].seq, 3);
+    }
+
+    #[test]
+    fn presentation_cues_skip_invalid_waypoint_and_disabled_trigger() {
+        let secs = sections(&[
+            ("Basic", &[("Player", "Greece")]),
+            ("Greece", &[("Country", "Greeks"), ("Allies", "Greece")]),
+            ("Houses", &[("0", "Greece")]),
+            ("Waypoints", &[("0", "1001")]),
+            (
+                "Tags",
+                &[("toff", "0,n,off"), ("ton", "0,n,on"), ("tbad", "0,n,bad")],
+            ),
+            (
+                "Triggers",
+                &[
+                    ("off", "Greece,<none>,n,1,1,1,1,0"),
+                    ("on", "Greece,<none>,n,0,1,1,1,0"),
+                    ("bad", "Greece,<none>,n,0,1,1,1,0"),
+                ],
+            ),
+            (
+                "Events",
+                &[("off", "1,8,0,0"), ("on", "1,8,0,0"), ("bad", "1,8,0,0")],
+            ),
+            (
+                "Actions",
+                &[
+                    ("off", &cue_action(19, "NOSOUND", "A")),
+                    ("on", &cue_action(99, "AMB_BIRD", "A")),
+                    // 99 / 55 / 116 require P7; unknown wp must not emit.
+                    (
+                        "bad",
+                        "3,99,0,AMB_BIRD,0,0,0,0,99,55,0,1,0,0,0,0,ZZ,116,0,0,0,0,0,0,99",
+                    ),
+                ],
+            ),
+        ]);
+        let mut mission = Mission::new(&secs);
+        let _ = mission.advance(0);
+        let cues = mission.status().cues;
+        assert_eq!(cues.len(), 1);
+        assert_eq!(cues[0].kind, 99);
+        assert_eq!(cues[0].value, "AMB_BIRD");
+        assert_eq!(cues[0].x, Some(1));
+        assert_eq!(cues[0].y, Some(1));
+    }
+
+    #[test]
+    fn presentation_cues_camera_falls_back_to_p2_and_restarts_seq() {
+        // P7 none → fall back to P2 waypoint A → (1,1).
+        let mut mission = cue_mission(&cue_action(112, "A", "<none>"));
+        let _ = mission.advance(0);
+        let cues = mission.status().cues;
+        assert_eq!(cues.len(), 1);
+        assert_eq!(cues[0].seq, 1);
+        assert_eq!(cues[0].kind, 112);
+        assert_eq!(cues[0].x, Some(1));
+        assert_eq!(cues[0].y, Some(1));
+
+        // Fresh mission instance restarts seq at 1.
+        let mut again = cue_mission(&cue_action(19, "GUN13", "A"));
+        let _ = again.advance(0);
+        assert_eq!(again.status().cues[0].seq, 1);
+        assert_eq!(again.winner(), None);
+    }
+
+    #[test]
+    fn presentation_cues_cap_at_thirty_two_and_blank_value_skips() {
+        // 33 PlaySoundFx actions in one fire → keep the newest 32 (seq 2..=33).
+        let mut parts = Vec::with_capacity(33);
+        for i in 0..33 {
+            parts.push(format!("19,0,S{i},0,0,0,0,A"));
+        }
+        let actions = format!("33,{}", parts.join(","));
+        let mut mission = cue_mission(&actions);
+        let rev = mission.status().revision;
+        let _ = mission.advance(0);
+        let cues = mission.status().cues;
+        assert_eq!(cues.len(), 32);
+        assert_eq!(cues[0].seq, 2);
+        assert_eq!(cues[0].value, "S1");
+        assert_eq!(cues[31].seq, 33);
+        assert_eq!(cues[31].value, "S32");
+        assert_eq!(mission.status().revision, rev);
+
+        // Empty / <none> sound must not emit and must not touch text_revision.
+        let mut blank = cue_mission("2,19,0,,0,0,0,0,A,19,0,<none>,0,0,0,0,A");
+        let rev_b = blank.status().revision;
+        let _ = blank.advance(0);
+        assert!(blank.status().cues.is_empty());
+        assert_eq!(blank.status().revision, rev_b);
+    }
+
+    #[test]
+    fn discrete_destroy_disables_building_not_exists_before_fail() {
+        // INI lists BuildingNotExists failure first; destroy pulse must still run first
+        // and DisableTrigger it in the same tick so the mission does not lose.
+        let secs = sections(&[
+            ("Basic", &[("Player", "Greece")]),
+            ("Greece", &[("Country", "Greeks"), ("Allies", "Greece")]),
+            ("Houses", &[("0", "Greece")]),
+            ("Tags", &[("tf", "0,Fail,fail"), ("obj", "0,Kill,kill")]),
+            (
+                "Triggers",
+                &[
+                    ("fail", "Greece,<none>,Fail,0,1,1,1,0"),
+                    ("kill", "Greece,<none>,Kill,0,1,1,1,0"),
+                ],
+            ),
+            (
+                "Events",
+                &[
+                    ("fail", "1,57,0,0"), // BuildingNotExists index 0 (FACT)
+                    ("kill", "1,48,0,0"), // DestroyedByAnything on tagged target
+                ],
+            ),
+            (
+                "Actions",
+                &[
+                    ("fail", &end_action(2, "0")),     // LoserIs(Player)
+                    ("kill", "1,54,0,fail,0,0,0,0,A"), // DisableTrigger fail
+                ],
+            ),
+        ]);
+        let rules = sections(&[("BuildingTypes", &[("0", "FACT")])]);
+        let mut tags = BTreeMap::new();
+        tags.insert("10".into(), "obj".into());
+
+        let mut mission = Mission::new(&secs);
+        mission.configure_world(Some(&rules), &tags);
+        mission.register_owner(10, "Greece");
+
+        let living = vec![pop_unit(10, SIDE_PLAYER, KIND_BASE, 800)];
+        let battle_live = rera21_sim::battle::Battle::new(4, 4, living.clone(), vec![false; 16]);
+        mission.observe_population(&living, 0);
+        mission.observe_world(&battle_live, |id| {
+            if id == 10 {
+                Some(("FACT", false))
+            } else {
+                None
+            }
+        });
+        assert!(mission.advance(0).is_empty());
+        assert_eq!(mission.status().winner, None);
+
+        // Cull the tagged FACT: state poll and discrete destroy both become true.
+        let battle_gone = rera21_sim::battle::Battle::new(4, 4, Vec::new(), vec![false; 16]);
+        mission.observe_population(&[], 0);
+        mission.observe_world(&battle_gone, |_| None);
+        let _ = mission.advance(1);
+        assert_eq!(
+            mission.status().winner,
+            None,
+            "destroy must disable fail before BuildingNotExists can lose"
+        );
+    }
+
+    #[test]
+    fn guidance_cues_41_114_115_and_reject_invalid() {
+        let mut ok = cue_mission("3,41,0,0,0,0,0,0,A,114,0,2,0,0,0,0,A,115,0,GAPOWR,0,0,0,0,45");
+        let _ = ok.advance(0);
+        let cues = ok.status().cues;
+        assert_eq!(cues.len(), 3);
+        assert_eq!(cues[0].kind, 41);
+        assert_eq!(cues[0].value, "0");
+        assert_eq!(cues[0].x, Some(1));
+        assert_eq!(cues[0].y, Some(1));
+        assert_eq!(cues[0].duration, None);
+        assert_eq!(cues[1].kind, 114);
+        assert_eq!(cues[1].value, "2");
+        assert_eq!(cues[1].x, None);
+        assert_eq!(cues[2].kind, 115);
+        assert_eq!(cues[2].value, "GAPOWR");
+        assert_eq!(cues[2].duration, Some(45));
+
+        // Invalid anim index / tab / blank name / zero duration → no flash duration.
+        let mut bad = cue_mission(
+            "4,41,0,-1,0,0,0,0,A,114,0,4,0,0,0,0,A,115,0,<none>,0,0,0,0,30,115,0,E1,0,0,0,0,0",
+        );
+        let _ = bad.advance(0);
+        let cues = bad.status().cues;
+        assert_eq!(cues.len(), 1);
+        assert_eq!(cues[0].kind, 115);
+        assert_eq!(cues[0].value, "E1");
+        assert_eq!(cues[0].duration, None);
+    }
+
+    #[test]
+    fn flash_actions_104_131_bind_once_without_raw_cues() {
+        let mut mission = cue_mission("2,104,0,tm,0,0,0,0,20,131,0,GAPOWR,0,0,0,0,30");
+        let _ = mission.advance(0);
+        assert!(
+            mission.status().cues.is_empty(),
+            "104/131 must not emit fog-leaking cues"
+        );
+
+        // 131 binds only living kind-2 of that type at bind time.
+        mission.bind_flashes(
+            0,
+            [(1u32, 2u8, "gapowr"), (2, 0, "E1"), (3, 2, "GACNST")].into_iter(),
+        );
+        assert_eq!(mission.flash_until(1), 30);
+        assert_eq!(mission.flash_until(2), 0);
+        assert_eq!(mission.flash_until(3), 0);
+
+        // Later same-type spawn must not inherit the prior flash.
+        mission.bind_flashes(1, [(9u32, 2u8, "GAPOWR")].into_iter());
+        assert_eq!(mission.flash_until(9), 0);
+        assert_eq!(mission.flash_until(1), 30);
+
+        // Duration capped at 3600; unknown team still queues nothing usable without members.
+        let mut capped = cue_mission(&cue_action(131, "FACT", "9999"));
+        let _ = capped.advance(0);
+        capped.bind_flashes(0, [(5u32, 2u8, "FACT")].into_iter());
+        assert_eq!(capped.flash_until(5), 3600);
+    }
+
+    #[test]
+    fn difficulty_filters_candidates_and_defaults_to_normal() {
+        let secs = sections(&[
+            ("Basic", &[("Player", "Greece")]),
+            ("Greece", &[("Country", "Greeks"), ("Allies", "Greece")]),
+            ("Houses", &[("0", "Greece")]),
+            ("Waypoints", &[("0", "1001")]),
+            ("TaskForces", &[("0", "tf")]),
+            ("tf", &[("0", "1,E1")]),
+            ("TeamTypes", &[("0", "tm")]),
+            (
+                "tm",
+                &[("House", "Greece"), ("TaskForce", "tf"), ("Waypoint", "A")],
+            ),
+            ("Tags", &[("te", "0,n,easyOnly"), ("tn", "0,n,normOnly")]),
+            (
+                "Triggers",
+                &[
+                    // HOUSE,ATTACHED,NAME,DISABLED,EASY,NORMAL,HARD,_
+                    ("easyOnly", "Greece,<none>,n,0,1,0,0,0"),
+                    ("normOnly", "Greece,<none>,n,0,0,1,0,0"),
+                ],
+            ),
+            (
+                "Events",
+                &[("easyOnly", "1,8,0,0"), ("normOnly", "1,8,0,0")],
+            ),
+            (
+                "Actions",
+                &[
+                    ("easyOnly", &action_line(7, "tm", "A")),
+                    ("normOnly", &action_line(7, "tm", "A")),
+                ],
+            ),
+        ]);
+
+        let mut easy = Mission::with_rules(&secs, None, "easy");
+        let got = easy.advance(0);
+        assert_eq!(got.len(), 1, "easy difficulty fires easy-only trigger");
+
+        let mut normal = Mission::new(&secs);
+        let got = normal.advance(0);
+        assert_eq!(got.len(), 1, "Mission::new defaults to normal");
+        assert!(
+            normal.by_id.contains_key("EASYONLY"),
+            "out-of-difficulty trigger remains in by_id"
+        );
+        assert_eq!(
+            normal.triggers[normal.by_id["EASYONLY"]].execution_count, 0,
+            "easy-only must not fire on normal"
+        );
+
+        let mut hard = Mission::with_rules(&secs, None, "hard");
+        assert!(hard.advance(0).is_empty(), "neither flag matches hard");
+    }
+
+    #[test]
+    fn difficulty_blocks_force_and_enable_trigger() {
+        let secs = sections(&[
+            ("Basic", &[("Player", "Greece")]),
+            ("Greece", &[("Country", "Greeks"), ("Allies", "Greece")]),
+            ("Houses", &[("0", "Greece")]),
+            ("Waypoints", &[("0", "1001")]),
+            ("TaskForces", &[("0", "tf")]),
+            ("tf", &[("0", "2,E2")]),
+            ("TeamTypes", &[("0", "tm")]),
+            (
+                "tm",
+                &[("House", "Greece"), ("TaskForce", "tf"), ("Waypoint", "A")],
+            ),
+            ("Tags", &[("tb", "0,b,body"), ("tc", "0,c,control")]),
+            (
+                "Triggers",
+                &[
+                    // Hard-only body, starts disabled.
+                    ("body", "Greece,<none>,body,1,0,0,1,0"),
+                    ("control", "Greece,<none>,ctrl,0,1,1,1,0"),
+                ],
+            ),
+            ("Events", &[("body", "1,8,0,0"), ("control", "1,8,0,0")]),
+            (
+                "Actions",
+                &[
+                    ("body", &action_line(7, "tm", "A")),
+                    ("control", "2,53,0,body,0,0,0,0,A,22,0,body,0,0,0,0,A"),
+                ],
+            ),
+        ]);
+        let mut mission = Mission::with_rules(&secs, None, "normal");
+        assert!(mission.advance(0).is_empty());
+        let body = mission.by_id["BODY"];
+        assert!(
+            mission.triggers[body].disabled,
+            "EnableTrigger must not re-arm out-of-difficulty body"
+        );
+        assert_eq!(mission.triggers[body].execution_count, 0);
+        assert!(mission.advance(1).is_empty());
+        assert_eq!(
+            mission.triggers[body].execution_count, 0,
+            "ForceTrigger must not run out-of-difficulty body"
+        );
+    }
+
+    #[test]
+    fn difficulty_keeps_attached_tag_chain_across_levels() {
+        // Tag points at easy-only parent; attached child is normal-only and must
+        // still inherit the tag through by_id even though the parent cannot fire.
+        let secs = sections(&[
+            ("Basic", &[("Player", "Greece")]),
+            ("Greece", &[("Country", "Greeks"), ("Allies", "Greece")]),
+            ("Houses", &[("0", "Greece")]),
+            ("Waypoints", &[("0", "1001")]),
+            ("TaskForces", &[("0", "tf")]),
+            ("tf", &[("0", "1,DOG")]),
+            ("TeamTypes", &[("0", "tm")]),
+            (
+                "tm",
+                &[("House", "Greece"), ("TaskForce", "tf"), ("Waypoint", "A")],
+            ),
+            ("Tags", &[("chain", "0,n,parent")]),
+            (
+                "Triggers",
+                &[
+                    ("parent", "Greece,child,n,0,1,0,0,0"),
+                    ("child", "Greece,<none>,n,0,0,1,0,0"),
+                ],
+            ),
+            ("Events", &[("parent", "1,8,0,0"), ("child", "1,8,0,0")]),
+            (
+                "Actions",
+                &[
+                    ("parent", &action_line(11, "PARENT", "A")),
+                    ("child", &action_line(7, "tm", "A")),
+                ],
+            ),
+            ("CellTags", &[("1001", "chain")]),
+        ]);
+        let mut mission = Mission::with_rules(&secs, None, "normal");
+        assert!(mission.by_id.contains_key("PARENT"));
+        assert!(mission.by_id.contains_key("CHILD"));
+        let parent = mission.by_id["PARENT"];
+        let child = mission.by_id["CHILD"];
+        assert_eq!(
+            mission.world.repeat(child),
+            Some(RepeatMode::OnceAny),
+            "attached child inherits tag repeat via chain"
+        );
+        assert_eq!(mission.world.repeat(parent), Some(RepeatMode::OnceAny));
+
+        let got = mission.advance(0);
+        assert_eq!(got.len(), 1, "normal child still fires");
+        assert_eq!(got[0].type_id, "DOG");
+        assert_eq!(
+            mission.triggers[parent].execution_count, 0,
+            "easy parent must stay dormant on normal"
+        );
+        assert_eq!(mission.status().texts.len(), 0);
+    }
+
+    #[test]
+    fn cross_vertical_line_1_26_0_1_threads_discrete_house_and_order() {
+        // Real map event layout: count,kind,paramKind,param → 1,26,0,1 (house 1).
+        let secs = sections(&[
+            ("Basic", &[("Player", "Greece")]),
+            ("Greece", &[("Country", "Greeks"), ("Allies", "Greece")]),
+            ("Soviets", &[("Country", "Russians"), ("Allies", "Soviets")]),
+            ("Houses", &[("0", "Greece"), ("1", "Soviets")]),
+            (
+                "Tags",
+                &[
+                    ("tc", "0,Cross,cross"),
+                    ("tp", "0,Poll,poll"),
+                    ("th", "0,Health,health"),
+                    ("tb", "0,Bad,bad"),
+                ],
+            ),
+            (
+                "Triggers",
+                &[
+                    ("cross", "Greece,<none>,Cross,0,1,1,1,0"),
+                    ("poll", "Greece,<none>,Poll,0,1,1,1,0"),
+                    ("health", "Greece,<none>,Health,0,1,1,1,0"),
+                    ("bad", "Greece,<none>,Bad,0,1,1,1,0"),
+                ],
+            ),
+            (
+                "Events",
+                &[
+                    ("cross", "1,26,0,1"),    // CrossesVerticalLine, house Soviets
+                    ("poll", "1,12,0,99999"), // CreditsExceed — state poll
+                    ("health", "1,38,0,0"),   // FirstDamagedCombat — discrete, no house
+                    ("bad", "1,26,0,99"),     // unresolved house id must never satisfy
+                ],
+            ),
+            (
+                "Actions",
+                &[
+                    ("cross", "1,11,0,CROSS,0,0,0,0,A"),
+                    ("poll", "1,11,0,POLL,0,0,0,0,A"),
+                    ("health", "1,11,0,HEALTH,0,0,0,0,A"),
+                    ("bad", "1,11,0,BAD,0,0,0,0,A"),
+                ],
+            ),
+            ("CellTags", &[("1001", "tc")]),
+        ]);
+        let mission = Mission::new(&secs);
+        let cross = mission.by_id["CROSS"];
+        let poll = mission.by_id["POLL"];
+        let health = mission.by_id["HEALTH"];
+        let bad = mission.by_id["BAD"];
+
+        assert!(mission.triggers[cross].event_driven, "26 is discrete");
+        assert!(mission.triggers[health].event_driven, "38 is discrete");
+        assert!(
+            !mission.triggers[poll].event_driven,
+            "CreditsExceed stays a state poll"
+        );
+        assert_eq!(mission.triggers[cross].events[0].kind, 26);
+        assert_eq!(mission.triggers[cross].events[0].param, 1);
+
+        let cross_ord = mission
+            .run_order
+            .iter()
+            .position(|&i| i == cross)
+            .expect("cross in run_order");
+        let health_ord = mission
+            .run_order
+            .iter()
+            .position(|&i| i == health)
+            .expect("health in run_order");
+        let poll_ord = mission
+            .run_order
+            .iter()
+            .position(|&i| i == poll)
+            .expect("poll in run_order");
+        assert!(
+            cross_ord < poll_ord && health_ord < poll_ord,
+            "discrete 26/38 must precede state polls"
+        );
+
+        // House 1 resolves; house 99 does not — both stay unsatisfied without a pulse.
+        assert!(!mission.world_event_matches(cross, &mission.triggers[cross].events[0]));
+        assert!(!mission.world_event_matches(bad, &mission.triggers[bad].events[0]));
+        assert!(!mission.conditions_met(cross, 0));
+        assert!(!mission.conditions_met(bad, 0));
+        assert!(!mission.conditions_met(health, 0));
+    }
+
+    #[test]
+    fn destroy_tag_70_and_destroy_trigger_12_are_permanent() {
+        let secs = sections(&[
+            ("Basic", &[("Player", "Greece")]),
+            ("Greece", &[("Country", "Greeks"), ("Allies", "Greece")]),
+            ("Houses", &[("0", "Greece")]),
+            ("Waypoints", &[("0", "1001")]),
+            ("TaskForces", &[("0", "tf")]),
+            ("tf", &[("0", "2,E1")]),
+            ("TeamTypes", &[("0", "tm")]),
+            (
+                "tm",
+                &[("House", "Greece"), ("TaskForce", "tf"), ("Waypoint", "A")],
+            ),
+            (
+                "Tags",
+                &[
+                    ("shared", "0,Shared,parent"),
+                    ("other", "0,Other,other"),
+                    ("soft", "0,Soft,soft"),
+                    ("kill", "0,Kill,kill"),
+                    ("revive", "0,Revive,revive"),
+                ],
+            ),
+            (
+                "Triggers",
+                &[
+                    // Tag `shared` binds parent; attached child inherits.
+                    ("parent", "Greece,child,Shared,0,1,1,1,0"),
+                    ("child", "Greece,<none>,Shared,0,1,1,1,0"),
+                    ("other", "Greece,<none>,Other,0,1,1,1,0"),
+                    ("soft", "Greece,<none>,Soft,0,1,1,1,0"),
+                    ("kill", "Greece,<none>,Kill,0,1,1,1,0"),
+                    ("revive", "Greece,<none>,Revive,0,1,1,1,0"),
+                ],
+            ),
+            (
+                "Events",
+                &[
+                    ("parent", "1,8,0,0"),
+                    ("child", "1,8,0,0"),
+                    ("other", "1,8,0,0"),
+                    ("soft", "1,8,0,0"),
+                    ("kill", "1,47,0,1"), // after 1s: DestroyTag shared + DestroyTrigger soft
+                    ("revive", "1,47,0,2"), // later: Enable+Force parent/child/soft/other
+                ],
+            ),
+            (
+                "Actions",
+                &[
+                    ("parent", &action_line(7, "tm", "A")),
+                    ("child", &action_line(7, "tm", "A")),
+                    ("other", &action_line(7, "tm", "A")),
+                    ("soft", &action_line(7, "tm", "A")),
+                    // Real layout: DestroyTag P2 = tag id; DestroyTrigger P2 = trigger id.
+                    ("kill", "2,70,0,shared,0,0,0,0,A,12,0,soft,0,0,0,0,A"),
+                    (
+                        "revive",
+                        "8,53,0,parent,0,0,0,0,A,22,0,parent,0,0,0,0,A,53,0,child,0,0,0,0,A,22,0,child,0,0,0,0,A,53,0,soft,0,0,0,0,A,22,0,soft,0,0,0,0,A,53,0,other,0,0,0,0,A,22,0,other,0,0,0,0,A",
+                    ),
+                ],
+            ),
+        ]);
+        let mut mission = Mission::new(&secs);
+        let parent = mission.by_id["PARENT"];
+        let child = mission.by_id["CHILD"];
+        let other = mission.by_id["OTHER"];
+        let soft = mission.by_id["SOFT"];
+        let n_before = mission.triggers.len();
+
+        // Tick 0: AnyEvent bodies fire once (OnceAny → finished, not destroyed).
+        let t0 = mission.advance(0);
+        assert_eq!(t0.len(), 4, "parent/child/other/soft reinforce once");
+        assert!(mission.triggers[parent].finished);
+        assert!(!mission.triggers[parent].destroyed);
+        assert!(mission.triggers[soft].finished);
+        assert!(!mission.triggers[soft].destroyed);
+
+        // Tick 16: DestroyTag(shared) + DestroyTrigger(soft); indices stay put.
+        assert!(mission.advance(16).is_empty());
+        assert_eq!(
+            mission.triggers.len(),
+            n_before,
+            "destroy keeps index order"
+        );
+        assert!(mission.triggers[parent].destroyed);
+        assert!(mission.triggers[child].destroyed);
+        assert!(mission.triggers[soft].destroyed);
+        assert!(
+            !mission.triggers[other].destroyed,
+            "negative: unrelated tag survives DestroyTag"
+        );
+        assert!(mission.triggers[other].finished);
+
+        // Tick 31: Enable+Force cannot revive destroyed; OnceAny other stays finished
+        // unless Enable clears finished — other was not destroyed, so Enable reopens it.
+        let got = mission.advance(31);
+        assert!(
+            mission.triggers[parent].destroyed && mission.triggers[parent].finished,
+            "DestroyTag stays permanent under Enable/Force"
+        );
+        assert!(
+            mission.triggers[child].destroyed && mission.triggers[child].finished,
+            "inherited tag destroy stays permanent"
+        );
+        assert!(
+            mission.triggers[soft].destroyed && mission.triggers[soft].finished,
+            "DestroyTrigger stays permanent under Enable/Force"
+        );
+        assert!(
+            !mission.triggers[other].destroyed && !mission.triggers[other].finished,
+            "Enable may reopen ordinary finished (non-destroyed) triggers"
+        );
+        assert_eq!(
+            got.len(),
+            1,
+            "only reopened ordinary other may Force-reinforce"
+        );
+        assert_eq!(got[0].type_id, "E1");
+        assert_eq!(mission.triggers[parent].execution_count, 1);
+        assert_eq!(mission.triggers[child].execution_count, 1);
+        assert_eq!(mission.triggers[soft].execution_count, 1);
+        assert!(mission.triggers[other].execution_count >= 2);
+    }
+
+    #[test]
+    fn disable_trigger_54_still_reopens_via_enable_unlike_destroy() {
+        // 54 Disable is temporary; 53 Enable re-arms. Contrasts permanent 12 / 70.
+        let secs = sections(&[
+            ("Basic", &[("Player", "Greece")]),
+            ("Greece", &[("Country", "Greeks"), ("Allies", "Greece")]),
+            ("Houses", &[("0", "Greece")]),
+            ("Waypoints", &[("0", "1001")]),
+            ("TaskForces", &[("0", "tf")]),
+            ("tf", &[("0", "1,E2")]),
+            ("TeamTypes", &[("0", "tm")]),
+            (
+                "tm",
+                &[("House", "Greece"), ("TaskForce", "tf"), ("Waypoint", "A")],
+            ),
+            (
+                "Tags",
+                &[
+                    ("tb", "0,Body,body"),
+                    ("td", "0,Disabler,disabler"),
+                    ("te", "0,Enabler,enabler"),
+                ],
+            ),
+            (
+                "Triggers",
+                &[
+                    ("body", "Greece,<none>,Body,0,1,1,1,0"),
+                    ("disabler", "Greece,<none>,Disabler,0,1,1,1,0"),
+                    ("enabler", "Greece,<none>,Enabler,0,1,1,1,0"),
+                ],
+            ),
+            (
+                "Events",
+                &[
+                    ("body", "1,36,0,1"),
+                    ("disabler", "1,47,0,1"),
+                    ("enabler", "1,47,0,2"),
+                ],
+            ),
+            (
+                "Actions",
+                &[
+                    ("body", &action_line(7, "tm", "A")),
+                    ("disabler", "2,54,0,body,0,0,0,0,A,56,0,1,0,0,0,0,A"),
+                    ("enabler", "2,53,0,body,0,0,0,0,A,22,0,body,0,0,0,0,A"),
+                ],
+            ),
+        ]);
+        let mut mission = Mission::new(&secs);
+        let body = mission.by_id["BODY"];
+        assert!(mission.advance(0).is_empty());
+        assert!(mission.advance(16).is_empty());
+        assert!(mission.triggers[body].disabled);
+        assert!(!mission.triggers[body].destroyed);
+        let got = mission.advance(31);
+        assert!(!mission.triggers[body].disabled);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].type_id, "E2");
+    }
+
+    fn once_all_cell_mission() -> (Mission, usize) {
+        let secs = sections(&[
+            ("Basic", &[("Player", "Greece")]),
+            ("Greece", &[("Country", "Greeks"), ("Allies", "Greece")]),
+            ("Houses", &[("0", "Greece")]),
+            ("Waypoints", &[("0", "1001")]),
+            ("TaskForces", &[("0", "tf")]),
+            ("tf", &[("0", "1,E1")]),
+            ("TeamTypes", &[("0", "tm")]),
+            (
+                "tm",
+                &[("House", "Greece"), ("TaskForce", "tf"), ("Waypoint", "A")],
+            ),
+            (
+                "Tags",
+                &[
+                    ("tb", "1,Body,body"), // OnceAll
+                    ("te", "0,Enabler,enabler"),
+                    ("td", "0,Disabler,disabler"),
+                    ("tx", "0,Destroyer,destroyer"),
+                ],
+            ),
+            (
+                "Triggers",
+                &[
+                    ("body", "Greece,<none>,Body,0,1,1,1,0"),
+                    ("enabler", "Greece,<none>,Enabler,0,1,1,1,0"),
+                    ("disabler", "Greece,<none>,Disabler,0,1,1,1,0"),
+                    ("destroyer", "Greece,<none>,Destroyer,0,1,1,1,0"),
+                ],
+            ),
+            (
+                "Events",
+                &[
+                    ("body", "1,1,0,-1"),     // EnteredBy any
+                    ("enabler", "1,47,0,2"),  // scenario 2s
+                    ("disabler", "1,47,0,1"), // scenario 1s
+                    ("destroyer", "1,47,0,1"),
+                ],
+            ),
+            (
+                "Actions",
+                &[
+                    ("body", &action_line(7, "tm", "A")),
+                    ("enabler", "1,53,0,body,0,0,0,0,A"),
+                    ("disabler", "1,54,0,body,0,0,0,0,A"),
+                    ("destroyer", "1,12,0,body,0,0,0,0,A"),
+                ],
+            ),
+            ("CellTags", &[("1001", "tb"), ("2002", "tb")]),
+        ]);
+        let mut mission = Mission::new(&secs);
+        mission.configure_world(None, &BTreeMap::new());
+        let body = mission.by_id["BODY"];
+        (mission, body)
+    }
+
+    fn move_unit(id: u32, x: i32, y: i32) -> Unit {
+        Unit {
+            id,
+            side: SIDE_PLAYER,
+            x,
+            y,
+            hp: 100,
+            kind: rera21_sim::battle::KIND_INFANTRY,
+        }
+    }
+
+    #[test]
+    fn enable_53_restarts_finished_once_all_without_resetting_diagnostics() {
+        let (mut mission, body) = once_all_cell_mission();
+        mission.register_owner(1, "Greece");
+        // Only the 2s Enable helper should run after finish.
+        let disabler = mission.by_id["DISABLER"];
+        let destroyer = mission.by_id["DESTROYER"];
+        mission.triggers[disabler].disabled = true;
+        mission.triggers[destroyer].disabled = true;
+        let fog = vec![false; 20 * 20];
+        let seed = rera21_sim::battle::Battle::new(20, 20, vec![move_unit(1, 0, 0)], fog.clone());
+        mission.observe_world(&seed, |_| Some(("E1", false)));
+        assert!(mission.advance(0).is_empty());
+
+        let b = rera21_sim::battle::Battle::new(20, 20, vec![move_unit(1, 1, 1)], fog.clone());
+        mission.observe_world(&b, |_| Some(("E1", false)));
+        assert!(mission.advance(1).is_empty(), "one cell still open");
+
+        let b = rera21_sim::battle::Battle::new(20, 20, vec![move_unit(1, 2, 2)], fog.clone());
+        mission.observe_world(&b, |_| Some(("E1", false)));
+        let got = mission.advance(2);
+        assert_eq!(got.len(), 1);
+        assert!(mission.triggers[body].finished);
+        assert_eq!(mission.triggers[body].execution_count, 1);
+
+        // Enable at scenario 2s; rebuilds OnceAll, keeps execution_count.
+        let b = rera21_sim::battle::Battle::new(20, 20, vec![move_unit(1, 2, 2)], fog.clone());
+        mission.observe_world(&b, |_| Some(("E1", false)));
+        assert!(mission.advance(31).is_empty());
+        assert!(!mission.triggers[body].finished);
+        assert!(!mission.triggers[body].disabled);
+        assert_eq!(
+            mission.triggers[body].execution_count, 1,
+            "Enable must not reset cumulative diagnostics"
+        );
+
+        // Re-enter both cells for a second fire.
+        let b = rera21_sim::battle::Battle::new(20, 20, vec![move_unit(1, 0, 0)], fog.clone());
+        mission.observe_world(&b, |_| Some(("E1", false)));
+        assert!(mission.advance(32).is_empty());
+        let b = rera21_sim::battle::Battle::new(20, 20, vec![move_unit(1, 1, 1)], fog.clone());
+        mission.observe_world(&b, |_| Some(("E1", false)));
+        assert!(mission.advance(33).is_empty());
+        let b = rera21_sim::battle::Battle::new(20, 20, vec![move_unit(1, 2, 2)], fog);
+        mission.observe_world(&b, |_| Some(("E1", false)));
+        let got = mission.advance(34);
+        assert_eq!(got.len(), 1, "finished OnceAll must re-arm fully");
+        assert_eq!(mission.triggers[body].execution_count, 2);
+    }
+
+    #[test]
+    fn enable_53_mid_disable_keeps_once_all_progress() {
+        let (mut mission, body) = once_all_cell_mission();
+        mission.register_owner(1, "Greece");
+        // Disable the permanent destroyer so only disabler/enabler run.
+        let destroyer = mission.by_id["DESTROYER"];
+        mission.triggers[destroyer].disabled = true;
+
+        let fog = vec![false; 20 * 20];
+        let seed = rera21_sim::battle::Battle::new(20, 20, vec![move_unit(1, 0, 0)], fog.clone());
+        mission.observe_world(&seed, |_| Some(("E1", false)));
+        assert!(mission.advance(0).is_empty());
+
+        let b = rera21_sim::battle::Battle::new(20, 20, vec![move_unit(1, 1, 1)], fog.clone());
+        mission.observe_world(&b, |_| Some(("E1", false)));
+        assert!(mission.advance(1).is_empty());
+        assert!(!mission.triggers[body].finished);
+
+        // Mid Disable at 1s, then Enable at 2s — deducted cell must stay gone.
+        let b = rera21_sim::battle::Battle::new(20, 20, vec![move_unit(1, 1, 1)], fog.clone());
+        mission.observe_world(&b, |_| Some(("E1", false)));
+        assert!(mission.advance(16).is_empty());
+        assert!(mission.triggers[body].disabled);
+
+        let b = rera21_sim::battle::Battle::new(20, 20, vec![move_unit(1, 1, 1)], fog.clone());
+        mission.observe_world(&b, |_| Some(("E1", false)));
+        assert!(mission.advance(31).is_empty());
+        assert!(!mission.triggers[body].disabled);
+        assert!(!mission.triggers[body].finished);
+
+        let b = rera21_sim::battle::Battle::new(20, 20, vec![move_unit(1, 2, 2)], fog);
+        mission.observe_world(&b, |_| Some(("E1", false)));
+        let got = mission.advance(32);
+        assert_eq!(
+            got.len(),
+            1,
+            "mid-Disable Enable must keep prior OnceAll debit"
+        );
+        assert!(mission.triggers[body].finished);
+    }
+
+    #[test]
+    fn enable_53_cannot_wake_destroyed_once_all() {
+        let (mut mission, body) = once_all_cell_mission();
+        mission.register_owner(1, "Greece");
+        // Only destroyer + enabler; leave disabler off.
+        let disabler = mission.by_id["DISABLER"];
+        mission.triggers[disabler].disabled = true;
+
+        let fog = vec![false; 20 * 20];
+        let seed = rera21_sim::battle::Battle::new(20, 20, vec![move_unit(1, 0, 0)], fog.clone());
+        mission.observe_world(&seed, |_| Some(("E1", false)));
+        assert!(mission.advance(0).is_empty());
+
+        let b = rera21_sim::battle::Battle::new(20, 20, vec![move_unit(1, 1, 1)], fog.clone());
+        mission.observe_world(&b, |_| Some(("E1", false)));
+        assert!(mission.advance(1).is_empty());
+
+        // Permanent destroy at 1s, Enable at 2s must not revive.
+        let b = rera21_sim::battle::Battle::new(20, 20, vec![move_unit(1, 1, 1)], fog.clone());
+        mission.observe_world(&b, |_| Some(("E1", false)));
+        assert!(mission.advance(16).is_empty());
+        assert!(mission.triggers[body].destroyed);
+
+        let b = rera21_sim::battle::Battle::new(20, 20, vec![move_unit(1, 2, 2)], fog);
+        mission.observe_world(&b, |_| Some(("E1", false)));
+        assert!(mission.advance(31).is_empty());
+        assert!(
+            mission.triggers[body].destroyed && mission.triggers[body].finished,
+            "Enable must not wake permanently destroyed OnceAll"
+        );
+    }
+
+    #[test]
+    fn produce_events_fire_mission_actions_without_cross_swallow() {
+        let secs = sections(&[
+            ("Basic", &[("Player", "Greece")]),
+            ("Greece", &[("Country", "Greeks"), ("Allies", "Greece")]),
+            ("Soviets", &[("Country", "Russians"), ("Allies", "Soviets")]),
+            ("Houses", &[("0", "Greece"), ("1", "Soviets")]),
+            (
+                "Tags",
+                &[
+                    ("tv", "0,Veh,veh"),
+                    ("ti", "0,Inf,inf"),
+                    ("ta", "0,Air,air"),
+                ],
+            ),
+            (
+                "Triggers",
+                &[
+                    ("veh", "Greece,<none>,Veh,0,1,1,1,0"),
+                    ("inf", "Greece,<none>,Inf,0,1,1,1,0"),
+                    ("air", "Greece,<none>,Air,0,1,1,1,0"),
+                ],
+            ),
+            (
+                "Events",
+                &[
+                    ("veh", "1,20,0,1"), // APC index 1
+                    ("inf", "1,21,0,1"), // E2 index 1
+                    ("air", "1,22,0,1"), // BEAG index 1
+                ],
+            ),
+            (
+                "Actions",
+                &[
+                    ("veh", "1,11,0,VEHICLE_OK,0,0,0,0,A"),
+                    ("inf", "1,11,0,INFANTRY_OK,0,0,0,0,A"),
+                    ("air", "1,11,0,AIR_OK,0,0,0,0,A"),
+                ],
+            ),
+        ]);
+        let rules = sections(&[
+            ("VehicleTypes", &[("0", "HTK"), ("5", "APC"), ("1", "HTK")]),
+            ("InfantryTypes", &[("0", "E1"), ("4", "E2")]),
+            ("AircraftTypes", &[("0", "ORCA"), ("8", "BEAG")]),
+        ]);
+        let mut mission = Mission::new(&secs);
+        mission.configure_world(Some(&rules), &BTreeMap::new());
+        let fog = vec![false; 20 * 20];
+        let seed = rera21_sim::battle::Battle::new(
+            20,
+            20,
+            vec![Unit {
+                id: 1,
+                side: SIDE_PLAYER,
+                x: 0,
+                y: 0,
+                hp: 100,
+                kind: rera21_sim::battle::KIND_INFANTRY,
+            }],
+            fog.clone(),
+        );
+        mission.register_owner(1, "Greece");
+        mission.observe_world(&seed, |_| Some(("E1", false)));
+        assert!(mission.advance(0).is_empty());
+
+        // Same tick: new APC + E2 + BEAG; all three conditions must fire.
+        mission.register_owner(2, "Greece");
+        mission.register_owner(3, "Greece");
+        mission.register_owner(4, "Greece");
+        let live = rera21_sim::battle::Battle::new(
+            20,
+            20,
+            vec![
+                Unit {
+                    id: 1,
+                    side: SIDE_PLAYER,
+                    x: 0,
+                    y: 0,
+                    hp: 100,
+                    kind: rera21_sim::battle::KIND_INFANTRY,
+                },
+                Unit {
+                    id: 2,
+                    side: SIDE_PLAYER,
+                    x: 1,
+                    y: 0,
+                    hp: 240,
+                    kind: rera21_sim::battle::KIND_TANK,
+                },
+                Unit {
+                    id: 3,
+                    side: SIDE_PLAYER,
+                    x: 2,
+                    y: 0,
+                    hp: 100,
+                    kind: rera21_sim::battle::KIND_INFANTRY,
+                },
+                Unit {
+                    id: 4,
+                    side: SIDE_PLAYER,
+                    x: 3,
+                    y: 0,
+                    hp: 240,
+                    kind: rera21_sim::battle::KIND_TANK,
+                },
+            ],
+            fog,
+        );
+        mission.observe_world(&live, |id| match id {
+            1 => Some(("E1", false)),
+            2 => Some(("APC", false)),
+            3 => Some(("E2", false)),
+            4 => Some(("BEAG", true)),
+            _ => None,
+        });
+        let got = mission.advance(1);
+        assert!(got.is_empty(), "produce fires texts, not arrivals");
+        let status = mission.status();
+        assert!(status.texts.iter().any(|t| t == "VEHICLE_OK"));
+        assert!(status.texts.iter().any(|t| t == "INFANTRY_OK"));
+        assert!(status.texts.iter().any(|t| t == "AIR_OK"));
+    }
+
+    #[test]
+    fn comes_near_waypoint_mission_fires_on_real_enter() {
+        let secs = sections(&[
+            ("Basic", &[("Player", "Greece")]),
+            ("Greece", &[("Country", "Greeks"), ("Allies", "Greece")]),
+            ("Houses", &[("0", "Greece")]),
+            ("Waypoints", &[("5", "7008")]), // (8,7)
+            ("Tags", &[("tn", "0,Near,near")]),
+            ("Triggers", &[("near", "Greece,<none>,Near,0,1,1,1,0")]),
+            ("Events", &[("near", "1,34,0,5")]),
+            ("Actions", &[("near", "1,11,0,NEAR_OK,0,0,0,0,A")]),
+        ]);
+        let mut mission = Mission::new(&secs);
+        mission.configure_world(None, &BTreeMap::new());
+        let fog = vec![false; 20 * 20];
+        let seed = rera21_sim::battle::Battle::new(20, 20, vec![move_unit(1, 0, 0)], fog.clone());
+        mission.register_owner(1, "Greece");
+        mission.observe_world(&seed, |_| Some(("E1", false)));
+        assert!(mission.advance(0).is_empty());
+        assert!(mission.status().texts.is_empty());
+
+        // Spawn already on waypoint — birth must not fire.
+        let birth = rera21_sim::battle::Battle::new(
+            20,
+            20,
+            vec![move_unit(1, 0, 0), move_unit(2, 8, 7)],
+            fog.clone(),
+        );
+        mission.register_owner(2, "Greece");
+        mission.observe_world(&birth, |_| Some(("E1", false)));
+        assert!(mission.advance(1).is_empty());
+        assert!(mission.status().texts.is_empty(), "birth ignored");
+
+        // Real walk onto (8,7).
+        let enter = rera21_sim::battle::Battle::new(
+            20,
+            20,
+            vec![move_unit(1, 8, 7), move_unit(2, 8, 7)],
+            fog,
+        );
+        mission.observe_world(&enter, |_| Some(("E1", false)));
+        assert!(mission.advance(2).is_empty());
+        assert!(
+            mission.status().texts.iter().any(|t| t == "NEAR_OK"),
+            "real EnterTile near waypoint must fire"
+        );
+    }
+}

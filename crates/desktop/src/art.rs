@@ -1,0 +1,2379 @@
+//! Unit/building artwork: SHP frames and VXL+HVA isometric soft-raster.
+
+mod building;
+
+use std::collections::{HashMap, VecDeque};
+use std::f32::consts::PI;
+
+use rera21_assets::ini::Ini;
+use rera21_assets::pal::Palette;
+use rera21_assets::shp::Shp;
+use rera21_assets::voxel::{Hva, Section, Vxl};
+
+use crate::canvas::Image;
+use crate::library::Library;
+
+const KIND_INFANTRY: u8 = 0;
+const KIND_VEHICLE: u8 = 1;
+const KIND_BUILDING: u8 = 2;
+
+const FACINGS: u8 = 8;
+const VXL_FACINGS: i32 = 32;
+/// Absolute turret yaw full circle in 1/32° (`0` north … `11520`).
+const YAW32_CIRCLE: u16 = 360 * 32;
+const SHADOW_A: u8 = 96;
+/// WorldScene ambient / directional intensities (before map Ambient−Ground).
+const AMBIENT: f32 = 0.8;
+const DIFFUSE: f32 = 1.0;
+/// Source DirectionalLight position in world (X, Y-up, Z).
+const LIGHT_WORLD: [f32; 3] = [-87.012, 204.338, 195.409];
+/// Seat color RGB from `menu/setup.rs` COLORS; index 0 is the human default blue.
+pub(crate) const PLAYER_COLORS: [[u8; 3]; 8] = [
+    [40, 100, 255],
+    [220, 40, 40],
+    [40, 200, 60],
+    [240, 220, 40],
+    [255, 140, 30],
+    [160, 60, 220],
+    [40, 220, 220],
+    [255, 110, 180],
+];
+const HALF_W: f32 = 30.0;
+const HALF_H: f32 = 15.0;
+const UNIT_SCALE: f32 = 0.707_106_77 / HALF_W; // cos(45°)/30
+const HEIGHT: f32 = HALF_W * 1.224_744_9; // 30 * sqrt(1.5)
+/// First-cell diamond top vertex relative to the tile-center pose.
+pub(crate) const BUILDING_TOP_DY: i32 = 15;
+const FOUNDATION_MIN: i32 = 1;
+const FOUNDATION_MAX: i32 = 12;
+const HEIGHT_MAX: i32 = 64;
+const PAD: i32 = 2;
+pub(super) const MAX_CANVAS: usize = 512;
+const COVER_CAP: f32 = 4.0;
+const CACHE_BYTE_LIMIT: usize = 48 * 1024 * 1024;
+const CACHE_ENTRY_LIMIT: usize = 256;
+const TYPE_CACHE_LIMIT: usize = 128;
+const SHAPE_CACHE_LIMIT: usize = 128;
+const PRIORITY_TYPES: &[&str] = &[
+    "MCV", "AMCV", "SMCV", "PCV", "MTNK", "GTNK", "E1", "GI", "GACNST", "NACNST", "YACNST",
+];
+
+static NORMALS_M1: &[i8] = &[
+    70, 0, -106, 0, 70, -106, -70, 0, -106, 0, -70, -106, 121, 0, -40, 0, 121, -40, -121, 0, -40,
+    0, -121, -40, 121, 0, 39, 0, 121, 39, -121, 0, 39, 0, -121, 39, 70, 0, 106, 0, 70, 106, -70, 0,
+    106, 0, -70, 106,
+];
+
+static NORMALS_M2: &[i8] = &[
+    85, 25, -91, 34, 74, -97, -5, 12, -126, -73, -12, -103, -22, -73, -102, 46, -38, -112, 103,
+    -44, -60, 13, 119, -42, -41, 75, -94, -102, 43, -63, -85, -75, -58, 40, -102, -64, 124, 19,
+    -22, 86, 87, -33, -66, 105, -27, -122, -23, -26, -33, -119, -29, 28, -123, 12, 117, -29, 39,
+    -10, 123, 29, -75, 88, 51, -118, 47, 12, -90, -87, 22, 93, -86, -3, 109, 48, 46, 60, 106, 35,
+    -12, 83, 95, -115, -20, 51, -27, -109, 59, 64, -86, 69, 74, -14, 102, 56, 58, 99, -5, 11, 126,
+    -76, 28, 98, -64, -50, 97, 9, -61, 111,
+];
+
+static NORMALS_M3: &[i8] = &[
+    58, -9, -113, 64, 49, -98, 12, 29, -123, -46, 69, -96, -46, 17, -117, -61, -41, -103, -2, -25,
+    -124, 41, -64, -102, 102, 9, -76, 50, 98, -64, 10, 78, -100, -93, 52, -69, -93, 1, -86, -102,
+    -50, -57, -17, -75, -101, 91, -48, -74, 123, 22, -24, 97, 66, -49, -15, 111, -60, -68, 98, -45,
+    -122, 3, -34, -59, -92, -65, 7, -108, -66, 63, -94, -57, 119, -34, -27, 74, 103, -8, 23, 124,
+    -18, -112, 57, -15, -120, -42, 2, -89, -90, -14, -29, -121, -24, 93, -86, -11, 123, 6, 31, 109,
+    64, 15, -32, 123, 0, -82, 96, 11, -123, 18, 25, -53, -113, 25, 32, -122, -15, 61, -107, 31,
+    113, -50, 29, 67, 97, 48, 15, 120, 38, -97, 62, 54, -110, -26, 57, -90, -77, 46, 2, -122, 36,
+    80, -72, 68, 98, -16, 79, 97, 45, 69, 0, 94, 85, -47, 104, 56, -91, 16, 87, -37, -94, 77, 24,
+    -94, 82, 49, -46, 108, 61, 16, 110, 50, 69, 94, 0, 46, 118, -53, 62, 97, -45, 2, 119, -70, -46,
+    96, -14, -57, 113, 11, -8, 126,
+];
+
+static NORMALS_M4: &[i8] = &[
+    67, -46, -98, 19, 55, 113, 53, 94, -68, 10, 116, -50, -40, 118, -23, -98, 79, -14, -114, 54,
+    -9, -127, -1, 6, -124, -20, -16, -116, -46, -25, -79, -92, -38, -39, -103, -63, 19, -104, -71,
+    -91, -88, -8, 64, -15, -109, 58, 111, -22, -1, -15, -126, -13, -42, -119, 71, 96, -44, -8, 104,
+    -72, -38, 101, -66, -85, 85, -40, -99, -16, 78, -117, 35, -33, -89, -70, -58, -72, -66, -81, 7,
+    -118, -45, 96, 73, -39, 0, 39, -121, -8, -125, -19, 81, 6, -98, 66, 31, -104, 34, 81, -92, 6,
+    85, -94, -23, 86, -91, -50, 81, -84, -70, 60, -87, -98, 11, -80, -85, -15, -93, -69, -40, -99,
+    -49, -66, -97, -33, -87, -86, -2, -88, -91, 39, -61, -104, 87, -25, -90, -31, -15, -122, 102,
+    -3, -76, -47, 12, -117, -42, -41, -112, -21, -67, -106, 16, -40, -120, 44, -35, -114, 30, -11,
+    -123, 50, 10, -116, 32, 34, -118, 19, 61, -110, -41, 61, -104, -60, -14, -111, 104, -33, -65,
+    -60, 37, -105, 99, 50, -62, 79, 50, -86, 94, 26, -81, 61, 72, -85, 48, 54, -104, -12, 64, -109,
+    -30, 38, -118, -17, 12, -125, -105, 38, -61, 78, -79, -62, 9, -66, -108, 29, -84, -90, 60, -72,
+    -86, 49, -94, -69, 100, -61, -50, 122, 17, -30, 111, 22, -57, 80, 75, -64, 23, 102, -72, 22,
+    97, 79, -69, 86, -63, -86, 36, -86, -75, 12, -102, -105, -17, -70, -91, -42, -78, 22, -113, 53,
+    -10, -106, -69, 36, -112, -48, 86, -54, -76, 107, -65, -20, 124, -13, -24, 107, 66, -13, 86,
+    92, -18, 41, 111, -47, -23, 116, -47, -57, 105, -43, -89, 63, -65, -124, 8, -26, -112, -52, 31,
+    -106, -46, -53, -63, -88, -66, -24, -117, -42, 24, -123, -19, 66, -100, -44, 115, -38, -38,
+    126, -16, 5, 126, 12, -1, 97, 82, 9, 26, 122, -24, -5, 124, -25, -56, 114, 1, -104, 61, -39,
+    -114, 10, -54, -118, -18, -44, -101, -71, -31, -55, -108, -39, -1, -123, 33, 75, -102, -11, 89,
+    -85, -32, 113, 46, -36, 99, 25, 75, 66, 64, 87, 51, 88, 76, -20, 114, 52, -83, 68, 67, -95, 42,
+    73, -79, -6, 99, 40, -32, 116, -71, 51, 92, -101, 13, 76, -81, -88, 43, -16, -93, 85, 13, -99,
+    78, 52, -61, 99, 88, -69, 60, 124, -1, 29, 120, 40, -6, 72, 105, 3, 41, 120, 1, -22, 125, -1,
+    -85, 94, 7, -105, 70, 15, -123, 15, 29, -121, -37, 7, -110, -64, -1, -67, -107, -12, -21, -125,
+    9, 10, -126, 5, 95, -85, 0, 120, -42, -8, 119, -36, 25, 98, 70, 41, 81, 93, 30, 10, 127, 1, -6,
+    124, 27, -67, 104, 27, -88, 83, 37, -124, 28, -2, -122, -18, 30, -98, -78, 21, -57, -106, 40,
+    -50, -116, 12, 50, -117, 6, 74, -101, 19, 110, -62, 12, 115, 14, 52, 121, 30, 24, 63, 98, 51,
+    25, 121, 28, 54, 112, 26, -47, 108, 47, -68, 91, 57, -112, 30, 52, -115, -2, 54, -95, -65, 53,
+    -64, -89, 65, -30, -118, 38, 29, -121, 25, 93, -81, 31, 116, -8, -51, 115, -21, 50, 109, 43,
+    48, 79, 77, 62, 37, 109, 54, 9, 115, 54, -36, 119, 23, -73, 102, -19, 14, 13, -126, -39, -120,
+    -16, -76, -100, 16, -37, -103, 64, -8, -111, 60, 52, -110, 38, 72, -92, 50, 107, -54, 43, 104,
+    -5, 73, 91, 53, 71, 112, 57, 18, 51, -114, -23, -7, 101, 77, -37, 97, 73, -57, 78, 83, -81, 24,
+    95, -111, -33, 53, -75, -66, 79, -45, -82, 86, 5, -78, 100, 44, -99, 66, 63, -79, 77, 100, -39,
+    68, 84, 8, 95, 77, 37, 94, 49, 48, 107, 30, 26, 120, 2, 33, 123, -13, 58, 112, 6, 80, 99, -55,
+    -57, 100, -55, -25, 112, -33, -43, 115, -17, -20, 124, 13, -27, 124, 25, -57, 111, 80, -54, 83,
+    87, -22, 90, 35, -3, 122, 58, 20, 111, 36, 74, 97, -103, 58, 46, -24, 81, 94, -43, 61, 103,
+    -117, 44, 22, 5, 3, 127, -94, -45, 73, -77, -36, 94, -24, -69, 104, -3, -51, 116, 34, -82, 90,
+    66, -36, 102, 63, -8, 110, -42, 18, 119, 42, 18, 119, -42, 18, 119, -42, 18, 119,
+];
+
+/// Resolved theater hints for ImageFinder-style SHP lookup.
+#[derive(Clone, Debug)]
+pub(super) struct TheaterInfo {
+    ext: String,
+    new_theater: char,
+    unit_pal: String,
+}
+
+/// Cached raster: RGBA image plus top-left offset from the footpoint.
+pub(super) struct CachedSprite {
+    pub(super) image: Image,
+    pub(super) ox: i32,
+    pub(super) oy: i32,
+    pub(super) bytes: usize,
+}
+
+#[derive(Clone, Debug)]
+struct Seq {
+    start: usize,
+    frames: usize,
+    /// Direction block stride (sequence field 3). `0` = no facing split.
+    facing_mult: usize,
+}
+
+#[derive(Clone, Debug)]
+enum TypeKind {
+    Infantry {
+        shp: String,
+        shadow_start: usize,
+        ready: Seq,
+        walk: Seq,
+    },
+    VehicleVxl {
+        stem: String,
+    },
+    VehicleShp {
+        shp: String,
+        shadow_start: usize,
+        start: usize,
+        frames: usize,
+        facings: usize,
+    },
+    Building {
+        shp: String,
+        shadow_start: usize,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct TypeArt {
+    kind: TypeKind,
+}
+
+/// Loads rules/art mapping and rasters unit sprites on demand.
+pub struct Art {
+    theater: TheaterInfo,
+    rules: Ini,
+    art_ini: Ini,
+    palette: Option<Palette>,
+    /// Human seat color index 0..7 (`menu/setup.rs`); remaps side-0 SHP/VXL only.
+    player_color: u8,
+    /// Skirmish ownership colors by raw side `0..9`; `None` = empty / unset.
+    /// Campaign never sets this — falls back to `team_rgb` defaults.
+    seat_colors: [Option<u8>; 10],
+    /// Map `[Lighting]` Ambient−Ground scale for VXL shade (palette untouched).
+    map_light_intensity: f32,
+    /// Health/selection pip chrome; drawn by scene via `building_shape`.
+    pub(crate) pips: crate::pips::Pips,
+    /// Side-3 neutral tint from rules `[Colors] LightGrey` (HSV→RGB).
+    neutral_rgb: [u8; 3],
+    types: HashMap<String, Option<TypeArt>>,
+    /// Cached `(Foundation w, h, art Height)` by normalized type id.
+    shapes: std::cell::RefCell<HashMap<String, (i32, i32, i32)>>,
+    /// Building overlay / buildup metadata (independent of sprite RGBA cache).
+    building_plans: std::cell::RefCell<building::BuildingPlanCache>,
+    pub(super) cache: HashMap<String, CachedSprite>,
+    order: VecDeque<String>,
+    cache_bytes: usize,
+}
+
+impl Art {
+    /// Loads art(md)/rules(md) and the theater unit palette. Missing assets soft-fail.
+    pub fn new(lib: &Library, profile: &str, theater: &str) -> Self {
+        let is_ra2 = profile.eq_ignore_ascii_case("ra2");
+        let theater = theater_info(theater);
+        let rules = load_ini_chain(
+            lib,
+            if is_ra2 {
+                &["rules.ini", "rulesmd.ini"]
+            } else {
+                &["rulesmd.ini", "rules.ini"]
+            },
+        );
+        let art_ini = load_ini_chain(
+            lib,
+            if is_ra2 {
+                &["art.ini", "artmd.ini"]
+            } else {
+                &["artmd.ini", "art.ini"]
+            },
+        );
+        let palette = load_unit_palette(lib, &theater);
+        let neutral_rgb = building::light_grey_rgb(&rules);
+        let mut art = Self {
+            theater,
+            rules,
+            art_ini,
+            palette,
+            player_color: 0,
+            seat_colors: [None; 10],
+            // No map yet: MapLighting field defaults Ambient=1, Ground=0.
+            map_light_intensity: 1.0,
+            pips: crate::pips::Pips::load(lib, profile),
+            neutral_rgb,
+            types: HashMap::new(),
+            shapes: std::cell::RefCell::new(HashMap::new()),
+            building_plans: std::cell::RefCell::new(HashMap::new()),
+            cache: HashMap::new(),
+            order: VecDeque::new(),
+            cache_bytes: 0,
+        };
+        art.set_player_color(0);
+        for id in PRIORITY_TYPES {
+            let _ = art.resolve_type(lib, id, kind_hint_for_priority(id));
+        }
+        art
+    }
+
+    /// Remap side-0 team tint to skirmish seat color `0..7`. Clears sprite cache on change.
+    /// Non-player sides keep their fixed faction colors unless `set_seat_colors` is used.
+    pub fn set_player_color(&mut self, color: u8) {
+        let color = color % (PLAYER_COLORS.len() as u8);
+        if self.player_color == color {
+            return;
+        }
+        self.player_color = color;
+        self.clear_sprite_cache();
+    }
+
+    /// Bind SHP/VXL ownership tints by raw side for skirmish.
+    /// Index is the unit `side` (`0..9`); value is palette index `0..7`; empty seats are `None`.
+    /// Sprite cache already keys by side — cleared only when the color table changes.
+    pub fn set_seat_colors(&mut self, colors: [Option<u8>; 10]) {
+        let colors = normalize_seat_colors(colors);
+        if self.seat_colors == colors {
+            return;
+        }
+        self.seat_colors = colors;
+        self.clear_sprite_cache();
+    }
+
+    /// Apply map `[Lighting]` Ambient−Ground to VXL shade. Does not touch the unit palette.
+    /// Missing section keeps field defaults (Ambient=1, Ground=0); present section uses
+    /// ordinary read defaults Ambient=1, Ground=0.05 when keys are absent. Clears cache.
+    pub fn set_map_lighting(&mut self, ini: &Ini) {
+        self.map_light_intensity = map_light_intensity(ini);
+        self.clear_sprite_cache();
+    }
+
+    fn clear_sprite_cache(&mut self) {
+        self.cache.clear();
+        self.order.clear();
+        self.cache_bytes = 0;
+    }
+
+    /// Building selection footprint: `(Foundation w, Foundation h, art Height)`.
+    /// Resolves `rules` `Image=` then reads matching `art_ini` Foundation/Height.
+    /// Missing values fall back to `(1,1,0)`; explicit `Height=0` is kept.
+    pub fn building_shape(&self, type_id: &str) -> (i32, i32, i32) {
+        let raw = type_id.trim();
+        if raw.is_empty() || is_synthetic(raw) {
+            return (1, 1, 0);
+        }
+        let key = normalize_id(raw);
+        if let Some(hit) = self.shapes.borrow().get(&key).copied() {
+            return hit;
+        }
+        let shape = resolve_building_shape(&self.rules, &self.art_ini, raw);
+        {
+            let mut shapes = self.shapes.borrow_mut();
+            if shapes.len() >= SHAPE_CACHE_LIMIT {
+                let victim = shapes
+                    .keys()
+                    .find(|k| !PRIORITY_TYPES.iter().any(|p| normalize_id(p) == **k))
+                    .cloned()
+                    .or_else(|| shapes.keys().next().cloned());
+                if let Some(v) = victim {
+                    shapes.remove(&v);
+                }
+            }
+            shapes.insert(key, shape);
+        }
+        shape
+    }
+
+    /// Returns a cached sprite and top-left offset relative to the footpoint.
+    /// `facing` is 8-way clockwise (0=north, 2=east). `frame` 0=stand, 1..=6 walk.
+    /// `turret_yaw32` is absolute aim in 1/32° (0 north, 90 west); `None` keeps body yaw.
+    #[allow(clippy::too_many_arguments)] // public sprite lookup keeps kind/side/facing/frame/turret
+    pub fn sprite(
+        &mut self,
+        lib: &Library,
+        type_id: &str,
+        kind: u8,
+        side: u8,
+        facing: u8,
+        frame: u32,
+        turret_yaw32: Option<u16>,
+    ) -> Option<(&Image, i32, i32)> {
+        let tid = type_id.trim();
+        if tid.is_empty() {
+            return None;
+        }
+        let face = facing % FACINGS;
+        // TODO(compat): client walk clock is fixed at 6 (matches motion WALK_FRAMES).
+        // SHP Walk sequences with frames>6 never reach anim≥6 via this path; replace when
+        // authored walk length drives the rhythm. Extra lighting paths remain unwired —
+        // do not change the 6-frame pace.
+        let frame = frame.min(6);
+        let key = sprite_cache_key(tid, kind, side, face, frame, turret_yaw32);
+        if !self.cache.contains_key(&key) {
+            let rendered = self.render_sprite(lib, tid, kind, side, face, frame, turret_yaw32)?;
+            self.insert_cache(key.clone(), rendered);
+        }
+        let entry = self.cache.get(&key)?;
+        Some((&entry.image, entry.ox, entry.oy))
+    }
+
+    #[allow(clippy::too_many_arguments)] // mirrors public sprite() argument surface
+    fn render_sprite(
+        &mut self,
+        lib: &Library,
+        type_id: &str,
+        kind: u8,
+        side: u8,
+        facing: u8,
+        frame: u32,
+        turret_yaw32: Option<u16>,
+    ) -> Option<CachedSprite> {
+        let art = self.resolve_type(lib, type_id, kind)?.clone();
+        let team = team_rgb(side, self.player_color, &self.seat_colors, self.neutral_rgb);
+        match art.kind {
+            TypeKind::Infantry {
+                shp,
+                shadow_start,
+                ready,
+                walk,
+            } => {
+                let (seq, anim) = if frame == 0 {
+                    (ready, 0usize)
+                } else if walk.frames > 0 {
+                    let anim = (frame as usize - 1) % walk.frames;
+                    (walk, anim)
+                } else {
+                    (ready, 0usize)
+                };
+                // shadow_start mirrors body frame count when shadows are present.
+                let body_count = if shadow_start > 0 { shadow_start } else { 0 };
+                let body = sequence_frame(
+                    seq.start,
+                    seq.frames,
+                    seq.facing_mult,
+                    facing,
+                    anim,
+                    body_count,
+                );
+                self.raster_shp(
+                    lib,
+                    &shp,
+                    body,
+                    shadow_start,
+                    Some(team),
+                    ShpAnchor::Infantry,
+                )
+            }
+            TypeKind::VehicleVxl { stem } => {
+                let hva_frame = if frame == 0 { 0 } else { (frame - 1) as usize };
+                self.raster_vehicle(lib, &stem, facing, turret_yaw32, hva_frame, team)
+            }
+            TypeKind::VehicleShp {
+                shp,
+                shadow_start,
+                start,
+                frames,
+                facings,
+            } => {
+                let facings = facings.max(1);
+                let f = vehicle_shp_facing(facing, facings);
+                let anim = if frame == 0 || frames == 0 {
+                    0
+                } else {
+                    (frame as usize - 1) % frames
+                };
+                let body = start + f * frames.max(1) + anim;
+                self.raster_shp(
+                    lib,
+                    &shp,
+                    body,
+                    shadow_start,
+                    Some(team),
+                    ShpAnchor::Vehicle,
+                )
+            }
+            TypeKind::Building { shp, shadow_start } => {
+                let body = 0usize;
+                self.raster_shp(
+                    lib,
+                    &shp,
+                    body,
+                    shadow_start,
+                    Some(team),
+                    ShpAnchor::Building,
+                )
+            }
+        }
+    }
+
+    fn resolve_type(&mut self, lib: &Library, type_id: &str, kind_hint: u8) -> Option<&TypeArt> {
+        let key = normalize_id(type_id);
+        if self.types.contains_key(&key) {
+            return self.types.get(&key).and_then(|v| v.as_ref());
+        }
+        if self.types.len() >= TYPE_CACHE_LIMIT {
+            // Drop a non-priority entry first.
+            let victim = self
+                .types
+                .keys()
+                .find(|k| !PRIORITY_TYPES.iter().any(|p| normalize_id(p) == **k))
+                .cloned()
+                .or_else(|| self.types.keys().next().cloned());
+            if let Some(v) = victim {
+                self.types.remove(&v);
+            }
+        }
+        let resolved = self.load_type(lib, type_id, kind_hint);
+        self.types.insert(key.clone(), resolved);
+        self.types.get(&key).and_then(|v| v.as_ref())
+    }
+
+    fn load_type(&mut self, lib: &Library, type_id: &str, kind_hint: u8) -> Option<TypeArt> {
+        let raw = type_id.trim();
+        if raw.is_empty() || is_synthetic(raw) {
+            return None;
+        }
+        let rules_name = resolve_rules_image(&self.rules, raw);
+        let art_name = resolve_art_section(&self.art_ini, &rules_name, raw);
+        let image_stem = resolve_image_stem(&self.art_ini, &self.rules, &art_name, raw);
+        if image_stem.is_empty() || eq_ignore(&image_stem, "none") || eq_ignore(&image_stem, "null")
+        {
+            return None;
+        }
+        let kind = classify_kind(
+            &self.rules,
+            &self.art_ini,
+            raw,
+            &rules_name,
+            &art_name,
+            kind_hint,
+        );
+
+        if kind == KIND_VEHICLE {
+            let voxel_no = flag_no(self.art_ini.get(&art_name, "Voxel"))
+                || flag_no(self.art_ini.get(&art_name, "voxel"));
+            if voxel_no {
+                let use_theater = flag_yes(self.art_ini.get(&art_name, "Theater"))
+                    || flag_yes(self.art_ini.get(&art_name, "theater"));
+                let shp = resolve_shp(lib, &image_stem, use_theater, &self.theater)?;
+                let bytes = lib.read(&shp).ok()?;
+                let parsed = Shp::parse(&bytes).ok()?;
+                let frame_count = parsed.frame_count();
+                let has_shadow = !flag_no(self.art_ini.get(&art_name, "Shadow"))
+                    && !flag_no(self.art_ini.get(&art_name, "HasShadow"));
+                let shadow_start = if has_shadow && frame_count >= 2 && frame_count % 2 == 0 {
+                    frame_count / 2
+                } else {
+                    0
+                };
+                let body_count = if shadow_start > 0 {
+                    shadow_start
+                } else {
+                    frame_count
+                };
+                let (start, frames, facings) =
+                    vehicle_shp_sequence(&self.art_ini, &art_name, body_count);
+                return Some(TypeArt {
+                    kind: TypeKind::VehicleShp {
+                        shp,
+                        shadow_start,
+                        start,
+                        frames,
+                        facings,
+                    },
+                });
+            }
+            let stem = image_stem.to_ascii_lowercase();
+            if !lib.has(&format!("{stem}.vxl")) {
+                return None;
+            }
+            return Some(TypeArt {
+                kind: TypeKind::VehicleVxl { stem },
+            });
+        }
+
+        let use_theater = flag_yes(self.art_ini.get(&art_name, "Theater"))
+            || flag_yes(self.art_ini.get(&art_name, "theater"));
+        let shp = resolve_shp(lib, &image_stem, use_theater, &self.theater)?;
+        let bytes = lib.read(&shp).ok()?;
+        let parsed = Shp::parse(&bytes).ok()?;
+        let frame_count = parsed.frame_count();
+        let shadow_start = if frame_count >= 2 && frame_count % 2 == 0 {
+            frame_count / 2
+        } else {
+            0
+        };
+        let body_count = if shadow_start > 0 {
+            shadow_start
+        } else {
+            frame_count
+        };
+
+        if kind == KIND_BUILDING {
+            let has_shadow = !flag_no(self.art_ini.get(&art_name, "Shadow"))
+                && !flag_no(self.art_ini.get(&art_name, "HasShadow"));
+            let shadow_start = if has_shadow && shadow_start > 0 {
+                shadow_start
+            } else {
+                0
+            };
+            return Some(TypeArt {
+                kind: TypeKind::Building { shp, shadow_start },
+            });
+        }
+
+        // Infantry
+        let (ready, walk) = infantry_sequence(&self.art_ini, &art_name, body_count);
+        Some(TypeArt {
+            kind: TypeKind::Infantry {
+                shp,
+                shadow_start,
+                ready,
+                walk,
+            },
+        })
+    }
+
+    pub(super) fn raster_shp(
+        &self,
+        lib: &Library,
+        shp_name: &str,
+        body: usize,
+        shadow_start: usize,
+        team: Option<[u8; 3]>,
+        anchor: ShpAnchor,
+    ) -> Option<CachedSprite> {
+        let pal = self.palette.as_ref()?;
+        let bytes = lib.read(shp_name).ok()?;
+        let shp = Shp::parse(&bytes).ok()?;
+        let sheet_w = shp.width.max(1);
+        let sheet_h = shp.height.max(1);
+        let mut pixels = vec![0u8; sheet_w.saturating_mul(sheet_h).saturating_mul(4)];
+
+        if shadow_start > 0 {
+            if let Ok(fr) = shp.frame(shadow_start + body) {
+                blit_frame_indices(&mut pixels, sheet_w, sheet_h, &fr, pal, None, true);
+            }
+        }
+        let fr = shp.frame(body).ok()?;
+        blit_frame_indices(&mut pixels, sheet_w, sheet_h, &fr, pal, team, false);
+
+        // Fixed sheet-size anchor (not per-frame opaque bounds) so walk frames stay steady.
+        let (ox, oy) = shp_sprite_offset(anchor, sheet_w, sheet_h);
+        let bytes = pixels.len();
+        Some(CachedSprite {
+            image: Image::new(sheet_w, sheet_h, pixels),
+            ox,
+            oy,
+            bytes,
+        })
+    }
+
+    fn raster_vehicle(
+        &self,
+        lib: &Library,
+        stem: &str,
+        facing8: u8,
+        turret_yaw32: Option<u16>,
+        hva_frame: usize,
+        team: [u8; 3],
+    ) -> Option<CachedSprite> {
+        let pal = self.palette.as_ref()?;
+        let mut parts = Vec::new();
+        parts.push(load_vxl_part(
+            lib,
+            &format!("{stem}.vxl"),
+            &format!("{stem}.hva"),
+        )?);
+        // First part keeps body facing; tur + barl share absolute turret yaw when present.
+        if let Some(p) = load_vxl_part(lib, &format!("{stem}tur.vxl"), &format!("{stem}tur.hva")) {
+            parts.push(p);
+        }
+        if let Some(p) = load_vxl_part(lib, &format!("{stem}barl.vxl"), &format!("{stem}barl.hva"))
+        {
+            parts.push(p);
+        }
+        if parts.is_empty() {
+            return None;
+        }
+        let body_rad = facing8_to_rad(facing8);
+        let turret_rad = turret_yaw32.map(yaw32_to_rad);
+        let frame = {
+            let mut count = 1usize;
+            for part in &parts {
+                if let Some(h) = &part.hva {
+                    count = count.max(h.frames.len());
+                }
+            }
+            if count == 0 { 0 } else { hva_frame % count }
+        };
+        rasterize_vxl(
+            &parts,
+            pal,
+            team,
+            body_rad,
+            turret_rad,
+            frame,
+            self.map_light_intensity,
+        )
+    }
+
+    pub(super) fn insert_cache(&mut self, key: String, entry: CachedSprite) {
+        if let Some(old) = self.cache.remove(&key) {
+            self.cache_bytes = self.cache_bytes.saturating_sub(old.bytes);
+            self.order.retain(|k| k != &key);
+        }
+        while !self.order.is_empty()
+            && (self.cache_bytes + entry.bytes > CACHE_BYTE_LIMIT
+                || self.cache.len() >= CACHE_ENTRY_LIMIT)
+        {
+            if let Some(old_key) = self.order.pop_front() {
+                if let Some(old) = self.cache.remove(&old_key) {
+                    self.cache_bytes = self.cache_bytes.saturating_sub(old.bytes);
+                }
+            }
+        }
+        self.cache_bytes = self.cache_bytes.saturating_add(entry.bytes);
+        self.cache.insert(key.clone(), entry);
+        self.order.push_back(key);
+    }
+}
+
+struct VxlPart {
+    sections: Vec<Section>,
+    hva: Option<Hva>,
+}
+
+fn load_vxl_part(lib: &Library, vxl_name: &str, hva_name: &str) -> Option<VxlPart> {
+    if !lib.has(vxl_name) {
+        return None;
+    }
+    let bytes = lib.read(vxl_name).ok()?;
+    let vxl = Vxl::parse(&bytes).ok()?;
+    if vxl.sections.is_empty() {
+        return None;
+    }
+    let hva = if lib.has(hva_name) {
+        lib.read(hva_name)
+            .ok()
+            .and_then(|b| Hva::parse(&b).ok())
+            .filter(|h| !h.frames.is_empty())
+    } else {
+        None
+    };
+    Some(VxlPart {
+        sections: vxl.sections,
+        hva,
+    })
+}
+
+#[derive(Clone, Copy)]
+struct Frag {
+    sx: f32,
+    sy: f32,
+    z: f32,
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8,
+    hx: f32,
+    hy: f32,
+}
+
+fn rasterize_vxl(
+    parts: &[VxlPart],
+    pal: &Palette,
+    team: [u8; 3],
+    body_rad: f32,
+    turret_rad: Option<f32>,
+    frame: usize,
+    map_light_intensity: f32,
+) -> Option<CachedSprite> {
+    let light = light_dir_map();
+    let mut body = Vec::new();
+    let mut shadow = Vec::new();
+    let mut min_sx = f32::INFINITY;
+    let mut min_sy = f32::INFINITY;
+    let mut max_sx = f32::NEG_INFINITY;
+    let mut max_sy = f32::NEG_INFINITY;
+
+    let expand = |min_sx: &mut f32,
+                  min_sy: &mut f32,
+                  max_sx: &mut f32,
+                  max_sy: &mut f32,
+                  px: f32,
+                  py: f32,
+                  hx: f32,
+                  hy: f32| {
+        *min_sx = min_sx.min(px - hx);
+        *min_sy = min_sy.min(py - hy);
+        *max_sx = max_sx.max(px + hx);
+        *max_sy = max_sy.max(py + hy);
+    };
+
+    for (part_index, part) in parts.iter().enumerate() {
+        let angle = part_yaw_rad(part_index, body_rad, turret_rad);
+        let cos = angle.cos();
+        let sin = angle.sin();
+        for (si, section) in part.sections.iter().enumerate() {
+            let mat = section_matrix(part, section, si, frame);
+            let normals = normals_for(section.normals_mode)?;
+            let step = section_step(section);
+            let cover = coverage_from_step(step, cos, sin);
+            for v in &section.voxels {
+                if v.color == 0 {
+                    continue;
+                }
+                let lx = section.min[0] + (v.x as f32 + 0.5) * step[0];
+                let ly = section.min[1] + (v.y as f32 + 0.5) * step[1];
+                let lz = section.min[2] + (v.z as f32 + 0.5) * step[2];
+                let local = mul_mat_point(&mat, lx, ly, lz);
+                let rx = (local[0] * cos - local[1] * sin) * UNIT_SCALE;
+                let ry = (local[0] * sin + local[1] * cos) * UNIT_SCALE;
+                let rz = local[2] * UNIT_SCALE;
+                let sx = HALF_W * (rx - ry);
+                let sy = HALF_H * (rx + ry) - HEIGHT * rz;
+                let depth = rx + ry + rz * 2.0;
+                let rgba = pal.rgba(v.color, Some(team));
+                if rgba[3] == 0 {
+                    continue;
+                }
+                let n_count = normals.len() / 3;
+                if n_count == 0 {
+                    continue;
+                }
+                // VXL normal is a 0-based table index; OOB clamps to last (mode-4 pads).
+                let ni = usize::from(v.normal).min(n_count - 1) * 3;
+                // Point and normal share the same yaw; light is in Rust map axes.
+                let local_n = mul_mat_normal(&mat, normals[ni], normals[ni + 1], normals[ni + 2]);
+                let nrx = local_n[0] * cos - local_n[1] * sin;
+                let nry = local_n[0] * sin + local_n[1] * cos;
+                let nrz = local_n[2];
+                // TODO(compat): real per-tile local lights not applied; map Ambient−Ground only.
+                // TODO(compat): VXL mirror/material paths not verified against baseline.
+                let lit = shade(nrx, nry, nrz, light, map_light_intensity);
+                let r = clamp_byte(rgba[0] as f32 * lit);
+                let g = clamp_byte(rgba[1] as f32 * lit);
+                let b = clamp_byte(rgba[2] as f32 * lit);
+                body.push(Frag {
+                    sx,
+                    sy,
+                    z: depth,
+                    r,
+                    g,
+                    b,
+                    a: rgba[3],
+                    hx: cover.0,
+                    hy: cover.1,
+                });
+                expand(
+                    &mut min_sx,
+                    &mut min_sy,
+                    &mut max_sx,
+                    &mut max_sy,
+                    sx,
+                    sy,
+                    cover.0,
+                    cover.1,
+                );
+                let shy = HALF_H * (rx + ry);
+                let shx = HALF_W * (rx - ry);
+                let shy_h = cover.1.min(cover.0);
+                shadow.push(Frag {
+                    sx: shx,
+                    sy: shy,
+                    z: rx + ry - 1_000.0,
+                    r: 0,
+                    g: 0,
+                    b: 0,
+                    a: SHADOW_A,
+                    hx: cover.0,
+                    hy: shy_h,
+                });
+                expand(
+                    &mut min_sx,
+                    &mut min_sy,
+                    &mut max_sx,
+                    &mut max_sy,
+                    shx,
+                    shy,
+                    cover.0,
+                    shy_h,
+                );
+            }
+        }
+    }
+
+    if body.is_empty() {
+        return None;
+    }
+    let origin_x = min_sx.floor() as i32 - PAD;
+    let origin_y = min_sy.floor() as i32 - PAD;
+    let width = ((max_sx.ceil() as i32 - origin_x + PAD + 1).max(1) as usize).clamp(1, MAX_CANVAS);
+    let height = ((max_sy.ceil() as i32 - origin_y + PAD + 1).max(1) as usize).clamp(1, MAX_CANVAS);
+    let mut out = vec![0u8; width * height * 4];
+    let mut zbuf = vec![f32::NEG_INFINITY; width * height];
+    paint_points(
+        &shadow, origin_x, origin_y, width, height, &mut out, &mut zbuf,
+    );
+    paint_points(
+        &body, origin_x, origin_y, width, height, &mut out, &mut zbuf,
+    );
+    let bytes = out.len();
+    Some(CachedSprite {
+        image: Image::new(width, height, out),
+        ox: origin_x, // top-left = foot + ox, foot at model origin (0,0)
+        oy: origin_y,
+        bytes,
+    })
+}
+
+fn paint_points(
+    pts: &[Frag],
+    origin_x: i32,
+    origin_y: i32,
+    width: usize,
+    height: usize,
+    out: &mut [u8],
+    zbuf: &mut [f32],
+) {
+    for p in pts {
+        let hx = p.hx;
+        let hy = p.hy;
+        let x0 = ((p.sx - hx).floor() as i32 - origin_x).max(0) as usize;
+        let x1 = ((p.sx + hx).ceil() as i32 - origin_x)
+            .min(width as i32 - 1)
+            .max(0) as usize;
+        let y0 = ((p.sy - hy).floor() as i32 - origin_y).max(0) as usize;
+        let y1 = ((p.sy + hy).ceil() as i32 - origin_y)
+            .min(height as i32 - 1)
+            .max(0) as usize;
+        if x1 < x0 || y1 < y0 {
+            continue;
+        }
+        let inv_hx2 = 1.0 / (hx * hx);
+        let inv_hy2 = 1.0 / (hy * hy);
+        for y in y0..=y1 {
+            let dy = y as f32 + origin_y as f32 + 0.5 - p.sy;
+            let dy_term = dy * dy * inv_hy2;
+            for x in x0..=x1 {
+                let dx = x as f32 + origin_x as f32 + 0.5 - p.sx;
+                if dx * dx * inv_hx2 + dy_term > 1.0 {
+                    continue;
+                }
+                let idx = y * width + x;
+                if p.z < zbuf[idx] {
+                    continue;
+                }
+                zbuf[idx] = p.z;
+                let di = idx * 4;
+                out[di] = p.r;
+                out[di + 1] = p.g;
+                out[di + 2] = p.b;
+                out[di + 3] = p.a;
+            }
+        }
+    }
+}
+
+fn section_step(section: &Section) -> [f32; 3] {
+    let sx = section.size[0] as f32;
+    let sy = section.size[1] as f32;
+    let sz = section.size[2] as f32;
+    [
+        if sx > 0.0 {
+            (section.max[0] - section.min[0]) / sx
+        } else {
+            0.0
+        },
+        if sy > 0.0 {
+            (section.max[1] - section.min[1]) / sy
+        } else {
+            0.0
+        },
+        if sz > 0.0 {
+            (section.max[2] - section.min[2]) / sz
+        } else {
+            0.0
+        },
+    ]
+}
+
+fn coverage_from_step(step: [f32; 3], cos: f32, sin: f32) -> (f32, f32) {
+    let mut hx = 0.0f32;
+    let mut hy = 0.0f32;
+    {
+        let rx = step[0] * cos * UNIT_SCALE;
+        let ry = step[0] * sin * UNIT_SCALE;
+        hx = hx.max((HALF_W * (rx - ry)).abs() * 0.5);
+        hy = hy.max((HALF_H * (rx + ry)).abs() * 0.5);
+    }
+    {
+        let rx = -step[1] * sin * UNIT_SCALE;
+        let ry = step[1] * cos * UNIT_SCALE;
+        hx = hx.max((HALF_W * (rx - ry)).abs() * 0.5);
+        hy = hy.max((HALF_H * (rx + ry)).abs() * 0.5);
+    }
+    hy = hy.max((HEIGHT * step[2] * UNIT_SCALE).abs() * 0.5);
+    (hx.clamp(0.51, COVER_CAP), hy.clamp(0.51, COVER_CAP))
+}
+
+fn section_matrix(part: &VxlPart, section: &Section, ordinal: usize, frame: usize) -> [f32; 12] {
+    let base = section.transform;
+    let Some(hva) = &part.hva else {
+        return base;
+    };
+    let mut section_index = hva
+        .names
+        .iter()
+        .position(|n| n.eq_ignore_ascii_case(&section.name));
+    if section_index.is_none()
+        && hva.names.len() == part.sections.len()
+        && ordinal < hva.names.len()
+    {
+        section_index = Some(ordinal);
+    }
+    let Some(section_index) = section_index else {
+        return base;
+    };
+    if hva.frames.is_empty() {
+        return base;
+    }
+    let f = frame % hva.frames.len();
+    let row = &hva.frames[f];
+    if section_index >= row.len() {
+        return base;
+    }
+    // HVA frame matrices already include section pose — scale translation only,
+    // do not multiply again by the VXL section base transform.
+    scale_hva_translation(row[section_index], section.scale)
+}
+
+fn scale_hva_translation(mut mat: [f32; 12], multiplier: f32) -> [f32; 12] {
+    let s = if multiplier.is_finite() {
+        multiplier
+    } else {
+        1.0
+    };
+    mat[3] *= s;
+    mat[7] *= s;
+    mat[11] *= s;
+    mat
+}
+
+/// Matrix multiply kept for regression checks only (HVA path no longer composes here).
+#[cfg(test)]
+fn mul_mat(a: &[f32; 12], b: &[f32; 12]) -> [f32; 12] {
+    let mut r = [0.0f32; 12];
+    for row in 0..3 {
+        let i = row * 4;
+        r[i] = a[i] * b[0] + a[i + 1] * b[4] + a[i + 2] * b[8];
+        r[i + 1] = a[i] * b[1] + a[i + 1] * b[5] + a[i + 2] * b[9];
+        r[i + 2] = a[i] * b[2] + a[i + 1] * b[6] + a[i + 2] * b[10];
+        r[i + 3] = a[i] * b[3] + a[i + 1] * b[7] + a[i + 2] * b[11] + a[i + 3];
+    }
+    r
+}
+
+fn mul_mat_point(m: &[f32; 12], x: f32, y: f32, z: f32) -> [f32; 3] {
+    [
+        m[0] * x + m[1] * y + m[2] * z + m[3],
+        m[4] * x + m[5] * y + m[6] * z + m[7],
+        m[8] * x + m[9] * y + m[10] * z + m[11],
+    ]
+}
+
+fn mul_mat_normal(m: &[f32; 12], x: f32, y: f32, z: f32) -> [f32; 3] {
+    [
+        m[0] * x + m[1] * y + m[2] * z,
+        m[4] * x + m[5] * y + m[6] * z,
+        m[8] * x + m[9] * y + m[10] * z,
+    ]
+}
+
+/// World (X, Y-up, Z) → Rust map (X, Z, Y), then normalize.
+fn light_dir_map() -> [f32; 3] {
+    let lx = LIGHT_WORLD[0];
+    let ly = LIGHT_WORLD[2];
+    let lz = LIGHT_WORLD[1];
+    let len = (lx * lx + ly * ly + lz * lz).sqrt().max(1e-6);
+    [lx / len, ly / len, lz / len]
+}
+
+fn shade(nx: f32, ny: f32, nz: f32, light: [f32; 3], map_intensity: f32) -> f32 {
+    let len = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-6);
+    let dot = (nx * light[0] + ny * light[1] + nz * light[2]) / len;
+    map_intensity * (AMBIENT + DIFFUSE * dot.max(0.0))
+}
+
+/// Map `[Lighting]` Ambient−Ground. Section absent → field defaults (1−0).
+fn map_light_intensity(ini: &Ini) -> f32 {
+    match ini.section("Lighting") {
+        Some(_) => {
+            let ambient = parse_ini_f32(ini.get("Lighting", "Ambient")).unwrap_or(1.0);
+            let ground = parse_ini_f32(ini.get("Lighting", "Ground")).unwrap_or(0.05);
+            ambient - ground
+        }
+        None => 1.0,
+    }
+}
+
+fn parse_ini_f32(raw: Option<&str>) -> Option<f32> {
+    let s = raw?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    s.parse::<f32>().ok().filter(|v| v.is_finite())
+}
+
+fn normals_for(mode: u8) -> Option<&'static [f32]> {
+    // Lazily decode into process-static tables via OnceLock alternatives without std sync cost:
+    // precompute at first use with a simple match returning decoded slices stored statically.
+    match mode {
+        1 => Some(decoded_normals(1)),
+        2 => Some(decoded_normals(2)),
+        3 => Some(decoded_normals(3)),
+        4 => Some(decoded_normals(4)),
+        _ => None,
+    }
+}
+
+fn decoded_normals(mode: u8) -> &'static [f32] {
+    use std::sync::OnceLock;
+    static N1: OnceLock<Vec<f32>> = OnceLock::new();
+    static N2: OnceLock<Vec<f32>> = OnceLock::new();
+    static N3: OnceLock<Vec<f32>> = OnceLock::new();
+    static N4: OnceLock<Vec<f32>> = OnceLock::new();
+    let pack = match mode {
+        1 => NORMALS_M1,
+        2 => NORMALS_M2,
+        3 => NORMALS_M3,
+        _ => NORMALS_M4,
+    };
+    let cell = match mode {
+        1 => &N1,
+        2 => &N2,
+        3 => &N3,
+        _ => &N4,
+    };
+    cell.get_or_init(|| pack.iter().map(|&v| v as f32 / 127.0).collect())
+        .as_slice()
+}
+
+fn clamp_byte(v: f32) -> u8 {
+    if v < 0.0 {
+        0
+    } else if v > 255.0 {
+        255
+    } else {
+        v as u8
+    }
+}
+
+fn blit_frame_indices(
+    out: &mut [u8],
+    sheet_w: usize,
+    sheet_h: usize,
+    fr: &rera21_assets::shp::Frame,
+    pal: &Palette,
+    team: Option<[u8; 3]>,
+    as_shadow: bool,
+) {
+    for row in 0..fr.height {
+        let dy = fr.y + row as i32;
+        if dy < 0 || dy as usize >= sheet_h {
+            continue;
+        }
+        for col in 0..fr.width {
+            let dx = fr.x + col as i32;
+            if dx < 0 || dx as usize >= sheet_w {
+                continue;
+            }
+            let idx = fr.pixels[row * fr.width + col];
+            if idx == 0 {
+                continue;
+            }
+            let di = (dy as usize * sheet_w + dx as usize) * 4;
+            if as_shadow {
+                // Only write where empty or replace with shadow (under body pass).
+                if out[di + 3] == 0 {
+                    out[di] = 0;
+                    out[di + 1] = 0;
+                    out[di + 2] = 0;
+                    out[di + 3] = SHADOW_A;
+                }
+            } else {
+                let rgba = pal.rgba(idx, team);
+                if rgba[3] == 0 {
+                    continue;
+                }
+                out[di] = rgba[0];
+                out[di + 1] = rgba[1];
+                out[di + 2] = rgba[2];
+                out[di + 3] = rgba[3];
+            }
+        }
+    }
+}
+
+/// 8-way clockwise facing (0=north, 2=east) → 32-step VXL yaw (+rx at east).
+fn facing_to_vxl32(facing8: u8) -> u8 {
+    let f = (facing8 % FACINGS) as i32;
+    (((f - 2) * 4).rem_euclid(VXL_FACINGS)) as u8
+}
+
+/// Body yaw from 8-way map facing (same discrete path as pre-turret VXL).
+fn facing8_to_rad(facing8: u8) -> f32 {
+    let facing32 = facing_to_vxl32(facing8);
+    (facing32 as f32 / VXL_FACINGS as f32) * PI * 2.0
+}
+
+/// Absolute turret yaw → radians: `(-yaw32/32 - 90)` degrees.
+fn yaw32_to_rad(yaw32: u16) -> f32 {
+    let yaw = (yaw32 % YAW32_CIRCLE) as f32;
+    let deg = -(yaw / 32.0) - 90.0;
+    deg * (PI / 180.0)
+}
+
+/// Part 0 = chassis (body); tur/barl (index ≥ 1) share turret yaw when set.
+fn part_yaw_rad(part_index: usize, body_rad: f32, turret_rad: Option<f32>) -> f32 {
+    if part_index == 0 {
+        body_rad
+    } else {
+        turret_rad.unwrap_or(body_rad)
+    }
+}
+
+/// Sprite cache key; turret yaw included only when present (keeps prior entry budget).
+fn sprite_cache_key(
+    type_id: &str,
+    kind: u8,
+    side: u8,
+    facing: u8,
+    frame: u32,
+    turret_yaw32: Option<u16>,
+) -> String {
+    match turret_yaw32 {
+        Some(yaw) => format!(
+            "{}|{}|{}|{}|{}|t{}",
+            normalize_id(type_id),
+            kind,
+            side,
+            facing % FACINGS,
+            frame,
+            yaw % YAW32_CIRCLE
+        ),
+        None => format!(
+            "{}|{}|{}|{}|{}",
+            normalize_id(type_id),
+            kind,
+            side,
+            facing % FACINGS,
+            frame
+        ),
+    }
+}
+
+/// Map facing 0 = north (−Y), clockwise → infantry SHP facing index.
+const INFANTRY_SHP_FACING: [u8; 8] = [7, 6, 5, 4, 3, 2, 1, 0];
+/// Vehicle SHP facing is independent of infantry: map 0–7 → [1,2,3,4,5,6,7,0].
+const VEHICLE_SHP_FACING: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 0];
+
+fn infantry_shp_facing(map_facing: u8) -> usize {
+    INFANTRY_SHP_FACING[(map_facing % FACINGS) as usize] as usize
+}
+
+/// Vehicle SHP direction index. 8-way uses `VEHICLE_SHP_FACING`; 32-way multiplies by 4.
+fn vehicle_shp_facing(map_facing: u8, facings: usize) -> usize {
+    let facings = facings.max(1);
+    let dir8 = VEHICLE_SHP_FACING[(map_facing % FACINGS) as usize] as usize;
+    if facings > 8 {
+        (dir8.saturating_mul(4)) % facings
+    } else {
+        dir8 % facings
+    }
+}
+
+/// Infantry SHP body frame: `start + dir * facing_mult + anim`.
+/// `facing_mult == 0` ignores direction. When `body_count > 0`, clamp into range.
+fn sequence_frame(
+    start: usize,
+    frames: usize,
+    facing_mult: usize,
+    map_facing: u8,
+    anim: usize,
+    body_count: usize,
+) -> usize {
+    let fr = if frames > 0 { anim % frames } else { 0 };
+    let raw = if facing_mult == 0 {
+        start.saturating_add(fr)
+    } else {
+        let dir = infantry_shp_facing(map_facing);
+        start
+            .saturating_add(dir.saturating_mul(facing_mult))
+            .saturating_add(fr)
+    };
+    if body_count > 0 {
+        raw.min(body_count - 1)
+    } else {
+        raw
+    }
+}
+
+/// Ownership tint for SHP infantry/buildings and VXL vehicles.
+/// Skirmish seat table wins when the side slot is filled; otherwise campaign defaults.
+/// Side 3 uses rules `[Colors] LightGrey` (`neutral`), never purple/red.
+fn team_rgb(
+    side: u8,
+    player_color: u8,
+    seat_colors: &[Option<u8>; 10],
+    neutral: [u8; 3],
+) -> [u8; 3] {
+    if let Some(idx) = seat_colors.get(side as usize).copied().flatten() {
+        return PLAYER_COLORS[(idx as usize) % PLAYER_COLORS.len()];
+    }
+    match side {
+        0 => PLAYER_COLORS[(player_color as usize) % PLAYER_COLORS.len()],
+        1 => [252, 0, 0],
+        3 => neutral,
+        _ => [164, 68, 212],
+    }
+}
+
+fn normalize_seat_colors(colors: [Option<u8>; 10]) -> [Option<u8>; 10] {
+    let mut out = [None; 10];
+    for (i, slot) in colors.into_iter().enumerate() {
+        out[i] = slot.map(|c| c % (PLAYER_COLORS.len() as u8));
+    }
+    out
+}
+
+fn theater_info(theater: &str) -> TheaterInfo {
+    match theater.trim().to_ascii_lowercase().as_str() {
+        "snow" => TheaterInfo {
+            ext: ".sno".into(),
+            new_theater: 'a',
+            unit_pal: "unitsno.pal".into(),
+        },
+        "urban" => TheaterInfo {
+            ext: ".urb".into(),
+            new_theater: 'u',
+            unit_pal: "uniturb.pal".into(),
+        },
+        "newurban" => TheaterInfo {
+            ext: ".ubn".into(),
+            new_theater: 'n',
+            unit_pal: "unitubn.pal".into(),
+        },
+        "desert" => TheaterInfo {
+            ext: ".des".into(),
+            new_theater: 'd',
+            unit_pal: "unitdes.pal".into(),
+        },
+        "lunar" => TheaterInfo {
+            ext: ".lun".into(),
+            new_theater: 'l',
+            unit_pal: "unitlun.pal".into(),
+        },
+        _ => TheaterInfo {
+            ext: ".tem".into(),
+            new_theater: 't',
+            unit_pal: "unittem.pal".into(),
+        },
+    }
+}
+
+fn load_ini_chain(lib: &Library, names: &[&str]) -> Ini {
+    // First existing SHP/VXL candidate wins (no cross-file merge).
+    for name in names {
+        if !lib.has(name) {
+            continue;
+        }
+        if let Ok(bytes) = lib.read(name) {
+            if let Ok(ini) = Ini::parse(&bytes) {
+                return ini;
+            }
+        }
+    }
+    Ini::default()
+}
+
+fn load_unit_palette(lib: &Library, theater: &TheaterInfo) -> Option<Palette> {
+    // Theater unit*.pal first; fall back to unittem.pal.
+    let candidates = if theater.unit_pal == "unittem.pal" {
+        vec![theater.unit_pal.as_str()]
+    } else {
+        vec![theater.unit_pal.as_str(), "unittem.pal"]
+    };
+    for name in candidates {
+        if !lib.has(name) {
+            continue;
+        }
+        if let Ok(bytes) = lib.read(name) {
+            if let Ok(pal) = Palette::parse(&bytes) {
+                return Some(pal);
+            }
+        }
+    }
+    None
+}
+
+fn resolve_rules_image(rules: &Ini, type_id: &str) -> String {
+    let image = rules
+        .get(type_id, "Image")
+        .or_else(|| rules.get(type_id, "image"))
+        .unwrap_or(type_id)
+        .trim();
+    // Image= redirect yields the art/rules stem (E1→GI, MTNK→GTNK, MCV→faction MCV).
+    if image.is_empty() || eq_ignore(image, "none") || eq_ignore(image, "null") {
+        type_id.to_string()
+    } else {
+        image.to_string()
+    }
+}
+
+/// `(Foundation w, h, art Height)` via rules Image → art section.
+fn resolve_building_shape(rules: &Ini, art: &Ini, type_id: &str) -> (i32, i32, i32) {
+    let rules_name = resolve_rules_image(rules, type_id);
+    let art_name = resolve_art_section(art, &rules_name, type_id);
+    let foundation = art
+        .get(&art_name, "Foundation")
+        .or_else(|| art.get(&art_name, "foundation"))
+        .or_else(|| art.get(type_id, "Foundation"))
+        .or_else(|| art.get(&rules_name, "Foundation"))
+        .or_else(|| rules.get(type_id, "Foundation"))
+        .or_else(|| rules.get(&rules_name, "Foundation"));
+    let (w, h) = parse_building_foundation(foundation).unwrap_or((1, 1));
+    let height_raw = art
+        .get(&art_name, "Height")
+        .or_else(|| art.get(&art_name, "height"))
+        .or_else(|| art.get(type_id, "Height"))
+        .or_else(|| art.get(&rules_name, "Height"));
+    let height = parse_building_height(height_raw);
+    (w, h, height)
+}
+
+fn parse_building_foundation(text: Option<&str>) -> Option<(i32, i32)> {
+    let raw = text?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let lower = raw.to_ascii_lowercase();
+    let (left, right) = lower.split_once('x')?;
+    let w: i32 = left.trim().parse().ok()?;
+    let h: i32 = right.trim().parse().ok()?;
+    if !(FOUNDATION_MIN..=FOUNDATION_MAX).contains(&w)
+        || !(FOUNDATION_MIN..=FOUNDATION_MAX).contains(&h)
+    {
+        return None;
+    }
+    Some((w, h))
+}
+
+/// Explicit `Height=0` stays 0; absent/invalid → 0. Clamped to `0..=HEIGHT_MAX`.
+fn parse_building_height(text: Option<&str>) -> i32 {
+    let Some(raw) = text else {
+        return 0;
+    };
+    let Ok(v) = raw.trim().parse::<i32>() else {
+        return 0;
+    };
+    v.clamp(0, HEIGHT_MAX)
+}
+
+/// SHP footpoint anchor. Infantry and vehicle SHP both used a shared `true` path;
+/// keep vehicle/building offsets, center infantry on the full sheet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ShpAnchor {
+    Infantry,
+    Vehicle,
+    Building,
+}
+
+/// Top-left offset from footpoint for a SHP sheet. Uses canvas size only.
+fn shp_sprite_offset(anchor: ShpAnchor, sheet_w: usize, sheet_h: usize) -> (i32, i32) {
+    match anchor {
+        // Standard SHP: whole-canvas center on the footpoint.
+        ShpAnchor::Infantry => (-((sheet_w as i32) / 2), -((sheet_h as i32) / 2)),
+        // Existing vehicle SHP: foot at 3/4 sheet height.
+        ShpAnchor::Vehicle => (-((sheet_w as i32) / 2), -((sheet_h as i32) * 3 / 4)),
+        ShpAnchor::Building => building_sprite_offset(sheet_w, sheet_h),
+    }
+}
+
+/// Top-left offset so the SHP sheet is centered on the first-cell top vertex.
+pub(super) fn building_sprite_offset(sheet_w: usize, sheet_h: usize) -> (i32, i32) {
+    (
+        -((sheet_w as i32) / 2),
+        -((sheet_h as i32) / 2) - BUILDING_TOP_DY,
+    )
+}
+
+fn resolve_art_section(art: &Ini, rules_name: &str, type_id: &str) -> String {
+    let mut candidates = Vec::new();
+    let mut push = |n: &str| {
+        let n = n.trim();
+        if n.is_empty() || eq_ignore(n, "none") || eq_ignore(n, "null") {
+            return;
+        }
+        if !candidates
+            .iter()
+            .any(|c: &String| c.eq_ignore_ascii_case(n))
+        {
+            candidates.push(n.to_string());
+        }
+    };
+    push(rules_name);
+    push(type_id);
+    let mut chosen = rules_name.to_string();
+    if chosen.is_empty() {
+        chosen = type_id.to_string();
+    }
+    for name in &candidates {
+        if art.section(name).is_some() {
+            chosen = name.clone();
+            break;
+        }
+    }
+    if let Some(image) = art
+        .get(&chosen, "Image")
+        .or_else(|| art.get(&chosen, "image"))
+    {
+        let image = image
+            .trim()
+            .trim_end_matches(".shp")
+            .trim_end_matches(".SHP")
+            .trim_end_matches(".vxl")
+            .trim_end_matches(".VXL");
+        if !image.is_empty()
+            && !eq_ignore(image, "none")
+            && !eq_ignore(image, "null")
+            && art.section(image).is_some()
+        {
+            return image.to_string();
+        }
+    }
+    chosen
+}
+
+fn resolve_image_stem(art: &Ini, rules: &Ini, art_name: &str, type_id: &str) -> String {
+    let raw = art
+        .get(art_name, "Image")
+        .or_else(|| art.get(art_name, "image"))
+        .or_else(|| rules.get(type_id, "Image"))
+        .or_else(|| rules.get(type_id, "image"))
+        .or_else(|| rules.get(art_name, "Image"))
+        .unwrap_or(art_name);
+    let stem = raw
+        .trim()
+        .trim_end_matches(".shp")
+        .trim_end_matches(".SHP")
+        .trim_end_matches(".vxl")
+        .trim_end_matches(".VXL")
+        .trim();
+    if stem.is_empty() {
+        type_id.to_string()
+    } else {
+        stem.to_string()
+    }
+}
+
+fn classify_kind(
+    rules: &Ini,
+    art: &Ini,
+    raw: &str,
+    rules_name: &str,
+    art_name: &str,
+    kind_hint: u8,
+) -> u8 {
+    if flag_yes(art.get(art_name, "Voxel")) || flag_yes(art.get(art_name, "voxel")) {
+        return KIND_VEHICLE;
+    }
+    if in_type_list(rules, "BuildingTypes", raw) || in_type_list(rules, "BuildingTypes", rules_name)
+    {
+        return KIND_BUILDING;
+    }
+    if in_type_list(rules, "InfantryTypes", raw) || in_type_list(rules, "InfantryTypes", rules_name)
+    {
+        return KIND_INFANTRY;
+    }
+    if in_type_list(rules, "VehicleTypes", raw)
+        || in_type_list(rules, "VehicleTypes", rules_name)
+        || in_type_list(rules, "AircraftTypes", raw)
+        || in_type_list(rules, "AircraftTypes", rules_name)
+    {
+        return KIND_VEHICLE;
+    }
+    if art.get(art_name, "Sequence").is_some() || art.get(art_name, "sequence").is_some() {
+        return KIND_INFANTRY;
+    }
+    if art.get(art_name, "Foundation").is_some()
+        || art.get(art_name, "BibShape").is_some()
+        || art.get(art_name, "ActiveAnim").is_some()
+    {
+        return KIND_BUILDING;
+    }
+    match kind_hint {
+        KIND_INFANTRY => KIND_INFANTRY,
+        KIND_VEHICLE => KIND_VEHICLE,
+        KIND_BUILDING => KIND_BUILDING,
+        _ => KIND_BUILDING,
+    }
+}
+
+fn in_type_list(ini: &Ini, section: &str, name: &str) -> bool {
+    let want = name.trim().to_ascii_lowercase();
+    if want.is_empty() {
+        return false;
+    }
+    let Some(entries) = ini.section(section) else {
+        return false;
+    };
+    entries
+        .iter()
+        .any(|(_, v)| v.trim().eq_ignore_ascii_case(&want))
+}
+
+fn infantry_sequence(art: &Ini, art_name: &str, body_count: usize) -> (Seq, Seq) {
+    let mut ready = Seq {
+        start: 0,
+        frames: 1,
+        facing_mult: 1,
+    };
+    let mut walk = Seq {
+        start: 0,
+        frames: 1,
+        facing_mult: 1,
+    };
+    if let Some(seq_name) = art
+        .get(art_name, "Sequence")
+        .or_else(|| art.get(art_name, "sequence"))
+    {
+        let seq_name = seq_name.trim();
+        if art.section(seq_name).is_some() {
+            ready = parse_seq(
+                art.get(seq_name, "Ready")
+                    .or_else(|| art.get(seq_name, "Guard"))
+                    .unwrap_or("0,1,1"),
+            );
+            walk = parse_seq(
+                art.get(seq_name, "Walk")
+                    .or_else(|| art.get(seq_name, "Ready"))
+                    .unwrap_or("0,1,1"),
+            );
+        }
+    }
+    (clamp_seq(ready, body_count), clamp_seq(walk, body_count))
+}
+
+fn vehicle_shp_sequence(art: &Ini, art_name: &str, body_count: usize) -> (usize, usize, usize) {
+    if body_count == 0 {
+        return (0, 0, 0);
+    }
+    let facings_raw = art
+        .get(art_name, "Facings")
+        .or_else(|| art.get(art_name, "facings"))
+        .or_else(|| art.get(art_name, "Rotations"))
+        .and_then(|s| s.trim().parse::<usize>().ok());
+    let mut facings = facings_raw.unwrap_or(if body_count >= 32 { 32 } else { 8 });
+    if facings > body_count {
+        facings = body_count;
+    }
+    if facings < 1 {
+        facings = 1;
+    }
+    let frames = (body_count / facings).max(1);
+    (0, frames, facings)
+}
+
+fn parse_seq(raw: &str) -> Seq {
+    let parts: Vec<&str> = raw.split(',').map(|p| p.trim()).collect();
+    let start = parts
+        .first()
+        .and_then(|s| s.parse::<i32>().ok())
+        .unwrap_or(0)
+        .max(0) as usize;
+    let frames = parts
+        .get(1)
+        .and_then(|s| s.parse::<i32>().ok())
+        .unwrap_or(0)
+        .max(0) as usize;
+    let facing_mult = parts
+        .get(2)
+        .and_then(|s| s.parse::<i32>().ok())
+        .unwrap_or(0)
+        .max(0) as usize;
+    Seq {
+        start,
+        frames,
+        facing_mult,
+    }
+}
+
+fn clamp_seq(seq: Seq, body_count: usize) -> Seq {
+    if body_count == 0 {
+        return Seq {
+            start: 0,
+            frames: 0,
+            facing_mult: 0,
+        };
+    }
+    let start = seq.start.min(body_count.saturating_sub(1));
+    let mut frames = seq.frames;
+    let facing_mult = seq.facing_mult;
+    if facing_mult > 0 {
+        if frames > 0 {
+            let max_dir = (FACINGS as usize) - 1;
+            let dir_span = facing_mult.saturating_mul(max_dir);
+            let room = body_count.saturating_sub(start).saturating_sub(dir_span);
+            if room == 0 {
+                frames = 0;
+            } else if frames > room {
+                frames = room;
+            }
+        }
+    } else if start.saturating_add(frames) > body_count {
+        frames = body_count.saturating_sub(start);
+    }
+    Seq {
+        start,
+        frames,
+        facing_mult,
+    }
+}
+
+fn resolve_shp(
+    lib: &Library,
+    image: &str,
+    use_theater: bool,
+    theater: &TheaterInfo,
+) -> Option<String> {
+    let stem = image.trim();
+    if stem.is_empty() {
+        return None;
+    }
+    let ext = if use_theater {
+        theater.ext.as_str()
+    } else {
+        ".shp"
+    };
+    let mut file = format!("{}{}", stem.to_ascii_lowercase(), ext);
+    file = apply_new_theater_if_needed(lib, stem, &file, theater);
+    if lib.has(&file) {
+        return Some(file);
+    }
+    if use_theater {
+        let plain = format!("{}.shp", stem.to_ascii_lowercase());
+        let swapped = apply_new_theater_if_needed(lib, stem, &plain, theater);
+        if lib.has(&swapped) {
+            return Some(swapped);
+        }
+        if lib.has(&plain) {
+            return Some(plain);
+        }
+    }
+    None
+}
+
+fn apply_new_theater_if_needed(
+    lib: &Library,
+    image_name: &str,
+    filename: &str,
+    theater: &TheaterInfo,
+) -> String {
+    let raw = image_name.as_bytes();
+    if raw.len() < 2 {
+        return filename.to_string();
+    }
+    let c0 = (raw[0] as char).to_ascii_uppercase();
+    let c1 = (raw[1] as char).to_ascii_uppercase();
+    if !"GNCY".contains(c0) || !"ATUDLN".contains(c1) {
+        return filename.to_string();
+    }
+    apply_new_theater(lib, filename, theater)
+}
+
+fn apply_new_theater(lib: &Library, filename: &str, theater: &TheaterInfo) -> String {
+    let lower = filename.to_ascii_lowercase();
+    if lower.len() < 2 {
+        return lower;
+    }
+    let head = &lower[..1];
+    let rest = &lower[2..];
+    let preferred = format!("{}{}{}", head, theater.new_theater, rest);
+    if lib.has(&preferred) {
+        return preferred;
+    }
+    let generic = format!("{head}g{rest}");
+    if lib.has(&generic) {
+        return generic;
+    }
+    lower
+}
+
+fn kind_hint_for_priority(id: &str) -> u8 {
+    let u = id.to_ascii_uppercase();
+    if u.contains("CNST") {
+        KIND_BUILDING
+    } else if u == "E1" || u == "GI" {
+        KIND_INFANTRY
+    } else {
+        KIND_VEHICLE
+    }
+}
+
+fn normalize_id(id: &str) -> String {
+    id.trim().to_ascii_uppercase()
+}
+
+fn is_synthetic(id: &str) -> bool {
+    matches!(normalize_id(id).as_str(), "" | "BASE" | "TANK" | "INFANTRY")
+}
+
+fn flag_yes(value: Option<&str>) -> bool {
+    match value {
+        Some(s) => {
+            let s = s.trim().to_ascii_lowercase();
+            s == "yes" || s == "true" || s == "1"
+        }
+        None => false,
+    }
+}
+
+fn flag_no(value: Option<&str>) -> bool {
+    match value {
+        Some(s) => {
+            let s = s.trim().to_ascii_lowercase();
+            s == "no" || s == "false" || s == "0"
+        }
+        None => false,
+    }
+}
+
+fn eq_ignore(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn facing_north_and_east_map_to_vxl_yaw() {
+        // 0=north → 24/32 (3π/2); 2=east → 0 (+rx).
+        assert_eq!(facing_to_vxl32(0), 24);
+        assert_eq!(facing_to_vxl32(2), 0);
+        assert_eq!(facing_to_vxl32(4), 8);
+        assert_eq!(facing_to_vxl32(6), 16);
+        assert_eq!(facing_to_vxl32(8), 24); // wraps
+    }
+
+    #[test]
+    fn yaw32_to_rad_cardinals_match_formula() {
+        // (-yaw32/32 - 90) degrees; 0 N, 90 W, 180 S, 270 E.
+        let n = yaw32_to_rad(0);
+        let w = yaw32_to_rad(90 * 32);
+        let s = yaw32_to_rad(180 * 32);
+        let e = yaw32_to_rad(270 * 32);
+        assert!((n - (-PI / 2.0)).abs() < 1e-5);
+        assert!((w - (-PI)).abs() < 1e-5);
+        assert!((s - (-3.0 * PI / 2.0)).abs() < 1e-5);
+        assert!((e - (-2.0 * PI)).abs() < 1e-5 || e.abs() < 1e-5);
+        // Absolute aim is not quantized to 8 facings.
+        let odd = yaw32_to_rad(11 * 32 + 16); // 11.5°
+        assert!((odd - yaw32_to_rad(0)).abs() > 1e-3);
+        assert_eq!(YAW32_CIRCLE, 11520);
+    }
+
+    #[test]
+    fn body_facing_stays_put_when_turret_yaw_changes() {
+        let body = facing8_to_rad(0);
+        let a = part_yaw_rad(0, body, Some(yaw32_to_rad(90 * 32)));
+        let b = part_yaw_rad(0, body, Some(yaw32_to_rad(270 * 32)));
+        assert!((a - body).abs() < 1e-6);
+        assert!((b - body).abs() < 1e-6);
+        assert!((a - b).abs() < 1e-6);
+    }
+
+    #[test]
+    fn tur_and_barl_share_turret_yaw() {
+        let body = facing8_to_rad(2);
+        let tur = yaw32_to_rad(45 * 32);
+        assert!((part_yaw_rad(1, body, Some(tur)) - tur).abs() < 1e-6);
+        assert!((part_yaw_rad(2, body, Some(tur)) - tur).abs() < 1e-6);
+        assert!((part_yaw_rad(1, body, Some(tur)) - part_yaw_rad(2, body, Some(tur))).abs() < 1e-6);
+        // Missing turret yaw falls back to body for every part.
+        assert!((part_yaw_rad(1, body, None) - body).abs() < 1e-6);
+        assert!((part_yaw_rad(2, body, None) - body).abs() < 1e-6);
+    }
+
+    #[test]
+    fn sprite_cache_key_includes_turret_yaw_under_limits() {
+        let a = sprite_cache_key("MTNK", 1, 0, 0, 0, Some(0));
+        let b = sprite_cache_key("MTNK", 1, 0, 0, 0, Some(90 * 32));
+        let c = sprite_cache_key("MTNK", 1, 0, 0, 0, None);
+        let again = sprite_cache_key("mtnk", 1, 0, 0, 0, Some(0));
+        assert_ne!(a, b);
+        assert_ne!(a, c);
+        assert_eq!(a, again);
+        assert!(!c.contains("|t"));
+        assert!(a.contains("|t0"));
+        // VEH turret path: yaw in key only when present; no building tick field.
+        assert!(!a.contains("|IdleAnim"));
+        assert!(!a.starts_with("b|"));
+        assert!(!a.starts_with("L|"));
+        // Entry / byte caps stay the historical ceilings.
+        assert_eq!(CACHE_ENTRY_LIMIT, 256);
+        assert_eq!(CACHE_BYTE_LIMIT, 48 * 1024 * 1024);
+    }
+
+    #[test]
+    fn eight_way_body_rad_matches_cardinal_yaw32() {
+        // Body discrete path and absolute cardinals agree at N/E/S/W (mod 2π).
+        let same =
+            |a: f32, b: f32| (a.cos() - b.cos()).abs() < 1e-4 && (a.sin() - b.sin()).abs() < 1e-4;
+        assert!(same(facing8_to_rad(0), yaw32_to_rad(0)));
+        assert!(same(facing8_to_rad(2), yaw32_to_rad(270 * 32)));
+        assert!(same(facing8_to_rad(4), yaw32_to_rad(180 * 32)));
+        assert!(same(facing8_to_rad(6), yaw32_to_rad(90 * 32)));
+    }
+
+    #[test]
+    fn infantry_shp_facing_eight_way_remap() {
+        assert_eq!(infantry_shp_facing(0), 7);
+        assert_eq!(infantry_shp_facing(1), 6);
+        assert_eq!(infantry_shp_facing(2), 5);
+        assert_eq!(infantry_shp_facing(3), 4);
+        assert_eq!(infantry_shp_facing(4), 3);
+        assert_eq!(infantry_shp_facing(5), 2);
+        assert_eq!(infantry_shp_facing(6), 1);
+        assert_eq!(infantry_shp_facing(7), 0);
+        assert_eq!(infantry_shp_facing(8), 7);
+    }
+
+    #[test]
+    fn sequence_frame_typical_ready_and_walk() {
+        // Ready 0,1,1 — map north(0) → SHP 7 → frame 7
+        assert_eq!(sequence_frame(0, 1, 1, 0, 0, 0), 7);
+        // Ready east(2) → SHP 5
+        assert_eq!(sequence_frame(0, 1, 1, 2, 0, 0), 5);
+        // Walk 8,6,6 — north anim 3 → 8 + 7*6 + 3 = 53
+        assert_eq!(sequence_frame(8, 6, 6, 0, 3, 0), 53);
+        // Walk map facing 1 → SHP 6 → 8 + 6*6 + 0 = 44
+        assert_eq!(sequence_frame(8, 6, 6, 1, 0, 0), 44);
+    }
+
+    #[test]
+    fn sequence_frame_eight_directions_ready() {
+        let expected = [7usize, 6, 5, 4, 3, 2, 1, 0];
+        for map_facing in 0u8..8 {
+            assert_eq!(
+                sequence_frame(0, 1, 1, map_facing, 0, 0),
+                expected[map_facing as usize],
+                "map facing {map_facing}"
+            );
+        }
+    }
+
+    #[test]
+    fn sequence_frame_stride_unequal_to_frame_count() {
+        // frames=6, facing_mult=1 (not equal): north → 8 + 7*1 + 2 = 17
+        assert_eq!(sequence_frame(8, 6, 1, 0, 2, 0), 17);
+        // east → 8 + 5*1 + 0 = 13
+        assert_eq!(sequence_frame(8, 6, 1, 2, 0, 0), 13);
+    }
+
+    #[test]
+    fn sequence_frame_zero_stride_ignores_direction() {
+        assert_eq!(sequence_frame(8, 6, 0, 0, 3, 0), 11);
+        assert_eq!(sequence_frame(8, 6, 0, 2, 3, 0), 11);
+        assert_eq!(sequence_frame(8, 6, 0, 7, 0, 0), 8);
+    }
+
+    #[test]
+    fn sequence_frame_clamps_out_of_bounds() {
+        // Would be 7 without clamp; body_count=4 → 3
+        assert_eq!(sequence_frame(0, 1, 1, 0, 0, 4), 3);
+        // Overflow-safe mul/add still clamps
+        assert_eq!(sequence_frame(usize::MAX - 1, 1, 1, 0, 0, 10), 9);
+        assert_eq!(sequence_frame(0, 1, 1, 0, 0, 0), 7); // no limit
+    }
+
+    #[test]
+    fn parse_and_clamp_infantry_seq() {
+        let s = parse_seq("8,6,1");
+        assert_eq!(s.start, 8);
+        assert_eq!(s.frames, 6);
+        assert_eq!(s.facing_mult, 1);
+        let clamped = clamp_seq(s, 20);
+        // max index 8 + 1*7 + (frames-1) < 20 → room = 20-8-7 = 5
+        assert_eq!(clamped.frames, 5);
+        assert_eq!(clamped.start, 8);
+        assert_eq!(clamped.facing_mult, 1);
+
+        let ready = parse_seq("0,1,1");
+        assert_eq!(ready.facing_mult, 1);
+        let walk = parse_seq("8,6,6");
+        assert_eq!(walk.frames, 6);
+        assert_eq!(walk.facing_mult, 6);
+
+        let zero = parse_seq("4,3,0");
+        assert_eq!(zero.facing_mult, 0);
+        let clamped_zero = clamp_seq(zero, 5);
+        // start=4, frames=3 → 4+3 > 5 → frames=1
+        assert_eq!(clamped_zero.frames, 1);
+    }
+
+    #[test]
+    fn client_walk_frame_caps_at_six_when_shp_walk_is_longer() {
+        // sprite() clamps frame≤6; motion emits 1..=6. Longer SHP Walk stays truncated.
+        let cap = |f: u32| f.min(6);
+        assert_eq!(cap(0), 0);
+        assert_eq!(cap(6), 6);
+        assert_eq!(cap(7), 6);
+        assert_eq!(cap(99), 6);
+        let walk_frames = 8usize;
+        let room = clamp_seq(
+            Seq {
+                start: 0,
+                frames: walk_frames,
+                facing_mult: 1,
+            },
+            64,
+        );
+        assert_eq!(
+            room.frames, 8,
+            "art keeps authored Walk length when sheet has room"
+        );
+        let anims: Vec<usize> = (1u32..=6)
+            .map(|f| {
+                let frame = cap(f);
+                (frame as usize - 1) % room.frames
+            })
+            .collect();
+        assert_eq!(anims, vec![0, 1, 2, 3, 4, 5]);
+        assert!(!anims.contains(&6));
+        assert!(!anims.contains(&7));
+    }
+
+    #[test]
+    fn team_colors_by_side() {
+        // Campaign / unset seats: side 0 follows player_color; others keep fixed tints.
+        let none = [None; 10];
+        let grey = [240, 240, 240];
+        assert_eq!(team_rgb(0, 0, &none, grey), PLAYER_COLORS[0]);
+        assert_eq!(team_rgb(0, 3, &none, grey), PLAYER_COLORS[3]);
+        assert_eq!(team_rgb(0, 8, &none, grey), PLAYER_COLORS[0]); // wraps
+        assert_eq!(team_rgb(1, 5, &none, grey), [252, 0, 0]);
+        assert_eq!(team_rgb(2, 5, &none, grey), [164, 68, 212]);
+        assert_eq!(team_rgb(3, 5, &none, grey), grey);
+        assert_ne!(team_rgb(3, 5, &none, grey), [164, 68, 212]);
+        assert_ne!(team_rgb(3, 5, &none, grey), [252, 0, 0]);
+    }
+
+    fn test_art(rules: Ini, art_ini: Ini) -> Art {
+        let neutral_rgb = building::light_grey_rgb(&rules);
+        Art {
+            theater: theater_info("temperate"),
+            rules,
+            art_ini,
+            palette: None,
+            player_color: 0,
+            seat_colors: [None; 10],
+            map_light_intensity: 1.0,
+            pips: crate::pips::Pips::default(),
+            neutral_rgb,
+            types: HashMap::new(),
+            shapes: std::cell::RefCell::new(HashMap::new()),
+            building_plans: std::cell::RefCell::new(HashMap::new()),
+            cache: HashMap::new(),
+            order: VecDeque::new(),
+            cache_bytes: 0,
+        }
+    }
+
+    fn seed_cache(art: &mut Art) {
+        art.cache.insert(
+            "x".into(),
+            CachedSprite {
+                image: Image::new(1, 1, vec![0, 0, 0, 0]),
+                ox: 0,
+                oy: 0,
+                bytes: 4,
+            },
+        );
+        art.order.push_back("x".into());
+        art.cache_bytes = 4;
+    }
+
+    #[test]
+    fn set_player_color_updates_and_clears_cache() {
+        let mut art = test_art(Ini::default(), Ini::default());
+        seed_cache(&mut art);
+        art.set_player_color(0); // no-op
+        assert_eq!(art.cache.len(), 1);
+        art.set_player_color(2);
+        assert_eq!(art.player_color, 2);
+        assert!(art.cache.is_empty());
+        assert_eq!(art.cache_bytes, 0);
+        assert_eq!(
+            team_rgb(0, art.player_color, &art.seat_colors, art.neutral_rgb),
+            PLAYER_COLORS[2]
+        );
+    }
+
+    #[test]
+    fn set_seat_colors_2v2_and_empty_seats_bind_real_path() {
+        // 2v2 on sides 0,1,4,5 with middle/later seats empty — real team_rgb path.
+        let mut art = test_art(Ini::default(), Ini::default());
+        let mut colors = [None; 10];
+        colors[0] = Some(0);
+        colors[1] = Some(2);
+        colors[4] = Some(3);
+        colors[5] = Some(5);
+        art.set_seat_colors(colors);
+        assert_eq!(
+            team_rgb(0, art.player_color, &art.seat_colors, art.neutral_rgb),
+            PLAYER_COLORS[0]
+        );
+        assert_eq!(
+            team_rgb(1, art.player_color, &art.seat_colors, art.neutral_rgb),
+            PLAYER_COLORS[2]
+        );
+        assert_eq!(
+            team_rgb(4, art.player_color, &art.seat_colors, art.neutral_rgb),
+            PLAYER_COLORS[3]
+        );
+        assert_eq!(
+            team_rgb(5, art.player_color, &art.seat_colors, art.neutral_rgb),
+            PLAYER_COLORS[5]
+        );
+        // Empty seat / unset side keeps campaign fallback (not a remapped palette).
+        assert_eq!(
+            team_rgb(6, art.player_color, &art.seat_colors, art.neutral_rgb),
+            [164, 68, 212]
+        );
+        assert_eq!(
+            team_rgb(2, art.player_color, &art.seat_colors, art.neutral_rgb),
+            [164, 68, 212]
+        );
+        // Side 3 neutrals use LightGrey, never purple/red.
+        assert_eq!(
+            team_rgb(3, art.player_color, &art.seat_colors, art.neutral_rgb),
+            art.neutral_rgb
+        );
+        assert_eq!(art.neutral_rgb, [240, 240, 240]);
+        // Cache clears only when the table actually changes.
+        seed_cache(&mut art);
+        art.set_seat_colors(colors);
+        assert_eq!(art.cache.len(), 1);
+        colors[0] = Some(1);
+        art.set_seat_colors(colors);
+        assert!(art.cache.is_empty());
+        assert_eq!(art.cache_bytes, 0);
+        assert_eq!(
+            team_rgb(0, art.player_color, &art.seat_colors, art.neutral_rgb),
+            PLAYER_COLORS[1]
+        );
+    }
+
+    #[test]
+    fn mul_mat_identity_and_translation() {
+        let a = [1.0, 0.0, 0.0, 2.0, 0.0, 1.0, 0.0, 3.0, 0.0, 0.0, 1.0, 4.0];
+        let b = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        let r = mul_mat(&a, &b);
+        assert_eq!(r[3], 2.0);
+        assert_eq!(r[7], 3.0);
+        assert_eq!(r[11], 4.0);
+        let p = mul_mat_point(&a, 1.0, 0.0, 0.0);
+        assert_eq!(p, [3.0, 3.0, 4.0]);
+    }
+
+    #[test]
+    fn shade_top_brighter_than_down() {
+        let light = light_dir_map();
+        let top = shade(0.0, 0.0, 1.0, light, 1.0);
+        let down = shade(0.0, 0.0, -1.0, light, 1.0);
+        assert!(top > down);
+        assert!(top > AMBIENT);
+        // Negative lambert is truncated: downward face stays at ambient floor.
+        assert!((down - AMBIENT).abs() < 1e-5);
+    }
+
+    #[test]
+    fn shade_map_intensity_bright_and_dark() {
+        let light = light_dir_map();
+        let bright = shade(0.0, 0.0, 1.0, light, 1.0);
+        let dim = shade(0.0, 0.0, 1.0, light, 0.95);
+        let dark = shade(0.0, 0.0, 1.0, light, 0.5);
+        assert!(bright > dim);
+        assert!(dim > dark);
+        assert!((bright / dark - 2.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn set_map_lighting_section_defaults_and_clears_cache() {
+        let mut art = test_art(Ini::default(), Ini::default());
+        seed_cache(&mut art);
+        // No [Lighting]: field defaults Ambient=1 Ground=0.
+        art.set_map_lighting(&Ini::default());
+        assert_eq!(art.map_light_intensity, 1.0);
+        assert!(art.cache.is_empty());
+
+        seed_cache(&mut art);
+        let with_section = Ini::parse(b"[Lighting]\n").expect("ini");
+        art.set_map_lighting(&with_section);
+        // Present section, missing keys → Ambient=1 Ground=0.05.
+        assert!((art.map_light_intensity - 0.95).abs() < 1e-5);
+        assert!(art.cache.is_empty());
+
+        let custom = Ini::parse(b"[Lighting]\nAmbient=0.8\nGround=0.2\n").expect("ini");
+        art.set_map_lighting(&custom);
+        assert!((art.map_light_intensity - 0.6).abs() < 1e-5);
+        // Unit palette is never replaced by map lighting.
+        assert!(art.palette.is_none());
+    }
+
+    #[test]
+    fn vehicle_shp_facing_eight_and_thirty_two() {
+        let eight = [1usize, 2, 3, 4, 5, 6, 7, 0];
+        for map_facing in 0u8..8 {
+            assert_eq!(
+                vehicle_shp_facing(map_facing, 8),
+                eight[map_facing as usize],
+                "8-way map facing {map_facing}"
+            );
+            assert_eq!(
+                vehicle_shp_facing(map_facing, 32),
+                eight[map_facing as usize] * 4,
+                "32-way map facing {map_facing}"
+            );
+        }
+        // Independent from infantry remap.
+        assert_ne!(vehicle_shp_facing(0, 8), infantry_shp_facing(0));
+        assert_eq!(vehicle_shp_facing(8, 8), vehicle_shp_facing(0, 8));
+    }
+
+    #[test]
+    fn section_matrix_uses_scaled_hva_without_base_mul() {
+        let base = [2.0, 0.0, 0.0, 9.0, 0.0, 2.0, 0.0, 9.0, 0.0, 0.0, 2.0, 9.0];
+        let hva_row = [1.0, 0.0, 0.0, 4.0, 0.0, 1.0, 0.0, 5.0, 0.0, 0.0, 1.0, 6.0];
+        let section = Section {
+            name: "body".into(),
+            size: [1, 1, 1],
+            min: [0.0, 0.0, 0.0],
+            max: [1.0, 1.0, 1.0],
+            scale: 0.5,
+            transform: base,
+            normals_mode: 2,
+            voxels: Vec::new(),
+        };
+        let part = VxlPart {
+            sections: vec![section.clone()],
+            hva: Some(Hva {
+                names: vec!["body".into()],
+                frames: vec![vec![hva_row]],
+            }),
+        };
+        let got = section_matrix(&part, &part.sections[0], 0, 0);
+        let expect = scale_hva_translation(hva_row, 0.5);
+        assert_eq!(got, expect);
+        // Must not be mul(hva, base).
+        assert_ne!(got, mul_mat(&expect, &base));
+        // Missing HVA falls back to section base.
+        let no_hva = VxlPart {
+            sections: vec![section.clone()],
+            hva: None,
+        };
+        assert_eq!(section_matrix(&no_hva, &no_hva.sections[0], 0, 0), base);
+    }
+
+    #[test]
+    fn light_dir_maps_world_y_up_to_rust_map_axes() {
+        let d = light_dir_map();
+        let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        assert!((len - 1.0).abs() < 1e-5);
+        // (X,Y-up,Z)=LIGHT_WORLD → map (X,Z,Y); Z component is former world Y.
+        assert!(d[2] > 0.0);
+        assert!(d[0] < 0.0);
+    }
+
+    #[test]
+    fn normals_mode_counts() {
+        assert_eq!(decoded_normals(1).len(), 16 * 3);
+        assert_eq!(decoded_normals(2).len(), 36 * 3);
+        assert_eq!(decoded_normals(4).len(), 244 * 3);
+        assert!(normals_for(0).is_none());
+        assert!(normals_for(9).is_none());
+    }
+
+    #[test]
+    fn theater_defaults_and_snow() {
+        let t = theater_info("SNOW");
+        assert_eq!(t.ext, ".sno");
+        assert_eq!(t.new_theater, 'a');
+        assert_eq!(t.unit_pal, "unitsno.pal");
+        let d = theater_info("nope");
+        assert_eq!(d.ext, ".tem");
+        assert_eq!(d.unit_pal, "unittem.pal");
+        assert_eq!(d.new_theater, 't');
+    }
+
+    #[test]
+    fn priority_mcv_mtnk_e1_kinds_and_rules_image() {
+        assert_eq!(kind_hint_for_priority("MCV"), KIND_VEHICLE);
+        assert_eq!(kind_hint_for_priority("AMCV"), KIND_VEHICLE);
+        assert_eq!(kind_hint_for_priority("MTNK"), KIND_VEHICLE);
+        assert_eq!(kind_hint_for_priority("GTNK"), KIND_VEHICLE);
+        assert_eq!(kind_hint_for_priority("E1"), KIND_INFANTRY);
+        assert_eq!(kind_hint_for_priority("GI"), KIND_INFANTRY);
+        assert_eq!(kind_hint_for_priority("GACNST"), KIND_BUILDING);
+        assert!(PRIORITY_TYPES.contains(&"MCV"));
+        assert!(PRIORITY_TYPES.contains(&"MTNK"));
+        assert!(PRIORITY_TYPES.contains(&"E1"));
+
+        let rules = Ini::parse(
+            b"[E1]\nImage=GI\n[GI]\nStrength=125\n[MTNK]\nImage=GTNK\n[GTNK]\nStrength=300\n[MCV]\nImage=AMCV\n[AMCV]\nStrength=1000\n",
+        )
+        .expect("rules");
+        assert_eq!(resolve_rules_image(&rules, "E1"), "GI");
+        assert_eq!(resolve_rules_image(&rules, "MTNK"), "GTNK");
+        assert_eq!(resolve_rules_image(&rules, "MCV"), "AMCV");
+        assert_eq!(resolve_rules_image(&rules, "GI"), "GI");
+    }
+
+    #[test]
+    fn theater_unit_palette_names() {
+        assert_eq!(theater_info("temperate").unit_pal, "unittem.pal");
+        assert_eq!(theater_info("snow").unit_pal, "unitsno.pal");
+        assert_eq!(theater_info("urban").unit_pal, "uniturb.pal");
+        assert_eq!(theater_info("desert").unit_pal, "unitdes.pal");
+    }
+
+    #[test]
+    fn building_shape_reads_foundation_and_height() {
+        let rules = Ini::parse(
+            b"[BuildingTypes]\n0=GACNST\n1=NACNST\n2=YACNST\n3=GAPOWR\n\
+[GACNST]\nImage=GACNST\n[NACNST]\nImage=NACNST\n[YACNST]\nImage=YACNST\n[GAPOWR]\nImage=GAPOWR\n",
+        )
+        .expect("rules");
+        let art_ini = Ini::parse(
+            b"[GACNST]\nFoundation=4x4\nHeight=4\n\
+[NACNST]\nFoundation=4x4\nHeight=6\n\
+[YACNST]\nFoundation=4x4\nHeight=4\n\
+[GAPOWR]\nFoundation=2x2\nHeight=4\n",
+        )
+        .expect("art");
+        let art = test_art(rules, art_ini);
+        assert_eq!(art.building_shape("GACNST"), (4, 4, 4));
+        assert_eq!(art.building_shape("NACNST"), (4, 4, 6));
+        assert_eq!(art.building_shape("YACNST"), (4, 4, 4));
+        assert_eq!(art.building_shape("GAPOWR"), (2, 2, 4));
+        // Cache hit returns the same triple.
+        assert_eq!(art.building_shape("gacnst"), (4, 4, 4));
+    }
+
+    #[test]
+    fn building_shape_image_redirect_and_fallbacks() {
+        let rules = Ini::parse(b"[ALIAS]\nImage=REALBLD\n[FLAT]\nImage=FLAT\n").expect("rules");
+        let art_ini =
+            Ini::parse(b"[REALBLD]\nFoundation=3x2\nHeight=5\n[FLAT]\nFoundation=2x1\nHeight=0\n")
+                .expect("art");
+        let art = test_art(rules, art_ini);
+        assert_eq!(art.building_shape("ALIAS"), (3, 2, 5));
+        // Explicit Height=0 is legal and kept.
+        assert_eq!(art.building_shape("FLAT"), (2, 1, 0));
+        // Missing / synthetic → 1x1 H0.
+        assert_eq!(art.building_shape("MISSING"), (1, 1, 0));
+        assert_eq!(art.building_shape("BASE"), (1, 1, 0));
+        assert_eq!(art.building_shape(""), (1, 1, 0));
+        // Out-of-range foundation → 1×1; Height still applies.
+        let bad = Ini::parse(b"[WIDE]\nFoundation=13x2\nHeight=3\n").expect("art");
+        let art_bad = test_art(Ini::default(), bad);
+        assert_eq!(art_bad.building_shape("WIDE"), (1, 1, 3));
+    }
+
+    #[test]
+    fn building_sprite_centers_on_first_cell_top() {
+        // pose-(0,15) is the diamond top; sheet centered there.
+        assert_eq!(building_sprite_offset(40, 48), (-20, -24 - BUILDING_TOP_DY));
+        assert_eq!(building_sprite_offset(1, 1), (0, 0 - BUILDING_TOP_DY));
+        assert_eq!(BUILDING_TOP_DY, 15);
+    }
+
+    #[test]
+    fn infantry_shp_centers_on_full_sheet() {
+        // GI sheet-style: foot at canvas center, not 3/4 height (avoids floating feet).
+        assert_eq!(shp_sprite_offset(ShpAnchor::Infantry, 40, 48), (-20, -24));
+        assert_eq!(shp_sprite_offset(ShpAnchor::Infantry, 1, 1), (0, 0));
+        assert_eq!(shp_sprite_offset(ShpAnchor::Infantry, 33, 41), (-16, -20));
+        // Odd sizes use truncating /2 (same as width/height integer center).
+        assert_ne!(
+            shp_sprite_offset(ShpAnchor::Infantry, 40, 48),
+            shp_sprite_offset(ShpAnchor::Vehicle, 40, 48)
+        );
+    }
+
+    #[test]
+    fn vehicle_and_building_shp_anchors_unchanged() {
+        assert_eq!(shp_sprite_offset(ShpAnchor::Vehicle, 40, 48), (-20, -36));
+        assert_eq!(shp_sprite_offset(ShpAnchor::Vehicle, 1, 1), (0, 0));
+        assert_eq!(
+            shp_sprite_offset(ShpAnchor::Building, 40, 48),
+            building_sprite_offset(40, 48)
+        );
+        assert_eq!(
+            shp_sprite_offset(ShpAnchor::Building, 1, 1),
+            building_sprite_offset(1, 1)
+        );
+    }
+
+    #[test]
+    fn parse_building_foundation_and_height_bounds() {
+        assert_eq!(parse_building_foundation(Some("4x4")), Some((4, 4)));
+        assert_eq!(parse_building_foundation(Some(" 2 x 3 ")), Some((2, 3)));
+        assert_eq!(parse_building_foundation(Some("0x2")), None);
+        assert_eq!(parse_building_foundation(Some("wide")), None);
+        assert_eq!(parse_building_height(Some("0")), 0);
+        assert_eq!(parse_building_height(Some("6")), 6);
+        assert_eq!(parse_building_height(None), 0);
+        assert_eq!(parse_building_height(Some("-3")), 0);
+        assert_eq!(parse_building_height(Some("999")), HEIGHT_MAX);
+    }
+}

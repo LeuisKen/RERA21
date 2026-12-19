@@ -1,0 +1,6095 @@
+//! Real tech-tree construction / production for one battle session.
+//! Wired as `battle::factory` by the integrator; calls sim placement/economy APIs directly.
+
+mod billing;
+mod exit;
+mod naval;
+mod queues;
+
+use serde::Serialize;
+use std::collections::{HashMap, VecDeque};
+
+use self::billing::Billing;
+use self::exit::{WarExit, register_apron_if_needed, spawn_via_war_factory};
+use self::naval::{
+    MOBILITY_WATER, adjacent_to_own, find_factory_anchor, is_shipyard, is_war_factory,
+    needs_shipyard,
+};
+
+pub(super) use self::exit::register_starting_aprons;
+use self::queues::{
+    Q_DEFENSES, Q_INFANTRY, Q_LAND, Q_NAVAL, Q_STRUCTURES, QUEUE_COUNT, TabQueue, hud_tab,
+    job_to_current, project_current, queue_capacity as fifo_capacity,
+};
+use super::{Battle, Rules, Techno, Unit, UnitMeta, configure_techno};
+use crate::rules::faction_owns;
+
+#[cfg(test)]
+use self::naval::rects_within;
+
+const SIDE_PLAYER: u8 = 0;
+const KIND_INFANTRY: u8 = 0;
+const KIND_VEHICLE: u8 = 1;
+const KIND_BUILDING: u8 = 2;
+
+pub(super) const TAB_STRUCTURES: u8 = 0;
+pub(super) const TAB_DEFENSES: u8 = 1;
+pub(super) const TAB_INFANTRY: u8 = 2;
+pub(super) const TAB_VEHICLES: u8 = 3;
+
+const FACTORY_BUILDING: &str = "BuildingType";
+const FACTORY_INFANTRY: &str = "InfantryType";
+const FACTORY_UNIT: &str = "UnitType";
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Sidebar production card (snapshot `catalog[]` entry).
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Card {
+    pub type_id: String,
+    pub kind: u8,
+    pub tab: u8,
+    pub cost: u32,
+    pub ticks: u32,
+    pub w: i32,
+    pub h: i32,
+    pub enabled: bool,
+    /// Water-bound buildings expose placement adjacency for the UI.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub water_bound: bool,
+    /// Placement adjacency cells; omitted when land default `1`.
+    #[serde(default, skip_serializing_if = "is_default_land_adjacent")]
+    pub adjacent: i32,
+}
+
+fn is_default_land_adjacent(value: &i32) -> bool {
+    *value == 1
+}
+
+/// In-progress or ready production (snapshot `current`).
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Current {
+    pub type_id: String,
+    pub remaining: u32,
+    pub total: u32,
+    pub ready: bool,
+    pub w: i32,
+    pub h: i32,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub water_bound: bool,
+    #[serde(default, skip_serializing_if = "is_default_land_adjacent")]
+    pub adjacent: i32,
+}
+
+/// One non-empty production tab for snapshot `queues`.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueView {
+    pub tab: u8,
+    pub head: Current,
+    pub paused: bool,
+    pub items: Vec<String>,
+}
+
+/// Power bar totals (snapshot `power`).
+#[derive(Debug, Clone, Serialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct Power {
+    pub output: i32,
+    pub drain: i32,
+}
+
+#[derive(Clone)]
+pub(super) struct Job {
+    type_id: String,
+    kind: u8,
+    cost: u32,
+    remaining: u32,
+    total: u32,
+    ready: bool,
+    w: i32,
+    h: i32,
+    water_bound: bool,
+    adjacent: i32,
+    /// Progressive charge state when `Rules.build_rate` is present; unused on compat path.
+    billing: Billing,
+}
+
+/// Faction-scoped build/produce state with independent production FIFOs.
+/// HUD still exposes four tabs; vehicle land/naval share tab 3 as two QueueViews.
+pub(super) struct Factory {
+    faction: u8,
+    catalog: Vec<Card>,
+    /// Production FIFOs: structures, defenses, infantry, land vehicles, naval.
+    tabs: [TabQueue; QUEUE_COUNT],
+    /// Parallel to `catalog`: production queue index (not HUD tab).
+    prod_queue: Vec<u8>,
+    power: Power,
+    /// Sorted owned ready building type ids; rebuilt only when `owned_idx` changes.
+    owned_sig: Vec<String>,
+    /// Stable `Techno.index` signature for ready own buildings (deduped).
+    owned_idx: Vec<u16>,
+    /// Reused each scan; compared to `owned_idx` before any String rebuild.
+    owned_idx_scratch: Vec<u16>,
+    /// Living player vehicle matches `Rules.proc_alternate` (PROC only; not a building unlock).
+    proc_alt: bool,
+    /// Own producer counts from the last world scan (includes buildup; affects T).
+    producers: ProducerCounts,
+    /// Stall flag for half-speed construction under low power (shared across queues).
+    low_power_skip: bool,
+    /// Prereq / factory gates aligned with `catalog` indices (no hot-path String keys).
+    gate_ok: Vec<bool>,
+    /// Cached `Rules.queue_capacity` for infantry/vehicle queues (default 30).
+    queue_capacity: usize,
+    /// Refunds from factory-loss purge deferred until a `&mut Battle` call.
+    pending_refund: u32,
+    /// True when `Rules.build_rate` is Some — progressive charge, no upfront spend.
+    progressive: bool,
+}
+
+impl Default for Factory {
+    fn default() -> Self {
+        Self {
+            faction: 0,
+            catalog: Vec::new(),
+            tabs: Default::default(),
+            prod_queue: Vec::new(),
+            power: Power::default(),
+            owned_sig: Vec::new(),
+            owned_idx: Vec::new(),
+            owned_idx_scratch: Vec::new(),
+            proc_alt: false,
+            producers: ProducerCounts::default(),
+            low_power_skip: false,
+            gate_ok: Vec::new(),
+            queue_capacity: 30,
+            pending_refund: 0,
+            progressive: false,
+        }
+    }
+}
+
+impl Factory {
+    pub(super) fn new(faction: u8) -> Self {
+        Self {
+            faction: faction.min(2),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn view(&self) -> (Vec<Card>, Option<Current>, Power) {
+        let current = project_current(&self.tabs).map(|(_, job)| job_to_current(job));
+        (self.catalog.clone(), current, self.power.clone())
+    }
+
+    pub(super) fn queues(&self) -> Vec<QueueView> {
+        let mut out = Vec::new();
+        // Land (Q_LAND) before naval (Q_NAVAL); both report HUD tab 3.
+        for (qi, queue) in self.tabs.iter().enumerate() {
+            let Some(head) = queue.head() else {
+                continue;
+            };
+            out.push(QueueView {
+                tab: hud_tab(qi),
+                head: job_to_current(head),
+                paused: queue.paused,
+                items: queue.items.iter().map(|j| j.type_id.clone()).collect(),
+            });
+        }
+        out
+    }
+
+    /// True when grid power covers drain (`output >= drain`). Does not touch catalog.
+    pub(super) fn control_powered(&self) -> bool {
+        self.power.output >= self.power.drain
+    }
+
+    pub(super) fn refresh(&mut self, b: &Battle, rules: &Rules, meta: &HashMap<u32, UnitMeta>) {
+        self.queue_capacity = rules.queue_capacity;
+        self.progressive = rules.build_rate.is_some();
+        let scan = self.scan_world(b, rules, meta);
+        let owned_changed = scan.owned_changed;
+        let proc_changed = scan.proc_alt != self.proc_alt;
+        let producers_changed = scan.producers != self.producers;
+        let power_changed = scan.power != self.power;
+        self.power = scan.power;
+        self.producers = scan.producers;
+        self.proc_alt = scan.proc_alt;
+        if owned_changed || proc_changed || self.catalog.is_empty() {
+            if owned_changed || self.catalog.is_empty() {
+                // Rebuild already charges with the just-scanned producers / power.
+                self.rebuild_catalog(rules);
+            } else if self.progressive && (producers_changed || power_changed) {
+                // PROC/gates path without owned-type rebuild must still apply new speed.
+                self.sync_catalog_ticks(rules);
+            }
+            self.recompute_gates(rules);
+            self.pending_refund = self
+                .pending_refund
+                .saturating_add(self.purge_orphaned(rules));
+        } else if self.progressive && (producers_changed || power_changed) {
+            // Same owned types can still change producer counts (dual yards / buildup) or power.
+            self.sync_catalog_ticks(rules);
+        }
+        self.apply_enabled(b);
+    }
+
+    pub(super) fn build(&mut self, b: &mut Battle, type_id: &str) -> Result<(), &'static str> {
+        self.flush_refund(b);
+        let (card, qi) = {
+            let idx = self
+                .catalog
+                .iter()
+                .position(|c| eq_id(&c.type_id, type_id))
+                .ok_or("invalid_type")?;
+            let qi = self
+                .prod_queue
+                .get(idx)
+                .copied()
+                .map(|q| q as usize)
+                .filter(|q| *q < QUEUE_COUNT)
+                .ok_or("invalid_type")?;
+            (self.catalog[idx].clone(), qi)
+        };
+        // Paused head of the same type: resume without charging (even if full / poor).
+        if self.tabs[qi].paused {
+            if let Some(head) = self.tabs[qi].head() {
+                if eq_id(&head.type_id, type_id) {
+                    self.tabs[qi].paused = false;
+                    self.apply_enabled(b);
+                    return Ok(());
+                }
+            }
+        }
+        let cap = fifo_capacity(qi, self.queue_capacity);
+        if self.tabs[qi].len() >= cap {
+            return Err("busy");
+        }
+        if !card.enabled {
+            return Err("disabled");
+        }
+        if !self.progressive {
+            // TODO(compat): bare rules without BuildSpeed keep full upfront charge;
+            // replace when progressive build_rate is always present for material rules.
+            if !b.spend(card.cost) {
+                return Err("no_credits");
+            }
+        }
+        self.tabs[qi].items.push_back(Job {
+            type_id: card.type_id,
+            kind: card.kind,
+            cost: card.cost,
+            remaining: card.ticks,
+            total: card.ticks,
+            ready: false,
+            w: card.w,
+            h: card.h,
+            water_bound: card.water_bound,
+            adjacent: card.adjacent,
+            billing: Billing::default(),
+        });
+        self.apply_enabled(b);
+        Ok(())
+    }
+
+    pub(super) fn pause_build(&mut self, type_id: &str) -> Result<(), &'static str> {
+        let qi = self.queue_of_type(type_id).ok_or("invalid_type")?;
+        let queue = &mut self.tabs[qi];
+        let head = queue.head().ok_or("empty_queue")?;
+        if !eq_id(&head.type_id, type_id) {
+            return Err("empty_queue");
+        }
+        if head.ready {
+            return Err("not_ready");
+        }
+        queue.paused = true;
+        Ok(())
+    }
+
+    pub(super) fn cancel(&mut self, b: &mut Battle) -> Result<(), &'static str> {
+        self.flush_refund(b);
+        let qi = project_current(&self.tabs)
+            .map(|(t, _)| t as usize)
+            .ok_or("empty_queue")?;
+        let job = self.tabs[qi].items.pop_front().ok_or("empty_queue")?;
+        b.grant(self.refund_for(&job));
+        self.tabs[qi].paused = false;
+        if self.tabs.iter().all(|q| q.is_empty()) {
+            self.low_power_skip = false;
+        }
+        self.apply_enabled(b);
+        Ok(())
+    }
+
+    pub(super) fn cancel_type(
+        &mut self,
+        b: &mut Battle,
+        type_id: &str,
+    ) -> Result<(), &'static str> {
+        self.flush_refund(b);
+        let qi = self.queue_of_type(type_id).ok_or("invalid_type")?;
+        let (job, was_head) = {
+            let queue = &mut self.tabs[qi];
+            let idx = queue
+                .items
+                .iter()
+                .rposition(|j| eq_id(&j.type_id, type_id))
+                .ok_or("empty_queue")?;
+            let was_head = idx == 0;
+            let job = queue.items.remove(idx).ok_or("empty_queue")?;
+            (job, was_head)
+        };
+        b.grant(self.refund_for(&job));
+        if was_head {
+            self.tabs[qi].paused = false;
+        }
+        if self.tabs.iter().all(|q| q.is_empty()) {
+            self.low_power_skip = false;
+        }
+        self.apply_enabled(b);
+        Ok(())
+    }
+
+    pub(super) fn tick(
+        &mut self,
+        b: &mut Battle,
+        rules: &Rules,
+        meta: &mut HashMap<u32, UnitMeta>,
+        next_id: &mut u32,
+    ) {
+        // Idle frames still need power / ownership / credit gates (destroy, income, base).
+        // Catalog rebuilds on owned_sig change; progressive T syncs on producer/power change.
+        self.refresh(b, rules, meta);
+        self.flush_refund(b);
+        let any_active = self
+            .tabs
+            .iter()
+            .any(|q| q.head().map(|j| !j.ready && !q.paused).unwrap_or(false));
+        if !any_active {
+            return;
+        }
+        if self.progressive {
+            // Low power is folded into cached catalog T; do not skip alternate ticks.
+            // Land (Q_LAND) charges before naval (Q_NAVAL) on the shared balance.
+            for qi in 0..QUEUE_COUNT {
+                self.advance_tab_billed(b, rules, meta, next_id, qi);
+            }
+            return;
+        }
+        // TODO(compat): bare rules without BuildSpeed keep alternate-tick low-power stall.
+        let powered = self.control_powered();
+        let advance = if !powered {
+            self.low_power_skip = !self.low_power_skip;
+            !self.low_power_skip
+        } else {
+            self.low_power_skip = false;
+            true
+        };
+        if !advance {
+            return;
+        }
+        for qi in 0..QUEUE_COUNT {
+            self.advance_tab(b, rules, meta, next_id, qi);
+        }
+    }
+
+    pub(super) fn place(
+        &mut self,
+        b: &mut Battle,
+        rules: &Rules,
+        meta: &mut HashMap<u32, UnitMeta>,
+        next_id: &mut u32,
+        x: i32,
+        y: i32,
+    ) -> Result<(), &'static str> {
+        self.flush_refund(b);
+        let (qi, job) = {
+            let (qi, job) = project_current(&self.tabs).ok_or("empty_queue")?;
+            if job.kind != KIND_BUILDING || !job.ready {
+                return Err("not_ready");
+            }
+            (qi as usize, job.clone())
+        };
+        commit_place(b, rules, meta, next_id, (x, y), &job)?;
+        let _ = self.tabs[qi].items.pop_front();
+        self.tabs[qi].paused = false;
+        if self.tabs.iter().all(|q| q.is_empty()) {
+            self.low_power_skip = false;
+        }
+        self.refresh(b, rules, meta);
+        self.flush_refund(b);
+        Ok(())
+    }
+
+    pub(super) fn place_type(
+        &mut self,
+        b: &mut Battle,
+        rules: &Rules,
+        meta: &mut HashMap<u32, UnitMeta>,
+        next_id: &mut u32,
+        cell: (i32, i32),
+        type_id: &str,
+    ) -> Result<(), &'static str> {
+        self.flush_refund(b);
+        let qi = self.queue_of_type(type_id).ok_or("invalid_type")?;
+        let job = {
+            let head = self.tabs[qi].head().ok_or("empty_queue")?;
+            if !eq_id(&head.type_id, type_id) {
+                return Err("empty_queue");
+            }
+            if head.kind != KIND_BUILDING || !head.ready {
+                return Err("not_ready");
+            }
+            head.clone()
+        };
+        commit_place(b, rules, meta, next_id, cell, &job)?;
+        let _ = self.tabs[qi].items.pop_front();
+        self.tabs[qi].paused = false;
+        if self.tabs.iter().all(|q| q.is_empty()) {
+            self.low_power_skip = false;
+        }
+        self.refresh(b, rules, meta);
+        self.flush_refund(b);
+        Ok(())
+    }
+
+    pub(super) fn sell(
+        &mut self,
+        b: &mut Battle,
+        rules: &Rules,
+        meta: &mut HashMap<u32, UnitMeta>,
+        id: u32,
+    ) -> Result<(), &'static str> {
+        self.flush_refund(b);
+        let unit = b
+            .units()
+            .iter()
+            .find(|u| u.id == id)
+            .copied()
+            .ok_or("invalid_target")?;
+        if unit.side != SIDE_PLAYER || unit.hp <= 0 || unit.kind != KIND_BUILDING {
+            return Err("invalid_target");
+        }
+        let type_id = meta
+            .get(&id)
+            .and_then(|m| m.type_id.clone())
+            .ok_or("invalid_target")?;
+        let cost = rules.get(&type_id).map(|t| t.cost).unwrap_or(0);
+        if !b.remove_structure(id) {
+            return Err("invalid_target");
+        }
+        meta.remove(&id);
+        b.grant(cost / 2);
+        self.refresh(b, rules, meta);
+        self.flush_refund(b);
+        Ok(())
+    }
+
+    fn advance_tab(
+        &mut self,
+        b: &mut Battle,
+        rules: &Rules,
+        meta: &mut HashMap<u32, UnitMeta>,
+        next_id: &mut u32,
+        tab: usize,
+    ) {
+        if self.tabs[tab].paused {
+            return;
+        }
+        {
+            let Some(job) = self.tabs[tab].head_mut() else {
+                return;
+            };
+            if job.ready {
+                return;
+            }
+            if job.remaining > 0 {
+                job.remaining -= 1;
+            }
+            if job.remaining > 0 {
+                return;
+            }
+            if job.kind == KIND_BUILDING {
+                job.ready = true;
+                return;
+            }
+        }
+        // Mobile units exit beside their factory; keep the head on failure for retry.
+        // Only the type id is needed — do not clone the whole Job on each attempt.
+        let type_id = match self.tabs[tab].head() {
+            Some(job) => job.type_id.clone(),
+            None => return,
+        };
+        if spawn_mobile(b, rules, meta, next_id, &type_id).is_ok() {
+            let _ = self.tabs[tab].items.pop_front();
+            self.tabs[tab].paused = false;
+            self.apply_enabled(b);
+        }
+    }
+
+    /// Progressive path: charge from live credits each tick; ready only when fully paid.
+    /// Uses catalog-cached T from the last producer/power sync — never rescans units here.
+    fn advance_tab_billed(
+        &mut self,
+        b: &mut Battle,
+        rules: &Rules,
+        meta: &mut HashMap<u32, UnitMeta>,
+        next_id: &mut u32,
+        tab: usize,
+    ) {
+        if self.tabs[tab].paused {
+            return;
+        }
+        if rules.build_rate.is_none() {
+            return;
+        }
+        // Resolve cached T before mutably borrowing the job (tabs vs catalog).
+        let charge_ticks = match self.tabs[tab].head() {
+            Some(job) if !job.ready => self
+                .catalog
+                .iter()
+                .find(|c| eq_id(&c.type_id, &job.type_id))
+                .map(|c| c.ticks)
+                .unwrap_or(job.total),
+            Some(_) => return,
+            None => return,
+        };
+        let type_id = {
+            let Some(job) = self.tabs[tab].head_mut() else {
+                return;
+            };
+            if job.ready {
+                return;
+            }
+            let charge = job.billing.advance(job.cost, charge_ticks, b.credits());
+            if charge > 0 {
+                let _ = b.spend(charge);
+            }
+            // Update HUD totals from cached T; billing paid/rem are not reset when T changes.
+            job.total = charge_ticks;
+            job.remaining = job.billing.remaining(job.cost, charge_ticks);
+            if !job.billing.ready(job.cost) {
+                return;
+            }
+            job.remaining = 0;
+            if job.kind == KIND_BUILDING {
+                job.ready = true;
+                return;
+            }
+            job.type_id.clone()
+        };
+        // Mobile units exit beside their factory; keep the head on failure for retry.
+        // Billing already complete — retry must not charge again (advance no-ops when ready).
+        if spawn_mobile(b, rules, meta, next_id, &type_id).is_ok() {
+            let _ = self.tabs[tab].items.pop_front();
+            self.tabs[tab].paused = false;
+            self.apply_enabled(b);
+        }
+    }
+
+    fn refund_for(&self, job: &Job) -> u32 {
+        if self.progressive {
+            job.billing.paid()
+        } else {
+            job.cost
+        }
+    }
+
+    fn queue_of_type(&self, type_id: &str) -> Option<usize> {
+        self.catalog
+            .iter()
+            .position(|c| eq_id(&c.type_id, type_id))
+            .and_then(|i| self.prod_queue.get(i).copied())
+            .map(|q| q as usize)
+            .filter(|q| *q < QUEUE_COUNT)
+    }
+
+    fn flush_refund(&mut self, b: &mut Battle) {
+        if self.pending_refund > 0 {
+            b.grant(self.pending_refund);
+            self.pending_refund = 0;
+        }
+    }
+
+    /// Drop queued jobs that fail `gate_ok` (lost factory or required prereq).
+    /// Refunds paid only; head removal clears pause, tail-only removal leaves head pause.
+    fn purge_orphaned(&mut self, _rules: &Rules) -> u32 {
+        let mut refund = 0u32;
+        for qi in 0..QUEUE_COUNT {
+            refund = refund.saturating_add(self.purge_failed_gates(qi));
+        }
+        refund
+    }
+
+    /// Keep jobs whose catalog gate is still true; refund paid credits for the rest.
+    fn purge_failed_gates(&mut self, tab: usize) -> u32 {
+        if self.tabs[tab].is_empty() {
+            return 0;
+        }
+        let old_head = self.tabs[tab].head().map(|j| j.type_id.clone());
+        let mut refund = 0u32;
+        let mut kept = VecDeque::new();
+        while let Some(job) = self.tabs[tab].items.pop_front() {
+            if self.gate_allows(&job.type_id) {
+                kept.push_back(job);
+            } else {
+                refund = refund.saturating_add(self.refund_for(&job));
+            }
+        }
+        self.tabs[tab].items = kept;
+        let new_head = self.tabs[tab].head().map(|j| j.type_id.clone());
+        // Head gone or replaced → clear pause; tail-only drop keeps head pause/progress.
+        if old_head != new_head {
+            self.tabs[tab].paused = false;
+        }
+        refund
+    }
+
+    fn gate_allows(&self, type_id: &str) -> bool {
+        self.catalog
+            .iter()
+            .position(|c| eq_id(&c.type_id, type_id))
+            .and_then(|i| self.gate_ok.get(i).copied())
+            .unwrap_or(false)
+    }
+
+    fn rebuild_catalog(&mut self, rules: &Rules) {
+        let producers = self.producers;
+        let mut cards = Vec::new();
+        let mut queues = Vec::new();
+        for &type_id in allowlist(self.faction) {
+            let Some(techno) = rules.get(type_id) else {
+                continue;
+            };
+            if !faction_owns(self.faction, techno) {
+                continue;
+            }
+            if techno.tech_level < 0 || techno.tech_level > 10 {
+                continue;
+            }
+            let (w, h) = techno_foundation(techno);
+            let tab = tab_for(techno);
+            let qi = prod_queue_for(techno);
+            let ticks = catalog_charge_ticks(
+                rules,
+                techno,
+                &producers,
+                self.power.output,
+                self.power.drain,
+            );
+            cards.push(Card {
+                type_id: techno.id.clone(),
+                kind: techno.kind.min(2),
+                tab,
+                cost: techno.cost,
+                ticks,
+                w,
+                h,
+                enabled: false,
+                water_bound: techno.water_bound,
+                adjacent: techno.adjacent,
+            });
+            queues.push(qi);
+        }
+        // Keep prod_queue aligned after stable type_id sort.
+        let mut paired: Vec<(Card, u8)> = cards.into_iter().zip(queues).collect();
+        paired.sort_by(|a, b| a.0.type_id.cmp(&b.0.type_id));
+        self.catalog = paired.iter().map(|(c, _)| c.clone()).collect();
+        self.prod_queue = paired.into_iter().map(|(_, q)| q).collect();
+    }
+
+    fn sync_catalog_ticks(&mut self, rules: &Rules) {
+        let producers = self.producers;
+        let output = self.power.output;
+        let drain = self.power.drain;
+        for card in &mut self.catalog {
+            let Some(techno) = rules.get(&card.type_id) else {
+                continue;
+            };
+            card.ticks = catalog_charge_ticks(rules, techno, &producers, output, drain);
+        }
+    }
+
+    fn recompute_gates(&mut self, rules: &Rules) {
+        self.gate_ok.clear();
+        self.gate_ok.reserve(self.catalog.len());
+        for card in &self.catalog {
+            let ok = match rules.get(&card.type_id) {
+                Some(techno) => {
+                    has_factory_for(&self.owned_sig, rules, techno)
+                        && meets_prerequisites_with_proc(&self.owned_sig, techno, self.proc_alt)
+                }
+                None => false,
+            };
+            self.gate_ok.push(ok);
+        }
+    }
+
+    fn apply_enabled(&mut self, b: &Battle) {
+        let credits = b.credits();
+        let cap = self.queue_capacity;
+        let full = [
+            self.tabs[0].len() >= fifo_capacity(0, cap),
+            self.tabs[1].len() >= fifo_capacity(1, cap),
+            self.tabs[2].len() >= fifo_capacity(2, cap),
+            self.tabs[3].len() >= fifo_capacity(3, cap),
+            self.tabs[4].len() >= fifo_capacity(4, cap),
+        ];
+        for (i, card) in self.catalog.iter_mut().enumerate() {
+            let gated = self.gate_ok.get(i).copied().unwrap_or(false);
+            let qi = self.prod_queue.get(i).copied().unwrap_or(0) as usize;
+            let queue_full = full.get(qi).copied().unwrap_or(true);
+            // Progressive path: enqueue without full-balance gate; charge happens per tick.
+            let funded = self.progressive || credits >= card.cost;
+            card.enabled = gated && !queue_full && funded;
+        }
+    }
+}
+
+fn allowlist(faction: u8) -> &'static [&'static str] {
+    match faction {
+        1 => &[
+            // Soviet structures / defenses / tech (NAHAND not NABRCK; NARADR keeps).
+            "NAPOWR",
+            "NAHAND",
+            "NAREFN",
+            "NAWEAP",
+            "NAYARD",
+            "NARADR",
+            "NATECH",
+            "NADEPT",
+            "NALASR",
+            "NAFLAK",
+            "TESLA",
+            "NANRCT",
+            // Infantry / vehicles / naval (HTK = Flak Track transport when rules define it).
+            "E2",
+            "CONS",
+            "SENGINEER",
+            "SHK",
+            "FLAKT",
+            "DOG",
+            "BORIS",
+            "HTNK",
+            "HARV",
+            "HTK",
+            "SMCV",
+            "APOC",
+            "SUB",
+            "SQD",
+            "HYD",
+            "DRED",
+            "SAPC",
+        ],
+        2 => &[
+            // Yuri radar is NAPSIS, not YARADR. YAPSYT = Psychic Tower (3×3 defense).
+            // Mind-control / engineer appear only when rules define them (no invented ids).
+            "YAPOWR",
+            "YABRCK",
+            "YAREFN",
+            "YAWEAP",
+            "YAYARD",
+            "NAPSIS",
+            "YATECH",
+            "YADEPT",
+            "YAPSIE",
+            "YAPSYT",
+            "YAGGUN",
+            "YAGRND",
+            "INIT",
+            "YENGINEER",
+            "YURI",
+            "YURIPR",
+            "BRUTE",
+            "VIRUS",
+            "LTNK",
+            "SMIN",
+            "MIND",
+            "YTNK",
+            "PCV",
+            "BSUB",
+            "YHVR",
+        ],
+        _ => &[
+            // Allied radar is GAAIRC, not GARADR. FV=IFV, BFRT=Battle Fortress when defined.
+            "GAPOWR", "GAPILE", "GAREFN", "GAWEAP", "GAYARD", "GAAIRC", "GATECH", "GADEPT",
+            "GAPILL", "NASAM", "ATESLA", "E1", "ENGINEER", "GGI", "ADOG", "GHOST", "JUMPJET",
+            "TANY", "MTNK", "CMIN", "FV", "BFRT", "AMCV", "SREF", "MGTK", "DEST", "AEGIS", "DLPH",
+            "CARRIER", "LCRF",
+        ],
+    }
+}
+
+fn tab_for(techno: &Techno) -> u8 {
+    match techno.kind {
+        KIND_INFANTRY => TAB_INFANTRY,
+        KIND_VEHICLE => TAB_VEHICLES,
+        KIND_BUILDING => {
+            if eq_id(&techno.build_cat, "Combat") {
+                TAB_DEFENSES
+            } else {
+                TAB_STRUCTURES
+            }
+        }
+        _ => TAB_STRUCTURES,
+    }
+}
+
+/// Production FIFO index from resolved naval rules (not type-id hardcodes).
+fn prod_queue_for(techno: &Techno) -> u8 {
+    match techno.kind {
+        KIND_INFANTRY => Q_INFANTRY as u8,
+        KIND_VEHICLE => {
+            if needs_shipyard(techno) {
+                Q_NAVAL as u8
+            } else {
+                Q_LAND as u8
+            }
+        }
+        KIND_BUILDING => {
+            if eq_id(&techno.build_cat, "Combat") {
+                Q_DEFENSES as u8
+            } else {
+                Q_STRUCTURES as u8
+            }
+        }
+        _ => Q_STRUCTURES as u8,
+    }
+}
+
+pub(super) fn ticks_for(cost: u32) -> u32 {
+    // TODO(compat): bare rules without BuildSpeed; fixed cost→ticks only.
+    // Progressive path uses BuildRate::charge_ticks instead. Replace when material
+    // rules always carry General.BuildSpeed.
+    (cost.saturating_mul(45) / 100).max(15)
+}
+
+/// Own producers by factory class (no type dedup; includes buildup; excludes dead/allies).
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct ProducerCounts {
+    building: u32,
+    infantry: u32,
+    war: u32,
+    ship: u32,
+}
+
+impl ProducerCounts {
+    fn for_techno(self, techno: &Techno) -> u32 {
+        match techno.kind {
+            KIND_BUILDING => self.building,
+            KIND_INFANTRY => self.infantry,
+            KIND_VEHICLE => {
+                if needs_shipyard(techno) {
+                    self.ship
+                } else {
+                    self.war
+                }
+            }
+            _ => 1,
+        }
+    }
+}
+
+/// One scan pass: power / producers / PROC vehicle flag; owned idx compared in place.
+struct WorldScan {
+    power: Power,
+    producers: ProducerCounts,
+    proc_alt: bool,
+    owned_changed: bool,
+}
+
+impl Factory {
+    /// Single pass: factories count during buildup; power + tech ownership wait until ready.
+    /// Reuses `owned_idx_scratch`; rebuilds `owned_sig` strings only when the index set changes.
+    fn scan_world(
+        &mut self,
+        b: &Battle,
+        rules: &Rules,
+        meta: &HashMap<u32, UnitMeta>,
+    ) -> WorldScan {
+        self.owned_idx_scratch.clear();
+        let mut power = Power::default();
+        let mut producers = ProducerCounts::default();
+        let mut proc_alt = false;
+        for unit in b.units() {
+            if unit.side != SIDE_PLAYER || unit.hp <= 0 {
+                continue;
+            }
+            let Some(tid) = meta.get(&unit.id).and_then(|m| m.type_id.as_ref()) else {
+                continue;
+            };
+            if unit.kind == KIND_VEHICLE {
+                // Alternate vehicles satisfy PROC only; never enter owned building signature.
+                if !proc_alt && rules.is_proc_alternate(tid) {
+                    proc_alt = true;
+                }
+                continue;
+            }
+            if unit.kind != KIND_BUILDING {
+                continue;
+            }
+            let Some(techno) = rules.get(tid) else {
+                continue;
+            };
+            // Speed counts the plant as soon as it exists (including BuildUp).
+            if eq_id(&techno.factory, FACTORY_BUILDING) {
+                producers.building = producers.building.saturating_add(1);
+            }
+            if eq_id(&techno.factory, FACTORY_INFANTRY) {
+                producers.infantry = producers.infantry.saturating_add(1);
+            }
+            if is_war_factory(techno) {
+                producers.war = producers.war.saturating_add(1);
+            }
+            if is_shipyard(techno) {
+                producers.ship = producers.ship.saturating_add(1);
+            }
+            // Expanding buildings keep footprint but do not unlock tech or contribute power yet.
+            if b.buildup(unit.id).is_some() {
+                continue;
+            }
+            self.owned_idx_scratch.push(techno.index);
+            if techno.power >= 0 {
+                power.output = power.output.saturating_add(techno.power);
+            } else {
+                power.drain = power.drain.saturating_add(techno.power.saturating_neg());
+            }
+        }
+        self.owned_idx_scratch.sort_unstable();
+        self.owned_idx_scratch.dedup();
+        // Exact index equality — not a collision-prone hash fingerprint.
+        let owned_changed = self.owned_idx_scratch != self.owned_idx;
+        if owned_changed {
+            self.owned_idx.clear();
+            self.owned_idx.extend_from_slice(&self.owned_idx_scratch);
+            self.owned_sig.clear();
+            self.owned_sig.reserve(self.owned_idx.len());
+            for &idx in &self.owned_idx {
+                if let Some(techno) = rules.get_by_index(idx) {
+                    self.owned_sig.push(techno.id.clone());
+                }
+            }
+        }
+        WorldScan {
+            power,
+            producers,
+            proc_alt,
+            owned_changed,
+        }
+    }
+}
+
+fn catalog_charge_ticks(
+    rules: &Rules,
+    techno: &Techno,
+    producers: &ProducerCounts,
+    output: i32,
+    drain: i32,
+) -> u32 {
+    match rules.build_rate.as_ref() {
+        Some(rate) => rate.charge_ticks(
+            &techno.id,
+            techno.cost,
+            producers.for_techno(techno),
+            output,
+            drain,
+        ),
+        None => ticks_for(techno.cost),
+    }
+}
+
+pub(super) fn foundation_of(type_id: &str, kind: u8) -> (i32, i32) {
+    if kind != KIND_BUILDING {
+        return (1, 1);
+    }
+    let id = type_id.to_ascii_uppercase();
+    match id.as_str() {
+        "GACNST" | "NACNST" | "YACNST" => (4, 4),
+        "GAPOWR" | "YAPOWR" => (2, 2),
+        "NAPOWR" => (3, 2),
+        "GAPILE" => (3, 2),
+        "NAHAND" => (2, 2),
+        "YABRCK" => (2, 3),
+        "GAREFN" | "NAREFN" => (4, 3),
+        "YAREFN" => (2, 2),
+        "GAWEAP" | "NAWEAP" | "YAWEAP" => (5, 3),
+        "GAYARD" | "NAYARD" | "YAYARD" => (4, 4),
+        "GAAIRC" => (3, 2),
+        "NARADR" => (2, 2),
+        "GATECH" | "YATECH" => (3, 2),
+        "NATECH" => (3, 3),
+        "GADEPT" | "NADEPT" | "YADEPT" => (3, 3),
+        "YAPSYT" => (3, 3),
+        "NANRCT" => (4, 4),
+        "YAGRND" => (3, 3),
+        // Explicit 1×1 defenses (also the default); kept for roster clarity.
+        "NASAM" | "ATESLA" | "NAFLAK" | "TESLA" | "YAGGUN" => (1, 1),
+        _ => (1, 1),
+    }
+}
+
+/// Rules `Foundation` when present; else classic id/kind table.
+pub(super) fn techno_foundation(techno: &Techno) -> (i32, i32) {
+    techno
+        .foundation
+        .unwrap_or_else(|| foundation_of(&techno.id, techno.kind))
+}
+
+/// Reserved battle footprint for a living id, else classic type-id fallback.
+pub(super) fn live_foundation(b: &Battle, id: u32, type_id: Option<&str>) -> (i32, i32) {
+    if let Some(size) = b.structure_size(id) {
+        return size;
+    }
+    match type_id {
+        Some(tid) => foundation_of(tid, KIND_BUILDING),
+        None => (1, 1),
+    }
+}
+
+pub(super) fn free_unit_for(refinery_id: &str) -> Option<&'static str> {
+    match refinery_id.to_ascii_uppercase().as_str() {
+        "GAREFN" => Some("CMIN"),
+        "NAREFN" => Some("HARV"),
+        "YAREFN" => Some("SMIN"),
+        _ => None,
+    }
+}
+
+fn has_factory_for(owned: &[String], rules: &Rules, techno: &Techno) -> bool {
+    match techno.kind {
+        KIND_BUILDING => owned.iter().any(|id| {
+            rules
+                .get(id)
+                .map(|t| eq_id(&t.factory, FACTORY_BUILDING))
+                .unwrap_or(false)
+        }),
+        KIND_INFANTRY => owned.iter().any(|id| {
+            rules
+                .get(id)
+                .map(|t| eq_id(&t.factory, FACTORY_INFANTRY))
+                .unwrap_or(false)
+        }),
+        KIND_VEHICLE => {
+            let want_yard = needs_shipyard(techno);
+            owned.iter().any(|id| {
+                rules
+                    .get(id)
+                    .map(|t| {
+                        if want_yard {
+                            is_shipyard(t)
+                        } else {
+                            is_war_factory(t)
+                        }
+                    })
+                    .unwrap_or(false)
+            })
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn meets_prerequisites(owned: &[String], techno: &Techno) -> bool {
+    // AI / shared callers: building ownership only (no player PROC vehicle alternate).
+    meets_prerequisites_with_proc(owned, techno, false)
+}
+
+fn meets_prerequisites_with_proc(owned: &[String], techno: &Techno, proc_alt: bool) -> bool {
+    if techno.prerequisites.is_empty() {
+        return true;
+    }
+    for req in &techno.prerequisites {
+        if !prereq_satisfied(owned, req, proc_alt) {
+            return false;
+        }
+    }
+    true
+}
+
+fn prereq_satisfied(owned: &[String], req: &str, proc_alt: bool) -> bool {
+    let upper = req.to_ascii_uppercase();
+    match upper.as_str() {
+        // General.PrerequisitePower / Barracks / Radar / Tech / Factory / Proc(+Alternate).
+        "POWER" => owned_intersects(owned, &["GAPOWR", "NAPOWR", "NANRCT", "YAPOWR"]),
+        "BARRACKS" => owned_intersects(owned, &["NAHAND", "GAPILE", "YABRCK"]),
+        // Refineries unlock PROC; living PrerequisiteProcAlternate vehicles set proc_alt.
+        // Vehicle ids must not satisfy PROC via the building owned list.
+        "PROC" => owned_intersects(owned, &["GAREFN", "NAREFN", "YAREFN"]) || proc_alt,
+        "FACTORY" => owned_intersects(owned, &["GAWEAP", "NAWEAP", "YAWEAP"]),
+        "RADAR" => owned_intersects(owned, &["GAAIRC", "NARADR", "AMRADR", "NAPSIS"]),
+        "TECH" => owned_intersects(owned, &["GATECH", "NATECH", "YATECH"]),
+        _ => owned.iter().any(|id| eq_id(id, req)),
+    }
+}
+
+fn owned_intersects(owned: &[String], names: &[&str]) -> bool {
+    names.iter().any(|n| owned.iter().any(|id| eq_id(id, n)))
+}
+
+/// True when foundations are within Adjacent=1 (including edge/corner touch).
+#[cfg(test)]
+fn rects_adjacent(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> bool {
+    rects_within(a, b, 1)
+}
+
+fn commit_place(
+    b: &mut Battle,
+    rules: &Rules,
+    meta: &mut HashMap<u32, UnitMeta>,
+    next_id: &mut u32,
+    cell: (i32, i32),
+    job: &Job,
+) -> Result<(), &'static str> {
+    let (x, y) = cell;
+    let w = job.w;
+    let h = job.h;
+    let techno = rules.get(&job.type_id).ok_or("invalid_type")?;
+    let water = techno.water_bound;
+    let adjacent = techno.adjacent;
+    let place_ok = if water {
+        b.can_place_water(x, y, w, h)
+    } else {
+        b.can_place(x, y, w, h)
+    };
+    if !place_ok {
+        return Err("cannot_place");
+    }
+    if !adjacent_to_own(b, meta, x, y, w, h, adjacent) {
+        return Err("cannot_place");
+    }
+    if !advance_next_id(b, meta, next_id) {
+        return Err("unit_cap");
+    }
+    let id = *next_id;
+    let hp = techno.strength.max(1);
+    let unit = Unit {
+        id,
+        side: SIDE_PLAYER,
+        x,
+        y,
+        hp,
+        kind: KIND_BUILDING,
+    };
+    let mobility = if water { MOBILITY_WATER } else { 0 };
+    if !b.reinforce_as(unit, mobility) {
+        return Err("cannot_place");
+    }
+    let placed = b.units().iter().find(|u| u.id == id);
+    if placed.map(|u| u.x != x || u.y != y).unwrap_or(true) {
+        let _ = b.remove_structure(id);
+        meta.remove(&id);
+        return Err("cannot_place");
+    }
+    if !b.reserve_structure(id, w, h) {
+        let _ = b.remove_structure(id);
+        meta.remove(&id);
+        return Err("cannot_place");
+    }
+    meta.insert(
+        id,
+        UnitMeta {
+            type_id: Some(techno.id.clone()),
+            max_hp: Some(hp),
+            sight: Some(techno.sight),
+        },
+    );
+    let _ = configure_techno(b, id, techno);
+    register_apron_if_needed(b, rules, meta, id);
+    let _ = b.begin_buildup(id, rules.buildup_ticks);
+    *next_id = next_id.saturating_add(1);
+    // TODO(compat): FreeUnit still spawns during buildup; full ready-gated free-unit
+    // timing is not restored here.
+    if let Some(free) = free_unit_for(&job.type_id) {
+        let _ = spawn_named_near(b, rules, meta, next_id, free, x, y);
+    }
+    Ok(())
+}
+
+fn spawn_mobile(
+    b: &mut Battle,
+    rules: &Rules,
+    meta: &mut HashMap<u32, UnitMeta>,
+    next_id: &mut u32,
+    type_id: &str,
+) -> Result<(), &'static str> {
+    let techno = rules.get(type_id).ok_or("invalid_type")?;
+    // Land vehicles with WeaponsFactory lanes use precise exit; busy/blocked keeps head.
+    if techno.kind == KIND_VEHICLE && !needs_shipyard(techno) {
+        match spawn_via_war_factory(b, rules, meta, next_id, techno) {
+            WarExit::Spawned => return Ok(()),
+            WarExit::Blocked => return Err("cannot_place"),
+            // TODO(compat): rules without WeaponsFactory / factory_lane keep the legacy
+            // min-id war-factory anchor reinforce; replace when every land producer exposes
+            // a lane (incl. considered-aircraft products that never take this path).
+            WarExit::Compat => {}
+        }
+    }
+    // No exit / no producer → keep the queue head; never teleport to (0,0).
+    let (fx, fy) = find_factory_anchor(b, meta, rules, techno).ok_or("cannot_place")?;
+    spawn_named_near(b, rules, meta, next_id, type_id, fx, fy)
+}
+
+fn spawn_named_near(
+    b: &mut Battle,
+    rules: &Rules,
+    meta: &mut HashMap<u32, UnitMeta>,
+    next_id: &mut u32,
+    type_id: &str,
+    x: i32,
+    y: i32,
+) -> Result<(), &'static str> {
+    let techno = rules.get(type_id).ok_or("invalid_type")?;
+    if !advance_next_id(b, meta, next_id) {
+        return Err("unit_cap");
+    }
+    let id = *next_id;
+    let hp = techno.strength.max(1);
+    let kind = techno.kind.min(2);
+    let unit = Unit {
+        id,
+        side: SIDE_PLAYER,
+        x,
+        y,
+        hp,
+        kind,
+    };
+    if !b.reinforce_as(unit, techno.mobility) {
+        return Err("cannot_place");
+    }
+    meta.insert(
+        id,
+        UnitMeta {
+            type_id: Some(techno.id.clone()),
+            max_hp: Some(hp),
+            sight: Some(techno.sight),
+        },
+    );
+    let _ = configure_techno(b, id, techno);
+    *next_id = next_id.saturating_add(1);
+    Ok(())
+}
+
+fn advance_next_id(b: &Battle, meta: &HashMap<u32, UnitMeta>, next_id: &mut u32) -> bool {
+    loop {
+        if *next_id == u32::MAX {
+            return false;
+        }
+        let taken = meta.contains_key(next_id) || b.units().iter().any(|unit| unit.id == *next_id);
+        if !taken {
+            return true;
+        }
+        *next_id = next_id.saturating_add(1);
+    }
+}
+
+fn eq_id(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::queues::{Q_LAND, Q_NAVAL, TAB_COUNT};
+    use super::*;
+
+    fn sections(entries: &[(&str, &[(&str, &str)])]) -> crate::rules::Sections {
+        let mut map = crate::rules::Sections::new();
+        for (name, pairs) in entries {
+            map.insert(
+                (*name).to_string(),
+                pairs
+                    .iter()
+                    .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                    .collect(),
+            );
+        }
+        map
+    }
+
+    fn allied_rules_sections() -> crate::rules::Sections {
+        sections(&[
+            (
+                "BuildingTypes",
+                &[
+                    ("0", "GACNST"),
+                    ("1", "GAPOWR"),
+                    ("2", "GAPILE"),
+                    ("3", "GAREFN"),
+                    ("4", "GAWEAP"),
+                    ("5", "GAPILL"),
+                ],
+            ),
+            ("InfantryTypes", &[("0", "E1")]),
+            ("VehicleTypes", &[("0", "MTNK"), ("1", "CMIN")]),
+            (
+                "GACNST",
+                &[
+                    ("Strength", "1000"),
+                    ("Cost", "5000"),
+                    ("Power", "0"),
+                    ("Factory", "BuildingType"),
+                    ("Owner", "British,French,Germans,Americans,Alliance"),
+                    ("TechLevel", "-1"),
+                    ("Sight", "4"),
+                ],
+            ),
+            (
+                "GAPOWR",
+                &[
+                    ("Strength", "750"),
+                    ("Cost", "800"),
+                    ("Power", "200"),
+                    ("Prerequisite", "GACNST"),
+                    ("Owner", "British,French,Germans,Americans,Alliance"),
+                    ("TechLevel", "1"),
+                    ("Sight", "4"),
+                    ("BuildCat", "Power"),
+                ],
+            ),
+            (
+                "GAPILE",
+                &[
+                    ("Strength", "500"),
+                    ("Cost", "500"),
+                    ("Power", "-20"),
+                    ("Prerequisite", "POWER"),
+                    ("Factory", "InfantryType"),
+                    ("Owner", "British,French,Germans,Americans,Alliance"),
+                    ("TechLevel", "1"),
+                    ("Sight", "4"),
+                ],
+            ),
+            (
+                "GAREFN",
+                &[
+                    ("Strength", "1000"),
+                    ("Cost", "2000"),
+                    ("Power", "-50"),
+                    ("Prerequisite", "POWER"),
+                    ("Refinery", "yes"),
+                    ("Owner", "British,French,Germans,Americans,Alliance"),
+                    ("TechLevel", "1"),
+                    ("Sight", "4"),
+                ],
+            ),
+            (
+                "GAWEAP",
+                &[
+                    ("Strength", "1000"),
+                    ("Cost", "2000"),
+                    ("Power", "-30"),
+                    ("Prerequisite", "BARRACKS,PROC"),
+                    ("Factory", "UnitType"),
+                    ("Owner", "British,French,Germans,Americans,Alliance"),
+                    ("TechLevel", "2"),
+                    ("Sight", "4"),
+                ],
+            ),
+            (
+                "GAPILL",
+                &[
+                    ("Strength", "400"),
+                    ("Cost", "400"),
+                    ("Power", "-10"),
+                    ("Prerequisite", "BARRACKS"),
+                    ("Owner", "British,French,Germans,Americans,Alliance"),
+                    ("TechLevel", "2"),
+                    ("BuildCat", "Combat"),
+                    ("Sight", "5"),
+                ],
+            ),
+            (
+                "E1",
+                &[
+                    ("Strength", "125"),
+                    ("Cost", "200"),
+                    ("Speed", "4"),
+                    ("Sight", "5"),
+                    ("Prerequisite", "BARRACKS"),
+                    ("Owner", "British,French,Germans,Americans,Alliance"),
+                    ("TechLevel", "1"),
+                ],
+            ),
+            (
+                "MTNK",
+                &[
+                    ("Strength", "300"),
+                    ("Cost", "700"),
+                    ("Speed", "6"),
+                    ("Sight", "6"),
+                    ("Prerequisite", "FACTORY"),
+                    ("Owner", "British,French,Germans,Americans,Alliance"),
+                    ("TechLevel", "2"),
+                ],
+            ),
+            (
+                "CMIN",
+                &[
+                    ("Strength", "1000"),
+                    ("Cost", "1400"),
+                    ("Speed", "4"),
+                    ("Sight", "4"),
+                    ("Harvester", "yes"),
+                    ("Prerequisite", "PROC"),
+                    ("Owner", "British,French,Germans,Americans,Alliance"),
+                    ("TechLevel", "1"),
+                ],
+            ),
+        ])
+    }
+
+    fn allied_rules() -> Rules {
+        Rules::new(&allied_rules_sections())
+    }
+
+    fn allied_buildup_rules() -> Rules {
+        let mut map = allied_rules_sections();
+        map.insert("General".into(), vec![("BuildupTime".into(), ".06".into())]);
+        Rules::new(&map)
+    }
+
+    fn yard_battle() -> (Battle, HashMap<u32, UnitMeta>, u32) {
+        let units = vec![Unit {
+            id: 1,
+            side: SIDE_PLAYER,
+            x: 2,
+            y: 2,
+            hp: 1000,
+            kind: KIND_BUILDING,
+        }];
+        let mut b = Battle::new(16, 16, units, vec![false; 256]);
+        b.set_economy(10_000);
+        let mut meta = HashMap::new();
+        meta.insert(
+            1,
+            UnitMeta {
+                type_id: Some("GACNST".into()),
+                max_hp: Some(1000),
+                sight: Some(4),
+            },
+        );
+        let _ = b.reserve_structure(1, 4, 4);
+        (b, meta, 2)
+    }
+
+    #[test]
+    fn conyard_unlocks_power_only_and_blocks_cross_faction() {
+        let rules = allied_rules();
+        let (b, meta, _) = yard_battle();
+        let mut factory = Factory::new(0);
+        factory.refresh(&b, &rules, &meta);
+        let (catalog, current, power) = factory.view();
+        assert!(current.is_none());
+        assert_eq!(power, Power::default());
+        let power_card = catalog
+            .iter()
+            .find(|c| c.type_id == "GAPOWR")
+            .expect("GAPOWR listed");
+        assert!(power_card.enabled);
+        assert_eq!(power_card.tab, TAB_STRUCTURES);
+        assert_eq!(power_card.w, 2);
+        assert_eq!(power_card.h, 2);
+        // Barracks needs POWER alias — still locked.
+        let pile = catalog.iter().find(|c| c.type_id == "GAPILE").unwrap();
+        assert!(!pile.enabled);
+        // Soviet types never appear for allied faction allowlist.
+        assert!(catalog.iter().all(|c| !c.type_id.starts_with('N')));
+    }
+
+    #[test]
+    fn build_place_power_then_barracks_gate_and_refund_cancel() {
+        let rules = allied_rules();
+        let (mut b, mut meta, mut next_id) = yard_battle();
+        let mut factory = Factory::new(0);
+        factory.refresh(&b, &rules, &meta);
+
+        assert!(factory.build(&mut b, "GAPOWR").is_ok());
+        assert!(factory.build(&mut b, "GAPOWR").is_err()); // busy
+        let (_, cur, _) = factory.view();
+        let cur = cur.expect("building");
+        assert!(!cur.ready);
+        assert_eq!(cur.type_id, "GAPOWR");
+        let total = cur.total;
+
+        // Cancel refunds full cost.
+        let credits_before_cancel = b.credits();
+        assert!(factory.cancel(&mut b).is_ok());
+        assert_eq!(b.credits(), credits_before_cancel + 800);
+
+        assert!(factory.build(&mut b, "GAPOWR").is_ok());
+        for _ in 0..total {
+            factory.tick(&mut b, &rules, &mut meta, &mut next_id);
+        }
+        let (_, cur, _) = factory.view();
+        assert!(cur.unwrap().ready);
+
+        // Place adjacent to yard (yard occupies 2..5,2..5 → place at 6,2).
+        assert!(
+            factory
+                .place(&mut b, &rules, &mut meta, &mut next_id, 6, 2)
+                .is_ok()
+        );
+        // place must refresh power + gates in the same response (no idle-tick wait).
+        let (catalog, current, power) = factory.view();
+        assert!(current.is_none());
+        assert_eq!(power.output, 200);
+        let pile = catalog.iter().find(|c| c.type_id == "GAPILE").unwrap();
+        assert!(pile.enabled, "POWER alias should unlock barracks");
+        let refn = catalog.iter().find(|c| c.type_id == "GAREFN").unwrap();
+        assert!(refn.enabled, "POWER alias should unlock refinery");
+    }
+
+    #[test]
+    fn mobile_auto_exits_and_sell_refunds_half() {
+        let rules = allied_rules();
+        let (mut b, mut meta, mut next_id) = yard_battle();
+        // Seed power + barracks so E1 is gated on.
+        for (id, tid, x, y, w, h, hp) in [
+            (10u32, "GAPOWR", 6, 2, 2, 2, 750),
+            (11u32, "GAPILE", 6, 4, 3, 2, 500),
+        ] {
+            let unit = Unit {
+                id,
+                side: SIDE_PLAYER,
+                x,
+                y,
+                hp,
+                kind: KIND_BUILDING,
+            };
+            assert!(b.reinforce_as(unit, 0));
+            assert!(b.reserve_structure(id, w, h));
+            let techno = rules.get(tid).unwrap();
+            meta.insert(
+                id,
+                UnitMeta {
+                    type_id: Some(techno.id.clone()),
+                    max_hp: Some(techno.strength),
+                    sight: Some(techno.sight),
+                },
+            );
+            let _ = configure_techno(&mut b, id, techno);
+            if next_id <= id {
+                next_id = id + 1;
+            }
+        }
+
+        let mut factory = Factory::new(0);
+        factory.refresh(&b, &rules, &meta);
+        let e1 = factory
+            .view()
+            .0
+            .into_iter()
+            .find(|c| c.type_id == "E1")
+            .unwrap();
+        assert!(e1.enabled);
+        assert_eq!(e1.tab, TAB_INFANTRY);
+
+        let before = b.units().len();
+        assert!(factory.build(&mut b, "E1").is_ok());
+        let total = factory.view().1.unwrap().total;
+        for _ in 0..total {
+            factory.tick(&mut b, &rules, &mut meta, &mut next_id);
+        }
+        assert!(factory.view().1.is_none(), "infantry auto-exits");
+        assert_eq!(b.units().len(), before + 1);
+        let spawned = b.units().iter().find(|u| u.id >= 12).unwrap();
+        assert_eq!(spawned.kind, KIND_INFANTRY);
+        assert_eq!(
+            meta.get(&spawned.id).unwrap().type_id.as_deref(),
+            Some("E1")
+        );
+
+        // Sell barracks → half cost; gates refresh immediately.
+        let credits = b.credits();
+        assert!(factory.sell(&mut b, &rules, &mut meta, 11).is_ok());
+        assert_eq!(b.credits(), credits + 250);
+        assert!(!meta.contains_key(&11));
+        let e1_after = factory
+            .view()
+            .0
+            .into_iter()
+            .find(|c| c.type_id == "E1")
+            .unwrap();
+        assert!(
+            !e1_after.enabled,
+            "selling barracks must lock infantry gate"
+        );
+    }
+
+    #[test]
+    fn rejection_keeps_job_and_low_power_slows() {
+        let rules = allied_rules();
+        let (mut b, mut meta, mut next_id) = yard_battle();
+        // Seed a draining building so tick→refresh keeps drain > output.
+        seed_building(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+            20,
+            "GAPILE",
+            (6, 4),
+        );
+        let mut factory = Factory::new(0);
+        factory.refresh(&b, &rules, &meta);
+        assert!(factory.power.drain > factory.power.output);
+        assert!(!factory.control_powered());
+        assert!(factory.build(&mut b, "GAPOWR").is_ok());
+        // Far away / non-adjacent place while not ready.
+        assert_eq!(
+            factory.place(&mut b, &rules, &mut meta, &mut next_id, 14, 14),
+            Err("not_ready")
+        );
+        assert!(factory.view().1.is_some());
+
+        let rem0 = factory.view().1.unwrap().remaining;
+        factory.tick(&mut b, &rules, &mut meta, &mut next_id);
+        let rem1 = factory.view().1.unwrap().remaining;
+        factory.tick(&mut b, &rules, &mut meta, &mut next_id);
+        let rem2 = factory.view().1.unwrap().remaining;
+        // One of the two ticks is skipped → net -1.
+        assert_eq!(rem0 - rem1 + rem1 - rem2, 1);
+        assert!(rem0 - rem2 == 1);
+    }
+
+    #[test]
+    fn serde_catalog_uses_camel_case() {
+        let card = Card {
+            type_id: "GAPOWR".into(),
+            kind: 2,
+            tab: 0,
+            cost: 800,
+            ticks: 15,
+            w: 2,
+            h: 2,
+            enabled: true,
+            water_bound: false,
+            adjacent: 1,
+        };
+        let json = serde_json::to_value(&card).unwrap();
+        assert!(json.get("typeId").is_some());
+        assert!(json.get("type_id").is_none());
+        assert!(json.get("waterBound").is_none());
+        assert!(json.get("adjacent").is_none());
+        let yard = Card {
+            type_id: "GAYARD".into(),
+            kind: 2,
+            tab: 0,
+            cost: 1000,
+            ticks: 15,
+            w: 4,
+            h: 4,
+            enabled: true,
+            water_bound: true,
+            adjacent: 12,
+        };
+        let yard_json = serde_json::to_value(&yard).unwrap();
+        assert_eq!(yard_json["waterBound"], true);
+        assert_eq!(yard_json["adjacent"], 12);
+        let power = Power {
+            output: 200,
+            drain: 50,
+        };
+        let json = serde_json::to_value(&power).unwrap();
+        assert_eq!(json["output"], 200);
+        assert_eq!(json["drain"], 50);
+    }
+
+    #[test]
+    fn prerequisite_aliases_and_foundation_helpers() {
+        assert!(prereq_satisfied(&["GAPOWR".into()], "POWER", false));
+        assert!(prereq_satisfied(&["NANRCT".into()], "POWER", false));
+        assert!(!prereq_satisfied(&["GACNST".into()], "POWER", false));
+        assert!(prereq_satisfied(&["GAPILE".into()], "BARRACKS", false));
+        assert!(prereq_satisfied(&["NAHAND".into()], "BARRACKS", false));
+        assert!(!prereq_satisfied(&["NABRCK".into()], "BARRACKS", false));
+        assert!(prereq_satisfied(&["GAWEAP".into()], "FACTORY", false));
+        assert!(prereq_satisfied(&["GAAIRC".into()], "RADAR", false));
+        assert!(prereq_satisfied(&["NAPSIS".into()], "RADAR", false));
+        assert!(!prereq_satisfied(&["GARADR".into()], "RADAR", false));
+        assert!(!prereq_satisfied(&["YARADR".into()], "RADAR", false));
+        assert!(prereq_satisfied(&["GAREFN".into()], "PROC", false));
+        // Vehicle id in the building owned list must not unlock PROC by itself.
+        assert!(!prereq_satisfied(&["SMIN".into()], "PROC", false));
+        assert!(prereq_satisfied(&[], "PROC", true));
+        assert_eq!(foundation_of("GACNST", 2), (4, 4));
+        assert_eq!(foundation_of("NACNST", 2), (4, 4));
+        assert_eq!(foundation_of("YACNST", 2), (4, 4));
+        assert_eq!(foundation_of("GAPOWR", 2), (2, 2));
+        assert_eq!(foundation_of("YAPOWR", 2), (2, 2));
+        assert_eq!(foundation_of("NAPOWR", 2), (3, 2));
+        assert_eq!(foundation_of("GAPILE", 2), (3, 2));
+        assert_eq!(foundation_of("NAHAND", 2), (2, 2));
+        assert_eq!(foundation_of("YABRCK", 2), (2, 3));
+        assert_eq!(foundation_of("GAWEAP", 2), (5, 3));
+        assert_eq!(foundation_of("GAYARD", 2), (4, 4));
+        assert_eq!(foundation_of("NAYARD", 2), (4, 4));
+        assert_eq!(foundation_of("YAYARD", 2), (4, 4));
+        assert_eq!(foundation_of("GAREFN", 2), (4, 3));
+        assert_eq!(foundation_of("YAREFN", 2), (2, 2));
+        assert_eq!(foundation_of("GAAIRC", 2), (3, 2));
+        assert_eq!(foundation_of("NARADR", 2), (2, 2));
+        assert_eq!(foundation_of("GATECH", 2), (3, 2));
+        assert_eq!(foundation_of("NATECH", 2), (3, 3));
+        assert_eq!(foundation_of("YAPSYT", 2), (3, 3));
+        assert_eq!(foundation_of("NANRCT", 2), (4, 4));
+        assert_eq!(foundation_of("YAGRND", 2), (3, 3));
+        assert_eq!(foundation_of("NASAM", 2), (1, 1));
+        assert_eq!(foundation_of("ATESLA", 2), (1, 1));
+        assert_eq!(foundation_of("NAFLAK", 2), (1, 1));
+        assert_eq!(foundation_of("TESLA", 2), (1, 1));
+        assert_eq!(foundation_of("YAGGUN", 2), (1, 1));
+        assert_eq!(foundation_of("E1", 0), (1, 1));
+        assert!(rects_adjacent((0, 0, 2, 2), (2, 0, 2, 2)));
+        assert!(!rects_adjacent((0, 0, 1, 1), (3, 3, 1, 1)));
+    }
+
+    fn faction_core_rules(faction: u8) -> Rules {
+        match faction {
+            1 => Rules::new(&sections(&[
+                (
+                    "BuildingTypes",
+                    &[
+                        ("0", "NACNST"),
+                        ("1", "NAPOWR"),
+                        ("2", "NAHAND"),
+                        ("3", "NAREFN"),
+                        ("4", "NAWEAP"),
+                    ],
+                ),
+                ("VehicleTypes", &[("0", "HTNK")]),
+                (
+                    "NACNST",
+                    &[
+                        ("Strength", "1000"),
+                        ("Cost", "5000"),
+                        ("Factory", "BuildingType"),
+                        ("Owner", "Russians,Confederation,Africans,Arabs,Latin"),
+                        ("TechLevel", "-1"),
+                        ("Sight", "4"),
+                    ],
+                ),
+                (
+                    "NAPOWR",
+                    &[
+                        ("Strength", "750"),
+                        ("Cost", "600"),
+                        ("Power", "150"),
+                        ("Prerequisite", "NACNST"),
+                        ("Owner", "Russians,Confederation,Africans,Arabs,Latin"),
+                        ("TechLevel", "1"),
+                        ("Sight", "4"),
+                    ],
+                ),
+                (
+                    "NAHAND",
+                    &[
+                        ("Strength", "500"),
+                        ("Cost", "500"),
+                        ("Power", "-20"),
+                        ("Prerequisite", "POWER"),
+                        ("Factory", "InfantryType"),
+                        ("Owner", "Russians,Confederation,Africans,Arabs,Latin"),
+                        ("TechLevel", "1"),
+                        ("Sight", "4"),
+                    ],
+                ),
+                (
+                    "NAREFN",
+                    &[
+                        ("Strength", "1000"),
+                        ("Cost", "2000"),
+                        ("Power", "-50"),
+                        ("Prerequisite", "POWER"),
+                        ("Refinery", "yes"),
+                        ("Owner", "Russians,Confederation,Africans,Arabs,Latin"),
+                        ("TechLevel", "1"),
+                        ("Sight", "4"),
+                    ],
+                ),
+                (
+                    "NAWEAP",
+                    &[
+                        ("Strength", "1000"),
+                        ("Cost", "2000"),
+                        ("Power", "-30"),
+                        ("Prerequisite", "BARRACKS,PROC"),
+                        ("Factory", "UnitType"),
+                        ("Owner", "Russians,Confederation,Africans,Arabs,Latin"),
+                        ("TechLevel", "2"),
+                        ("Sight", "4"),
+                    ],
+                ),
+                (
+                    "HTNK",
+                    &[
+                        ("Strength", "400"),
+                        ("Cost", "900"),
+                        ("Speed", "4"),
+                        ("Sight", "6"),
+                        ("Prerequisite", "FACTORY"),
+                        ("Owner", "Russians,Confederation,Africans,Arabs,Latin"),
+                        ("TechLevel", "2"),
+                    ],
+                ),
+            ])),
+            2 => Rules::new(&sections(&[
+                (
+                    "BuildingTypes",
+                    &[
+                        ("0", "YACNST"),
+                        ("1", "YAPOWR"),
+                        ("2", "YABRCK"),
+                        ("3", "YAREFN"),
+                        ("4", "YAWEAP"),
+                    ],
+                ),
+                ("VehicleTypes", &[("0", "LTNK")]),
+                (
+                    "YACNST",
+                    &[
+                        ("Strength", "1000"),
+                        ("Cost", "5000"),
+                        ("Factory", "BuildingType"),
+                        ("Owner", "YuriCountry,Yuri"),
+                        ("TechLevel", "-1"),
+                        ("Sight", "4"),
+                    ],
+                ),
+                (
+                    "YAPOWR",
+                    &[
+                        ("Strength", "750"),
+                        ("Cost", "600"),
+                        ("Power", "150"),
+                        ("Prerequisite", "YACNST"),
+                        ("Owner", "YuriCountry,Yuri"),
+                        ("TechLevel", "1"),
+                        ("Sight", "4"),
+                    ],
+                ),
+                (
+                    "YABRCK",
+                    &[
+                        ("Strength", "500"),
+                        ("Cost", "500"),
+                        ("Power", "-20"),
+                        ("Prerequisite", "POWER"),
+                        ("Factory", "InfantryType"),
+                        ("Owner", "YuriCountry,Yuri"),
+                        ("TechLevel", "1"),
+                        ("Sight", "4"),
+                    ],
+                ),
+                (
+                    "YAREFN",
+                    &[
+                        ("Strength", "1000"),
+                        ("Cost", "2000"),
+                        ("Power", "-50"),
+                        ("Prerequisite", "POWER"),
+                        ("Refinery", "yes"),
+                        ("Owner", "YuriCountry,Yuri"),
+                        ("TechLevel", "1"),
+                        ("Sight", "4"),
+                    ],
+                ),
+                (
+                    "YAWEAP",
+                    &[
+                        ("Strength", "1000"),
+                        ("Cost", "2000"),
+                        ("Power", "-30"),
+                        ("Prerequisite", "BARRACKS,PROC"),
+                        ("Factory", "UnitType"),
+                        ("Owner", "YuriCountry,Yuri"),
+                        ("TechLevel", "2"),
+                        ("Sight", "4"),
+                    ],
+                ),
+                (
+                    "LTNK",
+                    &[
+                        ("Strength", "300"),
+                        ("Cost", "700"),
+                        ("Speed", "6"),
+                        ("Sight", "6"),
+                        ("Prerequisite", "FACTORY"),
+                        ("Owner", "YuriCountry,Yuri"),
+                        ("TechLevel", "2"),
+                    ],
+                ),
+            ])),
+            _ => allied_rules(),
+        }
+    }
+
+    fn yard_for(_faction: u8, conyard: &str) -> (Battle, HashMap<u32, UnitMeta>, u32) {
+        let units = vec![Unit {
+            id: 1,
+            side: SIDE_PLAYER,
+            x: 2,
+            y: 2,
+            hp: 1000,
+            kind: KIND_BUILDING,
+        }];
+        let mut b = Battle::new(24, 24, units, vec![false; 576]);
+        b.set_economy(20_000);
+        let mut meta = HashMap::new();
+        meta.insert(
+            1,
+            UnitMeta {
+                type_id: Some(conyard.into()),
+                max_hp: Some(1000),
+                sight: Some(4),
+            },
+        );
+        let _ = b.reserve_structure(1, 4, 4);
+        (b, meta, 2)
+    }
+
+    fn seed_building(
+        b: &mut Battle,
+        rules: &Rules,
+        meta: &mut HashMap<u32, UnitMeta>,
+        next_id: &mut u32,
+        id: u32,
+        tid: &str,
+        (x, y): (i32, i32),
+    ) {
+        let techno = rules.get(tid).unwrap();
+        let (w, h) = techno_foundation(techno);
+        let unit = Unit {
+            id,
+            side: SIDE_PLAYER,
+            x,
+            y,
+            hp: techno.strength.max(1),
+            kind: KIND_BUILDING,
+        };
+        let mobility = if techno.water_bound {
+            MOBILITY_WATER
+        } else {
+            0
+        };
+        assert!(b.reinforce_as(unit, mobility));
+        assert!(b.reserve_structure(id, w, h));
+        meta.insert(
+            id,
+            UnitMeta {
+                type_id: Some(techno.id.clone()),
+                max_hp: Some(techno.strength),
+                sight: Some(techno.sight),
+            },
+        );
+        let _ = configure_techno(b, id, techno);
+        if *next_id <= id {
+            *next_id = id + 1;
+        }
+    }
+
+    #[test]
+    fn three_factions_power_proc_barracks_then_factory_tank() {
+        // Allied: GACNST → GAPOWR → GAPILE/GAREFN → GAWEAP → MTNK
+        {
+            let rules = faction_core_rules(0);
+            let (mut b, mut meta, mut next_id) = yard_for(0, "GACNST");
+            let mut factory = Factory::new(0);
+            factory.refresh(&b, &rules, &meta);
+            let cat = factory.view().0;
+            assert!(cat.iter().any(|c| c.type_id == "GAPOWR" && c.enabled));
+            assert!(cat.iter().any(|c| c.type_id == "GAPILE" && !c.enabled));
+            assert!(cat.iter().any(|c| c.type_id == "GAREFN" && !c.enabled));
+            assert!(cat.iter().all(|c| c.type_id != "GARADR"));
+            assert!(allowlist(0).contains(&"GAAIRC"));
+
+            seed_building(
+                &mut b,
+                &rules,
+                &mut meta,
+                &mut next_id,
+                10,
+                "GAPOWR",
+                (6, 2),
+            );
+            factory.refresh(&b, &rules, &meta);
+            let cat = factory.view().0;
+            assert!(cat.iter().any(|c| c.type_id == "GAPILE" && c.enabled));
+            assert!(cat.iter().any(|c| c.type_id == "GAREFN" && c.enabled));
+            assert!(cat.iter().any(|c| c.type_id == "GAWEAP" && !c.enabled));
+
+            seed_building(
+                &mut b,
+                &rules,
+                &mut meta,
+                &mut next_id,
+                11,
+                "GAPILE",
+                (6, 4),
+            );
+            seed_building(
+                &mut b,
+                &rules,
+                &mut meta,
+                &mut next_id,
+                12,
+                "GAREFN",
+                (9, 2),
+            );
+            factory.refresh(&b, &rules, &meta);
+            let cat = factory.view().0;
+            assert!(cat.iter().any(|c| c.type_id == "GAWEAP" && c.enabled));
+            assert!(cat.iter().any(|c| c.type_id == "MTNK" && !c.enabled));
+
+            seed_building(
+                &mut b,
+                &rules,
+                &mut meta,
+                &mut next_id,
+                13,
+                "GAWEAP",
+                (9, 5),
+            );
+            factory.refresh(&b, &rules, &meta);
+            assert!(
+                factory
+                    .view()
+                    .0
+                    .iter()
+                    .any(|c| c.type_id == "MTNK" && c.enabled)
+            );
+        }
+
+        // Soviet: NACNST → NAPOWR → NAHAND/NAREFN → NAWEAP → HTNK
+        {
+            let rules = faction_core_rules(1);
+            let (mut b, mut meta, mut next_id) = yard_for(1, "NACNST");
+            let mut factory = Factory::new(1);
+            factory.refresh(&b, &rules, &meta);
+            let cat = factory.view().0;
+            assert!(cat.iter().any(|c| c.type_id == "NAPOWR" && c.enabled));
+            assert!(cat.iter().any(|c| c.type_id == "NAHAND"));
+            assert!(cat.iter().all(|c| c.type_id != "NABRCK"));
+            assert!(cat.iter().any(|c| c.type_id == "NAHAND" && !c.enabled));
+
+            seed_building(
+                &mut b,
+                &rules,
+                &mut meta,
+                &mut next_id,
+                10,
+                "NAPOWR",
+                (6, 2),
+            );
+            factory.refresh(&b, &rules, &meta);
+            let cat = factory.view().0;
+            assert!(cat.iter().any(|c| c.type_id == "NAHAND" && c.enabled));
+            assert!(cat.iter().any(|c| c.type_id == "NAREFN" && c.enabled));
+
+            seed_building(
+                &mut b,
+                &rules,
+                &mut meta,
+                &mut next_id,
+                11,
+                "NAHAND",
+                (6, 5),
+            );
+            seed_building(
+                &mut b,
+                &rules,
+                &mut meta,
+                &mut next_id,
+                12,
+                "NAREFN",
+                (9, 2),
+            );
+            factory.refresh(&b, &rules, &meta);
+            assert!(
+                factory
+                    .view()
+                    .0
+                    .iter()
+                    .any(|c| c.type_id == "NAWEAP" && c.enabled)
+            );
+
+            seed_building(
+                &mut b,
+                &rules,
+                &mut meta,
+                &mut next_id,
+                13,
+                "NAWEAP",
+                (9, 6),
+            );
+            factory.refresh(&b, &rules, &meta);
+            assert!(
+                factory
+                    .view()
+                    .0
+                    .iter()
+                    .any(|c| c.type_id == "HTNK" && c.enabled)
+            );
+        }
+
+        // Yuri: YACNST → YAPOWR → YABRCK/YAREFN → YAWEAP → LTNK
+        {
+            let rules = faction_core_rules(2);
+            let (mut b, mut meta, mut next_id) = yard_for(2, "YACNST");
+            let mut factory = Factory::new(2);
+            factory.refresh(&b, &rules, &meta);
+            let cat = factory.view().0;
+            assert!(cat.iter().any(|c| c.type_id == "YAPOWR" && c.enabled));
+            assert!(allowlist(2).contains(&"NAPSIS"));
+            assert!(cat.iter().all(|c| c.type_id != "YARADR"));
+
+            seed_building(
+                &mut b,
+                &rules,
+                &mut meta,
+                &mut next_id,
+                10,
+                "YAPOWR",
+                (6, 2),
+            );
+            factory.refresh(&b, &rules, &meta);
+            let cat = factory.view().0;
+            assert!(cat.iter().any(|c| c.type_id == "YABRCK" && c.enabled));
+            assert!(cat.iter().any(|c| c.type_id == "YAREFN" && c.enabled));
+
+            seed_building(
+                &mut b,
+                &rules,
+                &mut meta,
+                &mut next_id,
+                11,
+                "YABRCK",
+                (6, 4),
+            );
+            seed_building(
+                &mut b,
+                &rules,
+                &mut meta,
+                &mut next_id,
+                12,
+                "YAREFN",
+                (9, 2),
+            );
+            factory.refresh(&b, &rules, &meta);
+            assert!(
+                factory
+                    .view()
+                    .0
+                    .iter()
+                    .any(|c| c.type_id == "YAWEAP" && c.enabled)
+            );
+
+            seed_building(
+                &mut b,
+                &rules,
+                &mut meta,
+                &mut next_id,
+                13,
+                "YAWEAP",
+                (9, 5),
+            );
+            factory.refresh(&b, &rules, &meta);
+            assert!(
+                factory
+                    .view()
+                    .0
+                    .iter()
+                    .any(|c| c.type_id == "LTNK" && c.enabled)
+            );
+        }
+    }
+
+    #[test]
+    fn allowlist_rejects_nonexistent_cross_faction_ids() {
+        assert!(
+            !allowlist(0)
+                .iter()
+                .any(|id| *id == "GARADR" || *id == "NABRCK")
+        );
+        assert!(
+            !allowlist(1)
+                .iter()
+                .any(|id| *id == "NABRCK" || *id == "GAPILE")
+        );
+        assert!(
+            !allowlist(2)
+                .iter()
+                .any(|id| *id == "YARADR" || *id == "GARADR")
+        );
+        assert!(allowlist(0).contains(&"GAAIRC"));
+        assert!(allowlist(0).contains(&"FV"));
+        assert!(allowlist(0).contains(&"BFRT"));
+        assert!(allowlist(0).contains(&"GGI"));
+        assert!(allowlist(0).contains(&"ADOG"));
+        assert!(allowlist(0).contains(&"GHOST"));
+        assert!(allowlist(0).contains(&"JUMPJET"));
+        assert!(allowlist(0).contains(&"TANY"));
+        assert!(allowlist(0).contains(&"AMCV"));
+        assert!(allowlist(0).contains(&"SREF"));
+        assert!(allowlist(0).contains(&"MGTK"));
+        assert!(allowlist(0).contains(&"NASAM"));
+        assert!(allowlist(0).contains(&"ATESLA"));
+        assert!(allowlist(1).contains(&"NAHAND"));
+        assert!(allowlist(1).contains(&"HTK"));
+        assert!(allowlist(1).contains(&"SENGINEER"));
+        assert!(allowlist(1).contains(&"SHK"));
+        assert!(allowlist(1).contains(&"FLAKT"));
+        assert!(allowlist(1).contains(&"DOG"));
+        assert!(allowlist(1).contains(&"BORIS"));
+        assert!(allowlist(1).contains(&"SMCV"));
+        assert!(allowlist(1).contains(&"APOC"));
+        assert!(allowlist(1).contains(&"NAFLAK"));
+        assert!(allowlist(1).contains(&"TESLA"));
+        assert!(allowlist(1).contains(&"NANRCT"));
+        assert!(allowlist(2).contains(&"NAPSIS"));
+        assert!(allowlist(2).contains(&"YENGINEER"));
+        assert!(allowlist(2).contains(&"YURI"));
+        assert!(allowlist(2).contains(&"YURIPR"));
+        assert!(allowlist(2).contains(&"YAPSYT"));
+        assert!(allowlist(2).contains(&"MIND"));
+        assert!(allowlist(2).contains(&"BRUTE"));
+        assert!(allowlist(2).contains(&"VIRUS"));
+        assert!(allowlist(2).contains(&"YTNK"));
+        assert!(allowlist(2).contains(&"YAGGUN"));
+        assert!(allowlist(2).contains(&"YAGRND"));
+        assert!(allowlist(2).contains(&"PCV"));
+        // Transport IDs stay faction-scoped.
+        assert!(!allowlist(1).contains(&"FV"));
+        assert!(!allowlist(0).contains(&"HTK"));
+        assert!(!allowlist(2).contains(&"BFRT"));
+        // Engineer / mind-control ids stay faction-scoped (no invented cross-faction aliases).
+        assert!(!allowlist(0).contains(&"SENGINEER"));
+        assert!(!allowlist(0).contains(&"YENGINEER"));
+        assert!(!allowlist(1).contains(&"YURI"));
+        assert!(!allowlist(1).contains(&"MIND"));
+        assert!(!allowlist(2).contains(&"SENGINEER"));
+        assert!(!allowlist(2).contains(&"ENGINEER"));
+        // Extended roster stays faction-scoped.
+        assert!(!allowlist(1).contains(&"AMCV"));
+        assert!(!allowlist(0).contains(&"SMCV"));
+        assert!(!allowlist(0).contains(&"PCV"));
+        assert!(!allowlist(1).contains(&"GGI"));
+        assert!(!allowlist(2).contains(&"APOC"));
+        assert!(!allowlist(0).contains(&"NANRCT"));
+        assert!(!allowlist(1).contains(&"YAGGUN"));
+    }
+
+    #[test]
+    fn transport_vehicles_appear_only_when_rules_define_them() {
+        // Allied allowlist includes FV/BFRT, but catalog skips missing types.
+        {
+            let rules = allied_rules();
+            let (b, meta, _) = yard_battle();
+            let mut factory = Factory::new(0);
+            factory.refresh(&b, &rules, &meta);
+            let cat = factory.view().0;
+            assert!(cat.iter().all(|c| c.type_id != "FV"));
+            assert!(cat.iter().all(|c| c.type_id != "BFRT"));
+        }
+
+        let with_transports = Rules::new(&sections(&[
+            (
+                "BuildingTypes",
+                &[
+                    ("0", "GACNST"),
+                    ("1", "GAPOWR"),
+                    ("2", "GAPILE"),
+                    ("3", "GAREFN"),
+                    ("4", "GAWEAP"),
+                ],
+            ),
+            ("VehicleTypes", &[("0", "MTNK"), ("1", "FV"), ("2", "BFRT")]),
+            (
+                "GACNST",
+                &[
+                    ("Strength", "1000"),
+                    ("Cost", "5000"),
+                    ("Factory", "BuildingType"),
+                    ("Owner", "British,French,Germans,Americans,Alliance"),
+                    ("TechLevel", "-1"),
+                    ("Sight", "4"),
+                ],
+            ),
+            (
+                "GAPOWR",
+                &[
+                    ("Strength", "750"),
+                    ("Cost", "800"),
+                    ("Power", "200"),
+                    ("Prerequisite", "GACNST"),
+                    ("Owner", "British,French,Germans,Americans,Alliance"),
+                    ("TechLevel", "1"),
+                    ("Sight", "4"),
+                ],
+            ),
+            (
+                "GAPILE",
+                &[
+                    ("Strength", "500"),
+                    ("Cost", "500"),
+                    ("Power", "-20"),
+                    ("Prerequisite", "POWER"),
+                    ("Factory", "InfantryType"),
+                    ("Owner", "British,French,Germans,Americans,Alliance"),
+                    ("TechLevel", "1"),
+                    ("Sight", "4"),
+                ],
+            ),
+            (
+                "GAREFN",
+                &[
+                    ("Strength", "1000"),
+                    ("Cost", "2000"),
+                    ("Power", "-50"),
+                    ("Prerequisite", "POWER"),
+                    ("Owner", "British,French,Germans,Americans,Alliance"),
+                    ("TechLevel", "1"),
+                    ("Sight", "4"),
+                ],
+            ),
+            (
+                "GAWEAP",
+                &[
+                    ("Strength", "1000"),
+                    ("Cost", "2000"),
+                    ("Power", "-30"),
+                    ("Prerequisite", "BARRACKS,PROC"),
+                    ("Factory", "UnitType"),
+                    ("Owner", "British,French,Germans,Americans,Alliance"),
+                    ("TechLevel", "2"),
+                    ("Sight", "4"),
+                ],
+            ),
+            (
+                "MTNK",
+                &[
+                    ("Strength", "300"),
+                    ("Cost", "700"),
+                    ("Prerequisite", "FACTORY"),
+                    ("Owner", "British,French,Germans,Americans,Alliance"),
+                    ("TechLevel", "2"),
+                ],
+            ),
+            (
+                "FV",
+                &[
+                    ("Strength", "200"),
+                    ("Cost", "600"),
+                    ("Passengers", "1"),
+                    ("SizeLimit", "1"),
+                    ("Prerequisite", "FACTORY"),
+                    ("Owner", "British,French,Germans,Americans,Alliance"),
+                    ("TechLevel", "2"),
+                ],
+            ),
+            (
+                "BFRT",
+                &[
+                    ("Strength", "600"),
+                    ("Cost", "2000"),
+                    ("Passengers", "5"),
+                    ("SizeLimit", "5"),
+                    ("Prerequisite", "GATECH,FACTORY"),
+                    ("Owner", "British,French,Germans,Americans,Alliance"),
+                    ("TechLevel", "9"),
+                ],
+            ),
+        ]));
+        let (b, meta, _) = yard_battle();
+        let mut factory = Factory::new(0);
+        factory.refresh(&b, &with_transports, &meta);
+        let cat = factory.view().0;
+        let fv = cat.iter().find(|c| c.type_id == "FV").expect("FV listed");
+        assert_eq!(fv.cost, 600);
+        assert_eq!(fv.tab, TAB_VEHICLES);
+        assert!(!fv.enabled, "needs factory gate");
+        let bfrt = cat
+            .iter()
+            .find(|c| c.type_id == "BFRT")
+            .expect("BFRT listed");
+        assert_eq!(bfrt.cost, 2000);
+        assert!(!bfrt.enabled);
+
+        // Soviet HTK: listed only when rules define it; keep real prereq/cost.
+        let soviet = Rules::new(&sections(&[
+            ("BuildingTypes", &[("0", "NACNST"), ("1", "NAWEAP")]),
+            ("VehicleTypes", &[("0", "HTK")]),
+            (
+                "NACNST",
+                &[
+                    ("Strength", "1000"),
+                    ("Cost", "5000"),
+                    ("Factory", "BuildingType"),
+                    ("Owner", "Russians,Confederation,Africans,Arabs,Latin"),
+                    ("TechLevel", "-1"),
+                    ("Sight", "4"),
+                ],
+            ),
+            (
+                "NAWEAP",
+                &[
+                    ("Strength", "1000"),
+                    ("Cost", "2000"),
+                    ("Factory", "UnitType"),
+                    ("Owner", "Russians,Confederation,Africans,Arabs,Latin"),
+                    ("TechLevel", "2"),
+                    ("Sight", "4"),
+                ],
+            ),
+            (
+                "HTK",
+                &[
+                    ("Strength", "210"),
+                    ("Cost", "500"),
+                    ("Passengers", "5"),
+                    ("SizeLimit", "1"),
+                    ("Prerequisite", "FACTORY"),
+                    ("Owner", "Russians,Confederation,Africans,Arabs,Latin"),
+                    ("TechLevel", "2"),
+                ],
+            ),
+        ]));
+        let (b, meta, _) = yard_for(1, "NACNST");
+        let mut factory = Factory::new(1);
+        factory.refresh(&b, &soviet, &meta);
+        assert!(
+            factory
+                .view()
+                .0
+                .iter()
+                .any(|c| c.type_id == "HTK" && c.cost == 500 && !c.enabled)
+        );
+        // Cross-faction: Allied FV must not appear for Soviets.
+        assert!(factory.view().0.iter().all(|c| c.type_id != "FV"));
+    }
+
+    /// Extended roster: defenses tab, legal TechLevel/Owner gates, war-factory MCV, credits.
+    #[test]
+    fn three_factions_extended_roster_defense_mcv_and_gates() {
+        // Allied: NASAM/ATESLA on defenses; AMCV from vehicles when FACTORY + credits.
+        {
+            let rules = Rules::new(&sections(&[
+                (
+                    "BuildingTypes",
+                    &[
+                        ("0", "GACNST"),
+                        ("1", "GAPOWR"),
+                        ("2", "GAPILE"),
+                        ("3", "GAREFN"),
+                        ("4", "GAWEAP"),
+                        ("5", "NASAM"),
+                        ("6", "ATESLA"),
+                        ("7", "GAPILL"),
+                    ],
+                ),
+                (
+                    "InfantryTypes",
+                    &[
+                        ("0", "E1"),
+                        ("1", "GGI"),
+                        ("2", "ADOG"),
+                        ("3", "GHOST"),
+                        ("4", "JUMPJET"),
+                        ("5", "TANY"),
+                    ],
+                ),
+                (
+                    "VehicleTypes",
+                    &[("0", "MTNK"), ("1", "AMCV"), ("2", "SREF"), ("3", "MGTK")],
+                ),
+                (
+                    "GACNST",
+                    &[
+                        ("Strength", "1000"),
+                        ("Cost", "5000"),
+                        ("Factory", "BuildingType"),
+                        ("Owner", "British,French,Germans,Americans,Alliance"),
+                        ("TechLevel", "-1"),
+                        ("Sight", "4"),
+                    ],
+                ),
+                (
+                    "GAPOWR",
+                    &[
+                        ("Strength", "750"),
+                        ("Cost", "800"),
+                        ("Power", "200"),
+                        ("Prerequisite", "GACNST"),
+                        ("Owner", "British,French,Germans,Americans,Alliance"),
+                        ("TechLevel", "1"),
+                        ("Sight", "4"),
+                    ],
+                ),
+                (
+                    "GAPILE",
+                    &[
+                        ("Strength", "500"),
+                        ("Cost", "500"),
+                        ("Power", "-20"),
+                        ("Prerequisite", "POWER"),
+                        ("Factory", "InfantryType"),
+                        ("Owner", "British,French,Germans,Americans,Alliance"),
+                        ("TechLevel", "1"),
+                        ("Sight", "4"),
+                    ],
+                ),
+                (
+                    "GAREFN",
+                    &[
+                        ("Strength", "1000"),
+                        ("Cost", "2000"),
+                        ("Power", "-50"),
+                        ("Prerequisite", "POWER"),
+                        ("Owner", "British,French,Germans,Americans,Alliance"),
+                        ("TechLevel", "1"),
+                        ("Sight", "4"),
+                    ],
+                ),
+                (
+                    "GAWEAP",
+                    &[
+                        ("Strength", "1000"),
+                        ("Cost", "2000"),
+                        ("Power", "-30"),
+                        ("Prerequisite", "BARRACKS,PROC"),
+                        ("Factory", "UnitType"),
+                        ("Owner", "British,French,Germans,Americans,Alliance"),
+                        ("TechLevel", "2"),
+                        ("Sight", "4"),
+                    ],
+                ),
+                (
+                    "NASAM",
+                    &[
+                        ("Strength", "500"),
+                        ("Cost", "1000"),
+                        ("Power", "-30"),
+                        ("Prerequisite", "BARRACKS"),
+                        ("Owner", "British,French,Germans,Americans,Alliance"),
+                        ("TechLevel", "4"),
+                        ("BuildCat", "Combat"),
+                        ("Sight", "5"),
+                    ],
+                ),
+                (
+                    "ATESLA",
+                    &[
+                        ("Strength", "600"),
+                        ("Cost", "1500"),
+                        ("Power", "-50"),
+                        ("Prerequisite", "GATECH"),
+                        ("Owner", "British,French,Germans,Americans,Alliance"),
+                        ("TechLevel", "6"),
+                        ("BuildCat", "Combat"),
+                        ("Sight", "5"),
+                    ],
+                ),
+                // Allowlisted but illegal TechLevel → catalog must skip.
+                (
+                    "GAPILL",
+                    &[
+                        ("Strength", "400"),
+                        ("Cost", "400"),
+                        ("Power", "-10"),
+                        ("Prerequisite", "BARRACKS"),
+                        ("Owner", "British,French,Germans,Americans,Alliance"),
+                        ("TechLevel", "-1"),
+                        ("BuildCat", "Combat"),
+                        ("Sight", "5"),
+                    ],
+                ),
+                (
+                    "E1",
+                    &[
+                        ("Strength", "125"),
+                        ("Cost", "200"),
+                        ("Prerequisite", "BARRACKS"),
+                        ("Owner", "British,French,Germans,Americans,Alliance"),
+                        ("TechLevel", "1"),
+                    ],
+                ),
+                (
+                    "GGI",
+                    &[
+                        ("Strength", "100"),
+                        ("Cost", "400"),
+                        ("Prerequisite", "BARRACKS"),
+                        ("Owner", "British,French,Germans,Americans,Alliance"),
+                        ("TechLevel", "2"),
+                    ],
+                ),
+                (
+                    "ADOG",
+                    &[
+                        ("Strength", "100"),
+                        ("Cost", "200"),
+                        ("Prerequisite", "BARRACKS"),
+                        ("Owner", "British,French,Germans,Americans,Alliance"),
+                        ("TechLevel", "1"),
+                    ],
+                ),
+                (
+                    "GHOST",
+                    &[
+                        ("Strength", "125"),
+                        ("Cost", "1000"),
+                        ("Prerequisite", "GATECH,BARRACKS"),
+                        ("Owner", "British,French,Germans,Americans,Alliance"),
+                        ("TechLevel", "9"),
+                    ],
+                ),
+                (
+                    "JUMPJET",
+                    &[
+                        ("Strength", "125"),
+                        ("Cost", "600"),
+                        ("Prerequisite", "BARRACKS,RADAR"),
+                        ("Owner", "British,French,Germans,Americans,Alliance"),
+                        ("TechLevel", "3"),
+                    ],
+                ),
+                (
+                    "TANY",
+                    &[
+                        ("Strength", "125"),
+                        ("Cost", "1500"),
+                        ("Prerequisite", "GATECH,BARRACKS"),
+                        ("Owner", "British,French,Germans,Americans,Alliance"),
+                        ("TechLevel", "9"),
+                    ],
+                ),
+                (
+                    "MTNK",
+                    &[
+                        ("Strength", "300"),
+                        ("Cost", "700"),
+                        ("Prerequisite", "FACTORY"),
+                        ("Owner", "British,French,Germans,Americans,Alliance"),
+                        ("TechLevel", "2"),
+                    ],
+                ),
+                (
+                    "AMCV",
+                    &[
+                        ("Strength", "1000"),
+                        ("Cost", "3000"),
+                        ("Prerequisite", "FACTORY"),
+                        ("Owner", "British,French,Germans,Americans,Alliance"),
+                        ("TechLevel", "10"),
+                        ("DeploysInto", "GACNST"),
+                    ],
+                ),
+                (
+                    "SREF",
+                    &[
+                        ("Strength", "150"),
+                        ("Cost", "1200"),
+                        ("Prerequisite", "FACTORY,GATECH"),
+                        ("Owner", "British,French,Germans,Americans,Alliance"),
+                        ("TechLevel", "8"),
+                    ],
+                ),
+                (
+                    "MGTK",
+                    &[
+                        ("Strength", "200"),
+                        ("Cost", "1000"),
+                        ("Prerequisite", "FACTORY"),
+                        ("Owner", "British,French,Germans,Americans,Alliance"),
+                        ("TechLevel", "6"),
+                    ],
+                ),
+            ]));
+            let (mut b, mut meta, mut next_id) = yard_for(0, "GACNST");
+            let mut factory = Factory::new(0);
+            factory.refresh(&b, &rules, &meta);
+            let cat = factory.view().0;
+            // Present in rules + Owner + legal TL → listed; missing GATECH keeps ATESLA gated.
+            let nasam = cat.iter().find(|c| c.type_id == "NASAM").expect("NASAM");
+            assert_eq!(nasam.tab, TAB_DEFENSES);
+            assert_eq!((nasam.w, nasam.h), (1, 1));
+            assert!(!nasam.enabled);
+            let atesla = cat.iter().find(|c| c.type_id == "ATESLA").expect("ATESLA");
+            assert_eq!(atesla.tab, TAB_DEFENSES);
+            assert_eq!((atesla.w, atesla.h), (1, 1));
+            for id in [
+                "GGI", "ADOG", "GHOST", "JUMPJET", "TANY", "AMCV", "SREF", "MGTK",
+            ] {
+                assert!(cat.iter().any(|c| c.type_id == id), "{id} listed");
+            }
+            // Allowlisted but TechLevel < 0 → absent; cross-faction MCV absent.
+            assert!(cat.iter().all(|c| c.type_id != "GAPILL"));
+            assert!(cat.iter().all(|c| c.type_id != "SMCV"));
+
+            seed_building(
+                &mut b,
+                &rules,
+                &mut meta,
+                &mut next_id,
+                10,
+                "GAPOWR",
+                (6, 2),
+            );
+            seed_building(
+                &mut b,
+                &rules,
+                &mut meta,
+                &mut next_id,
+                11,
+                "GAPILE",
+                (6, 4),
+            );
+            seed_building(
+                &mut b,
+                &rules,
+                &mut meta,
+                &mut next_id,
+                12,
+                "GAREFN",
+                (9, 2),
+            );
+            factory.refresh(&b, &rules, &meta);
+            let cat = factory.view().0;
+            assert!(cat.iter().any(|c| c.type_id == "NASAM" && c.enabled));
+            assert!(cat.iter().any(|c| c.type_id == "GGI" && c.enabled));
+            assert!(cat.iter().any(|c| c.type_id == "ADOG" && c.enabled));
+            assert!(cat.iter().any(|c| c.type_id == "GAWEAP" && c.enabled));
+            assert!(cat.iter().any(|c| c.type_id == "AMCV" && !c.enabled));
+
+            seed_building(
+                &mut b,
+                &rules,
+                &mut meta,
+                &mut next_id,
+                13,
+                "GAWEAP",
+                (9, 5),
+            );
+            factory.refresh(&b, &rules, &meta);
+            let amcv = factory
+                .view()
+                .0
+                .into_iter()
+                .find(|c| c.type_id == "AMCV")
+                .expect("AMCV");
+            assert_eq!(amcv.tab, TAB_VEHICLES);
+            assert_eq!(amcv.cost, 3000);
+            assert!(amcv.enabled, "war factory + credits unlock AMCV");
+
+            // Credits gate: drop below cost → disabled without losing catalog entry.
+            b.set_economy(500);
+            factory.refresh(&b, &rules, &meta);
+            let amcv = factory
+                .view()
+                .0
+                .into_iter()
+                .find(|c| c.type_id == "AMCV")
+                .unwrap();
+            assert!(!amcv.enabled);
+            assert_eq!(factory.build(&mut b, "AMCV"), Err("disabled"));
+        }
+
+        // Soviet: NANRCT 4×4 power alias, NAFLAK/TESLA defenses, SMCV + APOC.
+        {
+            let rules = Rules::new(&sections(&[
+                (
+                    "BuildingTypes",
+                    &[
+                        ("0", "NACNST"),
+                        ("1", "NAPOWR"),
+                        ("2", "NAHAND"),
+                        ("3", "NAREFN"),
+                        ("4", "NAWEAP"),
+                        ("5", "NAFLAK"),
+                        ("6", "TESLA"),
+                        ("7", "NANRCT"),
+                    ],
+                ),
+                (
+                    "InfantryTypes",
+                    &[
+                        ("0", "E2"),
+                        ("1", "SHK"),
+                        ("2", "FLAKT"),
+                        ("3", "DOG"),
+                        ("4", "BORIS"),
+                    ],
+                ),
+                (
+                    "VehicleTypes",
+                    &[("0", "HTNK"), ("1", "SMCV"), ("2", "APOC")],
+                ),
+                (
+                    "NACNST",
+                    &[
+                        ("Strength", "1000"),
+                        ("Cost", "5000"),
+                        ("Factory", "BuildingType"),
+                        ("Owner", "Russians,Confederation,Africans,Arabs,Latin"),
+                        ("TechLevel", "-1"),
+                        ("Sight", "4"),
+                    ],
+                ),
+                (
+                    "NAPOWR",
+                    &[
+                        ("Strength", "750"),
+                        ("Cost", "600"),
+                        ("Power", "150"),
+                        ("Prerequisite", "NACNST"),
+                        ("Owner", "Russians,Confederation,Africans,Arabs,Latin"),
+                        ("TechLevel", "1"),
+                        ("Sight", "4"),
+                    ],
+                ),
+                (
+                    "NAHAND",
+                    &[
+                        ("Strength", "500"),
+                        ("Cost", "500"),
+                        ("Power", "-20"),
+                        ("Prerequisite", "POWER"),
+                        ("Factory", "InfantryType"),
+                        ("Owner", "Russians,Confederation,Africans,Arabs,Latin"),
+                        ("TechLevel", "1"),
+                        ("Sight", "4"),
+                    ],
+                ),
+                (
+                    "NAREFN",
+                    &[
+                        ("Strength", "1000"),
+                        ("Cost", "2000"),
+                        ("Power", "-50"),
+                        ("Prerequisite", "POWER"),
+                        ("Owner", "Russians,Confederation,Africans,Arabs,Latin"),
+                        ("TechLevel", "1"),
+                        ("Sight", "4"),
+                    ],
+                ),
+                (
+                    "NAWEAP",
+                    &[
+                        ("Strength", "1000"),
+                        ("Cost", "2000"),
+                        ("Power", "-30"),
+                        ("Prerequisite", "BARRACKS,PROC"),
+                        ("Factory", "UnitType"),
+                        ("Owner", "Russians,Confederation,Africans,Arabs,Latin"),
+                        ("TechLevel", "2"),
+                        ("Sight", "4"),
+                    ],
+                ),
+                (
+                    "NANRCT",
+                    &[
+                        ("Strength", "1000"),
+                        ("Cost", "1000"),
+                        ("Power", "500"),
+                        ("Prerequisite", "NATECH"),
+                        ("Owner", "Russians,Confederation,Africans,Arabs,Latin"),
+                        ("TechLevel", "6"),
+                        ("Sight", "4"),
+                    ],
+                ),
+                (
+                    "NAFLAK",
+                    &[
+                        ("Strength", "500"),
+                        ("Cost", "1000"),
+                        ("Power", "-20"),
+                        ("Prerequisite", "BARRACKS"),
+                        ("Owner", "Russians,Confederation,Africans,Arabs,Latin"),
+                        ("TechLevel", "4"),
+                        ("BuildCat", "Combat"),
+                        ("Sight", "5"),
+                    ],
+                ),
+                (
+                    "TESLA",
+                    &[
+                        ("Strength", "600"),
+                        ("Cost", "1500"),
+                        ("Power", "-75"),
+                        ("Prerequisite", "NATECH"),
+                        ("Owner", "Russians,Confederation,Africans,Arabs,Latin"),
+                        ("TechLevel", "6"),
+                        ("BuildCat", "Combat"),
+                        ("Sight", "5"),
+                    ],
+                ),
+                (
+                    "E2",
+                    &[
+                        ("Strength", "125"),
+                        ("Cost", "100"),
+                        ("Prerequisite", "BARRACKS"),
+                        ("Owner", "Russians,Confederation,Africans,Arabs,Latin"),
+                        ("TechLevel", "1"),
+                    ],
+                ),
+                (
+                    "SHK",
+                    &[
+                        ("Strength", "130"),
+                        ("Cost", "500"),
+                        ("Prerequisite", "BARRACKS"),
+                        ("Owner", "Russians,Confederation,Africans,Arabs,Latin"),
+                        ("TechLevel", "2"),
+                    ],
+                ),
+                (
+                    "FLAKT",
+                    &[
+                        ("Strength", "125"),
+                        ("Cost", "300"),
+                        ("Prerequisite", "BARRACKS"),
+                        ("Owner", "Russians,Confederation,Africans,Arabs,Latin"),
+                        ("TechLevel", "2"),
+                    ],
+                ),
+                (
+                    "DOG",
+                    &[
+                        ("Strength", "100"),
+                        ("Cost", "200"),
+                        ("Prerequisite", "BARRACKS"),
+                        ("Owner", "Russians,Confederation,Africans,Arabs,Latin"),
+                        ("TechLevel", "1"),
+                    ],
+                ),
+                (
+                    "BORIS",
+                    &[
+                        ("Strength", "200"),
+                        ("Cost", "1500"),
+                        ("Prerequisite", "NATECH,BARRACKS"),
+                        ("Owner", "Russians,Confederation,Africans,Arabs,Latin"),
+                        ("TechLevel", "9"),
+                    ],
+                ),
+                (
+                    "HTNK",
+                    &[
+                        ("Strength", "400"),
+                        ("Cost", "900"),
+                        ("Prerequisite", "FACTORY"),
+                        ("Owner", "Russians,Confederation,Africans,Arabs,Latin"),
+                        ("TechLevel", "2"),
+                    ],
+                ),
+                (
+                    "SMCV",
+                    &[
+                        ("Strength", "1000"),
+                        ("Cost", "3000"),
+                        ("Prerequisite", "FACTORY"),
+                        ("Owner", "Russians,Confederation,Africans,Arabs,Latin"),
+                        ("TechLevel", "10"),
+                        ("DeploysInto", "NACNST"),
+                    ],
+                ),
+                (
+                    "APOC",
+                    &[
+                        ("Strength", "800"),
+                        ("Cost", "1750"),
+                        ("Prerequisite", "FACTORY,NATECH"),
+                        ("Owner", "Russians,Confederation,Africans,Arabs,Latin"),
+                        ("TechLevel", "9"),
+                    ],
+                ),
+            ]));
+            let (mut b, mut meta, mut next_id) = yard_for(1, "NACNST");
+            let mut factory = Factory::new(1);
+            factory.refresh(&b, &rules, &meta);
+            let cat = factory.view().0;
+            let nanrct = cat.iter().find(|c| c.type_id == "NANRCT").expect("NANRCT");
+            assert_eq!((nanrct.w, nanrct.h), (4, 4));
+            assert_eq!(nanrct.tab, TAB_STRUCTURES);
+            let naflak = cat.iter().find(|c| c.type_id == "NAFLAK").expect("NAFLAK");
+            assert_eq!(naflak.tab, TAB_DEFENSES);
+            assert_eq!((naflak.w, naflak.h), (1, 1));
+            let tesla = cat.iter().find(|c| c.type_id == "TESLA").expect("TESLA");
+            assert_eq!(tesla.tab, TAB_DEFENSES);
+            assert_eq!((tesla.w, tesla.h), (1, 1));
+            for id in ["SHK", "FLAKT", "DOG", "BORIS", "SMCV", "APOC"] {
+                assert!(cat.iter().any(|c| c.type_id == id), "{id} listed");
+            }
+            assert!(cat.iter().all(|c| c.type_id != "AMCV"));
+            assert!(cat.iter().all(|c| c.type_id != "NASAM"));
+
+            seed_building(
+                &mut b,
+                &rules,
+                &mut meta,
+                &mut next_id,
+                10,
+                "NAPOWR",
+                (6, 2),
+            );
+            seed_building(
+                &mut b,
+                &rules,
+                &mut meta,
+                &mut next_id,
+                11,
+                "NAHAND",
+                (6, 5),
+            );
+            seed_building(
+                &mut b,
+                &rules,
+                &mut meta,
+                &mut next_id,
+                12,
+                "NAREFN",
+                (9, 2),
+            );
+            seed_building(
+                &mut b,
+                &rules,
+                &mut meta,
+                &mut next_id,
+                13,
+                "NAWEAP",
+                (9, 6),
+            );
+            factory.refresh(&b, &rules, &meta);
+            let cat = factory.view().0;
+            assert!(cat.iter().any(|c| c.type_id == "NAFLAK" && c.enabled));
+            assert!(cat.iter().any(|c| c.type_id == "SHK" && c.enabled));
+            assert!(cat.iter().any(|c| c.type_id == "SMCV" && c.enabled));
+            assert!(cat.iter().any(|c| c.type_id == "APOC" && !c.enabled)); // needs NATECH
+            assert!(cat.iter().any(|c| c.type_id == "TESLA" && !c.enabled));
+            assert!(cat.iter().any(|c| c.type_id == "NANRCT" && !c.enabled));
+            // POWER alias still accepts nuclear reactor ownership.
+            assert!(prereq_satisfied(&["NANRCT".into()], "POWER", false));
+        }
+
+        // Yuri: YAGGUN 1×1 defense, YAGRND 3×3, PCV + YTNK + BRUTE/VIRUS.
+        {
+            let rules = Rules::new(&sections(&[
+                (
+                    "BuildingTypes",
+                    &[
+                        ("0", "YACNST"),
+                        ("1", "YAPOWR"),
+                        ("2", "YABRCK"),
+                        ("3", "YAREFN"),
+                        ("4", "YAWEAP"),
+                        ("5", "YAGGUN"),
+                        ("6", "YAGRND"),
+                    ],
+                ),
+                (
+                    "InfantryTypes",
+                    &[("0", "INIT"), ("1", "BRUTE"), ("2", "VIRUS")],
+                ),
+                (
+                    "VehicleTypes",
+                    &[("0", "LTNK"), ("1", "YTNK"), ("2", "PCV")],
+                ),
+                (
+                    "YACNST",
+                    &[
+                        ("Strength", "1000"),
+                        ("Cost", "5000"),
+                        ("Factory", "BuildingType"),
+                        ("Owner", "YuriCountry,Yuri"),
+                        ("TechLevel", "-1"),
+                        ("Sight", "4"),
+                    ],
+                ),
+                (
+                    "YAPOWR",
+                    &[
+                        ("Strength", "750"),
+                        ("Cost", "600"),
+                        ("Power", "150"),
+                        ("Prerequisite", "YACNST"),
+                        ("Owner", "YuriCountry,Yuri"),
+                        ("TechLevel", "1"),
+                        ("Sight", "4"),
+                    ],
+                ),
+                (
+                    "YABRCK",
+                    &[
+                        ("Strength", "500"),
+                        ("Cost", "500"),
+                        ("Power", "-20"),
+                        ("Prerequisite", "POWER"),
+                        ("Factory", "InfantryType"),
+                        ("Owner", "YuriCountry,Yuri"),
+                        ("TechLevel", "1"),
+                        ("Sight", "4"),
+                    ],
+                ),
+                (
+                    "YAREFN",
+                    &[
+                        ("Strength", "1000"),
+                        ("Cost", "2000"),
+                        ("Power", "-50"),
+                        ("Prerequisite", "POWER"),
+                        ("Owner", "YuriCountry,Yuri"),
+                        ("TechLevel", "1"),
+                        ("Sight", "4"),
+                    ],
+                ),
+                (
+                    "YAWEAP",
+                    &[
+                        ("Strength", "1000"),
+                        ("Cost", "2000"),
+                        ("Power", "-30"),
+                        ("Prerequisite", "BARRACKS,PROC"),
+                        ("Factory", "UnitType"),
+                        ("Owner", "YuriCountry,Yuri"),
+                        ("TechLevel", "2"),
+                        ("Sight", "4"),
+                    ],
+                ),
+                (
+                    "YAGGUN",
+                    &[
+                        ("Strength", "400"),
+                        ("Cost", "1000"),
+                        ("Power", "-20"),
+                        ("Prerequisite", "BARRACKS"),
+                        ("Owner", "YuriCountry,Yuri"),
+                        ("TechLevel", "4"),
+                        ("BuildCat", "Combat"),
+                        ("Sight", "5"),
+                    ],
+                ),
+                (
+                    "YAGRND",
+                    &[
+                        ("Strength", "800"),
+                        ("Cost", "1500"),
+                        ("Power", "-40"),
+                        ("Prerequisite", "YATECH"),
+                        ("Owner", "YuriCountry,Yuri"),
+                        ("TechLevel", "7"),
+                        ("BuildCat", "Combat"),
+                        ("Sight", "6"),
+                    ],
+                ),
+                (
+                    "INIT",
+                    &[
+                        ("Strength", "125"),
+                        ("Cost", "200"),
+                        ("Prerequisite", "BARRACKS"),
+                        ("Owner", "YuriCountry,Yuri"),
+                        ("TechLevel", "1"),
+                    ],
+                ),
+                (
+                    "BRUTE",
+                    &[
+                        ("Strength", "200"),
+                        ("Cost", "500"),
+                        ("Prerequisite", "BARRACKS"),
+                        ("Owner", "YuriCountry,Yuri"),
+                        ("TechLevel", "2"),
+                    ],
+                ),
+                (
+                    "VIRUS",
+                    &[
+                        ("Strength", "100"),
+                        ("Cost", "700"),
+                        ("Prerequisite", "BARRACKS,YATECH"),
+                        ("Owner", "YuriCountry,Yuri"),
+                        ("TechLevel", "6"),
+                    ],
+                ),
+                (
+                    "LTNK",
+                    &[
+                        ("Strength", "300"),
+                        ("Cost", "700"),
+                        ("Prerequisite", "FACTORY"),
+                        ("Owner", "YuriCountry,Yuri"),
+                        ("TechLevel", "2"),
+                    ],
+                ),
+                (
+                    "YTNK",
+                    &[
+                        ("Strength", "300"),
+                        ("Cost", "800"),
+                        ("Prerequisite", "FACTORY"),
+                        ("Owner", "YuriCountry,Yuri"),
+                        ("TechLevel", "3"),
+                    ],
+                ),
+                (
+                    "PCV",
+                    &[
+                        ("Strength", "1000"),
+                        ("Cost", "3000"),
+                        ("Prerequisite", "FACTORY"),
+                        ("Owner", "YuriCountry,Yuri"),
+                        ("TechLevel", "10"),
+                        ("DeploysInto", "YACNST"),
+                    ],
+                ),
+            ]));
+            let (mut b, mut meta, mut next_id) = yard_for(2, "YACNST");
+            let mut factory = Factory::new(2);
+            factory.refresh(&b, &rules, &meta);
+            let cat = factory.view().0;
+            let yaggun = cat.iter().find(|c| c.type_id == "YAGGUN").expect("YAGGUN");
+            assert_eq!(yaggun.tab, TAB_DEFENSES);
+            assert_eq!((yaggun.w, yaggun.h), (1, 1));
+            let yagrnd = cat.iter().find(|c| c.type_id == "YAGRND").expect("YAGRND");
+            assert_eq!(yagrnd.tab, TAB_DEFENSES);
+            assert_eq!((yagrnd.w, yagrnd.h), (3, 3));
+            for id in ["BRUTE", "VIRUS", "YTNK", "PCV"] {
+                assert!(cat.iter().any(|c| c.type_id == id), "{id} listed");
+            }
+            assert!(cat.iter().all(|c| c.type_id != "AMCV"));
+            assert!(cat.iter().all(|c| c.type_id != "SMCV"));
+
+            seed_building(
+                &mut b,
+                &rules,
+                &mut meta,
+                &mut next_id,
+                10,
+                "YAPOWR",
+                (6, 2),
+            );
+            seed_building(
+                &mut b,
+                &rules,
+                &mut meta,
+                &mut next_id,
+                11,
+                "YABRCK",
+                (6, 4),
+            );
+            seed_building(
+                &mut b,
+                &rules,
+                &mut meta,
+                &mut next_id,
+                12,
+                "YAREFN",
+                (9, 2),
+            );
+            seed_building(
+                &mut b,
+                &rules,
+                &mut meta,
+                &mut next_id,
+                13,
+                "YAWEAP",
+                (9, 5),
+            );
+            factory.refresh(&b, &rules, &meta);
+            let cat = factory.view().0;
+            assert!(cat.iter().any(|c| c.type_id == "YAGGUN" && c.enabled));
+            assert!(cat.iter().any(|c| c.type_id == "BRUTE" && c.enabled));
+            assert!(cat.iter().any(|c| c.type_id == "YTNK" && c.enabled));
+            assert!(cat.iter().any(|c| c.type_id == "PCV" && c.enabled));
+            assert!(cat.iter().any(|c| c.type_id == "VIRUS" && !c.enabled)); // needs YATECH
+            assert!(cat.iter().any(|c| c.type_id == "YAGRND" && !c.enabled));
+        }
+    }
+
+    #[test]
+    fn parallel_tabs_pause_resume_and_targeted_cancel() {
+        let rules = allied_rules();
+        let (mut b, mut meta, mut next_id) = yard_battle();
+        seed_building(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+            10,
+            "GAPOWR",
+            (6, 2),
+        );
+        seed_building(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+            11,
+            "GAPILE",
+            (6, 4),
+        );
+        let mut factory = Factory::new(0);
+        factory.refresh(&b, &rules, &meta);
+
+        assert!(factory.build(&mut b, "GAPOWR").is_ok());
+        assert!(factory.build(&mut b, "E1").is_ok());
+        let queues = factory.queues();
+        assert_eq!(queues.len(), 2);
+        assert!(queues.iter().any(|q| q.tab == TAB_STRUCTURES));
+        assert!(queues.iter().any(|q| q.tab == TAB_INFANTRY));
+
+        // Structures tab capacity 1 → busy; infantry still independent.
+        assert_eq!(factory.build(&mut b, "GAREFN"), Err("busy"));
+
+        assert!(factory.pause_build("GAPOWR").is_ok());
+        assert!(factory.pause_build("GAPOWR").is_ok()); // idempotent
+        let credits = b.credits();
+        assert!(factory.build(&mut b, "GAPOWR").is_ok()); // resume, no charge
+        assert_eq!(b.credits(), credits);
+        assert!(!factory.queues().iter().find(|q| q.tab == 0).unwrap().paused);
+
+        // Queue two infantry, cancel the last matching one.
+        assert!(factory.build(&mut b, "E1").is_ok());
+        let before = b.credits();
+        assert!(factory.cancel_type(&mut b, "E1").is_ok());
+        assert_eq!(b.credits(), before + 200);
+        let inf = factory.queues().into_iter().find(|q| q.tab == 2).unwrap();
+        assert_eq!(inf.items, vec!["E1".to_string()]);
+    }
+
+    #[test]
+    fn ready_projection_prefers_ready_over_lower_tab() {
+        let rules = allied_rules();
+        let (mut b, mut meta, mut next_id) = yard_battle();
+        seed_building(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+            10,
+            "GAPOWR",
+            (6, 2),
+        );
+        seed_building(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+            11,
+            "GAPILE",
+            (6, 4),
+        );
+        let mut factory = Factory::new(0);
+        factory.refresh(&b, &rules, &meta);
+        assert!(factory.build(&mut b, "GAPOWR").is_ok());
+        assert!(factory.build(&mut b, "E1").is_ok());
+        assert!(factory.pause_build("E1").is_ok()); // hold infantry while structure finishes
+        let power_total = factory
+            .queues()
+            .into_iter()
+            .find(|q| q.tab == 0)
+            .unwrap()
+            .head
+            .total;
+        for _ in 0..power_total {
+            factory.tick(&mut b, &rules, &mut meta, &mut next_id);
+        }
+        let (_, cur, _) = factory.view();
+        let cur = cur.expect("projected");
+        assert_eq!(cur.type_id, "GAPOWR");
+        assert!(cur.ready);
+        // place_type must not touch infantry queue.
+        assert!(
+            factory
+                .place_type(&mut b, &rules, &mut meta, &mut next_id, (8, 2), "GAPOWR")
+                .is_ok()
+        );
+        let inf = factory
+            .queues()
+            .into_iter()
+            .find(|q| q.tab == TAB_INFANTRY)
+            .expect("infantry held");
+        assert!(inf.paused);
+        assert_eq!(inf.items, vec!["E1".to_string()]);
+        assert!(factory.queues().iter().all(|q| q.tab != TAB_STRUCTURES));
+    }
+
+    #[test]
+    fn sell_last_barracks_refunds_queued_infantry() {
+        let rules = allied_rules();
+        let (mut b, mut meta, mut next_id) = yard_battle();
+        seed_building(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+            10,
+            "GAPOWR",
+            (6, 2),
+        );
+        seed_building(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+            11,
+            "GAPILE",
+            (6, 4),
+        );
+        let mut factory = Factory::new(0);
+        factory.refresh(&b, &rules, &meta);
+        assert!(factory.build(&mut b, "E1").is_ok());
+        let credits = b.credits();
+        assert!(factory.sell(&mut b, &rules, &mut meta, 11).is_ok());
+        // Half barracks (250) + full E1 refund (200).
+        assert_eq!(b.credits(), credits + 250 + 200);
+        assert!(factory.queues().iter().all(|q| q.tab != TAB_INFANTRY));
+    }
+
+    fn naval_rules() -> Rules {
+        Rules::new(&naval_rules_sections())
+    }
+
+    /// Water map with land strip on the left and a water basin for yards/ships.
+    fn naval_battle() -> (Battle, HashMap<u32, UnitMeta>, u32) {
+        let w = 24i32;
+        let h = 24i32;
+        let units = vec![Unit {
+            id: 1,
+            side: SIDE_PLAYER,
+            x: 2,
+            y: 2,
+            hp: 1000,
+            kind: KIND_BUILDING,
+        }];
+        let mut b = Battle::new(w, h, units, vec![false; (w * h) as usize]);
+        let mut water = vec![false; (w * h) as usize];
+        let voids = vec![false; (w * h) as usize];
+        // Land through x=8 so GAPILE(6,4) 3×2 stays dry; water from x>=9 keeps
+        // dock (10,2) and its Chebyshev-1 exit ring wet.
+        for y in 0..h {
+            for x in 9..w {
+                water[(y * w + x) as usize] = true;
+            }
+        }
+        b.set_surfaces(water, voids);
+        b.set_economy(20_000);
+        let mut meta = HashMap::new();
+        meta.insert(
+            1,
+            UnitMeta {
+                type_id: Some("GACNST".into()),
+                max_hp: Some(1000),
+                sight: Some(4),
+            },
+        );
+        let _ = b.reserve_structure(1, 4, 4);
+        (b, meta, 2)
+    }
+
+    #[test]
+    fn shipyard_gates_independent_of_war_factory_and_techno_foundation() {
+        let rules = naval_rules();
+        let gayard = rules.get("GAYARD").expect("GAYARD");
+        assert!(gayard.water_bound);
+        assert_eq!(gayard.adjacent, 12);
+        assert_eq!(techno_foundation(gayard), (4, 4));
+        assert!(needs_shipyard(rules.get("DEST").unwrap()));
+        assert!(needs_shipyard(rules.get("SAPC").unwrap()));
+        assert!(!needs_shipyard(rules.get("MTNK").unwrap()));
+
+        let (mut b, mut meta, mut next_id) = naval_battle();
+        seed_building(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+            10,
+            "GAPOWR",
+            (6, 2),
+        );
+        seed_building(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+            11,
+            "GAPILE",
+            (6, 4),
+        );
+        seed_building(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+            12,
+            "GAREFN",
+            (2, 6),
+        );
+
+        let mut factory = Factory::new(0);
+        factory.refresh(&b, &rules, &meta);
+        let dest = factory
+            .view()
+            .0
+            .into_iter()
+            .find(|c| c.type_id == "DEST")
+            .expect("DEST listed");
+        assert!(!dest.enabled, "ship needs yard, not land factories alone");
+        let mtnk = factory
+            .view()
+            .0
+            .into_iter()
+            .find(|c| c.type_id == "MTNK")
+            .expect("MTNK listed");
+        assert!(!mtnk.enabled, "tank still needs war factory");
+
+        // Place shipyard on water within Adjacent=12 of own base.
+        assert!(b.can_place_water(10, 2, 4, 4));
+        seed_building(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+            20,
+            "GAYARD",
+            (10, 2),
+        );
+        factory.refresh(&b, &rules, &meta);
+        let dest = factory
+            .view()
+            .0
+            .into_iter()
+            .find(|c| c.type_id == "DEST")
+            .unwrap();
+        assert!(dest.enabled, "yard unlocks ships without GAWEAP");
+        assert_eq!(dest.tab, TAB_VEHICLES);
+        let mtnk = factory
+            .view()
+            .0
+            .into_iter()
+            .find(|c| c.type_id == "MTNK")
+            .unwrap();
+        assert!(!mtnk.enabled, "yard must not unlock land tanks");
+
+        let yard_card = factory
+            .view()
+            .0
+            .into_iter()
+            .find(|c| c.type_id == "GAYARD")
+            .unwrap();
+        assert!(yard_card.water_bound);
+        assert_eq!(yard_card.adjacent, 12);
+        assert_eq!(yard_card.w, 4);
+        assert_eq!(yard_card.h, 4);
+    }
+
+    #[test]
+    fn ship_exits_water_ring_and_waits_when_sealed() {
+        let rules = naval_rules();
+        let (mut b, mut meta, mut next_id) = naval_battle();
+        seed_building(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+            10,
+            "GAPOWR",
+            (6, 2),
+        );
+        seed_building(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+            20,
+            "GAYARD",
+            (10, 2),
+        );
+        // Building without meta must not abort factory lookup.
+        let ghost = Unit {
+            id: 99,
+            side: SIDE_PLAYER,
+            x: 0,
+            y: 0,
+            hp: 500,
+            kind: KIND_BUILDING,
+        };
+        assert!(b.reinforce_as(ghost, 0));
+        // reinforce_as rejects id <= max; ghost 99 raises max above next_id=21.
+        next_id = 100;
+
+        let mut factory = Factory::new(0);
+        factory.refresh(&b, &rules, &meta);
+        assert!(factory.build(&mut b, "DEST").is_ok());
+        let total = factory.view().1.unwrap().total;
+        let before = b.units().len();
+        for _ in 0..total {
+            factory.tick(&mut b, &rules, &mut meta, &mut next_id);
+        }
+        assert!(factory.view().1.is_none(), "ship auto-exits via water_exit");
+        assert_eq!(b.units().len(), before + 1);
+        let ship = b
+            .units()
+            .iter()
+            .find(|u| meta.get(&u.id).and_then(|m| m.type_id.as_deref()) == Some("DEST"))
+            .expect("ship");
+        assert_eq!(meta.get(&ship.id).unwrap().type_id.as_deref(), Some("DEST"));
+        // Exit sits on the Chebyshev-1 water ring around (10,2) 4×4.
+        let (fx, fy, fw, fh) = (10, 2, 4, 4);
+        let on_ring = rects_within((ship.x, ship.y, 1, 1), (fx, fy, fw, fh), 1)
+            && !((ship.x >= fx && ship.x < fx + fw) && (ship.y >= fy && ship.y < fy + fh));
+        assert!(on_ring, "spawn at ring cell {},{}", ship.x, ship.y);
+
+        // Seal the exit ring so the next DEST stays queued (no (0,0) teleport).
+        assert!(factory.build(&mut b, "DEST").is_ok());
+        let total = factory.view().1.unwrap().total;
+        seal_water_ring(&mut b, &mut meta, &mut next_id, (fx, fy, fw, fh));
+        assert!(b.water_exit(fx, fy, fw, fh).is_none(), "ring sealed");
+        for _ in 0..total {
+            factory.tick(&mut b, &rules, &mut meta, &mut next_id);
+        }
+        let cur = factory.view().1.expect("must wait without teleport");
+        assert_eq!(cur.type_id, "DEST");
+        assert_eq!(cur.remaining, 0);
+        assert!(!cur.ready);
+    }
+
+    #[test]
+    fn purge_separates_war_factory_and_shipyard_queues() {
+        let rules = naval_rules();
+        let (mut b, mut meta, mut next_id) = naval_battle();
+        seed_building(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+            10,
+            "GAPOWR",
+            (6, 2),
+        );
+        seed_building(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+            11,
+            "GAPILE",
+            (6, 4),
+        );
+        seed_building(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+            12,
+            "GAREFN",
+            (2, 6),
+        );
+        seed_building(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+            13,
+            "GAWEAP",
+            (2, 10),
+        );
+        seed_building(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+            20,
+            "GAYARD",
+            (10, 2),
+        );
+
+        let mut factory = Factory::new(0);
+        factory.refresh(&b, &rules, &meta);
+        assert!(factory.build(&mut b, "MTNK").is_ok());
+        assert!(factory.build(&mut b, "DEST").is_ok());
+        let credits = b.credits();
+
+        // Sell shipyard → only DEST refunded; MTNK stays.
+        assert!(factory.sell(&mut b, &rules, &mut meta, 20).is_ok());
+        let q = factory
+            .queues()
+            .into_iter()
+            .find(|q| q.tab == TAB_VEHICLES)
+            .expect("land vehicle remains");
+        assert_eq!(q.items, vec!["MTNK".to_string()]);
+        assert_eq!(b.credits(), credits + 500 + 1000); // half yard + DEST
+
+        // Rebuild yard, queue DEST, sell war factory → only MTNK refunded.
+        seed_building(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+            21,
+            "GAYARD",
+            (10, 2),
+        );
+        factory.refresh(&b, &rules, &meta);
+        assert!(factory.build(&mut b, "DEST").is_ok());
+        let credits = b.credits();
+        assert!(factory.sell(&mut b, &rules, &mut meta, 13).is_ok());
+        let q = factory
+            .queues()
+            .into_iter()
+            .find(|q| q.tab == TAB_VEHICLES)
+            .expect("ship remains");
+        assert_eq!(q.items, vec!["DEST".to_string()]);
+        assert_eq!(b.credits(), credits + 1000 + 700); // half WEAP + MTNK
+    }
+
+    #[test]
+    fn place_shipyard_rejects_land_and_accepts_water() {
+        let rules = naval_rules();
+        let (mut b, mut meta, mut next_id) = naval_battle();
+        seed_building(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+            10,
+            "GAPOWR",
+            (6, 2),
+        );
+        let mut factory = Factory::new(0);
+        factory.refresh(&b, &rules, &meta);
+        assert!(factory.build(&mut b, "GAYARD").is_ok());
+        let total = factory.view().1.unwrap().total;
+        for _ in 0..total {
+            factory.tick(&mut b, &rules, &mut meta, &mut next_id);
+        }
+        assert!(factory.view().1.unwrap().ready);
+        assert!(factory.view().1.unwrap().water_bound);
+        assert_eq!(factory.view().1.unwrap().adjacent, 12);
+        // Land cell near conyard must fail and keep ready head.
+        assert_eq!(
+            factory.place(&mut b, &rules, &mut meta, &mut next_id, 6, 6),
+            Err("cannot_place")
+        );
+        assert!(factory.view().1.unwrap().ready);
+        // Water within Adjacent=12 succeeds.
+        assert!(
+            factory
+                .place(&mut b, &rules, &mut meta, &mut next_id, 10, 2)
+                .is_ok()
+        );
+        assert!(factory.view().1.is_none());
+        let yard = b
+            .units()
+            .iter()
+            .find(|u| meta.get(&u.id).and_then(|m| m.type_id.as_deref()) == Some("GAYARD"));
+        assert!(yard.is_some());
+    }
+
+    #[test]
+    fn allowlist_includes_faction_naval_roster() {
+        let allied = allowlist(0);
+        for id in ["GAYARD", "DEST", "AEGIS", "DLPH", "CARRIER", "LCRF"] {
+            assert!(allied.iter().any(|x| eq_id(x, id)), "{id}");
+        }
+        let soviet = allowlist(1);
+        for id in ["NAYARD", "SUB", "SQD", "HYD", "DRED", "SAPC"] {
+            assert!(soviet.iter().any(|x| eq_id(x, id)), "{id}");
+        }
+        let yuri = allowlist(2);
+        for id in ["YAYARD", "BSUB", "YHVR"] {
+            assert!(yuri.iter().any(|x| eq_id(x, id)), "{id}");
+        }
+    }
+
+    #[test]
+    fn find_factory_anchor_skips_meta_less_buildings_and_prefers_exit() {
+        let rules = naval_rules();
+        let (mut b, mut meta, mut next_id) = naval_battle();
+        seed_building(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+            10,
+            "GAPOWR",
+            (6, 2),
+        );
+        // Two yards with exits: stable minimum id (30) wins over 40.
+        seed_building(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+            30,
+            "GAYARD",
+            (10, 2),
+        );
+        seed_building(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+            40,
+            "GAYARD",
+            (16, 2),
+        );
+        // War factory id must exceed yard max (40); 13 would be rejected by reinforce_as.
+        seed_building(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+            50,
+            "GAWEAP",
+            (2, 10),
+        );
+        // Meta-less building must not abort (after all seeded ids).
+        assert!(b.reinforce_as(
+            Unit {
+                id: 98,
+                side: SIDE_PLAYER,
+                x: 0,
+                y: 10,
+                hp: 100,
+                kind: KIND_BUILDING,
+            },
+            0
+        ));
+        let dest = rules.get("DEST").unwrap();
+        let exit = find_factory_anchor(&b, &meta, &rules, dest).expect("exit");
+        // Min id among yards with exit is 30 → ring around (10,2).
+        assert!(
+            rects_within((exit.0, exit.1, 1, 1), (10, 2, 4, 4), 1),
+            "expected exit near yard 30, got {exit:?}"
+        );
+        // Land tank anchor stays at war factory when present.
+        let tank = rules.get("MTNK").unwrap();
+        assert_eq!(find_factory_anchor(&b, &meta, &rules, tank), Some((2, 10)));
+        assert_eq!(
+            find_factory_anchor(&b, &meta, &rules, dest).map(|_| ()),
+            Some(()),
+            "shipyard still resolves with land factory present"
+        );
+    }
+
+    /// Seal Chebyshev-1 water ring around a dock footprint with naval blockers.
+    fn seal_water_ring(
+        b: &mut Battle,
+        meta: &mut HashMap<u32, UnitMeta>,
+        next_id: &mut u32,
+        (fx, fy, fw, fh): (i32, i32, i32, i32),
+    ) {
+        let x0 = fx - 1;
+        let y0 = fy - 1;
+        let x1 = fx + fw;
+        let y1 = fy + fh;
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                if !rects_within((x, y, 1, 1), (fx, fy, fw, fh), 1) {
+                    continue;
+                }
+                if x >= fx && x < fx + fw && y >= fy && y < fy + fh {
+                    continue;
+                }
+                if !b.can_place_water(x, y, 1, 1) {
+                    continue;
+                }
+                let id = *next_id;
+                let blocker = Unit {
+                    id,
+                    side: SIDE_PLAYER,
+                    x,
+                    y,
+                    hp: 100,
+                    kind: KIND_VEHICLE,
+                };
+                if b.reinforce_as(blocker, MOBILITY_WATER) {
+                    meta.insert(
+                        id,
+                        UnitMeta {
+                            type_id: Some("DEST".into()),
+                            max_hp: Some(100),
+                            sight: Some(4),
+                        },
+                    );
+                    *next_id = next_id.saturating_add(1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shipyard_falls_back_to_larger_id_when_min_exit_sealed() {
+        let rules = naval_rules();
+        let (mut b, mut meta, mut next_id) = naval_battle();
+        seed_building(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+            10,
+            "GAPOWR",
+            (6, 2),
+        );
+        seed_building(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+            30,
+            "GAYARD",
+            (10, 2),
+        );
+        seed_building(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+            40,
+            "GAYARD",
+            (16, 2),
+        );
+        assert!(b.water_exit(10, 2, 4, 4).is_some());
+        assert!(b.water_exit(16, 2, 4, 4).is_some());
+        seal_water_ring(&mut b, &mut meta, &mut next_id, (10, 2, 4, 4));
+        assert!(b.water_exit(10, 2, 4, 4).is_none(), "min-id yard sealed");
+        assert!(
+            b.water_exit(16, 2, 4, 4).is_some(),
+            "larger yard still open"
+        );
+        let dest = rules.get("DEST").unwrap();
+        let exit = find_factory_anchor(&b, &meta, &rules, dest).expect("fallback exit");
+        assert!(
+            rects_within((exit.0, exit.1, 1, 1), (16, 2, 4, 4), 1),
+            "expected exit near yard 40, got {exit:?}"
+        );
+    }
+
+    #[test]
+    fn air_covering_water_ring_still_allows_ship_exit() {
+        let rules = naval_rules();
+        let (mut b, mut meta, mut next_id) = naval_battle();
+        seed_building(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+            10,
+            "GAPOWR",
+            (6, 2),
+        );
+        seed_building(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+            20,
+            "GAYARD",
+            (10, 2),
+        );
+        let (fx, fy, fw, fh) = (10, 2, 4, 4);
+        let preferred = b.water_exit(fx, fy, fw, fh).expect("open exit");
+        let x0 = fx - 1;
+        let y0 = fy - 1;
+        let x1 = fx + fw;
+        let y1 = fy + fh;
+        let mut covered_preferred = false;
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                if !rects_within((x, y, 1, 1), (fx, fy, fw, fh), 1) {
+                    continue;
+                }
+                if x >= fx && x < fx + fw && y >= fy && y < fy + fh {
+                    continue;
+                }
+                // next_id is a local u32 here (unlike seal_water_ring's &mut).
+                let id = next_id;
+                let flyer = Unit {
+                    id,
+                    side: SIDE_PLAYER,
+                    x,
+                    y,
+                    hp: 100,
+                    kind: KIND_INFANTRY,
+                };
+                assert!(
+                    b.reinforce_as(flyer, rera21_sim::battle::MOBILITY_FLY),
+                    "flyer at ({x},{y})"
+                );
+                meta.insert(
+                    id,
+                    UnitMeta {
+                        type_id: Some("E1".into()),
+                        max_hp: Some(100),
+                        sight: Some(4),
+                    },
+                );
+                next_id = next_id.saturating_add(1);
+                if (x, y) == preferred {
+                    covered_preferred = true;
+                }
+            }
+        }
+        assert!(covered_preferred, "preferred exit cell must be air-covered");
+        assert_eq!(
+            b.water_exit(fx, fy, fw, fh),
+            Some(preferred),
+            "flyers must not seal water exit"
+        );
+        let mut factory = Factory::new(0);
+        factory.refresh(&b, &rules, &meta);
+        assert!(factory.build(&mut b, "DEST").is_ok());
+        let total = factory.view().1.unwrap().total;
+        let before = b.units().len();
+        for _ in 0..total {
+            factory.tick(&mut b, &rules, &mut meta, &mut next_id);
+        }
+        assert!(factory.view().1.is_none(), "ship exits under air cover");
+        assert_eq!(b.units().len(), before + 1);
+        let ship = b.units().iter().find(|u| {
+            meta.get(&u.id).and_then(|m| m.type_id.as_deref()) == Some("DEST")
+                && u.kind == KIND_VEHICLE
+        });
+        assert!(ship.is_some(), "naval product spawned");
+    }
+
+    #[test]
+    fn purge_vehicle_orphans_keeps_head_pause_and_progress() {
+        let rules = naval_rules();
+        let (mut b, mut meta, mut next_id) = naval_battle();
+        seed_building(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+            10,
+            "GAPOWR",
+            (6, 2),
+        );
+        seed_building(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+            11,
+            "GAPILE",
+            (6, 4),
+        );
+        seed_building(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+            12,
+            "GAREFN",
+            (2, 6),
+        );
+        seed_building(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+            13,
+            "GAWEAP",
+            (2, 10),
+        );
+        seed_building(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+            20,
+            "GAYARD",
+            (10, 2),
+        );
+
+        let mut factory = Factory::new(0);
+        factory.refresh(&b, &rules, &meta);
+        assert!(factory.build(&mut b, "MTNK").is_ok());
+        assert!(factory.build(&mut b, "DEST").is_ok());
+        // Partial progress on the land head, then pause land only.
+        factory.tick(&mut b, &rules, &mut meta, &mut next_id);
+        factory.tick(&mut b, &rules, &mut meta, &mut next_id);
+        assert!(factory.pause_build("MTNK").is_ok());
+        let vehicle_qs: Vec<_> = factory
+            .queues()
+            .into_iter()
+            .filter(|q| q.tab == TAB_VEHICLES)
+            .collect();
+        assert_eq!(vehicle_qs.len(), 2, "land then ship under same HUD tab");
+        assert_eq!(vehicle_qs[0].head.type_id, "MTNK");
+        assert_eq!(vehicle_qs[1].head.type_id, "DEST");
+        assert!(vehicle_qs[0].paused, "land pause is independent");
+        assert!(!vehicle_qs[1].paused, "ship must not inherit land pause");
+        assert_eq!(vehicle_qs[0].items, vec!["MTNK".to_string()]);
+        assert_eq!(vehicle_qs[1].items, vec!["DEST".to_string()]);
+        let rem = vehicle_qs[0].head.remaining;
+        assert!(rem < vehicle_qs[0].head.total);
+        assert!(
+            vehicle_qs[1].head.remaining < vehicle_qs[1].head.total,
+            "ship advances on its own FIFO"
+        );
+
+        // Sell shipyard → DEST refunded; MTNK head pause + remaining must survive.
+        assert!(factory.sell(&mut b, &rules, &mut meta, 20).is_ok());
+        let after = factory
+            .queues()
+            .into_iter()
+            .find(|q| q.tab == TAB_VEHICLES)
+            .expect("land head kept");
+        assert_eq!(after.items, vec!["MTNK".to_string()]);
+        assert!(after.paused, "kept head must stay paused");
+        assert_eq!(after.head.remaining, rem, "partial progress must stay");
+        assert_eq!(after.head.type_id, "MTNK");
+    }
+
+    #[test]
+    fn place_buildup_gates_power_and_tech_until_ready() {
+        let rules = allied_buildup_rules();
+        assert_eq!(rules.buildup_ticks, 54);
+        // Dual camp at construction: player-only yard auto-wins and late reinforce
+        // cannot clear winner, so sim ticks (and buildup) would never advance.
+        let units = vec![
+            Unit {
+                id: 1,
+                side: SIDE_PLAYER,
+                x: 2,
+                y: 2,
+                hp: 1000,
+                kind: KIND_BUILDING,
+            },
+            Unit {
+                id: 2,
+                side: 1,
+                x: 14,
+                y: 14,
+                hp: 240,
+                kind: KIND_VEHICLE,
+            },
+        ];
+        let mut b = Battle::new(16, 16, units, vec![false; 256]);
+        b.set_economy(10_000);
+        let mut meta = HashMap::new();
+        meta.insert(
+            1,
+            UnitMeta {
+                type_id: Some("GACNST".into()),
+                max_hp: Some(1000),
+                sight: Some(4),
+            },
+        );
+        meta.insert(
+            2,
+            UnitMeta {
+                type_id: Some("MTNK".into()),
+                max_hp: Some(300),
+                sight: Some(6),
+            },
+        );
+        let _ = b.reserve_structure(1, 4, 4);
+        let mut next_id = 3;
+        let mut factory = Factory::new(0);
+        factory.refresh(&b, &rules, &meta);
+
+        assert!(factory.build(&mut b, "GAPOWR").is_ok());
+        let (_, cur, _) = factory.view();
+        let total = cur.expect("building").total;
+        for _ in 0..total {
+            factory.tick(&mut b, &rules, &mut meta, &mut next_id);
+        }
+        // Yard occupies 2..5,2..5 — (6,2) is free adjacent land.
+        assert!(
+            factory
+                .place(&mut b, &rules, &mut meta, &mut next_id, 6, 2)
+                .is_ok()
+        );
+
+        let power_id = b
+            .units()
+            .iter()
+            .find(|u| u.side == SIDE_PLAYER && u.kind == KIND_BUILDING && u.id != 1)
+            .map(|u| u.id)
+            .expect("placed power");
+        assert_eq!(b.buildup(power_id), Some((0, 54)));
+        assert_eq!(b.structure_size(power_id), Some((2, 2)));
+
+        let (catalog, _, power) = factory.view();
+        assert_eq!(power.output, 0, "power excluded while expanding");
+        let pile = catalog.iter().find(|c| c.type_id == "GAPILE").unwrap();
+        assert!(!pile.enabled, "POWER tech locked during buildup");
+
+        for _ in 0..54 {
+            b.tick();
+            factory.refresh(&b, &rules, &meta);
+            assert!(b.buildup(power_id).is_some());
+        }
+        b.tick();
+        factory.refresh(&b, &rules, &meta);
+        assert_eq!(b.buildup(power_id), None);
+
+        let (catalog, _, power) = factory.view();
+        assert_eq!(power.output, 200);
+        let pile = catalog.iter().find(|c| c.type_id == "GAPILE").unwrap();
+        assert!(pile.enabled, "POWER unlocks after buildup");
+    }
+
+    #[test]
+    fn place_rejects_without_begin_buildup() {
+        let rules = allied_buildup_rules();
+        let (mut b, mut meta, mut next_id) = yard_battle();
+        let mut factory = Factory::new(0);
+        factory.refresh(&b, &rules, &meta);
+        assert!(factory.build(&mut b, "GAPOWR").is_ok());
+        let (_, cur, _) = factory.view();
+        let total = cur.expect("building").total;
+        for _ in 0..total {
+            factory.tick(&mut b, &rules, &mut meta, &mut next_id);
+        }
+        // Far / non-adjacent cell must fail and leave no buildup entry.
+        assert_eq!(
+            factory.place(&mut b, &rules, &mut meta, &mut next_id, 14, 14),
+            Err("cannot_place")
+        );
+        assert_eq!(b.units().len(), 1, "failed place must not spawn");
+        assert!(b.buildup(1).is_none());
+    }
+
+    fn allied_speed_rules() -> Rules {
+        let mut map = allied_rules_sections();
+        map.insert(
+            "General".into(),
+            vec![
+                ("BuildSpeed".into(), ".7".into()),
+                ("MultipleFactory".into(), ".8".into()),
+                ("WallBuildSpeedCoefficient".into(), "3".into()),
+                ("LowPowerPenaltyModifier".into(), "1".into()),
+                ("MinLowPowerProductionSpeed".into(), ".5".into()),
+                ("MaxLowPowerProductionSpeed".into(), ".8".into()),
+            ],
+        );
+        Rules::new(&map)
+    }
+
+    #[test]
+    fn progressive_no_money_order_pause_cancel_and_refund() {
+        let rules = allied_speed_rules();
+        assert!(rules.build_rate.is_some());
+        let (mut b, mut meta, mut next_id) = yard_battle();
+        b.set_economy(0);
+        let mut factory = Factory::new(0);
+        factory.refresh(&b, &rules, &meta);
+
+        let power = factory
+            .view()
+            .0
+            .into_iter()
+            .find(|c| c.type_id == "GAPOWR")
+            .expect("GAPOWR");
+        assert!(power.enabled, "progressive path enables without full cash");
+        assert_eq!(power.ticks, 486);
+
+        assert!(factory.build(&mut b, "GAPOWR").is_ok());
+        assert_eq!(b.credits(), 0, "enqueue must not pre-charge");
+        let (_, cur, _) = factory.view();
+        let cur = cur.expect("queued");
+        assert_eq!(cur.total, 486);
+        assert!(!cur.ready);
+
+        for _ in 0..10 {
+            factory.tick(&mut b, &rules, &mut meta, &mut next_id);
+        }
+        assert_eq!(b.credits(), 0);
+        let head = factory.tabs[TAB_STRUCTURES as usize].head().unwrap();
+        assert_eq!(head.billing.paid(), 0);
+        assert!(!head.ready);
+
+        b.grant(50);
+        factory.tick(&mut b, &rules, &mut meta, &mut next_id);
+        let paid_after = factory.tabs[TAB_STRUCTURES as usize]
+            .head()
+            .unwrap()
+            .billing
+            .paid();
+        assert!(paid_after > 0);
+        assert!(paid_after < 800);
+        let credits_mid = b.credits();
+
+        assert!(factory.pause_build("GAPOWR").is_ok());
+        for _ in 0..20 {
+            factory.tick(&mut b, &rules, &mut meta, &mut next_id);
+        }
+        let head = factory.tabs[TAB_STRUCTURES as usize].head().unwrap();
+        assert_eq!(head.billing.paid(), paid_after, "pause must not charge");
+        assert_eq!(b.credits(), credits_mid);
+
+        assert!(factory.build(&mut b, "GAPOWR").is_ok(), "resume");
+        factory.tick(&mut b, &rules, &mut meta, &mut next_id);
+        let paid_more = factory.tabs[TAB_STRUCTURES as usize]
+            .head()
+            .unwrap()
+            .billing
+            .paid();
+        assert!(paid_more >= paid_after);
+
+        let before_cancel = b.credits();
+        let refund = factory.tabs[TAB_STRUCTURES as usize]
+            .head()
+            .unwrap()
+            .billing
+            .paid();
+        assert!(factory.cancel(&mut b).is_ok());
+        assert_eq!(b.credits(), before_cancel + refund);
+        assert!(refund < 800);
+        assert!(factory.view().1.is_none());
+    }
+
+    #[test]
+    fn progressive_low_power_slows_without_skip_tick() {
+        let rules = allied_speed_rules();
+        let (mut b, mut meta, mut next_id) = yard_battle();
+        seed_building(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+            20,
+            "GAPILE",
+            (6, 4),
+        );
+        let mut factory = Factory::new(0);
+        factory.refresh(&b, &rules, &meta);
+        assert!(!factory.control_powered());
+        assert!(factory.power.drain > factory.power.output);
+
+        let card = factory
+            .view()
+            .0
+            .into_iter()
+            .find(|c| c.type_id == "GAPOWR")
+            .unwrap();
+        // Low power (output 0 / drain from barracks) → T972 for cost 800.
+        assert_eq!(card.ticks, 972, "low power raises charge period");
+
+        assert!(factory.build(&mut b, "GAPOWR").is_ok());
+        let rem0 = factory.view().1.unwrap().remaining;
+        let total0 = factory.view().1.unwrap().total;
+        assert_eq!(total0, 972);
+        assert_eq!(rem0, 972);
+
+        // T972: tick1 pays 0 (800/972 floor), rem stays ceil(800*972/800)=972.
+        factory.tick(&mut b, &rules, &mut meta, &mut next_id);
+        let head1 = factory.tabs[TAB_STRUCTURES as usize].head().unwrap();
+        assert_eq!(head1.billing.paid(), 0);
+        assert_eq!(head1.remaining, 972);
+        assert_eq!(factory.view().1.unwrap().remaining, 972);
+
+        // Tick2 cumulative paid 1 → ceil(799*972/800)=971. No alternate-skip.
+        factory.tick(&mut b, &rules, &mut meta, &mut next_id);
+        let head2 = factory.tabs[TAB_STRUCTURES as usize].head().unwrap();
+        assert_eq!(head2.billing.paid(), 1);
+        assert_eq!(head2.remaining, 971);
+
+        // Tick3 cumulative paid 2 → ceil(798*972/800)=970.
+        factory.tick(&mut b, &rules, &mut meta, &mut next_id);
+        let head3 = factory.tabs[TAB_STRUCTURES as usize].head().unwrap();
+        assert_eq!(head3.billing.paid(), 2);
+        assert_eq!(head3.remaining, 970);
+        assert!(!head3.ready);
+    }
+
+    #[test]
+    fn progressive_multi_factory_shortens_charge_ticks() {
+        let rules = allied_speed_rules();
+        let (mut b, mut meta, mut next_id) = yard_battle();
+        let mut factory = Factory::new(0);
+        factory.refresh(&b, &rules, &meta);
+        let one = factory
+            .view()
+            .0
+            .into_iter()
+            .find(|c| c.type_id == "GAPOWR")
+            .unwrap()
+            .ticks;
+        assert_eq!(one, 486);
+
+        // Second ready construction yard (Factory=BuildingType); no type dedup.
+        seed_building(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+            30,
+            "GACNST",
+            (6, 2),
+        );
+        factory.refresh(&b, &rules, &meta);
+        let two = factory
+            .view()
+            .0
+            .into_iter()
+            .find(|c| c.type_id == "GAPOWR")
+            .unwrap()
+            .ticks;
+        assert_eq!(two, 378);
+
+        assert!(factory.build(&mut b, "GAPOWR").is_ok());
+        assert_eq!(factory.view().1.unwrap().total, 378);
+    }
+
+    #[test]
+    fn progressive_unpaid_tail_cancels_for_zero() {
+        let rules = allied_speed_rules();
+        let (mut b, mut meta, mut next_id) = yard_battle();
+        seed_building(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+            10,
+            "GAPOWR",
+            (6, 2),
+        );
+        seed_building(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+            11,
+            "GAPILE",
+            (6, 4),
+        );
+        b.set_economy(5);
+        let mut factory = Factory::new(0);
+        factory.refresh(&b, &rules, &meta);
+
+        assert!(factory.build(&mut b, "E1").is_ok());
+        assert!(factory.build(&mut b, "E1").is_ok());
+        assert_eq!(factory.tabs[TAB_INFANTRY as usize].len(), 2);
+
+        for _ in 0..3 {
+            factory.tick(&mut b, &rules, &mut meta, &mut next_id);
+        }
+        let head_paid = factory.tabs[TAB_INFANTRY as usize]
+            .head()
+            .unwrap()
+            .billing
+            .paid();
+        assert!(head_paid > 0);
+        let tail_paid = factory.tabs[TAB_INFANTRY as usize].items[1].billing.paid();
+        assert_eq!(tail_paid, 0);
+
+        let before = b.credits();
+        assert!(factory.cancel_type(&mut b, "E1").is_ok());
+        assert_eq!(b.credits(), before, "unpaid tail refunds 0");
+        assert_eq!(factory.tabs[TAB_INFANTRY as usize].len(), 1);
+
+        let before_head = b.credits();
+        assert!(factory.cancel_type(&mut b, "E1").is_ok());
+        assert_eq!(b.credits(), before_head + head_paid);
+    }
+
+    #[test]
+    fn purge_prereq_loss_keeps_factory_jobs_and_refunds_paid_only() {
+        let rules = allied_speed_rules();
+        let (mut b, mut meta, mut next_id) = yard_battle();
+        seed_building(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+            10,
+            "GAPOWR",
+            (6, 2),
+        );
+        seed_building(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+            11,
+            "GAPILE",
+            (6, 4),
+        );
+        b.set_economy(500);
+        let mut factory = Factory::new(0);
+        factory.refresh(&b, &rules, &meta);
+
+        // Fixture already gives GAPILL BuildCat=Combat → defenses tab (capacity 1),
+        // Prerequisite=BARRACKS, and yard BuildingType production. Structures +
+        // defenses are independent tabs so GAPOWR and GAPILL queue together.
+        let pill = factory
+            .view()
+            .0
+            .into_iter()
+            .find(|c| c.type_id == "GAPILL")
+            .expect("GAPILL in catalog");
+        assert_eq!(pill.tab, TAB_DEFENSES);
+        assert!(pill.enabled, "barracks unlocks GAPILL");
+
+        // GAPOWR only needs GACNST — survives when barracks is sold.
+        assert!(factory.build(&mut b, "GAPOWR").is_ok());
+        assert!(factory.build(&mut b, "GAPILL").is_ok());
+        assert_eq!(factory.tabs[TAB_STRUCTURES as usize].len(), 1);
+        assert_eq!(factory.tabs[TAB_DEFENSES as usize].len(), 1);
+        // Defense tab stays capacity-1; a second pill is busy, not a fixture gap.
+        assert!(factory.build(&mut b, "GAPILL").is_err());
+
+        for _ in 0..5 {
+            factory.tick(&mut b, &rules, &mut meta, &mut next_id);
+        }
+        // Both independent heads charge while active.
+        let pill_paid = factory.tabs[TAB_DEFENSES as usize]
+            .head()
+            .unwrap()
+            .billing
+            .paid();
+        assert!(pill_paid > 0);
+        let power_paid = factory.tabs[TAB_STRUCTURES as usize]
+            .head()
+            .unwrap()
+            .billing
+            .paid();
+        assert!(power_paid > 0);
+        let credits_before = b.credits();
+
+        // Sell barracks only — construction yard remains; GAPILL drops, GAPOWR stays.
+        assert!(factory.sell(&mut b, &rules, &mut meta, 11).is_ok());
+        assert!(
+            factory.tabs[TAB_DEFENSES as usize].is_empty(),
+            "prereq loss must purge gated defense"
+        );
+        assert_eq!(
+            factory.tabs[TAB_STRUCTURES as usize].len(),
+            1,
+            "other types must not be removed"
+        );
+        assert_eq!(
+            factory.tabs[TAB_STRUCTURES as usize]
+                .head()
+                .unwrap()
+                .type_id,
+            "GAPOWR"
+        );
+        assert_eq!(
+            factory.tabs[TAB_STRUCTURES as usize]
+                .head()
+                .unwrap()
+                .billing
+                .paid(),
+            power_paid,
+            "kept job must not reset paid"
+        );
+        // Half barracks (500/2) + paid defense only; power job is not refunded.
+        assert_eq!(b.credits(), credits_before + 250 + pill_paid);
+    }
+
+    #[test]
+    fn purge_head_gate_loss_clears_pause_tail_loss_keeps_it() {
+        let rules = naval_rules();
+        let (mut b, mut meta, mut next_id) = naval_battle();
+        seed_building(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+            10,
+            "GAPOWR",
+            (6, 2),
+        );
+        seed_building(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+            11,
+            "GAPILE",
+            (6, 4),
+        );
+        seed_building(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+            12,
+            "GAREFN",
+            (2, 6),
+        );
+        seed_building(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+            13,
+            "GAWEAP",
+            (2, 10),
+        );
+        seed_building(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+            20,
+            "GAYARD",
+            (10, 2),
+        );
+        let mut factory = Factory::new(0);
+        factory.refresh(&b, &rules, &meta);
+        assert!(factory.build(&mut b, "MTNK").is_ok());
+        assert!(factory.build(&mut b, "DEST").is_ok());
+        factory.tick(&mut b, &rules, &mut meta, &mut next_id);
+        assert!(factory.pause_build("MTNK").is_ok());
+        let rem = factory.tabs[Q_LAND].head().unwrap().remaining;
+
+        // Naval gate lost → land head pause and remaining stay.
+        assert!(factory.sell(&mut b, &rules, &mut meta, 20).is_ok());
+        let after_tail = factory
+            .queues()
+            .into_iter()
+            .find(|q| q.tab == TAB_VEHICLES)
+            .expect("MTNK kept");
+        assert_eq!(after_tail.items, vec!["MTNK".to_string()]);
+        assert!(after_tail.paused);
+        assert_eq!(after_tail.head.remaining, rem);
+
+        // Re-queue DEST, pause land, lose land producer → ship queue stays independent.
+        seed_building(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+            21,
+            "GAYARD",
+            (10, 2),
+        );
+        factory.refresh(&b, &rules, &meta);
+        assert!(factory.build(&mut b, "DEST").is_ok());
+        assert!(factory.pause_build("MTNK").is_ok());
+        assert!(factory.sell(&mut b, &rules, &mut meta, 13).is_ok());
+        let after_head = factory
+            .queues()
+            .into_iter()
+            .find(|q| q.tab == TAB_VEHICLES)
+            .expect("DEST remains");
+        assert_eq!(after_head.items, vec!["DEST".to_string()]);
+        assert!(!after_head.paused, "naval pause must not follow land purge");
+    }
+
+    #[test]
+    fn progressive_dual_factory_and_power_billing_preserves_paid() {
+        let rules = allied_speed_rules();
+        let (mut b, mut meta, mut next_id) = yard_battle();
+        let mut factory = Factory::new(0);
+        factory.refresh(&b, &rules, &meta);
+        assert!(factory.build(&mut b, "GAPOWR").is_ok());
+        assert_eq!(factory.view().1.unwrap().total, 486);
+
+        for _ in 0..8 {
+            factory.tick(&mut b, &rules, &mut meta, &mut next_id);
+        }
+        let paid_one = factory.tabs[TAB_STRUCTURES as usize]
+            .head()
+            .unwrap()
+            .billing
+            .paid();
+        assert!(paid_one > 0);
+        let credits_after_one = b.credits();
+
+        // Second ready yard shortens T; paid/fraction must continue, not reset.
+        seed_building(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+            30,
+            "GACNST",
+            (6, 2),
+        );
+        factory.refresh(&b, &rules, &meta);
+        assert_eq!(
+            factory
+                .view()
+                .0
+                .into_iter()
+                .find(|c| c.type_id == "GAPOWR")
+                .unwrap()
+                .ticks,
+            378
+        );
+        let paid_after_dual = factory.tabs[TAB_STRUCTURES as usize]
+            .head()
+            .unwrap()
+            .billing
+            .paid();
+        assert_eq!(
+            paid_after_dual, paid_one,
+            "dual factory must not reset paid"
+        );
+
+        factory.tick(&mut b, &rules, &mut meta, &mut next_id);
+        let paid_two = factory.tabs[TAB_STRUCTURES as usize]
+            .head()
+            .unwrap()
+            .billing
+            .paid();
+        assert!(paid_two >= paid_one);
+        let charged_dual = credits_after_one - b.credits();
+        assert_eq!(charged_dual, paid_two - paid_one);
+
+        // Drop second yard → T returns to 486; paid stays; next charge is not a replay.
+        assert!(factory.sell(&mut b, &rules, &mut meta, 30).is_ok());
+        assert_eq!(
+            factory
+                .view()
+                .0
+                .into_iter()
+                .find(|c| c.type_id == "GAPOWR")
+                .unwrap()
+                .ticks,
+            486
+        );
+        let paid_after_sell = factory.tabs[TAB_STRUCTURES as usize]
+            .head()
+            .unwrap()
+            .billing
+            .paid();
+        assert_eq!(paid_after_sell, paid_two);
+        let credits_mid = b.credits();
+        factory.tick(&mut b, &rules, &mut meta, &mut next_id);
+        let paid_again = factory.tabs[TAB_STRUCTURES as usize]
+            .head()
+            .unwrap()
+            .billing
+            .paid();
+        assert!(paid_again >= paid_two);
+        assert_eq!(credits_mid - b.credits(), paid_again - paid_two);
+
+        // Low power lengthens T without double-charging prior ticks.
+        seed_building(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+            40,
+            "GAPILE",
+            (6, 4),
+        );
+        factory.refresh(&b, &rules, &meta);
+        assert!(!factory.control_powered());
+        let low_t = factory
+            .view()
+            .0
+            .into_iter()
+            .find(|c| c.type_id == "GAPOWR")
+            .unwrap()
+            .ticks;
+        assert!(low_t > 486);
+        let paid_before_low = factory.tabs[TAB_STRUCTURES as usize]
+            .head()
+            .unwrap()
+            .billing
+            .paid();
+        assert_eq!(paid_before_low, paid_again);
+        let credits_low = b.credits();
+        factory.tick(&mut b, &rules, &mut meta, &mut next_id);
+        let paid_low = factory.tabs[TAB_STRUCTURES as usize]
+            .head()
+            .unwrap()
+            .billing
+            .paid();
+        assert!(paid_low >= paid_before_low);
+        assert_eq!(credits_low - b.credits(), paid_low - paid_before_low);
+
+        // Restore power by selling the drain building.
+        assert!(factory.sell(&mut b, &rules, &mut meta, 40).is_ok());
+        assert!(factory.control_powered());
+        assert_eq!(
+            factory
+                .view()
+                .0
+                .into_iter()
+                .find(|c| c.type_id == "GAPOWR")
+                .unwrap()
+                .ticks,
+            486
+        );
+        let paid_restored = factory.tabs[TAB_STRUCTURES as usize]
+            .head()
+            .unwrap()
+            .billing
+            .paid();
+        assert_eq!(paid_restored, paid_low, "power restore must not reset paid");
+        let credits_restore = b.credits();
+        factory.tick(&mut b, &rules, &mut meta, &mut next_id);
+        let paid_final = factory.tabs[TAB_STRUCTURES as usize]
+            .head()
+            .unwrap()
+            .billing
+            .paid();
+        assert_eq!(credits_restore - b.credits(), paid_final - paid_restored);
+    }
+
+    fn allied_proc_alternate_rules(alternate: &str) -> Rules {
+        let mut map = allied_rules_sections();
+        map.insert(
+            "General".into(),
+            vec![("PrerequisiteProcAlternate".into(), alternate.into())],
+        );
+        // Slave miner / custom alternate vehicles are matched by type id string only.
+        let vehicles = map.entry("VehicleTypes".into()).or_default();
+        vehicles.push(("2".into(), "SMIN".into()));
+        map.insert(
+            "SMIN".into(),
+            vec![
+                ("Strength".into(), "1000".into()),
+                ("Cost".into(), "1400".into()),
+                ("Speed".into(), "4".into()),
+                ("Sight".into(), "4".into()),
+                ("Harvester".into(), "yes".into()),
+                ("TechLevel".into(), "-1".into()),
+            ],
+        );
+        Rules::new(&map)
+    }
+
+    fn allied_speed_proc_rules(alternate: &str) -> Rules {
+        let mut map = allied_rules_sections();
+        map.insert(
+            "General".into(),
+            vec![
+                ("BuildSpeed".into(), ".7".into()),
+                ("MultipleFactory".into(), ".8".into()),
+                ("WallBuildSpeedCoefficient".into(), "3".into()),
+                ("LowPowerPenaltyModifier".into(), "1".into()),
+                ("MinLowPowerProductionSpeed".into(), ".5".into()),
+                ("MaxLowPowerProductionSpeed".into(), ".8".into()),
+                ("BuildupTime".into(), ".06".into()),
+                ("PrerequisiteProcAlternate".into(), alternate.into()),
+            ],
+        );
+        let vehicles = map.entry("VehicleTypes".into()).or_default();
+        vehicles.push(("2".into(), "SMIN".into()));
+        map.insert(
+            "SMIN".into(),
+            vec![
+                ("Strength".into(), "1000".into()),
+                ("Cost".into(), "1400".into()),
+                ("Speed".into(), "4".into()),
+                ("Sight".into(), "4".into()),
+                ("Harvester".into(), "yes".into()),
+                ("TechLevel".into(), "-1".into()),
+            ],
+        );
+        Rules::new(&map)
+    }
+
+    fn seed_vehicle(
+        b: &mut Battle,
+        meta: &mut HashMap<u32, UnitMeta>,
+        next_id: &mut u32,
+        id: u32,
+        tid: &str,
+        side: u8,
+        ((x, y), hp): ((i32, i32), i32),
+    ) {
+        let unit = Unit {
+            id,
+            side,
+            x,
+            y,
+            hp,
+            kind: KIND_VEHICLE,
+        };
+        assert!(b.reinforce_as(unit, 0));
+        meta.insert(
+            id,
+            UnitMeta {
+                type_id: Some(tid.into()),
+                max_hp: Some(hp),
+                sight: Some(4),
+            },
+        );
+        if *next_id <= id {
+            *next_id = id + 1;
+        }
+    }
+
+    #[test]
+    fn proc_alternate_sides_no_with_lose_and_custom() {
+        // Empty alternate → living SMIN does not satisfy PROC.
+        {
+            let rules = allied_proc_alternate_rules("");
+            assert!(rules.proc_alternate.is_empty());
+            let (mut b, mut meta, mut next_id) = yard_battle();
+            seed_building(
+                &mut b,
+                &rules,
+                &mut meta,
+                &mut next_id,
+                10,
+                "GAPOWR",
+                (6, 2),
+            );
+            seed_building(
+                &mut b,
+                &rules,
+                &mut meta,
+                &mut next_id,
+                11,
+                "GAPILE",
+                (6, 4),
+            );
+            seed_vehicle(
+                &mut b,
+                &mut meta,
+                &mut next_id,
+                20,
+                "SMIN",
+                SIDE_PLAYER,
+                ((8, 2), 240),
+            );
+            let mut factory = Factory::new(0);
+            factory.refresh(&b, &rules, &meta);
+            assert!(
+                factory
+                    .view()
+                    .0
+                    .iter()
+                    .any(|c| c.type_id == "GAWEAP" && !c.enabled),
+                "no alternate list → SMIN alone cannot unlock PROC"
+            );
+        }
+
+        // Real SMIN alternate: player vehicle unlocks PROC without a refinery.
+        {
+            let rules = allied_proc_alternate_rules("SMIN");
+            let (mut b, mut meta, mut next_id) = yard_battle();
+            seed_building(
+                &mut b,
+                &rules,
+                &mut meta,
+                &mut next_id,
+                10,
+                "GAPOWR",
+                (6, 2),
+            );
+            seed_building(
+                &mut b,
+                &rules,
+                &mut meta,
+                &mut next_id,
+                11,
+                "GAPILE",
+                (6, 4),
+            );
+            // Enemy SMIN must not contribute to the player queue.
+            seed_vehicle(
+                &mut b,
+                &mut meta,
+                &mut next_id,
+                19,
+                "SMIN",
+                1,
+                ((14, 14), 240),
+            );
+            let mut factory = Factory::new(0);
+            factory.refresh(&b, &rules, &meta);
+            assert!(
+                factory
+                    .view()
+                    .0
+                    .iter()
+                    .any(|c| c.type_id == "GAWEAP" && !c.enabled),
+                "enemy alternate vehicle must not satisfy player PROC"
+            );
+
+            seed_vehicle(
+                &mut b,
+                &mut meta,
+                &mut next_id,
+                20,
+                "SMIN",
+                SIDE_PLAYER,
+                ((8, 2), 240),
+            );
+            factory.refresh(&b, &rules, &meta);
+            assert!(
+                factory
+                    .view()
+                    .0
+                    .iter()
+                    .any(|c| c.type_id == "GAWEAP" && c.enabled),
+                "player SMIN satisfies PROC without refinery"
+            );
+            // SMIN must not act as a building unlock for specific type prereqs.
+            assert!(!factory.owned_sig.iter().any(|id| eq_id(id, "SMIN")));
+            assert!(factory.proc_alt);
+
+            // Queue PROC-gated war factory, then lose the last alternate → purge + refund.
+            b.set_economy(5_000);
+            assert!(factory.build(&mut b, "GAWEAP").is_ok());
+            for _ in 0..8 {
+                factory.tick(&mut b, &rules, &mut meta, &mut next_id);
+            }
+            b.set_campaign(true);
+            b.scenario_damage(8, 2, 10_000);
+            assert!(
+                b.units()
+                    .iter()
+                    .find(|u| u.id == 20)
+                    .map(|u| u.hp <= 0)
+                    .unwrap_or(true),
+                "alternate vehicle destroyed"
+            );
+            let before = b.credits();
+            factory.refresh(&b, &rules, &meta);
+            factory.flush_refund(&mut b);
+            assert!(
+                factory
+                    .view()
+                    .0
+                    .iter()
+                    .any(|c| c.type_id == "GAWEAP" && !c.enabled),
+                "losing last alternate clears PROC"
+            );
+            assert!(factory.tabs[TAB_STRUCTURES as usize].is_empty());
+            assert!(b.credits() > before, "purged PROC job refunds");
+        }
+
+        // Custom alternate name (not SMIN) still works; SMIN does not.
+        {
+            let rules = allied_proc_alternate_rules("ALT1");
+            let (mut b, mut meta, mut next_id) = yard_battle();
+            seed_building(
+                &mut b,
+                &rules,
+                &mut meta,
+                &mut next_id,
+                10,
+                "GAPOWR",
+                (6, 2),
+            );
+            seed_building(
+                &mut b,
+                &rules,
+                &mut meta,
+                &mut next_id,
+                11,
+                "GAPILE",
+                (6, 4),
+            );
+            seed_vehicle(
+                &mut b,
+                &mut meta,
+                &mut next_id,
+                20,
+                "SMIN",
+                SIDE_PLAYER,
+                ((8, 2), 240),
+            );
+            let mut factory = Factory::new(0);
+            factory.refresh(&b, &rules, &meta);
+            assert!(
+                factory
+                    .view()
+                    .0
+                    .iter()
+                    .any(|c| c.type_id == "GAWEAP" && !c.enabled)
+            );
+            seed_vehicle(
+                &mut b,
+                &mut meta,
+                &mut next_id,
+                21,
+                "ALT1",
+                SIDE_PLAYER,
+                ((9, 2), 240),
+            );
+            factory.refresh(&b, &rules, &meta);
+            assert!(
+                factory
+                    .view()
+                    .0
+                    .iter()
+                    .any(|c| c.type_id == "GAWEAP" && c.enabled),
+                "custom PrerequisiteProcAlternate vehicle unlocks PROC"
+            );
+        }
+    }
+
+    #[test]
+    fn proc_alternate_loss_refunds_progressive_paid_only() {
+        let rules = allied_speed_proc_rules("SMIN");
+        let (mut b, mut meta, mut next_id) = yard_battle();
+        seed_building(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+            10,
+            "GAPOWR",
+            (6, 2),
+        );
+        seed_building(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+            11,
+            "GAPILE",
+            (6, 4),
+        );
+        seed_vehicle(
+            &mut b,
+            &mut meta,
+            &mut next_id,
+            20,
+            "SMIN",
+            SIDE_PLAYER,
+            ((8, 2), 240),
+        );
+        b.set_economy(500);
+        let mut factory = Factory::new(0);
+        factory.refresh(&b, &rules, &meta);
+        assert!(factory.build(&mut b, "GAWEAP").is_ok());
+        for _ in 0..6 {
+            factory.tick(&mut b, &rules, &mut meta, &mut next_id);
+        }
+        let paid = factory.tabs[TAB_STRUCTURES as usize]
+            .head()
+            .unwrap()
+            .billing
+            .paid();
+        assert!(paid > 0);
+        let credits_mid = b.credits();
+        b.set_campaign(true);
+        b.scenario_damage(8, 2, 10_000);
+        factory.refresh(&b, &rules, &meta);
+        factory.flush_refund(&mut b);
+        assert!(factory.tabs[TAB_STRUCTURES as usize].is_empty());
+        assert_eq!(b.credits(), credits_mid + paid, "refund paid only");
+    }
+
+    #[test]
+    fn buildup_second_factory_counts_speed_not_power_or_tech() {
+        let rules = allied_speed_proc_rules("SMIN");
+        assert_eq!(rules.buildup_ticks, 54);
+        let (mut b, mut meta, mut next_id) = yard_battle();
+        // Hostile unit keeps the match from auto-ending while we tick buildup.
+        seed_vehicle(
+            &mut b,
+            &mut meta,
+            &mut next_id,
+            2,
+            "MTNK",
+            1,
+            ((14, 14), 240),
+        );
+        // yard_battle is player-only, so Battle::new already set a winner; placing
+        // the enemy later does not clear it. Re-run refresh_winner now that both
+        // sides exist so tick() actually advances the buildup clock.
+        b.set_campaign(false);
+        assert_eq!(b.winner(), None);
+        assert_eq!(b.tick_count(), 0);
+        let mut factory = Factory::new(0);
+        factory.refresh(&b, &rules, &meta);
+        let one = factory
+            .view()
+            .0
+            .into_iter()
+            .find(|c| c.type_id == "GAPOWR")
+            .unwrap()
+            .ticks;
+        assert_eq!(one, 486);
+        assert_eq!(factory.producers.building, 1);
+
+        // Spawn a second yard still expanding: speed counts it; tech/power wait.
+        seed_building(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+            30,
+            "GACNST",
+            (6, 2),
+        );
+        assert!(b.begin_buildup(30, rules.buildup_ticks));
+        assert_eq!(b.buildup(30), Some((0, 54)));
+        factory.refresh(&b, &rules, &meta);
+        assert_eq!(factory.producers.building, 2);
+        assert_eq!(
+            factory
+                .view()
+                .0
+                .into_iter()
+                .find(|c| c.type_id == "GAPOWR")
+                .unwrap()
+                .ticks,
+            378,
+            "buildup second factory must shorten T immediately"
+        );
+        assert_eq!(factory.power.output, 0, "expanding yard adds no power");
+        // Owned signature still one GACNST type — no string rebuild storm.
+        assert_eq!(factory.owned_sig.len(), 1);
+        assert!(
+            factory
+                .view()
+                .0
+                .iter()
+                .any(|c| c.type_id == "GAPILE" && !c.enabled),
+            "incomplete second yard must not unlock POWER tech by itself"
+        );
+
+        // Finish the expanding yard: clock +1 each tick; elapsed 1..=54; ready at 55.
+        // Producer count stays 2; still no free power tech during or after buildup.
+        let start = b.tick_count();
+        for step in 1..=54 {
+            b.tick();
+            factory.refresh(&b, &rules, &meta);
+            assert_eq!(b.winner(), None);
+            assert_eq!(b.tick_count(), start + step, "clock advances one per tick");
+            assert_eq!(b.buildup(30), Some((step, 54)));
+            assert_eq!(factory.power.output, 0, "expanding yard adds no power");
+            assert!(
+                factory
+                    .view()
+                    .0
+                    .iter()
+                    .any(|c| c.type_id == "GAPILE" && !c.enabled),
+                "POWER must stay locked for the whole buildup window"
+            );
+        }
+        assert_eq!(b.tick_count(), start + 54);
+        b.tick();
+        factory.refresh(&b, &rules, &meta);
+        assert_eq!(b.tick_count(), start + 55, "ready on the 55th tick");
+        assert_eq!(b.buildup(30), None);
+        assert_eq!(b.winner(), None);
+        assert_eq!(factory.producers.building, 2);
+        assert_eq!(factory.owned_sig.len(), 1, "dedup keeps one GACNST id");
+        assert!(
+            factory
+                .view()
+                .0
+                .iter()
+                .any(|c| c.type_id == "GAPILE" && !c.enabled),
+            "ready second yard still does not grant POWER"
+        );
+    }
+
+    #[test]
+    fn proc_alt_and_second_yard_same_refresh_syncs_ticks() {
+        // Bug: proc_changed took the gate path and skipped sync_catalog_ticks while
+        // producers_changed was also true — GAPOWR stayed T486 until a later refresh.
+        let rules = allied_speed_proc_rules("SMIN");
+        let (mut b, mut meta, mut next_id) = yard_battle();
+        // Power + barracks so PROC can unlock GAWEAP; keep clear of yard at (2,2)
+        // and the second yard seeded at (6,2) below.
+        seed_building(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+            10,
+            "GAPOWR",
+            (6, 6),
+        );
+        seed_building(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+            11,
+            "GAPILE",
+            (8, 6),
+        );
+        let mut factory = Factory::new(0);
+        factory.refresh(&b, &rules, &meta);
+        assert_eq!(
+            factory
+                .view()
+                .0
+                .into_iter()
+                .find(|c| c.type_id == "GAPOWR")
+                .unwrap()
+                .ticks,
+            486
+        );
+        assert!(!factory.proc_alt);
+        assert_eq!(factory.producers.building, 1);
+        assert!(
+            factory
+                .view()
+                .0
+                .iter()
+                .any(|c| c.type_id == "GAWEAP" && !c.enabled),
+            "PROC still locked without alternate / refinery"
+        );
+        let catalog_ptr = factory.catalog.as_ptr();
+        let catalog_len = factory.catalog.len();
+        let sig_ptr = factory.owned_sig.as_ptr();
+        let sig_len = factory.owned_sig.len();
+        assert_eq!(sig_len, 3);
+
+        // One refresh: living PROC alternate + second construction yard (same kinds).
+        seed_vehicle(
+            &mut b,
+            &mut meta,
+            &mut next_id,
+            20,
+            "SMIN",
+            SIDE_PLAYER,
+            ((12, 2), 240),
+        );
+        seed_building(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+            30,
+            "GACNST",
+            (6, 2),
+        );
+        factory.refresh(&b, &rules, &meta);
+
+        assert!(factory.proc_alt);
+        assert_eq!(factory.producers.building, 2);
+        assert_eq!(factory.owned_sig.len(), sig_len, "same building kinds");
+        assert_eq!(factory.owned_sig.as_ptr(), sig_ptr, "no owned_sig rebuild");
+        assert_eq!(factory.catalog.len(), catalog_len);
+        assert_eq!(
+            factory.catalog.as_ptr(),
+            catalog_ptr,
+            "must not regenerate same-kind catalog"
+        );
+        assert_eq!(
+            factory
+                .view()
+                .0
+                .into_iter()
+                .find(|c| c.type_id == "GAPOWR")
+                .unwrap()
+                .ticks,
+            378,
+            "proc_changed path must still apply MultiFactory speed"
+        );
+        assert!(
+            factory
+                .view()
+                .0
+                .iter()
+                .any(|c| c.type_id == "GAWEAP" && c.enabled),
+            "PROC alternate must unlock war factory on the same refresh"
+        );
+    }
+
+    #[test]
+    fn scan_world_unchanged_reuses_owned_sig_without_rebuild() {
+        let rules = allied_proc_alternate_rules("SMIN");
+        let (mut b, mut meta, mut next_id) = yard_battle();
+        seed_building(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+            10,
+            "GAPOWR",
+            (6, 2),
+        );
+        let mut factory = Factory::new(0);
+        factory.refresh(&b, &rules, &meta);
+        let sig_ptr = factory.owned_sig.as_ptr();
+        let sig_cap = factory.owned_sig.capacity();
+        let idx_ptr = factory.owned_idx.as_ptr();
+        let idx_len = factory.owned_idx.len();
+        let catalog_len = factory.catalog.len();
+        assert!(idx_len >= 2);
+
+        factory.refresh(&b, &rules, &meta);
+        factory.refresh(&b, &rules, &meta);
+        assert_eq!(
+            factory.owned_sig.as_ptr(),
+            sig_ptr,
+            "owned_sig buffer reused"
+        );
+        assert_eq!(factory.owned_sig.capacity(), sig_cap);
+        assert_eq!(
+            factory.owned_idx.as_ptr(),
+            idx_ptr,
+            "owned_idx buffer reused"
+        );
+        assert_eq!(factory.owned_idx.len(), idx_len);
+        assert_eq!(factory.catalog.len(), catalog_len);
+        assert!(!factory.owned_idx_scratch.is_empty() || factory.owned_idx_scratch.capacity() > 0);
+    }
+
+    fn naval_speed_rules() -> Rules {
+        let mut map = naval_rules_sections();
+        map.insert(
+            "General".into(),
+            vec![
+                ("BuildSpeed".into(), ".7".into()),
+                ("MultipleFactory".into(), ".8".into()),
+                ("WallBuildSpeedCoefficient".into(), "3".into()),
+                ("LowPowerPenaltyModifier".into(), "1".into()),
+                ("MinLowPowerProductionSpeed".into(), ".5".into()),
+                ("MaxLowPowerProductionSpeed".into(), ".8".into()),
+            ],
+        );
+        Rules::new(&map)
+    }
+
+    fn naval_rules_sections() -> crate::rules::Sections {
+        sections(&[
+            (
+                "BuildingTypes",
+                &[
+                    ("0", "GACNST"),
+                    ("1", "GAPOWR"),
+                    ("2", "GAPILE"),
+                    ("3", "GAREFN"),
+                    ("4", "GAWEAP"),
+                    ("5", "GAYARD"),
+                ],
+            ),
+            (
+                "VehicleTypes",
+                &[("0", "MTNK"), ("1", "DEST"), ("2", "SAPC")],
+            ),
+            (
+                "GACNST",
+                &[
+                    ("Strength", "1000"),
+                    ("Cost", "5000"),
+                    ("Factory", "BuildingType"),
+                    ("Owner", "British,French,Germans,Americans,Alliance"),
+                    ("TechLevel", "-1"),
+                    ("Sight", "4"),
+                ],
+            ),
+            (
+                "GAPOWR",
+                &[
+                    ("Strength", "750"),
+                    ("Cost", "800"),
+                    ("Power", "200"),
+                    ("Prerequisite", "GACNST"),
+                    ("Owner", "British,French,Germans,Americans,Alliance"),
+                    ("TechLevel", "1"),
+                    ("Sight", "4"),
+                ],
+            ),
+            (
+                "GAPILE",
+                &[
+                    ("Strength", "500"),
+                    ("Cost", "500"),
+                    ("Power", "-20"),
+                    ("Prerequisite", "POWER"),
+                    ("Factory", "InfantryType"),
+                    ("Owner", "British,French,Germans,Americans,Alliance"),
+                    ("TechLevel", "1"),
+                    ("Sight", "4"),
+                ],
+            ),
+            (
+                "GAREFN",
+                &[
+                    ("Strength", "1000"),
+                    ("Cost", "2000"),
+                    ("Power", "-50"),
+                    ("Prerequisite", "POWER"),
+                    ("Refinery", "yes"),
+                    ("Owner", "British,French,Germans,Americans,Alliance"),
+                    ("TechLevel", "1"),
+                    ("Sight", "4"),
+                ],
+            ),
+            (
+                "GAWEAP",
+                &[
+                    ("Strength", "1000"),
+                    ("Cost", "2000"),
+                    ("Power", "-30"),
+                    ("Prerequisite", "BARRACKS,PROC"),
+                    ("Factory", "UnitType"),
+                    ("Owner", "British,French,Germans,Americans,Alliance"),
+                    ("TechLevel", "2"),
+                    ("Sight", "4"),
+                ],
+            ),
+            (
+                "GAYARD",
+                &[
+                    ("Strength", "1000"),
+                    ("Cost", "1000"),
+                    ("Power", "-20"),
+                    ("Prerequisite", "POWER"),
+                    ("Factory", "UnitType"),
+                    ("Naval", "yes"),
+                    ("Adjacent", "12"),
+                    ("Foundation", "4x4"),
+                    ("Owner", "British,French,Germans,Americans,Alliance"),
+                    ("TechLevel", "2"),
+                    ("Sight", "4"),
+                ],
+            ),
+            (
+                "MTNK",
+                &[
+                    ("Strength", "300"),
+                    ("Cost", "700"),
+                    ("Speed", "6"),
+                    ("Sight", "6"),
+                    ("Prerequisite", "FACTORY"),
+                    ("Owner", "British,French,Germans,Americans,Alliance"),
+                    ("TechLevel", "2"),
+                ],
+            ),
+            (
+                "DEST",
+                &[
+                    ("Strength", "200"),
+                    ("Cost", "1000"),
+                    ("Speed", "6"),
+                    ("Sight", "6"),
+                    ("Naval", "yes"),
+                    ("SpeedType", "Float"),
+                    ("Prerequisite", "GAYARD"),
+                    ("Owner", "British,French,Germans,Americans,Alliance"),
+                    ("TechLevel", "2"),
+                ],
+            ),
+            (
+                "SAPC",
+                &[
+                    ("Strength", "180"),
+                    ("Cost", "900"),
+                    ("Speed", "6"),
+                    ("Sight", "5"),
+                    ("Naval", "yes"),
+                    ("Locomotor", "Hover"),
+                    ("Prerequisite", "GAYARD"),
+                    ("Owner", "British,French,Germans,Americans,Alliance"),
+                    ("TechLevel", "2"),
+                ],
+            ),
+        ])
+    }
+
+    fn seed_naval_producers(
+        b: &mut Battle,
+        rules: &Rules,
+        meta: &mut HashMap<u32, UnitMeta>,
+        next_id: &mut u32,
+    ) {
+        seed_building(b, rules, meta, next_id, 10, "GAPOWR", (6, 2));
+        seed_building(b, rules, meta, next_id, 11, "GAPILE", (6, 4));
+        seed_building(b, rules, meta, next_id, 12, "GAREFN", (2, 6));
+        seed_building(b, rules, meta, next_id, 13, "GAWEAP", (2, 10));
+        seed_building(b, rules, meta, next_id, 20, "GAYARD", (10, 2));
+    }
+
+    #[test]
+    fn dual_vehicle_queues_share_hud_tab_and_bill_land_then_ship() {
+        let rules = naval_speed_rules();
+        assert!(rules.build_rate.is_some());
+        let (mut b, mut meta, mut next_id) = naval_battle();
+        seed_naval_producers(&mut b, &rules, &mut meta, &mut next_id);
+        let mut factory = Factory::new(0);
+        factory.refresh(&b, &rules, &meta);
+        assert!(factory.build(&mut b, "MTNK").is_ok());
+        assert!(factory.build(&mut b, "DEST").is_ok());
+        let qs = factory.queues();
+        let vehicle: Vec<_> = qs.iter().filter(|q| q.tab == TAB_VEHICLES).collect();
+        assert_eq!(vehicle.len(), 2);
+        assert_eq!(vehicle[0].head.type_id, "MTNK");
+        assert_eq!(vehicle[1].head.type_id, "DEST");
+        assert!(
+            qs.iter().all(|q| (q.tab as usize) < TAB_COUNT),
+            "no fifth HUD tab"
+        );
+
+        // Shared balance: with 1 credit, only land bills this tick (land before ship).
+        b.set_economy(1);
+        factory.tick(&mut b, &rules, &mut meta, &mut next_id);
+        assert_eq!(factory.tabs[Q_LAND].head().unwrap().billing.paid(), 1);
+        assert_eq!(factory.tabs[Q_NAVAL].head().unwrap().billing.paid(), 0);
+        assert_eq!(b.credits(), 0);
+        // Next tick with enough credits: both advance; land still first within the tick.
+        b.set_economy(5);
+        let before = b.credits();
+        factory.tick(&mut b, &rules, &mut meta, &mut next_id);
+        let land_paid = factory.tabs[Q_LAND].head().unwrap().billing.paid();
+        let ship_paid = factory.tabs[Q_NAVAL].head().unwrap().billing.paid();
+        assert!(land_paid > 1, "land billed again");
+        assert!(ship_paid > 0, "ship billed after land");
+        assert_eq!(land_paid + ship_paid, before - b.credits() + 1); // +1 already paid on land
+
+        // Independent pause: land freeze must not stop ship billing.
+        assert!(factory.pause_build("MTNK").is_ok());
+        let ship_before = factory.tabs[Q_NAVAL].head().unwrap().billing.paid();
+        let land_before = factory.tabs[Q_LAND].head().unwrap().billing.paid();
+        b.set_economy(50);
+        factory.tick(&mut b, &rules, &mut meta, &mut next_id);
+        assert_eq!(
+            factory.tabs[Q_LAND].head().unwrap().billing.paid(),
+            land_before,
+            "paused land must not charge"
+        );
+        assert!(
+            factory.tabs[Q_NAVAL].head().unwrap().billing.paid() > ship_before,
+            "unpaused ship keeps charging"
+        );
+
+        // CancelType refunds paid only on that FIFO.
+        let ship_paid = factory.tabs[Q_NAVAL].head().unwrap().billing.paid();
+        let credits = b.credits();
+        assert!(factory.cancel_type(&mut b, "DEST").is_ok());
+        assert_eq!(b.credits(), credits + ship_paid);
+        assert!(factory.tabs[Q_NAVAL].is_empty());
+        assert!(!factory.tabs[Q_LAND].is_empty());
+    }
+
+    #[test]
+    fn dual_vehicle_queues_independent_capacity_purge_and_exit_block() {
+        // Capacity 1 each: land full must not busy the ship queue.
+        let mut map = naval_rules_sections();
+        map.insert(
+            "General".into(),
+            vec![("MaximumQueuedObjects".into(), "0".into())],
+        );
+        let rules = Rules::new(&map);
+        assert_eq!(rules.queue_capacity, 1);
+        let (mut b, mut meta, mut next_id) = naval_battle();
+        seed_naval_producers(&mut b, &rules, &mut meta, &mut next_id);
+        let mut factory = Factory::new(0);
+        factory.refresh(&b, &rules, &meta);
+        assert!(factory.build(&mut b, "MTNK").is_ok());
+        assert_eq!(factory.build(&mut b, "MTNK"), Err("busy"));
+        assert!(factory.build(&mut b, "DEST").is_ok());
+        assert_eq!(factory.build(&mut b, "DEST"), Err("busy"));
+        assert_eq!(factory.tabs[Q_LAND].len(), 1);
+        assert_eq!(factory.tabs[Q_NAVAL].len(), 1);
+
+        // Independent factory-loss refunds (compat upfront path).
+        let credits = b.credits();
+        assert!(factory.sell(&mut b, &rules, &mut meta, 20).is_ok());
+        assert!(factory.tabs[Q_NAVAL].is_empty());
+        assert_eq!(factory.tabs[Q_LAND].len(), 1);
+        assert_eq!(b.credits(), credits + 500 + 1000); // half yard + DEST
+
+        // Rebuild yard, requeue ship, seal exit — land still exits while ship waits.
+        seed_building(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+            21,
+            "GAYARD",
+            (10, 2),
+        );
+        factory.refresh(&b, &rules, &meta);
+        assert!(factory.build(&mut b, "DEST").is_ok());
+        seal_water_ring(&mut b, &mut meta, &mut next_id, (10, 2, 4, 4));
+        assert!(b.water_exit(10, 2, 4, 4).is_none());
+        let land_total = factory.tabs[Q_LAND].head().unwrap().total;
+        let ship_total = factory.tabs[Q_NAVAL].head().unwrap().total;
+        let units_before = b.units().len();
+        for _ in 0..land_total.max(ship_total) {
+            factory.tick(&mut b, &rules, &mut meta, &mut next_id);
+        }
+        assert!(
+            factory.tabs[Q_LAND].is_empty(),
+            "land must exit beside war factory"
+        );
+        assert!(
+            b.units()
+                .iter()
+                .any(|u| meta.get(&u.id).and_then(|m| m.type_id.as_deref()) == Some("MTNK")),
+            "land product spawned"
+        );
+        assert!(
+            b.units().len() > units_before,
+            "land spawn increases unit count"
+        );
+        let ship_head = factory.tabs[Q_NAVAL]
+            .head()
+            .expect("ship waits on sealed exit");
+        assert_eq!(ship_head.type_id, "DEST");
+        assert_eq!(ship_head.remaining, 0);
+        assert!(!ship_head.ready);
+    }
+
+    /// Ground WeaponsFactory rules: 5×3, ExitCoord→(2,1), Bib door, DeployTime=.044→39.
+    fn war_lane_rules_sections() -> crate::rules::Sections {
+        let mut map = allied_rules_sections();
+        let weap = map.get_mut("GAWEAP").expect("GAWEAP");
+        weap.push(("WeaponsFactory".into(), "yes".into()));
+        weap.push(("Bib".into(), "yes".into()));
+        weap.push(("ExitCoord".into(), "512,256,0".into()));
+        weap.push(("DeployTime".into(), ".044".into()));
+        weap.push(("Foundation".into(), "5x3".into()));
+        map
+    }
+
+    fn war_lane_rules() -> Rules {
+        Rules::new(&war_lane_rules_sections())
+    }
+
+    fn seed_war_factory(
+        b: &mut Battle,
+        rules: &Rules,
+        meta: &mut HashMap<u32, UnitMeta>,
+        next_id: &mut u32,
+        id: u32,
+        cell: (i32, i32),
+    ) {
+        seed_building(b, rules, meta, next_id, id, "GAWEAP", cell);
+        assert_eq!(
+            b.structure_size(id),
+            Some((5, 3)),
+            "GAWEAP reserves real 5x3 foundation"
+        );
+        register_apron_if_needed(b, rules, meta, id);
+        let lane = rules
+            .factory_lane(rules.get("GAWEAP").unwrap().index)
+            .expect("GAWEAP factory_lane");
+        assert!(lane.apron);
+        assert_eq!(lane.offset, Some((2, 1)));
+        assert_eq!(lane.delay, 39);
+    }
+
+    fn seed_lane_prereqs(
+        b: &mut Battle,
+        rules: &Rules,
+        meta: &mut HashMap<u32, UnitMeta>,
+        next_id: &mut u32,
+    ) {
+        seed_building(b, rules, meta, next_id, 10, "GAPOWR", (6, 2));
+        seed_building(b, rules, meta, next_id, 11, "GAPILE", (6, 4));
+        seed_building(b, rules, meta, next_id, 12, "GAREFN", (9, 2));
+    }
+
+    #[test]
+    fn war_factory_lane_waits_then_clears_delivery() {
+        let rules = war_lane_rules();
+        let (mut b, mut meta, mut next_id) = yard_battle();
+        // yard_battle is player-only and auto-wins; campaign keeps tick/delivery alive.
+        b.set_campaign(true);
+        seed_lane_prereqs(&mut b, &rules, &mut meta, &mut next_id);
+        seed_war_factory(&mut b, &rules, &mut meta, &mut next_id, 20, (2, 8));
+        let mut factory = Factory::new(0);
+        factory.refresh(&b, &rules, &meta);
+        assert!(factory.build(&mut b, "MTNK").is_ok());
+        let total = factory.tabs[Q_LAND].head().unwrap().total;
+        for _ in 0..total {
+            factory.tick(&mut b, &rules, &mut meta, &mut next_id);
+        }
+        assert!(factory.tabs[Q_LAND].is_empty());
+        let (vid, elapsed0) = b.factory_delivery(20).expect("delivery active");
+        assert_eq!(elapsed0, 0);
+        assert_eq!(
+            meta.get(&vid).and_then(|m| m.type_id.as_deref()),
+            Some("MTNK")
+        );
+        let tank = b.units().iter().find(|u| u.id == vid).unwrap();
+        assert_eq!(
+            (tank.x, tank.y),
+            (4, 9),
+            "ExitCoord relative (2,1) on (2,8)"
+        );
+        // Wait DeployTime then drive to door; delivery clears after the last stride.
+        for _ in 0..2_000 {
+            if b.factory_delivery(20).is_none() {
+                break;
+            }
+            b.tick();
+        }
+        assert!(
+            b.factory_delivery(20).is_none(),
+            "delivery clears after exit"
+        );
+        let done = b.units().iter().find(|u| u.id == vid).unwrap();
+        assert_eq!(done.x, 6, "door parking x = factory.x + w - 1");
+        assert_eq!(done.y, 9);
+    }
+
+    #[test]
+    fn war_factory_blocked_door_retries_without_rechanging() {
+        let rules = war_lane_rules();
+        let (mut b, mut meta, mut next_id) = yard_battle();
+        b.set_campaign(true);
+        seed_lane_prereqs(&mut b, &rules, &mut meta, &mut next_id);
+        seed_war_factory(&mut b, &rules, &mut meta, &mut next_id, 20, (2, 8));
+        // Enemy on the door cell (relative 4,1 → absolute 6,9) — no ally yield.
+        let blocker = Unit {
+            id: 99,
+            side: 1,
+            x: 6,
+            y: 9,
+            hp: 200,
+            kind: KIND_VEHICLE,
+        };
+        assert!(b.reinforce_as(blocker, 0));
+        meta.insert(
+            99,
+            UnitMeta {
+                type_id: Some("MTNK".into()),
+                max_hp: Some(200),
+                sight: Some(6),
+            },
+        );
+        if next_id <= 99 {
+            next_id = 100;
+        }
+
+        let mut factory = Factory::new(0);
+        factory.refresh(&b, &rules, &meta);
+        let credits_before = b.credits();
+        assert!(factory.build(&mut b, "MTNK").is_ok());
+        let spent = credits_before - b.credits();
+        assert!(spent > 0);
+        let total = factory.tabs[Q_LAND].head().unwrap().total;
+        for _ in 0..total {
+            factory.tick(&mut b, &rules, &mut meta, &mut next_id);
+        }
+        assert!(
+            factory.tabs[Q_LAND].head().is_some(),
+            "blocked door keeps paid head"
+        );
+        assert_eq!(factory.tabs[Q_LAND].head().unwrap().type_id, "MTNK");
+        assert_eq!(factory.tabs[Q_LAND].head().unwrap().remaining, 0);
+        let credits_blocked = b.credits();
+        for _ in 0..8 {
+            factory.tick(&mut b, &rules, &mut meta, &mut next_id);
+        }
+        assert_eq!(b.credits(), credits_blocked, "retry must not charge again");
+        assert!(factory.tabs[Q_LAND].head().is_some());
+
+        // Script-move the enemy off the door and retry — still no extra charge.
+        b.script_move(1, &[99], 0, 0);
+        for _ in 0..64 {
+            b.tick();
+            if b.units().iter().find(|u| u.id == 99).map(|u| (u.x, u.y)) != Some((6, 9)) {
+                break;
+            }
+        }
+        assert_ne!(
+            b.units().iter().find(|u| u.id == 99).map(|u| (u.x, u.y)),
+            Some((6, 9)),
+            "blocker left the door"
+        );
+        for _ in 0..16 {
+            if factory.tabs[Q_LAND].is_empty() {
+                break;
+            }
+            factory.tick(&mut b, &rules, &mut meta, &mut next_id);
+        }
+        assert!(factory.tabs[Q_LAND].is_empty(), "unblocked door exits");
+        assert_eq!(b.credits(), credits_blocked);
+        assert!(b.factory_delivery(20).is_some());
+    }
+
+    #[test]
+    fn war_factory_multi_picks_lowest_id_that_can_exit() {
+        // Same-side idle on the lower door: spawn path must request yield, then the
+        // higher-id factory can still exit while the ally occupies the lower door.
+        {
+            let rules = war_lane_rules();
+            let (mut b, mut meta, mut next_id) = yard_battle();
+            b.set_campaign(true);
+            seed_lane_prereqs(&mut b, &rules, &mut meta, &mut next_id);
+            seed_war_factory(&mut b, &rules, &mut meta, &mut next_id, 20, (2, 8));
+            seed_war_factory(&mut b, &rules, &mut meta, &mut next_id, 30, (8, 8));
+            let ally = Unit {
+                id: 97,
+                side: SIDE_PLAYER,
+                x: 6,
+                y: 9,
+                hp: 200,
+                kind: KIND_VEHICLE,
+            };
+            assert!(b.reinforce_as(ally, 0));
+            meta.insert(
+                97,
+                UnitMeta {
+                    type_id: Some("MTNK".into()),
+                    max_hp: Some(200),
+                    sight: Some(6),
+                },
+            );
+            if next_id <= 97 {
+                next_id = 98;
+            }
+            // Align so (tick + producer 20) % 6 == 0 when spawn tries the lower door.
+            while b.tick_count().wrapping_add(20) % 6 != 0 {
+                b.tick();
+            }
+            let mut factory = Factory::new(0);
+            factory.refresh(&b, &rules, &meta);
+            assert!(factory.build(&mut b, "MTNK").is_ok());
+            let total = factory.tabs[Q_LAND].head().unwrap().total;
+            for _ in 0..total {
+                factory.tick(&mut b, &rules, &mut meta, &mut next_id);
+            }
+            assert!(
+                matches!(
+                    b.player_order_target(97),
+                    Some(rera21_sim::battle::OrderTarget::Move { .. })
+                ),
+                "idle same-side door occupant must be ordered aside"
+            );
+            assert!(factory.tabs[Q_LAND].is_empty());
+            let (vid, _) = b.factory_delivery(30).expect("higher-id factory delivers");
+            assert!(b.factory_delivery(20).is_none());
+            let tank = b.units().iter().find(|u| u.id == vid).unwrap();
+            assert_eq!((tank.x, tank.y), (10, 9), "spawn on factory 30 ExitCoord");
+        }
+
+        // Enemy seals lower-id door; higher-id factory must take the job.
+        let rules = war_lane_rules();
+        let (mut b, mut meta, mut next_id) = yard_battle();
+        b.set_campaign(true);
+        seed_lane_prereqs(&mut b, &rules, &mut meta, &mut next_id);
+        seed_war_factory(&mut b, &rules, &mut meta, &mut next_id, 20, (2, 8));
+        seed_war_factory(&mut b, &rules, &mut meta, &mut next_id, 30, (8, 8));
+        let blocker = Unit {
+            id: 98,
+            side: 1,
+            x: 6,
+            y: 9,
+            hp: 200,
+            kind: KIND_VEHICLE,
+        };
+        assert!(b.reinforce_as(blocker, 0));
+        meta.insert(
+            98,
+            UnitMeta {
+                type_id: Some("MTNK".into()),
+                max_hp: Some(200),
+                sight: Some(6),
+            },
+        );
+        if next_id <= 98 {
+            next_id = 99;
+        }
+
+        let mut factory = Factory::new(0);
+        factory.refresh(&b, &rules, &meta);
+        assert!(factory.build(&mut b, "MTNK").is_ok());
+        let total = factory.tabs[Q_LAND].head().unwrap().total;
+        for _ in 0..total {
+            factory.tick(&mut b, &rules, &mut meta, &mut next_id);
+        }
+        assert!(factory.tabs[Q_LAND].is_empty());
+        let (vid, _) = b.factory_delivery(30).expect("higher-id factory delivers");
+        assert!(b.factory_delivery(20).is_none());
+        let tank = b.units().iter().find(|u| u.id == vid).unwrap();
+        assert_eq!((tank.x, tank.y), (10, 9), "spawn on factory 30 ExitCoord");
+    }
+
+    #[test]
+    fn war_factory_under_construction_keeps_head_no_fallback() {
+        // Case 1: sole war factory already expanding — vehicle gate stays locked.
+        {
+            let rules = war_lane_rules();
+            let (mut b, mut meta, mut next_id) = yard_battle();
+            b.set_campaign(true);
+            seed_lane_prereqs(&mut b, &rules, &mut meta, &mut next_id);
+            seed_war_factory(&mut b, &rules, &mut meta, &mut next_id, 20, (2, 8));
+            assert!(b.begin_buildup(20, rules.buildup_ticks.max(1)));
+            assert!(b.buildup(20).is_some());
+
+            let mut factory = Factory::new(0);
+            factory.refresh(&b, &rules, &meta);
+            assert!(
+                factory
+                    .view()
+                    .0
+                    .iter()
+                    .any(|c| c.type_id == "MTNK" && !c.enabled),
+                "expanding-only war factory must not unlock MTNK"
+            );
+            let credits_before = b.credits();
+            assert_eq!(factory.build(&mut b, "MTNK"), Err("disabled"));
+            assert_eq!(
+                b.credits(),
+                credits_before,
+                "rejected order must not charge"
+            );
+            assert!(factory.tabs[Q_LAND].is_empty());
+        }
+
+        // Case 2: order while ready, then expand before exit — paid head waits on
+        // WarExit::Blocked (no spiral / no re-charge); clear buildup and exit once.
+        // advance_tab probes exit without refresh so ownership purge does not drop
+        // the already-paid job before the lane Blocked path runs.
+        let rules = war_lane_rules();
+        let (mut b, mut meta, mut next_id) = yard_battle();
+        b.set_campaign(true);
+        seed_lane_prereqs(&mut b, &rules, &mut meta, &mut next_id);
+        seed_war_factory(&mut b, &rules, &mut meta, &mut next_id, 20, (2, 8));
+
+        let mut factory = Factory::new(0);
+        factory.refresh(&b, &rules, &meta);
+        let credits_before = b.credits();
+        assert!(factory.build(&mut b, "MTNK").is_ok());
+        let spent = credits_before - b.credits();
+        assert!(spent > 0);
+        let total = factory.tabs[Q_LAND].head().unwrap().total;
+        assert!(total >= 1);
+        for _ in 0..(total - 1) {
+            factory.tick(&mut b, &rules, &mut meta, &mut next_id);
+        }
+        assert_eq!(factory.tabs[Q_LAND].head().unwrap().remaining, 1);
+        assert!(b.begin_buildup(20, rules.buildup_ticks.max(1)));
+        assert!(b.buildup(20).is_some());
+
+        let units_before = b.units().len();
+        factory.advance_tab(&mut b, &rules, &mut meta, &mut next_id, Q_LAND);
+        assert!(
+            factory.tabs[Q_LAND].head().is_some(),
+            "under-construction factory must not drop the queue head"
+        );
+        assert_eq!(factory.tabs[Q_LAND].head().unwrap().type_id, "MTNK");
+        assert_eq!(factory.tabs[Q_LAND].head().unwrap().remaining, 0);
+        assert_eq!(b.units().len(), units_before, "no fallback spawn");
+        assert!(b.factory_delivery(20).is_none());
+        let credits_blocked = b.credits();
+        for _ in 0..8 {
+            factory.advance_tab(&mut b, &rules, &mut meta, &mut next_id, Q_LAND);
+        }
+        assert_eq!(b.credits(), credits_blocked, "retry must not charge again");
+        assert!(factory.tabs[Q_LAND].head().is_some());
+        assert_eq!(
+            b.units().len(),
+            units_before,
+            "retries must not spiral reinforce"
+        );
+        assert!(b.factory_delivery(20).is_none());
+
+        // Ready again: one exit only, still no extra charge.
+        assert!(b.begin_buildup(20, 0));
+        assert!(b.buildup(20).is_none());
+        factory.tick(&mut b, &rules, &mut meta, &mut next_id);
+        assert!(factory.tabs[Q_LAND].is_empty(), "ready factory exits once");
+        assert_eq!(b.credits(), credits_blocked);
+        let (vid, _) = b.factory_delivery(20).expect("single delivery");
+        assert_eq!(b.units().len(), units_before + 1);
+        assert_eq!(
+            meta.get(&vid).and_then(|m| m.type_id.as_deref()),
+            Some("MTNK")
+        );
+        for _ in 0..8 {
+            factory.tick(&mut b, &rules, &mut meta, &mut next_id);
+        }
+        assert!(factory.tabs[Q_LAND].is_empty());
+        assert_eq!(b.units().len(), units_before + 1, "no second spawn");
+        assert_eq!(b.credits(), credits_blocked);
+    }
+}

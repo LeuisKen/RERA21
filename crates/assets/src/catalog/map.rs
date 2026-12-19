@@ -32,3 +32,28 @@ pub enum MapRejection {
     Theater,
     TileSet,
 }
+
+impl MapPolicy {
+    /// Return the first failed header check, or `Ok(())` when all pass.
+    pub fn check(self, header: MapHeader) -> Result<(), MapRejection> {
+        if header.ini_format < self.min_ini_format {
+            return Err(MapRejection::IniFormat);
+        }
+        if let MapKind::SpecialMission {
+            player_layout_valid: false,
+        } = header.kind
+        {
+            return Err(MapRejection::SpecialMissionPlayer);
+        }
+        if matches!(header.kind, MapKind::Standard)
+            && header.starting_locations < self.min_standard_starts
+        {
+            return Err(MapRejection::StartingLocations);
+        }
+        match self.theater_max_tile {
+            None => Err(MapRejection::Theater),
+            Some(max) if header.max_tile > max => Err(MapRejection::TileSet),
+            Some(_) => Ok(()),
+        }
+    }
+}

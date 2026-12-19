@@ -22,4 +22,19 @@ impl SearchScratch {
     pub fn capacity(&self) -> usize {
         self.0.capacity()
     }
+
+    /// Append a default node that only sets `cell`, returning a mutable borrow.
+    pub fn push(&mut self, cell: u32) -> &mut SearchNode {
+        self.0.push(SearchNode {
+            cell,
+            ..Default::default()
+        });
+        let index = self.0.len() - 1;
+        &mut self.0[index]
+    }
+
+    /// Drop logical length while keeping allocated capacity for reuse.
+    pub fn reset(&mut self) {
+        self.0.clear();
+    }
 }

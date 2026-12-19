@@ -1,0 +1,1236 @@
+//! Building garrison: approach edge, embark into cargo, evacuate, occupy-fire rotation.
+//! Parent owns `Agent::{quarters,garrison_target}`, tick / fire wiring, and SIDE_NEUTRAL.
+//! Reuses engineer footprint BFS and transport cargo; no transport-internal access.
+
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+
+use super::{
+    Ballistics, Battle, KIND_BASE, KIND_INFANTRY, MOBILITY_FLY, MOBILITY_LAND, Order, SIDE_NEUTRAL,
+    SIDE_PLAYER, UNIT_CAP, UnitSpec, WeaponSpec, maneuvers::Maneuver,
+};
+
+/// Sentinel: shelter has not recorded a claim-side yet.
+const CLAIM_UNSET: u8 = 0xFF;
+
+/// Per-techno garrison / occupier profile bound via [`Battle::configure_quarters`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Quarters {
+    pub capacity: u8,
+    pub can_fire: bool,
+    pub red_percent: u8,
+    pub occupier: bool,
+    pub weapon: Option<WeaponSpec>,
+    pub ballistics: Ballistics,
+    /// `TechLevel=-1` map shelter: auto-evac at ConditionRed; empty → civilian.
+    pub map_garrison: bool,
+    /// Side recorded when an empty shelter was first claimed (`CLAIM_UNSET` if none).
+    pub claim_side: u8,
+}
+
+impl Default for Quarters {
+    fn default() -> Self {
+        Self {
+            capacity: 0,
+            can_fire: false,
+            red_percent: 0,
+            occupier: false,
+            weapon: None,
+            ballistics: Ballistics::default(),
+            map_garrison: false,
+            claim_side: CLAIM_UNSET,
+        }
+    }
+}
+
+impl Battle {
+    /// Bind quarters on a living unit. Always succeeds for a living id (defaults ok).
+    /// Preserves an in-progress [`Quarters::claim_side`] across rebinds.
+    pub fn configure_quarters(&mut self, id: u32, mut quarters: Quarters) -> bool {
+        let Some(i) = self.index_of(id) else {
+            return false;
+        };
+        if self.units[i].hp <= 0 {
+            return false;
+        }
+        if let Some(old) = self.agents[i].quarters.as_ref() {
+            if old.claim_side != CLAIM_UNSET {
+                quarters.claim_side = old.claim_side;
+            }
+        }
+        self.agents[i].quarters = Some(Box::new(quarters));
+        true
+    }
+
+    /// Read-only admission: shelter / capacity / first-occupant / control (no pathing).
+    ///
+    /// Path reachability still gates [`Self::garrison`] via engineer BFS scratch.
+    pub fn can_garrison(&self, ids: &[u32], target: u32) -> bool {
+        self.garrison_admission(ids, target).is_some()
+    }
+
+    /// Order living player occupier infantry into a neutral / player shelter.
+    /// Whole-batch validation (capacity includes cargo + reservations); no partial mutate.
+    pub fn garrison(&mut self, ids: &[u32], target: u32) -> bool {
+        let Some(batch) = self.garrison_admission(ids, target) else {
+            return false;
+        };
+
+        self.ensure_occupancy();
+        for &id in &batch {
+            let Some(ui) = self.index_of(id) else {
+                return false;
+            };
+            let Some(ti) = self.index_of(target) else {
+                return false;
+            };
+            if !self.adjacent_to_capture_target(ui, ti)
+                && self.capture_approach_cell(ui, ti).is_none()
+            {
+                return false;
+            }
+        }
+
+        // Commit: cancel competing orders, then assign targets in stable id order.
+        self.cancel_boarding(&batch);
+        self.cancel_capture(&batch);
+        for &id in &batch {
+            let Some(ui) = self.index_of(id) else {
+                continue;
+            };
+            let Some(ti) = self.index_of(target) else {
+                break;
+            };
+            self.leave_stance(ui);
+            self.clear_maneuver(ui);
+            self.agents[ui].garrison_target = Some(target);
+            self.agents[ui].retaliate = false;
+            if self.adjacent_to_capture_target(ui, ti) {
+                self.agents[ui].order = Order::Idle;
+            } else if let Some((x, y)) = self.capture_approach_cell(ui, ti) {
+                self.agents[ui].order = Order::Move { x, y };
+            } else {
+                self.clear_garrison_at(ui);
+            }
+        }
+        true
+    }
+
+    /// Unload shelter cargo onto footprint-perimeter free cells; restore neutral when empty.
+    /// Leftover passengers stay when exits are blocked. Returns false when not a loaded shelter.
+    pub fn evacuate(&mut self, id: u32) -> bool {
+        if self.winner.is_some() {
+            return false;
+        }
+        let Some(ti) = self.index_of(id) else {
+            return false;
+        };
+        if !self.is_shelter_unit(ti) || self.units[ti].side != SIDE_PLAYER {
+            return false;
+        }
+        if self.shelter_cargo_count(id) == 0 {
+            return false;
+        }
+        self.evacuate_shelter(id);
+        true
+    }
+
+    /// Scripted evacuate of garrison buildings by id. Campaign only; no-op when ended.
+    ///
+    /// Uses the same shelter unload path as player evacuate. Only living shelters with cargo
+    /// are processed; vehicle transports are ignored. Ids are sorted and deduped.
+    pub fn scenario_evict(&mut self, ids: &[u32]) -> Vec<u32> {
+        if !self.campaign || self.winner.is_some() || ids.is_empty() {
+            return Vec::new();
+        }
+        self.order_ids.clear();
+        for &id in ids {
+            let Some(i) = self.index_of(id) else {
+                continue;
+            };
+            if self.units[i].hp <= 0 || !self.is_shelter_unit(i) {
+                continue;
+            }
+            if self.shelter_cargo_count(id) == 0 {
+                continue;
+            }
+            self.order_ids.push(id);
+        }
+        self.order_ids.sort_unstable();
+        self.order_ids.dedup();
+        let batch = core::mem::take(&mut self.order_ids);
+        let mut out = Vec::with_capacity(batch.len());
+        for &id in &batch {
+            let Some(i) = self.index_of(id) else {
+                continue;
+            };
+            if self.units[i].hp <= 0 || !self.is_shelter_unit(i) {
+                continue;
+            }
+            if self.shelter_cargo_count(id) == 0 {
+                continue;
+            }
+            self.evacuate_shelter(id);
+            out.push(id);
+        }
+        out
+    }
+
+    /// Whether `id` is a living capacity>0 base with quarters (neutral or occupied).
+    pub fn is_shelter(&self, id: u32) -> bool {
+        match self.index_of(id) {
+            Some(i) => self.is_shelter_unit(i),
+            None => false,
+        }
+    }
+
+    /// Approach / embark pending garrison orders; auto-evacuate TechLevel=-1 at/below red.
+    pub(super) fn tick_garrisons(&mut self) {
+        let mut ui = 0;
+        while ui < self.units.len() {
+            let Some(target) = self.agents[ui].garrison_target else {
+                ui += 1;
+                continue;
+            };
+            if !self.garrison_occupant_ok(ui) {
+                self.clear_garrison_at(ui);
+                ui += 1;
+                continue;
+            }
+            let Some(ti) = self.index_of(target) else {
+                self.clear_garrison_at(ui);
+                ui += 1;
+                continue;
+            };
+            if !self.shelter_enterable(ti) {
+                self.clear_garrison_at(ui);
+                ui += 1;
+                continue;
+            }
+            let occ_side = self.units[ui].side;
+            if !self.shelter_accepts_side(target, occ_side) {
+                self.clear_garrison_at(ui);
+                ui += 1;
+                continue;
+            }
+            let capacity = match self.agents[ti].quarters.as_ref() {
+                Some(q) => u32::from(q.capacity),
+                None => {
+                    self.clear_garrison_at(ui);
+                    ui += 1;
+                    continue;
+                }
+            };
+            if self.shelter_cargo_count(target) >= capacity {
+                self.clear_garrison_at(ui);
+                ui += 1;
+                continue;
+            }
+            if !self.adjacent_to_capture_target(ui, ti) {
+                self.ensure_occupancy();
+                if self.capture_move_still_valid(ui, ti) {
+                    ui += 1;
+                    continue;
+                }
+                if let Some((x, y)) = self.capture_approach_cell(ui, ti) {
+                    match self.agents[ui].order {
+                        Order::Move { x: ox, y: oy } if ox == x && oy == y => {}
+                        _ => {
+                            self.agents[ui].order = Order::Move { x, y };
+                            self.agents[ui].retaliate = false;
+                        }
+                    }
+                } else {
+                    self.clear_garrison_at(ui);
+                }
+                ui += 1;
+                continue;
+            }
+            let was_empty = self.shelter_cargo_count(target) == 0;
+            let home = if was_empty {
+                Some(self.units[ti].side)
+            } else {
+                None
+            };
+            self.embark_at(ui, 1, target);
+            // Roster shrank at `ui`; re-resolve building by id.
+            if let Some(bi) = self.index_of(target) {
+                if let Some(home) = home {
+                    if let Some(q) = self.agents[bi].quarters.as_mut() {
+                        if q.claim_side == CLAIM_UNSET {
+                            q.claim_side = home;
+                        }
+                    }
+                    self.units[bi].side = occ_side;
+                }
+                self.apply_occupy_fire(bi);
+            }
+            // Do not advance `ui`: next unit slid into this slot.
+        }
+
+        // TechLevel=-1 only: auto-evac at/below ConditionRed.
+        self.order_ids.clear();
+        for i in 0..self.units.len() {
+            if !self.is_shelter_unit(i) {
+                continue;
+            }
+            if !self.agents[i]
+                .quarters
+                .as_ref()
+                .is_some_and(|q| q.map_garrison)
+            {
+                continue;
+            }
+            if self.units[i].hp <= 0 || !self.at_or_below_red(i) {
+                continue;
+            }
+            let id = self.units[i].id;
+            if self.shelter_cargo_count(id) > 0 {
+                self.order_ids.push(id);
+            }
+        }
+        for n in 0..self.order_ids.len() {
+            let id = self.order_ids[n];
+            self.evacuate_shelter(id);
+        }
+    }
+
+    /// Clear `garrison_target` for the listed unit ids.
+    pub(super) fn cancel_garrison(&mut self, ids: &[u32]) {
+        if ids.is_empty() {
+            return;
+        }
+        for &id in ids {
+            if let Some(ui) = self.index_of(id) {
+                if self.agents[ui].garrison_target.is_some() {
+                    self.clear_garrison_at(ui);
+                }
+            }
+        }
+    }
+
+    /// After a successful shelter shot: rotate first occupant to the tail and refresh weapon.
+    /// Keeps the building fire cooldown / hp / armor.
+    pub(super) fn rotate_garrison(&mut self, ui: usize) {
+        if ui >= self.units.len() {
+            return;
+        }
+        if !self.is_shelter_unit(ui) || self.units[ui].side != SIDE_PLAYER {
+            return;
+        }
+        if !self.agents[ui]
+            .quarters
+            .as_ref()
+            .is_some_and(|q| q.can_fire)
+        {
+            return;
+        }
+        let id = self.units[ui].id;
+        if self.shelter_cargo_count(id) == 0 {
+            return;
+        }
+        self.cycle_occupant(id);
+        self.apply_occupy_fire(ui);
+    }
+
+    fn clear_garrison_at(&mut self, ui: usize) {
+        if ui >= self.agents.len() {
+            return;
+        }
+        self.agents[ui].garrison_target = None;
+        self.agents[ui].order = Order::Idle;
+        self.agents[ui].retaliate = false;
+        self.clear_maneuver(ui);
+    }
+
+    /// Shared static admission for [`Self::can_garrison`] / [`Self::garrison`].
+    /// Returns sorted unique applicant ids when the whole batch is legal.
+    fn garrison_admission(&self, ids: &[u32], target: u32) -> Option<Vec<u32>> {
+        if self.winner.is_some() || ids.is_empty() {
+            return None;
+        }
+        let ti = self.index_of(target)?;
+        if !self.shelter_enterable(ti) {
+            return None;
+        }
+        let capacity = match self.agents[ti].quarters.as_ref() {
+            Some(q) if q.capacity > 0 => u32::from(q.capacity),
+            _ => return None,
+        };
+
+        let mut batch = Vec::with_capacity(ids.len());
+        for &id in ids {
+            batch.push(id);
+        }
+        batch.sort_unstable();
+        batch.dedup();
+        if batch.is_empty() {
+            return None;
+        }
+
+        let cargo = self.shelter_cargo_count(target);
+        let reserved = self.shelter_reserved_excluding(target, &batch);
+        let need = batch.len() as u32;
+        if cargo.saturating_add(reserved).saturating_add(need) > capacity {
+            return None;
+        }
+
+        for &id in &batch {
+            let ui = self.index_of(id)?;
+            if !self.garrison_occupant_ok(ui) {
+                return None;
+            }
+            let occ_side = self.units[ui].side;
+            if !self.shelter_accepts_side(target, occ_side) {
+                return None;
+            }
+        }
+        Some(batch)
+    }
+
+    fn is_shelter_unit(&self, ui: usize) -> bool {
+        if ui >= self.units.len() {
+            return false;
+        }
+        let u = self.units[ui];
+        if u.hp <= 0 || u.kind != KIND_BASE {
+            return false;
+        }
+        self.agents[ui]
+            .quarters
+            .as_ref()
+            .is_some_and(|q| q.capacity > 0)
+    }
+
+    fn shelter_enterable(&self, ti: usize) -> bool {
+        if !self.is_shelter_unit(ti) {
+            return false;
+        }
+        let side = self.units[ti].side;
+        // RA2: own house or civilian/passive (neutral). No YR warp / build-status gates.
+        if side != SIDE_NEUTRAL && side != SIDE_PLAYER {
+            return false;
+        }
+        if self.at_or_below_red(ti) {
+            return false;
+        }
+        if self.is_controlled(self.units[ti].id) {
+            return false;
+        }
+        true
+    }
+
+    /// First living passenger side for `carrier`, if any.
+    fn shelter_first_side(&self, carrier: u32) -> Option<u8> {
+        self.passengers()
+            .find(|(c, u)| *c == carrier && u.hp > 0)
+            .map(|(_, u)| u.side)
+    }
+
+    /// Empty shelter accepts any legal owner; occupied requires matching first occupant.
+    fn shelter_accepts_side(&self, carrier: u32, side: u8) -> bool {
+        match self.shelter_first_side(carrier) {
+            Some(first) => first == side,
+            None => true,
+        }
+    }
+
+    fn garrison_occupant_ok(&self, ui: usize) -> bool {
+        if ui >= self.units.len() {
+            return false;
+        }
+        let u = self.units[ui];
+        if u.side != SIDE_PLAYER || u.hp <= 0 || u.kind != KIND_INFANTRY {
+            return false;
+        }
+        if self.agents[ui].mobility == MOBILITY_FLY {
+            return false;
+        }
+        if !self.agents[ui]
+            .quarters
+            .as_ref()
+            .is_some_and(|q| q.occupier)
+        {
+            return false;
+        }
+        if self.is_controlled(u.id) {
+            return false;
+        }
+        if self.control_links().any(|(c, _)| c == u.id) {
+            return false;
+        }
+        if self.is_carried(u.id) {
+            return false;
+        }
+        true
+    }
+
+    fn at_or_below_red(&self, ui: usize) -> bool {
+        let red = match self.agents[ui].quarters.as_ref() {
+            Some(q) => q.red_percent,
+            None => return false,
+        };
+        let hp = self.units[ui].hp;
+        let max = self.unit_max_hp(ui);
+        if max <= 0 {
+            return hp <= 0;
+        }
+        i64::from(hp).saturating_mul(100) <= i64::from(max).saturating_mul(i64::from(red))
+    }
+
+    pub(super) fn shelter_cargo_count(&self, carrier: u32) -> u32 {
+        let mut n = 0u32;
+        for (c, _) in self.passengers() {
+            if c == carrier {
+                n = n.saturating_add(1);
+            }
+        }
+        n
+    }
+
+    fn shelter_reserved_excluding(&self, target: u32, skip: &[u32]) -> u32 {
+        let mut n = 0u32;
+        for i in 0..self.agents.len() {
+            if self.agents[i].garrison_target != Some(target) {
+                continue;
+            }
+            let id = self.units[i].id;
+            if skip.binary_search(&id).is_ok() {
+                continue;
+            }
+            n = n.saturating_add(1);
+        }
+        n
+    }
+
+    fn shelter_footprint(&self, ti: usize) -> (i32, i32, i32, i32) {
+        let b = self.units[ti];
+        match self.footprint(b.id) {
+            Some(fp) => (b.x, b.y, fp.w.max(1), fp.h.max(1)),
+            None => (b.x, b.y, 1, 1),
+        }
+    }
+
+    fn evacuate_shelter(&mut self, carrier: u32) {
+        self.ensure_occupancy();
+        while self.shelter_cargo_count(carrier) > 0 {
+            if self.units.len() >= UNIT_CAP {
+                break;
+            }
+            let Some(ti) = self.index_of(carrier) else {
+                break;
+            };
+            let (bx, by, w, h) = self.shelter_footprint(ti);
+            let Some((x, y)) = self.first_perimeter_free(bx, by, w, h, MOBILITY_LAND) else {
+                break;
+            };
+            if !self.exit_passenger(carrier, x, y) {
+                break;
+            }
+        }
+        if self.shelter_cargo_count(carrier) == 0 {
+            if let Some(ti) = self.index_of(carrier) {
+                self.finish_empty_shelter(ti);
+            }
+        }
+    }
+
+    fn finish_empty_shelter(&mut self, ti: usize) {
+        let (map_garrison, claim) = match self.agents[ti].quarters.as_ref() {
+            Some(q) => (q.map_garrison, q.claim_side),
+            None => (false, CLAIM_UNSET),
+        };
+        // TechLevel=-1 / civilian claim / unset (legacy missing-info) → neutral.
+        // Faction bunkers restore the recorded owner and keep it.
+        let revert = map_garrison || claim == SIDE_NEUTRAL || claim == CLAIM_UNSET;
+        if revert {
+            self.units[ti].side = SIDE_NEUTRAL;
+        } else {
+            self.units[ti].side = claim;
+        }
+        if let Some(q) = self.agents[ti].quarters.as_mut() {
+            q.claim_side = CLAIM_UNSET;
+        }
+        self.agents[ti].order = Order::Idle;
+        self.agents[ti].retaliate = false;
+        self.agents[ti].maneuver = Maneuver::None;
+        self.clear_occupy_fire(ti);
+        // Drop pending approaches to this emptied building.
+        let id = self.units[ti].id;
+        let n = self.agents.len();
+        let mut i = 0;
+        while i < n {
+            if self.agents[i].garrison_target == Some(id) {
+                self.clear_garrison_at(i);
+            }
+            i = i.saturating_add(1);
+        }
+    }
+
+    fn apply_occupy_fire(&mut self, ti: usize) {
+        if !self.agents[ti]
+            .quarters
+            .as_ref()
+            .is_some_and(|q| q.can_fire)
+        {
+            self.clear_occupy_fire(ti);
+            return;
+        }
+        let carrier = self.units[ti].id;
+        let Some(occ) = self.occupant_weapon(carrier) else {
+            self.clear_occupy_fire(ti);
+            return;
+        };
+        let Some(mut weapon) = occ.weapon else {
+            self.clear_occupy_fire(ti);
+            return;
+        };
+        let (_, _, fw, fh) = self.shelter_footprint(ti);
+        let bonus = fw.min(fh) / 2;
+        weapon.range_256 = weapon.range_256.saturating_add(bonus.saturating_mul(256));
+        let ballistics = occ.ballistics;
+        let max_hp = self.unit_max_hp(ti);
+        let (armor, speed) = match self.agents[ti].spec {
+            Some(s) => (s.armor, s.speed),
+            None => (0, 0),
+        };
+        // Keep building hp pool / armor; replace primary with occupant occupy weapon.
+        self.agents[ti].spec = Some(UnitSpec {
+            max_hp,
+            targets: weapon.targets,
+            range_256: weapon.range_256,
+            damage: weapon.damage,
+            rof: weapon.rof,
+            speed,
+            armor,
+            verses: weapon.verses,
+            secondary: None,
+        });
+        self.agents[ti].ballistics[0] = ballistics;
+    }
+
+    fn clear_occupy_fire(&mut self, ti: usize) {
+        if let Some(spec) = self.agents[ti].spec.as_mut() {
+            spec.targets = 0;
+            spec.range_256 = 0;
+            spec.damage = 0;
+            spec.rof = 0;
+            spec.secondary = None;
+        }
+        self.agents[ti].ballistics[0] = Ballistics::default();
+        self.agents[ti].order = Order::Idle;
+        self.agents[ti].retaliate = false;
+    }
+
+    /// First free Chebyshev-1 ring cell around a footprint (stable row-major).
+    fn first_perimeter_free(
+        &self,
+        bx: i32,
+        by: i32,
+        w: i32,
+        h: i32,
+        mode: u8,
+    ) -> Option<(i32, i32)> {
+        let x0 = bx.saturating_sub(1);
+        let y0 = by.saturating_sub(1);
+        let x1 = bx.saturating_add(w);
+        let y1 = by.saturating_add(h);
+        let mut y = y0;
+        while y <= y1 {
+            let mut x = x0;
+            while x <= x1 {
+                if dist_to_rect(x, y, bx, by, w, h) == 1
+                    && self.terrain_passable(x, y, mode)
+                    && self.cell_index(x, y).is_some_and(|i| self.occ[i] == 0)
+                {
+                    return Some((x, y));
+                }
+                x = x.saturating_add(1);
+            }
+            y = y.saturating_add(1);
+        }
+        None
+    }
+}
+
+fn dist_to_rect(px: i32, py: i32, bx: i32, by: i32, w: i32, h: i32) -> i32 {
+    let x2 = bx.saturating_add(w).saturating_sub(1);
+    let y2 = by.saturating_add(h).saturating_sub(1);
+    let cx = if px < bx {
+        bx
+    } else if px > x2 {
+        x2
+    } else {
+        px
+    };
+    let cy = if py < by {
+        by
+    } else if py > y2 {
+        y2
+    } else {
+        py
+    };
+    let dx = (px - cx).abs();
+    let dy = (py - cy).abs();
+    dx.max(dy)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::battle::{KIND_INFANTRY, KIND_TANK, SIDE_ENEMY, Unit, default_hp};
+    use alloc::{vec, vec::Vec};
+
+    fn quarters_building(cap: u8, fire: bool, red: u8) -> Quarters {
+        Quarters {
+            capacity: cap,
+            can_fire: fire,
+            red_percent: red,
+            ..Quarters::default()
+        }
+    }
+
+    fn quarters_map(cap: u8, fire: bool, red: u8) -> Quarters {
+        Quarters {
+            capacity: cap,
+            can_fire: fire,
+            red_percent: red,
+            map_garrison: true,
+            ..Quarters::default()
+        }
+    }
+
+    fn quarters_occupier(range_cells: i32, damage: i32) -> Quarters {
+        Quarters {
+            occupier: true,
+            weapon: Some(WeaponSpec {
+                targets: 1,
+                range_256: range_cells.saturating_mul(256),
+                damage,
+                rof: 8,
+                verses: [1000; 11],
+            }),
+            ..Quarters::default()
+        }
+    }
+
+    /// Next unused unit id (legal positive id that does not collide).
+    fn next_free_id(units: &[Unit]) -> u32 {
+        let mut id = units
+            .iter()
+            .map(|u| u.id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        if id == 0 {
+            id = 1;
+        }
+        while units.iter().any(|u| u.id == id) {
+            id = id.saturating_add(1);
+            if id == 0 {
+                id = 1;
+            }
+        }
+        id
+    }
+
+    /// Far corner cell free of existing footprints (8×8 skirmish map).
+    fn far_free_cell(units: &[Unit]) -> (i32, i32) {
+        const CANDIDATES: [(i32, i32); 4] = [(7, 7), (0, 7), (7, 0), (0, 0)];
+        for &(x, y) in &CANDIDATES {
+            if !units.iter().any(|u| u.x == x && u.y == y) {
+                return (x, y);
+            }
+        }
+        for y in (0..8).rev() {
+            for x in (0..8).rev() {
+                if !units.iter().any(|u| u.x == x && u.y == y) {
+                    return (x, y);
+                }
+            }
+        }
+        (7, 7)
+    }
+
+    /// Living player + enemy so `Battle::new` does not set an immediate winner.
+    fn ensure_skirmish_sides(units: &mut Vec<Unit>) {
+        let mut has_player = false;
+        let mut has_enemy = false;
+        for u in units.iter() {
+            if u.hp <= 0 {
+                continue;
+            }
+            match u.side {
+                SIDE_PLAYER => has_player = true,
+                SIDE_ENEMY => has_enemy = true,
+                _ => {}
+            }
+        }
+        if !has_enemy {
+            let (x, y) = far_free_cell(units);
+            let id = next_free_id(units);
+            units.push(Unit {
+                id,
+                side: SIDE_ENEMY,
+                x,
+                y,
+                hp: default_hp(KIND_INFANTRY),
+                kind: KIND_INFANTRY,
+            });
+        }
+        if !has_player {
+            let (x, y) = far_free_cell(units);
+            let id = next_free_id(units);
+            units.push(Unit {
+                id,
+                side: SIDE_PLAYER,
+                x,
+                y,
+                hp: default_hp(KIND_INFANTRY),
+                kind: KIND_INFANTRY,
+            });
+        }
+    }
+
+    fn open_battle(mut units: Vec<Unit>) -> Battle {
+        ensure_skirmish_sides(&mut units);
+        let w = 8;
+        let h = 8;
+        let b = Battle::new(w, h, units, vec![false; (w * h) as usize]);
+        assert!(
+            b.winner().is_none(),
+            "open_battle must keep both skirmish sides alive"
+        );
+        b
+    }
+
+    #[test]
+    fn configure_and_is_shelter() {
+        let mut b = open_battle(vec![
+            Unit {
+                id: 1,
+                side: SIDE_NEUTRAL,
+                x: 3,
+                y: 3,
+                hp: default_hp(KIND_BASE),
+                kind: KIND_BASE,
+            },
+            Unit {
+                id: 2,
+                side: SIDE_PLAYER,
+                x: 1,
+                y: 3,
+                hp: 100,
+                kind: KIND_INFANTRY,
+            },
+        ]);
+        assert!(b.configure_quarters(1, quarters_building(5, true, 25)));
+        assert!(b.configure_quarters(2, quarters_occupier(5, 12)));
+        assert!(b.is_shelter(1));
+        assert!(!b.is_shelter(2));
+    }
+
+    #[test]
+    fn garrison_rejects_capacity_overflow_without_mutation() {
+        let mut b = open_battle(vec![
+            Unit {
+                id: 1,
+                side: SIDE_NEUTRAL,
+                x: 4,
+                y: 4,
+                hp: 800,
+                kind: KIND_BASE,
+            },
+            Unit {
+                id: 2,
+                side: SIDE_PLAYER,
+                x: 3,
+                y: 4,
+                hp: 100,
+                kind: KIND_INFANTRY,
+            },
+            Unit {
+                id: 3,
+                side: SIDE_PLAYER,
+                x: 5,
+                y: 4,
+                hp: 100,
+                kind: KIND_INFANTRY,
+            },
+        ]);
+        assert!(b.configure_quarters(1, quarters_building(1, false, 25)));
+        assert!(b.configure_quarters(2, quarters_occupier(5, 10)));
+        assert!(b.configure_quarters(3, quarters_occupier(5, 10)));
+        assert!(!b.garrison(&[2, 3], 1));
+        assert!(b.agents[b.index_of(2).unwrap()].garrison_target.is_none());
+        assert!(b.agents[b.index_of(3).unwrap()].garrison_target.is_none());
+    }
+
+    #[test]
+    fn adjacent_garrison_embarks_and_claims_neutral() {
+        let mut b = open_battle(vec![
+            Unit {
+                id: 1,
+                side: SIDE_NEUTRAL,
+                x: 4,
+                y: 4,
+                hp: 800,
+                kind: KIND_BASE,
+            },
+            Unit {
+                id: 2,
+                side: SIDE_PLAYER,
+                x: 3,
+                y: 4,
+                hp: 100,
+                kind: KIND_INFANTRY,
+            },
+        ]);
+        assert!(b.configure_quarters(1, quarters_building(3, true, 25)));
+        assert!(b.configure_quarters(2, quarters_occupier(5, 15)));
+        assert!(b.garrison(&[2], 1));
+        b.tick_garrisons();
+        let bi = b.index_of(1).unwrap();
+        assert_eq!(b.units[bi].side, SIDE_PLAYER);
+        assert!(b.is_carried(2));
+        assert_eq!(b.shelter_cargo_count(1), 1);
+    }
+
+    #[test]
+    fn evacuate_restores_neutral_when_space() {
+        let mut b = open_battle(vec![
+            Unit {
+                id: 1,
+                side: SIDE_NEUTRAL,
+                x: 4,
+                y: 4,
+                hp: 800,
+                kind: KIND_BASE,
+            },
+            Unit {
+                id: 2,
+                side: SIDE_PLAYER,
+                x: 3,
+                y: 4,
+                hp: 100,
+                kind: KIND_INFANTRY,
+            },
+        ]);
+        assert!(b.configure_quarters(1, quarters_building(3, false, 25)));
+        assert!(b.configure_quarters(2, quarters_occupier(5, 10)));
+        assert!(b.garrison(&[2], 1));
+        b.tick_garrisons();
+        assert!(b.evacuate(1));
+        let bi = b.index_of(1).unwrap();
+        assert_eq!(b.units[bi].side, SIDE_NEUTRAL);
+        assert!(!b.is_carried(2));
+        assert_eq!(b.units[b.index_of(2).unwrap()].side, SIDE_PLAYER);
+    }
+
+    #[test]
+    fn rejects_vehicle_and_enemy_house() {
+        let mut b = open_battle(vec![
+            Unit {
+                id: 1,
+                side: SIDE_ENEMY,
+                x: 4,
+                y: 4,
+                hp: 800,
+                kind: KIND_BASE,
+            },
+            Unit {
+                id: 2,
+                side: SIDE_PLAYER,
+                x: 3,
+                y: 4,
+                hp: 100,
+                kind: KIND_TANK,
+            },
+            Unit {
+                id: 3,
+                side: SIDE_PLAYER,
+                x: 2,
+                y: 4,
+                hp: 100,
+                kind: KIND_INFANTRY,
+            },
+        ]);
+        assert!(b.configure_quarters(1, quarters_building(5, false, 25)));
+        assert!(b.configure_quarters(3, quarters_occupier(5, 10)));
+        assert!(!b.garrison(&[2], 1));
+        assert!(!b.garrison(&[3], 1));
+    }
+
+    #[test]
+    fn scenario_evict_unloads_shelter_spares_vehicle_and_gates() {
+        let mut b = open_battle(vec![
+            Unit {
+                id: 1,
+                side: SIDE_NEUTRAL,
+                x: 4,
+                y: 4,
+                hp: 800,
+                kind: KIND_BASE,
+            },
+            Unit {
+                id: 2,
+                side: SIDE_PLAYER,
+                x: 3,
+                y: 4,
+                hp: 100,
+                kind: KIND_INFANTRY,
+            },
+            Unit {
+                id: 3,
+                side: SIDE_PLAYER,
+                x: 1,
+                y: 1,
+                hp: 200,
+                kind: KIND_TANK,
+            },
+            Unit {
+                id: 4,
+                side: SIDE_PLAYER,
+                x: 0,
+                y: 1,
+                hp: 100,
+                kind: KIND_INFANTRY,
+            },
+        ]);
+        assert!(b.configure_quarters(1, quarters_building(3, false, 25)));
+        assert!(b.configure_quarters(2, quarters_occupier(5, 10)));
+        assert!(b.garrison(&[2], 1));
+        b.tick_garrisons();
+        assert!(b.is_carried(2));
+        assert!(b.board(&[(4, 1)], 3, 4, 1));
+        assert!(
+            b.is_carried(4),
+            "adjacent vehicle cargo embarks immediately"
+        );
+
+        // Non-campaign leaves both cargos alone.
+        assert!(b.scenario_evict(&[1, 3, 1, 99]).is_empty());
+        assert!(b.is_carried(2));
+        assert!(b.is_carried(4));
+
+        b.set_campaign(true);
+        let hit = b.scenario_evict(&[3, 1, 1, 99, 3]);
+        assert_eq!(hit, vec![1], "only shelter ids; sorted dedup");
+        assert!(!b.is_carried(2));
+        // Evacuate lands on footprint Chebyshev-1 ring (first_perimeter_free), so re-garrison stays adjacent.
+        let bi = b.index_of(1).unwrap();
+        assert_eq!(b.units[bi].side, SIDE_NEUTRAL);
+        assert!(b.is_carried(4), "vehicle transport untouched");
+
+        // Ordinary evacuate still requires a player-owned loaded shelter.
+        // Unloaded occupant sits on the perimeter ring → adjacent embark on the next tick.
+        assert!(b.garrison(&[2], 1));
+        b.tick_garrisons();
+        assert!(b.is_carried(2));
+        let bi = b.index_of(1).unwrap();
+        assert_eq!(b.units[bi].side, SIDE_PLAYER);
+        b.units[bi].side = SIDE_NEUTRAL;
+        assert!(!b.evacuate(1), "player evacuate stays side-gated");
+        assert!(b.is_carried(2));
+
+        // scenario_evict does not gate on shelter side; ended campaign rejects even with cargo.
+        b.end_campaign(SIDE_PLAYER);
+        assert!(b.scenario_evict(&[1]).is_empty());
+        assert!(b.is_carried(2), "ended campaign rejects evict");
+        assert!(b.is_carried(4), "vehicle cargo still spared");
+    }
+
+    #[test]
+    fn can_garrison_matches_static_admission_and_cancel_clears_approach() {
+        let mut b = open_battle(vec![
+            Unit {
+                id: 1,
+                side: SIDE_NEUTRAL,
+                x: 4,
+                y: 4,
+                hp: 800,
+                kind: KIND_BASE,
+            },
+            Unit {
+                id: 2,
+                side: SIDE_PLAYER,
+                x: 1,
+                y: 1,
+                hp: 100,
+                kind: KIND_INFANTRY,
+            },
+        ]);
+        assert!(b.configure_quarters(1, quarters_building(3, false, 25)));
+        assert!(b.configure_quarters(2, quarters_occupier(5, 10)));
+        assert!(b.can_garrison(&[2], 1));
+        assert!(b.garrison(&[2], 1));
+        let ui = b.index_of(2).unwrap();
+        assert_eq!(b.agents[ui].garrison_target, Some(1));
+        b.cancel_garrison(&[2]);
+        let ui = b.index_of(2).unwrap();
+        assert!(b.agents[ui].garrison_target.is_none());
+        assert!(!b.is_carried(2));
+    }
+
+    #[test]
+    fn map_garrison_red_auto_evac_faction_bunker_keeps_owner() {
+        // TechLevel=-1 map shelter: red HP auto-evac → neutral.
+        let mut map = open_battle(vec![
+            Unit {
+                id: 1,
+                side: SIDE_NEUTRAL,
+                x: 4,
+                y: 4,
+                hp: 800,
+                kind: KIND_BASE,
+            },
+            Unit {
+                id: 2,
+                side: SIDE_PLAYER,
+                x: 3,
+                y: 4,
+                hp: 100,
+                kind: KIND_INFANTRY,
+            },
+        ]);
+        assert!(map.configure_quarters(1, quarters_map(3, false, 25)));
+        assert!(map.configure_quarters(2, quarters_occupier(5, 10)));
+        assert!(map.garrison(&[2], 1));
+        map.tick_garrisons();
+        assert!(map.is_carried(2));
+        let bi = map.index_of(1).unwrap();
+        map.units[bi].hp = 200; // 200/800 = 25% → at red
+        map.tick_garrisons();
+        assert!(!map.is_carried(2));
+        let bi = map.index_of(1).unwrap();
+        assert_eq!(map.units[bi].side, SIDE_NEUTRAL);
+
+        // Faction bunker (not map_garrison): empty keeps player owner; red does not auto-evac.
+        let mut bunker = open_battle(vec![
+            Unit {
+                id: 1,
+                side: SIDE_PLAYER,
+                x: 4,
+                y: 4,
+                hp: 800,
+                kind: KIND_BASE,
+            },
+            Unit {
+                id: 2,
+                side: SIDE_PLAYER,
+                x: 3,
+                y: 4,
+                hp: 100,
+                kind: KIND_INFANTRY,
+            },
+        ]);
+        assert!(bunker.configure_quarters(1, quarters_building(3, false, 25)));
+        assert!(bunker.configure_quarters(2, quarters_occupier(5, 10)));
+        assert!(bunker.garrison(&[2], 1));
+        bunker.tick_garrisons();
+        assert!(bunker.is_carried(2));
+        let bi = bunker.index_of(1).unwrap();
+        bunker.units[bi].hp = 200;
+        bunker.tick_garrisons();
+        assert!(bunker.is_carried(2), "faction bunker skips red auto-evac");
+        assert!(bunker.evacuate(1));
+        let bi = bunker.index_of(1).unwrap();
+        assert_eq!(
+            bunker.units[bi].side, SIDE_PLAYER,
+            "faction bunker keeps owner"
+        );
+    }
+
+    #[test]
+    fn first_occupant_side_gates_admission_and_embark() {
+        let mut b = open_battle(vec![
+            Unit {
+                id: 1,
+                side: SIDE_NEUTRAL,
+                x: 4,
+                y: 4,
+                hp: 800,
+                kind: KIND_BASE,
+            },
+            Unit {
+                id: 2,
+                side: SIDE_PLAYER,
+                x: 3,
+                y: 4,
+                hp: 100,
+                kind: KIND_INFANTRY,
+            },
+            Unit {
+                id: 3,
+                side: SIDE_PLAYER,
+                x: 5,
+                y: 4,
+                hp: 100,
+                kind: KIND_INFANTRY,
+            },
+        ]);
+        assert!(b.configure_quarters(1, quarters_building(3, false, 25)));
+        assert!(b.configure_quarters(2, quarters_occupier(5, 10)));
+        assert!(b.configure_quarters(3, quarters_occupier(5, 10)));
+        assert!(b.garrison(&[2], 1));
+        b.tick_garrisons();
+        assert!(b.is_carried(2));
+        // Campaign cargo side rewrite: first occupant becomes enemy → reject joiners.
+        b.set_campaign(true);
+        assert_eq!(b.scenario_cargo(&[2], Some(SIDE_ENEMY)), vec![2]);
+        assert!(!b.can_garrison(&[3], 1));
+        assert!(!b.garrison(&[3], 1));
+        assert!(!b.is_carried(3));
+    }
+
+    #[test]
+    fn shelter_death_clears_cargo_and_pending_approach() {
+        let mut b = open_battle(vec![
+            Unit {
+                id: 1,
+                side: SIDE_NEUTRAL,
+                x: 4,
+                y: 4,
+                hp: 800,
+                kind: KIND_BASE,
+            },
+            Unit {
+                id: 2,
+                side: SIDE_PLAYER,
+                x: 3,
+                y: 4,
+                hp: 100,
+                kind: KIND_INFANTRY,
+            },
+            Unit {
+                id: 3,
+                side: SIDE_PLAYER,
+                x: 0,
+                y: 0,
+                hp: 100,
+                kind: KIND_INFANTRY,
+            },
+        ]);
+        assert!(b.configure_quarters(1, quarters_building(3, false, 25)));
+        assert!(b.configure_quarters(2, quarters_occupier(5, 10)));
+        assert!(b.configure_quarters(3, quarters_occupier(5, 10)));
+        assert!(b.garrison(&[2], 1));
+        b.tick_garrisons();
+        assert!(b.is_carried(2));
+        assert!(b.garrison(&[3], 1));
+        let ui = b.index_of(3).unwrap();
+        assert_eq!(b.agents[ui].garrison_target, Some(1));
+        // Destroy shelter: cargo culled with the building.
+        let bi = b.index_of(1).unwrap();
+        b.units[bi].hp = 0;
+        b.cull_dead();
+        b.cull_passengers();
+        assert!(!b.is_carried(2));
+        assert!(b.index_of(1).is_none());
+        // Pending approach target vanished → tick clears reservation.
+        b.tick_garrisons();
+        if let Some(ui) = b.index_of(3) {
+            assert!(b.agents[ui].garrison_target.is_none());
+        }
+    }
+}

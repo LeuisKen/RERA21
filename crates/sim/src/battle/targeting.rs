@@ -1,0 +1,780 @@
+//! Spatial Chebyshev weapon-range targeting for auto-aggro / retaliation.
+//! Builds one reusable [`SpatialIndex`] before the auto-target phase; falls back
+//! to a full scan on overflow, out-of-bounds, or dirty index data.
+
+use alloc::vec::Vec;
+
+use crate::spatial::{Point, SpatialIndex};
+
+use super::{Battle, chebyshev, kind_stats};
+
+#[cfg(test)]
+use super::Unit;
+
+/// Reusable spatial targeting buffers owned by [`Battle`].
+pub(super) struct TargetingState {
+    grid: SpatialIndex,
+    points: Vec<Point>,
+    /// True only after a successful rebuild in the current auto-target phase.
+    ready: bool,
+}
+
+impl TargetingState {
+    pub(super) fn try_new(width: i32, height: i32) -> Option<Self> {
+        let w = u16::try_from(width).ok()?;
+        let h = u16::try_from(height).ok()?;
+        let grid = SpatialIndex::new(w, h).ok()?;
+        Some(Self {
+            grid,
+            points: Vec::new(),
+            ready: false,
+        })
+    }
+
+    pub(super) fn invalidate(&mut self) {
+        self.ready = false;
+    }
+}
+
+impl Battle {
+    /// Rebuild living-unit points once before enemy aggro / player retaliation.
+    pub(super) fn prepare_targeting_index(&mut self) {
+        let Some(state) = self.targeting.as_mut() else {
+            return;
+        };
+        state.ready = false;
+        state.points.clear();
+        let width = self.width;
+        let height = self.height;
+        for (i, u) in self.units.iter().enumerate() {
+            if u.hp <= 0 {
+                continue;
+            }
+            if u.x < 0 || u.y < 0 || u.x >= width || u.y >= height {
+                // Living unit outside the spatial grid → fall back this phase.
+                return;
+            }
+            state.points.push(Point {
+                id: i as u32,
+                x: u.x as u16,
+                y: u.y as u16,
+            });
+        }
+        if state.grid.rebuild(&state.points).is_ok() {
+            state.ready = true;
+        }
+    }
+
+    pub(super) fn invalidate_targeting_index(&mut self) {
+        if let Some(state) = self.targeting.as_mut() {
+            state.invalidate();
+        }
+    }
+
+    /// Auto-acquire eligibility: ordinary units always qualify; `ignore_auto`
+    /// units qualify only while already a garrisoned shelter (cargo > 0).
+    /// Short-circuits the common non-ignore path before shelter checks.
+    pub(super) fn auto_candidate(&self, ui: usize) -> bool {
+        if !self.agents[ui].ignore_auto {
+            return true;
+        }
+        let id = self.units[ui].id;
+        self.is_shelter(id) && self.shelter_cargo_count(id) > 0
+    }
+
+    /// `CanPassiveAquire=no`: refuse picking a new auto-acquire target.
+    fn refuses_passive_acquire(&self, attacker: usize) -> bool {
+        self.agents[attacker].no_passive
+    }
+
+    /// Auto-acquire Chebyshev cap. `guard_range == 0` keeps full weapon-range detect.
+    /// Never expands weapon max or relaxes minimum; only tightens the auto search.
+    fn within_auto_guard(&self, attacker: usize, dist: i32) -> bool {
+        let guard = self.agents[attacker].guard_range;
+        guard == 0 || dist <= i32::from(guard)
+    }
+
+    /// Side filter for auto-acquire. Configured skirmish uses attacker↔candidate
+    /// [`Battle::hostile`] and ignores `side_filter`; otherwise keep exact-side match.
+    fn targeting_side_ok(&self, attacker: usize, candidate_side: u8, side_filter: u8) -> bool {
+        if self.skirmish_configured() {
+            self.hostile(self.units[attacker].side, candidate_side)
+        } else {
+            candidate_side == side_filter
+        }
+    }
+
+    /// Full-scan reference used as fallback and by consistency tests.
+    pub(super) fn nearest_living_in_weapon_range_scan(
+        &self,
+        attacker: usize,
+        side: u8,
+    ) -> Option<u32> {
+        if self.refuses_passive_acquire(attacker) {
+            return None;
+        }
+        let ax = self.units[attacker].x;
+        let ay = self.units[attacker].y;
+        let mut best: Option<(i32, u32)> = None;
+        for (ui, u) in self.units.iter().enumerate() {
+            if u.hp <= 0 || !self.targeting_side_ok(attacker, u.side, side) {
+                continue;
+            }
+            if !self.auto_candidate(ui) {
+                continue;
+            }
+            if !self.can_engage_target(attacker, ui) {
+                continue;
+            }
+            let d = chebyshev(ax, ay, u.x, u.y);
+            if !self.within_auto_guard(attacker, d) {
+                continue;
+            }
+            if !self.in_attack_range(attacker, ui, d) {
+                continue;
+            }
+            let better = match best {
+                None => true,
+                Some((bd, bid)) => d < bd || (d == bd && u.id < bid),
+            };
+            if better {
+                best = Some((d, u.id));
+            }
+        }
+        best.map(|(_, id)| id)
+    }
+
+    /// Spatial query when the phase index is ready; `None` means “cannot answer”.
+    fn try_nearest_living_in_weapon_range_spatial(
+        &self,
+        attacker: usize,
+        side: u8,
+    ) -> Option<Option<u32>> {
+        if self.refuses_passive_acquire(attacker) {
+            return Some(None);
+        }
+        let state = self.targeting.as_ref()?;
+        if !state.ready {
+            return None;
+        }
+        let ax_i = self.units[attacker].x;
+        let ay_i = self.units[attacker].y;
+        if ax_i < 0 || ay_i < 0 || ax_i >= self.width || ay_i >= self.height {
+            return None;
+        }
+        let ax = u16::try_from(ax_i).ok()?;
+        let ay = u16::try_from(ay_i).ok()?;
+        let radius = self.attack_range_query_radius(attacker)?;
+
+        let mut best: Option<(i32, u32)> = None;
+        for p in state.grid.candidates(ax, ay, radius) {
+            let ui = p.id as usize;
+            if ui >= self.units.len() {
+                // Stale / dirty index entry.
+                return None;
+            }
+            let u = &self.units[ui];
+            if u.x != i32::from(p.x) || u.y != i32::from(p.y) {
+                return None;
+            }
+            if u.hp <= 0 || !self.targeting_side_ok(attacker, u.side, side) {
+                continue;
+            }
+            if !self.auto_candidate(ui) {
+                continue;
+            }
+            if !self.can_engage_target(attacker, ui) {
+                continue;
+            }
+            let d = chebyshev(ax_i, ay_i, u.x, u.y);
+            if !self.within_auto_guard(attacker, d) {
+                continue;
+            }
+            if !self.in_attack_range(attacker, ui, d) {
+                continue;
+            }
+            let better = match best {
+                None => true,
+                Some((bd, bid)) => d < bd || (d == bd && u.id < bid),
+            };
+            if better {
+                best = Some((d, u.id));
+            }
+        }
+        Some(best.map(|(_, id)| id))
+    }
+
+    /// Inclusive Chebyshev query radius in cells for the spatial candidate square.
+    /// Covers the larger of primary and secondary weapon ranges.
+    /// When `guard_range != 0`, tightens to `min(weapon, guard)`; `0` leaves weapon radius unchanged.
+    /// `None` → caller must fall back (overflow / unusable range encoding).
+    fn attack_range_query_radius(&self, ui: usize) -> Option<u16> {
+        let weapon = match self.agents[ui].spec {
+            Some(spec) => {
+                let mut max_range = spec.range_256;
+                if let Some(sec) = spec.secondary {
+                    if sec.range_256 == i32::MAX || max_range == i32::MAX {
+                        max_range = i32::MAX;
+                    } else if sec.range_256 > max_range {
+                        max_range = sec.range_256;
+                    }
+                }
+                if max_range == i32::MAX {
+                    // Unlimited primary or secondary: cover the whole map span.
+                    let span = self.width.max(self.height).max(0);
+                    u16::try_from(span).ok().or(Some(u16::MAX))
+                } else if max_range <= 0 {
+                    Some(0)
+                } else {
+                    // dist * 256 <= range_256  ⇒  dist <= range_256 / 256
+                    u16::try_from(max_range / 256).ok()
+                }
+            }
+            None => u16::try_from(kind_stats(self.units[ui].kind).range).ok(),
+        }?;
+        let guard = self.agents[ui].guard_range;
+        if guard == 0 {
+            Some(weapon)
+        } else {
+            Some(weapon.min(guard))
+        }
+    }
+}
+
+/// Public entry used by aggro / retaliation: spatial when ready, else scan.
+pub(super) fn nearest_living_in_weapon_range(
+    battle: &Battle,
+    attacker: usize,
+    side: u8,
+) -> Option<u32> {
+    if let Some(answer) = battle.try_nearest_living_in_weapon_range_spatial(attacker, side) {
+        return answer;
+    }
+    battle.nearest_living_in_weapon_range_scan(attacker, side)
+}
+
+#[cfg(test)]
+impl Battle {
+    fn test_set_unit_xy(&mut self, id: u32, x: i32, y: i32) {
+        if let Some(i) = self.index_of(id) {
+            self.units[i].x = x;
+            self.units[i].y = y;
+        }
+    }
+
+    fn test_set_unit_hp(&mut self, id: u32, hp: i32) {
+        if let Some(i) = self.index_of(id) {
+            self.units[i].hp = hp;
+        }
+    }
+
+    fn test_insert_unit(&mut self, unit: Unit) {
+        let pos = self.units.partition_point(|u| u.id < unit.id);
+        self.agents.insert(pos, super::idle_agent());
+        self.units.insert(pos, unit);
+    }
+
+    fn test_order_is_attack(&self, id: u32, target: u32) -> bool {
+        match self.index_of(id) {
+            Some(i) => {
+                matches!(self.agents[i].order, super::Order::Attack { target: t } if t == target)
+            }
+            None => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::battle::{
+        Ballistics, KIND_BASE, KIND_INFANTRY, KIND_TANK, MOBILITY_FLY, SIDE_ENEMY, SIDE_PLAYER,
+        UnitSpec, WeaponSpec, default_hp,
+    };
+    use alloc::vec;
+
+    fn u(id: u32, side: u8, kind: u8, x: i32, y: i32) -> Unit {
+        Unit {
+            id,
+            side,
+            x,
+            y,
+            hp: default_hp(kind),
+            kind,
+        }
+    }
+
+    fn open_map(w: i32, h: i32) -> alloc::vec::Vec<bool> {
+        vec![false; (w * h) as usize]
+    }
+
+    fn range_spec(cells: i32) -> UnitSpec {
+        UnitSpec {
+            max_hp: 100,
+            range_256: cells.saturating_mul(256),
+            damage: 12,
+            rof: 8,
+            speed: 4,
+            armor: 0,
+            verses: [1000; 11],
+            targets: 3,
+            secondary: None,
+        }
+    }
+
+    fn ground_primary_air_secondary(primary_cells: i32, secondary_cells: i32) -> UnitSpec {
+        UnitSpec {
+            max_hp: 100,
+            range_256: primary_cells.saturating_mul(256),
+            damage: 12,
+            rof: 8,
+            speed: 4,
+            armor: 0,
+            verses: [1000; 11],
+            targets: 1,
+            secondary: Some(WeaponSpec {
+                targets: 2,
+                range_256: secondary_cells.saturating_mul(256),
+                damage: 10,
+                rof: 8,
+                verses: [1000; 11],
+            }),
+        }
+    }
+
+    fn min_ballistics(minimum_cells: u32) -> Ballistics {
+        Ballistics {
+            style: 0,
+            speed_256: 0,
+            spread_256: 0,
+            edge_1000: 1000,
+            affects_allies: false,
+            anim: [0; 16],
+            burst: 1,
+            burst_delays: [0; 7],
+            minimum_256: minimum_cells.saturating_mul(256),
+            launch_ticks: 0,
+            acceleration_q8: 0,
+        }
+    }
+
+    #[test]
+    fn cross_bucket_boundary_matches_scan() {
+        // Spatial buckets are 32×32; (31,0) and (32,0) sit in adjacent columns.
+        let w = 64;
+        let h = 4;
+        let mut b = Battle::new(
+            w,
+            h,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 32, 0),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 31, 0),
+                u(3, SIDE_PLAYER, KIND_INFANTRY, 60, 0),
+            ],
+            open_map(w, h),
+        );
+        assert!(b.configure(2, range_spec(2)));
+        b.prepare_targeting_index();
+        let spatial = nearest_living_in_weapon_range(&b, b.index_of(2).unwrap(), SIDE_PLAYER);
+        let scan = b.nearest_living_in_weapon_range_scan(b.index_of(2).unwrap(), SIDE_PLAYER);
+        assert_eq!(spatial, Some(1));
+        assert_eq!(spatial, scan);
+    }
+
+    #[test]
+    fn equal_chebyshev_picks_smaller_real_id() {
+        let mut b = Battle::new(
+            7,
+            3,
+            vec![
+                u(10, SIDE_PLAYER, KIND_INFANTRY, 0, 1),
+                u(3, SIDE_PLAYER, KIND_INFANTRY, 4, 1),
+                u(7, SIDE_ENEMY, KIND_TANK, 2, 1),
+            ],
+            open_map(7, 3),
+        );
+        // Both players at Chebyshev distance 2 from the enemy.
+        assert!(b.configure(7, range_spec(3)));
+        b.prepare_targeting_index();
+        let ei = b.index_of(7).unwrap();
+        let spatial = nearest_living_in_weapon_range(&b, ei, SIDE_PLAYER);
+        let scan = b.nearest_living_in_weapon_range_scan(ei, SIDE_PLAYER);
+        assert_eq!(spatial, Some(3));
+        assert_eq!(spatial, scan);
+    }
+
+    #[test]
+    fn dead_units_are_ignored() {
+        let mut b = Battle::new(
+            5,
+            1,
+            vec![
+                Unit {
+                    id: 1,
+                    side: SIDE_PLAYER,
+                    x: 1,
+                    y: 0,
+                    hp: 0,
+                    kind: KIND_INFANTRY,
+                },
+                u(2, SIDE_PLAYER, KIND_INFANTRY, 2, 0),
+                u(9, SIDE_ENEMY, KIND_INFANTRY, 0, 0),
+            ],
+            open_map(5, 1),
+        );
+        assert!(b.configure(9, range_spec(3)));
+        b.prepare_targeting_index();
+        let ei = b.index_of(9).unwrap();
+        assert_eq!(nearest_living_in_weapon_range(&b, ei, SIDE_PLAYER), Some(2));
+        assert_eq!(
+            b.nearest_living_in_weapon_range_scan(ei, SIDE_PLAYER),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn spawn_and_move_rebuild_stay_consistent_with_scan() {
+        let mut b = Battle::new(
+            40,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 5, 0),
+            ],
+            open_map(40, 4),
+        );
+        assert!(b.configure(2, range_spec(4)));
+        b.prepare_targeting_index();
+        let ei = b.index_of(2).unwrap();
+        assert_eq!(
+            nearest_living_in_weapon_range(&b, ei, SIDE_PLAYER),
+            b.nearest_living_in_weapon_range_scan(ei, SIDE_PLAYER)
+        );
+
+        // Move player across a bucket edge, then rebuild — must track the new cell.
+        b.test_set_unit_xy(1, 33, 0);
+        b.invalidate_targeting_index();
+        b.prepare_targeting_index();
+        let after_move = nearest_living_in_weapon_range(&b, ei, SIDE_PLAYER);
+        assert_eq!(
+            after_move,
+            b.nearest_living_in_weapon_range_scan(ei, SIDE_PLAYER)
+        );
+        assert_eq!(after_move, None, "moved out of configured range");
+
+        // Birth into the index: insert dead, rebuild, revive, rebuild.
+        b.test_insert_unit(Unit {
+            id: 4,
+            side: SIDE_PLAYER,
+            x: 6,
+            y: 0,
+            hp: 0,
+            kind: KIND_INFANTRY,
+        });
+        b.invalidate_targeting_index();
+        b.prepare_targeting_index();
+        let ei = b.index_of(2).unwrap();
+        assert_eq!(
+            nearest_living_in_weapon_range(&b, ei, SIDE_PLAYER),
+            b.nearest_living_in_weapon_range_scan(ei, SIDE_PLAYER)
+        );
+        b.test_set_unit_hp(4, default_hp(KIND_INFANTRY));
+        b.invalidate_targeting_index();
+        b.prepare_targeting_index();
+        let after_birth = nearest_living_in_weapon_range(&b, ei, SIDE_PLAYER);
+        assert_eq!(
+            after_birth,
+            b.nearest_living_in_weapon_range_scan(ei, SIDE_PLAYER)
+        );
+        assert_eq!(after_birth, Some(4));
+    }
+
+    #[test]
+    fn stale_index_after_move_falls_back_to_scan() {
+        let mut b = Battle::new(
+            40,
+            2,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 4, 0),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 5, 0),
+            ],
+            open_map(40, 2),
+        );
+        assert!(b.configure(2, range_spec(3)));
+        b.prepare_targeting_index();
+        // Mutate without rebuild: spatial must detect dirty coords and scan.
+        b.test_set_unit_xy(1, 20, 0);
+        let ei = b.index_of(2).unwrap();
+        let got = nearest_living_in_weapon_range(&b, ei, SIDE_PLAYER);
+        assert_eq!(got, b.nearest_living_in_weapon_range_scan(ei, SIDE_PLAYER));
+        assert_eq!(got, None);
+    }
+
+    #[test]
+    fn campaign_idle_enemy_acquires_across_bucket() {
+        let w = 64;
+        let h = 2;
+        let mut b = Battle::new(
+            w,
+            h,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 32, 0),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 31, 0),
+            ],
+            open_map(w, h),
+        );
+        b.set_campaign(true);
+        assert!(b.configure(2, range_spec(2)));
+        b.tick();
+        assert!(b.test_order_is_attack(2, 1));
+    }
+
+    #[test]
+    fn nearest_invalid_target_skips_to_farther_valid() {
+        // Ground-only primary: flyer at dist 1 is illegal; land unit at dist 3 is legal.
+        let mut b = Battle::new(
+            16,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 0),
+                u(2, SIDE_PLAYER, KIND_INFANTRY, 3, 0),
+                u(9, SIDE_ENEMY, KIND_INFANTRY, 0, 0),
+            ],
+            open_map(16, 4),
+        );
+        assert!(b.set_mobility(1, MOBILITY_FLY));
+        assert!(b.configure(
+            9,
+            UnitSpec {
+                max_hp: 100,
+                range_256: 5 * 256,
+                damage: 12,
+                rof: 8,
+                speed: 4,
+                armor: 0,
+                verses: [1000; 11],
+                targets: 1,
+                secondary: None,
+            },
+        ));
+        b.prepare_targeting_index();
+        let ei = b.index_of(9).unwrap();
+        let spatial = nearest_living_in_weapon_range(&b, ei, SIDE_PLAYER);
+        let scan = b.nearest_living_in_weapon_range_scan(ei, SIDE_PLAYER);
+        assert_eq!(spatial, Some(2));
+        assert_eq!(spatial, scan);
+    }
+
+    #[test]
+    fn secondary_only_range_covers_air_target() {
+        // Primary ground reach 2; secondary AA reach 5. Flyer at dist 4 needs secondary.
+        let mut b = Battle::new(
+            16,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 4, 0),
+                u(9, SIDE_ENEMY, KIND_INFANTRY, 0, 0),
+            ],
+            open_map(16, 4),
+        );
+        assert!(b.set_mobility(1, MOBILITY_FLY));
+        assert!(b.configure(9, ground_primary_air_secondary(2, 5)));
+        b.prepare_targeting_index();
+        let ei = b.index_of(9).unwrap();
+        let spatial = nearest_living_in_weapon_range(&b, ei, SIDE_PLAYER);
+        let scan = b.nearest_living_in_weapon_range_scan(ei, SIDE_PLAYER);
+        assert_eq!(spatial, Some(1));
+        assert_eq!(spatial, scan);
+    }
+
+    #[test]
+    fn grid_and_scan_agree_with_secondary_max_radius() {
+        // Secondary outranges primary across a 32-cell bucket seam; both paths must match.
+        let w = 64;
+        let h = 4;
+        let mut b = Battle::new(
+            w,
+            h,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 35, 0),
+                u(2, SIDE_PLAYER, KIND_INFANTRY, 33, 0),
+                u(9, SIDE_ENEMY, KIND_INFANTRY, 31, 0),
+            ],
+            open_map(w, h),
+        );
+        assert!(b.set_mobility(1, MOBILITY_FLY));
+        assert!(b.set_mobility(2, MOBILITY_FLY));
+        // Primary reach 1 (too short for either flyer); secondary AA reach 4 covers both.
+        assert!(b.configure(9, ground_primary_air_secondary(1, 4)));
+        b.prepare_targeting_index();
+        let ei = b.index_of(9).unwrap();
+        let spatial = nearest_living_in_weapon_range(&b, ei, SIDE_PLAYER);
+        let scan = b.nearest_living_in_weapon_range_scan(ei, SIDE_PLAYER);
+        assert_eq!(spatial, scan);
+        assert_eq!(spatial, Some(2));
+    }
+
+    #[test]
+    fn ignore_auto_skips_nearer_building_manual_attack_still_hits() {
+        // Protected enemy building at dist 1; ordinary infantry at dist 3.
+        // Auto-acquire must pick the farther infantry; player attack still locks the building.
+        let mut b = Battle::new(
+            16,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+                u(2, SIDE_ENEMY, KIND_BASE, 1, 0),
+                u(3, SIDE_ENEMY, KIND_INFANTRY, 3, 0),
+            ],
+            open_map(16, 4),
+        );
+        assert!(b.set_ignore_auto(2, true));
+        assert!(b.configure(1, range_spec(5)));
+        b.prepare_targeting_index();
+        let pi = b.index_of(1).unwrap();
+        let spatial = nearest_living_in_weapon_range(&b, pi, SIDE_ENEMY);
+        let scan = b.nearest_living_in_weapon_range_scan(pi, SIDE_ENEMY);
+        assert_eq!(spatial, Some(3));
+        assert_eq!(spatial, scan);
+
+        b.attack(&[1], 2);
+        assert!(b.test_order_is_attack(1, 2));
+    }
+
+    #[test]
+    fn guard_range_caps_auto_both_paths_manual_keeps_weapon() {
+        // Max 25 / min 8 / GuardRange 10: auto must not reach 25; explicit attack still may.
+        let mut b = Battle::new(
+            40,
+            2,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 25, 0),
+                u(3, SIDE_ENEMY, KIND_INFANTRY, 10, 0),
+                u(4, SIDE_ENEMY, KIND_INFANTRY, 5, 0),
+            ],
+            open_map(40, 2),
+        );
+        assert!(b.configure(1, range_spec(25)));
+        assert!(b.configure_ballistics(1, min_ballistics(8), Ballistics::default()));
+        assert!(b.configure_guard(1, 10, false));
+        b.prepare_targeting_index();
+        let pi = b.index_of(1).unwrap();
+
+        // Nearest legal auto target is id 3 at Chebyshev 10 (5 is below minimum).
+        let spatial = nearest_living_in_weapon_range(&b, pi, SIDE_ENEMY);
+        let scan = b.nearest_living_in_weapon_range_scan(pi, SIDE_ENEMY);
+        assert_eq!(spatial, Some(3));
+        assert_eq!(spatial, scan);
+
+        // Only the far target remains: both paths refuse auto-acquire at 25.
+        b.test_set_unit_hp(3, 0);
+        b.test_set_unit_hp(4, 0);
+        b.invalidate_targeting_index();
+        b.prepare_targeting_index();
+        let spatial = nearest_living_in_weapon_range(&b, pi, SIDE_ENEMY);
+        let scan = b.nearest_living_in_weapon_range_scan(pi, SIDE_ENEMY);
+        assert_eq!(spatial, None);
+        assert_eq!(spatial, scan);
+
+        // Explicit attack still uses full weapon reach (25), not GuardRange.
+        let ti = b.index_of(2).unwrap();
+        assert!(b.in_attack_range(pi, ti, 25));
+        b.attack(&[1], 2);
+        assert!(b.test_order_is_attack(1, 2));
+    }
+
+    #[test]
+    fn guard_zero_keeps_full_weapon_auto_both_paths() {
+        let mut b = Battle::new(
+            40,
+            2,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 20, 0),
+            ],
+            open_map(40, 2),
+        );
+        assert!(b.configure(1, range_spec(25)));
+        assert!(b.configure_guard(1, 0, false));
+        b.prepare_targeting_index();
+        let pi = b.index_of(1).unwrap();
+        let spatial = nearest_living_in_weapon_range(&b, pi, SIDE_ENEMY);
+        let scan = b.nearest_living_in_weapon_range_scan(pi, SIDE_ENEMY);
+        assert_eq!(spatial, Some(2));
+        assert_eq!(spatial, scan);
+    }
+
+    #[test]
+    fn no_passive_blocks_new_auto_both_paths() {
+        let mut b = Battle::new(
+            16,
+            2,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 2, 0),
+            ],
+            open_map(16, 2),
+        );
+        assert!(b.configure(1, range_spec(5)));
+        assert!(b.configure_guard(1, 0, true));
+        b.prepare_targeting_index();
+        let pi = b.index_of(1).unwrap();
+        let spatial = nearest_living_in_weapon_range(&b, pi, SIDE_ENEMY);
+        let scan = b.nearest_living_in_weapon_range_scan(pi, SIDE_ENEMY);
+        assert_eq!(spatial, None);
+        assert_eq!(spatial, scan);
+
+        // Explicit attack is still allowed.
+        b.attack(&[1], 2);
+        assert!(b.test_order_is_attack(1, 2));
+    }
+
+    #[test]
+    fn skirmish_spatial_and_scan_agree_on_side_four() {
+        // Side 4 is a second computer seat; both paths must find it via hostile.
+        let mut b = Battle::new(
+            16,
+            2,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 8, 0),
+                u(3, 4, KIND_INFANTRY, 2, 0),
+            ],
+            open_map(16, 2),
+        );
+        assert!(b.set_skirmish_teams(&[(0, 0), (1, 0), (4, 0)]));
+        assert!(b.configure(1, range_spec(5)));
+        b.prepare_targeting_index();
+        let pi = b.index_of(1).unwrap();
+        // Legacy side hint is ignored once configured; hostile picks nearest (id 3).
+        let spatial = nearest_living_in_weapon_range(&b, pi, SIDE_ENEMY);
+        let scan = b.nearest_living_in_weapon_range_scan(pi, SIDE_ENEMY);
+        assert_eq!(spatial, Some(3));
+        assert_eq!(spatial, scan);
+    }
+
+    #[test]
+    fn skirmish_near_teammate_does_not_mask_far_hostile() {
+        // Ally at Chebyshev 1 must not beat a hostile at distance 3.
+        let mut b = Battle::new(
+            16,
+            2,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 1, 0),
+                u(3, 4, KIND_INFANTRY, 3, 0),
+            ],
+            open_map(16, 2),
+        );
+        // Player + side 1 share team 1; side 4 is independent hostile.
+        assert!(b.set_skirmish_teams(&[(0, 1), (1, 1), (4, 0)]));
+        assert!(b.configure(1, range_spec(5)));
+        b.prepare_targeting_index();
+        let pi = b.index_of(1).unwrap();
+        let spatial = nearest_living_in_weapon_range(&b, pi, SIDE_ENEMY);
+        let scan = b.nearest_living_in_weapon_range_scan(pi, SIDE_ENEMY);
+        assert_eq!(spatial, Some(3));
+        assert_eq!(spatial, scan);
+    }
+}
