@@ -119,6 +119,9 @@ pub struct Rules {
     considered_aircraft_ids: BTreeSet<u16>,
     /// Building Techno.index values with BaseNormal=no (default yes).
     non_base_normal: BTreeSet<u16>,
+    /// Building Techno.index values with EligibileForAllyBuilding=yes (default no).
+    /// INI key keeps the historic misspelling; sparse yes-set because default is no.
+    ally_anchors: BTreeSet<u16>,
     /// ResourceDestination / ResourceGatherer keyed by Techno.index.
     resource_flags: BTreeMap<u16, ResourceFlags>,
     /// General.HarvesterUnit ordered names (standard miner candidates).
@@ -183,6 +186,7 @@ impl Default for Rules {
             barracks: BTreeMap::new(),
             considered_aircraft_ids: BTreeSet::new(),
             non_base_normal: BTreeSet::new(),
+            ally_anchors: BTreeSet::new(),
             resource_flags: BTreeMap::new(),
             harvester_units: Vec::new(),
             build_refinery: Vec::new(),
@@ -295,6 +299,7 @@ impl Rules {
             index_keys.push(key.clone());
         }
         let factory_tables = factory_lane::build_tables(&lookup, &by_id);
+        let ally_anchors = collect_ally_anchors(&lookup, &by_id);
         let resource_tables = resource_economy::build_tables(&lookup, &by_id);
         let ability_tables = abilities::build_tables(&lookup, &by_id);
         let dock_allows = parse_dock_allows(&lookup, &by_id);
@@ -336,6 +341,7 @@ impl Rules {
             barracks: factory_tables.barracks,
             considered_aircraft_ids: factory_tables.considered_aircraft,
             non_base_normal: factory_tables.non_base_normal,
+            ally_anchors,
             resource_flags: resource_tables.flags,
             harvester_units,
             build_refinery: resource_tables.build_refinery,
@@ -424,6 +430,19 @@ impl Rules {
             return false;
         }
         !self.non_base_normal.contains(&index)
+    }
+
+    /// Whether a building may be an ally placement anchor (`EligibileForAllyBuilding`, default no).
+    /// Independent of [`Self::base_normal`]; ally reach still requires both, plus alliance + option.
+    /// Non-buildings and unknown indices are never eligible.
+    pub fn allows_ally_placement(&self, index: u16) -> bool {
+        let Some(techno) = self.get_by_index(index) else {
+            return false;
+        };
+        if techno.kind != 2 {
+            return false;
+        }
+        self.ally_anchors.contains(&index)
     }
 
     /// ResourceDestination / ResourceGatherer flags for `Techno.index`.
@@ -2063,6 +2082,28 @@ pub(super) fn parse_bool(raw: &str, default: bool) -> bool {
     default
 }
 
+/// Buildings with `EligibileForAllyBuilding=yes` (misspelled INI key; default no).
+fn collect_ally_anchors(
+    lookup: &SectionIndex<'_>,
+    by_id: &BTreeMap<String, Techno>,
+) -> BTreeSet<u16> {
+    let mut set = BTreeSet::new();
+    for techno in by_id.values() {
+        if techno.kind != 2 {
+            continue;
+        }
+        if parse_bool(
+            lookup
+                .value(techno.id.as_str(), "EligibileForAllyBuilding")
+                .unwrap_or(""),
+            false,
+        ) {
+            set.insert(techno.index);
+        }
+    }
+    set
+}
+
 /// True only when the value is an explicit affirmative (case-insensitive).
 fn is_explicit_yes(raw: Option<&str>) -> bool {
     let Some(value) = raw else {
@@ -2669,6 +2710,84 @@ mod tests {
             &[("MultiplayerAICM", "400,0,0")],
         )]));
         assert_eq!(explicit.general.multiplayer_aicm, [400, 0, 0]);
+    }
+
+    #[test]
+    fn allows_ally_placement_key_default_and_base_normal_split() {
+        let ini = sections(&[
+            (
+                "BuildingTypes",
+                &[("0", "YARD"), ("1", "POWER"), ("2", "WALL"), ("3", "GATE")],
+            ),
+            ("VehicleTypes", &[("0", "MTNK")]),
+            (
+                "YARD",
+                &[
+                    ("Strength", "1000"),
+                    ("Foundation", "4x4"),
+                    ("ConstructionYard", "yes"),
+                    // Historic misspelling is the real key; default absent → no.
+                    ("EligibileForAllyBuilding", "yes"),
+                ],
+            ),
+            (
+                "POWER",
+                &[
+                    ("Strength", "750"),
+                    ("Foundation", "2x2"),
+                    ("Power", "200"),
+                    // Correct spelling must not be read.
+                    ("EligibleForAllyBuilding", "yes"),
+                ],
+            ),
+            (
+                "WALL",
+                &[
+                    ("Strength", "300"),
+                    ("Foundation", "1x1"),
+                    ("Wall", "yes"),
+                    ("BaseNormal", "no"),
+                    ("EligibileForAllyBuilding", "YES"),
+                ],
+            ),
+            (
+                "GATE",
+                &[
+                    ("Strength", "400"),
+                    ("Foundation", "1x2"),
+                    ("EligibileForAllyBuilding", "no"),
+                ],
+            ),
+            (
+                "MTNK",
+                &[("Strength", "240"), ("EligibileForAllyBuilding", "yes")],
+            ),
+        ]);
+        let rules = Rules::new(&ini);
+        let yard = rules.get("YARD").unwrap().index;
+        let power = rules.get("POWER").unwrap().index;
+        let wall = rules.get("WALL").unwrap().index;
+        let gate = rules.get("GATE").unwrap().index;
+        let tank = rules.get("MTNK").unwrap().index;
+        assert!(rules.allows_ally_placement(yard));
+        assert!(rules.base_normal(yard));
+        assert!(
+            !rules.allows_ally_placement(power),
+            "missing / wrong-spelling key stays no"
+        );
+        assert!(rules.base_normal(power), "BaseNormal still defaults yes");
+        assert!(
+            rules.allows_ally_placement(wall),
+            "ally flag independent of BaseNormal"
+        );
+        assert!(!rules.base_normal(wall));
+        assert!(!rules.allows_ally_placement(gate));
+        assert!(rules.base_normal(gate));
+        assert!(
+            !rules.allows_ally_placement(tank),
+            "vehicles never ally-anchor"
+        );
+        assert!(!rules.allows_ally_placement(u16::MAX));
     }
 
     #[test]

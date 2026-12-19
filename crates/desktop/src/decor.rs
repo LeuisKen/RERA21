@@ -3,14 +3,19 @@
 //! OverlayTypes plus rules(md)/art(md), theater SHP with overlay/iso/unit/anim
 //! palettes, pre-cached frames (keyed by file + palette), and cell-bucket culling.
 //! Neutral buildings also load Idle/Active looping layers from art (own NewTheater,
-//! Rate timing, X/Y anchors, and palettes). Missing art is skipped (never invented);
-//! load never panics.
+//! Rate timing, X/Y anchors, and palettes). Building/terrain `AlphaImage` sprites
+//! are an independent destination-color layer (see `alpha`). Missing art is
+//! skipped (never invented); load never panics.
 
+mod alpha;
 mod lighting;
 
 use crate::canvas::{Canvas, Image};
 use crate::library::Library;
 use crate::terrain::Terrain;
+use alpha::{
+    AlphaRecipe, AlphaSprite, Alphas, alpha_image_name, draw_alpha_items, draw_alphas,
+};
 use lighting::{
     Lamp, LampRecipe, Lamps, LightHints, ObjectKind, draw_lamp_items, draw_lamps,
     is_invisible_in_game, is_pure_lightpost, resolve_object_mode,
@@ -51,6 +56,8 @@ const BRIDGE_LOW_CONCRETE: (i32, i32) = (205, 230);
 const BRIDGE_HIGH_CONCRETE: (i32, i32) = (24, 25);
 const BRIDGE_HIGH_WOOD: (i32, i32) = (237, 238);
 const BRIDGE_PLACEHOLDERS: [i32; 4] = [100, 101, 231, 232];
+/// High-bridge deck elev above cell z (matches terrain bridge_elev for High).
+const HIGH_BRIDGE_DECK_ELEV: u8 = 4;
 
 const ORE_CRUENTUS: (i32, i32) = (27, 38);
 const ORE_RIPARIUS: (i32, i32) = (102, 127);
@@ -111,6 +118,8 @@ struct DrawItem {
     building_anchor: bool,
     /// Theater lighting sample mode for body + looping layers (unless layer opts out).
     light: crate::lighting::Mode,
+    /// Added to `land.z_at` when sampling FrameLight (high-bridge deck only).
+    deck_elev: u8,
 }
 
 /// One Idle/Active looping overlay: prewarmed playable frames + battle-tick timing.
@@ -128,11 +137,12 @@ struct AnimLayer {
     normal_light: bool,
 }
 
-/// Cached live-building lamps keyed by a cheap unit fingerprint.
+/// Both light layers share the same building lifetime and projection.
 #[derive(Default)]
 struct LiveLamps {
-    key: u64,
+    key: Option<u64>,
     items: Vec<Lamp>,
+    alphas: Vec<AlphaSprite>,
 }
 
 /// Pre-loaded map decor sprites (ore/gems, trees/rocks, neutral buildings).
@@ -152,6 +162,10 @@ pub struct Decor {
     lamp_recipes: HashMap<String, LampRecipe>,
     /// Living KIND_BASE lamps synced from battle state (create / destroy / sell).
     live_lamps: RefCell<LiveLamps>,
+    /// Independent AlphaImage sprites (terrain + static structures).
+    alphas: Alphas,
+    /// Type id (lower) → pre-baked AlphaImage recipe; sheets live in `alphas`.
+    alpha_recipes: HashMap<String, AlphaRecipe>,
 }
 
 impl Decor {
@@ -271,6 +285,11 @@ impl Decor {
                     anims: Vec::new(),
                     building_anchor: false,
                     light: light_mode_for(&art, &rules_fields, Kind::Overlay),
+                    deck_elev: if is_high_bridge(id) {
+                        HIGH_BRIDGE_DECK_ELEV
+                    } else {
+                        0
+                    },
                 });
                 continue;
             }
@@ -383,8 +402,12 @@ impl Decor {
                 anims: Vec::new(),
                 building_anchor: false,
                 light: light_mode_for(&art, &art_rules, Kind::Overlay),
+                deck_elev: 0,
             });
         }
+
+        let mut alphas = Alphas::default();
+        let mut alpha_recipes: HashMap<String, AlphaRecipe> = HashMap::new();
 
         if let Some(entries) = ini.section("Terrain") {
             for (key, value) in entries {
@@ -398,6 +421,13 @@ impl Decor {
                     continue;
                 }
                 let rules_fields = rules_for_placed_type(&rules, ini, type_name);
+                // AlphaImage is independent of body art — warm even when SHP body is missing.
+                if let Some(frame) =
+                    warm_alpha_image(lib, theater, &rules_fields, &mut alphas, &mut shp_cache)
+                {
+                    let at_ground = flag_yes(lighting::rules_get(&rules_fields, "SpawnsTiberium"));
+                    alphas.push_frame(frame, f64::from(rx), f64::from(ry), at_ground);
+                }
                 let art = resolve_object_art(&art_ini, type_name, Kind::Terrain, &rules_fields);
                 let Some(shp) = resolve_shp(lib, &art, theater) else {
                     continue;
@@ -445,25 +475,35 @@ impl Decor {
                     anims: Vec::new(),
                     building_anchor: false,
                     light: light_mode_for(&art, &rules_fields, Kind::Terrain),
+                    deck_elev: 0,
                 });
             }
         }
 
         let mut lamps = Lamps::default();
         let mut lamp_recipes: HashMap<String, LampRecipe> = HashMap::new();
-        // Pre-bake every BuildingTypes light so mid-game construction can light
-        // without rescanning rules or rebuilding sheets each frame.
+        // Pre-bake every BuildingTypes light / AlphaImage (with map overlays) so
+        // mid-game construction can light without rescanning rules or rebuilding sheets.
         if let Some(entries) = rules.section("BuildingTypes") {
             for (_, name) in entries {
                 let type_name = name.trim();
                 if type_name.is_empty() {
                     continue;
                 }
-                let rules_fields = section_map(&rules, type_name);
+                let rules_fields = rules_for_placed_type(&rules, ini, type_name);
                 let art = resolve_object_art(&art_ini, type_name, Kind::Building, &rules_fields);
                 let foundation = parse_foundation(&art.foundation);
+                // Intensity 0 / missing after map merge → no recipe (disabled).
                 if let Some(recipe) = lamps.recipe_from_rules(&rules_fields, foundation) {
                     lamp_recipes.insert(type_name.to_ascii_lowercase(), recipe);
+                }
+                if let Some(frame) =
+                    warm_alpha_image(lib, theater, &rules_fields, &mut alphas, &mut shp_cache)
+                {
+                    alpha_recipes.insert(
+                        type_name.to_ascii_lowercase(),
+                        Alphas::recipe(frame, foundation),
+                    );
                 }
             }
         }
@@ -491,15 +531,37 @@ impl Decor {
                     || is_pure_lightpost(&rules_fields, type_name);
                 let entityized = land.site_size(rx, ry).is_some();
                 let live_owner = !is_neutral_owner(owner);
-                if let Some(recipe) = lamps.recipe_from_rules(&rules_fields, foundation) {
-                    // Map overrides win over the BuildingTypes bake.
-                    lamp_recipes.insert(type_name.to_ascii_lowercase(), recipe);
-                    // Independent posts stay map-static. Real buildings that are
-                    // (or will be) battle units sync lamps from living state only
-                    // — never leave an orphan glow after destroy / sell.
-                    let keep_static = independent || (!entityized && !live_owner);
-                    if keep_static {
-                        lamps.push_recipe(recipe, frx, fry);
+                let recipe_key = type_name.to_ascii_lowercase();
+                match lamps.recipe_from_rules(&rules_fields, foundation) {
+                    Some(recipe) => {
+                        // Map overrides win over the BuildingTypes bake.
+                        lamp_recipes.insert(recipe_key.clone(), recipe);
+                        // Independent posts stay map-static. Real buildings that are
+                        // (or will be) battle units sync lamps from living state only
+                        // — never leave an orphan glow after destroy / sell.
+                        let keep_static = independent || (!entityized && !live_owner);
+                        if keep_static {
+                            lamps.push_recipe(recipe, frx, fry);
+                        }
+                    }
+                    None => {
+                        // Zero / invalid intensity after map merge disables live
+                        // builds of this type too (drop any BuildingTypes bake).
+                        lamp_recipes.remove(&recipe_key);
+                    }
+                }
+                // AlphaImage: map override wins; missing / blank clears the prebake.
+                match warm_alpha_image(lib, theater, &rules_fields, &mut alphas, &mut shp_cache) {
+                    Some(frame) => {
+                        let recipe = Alphas::recipe(frame, foundation);
+                        alpha_recipes.insert(recipe_key.clone(), recipe);
+                        let keep_static = independent || (!entityized && !live_owner);
+                        if keep_static {
+                            alphas.push_recipe(recipe, frx, fry);
+                        }
+                    }
+                    None => {
+                        alpha_recipes.remove(&recipe_key);
                     }
                 }
 
@@ -579,6 +641,7 @@ impl Decor {
                     anims,
                     building_anchor,
                     light: light_mode_for(&art, &rules_fields, Kind::Building),
+                    deck_elev: 0,
                 });
             }
         }
@@ -610,6 +673,8 @@ impl Decor {
             lamps,
             lamp_recipes,
             live_lamps: RefCell::new(LiveLamps::default()),
+            alphas,
+            alpha_recipes,
         }
     }
 
@@ -677,11 +742,13 @@ impl Decor {
         self.paint_items(c, land, cam, state, Some(light));
     }
 
-    /// Paint cached ground lamps into the battle viewport (not the HUD strip).
+    /// Paint cached ground lamps and AlphaImage sprites into the battle
+    /// viewport (not the HUD strip).
     ///
     /// Independent map posts always draw. When `state` is `Some`, living
-    /// buildings with a pre-baked recipe add/remove lamps with create, destroy,
-    /// and sell — sheets are never rebuilt from rules on the hot path.
+    /// buildings with a pre-baked recipe add/remove lamps and AlphaImage
+    /// sprites with create, destroy, and sell — sheets are never rebuilt from
+    /// rules on the hot path.
     pub fn draw_lights(
         &self,
         c: &mut Canvas,
@@ -690,52 +757,43 @@ impl Decor {
         state: Option<&BattleResponse>,
     ) {
         draw_lamps(&self.lamps, c, land, cam);
+        draw_alphas(&self.alphas, c, land, cam);
         let Some(state) = state else {
             return;
         };
-        self.sync_live_lamps(state);
-        let live = self.live_lamps.borrow();
-        draw_lamp_items(&self.lamps, &live.items, c, land, cam);
-    }
-
-    /// Refresh the live-building lamp list when the unit fingerprint changes.
-    fn sync_live_lamps(&self, state: &BattleResponse) {
+        if self.lamp_recipes.is_empty() && self.alpha_recipes.is_empty() {
+            return;
+        }
         let units = match state {
             BattleResponse::State { units, .. } => units.as_slice(),
             BattleResponse::Error { .. } => &[],
         };
         let key = live_building_key(units);
-        {
-            let cache = self.live_lamps.borrow();
-            if cache.key == key {
-                return;
-            }
-        }
-        let mut items = Vec::new();
-        if !self.lamp_recipes.is_empty() {
+        let mut live = self.live_lamps.borrow_mut();
+        if live.key != Some(key) {
+            live.items.clear();
+            live.alphas.clear();
             for unit in units {
                 if unit.kind != 2 || unit.hp <= 0 {
                     continue;
                 }
-                let tid = unit
-                    .type_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("");
-                if tid.is_empty() {
-                    continue;
-                }
-                let Some(recipe) = lamp_recipe_for(&self.lamp_recipes, tid) else {
+                let Some(id) = unit.type_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
                     continue;
                 };
-                let (rx, ry) = recipe.center(unit.x, unit.y);
-                items.push(recipe.to_lamp(rx, ry));
+                let id = id.to_ascii_lowercase();
+                if let Some(recipe) = self.lamp_recipes.get(&id) {
+                    let (x, y) = recipe.center(unit.x, unit.y);
+                    live.items.push(recipe.to_lamp(x, y));
+                }
+                if let Some(recipe) = self.alpha_recipes.get(&id) {
+                    let (x, y) = recipe.center(unit.x, unit.y);
+                    live.alphas.push(recipe.to_sprite(x, y));
+                }
             }
+            live.key = Some(key);
         }
-        let mut cache = self.live_lamps.borrow_mut();
-        cache.key = key;
-        cache.items = items;
+        draw_lamp_items(&self.lamps, &live.items, c, land, cam);
+        draw_alpha_items(&self.alphas, &live.alphas, c, land, cam);
     }
 
     fn paint_items(
@@ -820,7 +878,13 @@ impl Decor {
                     sy - ((dh as f64) * item.anchor_y).round() as i32,
                 )
             };
-            let body_gain = light.map(|l| l.gain(land, item.cell_rx, item.cell_ry, item.light));
+            let body_gain = light.map(|l| {
+                if item.deck_elev == 0 {
+                    l.gain(land, item.cell_rx, item.cell_ry, item.light)
+                } else {
+                    l.at(item.cell_rx, item.cell_ry, item_light_z(land, item), item.light, 0)
+                }
+            });
             if dx + dw < 0 || dy + dh < 0 || dx > VIEW_W || dy > VIEW_H {
                 // Body off-screen; looping layers may still land inside — keep going.
             } else {
@@ -865,21 +929,19 @@ impl Decor {
                         blit_shadow(c, &self.frames[shadow_id], ldx, ldy);
                     }
                 }
-                match light {
-                    Some(l) => {
-                        let mode = if layer.normal_light {
-                            crate::lighting::Mode::None
-                        } else {
-                            item.light
-                        };
-                        let gain = l.gain(land, item.cell_rx, item.cell_ry, mode);
-                        c.blit_gain(frame, ldx, ldy, gain);
-                    }
-                    None => c.blit(frame, ldx, ldy),
+                match body_gain {
+                    Some(gain) if !layer.normal_light => c.blit_gain(frame, ldx, ldy, gain),
+                    _ => c.blit(frame, ldx, ldy),
                 }
             }
         }
     }
+}
+
+/// Cell z plus high-bridge deck elev for FrameLight sampling.
+fn item_light_z(land: &Terrain, item: &DrawItem) -> u8 {
+    land.z_at(item.cell_rx, item.cell_ry)
+        .saturating_add(item.deck_elev)
 }
 
 fn land_max_z(_land: &Terrain) -> u8 {
@@ -931,19 +993,36 @@ fn live_building_key(units: &[UnitDto]) -> u64 {
     key ^ n.wrapping_mul(0xC2B2_AE3D)
 }
 
-fn lamp_recipe_for<'a>(
-    recipes: &'a HashMap<String, LampRecipe>,
-    type_id: &str,
-) -> Option<&'a LampRecipe> {
-    if let Some(hit) = recipes.get(type_id) {
-        return Some(hit);
+/// Resolve rules `AlphaImage` to a cached grayscale sheet. Missing art → `None`.
+fn warm_alpha_image(
+    lib: &Library,
+    theater: &TheaterSpec,
+    rules: &HashMap<String, String>,
+    alphas: &mut Alphas,
+    shp_cache: &mut HashMap<String, Vec<u8>>,
+) -> Option<usize> {
+    let name = alpha_image_name(rules)?;
+    let shp_name = resolve_alpha_shp(lib, name, theater)?;
+    let bytes = cached_shp_bytes(lib, &shp_name, shp_cache)?;
+    alphas.warm_shp(&shp_name, bytes)
+}
+
+/// AlphaImage lookup uses plain `.shp` (no theater extension), with NewTheater swap.
+fn resolve_alpha_shp(lib: &Library, name: &str, theater: &TheaterSpec) -> Option<String> {
+    let stem = name.trim();
+    if stem.is_empty() {
+        return None;
     }
-    let lower = type_id.to_ascii_lowercase();
-    if lower.as_str() == type_id {
-        None
-    } else {
-        recipes.get(&lower)
+    let stem_l = stem.to_ascii_lowercase();
+    let plain = format!("{stem_l}.shp");
+    let swapped = apply_new_theater_if_needed(lib, stem, &plain, theater);
+    if lib.has(&swapped) {
+        return Some(swapped);
     }
+    if lib.has(&plain) {
+        return Some(plain);
+    }
+    None
 }
 
 fn normalize_profile(profile: &str) -> &'static str {
@@ -2563,7 +2642,7 @@ mod tests {
         write_bytes(&root.join("multi.mix"), &td_mix(&[("m.ini", b"1")]));
     }
 
-    fn bare_land(theater: &str, overlays: Vec<(i32, i32, u8, u8)>) -> Terrain {
+    pub(super) fn bare_land(theater: &str, overlays: Vec<(i32, i32, u8, u8)>) -> Terrain {
         let map = Map {
             width: 8,
             height: 8,
@@ -4647,6 +4726,426 @@ UseNormalLight=yes\nShadow=no\n",
         assert_eq!(
             via_draw.pixels, lamps_only.pixels,
             "empty-item draw must equal the independent lamp pass"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn map_zero_intensity_disables_prebake_without_structure() {
+        // Map overlay LightIntensity=0 clears BuildingTypes bake even when no
+        // Structure of that type is pre-placed (mid-game builds stay dark).
+        let (root, lib) = fixture_lib_with_lights();
+        let land = bare_land("TEMPERATE", vec![]);
+        let map_ini = Ini::parse(
+            b"[POSLAMP]\nLightIntensity=0\n\
+[Structures]\n0=Neutral,GALITE,256,1,1,0\n",
+        )
+        .expect("ini");
+        let decor = Decor::load(&lib, "ra2", &land, &map_ini);
+        assert!(
+            !decor.lamp_recipes.contains_key("poslamp"),
+            "map intensity 0 must drop the prebake recipe"
+        );
+        assert!(decor.lamp_recipes.contains_key("galite"));
+        let cam = land.world(4, 4);
+        let bg = [60u8, 60, 60, 255];
+        let built = state_with_units(vec![base_unit(3, 4, 4, 800, "POSLAMP")]);
+        let mut c = Canvas::new();
+        c.clear(bg);
+        decor.draw_lights(&mut c, &land, cam, Some(&built));
+        // GALITE at (1,1) still reaches (4,4); compare against static-only pass.
+        let mut static_only = Canvas::new();
+        static_only.clear(bg);
+        decor.draw_lights(&mut static_only, &land, cam, None);
+        assert_eq!(
+            c.pixels, static_only.pixels,
+            "disabled recipe must not add a live lamp"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn map_structure_zero_intensity_clears_recipe_and_static_lamp() {
+        let (root, lib) = fixture_lib_with_lights();
+        let land = bare_land("TEMPERATE", vec![]);
+        let map_ini = Ini::parse(
+            b"[POSLAMP]\nLightIntensity=0\n\
+[Structures]\n0=Neutral,POSLAMP,256,2,2,0\n",
+        )
+        .expect("ini");
+        let decor = Decor::load(&lib, "ra2", &land, &map_ini);
+        assert!(
+            !decor.lamp_recipes.contains_key("poslamp"),
+            "placed structure with intensity 0 must remove the recipe"
+        );
+        assert!(
+            decor.lamps.items.is_empty(),
+            "disabled light must not place a static lamp"
+        );
+        let cam = land.world(2, 2);
+        let bg = [55u8, 55, 55, 255];
+        let mut c = Canvas::new();
+        c.clear(bg);
+        decor.draw_lights(
+            &mut c,
+            &land,
+            cam,
+            Some(&state_with_units(vec![base_unit(1, 2, 2, 800, "POSLAMP")])),
+        );
+        let (wx, wy) = land.world(2, 2);
+        assert_eq!(
+            pixel_at(&c, wx - cam.0 + ORIGIN_X, wy - cam.1 + ORIGIN_Y),
+            bg,
+            "live unit of a disabled type must stay dark"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mid_build_without_preplaced_peer_uses_map_merged_prebake() {
+        // No Structure of POSLAMP on the map; BuildingTypes + map tint still bake.
+        let (root, lib) = fixture_lib_with_lights();
+        let land = bare_land("TEMPERATE", vec![]);
+        let map_ini = Ini::parse(
+            b"[POSLAMP]\nLightRedTint=2\nLightGreenTint=0\nLightBlueTint=0\n\
+[Structures]\n0=Neutral,GALITE,256,1,1,0\n",
+        )
+        .expect("ini");
+        let decor = Decor::load(&lib, "ra2", &land, &map_ini);
+        assert!(
+            decor.lamp_recipes.contains_key("poslamp"),
+            "absent Structure must still keep BuildingTypes+map recipe"
+        );
+        let base = Ini::parse(b"[Structures]\n0=Neutral,GALITE,256,1,1,0\n").expect("ini");
+        let decor_base = Decor::load(&lib, "ra2", &land, &base);
+        let over_tex = decor.lamp_recipes["poslamp"].tex;
+        let base_tex = decor_base.lamp_recipes["poslamp"].tex;
+        assert_ne!(
+            decor.lamps.textures[over_tex].pixels,
+            decor_base.lamps.textures[base_tex].pixels,
+            "map tint must merge into the prebake sheet"
+        );
+        let cam = land.world(5, 5);
+        let bg = [70u8, 70, 70, 255];
+        let built = state_with_units(vec![base_unit(8, 5, 5, 800, "POSLAMP")]);
+        let mut c = Canvas::new();
+        c.clear(bg);
+        decor.draw_lights(&mut c, &land, cam, Some(&built));
+        let (wx, wy) = land.world(5, 5);
+        assert_ne!(
+            pixel_at(&c, wx - cam.0 + ORIGIN_X, wy - cam.1 + ORIGIN_Y),
+            bg,
+            "mid-game build without a pre-placed peer must still light"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn high_bridge_samples_deck_elev_low_and_ground_do_not() {
+        let root = temp_root("decor-bridge-light");
+        write_ra2_mixes(&root);
+        write_bytes(&root.join("isotem.pal"), &rgb_pal(63, 0, 0));
+        write_bytes(&root.join("temperat.pal"), &rgb_pal(0, 63, 0));
+        write_bytes(&root.join("unittem.pal"), &rgb_pal(0, 0, 63));
+        write_bytes(
+            &root.join("temperat.ini"),
+            b"[TileSet0000]\nFileName=clear\nTilesInSet=1\nSetName=Clear\n",
+        );
+        // id 24 = high concrete, id 74 = low wood (extend OverlayTypes past fixture).
+        let mut rules = String::from("[OverlayTypes]\n");
+        for i in 0..80 {
+            if i == 24 {
+                rules.push_str("24=HIBRDG\n");
+            } else if i == 74 {
+                rules.push_str("74=LOBRDG\n");
+            } else if i == 27 {
+                rules.push_str("27=CRUENTUS\n");
+            } else if i == 10 {
+                rules.push_str("10=GAWALL\n");
+            } else {
+                rules.push_str(&format!("{i}=OV{i}\n"));
+            }
+        }
+        rules.push_str("[HIBRDG]\nImage=HIBRDG\n[LOBRDG]\nImage=LOBRDG\n");
+        rules.push_str("[CRUENTUS]\nImage=CRUENTUS\nTiberium=yes\n");
+        rules.push_str("[GAWALL]\nImage=GAWALL\nWall=yes\n");
+        write_bytes(&root.join("rules.ini"), rules.as_bytes());
+        write_bytes(
+            &root.join("art.ini"),
+            b"[HIBRDG]\nImage=HIBRDG\nTheater=yes\nShadow=no\n\
+[LOBRDG]\nImage=LOBRDG\nTheater=yes\nShadow=no\n\
+[CRUENTUS]\nImage=CRUENTUS\nTheater=yes\n\
+[GAWALL]\nImage=GAWALL\nTheater=yes\n",
+        );
+        let px = [1u8; 16];
+        // Low bridge draws frame 1; high uses data (0) → need ≥2 frames on low sheet.
+        let shp1 = raw_shp(4, 4, &[&px]);
+        let shp2 = raw_shp(4, 4, &[&px, &px]);
+        write_bytes(&root.join("hibrdg.tem"), &shp1);
+        write_bytes(&root.join("lobrdg.tem"), &shp2);
+        write_bytes(&root.join("cruentus.tem"), &shp1);
+        write_bytes(&root.join("gawall.tem"), &shp1);
+        let lib = Library::open(std::slice::from_ref(&root), "ra2").expect("open");
+        let land = {
+            let map = Map {
+                width: 8,
+                height: 8,
+                theater: "TEMPERATE".into(),
+                local: [0, 0, 8, 8],
+                tiles: Vec::new(),
+                waypoints: BTreeMap::new(),
+                overlays: vec![
+                    Overlay {
+                        rx: 2,
+                        ry: 2,
+                        id: 24,
+                        data: 0,
+                    },
+                    Overlay {
+                        rx: 4,
+                        ry: 4,
+                        id: 74,
+                        data: 1, // low-bridge pieces only draw when data == 1
+                    },
+                    Overlay {
+                        rx: 3,
+                        ry: 3,
+                        id: 10,
+                        data: 0,
+                    },
+                ],
+            };
+            Terrain::load(&lib, "ra2", map).expect("land")
+        };
+        let decor = Decor::load(&lib, "ra2", &land, &Ini::parse(b"").expect("ini"));
+        let high = decor
+            .items
+            .iter()
+            .find(|i| i.cell_rx == 2 && i.cell_ry == 2)
+            .expect("high bridge");
+        let low = decor
+            .items
+            .iter()
+            .find(|i| i.cell_rx == 4 && i.cell_ry == 4)
+            .expect("low bridge");
+        let wall = decor
+            .items
+            .iter()
+            .find(|i| i.cell_rx == 3 && i.cell_ry == 3)
+            .expect("wall");
+        assert_eq!(high.deck_elev, HIGH_BRIDGE_DECK_ELEV);
+        assert_eq!(low.deck_elev, 0, "ordinary bridge stays at ground z");
+        assert_eq!(wall.deck_elev, 0, "ground overlay stays at ground z");
+        assert_eq!(
+            item_light_z(&land, high),
+            land.z_at(2, 2).saturating_add(HIGH_BRIDGE_DECK_ELEV)
+        );
+        assert_eq!(item_light_z(&land, low), land.z_at(4, 4));
+        assert_eq!(item_light_z(&land, wall), land.z_at(3, 3));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn fixture_lib_with_alphas() -> (PathBuf, Library) {
+        let (root, _) = fixture_lib();
+        let mut rules = fs::read_to_string(root.join("rules.ini")).unwrap();
+        rules.push_str(
+            "[BuildingTypes]\n0=ALPHUT\n1=NOALPHA\n2=MISSALPHA\n\
+[ALPHUT]\nImage=CABHUT\nAlphaImage=AGLOW\n\
+[NOALPHA]\nImage=CABHUT\n\
+[MISSALPHA]\nImage=CABHUT\nAlphaImage=NOSUCH\n\
+[TREE01]\nImage=TREE01\nAlphaImage=AGLOW\n",
+        );
+        write_bytes(&root.join("rules.ini"), rules.as_bytes());
+        let mut art = fs::read_to_string(root.join("art.ini")).unwrap();
+        art.push_str(
+            "[ALPHUT]\nImage=CABHUT\nFoundation=1x1\nShadow=yes\n\
+[NOALPHA]\nImage=CABHUT\nFoundation=1x1\nShadow=yes\n\
+[MISSALPHA]\nImage=CABHUT\nFoundation=1x1\nShadow=yes\n",
+        );
+        write_bytes(&root.join("art.ini"), art.as_bytes());
+        // Full-sheet bright alpha (index 200) so screen-center samples hit.
+        let frame = vec![200u8; 16];
+        write_bytes(&root.join("aglow.shp"), &raw_shp(4, 4, &[&frame]));
+        // Second distinct sheet for map-override tests (full white).
+        let other = vec![255u8; 16];
+        write_bytes(&root.join("aglow2.shp"), &raw_shp(4, 4, &[&other]));
+        let lib = Library::open(std::slice::from_ref(&root), "ra2").expect("open");
+        (root, lib)
+    }
+
+    #[test]
+    fn terrain_and_building_share_cached_alpha_sheet() {
+        let (root, lib) = fixture_lib_with_alphas();
+        let land = bare_land("TEMPERATE", vec![]);
+        let map_ini = Ini::parse(
+            b"[Terrain]\n1001=TREE01\n\
+[Structures]\n0=Neutral,ALPHUT,256,3,3,0\n",
+        )
+        .expect("ini");
+        let decor = Decor::load(&lib, "ra2", &land, &map_ini);
+        assert_eq!(
+            decor.alphas.frames.len(),
+            1,
+            "terrain + building must share one AGLOW sheet"
+        );
+        assert_eq!(decor.alphas.items.len(), 2);
+        assert!(decor.alpha_recipes.contains_key("alphut"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn missing_alpha_art_is_skipped_without_recipe() {
+        let (root, lib) = fixture_lib_with_alphas();
+        let land = bare_land("TEMPERATE", vec![]);
+        let map_ini = Ini::parse(b"[Structures]\n0=Neutral,MISSALPHA,256,2,2,0\n").expect("ini");
+        let decor = Decor::load(&lib, "ra2", &land, &map_ini);
+        assert!(
+            !decor.alpha_recipes.contains_key("missalpha"),
+            "missing AlphaImage SHP must not bake a recipe"
+        );
+        assert!(
+            decor.alphas.items.is_empty(),
+            "missing AlphaImage must place no sprite"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn map_override_swaps_alpha_image_and_blank_clears() {
+        let (root, lib) = fixture_lib_with_alphas();
+        let land = bare_land("TEMPERATE", vec![]);
+        let over = Ini::parse(
+            b"[ALPHUT]\nAlphaImage=AGLOW2\n\
+[Structures]\n0=Neutral,ALPHUT,256,2,2,0\n",
+        )
+        .expect("ini");
+        let decor_over = Decor::load(&lib, "ra2", &land, &over);
+        assert_eq!(decor_over.alphas.items.len(), 1);
+        let base = Ini::parse(b"[Structures]\n0=Neutral,ALPHUT,256,2,2,0\n").expect("ini");
+        let decor_base = Decor::load(&lib, "ra2", &land, &base);
+        let fo = decor_over.alphas.items[0].frame;
+        let fb = decor_base.alphas.items[0].frame;
+        assert_ne!(
+            decor_over.alphas.frames[fo].pixels,
+            decor_base.alphas.frames[fb].pixels,
+            "map AlphaImage override must bake a different sheet"
+        );
+
+        let cleared = Ini::parse(
+            b"[ALPHUT]\nAlphaImage=\n\
+[Structures]\n0=Neutral,ALPHUT,256,2,2,0\n",
+        )
+        .expect("ini");
+        let decor_cleared = Decor::load(&lib, "ra2", &land, &cleared);
+        assert!(
+            !decor_cleared.alpha_recipes.contains_key("alphut"),
+            "blank AlphaImage must clear the prebake"
+        );
+        assert!(decor_cleared.alphas.items.is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn alpha_brightens_destination_and_skips_hud() {
+        let (root, lib) = fixture_lib_with_alphas();
+        let land = bare_land("TEMPERATE", vec![]);
+        let map_ini = Ini::parse(b"[Structures]\n0=Neutral,ALPHUT,256,2,2,0\n").expect("ini");
+        let decor = Decor::load(&lib, "ra2", &land, &map_ini);
+        assert_eq!(decor.alphas.items.len(), 1);
+
+        let cam = land.world(2, 2);
+        let bg = [80u8, 80, 80, 255];
+        let mut c = Canvas::new();
+        c.clear(bg);
+        decor.draw_lights(&mut c, &land, cam, None);
+        let (wx, wy) = land.world(2, 2);
+        // Sprite center after diamond-top lift.
+        let sx = wx - cam.0 + ORIGIN_X;
+        let sy = wy - cam.1 + ORIGIN_Y - alpha::ALPHA_LIFT;
+        let lit = pixel_at(&c, sx, sy);
+        assert!(
+            lit[0] > bg[0] || lit[1] > bg[1] || lit[2] > bg[2],
+            "AlphaImage must brighten destination color"
+        );
+        // HUD strip (x >= VIEW_W) must stay the clear color.
+        let hud = pixel_at(&c, VIEW_W, sy.clamp(0, VIEW_H - 1));
+        assert_eq!(hud, bg, "AlphaImage must not paint the HUD strip");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn live_building_alpha_follows_create_and_destroy() {
+        let (root, lib) = fixture_lib_with_alphas();
+        let land = bare_land("TEMPERATE", vec![]);
+        // No pre-placed ALPHUT structure — only BuildingTypes prebake.
+        let map_ini = Ini::parse(b"[Structures]\n0=Neutral,NOALPHA,256,1,1,0\n").expect("ini");
+        let decor = Decor::load(&lib, "ra2", &land, &map_ini);
+        assert!(
+            decor.alpha_recipes.contains_key("alphut"),
+            "BuildingTypes must prebake AlphaImage for mid-game builds"
+        );
+        assert!(
+            decor.alphas.items.is_empty(),
+            "NOALPHA structure must not place an AlphaImage sprite"
+        );
+
+        let cam = land.world(4, 4);
+        let bg = [70u8, 70, 70, 255];
+        let mut before = Canvas::new();
+        before.clear(bg);
+        decor.draw_lights(&mut before, &land, cam, None);
+
+        let built = state_with_units(vec![base_unit(9, 4, 4, 800, "ALPHUT")]);
+        let mut after = Canvas::new();
+        after.clear(bg);
+        decor.draw_lights(&mut after, &land, cam, Some(&built));
+        assert_ne!(
+            after.pixels, before.pixels,
+            "newly built building must add AlphaImage light"
+        );
+
+        // Idempotent — same fingerprint must not stack another pass differently.
+        let mut again = Canvas::new();
+        again.clear(bg);
+        decor.draw_lights(&mut again, &land, cam, Some(&built));
+        assert_eq!(again.pixels, after.pixels, "must not double-stack AlphaImage");
+
+        let wrecked = state_with_units(vec![base_unit(9, 4, 4, 0, "ALPHUT")]);
+        let mut dead = Canvas::new();
+        dead.clear(bg);
+        decor.draw_lights(&mut dead, &land, cam, Some(&wrecked));
+        assert_eq!(
+            dead.pixels, before.pixels,
+            "destroyed building must remove AlphaImage light"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn draw_lit_leaves_alpha_for_draw_lights() {
+        let (root, lib) = fixture_lib_with_alphas();
+        let land = bare_land("TEMPERATE", vec![]);
+        let map_ini = Ini::parse(b"[Structures]\n0=Neutral,ALPHUT,256,2,2,0\n").expect("ini");
+        let decor = Decor::load(&lib, "ra2", &land, &map_ini);
+        let cam = land.world(2, 2);
+        let bg = [60u8, 60, 60, 255];
+        let state = state_depleted(vec![]);
+
+        let mut lit_only = Canvas::new();
+        lit_only.clear(bg);
+        decor.draw_lit(
+            &mut lit_only,
+            &land,
+            cam,
+            &state,
+            crate::lighting::FrameLight::new(None),
+        );
+        let mut lamps_and_alpha = Canvas::new();
+        lamps_and_alpha.clear(bg);
+        decor.draw_lights(&mut lamps_and_alpha, &land, cam, None);
+        assert_ne!(
+            lit_only.pixels, lamps_and_alpha.pixels,
+            "draw_lit must leave AlphaImage for draw_lights"
         );
         let _ = fs::remove_dir_all(&root);
     }

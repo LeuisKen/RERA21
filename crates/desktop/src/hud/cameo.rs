@@ -1,4 +1,4 @@
-//! Production cameo list: tab mapping, sort, queue overlays, clock, hover titles.
+//! Production cameo list: retained strip order, queue overlays, clock, hover titles.
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -27,7 +27,7 @@ const CAMEO_ALIASES: &[(&str, &str)] = &[
 
 /// Cached rules fields for one type id (filled once; own-side uses live player side).
 /// `name` is the localized label (plaintext Name/UIName or CSF); empty when unresolved
-/// so sort falls through to catalog index instead of type-id letter order.
+/// so equal keys use insert-tie order instead of type-id letter order.
 #[derive(Debug, Clone)]
 pub(super) struct CameoRulesMeta {
     pub planning_side: Option<i32>,
@@ -35,6 +35,7 @@ pub(super) struct CameoRulesMeta {
     pub naval: bool,
     pub tech_level: i32,
     pub name: String,
+    pub registry_index: usize,
 }
 
 /// Comparator inputs projected from cached rules + live catalog cost / tab.
@@ -46,6 +47,7 @@ pub(super) struct CameoSortKey {
     pub tech_level: i32,
     pub cost: i32,
     pub name: String,
+    pub registry_index: usize,
 }
 
 /// Four-button sidebar groups air with ground without merging production queues.
@@ -57,40 +59,105 @@ pub(super) fn sidebar_tab(tab: u8) -> u8 {
     }
 }
 
-/// Visible cards for one sidebar tab: unlocked + in-queue locked, native strip order.
+/// Retained strip identities for sidebar tabs 0..3 (vehicle strip also holds air).
+/// Survivors keep relative order; new ids insert via [`CameoSortKey::inserts_before`].
+#[derive(Debug, Clone, Default)]
+pub(super) struct CameoStripOrder {
+    strips: [Vec<String>; 4],
+    positions: [Vec<usize>; 4],
+}
+
+impl CameoStripOrder {
+    #[cfg(test)]
+    fn strip(&self, tab: u8) -> &[String] {
+        &self.strips[usize::from(sidebar_tab(tab))]
+    }
+}
+
+fn card_visible(
+    card: &Card,
+    tab: u8,
+    queues: &[QueueView],
+    current: Option<&Current>,
+) -> bool {
+    sidebar_tab(card.tab) == tab
+        && (card.unlocked || if queues.is_empty() {
+            current.is_some_and(|head| same_type_id(&head.type_id, &card.type_id))
+        } else {
+            type_in_tab_queues(queues, tab, &card.type_id)
+        })
+}
+
+#[cfg(test)]
+/// One-shot strip from an empty owner (tests / callers without retained state).
 pub(super) fn collect_catalog_items<'a>(
     catalog: &'a [Card],
     tab: u8,
     queues: &[QueueView],
     current: Option<&Current>,
-    key_of: impl Fn(&Card) -> CameoSortKey,
+    key_of: impl FnMut(&Card) -> CameoSortKey,
 ) -> Vec<&'a Card> {
-    let queues_nonempty = !queues.is_empty();
-    let mut items: Vec<(usize, &Card, CameoSortKey)> = catalog
-        .iter()
-        .enumerate()
-        .filter(|(_, card)| sidebar_tab(card.tab) == tab)
-        .filter(|(_, card)| {
-            if card.unlocked {
-                return true;
-            }
-            let id = card.type_id.as_str();
-            if queues_nonempty {
-                type_in_tab_queues(queues, tab, id)
-            } else {
-                current
-                    .map(|h| same_type_id(&h.type_id, id))
-                    .unwrap_or(false)
-            }
+    let mut strips = CameoStripOrder::default();
+    reconcile_catalog_items(&mut strips, catalog, tab, queues, current, key_of)
+}
+
+/// Native strip reconcile: keep survivors, insert newcomers, prune missing.
+/// Stable membership skips sort keys and name allocation entirely.
+pub(super) fn reconcile_catalog_items<'a>(
+    strips: &mut CameoStripOrder,
+    catalog: &'a [Card],
+    tab: u8,
+    queues: &[QueueView],
+    current: Option<&Current>,
+    mut key_of: impl FnMut(&Card) -> CameoSortKey,
+) -> Vec<&'a Card> {
+    let tab = sidebar_tab(tab);
+    let index = usize::from(tab);
+    let Some(strip) = strips.strips.get_mut(index) else {
+        return Vec::new();
+    };
+    let positions = &mut strips.positions[index];
+    let shown = |card: &Card| card_visible(card, tab, queues, current);
+
+    // A catalog snapshot can be replaced or reordered even when its length stays
+    // constant. Validate the cached positions against live identities in linear time.
+    if positions.len() == strip.len()
+        && positions.iter().zip(strip.iter()).all(|(&pos, id)| {
+            catalog.get(pos).is_some_and(|c| same_type_id(id, &c.type_id) && shown(c))
         })
-        .map(|(idx, card)| (idx, card, key_of(card)))
+        && catalog.iter().filter(|c| shown(c)).count() == strip.len()
+    {
+        return positions.iter().map(|&pos| &catalog[pos]).collect();
+    }
+
+    // Only membership changes need comparison keys. Resolve ties in admission
+    // order from the rules list, independently of the catalog's lookup order.
+    let mut visible: Vec<_> = catalog.iter().enumerate()
+        .filter(|(_, card)| shown(card))
+        .map(|(pos, card)| (pos, normalize_type_id(&card.type_id), key_of(card)))
         .collect();
-    // Own side → ground / air / naval → TechLevel → cost → UTF-16 name; catalog index ties.
-    items.sort_by(|(ia, _, ka), (ib, _, kb)| match compare_cameo_keys(ka, kb) {
-        Ordering::Equal => ia.cmp(ib),
-        other => other,
-    });
-    items.into_iter().map(|(_, card, _)| card).collect()
+    visible.sort_by_key(|(_, _, key)| key.registry_index);
+    strip.retain(|id| visible.iter().any(|(_, live, _)| live == id));
+    positions.clear();
+    positions.extend(strip.iter().filter_map(|id| visible.iter().position(|(_, live, _)| id == live)));
+    for (i, (_, id, key)) in visible.iter().enumerate() {
+        if id.is_empty() || strip.contains(id) {
+            continue;
+        }
+        let at = positions.iter().position(|&j| {
+            let prior = &visible[j].2;
+            // With no registry the catalog itself is the only ordering evidence.
+            key.inserts_before(prior) && (key.registry_index != usize::MAX
+                || prior.registry_index != usize::MAX || !prior.inserts_before(key))
+        })
+            .unwrap_or(strip.len());
+        strip.insert(at, id.clone());
+        positions.insert(at, i);
+    }
+    for pos in positions.iter_mut() {
+        *pos = visible[*pos].0;
+    }
+    positions.iter().map(|&pos| &catalog[pos]).collect()
 }
 
 /// Fill missing type entries from rules once; later draws only hit the map.
@@ -101,6 +168,9 @@ pub(super) fn ensure_cameo_rules_meta(
     catalog: &[Card],
 ) {
     for card in catalog {
+        if cache.contains_key(card.type_id.trim()) {
+            continue;
+        }
         let key = normalize_type_id(&card.type_id);
         if key.is_empty() || cache.contains_key(&key) {
             continue;
@@ -125,9 +195,14 @@ pub(super) fn resolve_cameo_rules_meta(
         .get(&id, "TechLevel")
         .and_then(parse_ini_i32)
         .unwrap_or(0);
-    // Localized label only — bare type ids stay empty so sort falls to catalog index.
+    let registry_index = ["BuildingTypes", "InfantryTypes", "VehicleTypes", "AircraftTypes"]
+        .into_iter()
+        .filter_map(|name| rules.section(name))
+        .find_map(|rows| rows.iter().position(|(_, value)| same_type_id(value, &id)))
+        .unwrap_or(usize::MAX);
     let name = techno_display_name(Some(rules), Some(csf), &id);
     CameoRulesMeta {
+        registry_index,
         planning_side,
         considered_aircraft,
         naval,
@@ -157,11 +232,12 @@ pub(super) fn sort_key_for_card(
         tech_level: meta.tech_level,
         cost,
         name: meta.name.clone(),
+        registry_index: meta.registry_index,
     }
 }
 
 /// Fallback when rules cache is absent (tests / missing assets).
-/// Empty name keeps catalog index as the stable tie-break (no id letter order).
+/// For unregistered exact ties, retain catalog order.
 pub(super) fn fallback_sort_key(card: &Card) -> CameoSortKey {
     let vehicle = card.kind == KIND_VEHICLE;
     CameoSortKey {
@@ -171,6 +247,7 @@ pub(super) fn fallback_sort_key(card: &Card) -> CameoSortKey {
         tech_level: 0,
         cost: i32::try_from(card.cost).unwrap_or(i32::MAX),
         name: String::new(),
+        registry_index: usize::MAX,
     }
 }
 
@@ -181,16 +258,6 @@ fn planning_side_matches(planning: i32, player_side: u8) -> bool {
         // Third house accepts 2 and legacy 4.
         2 => planning == 2 || planning == 4,
         _ => false,
-    }
-}
-
-fn compare_cameo_keys(left: &CameoSortKey, right: &CameoSortKey) -> Ordering {
-    let ab = left.inserts_before(right);
-    let ba = right.inserts_before(left);
-    match (ab, ba) {
-        (true, false) => Ordering::Less,
-        (false, true) => Ordering::Greater,
-        _ => Ordering::Equal,
     }
 }
 
@@ -855,6 +922,152 @@ mod tests {
         assert_eq!(
             resolve_cameo_shp_name(&art, &rules, "GARADR").as_deref(),
             Some("gaaircicon.shp")
+        );
+    }
+
+    #[test]
+    fn strip_keeps_survivors_when_costs_change_and_skips_stable_keys() {
+        let mut cheap = card("MTNK", TAB_VEHICLE, true);
+        cheap.cost = 500;
+        let mut pricey = card("HTNK", TAB_VEHICLE, true);
+        pricey.cost = 900;
+        let catalog = vec![cheap.clone(), pricey.clone()];
+        let mut strips = CameoStripOrder::default();
+        let mut key_calls = 0u32;
+        let first = reconcile_catalog_items(
+            &mut strips,
+            &catalog,
+            TAB_VEHICLE,
+            &[],
+            None,
+            |c| {
+                key_calls += 1;
+                fallback_sort_key(c)
+            },
+        );
+        assert_eq!(
+            first.iter().map(|c| c.type_id.as_str()).collect::<Vec<_>>(),
+            ["MTNK", "HTNK"]
+        );
+        assert!(key_calls > 0);
+
+        // Cost inversion would reorder a full sort; retained strip must not move.
+        let mut strips_cost = strips.clone();
+        let mut inverted = catalog.clone();
+        inverted[0].cost = 2000;
+        inverted[1].cost = 100;
+        key_calls = 0;
+        let stable = reconcile_catalog_items(
+            &mut strips_cost,
+            &inverted,
+            TAB_VEHICLE,
+            &[],
+            None,
+            |c| {
+                key_calls += 1;
+                fallback_sort_key(c)
+            },
+        );
+        assert_eq!(
+            stable
+                .iter()
+                .map(|c| c.type_id.as_str())
+                .collect::<Vec<_>>(),
+            ["MTNK", "HTNK"]
+        );
+        assert_eq!(key_calls, 0, "stable membership must not rebuild sort keys");
+
+        // Exact-tie newcomer inserts ahead of the older equal entry.
+        let mut tied = card("APOC", TAB_VEHICLE, true);
+        tied.cost = 500;
+        let grown = vec![cheap.clone(), pricey.clone(), tied.clone()];
+        let with_registry = |c: &Card| CameoSortKey {
+            registry_index: grown.iter().position(|r| r.type_id == c.type_id).unwrap(),
+            ..fallback_sort_key(c)
+        };
+        let after = reconcile_catalog_items(
+            &mut strips,
+            &grown,
+            TAB_VEHICLE,
+            &[],
+            None,
+            with_registry,
+        );
+        assert_eq!(
+            after.iter().map(|c| c.type_id.as_str()).collect::<Vec<_>>(),
+            ["APOC", "MTNK", "HTNK"]
+        );
+
+        // Prune middle survivor; remaining relative order stays.
+        let remaining = [cheap, tied];
+        let pruned = reconcile_catalog_items(
+            &mut strips,
+            &remaining,
+            TAB_VEHICLE,
+            &[],
+            None,
+            fallback_sort_key,
+        );
+        assert_eq!(
+            pruned
+                .iter()
+                .map(|c| c.type_id.as_str())
+                .collect::<Vec<_>>(),
+            ["APOC", "MTNK"]
+        );
+    }
+
+    #[test]
+    fn tied_cards_follow_registry_admission_even_if_the_catalog_is_alphabetical() {
+        let rules = Ini::parse(b"[VehicleTypes]\n0=ZZ\n1=AA\n").unwrap();
+        let csf = HashMap::new();
+        let mut cards = [card("AA", TAB_VEHICLE, true), card("ZZ", TAB_VEHICLE, true)];
+        let mut strips = CameoStripOrder::default();
+        for _ in 0..2 {
+            let order = reconcile_catalog_items(&mut strips, &cards, TAB_VEHICLE, &[], None, |c| {
+                sort_key_for_card(c, &resolve_cameo_rules_meta(&rules, &csf, &c.type_id), 0)
+            });
+            assert_eq!(order[0].type_id, "AA");
+            assert_eq!(order[1].type_id, "ZZ");
+            cards.swap(0, 1);
+        }
+    }
+
+    #[test]
+    fn tab_strips_stay_isolated_across_reconcile() {
+        let mut strips = CameoStripOrder::default();
+        let structures = vec![card("GAPOWR", TAB_STRUCTURES, true)];
+        let vehicles = vec![
+            card("ORCA", TAB_AIRCRAFT, true),
+            card("MTNK", TAB_VEHICLE, true),
+        ];
+        let _ = reconcile_catalog_items(
+            &mut strips,
+            &structures,
+            TAB_STRUCTURES,
+            &[],
+            None,
+            fallback_sort_key,
+        );
+        let vehicle_items = reconcile_catalog_items(
+            &mut strips,
+            &vehicles,
+            TAB_VEHICLE,
+            &[],
+            None,
+            fallback_sort_key,
+        );
+        assert_eq!(
+            vehicle_items
+                .iter()
+                .map(|c| c.type_id.as_str())
+                .collect::<Vec<_>>(),
+            ["MTNK", "ORCA"]
+        );
+        assert_eq!(strips.strip(TAB_STRUCTURES), &["GAPOWR".to_string()]);
+        assert_eq!(
+            strips.strip(TAB_VEHICLE),
+            &["MTNK".to_string(), "ORCA".to_string()]
         );
     }
 }

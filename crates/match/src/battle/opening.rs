@@ -603,8 +603,10 @@ pub fn native_starting_types<'a>(
 
 /// Build [`StartCandidate`] rows from indexed Rules (country Owner + AllowedToStart).
 ///
-/// `owners` bit i is set when country order index i owns the type. Caps at 16 countries.
-/// Skips buildings, naval / water / fly types (multiplayer land escorts only).
+/// `owners` bit i is set when Countries-list index i owns the type (Owner id match
+/// only — no RequiredHouses / ForbiddenHouses / BuildLimit). Caps at 16 countries;
+/// indices ≥ 16 are skipped (no bit collapse onto 15). Empty / `<none>` / `<random>`
+/// Owner tokens set no country bits. Skips buildings, naval / water / fly types.
 pub fn candidates_from_rules(rules: &Rules, tech_level: i8) -> Vec<StartCandidate> {
     let mut out = Vec::new();
     let countries: Vec<_> = rules.countries().collect();
@@ -628,23 +630,13 @@ pub fn candidates_from_rules(rules: &Rules, tech_level: i8) -> Vec<StartCandidat
             StartKind::Vehicle
         };
         let mut owners = 0u16;
-        for country in countries.iter().take(16) {
-            let bit = 1u16 << u16::from(country.index).min(15);
-            if rules.available_to_country(techno, Some(country.id.as_str()))
-                && techno
-                    .owner
-                    .iter()
-                    .any(|o| o.eq_ignore_ascii_case(&country.id))
-            {
+        // Starting-force ownership is Owner ∩ registry bit only (not prod gates).
+        for country in &countries {
+            let Some(bit) = country_index_bit(country.index) else {
+                continue;
+            };
+            if owner_token_matches(techno, country.id.as_str()) {
                 owners |= bit;
-            }
-        }
-        // Empty Owner list → all multiplay countries (baseline ObjectRules).
-        if techno.owner.is_empty() {
-            for country in countries.iter().take(16) {
-                if country.multiplay {
-                    owners |= 1u16 << u16::from(country.index).min(15);
-                }
             }
         }
         out.push(StartCandidate {
@@ -659,6 +651,33 @@ pub fn candidates_from_rules(rules: &Rules, tech_level: i8) -> Vec<StartCandidat
     out
 }
 
+/// True when `techno.owner` lists `country_id` (case-insensitive). Empty /
+/// `<none>` / `<random>` never match a combatant country bit.
+fn owner_token_matches(techno: &crate::rules::Techno, country_id: &str) -> bool {
+    if techno.owner.is_empty() {
+        return false;
+    }
+    techno.owner.iter().any(|raw| {
+        let token = raw.trim();
+        if token.is_empty()
+            || token.eq_ignore_ascii_case("<none>")
+            || token.eq_ignore_ascii_case("<random>")
+        {
+            return false;
+        }
+        token.eq_ignore_ascii_case(country_id)
+    })
+}
+
+/// Bit for Countries-list index, or `None` when beyond the 16-bit mask.
+fn country_index_bit(index: u16) -> Option<u16> {
+    if index >= 16 {
+        None
+    } else {
+        Some(1u16 << index)
+    }
+}
+
 /// Rules `General.BaseUnit` indices (MCV / construction vehicles).
 pub fn base_unit_indices(rules: &Rules) -> Vec<u16> {
     let mut out = Vec::with_capacity(rules.base_units.len());
@@ -670,19 +689,22 @@ pub fn base_unit_indices(rules: &Rules) -> Vec<u16> {
     out
 }
 
-/// Country ownership bit from a rules country id (`Country.index`, capped at 15).
+/// Country ownership bit from a rules country id (`Country.index`). Indices ≥ 16 → 0.
 pub fn country_bit(rules: &Rules, country_id: &str) -> u16 {
     rules
         .country(country_id)
-        .map(|c| 1u16 << u16::from(c.index).min(15))
+        .and_then(|c| country_index_bit(c.index))
         .unwrap_or(0)
 }
 
-/// OR of [`country_bit`] for every combatant country id.
+/// OR of non-passive combatant [`country_bit`] values (MultiplayPassive skipped).
 pub fn countries_mask(rules: &Rules, country_ids: &[&str]) -> u16 {
     country_ids
         .iter()
-        .fold(0u16, |mask, id| mask | country_bit(rules, id))
+        .fold(0u16, |mask, id| match rules.country(id) {
+            Some(c) if !c.multiplay_passive => mask | country_bit(rules, id),
+            _ => mask,
+        })
 }
 
 /// Land escort candidates under tech level, with BaseUnit (MCV) vehicles removed.
@@ -698,6 +720,9 @@ pub fn plan_tech_level(plan: &OpeningPlan, rules: &Rules) -> i8 {
 
 /// Spend a native budget: prefer vehicles while remainder > budget/3, else infantry.
 /// Returns leftover credits. `spawn` returns whether placement succeeded.
+///
+/// Terminates when the budget is exhausted, both pools are empty, placement fails
+/// 20 times, no owned candidates remain, or a zero-cost pick would never debit.
 pub fn spawn_native_starting_units<F>(
     budget: u32,
     candidates: &[StartCandidate],
@@ -708,16 +733,17 @@ pub fn spawn_native_starting_units<F>(
 where
     F: FnMut(StartCandidate) -> bool,
 {
-    if budget == 0 {
+    if budget == 0 || country_mask == 0 {
         return 0;
     }
+    // Drop zero-cost rows so remainder always shrinks on a successful place.
     let owned: Vec<StartCandidate> = candidates
         .iter()
         .copied()
-        .filter(|r| r.owners & country_mask != 0)
+        .filter(|r| r.owners & country_mask != 0 && r.cost > 0)
         .collect();
     if owned.is_empty() {
-        return 0;
+        return budget;
     }
     let vehicles: Vec<StartCandidate> = owned
         .iter()
@@ -976,6 +1002,7 @@ impl OpeningPlan {
     /// Spend a shared stock budget for one seat; `place(type_id, kind)` per pick.
     ///
     /// Prefers vehicles while remainder > budget/3, then infantry. Returns leftover.
+    /// MultiplayPassive seats are skipped (full budget returned as remainder).
     pub fn spawn_stock_seat<F>(
         &self,
         rules: &Rules,
@@ -990,9 +1017,17 @@ impl OpeningPlan {
         if budget == 0 {
             return 0;
         }
+        match rules.country(country_id) {
+            None => return 0,
+            Some(c) if c.multiplay_passive => return budget,
+            Some(_) => {}
+        }
         let tech = plan_tech_level(self, rules);
         let cands = escort_candidates(rules, tech);
         let mask = country_bit(rules, country_id);
+        if mask == 0 {
+            return 0;
+        }
         let mut rng = Random::from_seed(seed);
         spawn_native_starting_units(budget, &cands, mask, &mut rng, |c| {
             let Some(techno) = rules.get_by_index(c.name_index) else {
@@ -1004,8 +1039,10 @@ impl OpeningPlan {
 
     /// Classic cost-share lines for one seat: `(type_id, kind, count)`.
     ///
-    /// Average cost uses all `combatant_countries`; lines are filtered to `country_id`.
-    /// Vehicles (non-MCV) take a 2/3 share; remaining credits buy infantry.
+    /// Average cost uses non-passive `combatant_countries`. Seat lines keep Owner
+    /// bits and also clear the seat bit when RequiredHouses / ForbiddenHouses refuse
+    /// (classic path only — stock economy never reads those prod gates). Vehicles
+    /// (non-MCV) take a 2/3 share; remaining credits buy infantry.
     pub fn classic_lines_for(
         &self,
         rules: &Rules,
@@ -1015,15 +1052,31 @@ impl OpeningPlan {
         if self.budget.unit_count == 0 {
             return Vec::new();
         }
+        match rules.country(country_id) {
+            None => return Vec::new(),
+            Some(c) if c.multiplay_passive => return Vec::new(),
+            Some(_) => {}
+        }
         let tech = plan_tech_level(self, rules);
-        let cands = escort_candidates(rules, tech);
-        let vehicles: Vec<u16> = cands
-            .iter()
-            .filter(|c| c.kind == StartKind::Vehicle)
-            .map(|c| c.name_index)
-            .collect();
         let country = country_bit(rules, country_id);
         let pool = countries_mask(rules, combatant_countries);
+        let mut cands = escort_candidates(rules, tech);
+        // Classic generate applies house gates on top of Owner; do not bake them
+        // into stock Owner masks used by [`Self::stock_budget`].
+        for c in &mut cands {
+            let refused = rules
+                .get_by_index(c.name_index)
+                .map(|t| !rules.available_to_country(t, Some(country_id)))
+                .unwrap_or(true);
+            if refused {
+                c.owners &= !country;
+            }
+        }
+        let vehicles: Vec<u16> = cands
+            .iter()
+            .filter(|c| c.kind == StartKind::Vehicle && c.owners & country != 0)
+            .map(|c| c.name_index)
+            .collect();
         let lines = generate_classic_lines(
             u32::from(self.budget.unit_count),
             &vehicles,
@@ -1361,6 +1414,220 @@ mod tests {
         });
         assert!(!ok);
         assert!(hits > 0);
+    }
+
+    /// Synthetic starting-ownership corpus: Owner id bits only (no prod gates),
+    /// MultiplayPassive dropped from the shared mask, empty/`<none>`/`<random>`
+    /// set no combatant bits, BaseUnit excluded from the average.
+    fn starting_ownership_rules(alliance_passive: bool) -> crate::rules::Rules {
+        use crate::rules::{Rules, Sections};
+
+        let mut sections = Sections::new();
+        sections.insert(
+            "Countries".into(),
+            vec![
+                ("0".into(), "Americans".into()),
+                ("1".into(), "Alliance".into()),
+            ],
+        );
+        sections.insert(
+            "Americans".into(),
+            vec![
+                ("Side".into(), "GDI".into()),
+                ("Multiplay".into(), "yes".into()),
+                ("MultiplayPassive".into(), "no".into()),
+            ],
+        );
+        sections.insert(
+            "Alliance".into(),
+            vec![
+                ("Side".into(), "GDI".into()),
+                ("Multiplay".into(), "yes".into()),
+                (
+                    "MultiplayPassive".into(),
+                    if alliance_passive { "yes" } else { "no" }.into(),
+                ),
+            ],
+        );
+        sections.insert(
+            "InfantryTypes".into(),
+            vec![
+                ("0".into(), "I_ALIAS".into()),
+                ("1".into(), "I_EXACT".into()),
+                ("2".into(), "I_PARENT".into()),
+                ("3".into(), "I_NONE".into()),
+                ("4".into(), "I_RANDOM".into()),
+            ],
+        );
+        sections.insert(
+            "VehicleTypes".into(),
+            vec![
+                ("0".into(), "V_CASE".into()),
+                ("1".into(), "V_PARENT".into()),
+                ("2".into(), "V_UNKNOWN".into()),
+                ("3".into(), "V_BASE".into()),
+            ],
+        );
+        sections.insert("General".into(), vec![("BaseUnit".into(), "V_BASE".into())]);
+        // Deliberately failing Required/Forbidden for the Owner country — stock
+        // ownership must still admit these types.
+        // I_ALIAS uses the country id (Name-alias Owner tokens need Country.Name,
+        // which this crate does not expose — same cost / Owner bit as the corpus).
+        for (id, owner, cost) in [
+            ("V_CASE", "americans", "101"),
+            ("V_PARENT", "Alliance", "901"),
+            ("V_UNKNOWN", "Unknown", "10000"),
+            ("V_BASE", "Americans", "10000"),
+            ("I_ALIAS", "Americans", "200"),
+            ("I_EXACT", "Americans", "302"),
+            ("I_PARENT", "Alliance", "402"),
+            ("I_NONE", "<none>", "10000"),
+            ("I_RANDOM", "<random>", "10000"),
+        ] {
+            let (req, forb) = if owner.eq_ignore_ascii_case("Alliance") {
+                ("Americans", "Alliance")
+            } else {
+                ("Alliance", "Americans")
+            };
+            sections.insert(
+                id.into(),
+                vec![
+                    ("Owner".into(), owner.into()),
+                    ("RequiredHouses".into(), req.into()),
+                    ("ForbiddenHouses".into(), forb.into()),
+                    ("TechLevel".into(), "1".into()),
+                    ("Cost".into(), cost.into()),
+                    ("AllowedToStartInMultiplayer".into(), "yes".into()),
+                ],
+            );
+        }
+        Rules::new(&sections)
+    }
+
+    #[test]
+    fn owner_mask_ignores_prod_gates_and_special_tokens() {
+        let rules = starting_ownership_rules(false);
+        let cands = candidates_from_rules(&rules, 10);
+        let by_id = |name: &str| {
+            let idx = rules.get(name).unwrap().index;
+            cands.iter().find(|c| c.name_index == idx).copied()
+        };
+        let am = country_bit(&rules, "Americans");
+        let al = country_bit(&rules, "Alliance");
+        assert_eq!(am, 0b01);
+        assert_eq!(al, 0b10);
+
+        // Case-insensitive Owner id; ForbiddenHouses=Americans must not clear the bit.
+        let v_case = by_id("V_CASE").unwrap();
+        assert_eq!(v_case.owners & am, am);
+        assert_eq!(v_case.owners & al, 0);
+        assert_eq!(v_case.cost, 101);
+
+        let v_parent = by_id("V_PARENT").unwrap();
+        assert_eq!(v_parent.owners & al, al);
+        assert_eq!(v_parent.owners & am, 0);
+
+        assert_eq!(by_id("V_UNKNOWN").unwrap().owners, 0);
+        assert_eq!(by_id("I_NONE").unwrap().owners, 0);
+        assert_eq!(by_id("I_RANDOM").unwrap().owners, 0);
+
+        // Empty Owner → no combatant bits (not "all multiplay").
+        let mut sections = crate::rules::Sections::new();
+        sections.insert("Countries".into(), vec![("0".into(), "Americans".into())]);
+        sections.insert(
+            "Americans".into(),
+            vec![
+                ("Side".into(), "GDI".into()),
+                ("Multiplay".into(), "yes".into()),
+            ],
+        );
+        sections.insert("InfantryTypes".into(), vec![("0".into(), "BARE".into())]);
+        sections.insert(
+            "BARE".into(),
+            vec![
+                ("Cost".into(), "50".into()),
+                ("TechLevel".into(), "1".into()),
+                ("AllowedToStartInMultiplayer".into(), "yes".into()),
+            ],
+        );
+        let bare_rules = crate::rules::Rules::new(&sections);
+        let bare = candidates_from_rules(&bare_rules, 10);
+        assert_eq!(bare.len(), 1);
+        assert_eq!(bare[0].owners, 0);
+    }
+
+    #[test]
+    fn stock_budget_matches_ownership_corpus() {
+        let rules = starting_ownership_rules(false);
+        let plan = OpeningPlan {
+            map: MapOverride::new("m", true),
+            budget: OpeningBudget {
+                credits: 10_000,
+                unit_count: 4,
+            },
+            seats: Vec::new(),
+            remainders: Vec::new(),
+            allow_pause: true,
+            stock_economy: true,
+            tech_level: Some(10),
+            crates_appear: false,
+            must_ally: false,
+            ally_change_allowed: true,
+        };
+        // Americans escorts: V_CASE+I_ALIAS+I_EXACT = 101+200+302=603, n=3
+        // avg = (1+603)/3 = 201; ×4 = 804.
+        assert_eq!(plan.stock_budget(&rules, &["Americans"]), 804);
+        // Alliance: V_PARENT+I_PARENT = 901+402=1303, n=2, avg=(1+1303)/2=652, ×4=2608.
+        assert_eq!(plan.stock_budget(&rules, &["Alliance"]), 2_608);
+        // Both: 101+901+200+302+402=1906, n=5, avg=(2+1906)/5=381, ×4=1524.
+        assert_eq!(plan.stock_budget(&rules, &["Americans", "Alliance"]), 1_524);
+
+        let passive = starting_ownership_rules(true);
+        // Passive Alliance dropped from the union → same as Americans-only.
+        assert_eq!(
+            plan.stock_budget(&passive, &["Americans", "Alliance"]),
+            plan.stock_budget(&passive, &["Americans"])
+        );
+        assert_eq!(plan.stock_budget(&passive, &["Alliance"]), 0);
+        assert_eq!(countries_mask(&passive, &["Alliance"]), 0);
+        assert_eq!(
+            countries_mask(&passive, &["Americans", "Alliance"]),
+            country_bit(&passive, "Americans")
+        );
+    }
+
+    #[test]
+    fn spawn_terminates_on_zero_cost_or_empty_mask() {
+        let rules = [
+            StartCandidate {
+                name_index: 1,
+                kind: StartKind::Infantry,
+                cost: 0,
+                tech_level: 1,
+                allowed_multiplayer: true,
+                owners: 0b1,
+            },
+            StartCandidate {
+                name_index: 2,
+                kind: StartKind::Vehicle,
+                cost: 0,
+                tech_level: 1,
+                allowed_multiplayer: true,
+                owners: 0b1,
+            },
+        ];
+        let mut rng = Random::from_seed(1);
+        let mut calls = 0u32;
+        let left = spawn_native_starting_units(1_000, &rules, 0b1, &mut rng, |_| {
+            calls = calls.saturating_add(1);
+            true
+        });
+        assert_eq!(left, 1_000);
+        assert_eq!(calls, 0);
+        assert_eq!(
+            spawn_native_starting_units(500, &rules, 0, &mut Random::from_seed(2), |_| true),
+            0
+        );
     }
 
     #[test]

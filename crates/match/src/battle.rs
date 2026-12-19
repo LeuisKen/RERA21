@@ -745,13 +745,24 @@ impl BattleSession {
 
     /// Read-only explicit player Move / Attack target for UI overlays.
     ///
-    /// Delegates to [`Battle::player_order_target`]. Attack targets that fail
-    /// [`unit_visible`] under the session shroud are withheld; Move cells pass
-    /// through unchanged. Attack visibility resolves the target via
-    /// [`unit_by_sorted_id`] (`Battle::units` is strictly sorted by id).
-    /// Does not allocate or mutate session / DTO state.
+    /// Pending garrison approaches remap to the shelter interior via
+    /// [`Battle::garrison_display_cell`] so order lines aim at the visible
+    /// building rather than the door / edge path cell. Ordinary Move cells
+    /// pass through unchanged. Attack targets that fail [`unit_visible`] under
+    /// the session shroud are withheld (same gate for garrison shelters).
+    /// Attack visibility resolves the target via [`unit_by_sorted_id`]
+    /// (`Battle::units` is strictly sorted by id). Does not allocate or mutate
+    /// session / DTO state.
     pub fn player_order_target(&self, id: u32) -> Option<OrderTarget> {
         let battle = self.battle.as_ref()?;
+        if let Some((x, y)) = battle.garrison_display_cell(id) {
+            let shelter = battle.garrison_target_of(id)?;
+            let unit = unit_by_sorted_id(battle.units(), shelter)?;
+            if !unit_visible(unit, self.vision.as_ref(), battle) {
+                return None;
+            }
+            return Some(OrderTarget::Move { x, y });
+        }
         match battle.player_order_target(id)? {
             OrderTarget::Move { x, y } => Some(OrderTarget::Move { x, y }),
             OrderTarget::Attack { target } => {
@@ -8568,6 +8579,200 @@ mod tests {
                 &json!({"op": "garrison", "ids": [], "target": 3})
             ),
             BattleResponse::error("invalid_garrison")
+        );
+    }
+
+    #[test]
+    fn scaled_garrison_walks_inside_with_real_stride() {
+        // Foot locomotor: adjacent GI stays visible, reports stride into the
+        // footprint, then embarks — overlays keep the interior aim throughout.
+        let mut session = BattleSession::new();
+        let mut body = start_body();
+        body["blocked"] = json!([]);
+        let mut rules = garrison_rules();
+        rules["GI"] = json!([
+            ["Strength", "125"],
+            ["Speed", "12"],
+            ["Sight", "5"],
+            ["Occupier", "yes"],
+            ["Locomotor", "Infantry"],
+            ["Primary", "M1Carbine"]
+        ]);
+        body["rules"] = rules;
+        body["types"] = json!({ "1": "GI", "2": "HTK", "3": "CIVH" });
+        body["foundations"] = json!({ "3": [1, 1] });
+        body["units"] = json!([
+            {"id": 1, "side": 0, "kind": 0, "x": 3, "y": 4, "hp": 100, "sight": 6},
+            {"id": 2, "side": 1, "kind": 1, "x": 7, "y": 5, "hp": 240},
+            {"id": 3, "side": 3, "kind": 2, "x": 4, "y": 4, "hp": 400}
+        ]);
+        assert!(matches!(
+            handle(&mut session, &body),
+            BattleResponse::State { .. }
+        ));
+        assert!(matches!(
+            handle(
+                &mut session,
+                &json!({"op": "garrison", "ids": [1], "target": 3})
+            ),
+            BattleResponse::State { .. }
+        ));
+        assert_eq!(
+            session.player_order_target(1),
+            Some(OrderTarget::Move { x: 4, y: 4 }),
+            "match overlay aims interior during Move-Inside"
+        );
+        let mut saw_stride = false;
+        let mut embarked = false;
+        for _ in 0..64 {
+            let stepped = handle(&mut session, &json!({"op": "step", "ticks": 1}));
+            let BattleResponse::State { units, cargo, .. } = stepped else {
+                panic!("expected state");
+            };
+            if let Some(u) = units.iter().find(|u| u.id == 1) {
+                if u.stride > 0 {
+                    saw_stride = true;
+                }
+                assert_eq!(
+                    session.player_order_target(1),
+                    Some(OrderTarget::Move { x: 4, y: 4 })
+                );
+            }
+            if cargo.as_ref().is_some_and(|c| {
+                c.iter()
+                    .any(|e| e.carrier == 3 && e.passengers.contains(&1))
+            }) {
+                embarked = true;
+                break;
+            }
+        }
+        assert!(saw_stride, "DTO must expose authoritative ingress stride");
+        assert!(embarked, "embark after walking onto the footprint");
+        assert_eq!(session.player_order_target(1), None);
+    }
+
+    #[test]
+    fn garrison_order_target_aims_interior_not_edge_path() {
+        // Multi enter: match overlays converge on the shelter interior while
+        // sim Move still tracks the shared door. Cancel / fog / ordinary move
+        // stay gated separately (shelter death clearing covered in sim).
+        let mut session = BattleSession::new();
+        let mut body = start_body();
+        body["blocked"] = json!([]);
+        body["rules"] = garrison_rules();
+        body["types"] = json!({ "1": "GI", "2": "HTK", "3": "CIVH", "4": "GI" });
+        body["foundations"] = json!({ "3": [1, 1] });
+        body["units"] = json!([
+            {"id": 1, "side": 0, "kind": 0, "x": 0, "y": 0, "hp": 100, "sight": 6},
+            {"id": 2, "side": 1, "kind": 1, "x": 7, "y": 5, "hp": 240},
+            {"id": 3, "side": 3, "kind": 2, "x": 4, "y": 4, "hp": 400},
+            {"id": 4, "side": 0, "kind": 0, "x": 0, "y": 1, "hp": 100, "sight": 6}
+        ]);
+        assert!(matches!(
+            handle(&mut session, &body),
+            BattleResponse::State { .. }
+        ));
+
+        let ordered = handle(
+            &mut session,
+            &json!({"op": "garrison", "ids": [1, 4], "target": 3}),
+        );
+        assert!(
+            matches!(ordered, BattleResponse::State { .. }),
+            "expected garrison state, got {ordered:?}"
+        );
+        let battle = session.battle.as_ref().expect("live battle");
+        let sim1 = battle.player_order_target(1);
+        let sim4 = battle.player_order_target(4);
+        let Some(OrderTarget::Move { x: px, y: py }) = sim1 else {
+            panic!("sim must keep the door / edge Move, got {sim1:?}");
+        };
+        assert_eq!(sim1, sim4, "batch shares one approach cell");
+        assert_ne!((px, py), (4, 4), "path cell is not the interior");
+        assert_eq!(
+            session.player_order_target(1),
+            Some(OrderTarget::Move { x: 4, y: 4 }),
+            "match remaps to shelter interior"
+        );
+        assert_eq!(
+            session.player_order_target(4),
+            Some(OrderTarget::Move { x: 4, y: 4 }),
+            "multi-enter lines converge on the same interior"
+        );
+
+        // Cancel one unit — its overlay clears; the other keeps the interior.
+        let cancelled = handle(&mut session, &json!({"op": "stop", "ids": [1]}));
+        assert!(matches!(cancelled, BattleResponse::State { .. }));
+        assert_eq!(session.player_order_target(1), None);
+        assert_eq!(
+            session.player_order_target(4),
+            Some(OrderTarget::Move { x: 4, y: 4 })
+        );
+
+        // Ordinary move is unchanged (no garrison remap).
+        let moved = handle(
+            &mut session,
+            &json!({"op": "move", "ids": [1], "x": 1, "y": 0}),
+        );
+        assert!(matches!(moved, BattleResponse::State { .. }));
+        assert_eq!(
+            session.player_order_target(1),
+            Some(OrderTarget::Move { x: 1, y: 0 })
+        );
+
+        // Move-cancel the remaining approach — overlay clears with the reservation.
+        let cleared = handle(
+            &mut session,
+            &json!({"op": "move", "ids": [4], "x": 0, "y": 1}),
+        );
+        assert!(matches!(cleared, BattleResponse::State { .. }));
+        assert_eq!(
+            session.player_order_target(4),
+            Some(OrderTarget::Move { x: 0, y: 1 })
+        );
+        assert!(session
+            .battle
+            .as_ref()
+            .unwrap()
+            .garrison_target_of(4)
+            .is_none());
+
+        // Fog: hide the shelter cell after a fresh approach — match withholds.
+        let mut fog = BattleSession::new();
+        let mut fbody = body.clone();
+        fbody["shroud"] = json!(true);
+        assert!(matches!(
+            handle(&mut fog, &fbody),
+            BattleResponse::State { .. }
+        ));
+        assert!(matches!(
+            handle(
+                &mut fog,
+                &json!({"op": "garrison", "ids": [1], "target": 3})
+            ),
+            BattleResponse::State { .. }
+        ));
+        assert_eq!(
+            fog.player_order_target(1),
+            Some(OrderTarget::Move { x: 4, y: 4 })
+        );
+        fog.vision
+            .as_mut()
+            .expect("shroud vision")
+            .apply_effect(SightEffect::Hide {
+                x: 4,
+                y: 4,
+                radius: 0,
+            });
+        assert_eq!(
+            fog.battle.as_ref().unwrap().garrison_display_cell(1),
+            Some((4, 4)),
+            "sim still holds the interior aim under fog"
+        );
+        assert_eq!(
+            fog.player_order_target(1),
+            None,
+            "match must not expose an unexplored garrison shelter"
         );
     }
 

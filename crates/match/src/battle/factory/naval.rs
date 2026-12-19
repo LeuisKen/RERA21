@@ -73,7 +73,8 @@ pub(super) fn rects_within(
     chebyshev_rect_distance(a, b) <= adjacent.saturating_add(1)
 }
 
-/// True when `side` may contribute a BaseNormal placement anchor for the player.
+/// True when `side` may contribute a placement anchor for the player.
+/// Own side always; other sides only under ally-build + living alliance.
 fn placement_anchor_side(b: &Battle, side: u8, ally_build: bool) -> bool {
     if side == SIDE_PLAYER {
         return true;
@@ -81,7 +82,8 @@ fn placement_anchor_side(b: &Battle, side: u8, ally_build: bool) -> bool {
     ally_build && b.allied(SIDE_PLAYER, side)
 }
 
-/// Living BaseNormal buildings (own, or allied when `ally_build`) within place reach.
+/// Own: living BaseNormal (default yes; untyped pads still anchor).
+/// Ally: alliance + option, then both `EligibileForAllyBuilding` (default no) and BaseNormal.
 pub(super) fn adjacent_to_own(
     b: &Battle,
     rules: &Rules,
@@ -101,8 +103,20 @@ pub(super) fn adjacent_to_own(
             continue;
         }
         let tid = meta.get(&unit.id).and_then(|m| m.type_id.as_deref());
-        // Typed buildings need BaseNormal; untyped pads still anchor (start layout).
-        if let Some(id) = tid {
+        let ally = unit.side != SIDE_PLAYER;
+        if ally {
+            // Ally pads need a typed building with both flags; unknown → refuse.
+            let Some(techno) = tid.and_then(|id| rules.get(id)) else {
+                continue;
+            };
+            if !rules.allows_ally_placement(techno.index) {
+                continue;
+            }
+            if !rules.base_normal(techno.index) {
+                continue;
+            }
+        } else if let Some(id) = tid {
+            // Own typed buildings need BaseNormal; untyped pads still anchor.
             if let Some(techno) = rules.get(id) {
                 if !rules.base_normal(techno.index) {
                     continue;
@@ -398,5 +412,27 @@ mod tests {
         assert!(!rects_within((17, 10, 1, 1), pad, 2));
         assert!(!rects_within((16, 16, 1, 1), pad, 1));
         assert_eq!(10 + 4 + 2, 16, "inclusive far bound origin+size+Adjacent");
+    }
+
+    #[test]
+    fn placement_anchor_side_requires_ally_build_and_alliance() {
+        let mut b = Battle::new(8, 8, Vec::new(), vec![false; 64]);
+        assert!(placement_anchor_side(&b, SIDE_PLAYER, false));
+        assert!(placement_anchor_side(&b, SIDE_PLAYER, true));
+        assert!(!placement_anchor_side(&b, 1, false));
+        assert!(
+            !placement_anchor_side(&b, 1, true),
+            "option alone does not invent alliances"
+        );
+        assert!(b.set_campaign_alliance(SIDE_PLAYER, 1, true));
+        assert!(placement_anchor_side(&b, 1, true));
+        assert!(!placement_anchor_side(&b, 1, false));
+        // Unconfigured campaign side 2 is an ally by definition. A skirmish
+        // without a shared team must not inherit that relationship.
+        assert!(placement_anchor_side(&b, rera21_sim::battle::SIDE_ALLY, true));
+        assert!(b.set_skirmish_teams(&[(SIDE_PLAYER, 1), (1, 1), (4, 2)]));
+        assert!(placement_anchor_side(&b, 1, true));
+        assert!(!placement_anchor_side(&b, 4, true));
+        assert!(!placement_anchor_side(&b, 2, true));
     }
 }

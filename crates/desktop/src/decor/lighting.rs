@@ -1,7 +1,9 @@
 //! Ground lamps from map Structures light rules, plus object light-mode selection.
 //!
-//! Texture cache is keyed by quantized RGB. Blit uses dst±src*dst with finite
-//! clamps, viewport clip only (never HUD strip), and no per-pixel heap alloc.
+//! Texture cache is keyed by quantized RGB. Blit samples the 32×32 sheet with
+//! pixel-center bilinear filtering (same material convention as authored texels),
+//! then dst±src*dst with finite clamps, viewport clip only (never HUD strip),
+//! and no per-pixel heap alloc.
 //!
 //! Static lamp sheets are an independent additive layer: callers paint them via
 //! [`draw_lamps`] / `Decor::draw_lights` and must not feed them through
@@ -14,10 +16,7 @@ use crate::canvas::{Canvas, Image};
 use crate::terrain::Terrain;
 use std::collections::HashMap;
 
-const VIEW_W: i32 = 1112;
-const VIEW_H: i32 = 960;
-const ORIGIN_X: i32 = 556;
-const ORIGIN_Y: i32 = 480;
+use super::{ORIGIN_X, ORIGIN_Y, VIEW_H, VIEW_W};
 const HALF_W: f64 = 30.0;
 const HALF_H: f64 = 15.0;
 /// Leptons per map cell.
@@ -304,7 +303,7 @@ pub fn draw_lamp_items(
 }
 
 fn blit_lamp(c: &mut Canvas, land: &Terrain, cam: (i32, i32), lamp: &Lamp, tex: &Image) {
-    let (wx, wy) = project_flat(land, lamp.rx, lamp.ry);
+    let (wx, wy) = super::project_point(land, lamp.rx, lamp.ry);
     // i64 screen math avoids i32::MAX+1 wrap when visibility/extents are extreme.
     let cx = i64::from(wx) - i64::from(cam.0) + i64::from(ORIGIN_X);
     let cy = i64::from(wy) - i64::from(cam.1) + i64::from(ORIGIN_Y);
@@ -331,8 +330,8 @@ fn blit_lamp(c: &mut Canvas, land: &Terrain, cam: (i32, i32), lamp: &Lamp, tex: 
     for sy in y0..y1 {
         let row = sy as usize * cw * 4;
         for sx in x0..x1 {
-            let dwx = f64::from(sx as i32 + cam.0 - ORIGIN_X - wx);
-            let dwy = f64::from(sy as i32 + cam.1 - ORIGIN_Y - wy);
+            let dwx = (i64::from(sx) - cx) as f64 + 0.5;
+            let dwy = (i64::from(sy) - cy) as f64 + 0.5;
             let a = dwx / HALF_W;
             let b = dwy / HALF_H;
             let drx = (a + b) * 0.5;
@@ -342,13 +341,7 @@ fn blit_lamp(c: &mut Canvas, land: &Terrain, cam: (i32, i32), lamp: &Lamp, tex: 
             if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) {
                 continue;
             }
-            // Half-open UV can still round to LAMP_TEX; saturate into the fixed sheet.
-            let tx = ((u * f64::from(LAMP_TEX as i32)).floor() as usize).min(LAMP_TEX - 1);
-            let ty = ((v * f64::from(LAMP_TEX as i32)).floor() as usize).min(LAMP_TEX - 1);
-            let si = (ty * LAMP_TEX + tx) * 4;
-            let sr = tex.pixels[si];
-            let sg = tex.pixels[si + 1];
-            let sb = tex.pixels[si + 2];
+            let (sr, sg, sb) = sample_lamp_bilinear(tex, u, v);
             if sr | sg | sb == 0 {
                 continue;
             }
@@ -388,33 +381,43 @@ fn blend_lamp(dst: &mut [u8], sr: u8, sg: u8, sb: u8, positive: bool) {
     }
 }
 
-fn project_flat(land: &Terrain, rx: f64, ry: f64) -> (i32, i32) {
-    let x0 = rx.floor() as i32;
-    let y0 = ry.floor() as i32;
-    let fx = (rx - f64::from(x0)).clamp(0.0, 1.0);
-    let fy = (ry - f64::from(y0)).clamp(0.0, 1.0);
-    if fx == 0.0 && fy == 0.0 {
-        return land.world(x0, y0);
-    }
-    let p00 = land.world(x0, y0);
-    let p10 = land.world(x0 + 1, y0);
-    let p01 = land.world(x0, y0 + 1);
-    let p11 = land.world(x0 + 1, y0 + 1);
-    let x = lerp(
-        lerp(f64::from(p00.0), f64::from(p10.0), fx),
-        lerp(f64::from(p01.0), f64::from(p11.0), fx),
-        fy,
-    );
-    let y = lerp(
-        lerp(f64::from(p00.1), f64::from(p10.1), fx),
-        lerp(f64::from(p01.1), f64::from(p11.1), fx),
-        fy,
-    );
-    (x.round() as i32, y.round() as i32)
+/// Pixel-center bilinear fetch from a fixed 32×32 lamp sheet.
+///
+/// Continuous UV maps through `u * N - 0.5` so integer texel centers match the
+/// authored `x + 0.5` radial bake. Four-tap interpolation — no per-pixel
+/// sqrt / heap / unbounded work.
+fn sample_lamp_bilinear(tex: &Image, u: f64, v: f64) -> (u8, u8, u8) {
+    let max_i = (LAMP_TEX - 1) as f64;
+    let fx = (u * f64::from(LAMP_TEX as i32) - 0.5).clamp(0.0, max_i);
+    let fy = (v * f64::from(LAMP_TEX as i32) - 0.5).clamp(0.0, max_i);
+    let x0 = fx.floor() as usize;
+    let y0 = fy.floor() as usize;
+    let x1 = (x0 + 1).min(LAMP_TEX - 1);
+    let y1 = (y0 + 1).min(LAMP_TEX - 1);
+    let tx = fx - f64::from(x0 as i32);
+    let ty = fy - f64::from(y0 as i32);
+    let p00 = lamp_texel(tex, x0, y0);
+    let p10 = lamp_texel(tex, x1, y0);
+    let p01 = lamp_texel(tex, x0, y1);
+    let p11 = lamp_texel(tex, x1, y1);
+    (
+        bilerp_u8(p00.0, p10.0, p01.0, p11.0, tx, ty),
+        bilerp_u8(p00.1, p10.1, p01.1, p11.1, tx, ty),
+        bilerp_u8(p00.2, p10.2, p01.2, p11.2, tx, ty),
+    )
 }
 
-fn lerp(a: f64, b: f64, t: f64) -> f64 {
-    a + (b - a) * t
+#[inline]
+fn lamp_texel(tex: &Image, x: usize, y: usize) -> (u8, u8, u8) {
+    let i = (y * LAMP_TEX + x) * 4;
+    (tex.pixels[i], tex.pixels[i + 1], tex.pixels[i + 2])
+}
+
+#[inline]
+fn bilerp_u8(p00: u8, p10: u8, p01: u8, p11: u8, tx: f64, ty: f64) -> u8 {
+    let top = f64::from(p00) + (f64::from(p10) - f64::from(p00)) * tx;
+    let bot = f64::from(p01) + (f64::from(p11) - f64::from(p01)) * tx;
+    (top + (bot - top) * ty).round().clamp(0.0, 255.0) as u8
 }
 
 fn pack_rgb8(r: f64, g: f64, b: f64) -> u32 {
@@ -433,7 +436,7 @@ fn finite_unit(v: f64) -> f64 {
     }
 }
 
-fn rules_get<'a>(rules: &'a HashMap<String, String>, key: &str) -> Option<&'a String> {
+pub(super) fn rules_get<'a>(rules: &'a HashMap<String, String>, key: &str) -> Option<&'a String> {
     if let Some(v) = rules.get(key) {
         return Some(v);
     }
@@ -510,6 +513,33 @@ mod tests {
         let e = 0;
         assert!(img.pixels[c] > img.pixels[e]);
         assert_eq!(img.pixels[e], 0);
+    }
+
+    #[test]
+    fn bilinear_pixel_center_smooths_between_texels() {
+        let img = make_lamp_texture(0.9, 0.45, 0.1);
+        let n = f64::from(LAMP_TEX as i32);
+        // Exact texel center UV for (16,16): (16.5/32, 16.5/32).
+        let u_c = (16.0 + 0.5) / n;
+        let v_c = (16.0 + 0.5) / n;
+        let (cr, cg, cb) = sample_lamp_bilinear(&img, u_c, v_c);
+        let nearest = lamp_texel(&img, 16, 16);
+        assert_eq!((cr, cg, cb), nearest, "sample at texel center equals that texel");
+
+        // Half-way between adjacent texels (8,16) and (9,16) — different radii.
+        let u_mid = 9.0 / n;
+        let (mr, _, _) = sample_lamp_bilinear(&img, u_mid, v_c);
+        let a = lamp_texel(&img, 8, 16).0;
+        let b = lamp_texel(&img, 9, 16).0;
+        assert_ne!(a, b, "adjacent radial texels must differ");
+        let expected = ((f64::from(a) + f64::from(b)) * 0.5).round() as u8;
+        assert_eq!(mr, expected, "equal blend of adjacent texel centers");
+        // Nearest at UV 9/32 floors to texel 9; linear must not always equal that.
+        assert_ne!(expected, b, "fixture requires average ≠ nearest snap");
+
+        // Outside the radial disk stays black (edge texels authored black).
+        let (zr, zg, zb) = sample_lamp_bilinear(&img, 0.0, 0.0);
+        assert_eq!((zr, zg, zb), (0, 0, 0));
     }
 
     #[test]

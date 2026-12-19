@@ -138,28 +138,34 @@ impl LightningEffect {
             let damage = self.resolve_damage(rules, g);
             let mut i = 0;
             while i < self.clouds.len() {
-                if self.clouds[i].left > 0 {
-                    self.clouds[i].left -= 1;
-                    if self.clouds[i].left == self.clouds[i].duration / 2 {
-                        let (cx, cy) = (self.clouds[i].x, self.clouds[i].y);
-                        let tick = battle.tick_count();
-                        let verses = rules
-                            .warhead(&g.warhead)
-                            .map(|wh| wh.verses.as_slice())
-                            .unwrap_or(&[]);
-                        if let Some(id) = battle.power_occupant(cx, cy) {
-                            // allows_hit dedups same victim within the tick; firer
-                            // unit id stays 0 (no cloud techno). Side is storm owner.
-                            if powers.allows_hit(id, tick) {
-                                let _ = battle.power_damage_versed(
-                                    id, damage, 0, self.side, verses,
-                                );
-                            }
+                if self.clouds[i].left == 0 {
+                    self.clouds.swap_remove(i);
+                    continue;
+                }
+                self.clouds[i].left -= 1;
+                if self.clouds[i].left == self.clouds[i].duration / 2 {
+                    let (cx, cy) = (self.clouds[i].x, self.clouds[i].y);
+                    let tick = battle.tick_count();
+                    let verses = rules
+                        .warhead(&g.warhead)
+                        .map(|wh| wh.verses.as_slice())
+                        .unwrap_or(&[]);
+                    if let Some(id) = battle.power_occupant(cx, cy) {
+                        // allows_hit dedups same victim within the tick; firer
+                        // unit id stays 0 (no cloud techno). Side is storm owner.
+                        if powers.allows_hit(id, tick) {
+                            let _ = battle.power_damage_versed(
+                                id, damage, 0, self.side, verses,
+                            );
                         }
                     }
-                    i += 1;
-                } else {
+                }
+                // Drop on the expiry tick so the last cloud does not hold the
+                // ion sky for an extra zero-life frame.
+                if self.clouds[i].left == 0 {
                     self.clouds.swap_remove(i);
+                } else {
+                    i += 1;
                 }
             }
             if self.clouds.is_empty() && self.end_left == 0 {
@@ -267,5 +273,54 @@ mod tests {
         }
         assert!(fx.visible());
         assert!((0..8).any(|_| fx.tick(&mut battle,&rules,&globals,&mut powers)));
+    }
+
+    #[test]
+    fn last_cloud_expires_and_restores_sky_same_tick() {
+        // One short cloud, no follow-up bolts: end_left drains on the spawn tick.
+        let mut g = WeatherGlobals::parse(
+            Some(0),
+            Some(1),
+            Some(10),
+            Some(99),
+            Some(99),
+            Some(0),
+            Some(1),
+            "",
+        );
+        g.cloud_ticks = vec![4];
+        let mut fx = LightningEffect::new(0, 2, 2, &g);
+        let blocked = vec![false; 16];
+        let mut battle = Battle::new(4, 4, vec![], blocked);
+        let rules = Rules::new(&BTreeMap::new());
+        let globals = PowerGlobals {
+            weather: g,
+            ..PowerGlobals::default()
+        };
+        let mut powers = Powers::default();
+
+        // Deferment 0 → manifest + spawn on first tick; cloud left 4→3, end_left→0.
+        assert!(!fx.tick(&mut battle, &rules, &globals, &mut powers));
+        assert!(fx.visible());
+        assert_eq!(fx.clouds.len(), 1);
+        assert_eq!(fx.clouds[0].left, 3);
+        assert_eq!(fx.end_left, 0);
+
+        // Still alive while left counts down (3→2→1).
+        assert!(!fx.tick(&mut battle, &rules, &globals, &mut powers));
+        assert_eq!(fx.clouds[0].left, 2);
+        assert!(fx.visible());
+        assert!(!fx.tick(&mut battle, &rules, &globals, &mut powers));
+        assert_eq!(fx.clouds[0].left, 1);
+        assert!(fx.visible());
+
+        // Expiry tick: left 1→0 removes the last cloud and finishes — sky restores now,
+        // not one zero-life frame later.
+        assert!(
+            fx.tick(&mut battle, &rules, &globals, &mut powers),
+            "last cloud expiry must finish the storm on the same tick"
+        );
+        assert!(fx.clouds.is_empty());
+        assert_eq!(fx.end_left, 0);
     }
 }

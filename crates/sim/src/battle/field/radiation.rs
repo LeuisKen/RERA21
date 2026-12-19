@@ -6,10 +6,10 @@
 //! Integer-only: level falloff uses ceil-lerp; `RadLevelFactor` is milliscale
 //! (1000 = 1.0) so fractional values like 0.2 stay exact as 200.
 //!
-//! Periodic damage uses the bound `RadSiteWarhead` verses (armor millipercent),
-//! ImmuneToRadiation when the warhead has `Radiation=yes`, ground-unit landing
-//! filters, and [`Battle::power_damage_versed`] for saturating HP / wound /
-//! destroy events — one dose per techno per application pass.
+//! Periodic damage keeps milliscale through warhead verses, veteran STRONGER,
+//! and crate armor, then truncates once before [`Battle::power_damage`].
+//! ImmuneToRadiation applies when the bound warhead has `Radiation=yes`;
+//! ground-unit landing filters and one dose per techno per pass are unchanged.
 //!
 //! Clocks arm on the first field tick after sites appear (delay − 1), not at
 //! create time — matching the baseline one-tick arming step. Densified levels
@@ -18,7 +18,7 @@
 
 use alloc::vec::Vec;
 
-use super::super::{Battle, KIND_BASE, MOBILITY_FLY};
+use super::super::{Battle, KIND_BASE, MOBILITY_FLY, Q16};
 
 /// Soft reserve for simultaneous rad sites (grows past this; not a hard cap).
 const SITE_RESERVE: usize = 512;
@@ -26,10 +26,8 @@ const SITE_RESERVE: usize = 512;
 const LEVEL_RESERVE: usize = 8192;
 /// Per-cell level absolute ceiling (baseline clamps addends at 1000).
 const LEVEL_CAP: u16 = 1000;
-/// Soft reserve on simultaneous area-fire rad deployers.
+/// Soft reserve on simultaneous area-fire rad deployers (grows past this; not a hard cap).
 const DEPLOYER_RESERVE: usize = 512;
-/// Soft cap on simultaneous area-fire rad deployers (bind rejects beyond).
-const MAX_DEPLOYERS: usize = 512;
 /// Initial prepare delay before the first deploy fire (baseline `15 + other ROF`).
 const DEPLOY_PREP_BASE: u16 = 15;
 
@@ -265,9 +263,6 @@ impl Radiation {
                 true
             }
             Err(i) => {
-                if self.deployers.len() >= MAX_DEPLOYERS {
-                    return false;
-                }
                 self.deployers.insert(
                     i,
                     RadDeployer {
@@ -466,12 +461,14 @@ impl Radiation {
         self.rebuild_levels();
         self.revision = self.revision.wrapping_add(1);
         if self.sites.is_empty() {
+            // The map dose interval freezes between fields. Only decay restarts.
             self.next_decay = None;
-            self.next_damage = None;
         }
     }
 
-    /// Damage amount for one cell level (pre-verse). Floor of milliscale factor.
+    /// Pre-modifier cell dose probe (floor of level × factor). Live hits use
+    /// [`rad_dose_hp`] so verses / veteran / crate share one final trunc.
+    #[cfg(test)]
     pub(super) fn cell_damage(&self, level: u16) -> i32 {
         let capped = level.min(self.rules.level_max);
         let factor = self.rules.level_factor;
@@ -480,6 +477,30 @@ impl Radiation {
         }
         (i32::from(capped).saturating_mul(i32::from(factor))) / 1000
     }
+}
+
+/// Final HP from one radiation hit. Order: verses → veteran armor → crate armor,
+/// then a single trunc. Keeps `level × level_factor` milliscale until that trunc
+/// so fractional factor / verse products are not floored away early.
+fn rad_dose_hp(
+    capped_level: u16,
+    level_factor: u16,
+    verse: i32,
+    veteran_armor_q16: i64,
+    crate_armor_1000: u16,
+) -> i32 {
+    if capped_level == 0 || level_factor == 0 || verse <= 0 {
+        return 0;
+    }
+    // Only modified armor needs the wider product. Keep the full fractional
+    // damage through both denominators even with modded values.
+    let raw = i64::from(capped_level) * i64::from(level_factor) * i64::from(verse);
+    if (veteran_armor_q16 <= 0 || veteran_armor_q16 == Q16) && crate_armor_1000 == 1000 {
+        return (raw / 1_000_000).min(i64::from(i32::MAX)) as i32;
+    }
+    let veteran = if veteran_armor_q16 > 0 { veteran_armor_q16 } else { Q16 };
+    let denom = 1_000 * i128::from(veteran) * i128::from(crate_armor_1000.max(1));
+    ((i128::from(raw) * i128::from(Q16)) / denom).min(i128::from(i32::MAX)) as i32
 }
 
 /// Coalesce sorted pending rows with the same key (sum, clamp).
@@ -510,9 +531,10 @@ impl Battle {
 
     /// Bind map `RadSiteWarhead` verses (millipercent) and `Radiation` flag.
     ///
-    /// Periodic cell damage scales by armor index via these verses and skips
-    /// ImmuneToRadiation technos when `radiation` is set. Call from match after
-    /// resolving the warhead named by `[Radiation] RadSiteWarhead`.
+    /// Bind site-warhead verses (millipercent) and `Radiation` flag for cell doses.
+    ///
+    /// Each dose scales by armor index, then veteran STRONGER and crate armor,
+    /// truncating once. ImmuneToRadiation skips when `radiation` is set.
     pub fn set_rad_site_warhead(&mut self, verses: [i32; 11], radiation: bool) {
         self.field.radiation.set_site_warhead(verses, radiation);
     }
@@ -744,16 +766,22 @@ impl Battle {
         if self.field.radiation.deployers.is_empty() || self.winner.is_some() {
             return;
         }
-        let n = self.field.radiation.deployers.len();
-        for di in 0..n {
+        // Keep the deployer table aligned with living units (sorted remove, no swap).
+        let mut di = 0;
+        while di < self.field.radiation.deployers.len() {
             let id = self.field.radiation.deployers[di].id;
             let Some(ui) = self.index_of(id) else {
+                // A passenger is temporarily absent from the ground roster.
+                // Permanent removal already releases bindings in field_forget.
+                di += 1;
                 continue;
             };
             if self.units[ui].hp <= 0 {
+                self.field.radiation.forget_unit(id);
                 continue;
             }
             if !self.field.radiation.deployers[di].deployed {
+                di += 1;
                 continue;
             }
 
@@ -768,6 +796,7 @@ impl Battle {
                         || !self.field.radiation.deployers[di].fire_once
                     {
                         self.set_rad_deployed_at(ui, id, false);
+                        di += 1;
                         continue;
                     }
                 } else {
@@ -779,11 +808,13 @@ impl Battle {
             let fire_count = self.field.radiation.deployers[di].fire_count;
             if fire_once && fire_count > 0 {
                 // Weapon spent; stay deployed until toggle / leave / auto.
+                di += 1;
                 continue;
             }
 
             if self.field.radiation.deployers[di].prep > 0 {
                 self.field.radiation.deployers[di].prep -= 1;
+                di += 1;
                 continue;
             }
 
@@ -797,10 +828,12 @@ impl Battle {
                 .radiation
                 .deploy_fire_cooldown(site, level, fire_count);
             if cool > 0 {
+                di += 1;
                 continue;
             }
             let _ = self.create_rad_site_256(x, y, level, radius_256);
             self.field.radiation.deployers[di].fire_count = fire_count.saturating_add(1);
+            di += 1;
         }
     }
 
@@ -819,8 +852,11 @@ impl Battle {
             let Some((x, y)) = unpack_xy(key) else {
                 continue;
             };
-            let damage = self.field.radiation.cell_damage(level);
-            if damage <= 0 {
+            let capped = level.min(self.field.radiation.rules.level_max);
+            let factor = self.field.radiation.rules.level_factor;
+            // Do not floor level×factor here — verse / veteran / crate may still
+            // produce a positive trunc when the raw probe is zero.
+            if capped == 0 || factor == 0 {
                 continue;
             }
             let mut victims = core::mem::take(&mut self.field.radiation.scratch);
@@ -855,9 +891,23 @@ impl Battle {
                 if site_radiation && self.field.radiation.is_immune(id) {
                     continue;
                 }
-                // Source-free DoT: verses from bound RadSiteWarhead; saturating HP
-                // + wound / destroy / ability hooks via power_damage_versed.
-                let _ = self.power_damage_versed(id, damage, 0, 0, &site_verses);
+                let Some(ui) = self.index_of(id) else {
+                    continue;
+                };
+                let armor = self.agents[ui]
+                    .spec
+                    .map(|s| usize::from(s.armor.min(10)))
+                    .unwrap_or(0);
+                let verse = site_verses.get(armor).copied().unwrap_or(1000).max(0);
+                let vet = self.veteran_armor_q16(id);
+                let crate_armor = self.field_crate_bonuses(id).armor_1000;
+                let applied = rad_dose_hp(capped, factor, verse, vet, crate_armor);
+                if applied <= 0 {
+                    continue;
+                }
+                // Source-free DoT through the shared HP / wound / destroy pipeline.
+                // Modifiers already applied once above — do not re-verse here.
+                let _ = self.power_damage(id, applied, 0, 0, true);
             }
             self.field.radiation.scratch = victims;
         }
@@ -881,7 +931,9 @@ fn unpack_xy(key: u32) -> Option<(i32, i32)> {
 mod tests {
     use super::*;
     use crate::battle::{
-        KIND_BASE, KIND_INFANTRY, KIND_TANK, SIDE_ENEMY, SIDE_PLAYER, Unit, default_hp,
+        AbilityBits, AbilityGlobals, KIND_BASE, KIND_INFANTRY, KIND_TANK, PowerupKind, Q16,
+        SIDE_ENEMY, SIDE_PLAYER, Unit, UnitAbilityBind, UnitSpec, VeteranLevel,
+        default_hp,
     };
     use alloc::vec;
     use alloc::vec::Vec;
@@ -1349,6 +1401,386 @@ mod tests {
             lost,
             i32::from(b.field.radiation.cell_damage(level)),
             "one pass → one dose at the stacked cell level"
+        );
+    }
+
+    #[test]
+    fn deployer_bind_grows_past_soft_reserve_with_forget_and_rebind() {
+        let mut rad = Radiation::default();
+        let bind = RadDeployBind {
+            level: 40,
+            radius_256: 256,
+            fire_once: false,
+            undeploy_delay: 0,
+        };
+        let n = DEPLOYER_RESERVE as u32 + 1;
+        for id in 1..=n {
+            assert!(
+                rad.configure_deployer(id, bind),
+                "living deployer {id} must bind past the soft reserve"
+            );
+        }
+        assert_eq!(rad.deployers.len(), n as usize);
+        assert!(rad.has_deployer(n));
+
+        // Repeat bind refreshes knobs without dropping live state.
+        assert!(rad.configure_deployer(
+            1,
+            RadDeployBind {
+                level: 90,
+                radius_256: 512,
+                fire_once: true,
+                undeploy_delay: 7,
+            },
+        ));
+        let row = &rad.deployers[rad.deployer_index(1).unwrap()];
+        assert_eq!(row.level, 90);
+        assert_eq!(row.radius_256, 512);
+        assert!(row.fire_once);
+        assert_eq!(row.undeploy_delay, 7);
+        assert!(!row.deployed);
+
+        // Undo drops the row; a later bind re-enters the sorted table.
+        rad.forget_unit(1);
+        assert!(!rad.has_deployer(1));
+        assert_eq!(rad.deployers.len(), (n - 1) as usize);
+        assert!(rad.configure_deployer(1, bind));
+        assert!(rad.has_deployer(1));
+        assert_eq!(rad.deployers.len(), n as usize);
+        // Sorted invariant after remove + re-insert.
+        for w in 1..rad.deployers.len() {
+            assert!(rad.deployers[w - 1].id < rad.deployers[w].id);
+        }
+    }
+
+    #[test]
+    fn dead_deployer_is_pruned_so_registry_matches_living_units() {
+        let mut b = Battle::new(
+            6,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 2, 2),
+                u(2, SIDE_PLAYER, KIND_INFANTRY, 3, 2),
+                u(9, SIDE_ENEMY, KIND_TANK, 5, 3),
+            ],
+            open_map(6, 4),
+        );
+        assert!(b.configure_rad_deploy(1, 50, 1, false, 0));
+        assert!(b.configure_rad_deploy(2, 50, 1, false, 0));
+        assert!(b.has_rad_deploy(1));
+        assert!(b.has_rad_deploy(2));
+
+        let ui = b.index_of(1).unwrap();
+        b.units[ui].hp = 0;
+        b.tick_field();
+        assert!(
+            !b.has_rad_deploy(1),
+            "dead unit must leave the deployer registry"
+        );
+        assert!(b.has_rad_deploy(2), "living peer must stay bound");
+    }
+
+    #[test]
+    fn last_source_pauses_dose_but_restarts_decay() {
+        let mut b = Battle::new(
+            4,
+            4,
+            vec![
+                u(1, SIDE_ENEMY, KIND_INFANTRY, 1, 1),
+                u(8, SIDE_PLAYER, KIND_INFANTRY, 3, 3),
+            ],
+            open_map(4, 4),
+        );
+        b.set_radiation_rules(RadiationRules {
+            application_delay: 5,
+            level_delay: 90,
+            duration_multiple: 1,
+            level_factor: 1000,
+            level_max: 500,
+            ..RadiationRules::default()
+        });
+        assert!(b.create_rad_site(1, 1, 3, 1));
+        // Pause after part of the interval has elapsed.
+        b.tick_field(); // arm → 4
+        b.tick_field(); // → 3
+        b.tick_field(); // → 2
+        assert!(b.field.radiation.next_damage.is_some());
+
+        // Decay the only site away (amount 3 clears level 3).
+        b.field.radiation.apply_decay(3);
+        assert!(b.field.radiation.sites.is_empty());
+        assert!(b.field.radiation.levels.is_empty());
+        assert_eq!(b.field.radiation.next_damage, Some(2));
+        assert!(b.field.radiation.next_decay.is_none());
+        for _ in 0..10 { b.tick_field(); }
+        assert_eq!(b.field.radiation.next_damage, Some(2));
+
+        assert!(b.create_rad_site(1, 1, 20, 1));
+        let start = default_hp(KIND_INFANTRY);
+        b.tick_field();
+        assert_eq!(b.field.radiation.next_decay, Some(89));
+        assert_eq!(b.field.radiation.next_damage, Some(1));
+        b.tick_field();
+        assert_eq!(b.units[b.index_of(1).unwrap()].hp, start);
+        b.tick_field();
+        assert_eq!(start - b.units[b.index_of(1).unwrap()].hp, 20);
+    }
+
+    #[test]
+    fn passenger_keeps_radiation_binding_and_immunity_after_unload() {
+        let mut b = Battle::new(6, 4, vec![
+            u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+            u(2, SIDE_PLAYER, KIND_TANK, 1, 2),
+            u(9, SIDE_ENEMY, KIND_TANK, 5, 3),
+        ], open_map(6, 4));
+        assert!(b.configure_rad_deploy(1, 50, 2, false, 0));
+        assert!(b.field_set_rad_immune(1, true));
+        assert!(b.board(&[(1, 1)], 2, 5, 1));
+        b.tick_field();
+        assert!(b.unload(2));
+        assert!(b.field.radiation.is_immune(1));
+        assert!(b.toggle_rad_deploy_for(SIDE_PLAYER, 1));
+    }
+
+    #[test]
+    fn multi_source_keeps_clocks_until_final_site_and_deploy_refires_after_decay() {
+        let mut b = Battle::new(
+            8,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 2, 1),
+                u(9, SIDE_ENEMY, KIND_INFANTRY, 6, 2),
+            ],
+            open_map(8, 4),
+        );
+        b.set_radiation_rules(RadiationRules {
+            application_delay: 4,
+            level_delay: 1,
+            duration_multiple: 1,
+            level_factor: 200,
+            level_max: 500,
+            ..RadiationRules::default()
+        });
+        assert!(b.create_rad_site(1, 1, 8, 1));
+        assert!(b.create_rad_site(3, 1, 8, 1));
+        b.tick_field(); // arm both clocks
+        assert!(b.field.radiation.next_damage.is_some());
+        assert!(b.field.radiation.next_decay.is_some());
+
+        // Remove only one epicenter; clocks must stay armed while a sibling lives.
+        if let Some(i) = b
+            .field
+            .radiation
+            .sites
+            .iter()
+            .position(|s| s.x == 1 && s.y == 1)
+        {
+            b.field.radiation.sites.remove(i);
+            b.field.radiation.rebuild_levels();
+        }
+        assert_eq!(b.field.radiation.site_count(), 1);
+        b.tick_field();
+        assert!(
+            b.field.radiation.next_damage.is_some(),
+            "damage interval continues while a source remains"
+        );
+
+        // Clear the last source → pause; deploy pulse must be able to emit again.
+        b.field.radiation.apply_decay(8);
+        assert!(b.field.radiation.sites.is_empty());
+        assert_eq!(b.field.radiation.next_damage, Some(2));
+
+        assert!(b.configure_rad_deploy(1, 30, 1, false, 0));
+        assert!(b.toggle_rad_deploy_for(SIDE_PLAYER, 1));
+        // Prep = 15; advance past it so the first pulse lands on an empty cell.
+        for _ in 0..16 {
+            b.tick_field();
+        }
+        assert!(b.rad_site_level_at(2, 1) >= 30);
+        let after_first = b.rad_site_level_at(2, 1);
+
+        // Force the site fully away; cooldown becomes 0 and a non-fire-once deployer refires.
+        while b.rad_site_level_at(2, 1) > 0 {
+            b.field.radiation.apply_decay(after_first.max(1));
+        }
+        assert_eq!(b.field.radiation.next_damage, Some(1));
+        // One tick to pulse again (prep already 0, site level 0 → no cooldown).
+        b.tick_field();
+        assert!(
+            b.rad_site_level_at(2, 1) >= 30,
+            "deployer must re-emit after the prior site fully decayed"
+        );
+        assert_eq!(b.field.radiation.next_damage, Some(0));
+    }
+
+    #[test]
+    fn dose_keeps_fraction_until_verses_veteran_and_crate() {
+        // Early floor(7×0.2)=1 then ×1.5 → 1; shared trunc yields 2.
+        assert_eq!(rad_dose_hp(7, 200, 1500, Q16, 1000), 2);
+        assert_eq!(
+            rad_dose_hp(7, 200, 1000, Q16, 1000),
+            1,
+            "plain milliscale still floors once"
+        );
+        // 20 × 0.5 / 1.5 / 1.5 → trunc 4.
+        let vet = Q16 + Q16 / 2;
+        assert_eq!(rad_dose_hp(100, 200, 500, vet, 1500), 4);
+        // Zero verse / factor / level skip without negative.
+        assert_eq!(rad_dose_hp(100, 200, 0, Q16, 1000), 0);
+        assert_eq!(rad_dose_hp(0, 200, 1000, Q16, 1000), 0);
+        // Probe may be 0 while a high verse still deals 1 after shared trunc.
+        assert_eq!(rad_dose_hp(3, 200, 1000, Q16, 1000), 0);
+        assert_eq!(rad_dose_hp(3, 200, 2000, Q16, 1000), 1);
+    }
+
+    #[test]
+    fn live_dose_applies_armor_veteran_crate_once_after_decay() {
+        let mut b = Battle::new(
+            6,
+            4,
+            vec![
+                u(1, SIDE_ENEMY, KIND_INFANTRY, 1, 1),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 2, 1),
+                u(3, SIDE_PLAYER, KIND_INFANTRY, 3, 1),
+                u(8, SIDE_PLAYER, KIND_INFANTRY, 5, 3),
+            ],
+            open_map(6, 4),
+        );
+        let mut abilities = AbilityGlobals::default();
+        abilities.veteran.armor_q16 = Q16 + Q16 / 2;
+        b.set_ability_globals(abilities);
+        let mut verses = [1000i32; 11];
+        verses[0] = 1500;
+        b.set_rad_site_warhead(verses, true);
+        b.set_radiation_rules(RadiationRules {
+            application_delay: 0,
+            level_factor: 200,
+            level_max: 500,
+            level_delay: 90,
+            ..RadiationRules::default()
+        });
+        for id in [1u32, 2, 3] {
+            assert!(b.configure(
+                id,
+                UnitSpec {
+                    max_hp: default_hp(KIND_INFANTRY),
+                    targets: 1,
+                    range_256: 256,
+                    damage: 0,
+                    rof: 15,
+                    speed: 4,
+                    armor: 0,
+                    verses: [1000; 11],
+                    secondary: None,
+                },
+            ));
+        }
+        assert!(b.configure_abilities(
+            2,
+            UnitAbilityBind {
+                cost: 100,
+                trainable: true,
+                veteran_bits: AbilityBits::STRONGER,
+                elite_bits: AbilityBits::STRONGER,
+                initial_level: VeteranLevel::Veteran,
+                ..UnitAbilityBind::default()
+            },
+        ));
+        // Armor crate on an empty cell; move unit 3 onto it, then back to the site.
+        assert!(b.field_spawn_crate(3, 2, PowerupKind::Armor, 1500, false, false));
+        let ui3 = b.index_of(3).unwrap();
+        b.units[ui3].x = 3;
+        b.units[ui3].y = 2;
+        b.rebuild_occupancy();
+        assert_eq!(b.field_pickup_crate(3), Some(PowerupKind::Armor));
+        assert_eq!(b.field_crate_bonuses(3).armor_1000, 1500);
+        b.units[ui3].x = 3;
+        b.units[ui3].y = 1;
+        b.rebuild_occupancy();
+
+        assert!(b.create_rad_site(1, 1, 7, 1));
+        assert!(b.create_rad_site(2, 1, 7, 1));
+        assert!(b.create_rad_site(3, 1, 7, 1));
+        b.tick_field(); // arm
+        b.tick_field(); // dose
+        let start = default_hp(KIND_INFANTRY);
+        assert_eq!(
+            start - b.units[b.index_of(1).unwrap()].hp,
+            2,
+            "fractional factor×verse trunc once"
+        );
+        assert_eq!(
+            start - b.units[b.index_of(2).unwrap()].hp,
+            1,
+            "STRONGER divides after verses"
+        );
+        assert_eq!(
+            start - b.units[b.index_of(3).unwrap()].hp,
+            1,
+            "crate armor divides after verses"
+        );
+
+        // Decay then redose: lower cell level still uses the same modifier order.
+        // delay 0 keeps next_damage armed at 0, so one field tick is one dose.
+        b.field.radiation.apply_decay(2);
+        assert_eq!(b.rad_level_at(1, 1), 5);
+        let hp1 = b.units[b.index_of(1).unwrap()].hp;
+        b.tick_field();
+        assert_eq!(
+            hp1 - b.units[b.index_of(1).unwrap()].hp,
+            rad_dose_hp(5, 200, 1500, Q16, 1000),
+            "post-decay dose matches shared trunc"
+        );
+
+        // Immunity still skips entirely (no modifier path).
+        assert!(b.field_set_rad_immune(1, true));
+        let frozen = b.units[b.index_of(1).unwrap()].hp;
+        b.tick_field();
+        b.tick_field();
+        assert_eq!(b.units[b.index_of(1).unwrap()].hp, frozen);
+    }
+
+    #[test]
+    fn modifiers_are_not_double_applied_through_power_pipeline() {
+        let mut b = Battle::new(
+            4,
+            4,
+            vec![
+                u(1, SIDE_ENEMY, KIND_INFANTRY, 1, 1),
+                u(8, SIDE_PLAYER, KIND_INFANTRY, 3, 3),
+            ],
+            open_map(4, 4),
+        );
+        let mut verses = [1000i32; 11];
+        verses[0] = 500;
+        b.set_rad_site_warhead(verses, true);
+        b.set_radiation_rules(RadiationRules {
+            application_delay: 0,
+            level_factor: 1000,
+            level_max: 500,
+            ..RadiationRules::default()
+        });
+        assert!(b.configure(
+            1,
+            UnitSpec {
+                max_hp: default_hp(KIND_INFANTRY),
+                targets: 1,
+                range_256: 256,
+                damage: 0,
+                rof: 15,
+                speed: 4,
+                armor: 0,
+                verses: [1000; 11],
+                secondary: None,
+            },
+        ));
+        assert!(b.create_rad_site(1, 1, 100, 1));
+        b.tick_field();
+        b.tick_field();
+        // 100 × 50% once → 50. Double-versing would yield 25.
+        assert_eq!(
+            default_hp(KIND_INFANTRY) - b.units[b.index_of(1).unwrap()].hp,
+            50
         );
     }
 }

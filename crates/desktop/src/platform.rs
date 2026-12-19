@@ -126,6 +126,7 @@ enum ScriptKind {
     },
     Key(String),
     HeldArrow(String, bool),
+    Resize(PhysicalSize<u32>),
     Report,
     /// Save this presented frame beside `--snapshot` as `{stem}-f{frame}.png`.
     Capture,
@@ -180,9 +181,8 @@ impl App {
     fn clear_presses(&mut self) {
         self.pressed.clear();
         self.modifiers = ModifiersState::empty();
-        if self.dragging {
-            self.cancel_drag();
-        }
+        self.cursor_physical = None;
+        self.leave_canvas();
     }
 
     fn shift(&self) -> bool {
@@ -193,13 +193,22 @@ impl App {
         self.modifiers.control_key()
     }
 
-    fn cancel_drag(&mut self) {
-        if !self.dragging {
-            return;
-        }
-        let (x, y) = self.pointer_logical.unwrap_or((0, 0));
-        self.game.pointer("right", x, y, self.shift(), self.ctrl());
+    fn leave_canvas(&mut self) {
         self.dragging = false;
+        self.pointer_logical = None;
+        self.game.leave_canvas();
+        self.set_cursor_hidden(false);
+    }
+
+    fn resize_surface(&mut self, size: PhysicalSize<u32>) {
+        self.surface_w = size.width;
+        self.surface_h = size.height;
+        if let Some(presenter) = self.presenter.as_mut() {
+            presenter.resize(size.width, size.height);
+        }
+        if let Some((x, y)) = self.cursor_physical {
+            self.on_cursor(x, y);
+        }
     }
 
     fn apply_script_for_frame(&mut self) {
@@ -236,6 +245,11 @@ impl App {
                 }
                 ScriptKind::HeldArrow(key, down) => {
                     if down { self.pressed.insert(key); } else { self.pressed.remove(&key); }
+                }
+                ScriptKind::Resize(size) => {
+                    if let Some(actual) = self.window.as_ref().and_then(|w| w.request_inner_size(size)) {
+                        self.resize_surface(actual);
+                    }
                 }
                 ScriptKind::Report => {
                     // `presented` is the zero-based frame about to be drawn.
@@ -343,11 +357,7 @@ impl App {
                 self.pointer_logical = Some((lx, ly));
                 self.game.pointer("move", lx, ly, self.shift(), self.ctrl());
             }
-            None if self.dragging => {
-                // Left-button box select capture: leaving the content area cancels.
-                self.cancel_drag();
-            }
-            None => {}
+            None => self.leave_canvas(),
         }
     }
 
@@ -379,13 +389,13 @@ impl App {
                     }
                     None => {
                         // Release outside content: cancel instead of committing.
-                        self.cancel_drag();
+                        self.leave_canvas();
                     }
                 }
             }
             (MouseButton::Right, ElementState::Pressed) => {
                 self.dragging = false;
-                if let Some((lx, ly)) = logical_pos.or(self.pointer_logical) {
+                if let Some((lx, ly)) = logical_pos {
                     self.pointer_logical = Some((lx, ly));
                     self.game
                         .pointer("right", lx, ly, self.shift(), self.ctrl());
@@ -443,7 +453,11 @@ impl App {
         let Some(base) = self.snapshot.as_ref() else {
             return Ok(());
         };
-        write_png(&capture_frame_path(base, self.presented), &self.canvas)
+        write_png(&capture_frame_path(base, self.presented), &self.canvas)?;
+        // Script reports run before stepping. Pair each PNG with the state
+        // actually presented, including camera scroll and any ticks just run.
+        println!("captured={} {}", self.presented, self.game.report());
+        Ok(())
     }
 }
 
@@ -456,6 +470,7 @@ impl ApplicationHandler for App {
         let size = adapted_window_size(event_loop, self.measuring());
         let attrs = Window::default_attributes()
             .with_title("rera21")
+            .with_active(!self.measuring())
             .with_inner_size(size);
         let window = match event_loop.create_window(attrs) {
             Ok(w) => Arc::new(w),
@@ -503,10 +518,9 @@ impl ApplicationHandler for App {
                 event_loop.exit();
             }
             WindowEvent::Resized(size) => {
-                self.surface_w = size.width;
-                self.surface_h = size.height;
-                if let Some(presenter) = self.presenter.as_mut() {
-                    presenter.resize(size.width, size.height);
+                self.resize_surface(size);
+                if self.measuring() {
+                    println!("resized frame={} surface={}x{}", self.presented, size.width, size.height);
                 }
                 if let Some(window) = self.window.as_ref() {
                     window.request_redraw();
@@ -546,8 +560,8 @@ impl ApplicationHandler for App {
             WindowEvent::CursorLeft { .. } => {
                 self.set_cursor_hidden(false);
                 self.cursor_physical = None;
-                if self.live_input() && self.dragging {
-                    self.cancel_drag();
+                if self.live_input() {
+                    self.leave_canvas();
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
@@ -810,6 +824,17 @@ fn parse_script_line(line: &str) -> Result<ScriptEvent, String> {
                 kind: ScriptKind::Capture,
             })
         }
+        "resize" => {
+            let dimension = |value: Option<&str>| {
+                value.and_then(|v| v.parse::<u32>().ok()).filter(|n| *n > 0)
+                    .ok_or_else(|| "resize requires positive physical width and height".to_owned())
+            };
+            let size = PhysicalSize::new(dimension(parts.next())?, dimension(parts.next())?);
+            if parts.next().is_some() {
+                return Err("resize takes only width and height".into());
+            }
+            Ok(ScriptEvent { frame, kind: ScriptKind::Resize(size) })
+        }
         "hold" | "release" => {
             let key = parts.next().ok_or_else(|| "expected arrow key".to_string())?;
             if !matches!(key, "ArrowLeft" | "ArrowRight" | "ArrowUp" | "ArrowDown") || parts.next().is_some() {
@@ -864,6 +889,15 @@ fn parse_script_line(line: &str) -> Result<ScriptEvent, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resize_script_uses_physical_pixels() {
+        let step = parse_script_line("15 resize 1294 962").unwrap();
+        assert_eq!(step.kind, ScriptKind::Resize(PhysicalSize::new(1294, 962)));
+        for bad in ["0 resize 0 962", "1 resize -1 2", "2 resize 4", "3 resize 4 5 6"] {
+            assert!(parse_script_line(bad).is_err());
+        }
+    }
 
     #[test]
     fn parse_script_accepts_pointer_key_report() {

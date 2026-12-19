@@ -7,11 +7,11 @@ mod radar_events;
 use std::collections::HashMap;
 
 use cameo::{
-    CameoRulesMeta, TAB_DEFENSE, TAB_INFANTRY, TAB_STRUCTURES, TAB_VEHICLE, TICKS_PER_SECOND,
-    build_cameo_title, cameo_clock_frame, cameo_queue_overlay, collect_catalog_items,
+    CameoRulesMeta, CameoStripOrder, TAB_DEFENSE, TAB_INFANTRY, TAB_STRUCTURES, TAB_VEHICLE,
+    TICKS_PER_SECOND, build_cameo_title, cameo_clock_frame, cameo_queue_overlay,
     ensure_cameo_rules_meta, fallback_sort_key, guess_cameo_shp, normalize_type_id,
-    resolve_cameo_shp_name, same_type_id, show_cameo_quantity, sort_key_for_card,
-    support_cameo_title,
+    reconcile_catalog_items, resolve_cameo_shp_name, same_type_id, show_cameo_quantity,
+    sort_key_for_card, support_cameo_title,
 };
 use radar::{RadarShroudCache, VisionSnap, draw_radar_contents, radar_display_online};
 use radar_events::{CUE_RADAR_EVENT, RadarEventState, marker_flash_color};
@@ -131,6 +131,8 @@ pub struct Hud {
     radar_events: RadarEventState,
     /// Support list keys cached only when the live list identity changes.
     support_keys: Vec<String>,
+    /// Retained production strip order per sidebar tab (survivors keep seats).
+    cameo_strips: CameoStripOrder,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -240,7 +242,11 @@ impl Hud {
             return;
         };
 
-        self.side = detect_side(units, self.side);
+        let side = detect_side(units, self.side);
+        if self.side != side {
+            self.cameo_strips = CameoStripOrder::default();
+            self.side = side;
+        }
         self.apply_mission_cues(mission, *tick);
 
         let sx = SIDEBAR_X;
@@ -1124,6 +1130,9 @@ impl Hud {
         let player_side = self.side;
         let items = {
             if let Some(assets) = self.assets.as_mut() {
+                if assets.cameo_meta.is_empty() && !catalog.is_empty() {
+                    self.cameo_strips = CameoStripOrder::default();
+                }
                 ensure_cameo_rules_meta(
                     &mut assets.cameo_meta,
                     &assets.rules_ini,
@@ -1132,14 +1141,21 @@ impl Hud {
                 );
             }
             let meta = self.assets.as_ref().map(|a| &a.cameo_meta);
-            collect_catalog_items(catalog, tab, queue_slice, current, |card| {
-                if let Some(map) = meta {
-                    if let Some(entry) = map.get(&normalize_type_id(&card.type_id)) {
-                        return sort_key_for_card(card, entry, player_side);
+            reconcile_catalog_items(
+                &mut self.cameo_strips,
+                catalog,
+                tab,
+                queue_slice,
+                current,
+                |card| {
+                    if let Some(map) = meta {
+                        if let Some(entry) = map.get(&normalize_type_id(&card.type_id)) {
+                            return sort_key_for_card(card, entry, player_side);
+                        }
                     }
-                }
-                fallback_sort_key(card)
-            })
+                    fallback_sort_key(card)
+                },
+            )
         };
         let total = support_items.len() + items.len();
         let max_offset = total.saturating_sub(slots);

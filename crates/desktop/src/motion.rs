@@ -1416,4 +1416,39 @@ mod tests {
             descents: None,
         }
     }
+
+    #[test]
+    fn ingress_stride_poses_then_drops_without_fake_lerp() {
+        // Authoritative cell step into a shelter cell, then cargo removal: Motion
+        // follows stride/age while the unit is listed, and drops the track when
+        // embark removes it — no invented post-embark slide.
+        let mut motion = Motion::default();
+        let land = flat_land();
+        let mut u = infantry(30, 3, 4);
+        motion.update(&state_with(0, vec![u.clone()]));
+        assert!(motion.tracks.contains_key(&30));
+
+        u.x = 4;
+        u.y = 4;
+        u.stride = 9;
+        u.stride_age = 0;
+        motion.update(&state_with(1, vec![u.clone()]));
+        let track = motion.tracks.get(&30).expect("ingress");
+        assert!(track.moving);
+        assert_eq!(track.stride_dur, 9);
+        assert_eq!((track.from_x, track.from_y), (3.0, 4.0));
+        let p = stride_progress(1, track.start_tick, track.stride_dur, 0.25);
+        let (mx, my) = stride_map_point(track.from_x, track.from_y, 4.0, 4.0, p);
+        assert!(mx > 3.0 && mx < 4.0);
+        assert_eq!(my, 4.0);
+        let poses = motion.poses(&state_with(1, vec![u.clone()]), &land, (0, 0), 0.25);
+        assert_eq!(poses.len(), 1);
+        assert!(poses[0].frame > 0, "walk frame from real stride");
+
+        // Embarked: unit gone from the field snapshot → track pruned, no leftover lerp.
+        motion.update(&state_with(2, vec![]));
+        assert!(!motion.tracks.contains_key(&30));
+        let empty = motion.poses(&state_with(2, vec![]), &land, (0, 0), 0.5);
+        assert!(empty.is_empty());
+    }
 }

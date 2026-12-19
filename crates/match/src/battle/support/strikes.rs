@@ -516,7 +516,7 @@ pub(super) struct PsychicDominatorEffect {
     light_ambient: i32,
     /// Ambient at fade start; `None` until Ending → Fading.
     fade_from: Option<i32>,
-    /// Ticks spent in Fading (0 on the transition tick).
+    /// Elapsed Fading ticks after each advance (0 until the first Fading tick).
     fade_age: u32,
 }
 
@@ -601,13 +601,15 @@ impl PsychicDominatorEffect {
                 }
             }
             DomState::Fading => {
+                // Match rising: age ticks first, then step. Using age-0 before the
+                // increment left a redundant hold frame at the fade peak.
                 let from = self.fade_from.unwrap_or(self.light_ambient);
-                self.light_ambient =
-                    super::super::environment::advance_ambient(from, base, self.fade_age, interval, step);
-                let done = self.light_ambient == base;
                 self.fade_age = self.fade_age.saturating_add(1);
                 self.light_age = self.light_age.saturating_add(1);
-                if done {
+                self.light_ambient = super::super::environment::advance_ambient(
+                    from, base, self.fade_age, interval, step,
+                );
+                if self.light_ambient == base {
                     powers.set_dominator_busy(false);
                     return true;
                 }
@@ -977,5 +979,72 @@ mod sky_tests {
         assert!(guard < 200, "fade must complete by ambient restore");
         assert_eq!(fx.sky_light().0, 1000);
         assert_eq!(battle.field_lighting(), before);
+    }
+
+    /// Drive until Fading, return peak ambient captured at the transition.
+    fn enter_fading(
+        fx: &mut PsychicDominatorEffect,
+        battle: &mut Battle,
+        rules: &Rules,
+        meta: &HashMap<u32, UnitMeta>,
+        g: &PowerGlobals,
+        powers: &mut Powers,
+    ) -> i32 {
+        let mut guard = 0;
+        while guard < 200 {
+            guard += 1;
+            assert!(!fx.tick(battle, rules, meta, g, powers));
+            if matches!(fx.state, DomState::Fading) {
+                return fx.fade_from.unwrap_or(fx.light_ambient);
+            }
+        }
+        panic!("never reached fading");
+    }
+
+    #[test]
+    fn dominator_fade_steps_on_elapsed_ticks_for_intervals() {
+        let rules = Rules::new(&BTreeMap::new());
+        let meta = HashMap::new();
+        // Real elapsed Fading ticks must match advance_ambient(from, base, age, interval, step).
+        for interval in [1u32, 3, 9] {
+            let mut battle = empty_battle();
+            let mut powers = Powers::default();
+            let g = globals(interval, 200, 1500);
+            let mut fx = PsychicDominatorEffect::new(0, 1, 1);
+            let from = enter_fading(&mut fx, &mut battle, &rules, &meta, &g, &mut powers);
+            assert!(from > 1000, "interval {interval}: expected raised ambient, got {from}");
+            assert_eq!(fx.fade_age, 0, "transition tick holds age 0 before first fade advance");
+            assert_eq!(fx.sky_light().0, from);
+
+            let mut elapsed = 0u32;
+            let mut first_step_at = None;
+            let mut done_at = None;
+            for _ in 0..500 {
+                let finished = fx.tick(&mut battle, &rules, &meta, &g, &mut powers);
+                elapsed += 1;
+                let expected = (from - 200 * (elapsed / interval) as i32).max(1000);
+                assert_eq!(
+                    fx.sky_light().0, expected,
+                    "interval {interval}: after {elapsed} fade ticks"
+                );
+                if first_step_at.is_none() && fx.sky_light().0 != from {
+                    first_step_at = Some(elapsed);
+                }
+                if finished {
+                    done_at = Some(elapsed);
+                    break;
+                }
+            }
+            assert_eq!(
+                first_step_at,
+                Some(interval),
+                "interval {interval}: first ambient change must land on the interval boundary, not a prior zero-hold"
+            );
+            let done = done_at.expect("fade must finish");
+            assert_eq!(fx.sky_light().0, 1000);
+            // Reach distance needs ceil(|from-base|/step) steps × interval elapsed ticks.
+            let steps = ((from - 1000) as u32 + 199) / 200;
+            assert_eq!(done, steps.saturating_mul(interval).max(1));
+        }
     }
 }

@@ -204,7 +204,7 @@ pub(super) struct Factory {
     /// `(vehicle, producer, rally_x, rally_y)` — continuous buffer, flushed each tick.
     pending_exit_rallies: Vec<(u32, u32, i32, i32)>,
     doorway_births: Vec<(u32, i32, i32)>,
-    /// Skirmish ally-build: place beside allied BaseNormal buildings.
+    /// Skirmish ally-build: place beside allied EligibileForAllyBuilding + BaseNormal pads.
     ally_build: bool,
 }
 
@@ -308,7 +308,7 @@ impl Factory {
         self.extra_output = bonus;
     }
 
-    /// Enable / disable placing beside allied BaseNormal buildings.
+    /// Enable / disable placing beside allied eligible BaseNormal buildings.
     pub(super) fn set_ally_build(&mut self, enabled: bool) {
         self.ally_build = enabled;
     }
@@ -1826,7 +1826,7 @@ fn rects_adjacent(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> bool {
 }
 
 impl super::BattleSession {
-    /// Skirmish menu ally-build: place beside allied BaseNormal buildings.
+    /// Skirmish menu ally-build: place beside allied eligible BaseNormal buildings.
     /// Host wires this from setup flags; default off. Does not alter production queues.
     pub fn drain_doorway_births(&mut self) -> impl Iterator<Item = (u32, i32, i32)> + '_ {
         let exits = self.battle.as_mut().map(Battle::drain_shelter_exits);
@@ -1842,7 +1842,7 @@ impl super::BattleSession {
         self.factory.ally_build()
     }
 
-    /// Shared place/preview adjacency: BaseNormal anchors, optional ally-build.
+    /// Shared place/preview adjacency: BaseNormal + optional ally-build eligibility.
     /// Returns false when no live battle / rules are loaded.
     pub fn placement_adjacent(&self, x: i32, y: i32, w: i32, h: i32, adjacent: i32) -> bool {
         let Some(battle) = self.battle.as_ref() else {
@@ -8217,7 +8217,9 @@ mod tests {
                 "BuildingTypes": [
                     ["0", "GACNST"],
                     ["1", "GAPOWR"],
-                    ["2", "GAWALL"]
+                    ["2", "GAWALL"],
+                    ["3", "GAREFN"],
+                    ["4", "GAGATE"]
                 ],
                 "GACNST": [
                     ["Strength", "1000"],
@@ -8231,6 +8233,7 @@ mod tests {
                     ["Foundation", "2x2"],
                     ["Power", "200"],
                     ["Adjacent", "2"],
+                    ["EligibileForAllyBuilding", "yes"],
                     ["Owner", "British,French,Germans,Americans,Alliance"]
                 ],
                 "GAWALL": [
@@ -8239,13 +8242,35 @@ mod tests {
                     ["Wall", "yes"],
                     ["BaseNormal", "no"],
                     ["Adjacent", "2"]
+                ],
+                "GAREFN": [
+                    ["Strength", "1000"],
+                    ["Foundation", "3x3"],
+                    ["Adjacent", "2"],
+                    ["Owner", "British,French,Germans,Americans,Alliance"]
+                ],
+                "GAGATE": [
+                    ["Strength", "400"],
+                    ["Foundation", "1x1"],
+                    ["Wall", "yes"],
+                    ["BaseNormal", "no"],
+                    ["EligibileForAllyBuilding", "yes"],
+                    ["Adjacent", "2"]
                 ]
             },
-            "types": { "1": "GACNST", "2": "GAWALL", "3": "GAPOWR" },
+            "types": {
+                "1": "GACNST",
+                "2": "GAWALL",
+                "3": "GAPOWR",
+                "4": "GAREFN",
+                "5": "GAGATE"
+            },
             "units": [
                 {"id": 1, "side": 0, "kind": 2, "x": 10, "y": 10, "hp": 1000},
                 {"id": 2, "side": 0, "kind": 2, "x": 20, "y": 2, "hp": 300},
-                {"id": 3, "side": 1, "kind": 2, "x": 2, "y": 18, "hp": 750}
+                {"id": 3, "side": 1, "kind": 2, "x": 2, "y": 18, "hp": 750},
+                {"id": 4, "side": 1, "kind": 2, "x": 18, "y": 18, "hp": 1000},
+                {"id": 5, "side": 1, "kind": 2, "x": 2, "y": 2, "hp": 400}
             ]
         });
         let mut session = BattleSession::new();
@@ -8277,8 +8302,21 @@ mod tests {
         }
         assert!(
             session.placement_adjacent(4, 18, 1, 1, 2),
-            "allied BaseNormal anchors when ally-build is on"
+            "allied EligibileForAllyBuilding + BaseNormal anchors when ally-build is on"
         );
+        // BaseNormal default yes but missing EligibileForAllyBuilding → no ally reach.
+        assert!(
+            !session.placement_adjacent(20, 18, 1, 1, 2),
+            "ally BaseNormal alone is not enough"
+        );
+        // EligibileForAllyBuilding=yes but BaseNormal=no → still no ally reach.
+        assert!(
+            !session.placement_adjacent(4, 2, 1, 1, 2),
+            "ally eligibility without BaseNormal does not anchor"
+        );
+        // Preview path shares adjacent_to_own with commit_place.
+        assert!(session.placement_adjacent(3, 18, 1, 1, 2));
+        assert!(!session.placement_adjacent(8, 18, 1, 1, 2));
         session.set_ally_build(false);
         assert!(!session.placement_adjacent(4, 18, 1, 1, 2));
     }

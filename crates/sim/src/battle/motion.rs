@@ -254,6 +254,26 @@ impl Battle {
     /// Drive/Hover inertia updates `pace`/`carry` via acceleration rules (not a fixed Δ).
     /// Applies terrain speed stretch, then crush / infantry sub-cell via pending from-cell.
     pub(super) fn commit_move_stride(&mut self, ui: usize, diagonal: bool) -> u16 {
+        let ticks = self.start_stride_clock(ui, diagonal);
+        // Crush / sub-cell / drive carry — real resolve_movement entry.
+        let to = (self.units[ui].x, self.units[ui].y);
+        let from = if self.agents[ui].motion.flags & loco::FLAG_STEP_PENDING != 0 {
+            self.agents[ui].motion.flags &= !loco::FLAG_STEP_PENDING;
+            (
+                i32::from(self.agents[ui].motion.from_x),
+                i32::from(self.agents[ui].motion.from_y),
+            )
+        } else {
+            to
+        };
+        self.on_cell_entered(ui, from, to);
+        self.advance_waypoint_after_commit(ui, to);
+        ticks
+    }
+
+    /// Account for one step at the destination. A restored passenger already
+    /// owns a sub-cell and needs the clock without a second cell-entry event.
+    pub(super) fn start_stride_clock(&mut self, ui: usize, diagonal: bool) -> u16 {
         let scale = self.agents[ui].motion.scale;
         let kind = loco::LocomotorKind::from_u8(self.agents[ui].motion.kind);
         let inertia = matches!(kind, loco::LocomotorKind::Drive | loco::LocomotorKind::Hover)
@@ -298,32 +318,14 @@ impl Battle {
         };
 
         // Terrain permille stretch when scaled (zero-rate uses last_tile fallback).
-        let ticks = if ticks != 0 && scale != 0 {
+        if ticks != 0 && scale != 0 {
             let permille = self.tile_speed_permille(ui);
             let stretched = crate::movement::stretch_ticks(ticks, permille);
             self.agents[ui].motion.stride = stretched;
             stretched
         } else {
             ticks
-        };
-
-        // Crush / sub-cell / drive carry — real resolve_movement entry.
-        let to = (self.units[ui].x, self.units[ui].y);
-        let from = if self.agents[ui].motion.flags & loco::FLAG_STEP_PENDING != 0 {
-            self.agents[ui].motion.flags &= !loco::FLAG_STEP_PENDING;
-            (
-                i32::from(self.agents[ui].motion.from_x),
-                i32::from(self.agents[ui].motion.from_y),
-            )
-        } else {
-            to
-        };
-        self.on_cell_entered(ui, from, to);
-
-        // Advance waypoint class after a successful commit.
-        self.advance_waypoint_after_commit(ui, to);
-
-        ticks
+        }
     }
 
     /// Drive/Hover scaled stride: accelerate pace, spend carry, Bresenham rem.
@@ -500,8 +502,8 @@ pub(super) fn take_stride(rem: &mut u16, scale: u8, speed: u16, diagonal: bool) 
 #[cfg(test)]
 mod tests {
     use super::super::{
-        Battle, KIND_INFANTRY, KIND_TANK, SIDE_ENEMY, SIDE_PLAYER, TARGETS_ALL, Unit, UnitSpec,
-        default_hp,
+        Battle, KIND_BASE, KIND_INFANTRY, KIND_TANK, Quarters, SIDE_ENEMY, SIDE_NEUTRAL, SIDE_PLAYER,
+        TARGETS_ALL, Unit, UnitSpec, default_hp,
     };
     use super::{DIAG_LEPTONS, ORTHO_LEPTONS, rescale_rem, take_stride};
     use alloc::vec;
@@ -1308,5 +1310,51 @@ mod tests {
         assert!(b.drive_facing_blocks(i, 0, 1), "sharp reverse still blocks");
         // NE is 45° from north — continuous, must not block.
         assert!(!b.drive_facing_blocks(i, 1, -1), "gentle bend with momentum");
+    }
+
+    #[test]
+    fn garrison_ingress_step_commits_scaled_stride() {
+        // Move-Inside onto a 1×1 shelter publishes a real stride (not a zero-tick snap).
+        let mut b = Battle::new(
+            8,
+            8,
+            vec![
+                u(1, SIDE_NEUTRAL, KIND_BASE, 4, 4),
+                u(2, SIDE_PLAYER, KIND_INFANTRY, 3, 4),
+                u(3, SIDE_ENEMY, KIND_INFANTRY, 7, 7),
+            ],
+            open_map(8, 8),
+        );
+        assert!(b.reserve_structure(1, 1, 1));
+        assert!(b.configure_quarters(
+            1,
+            Quarters {
+                capacity: 2,
+                ..Quarters::default()
+            }
+        ));
+        assert!(b.configure_quarters(
+            2,
+            Quarters {
+                occupier: true,
+                ..Quarters::default()
+            }
+        ));
+        assert!(b.configure(2, mobile_spec(12)));
+        assert!(b.configure_motion(2, 100));
+        assert!(b.garrison(&[2], 1));
+        assert!(!b.is_carried(2));
+        // One sim tick: Move-Inside step onto the shelter; embark waits out the stride.
+        b.tick();
+        assert!(!b.is_carried(2), "landing stride must finish before embark");
+        assert_eq!(
+            (
+                b.units[b.index_of(2).unwrap()].x,
+                b.units[b.index_of(2).unwrap()].y
+            ),
+            (4, 4)
+        );
+        assert!(b.stride_ticks(2) > 0, "ingress step must bind a scaled stride");
+        assert_eq!(b.stride_age(2), 0);
     }
 }

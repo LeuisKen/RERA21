@@ -1632,8 +1632,14 @@ impl Battle {
             // Only an active script Move may leave the mask; chase / player Move stay gated.
             let restrict = !(self.agents[ui].path_outside
                 && matches!(self.agents[ui].order, Order::Move { .. }));
-            let stepped = self
-                .with_path_playable_gate(restrict, |b| b.next_step_ungated(ux, uy, gx, gy, uid));
+            // Scaled garrison Move-Inside: step onto the target footprint without
+            // rewriting shared path helpers; ignore only that shelter's mark.
+            let (stepped, entering) = self.with_path_playable_gate(restrict, |b| {
+                match b.garrison_ingress_step(ui) {
+                    Some(n) => (Some(n), true),
+                    None => (b.next_step_ungated(ux, uy, gx, gy, uid), false),
+                }
+            });
             if let Some((nx, ny)) = stepped {
                 let (dx, dy) = routes::cell_step_delta((ux, uy), (nx, ny));
                 // DriveLocomotor: hold the cell until the bound hull faces the step.
@@ -1652,8 +1658,12 @@ impl Battle {
                     let mark = (ui as u16).saturating_add(1);
                     self.occ_vacate_ground(f, mode, mark);
                     let cur = self.layer_mark(t, mode);
-                    if cur != 0 && cur != mark && infantry && self.mark_is_living_infantry(cur) {
-                        // Soft stack: keep prior infantry under cover, do not erase.
+                    let soft_inf =
+                        cur != 0 && cur != mark && infantry && self.mark_is_living_infantry(cur);
+                    let soft_shelter =
+                        cur != 0 && cur != mark && self.garrison_ingress_covers_mark(ui, cur);
+                    if soft_inf || soft_shelter {
+                        // Soft stack: keep prior infantry / target shelter under cover.
                         self.occ_covered.entry(t).or_insert(cur);
                     }
                     self.set_layer_mark(t, mode, mark);
@@ -1666,7 +1676,9 @@ impl Battle {
                 }
                 // Ground-path branch records deck arrival; mirror into Motion + path tables.
                 if self.agents[ui].motion.scale > 0 && self.agents[ui].mobility != MOBILITY_FLY {
-                    let on_bridge = self.last_path_on_bridge();
+                    // A direct doorway step has no path result. Never inherit
+                    // the previous mover's deck flag from the path scratchpad.
+                    let on_bridge = !entering && self.last_path_on_bridge();
                     let _ = self.set_loco_bridge(uid, on_bridge);
                 }
                 self.note_turret_body_step(ui, dx, dy);

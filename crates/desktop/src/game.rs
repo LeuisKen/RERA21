@@ -167,6 +167,16 @@ impl Game {
         Ok(game)
     }
 
+    /// Moving off the canvas cancels a gesture, preserving the current orders and selection.
+    pub fn leave_canvas(&mut self) {
+        if self.press_origin.take().is_some() {
+            self.abort_field_gesture();
+        }
+        self.hover = None;
+        self.input.hover = (-1, -1);
+        self.body_hit = None;
+    }
+
     /// Pointer actions: `"move"` / `"down"` / `"up"` / `"right"`.
     pub fn pointer(&mut self, action: &str, x: i32, y: i32, shift: bool, ctrl: bool) {
         self.hover = Some((x, y));
@@ -1007,16 +1017,17 @@ impl Game {
         let supporting = matches!(request, Request::Support { .. });
         // Capture ids before move: successful Move records real order cells; Stop /
         // Guard / Attack / AttackMove drop remembered Move trails (no attack leak).
+        // Garrison remaps to the shelter interior via session overlays; treat it
+        // like Move so remembered trails keep the inside aim (not cleared blank).
         let move_ids = match &request {
-            Request::Move { ids, .. } => Some(ids.clone()),
+            Request::Move { ids, .. } | Request::Garrison { ids, .. } => Some(ids.clone()),
             _ => None,
         };
         let clear_trail_ids = match &request {
             Request::Stop { ids }
             | Request::Guard { ids }
             | Request::Attack { ids, .. }
-            | Request::AttackMove { ids, .. }
-            | Request::Garrison { ids, .. } => Some(ids.clone()),
+            | Request::AttackMove { ids, .. } => Some(ids.clone()),
             Request::Capture { id, .. } | Request::PlantCharge { id, .. }
             | Request::EngineerRepair { id, .. } => Some(vec![*id]),
             _ => None,

@@ -42,24 +42,23 @@ fn fs(in: VOut) -> @location(0) vec4f {
 }
 "#;
 
-/// Aspect-fit destination rect inside a physical window (offset + size).
-fn fit(width: u32, height: u32) -> Option<(f64, f64, f64, f64)> {
+/// Choose the limiting axis exactly. A floating-point scale multiplied back
+/// by the canvas extent can put the viewport just outside a resized surface.
+/// The viewport, scissor and pointer all share these physical pixel edges.
+fn fit(width: u32, height: u32) -> Option<(u32, u32, u32, u32)> {
     if width == 0 || height == 0 {
         return None;
     }
-    let cw = f64::from(CONTENT_WIDTH);
-    let ch = f64::from(CONTENT_HEIGHT);
-    let ww = f64::from(width);
-    let wh = f64::from(height);
-    let scale = (ww / cw).min(wh / ch);
-    let draw_w = cw * scale;
-    let draw_h = ch * scale;
-    if draw_w < 1.0 || draw_h < 1.0 {
-        return None;
-    }
-    let ox = (ww - draw_w) * 0.5;
-    let oy = (wh - draw_h) * 0.5;
-    Some((ox, oy, draw_w, draw_h))
+    let cw = u64::from(CONTENT_WIDTH);
+    let ch = u64::from(CONTENT_HEIGHT);
+    let by_width = u64::from(width) * ch;
+    let by_height = u64::from(height) * cw;
+    let (w, h) = if by_width <= by_height {
+        (width, ((by_width + cw / 2) / cw) as u32)
+    } else {
+        (((by_height + ch / 2) / ch) as u32, height)
+    };
+    Some(((width - w) / 2, (height - h) / 2, w, h))
 }
 
 /// Map a physical pointer into content pixels, excluding letterbox bars.
@@ -69,7 +68,8 @@ fn fit(width: u32, height: u32) -> Option<(f64, f64, f64, f64)> {
 /// black bar or the surface has no drawable content area.
 pub fn logical(width: u32, height: u32, x: f64, y: f64) -> Option<(i32, i32)> {
     let (ox, oy, dw, dh) = fit(width, height)?;
-    if x < ox || y < oy || x >= ox + dw || y >= oy + dh {
+    let [ox, oy, dw, dh] = [ox, oy, dw, dh].map(f64::from);
+    if !(ox..ox + dw).contains(&x) || !(oy..oy + dh).contains(&y) {
         return None;
     }
     let lx = ((x - ox) / dw) * f64::from(CONTENT_WIDTH);
@@ -323,18 +323,12 @@ impl Presenter {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-            if let Some((ox, oy, dw, dh)) = fit(self.width, self.height) {
+            if let Some((ox, oy, dw, dh)) = fit(frame.texture.width(), frame.texture.height()) {
                 pass.set_pipeline(&self.pipeline);
                 pass.set_bind_group(0, &self.bind_group, &[]);
                 pass.set_viewport(ox as f32, oy as f32, dw as f32, dh as f32, 0.0, 1.0);
-                let sx = ox.max(0.0).floor() as u32;
-                let sy = oy.max(0.0).floor() as u32;
-                let sr = (ox + dw).ceil().min(f64::from(self.width)) as u32;
-                let sb = (oy + dh).ceil().min(f64::from(self.height)) as u32;
-                if sr > sx && sb > sy {
-                    pass.set_scissor_rect(sx, sy, sr - sx, sb - sy);
-                    pass.draw(0..3, 0..1);
-                }
+                pass.set_scissor_rect(ox, oy, dw, dh);
+                pass.draw(0..3, 0..1);
             }
         }
         self.queue.submit(std::iter::once(encoder.finish()));
@@ -371,6 +365,28 @@ impl Presenter {
 #[cfg(test)]
 mod tests {
     use super::{CONTENT_HEIGHT, CONTENT_WIDTH, logical};
+
+    #[test]
+    fn resized_viewport_stays_inside_the_drawable_and_matches_pointer_bounds() {
+        assert_eq!(super::fit(1294, 962), Some((5, 0, 1283, 962)));
+        for h in 1..=4096u32 {
+            let ideal = h * 4 / 3;
+            for w in [1, ideal, ideal + 1, ideal + 12, 1280, 2560, 5120] {
+                let (x, y, dw, dh) = super::fit(w, h).unwrap();
+                assert!(dw > 0 && dh > 0 && x + dw <= w && y + dh <= h);
+                assert!(dw == w || dh == h);
+                assert!((dw * 3).abs_diff(dh * 4) <= 2);
+                let (l, t) = (f64::from(x), f64::from(y));
+                let (r, b) = (f64::from(x + dw), f64::from(y + dh));
+                assert_eq!(logical(w, h, l, t), Some((0, 0)));
+                assert_eq!(logical(w, h, r - 0.0001, b - 0.0001), Some((1279, 959)));
+                assert_eq!(logical(w, h, l - 0.1, t), None);
+                assert_eq!(logical(w, h, r, t), None);
+                assert_eq!(logical(w, h, l, b), None);
+            }
+        }
+        assert_eq!(logical(1294, 962, f64::NAN, 0.0), None);
+    }
 
     #[test]
     fn logical_maps_exact_content_window() {
