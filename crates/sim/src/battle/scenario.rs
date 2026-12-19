@@ -83,6 +83,8 @@ impl Battle {
             self.agents[i].engineer_target = None;
             self.occ_clear_unit_cells(i);
             self.units[i].hp = 0;
+            // Silent script removal only — not combat Destroyed / scenario_destroy.
+            self.record_campaign_event(super::CampaignEvent::Deleted { id });
         }
         self.order_ids = doomed;
         self.release_lost_control();
@@ -215,8 +217,8 @@ impl Battle {
 #[cfg(test)]
 mod tests {
     use super::super::{
-        KIND_BASE, KIND_INFANTRY, Order, SIDE_ALLY, SIDE_ENEMY, SIDE_NEUTRAL, SIDE_PLAYER, Unit,
-        UnitSpec, default_hp,
+        CampaignEvent, KIND_BASE, KIND_INFANTRY, Order, SIDE_ALLY, SIDE_ENEMY, SIDE_NEUTRAL,
+        SIDE_PLAYER, Unit, UnitSpec, default_hp,
     };
     use super::{MISSION_AREA_GUARD, MISSION_GUARD, MISSION_HUNT, MISSION_SLEEP};
     use crate::battle::Battle;
@@ -380,5 +382,63 @@ mod tests {
             b.agents[b.index_of(1).unwrap()].order,
             Order::Attack { target: 2 }
         ));
+    }
+
+    #[test]
+    fn script_delete_records_deleted_only_for_silent_removals() {
+        let mut b = Battle::new(
+            8,
+            2,
+            vec![
+                u(1, SIDE_ENEMY, KIND_INFANTRY, 0, 0),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 1, 0),
+                u(3, SIDE_ENEMY, KIND_BASE, 3, 0),
+                u(4, SIDE_PLAYER, KIND_INFANTRY, 5, 0),
+                u(5, SIDE_ENEMY, KIND_INFANTRY, 6, 0),
+            ],
+            open_map(8, 2),
+        );
+        // Non-campaign: silent delete is a no-op and records nothing.
+        b.script_delete(SIDE_ENEMY, &[1, 2]);
+        assert!(b.campaign_events().is_empty());
+        assert!(b.units().iter().any(|u| u.id == 1 && u.hp > 0));
+
+        b.set_campaign(true);
+        // Building 3 + foreign 4 skipped; only living same-side non-bases deleted.
+        b.script_delete(SIDE_ENEMY, &[1, 3, 4, 2, 99]);
+        assert_eq!(
+            b.campaign_events(),
+            &[
+                CampaignEvent::Deleted { id: 1 },
+                CampaignEvent::Deleted { id: 2 },
+            ]
+        );
+        assert!(!b.units().iter().any(|u| u.id == 1));
+        assert!(!b.units().iter().any(|u| u.id == 2));
+        assert!(b.units().iter().any(|u| u.id == 3 && u.hp > 0));
+        assert!(b.units().iter().any(|u| u.id == 4 && u.hp > 0));
+        assert!(b.units().iter().any(|u| u.id == 5 && u.hp > 0));
+        assert!(
+            !b.campaign_events()
+                .iter()
+                .any(|e| matches!(e, CampaignEvent::Destroyed { .. })),
+            "script silent delete must not look like combat death"
+        );
+
+        b.clear_campaign_events();
+        // scenario_destroy is a different production entry — unsourced Destroyed, never Deleted.
+        b.scenario_destroy(&[5]);
+        assert_eq!(
+            b.campaign_events(),
+            &[CampaignEvent::Destroyed { id: 5, attacker: 0 }],
+            "scenario_destroy records unsourced Destroyed, not silent Deleted"
+        );
+        assert!(
+            !b.campaign_events()
+                .iter()
+                .any(|e| matches!(e, CampaignEvent::Deleted { .. })),
+            "script silent delete must stay exclusive to script_delete"
+        );
+        assert!(!b.units().iter().any(|u| u.id == 5));
     }
 }

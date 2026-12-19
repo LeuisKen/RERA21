@@ -242,21 +242,24 @@ impl Battle {
                 continue;
             }
             let was_empty = self.shelter_cargo_count(target) == 0;
-            let home = if was_empty {
-                Some(self.units[ti].side)
-            } else {
-                None
-            };
-            self.embark_at(ui, 1, target);
+            let prior_side = self.units[ti].side;
+            // Real garrison embark (not Full preload) — Enter once per occupant.
+            self.embark_at(ui, 1, target, true);
             // Roster shrank at `ui`; re-resolve building by id.
             if let Some(bi) = self.index_of(target) {
-                if let Some(home) = home {
+                if was_empty {
                     if let Some(q) = self.agents[bi].quarters.as_mut() {
                         if q.claim_side == CLAIM_UNSET {
-                            q.claim_side = home;
+                            q.claim_side = prior_side;
                         }
                     }
                     self.units[bi].side = occ_side;
+                    // Permanent house flip only — same-owner first claim is silent.
+                    if prior_side != occ_side {
+                        self.record_campaign_event(super::CampaignEvent::OwnerChanged {
+                            id: target,
+                        });
+                    }
                 }
                 self.apply_occupy_fire(bi);
             }
@@ -663,10 +666,13 @@ impl Battle {
         // TechLevel=-1 / civilian claim / unset (legacy missing-info) → neutral.
         // Faction bunkers restore the recorded owner and keep it.
         let revert = map_garrison || claim == SIDE_NEUTRAL || claim == CLAIM_UNSET;
-        if revert {
-            self.units[ti].side = SIDE_NEUTRAL;
-        } else {
-            self.units[ti].side = claim;
+        let new_side = if revert { SIDE_NEUTRAL } else { claim };
+        let id = self.units[ti].id;
+        let prior_side = self.units[ti].side;
+        self.units[ti].side = new_side;
+        // Last occupant left and house restored — permanent OwnerChanged only.
+        if prior_side != new_side {
+            self.record_campaign_event(super::CampaignEvent::OwnerChanged { id });
         }
         if let Some(q) = self.agents[ti].quarters.as_mut() {
             q.claim_side = CLAIM_UNSET;
@@ -676,7 +682,6 @@ impl Battle {
         self.agents[ti].maneuver = Maneuver::None;
         self.clear_occupy_fire(ti);
         // Drop pending approaches to this emptied building.
-        let id = self.units[ti].id;
         let n = self.agents.len();
         let mut i = 0;
         while i < n {
@@ -1670,5 +1675,191 @@ mod tests {
         // Strict off (RA2): playable gate not applied.
         assert!(b.can_garrison(&[2], 1));
         assert!(b.garrison(&[2], 1));
+    }
+
+    #[test]
+    fn campaign_garrison_enter_then_owner_on_claim_and_restore() {
+        use crate::battle::CampaignEvent;
+        let mut b = open_battle(vec![
+            Unit {
+                id: 1,
+                side: SIDE_NEUTRAL,
+                x: 4,
+                y: 4,
+                hp: 800,
+                kind: KIND_BASE,
+            },
+            Unit {
+                id: 2,
+                side: SIDE_PLAYER,
+                x: 3,
+                y: 4,
+                hp: 100,
+                kind: KIND_INFANTRY,
+            },
+            Unit {
+                id: 3,
+                side: SIDE_PLAYER,
+                x: 5,
+                y: 4,
+                hp: 100,
+                kind: KIND_INFANTRY,
+            },
+        ]);
+        b.set_campaign(true);
+        assert!(b.configure_quarters(1, quarters_building(3, false, 25)));
+        assert!(b.configure_quarters(2, quarters_occupier(5, 10)));
+        assert!(b.configure_quarters(3, quarters_occupier(5, 10)));
+
+        // Order only — no embark yet.
+        assert!(b.garrison(&[2], 1));
+        assert!(b.campaign_events().is_empty());
+        b.tick_garrisons();
+        assert_eq!(
+            b.campaign_events(),
+            &[
+                CampaignEvent::Enter {
+                    target: 1,
+                    actor: 2
+                },
+                CampaignEvent::OwnerChanged { id: 1 },
+            ]
+        );
+        b.clear_campaign_events();
+
+        // Second occupant: Enter only (house already player).
+        assert!(b.garrison(&[3], 1));
+        b.tick_garrisons();
+        assert_eq!(
+            b.campaign_events(),
+            &[CampaignEvent::Enter {
+                target: 1,
+                actor: 3
+            }]
+        );
+        b.clear_campaign_events();
+
+        assert!(b.evacuate(1));
+        assert_eq!(
+            b.campaign_events(),
+            &[CampaignEvent::OwnerChanged { id: 1 }],
+            "last exit restores neutral"
+        );
+        assert_eq!(b.units[b.index_of(1).unwrap()].side, SIDE_NEUTRAL);
+    }
+
+    #[test]
+    fn campaign_garrison_same_owner_first_claim_skips_owner_changed() {
+        use crate::battle::CampaignEvent;
+        let mut b = open_battle(vec![
+            Unit {
+                id: 1,
+                side: SIDE_PLAYER,
+                x: 4,
+                y: 4,
+                hp: 800,
+                kind: KIND_BASE,
+            },
+            Unit {
+                id: 2,
+                side: SIDE_PLAYER,
+                x: 3,
+                y: 4,
+                hp: 100,
+                kind: KIND_INFANTRY,
+            },
+        ]);
+        b.set_campaign(true);
+        assert!(b.configure_quarters(1, quarters_building(3, false, 25)));
+        assert!(b.configure_quarters(2, quarters_occupier(5, 10)));
+        assert!(b.garrison(&[2], 1));
+        b.tick_garrisons();
+        assert_eq!(
+            b.campaign_events(),
+            &[CampaignEvent::Enter {
+                target: 1,
+                actor: 2
+            }],
+            "same-house bunker claim must not OwnerChanged"
+        );
+        b.clear_campaign_events();
+        assert!(b.evacuate(1));
+        assert!(
+            b.campaign_events().is_empty(),
+            "faction bunker keeps owner — no restore event"
+        );
+        assert_eq!(b.units[b.index_of(1).unwrap()].side, SIDE_PLAYER);
+    }
+
+    #[test]
+    fn campaign_garrison_reject_and_cancel_emit_nothing() {
+        let mut b = open_battle(vec![
+            Unit {
+                id: 1,
+                side: SIDE_NEUTRAL,
+                x: 4,
+                y: 4,
+                hp: 800,
+                kind: KIND_BASE,
+            },
+            Unit {
+                id: 2,
+                side: SIDE_PLAYER,
+                x: 0,
+                y: 0,
+                hp: 100,
+                kind: KIND_INFANTRY,
+            },
+            Unit {
+                id: 3,
+                side: SIDE_PLAYER,
+                x: 1,
+                y: 0,
+                hp: 100,
+                kind: KIND_INFANTRY,
+            },
+        ]);
+        b.set_campaign(true);
+        assert!(b.configure_quarters(1, quarters_building(1, false, 25)));
+        assert!(b.configure_quarters(2, quarters_occupier(5, 10)));
+        assert!(b.configure_quarters(3, quarters_occupier(5, 10)));
+        assert!(!b.garrison(&[2, 3], 1), "capacity reject");
+        assert!(b.campaign_events().is_empty());
+        assert!(b.garrison(&[2], 1));
+        assert!(b.campaign_events().is_empty(), "approach only");
+        b.cancel_garrison(&[2]);
+        assert!(b.campaign_events().is_empty());
+        assert!(!b.is_carried(2));
+    }
+
+    #[test]
+    fn non_campaign_garrison_emits_no_lifecycle_events() {
+        let mut b = open_battle(vec![
+            Unit {
+                id: 1,
+                side: SIDE_NEUTRAL,
+                x: 4,
+                y: 4,
+                hp: 800,
+                kind: KIND_BASE,
+            },
+            Unit {
+                id: 2,
+                side: SIDE_PLAYER,
+                x: 3,
+                y: 4,
+                hp: 100,
+                kind: KIND_INFANTRY,
+            },
+        ]);
+        assert!(b.configure_quarters(1, quarters_building(3, false, 25)));
+        assert!(b.configure_quarters(2, quarters_occupier(5, 10)));
+        assert!(b.garrison(&[2], 1));
+        b.tick_garrisons();
+        assert!(b.is_carried(2));
+        assert_eq!(b.units[b.index_of(1).unwrap()].side, SIDE_PLAYER);
+        assert!(b.campaign_events().is_empty());
+        assert!(b.evacuate(1));
+        assert!(b.campaign_events().is_empty());
     }
 }

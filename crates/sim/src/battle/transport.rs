@@ -375,7 +375,8 @@ impl Battle {
                 .any(|p| p.carrier_id == pending.carrier_id);
             if dist <= 1 && first_for_carrier {
                 self.transport.pending.remove(i);
-                self.embark_at(ui, pending.size, pending.carrier_id);
+                // Real arrival embark — campaign Enter once per rider.
+                self.embark_at(ui, pending.size, pending.carrier_id, true);
                 continue;
             }
             // Track moving carriers without resetting an identical Move every tick.
@@ -388,6 +389,9 @@ impl Battle {
 
     /// After [`Battle::cull_dead`]: drop cargo whose carrier is gone (passengers die)
     /// and scrub pending tied to missing units. O(cargo + pending), not a map scan.
+    ///
+    /// Passenger fate follows the carrier's campaign loss: same `Destroyed` attacker
+    /// (including unsourced `0`), or `Deleted` when the carrier was silently removed.
     pub(super) fn cull_passengers(&mut self) {
         if self.transport.cargo.is_empty() && self.transport.pending.is_empty() {
             return;
@@ -402,7 +406,10 @@ impl Battle {
             if alive {
                 c += 1;
             } else {
-                self.transport.cargo.remove(c);
+                let entry = self.transport.cargo.remove(c);
+                if entry.unit.hp > 0 {
+                    self.record_passenger_carrier_loss(entry.unit.id, carrier);
+                }
             }
         }
         // Pending against dead / missing parties.
@@ -423,6 +430,34 @@ impl Battle {
             } else {
                 self.transport.pending.remove(p);
             }
+        }
+    }
+
+    /// Inherit the carrier's campaign loss for a discarded limbo passenger.
+    /// Last matching event wins when both kinds somehow appear.
+    fn record_passenger_carrier_loss(&mut self, passenger: u32, carrier: u32) {
+        let mut destroyed: Option<u32> = None;
+        let mut deleted = false;
+        for event in self.campaign_events() {
+            match *event {
+                super::CampaignEvent::Destroyed { id, attacker } if id == carrier => {
+                    destroyed = Some(attacker);
+                    deleted = false;
+                }
+                super::CampaignEvent::Deleted { id } if id == carrier => {
+                    deleted = true;
+                    destroyed = None;
+                }
+                _ => {}
+            }
+        }
+        if let Some(attacker) = destroyed {
+            self.record_campaign_event(super::CampaignEvent::Destroyed {
+                id: passenger,
+                attacker,
+            });
+        } else if deleted {
+            self.record_campaign_event(super::CampaignEvent::Deleted { id: passenger });
         }
     }
 
@@ -487,7 +522,8 @@ impl Battle {
         let id = self.units[ui].id;
         let dist = chebyshev(self.units[ui].x, self.units[ui].y, cx, cy);
         if dist <= 1 {
-            self.embark_at(ui, size, target);
+            // Adjacent board is a real embark (not Full preload).
+            self.embark_at(ui, size, target, true);
         } else {
             let deadline = self.tick.saturating_add(BOARDING_TIMEOUT_TICKS);
             self.transport.pending.push(PendingBoard {
@@ -610,7 +646,12 @@ impl Battle {
     /// Pull unit `ui` into cargo for `carrier_id`. Incremental occupancy update
     /// (clear + remap) avoids a full-map rebuild; clears stale orders.
     /// Takes ownership via `remove` (Agent is not `Copy`).
-    pub(super) fn embark_at(&mut self, ui: usize, size: u8, carrier_id: u32) {
+    ///
+    /// `record_enter`: real board / garrison arrival records one campaign
+    /// [`super::CampaignEvent::Enter`] per rider. Full (instant) preload passes
+    /// `false` so spawn-time cargo does not raise EnteredBy.
+    pub(super) fn embark_at(&mut self, ui: usize, size: u8, carrier_id: u32, record_enter: bool) {
+        let actor = self.units[ui].id;
         self.leave_stance(ui);
         self.ensure_occupancy();
         // Clear then remap later indices before remove so occ marks stay coherent.
@@ -635,6 +676,12 @@ impl Battle {
             agent,
         });
         self.clear_stale_attack_orders();
+        if record_enter {
+            self.record_campaign_event(super::CampaignEvent::Enter {
+                target: carrier_id,
+                actor,
+            });
+        }
     }
 
     /// Restore one limbo passenger of `carrier` onto a caller-validated empty cell.
@@ -1650,5 +1697,164 @@ mod tests {
         assert!(!q.transport_pending_passenger(1));
         assert!(!q.is_carried(1));
         assert_eq!(q.transport_occupied_size(3), 0);
+    }
+
+    #[test]
+    fn campaign_enter_adjacent_once_per_rider_ordered() {
+        use super::super::CampaignEvent;
+        let mut b = Battle::new(
+            6,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                u(2, SIDE_PLAYER, KIND_INFANTRY, 2, 1),
+                u(3, SIDE_PLAYER, KIND_TANK, 1, 2),
+                u(9, SIDE_ENEMY, KIND_INFANTRY, 5, 3),
+            ],
+            open_map(6, 4),
+        );
+        b.set_campaign(true);
+        assert!(b.board(&[(1, 1), (2, 1)], 3, 5, 1));
+        assert_eq!(
+            b.campaign_events(),
+            &[
+                CampaignEvent::Enter {
+                    target: 3,
+                    actor: 1
+                },
+                CampaignEvent::Enter {
+                    target: 3,
+                    actor: 2
+                },
+            ]
+        );
+        // Unload must not raise Enter / OwnerChanged.
+        b.clear_campaign_events();
+        assert!(b.unload(3));
+        assert!(b.campaign_events().is_empty());
+    }
+
+    #[test]
+    fn campaign_enter_on_queued_arrival_not_on_reject_or_cancel() {
+        use super::super::CampaignEvent;
+        let mut b = Battle::new(
+            10,
+            3,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 1),
+                u(3, SIDE_PLAYER, KIND_TANK, 7, 1),
+                u(9, SIDE_ENEMY, KIND_INFANTRY, 9, 2),
+            ],
+            open_map(10, 3),
+        );
+        b.set_campaign(true);
+        // Reject overload — no Enter.
+        assert!(!b.board(&[(1, 1)], 3, 0, 1));
+        assert!(b.campaign_events().is_empty());
+
+        assert!(b.board(&[(1, 1)], 3, 4, 1));
+        assert!(!b.is_carried(1));
+        assert!(
+            b.campaign_events().is_empty(),
+            "pending approach must not Enter yet"
+        );
+        b.cancel_boarding(&[1]);
+        assert!(b.campaign_events().is_empty());
+
+        assert!(b.board(&[(1, 1)], 3, 4, 1));
+        let mut boarded = false;
+        for _ in 0..80 {
+            step_approach(&mut b);
+            if b.is_carried(1) {
+                boarded = true;
+                break;
+            }
+        }
+        assert!(boarded);
+        assert_eq!(
+            b.campaign_events(),
+            &[CampaignEvent::Enter {
+                target: 3,
+                actor: 1
+            }]
+        );
+    }
+
+    #[test]
+    fn campaign_enter_off_when_not_campaign() {
+        let mut b = Battle::new(
+            5,
+            3,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                u(3, SIDE_PLAYER, KIND_TANK, 1, 2),
+                u(9, SIDE_ENEMY, KIND_INFANTRY, 4, 2),
+            ],
+            open_map(5, 3),
+        );
+        assert!(b.board(&[(1, 1)], 3, 4, 1));
+        assert!(b.is_carried(1));
+        assert!(b.campaign_events().is_empty());
+    }
+
+    #[test]
+    fn passenger_inherits_sourced_destroyed_when_carrier_dies() {
+        use super::super::CampaignEvent;
+        let mut b = Battle::new(
+            5,
+            3,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                u(3, SIDE_PLAYER, KIND_TANK, 1, 2),
+                u(9, SIDE_ENEMY, KIND_INFANTRY, 4, 2),
+            ],
+            open_map(5, 3),
+        );
+        b.set_campaign(true);
+        assert!(b.board(&[(1, 1)], 3, 4, 1));
+        b.clear_campaign_events();
+        // Combat-style sourced kill of the carrier; passenger must share the firer.
+        b.record_campaign_event(CampaignEvent::Destroyed { id: 3, attacker: 9 });
+        let ti = b.index_of(3).unwrap();
+        b.units[ti].hp = 0;
+        b.cull_dead();
+        b.cull_passengers();
+        assert_eq!(
+            b.campaign_events(),
+            &[
+                CampaignEvent::Destroyed { id: 3, attacker: 9 },
+                CampaignEvent::Destroyed { id: 1, attacker: 9 },
+            ]
+        );
+        assert!(b.index_of(1).is_none());
+    }
+
+    #[test]
+    fn passenger_silent_when_carrier_script_deleted() {
+        use super::super::CampaignEvent;
+        let mut b = Battle::new(
+            5,
+            3,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                u(3, SIDE_PLAYER, KIND_TANK, 1, 2),
+                u(9, SIDE_ENEMY, KIND_INFANTRY, 4, 2),
+            ],
+            open_map(5, 3),
+        );
+        b.set_campaign(true);
+        assert!(b.board(&[(1, 1)], 3, 4, 1));
+        b.clear_campaign_events();
+        b.script_delete(SIDE_PLAYER, &[3]);
+        assert_eq!(
+            b.campaign_events(),
+            &[
+                CampaignEvent::Deleted { id: 3 },
+                CampaignEvent::Deleted { id: 1 },
+            ],
+            "silent carrier delete must silence cargo — not Destroyed"
+        );
+        assert!(b.index_of(1).is_none());
+        assert!(b.index_of(3).is_none());
     }
 }

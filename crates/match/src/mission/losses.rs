@@ -1,11 +1,16 @@
 //! Cumulative building / unit loss counters (events 15 / 16) and naval / land
 //! unit-clear polls (events 55 / 56). Type tables are read once in `configure`;
 //! observation reuses two id maps and skips the unit walk when unused.
+//! Events 15 / 16 ignore `Consumed` / `Deleted` / `Sold` campaign removals and
+//! cargo board (passengers stay alive). Combat losses attribute to the House in
+//! `owner_by_unit` at observe time (death-time owner), not the prior-frame slot,
+//! so a same-turn house flip before destroy counts for the new House — including
+//! distinct Houses that share a side.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::mem;
 
-use rera21_sim::battle::{Battle, KIND_BASE};
+use rera21_sim::battle::{Battle, CampaignEvent, KIND_BASE};
 
 use super::{Mission, Sections};
 
@@ -115,12 +120,35 @@ impl Mission {
         }
 
         if need_count {
+            // 15 / 16 count combat/scenario destroy only — never Consumed, Deleted,
+            // Sold, or cargo board (board keeps the id alive in `next`).
+            let mut skip = HashSet::new();
+            for event in battle.campaign_events() {
+                match *event {
+                    CampaignEvent::Consumed { id }
+                    | CampaignEvent::Deleted { id }
+                    | CampaignEvent::Sold { id } => {
+                        skip.insert(id);
+                    }
+                    _ => {}
+                }
+            }
             let mut losses: Vec<(usize, bool)> = Vec::new();
             for (&id, tracked) in &self.losses.prev {
                 if self.losses.next.contains_key(&id) {
                     continue;
                 }
-                losses.push((tracked.owner, tracked.building));
+                if skip.contains(&id) {
+                    continue;
+                }
+                // Prefer `owner_by_unit` so same-turn ChangeHouse / transfer before
+                // destroy credits the death-time House (not the prior-frame slot).
+                let owner = self
+                    .owner_by_unit
+                    .get(&id)
+                    .copied()
+                    .unwrap_or(tracked.owner);
+                losses.push((owner, tracked.building));
             }
             for (owner, building) in losses {
                 if let Some(house) = self.losses.houses.get_mut(owner) {
@@ -655,5 +683,157 @@ mod tests {
         assert!(!mission.losses.observed);
         assert!(!mission.loss_matches(0, 16, 0));
         assert!(!mission.loss_matches(0, 55, 0));
+    }
+
+    #[test]
+    fn campaign_consumed_deleted_sold_excluded_from_loss_counts() {
+        let mut mission = mission_with("2,15,0,1,16,0,1");
+        mission.losses.configure(Some(&rules_types()));
+        mission.register_owner(1, "Greece");
+        mission.register_owner(2, "Greece");
+        mission.register_owner(3, "Greece");
+        let types = types_map(&[(1, "E1"), (2, "FACT"), (3, "HTK")]);
+        let b = battle(vec![
+            unit(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+            unit(2, SIDE_PLAYER, KIND_BASE, 2, 2),
+            unit(3, SIDE_PLAYER, KIND_TANK, 3, 3),
+        ]);
+        mission.observe_losses(&b, resolve_from(&types));
+
+        // Consumed / Deleted / Sold removals must not increment 15 / 16.
+        let mut gone = battle(vec![]);
+        gone.set_campaign(true);
+        gone.record_campaign_event(CampaignEvent::Consumed { id: 1 });
+        gone.record_campaign_event(CampaignEvent::Sold { id: 2 });
+        gone.record_campaign_event(CampaignEvent::Deleted { id: 3 });
+        mission.observe_losses(&gone, resolve_from(&types));
+        assert!(!mission.loss_matches(0, 15, 1));
+        assert!(!mission.loss_matches(0, 16, 1));
+
+        // Ordinary absence (no exclude event) still counts once.
+        let mut mission = mission_with("1,16,0,1");
+        mission.losses.configure(Some(&rules_types()));
+        mission.register_owner(4, "Greece");
+        let types = types_map(&[(4, "E1")]);
+        let b = battle(vec![unit(4, SIDE_PLAYER, KIND_INFANTRY, 0, 0)]);
+        mission.observe_losses(&b, resolve_from(&types));
+        mission.observe_losses(&battle(vec![]), resolve_from(&types));
+        assert!(mission.loss_matches(0, 16, 1));
+    }
+
+    /// Greece / Soviets / Cuba triggers in INI order → indices 0 / 1 / 2.
+    fn mission_tri_house_loss(event_line: &str) -> Mission {
+        let secs = sections(&[
+            ("Basic", &[("Player", "Greece")]),
+            ("Greece", &[("Country", "Greeks"), ("Allies", "Greece")]),
+            ("Soviets", &[("Country", "Russians"), ("Allies", "Soviets")]),
+            ("Cuba", &[("Country", "Cubans"), ("Allies", "Soviets")]),
+            (
+                "Houses",
+                &[("0", "Greece"), ("1", "Soviets"), ("2", "Cuba")],
+            ),
+            ("Waypoints", &[("0", "1001")]),
+            ("TaskForces", &[("0", "tf")]),
+            ("tf", &[("0", "1,E1")]),
+            ("TeamTypes", &[("0", "tm")]),
+            (
+                "tm",
+                &[("House", "Greece"), ("TaskForce", "tf"), ("Waypoint", "A")],
+            ),
+            (
+                "Tags",
+                &[
+                    ("tG", "0,n,trigG"),
+                    ("tS", "0,n,trigS"),
+                    ("tC", "0,n,trigC"),
+                ],
+            ),
+            (
+                "Triggers",
+                &[
+                    ("trigG", "Greece,<none>,n,0,1,1,1,0"),
+                    ("trigS", "Soviets,<none>,n,0,1,1,1,0"),
+                    ("trigC", "Cuba,<none>,n,0,1,1,1,0"),
+                ],
+            ),
+            (
+                "Events",
+                &[
+                    ("trigG", event_line),
+                    ("trigS", event_line),
+                    ("trigC", event_line),
+                ],
+            ),
+            (
+                "Actions",
+                &[
+                    ("trigG", "1,8,0,0,0,0,0,0,A"),
+                    ("trigS", "1,8,0,0,0,0,0,0,A"),
+                    ("trigC", "1,8,0,0,0,0,0,0,A"),
+                ],
+            ),
+        ]);
+        Mission::new(&secs)
+    }
+
+    #[test]
+    fn same_turn_house_flip_then_destroy_counts_death_time_owner() {
+        // Event 16 on each House; unit starts Soviets, flips to Cuba (same side),
+        // then disappears before the next observe — credit Cuba, not Soviets.
+        let mut mission = mission_tri_house_loss("1,16,0,1");
+        mission.losses.configure(Some(&rules_types()));
+        mission.register_owner(1, "Soviets");
+        let types = types_map(&[(1, "E1")]);
+        let b = battle(vec![unit(1, 1, KIND_INFANTRY, 1, 1)]);
+        mission.observe_losses(&b, resolve_from(&types));
+        assert!(!mission.loss_matches(0, 16, 1));
+        assert!(!mission.loss_matches(1, 16, 1));
+        assert!(!mission.loss_matches(2, 16, 1));
+
+        // Same-turn flip (no observe between register and absence).
+        mission.register_owner(1, "Cuba");
+        mission.observe_losses(&battle(vec![]), resolve_from(&types));
+        assert!(
+            !mission.loss_matches(1, 16, 1),
+            "prior House must not receive the loss"
+        );
+        assert!(
+            mission.loss_matches(2, 16, 1),
+            "death-time House (Cuba) must receive the unit loss"
+        );
+        assert!(!mission.loss_matches(0, 16, 1));
+        // Threshold 2 still unmet.
+        assert!(!mission.loss_matches(2, 16, 2));
+
+        // Event 15: building flip Greece → Soviets then destroy.
+        let mut mission = mission_tri_house_loss("1,15,0,1");
+        mission.losses.configure(Some(&rules_types()));
+        mission.register_owner(2, "Greece");
+        let types = types_map(&[(2, "FACT")]);
+        let b = battle(vec![unit(2, SIDE_PLAYER, KIND_BASE, 2, 2)]);
+        mission.observe_losses(&b, resolve_from(&types));
+        mission.register_owner(2, "Soviets");
+        mission.observe_losses(&battle(vec![]), resolve_from(&types));
+        assert!(!mission.loss_matches(0, 15, 1), "old Greece must not count");
+        assert!(
+            mission.loss_matches(1, 15, 1),
+            "death-time Soviets building"
+        );
+        assert!(!mission.loss_matches(2, 15, 1));
+    }
+
+    #[test]
+    fn alive_same_turn_house_flip_is_not_a_loss() {
+        let mut mission = mission_tri_house_loss("1,16,0,1");
+        mission.losses.configure(Some(&rules_types()));
+        mission.register_owner(1, "Soviets");
+        let types = types_map(&[(1, "E1")]);
+        let b = battle(vec![unit(1, 1, KIND_INFANTRY, 1, 1)]);
+        mission.observe_losses(&b, resolve_from(&types));
+        mission.register_owner(1, "Cuba");
+        // Still alive under the new House — transfer must not increment 16.
+        mission.observe_losses(&b, resolve_from(&types));
+        assert!(!mission.loss_matches(1, 16, 1));
+        assert!(!mission.loss_matches(2, 16, 1));
     }
 }

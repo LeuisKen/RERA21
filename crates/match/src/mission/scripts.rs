@@ -7,8 +7,8 @@ mod objectives;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use rera21_sim::battle::{
-    Battle, KIND_BASE, KIND_INFANTRY, KIND_TANK, SIDE_ALLY, SIDE_ENEMY, SIDE_NEUTRAL, SIDE_PLAYER,
-    TICKS_PER_SECOND,
+    Battle, CampaignEvent, KIND_BASE, KIND_INFANTRY, KIND_TANK, SIDE_ALLY, SIDE_ENEMY,
+    SIDE_NEUTRAL, SIDE_PLAYER, TICKS_PER_SECOND,
 };
 
 const MAX_SCRIPT_SLOTS: usize = 50;
@@ -1595,8 +1595,17 @@ impl Teams {
                     // scenario_transfer clears stale orders; do not detach script binding.
                     let transferred = battle.scenario_transfer(&ids, new_side);
                     for &id in &transferred {
+                        // OwnerChanged only when a prior House was registered and differs.
+                        let differed = fx
+                            .owner_by_unit
+                            .get(&id)
+                            .copied()
+                            .is_some_and(|old| old != slot);
                         // Owner register without detach_orders (keeps script binding).
                         fx.owner_by_unit.insert(id, slot);
+                        if differed {
+                            battle.record_campaign_event(CampaignEvent::OwnerChanged { id });
+                        }
                     }
                     if !transferred.is_empty() {
                         if let Some(g) = self.groups.get_mut(&group_id) {
@@ -3244,6 +3253,156 @@ mod tests {
         assert!(!teams.busy(1), "guard end must release binding");
         assert!(!teams.groups.contains_key(&group));
         assert_eq!(owner_by_unit.get(&1), Some(&0));
+    }
+
+    #[test]
+    fn change_house_owner_changed_only_for_known_different_house() {
+        let secs = sections(&[
+            ("ScriptTypes", &[("0", "sc")]),
+            // ChangeHouse → Cuba, then set local so the line advances.
+            ("sc", &[("0", "20,2"), ("1", "39,4")]),
+            ("TeamTypes", &[("0", "tm")]),
+            ("tm", &[("Script", "sc")]),
+        ]);
+        let mut teams = Teams::new(&secs);
+        let mut house_by_id = HashMap::new();
+        house_by_id.insert(1, "SOVIETS".into());
+        house_by_id.insert(2, "CUBA".into());
+        let mut house_pop_index = HashMap::new();
+        house_pop_index.insert("SOVIETS".into(), 0);
+        house_pop_index.insert("CUBA".into(), 1);
+        let player_keys = HashSet::new();
+        let ally_keys = HashSet::new();
+
+        let group = teams.start("tm", SIDE_ENEMY);
+        let mut battle = campaign_battle(vec![
+            unit(1, SIDE_ENEMY, KIND_INFANTRY, 4, 4),
+            unit(2, SIDE_ENEMY, KIND_INFANTRY, 5, 5),
+            unit(3, SIDE_ENEMY, KIND_INFANTRY, 6, 6),
+        ]);
+        teams.attach(group, 1);
+        teams.attach(group, 2);
+        teams.attach(group, 3);
+
+        let mut owner_by_unit = HashMap::new();
+        // 1 Soviets→Cuba emits; 2 already Cuba skips; 3 unregistered transfers without event.
+        owner_by_unit.insert(1, 0);
+        owner_by_unit.insert(2, 1);
+        let mut flashes = super::super::flashes::Flashes::new();
+        let mut cues = Vec::new();
+        let mut cue_seq = 0u32;
+        let mut locals = HashMap::new();
+        {
+            let mut fx = ScriptFx {
+                owner_by_unit: &mut owner_by_unit,
+                flashes: &mut flashes,
+                cues: &mut cues,
+                cue_seq: &mut cue_seq,
+                tick: battle.tick_count(),
+                house_by_id: &house_by_id,
+                house_pop_index: &house_pop_index,
+                player_keys: &player_keys,
+                ally_keys: &ally_keys,
+                deploy: None,
+            };
+            run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
+        };
+
+        assert_eq!(owner_by_unit.get(&1), Some(&1));
+        assert_eq!(owner_by_unit.get(&2), Some(&1));
+        assert_eq!(owner_by_unit.get(&3), Some(&1));
+        assert_eq!(
+            battle.campaign_events(),
+            &[CampaignEvent::OwnerChanged { id: 1 }],
+            "only prior different House emits OwnerChanged"
+        );
+        assert_eq!(locals.get(&4), Some(&true));
+
+        // Same-owner / invalid house paths must stay silent.
+        battle.clear_campaign_events();
+        let secs2 = sections(&[
+            ("ScriptTypes", &[("0", "sc2")]),
+            ("sc2", &[("0", "20,2"), ("1", "20,99"), ("2", "39,8")]),
+            ("TeamTypes", &[("0", "tm2")]),
+            ("tm2", &[("Script", "sc2")]),
+        ]);
+        let mut teams2 = Teams::new(&secs2);
+        let g2 = teams2.start("tm2", SIDE_ENEMY);
+        teams2.attach(g2, 1);
+        let mut locals2 = HashMap::new();
+        {
+            let mut fx = ScriptFx {
+                owner_by_unit: &mut owner_by_unit,
+                flashes: &mut flashes,
+                cues: &mut cues,
+                cue_seq: &mut cue_seq,
+                tick: battle.tick_count(),
+                house_by_id: &house_by_id,
+                house_pop_index: &house_pop_index,
+                player_keys: &player_keys,
+                ally_keys: &ally_keys,
+                deploy: None,
+            };
+            run_fx(&mut teams2, &mut battle, &mut locals2, &mut fx);
+        };
+        assert!(
+            battle.campaign_events().is_empty(),
+            "same house and invalid resolve must not emit OwnerChanged"
+        );
+        assert_eq!(locals2.get(&8), Some(&true));
+    }
+
+    #[test]
+    fn change_house_owner_changed_absent_when_campaign_off() {
+        let secs = sections(&[
+            ("ScriptTypes", &[("0", "sc")]),
+            ("sc", &[("0", "20,2"), ("1", "39,1")]),
+            ("TeamTypes", &[("0", "tm")]),
+            ("tm", &[("Script", "sc")]),
+        ]);
+        let mut teams = Teams::new(&secs);
+        let mut house_by_id = HashMap::new();
+        house_by_id.insert(2, "CUBA".into());
+        let mut house_pop_index = HashMap::new();
+        house_pop_index.insert("SOVIETS".into(), 0);
+        house_pop_index.insert("CUBA".into(), 1);
+        let player_keys = HashSet::new();
+        let ally_keys = HashSet::new();
+
+        let group = teams.start("tm", SIDE_ENEMY);
+        // Campaign flag off: scenario_transfer no-ops; no OwnerChanged.
+        let mut battle = Battle::new(
+            40,
+            40,
+            vec![unit(1, SIDE_ENEMY, KIND_INFANTRY, 4, 4)],
+            vec![false; 40 * 40],
+        );
+        teams.attach(group, 1);
+        let mut owner_by_unit = HashMap::new();
+        owner_by_unit.insert(1, 0);
+        let mut flashes = super::super::flashes::Flashes::new();
+        let mut cues = Vec::new();
+        let mut cue_seq = 0u32;
+        let mut locals = HashMap::new();
+        {
+            let mut fx = ScriptFx {
+                owner_by_unit: &mut owner_by_unit,
+                flashes: &mut flashes,
+                cues: &mut cues,
+                cue_seq: &mut cue_seq,
+                tick: battle.tick_count(),
+                house_by_id: &house_by_id,
+                house_pop_index: &house_pop_index,
+                player_keys: &player_keys,
+                ally_keys: &ally_keys,
+                deploy: None,
+            };
+            run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
+        };
+        assert!(battle.campaign_events().is_empty());
+        // Transfer failed → owner table unchanged; script still advanced.
+        assert_eq!(owner_by_unit.get(&1), Some(&0));
+        assert_eq!(locals.get(&1), Some(&true));
     }
 
     #[test]

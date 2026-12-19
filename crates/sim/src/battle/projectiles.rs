@@ -512,6 +512,14 @@ impl Battle {
             let after = self.units[vi].hp;
             // Campaign only: real HP drop before cull (incl. splash kills). Non-campaign skips.
             self.push_campaign_health_change(victim_id, vi, before, after, true);
+            // First living→dead combat kill only; attacker is flight firer (splash included).
+            // Mutual exclusion: already-dead victims skipped above; non-lethal skips here.
+            if before > 0 && after <= 0 {
+                self.record_campaign_event(super::CampaignEvent::Destroyed {
+                    id: victim_id,
+                    attacker: flight.from_id,
+                });
+            }
             if victim_id == flight.to_id {
                 primary_hurt = true;
                 // Friendly fire (affects_allies / allied firer) must not arm player retaliate.
@@ -893,8 +901,8 @@ fn isqrt_u64(n: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::super::{
-        KIND_INFANTRY, KIND_TANK, Order, SIDE_ALLY, SIDE_ENEMY, SIDE_PLAYER, TARGETS_AIR,
-        TARGETS_ALL, TARGETS_GROUND, Unit, UnitSpec, default_hp,
+        CampaignEvent, KIND_INFANTRY, KIND_TANK, Order, SIDE_ALLY, SIDE_ENEMY, SIDE_PLAYER,
+        TARGETS_AIR, TARGETS_ALL, TARGETS_GROUND, Unit, UnitSpec, default_hp,
     };
     use super::*;
     use alloc::vec;
@@ -2056,5 +2064,269 @@ mod tests {
             "pre-clear combat must not replay next tick"
         );
         assert!(b.projectiles.health_pending.is_empty());
+    }
+
+    #[test]
+    fn campaign_destroyed_records_direct_kill_with_flight_firer() {
+        let mut b = Battle::new(
+            4,
+            1,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 0, 0),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 1, 0),
+                u(9, SIDE_PLAYER, KIND_INFANTRY, 3, 0),
+            ],
+            open_map(4, 1),
+        );
+        b.set_campaign(true);
+        assert!(b.configure(1, gunner(50, 9)));
+        assert!(b.configure(2, unarmed()));
+        assert!(b.configure(9, unarmed()));
+        assert!(b.configure_ballistics(
+            1,
+            instant_burst(1, [0; 7], *b"KILL1\0\0\0\0\0\0\0\0\0\0\0"),
+            Ballistics::default(),
+        ));
+        let ti = ai(&b, 2);
+        b.units[ti].hp = 40;
+        b.attack(&[1], 2);
+        b.tick();
+        assert!(b.index_of(2).is_none());
+        assert_eq!(
+            b.campaign_events(),
+            &[CampaignEvent::Destroyed { id: 2, attacker: 1 }]
+        );
+        assert_eq!(b.hits().len(), 1);
+        assert_eq!(b.hits()[0].from, 1);
+        assert_eq!(b.hits()[0].to, 2);
+        // Observer clear reuses capacity; next non-lethal must not resurrect Destroyed.
+        b.clear_campaign_events();
+        assert!(b.campaign_events().is_empty());
+    }
+
+    #[test]
+    fn campaign_destroyed_splash_uses_firer_not_aim_or_nearest() {
+        let mut b = Battle::new(
+            6,
+            1,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 0, 0),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 2, 0),
+                u(3, SIDE_ENEMY, KIND_INFANTRY, 3, 0),
+                u(9, SIDE_PLAYER, KIND_INFANTRY, 5, 0),
+            ],
+            open_map(6, 1),
+        );
+        b.set_campaign(true);
+        assert!(b.configure(1, splash_spec(50, TARGETS_ALL)));
+        assert!(b.configure(2, unarmed()));
+        assert!(b.configure(3, unarmed()));
+        assert!(b.configure(9, unarmed()));
+        assert!(b.configure_ballistics(1, splash_ballistics(512), Ballistics::default()));
+        let g = ai(&b, 2);
+        let near = ai(&b, 3);
+        b.units[g].hp = 40;
+        b.units[near].hp = 40;
+        b.attack(&[1], 2);
+        b.tick();
+        // Primary + splash victim both die; attacker is flight.from_id for both.
+        assert_eq!(
+            b.campaign_events(),
+            &[
+                CampaignEvent::Destroyed { id: 2, attacker: 1 },
+                CampaignEvent::Destroyed { id: 3, attacker: 1 },
+            ]
+        );
+        assert!(b.index_of(2).is_none());
+        assert!(b.index_of(3).is_none());
+        assert_eq!(b.hits().len(), 2);
+        assert!(b.hits().iter().all(|s| s.from == 1));
+    }
+
+    #[test]
+    fn campaign_destroyed_skips_nonlethal_then_records_once_on_death() {
+        let mut b = Battle::new(
+            4,
+            1,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 0, 0),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 1, 0),
+                u(9, SIDE_PLAYER, KIND_INFANTRY, 3, 0),
+            ],
+            open_map(4, 1),
+        );
+        b.set_campaign(true);
+        assert!(b.configure(1, gunner(10, 1)));
+        assert!(b.configure(2, unarmed()));
+        assert!(b.configure(9, unarmed()));
+        assert!(b.configure_ballistics(
+            1,
+            instant_burst(1, [0; 7], *b"WOUND\0\0\0\0\0\0\0\0\0\0\0"),
+            Ballistics::default(),
+        ));
+        let ti = ai(&b, 2);
+        b.units[ti].hp = 25;
+        b.attack(&[1], 2);
+
+        b.tick();
+        assert_eq!(hp(&b, 2), 15);
+        assert!(
+            b.campaign_events().is_empty(),
+            "non-lethal must not raise Destroyed"
+        );
+        assert_eq!(b.campaign_health_changes().len(), 1);
+
+        b.tick();
+        assert_eq!(hp(&b, 2), 5);
+        assert!(b.campaign_events().is_empty());
+
+        b.tick();
+        assert!(b.index_of(2).is_none());
+        assert_eq!(
+            b.campaign_events(),
+            &[CampaignEvent::Destroyed { id: 2, attacker: 1 }],
+            "exactly one Destroyed on first living→dead"
+        );
+
+        // Idle firer: no duplicate Destroyed after cull.
+        let fi = ai(&b, 1);
+        b.agents[fi].order = Order::Idle;
+        b.tick();
+        assert_eq!(
+            b.campaign_events().len(),
+            1,
+            "Destroyed accumulates until observer clear; no duplicate kill"
+        );
+    }
+
+    #[test]
+    fn campaign_destroyed_splash_lethal_and_survive_once_each() {
+        let mut b = Battle::new(
+            6,
+            1,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 0, 0),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 2, 0),
+                u(3, SIDE_ENEMY, KIND_INFANTRY, 2, 0),
+                u(9, SIDE_PLAYER, KIND_INFANTRY, 5, 0),
+            ],
+            open_map(6, 1),
+        );
+        b.set_campaign(true);
+        assert!(b.set_mobility(3, MOBILITY_FLY));
+        assert!(b.configure(1, splash_spec(50, TARGETS_ALL)));
+        assert!(b.configure(2, unarmed()));
+        assert!(b.configure(3, unarmed()));
+        assert!(b.configure(9, unarmed()));
+        assert!(b.configure_ballistics(1, splash_ballistics(512), Ballistics::default()));
+        let g = ai(&b, 2);
+        let a = ai(&b, 3);
+        b.units[g].hp = 40;
+        b.units[a].hp = 200;
+        b.attack(&[1], 2);
+        b.tick();
+        assert_eq!(
+            b.campaign_events(),
+            &[CampaignEvent::Destroyed { id: 2, attacker: 1 }],
+            "survivor must not get Destroyed"
+        );
+        assert!(b.index_of(2).is_none());
+        assert_eq!(hp(&b, 3), 150);
+        assert_eq!(b.hits().len(), 2);
+        assert_eq!(b.campaign_health_changes().len(), 2);
+    }
+
+    #[test]
+    fn non_campaign_combat_creates_no_destroyed_events() {
+        let mut b = Battle::new(
+            4,
+            1,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 0, 0),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 1, 0),
+            ],
+            open_map(4, 1),
+        );
+        assert!(b.configure(1, gunner(50, 9)));
+        assert!(b.configure(2, unarmed()));
+        assert!(b.configure_ballistics(
+            1,
+            instant_burst(1, [0; 7], *b"NOCD\0\0\0\0\0\0\0\0\0\0\0\0"),
+            Ballistics::default(),
+        ));
+        let ti = ai(&b, 2);
+        b.units[ti].hp = 40;
+        b.attack(&[1], 2);
+        b.tick();
+        assert!(b.index_of(2).is_none(), "lethal still culls");
+        assert_eq!(b.hits().len(), 1);
+        assert!(
+            b.campaign_events().is_empty(),
+            "non-campaign must not record Destroyed"
+        );
+    }
+
+    #[test]
+    fn campaign_destroyed_mutual_exclusion_same_victim_one_event() {
+        // Two instant splash firers aimed so both wound the same low-HP victim
+        // in one tick via fire_shot; only the first lethal application records.
+        let mut b = Battle::new(
+            6,
+            1,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 0, 0),
+                u(4, SIDE_PLAYER, KIND_TANK, 5, 0),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 2, 0),
+                u(9, SIDE_PLAYER, KIND_INFANTRY, 4, 0),
+            ],
+            open_map(6, 1),
+        );
+        b.set_campaign(true);
+        assert!(b.configure(1, splash_spec(50, TARGETS_ALL)));
+        assert!(b.configure(4, splash_spec(50, TARGETS_ALL)));
+        assert!(b.configure(2, unarmed()));
+        assert!(b.configure(9, unarmed()));
+        assert!(b.configure_ballistics(1, splash_ballistics(512), Ballistics::default()));
+        assert!(b.configure_ballistics(4, splash_ballistics(512), Ballistics::default()));
+        let ei = ai(&b, 2);
+        b.units[ei].hp = 30;
+        b.shot_buf.push(Shot {
+            from: 1,
+            to: 2,
+            x: 0,
+            y: 0,
+            tx: 2,
+            ty: 0,
+            tick: 0,
+            flight: 0,
+            style: 0,
+            anim: [0; 16],
+        });
+        b.shot_buf.push(Shot {
+            from: 4,
+            to: 2,
+            x: 5,
+            y: 0,
+            tx: 2,
+            ty: 0,
+            tick: 0,
+            flight: 0,
+            style: 0,
+            anim: [0; 16],
+        });
+        assert!(b.fire_shot(0, ai(&b, 1), ei));
+        // Victim already dead: second shot must not fire or re-record.
+        assert!(!b.fire_shot(1, ai(&b, 4), ei));
+        assert_eq!(
+            b.campaign_events(),
+            &[CampaignEvent::Destroyed { id: 2, attacker: 1 }]
+        );
+        assert_eq!(
+            b.campaign_events()
+                .iter()
+                .filter(|e| matches!(e, CampaignEvent::Destroyed { id: 2, .. }))
+                .count(),
+            1
+        );
     }
 }

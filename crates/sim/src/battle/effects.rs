@@ -30,7 +30,11 @@ impl Battle {
         self.order_ids.dedup();
         let doomed = core::mem::take(&mut self.order_ids);
         // Listed limbo passengers are removed without restoring or touching the carrier.
-        let _ = self.scenario_cargo(ids, None);
+        // Source-free Destroyed (attacker 0) — never invent a firer for script kill.
+        let cargo_hit = self.scenario_cargo(ids, None);
+        for &id in &cargo_hit {
+            self.record_campaign_event(super::CampaignEvent::Destroyed { id, attacker: 0 });
+        }
         if doomed.is_empty() {
             return;
         }
@@ -116,14 +120,16 @@ impl Battle {
         }
         let id = self.units[ui].id;
         let before = self.units[ui].hp;
-        self.units[ui].hp = self.units[ui].hp.saturating_sub(amount);
-        let after = self.units[ui].hp;
+        let after = before.saturating_sub(amount);
         // Script damage is attacker-less (`is_combat=false`); defer to pending so
         // post-observe calls survive until the next advance_projectiles cleanup.
         self.push_campaign_health_change(id, ui, before, after, false);
-        if self.units[ui].hp > 0 {
+        if after > 0 {
+            self.units[ui].hp = after;
             return;
         }
+        // Lethal: keep the unit living for kill_scenario_ids. Zeroing HP first would
+        // skip occupancy clear + unsourced Destroyed (attacker 0) inside that path.
         self.kill_scenario_ids(&[id]);
     }
 
@@ -471,9 +477,14 @@ impl Battle {
             let Some(i) = self.index_of(id) else {
                 continue;
             };
+            if self.units[i].hp <= 0 {
+                continue;
+            }
             self.clear_scenario_orders(i);
             self.occ_clear_unit_cells(i);
             self.units[i].hp = 0;
+            // Script / cell-damage kill has no firer — attacker 0 raises 29/48, not 7.
+            self.record_campaign_event(super::CampaignEvent::Destroyed { id, attacker: 0 });
         }
         self.release_lost_control();
         self.cull_passengers();
@@ -502,9 +513,9 @@ fn transfer_side_ok(side: u8) -> bool {
 #[cfg(test)]
 mod tests {
     use super::super::{
-        KIND_BASE, KIND_INFANTRY, KIND_TANK, MOBILITY_AMPHIBIOUS, MOBILITY_FLY, MOBILITY_LAND,
-        MOBILITY_WATER, Order, SIDE_ALLY, SIDE_ENEMY, SIDE_NEUTRAL, SIDE_PLAYER, Special, Unit,
-        UnitSpec, default_hp,
+        CampaignEvent, KIND_BASE, KIND_INFANTRY, KIND_TANK, MOBILITY_AMPHIBIOUS, MOBILITY_FLY,
+        MOBILITY_LAND, MOBILITY_WATER, Order, SIDE_ALLY, SIDE_ENEMY, SIDE_NEUTRAL, SIDE_PLAYER,
+        Special, Unit, UnitSpec, default_hp,
     };
     use crate::battle::Battle;
     use alloc::vec;
@@ -906,6 +917,83 @@ mod tests {
         b.scenario_damage(1, 0, 40);
         assert_eq!(b.units[b.index_of(1).unwrap()].hp, before);
         assert!(b.campaign_health_changes().is_empty());
+    }
+
+    #[test]
+    fn scenario_damage_lethal_records_unsourced_destroyed_and_frees_cell() {
+        let mut b = Battle::new(
+            6,
+            2,
+            vec![
+                u(1, SIDE_ENEMY, KIND_INFANTRY, 1, 0),
+                u(2, SIDE_PLAYER, KIND_INFANTRY, 5, 0),
+            ],
+            open_map(6, 2),
+        );
+        b.set_campaign(true);
+        let before = b.units[b.index_of(1).unwrap()].hp;
+        b.clear_campaign_events();
+
+        // Non-lethal: HP drops, no Destroyed / Deleted.
+        b.scenario_damage(1, 0, 40);
+        assert_eq!(b.units[b.index_of(1).unwrap()].hp, before - 40);
+        assert!(b.campaign_events().is_empty());
+
+        b.clear_campaign_events();
+        b.scenario_damage(1, 0, 10_000);
+        assert_eq!(
+            b.campaign_events(),
+            &[CampaignEvent::Destroyed { id: 1, attacker: 0 }],
+            "script cell kill is unsourced Destroyed, never Deleted"
+        );
+        assert!(
+            !b.campaign_events()
+                .iter()
+                .any(|e| matches!(e, CampaignEvent::Deleted { .. }))
+        );
+        assert!(b.index_of(1).is_none());
+        assert!(b.shots().is_empty());
+        assert!(b.hits().is_empty());
+        // Occupancy released so a new unit can enter the same cell.
+        assert!(b.reinforce(u(9, SIDE_PLAYER, KIND_INFANTRY, 1, 0)));
+    }
+
+    #[test]
+    fn scenario_damage_lethal_building_clears_footprint_and_events_once() {
+        let mut b = Battle::new(
+            6,
+            2,
+            vec![
+                u(2, SIDE_ENEMY, KIND_BASE, 3, 0),
+                u(7, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+            ],
+            open_map(6, 2),
+        );
+        b.set_campaign(true);
+        assert!(b.reserve_structure(2, 2, 1));
+        b.clear_campaign_events();
+
+        // Hit via covered footprint cell (4,0), not only the anchor.
+        b.scenario_damage(4, 0, 10_000);
+        assert_eq!(
+            b.campaign_events(),
+            &[CampaignEvent::Destroyed { id: 2, attacker: 0 }]
+        );
+        assert_eq!(
+            b.campaign_events()
+                .iter()
+                .filter(|e| matches!(e, CampaignEvent::Destroyed { id: 2, .. }))
+                .count(),
+            1,
+            "one lethal application records Destroyed once"
+        );
+        assert!(b.index_of(2).is_none());
+        assert!(!b.building_covers(2, 3, 0));
+        assert!(!b.building_covers(2, 4, 0));
+        // Both footprint cells free after prune.
+        // reinforce_as requires fresh ids strictly above living max (here 7).
+        assert!(b.reinforce(u(8, SIDE_PLAYER, KIND_INFANTRY, 3, 0)));
+        assert!(b.reinforce(u(9, SIDE_PLAYER, KIND_INFANTRY, 4, 0)));
     }
 
     #[test]
@@ -1615,5 +1703,74 @@ mod tests {
             b.index_of(4).is_some_and(|i| b.units[i].hp > 0),
             "other combatant spared"
         );
+    }
+
+    #[test]
+    fn scenario_destroy_records_unsourced_destroyed_for_unit_and_cargo() {
+        use super::super::CampaignEvent;
+        let mut b = Battle::new(
+            6,
+            3,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                u(3, SIDE_PLAYER, KIND_TANK, 1, 2),
+                u(5, SIDE_ENEMY, KIND_BASE, 4, 1),
+                u(9, SIDE_ENEMY, KIND_INFANTRY, 5, 2),
+            ],
+            open_map(6, 3),
+        );
+        b.set_campaign(true);
+        assert!(b.board(&[(1, 1)], 3, 4, 1));
+        b.clear_campaign_events();
+
+        b.scenario_destroy(&[3, 5]);
+        assert_eq!(
+            b.campaign_events(),
+            &[
+                CampaignEvent::Destroyed { id: 3, attacker: 0 },
+                CampaignEvent::Destroyed { id: 5, attacker: 0 },
+                CampaignEvent::Destroyed { id: 1, attacker: 0 },
+            ],
+            "script kill is unsourced; passenger inherits carrier attacker 0"
+        );
+        assert!(b.index_of(1).is_none());
+        assert!(b.index_of(3).is_none());
+        assert!(b.index_of(5).is_none());
+
+        // Non-campaign must not grow the buffer.
+        let mut plain = Battle::new(
+            3,
+            1,
+            vec![u(7, SIDE_ENEMY, KIND_INFANTRY, 0, 0)],
+            open_map(3, 1),
+        );
+        plain.scenario_destroy(&[7]);
+        assert!(plain.campaign_events().is_empty());
+        assert!(plain.index_of(7).is_some());
+    }
+
+    #[test]
+    fn scenario_destroy_listed_passenger_only_is_unsourced() {
+        use super::super::CampaignEvent;
+        let mut b = Battle::new(
+            5,
+            3,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                u(2, SIDE_PLAYER, KIND_INFANTRY, 2, 1),
+                u(3, SIDE_PLAYER, KIND_TANK, 1, 2),
+            ],
+            open_map(5, 3),
+        );
+        b.set_campaign(true);
+        assert!(b.board(&[(1, 1), (2, 1)], 3, 5, 1));
+        b.clear_campaign_events();
+        b.scenario_destroy(&[1]);
+        assert_eq!(
+            b.campaign_events(),
+            &[CampaignEvent::Destroyed { id: 1, attacker: 0 }]
+        );
+        assert!(b.is_carried(2));
+        assert!(b.index_of(3).is_some_and(|i| b.units[i].hp > 0));
     }
 }

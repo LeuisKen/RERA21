@@ -764,6 +764,25 @@ impl Mission {
         self.owner_by_unit.insert(id, idx);
     }
 
+    /// Whether a permanent house change should raise `OwnerChanged`.
+    ///
+    /// True only when `id` already has a registered House and `new_owner` resolves
+    /// to a different normalized House slot (aliases of the same house do not).
+    /// Unregistered old owners or empty / unknown new names yield false (no event).
+    pub(crate) fn known_owner_differs(&self, id: u32, new_owner: &str) -> bool {
+        let new = new_owner.trim();
+        if new.is_empty() || is_none(new) {
+            return false;
+        }
+        let Some(&old_slot) = self.owner_by_unit.get(&id) else {
+            return false;
+        };
+        let Some(&new_slot) = self.house_pop_index.get(&normalize(new)) else {
+            return false;
+        };
+        old_slot != new_slot
+    }
+
     /// Refresh per-house living counts and player credits before `advance`.
     ///
     /// Unregistered side-0 units default to `Basic.Player`. Other sides are
@@ -4230,9 +4249,10 @@ mod tests {
         mission.register_owner(10, "Greece");
 
         let living = vec![pop_unit(10, SIDE_PLAYER, KIND_BASE, 800)];
-        let battle_live = rera21_sim::battle::Battle::new(4, 4, living.clone(), vec![false; 16]);
+        let mut battle = rera21_sim::battle::Battle::new(4, 4, living.clone(), vec![false; 16]);
+        battle.set_campaign(true);
         mission.observe_population(&living, 0);
-        mission.observe_world(&battle_live, |id| {
+        mission.observe_world(&battle, |id| {
             if id == 10 {
                 Some(("FACT", false))
             } else {
@@ -4241,11 +4261,22 @@ mod tests {
         });
         assert!(mission.advance(0).is_empty());
         assert_eq!(mission.status().winner, None);
+        battle.clear_campaign_events();
 
-        // Cull the tagged FACT: state poll and discrete destroy both become true.
-        let battle_gone = rera21_sim::battle::Battle::new(4, 4, Vec::new(), vec![false; 16]);
+        // Real script destroy: unsourced Destroyed raises 48; absence alone would not.
+        battle.scenario_destroy(&[10]);
+        assert!(
+            battle.campaign_events().iter().any(|e| matches!(
+                e,
+                rera21_sim::battle::CampaignEvent::Destroyed {
+                    id: 10,
+                    attacker: 0
+                }
+            )),
+            "scenario_destroy must record unsourced Destroyed"
+        );
         mission.observe_population(&[], 0);
-        mission.observe_world(&battle_gone, |_| None);
+        mission.observe_world(&battle, |_| None);
         let _ = mission.advance(1);
         assert_eq!(
             mission.status().winner,
@@ -5521,5 +5552,45 @@ mod tests {
         mission.register_owner(1, "Soviets");
         mission.tick_teams_with_deploy(&mut battle, None);
         assert_eq!(battle.garrison_target_of(1), Some(10));
+    }
+
+    #[test]
+    fn known_owner_differs_requires_registered_houses() {
+        let secs = sections(&[
+            ("Basic", &[("Player", "Greece")]),
+            ("Greece", &[("Country", "Greeks"), ("Allies", "Greece")]),
+            ("Soviets", &[("Country", "Russians"), ("Allies", "Soviets")]),
+            ("Houses", &[("0", "Greece"), ("1", "Soviets")]),
+            ("Waypoints", &[("0", "1001")]),
+            ("TaskForces", &[("0", "tf")]),
+            ("tf", &[("0", "1,E1")]),
+            ("TeamTypes", &[("0", "tm")]),
+            (
+                "tm",
+                &[("House", "Greece"), ("TaskForce", "tf"), ("Waypoint", "A")],
+            ),
+            ("Tags", &[("t", "0,n,trig")]),
+            ("Triggers", &[("trig", "Greece,<none>,n,0,1,1,1,0")]),
+            ("Events", &[("trig", "1,8,0,0")]),
+            ("Actions", &[("trig", "1,8,0,0,0,0,0,0,A")]),
+        ]);
+        let mut mission = Mission::new(&secs);
+        assert!(
+            !mission.known_owner_differs(1, "Soviets"),
+            "unregistered old owner"
+        );
+        mission.register_owner(1, "Greece");
+        assert!(!mission.known_owner_differs(1, ""));
+        assert!(!mission.known_owner_differs(1, "<none>"));
+        assert!(
+            !mission.known_owner_differs(1, "UnknownHouse"),
+            "invalid new name"
+        );
+        assert!(
+            !mission.known_owner_differs(1, "Greeks"),
+            "alias of the same house is not a change"
+        );
+        assert!(mission.known_owner_differs(1, "Soviets"));
+        assert!(mission.known_owner_differs(1, "soviets"));
     }
 }

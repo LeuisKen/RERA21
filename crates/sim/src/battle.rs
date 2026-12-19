@@ -482,6 +482,25 @@ const fn kind_stats(kind: u8) -> KindStats {
     }
 }
 
+/// Campaign object-lifecycle observations for trigger / script consumers.
+/// Recorded only while [`Battle::set_campaign`] is enabled; observer clears explicitly.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CampaignEvent {
+    /// Unit entered a building / object (`target` = building, `actor` = entrant).
+    Enter { target: u32, actor: u32 },
+    /// Unit consumed (engineer capture, etc.) — not ordinary combat death.
+    Consumed { id: u32 },
+    /// Permanent house / side ownership changed.
+    OwnerChanged { id: u32 },
+    /// Building sell completed.
+    Sold { id: u32 },
+    /// Silent script removal (not combat destroy).
+    Deleted { id: u32 },
+    /// Real destroy pulse. Non-zero `attacker` is a sourced combat kill (event 7);
+    /// `attacker == 0` is source-free removal (events 29 / 48 only — never invent a firer).
+    Destroyed { id: u32, attacker: u32 },
+}
+
 /// Row-major grid battle. Heat-path buffers are reused across ticks.
 pub struct Battle {
     width: i32,
@@ -499,6 +518,8 @@ pub struct Battle {
     winner: Option<u8>,
     /// Campaign / story mission: no auto-win, side-2 allies, periodic enemy push.
     campaign: bool,
+    /// Campaign lifecycle events for the current observe window. Empty when not campaign.
+    campaign_events: Vec<CampaignEvent>,
     /// Match-hosted skirmish end: `refresh_winner` stays off; only [`Battle::finish_skirmish`].
     skirmish_end_managed: bool,
     /// Skirmish hold/defend AI (local fire + delayed map chase). Off by default.
@@ -585,6 +606,7 @@ impl Battle {
             tick: 0,
             winner: None,
             campaign: false,
+            campaign_events: Vec::new(),
             skirmish_end_managed: false,
             base_ai: false,
             strict_garrison: false,
@@ -705,13 +727,35 @@ impl Battle {
 
     /// Enable or disable campaign rules. Enabling clears an auto-win from a
     /// player-less setup and disables further automatic winner detection.
+    /// Mode switches clear the campaign event buffer (capacity reused).
     pub fn set_campaign(&mut self, enabled: bool) {
         self.campaign = enabled;
+        self.campaign_events.clear();
         if enabled {
             self.winner = None;
         } else {
             self.refresh_winner();
         }
+    }
+
+    /// Readable campaign lifecycle events for the current observe window.
+    /// Non-campaign battles keep this empty (no growth).
+    pub fn campaign_events(&self) -> &[CampaignEvent] {
+        &self.campaign_events
+    }
+
+    /// Drop observed campaign events while retaining buffer capacity.
+    /// Does not run every tick — the consumer calls this after observing.
+    pub fn clear_campaign_events(&mut self) {
+        self.campaign_events.clear();
+    }
+
+    /// Append one campaign lifecycle event. No-op when not in campaign mode.
+    pub fn record_campaign_event(&mut self, event: CampaignEvent) {
+        if !self.campaign {
+            return;
+        }
+        self.campaign_events.push(event);
     }
 
     /// Enable skirmish base defense / delayed map aggression. Default `false`.
@@ -5231,5 +5275,112 @@ mod tests {
         assert!(b.order_idle(1), "bare sim must not auto re-lock Guard");
         assert!(b.shots().is_empty());
         assert_eq!(b.units().iter().find(|u| u.id == 2).unwrap().hp, hp0);
+    }
+
+    #[test]
+    fn campaign_events_new_clear_mode_switch_and_manual_order() {
+        let mut b = Battle::new(
+            4,
+            1,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 3, 0),
+            ],
+            open_map(4, 1),
+        );
+        assert!(
+            b.campaign_events().is_empty(),
+            "new battle starts with no campaign events"
+        );
+        b.record_campaign_event(CampaignEvent::Sold { id: 9 });
+        assert!(
+            b.campaign_events().is_empty(),
+            "non-campaign must not grow the buffer"
+        );
+
+        b.set_campaign(true);
+        assert!(b.campaign_events().is_empty());
+        b.record_campaign_event(CampaignEvent::Sold { id: 2 });
+        b.record_campaign_event(CampaignEvent::Destroyed { id: 2, attacker: 1 });
+        assert_eq!(
+            b.campaign_events(),
+            &[
+                CampaignEvent::Sold { id: 2 },
+                CampaignEvent::Destroyed { id: 2, attacker: 1 },
+            ]
+        );
+        b.clear_campaign_events();
+        assert!(b.campaign_events().is_empty());
+        // Capacity reuse: more records after clear keep order.
+        b.record_campaign_event(CampaignEvent::Deleted { id: 2 });
+        assert_eq!(b.campaign_events(), &[CampaignEvent::Deleted { id: 2 }]);
+
+        b.set_campaign(false);
+        assert!(
+            b.campaign_events().is_empty(),
+            "disabling campaign clears the observe buffer"
+        );
+        b.record_campaign_event(CampaignEvent::Deleted { id: 1 });
+        assert!(b.campaign_events().is_empty());
+        b.set_campaign(true);
+        assert!(
+            b.campaign_events().is_empty(),
+            "enabling campaign also clears"
+        );
+    }
+
+    #[test]
+    fn campaign_events_capture_then_script_delete_chain() {
+        let mut b = Battle::new(
+            8,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                u(2, SIDE_ENEMY, KIND_BASE, 2, 1),
+                u(3, SIDE_ENEMY, KIND_INFANTRY, 6, 1),
+            ],
+            open_map(8, 4),
+        );
+        assert!(b.configure_special(
+            1,
+            Special {
+                engineer: true,
+                ..Special::default()
+            }
+        ));
+        assert!(b.configure_special(
+            2,
+            Special {
+                capturable: true,
+                ..Special::default()
+            }
+        ));
+        b.set_campaign(true);
+        assert!(b.capture(1, 2));
+        // Production path: capture resolves on the engineer tick inside `tick`.
+        b.tick();
+        b.script_delete(SIDE_ENEMY, &[3]);
+        assert_eq!(
+            b.campaign_events(),
+            &[
+                CampaignEvent::Enter {
+                    target: 2,
+                    actor: 1
+                },
+                CampaignEvent::Consumed { id: 1 },
+                CampaignEvent::OwnerChanged { id: 2 },
+                CampaignEvent::Deleted { id: 3 },
+            ]
+        );
+        b.clear_campaign_events();
+        assert!(b.campaign_events().is_empty());
+        // Fresh battle has an independent empty buffer.
+        let fresh = Battle::new(
+            2,
+            1,
+            vec![u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0)],
+            open_map(2, 1),
+        );
+        assert!(fresh.campaign_events().is_empty());
     }
 }

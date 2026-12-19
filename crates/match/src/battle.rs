@@ -20,8 +20,8 @@ use factory::Factory;
 use harvest::Harvest;
 use rera21_profiles::classic;
 use rera21_sim::battle::{
-    Battle, KIND_BASE, MOBILITY_FLY, MOBILITY_WATER, Shot, SpinProfile, SpinStage, Unit, UnitSpec,
-    WeaponSpec, default_hp,
+    Battle, CampaignEvent, KIND_BASE, MOBILITY_FLY, MOBILITY_WATER, Shot, SpinProfile, SpinStage,
+    Unit, UnitSpec, WeaponSpec, default_hp,
 };
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -947,6 +947,8 @@ impl BattleSession {
             observe_mission_world(mission, &prepared, rules.as_ref(), &unit_meta);
             mission.observe_types(rules.as_ref(), live_type_ids(prepared.units(), &unit_meta));
             let arrivals = mission.advance(0);
+            // Observe consumed prior-window events; clear before effects may record new ones.
+            prepared.clear_campaign_events();
             let tech_changed = effects::apply(
                 &mut prepared,
                 rules.as_mut(),
@@ -1269,6 +1271,8 @@ impl BattleSession {
         {
             let battle = self.battle.as_mut().expect("checked above");
             let mission = self.mission.as_mut().expect("checked above");
+            // Observe + advance already read this window; clear before effects record anew.
+            battle.clear_campaign_events();
             let tech_changed = effects::apply(
                 battle,
                 self.rules.as_mut(),
@@ -1843,6 +1847,8 @@ impl BattleSession {
         let result = self.factory.sell(battle, rules, &mut self.unit_meta, id);
         match result {
             Ok(()) => {
+                // Player sell success only — never from remove_structure / build rollback.
+                battle.record_campaign_event(CampaignEvent::Sold { id });
                 if let Some(mission) = self.mission.as_mut() {
                     mission.forget_sale(id);
                 }
@@ -10466,6 +10472,146 @@ mod tests {
                 .map(|t| t.tech_level),
             Some(2),
             "unrelated type must keep authored tech level"
+        );
+    }
+
+    #[test]
+    fn campaign_clear_after_observe_preserves_new_sale_and_player_sold() {
+        // Sellable player building + enemy filler so campaign does not auto-end.
+        let rules = json!({
+            "InfantryTypes": [["0", "E1"]],
+            "BuildingTypes": [["0", "PROP"]],
+            "E1": [
+                ["Strength", "100"],
+                ["Speed", "4"],
+                ["Sight", "5"]
+            ],
+            "PROP": [
+                ["Strength", "200"],
+                ["Cost", "400"],
+                ["Sight", "2"]
+            ]
+        });
+        let mut session = BattleSession::new();
+        let body = json!({
+            "op": "start",
+            "profileId": "ra2",
+            "width": 8,
+            "height": 6,
+            "blocked": [],
+            "campaign": true,
+            "rules": rules,
+            "types": { "1": "E1", "2": "E1", "3": "PROP", "4": "PROP" },
+            "owners": { "3": "Greece", "4": "Soviets" },
+            "units": [
+                {"id": 1, "side": 0, "kind": 0, "x": 1, "y": 1, "hp": 100},
+                {"id": 2, "side": 1, "kind": 0, "x": 6, "y": 4, "hp": 100},
+                {"id": 3, "side": 0, "kind": 2, "x": 3, "y": 2, "hp": 200},
+                {"id": 4, "side": 1, "kind": 2, "x": 5, "y": 2, "hp": 200}
+            ],
+            "scenario": {
+                "Basic": [["Player", "Greece"]],
+                "Greece": [["Country", "Greeks"], ["Allies", "Greece"]],
+                "Soviets": [["Country", "Russians"], ["Allies", "Soviets"]],
+                "Houses": [["0", "Greece"], ["1", "Soviets"]]
+            }
+        });
+        assert!(matches!(
+            handle(&mut session, &body),
+            BattleResponse::State { .. }
+        ));
+        // Start observe→advance→clear leaves an empty window before effects/scripts.
+        assert!(
+            session
+                .battle
+                .as_ref()
+                .expect("battle")
+                .campaign_events()
+                .is_empty(),
+            "tick-0 clear must drop observed events before effects"
+        );
+
+        // Failed sell (enemy building) must not record Sold.
+        assert_eq!(
+            handle(&mut session, &json!({"op": "sell", "id": 4})),
+            BattleResponse::error("invalid_target")
+        );
+        assert!(
+            session
+                .battle
+                .as_ref()
+                .expect("battle")
+                .campaign_events()
+                .is_empty(),
+            "failed player sell must not emit Sold"
+        );
+
+        // Successful player sell records Sold once and forgets sale tracking.
+        assert!(matches!(
+            handle(&mut session, &json!({"op": "sell", "id": 3})),
+            BattleResponse::State { .. }
+        ));
+        assert_eq!(
+            session.battle.as_ref().expect("battle").campaign_events(),
+            &[CampaignEvent::Sold { id: 3 }]
+        );
+
+        // Next mission tick observes then clears before effects — Sold must not linger.
+        assert!(matches!(
+            handle(&mut session, &json!({"op": "step", "ticks": 1})),
+            BattleResponse::State { .. }
+        ));
+        assert!(
+            session
+                .battle
+                .as_ref()
+                .expect("battle")
+                .campaign_events()
+                .is_empty(),
+            "apply_mission_tick clear must run after observe, before new effects"
+        );
+    }
+
+    #[test]
+    fn non_campaign_player_sell_does_not_record_sold() {
+        let rules = json!({
+            "InfantryTypes": [["0", "E1"]],
+            "BuildingTypes": [["0", "PROP"]],
+            "E1": [["Strength", "100"], ["Speed", "4"], ["Sight", "5"]],
+            "PROP": [["Strength", "200"], ["Cost", "400"], ["Sight", "2"]]
+        });
+        let mut session = BattleSession::new();
+        let body = json!({
+            "op": "start",
+            "profileId": "ra2",
+            "width": 8,
+            "height": 6,
+            "blocked": [],
+            "campaign": false,
+            "rules": rules,
+            "types": { "1": "E1", "2": "E1", "3": "PROP" },
+            "units": [
+                {"id": 1, "side": 0, "kind": 0, "x": 1, "y": 1, "hp": 100},
+                {"id": 2, "side": 1, "kind": 0, "x": 6, "y": 4, "hp": 100},
+                {"id": 3, "side": 0, "kind": 2, "x": 3, "y": 2, "hp": 200}
+            ]
+        });
+        assert!(matches!(
+            handle(&mut session, &body),
+            BattleResponse::State { .. }
+        ));
+        assert!(matches!(
+            handle(&mut session, &json!({"op": "sell", "id": 3})),
+            BattleResponse::State { .. }
+        ));
+        assert!(
+            session
+                .battle
+                .as_ref()
+                .expect("battle")
+                .campaign_events()
+                .is_empty(),
+            "non-campaign sell must stay silent"
         );
     }
 }

@@ -213,15 +213,26 @@ impl Battle {
             }
             // TODO(compat): baseline skips destroy while invulnerableTrait is active;
             // bridge buildings take cabHutTrait.demolishBridge instead of DeathType.Demolish.
-            let attacker = self.agents[ti].charge_attacker.unwrap_or(0);
+            let attacker = self.agents[ti].charge_attacker;
             let owner = self.agents[ti].charge_owner.unwrap_or(self.units[ti].side);
             self.clear_charge_fields(ti);
+            // Living→dead via fuse; attacker is the charge planter (first wins).
+            // No forged attacker when provenance is missing — Demolition still uses 0.
+            let before = self.units[ti].hp;
             self.units[ti].hp = 0;
             self.demolitions.push(Demolition {
                 target: id,
-                attacker,
+                attacker: attacker.unwrap_or(0),
                 owner,
             });
+            if before > 0 {
+                if let Some(attacker_id) = attacker {
+                    self.record_campaign_event(super::CampaignEvent::Destroyed {
+                        id,
+                        attacker: attacker_id,
+                    });
+                }
+            }
         }
         self.charges.truncate(w);
     }
@@ -255,8 +266,9 @@ impl Battle {
 #[cfg(test)]
 mod tests {
     use super::super::{
-        Demolition, KIND_BASE, KIND_INFANTRY, KIND_TANK, MOBILITY_AMPHIBIOUS, Order, Quarters,
-        SIDE_ALLY, SIDE_ENEMY, SIDE_NEUTRAL, SIDE_PLAYER, Unit, default_hp, maneuvers::Maneuver,
+        CampaignEvent, Demolition, KIND_BASE, KIND_INFANTRY, KIND_TANK, MOBILITY_AMPHIBIOUS, Order,
+        Quarters, SIDE_ALLY, SIDE_ENEMY, SIDE_NEUTRAL, SIDE_PLAYER, Unit, default_hp,
+        maneuvers::Maneuver,
     };
     use super::*;
     use alloc::vec;
@@ -815,5 +827,200 @@ mod tests {
                 owner: SIDE_PLAYER,
             }]
         );
+    }
+
+    #[test]
+    fn campaign_c4_fuse_records_destroyed_with_charge_attacker() {
+        let mut b = Battle::new(
+            6,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                u(2, SIDE_ENEMY, KIND_BASE, 2, 1),
+                u(9, SIDE_PLAYER, KIND_INFANTRY, 5, 1),
+            ],
+            open_map(6, 4),
+        );
+        b.set_campaign(true);
+        assert!(b.configure_c4(1, Some(2), false));
+        assert!(b.configure_c4(2, None, true));
+        let ui = b.index_of(1).unwrap();
+        let ti = b.index_of(2).unwrap();
+        b.agents[ui].order = Order::Attack { target: 2 };
+        b.plant_c4(ui, ti);
+        assert!(b.charged(2));
+        assert!(b.campaign_events().is_empty(), "plant is not Destroyed");
+        b.tick();
+        assert!(b.charged(2));
+        assert!(b.campaign_events().is_empty());
+        b.tick();
+        assert!(
+            !b.units().iter().any(|x| x.id == 2 && x.hp > 0),
+            "fuse still destroys"
+        );
+        assert_eq!(
+            b.demolitions(),
+            &[Demolition {
+                target: 2,
+                attacker: 1,
+                owner: SIDE_PLAYER,
+            }]
+        );
+        assert_eq!(
+            b.campaign_events(),
+            &[CampaignEvent::Destroyed { id: 2, attacker: 1 }]
+        );
+        assert!(b.shots().is_empty());
+        b.clear_campaign_events();
+        assert!(b.campaign_events().is_empty());
+    }
+
+    #[test]
+    fn campaign_c4_destroyed_keeps_first_planter_not_second() {
+        let mut b = Battle::new(
+            8,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                u(2, SIDE_ENEMY, KIND_BASE, 2, 1),
+                u(3, SIDE_PLAYER, KIND_INFANTRY, 2, 2),
+            ],
+            open_map(8, 4),
+        );
+        b.set_campaign(true);
+        assert!(b.configure_c4(1, Some(2), false));
+        assert!(b.configure_c4(3, Some(1), false));
+        assert!(b.configure_c4(2, None, true));
+        let ui = b.index_of(1).unwrap();
+        let ti = b.index_of(2).unwrap();
+        let uj = b.index_of(3).unwrap();
+        b.agents[ui].order = Order::Attack { target: 2 };
+        b.plant_c4(ui, ti);
+        b.agents[uj].order = Order::Attack { target: 2 };
+        b.plant_c4(uj, ti);
+        assert_eq!(b.agents[ti].charge_attacker, Some(1));
+        b.tick();
+        b.tick();
+        assert_eq!(
+            b.campaign_events(),
+            &[CampaignEvent::Destroyed { id: 2, attacker: 1 }],
+            "Destroyed must use first charge attacker"
+        );
+        assert_eq!(
+            b.demolitions(),
+            &[Demolition {
+                target: 2,
+                attacker: 1,
+                owner: SIDE_PLAYER,
+            }]
+        );
+    }
+
+    #[test]
+    fn non_campaign_c4_fuse_creates_no_destroyed_events() {
+        let mut b = Battle::new(
+            6,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                u(2, SIDE_ENEMY, KIND_BASE, 2, 1),
+            ],
+            open_map(6, 4),
+        );
+        assert!(b.configure_c4(1, Some(1), false));
+        assert!(b.configure_c4(2, None, true));
+        let ui = b.index_of(1).unwrap();
+        let ti = b.index_of(2).unwrap();
+        b.agents[ui].order = Order::Attack { target: 2 };
+        b.plant_c4(ui, ti);
+        b.tick();
+        assert!(
+            !b.units().iter().any(|x| x.id == 2 && x.hp > 0),
+            "demolition still applies"
+        );
+        assert_eq!(
+            b.demolitions(),
+            &[Demolition {
+                target: 2,
+                attacker: 1,
+                owner: SIDE_PLAYER,
+            }]
+        );
+        assert!(
+            b.campaign_events().is_empty(),
+            "non-campaign must not record Destroyed"
+        );
+    }
+
+    #[test]
+    fn campaign_c4_early_remove_does_not_record_destroyed_from_fuse() {
+        let mut b = Battle::new(
+            8,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                u(9, SIDE_ENEMY, KIND_BASE, 2, 1),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 7, 1),
+            ],
+            open_map(8, 4),
+        );
+        b.set_campaign(true);
+        assert!(b.configure_c4(1, Some(4), false));
+        assert!(b.configure_c4(9, None, true));
+        let ui = b.index_of(1).unwrap();
+        let ti = b.index_of(9).unwrap();
+        b.agents[ui].order = Order::Attack { target: 9 };
+        b.plant_c4(ui, ti);
+        // Premature death before fuse: no Demolition and no Destroyed from charge.
+        b.units[ti].hp = 0;
+        b.tick();
+        assert!(b.index_of(9).is_none());
+        assert!(b.demolitions().is_empty());
+        assert!(
+            !b.campaign_events()
+                .iter()
+                .any(|e| matches!(e, CampaignEvent::Destroyed { id: 9, .. })),
+            "early remove must not forge fuse Destroyed"
+        );
+    }
+
+    #[test]
+    fn campaign_multi_c4_batch_destroyed_stable_id_order() {
+        let mut b = Battle::new(
+            10,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                u(2, SIDE_ENEMY, KIND_BASE, 2, 1),
+                u(3, SIDE_PLAYER, KIND_INFANTRY, 4, 1),
+                u(5, SIDE_ENEMY, KIND_BASE, 5, 1),
+                u(4, SIDE_PLAYER, KIND_INFANTRY, 7, 1),
+                u(8, SIDE_ENEMY, KIND_BASE, 8, 1),
+            ],
+            open_map(10, 4),
+        );
+        b.set_campaign(true);
+        assert!(b.configure_c4(1, Some(1), false));
+        assert!(b.configure_c4(3, Some(1), false));
+        assert!(b.configure_c4(4, Some(1), false));
+        assert!(b.configure_c4(2, None, true));
+        assert!(b.configure_c4(5, None, true));
+        assert!(b.configure_c4(8, None, true));
+        for (planter, target) in [(4, 8), (1, 2), (3, 5)] {
+            let ui = b.index_of(planter).unwrap();
+            let ti = b.index_of(target).unwrap();
+            b.agents[ui].order = Order::Attack { target };
+            b.plant_c4(ui, ti);
+        }
+        b.tick();
+        assert_eq!(
+            b.campaign_events(),
+            &[
+                CampaignEvent::Destroyed { id: 2, attacker: 1 },
+                CampaignEvent::Destroyed { id: 5, attacker: 3 },
+                CampaignEvent::Destroyed { id: 8, attacker: 4 },
+            ]
+        );
+        assert_eq!(b.demolitions().len(), 3);
     }
 }

@@ -1,14 +1,15 @@
-//! Campaign world-event observer: cell entry, line cross, tagged combat loss,
-//! health thresholds, building presence, discovery / selection focus,
-//! new-building / produce pulses (19 / 20 / 21 / 22), and near-waypoint (34).
-//! Consumed by `Mission` via `matches` / `consume` / `repeat` / `clear`; no snapshot output.
+//! Campaign world-event observer: cell / object entry, line cross, tagged combat
+//! loss from `CampaignEvent`, health thresholds, building presence, discovery /
+//! selection focus, new-building / produce pulses (19 / 20 / 21 / 22), and
+//! near-waypoint (34). Consumed by `Mission` via `matches` / `consume` /
+//! `repeat` / `clear`; no snapshot output.
 
 mod health;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::mem;
 
-use rera21_sim::battle::{Battle, KIND_BASE, KIND_INFANTRY, KIND_TANK};
+use rera21_sim::battle::{Battle, CampaignEvent, KIND_BASE, KIND_INFANTRY, KIND_TANK};
 
 use super::{RepeatMode, Sections, TriggerEvent};
 
@@ -27,7 +28,9 @@ enum TargetId {
 
 #[derive(Clone, Copy)]
 struct EnterPulse {
-    cell: i32,
+    /// CellTag tile enter, or tagged object enter (`CampaignEvent::Enter` target).
+    target: TargetId,
+    /// Tile overflight only; object enters always count for event 1.
     airborne: bool,
     house: Option<usize>,
 }
@@ -117,8 +120,6 @@ pub(super) struct WorldEvents {
     prev_buildings: HashSet<u32>,
     /// Scratch building set; swapped with `prev_buildings` each observe.
     next_buildings: HashSet<u32>,
-    /// Unit ids that have been observed alive at least once.
-    ever_lived: HashSet<u32>,
     /// First `observe` only seeds state (no entry / death / build pulses).
     seeded: bool,
     /// House slot → building-type index → live count.
@@ -132,8 +133,12 @@ pub(super) struct WorldEvents {
     /// This-frame non-air moves by destination x (event 26); no tag strings.
     move_by_x: HashMap<i32, Vec<MovePulse>>,
     attacks: HashMap<String, Vec<AttackPulse>>,
+    /// Event 7: sourced combat `Destroyed` only.
     destroy_sourced: HashMap<String, Vec<u32>>,
+    /// Events 29 / 48: `Destroyed`, permanent `OwnerChanged`, `Sold`.
     removed: HashMap<String, Vec<u32>>,
+    /// Event 48 only: `Consumed` (not ordinary combat / capture loss for 29).
+    consumed: HashMap<String, Vec<u32>>,
     /// Combat health-band pulses: 0=100% (38), 1=50% (39), 2=25% (40).
     health_combat: [HashMap<String, Vec<u32>>; 3],
     /// Any health-band pulses: 0=100% (41), 1=50% (42), 2=25% (43).
@@ -267,7 +272,6 @@ impl WorldEvents {
             next_pos: HashMap::new(),
             prev_buildings: HashSet::new(),
             next_buildings: HashSet::new(),
-            ever_lived: HashSet::new(),
             seeded: false,
             building_counts: HashMap::new(),
             building_ordinals: HashMap::new(),
@@ -277,6 +281,7 @@ impl WorldEvents {
             attacks: HashMap::new(),
             destroy_sourced: HashMap::new(),
             removed: HashMap::new(),
+            consumed: HashMap::new(),
             health_combat: [HashMap::new(), HashMap::new(), HashMap::new()],
             health_any: [HashMap::new(), HashMap::new(), HashMap::new()],
             discovered: HashMap::new(),
@@ -401,6 +406,7 @@ impl WorldEvents {
         self.attacks.clear();
         self.destroy_sourced.clear();
         self.removed.clear();
+        self.consumed.clear();
         // Clear pulse vectors in place; keep pre-seeded tag keys (no per-hit String alloc).
         for m in self
             .health_combat
@@ -460,9 +466,6 @@ impl WorldEvents {
         }
 
         if !self.seeded {
-            for &id in &self.next_alive {
-                self.ever_lived.insert(id);
-            }
             mem::swap(&mut self.prev_alive, &mut self.next_alive);
             mem::swap(&mut self.prev_pos, &mut self.next_pos);
             mem::swap(&mut self.prev_buildings, &mut self.next_buildings);
@@ -548,7 +551,7 @@ impl WorldEvents {
                         .entry(tag.clone())
                         .or_default()
                         .push(EnterPulse {
-                            cell,
+                            target: TargetId::Cell(cell),
                             airborne,
                             house,
                         });
@@ -590,30 +593,53 @@ impl WorldEvents {
                 });
         }
 
-        // Deaths: lived before, gone now; sourced only with a same-frame hit.
-        let shot_targets: HashSet<u32> = battle.hits().iter().map(|s| s.to).collect();
-        for &id in &self.prev_alive {
-            if self.next_alive.contains(&id) {
-                continue;
-            }
-            if !self.ever_lived.contains(&id) {
-                continue;
-            }
-            let Some(tag) = self.object_tags.get(&id) else {
-                continue;
-            };
-            self.removed.entry(tag.clone()).or_default().push(id);
-            if shot_targets.contains(&id) {
-                self.destroy_sourced
-                    .entry(tag.clone())
-                    .or_default()
-                    .push(id);
+        // Object enter / loss pulses from the campaign event chain (real order).
+        // Absence alone never raises 7 / 29 / 48; Deleted is silent; cargo hide is not death.
+        for event in battle.campaign_events() {
+            match *event {
+                CampaignEvent::Enter { target, actor } => {
+                    let Some(tag) = self.object_tags.get(&target) else {
+                        continue;
+                    };
+                    let house = owner_by_unit.get(&actor).copied();
+                    self.enters
+                        .entry(tag.clone())
+                        .or_default()
+                        .push(EnterPulse {
+                            target: TargetId::Unit(target),
+                            airborne: false,
+                            house,
+                        });
+                }
+                CampaignEvent::Destroyed { id, attacker } => {
+                    let Some(tag) = self.object_tags.get(&id) else {
+                        continue;
+                    };
+                    // 29 / 48 always; event 7 only when a real firer is present.
+                    self.removed.entry(tag.clone()).or_default().push(id);
+                    if attacker != 0 {
+                        self.destroy_sourced
+                            .entry(tag.clone())
+                            .or_default()
+                            .push(id);
+                    }
+                }
+                CampaignEvent::OwnerChanged { id } | CampaignEvent::Sold { id } => {
+                    let Some(tag) = self.object_tags.get(&id) else {
+                        continue;
+                    };
+                    self.removed.entry(tag.clone()).or_default().push(id);
+                }
+                CampaignEvent::Consumed { id } => {
+                    let Some(tag) = self.object_tags.get(&id) else {
+                        continue;
+                    };
+                    self.consumed.entry(tag.clone()).or_default().push(id);
+                }
+                CampaignEvent::Deleted { .. } => {}
             }
         }
 
-        for &id in &self.next_alive {
-            self.ever_lived.insert(id);
-        }
         mem::swap(&mut self.prev_alive, &mut self.next_alive);
         mem::swap(&mut self.prev_pos, &mut self.next_pos);
         mem::swap(&mut self.prev_buildings, &mut self.next_buildings);
@@ -697,7 +723,11 @@ impl WorldEvents {
                 .destroy_sourced
                 .get(&bind.tag)
                 .is_some_and(|v| !v.is_empty()),
-            29 | 48 => self.removed.get(&bind.tag).is_some_and(|v| !v.is_empty()),
+            29 => self.removed.get(&bind.tag).is_some_and(|v| !v.is_empty()),
+            48 => {
+                self.removed.get(&bind.tag).is_some_and(|v| !v.is_empty())
+                    || self.consumed.get(&bind.tag).is_some_and(|v| !v.is_empty())
+            }
             38..=40 => Self::health_match(&self.health_combat, kind - 38, &bind.tag),
             41..=43 => Self::health_match(&self.health_any, kind - 41, &bind.tag),
             _ => false,
@@ -725,14 +755,14 @@ impl WorldEvents {
                     };
                     if let Some(pulses) = self.enters.get(&tag) {
                         for p in pulses {
-                            // EnterTile (1) rejects air; 59 allows.
+                            // EnterTile (1) rejects air; object enter and 59 allow.
                             if ev.kind == 1 && p.airborne {
                                 continue;
                             }
                             if !house_ok(want, p.house) {
                                 continue;
                             }
-                            debit.push(TargetId::Cell(p.cell));
+                            debit.push(p.target);
                         }
                     }
                 }
@@ -775,8 +805,20 @@ impl WorldEvents {
                         }
                     }
                 }
-                29 | 48 => {
+                29 => {
                     if let Some(ids) = self.removed.get(&tag) {
+                        for &id in ids {
+                            debit.push(TargetId::Unit(id));
+                        }
+                    }
+                }
+                48 => {
+                    if let Some(ids) = self.removed.get(&tag) {
+                        for &id in ids {
+                            debit.push(TargetId::Unit(id));
+                        }
+                    }
+                    if let Some(ids) = self.consumed.get(&tag) {
                         for &id in ids {
                             debit.push(TargetId::Unit(id));
                         }
@@ -858,6 +900,7 @@ impl WorldEvents {
         self.attacks.clear();
         self.destroy_sourced.clear();
         self.removed.clear();
+        self.consumed.clear();
         for m in self
             .health_combat
             .iter_mut()
@@ -1681,16 +1724,26 @@ mod tests {
         world.observe(&b, |_| Some(("E1", false)), &owners);
         world.clear();
 
-        // Remove only unit 10 (no shot → 29, not 7).
-        let b = battle(vec![unit(11, SIDE_ENEMY, KIND_INFANTRY, 2, 2)]);
+        // OwnerChanged alone raises 29 (and 48), never 7.
+        let mut b = battle(vec![
+            unit(10, SIDE_ENEMY, KIND_INFANTRY, 1, 1),
+            unit(11, SIDE_ENEMY, KIND_INFANTRY, 2, 2),
+        ]);
+        b.set_campaign(true);
+        b.record_campaign_event(CampaignEvent::OwnerChanged { id: 10 });
         world.observe(&b, |_| Some(("E1", false)), &owners);
         assert!(world.matches(0, 29, 0, None));
+        assert!(world.matches(0, 48, 0, None));
         assert!(!world.matches(0, 7, 0, None));
         assert!(!world.consume(0, &[ev(29)]));
         world.clear();
 
-        let b = battle(vec![]);
-        world.observe(&b, |_| None, &owners);
+        // Consumed only satisfies 48.
+        let mut b = battle(vec![unit(11, SIDE_ENEMY, KIND_INFANTRY, 2, 2)]);
+        b.set_campaign(true);
+        b.record_campaign_event(CampaignEvent::Consumed { id: 11 });
+        world.observe(&b, |_| Some(("E1", false)), &owners);
+        assert!(!world.matches(0, 29, 0, None));
         assert!(world.matches(0, 48, 0, None));
         assert!(world.consume(0, &[ev(48)]));
     }
@@ -1711,8 +1764,13 @@ mod tests {
         let b = battle(vec![unit(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0)]);
         world.observe(&b, |_| Some(("E1", false)), &owners);
         world.clear();
-        // 42 never appeared; "absence" must not count as removal.
-        let b = battle(vec![unit(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0)]);
+        // Untagged / never-configured id 42: campaign event must not invent a pulse.
+        let mut b = battle(vec![unit(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0)]);
+        b.set_campaign(true);
+        b.record_campaign_event(CampaignEvent::Destroyed {
+            id: 99,
+            attacker: 1,
+        });
         world.observe(&b, |_| Some(("E1", false)), &owners);
         assert!(!world.matches(0, 29, 0, None));
         assert!(!world.matches(0, 7, 0, None));
@@ -1763,7 +1821,7 @@ mod tests {
         assert!(!world.matches(0, 29, 0, None));
         world.clear();
 
-        // Finish the kill; final tick should expose sourced destroy.
+        // Finish the kill; sourced Destroyed is recorded by the campaign writer.
         for _ in 0..40 {
             if b.units().iter().all(|u| u.id != 2) {
                 break;
@@ -1771,11 +1829,13 @@ mod tests {
             b.attack(&[1], 2);
             b.tick();
         }
+        b.set_campaign(true);
+        b.record_campaign_event(CampaignEvent::Destroyed { id: 2, attacker: 1 });
         world.observe(&b, |_| Some(("E1", false)), &owners);
-        assert!(world.matches(0, 29, 0, None), "cull must raise removal");
+        assert!(world.matches(0, 29, 0, None), "Destroyed raises 29");
         assert!(
             world.matches(0, 7, 0, None),
-            "killing tick shot must raise sourced destroy"
+            "sourced Destroyed raises event 7"
         );
     }
 
@@ -2004,11 +2064,20 @@ mod tests {
         assert!(!world.matches(0, 7, 0, None));
         world.clear();
 
-        // Carrier gone → cargo culled; passenger absence is a real removal.
+        // Absence without a campaign event is not a loss pulse.
         let b = battle(vec![]);
         world.observe(&b, |_| None, &owners);
+        assert!(!world.matches(0, 29, 0, None));
+        assert!(!world.matches(0, 7, 0, None));
+        world.clear();
+
+        // Real combat destroy of the passenger still raises 29 / 7.
+        let mut b = battle(vec![]);
+        b.set_campaign(true);
+        b.record_campaign_event(CampaignEvent::Destroyed { id: 1, attacker: 3 });
+        world.observe(&b, |_| None, &owners);
         assert!(world.matches(0, 29, 0, None));
-        assert!(!world.matches(0, 7, 0, None), "no same-frame shot");
+        assert!(world.matches(0, 7, 0, None));
     }
 
     #[test]
@@ -2507,7 +2576,16 @@ mod tests {
         assert!(!world.consume(0, &[ev(1)]));
         world.clear();
 
-        let b = battle(vec![]);
+        let mut b = battle(vec![]);
+        b.set_campaign(true);
+        b.record_campaign_event(CampaignEvent::Destroyed {
+            id: 10,
+            attacker: 1,
+        });
+        b.record_campaign_event(CampaignEvent::Destroyed {
+            id: 11,
+            attacker: 1,
+        });
         world.observe(&b, |_| None, &owners);
         assert!(world.consume(0, &[ev(29)]));
         assert!(world.once_all.get(&0).expect("once_all").is_empty());
@@ -2596,10 +2674,13 @@ mod tests {
         assert!(world.matches(0, 41, -1, None), "Any includes Combat");
         world.clear();
 
-        // Pure absence without a health event must not raise 38..=43.
-        let b = battle(vec![unit(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0)]);
+        // Pure absence without a health event must not raise 38..=43;
+        // Destroyed still raises 29 without inventing injury bands.
+        let mut b = battle(vec![unit(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0)]);
+        b.set_campaign(true);
+        b.record_campaign_event(CampaignEvent::Destroyed { id: 2, attacker: 1 });
         world.observe(&b, |_| Some(("E1", false)), &owners);
-        assert!(world.matches(0, 29, 0, None), "removal still observed");
+        assert!(world.matches(0, 29, 0, None), "Destroyed still observed");
         assert!(!world.matches(0, 41, -1, None));
         assert!(!world.matches(0, 38, -1, None));
     }
@@ -3003,5 +3084,194 @@ mod tests {
         let ids = by_id(&[("trig", 0)]);
         let world = WorldEvents::new(&secs, &ids);
         assert!(!world.near_watch);
+    }
+
+    #[test]
+    fn object_enter_and_cell_enter_same_tick_use_real_actor_house() {
+        let secs = sections(&[
+            (
+                "Tags",
+                &[("gate", "1,EnterGate,trig"), ("pad", "0,Pad,trigPad")],
+            ),
+            (
+                "Triggers",
+                &[
+                    ("trig", "Greece,<none>,EnterGate,0,1,1,1,0"),
+                    ("trigPad", "Greece,<none>,Pad,0,1,1,1,0"),
+                ],
+            ),
+            ("CellTags", &[("5005", "pad")]),
+            ("Houses", &[("0", "Greece"), ("1", "Soviets")]),
+        ]);
+        let ids = by_id(&[("trig", 0), ("trigPad", 1)]);
+        let mut world = WorldEvents::new(&secs, &ids);
+        let mut tags = BTreeMap::new();
+        tags.insert("20".into(), "gate".into());
+        world.configure(None, &tags);
+        assert_eq!(world.repeat(0), Some(RepeatMode::OnceAll));
+        // Actor house slot 0; building owner slot must not substitute.
+        let owners: HashMap<u32, usize> = [(9, 0), (20, 1)].into_iter().collect();
+        let b = battle(vec![
+            unit(9, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+            unit(20, SIDE_ENEMY, KIND_BASE, 4, 4),
+        ]);
+        world.observe(&b, |_| Some(("E1", false)), &owners);
+        world.clear();
+
+        let mut b = battle(vec![
+            unit(9, SIDE_PLAYER, KIND_INFANTRY, 5, 5),
+            unit(20, SIDE_ENEMY, KIND_BASE, 4, 4),
+        ]);
+        b.set_campaign(true);
+        b.record_campaign_event(CampaignEvent::Enter {
+            target: 20,
+            actor: 9,
+        });
+        world.observe(&b, |_| Some(("E1", false)), &owners);
+        assert!(
+            world.matches(0, 1, -1, Some(0)),
+            "object enter uses actor house"
+        );
+        assert!(
+            !world.matches(0, 1, -1, Some(1)),
+            "building owner is not the entrant"
+        );
+        assert!(
+            world.matches(1, 1, -1, Some(0)),
+            "cell enter shares the mover house"
+        );
+        assert!(world.matches(0, 59, -1, Some(0)));
+        // OnceAll debit for object enter targets the building unit id.
+        assert!(world.consume(0, &[ev(1)]));
+        assert!(world.once_all.get(&0).expect("once_all").is_empty());
+    }
+
+    #[test]
+    fn loss_events_sold_owner_consumed_deleted_and_unknown() {
+        let secs = sections(&[
+            ("Tags", &[("obj", "0,Loss,trig")]),
+            ("Triggers", &[("trig", "Greece,<none>,Loss,0,1,1,1,0")]),
+        ]);
+        let ids = by_id(&[("trig", 0)]);
+        let mut world = WorldEvents::new(&secs, &ids);
+        let mut tags = BTreeMap::new();
+        tags.insert("5".into(), "obj".into());
+        world.configure(None, &tags);
+        let owners: HashMap<u32, usize> = [(5, 0)].into_iter().collect();
+        let b = battle(vec![unit(5, SIDE_ENEMY, KIND_BASE, 1, 1)]);
+        world.observe(&b, |_| Some(("FACT", false)), &owners);
+        world.clear();
+
+        // No campaign events → no 7 / 29 / 48, even if the roster shrinks.
+        let b = battle(vec![]);
+        world.observe(&b, |_| None, &owners);
+        assert!(!world.matches(0, 7, 0, None));
+        assert!(!world.matches(0, 29, 0, None));
+        assert!(!world.matches(0, 48, 0, None));
+        world.clear();
+
+        let mut b = battle(vec![unit(5, SIDE_ENEMY, KIND_BASE, 1, 1)]);
+        b.set_campaign(true);
+        b.record_campaign_event(CampaignEvent::Sold { id: 5 });
+        world.observe(&b, |_| Some(("FACT", false)), &owners);
+        assert!(world.matches(0, 29, 0, None));
+        assert!(world.matches(0, 48, 0, None));
+        assert!(!world.matches(0, 7, 0, None));
+        world.clear();
+
+        // Unsourced Destroyed (attacker 0) raises 29/48, never event 7.
+        let mut b = battle(vec![unit(5, SIDE_ENEMY, KIND_BASE, 1, 1)]);
+        b.set_campaign(true);
+        b.record_campaign_event(CampaignEvent::Destroyed { id: 5, attacker: 0 });
+        world.observe(&b, |_| Some(("FACT", false)), &owners);
+        assert!(world.matches(0, 29, 0, None));
+        assert!(world.matches(0, 48, 0, None));
+        assert!(
+            !world.matches(0, 7, 0, None),
+            "source-free removal is not 7"
+        );
+        world.clear();
+
+        let mut b = battle(vec![unit(5, SIDE_ENEMY, KIND_BASE, 1, 1)]);
+        b.set_campaign(true);
+        b.record_campaign_event(CampaignEvent::Deleted { id: 5 });
+        world.observe(&b, |_| Some(("FACT", false)), &owners);
+        assert!(!world.matches(0, 29, 0, None), "Deleted is silent");
+        assert!(!world.matches(0, 48, 0, None));
+        world.clear();
+
+        // Unknown / untagged id must not pulse the bound tag.
+        let mut b = battle(vec![unit(5, SIDE_ENEMY, KIND_BASE, 1, 1)]);
+        b.set_campaign(true);
+        b.record_campaign_event(CampaignEvent::Destroyed {
+            id: 77,
+            attacker: 1,
+        });
+        b.record_campaign_event(CampaignEvent::Consumed { id: 77 });
+        world.observe(&b, |_| Some(("FACT", false)), &owners);
+        assert!(!world.matches(0, 7, 0, None));
+        assert!(!world.matches(0, 29, 0, None));
+        assert!(!world.matches(0, 48, 0, None));
+        world.clear();
+
+        // Fresh mission seed ignores pending events until after seed.
+        let mut fresh = WorldEvents::new(&secs, &ids);
+        fresh.configure(None, &tags);
+        let mut b = battle(vec![unit(5, SIDE_ENEMY, KIND_BASE, 1, 1)]);
+        b.set_campaign(true);
+        b.record_campaign_event(CampaignEvent::Destroyed { id: 5, attacker: 1 });
+        fresh.observe(&b, |_| Some(("FACT", false)), &owners);
+        assert!(!fresh.matches(0, 7, 0, None), "seed frame drops pulses");
+        assert!(!fresh.matches(0, 29, 0, None));
+    }
+
+    #[test]
+    fn same_tick_enter_then_loss_keeps_order_without_duplicate() {
+        let secs = sections(&[
+            ("Tags", &[("obj", "0,Cap,trig")]),
+            ("Triggers", &[("trig", "Greece,<none>,Cap,0,1,1,1,0")]),
+        ]);
+        let ids = by_id(&[("trig", 0)]);
+        let mut world = WorldEvents::new(&secs, &ids);
+        let mut tags = BTreeMap::new();
+        tags.insert("8".into(), "obj".into());
+        tags.insert("9".into(), "obj".into());
+        world.configure(None, &tags);
+        let owners: HashMap<u32, usize> = [(8, 1), (9, 0)].into_iter().collect();
+        let b = battle(vec![
+            unit(8, SIDE_ENEMY, KIND_BASE, 2, 2),
+            unit(9, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+        ]);
+        world.observe(&b, |_| Some(("E1", false)), &owners);
+        world.clear();
+
+        let mut b = battle(vec![unit(8, SIDE_PLAYER, KIND_BASE, 2, 2)]);
+        b.set_campaign(true);
+        // Real capture chain: Enter → Consumed → OwnerChanged.
+        b.record_campaign_event(CampaignEvent::Enter {
+            target: 8,
+            actor: 9,
+        });
+        b.record_campaign_event(CampaignEvent::Consumed { id: 9 });
+        b.record_campaign_event(CampaignEvent::OwnerChanged { id: 8 });
+        world.observe(&b, |_| Some(("E1", false)), &owners);
+        assert!(world.matches(0, 1, -1, Some(0)));
+        assert!(world.matches(0, 29, 0, None), "OwnerChanged satisfies 29");
+        assert!(
+            world.matches(0, 48, 0, None),
+            "OwnerChanged + Consumed for 48"
+        );
+        assert!(!world.matches(0, 7, 0, None));
+        let removed = world.removed.get("OBJ").expect("removed");
+        assert_eq!(removed, &vec![8]);
+        let consumed = world.consumed.get("OBJ").expect("consumed");
+        assert_eq!(consumed, &vec![9]);
+        world.clear();
+        // Cleared buffer: re-observe with no events must not re-fire.
+        let b = battle(vec![unit(8, SIDE_PLAYER, KIND_BASE, 2, 2)]);
+        world.observe(&b, |_| Some(("E1", false)), &owners);
+        assert!(!world.matches(0, 1, -1, None));
+        assert!(!world.matches(0, 29, 0, None));
+        assert!(!world.matches(0, 48, 0, None));
     }
 }

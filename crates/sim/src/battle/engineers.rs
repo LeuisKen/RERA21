@@ -356,6 +356,8 @@ impl Battle {
 
     fn apply_capture(&mut self, eng_ui: usize, building_ui: usize) {
         let building_id = self.units[building_ui].id;
+        let eng_id = self.units[eng_ui].id;
+        let prior_side = self.units[building_ui].side;
         // Flip ownership; keep hp / id / footprint.
         self.units[building_ui].side = SIDE_PLAYER;
         self.agents[building_ui].order = Order::Idle;
@@ -369,6 +371,17 @@ impl Battle {
         self.agents[eng_ui].order = Order::Idle;
         self.agents[eng_ui].retaliate = false;
         self.clear_maneuver(eng_ui);
+
+        // Campaign observe order: Enter → Consumed → OwnerChanged (if house flipped).
+        // Consumed is not ordinary combat Destroyed.
+        self.record_campaign_event(super::CampaignEvent::Enter {
+            target: building_id,
+            actor: eng_id,
+        });
+        self.record_campaign_event(super::CampaignEvent::Consumed { id: eng_id });
+        if prior_side != SIDE_PLAYER {
+            self.record_campaign_event(super::CampaignEvent::OwnerChanged { id: building_id });
+        }
 
         // Other engineers targeting this building lose the order (now friendly).
         let n = self.agents.len();
@@ -409,7 +422,7 @@ fn cell_in_rect(x: i32, y: i32, ox: i32, oy: i32, w: i32, h: i32) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{KIND_TANK, MOBILITY_FLY, SIDE_ALLY, Unit, default_hp};
+    use super::super::{CampaignEvent, KIND_TANK, MOBILITY_FLY, SIDE_ALLY, Unit, default_hp};
     use super::*;
     use alloc::vec;
     use alloc::vec::Vec;
@@ -920,6 +933,91 @@ mod tests {
         assert_eq!(
             b.units().iter().find(|u| u.id == 3).unwrap().side,
             SIDE_PLAYER
+        );
+    }
+
+    #[test]
+    fn campaign_capture_records_enter_consumed_owner_once() {
+        let mut b = Battle::new(
+            6,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                u(2, SIDE_ENEMY, KIND_BASE, 2, 1),
+            ],
+            open_map(6, 4),
+        );
+        mark_engineer(&mut b, 1);
+        mark_capturable(&mut b, 2);
+        b.set_campaign(true);
+        assert!(b.capture(1, 2));
+        assert!(
+            b.campaign_events().is_empty(),
+            "order alone must not emit lifecycle events"
+        );
+        b.tick_engineers();
+        assert_eq!(
+            b.campaign_events(),
+            &[
+                CampaignEvent::Enter {
+                    target: 2,
+                    actor: 1
+                },
+                CampaignEvent::Consumed { id: 1 },
+                CampaignEvent::OwnerChanged { id: 2 },
+            ]
+        );
+        assert!(
+            !b.campaign_events()
+                .iter()
+                .any(|e| matches!(e, CampaignEvent::Destroyed { .. })),
+            "engineer consume is Consumed, not Destroyed"
+        );
+        b.clear_campaign_events();
+        assert!(b.campaign_events().is_empty());
+        // Second tick: building already player-owned; no further events.
+        b.tick_engineers();
+        assert!(b.campaign_events().is_empty());
+    }
+
+    #[test]
+    fn capture_failure_and_non_campaign_leave_no_partial_events() {
+        let mut b = Battle::new(
+            6,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                u(2, SIDE_ENEMY, KIND_BASE, 2, 1),
+            ],
+            open_map(6, 4),
+        );
+        mark_engineer(&mut b, 1);
+        mark_capturable(&mut b, 2);
+        // Non-campaign success still consumes, but records nothing.
+        assert!(b.capture(1, 2));
+        b.tick_engineers();
+        assert!(b.campaign_events().is_empty());
+        assert!(!b.units().iter().any(|u| u.id == 1 && u.hp > 0));
+
+        // Failed order (not capturable): no partial Enter/Consumed.
+        let mut fail = Battle::new(
+            6,
+            4,
+            vec![
+                u(10, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                u(11, SIDE_ENEMY, KIND_BASE, 2, 1),
+            ],
+            open_map(6, 4),
+        );
+        mark_engineer(&mut fail, 10);
+        fail.set_campaign(true);
+        assert!(!fail.capture(10, 11));
+        assert!(fail.campaign_events().is_empty());
+        fail.tick_engineers();
+        assert!(fail.campaign_events().is_empty());
+        assert_eq!(
+            fail.units().iter().find(|u| u.id == 11).unwrap().side,
+            SIDE_ENEMY
         );
     }
 }

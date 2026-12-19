@@ -31,7 +31,8 @@ impl Battle {
     ///
     /// Returns `true` when nothing remains to board and no passenger in `ids`
     /// is still pending approach. `instant` embarks with [`Battle::embark_at`]
-    /// (Full preload); otherwise one eligible passenger approaches per call.
+    /// (Full preload, no campaign Enter); otherwise one eligible passenger
+    /// approaches per call (real board may raise Enter on arrival).
     /// Rejects non-campaign, ended battles, and sides outside 0/1/2 (no mutation).
     pub fn script_load(&mut self, side: u8, ids: &[u32], instant: bool) -> bool {
         if !self.lift_script_ok(side) {
@@ -128,7 +129,8 @@ impl Battle {
             let Some(ui) = self.index_of(pid) else {
                 continue;
             };
-            self.embark_at(ui, size, carrier);
+            // Full / instant preload: same cargo path, never campaign Enter.
+            self.embark_at(ui, size, carrier, false);
             lift_used_add(&mut used, carrier, size);
         }
     }
@@ -618,5 +620,80 @@ mod tests {
         assert!(b.script_load(SIDE_PLAYER, &[1, 2, 3], true));
         let cargo: Vec<_> = b.passengers().map(|(c, u)| (c, u.id)).collect();
         assert_eq!(cargo, vec![(3, 1), (3, 2)]);
+    }
+
+    #[test]
+    fn full_preload_never_records_campaign_enter() {
+        use super::super::CampaignEvent;
+        let mut b = with_enemy(vec![
+            u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+            u(2, SIDE_PLAYER, KIND_INFANTRY, 2, 1),
+            u(3, SIDE_PLAYER, KIND_TANK, 1, 2),
+        ]);
+        assert!(b.configure_lift(1, 0, 1, 1));
+        assert!(b.configure_lift(2, 0, 1, 1));
+        assert!(b.configure_lift(3, 4, 1, 1));
+        let ids = [1, 2, 3];
+        assert!(b.script_load(SIDE_PLAYER, &ids, true));
+        assert!(b.is_carried(1));
+        assert!(b.is_carried(2));
+        assert!(
+            b.campaign_events().is_empty(),
+            "Full instant preload must not Enter"
+        );
+        assert!(b.script_unload(SIDE_PLAYER, &ids));
+        assert!(b.campaign_events().is_empty());
+        // Contrast: approach board raises Enter on real embark.
+        let _ = b.script_load(SIDE_PLAYER, &ids, false);
+        if !b.is_carried(1) {
+            assert!(b.scenario_pending(1));
+            let mut boarded = false;
+            for _ in 0..80 {
+                b.tick();
+                if b.is_carried(1) {
+                    boarded = true;
+                    break;
+                }
+            }
+            assert!(boarded);
+        }
+        assert_eq!(
+            b.campaign_events()
+                .iter()
+                .filter(|e| matches!(
+                    e,
+                    CampaignEvent::Enter {
+                        target: 3,
+                        actor: 1
+                    }
+                ))
+                .count(),
+            1,
+            "opcode-14 approach must Enter once on embark"
+        );
+    }
+
+    #[test]
+    fn approach_adjacent_enter_once_unload_silent() {
+        use super::super::CampaignEvent;
+        let mut b = with_enemy(vec![
+            u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+            u(3, SIDE_PLAYER, KIND_TANK, 1, 2),
+        ]);
+        assert!(b.configure_lift(1, 0, 1, 1));
+        assert!(b.configure_lift(3, 4, 1, 1));
+        let ids = [1, 3];
+        assert!(b.script_load(SIDE_PLAYER, &ids, false));
+        assert!(b.is_carried(1));
+        assert_eq!(
+            b.campaign_events(),
+            &[CampaignEvent::Enter {
+                target: 3,
+                actor: 1
+            }]
+        );
+        b.clear_campaign_events();
+        assert!(b.script_unload(SIDE_PLAYER, &ids));
+        assert!(b.campaign_events().is_empty());
     }
 }
