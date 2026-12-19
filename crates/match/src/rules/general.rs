@@ -563,9 +563,70 @@ impl Default for MutationGlobals {
     }
 }
 
+/// Multiplayer difficulty vectors are hardest first. Keep missing rows distinct
+/// from authored zeros, including a deliberately disabled team category.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SkirmishAiRules {
+    pub team_delays: [Option<u32>; 3],
+    pub hate_delays: [Option<u32>; 3],
+    pub fill_earliest: [Option<i32>; 3],
+    pub total_cap: [Option<u32>; 3],
+    pub min_defense: [Option<u32>; 3],
+    pub max_defense: [Option<u32>; 3],
+    pub use_min_defense: Option<bool>,
+    pub success_delta: Option<i32>,
+    pub failure_delta: Option<i32>,
+    pub track_coefficient: Option<i32>,
+    pub nearest_enemy: Option<bool>,
+    pub credit_cutoff: Option<u32>,
+    pub credit_reserve: Option<u32>,
+    pub threat_per_occupant: Option<i32>,
+    pub defense_response: Option<i32>,
+    pub iq_harvester: Option<u8>,
+    pub iq_production: Option<u8>,
+    pub iq_repair_sell: Option<u8>,
+}
+
+impl SkirmishAiRules {
+    fn read(lookup: &SectionIndex<'_>) -> Self {
+        fn rows<T>(raw: Option<&str>, parse: impl Fn(&str) -> Option<T>) -> [Option<T>; 3] {
+            let mut parts = raw.unwrap_or_default().split(',');
+            std::array::from_fn(|_| parts.next().and_then(&parse))
+        }
+        let general = |key| lookup.value("General", key);
+        let counts = |key| rows(general(key), super::parse_u32_clamped);
+        let iq = |key| lookup.value("IQ", key).and_then(parse_u16_clamped)
+            .map(|value| value.min(u16::from(u8::MAX)) as u8);
+        Self {
+            team_delays: counts("TeamDelays"),
+            hate_delays: counts("AIHateDelays"),
+            fill_earliest: rows(general("FillEarliestTeamProbability"), |raw| {
+                let raw = raw.trim();
+                parse_i32_floor(raw.strip_suffix('%').unwrap_or(raw)).map(|n| n.clamp(0, 100))
+            }),
+            total_cap: counts("TotalAITeamCap"),
+            min_defense: counts("MinimumAIDefensiveTeams"),
+            max_defense: counts("MaximumAIDefensiveTeams"),
+            use_min_defense: general("UseMinDefenseRule").map(|v| parse_bool(v, true)),
+            success_delta: general("AITriggerSuccessWeightDelta").and_then(parse_i32_floor),
+            failure_delta: general("AITriggerFailureWeightDelta").and_then(parse_i32_floor),
+            track_coefficient: general("AITriggerTrackRecordCoefficient").and_then(parse_i32_floor),
+            nearest_enemy: general("AINearestEnemy").map(|v| parse_bool(v, false)),
+            credit_cutoff: general("AIAlternateProductionCreditCutoff").and_then(super::parse_u32_clamped),
+            credit_reserve: lookup.value("AI", "CreditReserve").and_then(super::parse_u32_clamped),
+            threat_per_occupant: general("ThreatPerOccupant").and_then(parse_i32_floor),
+            defense_response: lookup.value("AI", "ComputerBaseDefenseResponse").and_then(parse_i32_floor),
+            iq_harvester: iq("Harvester"),
+            iq_production: iq("Production"),
+            iq_repair_sell: iq("RepairSell"),
+        }
+    }
+}
+
 /// Once-parsed global rules binding for match / sim consumers.
 #[derive(Clone, Debug)]
 pub struct General {
+    pub skirmish_ai: SkirmishAiRules,
     pub queue_capacity: usize,
     pub buildup_ticks: u32,
     pub harvester_too_far: u32,
@@ -622,6 +683,7 @@ pub struct General {
 impl Default for General {
     fn default() -> Self {
         Self {
+            skirmish_ai: SkirmishAiRules::default(),
             queue_capacity: 30,
             buildup_ticks: 0,
             harvester_too_far: DEFAULT_HARVESTER_TOO_FAR,
@@ -675,6 +737,7 @@ impl General {
     /// Parse `[General]` + `[CombatDamage]` once from the section index.
     pub(super) fn new(lookup: &SectionIndex<'_>) -> Self {
         let mut g = Self::default();
+        g.skirmish_ai = SkirmishAiRules::read(lookup);
         g.queue_capacity = parse_queue_capacity(lookup);
         g.buildup_ticks =
             parse_nonneg_minutes_ticks_900(lookup.value("General", "BuildupTime").unwrap_or(""))
@@ -1665,6 +1728,50 @@ mod tests {
             );
         }
         map
+    }
+
+    #[test]
+    fn skirmish_ai_preserves_sparse_difficulty_rows_and_signed_weights() {
+        let rules = Rules::new(&sections(&[
+            ("gEnErAl", &[
+                ("TeamDelays", "10,20,30"),
+                ("teamdelays", "12.8, ,0"),
+                ("AIHateDelays", "8,invalid,91,222"),
+                ("MinimumAIDefensiveTeams", "0,1"),
+                ("MaximumAIDefensiveTeams", "5,6,7"),
+                ("TotalAITeamCap", "16,12,0"),
+                ("UseMinDefenseRule", "off"),
+                ("FillEarliestTeamProbability", "35%,120,0"),
+                ("AITriggerSuccessWeightDelta", "13"),
+                ("AITriggerFailureWeightDelta", "-31"),
+                ("AITriggerTrackRecordCoefficient", "2"),
+                ("AINearestEnemy", "yes"),
+                ("ThreatPerOccupant", "15"),
+                ("AIAlternateProductionCreditCutoff", "333"),
+            ]),
+            ("AI", &[("CreditReserve", "34"), ("ComputerBaseDefenseResponse", "6")]),
+            ("IQ", &[("Harvester", "1"), ("RepairSell", "2"), ("Production", "4")]),
+        ]));
+        let ai = &rules.general.skirmish_ai;
+        assert_eq!(ai.team_delays, [Some(12), None, Some(0)]);
+        assert_eq!(ai.hate_delays, [Some(8), None, Some(91)]);
+        assert_eq!(ai.min_defense, [Some(0), Some(1), None]);
+        assert_eq!(ai.max_defense, [Some(5), Some(6), Some(7)]);
+        assert_eq!(ai.total_cap, [Some(16), Some(12), Some(0)]);
+        assert_eq!(ai.use_min_defense, Some(false));
+        assert_eq!(ai.fill_earliest, [Some(35), Some(100), Some(0)]);
+        assert_eq!(ai.success_delta, Some(13));
+        assert_eq!(ai.failure_delta, Some(-31));
+        assert_eq!(ai.track_coefficient, Some(2));
+        assert_eq!(ai.nearest_enemy, Some(true));
+        assert_eq!(ai.threat_per_occupant, Some(15));
+        assert_eq!(ai.credit_cutoff, Some(333));
+        assert_eq!(ai.credit_reserve, Some(34));
+        assert_eq!(ai.defense_response, Some(6));
+        assert_eq!(ai.iq_harvester, Some(1));
+        assert_eq!(ai.iq_repair_sell, Some(2));
+        assert_eq!(ai.iq_production, Some(4));
+        assert_eq!(Rules::new(&Sections::new()).general.skirmish_ai, Default::default());
     }
 
     #[test]

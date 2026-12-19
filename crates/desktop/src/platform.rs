@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalSize, Size};
@@ -18,6 +18,9 @@ use crate::config::Config;
 use crate::game::Game;
 use crate::present::{CONTENT_HEIGHT, CONTENT_WIDTH, Presenter, logical};
 
+// Pace the surface independently. A simulation wake does not imply a repaint.
+const PAINT_PERIOD: Duration = Duration::from_millis(15);
+
 /// Run the desktop shell until the window closes, the game quits, or `--frames` completes.
 pub fn run(cfg: Config) -> Result<(), String> {
     let frames_limit = cfg.frames;
@@ -27,6 +30,10 @@ pub fn run(cfg: Config) -> Result<(), String> {
         None => Vec::new(),
     };
 
+    let fixed_step = script.iter().any(|e| matches!(e.kind, ScriptKind::FixedStep));
+    if fixed_step && frames_limit.is_none() {
+        return Err("fixed-step requires --frames".into());
+    }
     // Mid-run captures activate only with `--frames` + `--script` + `--snapshot`.
     let capture_frames = plan_capture_frames(&script, frames_limit.is_some(), snapshot.is_some())?;
 
@@ -47,6 +54,7 @@ pub fn run(cfg: Config) -> Result<(), String> {
         presenter: None,
         surface_w: CONTENT_WIDTH,
         surface_h: CONTENT_HEIGHT,
+        measure_size: PhysicalSize::new(CONTENT_WIDTH, CONTENT_HEIGHT),
         script,
         script_index: 0,
         frames_limit,
@@ -62,6 +70,9 @@ pub fn run(cfg: Config) -> Result<(), String> {
         work_ended: None,
         move_submit_ms: Vec::new(),
         last_frame: Instant::now(),
+        next_paint: Instant::now(),
+        sim_elapsed: Duration::ZERO,
+        fixed_step,
         started: Instant::now(),
         focused: true,
         dragging: false,
@@ -91,6 +102,7 @@ struct App {
     presenter: Option<Presenter>,
     surface_w: u32,
     surface_h: u32,
+    measure_size: PhysicalSize<u32>,
     script: Vec<ScriptEvent>,
     script_index: usize,
     frames_limit: Option<u32>,
@@ -107,6 +119,9 @@ struct App {
     work_ended: Option<Instant>,
     move_submit_ms: Vec<f64>,
     last_frame: Instant,
+    next_paint: Instant,
+    sim_elapsed: Duration,
+    fixed_step: bool,
     started: Instant,
     focused: bool,
     dragging: bool,
@@ -138,6 +153,7 @@ enum ScriptKind {
     HeldArrow(String, bool),
     Resize(PhysicalSize<u32>),
     Report,
+    FixedStep,
     /// Save this presented frame beside `--snapshot` as `{stem}-f{frame}.png`.
     Capture,
     /// Arm a single capture for the first presentation at or past a clip frame.
@@ -274,10 +290,12 @@ impl App {
                     if down { self.pressed.insert(key); } else { self.pressed.remove(&key); }
                 }
                 ScriptKind::Resize(size) => {
+                    self.measure_size = size;
                     if let Some(actual) = self.window.as_ref().and_then(|w| w.request_inner_size(size)) {
                         self.resize_surface(actual);
                     }
                 }
+                ScriptKind::FixedStep => {}
                 ScriptKind::Report => {
                     // `presented` is the zero-based frame about to be drawn.
                     let elapsed_ms = self.started.elapsed().as_secs_f64() * 1000.0;
@@ -299,6 +317,25 @@ impl App {
         }
     }
 
+    fn pump(&mut self, now: Instant) -> Option<Instant> {
+        // Some window managers coalesce multiple timer wakes into one.
+        // Drain already-due batches within one short slice. A single wake
+        // must not turn into a limit of eight steps per display refresh.
+        let mut next = self.game.pump_clock(now);
+        if self.game.timed_fast_forward() {
+            while next.is_some_and(|deadline| deadline <= now) {
+                if now.elapsed() >= Duration::from_millis(5) {
+                    break;
+                }
+                next = self.game.pump_clock(now);
+            }
+        }
+        if self.measuring() {
+            self.sim_elapsed += now.elapsed();
+        }
+        next
+    }
+
     fn render_frame(&mut self, event_loop: &ActiveEventLoop) {
         if self.finished {
             return;
@@ -316,8 +353,26 @@ impl App {
         // `--frames` measurement: always advance by real wall time.
         let dt_ms = frame_delta_ms(self.focused, self.measuring(), wall_ms);
         self.last_frame = now;
+        self.next_paint = paint_deadline(self.next_paint, now);
 
+        let between_paints = std::mem::take(&mut self.sim_elapsed);
         self.apply_script_for_frame();
+        if self.measuring() && self.presented < 8
+            && (self.surface_w, self.surface_h) != (self.measure_size.width, self.measure_size.height)
+        {
+            // Initial screen migration can deliver a stale resize after a
+            // scale change. Request physical pixels and verify the real result.
+            if let Some(window) = self.window.as_ref() {
+                let actual = window.request_inner_size(self.measure_size)
+                    .unwrap_or_else(|| window.inner_size());
+                self.resize_surface(actual);
+            }
+        }
+        // At free speed a complete target line lifetime can fit between two
+        // paints. Submit the first post-command tick before another batch.
+        if !self.fixed_step && (self.focused || self.measuring()) && self.game.order_needs_paint() {
+            self.pump(Instant::now());
+        }
         let held = |name: &str| i32::from(self.pressed.contains(name));
         self.game.set_scroll_keys((
             held("ArrowRight") - held("ArrowLeft"),
@@ -348,9 +403,9 @@ impl App {
             return;
         }
 
-        // Capture and present refer to the same world state. Finish this
-        // frame's ticks before handling the next input, even under rapid fire.
-        let mut post_ms = 0.0;
+        // Frame-indexed capture is opt-in. All other simulations advance
+        // independently in the event pump, including timed measurements.
+        let during_paint = std::mem::take(&mut self.sim_elapsed);
         if let Some(frame) = after_submit {
             if frame.new_move {
                 if let Some(end) = submitted {
@@ -360,13 +415,14 @@ impl App {
                     });
                 }
             }
-            let start = submitted.map(|_| Instant::now());
-            self.game.finish_battle_frame(frame);
-            if let Some(start) = start {
-                post_ms = start.elapsed().as_secs_f64() * 1000.0;
-                self.game.timing_ms.0 = post_ms;
+            if self.fixed_step {
+                let start = Instant::now();
+                self.game.capture_step();
+                self.sim_elapsed += start.elapsed();
             }
         }
+        let post_ms = (between_paints + std::mem::take(&mut self.sim_elapsed)).as_secs_f64() * 1000.0;
+        self.game.timing_ms.0 = post_ms + during_paint.as_secs_f64() * 1000.0;
 
         // Include all simulation work in the CPU budget, excluding PNG
         // encoding. Submission time alone measures the response to input.
@@ -382,7 +438,9 @@ impl App {
             }
             // Measure only scripted runs. The gap includes event dispatch and
             // waiting for another redraw, excluding the previous frame's work.
-            let gap = self.work_ended.map_or(0.0, |t| ms(now.duration_since(t)));
+            let gap = self.work_ended.map_or(0.0, |t| {
+                ms(now.duration_since(t).saturating_sub(between_paints))
+            });
             self.present_ms.push(ms(end.duration_since(submit)));
             self.event_gap_ms.push(gap);
             self.frame_ms.push(wall_ms);
@@ -600,6 +658,9 @@ impl ApplicationHandler for App {
                 self.finished = true;
                 event_loop.exit();
             }
+            WindowEvent::ScaleFactorChanged { mut inner_size_writer, .. } if self.measuring() => {
+                let _ = inner_size_writer.request_inner_size(self.measure_size);
+            }
             WindowEvent::Resized(size) => {
                 self.resize_surface(size);
                 if self.measuring() {
@@ -629,6 +690,7 @@ impl ApplicationHandler for App {
                     }
                 } else {
                     self.focused = false;
+                    self.game.suspend_clock(Instant::now());
                     self.clear_presses();
                     self.last_frame = Instant::now();
                 }
@@ -670,13 +732,39 @@ impl ApplicationHandler for App {
         if self.finished {
             return;
         }
-        // Continuous presents while focused (or under --frames). Idle otherwise.
-        if self.focused || self.frames_limit.is_some() {
+        if self.window.is_none() || !(self.focused || self.measuring()) {
+            event_loop.set_control_flow(ControlFlow::Wait);
+            return;
+        }
+
+        let now = Instant::now();
+        let urgent = !self.fixed_step && self.game.order_needs_paint();
+        let wake = if self.fixed_step || urgent || self.presented == 0 {
+            self.next_paint
+        } else {
+            self.pump(now).map_or(self.next_paint, |t| t.min(self.next_paint))
+        };
+        let end = Instant::now();
+        if urgent || end >= self.next_paint {
             if let Some(window) = self.window.as_ref() {
                 window.request_redraw();
             }
         }
-        event_loop.set_control_flow(ControlFlow::Wait);
+        event_loop.set_control_flow(if urgent || wake <= end {
+            ControlFlow::Poll
+        } else {
+            ControlFlow::WaitUntil(wake)
+        });
+    }
+}
+
+// Keep timer jitter out of the long-term period. A stalled/early paint starts
+// a new span, without scheduling a burst of catch-up draws.
+fn paint_deadline(previous: Instant, now: Instant) -> Instant {
+    if now < previous || now >= previous + PAINT_PERIOD {
+        now + PAINT_PERIOD
+    } else {
+        previous + PAINT_PERIOD
     }
 }
 
@@ -892,6 +980,12 @@ fn parse_script_line(line: &str) -> Result<ScriptEvent, String> {
     let action = parts.next().ok_or_else(|| "missing action".to_string())?;
 
     match action {
+        "fixed-step" => {
+            if frame != 0 || parts.next().is_some() {
+                return Err("fixed-step is a frame-zero directive without arguments".into());
+            }
+            Ok(ScriptEvent { frame, kind: ScriptKind::FixedStep })
+        }
         "report" => {
             if parts.next().is_some() {
                 return Err("report takes no arguments".into());
@@ -990,6 +1084,23 @@ fn parse_script_line(line: &str) -> Result<ScriptEvent, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_deadlines_do_not_accumulate_small_wake_delays() {
+        let start = Instant::now();
+        let phase = start + Duration::from_micros(321);
+        assert_eq!(paint_deadline(start, phase), start + PAINT_PERIOD);
+        let late = start + PAINT_PERIOD * 6;
+        assert_eq!(paint_deadline(start, late), late + PAINT_PERIOD);
+        assert_eq!(paint_deadline(late, phase), phase + PAINT_PERIOD);
+    }
+
+    #[test]
+    fn fixed_capture_requires_a_frame_zero_directive() {
+        assert!(parse_script("0 fixed-step").is_ok());
+        assert!(parse_script("1 fixed-step").is_err());
+        assert!(parse_script("0 fixed-step 3").is_err());
+    }
 
     #[test]
     fn resize_script_uses_physical_pixels() {

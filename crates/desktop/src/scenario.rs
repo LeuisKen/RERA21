@@ -6,6 +6,7 @@
 
 mod opening;
 mod sites;
+mod skirmish_ai;
 
 use crate::campaign;
 use crate::config::{
@@ -78,6 +79,7 @@ pub type LoadedScenario = (
     Terrain,
     BattleSession,
     BattleResponse,
+    Ini,
     Ini,
     HashMap<u32, u8>,
 );
@@ -152,8 +154,7 @@ pub fn load(lib: &Library, cfg: &Config) -> Result<LoadedScenario, String> {
 
     // Preserve scene metadata without starting campaign triggers in skirmish.
     if !cfg.campaign {
-        req.scenario = map_sections.iter().find(|(k, _)| k.eq_ignore_ascii_case("Lighting"))
-            .map(|(key, rows)| Sections::from([(key.clone(), rows.clone())]));
+        req.scenario = skirmish_metadata(&map_sections);
     }
     let mut opening_plan: Option<OpeningPlan> = None;
     let mut initial_facings = if cfg.campaign {
@@ -179,9 +180,7 @@ pub fn load(lib: &Library, cfg: &Config) -> Result<LoadedScenario, String> {
         req.types = types;
         req.foundations = foundations;
         req.skirmish_ai = req.rules.is_some();
-        req.skirmish_seats = skirmish_seat_list(setup)?;
-        let country = concrete_country(setup.rows[0].country);
-        req.player_country = Some(crate::menu::loading::COUNTRY_KEYS[country as usize].into());
+        bind_skirmish_seats(&mut req, setup)?;
         // MCV redeploy, crates and superweapons still need rule overrides.
         site_facings
     };
@@ -244,6 +243,16 @@ pub fn load(lib: &Library, cfg: &Config) -> Result<LoadedScenario, String> {
         return Err("no valid units for session".into());
     }
 
+    // The sidebar must see the same merged type lists, names and flags as
+    // the session. Preserve their order before transferring the request.
+    let hud_rules = req.rules.as_ref().map(Ini::from_sections).unwrap_or_default();
+    // AI definitions belong to the simulation. Keep them out of the sidebar,
+    // art lookup and campaign trigger tables.
+    if req.skirmish_ai && !req.campaign {
+        if let Some(rules) = req.rules.as_mut() {
+            skirmish_ai::attach(lib, profile, &map_ini, rules);
+        }
+    }
     let mut session = BattleSession::new();
     // Playable / height / facings bind inside start_native after reserve and before
     // mission.advance(0) / tick_teams so opening ForceFacing / scatter see real map
@@ -278,7 +287,7 @@ pub fn load(lib: &Library, cfg: &Config) -> Result<LoadedScenario, String> {
         return Err("map ore rejected".into());
     }
     // initial_facings returned for the desktop motion tracker (not re-seeded).
-    Ok((land, session, response, map_ini, initial_facings))
+    Ok((land, session, response, map_ini, hud_rules, initial_facings))
 }
 
 /// Row-major playable mask from terrain `in_playable` for the final battle grid.
@@ -500,17 +509,24 @@ fn has_hostile_skirmish_opponent(seats: &[(usize, Seat)]) -> bool {
         .any(|(row, seat)| *row != 0 && !teams_allied(player_team, seat.team))
 }
 
-/// Enabled human + CPU rows as match `SkirmishSeat` entries (raw side / team / cpu).
-fn skirmish_seat_list(setup: &Setup) -> Result<Vec<SkirmishSeat>, String> {
+/// Pair each enabled seat with the same resolved country used for its starting units.
+fn bind_skirmish_seats(req: &mut StartRequest, setup: &Setup) -> Result<(), String> {
     let seats = active_skirmish_seats(setup)?;
-    Ok(seats
+    (req.skirmish_seats, req.skirmish_countries) = seats
         .into_iter()
-        .map(|(row, seat)| SkirmishSeat {
-            side: Setup::side_for_row(row),
-            team: seat.team,
-            cpu: if row == 0 { 0 } else { seat.cpu },
+        .map(|(row, seat)| {
+            let side = Setup::side_for_row(row);
+            let country = concrete_country(seat.country) as usize;
+            let entry = SkirmishSeat {
+                side,
+                team: seat.team,
+                cpu: if row == 0 { 0 } else { seat.cpu },
+            };
+            (entry, (side, crate::menu::loading::COUNTRY_KEYS[country].to_owned()))
         })
-        .collect())
+        .unzip();
+    req.player_country = req.skirmish_countries.first().map(|(_, key)| key.clone());
+    Ok(())
 }
 
 fn start_waypoint_id(start: u8) -> Option<u32> {
@@ -672,6 +688,24 @@ fn expand_grid_for_units(width: &mut i32, height: &mut i32, units: &[UnitDto]) {
             *height = need_h;
         }
     }
+}
+
+fn skirmish_metadata(sections: &Sections) -> Option<Sections> {
+    let mut out = Sections::new();
+    for (key, rows) in sections {
+        if key.eq_ignore_ascii_case("Lighting") {
+            out.insert(key.clone(), rows.clone());
+        } else if key.eq_ignore_ascii_case("Basic") {
+            let flags: Vec<_> = rows.iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case("FreeRadar"))
+                .cloned()
+                .collect();
+            if !flags.is_empty() {
+                out.insert(key.clone(), flags);
+            }
+        }
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 fn ini_to_sections(ini: &Ini) -> Sections {
@@ -1643,11 +1677,8 @@ fn register_escort(
 ) {
     let id = *next_id;
     *next_id = next_id.saturating_add(1);
-    let mut dto = unit_dto(id, side, escort.unit.kind, escort.x, escort.y);
-    if escort.unit.hp > 0 {
-        dto.hp = escort.unit.hp;
-    }
-    units.push(dto);
+    // The match scales baseline HP to each type's Strength once at start.
+    units.push(unit_dto(id, side, escort.unit.kind, escort.x, escort.y));
     types.insert(id.to_string(), escort.unit.type_id.clone());
 }
 
@@ -1734,11 +1765,14 @@ fn skirmish_units_with_sites(
         )?;
     }
 
-    let sections = rules.cloned().unwrap_or_default();
-    let map_last = width.saturating_add(height).saturating_sub(1).max(1);
+    let empty_rules = Sections::new();
+    let map_last = i32::try_from(land.map.width.saturating_add(land.map.height))
+        .unwrap_or(i32::MAX)
+        .saturating_sub(1)
+        .max(1);
     let land_ref = &*land;
     let (plan, escorts) = opening::plan_seat_placements(
-        &sections,
+        rules.unwrap_or(&empty_rules),
         setup,
         profile,
         map_id,
@@ -1750,7 +1784,7 @@ fn skirmish_units_with_sites(
             if x < 0 || y < 0 || x >= width || y >= height {
                 return false;
             }
-            if cell_placement_blocked(land_ref, x, y) {
+            if !land_ref.in_playable(x, y) || cell_placement_blocked(land_ref, x, y) {
                 return false;
             }
             occupied.insert(cell_key(x, y))
@@ -2260,11 +2294,33 @@ mod tests {
         assert_ne!(a.rows[1].country, RANDOM_COUNTRY);
         assert!(a.rows[1].country < 10);
         assert_eq!(a.rows[0].country, 0);
+        let mut req = StartRequest::default();
+        bind_skirmish_seats(&mut req, &a).unwrap();
+        assert_eq!(req.player_country.as_deref(), Some("Americans"));
+        assert_eq!(req.skirmish_countries[1].1, crate::menu::loading::COUNTRY_KEYS[a.rows[1].country as usize]);
         // Explicit seed overrides map hash.
         assert_eq!(cfg.match_seed(), 12345);
         assert_eq!(local_simulation_seed("seeded.map"), crc32fast::hash(b"seeded.map"));
         cfg.setup.seed = None;
         assert_eq!(cfg.match_seed(), local_simulation_seed("seeded.map"));
+    }
+
+    #[test]
+    fn opening_escort_dto_carries_full_baseline_hp_before_match_scaling() {
+        let mut units = Vec::new();
+        let mut types = BTreeMap::new();
+        let mut next = 1;
+        for (kind, type_id) in [(KIND_TANK, "MTNK"), (KIND_INFANTRY, "E1")] {
+            let escort = opening::PlacedEscort {
+                unit: opening::EscortUnit { type_id: type_id.into(), kind },
+                x: 2, y: 3,
+            };
+            register_escort(&mut units, &mut types, &mut next, 0, &escort);
+        }
+        assert_eq!(units[0].hp, 240);
+        assert_eq!(units[1].hp, 100);
+        assert_eq!(types["1"], "MTNK");
+        assert_eq!(types["2"], "E1");
     }
 
     #[test]
@@ -2404,6 +2460,7 @@ mod tests {
     #[test]
     fn empty_seat_skips_side_one_and_maps_extra_cpu_to_side_four() {
         let mut setup = Setup::default();
+        setup.rows[0].country = 1;
         setup.rows[1].cpu = 0; // close first computer row
         setup.rows[2].cpu = 1;
         setup.rows[2].country = 4;
@@ -2415,7 +2472,10 @@ mod tests {
         assert_eq!(Setup::side_for_row(seats[0].0), 0);
         assert_eq!(Setup::side_for_row(seats[1].0), 4);
 
-        let list = skirmish_seat_list(&setup).expect("seats");
+        let mut req = StartRequest::default();
+        bind_skirmish_seats(&mut req, &setup).expect("seats");
+        assert_eq!(req.skirmish_countries, [(0, String::from("French")), (4, String::from("Russians"))]);
+        let list = req.skirmish_seats;
         assert_eq!(list.len(), 2);
         assert_eq!(list[0].side, 0);
         assert_eq!(list[0].cpu, 0);
@@ -2439,7 +2499,9 @@ mod tests {
         setup.rows[2].team = 0;
         let seats = active_skirmish_seats(&setup).expect("has enemy");
         assert_eq!(seats.len(), 3);
-        let list = skirmish_seat_list(&setup).expect("list");
+        let mut req = StartRequest::default();
+        bind_skirmish_seats(&mut req, &setup).expect("list");
+        let list = req.skirmish_seats;
         assert_eq!(list[0].team, 1);
         assert_eq!(list[1].side, 1);
         assert_eq!(list[1].team, 1);
@@ -2456,7 +2518,9 @@ mod tests {
         setup.rows[1].team = 0;
         setup.rows[4].cpu = 1;
         setup.rows[4].team = 2;
-        let list = skirmish_seat_list(&setup).expect("multi");
+        let mut req = StartRequest::default();
+        bind_skirmish_seats(&mut req, &setup).expect("multi");
+        let list = req.skirmish_seats;
         assert_eq!(list.len(), 3);
         assert_eq!(list[0].side, 0);
         assert_eq!(list[0].team, 0);
@@ -2589,6 +2653,17 @@ mod tests {
         ];
         let err = assign_start_origins(&map, &crowded).unwrap_err();
         assert!(err.contains("no free start"), "{err}");
+    }
+
+    #[test]
+    fn skirmish_preserves_free_radar_without_enabling_mission_actions() {
+        let ini = Ini::parse(b"[Basic]\nFreeRadar=yes\nPlayer=FORCE\n[Lighting]\nAmbient=1\n[Actions]\nTrigger=0\n").unwrap();
+        let meta = skirmish_metadata(&ini_to_sections(&ini)).unwrap();
+        assert_eq!(meta.len(), 2);
+        assert_eq!(meta["Basic"], [("FreeRadar".into(), "yes".into())]);
+        assert_eq!(meta["Lighting"].len(), 1);
+        let other = Ini::parse(b"[Basic]\nPlayer=FORCE\n").unwrap();
+        assert!(skirmish_metadata(&ini_to_sections(&other)).is_none());
     }
 
     #[test]

@@ -28,6 +28,19 @@ pub struct Ini {
 }
 
 impl Ini {
+    /// Project already parsed and merged sections without a text round trip.
+    pub fn from_sections(sections: &std::collections::BTreeMap<String, Vec<(String, String)>>) -> Self {
+        let mut result = Ini::default();
+        result.sections.reserve(sections.len());
+        for (name, entries) in sections {
+            result.sections.push(Section {
+                name: name.clone(),
+                entries: entries.clone(),
+            });
+        }
+        result
+    }
+
     pub fn parse(data: &[u8]) -> Result<Self, String> {
         if data.len() > MAX_INPUT {
             return Err("ini input too large".into());
@@ -373,6 +386,35 @@ fn parse_usize_saturating(raw: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn from_sections_preserves_order_and_supports_case_insensitive_lookup() {
+        let mut map = std::collections::BTreeMap::new();
+        map.insert(
+            "alpha".to_string(),
+            vec![
+                ("Key".to_string(), "one".to_string()),
+                ("b".to_string(), "two".to_string()),
+            ],
+        );
+        map.insert(
+            "beta".to_string(),
+            vec![("c".to_string(), "three".to_string())],
+        );
+
+        let ini = Ini::from_sections(&map);
+
+        assert_eq!(
+            ini.names().collect::<Vec<_>>(),
+            vec!["alpha", "beta"]
+        );
+
+        assert_eq!(ini.section("Alpha").unwrap(), map["alpha"]);
+        assert_eq!(ini.get("alpha", "KEY"), Some("one"));
+        assert_eq!(ini.get("ALPHA", "b"), Some("two"));
+        assert_eq!(ini.get("beta", "C"), Some("three"));
+        assert_eq!(ini.get("alpha", "missing"), None);
+    }
 
     #[test]
     fn parses_sections_keys_comments_and_casefold() {

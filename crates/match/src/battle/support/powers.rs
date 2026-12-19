@@ -435,6 +435,7 @@ impl Powers {
                 Active::Storm(mut e) => {
                     let finished = e.tick(battle, rules, globals, self);
                     if finished {
+                        battle.detection_set_storm(e.side, false);
                         true
                     } else {
                         still_storm = true;

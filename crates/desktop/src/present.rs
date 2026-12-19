@@ -156,8 +156,9 @@ impl Presenter {
             format,
             width,
             height,
-            // Vsync on; latency 1 keeps the present queue short.
-            present_mode: wgpu::PresentMode::Fifo,
+            // Keep drawable acquisition from blocking the game clock for a
+            // full refresh. Fall back to synchronized presentation if needed.
+            present_mode: wgpu::PresentMode::AutoNoVsync,
             desired_maximum_frame_latency: 1,
             alpha_mode,
             view_formats: vec![],

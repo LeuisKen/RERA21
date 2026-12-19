@@ -14,8 +14,6 @@ pub(super) struct UnitNeed {
 
 /// Hard cap on simultaneous choice candidates (no heap on the chooser path).
 const CHOICE_CAP: usize = 32;
-/// Distributed-fire candidate / history capacity per scanner.
-const FIRE_CAP: usize = 16;
 
 /// `AI.FillEarliestTeamPercentage` default (percent).
 pub(super) const DEFAULT_FILL_EARLIEST_PERCENT: i32 = 0;
@@ -78,114 +76,6 @@ pub(super) fn choose_unit(
     }
     let pick = draw(0, (choice_len as i32) - 1).clamp(0, (choice_len as i32) - 1) as usize;
     Some(choices[pick])
-}
-
-/// Ordered scan candidates + fire history for distributed / cooperative targeting.
-pub(super) struct DistributedFire {
-    candidates: [(u32, i32); FIRE_CAP],
-    cand_len: u8,
-    history: [u32; FIRE_CAP],
-    hist_len: u8,
-}
-
-impl Default for DistributedFire {
-    fn default() -> Self {
-        Self {
-            candidates: [(0, 0); FIRE_CAP],
-            cand_len: 0,
-            history: [0; FIRE_CAP],
-            hist_len: 0,
-        }
-    }
-}
-
-impl DistributedFire {
-    pub(super) fn begin_scan(&mut self) {
-        self.cand_len = 0;
-    }
-
-    pub(super) fn offer(&mut self, target: u32, score: i32) {
-        if score <= 0 || (self.cand_len as usize) >= FIRE_CAP {
-            return;
-        }
-        let i = self.cand_len as usize;
-        self.candidates[i] = (target, score);
-        self.cand_len = self.cand_len.saturating_add(1);
-    }
-
-    pub(super) fn remember(&mut self, target: u32) {
-        if (self.hist_len as usize) >= FIRE_CAP {
-            return;
-        }
-        let i = self.hist_len as usize;
-        self.history[i] = target;
-        self.hist_len = self.hist_len.saturating_add(1);
-    }
-
-    /// Best unused (or best overall once history wraps) candidate.
-    /// `None` = empty scan; history cleared when the scan was empty.
-    pub(super) fn select(&mut self) -> Option<(u32, i32)> {
-        let n = self.cand_len as usize;
-        if n == 0 {
-            self.hist_len = 0;
-            return None;
-        }
-        // Retain history entries still present in this scan.
-        let mut retained = 0u8;
-        for i in 0..self.hist_len as usize {
-            let t = self.history[i];
-            if self.candidates[..n].iter().any(|(id, _)| *id == t) {
-                self.history[retained as usize] = t;
-                retained = retained.saturating_add(1);
-            }
-        }
-        self.hist_len = retained;
-
-        let unused = self.candidates[..n]
-            .iter()
-            .any(|(id, _)| !self.history_contains(*id));
-        if !unused {
-            self.hist_len = 0;
-        }
-
-        let mut best: Option<(u32, i32)> = None;
-        for &(id, score) in self.candidates[..n].iter() {
-            if unused && self.history_contains(id) {
-                continue;
-            }
-            let better = match best {
-                None => true,
-                Some((_, bs)) => score > bs,
-            };
-            if better {
-                best = Some((id, score));
-            }
-        }
-        best
-    }
-
-    pub(super) fn expire(&mut self, target: u32) {
-        let n = self.cand_len as usize;
-        if let Some(i) = self.candidates[..n].iter().position(|(id, _)| *id == target) {
-            let last = n - 1;
-            self.candidates[i] = self.candidates[last];
-            self.candidates[last] = (0, 0);
-            self.cand_len = last as u8;
-        }
-        let h = self.hist_len as usize;
-        if let Some(i) = self.history[..h].iter().position(|id| *id == target) {
-            let last = h - 1;
-            self.history[i] = self.history[last];
-            self.history[last] = 0;
-            self.hist_len = last as u8;
-        }
-    }
-
-    fn history_contains(&self, target: u32) -> bool {
-        self.history[..self.hist_len as usize]
-            .iter()
-            .any(|id| *id == target)
-    }
 }
 
 /// Team under-strength gate: desired>2 → total ≤ desired/3; else total < desired.
@@ -397,50 +287,42 @@ impl SquadProduction {
     }
 }
 
-/// Assign up to `out.len()` idle shooters to distinct enemy targets (stable id order).
-/// Writes `(shooter_id, target_id, target_x, target_y)` into `out`; returns count.
+/// Assign each shooter once. Targets are in stable preference order.
+/// A round offers each positive threat once, then starts over. A previous
+/// assignment reduces the score, including in later rounds.
 pub(super) fn assign_fire_targets(
     shooters: &[(u32, i32, i32)],
     targets: &[(u32, i32, i32, i32)],
-    out: &mut [(u32, u32, i32, i32)],
-) -> usize {
-    if shooters.is_empty() || targets.is_empty() || out.is_empty() {
-        return 0;
+    out: &mut Vec<(u32, u32, i32, i32)>,
+    history: &mut Vec<usize>,
+) {
+    out.clear();
+    let available = targets.iter().filter(|row| row.3 > 0).count();
+    if available == 0 {
+        return;
     }
-    let mut fire = DistributedFire::default();
-    let mut assigned = [false; FIRE_CAP];
-    let target_n = targets.len().min(FIRE_CAP);
-    let mut written = 0usize;
-
-    for &(sid, sx, sy) in shooters {
-        if written >= out.len() {
-            break;
+    history.clear();
+    history.resize(targets.len(), 0);
+    for (i, &(sid, sx, sy)) in shooters.iter().enumerate() {
+        let round = i / available + 1;
+        let mut best_score = 0;
+        let mut best = None;
+        for (j, &(_, tx, ty, threat)) in targets.iter().enumerate() {
+            if history[j] == round {
+                continue;
+            }
+            let score = fire_score((sx, sy), (tx, ty), threat, history[j] != 0);
+            if score > best_score {
+                best_score = score;
+                best = Some(j);
+            }
         }
-        fire.begin_scan();
-        for (ti, &(tid, tx, ty, threat)) in targets[..target_n].iter().enumerate() {
-            let score = fire_score((sx, sy), (tx, ty), threat, assigned[ti]);
-            fire.offer(tid, score);
+        if let Some(j) = best {
+            history[j] = round;
+            let (tid, x, y, _) = targets[j];
+            out.push((sid, tid, x, y));
         }
-        let Some((tid, _)) = fire.select() else {
-            continue;
-        };
-        // Own the cell coords — map yields `(i32,i32,i32)`, not a reference into `targets`.
-        let Some((ti, (tx, ty, _))) = targets[..target_n]
-            .iter()
-            .enumerate()
-            .find(|(_, t)| t.0 == tid)
-            .map(|(i, t)| (i, (t.1, t.2, t.3)))
-        else {
-            continue;
-        };
-        if ti < FIRE_CAP {
-            assigned[ti] = true;
-        }
-        fire.remember(tid);
-        out[written] = (sid, tid, tx, ty);
-        written += 1;
     }
-    written
 }
 
 #[cfg(test)]
@@ -491,18 +373,18 @@ mod tests {
 
     #[test]
     fn distributed_fire_skips_history_until_wrap() {
-        let mut fire = DistributedFire::default();
-        fire.begin_scan();
-        fire.offer(10, 5);
-        fire.offer(20, 8);
-        let first = fire.select().unwrap();
-        assert_eq!(first.0, 20);
-        fire.remember(20);
-        fire.begin_scan();
-        fire.offer(10, 5);
-        fire.offer(20, 8);
-        let second = fire.select().unwrap();
-        assert_eq!(second.0, 10, "prefer unused while history holds 20");
+        let mut out = Vec::new();
+        let mut history = Vec::new();
+        assign_fire_targets(&[(1, 0, 0), (2, 0, 0), (3, 0, 0)],
+            &[(10, 2, 0, 5), (20, 2, 0, 8), (30, 1, 0, 0)], &mut out, &mut history);
+        assert_eq!(out.iter().map(|v| v.1).collect::<Vec<_>>(), [20, 10, 20]);
+        let shooters: Vec<_> = (1..=75).map(|i| (i, 0, 0)).collect();
+        let targets: Vec<_> = (1..=40).map(|i| (100 + i, 1, 0, 4)).collect();
+        assign_fire_targets(&shooters, &targets, &mut out, &mut history);
+        assert_eq!(out.len(), 75);
+        for (i, row) in out.iter().enumerate() {
+            assert_eq!(row.1, 101 + (i % 40) as u32);
+        }
     }
 
     #[test]
@@ -524,9 +406,9 @@ mod tests {
     fn assign_fire_spreads_across_targets() {
         let shooters = [(1, 0, 0), (2, 1, 0), (3, 2, 0)];
         let targets = [(10, 8, 0, 5), (11, 9, 0, 5)];
-        let mut out = [(0u32, 0u32, 0i32, 0i32); 3];
-        let n = assign_fire_targets(&shooters, &targets, &mut out);
-        assert_eq!(n, 3);
+        let mut out = Vec::new();
+        assign_fire_targets(&shooters, &targets, &mut out, &mut Vec::new());
+        assert_eq!(out.len(), 3);
         let mut tids = [out[0].1, out[1].1, out[2].1];
         tids.sort_unstable();
         assert!(tids.contains(&10) && tids.contains(&11));

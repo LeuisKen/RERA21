@@ -19,6 +19,88 @@ pub(super) enum Maneuver {
 }
 
 impl Battle {
+    /// The planner and order dispatcher use the same eligibility check. In
+    /// particular, a unit waiting to resume an advance can briefly be Idle.
+    #[must_use]
+    pub fn can_ai_attack_move(&self, side: u8, id: u32) -> bool {
+        if self.campaign || self.winner.is_some() || side == SIDE_PLAYER || !self.is_combatant(side)
+        {
+            return false;
+        }
+        let Some(i) = self.index_of(id) else {
+            return false;
+        };
+        let u = self.units[i];
+        let agent = &self.agents[i];
+        u.side == side
+            && u.hp > 0
+            && u.kind != KIND_BASE
+            && !agent.worker
+            && !agent.sleeping
+            && !agent.hunting
+            && agent.garrison_target.is_none()
+            && agent.engineer_target.is_none()
+            && matches!(agent.order, Order::Idle)
+            && agent.maneuver == Maneuver::None
+            && !self.factory_delivering(i)
+            && self.unit_mobile(i)
+            && self.has_weapon(i)
+            && !agent.no_passive
+            && (agent.special.capacity == 0 || self.control_can_auto_acquire(i))
+            && !self.is_deployed(id)
+    }
+
+    /// Commit idle combatants to an assault. The return value counts distinct
+    /// units given a new formation destination, not units already at their slot.
+    /// Ordinary AI travel, including harvesting, remains a separate command.
+    pub fn ai_attack_move_for(&mut self, side: u8, ids: &[u32], x: i32, y: i32) -> usize {
+        if !self.in_bounds(x, y) || !self.player_dest_playable(x, y) {
+            return 0;
+        }
+        self.order_ids.clear();
+        for &id in ids {
+            if self.can_ai_attack_move(side, id) {
+                self.order_ids.push(id);
+            }
+        }
+        self.order_ids.sort_unstable();
+        self.order_ids.dedup();
+        if self.order_ids.is_empty() {
+            return 0;
+        }
+        self.with_path_playable_gate(true, |b| b.assign_move_destinations(x, y));
+        // Compact the two scratch lists together before cancelling pending
+        // reservations. No-op destinations must not take ownership of a unit.
+        let mut count = 0;
+        for n in 0..self.order_ids.len() {
+            let id = self.order_ids[n];
+            let Some(i) = self.index_of(id) else { continue };
+            let dest = self.dests[n];
+            if dest == (self.units[i].x, self.units[i].y) {
+                continue;
+            }
+            self.order_ids[count] = id;
+            self.dests[count] = dest;
+            count += 1;
+        }
+        self.order_ids.truncate(count);
+        self.dests.truncate(count);
+        self.cancel_boarding_for_orders();
+        for n in 0..count {
+            let Some(i) = self.index_of(self.order_ids[n]) else {
+                continue;
+            };
+            let (x, y) = self.dests[n];
+            self.clear_maneuver(i);
+            let agent = &mut self.agents[i];
+            agent.order = Order::Move { x, y };
+            agent.maneuver = Maneuver::Advance { x, y };
+            agent.retaliate = false;
+            agent.path_outside = false;
+        }
+        count
+    }
+
     /// Attack-move living player units toward `(x, y)`. Rejects non-player / missing /
     /// dead ids and out-of-bounds, unplayable, or extreme coordinates without changing orders.
     pub fn attack_move(&mut self, ids: &[u32], x: i32, y: i32) {
@@ -541,8 +623,7 @@ impl Battle {
         if !self.has_weapon(ui) {
             return None;
         }
-        // Configured skirmish ignores the side hint inside targeting (hostile pass).
-        let target = self.nearest_living_in_weapon_range(ui, SIDE_ENEMY)?;
+        let target = self.nearest_hostile_in_weapon_range(ui)?;
         let ti = self.index_of(target)?;
         if !self.can_engage_target(ui, ti) {
             return None;
@@ -558,12 +639,13 @@ impl Battle {
         if self.units[ti].hp <= 0 {
             return false;
         }
-        let foe_ok = if self.skirmish_configured() {
+        let cpu = self.units[ui].side != SIDE_PLAYER;
+        let foe_ok = if self.skirmish_configured() || cpu {
             self.hostile(self.units[ui].side, self.units[ti].side)
         } else {
             self.units[ti].side == SIDE_ENEMY
         };
-        if !foe_ok {
+        if !foe_ok || (cpu && (!self.auto_candidate(ti) || !self.auto_target_visible(ui, ti))) {
             return false;
         }
         if !self.can_engage_target(ui, ti) {
@@ -663,6 +745,128 @@ mod tests {
             verses: [0; 11],
             secondary: None,
         }
+    }
+
+    #[test]
+    fn ai_wave_shoots_en_route_ignores_ally_and_resumes_its_formation() {
+        let mut defender = u(1, SIDE_PLAYER, KIND_INFANTRY, 4, 0);
+        defender.hp = 40;
+        let mut b = Battle::new(
+            12,
+            2,
+            vec![
+                defender,
+                u(2, 4, KIND_INFANTRY, 0, 0),
+                u(3, SIDE_ENEMY, KIND_INFANTRY, 0, 1),
+                u(4, SIDE_PLAYER, KIND_BASE, 11, 1),
+            ],
+            open_map(12, 2),
+        );
+        assert!(b.set_skirmish_teams(&[(SIDE_PLAYER, 1), (SIDE_ENEMY, 2), (4, 2)]));
+        b.manage_skirmish_end();
+        b.set_base_ai(true);
+        assert!(b.configure(2, armed(2, 20, 3)));
+        for id in [1, 3, 4] {
+            assert!(b.configure(id, unarmed_mobile()));
+        }
+        assert_eq!(b.ai_attack_move_for(4, &[2], 8, 0), 1);
+        let mut fired = false;
+        let mut resumed = false;
+        for _ in 0..100 {
+            b.tick();
+            let i = b.index_of(2).unwrap();
+            for shot in b.shots().iter().filter(|s| s.from == 2) {
+                assert_eq!(shot.to, 1);
+                assert!(shot.x < 8);
+                fired = true;
+            }
+            if fired && b.agents[i].order == (Order::Move { x: 8, y: 0 }) {
+                resumed = true;
+            }
+            if b.units[i].x == 8 && b.units[i].y == 0 {
+                break;
+            }
+        }
+        assert!(fired && resumed);
+        assert!(b.index_of(1).is_none());
+        let i = b.index_of(2).unwrap();
+        assert_eq!((b.units[i].x, b.units[i].y), (8, 0));
+        assert_eq!(b.agents[i].maneuver, Maneuver::None);
+    }
+
+    #[test]
+    fn ai_wave_counts_only_idle_armed_recipients_and_preserves_other_orders() {
+        let mut b = Battle::new(
+            16,
+            2,
+            (1..=10)
+                .map(|id| {
+                    let side = match id {
+                        1 => SIDE_PLAYER,
+                        8 => 4,
+                        _ => SIDE_ENEMY,
+                    };
+                    u(id, side, KIND_INFANTRY, id as i32, 0)
+                })
+                .collect(),
+            open_map(16, 2),
+        );
+        assert!(b.set_skirmish_teams(&[(0, 1), (1, 2), (4, 2)]));
+        for id in 1..=10 {
+            assert!(b.configure(id, armed(2, 10, 4)));
+        }
+        assert!(b.configure(3, unarmed_mobile()));
+        b.set_worker(4, true);
+        b.ai_move_for(SIDE_ENEMY, &[4, 6], 14, 1);
+        let escort = b.index_of(5).unwrap();
+        b.agents[escort].order = Order::Guard { target: 1 };
+        let holder = b.index_of(7).unwrap();
+        b.agents[holder].maneuver = Maneuver::Hold;
+        let returning = b.index_of(9).unwrap();
+        b.agents[returning].maneuver = Maneuver::Advance { x: 0, y: 0 };
+        assert!(b.configure_guard(10, 0, true));
+        let prior: Vec<_> = b.agents.iter().map(|a| (a.order, a.maneuver)).collect();
+        assert_eq!(
+            b.ai_attack_move_for(SIDE_ENEMY, &[10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 2, 99], 12, 0),
+            1
+        );
+        for (i, unit) in b.units().iter().enumerate() {
+            let a = &b.agents[i];
+            if unit.id == 2 {
+                assert_eq!(a.maneuver, Maneuver::Advance { x: 12, y: 0 });
+                assert_eq!(a.order, Order::Move { x: 12, y: 0 });
+            } else {
+                assert_eq!((a.order, a.maneuver), prior[i]);
+            }
+        }
+        assert_eq!(b.ai_attack_move_for(SIDE_ENEMY, &[2], 1, 0), 0);
+    }
+
+    #[test]
+    fn ai_wave_respects_playable_cells_and_legacy_enemy_direction() {
+        let mut b = Battle::new(
+            8,
+            1,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 2, 0),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 0, 0),
+            ],
+            open_map(8, 1),
+        );
+        assert!(b.configure(1, unarmed_mobile()));
+        assert!(b.configure(2, armed(3, 1, 10)));
+        assert!(b.set_playable(vec![true, true, true, true, true, true, true, false]));
+        assert_eq!(b.ai_attack_move_for(SIDE_PLAYER, &[1], 6, 0), 0);
+        assert_eq!(b.ai_attack_move_for(SIDE_ENEMY, &[2], 7, 0), 0);
+        assert_eq!(b.ai_attack_move_for(SIDE_ENEMY, &[2], 0, 0), 0);
+        assert!(b.order_idle(2));
+        assert_eq!(b.ai_attack_move_for(SIDE_ENEMY, &[2], 6, 0), 1);
+        b.tick();
+        let i = b.index_of(2).unwrap();
+        assert_eq!(b.agents[i].order, Order::Guard { target: 1 });
+        assert!(b.shots().iter().any(|s| s.from == 2 && s.to == 1));
+        b.tick();
+        assert_eq!(b.agents[i].order, Order::Guard { target: 1 });
     }
 
     #[test]

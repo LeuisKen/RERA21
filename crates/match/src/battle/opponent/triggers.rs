@@ -4,17 +4,13 @@
 
 use super::tactics::TeamNeed;
 
-/// Max catalogued AITrigger rows per seat (fixed storage).
-const TRIGGER_CAP: usize = 48;
-/// Max TaskForce member rows per trigger team.
-const FORCE_CAP: usize = 8;
 /// Weight that forces exclusive selection (retail priority band).
 const WEIGHT_PRIORITY: i32 = 5000;
 
-/// Default TeamDelays hard / medium / easy (multiplayer row).
-/// Skirmish seats evaluate on the plan cadence; keep delays short enough that
-/// successive AITrigger picks can follow a completed recruit within one skirmish.
+/// Legacy intervals for hard / medium / easy when a row is absent from the INI.
 pub(super) const DEFAULT_TEAM_DELAYS: [u32; 3] = [45, 60, 90];
+/// Offset between initial team checks for consecutive players, in simulation ticks.
+const OPENING_SEAT_SPACING: u32 = 175;
 /// Default TotalAITeamCap.
 pub(super) const DEFAULT_TOTAL_CAP: [u32; 3] = [30, 30, 30];
 pub(super) const DEFAULT_MIN_DEFENSE: [u32; 3] = [1, 1, 1];
@@ -122,10 +118,13 @@ impl ForceMember {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct TriggerDef {
     /// Catalog slot index used as stable id for weight records.
-    slot: u16,
+    slot: usize,
+    rule: Option<usize>,
+    // Multiple triggers may recruit one team type with a shared Max.
+    team: usize,
     condition: ConditionKind,
     /// Ownership / cash comparator operand (when applicable).
     cmp: Option<(Comparator, i32)>,
@@ -143,8 +142,7 @@ struct TriggerDef {
     hard: bool,
     enabled: bool,
     /// Primary TaskForce members.
-    force: [ForceMember; FORCE_CAP],
-    force_len: u8,
+    force: Vec<ForceMember>,
     /// Desired living combat size before attack release (sum of force counts).
     desired: u16,
 }
@@ -153,6 +151,8 @@ impl Default for TriggerDef {
     fn default() -> Self {
         Self {
             slot: 0,
+            rule: None,
+            team: 0,
             condition: ConditionKind::None,
             cmp: None,
             object: [0; 24],
@@ -167,8 +167,7 @@ impl Default for TriggerDef {
             medium: true,
             hard: true,
             enabled: true,
-            force: [ForceMember::default(); FORCE_CAP],
-            force_len: 0,
+            force: Vec::new(),
             desired: 0,
         }
     }
@@ -206,7 +205,7 @@ pub(super) struct TriggerObs {
 /// One weighted CreateTeam pick ready for squad production.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct TeamPick {
-    pub trigger_slot: u16,
+    pub trigger_slot: usize,
     pub base_defense: bool,
     pub desired: u16,
 }
@@ -214,23 +213,32 @@ pub(super) struct TeamPick {
 /// Active recruit request remaining counts (per class / type).
 #[derive(Clone, Debug, Default)]
 struct ActiveRecruit {
-    trigger_slot: u16,
+    trigger_slot: usize,
     created_tick: u32,
     base_defense: bool,
     desired: u16,
     /// Remaining force members to produce.
-    force: [ForceMember; FORCE_CAP],
-    force_len: u8,
+    force: Vec<ForceMember>,
     /// Produced toward this team (combat mobiles counted for release).
     produced: u16,
+}
+
+#[derive(Clone, Debug)]
+struct Formation {
+    team: usize,
+    defending: bool,
+    ids: Vec<u32>,
 }
 
 /// Per-seat skirmish AITrigger engine.
 #[derive(Clone, Debug)]
 pub(super) struct TriggerEngine {
-    triggers: [TriggerDef; TRIGGER_CAP],
-    trigger_len: u8,
-    weights: [WeightRecord; TRIGGER_CAP],
+    triggers: Vec<TriggerDef>,
+    weights: Vec<WeightRecord>,
+    // Id and demand row of each delivery into the current team.
+    assigned: Vec<(u32, usize)>,
+    deployed: Vec<Formation>,
+    authored: bool,
     next_tick: u32,
     team_delays: [u32; 3],
     total_cap: [u32; 3],
@@ -246,8 +254,7 @@ pub(super) struct TriggerEngine {
     armed: bool,
     active: Option<ActiveRecruit>,
     /// Scratch eligible indices.
-    eligible: [u8; TRIGGER_CAP],
-    eligible_len: u8,
+    eligible: Vec<usize>,
     rng: u32,
     /// Default assault installed (faction roster).
     defaults_ready: bool,
@@ -260,9 +267,11 @@ pub(super) struct TriggerEngine {
 impl Default for TriggerEngine {
     fn default() -> Self {
         Self {
-            triggers: [TriggerDef::default(); TRIGGER_CAP],
-            trigger_len: 0,
-            weights: [WeightRecord::default(); TRIGGER_CAP],
+            triggers: Vec::new(),
+            weights: Vec::new(),
+            assigned: Vec::new(),
+            deployed: Vec::new(),
+            authored: false,
             next_tick: 0,
             team_delays: DEFAULT_TEAM_DELAYS,
             total_cap: DEFAULT_TOTAL_CAP,
@@ -275,8 +284,7 @@ impl Default for TriggerEngine {
             ratio: 100,
             armed: true,
             active: None,
-            eligible: [0; TRIGGER_CAP],
-            eligible_len: 0,
+            eligible: Vec::new(),
             rng: 0xC3A1_u32,
             defaults_ready: false,
             defense_teams: 0,
@@ -290,6 +298,46 @@ impl TriggerEngine {
         let mut eng = Self::default();
         eng.rng = 0xC3A1_u32.wrapping_mul(u32::from(side).wrapping_add(1));
         eng
+    }
+
+    pub(super) fn bind_loaded(&mut self, general: &crate::rules::General) {
+        fn resolve(rows: [Option<u32>; 3], fallback: [u32; 3]) -> [u32; 3] {
+            std::array::from_fn(|i| rows[i].unwrap_or(fallback[i]))
+        }
+        let ai = &general.skirmish_ai;
+        self.set_team_delays(resolve(ai.team_delays, DEFAULT_TEAM_DELAYS));
+        self.set_caps(
+            resolve(ai.total_cap, DEFAULT_TOTAL_CAP),
+            resolve(ai.min_defense, DEFAULT_MIN_DEFENSE),
+            resolve(ai.max_defense, DEFAULT_MAX_DEFENSE),
+        );
+        if let Some(enabled) = ai.use_min_defense {
+            self.set_use_min_defense(enabled);
+        }
+        self.set_weight_deltas(
+            ai.success_delta.unwrap_or(DEFAULT_SUCCESS_DELTA),
+            ai.failure_delta.unwrap_or(DEFAULT_FAILURE_DELTA),
+            ai.track_coefficient.unwrap_or(DEFAULT_TRACK_COEFF),
+        );
+    }
+
+    /// The first deadline is absolute from match start. Rebinding rules and
+    /// delayed production opportunities must not restart this timer.
+    pub(super) fn arm_opening(
+        &mut self,
+        b: &rera21_sim::battle::Battle,
+        side: u8,
+        level: u8,
+        general: &crate::rules::General,
+    ) {
+        let row = difficulty_row(level);
+        if self.next_tick != 0 || general.skirmish_ai.team_delays[row].is_none() {
+            return;
+        }
+        // Count enabled seats before this one, including the human. Owner ids
+        // can contain holes for closed seats and campaign-only owners.
+        let ordinal = (0..side).filter(|&owner| b.is_combatant(owner)).count() as u32;
+        self.next_tick = self.team_delays[row].saturating_add(ordinal * OPENING_SEAT_SPACING);
     }
 
     pub(super) fn set_armed(&mut self, on: bool) {
@@ -325,7 +373,7 @@ impl TriggerEngine {
     }
 
     pub(super) fn has_catalog(&self) -> bool {
-        self.trigger_len > 0
+        !self.triggers.is_empty()
     }
 
     pub(super) fn active_desired(&self) -> Option<u16> {
@@ -336,13 +384,71 @@ impl TriggerEngine {
         self.active.as_ref().map(|a| a.produced).unwrap_or(0)
     }
 
-    pub(super) fn note_mobile_exit(&mut self, harvester: bool) {
-        if harvester {
+    #[cfg(test)]
+    fn note_mobile_exit(&mut self, type_id: &str, harvester: bool) {
+        self.accept_delivery(type_id, harvester, self.assigned.len() as u32 + 1);
+    }
+
+    /// Match the actual delivery once, regardless of the factory completion order.
+    pub(super) fn accept_delivery(&mut self, type_id: &str, harvester: bool, id: u32) {
+        if harvester || self.assigned.iter().any(|&(unit, _)| unit == id) {
             return;
         }
-        if let Some(active) = self.active.as_mut() {
+        let Some(active) = self.active.as_mut() else {
+            return;
+        };
+        for (row, member) in active.force.iter_mut().enumerate() {
+            if member.count == 0 || !member.type_id().is_some_and(|id| super::eq_id(id, type_id)) {
+                continue;
+            }
+            self.assigned.push((id, row));
+            member.count -= 1;
             active.produced = active.produced.saturating_add(1);
+            break;
         }
+    }
+
+    /// Only recruited units receive this team's command. A liquidation,
+    /// by contrast, can use the entire available roster.
+    pub(super) fn eligible_for_assault(&self, id: u32) -> bool {
+        self.active.is_none() || self.assigned.iter().any(|&(unit, _)| unit == id)
+    }
+
+    pub(super) fn retain_dispatched(&mut self, sent: impl Fn(u32) -> bool) {
+        self.assigned.retain(|&(id, _)| sent(id));
+    }
+
+    pub(super) fn is_authored(&self) -> bool {
+        self.authored
+    }
+
+    /// Reopen a slot if its recruit dies or changes owners before departure.
+    pub(super) fn update_rosters(&mut self, b: &super::Battle, side: u8) -> bool {
+        let alive = |id| super::live_unit(b, id).is_some_and(|u| u.side == side);
+        let mut changed = false;
+        if let Some(active) = &mut self.active {
+            self.assigned.retain(|&(id, row)| {
+                if alive(id) {
+                    return true;
+                }
+                active.force[row].count += 1;
+                active.produced -= 1;
+                changed = true;
+                false
+            });
+        }
+        self.deployed.retain_mut(|team| {
+            team.ids.retain(|&id| alive(id));
+            if !team.ids.is_empty() {
+                return true;
+            }
+            self.total_teams = self.total_teams.saturating_sub(1);
+            if team.defending {
+                self.defense_teams = self.defense_teams.saturating_sub(1);
+            }
+            false
+        });
+        changed
     }
 
     /// True when the active team quota is filled enough to release an attack order.
@@ -371,6 +477,7 @@ impl TriggerEngine {
 
     /// Clear active recruit after attack release or liquidation.
     pub(super) fn clear_active(&mut self) {
+        self.assigned.clear();
         if let Some(active) = self.active.take() {
             self.total_teams = self.total_teams.saturating_sub(1);
             if active.base_defense {
@@ -397,7 +504,7 @@ impl TriggerEngine {
         veh_cost: u32,
         country_side: u8,
     ) {
-        if self.defaults_ready || self.trigger_len > 0 {
+        if self.defaults_ready || !self.triggers.is_empty() {
             self.defaults_ready = true;
             return;
         }
@@ -413,21 +520,24 @@ impl TriggerEngine {
             desired: (DEFAULT_ASSAULT_INF + DEFAULT_ASSAULT_VEH) as u16,
             ..TriggerDef::default()
         };
-        assault.force[0] = ForceMember {
-            class: 0,
-            count: DEFAULT_ASSAULT_INF as u16,
-            cost: inf_cost,
-            ..ForceMember::default()
-        }
-        .with_type(inf_id);
-        assault.force[1] = ForceMember {
-            class: 1,
-            count: DEFAULT_ASSAULT_VEH as u16,
-            cost: veh_cost,
-            ..ForceMember::default()
-        }
-        .with_type(veh_id);
-        assault.force_len = 2;
+        assault.force.push(
+            ForceMember {
+                class: 0,
+                count: DEFAULT_ASSAULT_INF as u16,
+                cost: inf_cost,
+                ..ForceMember::default()
+            }
+            .with_type(inf_id),
+        );
+        assault.force.push(
+            ForceMember {
+                class: 1,
+                count: DEFAULT_ASSAULT_VEH as u16,
+                cost: veh_cost,
+                ..ForceMember::default()
+            }
+            .with_type(veh_id),
+        );
         self.push_trigger(assault);
         // Without an authored AITriggerTypes catalog, skip MinimumAIDefensiveTeams
         // gating so the assault TaskForce can fire (structure defenses stay on
@@ -450,7 +560,7 @@ impl TriggerEngine {
         difficulties: (bool, bool, bool),
         members: &[ForceMember],
     ) -> bool {
-        if self.trigger_len as usize >= TRIGGER_CAP || members.is_empty() {
+        if members.is_empty() {
             return false;
         }
         let cmp = match cmp {
@@ -460,7 +570,7 @@ impl TriggerEngine {
             },
             None => None,
         };
-        let slot = self.trigger_len as u16;
+        let slot = self.triggers.len();
         let mut def = TriggerDef {
             slot,
             condition,
@@ -484,10 +594,9 @@ impl TriggerEngine {
             def.object_len = n as u8;
         }
         let mut desired = 0u16;
-        for (i, m) in members.iter().enumerate().take(FORCE_CAP) {
-            def.force[i] = *m;
+        for m in members {
+            def.force.push(*m);
             desired = desired.saturating_add(m.count);
-            def.force_len = def.force_len.saturating_add(1);
         }
         def.desired = desired.max(1);
         self.push_trigger(def);
@@ -495,21 +604,113 @@ impl TriggerEngine {
     }
 
     fn push_trigger(&mut self, def: TriggerDef) {
-        let i = self.trigger_len as usize;
-        if i >= TRIGGER_CAP {
-            return;
-        }
-        self.weights[i] = WeightRecord {
+        self.weights.push(WeightRecord {
             weight: def.weight_current,
             attempts: 0,
             successes: 0,
-        };
-        self.triggers[i] = def;
-        self.trigger_len = self.trigger_len.saturating_add(1);
+        });
+        self.triggers.push(def);
+    }
+
+    /// Resolve stable definitions once. The rules table retains its original
+    /// row numbers even when this seat cannot own a particular team.
+    pub(super) fn bind_teams(&mut self, rules: &super::Rules, country: Option<&str>, level: u8) {
+        if self.defaults_ready || !self.triggers.is_empty() || !rules.has_skirmish_teams {
+            return;
+        }
+        self.authored = true;
+        self.defaults_ready = true;
+        let mut types = std::collections::BTreeMap::new();
+        for (row, team) in rules.skirmish_teams.iter().enumerate() {
+            if !team.enabled || !team.skirmish || team.max == 0 {
+                continue;
+            }
+            if !team.owner.eq_ignore_ascii_case("<all>")
+                && !country.is_some_and(|name| name.eq_ignore_ascii_case(&team.owner))
+            {
+                continue;
+            }
+            if !team.house.is_empty()
+                && !team.house.eq_ignore_ascii_case("<all>")
+                && !country.is_some_and(|name| name.eq_ignore_ascii_case(&team.house))
+            {
+                continue;
+            }
+            let Some(kind) = ConditionKind::from_i32(team.condition) else {
+                continue;
+            };
+            let [easy, medium, hard] = team.difficulties;
+            if !match level {
+                1 => easy,
+                3 => hard,
+                _ => medium,
+            } {
+                continue;
+            }
+            let mut members = Vec::with_capacity(team.members.len());
+            for m in &team.members {
+                let Some(techno) = m.index.and_then(|i| rules.get_by_index(i)) else {
+                    break;
+                };
+                let Ok(count) = u16::try_from(m.count) else {
+                    break;
+                };
+                if count == 0
+                    || m.type_id.len() > 24
+                    || techno.kind == super::KIND_BUILDING
+                    || !rules.available_to_country(techno, country)
+                {
+                    break;
+                }
+                members.push(
+                    ForceMember {
+                        class: techno.kind,
+                        count,
+                        cost: techno.cost,
+                        ..ForceMember::default()
+                    }
+                    .with_type(&m.type_id),
+                );
+            }
+            if members.len() != team.members.len() {
+                continue;
+            }
+            let cmp = matches!(
+                kind,
+                ConditionKind::EnemyOwns
+                    | ConditionKind::HouseOwns
+                    | ConditionKind::NeutralOwns
+                    | ConditionKind::EnemyCashExceeds
+            )
+            .then_some((team.operand, team.comparator));
+            if self.push_member_trigger(
+                kind,
+                cmp,
+                team.object.as_deref(),
+                team.weight_current,
+                team.weight_min,
+                team.weight_max,
+                team.side_index,
+                team.base_defense || team.team_base_defense,
+                (easy, medium, hard),
+                &members,
+            ) {
+                let def = self.triggers.last_mut().expect("newly installed trigger");
+                def.rule = Some(row);
+                def.team = *types
+                    .entry(team.primary_team.to_ascii_lowercase())
+                    .or_insert(row);
+            }
+        }
+    }
+
+    pub(super) fn due(&self, tick: u32) -> bool {
+        self.armed && !self.triggers.is_empty() && self.active.is_none() && tick >= self.next_tick
     }
 
     /// Evaluate due triggers; start a recruit when selected and no active request.
     /// Returns the pick when a new team starts (caller feeds SquadProduction).
+    #[cfg(test)]
     pub(super) fn tick(
         &mut self,
         tick: u32,
@@ -518,7 +719,19 @@ impl TriggerEngine {
         enemy_present: bool,
         draw_ratio: u32,
     ) -> Option<TeamPick> {
-        if !self.armed || self.trigger_len == 0 {
+        self.tick_observed(tick, level, obs, enemy_present, draw_ratio, |_, _, _| true)
+    }
+
+    pub(super) fn tick_observed(
+        &mut self,
+        tick: u32,
+        level: u8,
+        obs: TriggerObs,
+        enemy_present: bool,
+        draw_ratio: u32,
+        mut observe: impl FnMut(usize, usize, &mut TriggerObs) -> bool,
+    ) -> Option<TeamPick> {
+        if !self.armed || self.triggers.is_empty() {
             return None;
         }
         if self.active.is_some() {
@@ -544,16 +757,19 @@ impl TriggerEngine {
         // non-defense teams without an enemy / defensive filler. Also skip the
         // gate when the catalog has no defense rows — otherwise authored cash /
         // owns triggers would never become eligible.
-        let has_defense_row = self.triggers[..self.trigger_len as usize]
-            .iter()
-            .any(|t| t.enabled && t.base_defense);
+        let has_defense_row = self.triggers.iter().any(|t| {
+            t.enabled
+                && t.base_defense
+                && side_matches(t.side_index, obs.country_side)
+                && diff_allows(t, level)
+        });
         let needs_defense = self.use_min_defense
             && has_defense_row
             && (!enemy_present || team_defense < self.min_defense[row]);
         let defense_full = team_defense >= self.max_defense[row];
 
-        self.eligible_len = 0;
-        for i in 0..self.trigger_len as usize {
+        self.eligible.clear();
+        for i in 0..self.triggers.len() {
             let t = &self.triggers[i];
             if !t.enabled || !t.skirmish {
                 continue;
@@ -568,27 +784,44 @@ impl TriggerEngine {
                 if defense_full {
                     continue;
                 }
-            } else if needs_defense {
+            } else if needs_defense && !enemy_present {
                 continue;
             }
-            if !self.condition_met(t, &obs, enemy_present) {
+            let mut snapshot = obs;
+            if let Some(row) = t.rule {
+                let live = self.deployed.iter().filter(|d| d.team == t.team).count();
+                if !observe(row, live, &mut snapshot) {
+                    continue;
+                }
+            }
+            if !self.condition_met(t, &snapshot, enemy_present) {
                 continue;
             }
-            if (self.eligible_len as usize) < TRIGGER_CAP {
-                self.eligible[self.eligible_len as usize] = i as u8;
-                self.eligible_len = self.eligible_len.saturating_add(1);
-            }
+            self.eligible.push(i);
         }
 
+        // Prefer a viable defense team. Missing technology or a destroyed
+        // factory must not make every other legal team unreachable.
+        if needs_defense && self.eligible.iter().any(|&i| self.triggers[i].base_defense) {
+            self.eligible.retain(|&i| self.triggers[i].base_defense);
+        }
         let sel = self.select_weighted()?;
-        let trigger = self.triggers[sel];
+        let trigger = &self.triggers[sel];
+        // Resolve index-only rows once so factory selection and completion
+        // both use the same concrete type throughout this recruitment.
+        let mut force = trigger.force.clone();
+        for (index, member) in force.iter_mut().enumerate() {
+            if member.type_id().is_none() {
+                let (inf, veh) = super::army_types(obs.country_side);
+                *member = member.with_type(if index == 0 { inf } else { veh });
+            }
+        }
         self.active = Some(ActiveRecruit {
             trigger_slot: trigger.slot,
             created_tick: tick,
             base_defense: trigger.base_defense,
             desired: trigger.desired.max(1),
-            force: trigger.force,
-            force_len: trigger.force_len,
+            force,
             produced: 0,
         });
         self.total_teams = self.total_teams.saturating_add(1);
@@ -602,31 +835,20 @@ impl TriggerEngine {
         })
     }
 
-    /// Emit TeamNeed rows for the active recruit into `offer`.
-    /// Remaining counts subtract already-produced mobiles in TaskForce order so
-    /// squad production stops at the team quota instead of over-recruiting.
-    /// Seat code must also gate on the soft army cap (`MAX_ARMY`) before calling
-    /// `try_queue_squad` so completed teams do not keep re-recruiting past the field limit.
+    /// Emit remaining demand using stable row indices, even when an earlier
+    /// member has already finished.
     pub(super) fn emit_needs(&self, offer: &mut dyn FnMut(TeamNeed)) {
         let Some(active) = self.active.as_ref() else {
             return;
         };
-        let mut produced_left = active.produced;
-        for i in 0..active.force_len as usize {
+        for i in 0..active.force.len() {
             let m = active.force[i];
             if m.count == 0 {
                 continue;
             }
-            let want = m.count;
-            let done = produced_left.min(want);
-            produced_left = produced_left.saturating_sub(done);
-            let remain = want.saturating_sub(done);
-            if remain == 0 {
-                continue;
-            }
             let mut need = TeamNeed {
                 index: i as u16,
-                count: i32::from(remain),
+                count: i32::from(m.count),
                 created_tick: active.created_tick,
                 class: m.class,
                 cost: m.cost,
@@ -644,23 +866,30 @@ impl TriggerEngine {
         let Some(active) = self.active.take() else {
             return;
         };
-        // Assault completions free the total-cap slot for the next pick.
-        // Defense completions keep MinimumAIDefensiveTeams occupancy.
-        if !active.base_defense {
+        let slot = active.trigger_slot;
+        if self.authored && succeeded && !self.assigned.is_empty() {
+            self.deployed.push(Formation {
+                team: self.triggers[slot].team,
+                defending: active.base_defense,
+                ids: self.assigned.iter().map(|&(id, _)| id).collect(),
+            });
+        } else if !active.base_defense || !succeeded {
             self.total_teams = self.total_teams.saturating_sub(1);
+            if active.base_defense {
+                self.defense_teams = self.defense_teams.saturating_sub(1);
+            }
         }
-        let slot = active.trigger_slot as usize;
-        if slot >= self.trigger_len as usize {
+        self.assigned.clear();
+        let Some(def) = self.triggers.get(slot) else {
             return;
-        }
-        let def = self.triggers[slot];
+        };
         let record = &mut self.weights[slot];
         let track = record.successes as i32 - (record.attempts as i32) / 2;
         let delta = if succeeded {
             self.success_delta.saturating_add(track.max(0))
         } else {
             self.failure_delta
-                .saturating_add((track * self.track_coeff).min(0))
+                .saturating_add(track.saturating_mul(self.track_coeff).min(0))
         };
         let next = record.weight.saturating_add(delta);
         record.weight = next.clamp(def.weight_min, def.weight_max);
@@ -711,14 +940,14 @@ impl TriggerEngine {
     }
 
     fn select_weighted(&mut self) -> Option<usize> {
-        let n = self.eligible_len as usize;
+        let n = self.eligible.len();
         if n == 0 {
             return None;
         }
         let mut priority = false;
         let mut total: i64 = 0;
         for &ei in self.eligible[..n].iter() {
-            let w = self.weights[ei as usize].weight;
+            let w = self.weights[ei].weight;
             if w == WEIGHT_PRIORITY {
                 priority = true;
             }
@@ -731,7 +960,7 @@ impl TriggerEngine {
         }
         let mut band_total: i64 = 0;
         for &ei in self.eligible[..n].iter() {
-            let w = self.weights[ei as usize].weight;
+            let w = self.weights[ei].weight;
             if priority {
                 if w == WEIGHT_PRIORITY {
                     band_total = band_total.saturating_add(i64::from(w));
@@ -749,7 +978,7 @@ impl TriggerEngine {
             i64::from(self.rand_inclusive(1, band_total as u32))
         };
         for &ei in self.eligible[..n].iter() {
-            let w = self.weights[ei as usize].weight;
+            let w = self.weights[ei].weight;
             let take = if priority {
                 w == WEIGHT_PRIORITY
             } else {
@@ -760,10 +989,10 @@ impl TriggerEngine {
             }
             roll -= i64::from(w);
             if roll <= 0 {
-                return Some(ei as usize);
+                return Some(ei);
             }
         }
-        self.eligible[..n].last().map(|&e| e as usize)
+        self.eligible.last().copied()
     }
 
     fn rand_inclusive(&mut self, lo: u32, hi: u32) -> u32 {
@@ -806,6 +1035,124 @@ fn side_matches(side_index: i32, country_side: u8) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::battle::{BattleResponse, BattleSession};
+    use crate::rules::{Rules, Sections};
+
+    #[test]
+    fn skirmish_start_binds_seat_difficulty_and_staggers_only_first_team_check() {
+        let mut session = BattleSession::new();
+        let request = serde_json::json!({
+            "op": "start", "profileId": "yuri", "width": 24, "height": 18, "blocked": [],
+            "skirmishAi": true,
+            "skirmishSeats": [
+                {"side": 0, "team": 0, "cpu": 0},
+                {"side": 4, "team": 0, "cpu": 3},
+                {"side": 7, "team": 0, "cpu": 2},
+                {"side": 9, "team": 0, "cpu": 1}
+            ],
+            "units": [
+                {"id": 1, "side": 0, "kind": 2, "x": 1,  "y": 1,  "hp": 800},
+                {"id": 2, "side": 4, "kind": 2, "x": 16, "y": 1,  "hp": 800},
+                {"id": 3, "side": 7, "kind": 2, "x": 1,  "y": 10, "hp": 800},
+                {"id": 4, "side": 9, "kind": 2, "x": 16, "y": 10, "hp": 800}
+            ],
+            "rules": {
+                "General": [
+                    ["TeamDelays","2000,2500,3500"], ["AIHateDelays","15,37,83"],
+                    ["FillEarliestTeamProbability","95,55,5"],
+                    ["AITriggerSuccessWeightDelta","20"], ["AITriggerFailureWeightDelta","-50"],
+                    ["AITriggerTrackRecordCoefficient","1"], ["UseMinDefenseRule","yes"]
+                ]
+            }
+        });
+        let state = session.handle(&serde_json::to_vec(&request).unwrap());
+        assert!(matches!(state, BattleResponse::State { .. }));
+        let b = session.battle.as_ref().unwrap();
+        let rules = session.rules.as_ref().unwrap();
+        let meta = &session.unit_meta;
+        assert_eq!(session.opponents.len(), 3);
+        for (op, (side, level, first, interval, hate, fill)) in session.opponents.iter_mut().zip([
+            (4, 3, 2175, 2000, 15, 95),
+            (7, 2, 2850, 2500, 37, 55),
+            (9, 1, 4025, 3500, 83, 5),
+        ]) {
+            assert_eq!((op.side(), op.level), (side, level));
+            assert_eq!(op.kit.fill_earliest_percent(level), fill);
+            op.threat.set_next_strategy_tick(hate - 1);
+            op.threat.advance(b, side, level, hate - 1, 3, true);
+            assert_eq!(op.threat.enemy(), None);
+            op.threat.set_next_strategy_tick(hate);
+            op.threat.advance(b, side, level, hate, 3, true);
+            assert_eq!(op.threat.enemy(), Some(0));
+
+            op.ai_clock = first - 1;
+            op.advance_triggers(b, rules, meta);
+            assert_eq!(op.triggers.next_tick, first);
+            assert!(op.triggers.active.is_none());
+            op.bind_rules(rules);
+            op.ai_clock = first;
+            op.advance_triggers(b, rules, meta);
+            assert!(op.triggers.active.is_some());
+            assert_eq!(op.triggers.next_tick, first + interval);
+            op.triggers.record_outcome(true);
+            assert_eq!(op.triggers.weights[0].weight, 90);
+            op.bind_rules(rules);
+            op.ai_clock = first + interval - 1;
+            op.advance_triggers(b, rules, meta);
+            assert!(op.triggers.active.is_none());
+            op.ai_clock += 1;
+            op.advance_triggers(b, rules, meta);
+            assert!(op.triggers.active.is_some());
+            op.triggers.record_outcome(false);
+            assert_eq!(op.triggers.weights[0].weight, 40);
+        }
+    }
+
+    #[test]
+    fn sparse_team_parameters_override_only_present_difficulty_rows() {
+        let rules = Rules::new(&Sections::from([(
+            "General".into(),
+            vec![
+                ("TeamDelays".into(), "0,,7".into()),
+                ("AIHateDelays".into(), "0".into()),
+                ("TotalAITeamCap".into(), "4,0".into()),
+                ("MinimumAIDefensiveTeams".into(), "2,3,0".into()),
+                ("MaximumAIDefensiveTeams".into(), "4,6,0".into()),
+                ("UseMinDefenseRule".into(), "no".into()),
+            ],
+        )]));
+        let mut op = super::super::Opponent::new(1000);
+        op.bind_rules(&rules);
+        assert_eq!(op.kit.hate_delays, [0, 50, 70]);
+        assert_eq!(op.triggers.team_delays, [1, 60, 7]);
+        assert_eq!(op.triggers.total_cap, [4, 0, 30]);
+        assert_eq!(op.triggers.min_defense, [2, 3, 0]);
+        assert_eq!(op.triggers.max_defense, [4, 6, 0]);
+        assert!(!op.triggers.use_min_defense);
+        op.triggers.ensure_default_assault("A", "B", 50, 100, 0);
+        assert!(
+            op.triggers
+                .tick(0, 2, TriggerObs::default(), true, 1)
+                .is_none()
+        );
+        assert_eq!(op.triggers.next_tick, 60, "a zero cap excludes recruitment");
+    }
+
+    #[test]
+    fn missing_team_delay_preserves_immediate_legacy_recruitment() {
+        let b = rera21_sim::battle::Battle::new(2, 2, vec![], vec![false; 4]);
+        let rules = Rules::new(&Sections::new());
+        for (level, interval) in [(3, 45), (2, 60), (1, 90)] {
+            let mut op = super::super::Opponent::for_side(1000, 1, level);
+            op.bind_rules(&rules);
+            op.advance_triggers(&b, &rules, &Default::default());
+            assert!(op.triggers.active.is_some());
+            assert_eq!(op.triggers.next_tick, interval);
+            assert_eq!(op.kit.hate_delays, [30, 50, 70]);
+            assert_eq!(op.kit.fill_earliest, [10, 20, 40]);
+            assert_eq!(op.triggers.total_cap, DEFAULT_TOTAL_CAP);
+        }
+    }
 
     #[test]
     fn default_assault_emits_needs_and_releases() {
@@ -821,12 +1168,53 @@ mod tests {
         let mut needs = 0u32;
         eng.emit_needs(&mut |_| needs += 1);
         assert_eq!(needs, 2);
-        for _ in 0..5 {
-            eng.note_mobile_exit(false);
+        for id in ["HTNK", "E1", "htnk", "E1", "E1"] {
+            eng.note_mobile_exit(id, false);
         }
         assert!(eng.team_ready_to_attack(5));
+        eng.emit_needs(&mut |_| panic!("completed request still has unfilled slots"));
         eng.record_outcome(true);
         assert!(eng.active.is_none());
+        assert!(eng.tick(eng.next_tick, 2, obs, true, 1).is_some());
+        let mut fresh = 0;
+        eng.emit_needs(&mut |need| fresh += need.count);
+        assert_eq!(fresh, 5, "the next request still has the original roster");
+    }
+
+    #[test]
+    fn recruitment_matches_exact_types_and_consumes_duplicate_rows_once() {
+        let mut eng = TriggerEngine::new(1);
+        let infantry = ForceMember {
+            count: 1,
+            cost: 200,
+            ..ForceMember::default()
+        };
+        assert!(eng.push_member_trigger(
+            ConditionKind::None,
+            None,
+            None,
+            50,
+            10,
+            100,
+            0,
+            false,
+            (true, true, true),
+            &[infantry, infantry.with_type("B"), infantry.with_type("E1")],
+        ));
+        assert!(eng.tick(0, 2, TriggerObs::default(), true, 1).is_some());
+        eng.note_mobile_exit("B", true);
+        eng.note_mobile_exit("unrelated", false);
+        assert_eq!(eng.active_produced(), 0);
+        eng.note_mobile_exit("b", false);
+        eng.note_mobile_exit("B", false);
+        eng.note_mobile_exit("e1", false);
+        assert_eq!(eng.active_produced(), 2);
+        assert!(!eng.team_ready_to_attack(10));
+        let mut remaining = Vec::new();
+        eng.emit_needs(&mut |need| remaining.push((need.index, need.count)));
+        assert_eq!(remaining, [(2, 1)]);
+        eng.note_mobile_exit("E1", false);
+        assert!(eng.team_ready_to_attack(3));
     }
 
     #[test]

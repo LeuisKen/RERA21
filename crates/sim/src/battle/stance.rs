@@ -378,6 +378,37 @@ mod tests {
     }
 
     #[test]
+    fn packed_and_deployed_fire_report_the_bound_weapon() {
+        let mut b = Battle::new(
+            6, 4,
+            vec![u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1), u(9, SIDE_ENEMY, KIND_INFANTRY, 3, 1)],
+            open_map(6, 4),
+        );
+        ready_brace(&mut b, 1);
+        let ui = b.index_of(1).unwrap();
+        assert!(b.toggle_stance(1));
+        b.agents[ui].order = Order::Attack { target: 9 };
+        b.tick();
+        let shot = b.shots().iter().find(|s| s.from == 1).unwrap();
+        assert_eq!(shot.slot, 1);
+        assert_eq!(shot.anim, secondary_ballistics().anim);
+        let flight = shot.flight;
+        assert!(flight > 0);
+        assert!(b.toggle_stance(1));
+        for _ in 0..flight {
+            b.tick();
+        }
+        let hit = b.impacts().iter().find(|s| s.from == 1).unwrap();
+        assert_eq!(hit.slot, 1);
+        b.agents[ui].cooldown = 0;
+        b.agents[ui].order = Order::Attack { target: 9 };
+        b.tick();
+        let shot = b.shots().iter().find(|s| s.from == 1).unwrap();
+        assert_eq!(shot.slot, 0);
+        assert_eq!(shot.anim, primary_ballistics().anim);
+    }
+
+    #[test]
     fn toggle_swaps_weapon_and_ballistics_preserves_cooldown() {
         let mut b = Battle::new(
             6,

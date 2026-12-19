@@ -1287,6 +1287,7 @@ mod tests {
         assert!(b.configure_ballistics(
             8,
             Ballistics {
+                impact_id: 0,
                 style: 0,
                 speed_256: 0,
                 spread_256: 0,
@@ -1310,6 +1311,7 @@ mod tests {
         b.tick_control();
         b.advance_projectiles();
         b.shot_buf.push(Shot {
+            effect: Default::default(),
             from: 8,
             to: 9,
             x: 6,

@@ -13,6 +13,7 @@
 //! Baseline: `StartingUnitsGenerator`, `GameOptRandomGen`, `Game.init` opening
 //! grants, `SoloPlayTurnManager` test pause.
 
+use rera21_sim::map::occupancy::INFANTRY_SUB_CELLS;
 use rera21_sim::time::random::Random;
 
 use crate::rules::{MpDialog, Rules};
@@ -591,7 +592,6 @@ pub fn native_starting_types<'a>(
         .copied()
         .filter(|r| {
             r.allowed_multiplayer
-                && r.tech_level >= 0
                 && r.tech_level <= tech_level
                 && match r.kind {
                     StartKind::Infantry => true,
@@ -618,7 +618,9 @@ pub fn candidates_from_rules(rules: &Rules, tech_level: i8) -> Vec<StartCandidat
         if techno.naval.naval || matches!(techno.mobility, 1 | 2) {
             continue;
         }
-        if techno.tech_level < 0 || techno.tech_level > i32::from(tech_level) {
+        // The multiplayer start flag and technology ceiling are independent
+        // of the production menu's lower bound on TechLevel.
+        if techno.tech_level > i32::from(tech_level) {
             continue;
         }
         if !rules.allowed_to_start(techno) {
@@ -643,7 +645,7 @@ pub fn candidates_from_rules(rules: &Rules, tech_level: i8) -> Vec<StartCandidat
             name_index: techno.index,
             kind,
             cost: techno.cost,
-            tech_level: techno.tech_level.clamp(0, 127) as i8,
+            tech_level: techno.tech_level.clamp(i32::from(i8::MIN), i32::from(i8::MAX)) as i8,
             allowed_multiplayer: true,
             owners,
         });
@@ -733,28 +735,39 @@ pub fn spawn_native_starting_units<F>(
 where
     F: FnMut(StartCandidate) -> bool,
 {
+    spend_escort_budget(budget, candidates, country_mask, rng, |unit, _| spawn(unit))
+}
+
+fn spend_escort_budget(
+    budget: u32,
+    candidates: &[StartCandidate],
+    country_mask: u16,
+    rng: &mut Random,
+    mut spawn: impl FnMut(StartCandidate, &mut Random) -> bool,
+) -> u32 {
     if budget == 0 || country_mask == 0 {
         return 0;
     }
-    // Drop zero-cost rows so remainder always shrinks on a successful place.
-    let owned: Vec<StartCandidate> = candidates
-        .iter()
-        .copied()
-        .filter(|r| r.owners & country_mask != 0 && r.cost > 0)
-        .collect();
-    if owned.is_empty() {
-        return budget;
+    let mut vehicles = Vec::new();
+    let mut infantry = Vec::new();
+    let mut eligible = false;
+    for &unit in candidates {
+        if unit.owners & country_mask == 0 || !unit.allowed_multiplayer {
+            continue;
+        }
+        eligible = true;
+        // A free type cannot debit the budget. Keep the remainder refundable.
+        if unit.cost != 0 {
+            match unit.kind {
+                StartKind::Vehicle => vehicles.push(unit),
+                StartKind::Infantry => infantry.push(unit),
+            }
+        }
     }
-    let vehicles: Vec<StartCandidate> = owned
-        .iter()
-        .copied()
-        .filter(|r| r.kind == StartKind::Vehicle)
-        .collect();
-    let infantry: Vec<StartCandidate> = owned
-        .iter()
-        .copied()
-        .filter(|r| r.kind == StartKind::Infantry)
-        .collect();
+    if !eligible {
+        // No eligible type for this country means the grant is skipped.
+        return 0;
+    }
     let mut remainder = budget;
     let mut failures = 0u32;
     let last_third = budget / 3;
@@ -769,7 +782,7 @@ where
         }
         let idx = rng.range_inclusive(0, (pool.len() as u32).saturating_sub(1)) as usize;
         let rule = pool[idx];
-        if spawn(rule) {
+        if spawn(rule, rng) {
             remainder = remainder.saturating_sub(rule.cost);
         } else {
             failures = failures.saturating_add(1);
@@ -1005,6 +1018,9 @@ pub struct MobileKinds {
 }
 
 impl OpeningBudget {
+    /// Normal infantry spots. The center and top position are reserved.
+    pub const INFANTRY_PER_CELL: usize = INFANTRY_SUB_CELLS.len();
+
     /// Tiny-map-safe spiral placement for one escort (MCV cell is the origin).
     pub fn place_ring<F>(
         origin_x: i32,
@@ -1022,6 +1038,44 @@ impl OpeningBudget {
 }
 
 impl OpeningPlan {
+    /// Share one draw stream across type selection, ring searches and all seats.
+    /// The caller reserves the MCVs and supplies terrain and occupation checks.
+    pub fn place_stock_escorts(
+        &self,
+        rules: &Rules,
+        countries: &[&str],
+        origins: &[(i32, i32)],
+        map_last: i32,
+        rng: &mut Random,
+        mut offer: impl FnMut(usize, &str, u8, i32, i32) -> bool,
+    ) -> Vec<u32> {
+        if !self.stock_economy || self.budget.unit_count == 0 {
+            return vec![0; countries.len()];
+        }
+        let candidates = escort_candidates(rules, plan_tech_level(self, rules));
+        let budget = native_budget(
+            u32::from(self.budget.unit_count),
+            &candidates,
+            countries_mask(rules, countries),
+        );
+        countries
+            .iter()
+            .zip(origins)
+            .enumerate()
+            .map(|(seat, (&country, &(ox, oy)))| {
+                let mask = countries_mask(rules, &[country]);
+                spend_escort_budget(budget, &candidates, mask, rng, |candidate, rng| {
+                    let Some(unit) = rules.get_by_index(candidate.name_index) else {
+                        return false;
+                    };
+                    place_native_extra(ox, oy, map_last, rng, |x, y| {
+                        (x, y) != (ox, oy) && offer(seat, &unit.id, candidate.kind as u8, x, y)
+                    })
+                })
+            })
+            .collect()
+    }
+
     /// Shared stock-economy escort budget across combatant countries (Yuri path).
     ///
     /// Returns 0 when `!stock_economy`, `unit_count == 0`, or no owned candidates.
@@ -1039,7 +1093,7 @@ impl OpeningPlan {
     /// Spend a shared stock budget for one seat; `place(type_id, kind)` per pick.
     ///
     /// Prefers vehicles while remainder > budget/3, then infantry. Returns leftover.
-    /// MultiplayPassive seats are skipped (full budget returned as remainder).
+    /// MultiplayPassive seats are skipped.
     pub fn spawn_stock_seat<F>(
         &self,
         rules: &Rules,
@@ -1056,7 +1110,7 @@ impl OpeningPlan {
         }
         match rules.country(country_id) {
             None => return 0,
-            Some(c) if c.multiplay_passive => return budget,
+            Some(c) if c.multiplay_passive => return 0,
             Some(_) => {}
         }
         let tech = plan_tech_level(self, rules);
@@ -1098,6 +1152,7 @@ impl OpeningPlan {
         let country = country_bit(rules, country_id);
         let pool = countries_mask(rules, combatant_countries);
         let mut cands = escort_candidates(rules, tech);
+        cands.retain(|c| c.tech_level >= 0);
         // Classic generate applies house gates on top of Owner; do not bake them
         // into stock Owner masks used by [`Self::stock_budget`].
         for c in &mut cands {
@@ -1140,6 +1195,37 @@ impl OpeningPlan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opening_checks_start_permission_and_ceiling_separately_from_production() {
+        let foot = StartCandidate {
+            name_index: 1,
+            kind: StartKind::Infantry,
+            cost: 100,
+            tech_level: -1,
+            allowed_multiplayer: true,
+            owners: 1,
+        };
+        let choices = [
+            foot,
+            StartCandidate { name_index: 2, tech_level: 3, ..foot },
+            StartCandidate { name_index: 3, allowed_multiplayer: false, ..foot },
+        ];
+        let available = native_starting_types(&choices, &[], 2);
+        assert_eq!(available, [foot]);
+        let mut rng = Random::from_seed(12);
+        let skipped = spawn_native_starting_units(500, &available, 2, &mut rng, |_| {
+            panic!("foreign seat cannot place this type")
+        });
+        assert_eq!(skipped, 0);
+        let mut attempts = 0;
+        let unspent = spawn_native_starting_units(500, &available, 1, &mut rng, |_| {
+            attempts += 1;
+            attempts == 2
+        });
+        assert_eq!(attempts, 21);
+        assert_eq!(unspent, 400);
+    }
 
     #[test]
     fn native_budget_averages_owned_costs() {

@@ -1,8 +1,9 @@
 //! Live sidebar radar plate: terrain cache, shroud, units, buildings, camera frame.
 
-use base64::Engine;
+
 use rera21_assets::ini::Ini;
 use rera21_match::battle::{Power, UnitDto};
+use std::collections::HashMap;
 
 use crate::canvas::{Canvas, Image};
 use crate::terrain::Terrain;
@@ -13,7 +14,7 @@ pub struct VisionSnap<'a> {
     pub width: i32,
     pub height: i32,
     pub revision: u32,
-    pub bits: &'a str,
+    pub bits: &'a [u8],
 }
 
 /// Battlefield view size used to project the camera frame onto the radar.
@@ -50,34 +51,32 @@ impl RadarShroudCache {
     }
 }
 
-/// Power surplus + living radar building (or Rules `Radar=yes`).
-pub fn radar_display_online(units: &[UnitDto], power: &Power, rules: &Ini) -> bool {
-    if power.output <= 0 || power.output < power.drain {
-        return false;
-    }
-    for unit in units {
-        if unit.side != 0 || unit.hp <= 0 {
-            continue;
-        }
-        let Some(type_id) = unit.type_id.as_deref() else {
-            continue;
-        };
-        let id = normalize_type_id(type_id);
-        if RADAR_TYPE_IDS.iter().any(|r| *r == id) {
-            return true;
-        }
-        if unit.kind == 2 {
-            let raw = rules
-                .get(&id, "Radar")
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase();
-            if raw == "yes" || raw == "true" || raw == "1" {
-                return true;
+/// Fallback for snapshots without a session signal. Resolve each building type
+/// once per ruleset, including explicit overrides for built-in types.
+#[derive(Default)]
+pub(super) struct RadarSources(HashMap<String, bool>);
+
+impl RadarSources {
+    pub fn online(&mut self, units: &[UnitDto], power: &Power, rules: &Ini) -> bool {
+        power.output >= power.drain && units.iter().any(|unit| {
+            if unit.side != 0 || unit.hp <= 0 || unit.kind != 2 {
+                return false;
             }
-        }
+            let Some(id) = unit.type_id.as_deref().map(str::trim) else { return false };
+            if let Some(&enabled) = self.0.get(id) {
+                return enabled;
+            }
+            let enabled = rules.get(id, "Radar").map_or_else(
+                || RADAR_TYPE_IDS.iter().any(|r| r.eq_ignore_ascii_case(id)),
+                |raw| {
+                    let s = raw.trim();
+                    s == "1" || s.eq_ignore_ascii_case("yes") || s.eq_ignore_ascii_case("true")
+                },
+            );
+            self.0.insert(id.to_owned(), enabled);
+            enabled
+        })
     }
-    false
 }
 
 /// Minimap blip: selection first, neutral gray, then skirmish seat RGB, else campaign own/enemy.
@@ -371,7 +370,7 @@ fn ensure_shrouded_radar<'a>(
     if out.len() != src.pixels.len() {
         out.resize(src.pixels.len(), 0);
     }
-    let bits = ExploredBits::decode(vw, vh, vision.bits);
+    let bits = ExploredBits { width: vw, height: vh, bits: vision.bits.to_vec() };
     for tile in &land.map.tiles {
         if !bits.is_explored(tile.rx, tile.ry) {
             continue;
@@ -446,7 +445,7 @@ fn normalize_type_id(type_id: &str) -> String {
     type_id.trim().to_ascii_uppercase()
 }
 
-/// Row-major LSB-first STANDARD base64 explored plane (same wire as fog / scene).
+/// Cached row-major LSB-first explored plane.
 #[derive(Clone, Default)]
 struct ExploredBits {
     width: i32,
@@ -455,25 +454,6 @@ struct ExploredBits {
 }
 
 impl ExploredBits {
-    fn decode(width: i32, height: i32, b64: &str) -> Self {
-        let w = usize::try_from(width.max(0)).unwrap_or(0);
-        let h = usize::try_from(height.max(0)).unwrap_or(0);
-        let cells = w.saturating_mul(h);
-        let need = cells.div_ceil(8);
-        let mut raw = vec![0u8; need];
-        if !b64.is_empty() && need > 0 {
-            if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(b64) {
-                let n = decoded.len().min(need);
-                raw[..n].copy_from_slice(&decoded[..n]);
-            }
-        }
-        Self {
-            width,
-            height,
-            bits: raw,
-        }
-    }
-
     fn is_explored(&self, x: i32, y: i32) -> bool {
         if x < 0 || y < 0 || x >= self.width || y >= self.height {
             return false;
@@ -524,12 +504,11 @@ mod tests {
         // Explore only (6,6). Pack bits: cell index = 6 + 6*8 = 54 → byte 6 bit 6.
         let mut bits = vec![0u8; 8];
         bits[6] |= 1 << 6;
-        let b64 = base64::engine::general_purpose::STANDARD.encode(&bits);
         let vision = VisionSnap {
             width: 8,
             height: 8,
             revision: 1,
-            bits: b64.as_str(),
+            bits: &bits,
         };
         let mut cache = RadarShroudCache::default();
         let (dx, dy) = land.cell_dx_dy(6, 6).expect("explored cell");
@@ -572,7 +551,7 @@ mod tests {
             stride_age: 0,
             flash_until: 0,
         };
-        assert!(!radar_display_online(
+        assert!(!RadarSources::default().online(
             &[unit.clone()],
             &Power {
                 output: 10,
@@ -580,15 +559,30 @@ mod tests {
             },
             &rules
         ));
-        assert!(radar_display_online(
-            &[unit],
+        assert!(RadarSources::default().online(
+            std::slice::from_ref(&unit),
             &Power {
                 output: 200,
                 drain: 50
             },
             &rules
         ));
-        assert!(!radar_display_online(
+        let rules = Ini::parse(b"[GAAIRC]\nRadar=no\n[Custom]\nRadar=Yes\n").unwrap();
+        let mut sources = RadarSources::default();
+        let mut unit = unit;
+        let power = Power { output: 50, drain: 50 };
+        assert!(!sources.online(std::slice::from_ref(&unit), &power, &rules));
+        unit.type_id = Some("Custom".into());
+        assert!(sources.online(std::slice::from_ref(&unit), &power, &rules));
+        unit.kind = 1;
+        assert!(!sources.online(std::slice::from_ref(&unit), &power, &rules));
+        unit.kind = 2;
+        unit.side = 1;
+        assert!(!sources.online(std::slice::from_ref(&unit), &power, &rules));
+        unit.side = 0;
+        unit.hp = 0;
+        assert!(!sources.online(std::slice::from_ref(&unit), &power, &rules));
+        assert!(!RadarSources::default().online(
             &[],
             &Power {
                 output: 200,
@@ -692,12 +686,11 @@ mod tests {
         let land = crate::terrain::test_terrain_with_map(8, 8, [0, 0, 8, 8], vec![(6, 6, 0, 0)]);
         let mut bits = vec![0u8; 8];
         bits[6] |= 1 << 6;
-        let b64 = base64::engine::general_purpose::STANDARD.encode(&bits);
         let vision = VisionSnap {
             width: 8,
             height: 8,
             revision: 3,
-            bits: b64.as_str(),
+            bits: &bits,
         };
         let mut cache = RadarShroudCache::default();
         let ptr1 = {

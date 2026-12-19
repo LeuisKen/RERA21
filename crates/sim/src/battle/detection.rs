@@ -781,7 +781,21 @@ impl Battle {
 
     /// Whether house `side` currently has a live radar (HUD / intel).
     pub fn radar_enabled(&self, side: u8) -> bool {
-        Detection::house(&self.detection.houses, side).radar_on
+        let house = Detection::house(&self.detection.houses, side);
+        self.radar_enabled_with_power(side, house.powered)
+    }
+
+    /// The economy may settle after the detector tick, or on a place/sell
+    /// command between ticks. Use its latest grid without advancing the sim.
+    pub fn radar_enabled_with_power(&self, side: u8, powered: bool) -> bool {
+        self.radar_available(side, powered, self.side_has_radar_building(side))
+    }
+
+    fn radar_available(&self, side: u8, powered: bool, provider: bool) -> bool {
+        let house = Detection::house(&self.detection.houses, side);
+        (house.free_radar || (powered && provider))
+            && self.tick >= house.blackout_until
+            && !self.hostile_storm_active(side)
     }
 
     /// Drain pending radar pulses (match HUD). Clears the buffer.
@@ -1426,26 +1440,45 @@ impl Battle {
 
     fn tick_radar_blackouts(&mut self) {
         let tick = self.tick;
+        // A provider can finish building, change hands, or disappear without
+        // an intervening power event. Visit only the sparse provider list.
+        let mut providers = [false; HOUSE_SLOTS];
+        let mut keep = 0;
+        for index in 0..self.detection.radars.len() {
+            let row = self.detection.radars[index];
+            let Some(ui) = self.index_of(row.id) else { continue };
+            if self.units[ui].hp <= 0 || self.units[ui].kind != KIND_BASE {
+                continue;
+            }
+            self.detection.radars[keep] = row;
+            keep += 1;
+            if let Some(ready) = providers.get_mut(usize::from(self.units[ui].side)) {
+                *ready |= self.radar_provider_ready(ui, row);
+            }
+        }
+        self.detection.radars.truncate(keep);
         for side in 0..=HOUSE_SIDE_MAX {
-            let until = Detection::house(&self.detection.houses, side).blackout_until;
-            if until != 0 && tick >= until {
+            let house = Detection::house(&self.detection.houses, side);
+            let expired = house.blackout_until != 0 && tick >= house.blackout_until;
+            if expired {
                 if let Some(h) = Detection::house_mut(&mut self.detection.houses, side) {
                     h.blackout_until = 0;
                 }
-                self.refresh_radar_for_side(side);
+            }
+            let provider = providers[usize::from(side)];
+            if expired || house.radar_on || provider {
+                let online = self.radar_available(side, house.powered, provider);
+                self.record_radar_state(side, online);
             }
         }
     }
 
     fn refresh_radar_for_side(&mut self, side: u8) {
-        let house = Detection::house(&self.detection.houses, side);
-        let blackout = house.blackout_until != 0 && self.tick < house.blackout_until;
-        let stormed = self.hostile_storm_active(side);
-        let has_building = self.side_has_radar_building(side);
-        let needs_building = !house.free_radar && (!has_building || !house.powered);
-        let disabled = blackout || stormed || needs_building;
-        let was = house.radar_on;
-        let now = !disabled;
+        self.record_radar_state(side, self.radar_enabled(side));
+    }
+
+    fn record_radar_state(&mut self, side: u8, now: bool) {
+        let was = Detection::house(&self.detection.houses, side).radar_on;
         if let Some(h) = Detection::house_mut(&mut self.detection.houses, side) {
             h.radar_on = now;
         }
@@ -1459,12 +1492,18 @@ impl Battle {
         }
     }
 
+    fn radar_provider_ready(&self, ui: usize, row: RadarRow) -> bool {
+        !row.warped && !self.building_up(ui) && !self.is_warped(row.id)
+    }
+
     fn side_has_radar_building(&self, side: u8) -> bool {
         self.detection.radars.iter().any(|row| {
-            !row.warped
-                && self.index_of(row.id).is_some_and(|ui| {
-                    self.units[ui].hp > 0 && self.units[ui].side == side
-                })
+            self.index_of(row.id).is_some_and(|ui| {
+                self.units[ui].hp > 0
+                    && self.units[ui].side == side
+                    && self.units[ui].kind == KIND_BASE
+                    && self.radar_provider_ready(ui, *row)
+            })
         })
     }
 
@@ -1809,6 +1848,31 @@ mod tests {
         b.tick_detection();
         assert!(b.disguise_detected_by(4, 2));
         assert!(b.disguise_detected_by(SIDE_PLAYER, 2), "ally shares pierce");
+    }
+
+    #[test]
+    fn radar_tracks_owner_loss_and_culls_dead_providers() {
+        let mut b = Battle::new(8, 2, vec![
+            u(1, SIDE_PLAYER, KIND_BASE, 0, 0),
+            u(2, SIDE_ENEMY, KIND_BASE, 7, 1),
+        ], open(8, 2));
+        assert!(b.configure_radar(1, true, false));
+        assert!(b.radar_enabled(SIDE_PLAYER));
+        b.drain_radar_pulses();
+        b.units[0].side = SIDE_ENEMY;
+        assert!(!b.radar_enabled(SIDE_PLAYER));
+        assert!(b.radar_enabled(SIDE_ENEMY));
+        b.tick_detection();
+        let changes = b.drain_radar_pulses();
+        assert!(changes.iter().any(|p| p.side == SIDE_PLAYER && p.kind == RadarEventKind::RadarOff));
+        assert!(changes.iter().any(|p| p.side == SIDE_ENEMY && p.kind == RadarEventKind::RadarOn));
+        b.units[0].hp = 0;
+        assert!(!b.radar_enabled(SIDE_ENEMY));
+        b.tick_detection();
+        assert!(b.detection.radars.is_empty());
+        assert!(b.drain_radar_pulses().iter().any(|p| {
+            p.side == SIDE_ENEMY && p.kind == RadarEventKind::RadarOff
+        }));
     }
 
     #[test]

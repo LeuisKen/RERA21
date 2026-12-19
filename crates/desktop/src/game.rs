@@ -2,6 +2,7 @@
 
 mod camera;
 mod chrono;
+mod pace;
 mod startup;
 mod target_lines;
 
@@ -26,7 +27,7 @@ use rera21_match::battle::{
     BattleResponse, BattleSession, Card, Current, QueueView, Request, UnitDto,
     fresh_skirmish_seed,
 };
-use rera21_match::clock::BattleClock;
+use pace::LocalPace;
 use startup::{Parts, Startup};
 use std::collections::BTreeMap;
 use std::time::Instant;
@@ -91,7 +92,9 @@ pub struct Game {
     hud: Hud,
     /// Bottom command bar; loaded after `select_side`, released on leave.
     bar: Option<crate::bottom::Bar>,
-    clock: BattleClock,
+    clock: LocalPace,
+    /// Input tick of the newest order awaiting a post-command frame.
+    pending_order_tick: Option<u32>,
     cam: (i32, i32),
     key_pan: (i32, i32),
     pan_fraction: (f64, f64),
@@ -119,9 +122,8 @@ pub struct Game {
     lobby_seed: Option<Option<u32>>,
 }
 
-/// The pending simulation interval belongs to exactly one presented frame.
+/// Information about the submitted scene, independent of the next tick.
 pub(crate) struct BattleFrame {
-    pub(crate) dt_ms: f64,
     pub(crate) new_move: bool,
 }
 
@@ -172,7 +174,7 @@ impl Game {
         } else {
             Some(Menu::new(&lib, &cfg))
         };
-        let mut clock = BattleClock::default();
+        let mut clock = LocalPace::default();
         clock.set_local_speed(cfg.speed);
         let mut game = Self {
             quit: false,
@@ -199,6 +201,7 @@ impl Game {
             hud: Hud::default(),
             bar: None,
             clock,
+            pending_order_tick: None,
             cam: (0_i32, 0_i32),
             key_pan: (0, 0),
             pan_fraction: (0.0, 0.0),
@@ -421,24 +424,71 @@ impl Game {
             self.apply_edge_scroll(cam_dt);
         }
 
-        // Mission camera cues: wall-clock only; never advances BattleClock.
+        // Mission camera cues: wall-clock only; never advances LocalPace.
         if !self.hud.menu {
             self.apply_script_camera(cam_dt);
         }
 
         let draw_start = self.cfg.frames.map(|_| std::time::Instant::now());
         let new_move = self.draw_battle(c);
+        if self.pending_order_tick.is_some_and(|issued| issued != self.tick()) {
+            self.pending_order_tick = None;
+        }
         if let Some(start) = draw_start {
             self.timing_ms.1 = start.elapsed().as_secs_f64() * 1000.0;
         }
-        Some(BattleFrame { dt_ms, new_move })
+        Some(BattleFrame { new_move })
     }
 
-    pub(crate) fn finish_battle_frame(&mut self, frame: BattleFrame) {
-        let running = !self.hud.paused && !self.hud.menu;
-        let steps = self.clock.advance(frame.dt_ms, running, false);
+    fn running(&self) -> bool {
+        !self.hud.paused && !self.hud.menu && !self.skip_frame_dt
+            && !self.is_loading() && self.session.is_some()
+            && matches!(self.state, Some(BattleResponse::State { winner: None, .. }))
+    }
+
+    pub(crate) fn suspend_clock(&mut self, now: Instant) {
+        self.clock.suspend(now);
+    }
+
+    pub(crate) fn timed_fast_forward(&self) -> bool {
+        self.clock.speed() > 6
+    }
+
+    pub(crate) fn order_needs_paint(&self) -> bool {
+        self.pending_order_tick.is_some()
+            && (self.clock.speed() == 6 || self.step_budget() == 0)
+            && self.running()
+    }
+
+    fn step_budget(&self) -> u32 {
+        self.pending_order_tick.map_or(MAX_STEP_BATCH, |issued| {
+            steps_before_feedback(self.clock.speed(), self.tick().wrapping_sub(issued))
+        })
+    }
+
+    /// Wake at the earlier of a simulation deadline and a render deadline.
+    /// Dispatch backlogs in bounded slices so platform input can interleave.
+    pub(crate) fn pump_clock(&mut self, now: Instant) -> Option<Instant> {
+        if !self.running() {
+            self.suspend_clock(now);
+            return None;
+        }
+        let batch = self.step_budget();
+        if batch == 0 {
+            // Leave any remaining time on the clock until the next paint.
+            return None;
+        }
+        let (steps, next) = self.clock.poll(now, batch);
         if steps > 0 {
             self.run_steps(steps);
+        }
+        Some(next)
+    }
+
+    /// Explicit, frame-indexed playback for deterministic capture scripts.
+    pub(crate) fn capture_step(&mut self) {
+        if self.running() {
+            self.run_steps(1);
         }
     }
 
@@ -545,6 +595,7 @@ impl Game {
             "fieldAction":self.last_field_action,
             "charges":charges,
             "drawnEffects": self.art.as_ref().map(Art::effect_report),
+            "impactLights": self.art.as_ref().map(Art::painted_impact_lights),
             "cursor":format!("{:?}",self.pointer_icon),
             "hoverTarget":self.body_hit.map(|(_,_,id)|id),
             "pointerArt":self.pointer.is_some(),
@@ -737,6 +788,7 @@ impl Game {
         cam = clamp_cam(lim, cam);
         self.clock.set_local_speed(self.cfg.speed);
         self.clock.reset();
+        self.pending_order_tick = None;
         self.ground = Default::default();
         self.land = Some(land);
         self.session = Some(session);
@@ -853,6 +905,7 @@ impl Game {
         self.cam_lim = ((0_i32, 0_i32), (0_i32, 0_i32));
         self.clock.set_local_speed(self.cfg.speed);
         self.clock.reset();
+        self.pending_order_tick = None;
         self.startup = None;
         self.target_lines = TargetLines::default();
         self.chrono.release();
@@ -1150,6 +1203,8 @@ impl Game {
 
     fn dispatch_at(&mut self, request: Request, input_at: Option<Instant>) {
         let tick = self.tick();
+        let stepping = matches!(request, Request::Step { .. });
+        let attacking = matches!(request, Request::Attack { .. } | Request::AttackMove { .. });
         let placing = matches!(request, Request::Place { .. });
         let supporting = matches!(request, Request::Support { .. });
         // Keep the old target for the current tick. The simulation still
@@ -1194,7 +1249,11 @@ impl Game {
                 self.motion.update_with_session(&resp, session);
                 // Fast-forward may replace state several times before draw — retain beams now.
                 if let (Some(art), Some(land)) = (self.art.as_mut(), self.land.as_ref()) {
-                    scene::retain_combat_beams(art, land, &resp);
+                    if stepping {
+                        scene::accept_effects(art, &self.lib, land, &resp, self.state.as_ref());
+                    } else {
+                        scene::retain_combat_beams(art, land, &resp);
+                    }
                     for (event, tid) in session.drain_combat_visuals() {
                         art.note_combat(&self.lib, event, tid.as_deref());
                     }
@@ -1204,10 +1263,16 @@ impl Game {
                 if let Some(ids) = clear_trail_ids {
                     self.target_lines.clear_confirmed(&ids);
                 }
+                if attacking {
+                    self.pending_order_tick = Some(tick);
+                }
                 // After Move succeeds and before the next Step: store assigned cells.
                 if moving {
                     if let Some(session) = self.session.as_ref() {
                         let stamp = self.target_lines.remember_moves(session);
+                        if stamp.is_some() {
+                            self.pending_order_tick = Some(tick);
+                        }
                         if let (Some(inputs), Some(stamp), Some(released)) =
                             (self.move_inputs.as_mut(), stamp, input_at)
                         {
@@ -1359,6 +1424,9 @@ impl Game {
         if let Some(bar) = self.bar.as_ref() {
             bar.draw(c, self.hover.unwrap_or((-1, -1)));
         }
+        self.hud.set_radar_signal(
+            self.session.as_ref().and_then(BattleSession::local_radar_online),
+        );
         self.hud.draw(
             c,
             &self.lib,
@@ -1796,6 +1864,18 @@ fn unit_is_mcv(unit: &rera21_match::battle::UnitDto) -> bool {
     matches!(tid.as_str(), "MCV" | "AMCV" | "SMCV" | "PCV")
 }
 
+// Never let a long dispatch skip an order's entire visible interval. Free
+// speed paints the first step. Paced play keeps its normal paint deadlines
+// unless a backlog would consume the last visible step.
+fn steps_before_feedback(speed: u32, age: u32) -> u32 {
+    let last = if speed == 6 {
+        1
+    } else {
+        target_lines::SHOW_TICKS - 1
+    };
+    last.saturating_sub(age).min(MAX_STEP_BATCH)
+}
+
 /// Split a clock burst into `Request::Step` batch sizes (1..=8) without a temp `Vec`.
 fn step_batches(total: u32) -> impl Iterator<Item = u32> {
     let full = total / MAX_STEP_BATCH;
@@ -1858,6 +1938,56 @@ mod tests {
             }
             assert_eq!(position, (-550, 550));
         }
+    }
+
+    #[test]
+    fn pending_order_gets_a_frame_even_during_catch_up() {
+        assert_eq!(steps_before_feedback(6, 0), 1);
+        assert_eq!(steps_before_feedback(6, 1), 0);
+        for level in [7, 8, 9] {
+            let mut age = 0;
+            loop {
+                let batch = steps_before_feedback(level, age);
+                if batch == 0 {
+                    break;
+                }
+                age += batch;
+                assert!(age < target_lines::SHOW_TICKS);
+            }
+            assert_eq!(age, target_lines::SHOW_TICKS - 1);
+            assert_eq!(steps_before_feedback(level, age - 2), 2);
+        }
+    }
+
+    #[test]
+    fn feedback_frame_leaves_the_simulation_debt_intact() {
+        use std::time::Duration;
+        let mut clock = LocalPace::default();
+        clock.set_local_speed(9);
+        let start = Instant::now();
+        assert_eq!(clock.poll(start, MAX_STEP_BATCH).0, 0);
+        let overdue = start + Duration::from_millis(80);
+        let mut steps = 0;
+        loop {
+            let batch = steps_before_feedback(9, steps);
+            if batch == 0 {
+                break;
+            }
+            let (n, next) = clock.poll(overdue, batch);
+            assert_eq!(n, batch);
+            assert_eq!(next, overdue);
+            steps += n;
+        }
+        assert_eq!(steps, target_lines::SHOW_TICKS - 1);
+        let after_paint = overdue + Duration::from_millis(10);
+        loop {
+            let (n, next) = clock.poll(after_paint, MAX_STEP_BATCH);
+            steps += n;
+            if next > after_paint {
+                break;
+            }
+        }
+        assert_eq!(steps, 81);
     }
 
     #[test]
@@ -2061,7 +2191,7 @@ mod tests {
     #[test]
     fn local_speed_max_is_nine() {
         assert_eq!(MAX_SPEED, 9);
-        let mut clock = BattleClock::default();
+        let mut clock = LocalPace::default();
         clock.set_local_speed(9);
         assert_eq!(clock.speed(), 9);
         clock.set_local_speed(MAX_SPEED + 1);
@@ -2457,6 +2587,7 @@ mod tests {
                 yaw32: 0,
                 hull_yaw32: 0,
                 source_lift: 0,
+                impact_light: None,
                 target_lift: 0,
             },
             ShotDto {
@@ -2475,6 +2606,7 @@ mod tests {
                 yaw32: 0,
                 hull_yaw32: 0,
                 source_lift: 0,
+                impact_light: None,
                 target_lift: 0,
             },
         ];

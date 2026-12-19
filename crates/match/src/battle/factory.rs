@@ -5,7 +5,10 @@ mod billing;
 mod catalog;
 mod exit;
 mod naval;
+mod pricing;
 mod queues;
+
+pub(super) use pricing::PriceBook;
 
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
@@ -142,6 +145,7 @@ pub(super) struct Factory {
     power: Power,
     /// Sorted owned ready building type ids; rebuilt only when `owned_idx` changes.
     owned_sig: Vec<String>,
+    prices: PriceBook,
     /// Stable `Techno.index` signature for ready own buildings (deduped).
     owned_idx: Vec<u16>,
     /// Reused each scan; compared to `owned_idx` before any String rebuild.
@@ -177,7 +181,7 @@ pub(super) struct Factory {
     /// Sorted living player factory building ids (for rally retain).
     live_factories: Vec<u32>,
     /// Refunds from factory-loss purge deferred until a `&mut Battle` call.
-    pending_refund: u32,
+    pending_refund: i64,
     /// True when `Rules.build_rate` is Some — progressive charge, no upfront spend.
     progressive: bool,
     /// Sparse building ids awaiting one-shot FreeUnit on BuildUp→Ready.
@@ -217,6 +221,7 @@ impl Default for Factory {
             prod_queue: Vec::new(),
             power: Power::default(),
             owned_sig: Vec::new(),
+            prices: PriceBook::default(),
             owned_idx: Vec::new(),
             owned_idx_scratch: Vec::new(),
             proc_alt: false,
@@ -372,6 +377,10 @@ impl Factory {
     /// True when grid power covers drain (`output >= drain`).
     /// Spy / DrainPower blackout zeroes `power.output` in [`Self::finalize_power`],
     /// so production sees low-power cadence while `blackout_left` is live.
+    pub(super) fn power_balance(&self) -> i32 {
+        self.power.output.saturating_sub(self.power.drain)
+    }
+
     pub(super) fn control_powered(&self) -> bool {
         self.power.output >= self.power.drain
     }
@@ -561,7 +570,7 @@ impl Factory {
             .map(|(t, _)| t as usize)
             .ok_or("empty_queue")?;
         let job = self.tabs[qi].items.pop_front().ok_or("empty_queue")?;
-        b.grant(self.refund_for(&job));
+        Self::settle(b, self.refund_for(&job, true));
         self.tabs[qi].paused = false;
         if self.tabs.iter().all(|q| q.is_empty()) {
             self.low_power_skip = false;
@@ -593,7 +602,7 @@ impl Factory {
             let job = queue.items.remove(idx).ok_or("empty_queue")?;
             (job, was_head)
         };
-        b.grant(self.refund_for(&job));
+        Self::settle(b, self.refund_for(&job, was_head));
         if was_head {
             self.tabs[qi].paused = false;
         }
@@ -612,17 +621,19 @@ impl Factory {
     ) -> Result<(), &'static str> {
         self.flush_refund(b);
         let qi = self.queue_of_type(type_id).ok_or("invalid_type")?;
+        let head_refund = self.tabs[qi].head().map_or(0, |j| self.refund_for(j, true));
         let queue = &mut self.tabs[qi];
         let was_head = queue.head().is_some_and(|j| eq_id(&j.type_id, type_id));
         let before = queue.items.len();
         let progressive = self.progressive;
-        let mut total_refund = 0u32;
+        let mut total_refund = if progressive && was_head { head_refund } else { 0 };
         queue.items.retain(|job| {
             if !eq_id(&job.type_id, type_id) {
                 return true;
             }
-            let refund = if progressive { job.billing.paid() } else { job.cost };
-            total_refund = total_refund.saturating_add(refund);
+            if !progressive {
+                total_refund = total_refund.saturating_add(i64::from(job.cost));
+            }
             false
         });
         if before == queue.items.len() {
@@ -631,7 +642,7 @@ impl Factory {
         if was_head {
             queue.paused = false;
         }
-        b.grant(total_refund);
+        Self::settle(b, total_refund);
         if self.tabs.iter().all(|q| q.is_empty()) {
             self.low_power_skip = false;
         }
@@ -962,11 +973,25 @@ impl Factory {
         }
     }
 
-    fn refund_for(&self, job: &Job) -> u32 {
-        if self.progressive {
-            job.billing.paid()
+    fn refund_for(&self, job: &Job, active: bool) -> i64 {
+        if !self.progressive {
+            return i64::from(job.cost);
+        }
+        if !active {
+            return 0;
+        }
+        let price = self.catalog.iter().find(|c| eq_id(&c.type_id, &job.type_id))
+            .map_or(job.cost, |card| card.cost);
+        let balance = job.cost.saturating_sub(job.billing.paid());
+        i64::from(price) - i64::from(balance)
+    }
+
+    fn settle(b: &mut Battle, adjustment: i64) {
+        if adjustment < 0 {
+            let debit = adjustment.unsigned_abs().min(u64::from(b.credits()));
+            let _ = b.spend(debit as u32);
         } else {
-            job.cost
+            b.grant(adjustment.min(i64::from(u32::MAX)) as u32);
         }
     }
 
@@ -980,8 +1005,8 @@ impl Factory {
     }
 
     fn flush_refund(&mut self, b: &mut Battle) {
-        if self.pending_refund > 0 {
-            b.grant(self.pending_refund);
+        if self.pending_refund != 0 {
+            Self::settle(b, self.pending_refund);
             self.pending_refund = 0;
         }
     }
@@ -1018,29 +1043,31 @@ impl Factory {
     }
 
     /// Drop queued jobs that fail `gate_ok` (lost factory or required prereq).
-    /// Refunds paid only; head removal clears pause, tail-only removal leaves head pause.
-    fn purge_orphaned(&mut self, _rules: &Rules) -> u32 {
-        let mut refund = 0u32;
+    /// Head removal clears pause, tail-only removal leaves head pause.
+    fn purge_orphaned(&mut self, _rules: &Rules) -> i64 {
+        let mut refund = 0i64;
         for qi in 0..QUEUE_COUNT {
             refund = refund.saturating_add(self.purge_failed_gates(qi));
         }
         refund
     }
 
-    /// Keep jobs whose catalog gate is still true; refund paid credits for the rest.
-    fn purge_failed_gates(&mut self, tab: usize) -> u32 {
+    /// Keep jobs whose catalog gate is still true; settle any abandoned head.
+    fn purge_failed_gates(&mut self, tab: usize) -> i64 {
         if self.tabs[tab].is_empty() {
             return 0;
         }
         let old_head = self.tabs[tab].head().map(|j| j.type_id.clone());
-        let mut refund = 0u32;
+        let mut refund = 0i64;
         let mut kept = VecDeque::new();
+        let mut active = true;
         while let Some(job) = self.tabs[tab].items.pop_front() {
             if self.gate_allows(&job.type_id) {
                 kept.push_back(job);
             } else {
-                refund = refund.saturating_add(self.refund_for(&job));
+                refund = refund.saturating_add(self.refund_for(&job, active));
             }
+            active = false;
         }
         self.tabs[tab].items = kept;
         let new_head = self.tabs[tab].head().map(|j| j.type_id.clone());
@@ -1074,10 +1101,22 @@ impl Factory {
             self.max_tech,
             country,
             stolen,
+            &self.prices,
             |techno, producers, output, drain| {
                 catalog_charge_ticks(rules, techno, producers, output, drain)
             },
         );
+        if self.progressive {
+            // The active contract keeps its unpaid balance. Waiting copies
+            // have no balance until the preceding item leaves the factory.
+            for queue in &mut self.tabs {
+                for job in queue.items.iter_mut().skip(1) {
+                    if let Some(item) = rules.get(&job.type_id) {
+                        job.cost = self.prices.price(rules, item);
+                    }
+                }
+            }
+        }
         self.catalog = catalog;
         self.prod_queue = queues;
     }
@@ -1382,6 +1421,7 @@ impl Factory {
         meta: &HashMap<u32, UnitMeta>,
     ) -> WorldScan {
         self.owned_idx_scratch.clear();
+        let mut prices = PriceBook::for_country(rules, self.country.as_deref());
         let mut power = Power::default();
         let mut producers = ProducerCounts::default();
         let mut primary = PrimaryState::default();
@@ -1432,6 +1472,7 @@ impl Factory {
             if b.buildup(unit.id).is_some() {
                 continue;
             }
+            prices.consider(rules, techno);
             self.owned_idx_scratch.push(techno.index);
             if techno.power > 0 {
                 // Baseline PowerTrait / GetPowerOutput: trunc(Power × hp / max_hp).
@@ -1455,7 +1496,9 @@ impl Factory {
         self.owned_idx_scratch.sort_unstable();
         self.owned_idx_scratch.dedup();
         // Exact index equality — not a collision-prone hash fingerprint.
-        let owned_changed = self.owned_idx_scratch != self.owned_idx;
+        // Multiple plants of the same type stack even when the set of type ids is unchanged.
+        let owned_changed = self.owned_idx_scratch != self.owned_idx || prices != self.prices;
+        self.prices = prices;
         if owned_changed {
             self.owned_idx.clear();
             self.owned_idx.extend_from_slice(&self.owned_idx_scratch);
@@ -5671,6 +5714,57 @@ mod tests {
             ],
         );
         Rules::new(&map)
+    }
+
+    #[test]
+    fn changing_plant_cost_keeps_debt_and_prices_waiting_copies() {
+        let mut map = allied_rules_sections();
+        map.insert("General".into(), vec![("BuildSpeed".into(), ".7".into())]);
+        map.get_mut("GAPOWR").unwrap().extend([
+            ("FactoryPlant".into(), "yes".into()),
+            ("UnitsCostBonus".into(), ".75".into()),
+            ("DefensesCostBonus".into(), ".5".into()),
+        ]);
+        let rules = Rules::new(&map);
+        let (mut b, mut meta, mut next) = yard_battle();
+        seed_building(&mut b, &rules, &mut meta, &mut next, 2, "GAWEAP", (8, 2));
+        let mut factory = Factory::new(0);
+        factory.refresh(&b, &rules, &meta);
+        let quote = |f: &Factory, id: &str| {
+            f.catalog.iter().find(|c| c.type_id == id).unwrap().cost
+        };
+        assert_eq!(quote(&factory, "GAREFN"), 2000);
+        for _ in 0..2 {
+            factory.build(&mut b, "MTNK").unwrap();
+        }
+        for _ in 0..4 {
+            factory.tick(&mut b, &rules, &mut meta, &mut next);
+        }
+        factory.pause_build("MTNK").unwrap();
+        let paid = 10_000 - b.credits();
+        assert!(paid > 0 && paid < 175);
+        seed_building(&mut b, &rules, &mut meta, &mut next, 3, "GAPOWR", (2, 9));
+        factory.refresh(&b, &rules, &meta);
+        assert_eq!(quote(&factory, "MTNK"), 525);
+        assert_eq!(quote(&factory, "CMIN"), 1050);
+        assert_eq!(quote(&factory, "GAREFN"), 1650);
+        assert_eq!(quote(&factory, "GAPILL"), 200);
+        assert_eq!(factory.tabs[Q_LAND].items[0].cost, 700);
+        assert_eq!(factory.tabs[Q_LAND].items[1].cost, 525);
+        assert_eq!(factory.tabs[Q_LAND].items[0].billing.paid(), paid);
+        factory.cancel_type(&mut b, "MTNK").unwrap();
+        assert_eq!(b.credits(), 10_000 - paid);
+        factory.cancel_type_all(&mut b, "MTNK").unwrap();
+        assert_eq!(b.credits(), 10_000 - 175);
+
+        factory.build(&mut b, "MTNK").unwrap();
+        factory.tick(&mut b, &rules, &mut meta, &mut next);
+        factory.pause_build("MTNK").unwrap();
+        assert!(b.remove_structure(3));
+        factory.refresh(&b, &rules, &meta);
+        assert_eq!(quote(&factory, "MTNK"), 700);
+        factory.cancel(&mut b).unwrap();
+        assert_eq!(b.credits(), 10_000);
     }
 
     #[test]

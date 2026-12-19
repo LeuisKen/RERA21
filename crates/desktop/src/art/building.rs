@@ -3021,6 +3021,7 @@ ActiveAnim=GLOW\n\
         let neutral_rgb = light_grey_rgb(&rules);
         Art {
             effects: Default::default(),
+            infantry_fire: Default::default(),
             vehicle_layers: Default::default(),
             beams: Default::default(),
             theater: super::super::theater_info("temperate"),

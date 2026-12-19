@@ -445,6 +445,7 @@ struct FieldScratch {
 /// seats only rebuild their viewer grid from the shared list.
 #[derive(Clone, Debug, Default)]
 pub(in crate::battle) struct StrategyShare {
+    pub(super) houses: Vec<super::recruitment::HouseSample>,
     pub(super) bases: BaseIndex,
     pub(super) hits: FactionHits,
     pub(super) roster: SideRoster,

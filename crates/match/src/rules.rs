@@ -6,6 +6,7 @@ mod factory_lane;
 mod general;
 mod missiles;
 mod resource_economy;
+mod teams;
 mod weapons;
 mod wing;
 
@@ -27,6 +28,7 @@ pub use general::{
     SlaveMinerGlobals, ThreatGlobals, VeteranGlobals,
 };
 pub(crate) use resource_economy::ResourceFlags;
+pub(crate) use teams::SkirmishTeam;
 pub use weapons::{WarheadProfile, WeaponFlags, WeaponIndex, crew_occupy_weapon_name};
 pub use wing::{effective_flight_level, is_pad_aircraft};
 
@@ -79,6 +81,16 @@ const DEFAULT_AI_SLAVE_MINER_NUMBER: [u32; 3] = [4, 3, 2];
 /// TODO(compat): temporary three-faction MCV ids when General.BaseUnit is empty.
 const DEFAULT_BASE_UNIT_IDS: &[&str] = &["AMCV", "SMCV", "PCV"];
 
+/// One numbered TaskForce demand, resolved against this ruleset's Techno table.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct SkirmishMember {
+    pub(crate) slot: u32,
+    pub(crate) count: u32,
+    pub(crate) type_id: String,
+    /// Unresolved types stay in the demand list so a team cannot silently shrink.
+    pub(crate) index: Option<u16>,
+}
+
 /// Indexed techno types from Infantry / Vehicle / Aircraft / Building lists.
 #[derive(Debug)]
 pub struct Rules {
@@ -102,6 +114,10 @@ pub struct Rules {
     pub harvesters_per_refinery: [u32; 3],
     /// General.AISlaveMinerNumber hard/medium/easy (default [4,3,2]).
     pub ai_slave_miner_number: [u32; 3],
+    /// Authored triggers and resolved primary teams in AITriggerTypes row order.
+    pub(crate) skirmish_teams: Vec<SkirmishTeam>,
+    /// An explicit empty AITriggerTypes section disables default teams.
+    pub(crate) has_skirmish_teams: bool,
     /// General.BuildupTime minutes → floor(minutes × 900) blocking ticks (default 0).
     pub buildup_ticks: u32,
     /// Production charge cadence when General.BuildSpeed > 0; else None (legacy entry).
@@ -176,6 +192,8 @@ impl Default for Rules {
             base_units: default_base_units(),
             harvesters_per_refinery: DEFAULT_HARVESTERS_PER_REFINERY,
             ai_slave_miner_number: DEFAULT_AI_SLAVE_MINER_NUMBER,
+            skirmish_teams: Vec::new(),
+            has_skirmish_teams: false,
             buildup_ticks: 0,
             build_rate: None,
             proc_alternate: Vec::new(),
@@ -315,6 +333,8 @@ impl Rules {
         let radiation = general.radiation.to_rules();
         let rad_deploys = collect_rad_deploys(&lookup, &by_id);
         Self {
+            skirmish_teams: teams::load(&lookup, &by_id),
+            has_skirmish_teams: lookup.get("AITriggerTypes").is_some(),
             by_id,
             overload: parse_overload(&lookup),
             queue_capacity: general.queue_capacity,
@@ -837,6 +857,8 @@ pub struct Weapon {
 pub(super) struct SectionIndex<'a> {
     /// lowercased section name → entries
     map: BTreeMap<String, &'a [(String, String)]>,
+    /// One-based local ids in the same order as the presentation rows.
+    impact_ids: BTreeMap<String, u32>,
 }
 
 impl<'a> SectionIndex<'a> {
@@ -848,7 +870,15 @@ impl<'a> SectionIndex<'a> {
             }
             map.insert(normalize_key(name), entries.as_slice());
         }
-        Self { map }
+        let impact_ids = map
+            .iter()
+            .filter(|(_, entries)| {
+                entries.iter().any(|(key, _)| eq_key(key, "AnimList") || eq_key(key, "Bright"))
+            })
+            .enumerate()
+            .map(|(i, (name, _))| (name.clone(), (i + 1) as u32))
+            .collect();
+        Self { map, impact_ids }
     }
 
     pub(super) fn get(&self, name: &str) -> Option<&'a [(String, String)]> {
@@ -1984,17 +2014,17 @@ fn amphibious_zone(zone: &str) -> bool {
     lower == "amphibious" || lower.starts_with("amphibious")
 }
 
-/// First AnimList entry that is a safe SHP basename (1..=16 of `[A-Za-z0-9_-]`), zero-padded.
+fn anim_stems(raw: &str) -> impl Iterator<Item = [u8; 16]> + '_ {
+    split_list(raw).filter_map(safe_shp_basename).map(|name| {
+        let mut out = [0u8; 16];
+        out[..name.len()].copy_from_slice(name.as_bytes());
+        out
+    })
+}
+
+/// First safe SHP basename, zero-padded.
 pub(super) fn parse_anim_list_first(raw: &str) -> [u8; 16] {
-    let mut out = [0u8; 16];
-    for part in split_list(raw) {
-        if let Some(name) = safe_shp_basename(part) {
-            let bytes = name.as_bytes();
-            out[..bytes.len()].copy_from_slice(bytes);
-            break;
-        }
-    }
-    out
+    anim_stems(raw).next().unwrap_or_default()
 }
 
 fn safe_shp_basename(raw: &str) -> Option<&str> {

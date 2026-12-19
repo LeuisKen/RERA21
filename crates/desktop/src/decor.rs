@@ -17,7 +17,7 @@ use alpha::{
     AlphaRecipe, AlphaSprite, Alphas, alpha_image_name, draw_alpha_items, draw_alphas,
 };
 use lighting::{
-    Lamp, LampRecipe, Lamps, LightHints, ObjectKind, draw_lamp_items, draw_lamps,
+    Lamp, LampRecipe, Lamps, LightHints, ObjectKind, draw_lamp_items,
     is_invisible_in_game, is_pure_lightpost, resolve_object_mode,
 };
 use rera21_assets::ini::Ini;
@@ -729,7 +729,7 @@ impl Decor {
     ///
     /// Shadows stay unmodulated. Building layers with `UseNormalLight` sample
     /// [`crate::lighting::Mode::None`]. Static ground lamps are **not** painted
-    /// here — they are an independent additive layer (`draw_lights`) and must
+    /// here — they are an independent additive layer (`draw_visible_lights`) and must
     /// not receive FrameLight gain (would double-tint the glow).
     pub fn draw_lit(
         &self,
@@ -742,13 +742,7 @@ impl Decor {
         self.paint_items(c, land, cam, state, Some(light));
     }
 
-    /// Paint cached ground lamps and AlphaImage sprites into the battle
-    /// viewport (not the HUD strip).
-    ///
-    /// Independent map posts always draw. When `state` is `Some`, living
-    /// buildings with a pre-baked recipe add/remove lamps and AlphaImage
-    /// sprites with create, destroy, and sell — sheets are never rebuilt from
-    /// rules on the hot path.
+    /// Draw a view with no shroud, including previews outside a battle.
     pub fn draw_lights(
         &self,
         c: &mut Canvas,
@@ -756,7 +750,25 @@ impl Decor {
         cam: (i32, i32),
         state: Option<&BattleResponse>,
     ) {
-        draw_lamps(&self.lamps, c, land, cam);
+        self.draw_visible_lights(c, land, cam, state, &[]);
+    }
+
+    /// Paint cached ground lamps and AlphaImage sprites into the battle
+    /// viewport (not the HUD strip).
+    ///
+    /// Independent map posts always draw. When `state` is `Some`, living
+    /// buildings with a pre-baked recipe add/remove lamps and AlphaImage
+    /// sprites with create, destroy, and sell — sheets are never rebuilt from
+    /// rules on the hot path.
+    pub fn draw_visible_lights(
+        &self,
+        c: &mut Canvas,
+        land: &Terrain,
+        cam: (i32, i32),
+        state: Option<&BattleResponse>,
+        visible_rows: &[(u16, u16)],
+    ) {
+        draw_lamp_items(&self.lamps, &self.lamps.items, c, land, cam, visible_rows);
         draw_alphas(&self.alphas, c, land, cam);
         let Some(state) = state else {
             return;
@@ -792,7 +804,7 @@ impl Decor {
             }
             live.key = Some(key);
         }
-        draw_lamp_items(&self.lamps, &live.items, c, land, cam);
+        draw_lamp_items(&self.lamps, &live.items, c, land, cam, visible_rows);
         draw_alpha_items(&self.alphas, &live.alphas, c, land, cam);
     }
 
@@ -807,7 +819,8 @@ impl Decor {
         if self.items.is_empty() {
             return;
         }
-        let depleted = depleted_cells(state);
+        // Only initialize the index if a visible ore sprite needs a lookup.
+        let mut depleted = None;
         let tick = battle_tick(state);
         let range = cell_range_for_view(cam, self.max_z);
         let left = -VIEW_PAD;
@@ -834,15 +847,20 @@ impl Decor {
                     {
                         continue;
                     }
-                    if item.ore
-                        && (item.ore_gone || depleted.contains(&(item.cell_rx, item.cell_ry)))
-                    {
+                    if item.ore && item.ore_gone {
                         continue;
                     }
                     let (wx, wy) = project_point(land, item.rx, item.ry);
                     let sx = wx - cam.0 + ORIGIN_X;
                     let sy = wy - cam.1 + ORIGIN_Y;
                     if sx < left || sx > right || sy < top || sy > bottom {
+                        continue;
+                    }
+                    if item.ore
+                        && depleted
+                            .get_or_insert_with(|| DepletedCells::from_state(state))
+                            .contains([item.cell_rx, item.cell_ry])
+                    {
                         continue;
                     }
                     visible.push(idx);
@@ -949,10 +967,30 @@ fn land_max_z(_land: &Terrain) -> u8 {
     8
 }
 
-fn depleted_cells(state: &BattleResponse) -> HashSet<(i32, i32)> {
-    match state {
-        BattleResponse::State { depleted, .. } => depleted.iter().map(|c| (c[0], c[1])).collect(),
-        BattleResponse::Error { .. } => HashSet::new(),
+/// Native snapshots preserve the ore field's (x, y) tree order. External
+/// snapshots can supply cells in any order, including repeated coordinates.
+enum DepletedCells<'a> {
+    Sorted(&'a [[i32; 2]]),
+    Unsorted(HashSet<[i32; 2]>),
+}
+
+impl<'a> DepletedCells<'a> {
+    fn from_state(state: &'a BattleResponse) -> Self {
+        let BattleResponse::State { depleted, .. } = state else {
+            return Self::Sorted(&[]);
+        };
+        if depleted.is_sorted() {
+            Self::Sorted(depleted.as_slice())
+        } else {
+            Self::Unsorted(depleted.iter().copied().collect())
+        }
+    }
+
+    fn contains(&self, cell: [i32; 2]) -> bool {
+        match self {
+            Self::Sorted(cells) => cells.binary_search(&cell).is_ok(),
+            Self::Unsorted(cells) => cells.contains(&cell),
+        }
     }
 }
 
@@ -2912,6 +2950,27 @@ mod tests {
     }
 
     #[test]
+    fn depleted_cells_borrow_ordered_snapshots_and_accept_unsorted_duplicates() {
+        let sorted = state_depleted(vec![[-1, 7], [2, 3], [2, 3], [2, 9], [8, 1]]);
+        let unordered = state_depleted(vec![[2, 9], [8, 1], [-1, 7], [2, 3], [2, 3]]);
+        let ordered_index = DepletedCells::from_state(&sorted);
+        let external_index = DepletedCells::from_state(&unordered);
+        let BattleResponse::State { depleted, .. } = &sorted else {
+            unreachable!();
+        };
+        assert!(matches!(
+            &ordered_index,
+            DepletedCells::Sorted(cells) if cells.as_ptr() == depleted.as_ptr()
+        ));
+        for cell in [[-1, 7], [2, 3], [2, 9], [8, 1], [3, 2], [2, 8], [8, 0]] {
+            let expected = depleted.contains(&cell);
+            assert_eq!(ordered_index.contains(cell), expected);
+            assert_eq!(external_index.contains(cell), expected);
+        }
+        assert!(!DepletedCells::from_state(&state_depleted(Vec::new())).contains([2, 3]));
+    }
+
+    #[test]
     fn depleted_ore_skips_blit_tree_remains() {
         let (root, lib) = fixture_lib();
         let land = {
@@ -2951,6 +3010,13 @@ mod tests {
             "ore should add pixels ({with_ore} vs {without_ore})"
         );
         assert!(without_ore > 0, "tree should still draw");
+        let expected = c.pixels.clone();
+        c.clear([40, 40, 40, 255]);
+        decor.draw(&mut c, &land, cam, &state_depleted(vec![[6, 3], [0, 0], [0, 0]]));
+        assert!(c.pixels == expected, "unordered depletion must draw the same world");
+        c.clear([40, 40, 40, 255]);
+        decor.draw(&mut c, &land, cam, &state_depleted(vec![[6, 3]]));
+        assert_eq!(c.pixels.iter().filter(|&&b| b != 40).count(), with_ore);
         let _ = fs::remove_dir_all(&root);
     }
 

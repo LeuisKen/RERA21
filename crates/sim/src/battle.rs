@@ -311,6 +311,33 @@ fn select_weapon_pref<'a>(
     }
 }
 
+/// The visual outcome is recorded separately from HP loss or splash victims.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ShotContact {
+    #[default]
+    Fired,
+    /// Preserve the intended cell for visibility checks when the arc ends elsewhere.
+    Redirected { intended_x: i32, intended_y: i32 },
+    Impact,
+    Water,
+    Nullified,
+}
+
+impl ShotContact {
+    pub fn is_launch(self) -> bool {
+        matches!(self, Self::Fired | Self::Redirected { .. })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ShotEffect {
+    /// Match-local profile. Zero leaves the authored fallback sprite in use.
+    pub profile: u32,
+    /// Fire-time payload after bonuses, before armor and splash falloff.
+    pub damage: i32,
+    pub contact: ShotContact,
+}
+
 /// One shot fired during the latest simulated combat phase (grid cells; ids).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Shot {
@@ -328,6 +355,7 @@ pub struct Shot {
     pub style: u8,
     /// Impact / tracer anim base name (NUL-padded SHP stem).
     pub anim: [u8; 16],
+    pub effect: ShotEffect,
     /// Weapon-slot `IsRadBeam` RGB at fire time; `None` when the slot is not a rad beam.
     pub beam: Option<[u8; 3]>,
     /// Fired weapon slot at fire time (`0` primary / `1` secondary). Presentation FLH pick.
@@ -670,6 +698,18 @@ pub struct Battle {
 impl Battle {
     /// `blocked` is row-major, index `y * width + x`. Units keep caller HP.
     pub fn new(width: i32, height: i32, units: Vec<Unit>, blocked: Vec<bool>) -> Self {
+        Self::new_with_infantry_seed(width, height, units, blocked, None)
+    }
+
+    /// Optional skirmish placement seed. The opening draws are local to this
+    /// initialization and cannot advance the match's combat or AI streams.
+    pub fn new_with_infantry_seed(
+        width: i32,
+        height: i32,
+        units: Vec<Unit>,
+        blocked: Vec<bool>,
+        seed: Option<u32>,
+    ) -> Self {
         let cells = if width > 0 && height > 0 {
             (width as usize).saturating_mul(height as usize)
         } else {
@@ -748,7 +788,7 @@ impl Battle {
             let _ = battle.assemble_spawned(id, side, kind);
         }
         battle.rebuild_occupancy();
-        battle.reseed_infantry_subs();
+        battle.assign_infantry_spots(seed);
         battle.refresh_winner();
         battle
     }
@@ -1513,6 +1553,12 @@ impl Battle {
             }
             return;
         }
+        // A configured skirmish has an owner for recruitment, defence
+        // and attack orders. A second timer here would steal its idle units.
+        if self.base_ai && self.skirmish_configured() {
+            return;
+        }
+        // Standalone battles without a seat planner retain the legacy driver.
         let aggro_delay = if self.base_ai {
             BASE_AI_AGGRO_TICKS
         } else {
@@ -1547,8 +1593,6 @@ impl Battle {
             }
             let ex = self.units[ei].x;
             let ey = self.units[ei].y;
-            // TODO(compat): temporary nearest-hostile map chase for idle AI; replace
-            // when threat and team trigger systems drive aggression instead.
             let Some(target) = self.nearest_hostile_living(side, ex, ey, Some(ei)) else {
                 continue;
             };
@@ -1914,6 +1958,7 @@ impl Battle {
                 continue;
             }
             self.shot_buf.push(Shot {
+                effect: Default::default(),
                 from: self.units[ui].id,
                 to: self.units[ti].id,
                 x: self.units[ui].x,
@@ -2754,6 +2799,11 @@ impl Battle {
 
     /// Rebuild sub-cell table from living infantry (id order). Deterministic.
     pub(crate) fn reseed_infantry_subs(&mut self) {
+        self.assign_infantry_spots(None);
+    }
+
+    fn assign_infantry_spots(&mut self, seed: Option<u32>) {
+        let mut draws = seed.map(crate::time::random::Random::from_seed);
         self.ensure_occ_subs();
         let roster: Vec<(u32, i32, i32)> = self
             .units
@@ -2769,7 +2819,19 @@ impl Battle {
         }
         self.occ_subs.clear_dynamic();
         for (id, x, y) in roster {
-            let _ = self.infantry_claim_at(id, x, y, None);
+            let preferred = if let Some(rng) = draws.as_mut() {
+                // Start from one of four quadrants. Skip the top quadrant
+                // and cycle past occupied infantry spots.
+                let first = rng.range_inclusive(0, 3) as u8;
+                self.occ_subs.sub_slots(x, y).and_then(|slots| {
+                    (0..4)
+                        .map(|delta| 1 + (first + delta) % 4)
+                        .find(|&spot| INFANTRY_SUB_CELLS.contains(&spot) && slots.is_free(spot))
+                })
+            } else {
+                self.unit_sub_cell(id)
+            };
+            let _ = self.infantry_claim_at(id, x, y, preferred);
         }
     }
 
@@ -4583,6 +4645,25 @@ mod tests {
     }
 
     #[test]
+    fn planned_seats_do_not_receive_unrequested_global_chase_orders() {
+        let mut b = Battle::new(
+            80, 1,
+            vec![u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0), u(2, SIDE_ENEMY, KIND_TANK, 72, 0)],
+            open_map(80, 1),
+        );
+        assert!(b.set_skirmish_teams(&[(0, 0), (1, 0)]));
+        b.set_base_ai(true);
+        b.tick = BASE_AI_AGGRO_TICKS.saturating_sub(1);
+        for _ in 0..4 {
+            b.tick();
+            assert!(b.order_idle(2));
+        }
+        assert_eq!(b.ai_attack_move_for(SIDE_ENEMY, &[2], 1, 0), 1);
+        b.tick();
+        assert!(!b.order_idle(2));
+    }
+
+    #[test]
     fn base_ai_map_aggro_delayed_mobile_only() {
         let mut b = Battle::new(
             12,
@@ -4935,6 +5016,7 @@ mod tests {
 
     fn min_range_ballistics(minimum_cells: u32) -> Ballistics {
         Ballistics {
+            impact_id: 0,
             style: 0,
             speed_256: 0,
             spread_256: 0,
@@ -4952,6 +5034,7 @@ mod tests {
 
     fn arc_min_ballistics(minimum_cells: u32, burst: u8) -> Ballistics {
         Ballistics {
+            impact_id: 0,
             style: 1,
             speed_256: 256,
             spread_256: 0,
@@ -5115,6 +5198,7 @@ mod tests {
             1,
             min_range_ballistics(1),
             Ballistics {
+                impact_id: 0,
                 style: 0,
                 speed_256: 0,
                 spread_256: 0,
@@ -5782,6 +5866,37 @@ mod tests {
             open_map(2, 1),
         );
         assert!(fresh.campaign_events().is_empty());
+    }
+
+    #[test]
+    fn opening_spots_are_seeded_and_release_only_the_departing_soldier() {
+        let create = |seed| Battle::new_with_infantry_seed(
+            12, 1,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+                u(2, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+                u(3, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+                u(4, SIDE_ENEMY, KIND_BASE, 11, 0),
+            ],
+            open_map(12, 1), Some(seed),
+        );
+        let spots = |battle: &Battle| [1, 2, 3].map(|id| battle.unit_sub_cell(id).unwrap());
+        let mut battle = create(2);
+        let initial = spots(&battle);
+        assert_eq!(initial, spots(&create(2)));
+        assert_ne!(initial, spots(&create(3)));
+        let mut sorted = initial;
+        sorted.sort_unstable();
+        assert_eq!(sorted, [2, 3, 4]);
+        battle.move_to(&[1], 2, 0);
+        battle.tick();
+        assert_eq!(battle.units()[0].x, 1);
+        let stayers = battle.occ_subs.sub_slots(0, 0).unwrap();
+        assert!(stayers.is_free(initial[0]));
+        assert_eq!(stayers.get(initial[1]), Some(2));
+        assert_eq!(stayers.get(initial[2]), Some(3));
+        let next = battle.unit_sub_cell(1).unwrap();
+        assert_eq!(battle.occ_subs.sub_slots(1, 0).unwrap().get(next), Some(1));
     }
 
     #[test]

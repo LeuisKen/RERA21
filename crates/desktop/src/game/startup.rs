@@ -82,6 +82,7 @@ pub(super) struct Startup {
     pub step: Step,
     last_ui: Option<Instant>,
     map_ini: Option<Ini>,
+    hud_rules: Option<Ini>,
     land: Option<Terrain>,
     session: Option<BattleSession>,
     state: Option<BattleResponse>,
@@ -104,6 +105,7 @@ impl Startup {
             step: Step::ShowStart,
             last_ui: None,
             map_ini: None,
+            hud_rules: None,
             land: None,
             session: None,
             state: None,
@@ -195,9 +197,13 @@ pub(super) fn load_art_hud(
     land: &Terrain,
     state: &BattleResponse,
     session: &BattleSession,
+    hud_rules: Ini,
     initial_facings: HashMap<u32, u8>,
 ) -> ArtHudBundle {
-    let mut art = Art::new(lib, &cfg.profile, &land.map.theater);
+    let mut art = Art::new(lib, &cfg.profile, &land.map.theater, hud_rules.clone());
+    if cfg.frames.is_some() {
+        art.enable_effect_report();
+    }
     art.set_player_color(cfg.setup.rows[0].color);
     // Cached voxel rasters use neutral light. The live scene applies the map once.
     let mut motion = Motion::with_initial_facings(initial_facings);
@@ -206,6 +212,7 @@ pub(super) fn load_art_hud(
     let mut hud = Hud::default();
     // Sidebar chrome / cameo sort follow the opening local faction (same as mount_side).
     hud.set_side(cfg.faction);
+    hud.load_assets(lib, hud_rules);
     if !cfg.campaign {
         let colors = cfg.setup.resolved_colors();
         art.set_seat_colors(colors);
@@ -225,7 +232,7 @@ pub(super) fn load_art_hud(
 /// Run every stage synchronously (`--direct`).
 pub(super) fn prepare_sync(lib: &mut Library, cfg: &Config) -> Result<Parts, String> {
     mount_side(lib, cfg.faction)?;
-    let (land, session, state, map_ini, initial_facings) = load_scenario(lib, cfg)?;
+    let (land, session, state, map_ini, hud_rules, initial_facings) = load_scenario(lib, cfg)?;
     let decor = load_decor(lib, cfg, &land, &map_ini);
     let ArtHudBundle {
         art,
@@ -234,7 +241,7 @@ pub(super) fn prepare_sync(lib: &mut Library, cfg: &Config) -> Result<Parts, Str
         input,
         hud,
         bar,
-    } = load_art_hud(lib, cfg, &land, &state, &session, initial_facings);
+    } = load_art_hud(lib, cfg, &land, &state, &session, hud_rules, initial_facings);
     Ok(Parts {
         land,
         session,
@@ -284,11 +291,12 @@ pub(super) fn advance(
             Ok(false)
         }
         Step::Scenario => {
-            let (land, session, state, map_ini, initial_facings) = load_scenario(lib, cfg)?;
+            let (land, session, state, map_ini, hud_rules, initial_facings) = load_scenario(lib, cfg)?;
             startup.land = Some(land);
             startup.session = Some(session);
             startup.state = Some(state);
             startup.map_ini = Some(map_ini);
+            startup.hud_rules = Some(hud_rules);
             startup.initial_facings = initial_facings;
             startup.bump(PCT_SCENARIO);
             startup.step = Step::Decor;
@@ -319,7 +327,8 @@ pub(super) fn advance(
                 .ok_or_else(|| "startup art without state".to_string())?;
             let initial_facings = std::mem::take(&mut startup.initial_facings);
             let session = startup.session.as_ref().ok_or("startup missing session")?;
-            let bundle = load_art_hud(lib, cfg, land, state, session, initial_facings);
+            let hud_rules = startup.hud_rules.take().ok_or("startup missing sidebar rules")?;
+            let bundle = load_art_hud(lib, cfg, land, state, session, hud_rules, initial_facings);
             startup.art = Some(bundle.art);
             startup.fog = Some(bundle.fog);
             startup.motion = Some(bundle.motion);

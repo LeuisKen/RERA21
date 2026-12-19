@@ -32,6 +32,7 @@ pub use detection::{
 
 use base64::Engine;
 use serde::Serialize;
+use std::sync::{Arc, OnceLock};
 
 use crate::mission::SightEffect;
 
@@ -47,11 +48,53 @@ pub struct VisionDto {
     pub width: i32,
     pub height: i32,
     pub revision: u32,
-    pub bits: String,
+    pub bits: VisionBits,
+}
+
+/// Immutable plate shared by all local consumers of one revision. The wire
+/// representation is materialized only for a text or serialization request.
+#[derive(Debug, Clone)]
+pub struct VisionBits(Arc<PlaneSnapshot>);
+
+#[derive(Debug)]
+struct PlaneSnapshot {
+    bytes: Box<[u8]>,
+    encoded: OnceLock<String>,
+}
+
+impl VisionBits {
+    pub fn packed(&self) -> &[u8] {
+        &self.0.bytes
+    }
+
+    pub fn as_str(&self) -> &str {
+        self.0.encoded.get_or_init(|| encode_explored_bytes(self.packed()))
+    }
+}
+
+impl std::ops::Deref for VisionBits {
+    type Target = str;
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl PartialEq for VisionBits {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || self.packed() == other.packed()
+    }
+}
+
+impl Eq for VisionBits {}
+
+impl Serialize for VisionBits {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
 }
 
 /// One living friendly (player / vision-sharing ally) that can uncover cells.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct SightSource {
     pub x: i32,
     pub y: i32,
@@ -334,6 +377,8 @@ pub struct VisionState {
     explored: ExploredPlane,
     darken: DarkenPlane,
     revision: u32,
+    painted: Vec<SightSource>,
+    snapshot: OnceLock<VisionBits>,
 }
 
 /// Per-combatant fog layers (MapShroudTrait.shroudByPlayer).
@@ -541,6 +586,8 @@ impl VisionState {
             height,
             explored: ExploredPlane::new(width, height),
             darken: DarkenPlane::new(width, height),
+            painted: Vec::new(),
+            snapshot: OnceLock::new(),
             revision: 0,
         }
     }
@@ -561,13 +608,16 @@ impl VisionState {
         self.darken.is_darkened(x, y)
     }
 
-    /// Wire snapshot. Encodes base64 here only — never on paint / bump.
+    /// Publish one immutable plane per changed revision, only on demand.
     pub fn dto(&self) -> VisionDto {
         VisionDto {
             width: self.width,
             height: self.height,
             revision: self.revision,
-            bits: encode_explored_bytes(&self.explored.bytes),
+            bits: self.snapshot.get_or_init(|| VisionBits(Arc::new(PlaneSnapshot {
+                bytes: self.explored.bytes.as_slice().into(),
+                encoded: OnceLock::new(),
+            }))).clone(),
         }
     }
 
@@ -640,14 +690,23 @@ impl VisionState {
 
     /// Refresh live sight from side-0 and vision-sharing allies (footprint + radius).
     pub fn refresh_from(&mut self, sources: &[SightSource]) {
+        // The explored plane is cumulative. A source with the same geometry
+        // in the same slot cannot add anything until a hide/reset/copy.
+        // Slot changes are harmless misses, including death and reinsertion.
         let mut changed = false;
-        for source in sources {
-            if self.paint_source(source) {
-                changed = true;
+        let mut different = self.painted.len() != sources.len();
+        for (i, source) in sources.iter().enumerate() {
+            if self.painted.get(i) != Some(source) {
+                different = true;
+                changed |= self.paint_source(source);
             }
         }
         if changed {
             self.bump();
+        }
+        if different {
+            self.painted.clear();
+            self.painted.extend_from_slice(sources);
         }
     }
 
@@ -684,7 +743,9 @@ impl VisionState {
     }
 
     fn bump(&mut self) {
-        // Revision only — wire base64 stays deferred until [`Self::dto`].
+        // External changes may have cleared a previously covered cell.
+        self.painted.clear();
+        self.snapshot.take();
         self.revision = self.revision.saturating_add(1);
     }
 
@@ -1339,6 +1400,40 @@ mod tests {
                 "bits w={w} h={h} c=({cx},{cy}) r={radius} value={value}"
             );
         }
+    }
+
+    #[test]
+    fn published_sight_is_shared_until_a_change_and_text_is_lazy() {
+        let mut state = VisionState::new(128, 91);
+        let sources = [SightSource { x: 44, y: 18, radius: 5, footprint_w: 2, footprint_h: 3 }];
+        state.refresh_from(&sources);
+        let first = state.dto();
+        state.refresh_from(&sources);
+        assert!(Arc::ptr_eq(&first.bits.0, &state.dto().bits.0));
+        assert!(first.bits.0.encoded.get().is_none());
+        let held = first.bits.packed().to_vec();
+        assert!(state.hide_disk(44, 18, 2));
+        assert_ne!(state.dto().bits.packed(), held);
+        state.refresh_from(&sources);
+        assert_eq!(state.dto().bits.packed(), held);
+        assert!(!Arc::ptr_eq(&first.bits.0, &state.dto().bits.0));
+        assert_eq!(first.bits.packed(), held);
+        assert_eq!(serde_json::to_value(&first).unwrap()["bits"], encode_explored_bytes(&held));
+    }
+
+    #[test]
+    fn changed_source_shape_reordered_and_recovered_after_replacement() {
+        let mut state = VisionState::new(40, 40);
+        let a = SightSource { x: 6, y: 4, radius: 1, footprint_w: 1, footprint_h: 1 };
+        let b = SightSource { x: 22, ..a };
+        state.refresh_from(&[a, b]);
+        let wider = SightSource { footprint_w: 6, ..a };
+        state.refresh_from(&[b, wider]);
+        assert!(state.is_explored(12, 4));
+        assert!(state.copy_explored_from(&VisionState::new(40, 40)));
+        state.refresh_from(&[b, wider]);
+        assert!(state.is_explored(12, 4));
+        assert!(state.is_explored(23, 4));
     }
 
     #[test]

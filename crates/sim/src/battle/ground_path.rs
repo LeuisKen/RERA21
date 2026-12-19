@@ -246,7 +246,8 @@ impl Battle {
     /// Different speed classes keep separate planes (no whole-map thrash).
     /// `None` when the cell/deck is impassable for that mover.
     pub fn island_id(&mut self, x: i32, y: i32, on_bridge: bool, id: u32) -> Option<u16> {
-        self.ensure_islands(id)?;
+        let facts = self.ground_mover_facts(id, self.mobility_of(id));
+        self.ensure_islands(&facts)?;
         let width = self.ground_path.terrain.as_ref()?.width();
         TerrainGrid::island_at(self.ground_path.islands.active(), width, x, y, on_bridge)
     }
@@ -476,19 +477,18 @@ impl Battle {
         if !self.in_bounds(start.0, start.1) || !self.in_bounds(goal.0, goal.1) {
             return None;
         }
-        let mode = self.mobility_of(id);
+        let ui = self.index_of(id);
+        let mode = ui.map_or(MOBILITY_LAND, |i| self.agents[i].mobility);
         if mode == MOBILITY_FLY {
             // Fly keeps the legacy 4-neighbour branch; this helper is ground-only.
             return None;
         }
-        let mover = self.ground_mover_facts(id, mode);
+        let mover = self.ground_mover_at(id, mode, ui);
         let dual = self.ground_path.terrain.is_some();
         // One fact generation per ground_step: neighbour standability / land speed
         // fill once per cell/deck; never carried into the next search.
         self.ground_path.begin_facts(self.cell_count(), dual);
-        let best_effort = self
-            .index_of(id)
-            .is_some_and(|i| matches!(self.agents[i].order, Order::Move { .. }));
+        let best_effort = ui.is_some_and(|i| matches!(self.agents[i].order, Order::Move { .. }));
         // Island gate: sealed opposite shore → no step (strict); Move best-effort
         // improves locally without flooding the origin island for a foreign goal.
         let mut island_sealed = false;
@@ -500,7 +500,7 @@ impl Battle {
                     .terrain
                     .as_ref()
                     .is_some_and(|g| g.get(goal.0, goal.1).is_some_and(|c| c.has_bridge()));
-            let _ = self.ensure_islands(id);
+            let _ = self.ensure_islands(&mover);
             let width = self
                 .ground_path
                 .terrain
@@ -534,10 +534,11 @@ impl Battle {
 
     #[inline]
     fn ground_mover_facts(&self, id: u32, mode: u8) -> MoverFacts {
-        let infantry = self
-            .index_of(id)
-            .and_then(|i| self.units.get(i))
-            .is_some_and(|u| u.kind == KIND_INFANTRY);
+        self.ground_mover_at(id, mode, self.index_of(id))
+    }
+
+    fn ground_mover_at(&self, id: u32, mode: u8, ui: Option<usize>) -> MoverFacts {
+        let infantry = ui.is_some_and(|i| self.units[i].kind == KIND_INFANTRY);
         let speed = match mode {
             MOBILITY_WATER => SpeedClass::Float,
             MOBILITY_AMPHIBIOUS => SpeedClass::Amphibious,
@@ -584,16 +585,15 @@ impl Battle {
             let nx = x + sx;
             let ny = y + sy;
             let ni = self.cell_index(nx, ny)?;
-            let Some(arrive) = self.ground_edge_arrive_mut(prev_i, ni, from_bridge, mover) else {
-                return None;
-            };
+            let (arrive, speed) =
+                self.ground_edge_with_speed(prev_i, ni, (nx, ny), from_bridge, mover)?;
             let base = if sx != 0 && sy != 0 {
                 COST_DIAG
             } else {
                 COST_ORTH
             };
             // Uneven terrain speed forces A* so road detours can win.
-            if self.ground_fact_edge_cost(ni, arrive, base, mover) != base {
+            if edge_cost_from_speed(base, speed) != base {
                 return None;
             }
             if first.is_none() {
@@ -626,7 +626,9 @@ impl Battle {
             let Some(ni) = self.cell_index(nx, ny) else {
                 continue;
             };
-            let Some(arrive) = self.ground_edge_arrive_mut(start_i, ni, from_bridge, mover) else {
+            let Some((arrive, _)) =
+                self.ground_edge_with_speed(start_i, ni, (nx, ny), from_bridge, mover)
+            else {
                 continue;
             };
             let h = octile_h(nx, ny, goal.0, goal.1);
@@ -776,7 +778,7 @@ impl Battle {
                         if !matches!(
                             grid.edge_ok((nx, ny), from_bridge, (cx, cy), cur_bridge),
                             EdgeLink::Open { .. }
-                        ) || !self.ground_fact_standable(ni, from_bridge, mover) {
+                        ) || !self.ground_fact_get_at(ni, (nx, ny), from_bridge, mover).0 {
                             continue;
                         }
                         if visited >= SEALED_PROBE_BUDGET {
@@ -787,7 +789,9 @@ impl Battle {
                         visited += 1;
                     }
                 } else {
-                    if self.bfs_seen[ni] == stamp || !self.ground_fact_standable(ni, false, mover) {
+                    if self.bfs_seen[ni] == stamp
+                        || !self.ground_fact_get_at(ni, (nx, ny), false, mover).0
+                    {
                         continue;
                     }
                     if !self.ground_levels.is_empty()
@@ -947,33 +951,49 @@ impl Battle {
                             continue;
                         }
                         let node = pack_deck(ni, want_bridge);
-                        if self.ground_path.seen[node] == stamp {
-                            // Every reached node except the start has a known
-                            // destination speed. The start always has cost zero.
+                        // Reached nodes have a valid passability and speed fact
+                        // for this search. The start is the only exception and
+                        // its zero cost always rejects an incoming edge.
+                        let improved = if self.ground_path.seen[node] == stamp {
                             let old = self.ground_path.g[node];
-                            if old <= g || old <= g.saturating_add(edge_cost_from_speed(
-                                base, self.ground_path.fact_speed[node],
-                            )) {
+                            if old <= g {
                                 continue;
                             }
-                        }
-                        let grid = self.ground_path.terrain.as_ref().unwrap();
-                        let EdgeLink::Open { to_bridge: arrive, .. } =
-                            grid.edge_ok((cx, cy), cur_bridge, (nx, ny), want_bridge)
-                        else {
-                            continue;
+                            let step = edge_cost_from_speed(base, self.ground_path.fact_speed[node]);
+                            let ng = g.saturating_add(step);
+                            if ng >= old {
+                                continue;
+                            }
+                            Some(ng)
+                        } else {
+                            None
                         };
-                        let (standable, speed) = self.ground_fact_get(ni, arrive, mover);
-                        if !standable {
+                        // The destination may be known, but the incoming edge
+                        // still needs its own elevation and deck check.
+                        let grid = self.ground_path.terrain.as_ref().unwrap();
+                        if !matches!(
+                            grid.edge_ok((cx, cy), cur_bridge, (nx, ny), want_bridge),
+                            EdgeLink::Open { .. }
+                        ) {
                             continue;
                         }
-                        let step = edge_cost_from_speed(base, speed);
-                        self.ground_astar_relax(
+                        let ng = if let Some(ng) = improved {
+                            ng
+                        } else {
+                            let (standable, speed) =
+                                self.ground_fact_get_at(ni, (nx, ny), want_bridge, mover);
+                            if !standable {
+                                continue;
+                            }
+                            let Some(ng) = g.checked_add(edge_cost_from_speed(base, speed)) else {
+                                continue;
+                            };
+                            ng
+                        };
+                        self.ground_astar_push(
                             cur,
-                            ni,
-                            arrive,
-                            g,
-                            step,
+                            node,
+                            ng,
                             stamp,
                             true,
                             (ox, oy),
@@ -985,21 +1005,23 @@ impl Battle {
                         );
                     }
                 } else {
-                    if self.bfs_seen[ni] == stamp && self.ground_path.g[ni] <= g.saturating_add(base) {
-                        continue;
-                    }
-                    let Some(arrive) =
-                        self.ground_edge_arrive_mut(cur_cell, ni, cur_bridge, mover)
-                    else {
+                    // Without detailed terrain every passable edge costs its base.
+                    let Some(ng) = g.checked_add(base) else {
                         continue;
                     };
-                    let step = self.ground_fact_edge_cost(ni, arrive, base, mover);
-                    self.ground_astar_relax(
+                    if self.bfs_seen[ni] == stamp && self.ground_path.g[ni] <= ng {
+                        continue;
+                    }
+                    if self
+                        .ground_edge_with_speed(cur_cell, ni, (nx, ny), cur_bridge, mover)
+                        .is_none()
+                    {
+                        continue;
+                    }
+                    self.ground_astar_push(
                         cur,
                         ni,
-                        arrive,
-                        g,
-                        step,
+                        ng,
                         stamp,
                         false,
                         (ox, oy),
@@ -1098,12 +1120,7 @@ impl Battle {
                 .as_ref()
                 .is_some_and(|g| g.get(tx, ty).is_some_and(|c| c.has_bridge()));
             // Prefer staying on / entering a deck when possible.
-            let attempts: [bool; 2] = if has_to {
-                [from_bridge || has_to, false]
-            } else {
-                [false, false]
-            };
-            for &want in &attempts {
+            for want in [true, false] {
                 if want && !has_to {
                     continue;
                 }
@@ -1128,39 +1145,37 @@ impl Battle {
         Some(false)
     }
 
-    /// Fact-filling edge probe for hot expand / clear-line / sealed reverse.
-    fn ground_edge_arrive_mut(
+    /// Return both facts from one probe so a straight run does not look up
+    /// every destination again to check its travel cost.
+    fn ground_edge_with_speed(
         &mut self,
         from: usize,
         to: usize,
+        xy: (i32, i32),
         from_bridge: bool,
         mover: &MoverFacts,
-    ) -> Option<bool> {
-        if self.ground_path.terrain.is_some() {
-            let (tx, ty) = self.cell_xy(to);
-            let has_to = self
-                .ground_path
-                .terrain
-                .as_ref()
-                .is_some_and(|g| g.get(tx, ty).is_some_and(|c| c.has_bridge()));
-            let attempts: [bool; 2] = if has_to {
-                [from_bridge || has_to, false]
-            } else {
-                [false, false]
-            };
-            for &want in &attempts {
+    ) -> Option<(bool, u16)> {
+        if let Some(grid) = self.ground_path.terrain.as_ref() {
+            let origin = self.cell_xy(from);
+            let has_to = grid.get(xy.0, xy.1).is_some_and(|c| c.has_bridge());
+            for want in [true, false] {
                 if want && !has_to {
                     continue;
                 }
-                if let Some(arrive) =
-                    self.ground_edge_arrive_deck_mut(from, to, from_bridge, want, mover)
-                {
-                    return Some(arrive);
+                let grid = self.ground_path.terrain.as_ref()?;
+                let EdgeLink::Open { to_bridge, .. } = grid.edge_ok(origin, from_bridge, xy, want)
+                else {
+                    continue;
+                };
+                let (ok, speed) = self.ground_fact_get_at(to, xy, to_bridge, mover);
+                if ok {
+                    return Some((to_bridge, speed));
                 }
             }
             return None;
         }
-        if !self.ground_fact_standable(to, false, mover) {
+        let (ok, speed) = self.ground_fact_get_at(to, xy, false, mover);
+        if !ok {
             return None;
         }
         if !self.ground_levels.is_empty() {
@@ -1170,7 +1185,7 @@ impl Battle {
                 return None;
             }
         }
-        Some(false)
+        Some((false, speed))
     }
 
     fn ground_edge_arrive_deck(
@@ -1183,21 +1198,6 @@ impl Battle {
     ) -> Option<bool> {
         let arrive = self.ground_edge_link_deck(from, to, from_bridge, want_to)?;
         if !self.ground_cell_ok_at(to, arrive, mover) {
-            return None;
-        }
-        Some(arrive)
-    }
-
-    fn ground_edge_arrive_deck_mut(
-        &mut self,
-        from: usize,
-        to: usize,
-        from_bridge: bool,
-        want_to: bool,
-        mover: &MoverFacts,
-    ) -> Option<bool> {
-        let arrive = self.ground_edge_link_deck(from, to, from_bridge, want_to)?;
-        if !self.ground_fact_standable(to, arrive, mover) {
             return None;
         }
         Some(arrive)
@@ -1221,30 +1221,14 @@ impl Battle {
         }
     }
 
-    /// Edge cost from the per-search land-speed fact (cache hit after standable).
-    #[inline]
-    fn ground_fact_edge_cost(
-        &mut self,
-        to: usize,
-        to_bridge: bool,
-        base: u32,
-        mover: &MoverFacts,
-    ) -> u32 {
-        if self.ground_path.terrain.is_none() {
-            return base;
-        }
-        let speed = self.ground_fact_get(to, to_bridge, mover).1;
-        edge_cost_from_speed(base, speed)
-    }
-
+    /// Record an admitted edge with a strictly better cost. Keep stale heap
+    /// entries until pop so the (f, g, cell) ordering is unchanged.
     #[allow(clippy::too_many_arguments)]
-    fn ground_astar_relax(
+    fn ground_astar_push(
         &mut self,
         cur: usize,
-        ni: usize,
-        arrive: bool,
-        g: u32,
-        step: u32,
+        next_node: usize,
+        ng: u32,
         stamp: u32,
         dual: bool,
         travel: (i32, i32),
@@ -1254,32 +1238,14 @@ impl Battle {
         best_h: &mut u32,
         best_node: &mut usize,
     ) {
-        if step == 0 {
-            return;
-        }
-        let Some(ng) = g.checked_add(step) else {
-            return;
-        };
-        let next_node = if dual {
-            pack_deck(ni, arrive)
-        } else {
-            ni
-        };
         if dual {
-            if self.ground_path.seen[next_node] == stamp && ng >= self.ground_path.g[next_node] {
-                return;
-            }
             self.ground_path.seen[next_node] = stamp;
             self.ground_path.parent[next_node] = cur as i32;
-            self.ground_path.g[next_node] = ng;
         } else {
-            if self.bfs_seen[ni] == stamp && ng >= self.ground_path.g[ni] {
-                return;
-            }
-            self.bfs_seen[ni] = stamp;
-            self.bfs_parent[ni] = cur as i32;
-            self.ground_path.g[ni] = ng;
+            self.bfs_seen[next_node] = stamp;
+            self.bfs_parent[next_node] = cur as i32;
         }
+        self.ground_path.g[next_node] = ng;
         let h = move_h(octile_h(nxy.0, nxy.1, goal.0, goal.1), parent_travel, travel);
         if h < *best_h {
             *best_h = h;
@@ -1320,6 +1286,18 @@ impl Battle {
         on_bridge: bool,
         mover: &MoverFacts,
     ) -> (bool, u16) {
+        self.ground_fact_get_at(cell, self.cell_xy(cell), on_bridge, mover)
+    }
+
+    /// Neighbour loops already have the coordinates that produced this index.
+    #[inline]
+    fn ground_fact_get_at(
+        &mut self,
+        cell: usize,
+        xy: (i32, i32),
+        on_bridge: bool,
+        mover: &MoverFacts,
+    ) -> (bool, u16) {
         let idx = self.fact_idx(cell, on_bridge);
         if idx < self.ground_path.fact_stamp.len()
             && self.ground_path.fact_stamp[idx] == self.ground_path.fact_gen
@@ -1329,7 +1307,7 @@ impl Battle {
                 self.ground_path.fact_speed[idx],
             );
         }
-        let (ok, speed) = self.ground_cell_probe(cell, on_bridge, mover);
+        let (ok, speed) = self.ground_cell_probe(cell, xy, on_bridge, mover);
         if idx < self.ground_path.fact_stamp.len() {
             self.ground_path.fact_stamp[idx] = self.ground_path.fact_gen;
             self.ground_path.fact_ok[idx] = u8::from(ok);
@@ -1340,7 +1318,7 @@ impl Battle {
 
     #[inline]
     fn ground_cell_ok_at(&self, cell: usize, on_bridge: bool, mover: &MoverFacts) -> bool {
-        self.ground_cell_probe(cell, on_bridge, mover).0
+        self.ground_cell_probe(cell, self.cell_xy(cell), on_bridge, mover).0
     }
 
     /// Standability + destination land speed (once per probe; facts cache the pair).
@@ -1348,6 +1326,7 @@ impl Battle {
     fn ground_cell_probe(
         &self,
         cell: usize,
+        (x, y): (i32, i32),
         on_bridge: bool,
         mover: &MoverFacts,
     ) -> (bool, u16) {
@@ -1356,7 +1335,6 @@ impl Battle {
         if !self.terrain_passable_at(cell, mover.mode) {
             return (false, 0);
         }
-        let (x, y) = self.cell_xy(cell);
         let mut speed: u16 = 1000;
         // Wall overlay on detailed terrain: blocked unless crush / Track.
         if let Some(grid) = self.ground_path.terrain.as_ref() {
@@ -1393,7 +1371,7 @@ impl Battle {
                 // Layer mark occupied: allow when the occupant is infantry on a
                 // different sub-cell (formation neighbour avoidance stays soft).
                 let ok = self.infantry_layer_soft(cell, mover.id, sub)
-                    || self.bridge_layer_soft(cell, mover.id, on_bridge);
+                    || self.bridge_layer_soft(cell, (x, y), mover.id, on_bridge);
                 return (ok, speed);
             }
         }
@@ -1402,7 +1380,7 @@ impl Battle {
         }
         // High-bridge lower/upper: opposite-deck peers do not seal the cell.
         (
-            self.bridge_layer_soft(cell, mover.id, on_bridge),
+            self.bridge_layer_soft(cell, (x, y), mover.id, on_bridge),
             speed,
         )
     }
@@ -1429,15 +1407,20 @@ impl Battle {
         if other.hp <= 0 || other.x != x || other.y != y {
             return false;
         }
-        if self.mobility_of(holder) == MOBILITY_FLY {
+        if self.agents[ui].mobility == MOBILITY_FLY {
             return false;
         }
         other.kind == KIND_INFANTRY
     }
 
     /// Opposite deck on a high bridge does not block (下层 / 上层分流).
-    fn bridge_layer_soft(&self, cell: usize, self_id: u32, on_bridge: bool) -> bool {
-        let (x, y) = self.cell_xy(cell);
+    fn bridge_layer_soft(
+        &self,
+        cell: usize,
+        (x, y): (i32, i32),
+        self_id: u32,
+        on_bridge: bool,
+    ) -> bool {
         let high = self
             .ground_path
             .terrain
@@ -1462,21 +1445,14 @@ impl Battle {
         self.unit_on_bridge(other.id) != on_bridge
     }
 
-    fn ensure_islands(&mut self, id: u32) -> Option<()> {
-        let mode = self.mobility_of(id);
-        let facts = self.ground_mover_facts(id, mode);
-        let crush = self.ground_path.crush_walls;
+    fn ensure_islands(&mut self, facts: &MoverFacts) -> Option<()> {
         let key = IslandKey {
             speed: facts.speed,
             infantry: facts.infantry,
-            crush_walls: crush,
+            crush_walls: self.ground_path.crush_walls,
         };
-        let mut bank = core::mem::take(&mut self.ground_path.islands);
-        {
-            let grid = self.ground_path.terrain.as_ref()?;
-            bank.ensure(grid, key);
-        }
-        self.ground_path.islands = bank;
+        let grid = self.ground_path.terrain.as_ref()?;
+        self.ground_path.islands.ensure(grid, key);
         Some(())
     }
 
@@ -1488,8 +1464,9 @@ impl Battle {
         }
     }
 
+    /// The preferred infantry sub-cell, if assigned. This does not reserve a slot.
     #[inline]
-    fn unit_sub_cell(&self, id: u32) -> Option<u8> {
+    pub fn unit_sub_cell(&self, id: u32) -> Option<u8> {
         match self.ground_path.sub_ids.binary_search(&id) {
             Ok(i) => Some(self.ground_path.sub_vals[i]),
             Err(_) => None,
@@ -1511,7 +1488,7 @@ impl Battle {
             return true;
         }
         // Stale ground mark after lift: air peers never seal land pathing.
-        if self.mobility_of(other.id) == MOBILITY_FLY {
+        if self.agents[oi].mobility == MOBILITY_FLY {
             return true;
         }
         if other.kind != KIND_INFANTRY {
@@ -1606,6 +1583,66 @@ mod tests {
 
     fn cell(w: i32, x: i32, y: i32) -> usize {
         (y as usize) * (w as usize) + (x as usize)
+    }
+
+    #[test]
+    fn cheaper_approach_to_rough_goal_tracks_live_occupancy() {
+        use crate::map::terrain::{Grid, LandKind, pack_deck};
+        let mut b = Battle::new(
+            4,
+            2,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 0, 0),
+                u(2, SIDE_PLAYER, KIND_TANK, 2, 1),
+            ],
+            open_map(4, 2),
+        );
+        let mut grid = Grid::default();
+        grid.resize(4, 2);
+        grid.get_mut(3, 1).unwrap().land = LandKind::Rough;
+        assert!(b.bind_terrain(grid));
+        let goal = pack_deck(cell(4, 3, 1), false);
+        // The diagonal into the rough goal is found first. When (2,1) opens,
+        // the cheaper cardinal approach must replace that queued parent.
+        for airborne in [false, true, false] {
+            let mode = if airborne {
+                MOBILITY_FLY
+            } else {
+                super::MOBILITY_LAND
+            };
+            assert!(b.set_mobility(2, mode));
+            assert_eq!(b.ground_step((0, 0), (3, 1), 1), Some((1, 0)));
+            let expected = if airborne { 2414 + 2000 } else { 2000 + 2828 };
+            assert_eq!(b.ground_path.g[goal], expected);
+            assert_eq!(b.following_ground_step(), airborne.then_some((2, 1)));
+        }
+    }
+
+    #[test]
+    fn flat_decks_match_plain_grid_on_turns_and_retargeting() {
+        use crate::map::terrain::Grid;
+        for (w, h) in [(2, 7), (9, 6), (64, 64)] {
+            let mut blocked = open_map(w, h);
+            for x in 0..w {
+                blocked[cell(w, x, 2)] = x != 1;
+            }
+            let units = vec![u(1, SIDE_PLAYER, KIND_TANK, 0, 0)];
+            let mut plain = Battle::new(w, h, units.clone(), blocked.clone());
+            let mut detailed = Battle::new(w, h, units, blocked);
+            let mut grid = Grid::default();
+            grid.resize(w as u16, h as u16);
+            assert!(detailed.bind_terrain(grid));
+            for goal in [(0, h - 1), (w - 1, h - 1), (w - 1, 0), (0, h - 1)] {
+                let step = plain.ground_step((0, 0), goal, 1);
+                assert!(step.is_some());
+                assert_eq!(detailed.ground_step((0, 0), goal, 1), step);
+                assert_eq!(
+                    detailed.following_ground_step(),
+                    plain.following_ground_step()
+                );
+                assert!(!detailed.last_path_on_bridge());
+            }
+        }
     }
 
     #[test]

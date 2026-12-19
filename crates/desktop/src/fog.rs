@@ -10,7 +10,7 @@
 use crate::canvas::Canvas;
 use crate::library::Library;
 use crate::terrain::Terrain;
-use base64::Engine;
+
 use rera21_assets::shp::Shp;
 use rera21_match::battle::BattleResponse;
 use std::sync::OnceLock;
@@ -56,6 +56,8 @@ struct ShroudFrame {
 pub struct Fog {
     /// Viewport alpha mask (`VIEW_W * VIEW_H`); empty when idle.
     mask: Vec<u8>,
+    /// Conservative horizontal bounds of pixels that survive the final mask.
+    rows: Vec<(u16, u16)>,
     /// Decoded LSB bitset (1 = explored).
     bits: Vec<u8>,
     width: i32,
@@ -98,6 +100,7 @@ impl Fog {
 
     /// Paint shroud into the battle viewport (`0..1112 × 0..960`). Skips when
     /// `state` has no vision. Never writes the HUD strip (`x >= 1112`).
+    #[cfg(test)]
     pub fn draw(
         &mut self,
         c: &mut Canvas,
@@ -105,6 +108,12 @@ impl Fog {
         cam: (i32, i32),
         state: &BattleResponse,
     ) {
+        self.prepare(land, cam, state);
+        self.apply(c);
+    }
+
+    /// Prepare before drawing lights; the mask itself still goes on after effects.
+    pub(crate) fn prepare(&mut self, land: &Terrain, cam: (i32, i32), state: &BattleResponse) {
         let Some(key) = vision_key(state) else {
             self.release();
             return;
@@ -128,7 +137,8 @@ impl Fog {
                 self.release();
                 return;
             };
-            self.bits = decode_explored_bits(raw, cells);
+            self.bits.clear();
+            self.bits.extend_from_slice(raw);
             self.width = key.width;
             self.height = key.height;
             self.revision = key.revision;
@@ -139,14 +149,71 @@ impl Fog {
         if mask_stale {
             self.ensure_mask();
             self.rebuild_mask(land, cam);
+            self.index_rows();
             self.cam = Some(cam);
             self.rebuilds = self.rebuilds.saturating_add(1);
         }
+    }
 
-        apply_mask(c, &self.mask);
+    /// Empty slice means no shroud. Each `[left, right)` includes feathered
+    /// edges, and `(0, 0)` denotes a completely opaque scanline.
+    pub(crate) fn visible_rows(&self) -> &[(u16, u16)] {
+        &self.rows
+    }
+
+    fn index_rows(&mut self) {
+        self.rows.clear();
+        self.rows
+            .extend(self.mask.chunks_exact(VIEW_W as usize).map(|row| {
+                let Some(left) = row.iter().position(|&a| a != 255) else {
+                    return (0, 0);
+                };
+                let last = row.iter().rposition(|&a| a != 255).unwrap_or(left);
+                (left as u16, (last + 1) as u16)
+            }));
+    }
+
+    /// The opaque margins can be copied as RGBA rows. Inside the bounds a
+    /// second explored area can leave opaque pixels between the two areas.
+    pub(crate) fn apply(&self, c: &mut Canvas) {
+        static BLACK: [[u8; 4]; VIEW_W as usize] = [[0, 0, 0, 255]; VIEW_W as usize];
+        static CLEAR: [u8; VIEW_W as usize] = [0; VIEW_W as usize];
+        let width = c.w.min(VIEW_W as usize);
+        if width == 0 {
+            return;
+        }
+        let black = BLACK.as_flattened();
+        for (y, &(start, end)) in self.rows.iter().take(c.h).enumerate() {
+            let left = usize::from(start).min(width);
+            let right = usize::from(end).min(width);
+            let offset = y * c.w * 4;
+            let dst = &mut c.pixels[offset..offset + width * 4];
+            if left == right {
+                dst.copy_from_slice(&black[..width * 4]);
+                continue;
+            }
+            dst[..left * 4].copy_from_slice(&black[..left * 4]);
+            dst[right * 4..].copy_from_slice(&black[..(width - right) * 4]);
+            let base = y * VIEW_W as usize;
+            let alphas = &self.mask[base + left..base + right];
+            if alphas == &CLEAR[..alphas.len()] {
+                continue;
+            }
+            for (pixel, &a) in dst[left * 4..right * 4].chunks_exact_mut(4).zip(alphas) {
+                if a == 0 {
+                    continue;
+                }
+                let keep = u16::from(255 - a);
+                pixel[0] = ((u16::from(pixel[0]) * keep) / 255) as u8;
+                pixel[1] = ((u16::from(pixel[1]) * keep) / 255) as u8;
+                pixel[2] = ((u16::from(pixel[2]) * keep) / 255) as u8;
+                pixel[3] = 255;
+            }
+        }
     }
 
     fn release(&mut self) {
+        self.rows.clear();
         self.mask.clear();
         self.mask.shrink_to_fit();
         self.bits.clear();
@@ -272,11 +339,11 @@ fn vision_key(state: &BattleResponse) -> Option<VisionKey> {
     }
 }
 
-fn vision_bits(state: &BattleResponse) -> Option<&str> {
+fn vision_bits(state: &BattleResponse) -> Option<&[u8]> {
     match state {
         BattleResponse::State {
             vision: Some(v), ..
-        } => Some(v.bits.as_str()),
+        } => Some(v.bits.packed()),
         _ => None,
     }
 }
@@ -289,19 +356,6 @@ fn cells_len(width: i32, height: i32) -> usize {
 
 fn mask_len() -> usize {
     (VIEW_W as usize).saturating_mul(VIEW_H as usize)
-}
-
-fn decode_explored_bits(b64: &str, cells: usize) -> Vec<u8> {
-    let need = cells.div_ceil(8);
-    let mut out = vec![0u8; need];
-    if b64.is_empty() || need == 0 {
-        return out;
-    }
-    if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(b64) {
-        let n = raw.len().min(need);
-        out[..n].copy_from_slice(&raw[..n]);
-    }
-    out
 }
 
 fn cell_screen(land: &Terrain, rx: i32, ry: i32, cam: (i32, i32)) -> (i32, i32) {
@@ -535,7 +589,8 @@ fn max_blend(mask: &mut [u8], x: i32, y: i32, alpha: u8) {
     }
 }
 
-fn apply_mask(c: &mut Canvas, mask: &[u8]) {
+#[cfg(test)]
+fn apply_mask_reference(c: &mut Canvas, mask: &[u8]) {
     let cw = c.w;
     let ch = c.h;
     let mw = VIEW_W as usize;
@@ -919,6 +974,52 @@ mod tests {
     }
 
     #[test]
+    fn row_bounds_and_mask_match_full_scan_for_all_alphas_and_clipped_views() {
+        let w = VIEW_W as usize;
+        let mut fog = Fog {
+            mask: vec![255; mask_len()],
+            ..Fog::default()
+        };
+        fog.mask[w..2 * w].fill(0);
+        fog.mask[2 * w + 7] = 254;
+        fog.mask[2 * w + 950] = 1;
+        fog.mask[4 * w - 1] = 128;
+        fog.mask[4 * w] = 0;
+        for y in 5..261 {
+            for a in 0..256 {
+                fog.mask[y * w + 31 + a] = a as u8;
+            }
+        }
+        fog.index_rows();
+        assert_eq!(fog.visible_rows().len(), VIEW_H as usize);
+        assert_eq!(
+            &fog.visible_rows()[..6],
+            &[(0, 0), (0, 1112), (7, 951), (1111, 1112), (0, 1), (31, 286)]
+        );
+        for (width, height) in [(0, 10), (6, 3), (140, 261), (w, 261), (1280, 961)] {
+            let mut actual = Canvas {
+                labels: Default::default(),
+                w: width,
+                h: height,
+                pixels: Vec::with_capacity(width * height * 4),
+            };
+            for y in 0..height {
+                let v = y.wrapping_sub(5) as u8;
+                for x in 0..width {
+                    actual.pixels.extend_from_slice(&[v, !v, x as u8, 73]);
+                }
+            }
+            let mut expected = actual.clone();
+            apply_mask_reference(&mut expected, &fog.mask);
+            fog.apply(&mut actual);
+            assert!(
+                actual.pixels == expected.pixels,
+                "mask mismatch at {width}x{height}"
+            );
+        }
+    }
+
+    #[test]
     fn no_vision_skips_and_leaves_canvas() {
         let (root, lib) = test_lib();
         let land = empty_land(&lib);
@@ -951,6 +1052,12 @@ mod tests {
         fog.draw(&mut c, &land, (0, 0), &state);
         assert_eq!(fog.rebuilds, 0);
         assert!(fog.mask.is_empty());
+        assert!(fog.visible_rows().is_empty());
+        fog.prepare(&land, (0, 0), &shroud_state((2, 2), 1));
+        assert_eq!(fog.visible_rows().len(), VIEW_H as usize);
+        fog.prepare(&land, (0, 0), &state);
+        assert!(fog.visible_rows().is_empty());
+        fog.apply(&mut c);
         assert_eq!(px(&c, 100, 100), [40, 50, 60, 255]);
         assert_eq!(px(&c, 1200, 10), [40, 50, 60, 255]);
         let _ = fs::remove_dir_all(&root);
@@ -1033,6 +1140,7 @@ mod tests {
         let after_first = fog.rebuilds;
         assert!(after_first >= 1);
         let mask_snapshot = fog.mask.clone();
+        let cached_rows = fog.visible_rows().as_ptr();
         c.clear([30, 30, 30, 255]);
         fog.draw(&mut c, &land, cam, &state);
         assert_eq!(
@@ -1040,6 +1148,7 @@ mod tests {
             "unchanged cam/revision must hit cache"
         );
         assert_eq!(fog.mask, mask_snapshot);
+        assert_eq!(fog.visible_rows().as_ptr(), cached_rows);
         // Explored pocket under the camera must not be solid black.
         let center = px(&c, 556, 480);
         assert!(
@@ -1187,7 +1296,11 @@ mod tests {
         assert!(fog.frames.is_some());
         let mut c = Canvas::new();
         c.clear([180, 180, 180, 255]);
-        fog.draw(&mut c, &land, cam, &state);
+        let mut expected = c.clone();
+        fog.prepare(&land, cam, &state);
+        apply_mask_reference(&mut expected, &fog.mask);
+        fog.apply(&mut c);
+        assert!(c.pixels == expected.pixels, "soft shroud edges changed");
         assert!(fog.rebuilds >= 1);
         // Explored pocket stays lit at camera centre.
         let center = px(&c, 556, 480);

@@ -83,6 +83,11 @@ impl<'a> Shp<'a> {
         self.frames.len()
     }
 
+    /// Frame rectangle in sheet coordinates without touching the pixel payload.
+    pub fn frame_bounds(&self, index: usize) -> Option<(i32, i32, usize, usize)> {
+        self.frames.get(index).map(|f| (f.x, f.y, f.width, f.height))
+    }
+
     pub fn frame(&self, index: usize) -> Result<Frame, String> {
         let header = self
             .frames

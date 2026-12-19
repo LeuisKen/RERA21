@@ -6,9 +6,11 @@ mod beams;
 mod door;
 mod hazards;
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
+#[cfg(test)]
 use base64::Engine;
 use rera21_match::battle::{BattleResponse, BattleSession, Card, InfantryStance, ShotDto, UnitDto};
 
@@ -44,13 +46,55 @@ const SHADOW_ALPHA: u8 = 96;
 
 const WHITE: [u8; 4] = [255, 255, 255, 255];
 const MISSING_LABEL: [u8; 4] = [255, 80, 255, 255];
+#[cfg(test)]
 const TRACER: [u8; 4] = [255, 236, 160, 255];
-const ARC_SHELL: [u8; 4] = [232, 208, 144, 255];
-const HOMING: [u8; 4] = [180, 220, 255, 255];
-const HIT_RING: [u8; 4] = [255, 200, 80, 255];
-const HIT_CORE: [u8; 4] = [255, 140, 60, 255];
 const PLACE_OK: [u8; 4] = [80, 220, 120, 200];
 const PLACE_BAD: [u8; 4] = [220, 70, 70, 200];
+
+/// Each successful step delivers a fresh batch. Input-only snapshots and
+/// repeated repaints must never enqueue the same effect a second time.
+pub fn accept_effects(
+    art: &mut Art,
+    lib: &Library,
+    land: &Terrain,
+    state: &BattleResponse,
+    previous: Option<&BattleResponse>,
+) {
+    let Some(snap) = Snapshot::from(state) else { return };
+    beams::retain(art, land, &snap);
+    let deployed = match state {
+        BattleResponse::State { deployed, .. } => deployed.as_deref().unwrap_or_default(),
+        BattleResponse::Error { .. } => return,
+    };
+    art.expire_combat_effects(snap.tick);
+    art.expire_infantry_fire(snap.tick, snap.units);
+    for shot in snap.shots.iter().filter(|s| s.from != 0) {
+        let source = unit_by_id(snap.units, shot.from);
+        if let Some(unit) = source.filter(|u| u.kind == KIND_INFANTRY && u.hp > 0) {
+            let braced = deployed.binary_search(&unit.id).is_ok();
+            let wet = shot.source_lift == 0
+                && land.surface(shot.x, shot.y) == crate::terrain::SURFACE_WATER;
+            art.note_infantry_fire(lib, unit, shot, braced, wet);
+        }
+        if shot.beam.is_some() {
+            continue;
+        }
+        // A source can be removed by return fire in the very same batch.
+        // Only use already visible data and never resolve a scrubbed id.
+        let units = if source.is_some() {
+            snap.units
+        } else {
+            previous.and_then(Snapshot::from).map_or(&[][..], |s| s.units)
+        };
+        let delta = beams::muzzle_delta_for(art, units, shot);
+        art.note_round(lib, land, units, shot, delta);
+    }
+    art.advance_rounds(lib, land, snap.units, snap.tick);
+    for hit in snap.impacts {
+        art.note_impact(lib, land, hit);
+    }
+    art.update_damage_particles(lib, snap.units, snap.tick);
+}
 
 /// Admit pulsed beams from a step snapshot without painting (fast-forward batches).
 pub fn retain_combat_beams(art: &mut Art, land: &Terrain, state: &BattleResponse) {
@@ -78,12 +122,13 @@ pub fn draw(
     session: Option<&BattleSession>,
 ) -> Option<u32> {
     art.reset_effect_report();
+    fog.prepare(land, cam, state);
     decor.draw_lit(c, land, cam, state, crate::lighting::FrameLight::new(session));
 
     let Some(snap) = Snapshot::from(state) else {
         art.beams.clear();
-        decor.draw_lights(c, land, cam, Some(state));
-        fog.draw(c, land, cam, state);
+        decor.draw_visible_lights(c, land, cam, Some(state), fog.visible_rows());
+        fog.apply(c);
         draw_cursors(c, land, state, input, cam, &[], session);
         draw_marquee(c, input.drag);
         return None;
@@ -91,13 +136,13 @@ pub fn draw(
 
     let hover = draw_units(c, lib, art, &snap, input, poses, session, land);
     // Living buildings sync lamps here (create / destroy / sell); map posts stay static.
-    decor.draw_lights(c, land, cam, Some(state));
+    decor.draw_visible_lights(c, land, cam, Some(state), fog.visible_rows());
     draw_combat_fx(c, land, cam, &snap, art);
     art.paint_combat(c, land, cam, snap.tick);
     if let Some(s) = session {
         hazards::draw_charges(c, lib, art, &snap, poses, s);
     }
-    fog.draw(c, land, cam, state);
+    fog.apply(c);
     draw_cursors(c, land, state, input, cam, snap.units, session);
     draw_marquee(c, input.drag);
     hover
@@ -130,6 +175,41 @@ impl<'a> Snapshot<'a> {
     }
 }
 
+/// Pair poses with this snapshot before sorting. The motion sampler normally
+/// emits units in snapshot order, but may omit dead or missing tracks.
+fn visible_order<'a>(
+    poses: &'a [Pose],
+    units: &'a [UnitDto],
+    art: &Art,
+) -> Vec<(&'a Pose, &'a UnitDto)> {
+    let mut order = Vec::with_capacity(poses.len());
+    for (i, pose) in poses.iter().enumerate() {
+        let Some(unit) = units
+            .get(i)
+            .filter(|u| u.id == pose.id)
+            .or_else(|| unit_by_id(units, pose.id))
+        else {
+            continue;
+        };
+        if unit.hp > 0 && unit_in_view(unit, pose.x, pose.y, art) {
+            order.push((pose, unit));
+        }
+    }
+    order.sort_by(|a, b| depth_ord(a.0, b.0));
+    order
+}
+
+/// Preserve input and control-group order. The usual sorted selection is borrowed.
+fn selection_index(ids: &[u32]) -> Cow<'_, [u32]> {
+    if ids.is_sorted() {
+        Cow::Borrowed(ids)
+    } else {
+        let mut sorted = ids.to_vec();
+        sorted.sort_unstable();
+        Cow::Owned(sorted)
+    }
+}
+
 fn draw_units(
     c: &mut Canvas,
     lib: &Library,
@@ -141,26 +221,20 @@ fn draw_units(
     land: &Terrain,
 ) -> Option<u32> {
     let light = crate::lighting::FrameLight::new(session);
-    let mut order: Vec<usize> = (0..poses.len()).collect();
-    order.sort_by(|&a, &b| depth_ord(&poses[a], &poses[b]));
+    let order = visible_order(poses, snap.units, art);
 
     // Pass 0: BibShape under every body — infantry / vehicles always above pads.
     // Not used for hover, selection, HP pips, or hit tests. Delivery keeps pads.
     // Same building walk probes sparse factory deliveries for door sandwich plans.
     let mut door_plans = HashMap::new();
     let mut door_skip = HashSet::new();
-    for &idx in &order {
-        let pose = poses[idx];
-        let Some(unit) = unit_by_id(snap.units, pose.id) else {
-            continue;
-        };
+    for &(pose, unit) in &order {
         if unit.kind != KIND_BASE {
             continue;
         }
         let type_id = unit_type_id_ref(unit);
-        let in_view = unit_in_view(unit, pose.x, pose.y, art);
         let buildup = unit_buildup(session, unit);
-        if !should_blit_building_bib(unit, type_id, in_view, buildup) {
+        if !should_blit_building_bib(unit, type_id, true, buildup) {
             continue;
         }
         let damaged = art.building_damaged(unit.hp, unit_hp_max(unit));
@@ -178,7 +252,7 @@ fn draw_units(
                     poses,
                     unit,
                     type_id,
-                    in_view,
+                    in_view: true,
                     buildup,
                     tick: snap.tick,
                     session,
@@ -191,27 +265,18 @@ fn draw_units(
 
     // Pass 1: depth-sorted bodies only — overlays come after every sprite so
     // later buildings cannot cover earlier selection / hover chrome.
-    for &idx in &order {
-        let pose = poses[idx];
-        let Some(unit) = unit_by_id(snap.units, pose.id) else {
-            continue;
-        };
-        if unit.hp <= 0 {
-            continue;
-        }
-        if !unit_in_view(unit, pose.x, pose.y, art) {
-            continue;
-        }
+    let mut hover = HoverPick::new(input);
+    for (index, &(pose, unit)) in order.iter().enumerate() {
         // Product already painted between factory door layers (any depth order).
         if door_skip.contains(&unit.id) {
             continue;
         }
 
-        let type_id = unit_type_id(unit);
+        let type_id = unit_type_id_ref(unit);
         let mut drew = false;
         if unit.kind == KIND_BASE {
             if let Some(&plan) = door_plans.get(&unit.id) {
-                if !type_id.is_empty() && !is_synthetic(&type_id) {
+                if !type_id.is_empty() && !is_synthetic(type_id) {
                     drew = door::blit_factory_door_sandwich(
                         c,
                         lib,
@@ -222,8 +287,8 @@ fn draw_units(
                             poses,
                             session,
                             factory: unit,
-                            factory_pose: &pose,
-                            type_id: &type_id,
+                            factory_pose: pose,
+                            type_id,
                             plan,
                             tick: snap.tick,
                         },
@@ -231,59 +296,60 @@ fn draw_units(
                 }
             }
         }
-        if !drew && !type_id.is_empty() && !is_synthetic(&type_id) {
+        if !drew && !type_id.is_empty() && !is_synthetic(type_id) {
             if let Some((img, ox, oy)) =
-                unit_sprite(lib, art, unit, &pose, snap.tick, session, &type_id)
+                unit_sprite(lib, art, unit, pose, snap.tick, session, type_id)
             {
+                hover.body(index, pose, unit, (img, ox, oy));
                 // Sprite already embeds soft shadow + real shape for SHP/VXL.
                 // Target-click flash lights body pixels only (shadows untouched).
                 c.blit_gain(img, pose.x + ox, pose.y + oy, light.body(land,unit, pose.flash_q8));
                 if unit.kind==KIND_VEHICLE {
                     if let Some(age)=session.and_then(|s|s.miner_view(unit.id)).and_then(|m|m.gathering) {
-                        let (face, yaw)=unit_body_facing(session,unit,&pose);
+                        let (face, yaw)=unit_body_facing(session,unit,pose);
                         let yaw=yaw.unwrap_or_else(||u16::from((8-face%8)%8)*45*32);
                         art.draw_harvest(c,(pose.x,pose.y),yaw,age);
                     }
                 }
                 drew = true;
             } else {
-                note_missing(&type_id);
+                note_missing(type_id);
             }
         }
 
         if drew && unit.kind == KIND_BASE && art.building_damaged(unit.hp, unit_hp_max(unit))
             && unit_buildup(session, unit).is_none()
         {
-            art.paint_damage_fires(c, lib, &type_id, unit.id, snap.tick, (pose.x, pose.y));
+            art.paint_damage_fires(c, lib, type_id, unit.id, snap.tick, (pose.x, pose.y));
         }
 
-        if !drew && !type_id.is_empty() && !is_synthetic(&type_id) {
+        if !drew && !type_id.is_empty() && !is_synthetic(type_id) {
             // Conspicuous type id — never invent faction placeholder art.
             let label = type_id.to_ascii_uppercase();
             crate::menu::font::world_label(c, &label, pose.x, pose.y - 18, 8, MISSING_LABEL);
         }
     }
 
-    let hover_id = pick_hover_id(
-        lib, art, snap.units, poses, &order, input, session, snap.tick, &door_skip,
-    );
+    let hover_id = hover.resolve(&order, &door_plans, &door_skip, |pose, unit, (x, y)| {
+        let tid = unit_type_id_ref(unit);
+        !tid.is_empty()
+            && !is_synthetic(tid)
+            && unit_sprite(lib, art, unit, pose, snap.tick, session, tid)
+                .is_some_and(|(img, ox, oy)| sprite_body_hit(img, ox, oy, pose.x, pose.y, x, y))
+    });
     // Pass 2: same visible order — selected + one hover target show HP pips.
-    for &idx in &order {
-        let pose = poses[idx];
-        let Some(unit) = unit_by_id(snap.units, pose.id) else {
-            continue;
-        };
-        if unit.hp <= 0 || !unit_in_view(unit, pose.x, pose.y, art) {
-            continue;
-        }
-        let selected = input.selected.contains(&unit.id);
+    if input.selected.is_empty() && hover_id.is_none() {
+        return None;
+    }
+    let selected_ids = selection_index(&input.selected);
+    for &(pose, unit) in &order {
+        let selected = selected_ids.binary_search(&unit.id).is_ok();
         if !should_show_pips(selected, hover_id, unit.id) {
             continue;
         }
-        let type_id = unit_type_id(unit);
         let health = (unit.hp, unit_hp_max(unit));
         if unit.kind == KIND_BASE {
-            let shape = art.building_shape(&type_id);
+            let shape = art.building_shape(unit_type_id_ref(unit));
             art.pips
                 .draw_building(c, (pose.x, pose.y), shape, health, selected);
         } else {
@@ -304,8 +370,7 @@ fn unit_in_view(unit: &UnitDto, x: i32, y: i32, art: &Art) -> bool {
     if unit.kind != KIND_BASE {
         return unit_near_view(x, y);
     }
-    let type_id = unit_type_id(unit);
-    let (fw, fh, height) = art.building_shape(&type_id);
+    let (fw, fh, height) = art.building_shape(unit_type_id_ref(unit));
     near_view_with_pad(x, y, building_view_pad(fw, fh, height))
 }
 
@@ -339,55 +404,65 @@ fn should_show_pips(selected: bool, hover_id: Option<u32>, unit_id: u32) -> bool
     selected || hover_id == Some(unit_id)
 }
 
-/// One hoverable combatant under the cursor via opaque sprite pixels.
-/// Marquee drag never picks a hover target.
-/// Sprite lookup matches draw (same facing + chassis/turret yaw) so alpha hits align.
-#[allow(clippy::too_many_arguments)] // lib/art/units/poses/order/input/session/tick/door_skip
-fn pick_hover_id(
-    lib: &Library,
-    art: &mut Art,
-    units: &[UnitDto],
-    poses: &[Pose],
-    order: &[usize],
-    input: &Input,
-    session: Option<&BattleSession>,
-    tick: u32,
-    door_skip: &HashSet<u32>,
-) -> Option<u32> {
-    if input.drag.is_some() {
-        return None;
+fn hoverable_body(unit: &UnitDto) -> bool {
+    hoverable_unit(unit) || (unit.side == 3 && unit.kind == KIND_BASE && unit.hp > 0)
+}
+
+struct HoverPick {
+    point: Option<(i32, i32)>,
+    front: Option<usize>,
+}
+
+impl HoverPick {
+    fn new(input: &Input) -> Self {
+        let (x, y) = input.hover;
+        Self {
+            point: (input.drag.is_none() && in_battlefield(x, y)).then_some((x, y)),
+            front: None,
+        }
     }
-    let (hx, hy) = input.hover;
-    if !in_battlefield(hx, hy) {
-        return None;
-    }
-    // Depth order is far→near; reverse so the front-most opaque hit wins.
-    for &idx in order.iter().rev() {
-        let mut pose = poses[idx];
-        let Some(unit) = unit_by_id(units, pose.id) else {
-            continue;
+
+    /// Bodies are drawn back to front. Keep only the latest opaque hit while
+    /// the exact image used for this frame is borrowed, before cache evictions.
+    fn body(&mut self, index: usize, pose: &Pose, unit: &UnitDto, sprite: (&Image, i32, i32)) {
+        let Some((x, y)) = self.point else {
+            return;
         };
-        if !(hoverable_unit(unit) || (unit.side == 3 && unit.kind == KIND_BASE && unit.hp > 0)) || !unit_in_view(unit, pose.x, pose.y, art) {
-            continue;
-        }
-        let type_id = unit_type_id(unit);
-        if type_id.is_empty() || is_synthetic(&type_id) {
-            continue;
-        }
-        // Door-sandwich products keep east facing for hit tests (matches blit).
-        if door_skip.contains(&pose.id) {
-            pose.facing = door::FACTORY_EXIT_FACING;
-        }
-        // Same path as draw so opaque hits match painted pixels (layers / buildup).
-        let Some((img, ox, oy)) = unit_sprite(lib, art, unit, &pose, tick, session, &type_id)
-        else {
-            continue;
-        };
-        if sprite_body_hit(img, ox, oy, pose.x, pose.y, hx, hy) {
-            return Some(unit.id);
+        let (img, ox, oy) = sprite;
+        if hoverable_body(unit) && sprite_body_hit(img, ox, oy, pose.x, pose.y, x, y) {
+            self.front = Some(index);
         }
     }
-    None
+
+    /// Products are painted between door layers at the factory's depth, but
+    /// picked at their own depth. Only query special sprites in front of the
+    /// best ordinary hit, in the original front-to-back picking order.
+    fn resolve(
+        self,
+        order: &[(&Pose, &UnitDto)],
+        door_plans: &HashMap<u32, door::DoorPlan>,
+        door_skip: &HashSet<u32>,
+        mut door_hit: impl FnMut(&Pose, &UnitDto, (i32, i32)) -> bool,
+    ) -> Option<u32> {
+        let point = self.point?;
+        if !door_plans.is_empty() {
+            let first = self.front.map_or(0, |i| i + 1);
+            for &(pose, unit) in order[first..].iter().rev() {
+                let product = door_skip.contains(&unit.id);
+                if !(product || door_plans.contains_key(&unit.id)) || !hoverable_body(unit) {
+                    continue;
+                }
+                let mut pose = *pose;
+                if product {
+                    pose.facing = door::FACTORY_EXIT_FACING;
+                }
+                if door_hit(&pose, unit, point) {
+                    return Some(unit.id);
+                }
+            }
+        }
+        self.front.map(|i| order[i].1.id)
+    }
 }
 
 /// Query absolute turret yaw for one visible vehicle id — never scans a turret table.
@@ -470,7 +545,7 @@ fn should_blit_building_bib(
         && buildup.is_none()
 }
 
-/// Borrowed type id for the bib pass — no per-tick `String` alloc.
+/// Borrow the same type identifier for every drawing pass.
 fn unit_type_id_ref(unit: &UnitDto) -> &str {
     unit.type_id
         .as_deref()
@@ -541,9 +616,11 @@ fn unit_sprite<'a>(
     let stance = unit_infantry_stance(session, unit);
     let unloading=unit.kind==KIND_VEHICLE && session.and_then(|s|s.miner_view(unit.id)).is_some_and(|v|v.unloading);
     let alternate=unloading.then(||art.unloading_class(lib,type_id)).flatten();
-    art.sprite_pose(
+    art.sprite_for_unit(
         lib,
         alternate.as_deref().unwrap_or(type_id),
+        unit.id,
+        tick,
         SpritePose {
             kind: unit.kind,
             side: unit.side,
@@ -620,32 +697,10 @@ fn draw_combat_fx(
     snap: &Snapshot<'_>,
     art: &mut Art,
 ) {
-    for shot in snap.shots {
-        if shot.beam.is_some() {
-            // Pulsed RGB beam replaces the ordinary tracer; retained on `art.beams`.
-            continue;
-        }
-        let a = world_to_screen(cam, land.world_lifted(shot.x, shot.y, shot.source_lift));
-        let b = world_to_screen(cam, land.world_lifted(shot.tx, shot.ty, shot.target_lift));
-        match shot.style {
-            1 => draw_arc_shell(c, a, b),
-            2 => {
-                draw_line(c, a.0, a.1, b.0, b.1, HOMING);
-                fill_circle(c, b.0, b.1 - 2, 2, HOMING);
-            }
-            _ => {
-                // Instant combat ray / tracer.
-                draw_line(c, a.0, a.1, b.0, b.1, TRACER);
-            }
-        }
-    }
+    art.paint_particles(c, land, cam, snap.tick);
+    art.paint_rounds(c, land, cam, snap.tick);
     beams::sync_and_draw(c, land, cam, snap, art);
-    for hit in snap.impacts {
-        // Prefer impact cell (tx,ty); fall back to origin if identical zeros only.
-        let (ix, iy) = (hit.tx, hit.ty);
-        let p = world_to_screen(cam, land.world_lifted(ix, iy, hit.target_lift));
-        draw_hit_burst(c, p.0, p.1 - 4);
-    }
+    art.paint_impacts(c, cam, snap.tick);
 }
 
 fn draw_cursors(
@@ -779,43 +834,23 @@ fn place_terrain_ok(land: &Terrain, x: i32, y: i32, water_bound: bool) -> bool {
     }
 }
 
-/// Optional decoded vision bitset for place preview. `None` → no shroud rejects.
-fn vision_shroud(state: &BattleResponse) -> Option<VisionShroud> {
+/// Optional borrowed vision bitset for place preview. `None` → no shroud rejects.
+fn vision_shroud(state: &BattleResponse) -> Option<VisionShroud<'_>> {
     match state {
         BattleResponse::State {
             vision: Some(v), ..
-        } => Some(VisionShroud::decode(v.width, v.height, v.bits.as_str())),
+        } => Some(VisionShroud { width: v.width, height: v.height, bits: v.bits.packed() }),
         _ => None,
     }
 }
 
-/// Row-major LSB-first STANDARD base64 bits — same wire shape as match vision / fog.
-struct VisionShroud {
+struct VisionShroud<'a> {
     width: i32,
     height: i32,
-    bits: Vec<u8>,
+    bits: &'a [u8],
 }
 
-impl VisionShroud {
-    fn decode(width: i32, height: i32, bits: &str) -> Self {
-        let w = usize::try_from(width.max(0)).unwrap_or(0);
-        let h = usize::try_from(height.max(0)).unwrap_or(0);
-        let cells = w.saturating_mul(h);
-        let need = cells.div_ceil(8);
-        let mut raw = vec![0u8; need];
-        if !bits.is_empty() && need > 0 {
-            if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(bits) {
-                let n = decoded.len().min(need);
-                raw[..n].copy_from_slice(&decoded[..n]);
-            }
-        }
-        Self {
-            width,
-            height,
-            bits: raw,
-        }
-    }
-
+impl VisionShroud<'_> {
     fn is_explored(&self, x: i32, y: i32) -> bool {
         if x < 0 || y < 0 || x >= self.width || y >= self.height {
             return false;
@@ -833,7 +868,8 @@ impl VisionShroud {
 
 #[cfg(test)]
 fn explored_at(width: i32, height: i32, bits: &str, x: i32, y: i32) -> bool {
-    VisionShroud::decode(width, height, bits).is_explored(x, y)
+    let raw = base64::engine::general_purpose::STANDARD.decode(bits).unwrap_or_default();
+    VisionShroud { width, height, bits: &raw }.is_explored(x, y)
 }
 
 #[cfg(test)]
@@ -970,18 +1006,6 @@ fn world_to_screen(cam: (i32, i32), world: (i32, i32)) -> (i32, i32) {
     (world.0 - cam.0 + ORIGIN_X, world.1 - cam.1 + ORIGIN_Y)
 }
 
-fn draw_arc_shell(c: &mut Canvas, a: (i32, i32), b: (i32, i32)) {
-    let mx = (a.0 + b.0) / 2;
-    let my = (a.1 + b.1) / 2 - 12;
-    fill_circle(c, mx + 2, my + 4, 3, [40, 36, 28, 120]);
-    fill_circle(c, mx, my, 3, ARC_SHELL);
-}
-
-fn draw_hit_burst(c: &mut Canvas, x: i32, y: i32) {
-    stroke_circle(c, x, y, 8, HIT_RING);
-    fill_circle(c, x, y, 3, HIT_CORE);
-}
-
 fn unit_hp_max(unit: &UnitDto) -> i32 {
     unit.max_hp
         .filter(|&v| v > 0)
@@ -995,15 +1019,6 @@ fn default_hp(kind: u8) -> i32 {
         KIND_INFANTRY => 100,
         _ => 100,
     }
-}
-
-fn unit_type_id(unit: &UnitDto) -> String {
-    unit.type_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("")
-        .to_string()
 }
 
 /// Battle guarantees units sorted by id — binary search, not a linear scan.
@@ -1032,10 +1047,11 @@ fn in_battlefield(x: i32, y: i32) -> bool {
 }
 
 fn is_synthetic(type_id: &str) -> bool {
-    matches!(
-        type_id.trim().to_ascii_uppercase().as_str(),
-        "" | "BASE" | "TANK" | "INFANTRY"
-    )
+    let id = type_id.trim();
+    id.is_empty()
+        || id.eq_ignore_ascii_case("BASE")
+        || id.eq_ignore_ascii_case("TANK")
+        || id.eq_ignore_ascii_case("INFANTRY")
 }
 
 fn note_missing(type_id: &str) {
@@ -1076,31 +1092,6 @@ fn draw_line(c: &mut Canvas, mut x0: i32, mut y0: i32, x1: i32, y1: i32, color: 
         if e2 <= dx {
             err += dx;
             y0 += sy;
-        }
-    }
-}
-
-fn fill_circle(c: &mut Canvas, cx: i32, cy: i32, r: i32, color: [u8; 4]) {
-    let r2 = r * r;
-    for y in -r..=r {
-        for x in -r..=r {
-            if x * x + y * y <= r2 {
-                put_battlefield(c, cx + x, cy + y, color);
-            }
-        }
-    }
-}
-
-fn stroke_circle(c: &mut Canvas, cx: i32, cy: i32, r: i32, color: [u8; 4]) {
-    let r2 = r * r;
-    let inner = (r - 1).max(0);
-    let inner2 = inner * inner;
-    for y in -r..=r {
-        for x in -r..=r {
-            let d = x * x + y * y;
-            if d <= r2 && d >= inner2 {
-                put_battlefield(c, cx + x, cy + y, color);
-            }
         }
     }
 }
@@ -1775,6 +1766,124 @@ mod tests {
         assert!(!gated(true, SURFACE_WATER, false));
     }
 
+    fn pick_pose(id: u32, x: i32, y: i32) -> Pose {
+        Pose {
+            id,
+            x,
+            y,
+            facing: 5,
+            frame: 3,
+            flash_q8: 0,
+            idle_ticks: 0,
+            occupied: false,
+        }
+    }
+
+    #[test]
+    fn visible_order_matches_ids_with_missing_and_dead_poses() {
+        let art = Art::bare_beams_host();
+        let mut units = [1, 2, 4, 5, 7].map(|id| unit(id, SIDE_PLAYER, KIND_VEHICLE, 0, 0, "X"));
+        units[1].hp = 0;
+        let poses = [
+            pick_pose(3, 20, 20),
+            pick_pose(7, 20, 20),
+            pick_pose(4, VIEW_W + UNIT_VIEW_PAD + 1, 20),
+            pick_pose(1, 20, 20),
+            pick_pose(2, 20, 20),
+            pick_pose(5, -1, 19),
+        ];
+        let order = visible_order(&poses, &units, &art);
+        let pairs: Vec<_> = order.iter().map(|(p, u)| (p.id, u.id)).collect();
+        assert_eq!(pairs, [(5, 5), (1, 1), (7, 7)]);
+    }
+
+    #[test]
+    fn selection_lookup_preserves_control_group_order_and_duplicates() {
+        let ids = [9, 5, 1, 9, 3];
+        let index = selection_index(&ids);
+        for id in 0..=10 {
+            assert_eq!(index.binary_search(&id).is_ok(), ids.contains(&id));
+        }
+        assert_eq!(ids, [9, 5, 1, 9, 3]);
+        assert!(matches!(selection_index(&[1, 2, 2, 9]), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn painted_alpha_picks_frontmost_body_and_resets_between_frames() {
+        let mut input = Input::default();
+        input.hover = (20, 20);
+        let units = [
+            unit(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0, "X"),
+            unit(2, SIDE_ENEMY, KIND_VEHICLE, 0, 0, "Y"),
+            unit(3, 2, KIND_INFANTRY, 0, 0, "Z"),
+        ];
+        let poses = [1, 2, 3].map(|id| pick_pose(id, 21, 22));
+        let order: Vec<_> = poses.iter().zip(&units).collect();
+        let pick = |input: &Input, alpha| {
+            let mut hover = HoverPick::new(input);
+            for (i, &(pose, unit)) in order.iter().enumerate() {
+                let a = if i == 1 { alpha } else { 255 };
+                let img = Image::new(1, 1, vec![0, 0, 0, a]);
+                hover.body(i, pose, unit, (&img, -1, -2));
+            }
+            hover.resolve(&order, &HashMap::new(), &HashSet::new(), |_, _, _| {
+                panic!("ordinary bodies must use their painted image")
+            })
+        };
+        assert_eq!(pick(&input, 255), Some(2));
+        assert_eq!(pick(&input, SHADOW_ALPHA), Some(1));
+        assert_eq!(pick(&input, SHADOW_ALPHA + 1), Some(2));
+        assert_eq!(pick(&input, 0), Some(1));
+        input.drag = Some((0, 0, 40, 40));
+        assert_eq!(pick(&input, 255), None);
+        input.drag = None;
+        input.hover = (VIEW_W, 20);
+        assert_eq!(HoverPick::new(&input).point, None);
+    }
+
+    #[test]
+    fn door_pick_uses_product_depth_and_preserves_pose() {
+        let units = [
+            unit(1, 3, KIND_BASE, 0, 0, "A"),
+            unit(2, SIDE_PLAYER, KIND_INFANTRY, 0, 0, "B"),
+            unit(3, SIDE_PLAYER, KIND_VEHICLE, 0, 0, "C"),
+        ];
+        let poses = [1, 2, 3].map(|id| pick_pose(id, 20, 20));
+        let order: Vec<_> = poses.iter().zip(&units).collect();
+        let plan = door::DoorPlan {
+            vehicle_id: 3,
+            elapsed: 2,
+            paint_vehicle: true,
+        };
+        let plans = HashMap::from([(1, plan)]);
+        let products = HashSet::from([3]);
+        for (front, product_hit, expected) in [
+            (None, true, 3),
+            (None, false, 1),
+            (Some(1), true, 3),
+            (Some(1), false, 2),
+        ] {
+            let hover = HoverPick {
+                point: Some((20, 20)),
+                front,
+            };
+            let hit = hover.resolve(&order, &plans, &products, |pose, unit, _| {
+                assert_eq!(pose.frame, 3);
+                if unit.id == 3 {
+                    assert_eq!(pose.facing, door::FACTORY_EXIT_FACING);
+                    product_hit
+                } else {
+                    assert_eq!(unit.id, 1);
+                    assert!(front.is_none());
+                    assert_eq!(pose.facing, 5);
+                    true
+                }
+            });
+            assert_eq!(hit, Some(expected));
+        }
+        assert_eq!(poses[2].facing, 5);
+    }
+
     #[test]
     fn frontmost_opaque_hover_wins_depth_order() {
         let order = [0usize, 1, 2];
@@ -1828,7 +1937,7 @@ mod tests {
 
     #[test]
     fn drag_or_offmap_hover_yields_no_target() {
-        // pick_hover_id returns None when marquee drag is active or cursor is off-map.
+        // Hover is disabled while a marquee drag is active or the cursor is off-map.
         fn allow_hover(drag: Option<(i32, i32, i32, i32)>, hover: (i32, i32)) -> bool {
             drag.is_none() && in_battlefield(hover.0, hover.1)
         }
@@ -1889,6 +1998,7 @@ mod tests {
             yaw32: 0,
             hull_yaw32: 0,
             source_lift: 0,
+            impact_light: None,
             target_lift: 0,
         };
         let mut state = state_with(vec![unit(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1, "DESO")], vec![]);
@@ -1989,6 +2099,7 @@ mod tests {
                 yaw32: 0,
                 hull_yaw32: 0,
                 source_lift: 0,
+                impact_light: None,
                 target_lift: 0,
             });
         }
@@ -2010,6 +2121,7 @@ mod tests {
                 yaw32: 0,
                 hull_yaw32: 0,
                 source_lift: 0,
+                impact_light: None,
                 target_lift: 0,
             });
         }
@@ -2032,7 +2144,7 @@ mod tests {
         );
         assert_ne!(c.pixels, before, "dense beams must paint");
         let painted_tracer = c.pixels.chunks_exact(4).any(|p| p == TRACER);
-        assert!(painted_tracer, "mixed ordinary tracers still draw");
+        assert!(!painted_tracer, "no substitute tracer for a shot without artwork");
         // Redraw same snap: no duplicate admit.
         draw_combat_fx(&mut c, &land, (0, 0), &snap, &mut art);
         assert_eq!(art.beams.len(), DENSE);
@@ -2067,6 +2179,7 @@ mod tests {
             yaw32: 0,
             hull_yaw32: 0,
             source_lift: 0,
+            impact_light: None,
             target_lift: 0,
         };
         let shot_b = ShotDto {
@@ -2085,6 +2198,7 @@ mod tests {
             yaw32: 0,
             hull_yaw32: 0,
             source_lift: 0,
+            impact_light: None,
             target_lift: 0,
         };
         let mut state_a = state_with(vec![], vec![]);
@@ -2320,7 +2434,7 @@ mod tests {
         assert_eq!(unit_delivery_elapsed(None, &base), None);
         let damaged = base.hp * 2 < unit_hp_max(&base);
         assert!(!damaged);
-        // Snapshot tick feeds both blit and pick_hover_id — keep them aligned.
+        // Snapshot tick feeds both blit and hover through the same image.
         let mut state = state_with(vec![base], vec![]);
         if let BattleResponse::State { tick: t, .. } = &mut state {
             *t = tick;

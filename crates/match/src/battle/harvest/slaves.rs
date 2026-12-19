@@ -102,6 +102,7 @@ impl SlaveYard {
                         Some(u) if u.hp > 0
                     );
                     if !ok {
+                        self.slave_of.remove(&node.unit_id);
                         lost = lost.saturating_add(1);
                     }
                     ok
@@ -113,8 +114,6 @@ impl SlaveYard {
                 }
             }
         }
-        // Rebuild slave_of from living masters after retain (single pass, reused clear).
-        self.rebuild_slave_index();
         while let Some(id) = self.scratch_ids.pop() {
             // SlaveManager FreeSlaves: detach crew before dropping the master entry.
             self.free_slaves(b, id, None);
@@ -156,26 +155,19 @@ impl SlaveYard {
         }
     }
 
-    /// Register living Enslaves masters.
-    pub(super) fn sync(
-        &mut self,
-        b: &Battle,
-        rules: &Rules,
-        meta: &HashMap<u32, UnitMeta>,
-    ) {
-        for unit in b.units() {
-            if unit.hp <= 0 {
+    /// Reconcile against the live, id-ordered master subset. A type change
+    /// detaches its old crew even if the master id is still present.
+    pub(super) fn sync(&mut self, b: &Battle, rules: &Rules, roster: &super::Roster) {
+        self.scratch_ids.clear();
+        for &(slot, role) in &roster.rows {
+            if !role.master {
                 continue;
             }
-            let Some(type_id) = meta.get(&unit.id).and_then(|m| m.type_id.as_deref()) else {
-                continue;
-            };
-            if !is_slave_master_type(rules, type_id) {
-                continue;
-            }
+            let unit = &b.units()[slot];
+            self.scratch_ids.push(unit.id);
             match self.masters.entry(unit.id) {
                 std::collections::btree_map::Entry::Vacant(slot) => {
-                    let Some(spec) = slave_master_spec(rules, type_id) else {
+                    let Some(spec) = slave_master_spec(rules, role.index) else {
                         continue;
                     };
                     slot.insert(Master {
@@ -196,25 +188,17 @@ impl SlaveYard {
                 }
             }
         }
-        self.scratch_ids.clear();
-        self.scratch_ids.extend(self.masters.keys().copied());
-        let units = b.units();
-        for i in 0..self.scratch_ids.len() {
-            let id = self.scratch_ids[i];
-            let still = match unit_by_sorted_id(units, id) {
-                Some(u) if u.hp > 0 => meta
-                    .get(&id)
-                    .and_then(|m| m.type_id.as_deref())
-                    .is_some_and(|tid| is_slave_master_type(rules, tid)),
-                _ => false,
-            };
-            if !still {
-                if let Some(master) = self.masters.remove(&id) {
-                    for node in master.nodes {
-                        self.slave_of.remove(&node.unit_id);
-                    }
+        // Every live master above has already been inserted or updated.
+        if self.scratch_ids.len() != self.masters.len() {
+            self.masters.retain(|id, master| {
+                if self.scratch_ids.binary_search(id).is_ok() {
+                    return true;
                 }
-            }
+                for node in &master.nodes {
+                    self.slave_of.remove(&node.unit_id);
+                }
+                false
+            });
         }
     }
 
@@ -290,15 +274,6 @@ impl SlaveYard {
                 self.ensure_crew(b, rules, &mut bridge, master_id, tick);
             }
             self.tick_master(b, rules, meta, field, income, true, master_id, tick);
-        }
-    }
-
-    fn rebuild_slave_index(&mut self) {
-        self.slave_of.clear();
-        for (&master_id, master) in &self.masters {
-            for node in &master.nodes {
-                self.slave_of.insert(node.unit_id, master_id);
-            }
         }
     }
 
@@ -686,9 +661,8 @@ struct MasterSpec {
     reload_rate: u32,
 }
 
-fn slave_master_spec(rules: &Rules, type_id: &str) -> Option<MasterSpec> {
-    let techno = rules.get(type_id)?;
-    let ability = rules.abilities(techno.index)?;
+fn slave_master_spec(rules: &Rules, index: u16) -> Option<MasterSpec> {
+    let ability = rules.abilities(index)?;
     if ability.enslaves.is_empty() || ability.slaves_number == 0 {
         return None;
     }

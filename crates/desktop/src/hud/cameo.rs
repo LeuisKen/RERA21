@@ -197,7 +197,13 @@ pub(super) fn resolve_cameo_rules_meta(
     let planning_side = rules
         .get(&id, "AIBasePlanningSide")
         .and_then(|v| parse_ini_i32(v));
-    let considered_aircraft = ini_flag_yes(rules.get(&id, "ConsideredAircraft"));
+    let considered_aircraft = match rules.get(&id, "ConsideredAircraft") {
+        Some(v) => ini_flag_yes(Some(v)),
+        None => rules
+            .section("AircraftTypes")
+            .map(|rows| rows.iter().any(|(_, value)| same_type_id(value, &id)))
+            .unwrap_or(false),
+    };
     let naval = ini_flag_yes(rules.get(&id, "Naval"));
     let tech_level = rules
         .get(&id, "TechLevel")
@@ -230,7 +236,7 @@ pub(super) fn sort_key_for_card(
     player_side: u8,
 ) -> CameoSortKey {
     let vehicle = card.kind == KIND_VEHICLE;
-    let aircraft = vehicle && (card.tab == TAB_AIRCRAFT || meta.considered_aircraft);
+    let aircraft = vehicle && meta.considered_aircraft;
     let naval = vehicle && meta.naval;
     let own_side = match meta.planning_side {
         Some(side) => planning_side_matches(side, player_side),
@@ -359,6 +365,7 @@ pub(super) fn count_queued_type(items: &[String], type_id: &str) -> usize {
 pub(super) struct CameoQueueOverlay<'a> {
     pub is_head: bool,
     pub paused: bool,
+    /// Only the type currently being produced owns a clock and pause state.
     pub head: Option<&'a Current>,
     pub queued_count: usize,
 }
@@ -376,8 +383,8 @@ pub(super) fn cameo_queue_overlay<'a>(
             let queued_count = count_queued_type(&q.items, type_id);
             return CameoQueueOverlay {
                 is_head,
-                paused: q.paused,
-                head: Some(&q.head),
+                paused: is_head && q.paused && !q.head.ready,
+                head: is_head.then_some(&q.head),
                 queued_count,
             };
         }
@@ -389,31 +396,25 @@ pub(super) fn cameo_queue_overlay<'a>(
         };
     }
     // Legacy single `current` when queues absent/empty.
-    let is_head = current
-        .map(|h| same_type_id(&h.type_id, type_id))
-        .unwrap_or(false);
+    let head = current.filter(|h| same_type_id(&h.type_id, type_id));
     CameoQueueOverlay {
-        is_head,
+        is_head: head.is_some(),
         paused: false,
-        head: current,
+        head,
         queued_count: 0,
     }
 }
 
-/// Production / support clock frame: `max(1, ceil(progress * (n-1))) % n`.
-/// Frame 0 means "do not draw". Integer-only; empty / zero-total callers skip first.
+/// Stage zero uses frame one. Frame zero is blank. Completed jobs skip
+/// this draw in the caller, short sheets clamp to their final frame.
 pub(super) fn cameo_clock_frame(remaining: u32, total: u32, frame_count: usize) -> usize {
-    if total == 0 || frame_count == 0 {
+    if total == 0 || frame_count <= 1 {
         return 0;
     }
     let done = u64::from(total.saturating_sub(remaining));
-    let span = (frame_count as u64).saturating_sub(1);
-    let ceil = if span == 0 || done == 0 {
-        0usize
-    } else {
-        (done * span).div_ceil(u64::from(total)) as usize
-    };
-    ceil.max(1) % frame_count
+    let span = (frame_count - 1) as u64;
+    let stage = done.saturating_mul(span) / u64::from(total);
+    (stage + 1).min(span) as usize
 }
 
 /// Head (started / hold / ready) hides a lone "1"; other queued rows still show quantity 1.
@@ -463,33 +464,26 @@ pub(super) fn build_cameo_title(
     }
 }
 
-/// Local offset for the HOLD marker inside a cameo cell.
-/// Always on the top row; with quantity (`quantity > 1`) sit top-left so the
-/// top-right count stays readable; otherwise top-center like a lone pause mark.
-pub(super) fn hold_label_offset(
+/// Separate status and count plates, including two pixels of padding per side.
+pub(super) fn status_label_offset(
     cw: i32,
-    _ch: i32,
+    ch: i32,
     label_w: i32,
-    _size: i32,
-    quantity: usize,
+    size: i32,
+    count_x: Option<i32>,
 ) -> (i32, i32) {
-    let show_qty = quantity > 1;
-    let ox = if show_qty {
-        1
-    } else {
-        (cw - label_w).max(0) / 2
-    };
-    (ox, 1)
+    let center = (cw - label_w).max(0) / 2;
+    let row = size + 2;
+    match count_x {
+        None => (center, 1),
+        Some(x) if label_w + 6 > x && ch >= 2 * row => (center, 1 + row),
+        Some(_) => (2, 1),
+    }
 }
 
-/// Top-center READY badge inset (1px from the card rim).
-pub(super) fn ready_label_offset(cw: i32, label_w: i32) -> (i32, i32) {
-    ((cw - label_w).max(0) / 2, 1)
-}
-
-/// Top-right quantity band inset: right-edge aligned, 1px from the card rim.
+/// Leave the hover rim clear even when text is composited after the canvas.
 pub(super) fn quantity_label_offset(cw: i32, label_w: i32) -> (i32, i32) {
-    ((cw - label_w - 1).max(0), 1)
+    ((cw - label_w - 2).max(0), 1)
 }
 
 /// CSF status word with English fallback when the language table omits the key.
@@ -825,6 +819,29 @@ mod tests {
     }
 
     #[test]
+    fn explicit_aircraft_flag_beats_production_lane() {
+        let rules = Ini::parse(b"[AircraftTypes]\n0=JET\n1=AIR\n[JET]\nConsideredAircraft=no\n[VehicleTypes]\n0=HOVER\n[HOVER]\nConsideredAircraft=yes\n").unwrap();
+        let csf = HashMap::new();
+        for (name, tab, expected) in [
+            ("JET", TAB_AIRCRAFT, false),
+            ("AIR", TAB_AIRCRAFT, true),
+            ("HOVER", TAB_VEHICLE, true),
+        ] {
+            let meta = resolve_cameo_rules_meta(&rules, &csf, name);
+            let mut item = card(name, tab, true);
+            item.kind = KIND_VEHICLE;
+            assert_eq!(sort_key_for_card(&item, &meta, 0).aircraft, expected);
+        }
+    }
+
+    #[test]
+    fn exact_production_stage_opens_the_next_clock_frame() {
+        for (left, expected) in [(486, 1), (478, 1), (477, 2), (243, 28), (9, 54)] {
+            assert_eq!(cameo_clock_frame(left, 486, 55), expected);
+        }
+    }
+
+    #[test]
     fn catalog_sort_puts_land_before_aircraft_on_vehicle_panel() {
         // Catalog lists air first; vehicle panel must still show land before air.
         let catalog = vec![
@@ -1001,7 +1018,7 @@ mod tests {
                 tab: TAB_VEHICLE,
                 head: head("DEST", 7, 14, false),
                 paused: true,
-                items: vec!["DEST".into()],
+                items: vec!["DEST".into(), "DLPH".into()],
             },
         ];
         let mtnk = cameo_queue_overlay(&queues, None, TAB_VEHICLE, "MTNK");
@@ -1010,6 +1027,11 @@ mod tests {
         assert!(mtnk.is_head && !mtnk.paused && mtnk.queued_count == 2);
         assert!(dest.is_head && dest.paused && dest.queued_count == 1);
         assert!(!htnk.is_head && htnk.queued_count == 1);
+        let waiting = cameo_queue_overlay(&queues, None, TAB_VEHICLE, "dlph");
+        assert_eq!(waiting.queued_count, 1);
+        assert!(!waiting.paused && waiting.head.is_none());
+        let idle = cameo_queue_overlay(&[], dest.head, TAB_VEHICLE, "MTNK");
+        assert!(idle.head.is_none() && !idle.is_head);
         assert!(!show_cameo_quantity(1, true));
         assert!(show_cameo_quantity(1, false));
     }
@@ -1056,16 +1078,17 @@ mod tests {
 
     #[test]
     fn hold_offset_top_left_with_quantity_and_tip_stays_left_of_card() {
-        let (ox, oy) = hold_label_offset(60, 48, 32, 10, 1);
+        let (ox, oy) = status_label_offset(60, 48, 32, 10, None);
         assert_eq!((ox, oy), ((60 - 32) / 2, 1));
-        let (ox_q, oy_q) = hold_label_offset(60, 48, 32, 10, 3);
+        let count_x = quantity_label_offset(60, 12).0;
+        let (ox_q, oy_q) = status_label_offset(60, 48, 32, 10, Some(count_x));
         // Paused + quantity: HOLD top-left; quantity uses the top-right band.
-        assert_eq!((ox_q, oy_q), (1, 1));
-        assert_eq!(ready_label_offset(60, 32), ((60 - 32) / 2, 1));
+        assert_eq!((ox_q, oy_q), (2, 1));
+        // A long localized word occupies its own row below the count.
+        assert_eq!(status_label_offset(60, 48, 50, 10, Some(count_x)), (5, 13));
 
-        // Quantity hugs the card's top-right rim (1px inset), not a loose -12 slot.
-        assert_eq!(quantity_label_offset(60, 6), (53, 1));
-        assert_eq!(quantity_label_offset(60, 12), (47, 1));
+        assert_eq!(quantity_label_offset(60, 6), (52, 1));
+        assert_eq!(quantity_label_offset(60, 12), (46, 1));
         assert_eq!(quantity_label_offset(10, 20), (0, 1));
 
         // Dual-column cameos live in the sidebar (origin 1134 / 1197); tip pins to

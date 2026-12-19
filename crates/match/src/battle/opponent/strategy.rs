@@ -179,7 +179,7 @@ impl HouseStrategy {
     }
 }
 
-/// Default `AI.AIAlternateProductionCreditCutoff`.
+/// Default `General.AIAlternateProductionCreditCutoff`.
 pub(super) const DEFAULT_CREDIT_CUTOFF: u32 = 1000;
 
 /// House AI_EconomyStateMachine after a successful production exit.
@@ -449,9 +449,25 @@ impl AiRuleKit {
         Self::house_iq(level) >= self.iq_production
     }
 
-    /// Fill kit fields that Rules.General already exposes.
-    /// Hate / IQ / FillEarliest / ThreatPerOccupant / TeamDelays stay on defaults
-    /// until those keys are parsed onto Rules.
+    pub(super) fn bind_loaded(&mut self, general: &crate::rules::General) {
+        let ai = &general.skirmish_ai;
+        let fallback = Self::default();
+        self.bind_general(
+            general.refund_percent_1000,
+            Some(ai.credit_cutoff.unwrap_or(fallback.credit_cutoff)),
+            general.multiplayer_aicm,
+        );
+        self.hate_delays = std::array::from_fn(|i| ai.hate_delays[i].unwrap_or(fallback.hate_delays[i]));
+        self.fill_earliest = std::array::from_fn(|i| ai.fill_earliest[i].unwrap_or(fallback.fill_earliest[i]));
+        self.prefers_nearest = ai.nearest_enemy.unwrap_or(fallback.prefers_nearest);
+        self.credit_reserve = ai.credit_reserve.unwrap_or(fallback.credit_reserve);
+        self.defense_response = ai.defense_response.unwrap_or(fallback.defense_response);
+        self.threat_per_occupant = ai.threat_per_occupant.unwrap_or(fallback.threat_per_occupant);
+        self.iq_harvester = ai.iq_harvester.unwrap_or(fallback.iq_harvester);
+        self.iq_repair_sell = ai.iq_repair_sell.unwrap_or(fallback.iq_repair_sell);
+        self.iq_production = ai.iq_production.unwrap_or(fallback.iq_production);
+    }
+
     /// `multiplayer_aicm` is the hard/medium/easy opening percent triple
     /// (`General.MultiplayerAICM`; unset → `[0,0,0]`).
     pub(super) fn bind_general(

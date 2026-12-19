@@ -443,6 +443,7 @@ mod tests {
 
     fn min_ballistics(minimum_cells: u32) -> Ballistics {
         Ballistics {
+            impact_id: 0,
             style: 0,
             speed_256: 0,
             spread_256: 0,

@@ -2,7 +2,7 @@
 //!
 //! Texture cache is keyed by quantized RGB. Blit samples the 32×32 sheet with
 //! pixel-center bilinear filtering (same material convention as authored texels),
-//! then dst±src*dst with finite clamps, viewport clip only (never HUD strip),
+//! then dst±src*dst with finite clamps, clipped to the visible viewport,
 //! and no per-pixel heap alloc.
 //!
 //! Static and live lamps share one projected-pattern path keyed by sheet +
@@ -11,7 +11,7 @@
 //! terrain results; full or oversized visibility falls back to live sampling.
 //!
 //! Static lamp sheets are an independent additive layer: callers paint them via
-//! [`draw_lamps`] / `Decor::draw_lights` and must not feed them through
+//! [`draw_lamp_items`] / `Decor::draw_visible_lights` and must not feed them through
 //! `FrameLight` gain (that would double-tint the glow).
 //!
 //! Live building lamps reuse the same sheets via [`LampRecipe`] — never rebuild
@@ -113,7 +113,7 @@ impl LampStamp {
         self.rgb.len()
     }
 
-    #[inline]
+    #[cfg(test)]
     fn sample(&self, lx: i64, ly: i64) -> (u8, u8, u8) {
         let ix = (lx + self.half_w) as usize;
         let iy = (ly + self.half_h) as usize;
@@ -367,11 +367,6 @@ pub fn make_lamp_texture(r: f64, g: f64, b: f64) -> Image {
     Image::new(LAMP_TEX, LAMP_TEX, pixels)
 }
 
-/// Project lamps onto the battlefield viewport; never writes `x >= VIEW_W`.
-pub fn draw_lamps(lamps: &Lamps, c: &mut Canvas, land: &Terrain, cam: (i32, i32)) {
-    draw_lamp_items(lamps, &lamps.items, c, land, cam);
-}
-
 /// Project an arbitrary lamp slice using sheets owned by `lamps`.
 pub fn draw_lamp_items(
     lamps: &Lamps,
@@ -379,34 +374,20 @@ pub fn draw_lamp_items(
     c: &mut Canvas,
     land: &Terrain,
     cam: (i32, i32),
+    visible_rows: &[(u16, u16)],
 ) {
-    if items.is_empty() {
-        return;
-    }
     for lamp in items {
         let Some(tex) = lamps.textures.get(lamp.tex) else {
             continue;
         };
-        blit_lamp(c, land, cam, lamp, tex, &lamps.stamps);
+        let (wx, wy) = super::project_point(land, lamp.rx, lamp.ry);
+        let cx = i64::from(wx) - i64::from(cam.0) + i64::from(ORIGIN_X);
+        let cy = i64::from(wy) - i64::from(cam.1) + i64::from(ORIGIN_Y);
+        blit_clipped_lamp(c, cx, cy, lamp, tex, Some(&lamps.stamps), visible_rows);
     }
 }
 
-fn blit_lamp(
-    c: &mut Canvas,
-    land: &Terrain,
-    cam: (i32, i32),
-    lamp: &Lamp,
-    tex: &Image,
-    stamps: &RefCell<StampCache>,
-) {
-    let (wx, wy) = super::project_point(land, lamp.rx, lamp.ry);
-    // i64 screen math avoids i32::MAX+1 wrap when visibility/extents are extreme.
-    let cx = i64::from(wx) - i64::from(cam.0) + i64::from(ORIGIN_X);
-    let cy = i64::from(wy) - i64::from(cam.1) + i64::from(ORIGIN_Y);
-    blit_lamp_at(c, cx, cy, lamp, tex, Some(stamps));
-}
-
-/// Shared blit at a resolved screen center. `stamps = None` forces live sampling.
+#[cfg(test)]
 fn blit_lamp_at(
     c: &mut Canvas,
     cx: i64,
@@ -414,6 +395,36 @@ fn blit_lamp_at(
     lamp: &Lamp,
     tex: &Image,
     stamps: Option<&RefCell<StampCache>>,
+) {
+    blit_clipped_lamp(c, cx, cy, lamp, tex, stamps, &[]);
+}
+
+struct LampArea<'a> {
+    bounds: (i64, i64, i64, i64),
+    visible_rows: &'a [(u16, u16)],
+}
+
+impl LampArea<'_> {
+    // A hidden center can still illuminate the far side of a shroud edge.
+    // Only trim the fully opaque ends of each row, preserving soft edges.
+    fn span(&self, y: i64) -> (i64, i64) {
+        let (left, _, right, _) = self.bounds;
+        match self.visible_rows.get(y as usize) {
+            Some(&(a, b)) => (left.max(i64::from(a)), right.min(i64::from(b))),
+            None => (left, right),
+        }
+    }
+}
+
+/// Shared blit at a resolved screen center. `stamps = None` forces live sampling.
+fn blit_clipped_lamp(
+    c: &mut Canvas,
+    cx: i64,
+    cy: i64,
+    lamp: &Lamp,
+    tex: &Image,
+    stamps: Option<&RefCell<StampCache>>,
+    visible_rows: &[(u16, u16)],
 ) {
     let Some((half_w_f, half_h_f, inv_span)) = lamp_extent(lamp.visibility) else {
         return;
@@ -423,6 +434,10 @@ fn blit_lamp_at(
     if x0 >= x1 || y0 >= y1 {
         return;
     }
+    let area = LampArea {
+        bounds: (x0, y0, x1, y1),
+        visible_rows,
+    };
     if let Some(cell) = stamps {
         let key = StampKey {
             tex: lamp.tex as u32,
@@ -433,12 +448,12 @@ fn blit_lamp_at(
         if hit {
             let cache = cell.borrow();
             if let Some(stamp) = cache.map.get(&key) {
-                blit_lamp_stamp(c, cx, cy, x0, y0, x1, y1, stamp, lamp.positive);
+                blit_lamp_stamp(c, cx, cy, &area, stamp, lamp.positive);
                 return;
             }
         }
     }
-    blit_lamp_live(c, cx, cy, x0, y0, x1, y1, tex, inv_span, lamp.positive);
+    blit_lamp_live(c, cx, cy, &area, tex, inv_span, lamp.positive);
 }
 
 fn lamp_extent(visibility: f64) -> Option<(f64, f64, f64)> {
@@ -520,27 +535,42 @@ fn blit_lamp_stamp(
     c: &mut Canvas,
     cx: i64,
     cy: i64,
-    x0: i64,
-    y0: i64,
-    x1: i64,
-    y1: i64,
+    area: &LampArea<'_>,
     stamp: &LampStamp,
     positive: bool,
 ) {
-    let cw = c.w;
+    let pitch = stamp.half_w as usize * 2;
+    let (_, y0, _, y1) = area.bounds;
     for sy in y0..y1 {
+        let (x0, x1) = area.span(sy);
         let ly = sy - cy;
-        let row = sy as usize * cw * 4;
-        for sx in x0..x1 {
-            let lx = sx - cx;
-            let (sr, sg, sb) = stamp.sample(lx, ly);
-            if sr | sg | sb == 0 {
-                continue;
-            }
-            let di = row + sx as usize * 4;
-            let dst = &mut c.pixels[di..di + 4];
-            blend_lamp(dst, sr, sg, sb, positive);
+        // The two texture coordinates bound |x + 0.5| + 2|y + 0.5|.
+        // The projected extent includes a pixel of padding for rounding.
+        let reach = stamp.half_w - (2 * ly + 1).abs();
+        let left = x0.max(cx - reach);
+        let right = x1.min(cx + reach);
+        if left >= right {
+            continue;
         }
+        let width = (right - left) as usize;
+        let start = ((ly + stamp.half_h) as usize * pitch
+            + (left - cx + stamp.half_w) as usize) * 3;
+        let offset = (sy as usize * c.w + left as usize) * 4;
+        let src = &stamp.rgb[start..start + width * 3];
+        let dst = &mut c.pixels[offset..offset + width * 4];
+        if positive {
+            blend_row::<true>(dst, src);
+        } else {
+            blend_row::<false>(dst, src);
+        }
+    }
+}
+
+// A zero channel is an identity operation for either polarity. Keep the
+// inner loop branch-free, with one bounds check per clipped row.
+fn blend_row<const ADD: bool>(dst: &mut [u8], src: &[u8]) {
+    for (pixel, rgb) in dst.chunks_exact_mut(4).zip(src.chunks_exact(3)) {
+        blend_lamp(pixel, rgb[0], rgb[1], rgb[2], ADD);
     }
 }
 
@@ -548,16 +578,15 @@ fn blit_lamp_live(
     c: &mut Canvas,
     cx: i64,
     cy: i64,
-    x0: i64,
-    y0: i64,
-    x1: i64,
-    y1: i64,
+    area: &LampArea<'_>,
     tex: &Image,
     inv_span: f64,
     positive: bool,
 ) {
     let cw = c.w;
+    let (_, y0, _, y1) = area.bounds;
     for sy in y0..y1 {
+        let (x0, x1) = area.span(sy);
         let row = sy as usize * cw * 4;
         for sx in x0..x1 {
             let lx = sx - cx;
@@ -594,6 +623,7 @@ fn lamp_view_rect(cx: i64, cy: i64, half_w_f: f64, half_h_f: f64) -> (i64, i64, 
     (x0, y0, x1, y1)
 }
 
+#[inline]
 fn blend_lamp(dst: &mut [u8], sr: u8, sg: u8, sb: u8, positive: bool) {
     for (i, s) in [sr, sg, sb].into_iter().enumerate() {
         let v = dst[i];
@@ -981,6 +1011,55 @@ mod tests {
                 let baked = stamp.sample(lx, ly);
                 assert_eq!(baked, live, "lx={lx} ly={ly}");
             }
+        }
+    }
+
+    #[test]
+    fn clipped_lamp_rows_match_live_sampling_at_edges_and_fractional_radii() {
+        let mut live = Canvas::new();
+        for (i, channel) in live.pixels.iter_mut().enumerate() {
+            *channel = (i ^ (i >> 11)) as u8;
+        }
+        let mut cached = Canvas::new();
+        cached.pixels.copy_from_slice(&live.pixels);
+        let stamps = RefCell::new(StampCache::default());
+        for (x, y, radius, positive) in [
+            (300, 480, 0.25, true),
+            (1, 1, 1031.5, false),
+            (-45, 831, 511.875, true),
+            (1113, 75, 2050.0, true),
+            (555, 960, 2048.0, false),
+            (558, 444, 1111.0, true),
+        ] {
+            let (mut tex, lamp) = sample_fixture_lamp(radius, positive);
+            // Keep nonzero texels even at the extreme corners of the sheet.
+            tex.pixels.fill(219);
+            blit_lamp_at(&mut live, x, y, &lamp, &tex, None);
+            blit_lamp_at(&mut cached, x, y, &lamp, &tex, Some(&stamps));
+            assert!(cached.pixels == live.pixels, "center=({x},{y}) radius={radius}");
+        }
+        assert_eq!(stamps.borrow().bakes, 6);
+    }
+
+    #[test]
+    fn lamp_outside_visible_span_still_reaches_the_soft_boundary() {
+        let (tex, lamp) = sample_fixture_lamp(1024.0, true);
+        let stamps = RefCell::new(StampCache::default());
+        let mut visible = vec![(0, 0); VIEW_H as usize];
+        visible[200] = (220, 241);
+        let mut baseline = Canvas::new();
+        fill_view(&mut baseline, [40, 80, 120]);
+        let mut expected = baseline.pixels.clone();
+        blit_lamp_at(&mut baseline, 200, 200, &lamp, &tex, None);
+        let offset = (200 * baseline.w + 220) * 4;
+        let span = offset..offset + 21 * 4;
+        assert_ne!(expected[span.clone()], baseline.pixels[span.clone()]);
+        expected[span.clone()].copy_from_slice(&baseline.pixels[span]);
+        for cache in [None, Some(&stamps)] {
+            let mut result = Canvas::new();
+            fill_view(&mut result, [40, 80, 120]);
+            blit_clipped_lamp(&mut result, 200, 200, &lamp, &tex, cache, &visible);
+            assert!(result.pixels == expected);
         }
     }
 

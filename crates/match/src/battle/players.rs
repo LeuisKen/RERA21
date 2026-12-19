@@ -190,8 +190,9 @@ impl StalemateClock {
     /// `countdown = 1` → one tick → stale + grace reset. Over a full grace this
     /// is one logic tick earlier than baseline; force-defeat still needs
     /// `stale && countdown == 0` after the post-warn grace runs out.
-    /// Credit snapshots refresh here; factory clears stay on
-    /// [`Self::note_factory_credit`] (settlement runs it after this tick).
+    /// Seed newly observed balances here. Settlement calls
+    /// [`Self::note_factory_credit`] for every seat after the warning,
+    /// comparing the prior balance before committing the current one.
     pub fn on_tick(&mut self, seats: &[SeatLife; SIDE_SLOTS]) -> bool {
         let mut warn = false;
         if self.countdown > 0 {
@@ -205,26 +206,17 @@ impl StalemateClock {
                 warn = true;
             }
         }
-        for side in 0..=SIDE_MAX {
-            let i = side as usize;
-            let seat = seats[i];
-            if !seat.is_combatant() {
-                continue;
-            }
-            let credits = seat.credits;
-            if self.seen_on[i] {
-                if credits != self.seen_credits[i] {
-                    self.seen_credits[i] = credits;
-                }
-            } else {
-                self.seen_credits[i] = credits;
+        for (i, seat) in seats.iter().enumerate() {
+            if !self.seen_on[i] && seat.is_combatant() {
+                self.seen_credits[i] = seat.credits;
                 self.seen_on[i] = true;
             }
         }
         warn
     }
 
-    /// Credit increase while the seat still has a factory clears the stale flag.
+    /// Commit the balance even without a factory so past income cannot
+    /// clear a stalemate when the seat later acquires a producer.
     pub fn note_factory_credit(&mut self, side: u8, credits: u32, has_factory: bool) {
         let Some(i) = slot(side) else {
             return;
@@ -772,6 +764,25 @@ mod tests {
         assert!(p.apply_credit_split(0, &plan));
         assert_eq!(p.seat(0).credits, 0);
         assert_eq!(p.seat(1).credits, 100);
+    }
+
+    #[test]
+    fn factory_credit_uses_the_last_settled_balance() {
+        let mut p = seats(0);
+        p.stalemate.countdown = 10;
+        for (credits, owns_factory, expected) in [
+            (100, true, 9),
+            (130, false, 8),
+            (130, true, 7),
+            (80, true, 6),
+            (81, true, STALEMATE_GRACE_TICKS),
+            (81, true, STALEMATE_GRACE_TICKS - 1),
+        ] {
+            p.set_credits(0, credits);
+            p.tick_stalemate();
+            p.stalemate.note_factory_credit(0, credits, owns_factory);
+            assert_eq!(p.stalemate.countdown_ticks(), expected);
+        }
     }
 
     #[test]

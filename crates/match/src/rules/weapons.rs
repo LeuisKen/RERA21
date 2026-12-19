@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use rera21_sim::battle::{Ballistics, WeaponSpec};
+use rera21_sim::battle::{Ballistics, Shot, ShotContact, WeaponSpec};
 
 use super::{
     MAX_BURST, MAX_NAME, SectionIndex, Weapon, clamp_name, eq_key, missiles, normalize_key,
@@ -90,6 +90,42 @@ struct WeaponOrdinal {
     warhead: String,
 }
 
+#[derive(Debug)]
+enum FlashSize {
+    Off,
+    ByDamage,
+    Fixed(u8),
+}
+
+#[derive(Debug)]
+struct ImpactArt {
+    frames: Box<[[u8; 16]]>,
+    flash: FlashSize,
+    conventional: bool,
+    demolition: bool,
+    electromagnetic: bool,
+}
+
+impl ImpactArt {
+    fn read(lookup: &SectionIndex<'_>, id: &str) -> Self {
+        let flash = if !parse_bool(lookup.value(id, "Bright").unwrap_or(""), false) {
+            FlashSize::Off
+        } else {
+            match lookup.value(id, "CombatLightSize").and_then(parse_number) {
+                Some(size) if size > 0.0 => FlashSize::Fixed(((size as f32).min(1.0) * 63.0) as u8),
+                _ => FlashSize::ByDamage,
+            }
+        };
+        Self {
+            frames: super::anim_stems(lookup.value(id, "AnimList").unwrap_or("")).collect(),
+            flash,
+            conventional: parse_bool(lookup.value(id, "Conventional").unwrap_or(""), false),
+            demolition: eq_key(id, lookup.value("CombatDamage", "C4Warhead").unwrap_or("").trim()),
+            electromagnetic: parse_bool(lookup.value(id, "EMEffect").unwrap_or(""), false),
+        }
+    }
+}
+
 /// Pre-indexed warhead table filled while building [`super::Rules`].
 #[derive(Debug, Default)]
 pub struct WeaponIndex {
@@ -99,15 +135,67 @@ pub struct WeaponIndex {
     flags: BTreeMap<String, WeaponFlags>,
     /// Discovery-order ordinals (baseline `weaponTypes` Set insertion order).
     ordinals: Vec<WeaponOrdinal>,
+    impact_art: Vec<ImpactArt>,
+    splash: Box<[[u8; 16]]>,
+    nullified: [u8; 16],
 }
 
 impl WeaponIndex {
     /// Scan Warheads list plus every Primary/Secondary/Occupy/Death weapon name seen on technos.
     pub(super) fn build(lookup: &SectionIndex<'_>) -> Self {
-        let mut index = Self::default();
+        let mut index = Self {
+            impact_art: lookup.impact_ids.keys().map(|id| ImpactArt::read(lookup, id)).collect(),
+            splash: super::anim_stems(lookup.value("CombatDamage", "SplashList").unwrap_or("")).collect(),
+            nullified: super::parse_anim_list_first(
+                lookup.value("AudioVisual", "WeaponNullifyAnim")
+                    .or_else(|| lookup.value("General", "WeaponNullifyAnim"))
+                    .unwrap_or(""),
+            ),
+            ..Self::default()
+        };
         ingest_warhead_list(lookup, &mut index.warheads);
         ingest_weapon_flags_from_lists(lookup, &mut index);
         index
+    }
+
+    /// Resolve once per reported event. A shot in flight can outlive its weapon or its owner.
+    pub(crate) fn shot_art(&self, shot: &Shot) -> ([u8; 16], Option<u8>) {
+        let effect = shot.effect;
+        if effect.contact == ShotContact::Nullified && (self.nullified[0] != 0 || effect.profile != 0) {
+            return (self.nullified, None);
+        }
+        let Some(art) = effect.profile.checked_sub(1).and_then(|i| self.impact_art.get(i as usize)) else {
+            return (shot.anim, None);
+        };
+        let damage = effect.damage.max(0) as usize;
+        let flash = match &art.flash {
+            _ if effect.contact.is_launch() => None,
+            FlashSize::Off => None,
+            FlashSize::ByDamage => Some((damage / 4).clamp(21, 63) as u8),
+            FlashSize::Fixed(size) => (*size != 0).then_some(*size),
+        };
+        let water = art.conventional && effect.contact == ShotContact::Water;
+        let frames = if water { &self.splash } else { &art.frames };
+        if frames.is_empty() || damage == 0 {
+            return ([0; 16], flash);
+        }
+        let last = frames.len() - 1;
+        let idx = if water {
+            (damage / 50).min(last)
+        } else if art.demolition {
+            last
+        } else if art.electromagnetic {
+            // Keep cosmetic variation independent of the simulation random stream.
+            let fired = shot.tick.saturating_sub(if effect.contact.is_launch() {
+                0
+            } else {
+                u32::from(shot.flight)
+            });
+            (fired ^ shot.from.rotate_left(11) ^ shot.to.rotate_left(17)) as usize % frames.len()
+        } else {
+            (damage / 25).min(last)
+        };
+        (frames[idx], flash)
     }
 
     /// Case-insensitive warhead lookup.
@@ -560,6 +648,16 @@ pub(crate) fn resolve_weapon(
     if let Some(host) = host {
         missiles::overlay_spawned_missile(lookup, host, &name, &mut weapon);
         wing::overlay_wing_launcher(lookup, host, &name, &mut weapon);
+        // An aircraft launcher can inherit a payload while retaining its own trajectory.
+        let impact_id = super::map_get_normalized(&lookup.impact_ids, &weapon.warhead)
+            .copied()
+            .unwrap_or_default();
+        if impact_id != weapon.ballistics.impact_id {
+            weapon.ballistics.impact_id = impact_id;
+            weapon.ballistics.anim = super::parse_anim_list_first(
+                lookup.value(&weapon.warhead, "AnimList").unwrap_or(""),
+            );
+        }
     }
     Some(weapon)
 }
@@ -608,6 +706,7 @@ pub(crate) fn parse_ballistics(
         ballistics.affects_allies =
             parse_bool(lookup.value(warhead, "AffectsAllies").unwrap_or(""), true);
         ballistics.anim = super::parse_anim_list_first(lookup.value(warhead, "AnimList").unwrap_or(""));
+        ballistics.impact_id = super::map_get_normalized(&lookup.impact_ids, warhead).copied().unwrap_or_default();
     }
 
     ballistics.burst = parse_u8_range(lookup.value(weapon, "Burst").unwrap_or(""), 0, 0, MAX_BURST);
@@ -699,6 +798,46 @@ mod tests {
             );
         }
         map
+    }
+
+    #[test]
+    fn impact_art_selects_stems_flash_strength_and_special_contacts() {
+        use rera21_sim::battle::{Shot, ShotContact, ShotEffect};
+        let ini = sections(&[
+            ("CombatDamage", &[("SplashList", "FOAM,WAVE"), ("C4Warhead", "Demolition")]),
+            ("General", &[("WeaponNullifyAnim", "SHIELD")]),
+            ("Shell", &[("Bright", "yes")]),
+            ("Payload", &[("Bright", "yes"), ("Conventional", "yes"), ("AnimList", "A,../../bad,B,C")]),
+            ("Demolition", &[("AnimList", "D1,D2"), ("Bright", "yes"), ("CombatLightSize", "40%")]),
+            ("Plain", &[("AnimList", "PING")]),
+            ("Dim", &[("Bright", "yes"), ("CombatLightSize", "0.1%")]),
+            ("Large", &[("Bright", "yes"), ("CombatLightSize", "200%")]),
+        ]);
+        let lookup = super::super::SectionIndex::build(&ini);
+        let index = WeaponIndex::build(&lookup);
+        let cue = |name, damage, contact| {
+            let b = super::parse_ballistics(&lookup, "Shell", name, &[0; 7]);
+            let shot = Shot {
+                from: 1, to: 2, x: 0, y: 0, tx: 4, ty: 0, tick: 4, flight: 0, style: 0,
+                anim: b.anim, beam: None, slot: 0, yaw32: 0, hull_yaw32: 0,
+                effect: ShotEffect { profile: b.impact_id, damage, contact },
+            };
+            index.shot_art(&shot)
+        };
+        let stem = super::super::parse_anim_list_first;
+        use ShotContact::*;
+        assert_eq!(cue("Payload", 24, Impact), (stem("A"), Some(21)));
+        assert_eq!(cue("payload", 25, Impact), (stem("B"), Some(21)));
+        assert_eq!(cue("Payload", 200, Impact), (stem("C"), Some(50)));
+        assert_eq!(cue("Payload", 600, Impact), (stem("C"), Some(63)));
+        assert_eq!(cue("Payload", 50, Fired), (stem("C"), None));
+        assert_eq!(cue("Payload", 50, Water), (stem("WAVE"), Some(21)));
+        assert_eq!(cue("Payload", 50, Nullified), (stem("SHIELD"), None));
+        assert_eq!(cue("Demolition", 1, Impact), (stem("D2"), Some(25)));
+        assert_eq!(cue("Plain", 65, Impact), (stem("PING"), None));
+        assert_eq!(cue("Dim", 65, Impact), ([0; 16], None));
+        assert_eq!(cue("Large", 65, Impact), ([0; 16], Some(63)));
+        assert_eq!(cue("Absent", 65, Impact), ([0; 16], None));
     }
 
     #[test]

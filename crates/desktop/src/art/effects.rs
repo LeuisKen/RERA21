@@ -1,5 +1,9 @@
 //! World animations from the mounted SHP files. Only a visible frame is
 //! decoded, and identical effects share the same cropped RGBA images.
+mod impacts;
+mod particles;
+mod rounds;
+
 use super::{
     Art, flag_yes, parse_seq, resolve_art_section, resolve_image_stem, resolve_rules_image,
     resolve_shp, team_rgb,
@@ -25,6 +29,7 @@ struct Clip {
     first: usize,
     rate: u32,
     translucent: bool,
+    bounds: Vec<[i32; 4]>,
     frames: Vec<OnceCell<Option<Cel>>>,
 }
 
@@ -94,7 +99,16 @@ impl Clip {
         if count == 0 {
             return None;
         }
+        let bounds = (first..first + count)
+            .map(|i| {
+                let (x, y, w, h) = shp.frame_bounds(i)?;
+                let left = x - (shp.width / 2) as i32;
+                let top = y - (shp.height / 2) as i32;
+                Some([left, top, left + w as i32, top + h as i32])
+            })
+            .collect::<Option<Vec<_>>>()?;
         Some(Self {
+            bounds,
             name: name.to_owned(),
             bytes,
             palette: pal,
@@ -122,7 +136,7 @@ struct Drawn {
 
 fn paint(
     canvas: &mut Canvas,
-    drawn: &mut Vec<Drawn>,
+    drawn: &mut Option<Vec<Drawn>>,
     clip: &Rc<Clip>,
     id: u32,
     frame: usize,
@@ -132,6 +146,14 @@ fn paint(
     let Some(slot) = clip.frames.get(frame) else {
         return;
     };
+    // Skip cold offscreen frames before allocating palettes or decoding pixels.
+    if slot.get().is_none() {
+        if let Some(&[l, t, r, b]) = clip.bounds.get(frame) {
+            if x + l >= 1112 || y + t >= 960 || x + r <= 0 || y + b <= 0 {
+                return;
+            }
+        }
+    }
     let Some(cel) = slot.get_or_init(|| clip.decode(frame)) else {
         return;
     };
@@ -142,6 +164,7 @@ fn paint(
         return;
     }
     canvas.blit(&cel.image, left, top);
+    let Some(drawn) = drawn else { return };
     drawn.push(Drawn {
         id,
         clip: Rc::clone(clip),
@@ -153,9 +176,12 @@ fn paint(
 
 #[derive(Default)]
 pub(super) struct Effects {
+    bursts: impacts::Bursts,
+    particles: particles::Clouds,
+    rounds: rounds::Rounds,
     clips: HashMap<String, Option<Rc<Clip>>>,
     active: Vec<Playing>,
-    drawn: Vec<Drawn>,
+    drawn: Option<Vec<Drawn>>,
     fire_points: HashMap<String, Vec<(i32, i32)>>,
     fires: Option<Vec<Rc<Clip>>>,
     bomb: Option<Option<Rc<Clip>>>,
@@ -213,21 +239,35 @@ fn center(w: i32, h: i32) -> (i32, i32) {
 }
 
 impl Art {
+    pub(crate) fn enable_effect_report(&mut self) {
+        self.effects.drawn.get_or_insert_with(Vec::new);
+    }
+
     pub(crate) fn reset_effect_report(&mut self) {
-        self.effects.drawn.clear();
+        if let Some(drawn) = &mut self.effects.drawn {
+            drawn.clear();
+        }
+    }
+
+    pub(crate) fn expire_combat_effects(&mut self, now: u32) {
+        self.effects.active.retain(|playing| {
+            now.checked_sub(playing.event.tick)
+                .is_some_and(|age| playing.clip.index(age, false).is_some())
+        });
+        self.expire_strikes(now);
     }
 
     pub(crate) fn drew_effect(&self, name: &str, first: usize) -> bool {
         self.effects
             .drawn
-            .iter()
+            .iter().flatten()
             .any(|d| d.frame >= first && d.clip.name.eq_ignore_ascii_case(name))
     }
 
     pub(crate) fn effect_report(&self) -> Vec<(u32, &str, usize, i32, i32)> {
         self.effects
             .drawn
-            .iter()
+            .iter().flatten()
             .map(|d| (d.id, d.clip.name.as_str(), d.frame, d.x, d.y))
             .collect()
     }

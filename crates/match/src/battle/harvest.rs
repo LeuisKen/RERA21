@@ -19,6 +19,7 @@
 
 mod dock;
 mod ore;
+mod roster;
 mod slaves;
 
 use std::collections::{BTreeMap, HashMap};
@@ -34,7 +35,10 @@ use self::dock::{
 #[cfg(test)]
 use self::dock::{find_refinery, is_refinery, refinery_still_valid};
 use self::ore::{OreField, ResourceKind};
-use self::slaves::{SlaveYard, is_slave_master_type};
+use self::roster::Roster;
+use self::slaves::SlaveYard;
+#[cfg(test)]
+use self::slaves::is_slave_master_type;
 
 use super::{Battle, Rules, UnitMeta};
 
@@ -218,13 +222,21 @@ pub(super) struct Harvest {
     field: OreField,
     docks: DockBook,
     slaves: SlaveYard,
+    roster: Roster,
     /// Active miner state by unit id (sorted iteration). All sides share this
     /// map; player / computer tick paths each advance only their miners once.
     miners: BTreeMap<u32, Miner>,
     /// Reused miner-id scratch (player / computer tick lists, reap, transfer).
     scratch_ids: Vec<u32>,
-    /// Reused sync rows `(id, x, y, side)` — avoids per-tick candidate Vec alloc.
+    /// Stale dock reservations collected before clearing the corresponding miners.
     scratch_sync: Vec<(u32, i32, i32, u8)>,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Pass {
+    Player,
+    Opponents,
+    Both,
 }
 
 impl Default for Harvest {
@@ -252,6 +264,7 @@ impl Harvest {
             field: OreField::from_start(ore),
             docks: DockBook::default(),
             slaves: SlaveYard::default(),
+            roster: Roster::default(),
             miners: BTreeMap::new(),
             scratch_ids: Vec::new(),
             scratch_sync: Vec::new(),
@@ -272,19 +285,7 @@ impl Harvest {
     /// One player harvest AI step. Does not drive computer miners.
     /// Caller advances `Battle::tick` separately.
     pub(super) fn tick(&mut self, b: &mut Battle, rules: &Rules, meta: &HashMap<u32, UnitMeta>) {
-        let tick = b.tick_count();
-        self.reap_dead(b);
-        self.reconcile_sides(b);
-        self.field
-            .tick_growth(b, tick, rules.mineral_growth_interval());
-        self.slaves.reap(b, tick);
-        self.slaves.sync(b, rules, meta);
-        self.sync_miners(b, rules, meta, tick, SIDE_PLAYER);
-        self.docks.rebuild_index(b, rules, meta);
-        self.docks.reap_forced(b, rules, meta, |id| {
-            self.miners.get(&id).map(|m| m.side)
-        });
-        self.reap_stale_dock_holders(b, rules, meta);
+        let tick = self.prepare(b, rules, meta, Pass::Player);
 
         self.scratch_ids.clear();
         self.scratch_ids.extend(
@@ -318,20 +319,7 @@ impl Harvest {
         next_id: &mut u32,
         income: &mut [u32; 256],
     ) {
-        let tick = b.tick_count();
-        self.reap_dead(b);
-        self.reconcile_sides(b);
-        self.field
-            .tick_growth(b, tick, rules.mineral_growth_interval());
-        self.slaves.reap(b, tick);
-        self.slaves.sync(b, rules, meta);
-        self.sync_miners(b, rules, meta, tick, SIDE_PLAYER);
-        self.sync_computer_miners(b, rules, meta, tick);
-        self.docks.rebuild_index(b, rules, meta);
-        self.docks.reap_forced(b, rules, meta, |id| {
-            self.miners.get(&id).map(|m| m.side)
-        });
-        self.reap_stale_dock_holders(b, rules, meta);
+        let tick = self.prepare(b, rules, meta, Pass::Both);
 
         self.scratch_ids.clear();
         self.scratch_ids.extend(
@@ -381,19 +369,7 @@ impl Harvest {
         meta: &HashMap<u32, UnitMeta>,
         income: &mut [u32; 256],
     ) {
-        let tick = b.tick_count();
-        self.reap_dead(b);
-        self.reconcile_sides(b);
-        self.field
-            .tick_growth(b, tick, rules.mineral_growth_interval());
-        self.slaves.reap(b, tick);
-        self.slaves.sync(b, rules, meta);
-        self.sync_computer_miners(b, rules, meta, tick);
-        self.docks.rebuild_index(b, rules, meta);
-        self.docks.reap_forced(b, rules, meta, |id| {
-            self.miners.get(&id).map(|m| m.side)
-        });
-        self.reap_stale_dock_holders(b, rules, meta);
+        let tick = self.prepare(b, rules, meta, Pass::Opponents);
 
         self.scratch_ids.clear();
         self.scratch_ids.extend(
@@ -506,7 +482,8 @@ impl Harvest {
         };
         let anchor = (pad.x, pad.y);
         // Fresh pad index so force_pad does not depend on a stale economy rebuild.
-        self.docks.rebuild_index(b, rules, meta);
+        self.roster.refresh(b, rules, meta);
+        self.docks.rebuild_index(b, &self.roster);
         for &id in ids {
             let side = match self.miners.get(&id) {
                 Some(m) => m.side,
@@ -665,74 +642,60 @@ impl Harvest {
         }
     }
 
-    fn sync_miners(
+    /// Keep registration and income order independent of roster layout. Master
+    /// loss can release units, so take the type snapshot only after that pass.
+    fn prepare(
         &mut self,
         b: &mut Battle,
         rules: &Rules,
         meta: &HashMap<u32, UnitMeta>,
-        tick: u32,
-        side: u8,
-    ) {
-        // One roster pass into reused scratch; insert after borrow ends (set_worker).
-        self.scratch_sync.clear();
-        for unit in b.units() {
-            if unit.hp <= 0 || unit.side != side {
-                continue;
-            }
-            let Some(type_id) = meta.get(&unit.id).and_then(|m| m.type_id.as_deref()) else {
-                continue;
-            };
-            if !is_harvester(type_id, rules) || is_slave_master_type(rules, type_id) {
-                continue;
-            }
-            self.scratch_sync
-                .push((unit.id, unit.x, unit.y, unit.side));
+        pass: Pass,
+    ) -> u32 {
+        let tick = b.tick_count();
+        self.reap_dead(b);
+        self.reconcile_sides(b);
+        self.field.tick_growth(b, tick, rules.mineral_growth_interval());
+        self.slaves.reap(b, tick);
+        self.roster.refresh(b, rules, meta);
+        self.slaves.sync(b, rules, &self.roster);
+        if pass != Pass::Opponents {
+            self.register_miners(b, rules, meta, tick, true);
         }
-        for i in 0..self.scratch_sync.len() {
-            let (id, x, y, miner_side) = self.scratch_sync[i];
-            if let std::collections::btree_map::Entry::Vacant(slot) = self.miners.entry(id) {
-                let profile = meta
-                    .get(&id)
-                    .and_then(|m| m.type_id.as_deref())
-                    .and_then(|type_id| rules.miner_profile(type_id));
-                slot.insert(Miner::new(x, y, tick, miner_side, profile));
-                // Armed ore trucks must not take skirmish map-wide auto-attack.
-                b.set_worker(id, true);
-            }
+        if pass != Pass::Player {
+            self.register_miners(b, rules, meta, tick, false);
         }
+        self.docks.rebuild_index(b, &self.roster);
+        self.docks.reap_forced(b, rules, meta, |id| {
+            self.miners.get(&id).map(|m| m.side)
+        });
+        self.reap_stale_dock_holders(b, rules, meta);
+        tick
     }
 
-    /// Register living computer combatant harvesters once (not per-AI map walks).
-    fn sync_computer_miners(
+    fn register_miners(
         &mut self,
         b: &mut Battle,
         rules: &Rules,
         meta: &HashMap<u32, UnitMeta>,
         tick: u32,
+        player: bool,
     ) {
-        self.scratch_sync.clear();
-        for unit in b.units() {
-            if unit.hp <= 0 || unit.side == SIDE_PLAYER || !b.is_combatant(unit.side) {
+        for &(slot, role) in &self.roster.rows {
+            if !role.miner {
                 continue;
             }
-            let Some(type_id) = meta.get(&unit.id).and_then(|m| m.type_id.as_deref()) else {
-                continue;
-            };
-            if !is_harvester(type_id, rules) || is_slave_master_type(rules, type_id) {
+            let unit = b.units()[slot];
+            if player != (unit.side == SIDE_PLAYER) || (!player && !b.is_combatant(unit.side)) {
                 continue;
             }
-            self.scratch_sync
-                .push((unit.id, unit.x, unit.y, unit.side));
-        }
-        for i in 0..self.scratch_sync.len() {
-            let (id, x, y, side) = self.scratch_sync[i];
-            if let std::collections::btree_map::Entry::Vacant(slot) = self.miners.entry(id) {
+            if let std::collections::btree_map::Entry::Vacant(entry) = self.miners.entry(unit.id) {
                 let profile = meta
-                    .get(&id)
+                    .get(&unit.id)
                     .and_then(|m| m.type_id.as_deref())
                     .and_then(|type_id| rules.miner_profile(type_id));
-                slot.insert(Miner::new(x, y, tick, side, profile));
-                b.set_worker(id, true);
+                entry.insert(Miner::new(unit.x, unit.y, tick, unit.side, profile));
+                // Armed ore trucks must not take skirmish map-wide auto-attack.
+                b.set_worker(unit.id, true);
             }
         }
     }
@@ -1745,6 +1708,7 @@ fn ore_cell_standable(b: &Battle, from_x: i32, from_y: i32, ox: i32, oy: i32) ->
     b.can_place(ox, oy, 1, 1)
 }
 
+#[cfg(test)]
 fn is_harvester(type_id: &str, rules: &Rules) -> bool {
     if let Some(techno) = rules.get(type_id) {
         if techno.harvester {
@@ -1758,7 +1722,6 @@ fn named_harvester(type_id: &str) -> bool {
     eq_id(type_id, "HARV") || eq_id(type_id, "CMIN") || eq_id(type_id, "HORV")
 }
 
-#[cfg(test)]
 fn named_refinery(type_id: &str) -> bool {
     eq_id(type_id, "GAREFN") || eq_id(type_id, "NAREFN") || eq_id(type_id, "YAREFN")
 }
@@ -1939,6 +1902,58 @@ mod tests {
         let mut battle = Battle::new(w, h, units, blocked);
         battle.set_economy(1000);
         battle
+    }
+
+    #[test]
+    fn economic_roles_refresh_across_morph_worker_capture_buildup_and_birth() {
+        use rera21_sim::battle::KIND_INFANTRY;
+        let sections: Sections = serde_json::from_value(serde_json::json!({
+            "InfantryTypes": [["0", "DIG"], ["1", "CREW"]],
+            "VehicleTypes": [["0", "FERRY"]],
+            "BuildingTypes": [["0", "COMPLEX"], ["1", "PLANT"]],
+            "DIG": [["Strength", "100"], ["ResourceGatherer", "yes"]],
+            "CREW": [["Strength", "100"]],
+            "FERRY": [["Strength", "300"], ["Refinery", "yes"]],
+            "COMPLEX": [["Strength", "500"], ["Refinery", "yes"], ["OrePurifier", "yes"],
+                        ["Harvester", "yes"], ["Enslaves", "CREW"], ["SlavesNumber", "1"]],
+            "PLANT": [["Strength", "500"], ["Refinery", "yes"], ["OrePurifier", "yes"]]
+        })).unwrap();
+        let rules = Rules::new(&sections);
+        let unit = |id, side, kind, x| Unit { id, side, kind, x, y: 4, hp: 100 };
+        let mut b = open_battle(vec![
+            unit(1, SIDE_PLAYER, KIND_INFANTRY, 1),
+            unit(2, SIDE_ENEMY, KIND_TANK, 8),
+            unit(3, SIDE_PLAYER, KIND_BASE, 4),
+        ]);
+        let mut meta = HashMap::from([
+            meta_entry(1, "CREW"),
+            meta_entry(2, "FERRY"),
+            meta_entry(3, "COMPLEX"),
+        ]);
+        let mut h = Harvest::default();
+        h.prepare(&mut b, &rules, &meta, Pass::Both);
+        assert!(h.slaves.is_master(3));
+        assert!(h.miners.is_empty(), "a crew master must not also auto-mine");
+        assert_eq!(h.docks.settle_purifiers(&rules, SIDE_PLAYER, 100), 125);
+        assert_eq!(h.docks.find_pad(&rules, &meta, 1, 4, SIDE_ENEMY, 1, None), Some((8, 4)));
+        assert_eq!(h.docks.find_pad(&rules, &meta, 1, 4, SIDE_PLAYER, 1, None), Some((4, 4)));
+
+        insert_meta(&mut meta, 1, "dig");
+        insert_meta(&mut meta, 3, "PLANT");
+        assert!(b.begin_buildup(3, 3));
+        h.prepare(&mut b, &rules, &meta, Pass::Both);
+        assert!(!h.slaves.is_master(3));
+        assert_eq!(h.miners[&1].side, SIDE_PLAYER);
+        assert_eq!(h.docks.settle_purifiers(&rules, SIDE_PLAYER, 100), 100);
+        assert_eq!(h.docks.find_pad(&rules, &meta, 1, 4, SIDE_PLAYER, 1, None), None);
+
+        assert!(b.power_capture(1, SIDE_ENEMY));
+        assert!(b.reinforce(unit(4, SIDE_PLAYER, KIND_INFANTRY, 10)));
+        insert_meta(&mut meta, 4, "DIG");
+        h.prepare(&mut b, &rules, &meta, Pass::Both);
+        assert_eq!(h.miners[&1].side, SIDE_ENEMY);
+        assert_eq!(h.miners[&4].side, SIDE_PLAYER);
+        assert_eq!(h.miners.len(), 2);
     }
 
     #[test]
@@ -5505,7 +5520,7 @@ mod tests {
             kind: KIND_TANK,
         }]);
         let mut harvest = Harvest::new(&[[5, 5, 40]]);
-        harvest.sync_miners(&mut b, &rules, &meta, 0, SIDE_PLAYER);
+        harvest.prepare(&mut b, &rules, &meta, Pass::Player);
         harvest.interrupt(&[1], 0);
         assert_eq!(
             harvest.miners.get(&1).map(|m| m.phase),
@@ -5543,7 +5558,7 @@ mod tests {
             },
         ]);
         let mut harvest = Harvest::new(&[]);
-        harvest.sync_miners(&mut b, &rules, &meta, 0, SIDE_PLAYER);
+        harvest.prepare(&mut b, &rules, &meta, Pass::Player);
         if let Some(m) = harvest.miners.get_mut(&1) {
             m.cargo = 25;
             m.loads = 1;
@@ -5762,7 +5777,7 @@ mod tests {
         }]);
         let mut next_id = 2u32;
         let mut harvest = Harvest::new(&[[5, 5, 40]]);
-        harvest.slaves.sync(&b, &rules, &meta);
+        harvest.prepare(&mut b, &rules, &meta, Pass::Both);
         assert!(harvest.slaves.is_master(1));
         harvest.slaves.tick_spawn(
             &mut b,
@@ -5781,6 +5796,22 @@ mod tests {
         assert!(!crew.is_empty(), "enslaves master must spawn crew");
         for u in &crew {
             assert!(harvest.slaves.is_slave_unit(u.id));
+        }
+        let mut survivors = harvest.slaves.clone();
+        let mut master_only = open_battle(vec![b.units()[0]]);
+        survivors.reap(&mut master_only, 1);
+        assert!(survivors.is_master(1));
+        for u in &crew {
+            assert!(!survivors.is_slave_unit(u.id), "lost crew must leave the reverse index");
+        }
+        let mut changed = harvest.slaves.clone();
+        let mut renamed = meta.clone();
+        insert_meta(&mut renamed, 1, "OTHER");
+        harvest.roster.refresh(&b, &rules, &renamed);
+        changed.sync(&b, &rules, &harvest.roster);
+        assert!(!changed.is_master(1));
+        for u in &crew {
+            assert!(!changed.is_slave_unit(u.id), "morphing out of a master must detach the crew");
         }
         // Master absent ⇒ reap FreeSlaves (yard still tracks the dead master).
         let mut orphan = open_battle(crew.clone());

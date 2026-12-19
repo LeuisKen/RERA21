@@ -2,6 +2,7 @@
 
 mod building;
 mod effects;
+mod infantry_fire;
 mod mining;
 mod voxel_layers;
 
@@ -171,6 +172,7 @@ enum TypeKind {
     Infantry {
         shp: String,
         shadow_start: usize,
+        fire: Rc<infantry_fire::Sheet>,
         ready: Seq,
         walk: Seq,
         /// Authored Panic frames; `frames == 0` means missing / clamped out → Walk fallback.
@@ -290,6 +292,7 @@ impl BeamBag {
 /// Loads rules/art mapping and rasters unit sprites on demand.
 pub struct Art {
     effects: effects::Effects,
+    infantry_fire: infantry_fire::Tracks,
     vehicle_layers: voxel_layers::Layers,
     /// Pulsed combat beams for the active battle (isolated per `Art`).
     pub(crate) beams: BeamBag,
@@ -326,6 +329,7 @@ impl Art {
     pub(crate) fn bare_beams_host() -> Self {
         Self {
             effects: Default::default(),
+            infantry_fire: Default::default(),
             vehicle_layers: Default::default(),
             beams: BeamBag::default(),
             idle_action_ticks: 0,
@@ -356,18 +360,10 @@ impl Art {
         art
     }
 
-    /// Loads art(md)/rules(md) and the theater unit palette. Missing assets soft-fail.
-    pub fn new(lib: &Library, profile: &str, theater: &str) -> Self {
+    /// Prime type caches from the exact rules used to create the match.
+    pub fn new(lib: &Library, profile: &str, theater: &str, rules: Ini) -> Self {
         let is_ra2 = profile.eq_ignore_ascii_case("ra2");
         let theater = theater_info(theater);
-        let rules = load_ini_chain(
-            lib,
-            if is_ra2 {
-                &["rules.ini", "rulesmd.ini"]
-            } else {
-                &["rulesmd.ini", "rules.ini"]
-            },
-        );
         let art_ini = load_ini_chain(
             lib,
             if is_ra2 {
@@ -380,6 +376,7 @@ impl Art {
         let neutral_rgb = building::light_grey_rgb(&rules);
         let mut art = Self {
             effects: Default::default(),
+            infantry_fire: Default::default(),
             vehicle_layers: Default::default(),
             beams: BeamBag::default(),
             idle_action_ticks: idle_action_period_ticks(&rules),
@@ -527,8 +524,7 @@ impl Art {
         // TODO(compat): client walk clock is fixed at 6 (matches motion WALK_FRAMES).
         // SHP Walk sequences with frames>6 never reach anim≥6 via this path; replace when
         // authored walk length drives the rhythm. Retain the 6-frame pace until then.
-        // TODO(compat): DeployedFire / DeployedIdle / fire sequences are not selected
-        // here — replace when firing consumes stance.
+        // Live infantry shots are sampled by sprite_for_unit before ordinary poses.
         let mut pose = SpritePose {
             kind: pose.kind,
             side: pose.side,
@@ -571,10 +567,26 @@ impl Art {
         }
         let idle_key = idle_tag.map(|(slot, anim, _)| (slot, anim));
         write_sprite_cache_key(&mut self.key_buf, tid, pose, stance_tag, idle_key);
+        self.cached_pose(lib, tid, pose, None)
+    }
+
+    fn cached_pose(
+        &mut self,
+        lib: &Library,
+        tid: &str,
+        pose: SpritePose,
+        firing_frame: Option<usize>,
+    ) -> Option<(&Image, i32, i32)> {
         if !self.cache.contains_key(&self.key_buf) {
             // Miss: own a key for the map; hit path never clones.
             let key = self.key_buf.clone();
-            let rendered = self.render_sprite(lib, tid, pose)?;
+            let Some(rendered) = self.render_sprite(lib, tid, pose, firing_frame) else {
+                return if firing_frame.is_some() {
+                    self.sprite_pose(lib, tid, pose)
+                } else {
+                    None
+                };
+            };
             self.insert_cache(key, rendered);
         }
         let entry = self.cache.get(&self.key_buf)?;
@@ -586,6 +598,7 @@ impl Art {
         lib: &Library,
         type_id: &str,
         pose: SpritePose,
+        firing_frame: Option<usize>,
     ) -> Option<CachedSprite> {
         let art = self.resolve_type(lib, type_id, pose.kind)?.clone();
         let team = team_rgb(
@@ -598,6 +611,7 @@ impl Art {
             TypeKind::Infantry {
                 shp,
                 shadow_start,
+                fire: _,
                 ready,
                 walk,
                 panic,
@@ -609,6 +623,11 @@ impl Art {
                 idle1_facing,
                 idle2_facing,
             } => {
+                if let Some(body) = firing_frame {
+                    return self.raster_shp(
+                        lib, &shp, body, shadow_start, Some(team), ShpAnchor::Infantry,
+                    );
+                }
                 let (seq, anim, _, face_lock) = pick_infantry_draw(
                     InfantrySeqs {
                         ready,
@@ -832,6 +851,9 @@ impl Art {
             kind: TypeKind::Infantry {
                 shp,
                 shadow_start,
+                fire: Rc::new(infantry_fire::Sheet::read(
+                    &self.rules, &self.art_ini, raw, &art_name, body_count, seqs,
+                )),
                 ready: seqs.ready,
                 walk: seqs.walk,
                 panic: seqs.panic,
@@ -3837,6 +3859,7 @@ Deploy=100,4,4\nDeployed=140,3,3\nUndeploy=160,5,5\n",
                 kind: TypeKind::Infantry {
                     shp: "e1.shp".into(),
                     shadow_start: 0,
+                    fire: Default::default(),
                     ready: seqs.ready,
                     walk: seqs.walk,
                     panic: seqs.panic,
@@ -4354,6 +4377,7 @@ Idle1=56,15,0,W\nIdle2=71,14,0,E\n",
         let neutral_rgb = building::light_grey_rgb(&rules);
         Art {
             effects: Default::default(),
+            infantry_fire: Default::default(),
             vehicle_layers: Default::default(),
             beams: BeamBag::default(),
             idle_action_ticks: idle_action_period_ticks(&rules),

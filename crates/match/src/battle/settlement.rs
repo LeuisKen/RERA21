@@ -92,11 +92,11 @@ impl Settlement {
         self.players.set_credits(SIDE_PLAYER, b.credits());
         // Baseline NotifyTick order: countdown / warn first, then credit+factory clears.
         self.players.tick_stalemate();
-        let seat_n = self.seats.len();
-        for i in 0..seat_n {
-            let side = self.seats[i].side;
+        let factories = factory_owners(b, rules, meta, &self.seats);
+        for seat in &self.seats {
+            let side = seat.side;
             let credits = self.players.seat(side).credits;
-            let has_factory = side_has_factory(b, rules, meta, side);
+            let has_factory = factories.get(usize::from(side)).copied().unwrap_or(false);
             self.players
                 .stalemate_mut()
                 .note_factory_credit(side, credits, has_factory);
@@ -452,25 +452,45 @@ fn is_base_unit(rules: Option<&Rules>, type_id: &str) -> bool {
     })
 }
 
-/// True when `side` still owns a producer / construction yard (stalemate factory gate).
-fn side_has_factory(
+/// Resolve the stalemate factory gate in one roster pass. Skip map-owned
+/// buildings and stop looking up types once a seat has a live producer.
+fn factory_owners(
     b: &Battle,
     rules: Option<&Rules>,
     meta: &HashMap<u32, UnitMeta>,
-    side: u8,
-) -> bool {
+    seats: &[SkirmishSeat],
+) -> [bool; SIDE_SLOTS] {
+    let mut owners = [false; SIDE_SLOTS];
+    if rules.is_none() || seats.is_empty() {
+        return owners;
+    }
+    let mut wanted = [false; SIDE_SLOTS];
+    for seat in seats {
+        if let Some(slot) = wanted.get_mut(usize::from(seat.side)) {
+            *slot = true;
+        }
+    }
+    let mut remaining = seats.len();
     for u in b.units() {
-        if u.hp <= 0 || u.side != side || u.kind != KIND_BASE {
+        if u.kind != KIND_BASE || u.hp <= 0 {
+            continue;
+        }
+        let side = usize::from(u.side);
+        if side >= SIDE_SLOTS || !wanted[side] || owners[side] {
             continue;
         }
         let Some(t) = techno_of(rules, meta, u.id) else {
             continue;
         };
         if t.construction_yard || !t.factory.is_empty() {
-            return true;
+            owners[side] = true;
+            remaining -= 1;
+            if remaining == 0 {
+                break;
+            }
         }
     }
-    false
+    owners
 }
 
 /// Own buildings that become neutral on wipe: Wall, or Returnable+NeedsEngineer+!CanBeOccupied.
@@ -598,6 +618,43 @@ mod tests {
         b.manage_skirmish_end();
         assert!(b.winner().is_none());
         b
+    }
+
+    #[test]
+    fn factory_gate_tracks_living_producers_by_owner_in_sparse_seat_order() {
+        let rules = Rules::new(&sections(&[
+            ("BuildingTypes", &[("0", "YARD"), ("1", "BARRACKS"), ("2", "DEPOT")]),
+            ("YARD", &[("Strength", "100"), ("ConstructionYard", "yes")]),
+            ("BARRACKS", &[("Strength", "100"), ("Factory", "InfantryType")]),
+            ("DEPOT", &[("Strength", "100")]),
+        ]));
+        let seats = [seat(162, 4, 2), seat(0, 3, 0), seat(1, 3, 2), seat(7, 4, 2)];
+        let roster = vec![
+            u(9, 7, KIND_BASE, 0, 0, 100),
+            u(2, 1, KIND_TANK, 1, 0, 100),
+            u(3, 0, KIND_BASE, 2, 0, 100),
+            u(4, 0, KIND_BASE, 3, 0, 100),
+            u(5, 1, KIND_BASE, 4, 0, 0),
+            u(6, 3, KIND_BASE, 5, 0, 100),
+            u(7, 162, KIND_BASE, 6, 0, 100),
+            u(8, 7, KIND_BASE, 7, 0, 100),
+        ];
+        let m = meta(&[
+            (2, "YARD"), (3, "YARD"), (4, "BARRACKS"), (5, "YARD"),
+            (6, "YARD"), (7, "BARRACKS"), (8, "DEPOT"),
+        ]);
+        let b = Battle::new(8, 1, roster, open(8, 1));
+        let actual = factory_owners(&b, Some(&rules), &m, &seats);
+        let mut expected = [false; SIDE_SLOTS];
+        expected[0] = true;
+        expected[162] = true;
+        assert_eq!(actual, expected);
+        // The yard alone and a pure producer both count, even with their
+        // seats in the reverse order to the unit roster.
+        let single = meta(&[(3, "YARD"), (7, "BARRACKS")]);
+        assert_eq!(factory_owners(&b, Some(&rules), &single, &seats[..2]), expected);
+        assert_eq!(factory_owners(&b, None, &m, &seats), [false; SIDE_SLOTS]);
+        assert_eq!(factory_owners(&b, Some(&rules), &m, &[]), [false; SIDE_SLOTS]);
     }
 
     #[test]
@@ -933,6 +990,67 @@ mod tests {
             assert!(!s.players().seat(1).dropped);
         }
         assert!(s.defeated(1) || s.players().seat(1).observer);
+    }
+
+    #[test]
+    fn factory_income_on_warning_tick_preserves_warning_and_resets_grace() {
+        let rules = settle_rules();
+        let units = vec![
+            u(1, 0, KIND_BASE, 0, 0, 1000),
+            u(2, 1, KIND_BASE, 8, 0, 400),
+        ];
+        let m = meta(&[(1, "GACNST"), (2, "GAPILL")]);
+        let seats = [seat(0, 0, 0), seat(1, 0, 2)];
+        let mut b = managed(units, &[(0, 0), (1, 0)]);
+        let mut s = Settlement::new(&seats, false);
+        b.set_economy(100);
+        s.players_mut().stalemate_mut().countdown = 3;
+        s.check(&mut b, Some(&rules), &m);
+        assert_eq!(s.players().stalemate().countdown_ticks(), 2);
+
+        // Spending by the producer and income for a seat without a factory
+        // must both leave the countdown running.
+        b.tick();
+        b.set_economy(75);
+        s.players_mut().set_credits(1, 50);
+        s.check(&mut b, Some(&rules), &m);
+        assert_eq!(s.players().stalemate().countdown_ticks(), 1);
+        assert!(s.players_mut().drain_events().is_empty());
+
+        b.tick();
+        b.set_economy(76);
+        s.check(&mut b, Some(&rules), &m);
+        assert_eq!(s.players_mut().drain_events(), &[LifeEvent::StalemateWarning]);
+        assert!(!s.players().stalemate().is_stale());
+        assert_eq!(s.players().stalemate().countdown_ticks(), STALEMATE_GRACE_TICKS);
+        assert!(b.winner().is_none());
+    }
+
+    #[test]
+    fn ai_income_with_a_yard_prevents_force_defeat_on_the_last_tick() {
+        let rules = settle_rules();
+        let units = vec![
+            u(1, 0, KIND_BASE, 0, 0, 400),
+            u(2, 1, KIND_BASE, 8, 0, 1000),
+        ];
+        let m = meta(&[(1, "GAPILL"), (2, "GACNST")]);
+        let seats = [seat(1, 0, 2), seat(0, 0, 0)];
+        let mut b = managed(units, &[(0, 0), (1, 0)]);
+        let mut s = Settlement::new(&seats, false);
+        s.players_mut().set_credits(1, 100);
+        s.players_mut().stalemate_mut().countdown = 1;
+        s.check(&mut b, Some(&rules), &m);
+        assert!(s.players().stalemate().is_stale());
+        s.players_mut().clear_events();
+
+        b.tick();
+        s.players_mut().stalemate_mut().countdown = 1;
+        s.players_mut().set_credits(1, 101);
+        s.check(&mut b, Some(&rules), &m);
+        assert!(!s.players().stalemate().is_stale());
+        assert!(!s.defeated(0) && !s.defeated(1));
+        assert!(b.winner().is_none());
+        assert!(s.players_mut().drain_events().is_empty());
     }
 
     #[test]

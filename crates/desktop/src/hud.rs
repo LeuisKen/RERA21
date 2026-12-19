@@ -1,6 +1,7 @@
 //! Native right-side battlefield HUD: sidebar chrome, production, radar, menu.
 
 mod cameo;
+mod indicators;
 mod radar;
 mod radar_events;
 
@@ -10,19 +11,22 @@ use std::time::{Duration, Instant};
 use cameo::{
     build_cameo_title, cameo_clock_frame, cameo_queue_overlay, cameo_status_word,
     clamp_cameo_page_offset, ensure_cameo_rules_meta, fallback_sort_key, guess_cameo_shp,
-    hold_label_offset, hover_tip_box, hover_tip_text_max_w, normalize_type_id,
-    quantity_label_offset, ready_label_offset, reconcile_catalog_items, resolve_cameo_shp_name,
-    same_type_id, show_cameo_quantity, sort_key_for_card, support_cameo_title, CameoRulesMeta,
+    hover_tip_box, hover_tip_text_max_w, normalize_type_id, quantity_label_offset,
+    reconcile_catalog_items, resolve_cameo_shp_name, status_label_offset,
+    same_type_id, show_cameo_quantity, sort_key_for_card, support_cameo_title, support_display_name, CameoRulesMeta,
     CameoStripOrder, TAB_DEFENSE, TAB_INFANTRY, TAB_STRUCTURES, TAB_VEHICLE, TICKS_PER_SECOND,
 };
-use radar::{draw_radar_contents, radar_display_online, RadarShroudCache, VisionSnap};
+use indicators::{power_title, PowerMeter, RadarCover};
+use radar::{draw_radar_contents, RadarShroudCache, RadarSources, VisionSnap};
 use radar_events::{marker_flash_color, RadarEventState, CUE_RADAR_EVENT};
 
 use rera21_assets::ini::Ini;
 use rera21_assets::pal::{parse_csf, Palette};
 use rera21_assets::shp::Shp;
 use rera21_match::battle::support::SupportView;
-use rera21_match::battle::{BattleResponse, Card, Current, Power, QueueView, Request, UnitDto};
+use rera21_match::battle::{BattleResponse, Card, Current, Power, QueueView, Request};
+#[cfg(test)]
+use rera21_match::battle::UnitDto;
 use rera21_match::mission::MissionStatus;
 
 use crate::canvas::{Canvas, Image};
@@ -79,9 +83,6 @@ const COLOR_HOVER: [u8; 4] = [255, 240, 160, 255];
 const COLOR_PANEL: [u8; 4] = [24, 28, 36, 230];
 const COLOR_PANEL_EDGE: [u8; 4] = [180, 170, 120, 255];
 const COLOR_TEXT: [u8; 4] = [230, 230, 220, 255];
-const COLOR_DISABLED: [u8; 4] = [0, 0, 0, 140];
-/// Semi-transparent plate behind READY / HOLD / quantity badges (α ≈ 0.5).
-const COLOR_BADGE_BG: [u8; 4] = [0, 0, 0, 128];
 /// Cameo clock overlay opacity numerator/denominator (source α × 1/2).
 const CLOCK_ALPHA_NUM: u16 = 1;
 const CLOCK_ALPHA_DEN: u16 = 2;
@@ -140,8 +141,8 @@ pub struct Hud {
     tip_last_pos: Option<(i32, i32)>,
     /// After click / 10s auto-hide: stay quiet until the pointer moves.
     tip_suppress: bool,
-    /// Test clock; `None` uses wall `Instant::now()`.
-    tip_clock: Option<Instant>,
+    /// Shared UI clock override for presentation tests.
+    ui_clock: Option<Instant>,
     icon_flashes: HashMap<String, u32>,
     last_cue_seq: u32,
     side: u8,
@@ -150,10 +151,15 @@ pub struct Hud {
     seat_colors: [Option<u8>; 10],
     /// Shrouded radar plate cache (keyed by vision revision).
     radar_shroud: RadarShroudCache,
+    radar_signal: Option<bool>,
+    radar_sources: RadarSources,
+    radar_cover: RadarCover,
+    power_meter: PowerMeter,
     /// Mission cue 55 radar alerts (dedupe / expiry / visibility).
     radar_events: RadarEventState,
     /// Support list keys cached only when the live list identity changes.
     support_keys: Vec<String>,
+    support_order: Vec<usize>,
     /// Retained production strip order per sidebar tab (survivors keep seats).
     cameo_strips: CameoStripOrder,
 }
@@ -220,6 +226,7 @@ struct ShpArt {
 
 struct HudAssets {
     cameo_pal: Option<Palette>,
+    unavailable: Option<Image>,
     sheets: HashMap<String, ShpArt>,
     cameos: HashMap<String, Option<Image>>,
     cameo_order: Vec<String>,
@@ -236,12 +243,19 @@ struct HudAssets {
 }
 
 impl Hud {
+    /// None indicates a snapshot without authoritative radar state.
+    pub(crate) fn set_radar_signal(&mut self, online: Option<bool>) {
+        self.radar_signal = online;
+    }
+
     /// Bind sidebar chrome / cameo sort side once at battle start (0 Allied, 1 Soviet, 2 Yuri).
     /// Opening faction owns the skin; capture / E1 must not retune chrome or strip order.
     pub fn set_side(&mut self, faction: u8) {
         let side = if faction > 2 { 0 } else { faction };
         if self.side != side {
             self.cameo_strips = CameoStripOrder::default();
+            self.radar_cover = RadarCover::default();
+            self.power_meter = PowerMeter::default();
             self.side = side;
         }
     }
@@ -296,12 +310,13 @@ impl Hud {
         let sx = SIDEBAR_X;
         let credits_h = self.art_h("credits.shp", CREDITS_FALLBACK_H);
         let top_h = self.art_h("top.shp", 32);
-        let radar_name = if self.side == 2 {
+        let now = self.ui_now();
+        let radar_name = if self.side == 2 && self.sheet("radary.shp").is_some() {
             "radary.shp"
         } else {
             "radar.shp"
         };
-        let radar_h = self.art_h(radar_name, 0).max(self.art_h("radar.shp", 168));
+        let radar_h = self.art_h(radar_name, 110);
         let side1_h = self.art_h("side1.shp", 48);
         let side2_h = self.art_h("side2.shp", 50).max(1);
         let side3_h = self.art_h("side3.shp", 24);
@@ -323,21 +338,12 @@ impl Hud {
             .as_ref()
             .map(|a| &a.rules_ini)
             .unwrap_or(&empty_rules);
-        // No !vision_active shortcut: opening without a powered radar stays offline chrome.
-        let radar_live = !mission_offline && radar_display_online(units, power, rules);
-        // Real radar SHP: frame 0 = offline emblem; last frame = blank online plate.
-        let radar_frame = if radar_live {
-            self.online_radar_frame(radar_name)
-        } else {
-            0
-        };
-        // Gap: when side-specific radar SHP is missing from the mounted mix,
-        // fall back to radar.shp; no substitute ping art is invented here.
-        if self.sheet(radar_name).is_some() {
-            self.blit_sheet(c, radar_name, radar_frame, sx, radar_y);
-        } else {
-            self.blit_sheet(c, "radar.shp", radar_frame, sx, radar_y);
-        }
+        let available = !mission_offline && self.radar_signal
+            .unwrap_or_else(|| self.radar_sources.online(units, power, rules));
+        let frames = self.sheet(radar_name).map_or(0, |art| art.frames.len());
+        self.radar_cover.update(available, frames, now);
+        let radar_live = self.radar_cover.live();
+        self.blit_sheet(c, radar_name, self.radar_cover.frame, sx, radar_y);
 
         self.blit_sheet(c, "side1.shp", 0, sx, sidebar_start_y);
         for i in 0..repeater_count {
@@ -348,19 +354,15 @@ impl Hud {
         self.blit_sheet(c, "side3.shp", 0, sx, sidebar_end_y);
         self.blit_sheet(c, "addon.shp", 0, sx, sidebar_end_y + side3_h);
 
-        let (ppx, ppy) = side_power_pos(self.side);
-        self.draw_power_column(c, sx + ppx, first_repeater_y + ppy, power_column_h, power);
         self.draw_credits_clock(c, sx, 0, SIDEBAR_W, credits_h, *credits, *tick);
 
-        let radar_w = self
-            .art_w(radar_name, 0)
-            .max(self.art_w("radar.shp", SIDEBAR_W));
+        let radar_w = self.art_w(radar_name, SIDEBAR_W);
         let mini = layout_minimap(sx, radar_y, radar_w, radar_h);
         let vision_snap = vision.as_ref().map(|v| VisionSnap {
             width: v.width,
             height: v.height,
             revision: v.revision,
-            bits: v.bits.as_str(),
+            bits: v.bits.packed(),
         });
         draw_radar_contents(
             c,
@@ -377,6 +379,9 @@ impl Hud {
         );
         // Offline / unpowered radar hides the plate; markers follow the same gate.
         self.draw_radar_event_markers(c, mini, land, *tick, radar_live);
+        let (ppx, ppy) = side_power_pos(self.side);
+        let column = (sx + ppx, first_repeater_y, power_column_h + ppy);
+        self.draw_power_column(c, column, power, input.hover, now);
         if radar_live {
             self.push_hit(region(
                 mini.0,
@@ -395,7 +400,9 @@ impl Hud {
                 mini.3,
                 HitKind::Consume,
                 "",
-                if mission_offline {
+                if available {
+                    ""
+                } else if mission_offline {
                     "雷达离线"
                 } else {
                     "需要雷达/电力"
@@ -523,26 +530,10 @@ impl Hud {
         let card_ox = sx + SIDEBAR_CARD_X;
         let card_oy = first_repeater_y + SIDEBAR_CARD_Y;
         let (cw, ch) = self.cameo_cell_size();
-        if has_catalog {
-            self.draw_catalog_cameos(
-                c,
-                lib,
-                card_ox,
-                card_oy,
-                slots,
-                cw,
-                ch,
-                catalog,
-                queues.as_deref(),
-                current.as_deref(),
-                support_list,
-                *tick,
-            );
-        } else if has_support && self.active_tab == TAB_DEFENSE {
-            self.draw_support_cameos(c, lib, card_ox, card_oy, slots, cw, ch, support_list);
-        } else {
-            self.draw_empty_slots(card_ox, card_oy, slots, cw, ch);
-        }
+        self.draw_catalog_cameos(
+            c, lib, card_ox, card_oy, slots, cw, ch, catalog, queues.as_deref(),
+            current.as_deref(), support_list, *tick,
+        );
 
         let can_page = has_catalog || (has_support && self.active_tab == TAB_DEFENSE);
         let pg_y = sidebar_end_y + PAGE_BUTTON_Y;
@@ -625,11 +616,20 @@ impl Hud {
             if h.catch_all || h.title.is_empty() {
                 None
             } else {
-                Some((h.x, h.y, h.w, h.h))
+                let edge = match h.kind {
+                    HitKind::Build { .. } | HitKind::Support { .. } => Some(sidebar_ink(self.side)),
+                    HitKind::Consume | HitKind::Radar => None,
+                    _ => Some(COLOR_HOVER),
+                };
+                Some((h.x, h.y, h.w, h.h, edge))
             }
         });
-        if let Some((hx, hy, hw, hh)) = tip_geom {
-            c.outline(hx, hy, hw, hh, COLOR_HOVER);
+        if let Some((hx, hy, hw, hh, edge)) = tip_geom {
+            // Paint the rim over the clock, dim mask and count plates. Only the
+            // control that would receive this click should light up.
+            if let Some(ink) = edge {
+                c.outline(hx, hy, hw, hh, ink);
+            }
             self.update_hover_tip(c, input.hover, hx, hy, hw, hh);
         } else {
             self.clear_hover_tip_state();
@@ -660,8 +660,6 @@ impl Hud {
         cam: &mut (i32, i32),
     ) -> Option<Request> {
         input.hover = (x, y);
-        self.hide_tip_on_click();
-
         if self.menu {
             if !self
                 .hits
@@ -670,17 +668,11 @@ impl Hud {
             {
                 self.rebuild_menu_hits(*speed);
             }
-            if let Some(hit) = self.hit_at(x, y).cloned() {
-                return self.handle_hit(&hit, state, input, speed, land, cam, x, y);
-            }
-            return None;
-        }
-
-        if self.hits.is_empty() {
+        } else if self.hits.is_empty() {
             self.seed_contract_hits();
         }
 
-        let hit = self.hit_at(x, y).cloned()?;
+        let hit = self.clicked_hit(x, y)?;
         self.handle_hit(&hit, state, input, speed, land, cam, x, y)
     }
 
@@ -722,7 +714,7 @@ impl Hud {
         if self.hits.is_empty() {
             self.seed_contract_hits();
         }
-        let hit = self.hit_at(x, y).cloned()?;
+        let hit = self.clicked_hit(x, y)?;
         let HitKind::Build { .. } = hit.kind else {
             return None;
         };
@@ -833,6 +825,9 @@ impl Hud {
                 None
             }
             HitKind::Radar => {
+                if !self.radar_cover.live() || self.radar_signal == Some(false) {
+                    return None;
+                }
                 let lx = x - hit.x;
                 let ly = y - hit.y;
                 if let Some((cx, cy)) = land.pick_radar_cell(lx, ly, hit.w, hit.h) {
@@ -967,6 +962,15 @@ impl Hud {
             "side": self.side,
             "ready_label": ready_label,
             "hold_label": hold_label,
+            "radar": {
+                "frame": self.radar_cover.frame,
+                "transitioning": self.radar_cover.transitioning(),
+                "live": self.radar_cover.live()
+            },
+            "power": {
+                "red_yellow_green": self.power_meter.counts(),
+                "highlighted": self.power_meter.highlighted
+            },
             "cards": cards,
             "tip": self.tip,
             "tip_bounds": self.tip_bounds.map(|(x, y, w, h)| vec![x, y, w, h])
@@ -977,8 +981,8 @@ impl Hud {
         self.hits.push(hit);
     }
 
-    fn tip_now(&self) -> Instant {
-        self.tip_clock.unwrap_or_else(Instant::now)
+    fn ui_now(&self) -> Instant {
+        self.ui_clock.unwrap_or_else(Instant::now)
     }
 
     fn clear_hover_tip_state(&mut self) {
@@ -991,11 +995,19 @@ impl Hud {
         self.tip_suppress = false;
     }
 
-    fn hide_tip_on_click(&mut self) {
+    // A move and button press can arrive between presentations. Anchor dismissal
+    // to the clicked control so the next draw doesn't rearm its tooltip.
+    fn clicked_hit(&mut self, x: i32, y: i32) -> Option<HitRegion> {
+        let hit = self.hit_at(x, y).cloned();
         self.tip.clear();
         self.tip_bounds = None;
         self.tip_shown_at = None;
+        self.tip_last_pos = Some((x, y));
+        if let Some(h) = hit.as_ref().filter(|h| !tip_hover_matches(&self.tip_hover_id, h)) {
+            self.tip_hover_id = tip_hover_id_from(h);
+        }
         self.tip_suppress = true;
+        hit
     }
 
     fn update_hover_tip(
@@ -1007,7 +1019,7 @@ impl Hud {
         hw: i32,
         hh: i32,
     ) {
-        let now = self.tip_now();
+        let now = self.ui_now();
         let moved = self.tip_last_pos != Some(hover);
         let (key_changed, new_id) = match self.hit_at(hover.0, hover.1) {
             Some(h) if !h.catch_all && !h.title.is_empty() => {
@@ -1074,7 +1086,7 @@ impl Hud {
         if let Some(title) = title_update {
             self.tip = title;
         }
-        self.tip_bounds = Some(draw_hover_tip(c, &self.tip, hx, hy, hw, hh));
+        self.tip_bounds = Some(draw_hover_tip(c, &self.tip, hx, hy, hw, hh, sidebar_ink(self.side)));
     }
 
     fn hit_at(&self, x: i32, y: i32) -> Option<&HitRegion> {
@@ -1099,12 +1111,19 @@ impl Hud {
         if self.assets.is_some() {
             return;
         }
+        self.load_assets(lib, load_ini_chain(lib, lib.rules_ini_names()));
+    }
+
+    pub(crate) fn load_assets(&mut self, lib: &Library, rules_ini: Ini) {
+        self.radar_cover = RadarCover::default();
+        self.radar_sources = RadarSources::default();
+        self.power_meter = PowerMeter::default();
+        self.radar_shroud.clear();
         let sidebar_pal = load_pal(lib, "sidebar.pal");
         let cameo_pal = load_pal(lib, "cameo.pal");
         let radar_pal = load_pal(lib, "radaryuri.pal");
         // Profile owns classic/md priority; missing names fall through the chain.
         let art_ini = load_ini_chain(lib, lib.art_ini_names());
-        let rules_ini = load_ini_chain(lib, lib.rules_ini_names());
         let csf = load_hud_csf(lib);
         let ready_label = cameo_status_word(Some(&csf), "TXT_READY", "READY");
         let hold_label = cameo_status_word(Some(&csf), "TXT_HOLD", "HOLD");
@@ -1129,6 +1148,7 @@ impl Hud {
         }
         self.assets = Some(HudAssets {
             cameo_pal,
+            unavailable: load_slot_mask(lib),
             sheets,
             cameos: HashMap::new(),
             cameo_order: Vec::new(),
@@ -1172,13 +1192,6 @@ impl Hud {
         if let Some(img) = art.frames.get(frame).or_else(|| art.frames.first()) {
             c.blit(img, x, y);
         }
-    }
-
-    fn online_radar_frame(&self, name: &str) -> usize {
-        let Some(art) = self.sheet(name).or_else(|| self.sheet("radar.shp")) else {
-            return 0;
-        };
-        art.frames.len().saturating_sub(1)
     }
 
     fn cameo_cell_size(&self) -> (i32, i32) {
@@ -1228,6 +1241,18 @@ impl Hud {
         self.support_keys.clear();
         self.support_keys
             .extend(support.iter().map(|s| s.key.clone()));
+        // Keep original indices for input dispatch, even when a shorter
+        // recharge moves a later registration to the front of the strip.
+        self.support_order.clear();
+        self.support_order.extend(0..support.len());
+        let assets = self.assets.as_ref();
+        self.support_order.sort_by_cached_key(|&index| {
+            let item = &support[index];
+            let name = assets.map(|a| {
+                support_display_name(Some(&a.rules_ini), Some(&a.csf), &item.key)
+            }).unwrap_or_else(|| item.key.clone());
+            (item.total, name.encode_utf16().collect::<Vec<_>>(), std::cmp::Reverse(index))
+        });
     }
 
     fn draw_fallback_strip(&mut self, c: &mut Canvas) {
@@ -1260,70 +1285,30 @@ impl Hud {
         c.text(&clock, clock_x, mid_y, 12, COLOR_GOLD);
     }
 
-    fn draw_power_column(&self, c: &mut Canvas, x: i32, y: i32, column_h: i32, power: &Power) {
-        let Some(art) = self.sheet("powerp.shp") else {
+    fn draw_power_column(
+        &mut self,
+        c: &mut Canvas,
+        (x, y, height): (i32, i32, i32),
+        power: &Power,
+        hover: (i32, i32),
+        now: Instant,
+    ) {
+        let Some(assets) = self.assets.as_ref() else { return };
+        let Some(art) = assets.sheets.get("powerp.shp") else {
             let label = format!("PWR {}/{}", power.output, power.drain);
-            c.text(&label, x, y + column_h.max(0) / 2, 10, COLOR_GOLD);
+            c.text(&label, x, y + height.max(0) / 2, 10, COLOR_GOLD);
             return;
         };
-        let pip_h = art.h.max(1);
-        let spacing = pip_h + 1;
-        let height = column_h.max(pip_h);
-        if let Some(img) = art.frames.first() {
-            let mut py = height - pip_h;
-            loop {
-                c.blit(img, x, y + py);
-                if py <= 0 {
-                    break;
-                }
-                py = (py - pip_h).max(0);
-            }
-        }
-        let max_power = power.output.max(power.drain).max(0);
-        if max_power <= 0 {
+        if height <= 0 || art.frames.is_empty() {
             return;
         }
-        let power_fraction = (power.drain as f64 / max_power as f64).clamp(0.0, 1.0);
-        let yellow_fraction =
-            ((power.output - power.drain).clamp(0, 100) as f64 / max_power as f64).clamp(0.0, 1.0);
-        let used = compute_power_bar_height(max_power, height);
-        let red_count = ((power_fraction * used as f64) / spacing as f64)
-            .floor()
-            .max(1.0) as i32;
-        let yellow_count = ((yellow_fraction * used as f64) / spacing as f64).floor() as i32;
-        let green_count = (((1.0 - power_fraction - yellow_fraction).max(0.0) * used as f64)
-            / spacing as f64)
-            .floor() as i32;
-        let green_frame = 1.min(art.frames.len().saturating_sub(1));
-        let yellow_frame = 2.min(art.frames.len().saturating_sub(1));
-        let red_frame = 3.min(art.frames.len().saturating_sub(1));
-        let mut target_y = height - pip_h;
-        for _ in 0..red_count {
-            if target_y < 0 {
-                break;
-            }
-            if let Some(img) = art.frames.get(red_frame) {
-                c.blit(img, x, y + target_y);
-            }
-            target_y -= spacing;
-        }
-        for _ in 0..yellow_count {
-            if target_y < 0 {
-                break;
-            }
-            if let Some(img) = art.frames.get(yellow_frame) {
-                c.blit(img, x, y + target_y);
-            }
-            target_y -= spacing;
-        }
-        for _ in 0..green_count {
-            if target_y < 0 {
-                break;
-            }
-            if let Some(img) = art.frames.get(green_frame) {
-                c.blit(img, x, y + target_y);
-            }
-            target_y -= spacing;
+        self.power_meter.update(power, height, art.h.max(1), now);
+        self.power_meter.draw(c, art, x, y, height);
+        let w = art.w;
+        if point_in_box(hover, (x, y, w, height)) {
+            let format = assets.csf.get("txt_power_drain").map(String::as_str);
+            let title = power_title(format, power);
+            self.push_hit(region(x, y, w, height, HitKind::Consume, "", &title));
         }
     }
 
@@ -1390,11 +1375,13 @@ impl Hud {
         for slot in 0..slots {
             let col = (slot % CAMEO_COLUMNS) as i32;
             let row = (slot / CAMEO_COLUMNS) as i32;
-            let x = origin_x + (CAMEO_COLUMN_GAP + cw) * col;
+            let x = origin_x + (CAMEO_COLUMN_GAP + i32::from(self.side != 0) + cw) * col;
             let y = origin_y + (CAMEO_ROW_GAP + ch) * row;
+            let cell = CameoSlot { x, y, w: cw, h: ch, side: self.side };
             let index = self.page_offset + slot;
             if index < support_items.len() {
-                self.paint_support_slot(c, lib, x, y, cw, ch, index, &support_items[index]);
+                let key = self.support_order[index];
+                self.paint_support_slot(c, lib, cell, key, &support_items[key]);
                 continue;
             }
             let Some(item) = items.get(index - support_items.len()) else {
@@ -1415,30 +1402,24 @@ impl Hud {
             let is_head = overlay.is_head;
             let paused = overlay.paused;
             let queued_count = overlay.queued_count;
-            let head_ref = overlay.head;
-            let head_busy = is_head && head_ref.map(|h| !h.ready).unwrap_or(false);
-            // Queue head already uses the clock; skip a second disabled dim pass.
-            if !item.enabled && !head_busy {
-                c.rect(x, y, cw, ch, COLOR_DISABLED);
-            }
-            if is_head {
-                if let Some(h) = head_ref {
-                    if !h.ready {
-                        self.blit_cameo_clock(c, x, y, h.remaining, h.total);
-                    }
-                    // READY / HOLD sit above the clock overlay (language-table words).
-                    if h.ready {
-                        draw_ready_label(c, &ready_word, x, y, cw);
-                    } else if paused {
-                        draw_hold_label(c, &hold_word, x, y, cw, ch, queued_count);
-                    }
+            let ready = overlay.head.is_some_and(|h| h.ready);
+            // The linked factory owns this slot until placement or delivery.
+            // Disabled neighbours use the original mask, never the ready item.
+            if !is_head && !item.enabled {
+                if let Some(mask) = self.assets.as_ref().and_then(|a| a.unavailable.as_ref()) {
+                    c.blit(mask, x, y);
                 }
             }
-            if show_cameo_quantity(queued_count, is_head) {
-                let q = format!("{}", queued_count.min(99));
-                draw_quantity_label(c, &q, x, y, cw);
+            if let Some(h) = overlay.head.filter(|h| !h.ready) {
+                self.blit_cameo_clock(c, x, y, h.remaining, h.total);
             }
-            let ready = is_head && head_ref.map(|h| h.ready).unwrap_or(false);
+            let status = if ready {
+                Some(ready_word.as_str())
+            } else {
+                paused.then_some(hold_word.as_str())
+            };
+            let count = show_cameo_quantity(queued_count, is_head).then_some(queued_count);
+            cell.badges(c, status, count);
             // Tip uses tech unlock, not queue-busy `enabled` (busy unlocked must not say 未解锁).
             let title = {
                 let localized = self
@@ -1457,7 +1438,7 @@ impl Hud {
                 h: ch,
                 kind: HitKind::Build {
                     ready,
-                    paused: is_head && paused,
+                    paused,
                     is_head,
                     queued: queued_count > 0,
                     quantity: queued_count,
@@ -1470,46 +1451,15 @@ impl Hud {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn draw_support_cameos(
-        &mut self,
-        c: &mut Canvas,
-        lib: &Library,
-        origin_x: i32,
-        origin_y: i32,
-        slots: usize,
-        cw: i32,
-        ch: i32,
-        support: &[SupportView],
-    ) {
-        self.page_offset =
-            clamp_cameo_page_offset(self.page_offset, support.len(), slots, CAMEO_COLUMNS);
-        for slot in 0..slots {
-            let col = (slot % CAMEO_COLUMNS) as i32;
-            let row = (slot / CAMEO_COLUMNS) as i32;
-            let x = origin_x + (CAMEO_COLUMN_GAP + cw) * col;
-            let y = origin_y + (CAMEO_ROW_GAP + ch) * row;
-            let index = self.page_offset + slot;
-            if let Some(item) = support.get(index) {
-                self.paint_support_slot(c, lib, x, y, cw, ch, index, item);
-            } else {
-                self.push_hit(region(x, y, cw, ch, HitKind::Consume, "", ""));
-            }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
     fn paint_support_slot(
         &mut self,
         c: &mut Canvas,
         lib: &Library,
-        x: i32,
-        y: i32,
-        cw: i32,
-        ch: i32,
+        cell: CameoSlot,
         index: usize,
         item: &SupportView,
     ) {
+        let CameoSlot { x, y, w: cw, h: ch, .. } = cell;
         self.blit_cameo_or_label(c, lib, &item.icon, x, y, cw, ch);
         if !item.ready {
             self.blit_cameo_clock(c, x, y, item.remaining, item.total);
@@ -1517,9 +1467,9 @@ impl Hud {
         let (ready_word, hold_word) = self.cameo_status_labels();
         // READY / HOLD sit above the clock overlay (same rule as production).
         if item.ready {
-            draw_ready_label(c, &ready_word, x, y, cw);
+            cell.badges(c, Some(&ready_word), None);
         } else if item.paused {
-            draw_hold_label(c, &hold_word, x, y, cw, ch, 1);
+            cell.badges(c, Some(&hold_word), None);
         }
         let title = {
             let (rules, csf) = self
@@ -1564,16 +1514,6 @@ impl Hud {
         }
         if let Some(img) = art.frames.get(frame) {
             c.blit(img, x, y);
-        }
-    }
-
-    fn draw_empty_slots(&mut self, origin_x: i32, origin_y: i32, slots: usize, cw: i32, ch: i32) {
-        for slot in 0..slots {
-            let col = (slot % CAMEO_COLUMNS) as i32;
-            let row = (slot / CAMEO_COLUMNS) as i32;
-            let x = origin_x + (CAMEO_COLUMN_GAP + cw) * col;
-            let y = origin_y + (CAMEO_ROW_GAP + ch) * row;
-            self.push_hit(region(x, y, cw, ch, HitKind::Consume, "", ""));
         }
     }
 
@@ -1766,9 +1706,13 @@ impl Hud {
         // Rewind clears alerts and restores lower cue-seq consumption.
         if self.radar_events.note_tick(tick) {
             self.last_cue_seq = 0;
+            self.radar_cover = RadarCover::default();
+            self.power_meter = PowerMeter::default();
+            self.radar_shroud.clear();
         }
         let Some(mission) = mission else {
             self.radar_events.clear();
+            self.radar_events.note_tick(tick);
             self.last_cue_seq = 0;
             return;
         };
@@ -1865,61 +1809,56 @@ fn draw_cameo_placeholder(c: &mut Canvas, type_id: &str, x: i32, y: i32, cw: i32
     );
 }
 
-/// Semi-transparent plate + localized word via the shared menu font (CJK-capable).
-fn draw_cameo_badge(c: &mut Canvas, label: &str, tx: i32, ty: i32) {
-    let size = CAMEO_BADGE_SIZE;
-    let tw = text_width(label, size).max(1);
-    let th = size as i32;
-    const PAD_L: i32 = 2;
-    const PAD_R: i32 = 4;
-    const PAD_T: i32 = 2;
-    const PAD_B: i32 = 2;
-    c.rect(
-        tx - PAD_L,
-        ty - PAD_T,
-        tw + PAD_L + PAD_R,
-        th + PAD_T + PAD_B,
-        COLOR_BADGE_BG,
-    );
-    crate::menu::font::label(
-        c,
-        label,
-        tx,
-        ty,
-        tw + PAD_R,
-        size,
-        false,
-        COLOR_GOLD,
-    );
+fn sidebar_ink(side: u8) -> [u8; 4] {
+    if side == 0 {
+        [164, 210, 255, 255]
+    } else {
+        [255, 255, 0, 255]
+    }
 }
 
-/// READY badge: top-center inside the cameo cell.
-fn draw_ready_label(c: &mut Canvas, label: &str, x: i32, y: i32, cw: i32) {
-    let tw = text_width(label, CAMEO_BADGE_SIZE);
-    let (ox, oy) = ready_label_offset(cw, tw);
-    draw_cameo_badge(c, label, x + ox, y + oy);
-}
-
-/// HOLD marker for a paused queue head; top-left when quantity > 1, else top-center.
-fn draw_hold_label(
-    c: &mut Canvas,
-    label: &str,
+#[derive(Clone, Copy)]
+struct CameoSlot {
     x: i32,
     y: i32,
-    cw: i32,
-    ch: i32,
-    quantity: usize,
-) {
-    let tw = text_width(label, CAMEO_BADGE_SIZE);
-    let (ox, oy) = hold_label_offset(cw, ch, tw, CAMEO_BADGE_SIZE as i32, quantity);
-    draw_cameo_badge(c, label, x + ox, y + oy);
+    w: i32,
+    h: i32,
+    side: u8,
 }
 
-/// Top-right quantity with the same translucent plate as READY / HOLD.
-fn draw_quantity_label(c: &mut Canvas, label: &str, x: i32, y: i32, cw: i32) {
-    let tw = text_width(label, CAMEO_BADGE_SIZE);
-    let (ox, oy) = quantity_label_offset(cw, tw);
-    draw_cameo_badge(c, label, x + ox, y + oy);
+impl CameoSlot {
+    fn label_width(&self, label: &str) -> i32 {
+        crate::menu::font::line_width(label, CAMEO_BADGE_SIZE).min((self.w - 4).max(0))
+    }
+
+    fn badges(&self, c: &mut Canvas, status: Option<&str>, count: Option<usize>) {
+        let count_x = count.map(|n| {
+            let label = n.to_string();
+            let width = self.label_width(&label);
+            let (ox, oy) = quantity_label_offset(self.w, width);
+            self.badge(c, &label, width, ox, oy);
+            ox
+        });
+        if let Some(label) = status {
+            let width = self.label_width(label);
+            let (ox, oy) =
+                status_label_offset(self.w, self.h, width, CAMEO_BADGE_SIZE as i32, count_x);
+            let available = count_x.filter(|_| oy == 1).map_or(width, |x| x - ox - 4);
+            if available > 0 {
+                self.badge(c, label, width.min(available), ox, oy);
+            }
+        }
+    }
+
+    fn badge(&self, c: &mut Canvas, label: &str, tw: i32, ox: i32, oy: i32) {
+        let tx = self.x + ox;
+        let ty = self.y + oy;
+        let size = CAMEO_BADGE_SIZE;
+        let left = (ox - 2).max(0);
+        let right = (ox + tw + 2).min(self.w);
+        c.rect(self.x + left, ty - 1, right - left, size as i32 + 2, [0, 0, 0, 175]);
+        crate::menu::font::label(c, label, tx, ty, tw, size, false, sidebar_ink(self.side));
+    }
 }
 
 /// CJK-capable tip beside the hovered control (battle side), never covering the card.
@@ -1931,13 +1870,14 @@ fn draw_hover_tip(
     hit_y: i32,
     hit_w: i32,
     hit_h: i32,
+    ink: [u8; 4],
 ) -> (i32, i32, i32, i32) {
     let max_text_w = hover_tip_text_max_w(hit_x, BATTLE_W);
     let (cw, ch) = crate::menu::font::measure_wrap(tip, max_text_w, TIP_FONT_SIZE);
     let (x, y, w, h) = hover_tip_box(hit_x, hit_y, hit_w, hit_h, cw, ch, BATTLE_W, CANVAS_H);
     c.labels.cover(x, y, w, h, c.w as i32);
-    c.rect(x, y, w, h, COLOR_PANEL);
-    c.outline(x, y, w, h, COLOR_PANEL_EDGE);
+    c.rect(x, y, w, h, [0, 0, 0, 255]);
+    c.outline(x, y, w, h, ink);
     let text_w = (w - TIP_PAD_X * 2).max(1);
     let text_h = (h - TIP_PAD_Y * 2).max(1);
     crate::menu::font::label_wrap(
@@ -1948,7 +1888,7 @@ fn draw_hover_tip(
         text_w,
         text_h,
         TIP_FONT_SIZE,
-        COLOR_GOLD,
+        ink,
     );
     (x, y, w, h)
 }
@@ -2167,13 +2107,6 @@ fn truncate_label(s: &str, max: usize) -> String {
     }
 }
 
-fn compute_power_bar_height(power: i32, height: i32) -> i32 {
-    let p = power.max(100) as f64;
-    let t = ((p / 100.0 + 5.0) / 5e7_f64).log10() / (p / 100.0 + 3.0) + 2.0;
-    let t = (t / 2.0).clamp(0.0, 1.0);
-    (t * height as f64) as i32
-}
-
 fn load_pal(lib: &Library, name: &str) -> Option<Palette> {
     if !lib.has(name) {
         return None;
@@ -2231,6 +2164,45 @@ fn load_ini_chain(lib: &Library, names: &[&str]) -> Ini {
         }
     }
     Ini::default()
+}
+
+fn load_slot_mask(lib: &Library) -> Option<Image> {
+    if !lib.has("darken.shp") {
+        return None;
+    }
+    let bytes = lib.read("darken.shp").ok()?;
+    let shp = Shp::parse(&bytes).ok()?;
+    let fr = shp.frame(0).ok()?;
+    Some(slot_mask(&fr))
+}
+
+fn slot_mask(frame: &rera21_assets::shp::Frame) -> Image {
+    let w = CAMEO_FALLBACK_W as usize;
+    let h = CAMEO_FALLBACK_H as usize;
+    let mut pixels = vec![0u8; w * h * 4];
+
+    let fx = frame.x;
+    let fy = frame.y;
+    let fw = frame.width as i32;
+    let fh = frame.height as i32;
+
+    for sy in 0..h as i32 {
+        let fy_src = sy - fy;
+        if fy_src < 0 || fy_src >= fh {
+            continue;
+        }
+        for sx in 0..w as i32 {
+            let fx_src = sx - fx;
+            if fx_src < 0 || fx_src >= fw {
+                continue;
+            }
+            let idx = (fy_src * fw + fx_src) as usize;
+            if frame.pixels.get(idx).is_some_and(|&index| index != 0) {
+                pixels[(sy as usize * w + sx as usize) * 4 + 3] = 128;
+            }
+        }
+    }
+    Image::new(w, h, pixels)
 }
 
 fn load_shp_art(lib: &Library, name: &str, pal: Option<&Palette>) -> Option<ShpArt> {
@@ -2363,14 +2335,14 @@ mod tests {
         input: &Input,
         land: &Terrain,
     ) {
-        let t0 = hud.tip_clock.unwrap_or_else(Instant::now);
-        hud.tip_clock = Some(t0);
+        let t0 = hud.ui_clock.unwrap_or_else(Instant::now);
+        hud.ui_clock = Some(t0);
         hud.draw(canvas, lib, state, input, 4, land, (0, 0));
         assert!(
             hud.tip.is_empty(),
             "tip must stay hidden during the 1s delay"
         );
-        hud.tip_clock = Some(t0 + TIP_SHOW_DELAY);
+        hud.ui_clock = Some(t0 + TIP_SHOW_DELAY);
         *canvas = Canvas::new();
         hud.draw(canvas, lib, state, input, 4, land, (0, 0));
     }
@@ -3106,7 +3078,7 @@ mod tests {
             [48, 140, 48, 255],
             "opening without radar must not show a bright live map"
         );
-        assert!(!radar_display_online(
+        assert!(!RadarSources::default().online(
             &[],
             &Power {
                 output: 200,
@@ -3115,6 +3087,48 @@ mod tests {
             &Ini::default()
         ));
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn radar_transition_paints_intermediate_art_before_accepting_clicks() {
+        let (root, _) = test_lib();
+        let off = vec![1u8; 168 * 110];
+        let middle = vec![2u8; 168 * 110];
+        let on = vec![3u8; 168 * 110];
+        write_bytes(&root.join("radar.shp"), &raw_shp(168, 110, &[&off, &middle, &on]));
+        let mut pal = solid_pal();
+        pal[6..12].copy_from_slice(&[8, 16, 24, 32, 40, 48]);
+        write_bytes(&root.join("sidebar.pal"), &pal);
+        let lib = Library::open(std::slice::from_ref(&root), "ra2").expect("reopen");
+        let land = empty_land(&lib);
+        let mut state = state_with(0, 10, Vec::new());
+        let mut hud = Hud::default();
+        let input = Input::default();
+        let mut canvas = Canvas::new();
+        let now = Instant::now();
+        let x = SIDEBAR_X + 80;
+        let y = CREDITS_FALLBACK_H + 32 + 50;
+        let mut paint = |hud: &mut Hud, state: &BattleResponse, ms, speed| {
+            hud.ui_clock = Some(now + Duration::from_millis(ms));
+            hud.draw(&mut canvas, &lib, state, &input, speed, &land, (0, 0));
+            let hit = hud.hit_at(x, y).expect("radar region");
+            (sample_rgba(&canvas, x, y), hit.kind)
+        };
+        hud.set_radar_signal(Some(false));
+        assert_eq!(paint(&mut hud, &state, 0, 6), ([252, 224, 80, 255], HitKind::Consume));
+        // The session can grant free radar without a local radar structure.
+        hud.set_radar_signal(Some(true));
+        assert_eq!(paint(&mut hud, &state, 1, 6).1, HitKind::Consume);
+        assert_eq!(paint(&mut hud, &state, 35, 9), ([32, 64, 96, 255], HitKind::Consume));
+        assert_eq!(paint(&mut hud, &state, 100, 9), ([128, 160, 192, 255], HitKind::Consume));
+        assert_eq!(paint(&mut hud, &state, 101, 6), ([0, 0, 0, 255], HitKind::Radar));
+        if let BattleResponse::State { mission, .. } = &mut state {
+            *mission = Some(Box::new(mission_radar_offline(true)));
+        }
+        assert_eq!(paint(&mut hud, &state, 102, 6).1, HitKind::Consume);
+        assert_eq!(paint(&mut hud, &state, 136, 6), ([32, 64, 96, 255], HitKind::Consume));
+        assert_eq!(paint(&mut hud, &state, 202, 6), ([252, 224, 80, 255], HitKind::Consume));
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -3167,7 +3181,7 @@ mod tests {
 
         // Low power: building present but not live.
         let rules = Ini::default();
-        assert!(!radar_display_online(
+        assert!(!RadarSources::default().online(
             &[radar_building_unit()],
             &Power {
                 output: 10,
@@ -3175,7 +3189,7 @@ mod tests {
             },
             &rules
         ));
-        assert!(radar_display_online(
+        assert!(RadarSources::default().online(
             &[radar_building_unit()],
             &Power {
                 output: 200,
@@ -3685,8 +3699,12 @@ mod tests {
             "cameo center must hit the in-progress Build card"
         );
 
-        // Right-click in-progress head → pause.
+        // Move onto a shown tooltip and right-click between two presentations.
+        input.hover = (x + 1, y);
+        settle_hover_tip(&mut hud, &mut canvas, &lib, &state, &input, &land);
+        assert!(!hud.tip.is_empty());
         let pause = hud.right_click(x, y, &state, false, &mut input);
+        assert!(hud.tip.is_empty() && hud.tip_bounds.is_none());
         assert!(matches!(
             pause,
             Some(Request::PauseBuild { type_id }) if same_type_id(&type_id, "GAPOWR")
@@ -3727,7 +3745,11 @@ mod tests {
                 .into_boxed_slice(),
             );
         }
+        assert!(hud.right_click(x, y, &state, false, &mut input).is_none());
         hud.draw(&mut canvas, &lib, &state, &input, speed, &land, cam);
+        hud.ui_clock = Some(hud.ui_now() + TIP_SHOW_DELAY);
+        hud.draw(&mut canvas, &lib, &state, &input, speed, &land, cam);
+        assert!(hud.tip.is_empty(), "pause stays quiet until the pointer moves");
         let resume = hud.click(x, y, &state, &mut input, &mut speed, &land, &mut cam);
         assert!(matches!(
             resume,
@@ -4096,6 +4118,21 @@ mod tests {
     }
 
     #[test]
+    fn slot_mask_clips_offset_and_preserves_transparent_indices() {
+        let mut frame = rera21_assets::shp::Frame {
+            x: -2, y: 1, width: 4, height: 2, pixels: vec![0, 1, 2, 0, 4, 5, 0, 7],
+        };
+        let img = slot_mask(&frame);
+        assert_eq!((img.w, img.h), (60, 48));
+        assert_eq!(&img.pixels[240..248], &[0, 0, 0, 128, 0, 0, 0, 0]);
+        assert_eq!(&img.pixels[480..488], &[0, 0, 0, 0, 0, 0, 0, 128]);
+        frame.x = 59;
+        frame.y = 47;
+        frame.pixels[0] = 1;
+        assert_eq!(slot_mask(&frame).pixels.iter().filter(|&&v| v != 0).count(), 1);
+    }
+
+    #[test]
     fn cameo_clock_frame_integer_progress_edges() {
         // n=8 → span=7; progress 0 → frame 1; mid; near-complete; ready callers skip draw.
         assert_eq!(cameo_clock_frame(10, 10, 8), 1);
@@ -4447,6 +4484,19 @@ mod tests {
     }
 
     #[test]
+    fn support_recharge_order_preserves_original_click_indices() {
+        let mut hud = Hud::default();
+        let support = [
+            support_view("Longest", "A", 0, 9000, true, false),
+            support_view("Short", "B", 0, 4500, true, false),
+            support_view("Another", "C", 0, 4500, true, false),
+        ];
+        hud.sync_support_cache(&support);
+        assert_eq!(hud.support_order, [2, 1, 0]);
+        assert_eq!(hud.support_keys, ["Longest", "Short", "Another"]);
+    }
+
+    #[test]
     fn support_ready_hit_arms_mode_unready_and_paused_block() {
         let (root, lib) = test_lib();
         let land = empty_land(&lib);
@@ -4472,7 +4522,7 @@ mod tests {
         let mut canvas = Canvas::new();
         hud.draw(&mut canvas, &lib, &state, &input, speed, &land, cam);
 
-        // First support icon is ParaDrop at list index 0.
+        // Sorting changes visual order only. List indices remain the dispatch keys.
         let ready = support_hit_for(&hud, "ParaDrop");
         assert!(matches!(
             ready.kind,
@@ -4753,6 +4803,60 @@ mod tests {
             };
         }
         state
+    }
+
+    #[test]
+    fn hovered_queue_rim_survives_progress_dimming_and_badges() {
+        let (root, _) = test_lib();
+        let pixels = [1u8; 60 * 48];
+        write_bytes(&root.join("darken.shp"), &raw_shp(60, 48, &[&pixels]));
+        write_bytes(&root.join("gclock2.shp"), &raw_shp(60, 48, &[&pixels, &pixels]));
+        let lib = Library::open(std::slice::from_ref(&root), "ra2").expect("reopen");
+        let land = empty_land(&lib);
+        let mut items = vec!["MTNK".to_owned(); 12];
+        items.push("HTNK".into());
+        let state = state_with_queues(
+            vec![vehicle_card("MTNK", false), vehicle_card("HTNK", false)],
+            None,
+            vec![QueueView {
+                tab: TAB_VEHICLE,
+                head: head_current("MTNK", 5, 10, false),
+                paused: true,
+                items,
+            }],
+        );
+        let mut hud = Hud {
+            active_tab: TAB_VEHICLE,
+            catalog_tab_ready: true,
+            ..Hud::default()
+        };
+        let mut input = Input::default();
+        let mut canvas = Canvas::new();
+        hud.draw(&mut canvas, &lib, &state, &input, 4, &land, (0, 0));
+        let head = find_build_hit(&hud, "MTNK");
+        let tail = find_build_hit(&hud, "HTNK");
+        assert!(matches!(head.kind, HitKind::Build { paused: true, quantity: 12, .. }));
+        assert!(matches!(tail.kind, HitKind::Build { paused: false, quantity: 1, .. }));
+        assert_eq!(
+            sample_rgba(&canvas, head.x + 40, head.y + 36),
+            expected_half_blend_on_opaque([26, 26, 24], [252, 224, 80])
+        );
+        assert_eq!(sample_rgba(&canvas, tail.x + 40, tail.y + 36), [12, 12, 11, 255]);
+        for card in [&head, &tail] {
+            input.hover = (card.x + 30, card.y + 24);
+            hud.draw(&mut canvas, &lib, &state, &input, 4, &land, (0, 0));
+            assert!(hud.tip.is_empty());
+            let ink = sidebar_ink(hud.side);
+            for dx in 0..card.w {
+                assert_eq!(sample_rgba(&canvas, card.x + dx, card.y), ink);
+                assert_eq!(sample_rgba(&canvas, card.x + dx, card.y + card.h - 1), ink);
+            }
+            for dy in 0..card.h {
+                assert_eq!(sample_rgba(&canvas, card.x, card.y + dy), ink);
+                assert_eq!(sample_rgba(&canvas, card.x + card.w - 1, card.y + dy), ink);
+            }
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -5337,8 +5441,9 @@ mod tests {
         ));
         assert!(show_cameo_quantity(3, true));
         let tw = text_width("HOLD", 10);
-        let (ox, oy) = hold_label_offset(mtnk.w, mtnk.h, tw, 10, 3);
-        assert_eq!((ox, oy), (1, 1), "paused + quantity keeps HOLD top-left");
+        let count_x = quantity_label_offset(mtnk.w, text_width("3", 10)).0;
+        let (ox, oy) = status_label_offset(mtnk.w, mtnk.h, tw, 10, Some(count_x));
+        assert_eq!((ox, oy), (2, 1), "paused + quantity keeps HOLD top-left");
 
         if let Some(assets) = hud.assets.as_mut() {
             assets.csf.insert("name:mtnk".into(), "灰熊坦克".into());
@@ -5691,13 +5796,13 @@ mod tests {
         let hold = support_hit_for(&hud, "S1");
         input.hover = (hold.x + 2, hold.y + 2);
         let t0 = Instant::now();
-        hud.tip_clock = Some(t0);
+        hud.ui_clock = Some(t0);
         canvas = Canvas::new();
         hud.draw(&mut canvas, &lib, &state, &input, 4, &land, (0, 0));
         assert!(hud.tip.is_empty());
         assert!(hud.tip_bounds.is_none());
 
-        hud.tip_clock = Some(t0 + TIP_SHOW_DELAY);
+        hud.ui_clock = Some(t0 + TIP_SHOW_DELAY);
         canvas = Canvas::new();
         hud.draw(&mut canvas, &lib, &state, &input, 4, &land, (0, 0));
         assert!(hud.tip.contains("HOLD"));
@@ -5718,19 +5823,19 @@ mod tests {
         hud.draw(&mut canvas, &lib, &state, &input, 4, &land, (0, 0));
         assert!(hud.tip.is_empty(), "pointer move must hide and retime");
 
-        hud.tip_clock = Some(t0 + TIP_SHOW_DELAY + Duration::from_millis(500));
+        hud.ui_clock = Some(t0 + TIP_SHOW_DELAY + Duration::from_millis(500));
         canvas = Canvas::new();
         hud.draw(&mut canvas, &lib, &state, &input, 4, &land, (0, 0));
         assert!(hud.tip.is_empty(), "retime still inside 1s delay");
 
-        hud.tip_clock = Some(t0 + TIP_SHOW_DELAY * 2);
+        hud.ui_clock = Some(t0 + TIP_SHOW_DELAY * 2);
         canvas = Canvas::new();
         hud.draw(&mut canvas, &lib, &state, &input, 4, &land, (0, 0));
         assert!(!hud.tip.is_empty());
 
         // 10s auto-hide from show time.
         let shown = hud.tip_shown_at.expect("shown");
-        hud.tip_clock = Some(shown + TIP_HIDE_AFTER);
+        hud.ui_clock = Some(shown + TIP_HIDE_AFTER);
         canvas = Canvas::new();
         hud.draw(&mut canvas, &lib, &state, &input, 4, &land, (0, 0));
         assert!(hud.tip.is_empty());
@@ -5739,7 +5844,7 @@ mod tests {
 
         // Click hide while tip is visible again.
         input.hover = (hold.x + 4, hold.y + 2);
-        hud.tip_clock = Some(shown + TIP_HIDE_AFTER + Duration::from_millis(10));
+        hud.ui_clock = Some(shown + TIP_HIDE_AFTER + Duration::from_millis(10));
         canvas = Canvas::new();
         settle_hover_tip(&mut hud, &mut canvas, &lib, &state, &input, &land);
         assert!(!hud.tip.is_empty());

@@ -63,7 +63,7 @@ fn begin_tick(bag: &mut BeamBag, now: u32) -> bool {
 }
 
 /// Fire-time muzzle lepton delta from Art FLH + shot slot/yaw. No type → feet (0,0,0).
-fn muzzle_delta_for(art: &mut Art, units: &[UnitDto], shot: &ShotDto) -> (i32, i32, i32) {
+pub(super) fn muzzle_delta_for(art: &mut Art, units: &[UnitDto], shot: &ShotDto) -> (i32, i32, i32) {
     let Some(type_id) = unit_type_id(units, shot.from) else {
         return (0, 0, 0);
     };
@@ -187,6 +187,7 @@ mod tests {
             yaw32: 0,
             hull_yaw32: 0,
             source_lift: 0,
+            impact_light: None,
             target_lift: 0,
         }
     }
@@ -208,6 +209,7 @@ mod tests {
             yaw32: 0,
             hull_yaw32: 0,
             source_lift: 0,
+            impact_light: None,
             target_lift: 0,
         }
     }

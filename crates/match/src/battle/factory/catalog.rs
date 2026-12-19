@@ -506,6 +506,7 @@ pub(super) fn rebuild_cards(
     max_tech: i32,
     country: Option<&str>,
     stolen: u8,
+    prices: &super::PriceBook,
     charge_ticks: impl Fn(&Techno, &ProducerCounts, i32, i32) -> u32,
 ) -> (Vec<Card>, Vec<u8>) {
     let mut paired: Vec<(Card, u8)> = Vec::new();
@@ -522,7 +523,7 @@ pub(super) fn rebuild_cards(
                 type_id: techno.id.clone(),
                 kind: techno.kind.min(2),
                 tab,
-                cost: techno.cost,
+                cost: prices.price(rules, techno),
                 ticks,
                 w,
                 h,

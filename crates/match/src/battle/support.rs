@@ -761,10 +761,14 @@ impl Support {
                 true
             }
             PowerKind::LightningStorm => {
+                if !self.powers.can_add() {
+                    return false;
+                }
                 self.powers.add_storm(
                     LightningEffect::new(side, x, y, &self.globals.weather),
                     side,
                 );
+                battle.detection_set_storm(side, true);
                 true
             }
             PowerKind::ForceShield => {
@@ -1913,6 +1917,35 @@ mod tests {
 
         support.apply_charge_action(133, 1, 0, SIDE_PLAYER);
         assert_eq!(support.view().unwrap()[0].total, 9000);
+    }
+
+    #[test]
+    fn radar_interference_tracks_each_hostile_storm_until_its_last_cloud() {
+        let mut support = Support::default();
+        support.globals.weather.duration = 1;
+        support.globals.weather.deferment = 0;
+        support.globals.weather.cloud_ticks = vec![2];
+        let rules = Rules::new(&Sections::new());
+        let mut battle = open_battle(vec![player_pad(1), foe(2)]);
+        assert!(battle.set_free_radar(SIDE_PLAYER, true));
+        let mut meta = HashMap::new();
+        let mut next = 3;
+        let launch = |support: &mut Support, battle: &mut Battle, side| {
+            assert!(support.launch_effect(
+                side, 0, PowerKind::LightningStorm, 6, 6,
+                battle, &rules, &mut HashMap::new(), &mut 3,
+            ));
+        };
+        launch(&mut support, &mut battle, SIDE_PLAYER);
+        assert!(battle.radar_enabled(SIDE_PLAYER));
+        launch(&mut support, &mut battle, SIDE_ENEMY);
+        assert!(!battle.radar_enabled(SIDE_PLAYER));
+        support.tick(&mut battle, &rules, &mut meta, &mut next);
+        launch(&mut support, &mut battle, SIDE_ENEMY);
+        support.tick(&mut battle, &rules, &mut meta, &mut next);
+        assert!(!battle.radar_enabled(SIDE_PLAYER));
+        support.tick(&mut battle, &rules, &mut meta, &mut next);
+        assert!(battle.radar_enabled(SIDE_PLAYER));
     }
 
     #[test]

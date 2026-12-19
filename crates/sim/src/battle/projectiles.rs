@@ -14,8 +14,8 @@ use crate::combat::{ImpactCollision, ImpactProfile};
 // ImpactProfile lives in public `combat` so callers need no battle.rs re-export.
 
 use super::{
-    Battle, MOBILITY_FLY, MOBILITY_LAND, Order, SIDE_PLAYER, Shot, TARGETS_ALL, WeaponSpec,
-    kind_stats, mul_millipercent, targets_match,
+    Battle, MOBILITY_FLY, MOBILITY_LAND, Order, SIDE_PLAYER, Shot, ShotContact, ShotEffect,
+    TARGETS_ALL, WeaponSpec, kind_stats, mul_millipercent, targets_match,
 };
 
 /// Instant / arcing / homing profile bound via [`Battle::configure_ballistics`].
@@ -34,6 +34,8 @@ pub struct Ballistics {
     pub edge_1000: u16,
     pub affects_allies: bool,
     pub anim: [u8; 16],
+    /// Index into the owning match's presentation table. Zero is unconfigured.
+    pub impact_id: u32,
     pub burst: u8,
     pub burst_delays: [u8; 7],
     pub minimum_256: u32,
@@ -61,10 +63,6 @@ pub(super) struct BurstState {
 /// Hard cap on Burst (Weapon.txt / rules); 0/1 keep single-shot ROF behaviour.
 const MAX_BURST: u8 = 8;
 
-/// Hard cap on simultaneous in-flight projectiles (grow on demand; no prealloc).
-/// Enough for `UNIT_CAP` (4096) concurrent volleys with multi-tick hang time.
-/// Excess delayed fires are deferred (no instant damage, no cooldown).
-const MAX_FLIGHTS: usize = 65_536;
 /// Flight duration clamp (ticks). Prep missiles or accel (`acceleration_q8 > 0`) use 1800.
 const MIN_FLIGHT: u16 = 1;
 const MAX_FLIGHT: u16 = 300;
@@ -124,6 +122,7 @@ struct Flight {
     style: u8,
     flight: u16,
     anim: [u8; 16],
+    impact_id: u32,
     damage: i32,
     verses: [i32; 11],
     firer_side: u8,
@@ -341,7 +340,7 @@ impl Battle {
     }
 
     /// Apply one collected shot: set Shot ballistics fields, ROF, then hit now or queue flight.
-    /// Returns `true` only when the shot actually fires; cap deferral and early exits are `false`.
+    /// Returns `true` only when the shot actually fires; invalid targets and early exits are `false`.
     pub(super) fn fire_shot(&mut self, index: usize, ai: usize, ti: usize) -> bool {
         if index >= self.shot_buf.len() || ai >= self.units.len() || ti >= self.units.len() {
             return false;
@@ -376,10 +375,11 @@ impl Battle {
         }
         let rof = self.effective_rof_delay(from_id, rof);
 
-        let (yaw32, hull_yaw32) = if ballistics.beam.is_some() {
-            self.beam_bearings(ai, ti)
-        } else {
-            (0, 0)
+        let (yaw32, hull_yaw32) = self.fire_bearings(ai, ti);
+        let effect = ShotEffect {
+            profile: ballistics.impact_id,
+            damage,
+            contact: ShotContact::Fired,
         };
 
         // DrainWeapon: attach power drain and skip ordinary HP / flights.
@@ -395,6 +395,7 @@ impl Battle {
                 self.shot_buf[index].flight = 0;
                 self.shot_buf[index].style = 0;
                 self.shot_buf[index].anim = ballistics.anim;
+                self.shot_buf[index].effect = effect;
                 self.shot_buf[index].beam = ballistics.beam;
                 self.shot_buf[index].slot = slot;
                 self.shot_buf[index].yaw32 = yaw32;
@@ -449,16 +450,21 @@ impl Battle {
             0
         };
 
-        // At hard cap: defer this delayed fire — no enqueue, no instant damage,
-        // no cooldown, leave shot_buf ballistics fields as parent defaults.
-        // Already-queued flights are untouched.
-        if delayed && self.projectiles.flights.len() >= MAX_FLIGHTS {
-            return false;
-        }
-
         self.shot_buf[index].flight = flight;
         self.shot_buf[index].style = if delayed { style } else { 0 };
         self.shot_buf[index].anim = ballistics.anim;
+        self.shot_buf[index].effect = effect;
+        if delayed && style == 1 {
+            let tracer = &mut self.shot_buf[index];
+            if (tracer.tx, tracer.ty) != (flight_aim_x, flight_aim_y) {
+                tracer.effect.contact = ShotContact::Redirected {
+                    intended_x: tracer.tx,
+                    intended_y: tracer.ty,
+                };
+                tracer.tx = flight_aim_x;
+                tracer.ty = flight_aim_y;
+            }
+        }
         self.shot_buf[index].beam = ballistics.beam;
         self.shot_buf[index].slot = slot;
         self.shot_buf[index].yaw32 = yaw32;
@@ -480,6 +486,7 @@ impl Battle {
             style: if delayed { style } else { 0 },
             flight,
             anim: ballistics.anim,
+            impact_id: ballistics.impact_id,
             damage,
             verses,
             firer_side,
@@ -588,6 +595,7 @@ impl Battle {
             style: 0,
             flight: 0,
             anim: ballistics.anim,
+            impact_id: ballistics.impact_id,
             damage: scaled,
             verses: weapon.verses,
             firer_side,
@@ -836,8 +844,12 @@ impl Battle {
             Some(_) => {
                 let (slot, weapon) = self.select_engage_weapon(ai, ti)?;
                 let ballistics = self.agents[ai].ballistics[usize::from(slot)];
+                // Deploy moves the alternate ballistics to the primary
+                // position. Profiles and presentation still use the source
+                // weapon slot, even if the shooter packs up before impact.
+                let source = if self.is_braced(ai) { 1 } else { slot };
                 Some((
-                    slot,
+                    source,
                     ballistics,
                     weapon.damage,
                     *weapon.verses,
@@ -860,7 +872,7 @@ impl Battle {
     }
 
     /// Sample once while the attacker and the target are still indexed.
-    fn beam_bearings(&self, ai: usize, ti: usize) -> (u16, u16) {
+    fn fire_bearings(&self, ai: usize, ti: usize) -> (u16, u16) {
         let agent = &self.agents[ai];
         if let Some(turret) = agent.turret {
             let hull = agent.body.map_or(turret.body_yaw32, |body| body.yaw32);
@@ -879,6 +891,18 @@ impl Battle {
 
     fn detonate_flight(&mut self, flight: Flight) {
         let (impact_x, impact_y, homing_alive) = self.impact_cell(&flight);
+        let impact_index = self.projectiles.impacts.len();
+        let contact = if self.cell_is_water(impact_x, impact_y)
+            && !self.unit_on_bridge(flight.to_id)
+            && !self.index_of(flight.to_id).is_some_and(|ti| {
+                self.agents[ti].mobility == MOBILITY_FLY
+                    && (self.units[ti].x, self.units[ti].y) == (impact_x, impact_y)
+            })
+        {
+            ShotContact::Water
+        } else {
+            ShotContact::Impact
+        };
         self.projectiles.impacts.push(Shot {
             from: flight.from_id,
             to: flight.to_id,
@@ -890,6 +914,11 @@ impl Battle {
             flight: flight.flight,
             style: flight.style,
             anim: flight.anim,
+            effect: ShotEffect {
+                profile: flight.impact_id,
+                damage: flight.damage,
+                contact,
+            },
             beam: None,
             slot: flight.slot,
             yaw32: 0,
@@ -973,6 +1002,7 @@ impl Battle {
             }
             // Iron curtain / temporal warp: no ordinary HP from this detonation.
             if self.status_invulnerable(victim_id) {
+                self.projectiles.impacts[impact_index].effect.contact = ShotContact::Nullified;
                 continue;
             }
             let armor = self.agents[vi].spec.map(|s| s.armor.min(10)).unwrap_or(0);
@@ -1045,6 +1075,7 @@ impl Battle {
                 flight: flight.flight,
                 style: flight.style,
                 anim: flight.anim,
+                effect: self.projectiles.impacts[impact_index].effect,
                 beam: None,
                 slot: flight.slot,
                 yaw32: 0,
@@ -1322,9 +1353,6 @@ impl Battle {
         if count == 0 || parent.shrapnel_damage <= 0 {
             return;
         }
-        if self.projectiles.flights.len() >= MAX_FLIGHTS {
-            return;
-        }
         let range = u32::from(parent.shrapnel_range_256.max(256));
         let targets_mask = if parent.shrapnel_targets == 0 {
             TARGETS_ALL
@@ -1360,9 +1388,6 @@ impl Battle {
             if spawned >= count {
                 break;
             }
-            if self.projectiles.flights.len() >= MAX_FLIGHTS {
-                break;
-            }
             let tid = pending[pi];
             pi = pi.saturating_add(1);
             let Some(ti) = self.index_of(tid) else {
@@ -1392,6 +1417,7 @@ impl Battle {
                 style: if delayed { 1 } else { 0 },
                 flight: flight_t,
                 anim: parent.anim,
+                impact_id: parent.impact_id,
                 damage: parent.shrapnel_damage,
                 verses: parent.verses,
                 firer_side: parent.firer_side,
@@ -1429,7 +1455,7 @@ impl Battle {
         if parent.is_shrapnel {
             return;
         }
-        while spawned < count && self.projectiles.flights.len() < MAX_FLIGHTS {
+        while spawned < count {
             let n = u32::from(spawned);
             let (dx, dy) = scatter_delta(
                 parent.from_id.wrapping_add(n).wrapping_add(parent.to_id),
@@ -1455,6 +1481,7 @@ impl Battle {
                 style: if flight_t > 0 { 1 } else { 0 },
                 flight: flight_t,
                 anim: parent.anim,
+                impact_id: parent.impact_id,
                 damage: parent.shrapnel_damage,
                 verses: parent.verses,
                 firer_side: parent.firer_side,
@@ -1710,6 +1737,7 @@ mod tests {
 
     fn instant_burst(burst: u8, delays: [u8; 7], anim: [u8; 16]) -> Ballistics {
         Ballistics {
+            impact_id: 0,
             style: 0,
             speed_256: 0,
             spread_256: 0,
@@ -1727,6 +1755,7 @@ mod tests {
 
     fn arc_burst(burst: u8, delays: [u8; 7]) -> Ballistics {
         Ballistics {
+            impact_id: 0,
             style: 1,
             speed_256: 256,
             spread_256: 0,
@@ -1748,6 +1777,79 @@ mod tests {
 
     fn ai(b: &Battle, id: u32) -> usize {
         b.index_of(id).unwrap()
+    }
+
+    #[test]
+    fn scattered_arc_preserves_aim_for_shroud_and_traces_actual_landing() {
+        let mut battle = Battle::new(
+            8,
+            5,
+            vec![u(1, SIDE_PLAYER, KIND_TANK, 1, 2), u(2, SIDE_ENEMY, KIND_TANK, 4, 2)],
+            open_map(8, 5),
+        );
+        assert!(battle.configure(1, gunner(35, 50)));
+        assert!(battle.configure(2, unarmed()));
+        assert!(battle.configure_ballistics(1, arc_burst(1, [0; 7]), Ballistics::default()));
+        assert!(battle.configure_impact(1, 0, ImpactProfile {
+            inaccurate: true,
+            scatter_256: 256,
+            ..Default::default()
+        }));
+        let hp_before = hp(&battle, 2);
+        battle.attack(&[1], 2);
+        battle.tick();
+        let launch = battle.shots()[0];
+        assert_eq!((launch.from, launch.to, launch.x, launch.y), (1, 2, 1, 2));
+        assert_eq!(
+            launch.effect.contact,
+            ShotContact::Redirected { intended_x: 4, intended_y: 2 }
+        );
+        assert_ne!((launch.tx, launch.ty), (4, 2));
+        for _ in 0..launch.flight {
+            battle.tick();
+        }
+        let contact = battle.impacts()[0];
+        assert_eq!((launch.tx, launch.ty), (contact.tx, contact.ty));
+        assert_eq!(hp(&battle, 2), hp_before);
+    }
+
+    #[test]
+    fn delayed_contact_keeps_original_profile_and_pre_armor_payload() {
+        let mut battle = Battle::new(
+            6,
+            1,
+            vec![u(1, SIDE_PLAYER, KIND_TANK, 0, 0), u(2, SIDE_ENEMY, KIND_TANK, 3, 0)],
+            open_map(6, 1),
+        );
+        let mut gun = gunner(90, 50);
+        gun.verses = [500; 11];
+        assert!(battle.configure(1, gun));
+        assert!(battle.configure(2, unarmed()));
+        let mut shell = arc_burst(1, [0; 7]);
+        shell.impact_id = 7;
+        assert!(battle.configure_ballistics(1, shell, Ballistics::default()));
+        let hp_before = hp(&battle, 2);
+        battle.attack(&[1], 2);
+        battle.tick();
+        let launch = battle.shots()[0];
+        assert_eq!(launch.beam, None);
+        assert_eq!((launch.yaw32, launch.hull_yaw32), (270 * 32, 270 * 32));
+        assert_eq!(launch.effect.contact, ShotContact::Fired);
+        assert_eq!(launch.effect.damage, 90);
+        assert!(launch.flight > 0 && battle.impacts().is_empty());
+        shell.impact_id = 19;
+        assert!(battle.configure_ballistics(1, shell, Ballistics::default()));
+        for _ in 0..launch.flight {
+            battle.tick();
+        }
+        assert_eq!(battle.impacts().len(), 1);
+        let impact = battle.impacts()[0];
+        assert_eq!(impact.effect.profile, 7);
+        assert_eq!(impact.effect.damage, 90);
+        assert_eq!(impact.effect.contact, ShotContact::Impact);
+        assert_eq!(hp(&battle, 2), hp_before - 45);
+        battle.tick();
+        assert!(battle.impacts().is_empty());
     }
 
     #[test]
@@ -2029,6 +2131,7 @@ mod tests {
         assert!(b.configure_ballistics(
             1,
             Ballistics {
+                impact_id: 0,
                 style: 1,
                 speed_256: 32,
                 spread_256: 0,
@@ -2182,6 +2285,7 @@ mod tests {
 
     fn splash_ballistics(spread_256: u16) -> Ballistics {
         Ballistics {
+            impact_id: 0,
             style: 0,
             speed_256: 0,
             spread_256,
@@ -2317,6 +2421,7 @@ mod tests {
         let hp_mate = hp(&b, 3);
         // Direct fire_shot: impact on hostile; teammate adjacent inside spread.
         b.shot_buf.push(Shot {
+            effect: Default::default(),
             from: 1,
             to: 2,
             x: 0,
@@ -2368,6 +2473,7 @@ mod tests {
         let hp_enemy = hp(&b, 2);
         let hp_mate = hp(&b, 3);
         b.shot_buf.push(Shot {
+            effect: Default::default(),
             from: 1,
             to: 2,
             x: 0,
@@ -2421,6 +2527,7 @@ mod tests {
         b.units[ti].hp = 200;
         b.agents[ti].order = Order::Idle;
         b.shot_buf.push(Shot {
+            effect: Default::default(),
             from: 1,
             to: 2,
             x: 0,
@@ -2472,6 +2579,7 @@ mod tests {
         let hp0 = hp(&b, 2);
         let hp_far = hp(&b, 3);
         b.shot_buf.push(Shot {
+            effect: Default::default(),
             from: 1,
             to: 2,
             x: 0,
@@ -2527,6 +2635,7 @@ mod tests {
         assert!(b.configure_ballistics(
             1,
             Ballistics {
+                impact_id: 0,
                 style: 1,
                 speed_256: 256,
                 spread_256: 512,
@@ -2549,6 +2658,7 @@ mod tests {
         let hp_enemy = hp(&b, 2);
         let hp_ally = hp(&b, 3);
         b.shot_buf.push(Shot {
+            effect: Default::default(),
             from: 1,
             to: 2,
             x: 0,
@@ -3109,6 +3219,7 @@ mod tests {
         let ei = ai(&b, 2);
         b.units[ei].hp = 30;
         b.shot_buf.push(Shot {
+            effect: Default::default(),
             from: 1,
             to: 2,
             x: 0,
@@ -3125,6 +3236,7 @@ mod tests {
             beam: None,
         });
         b.shot_buf.push(Shot {
+            effect: Default::default(),
             from: 4,
             to: 2,
             x: 5,
@@ -3224,6 +3336,7 @@ mod tests {
         assert!(b.configure_ballistics(
             1,
             Ballistics {
+                impact_id: 0,
                 style: 1,
                 speed_256: 256,
                 spread_256: 0,
@@ -3241,8 +3354,15 @@ mod tests {
         ));
         b.attack(&[1], 2);
         // Flight due next tick(s); advance until impact.
+        let mut traced = false;
         for _ in 0..8 {
             b.tick();
+            if let Some(shot) = b.shots().first() {
+                assert_eq!((shot.from, shot.to, shot.x, shot.y), (1, 2, 0, 0));
+                assert_eq!((shot.tx, shot.ty), (1, 0));
+                assert_eq!(shot.effect.contact, ShotContact::Redirected { intended_x: 3, intended_y: 0 });
+                traced = true;
+            }
             if b.terrain_grid()
                 .and_then(|g| g.get(1, 0))
                 .is_some_and(|c| !c.wall || c.wall_hp == 0)
@@ -3254,6 +3374,8 @@ mod tests {
             .terrain_grid()
             .and_then(|g| g.get(1, 0))
             .is_some_and(|c| !c.wall || c.wall_hp == 0);
+        assert!(traced);
+        assert_eq!((b.impacts()[0].tx, b.impacts()[0].ty), (1, 0));
         assert!(wall_gone, "wall-absolute impact must clear the wall cell");
     }
 
@@ -3318,6 +3440,7 @@ mod tests {
         let ei = ai(&b, 2);
         let hp_before = b.units[ei].hp;
         b.shot_buf.push(Shot {
+            effect: Default::default(),
             from: 1,
             to: 2,
             x: 1,
@@ -3366,6 +3489,7 @@ mod tests {
         let ei = ai(&b, 2);
         let hp_before = b.units[ei].hp;
         b.shot_buf.push(Shot {
+            effect: Default::default(),
             from: 1,
             to: 2,
             x: 1,
@@ -3413,6 +3537,7 @@ mod tests {
         ));
         // Aim at empty bridge cell via inaccurate? Direct flight aim at bridge.
         let flight = Flight {
+            impact_id: 0,
             infantry_death: 1,
             due_tick: 0,
             from_id: 1,
@@ -3796,6 +3921,7 @@ mod tests {
         b.units[ti].hp = 200;
         let hp0 = hp(&b, 2);
         b.shot_buf.push(Shot {
+            effect: Default::default(),
             from: 1,
             to: 2,
             x: 0,
@@ -3835,6 +3961,7 @@ mod tests {
         let ti3 = ai(&b, 3);
         b.units[ti3].hp = 200;
         b.shot_buf.push(Shot {
+            effect: Default::default(),
             from: 1,
             to: 3,
             x: 0,
@@ -3890,6 +4017,7 @@ mod tests {
         flyer.units[fi].hp = 200;
         let hp_f = hp(&flyer, 2);
         flyer.shot_buf.push(Shot {
+            effect: Default::default(),
             from: 1,
             to: 2,
             x: 0,
@@ -3939,6 +4067,7 @@ mod tests {
         let shooter = ai(&b, 1);
         let ti = ai(&b, 2);
         b.shot_buf.push(Shot {
+            effect: Default::default(),
             from: 1,
             to: 2,
             x: 0,

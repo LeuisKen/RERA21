@@ -1,0 +1,692 @@
+//! Damage emitters and projectile trails use simulation time. Once released,
+//! particles stay at their world positions independently of the source unit.
+use super::{Art, Canvas, Clip, Ini, Library, Terrain, flag_yes, paint};
+use crate::art::{KIND_BUILDING, KIND_VEHICLE, beam_world3_to_iso, parse_fire_flh};
+use rera21_match::battle::UnitDto;
+use std::{collections::HashMap, f64::consts::FRAC_1_SQRT_2, rc::Rc, str::FromStr};
+
+#[derive(Default)]
+pub(super) struct Clouds {
+    plans: HashMap<String, Option<DamagePlan>>,
+    sources: HashMap<String, Option<Rc<Source>>>,
+    emitters: HashMap<u32, Emitter>,
+    puffs: Vec<Puff>,
+    sparks: Vec<Spark>,
+    levels: Option<(f64, f64)>,
+    tick: Option<u32>,
+}
+
+struct DamagePlan {
+    strength: i32,
+    offset: (i32, i32),
+    smoke: Vec<Rc<Source>>,
+    sparks: Vec<Rc<SparkStyle>>,
+}
+
+struct Emitter {
+    hp: i32,
+    seen: u32,
+    started: u32,
+    band: Option<usize>,
+}
+
+struct Source {
+    clip: Rc<Clip>,
+    // Direct projectile trailers use the animation clock. A particle's state
+    // clock replaces the animation rate and must not multiply it a second time.
+    state: Option<Smoke>,
+}
+
+struct Smoke {
+    life: u32,
+    interval: u32,
+    cap: u32,
+    radius: f64,
+    advance: u32,
+    states: u32,
+    velocity: f64,
+    deceleration: f64,
+}
+
+#[derive(Clone, Copy)]
+enum Anchor {
+    Projected(i32, i32),
+    Cell(i32, i32),
+}
+
+struct Puff {
+    anchor: Anchor,
+    offset: (i32, i32),
+    source: Rc<Source>,
+    owner: u32,
+    born: u32,
+}
+
+struct SparkStyle {
+    colors: Vec<[u8; 3]>,
+    speed: f64,
+    life: u32,
+    count: u16,
+    duration: u16,
+    chance: f64,
+    vx: f64,
+    vy: f64,
+    vz: f64,
+    range: f64,
+    gravity: f64,
+}
+
+struct Spark {
+    anchor: Anchor,
+    offset: (i32, i32),
+    style: Rc<SparkStyle>,
+    velocity: (f64, f64, f64),
+    born: u32,
+}
+
+impl Spark {
+    fn height(&self, age: u32) -> f64 {
+        let t = f64::from(age);
+        t * (self.velocity.2 - 0.5 * self.style.gravity * t)
+    }
+}
+
+fn number<T: FromStr>(rules: &Ini, section: &str, key: &str, fallback: T) -> T {
+    rules
+        .get(section, key)
+        .and_then(|text| text.trim().parse().ok())
+        .unwrap_or(fallback)
+}
+
+fn ratio(value: Option<&str>, fallback: f64) -> f64 {
+    let Some(value) = value.map(str::trim) else {
+        return fallback;
+    };
+    let (value, scale) = value.strip_suffix('%').map_or((value, 1.), |n| (n, 100.));
+    value
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .map(|n| n / scale)
+        .filter(|n| (0.0..=1.0).contains(n))
+        .unwrap_or(fallback)
+}
+
+fn project(x: f64, y: f64, z: f64) -> (i32, i32) {
+    beam_world3_to_iso(x, z * FRAC_1_SQRT_2, y)
+}
+
+impl Anchor {
+    fn screen(self, land: &Terrain, cam: (i32, i32), offset: (i32, i32)) -> (i32, i32) {
+        let (wx, wy) = match self {
+            Self::Projected(x, y) => (x, y),
+            Self::Cell(x, y) => land.world(x, y),
+        };
+        (wx - cam.0 + 556 + offset.0, wy - cam.1 + 480 + offset.1)
+    }
+}
+
+// Visual variation is stable across redraws and consumes no gameplay randomness.
+fn variation(id: u32, tick: u32, slot: u32) -> f64 {
+    let mut value = id.wrapping_mul(2654435761) ^ tick.rotate_left(13) ^ slot;
+    value ^= value >> 16;
+    value = value.wrapping_mul(2246822519);
+    value ^= value >> 13;
+    f64::from(value) / (f64::from(u32::MAX) + 1.)
+}
+
+impl Smoke {
+    fn read(rules: &Ini, system: &str, kind: &str, frames: usize) -> Option<Self> {
+        let states = number(rules, kind, "EndStateAI", frames as u32).min(frames as u32);
+        let advance = number(rules, kind, "StateAIAdvance", 1u32).max(1);
+        let end = states.saturating_mul(advance);
+        let mut life = number(rules, kind, "MaxEC", end);
+        if flag_yes(rules.get(kind, "DeleteOnStateLimit")) {
+            life = life.min(end);
+        }
+        if life == 0 || states == 0 {
+            return None;
+        }
+        Some(Self {
+            life,
+            advance,
+            states,
+            interval: number(rules, system, "SpawnFrames", 1u32).max(1),
+            cap: number(rules, system, "ParticleCap", u32::MAX),
+            radius: number(rules, system, "SpawnRadius", 0.),
+            velocity: number(rules, kind, "Velocity", 0.),
+            deceleration: number(rules, kind, "Deacc", 0.),
+        })
+    }
+
+    fn frame(&self, age: u32) -> Option<usize> {
+        (age < self.life).then(|| (age / self.advance).min(self.states - 1) as usize)
+    }
+
+    fn rise(&self, age: u32) -> i32 {
+        let mut t = f64::from(age);
+        if self.deceleration > 0. {
+            t = t.min(self.velocity.max(0.) / self.deceleration);
+        }
+        project(0., 0., t * (self.velocity - 0.5 * self.deceleration * t)).1
+    }
+
+    // For a fixed cadence, each slot becomes available again at the first
+    // emission boundary at or after its previous particle's expiry.
+    fn births(&self, start: u32, first: u32, now: u32) -> impl Iterator<Item = u32> + '_ {
+        let first = first.max(now.saturating_sub(self.life - 1));
+        let from = first.saturating_sub(start).div_ceil(self.interval);
+        let through = (now - start) / self.interval;
+        let reuse = self.life.div_ceil(self.interval);
+        (from..=through)
+            .filter(move |n| n % reuse < self.cap)
+            .map(move |n| start + n * self.interval)
+    }
+}
+
+impl SparkStyle {
+    fn read(rules: &Ini, system: &str, kind: &str) -> Option<Self> {
+        let colors: Vec<[u8; 3]> = rules
+            .get(kind, "ColorList")?
+            .split('(')
+            .skip(1)
+            .filter_map(|s| {
+                let mut components = s
+                    .split_once(')')?
+                    .0
+                    .split(',')
+                    .map(|v| v.trim().parse().ok());
+                Some([
+                    components.next()??,
+                    components.next()??,
+                    components.next()??,
+                ])
+            })
+            .collect();
+        let count = number(rules, system, "ParticleCap", 0u16);
+        let life = number(rules, kind, "MaxEC", 0u32);
+        if colors.len() < 2 || count == 0 || life == 0 {
+            return None;
+        }
+        Some(Self {
+            colors,
+            count,
+            life,
+            speed: number(rules, kind, "ColorSpeed", 0.),
+            duration: number(rules, system, "SparkSpawnFrames", 1u16).max(1),
+            chance: ratio(rules.get(system, "SpawnSparkPercentage"), 1.),
+            vx: number(rules, kind, "XVelocity", 0.),
+            vy: number(rules, kind, "YVelocity", 0.),
+            vz: number(rules, kind, "MinZVelocity", 0.),
+            range: number(rules, kind, "ZVelocityRange", 0.),
+            gravity: number(rules, "AudioVisual", "Gravity", 0.),
+        })
+    }
+
+    fn color(&self, age: u32) -> Option<[u8; 4]> {
+        let step = f64::from(age) * self.speed;
+        if age >= self.life || !(0.0..(self.colors.len() - 1) as f64).contains(&step) {
+            return None;
+        }
+        let a = self.colors[step as usize];
+        let b = self.colors[step as usize + 1];
+        let mix = |i: usize| {
+            (f64::from(a[i]) * (1. - step.fract()) + f64::from(b[i]) * step.fract()).round() as u8
+        };
+        Some([mix(0), mix(1), mix(2), 255])
+    }
+
+    fn burst(self: &Rc<Self>, into: &mut Vec<Spark>, unit: &UnitDto, offset: (i32, i32), now: u32) {
+        for index in 0..self.count {
+            let draw = |slot: u32| variation(unit.id, now, u32::from(index) * 4 + slot);
+            if draw(0) >= self.chance {
+                continue;
+            }
+            into.push(Spark {
+                anchor: Anchor::Cell(unit.x, unit.y),
+                offset,
+                style: self.clone(),
+                velocity: (
+                    (draw(1) * 2. - 1.) * self.vx,
+                    (draw(2) * 2. - 1.) * self.vy,
+                    self.vz + draw(3) * self.range,
+                ),
+                born: now.saturating_add(u32::from(index % self.duration)),
+            });
+        }
+    }
+}
+
+impl Puff {
+    fn new(
+        source: &Rc<Source>,
+        owner: u32,
+        born: u32,
+        anchor: Anchor,
+        mut offset: (i32, i32),
+    ) -> Self {
+        if let Some(smoke) = &source.state {
+            let shift = |slot| (variation(owner, born, slot) * 2. - 1.) * smoke.radius;
+            let (dx, dy) = project(shift(0), shift(1), 0.);
+            offset.0 += dx;
+            offset.1 += dy;
+        }
+        Self {
+            anchor,
+            offset,
+            owner,
+            born,
+            source: source.clone(),
+        }
+    }
+
+    fn sample(&self, age: u32) -> Option<(usize, i32)> {
+        match &self.source.state {
+            Some(smoke) => Some((smoke.frame(age)?, smoke.rise(age))),
+            None => Some((self.source.clip.index(age, false)?, 0)),
+        }
+    }
+}
+
+impl Clouds {
+    // Keep the queues bounded by the authored lifetimes even when a replay
+    // advances many steps with drawing disabled.
+    fn begin_step(&mut self, now: u32) -> bool {
+        if self.tick == Some(now) {
+            return false;
+        }
+        if self.tick.is_some_and(|last| now < last) {
+            self.emitters.clear();
+            self.sparks.clear();
+            self.puffs.clear();
+        }
+        self.tick = Some(now);
+        self.puffs.retain(|p| {
+            let age = now.saturating_sub(p.born);
+            match &p.source.state {
+                Some(smoke) => age < smoke.life,
+                None => p.source.clip.index(age, false).is_some(),
+            }
+        });
+        self.sparks.retain(|s| {
+            let age = now.saturating_sub(s.born);
+            age < s.style.life
+                && s.height(age) >= 0.0
+                && f64::from(age) * s.style.speed < (s.style.colors.len() - 1) as f64
+        });
+        true
+    }
+
+    fn observe(&mut self, unit: &UnitDto, tid: &str, now: u32) {
+        let Some(Some(plan)) = self.plans.get(tid) else {
+            return;
+        };
+        let maximum = unit.max_hp.filter(|v| *v > 0).unwrap_or(plan.strength);
+        let Some((yellow, red)) = self.levels else {
+            return;
+        };
+        let fraction = f64::from(unit.hp) / f64::from(maximum);
+        // Local mapping for multiple damage smoke entries: the lighter type
+        // starts at yellow, the last authored type is reserved for red.
+        let band = (maximum > 0 && fraction <= yellow && !plan.smoke.is_empty()).then(|| {
+            if fraction <= red {
+                plan.smoke.len() - 1
+            } else {
+                0
+            }
+        });
+        let state = self.emitters.entry(unit.id).or_insert(Emitter {
+            hp: unit.hp,
+            seen: now,
+            started: now,
+            band: None,
+        });
+        let mut offset = plan.offset;
+        if unit.kind == KIND_BUILDING {
+            offset.1 -= 15;
+        }
+        if unit.hp < state.hp {
+            for style in &plan.sparks {
+                style.burst(&mut self.sparks, unit, offset, now);
+            }
+        }
+        let first = if state.band == band {
+            state.seen.saturating_add(1)
+        } else {
+            state.started = now;
+            state.band = band;
+            now
+        };
+        state.hp = unit.hp;
+        state.seen = now;
+        let Some(index) = band else { return };
+        let source = &plan.smoke[index];
+        let Some(smoke) = &source.state else { return };
+        for born in smoke.births(state.started, first, now) {
+            self.puffs.push(Puff::new(
+                source,
+                unit.id,
+                born,
+                Anchor::Cell(unit.x, unit.y),
+                offset,
+            ));
+        }
+    }
+}
+
+impl Art {
+    fn load_source(&mut self, lib: &Library, name: &str) -> Option<Rc<Source>> {
+        let holds = self.rules.get(name, "HoldsWhat");
+        let particle = holds.unwrap_or(name).trim();
+        let behavior = self
+            .rules
+            .get(particle, "BehavesLike")
+            .or_else(|| self.rules.get(name, "BehavesLike"));
+        if behavior.is_some_and(|b| !b.trim().eq_ignore_ascii_case("Smoke"))
+            || (holds.is_some() && behavior.is_none())
+        {
+            return None;
+        }
+        let Some(_) = behavior else {
+            return Some(Rc::new(Source {
+                clip: self.clip(lib, name)?,
+                state: None,
+            }));
+        };
+        let particle = particle.to_owned();
+        let image = self.rules.get(&particle, "Image")?.trim().to_owned();
+        let mut clip = self.clip(lib, &image)?;
+        let state = Smoke::read(&self.rules, name, &particle, clip.frames.len())?;
+        // Some sheets have no animation entry. Give the particle its own
+        // cached translucent frames without changing other uses of the sheet.
+        if number(&self.rules, &particle, "Translucency", 0u8) == 50 && !clip.translucent {
+            clip = Rc::new(Clip {
+                name: clip.name.clone(),
+                bounds: clip.bounds.clone(),
+                bytes: clip.bytes.clone(),
+                palette: clip.palette.clone(),
+                first: clip.first,
+                team: clip.team,
+                rate: clip.rate,
+                translucent: true,
+                frames: (0..clip.frames.len()).map(|_| Default::default()).collect(),
+            });
+        }
+        Some(Rc::new(Source {
+            clip,
+            state: Some(state),
+        }))
+    }
+
+    fn particle_source(&mut self, lib: &Library, name: &str) -> Option<Rc<Source>> {
+        if let Some(cached) = self.effects.particles.sources.get(name) {
+            return cached.clone();
+        }
+        let source = self.load_source(lib, name);
+        self.effects
+            .particles
+            .sources
+            .insert(name.to_owned(), source.clone());
+        source
+    }
+
+    fn damage_plan(&mut self, lib: &Library, tid: &str) -> Option<DamagePlan> {
+        let systems = self.rules.get(tid, "DamageParticleSystems")?.to_owned();
+        let (x, y, z) =
+            parse_fire_flh(self.rules.get(tid, "DamageSmokeOffset")).unwrap_or_default();
+        let mut plan = DamagePlan {
+            strength: number(&self.rules, tid, "Strength", 0),
+            offset: project(f64::from(x), f64::from(y), f64::from(z)),
+            smoke: Vec::new(),
+            sparks: Vec::new(),
+        };
+        for system in systems.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let Some(kind) = self.rules.get(system, "HoldsWhat").map(str::trim) else {
+                continue;
+            };
+            let behavior = self.rules.get(system, "BehavesLike").unwrap_or("").trim();
+            if behavior.eq_ignore_ascii_case("Spark") {
+                if let Some(style) = SparkStyle::read(&self.rules, system, kind) {
+                    plan.sparks.push(Rc::new(style));
+                }
+            } else if behavior.eq_ignore_ascii_case("Smoke")
+                && flag_yes(self.rules.get(system, "Spawns"))
+            {
+                if let Some(source) = self.particle_source(lib, system) {
+                    plan.smoke.push(source);
+                }
+            }
+        }
+        (!plan.smoke.is_empty() || !plan.sparks.is_empty()).then_some(plan)
+    }
+
+    pub(crate) fn update_damage_particles(&mut self, lib: &Library, units: &[UnitDto], now: u32) {
+        let clouds = &mut self.effects.particles;
+        if !clouds.begin_step(now) {
+            return;
+        }
+        clouds.levels.get_or_insert_with(|| {
+            (
+                ratio(self.rules.get("AudioVisual", "ConditionYellow"), 0.5),
+                ratio(self.rules.get("AudioVisual", "ConditionRed"), 0.25),
+            )
+        });
+        for unit in units {
+            if unit.hp <= 0 || !matches!(unit.kind, KIND_VEHICLE | KIND_BUILDING) {
+                continue;
+            }
+            let Some(tid) = unit.type_id.as_deref() else {
+                continue;
+            };
+            if !self.effects.particles.plans.contains_key(tid) {
+                let plan = self.damage_plan(lib, tid);
+                self.effects.particles.plans.insert(tid.to_owned(), plan);
+            }
+            self.effects.particles.observe(unit, tid, now);
+        }
+        self.effects
+            .particles
+            .emitters
+            .retain(|_, state| state.seen == now);
+    }
+
+    pub(crate) fn trail_particle(
+        &mut self,
+        lib: &Library,
+        kind: &str,
+        at: (i32, i32),
+        tick: u32,
+        id: u32,
+    ) {
+        let kind = kind.trim();
+        if kind.is_empty() {
+            return;
+        }
+        if let Some(source) = self.particle_source(lib, kind) {
+            self.effects.particles.puffs.push(Puff::new(
+                &source,
+                id,
+                tick,
+                Anchor::Projected(at.0, at.1),
+                (0, 0),
+            ));
+        }
+    }
+
+    pub(crate) fn paint_particles(
+        &mut self,
+        c: &mut Canvas,
+        land: &Terrain,
+        cam: (i32, i32),
+        now: u32,
+    ) {
+        let fx = &mut self.effects;
+        for p in &fx.particles.puffs {
+            let Some(age) = now.checked_sub(p.born) else {
+                continue;
+            };
+            let Some((frame, rise)) = p.sample(age) else {
+                continue;
+            };
+            let (x, y) = p.anchor.screen(land, cam, p.offset);
+            paint(
+                c,
+                &mut fx.drawn,
+                &p.source.clip,
+                p.owner,
+                frame,
+                x,
+                y + rise,
+            );
+        }
+        for s in &fx.particles.sparks {
+            let Some(age) = now.checked_sub(s.born) else {
+                continue;
+            };
+            let Some(color) = s.style.color(age) else {
+                continue;
+            };
+            let t = f64::from(age);
+            let height = s.height(age);
+            if height < 0. {
+                continue;
+            }
+            let (dx, dy) = project(s.velocity.0 * t, s.velocity.1 * t, height);
+            let (x, y) = s.anchor.screen(land, cam, s.offset);
+            c.rect(x + dx, y + dy, 1, 1, color);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn damage_smoke() -> Smoke {
+        let rules = Ini::parse(b"[Emitter]\nSpawnFrames=10\nParticleCap=7\n[Smoke]\nMaxEC=80\nStateAIAdvance=4\nEndStateAI=20\nVelocity=9\nDeacc=.05\nDeleteOnStateLimit=yes\n").unwrap();
+        Smoke::read(&rules, "Emitter", "Smoke", 20).unwrap()
+    }
+
+    fn power_plant() -> UnitDto {
+        UnitDto {
+            id: 7,
+            side: 0,
+            kind: KIND_BUILDING,
+            x: 8,
+            y: 8,
+            type_id: Some("NAPOWR".into()),
+            hp: 750,
+            max_hp: Some(750),
+            sight: None,
+            sortie: false,
+            stride: 0,
+            stride_age: 0,
+            flash_until: 0,
+        }
+    }
+
+    #[test]
+    fn smoke_uses_state_cadence_and_expires_at_end() {
+        let smoke = damage_smoke();
+        assert_eq!(smoke.frame(3), Some(0));
+        assert_eq!(smoke.frame(4), Some(1));
+        assert_eq!(smoke.frame(79), Some(19));
+        assert_eq!(smoke.frame(80), None);
+        assert!(smoke.rise(40) < smoke.rise(20));
+        assert_eq!(smoke.rise(0), 0);
+    }
+
+    #[test]
+    fn emitter_cap_and_skipped_steps_are_local_to_each_source() {
+        let smoke = damage_smoke();
+        let between = |start, first, last| smoke.births(start, first, last).collect::<Vec<_>>();
+        assert_eq!(between(0, 0, 70), [0, 10, 20, 30, 40, 50, 60]);
+        assert_eq!(between(0, 71, 80), [80]);
+        assert_eq!(between(70, 70, 80), [70, 80]);
+        assert_eq!(between(0, 0, 1000), [930, 940, 960, 970, 980, 990, 1000]);
+        assert!(between(20, 21, 20).is_empty());
+    }
+
+    #[test]
+    fn damage_sparks_require_a_health_drop_and_age_without_paint() {
+        let rules = Ini::parse(b"[AudioVisual]\nGravity=6\n[System]\nParticleCap=6\nSpawnSparkPercentage=1\n[Spark]\nColorList=(200,50,0),(0,0,0)\nMaxEC=500\nMinZVelocity=40\nColorSpeed=.25\n").unwrap();
+        let style = SparkStyle::read(&rules, "System", "Spark").unwrap();
+        assert_eq!(style.color(2), Some([100, 25, 0, 255]));
+        assert_eq!(style.color(4), None);
+        let mut clouds = Clouds {
+            levels: Some((ratio(Some("50%"), 1.), ratio(Some(".25"), 1.))),
+            ..Clouds::default()
+        };
+        assert_eq!(clouds.levels, Some((0.5, 0.25)));
+        clouds.plans.insert(
+            "NAPOWR".into(),
+            Some(DamagePlan {
+                strength: 750,
+                offset: (0, 0),
+                smoke: Vec::new(),
+                sparks: vec![Rc::new(style)],
+            }),
+        );
+        let mut unit = power_plant();
+        assert!(clouds.begin_step(3));
+        clouds.observe(&unit, "NAPOWR", 3);
+        assert!(clouds.sparks.is_empty());
+        unit.hp = 300;
+        assert!(clouds.begin_step(4));
+        clouds.observe(&unit, "NAPOWR", 4);
+        assert_eq!(clouds.sparks.len(), 6);
+        assert!(!clouds.begin_step(4));
+        unit.hp = 600;
+        assert!(clouds.begin_step(8));
+        clouds.observe(&unit, "NAPOWR", 8);
+        assert!(clouds.sparks.is_empty());
+        assert!(clouds.begin_step(0));
+        assert!(clouds.emitters.is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires RERA21_GAME_ROOT with the player's mounted game data"]
+    fn mounted_damage_and_trails_use_real_sheets_and_survive_redraw() {
+        let root = std::env::var_os("RERA21_GAME_ROOT").expect("set RERA21_GAME_ROOT");
+        let lib = Library::open(&[root.into()], "yuri").unwrap();
+        let mut art = Art::bare_beams_host();
+        art.enable_effect_report();
+        art.rules = crate::art::load_ini_chain(&lib, lib.rules_ini_names());
+        art.art_ini = crate::art::load_ini_chain(&lib, lib.art_ini_names());
+        let land =
+            crate::terrain::test_terrain_with_map(16, 16, [0, 0, 16, 16], vec![(8, 8, 0, 13)]);
+        let mut canvas = Canvas::new();
+        let mut unit = power_plant();
+        art.update_damage_particles(&lib, std::slice::from_ref(&unit), 0);
+        unit.hp = 300;
+        for _ in 0..2 {
+            art.update_damage_particles(&lib, std::slice::from_ref(&unit), 1);
+        }
+        assert_eq!(art.effects.particles.puffs.len(), 1);
+        for x in [0, 120] {
+            art.trail_particle(&lib, "SMOKEY2", (x, 0), 1, unit.id);
+        }
+        assert_eq!(art.effects.particles.puffs.len(), 3);
+        for _ in 0..2 {
+            art.reset_effect_report();
+            art.paint_particles(&mut canvas, &land, (0, 0), 9);
+            assert!(art.drew_effect("SGRYSMK1", 2));
+            assert_eq!(
+                art.effect_report()
+                    .iter()
+                    .filter(|e| e.1 == "SMOKEY2")
+                    .count(),
+                2
+            );
+        }
+        unit.hp = 100;
+        art.update_damage_particles(&lib, std::slice::from_ref(&unit), 10);
+        art.reset_effect_report();
+        art.paint_particles(&mut canvas, &land, (0, 0), 18);
+        assert!(art.drew_effect("LGRYSMK1", 2));
+        unit.hp = 750;
+        art.update_damage_particles(&lib, std::slice::from_ref(&unit), 19);
+        art.update_damage_particles(&lib, std::slice::from_ref(&unit), 120);
+        assert!(art.effects.particles.puffs.is_empty());
+    }
+}

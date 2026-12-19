@@ -22,6 +22,7 @@ use std::collections::HashMap;
 
 const ORIGIN_X: i32 = 556;
 const ORIGIN_Y: i32 = 480;
+const KIND_INFANTRY: u8 = 0;
 const KIND_VEHICLE: u8 = 1;
 /// Matches terrain isometric half-height so deck elev shares the cell `z` scale.
 const TILE_HALF_H: i32 = 15;
@@ -61,6 +62,9 @@ struct Track {
     from_elev: u8,
     /// Deck elev at current cell; refreshed on stand / collapse.
     to_elev: u8,
+    /// Infantry can change their occupied spot when they enter the next cell.
+    from_spot: u8,
+    to_spot: u8,
     start_tick: u32,
     idle_since: u32,
     stride_dur: u16,
@@ -124,12 +128,16 @@ impl Motion {
     /// Deck elev stays 0 — prefer [`Self::update_with_session`] in a live match.
     #[cfg(test)]
     pub fn update(&mut self, state: &BattleResponse) {
-        self.sync_snapshot(state, |_, _, _| 0);
+        self.sync_snapshot(state, |_, _, _| 0, |_| None);
     }
 
     /// Sync tracks and stamp each unit's match deck elev for screen lift.
     pub fn update_with_session(&mut self, state: &BattleResponse, session: &BattleSession) {
-        self.sync_snapshot(state, |id, x, y| session.deck_elevation(id, x, y));
+        self.sync_snapshot(
+            state,
+            |id, x, y| session.deck_elevation(id, x, y),
+            |id| session.infantry_sub_cell(id),
+        );
     }
 
     /// Test helper: stamp deck elev without a live [`BattleSession`].
@@ -139,7 +147,7 @@ impl Motion {
         state: &BattleResponse,
         deck: impl FnMut(u32, i32, i32) -> u8,
     ) {
-        self.sync_snapshot(state, deck);
+        self.sync_snapshot(state, deck, |_| None);
     }
 
     /// Interpolated screen footpoints using master-clock `alpha` in `0..1`.
@@ -178,6 +186,7 @@ impl Motion {
         &mut self,
         state: &BattleResponse,
         mut deck: impl FnMut(u32, i32, i32) -> u8,
+        mut spot: impl FnMut(u32) -> Option<u8>,
     ) {
         let BattleResponse::State { tick, units, shots, .. } = state else {
             return;
@@ -187,7 +196,12 @@ impl Motion {
         self.visit_gen = self.visit_gen.wrapping_add(1);
         let visit_id = self.visit_gen;
         for unit in units.iter() {
-            self.sync_unit(tick, visit_id, unit, &mut deck);
+            let slot = if unit.kind == KIND_INFANTRY {
+                spot(unit.id).unwrap_or(0)
+            } else {
+                0
+            };
+            self.sync_unit(tick, visit_id, unit, slot, &mut deck);
         }
         for shot in shots.iter() {
             if let Some(track)=self.tracks.get_mut(&shot.from) {
@@ -218,9 +232,13 @@ impl Motion {
                 continue;
             }
             let mut idle_ticks=0;
+            let mut spot_offset = (0, 0);
             let (mx, my, elev, facing, frame, flash_q8) = match self.tracks.get(&unit.id) {
                 Some(track) => {
                     let (mx, my, elev, facing, frame) = sample_track(track, tick, frac, unit);
+                    if unit.kind == KIND_INFANTRY {
+                        spot_offset = track.spot_offset(tick, frac);
+                    }
                     if frame==0 {
                         idle_ticks=tick.saturating_sub(track.idle_since);
                     }
@@ -252,8 +270,8 @@ impl Motion {
             };
             out.push(Pose {
                 id: unit.id,
-                x: sx,
-                y: sy,
+                x: sx + spot_offset.0,
+                y: sy + spot_offset.1,
                 facing,
                 frame,
                 flash_q8,
@@ -298,6 +316,7 @@ impl Motion {
         tick: u32,
         visit_id: u32,
         unit: &UnitDto,
+        spot: u8,
         deck: &mut impl FnMut(u32, i32, i32) -> u8,
     ) {
         let incoming = unit_type_key(unit);
@@ -309,12 +328,15 @@ impl Motion {
                 // Morph / recycle: snap pose; do not re-apply consumed scene facing.
                 // Fresh Track clears flash so recycled ids never inherit the prior play.
                 *track = Track::snap(unit, normalize_type_id(incoming), 0, elev);
+                track.from_spot = spot;
+                track.to_spot = spot;
                 track.idle_since=tick;
                 track.seen_gen = visit_id;
                 Self::sync_flash(track, tick, unit);
                 return;
             }
             if track.cell_x == unit.x && track.cell_y == unit.y {
+                track.to_spot = spot;
                 // Same cell: drop walk once the authoritative stride cooldown ends.
                 // Refresh destination elev so collapse / under-deck peers snap down.
                 if track.to_elev != elev {
@@ -322,6 +344,7 @@ impl Motion {
                     track.to_elev = elev;
                 }
                 if unit.stride == 0 {
+                    track.from_spot = spot;
                     if track.moving { track.idle_since=tick; }
                     track.moving = false;
                     track.stride_dur = 0;
@@ -333,6 +356,8 @@ impl Motion {
             track.idle_since=tick;
             let dx = unit.x - track.cell_x;
             let dy = unit.y - track.cell_y;
+            track.from_spot = track.to_spot;
+            track.to_spot = spot;
             if is_stride_teleport(dx, dy) {
                 // Snap position with no lerp (same as true teleports). Facing uses
                 // the overall map delta so multi-cell host batches do not reset to 0.
@@ -444,6 +469,8 @@ impl Motion {
                     .unwrap_or(0);
                 Track::snap(unit, type_id, facing, elev)
             };
+            track.from_spot = if track.moving { 0 } else { spot };
+            track.to_spot = spot;
             track.idle_since = tick;
             track.seen_gen = visit_id;
             Self::sync_flash(&mut track, tick, unit);
@@ -453,6 +480,29 @@ impl Motion {
 }
 
 impl Track {
+    /// Project at the cell's elevation. A quarter-cell offset must not sample
+    /// the height of the neighboring terrain, especially along cliff edges.
+    fn spot_offset(&self, tick: u32, frac: f64) -> (i32, i32) {
+        fn project(spot: u8) -> (f64, f64) {
+            let half = f64::from(TILE_HALF_H);
+            match spot {
+                1 => (0.0, -half * 0.5),
+                2 => (half, 0.0),
+                3 => (-half, 0.0),
+                4 => (0.0, half * 0.5),
+                _ => (0.0, 0.0),
+            }
+        }
+        let (mut x, mut y) = project(self.to_spot);
+        if self.stride_dur != 0 && self.from_spot != self.to_spot {
+            let (ox, oy) = project(self.from_spot);
+            let t = stride_progress(tick, self.start_tick, self.stride_dur, frac);
+            x = lerp(ox, x, t);
+            y = lerp(oy, y, t);
+        }
+        (x.floor() as i32, y.floor() as i32)
+    }
+
     fn snap(unit: &UnitDto, type_id: String, facing: u8, elev: u8) -> Self {
         Self {
             cell_x: unit.x,
@@ -461,6 +511,8 @@ impl Track {
             from_y: f64::from(unit.y),
             from_elev: elev,
             to_elev: elev,
+            from_spot: 0,
+            to_spot: 0,
             start_tick: 0,
             idle_since: 0,
             stride_dur: 0,
@@ -491,6 +543,8 @@ impl Track {
             from_y: f64::from(seed.from_y),
             from_elev,
             to_elev,
+            from_spot: 0,
+            to_spot: 0,
             start_tick: seed.start_tick,
             idle_since: 0,
             stride_dur: seed.stride_dur,
@@ -1544,6 +1598,29 @@ mod tests {
             type_id: Some("MTNK".into()),
             ..infantry(id, x, y)
         }
+    }
+
+    #[test]
+    fn opening_infantry_have_distinct_pick_points_and_keep_them_until_departure() {
+        let mut motion = Motion::default();
+        let land = flat_land();
+        let state = state_with(0, vec![infantry(1, 4, 4), infantry(2, 4, 4), infantry(3, 4, 4)]);
+        motion.sync_snapshot(&state, |_, _, _| 0, |id| Some(id as u8 + 1));
+        let (cx, cy) = map_to_screen(&land, 4.0, 4.0, (0, 0), 0.0);
+        let poses = motion.poses(&state, &land, (0, 0), 0.0);
+        assert_eq!(
+            poses.iter().map(|p| (p.x - cx, p.y - cy)).collect::<Vec<_>>(),
+            [(15, 0), (-15, 0), (0, 7)]
+        );
+        let mut walker = infantry(1, 5, 4);
+        walker.stride = 4;
+        let moving = state_with(1, vec![walker]);
+        motion.sync_snapshot(&moving, |_, _, _| 0, |_| Some(4));
+        let start = motion.poses(&moving, &land, (0, 0), 0.0)[0];
+        assert_eq!((start.x, start.y), (poses[0].x, poses[0].y));
+        let track = &motion.tracks[&1];
+        assert_eq!(track.spot_offset(3, 0.0), (7, 3));
+        assert_eq!(track.spot_offset(5, 0.0), (0, 7));
     }
 
     #[test]

@@ -119,51 +119,26 @@ impl DockBook {
         self.clear_force(miner_id);
     }
 
-    /// One roster pass: ready pads + purifier headcount. Call once per economy tick.
-    /// Miners query [`Self::find_pad`] / [`Self::settle_purifiers`] against this cache
-    /// instead of rescanning the unit table each return.
-    pub(super) fn rebuild_index(
-        &mut self,
-        b: &Battle,
-        rules: &Rules,
-        meta: &HashMap<u32, UnitMeta>,
-    ) {
+    /// Dynamic readiness and footprint are sampled after worker registration.
+    /// Preserve unit order for equal-distance candidate pads.
+    pub(super) fn rebuild_index(&mut self, b: &Battle, roster: &super::Roster) {
         self.ready.clear();
-        if self.ready.capacity() < 8 {
-            self.ready.reserve(8);
-        }
-        self.purifiers = [0; 256];
-        for unit in b.units() {
-            if unit.hp <= 0 {
+        self.purifiers.fill(0);
+        for &(slot, role) in &roster.rows {
+            let unit = &b.units()[slot];
+            let purifier = role.purifier && unit.kind == KIND_BASE;
+            if (!purifier && role.dock.is_none()) || b.buildup(unit.id).is_some() {
                 continue;
             }
-            let Some(type_id) = meta.get(&unit.id).and_then(|m| m.type_id.as_deref()) else {
-                continue;
-            };
-            if unit.kind == KIND_BASE {
-                if let Some(techno) = rules.get(type_id) {
-                    if let Some(ability) = rules.abilities(techno.index) {
-                        if ability.ore_purifier && b.buildup(unit.id).is_none() {
-                            let si = usize::from(unit.side);
-                            if si < self.purifiers.len() {
-                                self.purifiers[si] = self.purifiers[si].saturating_add(1);
-                            }
-                        }
-                    }
-                }
+            if purifier {
+                let count = &mut self.purifiers[usize::from(unit.side)];
+                *count = count.saturating_add(1);
             }
-            // Ready dock without miner Dock= filter (applied at query time).
-            if !is_refinery(type_id, rules) {
-                continue;
-            }
-            if b.buildup(unit.id).is_some() {
-                continue;
-            }
+            let Some(fallback) = role.dock else { continue };
             if b.is_warped(unit.id) {
                 continue;
             }
-            let (w, h) = refinery_size(b, rules, unit.id, type_id);
-            let techno_index = rules.get(type_id).map(|t| t.index).unwrap_or(0);
+            let (w, h) = b.structure_size(unit.id).unwrap_or(fallback);
             self.ready.push(ReadyPad {
                 exact: b.has_refinery_dock(unit.id),
                 side: unit.side,
@@ -171,7 +146,7 @@ impl DockBook {
                 y: unit.y,
                 w,
                 h,
-                techno_index,
+                techno_index: role.index,
             });
         }
     }
@@ -602,7 +577,7 @@ pub(super) fn is_refinery(type_id: &str, rules: &Rules) -> bool {
             return true;
         }
     }
-    eq_id(type_id, "GAREFN") || eq_id(type_id, "NAREFN") || eq_id(type_id, "YAREFN")
+    super::named_refinery(type_id)
 }
 
 pub(super) fn chebyshev(ax: i32, ay: i32, bx: i32, by: i32) -> i32 {
@@ -629,10 +604,6 @@ pub(super) fn dist_to_rect(px: i32, py: i32, ax: i32, ay: i32, w: i32, h: i32) -
         0
     };
     dx.max(dy)
-}
-
-fn eq_id(a: &str, b: &str) -> bool {
-    a.eq_ignore_ascii_case(b)
 }
 
 /// Purifier bonus on settled credit value (General.PurifierBonus × live OrePurifier count).

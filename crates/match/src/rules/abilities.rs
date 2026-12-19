@@ -63,6 +63,7 @@ pub struct Country {
     pub multiplay_passive: bool,
     /// IncomeMult as Q16 (1.0 = 1<<16); missing → 1.0.
     pub income_q16: i64,
+    pub cost_mult: CostBonus,
     pub veteran_infantry: Vec<String>,
     pub veteran_units: Vec<String>,
     pub veteran_aircraft: Vec<String>,
@@ -861,7 +862,11 @@ fn parse_cost_bonus(lookup: &SectionIndex<'_>, section: &str) -> CostBonus {
         units_1000: mult_1000(lookup.value(section, "UnitsCostBonus").unwrap_or("")),
         aircraft_1000: mult_1000(lookup.value(section, "AircraftCostBonus").unwrap_or("")),
         buildings_1000: mult_1000(lookup.value(section, "BuildingsCostBonus").unwrap_or("")),
-        defences_1000: mult_1000(lookup.value(section, "DefencesCostBonus").unwrap_or("")),
+        defences_1000: mult_1000(
+            lookup.value(section, "DefensesCostBonus")
+                .or_else(|| lookup.value(section, "DefencesCostBonus"))
+                .unwrap_or(""),
+        ),
     }
 }
 
@@ -984,7 +989,16 @@ fn parse_country(lookup: &SectionIndex<'_>, id: String, index: u16) -> Option<Co
     let veteran_infantry = parse_list(lookup.value(section, "VeteranInfantry").unwrap_or(""));
     let veteran_units = parse_list(lookup.value(section, "VeteranUnits").unwrap_or(""));
     let veteran_aircraft = parse_list(lookup.value(section, "VeteranAircraft").unwrap_or(""));
+    let rate = |field| mult_1000(lookup.value(section, field).unwrap_or(""));
+    let cost_mult = CostBonus {
+        infantry_1000: rate("CostInfantryMult"),
+        units_1000: rate("CostUnitsMult"),
+        aircraft_1000: rate("CostAircraftMult"),
+        buildings_1000: rate("CostBuildingsMult"),
+        defences_1000: rate("CostDefensesMult"),
+    };
     Some(Country {
+        cost_mult,
         id,
         index,
         side,

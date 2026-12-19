@@ -5,17 +5,17 @@
 
 use crate::config::{RANDOM_COUNTRY, Seat, Setup};
 use crate::menu::loading::COUNTRY_KEYS;
-use rera21_match::battle::{OpeningBudget, OpeningPlan, OpeningSeat};
+use rera21_match::battle::{OpeningBudget, OpeningPlan, OpeningSeat, Random};
 use rera21_match::mission::Sections;
 use rera21_match::rules::Rules;
 use rera21_profiles::classic;
+use std::collections::HashMap;
 
 /// One escort after the seat MCV.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EscortUnit {
     pub type_id: String,
     pub kind: u8,
-    pub hp: i32,
 }
 
 /// Escort with map cell. Host marks occupation when accepting the unit.
@@ -51,42 +51,50 @@ pub fn plan_seat_placements(
     let mut plan = build_plan(setup, map_id, active, stock)?;
     plan.tech_level = Some(rules.mp.tech_level);
 
-    let mut all = Vec::with_capacity(active.len());
-    let mut remainders = Vec::with_capacity(active.len());
+    let mut all = vec![Vec::new(); active.len()];
 
     if stock {
-        let budget = plan.stock_budget(&rules, &country_refs);
-        for (i, country_id) in country_ids.iter().enumerate() {
-            let (ox, oy) = origins[i];
-            let seat_seed = seed.wrapping_add((i as u32).wrapping_mul(2_654_435_769));
-            let mut placed = Vec::new();
-            let rem = plan.spawn_stock_seat(&rules, country_id, budget, seat_seed, |type_id, kind| {
-                place_one(
-                    &rules,
-                    type_id,
-                    kind,
-                    ox,
-                    oy,
-                    map_last,
-                    seat_seed.wrapping_add(placed.len() as u32 + 17),
-                    &mut is_free,
-                    &mut placed,
-                )
-            });
-            remainders.push(rem);
-            all.push(placed);
-        }
+        // Each draw proposes one unit. Only a successful infantry landing
+        // makes that same cell available again to infantry of the same seat.
+        let mut squads = HashMap::<(i32, i32), (usize, usize)>::new();
+        let remainders = plan.place_stock_escorts(
+            &rules,
+            &country_refs,
+            origins,
+            map_last,
+            &mut Random::from_seed(seed),
+            |seat, type_id, kind, x, y| {
+                if let Some((owner, count)) = squads.get_mut(&(x, y)) {
+                    if kind != super::KIND_INFANTRY
+                        || *owner != seat
+                        || *count >= OpeningBudget::INFANTRY_PER_CELL
+                    {
+                        return false;
+                    }
+                    *count += 1;
+                } else if !is_free(x, y) {
+                    return false;
+                } else if kind == super::KIND_INFANTRY {
+                    squads.insert((x, y), (seat, 1));
+                }
+                all[seat].push(PlacedEscort {
+                    unit: EscortUnit { type_id: type_id.to_owned(), kind },
+                    x,
+                    y,
+                });
+                true
+            },
+        );
+        plan.set_remainders(remainders);
     } else {
         for (i, country_id) in country_ids.iter().enumerate() {
             let (ox, oy) = origins[i];
             let lines = plan.classic_lines_for(&rules, country_id, &country_refs);
-            let mut placed = Vec::new();
             let mut n = 0u32;
             for (type_id, kind, count) in lines {
                 for _ in 0..count {
                     let seat_seed = seed.wrapping_add((i as u32 + n).wrapping_mul(2_246_822_507));
                     let _ = place_one(
-                        &rules,
                         &type_id,
                         kind,
                         ox,
@@ -94,21 +102,18 @@ pub fn plan_seat_placements(
                         map_last,
                         seat_seed,
                         &mut is_free,
-                        &mut placed,
+                        &mut all[i],
                     );
                     n = n.saturating_add(1);
                 }
             }
-            remainders.push(0);
-            all.push(placed);
         }
+        plan.set_remainders(vec![0; active.len()]);
     }
-    plan.set_remainders(remainders);
     Ok((plan, all))
 }
 
 fn place_one(
-    rules: &Rules,
     type_id: &str,
     kind: u8,
     ox: i32,
@@ -118,7 +123,6 @@ fn place_one(
     is_free: &mut impl FnMut(i32, i32) -> bool,
     placed: &mut Vec<PlacedEscort>,
 ) -> bool {
-    let hp = hp_of(rules, type_id, kind);
     let mut at = None;
     let ok = OpeningBudget::place_ring(ox, oy, map_last, seed, |x, y| {
         if (x == ox && y == oy) || !is_free(x, y) {
@@ -132,7 +136,6 @@ fn place_one(
             unit: EscortUnit {
                 type_id: type_id.to_string(),
                 kind,
-                hp,
             },
             x,
             y,
@@ -220,18 +223,6 @@ fn build_plan(
     })
 }
 
-fn hp_of(rules: &Rules, type_id: &str, kind: u8) -> i32 {
-    if let Some(t) = rules.get(type_id) {
-        if t.strength > 0 {
-            return t.strength;
-        }
-    }
-    match kind {
-        0 => 100,
-        _ => 240,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -279,7 +270,7 @@ mod tests {
         );
         for (id, cost, owner, strength) in [
             ("E1", "200", "Americans", "125"),
-            ("E2", "200", "Russians", "125"),
+            ("E2", "100", "Russians", "125"),
             ("MTNK", "700", "Americans", "300"),
             ("HTNK", "900", "Russians", "400"),
             ("AMCV", "3000", "Americans", "1000"),
@@ -295,6 +286,67 @@ mod tests {
             );
         }
         sections
+    }
+
+    #[test]
+    fn opening_ten_uses_the_shared_cost_pool_for_each_country() {
+        let sections = sample_sections();
+        let rules = Rules::new(&sections);
+        for (countries, budget, expected) in [
+            ([0, 0], 4500, [(5, 5), (5, 5)]),
+            ([0, 4], 4750, [(5, 7), (4, 12)]),
+            ([4, 4], 5000, [(4, 14), (4, 14)]),
+        ] {
+            let mut setup = Setup::default();
+            setup.rows[0].country = countries[0];
+            setup.rows[1].country = countries[1];
+            let seats = [(0, setup.rows[0]), (1, setup.rows[1])];
+            let origins = [(12, 12), (42, 42)];
+            let mut cells = HashSet::from(origins);
+            let (plan, placed) = plan_seat_placements(
+                &sections, &setup, "yuri", "map", &seats, &origins, 60, 42,
+                |x, y| cells.insert((x, y)),
+            ).unwrap();
+            assert_eq!(plan.stock_budget(&rules, &countries.map(country_key)), budget);
+            assert_eq!(plan.remainders, [0, 0]);
+            for (index, seat) in placed.iter().enumerate() {
+                let tanks = seat.iter().take_while(|p| p.unit.kind == 1).count();
+                assert_eq!((tanks, seat.len() - tanks), expected[index]);
+                let (tank, foot) = if countries[index] == 0 { ("MTNK", "E1") } else { ("HTNK", "E2") };
+                assert!(seat[..tanks].iter().all(|p| p.unit.type_id == tank));
+                assert!(seat[tanks..].iter().all(|p| p.unit.type_id == foot));
+                let mut groups = HashMap::<(i32, i32), usize>::new();
+                for p in &seat[tanks..] {
+                    *groups.entry((p.x, p.y)).or_default() += 1;
+                }
+                assert!(groups.values().all(|&n| n <= 3));
+                assert!(groups.len() < seat.len() - tanks);
+                if countries == [0, 0] && index == 0 {
+                    let mut sizes: Vec<_> = groups.into_values().collect();
+                    sizes.sort_unstable();
+                    assert_eq!(sizes, [1, 1, 3]);
+                    assert!(seat.iter().all(|p| {
+                        let (x, y) = origins[index];
+                        (p.x - x).abs().max((p.y - y).abs()) == 4
+                    }));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn opening_one_free_cell_holds_three_soldiers_then_refunds_the_remainder() {
+        let mut sections = sample_sections();
+        sections.remove("VehicleTypes");
+        let setup = Setup::default();
+        let mut open = true;
+        let (plan, placed) = plan_seat_placements(
+            &sections, &setup, "yuri", "map", &[(0, setup.rows[0])], &[(8, 8)], 24, 7,
+            |x, y| (x, y) == (8, 4) && std::mem::take(&mut open),
+        ).unwrap();
+        assert_eq!(placed[0].len(), 3);
+        assert!(placed[0].iter().all(|p| p.unit.type_id == "E1" && (p.x, p.y) == (8, 4)));
+        assert_eq!(plan.remainders, [1400]);
     }
 
     #[test]
