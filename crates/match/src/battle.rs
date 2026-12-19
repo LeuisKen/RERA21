@@ -263,6 +263,11 @@ pub enum Request {
         #[serde(default, rename = "typeId")]
         type_id: Option<String>,
     },
+    #[serde(rename = "cancelAllBuild")]
+    CancelAllBuild {
+        #[serde(rename = "typeId")]
+        type_id: String,
+    },
     #[serde(rename = "deploy")]
     Deploy { id: u32 },
     /// Multi-select deploy / unload / brace toggle in one desktop order.
@@ -1261,7 +1266,8 @@ impl BattleSession {
             Request::PauseBuild { type_id } => self.pause_build(&type_id),
             Request::Place { x, y, type_id } => self.place_structure(x, y, type_id.as_deref()),
             Request::Sell { id } => self.sell_structure(id),
-            Request::CancelBuild { type_id } => self.cancel_build(type_id.as_deref()),
+            Request::CancelBuild { type_id } => self.cancel_build(type_id.as_deref(), false),
+            Request::CancelAllBuild { type_id } => self.cancel_build(Some(&type_id), true),
             Request::Deploy { id } => self.deploy_unit(id),
             Request::DeploySelected { ids } => self.deploy_selected_units(&ids),
             Request::Board { ids, target } => self.board_units(&ids, target),
@@ -2775,7 +2781,7 @@ impl BattleSession {
         }
     }
 
-    fn cancel_build(&mut self, type_id: Option<&str>) -> BattleResponse {
+    fn cancel_build(&mut self, type_id: Option<&str>, all: bool) -> BattleResponse {
         let Some(battle) = self.battle.as_mut() else {
             return BattleResponse::error("no_session");
         };
@@ -2783,6 +2789,7 @@ impl BattleSession {
             return BattleResponse::error("invalid_request");
         }
         let result = match type_id {
+            Some(type_id) if all => self.factory.cancel_type_all(battle, type_id),
             Some(type_id) => self.factory.cancel_type(battle, type_id),
             None => self.factory.cancel(battle),
         };

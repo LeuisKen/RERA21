@@ -275,7 +275,9 @@ impl Game {
                     // Sidebar production pause/cancel; empty chrome consumes — no ground order.
                     // Preserve selection (and Place unless cancel matches the placing type).
                     self.abort_field_gesture();
-                    let req = self.hud.right_click(x, y, &mut self.input);
+                    let req = self.state.as_ref().and_then(|state| {
+                        self.hud.right_click(x, y, state, shift, &mut self.input)
+                    });
                     if let Some(req) = req {
                         self.dispatch(req);
                     }

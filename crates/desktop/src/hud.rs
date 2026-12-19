@@ -4,7 +4,7 @@ mod cameo;
 mod radar;
 mod radar_events;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use cameo::{
@@ -128,6 +128,8 @@ pub struct Hud {
     tab_held_by_cue: bool,
     assets: Option<HudAssets>,
     hits: Vec<HitRegion>,
+    // A repeated press before the next presentation must not cancel a new hold.
+    pending_pause: HashSet<String>,
     tip: String,
     /// Last painted tip plate in canvas pixels; `None` while tip is hidden.
     tip_bounds: Option<(i32, i32, i32, i32)>,
@@ -267,6 +269,7 @@ impl Hud {
         cam: (i32, i32),
     ) {
         self.ensure_assets(lib);
+        self.pending_pause.clear();
         self.hits.clear();
 
         let BattleResponse::State {
@@ -681,9 +684,37 @@ impl Hud {
         self.handle_hit(&hit, state, input, speed, land, cam, x, y)
     }
 
-    /// Right-click on HUD: pause / cancel queued production; otherwise consume.
-    /// Never issues ground orders; selection is left intact by the caller.
-    pub fn right_click(&mut self, x: i32, y: i32, input: &mut Input) -> Option<Request> {
+    // A hit identifies the card that was presented. Multiple inputs can
+    // change the production state before the next redraw.
+    fn live_build<'a>(
+        &self,
+        state: &'a BattleResponse,
+        type_id: &str,
+    ) -> Option<(&'a Card, cameo::CameoQueueOverlay<'a>)> {
+        let BattleResponse::State { catalog, queues, current, .. } = state else {
+            return None;
+        };
+        let card = catalog.iter().find(|c| same_type_id(&c.type_id, type_id))?;
+        if cameo::sidebar_tab(card.tab) != self.active_tab {
+            return None;
+        }
+        let overlay = cameo_queue_overlay(
+            queues.as_deref().unwrap_or_default(),
+            current.as_deref(),
+            self.active_tab,
+            type_id,
+        );
+        Some((card, overlay))
+    }
+
+    pub fn right_click(
+        &mut self,
+        x: i32,
+        y: i32,
+        state: &BattleResponse,
+        shift: bool,
+        input: &mut Input,
+    ) -> Option<Request> {
         input.hover = (x, y);
         if self.menu {
             return None;
@@ -692,31 +723,36 @@ impl Hud {
             self.seed_contract_hits();
         }
         let hit = self.hit_at(x, y).cloned()?;
-        match hit.kind {
-            HitKind::Build {
-                ready,
-                paused,
-                is_head,
-                queued,
-                ..
-            } => {
-                let type_id = hit.type_id.clone();
-                if type_id.is_empty() || !queued {
-                    return None;
-                }
-                // In-progress head (not paused, not ready): pause this card only.
-                if is_head && !paused && !ready {
-                    return Some(Request::PauseBuild { type_id });
-                }
-                // Ready / paused / queued extras: cancel the matching type.
-                if matches!(&input.mode, Mode::Place(id) if same_type_id(id, &type_id)) {
-                    input.mode = Mode::Normal;
-                }
-                Some(Request::CancelBuild {
-                    type_id: Some(type_id),
-                })
-            }
-            _ => None,
+        let HitKind::Build { .. } = hit.kind else {
+            return None;
+        };
+        let type_id = hit.type_id;
+        if type_id.is_empty() {
+            return None;
+        }
+
+        let (_, overlay) = self.live_build(state, &type_id)?;
+        if !overlay.is_head && overlay.queued_count == 0 {
+            return None;
+        }
+        if self.pending_pause.contains(&type_id) {
+            return None;
+        }
+
+        // In-progress head (not paused, not ready): pause this card only.
+        if overlay.is_head && !overlay.paused && !overlay.head.map(|h| h.ready).unwrap_or(false) {
+            self.pending_pause.insert(type_id.clone());
+            return Some(Request::PauseBuild { type_id });
+        }
+
+        // Ready / paused / queued extras: cancel the matching type.
+        if matches!(&input.mode, Mode::Place(id) if same_type_id(id, &type_id)) {
+            input.mode = Mode::Normal;
+        }
+        if shift {
+            Some(Request::CancelAllBuild { type_id })
+        } else {
+            Some(Request::CancelBuild { type_id: Some(type_id) })
         }
     }
 }
@@ -804,17 +840,11 @@ impl Hud {
                 }
                 None
             }
-            HitKind::Build {
-                ready,
-                paused,
-                is_head,
-                enabled,
-                ..
-            } => {
+            HitKind::Build { .. } => {
                 let type_id = hit.type_id.clone();
-                if type_id.is_empty() {
-                    return None;
-                }
+                let (card, overlay) = self.live_build(state, &type_id)?;
+                self.pending_pause.remove(&type_id);
+                let ready = overlay.is_head && overlay.head.is_some_and(|h| h.ready);
                 if ready {
                     input.mode = Mode::Place(type_id);
                     return None;
@@ -823,10 +853,7 @@ impl Hud {
                 if matches!(input.mode, Mode::Place(_)) {
                     input.mode = Mode::Normal;
                 }
-                if is_head && paused {
-                    return Some(Request::Build { type_id });
-                }
-                if !enabled {
+                if !card.enabled && !(overlay.is_head && overlay.paused) {
                     return None;
                 }
                 Some(Request::Build { type_id })
@@ -3622,7 +3649,7 @@ mod tests {
         );
 
         // Right-click in-progress head → pause.
-        let pause = hud.right_click(x, y, &mut input);
+        let pause = hud.right_click(x, y, &state, false, &mut input);
         assert!(matches!(
             pause,
             Some(Request::PauseBuild { type_id }) if same_type_id(&type_id, "GAPOWR")
@@ -3672,7 +3699,7 @@ mod tests {
         assert_eq!(input.selected, vec![42]);
 
         // Right-click paused head → cancel.
-        let cancel = hud.right_click(x, y, &mut input);
+        let cancel = hud.right_click(x, y, &state, false, &mut input);
         assert!(matches!(
             cancel,
             Some(Request::CancelBuild { type_id: Some(ref id) }) if same_type_id(id, "GAPOWR")
@@ -3688,7 +3715,7 @@ mod tests {
             .expect("empty cameo slot");
         let ex = empty.x + empty.w / 2;
         let ey = empty.y + empty.h / 2;
-        assert!(hud.right_click(ex, ey, &mut input).is_none());
+        assert!(hud.right_click(ex, ey, &state, false, &mut input).is_none());
         assert_eq!(
             input.selected,
             vec![42],
@@ -3739,7 +3766,7 @@ mod tests {
                 ..
             })
         ));
-        let req = hud.right_click(x, y, &mut input);
+        let req = hud.right_click(x, y, &state, false, &mut input);
         assert!(matches!(
             req,
             Some(Request::CancelBuild { type_id: Some(ref id) }) if same_type_id(id, "GAPOWR")

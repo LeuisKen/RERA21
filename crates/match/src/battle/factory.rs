@@ -580,10 +580,14 @@ impl Factory {
         let qi = self.queue_of_type(type_id).ok_or("invalid_type")?;
         let (job, was_head) = {
             let queue = &mut self.tabs[qi];
+            // The active job is stored at the front, ahead of waiting copies.
             let idx = queue
                 .items
                 .iter()
-                .rposition(|j| eq_id(&j.type_id, type_id))
+                .skip(1)
+                .position(|j| eq_id(&j.type_id, type_id))
+                .map(|i| i + 1)
+                .or_else(|| queue.head().filter(|j| eq_id(&j.type_id, type_id)).map(|_| 0))
                 .ok_or("empty_queue")?;
             let was_head = idx == 0;
             let job = queue.items.remove(idx).ok_or("empty_queue")?;
@@ -593,6 +597,41 @@ impl Factory {
         if was_head {
             self.tabs[qi].paused = false;
         }
+        if self.tabs.iter().all(|q| q.is_empty()) {
+            self.low_power_skip = false;
+        }
+        self.retally_limits_from_queues();
+        self.apply_enabled(b);
+        Ok(())
+    }
+
+    pub(super) fn cancel_type_all(
+        &mut self,
+        b: &mut Battle,
+        type_id: &str,
+    ) -> Result<(), &'static str> {
+        self.flush_refund(b);
+        let qi = self.queue_of_type(type_id).ok_or("invalid_type")?;
+        let queue = &mut self.tabs[qi];
+        let was_head = queue.head().is_some_and(|j| eq_id(&j.type_id, type_id));
+        let before = queue.items.len();
+        let progressive = self.progressive;
+        let mut total_refund = 0u32;
+        queue.items.retain(|job| {
+            if !eq_id(&job.type_id, type_id) {
+                return true;
+            }
+            let refund = if progressive { job.billing.paid() } else { job.cost };
+            total_refund = total_refund.saturating_add(refund);
+            false
+        });
+        if before == queue.items.len() {
+            return Err("empty_queue");
+        }
+        if was_head {
+            queue.paused = false;
+        }
+        b.grant(total_refund);
         if self.tabs.iter().all(|q| q.is_empty()) {
             self.low_power_skip = false;
         }
@@ -5798,6 +5837,59 @@ mod tests {
 
         assert!(factory.build(&mut b, "GAPOWR").is_ok());
         assert_eq!(factory.view().1.unwrap().total, 378);
+    }
+
+    #[test]
+    fn cancel_type_removes_first_waiting_not_head() {
+        let mut sections = allied_rules_sections();
+        let soldier = sections["E1"].clone();
+        sections.get_mut("InfantryTypes").unwrap().push(("1".into(), "E2".into()));
+        sections.insert("E2".into(), soldier);
+        let rules = Rules::new(&sections);
+        let (mut b, mut meta, mut next_id) = yard_battle();
+        seed_building(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+            10,
+            "GAPOWR",
+            (6, 2),
+        );
+        seed_building(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+            11,
+            "GAPILE",
+            (6, 4),
+        );
+        b.set_economy(10000);
+        let mut factory = Factory::new(0);
+        factory.refresh(&b, &rules, &meta);
+        let balance = b.credits();
+        for id in ["E1", "E2", "E1", "E2"] {
+            factory.build(&mut b, id).unwrap();
+        }
+        factory.pause_build("E1").unwrap();
+        factory.cancel_type(&mut b, "E2").unwrap();
+        let q = &factory.tabs[TAB_INFANTRY as usize];
+        assert_eq!(q.items.iter().map(|j| j.type_id.as_str()).collect::<Vec<_>>(), ["E1", "E1", "E2"]);
+        assert!(q.paused);
+        factory.cancel_type_all(&mut b, "e2").unwrap();
+        let q = &factory.tabs[TAB_INFANTRY as usize];
+        assert!(q.paused);
+        assert_eq!(q.len(), 2);
+        assert_eq!(factory.cancel_type_all(&mut b, "E2"), Err("empty_queue"));
+        factory.build(&mut b, "E2").unwrap();
+        factory.cancel_type_all(&mut b, "E1").unwrap();
+        let q = &factory.tabs[TAB_INFANTRY as usize];
+        assert_eq!(q.len(), 1);
+        assert_eq!(q.head().unwrap().type_id, "E2");
+        assert!(!q.paused);
+        factory.cancel_type(&mut b, "E2").unwrap();
+        assert_eq!(b.credits(), balance);
     }
 
     #[test]
