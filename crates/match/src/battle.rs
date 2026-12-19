@@ -13,6 +13,8 @@ mod wings;
 #[cfg(test)]
 mod skirmish_tests;
 
+pub(crate) use deploy::ScriptDeploy;
+
 use base64::Engine;
 use factory::Factory;
 use harvest::Harvest;
@@ -815,7 +817,7 @@ impl BattleSession {
         }
         let stock = profile.module.economy == classic::Economy::StockResources;
 
-        let rules = req.rules.as_ref().map(Rules::new);
+        let mut rules = req.rules.as_ref().map(Rules::new);
         let mut unit_meta = HashMap::new();
         let mut footprints = HashMap::new();
         let mut prepared =
@@ -826,6 +828,8 @@ impl BattleSession {
         if let Err(code) = apply_skirmish_teams(&mut prepared, &req.skirmish_seats) {
             return BattleResponse::error(code);
         }
+        // Profile flag only — never infer from economy / filename / faction.
+        prepared.set_strict_garrison(profile.module.strict_garrison);
         prepared.enable_production(stock);
         if req.campaign {
             prepared.set_campaign(true);
@@ -943,14 +947,19 @@ impl BattleSession {
             observe_mission_world(mission, &prepared, rules.as_ref(), &unit_meta);
             mission.observe_types(rules.as_ref(), live_type_ids(prepared.units(), &unit_meta));
             let arrivals = mission.advance(0);
-            effects::apply(
+            let tech_changed = effects::apply(
                 &mut prepared,
-                rules.as_ref(),
+                rules.as_mut(),
                 &mut unit_meta,
                 &mut next_id,
                 mission,
                 &mut registered_owners,
             );
+            if tech_changed {
+                if let Some(rules_ref) = rules.as_ref() {
+                    factory.refresh_after_tech_change(&prepared, rules_ref, &unit_meta);
+                }
+            }
             spawn_arrivals(
                 &mut prepared,
                 rules.as_ref(),
@@ -967,7 +976,13 @@ impl BattleSession {
         if let Some(mission) = mission.as_mut() {
             // Tick 0 team scripts after spawn + opening seeds; skip if already ended.
             if mission.winner().is_none() {
-                mission.tick_teams(&mut prepared);
+                match rules.as_ref() {
+                    Some(rules_ref) => {
+                        let deploy = ScriptDeploy::new(rules_ref, &mut factory, &mut unit_meta);
+                        mission.tick_teams_with_deploy(&mut prepared, Some(deploy));
+                    }
+                    None => mission.tick_teams_with_deploy(&mut prepared, None),
+                }
             }
             if let Some(rules_ref) = rules.as_ref() {
                 factory.refresh(&prepared, rules_ref, &unit_meta);
@@ -1254,14 +1269,20 @@ impl BattleSession {
         {
             let battle = self.battle.as_mut().expect("checked above");
             let mission = self.mission.as_mut().expect("checked above");
-            effects::apply(
+            let tech_changed = effects::apply(
                 battle,
-                self.rules.as_ref(),
+                self.rules.as_mut(),
                 &mut self.unit_meta,
                 &mut self.next_id,
                 mission,
                 &mut self.registered_owners,
             );
+            if tech_changed {
+                if let Some(rules) = self.rules.as_ref() {
+                    self.factory
+                        .refresh_after_tech_change(battle, rules, &self.unit_meta);
+                }
+            }
         }
         if !arrivals.is_empty() {
             let battle = self.battle.as_mut().expect("checked above");
@@ -1288,8 +1309,17 @@ impl BattleSession {
                 .as_ref()
                 .is_some_and(|mission| mission.winner().is_some());
         if !ended {
-            if let (Some(battle), Some(mission)) = (self.battle.as_mut(), self.mission.as_mut()) {
-                mission.tick_teams(battle);
+            if let (Some(battle), Some(mission), Some(rules)) = (
+                self.battle.as_mut(),
+                self.mission.as_mut(),
+                self.rules.as_ref(),
+            ) {
+                let deploy = ScriptDeploy::new(rules, &mut self.factory, &mut self.unit_meta);
+                mission.tick_teams_with_deploy(battle, Some(deploy));
+            } else if let (Some(battle), Some(mission)) =
+                (self.battle.as_mut(), self.mission.as_mut())
+            {
+                mission.tick_teams_with_deploy(battle, None);
             }
         }
         sight
@@ -10270,6 +10300,172 @@ mod tests {
         assert_eq!(
             handle(&mut locked, &json!({"op": "deploySelected", "ids": [1]})),
             BattleResponse::error("input_locked")
+        );
+    }
+
+    /// Tick-0 CreateTeam → Deploy must receive live ScriptDeploy and morph AMCV.
+    #[test]
+    fn start_tick0_team_deploy_reaches_amcv_morph() {
+        let mut session = BattleSession::new();
+        let body = json!({
+            "op": "start",
+            "profileId": "ra2",
+            "width": 16,
+            "height": 16,
+            "blocked": [],
+            "campaign": true,
+            "rules": {
+                "InfantryTypes": [["0", "E1"]],
+                "VehicleTypes": [["0", "AMCV"]],
+                "BuildingTypes": [["0", "GACNST"]],
+                "E1": [
+                    ["Strength", "125"],
+                    ["Sight", "4"],
+                    ["TechLevel", "1"]
+                ],
+                "AMCV": [
+                    ["Strength", "1000"],
+                    ["Sight", "6"],
+                    ["Speed", "4"],
+                    ["DeploysInto", "GACNST"],
+                    ["TechLevel", "-1"]
+                ],
+                "GACNST": [
+                    ["Strength", "1000"],
+                    ["Sight", "8"],
+                    ["Foundation", "4x4"],
+                    ["UndeploysInto", "AMCV"],
+                    ["Factory", "BuildingType"]
+                ]
+            },
+            "types": { "1": "AMCV", "2": "E1" },
+            "owners": { "1": "Greece", "2": "Soviets" },
+            "units": [
+                {"id": 1, "side": 0, "kind": 1, "x": 5, "y": 5, "hp": 240},
+                {"id": 2, "side": 1, "kind": 0, "x": 14, "y": 14, "hp": 100}
+            ],
+            "scenario": {
+                "Basic": [["Player", "Greece"]],
+                "Greece": [["Country", "Greeks"], ["Allies", "Greece"]],
+                "Soviets": [["Country", "Russians"], ["Allies", "Soviets"]],
+                "Houses": [["0", "Greece"], ["1", "Soviets"]],
+                "ScriptTypes": [["0", "scDeploy"]],
+                "scDeploy": [["0", "9,0"]],
+                "TaskForces": [["0", "tfDeploy"]],
+                "tfDeploy": [["0", "1,AMCV"]],
+                "TeamTypes": [["0", "teamDeploy"]],
+                "teamDeploy": [
+                    ["House", "Greece"],
+                    ["TaskForce", "tfDeploy"],
+                    ["Script", "scDeploy"],
+                    ["Full", "yes"]
+                ],
+                "Tags": [["tagDeploy", "0,Deploy,deployTrig"]],
+                "Triggers": [["deployTrig", "Greece,<none>,Deploy,0,1,1,1,0"]],
+                "Events": [["deployTrig", "1,8,0,0"]],
+                "Actions": [["deployTrig", "1,4,0,teamDeploy,0,0,0,0,A"]]
+            }
+        });
+        let started = handle(&mut session, &body);
+        let BattleResponse::State { units, .. } = started else {
+            panic!("expected state, got {started:?}");
+        };
+        let yard = units.iter().find(|u| u.id == 1).expect("amcv id survives");
+        assert_eq!(yard.kind, 2, "tick0 ScriptDeploy must expand AMCV");
+        assert_eq!(yard.type_id.as_deref(), Some("GACNST"));
+        assert_eq!((yard.x, yard.y), (4, 4), "expand origin is live cell − 1");
+
+        // Non-zero tick path must keep the same ScriptDeploy wiring without reverting.
+        let stepped = handle(&mut session, &json!({"op": "step", "ticks": 1}));
+        let BattleResponse::State { units, tick, .. } = stepped else {
+            panic!("expected state after step, got {stepped:?}");
+        };
+        assert_eq!(tick, 1);
+        let yard = units.iter().find(|u| u.id == 1).expect("yard remains");
+        assert_eq!(yard.type_id.as_deref(), Some("GACNST"));
+        assert_eq!(yard.kind, 2);
+    }
+
+    /// Action 106 (SetObjectTechLevel) params reach mut Rules via start→step apply.
+    #[test]
+    fn start_step_action_106_tech_level_reaches_rules() {
+        let mut session = BattleSession::new();
+        let body = json!({
+            "op": "start",
+            "profileId": "ra2",
+            "width": 8,
+            "height": 6,
+            "blocked": [],
+            "campaign": true,
+            "rules": {
+                "InfantryTypes": [["0", "E1"]],
+                "VehicleTypes": [["0", "HTK"]],
+                "E1": [
+                    ["Strength", "125"],
+                    ["Sight", "4"],
+                    ["TechLevel", "1"]
+                ],
+                "HTK": [
+                    ["Strength", "300"],
+                    ["Sight", "4"],
+                    ["Speed", "6"],
+                    ["TechLevel", "2"]
+                ]
+            },
+            "types": { "1": "E1", "2": "HTK" },
+            "owners": { "1": "Greece", "2": "Soviets" },
+            "units": [
+                {"id": 1, "side": 0, "kind": 0, "x": 1, "y": 1, "hp": 100},
+                {"id": 2, "side": 1, "kind": 1, "x": 6, "y": 4, "hp": 240}
+            ],
+            "scenario": {
+                "Basic": [["Player", "Greece"]],
+                "Greece": [["Country", "Greeks"], ["Allies", "Greece"]],
+                "Soviets": [["Country", "Russians"], ["Allies", "Soviets"]],
+                "Houses": [["0", "Greece"], ["1", "Soviets"]],
+                "Tags": [["tagTech", "0,Tech,techTrig"]],
+                "Triggers": [["techTrig", "Greece,<none>,Tech,0,1,1,1,0"]],
+                "Events": [["techTrig", "1,8,0,0"]],
+                // P2 = type name, P7 = tech level (auxiliary).
+                "Actions": [["techTrig", "1,106,0,E1,0,0,0,0,9"]]
+            }
+        });
+        let started = handle(&mut session, &body);
+        assert!(
+            matches!(started, BattleResponse::State { tick: 0, .. }),
+            "expected tick-0 state, got {started:?}"
+        );
+        let level = session
+            .rules
+            .as_ref()
+            .and_then(|r| r.get("E1"))
+            .map(|t| t.tech_level);
+        assert_eq!(
+            level,
+            Some(9),
+            "action 106 must mutate E1 tech level at tick0"
+        );
+
+        // Step path re-enters apply with &mut Rules; level must stick.
+        let stepped = handle(&mut session, &json!({"op": "step", "ticks": 1}));
+        assert!(
+            matches!(stepped, BattleResponse::State { tick: 1, .. }),
+            "expected tick-1 state, got {stepped:?}"
+        );
+        let level = session
+            .rules
+            .as_ref()
+            .and_then(|r| r.get("E1"))
+            .map(|t| t.tech_level);
+        assert_eq!(level, Some(9));
+        assert_eq!(
+            session
+                .rules
+                .as_ref()
+                .and_then(|r| r.get("HTK"))
+                .map(|t| t.tech_level),
+            Some(2),
+            "unrelated type must keep authored tech level"
         );
     }
 }

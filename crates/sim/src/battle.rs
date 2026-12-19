@@ -503,6 +503,8 @@ pub struct Battle {
     skirmish_end_managed: bool,
     /// Skirmish hold/defend AI (local fire + delayed map chase). Off by default.
     base_ai: bool,
+    /// YR-style garrison admission (buildup ready + center playable). Default off.
+    strict_garrison: bool,
     production: Option<production::Production>,
     /// Reserved kind-2 footprints by unit id (sorted). Anchor is the unit cell.
     structures: Vec<StructureFootprint>,
@@ -585,6 +587,7 @@ impl Battle {
             campaign: false,
             skirmish_end_managed: false,
             base_ai: false,
+            strict_garrison: false,
             production: None,
             structures: Vec::new(),
             occ: vec![0; cells],
@@ -715,6 +718,12 @@ impl Battle {
     /// Only non-campaign battles honor this flag.
     pub fn set_base_ai(&mut self, active: bool) {
         self.base_ai = active;
+    }
+
+    /// Enable YR-style garrison admission gates. Default `false` (RA2 path).
+    /// Intended to be set from the resolved profile before play begins.
+    pub fn set_strict_garrison(&mut self, enabled: bool) {
+        self.strict_garrison = enabled;
     }
 
     /// End an active campaign with an explicit winner (`0` player, `1` enemy).

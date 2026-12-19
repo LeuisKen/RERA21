@@ -211,6 +211,20 @@ impl Rules {
             .and_then(|key| self.by_id.get(key))
     }
 
+    /// Session TechLevel write for an existing indexed techno (action 106).
+    /// Unknown ids are ignored and never invented. Returns true only when the
+    /// stored level actually changes.
+    pub fn set_object_tech_level(&mut self, id: &str, level: i32) -> bool {
+        let Some(techno) = map_get_normalized_mut(&mut self.by_id, id) else {
+            return false;
+        };
+        if techno.tech_level == level {
+            return false;
+        }
+        techno.tech_level = level;
+        true
+    }
+
     /// True when `type_id` matches General.PrerequisiteProcAlternate (vehicle substitute for PROC).
     pub fn is_proc_alternate(&self, type_id: &str) -> bool {
         self.proc_alternate.iter().any(|name| eq_key(name, type_id))
@@ -1889,6 +1903,27 @@ fn map_get_normalized<'a, V>(map: &'a BTreeMap<String, V>, name: &str) -> Option
     map.get::<str>(&normalize_key(name))
 }
 
+fn map_get_normalized_mut<'a, V>(
+    map: &'a mut BTreeMap<String, V>,
+    name: &str,
+) -> Option<&'a mut V> {
+    let trimmed = name.trim();
+    if trimmed.len() <= MAX_NAME && trimmed.is_ascii() {
+        if trimmed.bytes().all(|b| !b.is_ascii_uppercase()) {
+            return map.get_mut::<str>(trimmed);
+        }
+        let mut buf = [0u8; MAX_NAME];
+        let len = trimmed.len();
+        buf[..len].copy_from_slice(trimmed.as_bytes());
+        let lower = &mut buf[..len];
+        lower.make_ascii_lowercase();
+        if let Ok(key) = std::str::from_utf8(lower) {
+            return map.get_mut::<str>(key);
+        }
+    }
+    map.get_mut::<str>(&normalize_key(name))
+}
+
 pub(super) fn eq_key(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b)
 }
@@ -2226,6 +2261,36 @@ mod tests {
         assert_eq!(rules.get("ORCA").unwrap().mobility, 2);
 
         assert_eq!(rules.iter().count(), 8);
+    }
+
+    #[test]
+    fn set_object_tech_level_mutates_indexed_only_and_isolates_reparse() {
+        let ini = sections(&[
+            ("InfantryTypes", &[("0", "E1"), ("1", "SEAL")]),
+            ("E1", &[("TechLevel", "1"), ("Cost", "200")]),
+            ("SEAL", &[("TechLevel", "9"), ("Cost", "1000")]),
+        ]);
+        let mut rules = Rules::new(&ini);
+        assert_eq!(rules.get("E1").unwrap().tech_level, 1);
+
+        // Disable, unlock, case-insensitive id; unknown never invented.
+        assert!(rules.set_object_tech_level("E1", -1));
+        assert_eq!(rules.get("E1").unwrap().tech_level, -1);
+        assert!(rules.set_object_tech_level("e1", 2));
+        assert_eq!(rules.get("E1").unwrap().tech_level, 2);
+        assert!(!rules.set_object_tech_level("E1", 2), "repeat same level");
+        assert!(!rules.set_object_tech_level("NOPE", 5));
+        assert!(rules.get("NOPE").is_none());
+        assert_eq!(
+            rules.get("SEAL").unwrap().tech_level,
+            9,
+            "other ids untouched"
+        );
+
+        // Fresh Rules from the same sections restores original TechLevel.
+        let fresh = Rules::new(&ini);
+        assert_eq!(fresh.get("E1").unwrap().tech_level, 1);
+        assert_eq!(rules.get("E1").unwrap().tech_level, 2);
     }
 
     #[test]

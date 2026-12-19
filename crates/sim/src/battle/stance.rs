@@ -71,13 +71,27 @@ impl Battle {
     /// Clears orders, cancels boarding / capture / maneuvers, keeps fire cooldown,
     /// and swaps the active primary with the stashed profile. Atomic on failure.
     pub fn toggle_stance(&mut self, id: u32) -> bool {
+        self.toggle_stance_for(SIDE_PLAYER, id)
+    }
+
+    /// Scenario / team-script toggle for the real owning `side`.
+    /// Same cancel + swap path as [`Self::toggle_stance`]; exact side match only
+    /// (allies are not owners). Rejects mind-controlled / missing / dead /
+    /// unconfigured / non-infantry without partial mutation.
+    pub fn script_toggle_stance(&mut self, side: u8, id: u32) -> bool {
+        self.toggle_stance_for(side, id)
+    }
+
+    /// Shared side-aware toggle: cancel reservations, clear orders / maneuvers,
+    /// preserve fire cooldown, swap primary with the stance stash.
+    fn toggle_stance_for(&mut self, side: u8, id: u32) -> bool {
         if self.winner.is_some() {
             return false;
         }
         let Some(i) = self.index_of(id) else {
             return false;
         };
-        if !self.toggle_stance_eligible(i) {
+        if !self.toggle_stance_eligible_for(side, i) {
             return false;
         }
 
@@ -88,7 +102,7 @@ impl Battle {
         let Some(i) = self.index_of(id) else {
             return false;
         };
-        if !self.toggle_stance_eligible(i) {
+        if !self.toggle_stance_eligible_for(side, i) {
             return false;
         }
 
@@ -129,7 +143,7 @@ impl Battle {
     /// Used to classify DeploySelected toggle candidates from shared pre-exec state.
     pub fn can_toggle_stance(&self, id: u32) -> bool {
         match self.index_of(id) {
-            Some(i) => self.toggle_stance_eligible(i),
+            Some(i) => self.toggle_stance_eligible_for(SIDE_PLAYER, i),
             None => false,
         }
     }
@@ -150,9 +164,12 @@ impl Battle {
         self.swap_stance_at(ui);
     }
 
-    fn toggle_stance_eligible(&self, i: usize) -> bool {
+    /// Exact-side owner gates shared by player and script toggle paths.
+    /// Roster presence (`index_of`) already excludes limbo passengers / crew.
+    /// Allies must pass their own side; same-team peer sides are not owners.
+    fn toggle_stance_eligible_for(&self, side: u8, i: usize) -> bool {
         let u = self.units[i];
-        if u.hp <= 0 || u.side != SIDE_PLAYER || u.kind != KIND_INFANTRY {
+        if u.hp <= 0 || u.side != side || u.kind != KIND_INFANTRY {
             return false;
         }
         if self.is_controlled(u.id) {
@@ -210,8 +227,8 @@ fn apply_primary(spec: &mut UnitSpec, w: WeaponSpec) {
 #[cfg(test)]
 mod tests {
     use super::super::{
-        KIND_BASE, KIND_INFANTRY, KIND_TANK, SIDE_ENEMY, SIDE_PLAYER, Special, TARGETS_GROUND,
-        Unit, UnitSpec, WeaponSpec, default_hp, maneuvers::Maneuver,
+        KIND_BASE, KIND_INFANTRY, KIND_TANK, SIDE_ALLY, SIDE_ENEMY, SIDE_PLAYER, Special,
+        TARGETS_GROUND, Unit, UnitSpec, WeaponSpec, default_hp, maneuvers::Maneuver,
     };
     use super::*;
     use alloc::vec;
@@ -797,5 +814,145 @@ mod tests {
         assert!(!b.is_deployed(1));
         assert!(!b.can_toggle_stance(1));
         assert!(!b.toggle_stance(1));
+    }
+
+    #[test]
+    fn script_toggle_stance_non_player_success_and_double_flip() {
+        let mut b = Battle::new(
+            6,
+            4,
+            vec![
+                u(1, SIDE_ENEMY, KIND_INFANTRY, 1, 1),
+                u(9, SIDE_PLAYER, KIND_INFANTRY, 5, 3),
+            ],
+            open_map(6, 4),
+        );
+        ready_brace(&mut b, 1);
+        let i = b.index_of(1).unwrap();
+        b.agents[i].order = Order::Attack { target: 9 };
+        b.agents[i].maneuver = Maneuver::Hold;
+        b.agents[i].cooldown = 5;
+        b.agents[i].retaliate = true;
+
+        assert!(b.script_toggle_stance(SIDE_ENEMY, 1));
+        assert!(b.is_deployed(1));
+        assert_eq!(primary_damage(&b, 1), 25);
+        assert_eq!(primary_anim_prefix(&b, 1), *b"SECOND\0");
+        let i = b.index_of(1).unwrap();
+        assert!(matches!(b.agents[i].order, Order::Idle));
+        assert_eq!(b.agents[i].maneuver, Maneuver::None);
+        assert!(!b.agents[i].retaliate);
+        assert_eq!(b.agents[i].cooldown, 5);
+
+        // Second toggle restores primary (script Deploy is a toggle).
+        assert!(b.script_toggle_stance(SIDE_ENEMY, 1));
+        assert!(!b.is_deployed(1));
+        assert_eq!(primary_damage(&b, 1), 10);
+        assert_eq!(primary_anim_prefix(&b, 1), *b"PRIMARY");
+        assert_eq!(b.agents[b.index_of(1).unwrap()].cooldown, 5);
+    }
+
+    #[test]
+    fn script_toggle_stance_rejects_ally_control_dead_missing_unconfigured() {
+        let mut b = Battle::new(
+            8,
+            4,
+            vec![
+                u(1, SIDE_ALLY, KIND_INFANTRY, 1, 1),
+                u(2, SIDE_PLAYER, KIND_INFANTRY, 2, 1),
+                u(3, SIDE_ENEMY, KIND_INFANTRY, 3, 1),
+                u(4, SIDE_ENEMY, KIND_INFANTRY, 4, 1),
+                u(5, SIDE_PLAYER, KIND_INFANTRY, 5, 1),
+                u(9, SIDE_ENEMY, KIND_BASE, 7, 3),
+            ],
+            open_map(8, 4),
+        );
+        ready_brace(&mut b, 1);
+        ready_brace(&mut b, 3);
+        ready_brace(&mut b, 4);
+        assert!(b.configure(5, dual_infantry()));
+
+        // Ally is not owned by player / enemy sides.
+        assert!(!b.script_toggle_stance(SIDE_PLAYER, 1));
+        assert!(!b.script_toggle_stance(SIDE_ENEMY, 1));
+        assert!(!b.is_deployed(1));
+        assert_eq!(primary_damage(&b, 1), 10);
+        // Real owner side succeeds.
+        assert!(b.script_toggle_stance(SIDE_ALLY, 1));
+        assert!(b.is_deployed(1));
+        assert_eq!(primary_damage(&b, 1), 25);
+
+        // Mind-controlled: reject for both old and new side; no swap.
+        assert!(b.configure(
+            2,
+            UnitSpec {
+                max_hp: 100,
+                targets: TARGETS_GROUND,
+                range_256: 5 * 256,
+                damage: 1,
+                rof: 12,
+                speed: 4,
+                armor: 0,
+                verses: [1000; 11],
+                secondary: None,
+            },
+        ));
+        assert!(b.configure_special(
+            2,
+            Special {
+                capacity: 1,
+                ..Special::default()
+            },
+        ));
+        let ai = b.index_of(2).unwrap();
+        let ti = b.index_of(3).unwrap();
+        assert!(b.control_fire(ai, ti));
+        assert!(b.is_controlled(3));
+        assert_eq!(b.units[b.index_of(3).unwrap()].side, SIDE_PLAYER);
+        assert!(!b.script_toggle_stance(SIDE_ENEMY, 3));
+        assert!(!b.script_toggle_stance(SIDE_PLAYER, 3));
+        assert!(!b.is_deployed(3));
+        assert_eq!(primary_damage(&b, 3), 10);
+
+        // Dead / missing / unconfigured: atomic reject.
+        let dead = b.index_of(4).unwrap();
+        b.units[dead].hp = 0;
+        assert!(!b.script_toggle_stance(SIDE_ENEMY, 4));
+        assert!(!b.is_deployed(4));
+        assert_eq!(primary_damage(&b, 4), 10);
+        assert!(!b.script_toggle_stance(SIDE_ENEMY, 99));
+        assert!(!b.script_toggle_stance(SIDE_PLAYER, 5));
+        assert!(b.agents[b.index_of(5).unwrap()].stance.is_none());
+    }
+
+    #[test]
+    fn script_toggle_stance_player_cannot_operate_enemy() {
+        let mut b = Battle::new(
+            6,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 2, 1),
+                u(9, SIDE_ENEMY, KIND_INFANTRY, 5, 3),
+            ],
+            open_map(6, 4),
+        );
+        ready_brace(&mut b, 1);
+        ready_brace(&mut b, 2);
+
+        // Player API and player-side script both leave enemy brace untouched.
+        assert!(!b.toggle_stance(2));
+        assert!(!b.script_toggle_stance(SIDE_PLAYER, 2));
+        assert!(!b.can_toggle_stance(2));
+        assert!(!b.is_deployed(2));
+        assert_eq!(primary_damage(&b, 2), 10);
+
+        // Player unit still toggles via both entry points.
+        assert!(b.script_toggle_stance(SIDE_PLAYER, 1));
+        assert!(b.is_deployed(1));
+        assert_eq!(primary_damage(&b, 1), 25);
+        assert!(b.toggle_stance(1));
+        assert!(!b.is_deployed(1));
+        assert_eq!(primary_damage(&b, 1), 10);
     }
 }

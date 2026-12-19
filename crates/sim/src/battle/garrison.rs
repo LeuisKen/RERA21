@@ -478,10 +478,11 @@ impl Battle {
             .is_some_and(|q| q.capacity > 0)
     }
 
-    /// Shelter structure gates shared by player and script paths.
+    /// Shelter structure gates shared by player, script, and arrival recheck.
     ///
-    /// TODO(compat): YR Ready / warped-out / playfield-bounds gates are not applied
-    /// (RA2 CanBeOccupiedBy only). Morph / exact height checks stay at the script layer.
+    /// Strict mode (`Battle::set_strict_garrison`) adds buildup-ready and center
+    /// playable checks. TODO(compat): sell / warped-out states are not modelled
+    /// here yet; do not invent stand-ins until those traits exist.
     fn shelter_structure_ok(&self, ti: usize) -> bool {
         if !self.is_shelter_unit(ti) {
             return false;
@@ -492,7 +493,30 @@ impl Battle {
         if self.is_controlled(self.units[ti].id) {
             return false;
         }
+        if self.strict_garrison {
+            if self.building_up(ti) {
+                return false;
+            }
+            let (cx, cy) = self.shelter_center_cell(ti);
+            if !self.cell_playable(cx, cy) {
+                return false;
+            }
+        }
         true
+    }
+
+    /// Footprint center cell: `anchor + floor(size/2 - 0.5)` = `(w-1)/2`, `(h-1)/2`.
+    /// No reserved footprint → building anchor.
+    fn shelter_center_cell(&self, ti: usize) -> (i32, i32) {
+        let b = self.units[ti];
+        match self.footprint(b.id) {
+            Some(fp) => {
+                let ox = fp.w.saturating_sub(1) / 2;
+                let oy = fp.h.saturating_sub(1) / 2;
+                (b.x.saturating_add(ox), b.y.saturating_add(oy))
+            }
+            None => (b.x, b.y),
+        }
     }
 
     /// Neutral / multiplay-passive or same side as the occupant (House refined by scripts).
@@ -1444,5 +1468,207 @@ mod tests {
         assert!(!b.script_garrison_ok(3, 1), "reservation fills capacity");
         assert!(!b.script_garrison(3, 1));
         assert!(b.garrison_target_of(3).is_none());
+    }
+
+    #[test]
+    fn strict_default_off_matches_ra2_loose_admission() {
+        let mut b = open_battle(vec![
+            Unit {
+                id: 1,
+                side: SIDE_NEUTRAL,
+                x: 4,
+                y: 4,
+                hp: 800,
+                kind: KIND_BASE,
+            },
+            Unit {
+                id: 2,
+                side: SIDE_PLAYER,
+                x: 3,
+                y: 4,
+                hp: 100,
+                kind: KIND_INFANTRY,
+            },
+        ]);
+        assert!(b.configure_quarters(1, quarters_building(3, false, 25)));
+        assert!(b.configure_quarters(2, quarters_occupier(5, 10)));
+        assert!(b.begin_buildup(1, 8));
+        assert!(b.buildup(1).is_some());
+        // Default (RA2): buildup does not block garrison.
+        assert!(b.can_garrison(&[2], 1));
+        assert!(b.garrison(&[2], 1));
+        assert_eq!(b.garrison_target_of(2), Some(1));
+    }
+
+    #[test]
+    fn strict_blocks_buildup_until_ready_player_and_script() {
+        let mut b = open_battle(vec![
+            Unit {
+                id: 1,
+                side: SIDE_NEUTRAL,
+                x: 4,
+                y: 4,
+                hp: 800,
+                kind: KIND_BASE,
+            },
+            Unit {
+                id: 2,
+                side: SIDE_PLAYER,
+                x: 3,
+                y: 4,
+                hp: 100,
+                kind: KIND_INFANTRY,
+            },
+            Unit {
+                id: 3,
+                side: SIDE_ENEMY,
+                x: 5,
+                y: 4,
+                hp: 100,
+                kind: KIND_INFANTRY,
+            },
+        ]);
+        b.set_campaign(true);
+        b.set_strict_garrison(true);
+        assert!(b.configure_quarters(1, quarters_building(3, false, 25)));
+        assert!(b.configure_quarters(2, quarters_occupier(5, 10)));
+        assert!(b.configure_quarters(3, quarters_occupier(5, 10)));
+        assert!(b.begin_buildup(1, 3));
+        assert!(!b.can_garrison(&[2], 1));
+        assert!(!b.garrison(&[2], 1));
+        assert!(!b.script_garrison_ok(3, 1));
+        assert!(!b.script_garrison(3, 1));
+        // Advance past buildup window (start+total inclusive still building).
+        for _ in 0..4 {
+            b.tick = b.tick.saturating_add(1);
+        }
+        assert!(b.buildup(1).is_none());
+        assert!(b.can_garrison(&[2], 1));
+        assert!(b.script_garrison_ok(3, 1));
+        assert!(b.garrison(&[2], 1));
+        assert_eq!(b.garrison_target_of(2), Some(1));
+    }
+
+    #[test]
+    fn strict_center_playable_vs_anchor_fallback() {
+        // 4×4 footprint at (2,2) → center (3,3). Anchor (2,2) stays playable alone.
+        let mut b = open_battle(vec![
+            Unit {
+                id: 1,
+                side: SIDE_NEUTRAL,
+                x: 2,
+                y: 2,
+                hp: 800,
+                kind: KIND_BASE,
+            },
+            Unit {
+                id: 2,
+                side: SIDE_PLAYER,
+                x: 1,
+                y: 2,
+                hp: 100,
+                kind: KIND_INFANTRY,
+            },
+            Unit {
+                id: 3,
+                side: SIDE_ENEMY,
+                x: 0,
+                y: 0,
+                hp: 100,
+                kind: KIND_INFANTRY,
+            },
+        ]);
+        b.set_campaign(true);
+        b.set_strict_garrison(true);
+        assert!(b.configure_quarters(1, quarters_building(5, false, 25)));
+        assert!(b.configure_quarters(2, quarters_occupier(5, 10)));
+        assert!(b.configure_quarters(3, quarters_occupier(5, 10)));
+
+        let mut mask = vec![false; 64];
+        mask[2 * 8 + 2] = true; // anchor only
+        assert!(b.set_playable(mask));
+
+        // No footprint → center falls back to anchor → admit.
+        assert!(b.can_garrison(&[2], 1));
+        assert!(b.script_garrison_ok(3, 1));
+
+        assert!(b.reserve_structure(1, 4, 4));
+        let bi = b.index_of(1).unwrap();
+        assert_eq!(b.shelter_center_cell(bi), (3, 3));
+        // Center (3,3) outside playable → reject; anchor alone is not enough.
+        assert!(!b.can_garrison(&[2], 1));
+        assert!(!b.script_garrison_ok(3, 1));
+
+        // Restore center playable → both paths agree again.
+        let mut ok = vec![false; 64];
+        ok[2 * 8 + 2] = true;
+        ok[3 * 8 + 3] = true;
+        // set_playable only at tick 0 — already tick 0.
+        assert!(b.set_playable(ok));
+        assert!(b.can_garrison(&[2], 1));
+        assert!(b.script_garrison_ok(3, 1));
+    }
+
+    #[test]
+    fn strict_arrival_cancels_when_buildup_starts() {
+        let mut b = open_battle(vec![
+            Unit {
+                id: 1,
+                side: SIDE_NEUTRAL,
+                x: 4,
+                y: 4,
+                hp: 800,
+                kind: KIND_BASE,
+            },
+            Unit {
+                id: 2,
+                side: SIDE_PLAYER,
+                x: 0,
+                y: 0,
+                hp: 100,
+                kind: KIND_INFANTRY,
+            },
+        ]);
+        b.set_strict_garrison(true);
+        assert!(b.configure_quarters(1, quarters_building(3, false, 25)));
+        assert!(b.configure_quarters(2, quarters_occupier(5, 10)));
+        assert!(b.garrison(&[2], 1));
+        assert_eq!(b.garrison_target_of(2), Some(1));
+        // Approach in flight: shelter enters buildup → arrival recheck clears.
+        assert!(b.begin_buildup(1, 8));
+        b.tick_garrisons();
+        assert!(b.garrison_target_of(2).is_none());
+        assert!(!b.is_carried(2));
+    }
+
+    #[test]
+    fn loose_mode_ignores_unplayable_center() {
+        let mut b = open_battle(vec![
+            Unit {
+                id: 1,
+                side: SIDE_NEUTRAL,
+                x: 2,
+                y: 2,
+                hp: 800,
+                kind: KIND_BASE,
+            },
+            Unit {
+                id: 2,
+                side: SIDE_PLAYER,
+                x: 1,
+                y: 2,
+                hp: 100,
+                kind: KIND_INFANTRY,
+            },
+        ]);
+        assert!(b.configure_quarters(1, quarters_building(3, false, 25)));
+        assert!(b.configure_quarters(2, quarters_occupier(5, 10)));
+        assert!(b.reserve_structure(1, 4, 4));
+        let mut mask = vec![false; 64];
+        mask[2 * 8 + 2] = true; // anchor only; center (3,3) unplayable
+        assert!(b.set_playable(mask));
+        // Strict off (RA2): playable gate not applied.
+        assert!(b.can_garrison(&[2], 1));
+        assert!(b.garrison(&[2], 1));
     }
 }

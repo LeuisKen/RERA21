@@ -1,7 +1,8 @@
 //! Structure footprint reservation and sell/remove for kind-2 anchors.
 //! Occupancy is painted into `Battle::occ` so BFS, reinforce, and placement share one grid.
 //! Player mobile-base deploy/undeploy uses [`Battle::morph_unit`]; skirmish AI expand uses
-//! [`Battle::deploy_ai_base`] / [`Battle::can_deploy_ai_at`] (shared occupancy commit).
+//! [`Battle::deploy_ai_base`] / [`Battle::can_deploy_ai_at`]; campaign TeamType Deploy uses
+//! [`Battle::script_deploy_vehicle`] (shared occupancy commit).
 
 use alloc::vec::Vec;
 
@@ -332,6 +333,43 @@ impl Battle {
     /// Registered non-player combat seat after skirmish configuration.
     fn ai_deploy_seat_ok(&self, side: u8) -> bool {
         self.skirmish_configured() && side != SIDE_PLAYER && self.is_combatant(side)
+    }
+
+    /// Campaign / team-script vehicle→building expand for the real owning `side`.
+    ///
+    /// Origin is always `(unit.x−1, unit.y−1)` from the live roster cell — no teleport and no
+    /// temporary side rewrite. Exact side match only (allies are not owners). Rejects ended
+    /// battles, mind-controlled units, missing / dead / non-tank ids, and illegal footprints
+    /// without partial mutation. Roster presence already excludes limbo passengers. Does not
+    /// invent a default yard when the caller lacks a deploy rule — that gate stays upstream.
+    pub fn script_deploy_vehicle(&mut self, side: u8, id: u32, hp: i32, w: i32, h: i32) -> bool {
+        if self.winner.is_some() {
+            return false;
+        }
+        if hp <= 0 || w <= 0 || h <= 0 {
+            return false;
+        }
+        let Some(ui) = self.index_of(id) else {
+            return false;
+        };
+        let unit = self.units[ui];
+        if unit.side != side || unit.hp <= 0 || unit.kind != KIND_TANK {
+            return false;
+        }
+        if self.is_controlled(unit.id) {
+            return false;
+        }
+        let Some(x) = unit.x.checked_sub(1) else {
+            return false;
+        };
+        let Some(y) = unit.y.checked_sub(1) else {
+            return false;
+        };
+        if !self.can_place_ignoring(x, y, w, h, Some(id)) {
+            return false;
+        }
+        self.commit_morph(ui, id, x, y, KIND_BASE, hp, w, h);
+        true
     }
 
     /// Shared tank/base occupancy handoff: footprint bookkeeping, idle/clear, paint.
@@ -771,7 +809,8 @@ mod tests {
 
     use super::*;
     use crate::battle::{
-        KIND_INFANTRY, MOBILITY_FLY, MOBILITY_WATER, SIDE_ENEMY, UnitSpec, default_hp,
+        KIND_INFANTRY, MOBILITY_FLY, MOBILITY_WATER, SIDE_ALLY, SIDE_ENEMY, Special,
+        TARGETS_GROUND, UnitSpec, default_hp,
     };
 
     fn u(id: u32, side: u8, kind: u8, x: i32, y: i32) -> Unit {
@@ -1815,5 +1854,192 @@ mod tests {
         assert_eq!(b.occ.as_slice(), occ_local.as_slice());
         assert_eq!(b.air_occ, air_local);
         assert_eq!(b.occ_covered, covered_local);
+    }
+
+    /// Enemy-owned MCV expands at x−1,y−1 with scaled hp and a retained footprint.
+    #[test]
+    fn script_deploy_vehicle_enemy_own_keeps_hp_and_footprint() {
+        let mut b = Battle::new(
+            12,
+            12,
+            vec![
+                mcv_at(1, 1, 1, 240),
+                ai_mcv(2, SIDE_ENEMY, 5, 5, 120),
+                u(3, SIDE_PLAYER, KIND_INFANTRY, 11, 11),
+            ],
+            open_map(12, 12),
+        );
+        assert!(b.script_deploy_vehicle(SIDE_ENEMY, 2, 400, 4, 4));
+        let yard = b.units().iter().find(|u| u.id == 2).unwrap();
+        assert_eq!(
+            (yard.x, yard.y, yard.kind, yard.hp, yard.side),
+            (4, 4, KIND_BASE, 400, SIDE_ENEMY)
+        );
+        assert_eq!(b.structure_size(2), Some((4, 4)));
+        assert!(!b.can_place(4, 4, 1, 1));
+        assert!(!b.can_place(7, 7, 1, 1));
+        let ui = b.index_of(2).unwrap();
+        assert_eq!(b.agents[ui].order, Order::Idle);
+        assert_eq!(b.agents[ui].mobility, MOBILITY_LAND);
+        // Player MCV and morph_unit path stay untouched.
+        let player = b.units().iter().find(|u| u.id == 1).unwrap();
+        assert_eq!((player.x, player.y, player.kind), (1, 1, KIND_TANK));
+    }
+
+    /// Wrong owner / ally-as-owned / missing / dead / non-tank never mutate.
+    #[test]
+    fn script_deploy_vehicle_rejects_wrong_owner_ally_and_gates() {
+        let mut b = Battle::new(
+            12,
+            12,
+            vec![
+                mcv_at(1, 1, 1, 240),
+                ai_mcv(2, SIDE_ENEMY, 5, 5, 240),
+                ai_mcv(3, SIDE_ALLY, 8, 8, 240),
+                u(4, SIDE_PLAYER, KIND_INFANTRY, 11, 11),
+            ],
+            open_map(12, 12),
+        );
+        let snap = b.units().to_vec();
+        let structures_before = b.structures.clone();
+
+        // Forged owner: player API on an enemy vehicle.
+        assert!(!b.script_deploy_vehicle(SIDE_PLAYER, 2, 800, 4, 4));
+        // Ally is not owned by player or enemy.
+        assert!(!b.script_deploy_vehicle(SIDE_PLAYER, 3, 800, 4, 4));
+        assert!(!b.script_deploy_vehicle(SIDE_ENEMY, 3, 800, 4, 4));
+        assert_eq!(b.units(), snap.as_slice());
+        assert_eq!(b.structures, structures_before);
+        assert!(b.structure_size(2).is_none());
+        assert!(b.structure_size(3).is_none());
+
+        // Real ally owner still expands — exact-side gate, not "hostile only".
+        assert!(b.script_deploy_vehicle(SIDE_ALLY, 3, 800, 4, 4));
+        assert_eq!(b.structure_size(3), Some((4, 4)));
+        let ally = b.units().iter().find(|u| u.id == 3).unwrap();
+        assert_eq!(
+            (ally.x, ally.y, ally.kind, ally.side),
+            (7, 7, KIND_BASE, SIDE_ALLY)
+        );
+
+        // Dead / missing / non-tank rejects stay atomic for the enemy MCV.
+        let mut b = Battle::new(
+            12,
+            12,
+            vec![
+                mcv_at(1, 1, 1, 240),
+                ai_mcv(2, SIDE_ENEMY, 5, 5, 240),
+                u(4, SIDE_PLAYER, KIND_INFANTRY, 11, 11),
+            ],
+            open_map(12, 12),
+        );
+        let dead = b.index_of(2).unwrap();
+        b.units[dead].hp = 0;
+        let snap = b.units().to_vec();
+        let structures_before = b.structures.clone();
+        assert!(!b.script_deploy_vehicle(SIDE_ENEMY, 2, 800, 4, 4));
+        assert!(!b.script_deploy_vehicle(SIDE_ENEMY, 99, 800, 4, 4));
+        assert!(!b.script_deploy_vehicle(SIDE_PLAYER, 4, 800, 4, 4));
+        assert_eq!(b.units(), snap.as_slice());
+        assert_eq!(b.structures, structures_before);
+        assert!(b.structure_size(2).is_none());
+    }
+
+    /// Occupied foundation refuses atomically; clearing the peer then succeeds.
+    #[test]
+    fn script_deploy_vehicle_occupied_atomic_then_retry_succeeds() {
+        let mut b = Battle::new(
+            12,
+            12,
+            vec![
+                mcv_at(1, 1, 1, 240),
+                ai_mcv(2, SIDE_ENEMY, 5, 5, 240),
+                // Blocks yard cell (4,4) inside a 4×4 from vehicle (5,5).
+                u(3, SIDE_PLAYER, KIND_INFANTRY, 4, 4),
+                u(4, SIDE_PLAYER, KIND_INFANTRY, 11, 11),
+            ],
+            open_map(12, 12),
+        );
+        let snap = b.units().to_vec();
+        let structures_before = b.structures.clone();
+        assert!(!b.script_deploy_vehicle(SIDE_ENEMY, 2, 800, 4, 4));
+        assert_eq!(b.units(), snap.as_slice());
+        assert_eq!(b.structures, structures_before);
+        assert!(b.structure_size(2).is_none());
+
+        // Move the blocker off the foundation, then retry.
+        let bi = b.index_of(3).unwrap();
+        b.units[bi].x = 10;
+        b.units[bi].y = 10;
+        b.rebuild_occupancy();
+        assert!(b.script_deploy_vehicle(SIDE_ENEMY, 2, 800, 4, 4));
+        let yard = b.units().iter().find(|u| u.id == 2).unwrap();
+        assert_eq!((yard.x, yard.y, yard.kind, yard.hp), (4, 4, KIND_BASE, 800));
+        assert_eq!(b.structure_size(2), Some((4, 4)));
+    }
+
+    /// Mind-controlled victims are rejected for both old and new sides.
+    #[test]
+    fn script_deploy_vehicle_rejects_mind_controlled() {
+        let mut b = Battle::new(
+            12,
+            12,
+            vec![
+                mcv_at(1, 1, 1, 240),
+                ai_mcv(2, SIDE_ENEMY, 5, 5, 240),
+                u(3, SIDE_PLAYER, KIND_INFANTRY, 3, 3),
+                u(4, SIDE_PLAYER, KIND_INFANTRY, 11, 11),
+            ],
+            open_map(12, 12),
+        );
+        assert!(b.configure(
+            3,
+            UnitSpec {
+                max_hp: 100,
+                targets: TARGETS_GROUND,
+                range_256: 5 * 256,
+                damage: 1,
+                rof: 12,
+                speed: 4,
+                armor: 0,
+                verses: [1000; 11],
+                secondary: None,
+            },
+        ));
+        assert!(b.configure_special(
+            3,
+            Special {
+                capacity: 1,
+                ..Special::default()
+            },
+        ));
+        let ai = b.index_of(3).unwrap();
+        let ti = b.index_of(2).unwrap();
+        assert!(b.control_fire(ai, ti));
+        assert!(b.is_controlled(2));
+        assert_eq!(b.units[b.index_of(2).unwrap()].side, SIDE_PLAYER);
+        let snap = b.units().to_vec();
+        assert!(!b.script_deploy_vehicle(SIDE_ENEMY, 2, 800, 4, 4));
+        assert!(!b.script_deploy_vehicle(SIDE_PLAYER, 2, 800, 4, 4));
+        assert_eq!(b.units(), snap.as_slice());
+        assert!(b.structure_size(2).is_none());
+    }
+
+    /// Player seat uses the same script expand path (exact side, fixed origin).
+    #[test]
+    fn script_deploy_vehicle_player_own_expands() {
+        let mut b = Battle::new(
+            10,
+            10,
+            vec![mcv_at(1, 3, 3, 240), u(2, SIDE_ENEMY, KIND_INFANTRY, 9, 9)],
+            open_map(10, 10),
+        );
+        assert!(b.script_deploy_vehicle(SIDE_PLAYER, 1, 800, 4, 4));
+        let yard = b.units().iter().find(|u| u.id == 1).unwrap();
+        assert_eq!(
+            (yard.x, yard.y, yard.kind, yard.hp, yard.side),
+            (2, 2, KIND_BASE, 800, SIDE_PLAYER)
+        );
+        assert_eq!(b.structure_size(1), Some((4, 4)));
     }
 }

@@ -370,6 +370,89 @@ fn scale_morph_hp(hp: i32, old_max: i32, new_max: i32) -> i32 {
     scaled.clamp(1, i64::from(new_max)) as i32
 }
 
+/// Campaign TeamType Deploy (opcode 9) vehicle→building morph context.
+///
+/// Holds the outer-layer Rules / Factory / UnitMeta borrows for one mission tick.
+/// Re-exported by the glue station; constructed only with real session state.
+pub(crate) struct ScriptDeploy<'a> {
+    rules: &'a Rules,
+    factory: &'a mut Factory,
+    meta: &'a mut HashMap<u32, UnitMeta>,
+}
+
+impl<'a> ScriptDeploy<'a> {
+    /// Borrow the live rules, player factory, and unit meta for script Deploy attempts.
+    pub(super) fn new(
+        rules: &'a Rules,
+        factory: &'a mut Factory,
+        meta: &'a mut HashMap<u32, UnitMeta>,
+    ) -> Self {
+        Self {
+            rules,
+            factory,
+            meta,
+        }
+    }
+
+    /// Try a `DeploysInto` expand for vehicle `id` owned by `side`.
+    ///
+    /// - `None` — not a retry candidate (no usable pair, dead, wrong owner, controlled, gone).
+    /// - `Some(false)` — eligible vehicle cannot place right now; state unchanged; retry later.
+    /// - `Some(true)` — morph committed; meta / techno / mobility / buildup / factory refreshed.
+    ///
+    /// Expand only (packing stays on player [`try_deploy`]). Placement uses
+    /// [`Battle::script_deploy_vehicle`] at the live cell origin — no teleport.
+    pub(crate) fn attempt(&mut self, battle: &mut Battle, side: u8, id: u32) -> Option<bool> {
+        if battle.winner().is_some() {
+            return None;
+        }
+        let unit = super::unit_by_sorted_id(battle.units(), id).copied()?;
+        if unit.side != side || unit.hp <= 0 || unit.kind != KIND_VEHICLE {
+            return None;
+        }
+        if battle.is_controlled(id) {
+            return None;
+        }
+        let type_id = self.meta.get(&id).and_then(|m| m.type_id.as_deref())?;
+        let from = self.rules.get(type_id)?;
+        let plan = resolve_pair(from, self.rules)?;
+        // Script Deploy is vehicle→building only; yards pack via player try_deploy.
+        if !plan.deploying {
+            return None;
+        }
+
+        let old_max = self
+            .meta
+            .get(&id)
+            .and_then(|m| m.max_hp)
+            .filter(|&v| v > 0)
+            .unwrap_or(from.strength)
+            .max(1);
+        let new_max = plan.target.strength.max(1);
+        let new_hp = scale_morph_hp(unit.hp, old_max, new_max);
+        let (w, h) = factory::techno_foundation(plan.target);
+
+        // Eligibility already proven; a false return is a retryable placement refuse.
+        if !battle.script_deploy_vehicle(side, id, new_hp, w, h) {
+            return Some(false);
+        }
+
+        self.meta.insert(
+            id,
+            UnitMeta {
+                type_id: Some(plan.target.id.clone()),
+                max_hp: Some(new_max),
+                sight: Some(plan.target.sight),
+            },
+        );
+        let _ = configure_techno(battle, id, plan.target);
+        let _ = battle.set_mobility(id, plan.target.mobility);
+        let _ = battle.begin_buildup(id, self.rules.buildup_ticks);
+        self.factory.refresh(battle, self.rules, self.meta);
+        Some(true)
+    }
+}
+
 /// DeploySelected plan action frozen from shared pre-exec state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum DeploySelectedAction {
@@ -1904,5 +1987,220 @@ mod tests {
         );
         assert_eq!(b.buildup(2), Some((0, 54)));
         assert_eq!(b.structure_size(2), Some((4, 4)));
+    }
+
+    /// Enemy-owned AMCV via ScriptDeploy::new + attempt — hp scale and 4×4 footprint.
+    #[test]
+    fn script_deploy_enemy_own_scales_hp_and_footprint() {
+        let rules = buildup_rules();
+        let units = vec![
+            Unit {
+                id: 1,
+                side: SIDE_PLAYER,
+                x: 9,
+                y: 9,
+                hp: 240,
+                kind: KIND_VEHICLE,
+            },
+            Unit {
+                id: 2,
+                side: 1,
+                x: 5,
+                y: 5,
+                hp: 500,
+                kind: KIND_VEHICLE,
+            },
+        ];
+        let mut b = Battle::new(12, 12, units, vec![false; 144]);
+        let mut meta = HashMap::new();
+        meta.insert(
+            1,
+            UnitMeta {
+                type_id: Some("HTK".into()),
+                max_hp: Some(300),
+                sight: Some(6),
+            },
+        );
+        meta.insert(
+            2,
+            UnitMeta {
+                type_id: Some("AMCV".into()),
+                max_hp: Some(1000),
+                sight: Some(6),
+            },
+        );
+        let mut factory = Factory::new(0);
+        factory.refresh(&b, &rules, &meta);
+
+        let mut deploy = ScriptDeploy::new(&rules, &mut factory, &mut meta);
+        assert_eq!(deploy.attempt(&mut b, 1, 2), Some(true));
+        let yard = b.units().iter().find(|u| u.id == 2).unwrap();
+        assert_eq!(
+            (yard.x, yard.y, yard.kind, yard.hp, yard.side),
+            (4, 4, KIND_BUILDING, 500, 1)
+        );
+        assert_eq!(b.structure_size(2), Some((4, 4)));
+        assert_eq!(
+            meta_snap(&meta, 2),
+            Some((Some("GACNST".into()), Some(1000), Some(8)))
+        );
+        assert_eq!(b.buildup(2), Some((0, 54)));
+    }
+
+    /// Wrong owner / missing DeploysInto / dead → None (do not retry).
+    #[test]
+    fn script_deploy_none_for_wrong_owner_and_missing_rule() {
+        let rules = buildup_rules();
+        let (mut b, mut meta, mut factory) = player_mcv_battle(&rules);
+        {
+            let mut deploy = ScriptDeploy::new(&rules, &mut factory, &mut meta);
+            // Enemy side cannot operate the player AMCV.
+            assert_eq!(deploy.attempt(&mut b, 1, 1), None);
+            // HTK has no DeploysInto pair.
+            assert_eq!(deploy.attempt(&mut b, 1, 2), None);
+        }
+        assert_eq!(
+            meta.get(&1).and_then(|m| m.type_id.as_deref()),
+            Some("AMCV")
+        );
+
+        // Dead enemy MCV; a second living enemy keeps the match open.
+        let units = vec![
+            Unit {
+                id: 1,
+                side: SIDE_PLAYER,
+                x: 9,
+                y: 9,
+                hp: 240,
+                kind: KIND_VEHICLE,
+            },
+            Unit {
+                id: 2,
+                side: 1,
+                x: 5,
+                y: 5,
+                hp: 0,
+                kind: KIND_VEHICLE,
+            },
+            Unit {
+                id: 3,
+                side: 1,
+                x: 11,
+                y: 11,
+                hp: 100,
+                kind: 0,
+            },
+        ];
+        let mut b = Battle::new(12, 12, units, vec![false; 144]);
+        assert!(b.winner().is_none());
+        meta.insert(
+            2,
+            UnitMeta {
+                type_id: Some("AMCV".into()),
+                max_hp: Some(1000),
+                sight: Some(6),
+            },
+        );
+        let mut deploy = ScriptDeploy::new(&rules, &mut factory, &mut meta);
+        assert_eq!(deploy.attempt(&mut b, 1, 2), None);
+        assert_eq!(
+            meta.get(&2).and_then(|m| m.type_id.as_deref()),
+            Some("AMCV")
+        );
+    }
+
+    /// Placement refuse is Some(false) and atomic; open cell then succeeds.
+    #[test]
+    fn script_deploy_refuse_atomic_then_retry_succeeds() {
+        let rules = buildup_rules();
+        let units = vec![
+            Unit {
+                id: 1,
+                side: SIDE_PLAYER,
+                x: 9,
+                y: 9,
+                hp: 240,
+                kind: KIND_VEHICLE,
+            },
+            Unit {
+                id: 2,
+                side: 1,
+                x: 5,
+                y: 5,
+                hp: 1000,
+                kind: KIND_VEHICLE,
+            },
+        ];
+        // Block one cell of the would-be 4×4 at (4,4)-(7,7).
+        let mut blocked = vec![false; 144];
+        blocked[4 * 12 + 6] = true;
+        let mut b = Battle::new(12, 12, units.clone(), blocked);
+        let mut meta = HashMap::new();
+        meta.insert(
+            1,
+            UnitMeta {
+                type_id: Some("HTK".into()),
+                max_hp: Some(300),
+                sight: Some(6),
+            },
+        );
+        meta.insert(
+            2,
+            UnitMeta {
+                type_id: Some("AMCV".into()),
+                max_hp: Some(1000),
+                sight: Some(6),
+            },
+        );
+        let mut factory = Factory::new(0);
+        factory.refresh(&b, &rules, &meta);
+
+        let before_units = b.units().to_vec();
+        let before_meta = meta_snap(&meta, 2);
+        {
+            let mut deploy = ScriptDeploy::new(&rules, &mut factory, &mut meta);
+            assert_eq!(deploy.attempt(&mut b, 1, 2), Some(false));
+        }
+        assert_eq!(b.units(), before_units.as_slice());
+        assert_eq!(meta_snap(&meta, 2), before_meta);
+        assert!(b.structure_size(2).is_none());
+        assert!(b.buildup(2).is_none());
+
+        // Same roster on an open map — retry succeeds.
+        let mut b = Battle::new(12, 12, units, vec![false; 144]);
+        {
+            let mut deploy = ScriptDeploy::new(&rules, &mut factory, &mut meta);
+            assert_eq!(deploy.attempt(&mut b, 1, 2), Some(true));
+        }
+        let yard = b.units().iter().find(|u| u.id == 2).unwrap();
+        assert_eq!(
+            (yard.x, yard.y, yard.kind, yard.hp),
+            (4, 4, KIND_BUILDING, 1000)
+        );
+        assert_eq!(b.structure_size(2), Some((4, 4)));
+        assert_eq!(
+            meta_snap(&meta, 2),
+            Some((Some("GACNST".into()), Some(1000), Some(8)))
+        );
+    }
+
+    /// Player ScriptDeploy expand matches try_deploy placement / meta / buildup.
+    #[test]
+    fn script_deploy_player_own_matches_try_deploy_outcome() {
+        let rules = buildup_rules();
+        let (mut b, mut meta, mut factory) = player_mcv_battle(&rules);
+        let mut deploy = ScriptDeploy::new(&rules, &mut factory, &mut meta);
+        assert_eq!(deploy.attempt(&mut b, SIDE_PLAYER, 1), Some(true));
+        let yard = b.units().iter().find(|u| u.id == 1).unwrap();
+        assert_eq!(
+            (yard.x, yard.y, yard.kind, yard.side),
+            (2, 2, KIND_BUILDING, SIDE_PLAYER)
+        );
+        assert_eq!(b.structure_size(1), Some((4, 4)));
+        assert_eq!(
+            meta_snap(&meta, 1),
+            Some((Some("GACNST".into()), Some(1000), Some(8)))
+        );
+        assert_eq!(b.buildup(1), Some((0, 54)));
     }
 }

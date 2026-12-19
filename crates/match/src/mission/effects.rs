@@ -1,5 +1,5 @@
 //! Queued campaign world mutations from trigger actions
-//! 3 / 6 / 9 / 14 / 32 / 36 / 60 / 63 / 81 / 111 / 119..=122 / 125 / 128 / 130.
+//! 3 / 6 / 9 / 14 / 32 / 36 / 60 / 63 / 81 / 106 / 111 / 119..=122 / 125 / 128 / 130.
 //! Decode only; battle apply is elsewhere. Action 3 enables an existing base plan
 //! in place (no `WorldEffect`).
 
@@ -71,6 +71,12 @@ pub(crate) enum WorldEffect {
     },
     /// Evict garrison from tagged living buildings (action 111); tags only.
     Evict(Vec<u32>),
+    /// Set session TechLevel for an existing techno id (action 106).
+    /// `type_id` is the raw P2 name; `level` is the signed P7 integer.
+    SetObjectTechLevel {
+        type_id: String,
+        level: i32,
+    },
 }
 
 impl Mission {
@@ -240,6 +246,21 @@ impl Mission {
                 };
                 self.effects.push(WorldEffect::Restore { owner, side });
             }
+            106 => {
+                // SetObjectTechLevel: P2 object name + P7 signed level.
+                // Missing / <none> name or non-integer P7 → no effect (illegal / absent).
+                let type_raw = action.params[1].trim();
+                if type_raw.is_empty() || is_none(type_raw) {
+                    return;
+                }
+                let Some(level) = parse_tech_level_param(&action.params[6]) else {
+                    return;
+                };
+                self.effects.push(WorldEffect::SetObjectTechLevel {
+                    type_id: type_raw.to_string(),
+                    level,
+                });
+            }
             _ => {}
         }
     }
@@ -247,6 +268,15 @@ impl Mission {
     /// Take and clear effects queued during the last advance / force chain.
     pub(crate) fn drain_effects(&mut self) -> Vec<WorldEffect> {
         mem::take(&mut self.effects)
+    }
+
+    /// Test inject for battle `apply` coverage (decode is covered via `queue_effect`).
+    #[cfg(test)]
+    pub(crate) fn push_effect_for_test(&mut self, effect: WorldEffect) {
+        if self.effects.len() >= MAX_EFFECTS_PER_ADVANCE {
+            return;
+        }
+        self.effects.push(effect);
     }
 
     /// True when unit `id` is registered under the named house (alias-aware).
@@ -291,6 +321,12 @@ impl Mission {
             self.side_of(owner)
         }
     }
+}
+
+/// P7 signed TechLevel: trim, exact i64 parse, clamp to i32. Empty / non-integer → None.
+fn parse_tech_level_param(raw: &str) -> Option<i32> {
+    let n = parse_i64(raw)?;
+    Some(n.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32)
 }
 
 #[cfg(test)]
@@ -663,6 +699,45 @@ mod tests {
         mission.queue_effect(0, &action(9, "99", "0"));
         mission.queue_effect(0, &action(9, "-1", "0"));
         mission.queue_effect(0, &action(9, "AA", "0"));
+        assert!(mission.drain_effects().is_empty());
+    }
+
+    #[test]
+    fn set_object_tech_level_decodes_name_and_signed_level() {
+        let mut mission = mission_with_tags();
+
+        // Negative disable, unlock, and i32-clamped extremes keep the raw P2 name.
+        mission.queue_effect(0, &action(106, "GAPILL", "-1"));
+        assert_eq!(
+            mission.drain_effects(),
+            vec![WorldEffect::SetObjectTechLevel {
+                type_id: "GAPILL".into(),
+                level: -1,
+            }]
+        );
+        mission.queue_effect(0, &action(106, "E1", "2"));
+        assert_eq!(
+            mission.drain_effects(),
+            vec![WorldEffect::SetObjectTechLevel {
+                type_id: "E1".into(),
+                level: 2,
+            }]
+        );
+        mission.queue_effect(0, &action(106, "MTNK", &i32::MIN.to_string()));
+        assert_eq!(
+            mission.drain_effects(),
+            vec![WorldEffect::SetObjectTechLevel {
+                type_id: "MTNK".into(),
+                level: i32::MIN,
+            }]
+        );
+
+        // Missing / <none> name or non-integer P7 must not queue.
+        mission.queue_effect(0, &action(106, "", "1"));
+        mission.queue_effect(0, &action(106, "<none>", "1"));
+        mission.queue_effect(0, &action(106, "E1", ""));
+        mission.queue_effect(0, &action(106, "E1", "AA"));
+        mission.queue_effect(0, &action(106, "E1", "1.5"));
         assert!(mission.drain_effects().is_empty());
     }
 }

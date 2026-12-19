@@ -19,6 +19,9 @@ pub struct ClassicRts {
     /// Promote these only when already present, highest priority first.
     pub prefer_local_archives: &'static [&'static str],
     pub economy: Economy,
+    /// YR-style garrison admission (construction ready + center playable).
+    /// Independent of [`Economy`]; RA2 keeps the looser CanBeOccupiedBy path.
+    pub strict_garrison: bool,
 }
 
 impl GameModule for ClassicRts {
@@ -58,6 +61,7 @@ pub const RA2: Profile<ClassicRts> = Profile {
         required_local_archives: &["language.mix", "ra2.mix", "multi.mix"],
         prefer_local_archives: &[],
         economy: Economy::Classic,
+        strict_garrison: false,
     },
 };
 
@@ -81,9 +85,27 @@ pub const YURI: Profile<ClassicRts> = Profile {
         required_local_archives: &["langmd.mix", "ra2md.mix", "multimd.mix"],
         prefer_local_archives: &["expandmd01.mix", "localmd.mix", "loadmd.mix"],
         economy: Economy::StockResources,
+        strict_garrison: true,
     },
 };
 
 pub fn builtins() -> Catalog<'static, ClassicRts> {
     Catalog::new(&[RA2, YURI]).expect("built-in profile definitions must be valid")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Economy, builtins};
+
+    #[test]
+    fn strict_garrison_is_profile_flag_not_economy() {
+        let games = builtins();
+        let ra2 = games.resolve("ra2").unwrap();
+        let yuri = games.resolve("yuri").unwrap();
+        assert!(!ra2.module.strict_garrison);
+        assert!(yuri.module.strict_garrison);
+        // Profiles keep independent economy choices; do not infer from economy.
+        assert_eq!(ra2.module.economy, Economy::Classic);
+        assert_eq!(yuri.module.economy, Economy::StockResources);
+    }
 }

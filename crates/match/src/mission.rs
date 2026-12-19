@@ -705,6 +705,15 @@ impl Mission {
 
     /// Advance scripted team orders against the campaign battle.
     pub fn tick_teams(&mut self, battle: &mut rera21_sim::battle::Battle) {
+        self.tick_teams_with_deploy(battle, None);
+    }
+
+    /// Same as [`Self::tick_teams`], with optional vehicle Deploy morph context.
+    pub(crate) fn tick_teams_with_deploy(
+        &mut self,
+        battle: &mut rera21_sim::battle::Battle,
+        deploy: Option<crate::battle::ScriptDeploy<'_>>,
+    ) {
         self.recruits.run(
             battle,
             &mut self.scripted,
@@ -740,6 +749,7 @@ impl Mission {
                 house_pop_index,
                 player_keys,
                 ally_keys,
+                deploy,
             },
         );
     }
@@ -1583,7 +1593,7 @@ impl Mission {
                         .queue_building(&action.params[1], tick, duration);
                 }
             }
-            3 | 6 | 9 | 14 | 32 | 36 | 60 | 63 | 81 | 111 | 119..=122 | 125 | 128 | 130 => {
+            3 | 6 | 9 | 14 | 32 | 36 | 60 | 63 | 81 | 106 | 111 | 119..=122 | 125 | 128 | 130 => {
                 self.queue_effect(idx, action);
             }
             // 67 AnnounceWin / 68 AnnounceLose are EVA-only and must not set winner.
@@ -5451,5 +5461,65 @@ mod tests {
         assert!(battle.is_carried(1));
         assert!(battle.is_carried(2));
         assert_eq!(battle.units().iter().find(|u| u.id == 10).unwrap().side, 1);
+    }
+
+    #[test]
+    fn tick_teams_with_deploy_none_compatible_with_tick_teams() {
+        let secs = sections(&[
+            ("Basic", &[("Player", "Greece")]),
+            ("Greece", &[("Country", "Greeks"), ("Allies", "Greece")]),
+            ("Soviets", &[("Country", "Russians"), ("Allies", "Soviets")]),
+            ("Houses", &[("0", "Greece"), ("1", "Soviets")]),
+            ("ScriptTypes", &[("0", "scEnter")]),
+            ("scEnter", &[("0", "64,0"), ("1", "39,5")]),
+            ("TeamTypes", &[("0", "tm")]),
+            ("tm", &[("Script", "scEnter")]),
+        ]);
+        let mut mission = Mission::new(&secs);
+        let group = mission.scripted.start("tm", 1);
+        let mut battle = rera21_sim::battle::Battle::new(
+            20,
+            20,
+            vec![
+                rera21_sim::battle::Unit {
+                    id: 10,
+                    side: rera21_sim::battle::SIDE_NEUTRAL,
+                    x: 5,
+                    y: 5,
+                    hp: rera21_sim::battle::default_hp(rera21_sim::battle::KIND_BASE),
+                    kind: rera21_sim::battle::KIND_BASE,
+                },
+                rera21_sim::battle::Unit {
+                    id: 1,
+                    side: 1,
+                    x: 4,
+                    y: 5,
+                    hp: rera21_sim::battle::default_hp(rera21_sim::battle::KIND_INFANTRY),
+                    kind: rera21_sim::battle::KIND_INFANTRY,
+                },
+            ],
+            vec![false; 20 * 20],
+        );
+        battle.set_campaign(true);
+        assert!(battle.configure_quarters(
+            10,
+            rera21_sim::battle::Quarters {
+                capacity: 2,
+                map_garrison: true,
+                red_percent: 25,
+                ..rera21_sim::battle::Quarters::default()
+            },
+        ));
+        assert!(battle.configure_quarters(
+            1,
+            rera21_sim::battle::Quarters {
+                occupier: true,
+                ..rera21_sim::battle::Quarters::default()
+            },
+        ));
+        mission.bind_arrival(group, 1);
+        mission.register_owner(1, "Soviets");
+        mission.tick_teams_with_deploy(&mut battle, None);
+        assert_eq!(battle.garrison_target_of(1), Some(10));
     }
 }

@@ -17,6 +17,9 @@ const MAX_STEPS_PER_TICK: u32 = 16;
 const MOVE_TIMEOUT_TICKS: u32 = TICKS_PER_SECOND.saturating_mul(120);
 /// LoadOntoTransport wait budget; matches boarding reservation lifetime.
 const LOAD_TIMEOUT_TICKS: u32 = TICKS_PER_SECOND.saturating_mul(30);
+/// Deploy (9) refusal wait for the non-aiTriggerDifficulty campaign path.
+/// TODO(compat): when house aiTriggerDifficulty is visible here, lobby native uses 1 tick.
+const DEPLOY_RETRY_TICKS: u32 = 15;
 const ATTACK_MISS_WAIT: u32 = 1;
 /// AssignMission refresh interval (native TeamClass ~15 ticks).
 const ASSIGN_REFRESH_TICKS: u32 = TICKS_PER_SECOND;
@@ -27,6 +30,7 @@ const ACT_MOVE_WAYPOINT: u32 = 3;
 const ACT_GUARD: u32 = 5;
 const ACT_JUMP: u32 = 6;
 const ACT_UNLOAD: u32 = 8;
+const ACT_DEPLOY: u32 = 9;
 const ACT_ASSIGN_MISSION: u32 = 11;
 const ACT_LOAD: u32 = 14;
 const ACT_PATROL: u32 = 16;
@@ -64,6 +68,9 @@ pub(super) struct ScriptFx<'a> {
     pub house_pop_index: &'a HashMap<String, usize>,
     pub player_keys: &'a HashSet<String>,
     pub ally_keys: &'a HashSet<String>,
+    /// Vehicle DeploysInto morph context from the mission outer layer.
+    /// Absent in this file's constructions; other stations wire real Rules/Factory/meta.
+    pub deploy: Option<crate::battle::ScriptDeploy<'a>>,
 }
 
 impl ScriptFx<'_> {
@@ -158,6 +165,8 @@ enum Phase {
     Turning,
     /// Panic (19) / Scatter (21): moves issued once; advance when tracked movers settle.
     Scattering,
+    /// Deploy (9): wait then retry only vehicles that returned Some(false).
+    Deploying { waited: u32 },
     /// ChangeScript attached a replacement; cursor stays at -1 until a separate
     /// legitimate script start. Production Advance / runScript is not wired above
     /// this interpreter, so the hold persists across ticks (no auto line-0).
@@ -185,6 +194,8 @@ struct Group {
     snap_passengers: Vec<u32>,
     /// Members that successfully received a Panic/Scatter move this line (per group).
     scatter_movers: Vec<u32>,
+    /// Vehicles awaiting Deploy retry after Some(false); never holds infantry.
+    deploy_retry: Vec<u32>,
 }
 
 /// Live TeamType script instances keyed by group id (`0` reserved = none).
@@ -273,6 +284,7 @@ impl Teams {
                 snap_carriers: Vec::new(),
                 snap_passengers: Vec::new(),
                 scatter_movers: Vec::new(),
+                deploy_retry: Vec::new(),
             },
         );
         id
@@ -398,6 +410,7 @@ impl Teams {
             }
             if let Some(old) = self.groups.get_mut(&prev) {
                 old.members.retain(|&m| m != id);
+                old.deploy_retry.retain(|&m| m != id);
             }
         }
         if let Some(g) = self.groups.get_mut(&group) {
@@ -415,6 +428,7 @@ impl Teams {
             };
             if let Some(g) = self.groups.get_mut(&group) {
                 g.members.retain(|&m| m != id);
+                g.deploy_retry.retain(|&m| m != id);
             }
         }
     }
@@ -441,6 +455,7 @@ impl Teams {
             house_pop_index: &empty_pop,
             player_keys: &empty_keys,
             ally_keys: &empty_keys,
+            deploy: None,
         };
         self.tick_with_targets(battle, locals, &empty, &mut fx);
     }
@@ -495,6 +510,7 @@ impl Teams {
             if let Some(gid) = self.unit_group.remove(&id) {
                 if let Some(g) = self.groups.get_mut(&gid) {
                     g.members.retain(|&m| m != id);
+                    g.deploy_retry.retain(|&m| m != id);
                 }
             }
         }
@@ -842,6 +858,9 @@ impl Teams {
                 }
                 return false;
             }
+            Phase::Deploying { waited } => {
+                return self.step_deploy_retry(group_id, battle, side, index, waited, fx);
+            }
             Phase::ScriptHold | Phase::LineHold => {
                 // Parked: ChangeScript Reset / failed indexed replace. No auto line-0;
                 // ScriptHold exits only via a separate legitimate start (not wired yet).
@@ -1037,6 +1056,7 @@ impl Teams {
                 }
                 true
             }
+            ACT_DEPLOY => self.dispatch_deploy(group_id, battle, side, index, fx),
             ACT_LOAD => {
                 if let Some(g) = self.groups.get_mut(&group_id) {
                     g.phase = Phase::Loading {
@@ -1263,6 +1283,218 @@ impl Teams {
             g.snap_carriers.clear();
             g.snap_passengers.clear();
             g.scatter_movers.clear();
+            g.deploy_retry.clear();
+        }
+    }
+
+    /// Deploy (9): issue once per actionable bound member in stable roster order.
+    /// Infantry toggles stance once per line; vehicles use `fx.deploy` when present.
+    /// Some(true) unbinds; Some(false) enters a failure-only retry wait; None skips.
+    /// TODO(compat): deployToLand / LandDeploymentTask is not modelled — no fake branch.
+    fn dispatch_deploy(
+        &mut self,
+        group_id: u32,
+        battle: &mut Battle,
+        side: u8,
+        index: usize,
+        fx: &mut ScriptFx<'_>,
+    ) -> bool {
+        if !self.load_bound_members(group_id) {
+            if let Some(g) = self.groups.get_mut(&group_id) {
+                g.deploy_retry.clear();
+                g.done = true;
+            }
+            return false;
+        }
+        let members = std::mem::take(&mut self.scratch_members);
+        if let Some(g) = self.groups.get_mut(&group_id) {
+            g.deploy_retry.clear();
+        }
+        // Reuse scratch_ids as the morph-success detach buffer (no third Vec).
+        self.scratch_ids.clear();
+        for &id in &members {
+            if !deploy_member_actionable(battle, side, &self.unit_group, group_id, id) {
+                continue;
+            }
+            let kind = {
+                let units = battle.units();
+                match units.binary_search_by_key(&id, |u| u.id) {
+                    Ok(i) => units[i].kind,
+                    Err(_) => continue,
+                }
+            };
+            if kind == KIND_INFANTRY {
+                // One toggle per infantry per Deploy line — never re-issued on vehicle retry.
+                let _ = battle.script_toggle_stance(side, id);
+                continue;
+            }
+            if kind != KIND_TANK {
+                continue;
+            }
+            // Vehicle DeploysInto morph only when the outer layer supplied context.
+            let Some(ctx) = fx.deploy.as_mut() else {
+                // No deploy context: lack of capability must not block continuation.
+                continue;
+            };
+            match ctx.attempt(battle, side, id) {
+                None => {}
+                Some(true) => self.scratch_ids.push(id),
+                Some(false) => {
+                    if let Some(g) = self.groups.get_mut(&group_id) {
+                        g.deploy_retry.push(id);
+                    }
+                }
+            }
+        }
+        let detach = std::mem::take(&mut self.scratch_ids);
+        if !detach.is_empty() {
+            self.detach(&detach);
+        }
+        self.scratch_ids = detach;
+        self.scratch_ids.clear();
+        self.scratch_members = members;
+
+        let has_retry = self
+            .groups
+            .get(&group_id)
+            .is_some_and(|g| !g.deploy_retry.is_empty());
+        if has_retry {
+            if let Some(g) = self.groups.get_mut(&group_id) {
+                g.phase = Phase::Deploying { waited: 0 };
+            }
+            return false;
+        }
+        if let Some(g) = self.groups.get_mut(&group_id) {
+            g.deploy_retry.clear();
+            g.index = index.saturating_add(1);
+            g.phase = Phase::Ready;
+            if g.members.is_empty() {
+                g.done = true;
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Cross-tick Deploy refusal wait: scrub dead/unbound ids, then retry failures only.
+    fn step_deploy_retry(
+        &mut self,
+        group_id: u32,
+        battle: &mut Battle,
+        side: u8,
+        index: usize,
+        waited: u32,
+        fx: &mut ScriptFx<'_>,
+    ) -> bool {
+        self.scrub_deploy_retry(group_id, battle, side);
+        let empty = self
+            .groups
+            .get(&group_id)
+            .is_none_or(|g| g.deploy_retry.is_empty());
+        if empty {
+            if let Some(g) = self.groups.get_mut(&group_id) {
+                g.deploy_retry.clear();
+                g.index = index.saturating_add(1);
+                g.phase = Phase::Ready;
+                if g.members.is_empty() {
+                    g.done = true;
+                    return false;
+                }
+            }
+            return true;
+        }
+        let next = waited.saturating_add(1);
+        // TODO(compat): aiTriggerDifficulty lobby path uses 1-tick waits; campaign keeps 15.
+        if next < DEPLOY_RETRY_TICKS {
+            if let Some(g) = self.groups.get_mut(&group_id) {
+                g.phase = Phase::Deploying { waited: next };
+            }
+            return false;
+        }
+
+        let retry = {
+            let Some(g) = self.groups.get_mut(&group_id) else {
+                return false;
+            };
+            std::mem::take(&mut g.deploy_retry)
+        };
+        self.scratch_ids.clear();
+        for &id in &retry {
+            if !deploy_member_actionable(battle, side, &self.unit_group, group_id, id) {
+                continue;
+            }
+            let Some(ctx) = fx.deploy.as_mut() else {
+                // Context dropped mid-wait: treat as no capability and drop the id.
+                continue;
+            };
+            match ctx.attempt(battle, side, id) {
+                None => {}
+                Some(true) => self.scratch_ids.push(id),
+                Some(false) => {
+                    if let Some(g) = self.groups.get_mut(&group_id) {
+                        g.deploy_retry.push(id);
+                    }
+                }
+            }
+        }
+        let detach = std::mem::take(&mut self.scratch_ids);
+        if !detach.is_empty() {
+            self.detach(&detach);
+        }
+        self.scratch_ids = detach;
+        self.scratch_ids.clear();
+        // Reclaim the taken retry allocation.
+        self.scratch_members = retry;
+        self.scratch_members.clear();
+
+        let has_retry = self
+            .groups
+            .get(&group_id)
+            .is_some_and(|g| !g.deploy_retry.is_empty());
+        if has_retry {
+            if let Some(g) = self.groups.get_mut(&group_id) {
+                g.phase = Phase::Deploying { waited: 0 };
+            }
+            return false;
+        }
+        if let Some(g) = self.groups.get_mut(&group_id) {
+            g.deploy_retry.clear();
+            g.index = index.saturating_add(1);
+            g.phase = Phase::Ready;
+            if g.members.is_empty() {
+                g.done = true;
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Drop Deploy retry ids that left the group, died, changed side, or boarded.
+    fn scrub_deploy_retry(&mut self, group_id: u32, battle: &Battle, side: u8) {
+        let mut retry = {
+            let Some(g) = self.groups.get_mut(&group_id) else {
+                return;
+            };
+            if g.deploy_retry.is_empty() {
+                return;
+            }
+            std::mem::take(&mut g.deploy_retry)
+        };
+        retry.retain(|&id| {
+            if self.unit_group.get(&id) != Some(&group_id) {
+                return false;
+            }
+            if battle.is_carried(id) {
+                return false;
+            }
+            let units = battle.units();
+            units
+                .binary_search_by_key(&id, |u| u.id)
+                .ok()
+                .is_some_and(|i| units[i].hp > 0 && units[i].side == side)
+        });
+        if let Some(g) = self.groups.get_mut(&group_id) {
+            g.deploy_retry = retry;
         }
     }
 
@@ -1543,6 +1775,7 @@ impl Teams {
             g.snap_carriers.clear();
             g.snap_passengers.clear();
             g.scatter_movers.clear();
+            g.deploy_retry.clear();
         }
 
         let new_id = self.next_group;
@@ -1570,6 +1803,7 @@ impl Teams {
                 snap_carriers: Vec::new(),
                 snap_passengers: Vec::new(),
                 scatter_movers: Vec::new(),
+                deploy_retry: Vec::new(),
             },
         );
         self.scratch_members.clear();
@@ -1784,6 +2018,27 @@ fn team_all_body_idle(battle: &Battle, members: &[u32]) -> bool {
 /// sorted active roster) clear without a cargo scan; auto Guard / Attack after
 /// the last stride must not keep the line waiting. Detached / taken-over ids are
 /// skipped via `unit_group`. Scale-0 (no stride) waits only while Move remains.
+/// Living, same-side, still-bound, not-carried member eligible for a Deploy order.
+fn deploy_member_actionable(
+    battle: &Battle,
+    side: u8,
+    unit_group: &HashMap<u32, u32>,
+    group_id: u32,
+    id: u32,
+) -> bool {
+    if unit_group.get(&id) != Some(&group_id) {
+        return false;
+    }
+    if battle.is_carried(id) {
+        return false;
+    }
+    let units = battle.units();
+    let Ok(i) = units.binary_search_by_key(&id, |u| u.id) else {
+        return false;
+    };
+    units[i].hp > 0 && units[i].side == side
+}
+
 fn scatter_movers_settled(
     battle: &Battle,
     unit_group: &HashMap<u32, u32>,
@@ -2849,6 +3104,7 @@ mod tests {
                 house_pop_index: &house_pop_index,
                 player_keys: &player_keys,
                 ally_keys: &ally_keys,
+                deploy: None,
             };
             run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
         };
@@ -2873,6 +3129,7 @@ mod tests {
                 house_pop_index: &house_pop_index,
                 player_keys: &player_keys,
                 ally_keys: &ally_keys,
+                deploy: None,
             };
             run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
             assert!(teams.busy(1));
@@ -2889,6 +3146,7 @@ mod tests {
                 house_pop_index: &house_pop_index,
                 player_keys: &player_keys,
                 ally_keys: &ally_keys,
+                deploy: None,
             };
             run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
         };
@@ -2941,6 +3199,7 @@ mod tests {
                 house_pop_index: &house_pop_index,
                 player_keys: &player_keys,
                 ally_keys: &ally_keys,
+                deploy: None,
             };
             run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
         };
@@ -2961,6 +3220,7 @@ mod tests {
                 house_pop_index: &house_pop_index,
                 player_keys: &player_keys,
                 ally_keys: &ally_keys,
+                deploy: None,
             };
             run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
             assert!(teams.busy(1), "script must stay bound");
@@ -2977,6 +3237,7 @@ mod tests {
                 house_pop_index: &house_pop_index,
                 player_keys: &player_keys,
                 ally_keys: &ally_keys,
+                deploy: None,
             };
             run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
         };
@@ -3023,6 +3284,7 @@ mod tests {
                 house_pop_index: &house_pop_index,
                 player_keys: &player_keys,
                 ally_keys: &ally_keys,
+                deploy: None,
             };
             run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
         };
@@ -3048,6 +3310,7 @@ mod tests {
                 house_pop_index: &house_pop_index,
                 player_keys: &player_keys,
                 ally_keys: &ally_keys,
+                deploy: None,
             };
             run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
         };
@@ -3110,6 +3373,7 @@ mod tests {
                 house_pop_index: &empty_pop,
                 player_keys: &empty_keys,
                 ally_keys: &empty_keys,
+                deploy: None,
             };
             run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
         };
@@ -3169,6 +3433,7 @@ mod tests {
                 house_pop_index: &empty_pop,
                 player_keys: &empty_keys,
                 ally_keys: &empty_keys,
+                deploy: None,
             };
             run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
         };
@@ -3229,6 +3494,7 @@ mod tests {
                 house_pop_index: &house_pop_index,
                 player_keys: &player_keys,
                 ally_keys: &ally_keys,
+                deploy: None,
             };
             run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
         };
@@ -3309,6 +3575,7 @@ mod tests {
                 house_pop_index: &empty_pop,
                 player_keys: &empty_keys,
                 ally_keys: &empty_keys,
+                deploy: None,
             };
             run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
         }
@@ -3364,6 +3631,7 @@ mod tests {
                 house_pop_index: &empty_pop,
                 player_keys: &empty_keys,
                 ally_keys: &empty_keys,
+                deploy: None,
             };
             run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
         }
@@ -3382,6 +3650,7 @@ mod tests {
                 house_pop_index: &empty_pop,
                 player_keys: &empty_keys,
                 ally_keys: &empty_keys,
+                deploy: None,
             };
             run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
         }
@@ -3428,6 +3697,7 @@ mod tests {
                 house_pop_index: &empty_pop,
                 player_keys: &empty_keys,
                 ally_keys: &empty_keys,
+                deploy: None,
             };
             run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
         }
@@ -3489,6 +3759,7 @@ mod tests {
                 house_pop_index: &empty_pop,
                 player_keys: &empty_keys,
                 ally_keys: &empty_keys,
+                deploy: None,
             };
             run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
         }
@@ -3546,6 +3817,7 @@ mod tests {
                 house_pop_index: &empty_pop,
                 player_keys: &empty_keys,
                 ally_keys: &empty_keys,
+                deploy: None,
             };
             run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
         };
@@ -3605,6 +3877,7 @@ mod tests {
                 house_pop_index: &empty_pop,
                 player_keys: &empty_keys,
                 ally_keys: &empty_keys,
+                deploy: None,
             };
             run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
         }
@@ -3632,6 +3905,7 @@ mod tests {
                 house_pop_index: &empty_pop,
                 player_keys: &empty_keys,
                 ally_keys: &empty_keys,
+                deploy: None,
             };
             run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
         }
@@ -3668,6 +3942,7 @@ mod tests {
                 house_pop_index: &empty_pop,
                 player_keys: &empty_keys,
                 ally_keys: &empty_keys,
+                deploy: None,
             };
             run_fx(&mut teams2, &mut b2, &mut locals2, &mut fx);
         }
@@ -3716,6 +3991,7 @@ mod tests {
                 house_pop_index: &empty_pop,
                 player_keys: &empty_keys,
                 ally_keys: &empty_keys,
+                deploy: None,
             };
             run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
         }
@@ -3733,6 +4009,7 @@ mod tests {
                 house_pop_index: &empty_pop,
                 player_keys: &empty_keys,
                 ally_keys: &empty_keys,
+                deploy: None,
             };
             run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
         }
@@ -4490,5 +4767,207 @@ mod tests {
 
         wait_local(&mut teams, &mut battle, &mut locals, 13);
         assert!(!battle.script_scatter_pending(2));
+    }
+
+    fn brace_spec() -> rera21_sim::battle::UnitSpec {
+        rera21_sim::battle::UnitSpec {
+            max_hp: 100,
+            targets: rera21_sim::battle::TARGETS_GROUND,
+            range_256: 3 * 256,
+            damage: 10,
+            rof: 8,
+            speed: 4,
+            armor: 0,
+            verses: [1000; 11],
+            secondary: Some(rera21_sim::battle::WeaponSpec {
+                targets: rera21_sim::battle::TARGETS_GROUND,
+                range_256: 5 * 256,
+                damage: 25,
+                rof: 14,
+                verses: [1000; 11],
+            }),
+        }
+    }
+
+    fn ready_script_brace(battle: &mut Battle, id: u32) {
+        assert!(battle.configure(id, brace_spec()));
+        assert!(battle.configure_ballistics(
+            id,
+            rera21_sim::battle::Ballistics {
+                style: 0,
+                speed_256: 0,
+                spread_256: 0,
+                edge_1000: 1000,
+                affects_allies: false,
+                anim: *b"PRIMARY\0\0\0\0\0\0\0\0\0",
+                ..Default::default()
+            },
+            rera21_sim::battle::Ballistics {
+                style: 1,
+                speed_256: 256,
+                spread_256: 0,
+                edge_1000: 1000,
+                affects_allies: false,
+                anim: *b"SECOND\0\0\0\0\0\0\0\0\0\0",
+                ..Default::default()
+            },
+        ));
+        assert!(battle.configure_stance(id, true));
+    }
+
+    #[test]
+    fn deploy_two_lines_toggle_back_then_continue() {
+        // Opcode 9 is a toggle: ALL08 depends on a second Deploy undeploying.
+        // Guard(1s) separates the lines so the braced state is observable.
+        let secs = sections(&[
+            ("ScriptTypes", &[("0", "sc")]),
+            (
+                "sc",
+                &[("0", "9,0"), ("1", "5,1"), ("2", "9,0"), ("3", "39,21")],
+            ),
+            ("TeamTypes", &[("0", "tm")]),
+            ("tm", &[("Script", "sc")]),
+        ]);
+        let mut teams = Teams::new(&secs);
+        let group = teams.start("tm", SIDE_ENEMY);
+        let mut battle = campaign_battle(vec![unit(1, SIDE_ENEMY, KIND_INFANTRY, 2, 2)]);
+        ready_script_brace(&mut battle, 1);
+        teams.attach(group, 1);
+        let mut locals = HashMap::new();
+
+        teams.tick(&mut battle, &mut locals);
+        assert!(battle.is_deployed(1), "first Deploy braces infantry");
+        assert!(!locals.contains_key(&21));
+        assert!(
+            matches!(
+                teams.groups.get(&group).map(|g| g.phase),
+                Some(Phase::Guarding { .. })
+            ),
+            "must wait on Guard before the second Deploy"
+        );
+
+        for _ in 0..TICKS_PER_SECOND {
+            battle.tick();
+            teams.tick(&mut battle, &mut locals);
+        }
+        assert!(!battle.is_deployed(1), "second Deploy packs infantry");
+        assert_eq!(
+            locals.get(&21),
+            Some(&true),
+            "must continue past both Deploy lines"
+        );
+        assert!(!teams.busy(1), "script end releases binding");
+    }
+
+    #[test]
+    fn deploy_side_detach_and_death_keep_survivors_actionable() {
+        // Guard keeps the instance alive so binding assertions stay meaningful.
+        let secs = sections(&[
+            ("ScriptTypes", &[("0", "sc")]),
+            ("sc", &[("0", "9,0"), ("1", "39,8"), ("2", "5,2")]),
+            ("TeamTypes", &[("0", "tm")]),
+            ("tm", &[("Script", "sc")]),
+        ]);
+        let mut teams = Teams::new(&secs);
+        let group = teams.start("tm", SIDE_ENEMY);
+        let mut battle = campaign_battle(vec![
+            unit(1, SIDE_ENEMY, KIND_INFANTRY, 1, 1),
+            unit(2, SIDE_ENEMY, KIND_INFANTRY, 2, 1),
+            unit(3, SIDE_ENEMY, KIND_INFANTRY, 3, 1),
+            unit(4, SIDE_PLAYER, KIND_INFANTRY, 4, 1), // wrong side — skipped
+        ]);
+        ready_script_brace(&mut battle, 1);
+        ready_script_brace(&mut battle, 2);
+        ready_script_brace(&mut battle, 3);
+        ready_script_brace(&mut battle, 4);
+        teams.attach(group, 1);
+        teams.attach(group, 2);
+        teams.attach(group, 3);
+        teams.attach(group, 4);
+
+        // Player takeover: selected member leaves the team before Deploy issues.
+        teams.detach(&[2]);
+        assert!(!teams.busy(2));
+
+        // Death before the Deploy tick: prune must drop the corpse cleanly.
+        for _ in 0..20 {
+            battle.scenario_damage(3, 1, 100);
+        }
+        assert!(
+            battle.units().iter().find(|u| u.id == 3).is_none(),
+            "member 3 must be removed before Deploy"
+        );
+
+        let mut locals = HashMap::new();
+        teams.tick(&mut battle, &mut locals);
+
+        assert!(
+            battle.is_deployed(1),
+            "surviving same-side bound member must Deploy"
+        );
+        assert!(
+            !battle.is_deployed(2),
+            "player-taken member must not receive script Deploy"
+        );
+        assert!(
+            !battle.is_deployed(4),
+            "wrong-side roster entry must not Deploy under enemy group"
+        );
+        assert_eq!(locals.get(&8), Some(&true));
+        assert!(teams.busy(1), "survivor stays bound through Guard");
+        assert!(!teams.busy(2));
+        assert!(!teams.busy(3), "dead member must leave binding");
+        assert!(
+            teams
+                .groups
+                .get(&group)
+                .is_some_and(|g| g.deploy_retry.is_empty()),
+            "death/detach must leave retry set empty without context"
+        );
+    }
+
+    #[test]
+    fn deploy_without_context_skips_vehicle_infantry_still_continues() {
+        // No ScriptDeploy mock: vehicles without context must not block the line.
+        let secs = sections(&[
+            ("ScriptTypes", &[("0", "sc")]),
+            ("sc", &[("0", "9,0"), ("1", "39,5")]),
+            ("TeamTypes", &[("0", "tm")]),
+            ("tm", &[("Script", "sc")]),
+        ]);
+        let mut teams = Teams::new(&secs);
+        let group = teams.start("tm", SIDE_ALLY);
+        let mut battle = campaign_battle(vec![
+            unit(1, SIDE_ALLY, KIND_INFANTRY, 1, 1),
+            unit(2, SIDE_ALLY, KIND_TANK, 2, 1),
+        ]);
+        ready_script_brace(&mut battle, 1);
+        teams.attach(group, 1);
+        teams.attach(group, 2);
+        let mut locals = HashMap::new();
+
+        teams.tick(&mut battle, &mut locals);
+        assert!(
+            battle.is_deployed(1),
+            "ally infantry Deploy uses script_toggle_stance"
+        );
+        assert_eq!(
+            locals.get(&5),
+            Some(&true),
+            "vehicle without deploy context must not hold the line"
+        );
+        assert!(
+            matches!(
+                teams.groups.get(&group).map(|g| g.phase),
+                None | Some(Phase::Ready)
+            ) || !teams.groups.contains_key(&group),
+            "no Deploying wait without vehicle refusal"
+        );
+        assert!(
+            teams
+                .groups
+                .get(&group)
+                .is_none_or(|g| g.deploy_retry.is_empty())
+        );
     }
 }

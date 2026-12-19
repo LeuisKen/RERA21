@@ -242,6 +242,28 @@ impl Factory {
         self.apply_enabled(b);
     }
 
+    /// Force catalog / gate / orphan purge after a session TechLevel mutation.
+    /// Runs even when owned buildings are unchanged (ordinary `refresh` would skip).
+    pub(super) fn refresh_after_tech_change(
+        &mut self,
+        b: &Battle,
+        rules: &Rules,
+        meta: &HashMap<u32, UnitMeta>,
+    ) {
+        self.queue_capacity = rules.queue_capacity;
+        self.progressive = rules.build_rate.is_some();
+        let scan = self.scan_world(b, rules, meta);
+        self.power = scan.power;
+        self.producers = scan.producers;
+        self.proc_alt = scan.proc_alt;
+        self.rebuild_catalog(rules);
+        self.recompute_gates(rules);
+        self.pending_refund = self
+            .pending_refund
+            .saturating_add(self.purge_orphaned(rules));
+        self.apply_enabled(b);
+    }
+
     pub(super) fn build(&mut self, b: &mut Battle, type_id: &str) -> Result<(), &'static str> {
         self.flush_refund(b);
         let (card, qi) = {
@@ -3779,6 +3801,79 @@ mod tests {
         // Half barracks (250) + full E1 refund (200).
         assert_eq!(b.credits(), credits + 250 + 200);
         assert!(factory.queues().iter().all(|q| q.tab != TAB_INFANTRY));
+    }
+
+    #[test]
+    fn refresh_after_tech_change_disables_unlocks_and_refunds_orphans() {
+        let mut rules = allied_rules();
+        let (mut b, mut meta, mut next_id) = yard_battle();
+        seed_building(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+            10,
+            "GAPOWR",
+            (6, 2),
+        );
+        seed_building(
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+            11,
+            "GAPILE",
+            (6, 4),
+        );
+        let mut factory = Factory::new(0);
+        factory.refresh(&b, &rules, &meta);
+        assert!(
+            factory
+                .view()
+                .0
+                .iter()
+                .any(|c| c.type_id == "E1" && c.enabled),
+            "E1 gated on with power + barracks"
+        );
+        assert!(factory.build(&mut b, "E1").is_ok());
+        let credits = b.credits();
+
+        // Tech disable alone must not rebuild on ordinary refresh (owned unchanged).
+        assert!(rules.set_object_tech_level("E1", -1));
+        factory.refresh(&b, &rules, &meta);
+        assert!(
+            factory.queues().iter().any(|q| q.tab == TAB_INFANTRY),
+            "ordinary refresh keeps queue when ownership is unchanged"
+        );
+        assert!(
+            factory.view().0.iter().any(|c| c.type_id == "E1"),
+            "ordinary refresh must not force catalog rebuild"
+        );
+
+        // Forced path rebuilds catalog, purges orphan E1, refunds paid once.
+        factory.refresh_after_tech_change(&b, &rules, &meta);
+        assert!(factory.view().0.iter().all(|c| c.type_id != "E1"));
+        assert!(factory.queues().iter().all(|q| q.tab != TAB_INFANTRY));
+        let _ = factory.cancel(&mut b); // flush deferred orphan refund
+        assert_eq!(b.credits(), credits + 200);
+
+        // Unlock restores catalog entry without needing new buildings.
+        assert!(rules.set_object_tech_level("E1", 1));
+        factory.refresh_after_tech_change(&b, &rules, &meta);
+        let e1 = factory
+            .view()
+            .0
+            .into_iter()
+            .find(|c| c.type_id == "E1")
+            .expect("E1 unlocked");
+        assert!(e1.enabled);
+
+        // Repeat same level + refresh_after is idempotent (no extra refund).
+        let credits_mid = b.credits();
+        assert!(!rules.set_object_tech_level("E1", 1));
+        factory.refresh_after_tech_change(&b, &rules, &meta);
+        let _ = factory.cancel(&mut b);
+        assert_eq!(b.credits(), credits_mid);
     }
 
     fn naval_rules() -> Rules {
