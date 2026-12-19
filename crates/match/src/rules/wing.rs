@@ -186,6 +186,24 @@ pub(super) fn strip_spawned_secondary(lookup: &SectionIndex<'_>, section: &str) 
         && !parse_bool(lookup.value(section, "MissileSpawn").unwrap_or(""), false)
 }
 
+/// Effective flight altitude: per-techno `FlightLevel` when > 0, else General.FlightLevel.
+pub fn effective_flight_level(techno_flight: u16, general_flight: u16) -> u16 {
+    if techno_flight > 0 {
+        techno_flight
+    } else {
+        general_flight
+    }
+}
+
+/// True when `type_id` appears in General.PadAircraft (helipad-bound craft list).
+pub fn is_pad_aircraft(pad_aircraft: &[String], type_id: &str) -> bool {
+    let trimmed = type_id.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    pad_aircraft.iter().any(|name| eq_key(name, trimmed))
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::{Rules, Sections};

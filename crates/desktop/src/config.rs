@@ -33,7 +33,7 @@ pub struct Setup {
     pub credits: u32,
     pub unit_count: u8,
     /// Setup checkboxes: [0] short/quick game (wired), [1] MCV redeploy,
-    /// [2] crates, [3] superweapons, [4] ally-build. Only [0] reaches StartRequest.
+    /// [2] crates, [3] superweapons, [4] ally-build. [0] and [4] affect skirmish.
     pub flags: [bool; 5],
     pub rows: [Seat; 8],
 }
@@ -62,8 +62,7 @@ impl Default for Setup {
         Self {
             credits: 10_000,
             unit_count: 10,
-            // TODO(compat): flags[1..=4] (MCV redeploy / crates / superweapons /
-            // ally-build) stay menu-only; do not treat them as battle-effective.
+            // Flags 1 through 3 currently stay menu-only.
             flags: [true; 5],
             rows,
         }

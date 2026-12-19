@@ -1,6 +1,11 @@
 //! Spatial Chebyshev weapon-range targeting for auto-aggro / retaliation.
 //! Builds one reusable [`SpatialIndex`] before the auto-target phase; falls back
 //! to a full scan on overflow, out-of-bounds, or dirty index data.
+//!
+//! Both scan and spatial paths gate candidates with
+//! [`Battle::auto_target_visible`] (cloak / disguise) so auto-acquire matches
+//! combat visibility from [`super::detection`]. Limbo / OpenTopped passive
+//! acquire uses [`Battle::nearest_hostile_from_cell`] with the same cloak gate.
 
 use alloc::vec::Vec;
 
@@ -38,6 +43,7 @@ impl TargetingState {
 
 impl Battle {
     /// Rebuild living-unit points once before enemy aggro / player retaliation.
+    /// Cloak / disguise gates use [`Battle::auto_target_visible`] from `detection`.
     pub(super) fn prepare_targeting_index(&mut self) {
         let Some(state) = self.targeting.as_mut() else {
             return;
@@ -83,7 +89,11 @@ impl Battle {
     }
 
     /// `CanPassiveAquire=no`: refuse picking a new auto-acquire target.
+    /// Berserk overrides the passive gate (baseline AttackTrait).
     fn refuses_passive_acquire(&self, attacker: usize) -> bool {
+        if attacker < self.units.len() && self.is_berserk(self.units[attacker].id) {
+            return false;
+        }
         self.agents[attacker].no_passive
     }
 
@@ -104,6 +114,30 @@ impl Battle {
         }
     }
 
+    /// Auto-acquire candidate gate including berserk / AttackFriendlies.
+    fn targeting_candidate_ok(
+        &self,
+        attacker: usize,
+        candidate: usize,
+        side_filter: u8,
+    ) -> bool {
+        if attacker == candidate || candidate >= self.units.len() {
+            return false;
+        }
+        if self.units[candidate].hp <= 0 {
+            return false;
+        }
+        if self.is_berserk(self.units[attacker].id) {
+            return candidate < self.abilities.rows.len()
+                && !self.abilities.rows[candidate].berserk_friendly;
+        }
+        if attacker < self.abilities.rows.len() && self.abilities.rows[attacker].attack_friendlies
+        {
+            return true;
+        }
+        self.targeting_side_ok(attacker, self.units[candidate].side, side_filter)
+    }
+
     /// Full-scan reference used as fallback and by consistency tests.
     pub(super) fn nearest_living_in_weapon_range_scan(
         &self,
@@ -117,13 +151,17 @@ impl Battle {
         let ay = self.units[attacker].y;
         let mut best: Option<(i32, u32)> = None;
         for (ui, u) in self.units.iter().enumerate() {
-            if u.hp <= 0 || !self.targeting_side_ok(attacker, u.side, side) {
+            if !self.targeting_candidate_ok(attacker, ui, side) {
                 continue;
             }
             if !self.auto_candidate(ui) {
                 continue;
             }
             if !self.can_engage_target(attacker, ui) {
+                continue;
+            }
+            // Cloak / disguise visibility must match engage gates (detection module).
+            if !self.auto_target_visible(attacker, ui) {
                 continue;
             }
             let d = chebyshev(ax, ay, u.x, u.y);
@@ -177,13 +215,16 @@ impl Battle {
             if u.x != i32::from(p.x) || u.y != i32::from(p.y) {
                 return None;
             }
-            if u.hp <= 0 || !self.targeting_side_ok(attacker, u.side, side) {
+            if !self.targeting_candidate_ok(attacker, ui, side) {
                 continue;
             }
             if !self.auto_candidate(ui) {
                 continue;
             }
             if !self.can_engage_target(attacker, ui) {
+                continue;
+            }
+            if !self.auto_target_visible(attacker, ui) {
                 continue;
             }
             let d = chebyshev(ax_i, ay_i, u.x, u.y);
@@ -202,6 +243,64 @@ impl Battle {
             }
         }
         Some(best.map(|(_, id)| id))
+    }
+
+    /// OpenTopped / limbo passive acquire from a carrier cell.
+    ///
+    /// `observer_ui` supplies cloak / disguise visibility (usually the carrier).
+    /// `firer_side` is the hostility seat (carrier side, or transport controller).
+    /// Candidates must be hostile, living, within `range_cells`, and visible to the
+    /// observer — never treat cloaked enemies as constant-visible.
+    pub(super) fn nearest_hostile_from_cell(
+        &self,
+        observer_ui: usize,
+        firer_side: u8,
+        cx: i32,
+        cy: i32,
+        range_cells: i32,
+        no_passive: bool,
+    ) -> Option<u32> {
+        if no_passive || observer_ui >= self.units.len() || range_cells < 0 {
+            return None;
+        }
+        let mut best: Option<(i32, u32)> = None;
+        let berserk = observer_ui < self.units.len()
+            && self.is_berserk(self.units[observer_ui].id);
+        let attack_ff = observer_ui < self.abilities.rows.len()
+            && self.abilities.rows[observer_ui].attack_friendlies;
+        for (ui, u) in self.units.iter().enumerate() {
+            if u.hp <= 0 || ui == observer_ui {
+                continue;
+            }
+            let side_ok = if berserk {
+                ui < self.abilities.rows.len() && !self.abilities.rows[ui].berserk_friendly
+            } else if attack_ff {
+                true
+            } else {
+                self.hostile(firer_side, u.side)
+            };
+            if !side_ok {
+                continue;
+            }
+            if !self.auto_candidate(ui) {
+                continue;
+            }
+            if !self.auto_target_visible(observer_ui, ui) {
+                continue;
+            }
+            let d = chebyshev(cx, cy, u.x, u.y);
+            if d > range_cells {
+                continue;
+            }
+            let better = match best {
+                None => true,
+                Some((bd, bid)) => d < bd || (d == bd && u.id < bid),
+            };
+            if better {
+                best = Some((d, u.id));
+            }
+        }
+        best.map(|(_, id)| id)
     }
 
     /// Inclusive Chebyshev query radius in cells for the spatial candidate square.
@@ -776,5 +875,34 @@ mod tests {
         let scan = b.nearest_living_in_weapon_range_scan(pi, SIDE_ENEMY);
         assert_eq!(spatial, Some(3));
         assert_eq!(spatial, scan);
+    }
+
+    #[test]
+    fn limbo_cell_scan_skips_undetected_cloak() {
+        use super::super::abilities::UnitAbilityBind;
+        let mut b = Battle::new(
+            10,
+            3,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 3, 1),
+                u(3, SIDE_ENEMY, KIND_INFANTRY, 4, 1),
+            ],
+            open_map(10, 3),
+        );
+        b.abilities.ensure_len(b.units().len());
+        assert!(b.configure_abilities(
+            2,
+            UnitAbilityBind {
+                cloakable: true,
+                ..UnitAbilityBind::default()
+            },
+        ));
+        b.tick_abilities();
+        assert!(b.is_cloaked(2));
+        let oi = b.index_of(1).unwrap();
+        // Cloaked 2 at dist 2 must lose to visible 3 at dist 3.
+        let hit = b.nearest_hostile_from_cell(oi, SIDE_PLAYER, 1, 1, 5, false);
+        assert_eq!(hit, Some(3), "cloaked enemy must not win limbo passive scan");
     }
 }

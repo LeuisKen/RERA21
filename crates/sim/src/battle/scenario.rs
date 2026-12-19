@@ -1,9 +1,11 @@
-//! Campaign TeamType script missions: assign / silent delete / building cover / threat.
+//! Campaign TeamType script missions: assign / silent delete / building cover / threat /
+//! transport vacancy polls for WaitUntilFullyLoaded, facility enter, chronoshift helpers,
+//! and iron-curtain invulnerability clocks.
 //! Outer script layer reissues idle members on a 15-tick cadence when targets are lost.
 
 use super::{
-    Battle, KIND_BASE, Order, SIDE_ALLY, SIDE_ENEMY, SIDE_NEUTRAL, SIDE_PLAYER, kind_stats,
-    maneuvers::Maneuver,
+    Battle, CampaignEvent, KIND_BASE, KIND_INFANTRY, KIND_TANK, Order, SIDE_ALLY, SIDE_ENEMY,
+    SIDE_NEUTRAL, SIDE_PLAYER, kind_stats, maneuvers::Maneuver,
 };
 
 /// ScenarioMissionType::Sleep
@@ -24,6 +26,15 @@ const MISSION_HUNT: i32 = 15;
 const MISSION_WAIT: i32 = 28;
 /// ScenarioMissionType::AttackMove
 const MISSION_ATTACK_MOVE: i32 = 29;
+
+/// EnterGrinder (60).
+pub const FACILITY_GRINDER: u8 = 60;
+/// EnterTankBunker (61).
+pub const FACILITY_TANK_BUNKER: u8 = 61;
+/// EnterBioReactor (62).
+pub const FACILITY_BIO_REACTOR: u8 = 62;
+/// EnterBattleBunker (63).
+pub const FACILITY_BATTLE_BUNKER: u8 = 63;
 
 impl Battle {
     /// Campaign script mission for living idle units of `side`.
@@ -126,6 +137,395 @@ impl Battle {
         damage.max(0) as u32
     }
 
+    /// Free transport seats on living carrier `id` for WaitUntilFullyLoaded (43).
+    ///
+    /// Uses lift capacity minus boarded passenger headcount (limbo cargo only —
+    /// pending approach seats do not reduce vacancies, matching native
+    /// `Passengers − transportTrait.units.length`). Capacity 0 → 0 vacancies
+    /// (non-carriers never block the wait).
+    ///
+    /// TODO(compat): native vacancy is pure headcount against Rules `Passengers`;
+    /// when passenger `Size` > 1 this size-capacity binding can diverge until a
+    /// dedicated seat-count field is bound beside lift size capacity.
+    pub fn script_transport_vacancies(&self, id: u32) -> u32 {
+        let Some(i) = self.index_of(id) else {
+            return 0;
+        };
+        if self.units[i].hp <= 0 {
+            return 0;
+        }
+        let capacity = u32::from(self.agents[i].lift[0]);
+        if capacity == 0 {
+            return 0;
+        }
+        let mut boarded: u32 = 0;
+        for (carrier, _) in self.passengers() {
+            if carrier == id {
+                boarded = boarded.saturating_add(1);
+            }
+        }
+        capacity.saturating_sub(boarded)
+    }
+
+    /// True when any listed living member still has transport vacancies.
+    /// Script opcode 43 keeps the line while this is true.
+    pub fn script_any_transport_vacancies(&self, ids: &[u32]) -> bool {
+        ids.iter()
+            .any(|&id| self.script_transport_vacancies(id) > 0)
+    }
+
+    /// Structural admission for script facility enter (60–63).
+    ///
+    /// `marks` packs AbilityProfile gates: bit0 grinding, bit1 bunker, bit2 infantry
+    /// absorb, bit3 unit absorb, bit4 battle bunker. Zero marks reject 60–62 so an
+    /// unmarked own building is never treated as a grinder / dock / absorb pad.
+    pub fn script_facility_ok(&self, unit: u32, building: u32, kind: u8, marks: u8) -> bool {
+        let Some(ui) = self.index_of(unit) else {
+            return false;
+        };
+        let Some(bi) = self.index_of(building) else {
+            return false;
+        };
+        let u = self.units[ui];
+        let b = self.units[bi];
+        if u.hp <= 0 || b.hp <= 0 || b.kind != KIND_BASE || u.kind == KIND_BASE {
+            return false;
+        }
+        if self.is_carried(unit) {
+            return false;
+        }
+        let grinding = marks & 1 != 0;
+        let bunker = marks & 2 != 0;
+        let infantry_absorb = marks & 4 != 0;
+        let unit_absorb = marks & 8 != 0;
+        let battle_bunker = marks & 16 != 0;
+        match kind {
+            FACILITY_GRINDER => {
+                if !grinding {
+                    return false;
+                }
+                if !(u.kind == KIND_INFANTRY || u.kind == KIND_TANK) {
+                    return false;
+                }
+                b.side == u.side
+            }
+            FACILITY_TANK_BUNKER => {
+                if !bunker {
+                    return false;
+                }
+                if u.kind != KIND_TANK {
+                    return false;
+                }
+                if b.side != u.side {
+                    return false;
+                }
+                let cap = self.agents[bi].lift[0];
+                let limit = self.agents[bi].lift[1];
+                let size = self.agents[ui].lift[2].max(1);
+                if cap == 0 {
+                    return false;
+                }
+                if size > limit && limit > 0 {
+                    return false;
+                }
+                self.script_transport_vacancies(building) > 0
+            }
+            FACILITY_BIO_REACTOR => {
+                if b.side != u.side {
+                    return false;
+                }
+                let absorb_ok = (u.kind == KIND_INFANTRY && infantry_absorb)
+                    || (u.kind == KIND_TANK && unit_absorb);
+                if !absorb_ok {
+                    return false;
+                }
+                let cap = self.agents[bi].lift[0];
+                if cap == 0 {
+                    return false;
+                }
+                let limit = self.agents[bi].lift[1];
+                let size = self.agents[ui].lift[2].max(1);
+                if size > limit && limit > 0 {
+                    return false;
+                }
+                self.script_transport_vacancies(building) > 0
+            }
+            FACILITY_BATTLE_BUNKER => {
+                if marks != 0 && !battle_bunker {
+                    return false;
+                }
+                // Own-side faction bunker only (not TechLevel=-1 map shelters).
+                if b.side != u.side {
+                    return false;
+                }
+                let Some(q) = self.agents[bi].quarters.as_ref() else {
+                    return false;
+                };
+                if q.map_garrison {
+                    return false;
+                }
+                self.script_garrison_ok(unit, building)
+            }
+            _ => false,
+        }
+    }
+
+    /// Issue a campaign facility enter for one living member.
+    ///
+    /// - Grinder: approach footprint edge; caller polls [`Self::script_facility_adjacent`]
+    ///   then [`Self::script_grind_consume`].
+    /// - TankBunker / BioReactor: board into a KIND_BASE lift carrier.
+    /// - BattleBunker: [`Self::script_garrison`].
+    pub fn script_facility_enter(
+        &mut self,
+        side: u8,
+        unit: u32,
+        building: u32,
+        kind: u8,
+        marks: u8,
+    ) -> bool {
+        if !self.campaign || self.winner.is_some() {
+            return false;
+        }
+        if !matches!(side, SIDE_PLAYER | SIDE_ENEMY | SIDE_ALLY) {
+            return false;
+        }
+        if !self.script_facility_ok(unit, building, kind, marks) {
+            return false;
+        }
+        let Some(ui) = self.index_of(unit) else {
+            return false;
+        };
+        if self.units[ui].side != side {
+            return false;
+        }
+        match kind {
+            FACILITY_GRINDER => self.script_facility_approach(side, unit, building),
+            FACILITY_TANK_BUNKER | FACILITY_BIO_REACTOR => {
+                self.script_facility_board(side, unit, building)
+            }
+            FACILITY_BATTLE_BUNKER => self.script_garrison(unit, building),
+            _ => false,
+        }
+    }
+
+    /// Chebyshev ≤ 1 to the living building footprint (grinder completion gate).
+    pub fn script_facility_adjacent(&self, unit: u32, building: u32) -> bool {
+        let Some(ui) = self.index_of(unit) else {
+            return false;
+        };
+        let Some(bi) = self.index_of(building) else {
+            return false;
+        };
+        if self.units[ui].hp <= 0 || self.units[bi].hp <= 0 {
+            return false;
+        }
+        self.adjacent_to_capture_target(ui, bi)
+    }
+
+    /// Consume a living grinder entrant that is already footprint-adjacent.
+    /// Records [`CampaignEvent::Consumed`] (not combat Destroyed).
+    pub fn script_grind_consume(&mut self, side: u8, unit: u32, building: u32) -> bool {
+        if !self.campaign || self.winner.is_some() {
+            return false;
+        }
+        if !matches!(side, SIDE_PLAYER | SIDE_ENEMY | SIDE_ALLY) {
+            return false;
+        }
+        let Some(ui) = self.index_of(unit) else {
+            return false;
+        };
+        let Some(bi) = self.index_of(building) else {
+            return false;
+        };
+        let u = self.units[ui];
+        let b = self.units[bi];
+        if u.side != side || u.hp <= 0 || b.hp <= 0 || b.kind != KIND_BASE || b.side != side {
+            return false;
+        }
+        if !(u.kind == KIND_INFANTRY || u.kind == KIND_TANK) {
+            return false;
+        }
+        if !self.adjacent_to_capture_target(ui, bi) {
+            return false;
+        }
+        self.cancel_boarding(&[unit]);
+        self.cancel_capture(&[unit]);
+        self.cancel_garrison(&[unit]);
+        let Some(ui) = self.index_of(unit) else {
+            return false;
+        };
+        self.agents[ui].order = Order::Idle;
+        self.agents[ui].retaliate = false;
+        self.agents[ui].maneuver = Maneuver::None;
+        self.occ_clear_unit_cells(ui);
+        self.units[ui].hp = 0;
+        // Observe order matches engineer capture: Enter then Consumed.
+        self.record_campaign_event(CampaignEvent::Enter {
+            target: building,
+            actor: unit,
+        });
+        self.record_campaign_event(CampaignEvent::Consumed { id: unit });
+        self.cull_dead();
+        true
+    }
+
+    /// Team chronoshift is owned by match `Support` (real ChronoSphere charge + effect).
+    /// This sim helper refuses the old single-batch teleport substitute.
+    pub fn script_chronoshift(&mut self, _ids: &[u32], _x: i32, _y: i32) -> alloc::vec::Vec<u32> {
+        alloc::vec::Vec::new()
+    }
+
+    /// Arm iron-curtain invulnerability until absolute tick `until` (exclusive).
+    /// Does not restore HP — that was the deleted heal substitute for script 55.
+    pub fn script_iron_pulse(&mut self, ids: &[u32], until: u32) {
+        if !self.campaign || self.winner.is_some() || ids.is_empty() {
+            return;
+        }
+        for &id in ids {
+            let Some(ui) = self.index_of(id) else {
+                continue;
+            };
+            if self.units[ui].hp <= 0 || self.units[ui].kind == KIND_BASE {
+                continue;
+            }
+            let _ = self.status_set_invulnerable(id, until);
+        }
+    }
+
+    /// IdleAnimation (13): settle living mobiles onto Idle (presentation anim owns FX).
+    pub fn script_idle_anim(&mut self, side: u8, ids: &[u32]) {
+        self.script_stop(side, ids);
+    }
+
+    /// MoveToShroud (22) escape cell: nearest reachable map-boundary tile.
+    /// Vision shroud is match-owned; sim falls back to the deterministic edge path.
+    pub fn script_shroud_escape(&self, unit: u32) -> Option<(i32, i32)> {
+        let ui = self.index_of(unit)?;
+        let u = self.units[ui];
+        if u.hp <= 0 || u.kind == KIND_BASE || self.is_carried(unit) {
+            return None;
+        }
+        let w = self.width;
+        let h = self.height;
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        let mut best: Option<(i32, i32, u32)> = None;
+        let push = |best: &mut Option<(i32, i32, u32)>, x: i32, y: i32| {
+            if !self.in_bounds(x, y) {
+                return;
+            }
+            let dist = (x - u.x).unsigned_abs().saturating_add((y - u.y).unsigned_abs());
+            let take = match *best {
+                None => true,
+                Some((bx, by, bd)) => dist < bd || (dist == bd && (x, y) < (bx, by)),
+            };
+            if take {
+                *best = Some((x, y, dist));
+            }
+        };
+        for x in 0..w {
+            push(&mut best, x, 0);
+            push(&mut best, x, h - 1);
+        }
+        for y in 1..h.saturating_sub(1) {
+            push(&mut best, 0, y);
+            push(&mut best, w - 1, y);
+        }
+        best.map(|(x, y, _)| (x, y))
+    }
+
+    /// Destination cell for chronoshift: building foundation center, else unit cell.
+    pub fn script_chrono_destination(&self, target: u32) -> Option<(i32, i32)> {
+        let i = self.index_of(target)?;
+        let u = self.units[i];
+        if u.hp <= 0 {
+            return None;
+        }
+        if u.kind == KIND_BASE {
+            let (w, h) = self.structure_size(u.id).unwrap_or((1, 1));
+            Some((
+                u.x.saturating_add(w.saturating_sub(1) / 2),
+                u.y.saturating_add(h.saturating_sub(1) / 2),
+            ))
+        } else {
+            Some((u.x, u.y))
+        }
+    }
+
+    fn script_facility_approach(&mut self, side: u8, unit: u32, building: u32) -> bool {
+        let Some(ui) = self.index_of(unit) else {
+            return false;
+        };
+        let Some(bi) = self.index_of(building) else {
+            return false;
+        };
+        if self.units[ui].side != side {
+            return false;
+        }
+        if self.adjacent_to_capture_target(ui, bi) {
+            self.agents[ui].order = Order::Idle;
+            self.agents[ui].retaliate = false;
+            return true;
+        }
+        self.ensure_occupancy();
+        let Some((x, y)) = self.capture_approach_cell(ui, bi) else {
+            return false;
+        };
+        self.cancel_boarding(&[unit]);
+        self.cancel_garrison(&[unit]);
+        self.cancel_capture(&[unit]);
+        let Some(ui) = self.index_of(unit) else {
+            return false;
+        };
+        self.clear_maneuver(ui);
+        self.leave_stance(ui);
+        self.agents[ui].order = Order::Move { x, y };
+        self.agents[ui].retaliate = false;
+        true
+    }
+
+    /// Board one passenger into a living same-side KIND_BASE lift carrier.
+    fn script_facility_board(&mut self, side: u8, unit: u32, building: u32) -> bool {
+        let Some(bi) = self.index_of(building) else {
+            return false;
+        };
+        let b = self.units[bi];
+        if b.side != side || b.hp <= 0 || b.kind != KIND_BASE {
+            return false;
+        }
+        let capacity = self.agents[bi].lift[0];
+        let limit = self.agents[bi].lift[1];
+        if capacity == 0 {
+            return false;
+        }
+        let Some(ui) = self.index_of(unit) else {
+            return false;
+        };
+        let size = self.agents[ui].lift[2].max(1);
+        // Temporarily treat the building as a scenario carrier by boarding through
+        // embark when already adjacent; otherwise issue a footprint approach then
+        // re-board next tick from the script seek loop.
+        if self.adjacent_to_capture_target(ui, bi) {
+            let occupied = self.transport_occupied_size(building);
+            if occupied.saturating_add(u32::from(size)) > u32::from(capacity) {
+                return false;
+            }
+            if size > limit && limit > 0 {
+                return false;
+            }
+            self.cancel_capture(&[unit]);
+            self.cancel_garrison(&[unit]);
+            let Some(ui) = self.index_of(unit) else {
+                return false;
+            };
+            self.embark_at(ui, size, building, true);
+            return true;
+        }
+        self.script_facility_approach(side, unit, building)
+    }
+
     fn assign_mission_at(&mut self, ui: usize, mission: i32) {
         match mission {
             MISSION_SLEEP | MISSION_WAIT | MISSION_STOP => {
@@ -217,10 +617,13 @@ impl Battle {
 #[cfg(test)]
 mod tests {
     use super::super::{
-        CampaignEvent, KIND_BASE, KIND_INFANTRY, Order, SIDE_ALLY, SIDE_ENEMY, SIDE_NEUTRAL,
-        SIDE_PLAYER, Unit, UnitSpec, default_hp,
+        CampaignEvent, KIND_BASE, KIND_INFANTRY, KIND_TANK, Order, Quarters, SIDE_ALLY, SIDE_ENEMY,
+        SIDE_NEUTRAL, SIDE_PLAYER, Unit, UnitSpec, default_hp,
     };
-    use super::{MISSION_AREA_GUARD, MISSION_GUARD, MISSION_HUNT, MISSION_SLEEP};
+    use super::{
+        FACILITY_BATTLE_BUNKER, FACILITY_BIO_REACTOR, FACILITY_GRINDER, MISSION_AREA_GUARD,
+        MISSION_GUARD, MISSION_HUNT, MISSION_SLEEP,
+    };
     use crate::battle::Battle;
     use alloc::vec;
     use alloc::vec::Vec;
@@ -385,6 +788,40 @@ mod tests {
     }
 
     #[test]
+    fn script_transport_vacancies_boarded_only_and_team_any() {
+        let mut b = Battle::new(
+            8,
+            2,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+                u(2, SIDE_PLAYER, KIND_INFANTRY, 1, 0),
+                u(3, SIDE_PLAYER, KIND_INFANTRY, 2, 0), // kind default; not a carrier
+                u(10, SIDE_PLAYER, KIND_TANK, 4, 0),
+            ],
+            open_map(8, 2),
+        );
+        b.set_campaign(true);
+        assert!(b.configure_lift(1, 0, 1, 1));
+        assert!(b.configure_lift(2, 0, 1, 1));
+        assert!(b.configure_lift(10, 2, 1, 1));
+        // Non-carrier / missing / dead → 0.
+        assert_eq!(b.script_transport_vacancies(3), 0);
+        assert_eq!(b.script_transport_vacancies(99), 0);
+        assert_eq!(b.script_transport_vacancies(10), 2);
+        assert!(b.script_any_transport_vacancies(&[1, 10]));
+        assert!(!b.script_any_transport_vacancies(&[1, 2, 3]));
+
+        // Instant Full preload fills seats; vacancies drop to zero.
+        assert!(b.script_load(SIDE_PLAYER, &[1, 2, 10], true));
+        assert_eq!(b.script_transport_vacancies(10), 0);
+        assert!(!b.script_any_transport_vacancies(&[1, 2, 10]));
+        // Dead carrier reports 0 even if lift was configured.
+        let ci = b.index_of(10).unwrap();
+        b.units[ci].hp = 0;
+        assert_eq!(b.script_transport_vacancies(10), 0);
+    }
+
+    #[test]
     fn script_delete_records_deleted_only_for_silent_removals() {
         let mut b = Battle::new(
             8,
@@ -440,5 +877,132 @@ mod tests {
             "script silent delete must stay exclusive to script_delete"
         );
         assert!(!b.units().iter().any(|u| u.id == 5));
+    }
+
+    #[test]
+    fn script_grind_consume_adjacent_records_consumed() {
+        let mut b = Battle::new(
+            8,
+            2,
+            vec![
+                u(1, SIDE_ENEMY, KIND_INFANTRY, 1, 0),
+                u(10, SIDE_ENEMY, KIND_BASE, 2, 0),
+            ],
+            open_map(8, 2),
+        );
+        b.set_campaign(true);
+        assert!(b.reserve_structure(10, 1, 1));
+        // bit0 = grinding
+        assert!(b.script_facility_ok(1, 10, FACILITY_GRINDER, 1));
+        assert!(b.script_facility_enter(SIDE_ENEMY, 1, 10, FACILITY_GRINDER, 1));
+        assert!(b.script_facility_adjacent(1, 10));
+        assert!(b.script_grind_consume(SIDE_ENEMY, 1, 10));
+        assert!(!b.units().iter().any(|u| u.id == 1));
+        assert!(b
+            .campaign_events()
+            .iter()
+            .any(|e| matches!(e, CampaignEvent::Consumed { id: 1 })));
+    }
+
+    #[test]
+    fn script_facility_board_into_absorb_building() {
+        let mut b = Battle::new(
+            8,
+            2,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 0),
+                u(10, SIDE_PLAYER, KIND_BASE, 2, 0),
+            ],
+            open_map(8, 2),
+        );
+        b.set_campaign(true);
+        assert!(b.reserve_structure(10, 1, 1));
+        assert!(b.configure_lift(10, 2, 1, 1));
+        assert!(b.configure_lift(1, 0, 1, 1));
+        // bit2 = infantry absorb
+        assert!(b.script_facility_enter(SIDE_PLAYER, 1, 10, FACILITY_BIO_REACTOR, 4));
+        assert!(b.is_carried(1) || b.script_facility_adjacent(1, 10));
+    }
+
+    #[test]
+    fn script_iron_pulse_arms_invulnerability_without_heal() {
+        let mut b = Battle::new(
+            6,
+            1,
+            vec![u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0)],
+            open_map(6, 1),
+        );
+        b.set_campaign(true);
+        assert!(b.configure(1, gun(2, 10)));
+        let i = b.index_of(1).unwrap();
+        b.units[i].hp = 10;
+        b.script_iron_pulse(&[1], 30);
+        assert_eq!(b.units()[b.index_of(1).unwrap()].hp, 10, "iron must not heal");
+        assert!(b.status_invulnerable(1));
+    }
+
+    #[test]
+    fn script_chronoshift_refuses_teleport_substitute() {
+        let mut b = Battle::new(
+            12,
+            12,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+                u(2, SIDE_ENEMY, KIND_BASE, 8, 8),
+            ],
+            open_map(12, 12),
+        );
+        b.set_campaign(true);
+        assert!(b.reserve_structure(2, 2, 2));
+        let (dx, dy) = b.script_chrono_destination(2).unwrap();
+        let moved = b.script_chronoshift(&[1], dx, dy);
+        assert!(moved.is_empty(), "sim must not single-teleport; Support owns chrono");
+        let u = b.units().iter().find(|u| u.id == 1).unwrap();
+        assert_eq!((u.x, u.y), (0, 0));
+    }
+
+    #[test]
+    fn script_facility_grinder_rejects_unmarked_own_building() {
+        let mut b = Battle::new(
+            8,
+            2,
+            vec![
+                u(1, SIDE_ENEMY, KIND_INFANTRY, 1, 0),
+                u(10, SIDE_ENEMY, KIND_BASE, 2, 0),
+            ],
+            open_map(8, 2),
+        );
+        b.set_campaign(true);
+        assert!(b.reserve_structure(10, 1, 1));
+        assert!(
+            !b.script_facility_ok(1, 10, FACILITY_GRINDER, 0),
+            "unmarked own building must not count as grinder"
+        );
+        assert!(b.script_facility_ok(1, 10, FACILITY_GRINDER, 1));
+    }
+
+    #[test]
+    fn script_battle_bunker_rejects_map_garrison_shelter() {
+        let mut b = Battle::new(
+            8,
+            2,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 0),
+                u(10, SIDE_PLAYER, KIND_BASE, 3, 0),
+            ],
+            open_map(8, 2),
+        );
+        b.set_campaign(true);
+        let mut q = Quarters {
+            capacity: 3,
+            occupier: true,
+            map_garrison: true,
+            ..Quarters::default()
+        };
+        assert!(b.configure_quarters(10, q));
+        q.occupier = true;
+        assert!(b.configure_quarters(1, q));
+        // bit4 = battle bunker mark; map_garrison quarters still reject.
+        assert!(!b.script_facility_ok(1, 10, FACILITY_BATTLE_BUNKER, 16));
     }
 }

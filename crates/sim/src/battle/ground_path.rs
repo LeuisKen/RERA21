@@ -1,10 +1,42 @@
 //! Deterministic 8-neighbour ground path first-step for scaled movers.
 //! Cardinal edge cost 1000, diagonal 1414; octile heuristic with +200 on
 //! heading change (heuristic only). Straight / pure-diagonal clear runs
-//! short-circuit before A*.
+//! short-circuit before A* when every step is full-speed — including when a
+//! detailed terrain grid is bound (no cardinal-only gate).
+//!
+//! On medium+ maps (≥4096 cells), a reverse sealed-goal probe (budget 64)
+//! proves tiny unreachable pockets before A*; Move best-effort then takes one
+//! improving neighbour instead of flooding the origin component. Per-search
+//! [`MoverFacts`] caches speed / infantry / sub-cell so neighbour expand does
+//! not re-resolve unit id on every edge.
+//!
+//! Optional [`crate::map::terrain::Grid`] (bound on [`Scratch`]) adds bridge
+//! upper/lower decks, wall crush, terrain-weighted edge costs (land speed
+//! multiplier only), island connectivity (水陆), and infantry sub-cell soft
+//! occupancy. Without a grid, behaviour matches the legacy ground_levels +
+//! layer marks.
+//!
+//! # Upper-layer bind points
+//!
+//! | Call | Role |
+//! |---|---|
+//! | [`Battle::bind_terrain`] / [`Battle::clear_terrain`] | Attach / drop detailed grid |
+//! | [`Battle::set_terrain_bridge`] / [`Battle::destroy_terrain_bridge`] | Deck sync + cache invalidate |
+//! | [`Battle::set_terrain_wall`] / [`Battle::damage_terrain_wall`] | Wall crush path |
+//! | [`Battle::island_id`] / [`Battle::same_island`] | Reachability / AI shore checks |
+//! | [`Battle::invalidate_path_caches`] | Explicit flow + island rebuild |
+//! | [`Battle::set_unit_on_bridge`] / [`Battle::last_path_on_bridge`] | Deck state |
+//! | [`Battle::field_add_bridge`] / [`Battle::field_damage_bridge_cell`] / [`Battle::field_destroy_bridge_at`] / [`Battle::field_repair_bridge`] | Piece chain + collapse → lower layer |
 
 use super::Order;
-use super::{Battle, MOBILITY_FLY};
+use super::{
+    Battle, KIND_INFANTRY, MOBILITY_AMPHIBIOUS, MOBILITY_FLY, MOBILITY_LAND, MOBILITY_WATER,
+};
+use crate::map::occupancy::TileMap;
+use crate::map::terrain::{
+    BridgeDeck, EdgeLink, Grid as TerrainGrid, IslandBank, IslandKey, LandKind, SpeedClass,
+    pack_deck, unpack_deck,
+};
 use alloc::collections::BinaryHeap;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
@@ -17,6 +49,20 @@ const COST_DIAG: u32 = 1414;
 const TURN_H: u32 = 200;
 /// √2−1 scaled by 1000 for octile heuristic (`max·1000 + min·414`).
 const OCTILE_DIAG_EXTRA: u32 = 414;
+/// Medium+ maps: reverse sealed probe before a full A* flood.
+const SEALED_MAP_CELLS: usize = 4096;
+/// Max walkable nodes in a reverse sealed probe (exhaust → proven sealed).
+const SEALED_PROBE_BUDGET: u32 = 64;
+
+/// Per-search mover facts so neighbour expand never re-resolves id → unit/mode.
+#[derive(Clone, Copy)]
+struct MoverFacts {
+    id: u32,
+    mode: u8,
+    speed: SpeedClass,
+    infantry: bool,
+    sub: Option<u8>,
+}
 
 /// Stable 8-neighbour offsets: N,E,S,W then NE,SE,SW,NW.
 const NEIGH8: [(i32, i32); 8] = [
@@ -31,10 +77,60 @@ const NEIGH8: [(i32, i32); 8] = [
 ];
 
 /// Reusable A* open set and g-scores (validity via [`Battle`] BFS stamp).
+///
+/// Also owns optional detailed terrain / sub-cell occupancy so bridge decks,
+/// walls, and infantry slots can bind without a Battle field change.
+/// Dual-deck searches keep their own seen/parent tables (2× cells) so Battle
+/// BFS buffers stay single-layer for legacy callers.
 #[derive(Default)]
 pub(super) struct Scratch {
     heap: BinaryHeap<Open>,
     g: Vec<u32>,
+    /// Dual-deck stamp / parent when a terrain grid is bound.
+    seen: Vec<u32>,
+    parent: Vec<i32>,
+    stamp: u32,
+    /// Detailed terrain (bridges, walls, land). Empty until [`Battle::bind_terrain`].
+    terrain: Option<TerrainGrid>,
+    /// Dynamic ground/air marks + infantry sub-cell slots (optional).
+    tiles: TileMap,
+    /// Per-unit preferred infantry sub-cell (id → 0..=4). Sparse parallel vecs.
+    sub_ids: Vec<u32>,
+    sub_vals: Vec<u8>,
+    /// When set, pathing treats Wall land as Clear (Track / crush unit).
+    crush_walls: bool,
+    /// Path node bridge flags for the active mover (`true` = on deck).
+    on_bridge_ids: Vec<u32>,
+    on_bridge_flags: Vec<bool>,
+    /// Per-speed-class island planes (Foot / Amphibious / … share no single buffer).
+    islands: IslandBank,
+    /// Deck flag of the last successful [`Battle::ground_step`] arrival.
+    last_arrive_bridge: bool,
+}
+
+impl Scratch {
+    fn invalidate_caches(&mut self) {
+        self.islands.invalidate();
+    }
+
+    fn ensure_deck(&mut self, cells: usize) {
+        let nodes = cells.saturating_mul(2);
+        if self.g.len() < nodes {
+            self.g.resize(nodes, 0);
+        }
+        if self.seen.len() < nodes {
+            self.seen.resize(nodes, 0);
+        }
+        if self.parent.len() < nodes {
+            self.parent.resize(nodes, -1);
+        }
+    }
+
+    fn ensure(&mut self, cells: usize) {
+        if self.g.len() < cells {
+            self.g.resize(cells, 0);
+        }
+    }
 }
 
 /// Min-(f, g, cell) via max-heap reverse ordering for stable ties.
@@ -62,6 +158,211 @@ impl PartialOrd for Open {
 }
 
 impl Battle {
+    /// Bind a detailed terrain grid (bridges / walls / land). Size must match
+    /// the battle cell count. Invalidates the reusable flow field and islands.
+    pub fn bind_terrain(&mut self, grid: TerrainGrid) -> bool {
+        if grid.cell_count() != self.cell_count() {
+            return false;
+        }
+        if self.ground_path.tiles.width() == 0 {
+            self.ground_path
+                .tiles
+                .resize(grid.width(), grid.height());
+        }
+        // Keep `ground_levels` aligned for callers that only read z.
+        let mut levels = Vec::new();
+        grid.copy_levels(&mut levels);
+        self.ground_levels = levels;
+        self.ground_path.terrain = Some(grid);
+        self.invalidate_path_caches();
+        true
+    }
+
+    /// Clear detailed terrain (bridge / wall helpers fall back to legacy).
+    pub fn clear_terrain(&mut self) {
+        self.ground_path.terrain = None;
+        self.ground_path.tiles.clear_dynamic();
+        self.ground_path.sub_ids.clear();
+        self.ground_path.sub_vals.clear();
+        self.ground_path.on_bridge_ids.clear();
+        self.ground_path.on_bridge_flags.clear();
+        self.ground_path.islands.clear();
+        self.invalidate_path_caches();
+    }
+
+    /// Drop flow + island caches after map edits (bridge collapse, walls, surfaces).
+    pub fn invalidate_path_caches(&mut self) {
+        self.flow.invalidate();
+        self.ground_path.invalidate_caches();
+    }
+
+    /// Island id for `(x,y)` / deck under the mover's speed class.
+    ///
+    /// Rebuilds connectivity when the terrain generation or query key changes.
+    /// Different speed classes keep separate planes (no whole-map thrash).
+    /// `None` when the cell/deck is impassable for that mover.
+    pub fn island_id(&mut self, x: i32, y: i32, on_bridge: bool, id: u32) -> Option<u16> {
+        self.ensure_islands(id)?;
+        let width = self.ground_path.terrain.as_ref()?.width();
+        TerrainGrid::island_at(self.ground_path.islands.active(), width, x, y, on_bridge)
+    }
+
+    /// Whether two deck nodes share a passability island for `id`'s speed class.
+    pub fn same_island(
+        &mut self,
+        ax: i32,
+        ay: i32,
+        a_bridge: bool,
+        bx: i32,
+        by: i32,
+        b_bridge: bool,
+        id: u32,
+    ) -> bool {
+        match (
+            self.island_id(ax, ay, a_bridge, id),
+            self.island_id(bx, by, b_bridge, id),
+        ) {
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        }
+    }
+
+    /// Deck flag produced by the last successful [`Self::ground_step`].
+    #[inline]
+    pub fn last_path_on_bridge(&self) -> bool {
+        self.ground_path.last_arrive_bridge
+    }
+
+    /// Borrow the bound terrain grid, if any.
+    pub fn terrain_grid(&self) -> Option<&TerrainGrid> {
+        self.ground_path.terrain.as_ref()
+    }
+
+    /// Borrow the bound terrain grid mutably (wall / bridge edits).
+    pub fn terrain_grid_mut(&mut self) -> Option<&mut TerrainGrid> {
+        self.ground_path.terrain.as_mut()
+    }
+
+    /// Place / refresh a wall cell via the bound terrain grid.
+    pub fn set_terrain_wall(&mut self, x: i32, y: i32, hp: u16) -> bool {
+        let Some(grid) = self.ground_path.terrain.as_mut() else {
+            return false;
+        };
+        if !grid.set_wall(x, y, hp) {
+            return false;
+        }
+        self.invalidate_path_caches();
+        true
+    }
+
+    /// Damage a wall; destroys at 0 hp and opens the cell.
+    pub fn damage_terrain_wall(&mut self, x: i32, y: i32, damage: u16) -> bool {
+        let Some(grid) = self.ground_path.terrain.as_mut() else {
+            return false;
+        };
+        let destroyed = grid.damage_wall(x, y, damage);
+        if destroyed {
+            self.invalidate_path_caches();
+        }
+        destroyed
+    }
+
+    /// Bind / clear a bridge deck on the terrain grid.
+    pub fn set_terrain_bridge(
+        &mut self,
+        x: i32,
+        y: i32,
+        deck: BridgeDeck,
+        elev: u8,
+        land: Option<LandKind>,
+    ) -> bool {
+        let Some(grid) = self.ground_path.terrain.as_mut() else {
+            return false;
+        };
+        if !grid.set_bridge(x, y, deck, elev, land) {
+            return false;
+        }
+        self.invalidate_path_caches();
+        true
+    }
+
+    /// Collapse a bridge deck (upper → lower layer for pathing / islands).
+    pub fn destroy_terrain_bridge(&mut self, x: i32, y: i32) -> bool {
+        let Some(grid) = self.ground_path.terrain.as_mut() else {
+            return false;
+        };
+        if !grid.destroy_bridge(x, y) {
+            return false;
+        }
+        self.invalidate_path_caches();
+        true
+    }
+
+    /// Set whether subsequent ground pathing may crush walls.
+    pub fn set_crush_walls(&mut self, crush: bool) {
+        self.ground_path.crush_walls = crush;
+    }
+
+    /// Whether wall land is treated as crushable for pathing.
+    #[inline]
+    pub fn crush_walls(&self) -> bool {
+        self.ground_path.crush_walls
+    }
+
+    /// Record unit bridge deck state for path elevation.
+    pub fn set_unit_on_bridge(&mut self, id: u32, on_bridge: bool) -> bool {
+        if self.index_of(id).is_none() {
+            return false;
+        }
+        match self
+            .ground_path
+            .on_bridge_ids
+            .binary_search(&id)
+        {
+            Ok(i) => self.ground_path.on_bridge_flags[i] = on_bridge,
+            Err(i) => {
+                self.ground_path.on_bridge_ids.insert(i, id);
+                self.ground_path.on_bridge_flags.insert(i, on_bridge);
+            }
+        }
+        true
+    }
+
+    /// Bind an infantry sub-cell preference (0..=4).
+    pub fn set_unit_sub_cell(&mut self, id: u32, sub: u8) -> bool {
+        if self.index_of(id).is_none() || sub > 4 {
+            return false;
+        }
+        match self.ground_path.sub_ids.binary_search(&id) {
+            Ok(i) => self.ground_path.sub_vals[i] = sub,
+            Err(i) => {
+                self.ground_path.sub_ids.insert(i, id);
+                self.ground_path.sub_vals.insert(i, sub);
+            }
+        }
+        true
+    }
+
+    /// Occupy an infantry sub-cell on the dynamic tile map.
+    pub fn occupy_sub_cell(&mut self, x: i32, y: i32, sub: u8, id: u32) -> bool {
+        if self.ground_path.tiles.width() == 0 {
+            let (w, h) = (self.width.max(0) as u16, self.height.max(0) as u16);
+            self.ground_path.tiles.resize(w, h);
+        }
+        self.ground_path
+            .tiles
+            .sub_slots_mut(x, y)
+            .is_some_and(|s| s.occupy(sub, id))
+    }
+
+    /// Release an infantry sub-cell.
+    pub fn release_sub_cell(&mut self, x: i32, y: i32, sub: u8, id: u32) -> bool {
+        self.ground_path
+            .tiles
+            .sub_slots_mut(x, y)
+            .is_some_and(|s| s.release(sub, id))
+    }
+
     /// First step of a ground (non-fly) path from `start` toward `goal`.
     ///
     /// Clear axis-aligned or pure-diagonal corridors return the first cell
@@ -69,6 +370,10 @@ impl Battle {
     /// A*. Ordinary [`Order::Move`] uses best-effort: after the open set is
     /// exhausted, backtrack from the closest reached cell when that cell is
     /// strictly nearer than `start`; other orders stay strict (`None`).
+    ///
+    /// On medium+ maps, a reverse sealed probe proves tiny unreachable goal
+    /// pockets before a full A* flood; Move best-effort then takes one improving
+    /// neighbour (reachable retry) instead of expanding the whole component.
     pub(super) fn ground_step(
         &mut self,
         start: (i32, i32),
@@ -86,20 +391,86 @@ impl Battle {
             // Fly keeps the legacy 4-neighbour branch; this helper is ground-only.
             return None;
         }
-        if let Some(step) = self.ground_clear_line(start, goal, id, mode) {
+        let mover = self.ground_mover_facts(id, mode);
+        let best_effort = self
+            .index_of(id)
+            .is_some_and(|i| matches!(self.agents[i].order, Order::Move { .. }));
+        // Island gate: sealed opposite shore → no step (strict); Move best-effort
+        // improves locally without flooding the origin island for a foreign goal.
+        let mut island_sealed = false;
+        if self.ground_path.terrain.is_some() {
+            let from_bridge = self.unit_on_bridge(id);
+            let goal_bridge = from_bridge
+                && self
+                    .ground_path
+                    .terrain
+                    .as_ref()
+                    .is_some_and(|g| g.get(goal.0, goal.1).is_some_and(|c| c.has_bridge()));
+            let _ = self.ensure_islands(id);
+            let width = self
+                .ground_path
+                .terrain
+                .as_ref()
+                .map(|g| g.width())
+                .unwrap_or(0);
+            let ids = self.ground_path.islands.active();
+            let a = TerrainGrid::island_at(ids, width, start.0, start.1, from_bridge);
+            let b = TerrainGrid::island_at(ids, width, goal.0, goal.1, goal_bridge);
+            if let (Some(a), Some(b)) = (a, b) {
+                if a != b {
+                    if !best_effort {
+                        return None;
+                    }
+                    island_sealed = true;
+                }
+            }
+        }
+        if let Some((step, on_bridge)) = self.ground_clear_line(start, goal, &mover) {
+            self.ground_path.last_arrive_bridge = on_bridge;
             return Some(step);
         }
-        self.ground_astar_step(start, goal, id, mode)
+        if island_sealed {
+            let (step, on_bridge) = self.ground_improve_step(start, goal, &mover)?;
+            self.ground_path.last_arrive_bridge = on_bridge;
+            return Some(step);
+        }
+        let step = self.ground_astar_step(start, goal, &mover, best_effort)?;
+        Some(step)
     }
 
-    /// Full-run clear cardinal or pure-diagonal corridor → first step.
+    #[inline]
+    fn ground_mover_facts(&self, id: u32, mode: u8) -> MoverFacts {
+        let infantry = self
+            .index_of(id)
+            .and_then(|i| self.units.get(i))
+            .is_some_and(|u| u.kind == KIND_INFANTRY);
+        let speed = match mode {
+            MOBILITY_WATER => SpeedClass::Float,
+            MOBILITY_AMPHIBIOUS => SpeedClass::Amphibious,
+            _ if infantry => SpeedClass::Foot,
+            _ if self.ground_path.crush_walls => SpeedClass::Track,
+            _ => SpeedClass::Wheel,
+        };
+        let sub = match self.ground_path.sub_ids.binary_search(&id) {
+            Ok(i) => Some(self.ground_path.sub_vals[i]),
+            Err(_) => None,
+        };
+        MoverFacts {
+            id,
+            mode,
+            speed,
+            infantry,
+            sub,
+        }
+    }
+
+    /// Full-run clear cardinal or pure-diagonal corridor → first step + deck.
     fn ground_clear_line(
         &self,
         start: (i32, i32),
         goal: (i32, i32),
-        id: u32,
-        mode: u8,
-    ) -> Option<(i32, i32)> {
+        mover: &MoverFacts,
+    ) -> Option<((i32, i32), bool)> {
         let dx = goal.0 - start.0;
         let dy = goal.1 - start.1;
         if dx != 0 && dy != 0 && dx.abs() != dy.abs() {
@@ -112,171 +483,791 @@ impl Battle {
         }
         let mut x = start.0;
         let mut y = start.1;
-        let mut first: Option<(i32, i32)> = None;
+        let mut from_bridge = self.unit_on_bridge(mover.id);
+        let mut first: Option<((i32, i32), bool)> = None;
         let mut prev_i = self.cell_index(x, y)?;
         loop {
             let nx = x + sx;
             let ny = y + sy;
             let ni = self.cell_index(nx, ny)?;
-            if !self.ground_edge_ok(prev_i, ni, mode, id) {
+            let Some(arrive) = self.ground_edge_arrive(prev_i, ni, from_bridge, mover) else {
+                return None;
+            };
+            let base = if sx != 0 && sy != 0 {
+                COST_DIAG
+            } else {
+                COST_ORTH
+            };
+            // Uneven terrain speed forces A* so road detours can win.
+            if self.ground_edge_cost(ni, arrive, base, mover) != base {
                 return None;
             }
             if first.is_none() {
-                first = Some((nx, ny));
+                first = Some(((nx, ny), arrive));
             }
             x = nx;
             y = ny;
             prev_i = ni;
+            from_bridge = arrive;
             if x == goal.0 && y == goal.1 {
                 return first;
             }
         }
     }
 
-    fn ground_astar_step(
-        &mut self,
+    /// One improving 8-neighbour step toward `goal` (Move best-effort when sealed).
+    fn ground_improve_step(
+        &self,
         start: (i32, i32),
         goal: (i32, i32),
-        id: u32,
-        mode: u8,
-    ) -> Option<(i32, i32)> {
+        mover: &MoverFacts,
+    ) -> Option<((i32, i32), bool)> {
         let start_i = self.cell_index(start.0, start.1)?;
-        let goal_i = self.cell_index(goal.0, goal.1)?;
-        if !self.ground_cell_ok(goal_i, mode, id) {
-            return None;
-        }
-
-        let best_effort = self
-            .index_of(id)
-            .is_some_and(|i| matches!(self.agents[i].order, Order::Move { .. }));
-
-        let cells = self.cell_count();
-        // TODO(compat): large sealed goals still expand broadly; add a reverse
-        // sealed probe / expansion budget once map-scale limits are fixed.
-        self.bfs_stamp = self.bfs_stamp.wrapping_add(1);
-        if self.bfs_stamp == 0 {
-            self.bfs_seen.fill(0);
-            self.bfs_stamp = 1;
-        }
-        let stamp = self.bfs_stamp;
-        self.ground_path.ensure(cells);
-        self.ground_path.heap.clear();
-
-        self.bfs_seen[start_i] = stamp;
-        self.bfs_parent[start_i] = -1;
-        self.ground_path.g[start_i] = 0;
+        let from_bridge = self.unit_on_bridge(mover.id);
         let h0 = octile_h(start.0, start.1, goal.0, goal.1);
-        self.ground_path.heap.push(Open {
-            f: h0,
-            g: 0,
-            cell: start_i as u32,
-        });
-
-        let mut best_i = start_i;
-        let mut best_h = h0;
-        let mut found = false;
-        while let Some(Open { g, cell, .. }) = self.ground_path.heap.pop() {
-            let cur = cell as usize;
-            if g != self.ground_path.g[cur] {
+        let mut best: Option<((i32, i32), bool, u32)> = None;
+        for &(ox, oy) in &NEIGH8 {
+            let nx = start.0 + ox;
+            let ny = start.1 + oy;
+            let Some(ni) = self.cell_index(nx, ny) else {
+                continue;
+            };
+            let Some(arrive) = self.ground_edge_arrive(start_i, ni, from_bridge, mover) else {
+                continue;
+            };
+            let h = octile_h(nx, ny, goal.0, goal.1);
+            if h >= h0 {
                 continue;
             }
-            if cur == goal_i {
-                found = true;
-                break;
+            let better = match best {
+                None => true,
+                Some((_, _, bh)) => h < bh,
+            };
+            if better {
+                best = Some(((nx, ny), arrive, h));
             }
-            let (cx, cy) = self.cell_xy(cur);
-            let parent_travel = parent_travel(self.bfs_parent[cur], cx, cy, self.width);
+        }
+        best.map(|(xy, bridge, _)| (xy, bridge))
+    }
+
+    /// Whether the goal cell is standable on at least one deck for this mover.
+    fn ground_goal_standable(&self, goal_i: usize, mover: &MoverFacts) -> bool {
+        if self.ground_cell_ok_at(goal_i, false, mover) {
+            return true;
+        }
+        let (gx, gy) = self.cell_xy(goal_i);
+        self.ground_path
+            .terrain
+            .as_ref()
+            .is_some_and(|g| g.get(gx, gy).is_some_and(|c| c.has_bridge()))
+            && self.ground_cell_ok_at(goal_i, true, mover)
+    }
+
+    /// Reverse 8-neighbour probe from `goal` toward `start`.
+    ///
+    /// Returns `true` only when the goal component is fully exhausted within
+    /// [`SEALED_PROBE_BUDGET`] without meeting `start` — proven sealed. Budget
+    /// hit, meeting `start`, or maps below [`SEALED_MAP_CELLS`] return `false`
+    /// so ordinary A* keeps shortest-path semantics (no false sealed / truncation).
+    fn ground_goal_sealed(
+        &mut self,
+        start_i: usize,
+        start_bridge: bool,
+        goal_i: usize,
+        mover: &MoverFacts,
+        dual: bool,
+    ) -> bool {
+        if self.cell_count() < SEALED_MAP_CELLS {
+            return false;
+        }
+        let cells = self.cell_count();
+        if dual {
+            self.ground_path.ensure_deck(cells);
+            self.ground_path.stamp = self.ground_path.stamp.wrapping_add(1);
+            if self.ground_path.stamp == 0 {
+                self.ground_path.seen.fill(0);
+                self.ground_path.stamp = 1;
+            }
+        } else {
+            self.bfs_stamp = self.bfs_stamp.wrapping_add(1);
+            if self.bfs_stamp == 0 {
+                self.bfs_seen.fill(0);
+                self.bfs_stamp = 1;
+            }
+        }
+        let stamp = if dual {
+            self.ground_path.stamp
+        } else {
+            self.bfs_stamp
+        };
+        self.bfs_queue.clear();
+        let mut visited: u32 = 0;
+        let start_node = if dual {
+            pack_deck(start_i, start_bridge)
+        } else {
+            start_i
+        };
+
+        // Seed every standable goal deck (dual) / the single cell (legacy).
+        if dual {
+            if self.ground_cell_ok_at(goal_i, false, mover) {
+                let node = pack_deck(goal_i, false);
+                self.ground_path.seen[node] = stamp;
+                self.bfs_queue.push_back(node as i32);
+                visited += 1;
+            }
+            let (gx, gy) = self.cell_xy(goal_i);
+            let has = self
+                .ground_path
+                .terrain
+                .as_ref()
+                .is_some_and(|g| g.get(gx, gy).is_some_and(|c| c.has_bridge()));
+            if has && self.ground_cell_ok_at(goal_i, true, mover) {
+                let node = pack_deck(goal_i, true);
+                if self.ground_path.seen[node] != stamp {
+                    self.ground_path.seen[node] = stamp;
+                    self.bfs_queue.push_back(node as i32);
+                    visited += 1;
+                }
+            }
+        } else if self.ground_cell_ok_at(goal_i, false, mover) {
+            self.bfs_seen[goal_i] = stamp;
+            self.bfs_queue.push_back(goal_i as i32);
+            visited += 1;
+        }
+        if visited == 0 {
+            // Goal not standable — treated as sealed for the caller.
+            return true;
+        }
+
+        while let Some(cur) = self.bfs_queue.pop_front() {
+            let cur_u = cur as usize;
+            if cur_u == start_node {
+                return false;
+            }
+            let (cur_cell, cur_bridge) = if dual {
+                unpack_deck(cur_u)
+            } else {
+                (cur_u, false)
+            };
+            let (cx, cy) = self.cell_xy(cur_cell);
             for &(ox, oy) in &NEIGH8 {
                 let nx = cx + ox;
                 let ny = cy + oy;
                 let Some(ni) = self.cell_index(nx, ny) else {
                     continue;
                 };
-                let step = if ox != 0 && oy != 0 {
-                    COST_DIAG
+                // Reverse edge: can `ni` step onto `cur`? Only standable
+                // predecessors count (formation walls seal); matches forward
+                // A* reachability without false sealed on one-way ramps.
+                if dual {
+                    let has_bridge = self
+                        .ground_path
+                        .terrain
+                        .as_ref()
+                        .is_some_and(|g| g.get(nx, ny).is_some_and(|c| c.has_bridge()));
+                    for from_bridge in [false, true] {
+                        if from_bridge && !has_bridge {
+                            continue;
+                        }
+                        if !self.ground_cell_ok_at(ni, from_bridge, mover) {
+                            continue;
+                        }
+                        let Some(arrive) = self.ground_edge_arrive_deck(
+                            ni,
+                            cur_cell,
+                            from_bridge,
+                            cur_bridge,
+                            mover,
+                        ) else {
+                            continue;
+                        };
+                        if arrive != cur_bridge {
+                            continue;
+                        }
+                        let pred = pack_deck(ni, from_bridge);
+                        if self.ground_path.seen[pred] == stamp {
+                            continue;
+                        }
+                        if visited >= SEALED_PROBE_BUDGET {
+                            return false;
+                        }
+                        self.ground_path.seen[pred] = stamp;
+                        self.bfs_queue.push_back(pred as i32);
+                        visited += 1;
+                    }
                 } else {
-                    COST_ORTH
-                };
-                let ng = match g.checked_add(step) {
-                    Some(v) => v,
-                    None => continue,
-                };
-                // Skip stamp-hit non-improving nodes before the read-only edge check.
-                if self.bfs_seen[ni] == stamp && ng >= self.ground_path.g[ni] {
-                    continue;
+                    if !self.ground_cell_ok_at(ni, false, mover) {
+                        continue;
+                    }
+                    let Some(_arrive) = self.ground_edge_arrive(ni, cur_cell, false, mover) else {
+                        continue;
+                    };
+                    if self.bfs_seen[ni] == stamp {
+                        continue;
+                    }
+                    if visited >= SEALED_PROBE_BUDGET {
+                        return false;
+                    }
+                    self.bfs_seen[ni] = stamp;
+                    self.bfs_queue.push_back(ni as i32);
+                    visited += 1;
                 }
-                if !self.ground_edge_ok(cur, ni, mode, id) {
-                    continue;
-                }
-                self.bfs_seen[ni] = stamp;
-                self.bfs_parent[ni] = cur as i32;
-                // g is edge costs only; turn penalty stays out of g.
-                self.ground_path.g[ni] = ng;
-                let travel = (ox, oy);
-                let h = move_h(octile_h(nx, ny, goal.0, goal.1), parent_travel, travel);
-                // bestEffort ranks by h = f−g (includes turn), not bare goal octile.
-                if h < best_h {
-                    best_h = h;
-                    best_i = ni;
-                }
-                let f = ng.saturating_add(h);
-                self.ground_path.heap.push(Open {
-                    f,
-                    g: ng,
-                    cell: ni as u32,
-                });
-            }
-        }
-        let end_i = if found {
-            goal_i
-        } else if best_effort && best_i != start_i {
-            best_i
-        } else {
-            return None;
-        };
-        // Walk parents back to the step after start.
-        let mut cur = end_i as i32;
-        let mut prev = self.bfs_parent[end_i];
-        while prev >= 0 && prev != start_i as i32 {
-            cur = prev;
-            prev = self.bfs_parent[cur as usize];
-        }
-        if prev != start_i as i32 {
-            return None;
-        }
-        Some(self.cell_xy(cur as usize))
-    }
-
-    #[inline]
-    fn ground_edge_ok(&self, from: usize, to: usize, mode: u8, id: u32) -> bool {
-        if !self.ground_cell_ok(to, mode, id) {
-            return false;
-        }
-        if !self.ground_levels.is_empty() {
-            let a = self.ground_levels[from];
-            let b = self.ground_levels[to];
-            if a.abs_diff(b) > 1 {
-                return false;
             }
         }
         true
     }
 
+    fn ground_astar_step(
+        &mut self,
+        start: (i32, i32),
+        goal: (i32, i32),
+        mover: &MoverFacts,
+        best_effort: bool,
+    ) -> Option<(i32, i32)> {
+        let start_i = self.cell_index(start.0, start.1)?;
+        let goal_i = self.cell_index(goal.0, goal.1)?;
+        let start_bridge = self.unit_on_bridge(mover.id);
+        let dual = self.ground_path.terrain.is_some();
+
+        // Blocked / unstandable goal: skip the flood (matches legacy non-dual gate;
+        // dual previously expanded the whole map when the goal deck was occupied).
+        if !self.ground_goal_standable(goal_i, mover) {
+            return None;
+        }
+
+        // Tiny sealed pockets: prove unreachable before A* on medium+ maps.
+        if self.ground_goal_sealed(start_i, start_bridge, goal_i, mover, dual) {
+            if !best_effort {
+                return None;
+            }
+            let (step, on_bridge) = self.ground_improve_step(start, goal, mover)?;
+            self.ground_path.last_arrive_bridge = on_bridge;
+            return Some(step);
+        }
+
+        let cells = self.cell_count();
+        if dual {
+            self.ground_path.ensure_deck(cells);
+            self.ground_path.stamp = self.ground_path.stamp.wrapping_add(1);
+            if self.ground_path.stamp == 0 {
+                self.ground_path.seen.fill(0);
+                self.ground_path.stamp = 1;
+            }
+        } else {
+            self.bfs_stamp = self.bfs_stamp.wrapping_add(1);
+            if self.bfs_stamp == 0 {
+                self.bfs_seen.fill(0);
+                self.bfs_stamp = 1;
+            }
+            self.ground_path.ensure(cells);
+        }
+        self.ground_path.heap.clear();
+
+        let start_node = if dual {
+            pack_deck(start_i, start_bridge)
+        } else {
+            start_i
+        };
+        let stamp = if dual {
+            self.ground_path.stamp
+        } else {
+            self.bfs_stamp
+        };
+
+        if dual {
+            self.ground_path.seen[start_node] = stamp;
+            self.ground_path.parent[start_node] = -1;
+            self.ground_path.g[start_node] = 0;
+        } else {
+            self.bfs_seen[start_i] = stamp;
+            self.bfs_parent[start_i] = -1;
+            self.ground_path.g[start_i] = 0;
+        }
+
+        let h0 = octile_h(start.0, start.1, goal.0, goal.1);
+        self.ground_path.heap.push(Open {
+            f: h0,
+            g: 0,
+            cell: start_node as u32,
+        });
+
+        let mut best_node = start_node;
+        let mut best_h = h0;
+        let mut found = false;
+        let mut found_node = start_node;
+
+        while let Some(Open { g, cell, .. }) = self.ground_path.heap.pop() {
+            let cur = cell as usize;
+            if g != self.ground_path.g[cur] {
+                continue;
+            }
+            let (cur_cell, cur_bridge) = if dual {
+                unpack_deck(cur)
+            } else {
+                (cur, false)
+            };
+            if dual {
+                if cur_cell == goal_i {
+                    // Prefer matching goal deck when the goal cell is reached.
+                    found = true;
+                    found_node = cur;
+                    break;
+                }
+            } else if cur == goal_i {
+                found = true;
+                found_node = cur;
+                break;
+            }
+            let (cx, cy) = self.cell_xy(cur_cell);
+            let parent_idx = if dual {
+                self.ground_path.parent[cur]
+            } else {
+                self.bfs_parent[cur]
+            };
+            let parent_travel = if dual {
+                if parent_idx < 0 {
+                    None
+                } else {
+                    let (pc, _) = unpack_deck(parent_idx as usize);
+                    let (px, py) = self.cell_xy(pc);
+                    Some((cx - px, cy - py))
+                }
+            } else {
+                parent_travel(parent_idx, cx, cy, self.width)
+            };
+            for &(ox, oy) in &NEIGH8 {
+                let nx = cx + ox;
+                let ny = cy + oy;
+                let Some(ni) = self.cell_index(nx, ny) else {
+                    continue;
+                };
+                let base = if ox != 0 && oy != 0 {
+                    COST_DIAG
+                } else {
+                    COST_ORTH
+                };
+                if dual {
+                    let has_bridge = self
+                        .ground_path
+                        .terrain
+                        .as_ref()
+                        .is_some_and(|g| g.get(nx, ny).is_some_and(|c| c.has_bridge()));
+                    for want_bridge in [false, true] {
+                        if want_bridge && !has_bridge {
+                            continue;
+                        }
+                        // Every legal edge has positive cost. A cheaper path to this
+                        // exact deck already dominates any arrival through the current node.
+                        let node = pack_deck(ni, want_bridge);
+                        if self.ground_path.seen[node] == stamp && self.ground_path.g[node] <= g {
+                            continue;
+                        }
+                        let Some(arrive) = self.ground_edge_arrive_deck(
+                            cur_cell,
+                            ni,
+                            cur_bridge,
+                            want_bridge,
+                            mover,
+                        ) else {
+                            continue;
+                        };
+                        if arrive != want_bridge {
+                            continue;
+                        }
+                        self.ground_astar_relax(
+                            cur,
+                            ni,
+                            arrive,
+                            g,
+                            base,
+                            stamp,
+                            true,
+                            (ox, oy),
+                            parent_travel,
+                            (nx, ny),
+                            goal,
+                            &mut best_h,
+                            &mut best_node,
+                            mover,
+                        );
+                    }
+                } else {
+                    if self.bfs_seen[ni] == stamp && self.ground_path.g[ni] <= g.saturating_add(base) {
+                        continue;
+                    }
+                    let Some(arrive) =
+                        self.ground_edge_arrive(cur_cell, ni, cur_bridge, mover)
+                    else {
+                        continue;
+                    };
+                    self.ground_astar_relax(
+                        cur,
+                        ni,
+                        arrive,
+                        g,
+                        base,
+                        stamp,
+                        false,
+                        (ox, oy),
+                        parent_travel,
+                        (nx, ny),
+                        goal,
+                        &mut best_h,
+                        &mut best_node,
+                        mover,
+                    );
+                }
+            }
+        }
+        let end_node = if found {
+            found_node
+        } else if best_effort && best_node != start_node {
+            best_node
+        } else {
+            return None;
+        };
+        // Walk parents back to the step after start.
+        let mut cur = end_node as i32;
+        let mut prev = if dual {
+            self.ground_path.parent[end_node]
+        } else {
+            self.bfs_parent[end_node]
+        };
+        while prev >= 0 && prev != start_node as i32 {
+            cur = prev;
+            prev = if dual {
+                self.ground_path.parent[cur as usize]
+            } else {
+                self.bfs_parent[cur as usize]
+            };
+        }
+        if prev != start_node as i32 {
+            return None;
+        }
+        let (step_cell, step_bridge) = if dual {
+            unpack_deck(cur as usize)
+        } else {
+            (cur as usize, false)
+        };
+        self.ground_path.last_arrive_bridge = step_bridge;
+        Some(self.cell_xy(step_cell))
+    }
+
+    /// Legacy single-deck edge probe (tests / callers without deck state).
     #[inline]
-    fn ground_cell_ok(&self, cell: usize, mode: u8, id: u32) -> bool {
+    fn ground_edge_ok(&self, from: usize, to: usize, mode: u8, id: u32) -> bool {
+        let mover = self.ground_mover_facts(id, mode);
+        self.ground_edge_arrive(from, to, self.unit_on_bridge(id), &mover)
+            .is_some()
+    }
+
+    /// Resolve whether `from → to` is legal and which deck we arrive on.
+    fn ground_edge_arrive(
+        &self,
+        from: usize,
+        to: usize,
+        from_bridge: bool,
+        mover: &MoverFacts,
+    ) -> Option<bool> {
+        if let Some(grid) = self.ground_path.terrain.as_ref() {
+            let (tx, ty) = self.cell_xy(to);
+            let has_to = grid.get(tx, ty).is_some_and(|c| c.has_bridge());
+            // Prefer staying on / entering a deck when possible.
+            let attempts: [bool; 2] = if has_to {
+                [from_bridge || has_to, false]
+            } else {
+                [false, false]
+            };
+            for &want in &attempts {
+                if want && !has_to {
+                    continue;
+                }
+                if let Some(arrive) =
+                    self.ground_edge_arrive_deck(from, to, from_bridge, want, mover)
+                {
+                    return Some(arrive);
+                }
+            }
+            return None;
+        }
+        if !self.ground_cell_ok_at(to, false, mover) {
+            return None;
+        }
+        if !self.ground_levels.is_empty() {
+            let a = self.ground_levels[from];
+            let b = self.ground_levels[to];
+            if a.abs_diff(b) > 1 {
+                return None;
+            }
+        }
+        Some(false)
+    }
+
+    fn ground_edge_arrive_deck(
+        &self,
+        from: usize,
+        to: usize,
+        from_bridge: bool,
+        want_to: bool,
+        mover: &MoverFacts,
+    ) -> Option<bool> {
+        let grid = self.ground_path.terrain.as_ref()?;
+        let (fx, fy) = self.cell_xy(from);
+        let (tx, ty) = self.cell_xy(to);
+        let arrive = match grid.edge_ok((fx, fy), from_bridge, (tx, ty), want_to) {
+            EdgeLink::Blocked => return None,
+            EdgeLink::Open { to_bridge, .. } => to_bridge,
+        };
+        if !self.ground_cell_ok_at(to, arrive, mover) {
+            return None;
+        }
+        Some(arrive)
+    }
+
+    #[inline]
+    fn ground_edge_cost(&self, to: usize, to_bridge: bool, base: u32, mover: &MoverFacts) -> u32 {
+        let Some(grid) = self.ground_path.terrain.as_ref() else {
+            return base;
+        };
+        let (tx, ty) = self.cell_xy(to);
+        let crush = self.ground_path.crush_walls;
+        // Destination land speed scales the octile base (1000 / 1414); no extra
+        // slow-tile penalty — baseline distance is geometric, multipliers alone.
+        grid.weighted_step_cost(
+            tx,
+            ty,
+            mover.speed,
+            mover.infantry,
+            to_bridge,
+            crush,
+            base,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ground_astar_relax(
+        &mut self,
+        cur: usize,
+        ni: usize,
+        arrive: bool,
+        g: u32,
+        base: u32,
+        stamp: u32,
+        dual: bool,
+        travel: (i32, i32),
+        parent_travel: Option<(i32, i32)>,
+        nxy: (i32, i32),
+        goal: (i32, i32),
+        best_h: &mut u32,
+        best_node: &mut usize,
+        mover: &MoverFacts,
+    ) {
+        let step = self.ground_edge_cost(ni, arrive, base, mover);
+        if step == 0 {
+            return;
+        }
+        let Some(ng) = g.checked_add(step) else {
+            return;
+        };
+        let next_node = if dual {
+            pack_deck(ni, arrive)
+        } else {
+            ni
+        };
+        if dual {
+            if self.ground_path.seen[next_node] == stamp && ng >= self.ground_path.g[next_node] {
+                return;
+            }
+            self.ground_path.seen[next_node] = stamp;
+            self.ground_path.parent[next_node] = cur as i32;
+            self.ground_path.g[next_node] = ng;
+        } else {
+            if self.bfs_seen[ni] == stamp && ng >= self.ground_path.g[ni] {
+                return;
+            }
+            self.bfs_seen[ni] = stamp;
+            self.bfs_parent[ni] = cur as i32;
+            self.ground_path.g[ni] = ng;
+        }
+        let h = move_h(octile_h(nxy.0, nxy.1, goal.0, goal.1), parent_travel, travel);
+        if h < *best_h {
+            *best_h = h;
+            *best_node = next_node;
+        }
+        let f = ng.saturating_add(h);
+        self.ground_path.heap.push(Open {
+            f,
+            g: ng,
+            cell: next_node as u32,
+        });
+    }
+
+    #[inline]
+    fn ground_cell_ok_at(&self, cell: usize, on_bridge: bool, mover: &MoverFacts) -> bool {
         // Indexed terrain check honours `path_playable_gate` so ordinary routes
         // cannot cut through unplayable cells; script moves clear the gate first.
-        if !self.terrain_passable_at(cell, mode) {
+        if !self.terrain_passable_at(cell, mover.mode) {
             return false;
         }
-        !self.route_layer_blocked(cell, mode, id)
+        let (x, y) = self.cell_xy(cell);
+        // Wall overlay on detailed terrain: blocked unless crush / Track.
+        if let Some(grid) = self.ground_path.terrain.as_ref() {
+            // Only consult bridge land when the cell actually has a deck.
+            let on_deck = on_bridge && grid.get(x, y).is_some_and(|c| c.has_bridge());
+            let crush = self.ground_path.crush_walls;
+            if grid.passable_speed(x, y, mover.speed, mover.infantry, on_deck, crush) == 0 {
+                return false;
+            }
+        }
+        // Optional TileMap deck marks (high bridge upper vs lower).
+        if self.ground_path.tiles.width() > 0
+            && self
+                .ground_path
+                .tiles
+                .deck_blocked(x, y, on_bridge, mover.id)
+        {
+            return false;
+        }
+        // Infantry: same-cell peers only block matching sub-cells.
+        if mover.infantry {
+            if let Some(sub) = mover.sub {
+                if self.ground_path.tiles.width() > 0
+                    && self.sub_cell_blocks_ground(x, y, sub, mover.id)
+                {
+                    return false;
+                }
+                // Soft: another infantry on the same layer with a different sub-cell
+                // does not seal the tile for pathing.
+                if !self.route_layer_blocked(cell, mover.mode, mover.id) {
+                    return true;
+                }
+                // Layer mark occupied: allow when the occupant is infantry on a
+                // different sub-cell (formation neighbour avoidance stays soft).
+                return self.infantry_layer_soft(cell, mover.id, sub)
+                    || self.bridge_layer_soft(cell, mover.id, on_bridge);
+            }
+        }
+        if !self.route_layer_blocked(cell, mover.mode, mover.id) {
+            return true;
+        }
+        // High-bridge lower/upper: opposite-deck peers do not seal the cell.
+        self.bridge_layer_soft(cell, mover.id, on_bridge)
     }
-}
 
-impl Scratch {
-    fn ensure(&mut self, cells: usize) {
-        if self.g.len() < cells {
-            self.g.resize(cells, 0);
+    /// Sub-cell soft block: only living ground (non-fly) infantry on this tile.
+    /// Air occupants may leave a stale sub claim after lift; they must not seal
+    /// ground cross-layer pathing.
+    fn sub_cell_blocks_ground(&self, x: i32, y: i32, sub: u8, self_id: u32) -> bool {
+        let Some(holder) = self
+            .ground_path
+            .tiles
+            .sub_slots(x, y)
+            .and_then(|s| s.get(sub))
+        else {
+            return false;
+        };
+        if holder == self_id {
+            return false;
+        }
+        let Some(ui) = self.index_of(holder) else {
+            return false;
+        };
+        let other = &self.units[ui];
+        if other.hp <= 0 || other.x != x || other.y != y {
+            return false;
+        }
+        if self.mobility_of(holder) == MOBILITY_FLY {
+            return false;
+        }
+        other.kind == KIND_INFANTRY
+    }
+
+    /// Opposite deck on a high bridge does not block (下层 / 上层分流).
+    fn bridge_layer_soft(&self, cell: usize, self_id: u32, on_bridge: bool) -> bool {
+        let (x, y) = self.cell_xy(cell);
+        let high = self
+            .ground_path
+            .terrain
+            .as_ref()
+            .and_then(|g| g.get(x, y))
+            .is_some_and(|c| c.is_high_bridge());
+        if !high {
+            return false;
+        }
+        let occ = self.layer_mark(cell, MOBILITY_LAND);
+        if occ == 0 {
+            return true;
+        }
+        let oi = (occ as usize).saturating_sub(1);
+        if oi >= self.units.len() {
+            return false;
+        }
+        let other = &self.units[oi];
+        if other.id == self_id {
+            return true;
+        }
+        self.unit_on_bridge(other.id) != on_bridge
+    }
+
+    fn ensure_islands(&mut self, id: u32) -> Option<()> {
+        let mode = self.mobility_of(id);
+        let facts = self.ground_mover_facts(id, mode);
+        let crush = self.ground_path.crush_walls;
+        let key = IslandKey {
+            speed: facts.speed,
+            infantry: facts.infantry,
+            crush_walls: crush,
+        };
+        let mut bank = core::mem::take(&mut self.ground_path.islands);
+        {
+            let grid = self.ground_path.terrain.as_ref()?;
+            bank.ensure(grid, key);
+        }
+        self.ground_path.islands = bank;
+        Some(())
+    }
+
+    #[inline]
+    pub fn unit_on_bridge(&self, id: u32) -> bool {
+        match self.ground_path.on_bridge_ids.binary_search(&id) {
+            Ok(i) => self.ground_path.on_bridge_flags[i],
+            Err(_) => false,
+        }
+    }
+
+    #[inline]
+    fn unit_sub_cell(&self, id: u32) -> Option<u8> {
+        match self.ground_path.sub_ids.binary_search(&id) {
+            Ok(i) => Some(self.ground_path.sub_vals[i]),
+            Err(_) => None,
+        }
+    }
+
+    /// Soft formation: peer infantry on another sub-cell is not a hard wall.
+    fn infantry_layer_soft(&self, cell: usize, self_id: u32, self_sub: u8) -> bool {
+        let occ = self.layer_mark(cell, super::MOBILITY_LAND);
+        if occ == 0 {
+            return true;
+        }
+        let oi = (occ as usize).saturating_sub(1);
+        if oi >= self.units.len() {
+            return false;
+        }
+        let other = &self.units[oi];
+        if other.id == self_id {
+            return true;
+        }
+        // Stale ground mark after lift: air peers never seal land pathing.
+        if self.mobility_of(other.id) == MOBILITY_FLY {
+            return true;
+        }
+        if other.kind != KIND_INFANTRY {
+            return false;
+        }
+        match self.unit_sub_cell(other.id) {
+            Some(sub) => sub != self_sub,
+            None => false,
         }
     }
 }
@@ -315,9 +1306,9 @@ fn parent_travel(parent: i32, cx: i32, cy: i32, width: i32) -> Option<(i32, i32)
     Some((cx - px, cy - py))
 }
 
-// TODO(compat): bridge upper/lower layers, vehicle inertia curves, infantry
-// sub-cells, terrain speed multipliers, legacy scale==0 routing, and AI threat
-// paths are out of scope for this ground helper; replace when those surfaces exist.
+// Medium+ maps run a reverse sealed probe before A*; Move best-effort improves
+// locally when the goal pocket is proven sealed. MoverFacts caches speed /
+// infantry / sub-cell for the search so neighbour expand skips id lookups.
 
 #[cfg(test)]
 mod tests {
@@ -768,5 +1759,376 @@ mod tests {
         let open_i = b.cell_index(0, 1).unwrap();
         assert!(b.terrain_passable(0, 1, 0));
         assert!(b.terrain_passable_at(open_i, 0));
+    }
+
+    #[test]
+    fn bridge_deck_blocks_unequal_height_and_allows_equal() {
+        use crate::map::terrain::{BridgeDeck, Grid, LandKind};
+        let mut b = Battle::new(
+            3,
+            1,
+            vec![u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0)],
+            open_map(3, 1),
+        );
+        let mut g = Grid::default();
+        g.resize(3, 1);
+        assert!(g.set_bridge(0, 0, BridgeDeck::High, 4, Some(LandKind::Clear)));
+        assert!(g.set_bridge(1, 0, BridgeDeck::High, 4, Some(LandKind::Clear)));
+        assert!(g.set_bridge(2, 0, BridgeDeck::High, 4, Some(LandKind::Clear)));
+        assert!(b.bind_terrain(g));
+        assert!(b.set_unit_on_bridge(1, true));
+        assert_eq!(b.ground_step((0, 0), (2, 0), 1), Some((1, 0)));
+        // Unequal deck elev: seal the middle link.
+        b.terrain_grid_mut().unwrap().cells_mut()[1].bridge_elev = 6;
+        assert!(b.ground_step((0, 0), (2, 0), 1).is_none());
+    }
+
+    #[test]
+    fn wall_blocks_until_crushed_or_destroyed() {
+        use crate::map::terrain::Grid;
+        let mut b = Battle::new(
+            4,
+            1,
+            vec![u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0)],
+            open_map(4, 1),
+        );
+        let mut g = Grid::default();
+        g.resize(4, 1);
+        assert!(b.bind_terrain(g));
+        assert!(b.set_terrain_wall(1, 0, 50));
+        // Foot cannot cross the wall.
+        assert!(b.ground_step((0, 0), (3, 0), 1).is_none());
+        b.set_crush_walls(true);
+        assert_eq!(b.ground_step((0, 0), (3, 0), 1), Some((1, 0)));
+        b.set_crush_walls(false);
+        assert!(b.damage_terrain_wall(1, 0, 50));
+        assert_eq!(b.ground_step((0, 0), (3, 0), 1), Some((1, 0)));
+    }
+
+    #[test]
+    fn infantry_sub_cell_soft_occupancy_allows_other_slot() {
+        use crate::map::terrain::Grid;
+        let mut b = Battle::new(
+            3,
+            1,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+                u(2, SIDE_PLAYER, KIND_INFANTRY, 1, 0),
+            ],
+            open_map(3, 1),
+        );
+        let mut g = Grid::default();
+        g.resize(3, 1);
+        assert!(b.bind_terrain(g));
+        assert!(b.set_unit_sub_cell(1, 2));
+        assert!(b.set_unit_sub_cell(2, 4));
+        assert!(b.occupy_sub_cell(1, 0, 4, 2));
+        // Peer on sub 4 must not seal sub 2 for unit 1; goal (2,0) stays empty.
+        assert_eq!(b.ground_step((0, 0), (2, 0), 1), Some((1, 0)));
+        // Same sub-cell: hard block on the only corridor cell.
+        assert!(b.release_sub_cell(1, 0, 4, 2));
+        assert!(b.occupy_sub_cell(1, 0, 2, 2));
+        assert!(b.set_unit_sub_cell(2, 2));
+        b.rebuild_occupancy();
+        assert!(b.ground_step((0, 0), (2, 0), 1).is_none());
+    }
+
+    #[test]
+    fn water_islands_split_foot_and_bridge_reconnects() {
+        use crate::map::terrain::{BridgeDeck, Grid, LandKind};
+        use super::super::MOBILITY_AMPHIBIOUS;
+        let mut b = Battle::new(
+            3,
+            1,
+            vec![u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0)],
+            open_map(3, 1),
+        );
+        let mut g = Grid::default();
+        g.resize(3, 1);
+        g.cells_mut()[0].land = LandKind::Clear;
+        g.cells_mut()[1].land = LandKind::Water;
+        g.cells_mut()[2].land = LandKind::Clear;
+        assert!(b.bind_terrain(g));
+        assert!(!b.same_island(0, 0, false, 2, 0, false, 1));
+        assert!(b.ground_step((0, 0), (2, 0), 1).is_none());
+        // Amphibious joins shores through water without a bridge.
+        assert!(b.set_mobility(1, MOBILITY_AMPHIBIOUS));
+        assert!(b.same_island(0, 0, false, 2, 0, false, 1));
+        assert_eq!(b.ground_step((0, 0), (2, 0), 1), Some((1, 0)));
+        assert!(b.set_mobility(1, 0)); // land foot again
+        assert!(b.set_terrain_bridge(1, 0, BridgeDeck::Low, 0, Some(LandKind::Road)));
+        assert!(b.same_island(0, 0, false, 2, 0, false, 1));
+        assert_eq!(b.ground_step((0, 0), (2, 0), 1), Some((1, 0)));
+        assert!(b.last_path_on_bridge());
+    }
+
+    #[test]
+    fn weighted_path_prefers_road_over_rough() {
+        use crate::map::terrain::{Grid, LandKind};
+        // Corridor: start -- rough -- goal on top row; road on bottom.
+        //  S R G
+        //  . . .
+        // Wheel ×2 rough makes (0,0)→(1,0)→(2,0) cost 3000; paved diagonal
+        // (0,0)→(1,1)→(2,0) costs 2828. Min weighted cost takes the legal
+        // diagonal and never steps onto the slow cell first.
+        let mut b = Battle::new(
+            3,
+            2,
+            vec![u(1, SIDE_PLAYER, KIND_TANK, 0, 0)],
+            open_map(3, 2),
+        );
+        let mut g = Grid::default();
+        g.resize(3, 2);
+        for c in g.cells_mut() {
+            c.land = LandKind::Road;
+        }
+        g.cells_mut()[1].land = LandKind::Rough; // (1,0)
+        assert!(b.bind_terrain(g));
+        let step = b.ground_step((0, 0), (2, 0), 1).expect("path");
+        assert_ne!(step, (1, 0), "must not step onto double-cost rough first");
+        let dx = step.0.abs();
+        let dy = step.1.abs();
+        assert!(dx.max(dy) == 1 && dx + dy >= 1, "first step must be an 8-neighbour");
+        assert_eq!(
+            step,
+            (1, 1),
+            "min weighted cost uses the paved diagonal, not a cardinal-only south"
+        );
+        // Arrival cell is Road (index 1+3 = (1,1)).
+        assert_eq!(
+            b.terrain_grid().unwrap().get(step.0, step.1).unwrap().land,
+            LandKind::Road
+        );
+    }
+
+    #[test]
+    fn terrain_open_diagonal_clear_line_first_step() {
+        use crate::map::terrain::{Grid, LandKind};
+        // Uniform Road: pure diagonal short-circuit must survive bind_terrain
+        // (no D1 cardinal-only gate) and return the first diagonal cell.
+        let mut b = Battle::new(
+            5,
+            5,
+            vec![u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0)],
+            open_map(5, 5),
+        );
+        let mut g = Grid::default();
+        g.resize(5, 5);
+        for c in g.cells_mut() {
+            c.land = LandKind::Road;
+        }
+        assert!(b.bind_terrain(g));
+        assert_eq!(b.ground_step((0, 0), (4, 4), 1), Some((1, 1)));
+        assert_eq!(b.ground_step((0, 0), (3, 0), 1), Some((1, 0)));
+        // Mixed heading (not pure diagonal / cardinal) still reaches via A*.
+        let mixed = b.ground_step((0, 0), (3, 1), 1).expect("mixed");
+        let dx = mixed.0.abs();
+        let dy = mixed.1.abs();
+        assert!(dx.max(dy) == 1 && dx + dy >= 1);
+    }
+
+    #[test]
+    fn high_bridge_lower_layer_soft_and_collapse_drops() {
+        use crate::map::terrain::{BridgeDeck, Grid, LandKind};
+        let mut b = Battle::new(
+            2,
+            1,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+                u(2, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+            ],
+            open_map(2, 1),
+        );
+        let mut g = Grid::default();
+        g.resize(2, 1);
+        assert!(g.set_bridge(0, 0, BridgeDeck::High, 4, Some(LandKind::Clear)));
+        assert!(g.set_bridge(1, 0, BridgeDeck::High, 4, Some(LandKind::Clear)));
+        assert!(b.bind_terrain(g));
+        assert!(b.set_unit_on_bridge(1, true));
+        // Peer on ground under high bridge must not seal the deck for unit 1.
+        b.rebuild_occupancy();
+        assert_eq!(b.ground_step((0, 0), (1, 0), 1), Some((1, 0)));
+        assert!(b.last_path_on_bridge());
+        // Collapse: deck unit drops to lower layer when ground is clear.
+        assert!(b.field_add_bridge(0, 0, 24, 100)); // high concrete
+        assert!(b.field_destroy_bridge_at(0, 0));
+        assert!(!b.unit_on_bridge(1));
+    }
+
+    #[test]
+    fn terrain_edit_invalidates_flow_generation() {
+        use crate::map::terrain::Grid;
+        let mut b = Battle::new(
+            4,
+            1,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+                u(2, SIDE_ENEMY, KIND_TANK, 3, 0),
+            ],
+            open_map(4, 1),
+        );
+        let mut g = Grid::default();
+        g.resize(4, 1);
+        assert!(b.bind_terrain(g));
+        let warm = b.field_step((0, 0), (2, 0), 1);
+        assert!(warm.is_some());
+        assert!(b.flow.ready);
+        assert!(b.set_terrain_wall(1, 0, 40));
+        assert!(!b.flow.ready, "wall edit must invalidate flow");
+    }
+
+    #[test]
+    fn sealed_goal_large_map_skips_full_astar_flood() {
+        // 64×64: tiny terrain pocket (3×3 room) — reverse probe seals, skips A*.
+        let w = 64;
+        let h = 64;
+        let mut blocked = open_map(w, h);
+        // Room at top-right: open (61..63, 0..2); wall ring seals it from the west.
+        for x in 60..64 {
+            blocked[cell(w, x, 3)] = true;
+        }
+        for y in 0..3 {
+            blocked[cell(w, 60, y)] = true;
+        }
+        let mut b = Battle::new(
+            w,
+            h,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 32),
+                u(2, SIDE_ENEMY, KIND_TANK, 62, 1),
+            ],
+            blocked,
+        );
+        assert!(b.cell_count() >= 4096);
+        // Goal (62,1) inside the sealed room; foe parked off the goal cell.
+        b.units[1].x = 62;
+        b.units[1].y = 0;
+        b.rebuild_occupancy();
+        assert!(b.ground_step((1, 32), (62, 1), 1).is_none());
+        let stamp = b.bfs_stamp;
+        let covered = b.bfs_seen.iter().filter(|&&m| m == stamp).count();
+        assert!(
+            covered <= 64,
+            "sealed reverse probe must early-exit without flooding, covered={covered}"
+        );
+        assert!(covered >= 1, "goal pocket must keep a stamp mark");
+    }
+
+    #[test]
+    fn sealed_goal_large_map_move_improves_without_flood() {
+        let w = 64;
+        let h = 64;
+        let mut blocked = open_map(w, h);
+        for x in 60..64 {
+            blocked[cell(w, x, 3)] = true;
+        }
+        for y in 0..3 {
+            blocked[cell(w, 60, y)] = true;
+        }
+        let mut b = Battle::new(
+            w,
+            h,
+            vec![u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 32)],
+            blocked,
+        );
+        let i = b.index_of(1).unwrap();
+        b.agents[i].order = Order::Move { x: 62, y: 1 };
+        let step = b.ground_step((1, 32), (62, 1), 1).expect("improve");
+        let h0 = super::octile_h(1, 32, 62, 1);
+        let h1 = super::octile_h(step.0, step.1, 62, 1);
+        assert!(h1 < h0, "Move best-effort must cut octile toward the sealed goal");
+        let dx = (step.0 - 1).abs();
+        let dy = (step.1 - 32).abs();
+        assert!(dx.max(dy) == 1 && dx + dy >= 1);
+        let stamp = b.bfs_stamp;
+        let covered = b.bfs_seen.iter().filter(|&&m| m == stamp).count();
+        assert!(
+            covered <= 64,
+            "improve path must not run full A*, covered={covered}"
+        );
+    }
+
+    #[test]
+    fn sealed_probe_narrow_door_still_finds_shortest_first_step() {
+        // Large map with a one-cell door into a room: must not false-seal.
+        let w = 64;
+        let h = 64;
+        let mut blocked = open_map(w, h);
+        for x in 60..64 {
+            blocked[cell(w, x, 3)] = true;
+        }
+        for y in 0..3 {
+            blocked[cell(w, 60, y)] = true;
+        }
+        blocked[cell(w, 60, 1)] = false; // door on the west wall
+        let mut b = Battle::new(
+            w,
+            h,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                u(2, SIDE_ENEMY, KIND_TANK, 62, 0),
+            ],
+            blocked,
+        );
+        let step = b.ground_step((1, 1), (62, 1), 1).expect("door path");
+        let dx = (step.0 - 1).abs();
+        let dy = (step.1 - 1).abs();
+        assert!(dx.max(dy) == 1 && dx + dy >= 1);
+        assert!(step.0 >= 1, "first step advances toward the door");
+        let again = b.ground_step((1, 1), (62, 1), 1);
+        assert_eq!(again, Some(step), "reachable path stays deterministic");
+    }
+
+    #[test]
+    fn dual_terrain_occupied_goal_rejects_without_flood() {
+        use crate::map::terrain::Grid;
+        let w = 64;
+        let h = 64;
+        let mut b = Battle::new(
+            w,
+            h,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 32),
+                u(2, SIDE_ENEMY, KIND_TANK, 50, 32),
+            ],
+            open_map(w, h),
+        );
+        let mut g = Grid::default();
+        g.resize(w as u16, h as u16);
+        assert!(b.bind_terrain(g));
+        let stamp_before = b.ground_path.stamp;
+        // Occupied goal: standable gate rejects before probe/A* (dual previously flooded).
+        assert!(b.ground_step((1, 32), (50, 32), 1).is_none());
+        assert_eq!(
+            b.ground_path.stamp, stamp_before,
+            "occupied goal must not begin a dual A* / sealed stamp"
+        );
+        assert!(
+            b.ground_path.heap.is_empty(),
+            "occupied goal must not push open-set nodes"
+        );
+    }
+
+    #[test]
+    fn crowded_formation_seal_on_large_map_is_strict_none() {
+        // Goal cell empty but ringed by stationary peers — reverse probe seals.
+        let w = 64;
+        let h = 64;
+        let mut units = vec![u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 32)];
+        // Seal (63,32) with NESW peers (goal itself empty).
+        units.push(u(10, SIDE_ENEMY, KIND_INFANTRY, 62, 32));
+        units.push(u(11, SIDE_ENEMY, KIND_INFANTRY, 63, 31));
+        units.push(u(12, SIDE_ENEMY, KIND_INFANTRY, 63, 33));
+        // Diagonals also filled so 8-neighbour reverse cannot escape the pocket.
+        units.push(u(13, SIDE_ENEMY, KIND_INFANTRY, 62, 31));
+        units.push(u(14, SIDE_ENEMY, KIND_INFANTRY, 62, 33));
+        let mut b = Battle::new(w, h, units, open_map(w, h));
+        assert!(b.ground_step((0, 32), (63, 32), 1).is_none());
+        let stamp = b.bfs_stamp;
+        let covered = b.bfs_seen.iter().filter(|&&m| m == stamp).count();
+        assert!(
+            covered <= 64,
+            "formation seal must not flood the map, covered={covered}"
+        );
     }
 }

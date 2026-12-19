@@ -460,8 +460,76 @@ pub(super) enum DeploySelectedAction {
     Toggle,
     /// MCV↔yard morph via [`try_deploy`].
     Morph,
-    /// Loaded transport / shelter evacuate.
+    /// Loaded transport / shelter evacuate (soft: Gunner IFVs keep the last rider).
     Unload,
+}
+
+/// Soft or force evacuate a living player transport / shelter.
+///
+/// - Soft (`force=false`): DeploySelected / player unload / EvacuateTransportTask
+///   with `soft=true`. Gunner IFVs keep the last rider when the hold started with
+///   more than one (`Battle::unload`).
+/// - Force (`force=true`): script clear / sell-style full empty (`Battle::unload_all`),
+///   including the last Gunner rider so empty-hold weapon mode can restore.
+///
+/// Shelters always use [`Battle::evacuate`]. Returns `Err` without mutating on
+/// ownership / empty gates.
+pub(super) fn unload_transport(
+    battle: &mut Battle,
+    id: u32,
+    force: bool,
+) -> Result<(), &'static str> {
+    if battle.winner().is_some() {
+        return Err("invalid_request");
+    }
+    let unit = super::unit_by_sorted_id(battle.units(), id)
+        .copied()
+        .ok_or("invalid_transport")?;
+    if unit.side != SIDE_PLAYER || unit.hp <= 0 {
+        return Err("invalid_transport");
+    }
+    let ok = if battle.is_shelter(id) {
+        battle.evacuate(id)
+    } else if force {
+        battle.unload_all(id)
+    } else {
+        battle.unload(id)
+    };
+    if !ok {
+        return Err("invalid_transport");
+    }
+    Ok(())
+}
+
+/// Player DeploySelected / UI unload — soft Gunner hold.
+pub(super) fn unload_transport_soft(
+    battle: &mut Battle,
+    id: u32,
+) -> Result<(), &'static str> {
+    unload_transport(battle, id, false)
+}
+
+/// Script / sell / empty-weapon restore — force-clear the hold.
+pub(super) fn unload_transport_force(
+    battle: &mut Battle,
+    id: u32,
+) -> Result<(), &'static str> {
+    unload_transport(battle, id, true)
+}
+
+/// Whether DeploySelected should classify `id` as a loaded transport unload.
+/// True when the unit is a living player carrier / shelter with limbo cargo.
+pub(super) fn can_unload_transport(battle: &Battle, id: u32) -> bool {
+    if battle.winner().is_some() {
+        return false;
+    }
+    let Some(unit) = super::unit_by_sorted_id(battle.units(), id) else {
+        return false;
+    };
+    if unit.side != SIDE_PLAYER || unit.hp <= 0 {
+        return false;
+    }
+    battle.cargo_count(id) > 0
 }
 
 /// True when a living player unit has a resolvable MCV expand / yard pack pair.
@@ -2202,5 +2270,95 @@ mod tests {
             Some((Some("GACNST".into()), Some(1000), Some(8)))
         );
         assert_eq!(b.buildup(1), Some((0, 54)));
+    }
+
+    #[test]
+    fn unload_transport_soft_and_force_gunner_hold() {
+        use rera21_sim::battle::{Ballistics, KIND_INFANTRY, KIND_TANK, TARGETS_ALL, UnitSpec, WeaponSpec};
+        let mut b = Battle::new(
+            8,
+            8,
+            vec![
+                Unit {
+                    id: 1,
+                    side: SIDE_PLAYER,
+                    x: 1,
+                    y: 1,
+                    hp: 100,
+                    kind: KIND_INFANTRY,
+                },
+                Unit {
+                    id: 2,
+                    side: SIDE_PLAYER,
+                    x: 2,
+                    y: 1,
+                    hp: 100,
+                    kind: KIND_INFANTRY,
+                },
+                Unit {
+                    id: 3,
+                    side: SIDE_PLAYER,
+                    x: 1,
+                    y: 2,
+                    hp: 300,
+                    kind: KIND_TANK,
+                },
+                Unit {
+                    id: 9,
+                    side: 1,
+                    x: 5,
+                    y: 5,
+                    hp: 100,
+                    kind: KIND_INFANTRY,
+                },
+            ],
+            vec![false; 64],
+        );
+        b.set_campaign(true);
+        let primary = WeaponSpec {
+            targets: TARGETS_ALL,
+            range_256: 5 * 256,
+            damage: 10,
+            rof: 8,
+            verses: [1000; 11],
+        };
+        let secondary = WeaponSpec {
+            targets: TARGETS_ALL,
+            range_256: 5 * 256,
+            damage: 5,
+            rof: 10,
+            verses: [1000; 11],
+        };
+        let modes = [(
+            primary,
+            secondary,
+            Ballistics::default(),
+            Ballistics::default(),
+        )];
+        assert!(b.configure(
+            3,
+            UnitSpec {
+                max_hp: 300,
+                targets: TARGETS_ALL,
+                range_256: 5 * 256,
+                damage: 10,
+                rof: 8,
+                speed: 4,
+                armor: 0,
+                verses: [1000; 11],
+                secondary: Some(secondary),
+            },
+        ));
+        assert!(b.configure_gunner(3, &modes));
+        assert!(b.configure_lift(1, 0, 1, 1));
+        assert!(b.configure_lift(2, 0, 1, 1));
+        assert!(b.configure_lift(3, 5, 1, 1));
+        assert!(b.board(&[(1, 1), (2, 1)], 3, 5, 1));
+        assert!(can_unload_transport(&b, 3));
+        assert!(unload_transport_soft(&mut b, 3).is_ok());
+        assert_eq!(b.cargo_count(3), 1, "soft gunner keeps last rider");
+        assert!(unload_transport_force(&mut b, 3).is_ok());
+        assert_eq!(b.cargo_count(3), 0);
+        assert!(!can_unload_transport(&b, 3));
     }
 }

@@ -1,5 +1,6 @@
 //! CountryType index from rules+map `[Countries]` onto actual `[Houses]` names.
 //! Trigger house parameters are CountryType ordinals, not `[Houses]` slots.
+//! House AI / MakeAlly / WinnerIs resolve CountryType ids through this table.
 
 use std::collections::{HashMap, HashSet};
 
@@ -13,7 +14,7 @@ use super::{SectionIndex, Sections, entry, is_none, normalize};
 /// `[Houses]` maps via its section `Country` (else the house name) to that
 /// 0-based country id; first house wins on collision. Returns `None` when the
 /// base table is missing/empty or no house mounts a listed country.
-pub(super) fn resolve(
+pub(crate) fn resolve(
     sections: &Sections,
     rule_sections: Option<&Sections>,
 ) -> Option<HashMap<i64, String>> {

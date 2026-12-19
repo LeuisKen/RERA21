@@ -219,7 +219,8 @@ impl Battle {
         if mode > super::MOBILITY_AMPHIBIOUS {
             return false;
         }
-        if unit.hp <= 0 {
+        // Id 0 is reserved for unsourced destroy / script kill provenance.
+        if unit.id == 0 || unit.hp <= 0 {
             return false;
         }
         if self.units.len() + self.carried_count() >= UNIT_CAP {
@@ -254,6 +255,7 @@ impl Battle {
         self.agents.insert(pos, agent_with_mobility(mode));
         self.note_spawned_id(id);
         self.occ_note_insert(pos, x, y);
+        let _ = self.register_spawned_unit(id);
         true
     }
 
@@ -284,10 +286,20 @@ impl Battle {
     /// Place `unit` exactly at its `(x,y)` when open for `mode`. No spiral search.
     /// Same id / cap / bounds gates as [`Battle::reinforce_as`]; leaves reinforce defaults alone.
     pub fn reinforce_exact(&mut self, unit: Unit, mode: u8) -> bool {
+        self.reinforce_at(unit, mode, None)
+    }
+
+    /// A freshly trained infantryman may take the doorway cell of its own producer.
+    /// The first ordinary movement step restores the structure's occupancy.
+    pub fn spawn_barracks_infantry(&mut self, unit: Unit, mode: u8, producer: u32) -> bool {
+        self.reinforce_at(unit, mode, Some(producer))
+    }
+
+    fn reinforce_at(&mut self, unit: Unit, mode: u8, producer: Option<u32>) -> bool {
         if mode > super::MOBILITY_AMPHIBIOUS {
             return false;
         }
-        if unit.hp <= 0 {
+        if unit.id == 0 || unit.hp <= 0 {
             return false;
         }
         if self.units.len() + self.carried_count() >= UNIT_CAP {
@@ -310,7 +322,18 @@ impl Battle {
             return false;
         }
         self.ensure_occupancy();
-        if !self.spawn_cell_open_ready(unit.x, unit.y, mode) {
+        if let Some(factory) = producer {
+            let Some(pi) = self.index_of(factory) else { return false };
+            let Some(c) = self.cell_index(unit.x, unit.y) else { return false };
+            let base = self.units[pi];
+            if unit.kind != KIND_INFANTRY || mode == super::MOBILITY_FLY
+                || base.side != unit.side || base.hp <= 0 || base.kind != KIND_BASE
+                || self.building_up(pi) || self.layer_mark(c, mode) != (pi + 1) as u16
+                || self.occ_covered.contains_key(&c)
+            {
+                return false;
+            }
+        } else if !self.spawn_cell_open_ready(unit.x, unit.y, mode) {
             return false;
         }
         let id = unit.id;
@@ -320,7 +343,12 @@ impl Battle {
         self.units.insert(pos, unit);
         self.agents.insert(pos, agent_with_mobility(mode));
         self.note_spawned_id(id);
-        self.occ_note_insert(pos, x, y);
+        if producer.is_some() {
+            self.occ_note_insert_stacked(pos, x, y);
+        } else {
+            self.occ_note_insert(pos, x, y);
+        }
+        let _ = self.register_spawned_unit(id);
         true
     }
 
@@ -671,8 +699,9 @@ impl Battle {
             let Some(p) = self.production.as_mut() else {
                 return false;
             };
-            let id = p.next_id;
-            p.next_id = p.next_id.saturating_add(1);
+            // Never mint the unsourced-attacker sentinel as a living unit id.
+            let id = if p.next_id == 0 { 1 } else { p.next_id };
+            p.next_id = id.saturating_add(1);
             id
         };
         let unit = Unit {
@@ -689,6 +718,7 @@ impl Battle {
         self.units.insert(pos, unit);
         self.agents.insert(pos, agent);
         self.occ_note_insert(pos, x, y);
+        let _ = self.register_spawned_unit(id);
         true
     }
 }

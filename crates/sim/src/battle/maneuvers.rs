@@ -43,6 +43,10 @@ impl Battle {
         for &id in ids {
             if let Some(i) = self.index_of(id) {
                 self.agents[i].garrison_target = None;
+                // Mission preemption: drop in-flight loco carry / hull turn.
+                self.agents[i].motion.carry = 0;
+                self.agents[i].motion.pace = 0;
+                turret::cancel_body_turning(&mut self.agents[i].body);
             }
         }
         // Legal attack-move undeploys braced infantry before pathing.
@@ -89,6 +93,10 @@ impl Battle {
             self.agents[i].retaliate = false;
             self.agents[i].path_outside = false;
             self.agents[i].maneuver = Maneuver::Hold;
+            // Hold preempts an in-flight walk / chrono arm.
+            self.agents[i].motion.carry = 0;
+            self.agents[i].motion.pace = 0;
+            turret::cancel_body_turning(&mut self.agents[i].body);
             // Explicit player order wakes sleep / drops hunt.
             self.agents[i].sleeping = false;
             self.agents[i].hunting = false;
@@ -109,6 +117,9 @@ impl Battle {
         for &id in ids {
             if let Some(i) = self.index_of(id) {
                 self.agents[i].garrison_target = None;
+                self.agents[i].motion.carry = 0;
+                self.agents[i].motion.pace = 0;
+                turret::cancel_body_turning(&mut self.agents[i].body);
             }
         }
         // Legal scatter undeploys braced infantry before dispersing.
@@ -374,17 +385,31 @@ impl Battle {
     }
 
     /// Clear maneuver state by agent index.
+    /// Also drops in-flight loco carry / step-pending (stop / arrival / preempt paths
+    /// that call this are real mission-interrupt entries).
     pub(super) fn clear_maneuver(&mut self, ui: usize) {
         if ui < self.agents.len() {
             self.agents[ui].maneuver = Maneuver::None;
+            self.agents[ui].motion.carry = 0;
+            self.agents[ui].motion.pace = 0;
+            self.agents[ui].motion.flags &= !super::motion::loco::FLAG_STEP_PENDING;
+            turret::cancel_body_turning(&mut self.agents[ui].body);
         }
     }
 
     /// Drive Advance / Hold against the current targeting index (read-only queries).
     /// Called after [`Battle::prepare_targeting_index`] and before [`Battle::base_defense`].
+    /// Armed workers are owned by the shared harvest return / slave path — Hold/Advance
+    /// must not cancel dock, chrono, gather, or slave-deposit moves between economy ticks.
+    /// Harvest interrupt/resume lives in match `Harvest` (`Interrupted` → Idle after delay).
+    /// Also ticks Jumpjet / Winged air↔ground, chrono warp, and crush-path auto sync
+    /// before [`Battle::resolve_movement`].
     pub(super) fn update_maneuvers(&mut self) {
         for ui in 0..self.units.len() {
             if self.units[ui].hp <= 0 {
+                continue;
+            }
+            if self.agents[ui].worker {
                 continue;
             }
             match self.agents[ui].maneuver {
@@ -393,14 +418,65 @@ impl Battle {
                 Maneuver::Hold => self.update_hold(ui),
             }
         }
+        // Air↔ground + chrono warp + crush sync (real tick entries; no battle.rs edit).
+        for ui in 0..self.units.len() {
+            if self.units[ui].hp <= 0 {
+                continue;
+            }
+            let kind = self.agents[ui].motion.kind;
+            let id = self.units[ui].id;
+            // Auto-sync crush_walls for movers about to path this tick.
+            if matches!(
+                self.agents[ui].order,
+                Order::Move { .. } | Order::Attack { .. } | Order::Guard { .. }
+            ) {
+                let _ = self.sync_crush_path(id);
+            }
+            if kind == super::motion::loco::LocomotorKind::Jumpjet as u8
+                || kind == super::motion::loco::LocomotorKind::Winged as u8
+            {
+                let _ = self.update_air_ground(id);
+            }
+            if kind == super::motion::loco::LocomotorKind::Chrono as u8
+                && self.agents[ui].motion.carry > 0
+            {
+                match self.agents[ui].order {
+                    Order::Move { x, y } => {
+                        let _ = self.chrono_move_to(
+                            id,
+                            x,
+                            y,
+                            super::motion::loco::ChronoRules::default(),
+                            false,
+                        );
+                    }
+                    // Stop / attack / guard preempted the warp — drop the arm.
+                    _ => {
+                        self.agents[ui].motion.carry = 0;
+                        self.agents[ui].motion.pace = 0;
+                    }
+                }
+            }
+        }
+        // Clear global crush gate when no crusher is mid-path (avoid sticky walls).
+        let any_crush = self.agents.iter().enumerate().any(|(i, a)| {
+            self.units.get(i).is_some_and(|u| u.hp > 0)
+                && (a.motion.flags
+                    & (super::motion::loco::FLAG_CRUSHER | super::motion::loco::FLAG_CRUSH_WALLS)
+                    != 0)
+                && matches!(a.order, Order::Move { .. } | Order::Attack { .. })
+        });
+        if !any_crush {
+            self.set_crush_walls(false);
+        }
     }
 
     fn update_advance(&mut self, ui: usize, dest_x: i32, dest_y: i32) {
         let ux = self.units[ui].x;
         let uy = self.units[ui].y;
         if ux == dest_x && uy == dest_y {
-            // Arrived: do not resume attack-move after this point.
-            self.agents[ui].maneuver = Maneuver::None;
+            // Arrived: do not resume attack-move after this point; drop loco momentum.
+            self.clear_maneuver(ui);
             return;
         }
 
@@ -885,6 +961,31 @@ mod tests {
     }
 
     #[test]
+    fn attack_move_preempts_loco_carry() {
+        let mut b = Battle::new(
+            8,
+            1,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 7, 0),
+            ],
+            open_map(8, 1),
+        );
+        b.set_campaign(true);
+        let i = b.index_of(1).unwrap();
+        b.agents[i].motion.carry = 9;
+        b.agents[i].motion.pace = 4;
+        b.attack_move(&[1], 5, 0);
+        let i = b.index_of(1).unwrap();
+        assert_eq!(b.agents[i].motion.carry, 0);
+        assert_eq!(b.agents[i].motion.pace, 0);
+        assert!(matches!(
+            b.agents[i].maneuver,
+            Maneuver::Advance { x: 5, y: 0 }
+        ));
+    }
+
+    #[test]
     fn clear_maneuver_by_index() {
         let mut b = Battle::new(
             4,
@@ -894,9 +995,67 @@ mod tests {
         );
         let i = b.index_of(1).unwrap();
         b.agents[i].maneuver = Maneuver::Hold;
+        b.agents[i].motion.carry = 7;
+        b.agents[i].motion.pace = 3;
         b.clear_maneuver(i);
         assert_eq!(b.agents[i].maneuver, Maneuver::None);
+        assert_eq!(b.agents[i].motion.carry, 0);
+        assert_eq!(b.agents[i].motion.pace, 0);
         b.clear_maneuver(999);
+    }
+
+    #[test]
+    fn worker_hold_does_not_cancel_dock_move() {
+        // Harvest marks miners worker; Hold must not Idle their Move between economy ticks.
+        let mut b = Battle::new(
+            10,
+            1,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 2, 0),
+            ],
+            open_map(10, 1),
+        );
+        b.set_campaign(true);
+        assert!(b.configure(1, armed(3, 12, 8)));
+        b.set_worker(1, true);
+        let i = b.index_of(1).unwrap();
+        b.agents[i].maneuver = Maneuver::Hold;
+        b.agents[i].order = Order::Move { x: 8, y: 0 };
+        b.tick();
+        let i = b.index_of(1).unwrap();
+        assert!(
+            matches!(b.agents[i].order, Order::Move { x: 8, y: 0 }),
+            "worker Hold must not cancel harvest/dock Move"
+        );
+        assert_eq!(b.agents[i].maneuver, Maneuver::Hold);
+    }
+
+    #[test]
+    fn worker_advance_does_not_steal_gather_move() {
+        // Attack-move Advance on a worker must not rewrite harvest Move mid-route.
+        let mut b = Battle::new(
+            10,
+            1,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 5, 0),
+            ],
+            open_map(10, 1),
+        );
+        b.set_campaign(true);
+        assert!(b.configure(1, armed(3, 12, 8)));
+        b.set_worker(1, true);
+        let i = b.index_of(1).unwrap();
+        b.agents[i].maneuver = Maneuver::Advance { x: 9, y: 0 };
+        b.agents[i].order = Order::Move { x: 3, y: 0 };
+        b.tick();
+        let i = b.index_of(1).unwrap();
+        assert!(
+            matches!(b.agents[i].order, Order::Move { x: 3, y: 0 }),
+            "worker Advance must not replace harvest gather Move"
+        );
+        assert_eq!(b.agents[i].maneuver, Maneuver::Advance { x: 9, y: 0 });
     }
 
     #[test]

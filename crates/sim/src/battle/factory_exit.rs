@@ -17,6 +17,9 @@ pub(super) struct FactoryExit {
     pub lane_y: i32,
     pub start_x: i32,
     pub mode: u8,
+    /// Optional post-door rally; `i32::MIN` means none.
+    pub rally_x: i32,
+    pub rally_y: i32,
 }
 
 impl Battle {
@@ -49,6 +52,7 @@ impl Battle {
 
     /// Exact-cell ground factory exit. `unit.x/y` is the lane start; `end_x` is the door.
     /// Never spirals. On a blocked door, may order same-side idle yielders aside.
+    /// `rally` is applied as a move order once the vehicle clears the door.
     pub fn spawn_factory_vehicle(
         &mut self,
         unit: Unit,
@@ -56,6 +60,7 @@ impl Battle {
         producer: u32,
         end_x: i32,
         delay: u32,
+        rally: Option<(i32, i32)>,
     ) -> bool {
         if !self.factory_spawn_mode_ok(mode) {
             return false;
@@ -126,9 +131,13 @@ impl Battle {
             return false;
         }
 
+        if unit.id == 0 {
+            return false;
+        }
         let id = unit.id;
         let sx = unit.x;
         let sy = unit.y;
+        let (rally_x, rally_y) = rally.unwrap_or((i32::MIN, i32::MIN));
         let exit = FactoryExit {
             producer,
             vehicle: id,
@@ -138,6 +147,8 @@ impl Battle {
             lane_y: sy,
             start_x: sx,
             mode,
+            rally_x,
+            rally_y,
         };
         self.ensure_occupancy();
         if !self.factory_lane_clear(&exit, sx, true) {
@@ -152,6 +163,7 @@ impl Battle {
         self.agents.insert(pos, agent);
         self.note_spawned_id(id);
         self.occ_note_insert_stacked(pos, sx, sy);
+        let _ = self.register_spawned_unit(id);
 
         let epos = self
             .factory_exits
@@ -287,8 +299,17 @@ impl Battle {
             return;
         }
         if ux >= exit.end_x {
-            // Door cell reached and stride finished → clear Delivering.
+            // Door cell reached and stride finished → clear Delivering, then rally.
+            let vehicle = exit.vehicle;
+            let rally = if exit.rally_x != i32::MIN && exit.rally_y != i32::MIN {
+                Some((exit.rally_x, exit.rally_y))
+            } else {
+                None
+            };
             self.clear_factory_exit(producer);
+            if let Some((rx, ry)) = rally {
+                self.move_to(&[vehicle], rx, ry);
+            }
             return;
         }
         let nx = ux.saturating_add(1);
@@ -553,6 +574,8 @@ impl Battle {
             self.set_layer_mark(c, mode, mark);
         }
         self.occ_dirty = false;
+        // Keep dense ability rows aligned (same hook as [`Battle::occ_note_insert`]).
+        self.on_unit_row_insert(pos);
     }
 
     fn delivery_vacate_cell(&mut self, ui: usize, x: i32, y: i32) {
@@ -637,6 +660,31 @@ mod tests {
     }
 
     #[test]
+    fn spawn_clears_door_then_orders_rally_move() {
+        let mut b = factory_battle();
+        assert!(b.spawn_factory_vehicle(
+            u(2, SIDE_PLAYER, KIND_TANK, 3, 2),
+            MOBILITY_LAND,
+            1,
+            5,
+            0,
+            Some((8, 4)),
+        ));
+        for _ in 0..80 {
+            b.tick();
+            if b.factory_delivery(1).is_none() {
+                break;
+            }
+        }
+        assert!(b.factory_delivery(1).is_none(), "delivery finished");
+        let vi = b.index_of(2).unwrap();
+        assert!(
+            matches!(b.agents[vi].order, Order::Move { x: 8, y: 4 }),
+            "rally move after door"
+        );
+    }
+
+    #[test]
     fn spawn_waits_delay_then_walks_cells() {
         let mut b = factory_battle();
         let delay = 3u32;
@@ -645,8 +693,7 @@ mod tests {
             MOBILITY_LAND,
             1,
             5,
-            delay,
-        ));
+            delay, None));
         assert_eq!(b.factory_delivery(1), Some((2, 0)));
         assert_eq!(b.units[b.index_of(2).unwrap()].x, 3);
 
@@ -678,8 +725,7 @@ mod tests {
             MOBILITY_LAND,
             1,
             5,
-            0,
-        ));
+            0, None));
         // Force a multi-tick stride after the step onto the door.
         assert!(b.configure(
             2,
@@ -719,8 +765,7 @@ mod tests {
             MOBILITY_LAND,
             1,
             5,
-            0,
-        ));
+            0, None));
         let start = b.cell_index(3, 2).unwrap();
         let vi = b.index_of(2).unwrap();
         let vmark = (vi as u16).saturating_add(1);
@@ -753,14 +798,14 @@ mod tests {
         b.agents[bi].order = Order::Idle;
 
         assert!(
-            !b.spawn_factory_vehicle(u(4, SIDE_PLAYER, KIND_TANK, 3, 2), MOBILITY_LAND, 1, 5, 0),
+            !b.spawn_factory_vehicle(u(4, SIDE_PLAYER, KIND_TANK, 3, 2), MOBILITY_LAND, 1, 5, 0, None),
             "blocked door must not spawn"
         );
         // Align tick so (tick+producer)%6==0 on the next spawn attempt.
         while (b.tick.wrapping_add(1)) % 6 != 0 {
             b.tick = b.tick.wrapping_add(1);
         }
-        let _ = b.spawn_factory_vehicle(u(4, SIDE_PLAYER, KIND_TANK, 3, 2), MOBILITY_LAND, 1, 5, 0);
+        let _ = b.spawn_factory_vehicle(u(4, SIDE_PLAYER, KIND_TANK, 3, 2), MOBILITY_LAND, 1, 5, 0, None);
         let bi = b.index_of(3).unwrap();
         assert!(
             matches!(b.agents[bi].order, Order::Move { .. }),
@@ -778,8 +823,7 @@ mod tests {
             MOBILITY_LAND,
             1,
             5,
-            0,
-        ));
+            0, None));
     }
 
     #[test]
@@ -803,8 +847,7 @@ mod tests {
             MOBILITY_LAND,
             1,
             5,
-            0,
-        ));
+            0, None));
         while b.tick.wrapping_add(1) % 6 != 0 {
             b.tick = b.tick.wrapping_add(1);
         }
@@ -813,8 +856,7 @@ mod tests {
             MOBILITY_LAND,
             1,
             5,
-            0,
-        ));
+            0, None));
         assert_eq!(b.agents[b.index_of(9).unwrap()].order, before);
 
         // Clear the door manually; same valid product id then succeeds.
@@ -827,8 +869,7 @@ mod tests {
             MOBILITY_LAND,
             1,
             5,
-            0,
-        ));
+            0, None));
     }
 
     #[test]
@@ -839,31 +880,27 @@ mod tests {
             MOBILITY_FLY,
             1,
             5,
-            0,
-        ));
+            0, None));
         assert!(!b.spawn_factory_vehicle(
             u(2, SIDE_PLAYER, KIND_INFANTRY, 3, 2),
             MOBILITY_LAND,
             1,
             5,
-            0,
-        ));
+            0, None));
         assert!(!b.spawn_factory_vehicle(
             u(2, SIDE_PLAYER, KIND_TANK, 9, 2),
             MOBILITY_LAND,
             1,
             5,
-            0,
-        ));
+            0, None));
         assert!(b.spawn_factory_vehicle(
             u(2, SIDE_PLAYER, KIND_TANK, 3, 2),
             MOBILITY_LAND,
             1,
             5,
-            5,
-        ));
+            5, None));
         assert!(
-            !b.spawn_factory_vehicle(u(3, SIDE_PLAYER, KIND_TANK, 3, 2), MOBILITY_LAND, 1, 5, 0),
+            !b.spawn_factory_vehicle(u(3, SIDE_PLAYER, KIND_TANK, 3, 2), MOBILITY_LAND, 1, 5, 0, None),
             "second delivery on same factory"
         );
     }
@@ -877,16 +914,14 @@ mod tests {
             MOBILITY_LAND,
             1,
             5,
-            0,
-        ));
+            0, None));
         // Outside door x+w = 6, y still inside factory band.
         assert!(b.spawn_factory_vehicle(
             u(2, SIDE_PLAYER, KIND_TANK, 3, 2),
             MOBILITY_LAND,
             1,
             6,
-            0,
-        ));
+            0, None));
         for _ in 0..80 {
             if b.factory_delivery(1).is_none() {
                 break;
@@ -899,7 +934,7 @@ mod tests {
 
         let mut bad = factory_battle();
         assert!(
-            !bad.spawn_factory_vehicle(u(2, SIDE_PLAYER, KIND_TANK, 3, 2), MOBILITY_LAND, 1, 6, 0),
+            !bad.spawn_factory_vehicle(u(2, SIDE_PLAYER, KIND_TANK, 3, 2), MOBILITY_LAND, 1, 6, 0, None),
             "apron factory rejects x+w door"
         );
     }
@@ -912,8 +947,7 @@ mod tests {
             MOBILITY_LAND,
             1,
             5,
-            10,
-        ));
+            10, None));
         assert!(b.reinforce_as(u(3, SIDE_PLAYER, KIND_TANK, 3, 2), MOBILITY_FLY));
         let cell = b.cell_index(3, 2).unwrap();
         assert_ne!(b.layer_mark(cell, MOBILITY_LAND), 0);
@@ -954,8 +988,7 @@ mod tests {
             MOBILITY_LAND,
             1,
             5,
-            10,
-        ));
+            10, None));
         assert!(b.factory_delivery(1).is_some());
         // Vehicle death.
         let vi = b.index_of(2).unwrap();
@@ -969,8 +1002,7 @@ mod tests {
             MOBILITY_LAND,
             1,
             5,
-            10,
-        ));
+            10, None));
         let fi = b.index_of(1).unwrap();
         b.units[fi].hp = 0;
         b.tick();
@@ -1005,8 +1037,7 @@ mod tests {
             MOBILITY_LAND,
             1,
             5,
-            0,
-        ));
+            0, None));
         b.move_to(&[2], 8, 4);
         assert!(matches!(
             b.agents[b.index_of(2).unwrap()].order,
@@ -1037,7 +1068,6 @@ mod tests {
             MOBILITY_LAND,
             1,
             5,
-            0,
-        ));
+            0, None));
     }
 }

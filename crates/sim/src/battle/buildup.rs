@@ -1,4 +1,5 @@
-//! Structure buildup: absolute-tick block before a living kind-2 may fire.
+//! Structure buildup: absolute-tick block before a living kind-2 may fire
+//! or accept facility enter (hospital / grinder / bunker / absorb / garrison strict).
 
 use super::{Battle, KIND_BASE};
 

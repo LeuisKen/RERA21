@@ -71,7 +71,7 @@ const COUNTRY_PAL_YR: [&str; 10] = [
     "mpyls.pal",
 ];
 
-const COUNTRY_KEYS: [&str; 10] = [
+pub(crate) const COUNTRY_KEYS: [&str; 10] = [
     "Americans",
     "French",
     "Germans",

@@ -1,0 +1,860 @@
+//! Production cameo list: tab mapping, sort, queue overlays, clock, hover titles.
+
+use std::cmp::Ordering;
+use std::collections::HashMap;
+
+use rera21_assets::ini::Ini;
+use rera21_match::battle::support::SupportView;
+use rera21_match::battle::{Card, Current, QueueView};
+
+pub(super) const TAB_STRUCTURES: u8 = 0;
+pub(super) const TAB_DEFENSE: u8 = 1;
+pub(super) const TAB_INFANTRY: u8 = 2;
+pub(super) const TAB_VEHICLE: u8 = 3;
+pub(super) const TAB_AIRCRAFT: u8 = 4;
+
+pub(super) const TICKS_PER_SECOND: u32 = 15;
+
+/// Match / Card kind for vehicles (aircraft + naval flags only apply here).
+const KIND_VEHICLE: u8 = 1;
+
+/// Art sections packs actually ship Cameo under (catalog ids may be absent).
+const CAMEO_ALIASES: &[(&str, &str)] = &[
+    ("NABRCK", "NAHAND"),
+    ("GARADR", "GAAIRC"),
+    ("YARADR", "NAPSIS"),
+];
+
+/// Cached rules fields for one type id (filled once; own-side uses live player side).
+/// `name` is the localized label (plaintext Name/UIName or CSF); empty when unresolved
+/// so sort falls through to catalog index instead of type-id letter order.
+#[derive(Debug, Clone)]
+pub(super) struct CameoRulesMeta {
+    pub planning_side: Option<i32>,
+    pub considered_aircraft: bool,
+    pub naval: bool,
+    pub tech_level: i32,
+    pub name: String,
+}
+
+/// Comparator inputs projected from cached rules + live catalog cost / tab.
+#[derive(Debug, Clone)]
+pub(super) struct CameoSortKey {
+    pub own_side: bool,
+    pub aircraft: bool,
+    pub naval: bool,
+    pub tech_level: i32,
+    pub cost: i32,
+    pub name: String,
+}
+
+/// Four-button sidebar groups air with ground without merging production queues.
+pub(super) fn sidebar_tab(tab: u8) -> u8 {
+    if tab == TAB_AIRCRAFT {
+        TAB_VEHICLE
+    } else {
+        tab
+    }
+}
+
+/// Visible cards for one sidebar tab: unlocked + in-queue locked, native strip order.
+pub(super) fn collect_catalog_items<'a>(
+    catalog: &'a [Card],
+    tab: u8,
+    queues: &[QueueView],
+    current: Option<&Current>,
+    key_of: impl Fn(&Card) -> CameoSortKey,
+) -> Vec<&'a Card> {
+    let queues_nonempty = !queues.is_empty();
+    let mut items: Vec<(usize, &Card, CameoSortKey)> = catalog
+        .iter()
+        .enumerate()
+        .filter(|(_, card)| sidebar_tab(card.tab) == tab)
+        .filter(|(_, card)| {
+            if card.unlocked {
+                return true;
+            }
+            let id = card.type_id.as_str();
+            if queues_nonempty {
+                type_in_tab_queues(queues, tab, id)
+            } else {
+                current
+                    .map(|h| same_type_id(&h.type_id, id))
+                    .unwrap_or(false)
+            }
+        })
+        .map(|(idx, card)| (idx, card, key_of(card)))
+        .collect();
+    // Own side → ground / air / naval → TechLevel → cost → UTF-16 name; catalog index ties.
+    items.sort_by(|(ia, _, ka), (ib, _, kb)| match compare_cameo_keys(ka, kb) {
+        Ordering::Equal => ia.cmp(ib),
+        other => other,
+    });
+    items.into_iter().map(|(_, card, _)| card).collect()
+}
+
+/// Fill missing type entries from rules once; later draws only hit the map.
+pub(super) fn ensure_cameo_rules_meta(
+    cache: &mut HashMap<String, CameoRulesMeta>,
+    rules: &Ini,
+    csf: &HashMap<String, String>,
+    catalog: &[Card],
+) {
+    for card in catalog {
+        let key = normalize_type_id(&card.type_id);
+        if key.is_empty() || cache.contains_key(&key) {
+            continue;
+        }
+        let meta = resolve_cameo_rules_meta(rules, csf, &key);
+        cache.insert(key, meta);
+    }
+}
+
+pub(super) fn resolve_cameo_rules_meta(
+    rules: &Ini,
+    csf: &HashMap<String, String>,
+    type_id: &str,
+) -> CameoRulesMeta {
+    let id = normalize_type_id(type_id);
+    let planning_side = rules
+        .get(&id, "AIBasePlanningSide")
+        .and_then(|v| parse_ini_i32(v));
+    let considered_aircraft = ini_flag_yes(rules.get(&id, "ConsideredAircraft"));
+    let naval = ini_flag_yes(rules.get(&id, "Naval"));
+    let tech_level = rules
+        .get(&id, "TechLevel")
+        .and_then(parse_ini_i32)
+        .unwrap_or(0);
+    // Localized label only — bare type ids stay empty so sort falls to catalog index.
+    let name = techno_display_name(Some(rules), Some(csf), &id);
+    CameoRulesMeta {
+        planning_side,
+        considered_aircraft,
+        naval,
+        tech_level,
+        name,
+    }
+}
+
+pub(super) fn sort_key_for_card(
+    card: &Card,
+    meta: &CameoRulesMeta,
+    player_side: u8,
+) -> CameoSortKey {
+    let vehicle = card.kind == KIND_VEHICLE;
+    let aircraft = vehicle && (card.tab == TAB_AIRCRAFT || meta.considered_aircraft);
+    let naval = vehicle && meta.naval;
+    let own_side = match meta.planning_side {
+        Some(side) => planning_side_matches(side, player_side),
+        // Missing planning side: keep catalog members together as own-faction.
+        None => true,
+    };
+    let cost = i32::try_from(card.cost).unwrap_or(i32::MAX);
+    CameoSortKey {
+        own_side,
+        aircraft,
+        naval,
+        tech_level: meta.tech_level,
+        cost,
+        name: meta.name.clone(),
+    }
+}
+
+/// Fallback when rules cache is absent (tests / missing assets).
+/// Empty name keeps catalog index as the stable tie-break (no id letter order).
+pub(super) fn fallback_sort_key(card: &Card) -> CameoSortKey {
+    let vehicle = card.kind == KIND_VEHICLE;
+    CameoSortKey {
+        own_side: true,
+        aircraft: vehicle && card.tab == TAB_AIRCRAFT,
+        naval: false,
+        tech_level: 0,
+        cost: i32::try_from(card.cost).unwrap_or(i32::MAX),
+        name: String::new(),
+    }
+}
+
+fn planning_side_matches(planning: i32, player_side: u8) -> bool {
+    match player_side {
+        0 => planning == 0,
+        1 => planning == 1,
+        // Third house accepts 2 and legacy 4.
+        2 => planning == 2 || planning == 4,
+        _ => false,
+    }
+}
+
+fn compare_cameo_keys(left: &CameoSortKey, right: &CameoSortKey) -> Ordering {
+    let ab = left.inserts_before(right);
+    let ba = right.inserts_before(left);
+    match (ab, ba) {
+        (true, false) => Ordering::Less,
+        (false, true) => Ordering::Greater,
+        _ => Ordering::Equal,
+    }
+}
+
+impl CameoSortKey {
+    /// Native insertion predicate: equal names also return true (new precedes old).
+    pub(super) fn inserts_before(&self, other: &Self) -> bool {
+        if self.own_side != other.own_side {
+            return self.own_side;
+        }
+        let a_ground = !self.aircraft && !self.naval;
+        let b_ground = !other.aircraft && !other.naval;
+        if a_ground {
+            if other.aircraft {
+                return true;
+            }
+        } else if self.aircraft {
+            if b_ground {
+                return false;
+            }
+        } else if self.naval && (b_ground || other.aircraft) {
+            return false;
+        }
+        if (a_ground || self.aircraft) && other.naval {
+            return true;
+        }
+        if self.tech_level != other.tech_level {
+            return self.tech_level < other.tech_level;
+        }
+        if self.cost != other.cost {
+            return self.cost < other.cost;
+        }
+        // UTF-16 code units through first NUL — not Unicode scalar order.
+        self.name
+            .encode_utf16()
+            .take_while(|unit| *unit != 0)
+            .cmp(
+                other
+                    .name
+                    .encode_utf16()
+                    .take_while(|unit| *unit != 0),
+            )
+            != Ordering::Greater
+    }
+}
+
+fn parse_ini_i32(raw: &str) -> Option<i32> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return None;
+    }
+    t.parse::<i32>().ok()
+}
+
+fn ini_flag_yes(raw: Option<&str>) -> bool {
+    let Some(v) = raw.map(str::trim) else {
+        return false;
+    };
+    v.eq_ignore_ascii_case("yes")
+        || v.eq_ignore_ascii_case("true")
+        || v == "1"
+}
+
+/// Match a cameo to its production queue among same-panel records (head first, else items).
+pub(super) fn queue_for_type<'a>(
+    queues: &'a [QueueView],
+    tab: u8,
+    type_id: &str,
+) -> Option<&'a QueueView> {
+    let mut item_hit = None;
+    for q in queues {
+        if sidebar_tab(q.tab) != sidebar_tab(tab) {
+            continue;
+        }
+        if same_type_id(&q.head.type_id, type_id) {
+            return Some(q);
+        }
+        if item_hit.is_none() && q.items.iter().any(|id| same_type_id(id, type_id)) {
+            item_hit = Some(q);
+        }
+    }
+    item_hit
+}
+
+pub(super) fn type_in_tab_queues(queues: &[QueueView], tab: u8, type_id: &str) -> bool {
+    queue_for_type(queues, tab, type_id).is_some()
+}
+
+pub(super) fn count_queued_type(items: &[String], type_id: &str) -> usize {
+    items.iter().filter(|id| same_type_id(id, type_id)).count()
+}
+
+/// Overlay state for one cameo against live queues / legacy current.
+pub(super) struct CameoQueueOverlay<'a> {
+    pub is_head: bool,
+    pub paused: bool,
+    pub head: Option<&'a Current>,
+    pub queued_count: usize,
+}
+
+pub(super) fn cameo_queue_overlay<'a>(
+    queues: &'a [QueueView],
+    current: Option<&'a Current>,
+    tab: u8,
+    type_id: &str,
+) -> CameoQueueOverlay<'a> {
+    let queues_nonempty = !queues.is_empty();
+    if queues_nonempty {
+        if let Some(q) = queue_for_type(queues, tab, type_id) {
+            let is_head = same_type_id(&q.head.type_id, type_id);
+            let queued_count = count_queued_type(&q.items, type_id);
+            return CameoQueueOverlay {
+                is_head,
+                paused: q.paused,
+                head: Some(&q.head),
+                queued_count,
+            };
+        }
+        return CameoQueueOverlay {
+            is_head: false,
+            paused: false,
+            head: None,
+            queued_count: 0,
+        };
+    }
+    // Legacy single `current` when queues absent/empty.
+    let is_head = current
+        .map(|h| same_type_id(&h.type_id, type_id))
+        .unwrap_or(false);
+    CameoQueueOverlay {
+        is_head,
+        paused: false,
+        head: current,
+        queued_count: 0,
+    }
+}
+
+/// Production / support clock frame: `max(1, ceil(progress * (n-1))) % n`.
+/// Frame 0 means "do not draw". Integer-only; empty / zero-total callers skip first.
+pub(super) fn cameo_clock_frame(remaining: u32, total: u32, frame_count: usize) -> usize {
+    if total == 0 || frame_count == 0 {
+        return 0;
+    }
+    let done = u64::from(total.saturating_sub(remaining));
+    let span = (frame_count as u64).saturating_sub(1);
+    let ceil = if span == 0 || done == 0 {
+        0usize
+    } else {
+        (done * span).div_ceil(u64::from(total)) as usize
+    };
+    ceil.max(1) % frame_count
+}
+
+/// Head (started / hold / ready) hides a lone "1"; other queued rows still show quantity 1.
+pub(super) fn show_cameo_quantity(queued_count: usize, is_head: bool) -> bool {
+    if queued_count == 0 {
+        return false;
+    }
+    if is_head {
+        queued_count > 1
+    } else {
+        true
+    }
+}
+
+/// Hover / tip text uses the display label — never a bare internal id when Name exists.
+pub(super) fn build_cameo_title(label: &str, cost: u32, enabled: bool, ready: bool) -> String {
+    let label = label.trim();
+    let label = if label.is_empty() { "???" } else { label };
+    if ready {
+        if cost > 0 {
+            format!("{label} 就绪 ${cost}")
+        } else {
+            format!("{label} 就绪")
+        }
+    } else if !enabled {
+        format!("{label} 未解锁")
+    } else if cost > 0 {
+        format!("{label} ${cost}")
+    } else {
+        label.to_string()
+    }
+}
+
+/// Hover title for support — never includes build cost; timer uses ceil(ticks/15).
+pub(super) fn support_cameo_title(
+    rules: Option<&Ini>,
+    csf: Option<&HashMap<String, String>>,
+    item: &SupportView,
+) -> String {
+    let resolved = techno_display_name(rules, csf, &item.key);
+    let label = if resolved.is_empty() {
+        item.key.as_str()
+    } else {
+        resolved.as_str()
+    };
+    if item.ready {
+        format!("{label}\nREADY")
+    } else if item.paused {
+        format!("{label}\nHOLD {}", format_support_timer(item.remaining))
+    } else {
+        format!("{label}\n{}", format_support_timer(item.remaining))
+    }
+}
+
+/// Localized techno label for sort + hover.
+/// Plaintext Name/UIName first; CSF keys (`Name:…` / `UIName=`) via the string table.
+/// Returns empty when nothing resolves — callers keep type id for tips, empty for sort.
+pub(super) fn techno_display_name(
+    rules: Option<&Ini>,
+    csf: Option<&HashMap<String, String>>,
+    key: &str,
+) -> String {
+    let id = key.trim();
+    if id.is_empty() {
+        return String::new();
+    }
+    let Some(rules) = rules else {
+        return String::new();
+    };
+    if let Some(name) = plaintext_ini_label(rules, id, "Name") {
+        return name;
+    }
+    if let Some(ui) = plaintext_ini_label(rules, id, "UIName") {
+        return ui;
+    }
+    if let Some(hit) = resolve_ini_csf_label(rules, csf, id, "UIName") {
+        return hit;
+    }
+    if let Some(hit) = resolve_ini_csf_label(rules, csf, id, "Name") {
+        return hit;
+    }
+    if let Some(csf) = csf {
+        if let Some(hit) = lookup_csf(csf, &format!("Name:{id}")) {
+            return hit;
+        }
+    }
+    String::new()
+}
+
+pub(super) fn support_display_name(
+    rules: Option<&Ini>,
+    csf: Option<&HashMap<String, String>>,
+    key: &str,
+) -> String {
+    let resolved = techno_display_name(rules, csf, key);
+    if resolved.is_empty() {
+        key.trim().to_string()
+    } else {
+        resolved
+    }
+}
+
+fn plaintext_ini_label(rules: &Ini, section: &str, key: &str) -> Option<String> {
+    let raw = rules.get(section, key)?.trim();
+    if raw.is_empty() || raw.eq_ignore_ascii_case("none") || raw.contains(':') {
+        return None;
+    }
+    Some(raw.to_string())
+}
+
+fn resolve_ini_csf_label(
+    rules: &Ini,
+    csf: Option<&HashMap<String, String>>,
+    section: &str,
+    field: &str,
+) -> Option<String> {
+    let raw = rules.get(section, field)?.trim();
+    if raw.is_empty() || raw.eq_ignore_ascii_case("none") {
+        return None;
+    }
+    let csf = csf?;
+    lookup_csf(csf, raw).or_else(|| {
+        let stripped = raw.trim_start_matches('$');
+        if stripped != raw {
+            lookup_csf(csf, stripped)
+        } else if !stripped.to_ascii_lowercase().starts_with("name:") {
+            lookup_csf(csf, &format!("Name:{stripped}"))
+        } else {
+            None
+        }
+    })
+}
+
+pub(super) fn lookup_csf(csf: &HashMap<String, String>, key: &str) -> Option<String> {
+    let key = key.trim();
+    if key.is_empty() {
+        return None;
+    }
+    csf.get(&key.to_ascii_lowercase())
+        .filter(|v| !v.is_empty())
+        .cloned()
+}
+
+pub(super) fn format_support_timer(remaining_ticks: u32) -> String {
+    let seconds = remaining_ticks.saturating_add(TICKS_PER_SECOND - 1) / TICKS_PER_SECOND;
+    let m = seconds / 60;
+    let s = seconds % 60;
+    format!("{m}:{s:02}")
+}
+
+pub(super) fn normalize_type_id(type_id: &str) -> String {
+    type_id.trim().to_ascii_uppercase()
+}
+
+pub(super) fn same_type_id(a: &str, b: &str) -> bool {
+    a.trim().eq_ignore_ascii_case(b.trim())
+}
+
+pub(super) fn resolve_cameo_shp_name(art_ini: &Ini, rules_ini: &Ini, type_id: &str) -> Option<String> {
+    let id = normalize_type_id(type_id);
+    if id.is_empty() {
+        return None;
+    }
+    let alias = CAMEO_ALIASES
+        .iter()
+        .find(|(k, _)| *k == id)
+        .map(|(_, v)| (*v).to_string());
+    let mut image = alias.clone().unwrap_or_else(|| id.clone());
+    if let Some(redirected) = rules_ini.get(&id, "Image") {
+        let redirected = redirected.trim();
+        if !redirected.is_empty()
+            && !redirected.eq_ignore_ascii_case("none")
+            && !redirected.eq_ignore_ascii_case("null")
+        {
+            image = redirected.to_string();
+        } else if let Some(alias) = &alias {
+            if let Some(alias_image) = rules_ini.get(alias, "Image") {
+                let alias_image = alias_image.trim();
+                if !alias_image.is_empty()
+                    && !alias_image.eq_ignore_ascii_case("none")
+                    && !alias_image.eq_ignore_ascii_case("null")
+                {
+                    image = alias_image.to_string();
+                } else {
+                    image = alias.clone();
+                }
+            } else {
+                image = alias.clone();
+            }
+        }
+    }
+
+    let cameo = art_ini
+        .get(&image, "Cameo")
+        .or_else(|| alias.as_ref().and_then(|a| art_ini.get(a, "Cameo")))
+        .or_else(|| art_ini.get(&id, "Cameo"))
+        .unwrap_or("")
+        .trim();
+    if cameo.is_empty() || cameo.eq_ignore_ascii_case("none") || cameo.eq_ignore_ascii_case("null")
+    {
+        return None;
+    }
+    let base = cameo.trim_end_matches(".shp").trim_end_matches(".SHP");
+    if base.is_empty() {
+        return None;
+    }
+    Some(format!("{}.shp", base.to_ascii_lowercase()))
+}
+
+pub(super) fn guess_cameo_shp(type_or_icon: &str) -> Option<String> {
+    let lower = type_or_icon.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    if lower.ends_with(".shp") {
+        return Some(lower);
+    }
+    if lower.ends_with("icon") {
+        return Some(format!("{lower}.shp"));
+    }
+    Some(format!("{lower}icon.shp"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rera21_match::battle::Current;
+
+    fn card(type_id: &str, tab: u8, unlocked: bool) -> Card {
+        Card {
+            type_id: type_id.into(),
+            kind: 1,
+            tab,
+            cost: 100,
+            ticks: 10,
+            w: 1,
+            h: 1,
+            unlocked,
+            enabled: unlocked,
+            water_bound: false,
+            adjacent: 1,
+        }
+    }
+
+    fn head(type_id: &str, remaining: u32, total: u32, ready: bool) -> Current {
+        Current {
+            type_id: type_id.into(),
+            remaining,
+            total,
+            ready,
+            w: 1,
+            h: 1,
+            water_bound: false,
+            adjacent: 1,
+        }
+    }
+
+    #[test]
+    fn catalog_sort_puts_land_before_aircraft_on_vehicle_panel() {
+        // Catalog lists air first; vehicle panel must still show land before air.
+        let catalog = vec![
+            card("ORCA", TAB_AIRCRAFT, true),
+            card("DEST", TAB_VEHICLE, true),
+            card("MTNK", TAB_VEHICLE, true),
+            card("HTNK", TAB_VEHICLE, false), // locked idle → hidden
+        ];
+        let items = collect_catalog_items(&catalog, TAB_VEHICLE, &[], None, fallback_sort_key);
+        let ids: Vec<&str> = items.iter().map(|c| c.type_id.as_str()).collect();
+        assert_eq!(ids, ["DEST", "MTNK", "ORCA"]);
+    }
+
+    #[test]
+    fn fallback_keeps_catalog_index_not_type_id_letters() {
+        // Without rules/CSF, equal keys must not reorder by "DEST" < "MTNK".
+        let catalog = vec![
+            card("MTNK", TAB_VEHICLE, true),
+            card("DEST", TAB_VEHICLE, true),
+            card("APOC", TAB_VEHICLE, false),
+        ];
+        let queues = [QueueView {
+            tab: TAB_VEHICLE,
+            head: head("DEST", 4, 10, false),
+            paused: true,
+            items: vec!["DEST".into()],
+        }];
+        let items = collect_catalog_items(&catalog, TAB_VEHICLE, &queues, None, fallback_sort_key);
+        let ids: Vec<&str> = items.iter().map(|c| c.type_id.as_str()).collect();
+        assert_eq!(ids, ["MTNK", "DEST"]);
+    }
+
+    #[test]
+    fn catalog_sort_uses_side_mobility_tech_cost_and_name() {
+        // Air listed first; naval / foreign / higher tech must not win by catalog index.
+        let mut allied_tank = card("MTNK", TAB_VEHICLE, true);
+        allied_tank.cost = 700;
+        let mut destroyer = card("DEST", TAB_VEHICLE, true);
+        destroyer.cost = 1000;
+        let mut orca = card("ORCA", TAB_AIRCRAFT, true);
+        orca.cost = 1000;
+        let mut soviet = card("HTNK", TAB_VEHICLE, true);
+        soviet.cost = 800;
+        let catalog = vec![orca.clone(), destroyer.clone(), soviet.clone(), allied_tank.clone()];
+
+        let rules = Ini::parse(
+            b"[MTNK]\nAIBasePlanningSide=0\nTechLevel=2\nName=Grizzly Tank\n\
+              [DEST]\nAIBasePlanningSide=0\nNaval=yes\nTechLevel=2\nName=Destroyer\n\
+              [ORCA]\nAIBasePlanningSide=0\nTechLevel=3\nName=Harrier\n\
+              [HTNK]\nAIBasePlanningSide=1\nTechLevel=2\nName=Rhino Tank\n",
+        )
+        .unwrap();
+        let csf = HashMap::new();
+        let mut cache = HashMap::new();
+        ensure_cameo_rules_meta(&mut cache, &rules, &csf, &catalog);
+        let player_side = 0u8;
+        let items = collect_catalog_items(&catalog, TAB_VEHICLE, &[], None, |c| {
+            let meta = cache
+                .get(&normalize_type_id(&c.type_id))
+                .cloned()
+                .unwrap_or_else(|| resolve_cameo_rules_meta(&rules, &csf, &c.type_id));
+            sort_key_for_card(c, &meta, player_side)
+        });
+        let ids: Vec<&str> = items.iter().map(|c| c.type_id.as_str()).collect();
+        // Own side first: MTNK (ground) → ORCA (air) → DEST (naval); HTNK foreign last.
+        assert_eq!(ids, ["MTNK", "ORCA", "DEST", "HTNK"]);
+
+        // Same side/mobility: lower TechLevel, then cost, then UTF-16 name.
+        let mut cheap = card("FV", TAB_VEHICLE, true);
+        cheap.cost = 600;
+        let mut pricey = card("SREF", TAB_VEHICLE, true);
+        pricey.cost = 1200;
+        let catalog2 = vec![pricey.clone(), cheap.clone()];
+        let rules2 = Ini::parse(
+            b"[FV]\nAIBasePlanningSide=0\nTechLevel=2\nName=IFV\n\
+              [SREF]\nAIBasePlanningSide=0\nTechLevel=2\nName=Prism Tank\n",
+        )
+        .unwrap();
+        let mut cache2 = HashMap::new();
+        ensure_cameo_rules_meta(&mut cache2, &rules2, &csf, &catalog2);
+        let items2 = collect_catalog_items(&catalog2, TAB_VEHICLE, &[], None, |c| {
+            sort_key_for_card(
+                c,
+                cache2.get(&normalize_type_id(&c.type_id)).unwrap(),
+                0,
+            )
+        });
+        assert_eq!(
+            items2
+                .iter()
+                .map(|c| c.type_id.as_str())
+                .collect::<Vec<_>>(),
+            ["FV", "SREF"]
+        );
+
+        assert_eq!(
+            build_cameo_title("Grizzly Tank", 700, true, false),
+            "Grizzly Tank $700"
+        );
+        assert!(!build_cameo_title("Grizzly Tank", 700, true, true).contains("MTNK"));
+    }
+
+    #[test]
+    fn csf_uiname_resolves_for_sort_and_hover_not_internal_id() {
+        let mut mtnk = card("MTNK", TAB_VEHICLE, true);
+        mtnk.cost = 700;
+        let mut dest = card("DEST", TAB_VEHICLE, true);
+        dest.cost = 1000;
+        let catalog = vec![dest.clone(), mtnk.clone()];
+        let rules = Ini::parse(
+            b"[MTNK]\nAIBasePlanningSide=0\nTechLevel=2\nUIName=Name:MTNK\n\
+              [DEST]\nAIBasePlanningSide=0\nNaval=yes\nTechLevel=2\nUIName=Name:DEST\n",
+        )
+        .unwrap();
+        let mut csf = HashMap::new();
+        csf.insert("name:mtnk".into(), "灰熊坦克".into());
+        csf.insert("name:dest".into(), "驱逐舰".into());
+        let mut cache = HashMap::new();
+        ensure_cameo_rules_meta(&mut cache, &rules, &csf, &catalog);
+        let items = collect_catalog_items(&catalog, TAB_VEHICLE, &[], None, |c| {
+            sort_key_for_card(
+                c,
+                cache.get(&normalize_type_id(&c.type_id)).unwrap(),
+                0,
+            )
+        });
+        assert_eq!(
+            items
+                .iter()
+                .map(|c| c.type_id.as_str())
+                .collect::<Vec<_>>(),
+            ["MTNK", "DEST"]
+        );
+        assert_eq!(cache.get("MTNK").map(|m| m.name.as_str()), Some("灰熊坦克"));
+        assert_eq!(
+            build_cameo_title(&cache["MTNK"].name, 700, true, false),
+            "灰熊坦克 $700"
+        );
+        assert!(!build_cameo_title(&cache["MTNK"].name, 700, true, false).contains("MTNK"));
+    }
+
+    #[test]
+    fn catalog_keeps_locked_queued_and_matches_aircraft_queue() {
+        let catalog = vec![
+            card("ORCA", TAB_AIRCRAFT, false),
+            card("MTNK", TAB_VEHICLE, true),
+        ];
+        let queues = [QueueView {
+            tab: TAB_AIRCRAFT,
+            head: head("ORCA", 4, 20, false),
+            paused: true,
+            items: vec!["ORCA".into(), "ORCA".into()],
+        }];
+        let items = collect_catalog_items(&catalog, TAB_VEHICLE, &queues, None, fallback_sort_key);
+        assert_eq!(items.len(), 2);
+        assert!(same_type_id(&items[0].type_id, "MTNK"));
+        assert!(same_type_id(&items[1].type_id, "ORCA"));
+
+        let orca = cameo_queue_overlay(&queues, None, TAB_VEHICLE, "orca");
+        assert!(orca.is_head);
+        assert!(orca.paused);
+        assert_eq!(orca.queued_count, 2);
+        assert!(show_cameo_quantity(orca.queued_count, orca.is_head));
+
+        let mtnk = cameo_queue_overlay(&queues, None, TAB_VEHICLE, "MTNK");
+        assert!(!mtnk.is_head);
+        assert_eq!(mtnk.queued_count, 0);
+    }
+
+    #[test]
+    fn multi_queue_land_naval_pause_and_quantity_isolated() {
+        let queues = [
+            QueueView {
+                tab: TAB_VEHICLE,
+                head: head("MTNK", 3, 10, false),
+                paused: false,
+                items: vec!["MTNK".into(), "MTNK".into(), "HTNK".into()],
+            },
+            QueueView {
+                tab: TAB_VEHICLE,
+                head: head("DEST", 7, 14, false),
+                paused: true,
+                items: vec!["DEST".into()],
+            },
+        ];
+        let mtnk = cameo_queue_overlay(&queues, None, TAB_VEHICLE, "MTNK");
+        let dest = cameo_queue_overlay(&queues, None, TAB_VEHICLE, "DEST");
+        let htnk = cameo_queue_overlay(&queues, None, TAB_VEHICLE, "HTNK");
+        assert!(mtnk.is_head && !mtnk.paused && mtnk.queued_count == 2);
+        assert!(dest.is_head && dest.paused && dest.queued_count == 1);
+        assert!(!htnk.is_head && htnk.queued_count == 1);
+        assert!(!show_cameo_quantity(1, true));
+        assert!(show_cameo_quantity(1, false));
+    }
+
+    #[test]
+    fn clock_frame_and_support_hover_titles() {
+        assert_eq!(cameo_clock_frame(10, 10, 8), 1);
+        assert_eq!(cameo_clock_frame(5, 10, 8), 4);
+        assert_eq!(cameo_clock_frame(0, 10, 8), 7);
+        assert_eq!(cameo_clock_frame(0, 0, 8), 0);
+
+        assert_eq!(format_support_timer(0), "0:00");
+        assert_eq!(format_support_timer(1), "0:01");
+        assert_eq!(format_support_timer(15), "0:01");
+        assert_eq!(format_support_timer(16), "0:02");
+        assert_eq!(format_support_timer(15 * 65), "1:05");
+
+        let ready = SupportView {
+            key: "ParaDrop".into(),
+            kind: "paradrop",
+            icon: "paraicon".into(),
+            remaining: 0,
+            total: 150,
+            ready: true,
+            paused: false,
+        };
+        assert_eq!(support_cameo_title(None, None, &ready), "ParaDrop\nREADY");
+
+        let hold = SupportView {
+            key: "Nuke".into(),
+            kind: "nuke",
+            icon: "nukeicon".into(),
+            remaining: 45,
+            total: 150,
+            ready: false,
+            paused: true,
+        };
+        assert_eq!(support_cameo_title(None, None, &hold), "Nuke\nHOLD 0:03");
+
+        let charge = SupportView {
+            key: "IronCurtain".into(),
+            kind: "iron",
+            icon: "ironicon".into(),
+            remaining: 30,
+            total: 150,
+            ready: false,
+            paused: false,
+        };
+        assert_eq!(support_cameo_title(None, None, &charge), "IronCurtain\n0:02");
+    }
+
+    #[test]
+    fn cameo_name_prefers_art_cameo_field() {
+        let art = Ini::parse(
+            b"[GAPOWR]\nCameo=gapowricon\n[GAAIRC]\nCameo=gaaircicon\n",
+        )
+        .unwrap();
+        let rules = Ini::parse(b"[GARADR]\nImage=GAAIRC\n").unwrap();
+        assert_eq!(
+            resolve_cameo_shp_name(&art, &rules, "GAPOWR").as_deref(),
+            Some("gapowricon.shp")
+        );
+        assert_eq!(
+            resolve_cameo_shp_name(&art, &rules, "GARADR").as_deref(),
+            Some("gaaircicon.shp")
+        );
+    }
+}

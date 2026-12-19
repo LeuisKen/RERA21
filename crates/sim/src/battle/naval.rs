@@ -1,15 +1,21 @@
-//! Land / naval weapon-slot gates for [`Battle`] combat.
+//! Land / naval weapon-slot gates and dynamic submerge (潜航) for [`Battle`].
 //! Parent owns `Agent::naval`, `Battle::configure_naval`, and the engage-time selector.
+//! Dive timers live on [`NavalProfile`]; `underwater` is the targeting gate.
 
-/// Per-unit land / naval targeting facts and attacker rules.
-/// Default (all zero / false) matches rules defaults: land OK, underwater-never.
+use super::{Battle, Order};
+
+/// Per-unit land / naval targeting facts, attacker rules, dive, and craft overlay.
+/// Default (all zero / false) matches rules defaults: land OK, underwater-never,
+/// no dynamic dive, no craft ammo / crash / missile staging.
+/// Non-exhaustive so match parsers must use `..NavalProfile::default()`.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct NavalProfile {
     /// LandTargeting: 0 OK, 1 ban, 2 secondary only.
     pub land: u8,
     /// NavalTargeting: 0..=7 (see sea slot rules).
     pub sea: u8,
-    /// Target is submerged (static stand-in for future dynamic dive).
+    /// Target is submerged (static or driven by dynamic dive).
     pub underwater: bool,
     pub organic: bool,
     pub unnatural: bool,
@@ -20,7 +26,36 @@ pub struct NavalProfile {
     pub spawned: bool,
     /// Attacker had secondary promoted into the primary slot (no real secondary).
     pub promoted: bool,
+
+    // --- Dynamic dive (潜航). `cloaking_speed == 0` → static `underwater` only. ---
+    /// CloakingSpeed; 0 disables dynamic dive.
+    pub cloaking_speed: u8,
+    /// CloakingStages; 0 with speed>0 uses 9.
+    pub cloaking_stages: u8,
+    /// Ticks before auto re-submerge after surface / fire.
+    pub cloak_delay: u16,
+    /// Re-submerge countdown while surfaced.
+    pub dive_cd: u16,
+    /// Surfacing transition ticks (fire blocked while > 0).
+    pub surfacing: u16,
+    /// bit0 = surfaced_for_weapon (hold surface until weapons rearm).
+    pub dive_bits: u8,
+
+    // --- Sortie / missile craft overlay (see sorties::flight / missile). ---
+    pub ammo: u8,
+    pub ammo_max: u8,
+    pub crashable: bool,
+    pub crash_left: u16,
+    pub missile_spawn: bool,
+    pub missile_stage: u8,
+    pub missile_left: u16,
+    /// Stashed tilt frames for the active missile launch.
+    pub missile_tilt: u16,
+    /// Stashed raise frames for cruise missile launches.
+    pub missile_raise: u16,
 }
+
+const DIVE_SURFACED_FOR_WEAPON: u8 = 1;
 
 /// Preferred weapon slot after land / naval gates (before verses / AA filters).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -92,6 +127,197 @@ pub(super) fn sea_slot(
         6 => WeaponSlotPref::Forbid,
         7 => WeaponSlotPref::Primary,
         _ => WeaponSlotPref::Any,
+    }
+}
+
+impl NavalProfile {
+    /// Dynamic dive enabled when cloaking speed is bound.
+    pub fn dive_enabled(&self) -> bool {
+        self.cloaking_speed > 0
+    }
+
+    fn stages(&self) -> u8 {
+        if self.cloaking_stages == 0 {
+            9
+        } else {
+            self.cloaking_stages
+        }
+    }
+
+    fn surfacing_ticks(&self) -> u16 {
+        let speed = u16::from(self.cloaking_speed.max(1));
+        let stages = u16::from(self.stages().saturating_sub(1));
+        speed.saturating_mul(stages).max(1)
+    }
+}
+
+impl Battle {
+    /// Enable dynamic dive on a living unit. `cloak_delay` is already in ticks.
+    /// `stages == 0` → 9. Does not force an immediate submerge.
+    pub fn configure_dive(
+        &mut self,
+        id: u32,
+        cloaking_speed: u8,
+        stages: u8,
+        cloak_delay: u16,
+    ) -> bool {
+        let Some(i) = self.index_of(id) else {
+            return false;
+        };
+        if self.units[i].hp <= 0 {
+            return false;
+        }
+        let n = &mut self.agents[i].naval;
+        n.cloaking_speed = cloaking_speed;
+        n.cloaking_stages = stages;
+        n.cloak_delay = cloak_delay;
+        if cloaking_speed == 0 {
+            n.dive_cd = 0;
+            n.surfacing = 0;
+            n.dive_bits = 0;
+        }
+        true
+    }
+
+    /// Whether the unit is currently submerged (targeting gate).
+    pub fn is_submerged(&self, id: u32) -> bool {
+        self.index_of(id)
+            .is_some_and(|i| self.agents[i].naval.underwater)
+    }
+
+    /// Force surface: clear underwater, optional cloak re-submerge delay.
+    pub fn emerge(&mut self, id: u32) -> bool {
+        let Some(i) = self.index_of(id) else {
+            return false;
+        };
+        if self.units[i].hp <= 0 {
+            return false;
+        }
+        let n = &mut self.agents[i].naval;
+        if !n.underwater && n.surfacing == 0 {
+            return true;
+        }
+        n.underwater = false;
+        n.surfacing = 0;
+        n.dive_bits &= !DIVE_SURFACED_FOR_WEAPON;
+        if n.dive_enabled() {
+            n.dive_cd = n.cloak_delay;
+        }
+        true
+    }
+
+    /// Fire gate for dynamic dive: start surfacing when submerged; block while
+    /// `surfacing > 0`. Returns `true` when this fire attempt must be consumed
+    /// (still cloaked / surfacing). Non-dive units always return `false`.
+    pub fn prepare_dive_fire(&mut self, id: u32) -> bool {
+        let Some(i) = self.index_of(id) else {
+            return false;
+        };
+        if self.units[i].hp <= 0 {
+            return false;
+        }
+        let n = &mut self.agents[i].naval;
+        if !n.dive_enabled() {
+            return false;
+        }
+        if n.surfacing > 0 {
+            return true;
+        }
+        if !n.underwater {
+            return false;
+        }
+        // gamemd CLOAKED until surfacing transition ends.
+        n.dive_bits |= DIVE_SURFACED_FOR_WEAPON;
+        n.surfacing = n.surfacing_ticks();
+        n.underwater = false;
+        n.dive_cd = n.cloak_delay;
+        n.surfacing > 0
+    }
+
+    /// Advance dive clocks: surfacing countdown, re-submerge when idle / ready.
+    /// Fast path when no unit has dynamic dive enabled.
+    pub(super) fn tick_dives(&mut self) {
+        let mut any = false;
+        for a in &self.agents {
+            if a.naval.dive_enabled() {
+                any = true;
+                break;
+            }
+        }
+        if !any {
+            return;
+        }
+
+        // Damage emerge: any wound this tick surfaces the victim (fixed stack, no heap).
+        let mut wounded = [0u32; 64];
+        let mut wn = 0usize;
+        for &(vid, _, _, _, _, _) in self.combat_wounds() {
+            if wn < wounded.len() {
+                wounded[wn] = vid;
+                wn += 1;
+            }
+        }
+        for &id in &wounded[..wn] {
+            let _ = self.emerge(id);
+        }
+
+        for i in 0..self.units.len() {
+            if self.units[i].hp <= 0 {
+                continue;
+            }
+            if !self.agents[i].naval.dive_enabled() {
+                continue;
+            }
+            // Infested / parasite stand-in: not modelled; crash / missile craft skip dive.
+            if self.agents[i].naval.crash_left > 0 || self.agents[i].naval.missile_spawn {
+                continue;
+            }
+
+            if self.agents[i].naval.surfacing > 0 {
+                self.agents[i].naval.surfacing -= 1;
+                continue;
+            }
+
+            if self.agents[i].naval.underwater {
+                continue;
+            }
+
+            // Surface dwell: countdown cloak delay. When the last tick elapses,
+            // fall through so re-submerge can run on the same clock (baseline
+            // SubmergibleTrait: decrement then test `> 0` before returning).
+            let cd = self.agents[i].naval.dive_cd;
+            if cd > 0 {
+                self.agents[i].naval.dive_cd = cd - 1;
+                if self.agents[i].naval.dive_cd > 0 {
+                    continue;
+                }
+            }
+
+            // Hold surface while still needing weapons after a fire emerge.
+            let surfaced_for_weapon =
+                self.agents[i].naval.dive_bits & DIVE_SURFACED_FOR_WEAPON != 0;
+            if surfaced_for_weapon {
+                let armed = self.agents[i].cooldown == 0;
+                let attacking = matches!(
+                    self.agents[i].order,
+                    Order::Attack { .. } | Order::Guard { .. }
+                );
+                if !armed || attacking {
+                    continue;
+                }
+                self.agents[i].naval.dive_bits &= !DIVE_SURFACED_FOR_WEAPON;
+            }
+
+            // Do not cloak while moving.
+            if matches!(self.agents[i].order, Order::Move { .. }) {
+                continue;
+            }
+            if self.agents[i].move_cooldown > 0 {
+                continue;
+            }
+
+            self.agents[i].naval.underwater = true;
+        }
     }
 }
 
@@ -637,5 +863,36 @@ mod tests {
         assert!(!b.in_attack_range(ai, ti, 3));
         assert_eq!(b.hit_damage(ai, ti), 0);
         assert!(b.nearest_living_in_weapon_range(ai, SIDE_ENEMY).is_none());
+    }
+
+    #[test]
+    fn dynamic_dive_surfaces_to_fire_then_resubmerges() {
+        let mut b = Battle::new(
+            4,
+            1,
+            vec![u(1, SIDE_PLAYER, KIND_TANK, 0, 0)],
+            open(4, 1),
+        );
+        assert!(b.configure_naval(
+            1,
+            NavalProfile {
+                naval: true,
+                underwater: true,
+                ..NavalProfile::default()
+            },
+        ));
+        assert!(b.configure_dive(1, 1, 2, 3));
+        assert!(b.is_submerged(1));
+        // First fire attempt starts 1*(2-1)=1 tick surfacing and blocks.
+        assert!(b.prepare_dive_fire(1));
+        assert!(!b.is_submerged(1));
+        assert!(b.prepare_dive_fire(1), "still surfacing");
+        b.tick_dives();
+        assert!(!b.prepare_dive_fire(1), "surfaced — fire allowed");
+        // After cloak_delay elapses while idle, re-submerge.
+        for _ in 0..3 {
+            b.tick_dives();
+        }
+        assert!(b.is_submerged(1));
     }
 }

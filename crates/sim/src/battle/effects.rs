@@ -112,10 +112,13 @@ impl Battle {
             }
         };
         if mark == 0 {
+            // Empty cell: forward to bridge deck damage when field bridges are wired.
+            let _ = self.scenario_bridge_cell_damage(x, y);
             return;
         }
         let ui = usize::from(mark.saturating_sub(1));
         if ui >= self.units.len() || self.units[ui].hp <= 0 {
+            let _ = self.scenario_bridge_cell_damage(x, y);
             return;
         }
         let id = self.units[ui].id;
@@ -131,6 +134,21 @@ impl Battle {
         // Lethal: keep the unit living for kill_scenario_ids. Zeroing HP first would
         // skip occupancy clear + unsourced Destroyed (attacker 0) inside that path.
         self.kill_scenario_ids(&[id]);
+    }
+
+    /// Script / empty-cell damage against a bridge deck at `(x, y)`.
+    ///
+    /// Half-then-collapse through [`Battle::field_damage_bridge_cell`]: real overlay
+    /// pieces, terrain deck clear, and ground passability sync on collapse.
+    /// Source-free (no attacker id). Returns whether a piece collapsed.
+    pub fn scenario_bridge_cell_damage(&mut self, x: i32, y: i32) -> bool {
+        if !self.campaign || self.winner.is_some() {
+            return false;
+        }
+        if !self.in_bounds(x, y) {
+            return false;
+        }
+        self.field_damage_bridge_cell(x, y)
     }
 
     /// Chrono-teleport living ground units near `(x, y)`. Campaign only.
@@ -473,6 +491,7 @@ impl Battle {
         self.cancel_boarding(ids);
         self.cancel_capture(ids);
         self.cancel_garrison(ids);
+        self.cancel_entry(ids);
         for &id in ids {
             let Some(i) = self.index_of(id) else {
                 continue;
@@ -484,6 +503,8 @@ impl Battle {
             self.occ_clear_unit_cells(i);
             self.units[i].hp = 0;
             // Script / cell-damage kill has no firer — attacker 0 raises 29/48, not 7.
+            // Attacker 0 also marks silent loss so cull_passengers liquidates cargo
+            // (no ground survivors) and inherits unsourced Destroyed for riders.
             self.record_campaign_event(super::CampaignEvent::Destroyed { id, attacker: 0 });
         }
         self.release_lost_control();
@@ -491,7 +512,7 @@ impl Battle {
         self.cull_dead();
     }
 
-    fn clear_scenario_orders(&mut self, ui: usize) {
+    pub(super) fn clear_scenario_orders(&mut self, ui: usize) {
         if ui >= self.agents.len() {
             return;
         }
@@ -917,6 +938,90 @@ mod tests {
         b.scenario_damage(1, 0, 40);
         assert_eq!(b.units[b.index_of(1).unwrap()].hp, before);
         assert!(b.campaign_health_changes().is_empty());
+    }
+
+    #[test]
+    fn scenario_bridge_cell_damage_gates_and_empty_cell_path() {
+        let mut b = Battle::new(
+            4,
+            1,
+            vec![u(1, SIDE_PLAYER, KIND_INFANTRY, 3, 0)],
+            open_map(4, 1),
+        );
+        // Non-campaign / ended: no bridge collapse.
+        assert!(!b.scenario_bridge_cell_damage(1, 0));
+        b.set_campaign(true);
+        assert!(!b.scenario_bridge_cell_damage(-1, 0));
+        // Empty cell with no piece: source-free no-op (no forged attacker / Destroyed).
+        b.clear_campaign_events();
+        b.scenario_damage(1, 0, 50);
+        assert!(b.campaign_events().is_empty());
+        assert!(!b.scenario_bridge_cell_damage(1, 0));
+    }
+
+    #[test]
+    fn scenario_bridge_cell_damage_hits_deck_and_syncs_passability() {
+        use super::super::overlay_ids;
+        let mut b = Battle::new(
+            6,
+            2,
+            vec![u(1, SIDE_PLAYER, KIND_INFANTRY, 5, 0)],
+            open_map(6, 2),
+        );
+        b.set_campaign(true);
+        // Mid-span wood piece (not a head): first hit halves, second collapses.
+        assert!(b.field_add_bridge(2, 0, overlay_ids::LOW_WOOD_MIN + 8, 100));
+        assert!(b.terrain_passable(2, 0, MOBILITY_LAND));
+        assert!(!b.scenario_bridge_cell_damage(2, 0), "first hit only damages");
+        let pieces = b.field_bridge_pieces();
+        let hp = pieces
+            .iter()
+            .find(|p| p.x == 2 && p.y == 0)
+            .map(|p| p.hp)
+            .unwrap_or(0);
+        assert_eq!(hp, 50);
+        assert!(b.scenario_bridge_cell_damage(2, 0), "second hit collapses");
+        let collapsed = b
+            .field_bridge_pieces()
+            .iter()
+            .find(|p| p.x == 2 && p.y == 0)
+            .map(|p| p.hp == 0)
+            .unwrap_or(true);
+        assert!(collapsed);
+        // Collapse clears the terrain deck; empty-cell script path stays source-free.
+        b.clear_campaign_events();
+        b.scenario_damage(2, 0, 50);
+        assert!(b.campaign_events().is_empty());
+    }
+
+    #[test]
+    fn scenario_damage_empty_cell_collapses_bridge_via_deck() {
+        use super::super::overlay_ids;
+        let mut b = Battle::new(
+            4,
+            1,
+            vec![u(9, SIDE_PLAYER, KIND_INFANTRY, 3, 0)],
+            open_map(4, 1),
+        );
+        b.set_campaign(true);
+        assert!(b.field_add_bridge(1, 0, overlay_ids::LOW_WOOD_MIN + 8, 80));
+        // Occupancy empty → scenario_damage forwards to bridge deck.
+        b.scenario_damage(1, 0, 1);
+        let hp = b
+            .field_bridge_pieces()
+            .iter()
+            .find(|p| p.x == 1 && p.y == 0)
+            .map(|p| p.hp)
+            .unwrap_or(0);
+        assert_eq!(hp, 40, "empty-cell script damage half-hits the deck");
+        b.scenario_damage(1, 0, 1);
+        let dead = b
+            .field_bridge_pieces()
+            .iter()
+            .find(|p| p.x == 1 && p.y == 0)
+            .map(|p| p.hp == 0)
+            .unwrap_or(true);
+        assert!(dead, "second empty-cell hit collapses through real bridge layer");
     }
 
     #[test]

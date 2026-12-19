@@ -17,6 +17,8 @@ pub(super) struct StructureFootprint {
     pub id: u32,
     pub w: i32,
     pub h: i32,
+    /// Keep only the middle cell of the east edge open for docking.
+    pub refinery_dock: bool,
 }
 
 impl Battle {
@@ -135,7 +137,7 @@ impl Battle {
             }
             None => {
                 let pos = self.structures.partition_point(|s| s.id < id);
-                self.structures.insert(pos, StructureFootprint { id, w, h });
+                self.structures.insert(pos, StructureFootprint { id, w, h, refinery_dock: false });
             }
         }
         // Rebuild occupancy only (not terrain) so shrinks drop stale cells.
@@ -143,6 +145,18 @@ impl Battle {
         self.rebuild_occupancy();
         self.flow.invalidate();
         true
+    }
+
+    /// Reserve a walkable berth without freeing the rest of the foundation.
+    pub fn set_refinery_dock(&mut self, id:u32) -> bool {
+        let Ok(i) = self.structures.binary_search_by_key(&id, |fp| fp.id) else {return false;};
+        if self.structures[i].w < 2 {return false;}
+        self.structures[i].refinery_dock=true;
+        self.set_factory_apron(id)
+    }
+
+    pub fn has_refinery_dock(&self, id:u32) -> bool {
+        self.footprint(id).is_some_and(|fp|fp.refinery_dock)
     }
 
     /// Sell / remove a living player kind-2 building. Releases footprint; does not edit terrain.
@@ -158,6 +172,7 @@ impl Battle {
         if unit.side != SIDE_PLAYER || unit.hp <= 0 || unit.kind != KIND_BASE {
             return false;
         }
+        self.clear_entries_for_building(id);
         self.units[ui].hp = 0;
         self.cull_dead();
         true
@@ -198,6 +213,7 @@ impl Battle {
             if self.units[i].hp <= 0 {
                 continue;
             }
+            self.clear_entries_for_building(id);
             self.units[i].hp = 0;
         }
         // Single cull prunes footprints and remaps occupancy for the whole batch.
@@ -406,7 +422,7 @@ impl Battle {
                 }
                 None => {
                     let pos = self.structures.partition_point(|s| s.id < id);
-                    self.structures.insert(pos, StructureFootprint { id, w, h });
+                    self.structures.insert(pos, StructureFootprint { id, w, h, refinery_dock: false });
                 }
             }
         } else {
@@ -569,12 +585,13 @@ impl Battle {
         let id = self.units.get(ui).map(|u| u.id).unwrap_or(0);
         // Apron only clears the east column when a wider footprint still paints the rest.
         let skip_east = self.has_factory_apron(id) && w > 1;
+        let berth = skip_east && self.has_refinery_dock(id);
         let mut dy = 0;
         while dy < h {
             let mut dx = 0;
             while dx < w {
                 // Bib apron: easternmost column stays walkable (no structure paint).
-                if skip_east && dx == w.saturating_sub(1) {
+                if skip_east && dx == w.saturating_sub(1) && (!berth || dy==h/2) {
                     dx = dx.saturating_add(1);
                     continue;
                 }
@@ -719,9 +736,14 @@ impl Battle {
     /// True when a living ground unit or reserved footprint other than `ignore_id` covers the cell.
     /// Air (`MOBILITY_FLY`) units share the cell with buildings and never block placement/morph.
     fn cell_held_by_other(&self, x: i32, y: i32, ignore_id: Option<u32>) -> bool {
-        // Fast path: synced ground occ with no stacked overwrite — O(1) mark + uid/hp check.
-        if !self.occ_dirty && self.occ_covered.is_empty() {
+        // Fast path when occ is synced: O(1) for unstacked cells. Only the cells that
+        // actually appear in `occ_covered` pay the roster walk — a stack elsewhere must
+        // not force every placement probe into a full-table scan.
+        if !self.occ_dirty {
             if let Some(c) = self.cell_index(x, y) {
+                if self.occ_covered.contains_key(&c) {
+                    return self.cell_held_by_other_scan(x, y, ignore_id);
+                }
                 let mark = self.occ.get(c).copied().unwrap_or(0);
                 if mark == 0 {
                     // Apron east columns are absent from occ but still block placement.
@@ -742,7 +764,7 @@ impl Battle {
         self.cell_held_by_other_scan(x, y, ignore_id)
     }
 
-    /// Slow path: walk living units and footprints (used when occ is dirty or stacked).
+    /// Slow path: walk living units and footprints (dirty occ or this cell is stacked).
     fn cell_held_by_other_scan(&self, x: i32, y: i32, ignore_id: Option<u32>) -> bool {
         for (i, u) in self.units.iter().enumerate() {
             if u.hp <= 0 {
@@ -860,6 +882,19 @@ mod tests {
         assert!(!b.can_place(5, 5, 2, 1), "out of bounds");
         assert!(!b.can_place(0, 0, 0, 1), "non-positive extent");
         assert!(!b.can_place(-1, 0, 1, 1));
+    }
+
+    #[test]
+    fn refinery_dock_is_a_single_passable_cell_but_never_a_build_site() {
+        let mut b = base_duel();
+        assert!(b.reserve_structure(1,4,3));
+        assert!(b.set_refinery_dock(1));
+        assert!(b.has_refinery_dock(1));
+        assert!(!b.can_place(4,2,1,1));
+        for y in 1..=3 {
+            let cell=b.cell_index(4,y).unwrap();
+            assert_eq!(b.occ[cell]==0,y==2);
+        }
     }
 
     #[test]
@@ -2041,5 +2076,42 @@ mod tests {
             (2, 2, KIND_BASE, 800, SIDE_PLAYER)
         );
         assert_eq!(b.structure_size(1), Some((4, 4)));
+    }
+
+    /// Stacks elsewhere must not force every cell into a roster walk; stacked and
+    /// clear cells keep the same occupancy answers as a full rebuild baseline.
+    #[test]
+    fn stacked_cover_keeps_unstacked_place_checks() {
+        let mut b = Battle::new(
+            10,
+            10,
+            vec![
+                u(1, SIDE_PLAYER, KIND_BASE, 0, 0),
+                u(2, SIDE_ENEMY, KIND_BASE, 9, 9),
+                u(3, SIDE_PLAYER, KIND_INFANTRY, 4, 4),
+                u(4, SIDE_PLAYER, KIND_INFANTRY, 5, 5),
+            ],
+            open_map(10, 10),
+        );
+        // Soft-stack two infantry onto one cell so occ_covered is non-empty.
+        let ui = b.index_of(4).unwrap();
+        b.units[ui].x = 4;
+        b.units[ui].y = 4;
+        b.rebuild_occupancy();
+        assert!(
+            !b.occ_covered.is_empty(),
+            "fixture must exercise stacked cover"
+        );
+        assert!(!b.can_place(4, 4, 1, 1), "stacked cell stays blocked");
+        assert!(b.can_place(6, 6, 1, 1), "clear cell stays free");
+        assert!(!b.can_place(0, 0, 1, 1), "unstacked base still blocks");
+        assert!(b.can_place(7, 1, 2, 2), "open yard away from the stack");
+
+        // Answers must match a dirty full-scan path (ignore fast-path gating).
+        b.occ_dirty = true;
+        assert!(!b.can_place(4, 4, 1, 1));
+        assert!(b.can_place(6, 6, 1, 1));
+        assert!(!b.can_place(0, 0, 1, 1));
+        assert!(b.can_place(7, 1, 2, 2));
     }
 }

@@ -1,0 +1,1132 @@
+//! Locomotor modes, teleport, crush, air↔ground zone, interrupt / preemption,
+//! and infantry sub-cell rebind on cell commit.
+//!
+//! Compact runtime lives in parent [`super::Motion`] (`kind` / `zone` / `carry` /
+//! `pace` / `flags`). Nested under `motion` via `#[path]` so `battle.rs` stays
+//! untouched. Terrain speed, occupancy, and hull facing use wired battle helpers.
+
+use alloc::vec::Vec;
+
+use super::super::{
+    Battle, KIND_BASE, KIND_INFANTRY, KIND_TANK, MOBILITY_FLY, MOBILITY_LAND, MOBILITY_WATER, Order,
+};
+use crate::map::occupancy::INFANTRY_SUB_CELLS;
+use crate::map::terrain::SpeedClass;
+use crate::movement::Facing;
+
+/// Motion.flags bit: ordinary crusher.
+pub const FLAG_CRUSHER: u8 = 1 << 0;
+/// Motion.flags bit: omni-crusher.
+pub const FLAG_OMNI_CRUSHER: u8 = 1 << 1;
+/// Motion.flags bit: may crush concrete wall overlays (CrusherAll).
+pub const FLAG_CRUSH_WALLS: u8 = 1 << 2;
+/// Motion.flags bit: Jumpjet balloonHover (stay airborne while idle).
+pub const FLAG_BALLOON: u8 = 1 << 3;
+/// Motion.flags bit: Winged landable.
+pub const FLAG_LANDABLE: u8 = 1 << 4;
+/// Motion.flags bit: currently on a bridge deck.
+pub const FLAG_ON_BRIDGE: u8 = 1 << 5;
+/// Motion.flags bit: `from_x`/`from_y` hold the pre-step cell for `on_cell_entered`.
+pub const FLAG_STEP_PENDING: u8 = 1 << 6;
+/// Motion.flags bit: Drive accelerates (AccelerationFactor path).
+pub const FLAG_ACCELERATES: u8 = 1 << 7;
+
+/// Drive / Hover waypoint class (baseline DriveWaypointType / Hover WaypointType).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum WaypointKind {
+    None = 0,
+    Start = 1,
+    Normal = 2,
+    End = 3,
+    Single = 4,
+}
+
+impl WaypointKind {
+    #[inline]
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Start,
+            2 => Self::Normal,
+            3 => Self::End,
+            4 => Self::Single,
+            _ => Self::None,
+        }
+    }
+}
+
+/// Baseline locomotor class (LocomotorFactory).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum LocomotorKind {
+    Foot = 0,
+    Drive = 1,
+    Hover = 2,
+    Jumpjet = 3,
+    Chrono = 4,
+    Winged = 5,
+    Missile = 6,
+}
+
+impl LocomotorKind {
+    #[inline]
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Drive,
+            2 => Self::Hover,
+            3 => Self::Jumpjet,
+            4 => Self::Chrono,
+            5 => Self::Winged,
+            6 => Self::Missile,
+            _ => Self::Foot,
+        }
+    }
+}
+
+/// Movement zone for air↔ground / naval (Jumpjet / Winged / amphib).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum MoveZone {
+    Ground = 0,
+    Air = 1,
+    Water = 2,
+}
+
+impl MoveZone {
+    #[inline]
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Air,
+            2 => Self::Water,
+            _ => Self::Ground,
+        }
+    }
+}
+
+/// Chrono delay rules (General chrono* integers). Distances are lepton-scale.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ChronoRules {
+    /// When false, chrono tick teleports immediately without a warp hold.
+    pub trigger: bool,
+    /// Distances below this use `min_delay` instead of `dist / factor`.
+    pub range_min: u32,
+    pub min_delay: u16,
+    /// Delay = dist / factor when dist ≥ range_min (factor 0 → min_delay).
+    pub distance_factor: u32,
+}
+
+impl Default for ChronoRules {
+    fn default() -> Self {
+        Self {
+            trigger: true,
+            range_min: 256,
+            min_delay: 15,
+            distance_factor: 256,
+        }
+    }
+}
+
+/// Hover acceleration / brake durations in seconds at 15 ticks/s (HoverRules).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HoverRules {
+    /// Seconds to reach max speed from rest.
+    pub acceleration: u16,
+    /// Seconds to brake from max speed to rest.
+    pub brake: u16,
+}
+
+impl Default for HoverRules {
+    fn default() -> Self {
+        Self {
+            acceleration: 1,
+            brake: 1,
+        }
+    }
+}
+
+/// Outcome of one locomotor advance attempt toward a cell goal.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LocoStep {
+    /// No progress (blocked, turning, climbing, or cooling down).
+    Held,
+    /// Ordinary adjacent cell step committed.
+    Stepped { x: i32, y: i32, diagonal: bool },
+    /// Chrono / script teleport landed on `(x, y)`.
+    Teleported { x: i32, y: i32 },
+    /// Goal reached / cancel finished.
+    Done,
+}
+
+/// Crush admission (baseline Crushing.canCrushObject / canCrushConcreteWalls).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CrushProfile {
+    pub crusher: bool,
+    pub omni_crusher: bool,
+    /// MovementZone.CrusherAll → concrete wall overlays.
+    pub crush_walls: bool,
+}
+
+/// Target-side crush gates.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CrushTarget {
+    pub crushable: bool,
+    pub wall: bool,
+    pub deployed: bool,
+    pub deployed_crushable: bool,
+    pub omni_crush_resistant: bool,
+    pub invulnerable: bool,
+    pub is_building: bool,
+    pub is_overlay: bool,
+    pub is_techno: bool,
+}
+
+/// Whether `source` may crush `target` (ObjectClass::Is_Crushable_By).
+pub fn can_crush(source: CrushProfile, target: CrushTarget) -> bool {
+    if !source.crusher && !source.omni_crusher {
+        return false;
+    }
+    if target.invulnerable {
+        return false;
+    }
+    if target.is_overlay && target.wall && source.crush_walls {
+        return true;
+    }
+    if source.omni_crusher
+        && target.is_techno
+        && !target.is_building
+        && !target.omni_crush_resistant
+    {
+        return true;
+    }
+    target.crushable && (target.deployed_crushable || !target.deployed)
+}
+
+/// Chrono warp delay in ticks for a lepton-scale distance.
+pub fn chrono_delay(dist: u32, rules: ChronoRules) -> u16 {
+    if !rules.trigger {
+        return 0;
+    }
+    if dist < rules.range_min {
+        return rules.min_delay;
+    }
+    if rules.distance_factor == 0 {
+        return rules.min_delay;
+    }
+    let ticks = dist / rules.distance_factor;
+    ticks.min(u32::from(u16::MAX)) as u16
+}
+
+/// Manhattan lepton distance between cell centres (256 leptons per cell).
+#[inline]
+pub fn cell_lepton_dist(ax: i32, ay: i32, bx: i32, by: i32) -> u32 {
+    let dx = ax.abs_diff(bx) as u32;
+    let dy = ay.abs_diff(by) as u32;
+    dx.saturating_add(dy).saturating_mul(256)
+}
+
+/// Drive acceleration step (integer). Adds `accel_num/accel_den` of `base` — never a
+/// fixed Δpace. Zero numerator keeps `current` (零倍率). Zero denominator → full `base`.
+pub fn drive_accelerate(current: u16, base: u16, factor_num: u16, factor_den: u16) -> u16 {
+    if base == 0 {
+        return 0;
+    }
+    if factor_den == 0 {
+        return base;
+    }
+    if factor_num == 0 {
+        return current;
+    }
+    let step = (u32::from(base).saturating_mul(u32::from(factor_num))) / u32::from(factor_den);
+    // When the rational rounds to 0 but factor is non-zero, advance by 1 lepton-unit.
+    let step = step.max(1);
+    let next = u32::from(current).saturating_add(step);
+    next.min(u32::from(base)) as u16
+}
+
+/// Drive end-waypoint deceleration: `lerp(1, base, 1 - progress)` in integer form.
+/// `progress_1000` is distance travelled / total in milliscale `[0, 1000]`.
+pub fn drive_decelerate(base: u16, progress_1000: u16) -> u16 {
+    if base <= 1 {
+        return base.max(1);
+    }
+    let p = progress_1000.min(1000);
+    // lerp(1, base, 1-p) = 1 + (base-1)*(1000-p)/1000
+    let span = u32::from(base.saturating_sub(1));
+    let remain = u32::from(1000u16.saturating_sub(p));
+    let v = 1u32.saturating_add(span.saturating_mul(remain) / 1000);
+    v.min(u32::from(base)).max(1) as u16
+}
+
+/// Classify the next cell step against a Move goal (Start / Normal / End / Single).
+pub fn classify_waypoint(next: (i32, i32), goal: (i32, i32), prior: WaypointKind) -> WaypointKind {
+    if next == goal {
+        return if matches!(prior, WaypointKind::None | WaypointKind::Start) {
+            WaypointKind::Single
+        } else {
+            WaypointKind::End
+        };
+    }
+    match prior {
+        WaypointKind::None => WaypointKind::Start,
+        WaypointKind::Start | WaypointKind::Normal | WaypointKind::Single | WaypointKind::End => {
+            WaypointKind::Normal
+        }
+    }
+}
+
+/// Absolute facing delta in degrees between two cell steps (for continuous turns).
+pub fn step_turn_degrees(a: (i32, i32), b: (i32, i32)) -> u16 {
+    let fa = Facing::from_cell_delta(a.0, a.1);
+    let fb = Facing::from_cell_delta(b.0, b.1);
+    fa.arc_abs(fb)
+}
+
+/// Hover brake distance in lepton-scale units (triangle under the speed curve).
+pub fn hover_brake_distance(speed: u16, deceleration: u16) -> u32 {
+    if deceleration == 0 {
+        return u32::from(speed).saturating_mul(u32::from(speed));
+    }
+    let s = u32::from(speed);
+    let d = u32::from(deceleration);
+    let ticks = s / d;
+    s.saturating_mul(ticks)
+        .saturating_sub(d.saturating_mul(ticks).saturating_mul(ticks) / 2)
+}
+
+/// Hover accel/decel per tick from rules (max_speed / (secs * 15)).
+pub fn hover_rate(max_speed: u16, secs: u16) -> u16 {
+    if secs == 0 || max_speed == 0 {
+        return max_speed.max(1);
+    }
+    let den = u32::from(secs).saturating_mul(15);
+    let rate = u32::from(max_speed) / den;
+    rate.max(1) as u16
+}
+
+impl Battle {
+    /// Bind locomotor kind on a living unit. Resets carry/pace; keeps scale/zone/flags.
+    pub fn configure_locomotor(&mut self, id: u32, kind: LocomotorKind) -> bool {
+        let Some(i) = self.index_of(id) else {
+            return false;
+        };
+        if self.units[i].hp <= 0 {
+            return false;
+        }
+        self.agents[i].motion.kind = kind as u8;
+        self.agents[i].motion.carry = 0;
+        self.agents[i].motion.pace = 0;
+        match kind {
+            LocomotorKind::Jumpjet | LocomotorKind::Winged => {
+                if self.agents[i].motion.zone == MoveZone::Air as u8 {
+                    let _ = self.set_mobility(id, MOBILITY_FLY);
+                }
+            }
+            // Missile locomotor: air-zone flyer; boost/midcourse/terminal live in
+            // `sorties::missile` after staging reaches STAGE_FLY.
+            LocomotorKind::Missile => {
+                self.agents[i].motion.zone = MoveZone::Air as u8;
+                let _ = self.set_mobility(id, MOBILITY_FLY);
+            }
+            LocomotorKind::Chrono => {
+                // Chrono ignores terrain during warp; keep current mobility layer.
+            }
+            _ => {}
+        }
+        true
+    }
+
+    /// Bind crush / air flags on a living unit (no heap).
+    pub fn configure_loco_flags(
+        &mut self,
+        id: u32,
+        crusher: bool,
+        omni: bool,
+        crush_walls: bool,
+        balloon: bool,
+        landable: bool,
+    ) -> bool {
+        let Some(i) = self.index_of(id) else {
+            return false;
+        };
+        if self.units[i].hp <= 0 {
+            return false;
+        }
+        let mut f = self.agents[i].motion.flags & (FLAG_ON_BRIDGE | FLAG_ACCELERATES | FLAG_STEP_PENDING);
+        f &= !FLAG_STEP_PENDING;
+        if crusher {
+            f |= FLAG_CRUSHER;
+        }
+        if omni {
+            f |= FLAG_OMNI_CRUSHER;
+        }
+        if crush_walls {
+            f |= FLAG_CRUSH_WALLS;
+        }
+        if balloon {
+            f |= FLAG_BALLOON;
+        }
+        if landable {
+            f |= FLAG_LANDABLE;
+        }
+        self.agents[i].motion.flags = f;
+        true
+    }
+
+    /// Bind Drive acceleration. `factor_permille` is AccelerationFactor×1000 (default 30 = 0.03).
+    /// `accelerates == false` → pace snaps to base each step. Zero factor = 零倍率 (no ramp).
+    pub fn configure_drive_accel(&mut self, id: u32, accelerates: bool, factor_permille: u16) -> bool {
+        let Some(i) = self.index_of(id) else {
+            return false;
+        };
+        if self.units[i].hp <= 0 {
+            return false;
+        }
+        if accelerates {
+            self.agents[i].motion.flags |= FLAG_ACCELERATES;
+        } else {
+            self.agents[i].motion.flags &= !FLAG_ACCELERATES;
+        }
+        self.agents[i].motion.accel = factor_permille.min(u16::from(u8::MAX)) as u8;
+        true
+    }
+
+    /// Bind Hover accel / brake durations (seconds at 15 ticks/s).
+    pub fn configure_hover_rules(&mut self, id: u32, rules: HoverRules) -> bool {
+        let Some(i) = self.index_of(id) else {
+            return false;
+        };
+        if self.units[i].hp <= 0 {
+            return false;
+        }
+        // Pack: accel secs in accel byte (low), brake secs kept via last_tile high when Hover.
+        // Prefer dedicated fields: accel = accel secs, last_tile low 8 = brake secs when Hover.
+        self.agents[i].motion.accel = rules.acceleration.min(u16::from(u8::MAX)) as u8;
+        self.agents[i].motion.brake = rules.brake.min(u16::from(u8::MAX)) as u8;
+        self.agents[i].motion.flags |= FLAG_ACCELERATES;
+        true
+    }
+
+    /// Mirror this unit's crush profile into the ground-path crush_walls gate (auto sync).
+    pub fn sync_crush_path(&mut self, id: u32) -> bool {
+        let Some(i) = self.index_of(id) else {
+            return false;
+        };
+        let p = self.unit_crush_profile(i);
+        self.set_crush_walls(p.crush_walls || p.crusher);
+        true
+    }
+
+    /// Read bound locomotor kind (`Foot` when missing).
+    pub fn locomotor_of(&self, id: u32) -> LocomotorKind {
+        let Some(i) = self.index_of(id) else {
+            return LocomotorKind::Foot;
+        };
+        LocomotorKind::from_u8(self.agents[i].motion.kind)
+    }
+
+    /// Read movement zone (`Ground` when missing).
+    pub fn move_zone_of(&self, id: u32) -> MoveZone {
+        let Some(i) = self.index_of(id) else {
+            return MoveZone::Ground;
+        };
+        MoveZone::from_u8(self.agents[i].motion.zone)
+    }
+
+    /// Interrupt an in-flight move: clear carry/pace, cancel hull turn, idle order.
+    pub fn interrupt_move(&mut self, id: u32) -> bool {
+        let Some(i) = self.index_of(id) else {
+            return false;
+        };
+        if self.units[i].hp <= 0 {
+            return false;
+        }
+        self.loco_clear_progress(i);
+        self.agents[i].order = Order::Idle;
+        self.agents[i].path_outside = false;
+        self.agents[i].retaliate = false;
+        self.clear_maneuver(i);
+        true
+    }
+
+    /// Mission / order preemption: drop Move/Attack/Guard and loco progress.
+    pub fn preempt_mission_move(&mut self, id: u32) -> bool {
+        let Some(i) = self.index_of(id) else {
+            return false;
+        };
+        if self.units[i].hp <= 0 {
+            return false;
+        }
+        self.loco_clear_progress(i);
+        if !matches!(self.agents[i].order, Order::Idle) {
+            self.agents[i].order = Order::Idle;
+            self.agents[i].path_outside = false;
+            self.agents[i].retaliate = false;
+            self.clear_maneuver(i);
+        }
+        true
+    }
+
+    /// Chrono locomotor: warp toward `(x, y)` after delay (or instantly).
+    /// `cancel` finishes without moving. Crush occupants on arrival.
+    pub fn chrono_move_to(
+        &mut self,
+        id: u32,
+        x: i32,
+        y: i32,
+        rules: ChronoRules,
+        cancel: bool,
+    ) -> LocoStep {
+        if cancel {
+            let _ = self.interrupt_move(id);
+            return LocoStep::Done;
+        }
+        if !self.campaign || self.winner.is_some() {
+            return LocoStep::Held;
+        }
+        let Some(i) = self.index_of(id) else {
+            return LocoStep::Held;
+        };
+        if self.units[i].hp <= 0 || self.units[i].kind == KIND_BASE {
+            return LocoStep::Held;
+        }
+        if self.agents[i].mobility == MOBILITY_FLY {
+            return LocoStep::Held;
+        }
+        if !self.in_bounds(x, y) {
+            return LocoStep::Held;
+        }
+        // Countdown from a prior arm.
+        if self.agents[i].motion.carry > 0 {
+            self.agents[i].motion.carry = self.agents[i].motion.carry.saturating_sub(1);
+            if self.agents[i].motion.carry > 0 {
+                return LocoStep::Held;
+            }
+            return self.loco_teleport_land(i, x, y);
+        }
+        let ux = self.units[i].x;
+        let uy = self.units[i].y;
+        if ux == x && uy == y {
+            return LocoStep::Done;
+        }
+        let dist = cell_lepton_dist(ux, uy, x, y);
+        let delay = chrono_delay(dist, rules);
+        if delay == 0 {
+            return self.loco_teleport_land(i, x, y);
+        }
+        self.agents[i].motion.carry = delay;
+        self.agents[i].order = Order::Move { x, y };
+        self.agents[i].retaliate = false;
+        LocoStep::Held
+    }
+
+    /// Air↔ground for Jumpjet / Winged using bound FLAG_BALLOON / FLAG_LANDABLE.
+    pub fn update_air_ground(&mut self, id: u32) -> bool {
+        let Some(i) = self.index_of(id) else {
+            return false;
+        };
+        if self.units[i].hp <= 0 {
+            return false;
+        }
+        let kind = LocomotorKind::from_u8(self.agents[i].motion.kind);
+        if !matches!(kind, LocomotorKind::Jumpjet | LocomotorKind::Winged) {
+            return false;
+        }
+        let flags = self.agents[i].motion.flags;
+        let balloon = flags & FLAG_BALLOON != 0;
+        let landable = flags & FLAG_LANDABLE != 0 || kind == LocomotorKind::Jumpjet;
+        let zone = MoveZone::from_u8(self.agents[i].motion.zone);
+        let moving = matches!(
+            self.agents[i].order,
+            Order::Move { .. } | Order::Attack { .. }
+        );
+        match zone {
+            MoveZone::Ground => {
+                let stay_air = if kind == LocomotorKind::Jumpjet {
+                    balloon || moving
+                } else {
+                    moving
+                };
+                if stay_air {
+                    self.loco_lift_off(i);
+                }
+            }
+            MoveZone::Air => {
+                if moving {
+                    return true;
+                }
+                if kind == LocomotorKind::Winged && !landable {
+                    return true;
+                }
+                if balloon && kind == LocomotorKind::Jumpjet {
+                    return true;
+                }
+                if self.loco_can_land(i) {
+                    self.loco_land(i);
+                }
+            }
+            MoveZone::Water => {}
+        }
+        true
+    }
+
+    /// After a successful ground cell step: crush victims and rebind infantry sub-cell.
+    pub fn on_cell_entered(&mut self, ui: usize, from: (i32, i32), to: (i32, i32)) {
+        if ui >= self.units.len() || self.units[ui].hp <= 0 {
+            return;
+        }
+        let id = self.units[ui].id;
+        let crush = self.unit_crush_profile(ui);
+        if crush.crusher || crush.omni_crusher {
+            self.set_crush_walls(crush.crush_walls || crush.crusher);
+            self.loco_crush_at(ui, to.0, to.1);
+            self.set_crush_walls(false);
+        }
+        if self.units[ui].kind == KIND_INFANTRY {
+            // Release any slot we may hold on the prior cell (try all sub indices).
+            for sub in 0u8..=4 {
+                let _ = self.release_sub_cell(from.0, from.1, sub, id);
+            }
+            // Prefer baseline infantry order; first successful occupy wins.
+            let mut placed = false;
+            for &sub in &INFANTRY_SUB_CELLS {
+                if self.occupy_sub_cell(to.0, to.1, sub, id) {
+                    let _ = self.set_unit_sub_cell(id, sub);
+                    placed = true;
+                    break;
+                }
+            }
+            if !placed {
+                for sub in [0u8, 1] {
+                    if self.occupy_sub_cell(to.0, to.1, sub, id) {
+                        let _ = self.set_unit_sub_cell(id, sub);
+                        break;
+                    }
+                }
+            }
+        }
+        // Drive/Hover carry-over leptons are owned by inertia commit — do not clear here.
+    }
+
+    /// Terrain speed multiplier (0..1000) for the unit's current cell.
+    /// Zero-rate tiles fall back to `last_tile` (or 1000), matching baseline
+    /// `lastTileSpeed || 1` — never invent a fake fixed stretch.
+    pub fn tile_speed_permille(&mut self, ui: usize) -> u16 {
+        if ui >= self.units.len() {
+            return 1000;
+        }
+        let u = self.units[ui];
+        let Some(grid) = self.terrain_grid() else {
+            return 1000;
+        };
+        let speed = self.loco_speed_class(ui);
+        let infantry = u.kind == KIND_INFANTRY;
+        let on_bridge = self.agents[ui].motion.flags & FLAG_ON_BRIDGE != 0;
+        let crush = {
+            let p = self.unit_crush_profile(ui);
+            p.crush_walls || p.crusher
+        };
+        let s = grid.passable_speed(u.x, u.y, speed, infantry, on_bridge, crush);
+        if s == 0 {
+            let last = self.agents[ui].motion.last_tile;
+            if last == 0 {
+                1000
+            } else {
+                last
+            }
+        } else {
+            self.agents[ui].motion.last_tile = s;
+            s
+        }
+    }
+
+    /// Alias for [`Battle::commit_move_stride`] (terrain stretch + cell-enter hooks
+    /// already live on the shared stride commit used by `resolve_movement`).
+    pub(super) fn commit_loco_stride(&mut self, ui: usize, diagonal: bool) -> u16 {
+        self.commit_move_stride(ui, diagonal)
+    }
+
+    /// Facing hold gate for Drive / Hover (Foot / Chrono never block here).
+    /// Read-only probe — does not stash a pending from-cell (use
+    /// [`Battle::drive_facing_blocks`] before a real commit).
+    pub(super) fn loco_facing_blocks(&self, ui: usize, dx: i32, dy: i32) -> bool {
+        if dx == 0 && dy == 0 {
+            return false;
+        }
+        let kind = LocomotorKind::from_u8(self.agents.get(ui).map(|a| a.motion.kind).unwrap_or(0));
+        if matches!(
+            kind,
+            LocomotorKind::Foot | LocomotorKind::Chrono | LocomotorKind::Missile
+        ) {
+            return false;
+        }
+        let Some(body) = self.agents.get(ui).and_then(|a| a.body) else {
+            return false;
+        };
+        body.yaw32 != super::super::turret::yaw32_from_delta(dx, dy)
+    }
+
+    /// Desired hull facing degrees for a cell step.
+    pub fn step_facing_degrees(&self, dx: i32, dy: i32) -> u16 {
+        Facing::from_cell_delta(dx, dy).degrees()
+    }
+
+    /// Mirror bridge flag into Motion.flags and ground_path.
+    pub fn set_loco_bridge(&mut self, id: u32, on_bridge: bool) -> bool {
+        if !self.set_unit_on_bridge(id, on_bridge) {
+            return false;
+        }
+        let Some(i) = self.index_of(id) else {
+            return false;
+        };
+        if on_bridge {
+            self.agents[i].motion.flags |= FLAG_ON_BRIDGE;
+        } else {
+            self.agents[i].motion.flags &= !FLAG_ON_BRIDGE;
+        }
+        true
+    }
+
+    // ── internals ──────────────────────────────────────────────────────────
+
+    fn loco_clear_progress(&mut self, ui: usize) {
+        self.agents[ui].motion.carry = 0;
+        self.agents[ui].motion.pace = 0;
+        self.agents[ui].motion.wp = WaypointKind::None as u8;
+        self.agents[ui].motion.flags &= !FLAG_STEP_PENDING;
+        self.agents[ui].move_cooldown = 0;
+        super::super::turret::cancel_body_turning(&mut self.agents[ui].body);
+    }
+
+    fn loco_teleport_land(&mut self, ui: usize, x: i32, y: i32) -> LocoStep {
+        let id = self.units[ui].id;
+        let mode = self.agents[ui].mobility;
+        if !self.terrain_passable(x, y, mode) {
+            self.agents[ui].order = Order::Idle;
+            self.agents[ui].motion.pace = 0;
+            return LocoStep::Held;
+        }
+        let Some(ci) = self.cell_index(x, y) else {
+            return LocoStep::Held;
+        };
+        self.loco_crush_at(ui, x, y);
+        let from = (self.units[ui].x, self.units[ui].y);
+        if let Some(fi) = self.cell_index(from.0, from.1) {
+            self.set_layer_mark(fi, mode, 0);
+        }
+        self.units[ui].x = x;
+        self.units[ui].y = y;
+        self.set_layer_mark(ci, mode, (ui as u16).saturating_add(1));
+        self.agents[ui].order = Order::Idle;
+        self.agents[ui].path_outside = false;
+        self.agents[ui].motion.carry = 0;
+        self.agents[ui].motion.pace = 0;
+        self.clear_maneuver(ui);
+        let batch = [id];
+        self.cancel_boarding(&batch);
+        self.cancel_capture(&batch);
+        if self.units[ui].kind == KIND_INFANTRY {
+            self.on_cell_entered(ui, from, (x, y));
+        }
+        LocoStep::Teleported { x, y }
+    }
+
+    fn loco_lift_off(&mut self, ui: usize) {
+        let id = self.units[ui].id;
+        self.agents[ui].motion.zone = MoveZone::Air as u8;
+        let _ = self.set_mobility(id, MOBILITY_FLY);
+        let _ = self.set_loco_bridge(id, false);
+    }
+
+    fn loco_land(&mut self, ui: usize) {
+        let id = self.units[ui].id;
+        self.agents[ui].motion.zone = MoveZone::Ground as u8;
+        let _ = self.set_mobility(id, MOBILITY_LAND);
+        let (x, y) = (self.units[ui].x, self.units[ui].y);
+        self.loco_crush_at(ui, x, y);
+    }
+
+    fn loco_can_land(&self, ui: usize) -> bool {
+        let u = self.units[ui];
+        if self.cell_is_water(u.x, u.y) {
+            return false;
+        }
+        if !self.terrain_passable(u.x, u.y, MOBILITY_LAND) {
+            return false;
+        }
+        let Some(ci) = self.cell_index(u.x, u.y) else {
+            return false;
+        };
+        let occ = self.layer_mark(ci, MOBILITY_LAND);
+        if occ == 0 {
+            return true;
+        }
+        let oi = (occ as usize).saturating_sub(1);
+        oi < self.units.len() && self.units[oi].id == u.id
+    }
+
+    fn loco_crush_at(&mut self, ui: usize, x: i32, y: i32) {
+        let profile = self.unit_crush_profile(ui);
+        if !profile.crusher && !profile.omni_crusher {
+            return;
+        }
+        let attacker = self.units[ui].id;
+        let mut doomed: Vec<u32> = Vec::new();
+        for (ti, t) in self.units.iter().enumerate() {
+            if ti == ui || t.hp <= 0 || t.id == attacker {
+                continue;
+            }
+            if t.x != x || t.y != y {
+                continue;
+            }
+            let target = CrushTarget {
+                crushable: t.kind == KIND_INFANTRY
+                    || (t.kind == KIND_TANK && profile.omni_crusher),
+                wall: false,
+                deployed: self.is_deployed(t.id),
+                deployed_crushable: true,
+                omni_crush_resistant: false,
+                invulnerable: false,
+                is_building: t.kind == KIND_BASE,
+                is_overlay: false,
+                is_techno: t.kind != KIND_BASE,
+            };
+            if can_crush(profile, target) {
+                doomed.push(t.id);
+            }
+        }
+        if profile.crush_walls || profile.crusher {
+            let _ = self.damage_terrain_wall(x, y, u16::MAX);
+        }
+        for id in doomed {
+            let Some(ti) = self.index_of(id) else {
+                continue;
+            };
+            if self.units[ti].hp <= 0 {
+                continue;
+            }
+            let before = self.units[ti].hp;
+            self.units[ti].hp = 0;
+            self.push_campaign_health_change(id, ti, before, 0, true);
+            if before > 0 {
+                self.record_campaign_event(super::super::CampaignEvent::Destroyed { id, attacker });
+            }
+        }
+    }
+
+    fn unit_crush_profile(&self, ui: usize) -> CrushProfile {
+        let f = self.agents.get(ui).map(|a| a.motion.flags).unwrap_or(0);
+        CrushProfile {
+            crusher: f & FLAG_CRUSHER != 0,
+            omni_crusher: f & FLAG_OMNI_CRUSHER != 0,
+            crush_walls: f & FLAG_CRUSH_WALLS != 0,
+        }
+    }
+
+    fn loco_speed_class(&self, ui: usize) -> SpeedClass {
+        match LocomotorKind::from_u8(self.agents[ui].motion.kind) {
+            LocomotorKind::Foot | LocomotorKind::Chrono => SpeedClass::Foot,
+            LocomotorKind::Hover => SpeedClass::Hover,
+            LocomotorKind::Jumpjet | LocomotorKind::Winged | LocomotorKind::Missile => {
+                SpeedClass::Winged
+            }
+            LocomotorKind::Drive => {
+                if self.agents[ui].mobility == MOBILITY_WATER {
+                    SpeedClass::Float
+                } else {
+                    SpeedClass::Track
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::super::maneuvers::Maneuver;
+    use super::super::super::{SIDE_ENEMY, SIDE_PLAYER, Unit, default_hp};
+    use super::*;
+    use alloc::vec;
+
+    fn u(id: u32, side: u8, kind: u8, x: i32, y: i32) -> Unit {
+        Unit {
+            id,
+            side,
+            x,
+            y,
+            hp: default_hp(kind),
+            kind,
+        }
+    }
+
+    fn open_map(w: i32, h: i32) -> alloc::vec::Vec<bool> {
+        vec![false; (w * h) as usize]
+    }
+
+    #[test]
+    fn can_crush_gates_match_baseline() {
+        let src = CrushProfile {
+            crusher: true,
+            omni_crusher: false,
+            crush_walls: true,
+        };
+        assert!(can_crush(
+            src,
+            CrushTarget {
+                crushable: true,
+                wall: false,
+                deployed: false,
+                deployed_crushable: true,
+                omni_crush_resistant: false,
+                invulnerable: false,
+                is_building: false,
+                is_overlay: false,
+                is_techno: true,
+            }
+        ));
+        assert!(!can_crush(
+            CrushProfile {
+                crusher: false,
+                omni_crusher: false,
+                crush_walls: false,
+            },
+            CrushTarget {
+                crushable: true,
+                wall: false,
+                deployed: false,
+                deployed_crushable: true,
+                omni_crush_resistant: false,
+                invulnerable: false,
+                is_building: false,
+                is_overlay: false,
+                is_techno: true,
+            }
+        ));
+        assert!(can_crush(
+            src,
+            CrushTarget {
+                crushable: false,
+                wall: true,
+                deployed: false,
+                deployed_crushable: true,
+                omni_crush_resistant: false,
+                invulnerable: false,
+                is_building: false,
+                is_overlay: true,
+                is_techno: false,
+            }
+        ));
+    }
+
+    #[test]
+    fn chrono_delay_uses_min_and_factor() {
+        let r = ChronoRules {
+            trigger: true,
+            range_min: 256,
+            min_delay: 15,
+            distance_factor: 256,
+        };
+        assert_eq!(chrono_delay(100, r), 15);
+        assert_eq!(chrono_delay(512, r), 2);
+        assert_eq!(
+            chrono_delay(
+                100,
+                ChronoRules {
+                    trigger: false,
+                    ..r
+                }
+            ),
+            0
+        );
+    }
+
+    #[test]
+    fn configure_and_interrupt_clear_progress() {
+        let mut b = Battle::new(
+            6,
+            1,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+                u(2, SIDE_ENEMY, KIND_TANK, 5, 0),
+            ],
+            open_map(6, 1),
+        );
+        assert!(b.configure_locomotor(1, LocomotorKind::Drive));
+        assert_eq!(b.locomotor_of(1), LocomotorKind::Drive);
+        let i = b.index_of(1).unwrap();
+        b.agents[i].motion.carry = 40;
+        b.agents[i].motion.pace = 12;
+        b.agents[i].order = Order::Move { x: 4, y: 0 };
+        assert!(b.interrupt_move(1));
+        assert!(b.order_idle(1));
+        assert_eq!(b.agents[i].motion.carry, 0);
+        assert_eq!(b.agents[i].motion.pace, 0);
+    }
+
+    #[test]
+    fn preempt_clears_attack_and_maneuver() {
+        let mut b = Battle::new(
+            6,
+            1,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 5, 0),
+            ],
+            open_map(6, 1),
+        );
+        b.set_campaign(true);
+        let i = b.index_of(1).unwrap();
+        b.agents[i].order = Order::Attack { target: 2 };
+        b.agents[i].maneuver = Maneuver::Advance { x: 5, y: 0 };
+        assert!(b.preempt_mission_move(1));
+        assert!(b.order_idle(1));
+        assert_eq!(b.agents[i].maneuver, Maneuver::None);
+    }
+
+    #[test]
+    fn chrono_move_delays_then_lands() {
+        let mut b = Battle::new(
+            8,
+            1,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 0, 0),
+                u(9, SIDE_ENEMY, KIND_BASE, 7, 0),
+            ],
+            open_map(8, 1),
+        );
+        b.set_campaign(true);
+        assert!(b.configure_locomotor(1, LocomotorKind::Chrono));
+        let rules = ChronoRules {
+            trigger: true,
+            range_min: 10_000,
+            min_delay: 2,
+            distance_factor: 256,
+        };
+        assert_eq!(b.chrono_move_to(1, 3, 0, rules, false), LocoStep::Held);
+        let i = b.index_of(1).unwrap();
+        assert_eq!(b.agents[i].motion.carry, 2);
+        assert_eq!(b.chrono_move_to(1, 3, 0, rules, false), LocoStep::Held);
+        assert_eq!(b.agents[i].motion.carry, 1);
+        match b.chrono_move_to(1, 3, 0, rules, false) {
+            LocoStep::Teleported { x, y } => assert_eq!((x, y), (3, 0)),
+            other => panic!("expected teleport, got {other:?}"),
+        }
+        assert_eq!(b.units().iter().find(|u| u.id == 1).unwrap().x, 3);
+    }
+
+    #[test]
+    fn jumpjet_lifts_on_move_and_lands_when_idle() {
+        let mut b = Battle::new(
+            5,
+            1,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+                u(9, SIDE_ENEMY, KIND_BASE, 4, 0),
+            ],
+            open_map(5, 1),
+        );
+        assert!(b.configure_locomotor(1, LocomotorKind::Jumpjet));
+        assert!(b.configure_loco_flags(1, false, false, false, false, true));
+        let i = b.index_of(1).unwrap();
+        b.agents[i].order = Order::Move { x: 3, y: 0 };
+        assert!(b.update_air_ground(1));
+        assert_eq!(b.move_zone_of(1), MoveZone::Air);
+        let i = b.index_of(1).unwrap();
+        assert_eq!(b.agents[i].mobility, MOBILITY_FLY);
+        b.agents[i].order = Order::Idle;
+        assert!(b.update_air_ground(1));
+        assert_eq!(b.move_zone_of(1), MoveZone::Ground);
+        let i = b.index_of(1).unwrap();
+        assert_eq!(b.agents[i].mobility, MOBILITY_LAND);
+    }
+
+    #[test]
+    fn crush_on_enter_kills_infantry() {
+        let mut b = Battle::new(
+            4,
+            1,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 0, 0),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 1, 0),
+            ],
+            open_map(4, 1),
+        );
+        b.set_campaign(true);
+        assert!(b.configure_locomotor(1, LocomotorKind::Drive));
+        assert!(b.configure_loco_flags(1, true, false, true, false, false));
+        let i = b.index_of(1).unwrap();
+        b.on_cell_entered(i, (0, 0), (1, 0));
+        assert_eq!(b.units().iter().find(|u| u.id == 2).unwrap().hp, 0);
+    }
+
+    #[test]
+    fn commit_move_stride_runs_crush_via_drive_facing_stash() {
+        // Real resolve_movement path: prepare_drive → drive_facing_blocks stashes
+        // from-cell → position write → commit_move_stride → on_cell_entered.
+        let mut b = Battle::new(
+            4,
+            1,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 0, 0),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 1, 0),
+            ],
+            open_map(4, 1),
+        );
+        b.set_campaign(true);
+        assert!(b.configure_locomotor(1, LocomotorKind::Drive));
+        assert!(b.configure_loco_flags(1, true, false, true, false, false));
+        let i = b.index_of(1).unwrap();
+        // Unbound hull: facing does not block; stashes from=(0,0).
+        assert!(!b.drive_facing_blocks(i, 1, 0));
+        assert!(!b.loco_facing_blocks(i, 1, 0));
+        assert!(b.agents[i].motion.flags & FLAG_STEP_PENDING != 0);
+        b.units[i].x = 1;
+        b.units[i].y = 0;
+        let _ = b.commit_loco_stride(i, false);
+        assert_eq!(b.units().iter().find(|u| u.id == 2).unwrap().hp, 0);
+        assert_eq!(b.agents[i].motion.flags & FLAG_STEP_PENDING, 0);
+    }
+
+    #[test]
+    fn drive_accelerate_and_hover_brake_are_integer() {
+        assert_eq!(drive_accelerate(0, 100, 1, 4), 25);
+        assert_eq!(drive_accelerate(90, 100, 1, 4), 100);
+        // 零倍率: factor_num 0 keeps current (no fixed Δ).
+        assert_eq!(drive_accelerate(40, 100, 0, 1000), 40);
+        assert_eq!(drive_decelerate(100, 0), 100);
+        assert_eq!(drive_decelerate(100, 1000), 1);
+        // ticks = 10/2 = 5; dist = 10*5 - 2*5*5/2 = 50 - 25 = 25
+        assert_eq!(hover_brake_distance(10, 2), 25);
+        assert_eq!(hover_rate(150, 1), 10);
+        assert_eq!(hover_rate(150, 0), 150); // zero secs → immediate
+    }
+
+    #[test]
+    fn classify_waypoint_start_end_single() {
+        assert_eq!(
+            classify_waypoint((1, 0), (5, 0), WaypointKind::None),
+            WaypointKind::Start
+        );
+        assert_eq!(
+            classify_waypoint((5, 0), (5, 0), WaypointKind::Normal),
+            WaypointKind::End
+        );
+        assert_eq!(
+            classify_waypoint((5, 0), (5, 0), WaypointKind::None),
+            WaypointKind::Single
+        );
+        assert_eq!(step_turn_degrees((1, 0), (0, 1)), 90);
+    }
+
+    #[test]
+    fn step_facing_degrees_matches_octants() {
+        let b = Battle::new(
+            2,
+            2,
+            vec![u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0)],
+            open_map(2, 2),
+        );
+        assert_eq!(b.step_facing_degrees(0, -1), 0);
+        assert_eq!(b.step_facing_degrees(1, 0), 270);
+        assert_eq!(b.step_facing_degrees(-1, 0), 90);
+    }
+}

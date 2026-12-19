@@ -1,7 +1,14 @@
-//! Ground lamps from map Structures light rules.
+//! Ground lamps from map Structures light rules, plus object light-mode selection.
 //!
 //! Texture cache is keyed by quantized RGB. Blit uses dst±src*dst with finite
 //! clamps, viewport clip only (never HUD strip), and no per-pixel heap alloc.
+//!
+//! Static lamp sheets are an independent additive layer: callers paint them via
+//! [`draw_lamps`] / `Decor::draw_lights` and must not feed them through
+//! `FrameLight` gain (that would double-tint the glow).
+//!
+//! Live building lamps reuse the same sheets via [`LampRecipe`] — never rebuild
+//! textures while syncing create / destroy / sell.
 
 use crate::canvas::{Canvas, Image};
 use crate::terrain::Terrain;
@@ -29,6 +36,40 @@ pub struct Lamp {
     pub positive: bool,
 }
 
+/// Pre-baked lamp for a building type (shared sheet + foundation center).
+#[derive(Clone, Copy, Debug)]
+pub struct LampRecipe {
+    pub tex: usize,
+    pub visibility: f64,
+    pub positive: bool,
+    pub fw: i32,
+    pub fh: i32,
+}
+
+impl LampRecipe {
+    /// Foundation-center cell for a building anchored at `(x, y)`.
+    #[inline]
+    pub fn center(&self, x: i32, y: i32) -> (f64, f64) {
+        let fw = self.fw.max(1);
+        let fh = self.fh.max(1);
+        (
+            f64::from(x) + f64::from(fw - 1) * 0.5,
+            f64::from(y) + f64::from(fh - 1) * 0.5,
+        )
+    }
+
+    #[inline]
+    pub fn to_lamp(&self, rx: f64, ry: f64) -> Lamp {
+        Lamp {
+            rx,
+            ry,
+            visibility: self.visibility,
+            tex: self.tex,
+            positive: self.positive,
+        }
+    }
+}
+
 /// Cached lamp sheets plus placed lamps.
 #[derive(Clone, Debug, Default)]
 pub struct Lamps {
@@ -38,12 +79,15 @@ pub struct Lamps {
 }
 
 impl Lamps {
-    /// Register a lamp from rules fields at foundation center `(rx, ry)`.
-    /// No-ops when intensity is zero / non-finite or visibility is non-finite.
-    pub fn push_from_rules(&mut self, rules: &HashMap<String, String>, rx: f64, ry: f64) {
+    /// Bake a recipe (and sheet) from rules without placing. `None` when no light.
+    pub fn recipe_from_rules(
+        &mut self,
+        rules: &HashMap<String, String>,
+        foundation: (i32, i32),
+    ) -> Option<LampRecipe> {
         let intensity = rules_f64(rules, "LightIntensity").unwrap_or(0.0);
         if !intensity.is_finite() || intensity == 0.0 {
-            return;
+            return None;
         }
         // Missing LightVisibility defaults to 5000; present non-finite / illegal / ≤0 rejects.
         let visibility = match rules_get(rules, "LightVisibility") {
@@ -54,10 +98,10 @@ impl Lamps {
                     5000.0
                 } else {
                     let Ok(v) = s.parse::<f64>() else {
-                        return;
+                        return None;
                     };
                     if !v.is_finite() || v <= 0.0 {
-                        return;
+                        return None;
                     }
                     v
                 }
@@ -67,7 +111,7 @@ impl Lamps {
         let green = rules_f64(rules, "LightGreenTint").unwrap_or(1.0);
         let blue = rules_f64(rules, "LightBlueTint").unwrap_or(1.0);
         if !red.is_finite() || !green.is_finite() || !blue.is_finite() {
-            return;
+            return None;
         }
         let (cr, cg, cb) = lamp_color(red, green, blue, intensity);
         let key = pack_rgb8(cr, cg, cb);
@@ -79,13 +123,26 @@ impl Lamps {
             self.tex_keys.insert(key, id);
             id
         };
-        self.items.push(Lamp {
-            rx,
-            ry,
-            visibility,
+        Some(LampRecipe {
             tex,
+            visibility,
             positive: intensity > 0.0,
-        });
+            fw: foundation.0.max(1),
+            fh: foundation.1.max(1),
+        })
+    }
+
+    /// Place a pre-baked recipe at foundation center `(rx, ry)`.
+    pub fn push_recipe(&mut self, recipe: LampRecipe, rx: f64, ry: f64) {
+        self.items.push(recipe.to_lamp(rx, ry));
+    }
+
+    /// Register a lamp from rules fields at foundation center `(rx, ry)`.
+    /// No-ops when intensity is zero / non-finite or visibility is non-finite.
+    pub fn push_from_rules(&mut self, rules: &HashMap<String, String>, rx: f64, ry: f64) {
+        if let Some(recipe) = self.recipe_from_rules(rules, (1, 1)) {
+            self.push_recipe(recipe, rx, ry);
+        }
     }
 }
 
@@ -110,6 +167,64 @@ pub fn is_pure_lightpost(rules: &HashMap<String, String>, type_name: &str) -> bo
 /// InvisibleInGame=yes hides the editor / structure model.
 pub fn is_invisible_in_game(rules: &HashMap<String, String>) -> bool {
     flag_yes(rules_get(rules, "InvisibleInGame"))
+}
+
+/// Object class used when resolving theater lighting sample mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ObjectKind {
+    Overlay,
+    Terrain,
+    Building,
+}
+
+/// Art / rules flags that select [`crate::lighting::Mode`] for a decor sprite.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct LightHints {
+    pub anim_palette: bool,
+    pub no_use_tile_land: bool,
+    pub wall: bool,
+    pub spawns_tiberium: bool,
+    pub veins: bool,
+    pub veinhole: bool,
+    pub tiberium: bool,
+    pub railroad: bool,
+    pub crate_flag: bool,
+}
+
+/// Mirror engine ObjectArt palette/lighting priority for decor sprites.
+///
+/// Defaults: overlay/terrain → Full, building → Ambient. Tiberium / veins /
+/// ore-tree / AnimPalette → None; walls → Ambient; railroad / crate → Full.
+pub(crate) fn resolve_object_mode(kind: ObjectKind, h: &LightHints) -> crate::lighting::Mode {
+    use crate::lighting::Mode;
+
+    let mut mode: Option<Mode> = None;
+
+    if matches!(kind, ObjectKind::Overlay) && h.no_use_tile_land {
+        mode = Some(Mode::Full);
+    }
+    if h.anim_palette {
+        mode = Some(Mode::None);
+    }
+    if h.wall && matches!(kind, ObjectKind::Overlay | ObjectKind::Building) {
+        mode = Some(Mode::Ambient);
+    }
+    if h.spawns_tiberium && matches!(kind, ObjectKind::Terrain) {
+        mode = Some(Mode::None);
+    }
+    if matches!(kind, ObjectKind::Overlay) {
+        if h.veins || h.veinhole || h.tiberium {
+            mode = Some(Mode::None);
+        }
+        if h.railroad || h.crate_flag {
+            mode = Some(Mode::Full);
+        }
+    }
+
+    mode.unwrap_or(match kind {
+        ObjectKind::Overlay | ObjectKind::Terrain => Mode::Full,
+        ObjectKind::Building => Mode::Ambient,
+    })
 }
 
 /// Tint → 0..1 RGB after min lift, intensity scale, max normalize, ×0.9.
@@ -166,10 +281,21 @@ pub fn make_lamp_texture(r: f64, g: f64, b: f64) -> Image {
 
 /// Project lamps onto the battlefield viewport; never writes `x >= VIEW_W`.
 pub fn draw_lamps(lamps: &Lamps, c: &mut Canvas, land: &Terrain, cam: (i32, i32)) {
-    if lamps.items.is_empty() {
+    draw_lamp_items(lamps, &lamps.items, c, land, cam);
+}
+
+/// Project an arbitrary lamp slice using sheets owned by `lamps`.
+pub fn draw_lamp_items(
+    lamps: &Lamps,
+    items: &[Lamp],
+    c: &mut Canvas,
+    land: &Terrain,
+    cam: (i32, i32),
+) {
+    if items.is_empty() {
         return;
     }
-    for lamp in &lamps.items {
+    for lamp in items {
         let Some(tex) = lamps.textures.get(lamp.tex) else {
             continue;
         };
@@ -256,13 +382,9 @@ fn lamp_view_rect(cx: i64, cy: i64, half_w_f: f64, half_h_f: f64) -> (i64, i64, 
 
 fn blend_lamp(dst: &mut [u8], sr: u8, sg: u8, sb: u8, positive: bool) {
     for (i, s) in [sr, sg, sb].into_iter().enumerate() {
-        let sf = f64::from(s) / 255.0;
-        let df = f64::from(dst[i]) / 255.0;
-        let out = if positive { df + sf * df } else { df - sf * df };
-        if !out.is_finite() {
-            continue;
-        }
-        dst[i] = (out.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let v = dst[i];
+        let amount = ((u16::from(v) * u16::from(s) + 127) / 255) as u8;
+        dst[i] = if positive { v.saturating_add(amount) } else { v.saturating_sub(amount) };
     }
 }
 
@@ -342,6 +464,21 @@ fn flag_yes(value: Option<&String>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn integer_blend_matches_all_channel_pairs() {
+        for d in 0..=255u8 {
+            for s in 0..=255u8 {
+                for add in [false, true] {
+                    let mut pixel = [d, d, d, 255];
+                    blend_lamp(&mut pixel, s, s, s, add);
+                    let factor = f64::from(s) / 255.0;
+                    let v = f64::from(d) * if add { 1.0 + factor } else { 1.0 - factor };
+                    assert_eq!(pixel, [v.round() as u8, v.round() as u8, v.round() as u8, 255]);
+                }
+            }
+        }
+    }
 
     #[test]
     fn lamp_color_lifts_negative_tints_and_scales() {
@@ -482,5 +619,79 @@ mod tests {
         assert!((0.0..=1.0).contains(&r));
         assert!((0.0..=1.0).contains(&g));
         assert!((0.0..=1.0).contains(&b));
+    }
+
+    #[test]
+    fn recipe_reuses_sheet_and_centers_foundation() {
+        let mut lamps = Lamps::default();
+        let mut rules = HashMap::new();
+        rules.insert("LightIntensity".into(), "0.2".into());
+        rules.insert("LightVisibility".into(), "512".into());
+        rules.insert("LightRedTint".into(), "1".into());
+        rules.insert("LightGreenTint".into(), "1".into());
+        rules.insert("LightBlueTint".into(), "1".into());
+        let a = lamps.recipe_from_rules(&rules, (2, 3)).expect("recipe");
+        let b = lamps.recipe_from_rules(&rules, (2, 3)).expect("recipe");
+        assert_eq!(lamps.textures.len(), 1);
+        assert_eq!(a.tex, b.tex);
+        assert_eq!(a.fw, 2);
+        assert_eq!(a.fh, 3);
+        let (rx, ry) = a.center(4, 5);
+        assert!((rx - 4.5).abs() < f64::EPSILON);
+        assert!((ry - 6.0).abs() < f64::EPSILON);
+        lamps.push_recipe(a, rx, ry);
+        assert_eq!(lamps.items.len(), 1);
+        assert!((lamps.items[0].visibility - 512.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn object_mode_defaults_and_overrides() {
+        use crate::lighting::Mode;
+
+        let bare = LightHints::default();
+        assert_eq!(resolve_object_mode(ObjectKind::Overlay, &bare), Mode::Full);
+        assert_eq!(resolve_object_mode(ObjectKind::Terrain, &bare), Mode::Full);
+        assert_eq!(resolve_object_mode(ObjectKind::Building, &bare), Mode::Ambient);
+
+        let mut ore = LightHints::default();
+        ore.tiberium = true;
+        assert_eq!(resolve_object_mode(ObjectKind::Overlay, &ore), Mode::None);
+
+        let mut wall = LightHints::default();
+        wall.wall = true;
+        assert_eq!(resolve_object_mode(ObjectKind::Overlay, &wall), Mode::Ambient);
+        assert_eq!(resolve_object_mode(ObjectKind::Building, &wall), Mode::Ambient);
+
+        // Wall after AnimPalette: Ambient wins (engine apply order).
+        let mut wall_anim = wall;
+        wall_anim.anim_palette = true;
+        assert_eq!(resolve_object_mode(ObjectKind::Overlay, &wall_anim), Mode::Ambient);
+
+        // Tiberium after wall: None wins.
+        let mut wall_ore = wall;
+        wall_ore.tiberium = true;
+        assert_eq!(resolve_object_mode(ObjectKind::Overlay, &wall_ore), Mode::None);
+
+        let mut tree = LightHints::default();
+        tree.spawns_tiberium = true;
+        assert_eq!(resolve_object_mode(ObjectKind::Terrain, &tree), Mode::None);
+        // SpawnsTiberium only applies to terrain objects.
+        assert_eq!(resolve_object_mode(ObjectKind::Overlay, &tree), Mode::Full);
+
+        let mut veins = LightHints::default();
+        veins.veins = true;
+        assert_eq!(resolve_object_mode(ObjectKind::Overlay, &veins), Mode::None);
+
+        let mut crate_land = LightHints::default();
+        crate_land.crate_flag = true;
+        assert_eq!(resolve_object_mode(ObjectKind::Overlay, &crate_land), Mode::Full);
+
+        let mut rail = LightHints::default();
+        rail.railroad = true;
+        assert_eq!(resolve_object_mode(ObjectKind::Overlay, &rail), Mode::Full);
+
+        let mut anim = LightHints::default();
+        anim.anim_palette = true;
+        assert_eq!(resolve_object_mode(ObjectKind::Building, &anim), Mode::None);
     }
 }

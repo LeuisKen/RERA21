@@ -1,0 +1,1115 @@
+//! Match-side unit ability binding and tick glue.
+//! Translates once-parsed [`Rules`] ability / general tables into
+//! `rera21_sim::battle` ability clocks. Sim owns state machines; this layer
+//! owns type-index maps, power-center rebuilds, and spawn drains.
+//!
+//! # Integrator wiring
+//! Owned by [`super::bindings::SessionBindings`] (open / prepare / settle / drain).
+//! [`Self::prepare_tick`] before [`Battle::tick`], [`Self::settle_after_sim`]
+//! after — never a second `tick_abilities`. Session drains mutations / survivors /
+//! delayed once after settle and spawns via reinforce + bind_unit.
+//!
+//! House self-heal stacking remains in [`super::facilities`]; this module does
+//! not duplicate InfantryGainSelfHeal ticks.
+
+use std::collections::HashMap;
+
+use rera21_sim::battle::{
+    AbilityGlobals, AbilityPulse, Ballistics, Battle, CombatDamage, CrewTables, DelayedSpawn,
+    KIND_BASE, KIND_INFANTRY, KIND_TANK, MutationJob, PowerCenter, RepairGlobals as SimRepairGlobals,
+    SurvivorPlan, UnitAbilityBind, VeteranLevel, VeteranRules, WeaponSpec, Q16,
+};
+
+use super::UnitMeta;
+use crate::rules::{
+    AbilityProfile, CountrySide, General, RepairGlobals, Rules, Techno, VeteranGlobals, veteran_bit,
+};
+
+/// Soft cap on tracked power centers / scratch.
+const CENTER_CAP: usize = 512;
+/// Soft cap on IFV gunner mode scratch (matches sim transport).
+const GUNNER_MODE_CAP: usize = 16;
+
+/// Deterministic MakeInfantry stand-in when art frame counts are unavailable.
+/// Baseline derives duration from SHP + Rate; 15 ticks ≈ 1s at 15 Hz.
+const MUTATION_ANIM_TICKS: u32 = 15;
+
+/// Per-session ability binder.
+#[derive(Default)]
+pub(super) struct SessionAbilities {
+    /// Lowercased type id → techno index (rules ability table key).
+    type_index: HashMap<String, u16>,
+    /// Techno index → packed type_key used by PoweredUnit / PowersUnit match.
+    type_keys: HashMap<u16, u16>,
+    /// Next monotonic type_key allocator (1..).
+    next_key: u16,
+    /// PowersUnit target name (lower) → type_key of the powered vehicle class.
+    powers_lookup: HashMap<String, u16>,
+    globals: AbilityGlobals,
+    /// Reused center rebuild buffer.
+    centers: Vec<PowerCenter>,
+    /// Scratch drains.
+    mutations: Vec<MutationJob>,
+    survivors: Vec<SurvivorPlan>,
+    delayed: Vec<DelayedSpawn>,
+    /// Last observed pulses (cleared each tick after read).
+    pulses: Vec<AbilityPulse>,
+    /// Player combatant faction (0 Allied / 1 Soviet / 2 Yuri) for crew side tables.
+    player_faction: u8,
+    /// Optional `[Countries]` id for side-0 CountrySide resolution.
+    player_country: Option<String>,
+    /// House power grid online (from Factory::control_powered).
+    grid_powered: bool,
+    /// Bound mutation infantry type index + 1 (0 = unset).
+    mutation_type: u16,
+    /// Bound mutation animation duration in ticks (0 = gated off).
+    mutation_duration: u32,
+    /// Reused IFV mode buffer for configure_gunner (no per-bind heap churn beyond reserve).
+    gunner_scratch: Vec<(WeaponSpec, WeaponSpec, Ballistics, Ballistics)>,
+}
+
+impl SessionAbilities {
+    /// Build globals + type indexes from rules; push globals into the battle.
+    pub(super) fn new(
+        rules: Option<&Rules>,
+        battle: &mut Battle,
+        meta: &HashMap<u32, UnitMeta>,
+    ) -> Self {
+        Self::new_with_context(rules, battle, meta, 0, None, true)
+    }
+
+    /// Open with faction / country / power-grid context for crew + mutation binds.
+    pub(super) fn new_with_context(
+        rules: Option<&Rules>,
+        battle: &mut Battle,
+        meta: &HashMap<u32, UnitMeta>,
+        player_faction: u8,
+        player_country: Option<&str>,
+        grid_powered: bool,
+    ) -> Self {
+        let mut session = Self {
+            player_faction,
+            player_country: player_country
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string()),
+            grid_powered,
+            ..Self::default()
+        };
+        if let Some(rules) = rules {
+            session.ingest_rules(rules);
+            session.apply_combat_damage(battle, rules);
+            session.apply_mutation_animation(battle, rules);
+            session.apply_open_topped_combat(battle, rules);
+        }
+        battle.set_ability_globals(session.globals);
+        session.rebind_roster(battle, meta, rules);
+        session.sync_power_centers(battle, meta, rules);
+        session
+    }
+
+    /// Drop drains / centers on session clear (keeps capacity via Default).
+    pub(super) fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Refresh house power-grid flag used by PowersUnit centers.
+    pub(super) fn set_grid_powered(&mut self, powered: bool) {
+        self.grid_powered = powered;
+    }
+
+    /// Bound mutation infantry (rules index + 1) and duration after open.
+    pub(super) fn mutation_bind(&self) -> (u16, u32) {
+        (self.mutation_type, self.mutation_duration)
+    }
+
+    /// Re-apply ability binds for the living roster (start / restart).
+    pub(super) fn rebind_roster(
+        &mut self,
+        battle: &mut Battle,
+        meta: &HashMap<u32, UnitMeta>,
+        rules: Option<&Rules>,
+    ) {
+        let units: Vec<(u32, u8)> = battle
+            .units()
+            .iter()
+            .filter(|u| u.hp > 0)
+            .map(|u| (u.id, u.side))
+            .collect();
+        for (id, side) in units {
+            let _ = self.bind_unit(battle, meta, rules, id, side);
+        }
+    }
+
+    /// Bind one living unit from its meta type id + rules profile.
+    pub(super) fn bind_unit(
+        &mut self,
+        battle: &mut Battle,
+        meta: &HashMap<u32, UnitMeta>,
+        rules: Option<&Rules>,
+        id: u32,
+        side: u8,
+    ) -> bool {
+        let Some(rules) = rules else {
+            return battle.configure_abilities(id, UnitAbilityBind::default());
+        };
+        let type_id = meta.get(&id).and_then(|m| m.type_id.as_deref());
+        let Some(type_id) = type_id else {
+            return battle.configure_abilities(id, UnitAbilityBind::default());
+        };
+        let Some(techno) = rules.get(type_id) else {
+            return battle.configure_abilities(id, UnitAbilityBind::default());
+        };
+        let profile = rules.abilities(techno.index).cloned().unwrap_or_default();
+        let bind = self.make_bind(rules, techno, &profile, side);
+        if !battle.configure_abilities(id, bind) {
+            return false;
+        }
+        self.bind_transport_loadout(battle, rules, techno, &profile, id);
+        true
+    }
+
+    /// Rebuild PowersUnit centers before [`Battle::tick`] so the sim ability
+    /// pass sees the current grid. Does **not** advance ability clocks.
+    pub(super) fn prepare_tick(
+        &mut self,
+        battle: &mut Battle,
+        meta: &HashMap<u32, UnitMeta>,
+        rules: Option<&Rules>,
+        grid_powered: bool,
+    ) {
+        self.grid_powered = grid_powered;
+        self.sync_power_centers(battle, meta, rules);
+    }
+
+    /// After [`Battle::tick`]: capture ability pulses once. Does **not** call
+    /// `tick_abilities` (already settled inside the sim task order).
+    /// On Elite promotion, rebinds Gunner IFV tables to EliteWeaponN (no string scan).
+    pub(super) fn settle_after_sim(
+        &mut self,
+        battle: &mut Battle,
+        meta: &HashMap<u32, UnitMeta>,
+        rules: Option<&Rules>,
+        grid_powered: bool,
+    ) {
+        self.grid_powered = grid_powered;
+        self.pulses.clear();
+        self.pulses.extend_from_slice(battle.ability_pulses());
+        battle.clear_ability_pulses();
+        if let Some(rules) = rules {
+            // Index walk: copy one Copy pulse per step (short borrow). Never
+            // hold `&self.pulses` across `rebind_gunner_for_elite` (E0502).
+            let n = self.pulses.len();
+            for i in 0..n {
+                let pulse = self.pulses[i];
+                if let AbilityPulse::Promoted {
+                    id,
+                    level: VeteranLevel::Elite,
+                } = pulse
+                {
+                    self.rebind_gunner_for_elite(battle, meta, rules, id);
+                }
+            }
+        }
+    }
+
+    /// Legacy name: prepare centers only. Prefer [`Self::prepare_tick`] before
+    /// the sim tick and [`Self::settle_after_sim`] after it.
+    pub(super) fn tick(
+        &mut self,
+        battle: &mut Battle,
+        meta: &HashMap<u32, UnitMeta>,
+        rules: Option<&Rules>,
+    ) {
+        self.prepare_tick(battle, meta, rules, self.grid_powered);
+    }
+
+    /// Same as [`Self::tick`] (centers only — no second `tick_abilities`).
+    pub(super) fn tick_with_power(
+        &mut self,
+        battle: &mut Battle,
+        meta: &HashMap<u32, UnitMeta>,
+        rules: Option<&Rules>,
+        grid_powered: bool,
+    ) {
+        self.prepare_tick(battle, meta, rules, grid_powered);
+    }
+
+    /// Pulses from the last [`Self::tick`].
+    pub(super) fn pulses(&self) -> &[AbilityPulse] {
+        &self.pulses
+    }
+
+    /// Drain due mutation jobs from the sim.
+    pub(super) fn drain_mutations(&mut self, battle: &mut Battle) -> &[MutationJob] {
+        battle.drain_mutations(&mut self.mutations);
+        &self.mutations
+    }
+
+    /// Drain survivor plans from the sim.
+    pub(super) fn drain_survivors(&mut self, battle: &mut Battle) -> &[SurvivorPlan] {
+        battle.drain_survivors(&mut self.survivors);
+        &self.survivors
+    }
+
+    /// Drain delayed child spawns from the sim.
+    pub(super) fn drain_delayed(&mut self, battle: &mut Battle) -> &[DelayedSpawn] {
+        battle.drain_delayed_spawns(&mut self.delayed);
+        &self.delayed
+    }
+
+    /// Resolve crew type index for a survivor plan's ordinary crew slot.
+    /// Returned value is rules techno index + 1 (0 = unknown).
+    pub(super) fn crew_type_for_plan(&self, plan: &SurvivorPlan, house_side: u8) -> u16 {
+        let _ = plan;
+        self.globals.crew.crew_type_for_side(house_side)
+    }
+
+    pub(super) fn engineer_type(&self) -> u16 {
+        self.globals.crew.engineer
+    }
+
+    /// Map a packed crew / mutation type key (index + 1) back to a rules techno.
+    pub(super) fn techno_for_type_key<'a>(
+        &self,
+        rules: &'a Rules,
+        type_key: u16,
+    ) -> Option<&'a Techno> {
+        let idx = type_key.checked_sub(1)?;
+        rules.get_by_index(idx)
+    }
+
+    /// House-side enum byte for a combatant battle side (crew divisor tables).
+    pub(super) fn house_side_for(&self, rules: &Rules, side: u8) -> u8 {
+        country_side_for_battle_side(rules, side, self.player_faction, self.player_country.as_deref())
+    }
+
+    /// Map a rules type id to the packed PoweredUnit key (0 if unknown).
+    pub(super) fn type_key_of(&self, type_id: &str) -> u16 {
+        let key = type_id.trim().to_ascii_lowercase();
+        self.type_index
+            .get(&key)
+            .and_then(|idx| self.type_keys.get(idx).copied())
+            .unwrap_or(0)
+    }
+
+    /// Forward kill XP into sim abilities (once-per-victim via sim credit table).
+    pub(super) fn award_kill(&self, battle: &mut Battle, killer: u32, victim: u32) -> bool {
+        let _ = self;
+        battle.abilities_award_kill(killer, victim)
+    }
+
+    /// Live sight cells after veteran SIGHT (match shroud / vision refresh).
+    pub(super) fn effective_sight(&self, battle: &Battle, id: u32, base: u16) -> u16 {
+        let _ = self;
+        battle.effective_sight_cells(id, base)
+    }
+
+    /// Q16 combat multipliers for UI / threat estimates.
+    pub(super) fn veteran_combat_q16(
+        &self,
+        battle: &Battle,
+        id: u32,
+    ) -> (i64, i64, i64, i64, i64) {
+        let _ = self;
+        (
+            battle.veteran_damage_q16(id),
+            battle.veteran_armor_q16(id),
+            battle.veteran_speed_q16(id),
+            battle.veteran_rof_q16(id),
+            battle.veteran_sight_q16(id),
+        )
+    }
+
+    /// Forward promote.
+    pub(super) fn promote(&self, battle: &mut Battle, id: u32, steps: u8) -> bool {
+        let _ = self;
+        battle.abilities_promote(id, steps)
+    }
+
+    /// Toggle wrench auto-repair.
+    pub(super) fn set_auto_repair(&self, battle: &mut Battle, id: u32, enabled: bool) -> bool {
+        let _ = self;
+        battle.set_auto_repair(id, enabled)
+    }
+
+    /// Notify damage for cloak / disguise reveal.
+    pub(super) fn on_damage(&self, battle: &mut Battle, id: u32) {
+        let _ = self;
+        battle.abilities_on_damage_id(id);
+    }
+
+    /// Crewed destroy bridge.
+    pub(super) fn on_crewed_destroy(
+        &self,
+        battle: &mut Battle,
+        id: u32,
+        refund: u32,
+        house_side: u8,
+        silent: bool,
+        suicide_self: bool,
+        moving: bool,
+        crashable: bool,
+        allow_veteran: bool,
+    ) -> bool {
+        let _ = self;
+        battle.abilities_on_crewed_destroy(
+            id,
+            refund,
+            house_side,
+            silent,
+            suicide_self,
+            moving,
+            crashable,
+            allow_veteran,
+        )
+    }
+
+    /// Mutation death bridge.
+    pub(super) fn on_mutate_death(
+        &self,
+        battle: &mut Battle,
+        id: u32,
+        eligible: bool,
+        sub_cell: u8,
+        on_bridge: bool,
+    ) -> bool {
+        let _ = self;
+        battle.abilities_on_mutate_death(id, eligible, sub_cell, on_bridge)
+    }
+
+    fn ingest_rules(&mut self, rules: &Rules) {
+        self.type_index.clear();
+        self.type_keys.clear();
+        self.powers_lookup.clear();
+        self.next_key = 1;
+        for techno in rules.iter() {
+            let key = techno.id.trim().to_ascii_lowercase();
+            if key.is_empty() {
+                continue;
+            }
+            self.type_index.insert(key.clone(), techno.index);
+            let tk = self.next_key;
+            self.next_key = self.next_key.saturating_add(1);
+            self.type_keys.insert(techno.index, tk);
+            if let Some(profile) = rules.abilities(techno.index) {
+                let powers = profile.powers_unit.trim().to_ascii_lowercase();
+                if !powers.is_empty() {
+                    // Building powers this vehicle class name.
+                    // Resolve vehicle key later once all types indexed.
+                    self.powers_lookup.insert(powers, 0); // filled in second pass
+                }
+            }
+        }
+        // Second pass: PowersUnit name → vehicle type_key.
+        let mut fill: Vec<(String, u16)> = Vec::new();
+        for (name, _) in self.powers_lookup.iter() {
+            if let Some(&idx) = self.type_index.get(name) {
+                if let Some(&tk) = self.type_keys.get(&idx) {
+                    fill.push((name.clone(), tk));
+                }
+            }
+        }
+        for (name, tk) in fill {
+            self.powers_lookup.insert(name, tk);
+        }
+
+        self.globals = globals_from_general(&rules.general, rules);
+        // Mutation MakeInfantry duration needs art frames; call
+        // `battle.set_mutation_animation` from the audio-visual bind path.
+    }
+
+    fn make_bind(
+        &self,
+        rules: &Rules,
+        techno: &Techno,
+        profile: &AbilityProfile,
+        side: u8,
+    ) -> UnitAbilityBind {
+        let type_key = self.type_keys.get(&techno.index).copied().unwrap_or(0);
+        let powers_key = {
+            let name = profile.powers_unit.trim().to_ascii_lowercase();
+            if name.is_empty() {
+                0
+            } else {
+                self.powers_lookup.get(&name).copied().unwrap_or(0)
+            }
+        };
+        let house_side = country_side_for_battle_side(
+            rules,
+            side,
+            self.player_faction,
+            self.player_country.as_deref(),
+        );
+        let cost = techno.cost;
+        let initial_level = initial_veteran_level(rules, techno, profile);
+        let prism = rules.general.prism.type_id.as_str();
+        let overpower = techno.kind == KIND_BASE
+            && !prism.is_empty()
+            && eq_type(techno.id.as_str(), prism);
+        let mut bind = UnitAbilityBind {
+            cost,
+            purchase: rules.soylent_or_cost(techno),
+            trainable: profile.trainable,
+            veteran_bits: profile.veteran,
+            elite_bits: profile.elite,
+            self_healing: profile.self_healing,
+            cloakable: profile.cloakable,
+            needs_submerge: profile.under_water,
+            can_disguise: profile.can_disguise,
+            disguise_when_still: profile.disguise_when_still,
+            perma_disguise: profile.perma_disguise,
+            house_side,
+            type_key,
+            powered_unit: profile.powered_unit,
+            powers_key,
+            unit_repair: profile.unit_repair,
+            unit_reload: profile.unit_reload,
+            crewed: profile.crewed,
+            construction_yard: techno.construction_yard,
+            overpower,
+            sensors: profile.sensors || profile.sensor_array,
+            sensor_range: profile.sensors_sight,
+            detect_disguise: profile.detect_disguise,
+            detect_disguise_range: profile.detect_disguise_range,
+            radar_invisible: profile.radar_invisible,
+            organic: profile.organic,
+            explodes: profile.explodes,
+            fearless: profile.fearless,
+            crusher: profile.crusher || profile.omni_crusher,
+            c4: profile.elite & veteran_bit::C4 != 0 || profile.veteran & veteran_bit::C4 != 0,
+            guard_area: profile.elite & veteran_bit::GUARD_AREA != 0
+                || profile.veteran & veteran_bit::GUARD_AREA != 0,
+            attack_friendlies: profile.attack_friendlies,
+            berserk_friendly: profile.berserk_friendly,
+            dont_score: profile.dont_score,
+            insignificant: techno.insignificant,
+            initial_level,
+            elite_weapons: None,
+        };
+        if let Some((primary, secondary, pb, sb)) =
+            profile.elite_weapon_pack(techno.primary.as_ref(), techno.secondary.as_ref())
+        {
+            bind.set_elite_weapons(primary, secondary, pb, sb);
+        }
+        bind
+    }
+
+    /// OpenTopped / Gunner / rider flags — real sim configure entry points.
+    fn bind_transport_loadout(
+        &mut self,
+        battle: &mut Battle,
+        rules: &Rules,
+        techno: &Techno,
+        profile: &AbilityProfile,
+        id: u32,
+    ) {
+        if techno.open_topped {
+            let _ = battle.configure_open_topped(id, true);
+        }
+        if profile.gunner && !profile.gunner_modes.is_empty() {
+            let elite = battle
+                .veteran_level(id)
+                .is_some_and(|l| l == VeteranLevel::Elite);
+            self.push_gunner_modes(profile, elite);
+            let _ = battle.configure_gunner(id, &self.gunner_scratch);
+        }
+        // Rider IFV / open-transport fire (infantry + vehicles that board).
+        if techno.kind == KIND_INFANTRY || techno.kind == KIND_TANK {
+            let (fire_primary, fire_secondary) = profile.fire_in_transport(&rules.weapons);
+            let _ = battle.configure_rider(
+                id,
+                profile.ifv_mode,
+                profile.open_transport_weapon,
+                fire_primary,
+                fire_secondary,
+            );
+        }
+    }
+
+    fn rebind_gunner_for_elite(
+        &mut self,
+        battle: &mut Battle,
+        meta: &HashMap<u32, UnitMeta>,
+        rules: &Rules,
+        id: u32,
+    ) {
+        let Some(type_id) = meta.get(&id).and_then(|m| m.type_id.as_deref()) else {
+            return;
+        };
+        let Some(techno) = rules.get(type_id) else {
+            return;
+        };
+        let Some(profile) = rules.abilities(techno.index) else {
+            return;
+        };
+        if !profile.gunner || profile.gunner_elite_modes.is_empty() {
+            return;
+        }
+        self.push_gunner_modes(profile, true);
+        let _ = battle.configure_gunner(id, &self.gunner_scratch);
+    }
+
+    fn push_gunner_modes(&mut self, profile: &AbilityProfile, elite: bool) {
+        if self.gunner_scratch.capacity() < GUNNER_MODE_CAP {
+            self.gunner_scratch.reserve(GUNNER_MODE_CAP);
+        }
+        profile.gunner_mode_rows(elite, &mut self.gunner_scratch);
+    }
+
+    fn apply_open_topped_combat(&self, battle: &mut Battle, rules: &Rules) {
+        let c = &rules.general.combat;
+        battle.set_open_topped_combat(c.open_topped_damage_1000, c.open_topped_range_bonus_cells);
+    }
+
+    /// Push CombatDamage knobs into sim status / warhead clocks.
+    fn apply_combat_damage(&self, battle: &mut Battle, rules: &Rules) {
+        let c = &rules.general.combat;
+        battle.set_combat_damage(CombatDamage {
+            ivan_timed_delay: c.ivan_timed_delay,
+            ivan_damage: c.ivan_damage,
+            drain_money_frame_delay: c.drain_money_frame_delay,
+            drain_money_amount: c.drain_money_amount,
+            parasite_organic_period: 36,
+            condition_red_1000: 250,
+            condition_yellow_1000: 500,
+        });
+        if let Some(profile) = rules.warhead(&c.ivan_warhead) {
+            let mut verses = [1000; 11];
+            for (out, value) in verses.iter_mut().zip(&profile.verses) {
+                *out = *value;
+            }
+            battle.set_ivan_detonation(verses, profile.spread_256, profile.edge_1000);
+        }
+        // C4 overload verses when the named warhead exists.
+        if !c.c4_warhead.is_empty() {
+            if let Some(wh) = rules.warhead(&c.c4_warhead) {
+                let mut verses = [0i32; 11];
+                for (i, v) in wh.verses.iter().take(11).enumerate() {
+                    verses[i] = *v;
+                }
+                battle.set_overload_verses(verses);
+            }
+        }
+    }
+
+    /// Bind MakeInfantry type + duration so mutation births are not gated off.
+    /// Prefer AnimToInfantry[0] / BRUTE when present; duration uses a deterministic
+    /// stand-in until art frame counts are supplied by a later audio-visual bind.
+    fn apply_mutation_animation(&mut self, battle: &mut Battle, rules: &Rules) {
+        let type_id = mutation_infantry_id(rules);
+        let Some(techno) = type_id.and_then(|id| rules.get(id)) else {
+            self.mutation_type = 0;
+            self.mutation_duration = 0;
+            battle.set_mutation_animation(0, 0);
+            return;
+        };
+        if techno.kind != KIND_INFANTRY {
+            self.mutation_type = 0;
+            self.mutation_duration = 0;
+            battle.set_mutation_animation(0, 0);
+            return;
+        }
+        // Packed index + 1 so techno.index == 0 stays distinguishable from unset.
+        let packed = techno.index.saturating_add(1);
+        let duration = MUTATION_ANIM_TICKS;
+        self.mutation_type = packed;
+        self.mutation_duration = duration;
+        battle.set_mutation_animation(packed, duration);
+    }
+
+    fn sync_power_centers(
+        &mut self,
+        battle: &mut Battle,
+        meta: &HashMap<u32, UnitMeta>,
+        rules: Option<&Rules>,
+    ) {
+        self.centers.clear();
+        let Some(rules) = rules else {
+            battle.set_power_centers(&[]);
+            return;
+        };
+        let grid = self.grid_powered;
+        for unit in battle.units() {
+            if unit.hp <= 0 || unit.kind != KIND_BASE {
+                continue;
+            }
+            if self.centers.len() >= CENTER_CAP {
+                break;
+            }
+            let Some(tid) = meta.get(&unit.id).and_then(|m| m.type_id.as_deref()) else {
+                continue;
+            };
+            let Some(techno) = rules.get(tid) else {
+                continue;
+            };
+            let Some(profile) = rules.abilities(techno.index) else {
+                continue;
+            };
+            let name = profile.powers_unit.trim().to_ascii_lowercase();
+            if name.is_empty() {
+                continue;
+            }
+            let Some(&powers_key) = self.powers_lookup.get(&name) else {
+                continue;
+            };
+            if powers_key == 0 {
+                continue;
+            }
+            let ready = battle.buildup(unit.id).is_none();
+            // House grid + per-unit powered-offline latch (Tesla / gap siblings).
+            let powered = grid && !battle.is_power_offline(unit.id);
+            self.centers.push(PowerCenter {
+                building: unit.id,
+                powers_key,
+                ready,
+                powered,
+                warped: false,
+            });
+        }
+        battle.set_power_centers(&self.centers);
+    }
+}
+
+/// Prefer BRUTE (AnimToInfantry[0] fallback); else first organic infantry with Mutate death.
+fn mutation_infantry_id(rules: &Rules) -> Option<&str> {
+    if rules.get("BRUTE").is_some_and(|t| t.kind == KIND_INFANTRY) {
+        return Some("BRUTE");
+    }
+    for techno in rules.iter() {
+        if techno.kind != KIND_INFANTRY {
+            continue;
+        }
+        let id = techno.id.as_str();
+        if id.eq_ignore_ascii_case("BRUTE")
+            || id.eq_ignore_ascii_case("YBRUTE")
+            || id.eq_ignore_ascii_case("SBRUTE")
+        {
+            return Some(id);
+        }
+    }
+    None
+}
+
+fn globals_from_general(g: &General, rules: &Rules) -> AbilityGlobals {
+    let mut ag = AbilityGlobals::default();
+    ag.veteran = veteran_from(g.veteran);
+    ag.repair = repair_from(g.repair);
+    // CloakDelay stored as minutes trunc; convert to ticks (×900).
+    ag.cloak_delay_ticks = u16::try_from(u32::from(g.cloak_delay).saturating_mul(900).min(u32::from(u16::MAX)))
+        .unwrap_or(u16::MAX);
+    ag.condition_yellow_1000 = 500;
+    ag.condition_red_1000 = 250;
+    ag.disguise_blink_ticks = 0;
+    ag.crew = CrewTables {
+        allied_divisor: g.crew.allied_survivor_divisor,
+        soviet_divisor: g.crew.soviet_survivor_divisor,
+        third_divisor: g.crew.third_survivor_divisor,
+        allied_crew: type_index_of(rules, &g.crew.allied_crew),
+        soviet_crew: type_index_of(rules, &g.crew.soviet_crew),
+        third_crew: type_index_of(rules, &g.crew.third_crew),
+        engineer: type_index_of(rules, &g.engineer_type),
+    };
+    ag
+}
+
+fn veteran_from(v: VeteranGlobals) -> VeteranRules {
+    VeteranRules {
+        ratio_q16: v.ratio_q16,
+        combat_q16: v.combat_q16,
+        speed_q16: v.speed_q16,
+        sight_q16: v.sight_q16.max(Q16),
+        armor_q16: v.armor_q16,
+        rof_q16: v.rof_q16,
+        cap: v.cap,
+    }
+}
+
+fn repair_from(r: RepairGlobals) -> SimRepairGlobals {
+    SimRepairGlobals {
+        // Building / SelfHealing uses RepairRate; rules parse only U/I rates today.
+        // Fall back to u_repair_ticks for self-heal cadence when repair_rate absent.
+        self_heal_period: clamp_u32_u16(r.u_repair_ticks),
+        repair_step: r.repair_step,
+        repair_percent_1000: r.repair_percent_1000,
+        u_repair_period: clamp_u32_u16(r.u_repair_ticks),
+        i_repair_period: clamp_u32_u16(r.i_repair_ticks),
+        i_repair_step: r.i_repair_step,
+        reload_period: clamp_u32_u16(r.u_repair_ticks),
+    }
+}
+
+fn clamp_u32_u16(v: u32) -> u16 {
+    u16::try_from(v.min(u32::from(u16::MAX))).unwrap_or(u16::MAX)
+}
+
+fn type_index_of(rules: &Rules, name: &str) -> u16 {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return 0;
+    }
+    rules.get(trimmed).map(|t| t.index.saturating_add(1)).unwrap_or(0)
+}
+
+fn country_side_for_battle_side(
+    rules: &Rules,
+    side: u8,
+    player_faction: u8,
+    player_country: Option<&str>,
+) -> u8 {
+    // Side 0: explicit country id wins, else player faction → CountrySide.
+    if side == 0 {
+        if let Some(name) = player_country {
+            if let Some(country) = rules.country(name) {
+                return country.side as u8;
+            }
+        }
+        return crate::rules::faction_side(player_faction)
+            .unwrap_or(CountrySide::Gdi) as u8;
+    }
+    // Side 1: classic opposite of player faction (Allied↔Soviet); Yuri player → Allied foe.
+    if side == 1 {
+        let foe = match player_faction {
+            1 => 0u8,
+            _ => 1u8,
+        };
+        return crate::rules::faction_side(foe).unwrap_or(CountrySide::Nod) as u8;
+    }
+    // Remaining combatants use Third (Yuri) crew tables when present.
+    CountrySide::Third as u8
+}
+
+fn initial_veteran_level(
+    rules: &Rules,
+    techno: &Techno,
+    profile: &AbilityProfile,
+) -> VeteranLevel {
+    if rules.general.veteran.initial_veteran {
+        return VeteranLevel::Veteran;
+    }
+    // Country VeteranInfantry / VeteranUnits / VeteranAircraft lists.
+    let id = techno.id.as_str();
+    for country in rules.countries() {
+        let listed = match techno.kind {
+            KIND_INFANTRY => country.veteran_infantry.iter().any(|n| eq_type(n, id)),
+            KIND_TANK => {
+                country.veteran_units.iter().any(|n| eq_type(n, id))
+                    || country.veteran_aircraft.iter().any(|n| eq_type(n, id))
+            }
+            _ => false,
+        };
+        if listed && profile.trainable {
+            return VeteranLevel::Veteran;
+        }
+    }
+    VeteranLevel::None
+}
+
+fn eq_type(a: &str, b: &str) -> bool {
+    a.trim().eq_ignore_ascii_case(b.trim())
+}
+
+/// Public re-exports for session / HUD consumers.
+pub use rera21_sim::battle::HealthBand;
+
+/// Query helpers used by HUD / orders without holding SessionAbilities.
+pub fn unit_health_band(battle: &Battle, id: u32) -> Option<HealthBand> {
+    battle.ability_health_band(id)
+}
+
+pub fn unit_veteran_level(battle: &Battle, id: u32) -> Option<VeteranLevel> {
+    battle.veteran_level(id)
+}
+
+pub fn unit_cloaked(battle: &Battle, id: u32) -> bool {
+    battle.is_cloaked(id)
+}
+
+pub fn unit_disguised(battle: &Battle, id: u32) -> bool {
+    battle.is_disguised(id)
+}
+
+pub fn unit_power_offline(battle: &Battle, id: u32) -> bool {
+    battle.is_power_offline(id)
+}
+
+/// Kind→ability expectation matrix for reviewers (documentation as data).
+pub fn role_ability_matrix() -> &'static [(u8, &'static str)] {
+    &[
+        (KIND_INFANTRY, "veteran,self_heal,cloak,disguise,mutation,crew_no,health_band"),
+        (KIND_TANK, "veteran,self_heal,cloak,disguise,powered_unit,crew_yes,health_band"),
+        (KIND_BASE, "auto_repair,dock_repair,power_center,overpower,crew_yes,health_band"),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rules::Sections;
+    use rera21_sim::battle::{
+        SIDE_ENEMY, SIDE_PLAYER, TARGETS_ALL, Unit, UnitSpec, default_hp,
+    };
+    use std::collections::HashMap;
+
+    fn sections(entries: &[(&str, &[(&str, &str)])]) -> Sections {
+        let mut map = Sections::new();
+        for (name, pairs) in entries {
+            map.insert(
+                (*name).to_string(),
+                pairs
+                    .iter()
+                    .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                    .collect(),
+            );
+        }
+        map
+    }
+
+    fn open_map(w: i32, h: i32) -> Vec<bool> {
+        vec![false; (w * h) as usize]
+    }
+
+    fn meta(id: u32, type_id: &str) -> (u32, UnitMeta) {
+        (
+            id,
+            UnitMeta {
+                type_id: Some(type_id.to_string()),
+                max_hp: None,
+                sight: None,
+            },
+        )
+    }
+
+    fn armed(damage: i32, range_cells: i32, rof: u16) -> UnitSpec {
+        UnitSpec {
+            max_hp: 200,
+            targets: TARGETS_ALL,
+            range_256: range_cells.saturating_mul(256),
+            damage,
+            rof,
+            speed: 4,
+            armor: 0,
+            verses: [1000; 11],
+            secondary: None,
+        }
+    }
+
+    #[test]
+    fn rules_to_gunner_rider_elite_fire_and_score_flags() {
+        let ini = sections(&[
+            ("VehicleTypes", &[("0", "FV"), ("1", "MTNK")]),
+            ("InfantryTypes", &[("0", "E1")]),
+            (
+                "FV",
+                &[
+                    ("Strength", "200"),
+                    ("Speed", "6"),
+                    ("Gunner", "yes"),
+                    ("WeaponCount", "2"),
+                    ("Weapon1", "Rocket"),
+                    ("Weapon2", "MachineGun"),
+                    ("EliteWeapon2", "EliteMG"),
+                    ("OpenTopped", "yes"),
+                    ("Passengers", "1"),
+                    ("Size", "1"),
+                    ("SizeLimit", "1"),
+                    ("Primary", "Rocket"),
+                    ("Trainable", "yes"),
+                    ("BerserkFriendly", "yes"),
+                    ("DontScore", "yes"),
+                ],
+            ),
+            (
+                "E1",
+                &[
+                    ("Strength", "125"),
+                    ("Speed", "4"),
+                    ("IFVMode", "1"),
+                    ("OpenTransportWeapon", "-1"),
+                    ("Primary", "M1Carbine"),
+                    ("ElitePrimary", "EliteCarbine"),
+                    ("Trainable", "yes"),
+                ],
+            ),
+            (
+                "MTNK",
+                &[
+                    ("Strength", "300"),
+                    ("Speed", "4"),
+                    ("Primary", "TankGun"),
+                    ("ElitePrimary", "EliteTank"),
+                    ("Trainable", "yes"),
+                    ("Cost", "100"),
+                ],
+            ),
+            (
+                "Rocket",
+                &[("Damage", "10"), ("Range", "5"), ("ROF", "8"), ("Warhead", "HE")],
+            ),
+            (
+                "MachineGun",
+                &[("Damage", "25"), ("Range", "4"), ("ROF", "6"), ("Warhead", "SA")],
+            ),
+            (
+                "EliteMG",
+                &[("Damage", "40"), ("Range", "5"), ("ROF", "5"), ("Warhead", "SA")],
+            ),
+            (
+                "M1Carbine",
+                &[
+                    ("Damage", "20"),
+                    ("Range", "4"),
+                    ("ROF", "5"),
+                    ("Warhead", "SA"),
+                    ("FireInTransport", "yes"),
+                ],
+            ),
+            (
+                "EliteCarbine",
+                &[("Damage", "35"), ("Range", "5"), ("ROF", "4"), ("Warhead", "SA")],
+            ),
+            (
+                "TankGun",
+                &[("Damage", "30"), ("Range", "5"), ("ROF", "10"), ("Warhead", "HE")],
+            ),
+            (
+                "EliteTank",
+                &[("Damage", "55"), ("Range", "6"), ("ROF", "8"), ("Warhead", "HE")],
+            ),
+            (
+                "HE",
+                &[("Verses", "100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%")],
+            ),
+            (
+                "SA",
+                &[("Verses", "100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%")],
+            ),
+        ]);
+        let rules = Rules::new(&ini);
+        let mut battle = Battle::new(
+            10,
+            4,
+            vec![
+                Unit {
+                    id: 1,
+                    side: SIDE_PLAYER,
+                    x: 1,
+                    y: 1,
+                    hp: default_hp(KIND_INFANTRY),
+                    kind: KIND_INFANTRY,
+                },
+                Unit {
+                    id: 3,
+                    side: SIDE_PLAYER,
+                    x: 1,
+                    y: 2,
+                    hp: 200,
+                    kind: KIND_TANK,
+                },
+                Unit {
+                    id: 5,
+                    side: SIDE_PLAYER,
+                    x: 4,
+                    y: 1,
+                    hp: 300,
+                    kind: KIND_TANK,
+                },
+                Unit {
+                    id: 9,
+                    side: SIDE_ENEMY,
+                    x: 6,
+                    y: 2,
+                    // Keep the target in the roster for both damage observations.
+                    hp: 1000,
+                    kind: KIND_INFANTRY,
+                },
+            ],
+            open_map(10, 4),
+        );
+        battle.set_campaign(true);
+        assert!(battle.configure(1, armed(20, 4, 5)));
+        assert!(battle.configure(3, armed(10, 5, 8)));
+        assert!(battle.configure(5, armed(30, 5, 10)));
+        assert!(battle.configure_lift(3, 1, 1, 1));
+
+        let mut meta_map = HashMap::new();
+        meta_map.insert(meta(1, "E1").0, meta(1, "E1").1);
+        meta_map.insert(meta(3, "FV").0, meta(3, "FV").1);
+        meta_map.insert(meta(5, "MTNK").0, meta(5, "MTNK").1);
+        meta_map.insert(meta(9, "E1").0, meta(9, "E1").1);
+
+        let mut session = SessionAbilities::new_with_context(
+            Some(&rules),
+            &mut battle,
+            &meta_map,
+            0,
+            None,
+            true,
+        );
+        assert!(session.bind_unit(&mut battle, &meta_map, Some(&rules), 1, SIDE_PLAYER));
+        assert!(session.bind_unit(&mut battle, &meta_map, Some(&rules), 3, SIDE_PLAYER));
+        assert!(session.bind_unit(&mut battle, &meta_map, Some(&rules), 5, SIDE_PLAYER));
+        assert!(session.bind_unit(&mut battle, &meta_map, Some(&rules), 9, SIDE_ENEMY));
+
+        // BerserkFriendly / DontScore come from rules, not hard-coded false.
+        let fv = rules.get("FV").unwrap();
+        let fv_ab = rules.abilities(fv.index).unwrap();
+        assert!(fv_ab.berserk_friendly);
+        assert!(fv_ab.dont_score);
+        assert!(battle.is_gunner(3));
+        assert!(battle.is_open_topped(3));
+
+        // Board GI → IFVMode=1 swaps host to MachineGun (damage 25).
+        assert!(battle.board(&[(1, 1)], 3, 1, 1));
+        let enemy_hp = |b: &Battle| b.units().iter().find(|u| u.id == 9).map(|u| u.hp).unwrap();
+        let before_mg = enemy_hp(&battle);
+        battle.attack(&[3], 9);
+        let mut mg_hit = false;
+        for _ in 0..48 {
+            battle.tick();
+            if battle.shots().iter().any(|s| s.from == 3) {
+                mg_hit = true;
+                break;
+            }
+        }
+        assert!(mg_hit, "IFV with boarded GI must fire");
+        let after_mg = enemy_hp(&battle);
+        assert!(
+            before_mg - after_mg >= 20,
+            "IFVMode=1 MachineGun (25) must land harder than empty Rocket (10); delta={}",
+            before_mg - after_mg
+        );
+
+        // Promote tank → ElitePrimary (55) then fire.
+        assert!(battle.abilities_promote(5, 2));
+        assert_eq!(battle.veteran_level(5), Some(VeteranLevel::Elite));
+        let before_elite = enemy_hp(&battle);
+        battle.attack(&[5], 9);
+        let mut elite_hit = false;
+        for _ in 0..48 {
+            battle.tick();
+            if battle.shots().iter().any(|s| s.from == 5) {
+                elite_hit = true;
+                break;
+            }
+        }
+        assert!(elite_hit, "elite-armed tank must fire");
+        let after_elite = enemy_hp(&battle);
+        assert!(
+            before_elite - after_elite >= 50,
+            "ElitePrimary TankGun (55) must apply; delta={}",
+            before_elite - after_elite
+        );
+
+        // DontScore IFV kill awards no XP.
+        assert!(
+            !battle.abilities_award_kill(5, 3),
+            "DontScore victim must not grant XP"
+        );
+
+        // Elite IFV mode table rebind after host promote.
+        assert!(battle.abilities_promote(3, 2));
+        session.settle_after_sim(&mut battle, &meta_map, Some(&rules), true);
+        assert!(battle.is_gunner(3));
+    }
+}

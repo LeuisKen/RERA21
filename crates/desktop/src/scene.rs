@@ -3,6 +3,7 @@
 //! HUD / right panel are drawn by the caller after this function returns.
 
 mod door;
+mod hazards;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
@@ -50,12 +51,10 @@ const ARC_SHELL: [u8; 4] = [232, 208, 144, 255];
 const HOMING: [u8; 4] = [180, 220, 255, 255];
 const HIT_RING: [u8; 4] = [255, 200, 80, 255];
 const HIT_CORE: [u8; 4] = [255, 140, 60, 255];
-const MOVE_OK: [u8; 4] = [80, 220, 120, 255];
-const MOVE_ATTACK: [u8; 4] = [255, 180, 60, 255];
 const PLACE_OK: [u8; 4] = [80, 220, 120, 200];
 const PLACE_BAD: [u8; 4] = [220, 70, 70, 200];
 
-/// Draw terrain → decor → fog → units → combat FX → move/place hints → marquee.
+/// Draw the world below shroud, then placement hints and the selection marquee.
 /// Does not paint the right-hand HUD strip.
 /// `session` supplies per-visible-vehicle turret yaw; `None` keeps body-only sprites.
 #[allow(clippy::too_many_arguments)]
@@ -71,21 +70,28 @@ pub fn draw(
     decor: &Decor,
     fog: &mut Fog,
     session: Option<&BattleSession>,
-) {
-    land.draw(c, cam);
-    decor.draw(c, land, cam, state);
-    fog.draw(c, land, cam, state);
+) -> Option<u32> {
+    decor.draw_lit(c, land, cam, state, crate::lighting::FrameLight::new(session));
 
     let Some(snap) = Snapshot::from(state) else {
+        decor.draw_lights(c, land, cam, Some(state));
+        fog.draw(c, land, cam, state);
         draw_cursors(c, land, state, input, cam, &[], session);
         draw_marquee(c, input.drag);
-        return;
+        return None;
     };
 
-    draw_units(c, lib, art, &snap, input, poses, session);
+    let hover = draw_units(c, lib, art, &snap, input, poses, session, land);
+    // Living buildings sync lamps here (create / destroy / sell); map posts stay static.
+    decor.draw_lights(c, land, cam, Some(state));
     draw_combat_fx(c, land, cam, &snap);
+    if let Some(s) = session {
+        hazards::draw_charges(c, lib, art, &snap, poses, s);
+    }
+    fog.draw(c, land, cam, state);
     draw_cursors(c, land, state, input, cam, snap.units, session);
     draw_marquee(c, input.drag);
+    hover
 }
 
 struct Snapshot<'a> {
@@ -123,7 +129,9 @@ fn draw_units(
     input: &Input,
     poses: &[Pose],
     session: Option<&BattleSession>,
-) {
+    land: &Terrain,
+) -> Option<u32> {
+    let light = crate::lighting::FrameLight::new(session);
     let mut order: Vec<usize> = (0..poses.len()).collect();
     order.sort_by(|&a, &b| depth_ord(&poses[a], &poses[b]));
 
@@ -149,8 +157,8 @@ fn draw_units(
         let damaged = art.building_damaged(unit.hp, unit_hp_max(unit));
         if let Some((img, ox, oy)) = art.building_bib(lib, type_id, unit.side, damaged) {
             // Independent bib ox/oy from Art — same pose foot as the body.
-            // Bib pads stay unlit; target-click highlight is body-only.
-            c.blit(img, pose.x + ox, pose.y + oy);
+            // Bib pads share the terrain exposure, without target-click highlight.
+            c.blit_gain(img, pose.x + ox, pose.y + oy, light.body(land,unit, 0));
         }
         if let Some(session) = session {
             door::plan_factory_door(
@@ -200,6 +208,7 @@ fn draw_units(
                         lib,
                         art,
                         door::DoorBlit {
+                            land,
                             units: snap.units,
                             poses,
                             session,
@@ -219,7 +228,14 @@ fn draw_units(
             {
                 // Sprite already embeds soft shadow + real shape for SHP/VXL.
                 // Target-click flash lights body pixels only (shadows untouched).
-                c.blit_flash(img, pose.x + ox, pose.y + oy, pose.flash_q8);
+                c.blit_gain(img, pose.x + ox, pose.y + oy, light.body(land,unit, pose.flash_q8));
+                if unit.kind==KIND_VEHICLE {
+                    if let Some(age)=session.and_then(|s|s.miner_view(unit.id)).and_then(|m|m.gathering) {
+                        let (face, yaw)=unit_body_facing(session,unit,&pose);
+                        let yaw=yaw.unwrap_or_else(||u16::from((8-face%8)%8)*45*32);
+                        art.draw_harvest(c,(pose.x,pose.y),yaw,age);
+                    }
+                }
                 drew = true;
             } else {
                 note_missing(&type_id);
@@ -259,8 +275,14 @@ fn draw_units(
         } else {
             art.pips
                 .draw_unit(c, (pose.x, pose.y), unit.kind, health, selected);
+            if unit.kind==KIND_VEHICLE {
+                if let Some(mine)=session.and_then(|s|s.miner_view(unit.id)) {
+                    art.pips.draw_resources(c,(pose.x,pose.y),mine);
+                }
+            }
         }
     }
+    hover_id
 }
 
 /// Infantry / vehicle: fixed [`UNIT_VIEW_PAD`]. Buildings expand by foundation.
@@ -331,7 +353,7 @@ fn pick_hover_id(
         let Some(unit) = unit_by_id(units, pose.id) else {
             continue;
         };
-        if !hoverable_unit(unit) || !unit_in_view(unit, pose.x, pose.y, art) {
+        if !(hoverable_unit(unit) || (unit.side == 3 && unit.kind == KIND_BASE && unit.hp > 0)) || !unit_in_view(unit, pose.x, pose.y, art) {
             continue;
         }
         let type_id = unit_type_id(unit);
@@ -364,9 +386,8 @@ fn unit_turret_yaw(session: Option<&BattleSession>, unit: &UnitDto) -> Option<u1
 
 /// Body facing + optional VXL chassis yaw for draw/hover (one session query).
 ///
-/// Only infantry / vehicles with a session scripted overlay override `pose.facing`.
-/// Move clears that overlay in sim, so ordinary travel keeps motion facing.
-/// Vehicles keep absolute `chassis_yaw32` for VXL; SHP still uses the 8-way facing.
+/// Vehicle drive turns start while the unit still occupies the previous cell.
+/// Infantry walk sequences follow displacement unless a script directs them.
 fn unit_body_facing(
     session: Option<&BattleSession>,
     unit: &UnitDto,
@@ -376,7 +397,9 @@ fn unit_body_facing(
         unit.kind,
         pose.facing,
         session.and_then(|s| {
-            if unit.kind == KIND_INFANTRY || unit.kind == KIND_VEHICLE {
+            if unit.kind == KIND_VEHICLE {
+                s.body_yaw32(unit.id)
+            } else if unit.kind == KIND_INFANTRY {
                 s.scripted_body_yaw32(unit.id)
             } else {
                 None
@@ -385,8 +408,7 @@ fn unit_body_facing(
     )
 }
 
-/// Pure facing resolve for tests — `scripted_yaw32` already visibility-gated.
-/// Returns `(facing8, chassis_yaw32)`; chassis is `Some` only for scripted vehicles.
+/// Return the SHP octant and optional visibility-filtered VXL chassis angle.
 fn resolve_body_facing(
     kind: u8,
     pose_facing: u8,
@@ -495,7 +517,7 @@ fn unit_sprite<'a>(
         }
         // Construction-yard ProductionAnim path — unchanged when doors unavailable.
         let delivery = unit_delivery_elapsed(session, unit);
-        return art.building_sprite(lib, type_id, unit.side, tick, buildup, damaged, delivery);
+        return art.building_sprite(lib, type_id, unit.side, tick, buildup, damaged, delivery, pose.occupied);
     }
     let turret_yaw = unit_turret_yaw(session, unit);
     let (facing, chassis_yaw32) = unit_body_facing(session, unit, pose);
@@ -503,9 +525,11 @@ fn unit_sprite<'a>(
     let panicked = infantry_move_panicked(session, unit, pose);
     // Deploy / undeploy age: infantry + session only; includes undeploy (deployed=false).
     let stance = unit_infantry_stance(session, unit);
+    let unloading=unit.kind==KIND_VEHICLE && session.and_then(|s|s.miner_view(unit.id)).is_some_and(|v|v.unloading);
+    let alternate=unloading.then(||art.unloading_class(lib,type_id)).flatten();
     art.sprite_pose(
         lib,
-        type_id,
+        alternate.as_deref().unwrap_or(type_id),
         SpritePose {
             kind: unit.kind,
             side: unit.side,
@@ -515,6 +539,7 @@ fn unit_sprite<'a>(
             chassis_yaw32,
             panicked,
             stance,
+            idle: (unit.kind == KIND_INFANTRY && pose.frame == 0 && pose.idle_ticks > 0).then_some((unit.id,pose.idle_ticks)),
         },
     )
 }
@@ -629,26 +654,12 @@ fn draw_cursors(
                 }
             }
         }
-        // TODO(compat): Para / DominateMini cursor art not wired yet. Support
-        // targeting temporarily reuses the AttackMove cell outline (MOVE_ATTACK)
-        // as a drop-point indicator only — replace with stock Para pointer frames
-        // when those resources are available; do not invent new cursor art here.
-        Mode::Support(_) => {
-            draw_iso_cell(c, land, cam, cx, cy, MOVE_ATTACK, false);
-        }
-        Mode::AttackMove if !input.selected.is_empty() => {
-            draw_iso_cell(c, land, cam, cx, cy, MOVE_ATTACK, false);
-        }
-        Mode::Normal if selection_has_mobile(&input.selected, units) => {
-            // Move-order ground cursor only while mobile troops are selected.
-            draw_iso_cell(c, land, cam, cx, cy, MOVE_OK, false);
-        }
         _ => {}
     }
 }
 
 /// Living own infantry/vehicle in selection — buildings alone never show a move ghost.
-fn selection_has_mobile(selected: &[u32], units: &[UnitDto]) -> bool {
+pub(crate) fn selection_has_mobile(selected: &[u32], units: &[UnitDto]) -> bool {
     selected.iter().any(|&id| {
         unit_by_id(units, id).is_some_and(|u| {
             u.side == SIDE_PLAYER && u.hp > 0 && (u.kind == KIND_INFANTRY || u.kind == KIND_VEHICLE)
@@ -781,7 +792,12 @@ fn place_allowed(
             }
         }
     }
-    adjacent_to_own(units, catalog, session, x, y, spec.w, spec.h, spec.adjacent)
+    // Live session shares factory BaseNormal / ally-build adjacency; DTO fallback otherwise.
+    if let Some(session) = session {
+        session.placement_adjacent(x, y, spec.w, spec.h, spec.adjacent)
+    } else {
+        adjacent_to_own(units, catalog, None, x, y, spec.w, spec.h, spec.adjacent)
+    }
 }
 
 fn catalog_slice(state: &BattleResponse) -> &[Card] {
@@ -895,7 +911,8 @@ fn cell_occupied(
     false
 }
 
-/// Own living buildings within Chebyshev `adjacent` (match factory::rects_within).
+/// Own living buildings within place reach (match factory naval::rects_within).
+/// DTO-only path: no BaseNormal / ally-build (those need a live session).
 #[allow(clippy::too_many_arguments)] // units/catalog/session + rect + adjacent
 fn adjacent_to_own(
     units: &[UnitDto],
@@ -954,7 +971,8 @@ fn is_construction_yard(type_id: &str) -> bool {
     )
 }
 
-/// Foundations within Chebyshev `adjacent` (1..=64); `adjacent <= 0` never matches.
+/// Place reach matching match factory naval::rects_within (inclusive far bound
+/// `origin + size + Adjacent`; Chebyshev distance `<= adjacent + 1`).
 fn rects_within(
     (ax, ay, aw, ah): (i32, i32, i32, i32),
     (bx, by, bw, bh): (i32, i32, i32, i32),
@@ -963,19 +981,29 @@ fn rects_within(
     if adjacent <= 0 {
         return false;
     }
-    let a_x1 = ax.saturating_sub(adjacent);
-    let a_y1 = ay.saturating_sub(adjacent);
-    let a_x2 = ax
-        .saturating_add(aw)
-        .saturating_add(adjacent.saturating_sub(1));
-    let a_y2 = ay
-        .saturating_add(ah)
-        .saturating_add(adjacent.saturating_sub(1));
-    let b_x1 = bx;
-    let b_y1 = by;
+    let aw = aw.max(1);
+    let ah = ah.max(1);
+    let bw = bw.max(1);
+    let bh = bh.max(1);
+    let a_x2 = ax.saturating_add(aw.saturating_sub(1));
+    let a_y2 = ay.saturating_add(ah.saturating_sub(1));
     let b_x2 = bx.saturating_add(bw.saturating_sub(1));
     let b_y2 = by.saturating_add(bh.saturating_sub(1));
-    a_x1 <= b_x2 && b_x1 <= a_x2 && a_y1 <= b_y2 && b_y1 <= a_y2
+    let dx = if ax > b_x2 {
+        ax.saturating_sub(b_x2)
+    } else if bx > a_x2 {
+        bx.saturating_sub(a_x2)
+    } else {
+        0
+    };
+    let dy = if ay > b_y2 {
+        ay.saturating_sub(b_y2)
+    } else if by > a_y2 {
+        by.saturating_sub(a_y2)
+    } else {
+        0
+    };
+    dx.max(dy) <= adjacent.saturating_add(1)
 }
 
 fn draw_iso_cell(
@@ -1306,6 +1334,8 @@ mod tests {
                 facing: 0,
                 frame: 0,
                 flash_q8: 0,
+                idle_ticks: 0,
+                occupied: false,
             },
             Pose {
                 id: 1,
@@ -1314,6 +1344,8 @@ mod tests {
                 facing: 0,
                 frame: 0,
                 flash_q8: 0,
+                idle_ticks: 0,
+                occupied: false,
             },
             Pose {
                 id: 3,
@@ -1322,6 +1354,8 @@ mod tests {
                 facing: 0,
                 frame: 0,
                 flash_q8: 0,
+                idle_ticks: 0,
+                occupied: false,
             },
         ];
         poses.sort_by(depth_ord);
@@ -1445,6 +1479,9 @@ mod tests {
         assert!(!adjacent_to_own(&units, &catalog, None, 5, 2, 2, 2, 0));
         assert!(rects_within((0, 0, 2, 2), (2, 0, 2, 2), 1));
         assert!(!rects_within((0, 0, 1, 1), (3, 3, 1, 1), 1));
+        // 4×4@(10,10) Adjacent=2 → (16,16) ok, (17,10) out.
+        assert!(rects_within((16, 16, 1, 1), (10, 10, 4, 4), 2));
+        assert!(!rects_within((17, 10, 1, 1), (10, 10, 4, 4), 2));
     }
 
     #[test]
@@ -1589,6 +1626,8 @@ mod tests {
             facing: travel,
             frame: 0,
             flash_q8: 0,
+            idle_ticks: 0,
+            occupied: false,
         };
         let infantry = unit(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0, "E1");
         assert_eq!(unit_body_facing(None, &infantry, &pose), (travel, None));
@@ -1635,6 +1674,8 @@ mod tests {
             facing: 2,
             frame: 0,
             flash_q8: 0,
+            idle_ticks: 0,
+            occupied: false,
         };
         let walk = Pose {
             id: 1,
@@ -1643,6 +1684,8 @@ mod tests {
             facing: 2,
             frame: 3,
             flash_q8: 0,
+            idle_ticks: 0,
+            occupied: false,
         };
         let infantry = unit(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0, "E1");
         let vehicle = unit(2, SIDE_PLAYER, KIND_VEHICLE, 0, 0, "MTNK");
@@ -1882,58 +1925,17 @@ mod tests {
     }
 
     #[test]
-    fn support_targeting_reuses_attack_move_cell_tint() {
-        // Production draw_cursors pixels: Support drop hint == AttackMove tint.
-        // TODO(compat): still the temporary MOVE_ATTACK outline until Para cursor
-        // resources exist — this asserts the current stand-in, not final art.
+    fn orders_do_not_paint_a_placement_cell() {
         let land = crate::terrain::test_terrain_with_map(8, 8, [0, 0, 8, 8], vec![(2, 2, 0, 13)]);
         let state = state_with(vec![], vec![]);
-        let cam = (0, 0);
-        let (wx, wy) = land.world(2, 2);
-        let hover = world_to_screen(cam, (wx, wy));
-        assert_eq!(land.pick(wx, wy), Some((2, 2)));
-
-        let mut input = Input::default();
-        input.hover = hover;
-        input.mode = Mode::Support("ParaDrop".into());
-        let mut support_canvas = Canvas::new();
-        support_canvas.clear([0, 0, 0, 255]);
-        draw_cursors(&mut support_canvas, &land, &state, &input, cam, &[], None);
-
-        input.mode = Mode::AttackMove;
-        input.selected = vec![1];
-        let mut attack_canvas = Canvas::new();
-        attack_canvas.clear([0, 0, 0, 255]);
-        draw_cursors(&mut attack_canvas, &land, &state, &input, cam, &[], None);
-        assert_eq!(
-            support_canvas.pixels, attack_canvas.pixels,
-            "Support drop hint must match AttackMove cell tint pixels"
-        );
-        assert!(
-            support_canvas
-                .pixels
-                .chunks_exact(4)
-                .any(|px| px == MOVE_ATTACK.as_slice()),
-            "Support draw_cursors must paint MOVE_ATTACK"
-        );
-
-        // Normal move ghost uses MOVE_OK and must differ when a mobile is selected.
-        input.mode = Mode::Normal;
         let units = [unit(1, SIDE_PLAYER, KIND_INFANTRY, 2, 2, "E1")];
-        let mut normal_canvas = Canvas::new();
-        normal_canvas.clear([0, 0, 0, 255]);
-        draw_cursors(&mut normal_canvas, &land, &state, &input, cam, &units, None);
-        assert_ne!(
-            support_canvas.pixels, normal_canvas.pixels,
-            "Support tint must not equal Normal move ghost"
-        );
-        assert!(
-            normal_canvas
-                .pixels
-                .chunks_exact(4)
-                .any(|px| px == MOVE_OK.as_slice()),
-            "Normal mobile selection paints MOVE_OK"
-        );
+        let mut c=Canvas::new();
+        let before=c.pixels.clone();
+        for mode in [Mode::Normal, Mode::Support("ParaDrop".into()), Mode::AttackMove] {
+            let mut input=Input::default(); input.mode=mode; input.selected=vec![1]; input.hover=world_to_screen((0,0),land.world(2,2));
+            draw_cursors(&mut c,&land,&state,&input,(0,0),&units,None);
+            assert_eq!(c.pixels,before);
+        }
     }
 
     #[test]
@@ -2167,6 +2169,8 @@ mod tests {
             facing: 2,
             frame: 0,
             flash_q8: 0,
+            idle_ticks: 0,
+            occupied: false,
         };
         // No session: no turret / chassis leak; travel facing only.
         assert_eq!(unit_turret_yaw(None, &vehicle), None);
@@ -2345,6 +2349,8 @@ mod tests {
             facing: 0,
             frame: 0,
             flash_q8: 128,
+            idle_ticks: 0,
+            occupied: false,
         };
         assert!(
             !unit_near_view(flash_pose.x, flash_pose.y),
@@ -2372,6 +2378,8 @@ mod tests {
             facing: 0,
             frame: 0,
             flash_q8: 0,
+            idle_ticks: 0,
+            occupied: false,
         }];
         let mut tank = unit(9, SIDE_PLAYER, KIND_VEHICLE, 0, 0, "MTNK");
         tank.hp = 240;

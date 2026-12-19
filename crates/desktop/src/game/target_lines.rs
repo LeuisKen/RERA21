@@ -5,7 +5,9 @@
 //!
 //! After a successful explicit Move, destinations are remembered by stable id so
 //! the last adjacent stride can still paint while the sim has already gone Idle
-//! but the footpoint is still interpolating.
+//! but the footpoint is still interpolating. Each successful Move also bumps the
+//! show window so rapid destination changes (including re-clicks of the same
+//! cell) refresh green lines without waiting for a selection change.
 
 use crate::canvas::Canvas;
 use crate::motion::Pose;
@@ -53,6 +55,8 @@ pub(super) struct TargetLines {
     orders: Vec<(u32, OrderTarget)>,
     /// Explicit Move cells recorded after a successful `Request::Move`, keyed by id.
     confirmed: Vec<(u32, i32, i32)>,
+    /// Set by [`Self::remember_moves`]; next draw restarts the wall-clock window.
+    bump: bool,
     /// Reused segment list for the current frame (avoids per-frame alloc).
     scratch: Vec<Seg>,
     /// Reused order snapshot while comparing against [`Self::orders`].
@@ -65,12 +69,21 @@ impl TargetLines {
     /// Record real `player_order_target` Move cells right after a successful Move.
     ///
     /// Does not guess the click cell. Units that did not receive a Move are dropped.
+    /// Marks [`Self::bump`] when any Move cell is stored so the next draw restarts
+    /// the show window even if the resolved target cell is unchanged.
     pub(super) fn remember_moves(&mut self, session: &BattleSession, ids: &[u32]) {
+        let mut stored = false;
         for &id in ids {
             match session.player_order_target(id) {
-                Some(OrderTarget::Move { x, y }) => upsert_confirmed(&mut self.confirmed, id, x, y),
+                Some(OrderTarget::Move { x, y }) => {
+                    upsert_confirmed(&mut self.confirmed, id, x, y);
+                    stored = true;
+                }
                 _ => remove_confirmed(&mut self.confirmed, id),
             }
+        }
+        if stored {
+            self.bump = true;
         }
     }
 
@@ -151,6 +164,7 @@ impl TargetLines {
         // Stable id order so multi-select compare is independent of click order.
         self.next_orders.sort_unstable_by_key(|(id, _)| *id);
 
+        let force = std::mem::take(&mut self.bump);
         sync_timer(
             &mut self.show_start,
             &mut self.selection,
@@ -158,6 +172,7 @@ impl TargetLines {
             selected,
             &self.next_orders,
             now,
+            force,
         );
 
         if !is_showing(self.show_start, now) {
@@ -247,11 +262,19 @@ fn sync_timer(
     selected: &[u32],
     orders: &[(u32, OrderTarget)],
     now: Instant,
+    force: bool,
 ) {
     let selection_changed = prev_selection.as_slice() != selected;
     if selection_changed {
         prev_selection.clear();
         prev_selection.extend_from_slice(selected);
+        prev_orders.clear();
+        prev_orders.extend_from_slice(orders);
+        *show_start = if orders.is_empty() { None } else { Some(now) };
+        return;
+    }
+
+    if force {
         prev_orders.clear();
         prev_orders.extend_from_slice(orders);
         *show_start = if orders.is_empty() { None } else { Some(now) };
@@ -486,6 +509,7 @@ mod tests {
             &selected,
             &active,
             now,
+            false,
         );
         assert_eq!(show, Some(now));
 
@@ -498,6 +522,7 @@ mod tests {
             &selected,
             &active,
             later,
+            false,
         );
         assert_eq!(show, Some(now));
         assert!(is_showing(show, later));
@@ -511,6 +536,7 @@ mod tests {
             &selected,
             &moved,
             refresh,
+            false,
         );
         assert_eq!(show, Some(refresh));
 
@@ -523,6 +549,7 @@ mod tests {
             &selected,
             &[],
             cleared,
+            false,
         );
         assert_eq!(show, None);
         assert!(orders.is_empty());
@@ -535,6 +562,7 @@ mod tests {
             &selected,
             &active,
             cleared,
+            false,
         );
         assert_eq!(show, Some(cleared));
         sync_timer(
@@ -544,9 +572,58 @@ mod tests {
             &[],
             &[],
             cleared + Duration::from_millis(10),
+            false,
         );
         assert_eq!(show, None);
         assert!(selection.is_empty());
+    }
+
+    #[test]
+    fn force_bump_restarts_same_destination_window() {
+        let now = Instant::now();
+        let mut show = None;
+        let mut selection = Vec::new();
+        let mut orders = Vec::new();
+        let selected = [1u32];
+        let active = [(1u32, OrderTarget::Move { x: 4, y: 2 })];
+        sync_timer(
+            &mut show,
+            &mut selection,
+            &mut orders,
+            &selected,
+            &active,
+            now,
+            false,
+        );
+        assert_eq!(show, Some(now));
+
+        // Same resolved cell after the window expired: without force, stay dark.
+        let expired = now + Duration::from_millis(1200);
+        sync_timer(
+            &mut show,
+            &mut selection,
+            &mut orders,
+            &selected,
+            &active,
+            expired,
+            false,
+        );
+        assert_eq!(show, Some(now));
+        assert!(!is_showing(show, expired));
+
+        // Explicit Move bump (remember_moves) restarts even when the cell matches.
+        let bumped = expired + Duration::from_millis(50);
+        sync_timer(
+            &mut show,
+            &mut selection,
+            &mut orders,
+            &selected,
+            &active,
+            bumped,
+            true,
+        );
+        assert_eq!(show, Some(bumped));
+        assert!(is_showing(show, bumped));
     }
 
     #[test]
@@ -568,6 +645,7 @@ mod tests {
             &selected,
             &both,
             now,
+            false,
         );
         assert_eq!(show, Some(now));
 
@@ -584,6 +662,7 @@ mod tests {
             &selected,
             &reduced,
             later,
+            false,
         );
         assert_eq!(show, Some(now));
         assert_eq!(orders, reduced);
@@ -602,9 +681,11 @@ mod tests {
             &selected,
             &with_new,
             refreshed,
+            false,
         );
         assert_eq!(show, Some(refreshed));
     }
+
 
     #[test]
     fn adjacent_last_step_trails_only_while_stride_and_pose_lag() {
@@ -762,6 +843,8 @@ mod tests {
                 facing: 0,
                 frame: 0,
                 flash_q8: 0,
+                idle_ticks: 0,
+                occupied: false,
             },
             Pose {
                 id: 5,
@@ -770,6 +853,8 @@ mod tests {
                 facing: 0,
                 frame: 0,
                 flash_q8: 0,
+                idle_ticks: 0,
+                occupied: false,
             },
             Pose {
                 id: 9,
@@ -778,6 +863,8 @@ mod tests {
                 facing: 0,
                 frame: 0,
                 flash_q8: 0,
+                idle_ticks: 0,
+                occupied: false,
             },
         ];
         assert_eq!(pose_xy(&poses, 5), Some((30, 40)));

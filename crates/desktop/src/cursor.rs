@@ -1,0 +1,136 @@
+//! Cursor frames from the mounted player archive, in logical canvas pixels.
+use crate::{
+    canvas::{Canvas, Image},
+    library::Library,
+};
+use rera21_assets::{pal::Palette, shp::Shp};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Icon {
+    #[default]
+    Arrow,
+    Scroll(u8, bool),
+    Select,
+    Move,
+    Blocked,
+    Attack,
+    Enter,
+    Deploy,
+    Sell(bool),
+    Repair(bool),
+    AttackMove,
+    Support,
+}
+
+impl Icon {
+    fn frames(self) -> (usize, usize) {
+        match self {
+            Self::Arrow => (0, 1),
+            Self::Scroll(direction, stopped) => {
+                ((if stopped { 10 } else { 2 }) + (direction % 8) as usize, 1)
+            }
+            Self::Select => (18, 13),
+            Self::Move => (31, 10),
+            Self::Blocked => (41, 1),
+            Self::Attack => (53, 5),
+            Self::Enter => (89, 10),
+            Self::Deploy => (110, 9),
+            Self::Sell(true) => (129, 10),
+            Self::Sell(false) => (149, 1),
+            Self::Repair(true) => (170, 20),
+            Self::Repair(false) => (190, 1),
+            Self::AttackMove => (404, 9),
+            Self::Support => (259, 10),
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Pointer {
+    frames: Vec<Option<Image>>,
+    icon: Icon,
+    age_ms: f64,
+}
+
+impl Pointer {
+    pub fn load(lib: &Library, expansion: bool) -> Option<Self> {
+        let pal = Palette::parse(&lib.read("mousepal.pal").ok()?).ok()?;
+        let bytes = expansion
+            .then(|| lib.read("mouse.sha").ok())
+            .flatten()
+            .or_else(|| lib.read("mouse.shp").ok())?;
+        let sheet = Shp::parse(&bytes).ok()?;
+        let (w, h) = (sheet.width, sheet.height);
+        if w == 0 || h == 0 || w > 256 || h > 256 || sheet.frame_count() > 1024 {
+            return None;
+        }
+        let mut frames = Vec::with_capacity(sheet.frame_count());
+        for i in 0..sheet.frame_count() {
+            frames.push(sheet.frame(i).ok().and_then(|fr| {
+                let mut pixels = vec![0; w * h * 4];
+                let mut visible = false;
+                for (pos, &idx) in fr.pixels.iter().enumerate() {
+                    if idx == 0 {
+                        continue;
+                    }
+                    let x = fr.x + (pos % fr.width) as i32;
+                    let y = fr.y + (pos / fr.width) as i32;
+                    if x < 0 || y < 0 || x >= w as i32 || y >= h as i32 {
+                        continue;
+                    }
+                    let start = (y as usize * w + x as usize) * 4;
+                    pixels[start..start + 4].copy_from_slice(&pal.rgba(idx, None));
+                    visible = true;
+                }
+                visible.then(|| Image::new(w, h, pixels))
+            }));
+        }
+        frames.first()?.as_ref()?;
+        Some(Self {
+            frames,
+            ..Default::default()
+        })
+    }
+
+    pub fn draw(&mut self, c: &mut Canvas, (x, y): (i32, i32), icon: Icon, dt_ms: f64) {
+        if self.icon != icon {
+            self.icon = icon;
+            self.age_ms = 0.0;
+        } else {
+            self.age_ms += dt_ms;
+        }
+        let (base, count) = icon.frames();
+        let index = base + (self.age_ms * 0.0225) as usize % count;
+        if let Some(img) = self
+            .frames
+            .get(index)
+            .and_then(Option::as_ref)
+            .filter(|_| base != 0)
+        {
+            c.blit(img, x - img.w as i32 / 2, y - img.h as i32 / 2);
+        } else if let Some(Some(img)) = self.frames.first() {
+            c.blit(img, x, y);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn move_animates_about_center_while_arrow_uses_top_left() {
+        let mut p = Pointer::default();
+        p.frames.resize_with(42, || None);
+        for i in [0, 31, 32] {
+            p.frames[i] = Some(Image::new(3, 3, [i as u8 + 1, 30, 40, 255].repeat(9)));
+        }
+        let mut c = Canvas::new();
+        p.draw(&mut c, (10, 10), Icon::Arrow, 0.0);
+        assert_eq!(c.pixels[(10 * c.w + 10) * 4], 1);
+        assert_eq!(c.pixels[(9 * c.w + 9) * 4], 0);
+        p.draw(&mut c, (10, 10), Icon::Move, 0.0);
+        assert_eq!(c.pixels[(9 * c.w + 9) * 4], 32);
+        p.draw(&mut c, (10, 10), Icon::Move, 45.0);
+        assert_eq!(c.pixels[(9 * c.w + 9) * 4], 33);
+    }
+}

@@ -1,0 +1,815 @@
+//! Weapon / warhead / projectile resolution and once-indexed warhead flags.
+//! Ballistics and verses feed sim combat; flag tables expose mind-control,
+//! temporal, wall, poison, and related gates without re-scanning INI.
+
+use std::collections::BTreeMap;
+
+use rera21_sim::battle::{Ballistics, WeaponSpec};
+
+use super::{
+    MAX_BURST, MAX_NAME, SectionIndex, Weapon, clamp_name, eq_key, missiles, normalize_key,
+    parse_bool, parse_i32_floor, parse_millipercent, parse_number, parse_u16_clamped, parse_verses,
+    wing,
+};
+
+const MAX_BURST_DELAYS: usize = 7;
+const MAX_WARHEADS: usize = 4_096;
+
+/// Weapon-section flags beyond the compact [`Weapon`] combat payload.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WeaponFlags {
+    pub area_fire: bool,
+    pub spawner: bool,
+    pub omni_fire: bool,
+    pub never_use: bool,
+    pub fire_once: bool,
+    pub suicide: bool,
+    pub drain_weapon: bool,
+    pub infinite_mind_control: bool,
+    pub limbo_launch: bool,
+    pub fire_in_transport: bool,
+    pub decloak_to_fire: bool,
+    pub cell_rangefinding: bool,
+    /// Burst shots; 0/1 = single-shot path.
+    pub burst: u8,
+    /// MinimumRange cells as 256ths.
+    pub minimum_256: u32,
+}
+
+/// Warhead combat / special flags resolved once per named warhead.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WarheadProfile {
+    pub name: String,
+    pub verses: Vec<i32>,
+    pub affects_allies: bool,
+    pub mind_control: bool,
+    pub temporal: bool,
+    pub parasite: bool,
+    pub poison: bool,
+    pub radiation: bool,
+    pub psychic_damage: bool,
+    pub wall: bool,
+    pub wall_absolute_destroyer: bool,
+    pub wood: bool,
+    pub conventional: bool,
+    pub sonic: bool,
+    pub rocker: bool,
+    pub culling: bool,
+    pub makes_disguise: bool,
+    pub bomb_disarm: bool,
+    pub ivan_bomb: bool,
+    pub electric_assault: bool,
+    pub em_effect: bool,
+    pub airstrike: bool,
+    pub nuke_maker: bool,
+    pub penetrates_bunker: bool,
+    pub is_locomotor: bool,
+    pub causes_delay_kill: bool,
+    /// CellSpread in 1/256 cells.
+    pub spread_256: u16,
+    /// PercentAtMax as millipercent 0..=65535; default 1000.
+    pub edge_1000: u16,
+    pub percent_at_max_1000: u16,
+    pub prone_damage_1000: u16,
+    pub paralyzes: u16,
+    pub delay_kill_frames: u16,
+    /// DelayKillAtMax as millipercent; default 0.
+    pub delay_kill_at_max_1000: u16,
+}
+
+/// Dense WeaponTypes-style row: damage + warhead key for action-42 detonation.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct WeaponOrdinal {
+    damage: i32,
+    /// Lowercased warhead id; empty when the weapon section has no Warhead.
+    warhead: String,
+}
+
+/// Pre-indexed warhead table filled while building [`super::Rules`].
+#[derive(Debug, Default)]
+pub struct WeaponIndex {
+    /// Lowercased warhead id → profile.
+    warheads: BTreeMap<String, WarheadProfile>,
+    /// Lowercased weapon id → flags (only entries that appear on indexed technos / lists).
+    flags: BTreeMap<String, WeaponFlags>,
+    /// Discovery-order ordinals (baseline `weaponTypes` Set insertion order).
+    ordinals: Vec<WeaponOrdinal>,
+}
+
+impl WeaponIndex {
+    /// Scan Warheads list plus every Primary/Secondary/Occupy/Death weapon name seen on technos.
+    pub(super) fn build(lookup: &SectionIndex<'_>) -> Self {
+        let mut index = Self::default();
+        ingest_warhead_list(lookup, &mut index.warheads);
+        ingest_weapon_flags_from_lists(lookup, &mut index);
+        index
+    }
+
+    /// Case-insensitive warhead lookup.
+    pub fn warhead(&self, name: &str) -> Option<&WarheadProfile> {
+        map_get(&self.warheads, name)
+    }
+
+    /// Case-insensitive weapon-flag lookup.
+    pub fn flags(&self, name: &str) -> Option<&WeaponFlags> {
+        map_get(&self.flags, name)
+    }
+
+    /// Stable iteration over indexed warheads (sorted by lowercased id).
+    pub fn warheads(&self) -> impl Iterator<Item = &WarheadProfile> {
+        self.warheads.values()
+    }
+
+    /// WeaponTypes ordinal → `(damage, warhead profile)`.
+    /// Unknown id or missing warhead section → `None`.
+    pub fn by_ordinal(&self, ordinal: i32) -> Option<(i32, &WarheadProfile)> {
+        if ordinal < 0 {
+            return None;
+        }
+        let row = self.ordinals.get(ordinal as usize)?;
+        if row.warhead.is_empty() {
+            return None;
+        }
+        let wh = self.warheads.get(&row.warhead)?;
+        Some((row.damage, wh))
+    }
+}
+
+fn map_get<'a, V>(map: &'a BTreeMap<String, V>, name: &str) -> Option<&'a V> {
+    let mut buf = [0u8; MAX_NAME];
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_NAME {
+        return None;
+    }
+    let mut len = 0usize;
+    for b in trimmed.bytes() {
+        buf[len] = b.to_ascii_lowercase();
+        len += 1;
+    }
+    map.get(std::str::from_utf8(&buf[..len]).ok()?)
+}
+
+fn ingest_warhead_list(lookup: &SectionIndex<'_>, out: &mut BTreeMap<String, WarheadProfile>) {
+    let Some(list) = lookup.get("Warheads") else {
+        return;
+    };
+    for (_idx, name) in list {
+        if out.len() >= MAX_WARHEADS {
+            break;
+        }
+        let trimmed = name.trim();
+        if trimmed.is_empty() || trimmed.len() > MAX_NAME {
+            continue;
+        }
+        let id = clamp_name(trimmed);
+        if id.is_empty() {
+            continue;
+        }
+        let key = normalize_key(&id);
+        if out.contains_key(&key) {
+            continue;
+        }
+        out.insert(key, parse_warhead(lookup, &id));
+    }
+}
+
+fn ingest_weapon_flags_from_lists(lookup: &SectionIndex<'_>, index: &mut WeaponIndex) {
+    // Baseline Rules.buildWeaponsList insertion order:
+    // DropPodWeapon → SuperWeaponTypes.WeaponType → NukePayload →
+    // Building / Aircraft / Vehicle / Infantry weapon slots.
+    record_weapon(
+        lookup,
+        index,
+        lookup.value("General", "DropPodWeapon").unwrap_or(""),
+    );
+    if let Some(list) = lookup.get("SuperWeaponTypes") {
+        for (_idx, sw_name) in list {
+            let section = sw_name.trim();
+            if section.is_empty() {
+                continue;
+            }
+            record_weapon(
+                lookup,
+                index,
+                lookup.value(section, "WeaponType").unwrap_or(""),
+            );
+        }
+    }
+    record_weapon(lookup, index, "NukePayload");
+    const LISTS: [&str; 4] = [
+        "BuildingTypes",
+        "AircraftTypes",
+        "VehicleTypes",
+        "InfantryTypes",
+    ];
+    const KEYS: [&str; 7] = [
+        "DeathWeapon",
+        "Primary",
+        "Secondary",
+        "ElitePrimary",
+        "EliteSecondary",
+        "OccupyWeapon",
+        "EliteOccupyWeapon",
+    ];
+    for list_name in LISTS {
+        let Some(list) = lookup.get(list_name) else {
+            continue;
+        };
+        for (_idx, type_name) in list {
+            let section = type_name.trim();
+            if section.is_empty() {
+                continue;
+            }
+            for key in KEYS {
+                let raw = lookup.value(section, key).unwrap_or("").trim();
+                record_weapon(lookup, index, raw);
+            }
+            // Gattling / multi Weapon1..N (WeaponCount or up to 16).
+            let count = parse_number(lookup.value(section, "WeaponCount").unwrap_or(""))
+                .map(|n| n.trunc() as i64)
+                .unwrap_or(0)
+                .clamp(0, 16) as u8;
+            let stages = if count == 0 { 16 } else { count };
+            for n in 1..=stages {
+                let key = format!("Weapon{n}");
+                let raw = lookup.value(section, &key).unwrap_or("").trim();
+                record_weapon(lookup, index, raw);
+                let elite_key = format!("EliteWeapon{n}");
+                let elite_raw = lookup.value(section, &elite_key).unwrap_or("").trim();
+                record_weapon(lookup, index, elite_raw);
+            }
+        }
+    }
+    // CombatDamage global death / crush / ivan warheads ensure flag rows exist.
+    for key in ["DeathWeapon", "C4Warhead", "CrushWarhead", "IvanWarhead"] {
+        let raw = lookup.value("CombatDamage", key).unwrap_or("").trim();
+        if key.ends_with("Warhead") {
+            ensure_warhead(lookup, &mut index.warheads, raw);
+        } else {
+            record_weapon(lookup, index, raw);
+        }
+    }
+}
+
+fn record_weapon(lookup: &SectionIndex<'_>, index: &mut WeaponIndex, raw: &str) {
+    let name = raw.trim();
+    if name.is_empty() || eq_key(name, "none") {
+        return;
+    }
+    let id = clamp_name(name);
+    if id.is_empty() {
+        return;
+    }
+    let key = normalize_key(&id);
+    if index.flags.contains_key(&key) {
+        return;
+    }
+    let warhead = clamp_name(lookup.value(&id, "Warhead").unwrap_or("").trim());
+    ensure_warhead(lookup, &mut index.warheads, &warhead);
+    let damage = parse_i32_floor(lookup.value(&id, "Damage").unwrap_or("")).unwrap_or(0);
+    let warhead_key = if warhead.is_empty() {
+        String::new()
+    } else {
+        normalize_key(&warhead)
+    };
+    index.ordinals.push(WeaponOrdinal {
+        damage,
+        warhead: warhead_key,
+    });
+    index.flags.insert(key, parse_weapon_flags(lookup, &id));
+}
+
+fn ensure_warhead(lookup: &SectionIndex<'_>, out: &mut BTreeMap<String, WarheadProfile>, raw: &str) {
+    let name = raw.trim();
+    if name.is_empty() || eq_key(name, "none") {
+        return;
+    }
+    if out.len() >= MAX_WARHEADS {
+        return;
+    }
+    let id = clamp_name(name);
+    if id.is_empty() {
+        return;
+    }
+    let key = normalize_key(&id);
+    if out.contains_key(&key) {
+        return;
+    }
+    out.insert(key, parse_warhead(lookup, &id));
+}
+
+fn parse_weapon_flags(lookup: &SectionIndex<'_>, weapon: &str) -> WeaponFlags {
+    WeaponFlags {
+        area_fire: parse_bool(lookup.value(weapon, "AreaFire").unwrap_or(""), false),
+        spawner: parse_bool(lookup.value(weapon, "Spawner").unwrap_or(""), false),
+        omni_fire: parse_bool(lookup.value(weapon, "OmniFire").unwrap_or(""), false),
+        never_use: parse_bool(lookup.value(weapon, "NeverUse").unwrap_or(""), false),
+        fire_once: parse_bool(lookup.value(weapon, "FireOnce").unwrap_or(""), false),
+        suicide: parse_bool(lookup.value(weapon, "Suicide").unwrap_or(""), false),
+        drain_weapon: parse_bool(lookup.value(weapon, "DrainWeapon").unwrap_or(""), false),
+        infinite_mind_control: parse_bool(
+            lookup.value(weapon, "InfiniteMindControl").unwrap_or(""),
+            false,
+        ),
+        limbo_launch: parse_bool(lookup.value(weapon, "LimboLaunch").unwrap_or(""), false),
+        fire_in_transport: parse_bool(
+            lookup.value(weapon, "FireInTransport").unwrap_or("yes"),
+            true,
+        ),
+        decloak_to_fire: parse_bool(
+            lookup.value(weapon, "DecloakToFire").unwrap_or("yes"),
+            true,
+        ),
+        cell_rangefinding: parse_bool(
+            lookup.value(weapon, "CellRangefinding").unwrap_or(""),
+            false,
+        ),
+        burst: parse_u8_range(lookup.value(weapon, "Burst").unwrap_or(""), 0, 0, MAX_BURST),
+        minimum_256: missiles::minimum_range_256(lookup.value(weapon, "MinimumRange").unwrap_or("")),
+    }
+}
+
+pub(super) fn cell_spread_256(lookup: &SectionIndex<'_>, id: &str) -> u16 {
+    let cells = lookup.value(id, "CellSpread").and_then(parse_number).unwrap_or(0.0);
+    if cells.is_finite() && cells > 0.0 {
+        (cells * 256.0).round().max(1.0) as u16
+    } else {
+        0
+    }
+}
+
+fn parse_warhead(lookup: &SectionIndex<'_>, id: &str) -> WarheadProfile {
+    let verses = parse_verses(lookup.value(id, "Verses").unwrap_or(""));
+    let spread_256 = cell_spread_256(lookup, id);
+    let edge_raw = lookup.value(id, "PercentAtMax").unwrap_or("").trim();
+    let edge = if edge_raw.is_empty() {
+        1000
+    } else {
+        parse_millipercent(edge_raw).unwrap_or(1000)
+    };
+    let edge_1000 = edge.clamp(0, i32::from(u16::MAX)) as u16;
+    let prone = parse_millipercent(lookup.value(id, "ProneDamage").unwrap_or(""))
+        .unwrap_or(1000)
+        .clamp(0, i32::from(u16::MAX)) as u16;
+    WarheadProfile {
+        name: id.to_string(),
+        verses,
+        affects_allies: parse_bool(lookup.value(id, "AffectsAllies").unwrap_or("yes"), true),
+        mind_control: parse_bool(lookup.value(id, "MindControl").unwrap_or(""), false),
+        temporal: parse_bool(lookup.value(id, "Temporal").unwrap_or(""), false),
+        parasite: parse_bool(lookup.value(id, "Parasite").unwrap_or(""), false),
+        poison: parse_bool(lookup.value(id, "Poison").unwrap_or(""), false),
+        radiation: parse_bool(lookup.value(id, "Radiation").unwrap_or(""), false),
+        psychic_damage: parse_bool(lookup.value(id, "PsychicDamage").unwrap_or(""), false),
+        wall: parse_bool(lookup.value(id, "Wall").unwrap_or(""), false),
+        wall_absolute_destroyer: parse_bool(
+            lookup.value(id, "WallAbsoluteDestroyer").unwrap_or(""),
+            false,
+        ),
+        wood: parse_bool(lookup.value(id, "Wood").unwrap_or(""), false),
+        conventional: parse_bool(lookup.value(id, "Conventional").unwrap_or(""), false),
+        sonic: parse_bool(lookup.value(id, "Sonic").unwrap_or(""), false),
+        rocker: parse_bool(lookup.value(id, "Rocker").unwrap_or(""), false),
+        culling: parse_bool(lookup.value(id, "Culling").unwrap_or(""), false),
+        makes_disguise: parse_bool(lookup.value(id, "MakesDisguise").unwrap_or(""), false),
+        bomb_disarm: parse_bool(lookup.value(id, "BombDisarm").unwrap_or(""), false),
+        ivan_bomb: parse_bool(lookup.value(id, "IvanBomb").unwrap_or(""), false),
+        electric_assault: parse_bool(lookup.value(id, "ElectricAssault").unwrap_or(""), false),
+        em_effect: parse_bool(lookup.value(id, "EMEffect").unwrap_or(""), false),
+        airstrike: parse_bool(lookup.value(id, "Airstrike").unwrap_or(""), false),
+        nuke_maker: parse_bool(lookup.value(id, "NukeMaker").unwrap_or(""), false),
+        penetrates_bunker: parse_bool(lookup.value(id, "PenetratesBunker").unwrap_or(""), false),
+        is_locomotor: parse_bool(lookup.value(id, "IsLocomotor").unwrap_or(""), false),
+        causes_delay_kill: parse_bool(lookup.value(id, "CausesDelayKill").unwrap_or(""), false),
+        spread_256,
+        edge_1000,
+        percent_at_max_1000: edge_1000,
+        prone_damage_1000: prone,
+        paralyzes: parse_u16_clamped(lookup.value(id, "Paralyzes").unwrap_or("")).unwrap_or(0),
+        delay_kill_frames: parse_u16_clamped(lookup.value(id, "DelayKillFrames").unwrap_or(""))
+            .unwrap_or(0),
+        delay_kill_at_max_1000: parse_millipercent(
+            lookup.value(id, "DelayKillAtMax").unwrap_or(""),
+        )
+        .unwrap_or(0)
+        .clamp(0, i32::from(u16::MAX)) as u16,
+    }
+}
+
+/// Convert a resolved rules [`super::Weapon`] into sim [`WeaponSpec`] (verses pad to 11).
+pub fn weapon_to_spec(weapon: &super::Weapon) -> WeaponSpec {
+    let mut verses = [1000i32; 11];
+    for (i, &v) in weapon.verses.iter().take(11).enumerate() {
+        verses[i] = v;
+    }
+    WeaponSpec {
+        targets: weapon.targets,
+        range_256: weapon.range_256,
+        damage: weapon.damage,
+        rof: weapon.rof,
+        verses,
+    }
+}
+
+/// Zero-damage secondary placeholder used when an IFV mode has no Secondary slot.
+pub fn empty_weapon_spec() -> WeaponSpec {
+    WeaponSpec {
+        targets: 0,
+        range_256: 0,
+        damage: 0,
+        rof: 0,
+        verses: [1000; 11],
+    }
+}
+
+/// Pack primary (+ optional secondary) into a `configure_gunner` mode tuple.
+pub fn gunner_mode_tuple(
+    primary: &super::Weapon,
+    secondary: Option<&super::Weapon>,
+) -> (WeaponSpec, WeaponSpec, Ballistics, Ballistics) {
+    let p = weapon_to_spec(primary);
+    let pb = primary.ballistics;
+    let (s, sb) = match secondary {
+        Some(w) => (weapon_to_spec(w), w.ballistics),
+        None => (empty_weapon_spec(), Ballistics::default()),
+    };
+    (p, s, pb, sb)
+}
+
+/// FireInTransport pair for rider bind: missing flags default to true (baseline WeaponRules).
+pub fn fire_in_transport_pair(
+    index: &WeaponIndex,
+    primary_name: &str,
+    secondary_name: &str,
+) -> (bool, bool) {
+    let primary = index
+        .flags(primary_name)
+        .map(|f| f.fire_in_transport)
+        .unwrap_or(true);
+    let secondary = if secondary_name.trim().is_empty() || eq_key(secondary_name, "none") {
+        true
+    } else {
+        index
+            .flags(secondary_name)
+            .map(|f| f.fire_in_transport)
+            .unwrap_or(true)
+    };
+    (primary, secondary)
+}
+
+/// ElitePrimary / EliteSecondary pair for promotion swap; falls back to rook when elite unset.
+pub fn elite_weapon_pair(
+    elite_primary: Option<&super::Weapon>,
+    elite_secondary: Option<&super::Weapon>,
+    rook_primary: Option<&super::Weapon>,
+    rook_secondary: Option<&super::Weapon>,
+) -> Option<(WeaponSpec, Option<WeaponSpec>, Ballistics, Ballistics)> {
+    let primary = elite_primary.or(rook_primary)?;
+    let secondary = elite_secondary.or(rook_secondary);
+    let (p, s, pb, sb) = gunner_mode_tuple(primary, secondary);
+    Some((p, if secondary.is_some() { Some(s) } else { None }, pb, sb))
+}
+
+/// YR garrison crew weapon swap: elite rank prefers EliteOccupyWeapon, else OccupyWeapon,
+/// else Primary / ElitePrimary. Empty names are skipped. `elite` is veteran rank ≥ Elite.
+pub fn crew_occupy_weapon_name(
+    occupy: &str,
+    elite_occupy: &str,
+    primary: &str,
+    elite_primary: &str,
+    elite: bool,
+) -> Option<String> {
+    let pick = |raw: &str| -> Option<String> {
+        let t = raw.trim();
+        if t.is_empty() || eq_key(t, "none") {
+            None
+        } else {
+            let id = clamp_name(t);
+            if id.is_empty() {
+                None
+            } else {
+                Some(id)
+            }
+        }
+    };
+    if elite {
+        pick(elite_occupy)
+            .or_else(|| pick(elite_primary))
+            .or_else(|| pick(occupy))
+            .or_else(|| pick(primary))
+    } else {
+        pick(occupy).or_else(|| pick(primary))
+    }
+}
+
+/// Resolve a weapon name into combat payload; applies missile / wing host overlays.
+pub(crate) fn resolve_weapon(
+    lookup: &SectionIndex<'_>,
+    raw: &str,
+    burst_delays: &[u8; MAX_BURST_DELAYS],
+    host: Option<&str>,
+) -> Option<Weapon> {
+    let name = raw.trim();
+    if name.is_empty() || eq_key(name, "none") {
+        return None;
+    }
+    let name = clamp_name(name);
+    let damage = parse_i32_floor(lookup.value(&name, "Damage").unwrap_or("")).unwrap_or(0);
+    let range = parse_number(lookup.value(&name, "Range").unwrap_or("")).unwrap_or(0.0);
+    let range_256 = if (range + 2.0).abs() < f64::EPSILON {
+        i32::MAX
+    } else {
+        clamp_i32((range * 256.0).trunc() as i64)
+    };
+    let rof = parse_u16_clamped(lookup.value(&name, "ROF").unwrap_or("")).unwrap_or(0);
+    let warhead = clamp_name(lookup.value(&name, "Warhead").unwrap_or("").trim());
+    let verses = if warhead.is_empty() {
+        Vec::new()
+    } else {
+        parse_verses(lookup.value(&warhead, "Verses").unwrap_or(""))
+    };
+    let targets = projectile_targets(lookup, &name);
+    let guided = projectile_rot_nonzero(lookup, &name);
+    let omni = parse_bool(lookup.value(&name, "OmniFire").unwrap_or(""), false);
+    let mut ballistics = parse_ballistics(lookup, &name, &warhead, burst_delays);
+    ballistics.minimum_256 =
+        missiles::minimum_range_256(lookup.value(&name, "MinimumRange").unwrap_or(""));
+    let mut weapon = Weapon {
+        radiation: super::parse_rad_hit(lookup, &name),
+        damage,
+        range_256,
+        rof,
+        warhead,
+        verses,
+        targets,
+        ballistics,
+        guided,
+        omni,
+    };
+    if let Some(host) = host {
+        missiles::overlay_spawned_missile(lookup, host, &name, &mut weapon);
+        wing::overlay_wing_launcher(lookup, host, &name, &mut weapon);
+    }
+    Some(weapon)
+}
+
+/// Projectile / warhead → [`Ballistics`].
+pub(crate) fn parse_ballistics(
+    lookup: &SectionIndex<'_>,
+    weapon: &str,
+    warhead: &str,
+    burst_delays: &[u8; MAX_BURST_DELAYS],
+) -> Ballistics {
+    let mut ballistics = Ballistics::default();
+
+    let proj = lookup.value(weapon, "Projectile").unwrap_or("").trim();
+    if !proj.is_empty() && !eq_key(proj, "none") {
+        let arcing = parse_bool(lookup.value(proj, "Arcing").unwrap_or(""), false);
+        if arcing {
+            ballistics.style = 1;
+            ballistics.speed_256 = 96;
+        } else {
+            let rot = parse_number(lookup.value(proj, "ROT").unwrap_or("")).unwrap_or(0.0);
+            let inviso = parse_bool(lookup.value(proj, "Inviso").unwrap_or(""), false);
+            let is_laser = parse_bool(lookup.value(weapon, "IsLaser").unwrap_or(""), false);
+            let is_bolt = parse_bool(lookup.value(weapon, "IsElectricBolt").unwrap_or(""), false);
+            if rot > 0.0 && !inviso && !is_laser && !is_bolt {
+                ballistics.style = 2;
+                let speed =
+                    parse_number(lookup.value(weapon, "Speed").unwrap_or("")).unwrap_or(0.0);
+                let raw = (256.0 * speed / 100.0).trunc() as i64;
+                ballistics.speed_256 = raw.clamp(1, 256) as u16;
+            }
+        }
+    }
+
+    if !warhead.is_empty() {
+        ballistics.spread_256 = cell_spread_256(lookup, warhead);
+
+        let edge_raw = lookup.value(warhead, "PercentAtMax").unwrap_or("").trim();
+        let edge = if edge_raw.is_empty() {
+            1000
+        } else {
+            parse_millipercent(edge_raw).unwrap_or(1000)
+        };
+        ballistics.edge_1000 = edge.clamp(0, i32::from(u16::MAX)) as u16;
+
+        ballistics.affects_allies =
+            parse_bool(lookup.value(warhead, "AffectsAllies").unwrap_or(""), true);
+        ballistics.anim = super::parse_anim_list_first(lookup.value(warhead, "AnimList").unwrap_or(""));
+    }
+
+    ballistics.burst = parse_u8_range(lookup.value(weapon, "Burst").unwrap_or(""), 0, 0, MAX_BURST);
+    ballistics.burst_delays = *burst_delays;
+
+    ballistics
+}
+
+/// Projectile AA defaults false, AG defaults true → targets 0/1/2/3.
+pub(super) fn projectile_targets(lookup: &SectionIndex<'_>, weapon: &str) -> u8 {
+    let proj = lookup.value(weapon, "Projectile").unwrap_or("").trim();
+    let (aa, ag) = if proj.is_empty() || eq_key(proj, "none") {
+        (false, true)
+    } else {
+        let aa = parse_bool(lookup.value(proj, "AA").unwrap_or(""), false);
+        let ag = parse_bool(lookup.value(proj, "AG").unwrap_or(""), true);
+        (aa, ag)
+    };
+    match (ag, aa) {
+        (true, true) => 3,
+        (true, false) => 1,
+        (false, true) => 2,
+        (false, false) => 0,
+    }
+}
+
+/// True when the weapon's Projectile has a nonzero ROT (style is not consulted).
+pub(super) fn projectile_rot_nonzero(lookup: &SectionIndex<'_>, weapon: &str) -> bool {
+    let proj = lookup.value(weapon, "Projectile").unwrap_or("").trim();
+    if proj.is_empty() || eq_key(proj, "none") {
+        return false;
+    }
+    match parse_number(lookup.value(proj, "ROT").unwrap_or("")) {
+        Some(rot) => rot != 0.0,
+        None => false,
+    }
+}
+
+fn parse_u8_range(raw: &str, default: u8, min: u8, max: u8) -> u8 {
+    match parse_number(raw) {
+        None => default,
+        Some(n) => {
+            let v = n.trunc() as i64;
+            v.clamp(i64::from(min), i64::from(max)) as u8
+        }
+    }
+}
+
+fn clamp_i32(v: i64) -> i32 {
+    v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Rules, Sections};
+    use super::WeaponIndex;
+
+    fn sections(entries: &[(&str, &[(&str, &str)])]) -> Sections {
+        let mut map = Sections::new();
+        for (name, pairs) in entries {
+            map.insert(
+                (*name).to_string(),
+                pairs
+                    .iter()
+                    .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                    .collect(),
+            );
+        }
+        map
+    }
+
+    #[test]
+    fn indexes_warheads_and_weapon_flags() {
+        let ini = sections(&[
+            ("InfantryTypes", &[("0", "E1")]),
+            ("Warheads", &[("0", "SA"), ("1", "Controller")]),
+            (
+                "E1",
+                &[
+                    ("Strength", "125"),
+                    ("Primary", "M1Carbine"),
+                    ("Secondary", "none"),
+                ],
+            ),
+            (
+                "M1Carbine",
+                &[
+                    ("Damage", "25"),
+                    ("Range", "5"),
+                    ("ROF", "20"),
+                    ("Warhead", "SA"),
+                    ("Burst", "2"),
+                    ("AreaFire", "yes"),
+                ],
+            ),
+            (
+                "SA",
+                &[
+                    ("Verses", "100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%"),
+                    ("CellSpread", "0.3"),
+                    ("AffectsAllies", "no"),
+                ],
+            ),
+            (
+                "Controller",
+                &[
+                    ("Verses", "100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%"),
+                    ("MindControl", "yes"),
+                    ("Temporal", "yes"),
+                ],
+            ),
+        ]);
+        let rules = Rules::new(&ini);
+        let sa = rules.weapons.warhead("SA").expect("SA");
+        assert!(!sa.affects_allies);
+        assert_eq!(sa.spread_256, (0.3_f64 * 256.0_f64).round() as u16);
+        let mc = rules.weapons.warhead("Controller").expect("Controller");
+        assert!(mc.mind_control);
+        assert!(mc.temporal);
+        let flags = rules.weapons.flags("M1Carbine").expect("flags");
+        assert!(flags.area_fire);
+        assert_eq!(flags.burst, 2);
+        // resolve_weapon still fills combat payload.
+        let e1 = rules.get("E1").unwrap();
+        let primary = e1.primary.as_ref().unwrap();
+        assert_eq!(primary.damage, 25);
+        assert_eq!(primary.ballistics.burst, 2);
+        // Empty index builds cleanly.
+        let _ = WeaponIndex::build(&super::super::SectionIndex::build(&Sections::new()));
+    }
+
+    #[test]
+    fn crew_occupy_weapon_swaps_on_elite() {
+        assert_eq!(
+            super::crew_occupy_weapon_name("OccupyGun", "EliteGun", "M1", "EliteM1", false)
+                .as_deref(),
+            Some("OccupyGun")
+        );
+        assert_eq!(
+            super::crew_occupy_weapon_name("OccupyGun", "EliteGun", "M1", "EliteM1", true)
+                .as_deref(),
+            Some("EliteGun")
+        );
+        assert_eq!(
+            super::crew_occupy_weapon_name("", "", "M1", "EliteM1", true).as_deref(),
+            Some("EliteM1")
+        );
+        assert_eq!(
+            super::crew_occupy_weapon_name("none", "", "M1", "", false).as_deref(),
+            Some("M1")
+        );
+    }
+
+    #[test]
+    fn elite_weapon_pair_and_fire_in_transport_resolve() {
+        let ini = sections(&[
+            ("InfantryTypes", &[("0", "E1")]),
+            (
+                "E1",
+                &[
+                    ("Strength", "125"),
+                    ("Primary", "M1Carbine"),
+                    ("Secondary", "none"),
+                    ("ElitePrimary", "EliteCarbine"),
+                ],
+            ),
+            (
+                "M1Carbine",
+                &[
+                    ("Damage", "25"),
+                    ("Range", "5"),
+                    ("ROF", "20"),
+                    ("Warhead", "SA"),
+                    ("FireInTransport", "no"),
+                ],
+            ),
+            (
+                "EliteCarbine",
+                &[
+                    ("Damage", "40"),
+                    ("Range", "6"),
+                    ("ROF", "15"),
+                    ("Warhead", "SA"),
+                ],
+            ),
+            (
+                "SA",
+                &[("Verses", "100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%")],
+            ),
+        ]);
+        let rules = Rules::new(&ini);
+        let e1 = rules.get("E1").unwrap();
+        let ab = rules.abilities(e1.index).unwrap();
+        let elite = ab.elite_primary_weapon.as_ref().unwrap();
+        assert_eq!(elite.damage, 40);
+        let pack = super::elite_weapon_pair(
+            ab.elite_primary_weapon.as_ref(),
+            ab.elite_secondary_weapon.as_ref(),
+            e1.primary.as_ref(),
+            e1.secondary.as_ref(),
+        )
+        .expect("elite pack");
+        assert_eq!(pack.0.damage, 40);
+        assert!(pack.1.is_none());
+        let (fp, fs) = super::fire_in_transport_pair(
+            &rules.weapons,
+            &ab.primary_weapon,
+            &ab.secondary_weapon,
+        );
+        assert!(!fp);
+        assert!(fs);
+        let spec = super::weapon_to_spec(elite);
+        assert_eq!(spec.damage, 40);
+        assert_eq!(spec.range_256, 6 * 256);
+    }
+}

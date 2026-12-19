@@ -60,6 +60,7 @@ pub(super) fn standard_miner_for<'a>(
     by_id: &'a BTreeMap<String, Techno>,
     harvester_units: &[String],
     faction: u8,
+    countries: Option<&BTreeMap<String, super::Country>>,
 ) -> Option<&'a Techno> {
     for name in harvester_units {
         let Some(techno) = super::map_get_normalized(by_id, name) else {
@@ -68,7 +69,7 @@ pub(super) fn standard_miner_for<'a>(
         if techno.kind != 1 {
             continue;
         }
-        if super::faction_owns(faction, techno) {
+        if super::faction_owns_with_countries(faction, techno, countries) {
             return Some(techno);
         }
     }
@@ -80,6 +81,7 @@ pub(super) fn buildable_refinery_for<'a>(
     by_id: &'a BTreeMap<String, Techno>,
     build_refinery: &[String],
     faction: u8,
+    countries: Option<&BTreeMap<String, super::Country>>,
 ) -> Option<&'a Techno> {
     for name in build_refinery {
         let Some(techno) = super::map_get_normalized(by_id, name) else {
@@ -88,7 +90,7 @@ pub(super) fn buildable_refinery_for<'a>(
         if techno.kind != 2 {
             continue;
         }
-        if super::faction_owns(faction, techno) {
+        if super::faction_owns_with_countries(faction, techno, countries) {
             return Some(techno);
         }
     }

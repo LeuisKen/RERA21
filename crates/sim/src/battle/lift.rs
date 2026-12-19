@@ -1,6 +1,13 @@
 //! Campaign script load / unload over team member ids.
 //! Prefers air / naval carriers, then ordinary vehicles; Full preload embarks
 //! instantly, opcode 14 approaches via [`Battle::scenario_board_one`].
+//!
+//! Script boarding may use flying carriers; the player [`Battle::board`] API
+//! rejects Air-zone hosts (c3459be EnterTransport contract). Script unload
+//! force-clears holds ([`Battle::scenario_unload_one`]); player DeploySelected
+//! soft-unload (Gunner keeps last rider) lives on transport / match deploy.
+//! Dying-carrier escape / air liquidation is handled in [`super::transport`]
+//! before cull.
 
 use alloc::vec::Vec;
 
@@ -297,7 +304,8 @@ impl Battle {
     }
 
     fn lift_carrier_has_cargo(&self, id: u32) -> bool {
-        self.passengers().any(|(carrier, _)| carrier == id)
+        // Encapsulated count — no private cargo walk / passengers() scan.
+        self.cargo_count(id) > 0
     }
 
     /// Occupied lift size for `carrier` (cargo + pending reservations).
@@ -695,5 +703,40 @@ mod tests {
         b.clear_campaign_events();
         assert!(b.script_unload(SIDE_PLAYER, &ids));
         assert!(b.campaign_events().is_empty());
+    }
+
+    /// Instant load/unload must reinsert the same ability row (purchase / auto-repair).
+    #[test]
+    fn script_load_unload_preserves_ability_row() {
+        use super::super::{UnitAbilityBind, VeteranLevel};
+        let mut b = with_enemy(vec![
+            u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+            u(3, SIDE_PLAYER, KIND_TANK, 2, 2),
+        ]);
+        assert!(b.configure_lift(1, 0, 1, 1));
+        assert!(b.configure_lift(3, 4, 1, 1));
+        let mut bind = UnitAbilityBind::default();
+        bind.purchase = 777;
+        bind.cost = 777;
+        bind.self_healing = true;
+        bind.initial_level = VeteranLevel::Veteran;
+        assert!(b.configure_abilities(1, bind));
+        let before = b.veteran_level(1);
+        let ids = [1, 3];
+        assert!(b.script_load(SIDE_PLAYER, &ids, true));
+        assert!(b.is_carried(1));
+        assert!(b.index_of(1).is_none(), "limbo drops roster ability row");
+        assert!(b.script_unload(SIDE_PLAYER, &ids));
+        assert!(!b.is_carried(1));
+        let ui = b.index_of(1).expect("restored");
+        assert_eq!(b.veteran_level(1), before);
+        assert!(
+            ui < b.abilities.rows.len() && b.abilities.rows[ui].purchase == 777,
+            "purchase survives limbo ownership"
+        );
+        assert!(
+            b.abilities.rows[ui].self_heal.enabled,
+            "self-heal survives exit so off-carrier repair still works"
+        );
     }
 }

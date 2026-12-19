@@ -8,6 +8,8 @@
 //! `configure_world` / `observe_world` / `observe_focus` / `bind_flashes` /
 //! `flash_until` are `pub(crate)` for the match battle loop.
 
+mod actions;
+mod conditions;
 mod construction;
 mod countries;
 mod delays;
@@ -20,8 +22,9 @@ mod script_rng;
 mod scripts;
 mod world;
 
-pub(crate) use construction::{BaseNode, BasePlan};
+pub(crate) use construction::{BaseNode, BasePlan, UnitProdJob};
 pub(crate) use effects::WorldEffect;
+pub(crate) use recruit::HouseObs;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::mem;
@@ -147,6 +150,19 @@ pub struct Mission {
     effects: Vec<WorldEffect>,
     /// AI base plans from map house nodes; action 3 enables a non-player house plan.
     pub(crate) plans: Vec<BasePlan>,
+    /// In-flight TaskForce fills (same-house factory); deducted from production needs.
+    pub(crate) recruit_jobs: Vec<UnitProdJob>,
+    /// Scratch `(type_idx, count)` while folding [`Self::recruit_jobs`] into recruit.run.
+    recruit_under_scratch: Vec<(u32, u16)>,
+    /// Soft recruit budget by `plans` index (capacity reused; no per-tick String map).
+    pub(crate) recruit_budget_scratch: Vec<u32>,
+    /// Reserved row buffer (capacity reused). Enqueue copies one Copy row by index
+    /// via [`Self::recruit_production_row`] — never whole-table `extend_from_slice`.
+    pub(crate) recruit_row_scratch: Vec<(u32, u32, u16)>,
+    /// Producer ids already holding an in-flight recruit job (capacity reused).
+    pub(crate) recruit_busy_scratch: Vec<u32>,
+    /// Reused buffer for script TeamType outcome drains (no per-tick Vec alloc).
+    team_outcome_scratch: Vec<(String, bool)>,
     /// Starting kind-2 buildings for RestoreStartingBuildings (130): house slot, type, cell.
     initial_bases: Vec<(usize, String, i32, i32)>,
     /// True after the one-shot backup (or when the map never uses action 130).
@@ -167,6 +183,24 @@ pub struct Mission {
     flashes: flashes::Flashes,
     /// Selected campaign difficulty bit (`DIFF_*`); compared to each trigger's allow bits.
     difficulty_mask: u8,
+    /// Condition observation buffers (spy / crate / bridge / ambient / discovery).
+    conds: conditions::State,
+    /// Campaign-control flags from scripted actions (alliances, AI, growth, cells).
+    acts: actions::State,
+    /// Rules-derived Power by normalized type id (House AI surplus).
+    type_power: HashMap<String, i32>,
+    /// Rules-derived facility marks by normalized type id (script enters 60–63).
+    type_facility: HashMap<String, FacilityBits>,
+}
+
+/// Sparse AbilityProfile / CanBeOccupied bits for auto facility marks.
+#[derive(Clone, Copy, Default)]
+struct FacilityBits {
+    grinding: bool,
+    bunker: bool,
+    infantry_absorb: bool,
+    unit_absorb: bool,
+    battle_bunker: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -248,7 +282,8 @@ struct TriggerInst {
 fn is_discrete_event(kind: u32) -> bool {
     matches!(
         kind,
-        1 | 59 | 6 | 44 | 7 | 29 | 48 | 19 | 20 | 21 | 22 | 25 | 26 | 34 | 38..=43
+        1 | 2 | 6 | 7 | 19 | 20 | 21 | 22 | 25 | 26 | 29 | 31 | 34 | 38..=44 | 48 | 49
+            | 50 | 53 | 54 | 59
     )
 }
 
@@ -506,7 +541,16 @@ impl Mission {
 
         let world = world::WorldEvents::new(sections, &by_id);
 
-        let recruits = recruit::Recruiter::new(sections);
+        let mut recruits = recruit::Recruiter::new(sections);
+        recruits.set_ai_difficulty(recruit::AiDifficulty::from_mask_label(difficulty));
+        let mut acts = actions::State::default();
+        // Map Allies= edges seed both diplomacy lookups and House AI anger resolution.
+        for (key, meta) in &house_meta {
+            for ally in &meta.allies {
+                acts.seed_ally(key, ally);
+                recruits.make_ally(key, ally);
+            }
+        }
         let scripted = scripts::Teams::new(sections);
 
         // Only types named by TechTypeExists / DoesNotExist (60 / 61) are counted.
@@ -567,6 +611,12 @@ impl Mission {
             world,
             effects: Vec::new(),
             plans: construction::read_plans(&index),
+            recruit_jobs: Vec::new(),
+            recruit_under_scratch: Vec::new(),
+            recruit_budget_scratch: Vec::new(),
+            recruit_row_scratch: Vec::new(),
+            recruit_busy_scratch: Vec::new(),
+            team_outcome_scratch: Vec::new(),
             initial_bases: Vec::new(),
             bases_captured: !needs_base_backup,
             grid: grid::Grid::default(),
@@ -577,11 +627,17 @@ impl Mission {
             radar_offline_until: None,
             flashes: flashes::Flashes::new(),
             difficulty_mask,
+            conds: conditions::State::default(),
+            acts,
+            type_power: HashMap::new(),
+            type_facility: HashMap::new(),
         }
     }
 
     /// Like `new`, with campaign `difficulty` (`easy`|`normal`|`hard`), then optionally
     /// replace `house_by_id` from rules+map Countries and rebind world house slots.
+    /// Rebuilds the recruiter with rules `[AITriggerTypes]` / `[General]` and
+    /// re-applies seeded alliances + campaign-control flags.
     pub(crate) fn with_rules(
         sections: &Sections,
         rule_sections: Option<&Sections>,
@@ -594,15 +650,285 @@ impl Mission {
         mission
             .world
             .bind_house_slots(&mission.house_by_id, &mission.house_pop_index);
+        mission.recruits = recruit::Recruiter::with_rules(sections, rule_sections);
         mission
+            .recruits
+            .set_ai_difficulty(recruit::AiDifficulty::from_mask_label(difficulty));
+        if let Some(rules) = rule_sections {
+            mission.recruits.configure_ai_general(rules);
+            mission.load_rule_type_caches(rules);
+        }
+        mission.resync_recruits_control();
+        mission
+    }
+
+    /// Cache Power / facility AbilityProfile bits from rules INI for AI + auto-mark.
+    fn load_rule_type_caches(&mut self, rules: &Sections) {
+        self.type_power.clear();
+        self.type_facility.clear();
+        for (section, entries) in rules {
+            let key = normalize(section);
+            if key.is_empty() {
+                continue;
+            }
+            let mut power = 0i32;
+            let mut bits = FacilityBits::default();
+            let mut tech_level = 0i32;
+            let mut saw = false;
+            for (k, v) in entries {
+                if k.eq_ignore_ascii_case("Power") {
+                    if let Ok(p) = v.trim().parse::<i32>() {
+                        power = p;
+                        saw = true;
+                    }
+                } else if k.eq_ignore_ascii_case("Grinding") {
+                    bits.grinding = parse_bool_flag(v);
+                    saw = true;
+                } else if k.eq_ignore_ascii_case("Bunker") {
+                    bits.bunker = parse_bool_flag(v);
+                    saw = true;
+                } else if k.eq_ignore_ascii_case("InfantryAbsorb") {
+                    bits.infantry_absorb = parse_bool_flag(v);
+                    saw = true;
+                } else if k.eq_ignore_ascii_case("UnitAbsorb") {
+                    bits.unit_absorb = parse_bool_flag(v);
+                    saw = true;
+                } else if k.eq_ignore_ascii_case("CanBeOccupied") {
+                    bits.battle_bunker = parse_bool_flag(v);
+                    saw = true;
+                } else if k.eq_ignore_ascii_case("TechLevel") {
+                    if let Ok(t) = v.trim().parse::<i32>() {
+                        tech_level = t;
+                    }
+                }
+            }
+            // Battle bunker: CanBeOccupied with TechLevel > -1 (baseline EnterBattleBunker).
+            if bits.battle_bunker && tech_level <= -1 {
+                bits.battle_bunker = false;
+            }
+            if power != 0 {
+                self.type_power.insert(key.clone(), power);
+            }
+            if saw
+                && (bits.grinding
+                    || bits.bunker
+                    || bits.infantry_absorb
+                    || bits.unit_absorb
+                    || bits.battle_bunker)
+            {
+                self.type_facility.insert(key, bits);
+            }
+        }
+    }
+
+    /// Push `acts` / Allies= seeds onto the recruiter after a rebuild.
+    fn resync_recruits_control(&mut self) {
+        self.recruits.resync_from_acts(
+            &self.acts.ai_triggers,
+            &self.acts.ai_ratio,
+            &self.acts.preferred_target,
+            &self.acts.preferred_cell,
+            &self.acts.production,
+            &self.acts.autocreate,
+            &self.acts.alliances,
+            &self.player_keys,
+            &self.ally_keys,
+        );
     }
 
     /// Reset the campaign script RNG once per mission load / replay.
     ///
-    /// Forwards to `scripted.set_script_seed`; never re-seeds per member or per
-    /// script line. Teams owns the stream.
+    /// Forwards to `scripted.set_script_seed` and seeds House AI weight rolls.
+    /// Never re-seeds per member or per script line.
     pub(crate) fn set_script_seed(&mut self, seed: u32) {
         self.scripted.set_script_seed(seed);
+        self.recruits.ai_mut().set_seed(seed);
+    }
+
+    /// Refresh House AI economy / power observation for one house (battle loop).
+    pub(crate) fn observe_ai_house(&mut self, house: &str, obs: HouseObs) {
+        self.recruits.observe_ai_house(house, obs);
+    }
+
+    /// Record AITrigger weight outcome when a TeamType finishes or fails.
+    pub(crate) fn record_team_outcome(&mut self, team_id: &str, succeeded: bool) {
+        self.recruits.record_team_outcome(team_id, succeeded);
+    }
+
+    /// Missing TaskForce type slots for production-latched houses after the last recruit pass.
+    /// `(type_idx, count)` — resolve names with [`Self::recruit_type_name`].
+    pub(crate) fn recruit_production_needs(&self) -> &[(u32, u16)] {
+        self.recruits.production_needs()
+    }
+
+    /// House-ordered fill rows `(pop_slot, type_idx, count)` after the last recruit pass.
+    pub(crate) fn recruit_production_rows(&self) -> &[(u32, u32, u16)] {
+        self.recruits.production_rows()
+    }
+
+    /// Length of [`Self::recruit_production_rows`] — index walk without holding the slice.
+    pub(crate) fn recruit_production_row_count(&self) -> usize {
+        self.recruits.production_rows().len()
+    }
+
+    /// Copy one fill row by index: `(pop_slot, type_idx, count)`.
+    /// Short borrow only; callers must not keep a long slice into recruiter storage.
+    pub(crate) fn recruit_production_row(&self, index: usize) -> Option<(u32, u32, u16)> {
+        self.recruits.production_rows().get(index).copied()
+    }
+
+    /// Interned type name for an index from [`Self::recruit_production_needs`].
+    pub(crate) fn recruit_type_name(&self, type_idx: u32) -> Option<&str> {
+        self.recruits.type_name(type_idx)
+    }
+
+    /// House key for a population slot from the latest recruiter order refresh.
+    pub(crate) fn recruit_house_for_slot(&self, slot: u32) -> Option<&str> {
+        self.recruits
+            .house_order_slots()
+            .iter()
+            .zip(self.recruits.house_order_keys().iter())
+            .find(|(s, _)| **s == slot as usize)
+            .map(|(_, name)| name.as_str())
+    }
+
+    /// Fold player / base-plan credits into House AI observations before picks.
+    /// Power / super-ready are refreshed by [`Self::refresh_house_ai_combat`].
+    /// Index walk over house_order — no per-tick name Vec clone.
+    fn refresh_house_ai_credits(&mut self) {
+        let n = self.recruits.house_order_keys().len();
+        for i in 0..n {
+            let name = self.recruits.house_order_keys()[i].clone();
+            let mut obs = self.recruits.ai().obs_snapshot(&name);
+            if self.player_keys.contains(&name) {
+                obs.credits = self.player_credits as i32;
+            } else if let Some(plan) = self
+                .plans
+                .iter()
+                .find(|p| p.owner.eq_ignore_ascii_case(&name))
+            {
+                obs.credits = plan.credits as i32;
+            }
+            self.recruits.observe_ai_house(&name, obs);
+        }
+    }
+
+    /// Aggregate in-flight recruit factory jobs as `(type_idx, count)` for need deduct.
+    fn fold_recruit_under_construction(&mut self) {
+        self.recruit_under_scratch.clear();
+        for job in &self.recruit_jobs {
+            match self
+                .recruit_under_scratch
+                .iter_mut()
+                .find(|(t, _)| *t == job.type_idx)
+            {
+                Some((_, n)) => *n = n.saturating_add(1),
+                None => self.recruit_under_scratch.push((job.type_idx, 1)),
+            }
+        }
+    }
+
+    /// Refresh House AI power surplus and iron/chrono nearly from live battle + Support.
+    /// Never invents ready supers; missing Support leaves nearly/ready false.
+    /// One pass over buildings for power; house_order drives obs writes (stable slots).
+    fn refresh_house_ai_combat(
+        &mut self,
+        battle: &rera21_sim::battle::Battle,
+        support: Option<&crate::battle::support::Support>,
+    ) {
+        // slot → power surplus (one building walk)
+        let mut power: HashMap<usize, i32> = HashMap::new();
+        for unit in battle.units() {
+            if unit.hp <= 0 || unit.kind != KIND_BASE {
+                continue;
+            }
+            let Some(&slot) = self.owner_by_unit.get(&unit.id) else {
+                continue;
+            };
+            let Some(tid) = self.recruits.type_name_of(unit.id) else {
+                continue;
+            };
+            let add = self.type_power.get(tid).copied().unwrap_or(0);
+            let e = power.entry(slot).or_insert(0);
+            *e = e.saturating_add(add);
+        }
+        // Cache side gates once (at most 3 sides) instead of per-house Support queries.
+        let mut side_gates: [(bool, bool); 3] = [(false, false); 3];
+        if let Some(support) = support {
+            for side in 0u8..3 {
+                let iron = support.team_super_gate(side, true);
+                let chrono = support.team_super_gate(side, false);
+                side_gates[side as usize] = (
+                    iron.nearly || iron.ready,
+                    chrono.nearly || chrono.ready,
+                );
+            }
+        }
+        let houses: Vec<(String, usize)> = self
+            .recruits
+            .house_order_keys()
+            .iter()
+            .cloned()
+            .zip(self.recruits.house_order_slots().iter().copied())
+            .collect();
+        for (name, slot) in houses {
+            let mut obs = self.recruits.ai().obs_snapshot(&name);
+            obs.power_surplus = power.get(&slot).copied().unwrap_or(0);
+            if support.is_some() {
+                let side = self.side_of(&name) as usize;
+                let (iron, chrono) = if side < 3 {
+                    side_gates[side]
+                } else {
+                    (false, false)
+                };
+                obs.iron_nearly = iron;
+                obs.chrono_nearly = chrono;
+            } else {
+                // No live Support → never pretend supers are nearly ready.
+                obs.iron_nearly = false;
+                obs.chrono_nearly = false;
+            }
+            self.recruits.observe_ai_house(&name, obs);
+        }
+    }
+
+    /// Mark TRUCKA/TRUCKB and AbilityProfile facilities from live type ids.
+    fn auto_mark_script_assets(&mut self, battle: &rera21_sim::battle::Battle) {
+        let mut trucks: Vec<u32> = Vec::new();
+        let mut facility: Vec<(u32, FacilityBits)> = Vec::new();
+        for unit in battle.units() {
+            if unit.hp <= 0 {
+                continue;
+            }
+            let Some(tid) = self.recruits.type_name_of(unit.id) else {
+                continue;
+            };
+            if tid.eq_ignore_ascii_case("TRUCKA") || tid.eq_ignore_ascii_case("TRUCKB") {
+                trucks.push(unit.id);
+            }
+            if unit.kind == KIND_BASE {
+                if let Some(bits) = self.type_facility.get(tid).copied() {
+                    facility.push((unit.id, bits));
+                }
+            }
+        }
+        for (id, bits) in facility {
+            self.scripted.mark_facility(
+                id,
+                scripts::orders_facility_mark(
+                    bits.grinding,
+                    bits.bunker,
+                    bits.infantry_absorb,
+                    bits.unit_absorb,
+                    bits.battle_bunker,
+                ),
+            );
+        }
+        if !trucks.is_empty() {
+            trucks.sort_unstable();
+            trucks.dedup();
+            self.scripted.mark_truck_eligible(&trucks);
+        }
     }
 
     #[inline]
@@ -625,6 +951,7 @@ impl Mission {
     /// Refresh cell/object pulses from the live battle before `advance`.
     ///
     /// `resolve` returns `(type_id, is_airborne)` for a unit id when known.
+    /// Also diffs field bridges for event 31 (`observe_bridges`).
     pub(crate) fn observe_world<'a>(
         &mut self,
         battle: &rera21_sim::battle::Battle,
@@ -635,6 +962,10 @@ impl Mission {
         }
         self.recruits.observe(battle, &resolve);
         self.world.observe(battle, resolve, &self.owner_by_unit);
+        // Host path: bridge collapse pulses before conditions / immediate enters.
+        self.observe_bridges(battle);
+        // Live field ambient for events 45 / 46 (after tick_field stepped channels).
+        self.sync_ambient_from_field(battle);
     }
 
     /// One-shot backup of living, registered kind-2 buildings (id order).
@@ -714,11 +1045,33 @@ impl Mission {
         battle: &mut rera21_sim::battle::Battle,
         deploy: Option<crate::battle::ScriptDeploy<'_>>,
     ) {
-        self.recruits.run(
+        self.tick_teams_with_support(battle, deploy, None);
+    }
+
+    /// Team scripts with optional live Support (real IronCurtain / ChronoSphere).
+    /// Battle loop should pass session Support when available; without it iron uses
+    /// invulnerability clocks and chrono refuses the teleport substitute.
+    pub(crate) fn tick_teams_with_support(
+        &mut self,
+        battle: &mut rera21_sim::battle::Battle,
+        deploy: Option<crate::battle::ScriptDeploy<'_>>,
+        mut support: Option<&mut crate::battle::support::Support>,
+    ) {
+        // Facility / truck marks from rules caches + live type ids (no fog gate).
+        self.auto_mark_script_assets(battle);
+        // One house_order refresh for credits / combat / AI (no reentry inside run).
+        self.recruits.refresh_house_order(&self.house_pop_index);
+        // Power surplus + live super nearly/ready before House AI picks.
+        self.refresh_house_ai_combat(battle, support.as_deref());
+        self.refresh_house_ai_credits();
+        self.fold_recruit_under_construction();
+        self.scripted.rebuild_active_counts();
+        self.recruits.run_after_house_order(
             battle,
             &mut self.scripted,
             &self.owner_by_unit,
             &self.house_pop_index,
+            &self.recruit_under_scratch,
         );
         let tick = battle.tick_count();
         let Mission {
@@ -733,8 +1086,16 @@ impl Mission {
             house_pop_index,
             player_keys,
             ally_keys,
+            effects,
+            recruits,
+            plans,
+            team_outcome_scratch,
             ..
         } = self;
+        if let Some(support) = support.as_deref_mut() {
+            // One-pass superweapon gate sync (no per-side owner rescans).
+            scripted.sync_support_gates_from_owners(support, battle, owner_by_unit);
+        }
         scripted.tick_with_targets(
             battle,
             locals,
@@ -750,8 +1111,78 @@ impl Mission {
                 player_keys,
                 ally_keys,
                 deploy,
+                support,
             },
         );
+        // BeginProduction (29) → House AI production latch via numeric pop slot.
+        // Rust 2024: no explicit ref patterns inside implicitly-borrowing matches.
+        for slot in scripted.take_production_houses() {
+            let slot_usz = slot as usize;
+            let name = recruits
+                .house_order_slots()
+                .iter()
+                .zip(recruits.house_order_keys().iter())
+                .find(|(s, _)| **s == slot_usz)
+                .map(|(_, n)| (*n).clone())
+                .or_else(|| {
+                    house_pop_index
+                        .iter()
+                        .find(|(_, idx)| **idx == slot_usz)
+                        .map(|(n, _)| n.clone())
+                });
+            if let Some(name) = name {
+                recruits.set_production(&name, true);
+                // Enable ledger plan (NodeCount-less AI still pays recruit exits).
+                enable_plan_for_production(plans, &name, house_pop_index, player_keys, ally_keys);
+            }
+        }
+        // FireSale (30) → WorldEffect queue for battle/effects apply.
+        for owner in scripted.take_fire_sales() {
+            if effects.len() < 512 {
+                effects.push(WorldEffect::FireSale { owner });
+            }
+        }
+        // Instance release / cleanup → AITrigger weight feedback (Success latch).
+        // Pending DestroyTeam failures are recorded inside Recruiter::apply_cancels.
+        team_outcome_scratch.clear();
+        scripted.drain_team_outcomes(team_outcome_scratch);
+        for i in 0..team_outcome_scratch.len() {
+            let (ref team, ok) = team_outcome_scratch[i];
+            recruits.record_team_outcome(team, ok);
+        }
+        team_outcome_scratch.clear();
+    }
+
+    /// Mark TRUCKA/TRUCKB unit ids for script TruckLoad / TruckUnload (44/45).
+    pub(crate) fn mark_script_trucks(&mut self, ids: &[u32]) {
+        self.scripted.mark_truck_eligible(ids);
+    }
+
+    /// Register AbilityProfile facility marks for script enters 60–63.
+    pub(crate) fn mark_script_facility(
+        &mut self,
+        id: u32,
+        grinding: bool,
+        bunker: bool,
+        infantry_absorb: bool,
+        unit_absorb: bool,
+        battle_bunker: bool,
+    ) {
+        self.scripted.mark_facility(
+            id,
+            scripts::orders_facility_mark(
+                grinding,
+                bunker,
+                infantry_absorb,
+                unit_absorb,
+                battle_bunker,
+            ),
+        );
+    }
+
+    /// Whether campaign truck `id` currently uses the loaded imagery flag.
+    pub(crate) fn truck_is_loaded(&self, id: u32) -> bool {
+        self.scripted.truck_is_loaded(id)
     }
 
     /// Bind a battle unit id to a map House name for DestroyedAll* conditions.
@@ -902,7 +1333,9 @@ impl Mission {
         }
         self.expire_timed_effects(tick);
 
-        let mut arrivals = Vec::new();
+        // EnterObject-only triggers fire immediately after observe (capture path:
+        // Enter → actions → OwnerChanged) before the ordinary candidate walk.
+        let mut arrivals = self.deliver_immediate_entries(tick);
         let mut fires = 0u32;
 
         // Snapshot runnable ids in precomputed order so EnableTrigger cannot run a
@@ -938,274 +1371,10 @@ impl Mission {
         self.candidates = candidates;
         self.timer_expire_pulse = false;
         self.world.clear();
+        self.clear_condition_pulses();
         arrivals
     }
 
-    fn conditions_met(&self, idx: usize, tick: u32) -> bool {
-        let t = &self.triggers[idx];
-        if t.finished
-            || t.disabled
-            || t.destroyed
-            || (t.difficulty_bits & self.difficulty_mask) == 0
-        {
-            return false;
-        }
-        if t.events.is_empty() {
-            return false;
-        }
-        let mut any_known = false;
-        for (event_index, ev) in t.events.iter().enumerate() {
-            match ev.kind {
-                8 => {
-                    // AnyEvent: always true, but edge-latched with the trigger.
-                    any_known = true;
-                }
-                13 => {
-                    // ElapsedTime: seconds × 15 Hz, strict > (e.g. 3s → tick 46).
-                    any_known = true;
-                    let threshold =
-                        (ev.param.max(0) as u64).saturating_mul(TICKS_PER_SECOND as u64);
-                    let elapsed = tick.saturating_sub(t.timer_origin) as u64;
-                    if !(elapsed > threshold) {
-                        return false;
-                    }
-                }
-                51 => {
-                    // RandomDelay: relative to timer_origin; window via delays.
-                    any_known = true;
-                    if !self
-                        .delays
-                        .ready(idx, event_index, tick, t.timer_origin, ev.param)
-                    {
-                        return false;
-                    }
-                }
-                17 | 30 | 58 => {
-                    // Low power / no factories — house grid observation.
-                    any_known = true;
-                    if !self.grid_matches(idx, ev.kind, ev.param) {
-                        return false;
-                    }
-                }
-                15 | 16 | 55 | 56 => {
-                    // Persistent loss / sale conditions — not discrete pulses.
-                    any_known = true;
-                    if !self.loss_matches(idx, ev.kind, ev.param) {
-                        return false;
-                    }
-                }
-                47 => {
-                    // ElapsedScenarioTime: same unit/comparison against absolute tick.
-                    any_known = true;
-                    let threshold =
-                        (ev.param.max(0) as u64).saturating_mul(TICKS_PER_SECOND as u64);
-                    if !((tick as u64) > threshold) {
-                        return false;
-                    }
-                }
-                27 => {
-                    // GlobalIsSet: per-mission global flag default false.
-                    any_known = true;
-                    let id = ev.param.max(0) as u32;
-                    if !self.globals.get(&id).copied().unwrap_or(false) {
-                        return false;
-                    }
-                }
-                28 => {
-                    // GlobalIsCleared: true while the global flag is unset.
-                    any_known = true;
-                    let id = ev.param.max(0) as u32;
-                    if self.globals.get(&id).copied().unwrap_or(false) {
-                        return false;
-                    }
-                }
-                36 => {
-                    any_known = true;
-                    let id = ev.param.max(0) as u32;
-                    if !self.locals.get(&id).copied().unwrap_or(false) {
-                        return false;
-                    }
-                }
-                37 => {
-                    any_known = true;
-                    let id = ev.param.max(0) as u32;
-                    if self.locals.get(&id).copied().unwrap_or(false) {
-                        return false;
-                    }
-                }
-                14 => {
-                    // MissionTimerExpired: one-advance pulse when countdown hits zero.
-                    any_known = true;
-                    if !self.timer_expire_pulse {
-                        return false;
-                    }
-                }
-                9 => {
-                    // DestroyedAllUnits: infantry + vehicles for named house.
-                    any_known = true;
-                    if !self.house_population_cleared(ev.param, PopCheck::Units) {
-                        return false;
-                    }
-                }
-                10 => {
-                    // DestroyedAllBuildings: kind-2 bases for named house.
-                    any_known = true;
-                    if !self.house_population_cleared(ev.param, PopCheck::Buildings) {
-                        return false;
-                    }
-                }
-                11 => {
-                    // DestroyedAll: every tracked object for named house.
-                    any_known = true;
-                    if !self.house_population_cleared(ev.param, PopCheck::All) {
-                        return false;
-                    }
-                }
-                12 => {
-                    // CreditsExceed: player credits strictly greater than threshold.
-                    any_known = true;
-                    let threshold = ev.param.max(0) as u32;
-                    if !(self.player_credits > threshold) {
-                        return false;
-                    }
-                }
-                52 => {
-                    // CreditsBelow: player credits strictly less than threshold.
-                    any_known = true;
-                    let threshold = ev.param.max(0) as u32;
-                    if !(self.player_credits < threshold) {
-                        return false;
-                    }
-                }
-                1
-                | 59
-                | 6
-                | 44
-                | 7
-                | 29
-                | 48
-                | 32
-                | 57
-                | 4
-                | 33
-                | 19
-                | 20
-                | 21
-                | 22
-                | 25
-                | 26
-                | 34
-                | 38..=43 => {
-                    // World pulses / produce / near-waypoint / line / health / focus.
-                    any_known = true;
-                    if !self.world_event_matches(idx, ev) {
-                        return false;
-                    }
-                }
-                60 => {
-                    // TechTypeExists: known rules type, global count >= P2 and at least one.
-                    any_known = true;
-                    if !self.tech_type_exists(ev) {
-                        return false;
-                    }
-                }
-                61 => {
-                    // TechTypeDoesNotExist: known rules type with zero living globally.
-                    any_known = true;
-                    if !self.tech_type_absent(ev) {
-                        return false;
-                    }
-                }
-                // Unsupported preconditions must block — never skip into a false win.
-                _ => return false,
-            }
-        }
-        if !any_known {
-            return false;
-        }
-        // Edge latch: after a successful fire until reset, timers/AnyEvent stay held off.
-        if t.fired_edge {
-            return false;
-        }
-        true
-    }
-
-    /// Resolve the `house` argument for `world.matches` without inventing slots.
-    ///
-    /// Events 1 / 59 / 44 / 25 / 26: `param` is a house id (`-1` → wildcard `None`).
-    /// Events 32 / 57 / 19 / 20 / 21 / 22 / 34: trigger owner house slot.
-    /// Events 4 / 33 / 38..=43 and other world kinds pass `None`.
-    /// Unresolved house / missing owner never counts as satisfied.
-    fn world_event_matches(&self, idx: usize, ev: &TriggerEvent) -> bool {
-        let house = match ev.kind {
-            1 | 59 | 44 | 25 | 26 => {
-                if ev.param == -1 {
-                    None
-                } else {
-                    let Some(key) = self.house_by_id.get(&ev.param) else {
-                        return false;
-                    };
-                    let Some(&slot) = self.house_pop_index.get(key) else {
-                        return false;
-                    };
-                    Some(slot)
-                }
-            }
-            32 | 57 | 19 | 20 | 21 | 22 | 34 => {
-                let Some(slot) = self.triggers.get(idx).and_then(|t| t.owner_house) else {
-                    return false;
-                };
-                Some(slot)
-            }
-            _ => None,
-        };
-        self.world.matches(idx, ev.kind, ev.param, house)
-    }
-
-    /// True only when the house resolved, has appeared on-map, and matching stock is gone.
-    fn house_population_cleared(&self, house_id: i64, check: PopCheck) -> bool {
-        let Some(key) = self.house_by_id.get(&house_id) else {
-            return false;
-        };
-        let Some(&idx) = self.house_pop_index.get(key) else {
-            return false;
-        };
-        let Some(pop) = self.house_pops.get(idx) else {
-            return false;
-        };
-        if !pop.ever_seen {
-            return false;
-        }
-        match check {
-            PopCheck::Units => pop.units == 0,
-            PopCheck::Buildings => pop.buildings == 0,
-            PopCheck::All => pop.units == 0 && pop.buildings == 0,
-        }
-    }
-
-    fn tech_type_obs(&self, ev: &TriggerEvent) -> Option<&TechTypeObs> {
-        let name = ev.type_name.as_deref()?;
-        let obs = self.tech_types.get(&normalize(name))?;
-        if !obs.known {
-            return None;
-        }
-        Some(obs)
-    }
-
-    fn tech_type_exists(&self, ev: &TriggerEvent) -> bool {
-        let Some(obs) = self.tech_type_obs(ev) else {
-            return false;
-        };
-        let need = (ev.param.max(0) as u32).max(1);
-        obs.count >= need
-    }
-
-    fn tech_type_absent(&self, ev: &TriggerEvent) -> bool {
-        let Some(obs) = self.tech_type_obs(ev) else {
-            return false;
-        };
-        obs.count == 0
-    }
 
     fn fire_trigger(
         &mut self,
@@ -1257,7 +1426,15 @@ impl Mission {
                 let rearm = self.triggers[idx].events.iter().any(|event| {
                     matches!(
                         event.kind,
-                        13 | 51 | 1 | 59 | 6 | 44 | 7 | 29 | 48 | 19 | 25 | 26 | 38..=43
+                        13 | 51
+                            | 1 | 2
+                            | 6 | 7
+                            | 19 | 25
+                            | 26 | 29
+                            | 31 | 38..=44
+                            | 48 | 49
+                            | 50 | 53
+                            | 54 | 59
                     )
                 });
                 self.triggers[idx].fired_edge = !rearm;
@@ -1306,319 +1483,6 @@ impl Mission {
         }
     }
 
-    fn run_action(
-        &mut self,
-        idx: usize,
-        action: &TriggerAction,
-        tick: u32,
-        depth: u32,
-        arrivals: &mut Vec<Arrival>,
-        fires: &mut u32,
-    ) {
-        match action.kind {
-            7 => {
-                // ReinforcementTeam: TeamType waypoint / transport waypoint.
-                self.reinforce(&action.params[1], None, arrivals);
-            }
-            80 => {
-                // Reinforcement: optional action waypoint (P7), numeric or alpha.
-                let wp = parse_alpha_waypoint(&action.params[6]);
-                self.reinforce(&action.params[1], wp, arrivals);
-            }
-            107 => {
-                // ReinforcementByChrono: same spawn as 80, cue only when units arrive.
-                let wp = parse_alpha_waypoint(&action.params[6]);
-                let before = arrivals.len();
-                self.reinforce(&action.params[1], wp, arrivals);
-                if arrivals.len() > before {
-                    let landed = &arrivals[before];
-                    self.push_cue(
-                        tick,
-                        107,
-                        String::new(),
-                        Some(landed.x),
-                        Some(landed.y),
-                        None,
-                    );
-                }
-            }
-            127 => {
-                // StartChronoScreenEffect: P2 = positive duration ticks.
-                if let Some(d) = parse_positive_ticks(&action.params[1]) {
-                    self.chrono_screen = Some((tick, d));
-                }
-            }
-            139 => {
-                // BlackoutRadar: only when trigger owner is the local player.
-                if let Some(d) = parse_positive_ticks(&action.params[1]) {
-                    let owner = self.triggers[idx].owner_name.trim();
-                    if !owner.is_empty()
-                        && !is_none(owner)
-                        && self.player_keys.contains(&normalize(owner))
-                    {
-                        self.radar_offline_until = Some(tick.saturating_add(d));
-                    }
-                }
-            }
-            1 => {
-                // WinnerIs: named house (CountryType / Houses id) wins.
-                let house_id = parse_i64(&action.params[1]).unwrap_or(0);
-                self.apply_scenario_end(true, house_id);
-            }
-            2 => {
-                // LoserIs: named house loses.
-                let house_id = parse_i64(&action.params[1]).unwrap_or(0);
-                self.apply_scenario_end(false, house_id);
-            }
-            11 => {
-                // TextTrigger: raw CSF key in P2.
-                self.push_text(&action.params[1]);
-            }
-            22 => {
-                // ForceTrigger: run actions now; ignore disabled / gates.
-                if let Some(idx) = self.find_trigger(&action.params[1]) {
-                    self.force_trigger(idx, tick, depth + 1, arrivals, fires);
-                }
-            }
-            23 => {
-                self.timer_running = self.timer_remaining_ticks.is_some_and(|t| t > 0);
-            }
-            24 => {
-                self.timer_running = false;
-            }
-            25 => {
-                let secs = parse_timer_seconds(&action.params[1]);
-                self.add_timer_seconds(secs);
-            }
-            26 => {
-                let secs = parse_timer_seconds(&action.params[1]);
-                self.add_timer_seconds(-secs);
-            }
-            27 => {
-                let secs = parse_timer_seconds(&action.params[1]).max(0) as u32;
-                self.set_timer_seconds(secs);
-                self.timer_running = true;
-                if self.timer_remaining_ticks == Some(0) {
-                    self.timer_expire_pulse = true;
-                    self.timer_running = false;
-                }
-            }
-            103 => {
-                // TimerText: raw CSF / label key in P2.
-                let raw = action.params[1].trim();
-                if raw.is_empty() || is_none(raw) {
-                    self.timer_label = None;
-                } else {
-                    self.timer_label = Some(raw.to_string());
-                }
-            }
-            53 => {
-                // EnableTrigger — ordinary checks wait until the next advance.
-                // Already-enabled (and not finished) must not zero the relative timer.
-                // Out-of-difficulty targets cannot be re-armed.
-                // Permanently destroyed triggers (12 / 70) stay dead.
-                // Finished (non-destroyed) OnceAll rebuilds the full init target set;
-                // mid-Disable before finished keeps deducted OnceAll progress.
-                // Cumulative diagnostics (execution_count) are never cleared here.
-                if let Some(idx) = self.find_trigger(&action.params[1]) {
-                    if !self.difficulty_allows(idx) {
-                        // leave dormant
-                    } else if self.triggers[idx].destroyed {
-                        // permanent — leave alone
-                    } else {
-                        let was_finished = {
-                            let t = &mut self.triggers[idx];
-                            if !t.disabled && !t.finished {
-                                // leave timer_origin / fired_edge alone
-                                false
-                            } else {
-                                let was_finished = t.finished;
-                                t.disabled = false;
-                                t.timer_origin = tick;
-                                t.fired_edge = false;
-                                if was_finished {
-                                    t.finished = false;
-                                }
-                                was_finished
-                            }
-                        };
-                        if was_finished {
-                            self.world.restart_once_all(idx);
-                        }
-                    }
-                }
-            }
-            54 => {
-                if let Some(idx) = self.find_trigger(&action.params[1]) {
-                    self.triggers[idx].disabled = true;
-                }
-            }
-            12 => {
-                // DestroyTrigger — permanent; index retained.
-                if let Some(idx) = self.find_trigger(&action.params[1]) {
-                    self.destroy_trigger_permanent(idx);
-                }
-            }
-            70 => {
-                // DestroyTag: P2 = tag id; permanently destroy every bound / attached trigger.
-                let tag = action.params[1].as_str();
-                let n = self.triggers.len();
-                for i in 0..n {
-                    if self.world.has_tag(i, tag) {
-                        self.destroy_trigger_permanent(i);
-                    }
-                }
-            }
-            46 => {
-                // LockInput.
-                self.input_locked = true;
-            }
-            47 => {
-                // UnlockInput.
-                self.input_locked = false;
-            }
-            4 | 5 => {
-                // CreateTeam / DestroyTeam — queue via recruiter (P2 = TeamType id).
-                self.recruits.queue(action.kind, &action.params[1]);
-            }
-            28 => {
-                // GlobalSet: variable index in P2; illegal / negative skipped.
-                if let Some(id) = parse_variable_index(&action.params[1]) {
-                    self.globals.insert(id, true);
-                }
-            }
-            29 => {
-                // GlobalClear: variable index in P2; illegal / negative skipped.
-                if let Some(id) = parse_variable_index(&action.params[1]) {
-                    self.globals.insert(id, false);
-                }
-            }
-            56 => {
-                // LocalSet: variable index in P2; illegal / negative skipped.
-                if let Some(id) = parse_variable_index(&action.params[1]) {
-                    self.locals.insert(id, true);
-                }
-            }
-            57 => {
-                // LocalClear: variable index in P2; illegal / negative skipped.
-                if let Some(id) = parse_variable_index(&action.params[1]) {
-                    self.locals.insert(id, false);
-                }
-            }
-            16 => {
-                // RevealMap.
-                self.sight.push(SightEffect::RevealAll);
-            }
-            17 | 18 => {
-                // RevealAroundWaypoint / RevealWaypointZone — same radius+waypoint decode.
-                if let Some((x, y)) = self.waypoint_xy_from_action_param(&action.params[1]) {
-                    self.sight.push(SightEffect::Reveal {
-                        x,
-                        y,
-                        radius: DEFAULT_REVEAL_TRIGGER_RADIUS,
-                    });
-                }
-            }
-            51 => {
-                // ReshroudMap.
-                self.sight.push(SightEffect::Reset);
-            }
-            101 => {
-                // UnrevealAroundWaypoint.
-                if let Some((x, y)) = self.waypoint_xy_from_action_param(&action.params[1]) {
-                    self.sight.push(SightEffect::Hide {
-                        x,
-                        y,
-                        radius: DEFAULT_REVEAL_TRIGGER_RADIUS,
-                    });
-                }
-            }
-            19 => {
-                // PlaySoundFx: sound name in P2; no map cell.
-                if let Some(value) = sanitize_cue_value(&action.params[1]) {
-                    self.push_cue(tick, 19, value, None, None, None);
-                }
-            }
-            21 => {
-                // PlaySpeech: EVA / speech id in P2; no map cell.
-                if let Some(value) = sanitize_cue_value(&action.params[1]) {
-                    self.push_cue(tick, 21, value, None, None, None);
-                }
-            }
-            99 => {
-                // PlaySoundFxAt: sound in P2, waypoint in P7 only.
-                if let Some(value) = sanitize_cue_value(&action.params[1]) {
-                    if let Some((x, y)) = self.waypoint_xy_from_action_param(&action.params[6]) {
-                        self.push_cue(tick, 99, value, Some(x), Some(y), None);
-                    }
-                }
-            }
-            116 => {
-                // StopSoundsAt: waypoint in P7 only; value optional.
-                if let Some((x, y)) = self.waypoint_xy_from_action_param(&action.params[6]) {
-                    let value = sanitize_cue_value(&action.params[1]).unwrap_or_default();
-                    self.push_cue(tick, 116, value, Some(x), Some(y), None);
-                }
-            }
-            48 | 112 => {
-                // MoveCamera / CenterCamera: P7 waypoint, fall back to P2.
-                if let Some((x, y)) = self
-                    .waypoint_xy_from_action_param(&action.params[6])
-                    .or_else(|| self.waypoint_xy_from_action_param(&action.params[1]))
-                {
-                    let value = sanitize_cue_value(&action.params[1]).unwrap_or_default();
-                    self.push_cue(tick, action.kind, value, Some(x), Some(y), None);
-                }
-            }
-            55 => {
-                // CreateRadarEvent: type in P2, waypoint in P7 only.
-                if let Some(value) = sanitize_cue_value(&action.params[1]) {
-                    if let Some((x, y)) = self.waypoint_xy_from_action_param(&action.params[6]) {
-                        self.push_cue(tick, 55, value, Some(x), Some(y), None);
-                    }
-                }
-            }
-            41 => {
-                // Play animation at waypoint: P2 = 0-based Animations index, P7 = waypoint.
-                if let Some(index) = flashes::parse_anim_index(&action.params[1]) {
-                    if let Some((x, y)) = self.waypoint_xy_from_action_param(&action.params[6]) {
-                        self.push_cue(tick, 41, index.to_string(), Some(x), Some(y), None);
-                    }
-                }
-            }
-            114 => {
-                // Sidebar tab: P2 = slot 0..=3; no map cell.
-                if let Some(slot) = flashes::parse_sidebar_slot(&action.params[1]) {
-                    self.push_cue(tick, 114, slot.to_string(), None, None, None);
-                }
-            }
-            115 => {
-                // Flash sidebar cameo: P2 = type name, P7 = duration ticks (0/invalid → no flash).
-                if let Some(value) = sanitize_cue_value(&action.params[1]) {
-                    let duration = flashes::parse_flash_duration(&action.params[6]);
-                    self.push_cue(tick, 115, value, None, None, duration);
-                }
-            }
-            104 => {
-                // Flash TeamType members: fog-safe via flashUntil, never a raw cue.
-                if let Some(duration) = flashes::parse_flash_duration(&action.params[6]) {
-                    self.flashes.queue_team(&action.params[1], tick, duration);
-                }
-            }
-            131 => {
-                // Flash BuildingType instances alive at bind: fog-safe, never a raw cue.
-                if let Some(duration) = flashes::parse_flash_duration(&action.params[6]) {
-                    self.flashes
-                        .queue_building(&action.params[1], tick, duration);
-                }
-            }
-            3 | 6 | 9 | 14 | 32 | 36 | 60 | 63 | 81 | 106 | 111 | 119..=122 | 125 | 128 | 130 => {
-                self.queue_effect(idx, action);
-            }
-            // 67 AnnounceWin / 68 AnnounceLose are EVA-only and must not set winner.
-            _ => {}
-        }
-    }
 
     fn waypoint_xy_from_action_param(&self, raw: &str) -> Option<(i32, i32)> {
         let wp = parse_waypoint_number(raw).or_else(|| parse_alpha_waypoint(raw))?;
@@ -2273,6 +2137,48 @@ fn normalize(s: &str) -> String {
 
 fn is_none(s: &str) -> bool {
     s.eq_ignore_ascii_case("none") || s.eq_ignore_ascii_case("<none>")
+}
+
+/// Enable (or insert ledger-only) base plan when ProductionBegins latches a house.
+/// Player side stays disabled for rebuild; credits ledger is still present for obs.
+fn enable_plan_for_production(
+    plans: &mut Vec<BasePlan>,
+    house: &str,
+    house_pop_index: &HashMap<String, usize>,
+    player_keys: &HashSet<String>,
+    ally_keys: &HashSet<String>,
+) {
+    let key = normalize(house);
+    if key.is_empty() || is_none(house) {
+        return;
+    }
+    let side = if player_keys.contains(&key) {
+        0
+    } else if ally_keys.contains(&key) {
+        2
+    } else {
+        1
+    };
+    if let Some(plan) = plans.iter_mut().find(|p| p.owner == key) {
+        if side != 0 {
+            plan.enabled = true;
+            plan.side = side;
+        }
+        return;
+    }
+    // Late latch for a house absent from map plans (still needs a recruit ledger).
+    if !house_pop_index.contains_key(&key) && side == 0 {
+        return;
+    }
+    plans.push(BasePlan {
+        owner: key,
+        side,
+        enabled: side != 0,
+        nodes: Vec::new(),
+        job: None,
+        retry: 0,
+        credits: 0,
+    });
 }
 
 fn parse_bool_flag(s: &str) -> bool {
@@ -5592,5 +5498,222 @@ mod tests {
         );
         assert!(mission.known_owner_differs(1, "Soviets"));
         assert!(mission.known_owner_differs(1, "soviets"));
+    }
+
+    #[test]
+    fn ambient_actions_drive_field_globals_targets_and_cues() {
+        // 0.0f bits → rate wait 0; 0.5f bits → step 500 milli.
+        const RATE_ZERO_BITS: &str = "0";
+        const STEP_HALF_BITS: &str = "1056964608";
+        let secs = sections(&[
+            ("Basic", &[("Player", "Greece")]),
+            ("Greece", &[("Country", "Greeks"), ("Allies", "Greece")]),
+            ("Houses", &[("0", "Greece")]),
+            ("Triggers", &[("light", "Greece,<none>,Light,0,1,1,1,0")]),
+            ("Events", &[("light", "1,8,0,0")]),
+            (
+                "Actions",
+                &[(
+                    "light",
+                    &format!(
+                        "5,71,0,{STEP_HALF_BITS},0,0,0,0,A,72,0,{RATE_ZERO_BITS},0,0,0,0,A,73,0,50,0,0,0,0,A,142,0,30,0,0,0,0,A,144,0,75,0,0,0,0,A"
+                    ),
+                )],
+            ),
+        ]);
+        let mut mission = Mission::new(&secs);
+        let map = rera21_sim::battle::LightingState {
+            ambient: 1000,
+            red: 1000,
+            green: 1000,
+            blue: 1000,
+        };
+        let ion = rera21_sim::battle::LightingState {
+            ambient: 870,
+            red: 300,
+            green: 400,
+            blue: 750,
+        };
+        mission.set_map_lighting_profiles(map, ion);
+        let mut battle = rera21_sim::battle::Battle::new(4, 4, vec![], vec![false; 16]);
+        battle.field_set_globals(rera21_sim::battle::FieldGlobals {
+            ambient_change_rate_1000: 100,
+            ambient_change_step_1000: 10,
+        });
+        battle.field_set_lighting(map);
+
+        let _ = mission.advance(0);
+        mission.apply_pending_lighting(&mut battle);
+
+        let g = battle.field_globals();
+        assert_eq!(g.ambient_change_rate_1000, 0);
+        assert_eq!(g.ambient_change_step_1000, 500);
+        assert!(battle.field_lighting_pending());
+
+        let cues = mission.status().cues;
+        assert!(
+            cues.iter().any(|c| c.kind == 142 && c.value == "3000"),
+            "retint red cue"
+        );
+        assert!(
+            cues.iter().any(|c| c.kind == 144 && c.value == "7500"),
+            "retint blue cue"
+        );
+
+        // rate 0 → step 500: ambient 1000→500 (done); red 1000→500 (→300);
+        // Blue is already within one step. Clamp to its target without overshoot.
+        battle.tick_field();
+        let lit = battle.field_lighting();
+        assert_eq!(lit.ambient, 500);
+        assert_eq!(lit.red, 500);
+        assert_eq!(lit.blue, 750);
+        assert!(battle.field_lighting_pending());
+        battle.tick_field();
+        let lit = battle.field_lighting();
+        assert_eq!(lit.red, 300);
+        assert_eq!(lit.blue, 750);
+        assert!(!battle.field_lighting_pending());
+    }
+
+    #[test]
+    fn ion_storm_snap_and_expire_restore_map_lighting() {
+        let secs = sections(&[
+            ("Basic", &[("Player", "Greece")]),
+            ("Greece", &[("Country", "Greeks"), ("Allies", "Greece")]),
+            ("Houses", &[("0", "Greece")]),
+            ("Triggers", &[("storm", "Greece,<none>,Storm,0,1,1,1,0")]),
+            ("Events", &[("storm", "1,8,0,0")]),
+            ("Actions", &[("storm", "1,44,0,3,0,0,0,0,A")]),
+        ]);
+        let mut mission = Mission::new(&secs);
+        let map = rera21_sim::battle::LightingState::default();
+        let ion = rera21_sim::battle::LightingState {
+            ambient: 870,
+            red: 300,
+            green: 400,
+            blue: 750,
+        };
+        mission.set_map_lighting_profiles(map, ion);
+        let mut battle = rera21_sim::battle::Battle::new(2, 2, vec![], vec![false; 4]);
+        battle.field_set_lighting(map);
+
+        let _ = mission.advance(0);
+        mission.apply_ion_storm_lighting(true, &mut battle);
+        assert_eq!(battle.field_lighting(), ion);
+        assert!(mission.ion_storm_active(0));
+        assert!(mission.ion_storm_active(2));
+        assert!(!mission.ion_storm_active(3));
+
+        mission.expire_ion_storm_lighting(2, &mut battle);
+        assert_eq!(battle.field_lighting(), ion, "still inside duration");
+        mission.expire_ion_storm_lighting(3, &mut battle);
+        assert_eq!(battle.field_lighting(), map);
+        assert!(!mission.ion_storm_active(3));
+    }
+
+    #[test]
+    fn ambient_edge_detects_brightening_above_daylight() {
+        let secs = sections(&[
+            ("Basic", &[("Player", "Greece")]),
+            ("Greece", &[("Country", "Greeks"), ("Allies", "Greece")]),
+            ("Houses", &[("0", "Greece")]),
+            (
+                "Triggers",
+                &[
+                    ("brighten", "Greece,<none>,Brighten,0,1,1,1,0"),
+                    ("edge", "Greece,<none>,Edge,0,1,1,1,0"),
+                ],
+            ),
+            (
+                "Events",
+                &[
+                    ("brighten", "1,8,0,0"),
+                    ("edge", "1,46,0,125"),
+                ],
+            ),
+            (
+                "Actions",
+                &[
+                    (
+                        "brighten",
+                        "3,72,0,0,0,0,0,0,A,71,0,1056964608,0,0,0,0,A,73,0,150,0,0,0,0,A",
+                    ),
+                    ("edge", "1,11,0,Above,0,0,0,0,A"),
+                ],
+            ),
+        ]);
+        let mut mission = Mission::new(&secs);
+        let mut battle = rera21_sim::battle::Battle::new(2, 2, vec![], vec![false; 4]);
+        battle.field_set_globals(rera21_sim::battle::FieldGlobals {
+            ambient_change_rate_1000: 0,
+            ambient_change_step_1000: 500,
+        });
+        battle.field_set_lighting(rera21_sim::battle::LightingState::default());
+
+        mission.sync_ambient_from_field(&battle);
+        mission.clear_condition_pulses();
+
+        let _ = mission.advance(0);
+        mission.apply_pending_lighting(&mut battle);
+        battle.tick_field();
+        mission.sync_ambient_from_field(&battle);
+        let _ = mission.advance(1);
+        assert!(
+            mission.triggers[1].execution_count >= 1,
+            "ambient-above edge must fire after field reaches 150%"
+        );
+    }
+
+    #[test]
+    fn ambient_edge_uses_live_field_sample() {
+        let secs = sections(&[
+            ("Basic", &[("Player", "Greece")]),
+            ("Greece", &[("Country", "Greeks"), ("Allies", "Greece")]),
+            ("Houses", &[("0", "Greece")]),
+            (
+                "Triggers",
+                &[
+                    ("dim", "Greece,<none>,Dim,0,1,1,1,0"),
+                    ("edge", "Greece,<none>,Edge,0,1,1,1,0"),
+                ],
+            ),
+            (
+                "Events",
+                &[
+                    ("dim", "1,8,0,0"),
+                    ("edge", "1,45,0,80"),
+                ],
+            ),
+            (
+                "Actions",
+                &[
+                    (
+                        "dim",
+                        "3,72,0,0,0,0,0,0,A,71,0,1056964608,0,0,0,0,A,73,0,50,0,0,0,0,A",
+                    ),
+                    ("edge", "1,11,0,Below,0,0,0,0,A"),
+                ],
+            ),
+        ]);
+        let mut mission = Mission::new(&secs);
+        let mut battle = rera21_sim::battle::Battle::new(2, 2, vec![], vec![false; 4]);
+        battle.field_set_globals(rera21_sim::battle::FieldGlobals {
+            ambient_change_rate_1000: 0,
+            ambient_change_step_1000: 500,
+        });
+        battle.field_set_lighting(rera21_sim::battle::LightingState::default());
+
+        mission.sync_ambient_from_field(&battle);
+        mission.clear_condition_pulses();
+
+        let _ = mission.advance(0);
+        mission.apply_pending_lighting(&mut battle);
+        battle.tick_field();
+        mission.sync_ambient_from_field(&battle);
+        let _ = mission.advance(1);
+        assert!(
+            mission.triggers[1].execution_count >= 1,
+            "ambient-below edge must fire after field reaches 50%"
+        );
     }
 }

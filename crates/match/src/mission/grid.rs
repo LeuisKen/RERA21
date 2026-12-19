@@ -1,5 +1,7 @@
 //! Per-house power surplus and factory counts for campaign events 17 / 30 / 58.
 //! Observation reuses one vec keyed by population slot; matching never invents houses.
+//! `conditions_met` requires a completed `observe_grid` this advance; incomplete
+//! rules lookups keep the predicates false (never a false positive win).
 
 use rera21_sim::battle::{Battle, KIND_BASE};
 

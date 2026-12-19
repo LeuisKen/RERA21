@@ -1,3 +1,6 @@
+//! Building / object footprints: clipped cell iterators and impassable-row masks.
+//! Column-major cell walk matches placement / occupation paint order.
+
 /// A rectangle with a signed origin and non-negative extent.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Rect {
@@ -82,5 +85,63 @@ impl Rect {
             y_start: clip_y0 as u16,
             y_end: clip_y1 as u16,
         }
+    }
+
+    /// Impassable footprint for path blockers (baseline building `isBlockerObject`).
+    ///
+    /// `impassable_cols` is the number of western columns that block (`numberImpassableRows`
+    /// / foundation width, or factory width−apron). Infantry typically uses full width.
+    /// Returns a rect clipped to those columns (height unchanged). Zero cols → empty.
+    pub fn impassable(self, impassable_cols: u16) -> Rect {
+        let w = self.width.min(impassable_cols);
+        Rect {
+            x: self.x,
+            y: self.y,
+            width: w,
+            height: self.height,
+        }
+    }
+
+    /// Whether `(px, py)` lies in the impassable blocker rect (inclusive origin,
+    /// exclusive far edge after shrinking by one cell on each axis when extent > 0,
+    /// matching baseline `rectContainsPoint` with `width-1` / `height-1`).
+    pub fn blocks_point(self, impassable_cols: u16, px: i32, py: i32) -> bool {
+        let block = self.impassable(impassable_cols);
+        if block.width == 0 || block.height == 0 {
+            return false;
+        }
+        let x1 = block.x.saturating_add(i32::from(block.width.saturating_sub(1)));
+        let y1 = block.y.saturating_add(i32::from(block.height.saturating_sub(1)));
+        px >= block.x && py >= block.y && px <= x1 && py <= y1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Rect;
+
+    #[test]
+    fn impassable_cols_and_point_block() {
+        let r = Rect {
+            x: 2,
+            y: 3,
+            width: 4,
+            height: 3,
+        };
+        let west = r.impassable(2);
+        assert_eq!(
+            west,
+            Rect {
+                x: 2,
+                y: 3,
+                width: 2,
+                height: 3
+            }
+        );
+        // width-1 / height-1 inclusive far edge.
+        assert!(r.blocks_point(2, 2, 3));
+        assert!(r.blocks_point(2, 3, 5));
+        assert!(!r.blocks_point(2, 4, 3));
+        assert!(!r.blocks_point(0, 2, 3));
     }
 }

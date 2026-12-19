@@ -2,18 +2,24 @@
 //!
 //! OverlayTypes plus rules(md)/art(md), theater SHP with overlay/iso/unit/anim
 //! palettes, pre-cached frames (keyed by file + palette), and cell-bucket culling.
-//! Missing art is skipped (never invented); load never panics.
+//! Neutral buildings also load Idle/Active looping layers from art (own NewTheater,
+//! Rate timing, X/Y anchors, and palettes). Missing art is skipped (never invented);
+//! load never panics.
 
 mod lighting;
 
 use crate::canvas::{Canvas, Image};
 use crate::library::Library;
 use crate::terrain::Terrain;
-use lighting::{Lamps, draw_lamps, is_invisible_in_game, is_pure_lightpost};
+use lighting::{
+    Lamp, LampRecipe, Lamps, LightHints, ObjectKind, draw_lamp_items, draw_lamps,
+    is_invisible_in_game, is_pure_lightpost, resolve_object_mode,
+};
 use rera21_assets::ini::Ini;
 use rera21_assets::pal::Palette;
 use rera21_assets::shp::Shp;
-use rera21_match::battle::BattleResponse;
+use rera21_match::battle::{BattleResponse, UnitDto};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 const VIEW_W: i32 = 1112;
@@ -26,6 +32,19 @@ const CELL_BUCKET: i32 = 16;
 const SHADOW_COVER: u8 = 140;
 /// Standard ore/gem body frames prewarmed per SHP+palette (0..=11).
 const ORE_PREWARM_LAST: usize = 11;
+/// Frames/minute default: rate 900 advances one frame per battle tick.
+const DEFAULT_ANIM_RATE: u32 = 900;
+/// Diamond-top lift for building body + Idle/Active layers (tile-center pose).
+const BUILDING_TOP_DY: i32 = 15;
+const NUM_BOUND: i32 = 1_000_000;
+/// Ready-state looping overlays on neutral structures (body drawn separately).
+const LOOP_LAYER_KEYS: &[&str] = &[
+    "IdleAnim",
+    "ActiveAnim",
+    "ActiveAnimTwo",
+    "ActiveAnimThree",
+    "ActiveAnimFour",
+];
 
 const BRIDGE_LOW_WOOD: (i32, i32) = (74, 99);
 const BRIDGE_LOW_CONCRETE: (i32, i32) = (205, 230);
@@ -75,7 +94,7 @@ struct DrawItem {
     cell_ry: i32,
     depth: f64,
     shadow_start: usize,
-    /// 0.5 low bridge, 0.75 default HUD lift.
+    /// 0.5 low bridge, 0.75 default HUD lift (ignored when `building_anchor`).
     anchor_y: f64,
     ore: bool,
     /// Cleared by `apply_ore_update(..., None)`; ignored when not ore.
@@ -86,6 +105,34 @@ struct DrawItem {
     body: usize,
     /// Optional shadow mask index in `frames`.
     shadow: usize,
+    /// Indices into `Decor::anim_layers` (Idle/Active…); empty = static body only.
+    anims: Vec<usize>,
+    /// Building-style center anchor at diamond top (body + looping layers).
+    building_anchor: bool,
+    /// Theater lighting sample mode for body + looping layers (unless layer opts out).
+    light: crate::lighting::Mode,
+}
+
+/// One Idle/Active looping overlay: prewarmed playable frames + battle-tick timing.
+struct AnimLayer {
+    /// Body frame ids for relative indices `0..count` (absolute SHP start baked in).
+    bodies: Vec<usize>,
+    /// Parallel soft-shadow ids (`usize::MAX` = none).
+    shadows: Vec<usize>,
+    rate: u32,
+    reverse: bool,
+    loop_count: i32,
+    x: i32,
+    y: i32,
+    /// Art `UseNormalLight` → sample Mode::None instead of the parent building mode.
+    normal_light: bool,
+}
+
+/// Cached live-building lamps keyed by a cheap unit fingerprint.
+#[derive(Default)]
+struct LiveLamps {
+    key: u64,
+    items: Vec<Lamp>,
 }
 
 /// Pre-loaded map decor sprites (ore/gems, trees/rocks, neutral buildings).
@@ -96,9 +143,15 @@ pub struct Decor {
     frames: Vec<Image>,
     /// Shared ore/gem body frame ids; cells store an index into this table.
     ore_sheets: Vec<Vec<usize>>,
+    /// Looping Idle/Active layers referenced by `DrawItem::anims`.
+    anim_layers: Vec<AnimLayer>,
     max_z: u8,
-    /// Ground lamps from all Structures (including pure / invisible posts).
+    /// Independent / decor-only ground lamps (not tied to a living building).
     lamps: Lamps,
+    /// Type id (lower) → pre-baked lamp recipe; sheets live in `lamps`.
+    lamp_recipes: HashMap<String, LampRecipe>,
+    /// Living KIND_BASE lamps synced from battle state (create / destroy / sell).
+    live_lamps: RefCell<LiveLamps>,
 }
 
 impl Decor {
@@ -215,6 +268,9 @@ impl Decor {
                     ore_sheet: usize::MAX,
                     body,
                     shadow,
+                    anims: Vec::new(),
+                    building_anchor: false,
+                    light: light_mode_for(&art, &rules_fields, Kind::Overlay),
                 });
                 continue;
             }
@@ -324,6 +380,9 @@ impl Decor {
                 ore_sheet,
                 body,
                 shadow,
+                anims: Vec::new(),
+                building_anchor: false,
+                light: light_mode_for(&art, &art_rules, Kind::Overlay),
             });
         }
 
@@ -383,11 +442,32 @@ impl Decor {
                     ore_sheet: usize::MAX,
                     body,
                     shadow,
+                    anims: Vec::new(),
+                    building_anchor: false,
+                    light: light_mode_for(&art, &rules_fields, Kind::Terrain),
                 });
             }
         }
 
         let mut lamps = Lamps::default();
+        let mut lamp_recipes: HashMap<String, LampRecipe> = HashMap::new();
+        // Pre-bake every BuildingTypes light so mid-game construction can light
+        // without rescanning rules or rebuilding sheets each frame.
+        if let Some(entries) = rules.section("BuildingTypes") {
+            for (_, name) in entries {
+                let type_name = name.trim();
+                if type_name.is_empty() {
+                    continue;
+                }
+                let rules_fields = section_map(&rules, type_name);
+                let art = resolve_object_art(&art_ini, type_name, Kind::Building, &rules_fields);
+                let foundation = parse_foundation(&art.foundation);
+                if let Some(recipe) = lamps.recipe_from_rules(&rules_fields, foundation) {
+                    lamp_recipes.insert(type_name.to_ascii_lowercase(), recipe);
+                }
+            }
+        }
+        let mut anim_layers: Vec<AnimLayer> = Vec::new();
         if let Some(entries) = ini.section("Structures") {
             for (_, value) in entries {
                 let fields: Vec<&str> = value.split(',').map(|s| s.trim()).collect();
@@ -407,18 +487,31 @@ impl Decor {
                 let foundation = parse_foundation(&art.foundation);
                 let frx = f64::from(rx) + f64::from(foundation.0 - 1) * 0.5;
                 let fry = f64::from(ry) + f64::from(foundation.1 - 1) * 0.5;
-                lamps.push_from_rules(&rules_fields, frx, fry);
-
-                let hide_model = is_invisible_in_game(&rules_fields)
+                let independent = is_invisible_in_game(&rules_fields)
                     || is_pure_lightpost(&rules_fields, type_name);
+                let entityized = land.site_size(rx, ry).is_some();
+                let live_owner = !is_neutral_owner(owner);
+                if let Some(recipe) = lamps.recipe_from_rules(&rules_fields, foundation) {
+                    // Map overrides win over the BuildingTypes bake.
+                    lamp_recipes.insert(type_name.to_ascii_lowercase(), recipe);
+                    // Independent posts stay map-static. Real buildings that are
+                    // (or will be) battle units sync lamps from living state only
+                    // — never leave an orphan glow after destroy / sell.
+                    let keep_static = independent || (!entityized && !live_owner);
+                    if keep_static {
+                        lamps.push_recipe(recipe, frx, fry);
+                    }
+                }
+
+                let hide_model = independent;
                 if hide_model {
                     continue;
                 }
                 // Live side-3 entity already owns this anchor — skip static SHP ghost.
-                if land.site_size(rx, ry).is_some() {
+                if entityized {
                     continue;
                 }
-                if !is_neutral_owner(owner) {
+                if live_owner {
                     // Player / enemy campaign structures are battle units — skip duplicate art.
                     continue;
                 }
@@ -452,6 +545,24 @@ impl Decor {
                 if body == usize::MAX {
                     continue;
                 }
+                let art_section = section_map(&art_ini, &resolve_art_section_name(
+                    &art_ini,
+                    type_name,
+                    &rules_fields,
+                ));
+                let anims = load_structure_anim_layers(
+                    lib,
+                    theater,
+                    &unit_pal_name,
+                    &art_ini,
+                    &art_section,
+                    &mut palettes,
+                    &mut shp_cache,
+                    &mut frame_index,
+                    &mut frames,
+                    &mut anim_layers,
+                );
+                let building_anchor = !anims.is_empty();
                 items.push(DrawItem {
                     rx: frx,
                     ry: fry,
@@ -465,6 +576,9 @@ impl Decor {
                     ore_sheet: usize::MAX,
                     body,
                     shadow,
+                    anims,
+                    building_anchor,
+                    light: light_mode_for(&art, &rules_fields, Kind::Building),
                 });
             }
         }
@@ -491,8 +605,11 @@ impl Decor {
             buckets,
             frames,
             ore_sheets,
+            anim_layers,
             max_z,
             lamps,
+            lamp_recipes,
+            live_lamps: RefCell::new(LiveLamps::default()),
         }
     }
 
@@ -539,86 +656,229 @@ impl Decor {
     /// Blit visible decor. Ore/gem cells listed in `state.depleted` are skipped.
     /// Ground lamps still run when `items` is empty.
     pub fn draw(&self, c: &mut Canvas, land: &Terrain, cam: (i32, i32), state: &BattleResponse) {
-        if !self.items.is_empty() {
-            let depleted = depleted_cells(state);
-            let range = cell_range_for_view(cam, self.max_z);
-            let left = -VIEW_PAD;
-            let right = VIEW_W + VIEW_PAD;
-            let top = -VIEW_PAD;
-            let bottom = VIEW_H + VIEW_PAD;
-            let bx0 = floor_div(range.0, CELL_BUCKET);
-            let bx1 = floor_div(range.1, CELL_BUCKET);
-            let by0 = floor_div(range.2, CELL_BUCKET);
-            let by1 = floor_div(range.3, CELL_BUCKET);
+        self.paint_items(c, land, cam, state, None);
+        self.draw_lights(c, land, cam, Some(state));
+    }
 
-            let mut visible: Vec<usize> = Vec::new();
-            for by in by0..=by1 {
-                for bx in bx0..=bx1 {
-                    let Some(bucket) = self.buckets.get(&(bx, by)) else {
-                        continue;
-                    };
-                    for &idx in bucket {
-                        let item = &self.items[idx];
-                        if item.cell_rx < range.0
-                            || item.cell_rx > range.1
-                            || item.cell_ry < range.2
-                            || item.cell_ry > range.3
-                        {
-                            continue;
-                        }
-                        if item.ore
-                            && (item.ore_gone || depleted.contains(&(item.cell_rx, item.cell_ry)))
-                        {
-                            continue;
-                        }
-                        let (wx, wy) = project_point(land, item.rx, item.ry);
-                        let sx = wx - cam.0 + ORIGIN_X;
-                        let sy = wy - cam.1 + ORIGIN_Y;
-                        if sx < left || sx > right || sy < top || sy > bottom {
-                            continue;
-                        }
-                        visible.push(idx);
-                    }
-                }
-            }
-            visible.sort_by(|&a, &b| {
-                let ia = &self.items[a];
-                let ib = &self.items[b];
-                ia.depth
-                    .partial_cmp(&ib.depth)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then(ia.cell_rx.cmp(&ib.cell_rx))
-                    .then(ia.cell_ry.cmp(&ib.cell_ry))
-            });
-
-            for idx in visible {
-                let item = &self.items[idx];
-                if item.body >= self.frames.len() {
-                    continue;
-                }
-                let body = &self.frames[item.body];
-                let (wx, wy) = project_point(land, item.rx, item.ry);
-                let sx = wx - cam.0 + ORIGIN_X;
-                let sy = wy - cam.1 + ORIGIN_Y;
-                let dw = body.w as i32;
-                let dh = body.h as i32;
-                let dx = sx - dw / 2;
-                let dy = sy - ((dh as f64) * item.anchor_y).round() as i32;
-                if dx + dw < 0 || dy + dh < 0 || dx > VIEW_W || dy > VIEW_H {
-                    continue;
-                }
-                if item.shadow_start > 0 && item.shadow < self.frames.len() {
-                    blit_shadow(c, &self.frames[item.shadow], dx, dy);
-                }
-                c.blit(body, dx, dy);
-            }
-        }
-        self.draw_lights(c, land, cam);
+    /// Lit decor bodies via shared [`crate::lighting::FrameLight`].
+    ///
+    /// Shadows stay unmodulated. Building layers with `UseNormalLight` sample
+    /// [`crate::lighting::Mode::None`]. Static ground lamps are **not** painted
+    /// here — they are an independent additive layer (`draw_lights`) and must
+    /// not receive FrameLight gain (would double-tint the glow).
+    pub fn draw_lit(
+        &self,
+        c: &mut Canvas,
+        land: &Terrain,
+        cam: (i32, i32),
+        state: &BattleResponse,
+        light: crate::lighting::FrameLight<'_>,
+    ) {
+        self.paint_items(c, land, cam, state, Some(light));
     }
 
     /// Paint cached ground lamps into the battle viewport (not the HUD strip).
-    pub fn draw_lights(&self, c: &mut Canvas, land: &Terrain, cam: (i32, i32)) {
+    ///
+    /// Independent map posts always draw. When `state` is `Some`, living
+    /// buildings with a pre-baked recipe add/remove lamps with create, destroy,
+    /// and sell — sheets are never rebuilt from rules on the hot path.
+    pub fn draw_lights(
+        &self,
+        c: &mut Canvas,
+        land: &Terrain,
+        cam: (i32, i32),
+        state: Option<&BattleResponse>,
+    ) {
         draw_lamps(&self.lamps, c, land, cam);
+        let Some(state) = state else {
+            return;
+        };
+        self.sync_live_lamps(state);
+        let live = self.live_lamps.borrow();
+        draw_lamp_items(&self.lamps, &live.items, c, land, cam);
+    }
+
+    /// Refresh the live-building lamp list when the unit fingerprint changes.
+    fn sync_live_lamps(&self, state: &BattleResponse) {
+        let units = match state {
+            BattleResponse::State { units, .. } => units.as_slice(),
+            BattleResponse::Error { .. } => &[],
+        };
+        let key = live_building_key(units);
+        {
+            let cache = self.live_lamps.borrow();
+            if cache.key == key {
+                return;
+            }
+        }
+        let mut items = Vec::new();
+        if !self.lamp_recipes.is_empty() {
+            for unit in units {
+                if unit.kind != 2 || unit.hp <= 0 {
+                    continue;
+                }
+                let tid = unit
+                    .type_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("");
+                if tid.is_empty() {
+                    continue;
+                }
+                let Some(recipe) = lamp_recipe_for(&self.lamp_recipes, tid) else {
+                    continue;
+                };
+                let (rx, ry) = recipe.center(unit.x, unit.y);
+                items.push(recipe.to_lamp(rx, ry));
+            }
+        }
+        let mut cache = self.live_lamps.borrow_mut();
+        cache.key = key;
+        cache.items = items;
+    }
+
+    fn paint_items(
+        &self,
+        c: &mut Canvas,
+        land: &Terrain,
+        cam: (i32, i32),
+        state: &BattleResponse,
+        light: Option<crate::lighting::FrameLight<'_>>,
+    ) {
+        if self.items.is_empty() {
+            return;
+        }
+        let depleted = depleted_cells(state);
+        let tick = battle_tick(state);
+        let range = cell_range_for_view(cam, self.max_z);
+        let left = -VIEW_PAD;
+        let right = VIEW_W + VIEW_PAD;
+        let top = -VIEW_PAD;
+        let bottom = VIEW_H + VIEW_PAD;
+        let bx0 = floor_div(range.0, CELL_BUCKET);
+        let bx1 = floor_div(range.1, CELL_BUCKET);
+        let by0 = floor_div(range.2, CELL_BUCKET);
+        let by1 = floor_div(range.3, CELL_BUCKET);
+
+        let mut visible: Vec<usize> = Vec::new();
+        for by in by0..=by1 {
+            for bx in bx0..=bx1 {
+                let Some(bucket) = self.buckets.get(&(bx, by)) else {
+                    continue;
+                };
+                for &idx in bucket {
+                    let item = &self.items[idx];
+                    if item.cell_rx < range.0
+                        || item.cell_rx > range.1
+                        || item.cell_ry < range.2
+                        || item.cell_ry > range.3
+                    {
+                        continue;
+                    }
+                    if item.ore
+                        && (item.ore_gone || depleted.contains(&(item.cell_rx, item.cell_ry)))
+                    {
+                        continue;
+                    }
+                    let (wx, wy) = project_point(land, item.rx, item.ry);
+                    let sx = wx - cam.0 + ORIGIN_X;
+                    let sy = wy - cam.1 + ORIGIN_Y;
+                    if sx < left || sx > right || sy < top || sy > bottom {
+                        continue;
+                    }
+                    visible.push(idx);
+                }
+            }
+        }
+        visible.sort_by(|&a, &b| {
+            let ia = &self.items[a];
+            let ib = &self.items[b];
+            ia.depth
+                .partial_cmp(&ib.depth)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(ia.cell_rx.cmp(&ib.cell_rx))
+                .then(ia.cell_ry.cmp(&ib.cell_ry))
+        });
+
+        for idx in visible {
+            let item = &self.items[idx];
+            if item.body >= self.frames.len() {
+                continue;
+            }
+            let body = &self.frames[item.body];
+            let (wx, wy) = project_point(land, item.rx, item.ry);
+            let sx = wx - cam.0 + ORIGIN_X;
+            let sy = wy - cam.1 + ORIGIN_Y;
+            let dw = body.w as i32;
+            let dh = body.h as i32;
+            let (dx, dy) = if item.building_anchor {
+                (sx - dw / 2, sy - BUILDING_TOP_DY - dh / 2)
+            } else {
+                (
+                    sx - dw / 2,
+                    sy - ((dh as f64) * item.anchor_y).round() as i32,
+                )
+            };
+            let body_gain = light.map(|l| l.gain(land, item.cell_rx, item.cell_ry, item.light));
+            if dx + dw < 0 || dy + dh < 0 || dx > VIEW_W || dy > VIEW_H {
+                // Body off-screen; looping layers may still land inside — keep going.
+            } else {
+                if item.shadow_start > 0 && item.shadow < self.frames.len() {
+                    blit_shadow(c, &self.frames[item.shadow], dx, dy);
+                }
+                match body_gain {
+                    Some(gain) => c.blit_gain(body, dx, dy, gain),
+                    None => c.blit(body, dx, dy),
+                }
+            }
+            for &layer_id in &item.anims {
+                let Some(layer) = self.anim_layers.get(layer_id) else {
+                    continue;
+                };
+                if layer.bodies.is_empty() {
+                    continue;
+                }
+                let rel = anim_rel_frame(
+                    layer.bodies.len(),
+                    layer.rate,
+                    layer.reverse,
+                    layer.loop_count,
+                    tick,
+                );
+                let Some(&body_id) = layer.bodies.get(rel) else {
+                    continue;
+                };
+                if body_id >= self.frames.len() {
+                    continue;
+                }
+                let frame = &self.frames[body_id];
+                let fw = frame.w as i32;
+                let fh = frame.h as i32;
+                let ldx = sx + layer.x - fw / 2;
+                let ldy = sy - BUILDING_TOP_DY + layer.y - fh / 2;
+                if ldx + fw < 0 || ldy + fh < 0 || ldx > VIEW_W || ldy > VIEW_H {
+                    continue;
+                }
+                if let Some(&shadow_id) = layer.shadows.get(rel) {
+                    if shadow_id < self.frames.len() {
+                        blit_shadow(c, &self.frames[shadow_id], ldx, ldy);
+                    }
+                }
+                match light {
+                    Some(l) => {
+                        let mode = if layer.normal_light {
+                            crate::lighting::Mode::None
+                        } else {
+                            item.light
+                        };
+                        let gain = l.gain(land, item.cell_rx, item.cell_ry, mode);
+                        c.blit_gain(frame, ldx, ldy, gain);
+                    }
+                    None => c.blit(frame, ldx, ldy),
+                }
+            }
+        }
     }
 }
 
@@ -631,6 +891,58 @@ fn depleted_cells(state: &BattleResponse) -> HashSet<(i32, i32)> {
     match state {
         BattleResponse::State { depleted, .. } => depleted.iter().map(|c| (c[0], c[1])).collect(),
         BattleResponse::Error { .. } => HashSet::new(),
+    }
+}
+
+fn battle_tick(state: &BattleResponse) -> u32 {
+    match state {
+        BattleResponse::State { tick, .. } => *tick,
+        BattleResponse::Error { .. } => 0,
+    }
+}
+
+/// Fingerprint of living bases — skip live-lamp rebuild when unchanged.
+/// Case-folds type ids without allocating; recipe filtering happens on rebuild.
+fn live_building_key(units: &[UnitDto]) -> u64 {
+    let mut key = 0u64;
+    let mut n = 0u64;
+    for unit in units {
+        if unit.kind != 2 || unit.hp <= 0 {
+            continue;
+        }
+        let tid = unit
+            .type_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("");
+        if tid.is_empty() {
+            continue;
+        }
+        n = n.wrapping_add(1);
+        key ^= u64::from(unit.id).wrapping_mul(0x9E37_79B9);
+        key = key.wrapping_add((unit.x as u64).wrapping_shl(32) ^ (unit.y as u32 as u64));
+        for b in tid.bytes() {
+            key = key
+                .wrapping_mul(131)
+                .wrapping_add(u64::from(b.to_ascii_lowercase()));
+        }
+    }
+    key ^ n.wrapping_mul(0xC2B2_AE3D)
+}
+
+fn lamp_recipe_for<'a>(
+    recipes: &'a HashMap<String, LampRecipe>,
+    type_id: &str,
+) -> Option<&'a LampRecipe> {
+    if let Some(hit) = recipes.get(type_id) {
+        return Some(hit);
+    }
+    let lower = type_id.to_ascii_lowercase();
+    if lower.as_str() == type_id {
+        None
+    } else {
+        recipes.get(&lower)
     }
 }
 
@@ -916,6 +1228,436 @@ fn resolve_object_art(
     }
 }
 
+/// Collect Idle/Active… layers from a building art section; each layer resolves
+/// NewTheater / Rate / X·Y / palette from its own anim subsection.
+#[allow(clippy::too_many_arguments)]
+fn load_structure_anim_layers(
+    lib: &Library,
+    theater: &TheaterSpec,
+    unit_pal: &str,
+    art_ini: &Ini,
+    building_section: &HashMap<String, String>,
+    palettes: &mut HashMap<String, Palette>,
+    shp_cache: &mut HashMap<String, Vec<u8>>,
+    frame_index: &mut HashMap<String, usize>,
+    frames: &mut Vec<Image>,
+    anim_layers: &mut Vec<AnimLayer>,
+) -> Vec<usize> {
+    let mut out = Vec::new();
+    for key in LOOP_LAYER_KEYS {
+        let Some(name) = clean_anim_name(section_ci(building_section, key)) else {
+            continue;
+        };
+        let x = bounded_i32(section_ci(building_section, &format!("{key}X")), 0);
+        let y = bounded_i32(section_ci(building_section, &format!("{key}Y")), 0);
+        let Some(layer) = load_one_anim_layer(
+            lib, theater, unit_pal, art_ini, &name, x, y, palettes, shp_cache, frame_index,
+            frames,
+        ) else {
+            continue;
+        };
+        let id = anim_layers.len();
+        anim_layers.push(layer);
+        out.push(id);
+    }
+    out
+}
+
+fn section_ci<'a>(section: &'a HashMap<String, String>, key: &str) -> Option<&'a String> {
+    section
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(key))
+        .map(|(_, v)| v)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_one_anim_layer(
+    lib: &Library,
+    theater: &TheaterSpec,
+    unit_pal: &str,
+    art_ini: &Ini,
+    active_name: &str,
+    x: i32,
+    y: i32,
+    palettes: &mut HashMap<String, Palette>,
+    shp_cache: &mut HashMap<String, Vec<u8>>,
+    frame_index: &mut HashMap<String, usize>,
+    frames: &mut Vec<Image>,
+) -> Option<AnimLayer> {
+    let cfg = resolve_anim_art_config(art_ini, active_name);
+    let shp_name = resolve_anim_shp(lib, &cfg, theater)?;
+    let pal_name = resolve_anim_palette_name(theater, unit_pal, &cfg);
+    let (shadow_start, start, count) = {
+        let bytes = cached_shp_bytes(lib, &shp_name, shp_cache)?;
+        let parsed = Shp::parse(bytes).ok()?;
+        let frame_count = parsed.frame_count();
+        if frame_count == 0 {
+            return None;
+        }
+        let shadow_start = if cfg.has_shadow && frame_count >= 2 && frame_count % 2 == 0 {
+            frame_count / 2
+        } else {
+            0
+        };
+        let body_count = if shadow_start > 0 {
+            shadow_start
+        } else {
+            frame_count
+        };
+        let (start, count) = resolve_anim_frame_range(&cfg, body_count.max(1));
+        (shadow_start, start, count)
+    };
+    let pal = cached_palette(lib, &pal_name, palettes)?;
+    let mut bodies = Vec::with_capacity(count);
+    let mut shadows = Vec::with_capacity(count);
+    let hint = if shadow_start > 0 {
+        shadow_start as i32
+    } else {
+        0
+    };
+    for rel in 0..count {
+        let abs = start + rel;
+        let (body, shadow, _) = warm_item(
+            lib,
+            &shp_name,
+            abs,
+            hint,
+            None,
+            cfg.has_shadow,
+            &pal_name,
+            pal,
+            shp_cache,
+            frame_index,
+            frames,
+        );
+        if body == usize::MAX {
+            return None;
+        }
+        bodies.push(body);
+        shadows.push(shadow);
+    }
+    Some(AnimLayer {
+        bodies,
+        shadows,
+        rate: cfg.rate,
+        reverse: cfg.reverse,
+        loop_count: cfg.loop_count,
+        x,
+        y,
+        normal_light: cfg.use_normal_light,
+    })
+}
+
+struct AnimArtConfig {
+    image_stem: String,
+    /// Theater=yes → theater file extension.
+    use_theater: bool,
+    /// NewTheater=yes → second-letter theater swap (independent of body).
+    new_theater: bool,
+    /// Explicit NewTheater=no disables the letter swap even when the stem matches.
+    new_theater_off: bool,
+    has_shadow: bool,
+    start: Option<i32>,
+    end: Option<i32>,
+    loop_start: Option<i32>,
+    loop_end: Option<i32>,
+    rate: u32,
+    reverse: bool,
+    loop_count: i32,
+    anim_palette: bool,
+    alt_palette: bool,
+    terrain_palette: bool,
+    custom_palette: Option<String>,
+    /// UseNormalLight declared → layer ignores parent building ambient gain.
+    use_normal_light: bool,
+}
+
+fn resolve_anim_art_config(art_ini: &Ini, active_name: &str) -> AnimArtConfig {
+    let original = active_name.trim();
+    let mut visited = HashSet::new();
+    let mut name = original.to_string();
+    let mut image_stem = original.to_string();
+    let mut use_theater = false;
+    let mut new_theater = false;
+    let mut new_theater_off = false;
+    let mut has_shadow = false;
+    let mut start = None;
+    let mut end = None;
+    let mut loop_start = None;
+    let mut loop_end = None;
+    let mut rate = DEFAULT_ANIM_RATE;
+    let mut reverse = false;
+    let mut loop_count: i32 = -1;
+    let mut anim_palette = false;
+    let mut alt_palette = false;
+    let mut terrain_palette = false;
+    let mut custom_palette = None;
+    let mut use_normal_light = false;
+    let mut saw_section = false;
+
+    while !name.is_empty() {
+        let key = name.to_ascii_lowercase();
+        if !visited.insert(key) {
+            break;
+        }
+        let section = section_map(art_ini, &name);
+        if section.is_empty() {
+            break;
+        }
+        saw_section = true;
+
+        if flag_yes(section_ci(&section, "Theater")) {
+            use_theater = true;
+        } else if flag_no(section_ci(&section, "Theater")) {
+            use_theater = false;
+        }
+
+        if flag_yes(section_ci(&section, "NewTheater")) {
+            new_theater = true;
+            new_theater_off = false;
+        } else if flag_no(section_ci(&section, "NewTheater")) {
+            new_theater = false;
+            new_theater_off = true;
+        }
+
+        if flag_yes(section_ci(&section, "Shadow"))
+            || flag_yes(section_ci(&section, "HasShadow"))
+        {
+            has_shadow = true;
+        } else if flag_no(section_ci(&section, "Shadow"))
+            || flag_no(section_ci(&section, "HasShadow"))
+        {
+            has_shadow = false;
+        }
+
+        if flag_yes(section_ci(&section, "Reverse")) {
+            reverse = true;
+        } else if flag_no(section_ci(&section, "Reverse")) {
+            reverse = false;
+        }
+
+        if let Some(v) = parse_optional_i32(section_ci(&section, "Start")) {
+            start = Some(v);
+        }
+        if let Some(v) = parse_optional_i32(section_ci(&section, "End")) {
+            end = Some(v);
+        }
+        if let Some(v) = parse_optional_i32(section_ci(&section, "LoopStart")) {
+            loop_start = Some(v);
+        }
+        if let Some(v) = parse_optional_i32(section_ci(&section, "LoopEnd")) {
+            loop_end = Some(v);
+        }
+        if let Some(v) = parse_optional_i32(section_ci(&section, "LoopCount")) {
+            loop_count = v;
+        }
+        if let Some(r) = parse_optional_i32(section_ci(&section, "Rate")) {
+            if r > 0 {
+                rate = r as u32;
+            }
+        }
+
+        if flag_yes(section_ci(&section, "AnimPalette")) {
+            anim_palette = true;
+        }
+        if flag_yes(section_ci(&section, "AltPalette")) {
+            alt_palette = true;
+        }
+        if flag_yes(section_ci(&section, "TerrainPalette")) {
+            terrain_palette = true;
+        }
+        use_normal_light |= section_ci(&section, "UseNormalLight").is_some();
+        if let Some(p) = section_ci(&section, "Palette")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && !eq_ignore(s, "none") && !eq_ignore(s, "null"))
+        {
+            custom_palette = Some(p);
+        }
+
+        let image = section_ci(&section, "Image")
+            .map(|s| s.trim())
+            .unwrap_or("");
+        if image.is_empty() || eq_ignore(image, "none") || eq_ignore(image, "null") {
+            break;
+        }
+        image_stem = image
+            .trim_end_matches(".shp")
+            .trim_end_matches(".SHP")
+            .to_string();
+        if image_stem.eq_ignore_ascii_case(&name) {
+            break;
+        }
+        if art_ini.section(&image_stem).is_none() {
+            break;
+        }
+        name = image_stem.clone();
+    }
+
+    if !saw_section {
+        image_stem = original.to_string();
+    }
+
+    AnimArtConfig {
+        image_stem,
+        use_theater,
+        new_theater,
+        new_theater_off,
+        has_shadow,
+        start,
+        end,
+        loop_start,
+        loop_end,
+        rate,
+        reverse,
+        loop_count,
+        anim_palette,
+        alt_palette,
+        terrain_palette,
+        custom_palette,
+        use_normal_light,
+    }
+}
+
+fn resolve_anim_frame_range(cfg: &AnimArtConfig, body_count: usize) -> (usize, usize) {
+    let limit = body_count.max(1);
+    let mut start = 0usize;
+    let mut last = limit - 1;
+
+    if cfg.loop_start.is_some() || cfg.loop_end.is_some() {
+        start = cfg.loop_start.or(cfg.start).unwrap_or(0).max(0) as usize;
+        if let Some(le) = cfg.loop_end {
+            last = (le - 1).max(0) as usize;
+        } else if let Some(e) = cfg.end {
+            last = e.max(0) as usize;
+        }
+    } else if cfg.start.is_some() || cfg.end.is_some() {
+        start = cfg.start.unwrap_or(0).max(0) as usize;
+        if let Some(e) = cfg.end {
+            last = e.max(0) as usize;
+        }
+    }
+
+    start = start.min(limit - 1);
+    last = last.clamp(start, limit - 1);
+    (start, (last - start + 1).max(1))
+}
+
+fn resolve_anim_palette_name(theater: &TheaterSpec, unit_pal: &str, cfg: &AnimArtConfig) -> String {
+    if cfg.terrain_palette {
+        return theater.iso.to_string();
+    }
+    if cfg.anim_palette {
+        return "anim.pal".to_string();
+    }
+    if let Some(ref name) = cfg.custom_palette {
+        if eq_ignore(name, "lib") {
+            return theater.lib.to_string();
+        }
+        return format!("{}.pal", name.trim().to_ascii_lowercase());
+    }
+    if cfg.alt_palette {
+        return unit_pal.to_string();
+    }
+    unit_pal.to_string()
+}
+
+/// Anim SHP: own Theater extension + NewTheater letter swap (not the building body).
+fn resolve_anim_shp(lib: &Library, cfg: &AnimArtConfig, theater: &TheaterSpec) -> Option<String> {
+    let stem = cfg.image_stem.trim();
+    if stem.is_empty() {
+        return None;
+    }
+    let stem_l = stem.to_ascii_lowercase();
+    let swap = |file: &str| -> String {
+        if cfg.new_theater_off {
+            return file.to_string();
+        }
+        if cfg.new_theater {
+            return apply_new_theater(lib, file, theater);
+        }
+        apply_new_theater_if_needed(lib, stem, file, theater)
+    };
+
+    if cfg.use_theater {
+        let mut file = format!("{}{}", stem_l, theater.ext);
+        file = swap(&file);
+        if lib.has(&file) {
+            return Some(file);
+        }
+        let plain = format!("{stem_l}.shp");
+        let swapped = swap(&plain);
+        if lib.has(&swapped) {
+            return Some(swapped);
+        }
+        if lib.has(&plain) {
+            return Some(plain);
+        }
+        return None;
+    }
+
+    let plain = format!("{stem_l}.shp");
+    let swapped = swap(&plain);
+    if lib.has(&swapped) {
+        return Some(swapped);
+    }
+    if lib.has(&plain) {
+        return Some(plain);
+    }
+    let mut file = format!("{}{}", stem_l, theater.ext);
+    file = swap(&file);
+    if lib.has(&file) {
+        return Some(file);
+    }
+    None
+}
+
+/// Relative frame inside a prewarmed Idle/Active sheet from battle `tick`.
+fn anim_rel_frame(count: usize, rate: u32, reverse: bool, loop_count: i32, tick: u32) -> usize {
+    let count = count.max(1);
+    let steps = if rate == 0 {
+        0u32
+    } else {
+        ((tick as u64).saturating_mul(rate as u64) / 900) as u32
+    };
+    let rel = if loop_count < 0 {
+        (steps as usize) % count
+    } else if loop_count == 0 {
+        0
+    } else {
+        let total = (loop_count as u32).saturating_mul(count as u32);
+        if total == 0 {
+            0
+        } else if steps >= total {
+            count - 1
+        } else {
+            (steps as usize) % count
+        }
+    };
+    if reverse { count - 1 - rel } else { rel }
+}
+
+fn clean_anim_name(value: Option<&String>) -> Option<String> {
+    let s = value?.trim();
+    if s.is_empty() || eq_ignore(s, "none") || eq_ignore(s, "null") || eq_ignore(s, "<none>") {
+        return None;
+    }
+    Some(s.to_string())
+}
+
+fn bounded_i32(value: Option<&String>, fallback: i32) -> i32 {
+    let Some(raw) = value else {
+        return fallback;
+    };
+    let Ok(n) = raw.trim().parse::<i32>() else {
+        return fallback;
+    };
+    n.clamp(-NUM_BOUND, NUM_BOUND)
+}
+
+fn parse_optional_i32(value: Option<&String>) -> Option<i32> {
+    value?.trim().parse::<i32>().ok()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TibType {
     Riparius,
@@ -1026,6 +1768,44 @@ fn resolve_tiberium_pattern_art(
 
 /// Palette file for an object, matching art/rules priority then type defaults.
 /// Overlay default is the theater overlay pal (not iso); walls / ore trees → unit.
+/// Theater lighting mode for a decor sprite (mirrors engine ObjectArt rules).
+fn light_mode_for(
+    art: &ObjectArt,
+    rules: &HashMap<String, String>,
+    kind: Kind,
+) -> crate::lighting::Mode {
+    let land = rules
+        .get("Land")
+        .or_else(|| rules.get("land"))
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let hints = LightHints {
+        anim_palette: art.anim_palette,
+        no_use_tile_land: flag_yes(rules.get("NoUseTileLandType"))
+            || flag_yes(rules.get("noUseTileLandType")),
+        wall: flag_yes(rules.get("Wall")) || flag_yes(rules.get("wall")),
+        spawns_tiberium: flag_yes(rules.get("SpawnsTiberium"))
+            || flag_yes(rules.get("spawnsTiberium")),
+        veins: flag_yes(rules.get("IsVeins"))
+            || flag_yes(rules.get("isVeins"))
+            || flag_yes(rules.get("Veins"))
+            || flag_yes(rules.get("veins")),
+        veinhole: flag_yes(rules.get("IsVeinholeMonster"))
+            || flag_yes(rules.get("isVeinholeMonster"))
+            || flag_yes(rules.get("Veinhole"))
+            || flag_yes(rules.get("veinhole")),
+        tiberium: flag_yes(rules.get("Tiberium")) || flag_yes(rules.get("tiberium")),
+        railroad: land == "railroad",
+        crate_flag: flag_yes(rules.get("Crate")) || flag_yes(rules.get("crate")),
+    };
+    let object_kind = match kind {
+        Kind::Overlay => ObjectKind::Overlay,
+        Kind::Terrain => ObjectKind::Terrain,
+        Kind::Building => ObjectKind::Building,
+    };
+    resolve_object_mode(object_kind, &hints)
+}
+
 fn resolve_palette_name(
     theater: &TheaterSpec,
     unit_pal: &str,
@@ -1097,10 +1877,8 @@ fn resolve_palette_name(
         if veins || veinhole {
             choice = Some(Choice::Unit);
         }
-        // Tiberium only clears lighting in the baseline; palette stays on the
-        // type default (overlay). Decor has no lighting pass yet.
-        // TODO(compat): apply theater lighting once a decor lighting path exists;
-        // Tiberium/veins already request LightingType::None there.
+        // Tiberium clears lighting to None in `light_mode_for`; palette stays
+        // on the type default (overlay) unless other rules override.
         if land == "railroad" || crate_flag {
             choice = Some(Choice::Iso);
         }
@@ -1812,8 +2590,41 @@ mod tests {
     }
 
     fn state_depleted(cells: Vec<[i32; 2]>) -> BattleResponse {
+        state_at_tick(0, cells)
+    }
+
+    fn state_with_units(units: Vec<UnitDto>) -> BattleResponse {
+        let mut state = state_at_tick(0, vec![]);
+        if let BattleResponse::State {
+            units: slot, ..
+        } = &mut state
+        {
+            *slot = Box::new(units);
+        }
+        state
+    }
+
+    fn base_unit(id: u32, x: i32, y: i32, hp: i32, type_id: &str) -> UnitDto {
+        UnitDto {
+            id,
+            side: 0,
+            kind: 2,
+            x,
+            y,
+            hp,
+            type_id: Some(type_id.to_string()),
+            max_hp: Some(800),
+            sight: None,
+            sortie: false,
+            stride: 0,
+            stride_age: 0,
+            flash_until: 0,
+        }
+    }
+
+    fn state_at_tick(tick: u32, cells: Vec<[i32; 2]>) -> BattleResponse {
         BattleResponse::State {
-            tick: 0,
+            tick,
             winner: None,
             units: Box::new(Vec::new()),
             credits: 0,
@@ -3008,7 +3819,8 @@ mod tests {
         // Rebuild library after appending light rules / art / SHP.
         let mut rules = fs::read_to_string(root.join("rules.ini")).unwrap();
         rules.push_str(
-            "[GALITE]\nImage=GALITE\nInvisibleInGame=yes\nLightVisibility=5000\n\
+            "[BuildingTypes]\n0=GALITE\n1=POSLAMP\n2=NEGLAMP\n3=INVISLIT\n4=MAPLIT\n\
+[GALITE]\nImage=GALITE\nInvisibleInGame=yes\nLightVisibility=5000\n\
 LightIntensity=0.05\nLightRedTint=1\nLightGreenTint=1\nLightBlueTint=1\n\
 [POSLAMP]\nImage=CABHUT\nLightVisibility=512\nLightIntensity=0.2\n\
 LightRedTint=1\nLightGreenTint=0.5\nLightBlueTint=0.25\n\
@@ -3059,12 +3871,13 @@ LightIntensity=0.01\nLightRedTint=1\nLightGreenTint=1\nLightBlueTint=1\n",
         let decor_over = Decor::load(&lib, "ra2", &land, &over);
         assert_eq!(decor_base.lamps.items.len(), 1);
         assert_eq!(decor_over.lamps.items.len(), 1);
-        assert_eq!(decor_base.lamps.textures.len(), 1);
-        assert_eq!(decor_over.lamps.textures.len(), 1);
-        // Override intensity/tint must bake a different cached sheet.
+        let tb = decor_base.lamps.items[0].tex;
+        let to = decor_over.lamps.items[0].tex;
+        // Override intensity/tint must bake a different cached sheet (BuildingTypes
+        // may have pre-warmed the base colour — compare the placed lamp's sheet).
         assert_ne!(
-            decor_base.lamps.textures[0].pixels,
-            decor_over.lamps.textures[0].pixels
+            decor_base.lamps.textures[tb].pixels,
+            decor_over.lamps.textures[to].pixels
         );
         let _ = fs::remove_dir_all(&root);
     }
@@ -3086,7 +3899,7 @@ LightIntensity=0.01\nLightRedTint=1\nLightGreenTint=1\nLightBlueTint=1\n",
         let bg = [80u8, 80, 80, 255];
         let mut c = Canvas::new();
         c.clear(bg);
-        decor_pos.draw_lights(&mut c, &land, cam);
+        decor_pos.draw_lights(&mut c, &land, cam, None);
         let (wx, wy) = {
             let (a, b) = land.world(1, 1);
             (a - cam.0 + ORIGIN_X, b - cam.1 + ORIGIN_Y)
@@ -3095,7 +3908,7 @@ LightIntensity=0.01\nLightRedTint=1\nLightGreenTint=1\nLightBlueTint=1\n",
         assert!(lit[0] > bg[0] || lit[1] > bg[1] || lit[2] > bg[2]);
 
         c.clear(bg);
-        decor_neg.draw_lights(&mut c, &land, cam);
+        decor_neg.draw_lights(&mut c, &land, cam, None);
         let dim = pixel_at(&c, wx, wy);
         assert!(dim[0] < bg[0] || dim[1] < bg[1] || dim[2] < bg[2]);
         let _ = fs::remove_dir_all(&root);
@@ -3113,7 +3926,7 @@ LightIntensity=0.01\nLightRedTint=1\nLightGreenTint=1\nLightBlueTint=1\n",
         let bg = [60u8, 60, 60, 255];
         let mut c = Canvas::new();
         c.clear(bg);
-        decor.draw_lights(&mut c, &land, cam);
+        decor.draw_lights(&mut c, &land, cam, None);
         let near = {
             let (wx, wy) = land.world(2, 2);
             pixel_at(&c, wx - cam.0 + ORIGIN_X, wy - cam.1 + ORIGIN_Y)
@@ -3140,7 +3953,7 @@ LightIntensity=0.01\nLightRedTint=1\nLightGreenTint=1\nLightBlueTint=1\n",
         let before = c.pixels.clone();
         // Camera centered far away — lamp AABB misses the 1112×960 view.
         let cam = land.world(80, 80);
-        decor.draw_lights(&mut c, &land, cam);
+        decor.draw_lights(&mut c, &land, cam, None);
         assert_eq!(
             c.pixels, before,
             "off-screen lamp must leave canvas unchanged"
@@ -3249,25 +4062,122 @@ LightIntensity=0.01\nLightRedTint=1\nLightGreenTint=1\nLightBlueTint=1\n",
     }
 
     #[test]
-    fn site_size_lit_building_keeps_lamp_without_static_body() {
+    fn site_size_lit_building_lamp_follows_live_unit() {
         let (root, lib) = fixture_lib_with_lights();
         let mut land = bare_land("TEMPERATE", vec![]);
         land.mark_site(2, 2, 1, 1);
         let map_ini = Ini::parse(b"[Structures]\n0=Neutral,POSLAMP,256,2,2,0\n").expect("ini");
         let decor = Decor::load(&lib, "ra2", &land, &map_ini);
-        assert_eq!(decor.lamps.items.len(), 1);
+        assert!(
+            decor.lamps.items.is_empty(),
+            "entityized lit building must not keep a static orphan lamp"
+        );
         assert!(
             decor.items.is_empty(),
             "entityized lit building must not leave a static SHP double"
         );
+        assert!(
+            decor.lamp_recipes.contains_key("poslamp"),
+            "recipe must stay for live sync"
+        );
+
         let cam = land.world(2, 2);
         let bg = [90u8, 90, 90, 255];
+        let alive = state_with_units(vec![base_unit(1, 2, 2, 800, "POSLAMP")]);
         let mut c = Canvas::new();
         c.clear(bg);
-        decor.draw_lights(&mut c, &land, cam);
+        decor.draw_lights(&mut c, &land, cam, Some(&alive));
         let (wx, wy) = land.world(2, 2);
         let lit = pixel_at(&c, wx - cam.0 + ORIGIN_X, wy - cam.1 + ORIGIN_Y);
-        assert_ne!(lit, bg, "lamp still modulates after model skip");
+        assert_ne!(lit, bg, "living building must light its foundation center");
+
+        // Destroy / sell: unit gone → glow must disappear (no static leftover).
+        c.clear(bg);
+        decor.draw_lights(&mut c, &land, cam, Some(&state_depleted(vec![])));
+        let gone = pixel_at(&c, wx - cam.0 + ORIGIN_X, wy - cam.1 + ORIGIN_Y);
+        assert_eq!(gone, bg, "destroyed / sold building must drop its lamp");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn live_build_adds_lamp_without_touching_independent_posts() {
+        let (root, lib) = fixture_lib_with_lights();
+        let land = bare_land("TEMPERATE", vec![]);
+        // Independent GALITE stays static; POSLAMP only appears when a unit lives.
+        let map_ini = Ini::parse(b"[Structures]\n0=Neutral,GALITE,256,1,1,0\n").expect("ini");
+        let decor = Decor::load(&lib, "ra2", &land, &map_ini);
+        assert_eq!(decor.lamps.items.len(), 1, "independent post stays map-static");
+        assert!(decor.lamp_recipes.contains_key("poslamp"));
+
+        let cam = land.world(4, 4);
+        let bg = [70u8, 70, 70, 255];
+        // Measure the independent post first. Its light also reaches (4,4).
+        let mut before = Canvas::new();
+        before.clear(bg);
+        decor.draw_lights(&mut before, &land, cam, None);
+        let post = pixel_at(&before, ORIGIN_X, ORIGIN_Y);
+        assert_ne!(post, bg);
+        // Mid-game place at (4,4): recipe from BuildingTypes, no rules rescan / new sheet.
+        let sheets = decor.lamps.textures.len();
+        let built = state_with_units(vec![base_unit(9, 4, 4, 800, "POSLAMP")]);
+        let mut after = Canvas::new();
+        after.clear(bg);
+        decor.draw_lights(&mut after, &land, cam, Some(&built));
+        assert_eq!(
+            decor.lamps.textures.len(),
+            sheets,
+            "live sync must not rebuild lamp sheets"
+        );
+        let (wx, wy) = land.world(4, 4);
+        let lit = pixel_at(&after, wx - cam.0 + ORIGIN_X, wy - cam.1 + ORIGIN_Y);
+        assert_ne!(lit, post, "newly built building must add light");
+        // Same fingerprint must not grow the live list twice.
+        decor.draw_lights(&mut after, &land, cam, Some(&built));
+        assert_eq!(decor.live_lamps.borrow().items.len(), 1);
+
+        // hp<=0 (wreck) drops the live lamp; independent GALITE still paints elsewhere.
+        let wrecked = state_with_units(vec![base_unit(9, 4, 4, 0, "POSLAMP")]);
+        let mut dead = Canvas::new();
+        dead.clear(bg);
+        decor.draw_lights(&mut dead, &land, cam, Some(&wrecked));
+        let cold = pixel_at(&dead, wx - cam.0 + ORIGIN_X, wy - cam.1 + ORIGIN_Y);
+        assert_eq!(cold, post, "zero-hp building must not keep its lamp");
+        assert_eq!(before.pixels, dead.pixels);
+        assert_eq!(
+            decor.live_lamps.borrow().items.len(),
+            0,
+            "wreck must clear the live list"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn player_map_structure_skips_static_lamp_uses_live() {
+        let (root, lib) = fixture_lib_with_lights();
+        let land = bare_land("TEMPERATE", vec![]);
+        // Non-neutral lit building is a battle unit — no static orphan.
+        let map_ini =
+            Ini::parse(b"[Structures]\n0=Americans,POSLAMP,256,3,3,0\n").expect("ini");
+        let decor = Decor::load(&lib, "ra2", &land, &map_ini);
+        assert!(
+            decor.lamps.items.is_empty(),
+            "player structure lamp must not be baked as permanent decor"
+        );
+        let cam = land.world(3, 3);
+        let bg = [65u8, 65, 65, 255];
+        let mut c = Canvas::new();
+        c.clear(bg);
+        decor.draw_lights(
+            &mut c,
+            &land,
+            cam,
+            Some(&state_with_units(vec![base_unit(2, 3, 3, 500, "POSLAMP")])),
+        );
+        let (wx, wy) = land.world(3, 3);
+        assert_ne!(
+            pixel_at(&c, wx - cam.0 + ORIGIN_X, wy - cam.1 + ORIGIN_Y),
+            bg
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -3297,7 +4207,7 @@ LightIntensity=0.01\nLightRedTint=1\nLightGreenTint=1\nLightBlueTint=1\n",
             }
         }
         let cam = land.world(2, 2);
-        decor.draw_lights(&mut c, &land, cam);
+        decor.draw_lights(&mut c, &land, cam, None);
         for y in 0i32..960 {
             for x in 1112i32..1280 {
                 assert_eq!(pixel_at(&c, x, y), hud, "HUD strip must stay untouched");
@@ -3321,8 +4231,423 @@ LightIntensity=0.01\nLightRedTint=1\nLightGreenTint=1\nLightBlueTint=1\n",
         let before = c.pixels.clone();
         // Camera far from the lamp; finite 512-lepton AABB must miss the view.
         let cam = land.world(90, 90);
-        decor.draw_lights(&mut c, &land, cam);
+        decor.draw_lights(&mut c, &land, cam, None);
         assert_eq!(c.pixels, before);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Neutral flagpole-style art: static body + ActiveAnim sheet with independent
+    /// NewTheater swap, Rate timing, X/Y anchor, and AnimPalette.
+    fn fixture_lib_with_loop_anims() -> (PathBuf, Library) {
+        let root = temp_root("decor-anims");
+        write_ra2_mixes(&root);
+        write_bytes(&root.join("isotem.pal"), &rgb_pal(63, 0, 0));
+        write_bytes(&root.join("temperat.pal"), &rgb_pal(0, 63, 0));
+        write_bytes(&root.join("unittem.pal"), &rgb_pal(0, 0, 63));
+        write_bytes(&root.join("anim.pal"), &rgb_pal(63, 63, 0));
+        write_bytes(
+            &root.join("temperat.ini"),
+            b"[TileSet0000]\nFileName=clear\nTilesInSet=1\nSetName=Clear\n",
+        );
+        write_bytes(
+            &root.join("rules.ini"),
+            b"[CAPOLE]\nImage=CAPOLE\n\
+[CAWAVE]\nImage=CAWAVE\n\
+[CAGLOW]\nImage=CAGLOW\n\
+[CAMISS]\nImage=CAMISS\n\
+[GAPOLE]\nImage=GAPOLE\n\
+",
+        );
+        // CAPOLE body: NewTheater=no — only cabody.shp (no ct* swap file).
+        // CAWAVE: NewTheater=yes — only ctwave.shp (temperate letter swap).
+        // CAGLOW: AnimPalette + Rate=450 + ActiveAnimX/Y; plain caglow_a.shp.
+        // CAMISS: ActiveAnim points at missing sheet — body must still load.
+        // GAPOLE: second flagpole family with own ActiveAnim (no name special-case).
+        write_bytes(
+            &root.join("art.ini"),
+            b"[CAPOLE]\nImage=CAPOLE\nFoundation=1x1\nNewTheater=no\nShadow=no\n\
+ActiveAnim=CAWAVE\nActiveAnimX=0\nActiveAnimY=0\n\
+[CAWAVE]\nImage=CAWAVE\nNewTheater=yes\nLoopEnd=4\nLoopCount=-1\nRate=900\nShadow=no\n\
+[CAGLOW]\nImage=CAGLOW\nFoundation=1x1\nNewTheater=no\nShadow=no\n\
+ActiveAnim=CAGLOW_A\nActiveAnimX=3\nActiveAnimY=-5\n\
+[CAGLOW_A]\nImage=CAGLOW_A\nNewTheater=no\nLoopEnd=2\nLoopCount=-1\nRate=450\n\
+AnimPalette=yes\nUseNormalLight=yes\nShadow=no\n\
+[CAMISS]\nImage=CAMISS\nFoundation=1x1\nNewTheater=no\nShadow=no\n\
+ActiveAnim=CAMISS_A\n\
+[CAMISS_A]\nImage=CAMISS_A\nNewTheater=yes\nLoopEnd=2\nRate=900\nShadow=no\n\
+[GAPOLE]\nImage=GAPOLE\nFoundation=1x1\nNewTheater=no\nShadow=no\n\
+ActiveAnim=GAPOLE_A\n\
+[GAPOLE_A]\nImage=GAPOLE_A\nNewTheater=no\nLoopEnd=3\nLoopCount=-1\nRate=900\nShadow=no\n\
+",
+        );
+
+        // Distinct body colours so tick swaps are observable: frame i lights slot i.
+        // A transparent body edge leaves the waving pixels distinguishable.
+        let mut rod=[0u8;16]; rod[14]=1;
+        let pole = raw_shp(4, 4, &[&rod]);
+        write_bytes(&root.join("capole.shp"), &pole);
+        write_bytes(&root.join("caglow.shp"), &pole);
+        write_bytes(&root.join("camiss.shp"), &pole);
+        write_bytes(&root.join("gapole.shp"), &pole);
+
+        let mut wave_frames: Vec<[u8; 16]> = Vec::new();
+        let mut wave_refs: Vec<&[u8]> = Vec::new();
+        for i in 0..4 {
+            let mut px = [0u8; 16];
+            px[i] = 1;
+            wave_frames.push(px);
+        }
+        for px in &wave_frames {
+            wave_refs.push(px.as_slice());
+        }
+        // Temperate NewTheater swap of CAWAVE → ctwave.shp only (no cawave.shp).
+        write_bytes(&root.join("ctwave.shp"), &raw_shp(4, 4, &wave_refs));
+
+        let mut glow_frames: Vec<[u8; 16]> = Vec::new();
+        let mut glow_refs: Vec<&[u8]> = Vec::new();
+        for i in 0..2 {
+            let mut px = [0u8; 16];
+            px[i + 8] = 1;
+            glow_frames.push(px);
+        }
+        for px in &glow_frames {
+            glow_refs.push(px.as_slice());
+        }
+        write_bytes(&root.join("caglow_a.shp"), &raw_shp(4, 4, &glow_refs));
+
+        let mut ga_frames: Vec<[u8; 16]> = Vec::new();
+        let mut ga_refs: Vec<&[u8]> = Vec::new();
+        for i in 0..3 {
+            let mut px = [0u8; 16];
+            px[i + 4] = 1;
+            ga_frames.push(px);
+        }
+        for px in &ga_frames {
+            ga_refs.push(px.as_slice());
+        }
+        write_bytes(&root.join("gapole_a.shp"), &raw_shp(4, 4, &ga_refs));
+
+        let lib = Library::open(std::slice::from_ref(&root), "ra2").expect("open");
+        (root, lib)
+    }
+
+    #[test]
+    fn neutral_active_anim_loads_new_theater_sheet_not_body_flag() {
+        let (root, lib) = fixture_lib_with_loop_anims();
+        let land = bare_land("TEMPERATE", vec![]);
+        let map_ini =
+            Ini::parse(b"[Structures]\n0=Neutral,CAPOLE,256,3,3,0\n").expect("ini");
+        let decor = Decor::load(&lib, "ra2", &land, &map_ini);
+        assert_eq!(decor.items.len(), 1);
+        let item = &decor.items[0];
+        assert!(item.building_anchor);
+        assert_eq!(item.anims.len(), 1);
+        assert_eq!(
+            item.light,
+            crate::lighting::Mode::Ambient,
+            "neutral building samples Ambient"
+        );
+        let layer = &decor.anim_layers[item.anims[0]];
+        assert_eq!(layer.bodies.len(), 4, "LoopEnd=4 yields four playable frames");
+        assert_eq!(layer.rate, 900);
+        assert!(!layer.normal_light);
+        // Body NewTheater=no must still draw; anim NewTheater=yes resolved ctwave.
+        assert!(item.body < decor.frames.len());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn active_anim_advances_by_battle_tick_rate() {
+        let (root, lib) = fixture_lib_with_loop_anims();
+        let land = bare_land("TEMPERATE", vec![]);
+        let map_ini =
+            Ini::parse(b"[Structures]\n0=Neutral,CAPOLE,256,2,2,0\n").expect("ini");
+        let decor = Decor::load(&lib, "ra2", &land, &map_ini);
+        let layer = &decor.anim_layers[decor.items[0].anims[0]];
+        assert_eq!(anim_rel_frame(layer.bodies.len(), layer.rate, false, -1, 0), 0);
+        assert_eq!(anim_rel_frame(layer.bodies.len(), layer.rate, false, -1, 1), 1);
+        assert_eq!(anim_rel_frame(layer.bodies.len(), layer.rate, false, -1, 4), 0);
+        // Rate 450 → one frame every two ticks.
+        assert_eq!(anim_rel_frame(2, 450, false, -1, 0), 0);
+        assert_eq!(anim_rel_frame(2, 450, false, -1, 1), 0);
+        assert_eq!(anim_rel_frame(2, 450, false, -1, 2), 1);
+
+        let cam = land.world(2, 2);
+        let mut c0 = Canvas::new();
+        c0.clear([0, 0, 0, 255]);
+        decor.draw(&mut c0, &land, cam, &state_at_tick(0, vec![]));
+        let mut c1 = Canvas::new();
+        c1.clear([0, 0, 0, 255]);
+        decor.draw(&mut c1, &land, cam, &state_at_tick(1, vec![]));
+        assert!(
+            c0.pixels != c1.pixels,
+            "tick must pick a different ActiveAnim frame"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn active_anim_anchor_and_anim_palette_are_independent() {
+        let (root, lib) = fixture_lib_with_loop_anims();
+        let land = bare_land("TEMPERATE", vec![]);
+        let map_ini =
+            Ini::parse(b"[Structures]\n0=Neutral,CAGLOW,256,4,4,0\n").expect("ini");
+        let decor = Decor::load(&lib, "ra2", &land, &map_ini);
+        assert_eq!(decor.items.len(), 1);
+        let layer = &decor.anim_layers[decor.items[0].anims[0]];
+        assert_eq!(layer.x, 3);
+        assert_eq!(layer.y, -5);
+        assert_eq!(layer.rate, 450);
+        assert!(
+            layer.normal_light,
+            "UseNormalLight=yes must opt the layer out of building ambient"
+        );
+        // AnimPalette → yellow; body stays unit blue. Sample a non-zero anim pixel.
+        let frame0 = &decor.frames[layer.bodies[0]];
+        let yellow = frame0
+            .pixels
+            .chunks_exact(4)
+            .find(|p| p[3] > 0)
+            .map(|p| [p[0], p[1], p[2], p[3]]);
+        assert_eq!(yellow, Some(rgba8(63, 63, 0)));
+        let body = &decor.frames[decor.items[0].body];
+        let blue = body
+            .pixels
+            .chunks_exact(4)
+            .find(|p| p[3] > 0)
+            .map(|p| [p[0], p[1], p[2], p[3]]);
+        assert_eq!(blue, Some(rgba8(0, 0, 63)));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn missing_active_anim_keeps_body_other_poles_still_loop() {
+        let (root, lib) = fixture_lib_with_loop_anims();
+        let land = bare_land("TEMPERATE", vec![]);
+        let map_ini = Ini::parse(
+            b"[Structures]\n0=Neutral,CAMISS,256,1,1,0\n1=Neutral,GAPOLE,256,5,5,0\n\
+2=Americans,CAPOLE,256,6,6,0\n",
+        )
+        .expect("ini");
+        let decor = Decor::load(&lib, "ra2", &land, &map_ini);
+        // Missing anim sheet: body only. Second pole: body + ActiveAnim.
+        // Americans row skipped (live entity — no decor double).
+        assert_eq!(decor.items.len(), 2);
+        let miss = decor
+            .items
+            .iter()
+            .find(|i| i.cell_rx == 1 && i.cell_ry == 1)
+            .expect("miss body");
+        assert!(miss.anims.is_empty());
+        assert!(!miss.building_anchor);
+        let other = decor
+            .items
+            .iter()
+            .find(|i| i.cell_rx == 5 && i.cell_ry == 5)
+            .expect("other pole");
+        assert_eq!(other.anims.len(), 1);
+        assert_eq!(decor.anim_layers[other.anims[0]].bodies.len(), 3);
+        assert!(!decor.items.iter().any(|i| i.cell_rx == 6 && i.cell_ry == 6));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn site_bound_structure_skips_body_and_active_anim() {
+        let (root, lib) = fixture_lib_with_loop_anims();
+        let mut land = bare_land("TEMPERATE", vec![]);
+        land.mark_site(3, 3, 1, 1);
+        let map_ini =
+            Ini::parse(b"[Structures]\n0=Neutral,CAPOLE,256,3,3,0\n").expect("ini");
+        let decor = Decor::load(&lib, "ra2", &land, &map_ini);
+        assert!(
+            decor.items.is_empty() && decor.anim_layers.is_empty(),
+            "entityized site must not keep a static pole or ActiveAnim ghost"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lone_active_anim_three_without_active_anim_still_loads() {
+        let root = temp_root("decor-crane");
+        write_ra2_mixes(&root);
+        write_bytes(&root.join("isotem.pal"), &rgb_pal(63, 0, 0));
+        write_bytes(&root.join("temperat.pal"), &rgb_pal(0, 63, 0));
+        write_bytes(&root.join("unittem.pal"), &rgb_pal(0, 0, 63));
+        write_bytes(
+            &root.join("temperat.ini"),
+            b"[TileSet0000]\nFileName=clear\nTilesInSet=1\nSetName=Clear\n",
+        );
+        write_bytes(&root.join("rules.ini"), b"[CRANE]\nImage=CRANE\n");
+        write_bytes(
+            &root.join("art.ini"),
+            b"[CRANE]\nImage=CRANE\nFoundation=1x1\nShadow=no\n\
+ActiveAnimThree=CRANE_C\nActiveAnimThreeX=2\nActiveAnimThreeY=-4\n\
+[CRANE_C]\nImage=CRANE_C\nLoopEnd=2\nLoopCount=-1\nRate=900\nShadow=no\n",
+        );
+        let px = [1u8; 16];
+        let px2 = {
+            let mut p = [1u8; 16];
+            p[0] = 0;
+            p[1] = 1;
+            p
+        };
+        write_bytes(&root.join("crane.shp"), &raw_shp(4, 4, &[&px]));
+        write_bytes(
+            &root.join("crane_c.shp"),
+            &raw_shp(4, 4, &[&px, &px2]),
+        );
+        let lib = Library::open(std::slice::from_ref(&root), "ra2").expect("open");
+        let land = bare_land("TEMPERATE", vec![]);
+        let map_ini =
+            Ini::parse(b"[Structures]\n0=Neutral,CRANE,256,2,2,0\n").expect("ini");
+        let decor = Decor::load(&lib, "ra2", &land, &map_ini);
+        assert_eq!(decor.items.len(), 1);
+        assert_eq!(decor.items[0].anims.len(), 1);
+        let layer = &decor.anim_layers[decor.items[0].anims[0]];
+        assert_eq!(layer.x, 2);
+        assert_eq!(layer.y, -4);
+        assert_eq!(layer.bodies.len(), 2);
+        assert!(!layer.normal_light, "unset UseNormalLight stays false");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn explicit_normal_light_property_overrides_inherited_lighting() {
+        let root = temp_root("decor-normallight-no");
+        write_ra2_mixes(&root);
+        write_bytes(&root.join("isotem.pal"), &rgb_pal(63, 0, 0));
+        write_bytes(&root.join("temperat.pal"), &rgb_pal(0, 63, 0));
+        write_bytes(&root.join("unittem.pal"), &rgb_pal(0, 0, 63));
+        write_bytes(
+            &root.join("temperat.ini"),
+            b"[TileSet0000]\nFileName=clear\nTilesInSet=1\nSetName=Clear\n",
+        );
+        write_bytes(
+            &root.join("rules.ini"),
+            b"[LAMPP]\nImage=LAMPP\n[GLOWP]\nImage=GLOWP\n",
+        );
+        write_bytes(
+            &root.join("art.ini"),
+            b"[LAMPP]\nImage=LAMPP\nFoundation=1x1\nShadow=no\n\
+ActiveAnim=LAMPP_A\n\
+[LAMPP_A]\nImage=LAMPP_A\nLoopEnd=1\nLoopCount=-1\nRate=900\n\
+UseNormalLight=no\nShadow=no\n\
+[GLOWP]\nImage=GLOWP\nFoundation=1x1\nShadow=no\n\
+ActiveAnim=GLOWP_A\n\
+[GLOWP_A]\nImage=GLOWP_A\nLoopEnd=1\nLoopCount=-1\nRate=900\n\
+UseNormalLight=yes\nShadow=no\n",
+        );
+        let px = [1u8; 16];
+        write_bytes(&root.join("lampp.shp"), &raw_shp(4, 4, &[&px]));
+        write_bytes(&root.join("lampp_a.shp"), &raw_shp(4, 4, &[&px]));
+        write_bytes(&root.join("glowp.shp"), &raw_shp(4, 4, &[&px]));
+        write_bytes(&root.join("glowp_a.shp"), &raw_shp(4, 4, &[&px]));
+        let lib = Library::open(std::slice::from_ref(&root), "ra2").expect("open");
+        let land = bare_land("TEMPERATE", vec![]);
+        let map_ini = Ini::parse(
+            b"[Structures]\n0=Neutral,LAMPP,256,2,2,0\n1=Neutral,GLOWP,256,4,4,0\n",
+        )
+        .expect("ini");
+        let decor = Decor::load(&lib, "ra2", &land, &map_ini);
+        assert_eq!(decor.items.len(), 2);
+        let lamp = decor
+            .items
+            .iter()
+            .find(|i| i.cell_rx == 2 && i.cell_ry == 2)
+            .expect("lamp");
+        let glow = decor
+            .items
+            .iter()
+            .find(|i| i.cell_rx == 4 && i.cell_ry == 4)
+            .expect("glow");
+        assert!(
+            decor.anim_layers[lamp.anims[0]].normal_light,
+            "explicit UseNormalLight=no selects independent lighting"
+        );
+        assert!(
+            decor.anim_layers[glow.anims[0]].normal_light,
+            "UseNormalLight=yes still opts out"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn decor_light_modes_match_object_art_rules() {
+        use crate::lighting::Mode;
+
+        let (root, lib) = fixture_lib();
+        // Gem (Tiberium), wall, tree, ore-tree, neutral hut.
+        let land = bare_land(
+            "TEMPERATE",
+            vec![(2, 2, 27, 0), (3, 3, 10, 0)],
+        );
+        let map_ini = Ini::parse(
+            b"[Terrain]\n4004=TREE01\n5005=ORETREE\n\
+[Structures]\n0=Neutral,CABHUT,256,6,6,0\n",
+        )
+        .expect("ini");
+        let decor = Decor::load(&lib, "ra2", &land, &map_ini);
+
+        let mode_at = |rx: i32, ry: i32| {
+            decor
+                .items
+                .iter()
+                .find(|i| i.cell_rx == rx && i.cell_ry == ry)
+                .map(|i| i.light)
+        };
+        assert_eq!(mode_at(2, 2), Some(Mode::None), "Tiberium gem → None");
+        assert_eq!(mode_at(3, 3), Some(Mode::Ambient), "wall → Ambient");
+        assert_eq!(mode_at(4, 4), Some(Mode::Full), "terrain tree → Full");
+        assert_eq!(mode_at(5, 5), Some(Mode::None), "SpawnsTiberium tree → None");
+        assert_eq!(mode_at(6, 6), Some(Mode::Ambient), "building → Ambient");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn draw_keeps_lamps_while_draw_lit_is_sprite_only() {
+        // draw still paints the independent lamp layer; draw_lit must not
+        // (FrameLight must not double-tint additive glow).
+        let (root, lib) = fixture_lib_with_lights();
+        let land = bare_land("TEMPERATE", vec![]);
+        let map_ini =
+            Ini::parse(b"[Structures]\n0=Neutral,GALITE,256,3,3,0\n").expect("ini");
+        let decor = Decor::load(&lib, "ra2", &land, &map_ini);
+        assert!(decor.items.is_empty(), "pure lamp has no SHP body");
+        assert_eq!(decor.lamps.items.len(), 1);
+
+        let cam = land.world(3, 3);
+        let bg = [50u8, 50, 50, 255];
+        let state = state_depleted(vec![]);
+
+        let mut lit_only = Canvas::new();
+        lit_only.clear(bg);
+        decor.draw_lit(
+            &mut lit_only,
+            &land,
+            cam,
+            &state,
+            crate::lighting::FrameLight::new(None),
+        );
+        assert!(
+            lit_only.pixels.chunks_exact(4).all(|p| p == [50, 50, 50, 255]),
+            "draw_lit must leave the lamp layer for draw_lights"
+        );
+
+        let mut via_draw = Canvas::new();
+        via_draw.clear(bg);
+        decor.draw(&mut via_draw, &land, cam, &state);
+        assert!(
+            via_draw.pixels.chunks_exact(4).any(|p| p != [50, 50, 50, 255]),
+            "draw must still paint ground lamps when items are empty"
+        );
+
+        let mut lamps_only = Canvas::new();
+        lamps_only.clear(bg);
+        decor.draw_lights(&mut lamps_only, &land, cam, None);
+        assert_eq!(
+            via_draw.pixels, lamps_only.pixels,
+            "empty-item draw must equal the independent lamp pass"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }

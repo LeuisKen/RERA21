@@ -74,6 +74,65 @@ struct Cell {
     order: i32,
 }
 
+/// Reuse only immutable terrain pixels. Decorations, lights, shroud and units
+/// are drawn afterwards, so changes to them never invalidate this cache.
+#[derive(Default)]
+pub(crate) struct GroundFrame {
+    lighting: (Option<rera21_match::battle::SceneLight>, u64),
+    frame: Option<((i32, i32), Canvas)>,
+}
+
+impl GroundFrame {
+    pub(crate) fn paint(&mut self, c: &mut Canvas, land: &Terrain, cam: (i32, i32), light: crate::lighting::FrameLight<'_>) {
+        let key = light.key();
+        if self.lighting != key {
+            self.lighting = key;
+            if let Some((prior, cached)) = &mut self.frame {
+                c.clear([0,0,0,255]);
+                land.draw(c,cam,None,light);
+                cached.pixels.copy_from_slice(&c.pixels);
+                *prior = cam;
+                return;
+            }
+        }
+        if let Some((prior, cached)) = &self.frame {
+            if *prior == cam {
+                c.pixels.copy_from_slice(&cached.pixels);
+                return;
+            }
+        }
+        c.clear([0, 0, 0, 255]);
+        let Some((origin, frame)) = &mut self.frame else {
+            land.draw(c, cam, None, light);
+            self.frame = Some((cam, c.clone()));
+            return;
+        };
+        let dx = cam.0.saturating_sub(origin.0);
+        let dy = cam.1.saturating_sub(origin.1);
+        let w = VIEW_W.min(c.w as i32);
+        let h = VIEW_H.min(c.h as i32);
+        if dx.unsigned_abs() < w as u32 && dy.unsigned_abs() < h as u32 {
+            let left = (-dx).max(0);
+            let top = (-dy).max(0);
+            let right = w - dx.max(0);
+            let bottom = h - dy.max(0);
+            // Render only tiles intersecting an exposed edge, then overwrite
+            // the retained rectangle to avoid double blending clipped edges.
+            land.draw(c, cam, Some((left, top, right, bottom)), light);
+            let bytes = (right - left) as usize * 4;
+            for y in top..bottom {
+                let dst = (y as usize * c.w + left as usize) * 4;
+                let src = ((y + dy) as usize * frame.w + (left + dx) as usize) * 4;
+                c.pixels[dst..dst + bytes].copy_from_slice(&frame.pixels[src..src + bytes]);
+            }
+        } else {
+            land.draw(c, cam, None, light);
+        }
+        frame.pixels.copy_from_slice(&c.pixels);
+        *origin = cam;
+    }
+}
+
 /// Loaded isometric terrain for one map.
 pub struct Terrain {
     pub map: Map,
@@ -468,7 +527,7 @@ impl Terrain {
 
     /// Draw visible tiles onto `c`. `cam` is battlefield-center world pixels;
     /// screen = world − cam + (556, 480).
-    pub fn draw(&self, c: &mut Canvas, cam: (i32, i32)) {
+    fn draw(&self, c: &mut Canvas, cam: (i32, i32), retained: Option<(i32,i32,i32,i32)>, light: crate::lighting::FrameLight<'_>) {
         let range = cell_range_for_view(cam, self.max_z);
         let left = -VIEW_PAD;
         let right = VIEW_W + VIEW_PAD;
@@ -526,11 +585,15 @@ impl Terrain {
             if dx + iw < 0 || dy + ih < 0 || dx > VIEW_W || dy > VIEW_H {
                 continue;
             }
-            c.blit(&art.image, dx, dy);
+            if retained.is_some_and(|(l,t,r,b)| dx >= l && dy >= t && dx + iw <= r && dy + ih <= b) {
+                continue;
+            }
+            let gain = light.at(cell.rx, cell.ry, cell.z, crate::lighting::Mode::Full, 0);
+            c.blit_gain(&art.image, dx, dy, gain);
         }
     }
 
-    fn z_at(&self, x: i32, y: i32) -> u8 {
+    pub(crate) fn z_at(&self, x: i32, y: i32) -> u8 {
         self.by_cell
             .get(&(x, y))
             .map(|&i| self.cells[i].z)
@@ -1124,6 +1187,29 @@ mod tests {
         cells: Vec<(i32, i32, u8, u8)>,
     ) -> Terrain {
         test_terrain_with_map(width, height, local, cells)
+    }
+
+    #[test]
+    fn scrolling_ground_matches_clean_redraw_over_edges_and_jumps() {
+        let mut land = terrain_with_cells(
+            (6..=44).flat_map(|x| (7..=43).map(move |y| (x, y, 0, (x % 3) as u8))).collect()
+        );
+        for (i, art) in land.arts.iter_mut().enumerate() {
+            art.image = Image::new(49, 26, [86, 140, 172, 155 + 50 * i as u8].repeat(49 * 26));
+            art.bw = 49;
+            art.bh = 26;
+        }
+        let mut cache = GroundFrame::default();
+        let mut actual = Canvas::new();
+        let mut expected = Canvas::new();
+        for cam in [(0,750), (0,750), (7,750), (7,738), (-14,752), (-44,722), (1210,610), (0,750)] {
+            actual.clear([255, 0, 0, 255]);
+            cache.paint(&mut actual, &land, cam, Default::default());
+            expected.clear([0, 0, 0, 255]);
+            land.draw(&mut expected, cam, None, Default::default());
+            assert!(expected.pixels.chunks_exact(4).any(|p| p[0] != 0));
+            assert!(expected.pixels == actual.pixels, "ground diverged at {cam:?}");
+        }
     }
 
     #[test]

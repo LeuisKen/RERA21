@@ -2,6 +2,14 @@
 //! Parent owns `Agent::{wing_slots,sortie_home}`, `Battle::launches`, combat
 //! apply interception, and pre-winner orphan cleanup. Match layer spawns craft
 //! and consumes [`AirLaunch`] requests; this module never deals host damage.
+//!
+//! Submodules: [`flight`] (ammo / takeoff / land / crash), [`missile`] (pause /
+//! tilt / raise), with dive clocks in [`super::naval`].
+
+mod flight;
+mod missile;
+
+pub use missile::{MissileFlightRules, MissileRules, staging_ticks};
 
 use super::{Battle, Order, SIDE_ALLY, SIDE_NEUTRAL, SIDE_PLAYER, maneuvers::Maneuver};
 
@@ -45,8 +53,8 @@ impl Battle {
 
     /// Bind a living same-side fly craft to `home` before Attack.
     /// Rejects ended battles, `id == home`, `home == 0`, missing / dead parties,
-    /// non-fly mobility, side mismatch, and craft already bound to another home.
-    /// On success sets `sortie_home` and `worker` only (no order change).
+    /// non-fly mobility, side mismatch, crashing craft, and craft already bound
+    /// to another home. On success sets `sortie_home` and `worker` only.
     pub fn bind_sortie(&mut self, id: u32, home: u32) -> bool {
         if self.winner.is_some() {
             return false;
@@ -61,6 +69,9 @@ impl Battle {
             return false;
         }
         if self.agents[ui].mobility != super::MOBILITY_FLY {
+            return false;
+        }
+        if self.agents[ui].naval.crash_left > 0 {
             return false;
         }
         let bound = self.agents[ui].sortie_home;
@@ -102,6 +113,9 @@ impl Battle {
         if self.agents[ui].mobility != super::MOBILITY_FLY {
             return false;
         }
+        if self.agents[ui].naval.crash_left > 0 {
+            return false;
+        }
         let bound = self.agents[ui].sortie_home;
         if bound != 0 && bound != home {
             return false;
@@ -135,7 +149,8 @@ impl Battle {
     }
 
     /// Order a bound sortie craft to move toward its living carrier. No damage.
-    /// Returns `false` when unbound, missing, dead, or the home is gone.
+    /// Rejects ended battles so post-match craft orders stay frozen. Returns
+    /// `false` when unbound, missing, dead, crashing, or the home is gone.
     pub fn sortie_return(&mut self, id: u32) -> bool {
         if self.winner.is_some() {
             return false;
@@ -144,6 +159,9 @@ impl Battle {
             return false;
         };
         if self.units[ui].hp <= 0 {
+            return false;
+        }
+        if self.agents[ui].naval.crash_left > 0 {
             return false;
         }
         let home = self.agents[ui].sortie_home;
@@ -165,6 +183,7 @@ impl Battle {
 
     /// Remove only listed sortie craft (bound `sortie_home != 0`). Others untouched.
     /// Clears the craft from the field immediately; does not alter non-sortie units.
+    /// Crashing craft are left to finish descent (not force-docked).
     pub fn dock_sorties(&mut self, ids: &[u32]) {
         let mut any = false;
         for &id in ids {
@@ -174,10 +193,16 @@ impl Battle {
             if self.agents[i].sortie_home == 0 {
                 continue;
             }
+            if self.agents[i].naval.crash_left > 0 {
+                continue;
+            }
             self.agents[i].sortie_home = 0;
             self.agents[i].order = Order::Idle;
             self.agents[i].retaliate = false;
             self.agents[i].maneuver = Maneuver::None;
+            self.agents[i].naval.ammo = 0;
+            self.agents[i].naval.crash_left = 0;
+            self.agents[i].naval.missile_stage = 0;
             self.units[i].hp = 0;
             any = true;
         }
@@ -186,12 +211,28 @@ impl Battle {
         }
     }
 
-    /// Apply-phase wing intercept: when the selected gun is a wing slot, push
-    /// [`AirLaunch`] and arm ROF with no Shot / damage. Fast path when
-    /// `wing_slots == 0`. Returns `true` when the shot was consumed as a launch.
+    /// Apply-phase wing / dive intercept. Returns `true` when the shot was
+    /// consumed (dive surfacing, crash lock, or wing launch) with no Shot damage.
     pub(super) fn try_air_launch(&mut self, ai: usize, ti: usize) -> bool {
         if ai >= self.units.len() || ti >= self.units.len() {
             return false;
+        }
+        // Crashing attackers never fire or launch.
+        if self.agents[ai].naval.crash_left > 0 {
+            return true;
+        }
+        // Missile still in pause/tilt/raise: consume the attempt.
+        let mstage = self.agents[ai].naval.missile_stage;
+        if mstage == missile::STAGE_PAUSE
+            || mstage == missile::STAGE_TILT
+            || mstage == missile::STAGE_RAISE
+        {
+            return true;
+        }
+        // Dynamic dive: surface first; block while surfacing.
+        let attacker_id = self.units[ai].id;
+        if self.prepare_dive_fire(attacker_id) {
+            return true;
         }
         let slots = self.agents[ai].wing_slots;
         // Hot path: ordinary units never allocate or re-select for wings.
@@ -218,9 +259,14 @@ impl Battle {
         true
     }
 
-    /// Kill sortie craft whose carrier is missing, dead, or on another side.
-    /// No-op when no craft is bound (no scan allocation). Runs before win refresh.
+    /// Tick dive / crash / missile stages, then orphan sortie craft whose carrier
+    /// is missing, dead, or on another side. Crashable orphans begin descent
+    /// instead of instant remove. Runs before win refresh.
     pub(super) fn cull_sorties(&mut self) {
+        self.tick_dives();
+        self.tick_crashes();
+        self.tick_missile_stages();
+
         let mut any_bound = false;
         for a in &self.agents {
             if a.sortie_home != 0 {
@@ -233,21 +279,33 @@ impl Battle {
         }
 
         let mut killed = false;
+        let mut crash_ids = alloc::vec::Vec::new();
         for i in 0..self.units.len() {
             let home = self.agents[i].sortie_home;
             if home == 0 || self.units[i].hp <= 0 {
+                continue;
+            }
+            if self.agents[i].naval.crash_left > 0 {
                 continue;
             }
             let orphan = match self.index_of(home) {
                 None => true,
                 Some(hi) => self.units[hi].hp <= 0 || self.units[hi].side != self.units[i].side,
             };
-            if orphan {
+            if !orphan {
+                continue;
+            }
+            if self.agents[i].naval.crashable {
+                crash_ids.push(self.units[i].id);
+            } else {
                 self.agents[i].sortie_home = 0;
                 self.agents[i].order = Order::Idle;
                 self.units[i].hp = 0;
                 killed = true;
             }
+        }
+        for id in crash_ids {
+            let _ = self.begin_crash(id, 0);
         }
         if killed {
             self.cull_dead();

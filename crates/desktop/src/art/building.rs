@@ -3,7 +3,10 @@
 //! Timing uses battle ticks only. Building-factory delivery drives ProductionAnim once
 //! (replacing Idle, keeping Active). BibShape is a separate underlay via `building_bib`
 //! (scene draws it before bodies). Ground factory doors use `factory_door` (UnderDoor
-//! behind the vehicle / Deploying+Active in front). Roof doors / Powered are not wired yet.
+//! behind the vehicle / Deploying+Active in front). Occupied shelters use body frame 2
+//! and `*Garrisoned` overlay substitutes. Side-3 owners pause/hide Active/Idle per
+//! `*Powered` / `*PoweredLight` (crane stops, flag continues). Roof doors / SpecialAnim
+//! are not wired yet.
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -47,8 +50,13 @@ struct LayerSpec {
     key: &'static str,
     name: String,
     damaged: String,
+    garrisoned: String,
     x: i32,
     y: i32,
+    /// `*Powered` — default true: freeze on tick 0 while unpowered.
+    pause_unpowered: bool,
+    /// `*PoweredLight` — default false: hide the layer while unpowered.
+    hide_unpowered: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -60,6 +68,8 @@ struct AnimVariant {
     rate: u32,
     reverse: bool,
     loop_count: i32,
+    /// Art `UseNormalLight` → composite marks those body pixels unlit.
+    normal_light: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -69,6 +79,9 @@ struct OverlayLayer {
     y: i32,
     normal: AnimVariant,
     damaged: Option<AnimVariant>,
+    garrisoned: Option<AnimVariant>,
+    pause_unpowered: bool,
+    hide_unpowered: bool,
 }
 
 /// Independent BibShape underlay (own canvas; never composited into `building_sprite`).
@@ -121,9 +134,11 @@ impl Art {
     /// `buildup` is `(elapsed, total)` from `BattleSession::buildup`; `None` = ready.
     /// `delivery` is sim ticks since a building-factory Delivering event (`0` = start);
     /// `None` keeps Idle. Finite ProductionAnim LoopCount completion restores Idle.
+    /// `occupied` selects garrison body frame 2 and `*Garrisoned` overlay art when present.
+    /// Side 3 is treated as unpowered for `*Powered` / `*PoweredLight` overlay pause/hide.
     /// Does not use the mobile walk-frame cap of 6.
-    /// Cache keys use visible frame / damage / side / buildup / production — never raw tick.
-    #[allow(clippy::too_many_arguments)] // side/tick + buildup + damage + delivery
+    /// Cache keys use visible frame / damage / side / occupied / buildup / production — never raw tick.
+    #[allow(clippy::too_many_arguments)] // side/tick + buildup + damage + delivery + occupied
     pub fn building_sprite(
         &mut self,
         lib: &Library,
@@ -133,6 +148,7 @@ impl Art {
         buildup: Option<(u32, u32)>,
         damaged: bool,
         delivery: Option<u32>,
+        occupied: bool,
     ) -> Option<(&Image, i32, i32)> {
         let tid = type_id.trim();
         if tid.is_empty() {
@@ -141,10 +157,10 @@ impl Art {
         let team = team_rgb(side, self.player_color, &self.seat_colors, self.neutral_rgb);
         let plan = self.building_plan(lib, tid)?;
 
-        let key = building_cache_key(tid, side, tick, buildup, damaged, delivery, &plan);
+        let key = building_cache_key(tid, side, tick, buildup, damaged, delivery, occupied, &plan);
         if !self.cache.contains_key(&key) {
             let rendered = render_building(
-                self, lib, &plan, side, team, tick, buildup, damaged, delivery,
+                self, lib, &plan, side, team, tick, buildup, damaged, delivery, occupied,
             )?;
             self.insert_cache(key.clone(), rendered);
         }
@@ -271,7 +287,7 @@ impl Art {
     }
 }
 
-/// Composite cache key: side, damage, buildup/overlay/production visible frames — not absolute tick.
+/// Composite cache key: side, damage, occupied, buildup/overlay/production visible frames — not absolute tick.
 fn building_cache_key(
     type_id: &str,
     side: u8,
@@ -279,37 +295,41 @@ fn building_cache_key(
     buildup: Option<(u32, u32)>,
     damaged: bool,
     delivery: Option<u32>,
+    occupied: bool,
     plan: &BuildingPlan,
 ) -> String {
-    let mut key = format!("b|{}|{}|{}", normalize_id(type_id), side, damaged as u8);
+    let mut key = format!(
+        "b|{}|{}|{}|{}",
+        normalize_id(type_id),
+        side,
+        damaged as u8,
+        occupied as u8
+    );
     if let Some((elapsed, total)) = buildup {
         let frames = plan.buildup.as_ref().map(|b| b.count.max(1)).unwrap_or(1);
         let frame = buildup_frame(frames, elapsed, total);
         // Progress frame only — not raw elapsed/tick (avoids per-tick cache misses).
         key.push_str(&format!("|u{frame}"));
     } else {
+        let powered = building_powered(side);
         let prod_frame = playing_production_frame(plan, damaged, delivery);
         for layer in &plan.overlays {
+            if !powered && layer.hide_unpowered {
+                continue;
+            }
             if layer.key == "IdleAnim" && prod_frame.is_some() {
                 // Production replaces Idle for this composite — omit idle frame from key.
                 continue;
             }
-            let v = if damaged {
-                layer.damaged.as_ref().unwrap_or(&layer.normal)
-            } else {
-                &layer.normal
-            };
-            let frame = anim_frame(timing_of(v), tick);
+            let v = overlay_draw_variant(layer, damaged, occupied);
+            let use_tick = overlay_anim_tick(layer, powered, tick);
+            let frame = anim_frame(timing_of(v), use_tick);
             key.push_str(&format!("|{}:{frame}", layer.key));
         }
         if let Some(frame) = prod_frame {
             key.push_str(&format!("|ProductionAnim:{frame}"));
         }
-        let body_frame = if damaged && plan.body_frames > 1 {
-            1
-        } else {
-            0
-        };
+        let body_frame = building_body_frame(plan, damaged, occupied);
         key.push_str(&format!("|body:{body_frame}"));
     }
     key
@@ -330,7 +350,7 @@ fn timing_of(v: &AnimVariant) -> AnimTiming {
     }
 }
 
-#[allow(clippy::too_many_arguments)] // plan + side/team + tick-derived frames + buildup + delivery
+#[allow(clippy::too_many_arguments)] // plan + side/team + tick-derived frames + buildup + delivery + occupied
 fn render_building(
     art: &mut Art,
     lib: &Library,
@@ -341,13 +361,24 @@ fn render_building(
     buildup: Option<(u32, u32)>,
     damaged: bool,
     delivery: Option<u32>,
+    occupied: bool,
 ) -> Option<CachedSprite> {
     // Buildup in progress: only buildup layer; missing art falls back to ready body.
     if let Some((elapsed, total)) = buildup {
         if let Some(b) = plan.buildup.as_ref() {
             let frame = buildup_frame(b.count.max(1), elapsed, total);
-            let layer =
-                cached_layer_blit(art, lib, &b.shp, frame, b.shadow_start, side, team, 0, 0)?;
+            let layer = cached_layer_blit(
+                art,
+                lib,
+                &b.shp,
+                frame,
+                b.shadow_start,
+                side,
+                team,
+                0,
+                0,
+                b.normal_light,
+            )?;
             return Some(layer_to_cached(layer));
         }
         // Missing buildup resource → ready body only (no overlays while "building").
@@ -361,6 +392,7 @@ fn render_building(
             team,
             0,
             0,
+            false,
         )?;
         return Some(layer_to_cached(body));
     }
@@ -368,15 +400,10 @@ fn render_building(
     // Ready: body + IdleAnim (or ProductionAnim while delivering) + ActiveAnim…Four.
     // BibShape is drawn separately via `building_bib` (not composited here).
     // Ground factory doors are drawn via `factory_door`, not this composite.
-    // TODO(compat): SpecialAnim / roof factory doors / Powered pause-hide /
-    // garrisoned substitutes are not drawn yet — replace when those session
-    // signals and art keys are wired on this path.
+    // TODO(compat): SpecialAnim / roof factory doors are not drawn yet.
+    let powered = building_powered(side);
     let mut parts: Vec<LayerBlit> = Vec::new();
-    let body_frame = if damaged && plan.body_frames > 1 {
-        1
-    } else {
-        0
-    };
+    let body_frame = building_body_frame(plan, damaged, occupied);
     let body = cached_layer_blit(
         art,
         lib,
@@ -387,17 +414,14 @@ fn render_building(
         team,
         0,
         0,
+        false,
     )?;
     parts.push(body);
 
     let prod_frame = playing_production_frame(plan, damaged, delivery);
     let mut prod_pending = prod_frame.and_then(|frame| {
         let layer = plan.production.as_ref()?;
-        let v = if damaged {
-            layer.damaged.as_ref().unwrap_or(&layer.normal)
-        } else {
-            &layer.normal
-        };
+        let v = overlay_draw_variant(layer, damaged, occupied);
         cached_layer_blit(
             art,
             lib,
@@ -408,10 +432,14 @@ fn render_building(
             team,
             layer.x,
             layer.y,
+            v.normal_light,
         )
     });
 
     for layer in &plan.overlays {
+        if !powered && layer.hide_unpowered {
+            continue;
+        }
         if layer.key == "IdleAnim" {
             if let Some(blit) = prod_pending.take() {
                 // Delivery replaces Idle; Active layers stay.
@@ -419,12 +447,9 @@ fn render_building(
                 continue;
             }
         }
-        let v = if damaged {
-            layer.damaged.as_ref().unwrap_or(&layer.normal)
-        } else {
-            &layer.normal
-        };
-        let frame = anim_frame(timing_of(v), tick);
+        let v = overlay_draw_variant(layer, damaged, occupied);
+        let use_tick = overlay_anim_tick(layer, powered, tick);
+        let frame = anim_frame(timing_of(v), use_tick);
         if let Some(blit) = cached_layer_blit(
             art,
             lib,
@@ -435,6 +460,7 @@ fn render_building(
             team,
             layer.x,
             layer.y,
+            v.normal_light,
         ) {
             parts.push(blit);
         }
@@ -448,14 +474,54 @@ fn render_building(
     Some(composite_layers(parts))
 }
 
+/// Side 3 (neutral / unowned tech) is unpowered for overlay pause/hide; capture restores motion.
+fn building_powered(side: u8) -> bool {
+    side != 3
+}
+
+/// Occupied shelters use body frame 2 when the sheet has it; else NORMAL (0).
+fn building_body_frame(plan: &BuildingPlan, damaged: bool, occupied: bool) -> usize {
+    if occupied {
+        if plan.body_frames > 2 {
+            2
+        } else {
+            0
+        }
+    } else if damaged && plan.body_frames > 1 {
+        1
+    } else {
+        0
+    }
+}
+
+/// Garrisoned art wins over damaged; missing garrisoned falls through.
+fn overlay_draw_variant(layer: &OverlayLayer, damaged: bool, occupied: bool) -> &AnimVariant {
+    if occupied {
+        if let Some(g) = layer.garrisoned.as_ref() {
+            return g;
+        }
+    }
+    overlay_variant(layer, damaged)
+}
+
+fn overlay_anim_tick(layer: &OverlayLayer, powered: bool, tick: u32) -> u32 {
+    if !powered && layer.pause_unpowered {
+        0
+    } else {
+        tick
+    }
+}
+
 struct LayerBlit {
     image: Image,
     ox: i32,
     oy: i32,
+    /// Propagate art `UseNormalLight` into the composite material plane.
+    normal_light: bool,
 }
 
 /// Raster one SHP sheet frame; reuse Art sprite cache so static bodies are not re-parsed.
-#[allow(clippy::too_many_arguments)] // shp + frame + shadow + side/team + overlay offset
+#[allow(clippy::too_many_arguments)] // shp + frame + shadow + side/team + overlay offset + light flag
 fn cached_layer_blit(
     art: &mut Art,
     lib: &Library,
@@ -466,6 +532,7 @@ fn cached_layer_blit(
     team: [u8; 3],
     x_off: i32,
     y_off: i32,
+    normal_light: bool,
 ) -> Option<LayerBlit> {
     let key = layer_raster_key(shp_name, body, shadow_start, side);
     if let Some(hit) = art.cache.get(&key) {
@@ -473,6 +540,7 @@ fn cached_layer_blit(
             image: hit.image.clone(),
             ox: hit.ox.saturating_add(x_off),
             oy: hit.oy.saturating_add(y_off),
+            normal_light,
         });
     }
     let sprite = art.raster_shp(
@@ -487,14 +555,18 @@ fn cached_layer_blit(
         image: sprite.image.clone(),
         ox: sprite.ox.saturating_add(x_off),
         oy: sprite.oy.saturating_add(y_off),
+        normal_light,
     };
     // Store unoffset sheet; overlay X/Y applied at blit time so combinations share the body.
     art.insert_cache(key, sprite);
     Some(blit)
 }
 
-fn layer_to_cached(layer: LayerBlit) -> CachedSprite {
-    let bytes = layer.image.pixels.len();
+fn layer_to_cached(mut layer: LayerBlit) -> CachedSprite {
+    if layer.normal_light {
+        mark_body_unlit(&mut layer.image, true);
+    }
+    let bytes = layer.image.storage_bytes();
     CachedSprite {
         image: layer.image,
         ox: layer.ox,
@@ -505,11 +577,13 @@ fn layer_to_cached(layer: LayerBlit) -> CachedSprite {
 
 fn composite_layers(parts: Vec<LayerBlit>) -> CachedSprite {
     if parts.is_empty() {
+        let image = Image::new(1, 1, vec![0, 0, 0, 0]);
+        let bytes = image.storage_bytes();
         return CachedSprite {
-            image: Image::new(1, 1, vec![0, 0, 0, 0]),
+            image,
             ox: 0,
             oy: -BUILDING_TOP_DY,
-            bytes: 4,
+            bytes,
         };
     }
     if parts.len() == 1 {
@@ -531,37 +605,58 @@ fn composite_layers(parts: Vec<LayerBlit>) -> CachedSprite {
     // Cap runaway composites.
     let width = width.min(MAX_CANVAS);
     let height = height.min(MAX_CANVAS);
-    let mut pixels = vec![0u8; width.saturating_mul(height).saturating_mul(4)];
+    let mut image = Image::new(
+        width,
+        height,
+        vec![0u8; width.saturating_mul(height).saturating_mul(4)],
+    );
 
     for p in &parts {
         blit_image(
-            &mut pixels,
-            width,
-            height,
+            &mut image,
             &p.image,
             p.ox.saturating_sub(min_x),
             p.oy.saturating_sub(min_y),
+            p.normal_light,
         );
     }
 
-    let bytes = pixels.len();
+    let bytes = image.storage_bytes();
     CachedSprite {
-        image: Image::new(width, height, pixels),
+        image,
         ox: min_x,
         oy: min_y,
         bytes,
     }
 }
 
-fn blit_image(out: &mut [u8], out_w: usize, out_h: usize, src: &Image, dx: i32, dy: i32) {
+/// Mark every opaque body pixel (skip soft shadows) as lit or unlit.
+fn mark_body_unlit(image: &mut Image, unlit: bool) {
+    for y in 0..image.h {
+        for x in 0..image.w {
+            let i = (y * image.w + x) * 4;
+            let px = &image.pixels[i..i + 4];
+            if px[3] == 0 || is_soft_shadow(px) {
+                continue;
+            }
+            image.mark_unlit(x, y, unlit);
+        }
+    }
+}
+
+fn is_soft_shadow(px: &[u8]) -> bool {
+    px.len() >= 4 && px[0] == 0 && px[1] == 0 && px[2] == 0 && px[3] > 0 && px[3] <= 96
+}
+
+fn blit_image(out: &mut Image, src: &Image, dx: i32, dy: i32, normal_light: bool) {
     for y in 0..src.h {
         let oy = dy.saturating_add(y as i32);
-        if oy < 0 || oy as usize >= out_h {
+        if oy < 0 || oy as usize >= out.h {
             continue;
         }
         for x in 0..src.w {
             let ox = dx.saturating_add(x as i32);
-            if ox < 0 || ox as usize >= out_w {
+            if ox < 0 || ox as usize >= out.w {
                 continue;
             }
             let si = (y * src.w + x) * 4;
@@ -569,15 +664,19 @@ fn blit_image(out: &mut [u8], out_w: usize, out_h: usize, src: &Image, dx: i32, 
             if a == 0 {
                 continue;
             }
-            let di = (oy as usize * out_w + ox as usize) * 4;
+            let di = (oy as usize * out.w + ox as usize) * 4;
             // Later layers overwrite; soft shadows only fill empty.
-            if a <= 96 && out[di + 3] != 0 {
+            if a <= 96 && out.pixels[di + 3] != 0 {
                 continue;
             }
-            out[di] = src.pixels[si];
-            out[di + 1] = src.pixels[si + 1];
-            out[di + 2] = src.pixels[si + 2];
-            out[di + 3] = a;
+            out.pixels[di] = src.pixels[si];
+            out.pixels[di + 1] = src.pixels[si + 1];
+            out.pixels[di + 2] = src.pixels[si + 2];
+            out.pixels[di + 3] = a;
+            // Covering lit body restores; unlit body opts out of ambient gain.
+            if !is_soft_shadow(&src.pixels[si..si + 4]) {
+                out.mark_unlit(ox as usize, oy as usize, normal_light);
+            }
         }
     }
 }
@@ -635,12 +734,20 @@ fn load_building_plan(
         } else {
             load_anim_variant(lib, art_ini, theater, &spec.damaged, false)
         };
+        let garrisoned = if spec.garrisoned.is_empty() {
+            None
+        } else {
+            load_anim_variant(lib, art_ini, theater, &spec.garrisoned, false)
+        };
         overlays.push(OverlayLayer {
             key: spec.key,
             x: spec.x,
             y: spec.y,
             normal,
             damaged,
+            garrisoned,
+            pause_unpowered: spec.pause_unpowered,
+            hide_unpowered: spec.hide_unpowered,
         });
     }
 
@@ -775,6 +882,9 @@ fn load_named_overlay_layer(
         y: bounded_i32(section_get(section, &format!("{key}Y")), 0),
         normal,
         damaged,
+        garrisoned: None,
+        pause_unpowered: true,
+        hide_unpowered: false,
     })
 }
 
@@ -866,6 +976,7 @@ fn render_factory_door_under(
         team,
         layer.x,
         layer.y,
+        v.normal_light,
     )?;
     Some(layer_to_cached(blit))
 }
@@ -895,6 +1006,7 @@ fn render_factory_door_front(
         team,
         layer.x,
         layer.y,
+        v.normal_light,
     )?;
     parts.push(deploy);
 
@@ -914,6 +1026,7 @@ fn render_factory_door_front(
             team,
             overlay.x,
             overlay.y,
+            av.normal_light,
         ) {
             parts.push(blit);
         }
@@ -980,6 +1093,7 @@ fn load_anim_variant(
         rate: cfg.rate,
         reverse: cfg.reverse,
         loop_count: cfg.loop_count,
+        normal_light: cfg.use_normal_light,
     })
 }
 
@@ -995,6 +1109,8 @@ struct AnimArtConfig {
     rate: u32,
     reverse: bool,
     loop_count: i32,
+    /// UseNormalLight declared → layer body pixels skip building ambient gain.
+    use_normal_light: bool,
 }
 
 fn resolve_anim_art_config(
@@ -1015,6 +1131,7 @@ fn resolve_anim_art_config(
     let mut rate = DEFAULT_RATE;
     let mut reverse = false;
     let mut loop_count: i32 = -1; // building overlays typically loop; art may override
+    let mut use_normal_light = false;
     let mut saw_section = false;
 
     while !name.is_empty() {
@@ -1082,6 +1199,10 @@ fn resolve_anim_art_config(
             }
         }
 
+        // Declaring the property selects independent animation lighting,
+        // including an explicit false value. An absent key inherits the body.
+        use_normal_light |= section.iter().any(|(k,_)| k.eq_ignore_ascii_case("UseNormalLight"));
+
         let image = section_get(Some(section), "Image")
             .or_else(|| section_get(Some(section), "image"))
             .map(str::trim)
@@ -1118,6 +1239,7 @@ fn resolve_anim_art_config(
         rate,
         reverse,
         loop_count,
+        use_normal_light,
     }
 }
 
@@ -1161,17 +1283,39 @@ fn layer_specs(section: Option<&[(String, String)]>) -> Vec<LayerSpec> {
         };
         let damaged =
             clean_name(section_get(section, &format!("{key}Damaged"))).unwrap_or_default();
+        let garrisoned =
+            clean_name(section_get(section, &format!("{key}Garrisoned"))).unwrap_or_default();
         let x = bounded_i32(section_get(section, &format!("{key}X")), 0);
         let y = bounded_i32(section_get(section, &format!("{key}Y")), 0);
+        // *Powered defaults true (pause); *PoweredLight defaults false (keep visible).
+        let pause_unpowered = read_bool_flag(section_get(section, &format!("{key}Powered")), true);
+        let hide_unpowered =
+            read_bool_flag(section_get(section, &format!("{key}PoweredLight")), false);
         out.push(LayerSpec {
             key,
             name,
             damaged,
+            garrisoned,
             x,
             y,
+            pause_unpowered,
+            hide_unpowered,
         });
     }
     out
+}
+
+fn read_bool_flag(raw: Option<&str>, fallback: bool) -> bool {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return fallback;
+    };
+    if eq_ignore(s, "yes") || eq_ignore(s, "true") || s == "1" || eq_ignore(s, "on") {
+        true
+    } else if eq_ignore(s, "no") || eq_ignore(s, "false") || s == "0" || eq_ignore(s, "off") {
+        false
+    } else {
+        fallback
+    }
 }
 
 /// Absolute SHP frame for a looping / finite layer from battle `tick` (not wall clock).
@@ -1437,22 +1581,212 @@ mod tests {
     }
 
     #[test]
+    fn use_normal_light_reads_explicit_yes_no_and_redirect_override() {
+        let art = Ini::parse(
+            b"[GLOW]\nImage=GLOW\nUseNormalLight=yes\n\
+[DIM]\nImage=DIM\nUseNormalLight=no\n\
+[PLAIN]\nImage=PLAIN\n\
+[VIA]\nImage=GLOW\nUseNormalLight=no\n",
+        )
+        .unwrap();
+        assert!(
+            resolve_anim_art_config(&art, "GLOW", false).use_normal_light,
+            "yes opts the anim out of building ambient"
+        );
+        assert!(
+            resolve_anim_art_config(&art, "DIM", false).use_normal_light,
+            "explicit no is a declared light override"
+        );
+        assert!(
+            !resolve_anim_art_config(&art, "PLAIN", false).use_normal_light,
+            "unset stays lit"
+        );
+        // A redirect keeps the declared exception.
+        assert!(
+            resolve_anim_art_config(&art, "VIA", false).use_normal_light,
+            "lighting stays independent across a redirect"
+        );
+        // Both declarations select independent lighting.
+        let chain = Ini::parse(
+            b"[A]\nImage=B\nUseNormalLight=yes\n[B]\nImage=B\nUseNormalLight=no\n",
+        )
+        .unwrap();
+        assert!(resolve_anim_art_config(&chain, "A", false).use_normal_light);
+    }
+
+    #[test]
+    fn composite_marks_unlit_body_pixels_and_later_lit_layer_restores() {
+        use crate::canvas::Canvas;
+
+        let body = Image::new(
+            2,
+            1,
+            vec![
+                40, 0, 0, 255, // left
+                40, 0, 0, 255, // right
+            ],
+        );
+        let unlit_overlay = Image::new(
+            2,
+            1,
+            vec![
+                0, 80, 0, 255, // covers left as unlit
+                0, 0, 0, 0,    // right untouched
+            ],
+        );
+        let lit_cover = Image::new(
+            2,
+            1,
+            vec![
+                0, 0, 90, 255, // covers left again as lit → restore
+                0, 0, 0, 0,
+            ],
+        );
+
+        let marked = composite_layers(vec![
+            LayerBlit {
+                image: body.clone(),
+                ox: 0,
+                oy: 0,
+                normal_light: false,
+            },
+            LayerBlit {
+                image: unlit_overlay,
+                ox: 0,
+                oy: 0,
+                normal_light: true,
+            },
+        ]);
+        assert_eq!(&marked.image.pixels[..8], &[0, 80, 0, 255, 40, 0, 0, 255]);
+        assert_eq!(
+            marked.bytes,
+            marked.image.storage_bytes(),
+            "cache bytes include the material plane"
+        );
+        assert!(
+            marked.bytes > marked.image.pixels.len(),
+            "unlit marks allocate material storage"
+        );
+
+        // Half gain: lit pixels darken; unlit pixels keep authored RGB.
+        let mut c = Canvas::new();
+        c.clear([1, 2, 3, 255]);
+        c.blit_gain(&marked.image, 0, 0, [2048u32; 3]);
+        assert_eq!(&c.pixels[..4], &[0, 80, 0, 255], "unlit left stays green");
+        assert_eq!(&c.pixels[4..8], &[20, 0, 0, 255], "lit right is halved");
+
+        let restored = composite_layers(vec![
+            LayerBlit {
+                image: body,
+                ox: 0,
+                oy: 0,
+                normal_light: false,
+            },
+            LayerBlit {
+                image: Image::new(2, 1, vec![0, 80, 0, 255, 0, 0, 0, 0]),
+                ox: 0,
+                oy: 0,
+                normal_light: true,
+            },
+            LayerBlit {
+                image: lit_cover,
+                ox: 0,
+                oy: 0,
+                normal_light: false,
+            },
+        ]);
+        let mut c2 = Canvas::new();
+        c2.clear([1, 2, 3, 255]);
+        c2.blit_gain(&restored.image, 0, 0, [2048u32; 3]);
+        assert_eq!(
+            &c2.pixels[..4],
+            &[0, 0, 45, 255],
+            "later lit cover restores ambient on the shared pixel"
+        );
+        assert_eq!(&c2.pixels[4..8], &[20, 0, 0, 255]);
+    }
+
+    #[test]
+    fn building_plan_propagates_use_normal_light_into_composite() {
+        use crate::canvas::Canvas;
+
+        let body = [1u8; 16];
+        let mut glow = [0u8; 16];
+        glow[0] = 1;
+        glow[1] = 1;
+        glow[2] = 1;
+        glow[3] = 1;
+        let (_root, lib) = bib_fixture_lib(&[
+            ("hut.shp", &raw_shp(4, 4, &[&body])),
+            ("glow.shp", &raw_shp(4, 4, &[&glow])),
+        ]);
+        let rules = Ini::parse(b"[HUT]\nImage=HUT\n").unwrap();
+        let art_ini = Ini::parse(
+            b"[HUT]\nImage=HUT\nFoundation=1x1\nShadow=no\n\
+ActiveAnim=GLOW\n\
+[GLOW]\nImage=GLOW\nLoopEnd=1\nRate=900\nShadow=no\nUseNormalLight=yes\n",
+        )
+        .unwrap();
+        let mut art = test_art_with_palette(rules, art_ini);
+        let plan = art.building_plan(&lib, "HUT").expect("plan");
+        assert_eq!(plan.overlays.len(), 1);
+        assert!(
+            plan.overlays[0].normal.normal_light,
+            "ActiveAnim art yes must reach the overlay variant"
+        );
+
+        let (img, _, _) = art
+            .building_sprite(&lib, "HUT", 0, 0, None, false, None, false)
+            .expect("sprite");
+        assert!(
+            img.storage_bytes() > img.pixels.len(),
+            "composited glow pixels must allocate an unlit material plane"
+        );
+
+        // Body+glow share opaque cells; after composite the glow RGB is the visible top.
+        let authored = img
+            .pixels
+            .chunks_exact(4)
+            .find(|p| p[3] == 255)
+            .map(|p| [p[0], p[1], p[2], p[3]])
+            .expect("opaque composite pixel");
+        let mut c = Canvas::new();
+        c.clear([0, 0, 0, 255]);
+        // Darken so unlit pixels keep authored RGB while lit body would shift.
+        c.blit_gain(img, 0, 0, [2048u32; 3]);
+        let kept = c
+            .pixels
+            .chunks_exact(4)
+            .find(|p| p[0] == authored[0] && p[1] == authored[1] && p[2] == authored[2])
+            .expect("unlit glow keeps authored palette RGB under gain");
+        assert_eq!(kept, &authored);
+    }
+
+    #[test]
     fn layer_specs_preset_idle_and_active_stack_with_offsets() {
         let art = Ini::parse(
             b"[DOCK]\nIdleAnim=mockidle\nActiveAnimThree=mockcrane\n\
               ActiveAnimThreeX=4\nActiveAnimThreeY=-8\nActiveAnimFour=none\n\
-              ActiveAnimThreeDamaged=mockcrane_d\n",
+              ActiveAnimThreeDamaged=mockcrane_d\n\
+              ActiveAnimThreeGarrisoned=mockcrane_g\n\
+              ActiveAnimThreePowered=yes\nActiveAnimThreePoweredLight=yes\n\
+              IdleAnimPowered=no\n",
         )
         .unwrap();
         let specs = layer_specs(art.section("DOCK"));
         assert_eq!(specs.len(), 2);
         assert_eq!(specs[0].key, "IdleAnim");
         assert_eq!(specs[0].name, "mockidle");
+        assert!(!specs[0].pause_unpowered);
+        assert!(!specs[0].hide_unpowered);
         assert_eq!(specs[1].key, "ActiveAnimThree");
         assert_eq!(specs[1].name, "mockcrane");
         assert_eq!(specs[1].damaged, "mockcrane_d");
+        assert_eq!(specs[1].garrisoned, "mockcrane_g");
         assert_eq!(specs[1].x, 4);
         assert_eq!(specs[1].y, -8);
+        assert!(specs[1].pause_unpowered);
+        assert!(specs[1].hide_unpowered);
     }
 
     #[test]
@@ -1488,6 +1822,7 @@ mod tests {
             rate: DEFAULT_RATE,
             reverse: false,
             loop_count: -1,
+            use_normal_light: false,
         };
         let r = resolve_anim_frame_range(&cfg, 58);
         assert_eq!(r.start, 0);
@@ -1534,6 +1869,7 @@ mod tests {
                 rate: DEFAULT_RATE,
                 reverse: false,
                 loop_count: 1,
+                normal_light: false,
             }),
             production: None,
             door: None,
@@ -1549,8 +1885,12 @@ mod tests {
                     rate,
                     reverse: false,
                     loop_count: -1,
+                    normal_light: false,
                 },
                 damaged: None,
+                garrisoned: None,
+                pause_unpowered: true,
+                hide_unpowered: false,
             }],
         }
     }
@@ -1569,6 +1909,7 @@ mod tests {
                     rate,
                     reverse: false,
                     loop_count: -1,
+                    normal_light: false,
                 },
                 damaged: Some(AnimVariant {
                     shp: "under_d.shp".into(),
@@ -1578,7 +1919,11 @@ mod tests {
                     rate,
                     reverse: false,
                     loop_count: -1,
+                    normal_light: false,
                 }),
+                garrisoned: None,
+                pause_unpowered: true,
+                hide_unpowered: false,
             },
             deploying: OverlayLayer {
                 key: "DeployingAnim",
@@ -1592,6 +1937,7 @@ mod tests {
                     rate,
                     reverse: false,
                     loop_count: -1,
+                    normal_light: false,
                 },
                 damaged: Some(AnimVariant {
                     shp: "deploy_d.shp".into(),
@@ -1601,7 +1947,11 @@ mod tests {
                     rate,
                     reverse: false,
                     loop_count: -1,
+                    normal_light: false,
                 }),
+                garrisoned: None,
+                pause_unpowered: true,
+                hide_unpowered: false,
             },
         }
     }
@@ -1620,8 +1970,12 @@ mod tests {
                 rate,
                 reverse: false,
                 loop_count,
+                normal_light: false,
             },
             damaged: None,
+            garrisoned: None,
+            pause_unpowered: true,
+            hide_unpowered: false,
         });
         // Active stays while production replaces Idle.
         plan.overlays.push(OverlayLayer {
@@ -1636,8 +1990,12 @@ mod tests {
                 rate: DEFAULT_RATE,
                 reverse: false,
                 loop_count: -1,
+                normal_light: false,
             },
             damaged: None,
+            garrisoned: None,
+            pause_unpowered: true,
+            hide_unpowered: false,
         });
         plan
     }
@@ -1646,18 +2004,18 @@ mod tests {
     fn building_cache_key_reuses_when_tick_keeps_same_frame() {
         // rate 450 → half speed: ticks 0 and 1 share visible frame 0.
         let plan = sample_plan(450, 4);
-        let a = building_cache_key("GAPOWR", 0, 0, None, false, None, &plan);
-        let b = building_cache_key("GAPOWR", 0, 1, None, false, None, &plan);
+        let a = building_cache_key("GAPOWR", 0, 0, None, false, None, false, &plan);
+        let b = building_cache_key("GAPOWR", 0, 1, None, false, None, false, &plan);
         assert_eq!(a, b);
         assert!(a.contains("IdleAnim:0"));
         // Tick 2 advances the idle frame → new key.
-        let c = building_cache_key("GAPOWR", 0, 2, None, false, None, &plan);
+        let c = building_cache_key("GAPOWR", 0, 2, None, false, None, false, &plan);
         assert_ne!(a, c);
         assert!(c.contains("IdleAnim:1"));
         // rate 0 freezes: distant ticks must still share one key (raw tick not keyed).
         let frozen = sample_plan(0, 4);
-        let t0 = building_cache_key("GAPOWR", 0, 0, None, false, None, &frozen);
-        let t_far = building_cache_key("GAPOWR", 0, 99_999, None, false, None, &frozen);
+        let t0 = building_cache_key("GAPOWR", 0, 0, None, false, None, false, &frozen);
+        let t_far = building_cache_key("GAPOWR", 0, 99_999, None, false, None, false, &frozen);
         assert_eq!(t0, t_far);
         assert!(!t0.contains("99999"));
         assert!(!t0.contains("99_999"));
@@ -1666,20 +2024,20 @@ mod tests {
     #[test]
     fn building_cache_key_updates_for_damage_side_and_buildup() {
         let plan = sample_plan(DEFAULT_RATE, 4);
-        let ready = building_cache_key("GACNST", 0, 5, None, false, None, &plan);
-        let dmg = building_cache_key("GACNST", 0, 5, None, true, None, &plan);
-        let other_side = building_cache_key("GACNST", 1, 5, None, false, None, &plan);
+        let ready = building_cache_key("GACNST", 0, 5, None, false, None, false, &plan);
+        let dmg = building_cache_key("GACNST", 0, 5, None, true, None, false, &plan);
+        let other_side = building_cache_key("GACNST", 1, 5, None, false, None, false, &plan);
         assert_ne!(ready, dmg);
         assert_ne!(ready, other_side);
         assert!(dmg.contains("|body:1"));
         assert!(ready.contains("|body:0"));
 
-        let u0 = building_cache_key("GACNST", 0, 0, Some((0, 100)), false, None, &plan);
-        let u0_again = building_cache_key("GACNST", 0, 99, Some((5, 100)), false, None, &plan);
+        let u0 = building_cache_key("GACNST", 0, 0, Some((0, 100)), false, None, false, &plan);
+        let u0_again = building_cache_key("GACNST", 0, 99, Some((5, 100)), false, None, false, &plan);
         // elapsed 0 and 5 with 10 frames / total 100 → both frame 0; tick ignored in buildup.
         assert_eq!(u0, u0_again);
         assert!(u0.contains("|u0"));
-        let u5 = building_cache_key("GACNST", 0, 0, Some((50, 100)), false, None, &plan);
+        let u5 = building_cache_key("GACNST", 0, 0, Some((50, 100)), false, None, false, &plan);
         assert_ne!(u0, u5);
         assert!(u5.contains("|u5"));
     }
@@ -1705,6 +2063,7 @@ mod tests {
                     rate: 200,
                     reverse: false,
                     loop_count: 1,
+                    use_normal_light: false,
                 },
                 40
             )
@@ -1724,6 +2083,7 @@ mod tests {
                     rate: 200,
                     reverse: false,
                     loop_count: 1,
+                    use_normal_light: false,
                 },
                 42
             )
@@ -1743,6 +2103,7 @@ mod tests {
                     rate: 200,
                     reverse: false,
                     loop_count: 1,
+                    use_normal_light: false,
                 },
                 36
             )
@@ -1766,19 +2127,19 @@ mod tests {
     fn building_cache_key_reuses_production_frame_and_restores_idle() {
         let plan = sample_plan_with_production(200, 20, 1);
         // elapsed 0 and 4 share production frame 0; raw elapsed not in key.
-        let a = building_cache_key("YARD", 0, 10, None, false, Some(0), &plan);
-        let b = building_cache_key("YARD", 0, 10, None, false, Some(4), &plan);
+        let a = building_cache_key("YARD", 0, 10, None, false, Some(0), false, &plan);
+        let b = building_cache_key("YARD", 0, 10, None, false, Some(4), false, &plan);
         assert_eq!(a, b);
         assert!(a.contains("ProductionAnim:0"));
         assert!(!a.contains("IdleAnim:"));
         assert!(a.contains("ActiveAnim:"));
         // Frame advance changes key once.
-        let c = building_cache_key("YARD", 0, 10, None, false, Some(5), &plan);
+        let c = building_cache_key("YARD", 0, 10, None, false, Some(5), false, &plan);
         assert_ne!(a, c);
         assert!(c.contains("ProductionAnim:1"));
         // Finished delivery → Idle path (no ProductionAnim segment).
-        let done = building_cache_key("YARD", 0, 10, None, false, Some(90), &plan);
-        let idle = building_cache_key("YARD", 0, 10, None, false, None, &plan);
+        let done = building_cache_key("YARD", 0, 10, None, false, Some(90), false, &plan);
+        let idle = building_cache_key("YARD", 0, 10, None, false, None, false, &plan);
         assert_eq!(done, idle);
         assert!(done.contains("IdleAnim:"));
         assert!(!done.contains("ProductionAnim:"));
@@ -1787,16 +2148,301 @@ mod tests {
     #[test]
     fn building_cache_key_no_delivery_falls_back_to_idle() {
         let plan = sample_plan_with_production(200, 20, 1);
-        let none = building_cache_key("YARD", 0, 3, None, false, None, &plan);
+        let none = building_cache_key("YARD", 0, 3, None, false, None, false, &plan);
         assert!(none.contains("IdleAnim:"));
         assert!(!none.contains("ProductionAnim:"));
         assert!(none.contains("ActiveAnim:"));
         // Missing production art also ignores delivery elapsed.
         let bare = sample_plan(DEFAULT_RATE, 4);
-        let ignored = building_cache_key("YARD", 0, 3, None, false, Some(0), &bare);
-        let ready = building_cache_key("YARD", 0, 3, None, false, None, &bare);
+        let ignored = building_cache_key("YARD", 0, 3, None, false, Some(0), false, &bare);
+        let ready = building_cache_key("YARD", 0, 3, None, false, None, false, &bare);
         assert_eq!(ignored, ready);
         assert!(ignored.contains("IdleAnim:"));
+    }
+
+    #[test]
+    fn occupied_body_frame_uses_slot_two_when_present() {
+        let mut plan = sample_plan(DEFAULT_RATE, 4);
+        plan.body_frames = 4;
+        assert_eq!(building_body_frame(&plan, false, false), 0);
+        assert_eq!(building_body_frame(&plan, true, false), 1);
+        assert_eq!(building_body_frame(&plan, true, true), 2);
+        assert_eq!(building_body_frame(&plan, false, true), 2);
+        // Too few body frames → occupied falls back to NORMAL (0).
+        plan.body_frames = 2;
+        assert_eq!(building_body_frame(&plan, false, true), 0);
+        assert_eq!(building_body_frame(&plan, true, true), 0);
+    }
+
+    #[test]
+    fn garrisoned_overlay_wins_over_damaged_in_variant_pick() {
+        let layer = OverlayLayer {
+            key: "ActiveAnim",
+            x: 0,
+            y: 0,
+            normal: AnimVariant {
+                shp: "n.shp".into(),
+                shadow_start: 0,
+                start: 0,
+                count: 2,
+                rate: DEFAULT_RATE,
+                reverse: false,
+                loop_count: -1,
+                normal_light: false,
+            },
+            damaged: Some(AnimVariant {
+                shp: "d.shp".into(),
+                shadow_start: 0,
+                start: 0,
+                count: 2,
+                rate: DEFAULT_RATE,
+                reverse: false,
+                loop_count: -1,
+                normal_light: false,
+            }),
+            garrisoned: Some(AnimVariant {
+                shp: "g.shp".into(),
+                shadow_start: 0,
+                start: 0,
+                count: 2,
+                rate: DEFAULT_RATE,
+                reverse: false,
+                loop_count: -1,
+                normal_light: false,
+            }),
+            pause_unpowered: true,
+            hide_unpowered: false,
+        };
+        assert_eq!(overlay_draw_variant(&layer, true, true).shp, "g.shp");
+        assert_eq!(overlay_draw_variant(&layer, true, false).shp, "d.shp");
+        assert_eq!(overlay_draw_variant(&layer, false, false).shp, "n.shp");
+        // Missing garrisoned → damaged / normal still apply.
+        let mut bare = layer.clone();
+        bare.garrisoned = None;
+        assert_eq!(overlay_draw_variant(&bare, true, true).shp, "d.shp");
+    }
+
+    #[test]
+    fn building_cache_key_tracks_occupied_and_garrisoned_frames() {
+        let mut plan = sample_plan(DEFAULT_RATE, 4);
+        plan.body_frames = 4;
+        plan.overlays[0].garrisoned = Some(AnimVariant {
+            shp: "idle_g.shp".into(),
+            shadow_start: 0,
+            start: 0,
+            count: 4,
+            rate: DEFAULT_RATE,
+            reverse: false,
+            loop_count: -1,
+            normal_light: false,
+        });
+        let empty = building_cache_key("HUT", 0, 3, None, false, None, false, &plan);
+        let occ = building_cache_key("HUT", 0, 3, None, false, None, true, &plan);
+        assert_ne!(empty, occ);
+        assert!(empty.contains("|body:0"));
+        assert!(occ.contains("|body:2"));
+        assert!(empty.contains("|0|0|")); // damaged|occupied flags
+        assert!(occ.contains("|0|1|"));
+    }
+
+    #[test]
+    fn neutral_side_pauses_powered_layer_keeps_unpowered_flag() {
+        // Crane (ActiveAnim, Powered default) freezes; flag (ActiveAnimTwo, Powered=no) advances.
+        let mut plan = sample_plan(DEFAULT_RATE, 4);
+        plan.overlays.clear();
+        plan.overlays.push(OverlayLayer {
+            key: "ActiveAnim",
+            x: 0,
+            y: 0,
+            normal: AnimVariant {
+                shp: "crane.shp".into(),
+                shadow_start: 0,
+                start: 0,
+                count: 8,
+                rate: DEFAULT_RATE,
+                reverse: false,
+                loop_count: -1,
+                normal_light: false,
+            },
+            damaged: None,
+            garrisoned: None,
+            pause_unpowered: true,
+            hide_unpowered: false,
+        });
+        plan.overlays.push(OverlayLayer {
+            key: "ActiveAnimTwo",
+            x: 0,
+            y: 0,
+            normal: AnimVariant {
+                shp: "flag.shp".into(),
+                shadow_start: 0,
+                start: 0,
+                count: 8,
+                rate: DEFAULT_RATE,
+                reverse: false,
+                loop_count: -1,
+                normal_light: false,
+            },
+            damaged: None,
+            garrisoned: None,
+            pause_unpowered: false,
+            hide_unpowered: false,
+        });
+
+        assert!(!building_powered(3));
+        assert!(building_powered(0));
+
+        let n0 = building_cache_key("WELL", 3, 0, None, false, None, false, &plan);
+        let n5 = building_cache_key("WELL", 3, 5, None, false, None, false, &plan);
+        assert!(n0.contains("ActiveAnim:0"));
+        assert!(n5.contains("ActiveAnim:0"), "crane stays on first frame while neutral");
+        assert!(n0.contains("ActiveAnimTwo:0"));
+        assert!(n5.contains("ActiveAnimTwo:5"), "flag keeps advancing while neutral");
+        assert_ne!(n0, n5);
+
+        // Capture / ownership change restores crane motion.
+        let owned0 = building_cache_key("WELL", 0, 0, None, false, None, false, &plan);
+        let owned5 = building_cache_key("WELL", 0, 5, None, false, None, false, &plan);
+        assert!(owned0.contains("ActiveAnim:0"));
+        assert!(owned5.contains("ActiveAnim:5"));
+        assert_ne!(owned0, owned5);
+        assert_ne!(n5, owned5);
+    }
+
+    #[test]
+    fn powered_light_hides_layer_while_neutral() {
+        let mut plan = sample_plan(DEFAULT_RATE, 4);
+        plan.overlays.clear();
+        plan.overlays.push(OverlayLayer {
+            key: "ActiveAnim",
+            x: 0,
+            y: 0,
+            normal: AnimVariant {
+                shp: "glow.shp".into(),
+                shadow_start: 0,
+                start: 0,
+                count: 4,
+                rate: DEFAULT_RATE,
+                reverse: false,
+                loop_count: -1,
+                normal_light: false,
+            },
+            damaged: None,
+            garrisoned: None,
+            pause_unpowered: true,
+            hide_unpowered: true,
+        });
+        plan.overlays.push(OverlayLayer {
+            key: "IdleAnim",
+            x: 0,
+            y: 0,
+            normal: AnimVariant {
+                shp: "idle.shp".into(),
+                shadow_start: 0,
+                start: 0,
+                count: 4,
+                rate: DEFAULT_RATE,
+                reverse: false,
+                loop_count: -1,
+                normal_light: false,
+            },
+            damaged: None,
+            garrisoned: None,
+            pause_unpowered: false,
+            hide_unpowered: false,
+        });
+        let dark = building_cache_key("TOWER", 3, 2, None, false, None, false, &plan);
+        let lit = building_cache_key("TOWER", 0, 2, None, false, None, false, &plan);
+        assert!(!dark.contains("ActiveAnim:"));
+        assert!(dark.contains("IdleAnim:"));
+        assert!(lit.contains("ActiveAnim:2"));
+        assert_ne!(dark, lit);
+    }
+
+    #[test]
+    fn occupied_and_damaged_layers_survive_buildup_path_in_cache() {
+        let plan = sample_plan(DEFAULT_RATE, 4);
+        // Buildup keys ignore occupied / overlay pause — progress frame only.
+        let u = building_cache_key("HUT", 3, 9, Some((20, 100)), true, None, true, &plan);
+        assert!(u.contains("|u2"), "10 frames × elapsed 20 / total 100 → frame 2");
+        assert!(!u.contains("IdleAnim:"));
+        assert!(!u.contains("|body:"));
+    }
+
+    #[test]
+    fn building_sprite_occupied_and_neutral_draw_and_cache() {
+        let body = [1u8; 4 * 4];
+        let idle = [2u8; 4 * 4];
+        let crane = [3u8; 4 * 4];
+        let flag = [4u8; 4 * 4];
+        let gar = [5u8; 4 * 4];
+        // 4 body + 4 shadow so occupied body frame 2 is in range.
+        let (_root, lib) = bib_fixture_lib(&[
+            (
+                "mockhut.shp",
+                &raw_shp(4, 4, &[&body, &body, &body, &body, &body, &body, &body, &body]),
+            ),
+            (
+                "mockidle.shp",
+                &raw_shp(4, 4, &[&idle, &idle, &idle, &idle]),
+            ),
+            (
+                "mockcrane.shp",
+                &raw_shp(4, 4, &[&crane, &crane, &crane, &crane]),
+            ),
+            (
+                "mockflag.shp",
+                &raw_shp(4, 4, &[&flag, &flag, &flag, &flag]),
+            ),
+            (
+                "mockgar.shp",
+                &raw_shp(4, 4, &[&gar, &gar, &gar, &gar]),
+            ),
+        ]);
+        let rules = Ini::parse(b"[MOCKHUT]\nImage=MOCKHUT\n").unwrap();
+        let art_ini = Ini::parse(
+            b"[MOCKHUT]\nFoundation=1x1\nShadow=yes\n\
+              IdleAnim=MOCKIDLE\nIdleAnimPowered=no\n\
+              IdleAnimGarrisoned=MOCKGAR\n\
+              ActiveAnim=MOCKCRANE\n\
+              ActiveAnimTwo=MOCKFLAG\nActiveAnimTwoPowered=no\n\
+              [MOCKIDLE]\nLoopCount=-1\nRate=900\n\
+              [MOCKGAR]\nLoopCount=-1\nRate=900\n\
+              [MOCKCRANE]\nLoopCount=-1\nRate=900\nShadow=yes\n\
+              [MOCKFLAG]\nLoopCount=-1\nRate=900\n",
+        )
+        .unwrap();
+        let mut art = test_art_with_palette(rules, art_ini);
+
+        let (empty, _, _) = art
+            .building_sprite(&lib, "MOCKHUT", 0, 0, None, false, None, false)
+            .expect("empty hut");
+        assert_eq!(empty.w, 4);
+        let before = art.cache.len();
+        let _ = art
+            .building_sprite(&lib, "MOCKHUT", 0, 0, None, false, None, false)
+            .expect("cache hit");
+        assert_eq!(art.cache.len(), before);
+
+        let (occ, _, _) = art
+            .building_sprite(&lib, "MOCKHUT", 0, 0, None, false, None, true)
+            .expect("occupied hut");
+        assert_eq!(occ.w, 4);
+        assert!(art.cache.len() > before, "occupied composite is a distinct cache entry");
+
+        // Neutral: crane paused (same key across ticks for that layer), flag still keyed by frame.
+        let plan = art.building_plan(&lib, "MOCKHUT").unwrap();
+        let n0 = building_cache_key("MOCKHUT", 3, 0, None, false, None, false, &plan);
+        let n3 = building_cache_key("MOCKHUT", 3, 3, None, false, None, false, &plan);
+        assert!(n0.contains("ActiveAnim:0"));
+        assert!(n3.contains("ActiveAnim:0"));
+        assert!(n3.contains("ActiveAnimTwo:3"));
+        assert!(n0.contains("IdleAnim:0"));
+        assert!(n3.contains("IdleAnim:3"));
+        let owned = building_cache_key("MOCKHUT", 0, 3, None, false, None, false, &plan);
+        // Four frames with Shadow=yes contain two body frames and two shadows.
+        assert!(owned.contains("ActiveAnim:1"));
+        assert_ne!(n3, owned);
     }
 
     #[test]
@@ -2084,7 +2730,7 @@ mod tests {
 
         // Body composite stays independent (no bib pixels / size).
         let (body, _, _) = art
-            .building_sprite(&lib, "MOCKBLD", 0, 0, None, false, None)
+            .building_sprite(&lib, "MOCKBLD", 0, 0, None, false, None, false)
             .expect("body");
         assert_eq!(body.w, 4);
         assert_eq!(body.h, 4);
@@ -2097,7 +2743,7 @@ mod tests {
         assert!(art_nobib.building_bib(&lib2, "NOBIB", 0, false).is_none());
         assert!(
             art_nobib
-                .building_sprite(&lib2, "NOBIB", 0, 0, None, false, None)
+                .building_sprite(&lib2, "NOBIB", 0, 0, None, false, None, false)
                 .is_some()
         );
     }
@@ -2118,8 +2764,12 @@ mod tests {
                 rate: 450,
                 reverse: false,
                 loop_count: -1,
+                normal_light: false,
             },
             damaged: None,
+            garrisoned: None,
+            pause_unpowered: true,
+            hide_unpowered: false,
         });
 
         // rate 450 → ticks/elapsed 0 and 1 share visible frame 0.
@@ -2336,7 +2986,7 @@ mod tests {
         );
         assert!(
             art_nodoor
-                .building_sprite(&lib2, "NODOOR", 0, 0, None, false, None)
+                .building_sprite(&lib2, "NODOOR", 0, 0, None, false, None, false)
                 .is_some()
         );
 
@@ -2358,13 +3008,13 @@ mod tests {
         pal[5] = 20;
         let neutral_rgb = light_grey_rgb(&rules);
         Art {
+            charge_frames: Default::default(),
             theater: super::super::theater_info("temperate"),
             rules,
             art_ini,
             palette: Some(Palette::parse(&pal).expect("pal")),
             player_color: 0,
             seat_colors: [None; 10],
-            map_light_intensity: 1.0,
             pips: crate::pips::Pips::default(),
             neutral_rgb,
             types: HashMap::new(),
@@ -2374,6 +3024,8 @@ mod tests {
             order: std::collections::VecDeque::new(),
             cache_bytes: 0,
             key_buf: String::new(),
+            idle_action_ticks: 0,
+            shovel: Default::default(),
         }
     }
 

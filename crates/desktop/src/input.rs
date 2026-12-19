@@ -2,17 +2,22 @@
 //!
 //! Live play uses [`Input::release`] with a read-only [`BattleSession`] and
 //! [`Terrain`]: building picks prefer `structure_size`, and select / box / orders
-//! gate on playable feet. Left-click selects own units; drag past 3px records a
-//! hollow marquee (drawn elsewhere). Box-select takes own controllable objects
-//! (vision-filtered unit list order unchanged): a sole building hit stays
-//! selectable; multi-hit drops base buildings. Shift marquee appends as a union
-//! (no toggle-off). Right-click clears mode or selection without issuing move.
-//! KeyA enters [`Mode::AttackMove`] when own mobile troops are selected (ground
-//! left-click issues; right-click cancels). Control groups: `Ctrl+Digit0..9`
-//! store, `Digit0..9` recall, `Shift+Digit` append+dedupe; `KeyT` selects same
-//! `type_id` among controllable friendlies. Ground / enemy orders, MCV
-//! double-select deploy, engineer capture, garrison, board, and Ctrl+Shift attack-move
-//! follow the classic desktop path.
+//! gate on playable feet. Left-click selects own units; drag past [`DRAG_PX`]
+//! records a hollow marquee (drawn elsewhere). Slight pointer jitter under that
+//! threshold stays a click so rapid ground re-orders are not swallowed. With a
+//! live selection, a click on an already-selected body prefers the ground /
+//! combat order at that pixel (near-body move) instead of re-selecting; Shift,
+//! board, garrison, and sole double-select deploy / unload keep their classic
+//! paths. Box-select takes own controllable objects (vision-filtered unit list
+//! order unchanged): a sole building hit stays selectable; multi-hit drops base
+//! buildings. Empty marquee keeps the prior selection (no deselect / no move).
+//! Shift marquee appends as a union (no toggle-off). Right-click clears mode or
+//! selection without issuing move. KeyA enters [`Mode::AttackMove`] when own
+//! mobile troops are selected (ground left-click issues; right-click cancels).
+//! Control groups: `Ctrl+Digit0..9` store, `Digit0..9` recall, `Shift+Digit`
+//! append+dedupe; `KeyT` selects same `type_id` among controllable friendlies.
+//! Ground / enemy orders, MCV double-select deploy, engineer capture, garrison,
+//! board, and Ctrl+Shift attack-move follow the classic desktop path.
 
 use std::collections::HashSet;
 
@@ -20,7 +25,9 @@ use crate::motion::Pose;
 use crate::terrain::Terrain;
 use rera21_match::battle::{BattleResponse, BattleSession, Card, CargoDto, Request, UnitDto};
 
-const DRAG_PX: i32 = 3;
+/// Marquee threshold in screen pixels — above classic 3px so click jitter
+/// does not turn rapid destination changes into empty box-selects.
+const DRAG_PX: i32 = 6;
 /// Vehicle (and non-infantry mobile) foot-centred marquee half-extents.
 const BOX_HALF_W: i32 = 18;
 const BOX_HALF_H: i32 = 12;
@@ -125,7 +132,7 @@ impl Input {
         self.drag = None;
     }
 
-    /// Pointer move: updates hover and opens the marquee after 3px.
+    /// Pointer move: updates hover and opens the marquee after [`DRAG_PX`].
     pub fn motion(&mut self, x: i32, y: i32) {
         self.hover = (x, y);
         let Some((x0, y0)) = self.press else {
@@ -427,6 +434,19 @@ impl Input {
     ) -> Option<Request> {
         self.prune_selection(world.units, world.cargo);
 
+        if !shift && !ctrl && !self.selected.is_empty() {
+            if let Some(session) = world.session {
+                if let Some(target) = hit_unit(px, py, |_| true, world, None) {
+                    // An approximate ground hit must not deploy a soldier when
+                    // clicking a nearby empty cell. Sprite hits handle that case.
+                    if target.kind == KIND_BASE || !self.selected.contains(&target.id) {
+                        if let Some(order) = session.contextual_order(&self.selected, target.id) {
+                            return Some(order);
+                        }
+                    }
+                }
+            }
+        }
         if let Some(mine) = hit_unit(px, py, |s| s == SIDE_PLAYER, world, None) {
             if !shift
                 && !self.selected.is_empty()
@@ -451,6 +471,21 @@ impl Input {
                     }
                 }
             }
+            // Already-selected body: prefer ground / combat order so the large
+            // unit pick radius does not swallow near-body destination clicks.
+            // Shift toggle and sole double-select deploy / unload stay classic.
+            if !shift && self.selected.contains(&mine.id) {
+                if let Some(req) =
+                    self.try_double_select_special(&mine, world.cargo, world.deployed)
+                {
+                    return Some(req);
+                }
+                if let Some(req) = self.issue_command_at(px, py, false, world, cell) {
+                    return Some(req);
+                }
+                // No orderable cell: keep the full selection (do not collapse).
+                return None;
+            }
             return self.click_select(mine, shift, world.cargo, world.deployed);
         }
 
@@ -473,6 +508,30 @@ impl Input {
         None
     }
 
+    /// Sole double-select deploy / unload when the same id is clicked again.
+    fn try_double_select_special(
+        &mut self,
+        unit: &UnitDto,
+        cargo: Option<&[CargoDto]>,
+        deployed: Option<&[u32]>,
+    ) -> Option<Request> {
+        if self.selected.len() != 1
+            || self.selected[0] != unit.id
+            || self.last_select != Some(unit.id)
+        {
+            return None;
+        }
+        if carrier_has_cargo(cargo, unit.id) {
+            self.last_select = None;
+            return Some(Request::Unload { id: unit.id });
+        }
+        if is_mcv(unit) || is_brace_capable(unit, deployed) {
+            self.last_select = None;
+            return Some(Request::Deploy { id: unit.id });
+        }
+        None
+    }
+
     fn click_select(
         &mut self,
         unit: UnitDto,
@@ -484,18 +543,9 @@ impl Input {
             return None;
         }
         // Double-select sole MCV / deployable → deploy or unload.
-        if !shift
-            && self.selected.len() == 1
-            && self.selected[0] == unit.id
-            && self.last_select == Some(unit.id)
-        {
-            if carrier_has_cargo(cargo, unit.id) {
-                self.last_select = None;
-                return Some(Request::Unload { id: unit.id });
-            }
-            if is_mcv(&unit) || is_brace_capable(&unit, deployed) {
-                self.last_select = None;
-                return Some(Request::Deploy { id: unit.id });
+        if !shift {
+            if let Some(req) = self.try_double_select_special(&unit, cargo, deployed) {
+                return Some(req);
             }
         }
 
@@ -606,7 +656,7 @@ impl Input {
                 });
             }
             if enemy.kind == KIND_BASE {
-                if let Some(eng) = first_selected_engineer(&ids, world.units) {
+                if let Some(eng) = world.session.is_none().then(|| first_selected_engineer(&ids, world.units)).flatten() {
                     return Some(Request::Capture {
                         id: eng,
                         target: enemy.id,
@@ -649,7 +699,7 @@ impl Input {
                 }
             }
             // Engineer → neutral capturable site (kind 2, side 3).
-            if let Some(eng) = first_selected_engineer(&ids, world.units) {
+            if let Some(eng) = world.session.is_none().then(|| first_selected_engineer(&ids, world.units)).flatten() {
                 if let Some(site) = hit_unit(px, py, |s| s == SIDE_NEUTRAL, world, Some(KIND_BASE))
                 {
                     return Some(Request::Capture {
@@ -668,7 +718,7 @@ impl Input {
     }
 
     /// Legacy: only side 1. Skirmish: O(1) seat table.
-    fn is_hostile(&self, side: u8) -> bool {
+    pub(crate) fn is_hostile(&self, side: u8) -> bool {
         match &self.skirmish {
             Some(table) => {
                 let i = side as usize;
@@ -1245,7 +1295,7 @@ fn is_engineer(unit: &UnitDto) -> bool {
     tid == "ENG" || tid == "ENGINEER" || tid == "SENGINEER" || tid.contains("ENGINEER")
 }
 
-fn is_mcv(unit: &UnitDto) -> bool {
+pub(crate) fn is_mcv(unit: &UnitDto) -> bool {
     let tid = unit
         .type_id
         .as_deref()
@@ -1371,16 +1421,24 @@ mod tests {
             facing: 0,
             frame: 0,
             flash_q8: 0,
+            idle_ticks: 0,
+            occupied: false,
         }
     }
 
     #[test]
     fn empty_drag_preserves_group_and_subsequent_box_replaces_it() {
-        let mut input = Input { selected: vec![1], ..Default::default() };
-        let st = state(vec![unit(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
-                            unit(2, SIDE_PLAYER, KIND_VEHICLE, 1, 0)]);
+        let mut input = Input {
+            selected: vec![1],
+            ..Default::default()
+        };
+        let st = state(vec![
+            unit(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+            unit(2, SIDE_PLAYER, KIND_VEHICLE, 1, 0),
+        ]);
         let poses = [pose(1, 100, 100), pose(2, 200, 100)];
-        for end in [304, 450] {
+        // Real empty marquees (past DRAG_PX) keep selection; no move / no clear.
+        for end in [310, 450] {
             input.down(300, 280);
             input.motion(end, 290);
             assert!(input.up(end, 290, false, false, &st, &poses, None).is_none());
@@ -1390,6 +1448,82 @@ mod tests {
         input.motion(216, 104);
         input.up(216, 104, false, false, &st, &poses, None);
         assert_eq!(input.selected, [2]);
+    }
+
+    #[test]
+    fn click_jitter_under_drag_threshold_still_issues_move() {
+        let mut input = Input {
+            selected: vec![1],
+            ..Default::default()
+        };
+        let st = state(vec![unit(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0)]);
+        let poses = [pose(1, 100, 100)];
+        // Rapid re-order with a few px of pointer noise must stay a click.
+        input.down(40, 40);
+        input.motion(44, 42); // 4px < DRAG_PX
+        assert!(input.drag.is_none());
+        let r = input.up(44, 42, false, false, &st, &poses, Some((5, 6)));
+        assert!(matches!(
+            r,
+            Some(Request::Move {
+                ids,
+                x: 5,
+                y: 6
+            }) if ids == vec![1]
+        ));
+        assert_eq!(input.selected, vec![1]);
+
+        // Second quick destination change still issues Move.
+        input.down(80, 80);
+        input.motion(83, 81);
+        let r = input.up(83, 81, false, false, &st, &poses, Some((9, 2)));
+        assert!(matches!(
+            r,
+            Some(Request::Move {
+                ids,
+                x: 9,
+                y: 2
+            }) if ids == vec![1]
+        ));
+    }
+
+    #[test]
+    fn near_body_click_on_selected_issues_move_not_reselect() {
+        let mut input = Input {
+            selected: vec![1, 3],
+            last_select: Some(1),
+            ..Default::default()
+        };
+        let st = state(vec![
+            unit(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+            unit(2, SIDE_PLAYER, KIND_INFANTRY, 1, 0),
+            unit(3, SIDE_PLAYER, KIND_INFANTRY, 2, 0),
+        ]);
+        // Click inside UNIT_HIT of an already-selected foot → Move, keep multi-select.
+        let poses = [pose(1, 200, 200), pose(2, 400, 200), pose(3, 500, 200)];
+        input.down(210, 205);
+        let r = input.up(210, 205, false, false, &st, &poses, Some((7, 8)));
+        assert!(matches!(
+            r,
+            Some(Request::Move {
+                ids,
+                x: 7,
+                y: 8
+            }) if ids == vec![1, 3]
+        ));
+        assert_eq!(input.selected, vec![1, 3], "near-body must not collapse multi-select");
+
+        // Off-map / no cell on selected body: keep selection, no request.
+        input.down(210, 205);
+        let r = input.up(210, 205, false, false, &st, &poses, None);
+        assert!(r.is_none());
+        assert_eq!(input.selected, vec![1, 3]);
+
+        // Unselected own body still replaces selection (no move).
+        input.down(400, 200);
+        let r = input.up(400, 200, false, false, &st, &poses, Some((3, 3)));
+        assert!(r.is_none());
+        assert_eq!(input.selected, vec![2]);
     }
 
     #[test]
@@ -1409,7 +1543,7 @@ mod tests {
         ];
         let st = state(units);
         input.down(90, 90);
-        input.motion(170, 120); // past 3px
+        input.motion(170, 120); // past DRAG_PX
         assert!(input.drag.is_some());
         let req = input.up(170, 120, false, false, &st, &poses, None);
         assert!(req.is_none());
@@ -1420,7 +1554,7 @@ mod tests {
     }
 
     #[test]
-    fn shift_box_appends_union_and_drag_needs_three_pixels() {
+    fn shift_box_appends_union_and_drag_needs_drag_threshold() {
         let mut input = Input {
             selected: vec![1],
             ..Default::default()
@@ -1433,10 +1567,10 @@ mod tests {
         let st = state(units);
 
         input.down(40, 40);
-        input.motion(41, 40); // 1px — no marquee yet
+        input.motion(44, 40); // 4px — still under DRAG_PX
         assert!(input.drag.is_none());
-        input.motion(44, 40); // 4px ≥ 3
-        assert_eq!(input.drag, Some((40, 40, 44, 40)));
+        input.motion(47, 40); // 7px ≥ DRAG_PX
+        assert_eq!(input.drag, Some((40, 40, 47, 40)));
 
         // Expand box to cover both; Shift appends as union (keeps 1, adds 2).
         input.motion(100, 70);

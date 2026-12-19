@@ -1,0 +1,1010 @@
+//! Deterministic map terrain: land kinds, bridge decks, walls, elevation edges,
+//! and infantry occupation bits. Continuous row-major storage; no hot-path alloc
+//! beyond caller-owned buffers.
+//!
+//! Call chain mirrored from baseline `Terrain` / `TileOccupation` / `TerrainRules`
+//! (passable speed, bridge vs ground nodes, elevation links, wall crush, sub-cells).
+
+use alloc::vec;
+use alloc::vec::Vec;
+
+use super::occupancy::{INFANTRY_SUB_CELLS, OccupationBits, SubCellSlots};
+
+/// Surface kind for path / placement (matches baseline land enum order).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum LandKind {
+    Clear = 0,
+    Road = 1,
+    Rock = 2,
+    Beach = 3,
+    Rough = 4,
+    Railroad = 5,
+    Weeds = 6,
+    Water = 7,
+    Wall = 8,
+    Tiberium = 9,
+    Cliff = 10,
+}
+
+impl LandKind {
+    /// Map a theater terrain byte to a land kind (unknown → Clear).
+    #[inline]
+    pub fn from_terrain_byte(terrain: u8) -> Self {
+        match terrain {
+            0 | 1 => Self::Clear,
+            5 => Self::Cliff, // tunnel
+            6 => Self::Railroad,
+            7 | 8 => Self::Rock,
+            9 => Self::Water,
+            10 => Self::Beach, // shore
+            11 | 12 => Self::Road,
+            13 => Self::Rough,
+            15 => Self::Cliff,
+            _ => Self::Clear,
+        }
+    }
+}
+
+/// Coarse desktop surface class → theater terrain byte for [`Grid::bind_surface`].
+///
+/// `0` void / clear, `1` land clear, `2` water, `3` blocked rock — matches
+/// desktop `SURFACE_*`. Finer TMP types stay on the authored terrain plane when
+/// provided directly.
+#[inline]
+pub fn terrain_byte_from_surface(surface: u8) -> u8 {
+    match surface {
+        2 => 9, // water
+        3 => 7, // rock / cliff / tunnel
+        0 => 0, // void → clear (playable mask seals)
+        _ => 1, // land
+    }
+}
+
+/// Locomotion class for land speed tables.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[repr(u8)]
+pub enum SpeedClass {
+    #[default]
+    Foot = 0,
+    Track = 1,
+    Wheel = 2,
+    Hover = 3,
+    Float = 4,
+    FloatBeach = 5,
+    Amphibious = 6,
+    Winged = 7,
+}
+
+/// Bridge deck on a cell (overlay). High decks sit above ground traffic.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[repr(u8)]
+pub enum BridgeDeck {
+    #[default]
+    None = 0,
+    Low = 1,
+    High = 2,
+}
+
+/// One cell of pathable terrain state.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Cell {
+    /// Tile height (z).
+    pub z: u8,
+    /// Ground land (may be Wall overlay).
+    pub land: LandKind,
+    /// Theater terrain byte used when walls clear.
+    pub terrain: u8,
+    /// Bridge deck kind.
+    pub bridge: BridgeDeck,
+    /// Extra elevation contributed by the bridge piece.
+    pub bridge_elev: u8,
+    /// Land type while on the bridge deck (`None` = no deck land).
+    pub bridge_land: Option<LandKind>,
+    /// Overlay / building wall flag (crushable when speed allows).
+    pub wall: bool,
+    /// Wall / rubble hit points; `0` = no living wall.
+    pub wall_hp: u16,
+    /// Terrain-object occupation bits for infantry sub-cells (`OccupationBits::ALL` = full).
+    pub occupy_bits: u8,
+}
+
+impl Default for Cell {
+    fn default() -> Self {
+        Self {
+            z: 0,
+            land: LandKind::Clear,
+            terrain: 0,
+            bridge: BridgeDeck::None,
+            bridge_elev: 0,
+            bridge_land: None,
+            wall: false,
+            wall_hp: 0,
+            occupy_bits: OccupationBits::ALL,
+        }
+    }
+}
+
+impl Cell {
+    #[inline]
+    pub fn height(&self, on_bridge: bool) -> u16 {
+        let z = u16::from(self.z);
+        if on_bridge {
+            z.saturating_add(u16::from(self.bridge_elev))
+        } else {
+            z
+        }
+    }
+
+    #[inline]
+    pub fn has_bridge(&self) -> bool {
+        self.bridge != BridgeDeck::None
+    }
+
+    #[inline]
+    pub fn is_high_bridge(&self) -> bool {
+        self.bridge == BridgeDeck::High
+    }
+
+    /// Land consulted for a path node.
+    #[inline]
+    pub fn land_for(&self, on_bridge: bool) -> Option<LandKind> {
+        if on_bridge {
+            self.bridge_land
+        } else {
+            Some(self.land)
+        }
+    }
+}
+
+/// Row-major terrain grid. Empty until [`Grid::resize`].
+#[derive(Clone, Debug, Default)]
+pub struct Grid {
+    width: u16,
+    height: u16,
+    cells: Vec<Cell>,
+    /// Generation bumped on wall / bridge / land edits (path caches).
+    generation: u32,
+}
+
+/// Cache key for dual-deck island ids (one slot per mover class).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct IslandKey {
+    pub speed: SpeedClass,
+    pub infantry: bool,
+    pub crush_walls: bool,
+}
+
+/// One cached island id plane (`2 × cells`); reused across queries with the same key.
+#[derive(Clone, Debug, Default)]
+struct IslandSlot {
+    key: IslandKey,
+    /// [`Grid::generation`] observed when `ids` were last rebuilt.
+    generation: u32,
+    ids: Vec<u16>,
+    ready: bool,
+}
+
+/// Per-speed-class island bank so Foot / Track / Amphibious do not thrash one shared plane.
+///
+/// Baseline keeps a `passabilityGraphs` map keyed by speed+infantry+crush; this is the
+/// continuous-storage equivalent. Shared `stack` avoids hot-path alloc on rebuild.
+#[derive(Clone, Debug, Default)]
+pub struct IslandBank {
+    slots: Vec<IslandSlot>,
+    stack: Vec<usize>,
+    /// Last [`Self::ensure`] slot (for [`Self::active`] without a second key search).
+    active: usize,
+}
+
+impl IslandBank {
+    /// Drop readiness so the next lookup rebuilds against the current grid generation.
+    /// Keeps id buffers for reuse (no free/realloc thrash).
+    pub fn invalidate(&mut self) {
+        for slot in &mut self.slots {
+            slot.ready = false;
+        }
+        self.active = 0;
+    }
+
+    /// Clear every slot (map resize / bind).
+    pub fn clear(&mut self) {
+        self.slots.clear();
+        self.stack.clear();
+        self.active = 0;
+    }
+
+    /// Ensure `key` is warm, then remember it as [`Self::active`].
+    pub fn ensure(&mut self, grid: &Grid, key: IslandKey) {
+        let _ = self.islands(grid, key);
+    }
+
+    /// Island ids for the last [`Self::ensure`] / [`Self::islands`] call.
+    #[inline]
+    pub fn active(&self) -> &[u16] {
+        self.slots
+            .get(self.active)
+            .map(|s| s.ids.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Borrow island ids for `key`, rebuilding only that slot when stale.
+    ///
+    /// Cache key = mover class ([`IslandKey`]) + map version ([`Grid::generation`]).
+    pub fn islands(&mut self, grid: &Grid, key: IslandKey) -> &[u16] {
+        let generation = grid.generation();
+        if let Some(i) = self
+            .slots
+            .iter()
+            .position(|s| s.ready && s.key == key && s.generation == generation)
+        {
+            self.active = i;
+            return &self.slots[i].ids;
+        }
+        let slot_i = if let Some(i) = self.slots.iter().position(|s| s.key == key) {
+            i
+        } else {
+            self.slots.push(IslandSlot {
+                key,
+                generation: 0,
+                ids: Vec::new(),
+                ready: false,
+            });
+            self.slots.len() - 1
+        };
+        let mut ids = core::mem::take(&mut self.slots[slot_i].ids);
+        let mut stack = core::mem::take(&mut self.stack);
+        grid.rebuild_islands(key.speed, key.infantry, key.crush_walls, &mut ids, &mut stack);
+        self.stack = stack;
+        self.slots[slot_i].ids = ids;
+        self.slots[slot_i].generation = generation;
+        self.slots[slot_i].ready = true;
+        self.slots[slot_i].key = key;
+        self.active = slot_i;
+        &self.slots[slot_i].ids
+    }
+}
+
+impl Grid {
+    /// Allocate / replace with `width × height` clear cells.
+    pub fn resize(&mut self, width: u16, height: u16) {
+        let n = usize::from(width).saturating_mul(usize::from(height));
+        self.width = width;
+        self.height = height;
+        self.cells = vec![Cell::default(); n];
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    #[inline]
+    pub fn width(&self) -> u16 {
+        self.width
+    }
+
+    #[inline]
+    pub fn height(&self) -> u16 {
+        self.height
+    }
+
+    #[inline]
+    pub fn generation(&self) -> u32 {
+        self.generation
+    }
+
+    #[inline]
+    pub fn cell_count(&self) -> usize {
+        self.cells.len()
+    }
+
+    #[inline]
+    pub fn cells(&self) -> &[Cell] {
+        &self.cells
+    }
+
+    #[inline]
+    pub fn cells_mut(&mut self) -> &mut [Cell] {
+        &mut self.cells
+    }
+
+    #[inline]
+    pub fn index(&self, x: i32, y: i32) -> Option<usize> {
+        if x < 0 || y < 0 || x >= i32::from(self.width) || y >= i32::from(self.height) {
+            return None;
+        }
+        Some((y as usize) * usize::from(self.width) + (x as usize))
+    }
+
+    #[inline]
+    pub fn get(&self, x: i32, y: i32) -> Option<&Cell> {
+        self.index(x, y).map(|i| &self.cells[i])
+    }
+
+    #[inline]
+    pub fn get_mut(&mut self, x: i32, y: i32) -> Option<&mut Cell> {
+        let i = self.index(x, y)?;
+        Some(&mut self.cells[i])
+    }
+
+    /// Bind theater terrain bytes + heights (row-major). Length must match.
+    ///
+    /// Initial surface only: does not clear bridge decks or walls already stamped
+    /// on the grid (overlay / bridge seed runs after this). Height is the ground
+    /// layer; bridge elev stays on [`Self::set_bridge`].
+    pub fn bind_surface(&mut self, terrain: &[u8], levels: &[u8]) -> bool {
+        if terrain.len() != self.cells.len() || levels.len() != self.cells.len() {
+            return false;
+        }
+        for (i, cell) in self.cells.iter_mut().enumerate() {
+            cell.terrain = terrain[i];
+            cell.z = levels[i];
+            if !cell.wall {
+                cell.land = LandKind::from_terrain_byte(terrain[i]);
+            }
+        }
+        self.generation = self.generation.wrapping_add(1);
+        true
+    }
+
+    /// Allocate and bind an initial ground plane from imported row-major packs.
+    pub fn from_surface(width: u16, height: u16, terrain: &[u8], levels: &[u8]) -> Option<Self> {
+        let n = usize::from(width).saturating_mul(usize::from(height));
+        if n == 0 || terrain.len() != n || levels.len() != n {
+            return None;
+        }
+        let mut grid = Self::default();
+        grid.resize(width, height);
+        if !grid.bind_surface(terrain, levels) {
+            return None;
+        }
+        Some(grid)
+    }
+
+    /// Place or refresh a wall overlay. `hp == 0` clears.
+    pub fn set_wall(&mut self, x: i32, y: i32, hp: u16) -> bool {
+        let Some(cell) = self.get_mut(x, y) else {
+            return false;
+        };
+        if hp == 0 {
+            cell.wall = false;
+            cell.wall_hp = 0;
+            cell.land = LandKind::from_terrain_byte(cell.terrain);
+        } else {
+            cell.wall = true;
+            cell.wall_hp = hp;
+            cell.land = LandKind::Wall;
+        }
+        self.generation = self.generation.wrapping_add(1);
+        true
+    }
+
+    /// Apply damage to a wall cell. Returns `true` when the wall is destroyed.
+    pub fn damage_wall(&mut self, x: i32, y: i32, damage: u16) -> bool {
+        let Some(cell) = self.get_mut(x, y) else {
+            return false;
+        };
+        if !cell.wall || cell.wall_hp == 0 {
+            return false;
+        }
+        if damage >= cell.wall_hp {
+            cell.wall = false;
+            cell.wall_hp = 0;
+            cell.land = LandKind::from_terrain_byte(cell.terrain);
+            self.generation = self.generation.wrapping_add(1);
+            return true;
+        }
+        cell.wall_hp = cell.wall_hp.saturating_sub(damage);
+        self.generation = self.generation.wrapping_add(1);
+        false
+    }
+
+    /// Bind a bridge deck. `BridgeDeck::None` clears.
+    pub fn set_bridge(
+        &mut self,
+        x: i32,
+        y: i32,
+        deck: BridgeDeck,
+        elev: u8,
+        land: Option<LandKind>,
+    ) -> bool {
+        let Some(cell) = self.get_mut(x, y) else {
+            return false;
+        };
+        cell.bridge = deck;
+        if deck == BridgeDeck::None {
+            cell.bridge_elev = 0;
+            cell.bridge_land = None;
+        } else {
+            cell.bridge_elev = elev;
+            cell.bridge_land = land.or(Some(LandKind::Clear));
+        }
+        self.generation = self.generation.wrapping_add(1);
+        true
+    }
+
+    /// Destroy bridge deck (collapse). Ground land unchanged.
+    pub fn destroy_bridge(&mut self, x: i32, y: i32) -> bool {
+        let Some(cell) = self.get_mut(x, y) else {
+            return false;
+        };
+        if cell.bridge == BridgeDeck::None {
+            return false;
+        }
+        cell.bridge = BridgeDeck::None;
+        cell.bridge_elev = 0;
+        cell.bridge_land = None;
+        self.generation = self.generation.wrapping_add(1);
+        true
+    }
+
+    /// Set terrain-object occupation bits (infantry sub-cell mask).
+    pub fn set_occupy_bits(&mut self, x: i32, y: i32, bits: u8) -> bool {
+        let Some(cell) = self.get_mut(x, y) else {
+            return false;
+        };
+        cell.occupy_bits = OccupationBits::normalize(bits);
+        self.generation = self.generation.wrapping_add(1);
+        true
+    }
+
+    /// Passable speed in milliscale (`0` = blocked, `1000` = full).
+    ///
+    /// `crush_walls`: Track / explicit crush treats Wall land as Clear.
+    /// `on_bridge`: consult bridge land; missing bridge land → blocked.
+    pub fn passable_speed(
+        &self,
+        x: i32,
+        y: i32,
+        speed: SpeedClass,
+        infantry: bool,
+        on_bridge: bool,
+        crush_walls: bool,
+    ) -> u16 {
+        let Some(cell) = self.get(x, y) else {
+            return 0;
+        };
+        let Some(mut land) = cell.land_for(on_bridge) else {
+            return 0;
+        };
+        if land == LandKind::Wall && (crush_walls || speed == SpeedClass::Track) {
+            land = LandKind::from_terrain_byte(cell.terrain);
+        }
+        let speed_mod = land_speed(land, speed);
+        if speed_mod == 0 {
+            return 0;
+        }
+        // Full occupation bits block non-infantry terrain props; partial bits
+        // only matter at sub-cell resolution (callers filter via [`Cell::occupy_bits`]).
+        if !infantry && cell.occupy_bits == OccupationBits::ALL && land == LandKind::Rock {
+            // Rock without crush stays impassable via speed table.
+        }
+        let _ = infantry;
+        speed_mod
+    }
+
+    /// Whether an infantry sub-cell is free of terrain occupation bits.
+    #[inline]
+    pub fn sub_cell_free_of_terrain(&self, x: i32, y: i32, sub: u8) -> bool {
+        let Some(cell) = self.get(x, y) else {
+            return false;
+        };
+        !OccupationBits::test(sub, cell.occupy_bits)
+    }
+
+    /// Elevation / bridge edge rule between two in-grid cells.
+    ///
+    /// Matches baseline `connectTiles` for a **specific** deck pair: bridge
+    /// links require equal height; ground-only allows height delta ≤ 1.
+    ///
+    /// When the requested deck heights disagree, returns [`EdgeLink::Blocked`].
+    /// Baseline may rewrite the same walk onto ground nodes separately —
+    /// callers must re-query with `from_bridge`/`to_bridge` cleared rather than
+    /// treating a bridge request as an implicit ground fallback (otherwise
+    /// unequal decks look open and units take the ordinary ground shortcut).
+    pub fn edge_ok(
+        &self,
+        from: (i32, i32),
+        from_bridge: bool,
+        to: (i32, i32),
+        to_bridge: bool,
+    ) -> EdgeLink {
+        let Some(a) = self.get(from.0, from.1) else {
+            return EdgeLink::Blocked;
+        };
+        let Some(b) = self.get(to.0, to.1) else {
+            return EdgeLink::Blocked;
+        };
+        // Honour the requested deck: asking for a bridge that is not there is blocked.
+        if from_bridge && !a.has_bridge() {
+            return EdgeLink::Blocked;
+        }
+        if to_bridge && !b.has_bridge() {
+            return EdgeLink::Blocked;
+        }
+        let use_from_bridge = from_bridge;
+        let use_to_bridge = to_bridge;
+        let max_delta: u16 = if use_from_bridge || use_to_bridge {
+            0
+        } else {
+            1
+        };
+        let ha = a.height(use_from_bridge);
+        let hb = b.height(use_to_bridge);
+        if ha.abs_diff(hb) > max_delta {
+            return EdgeLink::Blocked;
+        }
+        EdgeLink::Open {
+            from_bridge: use_from_bridge,
+            to_bridge: use_to_bridge,
+        }
+    }
+
+    /// Copy per-cell ground z into `out` (row-major). Truncates / pads with 0.
+    pub fn copy_levels(&self, out: &mut Vec<u8>) {
+        out.clear();
+        out.reserve(self.cells.len());
+        for cell in &self.cells {
+            out.push(cell.z);
+        }
+    }
+
+        /// Octile edge base for a neighbour delta (baseline Terrain `distance`).
+    ///
+    /// Cardinal → 1000, diagonal → 1414 (`≈1000·√2`). Non-neighbour deltas still
+    /// classify as diagonal when both axes are non-zero (caller must gate adjacency).
+    #[inline]
+    pub fn octile_step_base(dx: i32, dy: i32) -> u32 {
+        if dx != 0 && dy != 0 {
+            COST_DIAG
+        } else {
+            COST_ORTH
+        }
+    }
+
+    /// Edge travel cost in milliscale of a cardinal/diagonal base cost.
+    ///
+    /// `base` is [`Self::octile_step_base`] (1000 ortho / 1414 diag). Destination
+    /// land speed scales the cost: slower tiles cost more (`ceil(base * 1000 / speed)`).
+    /// Missing / blocked land → `0`. No extra slow-tile bias beyond the multiplier.
+    pub fn weighted_step_cost(
+        &self,
+        to_x: i32,
+        to_y: i32,
+        speed: SpeedClass,
+        infantry: bool,
+        to_bridge: bool,
+        crush_walls: bool,
+        base: u32,
+    ) -> u32 {
+        let mod_speed = self.passable_speed(to_x, to_y, speed, infantry, to_bridge, crush_walls);
+        if mod_speed == 0 {
+            return 0;
+        }
+        // Integer ceil so a 500‰ tile costs 2× a clear tile.
+        let m = u32::from(mod_speed);
+        base.saturating_mul(1000).saturating_add(m - 1) / m
+    }
+
+    /// Neighbour step cost: octile base × destination land speed.
+    #[inline]
+    pub fn neighbour_step_cost(
+        &self,
+        from: (i32, i32),
+        to: (i32, i32),
+        speed: SpeedClass,
+        infantry: bool,
+        to_bridge: bool,
+        crush_walls: bool,
+    ) -> u32 {
+        let base = Self::octile_step_base(to.0 - from.0, to.1 - from.1);
+        self.weighted_step_cost(to.0, to.1, speed, infantry, to_bridge, crush_walls, base)
+    }
+
+    /// Rebuild dual-deck island ids into `ids` (length `2 * cell_count`).
+    ///
+    /// Even index = ground deck, odd = bridge deck. `0` = impassable.
+    /// Uses 8-neighbour [`Self::edge_ok`] + [`Self::passable_speed`].
+    /// `stack` is a reusable flood buffer (cleared).
+    pub fn rebuild_islands(
+        &self,
+        speed: SpeedClass,
+        infantry: bool,
+        crush_walls: bool,
+        ids: &mut Vec<u16>,
+        stack: &mut Vec<usize>,
+    ) {
+        let cells = self.cells.len();
+        let need = cells.saturating_mul(2);
+        if ids.len() != need {
+            ids.clear();
+            ids.resize(need, 0);
+        } else {
+            ids.fill(0);
+        }
+        stack.clear();
+        let w = i32::from(self.width);
+        let h = i32::from(self.height);
+        let mut next_id: u16 = 1;
+        for cell in 0..cells {
+            let x = (cell as i32) % w;
+            let y = (cell as i32) / w;
+            for on_bridge in [false, true] {
+                let node = pack_deck(cell, on_bridge);
+                if ids[node] != 0 {
+                    continue;
+                }
+                if on_bridge && !self.cells[cell].has_bridge() {
+                    continue;
+                }
+                if self.passable_speed(x, y, speed, infantry, on_bridge, crush_walls) == 0 {
+                    continue;
+                }
+                if next_id == 0 {
+                    // Wrapped; treat as single island (degenerate huge map).
+                    next_id = 1;
+                }
+                let island = next_id;
+                next_id = next_id.wrapping_add(1);
+                ids[node] = island;
+                stack.clear();
+                stack.push(node);
+                while let Some(cur) = stack.pop() {
+                    let (ci, c_bridge) = unpack_deck(cur);
+                    let cx = (ci as i32) % w;
+                    let cy = (ci as i32) / w;
+                    for &(ox, oy) in &ISLAND_NEIGH8 {
+                        let nx = cx + ox;
+                        let ny = cy + oy;
+                        if nx < 0 || ny < 0 || nx >= w || ny >= h {
+                            continue;
+                        }
+                        let ni = (ny as usize) * (w as usize) + (nx as usize);
+                        for n_bridge in [false, true] {
+                            if n_bridge && !self.cells[ni].has_bridge() {
+                                continue;
+                            }
+                            let nn = pack_deck(ni, n_bridge);
+                            if ids[nn] != 0 {
+                                continue;
+                            }
+                            if self.passable_speed(nx, ny, speed, infantry, n_bridge, crush_walls)
+                                == 0
+                            {
+                                continue;
+                            }
+                            match self.edge_ok((cx, cy), c_bridge, (nx, ny), n_bridge) {
+                                EdgeLink::Blocked => continue,
+                                EdgeLink::Open { to_bridge, .. } => {
+                                    if to_bridge != n_bridge {
+                                        continue;
+                                    }
+                                }
+                            }
+                            ids[nn] = island;
+                            stack.push(nn);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Island id at `(x,y)` / deck after a successful [`Self::rebuild_islands`].
+    #[inline]
+    pub fn island_at(ids: &[u16], width: u16, x: i32, y: i32, on_bridge: bool) -> Option<u16> {
+        if x < 0 || y < 0 || x >= i32::from(width) {
+            return None;
+        }
+        let w = usize::from(width);
+        if w == 0 {
+            return None;
+        }
+        let cell = (y as usize).checked_mul(w)?.checked_add(x as usize)?;
+        let node = pack_deck(cell, on_bridge);
+        let id = *ids.get(node)?;
+        if id == 0 {
+            None
+        } else {
+            Some(id)
+        }
+    }
+}
+
+/// Cardinal step cost (×1000 integer scale of tile edge).
+const COST_ORTH: u32 = 1000;
+/// Diagonal step cost (≈1000·√2) — baseline Terrain octile distance.
+const COST_DIAG: u32 = 1414;
+
+/// 8-neighbour offsets shared with ground path (N,E,S,W,diags).
+const ISLAND_NEIGH8: [(i32, i32); 8] = [
+    (0, -1),
+    (1, 0),
+    (0, 1),
+    (-1, 0),
+    (1, -1),
+    (1, 1),
+    (-1, 1),
+    (-1, -1),
+];
+
+#[inline]
+pub fn pack_deck(cell: usize, on_bridge: bool) -> usize {
+    (cell << 1) | usize::from(on_bridge)
+}
+
+#[inline]
+pub fn unpack_deck(node: usize) -> (usize, bool) {
+    (node >> 1, node & 1 != 0)
+}
+
+/// Result of an elevation / bridge edge query.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EdgeLink {
+    Blocked,
+    Open { from_bridge: bool, to_bridge: bool },
+}
+
+/// Default land speed milliscale (1000 = full). Rules INI may override later.
+fn land_speed(land: LandKind, speed: SpeedClass) -> u16 {
+    match land {
+        LandKind::Clear | LandKind::Road | LandKind::Railroad | LandKind::Tiberium => 1000,
+        LandKind::Beach => match speed {
+            SpeedClass::Float | SpeedClass::FloatBeach | SpeedClass::Amphibious | SpeedClass::Hover => {
+                1000
+            }
+            SpeedClass::Foot | SpeedClass::Wheel | SpeedClass::Track => 800,
+            SpeedClass::Winged => 1000,
+        },
+        LandKind::Rough | LandKind::Weeds => match speed {
+            SpeedClass::Foot => 700,
+            SpeedClass::Track | SpeedClass::Hover => 1000,
+            SpeedClass::Wheel => 500,
+            _ => 1000,
+        },
+        LandKind::Water => match speed {
+            SpeedClass::Float | SpeedClass::FloatBeach | SpeedClass::Amphibious | SpeedClass::Hover => {
+                1000
+            }
+            SpeedClass::Winged => 1000,
+            _ => 0,
+        },
+        LandKind::Rock | LandKind::Cliff => match speed {
+            SpeedClass::Winged => 1000,
+            _ => 0,
+        },
+        LandKind::Wall => 0,
+    }
+}
+
+/// Pick a free infantry sub-cell preferring `preferred`, then baseline order.
+pub fn pick_sub_cell(slots: &SubCellSlots, preferred: u8) -> Option<u8> {
+    if preferred <= 4 && slots.is_free(preferred) {
+        return Some(preferred);
+    }
+    for &sub in &INFANTRY_SUB_CELLS {
+        if slots.is_free(sub) {
+            return Some(sub);
+        }
+    }
+    // Center / unused slots 0,1 as last resort when bits allow.
+    for sub in [0u8, 1] {
+        if slots.is_free(sub) {
+            return Some(sub);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    #[test]
+    fn elevation_ground_allows_one_rejects_cliff() {
+        let mut g = Grid::default();
+        g.resize(3, 1);
+        g.cells_mut()[0].z = 2;
+        g.cells_mut()[1].z = 3;
+        g.cells_mut()[2].z = 5;
+        assert_eq!(
+            g.edge_ok((0, 0), false, (1, 0), false),
+            EdgeLink::Open {
+                from_bridge: false,
+                to_bridge: false
+            }
+        );
+        assert_eq!(g.edge_ok((0, 0), false, (2, 0), false), EdgeLink::Blocked);
+    }
+
+    #[test]
+    fn bridge_deck_requires_equal_height_and_passable_land() {
+        let mut g = Grid::default();
+        g.resize(2, 1);
+        assert!(g.set_bridge(0, 0, BridgeDeck::High, 4, Some(LandKind::Clear)));
+        assert!(g.set_bridge(1, 0, BridgeDeck::High, 4, Some(LandKind::Clear)));
+        assert_eq!(
+            g.edge_ok((0, 0), true, (1, 0), true),
+            EdgeLink::Open {
+                from_bridge: true,
+                to_bridge: true
+            }
+        );
+        g.cells_mut()[1].bridge_elev = 5;
+        assert_eq!(g.edge_ok((0, 0), true, (1, 0), true), EdgeLink::Blocked);
+        assert!(g.passable_speed(0, 0, SpeedClass::Foot, true, true, false) > 0);
+        assert_eq!(
+            g.passable_speed(0, 0, SpeedClass::Foot, true, true, false),
+            1000
+        );
+    }
+
+    #[test]
+    fn wall_blocks_until_crushed_or_destroyed() {
+        let mut g = Grid::default();
+        g.resize(1, 1);
+        assert!(g.set_wall(0, 0, 100));
+        assert_eq!(g.passable_speed(0, 0, SpeedClass::Foot, true, false, false), 0);
+        assert!(g.passable_speed(0, 0, SpeedClass::Track, false, false, false) > 0);
+        assert!(g.passable_speed(0, 0, SpeedClass::Foot, true, false, true) > 0);
+        assert!(g.damage_wall(0, 0, 100));
+        assert_eq!(g.get(0, 0).unwrap().land, LandKind::Clear);
+        assert!(g.passable_speed(0, 0, SpeedClass::Foot, true, false, false) > 0);
+    }
+
+    #[test]
+    fn bind_surface_and_destroy_bridge() {
+        let mut g = Grid::default();
+        g.resize(2, 2);
+        let terrain = vec![9u8, 1, 1, 1]; // water, clear…
+        let levels = vec![0u8, 1, 1, 2];
+        assert!(g.bind_surface(&terrain, &levels));
+        assert_eq!(g.get(0, 0).unwrap().land, LandKind::Water);
+        assert!(g.set_bridge(1, 0, BridgeDeck::Low, 2, Some(LandKind::Road)));
+        assert!(g.destroy_bridge(1, 0));
+        assert!(!g.get(1, 0).unwrap().has_bridge());
+    }
+
+    #[test]
+    fn pick_sub_cell_prefers_baseline_order() {
+        let mut slots = SubCellSlots::default();
+        assert_eq!(pick_sub_cell(&slots, 4), Some(4));
+        slots.occupy(4, 7);
+        assert_eq!(pick_sub_cell(&slots, 4), Some(2));
+        slots.occupy(2, 8);
+        slots.occupy(3, 9);
+        assert_eq!(pick_sub_cell(&slots, 2), Some(0));
+    }
+
+    #[test]
+    fn islands_split_water_and_join_amphibious_bridge() {
+        let mut g = Grid::default();
+        g.resize(3, 1);
+        // Land | Water | Land
+        g.cells_mut()[0].land = LandKind::Clear;
+        g.cells_mut()[1].land = LandKind::Water;
+        g.cells_mut()[2].land = LandKind::Clear;
+        let mut ids = Vec::new();
+        let mut stack = Vec::new();
+        g.rebuild_islands(SpeedClass::Foot, true, false, &mut ids, &mut stack);
+        let a = Grid::island_at(&ids, 3, 0, 0, false).unwrap();
+        let b = Grid::island_at(&ids, 3, 2, 0, false).unwrap();
+        assert_ne!(a, b, "foot cannot cross water");
+        assert!(Grid::island_at(&ids, 3, 1, 0, false).is_none());
+
+        g.rebuild_islands(SpeedClass::Amphibious, false, false, &mut ids, &mut stack);
+        let a = Grid::island_at(&ids, 3, 0, 0, false).unwrap();
+        let b = Grid::island_at(&ids, 3, 2, 0, false).unwrap();
+        assert_eq!(a, b, "amphibious joins both shores");
+
+        assert!(g.set_bridge(1, 0, BridgeDeck::Low, 0, Some(LandKind::Road)));
+        g.rebuild_islands(SpeedClass::Foot, true, false, &mut ids, &mut stack);
+        let a = Grid::island_at(&ids, 3, 0, 0, false).unwrap();
+        let mid = Grid::island_at(&ids, 3, 1, 0, true).unwrap();
+        let b = Grid::island_at(&ids, 3, 2, 0, false).unwrap();
+        assert_eq!(a, mid);
+        assert_eq!(mid, b, "low bridge reconnects foot islands");
+    }
+
+    #[test]
+    fn island_bank_keeps_separate_speed_planes() {
+        let mut g = Grid::default();
+        g.resize(3, 1);
+        g.cells_mut()[0].land = LandKind::Clear;
+        g.cells_mut()[1].land = LandKind::Water;
+        g.cells_mut()[2].land = LandKind::Clear;
+        let mut bank = IslandBank::default();
+        let foot = bank.islands(
+            &g,
+            IslandKey {
+                speed: SpeedClass::Foot,
+                infantry: true,
+                crush_walls: false,
+            },
+        );
+        let a = Grid::island_at(foot, 3, 0, 0, false).unwrap();
+        let b = Grid::island_at(foot, 3, 2, 0, false).unwrap();
+        assert_ne!(a, b);
+        let amph = bank.islands(
+            &g,
+            IslandKey {
+                speed: SpeedClass::Amphibious,
+                infantry: false,
+                crush_walls: false,
+            },
+        );
+        let a = Grid::island_at(amph, 3, 0, 0, false).unwrap();
+        let b = Grid::island_at(amph, 3, 2, 0, false).unwrap();
+        assert_eq!(a, b);
+        // Foot plane must still be cached after amphibious rebuild.
+        let foot2 = bank.islands(
+            &g,
+            IslandKey {
+                speed: SpeedClass::Foot,
+                infantry: true,
+                crush_walls: false,
+            },
+        );
+        let a = Grid::island_at(foot2, 3, 0, 0, false).unwrap();
+        let b = Grid::island_at(foot2, 3, 2, 0, false).unwrap();
+        assert_ne!(a, b);
+        bank.invalidate();
+        let _ = bank.islands(
+            &g,
+            IslandKey {
+                speed: SpeedClass::Foot,
+                infantry: true,
+                crush_walls: false,
+            },
+        );
+    }
+
+    #[test]
+    fn weighted_step_cost_scales_with_land_speed() {
+        let mut g = Grid::default();
+        g.resize(1, 1);
+        g.cells_mut()[0].land = LandKind::Clear;
+        assert_eq!(
+            g.weighted_step_cost(0, 0, SpeedClass::Wheel, false, false, false, 1000),
+            1000
+        );
+        g.cells_mut()[0].land = LandKind::Rough;
+        assert_eq!(
+            g.weighted_step_cost(0, 0, SpeedClass::Wheel, false, false, false, 1000),
+            2000
+        );
+        g.cells_mut()[0].land = LandKind::Water;
+        assert_eq!(
+            g.weighted_step_cost(0, 0, SpeedClass::Foot, true, false, false, 1000),
+            0
+        );
+    }
+
+    #[test]
+    fn octile_base_and_diagonal_neighbour_cost() {
+        assert_eq!(Grid::octile_step_base(1, 0), 1000);
+        assert_eq!(Grid::octile_step_base(0, -1), 1000);
+        assert_eq!(Grid::octile_step_base(1, 1), 1414);
+        assert_eq!(Grid::octile_step_base(-1, 1), 1414);
+        let mut g = Grid::default();
+        g.resize(2, 2);
+        for c in g.cells_mut() {
+            c.land = LandKind::Road;
+        }
+        g.cells_mut()[3].land = LandKind::Rough; // (1,1)
+        // Diagonal onto rough Wheel → ceil(1414 * 1000 / 500) = 2828.
+        assert_eq!(
+            g.neighbour_step_cost((0, 0), (1, 1), SpeedClass::Wheel, false, false, false),
+            2828
+        );
+        assert_eq!(
+            g.neighbour_step_cost((0, 0), (1, 0), SpeedClass::Wheel, false, false, false),
+            1000
+        );
+        // 8-neighbour islands still join diagonally across open land.
+        let mut ids = Vec::new();
+        let mut stack = Vec::new();
+        g.rebuild_islands(SpeedClass::Wheel, false, false, &mut ids, &mut stack);
+        let a = Grid::island_at(&ids, 2, 0, 0, false).unwrap();
+        let b = Grid::island_at(&ids, 2, 1, 1, false).unwrap();
+        assert_eq!(a, b, "diagonal adjacency joins the same island");
+    }
+}

@@ -1,6 +1,7 @@
 //! Unit/building artwork: SHP frames and VXL+HVA isometric soft-raster.
 
 mod building;
+mod mining;
 
 use std::collections::{HashMap, VecDeque};
 use std::f32::consts::PI;
@@ -23,10 +24,13 @@ const FACINGS: u8 = 8;
 const VXL_FACINGS: i32 = 32;
 /// Absolute turret yaw full circle in 1/32° (`0` north … `11520`).
 const YAW32_CIRCLE: u16 = 360 * 32;
+/// Sim ticks per second for infantry anim rates (`AnimProps.defaultRate` base).
+const TICKS_PER_SECOND: u32 = 15;
+/// Idle fidget frame pace: `defaultRate / 2` → two sim ticks per SHP frame.
+const IDLE_TICKS_PER_FRAME: u32 = 2;
+/// `[AudioVisual] IdleActionFrequency` default (minutes) as thousandths.
+const IDLE_ACTION_FREQ_MILLI_DEFAULT: u32 = 150;
 const SHADOW_A: u8 = 96;
-/// WorldScene ambient / directional intensities (before map Ambient−Ground).
-const AMBIENT: f32 = 0.8;
-const DIFFUSE: f32 = 1.0;
 /// Source DirectionalLight position in world (X, Y-up, Z).
 const LIGHT_WORLD: [f32; 3] = [-87.012, 204.338, 195.409];
 /// Seat color RGB from `menu/setup.rs` COLORS; index 0 is the human default blue.
@@ -164,6 +168,11 @@ enum TypeKind {
         deploy: Seq,
         deployed: Seq,
         undeploy: Seq,
+        /// Standing fidget slots; `frames == 0` → Ready fallback. Optional SHP facing lock.
+        idle1: Seq,
+        idle2: Seq,
+        idle1_facing: Option<u8>,
+        idle2_facing: Option<u8>,
     },
     VehicleVxl {
         stem: String,
@@ -192,8 +201,10 @@ struct TypeArt {
 /// hull aim in 1/32° when a scripted vehicle overlay is active; `None` keeps travel
 /// facing. `turret_yaw32` is absolute barrel aim; `None` shares body yaw.
 /// `stance` ages Deploy / Deployed / Undeploy from the last successful brace swap;
-/// vehicles and buildings ignore it. Cache keys use resolved sequence slots and
-/// finite anim indices — never raw `elapsed`, tick, or unit id.
+/// vehicles and buildings ignore it. `idle` is `(unit_id, ticks standing still)` for
+/// Idle1/Idle2 fidget while `frame == 0`; missing art falls back to Ready. Cache keys
+/// use resolved sequence slots and finite anim indices — never raw still ticks, render
+/// frames, or unit id.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SpritePose {
     pub kind: u8,
@@ -204,6 +215,8 @@ pub struct SpritePose {
     pub chassis_yaw32: Option<u16>,
     pub panicked: bool,
     pub stance: Option<InfantryStance>,
+    /// Infantry standing fidget: `(unit_id, sim ticks since last motion)`.
+    pub idle: Option<(u32, u32)>,
 }
 
 /// VXL chassis / turret yaw for [`Art::raster_vehicle`].
@@ -216,6 +229,7 @@ struct VehicleYaw {
 
 /// Loads rules/art mapping and rasters unit sprites on demand.
 pub struct Art {
+    pub(crate) charge_frames: std::cell::OnceCell<Vec<Image>>,
     theater: TheaterInfo,
     rules: Ini,
     art_ini: Ini,
@@ -225,8 +239,6 @@ pub struct Art {
     /// Skirmish ownership colors by raw side `0..9`; `None` = empty / unset.
     /// Campaign never sets this — falls back to `team_rgb` defaults.
     seat_colors: [Option<u8>; 10],
-    /// Map `[Lighting]` Ambient−Ground scale for VXL shade (palette untouched).
-    map_light_intensity: f32,
     /// Health/selection pip chrome; drawn by scene via `building_shape`.
     pub(crate) pips: crate::pips::Pips,
     /// Side-3 neutral tint from rules `[Colors] LightGrey` (HSV→RGB).
@@ -241,6 +253,8 @@ pub struct Art {
     cache_bytes: usize,
     /// Scratch for ordinary sprite keys; hit path reuses capacity (no fresh String).
     key_buf: String,
+    idle_action_ticks: u32,
+    shovel: mining::Shovel,
 }
 
 impl Art {
@@ -267,6 +281,9 @@ impl Art {
         let palette = load_unit_palette(lib, &theater);
         let neutral_rgb = building::light_grey_rgb(&rules);
         let mut art = Self {
+            charge_frames: Default::default(),
+            idle_action_ticks: idle_action_period_ticks(&rules),
+            shovel: mining::Shovel::load(lib).unwrap_or_default(),
             theater,
             rules,
             art_ini,
@@ -274,7 +291,6 @@ impl Art {
             player_color: 0,
             seat_colors: [None; 10],
             // No map yet: MapLighting field defaults Ambient=1, Ground=0.
-            map_light_intensity: 1.0,
             pips: crate::pips::Pips::load(lib, profile),
             neutral_rgb,
             types: HashMap::new(),
@@ -312,14 +328,6 @@ impl Art {
             return;
         }
         self.seat_colors = colors;
-        self.clear_sprite_cache();
-    }
-
-    /// Apply map `[Lighting]` Ambient−Ground to VXL shade. Does not touch the unit palette.
-    /// Missing section keeps field defaults (Ambient=1, Ground=0); present section uses
-    /// ordinary read defaults Ambient=1, Ground=0.05 when keys are absent. Clears cache.
-    pub fn set_map_lighting(&mut self, ini: &Ini) {
-        self.map_light_intensity = map_light_intensity(ini);
         self.clear_sprite_cache();
     }
 
@@ -386,6 +394,7 @@ impl Art {
                 chassis_yaw32: None,
                 panicked: false,
                 stance: None,
+                idle: None,
             },
         )
     }
@@ -400,7 +409,10 @@ impl Art {
     /// Infantry `stance` plays Deploy / Undeploy at one SHP frame per sim tick
     /// (`AnimProps.defaultRate` = 15 with base 15 ticks/s), then Deployed at two ticks
     /// per frame when looping. Missing transitions jump to the target pose; missing
-    /// Deployed falls back to Ready. Vehicles / buildings ignore `stance`.
+    /// Deployed falls back to Ready. Standing `idle` plays Idle1/Idle2 at two ticks per
+    /// frame after the AudioVisual idle-action period when still (`frame == 0`); missing
+    /// slots stay Ready. Brace / move / panic outrank idle. Vehicles / buildings ignore
+    /// `stance` and `idle`.
     pub fn sprite_pose(
         &mut self,
         lib: &Library,
@@ -413,10 +425,9 @@ impl Art {
         }
         // TODO(compat): client walk clock is fixed at 6 (matches motion WALK_FRAMES).
         // SHP Walk sequences with frames>6 never reach anim≥6 via this path; replace when
-        // authored walk length drives the rhythm. Extra lighting paths remain unwired —
-        // do not change the 6-frame pace.
-        // TODO(compat): DeployedFire / DeployedIdle / special idle / fire sequences are
-        // not selected here — replace when firing and idle fidget consume stance.
+        // authored walk length drives the rhythm. Retain the 6-frame pace until then.
+        // TODO(compat): DeployedFire / DeployedIdle / fire sequences are not selected
+        // here — replace when firing consumes stance.
         let mut pose = SpritePose {
             kind: pose.kind,
             side: pose.side,
@@ -426,6 +437,7 @@ impl Art {
             chassis_yaw32: pose.chassis_yaw32.map(|y| y % YAW32_CIRCLE),
             panicked: pose.panicked,
             stance: pose.stance,
+            idle: pose.idle,
         };
         let stance_tag = infantry_stance_cache_tag(self, lib, tid, pose);
         // Deployed sheet missing: static Ready only — clear move/panic so keys match Ready.
@@ -433,7 +445,17 @@ impl Art {
             pose.frame = 0;
             pose.panicked = false;
         }
-        write_sprite_cache_key(&mut self.key_buf, tid, pose, stance_tag);
+        let idle_tag = if stance_tag.is_none() {
+            infantry_idle_cache_tag(self, lib, tid, pose)
+        } else {
+            None
+        };
+        // Sequence field-4 facing lock remaps the draw facing for cache + raster.
+        if let Some((_, _, Some(shp_face))) = idle_tag {
+            pose.facing = shp_facing_to_map(shp_face);
+        }
+        let idle_key = idle_tag.map(|(slot, anim, _)| (slot, anim));
+        write_sprite_cache_key(&mut self.key_buf, tid, pose, stance_tag, idle_key);
         if !self.cache.contains_key(&self.key_buf) {
             // Miss: own a key for the map; hit path never clones.
             let key = self.key_buf.clone();
@@ -467,8 +489,12 @@ impl Art {
                 deploy,
                 deployed,
                 undeploy,
+                idle1,
+                idle2,
+                idle1_facing,
+                idle2_facing,
             } => {
-                let (seq, anim, _) = pick_infantry_draw(
+                let (seq, anim, _, face_lock) = pick_infantry_draw(
                     InfantrySeqs {
                         ready,
                         walk,
@@ -476,18 +502,27 @@ impl Art {
                         deploy,
                         deployed,
                         undeploy,
+                        idle1,
+                        idle2,
+                        idle1_facing,
+                        idle2_facing,
                     },
                     pose.frame,
                     pose.panicked,
                     pose.stance,
+                    pose.idle,
+                    self.idle_action_ticks,
                 );
+                let facing = face_lock
+                    .map(shp_facing_to_map)
+                    .unwrap_or(pose.facing);
                 // shadow_start mirrors body frame count when shadows are present.
                 let body_count = if shadow_start > 0 { shadow_start } else { 0 };
                 let body = sequence_frame(
                     seq.start,
                     seq.frames,
                     seq.facing_mult,
-                    pose.facing,
+                    facing,
                     anim,
                     body_count,
                 );
@@ -684,6 +719,10 @@ impl Art {
                 deploy: seqs.deploy,
                 deployed: seqs.deployed,
                 undeploy: seqs.undeploy,
+                idle1: seqs.idle1,
+                idle2: seqs.idle2,
+                idle1_facing: seqs.idle1_facing,
+                idle2_facing: seqs.idle2_facing,
             },
         })
     }
@@ -749,8 +788,7 @@ impl Art {
         if parts.is_empty() {
             return None;
         }
-        // Scripted hull: chassis uses absolute yaw32 (same formula as turret). Unscripted
-        // travel keeps the historical 8-way discrete path. SHP vehicles never reach here.
+        // Driving and scripted turns use the same absolute angles as the turret.
         // TODO(compat): no between-tick spinVelocity interpolation clock; discrete sim
         // yaw32 only until a shared render interp source exists.
         let body_rad = match yaw.chassis_yaw32 {
@@ -774,7 +812,6 @@ impl Art {
             body_rad,
             turret_rad,
             frame,
-            self.map_light_intensity,
         )
     }
 
@@ -829,6 +866,7 @@ fn load_vxl_part(lib: &Library, vxl_name: &str, hva_name: &str) -> Option<VxlPar
 
 #[derive(Clone, Copy)]
 struct Frag {
+    normal: u8,
     sx: f32,
     sy: f32,
     z: f32,
@@ -847,7 +885,6 @@ fn rasterize_vxl(
     body_rad: f32,
     turret_rad: Option<f32>,
     frame: usize,
-    map_light_intensity: f32,
 ) -> Option<CachedSprite> {
     let light = light_dir_map();
     let mut body = Vec::new();
@@ -909,19 +946,16 @@ fn rasterize_vxl(
                 let nrx = local_n[0] * cos - local_n[1] * sin;
                 let nry = local_n[0] * sin + local_n[1] * cos;
                 let nrz = local_n[2];
-                // TODO(compat): real per-tile local lights not applied; map Ambient−Ground only.
-                // TODO(compat): VXL mirror/material paths not verified against baseline.
-                let lit = shade(nrx, nry, nrz, light, map_light_intensity);
-                let r = clamp_byte(rgba[0] as f32 * lit);
-                let g = clamp_byte(rgba[1] as f32 * lit);
-                let b = clamp_byte(rgba[2] as f32 * lit);
+                // Cache the material, not the illuminated result: a change of light
+                // must not lose bright detail or require another model rasterization.
                 body.push(Frag {
                     sx,
                     sy,
                     z: depth,
-                    r,
-                    g,
-                    b,
+                    normal:normal_code(nrx,nry,nrz,light),
+                    r:rgba[0],
+                    g:rgba[1],
+                    b:rgba[2],
                     a: rgba[3],
                     hx: cover.0,
                     hy: cover.1,
@@ -940,6 +974,7 @@ fn rasterize_vxl(
                 let shx = HALF_W * (rx - ry);
                 let shy_h = cover.1.min(cover.0);
                 shadow.push(Frag {
+                    normal: 0,
                     sx: shx,
                     sy: shy,
                     z: rx + ry - 1_000.0,
@@ -973,15 +1008,17 @@ fn rasterize_vxl(
     let height = ((max_sy.ceil() as i32 - origin_y + PAD + 1).max(1) as usize).clamp(1, MAX_CANVAS);
     let mut out = vec![0u8; width * height * 4];
     let mut zbuf = vec![f32::NEG_INFINITY; width * height];
+    let mut material=vec![0; width*height];
     paint_points(
-        &shadow, origin_x, origin_y, width, height, &mut out, &mut zbuf,
+        &shadow, origin_x, origin_y, width, height, &mut out, &mut zbuf, &mut material,
     );
     paint_points(
-        &body, origin_x, origin_y, width, height, &mut out, &mut zbuf,
+        &body, origin_x, origin_y, width, height, &mut out, &mut zbuf, &mut material,
     );
-    let bytes = out.len();
+    let image = Image::new(width, height, out).with_normals(material);
+    let bytes=image.storage_bytes();
     Some(CachedSprite {
-        image: Image::new(width, height, out),
+        image,
         ox: origin_x, // top-left = foot + ox, foot at model origin (0,0)
         oy: origin_y,
         bytes,
@@ -996,6 +1033,7 @@ fn paint_points(
     height: usize,
     out: &mut [u8],
     zbuf: &mut [f32],
+    material: &mut [u8],
 ) {
     for p in pts {
         let hx = p.hx;
@@ -1026,6 +1064,7 @@ fn paint_points(
                     continue;
                 }
                 zbuf[idx] = p.z;
+                material[idx]=p.normal;
                 let di = idx * 4;
                 out[di] = p.r;
                 out[di + 1] = p.g;
@@ -1160,30 +1199,10 @@ fn light_dir_map() -> [f32; 3] {
     [lx / len, ly / len, lz / len]
 }
 
-fn shade(nx: f32, ny: f32, nz: f32, light: [f32; 3], map_intensity: f32) -> f32 {
-    let len = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-6);
-    let dot = (nx * light[0] + ny * light[1] + nz * light[2]) / len;
-    map_intensity * (AMBIENT + DIFFUSE * dot.max(0.0))
-}
-
-/// Map `[Lighting]` Ambient−Ground. Section absent → field defaults (1−0).
-fn map_light_intensity(ini: &Ini) -> f32 {
-    match ini.section("Lighting") {
-        Some(_) => {
-            let ambient = parse_ini_f32(ini.get("Lighting", "Ambient")).unwrap_or(1.0);
-            let ground = parse_ini_f32(ini.get("Lighting", "Ground")).unwrap_or(0.05);
-            ambient - ground
-        }
-        None => 1.0,
-    }
-}
-
-fn parse_ini_f32(raw: Option<&str>) -> Option<f32> {
-    let s = raw?.trim();
-    if s.is_empty() {
-        return None;
-    }
-    s.parse::<f32>().ok().filter(|v| v.is_finite())
+fn normal_code(nx:f32,ny:f32,nz:f32,light:[f32;3])->u8 {
+    let len=(nx*nx+ny*ny+nz*nz).sqrt().max(1e-6);
+    let dot=(nx*light[0]+ny*light[1]+nz*light[2])/len;
+    1+(dot.clamp(0.0,1.0)*253.0).round() as u8
 }
 
 fn normals_for(mode: u8) -> Option<&'static [f32]> {
@@ -1218,16 +1237,6 @@ fn decoded_normals(mode: u8) -> &'static [f32] {
     };
     cell.get_or_init(|| pack.iter().map(|&v| v as f32 / 127.0).collect())
         .as_slice()
-}
-
-fn clamp_byte(v: f32) -> u8 {
-    if v < 0.0 {
-        0
-    } else if v > 255.0 {
-        255
-    } else {
-        v as u8
-    }
 }
 
 fn blit_frame_indices(
@@ -1309,10 +1318,11 @@ fn part_yaw_rad(part_index: usize, body_rad: f32, turret_rad: Option<f32>) -> f3
 /// Unscripted keys match the historical shape (no `|b` / `|t`). Moving infantry Panic
 /// (`kind` infantry + `panicked` + `frame > 0`) appends `|P` so it never hits Walk.
 /// Active Deploy / Deployed / Undeploy append `|D` / `|S` / `|U` plus finite anim.
+/// Idle1 / Idle2 append `|A` / `|B` plus finite anim (never unit id or still ticks).
 #[cfg(test)]
 fn sprite_cache_key(type_id: &str, pose: SpritePose) -> String {
     let mut buf = String::new();
-    write_sprite_cache_key(&mut buf, type_id, pose, None);
+    write_sprite_cache_key(&mut buf, type_id, pose, None, None);
     buf
 }
 
@@ -1323,7 +1333,18 @@ fn sprite_cache_key_stance(
     stance_tag: Option<(u8, usize)>,
 ) -> String {
     let mut buf = String::new();
-    write_sprite_cache_key(&mut buf, type_id, pose, stance_tag);
+    write_sprite_cache_key(&mut buf, type_id, pose, stance_tag, None);
+    buf
+}
+
+#[cfg(test)]
+fn sprite_cache_key_idle(
+    type_id: &str,
+    pose: SpritePose,
+    idle_tag: Option<(u8, usize)>,
+) -> String {
+    let mut buf = String::new();
+    write_sprite_cache_key(&mut buf, type_id, pose, None, idle_tag);
     buf
 }
 
@@ -1331,6 +1352,9 @@ fn sprite_cache_key_stance(
 const STANCE_TAG_DEPLOY: u8 = 0;
 const STANCE_TAG_DEPLOYED: u8 = 1;
 const STANCE_TAG_UNDEPLOY: u8 = 2;
+/// Idle fidget cache slots (finite anim only; distinct from brace tags).
+const IDLE_TAG_1: u8 = 1;
+const IDLE_TAG_2: u8 = 2;
 
 /// Resolve infantry stance into a cache tag without putting `elapsed` in the key.
 ///
@@ -1412,12 +1436,13 @@ fn stance_cache_parts(
 }
 
 /// Write a normalized ordinary-sprite key into `buf` (clears first; no ID truncation).
-/// `stance_tag` is `(slot, anim)` with anim already bounded to the sequence length.
+/// `stance_tag` / `idle_tag` are `(slot, anim)` with anim already bounded to the sequence.
 fn write_sprite_cache_key(
     buf: &mut String,
     type_id: &str,
     pose: SpritePose,
     stance_tag: Option<(u8, usize)>,
+    idle_tag: Option<(u8, usize)>,
 ) {
     buf.clear();
     let id_start = buf.len();
@@ -1425,8 +1450,11 @@ fn write_sprite_cache_key(
     buf[id_start..].make_ascii_uppercase();
     let face = pose.facing % FACINGS;
     let frame = pose.frame;
-    let panic_slot =
-        stance_tag.is_none() && pose.kind == KIND_INFANTRY && pose.panicked && frame > 0;
+    let panic_slot = stance_tag.is_none()
+        && idle_tag.is_none()
+        && pose.kind == KIND_INFANTRY
+        && pose.panicked
+        && frame > 0;
     let panic_tag = if panic_slot { "|P" } else { "" };
     let _ = write!(buf, "|{}|{}|{}|{}", pose.kind, pose.side, face, frame);
     match (pose.chassis_yaw32, pose.turret_yaw32) {
@@ -1459,6 +1487,16 @@ fn write_sprite_cache_key(
             }
             STANCE_TAG_UNDEPLOY => {
                 let _ = write!(buf, "|U{}", anim);
+            }
+            _ => {}
+        }
+    } else if let Some((slot, anim)) = idle_tag {
+        match slot {
+            IDLE_TAG_1 => {
+                let _ = write!(buf, "|A{}", anim);
+            }
+            IDLE_TAG_2 => {
+                let _ = write!(buf, "|B{}", anim);
             }
             _ => {}
         }
@@ -1499,33 +1537,44 @@ fn stance_draw(stance: InfantryStance, deploy: Seq, deployed: Seq, undeploy: Seq
     StanceDraw::Ordinary
 }
 
-/// Infantry still / move / brace sequence pick (ground Ready / Walk / Panic / Deploy*).
+/// Infantry still / move / brace / idle sequence pick (ground Ready / Walk / Panic / Deploy* / Idle*).
 ///
-/// Order matches move-branch of findSequence for non-prone ground when stance is idle:
-/// still → Ready; moving + panicked with authored Panic → Panic; else Walk; else Ready.
-/// Brace: Deploy then Deployed while `deployed`; Undeploy then Ready/Walk/Panic when not.
-/// Facing remap stays inside [`sequence_frame`] once (no second reverse).
-/// Returns `(seq, anim, used_panic)`.
+/// Priority: brace Deploy/Deployed/Undeploy; then move Panic/Walk; then standing Idle1/2;
+/// else Ready. Missing idle art stays Ready. Facing remap stays inside [`sequence_frame`]
+/// once (no second reverse). Returns `(seq, anim, used_panic, only_facing_shp)`.
 fn pick_infantry_draw(
     seqs: InfantrySeqs,
     frame: u32,
     panicked: bool,
     stance: Option<InfantryStance>,
-) -> (Seq, usize, bool) {
+    idle: Option<(u32, u32)>,
+    idle_period: u32,
+) -> (Seq, usize, bool, Option<u8>) {
     if let Some(st) = stance {
         match stance_draw(st, seqs.deploy, seqs.deployed, seqs.undeploy) {
-            StanceDraw::Deploy(anim) => return (seqs.deploy, anim, false),
-            StanceDraw::Deployed(anim) => return (seqs.deployed, anim, false),
-            StanceDraw::Undeploy(anim) => return (seqs.undeploy, anim, false),
+            StanceDraw::Deploy(anim) => return (seqs.deploy, anim, false, None),
+            StanceDraw::Deployed(anim) => return (seqs.deployed, anim, false, None),
+            StanceDraw::Undeploy(anim) => return (seqs.undeploy, anim, false, None),
             StanceDraw::Ordinary => {
                 // Still marked deployed but no Deployed sheet → real static Ready.
                 if st.deployed {
-                    return (seqs.ready, 0, false);
+                    return (seqs.ready, 0, false, None);
                 }
             }
         }
     }
-    pick_infantry_seq(seqs.ready, seqs.walk, seqs.panic, frame, panicked)
+    if frame > 0 {
+        let (seq, anim, used) = pick_infantry_seq(seqs.ready, seqs.walk, seqs.panic, frame, panicked);
+        return (seq, anim, used, None);
+    }
+    if let Some((unit_id, still)) = idle {
+        if let Some((_, seq, anim, face)) =
+            pick_idle_fidget(seqs, unit_id, still, idle_period)
+        {
+            return (seq, anim, false, face);
+        }
+    }
+    (seqs.ready, 0, false, None)
 }
 
 /// Infantry still / move sequence pick (ground Ready / Walk / Panic).
@@ -1553,6 +1602,199 @@ fn pick_infantry_seq(
         return (walk, anim, false);
     }
     (ready, 0, false)
+}
+
+/// Standing Idle1/Idle2 after the idle-action cooldown; missing slots → `None` (Ready).
+///
+/// Period uses unit id as a stable substitute for the per-reset random in
+/// `IdleActionFrequency * (1 − rand/2)`. Half of cycles skip the anim (turn-only branch).
+/// Frame pace is [`IDLE_TICKS_PER_FRAME`]. TODO(compat): per-cycle random cooldown and
+/// live facing turns are not modelled from still ticks alone.
+/// Returns `(cache_slot, seq, anim, only_facing_shp)`.
+fn pick_idle_fidget(
+    seqs: InfantrySeqs,
+    unit_id: u32,
+    still: u32,
+    period_full: u32,
+) -> Option<(u8, Seq, usize, Option<u8>)> {
+    let (n, slots) = idle_available(seqs);
+    if n == 0 {
+        return None;
+    }
+    let cooldown = idle_cooldown_ticks(unit_id, period_full);
+    if cooldown == 0 || still < cooldown {
+        return None;
+    }
+    let cycle = still / cooldown;
+    let into = still % cooldown;
+    if !idle_cycle_plays(unit_id, cycle) {
+        return None;
+    }
+    let i = (unit_id.wrapping_add(cycle / 2) as usize) % n;
+    let (tag, seq, face) = slots[i];
+    let duration = (seq.frames as u32).saturating_mul(IDLE_TICKS_PER_FRAME);
+    if into >= duration || seq.frames == 0 {
+        return None;
+    }
+    let anim = (into / IDLE_TICKS_PER_FRAME) as usize % seq.frames;
+    Some((tag, seq, anim, face))
+}
+
+fn idle_available(seqs: InfantrySeqs) -> (usize, [(u8, Seq, Option<u8>); 2]) {
+    let mut slots = [(0u8, empty_seq(), None), (0u8, empty_seq(), None)];
+    let mut n = 0usize;
+    if seqs.idle1.frames > 0 {
+        slots[n] = (IDLE_TAG_1, seqs.idle1, seqs.idle1_facing);
+        n += 1;
+    }
+    if seqs.idle2.frames > 0 {
+        slots[n] = (IDLE_TAG_2, seqs.idle2, seqs.idle2_facing);
+        n += 1;
+    }
+    (n, slots)
+}
+
+fn idle_cycle_plays(unit_id: u32, cycle: u32) -> bool {
+    unit_id
+        .wrapping_mul(2654435761)
+        .wrapping_add(cycle.wrapping_mul(1597334677))
+        % 2
+        == 0
+}
+
+fn idle_cooldown_ticks(unit_id: u32, period_full: u32) -> u32 {
+    let full = period_full.max(1);
+    // random ∈ [0,1) via unit_id → reduce up to half the period.
+    let reduce = full.saturating_mul(unit_id % 1000) / 2000;
+    full.saturating_sub(reduce).max(1)
+}
+
+/// Minutes×900 ticks at random=0 from `[AudioVisual] IdleActionFrequency`.
+fn idle_action_period_ticks(rules: &Ini) -> u32 {
+    let raw = rules
+        .get("AudioVisual", "IdleActionFrequency")
+        .or_else(|| rules.get("AudioVisual", "idleActionFrequency"))
+        .unwrap_or("0.15");
+    let milli = parse_positive_thousandths(raw).unwrap_or(IDLE_ACTION_FREQ_MILLI_DEFAULT);
+    // milli/1000 minutes × 60 s × ticks/s
+    (milli
+        .saturating_mul(60)
+        .saturating_mul(TICKS_PER_SECOND)
+        / 1000)
+        .max(1)
+}
+
+fn parse_positive_thousandths(raw: &str) -> Option<u32> {
+    let s = raw.trim();
+    if s.is_empty() || s.starts_with('-') {
+        return None;
+    }
+    if let Some(dot) = s.find('.') {
+        let whole = if dot == 0 {
+            0u32
+        } else {
+            s[..dot].parse().ok()?
+        };
+        let frac = &s[dot + 1..];
+        let mut millis = 0u32;
+        for (i, c) in frac.chars().take(3).enumerate() {
+            let d = c.to_digit(10)?;
+            millis = millis.saturating_add(d * 10u32.pow((2 - i) as u32));
+        }
+        Some(whole.saturating_mul(1000).saturating_add(millis))
+    } else {
+        let whole: u32 = s.parse().ok()?;
+        Some(whole.saturating_mul(1000))
+    }
+}
+
+/// Sequence field 4 direction letter → SHP facing index (N/E/S/W).
+fn only_facing_from_token(token: &str) -> Option<u8> {
+    match token.trim().as_bytes() {
+        b"E" | b"e" => Some(5),
+        b"S" | b"s" => Some(3),
+        b"W" | b"w" => Some(1),
+        b"N" | b"n" => Some(7),
+        _ => None,
+    }
+}
+
+/// Inverse of [`infantry_shp_facing`] for Idle onlyFacing locks.
+fn shp_facing_to_map(shp: u8) -> u8 {
+    (7u8.wrapping_sub(shp % FACINGS)) % FACINGS
+}
+
+/// Resolve standing Idle1/2 into `(slot, anim, only_facing)` without putting still ticks in the key.
+fn infantry_idle_cache_tag(
+    art: &mut Art,
+    lib: &Library,
+    type_id: &str,
+    pose: SpritePose,
+) -> Option<(u8, usize, Option<u8>)> {
+    if pose.kind != KIND_INFANTRY || pose.frame > 0 {
+        return None;
+    }
+    let (unit_id, still) = pose.idle?;
+    let (idle1, idle2, face1, face2) = match infantry_idle_seqs_from_types(art, type_id) {
+        TypesIdleHit::Hit(a, b, f1, f2) => (a, b, f1, f2),
+        TypesIdleHit::Negative => return None,
+        TypesIdleHit::Miss => {
+            let type_art = art.resolve_type(lib, type_id, pose.kind)?;
+            match &type_art.kind {
+                TypeKind::Infantry {
+                    idle1,
+                    idle2,
+                    idle1_facing,
+                    idle2_facing,
+                    ..
+                } => (*idle1, *idle2, *idle1_facing, *idle2_facing),
+                _ => return None,
+            }
+        }
+    };
+    let seqs = InfantrySeqs {
+        ready: empty_seq(),
+        walk: empty_seq(),
+        panic: empty_seq(),
+        deploy: empty_seq(),
+        deployed: empty_seq(),
+        undeploy: empty_seq(),
+        idle1,
+        idle2,
+        idle1_facing: face1,
+        idle2_facing: face2,
+    };
+    let (tag, _seq, anim, face) =
+        pick_idle_fidget(seqs, unit_id, still, art.idle_action_ticks)?;
+    Some((tag, anim, face))
+}
+
+/// Result of a no-alloc `types` lookup for Idle1 / Idle2.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TypesIdleHit {
+    Hit(Seq, Seq, Option<u8>, Option<u8>),
+    Negative,
+    Miss,
+}
+
+fn infantry_idle_seqs_from_types(art: &mut Art, type_id: &str) -> TypesIdleHit {
+    art.key_buf.clear();
+    art.key_buf.push_str(type_id.trim());
+    art.key_buf.make_ascii_uppercase();
+    match art.types.get(art.key_buf.as_str()) {
+        Some(None) => TypesIdleHit::Negative,
+        Some(Some(type_art)) => match &type_art.kind {
+            TypeKind::Infantry {
+                idle1,
+                idle2,
+                idle1_facing,
+                idle2_facing,
+                ..
+            } => TypesIdleHit::Hit(*idle1, *idle2, *idle1_facing, *idle2_facing),
+            _ => TypesIdleHit::Negative,
+        },
+        None => TypesIdleHit::Miss,
+    }
 }
 
 /// Map facing 0 = north (−Y), clockwise → infantry SHP facing index.
@@ -1923,6 +2165,10 @@ struct InfantrySeqs {
     deploy: Seq,
     deployed: Seq,
     undeploy: Seq,
+    idle1: Seq,
+    idle2: Seq,
+    idle1_facing: Option<u8>,
+    idle2_facing: Option<u8>,
 }
 
 fn empty_seq() -> Seq {
@@ -1944,11 +2190,15 @@ fn infantry_sequence(art: &Ini, art_name: &str, body_count: usize) -> InfantrySe
         frames: 1,
         facing_mult: 1,
     };
-    // Missing Panic / Deploy* stay empty (frames=0) — never forge from Walk/Ready.
+    // Missing Panic / Deploy* / Idle* stay empty (frames=0) — never forge from Walk/Ready.
     let mut panic = empty_seq();
     let mut deploy = empty_seq();
     let mut deployed = empty_seq();
     let mut undeploy = empty_seq();
+    let mut idle1 = empty_seq();
+    let mut idle2 = empty_seq();
+    let mut idle1_facing = None;
+    let mut idle2_facing = None;
     if let Some(seq_name) = art
         .get(art_name, "Sequence")
         .or_else(|| art.get(art_name, "sequence"))
@@ -1977,6 +2227,16 @@ fn infantry_sequence(art: &Ini, art_name: &str, body_count: usize) -> InfantrySe
             if let Some(raw) = art.get(seq_name, "Undeploy") {
                 undeploy = parse_seq(raw);
             }
+            if let Some(raw) = art.get(seq_name, "Idle1") {
+                let (seq, face) = parse_seq_facing(raw);
+                idle1 = seq;
+                idle1_facing = face;
+            }
+            if let Some(raw) = art.get(seq_name, "Idle2") {
+                let (seq, face) = parse_seq_facing(raw);
+                idle2 = seq;
+                idle2_facing = face;
+            }
         }
     }
     InfantrySeqs {
@@ -1986,6 +2246,10 @@ fn infantry_sequence(art: &Ini, art_name: &str, body_count: usize) -> InfantrySe
         deploy: clamp_seq(deploy, body_count),
         deployed: clamp_seq(deployed, body_count),
         undeploy: clamp_seq(undeploy, body_count),
+        idle1: clamp_seq(idle1, body_count),
+        idle2: clamp_seq(idle2, body_count),
+        idle1_facing,
+        idle2_facing,
     }
 }
 
@@ -2010,6 +2274,10 @@ fn vehicle_shp_sequence(art: &Ini, art_name: &str, body_count: usize) -> (usize,
 }
 
 fn parse_seq(raw: &str) -> Seq {
+    parse_seq_facing(raw).0
+}
+
+fn parse_seq_facing(raw: &str) -> (Seq, Option<u8>) {
     let parts: Vec<&str> = raw.split(',').map(|p| p.trim()).collect();
     let start = parts
         .first()
@@ -2026,11 +2294,15 @@ fn parse_seq(raw: &str) -> Seq {
         .and_then(|s| s.parse::<i32>().ok())
         .unwrap_or(0)
         .max(0) as usize;
-    Seq {
-        start,
-        frames,
-        facing_mult,
-    }
+    let only_facing = parts.get(3).copied().and_then(only_facing_from_token);
+    (
+        Seq {
+            start,
+            frames,
+            facing_mult,
+        },
+        only_facing,
+    )
 }
 
 fn clamp_seq(seq: Seq, body_count: usize) -> Seq {
@@ -2248,6 +2520,7 @@ mod tests {
             chassis_yaw32,
             panicked,
             stance: None,
+            idle: None,
         }
     }
 
@@ -2266,6 +2539,7 @@ mod tests {
             chassis_yaw32: None,
             panicked,
             stance,
+            idle: None,
         }
     }
 
@@ -2301,6 +2575,18 @@ mod tests {
                 frames: 5,
                 facing_mult: 5,
             },
+            idle1: Seq {
+                start: 0,
+                frames: 0,
+                facing_mult: 0,
+            },
+            idle2: Seq {
+                start: 0,
+                frames: 0,
+                facing_mult: 0,
+            },
+            idle1_facing: None,
+            idle2_facing: None,
         }
     }
 
@@ -2366,7 +2652,7 @@ mod tests {
         let pose = cache_pose(1, 0, 0, 0, None, None, false);
         let mut buf = String::new();
         let long = format!("{}{}", "ab", "c".repeat(400));
-        write_sprite_cache_key(&mut buf, &long, pose, None);
+        write_sprite_cache_key(&mut buf, &long, pose, None, None);
         let first = buf.clone();
         let cap_after_long = buf.capacity();
         assert!(
@@ -2375,11 +2661,11 @@ mod tests {
         );
         assert!(first.contains("|1|0|0|0"));
         // Second write of the same key reuses capacity (hit-path scratch).
-        write_sprite_cache_key(&mut buf, &long, pose, None);
+        write_sprite_cache_key(&mut buf, &long, pose, None, None);
         assert_eq!(buf, first);
         assert!(buf.capacity() >= cap_after_long);
         // Case fold matches owned helper; mixed case collapses.
-        write_sprite_cache_key(&mut buf, "mtnk", pose, None);
+        write_sprite_cache_key(&mut buf, "mtnk", pose, None, None);
         assert_eq!(buf, sprite_cache_key("MTNK", pose));
         assert_eq!(
             sprite_cache_key("MtNk", pose),
@@ -2391,6 +2677,7 @@ mod tests {
             &mut buf,
             "e1",
             cache_pose(0, 0, 2, 3, None, None, false),
+            None,
             None,
         );
         assert_eq!(buf, "E1|0|0|2|3");
@@ -2494,6 +2781,8 @@ mod tests {
         assert_eq!(seqs.deploy.frames, 0);
         assert_eq!(seqs.deployed.frames, 0);
         assert_eq!(seqs.undeploy.frames, 0);
+        assert_eq!(seqs.idle1.frames, 0);
+        assert_eq!(seqs.idle2.frames, 0);
 
         let no_panic =
             Ini::parse(b"[E1]\nSequence=E1Sequence\n[E1Sequence]\nReady=0,1,1\nWalk=8,6,6\n")
@@ -2548,7 +2837,7 @@ Deploy=100,4,4\nDeployed=140,3,3\nUndeploy=160,5,5\n",
     fn pick_infantry_deploy_transition_end_and_deployed_loop() {
         let seqs = sample_brace_seqs();
         // elapsed=0 → first Deploy frame.
-        let (seq, anim, used) = pick_infantry_draw(
+        let (seq, anim, used, _) = pick_infantry_draw(
             seqs,
             0,
             false,
@@ -2556,12 +2845,14 @@ Deploy=100,4,4\nDeployed=140,3,3\nUndeploy=160,5,5\n",
                 deployed: true,
                 elapsed: 0,
             }),
+            None,
+            135,
         );
         assert!(!used);
         assert_eq!(seq.start, 100);
         assert_eq!(anim, 0);
         // Last Deploy frame.
-        let (seq, anim, _) = pick_infantry_draw(
+        let (seq, anim, _, _) = pick_infantry_draw(
             seqs,
             0,
             false,
@@ -2569,11 +2860,13 @@ Deploy=100,4,4\nDeployed=140,3,3\nUndeploy=160,5,5\n",
                 deployed: true,
                 elapsed: 3,
             }),
+            None,
+            135,
         );
         assert_eq!(seq.start, 100);
         assert_eq!(anim, 3);
         // Complete → Deployed at two ticks per frame.
-        let (seq, anim, _) = pick_infantry_draw(
+        let (seq, anim, _, _) = pick_infantry_draw(
             seqs,
             0,
             false,
@@ -2581,10 +2874,12 @@ Deploy=100,4,4\nDeployed=140,3,3\nUndeploy=160,5,5\n",
                 deployed: true,
                 elapsed: 4,
             }),
+            None,
+            135,
         );
         assert_eq!(seq.start, 140);
         assert_eq!(anim, 0);
-        let (seq, anim, _) = pick_infantry_draw(
+        let (seq, anim, _, _) = pick_infantry_draw(
             seqs,
             0,
             false,
@@ -2592,10 +2887,12 @@ Deploy=100,4,4\nDeployed=140,3,3\nUndeploy=160,5,5\n",
                 deployed: true,
                 elapsed: 5,
             }),
+            None,
+            135,
         );
         assert_eq!(seq.start, 140);
         assert_eq!(anim, 0);
-        let (seq, anim, _) = pick_infantry_draw(
+        let (seq, anim, _, _) = pick_infantry_draw(
             seqs,
             0,
             false,
@@ -2603,11 +2900,13 @@ Deploy=100,4,4\nDeployed=140,3,3\nUndeploy=160,5,5\n",
                 deployed: true,
                 elapsed: 6,
             }),
+            None,
+            135,
         );
         assert_eq!(seq.start, 140);
         assert_eq!(anim, 1);
         // Absurd elapsed still bounded by Deployed length.
-        let (seq, anim, _) = pick_infantry_draw(
+        let (seq, anim, _, _) = pick_infantry_draw(
             seqs,
             0,
             false,
@@ -2615,6 +2914,8 @@ Deploy=100,4,4\nDeployed=140,3,3\nUndeploy=160,5,5\n",
                 deployed: true,
                 elapsed: u32::MAX,
             }),
+            None,
+            135,
         );
         assert_eq!(seq.start, 140);
         assert!(anim < 3);
@@ -2629,7 +2930,7 @@ Deploy=100,4,4\nDeployed=140,3,3\nUndeploy=160,5,5\n",
     fn pick_infantry_undeploy_restore_and_missing_slots() {
         let seqs = sample_brace_seqs();
         // Undeploy mid-transition.
-        let (seq, anim, used) = pick_infantry_draw(
+        let (seq, anim, used, _) = pick_infantry_draw(
             seqs,
             0,
             false,
@@ -2637,12 +2938,14 @@ Deploy=100,4,4\nDeployed=140,3,3\nUndeploy=160,5,5\n",
                 deployed: false,
                 elapsed: 2,
             }),
+            None,
+            135,
         );
         assert!(!used);
         assert_eq!(seq.start, 160);
         assert_eq!(anim, 2);
         // Complete Undeploy → Ready (still).
-        let (seq, anim, used) = pick_infantry_draw(
+        let (seq, anim, used, _) = pick_infantry_draw(
             seqs,
             0,
             false,
@@ -2650,12 +2953,14 @@ Deploy=100,4,4\nDeployed=140,3,3\nUndeploy=160,5,5\n",
                 deployed: false,
                 elapsed: 5,
             }),
+            None,
+            135,
         );
         assert!(!used);
         assert_eq!(seq.start, 0);
         assert_eq!(anim, 0);
         // After Undeploy, walk + panic restore.
-        let (seq, anim, used) = pick_infantry_draw(
+        let (seq, anim, used, _) = pick_infantry_draw(
             seqs,
             3,
             true,
@@ -2663,6 +2968,8 @@ Deploy=100,4,4\nDeployed=140,3,3\nUndeploy=160,5,5\n",
                 deployed: false,
                 elapsed: 20,
             }),
+            None,
+            135,
         );
         assert!(used);
         assert_eq!(seq.start, 56);
@@ -2670,7 +2977,7 @@ Deploy=100,4,4\nDeployed=140,3,3\nUndeploy=160,5,5\n",
         // Missing Deploy → jump straight to Deployed.
         let mut no_deploy = seqs;
         no_deploy.deploy = empty_seq();
-        let (seq, anim, _) = pick_infantry_draw(
+        let (seq, anim, _, _) = pick_infantry_draw(
             no_deploy,
             0,
             false,
@@ -2678,13 +2985,15 @@ Deploy=100,4,4\nDeployed=140,3,3\nUndeploy=160,5,5\n",
                 deployed: true,
                 elapsed: 0,
             }),
+            None,
+            135,
         );
         assert_eq!(seq.start, 140);
         assert_eq!(anim, 0);
         // Missing Deployed → Ready static fallback (even if a walk frame is posed).
         let mut no_deployed = seqs;
         no_deployed.deployed = empty_seq();
-        let (seq, anim, _) = pick_infantry_draw(
+        let (seq, anim, _, _) = pick_infantry_draw(
             no_deployed,
             3,
             true,
@@ -2692,6 +3001,8 @@ Deploy=100,4,4\nDeployed=140,3,3\nUndeploy=160,5,5\n",
                 deployed: true,
                 elapsed: 10,
             }),
+            None,
+            135,
         );
         assert_eq!(seq.start, 0);
         assert_eq!(anim, 0);
@@ -2711,7 +3022,7 @@ Deploy=100,4,4\nDeployed=140,3,3\nUndeploy=160,5,5\n",
         // Missing Undeploy → immediate Ready/Walk.
         let mut no_undeploy = seqs;
         no_undeploy.undeploy = empty_seq();
-        let (seq, anim, _) = pick_infantry_draw(
+        let (seq, anim, _, _) = pick_infantry_draw(
             no_undeploy,
             2,
             false,
@@ -2719,11 +3030,13 @@ Deploy=100,4,4\nDeployed=140,3,3\nUndeploy=160,5,5\n",
                 deployed: false,
                 elapsed: 0,
             }),
+            None,
+            135,
         );
         assert_eq!(seq.start, 8);
         assert_eq!(anim, 1);
         // No stance → original fast path.
-        let (seq, anim, used) = pick_infantry_draw(seqs, 0, false, None);
+        let (seq, anim, used, _) = pick_infantry_draw(seqs, 0, false, None, None, 135);
         assert!(!used);
         assert_eq!(seq.start, 0);
         assert_eq!(anim, 0);
@@ -2873,6 +3186,10 @@ Deploy=100,4,4\nDeployed=140,3,3\nUndeploy=160,5,5\n",
                     deploy: seqs.deploy,
                     deployed: seqs.deployed,
                     undeploy: seqs.undeploy,
+                    idle1: seqs.idle1,
+                    idle2: seqs.idle2,
+                    idle1_facing: seqs.idle1_facing,
+                    idle2_facing: seqs.idle2_facing,
                 },
             }),
         );
@@ -2903,7 +3220,7 @@ Deploy=100,4,4\nDeployed=140,3,3\nUndeploy=160,5,5\n",
             assert_eq!(tag, Some((STANCE_TAG_DEPLOY, 1)));
             // key_buf holds normalized id after lookup; sprite writer clears and reuses it.
             assert_eq!(art.key_buf, "E1");
-            write_sprite_cache_key(&mut art.key_buf, id, deploy_pose, tag);
+            write_sprite_cache_key(&mut art.key_buf, id, deploy_pose, tag, None);
             assert!(art.key_buf.starts_with("E1|"));
             assert!(art.key_buf.ends_with("|D1"));
         }
@@ -2924,7 +3241,7 @@ Deploy=100,4,4\nDeployed=140,3,3\nUndeploy=160,5,5\n",
             TypesBraceHit::Miss
         );
         // Finite Deploy frames then Deployed loop; Undeploy end → Ready ordinary.
-        let (seq, anim, _) = pick_infantry_draw(
+        let (seq, anim, _, _) = pick_infantry_draw(
             seqs,
             0,
             false,
@@ -2932,9 +3249,11 @@ Deploy=100,4,4\nDeployed=140,3,3\nUndeploy=160,5,5\n",
                 deployed: true,
                 elapsed: 0,
             }),
+            None,
+            135,
         );
         assert_eq!((seq.start, anim), (100, 0));
-        let (seq, anim, _) = pick_infantry_draw(
+        let (seq, anim, _, _) = pick_infantry_draw(
             seqs,
             0,
             false,
@@ -2942,9 +3261,11 @@ Deploy=100,4,4\nDeployed=140,3,3\nUndeploy=160,5,5\n",
                 deployed: true,
                 elapsed: 4,
             }),
+            None,
+            135,
         );
         assert_eq!((seq.start, anim), (140, 0));
-        let (seq, anim, used) = pick_infantry_draw(
+        let (seq, anim, used, _) = pick_infantry_draw(
             seqs,
             0,
             false,
@@ -2952,6 +3273,8 @@ Deploy=100,4,4\nDeployed=140,3,3\nUndeploy=160,5,5\n",
                 deployed: false,
                 elapsed: 5,
             }),
+            None,
+            135,
         );
         assert!(!used);
         assert_eq!((seq.start, anim), (0, 0), "retract done → Ready");
@@ -2970,7 +3293,7 @@ Deploy=100,4,4\nDeployed=140,3,3\nUndeploy=160,5,5\n",
         // Missing Deployed → Ready fallback matches empty-seq pick.
         let mut missing = seqs;
         missing.deployed = empty_seq();
-        let (seq, anim, _) = pick_infantry_draw(
+        let (seq, anim, _, _) = pick_infantry_draw(
             missing,
             2,
             true,
@@ -2978,6 +3301,8 @@ Deploy=100,4,4\nDeployed=140,3,3\nUndeploy=160,5,5\n",
                 deployed: true,
                 elapsed: 9,
             }),
+            None,
+            135,
         );
         assert_eq!((seq.start, anim), (0, 0));
         assert_eq!(
@@ -3006,7 +3331,7 @@ Deploy=300,15,0\nDeployed=292,1,1\nUndeploy=276,2,2\n",
         assert_eq!(seqs.deploy, parse_seq("300,15,0"));
         assert_eq!(seqs.deployed, parse_seq("292,1,1"));
         assert_eq!(seqs.undeploy, parse_seq("276,2,2"));
-        let (seq, anim, _) = pick_infantry_draw(
+        let (seq, anim, _, _) = pick_infantry_draw(
             seqs,
             0,
             false,
@@ -3014,10 +3339,12 @@ Deploy=300,15,0\nDeployed=292,1,1\nUndeploy=276,2,2\n",
                 deployed: true,
                 elapsed: 0,
             }),
+            None,
+            135,
         );
         assert_eq!(seq.start, 300);
         assert_eq!(anim, 0);
-        let (seq, anim, _) = pick_infantry_draw(
+        let (seq, anim, _, _) = pick_infantry_draw(
             seqs,
             0,
             false,
@@ -3025,10 +3352,12 @@ Deploy=300,15,0\nDeployed=292,1,1\nUndeploy=276,2,2\n",
                 deployed: true,
                 elapsed: 15,
             }),
+            None,
+            135,
         );
         assert_eq!(seq.start, 292);
         assert_eq!(anim, 0);
-        let (seq, anim, _) = pick_infantry_draw(
+        let (seq, anim, _, _) = pick_infantry_draw(
             seqs,
             0,
             false,
@@ -3036,10 +3365,12 @@ Deploy=300,15,0\nDeployed=292,1,1\nUndeploy=276,2,2\n",
                 deployed: false,
                 elapsed: 1,
             }),
+            None,
+            135,
         );
         assert_eq!(seq.start, 276);
         assert_eq!(anim, 1);
-        let (seq, anim, _) = pick_infantry_draw(
+        let (seq, anim, _, _) = pick_infantry_draw(
             seqs,
             0,
             false,
@@ -3047,6 +3378,8 @@ Deploy=300,15,0\nDeployed=292,1,1\nUndeploy=276,2,2\n",
                 deployed: false,
                 elapsed: 2,
             }),
+            None,
+            135,
         );
         assert_eq!(seq.start, 0);
         assert_eq!(anim, 0);
@@ -3125,6 +3458,170 @@ Deploy=300,15,0\nDeployed=292,1,1\nUndeploy=276,2,2\n",
     }
 
     #[test]
+    fn infantry_sequence_reads_idle_slots_and_facing_letters() {
+        let art = Ini::parse(
+            b"[GI]\nSequence=GISequence\n[GISequence]\nReady=0,1,1\nWalk=8,6,6\n\
+Idle1=56,15,0,W\nIdle2=71,14,0,E\n",
+        )
+        .expect("ini");
+        let seqs = infantry_sequence(&art, "GI", 512);
+        assert_eq!(seqs.idle1.start, 56);
+        assert_eq!(seqs.idle1.frames, 15);
+        assert_eq!(seqs.idle1.facing_mult, 0);
+        assert_eq!(seqs.idle1_facing, Some(1)); // W
+        assert_eq!(seqs.idle2.start, 71);
+        assert_eq!(seqs.idle2.frames, 14);
+        assert_eq!(seqs.idle2_facing, Some(5)); // E
+        // Missing Idle* stay empty — no Ready forge.
+        let bare =
+            Ini::parse(b"[E1]\nSequence=E1Sequence\n[E1Sequence]\nReady=0,1,1\nWalk=8,6,6\n")
+                .expect("ini");
+        let seqs = infantry_sequence(&bare, "E1", 128);
+        assert_eq!(seqs.idle1.frames, 0);
+        assert_eq!(seqs.idle2.frames, 0);
+        assert_eq!(seqs.idle1_facing, None);
+        // Only Idle2 authored → Idle1 empty, Idle2 kept.
+        let one = Ini::parse(
+            b"[E1]\nSequence=E1Sequence\n[E1Sequence]\nReady=0,1,1\nIdle2=40,4,0,N\n",
+        )
+        .expect("ini");
+        let seqs = infantry_sequence(&one, "E1", 128);
+        assert_eq!(seqs.idle1.frames, 0);
+        assert_eq!(seqs.idle2.start, 40);
+        assert_eq!(seqs.idle2.frames, 4);
+        assert_eq!(seqs.idle2_facing, Some(7)); // N
+        assert_eq!(shp_facing_to_map(7), 0);
+        assert_eq!(shp_facing_to_map(5), 2);
+        assert_eq!(shp_facing_to_map(1), 6);
+    }
+
+    #[test]
+    fn pick_infantry_idle_period_interval_priority_and_ready_fallback() {
+        let mut seqs = sample_brace_seqs();
+        seqs.idle1 = Seq {
+            start: 56,
+            frames: 4,
+            facing_mult: 0,
+        };
+        seqs.idle2 = Seq {
+            start: 71,
+            frames: 3,
+            facing_mult: 0,
+        };
+        seqs.idle1_facing = Some(1);
+        seqs.idle2_facing = Some(5);
+        let period = 10u32;
+        // Before first cooldown → Ready.
+        let (seq, anim, _, face) = pick_infantry_draw(seqs, 0, false, None, Some((2, 5)), period);
+        assert_eq!(seq.start, 0);
+        assert_eq!(anim, 0);
+        assert_eq!(face, None);
+        // Find a (unit, still) that lands inside an Idle fidget for this period.
+        let mut hit = None;
+        for unit in 0u32..32 {
+            let cool = idle_cooldown_ticks(unit, period);
+            for still in cool..cool.saturating_add(20) {
+                if let Some((tag, seq, anim, face)) =
+                    pick_idle_fidget(seqs, unit, still, period)
+                {
+                    hit = Some((unit, still, cool, tag, seq, anim, face));
+                    break;
+                }
+            }
+            if hit.is_some() {
+                break;
+            }
+        }
+        let (unit, still, cool, tag, seq, anim, face) = hit.expect("authored idle must fire");
+        assert!(matches!(tag, IDLE_TAG_1 | IDLE_TAG_2));
+        assert!(seq.start == 56 || seq.start == 71);
+        assert_eq!(
+            anim,
+            ((still % cool) / IDLE_TICKS_PER_FRAME) as usize % seq.frames
+        );
+        assert!(face == Some(1) || face == Some(5));
+        // Two ticks share one SHP frame.
+        if let Some((_, seq_a, anim_a, _)) = pick_idle_fidget(seqs, unit, cool, period) {
+            if let Some((_, seq_b, anim_b, _)) = pick_idle_fidget(seqs, unit, cool + 1, period) {
+                assert_eq!(seq_a.start, seq_b.start);
+                assert_eq!(anim_a, anim_b);
+            }
+        }
+        // Walk outranks idle.
+        let (seq, anim, used, face) =
+            pick_infantry_draw(seqs, 3, false, None, Some((unit, still)), period);
+        assert!(!used);
+        assert_eq!(seq.start, 8);
+        assert_eq!(anim, 2);
+        assert_eq!(face, None);
+        // Deploy outranks idle.
+        let (seq, anim, _, face) = pick_infantry_draw(
+            seqs,
+            0,
+            false,
+            Some(InfantryStance {
+                deployed: true,
+                elapsed: 1,
+            }),
+            Some((unit, still)),
+            period,
+        );
+        assert_eq!(seq.start, 100);
+        assert_eq!(anim, 1);
+        assert_eq!(face, None);
+        // Missing Idle* → Ready even with idle pose.
+        let bare = sample_brace_seqs();
+        let (seq, anim, _, face) =
+            pick_infantry_draw(bare, 0, false, None, Some((1, 10_000)), period);
+        assert_eq!(seq.start, 0);
+        assert_eq!(anim, 0);
+        assert_eq!(face, None);
+    }
+
+    #[test]
+    fn idle_cache_keys_use_slot_anim_not_unit_or_still() {
+        let pose_a = SpritePose {
+            kind: KIND_INFANTRY,
+            side: 0,
+            facing: 2,
+            frame: 0,
+            turret_yaw32: None,
+            chassis_yaw32: None,
+            panicked: false,
+            stance: None,
+            idle: Some((7, 100)),
+        };
+        let pose_b = SpritePose {
+            idle: Some((99, 5000)),
+            ..pose_a
+        };
+        // Same resolved Idle1 frame 0 → identical keys regardless of unit/still.
+        let ka = sprite_cache_key_idle("e1", pose_a, Some((IDLE_TAG_1, 0)));
+        let kb = sprite_cache_key_idle("E1", pose_b, Some((IDLE_TAG_1, 0)));
+        assert_eq!(ka, kb);
+        assert!(ka.ends_with("|A0"));
+        assert!(!ka.contains("7"));
+        assert!(!ka.contains("100"));
+        // Idle2 and later anim differ.
+        let k2 = sprite_cache_key_idle("e1", pose_a, Some((IDLE_TAG_2, 0)));
+        let k1b = sprite_cache_key_idle("e1", pose_a, Some((IDLE_TAG_1, 1)));
+        assert_ne!(ka, k2);
+        assert!(k2.ends_with("|B0"));
+        assert_ne!(ka, k1b);
+        // Ready (no idle tag) stays distinct.
+        let ready = sprite_cache_key("e1", pose_a);
+        assert!(!ready.contains("|A"));
+        assert!(!ready.contains("|B"));
+        assert_ne!(ready, ka);
+        // Period parse: 0.15 minutes → 135 ticks at random=0.
+        assert_eq!(idle_action_period_ticks(&Ini::default()), 135);
+        let rules = Ini::parse(b"[AudioVisual]\nIdleActionFrequency=.15\n").expect("ini");
+        assert_eq!(idle_action_period_ticks(&rules), 135);
+        let rules = Ini::parse(b"[AudioVisual]\nIdleActionFrequency=0.2\n").expect("ini");
+        assert_eq!(idle_action_period_ticks(&rules), 180);
+    }
+
+    #[test]
     fn parse_and_clamp_infantry_seq() {
         let s = parse_seq("8,6,1");
         assert_eq!(s.start, 8);
@@ -3199,13 +3696,15 @@ Deploy=300,15,0\nDeployed=292,1,1\nUndeploy=276,2,2\n",
     fn test_art(rules: Ini, art_ini: Ini) -> Art {
         let neutral_rgb = building::light_grey_rgb(&rules);
         Art {
+            charge_frames: Default::default(),
+            idle_action_ticks: idle_action_period_ticks(&rules),
+            shovel: mining::Shovel::default(),
             theater: theater_info("temperate"),
             rules,
             art_ini,
             palette: None,
             player_color: 0,
             seat_colors: [None; 10],
-            map_light_intensity: 1.0,
             pips: crate::pips::Pips::default(),
             neutral_rgb,
             types: HashMap::new(),
@@ -3316,48 +3815,17 @@ Deploy=300,15,0\nDeployed=292,1,1\nUndeploy=276,2,2\n",
     }
 
     #[test]
-    fn shade_top_brighter_than_down() {
-        let light = light_dir_map();
-        let top = shade(0.0, 0.0, 1.0, light, 1.0);
-        let down = shade(0.0, 0.0, -1.0, light, 1.0);
-        assert!(top > down);
-        assert!(top > AMBIENT);
-        // Negative lambert is truncated: downward face stays at ambient floor.
-        assert!((down - AMBIENT).abs() < 1e-5);
-    }
-
-    #[test]
-    fn shade_map_intensity_bright_and_dark() {
-        let light = light_dir_map();
-        let bright = shade(0.0, 0.0, 1.0, light, 1.0);
-        let dim = shade(0.0, 0.0, 1.0, light, 0.95);
-        let dark = shade(0.0, 0.0, 1.0, light, 0.5);
-        assert!(bright > dim);
-        assert!(dim > dark);
-        assert!((bright / dark - 2.0).abs() < 1e-4);
-    }
-
-    #[test]
-    fn set_map_lighting_section_defaults_and_clears_cache() {
-        let mut art = test_art(Ini::default(), Ini::default());
-        seed_cache(&mut art);
-        // No [Lighting]: field defaults Ambient=1 Ground=0.
-        art.set_map_lighting(&Ini::default());
-        assert_eq!(art.map_light_intensity, 1.0);
-        assert!(art.cache.is_empty());
-
-        seed_cache(&mut art);
-        let with_section = Ini::parse(b"[Lighting]\n").expect("ini");
-        art.set_map_lighting(&with_section);
-        // Present section, missing keys → Ambient=1 Ground=0.05.
-        assert!((art.map_light_intensity - 0.95).abs() < 1e-5);
-        assert!(art.cache.is_empty());
-
-        let custom = Ini::parse(b"[Lighting]\nAmbient=0.8\nGround=0.2\n").expect("ini");
-        art.set_map_lighting(&custom);
-        assert!((art.map_light_intensity - 0.6).abs() < 1e-5);
-        // Unit palette is never replaced by map lighting.
-        assert!(art.palette.is_none());
+    fn normals_preserve_bright_faces_for_dynamic_light() {
+        let light=light_dir_map();
+        let top=normal_code(0.0,0.0,1.0,light);
+        let down=normal_code(0.0,0.0,-1.0,light);
+        assert_eq!(down,1);
+        assert!(top>down);
+        assert_eq!(normal_code(light[0],light[1],light[2],light),254);
+        let sample=|value|crate::lighting::BodyLight::from([value;3]).voxel(top)[0];
+        assert!(sample(4096)>sample(3891));
+        assert!(sample(3891)>sample(2048));
+        assert!(sample(4096).abs_diff(sample(2048)*2)<=2);
     }
 
     #[test]

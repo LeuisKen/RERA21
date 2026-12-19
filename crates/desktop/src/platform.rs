@@ -54,11 +54,14 @@ pub fn run(cfg: Config) -> Result<(), String> {
         capture_frames,
         presented: 0,
         frame_ms,
+        sim_ms: Vec::new(),
+        draw_ms: Vec::new(),
         last_frame: Instant::now(),
         started: Instant::now(),
         focused: true,
         dragging: false,
         cursor_physical: None,
+        cursor_hidden: false,
         pointer_logical: None,
         pressed: HashSet::new(),
         modifiers: ModifiersState::empty(),
@@ -91,11 +94,14 @@ struct App {
     capture_frames: HashSet<u32>,
     presented: u32,
     frame_ms: Vec<f64>,
+    sim_ms: Vec<f64>,
+    draw_ms: Vec<f64>,
     last_frame: Instant,
     started: Instant,
     focused: bool,
     dragging: bool,
     cursor_physical: Option<(f64, f64)>,
+    cursor_hidden: bool,
     pointer_logical: Option<(i32, i32)>,
     pressed: HashSet<String>,
     modifiers: ModifiersState,
@@ -119,6 +125,7 @@ enum ScriptKind {
         ctrl: bool,
     },
     Key(String),
+    HeldArrow(String, bool),
     Report,
     /// Save this presented frame beside `--snapshot` as `{stem}-f{frame}.png`.
     Capture,
@@ -141,6 +148,14 @@ impl App {
                 self.fatal = Some(err);
             }
         }
+        let tail = self.frame_ms.len() * 3 / 4;
+        println!(
+            "profile p95_sim_ms={:.3} p95_draw_ms={:.3} tail_p95_ms={:.3} tail_p95_sim_ms={:.3} tail_p95_draw_ms={:.3} p99_ms={:.3} over50={}",
+            percentile_ms(&self.sim_ms, 0.95), percentile_ms(&self.draw_ms, 0.95),
+            percentile_ms(&self.frame_ms[tail..], 0.95),
+            percentile_ms(&self.sim_ms[tail..], 0.95), percentile_ms(&self.draw_ms[tail..], 0.95),
+            percentile_ms(&self.frame_ms, 0.99), self.frame_ms.iter().filter(|&&v| v > 50.0).count()
+        );
         print_run_report(
             self.presented,
             self.surface_w,
@@ -219,6 +234,9 @@ impl App {
                 ScriptKind::Key(key) => {
                     self.game.key(&key);
                 }
+                ScriptKind::HeldArrow(key, down) => {
+                    if down { self.pressed.insert(key); } else { self.pressed.remove(&key); }
+                }
                 ScriptKind::Report => {
                     // `presented` is the zero-based frame about to be drawn.
                     let elapsed_ms = self.started.elapsed().as_secs_f64() * 1000.0;
@@ -254,7 +272,17 @@ impl App {
         self.last_frame = now;
 
         self.apply_script_for_frame();
+        let held = |name: &str| i32::from(self.pressed.contains(name));
+        self.game.set_scroll_keys((
+            held("ArrowRight") - held("ArrowLeft"),
+            held("ArrowDown") - held("ArrowUp"),
+        ));
         self.game.frame(dt_ms, &mut self.canvas);
+        let pos = if self.live_input() {
+            self.cursor_physical.filter(|_|self.focused).and_then(|(x,y)|logical(self.surface_w,self.surface_h,x,y))
+        } else { self.pointer_logical };
+        let painted=pos.is_some_and(|p|self.game.draw_pointer(&mut self.canvas,p,wall_ms));
+        self.set_cursor_hidden(painted && self.live_input());
 
         let Some(presenter) = self.presenter.as_mut() else {
             return;
@@ -273,6 +301,8 @@ impl App {
         // Bound samples to `--frames` only; normal play never accumulates.
         if self.measuring() {
             self.frame_ms.push(wall_ms);
+            self.sim_ms.push(self.game.timing_ms.0);
+            self.draw_ms.push(self.game.timing_ms.1);
         }
         self.presented = self.presented.saturating_add(1);
 
@@ -289,6 +319,15 @@ impl App {
         if let Some(limit) = self.frames_limit {
             if self.presented >= limit {
                 self.finish_frames(event_loop);
+            }
+        }
+    }
+
+    fn set_cursor_hidden(&mut self, hidden: bool) {
+        if self.cursor_hidden != hidden {
+            if let Some(window) = &self.window {
+                window.set_cursor_visible(!hidden);
+                self.cursor_hidden = hidden;
             }
         }
     }
@@ -365,11 +404,13 @@ impl App {
         };
         match event.state {
             ElementState::Pressed => {
-                let arrow = name.starts_with("Arrow");
-                if event.repeat && !arrow {
+                if event.repeat {
                     return;
                 }
-                self.pressed.insert(name.clone());
+                if name.starts_with("Arrow") {
+                    self.pressed.insert(name);
+                    return;
+                }
                 // Digit chords become Ctrl+/Shift+ literals for Input::key / scripts.
                 let key = battle_key_name(&name, self.modifiers);
                 self.game.key(&key);
@@ -472,6 +513,7 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::Focused(focused) => {
+                if !focused {self.set_cursor_hidden(false);}
                 if self.measuring() {
                     // Script / `--frames` runs keep wall time; do not clear
                     // script-owned drag/keys when the OS steals focus.
@@ -502,6 +544,7 @@ impl ApplicationHandler for App {
                 self.on_cursor(position.x, position.y);
             }
             WindowEvent::CursorLeft { .. } => {
+                self.set_cursor_hidden(false);
                 self.cursor_physical = None;
                 if self.live_input() && self.dragging {
                     self.cancel_drag();
@@ -766,6 +809,13 @@ fn parse_script_line(line: &str) -> Result<ScriptEvent, String> {
                 frame,
                 kind: ScriptKind::Capture,
             })
+        }
+        "hold" | "release" => {
+            let key = parts.next().ok_or_else(|| "expected arrow key".to_string())?;
+            if !matches!(key, "ArrowLeft" | "ArrowRight" | "ArrowUp" | "ArrowDown") || parts.next().is_some() {
+                return Err("expected one arrow key".into());
+            }
+            Ok(ScriptEvent { frame, kind: ScriptKind::HeldArrow(key.to_owned(), action == "hold") })
         }
         "key" => {
             let key = parts

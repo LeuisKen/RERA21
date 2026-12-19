@@ -2,10 +2,18 @@
 //! Orthogonal cells cost 256 leptons; diagonal cells cost 362.
 //! `scale == 0` keeps legacy kind / spec move periods.
 //! Campaign script Panic / Unpanic doubles infantry pace once on the scaled path.
+//! Drive facing holds (bound hull not yet facing the next cell) are queried here;
+//! [`Battle::prepare_drive_step`] owns starting the TurnTask.
+//! Compact locomotor runtime (`kind` / `zone` / `carry` / `pace` / `flags`) is owned
+//! here so nested [`loco`] can bind without a separate Agent field or `battle.rs` edit.
+
+#[path = "locomotion.rs"]
+pub(super) mod loco;
 
 use super::{Battle, KIND_INFANTRY};
 
-/// Per-agent scaled stride state. `scale == 0` means legacy move periods.
+/// Per-agent scaled stride + compact locomotor runtime.
+/// `scale == 0` means legacy move periods.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Motion {
     /// Movement scale; 0 disables scaled strides.
@@ -16,6 +24,29 @@ pub(super) struct Motion {
     pub rem: u16,
     /// Last successful step interval while cooling down.
     pub stride: u16,
+    /// [`super::locomotion::LocomotorKind`] as `u8` (Foot = 0).
+    pub kind: u8,
+    /// [`super::locomotion::MoveZone`] as `u8` (Ground = 0).
+    pub zone: u8,
+    /// Kind-dependent: drive/hover carry-over leptons, chrono warp ticks left,
+    /// missile altitude, or jumpjet horizontal speed.
+    pub carry: u16,
+    /// Kind-dependent current speed (drive/hover/jumpjet/missile) in lepton-scale units.
+    pub pace: u16,
+    /// Loco flags: bit0 crusher … bit6 step-pending, bit7 accelerates.
+    pub flags: u8,
+    /// Pre-step cell X when [`loco::FLAG_STEP_PENDING`] is set (see drive hold).
+    pub from_x: i16,
+    /// Pre-step cell Y when [`loco::FLAG_STEP_PENDING`] is set.
+    pub from_y: i16,
+    /// Drive: AccelerationFactor×1000 (default 30). Hover: accel seconds.
+    pub accel: u8,
+    /// Hover: brake seconds. Drive unused (0).
+    pub brake: u8,
+    /// [`loco::WaypointKind`] as `u8`.
+    pub wp: u8,
+    /// Last non-zero tile speed permille (zero-rate fallback; default 0 → treat as 1000).
+    pub last_tile: u16,
 }
 
 /// Unprimed remainder sentinel: next successful step loads `den - 1`.
@@ -37,11 +68,36 @@ impl Battle {
             return false;
         }
         let rem = if scale == 0 { 0 } else { REM_UNPRIMED };
+        let kind = self.agents[i].motion.kind;
+        let zone = self.agents[i].motion.zone;
+        let flags = self.agents[i].motion.flags
+            & !(loco::FLAG_STEP_PENDING)
+            & (loco::FLAG_CRUSHER
+                | loco::FLAG_OMNI_CRUSHER
+                | loco::FLAG_CRUSH_WALLS
+                | loco::FLAG_BALLOON
+                | loco::FLAG_LANDABLE
+                | loco::FLAG_ON_BRIDGE
+                | loco::FLAG_ACCELERATES);
+        let accel = self.agents[i].motion.accel;
+        let brake = self.agents[i].motion.brake;
+        let last_tile = self.agents[i].motion.last_tile;
         self.agents[i].motion = Motion {
             scale,
             panic: false,
             rem,
             stride: 0,
+            kind,
+            zone,
+            carry: 0,
+            pace: 0,
+            flags,
+            from_x: 0,
+            from_y: 0,
+            accel,
+            brake,
+            wp: loco::WaypointKind::None as u8,
+            last_tile,
         };
         self.agents[i].move_cooldown = 0;
         true
@@ -123,33 +179,272 @@ impl Battle {
         stride.saturating_sub(a.move_cooldown)
     }
 
+    /// True when a bound hull does not yet face cell step `(dx,dy)`.
+    /// Unbound bodies never block (legacy snap-on-commit). Used by drive hold and tests.
+    /// Foot / Chrono / Missile skip the hold (see nested loco facing gate).
+    /// Continuous turn: with momentum (`pace > 0`) and a gentle bend (under 90°),
+    /// the step is allowed while the hull keeps turning (Drive curve / Hover lead).
+    ///
+    /// When the step is allowed (`false`), stashes the current cell so
+    /// [`Self::commit_move_stride`] can run crush / sub-cell / terrain hooks after
+    /// `resolve_movement` writes the new coordinates (real entry; no `battle.rs` edit).
+    pub(super) fn drive_facing_blocks(&mut self, ui: usize, dx: i32, dy: i32) -> bool {
+        if dx == 0 && dy == 0 {
+            return false;
+        }
+        let kind = self.agents.get(ui).map(|a| a.motion.kind).unwrap_or(0);
+        let skip_hold = kind == loco::LocomotorKind::Foot as u8
+            || kind == loco::LocomotorKind::Chrono as u8
+            || kind == loco::LocomotorKind::Missile as u8;
+        let blocks = if skip_hold {
+            false
+        } else {
+            match self.agents.get(ui).and_then(|a| a.body) {
+                Some(body) => {
+                    // Scripted ForceFacing TurnTask owns desired until complete;
+                    // do not bend it toward a drive waypoint (incl. north wrap).
+                    if body.scripted && body.turning {
+                        true
+                    } else {
+                        let desired = super::turret::yaw32_from_delta(dx, dy);
+                        if body.yaw32 == desired {
+                            false
+                        } else if self.agents[ui].motion.pace > 0 {
+                            // Continuous turn with momentum: under 90° of yaw32 arc.
+                            // yaw32 is 1/32°; 90° = 2880. Arc is modular (cross-north).
+                            if yaw32_arc_abs(body.yaw32, desired) < 2880 {
+                                if let Some(b) = self.agents[ui].body.as_mut() {
+                                    b.desired_yaw32 = desired;
+                                    b.turning = true;
+                                }
+                                false
+                            } else {
+                                true
+                            }
+                        } else {
+                            true
+                        }
+                    }
+                }
+                None => false,
+            }
+        };
+        if !blocks {
+            // About to commit: remember from-cell for on_cell_entered; classify waypoint.
+            if ui < self.units.len() {
+                let ux = self.units[ui].x;
+                let uy = self.units[ui].y;
+                self.agents[ui].motion.from_x = ux as i16;
+                self.agents[ui].motion.from_y = uy as i16;
+                self.agents[ui].motion.flags |= loco::FLAG_STEP_PENDING;
+                let next = (ux + dx, uy + dy);
+                if let super::Order::Move { x, y } = self.agents[ui].order {
+                    let prior = loco::WaypointKind::from_u8(self.agents[ui].motion.wp);
+                    let wp = loco::classify_waypoint(next, (x, y), prior);
+                    self.agents[ui].motion.wp = wp as u8;
+                }
+            }
+        }
+        blocks
+    }
+
     /// After a successful cell step: set last stride and return move cooldown.
     /// `diagonal` selects 362-lepton cost; false keeps the 256-lepton orthogonal series.
     /// Script Panic doubles effective speed once on the scaled path (FootLocomotor).
+    /// Drive/Hover inertia updates `pace`/`carry` via acceleration rules (not a fixed Δ).
+    /// Applies terrain speed stretch, then crush / infantry sub-cell via pending from-cell.
     pub(super) fn commit_move_stride(&mut self, ui: usize, diagonal: bool) -> u16 {
         let scale = self.agents[ui].motion.scale;
-        if scale == 0 {
-            // TODO(compat): FootLocomotor doubles pace when panicked; legacy
-            // period path ignores that factor until a non-zero scale is bound.
+        let kind = loco::LocomotorKind::from_u8(self.agents[ui].motion.kind);
+        let inertia = matches!(kind, loco::LocomotorKind::Drive | loco::LocomotorKind::Hover)
+            && (self.agents[ui].motion.flags & loco::FLAG_ACCELERATES != 0
+                || self.agents[ui].motion.pace > 0
+                || self.agents[ui].motion.carry > 0);
+
+        let ticks = if scale == 0 {
+            // 零倍率 (scale==0): legacy kind/spec periods. Panic doubling stays on the
+            // scaled path only — verified against FootLocomotor when scale is bound.
             self.agents[ui].motion.stride = 0;
-            return self.unit_move_period(ui);
-        }
-        let mut speed = match self.agents[ui].spec {
-            Some(spec) => spec.speed,
-            None => 0,
+            if inertia {
+                self.apply_inertia_pace(ui);
+            }
+            self.unit_move_period(ui)
+        } else if inertia {
+            self.commit_inertia_stride(ui, scale, diagonal)
+        } else {
+            let mut speed = match self.agents[ui].spec {
+                Some(spec) => spec.speed,
+                None => 0,
+            };
+            // Veteran FASTER multiplies tile speed (baseline MoveTrait).
+            if speed > 0 {
+                let id = self.units[ui].id;
+                let sq = self.veteran_speed_q16(id);
+                if sq != super::abilities::Q16 {
+                    speed = Self::scale_u16_q16(speed, sq);
+                }
+            }
+            if self.agents[ui].motion.panic {
+                speed = speed.saturating_mul(2);
+            }
+            if speed == 0 {
+                self.agents[ui].motion.stride = 0;
+                self.unit_move_period(ui)
+            } else {
+                let ticks = take_stride(&mut self.agents[ui].motion.rem, scale, speed, diagonal);
+                self.agents[ui].motion.stride = ticks;
+                ticks
+            }
         };
-        if self.agents[ui].motion.panic {
-            speed = speed.saturating_mul(2);
-        }
+
+        // Terrain permille stretch when scaled (zero-rate uses last_tile fallback).
+        let ticks = if ticks != 0 && scale != 0 {
+            let permille = self.tile_speed_permille(ui);
+            let stretched = crate::movement::stretch_ticks(ticks, permille);
+            self.agents[ui].motion.stride = stretched;
+            stretched
+        } else {
+            ticks
+        };
+
+        // Crush / sub-cell / drive carry — real resolve_movement entry.
+        let to = (self.units[ui].x, self.units[ui].y);
+        let from = if self.agents[ui].motion.flags & loco::FLAG_STEP_PENDING != 0 {
+            self.agents[ui].motion.flags &= !loco::FLAG_STEP_PENDING;
+            (
+                i32::from(self.agents[ui].motion.from_x),
+                i32::from(self.agents[ui].motion.from_y),
+            )
+        } else {
+            to
+        };
+        self.on_cell_entered(ui, from, to);
+
+        // Advance waypoint class after a successful commit.
+        self.advance_waypoint_after_commit(ui, to);
+
+        ticks
+    }
+
+    /// Drive/Hover scaled stride: accelerate pace, spend carry, Bresenham rem.
+    fn commit_inertia_stride(&mut self, ui: usize, scale: u8, diagonal: bool) -> u16 {
+        let speed = self.apply_inertia_pace(ui);
         if speed == 0 {
-            // Scaled mode without a usable speed: keep legacy period, do not touch rem.
             self.agents[ui].motion.stride = 0;
             return self.unit_move_period(ui);
+        }
+        let carry = self.agents[ui].motion.carry;
+        if carry > 0 {
+            let (ticks, next_carry) = crate::movement::inertia_cell_ticks(speed, carry, diagonal);
+            self.agents[ui].motion.carry = next_carry;
+            let _ = take_stride(&mut self.agents[ui].motion.rem, scale, speed, diagonal);
+            let ticks = ticks.max(1);
+            self.agents[ui].motion.stride = ticks;
+            return ticks;
         }
         let ticks = take_stride(&mut self.agents[ui].motion.rem, scale, speed, diagonal);
+        let cost = crate::movement::cell_leptons(diagonal);
+        if ticks <= 1 {
+            let budget = u32::from(speed);
+            if budget > cost {
+                self.agents[ui].motion.carry =
+                    (budget.saturating_sub(cost)).min(u32::from(u16::MAX)) as u16;
+            }
+        }
         self.agents[ui].motion.stride = ticks;
         ticks
     }
+
+    /// Update Drive/Hover `pace` from acceleration rules; returns effective speed.
+    pub(super) fn apply_inertia_pace(&mut self, ui: usize) -> u16 {
+        let mut base = match self.agents[ui].spec {
+            Some(spec) => spec.speed,
+            None => 0,
+        };
+        if base > 0 {
+            let id = self.units[ui].id;
+            let sq = self.veteran_speed_q16(id);
+            if sq != super::abilities::Q16 {
+                base = Self::scale_u16_q16(base, sq);
+            }
+        }
+        if self.agents[ui].motion.panic {
+            base = base.saturating_mul(2);
+        }
+        if base == 0 {
+            self.agents[ui].motion.pace = 0;
+            return 0;
+        }
+        let kind = loco::LocomotorKind::from_u8(self.agents[ui].motion.kind);
+        let wp = loco::WaypointKind::from_u8(self.agents[ui].motion.wp);
+        let accelerates = self.agents[ui].motion.flags & loco::FLAG_ACCELERATES != 0;
+        let pace = match kind {
+            loco::LocomotorKind::Hover => {
+                let accel_secs = u16::from(self.agents[ui].motion.accel.max(1));
+                let brake_secs = u16::from(self.agents[ui].motion.brake.max(1));
+                let accel = loco::hover_rate(base, accel_secs);
+                let decel = loco::hover_rate(base, brake_secs);
+                let cur = self.agents[ui].motion.pace;
+                match wp {
+                    loco::WaypointKind::Single => (base / 2).max(1),
+                    loco::WaypointKind::End => cur.saturating_sub(decel).max(1),
+                    loco::WaypointKind::Start => accel.min(base),
+                    _ => cur.saturating_add(accel).min(base),
+                }
+            }
+            loco::LocomotorKind::Drive if accelerates => {
+                let cur = self.agents[ui].motion.pace;
+                // accel byte = AccelerationFactor×1000; 0 with flag = 零倍率 (no ramp).
+                let factor = u16::from(self.agents[ui].motion.accel);
+                match wp {
+                    loco::WaypointKind::Single => (base / 2).max(1),
+                    loco::WaypointKind::End => loco::drive_decelerate(base, 500),
+                    loco::WaypointKind::Start => loco::drive_accelerate(0, base, factor, 1000),
+                    _ => loco::drive_accelerate(cur, base, factor, 1000),
+                }
+            }
+            loco::LocomotorKind::Drive => base,
+            _ => base,
+        };
+        self.agents[ui].motion.pace = pace;
+        pace
+    }
+
+    fn advance_waypoint_after_commit(&mut self, ui: usize, at: (i32, i32)) {
+        let kind = loco::LocomotorKind::from_u8(self.agents[ui].motion.kind);
+        if !matches!(kind, loco::LocomotorKind::Drive | loco::LocomotorKind::Hover) {
+            return;
+        }
+        let goal = match self.agents[ui].order {
+            super::Order::Move { x, y } => (x, y),
+            _ => {
+                // Stop / arrival cleared Move — drop momentum.
+                self.agents[ui].motion.wp = loco::WaypointKind::None as u8;
+                self.agents[ui].motion.pace = 0;
+                self.agents[ui].motion.carry = 0;
+                return;
+            }
+        };
+        if at == goal {
+            self.agents[ui].motion.wp = loco::WaypointKind::None as u8;
+            self.agents[ui].motion.pace = 0;
+            self.agents[ui].motion.carry = 0;
+        }
+    }
+}
+
+/// Absolute shortest yaw32 arc on the 11520-unit circle.
+#[inline]
+fn yaw32_arc_abs(from: u16, to: u16) -> u16 {
+    const CIRCLE: u16 = 11_520;
+    let a = from % CIRCLE;
+    let b = to % CIRCLE;
+    let raw = if a >= b {
+        a - b
+    } else {
+        b - a
+    };
+    raw.min(CIRCLE.saturating_sub(raw))
 }
 
 /// Effective move speed after an optional single Panic doubling.
@@ -931,5 +1226,87 @@ mod tests {
         // Never committed under panic: first ortho is the plain speed-10 interval.
         assert_eq!(b.commit_move_stride(i, false), 10);
         assert!(!b.unit_panicked(1));
+    }
+
+    #[test]
+    fn drive_facing_blocks_only_when_bound_hull_mismatches_step() {
+        let mut b = Battle::new(
+            6,
+            3,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 1, 1),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 5, 1),
+            ],
+            open_map(6, 3),
+        );
+        let i = b.index_of(1).unwrap();
+        assert!(
+            !b.drive_facing_blocks(i, 1, 0),
+            "unbound never blocks"
+        );
+        assert!(b.configure_body_turn(1, 8 * 45));
+        assert!(b.seed_body_yaw(1, 0));
+        assert!(b.drive_facing_blocks(i, 1, 0), "north vs east step");
+        assert!(!b.drive_facing_blocks(i, 0, -1), "north vs north step");
+        assert!(!b.drive_facing_blocks(i, 0, 0), "zero delta never blocks");
+    }
+
+    #[test]
+    fn drive_inertia_ramps_pace_not_fixed_delta() {
+        let mut b = Battle::new(
+            8,
+            1,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 0, 0),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 7, 0),
+            ],
+            open_map(8, 1),
+        );
+        assert!(b.configure(1, mobile_spec(100)));
+        assert!(b.configure_motion(1, 100));
+        assert!(b.configure_locomotor(1, super::loco::LocomotorKind::Drive));
+        assert!(b.configure_drive_accel(1, true, 30));
+        let i = b.index_of(1).unwrap();
+        b.agents[i].order = super::super::Order::Move { x: 5, y: 0 };
+        // First step: Start waypoint → accel from 0.
+        assert!(!b.drive_facing_blocks(i, 1, 0));
+        b.units[i].x = 1;
+        let t0 = b.commit_move_stride(i, false);
+        assert!(t0 > 0);
+        let pace0 = b.agents[i].motion.pace;
+        assert!(pace0 > 0, "pace must ramp via AccelerationFactor");
+        // Second step continues ramp (not a fixed +1).
+        assert!(!b.drive_facing_blocks(i, 1, 0));
+        b.units[i].x = 2;
+        let _ = b.commit_move_stride(i, false);
+        let pace1 = b.agents[i].motion.pace;
+        assert!(pace1 >= pace0);
+        // Zero-rate accel keeps pace stuck.
+        assert!(b.configure_drive_accel(1, true, 0));
+        b.agents[i].motion.pace = 40;
+        b.agents[i].motion.wp = super::loco::WaypointKind::Normal as u8;
+        let stuck = b.apply_inertia_pace(i);
+        assert_eq!(stuck, 40);
+    }
+
+    #[test]
+    fn continuous_turn_allows_gentle_bend_with_momentum() {
+        let mut b = Battle::new(
+            6,
+            3,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 1, 1),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 5, 1),
+            ],
+            open_map(6, 3),
+        );
+        assert!(b.configure_body_turn(1, 8 * 45));
+        assert!(b.seed_body_yaw(1, 0)); // north
+        let i = b.index_of(1).unwrap();
+        b.agents[i].motion.pace = 50; // momentum
+        // South is 180° from north — still blocks (no pending stash).
+        assert!(b.drive_facing_blocks(i, 0, 1), "sharp reverse still blocks");
+        // NE is 45° from north — continuous, must not block.
+        assert!(!b.drive_facing_blocks(i, 1, -1), "gentle bend with momentum");
     }
 }

@@ -21,7 +21,10 @@ pub(crate) struct FactoryLane {
 /// Sparse side tables filled once while building [`super::Rules`].
 pub(super) struct FactoryTables {
     pub lanes: BTreeMap<u16, FactoryLane>,
+    pub barracks: BTreeMap<u16, super::BarracksDoor>,
     pub considered_aircraft: BTreeSet<u16>,
+    /// Building `Techno.index` values with `BaseNormal=no` (default is yes).
+    pub non_base_normal: BTreeSet<u16>,
 }
 
 /// Scan indexed technos: ground factories → lane map; ConsideredAircraft=yes → flag set.
@@ -30,7 +33,9 @@ pub(super) fn build_tables(
     by_id: &BTreeMap<String, Techno>,
 ) -> FactoryTables {
     let mut lanes = BTreeMap::new();
+    let mut barracks = BTreeMap::new();
     let mut considered_aircraft = BTreeSet::new();
+    let mut non_base_normal = BTreeSet::new();
     for techno in by_id.values() {
         if parse_bool(
             lookup
@@ -40,13 +45,34 @@ pub(super) fn build_tables(
         ) {
             considered_aircraft.insert(techno.index);
         }
+        // Buildings only: BaseNormal defaults yes; explicit no → not a place anchor.
+        if techno.kind == 2
+            && !parse_bool(
+                lookup
+                    .value(techno.id.as_str(), "BaseNormal")
+                    .unwrap_or(""),
+                true,
+            )
+        {
+            non_base_normal.insert(techno.index);
+        }
+        if eq_key(&techno.factory, "InfantryType") {
+            let enabled = |key| parse_bool(lookup.value(&techno.id, key).unwrap_or(""), false);
+            if enabled("GDIBarracks") {
+                barracks.insert(techno.index, super::BarracksDoor::South);
+            } else if enabled("NODBarracks") {
+                barracks.insert(techno.index, super::BarracksDoor::Corner);
+            }
+        }
         if let Some(lane) = parse_ground_factory_lane(lookup, techno) {
             lanes.insert(techno.index, lane);
         }
     }
     FactoryTables {
         lanes,
+        barracks,
         considered_aircraft,
+        non_base_normal,
     }
 }
 
@@ -387,6 +413,54 @@ mod tests {
         assert!(lane.apron);
         assert_eq!(lane.delay, 39);
         assert!(rules.considered_aircraft(rules.get("AirThing").unwrap().index));
+    }
+
+    #[test]
+    fn base_normal_defaults_yes_walls_excluded() {
+        let ini = sections(&[
+            (
+                "BuildingTypes",
+                &[("0", "YARD"), ("1", "WALL"), ("2", "GATE")],
+            ),
+            ("VehicleTypes", &[("0", "MTNK")]),
+            (
+                "YARD",
+                &[
+                    ("Strength", "1000"),
+                    ("Foundation", "4x4"),
+                    ("ConstructionYard", "yes"),
+                ],
+            ),
+            (
+                "WALL",
+                &[
+                    ("Strength", "300"),
+                    ("Foundation", "1x1"),
+                    ("Wall", "yes"),
+                    ("BaseNormal", "no"),
+                ],
+            ),
+            (
+                "GATE",
+                &[
+                    ("Strength", "400"),
+                    ("Foundation", "1x2"),
+                    ("BaseNormal", "NO"),
+                ],
+            ),
+            ("MTNK", &[("Strength", "240"), ("BaseNormal", "no")]),
+        ]);
+        let rules = Rules::new(&ini);
+        let yard = rules.get("YARD").unwrap().index;
+        let wall = rules.get("WALL").unwrap().index;
+        let gate = rules.get("GATE").unwrap().index;
+        let tank = rules.get("MTNK").unwrap().index;
+        assert!(rules.base_normal(yard), "missing BaseNormal stays yes");
+        assert!(!rules.base_normal(wall));
+        assert!(!rules.base_normal(gate), "case-insensitive no");
+        // Vehicles never enter the non-base-normal set; lookup still false for non-buildings.
+        assert!(!rules.base_normal(tank));
+        assert!(!rules.base_normal(u16::MAX));
     }
 
     #[test]

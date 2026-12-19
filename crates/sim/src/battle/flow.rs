@@ -28,6 +28,9 @@ pub(super) struct Field {
     /// Whether this field was built with [`Battle::path_playable_gate`] on.
     /// Prevents reusing a script (ungated) field for ordinary playable pathing.
     pub(super) playable_gated: bool,
+    /// Terrain grid generation observed when the field was last rebuilt.
+    /// Mismatch → force invalidate (bridge collapse / wall / land edits).
+    terrain_gen: u32,
 }
 
 impl Field {
@@ -147,6 +150,14 @@ impl Battle {
             self.flow.rebuild_tick = self.tick;
             self.flow.rebuilt = false;
         }
+        // Terrain edits that bypass helpers still bump generation — drop stale fields.
+        let terrain_gen = self
+            .terrain_grid()
+            .map(|g| g.generation())
+            .unwrap_or(0);
+        if self.flow.ready && self.flow.terrain_gen != terrain_gen {
+            self.flow.invalidate();
+        }
         if self.flow_can_reuse(mode, goal) {
             return true;
         }
@@ -159,6 +170,13 @@ impl Battle {
 
     fn flow_can_reuse(&self, mode: u8, goal: (i32, i32)) -> bool {
         if !self.flow.ready || self.flow.mode != mode {
+            return false;
+        }
+        let terrain_gen = self
+            .terrain_grid()
+            .map(|g| g.generation())
+            .unwrap_or(0);
+        if self.flow.terrain_gen != terrain_gen {
             return false;
         }
         // Script ungated fields must not satisfy ordinary playable requests.
@@ -240,14 +258,26 @@ impl Battle {
         self.flow.rebuilt = true;
         self.flow.rebuild_tick = self.tick;
         self.flow.playable_gated = self.path_playable_gate;
+        self.flow.terrain_gen = self
+            .terrain_grid()
+            .map(|g| g.generation())
+            .unwrap_or(0);
         true
     }
 
     /// Ground-only permanent walls. Flight overflies bases (air layer ignores ground).
+    /// Living walls on the bound terrain grid also seal the reverse-BFS field
+    /// (until crushed / destroyed); movers stay soft at step time.
     #[inline]
     fn flow_is_base_wall(&self, cell: usize, mode: u8) -> bool {
         if mode == MOBILITY_FLY {
             return false;
+        }
+        if let Some(grid) = self.terrain_grid() {
+            let (x, y) = self.cell_xy(cell);
+            if grid.get(x, y).is_some_and(|c| c.wall && c.wall_hp > 0) {
+                return true;
+            }
         }
         let occ = self.layer_mark(cell, mode);
         if occ == 0 {

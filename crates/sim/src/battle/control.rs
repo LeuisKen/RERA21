@@ -1,5 +1,15 @@
 //! Mind-control links, overload, and eligibility for [`Battle`].
 //! Parent owns `Agent::special`, `Battle::control`, combat wiring, and tick order.
+//!
+//! Special warhead hit / status clocks are nested here (`warheads` / `status`) so
+//! they share the existing [`Control`] field without editing `battle.rs`.
+
+#[path = "warheads.rs"]
+pub(super) mod warheads;
+#[path = "status.rs"]
+pub(super) mod status;
+
+pub use warheads::{CombatDamage, IvanDetonation, WarheadEffects, WarheadHitResult};
 
 use alloc::vec::Vec;
 
@@ -48,6 +58,12 @@ pub(super) struct Control {
     table: Overload,
     /// Player power grid; powered controllers release when this is false.
     powered: bool,
+    /// Optional C4-warhead verses for overload damage (millipercent).
+    overload_verses: Option<[i32; 11]>,
+    /// Special warhead bindings + combat-damage knobs.
+    pub(super) warheads: warheads::Warheads,
+    /// Hit-status clocks (berserk / parasite / temporal / Ivan / …).
+    pub(super) status: status::Status,
 }
 
 #[derive(Clone, Copy)]
@@ -87,13 +103,34 @@ impl Battle {
     }
 
     /// Whether unit index `ui` may fire under the player power grid.
-    /// Player buildings with `special.powered` require [`Control::powered`];
-    /// all other living indices may fire. Invalid index is false.
+    /// Buildings honour scenario `turned_on` (actions 61 / 62); ElectricAssault
+    /// overcharge (`has_chargers_to_power_on`) bypasses an explicit off switch.
+    /// Player buildings with `special.powered` also require [`Control::powered`].
+    /// Invalid index is false.
     pub(super) fn weapon_powered(&self, ui: usize) -> bool {
         if ui >= self.units.len() || ui >= self.agents.len() {
             return false;
         }
         let u = self.units[ui];
+        if u.kind == KIND_BASE {
+            let turned = self
+                .abilities
+                .rows
+                .get(ui)
+                .map(|r| r.turned_on)
+                .unwrap_or(true);
+            if !turned {
+                let charged = self
+                    .abilities
+                    .rows
+                    .get(ui)
+                    .map(|r| r.overpower.has_chargers_to_power_on())
+                    .unwrap_or(false);
+                if !charged {
+                    return false;
+                }
+            }
+        }
         if u.side == SIDE_PLAYER && u.kind == KIND_BASE && self.agents[ui].special.powered {
             return self.control.powered;
         }
@@ -246,10 +283,15 @@ impl Battle {
 
     /// Advance infinite-controller overload clocks and apply table damage.
     /// Empty overload list is O(1). Controller death restores victims the same tick.
+    /// Always ends with [`Battle::tick_status`] so hit-status clocks advance every tick.
     pub(super) fn tick_control(&mut self) {
-        if self.control.overload.is_empty() {
-            return;
+        if !self.control.overload.is_empty() {
+            self.tick_overload_clocks();
         }
+        self.tick_status();
+    }
+
+    fn tick_overload_clocks(&mut self) {
         let mut i = 0;
         while i < self.control.overload.len() {
             let owner = self.control.overload[i].owner;
@@ -273,15 +315,19 @@ impl Battle {
             }
             let index = overload_row(held, &self.control.table);
             self.control.overload[i].countdown = self.control.table.frames[index];
-            let damage = self.control.table.damage[index];
+            let raw = i32::from(self.control.table.damage[index]);
+            let damage = if raw > 0 {
+                // Baseline: C4 warhead verses / defenses before inflict.
+                self.warhead_scale_damage(ai, raw)
+            } else {
+                0
+            };
             if damage > 0 {
                 // Attacker-less combat HP drop (no Shot / no forged firer). Record via the
                 // shared campaign health path; tick_control runs before advance_projectiles
                 // clears the readable buffer, so combat is staged through pending.
-                // TODO(compat): baseline applies C4 warhead verses / defenses before inflict;
-                // raw table damage stands until that warhead settle is wired here.
                 let before = self.units[ai].hp;
-                let next = (before - i32::from(damage)).max(0);
+                let next = (before - damage).max(0);
                 self.units[ai].hp = next;
                 self.push_campaign_health_change_pre_clear(owner, ai, before, next, true);
                 if next == 0 {

@@ -1,0 +1,876 @@
+//! Match binder for global map field simulation.
+//!
+//! Owns rules seeding and per-tick drive for sim `Battle::tick_field`. Applies
+//! crate grant side-effects (credits / shroud / ore / clear-smudge / CreateCrate)
+//! that live outside the sim kernel.
+//!
+//! Baseline: `MapRadiationTrait`, `CrateGeneratorTrait`, `MapLightingTrait`,
+//! `Bridges` / `CabHutTrait`, `GasCloudSystem`, smudge / debris / overlay load.
+//!
+//! # Session wiring (integrator — outside this card's write set)
+//!
+//! In `crates/match/src/battle.rs`:
+//! ```ignore
+//! mod field;
+//! // on Session:
+//! field: field::FieldHost,
+//! // open:
+//! self.field = field::FieldHost::bind(battle, rules, humans, crates_appear, seed);
+//! self.field.seed_map(battle, overlays, smudges, bridges);
+//! self.field.bind_unit_flags(battle, &unit_meta, rules);
+//! // each logic tick inside step():
+//! self.field.tick(battle, &mut sink);
+//! // after tick: drain_icbm_gifts → Support gift MultiMissile (cross-card)
+//! // mission effects:
+//! self.field.on_create_crate(battle, crate_type, x, y);
+//! self.field.on_clear_smudges(battle);
+//! // cab hut repair order:
+//! battle.field_repair_bridge(hut_x, hut_y, max_hp);
+//! ```
+//!
+//! ## Main-loop bind points
+//!
+//! | Phase | Entry |
+//! |---|---|
+//! | Open | [`FieldHost::bind`] → [`FieldHost::seed_map`] → [`FieldHost::bind_unit_flags`] |
+//! | Per tick | [`FieldHost::tick`] (`Battle::tick_field` + grant drain) |
+//! | CreateCrate | [`FieldHost::on_create_crate`] / [`spawn_crate_action`] |
+//! | ClearSmudges | [`FieldHost::on_clear_smudges`] |
+//! | Warhead rad | `battle.create_rad_site` |
+//! | RadSiteWarhead | [`FieldHost::bind`] → `set_rad_site_warhead` (verses / Radiation) |
+//! | Area-fire rad deploy | [`FieldHost::bind_unit_flags`] → `configure_rad_deploy`;
+//!   deploy/undeploy via existing `toggle_stance` / `leave_stance` / `tick_field` |
+//! | Cab hut | `battle.field_repair_bridge` |
+
+use std::collections::HashMap;
+
+use rera21_sim::battle::{
+    Battle, CrateGrant, CrateRules, FieldCrate, FieldGlobals, FieldOverlay, FieldSmudge,
+    GasParticleView, LightingState, PowerupKind, PowerupWeight, RadiationRules,
+};
+
+use super::{Rules, UnitMeta};
+
+/// Re-export rule readers the session uses beside field bind (mutation / ICBM / intel).
+pub use crate::rules::MpDialog;
+
+/// Trigger CreateCrate type ids → powerup (baseline CreateCrateExecutor map).
+const CRATE_TYPE_MAP: &[(u32, Option<PowerupKind>)] = &[
+    (0, Some(PowerupKind::Money)), // special 5000
+    (1, Some(PowerupKind::Unit)),
+    (2, Some(PowerupKind::HealBase)),
+    (3, Some(PowerupKind::Cloak)),
+    (4, Some(PowerupKind::Explosion)),
+    (5, Some(PowerupKind::Napalm)),
+    (6, Some(PowerupKind::Money)),
+    (7, Some(PowerupKind::Darkness)),
+    (8, Some(PowerupKind::Reveal)),
+    (9, Some(PowerupKind::Armor)),
+    (10, Some(PowerupKind::Speed)),
+    (11, Some(PowerupKind::Firepower)),
+    (12, Some(PowerupKind::Icbm)),
+    (13, None),
+    (14, Some(PowerupKind::Veteran)),
+    (15, None),
+    (16, Some(PowerupKind::Gas)),
+    (17, Some(PowerupKind::Tiberium)),
+    (18, None),
+];
+
+/// Credit / shroud / ore hooks the session supplies each tick.
+///
+/// All grants are keyed by the **picker side** (`CrateGrant.side`) so rewards and
+/// vision land on the collecting house — never a global full-map reassignment.
+pub struct FieldSink<'a> {
+    /// Add credits to the picker combatant side.
+    pub add_credits: &'a mut dyn FnMut(u8, i32),
+    /// Reveal whole map for the picker side (Reveal crate).
+    pub reveal_map: &'a mut dyn FnMut(u8),
+    /// Reset shroud for the picker side (Darkness crate).
+    pub reset_shroud: &'a mut dyn FnMut(u8),
+    /// Place ore bail at one cell (Tiberium crate); value = bail count.
+    /// Session must upsert a single cell — never clear unrelated ore.
+    pub place_ore: &'a mut dyn FnMut(i32, i32, u8),
+}
+
+/// Match-owned field driver.
+#[derive(Debug, Default)]
+pub struct FieldHost {
+    bound: bool,
+    crates_appear: bool,
+    /// MpDialog / map rule: bridge collapse enabled (session may gate damage).
+    bridge_destruction: bool,
+    /// Resolved mineral growth pulse interval (Riparius / GrowthRate / 300).
+    mineral_pulse: u32,
+    grant_buf: Vec<CrateGrant>,
+    gas_buf: Vec<GasParticleView>,
+    gas_view: Vec<GasParticleView>,
+    /// ICBM crate gifts awaiting Support MultiMissile grant (cross-card).
+    icbm_gifts: Vec<u8>,
+}
+
+impl FieldHost {
+    /// Push radiation / crate / lighting knobs onto the battle field tables.
+    pub fn bind(
+        battle: &mut Battle,
+        rules: Option<&Rules>,
+        humans: u8,
+        crates_appear: bool,
+        seed: u32,
+    ) -> Self {
+        let rad = radiation_from_rules(rules);
+        battle.set_radiation_rules(rad);
+        bind_rad_site_warhead(battle, rules);
+        let crate_rules = crate_rules_from_rules(rules);
+        battle.field_configure_crates(crate_rules, humans.max(1), crates_appear, seed);
+        let invuln = rules
+            .map(|r| r.general.combat.iron_curtain_frames)
+            .unwrap_or(0);
+        if invuln > 0 {
+            battle.field_set_invuln_ticks(invuln);
+        }
+        battle.field_set_powerups(&powerups_from_rules(rules));
+        let (rate, step) = ambient_from_rules(rules);
+        battle.field_set_globals(FieldGlobals {
+            ambient_change_rate_1000: rate,
+            ambient_change_step_1000: step,
+        });
+        battle.field_set_lighting(LightingState::default());
+        let bridge_destruction = rules.map(|r| r.mp.bridge_destruction).unwrap_or(true);
+        let mineral_pulse = rules
+            .map(Rules::mineral_growth_interval)
+            .unwrap_or(300)
+            .max(1);
+        Self {
+            bound: true,
+            crates_appear,
+            bridge_destruction,
+            mineral_pulse,
+            grant_buf: Vec::new(),
+            gas_buf: Vec::new(),
+            gas_view: Vec::new(),
+            icbm_gifts: Vec::new(),
+        }
+    }
+
+    /// Seed authored overlays / smudges / bridge pieces from the map pack.
+    pub fn seed_map(
+        &self,
+        battle: &mut Battle,
+        overlays: &[(i32, i32, u16, u8)],
+        smudges: &[(i32, i32, u16, u8, u8, bool, bool)],
+        bridges: &[(i32, i32, u16, u16)],
+    ) {
+        if !self.bound {
+            return;
+        }
+        for &(x, y, id, value) in overlays {
+            if is_bridge_overlay(id) {
+                let _ = battle.field_add_bridge(x, y, id, 1000);
+                continue;
+            }
+            let wall_hp = if is_wall_overlay(id) { 100 } else { 0 };
+            let _ = battle.field_add_overlay(FieldOverlay {
+                x: x as i16,
+                y: y as i16,
+                overlay_id: id,
+                value,
+                wall_hp,
+            });
+        }
+        for &(x, y, kind, w, h, crater, burn) in smudges {
+            let _ = battle.field_add_smudge(FieldSmudge {
+                x: x as i16,
+                y: y as i16,
+                kind,
+                width: w.max(1),
+                height: h.max(1),
+                crater,
+                burn,
+            });
+        }
+        for &(x, y, overlay_id, max_hp) in bridges {
+            let _ = battle.field_add_bridge(x, y, overlay_id, max_hp.max(1));
+        }
+    }
+
+    /// Bind radiation immunity and area-fire rad-deploy profiles from rules.
+    pub fn bind_unit_flags(
+        &self,
+        battle: &mut Battle,
+        meta: &HashMap<u32, UnitMeta>,
+        rules: Option<&Rules>,
+    ) {
+        if !self.bound {
+            return;
+        }
+        let Some(rules) = rules else {
+            return;
+        };
+        let ids: Vec<u32> = battle.units().iter().filter(|u| u.hp > 0).map(|u| u.id).collect();
+        for id in ids {
+            let Some(m) = meta.get(&id) else {
+                continue;
+            };
+            let Some(type_id) = m.type_id.as_deref() else {
+                continue;
+            };
+            let Some(techno) = rules.get(type_id) else {
+                continue;
+            };
+            let immune = rules
+                .abilities(techno.index)
+                .map(|a| a.immune_to_radiation)
+                .unwrap_or(false);
+            let _ = battle.field_set_rad_immune(id, immune);
+            if let Some(spec) = rules.rad_deploy(techno) {
+                let _ = battle.configure_rad_deploy_256(
+                    id,
+                    spec.level,
+                    spec.radius_256,
+                    spec.fire_once,
+                    spec.undeploy_delay,
+                );
+            }
+        }
+    }
+
+    /// Per-tick field advance + grant application.
+    pub fn tick(&mut self, battle: &mut Battle, sink: &mut FieldSink<'_>) {
+        if !self.bound {
+            return;
+        }
+        battle.tick_field();
+        self.grant_buf.clear();
+        battle.field_drain_crate_grants(&mut self.grant_buf);
+        for g in self.grant_buf.drain(..) {
+            apply_grant(sink, &mut self.icbm_gifts, g);
+        }
+        self.gas_buf.clear();
+        battle.field_drain_gas_events(&mut self.gas_buf);
+        self.gas_view.append(&mut self.gas_buf);
+    }
+
+    /// Take gas presentation pulses for the HUD snapshot.
+    pub fn take_gas_view(&mut self) -> Vec<GasParticleView> {
+        core::mem::take(&mut self.gas_view)
+    }
+
+    /// Drain ICBM crate gifts (sides). Session should gift MultiMissile via Support.
+    pub fn drain_icbm_gifts(&mut self) -> Vec<u8> {
+        core::mem::take(&mut self.icbm_gifts)
+    }
+
+    /// Mission / trigger CreateCrate (action 108).
+    pub fn on_create_crate(
+        &self,
+        battle: &mut Battle,
+        crate_type: u32,
+        x: i32,
+        y: i32,
+    ) -> bool {
+        if !self.bound {
+            return false;
+        }
+        spawn_crate_action(battle, crate_type, x, y, self.crates_appear)
+    }
+
+    /// Mission ClearAllSmudges (action 118).
+    pub fn on_clear_smudges(&self, battle: &mut Battle) {
+        if self.bound {
+            battle.field_clear_smudges();
+        }
+    }
+
+    /// Living crates for HUD / debug.
+    pub fn crates<'a>(&self, battle: &'a Battle) -> &'a [FieldCrate] {
+        battle.field_crates()
+    }
+
+    /// ICBM crate type / anim from rules (`Rules::icbm_type`); empty when unbound.
+    pub fn icbm_type<'a>(&self, rules: Option<&'a Rules>) -> &'a str {
+        rules.map(Rules::icbm_type).unwrap_or("")
+    }
+
+    /// AllyReveal / intel-share seed from rules.
+    pub fn intel_share(&self, rules: Option<&Rules>) -> bool {
+        rules.map(Rules::intel_share).unwrap_or(false)
+    }
+
+    /// Mutation MakeInfantry duration ticks from rules.
+    pub fn mutation_duration(&self, rules: Option<&Rules>) -> u32 {
+        rules.map(Rules::mutation_duration).unwrap_or(0)
+    }
+
+    /// Mineral growth pulse interval for harvest/ore callers.
+    /// Prefers the interval captured at [`Self::bind`]; falls back to rules / 300.
+    pub fn mineral_growth_interval(&self, rules: Option<&Rules>) -> u32 {
+        if self.bound && self.mineral_pulse > 0 {
+            return self.mineral_pulse;
+        }
+        rules
+            .map(Rules::mineral_growth_interval)
+            .unwrap_or(300)
+            .max(1)
+    }
+
+    /// Whether map / MpDialog allows bridge collapse (session damage gate).
+    pub fn bridge_destruction(&self) -> bool {
+        self.bridge_destruction
+    }
+
+    /// CratesAppear latch from open (campaign triggers still spawn via CreateCrate).
+    pub fn crates_appear(&self) -> bool {
+        self.crates_appear
+    }
+}
+
+/// Action 108 / mission CreateCrate entry (usable without a live [`FieldHost`]).
+///
+/// `regen` mirrors baseline `cratesAppear` (expiry + random refill arm).
+pub fn spawn_crate_action(
+    battle: &mut Battle,
+    crate_type: u32,
+    x: i32,
+    y: i32,
+    regen: bool,
+) -> bool {
+    match CRATE_TYPE_MAP.iter().find(|(t, _)| *t == crate_type) {
+        Some((_, Some(PowerupKind::Money))) if crate_type == 0 => {
+            battle.field_spawn_crate(x, y, PowerupKind::Money, 5000, false, regen)
+        }
+        Some((_, Some(kind))) => {
+            let data = default_data(*kind);
+            battle.field_spawn_crate(x, y, *kind, data, false, regen)
+        }
+        Some((_, None)) => false,
+        None => battle.field_spawn_random_crate(x, y, false, regen),
+    }
+}
+
+fn apply_grant(sink: &mut FieldSink<'_>, icbm: &mut Vec<u8>, g: CrateGrant) {
+    // Every branch honours g.side — picker house, not a global broadcast.
+    match g.kind {
+        PowerupKind::Money => {
+            (sink.add_credits)(g.side, g.data.max(0));
+        }
+        PowerupKind::Reveal => {
+            (sink.reveal_map)(g.side);
+        }
+        PowerupKind::Darkness => {
+            (sink.reset_shroud)(g.side);
+        }
+        PowerupKind::Tiberium => {
+            // Up to 6 neighbouring cells; each call is a single-cell upsert.
+            let mut placed = 0u8;
+            for dy in -2..=2 {
+                for dx in -2..=2 {
+                    if placed >= 6 {
+                        return;
+                    }
+                    let x = i32::from(g.x).saturating_add(dx);
+                    let y = i32::from(g.y).saturating_add(dy);
+                    (sink.place_ore)(x, y, 3);
+                    placed = placed.saturating_add(1);
+                }
+            }
+        }
+        PowerupKind::Icbm => {
+            // Cross-card: session drains via FieldHost::drain_icbm_gifts → Support gift.
+            if !icbm.contains(&g.side) {
+                icbm.push(g.side);
+            }
+        }
+        PowerupKind::Unit
+        | PowerupKind::Veteran
+        | PowerupKind::Cloak
+        | PowerupKind::Invulnerability
+        | PowerupKind::HealBase
+        | PowerupKind::Armor
+        | PowerupKind::Firepower
+        | PowerupKind::Speed
+        | PowerupKind::Explosion
+        | PowerupKind::Napalm
+        | PowerupKind::Gas => {
+            // Applied inside sim `grant_powerup` (unit / upgrade / stealth / invuln / blast).
+        }
+        _ => {}
+    }
+}
+
+fn default_data(kind: PowerupKind) -> i32 {
+    match kind {
+        PowerupKind::Money => 2000,
+        PowerupKind::Armor | PowerupKind::Firepower | PowerupKind::Speed => 1500,
+        PowerupKind::Veteran => 1,
+        PowerupKind::Explosion | PowerupKind::Napalm => 500,
+        _ => 0,
+    }
+}
+
+fn default_powerups() -> Vec<PowerupWeight> {
+    vec![
+        PowerupWeight {
+            kind: PowerupKind::Money,
+            shares: 50,
+            water_ok: true,
+            data: 2000,
+        },
+        PowerupWeight {
+            kind: PowerupKind::HealBase,
+            shares: 10,
+            water_ok: false,
+            data: 0,
+        },
+        PowerupWeight {
+            kind: PowerupKind::Armor,
+            shares: 5,
+            water_ok: false,
+            data: 1500,
+        },
+        PowerupWeight {
+            kind: PowerupKind::Firepower,
+            shares: 5,
+            water_ok: false,
+            data: 1500,
+        },
+        PowerupWeight {
+            kind: PowerupKind::Speed,
+            shares: 5,
+            water_ok: false,
+            data: 1500,
+        },
+        PowerupWeight {
+            kind: PowerupKind::Reveal,
+            shares: 5,
+            water_ok: true,
+            data: 0,
+        },
+        PowerupWeight {
+            kind: PowerupKind::Darkness,
+            shares: 3,
+            water_ok: true,
+            data: 0,
+        },
+        PowerupWeight {
+            kind: PowerupKind::Veteran,
+            shares: 5,
+            water_ok: false,
+            data: 1,
+        },
+        PowerupWeight {
+            kind: PowerupKind::Unit,
+            shares: 10,
+            water_ok: false,
+            data: 0,
+        },
+        PowerupWeight {
+            kind: PowerupKind::Cloak,
+            shares: 3,
+            water_ok: false,
+            data: 0,
+        },
+        PowerupWeight {
+            kind: PowerupKind::Invulnerability,
+            shares: 2,
+            water_ok: false,
+            data: 0,
+        },
+        PowerupWeight {
+            kind: PowerupKind::Icbm,
+            shares: 2,
+            water_ok: false,
+            data: 0,
+        },
+        PowerupWeight {
+            kind: PowerupKind::Explosion,
+            shares: 5,
+            water_ok: true,
+            data: 500,
+        },
+        PowerupWeight {
+            kind: PowerupKind::Napalm,
+            shares: 2,
+            water_ok: true,
+            data: 500,
+        },
+        PowerupWeight {
+            kind: PowerupKind::Tiberium,
+            shares: 3,
+            water_ok: false,
+            data: 0,
+        },
+    ]
+}
+
+/// Prefer indexed `[Powerups]`; fall back to classic default shares when empty.
+fn powerups_from_rules(rules: Option<&Rules>) -> Vec<PowerupWeight> {
+    let Some(rules) = rules else {
+        return default_powerups();
+    };
+    let rows = rules.powerups();
+    if rows.is_empty() {
+        return default_powerups();
+    }
+    rows.to_vec()
+}
+
+fn crate_rules_from_rules(rules: Option<&Rules>) -> CrateRules {
+    rules.map(|r| r.crates).unwrap_or_default()
+}
+
+fn radiation_from_rules(rules: Option<&Rules>) -> RadiationRules {
+    rules.map(|r| r.radiation).unwrap_or_default()
+}
+
+/// Resolve `[Radiation] RadSiteWarhead` verses onto the battle field.
+///
+/// Empty / missing name falls back to classic `RadSite`. Missing warhead section
+/// leaves the sim defaults (100% verses, radiation flag on).
+fn bind_rad_site_warhead(battle: &mut Battle, rules: Option<&Rules>) {
+    let Some(rules) = rules else {
+        return;
+    };
+    let named = rules.general.radiation.site_warhead.as_str();
+    let key = if named.is_empty() { "RadSite" } else { named };
+    let Some(wh) = rules.warhead(key) else {
+        return;
+    };
+    let mut verses = [1000i32; 11];
+    for (i, &v) in wh.verses.iter().take(11).enumerate() {
+        verses[i] = v;
+    }
+    battle.set_rad_site_warhead(verses, wh.radiation);
+}
+
+fn ambient_from_rules(rules: Option<&Rules>) -> (u16, u16) {
+    rules
+        .map(|r| r.ambient_change())
+        .unwrap_or((100, 10))
+}
+
+fn is_bridge_overlay(id: u16) -> bool {
+    (24..=25).contains(&id)
+        || (74..=99).contains(&id)
+        || (205..=230).contains(&id)
+        || (237..=238).contains(&id)
+}
+
+fn is_wall_overlay(id: u16) -> bool {
+    (1..=10).contains(&id) || id == 27
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rules::{Rules, Sections};
+    use rera21_sim::battle::{KIND_INFANTRY, SIDE_ENEMY, SIDE_PLAYER, Unit, default_hp};
+    use std::collections::HashMap;
+
+    fn sections(entries: &[(&str, &[(&str, &str)])]) -> Sections {
+        let mut map = Sections::new();
+        for (name, pairs) in entries {
+            map.insert(
+                (*name).to_string(),
+                pairs
+                    .iter()
+                    .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                    .collect(),
+            );
+        }
+        map
+    }
+
+    #[test]
+    fn bind_seeds_milliscale_factor_and_rad_deploy() {
+        let rules = Rules::new(&sections(&[
+            ("InfantryTypes", &[("0", "RADU")]),
+            (
+                "RADU",
+                &[
+                    ("Primary", "Beam"),
+                    ("Secondary", "Erupt"),
+                    ("Deployer", "yes"),
+                    ("DeployFire", "yes"),
+                    ("UndeployDelay", "0"),
+                ],
+            ),
+            (
+                "Beam",
+                &[
+                    ("Damage", "10"),
+                    ("Range", "3"),
+                    ("ROF", "20"),
+                    ("Warhead", "SA"),
+                ],
+            ),
+            (
+                "Erupt",
+                &[
+                    ("Damage", "1"),
+                    ("Range", "1"),
+                    ("ROF", "50"),
+                    ("Warhead", "RadWh"),
+                    ("AreaFire", "yes"),
+                    ("RadLevel", "120"),
+                ],
+            ),
+            ("SA", &[("Verses", "100%")]),
+            ("RadWh", &[("Verses", "100%"), ("CellSpread", "2")]),
+            (
+                "Radiation",
+                &[
+                    ("RadLevelFactor", "0.2"),
+                    ("RadApplicationDelay", "8"),
+                    ("RadDurationMultiple", "2"),
+                    ("RadLevelDelay", "16"),
+                ],
+            ),
+        ]));
+        assert_eq!(rules.radiation.level_factor, 200);
+        let spec = rules.rad_deploy_of("RADU").expect("rad deploy");
+        assert_eq!(spec.level, 120);
+        assert_eq!(spec.radius_256, 3*256);
+
+        // Must keep a living opponent: Battle::new runs refresh_winner, and a
+        // player-only roster sets winner immediately — toggle_stance then refuses
+        // (same gate as brace) even though can_toggle_stance still looks eligible.
+        let mut battle = Battle::new(
+            6,
+            4,
+            vec![
+                Unit {
+                    id: 1,
+                    side: SIDE_PLAYER,
+                    x: 2,
+                    y: 2,
+                    hp: default_hp(KIND_INFANTRY),
+                    kind: KIND_INFANTRY,
+                },
+                Unit {
+                    id: 9,
+                    side: SIDE_ENEMY,
+                    x: 5,
+                    y: 3,
+                    hp: default_hp(KIND_INFANTRY),
+                    kind: KIND_INFANTRY,
+                },
+            ],
+            vec![false; 24],
+        );
+        assert!(battle.winner().is_none());
+        let mut host = FieldHost::bind(&mut battle, Some(&rules), 1, false, 1);
+        let mut meta = HashMap::new();
+        meta.insert(
+            1,
+            UnitMeta {
+                type_id: Some("RADU".into()),
+                max_hp: None,
+                sight: None,
+            },
+        );
+        host.bind_unit_flags(&mut battle, &meta, Some(&rules));
+        assert!(battle.has_rad_deploy(1));
+        assert!(battle.can_toggle_stance(1));
+        assert!(battle.toggle_stance(1));
+        assert!(battle.is_deployed(1));
+
+        // Prep then first area-fire pulse (DeployFire + RadLevel + CellSpread+1).
+        let mut credits = |_: u8, _: i32| {};
+        let mut reveal = |_: u8| {};
+        let mut shroud = |_: u8| {};
+        let mut ore = |_: i32, _: i32, _: u8| {};
+        let mut sink = FieldSink {
+            add_credits: &mut credits,
+            reveal_map: &mut reveal,
+            reset_shroud: &mut shroud,
+            place_ore: &mut ore,
+        };
+        for _ in 0..16 {
+            host.tick(&mut battle, &mut sink);
+        }
+        assert!(battle.rad_site_level_at(2, 2) >= 120);
+        assert!(battle.radiation_active());
+    }
+
+    #[test]
+    fn bind_applies_rad_site_warhead_verses_to_field_damage() {
+        let rules = Rules::new(&sections(&[
+            (
+                "Radiation",
+                &[
+                    ("RadLevelFactor", "1.0"),
+                    ("RadApplicationDelay", "0"),
+                    ("RadSiteWarhead", "RadSite"),
+                ],
+            ),
+            ("Warheads", &[("0", "RadSite"), ("1", "SA")]),
+            (
+                "RadSite",
+                &[
+                    (
+                        "Verses",
+                        "100%,100%,100%,50%,10%,10%,0%,0%,0%,100%,100%",
+                    ),
+                    ("Radiation", "yes"),
+                ],
+            ),
+            ("InfantryTypes", &[("0", "E1")]),
+            ("E1", &[("Primary", "M60")]),
+            (
+                "M60",
+                &[
+                    ("Damage", "15"),
+                    ("Range", "4"),
+                    ("ROF", "20"),
+                    ("Warhead", "SA"),
+                ],
+            ),
+            ("SA", &[("Verses", "100%")]),
+        ]));
+        assert_eq!(rules.general.radiation.site_warhead, "RadSite");
+        let wh = rules.warhead("RadSite").expect("RadSite warhead");
+        assert_eq!(wh.verses[3], 500);
+        assert_eq!(wh.verses[6], 0);
+        assert!(wh.radiation);
+
+        let mut battle = Battle::new(
+            4,
+            4,
+            vec![
+                Unit {
+                    id: 1,
+                    side: SIDE_ENEMY,
+                    x: 1,
+                    y: 1,
+                    hp: default_hp(KIND_INFANTRY),
+                    kind: KIND_INFANTRY,
+                },
+                Unit {
+                    id: 9,
+                    side: SIDE_PLAYER,
+                    x: 3,
+                    y: 3,
+                    hp: default_hp(KIND_INFANTRY),
+                    kind: KIND_INFANTRY,
+                },
+            ],
+            vec![false; 16],
+        );
+        let mut host = FieldHost::bind(&mut battle, Some(&rules), 1, false, 3);
+        // Light armor (3) takes 50% of level×factor.
+        assert!(battle.configure(
+            1,
+            rera21_sim::battle::UnitSpec {
+                max_hp: default_hp(KIND_INFANTRY),
+                targets: 1,
+                range_256: 256,
+                damage: 0,
+                rof: 15,
+                speed: 4,
+                armor: 3,
+                verses: [1000; 11],
+                secondary: None,
+            },
+        ));
+        assert!(battle.create_rad_site(1, 1, 100, 1));
+        let mut credits = |_: u8, _: i32| {};
+        let mut reveal = |_: u8| {};
+        let mut shroud = |_: u8| {};
+        let mut ore = |_: i32, _: i32, _: u8| {};
+        let mut sink = FieldSink {
+            add_credits: &mut credits,
+            reveal_map: &mut reveal,
+            reset_shroud: &mut shroud,
+            place_ore: &mut ore,
+        };
+        // Arm then dose (application_delay 0).
+        host.tick(&mut battle, &mut sink);
+        host.tick(&mut battle, &mut sink);
+        let hp = battle
+            .units()
+            .iter()
+            .find(|u| u.id == 1)
+            .map(|u| u.hp)
+            .unwrap_or(0);
+        assert_eq!(
+            default_hp(KIND_INFANTRY) - hp,
+            50,
+            "RadSite light armor verse halves the cell dose"
+        );
+    }
+
+    #[test]
+    fn rad_deploy_toggle_rejects_after_winner() {
+        let rules = Rules::new(&sections(&[
+            ("InfantryTypes", &[("0", "RADU")]),
+            (
+                "RADU",
+                &[
+                    ("Primary", "Beam"),
+                    ("Secondary", "Erupt"),
+                    ("Deployer", "yes"),
+                    ("DeployFire", "yes"),
+                    ("UndeployDelay", "0"),
+                ],
+            ),
+            (
+                "Beam",
+                &[
+                    ("Damage", "10"),
+                    ("Range", "3"),
+                    ("ROF", "20"),
+                    ("Warhead", "SA"),
+                ],
+            ),
+            (
+                "Erupt",
+                &[
+                    ("Damage", "1"),
+                    ("Range", "1"),
+                    ("ROF", "50"),
+                    ("Warhead", "RadWh"),
+                    ("AreaFire", "yes"),
+                    ("RadLevel", "80"),
+                ],
+            ),
+            ("SA", &[("Verses", "100%")]),
+            ("RadWh", &[("Verses", "100%"), ("CellSpread", "1")]),
+            (
+                "Radiation",
+                &[("RadLevelFactor", "0.2"), ("RadApplicationDelay", "8")],
+            ),
+        ]));
+        let mut battle = Battle::new(
+            4,
+            4,
+            vec![Unit {
+                id: 1,
+                side: SIDE_PLAYER,
+                x: 1,
+                y: 1,
+                hp: default_hp(KIND_INFANTRY),
+                kind: KIND_INFANTRY,
+            }],
+            vec![false; 16],
+        );
+        assert!(battle.winner().is_some(), "solo roster ends the battle");
+        let host = FieldHost::bind(&mut battle, Some(&rules), 1, false, 2);
+        let mut meta = HashMap::new();
+        meta.insert(
+            1,
+            UnitMeta {
+                type_id: Some("RADU".into()),
+                max_hp: None,
+                sight: None,
+            },
+        );
+        host.bind_unit_flags(&mut battle, &meta, Some(&rules));
+        assert!(battle.has_rad_deploy(1));
+        assert!(
+            !battle.toggle_stance(1),
+            "winner gate must block rad deploy toggle"
+        );
+        assert!(!battle.is_deployed(1));
+    }
+}

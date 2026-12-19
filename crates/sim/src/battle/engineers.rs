@@ -1,11 +1,13 @@
-//! Player engineer capture of enemy capturable buildings and neutral capturable sites.
-//! Neutral sites require `special.capturable` and no garrison capacity (not shelters).
+//! Engineer capture / repair and spy infiltrate of buildings.
+//! Neutral capture sites require `special.capturable` and no garrison capacity (not shelters).
+//! Repair uses friendly (or neutral shelter) `Quarters::repairable` buildings below max HP.
+//! Infiltrate uses hostile `Quarters::spyable` buildings and spy `Quarters::infiltrate`.
 //! Approach picks one footprint-edge cell; ticks keep a valid edge Move (no map-wide search).
-//! Parent owns `Agent::engineer_target` / `special`, tick wiring, and Special defaults.
+//! Parent owns `Agent::engineer_target` / `special` / `quarters`, tick wiring, and defaults.
 
 use super::{
-    Battle, KIND_BASE, KIND_INFANTRY, MOBILITY_FLY, Order, SIDE_ENEMY, SIDE_NEUTRAL, SIDE_PLAYER,
-    chebyshev, maneuvers::Maneuver, neighbors4,
+    Battle, KIND_BASE, KIND_INFANTRY, MOBILITY_FLY, Order, SIDE_ALLY, SIDE_ENEMY, SIDE_NEUTRAL,
+    SIDE_PLAYER, chebyshev, entry::BuildingPulse, maneuvers::Maneuver, neighbors4,
 };
 
 /// Chebyshev distance to the footprint beyond which Attack-style approach (C4)
@@ -13,7 +15,30 @@ use super::{
 /// Matches the monotone cutoff in `next_step` so far legs stay cheap on large maps.
 const ATTACK_EDGE_BFS_RANGE: i32 = 8;
 
+#[derive(Clone, Copy)]
+enum EngineerMode {
+    Capture,
+    Repair,
+    Infiltrate,
+}
+
 impl Battle {
+    /// Static target checks for pointer feedback. Reachability is evaluated on command.
+    pub fn engineer_target(&self, id: u32, target: u32) -> Option<bool> {
+        let ui = self.index_of(id)?;
+        let ti = self.index_of(target)?;
+        if self.winner.is_some() || !self.capture_engineer_ok(ui) {
+            return None;
+        }
+        if self.capture_building_ok(ti) {
+            Some(true)
+        } else if self.repair_building_ok(ui, ti) {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
     /// Order a living player engineer to capture a living enemy capturable building
     /// or a neutral capturable site (`SIDE_NEUTRAL`, capturable, capacity 0).
     /// On success: cancels boarding, clears maneuver, stores `engineer_target`, and
@@ -36,6 +61,119 @@ impl Battle {
             return false;
         }
 
+        if !self.adjacent_to_capture_target(ui, ti) {
+            self.ensure_occupancy();
+            if self.capture_approach_cell(ui, ti).is_none() {
+                return false;
+            }
+        }
+        self.commit_engineer_approach(id, target, ui, ti)
+    }
+
+    /// Order a living player engineer to repair a damaged repairable building.
+    /// Friendly combatant buildings, or neutral shelters with `repairable`, are admitted.
+    /// Consumes the engineer on a later [`Self::tick_engineers`] once adjacent.
+    pub fn repair_building(&mut self, id: u32, target: u32) -> bool {
+        if self.winner.is_some() {
+            return false;
+        }
+        let Some(ui) = self.index_of(id) else {
+            return false;
+        };
+        if !self.capture_engineer_ok(ui) {
+            return false;
+        }
+        let Some(ti) = self.index_of(target) else {
+            return false;
+        };
+        if !self.repair_building_ok(ui, ti) {
+            return false;
+        }
+        self.commit_engineer_approach(id, target, ui, ti)
+    }
+
+    /// Order a living player spy to infiltrate a hostile spyable building.
+    /// Consumes the spy on a later [`Self::tick_engineers`] once adjacent.
+    pub fn infiltrate(&mut self, id: u32, target: u32) -> bool {
+        if self.winner.is_some() {
+            return false;
+        }
+        let Some(ui) = self.index_of(id) else {
+            return false;
+        };
+        if !self.infiltrate_spy_ok(ui) {
+            return false;
+        }
+        let Some(ti) = self.index_of(target) else {
+            return false;
+        };
+        if !self.infiltrate_building_ok(ui, ti) {
+            return false;
+        }
+        self.commit_engineer_approach(id, target, ui, ti)
+    }
+
+    /// Advance pending capture / repair / infiltrate orders.
+    pub(super) fn tick_engineers(&mut self) {
+        let mut ui = 0;
+        while ui < self.units.len() {
+            let Some(target) = self.agents[ui].engineer_target else {
+                ui += 1;
+                continue;
+            };
+            let spy = self.infiltrate_spy_ok(ui);
+            let eng = self.capture_engineer_ok(ui);
+            if !spy && !eng {
+                self.clear_capture_at(ui);
+                ui += 1;
+                continue;
+            }
+            let Some(ti) = self.index_of(target) else {
+                self.clear_capture_at(ui);
+                ui += 1;
+                continue;
+            };
+            let mode = if spy && self.infiltrate_building_ok(ui, ti) {
+                EngineerMode::Infiltrate
+            } else if eng && self.repair_building_ok(ui, ti) {
+                EngineerMode::Repair
+            } else if eng && self.capture_building_ok(ti) {
+                EngineerMode::Capture
+            } else {
+                self.clear_capture_at(ui);
+                ui += 1;
+                continue;
+            };
+            if !self.adjacent_to_capture_target(ui, ti) {
+                self.ensure_occupancy();
+                if self.capture_move_still_valid(ui, ti) {
+                    ui += 1;
+                    continue;
+                }
+                if let Some((x, y)) = self.capture_approach_cell(ui, ti) {
+                    self.ensure_capture_move(ui, x, y);
+                } else {
+                    self.clear_capture_at(ui);
+                }
+                ui += 1;
+                continue;
+            }
+            match mode {
+                EngineerMode::Capture => self.apply_capture(ui, ti),
+                EngineerMode::Repair => self.apply_repair(ui, ti),
+                EngineerMode::Infiltrate => self.apply_infiltrate(ui, ti),
+            }
+            ui += 1;
+        }
+    }
+
+    fn commit_engineer_approach(
+        &mut self,
+        id: u32,
+        target: u32,
+        ui: usize,
+        ti: usize,
+    ) -> bool {
         let adjacent = self.adjacent_to_capture_target(ui, ti);
         let approach = if adjacent {
             None
@@ -50,7 +188,7 @@ impl Battle {
 
         self.cancel_boarding(&[id]);
         self.cancel_garrison(&[id]);
-        // Re-resolve after boarding / garrison cancel (indices stay stable; id lookup is cheap).
+        self.cancel_entry(&[id]);
         let Some(ui) = self.index_of(id) else {
             return false;
         };
@@ -68,51 +206,6 @@ impl Battle {
         true
     }
 
-    /// Advance pending captures: drop invalid targets; when adjacent, consume the
-    /// engineer (`hp = 0` for this tick's cull) and permanently flip the building
-    /// to [`SIDE_PLAYER`] while keeping id / hp / footprint.
-    pub(super) fn tick_engineers(&mut self) {
-        let mut ui = 0;
-        while ui < self.units.len() {
-            let Some(target) = self.agents[ui].engineer_target else {
-                ui += 1;
-                continue;
-            };
-            if !self.capture_engineer_ok(ui) {
-                self.clear_capture_at(ui);
-                ui += 1;
-                continue;
-            }
-            let Some(ti) = self.index_of(target) else {
-                self.clear_capture_at(ui);
-                ui += 1;
-                continue;
-            };
-            if !self.capture_building_ok(ti) {
-                self.clear_capture_at(ui);
-                ui += 1;
-                continue;
-            }
-            if !self.adjacent_to_capture_target(ui, ti) {
-                self.ensure_occupancy();
-                // Keep a still-valid edge Move; do not re-pick every tick.
-                if self.capture_move_still_valid(ui, ti) {
-                    ui += 1;
-                    continue;
-                }
-                if let Some((x, y)) = self.capture_approach_cell(ui, ti) {
-                    self.ensure_capture_move(ui, x, y);
-                } else {
-                    self.clear_capture_at(ui);
-                }
-                ui += 1;
-                continue;
-            }
-            self.apply_capture(ui, ti);
-            ui += 1;
-        }
-    }
-
     /// Clear `engineer_target` (and idle) only for the given unit ids.
     pub(super) fn cancel_capture(&mut self, ids: &[u32]) {
         if ids.is_empty() {
@@ -128,11 +221,16 @@ impl Battle {
     }
 
     fn capture_engineer_ok(&self, ui: usize) -> bool {
+        self.engineer_side_ok(ui, SIDE_PLAYER)
+    }
+
+    /// Living engineer infantry of `side` (player path hard-codes [`SIDE_PLAYER`]).
+    fn engineer_side_ok(&self, ui: usize, side: u8) -> bool {
         if ui >= self.units.len() {
             return false;
         }
         let u = self.units[ui];
-        if u.side != SIDE_PLAYER || u.hp <= 0 || u.kind != KIND_INFANTRY {
+        if u.side != side || u.hp <= 0 || u.kind != KIND_INFANTRY {
             return false;
         }
         if !self.agents[ui].special.engineer {
@@ -145,6 +243,168 @@ impl Battle {
             return false;
         }
         true
+    }
+
+    fn infiltrate_spy_ok(&self, ui: usize) -> bool {
+        self.infiltrate_side_ok(ui, SIDE_PLAYER)
+    }
+
+    fn infiltrate_side_ok(&self, ui: usize, side: u8) -> bool {
+        if ui >= self.units.len() {
+            return false;
+        }
+        let u = self.units[ui];
+        if u.side != side || u.hp <= 0 || u.kind != KIND_INFANTRY {
+            return false;
+        }
+        if !self.agents[ui]
+            .quarters
+            .as_ref()
+            .is_some_and(|q| q.infiltrate)
+        {
+            return false;
+        }
+        if self.agents[ui].mobility == MOBILITY_FLY {
+            return false;
+        }
+        if self.is_controlled(u.id) {
+            return false;
+        }
+        true
+    }
+
+    /// Damaged repairable building: same side, or neutral shelter the engineer may service.
+    fn repair_building_ok(&self, ui: usize, ti: usize) -> bool {
+        if ti >= self.units.len() || ui >= self.units.len() {
+            return false;
+        }
+        let b = self.units[ti];
+        if b.hp <= 0 || b.kind != KIND_BASE {
+            return false;
+        }
+        if !self.agents[ti]
+            .quarters
+            .as_ref()
+            .is_some_and(|q| q.repairable)
+        {
+            return false;
+        }
+        if self.is_controlled(b.id) {
+            return false;
+        }
+        if self.building_up(ti) {
+            return false;
+        }
+        let max = self.unit_max_hp(ti);
+        if b.hp >= max {
+            return false;
+        }
+        let side = self.units[ui].side;
+        if b.side == side {
+            return true;
+        }
+        // Neutral shelter with repairable (bridge hut / tech repair) — not capturable sites.
+        if b.side == SIDE_NEUTRAL {
+            return self.agents[ti]
+                .quarters
+                .as_ref()
+                .is_some_and(|q| q.capacity > 0 || q.map_garrison);
+        }
+        false
+    }
+
+    fn infiltrate_building_ok(&self, ui: usize, ti: usize) -> bool {
+        if ti >= self.units.len() || ui >= self.units.len() {
+            return false;
+        }
+        let b = self.units[ti];
+        if b.hp <= 0 || b.kind != KIND_BASE {
+            return false;
+        }
+        if !self.agents[ti]
+            .quarters
+            .as_ref()
+            .is_some_and(|q| q.spyable)
+        {
+            return false;
+        }
+        if self.is_controlled(b.id) {
+            return false;
+        }
+        if self.building_up(ti) {
+            return false;
+        }
+        let side = self.units[ui].side;
+        if b.side == side || b.side == SIDE_NEUTRAL {
+            return false;
+        }
+        if self.skirmish_configured() {
+            return self.hostile(side, b.side);
+        }
+        // Default duel: only the opposing combatant seat.
+        matches!(
+            (side, b.side),
+            (SIDE_PLAYER, SIDE_ENEMY) | (SIDE_ENEMY, SIDE_PLAYER) | (SIDE_ALLY, SIDE_ENEMY)
+                | (SIDE_ENEMY, SIDE_ALLY)
+        )
+    }
+
+    fn apply_repair(&mut self, eng_ui: usize, building_ui: usize) {
+        let building_id = self.units[building_ui].id;
+        let eng_id = self.units[eng_ui].id;
+        let max = self.unit_max_hp(building_ui);
+        self.units[building_ui].hp = max;
+        self.agents[building_ui].order = Order::Idle;
+        self.agents[building_ui].retaliate = false;
+
+        self.units[eng_ui].hp = 0;
+        self.agents[eng_ui].engineer_target = None;
+        self.agents[eng_ui].order = Order::Idle;
+        self.agents[eng_ui].retaliate = false;
+        self.clear_maneuver(eng_ui);
+
+        self.record_campaign_event(super::CampaignEvent::Enter {
+            target: building_id,
+            actor: eng_id,
+        });
+        self.record_campaign_event(super::CampaignEvent::Consumed { id: eng_id });
+        self.push_building_pulse(BuildingPulse::Repaired {
+            building: building_id,
+            actor: eng_id,
+        });
+
+        // Building is full — drop other engineers still targeting it for repair.
+        let n = self.agents.len();
+        let mut i = 0;
+        while i < n {
+            if self.agents[i].engineer_target == Some(building_id) && self.capture_engineer_ok(i) {
+                self.clear_capture_at(i);
+            }
+            i = i.saturating_add(1);
+        }
+    }
+
+    fn apply_infiltrate(&mut self, spy_ui: usize, building_ui: usize) {
+        let building_id = self.units[building_ui].id;
+        let spy_id = self.units[spy_ui].id;
+        let spy_side = self.units[spy_ui].side;
+
+        self.units[spy_ui].hp = 0;
+        self.agents[spy_ui].engineer_target = None;
+        self.agents[spy_ui].order = Order::Idle;
+        self.agents[spy_ui].retaliate = false;
+        self.clear_maneuver(spy_ui);
+
+        self.record_campaign_event(super::CampaignEvent::Enter {
+            target: building_id,
+            actor: spy_id,
+        });
+        self.record_campaign_event(super::CampaignEvent::Consumed { id: spy_id });
+        self.push_building_pulse(BuildingPulse::Infiltrated {
+            building: building_id,
+            actor: spy_id,
+            side: spy_side,
+        });
     }
 
     fn capture_building_ok(&self, ti: usize) -> bool {
@@ -1019,5 +1279,121 @@ mod tests {
             fail.units().iter().find(|u| u.id == 11).unwrap().side,
             SIDE_ENEMY
         );
+    }
+
+    #[test]
+    fn repair_consumes_engineer_and_fills_building() {
+        let mut b = Battle::new(
+            6,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                u(2, SIDE_PLAYER, KIND_BASE, 2, 1),
+                u(3, SIDE_ENEMY, KIND_INFANTRY, 5, 3),
+            ],
+            open_map(6, 4),
+        );
+        mark_engineer(&mut b, 1);
+        assert!(b.configure_quarters(
+            2,
+            crate::battle::Quarters {
+                repairable: true,
+                ..Default::default()
+            },
+        ));
+        let bi = b.index_of(2).unwrap();
+        let max = b.unit_max_hp(bi);
+        b.units[bi].hp = max / 2;
+        assert!(b.repair_building(1, 2));
+        b.tick_engineers();
+        assert!(b.units().iter().any(|u| u.id == 1 && u.hp <= 0));
+        assert_eq!(b.units().iter().find(|u| u.id == 2).unwrap().hp, max);
+        assert!(b
+            .building_pulses()
+            .iter()
+            .any(|p| matches!(p, BuildingPulse::Repaired { building: 2, actor: 1 })));
+    }
+
+    #[test]
+    fn infiltrate_consumes_spy_on_hostile_spyable() {
+        let mut b = Battle::new(
+            6,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                u(2, SIDE_ENEMY, KIND_BASE, 2, 1),
+            ],
+            open_map(6, 4),
+        );
+        assert!(b.configure_quarters(
+            1,
+            crate::battle::Quarters {
+                infiltrate: true,
+                ..Default::default()
+            },
+        ));
+        assert!(b.configure_quarters(
+            2,
+            crate::battle::Quarters {
+                spyable: true,
+                ..Default::default()
+            },
+        ));
+        assert!(b.infiltrate(1, 2));
+        b.tick_engineers();
+        assert!(b.units().iter().any(|u| u.id == 1 && u.hp <= 0));
+        assert_eq!(
+            b.units().iter().find(|u| u.id == 2).unwrap().side,
+            SIDE_ENEMY,
+            "infiltrate does not flip ownership"
+        );
+        assert!(b.building_pulses().iter().any(|p| matches!(
+            p,
+            BuildingPulse::Infiltrated {
+                building: 2,
+                actor: 1,
+                side: SIDE_PLAYER
+            }
+        )));
+    }
+
+    #[test]
+    fn repair_rejects_full_hp_and_infiltrate_rejects_friendly() {
+        let mut b = Battle::new(
+            8,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                u(2, SIDE_PLAYER, KIND_BASE, 2, 1),
+                u(3, SIDE_PLAYER, KIND_INFANTRY, 3, 1),
+                u(4, SIDE_PLAYER, KIND_BASE, 4, 1),
+                u(5, SIDE_ENEMY, KIND_INFANTRY, 7, 3),
+            ],
+            open_map(8, 4),
+        );
+        mark_engineer(&mut b, 1);
+        assert!(b.configure_quarters(
+            2,
+            crate::battle::Quarters {
+                repairable: true,
+                ..Default::default()
+            },
+        ));
+        assert!(b.configure_quarters(
+            3,
+            crate::battle::Quarters {
+                infiltrate: true,
+                ..Default::default()
+            },
+        ));
+        assert!(b.configure_quarters(
+            4,
+            crate::battle::Quarters {
+                spyable: true,
+                ..Default::default()
+            },
+        ));
+        assert!(!b.repair_building(1, 2), "full HP rejected");
+        assert!(!b.infiltrate(3, 4), "friendly spyable rejected");
     }
 }

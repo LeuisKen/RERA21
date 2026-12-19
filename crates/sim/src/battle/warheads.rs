@@ -1,0 +1,605 @@
+//! Special warhead hit dispatch for [`Battle`].
+//!
+//! Hit-time effects (mind control, parasite, temporal, berserk, Ivan, electric,
+//! magnetic, drain, disarm, disguise, delay-kill) are applied here. Per-tick
+//! expiry / damage / cleanup live in [`super::status`].
+//!
+//! Loaded as `battle::control::{warheads,status}` so storage rides on the existing
+//! [`super::Control`] field (no battle.rs edit). [`Battle::tick_control`] runs
+//! [`Battle::tick_status`] each tick.
+//!
+//! # Ballistics / main entry points
+//!
+//! - [`Battle::configure_warhead`] — bind primary/secondary special flags
+//! - [`Battle::set_combat_damage`] — Ivan / drain / parasite cull knobs
+//! - [`Battle::warhead_hit`] — on impact, before ordinary HP detonation
+//! - [`Battle::warhead_effects`] — read bound flags for targeting / ROF
+//! - [`Battle::tick_status`] — also invoked from [`Battle::tick_control`]
+//!
+//! Mind-control primaries with `Special.capacity > 0` still use [`Battle::control_fire`]
+//! from combat collect; `warhead_hit` also routes `mind_control` there.
+
+use super::super::{
+    Battle, KIND_BASE, KIND_INFANTRY, KIND_TANK, MOBILITY_FLY, Order, SIDE_ALLY, SIDE_PLAYER,
+};
+
+/// Compact special-effect flags for one weapon slot (no string names on the hot path).
+/// Aligns with match `WarheadProfile` gates plus psychedelic (berserk).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct WarheadEffects {
+    pub mind_control: bool,
+    pub temporal: bool,
+    pub parasite: bool,
+    pub psychedelic: bool,
+    pub poison: bool,
+    pub ivan_bomb: bool,
+    pub bomb_disarm: bool,
+    pub electric_assault: bool,
+    pub is_locomotor: bool,
+    pub sonic: bool,
+    pub makes_disguise: bool,
+    pub causes_delay_kill: bool,
+    pub culling: bool,
+    pub rocker: bool,
+    /// `Paralyzes=` frames; `0` = not a paralyzing parasite warhead.
+    pub paralyzes: u16,
+    /// `DelayKillFrames=` when [`Self::causes_delay_kill`].
+    pub delay_kill_frames: u16,
+    /// `DelayKillAtMax` millipercent (0..=1000+); scales delay by splash distance later.
+    pub delay_kill_at_max_1000: u16,
+}
+
+impl WarheadEffects {
+    /// True when impact must not run ordinary splash/HP detonation.
+    pub fn consumes_detonation(self) -> bool {
+        self.mind_control
+            || self.temporal
+            || self.parasite
+            || self.psychedelic
+            || self.ivan_bomb
+            || self.bomb_disarm
+            || self.electric_assault
+            || self.is_locomotor
+            || self.makes_disguise
+            || self.sonic
+    }
+
+    /// True when any special flag is set (including delay-kill / poison overlays).
+    pub fn any(self) -> bool {
+        self.consumes_detonation()
+            || self.poison
+            || self.causes_delay_kill
+            || self.culling
+            || self.rocker
+            || self.paralyzes > 0
+    }
+}
+
+/// Outcome of [`Battle::warhead_hit`] for the ballistics parent.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WarheadHitResult {
+    /// When `false`, skip ordinary HP / splash detonation for this impact.
+    pub detonate_normally: bool,
+    /// At least one special branch ran (success or gated reject still counts as handled).
+    pub applied_special: bool,
+}
+
+impl Default for WarheadHitResult {
+    fn default() -> Self {
+        Self {
+            detonate_normally: true,
+            applied_special: false,
+        }
+    }
+}
+
+/// Global combat-damage knobs consumed by special warheads / status ticks.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CombatDamage {
+    pub ivan_timed_delay: u32,
+    pub ivan_damage: i32,
+    pub drain_money_frame_delay: u32,
+    pub drain_money_amount: u32,
+    /// Organic parasite damage period (`ROCKING_TICKS + 2` = 36).
+    pub parasite_organic_period: u16,
+    /// ConditionRed millipercent for parasite cull (default 250 = 25%).
+    pub condition_red_1000: u16,
+    /// ConditionYellow millipercent for elite cull (default 500).
+    pub condition_yellow_1000: u16,
+}
+
+impl Default for CombatDamage {
+    fn default() -> Self {
+        Self {
+            ivan_timed_delay: 45,
+            ivan_damage: 100,
+            drain_money_frame_delay: 0,
+            drain_money_amount: 0,
+            parasite_organic_period: 36,
+            condition_red_1000: 250,
+            condition_yellow_1000: 500,
+        }
+    }
+}
+
+/// Fuse / death splash profile for planted charges (CellSpread + PercentAtMax).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct IvanDetonation {
+    pub verses: [i32; 11],
+    pub spread_256: u16,
+    pub edge_1000: u16,
+}
+
+impl Default for IvanDetonation {
+    fn default() -> Self {
+        // CellSpread 1.5 → 384/256; PercentAtMax 0.25 → 250.
+        Self {
+            verses: [1000; 11],
+            spread_256: 384,
+            edge_1000: 250,
+        }
+    }
+}
+
+/// Sparse weapon-slot bindings + combat-damage table. Empty vecs allocate nothing.
+#[derive(Default)]
+pub(super) struct Warheads {
+    /// Sorted by unit id; each row holds primary / secondary effects.
+    bindings: alloc::vec::Vec<BoundEffects>,
+    pub(super) combat: CombatDamage,
+    /// Optional verses for mind-control overload (C4 warhead stand-in). Empty = raw table damage.
+    pub(super) overload_verses: [i32; 11],
+    pub(super) overload_verses_set: bool,
+    /// Splash knobs for fuse / death explosions (readable from chase / status).
+    pub(crate) ivan_detonate: IvanDetonation,
+    pub(crate) ivan_detonate_set: bool,
+}
+
+#[derive(Clone, Copy)]
+struct BoundEffects {
+    id: u32,
+    slots: [WarheadEffects; 2],
+}
+
+impl Battle {
+    /// Replace battle-wide combat-damage knobs used by Ivan / drain / parasite cull.
+    pub fn set_combat_damage(&mut self, combat: CombatDamage) {
+        self.control.warheads.combat = combat;
+        self.control.status.sync_combat(combat);
+    }
+
+    /// Bind C4-warhead verses for infinite mind-control overload damage.
+    /// `verses[armor]` are millipercent (1000 = 100%). Pass all zeros to clear.
+    pub fn set_overload_verses(&mut self, verses: [i32; 11]) {
+        let any = verses.iter().any(|&v| v != 0);
+        self.control.warheads.overload_verses = verses;
+        self.control.warheads.overload_verses_set = any;
+        self.control.overload_verses = if any { Some(verses) } else { None };
+    }
+
+    pub(in crate::battle) fn charge_profile(&self) -> IvanDetonation {
+        self.control.warheads.ivan_detonate
+    }
+
+    /// Bind splash verses / CellSpread / PercentAtMax for planted-charge explosions.
+    /// `verses[armor]` are millipercent (1000 = 100%). All-zero verses keep 100% scaling.
+    /// `spread_256 == 0` damages only the charged unit.
+    pub fn set_ivan_detonation(&mut self, verses: [i32; 11], spread_256: u16, edge_1000: u16) {
+        let any = verses.iter().any(|&v| v != 0);
+        self.control.warheads.ivan_detonate = IvanDetonation {
+            verses: if any { verses } else { [1000; 11] },
+            spread_256,
+            edge_1000: edge_1000.min(1000),
+        };
+        self.control.warheads.ivan_detonate_set = any || spread_256 > 0 || edge_1000 > 0;
+    }
+
+    /// Bind special warhead flags on a living unit's primary (`slot == 0`) or secondary (`1`).
+    pub fn configure_warhead(&mut self, id: u32, slot: u8, effects: WarheadEffects) -> bool {
+        if slot > 1 {
+            return false;
+        }
+        let Some(i) = self.index_of(id) else {
+            return false;
+        };
+        if self.units[i].hp <= 0 {
+            return false;
+        }
+        let slot = usize::from(slot);
+        match self.control.warheads.bindings.binary_search_by_key(&id, |b| b.id) {
+            Ok(idx) => {
+                self.control.warheads.bindings[idx].slots[slot] = effects;
+            }
+            Err(idx) => {
+                let mut slots = [WarheadEffects::default(); 2];
+                slots[slot] = effects;
+                self.control.warheads.bindings.insert(
+                    idx,
+                    BoundEffects { id, slots },
+                );
+            }
+        }
+        true
+    }
+
+    /// Bound effects for `id` / slot, or default (no specials).
+    pub fn warhead_effects(&self, id: u32, slot: u8) -> WarheadEffects {
+        if slot > 1 {
+            return WarheadEffects::default();
+        }
+        let slot = usize::from(slot);
+        match self.control.warheads.bindings.binary_search_by_key(&id, |b| b.id) {
+            Ok(idx) => self.control.warheads.bindings[idx].slots[slot],
+            Err(_) => WarheadEffects::default(),
+        }
+    }
+
+    /// Apply special warhead effects at impact.
+    ///
+    /// `ai` / `ti` are unit indices; `damage` is pre-verse weapon damage (locomotor strength /
+    /// berserk duration / delay-kill threshold). `slot` selects the firer's bound effects.
+    /// When `effects` is `None`, uses [`Battle::warhead_effects`] for `(firer_id, slot)`.
+    ///
+    /// Returns whether ordinary detonation should proceed. Never allocates on the empty path.
+    pub fn warhead_hit(
+        &mut self,
+        ai: usize,
+        ti: usize,
+        damage: i32,
+        slot: u8,
+        effects: Option<WarheadEffects>,
+    ) -> WarheadHitResult {
+        if ai >= self.units.len() || ti >= self.units.len() {
+            return WarheadHitResult::default();
+        }
+        if self.units[ai].hp <= 0 || self.units[ti].hp <= 0 {
+            return WarheadHitResult::default();
+        }
+        let firer_id = self.units[ai].id;
+        let effects = effects.unwrap_or_else(|| self.warhead_effects(firer_id, slot));
+        if !effects.any() {
+            return WarheadHitResult::default();
+        }
+
+        let mut result = WarheadHitResult {
+            detonate_normally: !effects.consumes_detonation(),
+            applied_special: false,
+        };
+
+        // Drain is a weapon flag (not warhead); parent may call [`Battle::drain_attach`] separately.
+        // Sonic skips ordinary detonation but status reacts on external sonic hits via parasite.
+
+        if effects.mind_control {
+            result.applied_special = true;
+            result.detonate_normally = false;
+            let _ = self.control_fire(ai, ti);
+            return result;
+        }
+
+        if effects.bomb_disarm {
+            result.applied_special = true;
+            result.detonate_normally = false;
+            let _ = self.status_clear_ivan(self.units[ti].id);
+            return result;
+        }
+
+        if effects.ivan_bomb {
+            result.applied_special = true;
+            result.detonate_normally = false;
+            let delay = self.control.warheads.combat.ivan_timed_delay;
+            let _ = self.status_plant_ivan(ai, ti, delay);
+            // FireOnce: one placement attempt ends the Attack chase.
+            clear_orders_at(self, ai);
+            return result;
+        }
+
+        if effects.parasite {
+            result.applied_special = true;
+            result.detonate_normally = false;
+            let target = self.units[ti];
+            if target.kind == KIND_INFANTRY {
+                // Infantry: instant lethal (baseline Infinite damage).
+                let before = self.units[ti].hp;
+                self.units[ti].hp = 0;
+                if before > 0 {
+                    self.push_combat_wound(target.id, firer_id, self.units[ai].side, before);
+                    self.abilities_on_damage(ti);
+                    self.push_campaign_health_change(target.id, ti, before, 0, true);
+                    self.record_campaign_event(super::super::CampaignEvent::Destroyed {
+                        id: target.id,
+                        attacker: firer_id,
+                    });
+                    // Parasite + organic infantry still scores through friendlies.
+                    let organic = ti < self.abilities.rows.len()
+                        && self.abilities.rows[ti].organic;
+                    let _ = self.abilities_note_kill(firer_id, target.id, organic);
+                }
+            } else if target.kind == KIND_TANK
+                || (target.kind != KIND_BASE && self.agents[ti].mobility == MOBILITY_FLY)
+            {
+                let period = if self.agents[ai].naval.organic {
+                    self.control.warheads.combat.parasite_organic_period
+                } else {
+                    // Non-organic: first tick immediate, then ROF from primary.
+                    0
+                };
+                let rof = self
+                    .agents
+                    .get(ai)
+                    .and_then(|a| a.spec.as_ref())
+                    .map(|s| s.rof)
+                    .unwrap_or(15);
+                let _ = self.status_infest(
+                    ai,
+                    ti,
+                    damage.max(0) as u16,
+                    if period == 0 { rof } else { period },
+                    effects.paralyzes > 0,
+                    effects.culling,
+                    effects.rocker,
+                );
+            }
+            return result;
+        }
+
+        if effects.temporal {
+            result.applied_special = true;
+            result.detonate_normally = false;
+            if !self.status_invulnerable(self.units[ti].id) {
+                let _ = self.status_temporal_acquire(ai, ti);
+            }
+            return result;
+        }
+
+        if effects.is_locomotor {
+            result.applied_special = true;
+            result.detonate_normally = false;
+            let _ = self.status_magnetic_acquire(ai, ti, damage);
+            return result;
+        }
+
+        if effects.electric_assault {
+            result.applied_special = true;
+            result.detonate_normally = false;
+            // Routes into abilities OverpowerState (baseline OverpoweredTrait).
+            let _ = self.status_electric_charge(ai, ti);
+            return result;
+        }
+
+        if effects.makes_disguise {
+            result.applied_special = true;
+            result.detonate_normally = false;
+            // Firer copies target type via abilities DisguiseState.
+            let _ = self.status_mark_disguise(ai, ti);
+            return result;
+        }
+
+        if effects.psychedelic {
+            result.applied_special = true;
+            result.detonate_normally = false;
+            if damage > 0
+                && self.units[ti].kind != KIND_BASE
+                && !self.status_immune_psionics(self.units[ti].id)
+            {
+                let as_side = self.units[ai].side;
+                let ts = self.units[ti].side;
+                let hostile = if self.skirmish_configured() {
+                    self.hostile(as_side, ts)
+                } else {
+                    as_side != ts
+                        && !(as_side == SIDE_PLAYER && ts == SIDE_ALLY)
+                        && !(as_side == SIDE_ALLY && ts == SIDE_PLAYER)
+                };
+                if hostile {
+                    let _ = self.status_berserk_start(ti, damage.max(0) as u32);
+                }
+            }
+            return result;
+        }
+
+        if effects.sonic {
+            result.applied_special = true;
+            result.detonate_normally = false;
+            let _ = self.status_sonic_hit(ai, ti, damage);
+            return result;
+        }
+
+        // Overlay effects that still allow (or modify) ordinary damage.
+        if effects.causes_delay_kill && self.units[ti].kind == KIND_BASE {
+            result.applied_special = true;
+            let hp = self.units[ti].hp;
+            if damage >= hp && hp > 1 {
+                let frames = effects.delay_kill_frames.max(1);
+                let _ = self.status_delay_kill(ti, frames, firer_id);
+                // Parent should leave 1 HP; we clamp here when we also deal damage.
+            }
+        }
+
+        if effects.poison {
+            result.applied_special = true;
+            if !self.status_immune_poison(self.units[ti].id) {
+                let _ = self.status_poison(ti, damage.max(0) as u16, firer_id);
+            }
+        }
+
+        result
+    }
+
+    /// Scale raw overload / area damage by optional C4 verses and armor.
+    /// Used by [`Battle::tick_control`] when overload verses are configured.
+    pub(super) fn warhead_scale_damage(&self, ui: usize, raw: i32) -> i32 {
+        if raw <= 0 || !self.control.warheads.overload_verses_set || ui >= self.agents.len() {
+            return raw.max(0);
+        }
+        let armor = self.agents[ui]
+            .spec
+            .map(|s| usize::from(s.armor.min(10)))
+            .unwrap_or(0);
+        let verse = self.control.warheads.overload_verses[armor].max(0);
+        ((i64::from(raw) * i64::from(verse)) / 1000) as i32
+    }
+
+    /// Drop warhead bindings when a unit id is gone (cull / detach). Idempotent.
+    pub(super) fn warheads_forget(&mut self, id: u32) {
+        if let Ok(idx) = self.control.warheads.bindings.binary_search_by_key(&id, |b| b.id) {
+            self.control.warheads.bindings.remove(idx);
+        }
+    }
+}
+
+/// Clear Attack / Guard so a special state can take over without leftover chase.
+pub(super) fn clear_orders_at(battle: &mut Battle, ui: usize) {
+    if ui >= battle.agents.len() {
+        return;
+    }
+    battle.agents[ui].order = Order::Idle;
+    battle.agents[ui].retaliate = false;
+    battle.agents[ui].sleeping = false;
+    battle.agents[ui].hunting = false;
+    battle.clear_maneuver(ui);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::battle::{
+        KIND_INFANTRY, KIND_TANK, SIDE_ENEMY, SIDE_PLAYER, Special, Unit, UnitSpec, default_hp,
+    };
+    use alloc::vec;
+
+    fn u(id: u32, side: u8, kind: u8, x: i32, y: i32) -> Unit {
+        Unit {
+            id,
+            side,
+            x,
+            y,
+            hp: default_hp(kind),
+            kind,
+        }
+    }
+
+    fn open(w: i32, h: i32) -> alloc::vec::Vec<bool> {
+        vec![false; (w * h) as usize]
+    }
+
+    #[test]
+    fn warhead_hit_mind_control_consumes_and_transfers() {
+        let mut b = Battle::new(
+            6,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 2, 1),
+            ],
+            open(6, 4),
+        );
+        assert!(b.configure(
+            1,
+            UnitSpec {
+                max_hp: 100,
+                targets: 1,
+                range_256: 5 * 256,
+                damage: 1,
+                rof: 12,
+                speed: 4,
+                armor: 0,
+                verses: [1000; 11],
+                secondary: None,
+            },
+        ));
+        assert!(b.configure_special(
+            1,
+            Special {
+                capacity: 1,
+                ..Special::default()
+            },
+        ));
+        assert!(b.configure_warhead(
+            1,
+            0,
+            WarheadEffects {
+                mind_control: true,
+                ..WarheadEffects::default()
+            },
+        ));
+        let ai = b.index_of(1).unwrap();
+        let ti = b.index_of(2).unwrap();
+        let r = b.warhead_hit(ai, ti, 1, 0, None);
+        assert!(!r.detonate_normally);
+        assert!(r.applied_special);
+        assert_eq!(b.units[ti].side, SIDE_PLAYER);
+        assert!(b.is_controlled(2));
+    }
+
+    #[test]
+    fn psychedelic_starts_berserk_without_hp_loss() {
+        let mut b = Battle::new(
+            6,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                u(2, SIDE_ENEMY, KIND_TANK, 2, 1),
+            ],
+            open(6, 4),
+        );
+        let ai = b.index_of(1).unwrap();
+        let ti = b.index_of(2).unwrap();
+        let hp = b.units[ti].hp;
+        let r = b.warhead_hit(
+            ai,
+            ti,
+            40,
+            0,
+            Some(WarheadEffects {
+                psychedelic: true,
+                ..WarheadEffects::default()
+            }),
+        );
+        assert!(!r.detonate_normally);
+        assert_eq!(b.units[ti].hp, hp);
+        assert!(b.is_berserk(2));
+    }
+
+    #[test]
+    fn ivan_plant_and_disarm() {
+        let mut b = Battle::new(
+            6,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                u(2, SIDE_ENEMY, KIND_BASE, 2, 1),
+            ],
+            open(6, 4),
+        );
+        b.set_combat_damage(CombatDamage {
+            ivan_timed_delay: 3,
+            ..CombatDamage::default()
+        });
+        let ai = b.index_of(1).unwrap();
+        let ti = b.index_of(2).unwrap();
+        let r = b.warhead_hit(
+            ai,
+            ti,
+            0,
+            0,
+            Some(WarheadEffects {
+                ivan_bomb: true,
+                ..WarheadEffects::default()
+            }),
+        );
+        assert!(!r.detonate_normally);
+        assert!(b.has_ivan_charge(2));
+        let r2 = b.warhead_hit(
+            ai,
+            ti,
+            0,
+            0,
+            Some(WarheadEffects {
+                bomb_disarm: true,
+                ..WarheadEffects::default()
+            }),
+        );
+        assert!(r2.applied_special);
+        assert!(!b.has_ivan_charge(2));
+    }
+}

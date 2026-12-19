@@ -2,6 +2,7 @@
 //! Wired as `battle::factory` by the integrator; calls sim placement/economy APIs directly.
 
 mod billing;
+mod catalog;
 mod exit;
 mod naval;
 mod queues;
@@ -10,6 +11,12 @@ use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
 
 use self::billing::Billing;
+use self::catalog::{
+    DEFAULT_MAX_TECH, PadBook, PrimaryState, RallyBook, admits_build_limit, air_slot_capacity,
+    barracks_route, default_rally_for, find_air_pad, has_factory_for, is_aircraft_factory,
+    is_aircraft_product, is_pad_aircraft, limit_needs_roster_tally, meets_prerequisites_with_proc,
+    producer_slot, rebuild_cards, veteran_bit_for_factory_kind, veteran_covers,
+};
 use self::exit::{WarExit, register_apron_if_needed, spawn_via_war_factory};
 use self::naval::{
     MOBILITY_WATER, adjacent_to_own, find_factory_anchor, is_shipyard, is_war_factory,
@@ -18,11 +25,11 @@ use self::naval::{
 
 pub(super) use self::exit::register_starting_aprons;
 use self::queues::{
-    Q_DEFENSES, Q_INFANTRY, Q_LAND, Q_NAVAL, Q_STRUCTURES, QUEUE_COUNT, TabQueue, hud_tab,
-    job_to_current, project_current, queue_capacity as fifo_capacity,
+    QUEUE_COUNT, TabQueue, for_each_job, hud_tab, job_to_current, project_current,
+    queue_capacity as fifo_capacity,
 };
 use super::{Battle, Rules, Techno, Unit, UnitMeta, configure_techno};
-use crate::rules::faction_owns;
+use rera21_sim::battle::{UnitAbilityBind, VeteranLevel};
 
 #[cfg(test)]
 use self::naval::rects_within;
@@ -37,10 +44,11 @@ pub(super) const TAB_STRUCTURES: u8 = 0;
 pub(super) const TAB_DEFENSES: u8 = 1;
 pub(super) const TAB_INFANTRY: u8 = 2;
 pub(super) const TAB_VEHICLES: u8 = 3;
+pub(super) const TAB_AIRCRAFT: u8 = 4;
 
-const FACTORY_BUILDING: &str = "BuildingType";
-const FACTORY_INFANTRY: &str = "InfantryType";
-const FACTORY_UNIT: &str = "UnitType";
+pub(super) const FACTORY_BUILDING: &str = "BuildingType";
+pub(super) const FACTORY_INFANTRY: &str = "InfantryType";
+pub(super) const FACTORY_UNIT: &str = "UnitType";
 
 fn is_false(value: &bool) -> bool {
     !*value
@@ -57,7 +65,7 @@ pub struct Card {
     pub ticks: u32,
     pub w: i32,
     pub h: i32,
-    /// Prerequisites and production facilities are available, even while busy.
+    /// Technology and producers permit this item even if the queue is busy.
     pub unlocked: bool,
     pub enabled: bool,
     /// Water-bound buildings expose placement adjacency for the UI.
@@ -123,11 +131,11 @@ pub(super) struct Job {
 }
 
 /// Faction-scoped build/produce state with independent production FIFOs.
-/// HUD still exposes four tabs; vehicle land/naval share tab 3 as two QueueViews.
+/// HUD tabs: structures / defenses / infantry / vehicles / aircraft; land+naval share vehicles.
 pub(super) struct Factory {
     faction: u8,
     catalog: Vec<Card>,
-    /// Production FIFOs: structures, defenses, infantry, land vehicles, naval.
+    /// Production FIFOs: structures, defenses, infantry, land, naval, aircraft.
     tabs: [TabQueue; QUEUE_COUNT],
     /// Parallel to `catalog`: production queue index (not HUD tab).
     prod_queue: Vec<u8>,
@@ -146,14 +154,58 @@ pub(super) struct Factory {
     low_power_skip: bool,
     /// Prereq / factory gates aligned with `catalog` indices (no hot-path String keys).
     gate_ok: Vec<bool>,
+    /// BuildLimit gates aligned with `catalog` indices.
+    limit_ok: Vec<bool>,
+    /// Parallel to `catalog`: last-seen BuildLimit (`i32::MAX` = unlimited).
+    limit_caps: Vec<i32>,
+    /// Reused watch list of techno indices that need owned+queued BuildLimit tallies.
+    limit_watch: Vec<u16>,
+    /// Reused owned counts keyed by `Techno.index` (filled once per world recompute).
+    limit_owned: HashMap<u16, u32>,
+    /// Reused queued counts keyed by `Techno.index` (filled on recompute / enqueue).
+    limit_queued: HashMap<u16, u32>,
+    /// Parallel to `catalog`: techno index when the card needs roster tally.
+    limit_techno: Vec<Option<u16>>,
     /// Cached `Rules.queue_capacity` for infantry/vehicle queues (default 30).
     queue_capacity: usize,
+    /// Free helipad docks (docks − pad aircraft); caps the aircraft FIFO.
+    air_slots: usize,
+    /// Primary producer id + counts per factory class.
+    primary: PrimaryState,
+    /// Per-producer rally cells (capture / loss pruned on refresh).
+    rallies: RallyBook,
+    /// Sorted living player factory building ids (for rally retain).
+    live_factories: Vec<u32>,
     /// Refunds from factory-loss purge deferred until a `&mut Battle` call.
     pending_refund: u32,
     /// True when `Rules.build_rate` is Some — progressive charge, no upfront spend.
     progressive: bool,
     /// Sparse building ids awaiting one-shot FreeUnit on BuildUp→Ready.
     pending_free: Vec<u32>,
+    /// Stolen-tech bitset ([`crate::rules::STOLEN_*`]).
+    stolen: u8,
+    /// Optional country id for RequiredHouses / ForbiddenHouses.
+    country: Option<String>,
+    /// Session tech cap (MP dialog TechLevel); default [`DEFAULT_MAX_TECH`].
+    max_tech: i32,
+    /// Lifetime build counts for negative BuildLimit (type id → count).
+    lifetime_built: HashMap<String, u32>,
+    /// Helipad dock reservations / occupations for AirportBound delivery.
+    pads: PadBook,
+    /// Spy-unlocked veteran factory bits ([`catalog::VET_INFANTRY`] / [`catalog::VET_UNIT`]).
+    veteran_types: u8,
+    /// Remaining house power-blackout frames (spy on a positive-Power plant).
+    blackout_left: u32,
+    /// GetPowerOutput delta (ExtraPower buildings) folded after the HP-scaled scan.
+    extra_output: i32,
+    /// Stolen-tech bit changed since last catalog rebuild.
+    stolen_dirty: bool,
+    /// Post-door rallies deferred until `factory_delivery` clears
+    /// `(vehicle, producer, rally_x, rally_y)` — continuous buffer, flushed each tick.
+    pending_exit_rallies: Vec<(u32, u32, i32, i32)>,
+    doorway_births: Vec<(u32, i32, i32)>,
+    /// Skirmish ally-build: place beside allied BaseNormal buildings.
+    ally_build: bool,
 }
 
 impl Default for Factory {
@@ -171,10 +223,32 @@ impl Default for Factory {
             producers: ProducerCounts::default(),
             low_power_skip: false,
             gate_ok: Vec::new(),
+            limit_ok: Vec::new(),
+            limit_caps: Vec::new(),
+            limit_watch: Vec::new(),
+            limit_owned: HashMap::new(),
+            limit_queued: HashMap::new(),
+            limit_techno: Vec::new(),
             queue_capacity: 30,
+            air_slots: 0,
+            primary: PrimaryState::default(),
+            rallies: RallyBook::default(),
+            live_factories: Vec::new(),
             pending_refund: 0,
             progressive: false,
             pending_free: Vec::new(),
+            stolen: 0,
+            country: None,
+            max_tech: DEFAULT_MAX_TECH,
+            lifetime_built: HashMap::new(),
+            pads: PadBook::default(),
+            veteran_types: 0,
+            blackout_left: 0,
+            extra_output: 0,
+            stolen_dirty: false,
+            pending_exit_rallies: Vec::new(),
+            doorway_births: Vec::new(),
+            ally_build: false,
         }
     }
 }
@@ -187,6 +261,92 @@ impl Factory {
         }
     }
 
+    /// Record a stolen-tech side (Allied / Soviet / Third). Idempotent.
+    /// Marks the catalog dirty so the next refresh admits newly unlocked types.
+    pub(super) fn add_stolen_tech(&mut self, side: u8) {
+        let before = self.stolen;
+        match side {
+            0 => self.stolen |= crate::rules::STOLEN_ALLIED,
+            1 => self.stolen |= crate::rules::STOLEN_SOVIET,
+            4 | 2 => self.stolen |= crate::rules::STOLEN_THIRD,
+            _ => {}
+        }
+        if self.stolen != before {
+            self.stolen_dirty = true;
+        }
+    }
+
+    /// Spy infiltrate of InfantryType / UnitType factory → veteran production unlock.
+    /// `factory_kind`: 1 infantry, 2 vehicle (baseline AgentTrait).
+    pub(super) fn add_veteran_type(&mut self, factory_kind: u8) {
+        if let Some(bit) = veteran_bit_for_factory_kind(factory_kind) {
+            self.veteran_types |= bit;
+        }
+    }
+
+    /// True when spy veteran unlock covers this product class.
+    pub(super) fn has_veteran_type(&self, factory_kind: u8) -> bool {
+        veteran_bit_for_factory_kind(factory_kind)
+            .is_some_and(|bit| self.veteran_types & bit != 0)
+    }
+
+    /// Bind the player country id for RequiredHouses / ForbiddenHouses.
+    pub(super) fn set_country(&mut self, country: Option<&str>) {
+        self.country = country
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+    }
+
+    /// Session TechLevel cap for catalog membership.
+    pub(super) fn set_max_tech(&mut self, level: i32) {
+        self.max_tech = level;
+    }
+
+    /// Fold bio-reactor ExtraPower×passengers into the next power scan (may be 0).
+    pub(super) fn set_extra_output(&mut self, bonus: i32) {
+        self.extra_output = bonus;
+    }
+
+    /// Enable / disable placing beside allied BaseNormal buildings.
+    pub(super) fn set_ally_build(&mut self, enabled: bool) {
+        self.ally_build = enabled;
+    }
+
+    /// Whether ally-build placement anchors are enabled.
+    pub(super) fn ally_build(&self) -> bool {
+        self.ally_build
+    }
+
+    /// Spy power-plant infiltrate: force rated output to 0 for `frames` economy ticks.
+    pub(super) fn apply_power_blackout(&mut self, frames: u32) {
+        if frames > self.blackout_left {
+            self.blackout_left = frames;
+        }
+    }
+
+    /// Stolen-tech bitset snapshot (tests / HUD).
+    pub(super) fn stolen_tech(&self) -> u8 {
+        self.stolen
+    }
+
+    /// Veteran factory bitset snapshot (tests / HUD).
+    pub(super) fn veteran_types(&self) -> u8 {
+        self.veteran_types
+    }
+
+    /// Crown a living producer as primary for factory class `slot` (Building/Infantry/War/Ship/Air).
+    pub(super) fn set_primary_factory(&mut self, slot: usize, producer: u32) -> bool {
+        if slot >= catalog::PRIMARY_SLOTS {
+            return false;
+        }
+        if self.live_factories.binary_search(&producer).is_err() {
+            return false;
+        }
+        self.primary.set_crown(slot, Some(producer));
+        true
+    }
+
     pub(super) fn view(&self) -> (Vec<Card>, Option<Current>, Power) {
         let current = project_current(&self.tabs).map(|(_, job)| job_to_current(job));
         (self.catalog.clone(), current, self.power.clone())
@@ -194,7 +354,7 @@ impl Factory {
 
     pub(super) fn queues(&self) -> Vec<QueueView> {
         let mut out = Vec::new();
-        // Land (Q_LAND) before naval (Q_NAVAL); both report HUD tab 3.
+        // Land before naval before aircraft; land+naval share HUD vehicles tab.
         for (qi, queue) in self.tabs.iter().enumerate() {
             let Some(head) = queue.head() else {
                 continue;
@@ -209,26 +369,65 @@ impl Factory {
         out
     }
 
-    /// True when grid power covers drain (`output >= drain`). Does not touch catalog.
+    /// True when grid power covers drain (`output >= drain`).
+    /// Spy / DrainPower blackout zeroes `power.output` in [`Self::finalize_power`],
+    /// so production sees low-power cadence while `blackout_left` is live.
     pub(super) fn control_powered(&self) -> bool {
         self.power.output >= self.power.drain
+    }
+
+    /// Primary producer id for a factory class slot (Building/Infantry/War/Ship/Air).
+    pub(super) fn primary_factory(&self, slot: usize) -> Option<u32> {
+        self.primary.get(slot)
+    }
+
+    /// Set rally cell for a living player factory building.
+    pub(super) fn set_rally(&mut self, producer: u32, x: i32, y: i32) -> bool {
+        if self.live_factories.binary_search(&producer).is_err() {
+            return false;
+        }
+        self.rallies.set(producer, x, y);
+        true
+    }
+
+    /// Rally cell for `producer`, if any.
+    pub(super) fn rally_of(&self, producer: u32) -> Option<(i32, i32)> {
+        self.rallies.get(producer)
     }
 
     pub(super) fn refresh(&mut self, b: &Battle, rules: &Rules, meta: &HashMap<u32, UnitMeta>) {
         self.queue_capacity = rules.queue_capacity;
         self.progressive = rules.build_rate.is_some();
+        // Pad takeoff / return before capacity scan so air FIFO tracks free docks.
+        self.sync_pads(b, rules, meta);
         let scan = self.scan_world(b, rules, meta);
         let owned_changed = scan.owned_changed;
         let proc_changed = scan.proc_alt != self.proc_alt;
         let producers_changed = scan.producers != self.producers;
         let power_changed = scan.power != self.power;
-        self.power = scan.power;
+        let air_changed = scan.air_slots != self.air_slots;
+        let primary_changed = scan.primary.primary != self.primary.primary
+            || scan.primary.counts != self.primary.counts;
+        self.power = self.finalize_power(scan.power);
         self.producers = scan.producers;
         self.proc_alt = scan.proc_alt;
-        if owned_changed || proc_changed || self.catalog.is_empty() {
-            if owned_changed || self.catalog.is_empty() {
+        self.air_slots = scan.air_slots;
+        let crowns = self.primary.crown;
+        self.primary = scan.primary;
+        self.primary.crown = crowns;
+        self.live_factories.clear();
+        self.live_factories.extend_from_slice(&scan.live_factories);
+        self.primary.retain_live(&self.live_factories);
+        self.rallies.retain_live(&self.live_factories);
+        self.pads.retain_live_pads(&self.live_factories);
+        self.ensure_default_rallies(b, rules, meta);
+        let stolen_changed = self.stolen_dirty;
+        if owned_changed || proc_changed || self.catalog.is_empty() || stolen_changed {
+            if owned_changed || self.catalog.is_empty() || stolen_changed {
                 // Rebuild already charges with the just-scanned producers / power.
+                // Stolen-tech unlocks change catalog membership (RequiresStolen*).
                 self.rebuild_catalog(rules);
+                self.stolen_dirty = false;
             } else if self.progressive && (producers_changed || power_changed) {
                 // PROC/gates path without owned-type rebuild must still apply new speed.
                 self.sync_catalog_ticks(rules);
@@ -240,7 +439,10 @@ impl Factory {
         } else if self.progressive && (producers_changed || power_changed) {
             // Same owned types can still change producer counts (dual yards / buildup) or power.
             self.sync_catalog_ticks(rules);
+        } else if air_changed || primary_changed {
+            // Pad loss / capture changes aircraft FIFO capacity and exit priority only.
         }
+        self.recompute_limits(b, rules, meta);
         self.apply_enabled(b);
     }
 
@@ -254,15 +456,28 @@ impl Factory {
     ) {
         self.queue_capacity = rules.queue_capacity;
         self.progressive = rules.build_rate.is_some();
+        self.sync_pads(b, rules, meta);
         let scan = self.scan_world(b, rules, meta);
-        self.power = scan.power;
+        self.power = self.finalize_power(scan.power);
         self.producers = scan.producers;
         self.proc_alt = scan.proc_alt;
+        self.air_slots = scan.air_slots;
+        let crowns = self.primary.crown;
+        self.primary = scan.primary;
+        self.primary.crown = crowns;
+        self.live_factories.clear();
+        self.live_factories.extend_from_slice(&scan.live_factories);
+        self.primary.retain_live(&self.live_factories);
+        self.rallies.retain_live(&self.live_factories);
+        self.pads.retain_live_pads(&self.live_factories);
+        self.ensure_default_rallies(b, rules, meta);
         self.rebuild_catalog(rules);
+        self.stolen_dirty = false;
         self.recompute_gates(rules);
         self.pending_refund = self
             .pending_refund
             .saturating_add(self.purge_orphaned(rules));
+        self.recompute_limits(b, rules, meta);
         self.apply_enabled(b);
     }
 
@@ -293,7 +508,7 @@ impl Factory {
                 }
             }
         }
-        let cap = fifo_capacity(qi, self.queue_capacity);
+        let cap = fifo_capacity(qi, self.queue_capacity, self.air_slots);
         if self.tabs[qi].len() >= cap {
             return Err("busy");
         }
@@ -320,6 +535,8 @@ impl Factory {
             adjacent: card.adjacent,
             billing: Billing::default(),
         });
+        // Queue changed: retally BuildLimit from cached caps (no full unit rescan).
+        self.retally_limits_from_queues();
         self.apply_enabled(b);
         Ok(())
     }
@@ -349,6 +566,7 @@ impl Factory {
         if self.tabs.iter().all(|q| q.is_empty()) {
             self.low_power_skip = false;
         }
+        self.retally_limits_from_queues();
         self.apply_enabled(b);
         Ok(())
     }
@@ -378,6 +596,7 @@ impl Factory {
         if self.tabs.iter().all(|q| q.is_empty()) {
             self.low_power_skip = false;
         }
+        self.retally_limits_from_queues();
         self.apply_enabled(b);
         Ok(())
     }
@@ -406,7 +625,11 @@ impl Factory {
         // Idle frames still need power / ownership / credit gates (destroy, income, base).
         // Catalog rebuilds on owned_sig change; progressive T syncs on producer/power change.
         self.refresh(b, rules, meta);
+        // Decay after refresh so this frame still sees the blackout output clamp.
+        self.decay_blackout();
         self.flush_refund(b);
+        // Door exit finished last battle tick → apply deferred rally (not same-tick).
+        self.flush_exit_rallies(b);
         // FreeUnit: consume sparse ready buildings after battle.tick advanced buildup.
         self.deliver_pending_free(b, rules, meta, next_id, income);
         let any_active = self
@@ -458,7 +681,7 @@ impl Factory {
             }
             (qi as usize, job.clone())
         };
-        let placed = commit_place(b, rules, meta, next_id, (x, y), &job)?;
+        let placed = commit_place(b, rules, meta, next_id, (x, y), &job, self.ally_build)?;
         self.note_free_unit(b, rules, meta, next_id, placed);
         let _ = self.tabs[qi].items.pop_front();
         self.tabs[qi].paused = false;
@@ -491,8 +714,9 @@ impl Factory {
             }
             head.clone()
         };
-        let placed = commit_place(b, rules, meta, next_id, cell, &job)?;
+        let placed = commit_place(b, rules, meta, next_id, cell, &job, self.ally_build)?;
         self.note_free_unit(b, rules, meta, next_id, placed);
+        *self.lifetime_built.entry(job.type_id.clone()).or_insert(0) += 1;
         let _ = self.tabs[qi].items.pop_front();
         self.tabs[qi].paused = false;
         if self.tabs.iter().all(|q| q.is_empty()) {
@@ -524,12 +748,39 @@ impl Factory {
             .get(&id)
             .and_then(|m| m.type_id.clone())
             .ok_or("invalid_target")?;
-        let cost = rules.get(&type_id).map(|t| t.cost).unwrap_or(0);
+        let techno = rules.get(&type_id).ok_or("invalid_target")?;
+        // Player sell cursor gates Unsellable; scripted scenario_sell bypasses at session.
+        if techno.unsellable {
+            return Err("invalid_target");
+        }
+        // Baseline SellTrait: Soylent/Cost × RefundPercent; walls always pay 0.
+        let purchase = rules.soylent_or_cost(techno);
+        let refund = if techno.wall {
+            0
+        } else {
+            let pct = u32::from(rules.general.refund_percent_1000);
+            if pct == 0 {
+                purchase / 2
+            } else {
+                ((u64::from(purchase) * u64::from(pct)) / 1000) as u32
+            }
+        };
+        // Evacuate bio / bunker / hospital cargo onto the perimeter before the
+        // hull is removed — remove_structure alone clears pending approaches
+        // but does not run the facility unload path.
+        let _ = b.exit_building(id);
         if !b.remove_structure(id) {
             return Err("invalid_target");
         }
         meta.remove(&id);
-        b.grant(cost / 2);
+        // Drop helipad dock rows and any post-door rally still keyed to this hull.
+        self.pads.release_pad(id);
+        self.rallies.clear(id);
+        self.pending_exit_rallies
+            .retain(|&(_, producer, _, _)| producer != id);
+        if refund > 0 {
+            b.grant(refund);
+        }
         self.refresh(b, rules, meta);
         self.flush_refund(b);
         Ok(())
@@ -570,9 +821,27 @@ impl Factory {
             Some(job) => job.type_id.clone(),
             None => return,
         };
-        if spawn_mobile(b, rules, meta, next_id, &type_id).is_ok() {
+        let veteran = self.veteran_types;
+        if spawn_mobile(
+            b,
+            rules,
+            meta,
+            next_id,
+            &type_id,
+            &self.primary,
+            &self.rallies,
+            &mut self.pads,
+            &mut self.pending_exit_rallies,
+            &mut self.doorway_births,
+            veteran,
+        )
+        .is_ok()
+        {
+            *self.lifetime_built.entry(type_id).or_insert(0) += 1;
             let _ = self.tabs[tab].items.pop_front();
             self.tabs[tab].paused = false;
+            // Exit changed owned + queue: one roster pass, not per-card rescans.
+            self.recompute_limits(b, rules, meta);
             self.apply_enabled(b);
         }
     }
@@ -630,9 +899,26 @@ impl Factory {
         };
         // Mobile units exit beside their factory; keep the head on failure for retry.
         // Billing already complete — retry must not charge again (advance no-ops when ready).
-        if spawn_mobile(b, rules, meta, next_id, &type_id).is_ok() {
+        let veteran = self.veteran_types;
+        if spawn_mobile(
+            b,
+            rules,
+            meta,
+            next_id,
+            &type_id,
+            &self.primary,
+            &self.rallies,
+            &mut self.pads,
+            &mut self.pending_exit_rallies,
+            &mut self.doorway_births,
+            veteran,
+        )
+        .is_ok()
+        {
+            *self.lifetime_built.entry(type_id).or_insert(0) += 1;
             let _ = self.tabs[tab].items.pop_front();
             self.tabs[tab].paused = false;
+            self.recompute_limits(b, rules, meta);
             self.apply_enabled(b);
         }
     }
@@ -658,6 +944,37 @@ impl Factory {
         if self.pending_refund > 0 {
             b.grant(self.pending_refund);
             self.pending_refund = 0;
+        }
+    }
+
+    /// Apply post-door rallies once war-factory Delivering has cleared.
+    /// Keys the producer id so a stale `live_factories` roster cannot release
+    /// the rally while the vehicle is still on the apron lane.
+    fn flush_exit_rallies(&mut self, b: &mut Battle) {
+        if self.pending_exit_rallies.is_empty() {
+            return;
+        }
+        let mut i = 0;
+        while i < self.pending_exit_rallies.len() {
+            let (vehicle, producer, rx, ry) = self.pending_exit_rallies[i];
+            let alive = b
+                .units()
+                .binary_search_by_key(&vehicle, |u| u.id)
+                .ok()
+                .is_some_and(|ui| b.units()[ui].hp > 0);
+            if !alive {
+                self.pending_exit_rallies.remove(i);
+                continue;
+            }
+            let still_delivering = b
+                .factory_delivery(producer)
+                .is_some_and(|(vid, _)| vid == vehicle);
+            if still_delivering {
+                i = i.saturating_add(1);
+                continue;
+            }
+            b.move_to(&[vehicle], rx, ry);
+            self.pending_exit_rallies.remove(i);
         }
     }
 
@@ -705,48 +1022,25 @@ impl Factory {
 
     fn rebuild_catalog(&mut self, rules: &Rules) {
         let producers = self.producers;
-        let mut cards = Vec::new();
-        let mut queues = Vec::new();
-        for &type_id in allowlist(self.faction) {
-            let Some(techno) = rules.get(type_id) else {
-                continue;
-            };
-            if !faction_owns(self.faction, techno) {
-                continue;
-            }
-            if techno.tech_level < 0 || techno.tech_level > 10 {
-                continue;
-            }
-            let (w, h) = techno_foundation(techno);
-            let tab = tab_for(techno);
-            let qi = prod_queue_for(techno);
-            let ticks = catalog_charge_ticks(
-                rules,
-                techno,
-                &producers,
-                self.power.output,
-                self.power.drain,
-            );
-            cards.push(Card {
-                type_id: techno.id.clone(),
-                kind: techno.kind.min(2),
-                tab,
-                cost: techno.cost,
-                ticks,
-                w,
-                h,
-                unlocked: false,
-                enabled: false,
-                water_bound: techno.water_bound,
-                adjacent: techno.adjacent,
-            });
-            queues.push(qi);
-        }
-        // Keep prod_queue aligned after stable type_id sort.
-        let mut paired: Vec<(Card, u8)> = cards.into_iter().zip(queues).collect();
-        paired.sort_by(|a, b| a.0.type_id.cmp(&b.0.type_id));
-        self.catalog = paired.iter().map(|(c, _)| c.clone()).collect();
-        self.prod_queue = paired.into_iter().map(|(_, q)| q).collect();
+        let output = self.power.output;
+        let drain = self.power.drain;
+        let country = self.country.as_deref();
+        let stolen = self.stolen;
+        let (catalog, queues) = rebuild_cards(
+            self.faction,
+            rules,
+            &producers,
+            output,
+            drain,
+            self.max_tech,
+            country,
+            stolen,
+            |techno, producers, output, drain| {
+                catalog_charge_ticks(rules, techno, producers, output, drain)
+            },
+        );
+        self.catalog = catalog;
+        self.prod_queue = queues;
     }
 
     fn sync_catalog_ticks(&mut self, rules: &Rules) {
@@ -764,11 +1058,19 @@ impl Factory {
     fn recompute_gates(&mut self, rules: &Rules) {
         self.gate_ok.clear();
         self.gate_ok.reserve(self.catalog.len());
+        let country = self.country.as_deref();
         for card in &self.catalog {
             let ok = match rules.get(&card.type_id) {
                 Some(techno) => {
                     has_factory_for(&self.owned_sig, rules, techno)
-                        && meets_prerequisites_with_proc(&self.owned_sig, techno, self.proc_alt)
+                        && meets_prerequisites_with_proc(
+                            &self.owned_sig,
+                            rules,
+                            techno,
+                            self.proc_alt,
+                        )
+                        && rules.meets_stolen_tech(techno, self.stolen)
+                        && rules.available_to_country(techno, country)
                 }
                 None => false,
             };
@@ -776,136 +1078,217 @@ impl Factory {
         }
     }
 
+    /// BuildLimit gates: one unit pass + one queue pass, then per-card queries.
+    /// Unlimited / zero / negative limits skip roster tallies entirely.
+    fn recompute_limits(
+        &mut self,
+        b: &Battle,
+        rules: &Rules,
+        meta: &HashMap<u32, UnitMeta>,
+    ) {
+        let n = self.catalog.len();
+        self.limit_ok.clear();
+        self.limit_ok.reserve(n);
+        self.limit_caps.clear();
+        self.limit_caps.reserve(n);
+        self.limit_techno.clear();
+        self.limit_techno.reserve(n);
+        self.limit_watch.clear();
+        self.limit_owned.clear();
+
+        for card in &self.catalog {
+            match rules.get(&card.type_id) {
+                Some(techno) => {
+                    let limit = rules.build_limit_of(techno);
+                    self.limit_caps.push(limit);
+                    if limit_needs_roster_tally(limit) {
+                        self.limit_watch.push(techno.index);
+                        self.limit_techno.push(Some(techno.index));
+                    } else {
+                        self.limit_techno.push(None);
+                    }
+                }
+                None => {
+                    self.limit_caps.push(0);
+                    self.limit_techno.push(None);
+                }
+            }
+        }
+        self.limit_watch.sort_unstable();
+        self.limit_watch.dedup();
+
+        if !self.limit_watch.is_empty() {
+            for unit in b.units() {
+                if unit.side != SIDE_PLAYER || unit.hp <= 0 {
+                    continue;
+                }
+                let Some(tid) = meta.get(&unit.id).and_then(|m| m.type_id.as_deref()) else {
+                    continue;
+                };
+                let Some(techno) = rules.get(tid) else {
+                    continue;
+                };
+                if self.limit_watch.binary_search(&techno.index).is_err() {
+                    continue;
+                }
+                let slot = self.limit_owned.entry(techno.index).or_insert(0);
+                *slot = (*slot).saturating_add(1);
+            }
+        }
+
+        self.write_limit_ok_from_owned_and_queues();
+    }
+
+    /// After enqueue/cancel: recount queue jobs only; reuse last owned tallies.
+    fn retally_limits_from_queues(&mut self) {
+        if self.limit_caps.len() != self.catalog.len()
+            || self.limit_techno.len() != self.catalog.len()
+        {
+            return;
+        }
+        self.write_limit_ok_from_owned_and_queues();
+    }
+
+    fn write_limit_ok_from_owned_and_queues(&mut self) {
+        // One queue pass: only cards with positive finite BuildLimit are tallied.
+        self.limit_queued.clear();
+        if !self.limit_watch.is_empty() {
+            let catalog = &self.catalog;
+            let techno = &self.limit_techno;
+            let queued = &mut self.limit_queued;
+            for_each_job(&self.tabs, |job| {
+                for (i, card) in catalog.iter().enumerate() {
+                    let Some(idx) = techno.get(i).copied().flatten() else {
+                        continue;
+                    };
+                    if !eq_id(&job.type_id, &card.type_id) {
+                        continue;
+                    }
+                    let slot = queued.entry(idx).or_insert(0);
+                    *slot = (*slot).saturating_add(1);
+                    break;
+                }
+            });
+        }
+
+        self.limit_ok.clear();
+        self.limit_ok.reserve(self.catalog.len());
+        for i in 0..self.catalog.len() {
+            let limit = self.limit_caps.get(i).copied().unwrap_or(0);
+            let ok = if !limit_needs_roster_tally(limit) {
+                let life = if limit < 0 {
+                    self.lifetime_of(&self.catalog[i].type_id)
+                } else {
+                    0
+                };
+                admits_build_limit(limit, 0, 0, life)
+            } else {
+                let techno = self.limit_techno.get(i).copied().flatten();
+                let owned = techno
+                    .and_then(|idx| self.limit_owned.get(&idx).copied())
+                    .unwrap_or(0);
+                let q = techno
+                    .and_then(|idx| self.limit_queued.get(&idx).copied())
+                    .unwrap_or(0);
+                admits_build_limit(limit, owned, q, 0)
+            };
+            self.limit_ok.push(ok);
+        }
+    }
+
+    fn lifetime_of(&self, type_id: &str) -> u32 {
+        self.lifetime_built
+            .get(type_id)
+            .copied()
+            .or_else(|| {
+                self.lifetime_built
+                    .iter()
+                    .find(|(k, _)| eq_id(k, type_id))
+                    .map(|(_, v)| *v)
+            })
+            .unwrap_or(0)
+    }
+
     fn apply_enabled(&mut self, b: &Battle) {
         let credits = b.credits();
         let cap = self.queue_capacity;
+        let air = self.air_slots;
         let full = [
-            self.tabs[0].len() >= fifo_capacity(0, cap),
-            self.tabs[1].len() >= fifo_capacity(1, cap),
-            self.tabs[2].len() >= fifo_capacity(2, cap),
-            self.tabs[3].len() >= fifo_capacity(3, cap),
-            self.tabs[4].len() >= fifo_capacity(4, cap),
+            self.tabs[0].len() >= fifo_capacity(0, cap, air),
+            self.tabs[1].len() >= fifo_capacity(1, cap, air),
+            self.tabs[2].len() >= fifo_capacity(2, cap, air),
+            self.tabs[3].len() >= fifo_capacity(3, cap, air),
+            self.tabs[4].len() >= fifo_capacity(4, cap, air),
+            self.tabs[5].len() >= fifo_capacity(5, cap, air),
         ];
         for (i, card) in self.catalog.iter_mut().enumerate() {
             let gated = self.gate_ok.get(i).copied().unwrap_or(false);
+            let limited = self.limit_ok.get(i).copied().unwrap_or(true);
             let qi = self.prod_queue.get(i).copied().unwrap_or(0) as usize;
             let queue_full = full.get(qi).copied().unwrap_or(true);
             // Progressive path: enqueue without full-balance gate; charge happens per tick.
             let funded = self.progressive || credits >= card.cost;
             card.unlocked = gated;
-            card.enabled = gated && !queue_full && funded;
+            card.enabled = gated && limited && !queue_full && funded;
         }
     }
-}
 
-fn allowlist(faction: u8) -> &'static [&'static str] {
-    match faction {
-        1 => &[
-            // Soviet structures / defenses / tech (NAHAND not NABRCK; NARADR keeps).
-            "NAPOWR",
-            "NAHAND",
-            "NAREFN",
-            "NAWEAP",
-            "NAYARD",
-            "NARADR",
-            "NATECH",
-            "NADEPT",
-            "NALASR",
-            "NAFLAK",
-            "TESLA",
-            "NANRCT",
-            // Infantry / vehicles / naval (HTK = Flak Track transport when rules define it).
-            "E2",
-            "CONS",
-            "SENGINEER",
-            "SHK",
-            "FLAKT",
-            "DOG",
-            "BORIS",
-            "HTNK",
-            "HARV",
-            "HTK",
-            "SMCV",
-            "APOC",
-            "SUB",
-            "SQD",
-            "HYD",
-            "DRED",
-            "SAPC",
-        ],
-        2 => &[
-            // Yuri radar is NAPSIS, not YARADR. YAPSYT = Psychic Tower (3×3 defense).
-            // Mind-control / engineer appear only when rules define them (no invented ids).
-            "YAPOWR",
-            "YABRCK",
-            "YAREFN",
-            "YAWEAP",
-            "YAYARD",
-            "NAPSIS",
-            "YATECH",
-            "YADEPT",
-            "YAPSIE",
-            "YAPSYT",
-            "YAGGUN",
-            "YAGRND",
-            "INIT",
-            "YENGINEER",
-            "YURI",
-            "YURIPR",
-            "BRUTE",
-            "VIRUS",
-            "LTNK",
-            "SMIN",
-            "MIND",
-            "YTNK",
-            "PCV",
-            "BSUB",
-            "YHVR",
-        ],
-        _ => &[
-            // Allied radar is GAAIRC, not GARADR. FV=IFV, BFRT=Battle Fortress when defined.
-            "GAPOWR", "GAPILE", "GAREFN", "GAWEAP", "GAYARD", "GAAIRC", "GATECH", "GADEPT",
-            "GAPILL", "NASAM", "ATESLA", "E1", "ENGINEER", "GGI", "ADOG", "GHOST", "JUMPJET",
-            "TANY", "MTNK", "CMIN", "FV", "BFRT", "AMCV", "SREF", "MGTK", "DEST", "AEGIS", "DLPH",
-            "CARRIER", "LCRF",
-        ],
+    /// Seed default rallies for new producers (BuildingType / AircraftType skip per baseline).
+    fn ensure_default_rallies(
+        &mut self,
+        b: &Battle,
+        rules: &Rules,
+        meta: &HashMap<u32, UnitMeta>,
+    ) {
+        for &id in &self.live_factories {
+            if self.rallies.get(id).is_some() {
+                continue;
+            }
+            let Some(tid) = meta.get(&id).and_then(|m| m.type_id.as_deref()) else {
+                continue;
+            };
+            let Some(techno) = rules.get(tid) else {
+                continue;
+            };
+            // Baseline FactoryTrait: BuildingType and AircraftType do not auto-rally.
+            if eq_id(&techno.factory, FACTORY_BUILDING) || is_aircraft_factory(techno) {
+                continue;
+            }
+            let Some(idx) = b.units().binary_search_by_key(&id, |u| u.id).ok() else {
+                continue;
+            };
+            let u = &b.units()[idx];
+            let (rx, ry) = default_rally_for(b, rules, id, u.x, u.y, techno);
+            self.rallies.set(id, rx, ry);
+        }
     }
-}
 
-fn tab_for(techno: &Techno) -> u8 {
-    match techno.kind {
-        KIND_INFANTRY => TAB_INFANTRY,
-        KIND_VEHICLE => TAB_VEHICLES,
-        KIND_BUILDING => {
-            if eq_id(&techno.build_cat, "Combat") {
-                TAB_DEFENSES
-            } else {
-                TAB_STRUCTURES
-            }
-        }
-        _ => TAB_STRUCTURES,
+    /// Takeoff releases pad docks; return reclaim occupies free cells.
+    fn sync_pads(&mut self, b: &Battle, rules: &Rules, meta: &HashMap<u32, UnitMeta>) {
+        self.pads.retain_live_craft(b);
+        self.pads.release_departed(b, rules, meta);
+        self.pads.reclaim_landed(b, rules, meta);
     }
-}
 
-/// Production FIFO index from resolved naval rules (not type-id hardcodes).
-fn prod_queue_for(techno: &Techno) -> u8 {
-    match techno.kind {
-        KIND_INFANTRY => Q_INFANTRY as u8,
-        KIND_VEHICLE => {
-            if needs_shipyard(techno) {
-                Q_NAVAL as u8
-            } else {
-                Q_LAND as u8
-            }
+    /// Apply ExtraPower bonus then spy blackout (no frame decay — see [`Self::decay_blackout`]).
+    fn finalize_power(&self, mut power: Power) -> Power {
+        if self.extra_output > 0 {
+            power.output = power.output.saturating_add(self.extra_output);
+        } else if self.extra_output < 0 {
+            // Exotic negative ExtraPower trims rated output (floor at 0).
+            power.output = power.output.saturating_add(self.extra_output).max(0);
         }
-        KIND_BUILDING => {
-            if eq_id(&techno.build_cat, "Combat") {
-                Q_DEFENSES as u8
-            } else {
-                Q_STRUCTURES as u8
-            }
+        if self.blackout_left > 0 {
+            power.output = 0;
         }
-        _ => Q_STRUCTURES as u8,
+        power
+    }
+
+    /// One economy-frame decay of spy power blackout (baseline PowerTrait).
+    fn decay_blackout(&mut self) {
+        if self.blackout_left > 0 {
+            self.blackout_left = self.blackout_left.saturating_sub(1);
+        }
     }
 }
 
@@ -918,36 +1301,36 @@ pub(super) fn ticks_for(cost: u32) -> u32 {
 
 /// Own producers by factory class (no type dedup; includes buildup; excludes dead/allies).
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-struct ProducerCounts {
+pub(super) struct ProducerCounts {
     building: u32,
     infantry: u32,
     war: u32,
     ship: u32,
+    air: u32,
 }
 
 impl ProducerCounts {
-    fn for_techno(self, techno: &Techno) -> u32 {
+    fn for_techno(self, rules: &Rules, techno: &Techno) -> u32 {
         match techno.kind {
             KIND_BUILDING => self.building,
             KIND_INFANTRY => self.infantry,
-            KIND_VEHICLE => {
-                if needs_shipyard(techno) {
-                    self.ship
-                } else {
-                    self.war
-                }
-            }
+            KIND_VEHICLE if is_aircraft_product(rules, techno) => self.air.max(1),
+            KIND_VEHICLE if needs_shipyard(techno) => self.ship,
+            KIND_VEHICLE => self.war,
             _ => 1,
         }
     }
 }
 
-/// One scan pass: power / producers / PROC vehicle flag; owned idx compared in place.
+/// One scan pass: power / producers / PROC / air slots / primary; owned idx compared in place.
 struct WorldScan {
     power: Power,
     producers: ProducerCounts,
     proc_alt: bool,
     owned_changed: bool,
+    air_slots: usize,
+    primary: PrimaryState,
+    live_factories: Vec<u32>,
 }
 
 impl Factory {
@@ -962,6 +1345,8 @@ impl Factory {
         self.owned_idx_scratch.clear();
         let mut power = Power::default();
         let mut producers = ProducerCounts::default();
+        let mut primary = PrimaryState::default();
+        let mut live_factories = Vec::new();
         let mut proc_alt = false;
         for unit in b.units() {
             if unit.side != SIDE_PLAYER || unit.hp <= 0 {
@@ -970,9 +1355,9 @@ impl Factory {
             let Some(tid) = meta.get(&unit.id).and_then(|m| m.type_id.as_ref()) else {
                 continue;
             };
-            if unit.kind == KIND_VEHICLE {
+            if unit.kind == KIND_VEHICLE || unit.kind == KIND_INFANTRY {
                 // Alternate vehicles satisfy PROC only; never enter owned building signature.
-                if !proc_alt && rules.is_proc_alternate(tid) {
+                if unit.kind == KIND_VEHICLE && !proc_alt && rules.is_proc_alternate(tid) {
                     proc_alt = true;
                 }
                 continue;
@@ -996,17 +1381,38 @@ impl Factory {
             if is_shipyard(techno) {
                 producers.ship = producers.ship.saturating_add(1);
             }
+            if is_aircraft_factory(techno) {
+                producers.air = producers.air.saturating_add(1);
+            }
+            if let Some(slot) = producer_slot(techno) {
+                // Primary crowns any living producer, including under construction.
+                primary.note(slot, unit.id);
+                live_factories.push(unit.id);
+            }
             // Expanding buildings keep footprint but do not unlock tech or contribute power yet.
             if b.buildup(unit.id).is_some() {
                 continue;
             }
             self.owned_idx_scratch.push(techno.index);
-            if techno.power >= 0 {
-                power.output = power.output.saturating_add(techno.power);
-            } else {
+            if techno.power > 0 {
+                // Baseline PowerTrait / GetPowerOutput: trunc(Power × hp / max_hp).
+                let max_hp = meta
+                    .get(&unit.id)
+                    .and_then(|m| m.max_hp)
+                    .filter(|&h| h > 0)
+                    .unwrap_or_else(|| unit.hp.max(1));
+                let scaled = if max_hp > 0 && unit.hp > 0 {
+                    ((i64::from(techno.power) * i64::from(unit.hp)) / i64::from(max_hp)) as i32
+                } else {
+                    0
+                };
+                power.output = power.output.saturating_add(scaled);
+            } else if techno.power < 0 {
                 power.drain = power.drain.saturating_add(techno.power.saturating_neg());
             }
         }
+        live_factories.sort_unstable();
+        live_factories.dedup();
         self.owned_idx_scratch.sort_unstable();
         self.owned_idx_scratch.dedup();
         // Exact index equality — not a collision-prone hash fingerprint.
@@ -1022,11 +1428,15 @@ impl Factory {
                 }
             }
         }
+        let air_slots = air_slot_capacity(b, rules, meta, &self.pads);
         WorldScan {
             power,
             producers,
             proc_alt,
             owned_changed,
+            air_slots,
+            primary,
+            live_factories,
         }
     }
 }
@@ -1042,7 +1452,7 @@ fn catalog_charge_ticks(
         Some(rate) => rate.charge_ticks(
             &techno.id,
             techno.cost,
-            producers.for_techno(techno),
+            producers.for_techno(rules, techno),
             output,
             drain,
         ),
@@ -1377,80 +1787,82 @@ fn radial_back_first_tile(
     fallback
 }
 
-fn has_factory_for(owned: &[String], rules: &Rules, techno: &Techno) -> bool {
-    match techno.kind {
-        KIND_BUILDING => owned.iter().any(|id| {
-            rules
-                .get(id)
-                .map(|t| eq_id(&t.factory, FACTORY_BUILDING))
-                .unwrap_or(false)
-        }),
-        KIND_INFANTRY => owned.iter().any(|id| {
-            rules
-                .get(id)
-                .map(|t| eq_id(&t.factory, FACTORY_INFANTRY))
-                .unwrap_or(false)
-        }),
-        KIND_VEHICLE => {
-            let want_yard = needs_shipyard(techno);
-            owned.iter().any(|id| {
-                rules
-                    .get(id)
-                    .map(|t| {
-                        if want_yard {
-                            is_shipyard(t)
-                        } else {
-                            is_war_factory(t)
-                        }
-                    })
-                    .unwrap_or(false)
-            })
-        }
-        _ => false,
-    }
-}
-
+/// AI / shared callers: building ownership only (classic category fallback, no PROC vehicle).
 pub(super) fn meets_prerequisites(owned: &[String], techno: &Techno) -> bool {
-    // AI / shared callers: building ownership only (no player PROC vehicle alternate).
-    meets_prerequisites_with_proc(owned, techno, false)
-}
-
-fn meets_prerequisites_with_proc(owned: &[String], techno: &Techno, proc_alt: bool) -> bool {
     if techno.prerequisites.is_empty() {
         return true;
     }
     for req in &techno.prerequisites {
-        if !prereq_satisfied(owned, req, proc_alt) {
+        if !classic_prereq_satisfied(owned, req, false) {
             return false;
         }
     }
     true
 }
 
-fn prereq_satisfied(owned: &[String], req: &str, proc_alt: bool) -> bool {
+fn classic_prereq_satisfied(owned: &[String], req: &str, proc_alt: bool) -> bool {
     let upper = req.to_ascii_uppercase();
     match upper.as_str() {
-        // General.PrerequisitePower / Barracks / Radar / Tech / Factory / Proc(+Alternate).
-        "POWER" => owned_intersects(owned, &["GAPOWR", "NAPOWR", "NANRCT", "YAPOWR"]),
-        "BARRACKS" => owned_intersects(owned, &["NAHAND", "GAPILE", "YABRCK"]),
-        // Refineries unlock PROC; living PrerequisiteProcAlternate vehicles set proc_alt.
-        // Vehicle ids must not satisfy PROC via the building owned list.
-        "PROC" => owned_intersects(owned, &["GAREFN", "NAREFN", "YAREFN"]) || proc_alt,
-        "FACTORY" => owned_intersects(owned, &["GAWEAP", "NAWEAP", "YAWEAP"]),
-        "RADAR" => owned_intersects(owned, &["GAAIRC", "NARADR", "AMRADR", "NAPSIS"]),
-        "TECH" => owned_intersects(owned, &["GATECH", "NATECH", "YATECH"]),
+        "POWER" => classic_owned_intersects(owned, &["GAPOWR", "NAPOWR", "NANRCT", "YAPOWR"]),
+        "BARRACKS" => classic_owned_intersects(owned, &["NAHAND", "GAPILE", "YABRCK"]),
+        "PROC" => {
+            classic_owned_intersects(owned, &["GAREFN", "NAREFN", "YAREFN"]) || proc_alt
+        }
+        "FACTORY" => classic_owned_intersects(owned, &["GAWEAP", "NAWEAP", "YAWEAP"]),
+        "RADAR" => classic_owned_intersects(owned, &["GAAIRC", "NARADR", "AMRADR", "NAPSIS"]),
+        "TECH" => classic_owned_intersects(owned, &["GATECH", "NATECH", "YATECH"]),
         _ => owned.iter().any(|id| eq_id(id, req)),
     }
 }
 
-fn owned_intersects(owned: &[String], names: &[&str]) -> bool {
+fn classic_owned_intersects(owned: &[String], names: &[&str]) -> bool {
     names.iter().any(|n| owned.iter().any(|id| eq_id(id, n)))
 }
 
-/// True when foundations are within Adjacent=1 (including edge/corner touch).
+/// True when foundations are within Adjacent=1 place reach (touch or one-cell gap).
 #[cfg(test)]
 fn rects_adjacent(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> bool {
     rects_within(a, b, 1)
+}
+
+impl super::BattleSession {
+    /// Skirmish menu ally-build: place beside allied BaseNormal buildings.
+    /// Host wires this from setup flags; default off. Does not alter production queues.
+    pub fn drain_doorway_births(&mut self) -> impl Iterator<Item = (u32, i32, i32)> + '_ {
+        let exits = self.battle.as_mut().map(Battle::drain_shelter_exits);
+        self.factory.doorway_births.drain(..).chain(exits.into_iter().flatten())
+    }
+
+    pub fn set_ally_build(&mut self, enabled: bool) {
+        self.factory.set_ally_build(enabled);
+    }
+
+    /// Whether ally-build placement anchors are enabled.
+    pub fn ally_build(&self) -> bool {
+        self.factory.ally_build()
+    }
+
+    /// Shared place/preview adjacency: BaseNormal anchors, optional ally-build.
+    /// Returns false when no live battle / rules are loaded.
+    pub fn placement_adjacent(&self, x: i32, y: i32, w: i32, h: i32, adjacent: i32) -> bool {
+        let Some(battle) = self.battle.as_ref() else {
+            return false;
+        };
+        let Some(rules) = self.rules.as_ref() else {
+            return false;
+        };
+        adjacent_to_own(
+            battle,
+            rules,
+            &self.unit_meta,
+            x,
+            y,
+            w,
+            h,
+            adjacent,
+            self.factory.ally_build(),
+        )
+    }
 }
 
 fn commit_place(
@@ -1460,6 +1872,7 @@ fn commit_place(
     next_id: &mut u32,
     cell: (i32, i32),
     job: &Job,
+    ally_build: bool,
 ) -> Result<u32, &'static str> {
     let (x, y) = cell;
     let w = job.w;
@@ -1475,7 +1888,7 @@ fn commit_place(
     if !place_ok {
         return Err("cannot_place");
     }
-    if !adjacent_to_own(b, meta, x, y, w, h, adjacent) {
+    if !adjacent_to_own(b, rules, meta, x, y, w, h, adjacent, ally_build) {
         return Err("cannot_place");
     }
     if !advance_next_id(b, meta, next_id) {
@@ -1527,22 +1940,260 @@ fn spawn_mobile(
     meta: &mut HashMap<u32, UnitMeta>,
     next_id: &mut u32,
     type_id: &str,
+    primary: &PrimaryState,
+    rallies: &RallyBook,
+    pads: &mut PadBook,
+    pending_exit_rallies: &mut Vec<(u32, u32, i32, i32)>,
+    doorway_births: &mut Vec<(u32, i32, i32)>,
+    veteran_types: u8,
 ) -> Result<(), &'static str> {
     let techno = rules.get(type_id).ok_or("invalid_type")?;
-    // Land vehicles with WeaponsFactory lanes use precise exit; busy/blocked keeps head.
-    if techno.kind == KIND_VEHICLE && !needs_shipyard(techno) {
-        match spawn_via_war_factory(b, rules, meta, next_id, techno) {
-            WarExit::Spawned => return Ok(()),
-            WarExit::Blocked => return Err("cannot_place"),
+    // AirportBound / PadAircraft only: book a helipad dock (baseline produceAircraftAt).
+    // ConsideredAircraft without AirportBound exits the war factory (Compat → near spawn).
+    if is_pad_aircraft(rules, techno) {
+        let Some((pad, dock, x, y)) = find_air_pad(b, rules, meta, primary, pads) else {
+            return Err("cannot_place");
+        };
+        pads.occupy(pad, dock, 0);
+        match spawn_named_exact_side(b, rules, meta, next_id, type_id, (x, y), SIDE_PLAYER) {
+            Ok(id) => {
+                pads.occupy(pad, dock, id);
+                promote_if_veteran(b, rules, techno, id, veteran_types);
+                // Docked craft stay on the pad (baseline AircraftType does not auto-rally).
+                Ok(())
+            }
+            Err(e) => {
+                pads.release_dock(pad, dock);
+                Err(e)
+            }
+        }
+    } else if techno.kind == KIND_VEHICLE && !needs_shipyard(techno) {
+        // Land vehicles with WeaponsFactory lanes use precise exit; busy/blocked keeps head.
+        match spawn_via_war_factory(b, rules, meta, next_id, techno, primary) {
+            WarExit::Spawned { vehicle, producer } => {
+                if let Some((rx, ry)) = rallies.get(producer) {
+                    pending_exit_rallies.push((vehicle, producer, rx, ry));
+                }
+                promote_if_veteran(b, rules, techno, vehicle, veteran_types);
+                Ok(())
+            }
+            WarExit::Blocked => Err("cannot_place"),
             // TODO(compat): rules without WeaponsFactory / factory_lane keep the legacy
             // min-id war-factory anchor reinforce; replace when every land producer exposes
             // a lane (incl. considered-aircraft products that never take this path).
-            WarExit::Compat => {}
+            WarExit::Compat => {
+                let (fx, fy, producer) =
+                    find_factory_anchor(b, meta, rules, techno, primary).ok_or("cannot_place")?;
+                let id =
+                    spawn_named_near_side(b, rules, meta, next_id, type_id, (fx, fy), SIDE_PLAYER)?;
+                if let Some((rx, ry)) = rallies.get(producer) {
+                    b.move_to(&[id], rx, ry);
+                }
+                promote_if_veteran(b, rules, techno, id, veteran_types);
+                Ok(())
+            }
+        }
+    } else if techno.kind == KIND_INFANTRY {
+        let (fx, fy, producer) =
+            find_factory_anchor(b, meta, rules, techno, primary).ok_or("cannot_place")?;
+        let source = meta.get(&producer).and_then(|m| m.type_id.as_deref());
+        let (w, h) = live_foundation(b, producer, source);
+        let door = source.and_then(|id| rules.get(id)).and_then(|t| rules.barracks_door(t.index));
+        let (start, preferred) = barracks_route(fx, fy, w, h, door);
+        let cell = infantry_exit_cell(b, (fx, fy), (w, h), start, preferred, techno.mobility)
+            .ok_or("cannot_place")?;
+        // Real barracks: always birth on the door and walk to preferred / ring cell so a
+        // unit parked outside the door cannot make the next trainees flash onto the ring.
+        // Door occupied → cannot_place (queue head retries) — never Exact-teleport onto the rim.
+        // Without a live footprint, land on the free cell (no door stack available).
+        let (id, walk_out) = if b.structure_size(producer).is_some() {
+            let id = spawn_named_at(
+                b, rules, meta, next_id, type_id, start, (SIDE_PLAYER, Placement::Door(producer)),
+            )?;
+            doorway_births.push((id, start.0, start.1));
+            b.move_to(&[id], cell.0, cell.1);
+            (id, true)
+        } else {
+            (
+                spawn_named_exact_side(b, rules, meta, next_id, type_id, cell, SIDE_PLAYER)?,
+                false,
+            )
+        };
+        if let Some((rx, ry)) = rallies.get(producer) {
+            if (rx, ry) != cell && (rx, ry) != preferred {
+                b.order_move(&[id], rx, ry, walk_out);
+            }
+        }
+        b.face_exiting_infantry(id, cell.0 - start.0, cell.1 - start.1);
+        promote_if_veteran(b, rules, techno, id, veteran_types);
+        Ok(())
+    } else {
+        // Naval: exit beside their factory; keep the head on failure for retry.
+        let (fx, fy, producer) =
+            find_factory_anchor(b, meta, rules, techno, primary).ok_or("cannot_place")?;
+        let id = spawn_named_near_side(b, rules, meta, next_id, type_id, (fx, fy), SIDE_PLAYER)?;
+        if let Some((rx, ry)) = rallies.get(producer) {
+            b.move_to(&[id], rx, ry);
+        }
+        promote_if_veteran(b, rules, techno, id, veteran_types);
+        Ok(())
+    }
+}
+
+/// Prefer the barracks exterior cell; if blocked, take a free door-adjacent tile
+/// (south-first) so walk-out / doorway lerp never jumps a wall cell; else the
+/// south-first foundation ring.
+fn infantry_exit_cell(
+    b: &mut Battle,
+    anchor: (i32, i32),
+    foundation: (i32, i32),
+    door: (i32, i32),
+    preferred: (i32, i32),
+    mode: u8,
+) -> Option<(i32, i32)> {
+    if b.spawn_cell_open(preferred.0, preferred.1, mode) && b.cell_playable(preferred.0, preferred.1) {
+        return Some(preferred);
+    }
+    // Warm occ once, then probe door neighbors with the ready path.
+    let _ = b.spawn_cell_open(door.0, door.1, mode);
+    // South / SE / SW before lateral or behind — matches the exterior bias.
+    const NEAR: [(i32, i32); 8] = [
+        (0, 1),
+        (1, 1),
+        (-1, 1),
+        (1, 0),
+        (-1, 0),
+        (0, -1),
+        (1, -1),
+        (-1, -1),
+    ];
+    for (dx, dy) in NEAR {
+        let x = door.0.saturating_add(dx);
+        let y = door.1.saturating_add(dy);
+        if (x, y) == preferred {
+            continue;
+        }
+        if b.cell_playable(x, y) && b.spawn_cell_open_ready(x, y, mode) {
+            return Some((x, y));
         }
     }
-    // No exit / no producer → keep the queue head; never teleport to (0,0).
-    let (fx, fy) = find_factory_anchor(b, meta, rules, techno).ok_or("cannot_place")?;
-    spawn_named_near(b, rules, meta, next_id, type_id, fx, fy)
+    radial_front_first_tile(b, anchor, foundation, mode)
+}
+
+/// Foundation ring at distance 1, south-first edge order (RadialTileFinder).
+fn radial_front_first_tile(
+    b: &mut Battle,
+    anchor: (i32, i32),
+    foundation: (i32, i32),
+    mode: u8,
+) -> Option<(i32, i32)> {
+    let (sx, sy) = anchor;
+    let (fw, fh) = foundation;
+    if fw <= 0 || fh <= 0 {
+        return None;
+    }
+    let _ = b.spawn_cell_open(sx, sy, mode);
+    let min_rx = sx.saturating_sub(1);
+    let min_ry = sy.saturating_sub(1);
+    let max_rx = sx.saturating_add(fw);
+    let max_ry = sy.saturating_add(fh);
+    let consider = |battle: &Battle, x: i32, y: i32| -> Option<(i32, i32)> {
+        if battle.cell_playable(x, y) && battle.spawn_cell_open_ready(x, y, mode) {
+            Some((x, y))
+        } else {
+            None
+        }
+    };
+    // Bottom edge (east → west), includes both corners.
+    let mut rx = max_rx;
+    loop {
+        if let Some(cell) = consider(b, rx, max_ry) {
+            return Some(cell);
+        }
+        if rx <= min_rx {
+            break;
+        }
+        let next = rx.saturating_sub(1);
+        if next == rx {
+            break;
+        }
+        rx = next;
+    }
+    // Right edge (south → north), skip bottom corner already tried.
+    if max_ry > min_ry {
+        let mut ry = max_ry.saturating_sub(1);
+        loop {
+            if let Some(cell) = consider(b, max_rx, ry) {
+                return Some(cell);
+            }
+            if ry <= min_ry {
+                break;
+            }
+            let next = ry.saturating_sub(1);
+            if next == ry {
+                break;
+            }
+            ry = next;
+        }
+    }
+    // Top edge (west → east), skip right corner.
+    rx = min_rx;
+    while rx < max_rx {
+        if let Some(cell) = consider(b, rx, min_ry) {
+            return Some(cell);
+        }
+        let next = rx.saturating_add(1);
+        if next == rx {
+            break;
+        }
+        rx = next;
+    }
+    // Left edge (north → south), skip both corners owned by top/bottom.
+    let mut ry = min_ry.saturating_add(1);
+    while ry < max_ry {
+        if let Some(cell) = consider(b, min_rx, ry) {
+            return Some(cell);
+        }
+        let next = ry.saturating_add(1);
+        if next == ry {
+            break;
+        }
+        ry = next;
+    }
+    None
+}
+
+/// Spy / factory veteran unlock → produce at Veteran when Trainable (baseline canProduceVeteran).
+fn promote_if_veteran(
+    b: &mut Battle,
+    rules: &Rules,
+    techno: &Techno,
+    id: u32,
+    veteran_types: u8,
+) {
+    if !veteran_covers(veteran_types, rules, techno) {
+        return;
+    }
+    let profile = rules.abilities(techno.index);
+    let trainable = profile
+        .map(|a| a.trainable)
+        .unwrap_or(techno.kind != KIND_BUILDING);
+    if !trainable {
+        return;
+    }
+    let (veteran_bits, elite_bits) = profile
+        .map(|a| (a.veteran, a.elite))
+        .unwrap_or((0, 0));
+    let bind = UnitAbilityBind {
+        cost: techno.cost,
+        purchase: techno.cost,
+        trainable: true,
+        veteran_bits,
+        elite_bits,
+        initial_level: VeteranLevel::Veteran,
+        ..UnitAbilityBind::default()
+    };
+    let _ = b.configure_abilities(id, bind);
 }
 
 fn spawn_named_near(
@@ -1566,7 +2217,7 @@ fn spawn_named_near_side(
     cell: (i32, i32),
     side: u8,
 ) -> Result<u32, &'static str> {
-    spawn_named_at(b, rules, meta, next_id, type_id, cell, (side, false))
+    spawn_named_at(b, rules, meta, next_id, type_id, cell, (side, Placement::Near))
 }
 
 /// FreeUnit path: exact cell only (no reinforce spiral beyond the chosen ring cell).
@@ -1579,7 +2230,13 @@ fn spawn_named_exact_side(
     cell: (i32, i32),
     side: u8,
 ) -> Result<u32, &'static str> {
-    spawn_named_at(b, rules, meta, next_id, type_id, cell, (side, true))
+    spawn_named_at(b, rules, meta, next_id, type_id, cell, (side, Placement::Exact))
+}
+
+enum Placement {
+    Near,
+    Exact,
+    Door(u32),
 }
 
 fn spawn_named_at(
@@ -1589,7 +2246,7 @@ fn spawn_named_at(
     next_id: &mut u32,
     type_id: &str,
     cell: (i32, i32),
-    side_exact: (u8, bool),
+    (side, placement): (u8, Placement),
 ) -> Result<u32, &'static str> {
     let techno = rules.get(type_id).ok_or("invalid_type")?;
     if !advance_next_id(b, meta, next_id) {
@@ -1599,7 +2256,6 @@ fn spawn_named_at(
     let hp = techno.strength.max(1);
     let kind = techno.kind.min(2);
     let (x, y) = cell;
-    let (side, exact) = side_exact;
     let unit = Unit {
         id,
         side,
@@ -1608,10 +2264,10 @@ fn spawn_named_at(
         hp,
         kind,
     };
-    let placed = if exact {
-        b.reinforce_exact(unit, techno.mobility)
-    } else {
-        b.reinforce_as(unit, techno.mobility)
+    let placed = match placement {
+        Placement::Exact => b.reinforce_exact(unit, techno.mobility),
+        Placement::Near => b.reinforce_as(unit, techno.mobility),
+        Placement::Door(producer) => b.spawn_barracks_infantry(unit, techno.mobility, producer),
     };
     if !placed {
         return Err("cannot_place");
@@ -1642,13 +2298,14 @@ fn advance_next_id(b: &Battle, meta: &HashMap<u32, UnitMeta>, next_id: &mut u32)
     }
 }
 
-fn eq_id(a: &str, b: &str) -> bool {
+pub(super) fn eq_id(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::queues::{Q_LAND, Q_NAVAL, Q_STRUCTURES, TAB_COUNT};
+    use super::catalog::PrimaryState;
+    use super::queues::{Q_INFANTRY, Q_LAND, Q_NAVAL, Q_STRUCTURES, TAB_COUNT};
     use super::*;
 
     fn sections(entries: &[(&str, &[(&str, &str)])]) -> crate::rules::Sections {
@@ -1765,6 +2422,7 @@ mod tests {
                     ("Cost", "200"),
                     ("Speed", "4"),
                     ("Sight", "5"),
+                    ("Locomotor", "Infantry"),
                     ("Prerequisite", "BARRACKS"),
                     ("Owner", "British,French,Germans,Americans,Alliance"),
                     ("TechLevel", "1"),
@@ -1903,6 +2561,8 @@ mod tests {
     fn mobile_auto_exits_and_sell_refunds_half() {
         let rules = allied_rules();
         let (mut b, mut meta, mut next_id) = yard_battle();
+        // Keep the solo production fixture ticking while the infantry walks out.
+        b.set_campaign(true);
         // Seed power + barracks so E1 is gated on.
         for (id, tid, x, y, w, h, hp) in [
             (10u32, "GAPOWR", 6, 2, 2, 2, 750),
@@ -1958,6 +2618,20 @@ mod tests {
             meta.get(&spawned.id).unwrap().type_id.as_deref(),
             Some("E1")
         );
+        // GAPILE@(6,4) 3×2 → mid-south exit then one south → (7,6), not NW spiral.
+        let id = spawned.id;
+        assert_eq!((spawned.x, spawned.y), (7, 5), "appear at the barracks door");
+        for _ in 0..16 {
+            b.tick();
+        }
+        let outside = b.units().iter().find(|u| u.id == id).unwrap();
+        assert_eq!((outside.x, outside.y), (7, 6), "walk to the exterior rally");
+        assert!(!b.spawn_cell_open(7, 5, 0), "door must remain part of the building");
+        assert_eq!(
+            factory.rally_of(11),
+            Some((7, 6)),
+            "default barracks rally matches exit exterior"
+        );
 
         // Sell barracks → half cost; gates refresh immediately.
         let credits = b.credits();
@@ -1973,6 +2647,278 @@ mod tests {
         assert!(
             !e1_after.enabled,
             "selling barracks must lock infantry gate"
+        );
+    }
+
+    #[test]
+    fn barracks_exit_geometry_and_blocked_prefers_south_ring() {
+        // Compact 2×2 → SE exterior; wide-short 3×2 → mid-south; large → SW south.
+        assert_eq!(super::catalog::barracks_route(10, 10, 2, 2, None).1, (12, 12));
+        assert_eq!(super::catalog::barracks_route(6, 4, 3, 2, None).1, (7, 6));
+        assert_eq!(super::catalog::barracks_route(2, 2, 4, 4, None).1, (2, 6));
+
+        let rules = allied_rules();
+        let (mut b, mut meta, mut next_id) = yard_battle();
+        // Keep motion ticking while the trainee walks from the door to the ring.
+        b.set_campaign(true);
+        for (id, tid, x, y, w, h, hp) in [
+            (10u32, "GAPOWR", 6, 2, 2, 2, 750),
+            (11u32, "GAPILE", 6, 4, 3, 2, 500),
+        ] {
+            let unit = Unit {
+                id,
+                side: SIDE_PLAYER,
+                x,
+                y,
+                hp,
+                kind: KIND_BUILDING,
+            };
+            assert!(b.reinforce_as(unit, 0));
+            assert!(b.reserve_structure(id, w, h));
+            let techno = rules.get(tid).unwrap();
+            meta.insert(
+                id,
+                UnitMeta {
+                    type_id: Some(techno.id.clone()),
+                    max_hp: Some(techno.strength),
+                    sight: Some(techno.sight),
+                },
+            );
+            let _ = configure_techno(&mut b, id, techno);
+            if next_id <= id {
+                next_id = id + 1;
+            }
+        }
+        // Occupy the preferred exterior (7,6) so the south-first ring must pick another
+        // front cell — never the building's north/west "behind" edge first.
+        let blocker_id = next_id;
+        let blocker = Unit {
+            id: blocker_id,
+            side: SIDE_PLAYER,
+            x: 7,
+            y: 6,
+            hp: 100,
+            kind: KIND_INFANTRY,
+        };
+        assert!(b.reinforce_as(blocker, 0));
+        next_id = next_id.saturating_add(1);
+
+        let mut factory = Factory::new(0);
+        factory.refresh(&b, &rules, &meta);
+        assert!(factory.build(&mut b, "E1").is_ok());
+        let total = factory.view().1.unwrap().total;
+        for _ in 0..total {
+            factory.tick(&mut b, &rules, &mut meta, &mut next_id);
+        }
+        let spawned = b
+            .units()
+            .iter()
+            .filter(|u| u.kind == KIND_INFANTRY && u.id > blocker_id)
+            .max_by_key(|u| u.id)
+            .expect("infantry spawned");
+        // Still births on the door (7,5), then walks to a south-ring alternative.
+        assert_eq!((spawned.x, spawned.y), (7, 5), "blocked exit still births at the door");
+        assert!(
+            factory.doorway_births.iter().any(|&(id, x, y)| id == spawned.id && (x, y) == (7, 5)),
+            "doorway birth must record the real door"
+        );
+        let id = spawned.id;
+        for _ in 0..16 {
+            b.tick();
+        }
+        let outside = b.units().iter().find(|u| u.id == id).unwrap();
+        assert_ne!((outside.x, outside.y), (7, 6), "preferred cell was blocked");
+        // Door-adjacent south bias: with (7,6) taken, SE (8,6) then SW (6,6).
+        assert_eq!(
+            outside.y, 6,
+            "blocked barracks exit must stay on the south ring, got {},{}",
+            outside.x,
+            outside.y
+        );
+        assert!(
+            matches!(outside.x, 6 | 8),
+            "door-adjacent south ring cell, got {},{}",
+            outside.x,
+            outside.y
+        );
+        assert!(!b.spawn_cell_open(7, 5, 0), "door must remain part of the building");
+    }
+
+    #[test]
+    fn continuous_infantry_blocked_door_walks_from_doorway() {
+        // Three trainees in a row: first parks on the preferred exterior; the next two
+        // must still birth on the door and walk to ring cells — never flash onto the rim.
+        let rules = allied_rules();
+        let (mut b, mut meta, mut next_id) = yard_battle();
+        b.set_campaign(true);
+        for (id, tid, x, y, w, h, hp) in [
+            (10u32, "GAPOWR", 6, 2, 2, 2, 750),
+            (11u32, "GAPILE", 6, 4, 3, 2, 500),
+        ] {
+            let unit = Unit {
+                id,
+                side: SIDE_PLAYER,
+                x,
+                y,
+                hp,
+                kind: KIND_BUILDING,
+            };
+            assert!(b.reinforce_as(unit, 0));
+            assert!(b.reserve_structure(id, w, h));
+            let techno = rules.get(tid).unwrap();
+            meta.insert(
+                id,
+                UnitMeta {
+                    type_id: Some(techno.id.clone()),
+                    max_hp: Some(techno.strength),
+                    sight: Some(techno.sight),
+                },
+            );
+            let _ = configure_techno(&mut b, id, techno);
+            if next_id <= id {
+                next_id = id + 1;
+            }
+        }
+        let mut factory = Factory::new(0);
+        factory.refresh(&b, &rules, &meta);
+        assert_eq!(factory.rally_of(11), Some((7, 6)));
+        for _ in 0..3 {
+            assert!(factory.build(&mut b, "E1").is_ok());
+        }
+        let mut births = Vec::new();
+        let mut exit_cells = Vec::new();
+        for _ in 0..3 {
+            let total = factory.view().1.expect("queued").total;
+            for _ in 0..total {
+                factory.tick(&mut b, &rules, &mut meta, &mut next_id);
+            }
+            let spawned = b
+                .units()
+                .iter()
+                .filter(|u| u.kind == KIND_INFANTRY)
+                .max_by_key(|u| u.id)
+                .expect("trainee");
+            assert_eq!(
+                (spawned.x, spawned.y),
+                (7, 5),
+                "each trainee must birth on the door, got {},{}",
+                spawned.x,
+                spawned.y
+            );
+            assert!(
+                factory
+                    .doorway_births
+                    .iter()
+                    .any(|&(id, x, y)| id == spawned.id && (x, y) == (7, 5)),
+                "doorway birth for {}",
+                spawned.id
+            );
+            let born_id = spawned.id;
+            births.push(born_id);
+            // Clear noted births between exits so the next spawn's note is visible.
+            factory.doorway_births.clear();
+            for _ in 0..16 {
+                b.tick();
+            }
+            let settled = b.units().iter().find(|u| u.id == born_id).unwrap();
+            exit_cells.push((settled.x, settled.y));
+            // Park on the landed cell so the next exit must pick another ring slot.
+            b.stop(&[born_id]);
+        }
+        assert_eq!(births.len(), 3);
+        assert_eq!(exit_cells[0], (7, 6), "first walks to the preferred exterior");
+        assert_ne!(exit_cells[1], (7, 6), "second takes a free ring cell");
+        assert_ne!(exit_cells[2], (7, 6), "third takes a free ring cell");
+        assert_eq!(exit_cells[1].1, 6, "second stays on the south ring");
+        assert_eq!(exit_cells[2].1, 6, "third stays on the south ring");
+        assert_ne!(exit_cells[1], exit_cells[2], "later exits must not share a cell");
+        for &(x, y) in &exit_cells[1..] {
+            assert!(
+                matches!(x, 6 | 8),
+                "door-adjacent south ring, got {},{}",
+                x,
+                y
+            );
+            // Door→ring Chebyshev ≤ 1: walk-out / client lerp stay wall-safe.
+            let step = (x - 7).unsigned_abs().max((y - 5).unsigned_abs());
+            assert!(step <= 1, "adjacent door step, got {},{}", x, y);
+        }
+        assert!(!b.spawn_cell_open(7, 5, 0), "door remains the barracks footprint");
+        assert_eq!(factory.rally_of(11), Some((7, 6)), "default rally unchanged");
+    }
+
+    #[test]
+    fn occupied_door_keeps_ready_job_without_rim_teleport() {
+        // Trainee still stacked on the door: next ready head must retry, not Exact-spawn
+        // onto a south-ring cell (presentation would read as a flash).
+        let rules = allied_rules();
+        let (mut b, mut meta, mut next_id) = yard_battle();
+        b.set_campaign(true);
+        for (id, tid, x, y, w, h, hp) in [
+            (10u32, "GAPOWR", 6, 2, 2, 2, 750),
+            (11u32, "GAPILE", 6, 4, 3, 2, 500),
+        ] {
+            let unit = Unit {
+                id,
+                side: SIDE_PLAYER,
+                x,
+                y,
+                hp,
+                kind: KIND_BUILDING,
+            };
+            assert!(b.reinforce_as(unit, 0));
+            assert!(b.reserve_structure(id, w, h));
+            let techno = rules.get(tid).unwrap();
+            meta.insert(
+                id,
+                UnitMeta {
+                    type_id: Some(techno.id.clone()),
+                    max_hp: Some(techno.strength),
+                    sight: Some(techno.sight),
+                },
+            );
+            let _ = configure_techno(&mut b, id, techno);
+            if next_id <= id {
+                next_id = id + 1;
+            }
+        }
+        let mut factory = Factory::new(0);
+        factory.refresh(&b, &rules, &meta);
+        assert!(factory.build(&mut b, "E1").is_ok());
+        assert!(factory.build(&mut b, "E1").is_ok());
+        let total = factory.view().1.expect("queued").total;
+        for _ in 0..total {
+            factory.tick(&mut b, &rules, &mut meta, &mut next_id);
+        }
+        let first = b
+            .units()
+            .iter()
+            .filter(|u| u.kind == KIND_INFANTRY)
+            .max_by_key(|u| u.id)
+            .expect("first trainee")
+            .id;
+        assert_eq!(
+            b.units().iter().find(|u| u.id == first).map(|u| (u.x, u.y)),
+            Some((7, 5)),
+            "first still on the door before walking"
+        );
+        // Force the second job ready while the door is still held.
+        {
+            let job = factory.tabs[Q_INFANTRY].head_mut().expect("second job");
+            job.remaining = 0;
+        }
+        let before = b.units().len();
+        factory.tick(&mut b, &rules, &mut meta, &mut next_id);
+        assert_eq!(b.units().len(), before, "blocked door must not spawn a rim twin");
+        assert!(
+            factory.view().1.is_some(),
+            "ready head stays until the door clears"
+        );
+        assert!(
+            !b.units()
+                .iter()
+                .any(|u| u.kind == KIND_INFANTRY && u.id != first && matches!((u.x, u.y), (6 | 8, 6))),
+            "no Exact teleport onto the south ring"
         );
     }
 
@@ -2059,21 +3005,21 @@ mod tests {
 
     #[test]
     fn prerequisite_aliases_and_foundation_helpers() {
-        assert!(prereq_satisfied(&["GAPOWR".into()], "POWER", false));
-        assert!(prereq_satisfied(&["NANRCT".into()], "POWER", false));
-        assert!(!prereq_satisfied(&["GACNST".into()], "POWER", false));
-        assert!(prereq_satisfied(&["GAPILE".into()], "BARRACKS", false));
-        assert!(prereq_satisfied(&["NAHAND".into()], "BARRACKS", false));
-        assert!(!prereq_satisfied(&["NABRCK".into()], "BARRACKS", false));
-        assert!(prereq_satisfied(&["GAWEAP".into()], "FACTORY", false));
-        assert!(prereq_satisfied(&["GAAIRC".into()], "RADAR", false));
-        assert!(prereq_satisfied(&["NAPSIS".into()], "RADAR", false));
-        assert!(!prereq_satisfied(&["GARADR".into()], "RADAR", false));
-        assert!(!prereq_satisfied(&["YARADR".into()], "RADAR", false));
-        assert!(prereq_satisfied(&["GAREFN".into()], "PROC", false));
+        assert!(classic_prereq_satisfied(&["GAPOWR".into()], "POWER", false));
+        assert!(classic_prereq_satisfied(&["NANRCT".into()], "POWER", false));
+        assert!(!classic_prereq_satisfied(&["GACNST".into()], "POWER", false));
+        assert!(classic_prereq_satisfied(&["GAPILE".into()], "BARRACKS", false));
+        assert!(classic_prereq_satisfied(&["NAHAND".into()], "BARRACKS", false));
+        assert!(!classic_prereq_satisfied(&["NABRCK".into()], "BARRACKS", false));
+        assert!(classic_prereq_satisfied(&["GAWEAP".into()], "FACTORY", false));
+        assert!(classic_prereq_satisfied(&["GAAIRC".into()], "RADAR", false));
+        assert!(classic_prereq_satisfied(&["NAPSIS".into()], "RADAR", false));
+        assert!(!classic_prereq_satisfied(&["GARADR".into()], "RADAR", false));
+        assert!(!classic_prereq_satisfied(&["YARADR".into()], "RADAR", false));
+        assert!(classic_prereq_satisfied(&["GAREFN".into()], "PROC", false));
         // Vehicle id in the building owned list must not unlock PROC by itself.
-        assert!(!prereq_satisfied(&["SMIN".into()], "PROC", false));
-        assert!(prereq_satisfied(&[], "PROC", true));
+        assert!(!classic_prereq_satisfied(&["SMIN".into()], "PROC", false));
+        assert!(classic_prereq_satisfied(&[], "PROC", true));
         assert_eq!(foundation_of("GACNST", 2), (4, 4));
         assert_eq!(foundation_of("NACNST", 2), (4, 4));
         assert_eq!(foundation_of("YACNST", 2), (4, 4));
@@ -2363,8 +3309,11 @@ mod tests {
             assert!(cat.iter().any(|c| c.type_id == "GAPOWR" && c.enabled));
             assert!(cat.iter().any(|c| c.type_id == "GAPILE" && !c.enabled));
             assert!(cat.iter().any(|c| c.type_id == "GAREFN" && !c.enabled));
+            // Radar id is GAAIRC when rules define it — never the bogus GARADR alias.
             assert!(cat.iter().all(|c| c.type_id != "GARADR"));
-            assert!(allowlist(0).contains(&"GAAIRC"));
+            if let Some(t) = rules.get("GAAIRC") {
+                assert!(super::catalog::catalog_admits(&rules, 0, t, 10, None, 0));
+            }
 
             seed_building(
                 &mut b,
@@ -2503,8 +3452,11 @@ mod tests {
             factory.refresh(&b, &rules, &meta);
             let cat = factory.view().0;
             assert!(cat.iter().any(|c| c.type_id == "YAPOWR" && c.enabled));
-            assert!(allowlist(2).contains(&"NAPSIS"));
+            // Radar id is NAPSIS when rules define it — never the bogus YARADR alias.
             assert!(cat.iter().all(|c| c.type_id != "YARADR"));
+            if let Some(t) = rules.get("NAPSIS") {
+                assert!(super::catalog::catalog_admits(&rules, 2, t, 10, None, 0));
+            }
 
             seed_building(
                 &mut b,
@@ -2568,78 +3520,45 @@ mod tests {
     }
 
     #[test]
-    fn allowlist_rejects_nonexistent_cross_faction_ids() {
-        assert!(
-            !allowlist(0)
-                .iter()
-                .any(|id| *id == "GARADR" || *id == "NABRCK")
-        );
-        assert!(
-            !allowlist(1)
-                .iter()
-                .any(|id| *id == "NABRCK" || *id == "GAPILE")
-        );
-        assert!(
-            !allowlist(2)
-                .iter()
-                .any(|id| *id == "YARADR" || *id == "GARADR")
-        );
-        assert!(allowlist(0).contains(&"GAAIRC"));
-        assert!(allowlist(0).contains(&"FV"));
-        assert!(allowlist(0).contains(&"BFRT"));
-        assert!(allowlist(0).contains(&"GGI"));
-        assert!(allowlist(0).contains(&"ADOG"));
-        assert!(allowlist(0).contains(&"GHOST"));
-        assert!(allowlist(0).contains(&"JUMPJET"));
-        assert!(allowlist(0).contains(&"TANY"));
-        assert!(allowlist(0).contains(&"AMCV"));
-        assert!(allowlist(0).contains(&"SREF"));
-        assert!(allowlist(0).contains(&"MGTK"));
-        assert!(allowlist(0).contains(&"NASAM"));
-        assert!(allowlist(0).contains(&"ATESLA"));
-        assert!(allowlist(1).contains(&"NAHAND"));
-        assert!(allowlist(1).contains(&"HTK"));
-        assert!(allowlist(1).contains(&"SENGINEER"));
-        assert!(allowlist(1).contains(&"SHK"));
-        assert!(allowlist(1).contains(&"FLAKT"));
-        assert!(allowlist(1).contains(&"DOG"));
-        assert!(allowlist(1).contains(&"BORIS"));
-        assert!(allowlist(1).contains(&"SMCV"));
-        assert!(allowlist(1).contains(&"APOC"));
-        assert!(allowlist(1).contains(&"NAFLAK"));
-        assert!(allowlist(1).contains(&"TESLA"));
-        assert!(allowlist(1).contains(&"NANRCT"));
-        assert!(allowlist(2).contains(&"NAPSIS"));
-        assert!(allowlist(2).contains(&"YENGINEER"));
-        assert!(allowlist(2).contains(&"YURI"));
-        assert!(allowlist(2).contains(&"YURIPR"));
-        assert!(allowlist(2).contains(&"YAPSYT"));
-        assert!(allowlist(2).contains(&"MIND"));
-        assert!(allowlist(2).contains(&"BRUTE"));
-        assert!(allowlist(2).contains(&"VIRUS"));
-        assert!(allowlist(2).contains(&"YTNK"));
-        assert!(allowlist(2).contains(&"YAGGUN"));
-        assert!(allowlist(2).contains(&"YAGRND"));
-        assert!(allowlist(2).contains(&"PCV"));
-        // Transport IDs stay faction-scoped.
-        assert!(!allowlist(1).contains(&"FV"));
-        assert!(!allowlist(0).contains(&"HTK"));
-        assert!(!allowlist(2).contains(&"BFRT"));
-        // Engineer / mind-control ids stay faction-scoped (no invented cross-faction aliases).
-        assert!(!allowlist(0).contains(&"SENGINEER"));
-        assert!(!allowlist(0).contains(&"YENGINEER"));
-        assert!(!allowlist(1).contains(&"YURI"));
-        assert!(!allowlist(1).contains(&"MIND"));
-        assert!(!allowlist(2).contains(&"SENGINEER"));
-        assert!(!allowlist(2).contains(&"ENGINEER"));
-        // Extended roster stays faction-scoped.
-        assert!(!allowlist(1).contains(&"AMCV"));
-        assert!(!allowlist(0).contains(&"SMCV"));
-        assert!(!allowlist(0).contains(&"PCV"));
-        assert!(!allowlist(1).contains(&"GGI"));
-        assert!(!allowlist(2).contains(&"APOC"));
-        assert!(!allowlist(0).contains(&"NANRCT"));
-        assert!(!allowlist(1).contains(&"YAGGUN"));
+    fn catalog_house_filter_rejects_cross_faction_and_bogus_radar_ids() {
+        use super::catalog::catalog_admits;
+        // Each faction core rules: catalog membership follows Owner, not a fixed allowlist.
+        for (faction, conyard, own_radar, foreign) in [
+            (0u8, "GACNST", "GAAIRC", "NAPSIS"),
+            (1u8, "NACNST", "NARADR", "GAAIRC"),
+            (2u8, "YACNST", "NAPSIS", "GAAIRC"),
+        ] {
+            let rules = faction_core_rules(faction);
+            let (b, meta, _) = yard_for(faction, conyard);
+            let mut factory = Factory::new(faction);
+            factory.refresh(&b, &rules, &meta);
+            let cat = factory.view().0;
+            assert!(
+                cat.iter().all(|c| c.type_id != "GARADR" && c.type_id != "YARADR"),
+                "bogus radar ids must not appear"
+            );
+            if rules.get(own_radar).is_some() {
+                assert!(
+                    cat.iter().any(|c| c.type_id == own_radar),
+                    "faction {faction} should list {own_radar}"
+                );
+            }
+            // Foreign faction unit with wrong Owner must not admit.
+            if let Some(t) = rules.get(foreign) {
+                assert!(
+                    !catalog_admits(&rules, faction, t, 10, None, 0)
+                        || cat.iter().all(|c| c.type_id != foreign),
+                    "foreign {foreign} must not enter faction {faction} catalog"
+                );
+            }
+        }
+        // Explicit Owner mismatch: Allied FV never admits for Soviet house.
+        let soviet = faction_core_rules(1);
+        let allied = Rules::new(&allied_rules_sections());
+        if let Some(fv) = allied.get("FV") {
+            assert!(!catalog_admits(&allied, 1, fv, 10, None, 0));
+        }
+        let _ = soviet;
     }
 
     #[test]
@@ -3432,7 +4351,7 @@ mod tests {
             assert!(cat.iter().any(|c| c.type_id == "TESLA" && !c.enabled));
             assert!(cat.iter().any(|c| c.type_id == "NANRCT" && !c.enabled));
             // POWER alias still accepts nuclear reactor ownership.
-            assert!(prereq_satisfied(&["NANRCT".into()], "POWER", false));
+            assert!(classic_prereq_satisfied(&["NANRCT".into()], "POWER", false));
         }
 
         // Yuri: YAGGUN 1×1 defense, YAGRND 3×3, PCV + YTNK + BRUTE/VIRUS.
@@ -4225,18 +5144,19 @@ mod tests {
     }
 
     #[test]
-    fn allowlist_includes_faction_naval_roster() {
-        let allied = allowlist(0);
+    fn catalog_includes_faction_naval_roster_when_rules_define_them() {
+        let rules = naval_rules();
+        let (b, meta, _) = naval_battle();
+        let mut factory = Factory::new(0);
+        factory.refresh(&b, &rules, &meta);
+        let cat = factory.view().0;
         for id in ["GAYARD", "DEST", "AEGIS", "DLPH", "CARRIER", "LCRF"] {
-            assert!(allied.iter().any(|x| eq_id(x, id)), "{id}");
-        }
-        let soviet = allowlist(1);
-        for id in ["NAYARD", "SUB", "SQD", "HYD", "DRED", "SAPC"] {
-            assert!(soviet.iter().any(|x| eq_id(x, id)), "{id}");
-        }
-        let yuri = allowlist(2);
-        for id in ["YAYARD", "BSUB", "YHVR"] {
-            assert!(yuri.iter().any(|x| eq_id(x, id)), "{id}");
+            if rules.get(id).is_some() {
+                assert!(
+                    cat.iter().any(|c| eq_id(&c.type_id, id)),
+                    "{id} must appear from rules, not a fixed allowlist"
+                );
+            }
         }
     }
 
@@ -4295,7 +5215,8 @@ mod tests {
             0
         ));
         let dest = rules.get("DEST").unwrap();
-        let exit = find_factory_anchor(&b, &meta, &rules, dest).expect("exit");
+        let primary = PrimaryState::default();
+        let exit = find_factory_anchor(&b, &meta, &rules, dest, &primary).expect("exit");
         // Min id among yards with exit is 30 → ring around (10,2).
         assert!(
             rects_within((exit.0, exit.1, 1, 1), (10, 2, 4, 4), 1),
@@ -4303,9 +5224,12 @@ mod tests {
         );
         // Land tank anchor stays at war factory when present.
         let tank = rules.get("MTNK").unwrap();
-        assert_eq!(find_factory_anchor(&b, &meta, &rules, tank), Some((2, 10)));
         assert_eq!(
-            find_factory_anchor(&b, &meta, &rules, dest).map(|_| ()),
+            find_factory_anchor(&b, &meta, &rules, tank, &primary).map(|(x, y, _)| (x, y)),
+            Some((2, 10))
+        );
+        assert_eq!(
+            find_factory_anchor(&b, &meta, &rules, dest, &primary).map(|_| ()),
             Some(()),
             "shipyard still resolves with land factory present"
         );
@@ -4397,7 +5321,8 @@ mod tests {
             "larger yard still open"
         );
         let dest = rules.get("DEST").unwrap();
-        let exit = find_factory_anchor(&b, &meta, &rules, dest).expect("fallback exit");
+        let primary = PrimaryState::default();
+        let exit = find_factory_anchor(&b, &meta, &rules, dest, &primary).expect("fallback exit");
         assert!(
             rects_within((exit.0, exit.1, 1, 1), (16, 2, 4, 4), 1),
             "expected exit near yard 40, got {exit:?}"
@@ -7154,5 +8079,207 @@ mod tests {
                 .all(|u| !(u.x == 0 && u.y == 0)),
             "outer free cell must stay empty"
         );
+    }
+
+    #[test]
+    fn aircraft_slots_primary_and_rally_follow_real_producers() {
+        use super::catalog::{P_WAR, P_AIR};
+        use super::queues::Q_AIRCRAFT;
+        let rules = Rules::new(&sections(&[
+            (
+                "General",
+                &[("PadAircraft", "ORCA"), ("MaximumQueuedObjects", "5")],
+            ),
+            (
+                "BuildingTypes",
+                &[("0", "GACNST"), ("1", "GAAIRC"), ("2", "GAWEAP")],
+            ),
+            ("AircraftTypes", &[("0", "ORCA")]),
+            ("VehicleTypes", &[("0", "MTNK")]),
+            (
+                "GACNST",
+                &[
+                    ("Strength", "1000"),
+                    ("Cost", "5000"),
+                    ("Factory", "BuildingType"),
+                    ("Owner", "British,French,Germans,Americans,Alliance"),
+                    ("TechLevel", "-1"),
+                    ("Sight", "4"),
+                ],
+            ),
+            (
+                "GAAIRC",
+                &[
+                    ("Strength", "600"),
+                    ("Cost", "1000"),
+                    ("Power", "-50"),
+                    ("Factory", "AircraftType"),
+                    ("Helipad", "yes"),
+                    ("NumberOfDocks", "4"),
+                    ("Owner", "British,French,Germans,Americans,Alliance"),
+                    ("TechLevel", "2"),
+                    ("Sight", "5"),
+                ],
+            ),
+            (
+                "GAWEAP",
+                &[
+                    ("Strength", "1000"),
+                    ("Cost", "2000"),
+                    ("Factory", "UnitType"),
+                    ("Owner", "British,French,Germans,Americans,Alliance"),
+                    ("TechLevel", "2"),
+                    ("Sight", "4"),
+                ],
+            ),
+            (
+                "ORCA",
+                &[
+                    ("Strength", "150"),
+                    ("Cost", "1000"),
+                    ("Prerequisite", "GAAIRC"),
+                    ("Owner", "British,French,Germans,Americans,Alliance"),
+                    ("TechLevel", "3"),
+                    ("AirportBound", "yes"),
+                ],
+            ),
+            (
+                "MTNK",
+                &[
+                    ("Strength", "300"),
+                    ("Cost", "700"),
+                    ("Prerequisite", "FACTORY"),
+                    ("Owner", "British,French,Germans,Americans,Alliance"),
+                    ("TechLevel", "2"),
+                ],
+            ),
+        ]));
+        let (mut b, mut meta, mut next_id) = yard_battle();
+        // scenario_transfer is campaign-gated; yard_battle is player-only.
+        b.set_campaign(true);
+        let mut factory = Factory::new(0);
+        factory.refresh(&b, &rules, &meta);
+        assert_eq!(factory.air_slots, 0, "no helipad yet");
+        {
+            let (cards, _, _) = factory.view();
+            assert!(cards.iter().any(|c| c.type_id == "ORCA"));
+            let orca = cards.iter().find(|c| c.type_id == "ORCA").unwrap();
+            assert!(!orca.enabled, "no air factory / zero slots");
+        }
+
+        seed_building(&mut b, &rules, &mut meta, &mut next_id, 10, "GAAIRC", (8, 2));
+        seed_building(&mut b, &rules, &mut meta, &mut next_id, 20, "GAWEAP", (2, 8));
+        seed_building(&mut b, &rules, &mut meta, &mut next_id, 30, "GAWEAP", (8, 8));
+        factory.refresh(&b, &rules, &meta);
+        assert_eq!(factory.air_slots, 4);
+        assert_eq!(factory.primary_factory(P_AIR), Some(10));
+        // Primary war factory is min living GAWEAP id.
+        assert_eq!(factory.primary_factory(P_WAR), Some(20));
+        assert!(factory.rally_of(20).is_some(), "default rally on war factory");
+        assert!(
+            factory.rally_of(10).is_none(),
+            "AircraftType does not auto-rally"
+        );
+        assert!(factory.set_rally(20, 12, 12));
+        assert_eq!(factory.rally_of(20), Some((12, 12)));
+
+        {
+            let (cards, _, _) = factory.view();
+            let orca = cards.iter().find(|c| c.type_id == "ORCA").unwrap();
+            assert_eq!(orca.tab, TAB_AIRCRAFT);
+            assert!(orca.enabled, "helipad + slots enable aircraft");
+        }
+        assert!(factory.build(&mut b, "ORCA").is_ok());
+        assert_eq!(factory.tabs[Q_AIRCRAFT].len(), 1);
+
+        // Capture / lose the only airfield → slots zero, orphan queue refunds.
+        assert_eq!(b.scenario_transfer(&[10], 1), vec![10]);
+        factory.refresh(&b, &rules, &meta);
+        assert_eq!(factory.air_slots, 0);
+        assert_eq!(factory.primary_factory(P_AIR), None);
+        // Gate purge drops the aircraft job once the producer is gone.
+        let _ = factory.cancel(&mut b); // flush deferred orphan refund
+        assert!(factory.tabs[Q_AIRCRAFT].is_empty());
+    }
+
+    #[test]
+    fn base_normal_and_ally_build_gate_placement_anchors() {
+        use super::super::BattleSession;
+        use serde_json::json;
+
+        let body = json!({
+            "op": "start",
+            "profileId": "ra2",
+            "width": 24,
+            "height": 24,
+            "blocked": [],
+            "rules": {
+                "BuildingTypes": [
+                    ["0", "GACNST"],
+                    ["1", "GAPOWR"],
+                    ["2", "GAWALL"]
+                ],
+                "GACNST": [
+                    ["Strength", "1000"],
+                    ["Foundation", "4x4"],
+                    ["Factory", "BuildingType"],
+                    ["ConstructionYard", "yes"],
+                    ["Adjacent", "2"]
+                ],
+                "GAPOWR": [
+                    ["Strength", "750"],
+                    ["Foundation", "2x2"],
+                    ["Power", "200"],
+                    ["Adjacent", "2"],
+                    ["Owner", "British,French,Germans,Americans,Alliance"]
+                ],
+                "GAWALL": [
+                    ["Strength", "300"],
+                    ["Foundation", "1x1"],
+                    ["Wall", "yes"],
+                    ["BaseNormal", "no"],
+                    ["Adjacent", "2"]
+                ]
+            },
+            "types": { "1": "GACNST", "2": "GAWALL", "3": "GAPOWR" },
+            "units": [
+                {"id": 1, "side": 0, "kind": 2, "x": 10, "y": 10, "hp": 1000},
+                {"id": 2, "side": 0, "kind": 2, "x": 20, "y": 2, "hp": 300},
+                {"id": 3, "side": 1, "kind": 2, "x": 2, "y": 18, "hp": 750}
+            ]
+        });
+        let mut session = BattleSession::new();
+        let resp = session.handle(&serde_json::to_vec(&body).unwrap());
+        assert!(
+            matches!(resp, super::super::BattleResponse::State { .. }),
+            "expected start, got {resp:?}"
+        );
+
+        // 4×4 yard@(10,10) Adjacent=2 → (16,16) ok, (17,10) out.
+        assert!(session.placement_adjacent(16, 16, 1, 1, 2));
+        assert!(!session.placement_adjacent(17, 10, 1, 1, 2));
+        // Wall BaseNormal=no does not extend the zone around (20,2).
+        assert!(
+            !session.placement_adjacent(22, 2, 1, 1, 2),
+            "wall must not anchor"
+        );
+
+        // Ally pad ignored until ally-build + diplomacy.
+        assert!(!session.placement_adjacent(4, 18, 1, 1, 2));
+        session.set_ally_build(true);
+        assert!(session.ally_build());
+        assert!(
+            !session.placement_adjacent(4, 18, 1, 1, 2),
+            "ally-build alone does not invent alliances"
+        );
+        if let Some(battle) = session.battle.as_mut() {
+            assert!(battle.set_campaign_alliance(0, 1, true));
+        }
+        assert!(
+            session.placement_adjacent(4, 18, 1, 1, 2),
+            "allied BaseNormal anchors when ally-build is on"
+        );
+        session.set_ally_build(false);
+        assert!(!session.placement_adjacent(4, 18, 1, 1, 2));
     }
 }

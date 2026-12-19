@@ -1,0 +1,1800 @@
+//! Unit hit-status clocks for [`Battle`]: berserk, parasite, temporal, Ivan,
+//! delayed kill, drain, magnetic lift, electric overcharge, poison.
+//!
+//! Hit-time installs live in [`super::warheads`]. This module owns stacking,
+//! expiry, per-tick damage, and cleanup. Sparse vecs stay empty when unused.
+//!
+//! Storage lives on [`super::Control`] (`control.status` / `control.warheads`).
+//! [`Battle::tick_control`] invokes [`Battle::tick_status`] each tick.
+//! Ballistics should call [`Battle::warhead_hit`] on impact; cull should call
+//! [`Battle::status_forget`].
+//!
+//! DoT / fuse HP drops settle wound + reveal once here, keep the firer seat
+//! (`wound_firer_side` / Ivan `owner`), and stage campaign health through
+//! [`Battle::push_campaign_health_change_pre_clear`] so
+//! [`Battle::advance_projectiles`] can clear prior wound rows without losing
+//! the readable health event.
+
+use alloc::vec::Vec;
+
+use super::super::{
+    Battle, KIND_BASE, KIND_INFANTRY, MOBILITY_FLY, MOBILITY_LAND, Order, SIDE_ENEMY, SIDE_PLAYER,
+    chebyshev,
+};
+use super::warheads::{clear_orders_at, CombatDamage};
+
+/// Erase budget multiplier: `10 * max_hp` (baseline TemporalTrait).
+const TEMPORAL_HP_FACTOR: i32 = 10;
+
+/// Sparse status tables. All lists sorted by primary id where noted.
+#[derive(Default)]
+pub(super) struct Status {
+    berserk: Vec<Berserk>,
+    parasites: Vec<Parasite>,
+    /// Attacker → current temporal victim.
+    temporal_links: Vec<TemporalLink>,
+    /// Victims currently warped (erase budget + attacker count).
+    temporal_victims: Vec<TemporalVictim>,
+    ivan: Vec<IvanCharge>,
+    delay_kills: Vec<DelayKill>,
+    drains: Vec<DrainLink>,
+    magnets: Vec<MagnetLink>,
+    poison: Vec<Poison>,
+    /// Units that refuse psychedelic / temporal / poison when set.
+    immunities: Vec<Immunity>,
+    /// Per-unit size / strength / drainable / parasiteable / warpable profile.
+    profiles: Vec<UnitProfile>,
+    /// Absolute ticks until iron-curtain style invulnerability expires (`None` row = none).
+    invuln: Vec<Invuln>,
+    combat: CombatDamage,
+    /// Scratch for magnet crush victims (reused; cleared each use).
+    crush_scratch: Vec<u32>,
+    /// Reused temporal tick accumulate: `(victim_id, damage_sum, live_attackers)`.
+    temporal_scratch: Vec<(u32, i32, u8)>,
+}
+
+#[derive(Clone, Copy)]
+struct Berserk {
+    id: u32,
+    ticks_left: u32,
+}
+
+#[derive(Clone, Copy)]
+struct Parasite {
+    host: u32,
+    parasite: u32,
+    damage: u16,
+    period: u16,
+    cooldown: u16,
+    paralyzes: bool,
+    culling: bool,
+    rocker: bool,
+    being_boarded: bool,
+}
+
+#[derive(Clone, Copy)]
+struct TemporalLink {
+    attacker: u32,
+    victim: u32,
+    damage: i32,
+}
+
+#[derive(Clone, Copy)]
+struct TemporalVictim {
+    id: u32,
+    erase_ticks: i32,
+    attackers: u8,
+}
+
+#[derive(Clone, Copy)]
+struct IvanCharge {
+    target: u32,
+    /// Remaining fuse ticks (baseline `Timer.activeTicks`), not an absolute clock.
+    until: u32,
+    attacker: u32,
+    owner: u8,
+}
+
+#[derive(Clone, Copy)]
+struct DelayKill {
+    id: u32,
+    until: u32,
+    attacker: u32,
+}
+
+#[derive(Clone, Copy)]
+struct DrainLink {
+    attacker: u32,
+    victim: u32,
+    range: i32,
+    next_credit: u32,
+    stopping: bool,
+}
+
+#[derive(Clone, Copy)]
+struct MagnetLink {
+    attacker: u32,
+    victim: u32,
+    /// 0 = climbing / held, 1 = dropping.
+    phase: u8,
+    strength: i32,
+}
+
+#[derive(Clone, Copy)]
+struct Poison {
+    id: u32,
+    remaining: u16,
+    per_tick: u16,
+    attacker: u32,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Immunity {
+    id: u32,
+    psionics: bool,
+    poison: bool,
+    radiation: bool,
+}
+
+#[derive(Clone, Copy)]
+struct UnitProfile {
+    id: u32,
+    size: u8,
+    strength: i32,
+    parasiteable: bool,
+    drainable: bool,
+    warpable: bool,
+    bombable: bool,
+    organic: bool,
+}
+
+impl Default for UnitProfile {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            size: 1,
+            strength: 0,
+            parasiteable: true,
+            drainable: false,
+            warpable: true,
+            bombable: true,
+            organic: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Invuln {
+    id: u32,
+    until: u32,
+}
+
+impl Status {
+    pub(super) fn sync_combat(&mut self, combat: CombatDamage) {
+        self.combat = combat;
+    }
+}
+
+impl Battle {
+    /// Advance all status clocks. Empty tables are O(1). Safe to call every tick.
+    pub fn tick_status(&mut self) {
+        self.tick_berserk();
+        self.tick_parasites();
+        self.tick_temporal();
+        self.tick_ivan();
+        self.tick_delay_kills();
+        self.tick_drains();
+        self.tick_magnets();
+        self.tick_poison();
+        self.tick_invuln();
+    }
+
+    /// Bind immunity / size / parasiteable flags on a living unit.
+    pub fn configure_status(
+        &mut self,
+        id: u32,
+        size: u8,
+        parasiteable: bool,
+        drainable: bool,
+        warpable: bool,
+        bombable: bool,
+        organic: bool,
+        immune_psionics: bool,
+        immune_poison: bool,
+    ) -> bool {
+        let Some(i) = self.index_of(id) else {
+            return false;
+        };
+        if self.units[i].hp <= 0 {
+            return false;
+        }
+        let strength = self.agents[i]
+            .spec
+            .map(|s| s.max_hp)
+            .unwrap_or(self.units[i].hp);
+        upsert_profile(
+            &mut self.control.status.profiles,
+            UnitProfile {
+                id,
+                size: size.max(1),
+                strength,
+                parasiteable,
+                drainable,
+                warpable,
+                bombable,
+                organic,
+            },
+        );
+        upsert_immunity(
+            &mut self.control.status.immunities,
+            Immunity {
+                id,
+                psionics: immune_psionics,
+                poison: immune_poison,
+                radiation: false,
+            },
+        );
+        true
+    }
+
+    /// Absolute-tick invulnerability window (Iron Curtain stand-in).
+    pub fn status_set_invulnerable(&mut self, id: u32, until: u32) -> bool {
+        if self.index_of(id).is_none() {
+            return false;
+        }
+        match self.control.status.invuln.binary_search_by_key(&id, |e| e.id) {
+            Ok(i) => self.control.status.invuln[i].until = until,
+            Err(i) => self.control.status.invuln.insert(i, Invuln { id, until }),
+        }
+        true
+    }
+
+    pub fn is_berserk(&self, id: u32) -> bool {
+        self.control.status
+            .berserk
+            .iter()
+            .any(|e| e.id == id && e.ticks_left > 0)
+    }
+
+    pub fn is_infested(&self, id: u32) -> bool {
+        self.control.status
+            .parasites
+            .iter()
+            .any(|e| e.host == id && (e.parasite != 0 || e.being_boarded))
+    }
+
+    pub fn is_warped(&self, id: u32) -> bool {
+        self.control.status.temporal_victims.iter().any(|e| e.id == id)
+    }
+
+    pub fn has_ivan_charge(&self, id: u32) -> bool {
+        self.ivan_ticks_left(id).is_some()
+    }
+
+    /// Remaining fuse ticks on `id`, if a charge is planted.
+    pub fn ivan_ticks_left(&self, id: u32) -> Option<u32> {
+        self.control
+            .status
+            .ivan
+            .binary_search_by_key(&id, |e| e.target)
+            .ok()
+            .map(|i| self.control.status.ivan[i].until)
+    }
+
+    pub fn is_draining(&self, attacker: u32) -> bool {
+        self.control.status.drains.iter().any(|e| e.attacker == attacker)
+    }
+
+    pub fn is_drain_victim(&self, id: u32) -> bool {
+        self.control.status.drains.iter().any(|e| e.victim == id)
+    }
+
+    pub fn is_magnet_lifted(&self, id: u32) -> bool {
+        self.control.status
+            .magnets
+            .iter()
+            .any(|e| e.victim == id || e.attacker == id)
+    }
+
+    pub fn status_invulnerable(&self, id: u32) -> bool {
+        if self.is_warped(id) {
+            return true;
+        }
+        match self.control.status.invuln.binary_search_by_key(&id, |e| e.id) {
+            Ok(i) => self.tick < self.control.status.invuln[i].until,
+            Err(_) => false,
+        }
+    }
+
+    pub(super) fn status_immune_psionics(&self, id: u32) -> bool {
+        self.control.status
+            .immunities
+            .iter()
+            .any(|e| e.id == id && e.psionics)
+    }
+
+    pub(super) fn status_immune_poison(&self, id: u32) -> bool {
+        self.control.status
+            .immunities
+            .iter()
+            .any(|e| e.id == id && e.poison)
+    }
+
+    /// Start / refresh berserk. Duration is warhead damage points (baseline).
+    pub(super) fn status_berserk_start(&mut self, ti: usize, duration: u32) -> bool {
+        if ti >= self.units.len() || duration == 0 {
+            return false;
+        }
+        let id = self.units[ti].id;
+        let was = self.is_berserk(id);
+        match self.control.status.berserk.binary_search_by_key(&id, |e| e.id) {
+            Ok(i) => self.control.status.berserk[i].ticks_left = duration,
+            Err(i) => self.control.status.berserk.insert(
+                i,
+                Berserk {
+                    id,
+                    ticks_left: duration,
+                },
+            ),
+        }
+        if !was {
+            // Baseline: clear orders/tasks and force guardMode=true.
+            clear_orders_at(self, ti);
+            if ti < self.agents.len() {
+                self.agents[ti].maneuver = crate::battle::maneuvers::Maneuver::Hold;
+            }
+        }
+        true
+    }
+
+    /// Mark projectile boarding in flight (parasite warhead pre-limbo).
+    pub fn status_parasite_boarding(&mut self, host: u32, boarding: bool) -> bool {
+        match self.control.status.parasites.binary_search_by_key(&host, |e| e.host) {
+            Ok(i) => {
+                self.control.status.parasites[i].being_boarded = boarding;
+                true
+            }
+            Err(i) if boarding => {
+                self.control.status.parasites.insert(
+                    i,
+                    Parasite {
+                        host,
+                        parasite: 0,
+                        damage: 0,
+                        period: 0,
+                        cooldown: 0,
+                        paralyzes: false,
+                        culling: false,
+                        rocker: false,
+                        being_boarded: true,
+                    },
+                );
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    pub(super) fn status_infest(
+        &mut self,
+        ai: usize,
+        ti: usize,
+        damage: u16,
+        period: u16,
+        paralyzes: bool,
+        culling: bool,
+        rocker: bool,
+    ) -> bool {
+        if ai >= self.units.len() || ti >= self.units.len() {
+            return false;
+        }
+        let host = self.units[ti].id;
+        let parasite = self.units[ai].id;
+        if let Some(profile) = profile_of(&self.control.status.profiles, host) {
+            if !profile.parasiteable {
+                return false;
+            }
+        }
+        if self.status_invulnerable(host) {
+            return false;
+        }
+        // Limbo stand-in: park off-grid and drop orders. Full limbo cargo ownership is
+        // a transport cross-card concern; occupancy rebuild follows coordinate change.
+        clear_orders_at(self, ai);
+        self.agents[ai].ignore_auto = true;
+        self.units[ai].x = i32::MIN;
+        self.units[ai].y = i32::MIN;
+        self.occ_dirty = true;
+        let cooldown = if period == 0 { 0 } else { period };
+        match self.control.status.parasites.binary_search_by_key(&host, |e| e.host) {
+            Ok(i) => {
+                self.control.status.parasites[i] = Parasite {
+                    host,
+                    parasite,
+                    damage,
+                    period: period.max(1),
+                    cooldown,
+                    paralyzes,
+                    culling,
+                    rocker,
+                    being_boarded: false,
+                };
+            }
+            Err(i) => {
+                self.control.status.parasites.insert(
+                    i,
+                    Parasite {
+                        host,
+                        parasite,
+                        damage,
+                        period: period.max(1),
+                        cooldown,
+                        paralyzes,
+                        culling,
+                        rocker,
+                        being_boarded: false,
+                    },
+                );
+            }
+        }
+        if paralyzes {
+            // Movement gate: hold in place.
+            clear_orders_at(self, ti);
+            self.agents[ti].maneuver = crate::battle::maneuvers::Maneuver::Hold;
+        }
+        true
+    }
+
+    pub(super) fn status_temporal_acquire(&mut self, ai: usize, ti: usize) -> bool {
+        if ai >= self.units.len() || ti >= self.units.len() {
+            return false;
+        }
+        let attacker = self.units[ai].id;
+        let victim = self.units[ti].id;
+        if let Some(p) = profile_of(&self.control.status.profiles, victim) {
+            if !p.warpable {
+                return false;
+            }
+        }
+        if self.status_invulnerable(victim) && !self.is_warped(victim) {
+            return false;
+        }
+        let damage = self
+            .agents
+            .get(ai)
+            .and_then(|a| a.spec.as_ref())
+            .map(|s| s.damage)
+            .unwrap_or(1)
+            .max(1);
+        // Release previous victim of this attacker.
+        if let Some(old) = self.control.status.temporal_links
+            .iter()
+            .find(|l| l.attacker == attacker)
+            .map(|l| l.victim)
+        {
+            if old != victim {
+                self.temporal_release_attacker(attacker);
+            }
+        }
+        let max_hp = self.unit_max_hp(ti).max(1);
+        let first = !self.is_warped(victim);
+        match self.control.status.temporal_links
+            .binary_search_by_key(&attacker, |l| l.attacker)
+        {
+            Ok(i) => {
+                self.control.status.temporal_links[i].victim = victim;
+                self.control.status.temporal_links[i].damage = damage;
+            }
+            Err(i) => self.control.status.temporal_links.insert(
+                i,
+                TemporalLink {
+                    attacker,
+                    victim,
+                    damage,
+                },
+            ),
+        }
+        match self.control.status.temporal_victims
+            .binary_search_by_key(&victim, |v| v.id)
+        {
+            Ok(i) => {
+                if self.control.status.temporal_victims[i].attackers < 255 {
+                    self.control.status.temporal_victims[i].attackers += 1;
+                }
+            }
+            Err(i) => {
+                self.control.status.temporal_victims.insert(
+                    i,
+                    TemporalVictim {
+                        id: victim,
+                        erase_ticks: max_hp.saturating_mul(TEMPORAL_HP_FACTOR),
+                        attackers: 1,
+                    },
+                );
+            }
+        }
+        if first {
+            // FreeAll: release outgoing MC held by the victim (TemporalTrait).
+            if self.is_controlling(victim) {
+                self.release_owner_links(victim);
+            }
+            clear_orders_at(self, ti);
+        }
+        true
+    }
+
+    pub(super) fn status_magnetic_acquire(
+        &mut self,
+        ai: usize,
+        ti: usize,
+        strength: i32,
+    ) -> bool {
+        if ai >= self.units.len() || ti >= self.units.len() || strength <= 0 {
+            return false;
+        }
+        let attacker = self.units[ai].id;
+        let victim = self.units[ti].id;
+        if self.units[ti].kind == KIND_BASE || self.units[ti].kind == KIND_INFANTRY {
+            return false;
+        }
+        if self.agents[ti].mobility == MOBILITY_FLY {
+            return false;
+        }
+        if let Some(p) = profile_of(&self.control.status.profiles, victim) {
+            if p.organic {
+                return false;
+            }
+        }
+        if self.status_invulnerable(victim) || self.is_magnet_lifted(victim) {
+            return false;
+        }
+        // Already lifted as a source holding someone else blocks re-acquire.
+        if self.is_magnet_lifted(attacker) {
+            return false;
+        }
+        let size = profile_of(&self.control.status.profiles, victim)
+            .map(|p| i32::from(p.size))
+            .unwrap_or(1);
+        if strength <= size {
+            return false;
+        }
+        // One target per magnetron.
+        self.control.status.magnets.retain(|m| m.attacker != attacker);
+        clear_orders_at(self, ti);
+        self.agents[ti].mobility = MOBILITY_FLY;
+        self.control.status.magnets.push(MagnetLink {
+            attacker,
+            victim,
+            phase: 0,
+            strength,
+        });
+        true
+    }
+
+    pub(super) fn status_electric_charge(&mut self, ai: usize, ti: usize) -> bool {
+        if ai >= self.units.len() || ti >= self.units.len() {
+            return false;
+        }
+        if self.units[ti].kind != KIND_BASE {
+            return false;
+        }
+        // Same owner only (baseline electricAssault → OverpoweredTrait).
+        if self.units[ai].side != self.units[ti].side {
+            return false;
+        }
+        let building = self.units[ti].id;
+        let charger = self.units[ai].id;
+        self.abilities.ensure_len(self.units.len());
+        if ti >= self.abilities.rows.len() {
+            return false;
+        }
+        // Auto-enable prism overpower when first charged (Overpowerable parse is match-side).
+        if !self.abilities.rows[ti].overpower.enabled {
+            let needs_power = self.agents[ti].special.powered;
+            self.abilities.rows[ti].overpower.bind(true, needs_power);
+        }
+        self.overpower_charge(building, charger)
+    }
+
+    /// MakesDisguise: firer copies target appearance (same class; baseline Projectile).
+    pub(super) fn status_mark_disguise(&mut self, ai: usize, ti: usize) -> bool {
+        if ai >= self.units.len() || ti >= self.units.len() {
+            return false;
+        }
+        let firer = self.units[ai];
+        let target = self.units[ti];
+        if firer.hp <= 0 || target.hp <= 0 {
+            return false;
+        }
+        // Source infantry/vehicle only; target must match class.
+        if firer.kind == KIND_BASE || firer.kind != target.kind {
+            return false;
+        }
+        self.abilities.ensure_len(self.units.len());
+        if ai >= self.abilities.rows.len() || !self.abilities.rows[ai].disguise.can_disguise {
+            return false;
+        }
+        let type_index = self
+            .abilities
+            .rows
+            .get(ti)
+            .map(|r| r.type_key)
+            .unwrap_or(0);
+        if type_index == 0 {
+            return false;
+        }
+        // Infantry and vehicle MakesDisguise both store a type index (baseline disguiseAs).
+        self.abilities_disguise_as(
+            firer.id,
+            super::super::abilities::DisguiseKind::Infantry,
+            type_index,
+        )
+    }
+
+    pub(in crate::battle) fn charge_target_open(&self, target: u32) -> bool {
+        !self.status_invulnerable(target) && !self.has_ivan_charge(target)
+            && profile_of(&self.control.status.profiles, target).is_none_or(|p| p.bombable)
+    }
+
+    pub(super) fn status_plant_ivan(&mut self, ai: usize, ti: usize, delay: u32) -> bool {
+        if ai >= self.units.len() || ti >= self.units.len() || delay == 0 {
+            return false;
+        }
+        let target = self.units[ti].id;
+        if !self.charge_target_open(target) {
+            return false;
+        }
+        // Countdown remaining ticks (baseline Timer.setActiveFor), not absolute clock.
+        // `tick_status` alone must advance the fuse without requiring Battle::tick.
+        let attacker = self.units[ai].id;
+        let owner = self.units[ai].side;
+        match self.control.status.ivan.binary_search_by_key(&target, |e| e.target) {
+            Ok(_) => false,
+            Err(i) => {
+                self.control.status.ivan.insert(
+                    i,
+                    IvanCharge {
+                        target,
+                        until: delay,
+                        attacker,
+                        owner,
+                    },
+                );
+                true
+            }
+        }
+    }
+
+    pub(super) fn status_clear_ivan(&mut self, id: u32) -> bool {
+        match self.control.status.ivan.binary_search_by_key(&id, |e| e.target) {
+            Ok(i) => {
+                self.control.status.ivan.remove(i);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    pub(super) fn status_delay_kill(&mut self, ti: usize, frames: u16, attacker: u32) -> bool {
+        if ti >= self.units.len() || frames == 0 {
+            return false;
+        }
+        let id = self.units[ti].id;
+        if self.control.status.delay_kills.iter().any(|e| e.id == id) {
+            return false;
+        }
+        // Leave 1 HP for the delayed fuse.
+        if self.units[ti].hp > 1 {
+            let before = self.units[ti].hp;
+            self.units[ti].hp = 1;
+            self.push_campaign_health_change(id, ti, before, 1, true);
+        }
+        let until = self.tick.saturating_add(u32::from(frames));
+        match self.control.status.delay_kills.binary_search_by_key(&id, |e| e.id) {
+            Ok(_) => false,
+            Err(i) => {
+                self.control.status
+                    .delay_kills
+                    .insert(i, DelayKill { id, until, attacker });
+                true
+            }
+        }
+    }
+
+    pub(super) fn status_poison(&mut self, ti: usize, total: u16, attacker: u32) -> bool {
+        if ti >= self.units.len() || total == 0 {
+            return false;
+        }
+        let id = self.units[ti].id;
+        // Stack: refresh remaining; per-tick = max(1, total/15).
+        let per = (total / 15).max(1);
+        match self.control.status.poison.binary_search_by_key(&id, |e| e.id) {
+            Ok(i) => {
+                self.control.status.poison[i].remaining = self.control.status.poison[i].remaining.saturating_add(total);
+                self.control.status.poison[i].per_tick = self.control.status.poison[i].per_tick.max(per);
+                self.control.status.poison[i].attacker = attacker;
+            }
+            Err(i) => self.control.status.poison.insert(
+                i,
+                Poison {
+                    id,
+                    remaining: total,
+                    per_tick: per,
+                    attacker,
+                },
+            ),
+        }
+        true
+    }
+
+    /// Attach a drain-power link (DrainWeapon fire). `range` is Chebyshev cells.
+    pub fn drain_attach(&mut self, attacker: u32, victim: u32, range: i32) -> bool {
+        let Some(ai) = self.index_of(attacker) else {
+            return false;
+        };
+        let Some(ti) = self.index_of(victim) else {
+            return false;
+        };
+        if self.units[ai].hp <= 0 || self.units[ti].hp <= 0 {
+            return false;
+        }
+        if self.units[ti].kind != KIND_BASE {
+            return false;
+        }
+        if self.units[ai].side == self.units[ti].side {
+            return false;
+        }
+        if let Some(p) = profile_of(&self.control.status.profiles, victim) {
+            if !p.drainable {
+                return false;
+            }
+        }
+        // FreeAll: release outgoing MC held by the drain victim.
+        if self.is_controlling(victim) {
+            self.release_owner_links(victim);
+        }
+        self.control.status.drains.retain(|d| d.attacker != attacker);
+        let delay = self.control.status.combat.drain_money_frame_delay;
+        let next = if delay == 0 {
+            0
+        } else {
+            self.tick.saturating_add(delay)
+        };
+        self.control.status.drains.push(DrainLink {
+            attacker,
+            victim,
+            range: range.max(0),
+            next_credit: next,
+            stopping: false,
+        });
+        true
+    }
+
+    /// Player Stop cancels an active drain from `attacker`.
+    pub fn drain_stop(&mut self, attacker: u32) -> bool {
+        let mut found = false;
+        for d in &mut self.control.status.drains {
+            if d.attacker == attacker {
+                d.stopping = true;
+                found = true;
+            }
+        }
+        found
+    }
+
+    /// Drop every status row that references `id` (cull / reinforce reuse).
+    /// Planted charges on `id` detonate before drop. Charges planted *by* `id`
+    /// stay armed (planter death does not disarm); attacker id is cleared to 0.
+    pub fn status_forget(&mut self, id: u32) {
+        self.control.status.berserk.retain(|e| e.id != id);
+        self.control.status.parasites.retain(|e| e.host != id && e.parasite != id);
+        self.temporal_forget(id);
+        // Death / cull of a charged unit: explode before the row is dropped.
+        if let Ok(i) = self.control.status.ivan.binary_search_by_key(&id, |e| e.target) {
+            let row = self.control.status.ivan.remove(i);
+            if let Some(ti) = self.index_of(id) {
+                let damage = self.control.status.combat.ivan_damage;
+                self.ivan_detonate(ti, row.attacker, row.owner, damage);
+            }
+        }
+        // Planter death: keep the fuse, drop only the living attacker handle.
+        for e in &mut self.control.status.ivan {
+            if e.attacker == id {
+                e.attacker = 0;
+            }
+        }
+        self.control.status.delay_kills.retain(|e| e.id != id);
+        self.control.status
+            .drains
+            .retain(|e| e.attacker != id && e.victim != id);
+        self.control.status
+            .magnets
+            .retain(|e| e.attacker != id && e.victim != id);
+        self.control.status.poison.retain(|e| e.id != id);
+        if let Ok(i) = self.control.status.immunities.binary_search_by_key(&id, |e| e.id) {
+            self.control.status.immunities.remove(i);
+        }
+        if let Ok(i) = self.control.status.profiles.binary_search_by_key(&id, |e| e.id) {
+            self.control.status.profiles.remove(i);
+        }
+        if let Ok(i) = self.control.status.invuln.binary_search_by_key(&id, |e| e.id) {
+            self.control.status.invuln.remove(i);
+        }
+        self.warheads_forget(id);
+    }
+
+    /// Whether demolition / fuse should skip destroy (invulnerable / warped).
+    pub(in super::super) fn status_blocks_demolition(&self, id: u32) -> bool {
+        self.status_invulnerable(id)
+    }
+
+    // --- per-tick ---
+
+    fn tick_berserk(&mut self) {
+        if self.control.status.berserk.is_empty() {
+            return;
+        }
+        let mut w = 0usize;
+        for i in 0..self.control.status.berserk.len() {
+            let mut row = self.control.status.berserk[i];
+            if row.ticks_left == 0 {
+                continue;
+            }
+            row.ticks_left -= 1;
+            if row.ticks_left == 0 {
+                if let Some(ui) = self.index_of(row.id) {
+                    clear_orders_at(self, ui);
+                    // Baseline: guardMode = !!owner.isAi after expiry.
+                    if ui < self.agents.len() && self.units[ui].side != SIDE_PLAYER {
+                        self.agents[ui].maneuver = crate::battle::maneuvers::Maneuver::Hold;
+                    }
+                }
+                continue;
+            }
+            self.control.status.berserk[w] = row;
+            w += 1;
+        }
+        self.control.status.berserk.truncate(w);
+    }
+
+    fn tick_parasites(&mut self) {
+        if self.control.status.parasites.is_empty() {
+            return;
+        }
+        let mut i = 0;
+        while i < self.control.status.parasites.len() {
+            let row = self.control.status.parasites[i];
+            if row.being_boarded && row.parasite == 0 {
+                i += 1;
+                continue;
+            }
+            let Some(hi) = self.index_of(row.host) else {
+                self.control.status.parasites.remove(i);
+                continue;
+            };
+            if self.units[hi].hp <= 0 {
+                self.control.status.parasites.remove(i);
+                continue;
+            }
+            let Some(pi) = self.index_of(row.parasite) else {
+                self.control.status.parasites.remove(i);
+                continue;
+            };
+            if self.units[pi].hp <= 0 {
+                self.uninfest_at(i);
+                continue;
+            }
+            if row.cooldown > 0 {
+                self.control.status.parasites[i].cooldown -= 1;
+                i += 1;
+                continue;
+            }
+            let mut dmg = i32::from(row.damage);
+            // Veteran FIREPOWER scales parasite weapon damage (baseline VeteranTrait).
+            let fire_q16 = self.veteran_damage_q16(row.parasite);
+            if fire_q16 != super::super::abilities::Q16 && dmg > 0 {
+                dmg = ((i64::from(dmg).saturating_mul(fire_q16)) / super::super::abilities::Q16)
+                    as i32;
+            }
+            if row.culling {
+                let max_hp = self.unit_max_hp(hi).max(1);
+                let hp = self.units[hi].hp;
+                // Elite parasites cull at ConditionYellow; otherwise ConditionRed.
+                let elite = self
+                    .abilities
+                    .rows
+                    .get(pi)
+                    .map(|r| r.veteran.is_elite())
+                    .unwrap_or(false);
+                let thr = if elite {
+                    i32::from(self.control.status.combat.condition_yellow_1000)
+                } else {
+                    i32::from(self.control.status.combat.condition_red_1000)
+                };
+                // Baseline: health percent ≤ 100*threshold (millipercent: hp*1000 ≤ max*thr).
+                if hp.saturating_mul(1000) <= max_hp.saturating_mul(thr) {
+                    dmg = hp;
+                }
+            }
+            if dmg > 0 {
+                let before = self.units[hi].hp;
+                let after = (before - dmg).max(0);
+                self.units[hi].hp = after;
+                let dealt = before.saturating_sub(after);
+                if dealt > 0 {
+                    // DoT keeps parasite seat; firer_id 0 would be source-free.
+                    let seat = self.wound_firer_side(row.parasite);
+                    self.push_combat_wound(row.host, row.parasite, seat, dealt);
+                    // Reveal once here; advance_projectiles clears this wound row.
+                    self.abilities_on_damage(hi);
+                }
+                // Pre-clear: tick_status runs before advance_projectiles wipe.
+                self.push_campaign_health_change_pre_clear(row.host, hi, before, after, true);
+                if before > 0 && after == 0 {
+                    self.record_campaign_event(super::super::CampaignEvent::Destroyed {
+                        id: row.host,
+                        attacker: row.parasite,
+                    });
+                    let organic = hi < self.abilities.rows.len()
+                        && self.abilities.rows[hi].organic;
+                    let _ = self.abilities_note_kill(row.parasite, row.host, organic);
+                    // Evict handled on next pass / forget.
+                }
+            }
+            self.control.status.parasites[i].cooldown = row.period.max(1);
+            if self.units[hi].hp <= 0 {
+                self.uninfest_at(i);
+                continue;
+            }
+            i += 1;
+        }
+    }
+
+    fn uninfest_at(&mut self, index: usize) {
+        if index >= self.control.status.parasites.len() {
+            return;
+        }
+        let row = self.control.status.parasites.remove(index);
+        if let Some(hi) = self.index_of(row.host) {
+            if row.paralyzes && matches!(self.agents[hi].maneuver, crate::battle::maneuvers::Maneuver::Hold)
+            {
+                self.clear_maneuver(hi);
+            }
+        }
+        // Resurface parasite beside host when possible.
+        if let (Some(hi), Some(pi)) = (self.index_of(row.host), self.index_of(row.parasite)) {
+            if self.units[pi].hp > 0 {
+                self.agents[pi].ignore_auto = false;
+                let (x, y) = (self.units[hi].x, self.units[hi].y);
+                // Try adjacent land cell; else stay and clear orders.
+                let mut placed = false;
+                for (dx, dy) in [
+                    (1, 0),
+                    (-1, 0),
+                    (0, 1),
+                    (0, -1),
+                    (1, 1),
+                    (1, -1),
+                    (-1, 1),
+                    (-1, -1),
+                ] {
+                    let nx = x + dx;
+                    let ny = y + dy;
+                    if self.in_bounds(nx, ny) {
+                        let cell = (ny as usize).saturating_mul(self.width as usize).saturating_add(nx as usize);
+                        if cell < self.blocked.len() && !self.blocked[cell] {
+                            self.units[pi].x = nx;
+                            self.units[pi].y = ny;
+                            placed = true;
+                            break;
+                        }
+                    }
+                }
+                if !placed {
+                    clear_orders_at(self, pi);
+                }
+            }
+        }
+    }
+
+    fn tick_temporal(&mut self) {
+        if self.control.status.temporal_victims.is_empty() {
+            return;
+        }
+        // One pass over links (sorted by attacker): keep only living aimers,
+        // accumulate damage into temporal_scratch by victim — no per-victim link rescan.
+        self.control.status.temporal_scratch.clear();
+        let mut w = 0usize;
+        let n = self.control.status.temporal_links.len();
+        for i in 0..n {
+            let l = self.control.status.temporal_links[i];
+            let Some(ai) = self.index_of(l.attacker) else {
+                continue;
+            };
+            if self.units[ai].hp <= 0 {
+                continue;
+            }
+            let Some(vi) = self.index_of(l.victim) else {
+                continue;
+            };
+            if self.units[vi].hp <= 0 {
+                continue;
+            }
+            // Baseline TemporalTrait: release when attacker no longer aims this victim.
+            // Lost aim drops the link with no erase damage this tick (expire warp only).
+            let aiming = matches!(
+                self.agents[ai].order,
+                Order::Attack { target } if target == l.victim
+            ) || matches!(
+                self.agents[ai].order,
+                Order::Guard { target } if target == l.victim
+            );
+            if !aiming {
+                continue;
+            }
+            self.control.status.temporal_links[w] = l;
+            w = w.saturating_add(1);
+            // Upsert scratch by victim id (sorted).
+            match self
+                .control
+                .status
+                .temporal_scratch
+                .binary_search_by_key(&l.victim, |e| e.0)
+            {
+                Ok(j) => {
+                    self.control.status.temporal_scratch[j].1 =
+                        self.control.status.temporal_scratch[j]
+                            .1
+                            .saturating_add(l.damage.max(0));
+                    self.control.status.temporal_scratch[j].2 =
+                        self.control.status.temporal_scratch[j].2.saturating_add(1);
+                }
+                Err(j) => self.control.status.temporal_scratch.insert(
+                    j,
+                    (l.victim, l.damage.max(0), 1),
+                ),
+            }
+        }
+        self.control.status.temporal_links.truncate(w);
+
+        let mut i = 0;
+        while i < self.control.status.temporal_victims.len() {
+            let victim_id = self.control.status.temporal_victims[i].id;
+            let Some(vi) = self.index_of(victim_id) else {
+                self.temporal_drop_victim(victim_id);
+                continue;
+            };
+            if self.units[vi].hp <= 0 {
+                self.temporal_drop_victim(victim_id);
+                continue;
+            }
+            let scratch = self
+                .control
+                .status
+                .temporal_scratch
+                .binary_search_by_key(&victim_id, |e| e.0)
+                .ok()
+                .map(|j| self.control.status.temporal_scratch[j]);
+            let Some((_, total, live_attackers)) = scratch else {
+                self.temporal_drop_victim(victim_id);
+                continue;
+            };
+            if live_attackers == 0 {
+                self.temporal_drop_victim(victim_id);
+                continue;
+            }
+            self.control.status.temporal_victims[i].attackers = live_attackers;
+            self.control.status.temporal_victims[i].erase_ticks = self.control.status
+                .temporal_victims[i]
+                .erase_ticks
+                .saturating_sub(total);
+            if self.control.status.temporal_victims[i].erase_ticks <= 0 {
+                let before = self.units[vi].hp;
+                self.units[vi].hp = 0;
+                if before > 0 {
+                    let attacker = self
+                        .control
+                        .status
+                        .temporal_links
+                        .iter()
+                        .find(|l| l.victim == victim_id)
+                        .map(|l| l.attacker)
+                        .unwrap_or(0);
+                    let seat = self.wound_firer_side(attacker);
+                    self.push_combat_wound(victim_id, attacker, seat, before);
+                    self.abilities_on_damage(vi);
+                    self.push_campaign_health_change_pre_clear(victim_id, vi, before, 0, true);
+                    self.record_campaign_event(super::super::CampaignEvent::Destroyed {
+                        id: victim_id,
+                        attacker,
+                    });
+                    let _ = self.abilities_note_kill(attacker, victim_id, true);
+                }
+                self.temporal_drop_victim(victim_id);
+                continue;
+            }
+            i += 1;
+        }
+    }
+
+    fn temporal_drop_victim(&mut self, victim: u32) {
+        self.control.status.temporal_victims.retain(|v| v.id != victim);
+        self.control.status.temporal_links.retain(|l| l.victim != victim);
+    }
+
+    fn temporal_forget(&mut self, id: u32) {
+        // Single in-place walk: no scratch collect / second link scan.
+        let mut i = 0;
+        while i < self.control.status.temporal_links.len() {
+            let link = self.control.status.temporal_links[i];
+            if link.attacker != id && link.victim != id {
+                i += 1;
+                continue;
+            }
+            let dec_victim = (link.attacker == id).then_some(link.victim);
+            self.control.status.temporal_links.remove(i);
+            if let Some(v) = dec_victim {
+                if let Ok(vi) = self
+                    .control
+                    .status
+                    .temporal_victims
+                    .binary_search_by_key(&v, |e| e.id)
+                {
+                    let left = self.control.status.temporal_victims[vi]
+                        .attackers
+                        .saturating_sub(1);
+                    if left == 0 {
+                        self.control.status.temporal_victims.remove(vi);
+                    } else {
+                        self.control.status.temporal_victims[vi].attackers = left;
+                    }
+                }
+            }
+        }
+        if let Ok(vi) = self
+            .control
+            .status
+            .temporal_victims
+            .binary_search_by_key(&id, |e| e.id)
+        {
+            self.control.status.temporal_victims.remove(vi);
+        }
+    }
+
+    fn temporal_release_attacker(&mut self, attacker: u32) {
+        let victim = self.control.status.temporal_links
+            .iter()
+            .find(|l| l.attacker == attacker)
+            .map(|l| l.victim);
+        self.control.status.temporal_links.retain(|l| l.attacker != attacker);
+        if let Some(v) = victim {
+            if let Ok(i) = self.control.status.temporal_victims
+                .binary_search_by_key(&v, |e| e.id)
+            {
+                let left = self.control.status.temporal_victims[i].attackers.saturating_sub(1);
+                if left == 0 {
+                    self.control.status.temporal_victims.remove(i);
+                } else {
+                    self.control.status.temporal_victims[i].attackers = left;
+                }
+            }
+        }
+    }
+
+    fn tick_ivan(&mut self) {
+        if self.control.status.ivan.is_empty() {
+            return;
+        }
+        let damage = self.control.status.combat.ivan_damage;
+        let mut i = 0;
+        while i < self.control.status.ivan.len() {
+            let row = self.control.status.ivan[i];
+            let Some(ti) = self.index_of(row.target) else {
+                self.control.status.ivan.remove(i);
+                continue;
+            };
+            if self.units[ti].hp <= 0 {
+                // Death (non-plant) detonates splash via the bound charge warhead.
+                self.control.status.ivan.remove(i);
+                self.ivan_detonate(ti, row.attacker, row.owner, damage);
+                continue;
+            }
+            // Timer.tick: decrement then fire when remaining hits 0 this step.
+            let left = row.until.saturating_sub(1);
+            self.control.status.ivan[i].until = left;
+            if left > 0 {
+                i += 1;
+                continue;
+            }
+            self.control.status.ivan.remove(i);
+            self.ivan_detonate(ti, row.attacker, row.owner, damage);
+        }
+    }
+
+    fn tick_delay_kills(&mut self) {
+        if self.control.status.delay_kills.is_empty() {
+            return;
+        }
+        let now = self.tick;
+        let mut i = 0;
+        while i < self.control.status.delay_kills.len() {
+            let row = self.control.status.delay_kills[i];
+            let Some(ti) = self.index_of(row.id) else {
+                self.control.status.delay_kills.remove(i);
+                continue;
+            };
+            if self.units[ti].hp <= 0 {
+                self.control.status.delay_kills.remove(i);
+                continue;
+            }
+            if now < row.until {
+                i += 1;
+                continue;
+            }
+            if self.status_invulnerable(row.id) {
+                // Hold fuse while invulnerable; retry next tick.
+                i += 1;
+                continue;
+            }
+            self.control.status.delay_kills.remove(i);
+            let before = self.units[ti].hp;
+            self.units[ti].hp = 0;
+            if before > 0 {
+                let seat = self.wound_firer_side(row.attacker);
+                self.push_combat_wound(row.id, row.attacker, seat, before);
+                self.abilities_on_damage(ti);
+                self.push_campaign_health_change_pre_clear(row.id, ti, before, 0, true);
+                self.record_campaign_event(super::super::CampaignEvent::Destroyed {
+                    id: row.id,
+                    attacker: row.attacker,
+                });
+                let _ = self.abilities_note_kill(row.attacker, row.id, false);
+            }
+        }
+    }
+
+    fn tick_drains(&mut self) {
+        if self.control.status.drains.is_empty() {
+            return;
+        }
+        let mut i = 0;
+        while i < self.control.status.drains.len() {
+            let row = self.control.status.drains[i];
+            let drop = row.stopping
+                || match (self.index_of(row.attacker), self.index_of(row.victim)) {
+                    (Some(ai), Some(ti))
+                        if self.units[ai].hp > 0
+                            && self.units[ti].hp > 0
+                            && self.units[ai].side != self.units[ti].side =>
+                    {
+                        let dist = chebyshev(
+                            self.units[ai].x,
+                            self.units[ai].y,
+                            self.units[ti].x,
+                            self.units[ti].y,
+                        );
+                        dist > row.range
+                    }
+                    _ => true,
+                };
+            if drop {
+                self.control.status.drains.remove(i);
+                continue;
+            }
+            let amount = self.control.status.combat.drain_money_amount;
+            let delay = self.control.status.combat.drain_money_frame_delay;
+            if amount > 0 && delay > 0 && self.tick >= row.next_credit {
+                // Baseline: siphon only when victim is a refinery (drainable).
+                // Player ledger is the only cash store on Battle; multi-seat house
+                // credits remain a cross-card gap beyond player↔enemy.
+                let ai = self.index_of(row.attacker).unwrap();
+                let ti = self.index_of(row.victim).unwrap();
+                let drainable = profile_of(&self.control.status.profiles, row.victim)
+                    .map(|p| p.drainable)
+                    .unwrap_or(false);
+                if drainable {
+                    let as_side = self.units[ai].side;
+                    let vs_side = self.units[ti].side;
+                    if as_side == SIDE_PLAYER && vs_side == SIDE_ENEMY {
+                        self.grant(amount);
+                    } else if as_side == SIDE_ENEMY && vs_side == SIDE_PLAYER {
+                        let take = self.credits().min(amount);
+                        let _ = self.spend(take);
+                    }
+                    self.control.status.drains[i].next_credit = self.tick.saturating_add(delay);
+                }
+            }
+            i += 1;
+        }
+    }
+
+    fn tick_magnets(&mut self) {
+        if self.control.status.magnets.is_empty() {
+            return;
+        }
+        let mut i = 0;
+        while i < self.control.status.magnets.len() {
+            let row = self.control.status.magnets[i];
+            let Some(ai) = self.index_of(row.attacker) else {
+                self.magnet_drop_victim(row.victim);
+                self.control.status.magnets.remove(i);
+                continue;
+            };
+            let Some(vi) = self.index_of(row.victim) else {
+                self.control.status.magnets.remove(i);
+                continue;
+            };
+            if self.units[ai].hp <= 0 || self.units[vi].hp <= 0 {
+                if self.units[vi].hp > 0 {
+                    self.magnet_land(vi);
+                }
+                self.control.status.magnets.remove(i);
+                continue;
+            }
+            if row.phase == 0 {
+                // Pull one Chebyshev step toward attacker each tick.
+                let (ax, ay) = (self.units[ai].x, self.units[ai].y);
+                let (vx, vy) = (self.units[vi].x, self.units[vi].y);
+                let dx = (ax - vx).signum();
+                let dy = (ay - vy).signum();
+                if dx == 0 && dy == 0 {
+                    self.control.status.magnets[i].phase = 1;
+                } else {
+                    let nx = vx + dx;
+                    let ny = vy + dy;
+                    if self.in_bounds(nx, ny) {
+                        self.units[vi].x = nx;
+                        self.units[vi].y = ny;
+                    }
+                    if chebyshev(nx, ny, ax, ay) <= 1 {
+                        self.control.status.magnets[i].phase = 1;
+                    }
+                }
+                // Attacker must keep Attack/Guard on victim.
+                let aiming = matches!(
+                    self.agents[ai].order,
+                    Order::Attack { target } if target == row.victim
+                ) || matches!(
+                    self.agents[ai].order,
+                    Order::Guard { target } if target == row.victim
+                );
+                if !aiming {
+                    self.control.status.magnets[i].phase = 1;
+                }
+            } else {
+                // Drop / land.
+                self.magnet_land(vi);
+                self.control.status.magnets.remove(i);
+                continue;
+            }
+            i += 1;
+        }
+    }
+
+    fn magnet_drop_victim(&mut self, victim: u32) {
+        if let Some(vi) = self.index_of(victim) {
+            if self.units[vi].hp > 0 {
+                self.magnet_land(vi);
+            }
+        }
+    }
+
+    fn magnet_land(&mut self, vi: usize) {
+        self.agents[vi].mobility = MOBILITY_LAND;
+        clear_orders_at(self, vi);
+        // Crush infantry on the landing cell.
+        let (x, y) = (self.units[vi].x, self.units[vi].y);
+        self.control.status.crush_scratch.clear();
+        for (ui, u) in self.units.iter().enumerate() {
+            if ui == vi || u.hp <= 0 {
+                continue;
+            }
+            if u.x == x && u.y == y && u.kind == KIND_INFANTRY {
+                self.control.status.crush_scratch.push(u.id);
+            }
+        }
+        let attacker = self.units[vi].id;
+        let seat = self.units[vi].side;
+        let mut ids = core::mem::take(&mut self.control.status.crush_scratch);
+        for &id in ids.iter() {
+            if let Some(ti) = self.index_of(id) {
+                let before = self.units[ti].hp;
+                self.units[ti].hp = 0;
+                if before > 0 {
+                    self.push_combat_wound(id, attacker, seat, before);
+                    self.abilities_on_damage(ti);
+                    self.push_campaign_health_change_pre_clear(id, ti, before, 0, true);
+                    self.record_campaign_event(super::super::CampaignEvent::Destroyed {
+                        id,
+                        attacker,
+                    });
+                    let _ = self.abilities_note_kill(attacker, id, false);
+                }
+            }
+        }
+        ids.clear();
+        self.control.status.crush_scratch = ids;
+    }
+
+    fn tick_poison(&mut self) {
+        if self.control.status.poison.is_empty() {
+            return;
+        }
+        let mut i = 0;
+        while i < self.control.status.poison.len() {
+            let row = self.control.status.poison[i];
+            let Some(ui) = self.index_of(row.id) else {
+                self.control.status.poison.remove(i);
+                continue;
+            };
+            if self.units[ui].hp <= 0 || self.status_immune_poison(row.id) {
+                self.control.status.poison.remove(i);
+                continue;
+            }
+            let tick_dmg = i32::from(row.per_tick.min(row.remaining));
+            if tick_dmg > 0 {
+                let before = self.units[ui].hp;
+                let after = (before - tick_dmg).max(0);
+                self.units[ui].hp = after;
+                let dealt = before.saturating_sub(after);
+                if dealt > 0 {
+                    // Continuous poison keeps source seat while attacker lives.
+                    let seat = self.wound_firer_side(row.attacker);
+                    self.push_combat_wound(row.id, row.attacker, seat, dealt);
+                    self.abilities_on_damage(ui);
+                }
+                self.push_campaign_health_change_pre_clear(row.id, ui, before, after, true);
+                if before > 0 && after == 0 {
+                    self.record_campaign_event(super::super::CampaignEvent::Destroyed {
+                        id: row.id,
+                        attacker: row.attacker,
+                    });
+                    let _ = self.abilities_note_kill(row.attacker, row.id, false);
+                }
+            }
+            let left = row.remaining.saturating_sub(row.per_tick);
+            if left == 0 || self.units[ui].hp <= 0 {
+                self.control.status.poison.remove(i);
+                continue;
+            }
+            self.control.status.poison[i].remaining = left;
+            i += 1;
+        }
+    }
+
+    fn tick_invuln(&mut self) {
+        if self.control.status.invuln.is_empty() {
+            return;
+        }
+        let now = self.tick;
+        self.control.status.invuln.retain(|e| now < e.until);
+    }
+
+    pub(super) fn status_sonic_hit(&mut self, ai: usize, ti: usize, damage: i32) -> bool {
+        // Sonic ejects parasites from the target then optionally damages the parasite.
+        let host = if ti < self.units.len() {
+            self.units[ti].id
+        } else {
+            return false;
+        };
+        if let Ok(i) = self.control.status.parasites.binary_search_by_key(&host, |e| e.host) {
+            let parasite_id = self.control.status.parasites[i].parasite;
+            self.uninfest_at(i);
+            if damage > 0 {
+                if let Some(pi) = self.index_of(parasite_id) {
+                    let before = self.units[pi].hp;
+                    let after = (before - damage).max(0);
+                    self.units[pi].hp = after;
+                    let firer = if ai < self.units.len() {
+                        self.units[ai].id
+                    } else {
+                        0
+                    };
+                    self.push_campaign_health_change(parasite_id, pi, before, after, true);
+                    if before > 0 && after == 0 {
+                        self.record_campaign_event(super::super::CampaignEvent::Destroyed {
+                            id: parasite_id,
+                            attacker: firer,
+                        });
+                        let _ = self.abilities_note_kill(firer, parasite_id, false);
+                    }
+                }
+            }
+            return true;
+        }
+        false
+    }
+}
+
+fn profile_of(profiles: &[UnitProfile], id: u32) -> Option<UnitProfile> {
+    profiles
+        .binary_search_by_key(&id, |e| e.id)
+        .ok()
+        .map(|i| profiles[i])
+}
+
+fn upsert_profile(profiles: &mut Vec<UnitProfile>, row: UnitProfile) {
+    match profiles.binary_search_by_key(&row.id, |e| e.id) {
+        Ok(i) => profiles[i] = row,
+        Err(i) => profiles.insert(i, row),
+    }
+}
+
+fn upsert_immunity(immunities: &mut Vec<Immunity>, row: Immunity) {
+    match immunities.binary_search_by_key(&row.id, |e| e.id) {
+        Ok(i) => immunities[i] = row,
+        Err(i) => immunities.insert(i, row),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::battle::{
+        KIND_BASE, KIND_INFANTRY, KIND_TANK, SIDE_ENEMY, SIDE_PLAYER, Unit, UnitSpec, default_hp,
+    };
+    use super::super::warheads::{CombatDamage, WarheadEffects};
+    use alloc::vec;
+
+    fn u(id: u32, side: u8, kind: u8, x: i32, y: i32) -> Unit {
+        Unit {
+            id,
+            side,
+            x,
+            y,
+            hp: default_hp(kind),
+            kind,
+        }
+    }
+
+    fn open(w: i32, h: i32) -> Vec<bool> {
+        vec![false; (w * h) as usize]
+    }
+
+    #[test]
+    fn berserk_expires_and_clears_orders() {
+        let mut b = Battle::new(
+            6,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 1),
+                u(2, SIDE_ENEMY, KIND_TANK, 1, 1),
+            ],
+            open(6, 4),
+        );
+        let ti = b.index_of(2).unwrap();
+        b.agents[ti].order = Order::Attack { target: 1 };
+        assert!(b.status_berserk_start(ti, 3));
+        assert!(b.is_berserk(2));
+        assert!(matches!(b.agents[ti].order, Order::Idle));
+        assert!(
+            matches!(
+                b.agents[ti].maneuver,
+                crate::battle::maneuvers::Maneuver::Hold
+            ),
+            "berserk forces guard/hold"
+        );
+        b.tick_status();
+        b.tick_status();
+        assert!(b.is_berserk(2));
+        b.tick_status();
+        assert!(!b.is_berserk(2));
+        // AI seat keeps Hold after expiry (baseline guardMode = isAi).
+        assert!(matches!(
+            b.agents[ti].maneuver,
+            crate::battle::maneuvers::Maneuver::Hold
+        ));
+    }
+
+    #[test]
+    fn temporal_link_drops_when_attacker_stops_aiming() {
+        let mut b = Battle::new(
+            8,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 0, 1),
+                u(2, SIDE_ENEMY, KIND_TANK, 1, 1),
+            ],
+            open(8, 4),
+        );
+        assert!(b.configure(
+            1,
+            UnitSpec {
+                max_hp: 100,
+                targets: 1,
+                range_256: 5 * 256,
+                damage: 50,
+                rof: 1,
+                speed: 4,
+                armor: 0,
+                verses: [1000; 11],
+                secondary: None,
+            },
+        ));
+        assert!(b.configure(
+            2,
+            UnitSpec {
+                max_hp: 100,
+                targets: 0,
+                range_256: 0,
+                damage: 0,
+                rof: 0,
+                speed: 4,
+                armor: 0,
+                verses: [1000; 11],
+                secondary: None,
+            },
+        ));
+        let ai = b.index_of(1).unwrap();
+        let ti = b.index_of(2).unwrap();
+        // Real spawn HP (tank default); do not rewrite unit HP to mask interrupt bugs.
+        let hp_spawn = b.units[ti].hp;
+        assert!(hp_spawn > 0);
+        b.agents[ai].order = Order::Attack { target: 2 };
+        assert!(b.status_temporal_acquire(ai, ti));
+        assert!(b.is_warped(2));
+        assert_eq!(b.units[ti].hp, hp_spawn, "warp acquire must not change hit points");
+        // One erase tick burns budget only; HP stays at the real pre-interrupt value.
+        b.tick_status();
+        assert!(b.is_warped(2));
+        assert_eq!(b.units[ti].hp, hp_spawn);
+        let hp_before_interrupt = b.units[ti].hp;
+        // Interrupt: attacker goes Idle → link must release next tick without HP change.
+        b.agents[ai].order = Order::Idle;
+        b.tick_status();
+        assert!(!b.is_warped(2), "chrono link must interrupt when aim is lost");
+        assert_eq!(
+            b.units[ti].hp, hp_before_interrupt,
+            "interrupt must keep real pre-interrupt HP"
+        );
+    }
+
+    #[test]
+    fn temporal_erases_after_budget() {
+        let mut b = Battle::new(
+            8,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 0, 1),
+                u(2, SIDE_ENEMY, KIND_TANK, 1, 1),
+            ],
+            open(8, 4),
+        );
+        assert!(b.configure(
+            1,
+            UnitSpec {
+                max_hp: 100,
+                targets: 1,
+                range_256: 5 * 256,
+                damage: 50,
+                rof: 1,
+                speed: 4,
+                armor: 0,
+                verses: [1000; 11],
+                secondary: None,
+            },
+        ));
+        assert!(b.configure(
+            2,
+            UnitSpec {
+                max_hp: 10,
+                targets: 0,
+                range_256: 0,
+                damage: 0,
+                rof: 0,
+                speed: 4,
+                armor: 0,
+                verses: [1000; 11],
+                secondary: None,
+            },
+        ));
+        let ai = b.index_of(1).unwrap();
+        let ti = b.index_of(2).unwrap();
+        b.agents[ai].order = Order::Attack { target: 2 };
+        assert!(b.status_temporal_acquire(ai, ti));
+        assert!(b.is_warped(2));
+        // erase = 10 * 10 = 100; damage 50 → 2 ticks.
+        b.tick_status();
+        assert!(b.units[b.index_of(2).unwrap()].hp > 0);
+        b.tick_status();
+        assert!(
+            b.index_of(2).is_none() || b.units[b.index_of(2).unwrap()].hp == 0,
+            "temporal erase should kill"
+        );
+    }
+
+    #[test]
+    fn warhead_and_status_ivan_fuse() {
+        let mut b = Battle::new(
+            6,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 1),
+                u(2, SIDE_ENEMY, KIND_BASE, 1, 1),
+            ],
+            open(6, 4),
+        );
+        b.set_combat_damage(CombatDamage {
+            ivan_timed_delay: 2,
+            ivan_damage: 10_000,
+            ..CombatDamage::default()
+        });
+        let ai = b.index_of(1).unwrap();
+        let ti = b.index_of(2).unwrap();
+        let r = b.warhead_hit(
+            ai,
+            ti,
+            0,
+            0,
+            Some(WarheadEffects {
+                ivan_bomb: true,
+                ..WarheadEffects::default()
+            }),
+        );
+        assert!(!r.detonate_normally);
+        assert!(b.has_ivan_charge(2));
+        b.tick_status();
+        assert!(b.has_ivan_charge(2));
+        b.tick_status();
+        assert!(!b.has_ivan_charge(2));
+        assert!(
+            b.index_of(2).is_none() || b.units[b.index_of(2).unwrap()].hp == 0,
+            "ivan fuse destroys"
+        );
+    }
+
+    #[test]
+    fn early_damage_survives_the_combat_view_reset() {
+        let mut b = Battle::new(
+            16, 2,
+            vec![u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+                 u(2, SIDE_ENEMY, KIND_INFANTRY, 15, 0)],
+            open(16, 2),
+        );
+        b.set_campaign(true);
+        let ti = b.index_of(2).unwrap();
+        assert!(b.status_poison(ti, 45, 1));
+        let before = b.units[ti].hp;
+        b.tick();
+        assert!(b.combat_wounds().is_empty());
+        let damage = before - b.units[b.index_of(2).unwrap()].hp;
+        assert!(damage > 0);
+        assert_eq!(b.settled_wounds(), &[(2, SIDE_ENEMY, KIND_INFANTRY, 1, SIDE_PLAYER, damage)]);
+    }
+
+    /// Cross-tick poison: seat kept, wound cleared by advance_projectiles, health once.
+    #[test]
+    fn poison_keeps_source_seat_pre_clear_survives_advance() {
+        let mut b = Battle::new(
+            4,
+            2,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 1, 0),
+            ],
+            open(4, 2),
+        );
+        b.set_campaign(true);
+        let ti = b.index_of(2).unwrap();
+        b.units[ti].hp = 80;
+        let max = b.unit_max_hp(ti);
+        assert!(b.status_poison(ti, 45, 1));
+        b.tick_status();
+        let w = b.combat_wounds();
+        assert_eq!(w.len(), 1);
+        assert_eq!(w[0].3, 1);
+        assert_eq!(w[0].4, SIDE_PLAYER);
+        let hp_after = b.units[b.index_of(2).unwrap()].hp;
+        assert!(hp_after < 80);
+        // Only projectile advance — no second status tick — clears wound + promotes.
+        b.advance_projectiles();
+        assert!(
+            b.combat_wounds().is_empty(),
+            "status wound cleared by advance: {:?}",
+            b.combat_wounds()
+        );
+        let ch = b.campaign_health_changes();
+        assert_eq!(ch.len(), 1, "poison health once: {ch:?}");
+        assert_eq!(ch[0], (2, 80.min(max), hp_after.min(max), max, true));
+    }
+}

@@ -162,6 +162,7 @@ pub(super) fn record_door_plan(
 
 /// Borrowed inputs for one factory door sandwich blit.
 pub(super) struct DoorBlit<'a> {
+    pub land: &'a crate::terrain::Terrain,
     pub units: &'a [UnitDto],
     pub poses: &'a [Pose],
     pub session: Option<&'a BattleSession>,
@@ -181,6 +182,7 @@ pub(super) fn blit_factory_door_sandwich(
     art: &mut Art,
     ctx: DoorBlit<'_>,
 ) -> bool {
+    let light = crate::lighting::FrameLight::new(ctx.session);
     let damaged = art.building_damaged(ctx.factory.hp, unit_hp_max(ctx.factory));
     let time = (ctx.tick, ctx.plan.elapsed);
 
@@ -189,11 +191,11 @@ pub(super) fn blit_factory_door_sandwich(
     else {
         return false;
     };
-    c.blit_flash(
+    c.blit_gain(
         under,
         ctx.factory_pose.x + uox,
         ctx.factory_pose.y + uoy,
-        ctx.factory_pose.flash_q8,
+        light.body(ctx.land,ctx.factory,ctx.factory_pose.flash_q8),
     );
 
     if ctx.plan.paint_vehicle {
@@ -211,7 +213,7 @@ pub(super) fn blit_factory_door_sandwich(
                         vpose.frame,
                         turret_yaw,
                     ) {
-                        c.blit_flash(img, vpose.x + ox, vpose.y + oy, vpose.flash_q8);
+                        c.blit_gain(img, vpose.x + ox, vpose.y + oy, light.body(ctx.land,vehicle,vpose.flash_q8));
                     } else {
                         note_missing(vtype);
                     }
@@ -227,11 +229,11 @@ pub(super) fn blit_factory_door_sandwich(
         // front vanishes mid-frame leave under and treat as handled (no double body).
         return true;
     };
-    c.blit_flash(
+    c.blit_gain(
         front,
         ctx.factory_pose.x + fox,
         ctx.factory_pose.y + foy,
-        ctx.factory_pose.flash_q8,
+        light.body(ctx.land,ctx.factory,ctx.factory_pose.flash_q8),
     );
     true
 }
@@ -331,6 +333,8 @@ mod tests {
             facing: 0,
             frame: 2,
             flash_q8: 0,
+            idle_ticks: 0,
+            occupied: false,
         }];
         assert!(delivery_product_present(&[], &poses, 9).is_none());
         let mut tank = unit(9, SIDE_PLAYER, KIND_VEHICLE, 0, 0, "MTNK");
@@ -366,6 +370,8 @@ mod tests {
             facing: 0,
             frame: 2,
             flash_q8: 0,
+            idle_ticks: 0,
+            occupied: false,
         }];
         let mut tank = unit(9, SIDE_PLAYER, KIND_VEHICLE, 0, 0, "MTNK");
         tank.hp = 240;

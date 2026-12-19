@@ -1,0 +1,1826 @@
+//! Once-parsed `[General]` / `[CombatDamage]` globals used by production, heal,
+//! capture, cloak, and bunker overlays. Flat `Rules` fields stay for existing
+//! callers; new consumers should prefer [`General`].
+
+use rera21_sim::battle::RadiationRules;
+
+use super::{
+    SectionIndex, clamp_name, parse_bool, parse_i32_floor, parse_list, parse_millipercent,
+    parse_nonneg_minutes_ticks_900, parse_number, parse_u16_clamped,
+};
+
+const DEFAULT_QUEUE_OBJECTS: i64 = 29; // MaximumQueuedObjects; capacity = +1 → 30
+const DEFAULT_HARVESTER_TOO_FAR: u32 = 5;
+const MAX_HARVESTER_TOO_FAR: u32 = 2_048;
+const DEFAULT_CHRONO_HARV_TOO_FAR: u32 = 50;
+const MAX_CHRONO_HARV_TOO_FAR: u32 = 2_048;
+const DEFAULT_HARVESTERS_PER_REFINERY: [u32; 3] = [2, 2, 1];
+const DEFAULT_AI_SLAVE_MINER_NUMBER: [u32; 3] = [4, 3, 2];
+const DEFAULT_BASE_UNIT_IDS: &[&str] = &["AMCV", "SMCV", "PCV"];
+const DEFAULT_OCCUPY_RANGE_CELLS: i32 = 5;
+/// Deterministic MakeInfantry stand-in when art frame counts are unavailable.
+const DEFAULT_MUTATION_DURATION_TICKS: u32 = 15;
+/// Classic TiberiumGrowthTrait pulse when Riparius.Growth / GrowthRate unset.
+const DEFAULT_MINERAL_PULSE_TICKS: u32 = 300;
+const Q16: i64 = 1 << 16;
+
+/// Prerequisite category ids matching reference `PrereqCategory` order.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum PrereqCategory {
+    Power = 0,
+    Factory = 1,
+    Barracks = 2,
+    Radar = 3,
+    Tech = 4,
+    Proc = 5,
+}
+
+impl PrereqCategory {
+    pub const ALL: [PrereqCategory; 6] = [
+        PrereqCategory::Power,
+        PrereqCategory::Factory,
+        PrereqCategory::Barracks,
+        PrereqCategory::Radar,
+        PrereqCategory::Tech,
+        PrereqCategory::Proc,
+    ];
+
+    fn key(self) -> &'static str {
+        match self {
+            PrereqCategory::Power => "PrerequisitePower",
+            PrereqCategory::Factory => "PrerequisiteFactory",
+            PrereqCategory::Barracks => "PrerequisiteBarracks",
+            PrereqCategory::Radar => "PrerequisiteRadar",
+            PrereqCategory::Tech => "PrerequisiteTech",
+            PrereqCategory::Proc => "PrerequisiteProc",
+        }
+    }
+}
+
+/// Global repair / house self-heal cadence from `[General]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RepairGlobals {
+    pub self_heal_infantry_frames: u32,
+    pub self_heal_infantry_amount: i32,
+    pub self_heal_unit_frames: u32,
+    pub self_heal_unit_amount: i32,
+    /// RepairPercent as millipercent (1000 = 100%); missing → 0.
+    pub repair_percent_1000: u16,
+    /// RepairStep HP; missing → 0.
+    pub repair_step: u16,
+    /// URepairRate minutes → ticks via ×900 floor; missing → 0.
+    pub u_repair_ticks: u32,
+    /// IRepairRate minutes → ticks; missing → 0.
+    pub i_repair_ticks: u32,
+    pub i_repair_step: u16,
+}
+
+impl Default for RepairGlobals {
+    fn default() -> Self {
+        Self {
+            self_heal_infantry_frames: 1000,
+            self_heal_infantry_amount: 1,
+            self_heal_unit_frames: 1000,
+            self_heal_unit_amount: 1,
+            repair_percent_1000: 0,
+            repair_step: 0,
+            u_repair_ticks: 0,
+            i_repair_ticks: 0,
+            i_repair_step: 0,
+        }
+    }
+}
+
+/// Veteran combat multipliers as Q16 fixed (1.0 = [`Q16`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VeteranGlobals {
+    /// Q16 ratio of XP to next rank; default 3.0.
+    pub ratio_q16: i64,
+    pub combat_q16: i64,
+    pub speed_q16: i64,
+    pub sight_q16: i64,
+    pub armor_q16: i64,
+    pub rof_q16: i64,
+    /// Max veteran rank; default 2.
+    pub cap: u8,
+    pub initial_veteran: bool,
+}
+
+impl Default for VeteranGlobals {
+    fn default() -> Self {
+        Self {
+            ratio_q16: 3 * Q16,
+            combat_q16: Q16,
+            speed_q16: Q16,
+            sight_q16: Q16,
+            armor_q16: Q16,
+            rof_q16: Q16,
+            cap: 2,
+            initial_veteran: false,
+        }
+    }
+}
+
+/// CombatDamage overlays that bind at rules load (not per-weapon).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CombatGlobals {
+    pub c4_delay_ticks: u32,
+    pub c4_warhead: String,
+    pub occupy_weapon_range_cells: i32,
+    /// Millipercent; default 1000.
+    pub occupy_damage_1000: u16,
+    /// Millipercent divisor input; default 1000 (1.0).
+    pub occupy_rof_1000: u16,
+    pub open_topped_damage_1000: u16,
+    pub open_topped_range_bonus_cells: i32,
+    pub bunker_damage_1000: u16,
+    pub bunker_rof_1000: u16,
+    pub bunker_range_bonus_cells: i32,
+    pub iron_curtain_frames: u32,
+    pub force_shield_frames: u32,
+    pub drain_money_frame_delay: u32,
+    pub drain_money_amount: u32,
+    pub mind_control_attack_line_frames: u16,
+    pub ivan_damage: i32,
+    pub ivan_timed_delay: u32,
+    pub ivan_warhead: String,
+    pub death_weapon: String,
+    pub crush_warhead: String,
+    pub psychic_reveal_radius: u16,
+}
+
+impl Default for CombatGlobals {
+    fn default() -> Self {
+        Self {
+            c4_delay_ticks: 0,
+            c4_warhead: String::new(),
+            occupy_weapon_range_cells: DEFAULT_OCCUPY_RANGE_CELLS,
+            occupy_damage_1000: 1000,
+            occupy_rof_1000: 1000,
+            open_topped_damage_1000: 1000,
+            open_topped_range_bonus_cells: 0,
+            bunker_damage_1000: 1000,
+            bunker_rof_1000: 1000,
+            bunker_range_bonus_cells: 0,
+            iron_curtain_frames: 0,
+            force_shield_frames: 0,
+            drain_money_frame_delay: 0,
+            drain_money_amount: 0,
+            mind_control_attack_line_frames: 20,
+            ivan_damage: 0,
+            ivan_timed_delay: 0,
+            ivan_warhead: String::new(),
+            death_weapon: String::new(),
+            crush_warhead: String::new(),
+            psychic_reveal_radius: 0,
+        }
+    }
+}
+
+/// Engineer capture knobs from `[General]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EngineerGlobals {
+    /// Capture HP threshold as millipercent of max; default 250 (25%).
+    pub capture_level_1000: u16,
+    pub capture_delay: u16,
+    /// Damage fraction as millipercent; default 437.
+    pub damage_1000: u16,
+    pub always_capture_tech: bool,
+    pub tech_secure_time: u16,
+}
+
+impl Default for EngineerGlobals {
+    fn default() -> Self {
+        Self {
+            capture_level_1000: 250,
+            capture_delay: 12,
+            damage_1000: 437,
+            always_capture_tech: true,
+            tech_secure_time: 4,
+        }
+    }
+}
+
+/// Slave-miner scan radii / kick delay from `[General]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlaveMinerGlobals {
+    pub short_scan: u16,
+    pub slave_scan: u16,
+    pub long_scan: u16,
+    pub scan_correction: u16,
+    pub kick_frame_delay: u16,
+}
+
+impl Default for SlaveMinerGlobals {
+    fn default() -> Self {
+        Self {
+            short_scan: 8,
+            slave_scan: 14,
+            long_scan: 48,
+            scan_correction: 3,
+            kick_frame_delay: 150,
+        }
+    }
+}
+
+/// One paradrop infantry × count pair (Inf/Num zip; count ≤ 0 dropped).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParadropEntry {
+    pub infantry: String,
+    pub count: u16,
+}
+
+/// Allied / Soviet / Yuri / Amer paradrop tables + plane / radius.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParadropGlobals {
+    pub ally: Vec<ParadropEntry>,
+    pub amer: Vec<ParadropEntry>,
+    pub sov: Vec<ParadropEntry>,
+    pub yuri: Vec<ParadropEntry>,
+    /// Default `PDPLANE` when unset (RA2 executable fallback).
+    pub plane: String,
+    pub radius_cells: u16,
+}
+
+impl Default for ParadropGlobals {
+    fn default() -> Self {
+        Self {
+            ally: Vec::new(),
+            amer: Vec::new(),
+            sov: Vec::new(),
+            yuri: Vec::new(),
+            plane: "PDPLANE".to_string(),
+            radius_cells: 0,
+        }
+    }
+}
+
+impl ParadropGlobals {
+    /// Squad for combatant faction 0=Ally, 1=Sov, 2=Yuri (Amer kept separate).
+    pub fn squad_for_faction(&self, faction: u8) -> &[ParadropEntry] {
+        match faction {
+            1 => &self.sov,
+            2 => &self.yuri,
+            _ => &self.ally,
+        }
+    }
+}
+
+/// Prism tower support chain from `[General]`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrismGlobals {
+    pub type_id: String,
+    pub support_height: u16,
+    pub support_max: u16,
+    /// Support damage multiplier as millipercent; default 1000.
+    pub support_modifier_1000: u16,
+}
+
+impl Default for PrismGlobals {
+    fn default() -> Self {
+        Self {
+            type_id: String::new(),
+            support_height: 0,
+            support_max: 0,
+            support_modifier_1000: 1000,
+        }
+    }
+}
+
+/// Hover locomotor knobs (Q16 where fractional).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HoverGlobals {
+    pub height_q16: i64,
+    pub dampen_q16: i64,
+    pub bob_q16: i64,
+    pub boost_q16: i64,
+    pub acceleration_q16: i64,
+    pub brake_q16: i64,
+}
+
+impl Default for HoverGlobals {
+    fn default() -> Self {
+        Self {
+            height_q16: 0,
+            dampen_q16: 0,
+            bob_q16: 0,
+            boost_q16: 0,
+            acceleration_q16: 0,
+            brake_q16: 0,
+        }
+    }
+}
+
+/// Survivor / crew ejection names and divisors.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CrewGlobals {
+    pub allied_crew: String,
+    pub soviet_crew: String,
+    pub third_crew: String,
+    pub allied_survivor_divisor: u16,
+    pub soviet_survivor_divisor: u16,
+    pub third_survivor_divisor: u16,
+    pub crew_escape: u16,
+    /// SurvivorRate as millipercent; missing → 0.
+    pub survivor_rate_1000: u16,
+}
+
+impl Default for CrewGlobals {
+    fn default() -> Self {
+        Self {
+            allied_crew: String::new(),
+            soviet_crew: String::new(),
+            third_crew: String::new(),
+            allied_survivor_divisor: 0,
+            soviet_survivor_divisor: 0,
+            third_survivor_divisor: 0,
+            crew_escape: 0,
+            survivor_rate_1000: 0,
+        }
+    }
+}
+
+/// Default threat-score coefficients (Q16).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThreatGlobals {
+    pub my_effectiveness_q16: i64,
+    pub target_effectiveness_q16: i64,
+    pub target_special_threat_q16: i64,
+    pub target_strength_q16: i64,
+    pub target_distance_q16: i64,
+    pub enemy_house_bonus_q16: i64,
+}
+
+impl Default for ThreatGlobals {
+    fn default() -> Self {
+        Self {
+            my_effectiveness_q16: 0,
+            target_effectiveness_q16: 0,
+            target_special_threat_q16: 0,
+            target_strength_q16: 0,
+            target_distance_q16: 0,
+            enemy_house_bonus_q16: 0,
+        }
+    }
+}
+
+/// Lightning storm superweapon globals.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LightningGlobals {
+    pub deferment: u16,
+    pub damage: i32,
+    pub duration: u16,
+    pub warhead: String,
+    pub hit_delay: u16,
+    pub scatter_delay: u16,
+    pub cell_spread: u16,
+    pub separation: u16,
+}
+
+impl Default for LightningGlobals {
+    fn default() -> Self {
+        Self {
+            deferment: 0,
+            damage: 0,
+            duration: 0,
+            warhead: String::new(),
+            hit_delay: 0,
+            scatter_delay: 0,
+            cell_spread: 0,
+            separation: 0,
+        }
+    }
+}
+
+/// Radar event animation / flash knobs (INI arrays kept compact).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RadarGlobals {
+    pub suppression_distances: Vec<u16>,
+    pub visibility_durations: Vec<u16>,
+    pub durations: Vec<u16>,
+    pub flash_frame_time: u16,
+    pub combat_flash_time: u16,
+    pub event_min_radius_q16: i64,
+    pub event_speed_q16: i64,
+    pub event_rotation_speed_q16: i64,
+    pub event_color_speed_q16: i64,
+}
+
+impl Default for RadarGlobals {
+    fn default() -> Self {
+        Self {
+            suppression_distances: Vec::new(),
+            visibility_durations: Vec::new(),
+            durations: Vec::new(),
+            flash_frame_time: 0,
+            combat_flash_time: 0,
+            event_min_radius_q16: 0,
+            event_speed_q16: 0,
+            event_rotation_speed_q16: 0,
+            event_color_speed_q16: 0,
+        }
+    }
+}
+
+/// AudioVisual ambient / intel-share knobs used by field lighting and vision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AudioVisualGlobals {
+    /// AllyReveal — seed for [`rera21_sim::world::vision::IntelShare`] party links.
+    pub ally_reveal: bool,
+    /// AmbientChangeRate as milliscale (1000 = 1.0).
+    pub ambient_change_rate_1000: u16,
+    /// AmbientChangeStep as milliscale (1000 = 1.0).
+    pub ambient_change_step_1000: u16,
+}
+
+impl Default for AudioVisualGlobals {
+    fn default() -> Self {
+        Self {
+            ally_reveal: false,
+            ambient_change_rate_1000: 100,
+            ambient_change_step_1000: 10,
+        }
+    }
+}
+
+/// Mineral / ore growth gates and pulse interval from `[General]` + Tiberiums.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MineralGlobals {
+    /// General.TiberiumGrows default (map/mission may override).
+    pub tiberium_grows: bool,
+    /// General.TiberiumSpreads default.
+    pub tiberium_spreads: bool,
+    /// General.GrowthRate minutes → ticks (×900); 0 when unset.
+    pub growth_rate_ticks: u32,
+    /// Riparius.Growth frames when set; else [`DEFAULT_MINERAL_PULSE_TICKS`].
+    pub pulse_ticks: u32,
+}
+
+impl Default for MineralGlobals {
+    fn default() -> Self {
+        Self {
+            tiberium_grows: true,
+            tiberium_spreads: true,
+            growth_rate_ticks: 0,
+            pulse_ticks: DEFAULT_MINERAL_PULSE_TICKS,
+        }
+    }
+}
+
+/// `[Radiation]` globals: delays, caps, and milliscale factors (1000 = 1.0).
+///
+/// Classic `RadLevelFactor=0.2` stores as `level_factor_1000 = 200` so deploy /
+/// site damage keep fractional hits without float math on the hot path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RadiationGlobals {
+    pub color: [u8; 3],
+    pub duration_multiple: u16,
+    pub application_delay: u16,
+    pub level_max: u16,
+    pub level_delay: u16,
+    pub light_delay: u16,
+    /// Milliscale; 1000 = 1.0.
+    pub level_factor_1000: u16,
+    pub light_factor_1000: u16,
+    pub tint_factor_1000: u16,
+    /// `[Radiation] RadSiteWarhead` name used when densified cells apply damage.
+    /// Empty → binder falls back to classic `RadSite` lookup.
+    pub site_warhead: String,
+}
+
+impl Default for RadiationGlobals {
+    fn default() -> Self {
+        Self {
+            color: [0, 255, 0],
+            duration_multiple: 1,
+            application_delay: 15,
+            level_max: 500,
+            level_delay: 15,
+            light_delay: 15,
+            level_factor_1000: 1000,
+            light_factor_1000: 1000,
+            tint_factor_1000: 1000,
+            site_warhead: String::new(),
+        }
+    }
+}
+
+impl RadiationGlobals {
+    /// Convert to sim [`RadiationRules`] (same milliscale factor fields).
+    pub fn to_rules(&self) -> RadiationRules {
+        RadiationRules {
+            duration_multiple: self.duration_multiple.max(1),
+            application_delay: self.application_delay,
+            level_max: self.level_max,
+            level_delay: self.level_delay,
+            light_delay: self.light_delay,
+            level_factor: self.level_factor_1000,
+            light_factor: self.light_factor_1000,
+            tint_factor: self.tint_factor_1000,
+        }
+    }
+}
+
+/// Genetic mutation MakeInfantry binding from `[General]`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MutationGlobals {
+    /// AnimToInfantry ordered type names.
+    pub anim_to_infantry: Vec<String>,
+    /// AnimToInfantry[0] or `BRUTE` when the list is empty.
+    pub brute: String,
+    pub mutate_explosion: bool,
+    /// Duration ticks for delayed mutant birth (art stand-in when unset).
+    pub duration_ticks: u32,
+}
+
+impl Default for MutationGlobals {
+    fn default() -> Self {
+        Self {
+            anim_to_infantry: Vec::new(),
+            brute: "BRUTE".to_string(),
+            mutate_explosion: false,
+            duration_ticks: DEFAULT_MUTATION_DURATION_TICKS,
+        }
+    }
+}
+
+/// Once-parsed global rules binding for match / sim consumers.
+#[derive(Clone, Debug)]
+pub struct General {
+    pub queue_capacity: usize,
+    pub buildup_ticks: u32,
+    pub harvester_too_far: u32,
+    pub chrono_harv_too_far: u32,
+    pub base_units: Vec<String>,
+    pub harvesters_per_refinery: [u32; 3],
+    pub ai_slave_miner_number: [u32; 3],
+    pub proc_alternate: Vec<String>,
+    pub harvester_units: Vec<String>,
+    pub return_structures: bool,
+    pub units_unsellable: bool,
+    /// RefundPercent millipercent clamped 0..=1000; missing → 0.
+    pub refund_percent_1000: u16,
+    pub flight_level: u16,
+    pub cloak_delay: u16,
+    pub cloaking_stages: u16,
+    /// CloseEnough cells; missing → 0.
+    pub close_enough: u16,
+    pub reveal_trigger_radius: u16,
+    pub psychic_reveal_radius: u16,
+    pub tree_strength: i32,
+    pub camera_range: u16,
+    pub normal_targeting_delay: u16,
+    pub guard_area_targeting_delay: u16,
+    pub pad_aircraft: Vec<String>,
+    pub engineer_type: String,
+    pub technician_type: String,
+    /// PurifierBonus as millipercent; default 250 (0.25).
+    pub purifier_bonus_1000: u16,
+    /// Hard / medium / easy virtual purifier counts.
+    pub ai_virtual_purifiers: [u32; 3],
+    /// General.MultiplayerAICM hard / medium / easy opening percent.
+    /// Missing key → `[0, 0, 0]` (no fixed subsidy); short lists zero-fill.
+    pub multiplayer_aicm: [u32; 3],
+    pub prereq: [Vec<String>; 6],
+    pub repair: RepairGlobals,
+    pub veteran: VeteranGlobals,
+    pub combat: CombatGlobals,
+    pub engineer: EngineerGlobals,
+    pub slave_miner: SlaveMinerGlobals,
+    pub paradrop: ParadropGlobals,
+    pub prism: PrismGlobals,
+    pub hover: HoverGlobals,
+    pub crew: CrewGlobals,
+    pub threat: ThreatGlobals,
+    pub lightning: LightningGlobals,
+    pub radar: RadarGlobals,
+    pub audio_visual: AudioVisualGlobals,
+    pub mineral: MineralGlobals,
+    pub mutation: MutationGlobals,
+    pub radiation: RadiationGlobals,
+}
+
+impl Default for General {
+    fn default() -> Self {
+        Self {
+            queue_capacity: 30,
+            buildup_ticks: 0,
+            harvester_too_far: DEFAULT_HARVESTER_TOO_FAR,
+            chrono_harv_too_far: DEFAULT_CHRONO_HARV_TOO_FAR,
+            base_units: default_base_units(),
+            harvesters_per_refinery: DEFAULT_HARVESTERS_PER_REFINERY,
+            ai_slave_miner_number: DEFAULT_AI_SLAVE_MINER_NUMBER,
+            proc_alternate: Vec::new(),
+            harvester_units: Vec::new(),
+            return_structures: false,
+            units_unsellable: false,
+            refund_percent_1000: 0,
+            flight_level: 0,
+            cloak_delay: 0,
+            cloaking_stages: 9,
+            close_enough: 0,
+            reveal_trigger_radius: 0,
+            psychic_reveal_radius: 0,
+            tree_strength: 0,
+            camera_range: 9,
+            normal_targeting_delay: 0,
+            guard_area_targeting_delay: 0,
+            pad_aircraft: Vec::new(),
+            engineer_type: String::new(),
+            technician_type: String::new(),
+            purifier_bonus_1000: 250,
+            ai_virtual_purifiers: [4, 2, 0],
+            multiplayer_aicm: [0, 0, 0],
+            prereq: Default::default(),
+            repair: RepairGlobals::default(),
+            veteran: VeteranGlobals::default(),
+            combat: CombatGlobals::default(),
+            engineer: EngineerGlobals::default(),
+            slave_miner: SlaveMinerGlobals::default(),
+            paradrop: ParadropGlobals::default(),
+            prism: PrismGlobals::default(),
+            hover: HoverGlobals::default(),
+            crew: CrewGlobals::default(),
+            threat: ThreatGlobals::default(),
+            lightning: LightningGlobals::default(),
+            radar: RadarGlobals::default(),
+            audio_visual: AudioVisualGlobals::default(),
+            mineral: MineralGlobals::default(),
+            mutation: MutationGlobals::default(),
+            radiation: RadiationGlobals::default(),
+        }
+    }
+}
+
+impl General {
+    /// Parse `[General]` + `[CombatDamage]` once from the section index.
+    pub(super) fn new(lookup: &SectionIndex<'_>) -> Self {
+        let mut g = Self::default();
+        g.queue_capacity = parse_queue_capacity(lookup);
+        g.buildup_ticks =
+            parse_nonneg_minutes_ticks_900(lookup.value("General", "BuildupTime").unwrap_or(""))
+                .unwrap_or(0);
+        g.harvester_too_far = parse_harvester_too_far(lookup);
+        g.chrono_harv_too_far = parse_chrono_harv_too_far(lookup);
+        g.base_units = parse_base_units(lookup);
+        g.harvesters_per_refinery = parse_difficulty_triple(
+            lookup.value("General", "HarvestersPerRefinery"),
+            DEFAULT_HARVESTERS_PER_REFINERY,
+        );
+        g.ai_slave_miner_number = parse_difficulty_triple(
+            lookup.value("General", "AISlaveMinerNumber"),
+            DEFAULT_AI_SLAVE_MINER_NUMBER,
+        );
+        g.proc_alternate = parse_list(
+            lookup
+                .value("General", "PrerequisiteProcAlternate")
+                .unwrap_or(""),
+        );
+        g.harvester_units = parse_list(lookup.value("General", "HarvesterUnit").unwrap_or(""));
+        g.return_structures =
+            parse_bool(lookup.value("General", "ReturnStructures").unwrap_or(""), false);
+        g.units_unsellable =
+            parse_bool(lookup.value("General", "UnitsUnsellable").unwrap_or(""), false);
+        g.refund_percent_1000 = parse_millipercent_u16(
+            lookup.value("General", "RefundPercent").unwrap_or(""),
+            0,
+            1000,
+        );
+        g.flight_level = parse_u16_clamped(lookup.value("General", "FlightLevel").unwrap_or(""))
+            .unwrap_or(0);
+        g.cloak_delay =
+            parse_u16_clamped(lookup.value("General", "CloakDelay").unwrap_or("")).unwrap_or(0);
+        g.cloaking_stages = parse_u16_clamped(
+            lookup
+                .value("General", "CloakingStages")
+                .unwrap_or("9"),
+        )
+        .unwrap_or(9)
+        .max(1);
+        g.close_enough =
+            parse_u16_clamped(lookup.value("General", "CloseEnough").unwrap_or("")).unwrap_or(0);
+        g.reveal_trigger_radius = parse_u16_clamped(
+            lookup
+                .value("General", "RevealTriggerRadius")
+                .unwrap_or(""),
+        )
+        .unwrap_or(0)
+        .min(10);
+        g.camera_range =
+            parse_u16_clamped(lookup.value("General", "CameraRange").unwrap_or("9")).unwrap_or(9);
+        g.normal_targeting_delay = parse_u16_clamped(
+            lookup
+                .value("General", "NormalTargetingDelay")
+                .unwrap_or(""),
+        )
+        .unwrap_or(0);
+        g.guard_area_targeting_delay = parse_u16_clamped(
+            lookup
+                .value("General", "GuardAreaTargetingDelay")
+                .unwrap_or(""),
+        )
+        .unwrap_or(0);
+        g.tree_strength =
+            parse_i32_floor(lookup.value("General", "TreeStrength").unwrap_or("")).unwrap_or(0);
+        g.pad_aircraft = parse_list(lookup.value("General", "PadAircraft").unwrap_or(""));
+        g.engineer_type = clamp_name(lookup.value("General", "Engineer").unwrap_or("").trim());
+        g.technician_type = clamp_name(lookup.value("General", "Technician").unwrap_or("").trim());
+        g.purifier_bonus_1000 = parse_millipercent_u16(
+            lookup.value("General", "PurifierBonus").unwrap_or(""),
+            250,
+            u16::MAX,
+        );
+        g.ai_virtual_purifiers = parse_difficulty_triple(
+            lookup.value("General", "AIVirtualPurifiers"),
+            [4, 2, 0],
+        );
+        // Unset MultiplayerAICM → all zeros.
+        g.multiplayer_aicm = parse_difficulty_triple(
+            lookup.value("General", "MultiplayerAICM"),
+            [0, 0, 0],
+        );
+        for (i, cat) in PrereqCategory::ALL.iter().enumerate() {
+            g.prereq[i] = parse_list(lookup.value("General", cat.key()).unwrap_or(""));
+        }
+        g.repair = parse_repair(lookup);
+        g.veteran = parse_veteran(lookup);
+        g.combat = parse_combat(lookup);
+        g.engineer = parse_engineer(lookup);
+        g.slave_miner = parse_slave_miner(lookup);
+        g.paradrop = parse_paradrop(lookup);
+        g.prism = parse_prism(lookup);
+        g.hover = parse_hover(lookup);
+        g.crew = parse_crew(lookup);
+        g.threat = parse_threat(lookup);
+        g.lightning = parse_lightning(lookup);
+        g.radar = parse_radar(lookup);
+        g.audio_visual = parse_audio_visual(lookup);
+        g.mineral = parse_mineral(lookup);
+        g.mutation = parse_mutation(lookup);
+        g.radiation = parse_radiation(lookup);
+        // Psychic reveal: CombatDamage wins when set; else General; else reveal radius.
+        if g.combat.psychic_reveal_radius == 0 {
+            let from_general = parse_u16_clamped(
+                lookup
+                    .value("General", "PsychicRevealRadius")
+                    .unwrap_or(""),
+            )
+            .unwrap_or(0);
+            g.psychic_reveal_radius = if from_general > 0 {
+                from_general
+            } else {
+                g.reveal_trigger_radius
+            };
+            g.combat.psychic_reveal_radius = g.psychic_reveal_radius;
+        } else {
+            g.psychic_reveal_radius = g.combat.psychic_reveal_radius;
+        }
+        g
+    }
+
+    /// Ordered prerequisite names for a category (empty when unset).
+    pub fn prereq_list(&self, category: PrereqCategory) -> &[String] {
+        &self.prereq[category as usize]
+    }
+}
+
+fn default_base_units() -> Vec<String> {
+    DEFAULT_BASE_UNIT_IDS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
+}
+
+fn parse_queue_capacity(lookup: &SectionIndex<'_>) -> usize {
+    match parse_number(
+        lookup
+            .value("General", "MaximumQueuedObjects")
+            .unwrap_or(""),
+    ) {
+        None => (DEFAULT_QUEUE_OBJECTS as u64).saturating_add(1) as usize,
+        Some(n) => {
+            let v = n.trunc() as i64;
+            if v < 0 {
+                (DEFAULT_QUEUE_OBJECTS as u64).saturating_add(1) as usize
+            } else {
+                (v as u64).saturating_add(1).clamp(1, 64) as usize
+            }
+        }
+    }
+}
+
+fn parse_harvester_too_far(lookup: &SectionIndex<'_>) -> u32 {
+    match parse_number(
+        lookup
+            .value("General", "HarvesterTooFarDistance")
+            .unwrap_or(""),
+    ) {
+        None => DEFAULT_HARVESTER_TOO_FAR,
+        Some(n) => {
+            let v = n.trunc() as i64;
+            if v < 0 {
+                DEFAULT_HARVESTER_TOO_FAR
+            } else if v > i64::from(MAX_HARVESTER_TOO_FAR) {
+                MAX_HARVESTER_TOO_FAR
+            } else {
+                v as u32
+            }
+        }
+    }
+}
+
+fn parse_chrono_harv_too_far(lookup: &SectionIndex<'_>) -> u32 {
+    match parse_number(
+        lookup
+            .value("General", "ChronoHarvTooFarDistance")
+            .unwrap_or(""),
+    ) {
+        None => DEFAULT_CHRONO_HARV_TOO_FAR,
+        Some(n) => {
+            let v = n.trunc() as i64;
+            if v < 0 {
+                DEFAULT_CHRONO_HARV_TOO_FAR
+            } else if v > i64::from(MAX_CHRONO_HARV_TOO_FAR) {
+                MAX_CHRONO_HARV_TOO_FAR
+            } else {
+                v as u32
+            }
+        }
+    }
+}
+
+fn parse_base_units(lookup: &SectionIndex<'_>) -> Vec<String> {
+    let list = parse_list(lookup.value("General", "BaseUnit").unwrap_or(""));
+    if list.is_empty() {
+        default_base_units()
+    } else {
+        list
+    }
+}
+
+fn parse_difficulty_triple(raw: Option<&str>, defaults: [u32; 3]) -> [u32; 3] {
+    let Some(raw) = raw else {
+        return defaults;
+    };
+    let mut out = [0u32; 3];
+    let mut i = 0usize;
+    for part in raw.split(',') {
+        if i >= 3 {
+            break;
+        }
+        let trimmed = part.trim();
+        out[i] = match parse_number(trimmed) {
+            Some(n) if n.is_finite() && n >= 0.0 => {
+                let v = n.trunc() as i64;
+                if v > i64::from(u32::MAX) {
+                    u32::MAX
+                } else {
+                    v as u32
+                }
+            }
+            _ => 0,
+        };
+        i += 1;
+    }
+    // Key present with a short list → remaining slots stay 0 (not defaults).
+    out
+}
+
+fn parse_repair(lookup: &SectionIndex<'_>) -> RepairGlobals {
+    let mut r = RepairGlobals::default();
+    r.self_heal_infantry_frames = trunc_u32_clamped(
+        lookup
+            .value("General", "SelfHealInfantryFrames")
+            .unwrap_or(""),
+        1000,
+        1_000_000,
+    );
+    r.self_heal_infantry_amount = trunc_i32_clamped(
+        lookup
+            .value("General", "SelfHealInfantryAmount")
+            .unwrap_or(""),
+        1,
+        10_000,
+    );
+    r.self_heal_unit_frames = trunc_u32_clamped(
+        lookup
+            .value("General", "SelfHealUnitFrames")
+            .unwrap_or(""),
+        1000,
+        1_000_000,
+    );
+    r.self_heal_unit_amount = trunc_i32_clamped(
+        lookup
+            .value("General", "SelfHealUnitAmount")
+            .unwrap_or(""),
+        1,
+        10_000,
+    );
+    r.repair_percent_1000 = parse_millipercent_u16(
+        lookup.value("General", "RepairPercent").unwrap_or(""),
+        0,
+        1000,
+    );
+    r.repair_step =
+        parse_u16_clamped(lookup.value("General", "RepairStep").unwrap_or("")).unwrap_or(0);
+    r.u_repair_ticks =
+        parse_nonneg_minutes_ticks_900(lookup.value("General", "URepairRate").unwrap_or(""))
+            .unwrap_or(0);
+    r.i_repair_ticks =
+        parse_nonneg_minutes_ticks_900(lookup.value("General", "IRepairRate").unwrap_or(""))
+            .unwrap_or(0);
+    r.i_repair_step =
+        parse_u16_clamped(lookup.value("General", "IRepairStep").unwrap_or("")).unwrap_or(0);
+    r
+}
+
+fn parse_veteran(lookup: &SectionIndex<'_>) -> VeteranGlobals {
+    let mut v = VeteranGlobals::default();
+    v.ratio_q16 = parse_q16(lookup.value("General", "VeteranRatio").unwrap_or(""), 3 * Q16);
+    v.combat_q16 = parse_q16(lookup.value("General", "VeteranCombat").unwrap_or(""), Q16);
+    v.speed_q16 = parse_q16(lookup.value("General", "VeteranSpeed").unwrap_or(""), Q16);
+    v.sight_q16 = parse_q16(lookup.value("General", "VeteranSight").unwrap_or(""), Q16).max(Q16);
+    v.armor_q16 = parse_q16(lookup.value("General", "VeteranArmor").unwrap_or(""), Q16);
+    v.rof_q16 = parse_q16(lookup.value("General", "VeteranROF").unwrap_or(""), Q16);
+    v.cap = parse_u16_clamped(lookup.value("General", "VeteranCap").unwrap_or("2"))
+        .unwrap_or(2)
+        .min(8) as u8;
+    v.initial_veteran =
+        parse_bool(lookup.value("General", "InitialVeteran").unwrap_or(""), false);
+    v
+}
+
+fn parse_combat(lookup: &SectionIndex<'_>) -> CombatGlobals {
+    let mut c = CombatGlobals::default();
+    c.c4_delay_ticks =
+        parse_nonneg_minutes_ticks_900(lookup.value("CombatDamage", "C4Delay").unwrap_or(""))
+            .unwrap_or(0);
+    c.c4_warhead = clamp_name(lookup.value("CombatDamage", "C4Warhead").unwrap_or("").trim());
+    c.occupy_weapon_range_cells = parse_i32_floor(
+        lookup
+            .value("CombatDamage", "OccupyWeaponRange")
+            .unwrap_or(""),
+    )
+    .unwrap_or(DEFAULT_OCCUPY_RANGE_CELLS)
+    .max(0);
+    c.occupy_damage_1000 = parse_millipercent_u16(
+        lookup
+            .value("CombatDamage", "OccupyDamageMultiplier")
+            .unwrap_or(""),
+        1000,
+        u16::MAX,
+    );
+    c.occupy_rof_1000 = parse_millipercent_u16(
+        lookup
+            .value("CombatDamage", "OccupyROFMultiplier")
+            .unwrap_or(""),
+        1000,
+        u16::MAX,
+    )
+    .max(1);
+    c.open_topped_damage_1000 = parse_millipercent_u16(
+        lookup
+            .value("CombatDamage", "OpenToppedDamageMultiplier")
+            .unwrap_or(""),
+        1000,
+        u16::MAX,
+    );
+    c.open_topped_range_bonus_cells = parse_i32_floor(
+        lookup
+            .value("CombatDamage", "OpenToppedRangeBonus")
+            .unwrap_or(""),
+    )
+    .unwrap_or(0)
+    .max(0);
+    c.bunker_damage_1000 = parse_millipercent_u16(
+        lookup
+            .value("CombatDamage", "BunkerDamageMultiplier")
+            .unwrap_or(""),
+        1000,
+        u16::MAX,
+    );
+    c.bunker_rof_1000 = parse_millipercent_u16(
+        lookup
+            .value("CombatDamage", "BunkerROFMultiplier")
+            .unwrap_or(""),
+        1000,
+        u16::MAX,
+    )
+    .max(1);
+    c.bunker_range_bonus_cells = parse_i32_floor(
+        lookup
+            .value("CombatDamage", "BunkerWeaponRangeBonus")
+            .unwrap_or(""),
+    )
+    .unwrap_or(0)
+    .max(0);
+    c.iron_curtain_frames = trunc_u32_clamped(
+        lookup
+            .value("CombatDamage", "IronCurtainDuration")
+            .unwrap_or(""),
+        0,
+        1_000_000,
+    );
+    let force = trunc_u32_clamped(
+        lookup
+            .value("CombatDamage", "ForceShieldDuration")
+            .unwrap_or(""),
+        0,
+        1_000_000,
+    );
+    c.force_shield_frames = if force > 0 {
+        force
+    } else {
+        c.iron_curtain_frames
+    };
+    c.drain_money_frame_delay = trunc_u32_clamped(
+        lookup
+            .value("CombatDamage", "DrainMoneyFrameDelay")
+            .unwrap_or(""),
+        0,
+        1_000_000,
+    );
+    c.drain_money_amount = trunc_u32_clamped(
+        lookup
+            .value("CombatDamage", "DrainMoneyAmount")
+            .unwrap_or(""),
+        0,
+        1_000_000_000,
+    );
+    c.mind_control_attack_line_frames = parse_u16_clamped(
+        lookup
+            .value("CombatDamage", "MindControlAttackLineFrames")
+            .unwrap_or("20"),
+    )
+    .unwrap_or(20);
+    c.ivan_damage =
+        parse_i32_floor(lookup.value("CombatDamage", "IvanDamage").unwrap_or("")).unwrap_or(0);
+    c.ivan_timed_delay = trunc_u32_clamped(
+        lookup
+            .value("CombatDamage", "IvanTimedDelay")
+            .unwrap_or(""),
+        0,
+        1_000_000,
+    );
+    c.ivan_warhead =
+        clamp_name(lookup.value("CombatDamage", "IvanWarhead").unwrap_or("").trim());
+    c.death_weapon =
+        clamp_name(lookup.value("CombatDamage", "DeathWeapon").unwrap_or("").trim());
+    c.crush_warhead =
+        clamp_name(lookup.value("CombatDamage", "CrushWarhead").unwrap_or("").trim());
+    c.psychic_reveal_radius = parse_u16_clamped(
+        lookup
+            .value("CombatDamage", "PsychicRevealRadius")
+            .unwrap_or(""),
+    )
+    .unwrap_or(0);
+    c
+}
+
+fn parse_engineer(lookup: &SectionIndex<'_>) -> EngineerGlobals {
+    let mut e = EngineerGlobals::default();
+    e.capture_level_1000 = parse_millipercent_u16(
+        lookup
+            .value("General", "EngineerCaptureLevel")
+            .unwrap_or(""),
+        250,
+        1000,
+    );
+    e.capture_delay = parse_u16_clamped(
+        lookup
+            .value("General", "EngineerCaptureDelay")
+            .unwrap_or("12"),
+    )
+    .unwrap_or(12);
+    e.damage_1000 = parse_millipercent_u16(
+        lookup.value("General", "EngineerDamage").unwrap_or(""),
+        437,
+        1000,
+    );
+    e.always_capture_tech = parse_bool(
+        lookup
+            .value("General", "EngineerAlwaysCaptureTech")
+            .unwrap_or("yes"),
+        true,
+    );
+    e.tech_secure_time = parse_u16_clamped(
+        lookup
+            .value("General", "EngineerTechSecureTime")
+            .unwrap_or("4"),
+    )
+    .unwrap_or(4);
+    e
+}
+
+fn parse_slave_miner(lookup: &SectionIndex<'_>) -> SlaveMinerGlobals {
+    let mut s = SlaveMinerGlobals::default();
+    s.short_scan = parse_u16_clamped(
+        lookup
+            .value("General", "SlaveMinerShortScan")
+            .unwrap_or("8"),
+    )
+    .unwrap_or(8);
+    s.slave_scan = parse_u16_clamped(
+        lookup
+            .value("General", "SlaveMinerSlaveScan")
+            .unwrap_or("14"),
+    )
+    .unwrap_or(14);
+    s.long_scan = parse_u16_clamped(
+        lookup
+            .value("General", "SlaveMinerLongScan")
+            .unwrap_or("48"),
+    )
+    .unwrap_or(48);
+    s.scan_correction = parse_u16_clamped(
+        lookup
+            .value("General", "SlaveMinerScanCorrection")
+            .unwrap_or("3"),
+    )
+    .unwrap_or(3);
+    s.kick_frame_delay = parse_u16_clamped(
+        lookup
+            .value("General", "SlaveMinerKickFrameDelay")
+            .unwrap_or("150"),
+    )
+    .unwrap_or(150);
+    s
+}
+
+fn parse_paradrop(lookup: &SectionIndex<'_>) -> ParadropGlobals {
+    let mut p = ParadropGlobals::default();
+    p.ally = parse_paradrop_squad(
+        lookup.value("General", "AllyParaDropInf").unwrap_or(""),
+        lookup.value("General", "AllyParaDropNum").unwrap_or(""),
+    );
+    p.amer = parse_paradrop_squad(
+        lookup.value("General", "AmerParaDropInf").unwrap_or(""),
+        lookup.value("General", "AmerParaDropNum").unwrap_or(""),
+    );
+    p.sov = parse_paradrop_squad(
+        lookup.value("General", "SovParaDropInf").unwrap_or(""),
+        lookup.value("General", "SovParaDropNum").unwrap_or(""),
+    );
+    p.yuri = parse_paradrop_squad(
+        lookup.value("General", "YuriParaDropInf").unwrap_or(""),
+        lookup.value("General", "YuriParaDropNum").unwrap_or(""),
+    );
+    let plane = clamp_name(lookup.value("General", "ParadropPlane").unwrap_or("").trim());
+    p.plane = if plane.is_empty() {
+        "PDPLANE".to_string()
+    } else {
+        plane
+    };
+    p.radius_cells =
+        parse_u16_clamped(lookup.value("General", "ParadropRadius").unwrap_or("")).unwrap_or(0);
+    p
+}
+
+fn parse_paradrop_squad(inf_raw: &str, num_raw: &str) -> Vec<ParadropEntry> {
+    let infs = parse_list(inf_raw);
+    let mut nums = Vec::new();
+    for part in num_raw.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let n = match parse_number(trimmed) {
+            Some(v) if v.is_finite() => {
+                let t = v.trunc() as i64;
+                if t <= 0 {
+                    0
+                } else if t > i64::from(u16::MAX) {
+                    u16::MAX
+                } else {
+                    t as u16
+                }
+            }
+            _ => 0,
+        };
+        nums.push(n);
+    }
+    let mut out = Vec::new();
+    for (inf, &count) in infs.iter().zip(nums.iter()) {
+        if count == 0 {
+            continue;
+        }
+        out.push(ParadropEntry {
+            infantry: inf.clone(),
+            count,
+        });
+    }
+    out
+}
+
+fn parse_prism(lookup: &SectionIndex<'_>) -> PrismGlobals {
+    PrismGlobals {
+        type_id: clamp_name(lookup.value("General", "PrismType").unwrap_or("").trim()),
+        support_height: parse_u16_clamped(
+            lookup.value("General", "PrismSupportHeight").unwrap_or(""),
+        )
+        .unwrap_or(0),
+        support_max: parse_u16_clamped(lookup.value("General", "PrismSupportMax").unwrap_or(""))
+            .unwrap_or(0),
+        support_modifier_1000: parse_millipercent_u16(
+            lookup
+                .value("General", "PrismSupportModifier")
+                .unwrap_or(""),
+            1000,
+            u16::MAX,
+        ),
+    }
+}
+
+fn parse_hover(lookup: &SectionIndex<'_>) -> HoverGlobals {
+    HoverGlobals {
+        height_q16: parse_q16(lookup.value("General", "HoverHeight").unwrap_or(""), 0),
+        dampen_q16: parse_q16(lookup.value("General", "HoverDampen").unwrap_or(""), 0),
+        bob_q16: parse_q16(lookup.value("General", "HoverBob").unwrap_or(""), 0),
+        boost_q16: parse_q16(lookup.value("General", "HoverBoost").unwrap_or(""), 0),
+        acceleration_q16: parse_q16(
+            lookup.value("General", "HoverAcceleration").unwrap_or(""),
+            0,
+        ),
+        brake_q16: parse_q16(lookup.value("General", "HoverBrake").unwrap_or(""), 0),
+    }
+}
+
+fn parse_crew(lookup: &SectionIndex<'_>) -> CrewGlobals {
+    CrewGlobals {
+        allied_crew: clamp_name(lookup.value("General", "AlliedCrew").unwrap_or("").trim()),
+        soviet_crew: clamp_name(lookup.value("General", "SovietCrew").unwrap_or("").trim()),
+        third_crew: clamp_name(lookup.value("General", "ThirdCrew").unwrap_or("").trim()),
+        allied_survivor_divisor: parse_u16_clamped(
+            lookup
+                .value("General", "AlliedSurvivorDivisor")
+                .unwrap_or(""),
+        )
+        .unwrap_or(0),
+        soviet_survivor_divisor: parse_u16_clamped(
+            lookup
+                .value("General", "SovietSurvivorDivisor")
+                .unwrap_or(""),
+        )
+        .unwrap_or(0),
+        third_survivor_divisor: parse_u16_clamped(
+            lookup
+                .value("General", "ThirdSurvivorDivisor")
+                .unwrap_or(""),
+        )
+        .unwrap_or(0),
+        crew_escape: parse_u16_clamped(lookup.value("General", "CrewEscape").unwrap_or(""))
+            .unwrap_or(0),
+        survivor_rate_1000: parse_millipercent_u16(
+            lookup.value("General", "SurvivorRate").unwrap_or(""),
+            0,
+            1000,
+        ),
+    }
+}
+
+fn parse_threat(lookup: &SectionIndex<'_>) -> ThreatGlobals {
+    ThreatGlobals {
+        my_effectiveness_q16: parse_q16(
+            lookup
+                .value("General", "MyEffectivenessCoefficientDefault")
+                .unwrap_or(""),
+            0,
+        ),
+        target_effectiveness_q16: parse_q16(
+            lookup
+                .value("General", "TargetEffectivenessCoefficientDefault")
+                .unwrap_or(""),
+            0,
+        ),
+        target_special_threat_q16: parse_q16(
+            lookup
+                .value("General", "TargetSpecialThreatCoefficientDefault")
+                .unwrap_or(""),
+            0,
+        ),
+        target_strength_q16: parse_q16(
+            lookup
+                .value("General", "TargetStrengthCoefficientDefault")
+                .unwrap_or(""),
+            0,
+        ),
+        target_distance_q16: parse_q16(
+            lookup
+                .value("General", "TargetDistanceCoefficientDefault")
+                .unwrap_or(""),
+            0,
+        ),
+        enemy_house_bonus_q16: parse_q16(
+            lookup.value("General", "EnemyHouseThreatBonus").unwrap_or(""),
+            0,
+        ),
+    }
+}
+
+fn parse_lightning(lookup: &SectionIndex<'_>) -> LightningGlobals {
+    LightningGlobals {
+        deferment: parse_u16_clamped(
+            lookup.value("General", "LightningDeferment").unwrap_or(""),
+        )
+        .unwrap_or(0),
+        damage: parse_i32_floor(lookup.value("General", "LightningDamage").unwrap_or(""))
+            .unwrap_or(0),
+        duration: parse_u16_clamped(
+            lookup
+                .value("General", "LightningStormDuration")
+                .unwrap_or(""),
+        )
+        .unwrap_or(0),
+        warhead: clamp_name(lookup.value("General", "LightningWarhead").unwrap_or("").trim()),
+        hit_delay: parse_u16_clamped(
+            lookup.value("General", "LightningHitDelay").unwrap_or(""),
+        )
+        .unwrap_or(0),
+        scatter_delay: parse_u16_clamped(
+            lookup
+                .value("General", "LightningScatterDelay")
+                .unwrap_or(""),
+        )
+        .unwrap_or(0),
+        cell_spread: parse_u16_clamped(
+            lookup.value("General", "LightningCellSpread").unwrap_or(""),
+        )
+        .unwrap_or(0),
+        separation: parse_u16_clamped(
+            lookup.value("General", "LightningSeparation").unwrap_or(""),
+        )
+        .unwrap_or(0),
+    }
+}
+
+fn parse_radar(lookup: &SectionIndex<'_>) -> RadarGlobals {
+    RadarGlobals {
+        suppression_distances: parse_u16_list(
+            lookup
+                .value("General", "RadarEventSuppressionDistances")
+                .unwrap_or(""),
+        ),
+        visibility_durations: parse_u16_list(
+            lookup
+                .value("General", "RadarEventVisibilityDurations")
+                .unwrap_or(""),
+        ),
+        durations: parse_u16_list(lookup.value("General", "RadarEventDurations").unwrap_or("")),
+        flash_frame_time: parse_u16_clamped(
+            lookup.value("General", "FlashFrameTime").unwrap_or(""),
+        )
+        .unwrap_or(0),
+        combat_flash_time: parse_u16_clamped(
+            lookup
+                .value("General", "RadarCombatFlashTime")
+                .unwrap_or(""),
+        )
+        .unwrap_or(0),
+        event_min_radius_q16: parse_q16(
+            lookup.value("General", "RadarEventMinRadius").unwrap_or(""),
+            0,
+        ),
+        event_speed_q16: parse_q16(lookup.value("General", "RadarEventSpeed").unwrap_or(""), 0),
+        event_rotation_speed_q16: parse_q16(
+            lookup
+                .value("General", "RadarEventRotationSpeed")
+                .unwrap_or(""),
+            0,
+        ),
+        event_color_speed_q16: parse_q16(
+            lookup
+                .value("General", "RadarEventColorSpeed")
+                .unwrap_or(""),
+            0,
+        ),
+    }
+}
+
+fn parse_audio_visual(lookup: &SectionIndex<'_>) -> AudioVisualGlobals {
+    let mut av = AudioVisualGlobals::default();
+    // AllyReveal / Ambient* live under [AudioVisual]; fall back to [General] keys.
+    av.ally_reveal = parse_bool(
+        lookup
+            .value("AudioVisual", "AllyReveal")
+            .or_else(|| lookup.value("General", "AllyReveal"))
+            .unwrap_or(""),
+        false,
+    );
+    let rate = parse_milli_scale(
+        lookup
+            .value("AudioVisual", "AmbientChangeRate")
+            .or_else(|| lookup.value("General", "AmbientChangeRate"))
+            .unwrap_or(""),
+        100,
+    );
+    let step = parse_milli_scale(
+        lookup
+            .value("AudioVisual", "AmbientChangeStep")
+            .or_else(|| lookup.value("General", "AmbientChangeStep"))
+            .unwrap_or(""),
+        10,
+    );
+    av.ambient_change_rate_1000 = rate.max(1);
+    av.ambient_change_step_1000 = step.max(1);
+    av
+}
+
+fn parse_mineral(lookup: &SectionIndex<'_>) -> MineralGlobals {
+    let mut m = MineralGlobals::default();
+    m.tiberium_grows = parse_bool(
+        lookup.value("General", "TiberiumGrows").unwrap_or("yes"),
+        true,
+    );
+    m.tiberium_spreads = parse_bool(
+        lookup.value("General", "TiberiumSpreads").unwrap_or("yes"),
+        true,
+    );
+    m.growth_rate_ticks =
+        parse_nonneg_minutes_ticks_900(lookup.value("General", "GrowthRate").unwrap_or(""))
+            .unwrap_or(0);
+    // Riparius.Growth is the classic per-type pulse; fall back to GrowthRate ticks, then 300.
+    let riparius = trunc_u32_clamped(
+        lookup.value("Riparius", "Growth").unwrap_or(""),
+        0,
+        1_000_000,
+    );
+    m.pulse_ticks = if riparius > 0 {
+        riparius
+    } else if m.growth_rate_ticks > 0 {
+        m.growth_rate_ticks
+    } else {
+        DEFAULT_MINERAL_PULSE_TICKS
+    };
+    m
+}
+
+/// `[Radiation]` → milliscale factors (0.2 → 200) and delay / cap knobs.
+pub(super) fn parse_radiation(lookup: &SectionIndex<'_>) -> RadiationGlobals {
+    let mut r = RadiationGlobals::default();
+    if let Some(raw) = lookup.value("Radiation", "RadColor") {
+        let mut parts = raw.split(',').map(|s| s.trim().parse::<u8>().ok());
+        if let (Some(Some(red)), Some(Some(green)), Some(Some(blue)), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        {
+            r.color = [red, green, blue];
+        }
+    }
+    r.duration_multiple = parse_u16_clamped(
+        lookup
+            .value("Radiation", "RadDurationMultiple")
+            .unwrap_or(""),
+    )
+    .unwrap_or(r.duration_multiple)
+    .max(1);
+    r.application_delay = parse_u16_clamped(
+        lookup
+            .value("Radiation", "RadApplicationDelay")
+            .unwrap_or(""),
+    )
+    .unwrap_or(r.application_delay);
+    r.level_max = parse_u16_clamped(lookup.value("Radiation", "RadLevelMax").unwrap_or(""))
+        .unwrap_or(r.level_max);
+    r.level_delay = parse_u16_clamped(lookup.value("Radiation", "RadLevelDelay").unwrap_or(""))
+        .unwrap_or(r.level_delay);
+    r.light_delay = parse_u16_clamped(lookup.value("Radiation", "RadLightDelay").unwrap_or(""))
+        .unwrap_or(r.light_delay);
+    r.level_factor_1000 = parse_factor_1000(
+        lookup.value("Radiation", "RadLevelFactor").unwrap_or(""),
+        r.level_factor_1000,
+    );
+    r.light_factor_1000 = parse_factor_1000(
+        lookup.value("Radiation", "RadLightFactor").unwrap_or(""),
+        r.light_factor_1000,
+    );
+    r.tint_factor_1000 = parse_factor_1000(
+        lookup.value("Radiation", "RadTintFactor").unwrap_or(""),
+        r.tint_factor_1000,
+    );
+    r.site_warhead = clamp_name(
+        lookup
+            .value("Radiation", "RadSiteWarhead")
+            .unwrap_or("")
+            .trim(),
+    );
+    r
+}
+
+/// Float factor → milliscale u16 (1.0 → 1000, 0.2 → 200). Empty → `default`.
+fn parse_factor_1000(raw: &str, default: u16) -> u16 {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return default;
+    }
+    match parse_number(trimmed) {
+        Some(n) if n.is_finite() && n > 0.0 => {
+            let v = (n * 1000.0).trunc() as i64;
+            v.clamp(1, i64::from(u16::MAX)) as u16
+        }
+        Some(n) if n.is_finite() && n <= 0.0 => 0,
+        _ => default,
+    }
+}
+
+fn parse_mutation(lookup: &SectionIndex<'_>) -> MutationGlobals {
+    let anim = parse_list(lookup.value("General", "AnimToInfantry").unwrap_or(""));
+    let brute = anim
+        .first()
+        .cloned()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "BRUTE".to_string());
+    let duration = trunc_u32_clamped(
+        lookup
+            .value("General", "MutationDuration")
+            .unwrap_or(""),
+        DEFAULT_MUTATION_DURATION_TICKS,
+        1_000_000,
+    )
+    .max(1);
+    MutationGlobals {
+        anim_to_infantry: anim,
+        brute,
+        mutate_explosion: parse_bool(
+            lookup.value("General", "MutateExplosion").unwrap_or(""),
+            false,
+        ),
+        duration_ticks: duration,
+    }
+}
+
+/// Float / percent → milliscale u16 (1.0 → 1000). Empty → `default`.
+fn parse_milli_scale(raw: &str, default: u16) -> u16 {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return default;
+    }
+    match parse_number(trimmed) {
+        Some(n) if n.is_finite() && n >= 0.0 => {
+            let v = (n * 1000.0).trunc() as i64;
+            v.clamp(0, i64::from(u16::MAX)) as u16
+        }
+        _ => default,
+    }
+}
+
+fn parse_u16_list(raw: &str) -> Vec<u16> {
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if out.len() >= 64 {
+            break;
+        }
+        if let Some(v) = parse_u16_clamped(trimmed) {
+            out.push(v);
+        }
+    }
+    out
+}
+
+fn parse_q16(raw: &str, default: i64) -> i64 {
+    match parse_number(raw) {
+        Some(n) if n.is_finite() => {
+            let scaled = n * 65536.0;
+            if !scaled.is_finite() {
+                default
+            } else {
+                scaled.trunc() as i64
+            }
+        }
+        _ => default,
+    }
+}
+
+fn parse_millipercent_u16(raw: &str, default: u16, max: u16) -> u16 {
+    match parse_millipercent(raw) {
+        Some(v) if v >= 0 => v.min(i32::from(max)) as u16,
+        Some(_) => 0,
+        None => {
+            if raw.trim().is_empty() {
+                default
+            } else {
+                default
+            }
+        }
+    }
+}
+
+fn trunc_u32_clamped(raw: &str, default: u32, max: u32) -> u32 {
+    match parse_number(raw) {
+        None => default,
+        Some(n) if !n.is_finite() => default,
+        Some(n) => {
+            let v = n.trunc() as i64;
+            if v < 0 {
+                default
+            } else if v > i64::from(max) {
+                max
+            } else {
+                v as u32
+            }
+        }
+    }
+}
+
+fn trunc_i32_clamped(raw: &str, default: i32, max: i32) -> i32 {
+    match parse_number(raw) {
+        None => default,
+        Some(n) if !n.is_finite() => default,
+        Some(n) => {
+            let v = n.trunc() as i64;
+            v.clamp(0, i64::from(max)) as i32
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Rules, Sections};
+    use super::{General, PrereqCategory};
+
+    fn sections(entries: &[(&str, &[(&str, &str)])]) -> Sections {
+        let mut map = Sections::new();
+        for (name, pairs) in entries {
+            map.insert(
+                (*name).to_string(),
+                pairs
+                    .iter()
+                    .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                    .collect(),
+            );
+        }
+        map
+    }
+
+    #[test]
+    fn general_defaults_and_custom_knobs() {
+        let empty = General::new(&super::super::SectionIndex::build(&Sections::new()));
+        assert_eq!(empty.queue_capacity, 30);
+        assert_eq!(empty.harvester_too_far, 5);
+        assert_eq!(empty.repair.self_heal_infantry_frames, 1000);
+        assert_eq!(empty.veteran.cap, 2);
+        assert_eq!(empty.combat.occupy_weapon_range_cells, 5);
+        assert_eq!(empty.engineer.capture_level_1000, 250);
+        assert_eq!(empty.slave_miner.short_scan, 8);
+        assert_eq!(
+            empty.multiplayer_aicm,
+            [0, 0, 0],
+            "missing MultiplayerAICM must not invent a fixed subsidy"
+        );
+
+        let rules = Rules::new(&sections(&[
+            (
+                "General",
+                &[
+                    ("MaximumQueuedObjects", "4"),
+                    ("HarvesterTooFarDistance", "12"),
+                    ("RefundPercent", "50%"),
+                    ("SelfHealInfantryFrames", "200"),
+                    ("SelfHealInfantryAmount", "3"),
+                    ("PrerequisitePower", "GAPOWR,NAPOWR"),
+                    ("EngineerCaptureLevel", "0.5"),
+                    ("PurifierBonus", "0.3"),
+                    ("VeteranRatio", "2"),
+                    ("CloakingStages", "5"),
+                    ("AllyParaDropInf", "E1,E2"),
+                    ("AllyParaDropNum", "5,3"),
+                    ("ParadropPlane", "CPLANE"),
+                    ("PrismType", "ATESLA"),
+                    ("PrismSupportModifier", "1.5"),
+                    ("AlliedCrew", "E1"),
+                    ("LightningDamage", "250"),
+                    ("LightningWarhead", "AP"),
+                    ("HoverHeight", "0.5"),
+                    ("MyEffectivenessCoefficientDefault", "1"),
+                    ("RadarEventSuppressionDistances", "8,8,8"),
+                    ("FlashFrameTime", "7"),
+                    ("MultiplayerAICM", "400,0,0"),
+                ],
+            ),
+            (
+                "CombatDamage",
+                &[
+                    ("OccupyWeaponRange", "7"),
+                    ("BunkerDamageMultiplier", "1.5"),
+                    ("IvanDamage", "100"),
+                ],
+            ),
+        ]));
+        let g = &rules.general;
+        assert_eq!(g.queue_capacity, 5);
+        assert_eq!(g.harvester_too_far, 12);
+        assert_eq!(g.refund_percent_1000, 500);
+        assert_eq!(
+            g.multiplayer_aicm,
+            [400, 0, 0],
+            "explicit MultiplayerAICM hard/medium/easy percents"
+        );
+        assert_eq!(g.repair.self_heal_infantry_frames, 200);
+        assert_eq!(g.repair.self_heal_infantry_amount, 3);
+        assert_eq!(g.prereq_list(PrereqCategory::Power), &["GAPOWR", "NAPOWR"]);
+        assert_eq!(g.engineer.capture_level_1000, 500);
+        assert_eq!(g.purifier_bonus_1000, 300);
+        assert_eq!(g.veteran.ratio_q16, 2 * (1 << 16));
+        assert_eq!(g.cloaking_stages, 5);
+        assert_eq!(g.combat.occupy_weapon_range_cells, 7);
+        assert_eq!(g.combat.bunker_damage_1000, 1500);
+        assert_eq!(g.combat.ivan_damage, 100);
+        assert_eq!(g.paradrop.plane, "CPLANE");
+        assert_eq!(g.paradrop.ally.len(), 2);
+        assert_eq!(g.paradrop.ally[0].infantry, "E1");
+        assert_eq!(g.paradrop.ally[0].count, 5);
+        assert_eq!(g.prism.type_id, "ATESLA");
+        assert_eq!(g.prism.support_modifier_1000, 1500);
+        assert_eq!(g.crew.allied_crew, "E1");
+        assert_eq!(g.lightning.damage, 250);
+        assert_eq!(g.lightning.warhead, "AP");
+        assert_eq!(g.hover.height_q16, (1 << 16) / 2);
+        assert_eq!(g.threat.my_effectiveness_q16, 1 << 16);
+        assert_eq!(g.radar.suppression_distances, [8, 8, 8]);
+        assert_eq!(g.radar.flash_frame_time, 7);
+        // Flat Rules mirrors stay aligned.
+        assert_eq!(rules.queue_capacity, g.queue_capacity);
+        assert_eq!(rules.harvester_too_far, g.harvester_too_far);
+    }
+
+    #[test]
+    fn multiplayer_aicm_short_list_zero_fills() {
+        let rules = Rules::new(&sections(&[(
+            "General",
+            &[("MultiplayerAICM", "25")],
+        )]));
+        assert_eq!(rules.general.multiplayer_aicm, [25, 0, 0]);
+    }
+
+    #[test]
+    fn radiation_globals_preserve_fractional_level_factor() {
+        let rules = Rules::new(&sections(&[(
+            "Radiation",
+            &[
+                ("RadLevelFactor", "0.2"),
+                ("RadLightFactor", "0.5"),
+                ("RadTintFactor", "1.5"),
+                ("RadColor", "17, 190, 224"),
+                ("RadDurationMultiple", "3"),
+                ("RadApplicationDelay", "12"),
+                ("RadSiteWarhead", "RadSite"),
+            ],
+        )]));
+        let g = &rules.general.radiation;
+        assert_eq!(g.color, [17, 190, 224]);
+        assert_eq!(g.level_factor_1000, 200);
+        assert_eq!(g.light_factor_1000, 500);
+        assert_eq!(g.tint_factor_1000, 1500);
+        assert_eq!(g.duration_multiple, 3);
+        assert_eq!(g.application_delay, 12);
+        assert_eq!(g.site_warhead, "RadSite");
+        let sim = g.to_rules();
+        assert_eq!(sim.level_factor, 200);
+        assert_eq!(rules.radiation.level_factor, 200);
+    }
+
+    #[test]
+    fn mutation_mineral_and_audio_visual_globals() {
+        let rules = Rules::new(&sections(&[
+            (
+                "General",
+                &[
+                    ("AnimToInfantry", "BRUTE,YBRUTE"),
+                    ("MutateExplosion", "yes"),
+                    ("MutationDuration", "30"),
+                    ("GrowthRate", "5"),
+                    ("TiberiumGrows", "no"),
+                    ("TiberiumSpreads", "yes"),
+                ],
+            ),
+            (
+                "AudioVisual",
+                &[
+                    ("AllyReveal", "yes"),
+                    ("AmbientChangeRate", "0.2"),
+                    ("AmbientChangeStep", "0.5"),
+                ],
+            ),
+            ("Riparius", &[("Growth", "2200"), ("Value", "25")]),
+        ]));
+        let g = &rules.general;
+        assert_eq!(g.mutation.brute, "BRUTE");
+        assert_eq!(g.mutation.anim_to_infantry, ["BRUTE", "YBRUTE"]);
+        assert!(g.mutation.mutate_explosion);
+        assert_eq!(g.mutation.duration_ticks, 30);
+        assert_eq!(rules.mutation_duration(), 30);
+        assert_eq!(rules.mutation_infantry(), "BRUTE");
+        assert!(!g.mineral.tiberium_grows);
+        assert!(g.mineral.tiberium_spreads);
+        assert_eq!(g.mineral.pulse_ticks, 2200);
+        assert_eq!(rules.mineral_growth_interval(), 2200);
+        assert!(g.audio_visual.ally_reveal);
+        assert!(rules.intel_share());
+        assert_eq!(g.audio_visual.ambient_change_rate_1000, 200);
+        assert_eq!(g.audio_visual.ambient_change_step_1000, 500);
+        assert_eq!(rules.ambient_change(), (200, 500));
+    }
+}

@@ -1,13 +1,18 @@
-//! Script building-target selection for TeamType actions 46/47/53/54/58/59.
+//! Script building / follow / scout target selection for TeamType actions
+//! 10/46/47/48/53/54/58/59.
 //! Preference and BuildingTypes ordinal are packed in `param` for typed picks;
-//! gather/waypoint lines ignore type preference and use nearest / footprint cover.
+//! gather/scout/waypoint lines ignore type preference and use nearest / footprint cover.
+//! FollowFriendlies / Scout are invoked per-member by the team interpreter so each
+//! unit receives its own destination; gather / move-building stay team-anchored.
 
 use std::collections::HashMap;
 
 use rera21_sim::battle::{Battle, KIND_BASE, SIDE_ALLY, SIDE_ENEMY, SIDE_NEUTRAL, SIDE_PLAYER};
 
+const ACT_FOLLOW_FRIENDLIES: u32 = 10;
 const ACT_ATTACK_ENEMY_BUILDING: u32 = 46;
 const ACT_MOVE_TO_ENEMY_BUILDING: u32 = 47;
+const ACT_SCOUT: u32 = 48;
 const ACT_GATHER_AT_ENEMY: u32 = 53;
 const ACT_GATHER_AT_BASE: u32 = 54;
 const ACT_MOVE_TO_OWN_BUILDING: u32 = 58;
@@ -25,7 +30,8 @@ enum Pool {
     Own,
 }
 
-/// Pick a script building objective: `(id, x, y)` or `None` when nothing matches.
+/// Pick a script building / follow / scout objective: `(id, x, y)` or `None` when nothing matches.
+/// `owners` maps unit id → house pop index for FollowFriendlies same-House picks; empty → side only.
 pub(super) fn choose(
     battle: &Battle,
     side: u8,
@@ -35,16 +41,80 @@ pub(super) fn choose(
     waypoints: &HashMap<u32, (i32, i32)>,
     ordinals: &HashMap<u32, usize>,
 ) -> Option<(u32, i32, i32)> {
+    choose_with_owners(
+        battle, side, members, kind, param, waypoints, ordinals, None,
+    )
+}
+
+/// Same as [`choose`], with optional house ownership for FollowFriendlies (10).
+pub(super) fn choose_with_owners(
+    battle: &Battle,
+    side: u8,
+    members: &[u32],
+    kind: u32,
+    param: i32,
+    waypoints: &HashMap<u32, (i32, i32)>,
+    ordinals: &HashMap<u32, usize>,
+    owners: Option<&HashMap<u32, usize>>,
+) -> Option<(u32, i32, i32)> {
     match kind {
+        ACT_FOLLOW_FRIENDLIES => pick_follow_friendly(battle, side, members, owners),
         ACT_ATTACK_ENEMY_BUILDING | ACT_MOVE_TO_ENEMY_BUILDING => {
             pick_typed(battle, side, members, param, ordinals, Pool::Enemy)
         }
         ACT_MOVE_TO_OWN_BUILDING => pick_typed(battle, side, members, param, ordinals, Pool::Own),
-        ACT_GATHER_AT_ENEMY => pick_nearest_any(battle, side, members, Pool::Enemy),
+        // Scout (48) and GatherAtEnemy (53) share nearest enemy building when
+        // the native threat rally path is not wired.
+        ACT_SCOUT | ACT_GATHER_AT_ENEMY => pick_nearest_any(battle, side, members, Pool::Enemy),
         ACT_GATHER_AT_BASE => pick_nearest_any(battle, side, members, Pool::Own),
         ACT_ATTACK_BUILDING_AT_WAYPOINT => pick_waypoint_cover(battle, param, waypoints),
         _ => None,
     }
+}
+
+/// FollowFriendlies (10): first living same-House (else same-side) peer not in `members`.
+/// Stable lowest id. Buildings count (native `getOwnedObjects` includes them).
+/// No peer → `None` (caller advances without inventing a cell).
+fn pick_follow_friendly(
+    battle: &Battle,
+    side: u8,
+    members: &[u32],
+    owners: Option<&HashMap<u32, usize>>,
+) -> Option<(u32, i32, i32)> {
+    // Prefer the house of the lowest-id bound member when a table is present.
+    let house = owners.and_then(|map| {
+        let mut best: Option<u32> = None;
+        for &id in members {
+            if map.contains_key(&id) {
+                best = Some(match best {
+                    Some(b) if id < b => id,
+                    Some(b) => b,
+                    None => id,
+                });
+            }
+        }
+        best.and_then(|id| map.get(&id).copied())
+    });
+    let mut best: Option<(u32, i32, i32)> = None;
+    for u in battle.units() {
+        if u.hp <= 0 || u.side != side {
+            continue;
+        }
+        if members.iter().any(|&m| m == u.id) {
+            continue;
+        }
+        if let (Some(want), Some(map)) = (house, owners) {
+            if map.get(&u.id).copied() != Some(want) {
+                continue;
+            }
+        }
+        match best {
+            None => best = Some((u.id, u.x, u.y)),
+            Some((bid, _, _)) if u.id < bid => best = Some((u.id, u.x, u.y)),
+            _ => {}
+        }
+    }
+    best
 }
 
 fn pick_typed(
@@ -463,6 +533,109 @@ mod tests {
                 &[1],
                 ACT_ATTACK_BUILDING_AT_WAYPOINT,
                 -2,
+                &waypoints,
+                &ordinals
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn follow_friendly_side_house_and_no_peer() {
+        let b = battle(vec![
+            unit(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+            unit(2, SIDE_PLAYER, KIND_INFANTRY, 3, 1),
+            unit(3, SIDE_PLAYER, KIND_BASE, 5, 5),
+            unit(4, SIDE_ALLY, KIND_INFANTRY, 1, 1), // other side — never follow
+            unit(5, SIDE_PLAYER, KIND_INFANTRY, 8, 0),
+        ]);
+        let waypoints = HashMap::new();
+        let ordinals = HashMap::new();
+        // Side-only: lowest id peer outside the team (building 3 beats infantry 5).
+        assert_eq!(
+            choose(
+                &b,
+                SIDE_PLAYER,
+                &[1, 2],
+                ACT_FOLLOW_FRIENDLIES,
+                0,
+                &waypoints,
+                &ordinals
+            ),
+            Some((3, 5, 5))
+        );
+        // House table: only house-1 peers; id 5 shares house with member 1.
+        let mut owners = HashMap::new();
+        owners.insert(1, 1);
+        owners.insert(2, 0);
+        owners.insert(3, 0);
+        owners.insert(5, 1);
+        assert_eq!(
+            choose_with_owners(
+                &b,
+                SIDE_PLAYER,
+                &[1],
+                ACT_FOLLOW_FRIENDLIES,
+                0,
+                &waypoints,
+                &ordinals,
+                Some(&owners)
+            ),
+            Some((5, 8, 0))
+        );
+        // Lone team — no peer.
+        assert_eq!(
+            choose(
+                &b,
+                SIDE_ALLY,
+                &[4],
+                ACT_FOLLOW_FRIENDLIES,
+                0,
+                &waypoints,
+                &ordinals
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn scout_matches_gather_enemy_building_and_misses() {
+        let b = battle(vec![
+            unit(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+            unit(10, SIDE_ENEMY, KIND_BASE, 4, 0),
+            unit(11, SIDE_ENEMY, KIND_INFANTRY, 2, 0), // not a building
+            unit(12, SIDE_ALLY, KIND_BASE, 1, 0),
+        ]);
+        let waypoints = HashMap::new();
+        let ordinals = HashMap::new();
+        let scout = choose(
+            &b,
+            SIDE_PLAYER,
+            &[1],
+            ACT_SCOUT,
+            0,
+            &waypoints,
+            &ordinals,
+        );
+        let gather = choose(
+            &b,
+            SIDE_PLAYER,
+            &[1],
+            ACT_GATHER_AT_ENEMY,
+            0,
+            &waypoints,
+            &ordinals,
+        );
+        assert_eq!(scout, Some((10, 4, 0)));
+        assert_eq!(scout, gather);
+        // Ally team has no enemy building pool.
+        assert_eq!(
+            choose(
+                &b,
+                SIDE_ALLY,
+                &[1],
+                ACT_SCOUT,
+                0,
                 &waypoints,
                 &ordinals
             ),

@@ -59,6 +59,13 @@ enum PressOrigin {
 /// Orchestrates library, menu, battle session, HUD, motion, and the battle clock.
 pub struct Game {
     pub quit: bool,
+    pointer: Option<crate::cursor::Pointer>,
+    pub(crate) timing_ms: (f64, f64),
+    // Only populated for scripted desktop runs. Retains no unit identifiers or input history.
+    last_field_action: Option<(u32, &'static str, Option<(i32,i32)>)>,
+    pointer_icon: crate::cursor::Icon,
+    // Reuse the topmost opaque sprite hit from the frame the player just saw.
+    body_hit: Option<(i32, i32, u32)>,
     cfg: Config,
     lib: Library,
     /// Absent in `--direct` and while a battle is loaded (frees movie/skin resources).
@@ -68,6 +75,7 @@ pub struct Game {
     message: Option<String>,
     session: Option<BattleSession>,
     land: Option<Terrain>,
+    ground: crate::terrain::GroundFrame,
     state: Option<BattleResponse>,
     art: Option<Art>,
     /// Map overlays / terrain objects; cleared on leave / reopen.
@@ -81,6 +89,8 @@ pub struct Game {
     bar: Option<crate::bottom::Bar>,
     clock: BattleClock,
     cam: (i32, i32),
+    key_pan: (i32, i32),
+    pan_fraction: (f64, f64),
     /// Precomputed camera clamp range `(min, max)`; equal ends lock to map center.
     cam_lim: ((i32, i32), (i32, i32)),
     /// True when launched with `--direct` (return-to-menu becomes quit).
@@ -115,6 +125,11 @@ impl Game {
         clock.set_local_speed(cfg.speed);
         let mut game = Self {
             quit: false,
+            pointer: crate::cursor::Pointer::load(&lib, cfg.profile.eq_ignore_ascii_case("yuri")),
+            timing_ms: (0.0, 0.0),
+            last_field_action: None,
+            pointer_icon: Default::default(),
+            body_hit: None,
             cfg,
             lib,
             menu,
@@ -122,6 +137,7 @@ impl Game {
             message: None,
             session: None,
             land: None,
+            ground: Default::default(),
             state: None,
             art: None,
             decor: None,
@@ -132,6 +148,8 @@ impl Game {
             bar: None,
             clock,
             cam: (0_i32, 0_i32),
+            key_pan: (0, 0),
+            pan_fraction: (0.0, 0.0),
             cam_lim: ((0_i32, 0_i32), (0_i32, 0_i32)),
             direct,
             press_origin: None,
@@ -286,6 +304,7 @@ impl Game {
 
     /// Advance the clock, step the sim in batches of ≤8, then draw.
     pub fn frame(&mut self, dt_ms: f64, c: &mut Canvas) {
+        self.timing_ms = (0.0, 0.0);
         let dt_ms = if self.skip_frame_dt {
             self.skip_frame_dt = false;
             0.0
@@ -332,6 +351,7 @@ impl Game {
         }
 
         let running = !self.hud.paused && !self.hud.menu;
+        let start = self.cfg.frames.map(|_| std::time::Instant::now());
         let steps = self.clock.advance(dt_ms, running, false);
         if steps > 0 {
             self.run_steps(steps);
@@ -342,7 +362,11 @@ impl Game {
             self.apply_script_camera(cam_dt);
         }
 
+        let draw_start = start.map(|_| std::time::Instant::now());
         self.draw_battle(c);
+        if let (Some(t0), Some(t1)) = (start, draw_start) {
+            self.timing_ms = ((t1 - t0).as_secs_f64() * 1000.0, t1.elapsed().as_secs_f64() * 1000.0);
+        }
     }
 
     pub fn tick(&self) -> u32 {
@@ -383,12 +407,74 @@ impl Game {
             Some(s) => serde_json::json!(s.percent),
             None => serde_json::Value::Null,
         };
+        let mut vehicles=Vec::new();
+        let mut unlocked=Vec::new();
+        let mut occupied=Vec::new();
+        let mut orders=Vec::new();
+        let mut charges=Vec::new();
+        let mut deployed_ids=&[][..];
+        let mut light_probe=None;
+        if let (Some(s), Some(BattleResponse::State { units, deployed, .. })) = (&self.session, &self.state) {
+            use rera21_match::battle::OrderTarget;
+            deployed_ids = deployed.as_deref().unwrap_or_default();
+            if let Some(u) = selected.first().and_then(|id| units.iter().find(|u| u.id == *id)) {
+                let row = |dx, dy| std::array::from_fn::<_, 13, _>(|d|
+                    s.radiation_at(u.x + dx * d as i32, u.y + dy * d as i32));
+                light_probe=Some(serde_json::json!({"origin":[u.x,u.y],
+                    "x":row(1,0), "y":row(0,1), "diagonal":row(1,1)}));
+            }
+            for &id in selected {
+                match s.player_order_target(id) {
+                    Some(OrderTarget::Move { x, y }) => orders.push(serde_json::json!([id, "move", x, y])),
+                    Some(OrderTarget::Attack { target }) => orders.push(serde_json::json!([id, "attack", target])),
+                    None => {}
+                }
+            }
+            for unit in units.iter() {
+                if let Some(left) = s.charge_ticks(unit.id) {
+                    charges.push((unit.id, left));
+                }
+            }
+        }
+        if let (Some(s),Some(BattleResponse::State{units,catalog,cargo,..}))=(&self.session,&self.state) {
+            for u in units.iter().filter(|u|u.hp>0 && u.kind==1) {
+                let mine=s.miner_view(u.id).map(|m|serde_json::json!({
+                    "ore":m.ore,"gems":m.gems,"capacity":m.capacity,
+                    "gathering":m.gathering,"unloading":m.unloading
+                }));
+                vehicles.push(serde_json::json!({"id":u.id,"hull":s.body_yaw32(u.id),"turret":s.turret_yaw32(u.id),"mine":mine}));
+            }
+            unlocked.extend(catalog.iter().filter(|c|c.unlocked).map(|c|&c.type_id));
+            if let Some(rows)=cargo {
+                occupied.extend(rows.iter().map(|r|(r.carrier,r.passengers.len())));
+            }
+        }
         let value = serde_json::json!({
             "tick": tick,
+            "unlocked":unlocked,
+            "vehicles":vehicles,
+            "carriers":occupied,
+            "deployed":deployed_ids,
+            "orders":orders,
+            "fieldAction":self.last_field_action,
+            "charges":charges,
+            "cursor":format!("{:?}",self.pointer_icon),
+            "hoverTarget":self.body_hit.map(|(_,_,id)|id),
+            "pointerArt":self.pointer.is_some(),
             "speed": speed,
             "paused": paused,
             "menu": menu,
             "hud_menu": hud_menu,
+            "sidebar": self.hud.report_controls(),
+            "lighting": self.session.as_ref().map(|session| {
+                let light = session.scene_light();
+                serde_json::json!({
+                    "ambient": light.ambient, "ground":light.ground, "height":light.level,
+                    "color": light.tint, "tintUnits":light.force_tint,
+                    "radiationRevision": session.radiation_revision(), "probe":light_probe,
+                    "radiation": session.radiation_active(), "source":session.radiation_light()
+                })
+            }),
             "mode": mode,
             "message": message,
             "selected": selected,
@@ -513,6 +599,7 @@ impl Game {
         cam = clamp_cam(lim, cam);
         self.clock.set_local_speed(self.cfg.speed);
         self.clock.reset();
+        self.ground = Default::default();
         self.land = Some(land);
         self.session = Some(session);
         self.state = Some(state);
@@ -534,6 +621,7 @@ impl Game {
         self.menu = None;
         self.press_origin = None;
         self.hover = None;
+        self.body_hit = None;
         self.skip_frame_dt = true;
         self.pause_held = false;
     }
@@ -609,6 +697,7 @@ impl Game {
     fn leave_battle(&mut self) {
         self.session = None;
         self.land = None;
+        self.ground = Default::default();
         self.state = None;
         self.art = None;
         self.decor = None;
@@ -635,6 +724,7 @@ impl Game {
         self.message = None;
         self.press_origin = None;
         self.hover = None;
+        self.body_hit = None;
         self.skip_frame_dt = true;
         self.pause_held = false;
     }
@@ -740,7 +830,19 @@ impl Game {
         self.cam = clamp_cam(self.cam_lim, self.cam);
     }
 
+    pub fn set_scroll_keys(&mut self, direction: (i32, i32)) {
+        if self.key_pan != direction {
+            self.key_pan = direction;
+            self.pan_fraction = (0.0, 0.0);
+        }
+    }
+
     fn apply_edge_scroll(&mut self, dt_ms: f64) {
+        if self.key_pan != (0, 0) {
+            let (dx, dy) = scroll_pixels(self.key_pan, dt_ms, &mut self.pan_fraction);
+            self.pan_cam(dx, dy);
+            return;
+        }
         if self.in_shell() {
             return;
         }
@@ -851,8 +953,37 @@ impl Game {
             } else {
                 None
             };
-            self.input
-                .release(x, y, shift, ctrl, state, &poses, cell, session, land)
+            let context = self.body_hit
+                .filter(|&(hx, hy, _)| !shift && !ctrl && self.input.drag.is_none()
+                    && matches!(self.input.mode, crate::input::Mode::Normal)
+                    && x.abs_diff(hx) <= 2 && y.abs_diff(hy) <= 2)
+                .and_then(|(_, _, id)| {
+                    session.contextual_order(&self.input.selected, id).or_else(|| {
+                        session.can_garrison(&self.input.selected, id).then(|| Request::Garrison {
+                            ids: self.input.selected.clone(), target: id,
+                        })
+                    })
+                });
+            let intent = if context.is_some() {
+                self.abort_field_gesture();
+                context
+            } else {
+                self.input.release(x, y, shift, ctrl, state, &poses, cell, session, land)
+            };
+            if self.cfg.frames.is_some() {
+                let kind = match &intent {
+                    Some(Request::Move {..}) => "move",
+                    Some(Request::Attack {..}) => "attack",
+                    Some(Request::Garrison {..}) => "garrison",
+                    Some(Request::Capture {..}) => "capture",
+                    Some(Request::Deploy {..}) => "deploy",
+                    Some(Request::Unload {..}) => "unload",
+                    Some(_) => "other",
+                    None => "no-order",
+                };
+                self.last_field_action = Some((self.tick(),kind,cell));
+            }
+            intent
         };
         if let Some(req) = req {
             self.dispatch(req);
@@ -883,7 +1014,10 @@ impl Game {
             Request::Stop { ids }
             | Request::Guard { ids }
             | Request::Attack { ids, .. }
-            | Request::AttackMove { ids, .. } => Some(ids.clone()),
+            | Request::AttackMove { ids, .. }
+            | Request::Garrison { ids, .. } => Some(ids.clone()),
+            Request::Capture { id, .. } | Request::PlantCharge { id, .. }
+            | Request::EngineerRepair { id, .. } => Some(vec![*id]),
             _ => None,
         };
         let Some(session) = self.session.as_mut() else {
@@ -902,6 +1036,7 @@ impl Game {
                 }
                 sync_selection_after_state(&mut self.input, &resp);
                 sync_support_mode_after_state(&mut self.input, &resp);
+                self.motion.note_doorway_births(session.drain_doorway_births());
                 self.motion.update(&resp);
                 self.state = Some(resp);
                 self.message = None;
@@ -933,6 +1068,65 @@ impl Game {
         }
     }
 
+    pub fn draw_pointer(&mut self, c: &mut Canvas, pos: (i32,i32), elapsed_ms: f64) -> bool {
+        let icon = if self.in_shell() || self.is_loading() || self.hud.menu || self.hud.paused {
+            crate::cursor::Icon::Arrow
+        } else { self.pointer_icon };
+        let Some(pointer) = self.pointer.as_mut() else {return false;};
+        pointer.draw(c, pos, icon, elapsed_ms);
+        true
+    }
+
+    fn field_icon(&self, hovered: Option<u32>) -> crate::cursor::Icon {
+        use crate::cursor::Icon;
+        let (Some((x,y)), Some(land), Some(BattleResponse::State { units, .. })) =
+            (self.hover, self.land.as_ref(), self.state.as_ref()) else {return Icon::Arrow;};
+        if self.input.drag.is_some() || x>=BATTLE_W || y>=BATTLE_H {return Icon::Arrow;}
+        let over_button = self.bar.as_ref().and_then(|bar| bar.hit(x, y)).is_some();
+        let (dx,dy)=edge_scroll_delta(x,y,1,over_button);
+        if (dx,dy)!=(0,0) && self.press_origin.is_none() {
+            let dir = match (dx,dy) {
+                (0,-1)=>0,(1,-1)=>1,(1,0)=>2,(1,1)=>3,(0,1)=>4,(-1,1)=>5,(-1,0)=>6,_=>7
+            };
+            let stopped=clamp_cam(self.cam_lim,(self.cam.0+dx,self.cam.1+dy))==self.cam;
+            return Icon::Scroll(dir,stopped);
+        }
+        if y>=BAR_Y0 {return Icon::Arrow;}
+        let target=hovered.and_then(|id| units.binary_search_by_key(&id,|u|u.id).ok().map(|i|&units[i]));
+        let building=target.is_some_and(|u|u.side==0 && u.kind==2);
+        match &self.input.mode {
+            crate::input::Mode::Place(_)=>return Icon::Arrow,
+            crate::input::Mode::Repair=>return Icon::Repair(building && target.is_some_and(|u|u.max_hp.is_some_and(|hp|u.hp<hp))),
+            crate::input::Mode::Sell=>return Icon::Sell(building),
+            crate::input::Mode::AttackMove=>return Icon::AttackMove,
+            crate::input::Mode::Support(_)=>return Icon::Support,
+            crate::input::Mode::Normal=>{}
+        }
+        let mobile=scene::selection_has_mobile(&self.input.selected,units);
+        if let Some(t)=target {
+            if let Some(s) = self.session.as_ref() {
+                match s.contextual_order(&self.input.selected, t.id) {
+                    Some(Request::PlantCharge { .. }) => return Icon::Attack,
+                    Some(Request::Capture { .. }) => return Icon::Enter,
+                    Some(Request::EngineerRepair { .. }) => return Icon::Repair(true),
+                    Some(Request::Unload { .. } | Request::Deploy { .. }) => return Icon::Deploy,
+                    _ => {}
+                }
+                if !mobile && s.occupied_shelter(t.id) {
+                    return Icon::Deploy;
+                }
+            }
+            if mobile && self.input.is_hostile(t.side) {return Icon::Attack;}
+            if mobile && t.kind==2 && self.session.as_ref().is_some_and(|s|s.can_garrison(&self.input.selected,t.id)){return Icon::Enter;}
+            if self.input.selected==[t.id] && crate::input::is_mcv(t){return Icon::Deploy;}
+            return Icon::Select;
+        }
+        if !mobile {return Icon::Arrow;}
+        if land.pick(x+self.cam.0-BATTLE_W/2, y+self.cam.1-BATTLE_H/2).is_some_and(|(cx,cy)|land.in_playable(cx,cy)) {
+            Icon::Move
+        } else {Icon::Blocked}
+    }
+
     fn draw_battle(&mut self, c: &mut Canvas) {
         if self.state.is_none() || self.land.is_none() || self.art.is_none() || self.decor.is_none()
         {
@@ -947,8 +1141,8 @@ impl Game {
             let land = self.land.as_ref().unwrap();
             self.motion.poses(state, land, cam, alpha)
         };
-        c.clear([0, 0, 0, 255]);
-        scene::draw(
+        self.ground.paint(c, self.land.as_ref().unwrap(), cam, crate::lighting::FrameLight::new(self.session.as_ref()));
+        let hovered = scene::draw(
             c,
             &self.lib,
             self.art.as_mut().unwrap(),
@@ -961,6 +1155,8 @@ impl Game {
             &mut self.fog,
             self.session.as_ref(),
         );
+        self.body_hit = self.hover.zip(hovered).map(|((x,y),id)| (x,y,id));
+        self.pointer_icon = self.field_icon(hovered);
         if let (Some(land), Some(session), Some(BattleResponse::State { units, winner, .. })) = (
             self.land.as_ref(),
             self.session.as_ref(),
@@ -1153,6 +1349,7 @@ fn report_production(
                 serde_json::json!({
                     "typeId": q.head.type_id,
                     "paused": q.paused,
+                    "queue": q.items,
                     "ready": q.head.ready,
                     "remaining": q.head.remaining,
                 })
@@ -1199,6 +1396,17 @@ fn bar_command_key(cmd: &str, ctrl: bool) -> String {
 }
 
 /// Edge-pan deltas. Buttons suppress pan; bottommost [`BAR_EDGE_DOWN_PX`] still pan down.
+/// Round only the accumulated logical distance. Key repeat is OS-dependent.
+fn scroll_pixels(direction: (i32, i32), ms: f64, carry: &mut (f64, f64)) -> (i32, i32) {
+    let step = EDGE_SPEED * ms;
+    carry.0 += f64::from(direction.0) * step;
+    carry.1 += f64::from(direction.1) * step;
+    let delta = (carry.0.round() as i32, carry.1.round() as i32);
+    carry.0 -= f64::from(delta.0);
+    carry.1 -= f64::from(delta.1);
+    delta
+}
+
 fn edge_scroll_delta(x: i32, y: i32, speed: i32, over_button: bool) -> (i32, i32) {
     let mut dx = 0;
     let mut dy = 0;
@@ -1400,6 +1608,21 @@ fn step_batches(total: u32) -> impl Iterator<Item = u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn held_camera_moves_by_elapsed_time_at_multiple_refresh_rates() {
+        for rate in [30, 60, 120, 144] {
+            let mut carry = (0.0, 0.0);
+            let mut position = (0, 0);
+            for _ in 0..rate {
+                let (x, y) = scroll_pixels((-1, 1), 1000.0 / f64::from(rate), &mut carry);
+                assert!(x < 0 && y > 0);
+                position.0 += x;
+                position.1 += y;
+            }
+            assert_eq!(position, (-550, 550));
+        }
+    }
 
     #[test]
     fn step_batches_split_at_eight() {

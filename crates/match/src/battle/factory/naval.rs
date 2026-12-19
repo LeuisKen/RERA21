@@ -2,9 +2,13 @@
 
 use std::collections::HashMap;
 
+use super::catalog::{
+    PrimaryState, P_AIR, P_BUILDING, P_INFANTRY, P_SHIP, P_WAR, is_aircraft_factory,
+    is_pad_aircraft,
+};
 use super::{
     Battle, FACTORY_BUILDING, FACTORY_INFANTRY, FACTORY_UNIT, KIND_BUILDING, KIND_INFANTRY,
-    KIND_VEHICLE, Rules, SIDE_PLAYER, Techno, UnitMeta, eq_id, live_foundation,
+    KIND_VEHICLE, Rules, SIDE_PLAYER, Techno, Unit, UnitMeta, eq_id, live_foundation,
 };
 
 /// Sim water mobility (`MOBILITY_WATER`).
@@ -23,45 +27,88 @@ pub(super) fn is_war_factory(techno: &Techno) -> bool {
     eq_id(&techno.factory, FACTORY_UNIT) && !techno.water_bound
 }
 
-/// Foundations within Chebyshev `adjacent` (1..=64); `adjacent <= 0` never matches.
-pub(super) fn rects_within(
+/// Chebyshev distance between nearest cells of two footprints (overlap → 0, touch → 1).
+pub(super) fn chebyshev_rect_distance(
     (ax, ay, aw, ah): (i32, i32, i32, i32),
     (bx, by, bw, bh): (i32, i32, i32, i32),
+) -> i32 {
+    let aw = aw.max(1);
+    let ah = ah.max(1);
+    let bw = bw.max(1);
+    let bh = bh.max(1);
+    let a_x2 = ax.saturating_add(aw.saturating_sub(1));
+    let a_y2 = ay.saturating_add(ah.saturating_sub(1));
+    let b_x2 = bx.saturating_add(bw.saturating_sub(1));
+    let b_y2 = by.saturating_add(bh.saturating_sub(1));
+    let dx = if ax > b_x2 {
+        ax.saturating_sub(b_x2)
+    } else if bx > a_x2 {
+        bx.saturating_sub(a_x2)
+    } else {
+        0
+    };
+    let dy = if ay > b_y2 {
+        ay.saturating_sub(b_y2)
+    } else if by > a_y2 {
+        by.saturating_sub(a_y2)
+    } else {
+        0
+    };
+    dx.max(dy)
+}
+
+/// Foundations within place reach of `adjacent` (1..=64); `adjacent <= 0` never matches.
+///
+/// Reach uses inclusive far bound `origin + size + Adjacent` (matches 4×4@(10,10)
+/// Adjacent=2 → (16,16) in range, (17,10) out). Equivalent to nearest-cell
+/// Chebyshev distance `<= adjacent + 1` with distance 1 = edge/corner touch.
+pub(super) fn rects_within(
+    a: (i32, i32, i32, i32),
+    b: (i32, i32, i32, i32),
     adjacent: i32,
 ) -> bool {
     if adjacent <= 0 {
         return false;
     }
-    let a_x1 = ax.saturating_sub(adjacent);
-    let a_y1 = ay.saturating_sub(adjacent);
-    let a_x2 = ax
-        .saturating_add(aw)
-        .saturating_add(adjacent.saturating_sub(1));
-    let a_y2 = ay
-        .saturating_add(ah)
-        .saturating_add(adjacent.saturating_sub(1));
-    let b_x1 = bx;
-    let b_y1 = by;
-    let b_x2 = bx.saturating_add(bw.saturating_sub(1));
-    let b_y2 = by.saturating_add(bh.saturating_sub(1));
-    a_x1 <= b_x2 && b_x1 <= a_x2 && a_y1 <= b_y2 && b_y1 <= a_y2
+    chebyshev_rect_distance(a, b) <= adjacent.saturating_add(1)
 }
 
-/// Own living buildings within `adjacent` of the proposed footprint.
+/// True when `side` may contribute a BaseNormal placement anchor for the player.
+fn placement_anchor_side(b: &Battle, side: u8, ally_build: bool) -> bool {
+    if side == SIDE_PLAYER {
+        return true;
+    }
+    ally_build && b.allied(SIDE_PLAYER, side)
+}
+
+/// Living BaseNormal buildings (own, or allied when `ally_build`) within place reach.
 pub(super) fn adjacent_to_own(
     b: &Battle,
+    rules: &Rules,
     meta: &HashMap<u32, UnitMeta>,
     x: i32,
     y: i32,
     w: i32,
     h: i32,
     adjacent: i32,
+    ally_build: bool,
 ) -> bool {
     for unit in b.units() {
-        if unit.side != SIDE_PLAYER || unit.hp <= 0 || unit.kind != KIND_BUILDING {
+        if unit.hp <= 0 || unit.kind != KIND_BUILDING {
+            continue;
+        }
+        if !placement_anchor_side(b, unit.side, ally_build) {
             continue;
         }
         let tid = meta.get(&unit.id).and_then(|m| m.type_id.as_deref());
+        // Typed buildings need BaseNormal; untyped pads still anchor (start layout).
+        if let Some(id) = tid {
+            if let Some(techno) = rules.get(id) {
+                if !rules.base_normal(techno.index) {
+                    continue;
+                }
+            }
+        }
         let (ow, oh) = live_foundation(b, unit.id, tid);
         if rects_within((x, y, w, h), (unit.x, unit.y, ow, oh), adjacent) {
             return true;
@@ -70,30 +117,74 @@ pub(super) fn adjacent_to_own(
     false
 }
 
-/// Factory exit / reinforce origin. Naval products require a shipyard with a free water exit;
-/// never falls back to `(0,0)`. Missing meta on a building skips that candidate only.
+/// Factory exit / reinforce origin `(x, y, producer_id)`.
+/// Naval products require a shipyard with a free water exit; never falls back to `(0,0)`.
+/// Prefers the crowned primary when it still qualifies.
 pub(super) fn find_factory_anchor(
     b: &Battle,
     meta: &HashMap<u32, UnitMeta>,
     rules: &Rules,
     product: &Techno,
-) -> Option<(i32, i32)> {
+    primary: &PrimaryState,
+) -> Option<(i32, i32, u32)> {
     match product.kind {
-        KIND_INFANTRY => find_min_anchor(b, meta, rules, |t| eq_id(&t.factory, FACTORY_INFANTRY)),
-        KIND_VEHICLE if needs_shipyard(product) => find_shipyard_exit(b, meta, rules),
-        KIND_VEHICLE => find_min_anchor(b, meta, rules, is_war_factory),
-        KIND_BUILDING => find_min_anchor(b, meta, rules, |t| eq_id(&t.factory, FACTORY_BUILDING)),
+        KIND_INFANTRY => find_preferred_anchor(
+            b,
+            meta,
+            rules,
+            primary.get(P_INFANTRY),
+            |t| eq_id(&t.factory, FACTORY_INFANTRY),
+            |u, _, _| Some((u.x, u.y)),
+        ),
+        KIND_VEHICLE if is_pad_aircraft(rules, product) => find_preferred_anchor(
+            b,
+            meta,
+            rules,
+            primary.get(P_AIR),
+            is_aircraft_factory,
+            |u, _, _| Some((u.x, u.y)),
+        ),
+        KIND_VEHICLE if needs_shipyard(product) => find_preferred_anchor(
+            b,
+            meta,
+            rules,
+            primary.get(P_SHIP),
+            is_shipyard,
+            |u, tid, _| {
+                let (w, h) = live_foundation(b, u.id, Some(tid));
+                b.water_exit(u.x, u.y, w, h)
+            },
+        ),
+        KIND_VEHICLE => find_preferred_anchor(
+            b,
+            meta,
+            rules,
+            primary.get(P_WAR),
+            is_war_factory,
+            |u, _, _| Some((u.x, u.y)),
+        ),
+        KIND_BUILDING => find_preferred_anchor(
+            b,
+            meta,
+            rules,
+            primary.get(P_BUILDING),
+            |t| eq_id(&t.factory, FACTORY_BUILDING),
+            |u, _, _| Some((u.x, u.y)),
+        ),
         _ => None,
     }
 }
 
-fn find_min_anchor(
+fn find_preferred_anchor(
     b: &Battle,
     meta: &HashMap<u32, UnitMeta>,
     rules: &Rules,
+    prefer: Option<u32>,
     ok: impl Fn(&Techno) -> bool,
-) -> Option<(i32, i32)> {
+    exit_at: impl Fn(&Unit, &str, &Techno) -> Option<(i32, i32)>,
+) -> Option<(i32, i32, u32)> {
     let mut best: Option<(u32, i32, i32)> = None;
+    let mut preferred: Option<(u32, i32, i32)> = None;
     for unit in b.units() {
         if unit.side != SIDE_PLAYER || unit.hp <= 0 || unit.kind != KIND_BUILDING {
             continue;
@@ -107,50 +198,33 @@ fn find_min_anchor(
         if !ok(techno) {
             continue;
         }
-        match best {
-            Some((id, _, _)) if unit.id >= id => {}
-            _ => best = Some((unit.id, unit.x, unit.y)),
-        }
-    }
-    best.map(|(_, x, y)| (x, y))
-}
-
-/// Stable minimum shipyard id among those with a free Chebyshev-1 water exit.
-fn find_shipyard_exit(
-    b: &Battle,
-    meta: &HashMap<u32, UnitMeta>,
-    rules: &Rules,
-) -> Option<(i32, i32)> {
-    let mut best: Option<(u32, i32, i32)> = None;
-    for unit in b.units() {
-        if unit.side != SIDE_PLAYER || unit.hp <= 0 || unit.kind != KIND_BUILDING {
-            continue;
-        }
-        let Some(tid) = meta.get(&unit.id).and_then(|m| m.type_id.as_deref()) else {
+        let Some((ex, ey)) = exit_at(unit, tid, techno) else {
             continue;
         };
-        let Some(techno) = rules.get(tid) else {
-            continue;
-        };
-        if !is_shipyard(techno) {
-            continue;
+        if prefer == Some(unit.id) {
+            preferred = Some((unit.id, ex, ey));
         }
-        let (w, h) = live_foundation(b, unit.id, Some(tid));
-        let Some((ex, ey)) = b.water_exit(unit.x, unit.y, w, h) else {
-            continue;
-        };
         match best {
             Some((id, _, _)) if unit.id >= id => {}
             _ => best = Some((unit.id, ex, ey)),
         }
     }
-    best.map(|(_, x, y)| (x, y))
+    preferred
+        .or(best)
+        .map(|(id, x, y)| (x, y, id))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use rera21_sim::battle::{NavalProfile, Quarters, Special};
+
+    fn bare_naval(naval: bool) -> NavalProfile {
+        // Non-exhaustive: mutate Default rather than a struct literal.
+        let mut profile = NavalProfile::default();
+        profile.naval = naval;
+        profile
+    }
 
     fn bare_vehicle(id: &str, naval: bool, mobility: u8) -> Techno {
         Techno {
@@ -184,10 +258,7 @@ mod tests {
             special: Special::default(),
             spin: None,
             quarters: Quarters::default(),
-            naval: NavalProfile {
-                naval,
-                ..NavalProfile::default()
-            },
+            naval: bare_naval(naval),
             wing: None,
             movement_scale: 0,
             ignore_auto: false,
@@ -243,10 +314,7 @@ mod tests {
             special: Special::default(),
             spin: None,
             quarters: Quarters::default(),
-            naval: NavalProfile {
-                naval: water,
-                ..NavalProfile::default()
-            },
+            naval: bare_naval(water),
             wing: None,
             movement_scale: 0,
             ignore_auto: false,
@@ -318,5 +386,17 @@ mod tests {
         assert!(rects_within((0, 0, 4, 4), (10, 10, 1, 1), 12));
         assert!(!rects_within((0, 0, 4, 4), (20, 20, 1, 1), 12));
         assert!(!rects_within((0, 0, 1, 1), (0, 0, 1, 1), 0));
+    }
+
+    #[test]
+    fn adjacent_reach_four_by_four_at_ten() {
+        // 4×4@(10,10) → cells [10..13]; Adjacent=2 reaches (16,16), not (17,10).
+        let pad = (10, 10, 4, 4);
+        assert_eq!(chebyshev_rect_distance((16, 16, 1, 1), pad), 3);
+        assert_eq!(chebyshev_rect_distance((17, 10, 1, 1), pad), 4);
+        assert!(rects_within((16, 16, 1, 1), pad, 2));
+        assert!(!rects_within((17, 10, 1, 1), pad, 2));
+        assert!(!rects_within((16, 16, 1, 1), pad, 1));
+        assert_eq!(10 + 4 + 2, 16, "inclusive far bound origin+size+Adjacent");
     }
 }

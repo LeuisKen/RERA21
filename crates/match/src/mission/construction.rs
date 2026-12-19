@@ -1,5 +1,7 @@
 //! Map house BaseNode plans: `[Houses]` order → NodeCount + `000=TYPE,x,y` rows.
-//! Action 3 / battle update wire this elsewhere; here only parse.
+//! Action 3 / ProductionBegins enables a plan; battle `effects/construction` rebuilds.
+//! Autocreate / AITriggers are independent switches hosted on House AI / recruiter.
+//! Preferred / base-center cells from actions 135..=138 pack as `y * 1000 + x`.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -34,8 +36,23 @@ pub(crate) struct BasePlan {
     pub credits: u32,
 }
 
-/// Read plans from map sections. Only `[Houses]` names with NodeCount and at
-/// least one valid node become plans; order follows the Houses list.
+/// In-flight TaskForce fill for a production-latched house.
+/// Paid from [`BasePlan::credits`]; same-house factory exits when `done_tick` is reached.
+#[derive(Debug, Clone)]
+pub(crate) struct UnitProdJob {
+    pub owner: String,
+    pub type_id: String,
+    pub type_idx: u32,
+    pub producer_id: u32,
+    pub done_tick: u32,
+    pub cost: u32,
+}
+
+/// Read plans from map `[Houses]` order.
+///
+/// Houses with valid NodeCount rows get BaseNode rebuild lists. Houses without
+/// NodeCount (or with zero/unusable nodes) still receive a ledger-only plan so
+/// ProductionBegins / recruit fills can pay and exit from house `Credits`.
 pub(super) fn read_plans(index: &SectionIndex<'_>) -> Vec<BasePlan> {
     let Some(list) = index.get("Houses") else {
         return Vec::new();
@@ -57,9 +74,8 @@ pub(super) fn read_plans(index: &SectionIndex<'_>) -> Vec<BasePlan> {
         let Some(entries) = index.get(name) else {
             continue;
         };
-        let Some(nodes) = read_nodes(entries) else {
-            continue;
-        };
+        // Missing / zero NodeCount → empty nodes (ledger only); never skip the house.
+        let nodes = read_nodes(entries).unwrap_or_default();
         let credits = read_credits(entries);
         let side = plan_side(&key, &player_keys, &ally_keys);
         out.push(BasePlan {
@@ -278,23 +294,29 @@ mod tests {
             ),
         ]);
 
-        assert_eq!(got.len(), 2);
-        assert_eq!(got[0].owner, "SOVIETS");
-        assert_eq!(got[0].side, 1);
-        assert!(!got[0].enabled);
-        assert!(got[0].job.is_none());
-        assert_eq!(got[0].retry, 0);
-        assert_eq!(got[0].credits, 5000);
-        assert_eq!(got[0].nodes.len(), 2);
-        assert_eq!(got[0].nodes[0].type_id, "NAPOWR");
-        assert_eq!(got[0].nodes[0].x, 8);
-        assert_eq!(got[0].nodes[0].y, 5);
-        assert_eq!(got[0].nodes[1].type_id, "NAHAND");
+        assert_eq!(got.len(), 3);
+        // Greece has Credits but no NodeCount → ledger-only (empty nodes).
+        assert_eq!(got[0].owner, "GREECE");
+        assert_eq!(got[0].side, 0);
+        assert!(got[0].nodes.is_empty());
+        assert_eq!(got[0].credits, 1000);
 
-        assert_eq!(got[1].owner, "GOODGUY");
-        assert_eq!(got[1].side, 2);
-        assert_eq!(got[1].credits, 100);
-        assert_eq!(got[1].nodes[0].type_id, "GAPOWR");
+        assert_eq!(got[1].owner, "SOVIETS");
+        assert_eq!(got[1].side, 1);
+        assert!(!got[1].enabled);
+        assert!(got[1].job.is_none());
+        assert_eq!(got[1].retry, 0);
+        assert_eq!(got[1].credits, 5000);
+        assert_eq!(got[1].nodes.len(), 2);
+        assert_eq!(got[1].nodes[0].type_id, "NAPOWR");
+        assert_eq!(got[1].nodes[0].x, 8);
+        assert_eq!(got[1].nodes[0].y, 5);
+        assert_eq!(got[1].nodes[1].type_id, "NAHAND");
+
+        assert_eq!(got[2].owner, "GOODGUY");
+        assert_eq!(got[2].side, 2);
+        assert_eq!(got[2].credits, 100);
+        assert_eq!(got[2].nodes[0].type_id, "GAPOWR");
     }
 
     #[test]
@@ -330,41 +352,56 @@ mod tests {
                 ],
             ),
         ]);
-        assert_eq!(got.len(), 1);
-        assert_eq!(got[0].owner, "SOVIETS");
-        assert_eq!(got[0].credits, 0); // missing Credits → 0
-        assert_eq!(got[0].nodes.len(), 2);
-        assert_eq!(got[0].nodes[0].type_id, "OK");
-        assert_eq!(got[0].nodes[0].x, 1);
-        assert_eq!(got[0].nodes[1].type_id, "OK2");
-        assert_eq!(got[0].nodes[1].x, 7);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].owner, "GREECE");
+        assert!(got[0].nodes.is_empty());
+        assert_eq!(got[1].owner, "SOVIETS");
+        assert_eq!(got[1].credits, 0); // missing Credits → 0
+        assert_eq!(got[1].nodes.len(), 2);
+        assert_eq!(got[1].nodes[0].type_id, "OK");
+        assert_eq!(got[1].nodes[0].x, 1);
+        assert_eq!(got[1].nodes[1].type_id, "OK2");
+        assert_eq!(got[1].nodes[1].x, 7);
     }
 
     #[test]
-    fn node_count_zero_or_missing_yields_no_plan() {
+    fn node_count_zero_or_missing_yields_ledger_only() {
         let empty = plans(&[
             ("Basic", &[("Player", "Greece")]),
             ("Greece", &[("Country", "Greeks")]),
-            ("Soviets", &[("NodeCount", "0"), ("000", "NAPOWR,1,1")]),
+            (
+                "Soviets",
+                &[("NodeCount", "0"), ("Credits", "40"), ("000", "NAPOWR,1,1")],
+            ),
             ("Houses", &[("0", "Greece"), ("1", "Soviets")]),
         ]);
-        assert!(empty.is_empty());
+        assert_eq!(empty.len(), 2);
+        assert_eq!(empty[1].owner, "SOVIETS");
+        assert!(empty[1].nodes.is_empty(), "NodeCount=0 must not rebuild nodes");
+        assert_eq!(empty[1].credits, 4000);
 
         let missing = plans(&[
             ("Basic", &[("Player", "Greece")]),
             ("Greece", &[("Country", "Greeks")]),
-            ("Soviets", &[("000", "NAPOWR,1,1")]),
+            ("Soviets", &[("Credits", "25"), ("000", "NAPOWR,1,1")]),
             ("Houses", &[("0", "Greece"), ("1", "Soviets")]),
         ]);
-        assert!(missing.is_empty());
+        assert_eq!(missing.len(), 2);
+        assert!(missing[1].nodes.is_empty());
+        assert_eq!(missing[1].credits, 2500);
 
         let bad_count = plans(&[
             ("Basic", &[("Player", "Greece")]),
             ("Greece", &[("Country", "Greeks")]),
-            ("Soviets", &[("NodeCount", "-3"), ("000", "NAPOWR,1,1")]),
+            (
+                "Soviets",
+                &[("NodeCount", "-3"), ("Credits", "10"), ("000", "NAPOWR,1,1")],
+            ),
             ("Houses", &[("0", "Greece"), ("1", "Soviets")]),
         ]);
-        assert!(bad_count.is_empty());
+        assert_eq!(bad_count.len(), 2);
+        assert!(bad_count[1].nodes.is_empty());
+        assert_eq!(bad_count[1].credits, 1000);
     }
 
     #[test]
@@ -394,10 +431,11 @@ mod tests {
         }
         let index = SectionIndex::new(&secs);
         let got = read_plans(&index);
-        assert_eq!(got.len(), 1);
+        assert_eq!(got.len(), 2);
+        assert!(got[0].nodes.is_empty()); // house A: no NodeCount → ledger only
         // Indices < MAX_NODES kept in key order; over-cap key dropped.
         assert_eq!(
-            got[0]
+            got[1]
                 .nodes
                 .iter()
                 .map(|n| n.type_id.as_str())

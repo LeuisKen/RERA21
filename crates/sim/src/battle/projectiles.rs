@@ -1,12 +1,21 @@
 //! Delayed and area ballistics for [`Battle`] combat.
 //! Parent owns `Agent::ballistics`, `Agent::burst`, `Battle::projectiles`, Shot field wiring,
 //! and tick order (`tick_bursts` before `tick_spin` / `resolve_combat`).
+//!
+//! Special warheads run through [`Battle::warhead_hit`] before ordinary HP splash.
+//! Wall / bridge terrain damage, mid-path collision, and shrapnel splits bind via
+//! [`Battle::configure_impact`] (kept off [`Ballistics`] so rules loaders stay stable).
+//! DrainWeapon attaches via [`Battle::configure_drain_weapon`] + [`Battle::drain_attach`]
+//! on fire (no ordinary HP). Cloak / disguise gates use [`Battle::auto_target_visible`].
 
 use alloc::vec::Vec;
 
+use crate::combat::{ImpactCollision, ImpactProfile};
+// ImpactProfile lives in public `combat` so callers need no battle.rs re-export.
+
 use super::{
-    Battle, MOBILITY_FLY, MOBILITY_LAND, Order, SIDE_PLAYER, Shot, TARGETS_ALL, kind_stats,
-    mul_millipercent, targets_match,
+    Battle, MOBILITY_FLY, MOBILITY_LAND, Order, SIDE_PLAYER, Shot, TARGETS_ALL, WeaponSpec,
+    kind_stats, mul_millipercent, targets_match,
 };
 
 /// Instant / arcing / homing profile bound via [`Battle::configure_ballistics`].
@@ -53,8 +62,6 @@ const MAX_BURST: u8 = 8;
 /// Enough for `UNIT_CAP` (4096) concurrent volleys with multi-tick hang time.
 /// Excess delayed fires are deferred (no instant damage, no cooldown).
 const MAX_FLIGHTS: usize = 65_536;
-/// CellSpread scan radius hard cap (rules parse 0..=8).
-const MAX_SPREAD_CELLS: i32 = 8;
 /// Flight duration clamp (ticks). Prep missiles or accel (`acceleration_q8 > 0`) use 1800.
 const MIN_FLIGHT: u16 = 1;
 const MAX_FLIGHT: u16 = 300;
@@ -66,6 +73,11 @@ pub(super) struct Projectiles {
     flights: Vec<Flight>,
     impacts: Vec<Shot>,
     hits: Vec<Shot>,
+    /// Ordered damage records shared by combat observers and AI.
+    /// Layout: `(victim_id, victim_side, victim_kind, firer_id, firer_side, damage)`.
+    wounds: Vec<(u32, u8, u8, u32, u8, i32)>,
+    combat_start: usize,
+    settled_end: usize,
     /// Reused splash candidates: `(unit_id, dist_256)`.
     candidates: Vec<(u32, u32)>,
     /// Reused due-batch when compacting the flight list.
@@ -76,6 +88,25 @@ pub(super) struct Projectiles {
     /// Deferred script HP drops from [`Battle::scenario_damage`] (always `is_combat=false`).
     /// Promoted into `health_changes` on the next [`Battle::advance_projectiles`] cleanup.
     health_pending: Vec<(u32, i32, i32, i32, bool)>,
+    /// Sparse per-unit impact overlays (wall / shrapnel / scatter). Sorted by unit id.
+    impacts_bound: Vec<BoundImpact>,
+    /// DrainWeapon per unit slot (primary/secondary). Sorted by unit id.
+    drain_flags: Vec<BoundDrain>,
+    /// Reused shrapnel target ids for one detonation.
+    shrapnel_ids: Vec<u32>,
+}
+
+#[derive(Clone, Copy)]
+struct BoundImpact {
+    id: u32,
+    slots: [ImpactProfile; 2],
+}
+
+#[derive(Clone, Copy)]
+struct BoundDrain {
+    id: u32,
+    /// `[primary, secondary]` DrainWeapon flags.
+    slots: [bool; 2],
 }
 
 #[derive(Clone, Copy)]
@@ -97,6 +128,24 @@ struct Flight {
     spread_256: u16,
     edge_1000: u16,
     affects_allies: bool,
+    /// Weapon slot used at fire time (warhead / impact profile).
+    slot: u8,
+    collision: ImpactCollision,
+    wall: bool,
+    wall_absolute: bool,
+    wood: bool,
+    shrapnel_count: u8,
+    shrapnel_damage: i32,
+    shrapnel_range_256: u16,
+    shrapnel_speed_256: u16,
+    shrapnel_targets: u8,
+    /// Child split marker (empty-cell remainder aims only for non-shrapnel parents
+    /// when no unit targets remain; shrapnel children skip further splits).
+    is_shrapnel: bool,
+    /// Weapon `RadLevel` carried from [`ImpactProfile`] (`0` = no site).
+    rad_level: u16,
+    /// Site radius already as `ceil(CellSpread) + 1` (`0` = skip).
+    rad_radius_256: u16,
 }
 
 impl Battle {
@@ -115,6 +164,106 @@ impl Battle {
         }
         self.agents[i].ballistics = [primary, secondary];
         true
+    }
+
+    /// Bind wall / scatter / shrapnel overlay on a living unit's weapon slot (`0`/`1`).
+    pub fn configure_impact(&mut self, id: u32, slot: u8, profile: ImpactProfile) -> bool {
+        if slot > 1 {
+            return false;
+        }
+        let Some(i) = self.index_of(id) else {
+            return false;
+        };
+        if self.units[i].hp <= 0 {
+            return false;
+        }
+        let slot = usize::from(slot);
+        let mut profile = profile;
+        if profile.shrapnel_targets == 0 {
+            profile.shrapnel_targets = TARGETS_ALL;
+        }
+        match self
+            .projectiles
+            .impacts_bound
+            .binary_search_by_key(&id, |b| b.id)
+        {
+            Ok(idx) => {
+                self.projectiles.impacts_bound[idx].slots[slot] = profile;
+            }
+            Err(idx) => {
+                let mut slots = [ImpactProfile::default(); 2];
+                slots[slot] = profile;
+                self.projectiles
+                    .impacts_bound
+                    .insert(idx, BoundImpact { id, slots });
+            }
+        }
+        true
+    }
+
+    /// Bound impact overlay for `id` / slot, or default (no wall / shrapnel).
+    pub fn impact_profile(&self, id: u32, slot: u8) -> ImpactProfile {
+        if slot > 1 {
+            return ImpactProfile::default();
+        }
+        let slot = usize::from(slot);
+        match self
+            .projectiles
+            .impacts_bound
+            .binary_search_by_key(&id, |b| b.id)
+        {
+            Ok(idx) => self.projectiles.impacts_bound[idx].slots[slot],
+            Err(_) => ImpactProfile::default(),
+        }
+    }
+
+    /// Bind DrainWeapon flags for a living unit's primary / secondary slots.
+    /// When set, [`Battle::fire_shot`] attaches via [`Battle::drain_attach`] and
+    /// skips ordinary HP / splash (baseline Weapon.fire DrainWeapon path).
+    pub fn configure_drain_weapon(
+        &mut self,
+        id: u32,
+        primary: bool,
+        secondary: bool,
+    ) -> bool {
+        let Some(i) = self.index_of(id) else {
+            return false;
+        };
+        if self.units[i].hp <= 0 {
+            return false;
+        }
+        let slots = [primary, secondary];
+        match self
+            .projectiles
+            .drain_flags
+            .binary_search_by_key(&id, |b| b.id)
+        {
+            Ok(idx) => {
+                self.projectiles.drain_flags[idx].slots = slots;
+            }
+            Err(idx) => {
+                self.projectiles
+                    .drain_flags
+                    .insert(idx, BoundDrain { id, slots });
+            }
+        }
+        true
+    }
+
+    /// Whether `id` / slot is a DrainWeapon (default false).
+    pub fn is_drain_weapon(&self, id: u32, slot: u8) -> bool {
+        if slot > 1 {
+            return false;
+        }
+        let slot = usize::from(slot);
+        match self
+            .projectiles
+            .drain_flags
+            .binary_search_by_key(&id, |b| b.id)
+        {
+            Ok(idx) => self.projectiles.drain_flags[idx].slots[slot],
+            Err(_) => false,
+        }
     }
 
     /// Whether unit index `ui` still owes shots in a committed burst volley.
@@ -138,10 +287,23 @@ impl Battle {
         }
     }
 
-    /// Clear prior-tick impacts/hits, then resolve projectiles whose due tick has arrived.
+    /// Preserve only the suffix added by the host after the last simulation step.
+    pub(super) fn begin_wound_tick(&mut self) {
+        let p = &mut self.projectiles;
+        p.wounds.drain(..p.settled_end);
+        p.settled_end = 0;
+        p.combat_start = 0;
+    }
+
+    pub(super) fn finish_wound_tick(&mut self) {
+        self.projectiles.settled_end = self.projectiles.wounds.len();
+    }
+
+    /// Reset the combat view while keeping earlier damage for this tick's AI update.
     pub(super) fn advance_projectiles(&mut self) {
         self.projectiles.impacts.clear();
         self.projectiles.hits.clear();
+        self.projectiles.combat_start = self.projectiles.wounds.len();
         // Same-tick cleanup as hits: drop prior readable campaign HP events, then
         // promote deferred script damage into the readable buffer (Vec reuse).
         self.projectiles.health_changes.clear();
@@ -183,21 +345,60 @@ impl Battle {
         if self.units[ai].hp <= 0 || self.units[ti].hp <= 0 {
             return false;
         }
+        // Cloak / disguise: undetected targets are never fired on (matches targeting).
+        if !self.auto_target_visible(ai, ti) {
+            return false;
+        }
         let Some(payload) = self.shot_payload(ai, ti) else {
             return false;
         };
-        let (ballistics, damage, verses, rof, targets) = payload;
+        let (slot, ballistics, mut damage, verses, rof, targets) = payload;
         if damage <= 0 {
             return false;
         }
 
         let from_x = self.units[ai].x;
         let from_y = self.units[ai].y;
-        let aim_x = self.units[ti].x;
-        let aim_y = self.units[ti].y;
         let from_id = self.units[ai].id;
         let to_id = self.units[ti].id;
         let firer_side = self.units[ai].side;
+        // Snapshot FIREPOWER at fire time (baseline Projectile.veteranDamageMult).
+        let fire_q16 = self.veteran_damage_q16(from_id);
+        if fire_q16 != super::abilities::Q16 {
+            damage = Self::scale_q16(damage, fire_q16);
+            if damage <= 0 {
+                return false;
+            }
+        }
+        let rof = self.effective_rof_delay(from_id, rof);
+
+        // DrainWeapon: attach power drain and skip ordinary HP / flights.
+        if self.is_drain_weapon(from_id, slot) {
+            let range_cells = self
+                .select_engage_weapon(ai, ti)
+                .map(|(_, w)| w.range_256.saturating_div(256))
+                .unwrap_or(0);
+            self.apply_burst_after_fire(ai, to_id, &ballistics, rof);
+            let _ = self.drain_attach(from_id, to_id, range_cells);
+            // Tracer still records a zero-flight shot for UI / feedback.
+            if index < self.shot_buf.len() {
+                self.shot_buf[index].flight = 0;
+                self.shot_buf[index].style = 0;
+                self.shot_buf[index].anim = ballistics.anim;
+            }
+            let _ = (damage, verses, targets, firer_side, from_x, from_y);
+            return true;
+        }
+
+        let impact = self.impact_profile(from_id, slot);
+
+        // Inaccurate: deterministic aim-cell scatter (no global RNG).
+        let (mut aim_x, mut aim_y) = (self.units[ti].x, self.units[ti].y);
+        if impact.inaccurate && impact.scatter_256 > 0 {
+            let (sx, sy) = scatter_delta(from_id, self.tick, impact.scatter_256);
+            aim_x = aim_x.saturating_add(sx);
+            aim_y = aim_y.saturating_add(sy);
+        }
 
         // launch_ticks > 0 (spawned missiles): aim at launch-time ground cell like style 1.
         let style = if ballistics.launch_ticks > 0 {
@@ -209,8 +410,21 @@ impl Battle {
             }
         };
         let delayed = style != 0 && ballistics.speed_256 > 0;
+
+        // SubjectToWalls: clip path onto the first living wall; detonate there.
+        let mut collision = ImpactCollision::None;
+        let mut flight_aim_x = aim_x;
+        let mut flight_aim_y = aim_y;
+        if impact.subject_to_walls {
+            if let Some((wx, wy)) = self.first_wall_on_path(from_x, from_y, aim_x, aim_y) {
+                flight_aim_x = wx;
+                flight_aim_y = wy;
+                collision = ImpactCollision::Wall;
+            }
+        }
+
         let flight = if delayed {
-            let d256 = dist_256(from_x, from_y, aim_x, aim_y);
+            let d256 = dist_256(from_x, from_y, flight_aim_x, flight_aim_y);
             flight_ticks(
                 d256,
                 ballistics.speed_256,
@@ -234,14 +448,17 @@ impl Battle {
         // One successful fire consumes one burst slot; cooldown is inter-shot delay or ROF.
         self.apply_burst_after_fire(ai, to_id, &ballistics, rof);
 
+        // Berserk fire hits friendlies (WeaponTargeting) — snapshot into splash gate.
+        let affects_allies = ballistics.affects_allies || self.is_berserk(from_id);
+
         let record = Flight {
             due_tick: self.tick.saturating_add(u32::from(flight)),
             from_id,
             to_id,
             from_x,
             from_y,
-            aim_x,
-            aim_y,
+            aim_x: flight_aim_x,
+            aim_y: flight_aim_y,
             style: if delayed { style } else { 0 },
             flight,
             anim: ballistics.anim,
@@ -251,7 +468,24 @@ impl Battle {
             targets,
             spread_256: ballistics.spread_256,
             edge_1000: ballistics.edge_1000,
-            affects_allies: ballistics.affects_allies,
+            affects_allies,
+            slot,
+            collision,
+            wall: impact.wall,
+            wall_absolute: impact.wall_absolute,
+            wood: impact.wood,
+            shrapnel_count: impact.shrapnel_count,
+            shrapnel_damage: impact.shrapnel_damage,
+            shrapnel_range_256: impact.shrapnel_range_256,
+            shrapnel_speed_256: impact.shrapnel_speed_256,
+            shrapnel_targets: if impact.shrapnel_targets == 0 {
+                TARGETS_ALL
+            } else {
+                impact.shrapnel_targets
+            },
+            is_shrapnel: false,
+            rad_level: impact.rad_level,
+            rad_radius_256: impact.rad_radius_256,
         };
 
         if delayed {
@@ -263,6 +497,104 @@ impl Battle {
         true
     }
 
+    /// Limbo / OpenTopped rider fire from a carrier cell (firer not on the roster).
+    ///
+    /// Applies the same detonation / wound / hit / campaign accounting as roster
+    /// [`Battle::fire_shot`], using `from_id` as the sourced attacker. Instant hits
+    /// only (`style` forced to 0). `damage_1000` scales weapon damage (millipercent).
+    /// Returns whether a wounding or zero-damage contact was recorded (cooldown
+    /// is left to the caller). Cloak / disguise gates use `observer_ui`.
+    pub(super) fn fire_limbo_shot(
+        &mut self,
+        from_id: u32,
+        from_x: i32,
+        from_y: i32,
+        firer_side: u8,
+        observer_ui: usize,
+        ti: usize,
+        weapon: WeaponSpec,
+        ballistics: Ballistics,
+        damage_1000: u16,
+    ) -> bool {
+        if ti >= self.units.len() || observer_ui >= self.units.len() {
+            return false;
+        }
+        if self.units[ti].hp <= 0 || weapon.damage <= 0 {
+            return false;
+        }
+        if !self.auto_target_visible(observer_ui, ti) {
+            return false;
+        }
+        if !self.hostile(firer_side, self.units[ti].side) {
+            return false;
+        }
+        let to_id = self.units[ti].id;
+        let dist = super::chebyshev(from_x, from_y, self.units[ti].x, self.units[ti].y);
+        let range_cells = weapon.range_256.saturating_div(256);
+        if dist > range_cells {
+            return false;
+        }
+        let dist_256 = (dist as u32).saturating_mul(256);
+        if ballistics.minimum_256 > 0 && dist_256 < ballistics.minimum_256 {
+            return false;
+        }
+        let air = self.agents[ti].mobility == MOBILITY_FLY;
+        if !targets_match(weapon.targets, air) {
+            return false;
+        }
+        let mut scaled = mul_millipercent(weapon.damage, i32::from(damage_1000.max(1)));
+        if scaled <= 0 {
+            return false;
+        }
+        let fire_q16 = self.veteran_damage_q16(from_id);
+        if fire_q16 != super::abilities::Q16 {
+            scaled = Self::scale_q16(scaled, fire_q16);
+            if scaled <= 0 {
+                return false;
+            }
+        }
+        // DrainWeapon limbo path: attach only (rare for riders).
+        if self.is_drain_weapon(from_id, 0) {
+            let _ = self.drain_attach(from_id, to_id, range_cells);
+            return true;
+        }
+        let record = Flight {
+            due_tick: self.tick,
+            from_id,
+            to_id,
+            from_x,
+            from_y,
+            aim_x: self.units[ti].x,
+            aim_y: self.units[ti].y,
+            style: 0,
+            flight: 0,
+            anim: ballistics.anim,
+            damage: scaled,
+            verses: weapon.verses,
+            firer_side,
+            targets: weapon.targets,
+            spread_256: ballistics.spread_256,
+            edge_1000: ballistics.edge_1000,
+            affects_allies: ballistics.affects_allies,
+            slot: 0,
+            collision: ImpactCollision::None,
+            wall: false,
+            wall_absolute: false,
+            wood: false,
+            shrapnel_count: 0,
+            shrapnel_damage: 0,
+            shrapnel_range_256: 0,
+            shrapnel_speed_256: 0,
+            shrapnel_targets: TARGETS_ALL,
+            is_shrapnel: false,
+            rad_level: 0,
+            rad_radius_256: 0,
+        };
+        self.ensure_occupancy();
+        self.detonate_flight(record);
+        true
+    }
+
     /// Impacts from the latest combat phase (includes misses). Cleared in [`Self::advance_projectiles`].
     pub fn impacts(&self) -> &[Shot] {
         &self.projectiles.impacts
@@ -271,6 +603,19 @@ impl Battle {
     /// Actual HP deductions from the latest combat phase; `to` is the victim id.
     pub fn hits(&self) -> &[Shot] {
         &self.projectiles.hits
+    }
+
+    /// Damage since the latest projectile phase began.
+    /// Same clear cadence as [`Self::hits`]. Tuple:
+    /// `(victim_id, victim_side, victim_kind, firer_id, firer_side, damage)`.
+    pub fn combat_wounds(&self) -> &[(u32, u8, u8, u32, u8, i32)] {
+        &self.projectiles.wounds[self.projectiles.combat_start..]
+    }
+
+    /// Stable damage input for every seat in the last completed tick. Host
+    /// effects applied after that boundary enter the next tick in source order.
+    pub fn settled_wounds(&self) -> &[(u32, u8, u8, u32, u8, i32)] {
+        &self.projectiles.wounds[..self.projectiles.settled_end]
     }
 
     /// Campaign HP drops for trigger observe: `(id, prev_hp, new_hp, max_hp, is_combat)`.
@@ -292,6 +637,45 @@ impl Battle {
     /// overload combat, and scenario cell damage that actually reduce HP are recorded.
     pub fn campaign_health_changes(&self) -> &[(u32, i32, i32, i32, bool)] {
         &self.projectiles.health_changes
+    }
+
+    /// Seat for a wound packet. `firer_id == 0` is source-free (seat 0) and must
+    /// not be confused with a living player-0 unit (`firer_id != 0`, side 0).
+    /// Missing / dead firers also resolve to source-free seat 0.
+    pub(super) fn wound_firer_side(&self, firer_id: u32) -> u8 {
+        if firer_id == 0 {
+            return 0;
+        }
+        match self.index_of(firer_id) {
+            Some(i) if self.units[i].hp > 0 => self.units[i].side,
+            _ => 0,
+        }
+    }
+
+    /// Record one skirmish / threat wound packet (all battles).
+    /// `firer_id == 0` keeps source-free seat provenance for superweapons;
+    /// a real player-0 firer keeps `firer_id != 0` with `firer_side == 0`.
+    pub(super) fn push_combat_wound(
+        &mut self,
+        victim_id: u32,
+        firer_id: u32,
+        firer_side: u8,
+        damage: i32,
+    ) {
+        if damage <= 0 {
+            return;
+        }
+        let Some(vi) = self.index_of(victim_id) else {
+            return;
+        };
+        self.projectiles.wounds.push((
+            victim_id,
+            self.units[vi].side,
+            self.units[vi].kind,
+            firer_id,
+            firer_side,
+            damage,
+        ));
     }
 
     /// Record one campaign HP drop. Combat → readable buffer; script → pending.
@@ -410,8 +794,8 @@ impl Battle {
         if self.units[ti].hp <= 0 {
             return false;
         }
-        // Skirmish / campaign: only keep a volley while the locked target stays hostile.
-        if !self.hostile(self.units[ui].side, self.units[ti].side) {
+        // Skirmish / campaign: keep volley while combat targeting still allows it.
+        if !self.combat_may_target(ui, ti) {
             return false;
         }
         if !self.can_engage_target(ui, ti) {
@@ -423,12 +807,17 @@ impl Battle {
         true
     }
 
-    fn shot_payload(&self, ai: usize, ti: usize) -> Option<(Ballistics, i32, [i32; 11], u16, u8)> {
+    fn shot_payload(
+        &self,
+        ai: usize,
+        ti: usize,
+    ) -> Option<(u8, Ballistics, i32, [i32; 11], u16, u8)> {
         match self.agents[ai].spec.as_ref() {
             Some(_) => {
                 let (slot, weapon) = self.select_engage_weapon(ai, ti)?;
                 let ballistics = self.agents[ai].ballistics[usize::from(slot)];
                 Some((
+                    slot,
                     ballistics,
                     weapon.damage,
                     *weapon.verses,
@@ -439,6 +828,7 @@ impl Battle {
             None => {
                 let stats = kind_stats(self.units[ai].kind);
                 Some((
+                    0,
                     self.agents[ai].ballistics[0],
                     stats.damage,
                     [1000; 11],
@@ -464,8 +854,49 @@ impl Battle {
             anim: flight.anim,
         });
 
+        // Weapon RadLevel → radiation site at the impact cell (baseline Warhead.detonate).
+        // Shrapnel children skip; parent detonation covers the epicenter once.
+        if !flight.is_shrapnel && flight.rad_level > 0 && flight.rad_radius_256 > 0 {
+            let _ = self.create_rad_site_256(impact_x, impact_y, flight.rad_level, flight.rad_radius_256);
+        }
+
+        // Special warhead on the aimed primary before ordinary splash / terrain.
+        // Consuming warheads skip HP splash and terrain (baseline detonateNormally=false).
+        let mut detonate_normally = true;
+        let mut delay_kill_primary = false;
+        if flight.collision != ImpactCollision::Wall {
+            if let Some((primary_id, _)) =
+                self.direct_victim(&flight, impact_x, impact_y, homing_alive)
+            {
+                if let (Some(ai), Some(ti)) =
+                    (self.index_of(flight.from_id), self.index_of(primary_id))
+                {
+                    if self.units[ai].hp > 0 && self.units[ti].hp > 0 {
+                        let effects = self.warhead_effects(flight.from_id, flight.slot);
+                        if effects.any() {
+                            let hit =
+                                self.warhead_hit(ai, ti, flight.damage, flight.slot, Some(effects));
+                            detonate_normally = hit.detonate_normally;
+                            delay_kill_primary = effects.causes_delay_kill
+                                && self.units[ti].kind == super::KIND_BASE;
+                        }
+                    }
+                }
+            }
+        }
+
+        if !detonate_normally {
+            self.spawn_shrapnel(&flight, impact_x, impact_y);
+            return;
+        }
+
+        // Terrain (walls / bridges) — sourced by the flight firer, never attacker 0.
+        self.apply_terrain_damage(&flight, impact_x, impact_y);
+
         self.projectiles.candidates.clear();
-        if flight.spread_256 == 0 {
+        if flight.collision == ImpactCollision::Wall && flight.spread_256 == 0 {
+            // Wall clip with no CellSpread: no phantom unit hit beyond the wall.
+        } else if flight.spread_256 == 0 {
             if let Some((victim_id, dist)) =
                 self.direct_victim(&flight, impact_x, impact_y, homing_alive)
             {
@@ -498,19 +929,47 @@ impl Battle {
             if !self.splash_eligible(&flight, vi) {
                 continue;
             }
+            // Iron curtain / temporal warp: no ordinary HP from this detonation.
+            if self.status_invulnerable(victim_id) {
+                continue;
+            }
             let armor = self.agents[vi].spec.map(|s| s.armor.min(10)).unwrap_or(0);
             let center = mul_millipercent(flight.damage, flight.verses[usize::from(armor)]);
             if center == 0 {
                 continue;
             }
-            let applied = falloff_damage(center, dist_256, flight.spread_256, flight.edge_1000);
+            let mut applied = falloff_damage(center, dist_256, flight.spread_256, flight.edge_1000);
             if applied == 0 {
                 continue;
+            }
+            // Veteran STRONGER divides received damage (baseline Warhead.computeDamage).
+            applied = Self::apply_armor_q16(applied, self.veteran_armor_q16(victim_id));
+            if applied == 0 {
+                continue;
+            }
+            // Delay-kill buildings: leave 1 HP when this hit would finish them.
+            if delay_kill_primary && victim_id == flight.to_id && applied >= self.units[vi].hp {
+                applied = self.units[vi].hp.saturating_sub(1);
+                if applied == 0 {
+                    continue;
+                }
             }
             let before = self.units[vi].hp;
             self.units[vi].hp = self.units[vi].hp.saturating_sub(applied);
             let after = self.units[vi].hp;
+            // All battles: wound packet for skirmish threat (firer seat snapshot).
+            if applied > 0 && before > after {
+                self.projectiles.wounds.push((
+                    victim_id,
+                    self.units[vi].side,
+                    self.units[vi].kind,
+                    flight.from_id,
+                    flight.firer_side,
+                    before.saturating_sub(after),
+                ));
+            }
             // Campaign only: real HP drop before cull (incl. splash kills). Non-campaign skips.
+            // Combat detonations are always sourced (`is_combat=true`); never confuse with script.
             self.push_campaign_health_change(victim_id, vi, before, after, true);
             // First living→dead combat kill only; attacker is flight firer (splash included).
             // Mutual exclusion: already-dead victims skipped above; non-lethal skips here.
@@ -519,6 +978,7 @@ impl Battle {
                     id: victim_id,
                     attacker: flight.from_id,
                 });
+                let _ = self.abilities_note_kill(flight.from_id, victim_id, false);
             }
             if victim_id == flight.to_id {
                 primary_hurt = true;
@@ -548,6 +1008,7 @@ impl Battle {
         if primary_hurt {
             self.retaliate_from_primary(&flight);
         }
+        self.spawn_shrapnel(&flight, impact_x, impact_y);
     }
 
     fn impact_cell(&self, flight: &Flight) -> (i32, i32, bool) {
@@ -653,7 +1114,8 @@ impl Battle {
         if victim.id == flight.from_id {
             return false;
         }
-        // Fire-time firer_side + Battle::allied: no FF unless affects_allies.
+        // Fire-time firer_side + Battle::allied: no FF unless affects_allies
+        // (also set when the firer was berserk at launch).
         // Snapshot side ignores later control / death of the firer unit.
         if !flight.affects_allies && self.allied(flight.firer_side, victim.side) {
             return false;
@@ -741,6 +1203,253 @@ impl Battle {
             dist_256(ix, iy, u.x, u.y)
         }
     }
+
+    /// First living wall cell on the inclusive line from `(fx,fy)` toward `(tx,ty)`.
+    /// Skips the firer's own cell. Returns `None` when the path is clear.
+    fn first_wall_on_path(&self, fx: i32, fy: i32, tx: i32, ty: i32) -> Option<(i32, i32)> {
+        let Some(grid) = self.terrain_grid() else {
+            return None;
+        };
+        let steps = (tx - fx).unsigned_abs().max((ty - fy).unsigned_abs());
+        if steps == 0 {
+            return None;
+        }
+        let steps_i = i32::try_from(steps).unwrap_or(i32::MAX);
+        let mut i = 1;
+        while i <= steps_i {
+            let x = fx + ((tx - fx).saturating_mul(i)) / steps_i;
+            let y = fy + ((ty - fy).saturating_mul(i)) / steps_i;
+            if let Some(cell) = grid.get(x, y) {
+                if cell.wall && cell.wall_hp > 0 {
+                    return Some((x, y));
+                }
+            }
+            i = i.saturating_add(1);
+        }
+        None
+    }
+
+    /// Damage wall / bridge overlays at the impact cell when the impact profile allows.
+    /// Terrain edits do not invent campaign Destroyed attackers (firer stays on unit hits only).
+    ///
+    /// Bridges use field half-then-collapse ([`Battle::field_damage_bridge_cell`]) when a
+    /// piece exists — gated on the field piece table, not terrain-grid sync (tests / maps
+    /// may register pieces before a terrain grid is bound). Absolute wall warheads demolish
+    /// the span. No field piece → no fixed one-shot HP wipe.
+    fn apply_terrain_damage(&mut self, flight: &Flight, x: i32, y: i32) {
+        let can_wall = flight.wall || flight.wall_absolute;
+        let can_wood = flight.wood;
+        if !can_wall && !can_wood {
+            return;
+        }
+        // Bridges require an explicit wall-capable warhead (baseline: wall flag).
+        // Prefer field half-then-collapse; never one-shot wipe a live deck.
+        if can_wall {
+            if flight.wall_absolute {
+                if !self.field_destroy_bridge_at(x, y) {
+                    let _ = self.destroy_terrain_bridge(x, y);
+                }
+            } else {
+                // Half HP → collapse syncs terrain via field; no piece = no-op.
+                let _ = self.field_damage_bridge_cell(x, y);
+            }
+        }
+        let has_wall = self
+            .terrain_grid()
+            .and_then(|g| g.get(x, y))
+            .is_some_and(|c| c.wall && c.wall_hp > 0);
+        if !has_wall {
+            return;
+        }
+        let damage = if flight.wall_absolute {
+            u16::MAX
+        } else {
+            u16::try_from(flight.damage.max(0)).unwrap_or(u16::MAX)
+        };
+        let _ = self.damage_terrain_wall(x, y, damage);
+    }
+
+    /// Spawn child split flights toward nearby hostile units (deterministic id order).
+    fn spawn_shrapnel(&mut self, parent: &Flight, impact_x: i32, impact_y: i32) {
+        let count = parent.shrapnel_count;
+        if count == 0 || parent.shrapnel_damage <= 0 {
+            return;
+        }
+        if self.projectiles.flights.len() >= MAX_FLIGHTS {
+            return;
+        }
+        let range = u32::from(parent.shrapnel_range_256.max(256));
+        let targets_mask = if parent.shrapnel_targets == 0 {
+            TARGETS_ALL
+        } else {
+            parent.shrapnel_targets
+        };
+        self.projectiles.shrapnel_ids.clear();
+        for (ui, u) in self.units.iter().enumerate() {
+            if u.hp <= 0 || u.id == parent.from_id {
+                continue;
+            }
+            if !self.hostile(parent.firer_side, u.side) {
+                continue;
+            }
+            let air = self.agents[ui].mobility == MOBILITY_FLY;
+            if !targets_match(targets_mask, air) {
+                continue;
+            }
+            let d = self.unit_dist_256(ui, impact_x, impact_y);
+            if d == 0 || d > range {
+                continue;
+            }
+            self.projectiles.shrapnel_ids.push(u.id);
+        }
+        self.projectiles.shrapnel_ids.sort_unstable();
+        self.projectiles.shrapnel_ids.dedup();
+        // Detach ids so child detonations can reuse the scratch buffer.
+        let mut pending = core::mem::take(&mut self.projectiles.shrapnel_ids);
+
+        let mut spawned = 0u8;
+        let mut pi = 0;
+        while pi < pending.len() {
+            if spawned >= count {
+                break;
+            }
+            if self.projectiles.flights.len() >= MAX_FLIGHTS {
+                break;
+            }
+            let tid = pending[pi];
+            pi = pi.saturating_add(1);
+            let Some(ti) = self.index_of(tid) else {
+                continue;
+            };
+            if self.units[ti].hp <= 0 {
+                continue;
+            }
+            let tx = self.units[ti].x;
+            let ty = self.units[ti].y;
+            let d256 = dist_256(impact_x, impact_y, tx, ty);
+            // `shrapnel_speed_256 == 0` → instant child (same-tick detonation).
+            let flight_t = if parent.shrapnel_speed_256 == 0 {
+                0
+            } else {
+                flight_ticks(d256, parent.shrapnel_speed_256, 0, 0)
+            };
+            let delayed = flight_t > 0;
+            let child = Flight {
+                due_tick: self.tick.saturating_add(u32::from(flight_t)),
+                from_id: parent.from_id,
+                to_id: tid,
+                from_x: impact_x,
+                from_y: impact_y,
+                aim_x: tx,
+                aim_y: ty,
+                style: if delayed { 1 } else { 0 },
+                flight: flight_t,
+                anim: parent.anim,
+                damage: parent.shrapnel_damage,
+                verses: parent.verses,
+                firer_side: parent.firer_side,
+                targets: targets_mask,
+                spread_256: 0,
+                edge_1000: 1000,
+                affects_allies: false,
+                slot: parent.slot,
+                collision: ImpactCollision::None,
+                wall: false,
+                wall_absolute: false,
+                wood: false,
+                // One generation of splits unless the child profile re-binds count.
+                shrapnel_count: 0,
+                shrapnel_damage: 0,
+                shrapnel_range_256: 0,
+                shrapnel_speed_256: 0,
+                shrapnel_targets: 0,
+                is_shrapnel: true,
+                rad_level: 0,
+                rad_radius_256: 0,
+            };
+            if delayed {
+                self.projectiles.flights.push(child);
+            } else {
+                self.detonate_flight(child);
+            }
+            spawned = spawned.saturating_add(1);
+        }
+        pending.clear();
+        self.projectiles.shrapnel_ids = pending;
+        // Remaining count → deterministic empty-cell aims (primary detonation only;
+        // shrapnel children do not fan into further empty tiles).
+        if parent.is_shrapnel {
+            return;
+        }
+        while spawned < count && self.projectiles.flights.len() < MAX_FLIGHTS {
+            let n = u32::from(spawned);
+            let (dx, dy) = scatter_delta(
+                parent.from_id.wrapping_add(n).wrapping_add(parent.to_id),
+                self.tick.wrapping_add(n),
+                parent.shrapnel_range_256.max(256),
+            );
+            let tx = impact_x.saturating_add(dx);
+            let ty = impact_y.saturating_add(dy);
+            let d256 = dist_256(impact_x, impact_y, tx, ty);
+            let flight_t = if parent.shrapnel_speed_256 == 0 {
+                0
+            } else {
+                flight_ticks(d256, parent.shrapnel_speed_256, 0, 0)
+            };
+            let child = Flight {
+                due_tick: self.tick.saturating_add(u32::from(flight_t)),
+                from_id: parent.from_id,
+                to_id: 0,
+                from_x: impact_x,
+                from_y: impact_y,
+                aim_x: tx,
+                aim_y: ty,
+                style: if flight_t > 0 { 1 } else { 0 },
+                flight: flight_t,
+                anim: parent.anim,
+                damage: parent.shrapnel_damage,
+                verses: parent.verses,
+                firer_side: parent.firer_side,
+                targets: targets_mask,
+                spread_256: 0,
+                edge_1000: 1000,
+                affects_allies: false,
+                slot: parent.slot,
+                collision: ImpactCollision::None,
+                wall: false,
+                wall_absolute: false,
+                wood: false,
+                shrapnel_count: 0,
+                shrapnel_damage: 0,
+                shrapnel_range_256: 0,
+                shrapnel_speed_256: 0,
+                shrapnel_targets: 0,
+                is_shrapnel: true,
+                rad_level: 0,
+                rad_radius_256: 0,
+            };
+            if flight_t > 0 {
+                self.projectiles.flights.push(child);
+            } else {
+                self.detonate_flight(child);
+            }
+            spawned = spawned.saturating_add(1);
+        }
+    }
+}
+
+/// Deterministic aim offset in cells from a 256-fixed scatter budget.
+fn scatter_delta(seed_a: u32, seed_b: u32, scatter_256: u16) -> (i32, i32) {
+    if scatter_256 == 0 {
+        return (0, 0);
+    }
+    let cells = i32::from(scatter_256 / 256).max(1);
+    let h = seed_a
+        .wrapping_mul(0x9E37_79B9)
+        .wrapping_add(seed_b.wrapping_mul(0x85EB_CA6B));
+    let dx = (h % (2 * cells as u32 + 1)) as i32 - cells;
+    let dy = ((h / 7) % (2 * cells as u32 + 1)) as i32 - cells;
+    (dx, dy)
 }
 
 /// Inter-shot cooldown: configured BurstDelay, or deterministic 3..=5 (no global RNG).
@@ -757,8 +1466,7 @@ fn spread_scan_radius(spread_256: u16) -> i32 {
     if spread_256 == 0 {
         return 0;
     }
-    let cells = (u32::from(spread_256).saturating_add(255)) / 256;
-    (cells as i32).clamp(1, MAX_SPREAD_CELLS)
+    i32::from(spread_256.div_ceil(256))
 }
 
 /// Prep (`launch_ticks`) + travel, saturated then narrowed to `u16`.
@@ -901,8 +1609,8 @@ fn isqrt_u64(n: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::super::{
-        CampaignEvent, KIND_INFANTRY, KIND_TANK, Order, SIDE_ALLY, SIDE_ENEMY, SIDE_PLAYER,
-        TARGETS_AIR, TARGETS_ALL, TARGETS_GROUND, Unit, UnitSpec, default_hp,
+        CampaignEvent, KIND_BASE, KIND_INFANTRY, KIND_TANK, Order, SIDE_ALLY, SIDE_ENEMY,
+        SIDE_PLAYER, TARGETS_AIR, TARGETS_ALL, TARGETS_GROUND, Unit, UnitSpec, default_hp,
     };
     use super::*;
     use alloc::vec;
@@ -1837,6 +2545,42 @@ mod tests {
     }
 
     #[test]
+    fn combat_wounds_record_firer_side_even_outside_campaign() {
+        let mut b = Battle::new(
+            4,
+            1,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 0, 0),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 1, 0),
+            ],
+            open_map(4, 1),
+        );
+        assert!(!b.campaign);
+        assert!(b.configure(1, gunner(40, 8)));
+        assert!(b.configure(2, unarmed()));
+        let before = b.units[ai(&b, 2)].hp;
+        b.attack(&[1], 2);
+        b.tick();
+        let wounds = b.combat_wounds();
+        assert!(
+            !wounds.is_empty(),
+            "non-campaign battles must still emit wound packets"
+        );
+        let (vid, vside, _vkind, firer, fside, dmg) = wounds[0];
+        assert_eq!(vid, 2);
+        assert_eq!(vside, SIDE_ENEMY);
+        assert_eq!(firer, 1);
+        assert_eq!(fside, SIDE_PLAYER);
+        assert!(dmg > 0);
+        assert!(b.units[ai(&b, 2)].hp < before);
+        // Next combat phase clears prior wounds with hits.
+        b.tick();
+        // May be empty if no further fire, or replaced — never retain the prior tick alone
+        // without a clear; advance_projectiles always clears first.
+        let _ = b.combat_wounds();
+    }
+
+    #[test]
     fn campaign_health_records_lethal_combat_including_splash() {
         let mut b = Battle::new(
             6,
@@ -2328,5 +3072,579 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn warhead_hit_consumes_ordinary_splash_hp() {
+        use super::super::control::WarheadEffects;
+        let mut b = Battle::new(
+            4,
+            1,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+                u(2, SIDE_ENEMY, KIND_TANK, 1, 0),
+            ],
+            open_map(4, 1),
+        );
+        assert!(b.configure(1, gunner(40, 8)));
+        assert!(b.configure(2, unarmed()));
+        // Psychedelic consumes detonation (no HP) but still goes through fire_shot
+        // (unlike mind-control Special.capacity which short-circuits collect).
+        assert!(b.configure_warhead(
+            1,
+            0,
+            WarheadEffects {
+                psychedelic: true,
+                ..WarheadEffects::default()
+            },
+        ));
+        let before = b.units[ai(&b, 2)].hp;
+        b.attack(&[1], 2);
+        b.tick();
+        assert_eq!(
+            b.units[ai(&b, 2)].hp, before,
+            "consuming warhead must skip ordinary HP"
+        );
+        assert!(b.hits().is_empty(), "no ordinary hit packets");
+        assert!(b.is_berserk(2), "psychedelic still applies its special");
+    }
+
+    #[test]
+    fn impact_wall_absolute_clears_terrain_wall() {
+        use crate::combat::ImpactProfile;
+        use crate::map::terrain::Grid;
+        let mut b = Battle::new(
+            4,
+            1,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 0, 0),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 3, 0),
+            ],
+            open_map(4, 1),
+        );
+        let mut g = Grid::default();
+        g.resize(4, 1);
+        assert!(g.set_wall(1, 0, 80));
+        assert!(b.bind_terrain(g));
+        assert!(b.configure(1, gunner(40, 8)));
+        assert!(b.configure(2, unarmed()));
+        assert!(b.configure_impact(
+            1,
+            0,
+            ImpactProfile {
+                subject_to_walls: true,
+                wall: true,
+                wall_absolute: true,
+                ..ImpactProfile::default()
+            },
+        ));
+        // Arc so the path crosses the wall cell before the target.
+        assert!(b.configure_ballistics(
+            1,
+            Ballistics {
+                style: 1,
+                speed_256: 256,
+                spread_256: 0,
+                edge_1000: 1000,
+                affects_allies: false,
+                anim: [0; 16],
+                burst: 1,
+                burst_delays: [0; 7],
+                minimum_256: 0,
+                launch_ticks: 0,
+                acceleration_q8: 0,
+            },
+            Ballistics::default(),
+        ));
+        b.attack(&[1], 2);
+        // Flight due next tick(s); advance until impact.
+        for _ in 0..8 {
+            b.tick();
+            if b.terrain_grid()
+                .and_then(|g| g.get(1, 0))
+                .is_some_and(|c| !c.wall || c.wall_hp == 0)
+            {
+                break;
+            }
+        }
+        let wall_gone = b
+            .terrain_grid()
+            .and_then(|g| g.get(1, 0))
+            .is_some_and(|c| !c.wall || c.wall_hp == 0);
+        assert!(wall_gone, "wall-absolute impact must clear the wall cell");
+    }
+
+    #[test]
+    fn shrapnel_spawns_sourced_child_hits() {
+        use crate::combat::ImpactProfile;
+        let mut b = Battle::new(
+            8,
+            1,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 0, 0),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 1, 0),
+                u(3, SIDE_ENEMY, KIND_INFANTRY, 3, 0),
+            ],
+            open_map(8, 1),
+        );
+        assert!(b.configure(1, gunner(10, 8)));
+        assert!(b.configure(2, unarmed()));
+        assert!(b.configure(3, unarmed()));
+        assert!(b.configure_impact(
+            1,
+            0,
+            ImpactProfile {
+                shrapnel_count: 2,
+                shrapnel_damage: 15,
+                shrapnel_range_256: 4 * 256,
+                shrapnel_speed_256: 0, // instant children
+                shrapnel_targets: TARGETS_ALL,
+                ..ImpactProfile::default()
+            },
+        ));
+        let hp3_before = b.units[ai(&b, 3)].hp;
+        b.attack(&[1], 2);
+        b.tick();
+        assert!(
+            b.units[ai(&b, 3)].hp < hp3_before,
+            "shrapnel must wound a nearby foe with firer-sourced damage"
+        );
+        assert!(
+            b.combat_wounds()
+                .iter()
+                .any(|&(vid, _, _, firer, _, dmg)| vid == 3 && firer == 1 && dmg > 0),
+            "shrapnel wounds stay sourced to the parent firer"
+        );
+    }
+
+    #[test]
+    fn drain_weapon_attaches_without_hp_damage() {
+        let mut b = Battle::new(
+            6,
+            3,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 1, 1),
+                u(2, SIDE_ENEMY, KIND_BASE, 3, 1),
+            ],
+            open_map(6, 3),
+        );
+        assert!(b.configure(1, gunner(25, 8)));
+        assert!(b.configure_drain_weapon(1, true, false));
+        // size, parasiteable, drainable, warpable, bombable, organic, immune_psionics, immune_poison
+        assert!(b.configure_status(2, 1, false, true, false, false, false, false, false));
+        let ei = ai(&b, 2);
+        let hp_before = b.units[ei].hp;
+        b.shot_buf.push(Shot {
+            from: 1,
+            to: 2,
+            x: 1,
+            y: 1,
+            tx: 3,
+            ty: 1,
+            tick: 0,
+            flight: 0,
+            style: 0,
+            anim: [0; 16],
+        });
+        assert!(b.fire_shot(0, ai(&b, 1), ei));
+        assert_eq!(b.units[ei].hp, hp_before, "DrainWeapon must not deal HP");
+        assert!(b.is_draining(1), "drain_attach must arm the link");
+        assert!(b.is_drain_victim(2));
+    }
+
+    #[test]
+    fn fire_shot_refuses_undetected_cloak() {
+        use super::super::abilities::UnitAbilityBind;
+        let mut b = Battle::new(
+            8,
+            3,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 1, 1),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 3, 1),
+            ],
+            open_map(8, 3),
+        );
+        b.abilities.ensure_len(b.units().len());
+        assert!(b.configure(1, gunner(40, 8)));
+        assert!(b.configure(2, unarmed()));
+        assert!(b.configure_abilities(
+            2,
+            UnitAbilityBind {
+                cloakable: true,
+                ..UnitAbilityBind::default()
+            },
+        ));
+        b.tick_abilities();
+        assert!(b.is_cloaked(2));
+        let ei = ai(&b, 2);
+        let hp_before = b.units[ei].hp;
+        b.shot_buf.push(Shot {
+            from: 1,
+            to: 2,
+            x: 1,
+            y: 1,
+            tx: 3,
+            ty: 1,
+            tick: 0,
+            flight: 0,
+            style: 0,
+            anim: [0; 16],
+        });
+        assert!(
+            !b.fire_shot(0, ai(&b, 1), ei),
+            "undetected cloak must block fire_shot"
+        );
+        assert_eq!(b.units[ei].hp, hp_before);
+    }
+
+    #[test]
+    fn bridge_projectile_uses_field_half_collapse_not_fixed_wipe() {
+        use super::super::overlay_ids;
+        let mut b = Battle::new(
+            4,
+            1,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 0, 0),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 3, 0),
+            ],
+            open_map(4, 1),
+        );
+        assert!(b.field_add_bridge(1, 0, overlay_ids::LOW_WOOD_MIN + 8, 100));
+        assert!(b.configure(1, gunner(40, 8)));
+        use crate::combat::ImpactProfile;
+        assert!(b.configure_impact(
+            1,
+            0,
+            ImpactProfile {
+                wall: true,
+                ..ImpactProfile::default()
+            },
+        ));
+        // Aim at empty bridge cell via inaccurate? Direct flight aim at bridge.
+        let flight = Flight {
+            due_tick: 0,
+            from_id: 1,
+            to_id: 2,
+            from_x: 0,
+            from_y: 0,
+            aim_x: 1,
+            aim_y: 0,
+            style: 0,
+            flight: 0,
+            anim: [0; 16],
+            damage: 40,
+            verses: [1000; 11],
+            firer_side: SIDE_PLAYER,
+            targets: TARGETS_ALL,
+            spread_256: 0,
+            edge_1000: 1000,
+            affects_allies: false,
+            slot: 0,
+            collision: ImpactCollision::None,
+            wall: true,
+            wall_absolute: false,
+            wood: false,
+            shrapnel_count: 0,
+            shrapnel_damage: 0,
+            shrapnel_range_256: 0,
+            shrapnel_speed_256: 0,
+            shrapnel_targets: TARGETS_ALL,
+            is_shrapnel: false,
+            rad_level: 0,
+            rad_radius_256: 0,
+        };
+        b.apply_terrain_damage(&flight, 1, 0);
+        let pieces = b.field_bridge_pieces();
+        let piece = pieces
+            .iter()
+            .find(|p| p.x == 1 && p.y == 0)
+            .expect("bridge piece");
+        assert!(piece.hp > 0, "first hit only halves — deck survives");
+        assert_eq!(piece.hp, 50, "half of max_hp=100");
+        b.apply_terrain_damage(&flight, 1, 0);
+        assert!(
+            b.field_bridge_pieces()
+                .iter()
+                .all(|p| !(p.x == 1 && p.y == 0 && p.hp > 0)),
+            "second hit collapses via field state"
+        );
+    }
+
+    /// Cross-tick: status DoT wound is cleared by advance_projectiles; campaign
+    /// health promotes once via pre_clear; firer seat stays the living attacker.
+    #[test]
+    fn status_dot_cleared_by_advance_health_promotes_seat_kept() {
+        use super::super::control::WarheadEffects;
+        let mut b = Battle::new(
+            4,
+            1,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 1, 0),
+            ],
+            open_map(4, 1),
+        );
+        b.set_campaign(true);
+        assert!(b.configure(1, unarmed()));
+        assert!(b.configure(2, unarmed()));
+        let ai_i = ai(&b, 1);
+        let ti = ai(&b, 2);
+        b.units[ti].hp = 100;
+        let max = b.unit_max_hp(ti);
+        // Real warhead apply path (poison overlay) — do not widen status_poison.
+        let hit = b.warhead_hit(
+            ai_i,
+            ti,
+            30,
+            0,
+            Some(WarheadEffects {
+                poison: true,
+                ..WarheadEffects::default()
+            }),
+        );
+        assert!(hit.applied_special, "poison warhead must install DoT");
+        // Mid-status: wound present with player seat before projectile clear.
+        b.tick_status();
+        let mid = b.combat_wounds();
+        assert_eq!(mid.len(), 1);
+        assert_eq!(mid[0].0, 2);
+        assert_eq!(mid[0].3, 1);
+        assert_eq!(mid[0].4, SIDE_PLAYER, "DoT keeps living firer seat");
+        assert!(mid[0].5 > 0);
+        let after_status = hp(&b, 2);
+        assert!(after_status < 100);
+
+        // Clear only — no second status tick — so health promotes exactly once.
+        b.advance_projectiles();
+        assert!(
+            b.combat_wounds().is_empty(),
+            "prior status wound must not survive advance_projectiles clear"
+        );
+        let ch = b.campaign_health_changes();
+        assert_eq!(ch.len(), 1, "pre-clear DoT health once: {ch:?}");
+        assert_eq!(
+            ch[0],
+            (2, 100.min(max), after_status.min(max), max, true)
+        );
+
+        // Next advance with no pending: no replay.
+        b.advance_projectiles();
+        assert!(b.campaign_health_changes().is_empty());
+    }
+
+    /// Source-free (`firer_id == 0`) stays distinct from a living player-0 firer.
+    #[test]
+    fn source_free_and_player_zero_firer_seats_differ_by_id() {
+        let mut b = Battle::new(
+            4,
+            1,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 0, 0),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 1, 0),
+            ],
+            open_map(4, 1),
+        );
+        assert_eq!(b.wound_firer_side(0), 0, "source-free seat");
+        assert_eq!(b.wound_firer_side(1), SIDE_PLAYER, "living player-0 unit");
+        assert!(b.power_damage(2, 5, 0, 0, true) > 0);
+        let free = b.combat_wounds().last().copied().expect("source-free wound");
+        assert_eq!(free.3, 0);
+        assert_eq!(free.4, 0);
+        assert!(b.power_damage(2, 5, 1, SIDE_PLAYER, true) > 0);
+        let sourced = b.combat_wounds().last().copied().expect("sourced wound");
+        assert_eq!(sourced.3, 1, "player-0 keeps non-zero firer id");
+        assert_eq!(sourced.4, SIDE_PLAYER);
+        assert_ne!(free.3, sourced.3, "source-free and player-0 must not collapse");
+    }
+
+    /// Two reveal passes over the same wound buffer stay idempotent (instant-after-reveal).
+    #[test]
+    fn combat_wound_reveal_passes_are_idempotent() {
+        use super::super::abilities::UnitAbilityBind;
+        let mut b = Battle::new(
+            4,
+            1,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 0, 0),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 1, 0),
+            ],
+            open_map(4, 1),
+        );
+        assert!(b.configure(2, unarmed()));
+        assert!(b.configure_abilities(
+            2,
+            UnitAbilityBind {
+                cloakable: true,
+                ..UnitAbilityBind::default()
+            },
+        ));
+        // Direct wound + dual reveal (mirrors delayed then instant passes).
+        b.push_combat_wound(2, 1, SIDE_PLAYER, 7);
+        b.abilities_on_combat_wounds();
+        b.abilities_on_combat_wounds();
+        assert_eq!(b.combat_wounds().len(), 1, "reveal must not duplicate wounds");
+        assert_eq!(b.combat_wounds()[0].5, 7);
+    }
+
+    /// Instant fire with RadLevel impact → site at the aimed cell.
+    #[test]
+    fn spread_does_not_stop_at_eight_cells() {
+        assert_eq!(spread_scan_radius(0),0);
+        assert_eq!(spread_scan_radius(10*256),10);
+        assert_eq!(spread_scan_radius(10*256+1),11);
+        assert_eq!(spread_scan_radius(u16::MAX),256);
+    }
+
+    #[test]
+    fn instant_hit_creates_rad_site_from_impact_profile() {
+        use crate::combat::ImpactProfile;
+        let mut b = Battle::new(
+            6,
+            1,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 0, 0),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 3, 0),
+            ],
+            open_map(6, 1),
+        );
+        assert!(b.configure(1, gunner(10, 5)));
+        assert!(b.configure(2, unarmed()));
+        assert!(b.configure_ballistics(1, Ballistics::default(), Ballistics::default()));
+        assert!(b.configure_impact(
+            1,
+            0,
+            ImpactProfile {
+                rad_level: 120,
+                rad_radius_256: 2 * 256,
+                ..ImpactProfile::default()
+            },
+        ));
+        assert_eq!(b.rad_site_level_at(3, 0), 0);
+        b.attack(&[1], 2);
+        b.tick();
+        assert!(b.rad_site_level_at(3, 0) >= 120, "instant hit must seed rad site");
+        assert!(b.radiation_active());
+    }
+
+    /// Arc projectile: site appears on impact tick, not at fire time.
+    #[test]
+    fn ballistic_hit_creates_rad_site_on_detonation() {
+        use crate::combat::ImpactProfile;
+        let mut b = Battle::new(
+            8,
+            1,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 0, 0),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 4, 0),
+            ],
+            open_map(8, 1),
+        );
+        assert!(b.configure(1, gunner(10, 5)));
+        assert!(b.configure(2, unarmed()));
+        assert!(b.configure_ballistics(
+            1,
+            Ballistics {
+                style: 1,
+                speed_256: 64,
+                edge_1000: 1000,
+                ..Ballistics::default()
+            },
+            Ballistics::default(),
+        ));
+        assert!(b.configure_impact(
+            1,
+            0,
+            ImpactProfile {
+                rad_level: 90,
+                rad_radius_256: 3 * 256,
+                ..ImpactProfile::default()
+            },
+        ));
+        b.attack(&[1], 2);
+        b.tick();
+        // Still in flight — no site yet.
+        assert_eq!(b.rad_site_level_at(4, 0), 0, "site waits for detonation");
+        for _ in 0..32 {
+            b.tick();
+            if b.rad_site_level_at(4, 0) >= 90 {
+                break;
+            }
+        }
+        assert!(
+            b.rad_site_level_at(4, 0) >= 90,
+            "arc detonation must create rad site at aim cell"
+        );
+    }
+
+    /// Same-level re-hit must not raise the epicenter (create_site max-merge).
+    #[test]
+    fn rad_hit_same_level_does_not_stack() {
+        use crate::combat::ImpactProfile;
+        let mut b = Battle::new(
+            6,
+            1,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 0, 0),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 2, 0),
+            ],
+            open_map(6, 1),
+        );
+        assert!(b.configure(1, gunner(5, 1)));
+        assert!(b.configure(2, unarmed()));
+        assert!(b.configure_ballistics(1, Ballistics::default(), Ballistics::default()));
+        assert!(b.configure_impact(
+            1,
+            0,
+            ImpactProfile {
+                rad_level: 50,
+                rad_radius_256: 1 * 256,
+                ..ImpactProfile::default()
+            },
+        ));
+        let victim=ai(&b,2);
+        b.units[victim].hp=500;
+        b.attack(&[1], 2);
+        b.tick();
+        let first = b.rad_site_level_at(2, 0);
+        assert!(first >= 50);
+        let shooter=ai(&b,1);
+        b.agents[shooter].cooldown=0;
+        b.tick();
+        assert_eq!(
+            b.rad_site_level_at(2, 0),
+            first,
+            "identical RadLevel must not reinforce"
+        );
+    }
+
+    /// Zero radius or zero level leaves the map clean.
+    #[test]
+    fn rad_hit_skipped_when_level_or_radius_zero() {
+        use crate::combat::ImpactProfile;
+        let mut b = Battle::new(
+            4,
+            1,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 0, 0),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 1, 0),
+            ],
+            open_map(4, 1),
+        );
+        assert!(b.configure(1, gunner(10, 5)));
+        assert!(b.configure(2, unarmed()));
+        assert!(b.configure_ballistics(1, Ballistics::default(), Ballistics::default()));
+        assert!(b.configure_impact(
+            1,
+            0,
+            ImpactProfile {
+                rad_level: 100,
+                rad_radius_256: 0,
+                ..ImpactProfile::default()
+            },
+        ));
+        b.attack(&[1], 2);
+        b.tick();
+        assert_eq!(b.rad_site_level_at(1, 0), 0);
+        assert!(!b.radiation_active());
     }
 }

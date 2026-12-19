@@ -2,9 +2,105 @@
 //! Greedy NESW walk; failure falls back to the existing BFS.
 //! Also: reverse sealed-goal probe before large-map BFS.
 //! Near Move formation fallback: local empty-cell retarget (`nearby_slot`).
+//! Path wrap-up: best-effort first step via reusable [`crate::movement::PathSearch`].
+//! Octile clear-line (cardinal / pure-diagonal) mirrors NativePathFinishing
+//! straighten for open corridors; terrain-bound searches use land-speed edge costs.
 //! Same-layer occupancy via [`Battle::layer_mark`] (shared with [`super::flow`]).
+//! Cell-step deltas feed drive facing (`prepare_drive_step`) before commit.
 
 use super::{Battle, chebyshev, neighbors4};
+use crate::map::terrain::SpeedClass;
+use crate::movement::{
+    expand8, neighbour_edge, octile_h, COST_DIAG, COST_ORTH, PathResult, PathSearch,
+};
+
+/// Delta from `from` to committed next cell — input to hull drive facing.
+#[inline]
+pub(super) fn cell_step_delta(from: (i32, i32), to: (i32, i32)) -> (i32, i32) {
+    (to.0 - from.0, to.1 - from.1)
+}
+
+/// Outcome of [`Battle::path_wrap`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PathWrapResult {
+    /// Already on the goal cell.
+    Arrived,
+    /// Take this adjacent first step.
+    Step((i32, i32)),
+    /// Formation sealed the goal; retarget Move to this empty cell.
+    Retarget((i32, i32)),
+    /// Goal component is sealed — settle / stop retrying far path.
+    Blocked,
+    /// Not sealed; caller should continue with BFS / ground_step.
+    Continue,
+}
+
+/// Best-effort / strict first step via a caller-owned [`PathSearch`] (wrap-up).
+///
+/// 8-neighbour expand + geometric octile edge (Terrain `distance`). `admit`
+/// rejects impassable cells; `best_effort` returns the closest reached node when
+/// the goal is sealed (baseline PathFinder bestEffort).
+pub fn search_first_step(
+    search: &mut PathSearch,
+    cells: usize,
+    width: u32,
+    height: u32,
+    start: u32,
+    goal: u32,
+    best_effort: bool,
+    max_expanded: u32,
+    admit: impl FnMut(u32) -> bool,
+) -> Option<(i32, i32)> {
+    search_first_step_edged(
+        search,
+        cells,
+        width,
+        height,
+        start,
+        goal,
+        best_effort,
+        max_expanded,
+        admit,
+        |a, b| neighbour_edge(a, b, width),
+    )
+}
+
+/// Same as [`search_first_step`] with a caller-supplied edge cost (terrain multipliers).
+pub fn search_first_step_edged(
+    search: &mut PathSearch,
+    cells: usize,
+    width: u32,
+    height: u32,
+    start: u32,
+    goal: u32,
+    best_effort: bool,
+    max_expanded: u32,
+    mut admit: impl FnMut(u32) -> bool,
+    mut edge: impl FnMut(u32, u32) -> u32,
+) -> Option<(i32, i32)> {
+    if width == 0 || height == 0 || cells == 0 {
+        return None;
+    }
+    let result = search.find(
+        cells,
+        start,
+        goal,
+        best_effort,
+        max_expanded,
+        &mut admit,
+        |c| octile_h(c, goal, width),
+        &mut edge,
+        |c, out| expand8(c, width, height, out),
+    );
+    let end = match result {
+        PathResult::Found { end } | PathResult::BestEffort { end } => end,
+        PathResult::None => return None,
+    };
+    let step = search.first_step(start, end)?;
+    let x = (step % width) as i32;
+    let y = (step / width) as i32;
+    Some((x, y))
+}
 
 impl Battle {
     /// Same-layer occupancy block for path helpers (`sealed_goal` / monotone / nearby / flow).
@@ -75,6 +171,154 @@ impl Battle {
         true
     }
 
+    /// Clear cardinal or pure-diagonal corridor → first step.
+    ///
+    /// Matches NativePathFinishing straighten / Terrain open-run short-circuit:
+    /// every cell must pass terrain + same-layer occupancy; when a detailed grid
+    /// is bound, every step must also be full-speed (uneven land forces A*).
+    pub(super) fn octile_clear_step(
+        &self,
+        start: (i32, i32),
+        goal: (i32, i32),
+        id: u32,
+    ) -> Option<(i32, i32)> {
+        if !self.in_bounds(goal.0, goal.1) {
+            return None;
+        }
+        let dx = goal.0 - start.0;
+        let dy = goal.1 - start.1;
+        if dx == 0 && dy == 0 {
+            return None;
+        }
+        if dx != 0 && dy != 0 && dx.abs() != dy.abs() {
+            return None;
+        }
+        let sx = dx.signum();
+        let sy = dy.signum();
+        let mode = self.mobility_of(id);
+        let base = if sx != 0 && sy != 0 {
+            COST_DIAG
+        } else {
+            COST_ORTH
+        };
+        let mut x = start.0;
+        let mut y = start.1;
+        let mut first: Option<(i32, i32)> = None;
+        loop {
+            let nx = x + sx;
+            let ny = y + sy;
+            if !self.monotone_cell_ok(nx, ny, mode, id) {
+                return None;
+            }
+            if let Some(grid) = self.terrain_grid() {
+                let speed = self.route_speed_class(id);
+                let infantry = self
+                    .index_of(id)
+                    .and_then(|i| self.units.get(i))
+                    .is_some_and(|u| u.kind == super::KIND_INFANTRY);
+                let crush = self.crush_walls();
+                let cost = grid.weighted_step_cost(nx, ny, speed, infantry, false, crush, base);
+                if cost == 0 || cost != base {
+                    return None;
+                }
+            }
+            if first.is_none() {
+                first = Some((nx, ny));
+            }
+            x = nx;
+            y = ny;
+            if x == goal.0 && y == goal.1 {
+                return first;
+            }
+        }
+    }
+
+    /// Octile neighbour edge cost for wrap-up / [`search_first_step_edged`].
+    ///
+    /// Without a terrain grid → geometric 1000/1414. With a grid → destination
+    /// land-speed multiplier (Terrain weighted distance).
+    pub fn route_terrain_edge_cost(&self, from: u32, to: u32, id: u32) -> u32 {
+        let w = self.width.max(0) as u32;
+        if w == 0 {
+            return COST_ORTH;
+        }
+        let base = neighbour_edge(from, to, w);
+        let Some(grid) = self.terrain_grid() else {
+            return base;
+        };
+        let tx = (to % w) as i32;
+        let ty = (to / w) as i32;
+        let speed = self.route_speed_class(id);
+        let infantry = self
+            .index_of(id)
+            .and_then(|i| self.units.get(i))
+            .is_some_and(|u| u.kind == super::KIND_INFANTRY);
+        let crush = self.crush_walls();
+        let cost = grid.weighted_step_cost(tx, ty, speed, infantry, false, crush, base);
+        if cost == 0 {
+            // Impassable land: callers should also reject via admit; keep a large
+            // finite cost so a missed admit cannot look cheaper than a detour.
+            return u32::MAX / 4;
+        }
+        cost
+    }
+
+    /// Terrain-weighted 8-neighbour first step via a reusable [`PathSearch`].
+    ///
+    /// Real entry when wrap-up / field needs land-speed costs without going through
+    /// dual-deck [`super::ground_path`] scratch.
+    pub fn terrain_search_first_step(
+        &self,
+        search: &mut PathSearch,
+        start: (i32, i32),
+        goal: (i32, i32),
+        id: u32,
+        best_effort: bool,
+        max_expanded: u32,
+    ) -> Option<(i32, i32)> {
+        let si = self.cell_index(start.0, start.1)? as u32;
+        let gi = self.cell_index(goal.0, goal.1)? as u32;
+        let cells = self.cell_count();
+        let width = self.width.max(0) as u32;
+        let height = self.height.max(0) as u32;
+        let mode = self.mobility_of(id);
+        // Shared `&Battle` is `Copy` so admit + edge closures may both hold it.
+        let battle = self;
+        search_first_step_edged(
+            search,
+            cells,
+            width,
+            height,
+            si,
+            gi,
+            best_effort,
+            max_expanded,
+            |c| {
+                let x = (c % width) as i32;
+                let y = (c / width) as i32;
+                battle.monotone_cell_ok(x, y, mode, id)
+            },
+            |a, b| battle.route_terrain_edge_cost(a, b, id),
+        )
+    }
+
+    #[inline]
+    fn route_speed_class(&self, id: u32) -> SpeedClass {
+        match self.mobility_of(id) {
+            super::MOBILITY_WATER => SpeedClass::Float,
+            super::MOBILITY_AMPHIBIOUS => SpeedClass::Amphibious,
+            _ if self
+                .index_of(id)
+                .and_then(|i| self.units.get(i))
+                .is_some_and(|u| u.kind == super::KIND_INFANTRY) =>
+            {
+                SpeedClass::Foot
+            }
+            _ if self.crush_walls() => SpeedClass::Track,
+            _ => SpeedClass::Wheel,
+        }
+    }
+
     /// Greedy NESW monotone walk from `start` to `goal`.
     ///
     /// Each step must cut Manhattan distance by one and pass terrain + same-layer
@@ -141,6 +385,144 @@ impl Battle {
         !self.route_layer_blocked(i, mode, id)
     }
 
+    /// Path wrap-up before giving up a sealed near Move.
+    ///
+    /// Order: octile clear-line (cardinal / pure-diagonal) → monotone shortcut →
+    /// terrain-sealed pocket → formation `nearby_slot` → occupancy `sealed_goal`
+    /// → Continue for ordinary BFS / ground_step.
+    /// Terrain seals must beat nearby retargets: an empty cell closer to a
+    /// wall-sealed goal is not a formation slot.
+    pub(super) fn path_wrap(
+        &mut self,
+        start: (i32, i32),
+        goal: (i32, i32),
+        id: u32,
+    ) -> PathWrapResult {
+        if start == goal {
+            return PathWrapResult::Arrived;
+        }
+        // Crushers path with wall overlays passable for this probe.
+        let _ = self.sync_crush_path(id);
+        if let Some(step) = self.octile_clear_step(start, goal, id) {
+            return PathWrapResult::Step(step);
+        }
+        if let Some(step) = self.monotone_step(start, goal, id) {
+            return PathWrapResult::Step(step);
+        }
+        let Some(si) = self.cell_index(start.0, start.1) else {
+            return PathWrapResult::Blocked;
+        };
+        let Some(gi) = self.cell_index(goal.0, goal.1) else {
+            return PathWrapResult::Blocked;
+        };
+        let mode = self.mobility_of(id);
+        if self.terrain_sealed_goal(si, gi, mode) {
+            return PathWrapResult::Blocked;
+        }
+        let dist = chebyshev(start.0, start.1, goal.0, goal.1);
+        if dist <= 7 {
+            if let Some(slot) = self.nearby_slot(start, goal, id) {
+                if slot != start {
+                    return PathWrapResult::Retarget(slot);
+                }
+            }
+        }
+        if self.sealed_goal(si, gi, id) {
+            return PathWrapResult::Blocked;
+        }
+        PathWrapResult::Continue
+    }
+
+    /// Reverse terrain-only probe (ignores occupancy). Proven sealed when the
+    /// goal's walkable component is exhausted within 64 cells without meeting
+    /// `start` — walls / water islands, not formation.
+    fn terrain_sealed_goal(&mut self, start: usize, goal: usize, mode: u8) -> bool {
+        if start == goal {
+            return false;
+        }
+        self.bfs_stamp = self.bfs_stamp.wrapping_add(1);
+        if self.bfs_stamp == 0 {
+            self.bfs_seen.fill(0);
+            self.bfs_stamp = 1;
+        }
+        let stamp = self.bfs_stamp;
+        self.bfs_queue.clear();
+        self.bfs_seen[goal] = stamp;
+        self.bfs_queue.push_back(goal as i32);
+        let mut visited: u32 = 1;
+        while let Some(cur) = self.bfs_queue.pop_front() {
+            let cur_u = cur as usize;
+            if cur_u == start {
+                return false;
+            }
+            let (cx, cy) = self.cell_xy(cur_u);
+            for (nx, ny) in neighbors4(cx, cy) {
+                if !self.terrain_passable(nx, ny, mode) {
+                    continue;
+                }
+                let Some(ni) = self.cell_index(nx, ny) else {
+                    continue;
+                };
+                if self.bfs_seen[ni] == stamp {
+                    continue;
+                }
+                if visited >= 64 {
+                    return false;
+                }
+                self.bfs_seen[ni] = stamp;
+                self.bfs_queue.push_back(ni as i32);
+                visited += 1;
+            }
+        }
+        true
+    }
+
+    /// Apply a [`PathWrapResult`] to a living unit's Move order.
+    ///
+    /// - [`PathWrapResult::Arrived`] / [`PathWrapResult::Blocked`]: idle + clear loco progress.
+    /// - [`PathWrapResult::Retarget`]: rewrite Move destination (command continuation).
+    /// - [`PathWrapResult::Step`] / [`Continue`]: no order change (caller takes the step).
+    ///
+    /// Real entry for path completion / interrupt hand-off without editing `battle.rs`.
+    pub fn apply_path_wrap(&mut self, id: u32, wrap: PathWrapResult) -> bool {
+        let Some(i) = self.index_of(id) else {
+            return false;
+        };
+        if self.units[i].hp <= 0 {
+            return false;
+        }
+        match wrap {
+            PathWrapResult::Arrived | PathWrapResult::Blocked => {
+                self.agents[i].order = super::Order::Idle;
+                self.agents[i].path_outside = false;
+                self.agents[i].motion.carry = 0;
+                self.agents[i].motion.pace = 0;
+                self.agents[i].motion.wp = 0;
+                self.agents[i].motion.flags &= !super::motion::loco::FLAG_STEP_PENDING;
+                self.clear_maneuver(i);
+                true
+            }
+            PathWrapResult::Retarget((x, y)) => {
+                self.agents[i].order = super::Order::Move { x, y };
+                self.agents[i].retaliate = false;
+                true
+            }
+            PathWrapResult::Step(_) | PathWrapResult::Continue => true,
+        }
+    }
+
+    /// Path-complete probe: wrap then apply. Returns the wrap outcome.
+    pub fn finish_move_path(&mut self, id: u32, goal: (i32, i32)) -> Option<PathWrapResult> {
+        let i = self.index_of(id)?;
+        if self.units[i].hp <= 0 {
+            return None;
+        }
+        let start = (self.units[i].x, self.units[i].y);
+        let wrap = self.path_wrap(start, goal, id);
+        let _ = self.apply_path_wrap(id, wrap);
+        Some(wrap)
+    }
+
     /// Local empty-cell retarget when a near Move is sealed by unit formation.
     ///
     /// Four-neighbour BFS from `start` within Chebyshev radius 7, reusing
@@ -148,6 +530,10 @@ impl Battle {
     /// Returns a reachable **empty** cell (not the first step) that strictly
     /// improves `(chebyshev, manhattan)` toward `goal` vs `start`; among ties,
     /// earliest BFS order wins. Walls / no improvement → `None`.
+    ///
+    /// Real entry: `resolve_movement` calls this for near sealed Moves (formation
+    /// wrap-up). Combined with [`Self::monotone_step`] / [`Self::sealed_goal`] in
+    /// `next_step_ungated` — see also [`Self::path_wrap`].
     pub(super) fn nearby_slot(
         &mut self,
         start: (i32, i32),
@@ -219,10 +605,11 @@ impl Battle {
 #[cfg(test)]
 mod tests {
     use super::super::{
-        KIND_BASE, KIND_INFANTRY, MOBILITY_FLY, MOBILITY_LAND, MOBILITY_WATER, SIDE_ENEMY,
-        SIDE_PLAYER, Unit, default_hp,
+        KIND_BASE, KIND_INFANTRY, KIND_TANK, MOBILITY_FLY, MOBILITY_LAND, MOBILITY_WATER,
+        SIDE_ENEMY, SIDE_PLAYER, Unit, default_hp,
     };
     use super::*;
+    use crate::movement::PathSearch;
     use alloc::collections::VecDeque;
     use alloc::vec;
     use alloc::vec::Vec;
@@ -798,5 +1185,153 @@ mod tests {
         assert_eq!(slot, (3, 1));
         assert_eq!(b.layer_mark(b.cell_index(3, 1).unwrap(), MOBILITY_FLY), 0);
         assert_ne!(b.layer_mark(b.cell_index(3, 1).unwrap(), MOBILITY_LAND), 0);
+    }
+
+    #[test]
+    fn cell_step_delta_matches_committed_neighbour() {
+        assert_eq!(cell_step_delta((1, 1), (2, 1)), (1, 0));
+        assert_eq!(cell_step_delta((1, 1), (1, 0)), (0, -1));
+        assert_eq!(cell_step_delta((3, 3), (2, 4)), (-1, 1));
+        assert_eq!(cell_step_delta((0, 0), (0, 0)), (0, 0));
+    }
+
+    #[test]
+    fn path_wrap_open_returns_monotone_step() {
+        let mut b = Battle::new(
+            5,
+            1,
+            vec![u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0)],
+            open_map(5, 1),
+        );
+        assert_eq!(
+            b.path_wrap((0, 0), (4, 0), 1),
+            PathWrapResult::Step((1, 0))
+        );
+        assert_eq!(b.path_wrap((4, 0), (4, 0), 1), PathWrapResult::Arrived);
+    }
+
+    #[test]
+    fn path_wrap_open_diagonal_uses_octile_clear() {
+        // Pure diagonal open run: NativePathFinishing-style clear line returns
+        // the first diagonal neighbour (not NESW monotone N-then-E).
+        let mut b = Battle::new(
+            5,
+            5,
+            vec![u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0)],
+            open_map(5, 5),
+        );
+        assert_eq!(
+            b.path_wrap((0, 0), (4, 4), 1),
+            PathWrapResult::Step((1, 1))
+        );
+        assert_eq!(b.octile_clear_step((0, 0), (3, 3), 1), Some((1, 1)));
+        // Mixed heading is not a clear octile line.
+        assert!(b.octile_clear_step((0, 0), (3, 1), 1).is_none());
+    }
+
+    #[test]
+    fn terrain_weighted_search_avoids_rough_diagonal() {
+        use crate::map::terrain::{Grid, LandKind};
+        // Same corridor as ground_path weighted road-vs-rough: min cost diagonal.
+        let mut b = Battle::new(
+            3,
+            2,
+            vec![u(1, SIDE_PLAYER, KIND_TANK, 0, 0)],
+            open_map(3, 2),
+        );
+        let mut g = Grid::default();
+        g.resize(3, 2);
+        for c in g.cells_mut() {
+            c.land = LandKind::Road;
+        }
+        g.cells_mut()[1].land = LandKind::Rough;
+        assert!(b.bind_terrain(g));
+        let mut search = PathSearch::default();
+        let step = b
+            .terrain_search_first_step(&mut search, (0, 0), (2, 0), 1, false, 64)
+            .expect("weighted path");
+        assert_ne!(step, (1, 0));
+        assert_eq!(step, (1, 1));
+        // Geometric-only search (no land multiplier) would still prefer (1,0);
+        // route_terrain_edge_cost must make rough more expensive than the diagonal.
+        let rough = b.route_terrain_edge_cost(0, 1, 1);
+        let diag = b.route_terrain_edge_cost(0, 4, 1); // (0,0)→(1,1) on width 3
+        assert!(rough > COST_ORTH);
+        assert_eq!(diag, COST_DIAG);
+        assert!(rough.saturating_add(COST_ORTH) > diag.saturating_add(COST_DIAG));
+    }
+
+    #[test]
+    fn path_wrap_sealed_pocket_is_blocked() {
+        let w = 5;
+        let h = 3;
+        let mut blocked = open_map(w, h);
+        for y in 0..h {
+            blocked[(y * w + 2) as usize] = true;
+        }
+        let mut b = Battle::new(w, h, vec![u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 1)], blocked);
+        assert_eq!(
+            b.path_wrap((0, 1), (4, 1), 1),
+            PathWrapResult::Blocked
+        );
+    }
+
+    #[test]
+    fn search_first_step_best_effort_stops_before_wall() {
+        // 1×5 corridor, cell 2 blocked.
+        let blocked = [false, false, true, false, false];
+        let mut search = PathSearch::default();
+        let step = search_first_step(
+            &mut search,
+            5,
+            5,
+            1,
+            0,
+            4,
+            true,
+            64,
+            |c| !blocked[c as usize],
+        );
+        assert_eq!(step, Some((1, 0)));
+    }
+
+    #[test]
+    fn apply_path_wrap_arrives_and_retargets() {
+        use super::super::Order;
+        let mut b = Battle::new(
+            5,
+            1,
+            vec![u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0)],
+            open_map(5, 1),
+        );
+        let i = b.index_of(1).unwrap();
+        b.agents[i].order = Order::Move { x: 4, y: 0 };
+        b.agents[i].motion.carry = 3;
+        b.agents[i].motion.pace = 9;
+        assert!(b.apply_path_wrap(1, PathWrapResult::Arrived));
+        assert!(matches!(b.agents[i].order, Order::Idle));
+        assert_eq!(b.agents[i].motion.carry, 0);
+        assert_eq!(b.agents[i].motion.pace, 0);
+
+        b.agents[i].order = Order::Move { x: 4, y: 0 };
+        assert!(b.apply_path_wrap(1, PathWrapResult::Retarget((2, 0))));
+        assert!(matches!(
+            b.agents[i].order,
+            Order::Move { x: 2, y: 0 }
+        ));
+    }
+
+    #[test]
+    fn finish_move_path_on_goal_is_arrived() {
+        let mut b = Battle::new(
+            3,
+            1,
+            vec![u(1, SIDE_PLAYER, KIND_INFANTRY, 2, 0)],
+            open_map(3, 1),
+        );
+        assert_eq!(
+            b.finish_move_path(1, (2, 0)),
+            Some(PathWrapResult::Arrived)
+        );
     }
 }

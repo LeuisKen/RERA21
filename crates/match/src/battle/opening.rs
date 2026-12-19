@@ -1,0 +1,1407 @@
+//! Mode opening: seats, factions, budgets, starting force, pause latch.
+//!
+//! Pure planning + deterministic draws. Session spawn / mask bind stay in
+//! `battle.rs` (`NativeOpening` / `start_native`); this module supplies the
+//! numbers and seat tables those paths consume.
+//!
+//! # Integrator wiring
+//! `BattleSession::plan_opening` / `plan_opening_at` seed from the match identity;
+//! pass map start cells into `plan_opening_at` for farthest bias. After native
+//! spawn call `apply_opening_remainders`. Local pause uses `OpeningSync` through
+//! `BattleSession::pause` / `MatchClock`.
+//!
+//! Baseline: `StartingUnitsGenerator`, `GameOptRandomGen`, `Game.init` opening
+//! grants, `SoloPlayTurnManager` test pause.
+
+use rera21_sim::time::random::Random;
+
+use crate::rules::{MpDialog, Rules};
+
+/// Sentinel: random country / color / start on the wire.
+pub const RANDOM_COUNTRY: u8 = 10;
+pub const RANDOM_COLOR: u8 = 8;
+pub const RANDOM_START: u8 = 0;
+/// Observer country id (excluded from combatant draws).
+pub const OBS_COUNTRY: i8 = -3;
+
+/// Eight cardinal offsets for native extra-unit spiral placement.
+pub const START_DIRS: [(i32, i32); 8] = [
+    (0, -1),
+    (1, -1),
+    (1, 0),
+    (1, 1),
+    (0, 1),
+    (-1, 1),
+    (-1, 0),
+    (-1, -1),
+];
+
+/// Kind tags used by classic / native starting-force planners.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum StartKind {
+    Infantry = 0,
+    Vehicle = 1,
+}
+
+/// One combatant seat after random resolution.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct OpeningSeat {
+    pub side: u8,
+    pub team: u8,
+    /// 0 human, 1..=3 CPU difficulty, closed seats omitted from the plan.
+    pub cpu: u8,
+    /// Resolved country index (never `RANDOM_COUNTRY`).
+    pub country: u8,
+    /// Resolved 0..7 color (never `RANDOM_COLOR`).
+    pub color: u8,
+    /// Resolved start-location index.
+    pub start: u8,
+}
+
+/// Raw seat before random country / color / start fills.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SeatDraft {
+    pub side: u8,
+    pub team: u8,
+    pub cpu: u8,
+    pub country: u8,
+    pub color: u8,
+    pub start: u8,
+}
+
+/// Budget knobs for skirmish opening credits and escort density.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct OpeningBudget {
+    pub credits: u32,
+    pub unit_count: u8,
+}
+
+impl Default for OpeningBudget {
+    fn default() -> Self {
+        Self {
+            credits: 10_000,
+            unit_count: 10,
+        }
+    }
+}
+
+impl OpeningBudget {
+    /// Seed from `[MultiplayerDialogSettings]` Money / UnitCount.
+    pub fn from_mp(mp: &MpDialog) -> Self {
+        Self {
+            credits: mp.money.min(100_000),
+            unit_count: mp.unit_count.min(mp.max_unit_count).max(mp.min_unit_count),
+        }
+    }
+}
+
+/// Map identity + whether map INI may overlay rules (desktop `apply_map_rules_overlay`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MapOverride {
+    pub map_id: String,
+    pub rules_overlay: bool,
+}
+
+impl MapOverride {
+    pub fn new(map_id: impl Into<String>, rules_overlay: bool) -> Self {
+        Self {
+            map_id: map_id.into(),
+            rules_overlay,
+        }
+    }
+}
+
+/// Inputs for a deterministic opening plan.
+#[derive(Clone, Debug)]
+pub struct OpeningRequest {
+    pub map: MapOverride,
+    pub budget: OpeningBudget,
+    pub seats: Vec<SeatDraft>,
+    /// Country count available for random country draws.
+    pub country_count: u8,
+    /// Authored start-location count on the map.
+    pub start_count: u8,
+    /// Available multiplayer colors (normally 8).
+    pub color_count: u8,
+    /// Stock-economy native path (Yuri) uses cost budget instead of fixed mix.
+    pub stock_economy: bool,
+    /// Allow local pause / single-step (solo / test). Online keeps false.
+    pub allow_pause: bool,
+}
+
+impl OpeningRequest {
+    /// Build a request shell from rules `[MultiplayerDialogSettings]` + seats.
+    pub fn from_rules(
+        rules: &Rules,
+        map: MapOverride,
+        seats: Vec<SeatDraft>,
+        start_count: u8,
+        stock_economy: bool,
+        allow_pause: bool,
+    ) -> Self {
+        let mp = rules.mp;
+        let country_count = rules.countries().count().min(255) as u8;
+        Self {
+            map,
+            budget: OpeningBudget::from_mp(&mp),
+            seats,
+            country_count: country_count.max(1),
+            start_count,
+            color_count: 8,
+            stock_economy,
+            allow_pause,
+        }
+    }
+}
+
+/// Planned starting unit line (name resolved by caller against rules).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StartingLine {
+    pub name_index: u16,
+    pub kind: StartKind,
+    pub count: u32,
+}
+
+/// One candidate techno for native / classic generation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StartCandidate {
+    pub name_index: u16,
+    pub kind: StartKind,
+    pub cost: u32,
+    pub tech_level: i8,
+    pub allowed_multiplayer: bool,
+    /// Bitmask of countries that own this type (bit 0 = country 0).
+    pub owners: u16,
+}
+
+/// Full opening plan ready for session apply.
+#[derive(Clone, Debug)]
+pub struct OpeningPlan {
+    pub map: MapOverride,
+    pub budget: OpeningBudget,
+    pub seats: Vec<OpeningSeat>,
+    /// Per-seat leftover credits after native stock spawn (empty when unused).
+    pub remainders: Vec<u32>,
+    pub allow_pause: bool,
+    /// Stock-economy native budget path (Yuri) vs classic fixed mix (RA2).
+    pub stock_economy: bool,
+    /// Lobby tech-level ceiling from MpDialog (`None` until [`apply_mp_dialog`]).
+    pub tech_level: Option<i8>,
+    /// Crates appear for FieldHost bind.
+    pub crates_appear: bool,
+    /// MpDialog alliance gates for settlement / players.
+    pub must_ally: bool,
+    pub ally_change_allowed: bool,
+}
+
+/// Local / test pause latch for synced single-player stepping.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct OpeningSync {
+    paused: bool,
+    step_pending: bool,
+}
+
+impl OpeningSync {
+    pub const fn new() -> Self {
+        Self {
+            paused: false,
+            step_pending: false,
+        }
+    }
+
+    pub fn pause(&mut self) {
+        self.paused = true;
+    }
+
+    pub fn resume(&mut self) {
+        self.paused = false;
+        self.step_pending = false;
+    }
+
+    pub fn toggle(&mut self) -> bool {
+        if self.paused {
+            self.resume();
+            false
+        } else {
+            self.pause();
+            true
+        }
+    }
+
+    pub const fn is_paused(self) -> bool {
+        self.paused
+    }
+
+    /// Queue one sim step while paused. Returns false if not paused.
+    pub fn request_step(&mut self) -> bool {
+        if !self.paused {
+            return false;
+        }
+        self.step_pending = true;
+        true
+    }
+
+    /// Whether the host should emit exactly one tick this frame.
+    pub fn take_step(&mut self) -> bool {
+        if self.step_pending {
+            self.step_pending = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Running gate for wall-clock → sim: unpaused, or paused with a pending step.
+    pub fn should_run(&mut self) -> bool {
+        if !self.paused {
+            return true;
+        }
+        self.take_step()
+    }
+}
+
+/// Resolve seats (random country / color / start) into a plan shell.
+///
+/// Without map start coordinates, random starts stay shuffle-only. Prefer
+/// [`plan_opening_at`] when the host has waypoint cells.
+pub fn plan_opening(req: &OpeningRequest, rng: &mut Random) -> Result<OpeningPlan, &'static str> {
+    plan_opening_at(req, &[], rng)
+}
+
+/// Like [`plan_opening`], but bias the first random starts toward farthest map points.
+///
+/// `start_coords[i]` is the cell for 1-based start index `i + 1`. Empty / short
+/// tables skip the farthest pass (shuffle still applies).
+pub fn plan_opening_at(
+    req: &OpeningRequest,
+    start_coords: &[(i32, i32)],
+    rng: &mut Random,
+) -> Result<OpeningPlan, &'static str> {
+    if req.map.map_id.is_empty() || req.map.map_id.len() > 128 {
+        return Err("invalid_map");
+    }
+    if req.budget.credits > 100_000 {
+        return Err("invalid_credits");
+    }
+    if req.seats.is_empty() {
+        return Err("missing_seats");
+    }
+    let seats = resolve_seats(
+        &req.seats,
+        req.country_count,
+        req.color_count.max(1),
+        req.start_count,
+        start_coords,
+        rng,
+    )?;
+    if !has_hostile_opponent(&seats) {
+        return Err("no_hostile_seat");
+    }
+    Ok(OpeningPlan {
+        map: req.map.clone(),
+        budget: req.budget,
+        seats,
+        remainders: Vec::new(),
+        allow_pause: req.allow_pause,
+        stock_economy: req.stock_economy,
+        tech_level: None,
+        crates_appear: false,
+        must_ally: false,
+        ally_change_allowed: true,
+    })
+}
+
+/// Attach MpDialog alliance / tech / crates flags onto an already-planned opening.
+pub fn apply_mp_dialog(plan: &mut OpeningPlan, mp: &MpDialog) {
+    plan.tech_level = Some(mp.tech_level);
+    plan.crates_appear = mp.crates;
+    plan.must_ally = mp.must_ally;
+    plan.ally_change_allowed = mp.ally_change_allowed;
+    plan.budget = OpeningBudget::from_mp(mp);
+}
+
+/// Resolve random country / color / start without reallocating per draw beyond `out`.
+pub fn resolve_seats(
+    drafts: &[SeatDraft],
+    country_count: u8,
+    color_count: u8,
+    start_count: u8,
+    start_coords: &[(i32, i32)],
+    rng: &mut Random,
+) -> Result<Vec<OpeningSeat>, &'static str> {
+    if country_count == 0 {
+        return Err("missing_countries");
+    }
+    let colors = color_count.max(1);
+    let mut used_color = [false; 16];
+    let color_cap = usize::from(colors.min(16));
+    let mut claimed = [false; 32];
+    let start_cap = usize::from(start_count.min(32));
+
+    // Fixed starts in draft order (mirrors baseline fixedStartLocations list).
+    let mut fixed_list = [0u8; 32];
+    let mut fixed_n = 0usize;
+    for d in drafts {
+        if d.color < colors {
+            let i = usize::from(d.color);
+            if i < color_cap {
+                used_color[i] = true;
+            }
+        }
+        if d.start > 0 && start_cap > 0 {
+            let i = usize::from(d.start.saturating_sub(1));
+            if i < start_cap {
+                claimed[i] = true;
+                if fixed_n < 32 {
+                    fixed_list[fixed_n] = d.start;
+                    fixed_n += 1;
+                }
+            }
+        }
+    }
+
+    let mut available = [0u8; 32];
+    let mut avail_n = 0usize;
+    for i in 0..start_cap {
+        if !claimed[i] {
+            available[avail_n] = (i as u8).saturating_add(1);
+            avail_n += 1;
+        }
+    }
+    // Shuffle available starts (Fisher–Yates via rng).
+    for i in (1..avail_n).rev() {
+        let j = rng.range_inclusive(0, i as u32) as usize;
+        available.swap(i, j);
+    }
+
+    // Combined order: fixed prefix + shuffled free slots, then farthest bias.
+    let mut order = [0u8; 64];
+    let mut order_n = 0usize;
+    for i in 0..fixed_n {
+        order[order_n] = fixed_list[i];
+        order_n += 1;
+    }
+    for i in 0..avail_n {
+        order[order_n] = available[i];
+        order_n += 1;
+    }
+    if order_n >= 3 && !start_coords.is_empty() {
+        reorder_starts_farthest(&mut order[..order_n], start_coords, fixed_n);
+    }
+    // Random seats consume the free suffix (after the fixed prefix).
+    let free = &order[fixed_n..order_n];
+    let avail_n = free.len();
+
+    let mut out = Vec::with_capacity(drafts.len());
+    let mut start_cursor = 0usize;
+    for d in drafts {
+        let country = if d.country == RANDOM_COUNTRY {
+            rng.range_inclusive(0, u32::from(country_count.saturating_sub(1))) as u8
+        } else if d.country < country_count {
+            d.country
+        } else {
+            return Err("invalid_country");
+        };
+
+        let color = if d.color >= colors {
+            let mut available_colors = [0u8; 16];
+            let mut n = 0usize;
+            for i in 0..color_cap {
+                if !used_color[i] {
+                    available_colors[n] = i as u8;
+                    n += 1;
+                }
+            }
+            if n == 0 {
+                return Err("out_of_colors");
+            }
+            let pick = rng.range_inclusive(0, (n as u32).saturating_sub(1)) as usize;
+            let chosen = available_colors[pick];
+            used_color[usize::from(chosen)] = true;
+            chosen
+        } else {
+            let i = usize::from(d.color);
+            if i < color_cap {
+                used_color[i] = true;
+            }
+            d.color
+        };
+
+        let start = if d.start == RANDOM_START {
+            if start_cursor >= avail_n {
+                return Err("missing_starts");
+            }
+            let s = free[start_cursor];
+            start_cursor += 1;
+            s
+        } else {
+            d.start
+        };
+
+        out.push(OpeningSeat {
+            side: d.side,
+            team: d.team,
+            cpu: d.cpu,
+            country,
+            color,
+            start,
+        });
+    }
+    Ok(out)
+}
+
+/// Reorder a start-index list so slots 1..3 prefer farthest map points.
+///
+/// `coords[i]` belongs to 1-based start index `i + 1`. `order` holds those
+/// 1-based indices (fixed prefix already at the front). Fixed prefix stays pinned.
+pub fn reorder_starts_farthest(order: &mut [u8], coords: &[(i32, i32)], fixed_prefix: usize) {
+    let n = order.len();
+    if n < 3 || coords.is_empty() {
+        return;
+    }
+    for output in [1usize, 2] {
+        if fixed_prefix.saturating_sub(1) >= output || output >= n {
+            continue;
+        }
+        if let Some(src) = farthest_index(coords, order, output) {
+            if src > output && src < n {
+                let v = order[src];
+                order.copy_within(output..src, output + 1);
+                order[output] = v;
+            }
+        }
+    }
+    if n >= 4 && fixed_prefix.saturating_sub(1) < 3 {
+        if let Some(src) = farthest_from_single(coords, order, 2, 3) {
+            if src > 3 && src < n {
+                let v = order[src];
+                order.copy_within(3..src, 4);
+                order[3] = v;
+            }
+        }
+    }
+}
+
+fn start_coord(coords: &[(i32, i32)], start: u8) -> Option<(i32, i32)> {
+    if start == 0 {
+        return None;
+    }
+    coords.get(usize::from(start.saturating_sub(1))).copied()
+}
+
+/// Sum of squared Euclidean distances (deterministic; matches baseline farthest bias).
+fn farthest_index(coords: &[(i32, i32)], order: &[u8], take: usize) -> Option<usize> {
+    if take == 0 || take >= order.len() {
+        return None;
+    }
+    let mut best_i = take;
+    let mut best_d = i64::MIN;
+    for (i, &idx) in order.iter().enumerate().skip(take) {
+        let Some(p) = start_coord(coords, idx) else {
+            continue;
+        };
+        let mut d = 0i64;
+        for &oi in order.iter().take(take) {
+            let Some(o) = start_coord(coords, oi) else {
+                continue;
+            };
+            d = d.saturating_add(dist2(p.0, p.1, o.0, o.1));
+        }
+        if d >= best_d {
+            best_d = d;
+            best_i = i;
+        }
+    }
+    Some(best_i)
+}
+
+fn farthest_from_single(
+    coords: &[(i32, i32)],
+    order: &[u8],
+    origin: usize,
+    from: usize,
+) -> Option<usize> {
+    if origin >= order.len() || from >= order.len() {
+        return None;
+    }
+    let Some(o) = start_coord(coords, order[origin]) else {
+        return None;
+    };
+    let mut best_i = from;
+    let mut best_d = i64::MIN;
+    for (i, &idx) in order.iter().enumerate().skip(from) {
+        let Some(p) = start_coord(coords, idx) else {
+            continue;
+        };
+        let d = dist2(p.0, p.1, o.0, o.1);
+        if d >= best_d {
+            best_d = d;
+            best_i = i;
+        }
+    }
+    Some(best_i)
+}
+
+fn dist2(ax: i32, ay: i32, bx: i32, by: i32) -> i64 {
+    let dx = i64::from(ax.saturating_sub(bx));
+    let dy = i64::from(ay.saturating_sub(by));
+    dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy))
+}
+
+fn has_hostile_opponent(seats: &[OpeningSeat]) -> bool {
+    let Some(player) = seats.iter().find(|s| s.cpu == 0) else {
+        return seats.len() >= 2;
+    };
+    seats.iter().any(|s| {
+        s.cpu > 0 && (player.team == 0 || s.team == 0 || s.team != player.team)
+    })
+}
+
+/// Native stock-economy budget: average owned cost × unit_count.
+///
+/// `average = trunc(((owned.len() >> 1) + total) / owned.len())` then `× unit_count`.
+pub fn native_budget(unit_count: u32, candidates: &[StartCandidate], country_mask: u16) -> u32 {
+    if unit_count == 0 {
+        return 0;
+    }
+    let mut total = 0u32;
+    let mut owned = 0u32;
+    for c in candidates {
+        if c.owners & country_mask != 0 {
+            total = total.saturating_add(c.cost);
+            owned = owned.saturating_add(1);
+        }
+    }
+    if owned == 0 {
+        return 0;
+    }
+    let average = (owned / 2).saturating_add(total) / owned;
+    average.saturating_mul(unit_count)
+}
+
+/// Filter multiplayer-allowed infantry / vehicles under tech level.
+pub fn native_starting_types<'a>(
+    rules: &'a [StartCandidate],
+    base_unit_indices: &[u16],
+    tech_level: i8,
+) -> Vec<StartCandidate> {
+    rules
+        .iter()
+        .copied()
+        .filter(|r| {
+            r.allowed_multiplayer
+                && r.tech_level >= 0
+                && r.tech_level <= tech_level
+                && match r.kind {
+                    StartKind::Infantry => true,
+                    StartKind::Vehicle => !base_unit_indices.contains(&r.name_index),
+                }
+        })
+        .collect()
+}
+
+/// Build [`StartCandidate`] rows from indexed Rules (country Owner + AllowedToStart).
+///
+/// `owners` bit i is set when country order index i owns the type. Caps at 16 countries.
+/// Skips buildings, naval / water / fly types (multiplayer land escorts only).
+pub fn candidates_from_rules(rules: &Rules, tech_level: i8) -> Vec<StartCandidate> {
+    let mut out = Vec::new();
+    let countries: Vec<_> = rules.countries().collect();
+    for techno in rules.iter() {
+        if techno.kind > 1 {
+            continue;
+        }
+        // Land escorts only: no ships, floaters, or aircraft.
+        if techno.naval.naval || matches!(techno.mobility, 1 | 2) {
+            continue;
+        }
+        if techno.tech_level < 0 || techno.tech_level > i32::from(tech_level) {
+            continue;
+        }
+        if !rules.allowed_to_start(techno) {
+            continue;
+        }
+        let kind = if techno.kind == 0 {
+            StartKind::Infantry
+        } else {
+            StartKind::Vehicle
+        };
+        let mut owners = 0u16;
+        for country in countries.iter().take(16) {
+            let bit = 1u16 << u16::from(country.index).min(15);
+            if rules.available_to_country(techno, Some(country.id.as_str()))
+                && techno
+                    .owner
+                    .iter()
+                    .any(|o| o.eq_ignore_ascii_case(&country.id))
+            {
+                owners |= bit;
+            }
+        }
+        // Empty Owner list → all multiplay countries (baseline ObjectRules).
+        if techno.owner.is_empty() {
+            for country in countries.iter().take(16) {
+                if country.multiplay {
+                    owners |= 1u16 << u16::from(country.index).min(15);
+                }
+            }
+        }
+        out.push(StartCandidate {
+            name_index: techno.index,
+            kind,
+            cost: techno.cost,
+            tech_level: techno.tech_level.clamp(0, 127) as i8,
+            allowed_multiplayer: true,
+            owners,
+        });
+    }
+    out
+}
+
+/// Rules `General.BaseUnit` indices (MCV / construction vehicles).
+pub fn base_unit_indices(rules: &Rules) -> Vec<u16> {
+    let mut out = Vec::with_capacity(rules.base_units.len());
+    for name in &rules.base_units {
+        if let Some(t) = rules.get(name) {
+            out.push(t.index);
+        }
+    }
+    out
+}
+
+/// Country ownership bit from a rules country id (`Country.index`, capped at 15).
+pub fn country_bit(rules: &Rules, country_id: &str) -> u16 {
+    rules
+        .country(country_id)
+        .map(|c| 1u16 << u16::from(c.index).min(15))
+        .unwrap_or(0)
+}
+
+/// OR of [`country_bit`] for every combatant country id.
+pub fn countries_mask(rules: &Rules, country_ids: &[&str]) -> u16 {
+    country_ids
+        .iter()
+        .fold(0u16, |mask, id| mask | country_bit(rules, id))
+}
+
+/// Land escort candidates under tech level, with BaseUnit (MCV) vehicles removed.
+pub fn escort_candidates(rules: &Rules, tech_level: i8) -> Vec<StartCandidate> {
+    let base = base_unit_indices(rules);
+    native_starting_types(&candidates_from_rules(rules, tech_level), &base, tech_level)
+}
+
+/// Effective lobby tech ceiling: plan override or rules MpDialog.
+pub fn plan_tech_level(plan: &OpeningPlan, rules: &Rules) -> i8 {
+    plan.tech_level.unwrap_or(rules.mp.tech_level)
+}
+
+/// Spend a native budget: prefer vehicles while remainder > budget/3, else infantry.
+/// Returns leftover credits. `spawn` returns whether placement succeeded.
+pub fn spawn_native_starting_units<F>(
+    budget: u32,
+    candidates: &[StartCandidate],
+    country_mask: u16,
+    rng: &mut Random,
+    mut spawn: F,
+) -> u32
+where
+    F: FnMut(StartCandidate) -> bool,
+{
+    if budget == 0 {
+        return 0;
+    }
+    let owned: Vec<StartCandidate> = candidates
+        .iter()
+        .copied()
+        .filter(|r| r.owners & country_mask != 0)
+        .collect();
+    if owned.is_empty() {
+        return 0;
+    }
+    let vehicles: Vec<StartCandidate> = owned
+        .iter()
+        .copied()
+        .filter(|r| r.kind == StartKind::Vehicle)
+        .collect();
+    let infantry: Vec<StartCandidate> = owned
+        .iter()
+        .copied()
+        .filter(|r| r.kind == StartKind::Infantry)
+        .collect();
+    let mut remainder = budget;
+    let mut failures = 0u32;
+    let last_third = budget / 3;
+    while remainder > 0 && failures < 20 {
+        let pool = if remainder > last_third && !vehicles.is_empty() {
+            &vehicles
+        } else {
+            &infantry
+        };
+        if pool.is_empty() {
+            break;
+        }
+        let idx = rng.range_inclusive(0, (pool.len() as u32).saturating_sub(1)) as usize;
+        let rule = pool[idx];
+        if spawn(rule) {
+            remainder = remainder.saturating_sub(rule.cost);
+        } else {
+            failures = failures.saturating_add(1);
+        }
+    }
+    remainder
+}
+
+/// Classic (non-stock) starting mix: vehicles take 2/3 share, rest infantry.
+///
+/// `pool_mask` selects which combatant-owned types feed the average cost
+/// (shared across seats). `country_mask` filters the lines actually drawn for
+/// one seat. When `pool_mask == 0`, the country mask is used for both.
+pub fn generate_classic_lines(
+    unit_count: u32,
+    vehicle_indices: &[u16],
+    rules: &[StartCandidate],
+    country_mask: u16,
+    pool_mask: u16,
+) -> Vec<StartingLine> {
+    if unit_count == 0 || country_mask == 0 {
+        return Vec::new();
+    }
+    let avg_mask = if pool_mask == 0 {
+        country_mask
+    } else {
+        pool_mask
+    };
+    let pool: Vec<StartCandidate> = rules
+        .iter()
+        .copied()
+        .filter(|r| r.owners & avg_mask != 0 && r.allowed_multiplayer)
+        .collect();
+    if pool.is_empty() {
+        return Vec::new();
+    }
+    let total_cost: u32 = pool.iter().map(|r| r.cost).sum();
+    let average_cost = (total_cost / pool.len() as u32).saturating_mul(unit_count);
+
+    let available: Vec<StartCandidate> = rules
+        .iter()
+        .copied()
+        .filter(|r| r.owners & country_mask != 0 && r.allowed_multiplayer)
+        .collect();
+    if available.is_empty() {
+        return Vec::new();
+    }
+    let mut remaining = average_cost as i64;
+    let mut lines = Vec::new();
+
+    let vehicles: Vec<StartCandidate> = available
+        .iter()
+        .copied()
+        .filter(|r| vehicle_indices.contains(&r.name_index))
+        .collect();
+    if !vehicles.is_empty() {
+        let share_num = 2i64;
+        let share_den = 3i64 * vehicles.len() as i64;
+        for b in &vehicles {
+            if remaining <= 0 {
+                break;
+            }
+            let slice = (share_num * average_cost as i64) / share_den;
+            let count = ((slice + i64::from(b.cost) - 1) / i64::from(b.cost.max(1))).max(0) as u32;
+            if count == 0 {
+                continue;
+            }
+            remaining -= i64::from(count.saturating_mul(b.cost));
+            lines.push(StartingLine {
+                name_index: b.name_index,
+                kind: StartKind::Vehicle,
+                count,
+            });
+        }
+    }
+
+    let others: Vec<StartCandidate> = available
+        .iter()
+        .copied()
+        .filter(|r| !vehicle_indices.contains(&r.name_index))
+        .collect();
+    if !others.is_empty() && remaining > 0 {
+        let per = remaining / others.len() as i64;
+        for o in &others {
+            if remaining <= 0 {
+                break;
+            }
+            let count = ((per + i64::from(o.cost) - 1) / i64::from(o.cost.max(1))).max(0) as u32;
+            if count == 0 {
+                continue;
+            }
+            remaining -= i64::from(count.saturating_mul(o.cost));
+            lines.push(StartingLine {
+                name_index: o.name_index,
+                kind: o.kind,
+                count,
+            });
+        }
+    }
+    lines
+}
+
+/// Opening AI credit grant: `trunc(credits × coefficient_percent / 100)`.
+pub fn opening_grant(coefficient_percent: u32, starting_credits: u32) -> u32 {
+    let scaled = u64::from(starting_credits).saturating_mul(u64::from(coefficient_percent));
+    (scaled / 100) as u32
+}
+
+/// Add native spawn leftovers onto a side-indexed credit table.
+///
+/// `remainders[i]` pairs with `seats[i]`; sides beyond `credits_by_side` are skipped.
+pub fn apply_budget_remainders(
+    credits_by_side: &mut [u32],
+    seats: &[OpeningSeat],
+    remainders: &[u32],
+) {
+    let n = remainders.len().min(seats.len());
+    for i in 0..n {
+        let side = usize::from(seats[i].side);
+        if side < credits_by_side.len() {
+            credits_by_side[side] = credits_by_side[side].saturating_add(remainders[i]);
+        }
+    }
+}
+
+/// Clamp spiral search coordinates into `1..=last` (map edge pad).
+pub fn clamp_spawn_coord(value: i32, last: i32) -> i32 {
+    value.clamp(1, last.max(1))
+}
+
+/// Pick a ring cell for native extra starting units.
+///
+/// `place` returns true when the cell accepted the unit. Tries origin, then
+/// radii 4..=31 with random facing and jitter (baseline `spawnNativeExtraStartingUnit`).
+pub fn place_native_extra<F>(
+    origin_x: i32,
+    origin_y: i32,
+    map_last: i32,
+    rng: &mut Random,
+    mut place: F,
+) -> bool
+where
+    F: FnMut(i32, i32) -> bool,
+{
+    if place(origin_x, origin_y) {
+        return true;
+    }
+    for radius in 4i32..=31 {
+        let first = rng.range_inclusive(0, 7) as usize;
+        for jitter in [false, true] {
+            for offset in 0..8usize {
+                let (dx, dy) = START_DIRS[(first + offset) & 7];
+                let mut rx = clamp_spawn_coord(origin_x.saturating_add(radius.saturating_mul(dx)), map_last);
+                let mut ry = clamp_spawn_coord(origin_y.saturating_add(radius.saturating_mul(dy)), map_last);
+                if jitter {
+                    let x = rng.range_inclusive(0, 1) as i32;
+                    let sx = if rng.range_inclusive(0, 99) < 50 {
+                        x
+                    } else {
+                        -x
+                    };
+                    let y = rng.range_inclusive(0, 1) as i32;
+                    let sy = if rng.range_inclusive(0, 99) < 50 {
+                        y
+                    } else {
+                        -y
+                    };
+                    rx = clamp_spawn_coord(rx.saturating_add(sx), map_last);
+                    ry = clamp_spawn_coord(ry.saturating_add(sy), map_last);
+                }
+                if (rx != origin_x || ry != origin_y) && place(rx, ry) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Scale the classic 6-mobile mix (2 tanks + 4 infantry) across `0..=10`.
+///
+/// Legacy ratio helper; skirmish escorts prefer [`OpeningPlan::stock_budget`] /
+/// [`OpeningPlan::classic_lines_for`] cost budgets instead.
+pub fn classic_mobile_kinds(unit_count: u8, max_mobiles: u8) -> MobileKinds {
+    let n = usize::from(unit_count.min(max_mobiles));
+    let tanks = (n * 2) / 6;
+    let infantry = n.saturating_sub(tanks);
+    MobileKinds { tanks, infantry }
+}
+
+/// Tank / infantry counts from [`classic_mobile_kinds`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MobileKinds {
+    pub tanks: usize,
+    pub infantry: usize,
+}
+
+impl OpeningBudget {
+    /// Tiny-map-safe spiral placement for one escort (MCV cell is the origin).
+    pub fn place_ring<F>(
+        origin_x: i32,
+        origin_y: i32,
+        map_last: i32,
+        seed: u32,
+        place: F,
+    ) -> bool
+    where
+        F: FnMut(i32, i32) -> bool,
+    {
+        let mut rng = Random::from_seed(seed);
+        place_native_extra(origin_x, origin_y, map_last, &mut rng, place)
+    }
+}
+
+impl OpeningPlan {
+    /// Shared stock-economy escort budget across combatant countries (Yuri path).
+    ///
+    /// Returns 0 when `!stock_economy`, `unit_count == 0`, or no owned candidates.
+    /// MCV / BaseUnit types are excluded from the average; MCV itself is separate.
+    pub fn stock_budget(&self, rules: &Rules, combatant_countries: &[&str]) -> u32 {
+        if !self.stock_economy || self.budget.unit_count == 0 {
+            return 0;
+        }
+        let tech = plan_tech_level(self, rules);
+        let cands = escort_candidates(rules, tech);
+        let mask = countries_mask(rules, combatant_countries);
+        native_budget(u32::from(self.budget.unit_count), &cands, mask)
+    }
+
+    /// Spend a shared stock budget for one seat; `place(type_id, kind)` per pick.
+    ///
+    /// Prefers vehicles while remainder > budget/3, then infantry. Returns leftover.
+    pub fn spawn_stock_seat<F>(
+        &self,
+        rules: &Rules,
+        country_id: &str,
+        budget: u32,
+        seed: u32,
+        mut place: F,
+    ) -> u32
+    where
+        F: FnMut(&str, u8) -> bool,
+    {
+        if budget == 0 {
+            return 0;
+        }
+        let tech = plan_tech_level(self, rules);
+        let cands = escort_candidates(rules, tech);
+        let mask = country_bit(rules, country_id);
+        let mut rng = Random::from_seed(seed);
+        spawn_native_starting_units(budget, &cands, mask, &mut rng, |c| {
+            let Some(techno) = rules.get_by_index(c.name_index) else {
+                return false;
+            };
+            place(techno.id.as_str(), c.kind as u8)
+        })
+    }
+
+    /// Classic cost-share lines for one seat: `(type_id, kind, count)`.
+    ///
+    /// Average cost uses all `combatant_countries`; lines are filtered to `country_id`.
+    /// Vehicles (non-MCV) take a 2/3 share; remaining credits buy infantry.
+    pub fn classic_lines_for(
+        &self,
+        rules: &Rules,
+        country_id: &str,
+        combatant_countries: &[&str],
+    ) -> Vec<(String, u8, u32)> {
+        if self.budget.unit_count == 0 {
+            return Vec::new();
+        }
+        let tech = plan_tech_level(self, rules);
+        let cands = escort_candidates(rules, tech);
+        let vehicles: Vec<u16> = cands
+            .iter()
+            .filter(|c| c.kind == StartKind::Vehicle)
+            .map(|c| c.name_index)
+            .collect();
+        let country = country_bit(rules, country_id);
+        let pool = countries_mask(rules, combatant_countries);
+        let lines = generate_classic_lines(
+            u32::from(self.budget.unit_count),
+            &vehicles,
+            &cands,
+            country,
+            pool,
+        );
+        let mut out = Vec::with_capacity(lines.len());
+        for line in lines {
+            let Some(techno) = rules.get_by_index(line.name_index) else {
+                continue;
+            };
+            out.push((techno.id.clone(), line.kind as u8, line.count));
+        }
+        out
+    }
+
+    /// Record per-seat native leftovers for [`apply_budget_remainders`].
+    pub fn set_remainders(&mut self, remainders: Vec<u32>) {
+        self.remainders = remainders;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_budget_averages_owned_costs() {
+        let rules = [
+            StartCandidate {
+                name_index: 1,
+                kind: StartKind::Infantry,
+                cost: 200,
+                tech_level: 1,
+                allowed_multiplayer: true,
+                owners: 0b1,
+            },
+            StartCandidate {
+                name_index: 2,
+                kind: StartKind::Vehicle,
+                cost: 800,
+                tech_level: 1,
+                allowed_multiplayer: true,
+                owners: 0b1,
+            },
+        ];
+        // owned=2, total=1000, average = (1 + 1000) / 2 = 500, ×3 = 1500
+        assert_eq!(native_budget(3, &rules, 0b1), 1_500);
+        assert_eq!(native_budget(0, &rules, 0b1), 0);
+        assert_eq!(native_budget(3, &rules, 0b10), 0);
+    }
+
+    #[test]
+    fn spawn_native_prefers_vehicles_then_infantry() {
+        let rules = [
+            StartCandidate {
+                name_index: 1,
+                kind: StartKind::Vehicle,
+                cost: 500,
+                tech_level: 1,
+                allowed_multiplayer: true,
+                owners: 0b1,
+            },
+            StartCandidate {
+                name_index: 2,
+                kind: StartKind::Infantry,
+                cost: 200,
+                tech_level: 1,
+                allowed_multiplayer: true,
+                owners: 0b1,
+            },
+        ];
+        let mut rng = Random::from_seed(1);
+        let mut spent = 0u32;
+        let left = spawn_native_starting_units(1_000, &rules, 0b1, &mut rng, |c| {
+            spent = spent.saturating_add(c.cost);
+            true
+        });
+        assert_eq!(spent.saturating_add(left), 1_000);
+        assert!(spent >= 500);
+    }
+
+    #[test]
+    fn resolve_seats_fills_random_and_rejects_no_hostile() {
+        let drafts = [
+            SeatDraft {
+                side: 0,
+                team: 1,
+                cpu: 0,
+                country: 0,
+                color: 0,
+                start: 1,
+            },
+            SeatDraft {
+                side: 1,
+                team: 1,
+                cpu: 2,
+                country: RANDOM_COUNTRY,
+                color: RANDOM_COLOR,
+                start: RANDOM_START,
+            },
+        ];
+        let mut rng = Random::from_seed(9);
+        // Same non-zero team → no hostile.
+        assert_eq!(
+            plan_opening(
+                &OpeningRequest {
+                    map: MapOverride::new("map", true),
+                    budget: OpeningBudget::default(),
+                    seats: drafts.to_vec(),
+                    country_count: 5,
+                    start_count: 4,
+                    color_count: 8,
+                    stock_economy: true,
+                    allow_pause: true,
+                },
+                &mut rng
+            )
+            .err(),
+            Some("no_hostile_seat")
+        );
+
+        let mut hostile = drafts;
+        hostile[1].team = 2;
+        let mut rng = Random::from_seed(9);
+        let plan = plan_opening(
+            &OpeningRequest {
+                map: MapOverride::new("map", true),
+                budget: OpeningBudget::default(),
+                seats: hostile.to_vec(),
+                country_count: 5,
+                start_count: 4,
+                color_count: 8,
+                stock_economy: true,
+                allow_pause: true,
+            },
+            &mut rng,
+        )
+        .unwrap();
+        assert_eq!(plan.seats.len(), 2);
+        assert!(plan.seats[1].country < 5);
+        assert!(plan.seats[1].color < 8);
+        assert!(plan.allow_pause);
+    }
+
+    #[test]
+    fn sync_pause_step_and_resume() {
+        let mut sync = OpeningSync::new();
+        assert!(sync.should_run());
+        sync.pause();
+        assert!(!sync.should_run());
+        assert!(sync.request_step());
+        assert!(sync.should_run());
+        assert!(!sync.should_run());
+        sync.resume();
+        assert!(sync.should_run());
+    }
+
+    #[test]
+    fn opening_grant_chops_percent() {
+        assert_eq!(opening_grant(10, 10_000), 1_000);
+        assert_eq!(opening_grant(0, 10_000), 0);
+    }
+
+    #[test]
+    fn classic_mobile_ratio() {
+        let k = classic_mobile_kinds(6, 10);
+        assert_eq!((k.tanks, k.infantry), (2, 4));
+        let k0 = classic_mobile_kinds(0, 10);
+        assert_eq!((k0.tanks, k0.infantry), (0, 0));
+    }
+
+    #[test]
+    fn budget_and_mp_dialog_from_rules_defaults() {
+        let mp = MpDialog {
+            money: 8_000,
+            unit_count: 6,
+            max_unit_count: 10,
+            min_unit_count: 0,
+            crates: true,
+            tech_level: 9,
+            must_ally: true,
+            ally_change_allowed: false,
+            ..MpDialog::default()
+        };
+        let budget = OpeningBudget::from_mp(&mp);
+        assert_eq!(budget.credits, 8_000);
+        assert_eq!(budget.unit_count, 6);
+        let mut plan = OpeningPlan {
+            map: MapOverride::new("m", false),
+            budget: OpeningBudget::default(),
+            seats: Vec::new(),
+            remainders: Vec::new(),
+            allow_pause: false,
+            stock_economy: true,
+            tech_level: None,
+            crates_appear: false,
+            must_ally: false,
+            ally_change_allowed: true,
+        };
+        apply_mp_dialog(&mut plan, &mp);
+        assert_eq!(plan.budget.credits, 8_000);
+        assert!(plan.crates_appear);
+        assert_eq!(plan.tech_level, Some(9));
+        assert!(plan.must_ally);
+        assert!(!plan.ally_change_allowed);
+    }
+
+    #[test]
+    fn stock_budget_excludes_mcv_and_uses_combatant_mask() {
+        use crate::rules::{Rules, Sections};
+
+        let mut sections = Sections::new();
+        sections.insert(
+            "Countries".into(),
+            vec![
+                ("0".into(), "Americans".into()),
+                ("1".into(), "Russians".into()),
+            ],
+        );
+        sections.insert(
+            "Americans".into(),
+            vec![("Multiplay".into(), "yes".into()), ("Side".into(), "GDI".into())],
+        );
+        sections.insert(
+            "Russians".into(),
+            vec![("Multiplay".into(), "yes".into()), ("Side".into(), "Nod".into())],
+        );
+        sections.insert(
+            "InfantryTypes".into(),
+            vec![("0".into(), "E1".into()), ("1".into(), "E2".into())],
+        );
+        sections.insert(
+            "VehicleTypes".into(),
+            vec![
+                ("0".into(), "MTNK".into()),
+                ("1".into(), "AMCV".into()),
+                ("2".into(), "HTNK".into()),
+            ],
+        );
+        sections.insert(
+            "General".into(),
+            vec![("BaseUnit".into(), "AMCV,SMCV,PCV".into())],
+        );
+        sections.insert(
+            "E1".into(),
+            vec![
+                ("Cost".into(), "200".into()),
+                ("TechLevel".into(), "1".into()),
+                ("Owner".into(), "Americans".into()),
+                ("AllowedToStartInMultiplayer".into(), "yes".into()),
+            ],
+        );
+        sections.insert(
+            "E2".into(),
+            vec![
+                ("Cost".into(), "200".into()),
+                ("TechLevel".into(), "1".into()),
+                ("Owner".into(), "Russians".into()),
+                ("AllowedToStartInMultiplayer".into(), "yes".into()),
+            ],
+        );
+        sections.insert(
+            "MTNK".into(),
+            vec![
+                ("Cost".into(), "800".into()),
+                ("TechLevel".into(), "2".into()),
+                ("Owner".into(), "Americans".into()),
+                ("AllowedToStartInMultiplayer".into(), "yes".into()),
+            ],
+        );
+        sections.insert(
+            "HTNK".into(),
+            vec![
+                ("Cost".into(), "800".into()),
+                ("TechLevel".into(), "2".into()),
+                ("Owner".into(), "Russians".into()),
+                ("AllowedToStartInMultiplayer".into(), "yes".into()),
+            ],
+        );
+        sections.insert(
+            "AMCV".into(),
+            vec![
+                ("Cost".into(), "3000".into()),
+                ("TechLevel".into(), "1".into()),
+                ("Owner".into(), "Americans".into()),
+                ("AllowedToStartInMultiplayer".into(), "yes".into()),
+            ],
+        );
+        let rules = Rules::new(&sections);
+        let mut plan = OpeningPlan {
+            map: MapOverride::new("m", true),
+            budget: OpeningBudget {
+                credits: 10_000,
+                unit_count: 3,
+            },
+            seats: Vec::new(),
+            remainders: Vec::new(),
+            allow_pause: true,
+            stock_economy: true,
+            tech_level: Some(10),
+            crates_appear: false,
+            must_ally: false,
+            ally_change_allowed: true,
+        };
+        // owned land escorts: E1/E2/MTNK/HTNK (AMCV excluded). total=2000, n=4
+        // average = (2 + 2000) / 4 = 500; ×3 = 1500
+        assert_eq!(
+            plan.stock_budget(&rules, &["Americans", "Russians"]),
+            1_500
+        );
+        plan.stock_economy = false;
+        assert_eq!(plan.stock_budget(&rules, &["Americans"]), 0);
+
+        let lines = {
+            plan.stock_economy = false;
+            plan.classic_lines_for(&rules, "Americans", &["Americans", "Russians"])
+        };
+        assert!(!lines.is_empty());
+        assert!(lines.iter().all(|(id, _, _)| id != "AMCV"));
+        assert!(lines.iter().any(|(id, kind, n)| {
+            id == "MTNK" && *kind == StartKind::Vehicle as u8 && *n > 0
+        }));
+    }
+
+    #[test]
+    fn place_ring_accepts_origin_on_tiny_map() {
+        let placed = OpeningBudget::place_ring(2, 2, 5, 1, |x, y| x == 2 && y == 2);
+        assert!(placed);
+        let mut hits = 0u32;
+        let ok = OpeningBudget::place_ring(1, 1, 3, 2, |x, y| {
+            hits = hits.saturating_add(1);
+            x == 0 && y == 0 // never: clamp keeps >= 1
+        });
+        assert!(!ok);
+        assert!(hits > 0);
+    }
+
+    #[test]
+    fn farthest_pins_fixed_and_pulls_distant_random() {
+        // Four corners: 1=(0,0) 2=(10,0) 3=(0,10) 4=(10,10).
+        let coords = [(0, 0), (10, 0), (0, 10), (10, 10)];
+        let mut order = [1u8, 2, 3, 4];
+        reorder_starts_farthest(&mut order, &coords, 1);
+        // Slot 0 fixed at start 1; slot 1 should prefer farthest from it → (10,10)=4.
+        assert_eq!(order[0], 1);
+        assert_eq!(order[1], 4);
+
+        let drafts = [
+            SeatDraft {
+                side: 0,
+                team: 1,
+                cpu: 0,
+                country: 0,
+                color: 0,
+                start: 1,
+            },
+            SeatDraft {
+                side: 1,
+                team: 2,
+                cpu: 2,
+                country: 1,
+                color: 1,
+                start: RANDOM_START,
+            },
+            SeatDraft {
+                side: 4,
+                team: 0,
+                cpu: 2,
+                country: 2,
+                color: 2,
+                start: RANDOM_START,
+            },
+        ];
+        let mut rng = Random::from_seed(3);
+        let seats = resolve_seats(&drafts, 5, 8, 4, &coords, &mut rng).unwrap();
+        assert_eq!(seats[0].start, 1);
+        assert_eq!(seats[1].start, 4);
+    }
+}

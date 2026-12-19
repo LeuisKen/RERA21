@@ -142,7 +142,8 @@ impl Battle {
     }
 
     /// Nearest engageable combatant foe (Chebyshev; equal distance → smaller id).
-    /// Skips targets that fail [`Battle::can_engage_target`] (weapon / captive rules).
+    /// Skips targets that fail [`Battle::can_engage_target`] (weapon / captive rules)
+    /// or [`Battle::auto_target_visible`] (cloak / disguise), matching auto-acquire.
     fn hunt_nearest_foe(&self, ui: usize) -> Option<u32> {
         if !self.has_weapon(ui) || self.agents[ui].worker {
             return None;
@@ -163,6 +164,9 @@ impl Battle {
                 continue;
             }
             if !self.can_engage_target(ui, ti) {
+                continue;
+            }
+            if !self.auto_target_visible(ui, ti) {
                 continue;
             }
             let d = chebyshev(ux, uy, u.x, u.y);

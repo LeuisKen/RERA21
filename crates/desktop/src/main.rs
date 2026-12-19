@@ -11,6 +11,8 @@ mod canvas;
 #[cfg(not(target_arch = "wasm32"))]
 mod config;
 #[cfg(not(target_arch = "wasm32"))]
+mod cursor;
+#[cfg(not(target_arch = "wasm32"))]
 mod decor;
 #[cfg(not(target_arch = "wasm32"))]
 mod fog;
@@ -22,6 +24,7 @@ mod hud;
 mod input;
 #[cfg(not(target_arch = "wasm32"))]
 mod library;
+mod lighting;
 #[cfg(not(target_arch = "wasm32"))]
 mod menu;
 #[cfg(not(target_arch = "wasm32"))]

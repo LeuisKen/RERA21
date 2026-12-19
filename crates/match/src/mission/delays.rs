@@ -1,6 +1,8 @@
 //! Deterministic random relative delay for mission event 51.
 //! Same trigger + event + origin → fixed 50..=150% window; integer-only; 15 Hz;
 //! ready when `tick - origin` strictly exceeds the scaled threshold.
+//! Wired from `conditions::conditions_met`; Repeat-mode fires reset `timer_origin`
+//! in the trigger scheduler so the next window is re-rolled from that tick.
 
 const TICKS_PER_SECOND: u64 = 15;
 const PERCENT_MIN: u32 = 50;

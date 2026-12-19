@@ -1,5 +1,17 @@
 //! Local skirmish win/loss for explicit multi-seat matches.
 //! Not used for campaign / legacy 0/1.
+//!
+//! Owns wipe cadence, sticky defeats, and player lifecycle entry points
+//! (resign / drop / observe / reconnect / stalemate). Seat `side` and `team`
+//! stay independent — team is never used as a side alias.
+
+#[path = "players.rs"]
+mod players;
+
+pub(super) use players::{
+    Players, RedistributePlan, SeatLife, StalemateClock, STALEMATE_GRACE_TICKS,
+};
+pub use players::{ExitKind, LifeEvent};
 
 use std::collections::HashMap;
 
@@ -21,11 +33,12 @@ struct SideLife {
     short: bool,
 }
 
-/// Per-match skirmish settlement state (seat order + sticky defeats).
+/// Per-match skirmish settlement state (seat order + sticky defeats + lifecycle).
 pub(super) struct Settlement {
     seats: Vec<SkirmishSeat>,
     short_game: bool,
     defeated: [bool; SIDE_SLOTS],
+    players: Players,
 }
 
 impl Default for Settlement {
@@ -36,14 +49,34 @@ impl Default for Settlement {
 
 impl Settlement {
     pub(super) fn new(seats: &[SkirmishSeat], short_game: bool) -> Self {
+        let roster: Vec<(u8, u8, u8)> = seats
+            .iter()
+            .map(|s| (s.side, s.team, s.cpu))
+            .collect();
         Self {
             seats: seats.to_vec(),
             short_game,
             defeated: [false; SIDE_SLOTS],
+            players: Players::from_seats(&roster, false, true),
         }
     }
 
-    /// Called at the start of each logic step; internally gated to tick 0 and every 15 ticks.
+    /// MP dialog flags for locked-ally asset handoff (`MustAlly` && !`AllyChangeAllowed`).
+    pub(super) fn set_mp_dialog(&mut self, must_ally: bool, ally_change_allowed: bool) {
+        self.players.set_mp_dialog(must_ally, ally_change_allowed);
+    }
+
+    pub(super) fn players(&self) -> &Players {
+        &self.players
+    }
+
+    pub(super) fn players_mut(&mut self) -> &mut Players {
+        &mut self.players
+    }
+
+    /// Called at the start of each logic step.
+    /// Stalemate advances every tick; wipe scan runs on tick 0 / every 15 ticks
+    /// (or immediately when stalemate force-defeat is armed).
     pub(super) fn check(
         &mut self,
         b: &mut Battle,
@@ -53,8 +86,25 @@ impl Settlement {
         if self.seats.is_empty() || !b.skirmish_configured() || b.winner().is_some() {
             return;
         }
+
+        // Sync local player credits into the lifecycle ledger each step.
+        // AI purses are mirrored by the session (`sync_side_funds`) before / after economy.
+        self.players.set_credits(SIDE_PLAYER, b.credits());
+        // Baseline NotifyTick order: countdown / warn first, then credit+factory clears.
+        self.players.tick_stalemate();
+        let seat_n = self.seats.len();
+        for i in 0..seat_n {
+            let side = self.seats[i].side;
+            let credits = self.players.seat(side).credits;
+            let has_factory = side_has_factory(b, rules, meta, side);
+            self.players
+                .stalemate_mut()
+                .note_factory_credit(side, credits, has_factory);
+        }
+
         let tick = b.tick_count();
-        if tick != 0 && tick % SETTLE_INTERVAL != 0 {
+        let force = self.players.stalemate().force_defeat_now();
+        if !force && tick != 0 && tick % SETTLE_INTERVAL != 0 {
             return;
         }
 
@@ -68,10 +118,16 @@ impl Settlement {
             if self.defeated(side) {
                 continue;
             }
-            if side_alive(&life, side, self.short_game) {
+            let alive = !force && side_alive(&life, side, self.short_game);
+            if alive {
                 continue;
             }
-            self.mark_defeated(side);
+            let kind = if force {
+                ExitKind::Stalemate
+            } else {
+                ExitKind::Wipe
+            };
+            self.mark_defeated_kind(side, kind, b);
             let neutrals = neutral_buildings_for(b, rules, meta, side);
             b.eliminate_skirmish_owner(side, &neutrals);
             life = scan_life(b, rules, meta);
@@ -81,19 +137,211 @@ impl Settlement {
             return;
         }
         let result = self.end_result(b);
-        // TODO(compat): score-page vs end-dialog presentation differ; settle result
-        // only here until a dedicated UI/score path replaces the shared finish code.
+        // Score-page vs end-dialog presentation stay with the UI card; settlement
+        // only publishes the numeric finish code here.
         b.finish_skirmish(result);
+    }
+
+    /// Resign entry for [`super::actions::ExternalActions::resign`].
+    /// Redistributes when MP dialog locks allies; then wipes remaining assets.
+    pub(super) fn resign(
+        &mut self,
+        b: &mut Battle,
+        rules: Option<&Rules>,
+        meta: &HashMap<u32, UnitMeta>,
+        side: u8,
+    ) -> bool {
+        if self.seats.is_empty() || !b.skirmish_configured() || b.winner().is_some() {
+            return false;
+        }
+        if self.defeated(side) {
+            return false;
+        }
+        let (plan, ok) = self.players.resign(side);
+        if !ok {
+            return false;
+        }
+        self.apply_exit_assets(b, rules, meta, side, &plan);
+        // Assets gone → sticky defeat immediately (observe also marks in Players::observe).
+        if !side_alive(&scan_life(b, rules, meta), side, self.short_game) {
+            self.mark_defeated_kind(side, ExitKind::Resign, b);
+        }
+        if self.should_end(b) {
+            b.finish_skirmish(self.end_result(b));
+        }
+        true
+    }
+
+    /// Drop / leave entry for [`super::actions::ExternalActions::drop_player`].
+    pub(super) fn drop_player(
+        &mut self,
+        b: &mut Battle,
+        rules: Option<&Rules>,
+        meta: &HashMap<u32, UnitMeta>,
+        side: u8,
+    ) -> bool {
+        if self.seats.is_empty() || !b.skirmish_configured() || b.winner().is_some() {
+            return false;
+        }
+        if self.defeated(side) {
+            return false;
+        }
+        let (plan, ok) = self.players.drop_player(side);
+        if !ok {
+            return false;
+        }
+        self.apply_exit_assets(b, rules, meta, side, &plan);
+        if !side_alive(&scan_life(b, rules, meta), side, self.short_game) {
+            self.mark_defeated_kind(side, ExitKind::Drop, b);
+        }
+        if self.should_end(b) {
+            b.finish_skirmish(self.end_result(b));
+        }
+        true
+    }
+
+    /// Observe-game: wipe, resign, defeat, promote observer.
+    pub(super) fn observe(
+        &mut self,
+        b: &mut Battle,
+        rules: Option<&Rules>,
+        meta: &HashMap<u32, UnitMeta>,
+        side: u8,
+    ) -> bool {
+        if self.seats.is_empty() || !b.skirmish_configured() || b.winner().is_some() {
+            return false;
+        }
+        if !self.players.observe(side) {
+            return false;
+        }
+        let neutrals = neutral_buildings_for(b, rules, meta, side);
+        b.eliminate_skirmish_owner(side, &neutrals);
+        self.sync_defeated_bit(side);
+        if self.should_end(b) {
+            b.finish_skirmish(self.end_result(b));
+        }
+        true
+    }
+
+    /// Stall reconnect: clear dropped and promote observer when still a combatant.
+    pub(super) fn reconnect(&mut self, side: u8) -> bool {
+        self.players.reconnect(side)
+    }
+
+    /// Stalemate activity: a unit left a production queue.
+    pub(super) fn note_produce(&mut self) {
+        self.players.stalemate_mut().on_produce();
+    }
+
+    /// Stalemate activity: a building was placed (`wall` skips the clear).
+    pub(super) fn note_place_building(&mut self, wall: bool) {
+        self.players.stalemate_mut().on_place_building(wall);
+    }
+
+    /// Stalemate activity: a building was destroyed.
+    pub(super) fn note_destroy_building(
+        &mut self,
+        owner_neutral: bool,
+        owner_defeated: bool,
+        wall: bool,
+        insignificant: bool,
+        friendly_fire: bool,
+    ) {
+        self.players.stalemate_mut().on_destroy_building(
+            owner_neutral,
+            owner_defeated,
+            wall,
+            insignificant,
+            friendly_fire,
+        );
+    }
+
+    /// Stalemate activity: building ownership flipped away from an ally.
+    pub(super) fn note_owner_change(
+        &mut self,
+        building: bool,
+        prev_neutral: bool,
+        still_allied: bool,
+    ) {
+        self.players
+            .stalemate_mut()
+            .on_owner_change(building, prev_neutral, still_allied);
     }
 
     pub(super) fn defeated(&self, side: u8) -> bool {
         (side as usize) < SIDE_SLOTS && self.defeated[side as usize]
     }
 
-    fn mark_defeated(&mut self, side: u8) {
+    fn mark_defeated_kind(&mut self, side: u8, kind: ExitKind, b: &Battle) {
+        if (side as usize) >= SIDE_SLOTS || self.defeated[side as usize] {
+            return;
+        }
+        // Sticky bit first so hostility scans exclude this seat.
+        self.defeated[side as usize] = true;
+        let promote = self.human_hostility_remains(b);
+        let _ = self.players.mark_defeated(side, kind, promote);
+    }
+
+    fn sync_defeated_bit(&mut self, side: u8) {
         if (side as usize) < SIDE_SLOTS {
             self.defeated[side as usize] = true;
         }
+    }
+
+    /// True when an undefeated hostile pair still includes at least one human.
+    fn human_hostility_remains(&self, b: &Battle) -> bool {
+        for seat in &self.seats {
+            if self.defeated(seat.side) {
+                continue;
+            }
+            for other in &self.seats {
+                if other.side == seat.side || self.defeated(other.side) {
+                    continue;
+                }
+                if !b.hostile(seat.side, other.side) {
+                    continue;
+                }
+                if seat.cpu == 0 || other.cpu == 0 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Wipe remaining assets after an optional redistribute plan.
+    ///
+    /// When locked-ally handoff is armed, on-map units move to the beneficiary and
+    /// player-bank credits sync to [`Battle`] for side 0. Residue (incl. limbo on
+    /// non-campaign sides) still goes through eliminate.
+    fn apply_exit_assets(
+        &mut self,
+        b: &mut Battle,
+        rules: Option<&Rules>,
+        meta: &HashMap<u32, UnitMeta>,
+        side: u8,
+        plan: &RedistributePlan,
+    ) {
+        if plan.enabled {
+            // Donor credits already cleared in Players; keep sim bank in lockstep.
+            if side == SIDE_PLAYER {
+                b.set_economy(0);
+            }
+            for i in 0..plan.ally_len as usize {
+                let ally = plan.allies[i];
+                if ally != SIDE_PLAYER {
+                    continue;
+                }
+                let mut add = plan.credit_each;
+                if i == 0 {
+                    add = add.saturating_add(plan.credit_rem);
+                }
+                b.set_economy(b.credits().saturating_add(add));
+            }
+            let _ = b.skirmish_transfer_assets(side, plan.beneficiary);
+        }
+        let neutrals = neutral_buildings_for(b, rules, meta, side);
+        b.eliminate_skirmish_owner(side, &neutrals);
     }
 
     /// Local solo: player defeat ends immediately; also end when no living human
@@ -202,6 +450,27 @@ fn is_base_unit(rules: Option<&Rules>, type_id: &str) -> bool {
             .iter()
             .any(|id| id.eq_ignore_ascii_case(type_id))
     })
+}
+
+/// True when `side` still owns a producer / construction yard (stalemate factory gate).
+fn side_has_factory(
+    b: &Battle,
+    rules: Option<&Rules>,
+    meta: &HashMap<u32, UnitMeta>,
+    side: u8,
+) -> bool {
+    for u in b.units() {
+        if u.hp <= 0 || u.side != side || u.kind != KIND_BASE {
+            continue;
+        }
+        let Some(t) = techno_of(rules, meta, u.id) else {
+            continue;
+        };
+        if t.construction_yard || !t.factory.is_empty() {
+            return true;
+        }
+    }
+    false
 }
 
 /// Own buildings that become neutral on wipe: Wall, or Returnable+NeedsEngineer+!CanBeOccupied.
@@ -608,5 +877,90 @@ mod tests {
             b.units().iter().all(|x| x.id != 4),
             "CanBeOccupied building is destroyed, not neutralized"
         );
+    }
+
+    #[test]
+    fn resign_wipes_and_marks_defeated() {
+        let rules = settle_rules();
+        let units = vec![
+            u(1, 0, KIND_INFANTRY, 0, 0, default_hp(KIND_INFANTRY)),
+            u(2, 1, KIND_INFANTRY, 8, 0, default_hp(KIND_INFANTRY)),
+        ];
+        let m = meta(&[(1, "E1"), (2, "E1")]);
+        let seats = [seat(0, 0, 0), seat(1, 0, 2)];
+        let mut b = managed(units, &[(0, 0), (1, 0)]);
+        let mut s = Settlement::new(&seats, false);
+        assert!(s.resign(&mut b, Some(&rules), &m, 1));
+        assert!(s.defeated(1));
+        assert!(s.players().seat(1).resigned);
+        assert_eq!(b.winner(), Some(SIDE_PLAYER));
+    }
+
+    #[test]
+    fn observe_promotes_observer_and_ends_solo() {
+        let rules = settle_rules();
+        let units = vec![
+            u(1, 0, KIND_INFANTRY, 0, 0, default_hp(KIND_INFANTRY)),
+            u(2, 1, KIND_INFANTRY, 8, 0, default_hp(KIND_INFANTRY)),
+        ];
+        let m = meta(&[(1, "E1"), (2, "E1")]);
+        let seats = [seat(0, 0, 0), seat(1, 0, 2)];
+        let mut b = managed(units, &[(0, 0), (1, 0)]);
+        let mut s = Settlement::new(&seats, false);
+        assert!(s.observe(&mut b, Some(&rules), &m, 1));
+        assert!(s.defeated(1));
+        assert!(s.players().seat(1).observer);
+        assert_eq!(b.winner(), Some(SIDE_PLAYER));
+    }
+
+    #[test]
+    fn drop_then_reconnect_clears_dropped() {
+        let rules = settle_rules();
+        let units = vec![
+            u(1, 0, KIND_INFANTRY, 0, 0, default_hp(KIND_INFANTRY)),
+            u(2, 1, KIND_INFANTRY, 4, 0, default_hp(KIND_INFANTRY)),
+            u(4, 4, KIND_INFANTRY, 8, 0, default_hp(KIND_INFANTRY)),
+        ];
+        let m = meta(&[(1, "E1"), (2, "E1"), (4, "E1")]);
+        let seats = [seat(0, 0, 0), seat(1, 0, 0), seat(4, 0, 2)];
+        let mut b = managed(units, &[(0, 0), (1, 0), (4, 0)]);
+        let mut s = Settlement::new(&seats, false);
+        assert!(s.drop_player(&mut b, Some(&rules), &m, 1));
+        assert!(s.players().seat(1).dropped || s.defeated(1));
+        // Reconnect after leave: sticky defeat / observer, dropped cleared.
+        if s.players().seat(1).dropped {
+            assert!(s.reconnect(1));
+            assert!(!s.players().seat(1).dropped);
+        }
+        assert!(s.defeated(1) || s.players().seat(1).observer);
+    }
+
+    #[test]
+    fn stalemate_force_defeats_on_zero_countdown() {
+        let rules = settle_rules();
+        let units = vec![
+            u(1, 0, KIND_INFANTRY, 0, 0, default_hp(KIND_INFANTRY)),
+            u(2, 1, KIND_INFANTRY, 8, 0, default_hp(KIND_INFANTRY)),
+        ];
+        let m = meta(&[(1, "E1"), (2, "E1")]);
+        let seats = [seat(0, 0, 0), seat(1, 0, 2)];
+        let mut b = managed(units, &[(0, 0), (1, 0)]);
+        let mut s = Settlement::new(&seats, false);
+        s.players_mut().stalemate_mut().stale = true;
+        s.players_mut().stalemate_mut().countdown = 0;
+        s.check(&mut b, Some(&rules), &m);
+        assert!(s.defeated(0) && s.defeated(1));
+        assert!(b.winner().is_some());
+    }
+
+    #[test]
+    fn seat_team_not_collapsed_into_side() {
+        let seats = [seat(0, 7, 0), seat(4, 7, 2)];
+        let s = Settlement::new(&seats, false);
+        assert_eq!(s.players().seat(0).team, 7);
+        assert_eq!(s.players().seat(4).team, 7);
+        assert_eq!(s.players().seat(0).cpu, 0);
+        assert_eq!(s.players().seat(4).cpu, 2);
+        assert_ne!(0, 4, "side identity stays distinct from shared team");
     }
 }

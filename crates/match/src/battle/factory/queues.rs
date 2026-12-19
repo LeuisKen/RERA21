@@ -1,14 +1,15 @@
-//! Independent production FIFOs; HUD tabs stay four (vehicles split land/naval).
+//! Independent production FIFOs; HUD tabs: structures / defenses / infantry / vehicles / aircraft.
+//! Vehicles still split land/naval as two FIFOs sharing the vehicles tab.
 
 use std::collections::VecDeque;
 
-use super::{Current, Job, TAB_DEFENSES, TAB_INFANTRY, TAB_STRUCTURES, TAB_VEHICLES};
+use super::{Current, Job, TAB_AIRCRAFT, TAB_DEFENSES, TAB_INFANTRY, TAB_STRUCTURES, TAB_VEHICLES};
 
-/// Visible sidebar tab count (structures / defenses / infantry / vehicles).
-pub(super) const TAB_COUNT: usize = 4;
+/// Visible sidebar tab count (structures / defenses / infantry / vehicles / aircraft).
+pub(super) const TAB_COUNT: usize = 5;
 
-/// Internal production FIFOs: vehicles split into land then naval after infantry.
-pub(super) const QUEUE_COUNT: usize = 5;
+/// Internal production FIFOs: vehicles split into land then naval; aircraft is last.
+pub(super) const QUEUE_COUNT: usize = 6;
 
 const _: () = assert!(QUEUE_COUNT == TAB_COUNT + 1);
 
@@ -17,6 +18,7 @@ pub(super) const Q_DEFENSES: usize = 1;
 pub(super) const Q_INFANTRY: usize = 2;
 pub(super) const Q_LAND: usize = 3;
 pub(super) const Q_NAVAL: usize = 4;
+pub(super) const Q_AIRCRAFT: usize = 5;
 
 #[derive(Default, Clone)]
 pub(super) struct TabQueue {
@@ -49,14 +51,17 @@ pub(super) fn hud_tab(queue: usize) -> u8 {
         Q_DEFENSES => TAB_DEFENSES,
         Q_INFANTRY => TAB_INFANTRY,
         Q_LAND | Q_NAVAL => TAB_VEHICLES,
+        Q_AIRCRAFT => TAB_AIRCRAFT,
         _ => TAB_STRUCTURES,
     }
 }
 
-pub(super) fn queue_capacity(queue: usize, queue_capacity: usize) -> usize {
+pub(super) fn queue_capacity(queue: usize, queue_capacity: usize, air_slots: usize) -> usize {
     match queue {
         Q_STRUCTURES | Q_DEFENSES => 1,
         Q_INFANTRY | Q_LAND | Q_NAVAL => queue_capacity.max(1),
+        // Aircraft FIFO tracks free helipad docks (may be 0).
+        Q_AIRCRAFT => air_slots,
         _ => 1,
     }
 }
@@ -74,7 +79,7 @@ pub(super) fn job_to_current(job: &Job) -> Current {
     }
 }
 
-/// Ready heads first (queue ascending: land before naval), else first non-empty head.
+/// Ready heads first (queue ascending: land before naval before air), else first non-empty head.
 pub(super) fn project_current(queues: &[TabQueue; QUEUE_COUNT]) -> Option<(u8, &Job)> {
     for (qi, queue) in queues.iter().enumerate() {
         if let Some(job) = queue.head() {
@@ -89,4 +94,13 @@ pub(super) fn project_current(queues: &[TabQueue; QUEUE_COUNT]) -> Option<(u8, &
         }
     }
     None
+}
+
+/// Single pass over every FIFO job. Used by BuildLimit tallies (no per-card rescan).
+pub(super) fn for_each_job(queues: &[TabQueue; QUEUE_COUNT], mut visit: impl FnMut(&Job)) {
+    for queue in queues {
+        for job in &queue.items {
+            visit(job);
+        }
+    }
 }

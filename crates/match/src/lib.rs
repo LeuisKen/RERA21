@@ -9,6 +9,10 @@ pub mod clock;
 pub mod mission;
 pub mod rules;
 
+// Session bindings / feedback / field hosts live under `battle`
+// and are driven from the native match entry (`BattleSession`). Launch / probe
+// paths above stay platform-only and do not tick the live battle.
+
 #[cfg(target_arch = "wasm32")]
 mod wasm;
 
@@ -49,6 +53,19 @@ enum Mode {
 pub struct ClassicOptions {
     pub map_id: String,
     pub seed: u32,
+    /// Skirmish opening credits. Omitted → profile `OpeningDefaults::default_credits`.
+    #[serde(default)]
+    pub credits: Option<u32>,
+    /// Escort / mobile starting count. Omitted → profile default.
+    #[serde(default, rename = "unitCount")]
+    pub unit_count: Option<u8>,
+    /// Local / test pause latch. Omitted → profile `allow_pause`.
+    #[serde(default, rename = "allowPause")]
+    pub allow_pause: Option<bool>,
+    /// Optional seat drafts: `[side, team, cpu, country, color, start]`.
+    /// Omitted / empty → host supplies seats via StartRequest.
+    #[serde(default)]
+    pub seats: Vec<[u8; 6]>,
 }
 
 /// Parse module-specific options once at the boundary, before preparing a match.
@@ -68,14 +85,80 @@ impl LaunchModule for classic::ClassicRts {
     fn decode_options(&self, raw: &RawValue) -> Result<ClassicOptions, &'static str> {
         let opts: ClassicOptions =
             serde_json::from_str(raw.get()).map_err(|_| "invalid_request")?;
-        if !label(&opts.map_id) {
+        if !self.opening.validate_map_id(&opts.map_id) {
             return Err("invalid_map");
+        }
+        if let Some(credits) = opts.credits {
+            if !self.opening.validate_credits(credits) {
+                return Err("invalid_credits");
+            }
+        }
+        if let Some(units) = opts.unit_count {
+            if !self.opening.validate_unit_count(units) {
+                return Err("invalid_unit_count");
+            }
+        }
+        if opts.seats.len() > usize::from(self.opening.max_seats) {
+            return Err("invalid_seats");
+        }
+        for seat in &opts.seats {
+            // [side, team, cpu, country, color, start]
+            if !self.opening.validate_country(seat[3]) {
+                return Err("invalid_country");
+            }
+            if !self.opening.validate_color(seat[4]) {
+                return Err("invalid_color");
+            }
         }
         Ok(opts)
     }
 
     fn probe_seed(&self, options: &ClassicOptions) -> u32 {
         options.seed
+    }
+}
+
+impl ClassicOptions {
+    /// Build an [`crate::battle::OpeningRequest`] from platform options + profile policy.
+    pub fn opening_request(
+        &self,
+        module: &classic::ClassicRts,
+        start_count: u8,
+    ) -> crate::battle::OpeningRequest {
+        let opening = module.opening;
+        let credits = self
+            .credits
+            .unwrap_or(opening.default_credits);
+        let unit_count = self
+            .unit_count
+            .map(|n| opening.clamp_unit_count(n))
+            .unwrap_or(opening.default_unit_count);
+        let allow_pause = self.allow_pause.unwrap_or(opening.allow_pause);
+        let seats = self
+            .seats
+            .iter()
+            .map(|s| crate::battle::SeatDraft {
+                side: s[0],
+                team: s[1],
+                cpu: s[2],
+                country: s[3],
+                color: s[4],
+                start: s[5],
+            })
+            .collect();
+        crate::battle::OpeningRequest {
+            map: crate::battle::MapOverride::new(self.map_id.clone(), opening.map_rules_overlay),
+            budget: crate::battle::OpeningBudget {
+                credits: opening.clamp_credits(credits),
+                unit_count,
+            },
+            seats,
+            country_count: opening.country_count,
+            start_count,
+            color_count: opening.color_count,
+            stock_economy: module.uses_stock_opening_budget(),
+            allow_pause,
+        }
     }
 }
 

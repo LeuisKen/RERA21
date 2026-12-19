@@ -152,6 +152,88 @@ fn clamp_shared_level(value: f64) -> u32 {
     }
 }
 
+/// Session playback gate: owns [`BattleClock`] plus pause / fast-forward latches.
+///
+/// Hosts that need syncable pause/resume should drive this instead of calling
+/// `BattleClock::advance(..., running, …)` with an external bool. Fractional
+/// alpha is preserved across pause (same as web / desktop menu freeze).
+#[derive(Debug, Default)]
+pub struct MatchClock {
+    clock: BattleClock,
+    paused: bool,
+    fast: bool,
+}
+
+impl MatchClock {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn clock(&self) -> &BattleClock {
+        &self.clock
+    }
+
+    pub fn clock_mut(&mut self) -> &mut BattleClock {
+        &mut self.clock
+    }
+
+    pub fn pause(&mut self) {
+        self.paused = true;
+    }
+
+    pub fn resume(&mut self) {
+        self.paused = false;
+    }
+
+    /// Flip pause; returns the previous paused state (pre-toggle).
+    pub fn toggle_pause(&mut self) -> bool {
+        let was = self.paused;
+        self.paused = !was;
+        was
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused
+    }
+
+    pub fn set_fast(&mut self, fast: bool) {
+        self.fast = fast;
+    }
+
+    pub fn is_fast(&self) -> bool {
+        self.fast
+    }
+
+    pub fn set_speed(&mut self, level: f64) {
+        self.clock.set_speed(level);
+    }
+
+    pub fn set_local_speed(&mut self, level: u32) {
+        self.clock.set_local_speed(level);
+    }
+
+    pub fn speed(&self) -> u32 {
+        self.clock.speed()
+    }
+
+    pub fn hz(&self) -> u32 {
+        self.clock.hz()
+    }
+
+    pub fn alpha(&self) -> f64 {
+        self.clock.alpha()
+    }
+
+    pub fn reset(&mut self) {
+        self.clock.reset();
+    }
+
+    /// Advance wall delta only while unpaused. Passes through to [`BattleClock`].
+    pub fn advance(&mut self, delta_ms: f64) -> u32 {
+        self.clock.advance(delta_ms, !self.paused, self.fast)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -559,5 +641,37 @@ mod tests {
             );
             assert_eq!(ticks / TICKS_PER_GAME_SEC, 3_600);
         }
+    }
+
+    #[test]
+    fn match_clock_pause_preserves_alpha_and_resume_emits() {
+        let mut m = MatchClock::new();
+        m.set_speed(6.0);
+        assert_eq!(m.advance(1000.0 / 60.0 / 2.0), 0);
+        let mid = m.alpha();
+        assert!(mid > 0.4 && mid < 0.6);
+
+        m.pause();
+        assert!(m.is_paused());
+        assert_eq!(m.advance(1000.0), 0);
+        assert!((m.alpha() - mid).abs() < 1e-9);
+
+        m.resume();
+        assert!(!m.is_paused());
+        assert_eq!(m.advance(1000.0 / 60.0 / 2.0), 1);
+        assert!(m.alpha() < 0.05);
+    }
+
+    #[test]
+    fn match_clock_toggle_and_fast_forward() {
+        let mut m = MatchClock::new();
+        assert!(!m.toggle_pause());
+        assert!(m.is_paused());
+        assert!(m.toggle_pause());
+        assert!(!m.is_paused());
+
+        m.set_fast(true);
+        assert!(m.is_fast());
+        assert_eq!(m.advance(1000.0 / f64::from(FAST_FORWARD_HZ)), 1);
     }
 }

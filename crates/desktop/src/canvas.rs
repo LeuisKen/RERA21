@@ -14,6 +14,8 @@ pub struct Image {
     pub w: usize,
     pub h: usize,
     pub pixels: Vec<u8>,
+    // Optional material plane. Empty for ordinary terrain and UI sprites.
+    material: Vec<u8>,
 }
 
 impl Image {
@@ -22,7 +24,26 @@ impl Image {
         if pixels.len() != need {
             pixels.resize(need, 0);
         }
-        Self { w, h, pixels }
+        Self { w, h, pixels, material: Vec::new() }
+    }
+
+    pub(crate) fn mark_unlit(&mut self, x: usize, y: usize, unlit: bool) {
+        if x >= self.w || y >= self.h { return; }
+        if self.material.is_empty() {
+            if !unlit { return; }
+            self.material.resize(self.w*self.h, 0);
+        }
+        self.material[y*self.w+x] = if unlit { 255 } else { 0 };
+    }
+
+    pub(crate) fn storage_bytes(&self) -> usize {
+        self.pixels.len() + self.material.len()
+    }
+
+    pub(crate) fn with_normals(mut self, material: Vec<u8>) -> Self {
+        assert_eq!(material.len(),self.w*self.h);
+        self.material=material;
+        self
     }
 }
 
@@ -103,12 +124,17 @@ impl Canvas {
     /// Transparent pixels stay skipped; ground shadows (`RGB=0`, `α≤96`) are
     /// blended unchanged. Body RGB uses `c + c*q8/256` (palette extraLight);
     /// alpha is preserved. Does not rewrite palette caches or allocate.
-    ///
-    /// TODO(compat): applies SHP-style `diffuse += extraLight * diffuse` only.
-    /// Real per-unit base extraLight / ambientIntensity (VXL multiplyVxl) and
-    /// multi-layer material branches are not available on this software path —
-    /// replace when lighting samples are plumbed to the blit stack.
     pub fn blit_flash(&mut self, img: &Image, x: i32, y: i32, flash_q8: u8) {
+        self.blit_modulated(img, x, y, [4096 + u32::from(flash_q8) * 16; 3].into(), 0);
+    }
+
+    /// Per-channel diffuse multiplier in Q12. Never changes alpha or the source sprite.
+    pub(crate) fn blit_gain(&mut self, img: &Image, x: i32, y: i32, gain: impl Into<crate::lighting::BodyLight>) {
+        self.blit_modulated(img,x,y,gain.into(),2048);
+    }
+
+    fn blit_modulated(&mut self, img: &Image, x: i32, y: i32, light: crate::lighting::BodyLight, bias: u32) {
+        let gain = light.sprite;
         if img.w == 0 || img.h == 0 {
             return;
         }
@@ -138,7 +164,19 @@ impl Canvas {
             let src_row = &img.pixels[src_off..src_off + bytes];
             let dst_row = &mut self.pixels[dst_off..dst_off + bytes];
 
-            if flash_q8 == 0 {
+            if !img.material.is_empty() {
+                let material=&img.material[src_off/4 .. src_off/4+bytes/4];
+                for ((s,d),&m) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)).zip(material) {
+                    if s[3]==0 { continue; }
+                    if m==255 || is_ground_shadow(s) { blend_over(d,s); continue; }
+                    let g=if m==0 { gain } else { light.voxel(m) };
+                    let rgb=|i:usize| ((u32::from(s[i])*g[i]+bias)>>12).min(255) as u8;
+                    let pixel=[rgb(0),rgb(1),rgb(2),s[3]];
+                    if s[3]==255 { d.copy_from_slice(&pixel); } else { blend_over(d,&pixel); }
+                }
+                continue;
+            }
+            if gain == [4096; 3] {
                 if row_fully_opaque(src_row) {
                     dst_row.copy_from_slice(src_row);
                 } else {
@@ -158,9 +196,9 @@ impl Canvas {
                     continue;
                 }
                 let lit = [
-                    lighten_channel(s[0], flash_q8),
-                    lighten_channel(s[1], flash_q8),
-                    lighten_channel(s[2], flash_q8),
+                    ((u32::from(s[0]) * gain[0] + bias) >> 12).min(255) as u8,
+                    ((u32::from(s[1]) * gain[1] + bias) >> 12).min(255) as u8,
+                    ((u32::from(s[2]) * gain[2] + bias) >> 12).min(255) as u8,
                     s[3],
                 ];
                 if lit[3] == 255 {
@@ -240,6 +278,7 @@ fn is_ground_shadow(px: &[u8]) -> bool {
 }
 
 /// `c + c*q8/256` saturating — matches palette `diffuse += extraLight * diffuse`.
+#[cfg(test)]
 fn lighten_channel(c: u8, q8: u8) -> u8 {
     let c = u16::from(c);
     let add = (c * u16::from(q8)) / 256;

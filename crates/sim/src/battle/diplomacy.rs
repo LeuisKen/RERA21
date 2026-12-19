@@ -1,13 +1,33 @@
-//! Skirmish seat / team tables for multi-side battles.
+//! Skirmish seat / team tables plus campaign dynamic ally / anger / preferred targets.
 //! Fixed-size O(1) side lookups; no per-unit diplomacy storage.
 
-use super::{Battle, SIDE_ALLY, SIDE_ENEMY, SIDE_NEUTRAL, SIDE_PLAYER};
+use super::{
+    Battle, KIND_BASE, KIND_INFANTRY, KIND_TANK, Order, SIDE_ALLY, SIDE_ENEMY, SIDE_NEUTRAL,
+    SIDE_PLAYER, maneuvers,
+};
 
 /// Highest owner side (computer seat 160 → side 162).
 const SKIRMISH_SIDE_MAX: u8 = 162;
 const SKIRMISH_SIDE_SLOTS: usize = (SKIRMISH_SIDE_MAX as usize) + 1;
+/// Cap on unordered campaign ally pairs (MakeAlly / MakeEnemy overlay).
+const CAMPAIGN_ALLY_CAP: usize = 32;
+/// Sentinel: no anger / preferred-enemy side.
+const NO_ANGER: u8 = 255;
+/// PreferredTarget "Anything" (RA2 enum value 1).
+pub const PREFERRED_ANYTHING: i32 = 1;
+const PREFERRED_BUILDING: i32 = 2;
+const PREFERRED_HARVESTER: i32 = 3;
+const PREFERRED_INFANTRY: i32 = 4;
+const PREFERRED_VEHICLE: i32 = 5;
+const PREFERRED_FACTORY: i32 = 6;
+const PREFERRED_DEFENSE: i32 = 7;
+// 8 = unused / leave ready in baseline SW path.
+const PREFERRED_POWER: i32 = 9;
+const PREFERRED_OCCUPY: i32 = 10;
+const PREFERRED_ENGINEER: i32 = 11;
 
 /// Compact seat table. Absent until [`Battle::set_skirmish_teams`] succeeds.
+/// Campaign overlays (ally pairs, anger, preferred quarry) always apply.
 #[derive(Clone, Copy)]
 pub(super) struct Diplomacy {
     configured: bool,
@@ -18,6 +38,23 @@ pub(super) struct Diplomacy {
     /// Sticky eliminated owners; cleared only on a successful new seat config.
     /// Combatant / team rows stay so end-of-match display can still read seats.
     eliminated: [bool; SKIRMISH_SIDE_SLOTS],
+    /// Unordered campaign ally pairs `(lo, hi)` with `lo <= hi`.
+    ally_lo: [u8; CAMPAIGN_ALLY_CAP],
+    ally_hi: [u8; CAMPAIGN_ALLY_CAP],
+    ally_len: u8,
+    /// Per-side anger / preferred enemy (`NO_ANGER` = none). MakeEnemy sets; MakeAlly clears.
+    anger: [u8; SKIRMISH_SIDE_SLOTS],
+    /// PreferredTarget quarry type per side (`0` → treat as [`PREFERRED_ANYTHING`]).
+    preferred_target: [i32; SKIRMISH_SIDE_SLOTS],
+    /// Preferred target cell (map coords); `pref_cell_on` gates validity.
+    /// Actions 135 / 136 only — never aliased to base center.
+    pref_cell_x: [i32; SKIRMISH_SIDE_SLOTS],
+    pref_cell_y: [i32; SKIRMISH_SIDE_SLOTS],
+    pref_cell_on: [bool; SKIRMISH_SIDE_SLOTS],
+    /// Alternate base center (action 137); separate from preferred cell.
+    base_x: [i32; SKIRMISH_SIDE_SLOTS],
+    base_y: [i32; SKIRMISH_SIDE_SLOTS],
+    base_on: [bool; SKIRMISH_SIDE_SLOTS],
 }
 
 impl Default for Diplomacy {
@@ -27,6 +64,17 @@ impl Default for Diplomacy {
             combatant: [false; SKIRMISH_SIDE_SLOTS],
             team: [0; SKIRMISH_SIDE_SLOTS],
             eliminated: [false; SKIRMISH_SIDE_SLOTS],
+            ally_lo: [0; CAMPAIGN_ALLY_CAP],
+            ally_hi: [0; CAMPAIGN_ALLY_CAP],
+            ally_len: 0,
+            anger: [NO_ANGER; SKIRMISH_SIDE_SLOTS],
+            preferred_target: [0; SKIRMISH_SIDE_SLOTS],
+            pref_cell_x: [0; SKIRMISH_SIDE_SLOTS],
+            pref_cell_y: [0; SKIRMISH_SIDE_SLOTS],
+            pref_cell_on: [false; SKIRMISH_SIDE_SLOTS],
+            base_x: [0; SKIRMISH_SIDE_SLOTS],
+            base_y: [0; SKIRMISH_SIDE_SLOTS],
+            base_on: [false; SKIRMISH_SIDE_SLOTS],
         }
     }
 }
@@ -35,6 +83,140 @@ impl Diplomacy {
     fn slot(side: u8) -> Option<usize> {
         if side <= SKIRMISH_SIDE_MAX {
             Some(side as usize)
+        } else {
+            None
+        }
+    }
+
+    fn pair_key(a: u8, b: u8) -> (u8, u8) {
+        if a <= b { (a, b) } else { (b, a) }
+    }
+
+    fn has_campaign_ally(&self, a: u8, b: u8) -> bool {
+        if a == b {
+            return true;
+        }
+        let (lo, hi) = Self::pair_key(a, b);
+        let n = self.ally_len as usize;
+        for i in 0..n {
+            if self.ally_lo[i] == lo && self.ally_hi[i] == hi {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn set_campaign_ally(&mut self, a: u8, b: u8, form: bool) -> bool {
+        if a == b || a == SIDE_NEUTRAL || b == SIDE_NEUTRAL {
+            return false;
+        }
+        let (lo, hi) = Self::pair_key(a, b);
+        let n = self.ally_len as usize;
+        let mut idx = None;
+        for i in 0..n {
+            if self.ally_lo[i] == lo && self.ally_hi[i] == hi {
+                idx = Some(i);
+                break;
+            }
+        }
+        if form {
+            if idx.is_some() {
+                return true;
+            }
+            if n >= CAMPAIGN_ALLY_CAP {
+                return false;
+            }
+            self.ally_lo[n] = lo;
+            self.ally_hi[n] = hi;
+            self.ally_len = self.ally_len.saturating_add(1);
+            true
+        } else if let Some(i) = idx {
+            let last = n - 1;
+            self.ally_lo[i] = self.ally_lo[last];
+            self.ally_hi[i] = self.ally_hi[last];
+            self.ally_len = self.ally_len.saturating_sub(1);
+            true
+        } else {
+            true
+        }
+    }
+
+    fn set_anger(&mut self, from: u8, to: Option<u8>) {
+        let Some(i) = Self::slot(from) else {
+            return;
+        };
+        self.anger[i] = match to {
+            Some(t) if t != from && t != SIDE_NEUTRAL => t,
+            _ => NO_ANGER,
+        };
+    }
+
+    fn anger_of(&self, from: u8) -> Option<u8> {
+        let i = Self::slot(from)?;
+        let t = self.anger[i];
+        if t == NO_ANGER { None } else { Some(t) }
+    }
+
+    fn set_preferred_target(&mut self, side: u8, target_type: i32) {
+        if let Some(i) = Self::slot(side) {
+            self.preferred_target[i] = target_type;
+        }
+    }
+
+    fn preferred_target_of(&self, side: u8) -> i32 {
+        Self::slot(side)
+            .map(|i| {
+                let v = self.preferred_target[i];
+                if v == 0 { PREFERRED_ANYTHING } else { v }
+            })
+            .unwrap_or(PREFERRED_ANYTHING)
+    }
+
+    fn set_preferred_cell(&mut self, side: u8, cell: Option<(i32, i32)>) {
+        let Some(i) = Self::slot(side) else {
+            return;
+        };
+        match cell {
+            Some((x, y)) if x != 0 || y != 0 => {
+                self.pref_cell_x[i] = x;
+                self.pref_cell_y[i] = y;
+                self.pref_cell_on[i] = true;
+            }
+            _ => {
+                self.pref_cell_on[i] = false;
+            }
+        }
+    }
+
+    fn preferred_cell_of(&self, side: u8) -> Option<(i32, i32)> {
+        let i = Self::slot(side)?;
+        if self.pref_cell_on[i] {
+            Some((self.pref_cell_x[i], self.pref_cell_y[i]))
+        } else {
+            None
+        }
+    }
+
+    fn set_base_center(&mut self, side: u8, cell: Option<(i32, i32)>) {
+        let Some(i) = Self::slot(side) else {
+            return;
+        };
+        match cell {
+            Some((x, y)) if x != 0 || y != 0 => {
+                self.base_x[i] = x;
+                self.base_y[i] = y;
+                self.base_on[i] = true;
+            }
+            _ => {
+                self.base_on[i] = false;
+            }
+        }
+    }
+
+    fn base_center_of(&self, side: u8) -> Option<(i32, i32)> {
+        let i = Self::slot(side)?;
+        if self.base_on[i] {
+            Some((self.base_x[i], self.base_y[i]))
         } else {
             None
         }
@@ -49,6 +231,9 @@ impl Diplomacy {
 
     fn allied(&self, a: u8, b: u8) -> bool {
         if a == b {
+            return true;
+        }
+        if self.has_campaign_ally(a, b) {
             return true;
         }
         if self.configured {
@@ -67,6 +252,9 @@ impl Diplomacy {
 
     fn hostile(&self, a: u8, b: u8) -> bool {
         if a == b {
+            return false;
+        }
+        if self.has_campaign_ally(a, b) {
             return false;
         }
         if self.configured {
@@ -90,12 +278,25 @@ impl Diplomacy {
     }
 }
 
+/// Kind-only preferred-target filter (rules-backed factory/power/etc. need match layer).
+fn preferred_kind_ok(preferred: i32, kind: u8) -> bool {
+    match preferred {
+        PREFERRED_ANYTHING | 0 => true,
+        PREFERRED_BUILDING | PREFERRED_FACTORY | PREFERRED_DEFENSE | PREFERRED_POWER
+        | PREFERRED_OCCUPY | PREFERRED_ENGINEER => kind == KIND_BASE,
+        PREFERRED_HARVESTER | PREFERRED_VEHICLE => kind == KIND_TANK,
+        PREFERRED_INFANTRY => kind == KIND_INFANTRY,
+        8 => false,
+        _ => true,
+    }
+}
+
 impl Battle {
     /// Register skirmish seats `(side, team)` once at tick 0 (non-campaign).
     ///
     /// Requires exactly one side `0`, unique valid sides, at least one non-player
     /// seat, and every existing non-neutral unit side covered. Failures leave
-    /// prior tables untouched; success rebuilds winner.
+    /// prior tables untouched; success rebuilds winner. Campaign overlays reset.
     pub fn set_skirmish_teams(&mut self, seats: &[(u8, u8)]) -> bool {
         if self.tick != 0 || self.campaign {
             return false;
@@ -156,14 +357,77 @@ impl Battle {
         self.diplomacy.is_combatant(side)
     }
 
-    /// Owners that may shoot each other under current rules.
+    /// Owners that may shoot each other under current rules (incl. campaign ally overlay).
     pub fn hostile(&self, a: u8, b: u8) -> bool {
         self.diplomacy.hostile(a, b)
     }
 
-    /// Same owner, same non-zero team, or legacy player↔passive ally.
+    /// Same owner, same non-zero team, campaign MakeAlly pair, or legacy player↔passive ally.
     pub fn allied(&self, a: u8, b: u8) -> bool {
         self.diplomacy.allied(a, b)
+    }
+
+    /// Campaign / skirmish MakeAlly (`form=true`) or MakeEnemy break (`form=false`).
+    /// MakeAlly also clears `from→to` anger; MakeEnemy sets anger and breaks the pair.
+    /// Upper match layer maps house names → sides then calls this (WorldEffect::Alliance).
+    pub fn set_campaign_alliance(&mut self, from: u8, to: u8, form: bool) -> bool {
+        if form {
+            self.diplomacy.set_anger(from, None);
+            self.diplomacy.set_campaign_ally(from, to, true)
+        } else {
+            self.diplomacy.set_anger(from, Some(to));
+            self.diplomacy.set_campaign_ally(from, to, false)
+        }
+    }
+
+    /// Direct anger / preferred-enemy side for AI trigger enemy selection.
+    pub fn set_campaign_anger(&mut self, from: u8, to: Option<u8>) {
+        self.diplomacy.set_anger(from, to);
+    }
+
+    /// Current anger target for `from`, if any.
+    pub fn campaign_anger(&self, from: u8) -> Option<u8> {
+        self.diplomacy.anger_of(from)
+    }
+
+    /// PreferredTarget action (35): quarry category for auto-acquire / SW.
+    pub fn set_preferred_target(&mut self, side: u8, target_type: i32) {
+        self.diplomacy.set_preferred_target(side, target_type);
+    }
+
+    /// Current PreferredTarget type (`1` = Anything when unset).
+    pub fn preferred_target(&self, side: u8) -> i32 {
+        self.diplomacy.preferred_target_of(side)
+    }
+
+    /// SetPreferredTargetCell / ClearPreferredTargetCell (map cell coords).
+    pub fn set_preferred_target_cell(&mut self, side: u8, cell: Option<(i32, i32)>) {
+        self.diplomacy.set_preferred_cell(side, cell);
+    }
+
+    /// Preferred attack cell for `side`, if set.
+    pub fn preferred_target_cell(&self, side: u8) -> Option<(i32, i32)> {
+        self.diplomacy.preferred_cell_of(side)
+    }
+
+    /// SetBaseCenterCell (action 137). Independent of preferred target cell.
+    pub fn set_base_center_cell(&mut self, side: u8, cell: Option<(i32, i32)>) {
+        self.diplomacy.set_base_center(side, cell);
+    }
+
+    /// Alternate base center for `side`, if set by action 137.
+    pub fn base_center_cell(&self, side: u8) -> Option<(i32, i32)> {
+        self.diplomacy.base_center_of(side)
+    }
+
+    /// Map width in cells (row-major partner for preferred-cell decode).
+    pub fn map_width(&self) -> i32 {
+        self.width
+    }
+
+    /// Map height in cells.
+    pub fn map_height(&self) -> i32 {
+        self.height
     }
 
     /// Whether `side` was marked eliminated after a successful seat config.
@@ -177,6 +441,85 @@ impl Battle {
         if self.diplomacy.configured {
             self.diplomacy.mark_eliminated(side);
         }
+    }
+
+    /// Locked-ally asset handoff: move every living on-map unit from `from` to `to`.
+    ///
+    /// Skirmish-only (rejects campaign / ended / unconfigured). Clears orders and
+    /// control links, then flips side. Limbo cargo for arbitrary skirmish sides is
+    /// outside this module (`scenario_cargo` only accepts campaign 0/1/2); callers
+    /// should still run [`Battle::eliminate_skirmish_owner`] for residue.
+    /// Returns how many on-map units changed hands.
+    pub fn skirmish_transfer_assets(&mut self, from: u8, to: u8) -> u32 {
+        if self.campaign || self.winner.is_some() || !self.skirmish_configured() {
+            return 0;
+        }
+        if from == to || from == SIDE_NEUTRAL || to == SIDE_NEUTRAL {
+            return 0;
+        }
+        if !self.is_combatant(from) || !self.is_combatant(to) {
+            return 0;
+        }
+        if self.skirmish_eliminated(from) || self.skirmish_eliminated(to) {
+            return 0;
+        }
+
+        self.order_ids.clear();
+        for u in &self.units {
+            if u.hp > 0 && u.side == from {
+                self.order_ids.push(u.id);
+            }
+        }
+        if self.order_ids.is_empty() {
+            return 0;
+        }
+        self.order_ids.sort_unstable();
+        self.order_ids.dedup();
+        let batch = core::mem::take(&mut self.order_ids);
+
+        self.detach_scenario_control(&batch);
+        self.cancel_boarding(&batch);
+        self.cancel_capture(&batch);
+        self.cancel_garrison(&batch);
+
+        let mut moved = 0u32;
+        for &id in &batch {
+            let Some(ui) = self.index_of(id) else {
+                continue;
+            };
+            if self.units[ui].hp <= 0 || self.units[ui].side != from {
+                continue;
+            }
+            self.clear_skirmish_orders(ui);
+            self.units[ui].side = to;
+            moved = moved.saturating_add(1);
+        }
+        // Campaign-side cargo can still ride along when donor/beneficiary are 0/1/2.
+        if matches!(to, SIDE_PLAYER | SIDE_ENEMY | SIDE_ALLY) {
+            let cargo_ids: alloc::vec::Vec<u32> = self
+                .passengers()
+                .filter(|(_, u)| u.hp > 0 && u.side == from)
+                .map(|(_, u)| u.id)
+                .collect();
+            if !cargo_ids.is_empty() {
+                let _ = self.scenario_cargo(&cargo_ids, Some(to));
+            }
+        }
+        moved
+    }
+
+    /// Clear active orders for a skirmish ownership flip (mirrors scenario reset).
+    fn clear_skirmish_orders(&mut self, ui: usize) {
+        if ui >= self.agents.len() {
+            return;
+        }
+        self.agents[ui].order = Order::Idle;
+        self.agents[ui].retaliate = false;
+        self.agents[ui].maneuver = maneuvers::Maneuver::None;
+        self.agents[ui].garrison_target = None;
+        self.agents[ui].engineer_target = None;
+        self.agents[ui].sleeping = false;
+        self.agents[ui].hunting = false;
     }
 
     /// Skirmish AI move for living mobile units of `side`.
@@ -193,6 +536,7 @@ impl Battle {
     }
 
     /// Single-pass nearest living hostile (Chebyshev, then smaller id).
+    /// Anger side is preferred when set; PreferredTarget filters by unit kind.
     /// When `attacker` is set, skips candidates that fail [`Battle::can_engage_target`].
     pub(super) fn nearest_hostile_living(
         &self,
@@ -201,7 +545,9 @@ impl Battle {
         y: i32,
         attacker: Option<usize>,
     ) -> Option<u32> {
-        let mut best: Option<(i32, u32)> = None;
+        let anger = self.diplomacy.anger_of(from_side);
+        let preferred = self.diplomacy.preferred_target_of(from_side);
+        let mut best: Option<(i32, i32, u32)> = None; // (anger_rank, dist, id)
         for (ui, u) in self.units.iter().enumerate() {
             if u.hp <= 0 || !self.hostile(from_side, u.side) {
                 continue;
@@ -209,21 +555,32 @@ impl Battle {
             if !self.auto_candidate(ui) {
                 continue;
             }
+            if !preferred_kind_ok(preferred, u.kind) {
+                continue;
+            }
             if let Some(ai) = attacker {
                 if !self.can_engage_target(ai, ui) {
                     continue;
                 }
             }
+            let anger_rank = match anger {
+                Some(a) if u.side == a => 0,
+                Some(_) => 1,
+                None => 0,
+            };
             let d = super::chebyshev(x, y, u.x, u.y);
             let better = match best {
                 None => true,
-                Some((bd, bid)) => d < bd || (d == bd && u.id < bid),
+                Some((br, bd, bid)) => {
+                    anger_rank < br
+                        || (anger_rank == br && (d < bd || (d == bd && u.id < bid)))
+                }
             };
             if better {
-                best = Some((d, u.id));
+                best = Some((anger_rank, d, u.id));
             }
         }
-        best.map(|(_, id)| id)
+        best.map(|(_, _, id)| id)
     }
 
     /// Nearest living hostile already inside weapon range.
@@ -516,5 +873,103 @@ mod tests {
         assert!(b.set_skirmish_teams(&[(0, 0), (1, 0)]));
         assert!(!b.skirmish_eliminated(SIDE_ENEMY));
         assert!(b.is_combatant(SIDE_ENEMY));
+    }
+
+    #[test]
+    fn campaign_make_ally_and_enemy_overlay() {
+        let mut b = Battle::new(
+            6,
+            1,
+            vec![u(1, SIDE_PLAYER, 0, 0), u(2, SIDE_ENEMY, 3, 0)],
+            open(6, 1),
+        );
+        b.set_campaign(true);
+        assert!(b.hostile(SIDE_PLAYER, SIDE_ENEMY));
+        assert!(b.set_campaign_alliance(SIDE_PLAYER, SIDE_ENEMY, true));
+        assert!(b.allied(SIDE_PLAYER, SIDE_ENEMY));
+        assert!(!b.hostile(SIDE_PLAYER, SIDE_ENEMY));
+        assert!(b.campaign_anger(SIDE_PLAYER).is_none());
+        assert!(b.set_campaign_alliance(SIDE_PLAYER, SIDE_ENEMY, false));
+        assert!(!b.allied(SIDE_PLAYER, SIDE_ENEMY));
+        assert!(b.hostile(SIDE_PLAYER, SIDE_ENEMY));
+        assert_eq!(b.campaign_anger(SIDE_PLAYER), Some(SIDE_ENEMY));
+    }
+
+    #[test]
+    fn preferred_target_and_cell_and_anger_rank() {
+        let mut b = Battle::new(
+            8,
+            1,
+            vec![
+                Unit {
+                    id: 1,
+                    side: SIDE_ENEMY,
+                    x: 0,
+                    y: 0,
+                    hp: default_hp(KIND_INFANTRY),
+                    kind: KIND_INFANTRY,
+                },
+                Unit {
+                    id: 2,
+                    side: SIDE_PLAYER,
+                    x: 2,
+                    y: 0,
+                    hp: default_hp(KIND_BASE),
+                    kind: KIND_BASE,
+                },
+                Unit {
+                    id: 3,
+                    side: SIDE_PLAYER,
+                    x: 1,
+                    y: 0,
+                    hp: default_hp(KIND_INFANTRY),
+                    kind: KIND_INFANTRY,
+                },
+            ],
+            open(8, 1),
+        );
+        b.set_campaign(true);
+        b.set_preferred_target(SIDE_ENEMY, PREFERRED_BUILDING);
+        assert_eq!(b.preferred_target(SIDE_ENEMY), PREFERRED_BUILDING);
+        b.set_preferred_target_cell(SIDE_ENEMY, Some((4, 5)));
+        assert_eq!(b.preferred_target_cell(SIDE_ENEMY), Some((4, 5)));
+        // Base center must not collapse into preferred cell.
+        b.set_base_center_cell(SIDE_ENEMY, Some((7, 8)));
+        assert_eq!(b.base_center_cell(SIDE_ENEMY), Some((7, 8)));
+        assert_eq!(b.preferred_target_cell(SIDE_ENEMY), Some((4, 5)));
+        b.set_preferred_target_cell(SIDE_ENEMY, None);
+        assert!(b.preferred_target_cell(SIDE_ENEMY).is_none());
+        assert_eq!(
+            b.base_center_cell(SIDE_ENEMY),
+            Some((7, 8)),
+            "clearing preferred must leave base center"
+        );
+        // Building filter picks id 2 over nearer infantry 3.
+        assert_eq!(b.nearest_hostile_living(SIDE_ENEMY, 0, 0, None), Some(2));
+        b.set_preferred_target(SIDE_ENEMY, PREFERRED_ANYTHING);
+        b.set_campaign_anger(SIDE_ENEMY, Some(SIDE_PLAYER));
+        assert_eq!(b.nearest_hostile_living(SIDE_ENEMY, 0, 0, None), Some(3));
+    }
+
+    #[test]
+    fn skirmish_transfer_moves_on_map_units() {
+        let mut b = Battle::new(
+            8,
+            1,
+            vec![
+                u(1, SIDE_PLAYER, 0, 0),
+                u(2, SIDE_ENEMY, 2, 0),
+                u(3, 4, 4, 0),
+            ],
+            open(8, 1),
+        );
+        assert!(b.set_skirmish_teams(&[(0, 1), (1, 1), (4, 0)]));
+        assert_eq!(b.skirmish_transfer_assets(SIDE_ENEMY, SIDE_PLAYER), 1);
+        assert_eq!(b.units()[b.index_of(2).unwrap()].side, SIDE_PLAYER);
+        assert_eq!(b.units()[b.index_of(3).unwrap()].side, 4);
+        // Campaign / ended / same-side are no-ops.
+        assert_eq!(b.skirmish_transfer_assets(SIDE_PLAYER, SIDE_PLAYER), 0);
+        b.set_campaign(true);
+        assert_eq!(b.skirmish_transfer_assets(SIDE_PLAYER, 4), 0);
     }
 }

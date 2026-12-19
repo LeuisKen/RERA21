@@ -21,7 +21,7 @@ impl Battle {
             return false;
         }
         self.playable = cells;
-        self.flow.invalidate();
+        self.invalidate_path_caches();
         true
     }
 
@@ -34,7 +34,7 @@ impl Battle {
     /// Playable query. No mask → every in-map cell is treated as playable.
     /// Out of map → `false` when a mask is bound; `true` when unrestricted.
     #[inline]
-    pub(super) fn cell_playable(&self, x: i32, y: i32) -> bool {
+    pub fn cell_playable(&self, x: i32, y: i32) -> bool {
         if self.playable.is_empty() {
             return true;
         }

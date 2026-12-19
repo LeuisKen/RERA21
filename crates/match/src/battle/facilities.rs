@@ -1,13 +1,36 @@
-//! Building cash wells and house self-heal. Bonus fields parse once at start.
+//! Building cash wells, house self-heal, absorb-cargo headcount, Quarters binding,
+//! spy infiltrate settlement, and bio-reactor ExtraPower.
+//! Oil wells / InfantryGainSelfHeal / UnitsGainSelfHeal parse once at start.
+//! Hospital enter-heal, grinder refund, tank bunker dock, and spy approach live in
+//! `rera21_sim::battle` entry / engineers; this layer settles follow-up effects.
+
+mod energy;
+mod infiltration;
 
 use std::collections::{BTreeMap, HashMap};
 
 #[cfg(test)]
 use rera21_sim::battle::SIDE_ENEMY;
-use rera21_sim::battle::{Battle, KIND_BASE, KIND_INFANTRY, KIND_TANK, SIDE_NEUTRAL, SIDE_PLAYER};
+use rera21_sim::battle::{
+    Battle, BuildingPulse, KIND_BASE, KIND_INFANTRY, KIND_TANK, Quarters, SIDE_NEUTRAL, SIDE_PLAYER,
+};
 
 use super::UnitMeta;
 use crate::rules::{Sections, eq_key, parse_bool, parse_i32_floor, parse_number};
+
+use energy::{
+    CargoHeads, EnergyBonus, grid_power_adjust, index_cargo_heads, passenger_extra_power,
+    scaled_power_output,
+};
+use infiltration::{
+    InfiltrateEffects, InfiltrateTarget, SpyGlobals, apply_infiltrated, parse_build_tech,
+    parse_infiltrate_target, parse_spy_globals,
+};
+
+pub(super) use energy::{
+    EnergyBonus as FacilityEnergyBonus, scaled_power_output as facility_scaled_power,
+};
+pub(super) use infiltration::InfiltrateEffects as FacilityInfiltrateEffects;
 
 /// Upper bound for self-heal frame intervals after trunc.
 const MAX_FRAMES: u32 = 1_000_000;
@@ -31,6 +54,26 @@ struct TypeBonus {
     cash: Option<CashRules>,
     infantry_gain: u32,
     units_gain: u32,
+}
+
+/// Rules-bound facility admission / power marks (merged into sim [`Quarters`]).
+#[derive(Clone, Copy, Debug, Default)]
+struct FacilityMarks {
+    repairable: bool,
+    spyable: bool,
+    hospital: bool,
+    grinding: bool,
+    cloning: bool,
+    bunker: bool,
+    infantry_absorb: bool,
+    unit_absorb: bool,
+    infiltrate: bool,
+    bunkerable: bool,
+    refund: u32,
+    extra_power: i32,
+    /// Rated `Power=` for HP-scaled ExtraPower pairing.
+    power: i32,
+    any: bool,
 }
 
 /// Mobile type flags for house self-heal arm selection (parsed once).
@@ -91,11 +134,15 @@ impl Default for HealRules {
     }
 }
 
-/// Per-session oil income + house self-heal. Built once at start; `tick` each economy frame.
-#[derive(Default)]
+/// Per-session oil income + house self-heal + facility follow-ups.
+/// Built once at start; `tick` each economy frame.
 pub(super) struct Facilities {
     /// Lowercased type id → building bonus fields (parsed once).
     types: HashMap<String, TypeBonus>,
+    /// Lowercased type id → facility / Quarters marks (parsed once).
+    facilities: HashMap<String, FacilityMarks>,
+    /// Lowercased type id → infiltrate resolution marks.
+    infiltrate_targets: HashMap<String, InfiltrateTarget>,
     /// Lowercased vehicle / aircraft type id → organic / aircraft flags (parsed once).
     mobile: HashMap<String, MobileTraits>,
     /// Living cash wells by unit id (BTree for stable grant order).
@@ -104,15 +151,59 @@ pub(super) struct Facilities {
     resolved: BTreeMap<u32, ResolvedEntry>,
     /// Reused heal target buffer (cleared after each heal pass).
     heal_targets: Vec<(u32, i32)>,
+    /// Reused ExtraPower bonus buffer.
+    energy_buf: Vec<EnergyBonus>,
+    /// Reused carrier → cargo heads (one passenger pass per economy tick).
+    cargo_heads: BTreeMap<u32, CargoHeads>,
+    /// Reused unit-id scratch for Quarters sync (no per-tick alloc).
+    sync_ids: Vec<u32>,
+    /// Watermark into `battle.building_pulses()` for infiltrate / recycle settle.
+    pulse_cursor: usize,
+    spy: SpyGlobals,
+    pending: InfiltrateEffects,
+    /// Per-side GetPowerOutput delta vs HP-scaled `Power=` scan (ExtraPower buildings).
+    extra_power_by_side: [i32; 256],
+    /// Non-player credit balances for spy money-steal (session snapshots each tick).
+    side_purse: [u32; 256],
     heal: HealRules,
     any_cash: bool,
     any_heal: bool,
+    any_facility: bool,
     /// Bumped on well sync / heal-only prune; stamps wells / resolved for O(n) retain.
     sync_epoch: u32,
 }
 
+impl Default for Facilities {
+    fn default() -> Self {
+        Self {
+            types: HashMap::new(),
+            facilities: HashMap::new(),
+            infiltrate_targets: HashMap::new(),
+            mobile: HashMap::new(),
+            wells: BTreeMap::new(),
+            resolved: BTreeMap::new(),
+            heal_targets: Vec::new(),
+            energy_buf: Vec::new(),
+            cargo_heads: BTreeMap::new(),
+            sync_ids: Vec::new(),
+            pulse_cursor: 0,
+            spy: SpyGlobals::default(),
+            pending: InfiltrateEffects::default(),
+            extra_power_by_side: [0; 256],
+            side_purse: [0; 256],
+            heal: HealRules::default(),
+            any_cash: false,
+            any_heal: false,
+            any_facility: false,
+            sync_epoch: 0,
+        }
+    }
+}
+
 impl Facilities {
     /// Parse building bonus fields once; seed wells from the opening roster.
+    /// Caller should run [`Self::bind_quarters`] once after construction so spy /
+    /// hospital / grind marks are live before the first order.
     pub(super) fn new(
         sections: Option<&Sections>,
         battle: &Battle,
@@ -126,6 +217,12 @@ impl Facilities {
         fac
     }
 
+    /// Bind rules facility marks into sim Quarters for the current roster.
+    /// Safe to call after reinforce / morph; also runs each [`Self::tick_by_side`].
+    pub(super) fn bind_quarters(&mut self, battle: &mut Battle, meta: &HashMap<u32, UnitMeta>) {
+        self.sync_quarters(battle, meta);
+    }
+
     /// One economy step: oil income + stacked self-heal. Returns side-1 oil credits this frame.
     /// Test / legacy adapter over [`Self::tick_by_side`].
     #[cfg(test)]
@@ -135,20 +232,22 @@ impl Facilities {
         income[usize::from(SIDE_ENEMY)]
     }
 
-    /// Multi-side oil + heal. Player grants hit the ledger; other combatants add into `income[side]`.
+    /// Multi-side oil + heal + Quarters bind + infiltrate/recycle settle + ExtraPower.
+    /// Player grants hit the ledger; other combatants add into `income[side]`.
     pub(super) fn tick_by_side(
         &mut self,
         battle: &mut Battle,
         meta: &HashMap<u32, UnitMeta>,
         income: &mut [u32; 256],
     ) {
+        // Always refresh facility Quarters from rules when any marks were parsed.
+        if self.any_facility {
+            self.sync_quarters(battle, meta);
+        }
+
         let tick = battle.tick_count();
         let oil = self.any_cash;
         let heal = self.heal_due(tick);
-        if !oil && !heal {
-            return;
-        }
-
         if oil {
             self.sync_wells(battle, meta);
             self.tick_wells(battle, income);
@@ -156,6 +255,164 @@ impl Facilities {
         if heal {
             self.tick_heal(battle, meta, tick);
         }
+
+        self.settle_building_pulses(battle, meta, income);
+        self.refresh_extra_power(battle, meta);
+    }
+
+    /// Snapshot a combatant purse for spy Storage steal (player still uses the ledger).
+    pub(super) fn set_side_purse(&mut self, side: u8, credits: u32) {
+        if let Some(slot) = self.side_purse.get_mut(usize::from(side)) {
+            *slot = credits;
+        }
+    }
+
+    /// Drain pending infiltrate follow-ups for session vision / AI purse / AI unlock wiring.
+    /// After [`Self::tick_with_factory`], player stolen-tech / veteran / blackout are already
+    /// applied; the session must consume `shroud_reset` + remaining `side_credits` (and any
+    /// AI blackout / stolen / veteran rows) each economy tick.
+    pub(super) fn take_infiltrate_effects(&mut self) -> InfiltrateEffects {
+        self.pending.take()
+    }
+
+    /// Push stolen-tech planning sides into the player production catalog.
+    /// AI spy unlocks remain in pending for [`Self::take_infiltrate_effects`].
+    pub(super) fn apply_stolen_tech(&mut self, factory: &mut super::factory::Factory) {
+        let mut keep = Vec::new();
+        for (spy_side, planning) in self.pending.stolen_tech.drain(..) {
+            if spy_side == SIDE_PLAYER {
+                factory.add_stolen_tech(planning);
+            } else {
+                keep.push((spy_side, planning));
+            }
+        }
+        self.pending.stolen_tech = keep;
+    }
+
+    /// Push spy factory infiltrations into veteran production unlocks.
+    pub(super) fn apply_veteran_factory(&mut self, factory: &mut super::factory::Factory) {
+        let mut keep = Vec::new();
+        for (spy_side, kind) in self.pending.veteran_factory.drain(..) {
+            // Player production catalog owns the human arm; AI seats stay in pending.
+            if spy_side == SIDE_PLAYER {
+                factory.add_veteran_type(kind);
+            } else {
+                keep.push((spy_side, kind));
+            }
+        }
+        self.pending.veteran_factory = keep;
+    }
+
+    /// Apply pending player-side power blackouts and fold ExtraPower into the grid.
+    pub(super) fn apply_power_to_factory(&mut self, factory: &mut super::factory::Factory) {
+        factory.set_extra_output(self.extra_power(SIDE_PLAYER));
+        let mut keep = Vec::new();
+        for (side, frames) in self.pending.power_blackout.drain(..) {
+            if side == SIDE_PLAYER {
+                factory.apply_power_blackout(frames);
+            } else {
+                keep.push((side, frames));
+            }
+        }
+        self.pending.power_blackout = keep;
+    }
+
+    /// Full facility economy step: stolen tech, veteran unlocks, ExtraPower, blackout.
+    /// Prefer this over [`Self::tick_by_side`] once the session passes `factory`.
+    pub(super) fn tick_with_factory(
+        &mut self,
+        battle: &mut Battle,
+        meta: &HashMap<u32, UnitMeta>,
+        income: &mut [u32; 256],
+        factory: &mut super::factory::Factory,
+    ) {
+        self.tick_by_side(battle, meta, income);
+        self.apply_stolen_tech(factory);
+        self.apply_veteran_factory(factory);
+        self.apply_power_to_factory(factory);
+    }
+
+    /// Grid fold for `side`: GetPowerOutput − HP-scaled `Power=` (updated each tick).
+    pub(super) fn extra_power(&self, side: u8) -> i32 {
+        self.extra_power_by_side
+            .get(usize::from(side))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// HP-scaled power for one absorb building: `(Power + ExtraPower×cargo) × hp/max`.
+    /// Uses the last [`Self::refresh_extra_power`] / [`Self::energy_bonuses`] cargo index
+    /// when present; otherwise counts that carrier once via `Battle::cargo_count`.
+    pub(super) fn absorb_power_output(
+        &self,
+        battle: &Battle,
+        meta: &HashMap<u32, UnitMeta>,
+        building: u32,
+    ) -> i32 {
+        let Some(unit) = super::unit_by_sorted_id(battle.units(), building) else {
+            return 0;
+        };
+        if unit.hp <= 0 || unit.kind != KIND_BASE {
+            return 0;
+        }
+        let Some(marks) = meta
+            .get(&building)
+            .and_then(|m| m.type_id.as_deref())
+            .and_then(|tid| self.lookup_facility(tid))
+        else {
+            return 0;
+        };
+        let passengers = self
+            .cargo_heads
+            .get(&building)
+            .map(|h| h.total)
+            .unwrap_or_else(|| battle.cargo_count(building) as u32);
+        let passenger = passenger_extra_power(marks.extra_power, passengers);
+        let max_hp = meta
+            .get(&building)
+            .and_then(|m| m.max_hp)
+            .filter(|&h| h > 0)
+            .unwrap_or_else(|| unit.hp.max(1));
+        scaled_power_output(marks.power, passenger, unit.hp, max_hp)
+    }
+
+    /// Per-building ExtraPower passenger rows for `side` (fills reusable buffer).
+    pub(super) fn energy_bonuses(
+        &mut self,
+        battle: &Battle,
+        meta: &HashMap<u32, UnitMeta>,
+        side: u8,
+    ) -> &[EnergyBonus] {
+        index_cargo_heads(battle, &mut self.cargo_heads);
+        self.fill_energy_bonuses(battle, meta, side);
+        self.energy_buf.as_slice()
+    }
+
+    /// Living infantry / vehicle cargo inside kind-2 carriers of `side`.
+    /// Match power grids pair this with `ExtraPower` for bio-reactor income.
+    /// Enter admission (absorb vs bunker vs hospital) stays in sim `entry`.
+    /// One passenger pass + id binary search — no per-rider full roster scan.
+    pub(super) fn absorb_cargo_count(battle: &Battle, side: u8) -> (u32, u32) {
+        let mut infantry = 0u32;
+        let mut units = 0u32;
+        let roster = battle.units();
+        for (carrier, passenger) in battle.passengers() {
+            if passenger.hp <= 0 {
+                continue;
+            }
+            let Some(host) = super::unit_by_sorted_id(roster, carrier) else {
+                continue;
+            };
+            if host.hp <= 0 || host.side != side || host.kind != KIND_BASE {
+                continue;
+            }
+            if passenger.kind == KIND_INFANTRY {
+                infantry = infantry.saturating_add(1);
+            } else if passenger.kind == KIND_TANK {
+                units = units.saturating_add(1);
+            }
+        }
+        (infantry, units)
     }
 
     fn ingest(&mut self, sections: &Sections) {
@@ -166,6 +423,10 @@ impl Facilities {
             index.entry(key).or_insert(v.as_slice());
         }
         self.heal = parse_heal_rules_indexed(&index);
+        self.spy = parse_spy_globals(&index);
+        let build_tech = parse_build_tech(&index);
+        let refund_1000 = parse_refund_percent_1000(&index);
+
         let mut building_ids: Vec<String> = Vec::new();
         if let Some(list) = index.get("buildingtypes") {
             for (_k, name) in *list {
@@ -176,8 +437,29 @@ impl Facilities {
                 building_ids.push(id.to_ascii_lowercase());
             }
         }
-        for id in building_ids {
-            let bonus = parse_type_bonus_indexed(&index, &id);
+        let mut infantry_ids: Vec<String> = Vec::new();
+        if let Some(list) = index.get("infantrytypes") {
+            for (_k, name) in *list {
+                let id = name.trim();
+                if id.is_empty() {
+                    continue;
+                }
+                infantry_ids.push(id.to_ascii_lowercase());
+            }
+        }
+        let mut vehicle_ids: Vec<String> = Vec::new();
+        if let Some(list) = index.get("vehicletypes") {
+            for (_k, name) in *list {
+                let id = name.trim();
+                if id.is_empty() {
+                    continue;
+                }
+                vehicle_ids.push(id.to_ascii_lowercase());
+            }
+        }
+
+        for id in &building_ids {
+            let bonus = parse_type_bonus_indexed(&index, id);
             if bonus.cash.is_some() {
                 self.any_cash = true;
             }
@@ -185,12 +467,241 @@ impl Facilities {
                 self.any_heal = true;
             }
             if bonus.cash.is_some() || bonus.infantry_gain > 0 || bonus.units_gain > 0 {
-                self.types.insert(id, bonus);
+                self.types.insert(id.clone(), bonus);
+            }
+            let marks = parse_facility_marks_indexed(&index, id, refund_1000, false, false);
+            if marks.any {
+                self.any_facility = true;
+                self.facilities.insert(id.clone(), marks);
+            }
+            let target = parse_infiltrate_target(&index, id, &build_tech);
+            if target.radar
+                || target.spy_sat
+                || target.power != 0
+                || target.storage > 0
+                || target.factory_kind != 0
+                || target.build_tech
+            {
+                self.infiltrate_targets.insert(id.clone(), target);
+            }
+        }
+        // Spies / recyclable mobiles: infiltrate + refund marks.
+        for id in &infantry_ids {
+            let marks = parse_facility_marks_indexed(&index, id, refund_1000, true, false);
+            if marks.any {
+                self.any_facility = true;
+                self.facilities.insert(id.clone(), marks);
+            }
+        }
+        for id in &vehicle_ids {
+            let marks = parse_facility_marks_indexed(&index, id, refund_1000, true, true);
+            if marks.any {
+                self.any_facility = true;
+                self.facilities.insert(id.clone(), marks);
             }
         }
         // Vehicle / Aircraft type flags once — house heal arms never re-scan rules.
         ingest_mobile_list(&mut self.mobile, &index, "vehicletypes", false);
         ingest_mobile_list(&mut self.mobile, &index, "aircrafttypes", true);
+    }
+
+    fn lookup_facility(&self, type_id: &str) -> Option<FacilityMarks> {
+        if self.facilities.is_empty() {
+            return None;
+        }
+        if let Some(m) = self.facilities.get(type_id) {
+            return Some(*m);
+        }
+        let key = type_id.to_ascii_lowercase();
+        self.facilities.get(&key).copied()
+    }
+
+    /// Merge rules facility marks into live sim Quarters (preserves shelter / claim).
+    fn sync_quarters(&mut self, battle: &mut Battle, meta: &HashMap<u32, UnitMeta>) {
+        if !self.any_facility {
+            return;
+        }
+        self.sync_ids.clear();
+        for unit in battle.units() {
+            if unit.hp <= 0 {
+                continue;
+            }
+            let Some(tid) = meta.get(&unit.id).and_then(|m| m.type_id.as_deref()) else {
+                continue;
+            };
+            if self.lookup_facility(tid).is_none() {
+                continue;
+            }
+            self.sync_ids.push(unit.id);
+        }
+        for n in 0..self.sync_ids.len() {
+            let id = self.sync_ids[n];
+            let Some(tid) = meta.get(&id).and_then(|m| m.type_id.as_deref()) else {
+                continue;
+            };
+            let Some(marks) = self.lookup_facility(tid) else {
+                continue;
+            };
+            let mut q = battle.quarters(id).unwrap_or_default();
+            apply_marks_to_quarters(&mut q, marks);
+            let _ = battle.configure_quarters(id, q);
+        }
+        self.sync_ids.clear();
+    }
+
+    fn settle_building_pulses(
+        &mut self,
+        battle: &mut Battle,
+        meta: &HashMap<u32, UnitMeta>,
+        income: &mut [u32; 256],
+    ) {
+        let pulses = battle.building_pulses();
+        if pulses.len() < self.pulse_cursor {
+            self.pulse_cursor = 0;
+        }
+        if self.pulse_cursor >= pulses.len() {
+            return;
+        }
+        let start = self.pulse_cursor;
+        let end = pulses.len();
+        // Copy so apply_infiltrated can mutably borrow battle (spend / grant / radar).
+        let mut batch = Vec::with_capacity(end.saturating_sub(start));
+        batch.extend_from_slice(&pulses[start..end]);
+        self.pulse_cursor = end;
+
+        for pulse in batch {
+            match pulse {
+                BuildingPulse::Infiltrated { .. } => {
+                    apply_infiltrated(
+                        battle,
+                        meta,
+                        &self.infiltrate_targets,
+                        self.spy,
+                        pulse,
+                        &mut self.pending,
+                        &mut self.side_purse,
+                    );
+                }
+                BuildingPulse::Recycled {
+                    actor: _,
+                    side,
+                    refund,
+                    grinding: _,
+                } => {
+                    // Player refund already granted in sim; AI refunds land in income.
+                    if side != SIDE_PLAYER && refund > 0 {
+                        let i = usize::from(side);
+                        if i < income.len() {
+                            income[i] = income[i].saturating_add(refund);
+                        }
+                    }
+                }
+                BuildingPulse::Repaired { .. } | BuildingPulse::Healed { .. } => {}
+            }
+        }
+        // Fold spy credit *gains* into this-frame income. Victim *losses* stay in
+        // `pending.side_credits` for [`Self::take_infiltrate_effects`] so the session
+        // can debit opponent purses (income alone cannot represent a full wallet).
+        for (side, delta) in self.pending.side_credits.iter_mut().enumerate() {
+            if *delta > 0 {
+                if side < income.len() {
+                    income[side] = income[side].saturating_add(*delta as u32);
+                }
+                *delta = 0;
+            }
+        }
+    }
+
+    fn refresh_extra_power(&mut self, battle: &Battle, meta: &HashMap<u32, UnitMeta>) {
+        self.extra_power_by_side = [0; 256];
+        // One passenger index for every absorb building — not once per side / building.
+        index_cargo_heads(battle, &mut self.cargo_heads);
+        self.energy_buf.clear();
+        for unit in battle.units() {
+            if unit.hp <= 0 || unit.kind != KIND_BASE {
+                continue;
+            }
+            if !battle.is_combatant(unit.side) {
+                continue;
+            }
+            let Some(marks) = meta
+                .get(&unit.id)
+                .and_then(|m| m.type_id.as_deref())
+                .and_then(|tid| self.lookup_facility(tid))
+            else {
+                continue;
+            };
+            if marks.extra_power == 0 {
+                continue;
+            }
+            let passengers = self
+                .cargo_heads
+                .get(&unit.id)
+                .map(|h| h.total)
+                .unwrap_or(0);
+            let passenger = passenger_extra_power(marks.extra_power, passengers);
+            let max_hp = meta
+                .get(&unit.id)
+                .and_then(|m| m.max_hp)
+                .filter(|&h| h > 0)
+                .unwrap_or_else(|| unit.hp.max(1));
+            // Factory scan already added HP-scaled max(0, Power=); fold the GetPowerOutput delta.
+            let adjust = grid_power_adjust(marks.power, passenger, unit.hp, max_hp);
+            if passenger != 0 {
+                self.energy_buf.push(EnergyBonus {
+                    building: unit.id,
+                    side: unit.side,
+                    passenger_power: passenger,
+                });
+            }
+            if adjust == 0 {
+                continue;
+            }
+            let si = usize::from(unit.side);
+            if si < self.extra_power_by_side.len() {
+                self.extra_power_by_side[si] =
+                    self.extra_power_by_side[si].saturating_add(adjust);
+            }
+        }
+    }
+
+    fn fill_energy_bonuses(
+        &mut self,
+        battle: &Battle,
+        meta: &HashMap<u32, UnitMeta>,
+        side: u8,
+    ) {
+        // Caller must have refreshed `cargo_heads` (see energy_bonuses / refresh_extra_power).
+        self.energy_buf.clear();
+        for unit in battle.units() {
+            if unit.hp <= 0 || unit.side != side || unit.kind != KIND_BASE {
+                continue;
+            }
+            let Some(marks) = meta
+                .get(&unit.id)
+                .and_then(|m| m.type_id.as_deref())
+                .and_then(|tid| self.lookup_facility(tid))
+            else {
+                continue;
+            };
+            if marks.extra_power == 0 {
+                continue;
+            }
+            let passengers = self
+                .cargo_heads
+                .get(&unit.id)
+                .map(|h| h.total)
+                .unwrap_or(0);
+            let passenger = passenger_extra_power(marks.extra_power, passengers);
+            if passenger == 0 {
+                continue;
+            }
+            self.energy_buf.push(EnergyBonus {
+                building: unit.id,
+                side,
+                passenger_power: passenger,
+            });
+        }
     }
 
     fn heal_due(&self, tick: u32) -> bool {
@@ -549,6 +1060,116 @@ fn ingest_mobile_list(
             entry.aircraft = true;
         }
     }
+}
+
+fn apply_marks_to_quarters(q: &mut Quarters, marks: FacilityMarks) {
+    q.repairable = marks.repairable;
+    q.spyable = marks.spyable;
+    q.hospital = marks.hospital;
+    q.grinding = marks.grinding;
+    q.cloning = marks.cloning;
+    q.bunker = marks.bunker;
+    q.infantry_absorb = marks.infantry_absorb;
+    q.unit_absorb = marks.unit_absorb;
+    q.infiltrate = marks.infiltrate;
+    q.bunkerable = marks.bunkerable;
+    if marks.refund > 0 {
+        q.refund = marks.refund;
+    }
+}
+
+fn parse_refund_percent_1000(index: &HashMap<String, &[(String, String)]>) -> u32 {
+    let Some(raw) = section_value_indexed(index, "general", "RefundPercent") else {
+        return 500; // classic default half-cost when unset at facility bind
+    };
+    match parse_number(raw) {
+        None => 500,
+        Some(n) if !n.is_finite() || n < 0.0 => 0,
+        Some(n) if n <= 1.0 => ((n * 1000.0).trunc() as i64).clamp(0, 1000) as u32,
+        Some(n) => ((n * 10.0).trunc() as i64).clamp(0, 1000) as u32,
+    }
+}
+
+fn parse_facility_marks_indexed(
+    index: &HashMap<String, &[(String, String)]>,
+    type_id_lower: &str,
+    refund_1000: u32,
+    with_refund: bool,
+    vehicle_bunkerable_default: bool,
+) -> FacilityMarks {
+    let Some(entries) = index.get(type_id_lower).copied() else {
+        return FacilityMarks::default();
+    };
+    let mut m = FacilityMarks::default();
+    let mut cost = 0u32;
+    let mut soylent = 0u32;
+    let mut saw_soylent = false;
+    let mut saw_bunkerable = false;
+    for (k, v) in entries {
+        if eq_key(k, "Repairable") {
+            m.repairable = parse_bool(v, false);
+            m.any = true;
+        } else if eq_key(k, "Spyable") {
+            m.spyable = parse_bool(v, false);
+            m.any = true;
+        } else if eq_key(k, "Hospital") {
+            m.hospital = parse_bool(v, false);
+            m.any = true;
+        } else if eq_key(k, "Grinding") {
+            m.grinding = parse_bool(v, false);
+            m.any = true;
+        } else if eq_key(k, "Cloning") {
+            m.cloning = parse_bool(v, false);
+            m.any = true;
+        } else if eq_key(k, "Bunker") {
+            m.bunker = parse_bool(v, false);
+            m.any = true;
+        } else if eq_key(k, "InfantryAbsorb") {
+            m.infantry_absorb = parse_bool(v, false);
+            m.any = true;
+        } else if eq_key(k, "UnitAbsorb") {
+            m.unit_absorb = parse_bool(v, false);
+            m.any = true;
+        } else if eq_key(k, "Infiltrate") {
+            m.infiltrate = parse_bool(v, false);
+            m.any = true;
+        } else if eq_key(k, "Bunkerable") {
+            saw_bunkerable = true;
+            m.bunkerable = parse_bool(v, vehicle_bunkerable_default);
+            m.any = true;
+        } else if eq_key(k, "ExtraPower") {
+            m.extra_power = parse_i32_floor(v).unwrap_or(0);
+            if m.extra_power != 0 {
+                m.any = true;
+            }
+        } else if eq_key(k, "Power") {
+            m.power = parse_i32_floor(v).unwrap_or(0);
+        } else if eq_key(k, "Cost") {
+            cost = clamp_u32_trunc(v, 0, MAX_CASH);
+        } else if eq_key(k, "Soylent") {
+            saw_soylent = true;
+            soylent = clamp_u32_trunc(v, 0, MAX_CASH);
+        }
+    }
+    if vehicle_bunkerable_default && !saw_bunkerable {
+        m.bunkerable = true;
+        m.any = true;
+    }
+    // Mobile refund: Soylent when set, else Cost × RefundPercent.
+    if with_refund {
+        let purchase = if saw_soylent && soylent > 0 {
+            soylent
+        } else {
+            cost
+        };
+        if purchase > 0 {
+            m.refund = ((u64::from(purchase) * u64::from(refund_1000)) / 1000) as u32;
+            if m.refund > 0 {
+                m.any = true;
+            }
+        }
+    }
+    m
 }
 
 fn parse_heal_rules_indexed(index: &HashMap<String, &[(String, String)]>) -> HealRules {
@@ -1967,6 +2588,213 @@ mod tests {
         b.tick(); // 6 due
         let _ = fac.tick(&mut b, &meta);
         assert_eq!(hp_of(&b, 4), 45, "reused id heals as MTNK after prune");
+    }
+
+    #[test]
+    fn quarters_bind_from_rules_marks_hospital_and_spy() {
+        let mut sections: Sections = BTreeMap::new();
+        sections.insert(
+            "BuildingTypes".into(),
+            vec![
+                ("0".into(), "HOSP".into()),
+                ("1".into(), "GATECH".into()),
+            ],
+        );
+        sections.insert(
+            "HOSP".into(),
+            vec![
+                ("Strength".into(), "800".into()),
+                ("Hospital".into(), "yes".into()),
+            ],
+        );
+        sections.insert(
+            "GATECH".into(),
+            vec![
+                ("Strength".into(), "800".into()),
+                ("Spyable".into(), "yes".into()),
+                ("Repairable".into(), "yes".into()),
+                ("Radar".into(), "yes".into()),
+            ],
+        );
+        sections.insert(
+            "InfantryTypes".into(),
+            vec![("0".into(), "SPY".into())],
+        );
+        sections.insert(
+            "SPY".into(),
+            vec![
+                ("Strength".into(), "100".into()),
+                ("Infiltrate".into(), "yes".into()),
+                ("Cost".into(), "1000".into()),
+            ],
+        );
+        sections.insert(
+            "General".into(),
+            vec![("RefundPercent".into(), "0.5".into())],
+        );
+        let units = vec![
+            Unit {
+                id: 1,
+                side: SIDE_PLAYER,
+                x: 1,
+                y: 1,
+                hp: 800,
+                kind: KIND_BASE,
+            },
+            Unit {
+                id: 2,
+                side: SIDE_ENEMY,
+                x: 5,
+                y: 5,
+                hp: 800,
+                kind: KIND_BASE,
+            },
+            Unit {
+                id: 3,
+                side: SIDE_PLAYER,
+                x: 2,
+                y: 1,
+                hp: 100,
+                kind: KIND_INFANTRY,
+            },
+        ];
+        let mut b = open_battle(units);
+        let mut meta = HashMap::new();
+        insert_meta(&mut meta, 1, "HOSP");
+        insert_meta(&mut meta, 2, "GATECH");
+        insert_meta(&mut meta, 3, "SPY");
+        let mut fac = Facilities::new(Some(&sections), &b, &meta);
+        let mut income = [0u32; 256];
+        b.tick();
+        fac.tick_by_side(&mut b, &meta, &mut income);
+        let hosp = b.quarters(1).expect("hospital quarters");
+        assert!(hosp.hospital, "Hospital=yes bound into Quarters");
+        let lab = b.quarters(2).expect("lab quarters");
+        assert!(lab.spyable && lab.repairable);
+        let spy = b.quarters(3).expect("spy quarters");
+        assert!(spy.infiltrate);
+        assert_eq!(spy.refund, 500, "Cost×RefundPercent");
+    }
+
+    #[test]
+    fn infiltrate_pulse_queues_power_blackout() {
+        let mut sections: Sections = BTreeMap::new();
+        sections.insert(
+            "BuildingTypes".into(),
+            vec![("0".into(), "NAPOWR".into())],
+        );
+        sections.insert(
+            "NAPOWR".into(),
+            vec![
+                ("Strength".into(), "800".into()),
+                ("Spyable".into(), "yes".into()),
+                ("Power".into(), "200".into()),
+            ],
+        );
+        sections.insert(
+            "InfantryTypes".into(),
+            vec![("0".into(), "SPY".into())],
+        );
+        sections.insert(
+            "SPY".into(),
+            vec![
+                ("Strength".into(), "100".into()),
+                ("Infiltrate".into(), "yes".into()),
+            ],
+        );
+        sections.insert(
+            "General".into(),
+            vec![
+                ("SpyPowerBlackout".into(), "120".into()),
+                ("SpyMoneyStealPercent".into(), "0".into()),
+            ],
+        );
+        let units = vec![
+            Unit {
+                id: 1,
+                side: SIDE_PLAYER,
+                x: 2,
+                y: 1,
+                hp: 100,
+                kind: KIND_INFANTRY,
+            },
+            Unit {
+                id: 2,
+                side: SIDE_ENEMY,
+                x: 3,
+                y: 1,
+                hp: 800,
+                kind: KIND_BASE,
+            },
+        ];
+        let mut b = open_battle(units);
+        b.set_economy(1000);
+        let mut meta = HashMap::new();
+        insert_meta(&mut meta, 1, "SPY");
+        insert_meta(&mut meta, 2, "NAPOWR");
+        let mut fac = Facilities::new(Some(&sections), &b, &meta);
+        // Bind Quarters from rules before the spy order.
+        let mut income = [0u32; 256];
+        fac.tick_by_side(&mut b, &meta, &mut income);
+        assert!(b.infiltrate(1, 2), "spy order admitted after Quarters bind");
+        b.tick(); // tick_engineers consumes spy → Infiltrated pulse
+        fac.tick_by_side(&mut b, &meta, &mut income);
+        let effects = fac.take_infiltrate_effects();
+        assert_eq!(effects.power_blackout, &[(SIDE_ENEMY, 120)]);
+    }
+
+    #[test]
+    fn absorb_cargo_count_splits_infantry_and_vehicles() {
+        // EnterBioReactor script opcode value (sim scenario FACILITY_BIO_REACTOR).
+        const BIO: u8 = 62;
+        let units = vec![
+            Unit {
+                id: 1,
+                side: SIDE_PLAYER,
+                x: 2,
+                y: 2,
+                hp: 800,
+                kind: KIND_BASE,
+            },
+            Unit {
+                id: 2,
+                side: SIDE_PLAYER,
+                x: 1,
+                y: 2,
+                hp: 100,
+                kind: KIND_INFANTRY,
+            },
+            Unit {
+                id: 3,
+                side: SIDE_PLAYER,
+                x: 3,
+                y: 2,
+                hp: 200,
+                kind: KIND_TANK,
+            },
+            Unit {
+                id: 4,
+                side: SIDE_ENEMY,
+                x: 9,
+                y: 9,
+                hp: 100,
+                kind: KIND_INFANTRY,
+            },
+        ];
+        let mut b = open_battle(units);
+        assert!(b.configure_lift(1, 4, 2, 1));
+        assert!(b.configure_lift(2, 0, 1, 1));
+        assert!(b.configure_lift(3, 0, 1, 1));
+        // bit2|bit3 = infantry + unit absorb marks for script facility enter.
+        let marks = 4 | 8;
+        assert!(b.script_facility_enter(SIDE_PLAYER, 2, 1, BIO, marks));
+        assert!(b.script_facility_enter(SIDE_PLAYER, 3, 1, BIO, marks));
+        assert!(b.is_carried(2));
+        assert!(b.is_carried(3));
+        let (inf, unt) = Facilities::absorb_cargo_count(&b, SIDE_PLAYER);
+        assert_eq!((inf, unt), (1, 1));
+        let (e_inf, e_unt) = Facilities::absorb_cargo_count(&b, SIDE_ENEMY);
+        assert_eq!((e_inf, e_unt), (0, 0));
     }
 
     /// Legacy `tick` adapter matches `tick_by_side` side-1 slot (test-only path).

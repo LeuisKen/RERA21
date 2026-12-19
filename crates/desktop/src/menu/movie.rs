@@ -356,6 +356,14 @@ fn resolve_ffmpeg() -> Option<PathBuf> {
         }
     }
 
+    // Finder launches may have only the system paths in PATH.
+    #[cfg(target_os = "macos")]
+    for location in ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"] {
+        let path = PathBuf::from(location);
+        if is_ffmpeg_bin(&path) {
+            return Some(path);
+        }
+    }
     None
 }
 
@@ -372,7 +380,15 @@ fn is_ffmpeg_bin(path: &Path) -> bool {
         return false;
     }
     match path.metadata() {
-        Ok(meta) => meta.is_file(),
+        Ok(meta) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                meta.is_file() && meta.permissions().mode() & 0o111 != 0
+            }
+            #[cfg(not(unix))]
+            { meta.is_file() }
+        },
         Err(_) => false,
     }
 }

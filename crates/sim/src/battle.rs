@@ -1,23 +1,34 @@
 //! Deterministic small-squad battle kernel for native and Wasm frontends.
 //! Integer grid only; no JSON, clocks, or floating point.
 
+mod abilities;
 mod alert;
+mod bindings;
 mod buildup;
 mod control;
 mod demolition;
+mod detection;
 mod diplomacy;
 mod effects;
 mod engineers;
+mod entry;
+mod events;
 mod factory_exit;
+mod field;
 mod flow;
 mod garrison;
 mod gattling;
 mod ground_path;
+#[cfg(test)]
+mod movement;
+mod ivan;
 mod lift;
 mod maneuvers;
 mod motion;
 mod naval;
+mod orders;
 mod playable;
+mod powers;
 mod production;
 mod projectiles;
 mod rings;
@@ -27,16 +38,41 @@ mod sorties;
 mod stance;
 mod structures;
 mod targeting;
+mod tasks;
 mod transport;
 mod turret;
 
 #[cfg(test)]
 mod air_tests;
 
-pub use control::{Overload, Special};
+pub use abilities::{
+    AbilityBits, AbilityGlobals, AbilityPulse, CloakState, CrewTables, DelayedSpawn, DetectProfile,
+    DisguiseKind, DisguiseState, HealthBand, MutationJob, OverpowerState, PowerCenter,
+    PoweredUnitState, Q16, RepairGlobals, RepairStatus, SurvivorPlan, UnitAbilityBind, VeteranLevel,
+    VeteranRules, VeteranState,
+};
+pub use bindings::{LocoBind, SensorBind, StatusBind, UnitAssembly};
+pub use control::{
+    CombatDamage, IvanDetonation, Overload, Special, WarheadEffects, WarheadHitResult,
+};
+pub use detection::{PsychicLine, RadarEventKind, RadarPulse};
+pub use entry::{BuildingPulse, BuildingUse};
+pub use events::{EventInterest, EventLog, SimPulse};
+pub use field::{
+    BridgeHead, BridgeKind, BridgePiece, BridgeSpec, CrateBonuses, CrateGrant, CrateRules,
+    FieldCrate, FieldGlobals, FieldOverlay, FieldSmudge, GasParticleView, LightingState,
+    PowerupKind, PowerupWeight, RadSite, RadiationRules, overlay_ids,
+};
 pub use garrison::Quarters;
 pub use gattling::{SpinProfile, SpinStage};
+pub use motion::loco::{
+    ChronoRules, CrushProfile, CrushTarget, HoverRules, LocoStep, LocomotorKind, MoveZone,
+    FLAG_BALLOON, FLAG_CRUSHER, FLAG_CRUSH_WALLS, FLAG_LANDABLE, FLAG_OMNI_CRUSHER, FLAG_ON_BRIDGE,
+    FLAG_STEP_PENDING, can_crush, cell_lepton_dist, chrono_delay, drive_accelerate,
+    hover_brake_distance, hover_rate,
+};
 pub use naval::NavalProfile;
+pub use orders::{AllianceIntent, OrderBank, OrderEffect, resolve_order_kind};
 pub use projectiles::Ballistics;
 pub use sorties::AirLaunch;
 pub use stance::InfantryStance;
@@ -46,6 +82,7 @@ use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec;
 use alloc::vec::Vec;
 
+use crate::map::occupancy::{INFANTRY_SUB_CELLS, TileMap};
 use structures::StructureFootprint;
 use targeting::TargetingState;
 
@@ -539,6 +576,9 @@ pub struct Battle {
     occ_covered: BTreeMap<usize, u16>,
     /// When set, path/reinforce helpers rebuild occupancy before reading it.
     occ_dirty: bool,
+    /// Infantry sub-cell slots for spatial queries (crates / gas / rad / detect).
+    /// Kept in sync on birth / move / board / unload / death; never overwrites stayers.
+    occ_subs: TileMap,
     // BFS scratch
     bfs_seen: Vec<u32>,
     bfs_parent: Vec<i32>,
@@ -579,6 +619,18 @@ pub struct Battle {
     charges: Vec<u32>,
     /// Fuse-expiry demolitions from the latest tick (compact reuse buffer).
     demolitions: Vec<Demolition>,
+    /// Unit ability rows / globals (see [`abilities`]).
+    abilities: abilities::Abilities,
+    /// Shared sensors, gap, radar, psychic (see [`detection`]).
+    detection: detection::Detection,
+    /// Building enter / hospital jobs (see [`entry`]).
+    entries: entry::Entries,
+    /// Map field: radiation, crates, bridges, overlays (see [`field`]).
+    field: field::Field,
+    /// Queued player / script orders (see [`orders`]).
+    order_bank: orders::OrderBank,
+    /// Typed pulse subscription log (see [`events`]).
+    events: events::EventHub,
 }
 
 impl Battle {
@@ -616,6 +668,7 @@ impl Battle {
             air_occ: BTreeMap::new(),
             occ_covered: BTreeMap::new(),
             occ_dirty: false,
+            occ_subs: TileMap::default(),
             bfs_seen: vec![0; cells],
             bfs_parent: vec![-1; cells],
             bfs_queue: VecDeque::new(),
@@ -638,10 +691,46 @@ impl Battle {
             factory_exits: Vec::new(),
             charges: Vec::new(),
             demolitions: Vec::new(),
+            abilities: abilities::Abilities::default(),
+            detection: detection::Detection::default(),
+            entries: entry::Entries::default(),
+            field: field::Field::default(),
+            order_bank: orders::OrderBank::default(),
+            events: events::new_hub(),
         };
+        battle.sync_binding_rows();
+        // Opening roster: default loco / ability rows (id 0 is never a living unit).
+        let opening: Vec<(u32, u8, u8)> = battle
+            .units
+            .iter()
+            .filter(|u| u.id != 0 && u.hp > 0)
+            .map(|u| (u.id, u.side, u.kind))
+            .collect();
+        for (id, side, kind) in opening {
+            let _ = battle.assemble_spawned(id, side, kind);
+        }
         battle.rebuild_occupancy();
+        battle.reseed_infantry_subs();
         battle.refresh_winner();
         battle
+    }
+
+    /// After projectile / combat HP drops: decloak and reveal disguise for each wound.
+    /// Victim id `0` is skipped (not a living unit). Repeat notifies are idempotent
+    /// so the tick may call this once after delayed detonations and again after
+    /// instant fire without double-settling cloak / disguise state.
+    pub(super) fn abilities_on_combat_wounds(&mut self) {
+        self.reveal_wounds_since(0);
+    }
+
+    fn reveal_wounds_since(&mut self, start: usize) {
+        let n = self.combat_wounds().len();
+        for i in start..n {
+            let vid = self.combat_wounds()[i].0;
+            if vid != 0 {
+                self.abilities_on_damage_id(vid);
+            }
+        }
     }
 
     /// Bind per-cell ground height (tile.z), row-major `y * width + x`.
@@ -980,6 +1069,8 @@ impl Battle {
     pub(super) fn cancel_boarding_for_orders(&mut self) {
         let ids = core::mem::take(&mut self.order_ids);
         self.cancel_boarding(&ids);
+        self.cancel_entry(&ids);
+        self.cancel_unit_orders(&ids);
         for &id in &ids {
             if let Some(i) = self.index_of(id) {
                 self.agents[i].garrison_target = None;
@@ -1216,45 +1307,7 @@ impl Battle {
         if self.winner.is_some() {
             return;
         }
-        self.tick = self.tick.saturating_add(1);
-        self.shot_buf.clear();
-        self.launches.clear();
-        self.demolitions.clear();
-
-        // Detonate expired C4 before units act; hp=0 corpses skip fire and cull later.
-        self.tick_charges();
-        self.tick_cooldowns();
-        self.tick_control();
-        // Build spatial candidates once for this tick's auto-target phase only.
-        self.prepare_targeting_index();
-        if self.campaign {
-            self.tick_hunters();
-        }
-        self.update_maneuvers();
-        self.base_defense();
-        self.enemy_aggression();
-        self.player_retaliation();
-        self.invalidate_targeting_index();
-        self.tick_factory_exits();
-        self.resolve_movement();
-        self.tick_boarding();
-        self.tick_engineers();
-        self.tick_garrisons();
-        self.tick_bursts();
-        self.tick_spin();
-        self.advance_projectiles();
-        // Aim before combat (gate uses pre-turn facing); turn after the fire check.
-        self.aim_turrets();
-        self.resolve_combat();
-        // Turret step then body TurnTask step in one pass (see turn_turrets).
-        self.turn_turrets();
-        self.cull_dead();
-        self.cull_passengers();
-        self.release_lost_control();
-        // Orphan wingmen before win check so a lost carrier cannot leave deciding craft.
-        self.cull_sorties();
-        self.production_tick();
-        self.refresh_winner();
+        self.run_tick_tasks();
     }
 
     fn tick_cooldowns(&mut self) {
@@ -1509,6 +1562,25 @@ impl Battle {
                             Some(goal) => Some(goal),
                             None => continue,
                         }
+                    } else if !guard && self.ivan_weapon_vs(ui, ti) {
+                        // Timed charge: already planted → stop; else chase by
+                        // footprint+range until in placement window.
+                        if self.has_ivan_charge(self.units[ti].id) {
+                            self.agents[ui].order = Order::Idle;
+                            continue;
+                        }
+                        if !self.charge_target_open(target) || !self.can_engage_target(ui, ti) {
+                            self.agents[ui].order = Order::Idle;
+                            continue;
+                        }
+                        if braced {
+                            self.agents[ui].order = Order::Idle;
+                            continue;
+                        }
+                        match self.ivan_chase_goal(ui, ti) {
+                            Some(goal) => Some(goal),
+                            None => continue,
+                        }
                     } else {
                         // Mind-control / team flip: drop chase when the target is no longer hostile.
                         if !self.hostile(self.units[ui].side, self.units[ti].side) {
@@ -1563,18 +1635,42 @@ impl Battle {
             let stepped = self
                 .with_path_playable_gate(restrict, |b| b.next_step_ungated(ux, uy, gx, gy, uid));
             if let Some((nx, ny)) = stepped {
+                let (dx, dy) = routes::cell_step_delta((ux, uy), (nx, ny));
+                // DriveLocomotor: hold the cell until the bound hull faces the step.
+                if !self.prepare_drive_step(ui, dx, dy) {
+                    continue;
+                }
                 let from = self.cell_index(ux, uy);
                 let to = self.cell_index(nx, ny);
+                let infantry = self.units[ui].kind == KIND_INFANTRY;
+                // Release from-sub before vacating the layer mark so stayers promote.
+                if infantry {
+                    self.infantry_release_at(uid, ux, uy);
+                }
                 if let (Some(f), Some(t)) = (from, to) {
                     let mode = self.agents[ui].mobility;
                     let mark = (ui as u16).saturating_add(1);
-                    self.set_layer_mark(f, mode, 0);
+                    self.occ_vacate_ground(f, mode, mark);
+                    let cur = self.layer_mark(t, mode);
+                    if cur != 0 && cur != mark && infantry && self.mark_is_living_infantry(cur) {
+                        // Soft stack: keep prior infantry under cover, do not erase.
+                        self.occ_covered.entry(t).or_insert(cur);
+                    }
                     self.set_layer_mark(t, mode, mark);
                 }
                 self.units[ui].x = nx;
                 self.units[ui].y = ny;
-                self.note_turret_body_step(ui, nx - ux, ny - uy);
-                self.agents[ui].move_cooldown = self.commit_move_stride(ui, nx != ux && ny != uy);
+                // Claim destination sub-cell before on_cell_entered (path tiles sync).
+                if infantry {
+                    let _ = self.infantry_claim_at(uid, nx, ny, None);
+                }
+                // Ground-path branch records deck arrival; mirror into Motion + path tables.
+                if self.agents[ui].motion.scale > 0 && self.agents[ui].mobility != MOBILITY_FLY {
+                    let on_bridge = self.last_path_on_bridge();
+                    let _ = self.set_loco_bridge(uid, on_bridge);
+                }
+                self.note_turret_body_step(ui, dx, dy);
+                self.agents[ui].move_cooldown = self.commit_move_stride(ui, dx != 0 && dy != 0);
                 if matches!(self.agents[ui].order, Order::Move { x, y } if x == nx && y == ny) {
                     self.agents[ui].order = Order::Idle;
                     self.agents[ui].path_outside = false;
@@ -1642,13 +1738,34 @@ impl Battle {
                 self.plant_c4(ui, ti);
                 continue;
             }
+            // A contact charge is an explicit utility order. It has no flight
+            // time and does not deal the weapon's nominal impact damage.
+            if matches!(self.agents[ui].order, Order::Attack { .. }) && self.ivan_weapon_vs(ui, ti) {
+                if !self.charge_target_open(target) || !self.can_engage_target(ui, ti) {
+                    self.agents[ui].order = Order::Idle;
+                } else if self.agents[ui].cooldown == 0 && self.ivan_in_range(ui, ti)
+                    && self.turret_may_fire(ui, ti) && self.body_may_fire(ui, ti)
+                {
+                    if let Some((slot, weapon)) = self.select_engage_weapon(ui, ti) {
+                        let rof = weapon.rof;
+                        self.warhead_hit(ui, ti, 0, slot, None);
+                        self.agents[ui].cooldown = rof;
+                    }
+                }
+                continue;
+            }
             // Neutrals are never valid fire targets (non-C4 / non-pair orders).
             if self.units[ti].side == SIDE_NEUTRAL {
                 self.agents[ui].order = Order::Idle;
                 continue;
             }
-            // Same side, teammates, and passive allies cannot be shot.
-            if !self.hostile(self.units[ui].side, self.units[ti].side) {
+            // Same side / allies blocked unless berserk or AttackFriendlies.
+            if !self.combat_may_target(ui, ti) {
+                self.agents[ui].order = Order::Idle;
+                continue;
+            }
+            // Timed charge: refuse a second plant on an already-armed target.
+            if self.ivan_weapon_vs(ui, ti) && self.has_ivan_charge(self.units[ti].id) {
                 self.agents[ui].order = Order::Idle;
                 continue;
             }
@@ -1662,17 +1779,22 @@ impl Battle {
                 self.agents[ui].order = Order::Idle;
                 continue;
             }
-            let dist = chebyshev(
-                self.units[ui].x,
-                self.units[ui].y,
-                self.units[ti].x,
-                self.units[ti].y,
-            );
-            if !self.in_attack_range(ui, ti, dist) {
+            let in_range = if self.ivan_weapon_vs(ui, ti) {
+                self.ivan_in_range(ui, ti)
+            } else {
+                let dist = chebyshev(
+                    self.units[ui].x,
+                    self.units[ui].y,
+                    self.units[ti].x,
+                    self.units[ti].y,
+                );
+                self.in_attack_range(ui, ti, dist)
+            };
+            if !in_range {
                 continue;
             }
-            // Turret aim gate: judge before turn; cooldown still aims separately.
-            if !self.turret_may_fire(ui, ti) {
+            // Aim gates before turn: turret barrel, or hull when no turret is bound.
+            if !self.turret_may_fire(ui, ti) || !self.body_may_fire(ui, ti) {
                 continue;
             }
             // Mind-control primary: ownership transfer only — no damage / shot tracer.
@@ -1714,11 +1836,11 @@ impl Battle {
             if self.units[ai].hp <= 0 || self.units[ti].hp <= 0 {
                 continue;
             }
-            // Mind-control may flip sides mid-phase; non-hostile shots must not land.
+            // Mind-control may flip sides mid-phase; berserk / AttackFriendlies still fire.
             if self.units[ti].side == SIDE_NEUTRAL {
                 continue;
             }
-            if !self.hostile(self.units[ai].side, self.units[ti].side) {
+            if !self.combat_may_target(ai, ti) {
                 continue;
             }
             if self.hit_damage(ai, ti) <= 0 {
@@ -1746,6 +1868,7 @@ impl Battle {
             self.compact_living_units(false);
             self.clear_stale_attack_orders();
             self.rebuild_occupancy();
+            self.abilities_clear_kill_awards();
             return;
         }
         // Clear dead cells while footprints are still recorded; then remap survivors.
@@ -1757,10 +1880,19 @@ impl Battle {
         self.prune_dead_structures();
         self.compact_living_units(true);
         self.clear_stale_attack_orders();
+        self.abilities_clear_kill_awards();
     }
 
     /// Stable in-place compact (preserves id order). When `remap_occ`, rewrite marks for shifted indices.
     fn compact_living_units(&mut self, remap_occ: bool) {
+        self.abilities.ensure_len(self.units.len());
+        // Forget subsystem rows while dead units are still indexed.
+        for i in 0..self.units.len() {
+            if self.units[i].hp <= 0 {
+                let id = self.units[i].id;
+                self.forget_unit_systems(id);
+            }
+        }
         let mut w = 0;
         for i in 0..self.units.len() {
             if self.units[i].hp > 0 {
@@ -1771,12 +1903,14 @@ impl Battle {
                     self.units[w] = self.units[i];
                     // Agent is Clone-only (stance Box); swap avoids cloning the stash.
                     self.agents.swap(w, i);
+                    self.abilities.rows.swap(w, i);
                 }
                 w += 1;
             }
         }
         self.units.truncate(w);
         self.agents.truncate(w);
+        self.abilities.rows.truncate(w);
     }
 
     fn clear_stale_attack_orders(&mut self) {
@@ -1940,7 +2074,11 @@ impl Battle {
         // complete here; replace when those surfaces exist. `scale == 0` keeps the
         // legacy 4-neighbor shortcuts below.
         if let Some(ui) = self.index_of(self_id) {
-            if self.agents[ui].motion.scale > 0 && self.agents[ui].mobility != MOBILITY_FLY {
+            // A trainee can step diagonally off the doorway when the apron is busy.
+            // Keep its authored speed and normal routing once it clears the footprint.
+            let exiting=self.agents[ui].motion.scale==0 && self.units[ui].kind==KIND_INFANTRY &&
+                self.cell_index(sx,sy).is_some_and(|c|self.occ_covered.contains_key(&c));
+            if (exiting || self.agents[ui].motion.scale > 0) && self.agents[ui].mobility != MOBILITY_FLY {
                 return self.ground_step((sx, sy), goal, self_id);
             }
         }
@@ -2156,8 +2294,10 @@ impl Battle {
         if attacker >= self.agents.len() {
             return None;
         }
-        // Passive acquire off: do not auto-pick a new target (explicit / AI chase untouched).
-        if self.agents[attacker].no_passive {
+        // Passive acquire off (berserk override lives in targeting::refuses_passive_acquire).
+        if self.agents[attacker].no_passive
+            && !(attacker < self.units.len() && self.is_berserk(self.units[attacker].id))
+        {
             return None;
         }
         let target = targeting::nearest_living_in_weapon_range(self, attacker, side)?;
@@ -2360,7 +2500,7 @@ impl Battle {
     }
 
     fn hit_damage(&self, ai: usize, ti: usize) -> i32 {
-        match self.agents[ai].spec.as_ref() {
+        let raw = match self.agents[ai].spec.as_ref() {
             Some(_) => {
                 let armor = self.agents[ti].spec.map(|s| s.armor.min(10)).unwrap_or(0);
                 match self.select_engage_weapon(ai, ti) {
@@ -2371,7 +2511,12 @@ impl Battle {
                 }
             }
             None => kind_stats(self.units[ai].kind).damage,
+        };
+        if raw <= 0 {
+            return 0;
         }
+        // Fire gate uses firer FIREPOWER only; STRONGER applies at detonation.
+        Self::scale_q16(raw, self.veteran_damage_q16(self.units[ai].id))
     }
 
     fn unit_mobile(&self, ui: usize) -> bool {
@@ -2383,7 +2528,16 @@ impl Battle {
 
     fn unit_move_period(&self, ui: usize) -> u16 {
         match self.agents[ui].spec {
-            Some(spec) => 20u16.checked_div(spec.speed).map(|p| p.max(1)).unwrap_or(0),
+            Some(spec) => {
+                let mut speed = spec.speed;
+                if speed > 0 {
+                    let sq = self.veteran_speed_q16(self.units[ui].id);
+                    if sq != Q16 {
+                        speed = Self::scale_u16_q16(speed, sq);
+                    }
+                }
+                20u16.checked_div(speed).map(|p| p.max(1)).unwrap_or(0)
+            }
             None => kind_stats(self.units[ui].kind).move_period,
         }
     }
@@ -2419,7 +2573,155 @@ impl Battle {
     pub(super) fn ensure_occupancy(&mut self) {
         if self.occ_dirty {
             self.rebuild_occupancy();
+            self.reseed_infantry_subs();
         }
+    }
+
+    /// Ensure `occ_subs` matches battle dimensions (lazy for empty maps).
+    pub(crate) fn ensure_occ_subs(&mut self) {
+        let w = self.width.max(0) as u16;
+        let h = self.height.max(0) as u16;
+        if self.occ_subs.width() != w || self.occ_subs.height() != h {
+            self.occ_subs.resize(w, h);
+        }
+    }
+
+    /// Claim a free infantry sub-cell for `id` at `(x,y)`. Never overwrites another id.
+    /// Also mirrors into path soft-occupancy via [`Battle::occupy_sub_cell`].
+    pub(crate) fn infantry_claim_at(
+        &mut self,
+        id: u32,
+        x: i32,
+        y: i32,
+        preferred: Option<u8>,
+    ) -> Option<u8> {
+        if id == 0 {
+            return None;
+        }
+        self.ensure_occ_subs();
+        let pref = preferred.unwrap_or(INFANTRY_SUB_CELLS[0]);
+        let sub = {
+            let slots = self.occ_subs.sub_slots_mut(x, y)?;
+            // Same id refreshing its slot is allowed; pick_free / occupy refuse others.
+            if let Some(existing) = (0u8..=4).find(|&s| slots.get(s) == Some(id)) {
+                existing
+            } else {
+                let sub = slots.pick_free(pref)?;
+                if !slots.occupy(sub, id) {
+                    return None;
+                }
+                sub
+            }
+        };
+        // Mirror into path soft-occupancy; same-id refresh is ok, foreign holder refused.
+        let _ = self.occupy_sub_cell(x, y, sub, id);
+        let _ = self.set_unit_sub_cell(id, sub);
+        Some(sub)
+    }
+
+    /// Release every sub-cell held by `id` at `(x,y)` (spatial + path tiles).
+    pub(crate) fn infantry_release_at(&mut self, id: u32, x: i32, y: i32) {
+        if id == 0 {
+            return;
+        }
+        self.ensure_occ_subs();
+        if let Some(slots) = self.occ_subs.sub_slots_mut(x, y) {
+            let _ = slots.release_id(id);
+        }
+        for sub in 0u8..=4 {
+            let _ = self.release_sub_cell(x, y, sub, id);
+        }
+    }
+
+    /// Whether a free infantry sub-cell exists at `(x,y)` (for soft unload / birth).
+    pub(crate) fn infantry_sub_free_at(&mut self, x: i32, y: i32) -> bool {
+        self.ensure_occ_subs();
+        self.occ_subs
+            .sub_slots(x, y)
+            .is_some_and(|s| s.pick_free(INFANTRY_SUB_CELLS[0]).is_some())
+    }
+
+    /// Rebuild sub-cell table from living infantry (id order). Deterministic.
+    pub(crate) fn reseed_infantry_subs(&mut self) {
+        self.ensure_occ_subs();
+        let roster: Vec<(u32, i32, i32)> = self
+            .units
+            .iter()
+            .filter(|u| u.hp > 0 && u.kind == KIND_INFANTRY && u.id != 0)
+            .map(|u| (u.id, u.x, u.y))
+            .collect();
+        // Drop prior path + spatial claims at current anchors before re-assign.
+        for &(id, x, y) in &roster {
+            for sub in 0u8..=4 {
+                let _ = self.release_sub_cell(x, y, sub, id);
+            }
+        }
+        self.occ_subs.clear_dynamic();
+        for (id, x, y) in roster {
+            let _ = self.infantry_claim_at(id, x, y, None);
+        }
+    }
+
+    /// Vacate a ground/air mark without wiping co-located infantry stayers.
+    fn occ_vacate_ground(&mut self, cell: usize, mode: u8, leaving_mark: u16) {
+        if self.layer_mark(cell, mode) != leaving_mark {
+            if mode != MOBILITY_FLY && self.occ_covered.get(&cell).copied() == Some(leaving_mark) {
+                self.occ_covered.remove(&cell);
+            }
+            return;
+        }
+        if mode == MOBILITY_FLY {
+            self.set_layer_mark(cell, mode, 0);
+            return;
+        }
+        if let Some(promoted) = self.promote_sub_occupant_mark(cell) {
+            self.set_layer_mark(cell, mode, promoted);
+            return;
+        }
+        if let Some(prev) = self.occ_covered.remove(&cell) {
+            self.set_layer_mark(cell, mode, prev);
+        } else {
+            self.set_layer_mark(cell, mode, 0);
+        }
+    }
+
+    /// First living infantry still on `cell` via `occ_subs` → layer mark (index+1).
+    fn promote_sub_occupant_mark(&self, cell: usize) -> Option<u16> {
+        let (x, y) = self.cell_xy(cell);
+        let slots = self.occ_subs.sub_slots(x, y)?;
+        let mut best: Option<u32> = None;
+        for &id in slots.slots() {
+            if id == 0 {
+                continue;
+            }
+            let Some(ui) = self.index_of(id) else {
+                continue;
+            };
+            let u = &self.units[ui];
+            if u.hp <= 0 || u.kind != KIND_INFANTRY || u.x != x || u.y != y {
+                continue;
+            }
+            let better = match best {
+                None => true,
+                Some(b) => id < b,
+            };
+            if better {
+                best = Some(id);
+            }
+        }
+        best.and_then(|id| self.index_of(id))
+            .map(|ui| (ui as u16).saturating_add(1))
+    }
+
+    #[inline]
+    pub(crate) fn mark_is_living_infantry(&self, mark: u16) -> bool {
+        if mark == 0 {
+            return false;
+        }
+        let ui = usize::from(mark.saturating_sub(1));
+        self.units
+            .get(ui)
+            .is_some_and(|u| u.hp > 0 && u.kind == KIND_INFANTRY)
     }
 
     /// Read occupancy mark for `mode`'s layer (`0` = empty). Air uses sparse map.
@@ -2472,6 +2774,7 @@ impl Battle {
         if self.units.get(pos).is_some_and(|u| u.kind == KIND_BASE) {
             self.flow.invalidate();
         }
+        self.on_unit_row_insert(pos);
     }
 
     /// Layer used for a unit's own occupancy (buildings always ground).
@@ -2492,6 +2795,10 @@ impl Battle {
         let u = self.units[ui];
         let base_wall = u.kind == KIND_BASE;
         let mark = (ui as u16).saturating_add(1);
+        // Death / embark: drop this id's sub-cell before vacating so stayers promote.
+        if u.kind == KIND_INFANTRY {
+            self.infantry_release_at(u.id, u.x, u.y);
+        }
         if let Some(fp) = self.footprint(u.id) {
             let mut dy = 0;
             while dy < fp.h {
@@ -2500,15 +2807,7 @@ impl Battle {
                     let cx = u.x.saturating_add(dx);
                     let cy = u.y.saturating_add(dy);
                     if let Some(c) = self.cell_index(cx, cy) {
-                        if self.layer_mark(c, MOBILITY_LAND) == mark {
-                            if let Some(prev) = self.occ_covered.remove(&c) {
-                                self.set_layer_mark(c, MOBILITY_LAND, prev);
-                            } else {
-                                self.set_layer_mark(c, MOBILITY_LAND, 0);
-                            }
-                        } else if self.occ_covered.get(&c).copied() == Some(mark) {
-                            self.occ_covered.remove(&c);
-                        }
+                        self.occ_vacate_ground(c, MOBILITY_LAND, mark);
                     }
                     dx = dx.saturating_add(1);
                 }
@@ -2516,20 +2815,7 @@ impl Battle {
             }
         } else if let Some(c) = self.cell_index(u.x, u.y) {
             let mode = self.unit_occ_mode(ui);
-            if self.layer_mark(c, mode) == mark {
-                // Air never participates in ground `occ_covered` stacks; clearing a
-                // flyer must not steal the prior ground mark under a factory/vehicle.
-                if mode == MOBILITY_FLY {
-                    self.set_layer_mark(c, mode, 0);
-                } else if let Some(prev) = self.occ_covered.remove(&c) {
-                    self.set_layer_mark(c, mode, prev);
-                } else {
-                    self.set_layer_mark(c, mode, 0);
-                }
-            } else if mode != MOBILITY_FLY && self.occ_covered.get(&c).copied() == Some(mark) {
-                // Stacked under another ground unit: drop our covered mark only.
-                self.occ_covered.remove(&c);
-            }
+            self.occ_vacate_ground(c, mode, mark);
         }
         // Building death / footprint release only; ordinary movers keep the field.
         if base_wall {
@@ -5382,5 +5668,69 @@ mod tests {
             open_map(2, 1),
         );
         assert!(fresh.campaign_events().is_empty());
+    }
+
+    #[test]
+    fn multi_infantry_sub_cells_birth_and_death_preserve_stayers() {
+        let mut b = Battle::new(
+            3,
+            1,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+                u(2, SIDE_PLAYER, KIND_INFANTRY, 1, 0),
+                u(3, SIDE_PLAYER, KIND_INFANTRY, 2, 0),
+            ],
+            open_map(3, 1),
+        );
+        // Stack on one tile via claim (birth path).
+        for u in &mut b.units {
+            u.x = 0;
+            u.y = 0;
+        }
+        b.occ_dirty = true;
+        b.ensure_occupancy();
+        let slots = b.occ_subs.sub_slots(0, 0).unwrap();
+        assert_eq!(slots.occupied_count(), 3);
+        let held: alloc::vec::Vec<u32> = slots
+            .slots()
+            .iter()
+            .copied()
+            .filter(|&id| id != 0)
+            .collect();
+        assert!(held.contains(&1) && held.contains(&2) && held.contains(&3));
+        // Death of the unit that owns the layer mark must promote a stayer.
+        let ci = b.cell_index(0, 0).unwrap();
+        let owner_mark = b.layer_mark(ci, MOBILITY_LAND);
+        let owner_ui = usize::from(owner_mark.saturating_sub(1));
+        let owner_id = b.units[owner_ui].id;
+        b.units[owner_ui].hp = 0;
+        b.occ_clear_unit_cells(owner_ui);
+        let slots = b.occ_subs.sub_slots(0, 0).unwrap();
+        assert!(
+            !slots.slots().iter().any(|&id| id == owner_id),
+            "dead unit must release sub-cell"
+        );
+        assert_eq!(slots.occupied_count(), 2, "both stayers remain");
+        let mark = b.layer_mark(ci, MOBILITY_LAND);
+        assert!(
+            mark != 0 && b.mark_is_living_infantry(mark),
+            "vacate must promote a stayer, not leave a hole under co-located infantry"
+        );
+    }
+
+    #[test]
+    fn infantry_claim_refuses_to_overwrite_stayer_slot() {
+        let mut b = Battle::new(
+            2,
+            1,
+            vec![u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0)],
+            open_map(2, 1),
+        );
+        assert_eq!(b.infantry_claim_at(1, 0, 0, Some(2)), Some(2));
+        // Direct occupy of the held slot by another id must fail.
+        assert!(!b.occ_subs.sub_slots_mut(0, 0).unwrap().occupy(2, 9));
+        assert_eq!(b.occ_subs.sub_slots(0, 0).unwrap().get(2), Some(1));
+        // Newcomer gets a different free sub-cell.
+        assert_eq!(b.infantry_claim_at(2, 0, 0, Some(2)), Some(4));
     }
 }

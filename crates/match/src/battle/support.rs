@@ -1,20 +1,37 @@
-//! Player paradrop support powers: catalog, ownership sync, charge, and flight drive.
+//! Support / superweapon catalog: charge, grant, activate, and effect drive.
+//! Paradrop flights stay in [`flights`]; other SW effects live under powers/*.
 
+mod chrono;
 mod flights;
+mod powers;
+mod strikes;
+mod weather;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
-use rera21_sim::battle::{Battle, KIND_BASE, SIDE_PLAYER};
+use rera21_sim::battle::{Battle, KIND_BASE, SIDE_ALLY, SIDE_ENEMY, SIDE_PLAYER};
 use serde::Serialize;
 
+use self::chrono::{ChronoEffect, ChronoGlobals};
 use self::flights::Flights;
+use self::powers::{PowerGlobals, PowerKind, Powers};
+use self::strikes::{
+    ForceShieldEffect, GeneticEffect, IronCurtainEffect, NukeEffect, PsychicDominatorEffect,
+    PsychicRevealEffect, SpyPlaneEffect, StrikeGlobals,
+};
+use self::weather::{LightningEffect, WeatherGlobals};
 use super::UnitMeta;
+use crate::mission::SightEffect;
 use crate::rules::{
     Rules, Sections, clamp_name, eq_key, parse_bool, parse_i32_floor, parse_number,
 };
 
+pub(crate) use self::powers::SkyOverlay;
+
 /// In-flight paradrop descent markers for the battle snapshot ABI.
 pub use flights::DescentView;
+/// Running non-paradrop effect snapshot rows.
+pub use powers::EffectView;
 
 /// Cap on indexed paradrop superweapons from `SuperWeaponTypes`.
 const MAX_SUPPORT: usize = 64;
@@ -45,10 +62,19 @@ pub struct SupportView {
 struct WeaponDef {
     key: String,
     icon: String,
+    /// Rules `RechargeTime` minutes → ticks (before trigger override).
     total: u32,
+    /// Sequential index in `SuperWeaponTypes` (gaps from skipped names still count).
+    rules_index: u32,
     is_powered: bool,
-    /// `Type=AmerParaDrop` uses Amer squads; otherwise faction Ally/Sov/Yuri.
-    amer: bool,
+    kind: PowerKind,
+    /// MultiMissile `WeaponType` name (empty otherwise).
+    weapon_type: String,
+    /// ChronoSphere pre-click / ChronoWarp post-click (UI gates; activation uses kind).
+    #[allow(dead_code)]
+    pre_click: bool,
+    #[allow(dead_code)]
+    post_click: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -56,56 +82,238 @@ struct Charge {
     remaining: u32,
     ready: bool,
     paused: bool,
+    /// Baseline `chargeTimerRunning`: action 129 restarts even while power-held.
+    timer: bool,
 }
 
-/// Per-session paradrop support. `sync` owns grants; `tick` charges + flights.
+/// Team script superweapon step (mirrors baseline getTeamSuperStep).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TeamSuperStep {
+    Fired,
+    Waiting,
+    Skipped,
+}
+
+/// Charge snapshot for TeamType IronCurtain / ChronoAttack gates.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct TeamSuperGate {
+    pub present: bool,
+    pub ready: bool,
+    pub nearly: bool,
+}
+
+/// Per-session support powers. `sync` owns grants; `tick` charges + effects.
 #[derive(Default)]
-pub(super) struct Support {
-    /// `SuperWeaponTypes` order among accepted paradrop weapons.
+pub(crate) struct Support {
+    /// `SuperWeaponTypes` order among accepted weapons.
     catalog: Vec<WeaponDef>,
     /// Lowercased weapon id → catalog index.
     by_id: HashMap<String, usize>,
+    /// Rules-list index → catalog index.
+    by_rule: HashMap<u32, usize>,
+    /// Indices that have a rules section (actions 129/132/133 resolve against these).
+    known_rules: HashSet<u32>,
+    /// Trigger 132/133 overlays keyed by `(house_side, rules_index)`.
+    /// Baseline: each House owns its own SuperWeapon.rechargeTimeOverride.
+    overrides: BTreeMap<(u8, u32), u32>,
+    /// Gifted / scripted ownership without a mounting building: `(side, catalog_idx)`.
+    /// `true` = one-time (ready immediately; removed after fire).
+    gifts: BTreeMap<(u8, usize), bool>,
     /// Lowercased building type → catalog indices from SuperWeapon / SuperWeapon2.
     building_grants: HashMap<String, Vec<usize>>,
     /// Expanded infantry type ids for `Type=ParaDrop` (faction squad).
     squad_faction: Vec<String>,
     /// Expanded infantry type ids for `Type=AmerParaDrop`.
     squad_amer: Vec<String>,
-    /// Owned charges keyed by catalog index (BTree → stable view order).
-    owned: BTreeMap<usize, Charge>,
+    /// Owned charges keyed by `(side, catalog_index)` (BTree → stable order).
+    owned: BTreeMap<(u8, usize), Charge>,
     flights: Flights,
+    powers: Powers,
+    globals: PowerGlobals,
+    /// Lowercased building id → NukeSilo.
+    nuke_silos: HashMap<String, bool>,
+    /// Lowercased type id → MissileSpawn.
+    missile_spawn: HashMap<String, bool>,
+    /// Lowercased weapon id → Damage (MultiMissile).
+    weapon_damage: HashMap<String, i32>,
+    /// Lowercased weapon id → Warhead name.
+    weapon_warhead: HashMap<String, String>,
+    /// ChronoSphere source pending a ChronoWarp / second click: (catalog_idx, x, y, side).
+    pending_chrono: Option<(usize, i32, i32, u8)>,
+    /// Catalog index of ChronoWarp (post-click), if any.
+    chrono_warp_idx: Option<usize>,
+    /// Scratch: side → granted bitset while syncing (reused, no hot-path alloc growth).
+    sync_granted: BTreeMap<u8, u64>,
+    /// General.AIMinorSuperReadyPercent (0..=1 millipercent as 0..=1000). Default 120.
+    minor_super_ready_1000: u32,
+    /// CombatDamage.IronCurtainDuration ticks for script fallback clocks.
+    iron_frames: u32,
 }
 
 impl Support {
-    /// Parse `SuperWeaponTypes` / building mounts / General paradrop lists once.
-    pub(super) fn new(sections: Option<&Sections>, faction: u8) -> Self {
+    pub(super) fn sky_overlay(&self) -> SkyOverlay {
+        self.powers.sky_overlay()
+    }
+
+    /// Use simulation ticks even with no rendering client attached.
+    pub(super) fn configure_sky(&mut self, interval: u32, step: i32, ambient: i32) {
+        let sky=&mut self.globals.strike;
+        sky.dominator_interval=interval.max(1);
+        sky.ambient_step_1000=step.max(0);
+        sky.dominator_ambient_1000=ambient;
+    }
+
+    /// Parse `SuperWeaponTypes` / building mounts / General lists once.
+    pub(crate) fn new(sections: Option<&Sections>, faction: u8) -> Self {
         let mut support = Self::default();
+        support.minor_super_ready_1000 = 120;
+        support.iron_frames = 750;
         let Some(sections) = sections else {
             return support;
         };
         let index = section_index(sections);
         support.ingest_weapons(&index);
         support.ingest_buildings(&index);
+        support.ingest_flags(&index);
+        support.ingest_globals(&index);
         support.squad_faction = expand_faction_squad(&index, faction);
         support.squad_amer = expand_named_squad(&index, "AmerParaDropInf", "AmerParaDropNum");
+        support.powers.seed_rng(0xC1_50_E5_u32);
         support
     }
 
-    /// Refresh ownership from living player non-mind-controlled buildings.
-    /// Does not advance charge timers; applies power pause/resume only.
-    /// Granted indices are a `u64` bitset (catalog cap is 64) so order stays deterministic
-    /// and `sync` does not allocate a set or a folded type id.
+    /// IronCurtainDuration ticks for script iron clocks when Support fires.
+    pub(crate) fn iron_frames(&self) -> u32 {
+        self.iron_frames.max(1)
+    }
+
+    /// Live charge gate for TeamType IronCurtain (55) / ChronoAttack (56/57).
+    pub(crate) fn team_super_gate(&self, side: u8, iron: bool) -> TeamSuperGate {
+        let want = if iron {
+            PowerKind::IronCurtain
+        } else {
+            PowerKind::ChronoSphere
+        };
+        let mut found: Option<(usize, &Charge)> = None;
+        for (&(s, idx), charge) in &self.owned {
+            if s != side {
+                continue;
+            }
+            if self.catalog.get(idx).is_some_and(|d| d.kind == want) {
+                found = Some((idx, charge));
+                break;
+            }
+        }
+        let Some((cat, charge)) = found else {
+            return TeamSuperGate {
+                present: false,
+                ready: false,
+                nearly: false,
+            };
+        };
+        let total = self.full_total(side, cat);
+        let ready = !charge.paused && charge.ready && charge.remaining == 0;
+        let nearly = if ready || total == 0 {
+            false
+        } else {
+            // charge/recharge ≤ 1 − aiMinorSuperReadyPercent
+            let threshold_1000 = 1000u32.saturating_sub(self.minor_super_ready_1000);
+            charge.remaining.saturating_mul(1000) / total.max(1) <= threshold_1000
+        };
+        TeamSuperGate {
+            present: true,
+            ready,
+            nearly,
+        }
+    }
+
+    fn team_weapon_idx(&self, side: u8, want: PowerKind) -> Option<usize> {
+        for (&(s, idx), _) in &self.owned {
+            if s == side && self.catalog.get(idx).is_some_and(|d| d.kind == want) {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    /// Team IronCurtainTeam (55): fire real IronCurtain at team center when ready.
+    pub(crate) fn team_iron_curtain(&mut self, side: u8, x: i32, y: i32) -> TeamSuperStep {
+        let gate = self.team_super_gate(side, true);
+        if !gate.present {
+            return TeamSuperStep::Skipped;
+        }
+        if gate.ready {
+            let Some(idx) = self.team_weapon_idx(side, PowerKind::IronCurtain) else {
+                return TeamSuperStep::Skipped;
+            };
+            self.powers
+                .add_iron(IronCurtainEffect::new(side, x, y));
+            self.reset_charge(side, idx);
+            return TeamSuperStep::Fired;
+        }
+        if gate.nearly {
+            return TeamSuperStep::Waiting;
+        }
+        TeamSuperStep::Skipped
+    }
+
+    /// Team ChronoAttack (56/57): fire real ChronoSphere source→dest when combat-ready.
+    pub(crate) fn team_chronoshift(
+        &mut self,
+        side: u8,
+        sx: i32,
+        sy: i32,
+        dx: i32,
+        dy: i32,
+    ) -> TeamSuperStep {
+        let gate = self.team_super_gate(side, false);
+        if !gate.present {
+            return TeamSuperStep::Skipped;
+        }
+        if gate.ready {
+            let Some(idx) = self.team_weapon_idx(side, PowerKind::ChronoSphere) else {
+                return TeamSuperStep::Skipped;
+            };
+            let delay = self.globals.chrono.delay;
+            self.powers
+                .add_chrono(ChronoEffect::new(side, sx, sy, dx, dy, delay));
+            self.reset_charge(side, idx);
+            if let Some(w) = self.chrono_warp_idx {
+                if self.owned.contains_key(&(side, w)) {
+                    self.reset_charge(side, w);
+                }
+            }
+            self.pending_chrono = None;
+            return TeamSuperStep::Fired;
+        }
+        if gate.nearly {
+            return TeamSuperStep::Waiting;
+        }
+        TeamSuperStep::Skipped
+    }
+
+    /// Refresh ownership from living non-mind-controlled buildings of every combatant,
+    /// plus scripted gifts. Grants / activation are not player-only. `powered` is the
+    /// local power-grid flag (Force Shield blackout targets the firing house via
+    /// `take_blackout`); other sides stay powered until per-seat grids exist.
+    /// Does not advance charge timers.
     pub(super) fn sync(&mut self, battle: &Battle, meta: &HashMap<u32, UnitMeta>, powered: bool) {
         if self.catalog.is_empty() {
             self.owned.clear();
+            self.sync_granted.clear();
             return;
         }
 
-        let mut granted = 0u64;
-        // Scratch outside the building loop: no String per building, no struct Default for [u8;N].
+        self.sync_granted.clear();
         let mut lower_buf = [0u8; GRANT_KEY_CAP];
         for unit in battle.units() {
-            if unit.hp <= 0 || unit.kind != KIND_BASE || unit.side != SIDE_PLAYER {
+            if unit.hp <= 0 || unit.kind != KIND_BASE {
+                continue;
+            }
+            // Any combatant / ally / enemy seat — not player-only.
+            let side_ok = battle.is_combatant(unit.side)
+                || matches!(unit.side, SIDE_PLAYER | SIDE_ENEMY | SIDE_ALLY);
+            if !side_ok {
                 continue;
             }
             if battle.is_controlled(unit.id) {
@@ -118,40 +326,64 @@ impl Support {
             else {
                 continue;
             };
+            let bits = self.sync_granted.entry(unit.side).or_insert(0);
             for &idx in indices {
                 if idx < MAX_SUPPORT {
-                    granted |= 1u64 << idx;
+                    *bits |= 1u64 << idx;
                 }
             }
         }
-
-        self.owned
-            .retain(|idx, _| *idx < MAX_SUPPORT && (granted & (1u64 << *idx)) != 0);
-        let mut bits = granted;
-        while bits != 0 {
-            let idx = bits.trailing_zeros() as usize;
-            bits &= bits - 1;
-            if idx >= self.catalog.len() {
-                continue;
+        // Scripted gifts survive without a mounting building.
+        for &(side, idx) in self.gifts.keys() {
+            if idx < MAX_SUPPORT {
+                *self.sync_granted.entry(side).or_insert(0) |= 1u64 << idx;
             }
-            let is_powered = self.catalog[idx].is_powered;
-            let total = self.catalog[idx].total;
-            match self.owned.get_mut(&idx) {
-                Some(charge) => apply_power(charge, is_powered, powered),
-                None => {
-                    let mut charge = Charge {
-                        remaining: total,
-                        ready: false,
-                        paused: false,
-                    };
-                    apply_power(&mut charge, is_powered, powered);
-                    self.owned.insert(idx, charge);
+        }
+
+        // Drop charges whose side lost every grant and gift.
+        let granted = &self.sync_granted;
+        self.owned.retain(|&(side, idx), _| {
+            idx < MAX_SUPPORT
+                && granted
+                    .get(&side)
+                    .is_some_and(|bits| (*bits & (1u64 << idx)) != 0)
+        });
+
+        // Insert / power-gate each granted (side, idx).
+        let sides: Vec<(u8, u64)> = self.sync_granted.iter().map(|(&s, &b)| (s, b)).collect();
+        for (side, mut bits) in sides {
+            // Local session power applies to the human seat; other houses stay up
+            // until per-seat power is wired. Blackout still reports the firer side.
+            let side_powered = if side == SIDE_PLAYER { powered } else { true };
+            while bits != 0 {
+                let idx = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                if idx >= self.catalog.len() {
+                    continue;
+                }
+                let is_powered = self.catalog[idx].is_powered;
+                let total = self.full_total(side, idx);
+                let key = (side, idx);
+                let gift_ready = self.gifts.get(&key).copied().unwrap_or(false);
+                match self.owned.get_mut(&key) {
+                    Some(charge) => apply_power(charge, is_powered, side_powered),
+                    None => {
+                        let mut charge = Charge {
+                            remaining: if gift_ready { 0 } else { total },
+                            ready: gift_ready,
+                            paused: false,
+                            timer: true,
+                        };
+                        apply_power(&mut charge, is_powered, side_powered);
+                        self.owned.insert(key, charge);
+                    }
                 }
             }
         }
     }
 
-    /// Advance charge on non-paused owned powers, then drive active flights.
+    /// Advance charge when the timer is running, then drive flights + effects.
+    /// Power-held charges stay paused for HUD, but action 129 can restart the timer.
     pub(super) fn tick(
         &mut self,
         battle: &mut Battle,
@@ -160,20 +392,152 @@ impl Support {
         next_id: &mut u32,
     ) {
         for charge in self.owned.values_mut() {
-            if charge.paused {
+            if !charge.timer {
                 continue;
             }
             if charge.remaining > 0 {
                 charge.remaining -= 1;
             }
-            if !charge.ready && charge.remaining == 0 {
+            if !charge.paused && !charge.ready && charge.remaining == 0 {
                 charge.ready = true;
             }
         }
         self.flights.tick(battle, rules, meta, next_id);
+        self.powers.tick(
+            battle,
+            rules,
+            meta,
+            next_id,
+            &self.globals,
+            &self.nuke_silos,
+            &self.missile_spawn,
+        );
     }
 
-    /// Fire a ready owned paradrop at `(x, y)`. Resets only after a successful launch.
+    /// Queued shroud pulses from Psychic Reveal / Spy Plane.
+    /// Apply via `VisionState::apply_effect` after `tick`.
+    pub(super) fn drain_sight(&mut self) -> Vec<SightEffect> {
+        self.powers.drain_sight()
+    }
+
+    /// Force Shield blackout `(side, frames)`. Session applies to that house's grid.
+    /// `None` when no pending blackout.
+    pub(super) fn take_blackout(&mut self) -> Option<(u8, u32)> {
+        self.powers.take_blackout()
+    }
+
+    /// Optional running-effect snapshot for HUD / debug.
+    pub(super) fn effect_views(&self) -> Option<Box<[EffectView]>> {
+        self.powers.views()
+    }
+
+    /// Whether combat / script damage may hit `id` this tick.
+    /// Unified gate: match iron/force/chrono holds plus sim `status_invulnerable`.
+    pub(super) fn allows_hit(&self, battle: &Battle, id: u32) -> bool {
+        self.powers.allows_damage(battle, id)
+    }
+
+    /// Campaign actions 129 / 132 / 133 for the trigger house `side`.
+    /// 132/133 overlays are House-isolated; unknown index → no-op.
+    pub(super) fn apply_charge_action(&mut self, kind: u32, rule_index: u32, value: i32, side: u8) {
+        if !self.known_rules.contains(&rule_index) {
+            return;
+        }
+        match kind {
+            129 => {
+                self.set_charge_percentage(side, rule_index, value);
+            }
+            132 => {
+                self.set_recharge_time(side, rule_index, value);
+            }
+            133 => {
+                self.reset_recharge_time(side, rule_index);
+            }
+            _ => {}
+        }
+    }
+
+    /// Action 132: overlay full recharge ticks for `side` (or clear when `frames < 0`).
+    fn set_recharge_time(&mut self, side: u8, rule_index: u32, frames: i32) {
+        let key = (side, rule_index);
+        if frames < 0 {
+            self.overrides.remove(&key);
+        } else {
+            self.overrides.insert(key, frames as u32);
+        }
+        // Override alone does not rewrite an existing remaining timer (baseline).
+    }
+
+    /// Action 133: drop this House's recharge overlay; remaining charge stays put.
+    fn reset_recharge_time(&mut self, side: u8, rule_index: u32) {
+        self.overrides.remove(&(side, rule_index));
+    }
+
+    /// Action 129: set remaining from integer percent of current full recharge.
+    fn set_charge_percentage(&mut self, side: u8, rule_index: u32, percent: i32) {
+        if !(0..=100).contains(&percent) {
+            return;
+        }
+        let Some(&idx) = self.by_rule.get(&rule_index) else {
+            return;
+        };
+        let total = self.full_total(side, idx);
+        let Some(charge) = self.owned.get_mut(&(side, idx)) else {
+            return;
+        };
+        let remaining = remaining_from_percent(total, percent as u32);
+        charge.remaining = remaining;
+        if remaining == 0 {
+            charge.ready = true;
+        }
+        // Sticky ready: baseline uses `isReady ||= remaining === 0` only.
+        charge.timer = true;
+    }
+
+    fn full_total(&self, side: u8, catalog_idx: usize) -> u32 {
+        let def = &self.catalog[catalog_idx];
+        self.overrides
+            .get(&(side, def.rules_index))
+            .copied()
+            .unwrap_or(def.total)
+    }
+
+    /// Script gift (action AddSuperWeapon): grant by rules index without a building.
+    /// `one_time` → ready immediately and removed from gifts after fire.
+    pub(super) fn gift_by_index(&mut self, side: u8, rule_index: u32, one_time: bool) -> bool {
+        let Some(&idx) = self.by_rule.get(&rule_index) else {
+            return false;
+        };
+        if idx >= MAX_SUPPORT {
+            return false;
+        }
+        self.gifts.insert((side, idx), one_time);
+        let total = self.full_total(side, idx);
+        let key = (side, idx);
+        match self.owned.get_mut(&key) {
+            Some(charge) if one_time => {
+                charge.remaining = 0;
+                charge.ready = true;
+                charge.timer = true;
+            }
+            Some(_) => {}
+            None => {
+                self.owned.insert(
+                    key,
+                    Charge {
+                        remaining: if one_time { 0 } else { total },
+                        ready: one_time,
+                        paused: false,
+                        timer: true,
+                    },
+                );
+            }
+        }
+        true
+    }
+
+    /// Fire a ready owned support at `(x, y)` for the player side.
+    /// ChronoSphere stores the source; ChronoWarp / second ChronoSphere click settles.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn activate(
         &mut self,
@@ -185,18 +549,162 @@ impl Support {
         meta: &mut HashMap<u32, UnitMeta>,
         next_id: &mut u32,
     ) -> bool {
+        self.activate_for(SIDE_PLAYER, key, x, y, battle, rules, meta, next_id)
+    }
+
+    /// AI / campaign reuse: activate for an arbitrary combatant `side`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn activate_for(
+        &mut self,
+        side: u8,
+        key: &str,
+        x: i32,
+        y: i32,
+        battle: &mut Battle,
+        rules: &Rules,
+        meta: &mut HashMap<u32, UnitMeta>,
+        next_id: &mut u32,
+    ) -> bool {
         let Some(&idx) = self.by_id.get(&key.to_ascii_lowercase()) else {
             return false;
         };
-        let Some(charge) = self.owned.get(&idx) else {
+        let kind = self.catalog[idx].kind;
+
+        // ChronoWarp post-click completes a pending ChronoSphere source.
+        if kind == PowerKind::ChronoWarp {
+            return self.complete_chrono(side, idx, x, y, battle, rules, meta);
+        }
+        // ChronoSphere: first click parks source; second click (same key) or Warp finishes.
+        if kind == PowerKind::ChronoSphere {
+            if let Some((src_idx, sx, sy, sside)) = self.pending_chrono {
+                if src_idx == idx && sside == side {
+                    self.pending_chrono = None;
+                    return self.launch_chrono(side, idx, sx, sy, x, y, battle, rules, meta);
+                }
+            }
+            let Some(charge) = self.owned.get(&(side, idx)) else {
+                return false;
+            };
+            if charge.paused || !charge.ready || charge.remaining != 0 {
+                return false;
+            }
+            self.pending_chrono = Some((idx, x, y, side));
+            return true;
+        }
+
+        let Some(charge) = self.owned.get(&(side, idx)) else {
             return false;
         };
         if charge.paused || !charge.ready || charge.remaining != 0 {
             return false;
         }
 
-        let amer = self.catalog[idx].amer;
-        let total = self.catalog[idx].total;
+        if kind == PowerKind::PsychicDominator && self.powers.dominator_busy() {
+            return false;
+        }
+
+        let launched = if kind.is_paradrop() {
+            self.launch_paradrop(side, idx, x, y, battle, rules, meta, next_id)
+        } else {
+            self.launch_effect(side, idx, kind, x, y, battle, rules, meta, next_id)
+        };
+        if !launched {
+            return false;
+        }
+        self.reset_charge(side, idx);
+        true
+    }
+
+    /// Campaign / script force-cast: launch by catalog key or type alias without
+    /// requiring ownership or a ready charge (baseline `activateEffect(..., true)`).
+    /// Does not reset timers. Works for every combatant side — not player-only.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn force_activate(
+        &mut self,
+        side: u8,
+        key: &str,
+        x: i32,
+        y: i32,
+        battle: &mut Battle,
+        rules: &Rules,
+        meta: &mut HashMap<u32, UnitMeta>,
+        next_id: &mut u32,
+    ) -> bool {
+        let lower = key.to_ascii_lowercase();
+        let idx = if let Some(&i) = self.by_id.get(&lower) {
+            i
+        } else if let Some(i) = self.catalog.iter().position(|d| {
+            d.kind.view_kind().eq_ignore_ascii_case(key)
+                || d.key.eq_ignore_ascii_case(key)
+                || power_kind_aliases(d.kind).iter().any(|a| a.eq_ignore_ascii_case(key))
+        }) {
+            i
+        } else {
+            return false;
+        };
+        let kind = self.catalog[idx].kind;
+        if kind == PowerKind::ChronoWarp || kind == PowerKind::ChronoSphere {
+            // Force chrono needs an explicit pair; single-cell force uses source=dest.
+            // Do not reset charge timers (baseline activateEffect force path).
+            let delay = self.globals.chrono.delay;
+            self.powers
+                .add_chrono(ChronoEffect::new(side, x, y, x, y, delay));
+            return true;
+        }
+        if kind.is_paradrop() {
+            return self.launch_paradrop(side, idx, x, y, battle, rules, meta, next_id);
+        }
+        if kind == PowerKind::PsychicDominator && self.powers.dominator_busy() {
+            return false;
+        }
+        self.launch_effect(side, idx, kind, x, y, battle, rules, meta, next_id)
+    }
+
+    /// Resolve catalog index by SuperWeaponType discriminant (campaign force).
+    pub(super) fn force_activate_kind(
+        &mut self,
+        side: u8,
+        kind: PowerKind,
+        x: i32,
+        y: i32,
+        battle: &mut Battle,
+        rules: &Rules,
+        meta: &mut HashMap<u32, UnitMeta>,
+        next_id: &mut u32,
+    ) -> bool {
+        let Some(idx) = self.catalog.iter().position(|d| d.kind == kind) else {
+            return false;
+        };
+        let key = self.catalog[idx].key.clone();
+        self.force_activate(side, &key, x, y, battle, rules, meta, next_id)
+    }
+
+    fn reset_charge(&mut self, side: u8, idx: usize) {
+        let total = self.full_total(side, idx);
+        if let Some(charge) = self.owned.get_mut(&(side, idx)) {
+            charge.remaining = total;
+            charge.ready = false;
+        }
+        // One-time gifts drop after fire (baseline remove + re-add from building).
+        if self.gifts.get(&(side, idx)).copied().unwrap_or(false) {
+            self.gifts.remove(&(side, idx));
+            self.owned.remove(&(side, idx));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_paradrop(
+        &mut self,
+        side: u8,
+        idx: usize,
+        x: i32,
+        y: i32,
+        battle: &mut Battle,
+        rules: &Rules,
+        meta: &mut HashMap<u32, UnitMeta>,
+        next_id: &mut u32,
+    ) -> bool {
+        let amer = self.catalog[idx].kind == PowerKind::AmerParaDrop;
         let infantry = {
             let raw = if amer {
                 self.squad_amer.as_slice()
@@ -208,44 +716,178 @@ impl Support {
         if infantry.is_empty() {
             return false;
         }
-
-        let Some(host) = grant_host(battle, meta, &self.building_grants, idx) else {
+        let Some(host) = grant_host(battle, meta, &self.building_grants, idx, side) else {
             return false;
         };
-
-        if !self
-            .flights
+        self.flights
             .launch(host, (x, y), &infantry, battle, rules, meta, next_id)
-        {
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_effect(
+        &mut self,
+        side: u8,
+        idx: usize,
+        kind: PowerKind,
+        x: i32,
+        y: i32,
+        battle: &mut Battle,
+        rules: &Rules,
+        meta: &mut HashMap<u32, UnitMeta>,
+        next_id: &mut u32,
+    ) -> bool {
+        let _ = (rules, meta, next_id, idx);
+        match kind {
+            PowerKind::MultiMissile => {
+                let weapon = self.catalog[idx].weapon_type.clone();
+                if weapon.is_empty() {
+                    return false;
+                }
+                let key = weapon.to_ascii_lowercase();
+                let damage = self.weapon_damage.get(&key).copied().unwrap_or(0);
+                let warhead = self
+                    .weapon_warhead
+                    .get(&key)
+                    .cloned()
+                    .unwrap_or_default();
+                self.powers.add_nuke(NukeEffect::new(
+                    side, x, y, weapon, damage, warhead,
+                ));
+                true
+            }
+            PowerKind::IronCurtain => {
+                self.powers
+                    .add_iron(IronCurtainEffect::new(side, x, y));
+                true
+            }
+            PowerKind::LightningStorm => {
+                self.powers.add_storm(
+                    LightningEffect::new(side, x, y, &self.globals.weather),
+                    side,
+                );
+                true
+            }
+            PowerKind::ForceShield => {
+                self.powers
+                    .add_force_shield(ForceShieldEffect::new(side, x, y));
+                true
+            }
+            PowerKind::PsychicDominator => {
+                self.powers
+                    .add_dominator(PsychicDominatorEffect::new(side, x, y));
+                true
+            }
+            PowerKind::GeneticConverter => {
+                self.powers
+                    .add_mutate(GeneticEffect::new(side, x, y));
+                true
+            }
+            PowerKind::PsychicReveal => {
+                self.powers
+                    .add_reveal(PsychicRevealEffect::new(side, x, y));
+                true
+            }
+            PowerKind::SpyPlane => {
+                self.powers.add_spy(SpyPlaneEffect::new(side, x, y));
+                true
+            }
+            PowerKind::ParaDrop
+            | PowerKind::AmerParaDrop
+            | PowerKind::ChronoSphere
+            | PowerKind::ChronoWarp => false,
+        }
+    }
+
+    fn complete_chrono(
+        &mut self,
+        side: u8,
+        warp_idx: usize,
+        x2: i32,
+        y2: i32,
+        battle: &mut Battle,
+        rules: &Rules,
+        meta: &HashMap<u32, UnitMeta>,
+    ) -> bool {
+        let Some((src_idx, x, y, sside)) = self.pending_chrono else {
+            return false;
+        };
+        if sside != side {
             return false;
         }
+        let Some(charge) = self.owned.get(&(side, src_idx)) else {
+            return false;
+        };
+        if charge.paused || !charge.ready || charge.remaining != 0 {
+            return false;
+        }
+        // Warp itself need not be owned/ready in stock; PreDependent gates UI.
+        let _ = warp_idx;
+        self.pending_chrono = None;
+        self.launch_chrono(side, src_idx, x, y, x2, y2, battle, rules, meta)
+    }
 
-        if let Some(charge) = self.owned.get_mut(&idx) {
-            charge.remaining = total;
-            charge.ready = false;
+    #[allow(clippy::too_many_arguments)]
+    fn launch_chrono(
+        &mut self,
+        side: u8,
+        idx: usize,
+        x: i32,
+        y: i32,
+        x2: i32,
+        y2: i32,
+        battle: &mut Battle,
+        _rules: &Rules,
+        _meta: &HashMap<u32, UnitMeta>,
+    ) -> bool {
+        let _ = battle;
+        let delay = self.globals.chrono.delay;
+        self.powers
+            .add_chrono(ChronoEffect::new(side, x, y, x2, y2, delay));
+        self.reset_charge(side, idx);
+        // Also reset ChronoWarp charge when present for this side.
+        if let Some(w) = self.chrono_warp_idx {
+            if self.owned.contains_key(&(side, w)) {
+                self.reset_charge(side, w);
+            }
         }
         true
     }
 
-    /// Stable owned views; `None` when empty (caller omits JSON field).
+    /// Stable player-owned views; `None` when empty (caller omits JSON field).
+    /// AI charges are tracked but omitted from the local HUD snapshot.
     pub(super) fn view(&self) -> Option<Box<[SupportView]>> {
-        if self.owned.is_empty() {
-            return None;
-        }
-        let mut out = Vec::with_capacity(self.owned.len());
-        for (&idx, charge) in &self.owned {
+        let mut out = Vec::new();
+        for (&(side, idx), charge) in &self.owned {
+            if side != SIDE_PLAYER {
+                continue;
+            }
             let def = &self.catalog[idx];
             out.push(SupportView {
                 key: def.key.clone(),
-                kind: "paradrop",
+                kind: def.kind.view_kind(),
                 icon: def.icon.clone(),
                 remaining: charge.remaining,
-                total: def.total,
+                total: self.full_total(side, idx),
                 ready: charge.ready && !charge.paused,
                 paused: charge.paused,
             });
         }
-        Some(out.into_boxed_slice())
+        if out.is_empty() {
+            None
+        } else {
+            Some(out.into_boxed_slice())
+        }
+    }
+
+    /// Ready owned keys for `side` (AI / campaign planners).
+    pub(super) fn ready_keys(&self, side: u8, out: &mut Vec<String>) {
+        out.clear();
+        for (&(s, idx), charge) in &self.owned {
+            if s != side || charge.paused || !charge.ready || charge.remaining != 0 {
+                continue;
+            }
+            out.push(self.catalog[idx].key.clone());
+        }
     }
 
     /// Active player descents; `None` when empty (caller omits JSON field).
@@ -257,29 +899,32 @@ impl Support {
         let Some(list) = index.get("superweapontypes") else {
             return;
         };
+        // Mirror baseline SuperWeaponTypes indexing: unique names get sequential ids;
+        // only entries with a rules section are actionable for 129/132/133.
+        let mut rules_index = 0u32;
+        let mut seen = HashSet::new();
         for (_k, name) in *list {
-            if self.catalog.len() >= MAX_SUPPORT {
-                break;
-            }
             let id = name.trim();
             if id.is_empty() {
                 continue;
             }
             let lower = id.to_ascii_lowercase();
-            if self.by_id.contains_key(&lower) {
+            if !seen.insert(lower.clone()) {
                 continue;
             }
+            let idx = rules_index;
+            rules_index = rules_index.saturating_add(1);
             let Some(entries) = index.get(lower.as_str()) else {
                 continue;
             };
+            self.known_rules.insert(idx);
             let type_raw = entry_value(entries, "Type").unwrap_or("");
-            let amer = if eq_key(type_raw, "AmerParaDrop") {
-                true
-            } else if eq_key(type_raw, "ParaDrop") {
-                false
-            } else {
+            let Some(kind) = PowerKind::parse(type_raw) else {
                 continue;
             };
+            if self.catalog.len() >= MAX_SUPPORT {
+                continue;
+            }
             let total = entry_value(entries, "RechargeTime")
                 .and_then(minutes_to_ticks)
                 .unwrap_or(0);
@@ -289,16 +934,209 @@ impl Support {
             let is_powered = entry_value(entries, "IsPowered")
                 .map(|v| parse_bool(v, true))
                 .unwrap_or(true);
-            let idx = self.catalog.len();
+            let weapon_type = entry_value(entries, "WeaponType")
+                .map(|v| clamp_name(v.trim()))
+                .unwrap_or_default();
+            let pre_click = entry_value(entries, "PreClick")
+                .map(|v| parse_bool(v, false))
+                .unwrap_or(false);
+            let post_click = entry_value(entries, "PostClick")
+                .map(|v| parse_bool(v, false))
+                .unwrap_or(false);
+            let catalog_idx = self.catalog.len();
+            if kind == PowerKind::ChronoWarp {
+                self.chrono_warp_idx = Some(catalog_idx);
+            }
             self.catalog.push(WeaponDef {
                 key: clamp_name(id),
                 icon,
                 total,
+                rules_index: idx,
                 is_powered,
-                amer,
+                kind,
+                weapon_type,
+                pre_click,
+                post_click,
             });
-            self.by_id.insert(lower, idx);
+            self.by_id.insert(lower, catalog_idx);
+            self.by_rule.insert(idx, catalog_idx);
         }
+    }
+
+    fn ingest_flags(&mut self, index: &HashMap<String, &[(String, String)]>) {
+        for (name, entries) in index {
+            let nuke = entry_value(entries, "NukeSilo")
+                .map(|v| parse_bool(v, false))
+                .unwrap_or(false);
+            if nuke {
+                self.nuke_silos.insert(name.clone(), true);
+            }
+            let missile = entry_value(entries, "MissileSpawn")
+                .map(|v| parse_bool(v, false))
+                .unwrap_or(false);
+            if missile {
+                self.missile_spawn.insert(name.clone(), true);
+            }
+            if let Some(dmg) = entry_value(entries, "Damage").and_then(parse_i32_floor) {
+                if dmg > 0 {
+                    self.weapon_damage.insert(name.clone(), dmg);
+                }
+            }
+            if let Some(wh) = entry_value(entries, "Warhead") {
+                let wh = clamp_name(wh.trim());
+                if !wh.is_empty() {
+                    self.weapon_warhead.insert(name.clone(), wh);
+                }
+            }
+        }
+    }
+
+    fn ingest_globals(&mut self, index: &HashMap<String, &[(String, String)]>) {
+        let general = index.get("general").copied().unwrap_or(&[]);
+        let combat = index.get("combatdamage").copied().unwrap_or(&[]);
+        let chrono_delay = entry_value(general, "ChronoDelay")
+            .and_then(parse_i32_floor)
+            .filter(|&v| v >= 0)
+            .map(|v| v as u32);
+        let pad = split_csv(entry_value(general, "PadAircraft").unwrap_or(""));
+        self.globals.chrono = ChronoGlobals::from_general(chrono_delay, &pad);
+
+        self.globals.weather = WeatherGlobals::parse(
+            entry_value(general, "LightningDeferment")
+                .and_then(parse_i32_floor)
+                .filter(|&v| v >= 0)
+                .map(|v| v as u32),
+            entry_value(general, "LightningStormDuration")
+                .and_then(parse_i32_floor)
+                .filter(|&v| v >= 0)
+                .map(|v| v as u32),
+            entry_value(general, "LightningDamage").and_then(parse_i32_floor),
+            entry_value(general, "LightningHitDelay")
+                .and_then(parse_i32_floor)
+                .filter(|&v| v >= 0)
+                .map(|v| v as u32),
+            entry_value(general, "LightningScatterDelay")
+                .and_then(parse_i32_floor)
+                .filter(|&v| v >= 0)
+                .map(|v| v as u32),
+            entry_value(general, "LightningCellSpread").and_then(parse_i32_floor),
+            entry_value(general, "LightningSeparation").and_then(parse_i32_floor),
+            entry_value(general, "LightningWarhead").unwrap_or(""),
+        );
+
+        let visual=index.get("audiovisual").copied().unwrap_or(&[]);
+        for name in split_csv(entry_value(visual,"WeatherConClouds").unwrap_or("")) {
+            let section=index.get(&name.to_ascii_lowercase()).copied().unwrap_or(&[]);
+            let rate=entry_value(section,"Rate").and_then(parse_i32_floor)
+                .filter(|&v|v>0).unwrap_or(900) as u32;
+            self.globals.weather.cloud_ticks.push((15 * 60 * 60 / rate).max(1));
+        }
+
+        if let Some(p) = entry_value(general, "AIMinorSuperReadyPercent")
+            .and_then(|v| parse_number(v))
+        {
+            // Store as 0..=1000 millipercent of 1.0.
+            let clamped = if p <= 0.0 {
+                0.0
+            } else if p >= 1.0 {
+                1.0
+            } else {
+                p
+            };
+            self.minor_super_ready_1000 = (clamped * 1000.0).round() as u32;
+        }
+        let mut strike = StrikeGlobals::default();
+        strike.iron_frames = entry_value(combat, "IronCurtainDuration")
+            .and_then(parse_i32_floor)
+            .filter(|&v| v > 0)
+            .map(|v| v as u32)
+            .unwrap_or(0);
+        self.iron_frames = if strike.iron_frames == 0 {
+            750
+        } else {
+            strike.iron_frames
+        };
+        strike.force_frames = entry_value(combat, "ForceShieldDuration")
+            .or_else(|| entry_value(general, "ForceShieldDuration"))
+            .and_then(parse_i32_floor)
+            .filter(|&v| v > 0)
+            .map(|v| v as u32)
+            .unwrap_or(0);
+        strike.force_radius = entry_value(general, "ForceShieldRadius")
+            .and_then(parse_i32_floor)
+            .unwrap_or(0);
+        strike.force_blackout = entry_value(general, "ForceShieldBlackoutDuration")
+            .and_then(parse_i32_floor)
+            .filter(|&v| v > 0)
+            .map(|v| v as u32)
+            .unwrap_or(0);
+        strike.dominator_range = entry_value(general, "DominatorCaptureRange")
+            .and_then(parse_i32_floor)
+            .unwrap_or(2);
+        strike.dominator_damage = entry_value(general, "DominatorDamage")
+            .and_then(parse_i32_floor)
+            .unwrap_or(50);
+        strike.dominator_warhead = entry_value(general, "DominatorWarhead")
+            .map(|v| clamp_name(v.trim()))
+            .unwrap_or_default();
+        strike.dominator_fire_pct = entry_value(general, "DominatorFireAtPercentage")
+            .or_else(|| {
+                index
+                    .get("audiovisual")
+                    .and_then(|e| entry_value(e, "DominatorFireAtPercentage"))
+            })
+            .and_then(parse_i32_floor)
+            .filter(|&v| v > 0)
+            .map(|v| v as u32)
+            .unwrap_or(75);
+        let audiovisual = index.get("audiovisual").copied().unwrap_or(&[]);
+        if let Some(step) = entry_value(audiovisual, "AmbientChangeStep").and_then(parse_number) {
+            if step.is_finite() && step > 0.0 {
+                strike.ambient_step_1000 = (step * 1000.0).round() as i32;
+            }
+        }
+        let lighting = index.get("lighting").copied().unwrap_or(&[]);
+        if let Some(rate) = entry_value(lighting, "DominatorAmbientChangeRate").and_then(parse_number)
+        {
+            if rate.is_finite() && rate > 0.0 {
+                strike.dominator_interval = ((rate * 1000.0).trunc() as u32).max(1);
+            }
+        }
+        if let Some(amb) = entry_value(lighting, "DominatorAmbient").and_then(parse_number) {
+            if amb.is_finite() {
+                strike.dominator_ambient_1000 = (amb * 1000.0).round() as i32;
+            }
+        }
+        strike.psychic_reveal_radius = entry_value(combat, "PsychicRevealRadius")
+            .or_else(|| entry_value(general, "PsychicRevealRadius"))
+            .or_else(|| entry_value(general, "RevealTriggerRadius"))
+            .and_then(parse_i32_floor)
+            .unwrap_or(0);
+        strike.mutate_explosion = entry_value(general, "MutateExplosion")
+            .map(|v| parse_bool(v, false))
+            .unwrap_or(false);
+        strike.mutate_warhead = entry_value(index.get("specialweapons").copied().unwrap_or(&[]), "MutateWarhead")
+            .or_else(|| entry_value(general, "MutateWarhead"))
+            .map(|v| clamp_name(v.trim()))
+            .unwrap_or_default();
+        strike.mutate_explosion_warhead = entry_value(
+            index.get("specialweapons").copied().unwrap_or(&[]),
+            "MutateExplosionWarhead",
+        )
+        .map(|v| clamp_name(v.trim()))
+        .unwrap_or_default();
+        // AnimToInfantry[0] → brute type for genetic mutator replacement.
+        let anim = split_csv(entry_value(general, "AnimToInfantry").unwrap_or(""));
+        strike.mutate_infantry = anim
+            .first()
+            .map(|s| clamp_name(s))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "BRUTE".into());
+        strike.camera_range = entry_value(general, "CameraRange")
+            .and_then(parse_i32_floor)
+            .unwrap_or(9);
+        strike.apply_defaults();
+        self.globals.strike = strike;
     }
 
     fn ingest_buildings(&mut self, index: &HashMap<String, &[(String, String)]>) {
@@ -369,10 +1207,24 @@ fn lookup_grants<'a>(
 fn apply_power(charge: &mut Charge, is_powered: bool, powered: bool) {
     if is_powered && !powered {
         charge.paused = true;
+        charge.timer = false;
     } else {
         // Resume only clears the hold; `tick` marks ready when remaining hits 0.
         charge.paused = false;
+        charge.timer = true;
     }
+}
+
+/// SuperClass::SetPercentage fixed-point: `percent * total * 0.01` truncated.
+fn remaining_from_percent(total: u32, percent: u32) -> u32 {
+    let recharge = u128::from(total);
+    let elapsed = u128::from(percent) * recharge * 5_368_709u128 / 536_870_912u128;
+    let elapsed = if elapsed > recharge {
+        recharge
+    } else {
+        elapsed
+    };
+    total.saturating_sub(elapsed as u32)
 }
 
 fn grant_host(
@@ -380,11 +1232,12 @@ fn grant_host(
     meta: &HashMap<u32, UnitMeta>,
     building_grants: &HashMap<String, Vec<usize>>,
     idx: usize,
+    side: u8,
 ) -> Option<u32> {
     let mut best = None;
     let mut lower = [0u8; GRANT_KEY_CAP];
     for unit in battle.units() {
-        if unit.hp <= 0 || unit.kind != KIND_BASE || unit.side != SIDE_PLAYER {
+        if unit.hp <= 0 || unit.kind != KIND_BASE || unit.side != side {
             continue;
         }
         if battle.is_controlled(unit.id) {
@@ -512,6 +1365,22 @@ fn split_csv(raw: &str) -> Vec<String> {
         }
     }
     out
+}
+
+fn power_kind_aliases(kind: PowerKind) -> &'static [&'static str] {
+    match kind {
+        PowerKind::MultiMissile => &["Nuke", "NuclearMissile", "NukeDummy", "MultiMissile"],
+        PowerKind::IronCurtain => &["IronCurtain", "IRONCURTAIN"],
+        PowerKind::LightningStorm => &["LightningStorm", "Lightning", "WeatherStorm"],
+        PowerKind::ForceShield => &["ForceShield"],
+        PowerKind::PsychicDominator => &["PsychicDominator"],
+        PowerKind::GeneticConverter => &["GeneticConverter", "GeneticMutator"],
+        PowerKind::PsychicReveal => &["PsychicReveal"],
+        PowerKind::SpyPlane => &["SpyPlane"],
+        PowerKind::ChronoSphere | PowerKind::ChronoWarp => &["ChronoSphere", "ChronoWarp"],
+        PowerKind::ParaDrop => &["ParaDrop"],
+        PowerKind::AmerParaDrop => &["AmerParaDrop"],
+    }
 }
 
 #[cfg(test)]
@@ -794,5 +1663,320 @@ mod tests {
         let mut support = Support::new(Some(&sections), 0);
         support.sync(&b, &meta, true);
         assert!(support.view().is_none());
+    }
+
+    /// Non-paradrop filler occupies rules index 0; ParaDrop is index 1.
+    fn staggered_para_sections(recharge: &str) -> Sections {
+        let mut sections = para_sections(recharge, "no");
+        sections.insert(
+            "SuperWeaponTypes".into(),
+            vec![
+                ("0".into(), "NukeDummy".into()),
+                ("1".into(), "ParaDrop".into()),
+            ],
+        );
+        sections.insert(
+            "NukeDummy".into(),
+            vec![
+                ("Type".into(), "MultiMissile".into()),
+                ("RechargeTime".into(), "5".into()),
+            ],
+        );
+        sections
+    }
+
+    #[test]
+    fn charge_percent_override_reset_and_invalid_inputs() {
+        let sections = staggered_para_sections("10");
+        let units = vec![player_pad(1), foe(2)];
+        let mut b = open_battle(units);
+        let mut meta = HashMap::new();
+        insert_meta(&mut meta, 1, "GAPAD");
+        let mut support = Support::new(Some(&sections), 0);
+        support.sync(&b, &meta, true);
+        let rules = Rules::new(&sections);
+        let mut next_id = 10;
+
+        // 132 before ready: overlay full total; remaining unchanged until regrant/reset use.
+        support.apply_charge_action(132, 1, 4500, SIDE_PLAYER);
+        assert_eq!(support.view().unwrap()[0].total, 4500);
+        assert_eq!(support.view().unwrap()[0].remaining, 9000);
+
+        // 133 restores rules minutes→ticks; remaining stays.
+        support.apply_charge_action(133, 1, 0, SIDE_PLAYER);
+        assert_eq!(support.view().unwrap()[0].total, 9000);
+        assert_eq!(support.view().unwrap()[0].remaining, 9000);
+
+        // Re-apply overlay then 129 at 90% → remaining 901 (baseline fixed-point).
+        support.apply_charge_action(132, 1, 9000, SIDE_PLAYER);
+        support.apply_charge_action(129, 1, 90, SIDE_PLAYER);
+        assert_eq!(support.view().unwrap()[0].remaining, 901);
+
+        // Invalid percent / unknown index / wrong side leave state alone.
+        support.apply_charge_action(129, 1, 101, SIDE_PLAYER);
+        support.apply_charge_action(129, 1, -1, SIDE_PLAYER);
+        support.apply_charge_action(129, 99, 50, SIDE_PLAYER);
+        support.apply_charge_action(129, 1, 50, SIDE_ENEMY);
+        assert_eq!(support.view().unwrap()[0].remaining, 901);
+
+        // 100% leaves 1 tick; one advance reaches ready.
+        support.apply_charge_action(129, 1, 100, SIDE_PLAYER);
+        assert_eq!(support.view().unwrap()[0].remaining, 1);
+        assert!(!support.view().unwrap()[0].ready);
+        support.tick(&mut b, &rules, &mut meta, &mut next_id);
+        assert!(support.view().unwrap()[0].ready);
+        assert_eq!(support.view().unwrap()[0].remaining, 0);
+
+        // Sticky ready: later 90% keeps ready once earned.
+        support.apply_charge_action(129, 1, 90, SIDE_PLAYER);
+        assert_eq!(support.view().unwrap()[0].remaining, 901);
+        assert!(support.view().unwrap()[0].ready);
+    }
+
+    #[test]
+    fn charge_129_restarts_timer_while_power_held() {
+        let sections = para_sections("1", "yes");
+        let units = vec![player_pad(1), foe(2)];
+        let mut b = open_battle(units);
+        let mut meta = HashMap::new();
+        insert_meta(&mut meta, 1, "GAPAD");
+        let mut support = Support::new(Some(&sections), 0);
+        support.sync(&b, &meta, true);
+        let rules = Rules::new(&sections);
+        let mut next_id = 10;
+
+        support.sync(&b, &meta, false);
+        assert!(support.view().unwrap()[0].paused);
+        let before = support.view().unwrap()[0].remaining;
+        support.tick(&mut b, &rules, &mut meta, &mut next_id);
+        assert_eq!(support.view().unwrap()[0].remaining, before);
+
+        // 129 restarts the raw countdown while still held.
+        support.apply_charge_action(129, 0, 90, SIDE_PLAYER);
+        let held = support.view().unwrap()[0].remaining;
+        assert!(support.view().unwrap()[0].paused);
+        support.tick(&mut b, &rules, &mut meta, &mut next_id);
+        assert_eq!(support.view().unwrap()[0].remaining, held - 1);
+    }
+
+    #[test]
+    fn override_applies_on_fresh_grant() {
+        let sections = staggered_para_sections("2");
+        let units = vec![player_pad(1), foe(9)];
+        let mut b = open_battle(units);
+        let mut meta = HashMap::new();
+        insert_meta(&mut meta, 1, "GAPAD");
+        let mut support = Support::new(Some(&sections), 0);
+
+        // 132 with no grant yet: store overlay only.
+        support.apply_charge_action(132, 1, 4500, SIDE_PLAYER);
+        assert!(support.view().is_none());
+
+        support.sync(&b, &meta, true);
+        assert_eq!(support.view().unwrap()[0].remaining, 4500);
+        assert_eq!(support.view().unwrap()[0].total, 4500);
+    }
+
+    fn iron_sections() -> Sections {
+        let mut sections: Sections = BTreeMap::new();
+        sections.insert(
+            "SuperWeaponTypes".into(),
+            vec![("0".into(), "IronCurtainSpecial".into())],
+        );
+        sections.insert(
+            "IronCurtainSpecial".into(),
+            vec![
+                ("Type".into(), "IronCurtain".into()),
+                ("RechargeTime".into(), "0".into()),
+                ("SidebarImage".into(), "IRONICON".into()),
+                ("IsPowered".into(), "no".into()),
+            ],
+        );
+        sections.insert(
+            "BuildingTypes".into(),
+            vec![("0".into(), "NATS".into())],
+        );
+        sections.insert(
+            "NATS".into(),
+            vec![
+                ("Strength".into(), "1000".into()),
+                ("SuperWeapon".into(), "IronCurtainSpecial".into()),
+            ],
+        );
+        sections.insert(
+            "CombatDamage".into(),
+            vec![("IronCurtainDuration".into(), "30".into())],
+        );
+        sections.insert(
+            "VehicleTypes".into(),
+            vec![("0".into(), "HTNK".into())],
+        );
+        sections.insert(
+            "HTNK".into(),
+            vec![("Strength".into(), "300".into()), ("Organic".into(), "no".into())],
+        );
+        sections
+    }
+
+    #[test]
+    fn enemy_grant_ready_keys_and_iron_activate_for() {
+        let sections = iron_sections();
+        let units = vec![
+            Unit {
+                id: 1,
+                side: SIDE_ENEMY,
+                x: 2,
+                y: 2,
+                hp: 800,
+                kind: KIND_BASE,
+            },
+            Unit {
+                id: 2,
+                side: SIDE_PLAYER,
+                x: 5,
+                y: 5,
+                hp: 300,
+                kind: 1,
+            },
+            foe(9),
+        ];
+        let mut b = open_battle(units);
+        let mut meta = HashMap::new();
+        insert_meta(&mut meta, 1, "NATS");
+        insert_meta(&mut meta, 2, "HTNK");
+        let mut support = Support::new(Some(&sections), 0);
+        support.sync(&b, &meta, true);
+        // Player HUD empty; enemy owns the iron curtain.
+        assert!(support.view().is_none());
+        let rules = Rules::new(&sections);
+        let mut next_id = 20;
+        // Zero recharge → ready after one tick.
+        support.tick(&mut b, &rules, &mut meta, &mut next_id);
+        let mut keys = Vec::new();
+        support.ready_keys(SIDE_ENEMY, &mut keys);
+        assert_eq!(keys, vec!["IronCurtainSpecial".to_string()]);
+        assert!(support.activate_for(
+            SIDE_ENEMY,
+            "IronCurtainSpecial",
+            5,
+            5,
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+        ));
+        // Effect runs same tick drive.
+        support.tick(&mut b, &rules, &mut meta, &mut next_id);
+        assert!(
+            support.powers.is_shielded(2, b.tick_count()),
+            "tank under iron curtain should be shielded"
+        );
+        assert!(
+            b.status_invulnerable(2),
+            "iron curtain must arm sim invuln so projectiles skip"
+        );
+        assert_eq!(
+            b.power_damage(2, 50, 0, SIDE_ENEMY, true),
+            0,
+            "shielded tank blocks power_damage"
+        );
+    }
+
+    #[test]
+    fn charge_132_133_house_isolated() {
+        let sections = staggered_para_sections("10");
+        let units = vec![
+            player_pad(1),
+            Unit {
+                id: 3,
+                side: SIDE_ENEMY,
+                x: 4,
+                y: 4,
+                hp: 800,
+                kind: KIND_BASE,
+            },
+            foe(9),
+        ];
+        let mut b = open_battle(units);
+        let mut meta = HashMap::new();
+        insert_meta(&mut meta, 1, "GAPAD");
+        insert_meta(&mut meta, 3, "NAPAD");
+        let mut support = Support::new(Some(&sections), 0);
+        support.sync(&b, &meta, true);
+
+        support.apply_charge_action(132, 1, 4500, SIDE_PLAYER);
+        assert_eq!(support.view().unwrap()[0].total, 4500);
+
+        // Enemy 133 must not clear the player House overlay.
+        support.apply_charge_action(133, 1, 0, SIDE_ENEMY);
+        assert_eq!(support.view().unwrap()[0].total, 4500);
+
+        support.apply_charge_action(133, 1, 0, SIDE_PLAYER);
+        assert_eq!(support.view().unwrap()[0].total, 9000);
+    }
+
+    #[test]
+    fn weather_uses_authored_cloud_rates_in_simulation_ticks() {
+        let rules=Sections::from([
+            ("AudioVisual".into(),vec![("WeatherConClouds".into(),"A,B,C".into())]),
+            ("a".into(),vec![("rate".into(),"450".into())]),
+            ("B".into(),vec![("Rate".into(),"1800".into())]),
+        ]);
+        let support=Support::new(Some(&rules),0);
+        assert_eq!(support.globals.weather.cloud_ticks,[120,30,60]);
+    }
+
+    #[test]
+    fn sky_knobs_drive_dominator_ambient_steps() {
+        let mut support = Support::default();
+        support.configure_sky(9, 200, 1500);
+        assert_eq!(support.globals.strike.dominator_interval, 9);
+        assert_eq!(support.globals.strike.ambient_step_1000, 200);
+        assert_eq!(support.globals.strike.dominator_ambient_1000, 1500);
+        assert!(matches!(support.sky_overlay(), SkyOverlay::None));
+    }
+
+    #[test]
+    fn force_activate_bypasses_charge() {
+        let sections = iron_sections();
+        let units = vec![
+            Unit {
+                id: 1,
+                side: SIDE_ENEMY,
+                x: 2,
+                y: 2,
+                hp: 800,
+                kind: KIND_BASE,
+            },
+            Unit {
+                id: 2,
+                side: SIDE_PLAYER,
+                x: 5,
+                y: 5,
+                hp: 300,
+                kind: 1,
+            },
+            foe(9),
+        ];
+        let mut b = open_battle(units);
+        let mut meta = HashMap::new();
+        insert_meta(&mut meta, 1, "NATS");
+        insert_meta(&mut meta, 2, "HTNK");
+        let mut support = Support::new(Some(&sections), 0);
+        // No sync / no ready charge — campaign force still fires.
+        let rules = Rules::new(&sections);
+        let mut next_id = 20;
+        assert!(support.force_activate(
+            SIDE_ENEMY,
+            "IronCurtain",
+            5,
+            5,
+            &mut b,
+            &rules,
+            &mut meta,
+            &mut next_id,
+        ));
+        support.tick(&mut b, &rules, &mut meta, &mut next_id);
+        assert!(b.status_invulnerable(2));
     }
 }

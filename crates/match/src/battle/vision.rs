@@ -1,5 +1,33 @@
 //! Explored-cell shroud for one battle session (FogOfWar=no: explored stays lit).
-//! Encodes only when revision changes; filters enemy visibility at the match boundary.
+//! Encodes base64 only when a DTO is requested after a revision change.
+//!
+//! Multi-faction fog: [`VisionBank`] owns one [`VisionState`] per combatant side.
+//! Explored cells use a contiguous LSB-first bit plane; gap darken uses 32×32
+//! chunks allocated on demand (no per-seat dense `u16` grid). Shared-vision
+//! merge runs only on alliance form — never a per-frame full copy.
+//!
+//! Detection / gap / radar helpers live in [`detection`].
+//!
+//! # Upstream registration
+//!
+//! - Keep `mod vision;` in `battle.rs` (already present).
+//! - Snapshot / attack gates should prefer [`detection::sim_unit_visible_to_player`]
+//!   once sim `Battle.detection` is owned and ticked.
+//! - After tick: sync [`detection::RadarHud`] via `drain_radar_pulses` /
+//!   [`detection::ingest_sim_radar`]; apply [`detection::apply_gap_pulses`].
+//! - On alliance form: [`VisionBank::sync_shared`] or [`VisionState::merge_explored_from`].
+//! - On AllyReveal (diplomacy / birth / capture): [`VisionState::reveal_building`] /
+//!   [`VisionBank::reveal_building_for`] gated by [`ally_reveal_applies`].
+
+mod detection;
+
+pub use detection::{
+    GapPulseRow, RadarHud, RadarHudDto, RadarPulseDto, ally_reveal_applies,
+    apply_friendly_gap_darken, apply_gap_pulses, apply_hostile_gaps, drain_and_apply_gaps,
+    ingest_sim_radar, live_gap_disks, live_gap_disks_into, sim_unit_visible_in_bank,
+    sim_unit_visible_to_player, sync_detection_after_tick, sync_friendly_gap_darken,
+    sync_radar_hud, unit_combat_visible,
+};
 
 use base64::Engine;
 use serde::Serialize;
@@ -9,6 +37,8 @@ use crate::mission::SightEffect;
 const SIDE_PLAYER: u8 = 0;
 const SIDE_ALLY: u8 = 2;
 const DEFAULT_SIGHT: u16 = 1;
+/// Gap darken chunk edge in cells. Missing chunk ⇒ all counts zero.
+const DARKEN_CHUNK: usize = 32;
 
 /// Wire DTO attached to every shroud-enabled battle response.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -29,48 +59,466 @@ pub struct SightSource {
     pub footprint_h: i32,
 }
 
+/// Contiguous explored bit plane (row-major, LSB-first within each byte).
+/// Layout matches the wire encoding so DTO encode is a straight base64.
+#[derive(Clone, Debug)]
+struct ExploredPlane {
+    width: i32,
+    height: i32,
+    bytes: Vec<u8>,
+}
+
+impl ExploredPlane {
+    fn new(width: i32, height: i32) -> Self {
+        let cells = cells_len(width, height);
+        Self {
+            width,
+            height,
+            bytes: vec![0u8; cells.div_ceil(8)],
+        }
+    }
+
+    fn cells(&self) -> usize {
+        cells_len(self.width, self.height)
+    }
+
+    fn get(&self, index: usize) -> bool {
+        let Some(byte) = self.bytes.get(index / 8) else {
+            return false;
+        };
+        (byte >> (index % 8)) & 1 != 0
+    }
+
+    /// Returns whether the stored bit changed.
+    fn set(&mut self, index: usize, value: bool) -> bool {
+        let Some(byte) = self.bytes.get_mut(index / 8) else {
+            return false;
+        };
+        let mask = 1u8 << (index % 8);
+        let was = (*byte & mask) != 0;
+        if value {
+            *byte |= mask;
+        } else {
+            *byte &= !mask;
+        }
+        was != value
+    }
+
+    fn clear_padding(&mut self) {
+        let cells = self.cells();
+        let rem = cells % 8;
+        if rem == 0 {
+            return;
+        }
+        if let Some(last) = self.bytes.last_mut() {
+            let keep = (1u8 << rem) - 1;
+            *last &= keep;
+        }
+    }
+
+    fn fill_all(&mut self, value: bool) -> bool {
+        if self.bytes.is_empty() {
+            return false;
+        }
+        if value {
+            if self.all_eq(true) {
+                return false;
+            }
+            self.bytes.fill(0xFF);
+            self.clear_padding();
+            true
+        } else if self.bytes.iter().any(|&b| b != 0) {
+            self.bytes.fill(0);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn or_from(&mut self, other: &ExploredPlane) -> bool {
+        if self.width != other.width || self.height != other.height {
+            return false;
+        }
+        let mut changed = false;
+        for (dst, &src) in self.bytes.iter_mut().zip(other.bytes.iter()) {
+            let next = *dst | src;
+            if next != *dst {
+                *dst = next;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn copy_from(&mut self, other: &ExploredPlane) -> bool {
+        if self.width != other.width || self.height != other.height {
+            return false;
+        }
+        if self.bytes == other.bytes {
+            return false;
+        }
+        self.bytes.copy_from_slice(&other.bytes);
+        true
+    }
+
+    fn all_eq(&self, value: bool) -> bool {
+        let cells = self.cells();
+        for i in 0..cells {
+            if self.get(i) != value {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// On-demand 32×32 darken reference counts. Absent chunk ⇒ zero.
+#[derive(Clone, Debug, Default)]
+struct DarkenPlane {
+    width: i32,
+    height: i32,
+    chunks_x: u32,
+    chunks_y: u32,
+    /// Sorted by chunk id.
+    chunks: Vec<DarkenChunk>,
+}
+
+#[derive(Clone, Debug)]
+struct DarkenChunk {
+    id: u32,
+    /// Row-major counts for this chunk's live cells (cw × ch).
+    counts: Vec<u16>,
+}
+
+impl DarkenPlane {
+    fn new(width: i32, height: i32) -> Self {
+        let w = width.max(0) as u32;
+        let h = height.max(0) as u32;
+        let chunk = DARKEN_CHUNK as u32;
+        Self {
+            width,
+            height,
+            chunks_x: w.div_ceil(chunk).max(1),
+            chunks_y: h.div_ceil(chunk).max(1),
+            chunks: Vec::new(),
+        }
+    }
+
+    fn is_darkened(&self, x: i32, y: i32) -> bool {
+        self.count_at(x, y) > 0
+    }
+
+    fn count_at(&self, x: i32, y: i32) -> u16 {
+        if x < 0 || y < 0 || x >= self.width || y >= self.height {
+            return 0;
+        }
+        let (cid, local) = self.chunk_coords(x as u32, y as u32);
+        match self.chunks.binary_search_by_key(&cid, |c| c.id) {
+            Ok(i) => self.chunks[i].counts.get(local).copied().unwrap_or(0),
+            Err(_) => 0,
+        }
+    }
+
+    fn add_at(&mut self, x: i32, y: i32, delta: i32) {
+        if delta == 0 || x < 0 || y < 0 || x >= self.width || y >= self.height {
+            return;
+        }
+        let (cid, local) = self.chunk_coords(x as u32, y as u32);
+        let idx = match self.chunks.binary_search_by_key(&cid, |c| c.id) {
+            Ok(i) => i,
+            Err(i) => {
+                if delta < 0 {
+                    return;
+                }
+                let (cw, ch) = self.chunk_dims(cid);
+                self.chunks.insert(
+                    i,
+                    DarkenChunk {
+                        id: cid,
+                        counts: vec![0u16; cw * ch],
+                    },
+                );
+                i
+            }
+        };
+        let count = &mut self.chunks[idx].counts[local];
+        if delta > 0 {
+            *count = count.saturating_add(delta as u16);
+        } else {
+            *count = count.saturating_sub((-delta) as u16);
+        }
+        if self.chunks[idx].counts.iter().all(|&c| c == 0) {
+            self.chunks.remove(idx);
+        }
+    }
+
+    fn chunk_coords(&self, x: u32, y: u32) -> (u32, usize) {
+        let chunk = DARKEN_CHUNK as u32;
+        let cx = x / chunk;
+        let cy = y / chunk;
+        let cid = cy * self.chunks_x + cx;
+        let lx = (x % chunk) as usize;
+        let ly = (y % chunk) as usize;
+        let (cw, _) = self.chunk_dims(cid);
+        (cid, ly * cw + lx)
+    }
+
+    fn chunk_dims(&self, cid: u32) -> (usize, usize) {
+        let chunk = DARKEN_CHUNK as u32;
+        let cx = cid % self.chunks_x;
+        let cy = cid / self.chunks_x;
+        let x0 = cx * chunk;
+        let y0 = cy * chunk;
+        let w = self.width.max(0) as u32;
+        let h = self.height.max(0) as u32;
+        let cw = chunk.min(w.saturating_sub(x0)) as usize;
+        let ch = chunk.min(h.saturating_sub(y0)) as usize;
+        (cw.max(1), ch.max(1))
+    }
+}
+
 /// Session-local explored map. Does not touch sim state.
 #[derive(Clone)]
 pub struct VisionState {
     width: i32,
     height: i32,
-    explored: Vec<bool>,
+    explored: ExploredPlane,
+    darken: DarkenPlane,
     revision: u32,
-    bits: String,
+}
+
+/// Per-combatant fog layers (MapShroudTrait.shroudByPlayer).
+/// Sorted by side; refresh mutates one layer in place — no per-frame clone.
+#[derive(Clone)]
+pub struct VisionBank {
+    width: i32,
+    height: i32,
+    /// `(side, state)` sorted by side ascending.
+    layers: Vec<(u8, VisionState)>,
+    /// Reused byte buffer for shared-vision OR / copy.
+    merge_scratch: Vec<u8>,
+    /// Reused side-id list for gap / detection sweeps.
+    sides_scratch: Vec<u8>,
+}
+
+impl VisionBank {
+    pub fn new(width: i32, height: i32) -> Self {
+        Self {
+            width,
+            height,
+            layers: Vec::new(),
+            merge_scratch: Vec::new(),
+            sides_scratch: Vec::new(),
+        }
+    }
+
+    pub fn width(&self) -> i32 {
+        self.width
+    }
+
+    pub fn height(&self) -> i32 {
+        self.height
+    }
+
+    /// Ensure a fog layer exists for `side` (combatant init).
+    pub fn ensure(&mut self, side: u8) -> &mut VisionState {
+        match self.layers.binary_search_by_key(&side, |e| e.0) {
+            Ok(i) => &mut self.layers[i].1,
+            Err(i) => {
+                self.layers
+                    .insert(i, (side, VisionState::new(self.width, self.height)));
+                &mut self.layers[i].1
+            }
+        }
+    }
+
+    pub fn get(&self, side: u8) -> Option<&VisionState> {
+        self.layers
+            .binary_search_by_key(&side, |e| e.0)
+            .ok()
+            .map(|i| &self.layers[i].1)
+    }
+
+    pub fn get_mut(&mut self, side: u8) -> Option<&mut VisionState> {
+        match self.layers.binary_search_by_key(&side, |e| e.0) {
+            Ok(i) => Some(&mut self.layers[i].1),
+            Err(_) => None,
+        }
+    }
+
+    pub fn sides(&self) -> impl Iterator<Item = u8> + '_ {
+        self.layers.iter().map(|e| e.0)
+    }
+
+    /// Collect side ids into `out` (cleared first); reuses caller buffer.
+    pub fn sides_into(&self, out: &mut Vec<u8>) {
+        out.clear();
+        out.extend(self.layers.iter().map(|e| e.0));
+    }
+
+    /// Side id at layer index (stable while layers are not resized).
+    pub fn side_at(&self, index: usize) -> Option<u8> {
+        self.layers.get(index).map(|e| e.0)
+    }
+
+    /// Take the reusable sides scratch (caller returns it via [`Self::put_sides_scratch`]).
+    pub fn take_sides_scratch(&mut self) -> Vec<u8> {
+        core::mem::take(&mut self.sides_scratch)
+    }
+
+    pub fn put_sides_scratch(&mut self, buf: Vec<u8>) {
+        self.sides_scratch = buf;
+    }
+
+    pub fn len(&self) -> usize {
+        self.layers.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.layers.is_empty()
+    }
+
+    /// Drop defeated non-observer fog ownership.
+    pub fn remove(&mut self, side: u8) -> bool {
+        if let Ok(i) = self.layers.binary_search_by_key(&side, |e| e.0) {
+            self.layers.remove(i);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Refresh one side from live sight sources (in place).
+    pub fn refresh_side(&mut self, side: u8, sources: &[SightSource]) {
+        if let Some(v) = self.get_mut(side) {
+            v.refresh_from(sources);
+        }
+    }
+
+    /// Shared-vision merge for `viewer` with peers that currently share sight.
+    /// Unions peer explored into viewer, then copies the union back to peers
+    /// (MapShroudTrait.syncSharedVisionShrouds). Only call on alliance change.
+    pub fn sync_shared(&mut self, viewer: u8, peers: &[u8]) -> bool {
+        self.ensure(viewer);
+        for &p in peers {
+            if p != viewer {
+                self.ensure(p);
+            }
+        }
+        let viewer_i = match self.layers.binary_search_by_key(&viewer, |e| e.0) {
+            Ok(i) => i,
+            Err(_) => return false,
+        };
+        // Scratch holds the union bit plane — no full VisionState clone.
+        self.merge_scratch.clear();
+        self.merge_scratch
+            .extend_from_slice(&self.layers[viewer_i].1.explored.bytes);
+        for &p in peers {
+            if p == viewer {
+                continue;
+            }
+            let Ok(pi) = self.layers.binary_search_by_key(&p, |e| e.0) else {
+                continue;
+            };
+            let src = &self.layers[pi].1.explored.bytes;
+            if src.len() != self.merge_scratch.len() {
+                continue;
+            }
+            for (d, &s) in self.merge_scratch.iter_mut().zip(src.iter()) {
+                *d |= s;
+            }
+        }
+        let mut changed = false;
+        // Disjoint-field writes: layers vs merge_scratch.
+        if self.layers[viewer_i].1.explored.bytes != self.merge_scratch {
+            self.layers[viewer_i]
+                .1
+                .explored
+                .bytes
+                .copy_from_slice(&self.merge_scratch);
+            self.layers[viewer_i].1.bump();
+            changed = true;
+        }
+        // Copy the same union bit plane to every peer.
+        for &p in peers {
+            if p == viewer {
+                continue;
+            }
+            let Ok(pi) = self.layers.binary_search_by_key(&p, |e| e.0) else {
+                continue;
+            };
+            if self.layers[pi].1.explored.bytes.len() != self.merge_scratch.len() {
+                continue;
+            }
+            if self.layers[pi].1.explored.bytes != self.merge_scratch {
+                self.layers[pi]
+                    .1
+                    .explored
+                    .bytes
+                    .copy_from_slice(&self.merge_scratch);
+                self.layers[pi].1.bump();
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Local-player DTO convenience (side 0 when present).
+    pub fn player_dto(&self) -> Option<VisionDto> {
+        self.get(0).map(|v| v.dto())
+    }
+
+    /// AllyReveal / birth / occupation: paint one building onto `viewer`'s layer.
+    pub fn reveal_building_for(
+        &mut self,
+        viewer: u8,
+        x: i32,
+        y: i32,
+        footprint_w: i32,
+        footprint_h: i32,
+        radius: i32,
+    ) -> bool {
+        let layer = self.ensure(viewer);
+        let before = layer.revision();
+        layer.reveal_building(x, y, footprint_w, footprint_h, radius);
+        layer.revision() != before
+    }
 }
 
 impl VisionState {
     pub fn new(width: i32, height: i32) -> Self {
-        let cells = cells_len(width, height);
-        let mut state = Self {
+        Self {
             width,
             height,
-            explored: vec![false; cells],
+            explored: ExploredPlane::new(width, height),
+            darken: DarkenPlane::new(width, height),
             revision: 0,
-            bits: String::new(),
-        };
-        state.reencode();
-        state
+        }
     }
 
-    #[cfg(test)]
     pub fn revision(&self) -> u32 {
         self.revision
     }
 
     pub fn is_explored(&self, x: i32, y: i32) -> bool {
         match self.index(x, y) {
-            Some(i) => self.explored[i],
+            Some(i) => self.explored.get(i),
             None => false,
         }
     }
 
+    /// Friendly gap darken flag (visual). Explored bit is unchanged.
+    pub fn is_darkened(&self, x: i32, y: i32) -> bool {
+        self.darken.is_darkened(x, y)
+    }
+
+    /// Wire snapshot. Encodes base64 here only — never on paint / bump.
     pub fn dto(&self) -> VisionDto {
         VisionDto {
             width: self.width,
             height: self.height,
             revision: self.revision,
-            bits: self.bits.clone(),
+            bits: encode_explored_bytes(&self.explored.bytes),
         }
     }
 
@@ -87,21 +535,66 @@ impl VisionState {
         }
     }
 
+    /// Hostile gap unreveal disk. Returns whether any explored cell cleared.
+    pub fn hide_disk(&mut self, cx: i32, cy: i32, radius: i32) -> bool {
+        let changed = self.paint_disk(cx, cy, radius, false);
+        if changed {
+            self.bump();
+        }
+        changed
+    }
+
+    /// Friendly gap darken reference counts. `enabled` adds; otherwise removes.
+    pub fn set_darken_disk(&mut self, cx: i32, cy: i32, radius: i32, enabled: bool) {
+        let radius = radius.max(0);
+        let min_x = cx.saturating_sub(radius).max(0);
+        let max_x = cx.saturating_add(radius).min(self.width.saturating_sub(1));
+        let min_y = cy.saturating_sub(radius).max(0);
+        let max_y = cy.saturating_add(radius).min(self.height.saturating_sub(1));
+        if min_x > max_x || min_y > max_y {
+            return;
+        }
+        let r = u64::from(u32::try_from(radius).unwrap_or(0));
+        let limit = r.saturating_mul(r).saturating_add(1);
+        let delta = if enabled { 1 } else { -1 };
+        for y in min_y..=max_y {
+            for x in min_x..=max_x {
+                let dx = u64::from(x.abs_diff(cx));
+                let dy = u64::from(y.abs_diff(cy));
+                let dist_sq = dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy));
+                if dist_sq > limit {
+                    continue;
+                }
+                self.darken.add_at(x, y, delta);
+            }
+        }
+    }
+
+    /// Shared-vision merge: union another ally's explored bits into this map.
+    /// Bumps revision only when new cells light up (MapShroudTrait.merge).
+    pub fn merge_explored_from(&mut self, other: &VisionState) -> bool {
+        let changed = self.explored.or_from(&other.explored);
+        if changed {
+            self.bump();
+        }
+        changed
+    }
+
+    /// Copy explored bits from `other` (alliance sync after merge).
+    pub fn copy_explored_from(&mut self, other: &VisionState) -> bool {
+        let changed = self.explored.copy_from(&other.explored);
+        if changed {
+            self.bump();
+        }
+        changed
+    }
+
     /// Refresh live sight from side-0 and vision-sharing allies (footprint + radius).
     pub fn refresh_from(&mut self, sources: &[SightSource]) {
         let mut changed = false;
         for source in sources {
-            let radius = source.radius.max(0);
-            let fw = source.footprint_w.max(1);
-            let fh = source.footprint_h.max(1);
-            for oy in 0..fh {
-                for ox in 0..fw {
-                    let cx = source.x.saturating_add(ox);
-                    let cy = source.y.saturating_add(oy);
-                    if self.paint_disk(cx, cy, radius, true) {
-                        changed = true;
-                    }
-                }
+            if self.paint_source(source) {
+                changed = true;
             }
         }
         if changed {
@@ -109,24 +602,45 @@ impl VisionState {
         }
     }
 
-    fn bump(&mut self) {
-        self.revision = self.revision.saturating_add(1);
-        self.reencode();
+    /// AllyReveal / spawn / capture: uncover one building footprint + sight disk.
+    /// Bumps revision only when new cells light up.
+    pub fn reveal_building(&mut self, x: i32, y: i32, footprint_w: i32, footprint_h: i32, radius: i32) {
+        let source = SightSource {
+            x,
+            y,
+            radius: radius.max(0),
+            footprint_w: footprint_w.max(1),
+            footprint_h: footprint_h.max(1),
+        };
+        if self.paint_source(&source) {
+            self.bump();
+        }
     }
 
-    fn reencode(&mut self) {
-        self.bits = encode_explored_bits(&self.explored);
-    }
-
-    fn set_all(&mut self, value: bool) -> bool {
+    fn paint_source(&mut self, source: &SightSource) -> bool {
+        let radius = source.radius.max(0);
+        let fw = source.footprint_w.max(1);
+        let fh = source.footprint_h.max(1);
         let mut changed = false;
-        for cell in &mut self.explored {
-            if *cell != value {
-                *cell = value;
-                changed = true;
+        for oy in 0..fh {
+            for ox in 0..fw {
+                let cx = source.x.saturating_add(ox);
+                let cy = source.y.saturating_add(oy);
+                if self.paint_disk(cx, cy, radius, true) {
+                    changed = true;
+                }
             }
         }
         changed
+    }
+
+    fn bump(&mut self) {
+        // Revision only — wire base64 stays deferred until [`Self::dto`].
+        self.revision = self.revision.saturating_add(1);
+    }
+
+    fn set_all(&mut self, value: bool) -> bool {
+        self.explored.fill_all(value)
     }
 
     fn paint_disk(&mut self, cx: i32, cy: i32, radius: i32, value: bool) -> bool {
@@ -152,8 +666,7 @@ impl VisionState {
                     continue;
                 }
                 if let Some(i) = self.index(x, y) {
-                    if self.explored[i] != value {
-                        self.explored[i] = value;
+                    if self.explored.set(i, value) {
                         changed = true;
                     }
                 }
@@ -182,16 +695,9 @@ pub fn sight_radius(sight: Option<u16>) -> i32 {
     i32::from(sight.unwrap_or(DEFAULT_SIGHT))
 }
 
-/// STANDARD base64, row-major `y*width+x`, LSB-first within each byte, padded.
-fn encode_explored_bits(explored: &[bool]) -> String {
-    let bytes_len = explored.len().div_ceil(8);
-    let mut raw = vec![0u8; bytes_len];
-    for (i, &on) in explored.iter().enumerate() {
-        if on {
-            raw[i / 8] |= 1 << (i % 8);
-        }
-    }
-    base64::engine::general_purpose::STANDARD.encode(raw)
+/// STANDARD base64 of an already-packed LSB-first explored plane.
+fn encode_explored_bytes(bytes: &[u8]) -> String {
+    base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
 fn cells_len(width: i32, height: i32) -> usize {
@@ -236,6 +742,10 @@ mod tests {
             *cell = (raw[i / 8] >> (i % 8)) & 1 != 0;
         }
         out
+    }
+
+    fn all_explored(vision: &VisionState, value: bool) -> bool {
+        vision.explored.all_eq(value)
     }
 
     #[test]
@@ -412,10 +922,10 @@ mod tests {
             y: 0,
             radius: i32::MAX,
         });
-        assert!(vision.explored.iter().all(|&c| c));
+        assert!(all_explored(&vision, true));
         // Negative oversized radius clamps to 0 → centre only after reset.
         vision.apply_effect(SightEffect::Reset);
-        assert!(vision.explored.iter().all(|&c| !c));
+        assert!(all_explored(&vision, false));
         vision.apply_effect(SightEffect::Reveal {
             x: 1,
             y: 1,
@@ -430,10 +940,10 @@ mod tests {
     fn reveal_all_and_reset_still_toggle_whole_map() {
         let mut vision = VisionState::new(4, 3);
         vision.apply_effect(SightEffect::RevealAll);
-        assert!(vision.explored.iter().all(|&c| c));
+        assert!(all_explored(&vision, true));
         let rev = vision.revision();
         vision.apply_effect(SightEffect::Reset);
-        assert!(vision.explored.iter().all(|&c| !c));
+        assert!(all_explored(&vision, false));
         assert!(vision.revision() > rev);
     }
 
@@ -488,9 +998,9 @@ mod tests {
         assert!(vision.revision() > after_reveal);
 
         vision.apply_effect(SightEffect::RevealAll);
-        assert!(vision.explored.iter().all(|&c| c));
+        assert!(all_explored(&vision, true));
         vision.apply_effect(SightEffect::Reset);
-        assert!(vision.explored.iter().all(|&c| !c));
+        assert!(all_explored(&vision, false));
     }
 
     #[test]
@@ -577,7 +1087,7 @@ mod tests {
             footprint_h: 1,
         }]);
         let rev = vision.revision();
-        let bits = vision.bits.clone();
+        let bits = vision.dto().bits;
         vision.refresh_from(&[SightSource {
             x: 1,
             y: 1,
@@ -586,7 +1096,124 @@ mod tests {
             footprint_h: 1,
         }]);
         assert_eq!(vision.revision(), rev);
-        assert_eq!(vision.bits, bits);
+        assert_eq!(vision.dto().bits, bits);
         assert_eq!(vision.dto().revision, rev);
+    }
+
+    #[test]
+    fn shared_vision_merge_unions_explored() {
+        let mut a = VisionState::new(4, 4);
+        let mut b = VisionState::new(4, 4);
+        a.apply_effect(SightEffect::Reveal {
+            x: 0,
+            y: 0,
+            radius: 0,
+        });
+        b.apply_effect(SightEffect::Reveal {
+            x: 3,
+            y: 3,
+            radius: 0,
+        });
+        assert!(a.merge_explored_from(&b));
+        assert!(a.is_explored(0, 0));
+        assert!(a.is_explored(3, 3));
+        let rev = a.revision();
+        assert!(!a.merge_explored_from(&b));
+        assert_eq!(a.revision(), rev);
+    }
+
+    #[test]
+    fn hide_disk_clears_and_darken_is_independent() {
+        let mut vision = VisionState::new(5, 5);
+        vision.apply_effect(SightEffect::RevealAll);
+        assert!(vision.hide_disk(2, 2, 0));
+        assert!(!vision.is_explored(2, 2));
+        vision.set_darken_disk(2, 2, 0, true);
+        assert!(vision.is_darkened(2, 2));
+        assert!(!vision.is_explored(2, 2));
+    }
+
+    #[test]
+    fn vision_bank_per_side_no_cross_leak() {
+        let mut bank = VisionBank::new(6, 6);
+        bank.ensure(0).apply_effect(SightEffect::Reveal {
+            x: 1,
+            y: 1,
+            radius: 0,
+        });
+        bank.ensure(1).apply_effect(SightEffect::Reveal {
+            x: 4,
+            y: 4,
+            radius: 0,
+        });
+        assert!(bank.get(0).unwrap().is_explored(1, 1));
+        assert!(!bank.get(0).unwrap().is_explored(4, 4));
+        assert!(bank.get(1).unwrap().is_explored(4, 4));
+        assert!(!bank.get(1).unwrap().is_explored(1, 1));
+    }
+
+    #[test]
+    fn reveal_building_paints_footprint_and_sight() {
+        let mut vision = VisionState::new(10, 10);
+        vision.reveal_building(2, 2, 2, 2, 0);
+        assert!(vision.is_explored(2, 2));
+        assert!(vision.is_explored(3, 3));
+        assert!(!vision.is_explored(5, 5));
+        let mut bank = VisionBank::new(10, 10);
+        assert!(bank.reveal_building_for(0, 4, 4, 1, 1, 1));
+        assert!(bank.get(0).unwrap().is_explored(4, 4));
+        assert!(bank.get(0).unwrap().is_explored(5, 4));
+    }
+
+    #[test]
+    fn vision_bank_sync_shared_unions_both_ways() {
+        let mut bank = VisionBank::new(5, 5);
+        bank.ensure(0).apply_effect(SightEffect::Reveal {
+            x: 0,
+            y: 0,
+            radius: 0,
+        });
+        bank.ensure(2).apply_effect(SightEffect::Reveal {
+            x: 4,
+            y: 4,
+            radius: 0,
+        });
+        assert!(bank.sync_shared(0, &[0, 2]));
+        assert!(bank.get(0).unwrap().is_explored(0, 0));
+        assert!(bank.get(0).unwrap().is_explored(4, 4));
+        assert!(bank.get(2).unwrap().is_explored(0, 0));
+        assert!(bank.get(2).unwrap().is_explored(4, 4));
+        // Idempotent — no revision churn when already synced.
+        let rev = bank.get(0).unwrap().revision();
+        assert!(!bank.sync_shared(0, &[0, 2]));
+        assert_eq!(bank.get(0).unwrap().revision(), rev);
+    }
+
+    #[test]
+    fn darken_chunks_stay_sparse_until_used() {
+        let mut vision = VisionState::new(128, 128);
+        assert!(vision.darken.chunks.is_empty());
+        // Explored plane is bit-packed; darken allocates no counts yet.
+        assert_eq!(vision.explored.bytes.len(), (128usize * 128).div_ceil(8));
+        vision.set_darken_disk(40, 40, 1, true);
+        assert_eq!(vision.darken.chunks.len(), 1);
+        assert!(vision.is_darkened(40, 40));
+        vision.set_darken_disk(40, 40, 1, false);
+        assert!(vision.darken.chunks.is_empty());
+    }
+
+    #[test]
+    fn bump_does_not_allocate_base64() {
+        let mut vision = VisionState::new(8, 8);
+        vision.apply_effect(SightEffect::Reveal {
+            x: 2,
+            y: 2,
+            radius: 1,
+        });
+        // Paint bumped revision; dto is the first encode site.
+        assert!(vision.revision() > 0);
+        let bits = vision.dto().bits;
+        assert!(!bits.is_empty());
+        assert_eq!(vision.dto().bits, bits);
     }
 }

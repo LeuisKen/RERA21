@@ -3,8 +3,12 @@
 //! campaign-only script orders. Group `0` means no script.
 
 mod objectives;
+mod orders;
+mod powers;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+pub(super) use orders::facility_mark as orders_facility_mark;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use rera21_sim::battle::{
     Battle, CampaignEvent, KIND_BASE, KIND_INFANTRY, KIND_TANK, SIDE_ALLY, SIDE_ENEMY,
@@ -31,7 +35,9 @@ const ACT_GUARD: u32 = 5;
 const ACT_JUMP: u32 = 6;
 const ACT_UNLOAD: u32 = 8;
 const ACT_DEPLOY: u32 = 9;
+const ACT_FOLLOW_FRIENDLIES: u32 = 10;
 const ACT_ASSIGN_MISSION: u32 = 11;
+const ACT_IDLE_ANIM: u32 = 13;
 const ACT_LOAD: u32 = 14;
 const ACT_PATROL: u32 = 16;
 const ACT_CHANGE_SCRIPT: u32 = 17;
@@ -39,21 +45,38 @@ const ACT_CHANGE_TEAM: u32 = 18;
 const ACT_PANIC: u32 = 19;
 const ACT_CHANGE_HOUSE: u32 = 20;
 const ACT_SCATTER: u32 = 21;
+const ACT_MOVE_TO_SHROUD: u32 = 22;
+const ACT_PLAY_SPEECH: u32 = 24;
+const ACT_PLAY_SOUND: u32 = 25;
+const ACT_BEGIN_PRODUCTION: u32 = powers::ACT_BEGIN_PRODUCTION;
+const ACT_FIRE_SALE: u32 = 30;
 const ACT_CENTER_VIEW: u32 = 34;
 const ACT_DELETE_TEAM: u32 = 37;
 const ACT_SET_LOCAL: u32 = 39;
 const ACT_CLEAR_LOCAL: u32 = 40;
 const ACT_UNPANIC: u32 = 41;
 const ACT_FORCE_FACING: u32 = 42;
+const ACT_WAIT_FULL: u32 = 43;
+const ACT_TRUCK_UNLOAD: u32 = 44;
+const ACT_TRUCK_LOAD: u32 = 45;
 const ACT_ATTACK_ENEMY_BUILDING: u32 = 46;
 const ACT_MOVE_ENEMY_BUILDING: u32 = 47;
+const ACT_SCOUT: u32 = 48;
 const ACT_SUCCESS: u32 = 49;
 const ACT_FLASH: u32 = 50;
+const ACT_PLAY_ANIM: u32 = 51;
 const ACT_GATHER_ENEMY: u32 = 53;
 const ACT_GATHER_BASE: u32 = 54;
+const ACT_IRON_CURTAIN: u32 = powers::ACT_IRON_CURTAIN;
+const ACT_CHRONO_ATTACK_BUILDING: u32 = powers::ACT_CHRONO_ATTACK_BUILDING;
+const ACT_CHRONO_ATTACK: u32 = powers::ACT_CHRONO_ATTACK;
 const ACT_MOVE_OWN_BUILDING: u32 = 58;
 const ACT_ATTACK_BUILDING_WP: u32 = 59;
-/// EnterNearestOccupiableBuilding — not 60–63 (grinder / bunker / reactor / battle bunker).
+const ACT_ENTER_GRINDER: u32 = orders::ACT_ENTER_GRINDER;
+const ACT_ENTER_TANK_BUNKER: u32 = orders::ACT_ENTER_TANK_BUNKER;
+const ACT_ENTER_BIO_REACTOR: u32 = orders::ACT_ENTER_BIO_REACTOR;
+const ACT_ENTER_BATTLE_BUNKER: u32 = orders::ACT_ENTER_BATTLE_BUNKER;
+/// EnterNearestOccupiableBuilding — distinct from 60–63 facility enters.
 const ACT_ENTER_NEAREST: u32 = 64;
 
 /// Mission flash / cue / owner / House tables borrowed for one `tick_teams` pass.
@@ -71,19 +94,25 @@ pub(super) struct ScriptFx<'a> {
     /// Vehicle DeploysInto morph context from the mission outer layer.
     /// Absent in this file's constructions; other stations wire real Rules/Factory/meta.
     pub deploy: Option<crate::battle::ScriptDeploy<'a>>,
+    /// Live Support catalog for real IronCurtain / ChronoSphere team fires.
+    pub support: Option<&'a mut crate::battle::support::Support>,
 }
 
 impl ScriptFx<'_> {
     fn push_camera_cue(&mut self, speed: i32, x: i32, y: i32) {
         // Trigger action 48 path: kind + speed value + cell; fog-safe presentation only.
+        self.push_cue(48, speed.to_string(), Some(x), Some(y));
+    }
+
+    fn push_cue(&mut self, kind: u32, value: String, x: Option<i32>, y: Option<i32>) {
         *self.cue_seq = self.cue_seq.saturating_add(1);
         self.cues.push(super::MissionCue {
             seq: *self.cue_seq,
             tick: self.tick,
-            kind: 48,
-            value: speed.to_string(),
-            x: Some(x),
-            y: Some(y),
+            kind,
+            value,
+            x,
+            y,
             duration: None,
         });
         while self.cues.len() > 32 {
@@ -127,6 +156,8 @@ struct Action {
 
 #[derive(Clone)]
 struct TeamScriptRef {
+    /// Dense TeamType index (stable; parallel to `team_order`).
+    idx: u32,
     /// Index into `scripts` catalog; absent / empty → group 0.
     script: Option<usize>,
     /// TeamTypes `Full=yes` — reinforcement preload only (not recruit).
@@ -161,6 +192,8 @@ enum Phase {
     Unloading { policy: u8, issued: bool },
     /// LoadOntoTransport (14): board until done or timed out.
     Loading { waited: u32, issued: bool },
+    /// WaitUntilFullyLoaded (43): hold while any bound member still has vacancies.
+    WaitingFull,
     /// ForceFacing (42): turn already issued in Ready; advance when all bound idle.
     Turning,
     /// Panic (19) / Scatter (21): moves issued once; advance when tracked movers settle.
@@ -175,11 +208,17 @@ enum Phase {
     LineHold,
     /// ChangeTeam activation: one-tick delay (WaitTicks 1) before line 0.
     ResumePending,
+    /// IronCurtainTeam (55): charge nearly ready — re-evaluate same line next tick.
+    IronWaiting,
+    /// ChronoAttack (56/57): fired; advance when `battle.tick_count() >= advance_at`.
+    ChronoPending { advance_at: u32 },
 }
 
 struct Group {
     /// Normalized TeamType id — not ScriptType; shared scripts stay distinct.
     team: String,
+    /// Dense TeamType index for O(1) active counts (House×TeamType key).
+    team_idx: u32,
     side: u8,
     script: usize,
     index: usize,
@@ -196,6 +235,12 @@ struct Group {
     scatter_movers: Vec<u32>,
     /// Vehicles awaiting Deploy retry after Some(false); never holds infantry.
     deploy_retry: Vec<u32>,
+    /// Success (49) latch; weight feedback fires once on release / cleanup.
+    succeeded: bool,
+    /// When false, drop skips AITrigger weight (ChangeTeam handoff).
+    weight_on_drop: bool,
+    /// Recruiter / mission birth sequence for TotalAITeamCap eviction age.
+    born_seq: u32,
 }
 
 /// Live TeamType script instances keyed by group id (`0` reserved = none).
@@ -205,6 +250,8 @@ pub(super) struct Teams {
     teams: HashMap<String, TeamScriptRef>,
     /// TeamTypes list order for ChangeTeam (18) operands — not HashMap walk order.
     team_order: Vec<String>,
+    /// Live non-done group counts by dense TeamType index (capacity reused).
+    active_by_team: Vec<u32>,
     waypoints: HashMap<u32, (i32, i32)>,
     groups: BTreeMap<u32, Group>,
     unit_group: HashMap<u32, u32>,
@@ -212,8 +259,33 @@ pub(super) struct Teams {
     /// Reused across ticks / in-frame steps to avoid per-step Vec allocs.
     scratch_ids: Vec<u32>,
     scratch_members: Vec<u32>,
+    /// Scratch house slots for one-pass superweapon gate sync.
+    scratch_houses: Vec<u32>,
     /// One mission-wide MT19937 stream for scripted scatter picks (not per group).
     rng: super::script_rng::ScriptRng,
+    /// Units eligible for TruckLoad / TruckUnload imagery (TRUCKA/TRUCKB ids).
+    /// Outer layer fills via [`Teams::mark_truck_eligible`] / Mission::mark_script_trucks.
+    truck_eligible: HashSet<u32>,
+    /// Campaign supply-truck loaded imagery flag (opcodes 44/45).
+    truck_loaded: HashSet<u32>,
+    /// Building AbilityProfile marks for facility enter (60–63).
+    facility_marks: HashMap<u32, orders::FacilityMark>,
+    /// Detached grind / absorb seeks completed across ticks.
+    facility_seeks: Vec<orders::FacilitySeek>,
+    /// Houses that ran BeginProduction (29); pop index keys.
+    production_houses: BTreeSet<u32>,
+    /// Iron Curtain charge gates by house pop index.
+    iron_gates: HashMap<u32, powers::SuperGate>,
+    /// ChronoSphere charge gates by house pop index.
+    chrono_gates: HashMap<u32, powers::SuperGate>,
+    /// Unit id → exclusive end tick for script iron protection.
+    iron_until: HashMap<u32, u32>,
+    /// IronCurtainDuration ticks (CombatDamage); 0 → default 750.
+    iron_frames: u32,
+    /// FireSale (30) house names queued for Mission → WorldEffect.
+    pending_fire_sales: Vec<String>,
+    /// TeamType outcomes (Success latch / natural end / DestroyTeam) for AITrigger weights.
+    pending_outcomes: Vec<(String, bool)>,
 }
 
 impl Teams {
@@ -222,18 +294,75 @@ impl Teams {
         let waypoints = read_waypoints(&index);
         let (scripts, script_ids) = read_scripts(&index);
         let (teams, team_order) = read_team_scripts(&index, &script_ids);
+        let active_by_team = vec![0u32; team_order.len()];
         Self {
             scripts,
             teams,
             team_order,
+            active_by_team,
             waypoints,
             groups: BTreeMap::new(),
             unit_group: HashMap::new(),
             next_group: 1,
             scratch_ids: Vec::new(),
             scratch_members: Vec::new(),
+            scratch_houses: Vec::new(),
             rng: super::script_rng::ScriptRng::new(0),
+            truck_eligible: HashSet::new(),
+            truck_loaded: HashSet::new(),
+            facility_marks: HashMap::new(),
+            facility_seeks: Vec::new(),
+            production_houses: BTreeSet::new(),
+            iron_gates: HashMap::new(),
+            chrono_gates: HashMap::new(),
+            iron_until: HashMap::new(),
+            iron_frames: 750,
+            pending_fire_sales: Vec::new(),
+            pending_outcomes: Vec::new(),
         }
+    }
+
+    /// Drain TeamType success/failure rows for AITrigger weight feedback.
+    /// Appends into `out` (capacity reused by the caller) then clears the pending buffer.
+    pub(in crate::mission) fn drain_team_outcomes(&mut self, out: &mut Vec<(String, bool)>) {
+        out.append(&mut self.pending_outcomes);
+    }
+
+    /// Drain TeamType success/failure rows for AITrigger weight feedback.
+    pub(in crate::mission) fn take_team_outcomes(&mut self) -> Vec<(String, bool)> {
+        std::mem::take(&mut self.pending_outcomes)
+    }
+
+    /// Dense TeamTypes list order (parallel to [`Self::active_counts`]).
+    pub(super) fn team_order(&self) -> &[String] {
+        &self.team_order
+    }
+
+    /// Live non-done group counts by dense TeamType index.
+    pub(super) fn active_counts(&self) -> &[u32] {
+        &self.active_by_team
+    }
+
+    fn push_team_outcome(&mut self, team: String, succeeded: bool) {
+        if team.is_empty() || is_none(&team) {
+            return;
+        }
+        if self.pending_outcomes.len() < 64 {
+            self.pending_outcomes.push((team, succeeded));
+        }
+    }
+
+    /// Mark campaign trucks eligible for opcodes 44/45.
+    /// Outer mission layer supplies TRUCKA/TRUCKB ids until a type catalog lands.
+    pub(super) fn mark_truck_eligible(&mut self, ids: &[u32]) {
+        for &id in ids {
+            self.truck_eligible.insert(id);
+        }
+    }
+
+    /// Whether campaign truck `id` currently uses the loaded imagery flag.
+    pub(super) fn truck_is_loaded(&self, id: u32) -> bool {
+        self.truck_loaded.contains(&id)
     }
 
     /// Reset the campaign script RNG once per mission load / replay.
@@ -252,6 +381,7 @@ impl Teams {
         let Some(team) = self.teams.get(&key) else {
             return 0;
         };
+        let team_idx = team.idx;
         let Some(script) = team.script else {
             return 0;
         };
@@ -274,6 +404,7 @@ impl Teams {
             id,
             Group {
                 team: key,
+                team_idx,
                 side,
                 script,
                 index: 0,
@@ -285,8 +416,25 @@ impl Teams {
                 snap_passengers: Vec::new(),
                 scatter_movers: Vec::new(),
                 deploy_retry: Vec::new(),
+                succeeded: false,
+                weight_on_drop: true,
+                born_seq: 0,
             },
         );
+        if let Some(slot) = self.active_by_team.get_mut(team_idx as usize) {
+            *slot = slot.saturating_add(1);
+        }
+        id
+    }
+
+    /// Like [`Self::start`], stamping `born_seq` for AI team-cap eviction age.
+    pub(super) fn start_with_born(&mut self, team_id: &str, side: u8, born_seq: u32) -> u32 {
+        let id = self.start(team_id, side);
+        if id != 0 {
+            if let Some(g) = self.groups.get_mut(&id) {
+                g.born_seq = born_seq;
+            }
+        }
         id
     }
 
@@ -321,15 +469,42 @@ impl Teams {
     }
 
     /// Active (non-done) instances for this TeamType, not ScriptType.
+    /// Uses the dense TeamType index — no per-call group scan.
+    /// Exact key hit skips normalize when the caller already passes a catalog key.
     pub(super) fn active_count(&self, team_id: &str) -> usize {
+        if let Some(team) = self.teams.get(team_id) {
+            return self
+                .active_by_team
+                .get(team.idx as usize)
+                .copied()
+                .unwrap_or(0) as usize;
+        }
         let key = normalize(team_id);
         if key.is_empty() || is_none(&key) {
             return 0;
         }
-        self.groups
-            .values()
-            .filter(|g| !g.done && g.team == key)
-            .count()
+        let Some(team) = self.teams.get(&key) else {
+            return 0;
+        };
+        self.active_by_team
+            .get(team.idx as usize)
+            .copied()
+            .unwrap_or(0) as usize
+    }
+
+    /// Rebuild dense active counts from live groups (call once per recruit pass).
+    pub(super) fn rebuild_active_counts(&mut self) {
+        for c in &mut self.active_by_team {
+            *c = 0;
+        }
+        for g in self.groups.values() {
+            if g.done {
+                continue;
+            }
+            if let Some(c) = self.active_by_team.get_mut(g.team_idx as usize) {
+                *c = c.saturating_add(1);
+            }
+        }
     }
 
     /// Current-group membership for flash action 104: non-done groups of `team_id`,
@@ -355,6 +530,62 @@ impl Teams {
         ids
     }
 
+    /// Oldest live group admitted by `admit(team_key)`.
+    /// Returns `(group_id, born_seq, team_key)`; `born_seq` falls back to group id.
+    pub(super) fn oldest_live_group(
+        &self,
+        mut admit: impl FnMut(&str) -> bool,
+    ) -> Option<(u32, u32, &str)> {
+        let mut best: Option<(u32, u32, &str)> = None;
+        for (&gid, g) in &self.groups {
+            if g.done || !admit(&g.team) {
+                continue;
+            }
+            let born = if g.born_seq == 0 { gid } else { g.born_seq };
+            best = Some(match best {
+                Some((bg, bb, bt)) if bb < born || (bb == born && bg < gid) => (bg, bb, bt),
+                _ => (gid, born, g.team.as_str()),
+            });
+        }
+        best
+    }
+
+    /// Release one script instance (TotalAITeamCap defense eviction).
+    /// Records Success-latch weight outcome when `weight_on_drop`.
+    pub(super) fn release_group(&mut self, group: u32, battle: &mut Battle) -> bool {
+        if group == 0 {
+            return false;
+        }
+        let Some(g) = self.groups.remove(&group) else {
+            return false;
+        };
+        if g.weight_on_drop {
+            self.push_team_outcome(g.team.clone(), g.succeeded);
+        }
+        if !g.done {
+            if let Some(c) = self.active_by_team.get_mut(g.team_idx as usize) {
+                *c = c.saturating_sub(1);
+            }
+        }
+        if !g.members.is_empty() {
+            self.scratch_members.clear();
+            for &uid in &g.members {
+                if self.unit_group.get(&uid) == Some(&group) {
+                    self.scratch_members.push(uid);
+                }
+            }
+            if !self.scratch_members.is_empty() {
+                let members = std::mem::take(&mut self.scratch_members);
+                battle.script_stop(g.side, &members);
+                for &uid in &members {
+                    self.unit_group.remove(&uid);
+                }
+                self.scratch_members = members;
+            }
+        }
+        true
+    }
+
     /// DestroyTeam: stop scripts for members still on this TeamType's groups,
     /// clear bidirectional indices, leave living units on the map.
     pub(super) fn release_team(&mut self, team_id: &str, battle: &mut Battle) {
@@ -373,6 +604,15 @@ impl Teams {
             let Some(g) = self.groups.remove(&gid) else {
                 continue;
             };
+            // DestroyTeam / forced release: one weight row per instance (Success latch).
+            if g.weight_on_drop {
+                self.push_team_outcome(g.team.clone(), g.succeeded);
+            }
+            if !g.done {
+                if let Some(c) = self.active_by_team.get_mut(g.team_idx as usize) {
+                    *c = c.saturating_sub(1);
+                }
+            }
             if !g.members.is_empty() {
                 // Only members still indexed to this group (not player/other team).
                 self.scratch_members.clear();
@@ -456,6 +696,7 @@ impl Teams {
             player_keys: &empty_keys,
             ally_keys: &empty_keys,
             deploy: None,
+            support: None,
         };
         self.tick_with_targets(battle, locals, &empty, &mut fx);
     }
@@ -468,6 +709,8 @@ impl Teams {
         fx: &mut ScriptFx<'_>,
     ) {
         self.prune_members(battle);
+        self.tick_iron_pulse(battle);
+        self.tick_facility_seeks(battle);
         self.scratch_ids.clear();
         self.scratch_ids.extend(self.groups.keys().copied());
         let ids = std::mem::take(&mut self.scratch_ids);
@@ -482,7 +725,23 @@ impl Teams {
             }
         }
         self.scratch_ids = ids;
-        self.groups.retain(|_, g| !g.done && !g.members.is_empty());
+        // Natural script end / emptied roster: one AITrigger weight row per instance.
+        self.scratch_ids.clear();
+        for (&gid, g) in &self.groups {
+            if g.done || g.members.is_empty() {
+                self.scratch_ids.push(gid);
+            }
+        }
+        let doomed = std::mem::take(&mut self.scratch_ids);
+        for &gid in &doomed {
+            if let Some(g) = self.groups.remove(&gid) {
+                if g.weight_on_drop {
+                    self.push_team_outcome(g.team, g.succeeded);
+                }
+            }
+        }
+        self.scratch_ids = doomed;
+        self.scratch_ids.clear();
         self.unit_group
             .retain(|_, gid| self.groups.contains_key(gid));
     }
@@ -507,6 +766,8 @@ impl Teams {
         }
         let drop_units = std::mem::take(&mut self.scratch_ids);
         for &id in &drop_units {
+            self.truck_eligible.remove(&id);
+            self.truck_loaded.remove(&id);
             if let Some(gid) = self.unit_group.remove(&id) {
                 if let Some(g) = self.groups.get_mut(&gid) {
                     g.members.retain(|&m| m != id);
@@ -821,6 +1082,26 @@ impl Teams {
                 }
                 return false;
             }
+            Phase::WaitingFull => {
+                // Member disappearance ends the team (no empty spin on a hollow roster).
+                if !self.load_bound_members(group_id) {
+                    if let Some(g) = self.groups.get_mut(&group_id) {
+                        g.done = true;
+                    }
+                    return false;
+                }
+                let members = std::mem::take(&mut self.scratch_members);
+                let waiting = battle.script_any_transport_vacancies(&members);
+                self.scratch_members = members;
+                if waiting {
+                    return false;
+                }
+                if let Some(g) = self.groups.get_mut(&group_id) {
+                    g.index = index.saturating_add(1);
+                    g.phase = Phase::Ready;
+                }
+                return true;
+            }
             Phase::Turning => {
                 if !self.load_bound_members(group_id) {
                     if let Some(g) = self.groups.get_mut(&group_id) {
@@ -870,6 +1151,23 @@ impl Teams {
                 // ChangeTeam WaitTicks(1): next tick enters Ready at line 0.
                 if let Some(g) = self.groups.get_mut(&group_id) {
                     g.index = 0;
+                    g.phase = Phase::Ready;
+                }
+                return true;
+            }
+            Phase::IronWaiting => {
+                // Re-enter Ready for the next team tick only (no same-tick spin).
+                if let Some(g) = self.groups.get_mut(&group_id) {
+                    g.phase = Phase::Ready;
+                }
+                return false;
+            }
+            Phase::ChronoPending { advance_at } => {
+                if battle.tick_count() < advance_at {
+                    return false;
+                }
+                if let Some(g) = self.groups.get_mut(&group_id) {
+                    g.index = index.saturating_add(1);
                     g.phase = Phase::Ready;
                 }
                 return true;
@@ -1066,12 +1364,53 @@ impl Teams {
                 }
                 true
             }
+            ACT_WAIT_FULL => {
+                // Vacancy poll: hold while any bound carrier still has seats.
+                if !self.load_bound_members(group_id) {
+                    if let Some(g) = self.groups.get_mut(&group_id) {
+                        g.done = true;
+                    }
+                    return false;
+                }
+                let members = std::mem::take(&mut self.scratch_members);
+                let waiting = battle.script_any_transport_vacancies(&members);
+                self.scratch_members = members;
+                if waiting {
+                    if let Some(g) = self.groups.get_mut(&group_id) {
+                        g.phase = Phase::WaitingFull;
+                    }
+                    return false;
+                }
+                if let Some(g) = self.groups.get_mut(&group_id) {
+                    g.index = index.saturating_add(1);
+                    g.phase = Phase::Ready;
+                }
+                true
+            }
+            ACT_TRUCK_LOAD => {
+                self.apply_truck_flag(group_id, battle, true);
+                if let Some(g) = self.groups.get_mut(&group_id) {
+                    g.index = index.saturating_add(1);
+                    g.phase = Phase::Ready;
+                }
+                true
+            }
+            ACT_TRUCK_UNLOAD => {
+                self.apply_truck_flag(group_id, battle, false);
+                if let Some(g) = self.groups.get_mut(&group_id) {
+                    g.index = index.saturating_add(1);
+                    g.phase = Phase::Ready;
+                }
+                true
+            }
             ACT_DELETE_TEAM => {
                 if self.load_bound_members(group_id) {
                     let members = std::mem::take(&mut self.scratch_members);
                     battle.script_delete(side, &members);
                     for &uid in &members {
                         self.unit_group.remove(&uid);
+                        self.truck_eligible.remove(&uid);
+                        self.truck_loaded.remove(&uid);
                     }
                     self.scratch_members = members;
                 }
@@ -1081,10 +1420,11 @@ impl Teams {
                 }
                 false
             }
-            // Success advances the script cursor. AI-trigger success weighting /
-            // result publication is not wired into the campaign result system.
+            // Success: latch aiSucceeded; weight feedback on release / cleanup.
+            // Mission drains via `take_team_outcomes` → `record_team_outcome`.
             ACT_SUCCESS => {
                 if let Some(g) = self.groups.get_mut(&group_id) {
+                    g.succeeded = true;
                     g.index = index.saturating_add(1);
                     g.phase = Phase::Ready;
                 }
@@ -1193,6 +1533,62 @@ impl Teams {
                 }
                 true
             }
+            ACT_FOLLOW_FRIENDLIES | ACT_SCOUT => {
+                // Per-member destinations (native Follow/Scout MoveTask per unit).
+                if !self.load_members(group_id) {
+                    if let Some(g) = self.groups.get_mut(&group_id) {
+                        g.done = true;
+                    }
+                    return false;
+                }
+                let members = std::mem::take(&mut self.scratch_members);
+                let owners = if action.kind == ACT_FOLLOW_FRIENDLIES {
+                    Some(&*fx.owner_by_unit)
+                } else {
+                    None
+                };
+                let mut any = false;
+                let mut anchor = (0i32, 0i32);
+                for &id in &members {
+                    let one = [id];
+                    let dest = objectives::choose_with_owners(
+                        battle,
+                        side,
+                        &one,
+                        action.kind,
+                        action.param,
+                        &self.waypoints,
+                        ordinals,
+                        owners,
+                    )
+                    .map(|(_, x, y)| (x, y));
+                    if let Some((x, y)) = dest {
+                        battle.script_move(side, &[id], x, y);
+                        if !any {
+                            anchor = (x, y);
+                        }
+                        any = true;
+                    }
+                }
+                self.scratch_members = members;
+                if any {
+                    if let Some(g) = self.groups.get_mut(&group_id) {
+                        g.phase = Phase::Moving {
+                            x: anchor.0,
+                            y: anchor.1,
+                            waited: 0,
+                            issued: true,
+                        };
+                    }
+                    false
+                } else {
+                    if let Some(g) = self.groups.get_mut(&group_id) {
+                        g.index = index.saturating_add(1);
+                        g.phase = Phase::Ready;
+                    }
+                    true
+                }
+            }
             ACT_MOVE_ENEMY_BUILDING
             | ACT_GATHER_ENEMY
             | ACT_GATHER_BASE
@@ -1204,7 +1600,7 @@ impl Teams {
                     return false;
                 }
                 let members = std::mem::take(&mut self.scratch_members);
-                let dest = objectives::choose(
+                let dest = objectives::choose_with_owners(
                     battle,
                     side,
                     &members,
@@ -1212,6 +1608,7 @@ impl Teams {
                     action.param,
                     &self.waypoints,
                     ordinals,
+                    None,
                 )
                 .map(|(_, x, y)| (x, y));
                 self.scratch_members = members;
@@ -1228,7 +1625,6 @@ impl Teams {
                         true
                     }
                     None => {
-                        // Missing building: advance without inventing a target.
                         if let Some(g) = self.groups.get_mut(&group_id) {
                             g.index = index.saturating_add(1);
                             g.phase = Phase::Ready;
@@ -1241,6 +1637,139 @@ impl Teams {
                 self.apply_enter_nearest(group_id, battle, side, fx);
                 false
             }
+            ACT_ENTER_GRINDER
+            | ACT_ENTER_TANK_BUNKER
+            | ACT_ENTER_BIO_REACTOR
+            | ACT_ENTER_BATTLE_BUNKER => {
+                self.apply_facility_enter(group_id, battle, side, action.kind, fx);
+                false
+            }
+            ACT_IDLE_ANIM => {
+                if self.load_bound_members(group_id) {
+                    let members = std::mem::take(&mut self.scratch_members);
+                    battle.script_idle_anim(side, &members);
+                    self.scratch_members = members;
+                }
+                if let Some(g) = self.groups.get_mut(&group_id) {
+                    g.index = index.saturating_add(1);
+                    g.phase = Phase::Ready;
+                }
+                true
+            }
+            ACT_MOVE_TO_SHROUD => {
+                // Team-wide shroud escape: every survivor gets its own boundary cell.
+                if !self.load_bound_members(group_id) {
+                    if let Some(g) = self.groups.get_mut(&group_id) {
+                        g.done = true;
+                    }
+                    return false;
+                }
+                let members = std::mem::take(&mut self.scratch_members);
+                let mut any = false;
+                let mut anchor = (0i32, 0i32);
+                for &id in &members {
+                    if let Some((x, y)) = battle.script_shroud_escape(id) {
+                        battle.script_move(side, &[id], x, y);
+                        if !any {
+                            anchor = (x, y);
+                        }
+                        any = true;
+                    }
+                }
+                self.scratch_members = members;
+                if any {
+                    if let Some(g) = self.groups.get_mut(&group_id) {
+                        g.phase = Phase::Moving {
+                            x: anchor.0,
+                            y: anchor.1,
+                            waited: 0,
+                            issued: true,
+                        };
+                    }
+                    false
+                } else {
+                    if let Some(g) = self.groups.get_mut(&group_id) {
+                        g.index = index.saturating_add(1);
+                        g.phase = Phase::Ready;
+                    }
+                    true
+                }
+            }
+            ACT_PLAY_SPEECH => {
+                // Leader-once indexed speech cue (DialogList index as value).
+                fx.push_cue(19, action.param.max(0).to_string(), None, None);
+                if let Some(g) = self.groups.get_mut(&group_id) {
+                    g.index = index.saturating_add(1);
+                    g.phase = Phase::Ready;
+                }
+                true
+            }
+            ACT_PLAY_SOUND => {
+                let cell = if self.load_bound_members(group_id) {
+                    let members = std::mem::take(&mut self.scratch_members);
+                    let cell = first_living_cell(battle, &members);
+                    self.scratch_members = members;
+                    cell
+                } else {
+                    None
+                };
+                let (x, y) = match cell {
+                    Some((x, y)) => (Some(x), Some(y)),
+                    None => (None, None),
+                };
+                fx.push_cue(99, action.param.max(0).to_string(), x, y);
+                if let Some(g) = self.groups.get_mut(&group_id) {
+                    g.index = index.saturating_add(1);
+                    g.phase = Phase::Ready;
+                }
+                true
+            }
+            ACT_FIRE_SALE => {
+                // Leader-once: queue house FireSale for Mission → WorldEffect.
+                if let Some(h) = self.leader_house_name(group_id, fx) {
+                    if self.pending_fire_sales.len() < 32
+                        && !self.pending_fire_sales.iter().any(|n| n == &h)
+                    {
+                        self.pending_fire_sales.push(h);
+                    }
+                }
+                if let Some(g) = self.groups.get_mut(&group_id) {
+                    g.index = index.saturating_add(1);
+                    g.phase = Phase::Ready;
+                }
+                true
+            }
+            ACT_PLAY_ANIM => {
+                let cell = if self.load_bound_members(group_id) {
+                    let members = std::mem::take(&mut self.scratch_members);
+                    let cell = first_living_cell(battle, &members);
+                    self.scratch_members = members;
+                    cell
+                } else {
+                    None
+                };
+                let (x, y) = match cell {
+                    Some((x, y)) => (Some(x), Some(y)),
+                    None => (None, None),
+                };
+                fx.push_cue(41, action.param.max(0).to_string(), x, y);
+                if let Some(g) = self.groups.get_mut(&group_id) {
+                    g.index = index.saturating_add(1);
+                    g.phase = Phase::Ready;
+                }
+                true
+            }
+            ACT_BEGIN_PRODUCTION => self.apply_begin_production(group_id, fx),
+            ACT_IRON_CURTAIN => self.apply_iron_curtain(group_id, battle, side, fx),
+            ACT_CHRONO_ATTACK_BUILDING | ACT_CHRONO_ATTACK => self.apply_chrono(
+                group_id,
+                battle,
+                side,
+                action.kind,
+                action.param,
+                ordinals,
+                fx,
+            ),
             _ => {
                 if let Some(g) = self.groups.get_mut(&group_id) {
                     g.index = index.saturating_add(1);
@@ -1778,8 +2307,15 @@ impl Teams {
             self.unit_group.remove(&uid);
         }
         if let Some(g) = self.groups.get_mut(&group_id) {
+            if !g.done {
+                if let Some(c) = self.active_by_team.get_mut(g.team_idx as usize) {
+                    *c = c.saturating_sub(1);
+                }
+            }
             g.members.clear();
             g.done = true;
+            // ChangeTeam handoff is not an AITrigger success/failure event.
+            g.weight_on_drop = false;
             g.phase = Phase::LineHold;
             g.snap_carriers.clear();
             g.snap_passengers.clear();
@@ -1798,10 +2334,12 @@ impl Teams {
         for &uid in &members {
             self.unit_group.insert(uid, new_id);
         }
+        let team_idx = team_ref.idx;
         self.groups.insert(
             new_id,
             Group {
                 team: team_key,
+                team_idx,
                 side,
                 script,
                 index: 0,
@@ -1813,8 +2351,14 @@ impl Teams {
                 snap_passengers: Vec::new(),
                 scatter_movers: Vec::new(),
                 deploy_retry: Vec::new(),
+                succeeded: false,
+                weight_on_drop: true,
+                born_seq: 0,
             },
         );
+        if let Some(c) = self.active_by_team.get_mut(team_idx as usize) {
+            *c = c.saturating_add(1);
+        }
         self.scratch_members.clear();
     }
 
@@ -1874,6 +2418,59 @@ impl Teams {
             g.snap_passengers = passengers;
             g.snap_passengers.clear();
         }
+    }
+
+    /// TruckLoad (45) / TruckUnload (44): flip loaded imagery for eligible living tanks.
+    ///
+    /// Eligibility is the explicit TRUCKA/TRUCKB id set from [`Self::mark_truck_eligible`].
+    fn apply_truck_flag(&mut self, group_id: u32, battle: &Battle, loaded: bool) {
+        if !self.load_bound_members(group_id) {
+            return;
+        }
+        let members = std::mem::take(&mut self.scratch_members);
+        let units = battle.units();
+        for &id in &members {
+            if !self.truck_eligible.contains(&id) {
+                continue;
+            }
+            let Ok(i) = units.binary_search_by_key(&id, |u| u.id) else {
+                continue;
+            };
+            let u = units[i];
+            if u.hp <= 0 || u.kind != KIND_TANK {
+                continue;
+            }
+            if loaded {
+                self.truck_loaded.insert(id);
+            } else {
+                self.truck_loaded.remove(&id);
+            }
+        }
+        self.scratch_members = members;
+    }
+
+    /// Resolve leader house name for FireSale (30).
+    fn leader_house_name(&self, group_id: u32, fx: &ScriptFx<'_>) -> Option<String> {
+        let slot = {
+            let g = self.groups.get(&group_id)?;
+            let mut found: Option<usize> = None;
+            for &id in &g.members {
+                if self.unit_group.get(&id) != Some(&group_id) {
+                    continue;
+                }
+                if let Some(&s) = fx.owner_by_unit.get(&id) {
+                    found = Some(s);
+                    break;
+                }
+            }
+            found?
+        };
+        for (name, &idx) in fx.house_pop_index {
+            if idx == slot {
+                return Some(name.clone());
+            }
+        }
+        None
     }
 }
 
@@ -1959,7 +2556,7 @@ fn first_cargo_owner_ok(
 /// tile origin). Infantry uses the same 1×1 cell-center formula.
 /// TODO(compat): terrain height (*104 tile height) and infantry subcell offsets
 /// are not modelled; replace when nativeRescueObjectCoords height/subcell land.
-fn rescue_center(battle: &Battle, u: &rera21_sim::battle::Unit) -> (i32, i32, i32) {
+pub(super) fn rescue_center(battle: &Battle, u: &rera21_sim::battle::Unit) -> (i32, i32, i32) {
     let (w, h) = if u.kind == KIND_BASE {
         battle.structure_size(u.id).unwrap_or((1, 1))
     } else {
@@ -1974,7 +2571,7 @@ fn rescue_center(battle: &Battle, u: &rera21_sim::battle::Unit) -> (i32, i32, i3
     (cx, cy, 0)
 }
 
-fn native_team_distance(from: (i32, i32, i32), to: (i32, i32, i32)) -> u32 {
+pub(super) fn native_team_distance(from: (i32, i32, i32), to: (i32, i32, i32)) -> u32 {
     let dx = i64::from(to.0).saturating_sub(i64::from(from.0));
     let dy = i64::from(to.1).saturating_sub(i64::from(from.1));
     let dz = i64::from(to.2).saturating_sub(i64::from(from.2));
@@ -2088,7 +2685,12 @@ fn quarry_matches(kind: u8, quarry: i32) -> bool {
     }
 }
 
-fn pick_quarry_target(battle: &Battle, side: u8, members: &[u32], quarry: i32) -> Option<u32> {
+pub(super) fn pick_quarry_target(
+    battle: &Battle,
+    side: u8,
+    members: &[u32],
+    quarry: i32,
+) -> Option<u32> {
     let foe = opposing_side(side)?;
     let (ox, oy) = team_anchor(battle, members);
     let mut best: Option<(i64, u32)> = None;
@@ -2256,8 +2858,9 @@ fn read_team_scripts(
         let full = entries
             .and_then(|entries| entry(entries, "Full"))
             .is_some_and(parse_bool_flag);
+        let idx = team_order.len() as u32;
         team_order.push(key.clone());
-        teams.insert(key, TeamScriptRef { script, full });
+        teams.insert(key, TeamScriptRef { idx, script, full });
     }
     (teams, team_order)
 }
@@ -3114,6 +3717,7 @@ mod tests {
                 player_keys: &player_keys,
                 ally_keys: &ally_keys,
                 deploy: None,
+            support: None,
             };
             run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
         };
@@ -3139,6 +3743,7 @@ mod tests {
                 player_keys: &player_keys,
                 ally_keys: &ally_keys,
                 deploy: None,
+            support: None,
             };
             run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
             assert!(teams.busy(1));
@@ -3156,6 +3761,7 @@ mod tests {
                 player_keys: &player_keys,
                 ally_keys: &ally_keys,
                 deploy: None,
+            support: None,
             };
             run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
         };
@@ -3209,6 +3815,7 @@ mod tests {
                 player_keys: &player_keys,
                 ally_keys: &ally_keys,
                 deploy: None,
+            support: None,
             };
             run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
         };
@@ -3230,6 +3837,7 @@ mod tests {
                 player_keys: &player_keys,
                 ally_keys: &ally_keys,
                 deploy: None,
+            support: None,
             };
             run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
             assert!(teams.busy(1), "script must stay bound");
@@ -3247,6 +3855,7 @@ mod tests {
                 player_keys: &player_keys,
                 ally_keys: &ally_keys,
                 deploy: None,
+            support: None,
             };
             run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
         };
@@ -3304,6 +3913,7 @@ mod tests {
                 player_keys: &player_keys,
                 ally_keys: &ally_keys,
                 deploy: None,
+            support: None,
             };
             run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
         };
@@ -3342,6 +3952,7 @@ mod tests {
                 player_keys: &player_keys,
                 ally_keys: &ally_keys,
                 deploy: None,
+            support: None,
             };
             run_fx(&mut teams2, &mut battle, &mut locals2, &mut fx);
         };
@@ -3396,6 +4007,7 @@ mod tests {
                 player_keys: &player_keys,
                 ally_keys: &ally_keys,
                 deploy: None,
+            support: None,
             };
             run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
         };
@@ -3444,6 +4056,7 @@ mod tests {
                 player_keys: &player_keys,
                 ally_keys: &ally_keys,
                 deploy: None,
+            support: None,
             };
             run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
         };
@@ -3470,6 +4083,7 @@ mod tests {
                 player_keys: &player_keys,
                 ally_keys: &ally_keys,
                 deploy: None,
+            support: None,
             };
             run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
         };
@@ -3533,6 +4147,7 @@ mod tests {
                 player_keys: &empty_keys,
                 ally_keys: &empty_keys,
                 deploy: None,
+            support: None,
             };
             run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
         };
@@ -3593,6 +4208,7 @@ mod tests {
                 player_keys: &empty_keys,
                 ally_keys: &empty_keys,
                 deploy: None,
+            support: None,
             };
             run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
         };
@@ -3654,6 +4270,7 @@ mod tests {
                 player_keys: &player_keys,
                 ally_keys: &ally_keys,
                 deploy: None,
+            support: None,
             };
             run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
         };
@@ -3735,6 +4352,7 @@ mod tests {
                 player_keys: &empty_keys,
                 ally_keys: &empty_keys,
                 deploy: None,
+            support: None,
             };
             run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
         }
@@ -3791,6 +4409,7 @@ mod tests {
                 player_keys: &empty_keys,
                 ally_keys: &empty_keys,
                 deploy: None,
+            support: None,
             };
             run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
         }
@@ -3810,6 +4429,7 @@ mod tests {
                 player_keys: &empty_keys,
                 ally_keys: &empty_keys,
                 deploy: None,
+            support: None,
             };
             run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
         }
@@ -3857,6 +4477,7 @@ mod tests {
                 player_keys: &empty_keys,
                 ally_keys: &empty_keys,
                 deploy: None,
+            support: None,
             };
             run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
         }
@@ -3919,6 +4540,7 @@ mod tests {
                 player_keys: &empty_keys,
                 ally_keys: &empty_keys,
                 deploy: None,
+            support: None,
             };
             run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
         }
@@ -3977,6 +4599,7 @@ mod tests {
                 player_keys: &empty_keys,
                 ally_keys: &empty_keys,
                 deploy: None,
+            support: None,
             };
             run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
         };
@@ -4037,6 +4660,7 @@ mod tests {
                 player_keys: &empty_keys,
                 ally_keys: &empty_keys,
                 deploy: None,
+            support: None,
             };
             run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
         }
@@ -4065,6 +4689,7 @@ mod tests {
                 player_keys: &empty_keys,
                 ally_keys: &empty_keys,
                 deploy: None,
+            support: None,
             };
             run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
         }
@@ -4075,6 +4700,7 @@ mod tests {
         );
 
         // Pure no-target: 60–63 must not be treated as 64.
+        // Miss waits one tick (facility enter / enter-nearest contract), then advances.
         let secs2 = sections(&[
             ("ScriptTypes", &[("0", "sc2")]),
             ("sc2", &[("0", "60,0"), ("1", "39,2")]),
@@ -4102,6 +4728,7 @@ mod tests {
                 player_keys: &empty_keys,
                 ally_keys: &empty_keys,
                 deploy: None,
+            support: None,
             };
             run_fx(&mut teams2, &mut b2, &mut locals2, &mut fx);
         }
@@ -4109,6 +4736,24 @@ mod tests {
             b2.garrison_target_of(7).is_none(),
             "action 60 must not enter nearest"
         );
+        assert!(teams2.busy(7), "no grinder target keeps member for wait");
+        b2.tick();
+        {
+            let mut fx = ScriptFx {
+                owner_by_unit: &mut owners2,
+                flashes: &mut flashes2,
+                cues: &mut cues2,
+                cue_seq: &mut cue_seq2,
+                tick: b2.tick_count(),
+                house_by_id: &empty_by_id,
+                house_pop_index: &empty_pop,
+                player_keys: &empty_keys,
+                ally_keys: &empty_keys,
+                deploy: None,
+            support: None,
+            };
+            run_fx(&mut teams2, &mut b2, &mut locals2, &mut fx);
+        }
         assert_eq!(locals2.get(&2), Some(&true));
     }
 
@@ -4151,6 +4796,7 @@ mod tests {
                 player_keys: &empty_keys,
                 ally_keys: &empty_keys,
                 deploy: None,
+            support: None,
             };
             run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
         }
@@ -4169,6 +4815,7 @@ mod tests {
                 player_keys: &empty_keys,
                 ally_keys: &empty_keys,
                 deploy: None,
+            support: None,
             };
             run_fx(&mut teams, &mut battle, &mut locals, &mut fx);
         }
@@ -5127,6 +5774,474 @@ mod tests {
                 .groups
                 .get(&group)
                 .is_none_or(|g| g.deploy_retry.is_empty())
+        );
+    }
+
+    #[test]
+    fn follow_moves_to_peer_and_advances_when_none() {
+        let secs = sections(&[
+            ("ScriptTypes", &[("0", "sc")]),
+            ("sc", &[("0", "10,0"), ("1", "39,7")]),
+            ("TeamTypes", &[("0", "tm")]),
+            ("tm", &[("Script", "sc")]),
+        ]);
+        let mut teams = Teams::new(&secs);
+        let group = teams.start("tm", SIDE_PLAYER);
+        let mut battle = campaign_battle(vec![
+            unit(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+            unit(2, SIDE_PLAYER, KIND_INFANTRY, 5, 0),
+        ]);
+        teams.attach(group, 1);
+        let mut locals = HashMap::new();
+        teams.tick(&mut battle, &mut locals);
+        assert!(
+            matches!(
+                teams.groups.get(&group).map(|g| &g.phase),
+                Some(Phase::Moving {
+                    x: 5,
+                    y: 0,
+                    ..
+                })
+            ),
+            "FollowFriendlies must target the living same-side peer cell"
+        );
+        // No-target: lone member advances past follow without inventing a cell.
+        let secs2 = sections(&[
+            ("ScriptTypes", &[("0", "sc")]),
+            ("sc", &[("0", "10,0"), ("1", "39,8")]),
+            ("TeamTypes", &[("0", "tm")]),
+            ("tm", &[("Script", "sc")]),
+        ]);
+        let mut teams2 = Teams::new(&secs2);
+        let g2 = teams2.start("tm", SIDE_PLAYER);
+        let mut battle2 = campaign_battle(vec![unit(9, SIDE_PLAYER, KIND_INFANTRY, 1, 1)]);
+        teams2.attach(g2, 9);
+        let mut locals2 = HashMap::new();
+        teams2.tick(&mut battle2, &mut locals2);
+        assert_eq!(
+            locals2.get(&8),
+            Some(&true),
+            "missing follow peer must advance, not empty-spin"
+        );
+    }
+
+    #[test]
+    fn wait_until_full_holds_then_continues_and_vanished_ends() {
+        let secs = sections(&[
+            ("ScriptTypes", &[("0", "sc")]),
+            ("sc", &[("0", "43,0"), ("1", "39,3")]),
+            ("TeamTypes", &[("0", "tm")]),
+            ("tm", &[("Script", "sc")]),
+        ]);
+        let mut teams = Teams::new(&secs);
+        let group = teams.start("tm", SIDE_PLAYER);
+        let mut battle = campaign_battle(vec![
+            unit(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+            unit(2, SIDE_PLAYER, KIND_INFANTRY, 1, 0),
+            unit(10, SIDE_PLAYER, KIND_TANK, 3, 0),
+        ]);
+        assert!(battle.configure_lift(1, 0, 1, 1));
+        assert!(battle.configure_lift(2, 0, 1, 1));
+        assert!(battle.configure_lift(10, 2, 1, 1));
+        teams.attach(group, 1);
+        teams.attach(group, 2);
+        teams.attach(group, 10);
+        let mut locals = HashMap::new();
+        teams.tick(&mut battle, &mut locals);
+        assert!(
+            matches!(
+                teams.groups.get(&group).map(|g| g.phase),
+                Some(Phase::WaitingFull)
+            ),
+            "vacancies must hold WaitUntilFullyLoaded"
+        );
+        assert!(locals.get(&3).is_none(), "must not advance while seats remain");
+        // Fill the carrier; next tick must continue.
+        assert!(battle.script_load(SIDE_PLAYER, &[1, 2, 10], true));
+        teams.tick(&mut battle, &mut locals);
+        assert_eq!(
+            locals.get(&3),
+            Some(&true),
+            "full load must release the wait and continue"
+        );
+
+        // Vanished members while waiting: team ends, no empty spin.
+        let mut teams2 = Teams::new(&secs);
+        let g2 = teams2.start("tm", SIDE_PLAYER);
+        let mut battle2 = campaign_battle(vec![unit(10, SIDE_PLAYER, KIND_TANK, 0, 0)]);
+        assert!(battle2.configure_lift(10, 1, 1, 1));
+        teams2.attach(g2, 10);
+        let mut locals2 = HashMap::new();
+        teams2.tick(&mut battle2, &mut locals2);
+        assert!(matches!(
+            teams2.groups.get(&g2).map(|g| g.phase),
+            Some(Phase::WaitingFull)
+        ));
+        // Kill the only member → prune ends the group.
+        battle2.scenario_destroy(&[10]);
+        teams2.tick(&mut battle2, &mut locals2);
+        assert!(
+            !teams2.groups.contains_key(&g2),
+            "member disappearance must end WaitingFull, not spin"
+        );
+        assert!(locals2.get(&3).is_none());
+    }
+
+    #[test]
+    fn truck_load_unload_eligible_only_and_advances() {
+        let secs = sections(&[
+            ("ScriptTypes", &[("0", "sc")]),
+            (
+                "sc",
+                &[("0", "45,0"), ("1", "44,0"), ("2", "39,9")],
+            ),
+            ("TeamTypes", &[("0", "tm")]),
+            ("tm", &[("Script", "sc")]),
+        ]);
+        let mut teams = Teams::new(&secs);
+        let group = teams.start("tm", SIDE_PLAYER);
+        let mut battle = campaign_battle(vec![
+            unit(1, SIDE_PLAYER, KIND_TANK, 0, 0),
+            unit(2, SIDE_PLAYER, KIND_TANK, 1, 0),
+            unit(3, SIDE_PLAYER, KIND_INFANTRY, 2, 0),
+        ]);
+        teams.mark_truck_eligible(&[1]);
+        teams.attach(group, 1);
+        teams.attach(group, 2);
+        teams.attach(group, 3);
+        let mut locals = HashMap::new();
+        // First tick: TruckLoad then TruckUnload then SetLocal — all immediate.
+        teams.tick(&mut battle, &mut locals);
+        assert!(
+            !teams.truck_is_loaded(1),
+            "load then unload on the same tick leaves imagery cleared"
+        );
+        assert!(
+            !teams.truck_is_loaded(2),
+            "non-eligible tank must not flip"
+        );
+        assert_eq!(locals.get(&9), Some(&true), "truck opcodes must advance");
+
+        // Isolated load without a following unload.
+        let secs2 = sections(&[
+            ("ScriptTypes", &[("0", "sc")]),
+            ("sc", &[("0", "45,0"), ("1", "39,4")]),
+            ("TeamTypes", &[("0", "tm")]),
+            ("tm", &[("Script", "sc")]),
+        ]);
+        let mut teams2 = Teams::new(&secs2);
+        let g2 = teams2.start("tm", SIDE_PLAYER);
+        let mut battle2 = campaign_battle(vec![unit(7, SIDE_PLAYER, KIND_TANK, 0, 0)]);
+        teams2.mark_truck_eligible(&[7]);
+        teams2.attach(g2, 7);
+        let mut locals2 = HashMap::new();
+        teams2.tick(&mut battle2, &mut locals2);
+        assert!(teams2.truck_is_loaded(7));
+        assert_eq!(locals2.get(&4), Some(&true));
+    }
+
+    #[test]
+    fn scout_moves_to_enemy_building_or_skips_when_missing() {
+        let secs = sections(&[
+            ("ScriptTypes", &[("0", "sc")]),
+            ("sc", &[("0", "48,0"), ("1", "39,6")]),
+            ("TeamTypes", &[("0", "tm")]),
+            ("tm", &[("Script", "sc")]),
+        ]);
+        let mut teams = Teams::new(&secs);
+        let group = teams.start("tm", SIDE_PLAYER);
+        let mut battle = campaign_battle(vec![
+            unit(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+            unit(20, SIDE_ENEMY, KIND_BASE, 6, 2),
+            unit(21, SIDE_ENEMY, KIND_INFANTRY, 2, 0),
+        ]);
+        teams.attach(group, 1);
+        let mut locals = HashMap::new();
+        teams.tick(&mut battle, &mut locals);
+        assert!(
+            matches!(
+                teams.groups.get(&group).map(|g| &g.phase),
+                Some(Phase::Moving {
+                    x: 6,
+                    y: 2,
+                    ..
+                })
+            ),
+            "Scout must move toward the nearest enemy building"
+        );
+
+        let mut teams2 = Teams::new(&secs);
+        let g2 = teams2.start("tm", SIDE_PLAYER);
+        let mut battle2 = campaign_battle(vec![unit(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0)]);
+        teams2.attach(g2, 1);
+        let mut locals2 = HashMap::new();
+        teams2.tick(&mut battle2, &mut locals2);
+        assert_eq!(
+            locals2.get(&6),
+            Some(&true),
+            "Scout with no enemy building advances without inventing a target"
+        );
+    }
+
+    #[test]
+    fn begin_production_registers_house_and_advances() {
+        let secs = sections(&[
+            ("ScriptTypes", &[("0", "sc")]),
+            ("sc", &[("0", "29,0"), ("1", "39,1")]),
+            ("TeamTypes", &[("0", "tm")]),
+            ("tm", &[("Script", "sc")]),
+        ]);
+        let mut teams = Teams::new(&secs);
+        let group = teams.start("tm", SIDE_ENEMY);
+        let mut battle = campaign_battle(vec![unit(1, SIDE_ENEMY, KIND_INFANTRY, 0, 0)]);
+        teams.attach(group, 1);
+        let mut locals = HashMap::new();
+        let empty = HashMap::new();
+        let empty_by_id = HashMap::new();
+        let empty_pop = HashMap::new();
+        let empty_keys = HashSet::new();
+        let mut owner = HashMap::new();
+        owner.insert(1, 3usize);
+        let mut flashes = super::super::flashes::Flashes::new();
+        let mut cues = Vec::new();
+        let mut cue_seq = 0u32;
+        let mut fx = ScriptFx {
+            owner_by_unit: &mut owner,
+            flashes: &mut flashes,
+            cues: &mut cues,
+            cue_seq: &mut cue_seq,
+            tick: 0,
+            house_by_id: &empty_by_id,
+            house_pop_index: &empty_pop,
+            player_keys: &empty_keys,
+            ally_keys: &empty_keys,
+            deploy: None,
+            support: None,
+        };
+        teams.tick_with_targets(&mut battle, &mut locals, &empty, &mut fx);
+        assert!(teams.production_houses().contains(&3));
+        assert_eq!(locals.get(&1), Some(&true));
+    }
+
+    #[test]
+    fn iron_curtain_fires_when_gate_ready_and_pulses() {
+        let secs = sections(&[
+            ("ScriptTypes", &[("0", "sc")]),
+            ("sc", &[("0", "55,0"), ("1", "39,2")]),
+            ("TeamTypes", &[("0", "tm")]),
+            ("tm", &[("Script", "sc")]),
+        ]);
+        let mut teams = Teams::new(&secs);
+        teams.set_iron_frames(30);
+        teams.set_iron_gate(
+            1,
+            super::powers::SuperGate {
+                present: true,
+                ready: true,
+                nearly: false,
+            },
+        );
+        let group = teams.start("tm", SIDE_PLAYER);
+        let mut battle = campaign_battle(vec![unit(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0)]);
+        teams.attach(group, 1);
+        let mut locals = HashMap::new();
+        let empty = HashMap::new();
+        let empty_by_id = HashMap::new();
+        let empty_pop = HashMap::new();
+        let empty_keys = HashSet::new();
+        let mut owner = HashMap::new();
+        owner.insert(1, 1usize);
+        let mut flashes = super::super::flashes::Flashes::new();
+        let mut cues = Vec::new();
+        let mut cue_seq = 0u32;
+        let mut fx = ScriptFx {
+            owner_by_unit: &mut owner,
+            flashes: &mut flashes,
+            cues: &mut cues,
+            cue_seq: &mut cue_seq,
+            tick: 0,
+            house_by_id: &empty_by_id,
+            house_pop_index: &empty_pop,
+            player_keys: &empty_keys,
+            ally_keys: &empty_keys,
+            deploy: None,
+            support: None,
+        };
+        teams.tick_with_targets(&mut battle, &mut locals, &empty, &mut fx);
+        assert!(teams.iron_protected(1, 0));
+        assert_eq!(locals.get(&2), Some(&true), "iron curtain advances after fire");
+        // Missing gate skips.
+        let mut teams2 = Teams::new(&secs);
+        let g2 = teams2.start("tm", SIDE_PLAYER);
+        let mut battle2 = campaign_battle(vec![unit(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0)]);
+        teams2.attach(g2, 1);
+        let mut locals2 = HashMap::new();
+        teams2.tick(&mut battle2, &mut locals2);
+        assert_eq!(locals2.get(&2), Some(&true), "missing iron gate skips");
+    }
+
+    #[test]
+    fn chrono_attack_without_support_refuses_teleport_substitute() {
+        let secs = sections(&[
+            ("ScriptTypes", &[("0", "sc")]),
+            ("sc", &[("0", "57,4"), ("1", "39,3")]),
+            ("TeamTypes", &[("0", "tm")]),
+            ("tm", &[("Script", "sc")]),
+        ]);
+        let mut teams = Teams::new(&secs);
+        teams.set_chrono_gate(
+            0,
+            super::powers::SuperGate {
+                present: true,
+                ready: true,
+                nearly: false,
+            },
+        );
+        let group = teams.start("tm", SIDE_PLAYER);
+        let mut battle = campaign_battle(vec![
+            unit(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+            unit(9, SIDE_ENEMY, KIND_INFANTRY, 20, 20),
+        ]);
+        teams.attach(group, 1);
+        let mut locals = HashMap::new();
+        let empty = HashMap::new();
+        let empty_by_id = HashMap::new();
+        let empty_pop = HashMap::new();
+        let empty_keys = HashSet::new();
+        let mut owner = HashMap::new();
+        owner.insert(1, 0usize);
+        let mut flashes = super::super::flashes::Flashes::new();
+        let mut cues = Vec::new();
+        let mut cue_seq = 0u32;
+        let mut fx = ScriptFx {
+            owner_by_unit: &mut owner,
+            flashes: &mut flashes,
+            cues: &mut cues,
+            cue_seq: &mut cue_seq,
+            tick: 0,
+            house_by_id: &empty_by_id,
+            house_pop_index: &empty_pop,
+            player_keys: &empty_keys,
+            ally_keys: &empty_keys,
+            deploy: None,
+            support: None,
+        };
+        teams.tick_with_targets(&mut battle, &mut locals, &empty, &mut fx);
+        assert_eq!(
+            locals.get(&3),
+            Some(&true),
+            "without Support chrono must advance without inventing a teleport"
+        );
+        let u = battle.units().iter().find(|u| u.id == 1).unwrap();
+        assert_eq!((u.x, u.y), (0, 0), "must not single-teleport members");
+        let _ = group;
+    }
+
+    #[test]
+    fn undistributed_idle_shroud_speech_sound_firesale_anim() {
+        let secs = sections(&[
+            ("ScriptTypes", &[("0", "sc")]),
+            (
+                "sc",
+                &[
+                    ("0", "13,0"),
+                    ("1", "22,0"),
+                    ("2", "24,3"),
+                    ("3", "25,4"),
+                    ("4", "30,0"),
+                    ("5", "51,7"),
+                    ("6", "39,9"),
+                ],
+            ),
+            ("TeamTypes", &[("0", "tm")]),
+            ("tm", &[("Script", "sc")]),
+        ]);
+        let mut teams = Teams::new(&secs);
+        let group = teams.start("tm", SIDE_ENEMY);
+        let mut battle = campaign_battle(vec![unit(1, SIDE_ENEMY, KIND_INFANTRY, 2, 2)]);
+        teams.attach(group, 1);
+        let mut locals = HashMap::new();
+        let empty = HashMap::new();
+        let empty_by_id: HashMap<i64, String> = HashMap::new();
+        let mut empty_pop = HashMap::new();
+        empty_pop.insert("Soviets".to_string(), 1usize);
+        let empty_keys = HashSet::new();
+        let mut owner = HashMap::new();
+        owner.insert(1, 1usize);
+        let mut flashes = super::super::flashes::Flashes::new();
+        let mut cues = Vec::new();
+        let mut cue_seq = 0u32;
+        let mut fx = ScriptFx {
+            owner_by_unit: &mut owner,
+            flashes: &mut flashes,
+            cues: &mut cues,
+            cue_seq: &mut cue_seq,
+            tick: 0,
+            house_by_id: &empty_by_id,
+            house_pop_index: &empty_pop,
+            player_keys: &empty_keys,
+            ally_keys: &empty_keys,
+            deploy: None,
+            support: None,
+        };
+        // Idle + speech/sound/firesale/anim may advance same tick; shroud starts Moving.
+        teams.tick_with_targets(&mut battle, &mut locals, &empty, &mut fx);
+        // Force idle so shroud wait completes on later ticks.
+        for _ in 0..8 {
+            if locals.contains_key(&9) {
+                break;
+            }
+            let _ = battle.script_stop(SIDE_ENEMY, &[1]);
+            fx.tick = battle.tick_count();
+            teams.tick_with_targets(&mut battle, &mut locals, &empty, &mut fx);
+            battle.tick();
+        }
+        assert!(
+            cues.iter().any(|c| c.kind == 19 && c.value == "3"),
+            "PlaySpeech must emit indexed speech cue"
+        );
+        assert!(
+            cues.iter().any(|c| c.kind == 99 && c.value == "4"),
+            "PlaySound must emit indexed sound cue"
+        );
+        assert!(
+            cues.iter().any(|c| c.kind == 41 && c.value == "7"),
+            "PlayAnimation must emit indexed anim cue"
+        );
+        assert_eq!(teams.take_fire_sales(), vec!["Soviets".to_string()]);
+        assert_eq!(locals.get(&9), Some(&true), "script 13/22/24/25/30/51 must complete");
+    }
+
+    #[test]
+    fn enter_grinder_via_script_line_consumes_adjacent() {
+        let secs = sections(&[
+            ("ScriptTypes", &[("0", "sc")]),
+            ("sc", &[("0", "60,0")]),
+            ("TeamTypes", &[("0", "tm")]),
+            ("tm", &[("Script", "sc")]),
+        ]);
+        let mut teams = Teams::new(&secs);
+        teams.mark_facility(
+            10,
+            super::orders::FacilityMark {
+                grinding: true,
+                ..super::orders::FacilityMark::default()
+            },
+        );
+        let group = teams.start("tm", SIDE_ENEMY);
+        let mut battle = campaign_battle(vec![
+            unit(1, SIDE_ENEMY, KIND_INFANTRY, 1, 0),
+            unit(10, SIDE_ENEMY, KIND_BASE, 2, 0),
+        ]);
+        assert!(battle.reserve_structure(10, 1, 1));
+        teams.attach(group, 1);
+        let mut locals = HashMap::new();
+        teams.tick(&mut battle, &mut locals);
+        teams.tick_facility_seeks(&mut battle);
+        assert!(
+            !battle.units().iter().any(|u| u.id == 1 && u.hp > 0)
+                || teams.facility_seeks.iter().any(|s| s.unit == 1),
+            "grinder must consume adjacent infantry or retain a seek"
         );
     }
 }

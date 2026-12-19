@@ -1,8 +1,9 @@
 //! Carrier wing sortie queue: launch, ammo via real shots, return, dock, reload, regen.
-//! Hangar is a compact queue — sortie from the front, dock appends at the rear.
-//! Zero-ammo head blocks later pads. Non-missile hangar uses one host-shared reload
-//! countdown (+1 ammo per elapsed cycle). Missile launchers stay in `rules::missiles`;
-//! this module only manages live hangar state.
+//! Hangar is a compact queue — sortie pops the front pad (takeoff frees a slot),
+//! dock appends at the rear (return reclaim). Zero-ammo head blocks later pads.
+//! Non-missile hangar uses one host-shared reload countdown (+1 ammo per cycle).
+//! Host loss starts crash descent on live craft (sim `begin_crash`); missile
+//! pause/tilt/raise live on craft via `begin_missile_stage`.
 
 use std::collections::{BTreeMap, HashMap, btree_map::Entry};
 
@@ -26,6 +27,8 @@ const RETURN_FORCE_RECOVER: u32 = 1800;
 pub(super) struct Wings {
     /// Living carriers keyed by host id (BTree for stable launch / scan order).
     carriers: BTreeMap<u32, Carrier>,
+    /// Craft mid crash descent after host loss; meta cleared when they die.
+    crashing: Vec<u32>,
     /// Test-only launch injection (combat `air_launches` remain the production path).
     #[cfg(test)]
     test_launches: Vec<AirLaunch>,
@@ -57,6 +60,8 @@ struct Airborne {
     launched: u32,
     returning: bool,
     last_refresh: u32,
+    /// True while pause/tilt/raise staging blocks Attack.
+    staging: bool,
 }
 
 impl Wings {
@@ -73,10 +78,11 @@ impl Wings {
         let has_launch = !battle.air_launches().is_empty() || !self.test_launches.is_empty();
         #[cfg(not(test))]
         let has_launch = !battle.air_launches().is_empty();
-        if !has_launch && self.carriers.is_empty() {
+        if !has_launch && self.carriers.is_empty() && self.crashing.is_empty() {
             return;
         }
 
+        self.reap_crashing(battle, meta);
         self.decay_cooldowns();
         self.reap_hosts(battle, meta);
 
@@ -144,18 +150,44 @@ impl Wings {
         }
     }
 
+    fn reap_crashing(&mut self, battle: &Battle, meta: &mut HashMap<u32, UnitMeta>) {
+        if self.crashing.is_empty() {
+            return;
+        }
+        let mut keep = Vec::new();
+        for id in self.crashing.drain(..) {
+            if unit_alive(battle, id) {
+                keep.push(id);
+            } else {
+                meta.remove(&id);
+            }
+        }
+        self.crashing = keep;
+    }
+
     fn reap_hosts(&mut self, battle: &mut Battle, meta: &mut HashMap<u32, UnitMeta>) {
         let mut drop_hosts = Vec::new();
         for (&host, carrier) in &self.carriers {
             if host_usable(battle, host) {
                 continue;
             }
+            // Mother-ship lost: airborne craft crash-descend; dock only if crash refused.
             let mut dock = Vec::new();
             for slot in &carrier.air[..carrier.air_len as usize] {
                 let craft = slot.craft;
-                if unit_alive(battle, craft) {
-                    dock.push(craft);
+                if !unit_alive(battle, craft) {
+                    meta.remove(&craft);
+                    continue;
                 }
+                if battle.is_crashing(craft) {
+                    self.crashing.push(craft);
+                    continue;
+                }
+                if battle.begin_crash(craft, 0) {
+                    self.crashing.push(craft);
+                    continue;
+                }
+                dock.push(craft);
             }
             if !dock.is_empty() {
                 battle.dock_sorties(&dock);
@@ -231,20 +263,40 @@ impl Wings {
                 hangar_push_front(carrier, ammo);
                 continue;
             }
-            if !battle.sortie_attack(craft, launch.host, launch.target) {
-                battle.dock_sorties(&[craft]);
-                meta.remove(&craft);
-                hangar_push_front(carrier, ammo);
-                continue;
+            let pad_ammo = ammo.clamp(1, ammo_max);
+            // Crashable wingmen + sim ammo overlay (return / takeoff gates).
+            let _ = battle.configure_craft(craft, pad_ammo, ammo_max, true);
+            // MissileSpawn craft: pause → tilt → optional raise before Attack.
+            let staging = if let Some((pause, tilt, raise)) =
+                rules.and_then(|r| r.missile_staging_for(&aircraft))
+            {
+                battle.begin_missile_stage(craft, pause, tilt, raise)
+            } else {
+                false
+            };
+            if !staging {
+                if !battle.sortie_may_takeoff(craft) {
+                    battle.dock_sorties(&[craft]);
+                    meta.remove(&craft);
+                    hangar_push_front(carrier, ammo);
+                    continue;
+                }
+                if !battle.sortie_attack(craft, launch.host, launch.target) {
+                    battle.dock_sorties(&[craft]);
+                    meta.remove(&craft);
+                    hangar_push_front(carrier, ammo);
+                    continue;
+                }
             }
             if !air_push(
                 carrier,
                 Airborne {
                     craft,
-                    ammo: ammo.clamp(1, ammo_max),
+                    ammo: pad_ammo,
                     launched: tick,
                     returning: false,
                     last_refresh: tick,
+                    staging,
                 },
             ) {
                 battle.dock_sorties(&[craft]);
@@ -293,6 +345,7 @@ impl Wings {
                 launched: 0,
                 returning: false,
                 last_refresh: 0,
+                staging: false,
             }; MAX_WING];
             let mut keep_len = 0usize;
 
@@ -320,9 +373,46 @@ impl Wings {
                     continue;
                 }
 
+                if battle.is_crashing(craft_id) {
+                    // Crash descent owns the craft; drop from hangar tracking.
+                    clear_meta.push(craft_id);
+                    if to_regen_len < MAX_WING {
+                        to_regen[to_regen_len] = regen;
+                        to_regen_len += 1;
+                    }
+                    continue;
+                }
+
+                // Finish missile staging → first Attack.
+                if slot.staging {
+                    if battle.missile_ready(craft_id) {
+                        let _ = battle.clear_missile_stage(craft_id);
+                        slot.staging = false;
+                        if battle.sortie_may_takeoff(craft_id)
+                            && battle.sortie_attack(craft_id, host, target)
+                        {
+                            slot.last_refresh = tick;
+                        } else {
+                            slot.returning = true;
+                            let _ = battle.sortie_return(craft_id);
+                        }
+                    } else if tick.saturating_sub(slot.launched) >= SORTIE_TIMEOUT {
+                        slot.staging = false;
+                        slot.returning = true;
+                        let _ = battle.sortie_return(craft_id);
+                    }
+                    if keep_len < MAX_WING {
+                        keep[keep_len] = slot;
+                        keep_len += 1;
+                    }
+                    continue;
+                }
+
                 let n = shots_from_count(battle.shots(), craft_id);
                 if n > 0 {
-                    slot.ammo = slot.ammo.saturating_sub(n.min(u32::from(u8::MAX)) as u8);
+                    let spent = n.min(u32::from(u8::MAX)) as u8;
+                    slot.ammo = slot.ammo.saturating_sub(spent);
+                    let _ = battle.spend_craft_ammo(craft_id, spent);
                 }
 
                 let target_ok = target_attackable(battle, host, target);
@@ -334,7 +424,9 @@ impl Wings {
                         slot.returning = true;
                         let _ = battle.sortie_return(craft_id);
                     } else if tick.saturating_sub(slot.last_refresh) >= TARGET_REFRESH {
-                        if battle.sortie_attack(craft_id, host, target) {
+                        if battle.sortie_may_takeoff(craft_id)
+                            && battle.sortie_attack(craft_id, host, target)
+                        {
                             slot.last_refresh = tick;
                         } else {
                             slot.returning = true;
@@ -342,7 +434,15 @@ impl Wings {
                         }
                     }
                 } else {
-                    let _ = battle.sortie_return(craft_id);
+                    // Prefer explicit pad land when near home; else re-issue return Move.
+                    if let (Some((hx, hy)), Some((cx, cy))) = (host_pos, unit_pos(battle, craft_id))
+                    {
+                        if chebyshev(hx, hy, cx, cy) > 1 {
+                            let _ = battle.sortie_land(craft_id, hx, hy);
+                        }
+                    } else {
+                        let _ = battle.sortie_return(craft_id);
+                    }
                 }
 
                 if slot.returning {
@@ -432,6 +532,7 @@ impl Carrier {
                 launched: 0,
                 returning: false,
                 last_refresh: 0,
+                staging: false,
             }; MAX_WING],
             air_len: 0,
             regen_left: [0u16; MAX_WING],
@@ -687,6 +788,7 @@ mod tests {
                     launched: 0,
                     returning: false,
                     last_refresh: 0,
+                    staging: false,
                 }; MAX_WING],
                 air_len: 0,
                 regen_left: [0u16; MAX_WING],
@@ -749,6 +851,7 @@ mod tests {
                     launched: 0,
                     returning: true,
                     last_refresh: 0,
+                    staging: false,
                 },
             ));
         }
@@ -830,6 +933,7 @@ mod tests {
                     launched: 0,
                     returning: false,
                     last_refresh: 0,
+                    staging: false,
                 },
             ));
             carrier.next_reload = Some(1);
@@ -886,6 +990,7 @@ mod tests {
                     launched: 0,
                     returning: false,
                     last_refresh: 0,
+                    staging: false,
                 },
             ));
             assert!(air_push(
@@ -896,6 +1001,7 @@ mod tests {
                     launched: 0,
                     returning: true,
                     last_refresh: 0,
+                    staging: false,
                 },
             ));
         }
@@ -1089,6 +1195,7 @@ mod tests {
                     launched: 0,
                     returning: false,
                     last_refresh: 0,
+                    staging: false,
                 },
             ));
         }
@@ -1101,7 +1208,7 @@ mod tests {
     }
 
     #[test]
-    fn host_gone_removes_carrier_and_docks_living_craft() {
+    fn host_gone_removes_carrier_and_crashes_living_craft() {
         let (mut battle, mut meta, mut next_id) = battle_host_target();
         battle.set_campaign(true);
         spawn_bound_flyer(&mut battle, &mut meta, 9, 1, 2, 5, 5);
@@ -1119,6 +1226,7 @@ mod tests {
                     launched: 0,
                     returning: false,
                     last_refresh: 0,
+                    staging: false,
                 },
             ));
         }
@@ -1129,8 +1237,21 @@ mod tests {
             !wings.carriers.contains_key(&1),
             "dead host must drop carrier record"
         );
-        assert!(!meta.contains_key(&9));
+        assert!(
+            battle.is_crashing(9),
+            "orphan wingman must enter crash descent"
+        );
+        assert!(meta.contains_key(&9), "meta stays until crash finishes");
+        // Drain crash via sim tick (cull_sorties → tick_crashes).
+        for _ in 0..40 {
+            battle.tick();
+            wings.tick(&mut battle, None, &mut meta, &mut next_id);
+            if battle.units().iter().all(|u| u.id != 9) {
+                break;
+            }
+        }
         assert!(battle.units().iter().all(|u| u.id != 9));
+        assert!(!meta.contains_key(&9));
         let _ = next_id;
     }
 
@@ -1158,6 +1279,7 @@ mod tests {
                     launched: 0,
                     returning: false,
                     last_refresh: tick,
+                    staging: false,
                 },
             ));
         }
@@ -1197,6 +1319,7 @@ mod tests {
                     launched: 0,
                     returning: true,
                     last_refresh: tick,
+                    staging: false,
                 },
             ));
         }

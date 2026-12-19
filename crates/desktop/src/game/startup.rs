@@ -194,12 +194,12 @@ pub(super) fn load_art_hud(
     cfg: &Config,
     land: &Terrain,
     state: &BattleResponse,
-    map_ini: &Ini,
+    _map_ini: &Ini,
     initial_facings: HashMap<u32, u8>,
 ) -> ArtHudBundle {
     let mut art = Art::new(lib, &cfg.profile, &land.map.theater);
     art.set_player_color(cfg.setup.rows[0].color);
-    art.set_map_lighting(map_ini);
+    // Cached voxel rasters use neutral light. The live scene applies the map once.
     let mut motion = Motion::with_initial_facings(initial_facings);
     motion.update(state);
     let mut input = Input::default();

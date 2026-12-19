@@ -161,8 +161,12 @@ impl Battle {
         if !self.adjacent_to_capture_target(ui, ti) {
             return;
         }
-        // TODO(compat): baseline EnterBuildingTask interior enter / invuln gate before
-        // setCharge; edge-adjacent plant stands in until those traits exist here.
+        // Baseline skips plant while the building is invulnerable / warped.
+        if self.status_blocks_demolition(self.units[ti].id) {
+            return;
+        }
+        // TODO(compat): baseline EnterBuildingTask interior enter before setCharge;
+        // edge-adjacent plant stands in until that trait exists here.
         if self.agents[ti].charge_until.is_none() {
             let delay = self.agents[ui].c4_delay.unwrap_or(0);
             // Non-positive duration: no arm, no sparse insert, planter still idles.
@@ -211,8 +215,14 @@ impl Battle {
                 w = w.saturating_add(1);
                 continue;
             }
-            // TODO(compat): baseline skips destroy while invulnerableTrait is active;
-            // bridge buildings take cabHutTrait.demolishBridge instead of DeathType.Demolish.
+            // Baseline skips destroy while invulnerable / warped; keep the fuse armed.
+            if self.status_blocks_demolition(id) {
+                self.charges[w] = id;
+                w = w.saturating_add(1);
+                continue;
+            }
+            // TODO(compat): bridge buildings take cabHutTrait.demolishBridge instead of
+            // DeathType.Demolish when that trait is wired.
             let attacker = self.agents[ti].charge_attacker;
             let owner = self.agents[ti].charge_owner.unwrap_or(self.units[ti].side);
             self.clear_charge_fields(ti);

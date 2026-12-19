@@ -3,9 +3,10 @@
 //! updates body yaw on cell steps. Callers bind via [`Battle::configure_turret`] /
 //! [`Battle::seed_turret`]; units without a turret keep legacy fire behaviour.
 //!
-//! Hull / scripted body turn is a separate optional binding (`Agent::body`) driven
-//! by [`Battle::configure_body_turn`] / [`Battle::script_force_facing`]. Barrel
-//! facing is never force-synced when the hull turns.
+//! Hull / body turn (`Agent::body`) covers scripted ForceFacing plus ground-drive
+//! and non-turret attack facing. Drive holds the cell step until the hull faces
+//! the next waypoint (DriveLocomotor TurnTask); attack without a turret gates
+//! fire on hull aim. Barrel facing is never force-synced when the hull turns.
 
 use super::{Battle, Order};
 
@@ -157,8 +158,24 @@ impl Battle {
         true
     }
 
-    /// Scripted hull yaw for presentation. `Some` only after a script actually
-    /// changed facing, until the next move / morph / appear clears it.
+    /// Initial pose at a door, in either campaign or skirmish. A completed step
+    /// returns control to the walking animation, as for a scripted facing.
+    pub fn face_exiting_infantry(&mut self, id: u32, dx: i32, dy: i32) {
+        let Some(i) = self.index_of(id) else { return };
+        if self.units[i].kind != super::KIND_INFANTRY || self.units[i].hp <= 0 || (dx, dy) == (0, 0) {
+            return;
+        }
+        let yaw = yaw32_from_delta(dx, dy);
+        if let Some(body) = self.agents[i].body.as_mut() {
+            body.yaw32 = yaw;
+            body.desired_yaw32 = yaw;
+            body.turning = false;
+            body.scripted = true;
+            self.sync_turret_hull(i, yaw);
+        }
+    }
+
+    /// Explicit hull facing for presentation until movement takes over.
     pub fn scripted_body_yaw32(&self, id: u32) -> Option<u16> {
         let i = self.index_of(id)?;
         let body = self.agents.get(i)?.body?;
@@ -184,6 +201,19 @@ impl Battle {
         if !self.campaign || self.winner.is_some() {
             return;
         }
+        self.turn_hulls(side,ids,facing);
+    }
+
+    /// A worker arriving at a berth must turn in all match modes.
+    pub fn face_worker(&mut self, side:u8,id:u32,facing:i32) {
+        if self.winner.is_some() {return;}
+        let Some(i) = self.index_of(id) else {return;};
+        if self.agents[i].worker && self.agents[i].body.is_some() {
+            self.turn_hulls(side,&[id],facing);
+        }
+    }
+
+    fn turn_hulls(&mut self, side:u8, ids:&[u32],facing:i32) {
         let desired = yaw32_from_facing_octant(facing);
         for &id in ids {
             let Some(i) = self.index_of(id) else {
@@ -260,37 +290,137 @@ impl Battle {
         self.agents.get(i)?.turret.map(|t| t.yaw32)
     }
 
+    /// Absolute hull facing in yaw32 when a body-turn binding is present.
+    pub fn body_yaw32(&self, id: u32) -> Option<u16> {
+        let i = self.index_of(id)?;
+        self.agents.get(i)?.body.map(|b| b.yaw32)
+    }
+
+    /// Ground drive: face `(dx,dy)` before committing the cell step.
+    /// Unbound hulls return true (legacy snap-on-commit). `step32 == 0` snaps and
+    /// allows the step immediately. Positive ROT starts a non-scripted TurnTask and
+    /// holds the step until yaw matches (completion flag may still be set).
+    /// Active scripted ForceFacing keeps its desired yaw (incl. north wrap) and
+    /// still holds the cell step until that TurnTask completes.
+    pub(super) fn prepare_drive_step(&mut self, ui: usize, dx: i32, dy: i32) -> bool {
+        if !self.drive_facing_blocks(ui, dx, dy) {
+            return true;
+        }
+        let (step32, scripted_turn) = match self.agents[ui].body {
+            Some(b) => (b.step32, b.scripted && b.turning),
+            None => return true,
+        };
+        // ForceFacing owns desired — hold the step, do not retarget the hull.
+        if scripted_turn {
+            return false;
+        }
+        let desired = yaw32_from_delta(dx, dy);
+        if step32 == 0 {
+            if let Some(body) = self.agents[ui].body.as_mut() {
+                body.yaw32 = desired;
+                body.desired_yaw32 = desired;
+                body.turning = false;
+            }
+            self.sync_turret_hull(ui, desired);
+            return true;
+        }
+        if let Some(body) = self.agents[ui].body.as_mut() {
+            body.desired_yaw32 = desired;
+            body.turning = true;
+        }
+        false
+    }
+
     /// Set desired facing from Attack/Guard target, or return to hull when idle / invalid.
     /// Runs once per tick before combat so the fire gate sees pre-turn facing.
+    /// Hull-only (no turret) units in range also start a body turn toward the target.
     pub(super) fn aim_turrets(&mut self) {
         for ui in 0..self.units.len() {
-            if self.agents[ui].turret.is_none() {
-                continue;
-            }
             if self.units[ui].hp <= 0 {
                 continue;
             }
-            let body = self.agents[ui].turret.map(|t| t.body_yaw32).unwrap_or(0);
-            let next = match self.agents[ui].order {
-                Order::Attack { target } | Order::Guard { target } => match self.index_of(target) {
-                    Some(ti)
-                        if self.units[ti].hp > 0
-                            && self.hostile(self.units[ui].side, self.units[ti].side) =>
-                    {
-                        let dx = self.units[ti].x - self.units[ui].x;
-                        let dy = self.units[ti].y - self.units[ui].y;
-                        if dx == 0 && dy == 0 {
-                            None
-                        } else {
-                            Some(yaw32_from_delta(dx, dy))
+            if self.agents[ui].turret.is_some() {
+                let body = self.agents[ui].turret.map(|t| t.body_yaw32).unwrap_or(0);
+                let next = match self.agents[ui].order {
+                    Order::Attack { target } | Order::Guard { target } => match self.index_of(target) {
+                        Some(ti)
+                            if self.units[ti].hp > 0
+                                && self.hostile(self.units[ui].side, self.units[ti].side) =>
+                        {
+                            let dx = self.units[ti].x - self.units[ui].x;
+                            let dy = self.units[ti].y - self.units[ui].y;
+                            if dx == 0 && dy == 0 {
+                                None
+                            } else {
+                                Some(yaw32_from_delta(dx, dy))
+                            }
                         }
-                    }
-                    _ => Some(body),
-                },
-                Order::Idle | Order::Move { .. } => Some(body),
+                        _ => Some(body),
+                    },
+                    Order::Idle | Order::Move { .. } => Some(body),
+                };
+                if let (Some(yaw), Some(tur)) = (next, self.agents[ui].turret.as_mut()) {
+                    tur.desired_yaw32 = yaw;
+                }
+                continue;
+            }
+            // No turret: hull faces the target only while standing in weapon range
+            // (chase / drive still own waypoint facing via prepare_drive_step).
+            // Scripted ForceFacing TurnTask owns desired yaw until it completes —
+            // do not hijack across north / half-circle with attack aim.
+            let Some(body) = self.agents[ui].body else {
+                continue;
             };
-            if let (Some(yaw), Some(tur)) = (next, self.agents[ui].turret.as_mut()) {
-                tur.desired_yaw32 = yaw;
+            if body.scripted && body.turning {
+                continue;
+            }
+            let target = match self.agents[ui].order {
+                Order::Attack { target } | Order::Guard { target } => target,
+                _ => continue,
+            };
+            let Some(ti) = self.index_of(target) else {
+                continue;
+            };
+            let planting = matches!(self.agents[ui].order, Order::Attack { .. })
+                && self.ivan_weapon_vs(ui, ti);
+            if self.units[ti].hp <= 0
+                || (!planting && !self.hostile(self.units[ui].side, self.units[ti].side))
+            {
+                continue;
+            }
+            let dist = super::chebyshev(
+                self.units[ui].x,
+                self.units[ui].y,
+                self.units[ti].x,
+                self.units[ti].y,
+            );
+            // A sapper at the footprint edge can be several cells from the anchor.
+            if !(if planting { self.ivan_in_range(ui, ti) } else { self.in_attack_range(ui, ti, dist) }) {
+                continue;
+            }
+            let dx = self.units[ti].x - self.units[ui].x;
+            let dy = self.units[ti].y - self.units[ui].y;
+            if dx == 0 && dy == 0 {
+                continue;
+            }
+            let desired = yaw32_from_delta(dx, dy);
+            let step32 = body.step32;
+            let yaw_now = body.yaw32;
+            if yaw_now == desired {
+                if let Some(b) = self.agents[ui].body.as_mut() {
+                    b.desired_yaw32 = desired;
+                }
+                continue;
+            }
+            if step32 == 0 {
+                if let Some(b) = self.agents[ui].body.as_mut() {
+                    b.yaw32 = desired;
+                    b.desired_yaw32 = desired;
+                    b.turning = false;
+                }
+            } else if let Some(b) = self.agents[ui].body.as_mut() {
+                b.desired_yaw32 = desired;
+                b.turning = true;
             }
         }
     }
@@ -335,8 +465,9 @@ impl Battle {
         }
         let yaw = yaw32_from_delta(dx, dy);
         if let Some(tur) = self.agents[ui].turret.as_mut() {
-            // TODO(compat): hull yaw updates on cell commit only; replace when
-            // sub-cell locomotor facing is part of the battle kernel.
+            // Bound hulls face the step via prepare_drive_step before commit;
+            // turret hull slot still tracks the committed cell facing here.
+            // TODO(compat): sub-cell locomotor facing is not part of the kernel yet.
             tur.body_yaw32 = yaw;
         }
         if let Some(body) = self.agents[ui].body.as_mut() {
@@ -385,6 +516,24 @@ impl Battle {
         };
         plain_abs_yaw(tur.desired_yaw32, tur.yaw32) < gate
     }
+
+    /// Hull fire gate for units without a turret. Turret / unbound / omni ⇒ allow.
+    /// Same plain-abs / ordinary gate as the non-guided turret path; judge before turn.
+    pub(super) fn body_may_fire(&self, ui: usize, ti: usize) -> bool {
+        if self.agents[ui].turret.is_some() {
+            return true;
+        }
+        let Some(body) = self.agents[ui].body else {
+            return true;
+        };
+        let dx = self.units[ti].x - self.units[ui].x;
+        let dy = self.units[ti].y - self.units[ui].y;
+        if dx == 0 && dy == 0 {
+            return true;
+        }
+        let desired = yaw32_from_delta(dx, dy);
+        plain_abs_yaw(desired, body.yaw32) < GATE_NORMAL
+    }
 }
 
 /// Map facing `0..=255` → yaw32 (CCW, 0 north).
@@ -418,7 +567,8 @@ fn plain_abs_yaw(a: u16, b: u16) -> u16 {
 }
 
 /// Shortest-arc turn: snap when arc `< step`; 180° ties go positive; `step == 0` snaps.
-fn turn_toward(facing: u16, desired: u16, step32: u16) -> u16 {
+/// Modular on [`YAW_CIRCLE`] so arcs that cross north stay continuous (no snap-to-fixed).
+pub(super) fn turn_toward(facing: u16, desired: u16, step32: u16) -> u16 {
     let facing = facing % YAW_CIRCLE;
     let desired = desired % YAW_CIRCLE;
     if facing == desired {
@@ -1306,13 +1456,221 @@ mod tests {
         assert!(w.body_turn_idle(1), "raw 192 already faces octant 6");
         w.script_force_facing(SIDE_PLAYER, &[1], 2);
         assert!(!w.body_turn_idle(1), "raw 192 vs octant 2 must turn");
+        // Move cancels the script turn; drive TurnTask holds the cell until east.
         w.move_to(&[1], 3, 1);
         w.tick();
-        let tur = w.agents[w.index_of(1).unwrap()].turret.unwrap();
-        assert_eq!(
-            tur.body_yaw32,
-            270 * 32,
-            "east step overrides west seed on hull"
+        let u = w.units().iter().find(|x| x.id == 1).unwrap();
+        assert_eq!((u.x, u.y), (1, 1), "bound ROT holds step while turning");
+        let yaw_mid = w.body_yaw32(1).unwrap();
+        assert_ne!(yaw_mid, 90 * 32, "hull advances toward east");
+        assert_ne!(yaw_mid, 270 * 32, "not snapped on the hold tick");
+        let mut stepped = false;
+        for _ in 0..32 {
+            w.tick();
+            let u = w.units().iter().find(|x| x.id == 1).unwrap();
+            if (u.x, u.y) != (1, 1) {
+                stepped = true;
+                break;
+            }
+        }
+        assert!(stepped, "drive resumes after facing the waypoint");
+        assert_eq!(w.body_yaw32(1), Some(270 * 32), "hull faces east on commit");
+    }
+
+    #[test]
+    fn drive_turn_blocks_step_until_hull_faces_waypoint() {
+        let mut b = Battle::new(
+            8,
+            3,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 1, 1),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 7, 1),
+            ],
+            open_map(8, 3),
         );
+        assert!(b.configure(1, armed(1, 0, 30)));
+        assert!(b.configure(2, unarmed()));
+        assert!(b.configure_body_turn(1, STEP_ROT8));
+        assert!(b.seed_body_yaw(1, 0)); // north
+        b.move_to(&[1], 4, 1);
+        b.tick();
+        let u = b.units().iter().find(|x| x.id == 1).unwrap();
+        assert_eq!((u.x, u.y), (1, 1), "first tick turns only");
+        assert!(b.drive_facing_blocks(b.index_of(1).unwrap(), 1, 0));
+        assert!(!b.body_turn_idle(1));
+        let mut left = (1, 1);
+        for _ in 0..40 {
+            b.tick();
+            let u = b.units().iter().find(|x| x.id == 1).unwrap();
+            if (u.x, u.y) != left {
+                left = (u.x, u.y);
+                break;
+            }
+        }
+        assert_ne!(left, (1, 1), "steps once facing east");
+        assert_eq!(b.body_yaw32(1), Some(270 * 32));
+    }
+
+    #[test]
+    fn unbound_body_steps_without_drive_hold() {
+        let mut b = Battle::new(
+            6,
+            3,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 1, 1),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 5, 1),
+            ],
+            open_map(6, 3),
+        );
+        assert!(b.configure(1, armed(1, 0, 30)));
+        assert!(b.configure(2, unarmed()));
+        // No configure_body_turn: unbound.
+        assert!(b.body_yaw32(1).is_none());
+        b.move_to(&[1], 3, 1);
+        b.tick();
+        let u = b.units().iter().find(|x| x.id == 1).unwrap();
+        assert_ne!((u.x, u.y), (1, 1), "unbound advances immediately");
+    }
+
+    #[test]
+    fn attack_without_turret_gates_fire_on_hull_facing() {
+        let mut b = Battle::new(
+            3,
+            8,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 1, 1),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 1, 6),
+            ],
+            open_map(3, 8),
+        );
+        assert!(b.configure(1, armed(6, 10, 1)));
+        assert!(b.configure(2, unarmed()));
+        assert!(b.configure_body_turn(1, STEP_ROT8));
+        assert!(b.seed_body_yaw(1, 0)); // north; foe is south
+        b.attack(&[1], 2);
+        b.tick();
+        assert!(b.shots().is_empty(), "fire waits for hull aim");
+        assert!(!b.body_turn_idle(1));
+        let mut fired = false;
+        for _ in 0..48 {
+            b.tick();
+            if !b.shots().is_empty() {
+                fired = true;
+                break;
+            }
+        }
+        assert!(fired, "fires after hull faces the target");
+        let yaw = b.body_yaw32(1).unwrap();
+        let south = 180 * 32;
+        assert!(
+            plain_abs_yaw(yaw, south) < GATE_NORMAL || yaw == south,
+            "hull near south when firing"
+        );
+    }
+
+    #[test]
+    fn attack_with_turret_ignores_hull_fire_gate() {
+        let mut b = Battle::new(
+            3,
+            8,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 1, 1),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 1, 6),
+            ],
+            open_map(3, 8),
+        );
+        assert!(b.configure(1, armed(6, 10, 1)));
+        assert!(b.configure(2, unarmed()));
+        // Instant turret aim + body still north: turret gate alone decides.
+        assert!(b.configure_turret(1, 0, [false, false], [false, false]));
+        assert!(b.configure_body_turn(1, STEP_ROT8));
+        assert!(b.seed_turret(1, 0));
+        assert!(b.seed_body_yaw(1, 0));
+        b.attack(&[1], 2);
+        b.tick();
+        // step32 0 snaps turret to desired after fire check; first tick aims only.
+        b.tick();
+        assert!(
+            !b.shots().is_empty() || b.turret_yaw32(1).is_some(),
+            "turret path remains live"
+        );
+        // Hull may still face north — body_may_fire must not block turret units.
+        assert_eq!(b.body_yaw32(1), Some(0));
+        let mut fired = false;
+        for _ in 0..8 {
+            if !b.shots().is_empty() {
+                fired = true;
+                break;
+            }
+            b.tick();
+        }
+        assert!(fired, "turret unit fires without waiting for hull");
+    }
+
+    #[test]
+    fn stop_mid_drive_turn_preserves_yaw_then_resume() {
+        let mut b = Battle::new(
+            8,
+            3,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 1, 1),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 7, 1),
+            ],
+            open_map(8, 3),
+        );
+        b.set_campaign(true);
+        assert!(b.configure(1, armed(1, 0, 30)));
+        assert!(b.configure(2, unarmed()));
+        assert!(b.configure_body_turn(1, STEP_ROT8));
+        assert!(b.seed_body_yaw(1, 0));
+        b.move_to(&[1], 5, 1);
+        b.tick();
+        b.tick();
+        let yaw_mid = b.body_yaw32(1).unwrap();
+        assert_ne!(yaw_mid, 0);
+        assert_ne!(yaw_mid, 270 * 32);
+        let pos = {
+            let u = b.units().iter().find(|x| x.id == 1).unwrap();
+            (u.x, u.y)
+        };
+        assert_eq!(pos, (1, 1), "still turning in place");
+        b.script_stop(SIDE_PLAYER, &[1]);
+        assert!(b.order_idle(1));
+        assert!(b.body_turn_idle(1), "stop cancels turning flag");
+        assert_eq!(b.body_yaw32(1), Some(yaw_mid), "yaw preserved");
+        b.move_to(&[1], 5, 1);
+        b.tick();
+        let yaw_resume = b.body_yaw32(1).unwrap();
+        // Continues from mid yaw toward east — not reset to north.
+        assert_ne!(yaw_resume, 0, "resume does not snap north");
+        assert!(
+            plain_abs_yaw(yaw_resume, 270 * 32) <= plain_abs_yaw(yaw_mid, 270 * 32),
+            "resume progresses toward waypoint facing"
+        );
+    }
+
+    #[test]
+    fn order_change_cancels_drive_turn_for_attack_reaim() {
+        let mut b = Battle::new(
+            8,
+            8,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 1, 1),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 1, 6),
+            ],
+            open_map(8, 8),
+        );
+        assert!(b.configure(1, armed(6, 10, 1)));
+        assert!(b.configure(2, unarmed()));
+        assert!(b.configure_body_turn(1, STEP_ROT8));
+        assert!(b.seed_body_yaw(1, 0));
+        b.move_to(&[1], 6, 1); // east drive turn
+        b.tick();
+        assert!(!b.body_turn_idle(1));
+        b.attack(&[1], 2); // cancels drive turn; in-range south reaim
+        assert!(b.body_turn_idle(1), "attack order clears drive turning");
+        b.tick();
+        assert!(!b.body_turn_idle(1), "attack aim starts hull turn south");
+        assert!(b.shots().is_empty());
     }
 }

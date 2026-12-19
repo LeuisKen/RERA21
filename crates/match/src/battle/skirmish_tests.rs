@@ -364,10 +364,24 @@ fn alliance_blocks_ally_attack_hostile_side4_accepted() {
 fn dual_ai_production_keeps_owner_sides() {
     // Full dual production bases; zero miner quota so plan time goes to infantry,
     // not HarvestersPerRefinery top-up (CMIN/HARV alone exceeds a short drive).
+    // Squad order prefers vehicle then infantry; default MTNK/HTNK charge ticks
+    // exceed this drive, so price tanks above the seat purse while keeping yards.
     let mut body = dual_cpu_start(independent_seats(), 8_000);
     body["rules"]["General"] = json!([
         ["HarvestersPerRefinery", "0,0,0"],
         ["AISlaveMinerNumber", "0,0,0"]
+    ]);
+    body["rules"]["MTNK"] = json!([
+        ["Strength", "300"], ["Cost", "9000"], ["Speed", "6"], ["Sight", "6"],
+        ["Prerequisite", "FACTORY"],
+        ["Owner", "British,French,Germans,Americans,Alliance"],
+        ["TechLevel", "2"]
+    ]);
+    body["rules"]["HTNK"] = json!([
+        ["Strength", "300"], ["Cost", "9000"], ["Speed", "6"], ["Sight", "6"],
+        ["Prerequisite", "FACTORY"],
+        ["Owner", "Russians,Confederation,Africans,Arabs,Latin"],
+        ["TechLevel", "2"]
     ]);
     // Keep both CPU production chains; move player GI far from exits so high-damage
     // hero infantry at (8,4) cannot scrub newly trained E1/E2 mid-drive.
@@ -447,6 +461,12 @@ fn dual_ai_production_keeps_owner_sides() {
     assert!(
         e2_gained > 0,
         "soviet CPU (side 4) must train its own infantry"
+    );
+    let final_units = units_of(&after_resp);
+    assert_eq!(
+        count_type(final_units, 1, "MTNK") + count_type(final_units, 4, "HTNK"),
+        0,
+        "priced-out tanks must not consume the short infantry drive"
     );
     // Player ledger is independent of AI seat spends.
     let credits_after = match &after_resp {

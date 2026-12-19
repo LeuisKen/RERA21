@@ -1,6 +1,7 @@
 //! Infantry deploy / brace stance: stash secondary weapon + ballistics and swap with primary.
-//! Non-area DeployFire infantry (E1/GGI). Parent owns `Agent::stance`, move-site `leave_stance`,
-//! and match/web wiring. Area-fire deploy loops stay out of this module.
+//! Non-area DeployFire infantry (brace). Area-fire + RadLevel deployers share the same
+//! toggle / leave / `is_deployed` entry points and pulse sites via the radiation field.
+//! Parent owns `Agent::stance`, move-site `leave_stance`, and match/web wiring.
 //! Successful swaps record the absolute battle tick so native render can age Deploy / Undeploy.
 
 use alloc::boxed::Box;
@@ -67,23 +68,23 @@ impl Battle {
         true
     }
 
-    /// Toggle deploy stance for a living player infantry that is not mind-controlled.
-    /// Clears orders, cancels boarding / capture / maneuvers, keeps fire cooldown,
-    /// and swaps the active primary with the stashed profile. Atomic on failure.
+    /// Toggle deploy stance for a living player unit that is not mind-controlled.
+    /// Brace: clears orders, cancels boarding / capture / maneuvers, keeps fire
+    /// cooldown, swaps primary with the stashed profile. Area-fire rad deploy:
+    /// same cancel path, then starts / stops radiation site pulses. Atomic on failure.
     pub fn toggle_stance(&mut self, id: u32) -> bool {
         self.toggle_stance_for(SIDE_PLAYER, id)
     }
 
     /// Scenario / team-script toggle for the real owning `side`.
-    /// Same cancel + swap path as [`Self::toggle_stance`]; exact side match only
-    /// (allies are not owners). Rejects mind-controlled / missing / dead /
-    /// unconfigured / non-infantry without partial mutation.
+    /// Same cancel + swap / rad-deploy path as [`Self::toggle_stance`]; exact side
+    /// match only (allies are not owners). Rejects mind-controlled / missing / dead /
+    /// unconfigured without partial mutation.
     pub fn script_toggle_stance(&mut self, side: u8, id: u32) -> bool {
         self.toggle_stance_for(side, id)
     }
 
-    /// Shared side-aware toggle: cancel reservations, clear orders / maneuvers,
-    /// preserve fire cooldown, swap primary with the stance stash.
+    /// Shared side-aware toggle: brace weapon swap or area-fire rad deploy.
     fn toggle_stance_for(&mut self, side: u8, id: u32) -> bool {
         if self.winner.is_some() {
             return false;
@@ -91,6 +92,10 @@ impl Battle {
         let Some(i) = self.index_of(id) else {
             return false;
         };
+        // Area-fire radiation deployers share Deploy / DeploySelected entry points.
+        if self.can_toggle_rad_deploy_for(side, i) {
+            return self.toggle_rad_deploy_for(side, id);
+        }
         if !self.toggle_stance_eligible_for(side, i) {
             return false;
         }
@@ -114,15 +119,18 @@ impl Battle {
         true
     }
 
-    /// Whether unit `id` is currently in the deployed / braced profile.
+    /// Whether unit `id` is currently braced or radiation-deployed.
     pub fn is_deployed(&self, id: u32) -> bool {
+        if self.is_rad_deployed_unit(id) {
+            return true;
+        }
         match self.index_of(id) {
             Some(ui) => self.is_braced(ui),
             None => false,
         }
     }
 
-    /// Living infantry that has successfully swapped stance at least once.
+    /// Living infantry that has successfully swapped stance / rad-deployed at least once.
     /// Missing / dead / non-infantry / never swapped → `None`. Age is sim ticks
     /// since that last successful swap (0 on the swap tick); no wall clock.
     pub fn infantry_stance(&self, id: u32) -> Option<InfantryStance> {
@@ -130,6 +138,12 @@ impl Battle {
         let u = self.units[i];
         if u.hp <= 0 || u.kind != KIND_INFANTRY {
             return None;
+        }
+        if let Some(switched_at) = self.rad_deploy_switched_at(id) {
+            return Some(InfantryStance {
+                deployed: self.is_rad_deployed_unit(id),
+                elapsed: self.tick.saturating_sub(switched_at),
+            });
         }
         let stance = self.agents[i].stance.as_ref()?;
         let switched_at = stance.switched_at?;
@@ -139,16 +153,19 @@ impl Battle {
         })
     }
 
-    /// True when a living player infantry has brace stance and is not mind-controlled.
+    /// True when a living player unit can brace-toggle or rad-deploy-toggle.
     /// Used to classify DeploySelected toggle candidates from shared pre-exec state.
     pub fn can_toggle_stance(&self, id: u32) -> bool {
         match self.index_of(id) {
-            Some(i) => self.toggle_stance_eligible_for(SIDE_PLAYER, i),
+            Some(i) => {
+                self.can_toggle_rad_deploy_for(SIDE_PLAYER, i)
+                    || self.toggle_stance_eligible_for(SIDE_PLAYER, i)
+            }
             None => false,
         }
     }
 
-    /// Index-based brace check for move / order sites.
+    /// Index-based brace check for move / order sites (rad deploy is separate).
     pub(super) fn is_braced(&self, ui: usize) -> bool {
         self.agents
             .get(ui)
@@ -156,15 +173,16 @@ impl Battle {
             .is_some_and(|s| s.deployed)
     }
 
-    /// Switch a braced unit back to its primary weapon profile (no order changes).
+    /// Switch a braced / rad-deployed unit back (no order changes).
     pub(super) fn leave_stance(&mut self, ui: usize) {
+        self.leave_rad_deploy(ui);
         if !self.is_braced(ui) {
             return;
         }
         self.swap_stance_at(ui);
     }
 
-    /// Exact-side owner gates shared by player and script toggle paths.
+    /// Exact-side owner gates shared by player and script brace toggle paths.
     /// Roster presence (`index_of`) already excludes limbo passengers / crew.
     /// Allies must pass their own side; same-team peer sides are not owners.
     fn toggle_stance_eligible_for(&self, side: u8, i: usize) -> bool {
@@ -923,6 +941,89 @@ mod tests {
         assert!(!b.script_toggle_stance(SIDE_ENEMY, 99));
         assert!(!b.script_toggle_stance(SIDE_PLAYER, 5));
         assert!(b.agents[b.index_of(5).unwrap()].stance.is_none());
+    }
+
+    #[test]
+    fn rad_deploy_shares_toggle_leave_and_is_deployed() {
+        let mut b = Battle::new(
+            8,
+            6,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 3, 3),
+                u(9, SIDE_ENEMY, KIND_INFANTRY, 7, 5),
+            ],
+            open_map(8, 6),
+        );
+        b.set_radiation_rules(crate::battle::RadiationRules {
+            application_delay: 15,
+            duration_multiple: 1,
+            level_delay: 20,
+            level_factor: 200,
+            level_max: 500,
+            ..crate::battle::RadiationRules::default()
+        });
+        assert!(b.configure_rad_deploy(1, 80, 2, false, 0));
+        assert!(b.can_toggle_stance(1));
+        assert!(!b.is_deployed(1));
+        assert_eq!(b.infantry_stance(1), None);
+
+        assert!(b.toggle_stance(1));
+        assert!(b.is_deployed(1));
+        assert_eq!(
+            b.infantry_stance(1),
+            Some(InfantryStance {
+                deployed: true,
+                elapsed: 0
+            })
+        );
+
+        // Prep 15 ticks then pulse.
+        for _ in 0..16 {
+            b.tick_field();
+        }
+        assert!(b.rad_site_level_at(3, 3) >= 80);
+        assert!(b.radiation_active());
+
+        // Move-site leave retracts pulses.
+        b.move_to(&[1], 5, 3);
+        assert!(!b.is_deployed(1));
+        assert_eq!(
+            b.infantry_stance(1),
+            Some(InfantryStance {
+                deployed: false,
+                elapsed: 0
+            })
+        );
+    }
+
+    #[test]
+    fn rad_deploy_toggle_keeps_enemy_roster_alive() {
+        // Mirror match bind fixture: without a living foe, refresh_winner ends the
+        // battle and toggle_stance refuses before rad deploy can arm.
+        let mut ended = Battle::new(
+            4,
+            4,
+            vec![u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1)],
+            open_map(4, 4),
+        );
+        assert!(ended.configure_rad_deploy(1, 50, 2, false, 0));
+        assert!(ended.winner().is_some());
+        assert!(!ended.toggle_stance(1));
+        assert!(!ended.is_deployed(1));
+
+        let mut open = Battle::new(
+            4,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                u(9, SIDE_ENEMY, KIND_INFANTRY, 3, 3),
+            ],
+            open_map(4, 4),
+        );
+        assert!(open.configure_rad_deploy(1, 50, 2, false, 0));
+        assert!(open.winner().is_none());
+        assert!(open.toggle_stance(1));
+        assert!(open.is_deployed(1));
     }
 
     #[test]

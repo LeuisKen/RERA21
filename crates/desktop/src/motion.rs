@@ -3,6 +3,12 @@
 //! Tracks authoritative `stride` / `stride_age` between adjacent cells with linear
 //! map lerp (no per-cell brake). Non-adjacent jumps snap. Facing is 8-way
 //! clockwise with 0 = north and 2 = east.
+//!
+//! Barracks exits that skip the door cell under multi-tick sampling can be seeded
+//! via [`Motion::note_doorway_births`] + [`doorway`] (presentation only).
+
+mod doorway;
+
 
 use crate::terrain::Terrain;
 use rera21_match::battle::{BattleResponse, UnitDto};
@@ -32,6 +38,8 @@ pub struct Pose {
     pub frame: u32,
     /// Target-click body highlight in Q8 (`0` off, `128` = 0.5); never map-duration glow.
     pub flash_q8: u8,
+    pub idle_ticks: u32,
+    pub occupied: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -41,6 +49,7 @@ struct Track {
     from_x: f64,
     from_y: f64,
     start_tick: u32,
+    idle_since: u32,
     stride_dur: u16,
     facing: u8,
     moving: bool,
@@ -62,6 +71,9 @@ pub struct Motion {
     tracks: HashMap<u32, Track>,
     /// Raw map facings `0..255` for scenario units; removed on first Track create.
     initial_facings: HashMap<u32, u8>,
+    /// Barracks door cells for ids whose birth tick may be skipped; consumed on
+    /// first Track. Never filled for opening / reinforce / other spawns.
+    doorway_births: HashMap<u32, (i32, i32)>,
     /// Monotonic visit stamp for retain (independent of sim tick).
     visit_gen: u32,
 }
@@ -72,13 +84,31 @@ impl Motion {
         Self {
             tracks: HashMap::new(),
             initial_facings,
+            doorway_births: HashMap::new(),
             visit_gen: 0,
+        }
+    }
+
+    /// Queue real barracks door cells for freshly trained infantry.
+    ///
+    /// Consumed on first Track create. Ids that already have a track are ignored
+    /// so reappear / morph paths cannot pick up a stale door. Call before
+    /// [`Motion::update`] when the host knows a walk-out birth door.
+    pub fn note_doorway_births<I>(&mut self, births: I)
+    where
+        I: IntoIterator<Item = (u32, i32, i32)>,
+    {
+        for (id, door_x, door_y) in births {
+            if self.tracks.contains_key(&id) {
+                continue;
+            }
+            self.doorway_births.insert(id, (door_x, door_y));
         }
     }
 
     /// Sync tracks from the latest battle snapshot (stride / age / cell).
     pub fn update(&mut self, state: &BattleResponse) {
-        let BattleResponse::State { tick, units, .. } = state else {
+        let BattleResponse::State { tick, units, shots, .. } = state else {
             return;
         };
         let tick = *tick;
@@ -88,7 +118,13 @@ impl Motion {
         for unit in units.iter() {
             self.sync_unit(tick, visit_id, unit);
         }
+        for shot in shots.iter() {
+            if let Some(track)=self.tracks.get_mut(&shot.from) {
+                track.idle_since=tick;
+            }
+        }
         self.tracks.retain(|_, track| track.seen_gen == visit_id);
+        self.doorway_births.clear();
     }
 
     /// Interpolated screen footpoints using master-clock `alpha` in `0..1`.
@@ -99,7 +135,7 @@ impl Motion {
         cam: (i32, i32),
         alpha: f64,
     ) -> Vec<Pose> {
-        let BattleResponse::State { tick, units, .. } = state else {
+        let BattleResponse::State { tick, units, cargo, .. } = state else {
             return Vec::new();
         };
         let tick = *tick;
@@ -109,9 +145,13 @@ impl Motion {
             if unit.hp <= 0 {
                 continue;
             }
+            let mut idle_ticks=0;
             let (mx, my, facing, frame, flash_q8) = match self.tracks.get(&unit.id) {
                 Some(track) => {
                     let (mx, my, facing, frame) = sample_track(track, tick, frac, unit);
+                    if frame==0 {
+                        idle_ticks=tick.saturating_sub(track.idle_since);
+                    }
                     let flash_q8 = track
                         .flash_start
                         .map(|start| flash_q8_at(start, tick))
@@ -128,6 +168,9 @@ impl Motion {
                 facing,
                 frame,
                 flash_q8,
+                idle_ticks,
+                occupied: unit.kind==2 && cargo.as_deref().is_some_and(|rows|
+                    rows.binary_search_by_key(&unit.id, |r|r.carrier).is_ok()),
             });
         }
         out
@@ -170,6 +213,7 @@ impl Motion {
                 // Morph / recycle: snap pose; do not re-apply consumed scene facing.
                 // Fresh Track clears flash so recycled ids never inherit the prior play.
                 *track = Track::snap(unit, normalize_type_id(incoming), 0);
+                track.idle_since=tick;
                 track.seen_gen = visit_id;
                 Self::sync_flash(track, tick, unit);
                 return;
@@ -177,12 +221,14 @@ impl Motion {
             if track.cell_x == unit.x && track.cell_y == unit.y {
                 // Same cell: drop walk once the authoritative stride cooldown ends.
                 if unit.stride == 0 {
+                    if track.moving { track.idle_since=tick; }
                     track.moving = false;
                     track.stride_dur = 0;
                 }
                 Self::sync_flash(track, tick, unit);
                 return;
             }
+            track.idle_since=tick;
             let dx = unit.x - track.cell_x;
             let dy = unit.y - track.cell_y;
             if is_stride_teleport(dx, dy) {
@@ -249,14 +295,46 @@ impl Motion {
             track.kind = kind;
             Self::sync_flash(track, tick, unit);
         } else {
-            // First Track only: consume raw scene facing so fogged ids cannot steal
-            // it early, and re-visible units do not reset to the authored value.
-            let facing = self
-                .initial_facings
-                .remove(&unit.id)
-                .map(map_facing_from_raw)
-                .unwrap_or(0);
-            let mut track = Track::snap(unit, normalize_type_id(incoming), facing);
+            // First Track: optional barracks door seed when birth cell was skipped.
+            let type_id = normalize_type_id(incoming);
+            let mut track = if let Some((door_x, door_y)) = self.doorway_births.remove(&unit.id)
+            {
+                if let Some(seed) = doorway::try_seed(
+                    door_x,
+                    door_y,
+                    unit.x,
+                    unit.y,
+                    kind,
+                    unit.stride,
+                    unit.stride_age,
+                    tick,
+                ) {
+                    // Exit walk owns facing; drop any pending scene facing.
+                    let _ = self.initial_facings.remove(&unit.id);
+                    let facing = facing_from_delta(
+                        seed.cell_x.saturating_sub(seed.from_x),
+                        seed.cell_y.saturating_sub(seed.from_y),
+                    );
+                    Track::from_doorway(unit, type_id, facing, seed)
+                } else {
+                    let facing = self
+                        .initial_facings
+                        .remove(&unit.id)
+                        .map(map_facing_from_raw)
+                        .unwrap_or(0);
+                    Track::snap(unit, type_id, facing)
+                }
+            } else {
+                // First Track only: consume raw scene facing so fogged ids cannot steal
+                // it early, and re-visible units do not reset to the authored value.
+                let facing = self
+                    .initial_facings
+                    .remove(&unit.id)
+                    .map(map_facing_from_raw)
+                    .unwrap_or(0);
+                Track::snap(unit, type_id, facing)
+            };
+            track.idle_since = tick;
             track.seen_gen = visit_id;
             Self::sync_flash(&mut track, tick, unit);
             self.tracks.insert(unit.id, track);
@@ -272,11 +350,36 @@ impl Track {
             from_x: f64::from(unit.x),
             from_y: f64::from(unit.y),
             start_tick: 0,
+            idle_since: 0,
             stride_dur: 0,
             // TODO(compat): factory-trained units have no scene facing entry and
             // default north here. Replace when production facing is supplied.
             facing,
             moving: false,
+            kind: unit.kind,
+            type_id,
+            flash_armed: 0,
+            flash_start: None,
+            seen_gen: 0,
+        }
+    }
+
+    fn from_doorway(
+        unit: &UnitDto,
+        type_id: String,
+        facing: u8,
+        seed: doorway::DoorwaySeed,
+    ) -> Self {
+        Self {
+            cell_x: seed.cell_x,
+            cell_y: seed.cell_y,
+            from_x: f64::from(seed.from_x),
+            from_y: f64::from(seed.from_y),
+            start_tick: seed.start_tick,
+            idle_since: 0,
+            stride_dur: seed.stride_dur,
+            facing,
+            moving: seed.moving,
             kind: unit.kind,
             type_id,
             flash_armed: 0,
@@ -1178,6 +1281,87 @@ mod tests {
         assert_eq!(face, 2);
         assert!(frame > 0);
         assert_eq!(flash_q8_at(10, 13), 0); // restore slot under the stride
+    }
+
+    #[test]
+    fn doorway_birth_skips_door_lerps_from_real_door() {
+        let mut motion = Motion::default();
+        // Host noted the barracks door; first sample already at exterior mid-stride.
+        motion.note_doorway_births([(21, 7, 5)]);
+        let mut u = infantry(21, 7, 6);
+        u.stride = 8;
+        u.stride_age = 2;
+        motion.update(&state_with(20, vec![u.clone()]));
+        let track = motion.tracks.get(&21).expect("exit");
+        assert_eq!(track.from_x, 7.0);
+        assert_eq!(track.from_y, 5.0);
+        assert_eq!(track.cell_x, 7);
+        assert_eq!(track.cell_y, 6);
+        assert_eq!(track.start_tick, 18);
+        assert_eq!(track.stride_dur, 8);
+        assert!(track.moving);
+        assert_eq!(track.facing, 4); // south door→exterior
+        assert!(!motion.doorway_births.contains_key(&21));
+
+        let p = stride_progress(20, track.start_tick, track.stride_dur, 0.0);
+        assert!((p - 0.25).abs() < 1e-12);
+        let (mx, my, face, frame) = sample_track(track, 20, 0.0, &u);
+        assert!((mx - 7.0).abs() < 1e-12);
+        assert!((my - 5.25).abs() < 1e-12, "must not flash at exterior y=6");
+        assert_eq!(face, 4);
+        assert!(frame > 0);
+    }
+
+    #[test]
+    fn doorway_birth_idle_outside_catch_up_and_opening_untouched() {
+        let mut motion = Motion::default();
+        // Opening escort: no doorway note → snap at cell (no fake door walk).
+        motion.update(&state_with(0, vec![infantry(1, 3, 3)]));
+        let open = motion.tracks.get(&1).expect("opening");
+        assert_eq!(open.from_x, 3.0);
+        assert_eq!(open.from_y, 3.0);
+        assert!(!open.moving);
+        assert_eq!(open.stride_dur, 0);
+
+        // Trained infantry first seen idle outside after skipping the whole exit.
+        motion.note_doorway_births([(22, 7, 5)]);
+        motion.update(&state_with(40, vec![infantry(22, 7, 6)]));
+        let track = motion.tracks.get(&22).expect("catch-up");
+        assert_eq!((track.from_x, track.from_y), (7.0, 5.0));
+        assert_eq!((track.cell_x, track.cell_y), (7, 6));
+        assert_eq!(track.start_tick, 40);
+        assert_eq!(track.stride_dur, 1);
+        assert!(track.moving);
+        assert_eq!(track.facing, 4);
+        let (mx, my, _, _) = sample_track(track, 40, 0.0, &infantry(22, 7, 6));
+        assert!((mx - 7.0).abs() < 1e-12);
+        assert!((my - 5.0).abs() < 1e-12, "alpha 0 starts on the door");
+    }
+
+    #[test]
+    fn doorway_birth_still_on_door_and_non_adjacent_snap() {
+        let mut motion = Motion::default();
+        // First sample still on the door: ordinary snap, birth consumed.
+        motion.note_doorway_births([(23, 7, 5)]);
+        motion.update(&state_with(1, vec![infantry(23, 7, 5)]));
+        let at_door = motion.tracks.get(&23).expect("door");
+        assert_eq!(at_door.from_x, 7.0);
+        assert_eq!(at_door.from_y, 5.0);
+        assert!(!at_door.moving);
+        assert!(!motion.doorway_births.contains_key(&23));
+
+        // Non-adjacent first sight: refuse slide, snap at cell.
+        motion.note_doorway_births([(24, 7, 5)]);
+        motion.update(&state_with(2, vec![infantry(23, 7, 5), infantry(24, 9, 6)]));
+        let far = motion.tracks.get(&24).expect("far");
+        assert_eq!(far.from_x, 9.0);
+        assert_eq!(far.from_y, 6.0);
+        assert!(!far.moving);
+        assert_eq!(far.stride_dur, 0);
+
+        // Note after track exists is ignored (no stale re-seed on reappear).
+        motion.note_doorway_births([(23, 0, 0)]);
+        assert!(!motion.doorway_births.contains_key(&23));
     }
 
     fn infantry(id: u32, x: i32, y: i32) -> UnitDto {

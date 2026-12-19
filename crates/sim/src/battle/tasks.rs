@@ -1,0 +1,85 @@
+//! Deterministic per-tick task order for the battle kernel.
+//!
+//! [`Battle::tick`] delegates here so subsystem advances stay in one place:
+//! clocks → abilities → AI / movement → detection → facility entry → combat →
+//! field → order queues → cull / cleanup → production → win check.
+//!
+//! Order mirrors the baseline game update chain (objects → traits → field FX)
+//! without a dynamic task runner or heap-allocated task graph.
+//!
+//! AI reads all damage settled in a step. Combat effects only consume hits
+//! from their own phase. Both views borrow the same ordered records.
+//!
+//! Observers drain typed pulses via [`Battle::consume_events`] after the tick;
+//! this loop never auto-consumes (interest masks stay under the caller).
+
+use super::Battle;
+
+impl Battle {
+    /// Full simulation step used by [`Battle::tick`] after the ended-gate.
+    pub(super) fn run_tick_tasks(&mut self) {
+        self.begin_wound_tick();
+        self.tick = self.tick.saturating_add(1);
+        self.shot_buf.clear();
+        self.launches.clear();
+        self.demolitions.clear();
+        // Pad ability rows for any append-only spawn that skipped insert hooks.
+        self.sync_binding_rows();
+
+        // --- clocks / status (control ends with tick_status = 状态过期) ------
+        // Detonate expired C4 before units act; hp=0 corpses skip fire and cull later.
+        self.tick_charges();
+        self.tick_cooldowns();
+        self.tick_control();
+        self.tick_abilities();
+
+        // --- targeting / AI / movement --------------------------------------
+        // Auto-target uses prior-tick sensor stamps (movers have not stepped yet).
+        self.prepare_targeting_index();
+        if self.campaign {
+            self.tick_hunters();
+        }
+        self.update_maneuvers();
+        self.base_defense();
+        self.enemy_aggression();
+        self.player_retaliation();
+        self.invalidate_targeting_index();
+        self.tick_factory_exits();
+        // Factory lane spawns via stacked occ insert; keep ability rows aligned.
+        self.sync_binding_rows();
+        self.resolve_movement();
+        // Perception after movers: restamp sensors / gap / psychic to new cells
+        // before projectile & combat gates that read cloak / disguise / sensors.
+        self.tick_detection();
+        self.tick_boarding();
+        self.tick_engineers();
+        self.tick_garrisons();
+        self.tick_entries();
+
+        // --- combat / projectiles / field -----------------------------------
+        self.tick_bursts();
+        self.tick_spin();
+        self.advance_projectiles();
+        // Reveal delayed hits before instant fire (cloak/disguise once per victim).
+        self.abilities_on_combat_wounds();
+        let instant_start = self.combat_wounds().len();
+        // Aim before combat (gate uses pre-turn facing); turn after the fire check.
+        self.aim_turrets();
+        self.resolve_combat();
+        self.reveal_wounds_since(instant_start);
+        // Turret step then body TurnTask step in one pass (see turn_turrets).
+        self.turn_turrets();
+        self.tick_field();
+        self.tick_order_queues();
+
+        // --- cleanup / production / settlement ------------------------------
+        self.cull_dead();
+        self.cull_passengers();
+        self.release_lost_control();
+        // Orphan wingmen before win check so a lost carrier cannot leave deciding craft.
+        self.cull_sorties();
+        self.production_tick();
+        self.refresh_winner();
+        self.finish_wound_tick();
+    }
+}

@@ -1,18 +1,43 @@
 //! Compact techno rules index over pre-parsed INI sections.
 
+mod abilities;
 mod build_rate;
 mod factory_lane;
+mod general;
 mod missiles;
 mod resource_economy;
+mod weapons;
 mod wing;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BarracksDoor {
+    South,
+    Corner,
+}
+
+pub use abilities::{
+    AbilityProfile, CostBonus, Country, CountrySide, ProduceCash, veteran_bit,
+};
 pub use build_rate::BuildRate;
 pub(crate) use factory_lane::FactoryLane;
+pub use general::{
+    AudioVisualGlobals, CombatGlobals, CrewGlobals, EngineerGlobals, General, HoverGlobals,
+    LightningGlobals, MineralGlobals, MutationGlobals, ParadropEntry, ParadropGlobals,
+    PrereqCategory, PrismGlobals, RadarGlobals, RadiationGlobals, RepairGlobals,
+    SlaveMinerGlobals, ThreatGlobals, VeteranGlobals,
+};
 pub(crate) use resource_economy::ResourceFlags;
+pub use weapons::{WarheadProfile, WeaponFlags, WeaponIndex, crew_occupy_weapon_name};
+pub use wing::{effective_flight_level, is_pad_aircraft};
+
+pub(crate) use weapons::{parse_ballistics, resolve_weapon};
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rera21_sim::battle::{Ballistics, NavalProfile, Overload, Quarters, Special, WeaponSpec};
+use rera21_sim::battle::{
+    Ballistics, CrateRules, NavalProfile, Overload, PowerupKind, PowerupWeight, Quarters,
+    RadiationRules, Special, WeaponSpec,
+};
 
 /// Ordered INI sections: section name → `(key, value)` entries.
 pub type Sections = BTreeMap<String, Vec<(String, String)>>;
@@ -45,6 +70,9 @@ const DEFAULT_ORE_VALUE: u32 = 25;
 const DEFAULT_GEM_VALUE: u32 = 50;
 const DEFAULT_CHRONO_HARV_TOO_FAR: u32 = 50;
 const MAX_CHRONO_HARV_TOO_FAR: u32 = 2_048;
+/// General.HarvesterTooFarDistance default (rules.ini); beyond this, return waits in queue.
+const DEFAULT_HARVESTER_TOO_FAR: u32 = 5;
+const MAX_HARVESTER_TOO_FAR: u32 = 2_048;
 const MAX_MINER_STORAGE: u32 = 65_535;
 /// Hard / medium / easy.
 const DEFAULT_HARVESTERS_PER_REFINERY: [u32; 3] = [2, 2, 1];
@@ -68,6 +96,8 @@ pub struct Rules {
     pub ore_value: u32,
     /// Cruentus.Value credits per gem unit (default 50).
     pub gem_value: u32,
+    /// General.HarvesterTooFarDistance: farther than this → queue beside pad, not reserve.
+    pub harvester_too_far: u32,
     /// General.BaseUnit comma list; empty → three-faction MCV fallback.
     pub base_units: Vec<String>,
     /// General.HarvestersPerRefinery hard/medium/easy (default [2,2,1]).
@@ -84,8 +114,11 @@ pub struct Rules {
     index_keys: Vec<String>,
     /// Ground weapons-factory exit knobs keyed by Techno.index.
     factory_lanes: BTreeMap<u16, FactoryLane>,
+    barracks: BTreeMap<u16, BarracksDoor>,
     /// Techno.index values with ConsideredAircraft=yes.
     considered_aircraft_ids: BTreeSet<u16>,
+    /// Building Techno.index values with BaseNormal=no (default yes).
+    non_base_normal: BTreeSet<u16>,
     /// ResourceDestination / ResourceGatherer keyed by Techno.index.
     resource_flags: BTreeMap<u16, ResourceFlags>,
     /// General.HarvesterUnit ordered names (standard miner candidates).
@@ -101,6 +134,32 @@ pub struct Rules {
     soylents: BTreeMap<u16, u32>,
     /// AircraftTypes entries — excluded from FreeUnit Vehicle resolution.
     aircraft_ids: BTreeSet<u16>,
+    /// Once-parsed `[General]` / `[CombatDamage]` globals.
+    pub general: General,
+    /// Pre-indexed warhead / weapon-flag tables.
+    pub weapons: WeaponIndex,
+    /// Per-techno ability overlays keyed by `Techno.index`.
+    abilities: BTreeMap<u16, AbilityProfile>,
+    /// Lowercased country id → binding.
+    countries: BTreeMap<String, Country>,
+    /// Countries list order (lowercased keys).
+    country_order: Vec<String>,
+    /// Production house / stolen-tech / BuildLimit gates keyed by `Techno.index`.
+    prod_gates: BTreeMap<u16, ProdGate>,
+    /// Lowercased MissileSpawn id → (pause, tilt, raise) from General family.
+    missile_stage: BTreeMap<String, (u16, u16, u16)>,
+    /// `[Radiation]` → sim field radiation knobs (milliscale factors).
+    pub radiation: RadiationRules,
+    /// `Techno.index` → area-fire radiation deploy profile (Deployer + AreaFire + RadLevel).
+    rad_deploys: BTreeMap<u16, RadDeploySpec>,
+    /// `[CrateRules]` → sim crate generator knobs.
+    pub crates: CrateRules,
+    /// `[Powerups]` weighted rows (unsupported kinds retained for inspection).
+    powerups: Vec<PowerupWeight>,
+    /// Powerups ICBM anim / type name (e.g. `CHEMISLE`); empty when unset.
+    icbm_type: String,
+    /// `[MultiplayerDialogSettings]` lobby defaults.
+    pub mp: MpDialog,
 }
 
 impl Default for Rules {
@@ -112,6 +171,7 @@ impl Default for Rules {
             miners: BTreeMap::new(),
             ore_value: DEFAULT_ORE_VALUE,
             gem_value: DEFAULT_GEM_VALUE,
+            harvester_too_far: DEFAULT_HARVESTER_TOO_FAR,
             base_units: default_base_units(),
             harvesters_per_refinery: DEFAULT_HARVESTERS_PER_REFINERY,
             ai_slave_miner_number: DEFAULT_AI_SLAVE_MINER_NUMBER,
@@ -120,7 +180,9 @@ impl Default for Rules {
             proc_alternate: Vec::new(),
             index_keys: Vec::new(),
             factory_lanes: BTreeMap::new(),
+            barracks: BTreeMap::new(),
             considered_aircraft_ids: BTreeSet::new(),
+            non_base_normal: BTreeSet::new(),
             resource_flags: BTreeMap::new(),
             harvester_units: Vec::new(),
             build_refinery: Vec::new(),
@@ -128,14 +190,96 @@ impl Default for Rules {
             free_units: BTreeMap::new(),
             soylents: BTreeMap::new(),
             aircraft_ids: BTreeSet::new(),
+            general: General::default(),
+            weapons: WeaponIndex::default(),
+            abilities: BTreeMap::new(),
+            countries: BTreeMap::new(),
+            country_order: Vec::new(),
+            prod_gates: BTreeMap::new(),
+            missile_stage: BTreeMap::new(),
+            radiation: RadiationRules::default(),
+            rad_deploys: BTreeMap::new(),
+            crates: CrateRules::default(),
+            powerups: Vec::new(),
+            icbm_type: String::new(),
+            mp: MpDialog::default(),
         }
     }
+}
+
+/// Lobby / skirmish defaults from `[MultiplayerDialogSettings]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MpDialog {
+    pub min_money: u32,
+    pub money: u32,
+    pub max_money: u32,
+    pub money_increment: u32,
+    pub min_unit_count: u8,
+    pub unit_count: u8,
+    pub max_unit_count: u8,
+    pub crates: bool,
+    pub game_speed: u8,
+    pub mcv_redeploys: bool,
+    pub short_game: bool,
+    pub super_weapons: bool,
+    /// Global tech-level ceiling for multiplayer production / starting force.
+    pub tech_level: i8,
+    pub allies_allowed: bool,
+    pub ally_change_allowed: bool,
+    pub must_ally: bool,
+    pub bridge_destruction: bool,
+    pub multi_engineer: bool,
+    pub tiberium_grows: bool,
+}
+
+impl Default for MpDialog {
+    fn default() -> Self {
+        Self {
+            min_money: 5_000,
+            money: 10_000,
+            max_money: 10_000,
+            money_increment: 100,
+            min_unit_count: 0,
+            unit_count: 0,
+            max_unit_count: 10,
+            crates: false,
+            game_speed: 0,
+            mcv_redeploys: true,
+            short_game: true,
+            super_weapons: false,
+            tech_level: 10,
+            allies_allowed: false,
+            ally_change_allowed: true,
+            must_ally: false,
+            bridge_destruction: true,
+            multi_engineer: false,
+            tiberium_grows: true,
+        }
+    }
+}
+
+/// Stolen-tech side bits (matches baseline `SideType` used by RequiresStolen*).
+pub const STOLEN_ALLIED: u8 = 1 << 0;
+pub const STOLEN_SOVIET: u8 = 1 << 1;
+pub const STOLEN_THIRD: u8 = 1 << 2;
+
+/// Per-type production admission overlay (house lists, stolen tech, BuildLimit).
+#[derive(Clone, Debug, Default)]
+pub struct ProdGate {
+    pub required_houses: Vec<String>,
+    pub forbidden_houses: Vec<String>,
+    /// Bitmask of [`STOLEN_ALLIED`] / [`STOLEN_SOVIET`] / [`STOLEN_THIRD`].
+    pub requires_stolen: u8,
+    /// Missing BuildLimit → [`i32::MAX`] (unlimited). Explicit `0` → never for humans.
+    pub build_limit: i32,
 }
 
 impl Rules {
     /// Build an index from INI-like sections. Malformed or oversized input is skipped or clamped.
     pub fn new(sections: &Sections) -> Self {
         let lookup = SectionIndex::build(sections);
+        let general = General::new(&lookup);
+        let weapons = WeaponIndex::build(&lookup);
         let mut by_id = BTreeMap::new();
 
         // kind: 0 infantry, 1 vehicle/aircraft, 2 building
@@ -144,12 +288,6 @@ impl Rules {
         ingest_types(&lookup, "AircraftTypes", 1, true, &mut by_id);
         ingest_types(&lookup, "BuildingTypes", 2, false, &mut by_id);
 
-        let max_recall = parse_chrono_harv_too_far(&lookup);
-        let proc_alternate = parse_list(
-            lookup
-                .value("General", "PrerequisiteProcAlternate")
-                .unwrap_or(""),
-        );
         let mut index_keys = Vec::with_capacity(by_id.len());
         for (i, (key, techno)) in by_id.iter_mut().enumerate() {
             let idx = i.min(usize::from(u16::MAX)) as u16;
@@ -158,14 +296,26 @@ impl Rules {
         }
         let factory_tables = factory_lane::build_tables(&lookup, &by_id);
         let resource_tables = resource_economy::build_tables(&lookup, &by_id);
+        let ability_tables = abilities::build_tables(&lookup, &by_id);
         let dock_allows = parse_dock_allows(&lookup, &by_id);
         let aircraft_ids = collect_aircraft_ids(&lookup, &by_id);
         let (free_units, soylents) = parse_free_units_and_soylents(&lookup, &by_id, &aircraft_ids);
+        let prod_gates = parse_prod_gates(&lookup, &by_id);
+        let missile_stage = parse_missile_stage_table(&lookup, &by_id);
+        // Prefer General.HarvesterUnit when present; resource table already parsed the same key.
+        let harvester_units = if general.harvester_units.is_empty() {
+            resource_tables.harvester_units
+        } else {
+            general.harvester_units.clone()
+        };
+        let (powerups, icbm_type) = parse_powerups(&lookup);
+        let radiation = general.radiation.to_rules();
+        let rad_deploys = collect_rad_deploys(&lookup, &by_id);
         Self {
             by_id,
             overload: parse_overload(&lookup),
-            queue_capacity: parse_queue_capacity(&lookup),
-            miners: parse_miner_profiles(&lookup, max_recall),
+            queue_capacity: general.queue_capacity,
+            miners: parse_miner_profiles(&lookup, general.chrono_harv_too_far),
             ore_value: parse_ore_gem_value(
                 lookup.value("Riparius", "Value").unwrap_or(""),
                 DEFAULT_ORE_VALUE,
@@ -174,28 +324,38 @@ impl Rules {
                 lookup.value("Cruentus", "Value").unwrap_or(""),
                 DEFAULT_GEM_VALUE,
             ),
-            base_units: parse_base_units(&lookup),
-            harvesters_per_refinery: parse_difficulty_triple(
-                lookup.value("General", "HarvestersPerRefinery"),
-                DEFAULT_HARVESTERS_PER_REFINERY,
-            ),
-            ai_slave_miner_number: parse_difficulty_triple(
-                lookup.value("General", "AISlaveMinerNumber"),
-                DEFAULT_AI_SLAVE_MINER_NUMBER,
-            ),
-            buildup_ticks: parse_buildup_ticks(&lookup),
+            harvester_too_far: general.harvester_too_far,
+            base_units: general.base_units.clone(),
+            harvesters_per_refinery: general.harvesters_per_refinery,
+            ai_slave_miner_number: general.ai_slave_miner_number,
+            buildup_ticks: general.buildup_ticks,
             build_rate: BuildRate::new(&lookup),
-            proc_alternate,
+            proc_alternate: general.proc_alternate.clone(),
             index_keys,
             factory_lanes: factory_tables.lanes,
+            barracks: factory_tables.barracks,
             considered_aircraft_ids: factory_tables.considered_aircraft,
+            non_base_normal: factory_tables.non_base_normal,
             resource_flags: resource_tables.flags,
-            harvester_units: resource_tables.harvester_units,
+            harvester_units,
             build_refinery: resource_tables.build_refinery,
             dock_allows,
             free_units,
             soylents,
             aircraft_ids,
+            general,
+            weapons,
+            abilities: ability_tables.by_index,
+            countries: ability_tables.countries,
+            country_order: ability_tables.country_order,
+            prod_gates,
+            missile_stage,
+            radiation,
+            rad_deploys,
+            crates: parse_crate_rules(&lookup),
+            powerups,
+            icbm_type,
+            mp: parse_mp_dialog(&lookup),
         }
     }
 
@@ -240,6 +400,10 @@ impl Rules {
         self.by_id.values()
     }
 
+    pub(crate) fn barracks_door(&self, index: u16) -> Option<BarracksDoor> {
+        self.barracks.get(&index).copied()
+    }
+
     /// Ground weapons-factory exit lane for `Techno.index`, if any.
     pub(crate) fn factory_lane(&self, index: u16) -> Option<FactoryLane> {
         self.factory_lanes.get(&index).copied()
@@ -250,6 +414,18 @@ impl Rules {
         self.considered_aircraft_ids.contains(&index)
     }
 
+    /// Whether a building at `Techno.index` may anchor placement (`BaseNormal`, default yes).
+    /// Non-buildings and unknown indices never anchor.
+    pub fn base_normal(&self, index: u16) -> bool {
+        let Some(techno) = self.get_by_index(index) else {
+            return false;
+        };
+        if techno.kind != 2 {
+            return false;
+        }
+        !self.non_base_normal.contains(&index)
+    }
+
     /// ResourceDestination / ResourceGatherer flags for `Techno.index`.
     pub(crate) fn resource_flags(&self, index: u16) -> ResourceFlags {
         self.resource_flags.get(&index).copied().unwrap_or_default()
@@ -257,12 +433,66 @@ impl Rules {
 
     /// First General.HarvesterUnit vehicle owned by `faction`, if any.
     pub(crate) fn standard_miner_for(&self, faction: u8) -> Option<&Techno> {
-        resource_economy::standard_miner_for(&self.by_id, &self.harvester_units, faction)
+        resource_economy::standard_miner_for(
+            &self.by_id,
+            &self.harvester_units,
+            faction,
+            Some(&self.countries),
+        )
     }
 
     /// First AI.BuildRefinery building owned by `faction`, if any.
     pub(crate) fn buildable_refinery_for(&self, faction: u8) -> Option<&Techno> {
-        resource_economy::buildable_refinery_for(&self.by_id, &self.build_refinery, faction)
+        resource_economy::buildable_refinery_for(
+            &self.by_id,
+            &self.build_refinery,
+            faction,
+            Some(&self.countries),
+        )
+    }
+
+    /// Country-aware Owner match for combatant `faction` (0/1/2).
+    pub(crate) fn faction_owns(&self, faction: u8, techno: &Techno) -> bool {
+        faction_owns_with_countries(faction, techno, Some(&self.countries))
+    }
+
+    /// Production house / stolen / BuildLimit gate for `Techno.index`.
+    pub fn prod_gate(&self, index: u16) -> Option<&ProdGate> {
+        self.prod_gates.get(&index)
+    }
+
+    /// RequiredHouses / ForbiddenHouses check for an optional country id.
+    /// Missing country → only ForbiddenHouses can refuse (RequiredHouses skipped).
+    pub fn available_to_country(&self, techno: &Techno, country_id: Option<&str>) -> bool {
+        let Some(gate) = self.prod_gates.get(&techno.index) else {
+            return true;
+        };
+        available_to_country_gate(gate, country_id)
+    }
+
+    /// Stolen-tech prerequisite mask check (`stolen` uses [`STOLEN_*`] bits).
+    pub fn meets_stolen_tech(&self, techno: &Techno, stolen: u8) -> bool {
+        let need = self
+            .prod_gates
+            .get(&techno.index)
+            .map(|g| g.requires_stolen)
+            .unwrap_or(0);
+        need & !stolen == 0
+    }
+
+    /// BuildLimit for `techno` (`i32::MAX` = unlimited when unset).
+    pub fn build_limit_of(&self, techno: &Techno) -> i32 {
+        self.prod_gates
+            .get(&techno.index)
+            .map(|g| g.build_limit)
+            .unwrap_or(i32::MAX)
+    }
+
+    /// Pause / tilt / raise frames for a MissileSpawn type name (General family).
+    /// Cruise (`CMisl`) maps tilt frames into `raise` (baseline raise task). Missing → `None`.
+    pub fn missile_staging_for(&self, spawn_id: &str) -> Option<(u16, u16, u16)> {
+        let key = normalize_key(spawn_id);
+        self.missile_stage.get(&key).copied()
     }
 
     /// Miner `Dock=` allow-list as building [`Techno::index`] values.
@@ -292,6 +522,132 @@ impl Rules {
             Some(v) if v > 0 => v,
             _ => techno.cost,
         }
+    }
+
+    /// Ability / facility overlay for `Techno.index`, when any sim-facing field is set.
+    pub fn abilities(&self, index: u16) -> Option<&AbilityProfile> {
+        self.abilities.get(&index)
+    }
+
+    /// Case-insensitive country lookup by id.
+    pub fn country(&self, id: &str) -> Option<&Country> {
+        map_get_normalized(&self.countries, id)
+    }
+
+    /// Stable iteration over indexed countries (Countries list order).
+    pub fn countries(&self) -> impl Iterator<Item = &Country> {
+        self.country_order
+            .iter()
+            .filter_map(|key| self.countries.get(key))
+    }
+
+    /// Case-insensitive warhead profile from the pre-built weapon index.
+    pub fn warhead(&self, name: &str) -> Option<&WarheadProfile> {
+        self.weapons.warhead(name)
+    }
+
+    /// Case-insensitive weapon flags from the pre-built weapon index.
+    pub fn weapon_flags(&self, name: &str) -> Option<&WeaponFlags> {
+        self.weapons.flags(name)
+    }
+
+    /// Action 42 / WeaponTypes ordinal → `(damage, warhead)`.
+    /// Missing ordinal or warhead → `None` (baseline skips the detonation).
+    pub fn weapon_by_ordinal(&self, ordinal: i32) -> Option<(i32, &WarheadProfile)> {
+        self.weapons.by_ordinal(ordinal)
+    }
+
+    /// MakeInfantry mutation delay ticks (General.MutationDuration or stand-in).
+    pub fn mutation_duration(&self) -> u32 {
+        self.general.mutation.duration_ticks
+    }
+
+    /// Preferred mutant infantry type id (`AnimToInfantry[0]` / `BRUTE`).
+    pub fn mutation_infantry(&self) -> &str {
+        self.general.mutation.brute.as_str()
+    }
+
+    /// ICBM crate type / anim name from `[Powerups]` (e.g. `CHEMISLE`).
+    pub fn icbm_type(&self) -> &str {
+        self.icbm_type.as_str()
+    }
+
+    /// AudioVisual AllyReveal — seed for intel-share party links.
+    pub fn intel_share(&self) -> bool {
+        self.general.audio_visual.ally_reveal
+    }
+
+    /// Weighted `[Powerups]` rows for the field crate generator.
+    pub fn powerups(&self) -> &[PowerupWeight] {
+        &self.powerups
+    }
+
+    /// Mineral growth pulse interval (Riparius.Growth / GrowthRate / 300).
+    pub fn mineral_growth_interval(&self) -> u32 {
+        self.general.mineral.pulse_ticks.max(1)
+    }
+
+    /// Ambient change rate / step milliscale for field lighting.
+    pub fn ambient_change(&self) -> (u16, u16) {
+        (
+            self.general.audio_visual.ambient_change_rate_1000,
+            self.general.audio_visual.ambient_change_step_1000,
+        )
+    }
+
+    /// Area-fire radiation deploy profile for a techno (`None` when not a rad deployer).
+    pub fn rad_deploy(&self, techno: &Techno) -> Option<RadDeploySpec> {
+        self.rad_deploys.get(&techno.index).copied()
+    }
+
+    /// Area-fire radiation deploy profile by type id (`None` when missing / not a deployer).
+    pub fn rad_deploy_of(&self, type_id: &str) -> Option<RadDeploySpec> {
+        let techno = self.get(type_id)?;
+        self.rad_deploy(techno)
+    }
+
+    #[cfg(test)]
+    fn rad_hit_slots_of(&self, type_id:&str) -> [Option<RadHitSpec>; 2] {
+        let Some(unit) = self.get(type_id) else { return [None,None] };
+        [unit.primary.as_ref().and_then(|w| w.radiation),
+         unit.secondary.as_ref().and_then(|w| w.radiation)]
+    }
+
+    /// AllowedToStartInMultiplayer for a techno (missing ability row → true).
+    pub fn allowed_to_start(&self, techno: &Techno) -> bool {
+        self.abilities
+            .get(&techno.index)
+            .map(|a| a.allowed_to_start)
+            .unwrap_or(true)
+    }
+
+    /// Effective flight level: per-type override else General.FlightLevel.
+    pub fn flight_level_of(&self, techno: &Techno) -> u16 {
+        let per = self
+            .abilities
+            .get(&techno.index)
+            .map(|a| a.flight_level)
+            .unwrap_or(0);
+        effective_flight_level(per, self.general.flight_level)
+    }
+
+    /// True when the type is listed in General.PadAircraft.
+    pub fn is_pad_aircraft(&self, type_id: &str) -> bool {
+        is_pad_aircraft(&self.general.pad_aircraft, type_id)
+    }
+
+    /// Crew occupy-fire weapon name for garrison swap (`elite` = Elite rank).
+    pub fn crew_occupy_weapon(&self, techno: &Techno, elite: bool) -> Option<String> {
+        let Some(ab) = self.abilities.get(&techno.index) else {
+            return None;
+        };
+        crew_occupy_weapon_name(
+            &ab.occupy_weapon,
+            &ab.elite_occupy_weapon,
+            &ab.primary_weapon,
+            &ab.elite_primary,
+            elite,
+        )
     }
 }
 
@@ -392,6 +748,28 @@ pub struct Techno {
     pub body_turn: Option<u16>,
 }
 
+/// Once-parsed area-fire radiation deploy weapon (no type-name hardcoding).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RadDeploySpec {
+    /// Weapon `RadLevel` epicenter strength.
+    pub level: u16,
+    /// `CellSpread + 1` radius in 1/256 cells.
+    pub radius_256: u16,
+    /// Weapon `FireOnce` — single pulse then idle while still deployed.
+    pub fire_once: bool,
+    /// Techno `UndeployDelay` ticks; `0` = stay until toggle / leave.
+    pub undeploy_delay: u16,
+}
+
+/// Weapon impact radiation at the detonation cell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RadHitSpec {
+    /// Weapon `RadLevel` epicenter strength.
+    pub level: u16,
+    /// `CellSpread + 1` radius in 1/256 cells.
+    pub radius_256: u16,
+}
+
 /// Carrier hangar: which gun slots spawn craft, and reload / regen timers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WingRules {
@@ -418,6 +796,7 @@ pub struct SpinRules {
 /// `targets`: 0 none, 1 ground(+water), 2 air, 3 both — from Projectile AA/AG.
 #[derive(Debug, Clone)]
 pub struct Weapon {
+    pub radiation: Option<RadHitSpec>,
     pub damage: i32,
     pub range_256: i32,
     pub rof: u16,
@@ -532,6 +911,14 @@ fn parse_techno(lookup: &SectionIndex<'_>, id: String, kind: u8, from_aircraft: 
         &burst_delays,
         Some(section),
     );
+    // The area-fire pulse owns exactly the deploy slot. A regular weapon
+    // may have the same radius and strength without being a deploy weapon.
+    if parse_rad_deploy(lookup, section, kind).is_some() {
+        let index = parse_i32_floor(lookup.value(section, "DeployFireWeapon").unwrap_or("")).unwrap_or(1);
+        if let Some(w) = (if index==0 { &mut primary } else { &mut secondary }).as_mut() {
+            w.radiation = None;
+        }
+    }
     let spin = parse_spin(lookup, section, &burst_delays);
     if let Some((_, first, second)) = spin.as_ref().and_then(|r| r.stages.first()) {
         primary = Some(first.clone());
@@ -710,6 +1097,7 @@ fn parse_returnable(lookup: &SectionIndex<'_>, section: &str) -> bool {
 
 /// LandTargeting / NavalTargeting and surface flags. Missing keys → default (0 / false).
 /// `promoted` is set when only secondary resolves (lone-secondary elevation).
+/// Naval + Underwater → dynamic dive (baseline SubmergibleTrait); starts surfaced.
 fn parse_naval(
     lookup: &SectionIndex<'_>,
     section: &str,
@@ -717,27 +1105,59 @@ fn parse_naval(
     secondary: &Option<Weapon>,
 ) -> NavalProfile {
     let speed_type = lookup.value(section, "SpeedType").unwrap_or("").trim();
-    NavalProfile {
-        land: parse_u8_range(
-            lookup.value(section, "LandTargeting").unwrap_or(""),
-            0,
-            0,
-            2,
-        ),
-        sea: parse_u8_range(
-            lookup.value(section, "NavalTargeting").unwrap_or(""),
-            0,
-            0,
-            7,
-        ),
-        underwater: parse_bool(lookup.value(section, "Underwater").unwrap_or(""), false),
-        organic: parse_bool(lookup.value(section, "Organic").unwrap_or(""), false),
-        unnatural: parse_bool(lookup.value(section, "Unnatural").unwrap_or(""), false),
-        naval: parse_bool(lookup.value(section, "Naval").unwrap_or(""), false),
-        floats: eq_key(speed_type, "Float"),
-        spawned: parse_bool(lookup.value(section, "Spawned").unwrap_or(""), false),
-        promoted: primary.is_none() && secondary.is_some(),
+    let underwater_type = parse_bool(lookup.value(section, "Underwater").unwrap_or(""), false);
+    let naval = parse_bool(lookup.value(section, "Naval").unwrap_or(""), false);
+    // Non-exhaustive: mutate Default outside sim (no struct literal).
+    let mut profile = NavalProfile::default();
+    profile.land = parse_u8_range(
+        lookup.value(section, "LandTargeting").unwrap_or(""),
+        0,
+        0,
+        2,
+    );
+    profile.sea = parse_u8_range(
+        lookup.value(section, "NavalTargeting").unwrap_or(""),
+        0,
+        0,
+        7,
+    );
+    // Static submerged only when Underwater without naval dive clocks.
+    profile.underwater = underwater_type && !naval;
+    profile.organic = parse_bool(lookup.value(section, "Organic").unwrap_or(""), false);
+    profile.unnatural = parse_bool(lookup.value(section, "Unnatural").unwrap_or(""), false);
+    profile.naval = naval;
+    profile.floats = eq_key(speed_type, "Float");
+    profile.spawned = parse_bool(lookup.value(section, "Spawned").unwrap_or(""), false);
+    profile.promoted = primary.is_none() && secondary.is_some();
+    // Baseline: every naval Underwater vehicle gets SubmergibleTrait(cloakingSpeed, stages).
+    if naval && underwater_type {
+        let speed = match parse_number(lookup.value(section, "CloakingSpeed").unwrap_or("")) {
+            Some(n) if n.is_finite() && n > 0.0 => {
+                let v = n.trunc() as i64;
+                v.clamp(1, 255) as u8
+            }
+            // TechnoRules default CloakingSpeed=7 when the key is absent.
+            _ => 7,
+        };
+        let stages = match parse_number(lookup.value("General", "CloakingStages").unwrap_or("")) {
+            Some(n) if n.is_finite() && n >= 0.0 => {
+                let v = n.trunc() as i64;
+                v.clamp(0, 255) as u8
+            }
+            _ => 9,
+        };
+        let delay_min =
+            parse_u16_clamped(lookup.value("General", "CloakDelay").unwrap_or("")).unwrap_or(0);
+        let cloak_delay = u16::try_from(u32::from(delay_min).saturating_mul(900).min(u32::from(u16::MAX)))
+            .unwrap_or(u16::MAX);
+        profile.cloaking_speed = speed;
+        profile.cloaking_stages = stages;
+        profile.cloak_delay = cloak_delay;
+        // Start surfaced; tick_dives submerges after cloak_delay (baseline isActive=false).
+        profile.underwater = false;
+        profile.dive_cd = cloak_delay;
     }
+    profile
 }
 
 /// Shelter capacity / occupier weapon profile. Ordinary technos stay [`Quarters::default`].
@@ -1024,29 +1444,296 @@ fn parse_overload(lookup: &SectionIndex<'_>) -> Overload {
     }
 }
 
-/// General.MaximumQueuedObjects + 1 → queue capacity; missing/illegal → 30; clamp 1..=64.
-fn parse_queue_capacity(lookup: &SectionIndex<'_>) -> usize {
-    match parse_number(
-        lookup
-            .value("General", "MaximumQueuedObjects")
-            .unwrap_or(""),
-    ) {
-        None => DEFAULT_QUEUE_CAPACITY,
-        Some(n) => {
+/// `[CrateRules]` → sim [`CrateRules`].
+fn parse_crate_rules(lookup: &SectionIndex<'_>) -> CrateRules {
+    let mut c = CrateRules::default();
+    c.maximum = parse_u16_clamped(lookup.value("CrateRules", "CrateMaximum").unwrap_or(""))
+        .unwrap_or(u16::from(c.maximum))
+        .min(255) as u8;
+    c.minimum = parse_u16_clamped(lookup.value("CrateRules", "CrateMinimum").unwrap_or(""))
+        .unwrap_or(u16::from(c.minimum))
+        .min(255) as u8;
+    if c.minimum > c.maximum {
+        c.minimum = c.maximum;
+    }
+    c.radius = match parse_number(lookup.value("CrateRules", "CrateRadius").unwrap_or("")) {
+        Some(n) if n.is_finite() && n >= 0.0 => {
             let v = n.trunc() as i64;
-            if v < 0 {
-                DEFAULT_QUEUE_CAPACITY
-            } else {
-                (v as u64).saturating_add(1).clamp(1, 64) as usize
+            v.clamp(0, 255) as u8
+        }
+        _ => c.radius,
+    };
+    c.regen = parse_u16_clamped(lookup.value("CrateRules", "CrateRegen").unwrap_or(""))
+        .unwrap_or(u16::from(c.regen))
+        .min(255) as u8;
+    c.free_mcv = parse_bool(
+        lookup.value("CrateRules", "FreeMCV").unwrap_or("yes"),
+        true,
+    );
+    c
+}
+
+/// `[Powerups]` rows + ICBM anim name. Format: `shares,anim,water[,data]`.
+fn parse_powerups(lookup: &SectionIndex<'_>) -> (Vec<PowerupWeight>, String) {
+    let mut out = Vec::new();
+    let mut icbm = String::new();
+    let Some(entries) = lookup.get("Powerups") else {
+        return (out, icbm);
+    };
+    for (key, raw) in entries {
+        let Some(kind) = powerup_kind_from_name(key) else {
+            continue;
+        };
+        let parts: Vec<&str> = raw.split(',').map(str::trim).collect();
+        if parts.is_empty() {
+            continue;
+        }
+        let shares = match parse_number(parts[0]) {
+            Some(n) if n.is_finite() && n >= 0.0 => {
+                let v = n.trunc() as i64;
+                v.clamp(0, i64::from(u16::MAX)) as u16
+            }
+            _ => 0,
+        };
+        let anim = parts.get(1).copied().unwrap_or("");
+        let water_ok = parts
+            .get(2)
+            .map(|w| parse_bool(w, false))
+            .unwrap_or(false);
+        let data = parts.get(3).map(|d| parse_powerup_data(d)).unwrap_or(0);
+        if kind == PowerupKind::Icbm {
+            let name = clamp_name(anim);
+            if !name.is_empty() && !eq_key(&name, "<none>") {
+                icbm = name;
             }
         }
+        if out.len() >= 32 {
+            continue;
+        }
+        out.push(PowerupWeight {
+            kind,
+            shares,
+            water_ok,
+            data,
+        });
+    }
+    (out, icbm)
+}
+
+fn powerup_kind_from_name(name: &str) -> Option<PowerupKind> {
+    if eq_key(name, "Armor") {
+        Some(PowerupKind::Armor)
+    } else if eq_key(name, "Firepower") {
+        Some(PowerupKind::Firepower)
+    } else if eq_key(name, "HealBase") {
+        Some(PowerupKind::HealBase)
+    } else if eq_key(name, "Money") {
+        Some(PowerupKind::Money)
+    } else if eq_key(name, "Reveal") {
+        Some(PowerupKind::Reveal)
+    } else if eq_key(name, "Speed") {
+        Some(PowerupKind::Speed)
+    } else if eq_key(name, "Veteran") {
+        Some(PowerupKind::Veteran)
+    } else if eq_key(name, "Unit") {
+        Some(PowerupKind::Unit)
+    } else if eq_key(name, "Invulnerability") {
+        Some(PowerupKind::Invulnerability)
+    } else if eq_key(name, "IonStorm") {
+        Some(PowerupKind::IonStorm)
+    } else if eq_key(name, "Gas") {
+        Some(PowerupKind::Gas)
+    } else if eq_key(name, "Tiberium") {
+        Some(PowerupKind::Tiberium)
+    } else if eq_key(name, "Pod") {
+        Some(PowerupKind::Pod)
+    } else if eq_key(name, "Cloak") {
+        Some(PowerupKind::Cloak)
+    } else if eq_key(name, "Darkness") {
+        Some(PowerupKind::Darkness)
+    } else if eq_key(name, "Explosion") {
+        Some(PowerupKind::Explosion)
+    } else if eq_key(name, "ICBM") {
+        Some(PowerupKind::Icbm)
+    } else if eq_key(name, "Napalm") {
+        Some(PowerupKind::Napalm)
+    } else if eq_key(name, "Squad") {
+        Some(PowerupKind::Squad)
+    } else {
+        None
     }
 }
 
-/// General.BuildupTime minutes → floor(minutes × 900) ticks; missing/illegal → 0.
-fn parse_buildup_ticks(lookup: &SectionIndex<'_>) -> u32 {
-    parse_nonneg_minutes_ticks_900(lookup.value("General", "BuildupTime").unwrap_or(""))
-        .unwrap_or(0)
+fn parse_powerup_data(raw: &str) -> i32 {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return 0;
+    }
+    match parse_number(trimmed) {
+        Some(n) if n.is_finite() => {
+            // Multipliers (1.5 armor) → milliscale; whole credits stay as trunc.
+            if trimmed.contains('.') {
+                let milli = (n * 1000.0).trunc() as i64;
+                milli.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+            } else {
+                let v = n.trunc() as i64;
+                v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// `[MultiplayerDialogSettings]` lobby defaults.
+fn parse_mp_dialog(lookup: &SectionIndex<'_>) -> MpDialog {
+    let mut m = MpDialog::default();
+    let section = "MultiplayerDialogSettings";
+    m.min_money = trunc_u32_money(lookup.value(section, "MinMoney").unwrap_or(""), m.min_money);
+    m.money = trunc_u32_money(lookup.value(section, "Money").unwrap_or(""), m.money);
+    m.max_money = trunc_u32_money(lookup.value(section, "MaxMoney").unwrap_or(""), m.max_money);
+    m.money_increment =
+        trunc_u32_money(lookup.value(section, "MoneyIncrement").unwrap_or(""), m.money_increment);
+    m.min_unit_count = parse_u16_clamped(lookup.value(section, "MinUnitCount").unwrap_or(""))
+        .unwrap_or(u16::from(m.min_unit_count))
+        .min(255) as u8;
+    m.unit_count = parse_u16_clamped(lookup.value(section, "UnitCount").unwrap_or(""))
+        .unwrap_or(u16::from(m.unit_count))
+        .min(255) as u8;
+    m.max_unit_count = parse_u16_clamped(lookup.value(section, "MaxUnitCount").unwrap_or(""))
+        .unwrap_or(u16::from(m.max_unit_count))
+        .min(255) as u8;
+    m.crates = parse_bool(lookup.value(section, "Crates").unwrap_or(""), m.crates);
+    m.game_speed = parse_u16_clamped(lookup.value(section, "GameSpeed").unwrap_or(""))
+        .unwrap_or(u16::from(m.game_speed))
+        .min(255) as u8;
+    m.mcv_redeploys = parse_bool(
+        lookup.value(section, "MCVRedeploys").unwrap_or("yes"),
+        true,
+    );
+    m.short_game = parse_bool(lookup.value(section, "ShortGame").unwrap_or("yes"), true);
+    m.super_weapons =
+        parse_bool(lookup.value(section, "SuperWeapons").unwrap_or(""), false);
+    m.tech_level = parse_i32_floor(lookup.value(section, "TechLevel").unwrap_or(""))
+        .unwrap_or(i32::from(m.tech_level))
+        .clamp(0, 10) as i8;
+    m.allies_allowed = parse_bool(
+        lookup.value(section, "AlliesAllowed").unwrap_or(""),
+        false,
+    );
+    m.ally_change_allowed = parse_bool(
+        lookup
+            .value(section, "AllyChangeAllowed")
+            .unwrap_or("yes"),
+        true,
+    );
+    m.must_ally = parse_bool(lookup.value(section, "MustAlly").unwrap_or(""), false);
+    m.bridge_destruction = parse_bool(
+        lookup
+            .value(section, "BridgeDestruction")
+            .unwrap_or("yes"),
+        true,
+    );
+    m.multi_engineer =
+        parse_bool(lookup.value(section, "MultiEngineer").unwrap_or(""), false);
+    m.tiberium_grows = parse_bool(
+        lookup.value(section, "TiberiumGrows").unwrap_or("yes"),
+        true,
+    );
+    m
+}
+
+fn trunc_u32_money(raw: &str, default: u32) -> u32 {
+    match parse_number(raw) {
+        Some(n) if n.is_finite() && n >= 0.0 => {
+            let v = n.trunc() as i64;
+            v.clamp(0, 100_000) as u32
+        }
+        _ => default,
+    }
+}
+
+/// Collect Deployer+DeployFire area-fire + RadLevel profiles (no unit-id hardcoding).
+fn collect_rad_deploys(
+    lookup: &SectionIndex<'_>,
+    by_id: &BTreeMap<String, Techno>,
+) -> BTreeMap<u16, RadDeploySpec> {
+    let mut out = BTreeMap::new();
+    for techno in by_id.values() {
+        if let Some(spec) = parse_rad_deploy(lookup, techno.id.as_str(), techno.kind) {
+            out.insert(techno.index, spec);
+        }
+    }
+    out
+}
+
+/// Infantry/vehicle Deployer+DeployFire whose deploy-fire weapon is AreaFire with RadLevel
+/// and a warhead CellSpread > 0. Default deploy weapon slot is Secondary (`DeployFireWeapon`).
+fn parse_rad_deploy(
+    lookup: &SectionIndex<'_>,
+    section: &str,
+    kind: u8,
+) -> Option<RadDeploySpec> {
+    // Infantry and land vehicles may rad-deploy; buildings / aircraft skip.
+    if kind > 1 {
+        return None;
+    }
+    if !parse_bool(lookup.value(section, "Deployer").unwrap_or(""), false) {
+        return None;
+    }
+    if !parse_bool(lookup.value(section, "DeployFire").unwrap_or(""), false) {
+        return None;
+    }
+    // DeployFireWeapon: 0 = primary, anything else / missing → secondary (baseline default).
+    let slot = parse_i32_floor(lookup.value(section, "DeployFireWeapon").unwrap_or(""))
+        .unwrap_or(1);
+    let weapon_raw = if slot == 0 {
+        lookup.value(section, "Primary").unwrap_or("")
+    } else {
+        lookup.value(section, "Secondary").unwrap_or("")
+    };
+    let weapon = clamp_name(weapon_raw.trim());
+    if weapon.is_empty() || eq_key(&weapon, "none") {
+        return None;
+    }
+    if !parse_bool(lookup.value(&weapon, "AreaFire").unwrap_or(""), false) {
+        return None;
+    }
+    let RadHitSpec { level, radius_256 } = parse_rad_hit(lookup,&weapon)?;
+    let fire_once = parse_bool(lookup.value(&weapon, "FireOnce").unwrap_or(""), false);
+    let undeploy_delay =
+        parse_u16_clamped(lookup.value(section, "UndeployDelay").unwrap_or("")).unwrap_or(0);
+    Some(RadDeploySpec {
+        level,
+        radius_256,
+        fire_once,
+        undeploy_delay,
+    })
+}
+
+/// Weapon `RadLevel` + warhead `CellSpread` → hit-site spec (`None` when either is zero).
+fn parse_rad_hit(lookup: &SectionIndex<'_>, weapon_raw: &str) -> Option<RadHitSpec> {
+    let weapon = clamp_name(weapon_raw.trim());
+    if weapon.is_empty() || eq_key(&weapon, "none") {
+        return None;
+    }
+    let level = match parse_number(lookup.value(&weapon, "RadLevel").unwrap_or("")) {
+        Some(n) if n.is_finite() && n > 0.0 => {
+            let v = n.trunc() as i64;
+            if v <= 0 {
+                return None;
+            }
+            v.min(i64::from(u16::MAX)) as u16
+        }
+        _ => return None,
+    };
+    let warhead = clamp_name(lookup.value(&weapon, "Warhead").unwrap_or("").trim());
+    if warhead.is_empty() {
+        return None;
+    }
+    let spread = weapons::cell_spread_256(lookup, &warhead);
+    if spread == 0 { return None; }
+    let radius_256 = rera21_sim::combat::rad_site_radius_256(spread);
+    Some(RadHitSpec { level, radius_256 })
 }
 
 /// AircraftTypes ids present in `by_id` after ingest (FreeUnit must not treat these as Vehicle).
@@ -1108,28 +1795,6 @@ fn parse_free_units_and_soylents(
         }
     }
     (free_units, soylents)
-}
-
-/// General.ChronoHarvTooFarDistance → max chrono recall cells; missing/illegal → 50.
-/// 0 disables; values above 2048 clamp to 2048.
-fn parse_chrono_harv_too_far(lookup: &SectionIndex<'_>) -> u32 {
-    match parse_number(
-        lookup
-            .value("General", "ChronoHarvTooFarDistance")
-            .unwrap_or(""),
-    ) {
-        None => DEFAULT_CHRONO_HARV_TOO_FAR,
-        Some(n) => {
-            let v = n.trunc() as i64;
-            if v < 0 {
-                DEFAULT_CHRONO_HARV_TOO_FAR
-            } else if v > i64::from(MAX_CHRONO_HARV_TOO_FAR) {
-                MAX_CHRONO_HARV_TOO_FAR
-            } else {
-                v as u32
-            }
-        }
-    }
 }
 
 /// Riparius/Cruentus `Value`: trim, strict decimal integer in 1..=65535, else `default`.
@@ -1224,27 +1889,6 @@ fn default_base_units() -> Vec<String> {
         .collect()
 }
 
-/// General.BaseUnit comma list; empty / missing → three-faction MCV fallback.
-fn parse_base_units(lookup: &SectionIndex<'_>) -> Vec<String> {
-    let list = parse_list(lookup.value("General", "BaseUnit").unwrap_or(""));
-    if list.is_empty() {
-        return default_base_units();
-    }
-    list
-}
-
-/// Hard/medium/easy triple: missing key → `defaults`; key present with short list → 0 for gaps.
-fn parse_difficulty_triple(raw: Option<&str>, defaults: [u32; 3]) -> [u32; 3] {
-    let Some(raw) = raw else {
-        return defaults;
-    };
-    let mut out = [0u32; 3];
-    for (i, part) in split_list(raw).take(3).enumerate() {
-        out[i] = parse_u32_clamped(part).unwrap_or(0);
-    }
-    out
-}
-
 /// Locomotor name or full CLSID → movement scale. Missing / unknown → 0 (legacy).
 /// Ship / Vehicle / Chrono → 65; other known locomotor types → 100.
 fn parse_movement_scale(raw: &str) -> u8 {
@@ -1312,115 +1956,6 @@ fn amphibious_zone(zone: &str) -> bool {
     lower == "amphibious" || lower.starts_with("amphibious")
 }
 
-pub(super) fn resolve_weapon(
-    lookup: &SectionIndex<'_>,
-    raw: &str,
-    burst_delays: &[u8; MAX_BURST_DELAYS],
-    host: Option<&str>,
-) -> Option<Weapon> {
-    let name = raw.trim();
-    if name.is_empty() || eq_key(name, "none") {
-        return None;
-    }
-    let name = clamp_name(name);
-    let damage = parse_i32_floor(lookup.value(&name, "Damage").unwrap_or("")).unwrap_or(0);
-    let range = parse_number(lookup.value(&name, "Range").unwrap_or("")).unwrap_or(0.0);
-    let range_256 = if (range + 2.0).abs() < f64::EPSILON {
-        i32::MAX
-    } else {
-        clamp_i32((range * 256.0).trunc() as i64)
-    };
-    let rof = parse_u16_clamped(lookup.value(&name, "ROF").unwrap_or("")).unwrap_or(0);
-    let warhead = clamp_name(lookup.value(&name, "Warhead").unwrap_or("").trim());
-    let verses = if warhead.is_empty() {
-        Vec::new()
-    } else {
-        parse_verses(lookup.value(&warhead, "Verses").unwrap_or(""))
-    };
-    let targets = projectile_targets(lookup, &name);
-    let guided = projectile_rot_nonzero(lookup, &name);
-    let omni = parse_bool(lookup.value(&name, "OmniFire").unwrap_or(""), false);
-    let mut ballistics = parse_ballistics(lookup, &name, &warhead, burst_delays);
-    ballistics.minimum_256 =
-        missiles::minimum_range_256(lookup.value(&name, "MinimumRange").unwrap_or(""));
-    let mut weapon = Weapon {
-        damage,
-        range_256,
-        rof,
-        warhead,
-        verses,
-        targets,
-        ballistics,
-        guided,
-        omni,
-    };
-    if let Some(host) = host {
-        missiles::overlay_spawned_missile(lookup, host, &name, &mut weapon);
-        wing::overlay_wing_launcher(lookup, host, &name, &mut weapon);
-    }
-    Some(weapon)
-}
-
-/// Projectile / warhead → [`Ballistics`].
-/// Arcing → style 1 / speed 96; else ROT>0 and not Inviso/laser/bolt → style 2;
-/// otherwise instant. Warhead supplies spread, edge, allies, and first safe AnimList name.
-/// Weapon Burst (0/1 = single, max 8) and owning-unit BurstDelay CSV fill burst fields.
-fn parse_ballistics(
-    lookup: &SectionIndex<'_>,
-    weapon: &str,
-    warhead: &str,
-    burst_delays: &[u8; MAX_BURST_DELAYS],
-) -> Ballistics {
-    let mut ballistics = Ballistics::default();
-
-    let proj = lookup.value(weapon, "Projectile").unwrap_or("").trim();
-    if !proj.is_empty() && !eq_key(proj, "none") {
-        let arcing = parse_bool(lookup.value(proj, "Arcing").unwrap_or(""), false);
-        if arcing {
-            ballistics.style = 1;
-            ballistics.speed_256 = 96;
-        } else {
-            let rot = parse_number(lookup.value(proj, "ROT").unwrap_or("")).unwrap_or(0.0);
-            let inviso = parse_bool(lookup.value(proj, "Inviso").unwrap_or(""), false);
-            let is_laser = parse_bool(lookup.value(weapon, "IsLaser").unwrap_or(""), false);
-            let is_bolt = parse_bool(lookup.value(weapon, "IsElectricBolt").unwrap_or(""), false);
-            if rot > 0.0 && !inviso && !is_laser && !is_bolt {
-                ballistics.style = 2;
-                let speed =
-                    parse_number(lookup.value(weapon, "Speed").unwrap_or("")).unwrap_or(0.0);
-                let raw = (256.0 * speed / 100.0).trunc() as i64;
-                ballistics.speed_256 = raw.clamp(1, 256) as u16;
-            }
-        }
-    }
-
-    if !warhead.is_empty() {
-        // Keep fractional cells (e.g. .3 / .5 / 2.7); clamp 0..=8, then round(cells * 256).
-        let cells = parse_number(lookup.value(warhead, "CellSpread").unwrap_or(""))
-            .unwrap_or(0.0)
-            .clamp(0.0, 8.0);
-        ballistics.spread_256 = (cells * 256.0).round() as u16;
-
-        let edge_raw = lookup.value(warhead, "PercentAtMax").unwrap_or("").trim();
-        let edge = if edge_raw.is_empty() {
-            1000
-        } else {
-            parse_millipercent(edge_raw).unwrap_or(1000)
-        };
-        ballistics.edge_1000 = edge.clamp(0, i32::from(u16::MAX)) as u16;
-
-        ballistics.affects_allies =
-            parse_bool(lookup.value(warhead, "AffectsAllies").unwrap_or(""), true);
-        ballistics.anim = parse_anim_list_first(lookup.value(warhead, "AnimList").unwrap_or(""));
-    }
-
-    // Missing Burst keeps 0 (single-shot old path). Explicit 0/1 also single; clamp to 8.
-    ballistics.burst = parse_u8_range(lookup.value(weapon, "Burst").unwrap_or(""), 0, 0, MAX_BURST);
-    ballistics.burst_delays = *burst_delays;
-
-    ballistics
-}
-
 /// First AnimList entry that is a safe SHP basename (1..=16 of `[A-Za-z0-9_-]`), zero-padded.
 pub(super) fn parse_anim_list_first(raw: &str) -> [u8; 16] {
     let mut out = [0u8; 16];
@@ -1447,36 +1982,6 @@ fn safe_shp_basename(raw: &str) -> Option<&str> {
         return None;
     }
     Some(name)
-}
-
-/// Projectile AA defaults false, AG defaults true → targets 0/1/2/3.
-fn projectile_targets(lookup: &SectionIndex<'_>, weapon: &str) -> u8 {
-    let proj = lookup.value(weapon, "Projectile").unwrap_or("").trim();
-    let (aa, ag) = if proj.is_empty() || eq_key(proj, "none") {
-        (false, true)
-    } else {
-        let aa = parse_bool(lookup.value(proj, "AA").unwrap_or(""), false);
-        let ag = parse_bool(lookup.value(proj, "AG").unwrap_or(""), true);
-        (aa, ag)
-    };
-    match (ag, aa) {
-        (true, true) => 3,
-        (true, false) => 1,
-        (false, true) => 2,
-        (false, false) => 0,
-    }
-}
-
-/// True when the weapon's Projectile has a nonzero ROT (style is not consulted).
-fn projectile_rot_nonzero(lookup: &SectionIndex<'_>, weapon: &str) -> bool {
-    let proj = lookup.value(weapon, "Projectile").unwrap_or("").trim();
-    if proj.is_empty() || eq_key(proj, "none") {
-        return false;
-    }
-    match parse_number(lookup.value(proj, "ROT").unwrap_or("")) {
-        Some(rot) => rot != 0.0,
-        None => false,
-    }
 }
 
 pub(super) fn parse_verses(raw: &str) -> Vec<i32> {
@@ -1928,8 +2433,8 @@ pub(super) fn eq_key(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b)
 }
 
-/// TODO(compat): house lists cover only three factions; replace with real country
-/// tables later — do not invent countries.
+/// Fallback house-name lists when `Countries` is empty.
+/// Combatant faction: 0 Allies/GDI, 1 Soviet/Nod, 2 Yuri/Third.
 pub(crate) fn faction_houses(faction: u8) -> &'static [&'static str] {
     match faction {
         1 => &[
@@ -1954,10 +2459,181 @@ pub(crate) fn faction_houses(faction: u8) -> &'static [&'static str] {
     }
 }
 
+/// Map combatant faction index → [`CountrySide`] (Civilian/Mutant never match).
+pub(crate) fn faction_side(faction: u8) -> Option<CountrySide> {
+    match faction {
+        0 => Some(CountrySide::Gdi),
+        1 => Some(CountrySide::Nod),
+        2 => Some(CountrySide::Third),
+        _ => None,
+    }
+}
+
 /// True when `techno.owner` is empty or intersects [`faction_houses`] (case-insensitive).
+/// Prefer [`Rules::faction_owns`] when a parsed country catalog is available.
 pub(crate) fn faction_owns(faction: u8, techno: &Techno) -> bool {
+    faction_owns_with_countries(faction, techno, None)
+}
+
+fn available_to_country_gate(gate: &ProdGate, country_id: Option<&str>) -> bool {
+    if let Some(name) = country_id {
+        if !gate.required_houses.is_empty()
+            && !gate.required_houses.iter().any(|h| eq_key(h, name))
+        {
+            return false;
+        }
+        if gate.forbidden_houses.iter().any(|h| eq_key(h, name)) {
+            return false;
+        }
+    } else if !gate.forbidden_houses.is_empty() {
+        // No bound country: RequiredHouses cannot match; ForbiddenHouses alone cannot refuse.
+    }
+    true
+}
+
+fn parse_prod_gates(
+    lookup: &SectionIndex<'_>,
+    by_id: &BTreeMap<String, Techno>,
+) -> BTreeMap<u16, ProdGate> {
+    let mut out = BTreeMap::new();
+    for techno in by_id.values() {
+        let section = techno.id.as_str();
+        let required_houses = parse_list(lookup.value(section, "RequiredHouses").unwrap_or(""));
+        let forbidden_houses = parse_list(lookup.value(section, "ForbiddenHouses").unwrap_or(""));
+        let mut requires_stolen = 0u8;
+        if parse_bool(
+            lookup
+                .value(section, "RequiresStolenAlliedTech")
+                .unwrap_or(""),
+            false,
+        ) {
+            requires_stolen |= STOLEN_ALLIED;
+        }
+        if parse_bool(
+            lookup
+                .value(section, "RequiresStolenSovietTech")
+                .unwrap_or(""),
+            false,
+        ) {
+            requires_stolen |= STOLEN_SOVIET;
+        }
+        if parse_bool(
+            lookup
+                .value(section, "RequiresStolenThirdTech")
+                .unwrap_or(""),
+            false,
+        ) {
+            requires_stolen |= STOLEN_THIRD;
+        }
+        let build_limit = parse_prod_build_limit(lookup.value(section, "BuildLimit").unwrap_or(""));
+        if required_houses.is_empty()
+            && forbidden_houses.is_empty()
+            && requires_stolen == 0
+            && build_limit == i32::MAX
+        {
+            continue;
+        }
+        out.insert(
+            techno.index,
+            ProdGate {
+                required_houses,
+                forbidden_houses,
+                requires_stolen,
+                build_limit,
+            },
+        );
+    }
+    out
+}
+
+/// Missing / non-finite → unlimited (`i32::MAX`). Explicit 0 stays 0 (never for humans).
+fn parse_prod_build_limit(raw: &str) -> i32 {
+    let value = raw.trim();
+    if value.is_empty() {
+        return i32::MAX;
+    }
+    match parse_number(value) {
+        Some(n) if n.is_finite() => {
+            let v = n.trunc() as i64;
+            v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+        }
+        _ => i32::MAX,
+    }
+}
+
+fn parse_missile_stage_table(
+    lookup: &SectionIndex<'_>,
+    by_id: &BTreeMap<String, Techno>,
+) -> BTreeMap<String, (u16, u16, u16)> {
+    let mut out = BTreeMap::new();
+    let families = [
+        (
+            "V3RocketType",
+            "V3RocketPauseFrames",
+            "V3RocketTiltFrames",
+            false,
+        ),
+        ("DMislType", "DMislPauseFrames", "DMislTiltFrames", false),
+        ("CMislType", "CMislPauseFrames", "CMislTiltFrames", true),
+    ];
+    for techno in by_id.values() {
+        if !parse_bool(
+            lookup.value(techno.id.as_str(), "MissileSpawn").unwrap_or(""),
+            false,
+        ) {
+            continue;
+        }
+        for &(type_key, pause_key, tilt_key, cruise) in &families {
+            let typ = lookup.value("General", type_key).unwrap_or("").trim();
+            if typ.is_empty() || !eq_key(typ, &techno.id) {
+                continue;
+            }
+            let pause = parse_u16_clamped(lookup.value("General", pause_key).unwrap_or("")).unwrap_or(0);
+            let tilt = parse_u16_clamped(lookup.value("General", tilt_key).unwrap_or("")).unwrap_or(0);
+            let (tilt, raise) = if cruise {
+                // Baseline cruise raise task uses tiltFrames as vertical raise duration.
+                (0, tilt)
+            } else {
+                (tilt, 0)
+            };
+            out.insert(normalize_key(&techno.id), (pause, tilt, raise));
+            break;
+        }
+    }
+    out
+}
+
+/// Country-aware ownership: Owner id matching a `Countries` entry whose Side
+/// equals the combatant faction wins; otherwise falls back to [`faction_houses`].
+pub(crate) fn faction_owns_with_countries(
+    faction: u8,
+    techno: &Techno,
+    countries: Option<&BTreeMap<String, Country>>,
+) -> bool {
     if techno.owner.is_empty() {
         return true;
+    }
+    if let (Some(side), Some(map)) = (faction_side(faction), countries) {
+        if !map.is_empty() {
+            let mut matched_country = false;
+            for owner in &techno.owner {
+                if let Some(country) = map_get_normalized(map, owner) {
+                    matched_country = true;
+                    if country.side == side {
+                        return true;
+                    }
+                }
+            }
+            // All Owner tokens resolved to countries of other sides → refuse.
+            if matched_country
+                && techno
+                    .owner
+                    .iter()
+                    .all(|o| map_get_normalized(map, o).is_some())
+            {
+                return false;
+            }
+        }
     }
     let houses = faction_houses(faction);
     techno
@@ -1982,6 +2658,17 @@ mod tests {
             );
         }
         map
+    }
+
+    #[test]
+    fn multiplayer_aicm_wires_through_rules_general() {
+        let missing = Rules::new(&sections(&[]));
+        assert_eq!(missing.general.multiplayer_aicm, [0, 0, 0]);
+        let explicit = Rules::new(&sections(&[(
+            "General",
+            &[("MultiplayerAICM", "400,0,0")],
+        )]));
+        assert_eq!(explicit.general.multiplayer_aicm, [400, 0, 0]);
     }
 
     #[test]
@@ -2855,8 +3542,9 @@ mod tests {
         assert_eq!(hom.ballistics.style, 2);
         // 256 * 50 / 100 = 128
         assert_eq!(hom.ballistics.speed_256, 128);
-        // CellSpread clamps to 8 cells.
-        assert_eq!(hom.ballistics.spread_256, 8 * 256);
+        // Authored spreads above eight cells survive weapon and warhead parsing.
+        assert_eq!(hom.ballistics.spread_256, 99 * 256);
+        assert_eq!(rules.warhead(&hom.warhead).unwrap().spread_256, 99 * 256);
         // Empty PercentAtMax → default 1 → 1000.
         assert_eq!(hom.ballistics.edge_1000, 1000);
         assert!(hom.ballistics.affects_allies);
@@ -3274,12 +3962,18 @@ mod tests {
                     ("Damage", "1"),
                     ("Range", "1"),
                     ("ROF", "100"),
-                    ("Warhead", "SA"),
+                    ("Warhead", "RadSite"),
                     ("AreaFire", "yes"),
+                    ("RadLevel", "500"),
+                    ("FireOnce", "no"),
                 ],
             ),
             ("Controller", &[("MindControl", "yes"), ("Verses", "100%")]),
             ("SA", &[("Verses", "100%"), ("MindControl", "no")]),
+            (
+                "RadSite",
+                &[("Verses", "100%"), ("CellSpread", "3"), ("Radiation", "yes")],
+            ),
         ]);
         let rules = Rules::new(&ini);
 
@@ -3292,6 +3986,83 @@ mod tests {
         assert!(!rules.get("NOFIRE").unwrap().brace);
         assert!(!rules.get("TANKDEP").unwrap().brace);
         assert_eq!(rules.get("TANKDEP").unwrap().kind, 1);
+        // AreaFire + RadLevel deploy profile (not brace).
+        let deso = rules.rad_deploy_of("DESO").expect("rad deploy");
+        assert_eq!(deso.level, 500);
+        assert_eq!(deso.radius_256, 4*256);
+        assert!(!deso.fire_once);
+        assert!(rules.rad_deploy_of("GI").is_none());
+        assert!(rules.rad_deploy_of("TANKDEP").is_none());
+        // Deploy weapon omitted from hit slots so pulses are not double-applied.
+        assert_eq!(rules.rad_hit_slots_of("DESO"), [None, None]);
+    }
+
+    #[test]
+    fn weapon_rad_level_hit_slots_primary_secondary_and_zero_spread() {
+        let ini = sections(&[
+            ("InfantryTypes", &[("0", "RADGUN"), ("1", "NOSPREAD")]),
+            (
+                "RADGUN",
+                &[
+                    ("Primary", "RadPrimary"),
+                    ("Secondary", "RadSecondary"),
+                    ("Strength", "100"),
+                ],
+            ),
+            (
+                "NOSPREAD",
+                &[
+                    ("Primary", "RadNoSpread"),
+                    ("Strength", "100"),
+                ],
+            ),
+            (
+                "RadPrimary",
+                &[
+                    ("Damage", "20"),
+                    ("Range", "5"),
+                    ("ROF", "20"),
+                    ("Warhead", "RadWh"),
+                    ("RadLevel", "80"),
+                ],
+            ),
+            (
+                "RadSecondary",
+                &[
+                    ("Damage", "10"),
+                    ("Range", "4"),
+                    ("ROF", "30"),
+                    ("Warhead", "RadWhSmall"),
+                    ("RadLevel", "40"),
+                ],
+            ),
+            (
+                "RadNoSpread",
+                &[
+                    ("Damage", "5"),
+                    ("Range", "3"),
+                    ("ROF", "40"),
+                    ("Warhead", "SA"),
+                    ("RadLevel", "99"),
+                ],
+            ),
+            (
+                "RadWh",
+                &[("Verses", "100%"), ("CellSpread", "1.5")],
+            ),
+            (
+                "RadWhSmall",
+                &[("Verses", "100%"), ("CellSpread", "0.3")],
+            ),
+            ("SA", &[("Verses", "100%")]),
+        ]);
+        let rules = Rules::new(&ini);
+        let slots = rules.rad_hit_slots_of("RADGUN");
+        assert_eq!(slots[0], Some(RadHitSpec { level: 80, radius_256: 640 }));
+        assert_eq!(slots[1], Some(RadHitSpec { level: 40, radius_256: 333 }));
+        // RadLevel without CellSpread → no hit site.
+        assert_eq!(rules.rad_hit_slots_of("NOSPREAD"), [None, None]);
+        assert!(rules.rad_deploy_of("RADGUN").is_none());
     }
 
     #[test]
@@ -4223,6 +4994,67 @@ mod tests {
     }
 
     #[test]
+    fn prod_gates_stolen_houses_and_build_limit() {
+        let ini = sections(&[
+            ("Countries", &[("0", "Americans"), ("1", "Russians")]),
+            (
+                "Americans",
+                &[("Name", "Americans"), ("Side", "GDI"), ("Multiplay", "yes")],
+            ),
+            (
+                "Russians",
+                &[("Name", "Russians"), ("Side", "Nod"), ("Multiplay", "yes")],
+            ),
+            ("InfantryTypes", &[("0", "SEAL"), ("1", "DESO"), ("2", "E1")]),
+            (
+                "SEAL",
+                &[
+                    ("Strength", "100"),
+                    ("Owner", "Americans"),
+                    ("TechLevel", "9"),
+                    ("RequiresStolenSovietTech", "yes"),
+                    ("RequiredHouses", "Americans"),
+                    ("BuildLimit", "1"),
+                ],
+            ),
+            (
+                "DESO",
+                &[
+                    ("Strength", "100"),
+                    ("Owner", "Russians"),
+                    ("TechLevel", "9"),
+                    ("ForbiddenHouses", "Americans"),
+                    ("BuildLimit", "0"),
+                ],
+            ),
+            (
+                "E1",
+                &[
+                    ("Strength", "100"),
+                    ("Owner", "Americans,Russians"),
+                    ("TechLevel", "1"),
+                ],
+            ),
+        ]);
+        let rules = Rules::new(&ini);
+        let seal = rules.get("SEAL").unwrap();
+        assert_eq!(rules.build_limit_of(seal), 1);
+        assert!(!rules.meets_stolen_tech(seal, 0));
+        assert!(rules.meets_stolen_tech(seal, STOLEN_SOVIET));
+        assert!(rules.available_to_country(seal, Some("Americans")));
+        assert!(!rules.available_to_country(seal, Some("Russians")));
+
+        let deso = rules.get("DESO").unwrap();
+        assert_eq!(rules.build_limit_of(deso), 0);
+        assert!(!rules.available_to_country(deso, Some("Americans")));
+        assert!(rules.available_to_country(deso, Some("Russians")));
+
+        let e1 = rules.get("E1").unwrap();
+        assert_eq!(rules.build_limit_of(e1), i32::MAX);
+        assert!(rules.meets_stolen_tech(e1, 0));
+    }
+
+    #[test]
     fn naval_profile_parses_land_sea_flags_and_promotion() {
         let ini = sections(&[
             (
@@ -4318,7 +5150,10 @@ mod tests {
 
         let sub = rules.get("SUB").unwrap();
         assert!(sub.naval.naval);
-        assert!(sub.naval.underwater);
+        // Naval+Underwater → dynamic dive; starts surfaced (baseline Submergible isActive=false).
+        assert!(!sub.naval.underwater);
+        assert_eq!(sub.naval.cloaking_speed, 7);
+        assert!(sub.naval.dive_enabled());
         // Out-of-range LandTargeting / NavalTargeting clamp into 0..=2 / 0..=7.
         assert_eq!(sub.naval.land, 2);
         assert_eq!(sub.naval.sea, 7);
@@ -5049,6 +5884,43 @@ mod tests {
     }
 
     #[test]
+    fn harvester_too_far_distance_defaults_and_clamps() {
+        assert_eq!(
+            Rules::default().harvester_too_far,
+            DEFAULT_HARVESTER_TOO_FAR
+        );
+        assert_eq!(
+            Rules::new(&Sections::new()).harvester_too_far,
+            DEFAULT_HARVESTER_TOO_FAR
+        );
+        let custom = Rules::new(&sections(&[(
+            "General",
+            &[("HarvesterTooFarDistance", "12")],
+        )]));
+        assert_eq!(custom.harvester_too_far, 12);
+        let zero = Rules::new(&sections(&[(
+            "General",
+            &[("HarvesterTooFarDistance", "0")],
+        )]));
+        assert_eq!(zero.harvester_too_far, 0);
+        let junk = Rules::new(&sections(&[(
+            "General",
+            &[("HarvesterTooFarDistance", "bad")],
+        )]));
+        assert_eq!(junk.harvester_too_far, DEFAULT_HARVESTER_TOO_FAR);
+        let huge = Rules::new(&sections(&[(
+            "General",
+            &[("HarvesterTooFarDistance", "99999")],
+        )]));
+        assert_eq!(huge.harvester_too_far, MAX_HARVESTER_TOO_FAR);
+        let neg = Rules::new(&sections(&[(
+            "General",
+            &[("HarvesterTooFarDistance", "-3")],
+        )]));
+        assert_eq!(neg.harvester_too_far, DEFAULT_HARVESTER_TOO_FAR);
+    }
+
+    #[test]
     fn general_base_units_and_difficulty_triples() {
         let defaults = Rules::default();
         assert_eq!(defaults.base_units, vec!["AMCV", "SMCV", "PCV"]);
@@ -5552,5 +6424,85 @@ mod tests {
             "INI order, skip unknown, dedupe"
         );
         assert!(rules.dock_allow_list("HARV").is_none());
+    }
+
+    #[test]
+    fn radiation_crates_powerups_mp_and_rule_readers() {
+        let rules = Rules::new(&sections(&[
+            (
+                "Radiation",
+                &[
+                    ("RadDurationMultiple", "2"),
+                    ("RadApplicationDelay", "16"),
+                    ("RadLevelMax", "400"),
+                    ("RadLevelDelay", "90"),
+                    ("RadLevelFactor", "0.2"),
+                ],
+            ),
+            (
+                "CrateRules",
+                &[
+                    ("CrateMaximum", "10"),
+                    ("CrateMinimum", "2"),
+                    ("CrateRadius", "4"),
+                    ("CrateRegen", "5"),
+                    ("FreeMCV", "no"),
+                ],
+            ),
+            (
+                "Powerups",
+                &[
+                    ("Money", "20,MONEY,yes,2000"),
+                    ("ICBM", "2,CHEMISLE,yes"),
+                    ("Armor", "5,ARMOR,no,1.5"),
+                ],
+            ),
+            (
+                "MultiplayerDialogSettings",
+                &[
+                    ("Money", "8000"),
+                    ("UnitCount", "6"),
+                    ("MaxUnitCount", "10"),
+                    ("Crates", "yes"),
+                    ("TechLevel", "9"),
+                    ("MustAlly", "yes"),
+                    ("AllyChangeAllowed", "no"),
+                    ("TiberiumGrows", "no"),
+                ],
+            ),
+            ("AircraftTypes", &[("0", "ORCA")]),
+            ("ORCA", &[("Strength", "100"), ("FlightLevel", "400")]),
+            ("General", &[("FlightLevel", "900"), ("PadAircraft", "ORCA,BEAG")]),
+        ]));
+        assert_eq!(rules.radiation.duration_multiple, 2);
+        assert_eq!(rules.radiation.application_delay, 16);
+        assert_eq!(rules.radiation.level_max, 400);
+        assert_eq!(rules.radiation.level_factor, 200); // 0.2 → milliscale
+        assert_eq!(rules.general.radiation.level_factor_1000, 200);
+        assert_eq!(rules.crates.maximum, 10);
+        assert_eq!(rules.crates.minimum, 2);
+        assert_eq!(rules.crates.radius, 4);
+        assert_eq!(rules.crates.regen, 5);
+        assert!(!rules.crates.free_mcv);
+        assert_eq!(rules.icbm_type(), "CHEMISLE");
+        assert!(rules.powerups().iter().any(|p| p.kind == PowerupKind::Icbm));
+        let money = rules
+            .powerups()
+            .iter()
+            .find(|p| p.kind == PowerupKind::Money)
+            .unwrap();
+        assert_eq!(money.shares, 20);
+        assert_eq!(money.data, 2000);
+        assert_eq!(rules.mp.money, 8_000);
+        assert_eq!(rules.mp.unit_count, 6);
+        assert!(rules.mp.crates);
+        assert_eq!(rules.mp.tech_level, 9);
+        assert!(rules.mp.must_ally);
+        assert!(!rules.mp.ally_change_allowed);
+        assert!(!rules.mp.tiberium_grows);
+        let orca = rules.get("ORCA").unwrap();
+        assert_eq!(rules.flight_level_of(orca), 400);
+        assert!(rules.is_pad_aircraft("ORCA"));
+        assert!(!rules.is_pad_aircraft("BEAG2"));
     }
 }

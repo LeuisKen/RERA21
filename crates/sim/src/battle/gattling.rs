@@ -132,6 +132,10 @@ impl Battle {
         if self.units[ui].hp <= 0 {
             return false;
         }
+        // Warped-out / temporal victims do not keep spinning up.
+        if self.is_warped(self.units[ui].id) {
+            return false;
+        }
         let target = match self.agents[ui].order {
             Order::Attack { target } | Order::Guard { target } => target,
             _ => return false,

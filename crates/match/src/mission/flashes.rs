@@ -1,5 +1,7 @@
-//! Fog-safe unit flashes for mission actions 104 / 131.
+//! Fog-safe unit flashes for mission actions 104 / 131 (and script action 50 via ids).
 //! Pending requests bind once after same-tick arrivals; later same-type spawns stay dark.
+//! Presentation never emits raw cell arrays — only `flash_until` for the HUD/fog path.
+//! Cameo / anim / light flashes (41 / 64..=66 / 115) stay as `MissionCue` in actions.
 
 use std::collections::{BTreeMap, HashMap};
 

@@ -4,6 +4,7 @@
 //! skirmish/campaign start payloads, then starts the shared match session with
 //! playable / ground / facing binds before the first script tick.
 
+mod opening;
 mod sites;
 
 use crate::campaign;
@@ -14,7 +15,7 @@ use base64::Engine;
 use rera21_assets::ini::Ini;
 use rera21_assets::map::{Map, Overlay};
 use rera21_match::battle::{
-    BattleResponse, BattleSession, NativeOpening, SkirmishSeat, StartRequest, UnitDto,
+    BattleResponse, BattleSession, NativeOpening, OpeningPlan, SkirmishSeat, StartRequest, UnitDto,
 };
 use rera21_match::mission::Sections;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -35,13 +36,14 @@ const GEM_STAGE_CREDITS: u32 = 50;
 const FOUNDATION_MIN: i32 = 1;
 const FOUNDATION_MAX: i32 = 12;
 const ORE_VALUE_MAX_LEN: usize = 5;
-const MAX_SKIRMISH_MOBILES: u8 = 10;
 const SKIRMISH_START_SLOTS: u8 = 8;
 
 /// Faction index 0 allied / 1 soviet / 2 yuri.
 struct FactionKit {
     base: &'static str,
     mcv: &'static str,
+    /// Kit tank id retained for faction tables (escorts resolve from rules costs).
+    #[allow(dead_code)]
     tank: &'static str,
     infantry: &'static str,
 }
@@ -84,13 +86,13 @@ pub type LoadedScenario = (
 /// `match::vision` (large maps limited by that carrier). Returns the parsed map
 /// [`Ini`] for decor/render. Skirmish reads [`Config::setup`]: player faction
 /// follows seat country, starts use seat locations (random fills unused 1..8
-/// slots without reuse), and mobile count scales the classic 2-tank / 4-infantry
-/// mix for `0..=10` (MCV still present at 0). Every enabled seat opens as a
-/// faction MCV on its map start cell (waypoint is the MCV cell, not yard
-/// top-left); optional escort pads use MCV−offset when that footprint is free.
-/// Each seat keeps its country kit and raw [`Setup::side_for_row`] owner.
-/// Opening funds use `setup.credits` via `starting_credits` (campaign leaves
-/// `None`). `short_game` uses [`resolve_short_game`]. Skirmish fills
+/// slots without reuse), and escorts follow match opening budgets from
+/// UnitCount + country-owned costs (MCV always separate; still present at 0).
+/// Every enabled seat opens as a faction MCV on its map start cell (waypoint is
+/// the MCV cell, not yard top-left). Each seat keeps its country kit and raw
+/// [`Setup::side_for_row`] owner. Opening funds use `setup.credits` via
+/// `starting_credits` (campaign leaves `None`); stock leftovers apply after
+/// native start. `short_game` uses [`resolve_short_game`]. Skirmish fills
 /// `skirmish_seats` from enabled rows; same-team setups with no hostile opponent
 /// are rejected. Campaign paths leave seats empty.
 pub fn load(lib: &Library, cfg: &Config) -> Result<LoadedScenario, String> {
@@ -110,6 +112,7 @@ pub fn load(lib: &Library, cfg: &Config) -> Result<LoadedScenario, String> {
     rules = apply_map_rules_overlay(rules, &map_sections);
     if let Some(art) = load_art_sections_optional(lib, profile) {
         rules = merge_art_foundations(rules, &art);
+        merge_weather_rates(&mut rules, &art);
     }
 
     let (mut width, mut height) = grid_size(&land.map, &[]);
@@ -122,6 +125,7 @@ pub fn load(lib: &Library, cfg: &Config) -> Result<LoadedScenario, String> {
     } else {
         player_faction_from_setup(&cfg.setup)
     };
+    let simulation_seed = local_simulation_seed(map_name);
     let mut req = StartRequest {
         profile_id: profile.to_string(),
         width,
@@ -134,25 +138,42 @@ pub fn load(lib: &Library, cfg: &Config) -> Result<LoadedScenario, String> {
         shroud: true,
         // TODO(compat): offline sessions use map_name as the match identity;
         // other global RNG consumers are not unified yet — not full sync.
-        simulation_seed: local_simulation_seed(map_name),
+        simulation_seed,
         ..StartRequest::default()
     };
 
+    // Preserve scene metadata without starting campaign triggers in skirmish.
+    if !cfg.campaign {
+        req.scenario = map_sections.iter().find(|(k, _)| k.eq_ignore_ascii_case("Lighting"))
+            .map(|(key, rows)| Sections::from([(key.clone(), rows.clone())]));
+    }
+    let mut opening_plan: Option<OpeningPlan> = None;
     let mut initial_facings = if cfg.campaign {
         campaign::populate(&mut req, &map_ini, &land)?
     } else {
         // Skirmish: reserve start cells, entityize neutral sites first so escort
-        // rings avoid them, then place faction MCVs / mobiles.
+        // rings avoid them, then place faction MCVs / budgeted escorts.
         let rules_ref = req.rules.as_ref();
-        let (units, types, foundations, site_facings) =
-            skirmish_units_with_sites(&mut land, &map_ini, width, height, &cfg.setup, rules_ref)?;
+        let (units, types, foundations, site_facings, plan) = skirmish_units_with_sites(
+            &mut land,
+            &map_ini,
+            width,
+            height,
+            &cfg.setup,
+            rules_ref,
+            profile,
+            map_name,
+            simulation_seed,
+        )?;
+        opening_plan = Some(plan);
         req.units = units;
         req.types = types;
         req.foundations = foundations;
         req.skirmish_ai = req.rules.is_some();
         req.skirmish_seats = skirmish_seat_list(&cfg.setup)?;
-        // TODO(compat): flags[1..=4] (MCV redeploy / crates / superweapons /
-        // ally-build) are not applied to StartRequest or battle rules yet.
+        let country = resolve_country(cfg.setup.rows[0].country, 0);
+        req.player_country = Some(crate::menu::loading::COUNTRY_KEYS[country as usize].into());
+        // MCV redeploy, crates and superweapons still need rule overrides.
         site_facings
     };
     if cfg.campaign {
@@ -221,16 +242,27 @@ pub fn load(lib: &Library, cfg: &Config) -> Result<LoadedScenario, String> {
     // Degree remap of authored map bytes is owned elsewhere — pass facings as-is.
     let levels = collect_ground_levels(&land.map, width, height);
     let playable = collect_playable_mask(&land, width, height);
+    let terrain = collect_terrain_bytes(&land, width, height);
+    let overlays = collect_overlay_seed(&land.map, width, height);
+    let smudges = collect_smudge_seed(&map_ini, width, height);
     let response = session.start_native(
         req,
         NativeOpening {
             playable,
             ground_levels: levels,
             facings: &initial_facings,
+            terrain,
+            overlays,
+            smudges,
+            bridges: Vec::new(),
         },
     );
     if matches!(&response, BattleResponse::Error { .. }) {
         return Err(format!("start rejected: {response:?}"));
+    }
+    if let Some(plan) = opening_plan.as_ref() {
+        session.set_ally_build(cfg.setup.flags[4]);
+        session.apply_opening_remainders(plan);
     }
     // Tick-0 local ore cells: [rx, ry, raw data, credits per share] (unchanged path).
     if !session.set_map_ore(&ore) {
@@ -269,8 +301,9 @@ fn collect_playable_mask(land: &Terrain, width: i32, height: i32) -> Vec<bool> {
 /// (`dx`/`dy`) or world blit offsets as height. Out-of-bounds tiles are skipped;
 /// cells with no tile stay `0`. Length is always `width.saturating_mul(height)`.
 ///
-/// TODO(compat): bridge upper/lower packs that share one `(rx, ry)` keep a single
-/// layer only (taller `z` wins). Dual-deck bridge pathing is out of scope here.
+/// Stacked TMP packs on one `(rx, ry)` keep a single ground layer (taller `z`
+/// wins). Bridge upper decks are stamped later from overlay seed via
+/// `bind_terrain` / `seed_field`, not from tile z.
 fn collect_ground_levels(map: &Map, width: i32, height: i32) -> Vec<u8> {
     let cells = if width > 0 && height > 0 {
         (width as usize).saturating_mul(height as usize)
@@ -296,6 +329,74 @@ fn collect_ground_levels(map: &Map, width: i32, height: i32) -> Vec<u8> {
         }
     }
     levels
+}
+
+/// Row-major theater terrain bytes from desktop surface classes.
+///
+/// Maps `SURFACE_*` → theater bytes consumed by sim `Grid::bind_surface`
+/// (water 9, rock 7, void/clear 0/1). Finer TMP types are not exposed on
+/// [`Terrain`]; overlays still stamp walls / bridges after bind.
+fn collect_terrain_bytes(land: &Terrain, width: i32, height: i32) -> Vec<u8> {
+    let cells = if width > 0 && height > 0 {
+        (width as usize).saturating_mul(height as usize)
+    } else {
+        0
+    };
+    let mut out = vec![1u8; cells];
+    if width < 1 || height < 1 {
+        return Vec::new();
+    }
+    let w = width as usize;
+    for y in 0..height {
+        for x in 0..width {
+            let idx = (y as usize).saturating_mul(w) + (x as usize);
+            out[idx] = match land.surface(x, y) {
+                SURFACE_WATER => 9,
+                SURFACE_BLOCKED => 7,
+                SURFACE_VOID => 0,
+                _ => 1,
+            };
+        }
+    }
+    out
+}
+
+/// Authored overlay seed for match `seed_field` (walls / bridges / marks).
+fn collect_overlay_seed(map: &Map, width: i32, height: i32) -> Vec<(i32, i32, u16, u8)> {
+    let mut out = Vec::with_capacity(map.overlays.len());
+    for Overlay { rx, ry, id, data } in &map.overlays {
+        if *rx < 0 || *ry < 0 || *rx >= width || *ry >= height {
+            continue;
+        }
+        out.push((*rx, *ry, u16::from(*id), *data));
+    }
+    out
+}
+
+/// Authored `[Smudge]` entries from the map INI (`name,rx,ry`).
+fn collect_smudge_seed(ini: &Ini, width: i32, height: i32) -> Vec<(i32, i32, u16, u8, u8, bool, bool)> {
+    let Some(entries) = ini.section("Smudge") else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (_, value) in entries {
+        let mut parts = value.split(',');
+        let name = parts.next().unwrap_or("").trim();
+        let Some(rx) = parts.next().and_then(|s| s.trim().parse::<i32>().ok()) else {
+            continue;
+        };
+        let Some(ry) = parts.next().and_then(|s| s.trim().parse::<i32>().ok()) else {
+            continue;
+        };
+        if rx < 0 || ry < 0 || rx >= width || ry >= height {
+            continue;
+        }
+        let upper = name.to_ascii_uppercase();
+        let crater = upper.contains("CRATER");
+        let burn = upper.contains("BURN");
+        out.push((rx, ry, 0u16, 1u8, 1u8, crater, burn));
+    }
+    out
 }
 
 fn normalize_profile(profile: &str) -> &'static str {
@@ -351,20 +452,6 @@ fn resolve_country(country: u8, seat_row: usize) -> u8 {
 fn player_faction_from_setup(setup: &Setup) -> u8 {
     let country = resolve_country(setup.rows[0].country, 0);
     country_to_faction(country)
-}
-
-/// Scale the classic 6-mobile mix (2 tanks + 4 infantry) across `0..=10`.
-fn skirmish_mobile_kinds(unit_count: u8) -> Vec<u8> {
-    // TODO(compat): opening escorts use a fixed 2-tank / 4-infantry ratio scaled by
-    // unit_count. Full replacement needs cost-budgeted random tech picks: starting
-    // credits, allowed unit tables per country, and per-difficulty budget rules.
-    let n = usize::from(unit_count.min(MAX_SKIRMISH_MOBILES));
-    let tanks = (n * 2) / 6;
-    let infantry = n.saturating_sub(tanks);
-    let mut out = Vec::with_capacity(n);
-    out.extend(std::iter::repeat_n(KIND_TANK, tanks));
-    out.extend(std::iter::repeat_n(KIND_INFANTRY, infantry));
-    out
 }
 
 /// Human on row 0 plus every enabled CPU seat (cpu > 0). Never drops extras.
@@ -498,15 +585,6 @@ fn assign_start_origins(map: &Map, seats: &[(usize, Seat)]) -> Result<Vec<(i32, 
 
 fn faction_kit(faction: u8) -> &'static FactionKit {
     &FACTION_SKIRMISH[usize::from(clamp_faction(faction))]
-}
-
-fn skirmish_type_id(faction: u8, kind: u8) -> &'static str {
-    let kit = faction_kit(faction);
-    match kind {
-        KIND_BASE => kit.base,
-        KIND_TANK => kit.tank,
-        _ => kit.infantry,
-    }
 }
 
 fn hp_for(kind: u8) -> i32 {
@@ -797,9 +875,6 @@ fn merge_section_entries(target: &mut Vec<(String, String)>, overlay: &[(String,
 
 /// Merge map INI onto base rules without pulling bulky script sections in.
 fn apply_map_rules_overlay(base: Sections, map: &Sections) -> Sections {
-    if map.is_empty() {
-        return base;
-    }
     let mut out = base;
     let mut base_index: HashMap<String, String> = HashMap::new();
     for key in out.keys() {
@@ -846,6 +921,42 @@ fn apply_map_rules_overlay(base: Sections, map: &Sections) -> Sections {
         }
         out.insert(map_key.clone(), map_entries.clone());
         base_index.insert(lower, map_key.clone());
+    }
+
+    // Complete game INIs default missing TechLevel to -1. Apply this after
+    // map overrides so scenery stays placeable on the map but off the sidebar.
+    for list in [
+        "buildingtypes",
+        "vehicletypes",
+        "infantrytypes",
+        "aircrafttypes",
+    ] {
+        let Some(list_key) = base_index.get(list) else {
+            continue;
+        };
+        let Some((name, entries)) = out.remove_entry(list_key) else {
+            continue;
+        };
+        for (_, id) in &entries {
+            let id = id.trim();
+            if id.is_empty() {
+                continue;
+            }
+            let lower = id.to_ascii_lowercase();
+            let Some(key) = base_index.get(&lower) else {
+                // A name can occupy a numeric list slot without a definition.
+                // Keep the slot for map indices and make it unavailable to factories.
+                out.insert(id.to_owned(), vec![("TechLevel".into(), "-1".into())]);
+                base_index.insert(lower, id.to_owned());
+                continue;
+            };
+            if let Some(fields) = out.get_mut(key) {
+                if !fields.iter().any(|(k, _)| k.eq_ignore_ascii_case("TechLevel")) {
+                    fields.push(("TechLevel".into(), "-1".into()));
+                }
+            }
+        }
+        out.insert(name, entries);
     }
 
     out
@@ -1032,6 +1143,19 @@ fn merge_art_foundations(rules: Sections, art: &Sections) -> Sections {
         set_foundation_entry(entries, &text);
     }
     out
+}
+
+/// Resolve cloud animation rates once, before the headless simulation is created.
+/// Explicit map or rules overrides take priority over the art defaults.
+fn merge_weather_rates(rules: &mut Sections, art: &Sections) {
+    let Some(names) = section_field(Some(rules), "AudioVisual", "WeatherConClouds").map(str::to_owned) else { return; };
+    for name in names.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        if section_field(Some(rules),name,"Rate").is_some() { continue; }
+        if let Some(rate)=section_field(Some(art),name,"Rate") {
+            let key=find_section_key(rules,name).unwrap_or(name).to_owned();
+            rules.entry(key).or_default().push(("Rate".into(),rate.to_owned()));
+        }
+    }
 }
 
 fn section_field<'a>(
@@ -1447,24 +1571,6 @@ fn select_formation_slots(
     out
 }
 
-/// Orderly, dispersed slots at Chebyshev distance 3..5 from the reserved deploy pad.
-///
-/// Scans only the local pad neighbourhood (not the whole map) and round-robins
-/// eight compass directions so starting tanks and infantry do not collapse onto
-/// one diagonal edge.
-fn collect_formation_slots(
-    land: &Terrain,
-    size: (i32, i32),
-    pad: (i32, i32),
-    occupied: &HashSet<u64>,
-    need: usize,
-    footprint: (i32, i32),
-) -> Vec<(i32, i32)> {
-    select_formation_slots(size, pad, occupied, need, footprint, |x, y| {
-        cell_placement_blocked(land, x, y)
-    })
-}
-
 /// Register one faction MCV on the authored start cell (MCV position, not yard TL).
 fn register_skirmish_mcv(
     units: &mut Vec<UnitDto>,
@@ -1482,7 +1588,7 @@ fn register_skirmish_mcv(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn place_skirmish_side(
+fn place_skirmish_mcv(
     land: &Terrain,
     width: i32,
     height: i32,
@@ -1494,7 +1600,6 @@ fn place_skirmish_side(
     side: u8,
     origin: (i32, i32),
     fac: u8,
-    mobile_kinds: &[u8],
     rules: Option<&Sections>,
 ) -> Result<(), String> {
     let (ox, oy) = origin;
@@ -1509,50 +1614,47 @@ fn place_skirmish_side(
     occupied.insert(cell_key(ox, oy));
     register_skirmish_mcv(units, types, next_id, side, fac, origin);
 
-    let need = mobile_kinds.len();
-    if need == 0 {
-        return Ok(());
-    }
-
-    // Escorts only: reserve pad at MCV−offset when that footprint is free.
+    // Reserve deploy pad when free so budget escorts and AI deploy stay clear.
     let kit = faction_kit(fac);
     let (fw, fh) = deploy_pad_size(&deploys_into_of(rules, kit.mcv));
     let pad = mcv_pad_top_left(ox, oy);
     let pad_ok = mcv_pad_clear((width, height), pad, (fw, fh), origin, occupied, |x, y| {
         cell_placement_blocked(land, x, y)
     });
-    if !pad_ok {
-        // Neighbours blocked: keep the MCV start; AI finds deploy space later.
-        return Ok(());
-    }
-    reserve_base_footprint(occupied, pad.0, pad.1, width, height, fw, fh);
-
-    let spots = collect_formation_slots(land, (width, height), pad, occupied, need, (fw, fh));
-    if spots.len() < need {
-        // Pad reserved but ring incomplete — still open with the MCV alone.
-        return Ok(());
-    }
-    for (i, kind) in mobile_kinds.iter().enumerate() {
-        let (x, y) = spots[i];
-        occupied.insert(cell_key(x, y));
-        let id = *next_id;
-        *next_id = next_id.saturating_add(1);
-        let type_id = skirmish_type_id(fac, *kind);
-        units.push(unit_dto(id, side, *kind, x, y));
-        types.insert(id.to_string(), type_id.to_string());
+    if pad_ok {
+        reserve_base_footprint(occupied, pad.0, pad.1, width, height, fw, fh);
     }
     Ok(())
 }
 
-/// Skirmish start payload: units, type map, foundations, tick-0 facings.
+fn register_escort(
+    units: &mut Vec<UnitDto>,
+    types: &mut BTreeMap<String, String>,
+    next_id: &mut u32,
+    side: u8,
+    escort: &opening::PlacedEscort,
+) {
+    let id = *next_id;
+    *next_id = next_id.saturating_add(1);
+    let mut dto = unit_dto(id, side, escort.unit.kind, escort.x, escort.y);
+    if escort.unit.hp > 0 {
+        dto.hp = escort.unit.hp;
+    }
+    units.push(dto);
+    types.insert(id.to_string(), escort.unit.type_id.clone());
+}
+
+/// Skirmish start payload: units, type map, foundations, tick-0 facings, opening plan.
 type SkirmishStartUnits = (
     Vec<UnitDto>,
     BTreeMap<String, String>,
     BTreeMap<String, [i32; 2]>,
     HashMap<u32, u8>,
+    OpeningPlan,
 );
 
-/// Skirmish start: neutral sites first (formation avoidance), then seat MCVs.
+/// Skirmish start: neutral sites first, seat MCVs, then cost-budgeted escorts.
+#[allow(clippy::too_many_arguments)]
 fn skirmish_units_with_sites(
     land: &mut Terrain,
     map_ini: &Ini,
@@ -1560,11 +1662,13 @@ fn skirmish_units_with_sites(
     height: i32,
     setup: &Setup,
     rules: Option<&Sections>,
+    profile: &str,
+    map_id: &str,
+    seed: u32,
 ) -> Result<SkirmishStartUnits, String> {
     // Each enabled seat keeps its raw side from Setup::side_for_row (empty rows skipped).
     let seats = active_skirmish_seats(setup)?;
     let origins = assign_start_origins(&land.map, &seats)?;
-    let mobile_kinds = skirmish_mobile_kinds(setup.unit_count);
 
     let mut occupied = HashSet::new();
     // Hold every seat's MCV start so sites and escort rings cannot steal them.
@@ -1607,7 +1711,7 @@ fn skirmish_units_with_sites(
         let fac = country_to_faction(country);
         let side = Setup::side_for_row(*row);
         // Every enabled seat opens as a deployable faction MCV (never a pre-built yard).
-        place_skirmish_side(
+        place_skirmish_mcv(
             land,
             width,
             height,
@@ -1619,11 +1723,39 @@ fn skirmish_units_with_sites(
             side,
             origins[i],
             fac,
-            &mobile_kinds,
             rules,
         )?;
     }
-    Ok((units, types, foundations, facings))
+
+    let sections = rules.cloned().unwrap_or_default();
+    let map_last = width.saturating_add(height).saturating_sub(1).max(1);
+    let land_ref = &*land;
+    let (plan, escorts) = opening::plan_seat_placements(
+        &sections,
+        setup,
+        profile,
+        map_id,
+        &seats,
+        &origins,
+        map_last,
+        seed,
+        |x, y| {
+            if x < 0 || y < 0 || x >= width || y >= height {
+                return false;
+            }
+            if cell_placement_blocked(land_ref, x, y) {
+                return false;
+            }
+            occupied.insert(cell_key(x, y))
+        },
+    )?;
+    for (&(row, _), seat_escorts) in seats.iter().zip(escorts.iter()) {
+        let side = Setup::side_for_row(row);
+        for escort in seat_escorts {
+            register_escort(&mut units, &mut types, &mut next_id, side, escort);
+        }
+    }
+    Ok((units, types, foundations, facings, plan))
 }
 
 #[cfg(test)]
@@ -1926,6 +2058,29 @@ mod tests {
     }
 
     #[test]
+    fn production_requires_a_declared_tech_level_after_map_overrides() {
+        let mut base = Sections::new();
+        base.insert(
+            "BuildingTypes".into(),
+            vec![
+                ("0".into(), "Gate".into()),
+                ("1".into(), "Tower".into()),
+                ("2".into(), "Unlisted".into()),
+            ],
+        );
+        base.insert("GATE".into(), vec![("Strength".into(), "100".into())]);
+        base.insert("Tower".into(), vec![("techlevel".into(), "0".into())]);
+        let mut overlay = Sections::new();
+        let plain = apply_map_rules_overlay(base.clone(), &overlay);
+        assert_eq!(plain["GATE"][1], ("TechLevel".into(), "-1".into()));
+        assert_eq!(plain["Unlisted"][0], ("TechLevel".into(), "-1".into()));
+        assert_eq!(plain["Tower"], base["Tower"]);
+        overlay.insert("Gate".into(), vec![("TechLevel".into(), "3".into())]);
+        let merged = apply_map_rules_overlay(base, &overlay);
+        assert_eq!(merged["GATE"][1], ("TechLevel".into(), "3".into()));
+    }
+
+    #[test]
     fn map_rules_overlay_merges_existing_and_new_types() {
         let mut base = Sections::new();
         base.insert("BuildingTypes".into(), vec![("0".into(), "GACNST".into())]);
@@ -1983,6 +2138,21 @@ mod tests {
         assert_eq!(faction_kit(1).base, "NACNST");
         assert_eq!(faction_kit(2).infantry, "INIT");
         assert_eq!(clamp_faction(9), 0);
+    }
+
+    #[test]
+    fn cloud_rates_follow_art_unless_map_supplies_a_rate() {
+        let mut rules=Sections::from([
+            ("AudioVisual".into(),vec![("WeatherConClouds".into(),"A, B".into())]),
+            ("b".into(),vec![("Rate".into(),"300".into())]),
+        ]);
+        let art=Sections::from([
+            ("a".into(),vec![("rate".into(),"450".into())]),
+            ("B".into(),vec![("rate".into(),"900".into())]),
+        ]);
+        merge_weather_rates(&mut rules,&art);
+        assert_eq!(section_field(Some(&rules),"A","Rate"),Some("450"));
+        assert_eq!(section_field(Some(&rules),"B","Rate"),Some("300"));
     }
 
     #[test]
@@ -2059,25 +2229,111 @@ mod tests {
     }
 
     #[test]
-    fn mobile_kinds_scale_classic_two_tank_four_infantry_ratio() {
-        assert!(skirmish_mobile_kinds(0).is_empty());
-        assert_eq!(skirmish_mobile_kinds(1), vec![KIND_INFANTRY]);
-        assert_eq!(
-            skirmish_mobile_kinds(6),
+    fn opening_budget_replaces_fixed_three_tank_seven_infantry() {
+        // Desktop escorts come from match opening cost × UnitCount, not a fixed mix.
+        let mut sections = Sections::new();
+        sections.insert(
+            "Countries".into(),
             vec![
-                KIND_TANK,
-                KIND_TANK,
-                KIND_INFANTRY,
-                KIND_INFANTRY,
-                KIND_INFANTRY,
-                KIND_INFANTRY
-            ]
+                ("0".into(), "Americans".into()),
+                ("1".into(), "Russians".into()),
+            ],
         );
-        let ten = skirmish_mobile_kinds(10);
-        assert_eq!(ten.len(), 10);
-        assert_eq!(ten.iter().filter(|&&k| k == KIND_TANK).count(), 3);
-        assert_eq!(ten.iter().filter(|&&k| k == KIND_INFANTRY).count(), 7);
-        assert_eq!(skirmish_mobile_kinds(99).len(), 10);
+        sections.insert(
+            "Americans".into(),
+            vec![("Multiplay".into(), "yes".into()), ("Side".into(), "GDI".into())],
+        );
+        sections.insert(
+            "Russians".into(),
+            vec![("Multiplay".into(), "yes".into()), ("Side".into(), "Nod".into())],
+        );
+        sections.insert(
+            "InfantryTypes".into(),
+            vec![("0".into(), "E1".into()), ("1".into(), "E2".into())],
+        );
+        sections.insert(
+            "VehicleTypes".into(),
+            vec![
+                ("0".into(), "MTNK".into()),
+                ("1".into(), "HTNK".into()),
+                ("2".into(), "AMCV".into()),
+            ],
+        );
+        sections.insert(
+            "General".into(),
+            vec![("BaseUnit".into(), "AMCV,SMCV,PCV".into())],
+        );
+        for (id, cost, owner) in [
+            ("E1", "200", "Americans"),
+            ("E2", "200", "Russians"),
+            ("MTNK", "700", "Americans"),
+            ("HTNK", "900", "Russians"),
+            ("AMCV", "3000", "Americans"),
+        ] {
+            sections.insert(
+                id.into(),
+                vec![
+                    ("Cost".into(), cost.into()),
+                    ("TechLevel".into(), "1".into()),
+                    ("Owner".into(), owner.into()),
+                    ("Strength".into(), "100".into()),
+                ],
+            );
+        }
+        let mut setup = Setup::default();
+        setup.unit_count = 10;
+        setup.rows[0].country = 0;
+        setup.rows[0].start = 1;
+        setup.rows[1].cpu = 2;
+        setup.rows[1].country = 4;
+        setup.rows[1].team = 2;
+        setup.rows[1].start = 2;
+        let active = vec![(0, setup.rows[0]), (1, setup.rows[1])];
+        let origins = [(10, 10), (30, 30)];
+        let mut occupied = HashSet::new();
+        occupied.insert(cell_key(10, 10));
+        occupied.insert(cell_key(30, 30));
+        let (plan, placed) = opening::plan_seat_placements(
+            &sections,
+            &setup,
+            "yuri",
+            "map",
+            &active,
+            &origins,
+            80,
+            11,
+            |x, y| occupied.insert(cell_key(x, y)),
+        )
+        .expect("budget escorts");
+        assert!(plan.stock_economy);
+        assert!(setup.unit_count > 0);
+        for seat in &placed {
+            let tanks = seat.iter().filter(|p| p.unit.kind == KIND_TANK).count();
+            let infantry = seat.iter().filter(|p| p.unit.kind == KIND_INFANTRY).count();
+            assert!(
+                !(tanks == 3 && infantry == 7),
+                "fixed 3/7 mix must not return from opening budget"
+            );
+            assert!(seat.iter().all(|p| p.unit.type_id != "AMCV"));
+        }
+        // UnitCount 0 → MCV only (no escorts).
+        setup.unit_count = 0;
+        let mut occupied0 = HashSet::new();
+        occupied0.insert(cell_key(10, 10));
+        occupied0.insert(cell_key(30, 30));
+        let (_plan0, placed0) = opening::plan_seat_placements(
+            &sections,
+            &setup,
+            "yuri",
+            "map",
+            &active,
+            &origins,
+            80,
+            11,
+            |x, y| occupied0.insert(cell_key(x, y)),
+        )
+        .expect("zero escorts");
+        assert!(placed0.iter().all(|s| s.is_empty()));
     }
 
     #[test]
@@ -2435,8 +2691,7 @@ mod tests {
 
     #[test]
     fn skirmish_opens_as_faction_mcv_for_player_and_extra_seats() {
-        // Slider 0: escorts empty; each seat still registers a faction MCV.
-        assert!(skirmish_mobile_kinds(0).is_empty());
+        // Slider 0: escorts empty via opening budget; each seat still registers a faction MCV.
         assert_eq!(DEPLOY_ANCHOR_OFFSET, 1);
 
         let mut units = Vec::new();

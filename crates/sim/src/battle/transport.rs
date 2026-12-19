@@ -1,24 +1,84 @@
 //! Passenger boarding / unload for player transports (kind-1 carriers).
 //! Cargo and pending reservations live in compact vecs; empty pending is O(1).
-//! Parent owns `Battle::transport`, tick wiring, and Techno defaults.
+//! OpenTopped riders fire from limbo; Gunner IFV swaps the host weapon with the
+//! first passenger's IFV mode. Parent owns `Battle::transport`, tick wiring, and
+//! Techno defaults (`configure_lift` / match bind).
 
 use alloc::vec::Vec;
 
 use super::{
-    Agent, Battle, KIND_BASE, KIND_TANK, MOBILITY_FLY, Order, Quarters, SIDE_ALLY, SIDE_ENEMY,
-    SIDE_NEUTRAL, SIDE_PLAYER, TICKS_PER_SECOND, UNIT_CAP, Unit, chebyshev, maneuvers::Maneuver,
+    Agent, Ballistics, Battle, KIND_BASE, KIND_INFANTRY, KIND_TANK, MOBILITY_FLY, Order, Quarters,
+    SIDE_ALLY, SIDE_ENEMY, SIDE_NEUTRAL, SIDE_PLAYER, TICKS_PER_SECOND, UNIT_CAP, Unit, WeaponSpec,
+    abilities::UnitAbility, chebyshev, default_hp, maneuvers::Maneuver, targets_match,
 };
 
 /// Ticks before a pending board reservation is cancelled.
 const BOARDING_TIMEOUT_TICKS: u32 = 30 * TICKS_PER_SECOND;
 
+/// Soft cap on IFV special-weapon modes (Gunner turret table).
+const MAX_GUNNER_MODES: usize = 16;
+
 /// Compact limbo cargo + pending board queue for one battle.
-#[derive(Default)]
 pub(super) struct Transport {
     /// Boarded passengers (Unit + Agent), sparse-compact by append / ordered remove.
     cargo: Vec<CargoEntry>,
+    pub(super) exits: Vec<(u32, i32, i32)>,
     /// Reservations still approaching a carrier.
     pending: Vec<PendingBoard>,
+    /// OpenTopped=yes carriers (sorted unique ids).
+    open_topped: Vec<u32>,
+    /// Gunner=yes IFV weapon tables keyed by carrier id.
+    gunners: Vec<GunnerBind>,
+    /// Pre-board rider flags (IFVMode / FireInTransport / OpenTransportWeapon).
+    riders: Vec<RiderBind>,
+    /// CombatDamage OpenToppedDamageMultiplier as millipercent (default 1000).
+    open_damage_1000: u16,
+    /// CombatDamage OpenToppedRangeBonus in cells (default 0).
+    open_range_bonus: i32,
+}
+
+impl Default for Transport {
+    fn default() -> Self {
+        Self {
+            cargo: Vec::new(),
+            exits: Vec::new(),
+            pending: Vec::new(),
+            open_topped: Vec::new(),
+            gunners: Vec::new(),
+            riders: Vec::new(),
+            open_damage_1000: 1000,
+            open_range_bonus: 0,
+        }
+    }
+}
+
+/// One IFV special-weapon mode (primary + secondary + ballistics).
+#[derive(Clone, Debug)]
+struct GunnerMode {
+    weapons: [WeaponSpec; 2],
+    ballistics: [Ballistics; 2],
+}
+
+#[derive(Clone, Debug)]
+struct GunnerBind {
+    carrier_id: u32,
+    modes: Vec<GunnerMode>,
+    /// Last known “has living cargo” edge for GunnerTrait-style refresh.
+    occupied: bool,
+    /// Mode index currently applied to the carrier primary (`u8::MAX` = never).
+    applied: u8,
+}
+
+/// Rider-side transport fire / IFV flags bound before boarding.
+#[derive(Clone, Copy, Debug)]
+struct RiderBind {
+    id: u32,
+    ifv_mode: u8,
+    /// OpenTransportWeapon: -1 = both, 0 = primary, 1 = secondary.
+    open_weapon: i8,
+    /// FireInTransport for [primary, secondary]; default both true.
+    fire_primary: bool,
+    fire_secondary: bool,
 }
 
 #[derive(Clone)]
@@ -27,6 +87,25 @@ struct CargoEntry {
     size: u8,
     unit: Unit,
     agent: Agent,
+    /// Ability row owned while limbo (parallel to roster `abilities.rows` by id).
+    ability: UnitAbility,
+    ifv_mode: u8,
+    open_weapon: i8,
+    fire_primary: bool,
+    fire_secondary: bool,
+    /// Last known carrier cell / mobility for post-cull escape after the hull is gone.
+    last_x: i32,
+    last_y: i32,
+    last_mobility: u8,
+}
+
+/// Read-only dock / hospital repair snapshot for one limbo passenger.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct CargoRepairView {
+    pub side: u8,
+    pub hp: i32,
+    pub max_hp: i32,
+    pub purchase: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -49,10 +128,177 @@ struct PendingBoard {
 }
 
 impl Battle {
+    /// Mark a living kind-1 carrier as OpenTopped (passengers may fire from limbo).
+    /// `enabled=false` clears the flag. Rejects missing / dead / non-tank.
+    pub fn configure_open_topped(&mut self, id: u32, enabled: bool) -> bool {
+        let Some(i) = self.index_of(id) else {
+            return false;
+        };
+        if self.units[i].hp <= 0 || self.units[i].kind != KIND_TANK {
+            return false;
+        }
+        let pos = self
+            .transport
+            .open_topped
+            .binary_search(&id)
+            .unwrap_or_else(|p| p);
+        if enabled {
+            if pos >= self.transport.open_topped.len()
+                || self.transport.open_topped[pos] != id
+            {
+                self.transport.open_topped.insert(pos, id);
+            }
+        } else if pos < self.transport.open_topped.len() && self.transport.open_topped[pos] == id
+        {
+            self.transport.open_topped.remove(pos);
+        }
+        true
+    }
+
+    /// Bind CombatDamage OpenTopped multipliers used by limbo rider fire.
+    /// `damage_1000` is millipercent (1000 = 1.0); `range_bonus_cells` adds to rider range.
+    pub fn set_open_topped_combat(&mut self, damage_1000: u16, range_bonus_cells: i32) {
+        self.transport.open_damage_1000 = damage_1000.max(1);
+        self.transport.open_range_bonus = range_bonus_cells.max(0);
+    }
+
+    /// Bind Gunner=yes IFV weapon modes for a living kind-1 carrier.
+    /// Each row is `(primary, secondary, primary_ballistics, secondary_ballistics)`.
+    /// Mode 0 is the empty-hold default; passenger `IFVMode` selects another row.
+    /// Rejects empty / oversized tables without mutation. Applies mode 0 immediately.
+    pub fn configure_gunner(
+        &mut self,
+        id: u32,
+        modes: &[(WeaponSpec, WeaponSpec, Ballistics, Ballistics)],
+    ) -> bool {
+        if modes.is_empty() || modes.len() > MAX_GUNNER_MODES {
+            return false;
+        }
+        let Some(i) = self.index_of(id) else {
+            return false;
+        };
+        if self.units[i].hp <= 0 || self.units[i].kind != KIND_TANK {
+            return false;
+        }
+        if self.agents[i].spec.is_none() {
+            return false;
+        }
+        let table: Vec<GunnerMode> = modes
+            .iter()
+            .map(|&(p, s, pb, sb)| GunnerMode {
+                weapons: [p, s],
+                ballistics: [pb, sb],
+            })
+            .collect();
+        let occupied = self.transport.cargo.iter().any(|e| e.carrier_id == id);
+        if let Some(slot) = self
+            .transport
+            .gunners
+            .iter_mut()
+            .find(|g| g.carrier_id == id)
+        {
+            slot.modes = table;
+            slot.occupied = occupied;
+            slot.applied = u8::MAX;
+        } else {
+            self.transport.gunners.push(GunnerBind {
+                carrier_id: id,
+                modes: table,
+                occupied,
+                applied: u8::MAX,
+            });
+        }
+        self.refresh_gunner(id);
+        true
+    }
+
+    /// Bind rider IFV / open-transport fire flags for a living unit (pre-board).
+    /// Survives into limbo cargo. `open_weapon`: -1 both, 0 primary, 1 secondary.
+    pub fn configure_rider(
+        &mut self,
+        id: u32,
+        ifv_mode: u8,
+        open_weapon: i8,
+        fire_primary: bool,
+        fire_secondary: bool,
+    ) -> bool {
+        let Some(i) = self.index_of(id) else {
+            return false;
+        };
+        if self.units[i].hp <= 0 {
+            return false;
+        }
+        let bind = RiderBind {
+            id,
+            ifv_mode,
+            open_weapon: if open_weapon < -1 { -1 } else { open_weapon.min(1) },
+            fire_primary,
+            fire_secondary,
+        };
+        if let Some(slot) = self.transport.riders.iter_mut().find(|r| r.id == id) {
+            *slot = bind;
+        } else {
+            self.transport.riders.push(bind);
+        }
+        // Already aboard: update limbo entry and refresh IFV if this rider is first.
+        if let Some(ci) = self
+            .transport
+            .cargo
+            .iter()
+            .position(|e| e.unit.id == id)
+        {
+            let carrier = self.transport.cargo[ci].carrier_id;
+            let entry = &mut self.transport.cargo[ci];
+            entry.ifv_mode = bind.ifv_mode;
+            entry.open_weapon = bind.open_weapon;
+            entry.fire_primary = bind.fire_primary;
+            entry.fire_secondary = bind.fire_secondary;
+            self.refresh_gunner(carrier);
+        }
+        true
+    }
+
+    /// Whether `id` is flagged OpenTopped.
+    pub fn is_open_topped(&self, id: u32) -> bool {
+        self.transport
+            .open_topped
+            .binary_search(&id)
+            .is_ok()
+    }
+
+    /// Whether `id` has a Gunner IFV weapon table bound.
+    pub fn is_gunner(&self, id: u32) -> bool {
+        self.transport.gunners.iter().any(|g| g.carrier_id == id)
+    }
+
+    /// Baseline EnterTransport Air-zone gate: true when passenger or carrier flies.
+    /// Player board / order paths must reject; script boarding may still allow
+    /// flying carriers via [`Self::scenario_board_one`].
+    pub fn enter_transport_air_blocked(&self, passenger: u32, carrier: u32) -> bool {
+        for &id in &[passenger, carrier] {
+            if let Some(i) = self.index_of(id) {
+                if self.units[i].hp > 0 && self.agents[i].mobility == MOBILITY_FLY {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Living cargo headcount for `carrier` (limbo only).
+    pub fn cargo_count(&self, carrier: u32) -> usize {
+        self.transport
+            .cargo
+            .iter()
+            .filter(|e| e.carrier_id == carrier && e.unit.hp > 0)
+            .count()
+    }
+
     /// Atomically order living player passengers to board a living player tank.
     /// `ids` are `(unit_id, size)`; `capacity` / `size_limit` come from Techno.
     /// Rejects foreign / dead / flyer / building / nesting / overload without mutation.
-    /// Player API keeps ground-only carriers; campaign scripts use [`Self::scenario_board_one`].
+    /// Player API rejects flying carriers (baseline EnterTransport Air-zone gate);
+    /// campaign / script boarding uses [`Self::scenario_board_one`] instead.
     pub fn board(&mut self, ids: &[(u32, u8)], target: u32, capacity: u8, size_limit: u8) -> bool {
         if self.winner.is_some() || ids.is_empty() || capacity == 0 {
             return false;
@@ -68,11 +314,11 @@ impl Battle {
         if carrier.side != SIDE_PLAYER || carrier.hp <= 0 || carrier.kind != KIND_TANK {
             return false;
         }
-        // Player transports reject flying carriers; scenario boarding may allow them.
+        // c3459be contract: player board never accepts Air-zone hosts.
         if self.agents[ti].mobility == MOBILITY_FLY {
             return false;
         }
-        // Player reservations require an idle ground host (moving / mid-stride rejected).
+        // Player reservations require an idle host (moving / mid-stride rejected).
         if !self.transport_carrier_idle(ti) {
             return false;
         }
@@ -116,10 +362,16 @@ impl Battle {
         true
     }
 
-    /// Unload living cargo of a living player tank onto adjacent free cells.
+    /// Soft unload living cargo of a living player tank onto adjacent free cells.
+    /// Gunner IFVs keep the last passenger (baseline EvacuateTransportTask soft).
     /// Player API only; campaign sides use [`Self::scenario_unload_one`].
     pub fn unload(&mut self, target: u32) -> bool {
-        self.scenario_unload_one(SIDE_PLAYER, target)
+        self.unload_carrier(SIDE_PLAYER, target, false)
+    }
+
+    /// Force-unload every living passenger (DeploySelected force / script clear).
+    pub fn unload_all(&mut self, target: u32) -> bool {
+        self.unload_carrier(SIDE_PLAYER, target, true)
     }
 
     /// Side-validated single board for campaign / script carriers (sides 0/1/2).
@@ -171,8 +423,14 @@ impl Battle {
     }
 
     /// Side-validated unload for a living kind-1 carrier (sides 0/1/2).
-    /// Only searches the Chebyshev-1 ring; keeps leftovers when adjacent space runs out.
+    /// Force-clears the hold (script / Full unload). Soft player path uses
+    /// [`Self::unload`] so Gunner IFVs keep the last rider.
     pub(super) fn scenario_unload_one(&mut self, side: u8, target: u32) -> bool {
+        self.unload_carrier(side, target, true)
+    }
+
+    /// Shared unload. `force=true` empties the hold; soft Gunner stops at one rider.
+    fn unload_carrier(&mut self, side: u8, target: u32, force: bool) -> bool {
         if self.winner.is_some() {
             return false;
         }
@@ -190,6 +448,11 @@ impl Battle {
             return false;
         }
 
+        let gunner = self.is_gunner(target);
+        let started = self.cargo_count(target);
+        // Soft + gunner + single rider at start → still evacuate that rider (All).
+        let keep_last = !force && gunner && started > 1;
+
         self.ensure_occupancy();
         let cx = carrier.x;
         let cy = carrier.y;
@@ -200,6 +463,9 @@ impl Battle {
             .iter()
             .rposition(|e| e.carrier_id == target)
         {
+            if keep_last && self.cargo_count(target) <= 1 {
+                break;
+            }
             if self.units.len() >= UNIT_CAP {
                 break;
             }
@@ -208,8 +474,9 @@ impl Battle {
                 break;
             };
             let entry = self.transport.cargo.remove(ci);
-            self.restore_passenger(entry.unit, entry.agent, x, y);
+            self.restore_passenger(entry.unit, entry.agent, entry.ability, x, y);
         }
+        self.refresh_gunner(target);
         true
     }
 
@@ -250,6 +517,79 @@ impl Battle {
         self.transport.cargo.iter().any(|e| e.unit.id == id)
     }
 
+    /// Living limbo passenger still aboard `carrier` (hospital / prune gate).
+    pub(super) fn carrier_holds(&self, carrier: u32, passenger: u32) -> bool {
+        self.transport.cargo.iter().any(|e| {
+            e.carrier_id == carrier && e.unit.id == passenger && e.unit.hp > 0
+        })
+    }
+
+    /// One cargo pass: append `(carrier_id, passenger_id)` for dock-repairable riders
+    /// (non-infantry, non-fly). Callers filter by pad — avoids re-scanning cargo per dock.
+    pub(super) fn append_dock_repair_cargo(&self, out: &mut Vec<(u32, u32)>) {
+        for e in &self.transport.cargo {
+            if e.unit.hp <= 0 || e.unit.kind == KIND_INFANTRY {
+                continue;
+            }
+            if e.agent.mobility == MOBILITY_FLY {
+                continue;
+            }
+            out.push((e.carrier_id, e.unit.id));
+        }
+    }
+
+    /// Limbo repair snapshot (side / hp / max / purchase) for a carried unit.
+    pub(super) fn cargo_repair_view(&self, id: u32) -> Option<CargoRepairView> {
+        let e = self.transport.cargo.iter().find(|e| e.unit.id == id)?;
+        Some(CargoRepairView {
+            side: e.unit.side,
+            hp: e.unit.hp,
+            max_hp: cargo_entry_max_hp(e),
+            purchase: e.ability.purchase,
+        })
+    }
+
+    /// Heal a limbo passenger by `amount` (capped at cargo max HP). Roster units use
+    /// [`Battle::heal_hitpoints`].
+    pub(super) fn heal_carried(&mut self, id: u32, amount: i32) -> bool {
+        if amount <= 0 {
+            return false;
+        }
+        let Some(e) = self.transport.cargo.iter_mut().find(|e| e.unit.id == id) else {
+            return false;
+        };
+        if e.unit.hp <= 0 {
+            return false;
+        }
+        let max = cargo_entry_max_hp(e);
+        let before = e.unit.hp;
+        if before >= max {
+            return false;
+        }
+        let next = before.saturating_add(amount).min(max);
+        if next == before {
+            return false;
+        }
+        e.unit.hp = next;
+        true
+    }
+
+    /// Set a limbo passenger to full HP (hospital heal-to-full while still cargo).
+    pub(super) fn heal_carried_full(&mut self, id: u32) -> bool {
+        let Some(e) = self.transport.cargo.iter_mut().find(|e| e.unit.id == id) else {
+            return false;
+        };
+        if e.unit.hp <= 0 {
+            return false;
+        }
+        let max = cargo_entry_max_hp(e);
+        if e.unit.hp >= max {
+            return true;
+        }
+        e.unit.hp = max;
+        true
+    }
+
     /// Skirmish eliminate helper: living limbo passengers still on `side` become neutral.
     /// Other riders are left unchanged. Does not widen campaign [`Self::scenario_cargo`] sides.
     pub(super) fn skirmish_neutralize_cargo(&mut self, side: u8) {
@@ -286,16 +626,24 @@ impl Battle {
                 }
             }
             None => {
+                let mut carriers: Vec<u32> = Vec::new();
                 let mut i = 0;
                 while i < self.transport.cargo.len() {
                     let id = self.transport.cargo[i].unit.id;
                     let alive = self.transport.cargo[i].unit.hp > 0;
                     if alive && ids.contains(&id) {
+                        let carrier = self.transport.cargo[i].carrier_id;
                         hit.push(id);
                         self.transport.cargo.remove(i);
+                        if !carriers.contains(&carrier) {
+                            carriers.push(carrier);
+                        }
                     } else {
                         i += 1;
                     }
+                }
+                for carrier in carriers {
+                    self.refresh_gunner(carrier);
                 }
             }
         }
@@ -306,8 +654,14 @@ impl Battle {
 
     /// Advance pending boarders: track carrier, embark when adjacent, timeout cancel.
     /// Player reservations revoke when the host leaves idle or its origin cell.
-    /// Script reservations keep following a moving host. O(1) when pending is empty.
+    /// Script reservations keep following a moving host. Also ticks limbo cooldowns,
+    /// OpenTopped rider fire, Gunner IFV weapon refresh, and dying-carrier escape
+    /// (before [`Battle::cull_dead`] removes the hull). O(1) when idle.
     pub(super) fn tick_boarding(&mut self) {
+        self.tick_cargo_cooldowns();
+        self.tick_gunners();
+        self.tick_open_topped();
+        self.eject_dying_carriers();
         if self.transport.pending.is_empty() {
             return;
         }
@@ -387,16 +741,33 @@ impl Battle {
         }
     }
 
-    /// After [`Battle::cull_dead`]: drop cargo whose carrier is gone (passengers die)
-    /// and scrub pending tied to missing units. O(cargo + pending), not a map scan.
+    /// After [`Battle::cull_dead`]: escape or liquidate cargo whose carrier is gone,
+    /// then scrub pending tied to missing units. O(cargo + pending), not a map scan.
     ///
-    /// Passenger fate follows the carrier's campaign loss: same `Destroyed` attacker
-    /// (including unsourced `0`), or `Deleted` when the carrier was silently removed.
+    /// Uses last-known carrier cell (refreshed each boarding tick). Air / blocked
+    /// landings still inherit the carrier's campaign loss (`Destroyed` / `Deleted`).
     pub(super) fn cull_passengers(&mut self) {
         if self.transport.cargo.is_empty() && self.transport.pending.is_empty() {
             return;
         }
-        // Dead carriers: discard cargo (passengers die with the vehicle).
+        // Group missing carriers and attempt escape from the cached cell.
+        let mut missing: Vec<(u32, i32, i32, u8)> = Vec::new();
+        for e in &self.transport.cargo {
+            let alive = self
+                .index_of(e.carrier_id)
+                .is_some_and(|ti| self.units[ti].hp > 0);
+            if alive {
+                continue;
+            }
+            if missing.iter().any(|(id, _, _, _)| *id == e.carrier_id) {
+                continue;
+            }
+            missing.push((e.carrier_id, e.last_x, e.last_y, e.last_mobility));
+        }
+        for (carrier, cx, cy, mobility) in missing {
+            self.release_dying_cargo(carrier, cx, cy, mobility);
+        }
+        // Any leftover (cap / still missing) dies with the vehicle.
         let mut c = 0;
         while c < self.transport.cargo.len() {
             let carrier = self.transport.cargo[c].carrier_id;
@@ -410,6 +781,32 @@ impl Battle {
                 if entry.unit.hp > 0 {
                     self.record_passenger_carrier_loss(entry.unit.id, carrier);
                 }
+                self.transport.riders.retain(|r| r.id != entry.unit.id);
+            }
+        }
+        // Drop gunner / open-topped rows whose carrier no longer exists.
+        let mut gi = 0usize;
+        while gi < self.transport.gunners.len() {
+            let carrier_id = self.transport.gunners[gi].carrier_id;
+            let ok = self.index_of(carrier_id).is_some_and(|ti| {
+                self.units[ti].hp > 0 && self.units[ti].kind == KIND_TANK
+            });
+            if ok {
+                gi = gi.saturating_add(1);
+            } else {
+                self.transport.gunners.remove(gi);
+            }
+        }
+        let mut oi = 0usize;
+        while oi < self.transport.open_topped.len() {
+            let id = self.transport.open_topped[oi];
+            let ok = self
+                .index_of(id)
+                .is_some_and(|ti| self.units[ti].hp > 0 && self.units[ti].kind == KIND_TANK);
+            if ok {
+                oi = oi.saturating_add(1);
+            } else {
+                self.transport.open_topped.remove(oi);
             }
         }
         // Pending against dead / missing parties.
@@ -430,6 +827,106 @@ impl Battle {
             } else {
                 self.transport.pending.remove(p);
             }
+        }
+    }
+
+    /// Escape / liquidate limbo riders when their carrier is dying (hp≤0) but still
+    /// on the roster — runs before [`Battle::cull_dead`].
+    ///
+    /// Air carriers: passengers die with the hull (baseline TransportTrait).
+    /// Ground: try restore on the carrier cell, then adjacent ring; blocked → die.
+    /// Ally and enemy riders use the same passability gates (side kept on restore).
+    fn eject_dying_carriers(&mut self) {
+        if self.transport.cargo.is_empty() {
+            return;
+        }
+        let mut dying: Vec<(u32, i32, i32, u8)> = Vec::new();
+        for e in &self.transport.cargo {
+            if dying.iter().any(|(id, _, _, _)| *id == e.carrier_id) {
+                continue;
+            }
+            let Some(ti) = self.index_of(e.carrier_id) else {
+                continue;
+            };
+            if self.units[ti].hp > 0 {
+                continue;
+            }
+            dying.push((
+                e.carrier_id,
+                self.units[ti].x,
+                self.units[ti].y,
+                self.agents[ti].mobility,
+            ));
+        }
+        for (carrier, cx, cy, mobility) in dying {
+            self.release_dying_cargo(carrier, cx, cy, mobility);
+        }
+    }
+
+    fn release_dying_cargo(&mut self, carrier: u32, cx: i32, cy: i32, mobility: u8) {
+        // Air, silent script destroy (attacker 0), and script delete liquidate cargo.
+        // Combat / hp-only ground deaths still try to spawn survivors (baseline TransportTrait).
+        let kill_all = mobility == MOBILITY_FLY || self.carrier_silent_loss(carrier);
+        self.ensure_occupancy();
+        while let Some(ci) = self
+            .transport
+            .cargo
+            .iter()
+            .rposition(|e| e.carrier_id == carrier)
+        {
+            let entry = self.transport.cargo.remove(ci);
+            let pid = entry.unit.id;
+            if entry.unit.hp <= 0 {
+                self.transport.riders.retain(|r| r.id != pid);
+                continue;
+            }
+            if kill_all {
+                self.record_passenger_carrier_loss(pid, carrier);
+                self.transport.riders.retain(|r| r.id != pid);
+                continue;
+            }
+            let mode = entry.agent.mobility;
+            let land = self
+                .exit_cell_for_dying(cx, cy, mode)
+                .or_else(|| self.first_free_adjacent_open_for(cx, cy, mode));
+            if let Some((x, y)) = land {
+                if self.units.len() < UNIT_CAP {
+                    self.restore_passenger(entry.unit, entry.agent, entry.ability, x, y);
+                    self.transport.riders.retain(|r| r.id != pid);
+                    continue;
+                }
+            }
+            self.record_passenger_carrier_loss(pid, carrier);
+            self.transport.riders.retain(|r| r.id != pid);
+        }
+        self.transport.gunners.retain(|g| g.carrier_id != carrier);
+        self.transport.open_topped.retain(|&id| id != carrier);
+    }
+
+    /// Script / unsourced carrier loss already recorded → no survivor eject.
+    fn carrier_silent_loss(&self, carrier: u32) -> bool {
+        for event in self.campaign_events() {
+            match *event {
+                super::CampaignEvent::Destroyed { id, attacker: 0 } if id == carrier => {
+                    return true;
+                }
+                super::CampaignEvent::Deleted { id } if id == carrier => return true,
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// Prefer the carrier's own cell when free for `mode` (baseline unlimbo on tile).
+    fn exit_cell_for_dying(&self, x: i32, y: i32, mode: u8) -> Option<(i32, i32)> {
+        if !self.terrain_passable(x, y, mode) {
+            return None;
+        }
+        let i = self.cell_index(x, y)?;
+        if self.exit_layer_free(i, mode) {
+            Some((x, y))
+        } else {
+            None
         }
     }
 
@@ -622,6 +1119,10 @@ impl Battle {
 
     /// First free Chebyshev-adjacent cell (8-neighborhood). Does not spiral
     /// across blocked terrain to distant openings.
+    ///
+    /// Same-layer emptiness only (baseline EvacuateTransportTask / findObstacles):
+    /// ground riders may land under an air occupant, but must not soft-stack onto
+    /// another ground infantry cell — that would empty a fully ring-blocked hold.
     fn first_free_adjacent_open_for(&self, x: i32, y: i32, mode: u8) -> Option<(i32, i32)> {
         for dy in -1..=1 {
             for dx in -1..=1 {
@@ -634,8 +1135,7 @@ impl Battle {
                     continue;
                 }
                 let i = self.cell_index(cx, cy)?;
-                // Same-layer only: ground riders may unload under an air occupant.
-                if self.layer_mark(i, mode) == 0 {
+                if self.exit_layer_free(i, mode) {
                     return Some((cx, cy));
                 }
             }
@@ -643,25 +1143,55 @@ impl Battle {
         None
     }
 
+    /// Whether `cell` is free on `mode`'s occupancy layer.
+    ///
+    /// A non-zero mark that points at a unit on the *other* layer (stale
+    /// ground mark after an air lift, or the reverse) does not block exit —
+    /// dual-layer stacks must still accept a ground unload under a flyer.
+    fn exit_layer_free(&self, cell: usize, mode: u8) -> bool {
+        let mark = self.layer_mark(cell, mode);
+        if mark == 0 {
+            return true;
+        }
+        let ui = (mark as usize).saturating_sub(1);
+        if ui >= self.units.len() || self.units[ui].hp <= 0 {
+            return true;
+        }
+        let hold_air = self.agents[ui].mobility == MOBILITY_FLY;
+        let want_air = mode == MOBILITY_FLY;
+        // Cross-layer stale mark: treat as free for the requested mode.
+        hold_air != want_air
+    }
+
     /// Pull unit `ui` into cargo for `carrier_id`. Incremental occupancy update
     /// (clear + remap) avoids a full-map rebuild; clears stale orders.
     /// Takes ownership via `remove` (Agent is not `Copy`).
+    /// Ability row leaves the dense table with the rider so id alignment survives.
     ///
     /// `record_enter`: real board / garrison arrival records one campaign
     /// [`super::CampaignEvent::Enter`] per rider. Full (instant) preload passes
     /// `false` so spawn-time cargo does not raise EnteredBy.
     pub(super) fn embark_at(&mut self, ui: usize, size: u8, carrier_id: u32, record_enter: bool) {
         let actor = self.units[ui].id;
+        let rider = self.rider_bind(actor);
         self.leave_stance(ui);
         self.ensure_occupancy();
+        // Board: release sub-cell before vacating so a same-cell stayer is not covered.
+        if self.units[ui].kind == KIND_INFANTRY {
+            let (x, y) = (self.units[ui].x, self.units[ui].y);
+            self.infantry_release_at(actor, x, y);
+        }
         // Clear then remap later indices before remove so occ marks stay coherent.
         self.occ_clear_unit_cells(ui);
         let n = self.units.len();
         for i in (ui + 1)..n {
             self.occ_remap_unit_index(i, i - 1);
         }
+        // Pad ability rows before ordered remove so take_row hits the same index as units.
+        self.abilities.ensure_len(self.units.len());
         let mut unit = self.units.remove(ui);
         let mut agent = self.agents.remove(ui);
+        let ability = self.abilities.take_row(ui);
         agent.order = Order::Idle;
         agent.retaliate = false;
         agent.maneuver = Maneuver::None;
@@ -669,11 +1199,29 @@ impl Battle {
         agent.garrison_target = None;
         // Preserve id / hp / kind / spec / mobility inside limbo.
         unit.hp = unit.hp.max(1);
+        let (lx, ly, lm) = self
+            .index_of(carrier_id)
+            .map(|ti| {
+                (
+                    self.units[ti].x,
+                    self.units[ti].y,
+                    self.agents[ti].mobility,
+                )
+            })
+            .unwrap_or((unit.x, unit.y, MOBILITY_FLY));
         self.transport.cargo.push(CargoEntry {
             carrier_id,
             size,
             unit,
             agent,
+            ability,
+            ifv_mode: rider.ifv_mode,
+            open_weapon: rider.open_weapon,
+            fire_primary: rider.fire_primary,
+            fire_secondary: rider.fire_secondary,
+            last_x: lx,
+            last_y: ly,
+            last_mobility: lm,
         });
         self.clear_stale_attack_orders();
         if record_enter {
@@ -682,6 +1230,8 @@ impl Battle {
                 actor,
             });
         }
+        // First passenger (or mode change) drives Gunner IFV weapon swap.
+        self.refresh_gunner(carrier_id);
     }
 
     /// Restore one limbo passenger of `carrier` onto a caller-validated empty cell.
@@ -699,7 +1249,8 @@ impl Battle {
             return false;
         };
         let entry = self.transport.cargo.remove(ci);
-        self.restore_passenger(entry.unit, entry.agent, x, y);
+        self.restore_passenger(entry.unit, entry.agent, entry.ability, x, y);
+        self.refresh_gunner(carrier);
         true
     }
 
@@ -733,7 +1284,14 @@ impl Battle {
         self.transport.cargo.insert(insert_at, entry);
     }
 
-    fn restore_passenger(&mut self, mut unit: Unit, mut agent: Agent, x: i32, y: i32) {
+    fn restore_passenger(
+        &mut self,
+        mut unit: Unit,
+        mut agent: Agent,
+        ability: UnitAbility,
+        x: i32,
+        y: i32,
+    ) {
         unit.x = x;
         unit.y = y;
         if unit.hp <= 0 {
@@ -743,11 +1301,346 @@ impl Battle {
         agent.retaliate = false;
         agent.maneuver = Maneuver::None;
         let id = unit.id;
+        let kind = unit.kind;
         let pos = self.units.partition_point(|u| u.id < id);
         self.units.insert(pos, unit);
         self.agents.insert(pos, agent);
+        // occ_note_insert pads a default ability row; replace with the limbo-owned row
+        // so veteran / purchase / auto-repair stay aligned with this id after exit.
         self.occ_note_insert(pos, x, y);
+        if pos < self.abilities.rows.len() {
+            self.abilities.rows[pos] = ability;
+        }
+        // Unload: claim a free sub-cell; never overwrite a stayer on the exit tile.
+        if kind == KIND_INFANTRY {
+            let _ = self.infantry_claim_at(id, x, y, None);
+        }
     }
+
+    fn rider_bind(&self, id: u32) -> RiderBind {
+        self.transport
+            .riders
+            .iter()
+            .copied()
+            .find(|r| r.id == id)
+            .unwrap_or(RiderBind {
+                id,
+                ifv_mode: 0,
+                open_weapon: -1,
+                fire_primary: true,
+                fire_secondary: true,
+            })
+    }
+
+    /// Decrement limbo passenger fire cooldowns (roster tick_cooldowns skips cargo).
+    /// Also refreshes last-known carrier cell for post-cull escape.
+    fn tick_cargo_cooldowns(&mut self) {
+        for e in &mut self.transport.cargo {
+            if e.agent.cooldown > 0 {
+                e.agent.cooldown -= 1;
+            }
+        }
+        // Snapshot living carrier cells so same-tick combat kills can still eject.
+        let mut i = 0;
+        while i < self.transport.cargo.len() {
+            let carrier = self.transport.cargo[i].carrier_id;
+            if let Some(ti) = self.index_of(carrier) {
+                if self.units[ti].hp > 0 {
+                    self.transport.cargo[i].last_x = self.units[ti].x;
+                    self.transport.cargo[i].last_y = self.units[ti].y;
+                    self.transport.cargo[i].last_mobility = self.agents[ti].mobility;
+                }
+            }
+            i += 1;
+        }
+    }
+
+    /// Edge-triggered Gunner refresh when occupied emptiness flips.
+    fn tick_gunners(&mut self) {
+        if self.transport.gunners.is_empty() {
+            return;
+        }
+        let mut dirty: Vec<u32> = Vec::new();
+        for g in &mut self.transport.gunners {
+            let occupied = self
+                .transport
+                .cargo
+                .iter()
+                .any(|e| e.carrier_id == g.carrier_id);
+            if g.occupied != occupied {
+                g.occupied = occupied;
+                g.applied = u8::MAX;
+                dirty.push(g.carrier_id);
+            }
+        }
+        for id in dirty {
+            self.refresh_gunner(id);
+        }
+    }
+
+    /// Apply IFV mode weapon from first living passenger (or mode 0 when empty).
+    fn refresh_gunner(&mut self, carrier: u32) {
+        let Some(gi) = self
+            .transport
+            .gunners
+            .iter()
+            .position(|g| g.carrier_id == carrier)
+        else {
+            return;
+        };
+        let Some(ti) = self.index_of(carrier) else {
+            return;
+        };
+        if self.units[ti].hp <= 0 || self.agents[ti].spec.is_none() {
+            return;
+        }
+        let mode = self
+            .transport
+            .cargo
+            .iter()
+            .find(|e| e.carrier_id == carrier && e.unit.hp > 0)
+            .map(|e| e.ifv_mode)
+            .unwrap_or(0);
+        let modes_len = self.transport.gunners[gi].modes.len();
+        if modes_len == 0 {
+            return;
+        }
+        let idx = usize::from(mode).min(modes_len - 1);
+        let already = self.transport.gunners[gi].applied != u8::MAX
+            && usize::from(self.transport.gunners[gi].applied) == idx;
+        if already {
+            self.transport.gunners[gi].occupied = self
+                .transport
+                .cargo
+                .iter()
+                .any(|e| e.carrier_id == carrier);
+            return;
+        }
+        let stage = self.transport.gunners[gi].modes[idx].clone();
+        apply_gunner_mode(&mut self.agents[ti], &stage);
+        self.transport.gunners[gi].applied = idx as u8;
+        self.transport.gunners[gi].occupied = self
+            .transport
+            .cargo
+            .iter()
+            .any(|e| e.carrier_id == carrier);
+    }
+
+    /// OpenTopped riders: active (carrier Attack/Guard) then passive acquire.
+    /// Shots originate at the carrier cell via [`Battle::fire_limbo_shot`] so
+    /// wounds / hits / campaign health share roster combat buffers. Cloak gates
+    /// use the carrier as observer — cloaked enemies are not constant-visible.
+    fn tick_open_topped(&mut self) {
+        if self.transport.open_topped.is_empty() || self.transport.cargo.is_empty() {
+            return;
+        }
+        if self.winner.is_some() {
+            return;
+        }
+        let carriers: Vec<u32> = self.transport.open_topped.clone();
+        for carrier in carriers {
+            let Some(ti) = self.index_of(carrier) else {
+                continue;
+            };
+            if self.units[ti].hp <= 0 {
+                continue;
+            }
+            // Carrier disabled by warp / mind-control host gates elsewhere; skip warped.
+            if self.is_warped(carrier) {
+                continue;
+            }
+            let cx = self.units[ti].x;
+            let cy = self.units[ti].y;
+            let firer_side = self.units[ti].side;
+            let assigned = match self.agents[ti].order {
+                Order::Attack { target } | Order::Guard { target } => Some(target),
+                _ => None,
+            };
+
+            // Snapshot cargo indices for this carrier (stable id order).
+            let mut riders: Vec<usize> = self
+                .transport
+                .cargo
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.carrier_id == carrier && e.unit.hp > 0)
+                .map(|(i, _)| i)
+                .collect();
+            riders.sort_unstable_by_key(|&i| self.transport.cargo[i].unit.id);
+
+            let damage_1000 = self.transport.open_damage_1000;
+            let range_bonus = self.transport.open_range_bonus;
+            for ci in riders {
+                self.opentop_try_fire(ci, ti, assigned, cx, cy, firer_side, damage_1000, range_bonus);
+            }
+        }
+    }
+
+    fn opentop_try_fire(
+        &mut self,
+        cargo_idx: usize,
+        carrier_ui: usize,
+        assigned: Option<u32>,
+        cx: i32,
+        cy: i32,
+        firer_side: u8,
+        damage_1000: u16,
+        range_bonus: i32,
+    ) {
+        if cargo_idx >= self.transport.cargo.len() || carrier_ui >= self.units.len() {
+            return;
+        }
+        if self.transport.cargo[cargo_idx].agent.cooldown > 0 {
+            return;
+        }
+        // Active: carrier-assigned target when still hostile / living / visible.
+        let mut target_id = None;
+        if let Some(tid) = assigned {
+            if let Some(vi) = self.index_of(tid) {
+                if self.units[vi].hp > 0
+                    && self.hostile(firer_side, self.units[vi].side)
+                    && self.auto_target_visible(carrier_ui, vi)
+                {
+                    if self.opentop_select_weapon(cargo_idx, vi).is_some() {
+                        let range = self.opentop_range_cells(cargo_idx, range_bonus);
+                        let dist = chebyshev(cx, cy, self.units[vi].x, self.units[vi].y);
+                        if dist <= range {
+                            target_id = Some(tid);
+                        }
+                    }
+                }
+            }
+        }
+        // Passive: scan from carrier cell when CanPassiveAquire allows.
+        if target_id.is_none() {
+            let no_passive = self.transport.cargo[cargo_idx].agent.no_passive;
+            let range = self.opentop_range_cells(cargo_idx, range_bonus);
+            if let Some(tid) = self.nearest_hostile_from_cell(
+                carrier_ui,
+                firer_side,
+                cx,
+                cy,
+                range,
+                no_passive,
+            ) {
+                if let Some(vi) = self.index_of(tid) {
+                    if self.opentop_select_weapon(cargo_idx, vi).is_some() {
+                        target_id = Some(tid);
+                        // Remember for next tick (limbo agent order).
+                        self.transport.cargo[cargo_idx].agent.order = Order::Attack { target: tid };
+                        self.transport.cargo[cargo_idx].agent.retaliate = false;
+                    }
+                }
+            }
+        } else if let Some(tid) = target_id {
+            self.transport.cargo[cargo_idx].agent.order = Order::Attack { target: tid };
+        }
+
+        let Some(tid) = target_id else {
+            return;
+        };
+        let Some(vi) = self.index_of(tid) else {
+            return;
+        };
+        if self.units[vi].hp <= 0 {
+            return;
+        }
+        let Some((slot, weapon, ballistics)) = self.opentop_select_weapon(cargo_idx, vi) else {
+            return;
+        };
+        let from_id = self.transport.cargo[cargo_idx].unit.id;
+        let mut fired_weapon = weapon;
+        // Apply open-topped range bonus into the weapon copy for limbo fire gates.
+        fired_weapon.range_256 = fired_weapon
+            .range_256
+            .saturating_add(range_bonus.saturating_mul(256));
+        let ok = self.fire_limbo_shot(
+            from_id,
+            cx,
+            cy,
+            firer_side,
+            carrier_ui,
+            vi,
+            fired_weapon,
+            ballistics,
+            damage_1000,
+        );
+        if ok {
+            // ROF on the limbo agent (not the carrier).
+            self.transport.cargo[cargo_idx].agent.cooldown = weapon.rof;
+        }
+        let _ = slot;
+    }
+
+    fn opentop_range_cells(&self, cargo_idx: usize, range_bonus: i32) -> i32 {
+        let entry = match self.transport.cargo.get(cargo_idx) {
+            Some(e) => e,
+            None => return range_bonus.max(0),
+        };
+        let Some(spec) = entry.agent.spec.as_ref() else {
+            return range_bonus.max(0);
+        };
+        let mut max_r = spec.range_256 / 256;
+        if let Some(sec) = spec.secondary {
+            max_r = max_r.max(sec.range_256 / 256);
+        }
+        max_r.saturating_add(range_bonus.max(0))
+    }
+
+    fn opentop_select_weapon(
+        &self,
+        cargo_idx: usize,
+        vi: usize,
+    ) -> Option<(u8, WeaponSpec, Ballistics)> {
+        let entry = self.transport.cargo.get(cargo_idx)?;
+        let air = self.agents.get(vi).is_some_and(|a| a.mobility == MOBILITY_FLY);
+        let spec = entry.agent.spec.as_ref()?;
+        let want_primary = entry.open_weapon <= 0;
+        let want_secondary = entry.open_weapon < 0 || entry.open_weapon == 1;
+        // Prefer primary then secondary when both are allowed (OpenTransportWeapon=-1).
+        if want_primary && entry.fire_primary {
+            let w = WeaponSpec {
+                targets: spec.targets,
+                range_256: spec.range_256,
+                damage: spec.damage,
+                rof: spec.rof,
+                verses: spec.verses,
+            };
+            if w.damage > 0 && targets_match(w.targets, air) {
+                return Some((0, w, entry.agent.ballistics[0]));
+            }
+        }
+        if want_secondary && entry.fire_secondary {
+            if let Some(sec) = spec.secondary {
+                if sec.damage > 0 && targets_match(sec.targets, air) {
+                    return Some((1, sec, entry.agent.ballistics[1]));
+                }
+            }
+        }
+        None
+    }
+}
+
+fn cargo_entry_max_hp(e: &CargoEntry) -> i32 {
+    match e.agent.spec {
+        Some(spec) => spec.max_hp.max(0),
+        None => default_hp(e.unit.kind),
+    }
+}
+
+fn apply_gunner_mode(agent: &mut Agent, mode: &GunnerMode) {
+    let Some(spec) = agent.spec.as_mut() else {
+        return;
+    };
+    let primary = mode.weapons[0];
+    spec.targets = primary.targets;
+    spec.range_256 = primary.range_256;
+    spec.damage = primary.damage;
+    spec.rof = primary.rof;
+    spec.verses = primary.verses;
+    spec.secondary = Some(mode.weapons[1]);
+    agent.ballistics = mode.ballistics;
+    agent.burst = Default::default();
 }
 
 #[cfg(test)]
@@ -920,7 +1813,7 @@ mod tests {
     }
 
     #[test]
-    fn carrier_destroyed_kills_cargo_on_cull_passengers() {
+    fn carrier_destroyed_ejects_ground_cargo_on_cull_passengers() {
         let mut b = Battle::new(
             5,
             3,
@@ -933,12 +1826,14 @@ mod tests {
         );
         assert!(b.board(&[(1, 1)], 3, 4, 1));
         assert_eq!(b.carried_count(), 1);
+        // Seed last-known cell (boarding tick), then combat-kill + cull.
+        b.tick_boarding();
         let ti = b.index_of(3).unwrap();
         b.units[ti].hp = 0;
         b.cull_dead();
         b.cull_passengers();
         assert_eq!(b.carried_count(), 0);
-        assert!(b.index_of(1).is_none(), "passenger dies with carrier");
+        assert!(b.index_of(1).is_some(), "ground cull escape restores rider");
         assert!(b.index_of(3).is_none());
     }
 
@@ -1414,17 +2309,18 @@ mod tests {
     /// Adjacent ring occupied only by an air unit must still accept a ground unload.
     #[test]
     fn unload_ground_passenger_under_air_occupant() {
-        // 2×1: tank at (0,0); passenger + flyer share (1,0). After board, ground at (1,0)
-        // is empty while air remains — unload must still land there.
+        // Valid dual-layer stack: ground infantry + flying tank share (1,0) after lift
+        // (same pattern as air occupancy fixtures — not two ground infantry).
         let mut b = Battle::new(
+            3,
             2,
-            1,
             vec![
                 u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 0),
                 u(3, SIDE_PLAYER, KIND_TANK, 0, 0),
-                u(5, SIDE_PLAYER, KIND_INFANTRY, 1, 0),
+                u(5, SIDE_PLAYER, KIND_TANK, 1, 0),
+                u(9, SIDE_ENEMY, KIND_INFANTRY, 2, 1),
             ],
-            open_map(2, 1),
+            open_map(3, 2),
         );
         b.set_campaign(true);
         assert!(b.set_mobility(5, MOBILITY_FLY));
@@ -1798,7 +2694,7 @@ mod tests {
     }
 
     #[test]
-    fn passenger_inherits_sourced_destroyed_when_carrier_dies() {
+    fn passenger_inherits_sourced_destroyed_when_air_carrier_dies() {
         use super::super::CampaignEvent;
         let mut b = Battle::new(
             5,
@@ -1811,9 +2707,12 @@ mod tests {
             open_map(5, 3),
         );
         b.set_campaign(true);
-        assert!(b.board(&[(1, 1)], 3, 4, 1));
+        assert!(b.set_mobility(3, MOBILITY_FLY));
+        // Player board rejects flyers — air death fixtures use script boarding.
+        assert!(b.scenario_board_one(SIDE_PLAYER, 1, 1, 3, 4, 1));
+        b.tick_boarding();
         b.clear_campaign_events();
-        // Combat-style sourced kill of the carrier; passenger must share the firer.
+        // Combat-style sourced kill of an air carrier; cargo is liquidated.
         b.record_campaign_event(CampaignEvent::Destroyed { id: 3, attacker: 9 });
         let ti = b.index_of(3).unwrap();
         b.units[ti].hp = 0;
@@ -1830,7 +2729,7 @@ mod tests {
     }
 
     #[test]
-    fn passenger_silent_when_carrier_script_deleted() {
+    fn passenger_silent_when_air_carrier_script_deleted() {
         use super::super::CampaignEvent;
         let mut b = Battle::new(
             5,
@@ -1843,7 +2742,10 @@ mod tests {
             open_map(5, 3),
         );
         b.set_campaign(true);
-        assert!(b.board(&[(1, 1)], 3, 4, 1));
+        assert!(b.set_mobility(3, MOBILITY_FLY));
+        // Player board rejects flyers — air death fixtures use script boarding.
+        assert!(b.scenario_board_one(SIDE_PLAYER, 1, 1, 3, 4, 1));
+        b.tick_boarding();
         b.clear_campaign_events();
         b.script_delete(SIDE_PLAYER, &[3]);
         assert_eq!(
@@ -1852,9 +2754,363 @@ mod tests {
                 CampaignEvent::Deleted { id: 3 },
                 CampaignEvent::Deleted { id: 1 },
             ],
-            "silent carrier delete must silence cargo — not Destroyed"
+            "silent air carrier delete must silence cargo — not Destroyed"
         );
         assert!(b.index_of(1).is_none());
         assert!(b.index_of(3).is_none());
+    }
+
+    fn gun_mode(damage: i32, range_cells: i32, rof: u16) -> (WeaponSpec, WeaponSpec, Ballistics, Ballistics) {
+        let primary = WeaponSpec {
+            targets: super::super::TARGETS_ALL,
+            range_256: range_cells.saturating_mul(256),
+            damage,
+            rof,
+            verses: [1000; 11],
+        };
+        let secondary = WeaponSpec {
+            targets: super::super::TARGETS_ALL,
+            range_256: range_cells.saturating_mul(256),
+            damage: damage / 2,
+            rof: rof.saturating_add(2),
+            verses: [1000; 11],
+        };
+        (primary, secondary, Ballistics::default(), Ballistics::default())
+    }
+
+    #[test]
+    fn gunner_swaps_to_passenger_ifv_mode_and_restores_empty() {
+        let mut b = Battle::new(
+            6,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                u(2, SIDE_PLAYER, KIND_INFANTRY, 2, 1),
+                u(3, SIDE_PLAYER, KIND_TANK, 1, 2),
+                u(9, SIDE_ENEMY, KIND_INFANTRY, 5, 3),
+            ],
+            open_map(6, 4),
+        );
+        b.set_campaign(true);
+        let modes = [
+            gun_mode(10, 5, 8),  // empty / rocket
+            gun_mode(25, 4, 6),  // GI machinegun
+            gun_mode(40, 6, 10), // sniper
+        ];
+        assert!(b.configure(
+            3,
+            super::super::UnitSpec {
+                max_hp: 300,
+                targets: super::super::TARGETS_ALL,
+                range_256: 5 * 256,
+                damage: 10,
+                rof: 8,
+                speed: 4,
+                armor: 0,
+                verses: [1000; 11],
+                secondary: Some(modes[0].1),
+            },
+        ));
+        assert!(b.configure_gunner(3, &modes));
+        assert_eq!(b.agents[b.index_of(3).unwrap()].spec.as_ref().unwrap().damage, 10);
+
+        assert!(b.configure_rider(1, 1, -1, true, true));
+        assert!(b.configure_rider(2, 2, -1, true, true));
+        assert!(b.board(&[(1, 1)], 3, 4, 1));
+        assert_eq!(
+            b.agents[b.index_of(3).unwrap()].spec.as_ref().unwrap().damage,
+            25,
+            "first passenger IFVMode=1"
+        );
+        assert!(b.board(&[(2, 1)], 3, 4, 1));
+        assert_eq!(
+            b.agents[b.index_of(3).unwrap()].spec.as_ref().unwrap().damage,
+            25,
+            "still first passenger mode"
+        );
+        // Soft unload would keep the last Gunner rider; empty-hold restore needs force.
+        assert!(b.unload_all(3));
+        assert_eq!(
+            b.agents[b.index_of(3).unwrap()].spec.as_ref().unwrap().damage,
+            10,
+            "empty hold restores mode 0"
+        );
+    }
+
+    #[test]
+    fn open_topped_rider_fires_from_carrier_cell() {
+        let mut b = Battle::new(
+            8,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                u(3, SIDE_PLAYER, KIND_TANK, 1, 2),
+                u(9, SIDE_ENEMY, KIND_INFANTRY, 3, 2),
+            ],
+            open_map(8, 4),
+        );
+        b.set_campaign(true);
+        assert!(b.configure(
+            1,
+            super::super::UnitSpec {
+                max_hp: 100,
+                targets: super::super::TARGETS_ALL,
+                range_256: 4 * 256,
+                damage: 20,
+                rof: 5,
+                speed: 4,
+                armor: 0,
+                verses: [1000; 11],
+                secondary: None,
+            },
+        ));
+        assert!(b.configure_open_topped(3, true));
+        b.set_open_topped_combat(1000, 0);
+        assert!(b.configure_rider(1, 0, 0, true, false));
+        assert!(b.board(&[(1, 1)], 3, 4, 1));
+        assert!(b.is_carried(1));
+        let ti = b.index_of(3).unwrap();
+        b.agents[ti].order = Order::Attack { target: 9 };
+        let hp_before = b.units[b.index_of(9).unwrap()].hp;
+        b.tick_boarding();
+        let hp_after = b.units[b.index_of(9).unwrap()].hp;
+        assert!(
+            hp_after < hp_before,
+            "open-topped rider must wound from carrier cell: {hp_before} → {hp_after}"
+        );
+        // Cooldown held on limbo agent — second tick without advance should not double-fire.
+        let mid = hp_after;
+        b.tick_boarding();
+        assert_eq!(
+            b.units[b.index_of(9).unwrap()].hp,
+            mid,
+            "rider ROF cooldown must block immediate re-fire"
+        );
+    }
+
+    #[test]
+    fn dying_ground_carrier_ejects_passenger_before_cull() {
+        let mut b = Battle::new(
+            5,
+            3,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                u(3, SIDE_PLAYER, KIND_TANK, 1, 2),
+                u(9, SIDE_ENEMY, KIND_INFANTRY, 4, 2),
+            ],
+            open_map(5, 3),
+        );
+        b.set_campaign(true);
+        assert!(b.board(&[(1, 1)], 3, 4, 1));
+        assert_eq!(b.carried_count(), 1);
+        let ti = b.index_of(3).unwrap();
+        b.units[ti].hp = 0;
+        // Escape runs while the hull is still on the roster.
+        b.tick_boarding();
+        assert_eq!(b.carried_count(), 0, "passenger must leave limbo");
+        assert!(b.index_of(1).is_some(), "ground escape restores rider");
+        let p = b.units()[b.index_of(1).unwrap()];
+        let dist = chebyshev(p.x, p.y, 1, 2);
+        assert!(dist <= 1, "ejected onto carrier cell or adjacent ring");
+    }
+
+    #[test]
+    fn dying_air_carrier_kills_cargo() {
+        let mut b = Battle::new(
+            5,
+            3,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                u(3, SIDE_PLAYER, KIND_TANK, 1, 2),
+                u(9, SIDE_ENEMY, KIND_INFANTRY, 4, 2),
+            ],
+            open_map(5, 3),
+        );
+        b.set_campaign(true);
+        assert!(b.set_mobility(3, MOBILITY_FLY));
+        // Player board rejects flyers — air death fixtures use script boarding.
+        assert!(b.scenario_board_one(SIDE_PLAYER, 1, 1, 3, 4, 1));
+        let ti = b.index_of(3).unwrap();
+        b.units[ti].hp = 0;
+        b.tick_boarding();
+        assert_eq!(b.carried_count(), 0);
+        assert!(b.index_of(1).is_none(), "air death liquidates passengers");
+    }
+
+    #[test]
+    fn soft_gunner_unload_keeps_last_rider() {
+        let mut b = Battle::new(
+            6,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                u(2, SIDE_PLAYER, KIND_INFANTRY, 2, 1),
+                u(3, SIDE_PLAYER, KIND_TANK, 1, 2),
+            ],
+            open_map(6, 4),
+        );
+        b.set_campaign(true);
+        let modes = [gun_mode(10, 5, 8), gun_mode(25, 4, 6)];
+        assert!(b.configure(
+            3,
+            super::super::UnitSpec {
+                max_hp: 300,
+                targets: super::super::TARGETS_ALL,
+                range_256: 5 * 256,
+                damage: 10,
+                rof: 8,
+                speed: 4,
+                armor: 0,
+                verses: [1000; 11],
+                secondary: Some(modes[0].1),
+            },
+        ));
+        assert!(b.configure_gunner(3, &modes));
+        assert!(b.board(&[(1, 1), (2, 1)], 3, 5, 1));
+        assert_eq!(b.carried_count(), 2);
+        assert!(b.unload(3), "soft unload");
+        assert_eq!(b.carried_count(), 1, "gunner keeps last rider");
+        assert!(b.unload_all(3));
+        assert_eq!(b.carried_count(), 0);
+    }
+
+    #[test]
+    fn open_topped_passive_acquire_without_carrier_order() {
+        let mut b = Battle::new(
+            8,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                u(3, SIDE_PLAYER, KIND_TANK, 1, 2),
+                u(9, SIDE_ENEMY, KIND_INFANTRY, 3, 2),
+            ],
+            open_map(8, 4),
+        );
+        b.set_campaign(true);
+        assert!(b.configure(
+            1,
+            super::super::UnitSpec {
+                max_hp: 100,
+                targets: super::super::TARGETS_ALL,
+                range_256: 4 * 256,
+                damage: 20,
+                rof: 5,
+                speed: 4,
+                armor: 0,
+                verses: [1000; 11],
+                secondary: None,
+            },
+        ));
+        assert!(b.configure_open_topped(3, true));
+        assert!(b.configure_rider(1, 0, 0, true, false));
+        assert!(b.board(&[(1, 1)], 3, 4, 1));
+        // Carrier idle — rider must passive-acquire.
+        let hp_before = b.units[b.index_of(9).unwrap()].hp;
+        b.tick_boarding();
+        let hp_after = b.units[b.index_of(9).unwrap()].hp;
+        assert!(
+            hp_after < hp_before,
+            "passive open-topped fire must wound: {hp_before} → {hp_after}"
+        );
+    }
+
+    #[test]
+    fn open_topped_respects_fire_in_transport_false() {
+        let mut b = Battle::new(
+            8,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                u(3, SIDE_PLAYER, KIND_TANK, 1, 2),
+                u(9, SIDE_ENEMY, KIND_INFANTRY, 3, 2),
+            ],
+            open_map(8, 4),
+        );
+        b.set_campaign(true);
+        assert!(b.configure(
+            1,
+            super::super::UnitSpec {
+                max_hp: 100,
+                targets: super::super::TARGETS_ALL,
+                range_256: 4 * 256,
+                damage: 20,
+                rof: 5,
+                speed: 4,
+                armor: 0,
+                verses: [1000; 11],
+                secondary: None,
+            },
+        ));
+        assert!(b.configure_open_topped(3, true));
+        assert!(b.configure_rider(1, 0, 0, false, false));
+        assert!(b.board(&[(1, 1)], 3, 4, 1));
+        let ti = b.index_of(3).unwrap();
+        b.agents[ti].order = Order::Attack { target: 9 };
+        let hp_before = b.units[b.index_of(9).unwrap()].hp;
+        b.tick_boarding();
+        assert_eq!(
+            b.units[b.index_of(9).unwrap()].hp,
+            hp_before,
+            "FireInTransport=no must not shoot"
+        );
+    }
+
+    #[test]
+    fn board_and_unload_preserve_sub_cell_stayers() {
+        // Open match (hostile present) so player board is not gated by auto-win.
+        let mut b = Battle::new(
+            6,
+            3,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                u(2, SIDE_PLAYER, KIND_INFANTRY, 2, 1),
+                u(3, SIDE_PLAYER, KIND_TANK, 1, 1),
+                u(9, SIDE_ENEMY, KIND_INFANTRY, 5, 2),
+            ],
+            open_map(6, 3),
+        );
+        b.set_campaign(true);
+        // Two infantry share the carrier cell with distinct sub-cells.
+        for i in 0..2 {
+            b.units[i].x = 1;
+            b.units[i].y = 1;
+        }
+        b.reseed_infantry_subs();
+        assert_eq!(b.occ_subs.sub_slots(1, 1).unwrap().occupied_count(), 2);
+        // Board id=1; stayer id=2 must keep its sub-cell.
+        assert!(b.board(&[(1, 1)], 3, 4, 1));
+        assert!(b.is_carried(1));
+        assert!(
+            b.occ_subs
+                .sub_slots(1, 1)
+                .unwrap()
+                .slots()
+                .iter()
+                .any(|&id| id == 2),
+            "stayer must remain after board"
+        );
+        assert!(
+            !b.occ_subs
+                .sub_slots(1, 1)
+                .unwrap()
+                .slots()
+                .iter()
+                .any(|&id| id == 1),
+            "boarded rider must release sub-cell"
+        );
+        // Unload back onto a free adjacent / soft cell with a fresh sub-cell.
+        assert!(b.unload(3));
+        assert!(!b.is_carried(1));
+        let ui = b.index_of(1).unwrap();
+        let (x, y) = (b.units[ui].x, b.units[ui].y);
+        assert!(
+            b.occ_subs
+                .sub_slots(x, y)
+                .unwrap()
+                .slots()
+                .iter()
+                .any(|&id| id == 1),
+            "unload must claim a sub-cell"
+        );
     }
 }

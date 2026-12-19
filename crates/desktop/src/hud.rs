@@ -1,15 +1,23 @@
 //! Native right-side battlefield HUD: sidebar chrome, production, radar, menu.
 
+mod cameo;
 mod radar;
 mod radar_events;
 
 use std::collections::HashMap;
 
+use cameo::{
+    CameoRulesMeta, TAB_DEFENSE, TAB_INFANTRY, TAB_STRUCTURES, TAB_VEHICLE, TICKS_PER_SECOND,
+    build_cameo_title, cameo_clock_frame, cameo_queue_overlay, collect_catalog_items,
+    ensure_cameo_rules_meta, fallback_sort_key, guess_cameo_shp, normalize_type_id,
+    resolve_cameo_shp_name, same_type_id, show_cameo_quantity, sort_key_for_card,
+    support_cameo_title,
+};
 use radar::{RadarShroudCache, VisionSnap, draw_radar_contents, radar_display_online};
 use radar_events::{CUE_RADAR_EVENT, RadarEventState, marker_flash_color};
 
 use rera21_assets::ini::Ini;
-use rera21_assets::pal::Palette;
+use rera21_assets::pal::{Palette, parse_csf};
 use rera21_assets::shp::Shp;
 use rera21_match::battle::support::SupportView;
 use rera21_match::battle::{BattleResponse, Card, Current, Power, QueueView, Request, UnitDto};
@@ -41,17 +49,6 @@ const OPT_FALLBACK_W: i32 = 72;
 const OPT_FALLBACK_H: i32 = 24;
 const CREDITS_FALLBACK_H: i32 = 28;
 
-const TICKS_PER_SECOND: u32 = 15;
-const TAB_STRUCTURES: u8 = 0;
-const TAB_DEFENSE: u8 = 1;
-const TAB_INFANTRY: u8 = 2;
-const TAB_VEHICLE: u8 = 3;
-const TAB_AIRCRAFT: u8 = 4;
-
-// The four-button sidebar groups air and ground production without merging queues.
-fn sidebar_tab(tab: u8) -> u8 {
-    if tab == TAB_AIRCRAFT { TAB_VEHICLE } else { tab }
-}
 const CAMEO_COLUMNS: usize = 2;
 const CAMEO_COLUMN_GAP: i32 = 3;
 const CAMEO_ROW_GAP: i32 = 2;
@@ -84,11 +81,6 @@ const COLOR_DISABLED: [u8; 4] = [0, 0, 0, 140];
 /// Cameo clock overlay opacity numerator/denominator (source α × 1/2).
 const CLOCK_ALPHA_NUM: u16 = 1;
 const CLOCK_ALPHA_DEN: u16 = 2;
-const CAMEO_ALIASES: &[(&str, &str)] = &[
-    ("NABRCK", "NAHAND"),
-    ("GARADR", "GAAIRC"),
-    ("YARADR", "NAPSIS"),
-];
 
 const CHROME_NAMES: &[&str] = &[
     "credits.shp",
@@ -139,8 +131,6 @@ pub struct Hud {
     radar_events: RadarEventState,
     /// Support list keys cached only when the live list identity changes.
     support_keys: Vec<String>,
-    /// Support tip icons parallel to `support_keys` (no per-hit string copy).
-    support_icons: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -199,6 +189,10 @@ struct HudAssets {
     cameo_order: Vec<String>,
     art_ini: Ini,
     rules_ini: Ini,
+    /// Lowercase CSF keys → localized strings (UIName / Name:… for cameos).
+    csf: HashMap<String, String>,
+    /// Rules + CSF derived cameo sort / hover labels; filled once per type id.
+    cameo_meta: HashMap<String, CameoRulesMeta>,
 }
 
 impl Hud {
@@ -573,17 +567,9 @@ impl Hud {
         if let Some(hit) = self.hit_at(input.hover.0, input.hover.1) {
             if !hit.catch_all {
                 c.outline(hit.x, hit.y, hit.w, hit.h, COLOR_HOVER);
-                let tip_src = match hit.kind {
-                    HitKind::Support { index, .. } => self
-                        .support_icons
-                        .get(index)
-                        .map(String::as_str)
-                        .unwrap_or(""),
-                    _ => hit.title.as_str(),
-                };
-                if !tip_src.is_empty() {
-                    if self.tip != tip_src {
-                        self.tip = tip_src.to_string();
+                if !hit.title.is_empty() {
+                    if self.tip != hit.title {
+                        self.tip = hit.title.clone();
                     }
                     c.text(&self.tip, 16, CANVAS_H - 28, 12, COLOR_GOLD);
                 }
@@ -856,6 +842,18 @@ impl Hud {
         });
     }
 
+    /// Read the painted controls only for explicit automation snapshots.
+    pub(crate) fn report_controls(&self) -> serde_json::Value {
+        let cards: Vec<_> = self.hits.iter().filter_map(|h| {
+            let HitKind::Build { ready, paused, is_head, queued, enabled } = h.kind else { return None; };
+            Some(serde_json::json!({
+                "type": h.type_id, "name": h.title, "center":[h.x + h.w/2, h.y + h.h/2],
+                "ready":ready, "paused":paused, "head":is_head, "queued":queued, "enabled":enabled
+            }))
+        }).collect();
+        serde_json::json!({"tab":self.active_tab, "cards":cards, "tip":self.tip})
+    }
+
     fn push_hit(&mut self, hit: HitRegion) {
         self.hits.push(hit);
     }
@@ -888,6 +886,7 @@ impl Hud {
         // Profile owns classic/md priority; missing names fall through the chain.
         let art_ini = load_ini_chain(lib, lib.art_ini_names());
         let rules_ini = load_ini_chain(lib, lib.rules_ini_names());
+        let csf = load_hud_csf(lib);
         self.radar_events
             .configure(lib.uses_yuri_radar_events(), &rules_ini);
         let mut sheets = HashMap::new();
@@ -914,6 +913,8 @@ impl Hud {
             cameo_order: Vec::new(),
             art_ini,
             rules_ini,
+            csf,
+            cameo_meta: HashMap::new(),
         });
     }
 
@@ -982,28 +983,20 @@ impl Hud {
         }
     }
 
-    /// Refresh support tip/key cache only when the live list identity changes.
+    /// Refresh support key cache only when the live list identity changes.
     fn sync_support_cache(&mut self, support: &[SupportView]) {
         let same = self.support_keys.len() == support.len()
             && self
                 .support_keys
                 .iter()
                 .zip(support.iter())
-                .all(|(k, s)| k == &s.key)
-            && self
-                .support_icons
-                .iter()
-                .zip(support.iter())
-                .all(|(icon, s)| icon == &s.icon);
+                .all(|(k, s)| k == &s.key);
         if same {
             return;
         }
         self.support_keys.clear();
-        self.support_icons.clear();
         self.support_keys
             .extend(support.iter().map(|s| s.key.clone()));
-        self.support_icons
-            .extend(support.iter().map(|s| s.icon.clone()));
     }
 
     fn draw_fallback_strip(&mut self, c: &mut Canvas) {
@@ -1128,24 +1121,26 @@ impl Hud {
         // Non-empty `queues` owns tab state (multi-record same tab ok). Empty/absent keeps
         // legacy `current` fallback so other-tab current cannot paint onto recorded tabs.
         let queue_slice = queues.unwrap_or(&[]);
-        let queues_nonempty = !queue_slice.is_empty();
-        // Hide locked cards; keep unlocked + in-queue (building/ready/paused) compact from slot 0.
-        let items: Vec<&Card> = catalog
-            .iter()
-            .filter(|card| sidebar_tab(card.tab) == tab)
-            .filter(|card| {
-                if card.unlocked {
-                    return true;
+        let player_side = self.side;
+        let items = {
+            if let Some(assets) = self.assets.as_mut() {
+                ensure_cameo_rules_meta(
+                    &mut assets.cameo_meta,
+                    &assets.rules_ini,
+                    &assets.csf,
+                    catalog,
+                );
+            }
+            let meta = self.assets.as_ref().map(|a| &a.cameo_meta);
+            collect_catalog_items(catalog, tab, queue_slice, current, |card| {
+                if let Some(map) = meta {
+                    if let Some(entry) = map.get(&normalize_type_id(&card.type_id)) {
+                        return sort_key_for_card(card, entry, player_side);
+                    }
                 }
-                let id = card.type_id.as_str();
-                if queues_nonempty {
-                    return type_in_tab_queues(queue_slice, tab, id);
-                }
-                current
-                    .map(|h| same_type_id(&h.type_id, id))
-                    .unwrap_or(false)
+                fallback_sort_key(card)
             })
-            .collect();
+        };
         let total = support_items.len() + items.len();
         let max_offset = total.saturating_sub(slots);
         if self.page_offset > max_offset {
@@ -1176,24 +1171,11 @@ impl Hud {
                 };
                 c.rect(x, y, cw, ch, flash);
             }
-            let matched = if queues_nonempty {
-                queue_for_type(queue_slice, tab, &type_id)
-            } else {
-                None
-            };
-            let (is_head, paused, head_ref, queued_count) = if let Some(q) = matched {
-                let is_head = same_type_id(&q.head.type_id, &type_id);
-                let queued_count = count_queued_type(&q.items, &type_id);
-                (is_head, q.paused, Some(&q.head), queued_count)
-            } else if !queues_nonempty {
-                // Legacy single `current` when queues absent/empty (items stay empty).
-                let is_head = current
-                    .map(|h| same_type_id(&h.type_id, &type_id))
-                    .unwrap_or(false);
-                (is_head, false, current, 0)
-            } else {
-                (false, false, None, 0)
-            };
+            let overlay = cameo_queue_overlay(queue_slice, current, tab, &type_id);
+            let is_head = overlay.is_head;
+            let paused = overlay.paused;
+            let queued_count = overlay.queued_count;
+            let head_ref = overlay.head;
             let head_busy = is_head && head_ref.map(|h| !h.ready).unwrap_or(false);
             // Queue head already uses the clock; skip a second disabled dim pass.
             if !item.enabled && !head_busy {
@@ -1217,7 +1199,14 @@ impl Hud {
                 c.text(&q, x + cw - 12, y + 2, 10, COLOR_GOLD);
             }
             let ready = is_head && head_ref.map(|h| h.ready).unwrap_or(false);
-            let title = build_cameo_title(&type_id, item.cost, item.enabled, ready);
+            let localized = self
+                .assets
+                .as_ref()
+                .and_then(|a| a.cameo_meta.get(&normalize_type_id(&type_id)))
+                .map(|m| m.name.as_str())
+                .filter(|n| !n.is_empty());
+            let label = localized.unwrap_or(type_id.as_str());
+            let title = build_cameo_title(label, item.cost, item.enabled, ready);
             self.push_hit(HitRegion {
                 x,
                 y,
@@ -1289,7 +1278,13 @@ impl Hud {
         } else if item.paused {
             draw_hold_label(c, x, y, cw, ch, 1);
         }
-        // Index + availability only — key/icon live in the support cache, not per hit.
+        let (rules, csf) = self
+            .assets
+            .as_ref()
+            .map(|a| (&a.rules_ini, &a.csf))
+            .map_or((None, None), |(r, c)| (Some(r), Some(c)));
+        let title = support_cameo_title(rules, csf, item);
+        // Index + availability only — key lives in the support cache, not per hit.
         self.push_hit(HitRegion {
             x,
             y,
@@ -1302,7 +1297,7 @@ impl Hud {
                 remaining: item.remaining,
             },
             type_id: String::new(),
-            title: String::new(),
+            title,
             catch_all: false,
         });
     }
@@ -1616,30 +1611,6 @@ fn draw_hold_label(c: &mut Canvas, x: i32, y: i32, cw: i32, _ch: i32, quantity: 
     c.text(label, tx, y + 1, size, COLOR_GOLD);
 }
 
-/// Production / support clock frame: `max(1, ceil(progress * (n-1))) % n`, progress=(total-remaining)/total.
-/// Frame 0 means "do not draw". Integer-only; empty / zero-total callers skip before this.
-fn cameo_clock_frame(remaining: u32, total: u32, frame_count: usize) -> usize {
-    if total == 0 || frame_count == 0 {
-        return 0;
-    }
-    let done = u64::from(total.saturating_sub(remaining));
-    let span = (frame_count as u64).saturating_sub(1);
-    let ceil = if span == 0 || done == 0 {
-        0usize
-    } else {
-        (done * span).div_ceil(u64::from(total)) as usize
-    };
-    ceil.max(1) % frame_count
-}
-
-/// Head (started / hold / ready) hides a lone "1"; other queued rows still show quantity 1.
-fn show_cameo_quantity(queued_count: usize, is_head: bool) -> bool {
-    if queued_count == 0 {
-        return false;
-    }
-    if is_head { queued_count > 1 } else { true }
-}
-
 fn scale_image_alpha(img: &mut Image, num: u16, den: u16) {
     if den == 0 {
         return;
@@ -1657,22 +1628,6 @@ fn contains(hit: &HitRegion, x: i32, y: i32) -> bool {
 fn point_in_box(p: (i32, i32), box_: (i32, i32, i32, i32)) -> bool {
     let (x, y, w, h) = box_;
     w > 0 && h > 0 && p.0 >= x && p.1 >= y && p.0 < x + w && p.1 < y + h
-}
-
-fn build_cameo_title(type_id: &str, cost: u32, enabled: bool, ready: bool) -> String {
-    if ready {
-        if cost > 0 {
-            format!("{type_id} 就绪 ${cost}")
-        } else {
-            format!("{type_id} 就绪")
-        }
-    } else if !enabled {
-        format!("{type_id} 未解锁")
-    } else if cost > 0 {
-        format!("{type_id} ${cost}")
-    } else {
-        type_id.to_string()
-    }
 }
 
 /// Hit box from opaque SHP pixels when readable; else full frame.
@@ -1856,39 +1811,6 @@ fn truncate_label(s: &str, max: usize) -> String {
     }
 }
 
-fn normalize_type_id(type_id: &str) -> String {
-    type_id.trim().to_ascii_uppercase()
-}
-
-fn same_type_id(a: &str, b: &str) -> bool {
-    a.trim().eq_ignore_ascii_case(b.trim())
-}
-
-/// Match a cameo to its production queue among same-tab records (head first, else items).
-fn queue_for_type<'a>(queues: &'a [QueueView], tab: u8, type_id: &str) -> Option<&'a QueueView> {
-    let mut item_hit = None;
-    for q in queues {
-        if sidebar_tab(q.tab) != sidebar_tab(tab) {
-            continue;
-        }
-        if same_type_id(&q.head.type_id, type_id) {
-            return Some(q);
-        }
-        if item_hit.is_none() && q.items.iter().any(|id| same_type_id(id, type_id)) {
-            item_hit = Some(q);
-        }
-    }
-    item_hit
-}
-
-fn type_in_tab_queues(queues: &[QueueView], tab: u8, type_id: &str) -> bool {
-    queue_for_type(queues, tab, type_id).is_some()
-}
-
-fn count_queued_type(items: &[String], type_id: &str) -> usize {
-    items.iter().filter(|id| same_type_id(id, type_id)).count()
-}
-
 fn compute_power_bar_height(power: i32, height: i32) -> i32 {
     let p = power.max(100) as f64;
     let t = ((p / 100.0 + 5.0) / 5e7_f64).log10() / (p / 100.0 + 3.0) + 2.0;
@@ -1902,6 +1824,37 @@ fn load_pal(lib: &Library, name: &str) -> Option<Palette> {
     }
     let bytes = lib.read(name).ok()?;
     Palette::parse(&bytes).ok()
+}
+
+/// Profile CSF for cameo UIName / Name:… labels. Yuri prefers md then classic.
+fn load_hud_csf(lib: &Library) -> HashMap<String, String> {
+    let files: &[&str] = if lib.uses_yuri_radar_events() {
+        &["ra2md.csf", "ra2.csf"]
+    } else {
+        &["ra2.csf"]
+    };
+    let mut out = HashMap::new();
+    for name in files {
+        if !lib.has(name) {
+            continue;
+        }
+        let Ok(bytes) = lib.read(name) else {
+            continue;
+        };
+        let Ok(map) = parse_csf(&bytes) else {
+            continue;
+        };
+        for (k, v) in map {
+            if v.is_empty() {
+                continue;
+            }
+            out.entry(k.to_ascii_lowercase()).or_insert(v);
+        }
+        if !out.is_empty() {
+            break;
+        }
+    }
+    out
 }
 
 fn load_ini_chain(lib: &Library, names: &[&str]) -> Ini {
@@ -1974,71 +1927,6 @@ fn frame_to_image(
     Image::new(w, h, pixels)
 }
 
-fn resolve_cameo_shp_name(art_ini: &Ini, rules_ini: &Ini, type_id: &str) -> Option<String> {
-    let id = normalize_type_id(type_id);
-    if id.is_empty() {
-        return None;
-    }
-    let alias = CAMEO_ALIASES
-        .iter()
-        .find(|(k, _)| *k == id)
-        .map(|(_, v)| (*v).to_string());
-    let mut image = alias.clone().unwrap_or_else(|| id.clone());
-    if let Some(redirected) = rules_ini.get(&id, "Image") {
-        let redirected = redirected.trim();
-        if !redirected.is_empty()
-            && !redirected.eq_ignore_ascii_case("none")
-            && !redirected.eq_ignore_ascii_case("null")
-        {
-            image = redirected.to_string();
-        } else if let Some(alias) = &alias {
-            if let Some(alias_image) = rules_ini.get(alias, "Image") {
-                let alias_image = alias_image.trim();
-                if !alias_image.is_empty()
-                    && !alias_image.eq_ignore_ascii_case("none")
-                    && !alias_image.eq_ignore_ascii_case("null")
-                {
-                    image = alias_image.to_string();
-                } else {
-                    image = alias.clone();
-                }
-            } else {
-                image = alias.clone();
-            }
-        }
-    }
-
-    let cameo = art_ini
-        .get(&image, "Cameo")
-        .or_else(|| alias.as_ref().and_then(|a| art_ini.get(a, "Cameo")))
-        .or_else(|| art_ini.get(&id, "Cameo"))
-        .unwrap_or("")
-        .trim();
-    if cameo.is_empty() || cameo.eq_ignore_ascii_case("none") || cameo.eq_ignore_ascii_case("null")
-    {
-        return None;
-    }
-    let base = cameo.trim_end_matches(".shp").trim_end_matches(".SHP");
-    if base.is_empty() {
-        return None;
-    }
-    Some(format!("{}.shp", base.to_ascii_lowercase()))
-}
-
-fn guess_cameo_shp(type_or_icon: &str) -> Option<String> {
-    let lower = type_or_icon.trim().to_ascii_lowercase();
-    if lower.is_empty() {
-        return None;
-    }
-    if lower.ends_with(".shp") {
-        return Some(lower);
-    }
-    if lower.ends_with("icon") {
-        return Some(format!("{lower}.shp"));
-    }
-    Some(format!("{lower}icon.shp"))
-}
-
 fn parse_mission_tab_slot(value: &str) -> Option<u8> {
     let t = value.trim();
     if t.len() != 1 {
@@ -2089,6 +1977,7 @@ fn icon_flash_active(flashes: &mut HashMap<String, u32>, type_id: &str, tick: u3
 
 #[cfg(test)]
 mod tests {
+    use super::cameo::{TAB_AIRCRAFT, sidebar_tab, type_in_tab_queues};
     use super::*;
     use crate::input::Input;
     use rera21_assets::map::Map;
@@ -4633,6 +4522,274 @@ mod tests {
                 enabled: true,
             }
         ));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn aircraft_card(type_id: &str, unlocked: bool) -> Card {
+        Card {
+            type_id: type_id.into(),
+            kind: 1,
+            tab: TAB_AIRCRAFT,
+            cost: 1000,
+            ticks: 30,
+            w: 1,
+            h: 1,
+            unlocked,
+            enabled: unlocked,
+            water_bound: false,
+            adjacent: 1,
+        }
+    }
+
+    #[test]
+    fn vehicle_panel_sorts_land_before_aircraft_with_independent_clocks() {
+        let (root, lib) = test_lib();
+        let land = empty_land(&lib);
+        // Air listed first in catalog; panel order must still be land → air.
+        let catalog = vec![
+            aircraft_card("ORCA", true),
+            vehicle_card("DEST", true),
+            vehicle_card("MTNK", true),
+        ];
+        let state = state_with_queues(
+            catalog,
+            None,
+            vec![
+                QueueView {
+                    tab: TAB_VEHICLE,
+                    head: head_current("MTNK", 2, 10, false),
+                    paused: false,
+                    items: vec!["MTNK".into(), "MTNK".into()],
+                },
+                QueueView {
+                    tab: TAB_VEHICLE,
+                    head: head_current("DEST", 5, 12, false),
+                    paused: true,
+                    items: vec!["DEST".into()],
+                },
+                QueueView {
+                    tab: TAB_AIRCRAFT,
+                    head: head_current("ORCA", 8, 20, false),
+                    paused: false,
+                    items: vec!["ORCA".into(), "ORCA".into(), "ORCA".into()],
+                },
+            ],
+        );
+        let mut hud = Hud {
+            active_tab: TAB_VEHICLE,
+            catalog_tab_ready: true,
+            ..Hud::default()
+        };
+        let mut input = Input::default();
+        let mut canvas = Canvas::new();
+        hud.draw(&mut canvas, &lib, &state, &input, 4, &land, (0, 0));
+
+        let builds: Vec<&HitRegion> = hud
+            .hits
+            .iter()
+            .filter(|h| matches!(h.kind, HitKind::Build { .. }))
+            .collect();
+        assert_eq!(builds.len(), 3);
+        assert!(same_type_id(&builds[0].type_id, "DEST"));
+        assert!(same_type_id(&builds[1].type_id, "MTNK"));
+        assert!(same_type_id(&builds[2].type_id, "ORCA"));
+        assert!(matches!(
+            builds[0].kind,
+            HitKind::Build {
+                is_head: true,
+                paused: true,
+                queued: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            builds[1].kind,
+            HitKind::Build {
+                is_head: true,
+                paused: false,
+                queued: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            builds[2].kind,
+            HitKind::Build {
+                is_head: true,
+                paused: false,
+                queued: true,
+                ..
+            }
+        ));
+        assert!(show_cameo_quantity(2, true));
+        assert!(show_cameo_quantity(3, true));
+
+        // Hover outline tip for production card.
+        input.hover = (builds[1].x + 1, builds[1].y + 1);
+        canvas = Canvas::new();
+        hud.draw(&mut canvas, &lib, &state, &input, 4, &land, (0, 0));
+        assert!(
+            hud.tip.contains("MTNK"),
+            "hovered production cameo must set tip"
+        );
+
+        // Resume shipyard hold must not touch war-factory / aircraft queues.
+        let mut speed = 4u32;
+        let mut cam = (0, 0);
+        let dest = find_build_hit(&hud, "DEST");
+        let resume = hud.click(
+            dest.x + dest.w / 2,
+            dest.y + dest.h / 2,
+            &state,
+            &mut input,
+            &mut speed,
+            &land,
+            &mut cam,
+        );
+        assert!(matches!(
+            resume,
+            Some(Request::Build { type_id }) if same_type_id(&type_id, "DEST")
+        ));
+        let orca = find_build_hit(&hud, "ORCA");
+        let produce_air = hud.click(
+            orca.x + orca.w / 2,
+            orca.y + orca.h / 2,
+            &state,
+            &mut input,
+            &mut speed,
+            &land,
+            &mut cam,
+        );
+        assert!(matches!(
+            produce_air,
+            Some(Request::Build { type_id }) if same_type_id(&type_id, "ORCA")
+        ));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn catalog_native_order_and_hover_use_cached_rules_names() {
+        let (root, lib) = test_lib();
+        let land = empty_land(&lib);
+        // Catalog index / id letters would put HTNK before MTNK; native keys must win.
+        let catalog = vec![
+            aircraft_card("ORCA", true),
+            vehicle_card("DEST", true),
+            vehicle_card("HTNK", true),
+            vehicle_card("MTNK", true),
+        ];
+        let state = state_with_queues(catalog, None, Vec::new());
+        let mut hud = Hud {
+            active_tab: TAB_VEHICLE,
+            catalog_tab_ready: true,
+            side: 0,
+            ..Hud::default()
+        };
+        let mut input = Input::default();
+        let mut canvas = Canvas::new();
+        // First draw: empty rules/CSF must keep catalog index (not DEST < MTNK letters).
+        hud.draw(&mut canvas, &lib, &state, &input, 4, &land, (0, 0));
+        let empty_order: Vec<&str> = hud
+            .hits
+            .iter()
+            .filter(|h| matches!(h.kind, HitKind::Build { .. }))
+            .map(|h| h.type_id.as_str())
+            .collect();
+        assert_eq!(empty_order, ["DEST", "HTNK", "MTNK", "ORCA"]);
+
+        let rules = Ini::parse(
+            b"[MTNK]\nAIBasePlanningSide=0\nTechLevel=2\nCost=700\nUIName=Name:MTNK\n\
+              [DEST]\nAIBasePlanningSide=0\nNaval=yes\nTechLevel=2\nCost=1000\nUIName=Name:DEST\n\
+              [ORCA]\nAIBasePlanningSide=0\nTechLevel=3\nCost=1000\nUIName=Name:ORCA\n\
+              [HTNK]\nAIBasePlanningSide=1\nTechLevel=2\nCost=800\nUIName=Name:HTNK\n",
+        )
+        .unwrap();
+        if let Some(assets) = hud.assets.as_mut() {
+            assets.rules_ini = rules;
+            assets.csf.clear();
+            assets.csf.insert("name:mtnk".into(), "Grizzly Tank".into());
+            assets.csf.insert("name:dest".into(), "Destroyer".into());
+            assets.csf.insert("name:orca".into(), "Harrier".into());
+            assets.csf.insert("name:htnk".into(), "Rhino Tank".into());
+            assets.cameo_meta.clear();
+        }
+        canvas = Canvas::new();
+        hud.draw(&mut canvas, &lib, &state, &input, 4, &land, (0, 0));
+
+        let builds: Vec<&HitRegion> = hud
+            .hits
+            .iter()
+            .filter(|h| matches!(h.kind, HitKind::Build { .. }))
+            .collect();
+        assert_eq!(builds.len(), 4);
+        assert!(same_type_id(&builds[0].type_id, "MTNK"));
+        assert!(same_type_id(&builds[1].type_id, "ORCA"));
+        assert!(same_type_id(&builds[2].type_id, "DEST"));
+        assert!(same_type_id(&builds[3].type_id, "HTNK"));
+        assert!(builds[0].title.contains("Grizzly Tank"));
+        assert!(!builds[0].title.contains("MTNK"));
+        assert!(builds[2].title.contains("Destroyer"));
+        let hover_mtnk = (builds[0].x + 1, builds[0].y + 1);
+
+        // Meta cache must survive a second draw (no per-frame INI/CSF refill).
+        let cached = hud
+            .assets
+            .as_ref()
+            .map(|a| a.cameo_meta.len())
+            .unwrap_or(0);
+        assert!(cached >= 4);
+        canvas = Canvas::new();
+        hud.draw(&mut canvas, &lib, &state, &input, 4, &land, (0, 0));
+        assert_eq!(
+            hud.assets.as_ref().map(|a| a.cameo_meta.len()).unwrap_or(0),
+            cached
+        );
+
+        input.hover = hover_mtnk;
+        canvas = Canvas::new();
+        hud.draw(&mut canvas, &lib, &state, &input, 4, &land, (0, 0));
+        assert!(hud.tip.contains("Grizzly Tank"));
+        assert!(!hud.tip.contains("MTNK"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn support_hover_tip_shows_ready_hold_and_timer() {
+        let (root, lib) = test_lib();
+        let land = empty_land(&lib);
+        let mut state = state_with(0, 0, Vec::new());
+        if let BattleResponse::State { support, .. } = &mut state {
+            *support = Some(
+                vec![
+                    support_view("ParaDrop", "GAPOWR", 0, 150, true, false),
+                    support_view("Nuke", "GAPOWR", 45, 150, false, true),
+                    support_view("IronCurtain", "GAPOWR", 30, 150, false, false),
+                ]
+                .into_boxed_slice(),
+            );
+        }
+        let mut hud = Hud {
+            active_tab: TAB_DEFENSE,
+            catalog_tab_ready: false,
+            ..Hud::default()
+        };
+        let mut input = Input::default();
+        let mut canvas = Canvas::new();
+        hud.draw(&mut canvas, &lib, &state, &input, 4, &land, (0, 0));
+
+        let ready = support_hit_for(&hud, "ParaDrop");
+        assert_eq!(ready.title, "ParaDrop\nREADY");
+        let hold = support_hit_for(&hud, "Nuke");
+        assert_eq!(hold.title, "Nuke\nHOLD 0:03");
+        let charge = support_hit_for(&hud, "IronCurtain");
+        assert_eq!(charge.title, "IronCurtain\n0:02");
+
+        input.hover = (hold.x + 1, hold.y + 1);
+        canvas = Canvas::new();
+        hud.draw(&mut canvas, &lib, &state, &input, 4, &land, (0, 0));
+        assert_eq!(hud.tip, "Nuke\nHOLD 0:03");
 
         let _ = fs::remove_dir_all(&root);
     }

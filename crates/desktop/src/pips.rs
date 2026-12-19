@@ -16,6 +16,7 @@ const DEFAULT_RED: f64 = 0.25;
 #[derive(Clone, Debug)]
 pub struct Pips {
     vehicle_brd: Option<Image>,
+    resource: Vec<Crop>,
     infantry_brd: Option<Image>,
     unit_green: Option<Crop>,
     unit_yellow: Option<Crop>,
@@ -41,6 +42,7 @@ impl Default for Pips {
     fn default() -> Self {
         Self {
             vehicle_brd: None,
+            resource: Vec::new(),
             infantry_brd: None,
             unit_green: None,
             unit_yellow: None,
@@ -81,6 +83,7 @@ impl Pips {
 
         Self {
             vehicle_brd,
+            resource: load_shp_crops(lib,"pips2.shp",&pal).frames,
             infantry_brd,
             unit_green,
             unit_yellow,
@@ -93,6 +96,20 @@ impl Pips {
             sheet_h: pips.sheet_h,
             yellow,
             red,
+        }
+    }
+
+    pub fn draw_resources(&self,c:&mut Canvas,at:(i32,i32),mine:rera21_match::battle::MinerView) {
+        let (Some(empty), Some(brd)) = (self.resource.first(),self.vehicle_brd.as_ref()) else {return;};
+        if mine.capacity==0 {return;}
+        let filled=|load:u32| load.saturating_mul(5).checked_div(mine.capacity).unwrap_or(0).min(5) as i32;
+        let gem=filled(mine.gems);
+        let ore=filled(mine.ore);
+        let left=at.0-brd.w as i32/2;
+        for slot in 0..5 {
+            let index=if slot<gem {5} else if slot<gem+ore {2} else {0};
+            let pip=self.resource.get(index).unwrap_or(empty);
+            c.blit(&pip.img, left + slot*empty.img.w as i32,at.1+3);
         }
     }
 

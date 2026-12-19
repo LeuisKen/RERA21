@@ -5,10 +5,13 @@ mod construction;
 use std::collections::{HashMap, HashSet};
 
 use super::factory;
+use super::field;
+use super::support::Support;
 use super::{Battle, Rules, Unit, UnitMeta, advance_next_id, configure_techno};
 use crate::mission::{Mission, WorldEffect};
 use rera21_sim::battle::CampaignEvent;
 
+const KIND_INFANTRY: u8 = 0;
 const KIND_BUILDING: u8 = 2;
 const MOBILITY_WATER: u8 = 1;
 const MOBILITY_FLY: u8 = 2;
@@ -23,6 +26,7 @@ pub(super) fn apply(
     next_id: &mut u32,
     mission: &mut Mission,
     registered: &mut HashSet<u32>,
+    support: &mut Support,
 ) -> bool {
     let mut tech_changed = false;
     let effects = mission.drain_effects();
@@ -111,10 +115,239 @@ pub(super) fn apply(
                     }
                 }
             }
+            WorldEffect::SuperWeaponCharge {
+                kind,
+                rule_index,
+                value,
+                side,
+            } => {
+                support.apply_charge_action(kind, rule_index, value, side);
+            }
+            WorldEffect::TurnPower { ids, on } => {
+                // Actions 61 / 62: per-building poweredTrait.setTurnedOn.
+                let _ = battle.set_buildings_turned_on(&ids, on);
+            }
+            WorldEffect::AddSuperWeapon {
+                rule_index,
+                side,
+                one_time,
+            } => {
+                let _ = support.gift_by_index(side, rule_index, one_time);
+            }
+            WorldEffect::DetonateWarhead { weapon_id, x, y } => {
+                // Action 42: P2 is WeaponTypes ordinal → weapon.damage + warhead verses.
+                detonate_warhead_action(battle, rules.as_deref(), weapon_id, x, y);
+            }
+            WorldEffect::Strike { kind, side, x, y } => {
+                apply_strike(support, battle, rules.as_deref(), meta, next_id, kind, side, x, y);
+            }
+            WorldEffect::CreateCrate { crate_type, x, y } => {
+                // Action 108: spawn powerup crate at waypoint cell (no regen in campaign).
+                let ty = if crate_type < 0 {
+                    u32::MAX
+                } else {
+                    crate_type as u32
+                };
+                let _ = field::spawn_crate_action(battle, ty, x, y, false);
+            }
+            WorldEffect::Cheer { owner } => {
+                // Action 113: idle infantry of the house cheer (sim order bank).
+                let ids = cheer_targets(battle, mission, &owner);
+                let _ = battle.order_cheer(&ids);
+            }
+            WorldEffect::Alliance {
+                owner,
+                other,
+                form,
+            } => {
+                // Mission already updated ally set; mirror onto sim diplomacy now.
+                let from = mission.house_effect_side(&owner);
+                let to = mission.house_effect_side(&other);
+                let _ = battle.set_campaign_alliance(from, to, form);
+            }
+            WorldEffect::IonStorm {
+                active,
+                duration,
+                side,
+            } => {
+                // Duration latched on Mission; Support lightning needs cell strike
+                // (90 / 102). Lighting snaps like MapLightingTrait.setLighting —
+                // not ambient-step retint timing (71–73 / 142–144).
+                let _ = (duration, side, &support);
+                mission.apply_ion_storm_lighting(active, battle);
+            }
+            WorldEffect::ClearSmudges => {
+                // Action 118: remove every map smudge / residue mark.
+                battle.field_clear_smudges();
+            }
         }
     }
     construction::update(battle, rules.as_deref(), meta, next_id, mission, registered);
     tech_changed
+}
+
+/// Spawn a mobile unit beside `(x, y)` for campaign factory exit / recruit fill.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn create_mobile(
+    battle: &mut Battle,
+    rules: Option<&Rules>,
+    meta: &mut HashMap<u32, UnitMeta>,
+    next_id: &mut u32,
+    mission: &mut Mission,
+    registered: &mut HashSet<u32>,
+    type_id: &str,
+    owner: &str,
+    side: u8,
+    x: i32,
+    y: i32,
+) -> Option<u32> {
+    let rules = rules?;
+    let techno = rules.get(type_id)?;
+    if techno.kind == KIND_BUILDING {
+        return None;
+    }
+    if !advance_next_id(battle, meta, next_id) {
+        return None;
+    }
+    let id = *next_id;
+    let hp = techno.strength.max(1);
+    let kind = techno.kind.min(2);
+    let unit = Unit {
+        id,
+        side,
+        x,
+        y,
+        hp,
+        kind,
+    };
+    if !battle.reinforce_as(unit, techno.mobility) {
+        return None;
+    }
+    meta.insert(
+        id,
+        UnitMeta {
+            type_id: Some(techno.id.clone()),
+            max_hp: Some(hp),
+            sight: Some(techno.sight),
+        },
+    );
+    let _ = configure_techno(battle, id, techno);
+    if !owner.is_empty() {
+        mission.register_owner(id, owner);
+        registered.insert(id);
+    }
+    *next_id = next_id.saturating_add(1);
+    Some(id)
+}
+
+/// Action 42: resolve WeaponTypes ordinal → weapon damage + warhead verses / spread.
+/// Baseline `DetonateWarheadExecutor`: skip unknown weapon or warhead; no fixed 100.
+/// Single units pass — never re-scan the roster per victim id.
+fn detonate_warhead_action(
+    battle: &mut Battle,
+    rules: Option<&Rules>,
+    weapon_id: i32,
+    x: i32,
+    y: i32,
+) {
+    let Some(rules) = rules else {
+        return;
+    };
+    let Some((damage, wh)) = rules.weapon_by_ordinal(weapon_id) else {
+        return;
+    };
+    if damage <= 0 {
+        return;
+    }
+    let radius = ((u32::from(wh.spread_256) + 255) / 256) as i32;
+    let edge_1000 = wh.edge_1000;
+    let verses = wh.verses.as_slice();
+    let r = radius.max(0).min(16);
+    // (id, chebyshev dist) collected in one roster walk.
+    let mut hits: Vec<(u32, i32)> = Vec::new();
+    for u in battle.units() {
+        if u.hp <= 0 {
+            continue;
+        }
+        let dist = (u.x - x).abs().max((u.y - y).abs());
+        if dist <= r {
+            hits.push((u.id, dist));
+        }
+    }
+    hits.sort_unstable_by_key(|&(id, _)| id);
+    hits.dedup_by_key(|e| e.0);
+    if hits.is_empty() {
+        // Empty cell: still try bridge deck (scenario path) when no splash victims.
+        let _ = battle.scenario_bridge_cell_damage(x, y);
+        return;
+    }
+    for &(id, dist) in &hits {
+        let dmg = if dist == 0 || radius <= 0 {
+            damage
+        } else {
+            let edge = i32::from(edge_1000).min(1000);
+            let t = (radius - dist).saturating_mul(1000) / radius.max(1);
+            let scale = edge + (1000 - edge).saturating_mul(t) / 1000;
+            damage.saturating_mul(scale) / 1000
+        };
+        let _ = battle.power_damage_versed(id, dmg.max(1), 0, 0, verses);
+    }
+}
+
+/// Map trigger strike actions onto Support force-cast (bypasses charge / ownership).
+/// Baseline IronCurtainAt / Nuke / LightningStrike call `activateEffect(..., true)`.
+fn apply_strike(
+    support: &mut Support,
+    battle: &mut Battle,
+    rules: Option<&Rules>,
+    meta: &mut HashMap<u32, UnitMeta>,
+    next_id: &mut u32,
+    kind: u32,
+    side: u8,
+    x: i32,
+    y: i32,
+) {
+    let Some(rules) = rules else {
+        return;
+    };
+    for key in strike_aliases(kind) {
+        if support.force_activate(side, key, x, y, battle, rules, meta, next_id) {
+            return;
+        }
+    }
+}
+
+fn strike_aliases(kind: u32) -> &'static [&'static str] {
+    match kind {
+        // IronCurtainAt
+        109 => &["IronCurtain", "IRONCURTAIN", "IronCurtainSpecial"],
+        // NukeStrike
+        95 => &["Nuke", "MultiMissile", "NukeDummy", "NuclearMissile"],
+        // LightningStrikeLegacy / LightningStrike
+        90 | 102 => &["LightningStorm", "Lightning", "WeatherStorm"],
+        _ => &[],
+    }
+}
+
+/// Idle living infantry registered to `owner` (action 113 / Cheer).
+fn cheer_targets(battle: &Battle, mission: &Mission, owner: &str) -> Vec<u32> {
+    let mut ids = Vec::new();
+    for unit in battle.units() {
+        if unit.hp <= 0 || unit.kind != KIND_INFANTRY {
+            continue;
+        }
+        if !mission.owns(unit.id, owner) {
+            continue;
+        }
+        // Baseline CheerExecutor: only unitOrderTrait.isIdle().
+        if !battle.order_is_idle(unit.id) {
+            continue;
+        }
+        ids.push(unit.id);
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    ids
 }
 
 /// On-map living non-buildings registered to `owner` (action 6 / AllToHunt).
@@ -899,6 +1132,7 @@ mod infantry_stance_tests {
 mod set_object_tech_level_tests {
     use std::collections::{BTreeMap, HashMap, HashSet};
 
+    use super::Support;
     use super::apply;
     use super::{Battle, Rules};
     use crate::mission::{Mission, Sections, WorldEffect};
@@ -978,6 +1212,7 @@ mod set_object_tech_level_tests {
             &mut next_id,
             &mut mission,
             &mut registered,
+            &mut Support::default(),
         ));
         assert_eq!(rules.get("E1").unwrap().tech_level, -1);
 
@@ -990,6 +1225,7 @@ mod set_object_tech_level_tests {
             &mut next_id,
             &mut mission,
             &mut registered,
+            &mut Support::default(),
         ));
         assert_eq!(rules.get("E1").unwrap().tech_level, 2);
 
@@ -1002,6 +1238,7 @@ mod set_object_tech_level_tests {
             &mut next_id,
             &mut mission,
             &mut registered,
+            &mut Support::default(),
         ));
         assert!(mission.drain_effects().is_empty());
 
@@ -1014,6 +1251,7 @@ mod set_object_tech_level_tests {
             &mut next_id,
             &mut mission,
             &mut registered,
+            &mut Support::default(),
         ));
         assert!(rules.get("NOPE").is_none());
 
@@ -1026,6 +1264,7 @@ mod set_object_tech_level_tests {
             &mut next_id,
             &mut mission,
             &mut registered,
+            &mut Support::default(),
         ));
         assert_eq!(rules.get("GAPILL").unwrap().tech_level, -1);
 
@@ -1039,6 +1278,7 @@ mod set_object_tech_level_tests {
             &mut next_id,
             &mut mission,
             &mut registered,
+            &mut Support::default(),
         ));
         assert_eq!(rules.get("E1").unwrap().tech_level, 3);
         assert!(mission.drain_effects().is_empty());
@@ -1052,9 +1292,167 @@ mod set_object_tech_level_tests {
             &mut next_id,
             &mut mission,
             &mut registered,
+            &mut Support::default(),
         ));
         assert_eq!(rules.get("E1").unwrap().tech_level, 3);
         assert!(mission.drain_effects().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod superweapon_charge_apply_tests {
+    use std::collections::{BTreeMap, HashMap, HashSet};
+
+    use rera21_sim::battle::{KIND_BASE, SIDE_PLAYER, Unit};
+
+    use super::Support;
+    use super::apply;
+    use super::{Battle, UnitMeta};
+    use crate::mission::{Mission, Sections, WorldEffect};
+    use crate::rules::Rules;
+
+    fn sections(rows: &[(&str, &[(&str, &str)])]) -> Sections {
+        let mut map = Sections::new();
+        for (name, entries) in rows {
+            map.insert(
+                (*name).to_string(),
+                entries
+                    .iter()
+                    .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                    .collect(),
+            );
+        }
+        map
+    }
+
+    #[test]
+    fn apply_charge_actions_cover_overlay_reset_and_reject_bad_side() {
+        let secs = sections(&[
+            ("SuperWeaponTypes", &[("0", "ParaDrop")]),
+            (
+                "ParaDrop",
+                &[
+                    ("Type", "ParaDrop"),
+                    ("RechargeTime", "10"),
+                    ("SidebarImage", "PARAICON"),
+                    ("IsPowered", "no"),
+                ],
+            ),
+            ("BuildingTypes", &[("0", "GAPAD")]),
+            ("GAPAD", &[("Strength", "1000"), ("SuperWeapon", "ParaDrop")]),
+            ("InfantryTypes", &[("0", "E1")]),
+            ("E1", &[("Strength", "125")]),
+            (
+                "General",
+                &[
+                    ("AllyParaDropInf", "E1"),
+                    ("AllyParaDropNum", "1"),
+                    ("SovParaDropInf", "E1"),
+                    ("SovParaDropNum", "1"),
+                    ("YuriParaDropInf", "E1"),
+                    ("YuriParaDropNum", "1"),
+                    ("AmerParaDropInf", "E1"),
+                    ("AmerParaDropNum", "1"),
+                ],
+            ),
+            ("Basic", &[("Player", "Greece")]),
+            ("Greece", &[("Country", "Greeks"), ("Allies", "Greece")]),
+            ("Houses", &[("0", "Greece")]),
+            ("Triggers", &[("trig", "Greece,<none>,n,0,1,1,1,0")]),
+            ("Events", &[("trig", "1,13,0,99")]),
+            ("Actions", &[("trig", "1,0,0,0,0,0,0,0,0")]),
+        ]);
+        let mut support = Support::new(Some(&secs), 0);
+        let mut battle = Battle::new(
+            8,
+            8,
+            vec![Unit {
+                id: 1,
+                side: SIDE_PLAYER,
+                x: 1,
+                y: 1,
+                hp: 800,
+                kind: KIND_BASE,
+            }],
+            vec![false; 64],
+        );
+        let mut meta = HashMap::new();
+        meta.insert(
+            1,
+            UnitMeta {
+                type_id: Some("GAPAD".into()),
+                max_hp: None,
+                sight: None,
+            },
+        );
+        support.sync(&battle, &meta, true);
+        assert_eq!(support.view().unwrap()[0].remaining, 9000);
+
+        let mut mission = Mission::new(&secs);
+        mission.configure_world(None, &BTreeMap::new());
+        let mut rules = Rules::new(&secs);
+        let mut next_id = 2;
+        let mut registered = HashSet::new();
+
+        mission.push_effect_for_test(WorldEffect::SuperWeaponCharge {
+            kind: 132,
+            rule_index: 0,
+            value: 4500,
+            side: SIDE_PLAYER,
+        });
+        mission.push_effect_for_test(WorldEffect::SuperWeaponCharge {
+            kind: 129,
+            rule_index: 0,
+            value: 90,
+            side: SIDE_PLAYER,
+        });
+        assert!(!apply(
+            &mut battle,
+            Some(&mut rules),
+            &mut meta,
+            &mut next_id,
+            &mut mission,
+            &mut registered,
+            &mut support,
+        ));
+        assert_eq!(support.view().unwrap()[0].total, 4500);
+        assert_eq!(support.view().unwrap()[0].remaining, 451);
+
+        // Enemy side must not clear the player overlay.
+        mission.push_effect_for_test(WorldEffect::SuperWeaponCharge {
+            kind: 133,
+            rule_index: 0,
+            value: 0,
+            side: 1,
+        });
+        assert!(!apply(
+            &mut battle,
+            Some(&mut rules),
+            &mut meta,
+            &mut next_id,
+            &mut mission,
+            &mut registered,
+            &mut support,
+        ));
+        assert_eq!(support.view().unwrap()[0].total, 4500);
+
+        mission.push_effect_for_test(WorldEffect::SuperWeaponCharge {
+            kind: 133,
+            rule_index: 0,
+            value: 0,
+            side: SIDE_PLAYER,
+        });
+        assert!(!apply(
+            &mut battle,
+            Some(&mut rules),
+            &mut meta,
+            &mut next_id,
+            &mut mission,
+            &mut registered,
+            &mut support,
+        ));
+        assert_eq!(support.view().unwrap()[0].total, 9000);
+        assert_eq!(support.view().unwrap()[0].remaining, 451);
     }
 }
 
@@ -1064,6 +1462,7 @@ mod campaign_owner_sale_tests {
 
     use rera21_sim::battle::{CampaignEvent, KIND_BASE, KIND_INFANTRY, Unit, default_hp};
 
+    use super::Support;
     use super::apply;
     use super::{Battle, Rules};
     use crate::mission::{Mission, Sections, WorldEffect};
@@ -1168,6 +1567,7 @@ mod campaign_owner_sale_tests {
             &mut next_id,
             &mut mission,
             &mut registered,
+            &mut Support::default(),
         ));
         assert_eq!(
             battle.campaign_events(),
@@ -1215,6 +1615,7 @@ mod campaign_owner_sale_tests {
             &mut next_id,
             &mut mission,
             &mut registered,
+            &mut Support::default(),
         ));
         assert_eq!(
             battle.campaign_events(),
@@ -1264,6 +1665,7 @@ mod campaign_owner_sale_tests {
             &mut next_id,
             &mut mission,
             &mut registered,
+            &mut Support::default(),
         ));
         assert_eq!(
             battle.campaign_events(),
@@ -1286,6 +1688,7 @@ mod campaign_owner_sale_tests {
             &mut next_id,
             &mut mission,
             &mut registered,
+            &mut Support::default(),
         ));
         assert!(battle.campaign_events().is_empty());
         assert!(mission.owns(2, "Soviets"));
@@ -1330,6 +1733,7 @@ mod campaign_owner_sale_tests {
             &mut next_id,
             &mut mission,
             &mut registered,
+            &mut Support::default(),
         );
         // scenario_sell / scenario_transfer no-op off campaign → no Sold / OwnerChanged.
         assert!(battle.campaign_events().is_empty());
