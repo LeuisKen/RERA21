@@ -8,13 +8,13 @@
 //! the next waypoint (DriveLocomotor TurnTask); attack without a turret gates
 //! fire on hull aim. Barrel facing is never force-synced when the hull turns.
 
-use super::{Battle, Order};
+use super::{Battle, KIND_BASE, Order};
 
 /// Full circle in 1/32-degree units (360° × 32).
 pub(super) const YAW_CIRCLE: u16 = 11_520;
-/// Ordinary aim gate: strictly less than 11.25°.
+/// Ordinary mobile aim gate: strictly less than 11.25°.
 const GATE_NORMAL: u16 = 360;
-/// Guided (projectile ROT ≠ 0) aim gate: strictly less than 45°.
+/// Guided mobile aim gate: strictly less than 45°.
 const GATE_GUIDED: u16 = 1_440;
 /// Degrees → yaw32.
 const YAW_PER_DEG: u16 = 32;
@@ -24,6 +24,8 @@ const DEG_PER_OCTANT: u16 = 45;
 /// Live turret state for one agent. Absent ⇒ no facing gate.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct Turret {
+    /// First installation. Rebinding weapons does not restart the mount.
+    installed_at: u32,
     /// Hull facing; only advances on displacement (or seed).
     pub body_yaw32: u16,
     /// Current barrel / turret facing.
@@ -37,23 +39,91 @@ pub(super) struct Turret {
     /// Per weapon slot: omni-fire skips the aim gate.
     pub omni: [bool; 2],
     travel: DriveTurn,
+    mount_heading: u16,
+    parked: Option<ParkedAim>,
+    guard_delay: u16,
+    last_fire: u32,
+}
+
+/// A stopped vehicle commits to a turn before tracking a new bearing. Keep
+/// both directions in the full movement circle, even across a half turn.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ParkedAim {
+    destination: u16,
+    sight: Option<u16>,
+    rotating: bool,
+}
+
+impl Turret {
+    /// A mount changes direction from its current sample. Rounding to the
+    /// display angle first can turn a seven-step arc into an eight-step arc.
+    fn track_mount(&mut self, heading: u16) {
+        if heading == self.mount_heading {
+            return;
+        }
+        let from = self.travel.sample(self.mount_heading);
+        self.travel = DriveTurn::begin(from, heading, self.step32);
+        self.mount_heading = heading;
+        self.desired_yaw32 = DriveTurn::yaw_from_raw(heading);
+        if self.travel.remaining == 0 {
+            self.yaw32 = self.desired_yaw32;
+        }
+    }
+
+    fn track_from_rest(&mut self, sight: Option<u16>) {
+        if let Some(aim) = &mut self.parked {
+            aim.sight = sight;
+        } else {
+            self.travel = DriveTurn::default();
+            self.parked = Some(ParkedAim {
+                destination: DriveTurn::heading(self.yaw32),
+                sight,
+                rotating: false,
+            });
+        }
+    }
+
+    fn advance_parked(&mut self, tick: u32, idle: bool) {
+        let Some(aim) = &mut self.parked else { return };
+        let returning = idle && self.travel.remaining == 0
+            && tick.saturating_sub(self.last_fire) >= u32::from(self.guard_delay) + 5;
+        let next = if returning {
+            Some(DriveTurn::heading(self.body_yaw32))
+        } else if !idle && !aim.rotating {
+            aim.sight
+        } else {
+            None
+        };
+        if let Some(raw) = next.filter(|&raw| raw != aim.destination) {
+            let from = self.travel.sample(aim.destination);
+            self.travel = DriveTurn::begin(from, raw, self.step32);
+            aim.destination = raw;
+        }
+        // The fire check precedes rotation. It reads the latch recorded at
+        // the previous check, even when the displayed pose has just arrived.
+        // The idle return is requested after that latch has been sampled.
+        aim.rotating = !returning && self.travel.remaining != 0;
+        self.travel.advance();
+        self.desired_yaw32 = DriveTurn::yaw_from_raw(aim.destination);
+        self.yaw32 = DriveTurn::yaw_from_raw(self.travel.sample(aim.destination));
+    }
 }
 
 /// A drive turn samples a fixed arc at integer ticks. Keeping the quotient
 /// and the time left avoids accumulating rounding errors in display angles.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-struct DriveTurn {
+pub(super) struct DriveTurn {
     delta_per_tick: i16,
     remaining: u16,
 }
 
 impl DriveTurn {
     // The movement circle runs clockwise. Display yaw runs counterclockwise.
-    fn heading(yaw32: u16) -> u16 {
+    pub(super) fn heading(yaw32: u16) -> u16 {
         (((u32::from(yaw32) * 256 + 22) / 45) as u16).wrapping_neg()
     }
 
-    fn begin(from: u16, to: u16, step32: u16) -> Self {
+    pub(super) fn begin(from: u16, to: u16, step32: u16) -> Self {
         // The signed half turn takes the negative arc on the movement circle.
         let diff = to.wrapping_sub(from) as i16;
         let rate = ((u32::from(step32.min(127 * 45)) * 256 + 22) / 45) as u16;
@@ -72,16 +142,19 @@ impl DriveTurn {
         arc
     }
 
-    fn advance(&mut self) {
+    pub(super) fn advance(&mut self) {
         self.remaining = self.remaining.saturating_sub(1);
     }
 
-    fn sample(self, to: u16) -> u16 {
+    pub(super) fn sample(self, to: u16) -> u16 {
         to.wrapping_sub((self.delta_per_tick as u16).wrapping_mul(self.remaining))
     }
 
     fn yaw(self, desired: u16) -> u16 {
-        let raw = self.sample(Self::heading(desired));
+        Self::yaw_from_raw(self.sample(Self::heading(desired)))
+    }
+
+    pub(super) fn yaw_from_raw(raw: u16) -> u16 {
         (((u32::from(raw.wrapping_neg()) * 45 + 128) / 256) % u32::from(YAW_CIRCLE)) as u16
     }
 }
@@ -139,6 +212,7 @@ impl Battle {
             None => {
                 let hull = self.agents[i].body.map(|b| b.yaw32).unwrap_or(0);
                 self.agents[i].turret = Some(Turret {
+                    installed_at: self.tick,
                     body_yaw32: hull,
                     yaw32: hull,
                     desired_yaw32: hull,
@@ -146,9 +220,58 @@ impl Battle {
                     guided,
                     omni,
                     travel: DriveTurn::default(),
+                    mount_heading: DriveTurn::heading(hull),
+                    parked: None,
+                    guard_delay: 36,
+                    last_fire: 0,
                 });
             }
         }
+        true
+    }
+
+    /// The post-fire hold shares the guard-area targeting delay.
+    pub fn configure_turret_dwell(&mut self, id: u32, guard_area_targeting_delay: u16) -> bool {
+        let Some(ui) = self.index_of(id) else { return false };
+        if self.units[ui].hp <= 0 {
+            return false;
+        }
+        let Some(tur) = &mut self.agents[ui].turret else { return false };
+        tur.guard_delay = guard_area_targeting_delay;
+        true
+    }
+
+    pub(super) fn note_turret_fire(&mut self, ui: usize) {
+        if let Some(tur) = &mut self.agents[ui].turret {
+            tur.last_fire = self.tick;
+            if self.timed_mount(ui) {
+                self.agents[ui].scan.fire_at = self.tick.saturating_add(1);
+            }
+        }
+    }
+
+    fn timed_mount(&self, ui: usize) -> bool {
+        self.units[ui].kind == KIND_BASE && self.guard_aa_ticks.is_some()
+            && self.agents[ui].turret.is_some()
+    }
+
+    fn waiting_for_mount_visit(&self, ui: usize, target: u32) -> bool {
+        let scan = &self.agents[ui].scan;
+        scan.firing_at_id == target && self.tick < scan.fire_at
+    }
+
+    /// The attack mission samples aim and readiness together. Rotation still
+    /// advances every step. A successful discharge shortens the next visit.
+    pub(super) fn visit_mount(&mut self, ui: usize, target: u32) -> bool {
+        if !self.timed_mount(ui) {
+            return true;
+        }
+        if self.waiting_for_mount_visit(ui, target) {
+            return false;
+        }
+        let scan = &mut self.agents[ui].scan;
+        scan.firing_at_id = target;
+        scan.fire_at = self.tick.saturating_add(2);
         true
     }
 
@@ -195,6 +318,9 @@ impl Battle {
             return false;
         }
         let yaw = yaw32_from_raw_facing(raw);
+        if self.airfield.seed_yaw(id, yaw) {
+            return true;
+        }
         {
             let Some(body) = self.agents[i].body.as_mut() else {
                 return false;
@@ -238,6 +364,23 @@ impl Battle {
         } else {
             None
         }
+    }
+
+    /// Walkers normally face their displacement. A flight infantryman can
+    /// already be tracking a target on the ground and keeps that facing
+    /// between the last firing cel and the beginning of lift.
+    pub fn infantry_body_yaw32(&self, id: u32) -> Option<u16> {
+        let i = self.index_of(id)?;
+        let a = &self.agents[i];
+        if self.units[i].kind != super::KIND_INFANTRY {
+            return None;
+        }
+        if a.motion.jet != 0 && (a.motion.air_height != 0
+            || matches!(a.order, Order::Guard { .. } | Order::Attack { .. }))
+        {
+            return self.body_yaw32(id);
+        }
+        a.body.filter(|body| body.scripted).map(|body| body.yaw32)
     }
 
     /// True when the unit has no active scripted body turn (missing / idle).
@@ -338,6 +481,8 @@ impl Battle {
         tur.yaw32 = yaw;
         tur.desired_yaw32 = yaw;
         tur.travel = DriveTurn::default();
+        tur.mount_heading = DriveTurn::heading(yaw);
+        tur.parked = None;
         true
     }
 
@@ -347,10 +492,44 @@ impl Battle {
         self.agents.get(i)?.turret.map(|t| t.yaw32)
     }
 
+    /// Yaw and elapsed simulation steps since the mount was installed.
+    pub fn turret_pose(&self, id: u32) -> Option<(u16, u32)> {
+        let turret = self.agents.get(self.index_of(id)?)?.turret?;
+        Some((turret.yaw32, self.tick.saturating_sub(turret.installed_at)))
+    }
+
     /// Absolute hull facing in yaw32 when a body-turn binding is present.
     pub fn body_yaw32(&self, id: u32) -> Option<u16> {
         let i = self.index_of(id)?;
-        self.agents.get(i)?.body.map(|b| b.yaw32)
+        let agent = &self.agents[i];
+        if agent.mobility == super::MOBILITY_FLY {
+            if let Some(yaw) = self.airfield.yaw(id) {
+                return Some(yaw);
+            }
+        }
+        if self.units[i].kind == super::KIND_INFANTRY
+            && agent.motion.jet != 0
+            && !agent.body.is_some_and(|b| b.scripted && b.turning)
+        {
+            // A hovering gunner can strafe sideways. Sample the target from
+            // the current position without steering the flight or fire gate.
+            if let Order::Attack { target } | Order::Guard { target } = agent.order
+                && self.units[i].hp > 0
+                && let Some(ti) = self.index_of(target)
+                && self.units[ti].hp > 0
+            {
+                let offset = self.jumpjet_samples(i).map_or((0, 0), |pair| pair[0]);
+                if let Some(raw) = self.target_bearing_from(i, ti, offset) {
+                    return Some(DriveTurn::yaw_from_raw(raw));
+                }
+            }
+            if agent.motion.air_height != 0
+                && let Some(heading) = agent.motion.jet_leg.station_heading()
+            {
+                return Some(heading.yaw());
+            }
+        }
+        agent.body.map(|b| b.yaw32)
     }
 
     /// Keep a physical turn when replacing the destination. A scripted
@@ -413,7 +592,7 @@ impl Battle {
             return false;
         }
         let desired = yaw32_from_delta(dx, dy);
-        if self.is_ground_drive(ui) {
+        if self.is_ground_drive(ui) || self.is_ship_drive(ui) {
             self.begin_drive_turn(ui, desired, rolling);
             return false;
         }
@@ -434,6 +613,55 @@ impl Battle {
     }
 
     /// Set desired facing from Attack/Guard target, or return to hull when idle / invalid.
+    fn turret_target_delta(&self, ui: usize, ti: usize) -> (i32, i32) {
+        let from = &self.units[ui];
+        let to = &self.units[ti];
+        let (dx, dy) = (to.x - from.x, to.y - from.y);
+        if from.kind != KIND_BASE {
+            return (dx, dy);
+        }
+        // Work in half cells so even foundations retain their true center.
+        let (w, h) = self.footprint(from.id).map_or((1, 1), |f| (f.w, f.h));
+        let (tw, th) = if to.kind == KIND_BASE {
+            self.footprint(to.id).map_or((1, 1), |f| (f.w, f.h))
+        } else {
+            (1, 1)
+        };
+        (2 * dx + tw - w, 2 * dy + th - h)
+    }
+
+    fn building_aim(&self, ui: usize, ti: usize) -> Option<u16> {
+        let center = self.turret_target_delta(ui, ti);
+        let offset = self.drive_offsets_256(self.units[ti].id)
+            .map_or((0, 0), |samples| samples[0]);
+        // Both sockets share the same fixed pivot, even for towers whose
+        // primary or secondary slot is empty.
+        let slots = &self.agents[ui].ballistics;
+        let mount = if slots[0].mount.building { slots[0].mount } else { slots[1].mount };
+        stationary_bearing(center, offset, mount.aim_offset())
+    }
+
+    fn parked_bearing(&self, ui: usize, ti: usize) -> Option<u16> {
+        self.target_bearing_from(ui, ti, (0, 0))
+    }
+
+    fn target_bearing_from(&self, ui: usize, ti: usize, offset: (i16, i16)) -> Option<u16> {
+        let from = self.units[ui];
+        let to = self.units[ti];
+        let (ox, oy) = if to.kind == KIND_BASE {
+            self.footprint(to.id).map_or((0, 0), |f| {
+                ((i64::from(f.w) - 1) * 128, (i64::from(f.h) - 1) * 128)
+            })
+        } else {
+            self.drive_offsets_256(to.id).map_or((0, 0), |samples| {
+                (i64::from(samples[0].0), i64::from(samples[0].1))
+            })
+        };
+        let dx = i64::from(to.x - from.x) * 256 + ox - i64::from(offset.0);
+        let dy = i64::from(to.y - from.y) * 256 + oy - i64::from(offset.1);
+        (dx != 0 || dy != 0).then(|| super::projectiles::mount_bearing(-dy, dx) as u16)
+    }
+
     /// Runs once per tick before combat so the fire gate sees pre-turn facing.
     /// Hull-only (no turret) units in range also start a body turn toward the target.
     pub(super) fn aim_turrets(&mut self) {
@@ -441,23 +669,45 @@ impl Battle {
             if self.units[ui].hp <= 0 {
                 continue;
             }
-            if self.agents[ui].turret.is_some() {
-                let body = self.agents[ui].turret.map(|t| t.body_yaw32).unwrap_or(0);
+            if let Some(turret) = self.agents[ui].turret {
+                let parked = self.is_ground_drive(ui) && self.agents[ui].move_cooldown == 0
+                    && !matches!(self.agents[ui].order, Order::Move { .. });
+                // A stationary mount keeps its last aim when the order ends.
+                // Only mobile turrets have a chassis to realign to.
+                let rest = if self.units[ui].kind == KIND_BASE {
+                    None
+                } else {
+                    Some(turret.body_yaw32)
+                };
                 let next = match self.agents[ui].order {
                     Order::Attack { target } | Order::Guard { target } => match self.index_of(target) {
                         Some(ti)
                             if self.units[ti].hp > 0
                                 && self.hostile(self.units[ui].side, self.units[ti].side) =>
                         {
-                            let dx = self.units[ti].x - self.units[ui].x;
-                            let dy = self.units[ti].y - self.units[ui].y;
-                            if dx == 0 && dy == 0 {
-                                None
+                            if self.units[ui].kind == KIND_BASE {
+                                if (!self.timed_mount(ui) || !self.waiting_for_mount_visit(ui, target))
+                                    && let Some(raw) = self.building_aim(ui, ti)
+                                    && let Some(tur) = &mut self.agents[ui].turret
+                                {
+                                    tur.track_mount(raw);
+                                }
+                                continue;
+                            } else if parked {
+                                let omni = turret.omni;
+                                let free = omni.contains(&true) && self.select_engage_weapon(ui, ti)
+                                    .is_some_and(|(slot, _)| omni[usize::from(slot.min(1))]);
+                                let sight = if free { None } else { self.parked_bearing(ui, ti) };
+                                if let Some(tur) = &mut self.agents[ui].turret {
+                                    tur.track_from_rest(sight);
+                                }
+                                continue;
                             } else {
-                                Some(yaw32_from_delta(dx, dy))
+                                let (dx, dy) = self.turret_target_delta(ui, ti);
+                                (dx != 0 || dy != 0).then(|| yaw32_from_delta(dx, dy))
                             }
                         }
-                        _ => Some(body),
+                        _ => rest,
                     },
                     Order::Move { x, y } if self.is_ground_drive(ui) => {
                         // The turret follows a new move target immediately, even
@@ -465,14 +715,22 @@ impl Battle {
                         let unit = &self.units[ui];
                         let delta = (x - unit.x, y - unit.y);
                         if delta == (0, 0) {
-                            Some(body)
+                            rest
                         } else {
                             Some(yaw32_from_delta(delta.0, delta.1))
                         }
                     }
-                    Order::Idle | Order::Move { .. } => Some(body),
+                    Order::Idle | Order::Move { .. } => rest,
                 };
                 if let (Some(yaw), Some(tur)) = (next, self.agents[ui].turret.as_mut()) {
+                    if tur.parked.is_some() {
+                        if parked {
+                            tur.track_from_rest(None);
+                            continue;
+                        }
+                        tur.parked = None;
+                        tur.travel = DriveTurn::default();
+                    }
                     if tur.desired_yaw32 != yaw {
                         tur.travel = DriveTurn::default();
                         tur.desired_yaw32 = yaw;
@@ -528,7 +786,12 @@ impl Battle {
                 }
                 continue;
             }
-            if step32 == 0 {
+            // A foot soldier starts the ground firing sequence facing its
+            // target. JumpjetTurnRate applies to the airborne body.
+            let grounded = self.units[ui].kind == super::KIND_INFANTRY
+                && self.agents[ui].motion.jet != 0
+                && self.agents[ui].motion.air_height == 0;
+            if step32 == 0 || grounded {
                 if let Some(b) = self.agents[ui].body.as_mut() {
                     b.yaw32 = desired;
                     b.desired_yaw32 = desired;
@@ -552,8 +815,15 @@ impl Battle {
                 continue;
             }
             let travel = matches!(self.agents[ui].order, Order::Move { .. }) && self.is_ground_drive(ui);
+            let stationary = self.units[ui].kind == KIND_BASE;
+            let idle = matches!(self.agents[ui].order, Order::Idle);
             if let Some(tur) = self.agents[ui].turret.as_mut() {
-                if travel && tur.yaw32 != tur.desired_yaw32 {
+                if tur.parked.is_some() {
+                    tur.advance_parked(self.tick, idle);
+                } else if stationary {
+                    tur.travel.advance();
+                    tur.yaw32 = DriveTurn::yaw_from_raw(tur.travel.sample(tur.mount_heading));
+                } else if travel && tur.yaw32 != tur.desired_yaw32 {
                     if tur.travel.remaining == 0 {
                         tur.travel = DriveTurn::barrel(
                             DriveTurn::heading(tur.yaw32),
@@ -639,7 +909,7 @@ impl Battle {
     }
 
     /// Fire-aim gate for a selected engage pair. No turret / omni ⇒ allow.
-    /// Uses plain absolute yaw difference (not modular arc). Cooldown still tracks aim.
+    /// Building mounts use a wrapped bearing independent of projectile steering.
     pub(super) fn turret_may_fire(&self, ui: usize, ti: usize) -> bool {
         let Some(tur) = self.agents[ui].turret else {
             return true;
@@ -648,8 +918,33 @@ impl Battle {
             return true;
         };
         let slot = usize::from(slot.min(1));
+        if let Some(aim) = tur.parked {
+            let guided = tur.guided[slot];
+            if aim.rotating && !guided && !self.bursting(ui) {
+                return false;
+            }
+            if tur.omni[slot] {
+                return true;
+            }
+            let current = tur.travel.sample(aim.destination);
+            let delta = current.wrapping_sub(aim.sight.unwrap_or(current)) as i16;
+            let tolerance = if guided { 4_096 } else { 2_048 };
+            return delta.unsigned_abs() <= tolerance;
+        }
         if tur.omni[slot] {
             return true;
+        }
+        if self.units[ui].kind == KIND_BASE {
+            let mount = self.agents[ui].ballistics[slot].mount;
+            let tolerance = if mount.voxel { 0 } else { GATE_NORMAL };
+            return stationary_error(tur.desired_yaw32, tur.yaw32) <= tolerance;
+        }
+        let gun = self.agents[ui].ballistics[slot];
+        if self.is_ground_drive(ui) && gun.style == 1 && gun.gravity != 0 {
+            // A shell leaves the displayed barrel. Do not consume the shot
+            // while it still points at the adjacent voxel orientation.
+            let frame = |yaw: u16| ((yaw + 180) / 360) % 32;
+            return frame(tur.yaw32) == frame(tur.desired_yaw32);
         }
         let gate = if tur.guided[slot] {
             GATE_GUIDED
@@ -676,6 +971,27 @@ impl Battle {
         let desired = yaw32_from_delta(dx, dy);
         plain_abs_yaw(desired, body.yaw32) < GATE_NORMAL
     }
+}
+
+fn stationary_error(a: u16, b: u16) -> u16 {
+    let delta = a.abs_diff(b);
+    delta.min(YAW_CIRCLE - delta)
+}
+
+/// The aim pivot is relative to the foundation centre, whereas the muzzle
+/// is relative to the anchor cell. Keep the moving target's sub-cell offset
+/// until after the bearing has been calculated.
+fn stationary_bearing(
+    center: (i32, i32),
+    offset: (i16, i16),
+    pivot: [i32; 2],
+) -> Option<u16> {
+    let dx = i64::from(center.0) * 128 + i64::from(offset.0) - i64::from(pivot[0]);
+    let dy = i64::from(center.1) * 128 + i64::from(offset.1) - i64::from(pivot[1]);
+    if dx == 0 && dy == 0 {
+        return None;
+    }
+    Some(super::projectiles::mount_bearing(-dy, dx) as u16)
 }
 
 /// Map facing `0..=255` → yaw32 (CCW, 0 north).
@@ -771,6 +1087,37 @@ fn atan2_deg_rounded(y: i32, x: i32) -> i32 {
 #[inline]
 fn cos_half(half: usize) -> i64 {
     SIN_HALF[180 - half]
+}
+
+/// Project a flight heading into the grid without rounding to a sprite octant.
+pub(super) fn flight_vector(yaw: u16, speed: i32) -> (i32, i32) {
+    let half = (usize::from(yaw) + 8) / 16 % 720;
+    let s = SIN_HALF[half % 180];
+    let c = cos_half(half % 180);
+    let (dx, dy) = match half / 180 {
+        0 => (-s, -c),
+        1 => (-c, s),
+        2 => (s, c),
+        _ => (c, -s),
+    };
+    let project = |v: i64| (i64::from(speed) * v).div_euclid(1_000_000_000_000) as i32;
+    (project(dx), project(dy))
+}
+
+/// Sine and cosine for a 32-way socket, scaled by 10^12.
+pub(super) fn socket_direction(dir: usize) -> (i64, i64) {
+    let sine = |quarter: usize| {
+        let half = quarter * 45 / 2;
+        if quarter % 2 == 0 { SIN_HALF[half] }
+        else { (SIN_HALF[half] + SIN_HALF[half + 1]) / 2 }
+    };
+    let (s, c) = (sine(dir % 8), sine(8 - dir % 8));
+    match dir / 8 {
+        0 => (s,c),
+        1 => (c,-s),
+        2 => (-s,-c),
+        _ => (-c,s),
+    }
 }
 
 /// `ay/ax >= tan(half_deg_index / 2)` using only [`SIN_HALF`].
@@ -969,7 +1316,7 @@ const SIN_HALF: [i64; 181] = [
 mod tests {
     use super::*;
     use crate::battle::{
-        KIND_INFANTRY, KIND_TANK, MOBILITY_FLY, SIDE_ENEMY, SIDE_PLAYER, TARGETS_AIR,
+        Ballistics, GunMount, KIND_INFANTRY, KIND_TANK, MOBILITY_FLY, SIDE_ENEMY, SIDE_PLAYER, TARGETS_AIR,
         TARGETS_GROUND, Unit, UnitSpec, WeaponSpec, default_hp,
     };
     use alloc::vec;
@@ -1040,6 +1387,282 @@ mod tests {
 
     /// ROT 8 → step32 = 8 × 45 = 360 (11.25° per tick).
     const STEP_ROT8: u16 = 8 * 45;
+
+    fn parked_vehicle(distance: i32, guided: bool) -> Battle {
+        let mut b = Battle::new(
+            10,
+            8,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 2, 5),
+                u(2, SIDE_ENEMY, KIND_TANK, 2 + distance, 5),
+                u(3, SIDE_ENEMY, KIND_TANK, 2, 1),
+            ],
+            open_map(10, 8),
+        );
+        assert!(b.configure(1, armed(6, 10, 50)));
+        assert!(b.configure(2, unarmed()));
+        assert!(b.configure(3, unarmed()));
+        assert!(b.configure_locomotor(1, crate::battle::LocomotorKind::Drive));
+        assert!(b.configure_motion(1, 65));
+        assert!(b.configure_turret(1, 5 * 45, [guided, false], [false; 2]));
+        assert!(b.configure_turret_dwell(1, 36));
+        assert!(b.seed_turret(1, 192));
+        assert!(b.is_ground_drive(0));
+        b
+    }
+
+    #[test]
+    fn parked_vehicle_commits_the_full_turn_before_firing() {
+        for distance in [4, 5] {
+            let mut b = parked_vehicle(distance, false);
+            if distance == 4 {
+                let shell = Ballistics {
+                    style: 1, gravity: 6, speed_256: 74, ..Ballistics::default()
+                };
+                assert!(b.configure_ballistics(1, shell, Ballistics::default()));
+            }
+            for _ in 0..45 {
+                b.tick();
+            }
+            b.attack(&[1], 2);
+            for step in 1..=25 {
+                b.tick();
+                let tur = b.agents[0].turret.unwrap();
+                let aim = tur.parked.unwrap();
+                // Rounding east to the nearest degree would reverse this turn.
+                assert_eq!(aim.destination, 16_383);
+                assert_eq!(tur.travel.remaining, 25 - step);
+                assert!(aim.rotating);
+                assert_eq!(((tur.yaw32 + 180) / 360) % 32, (40 - (step * 16 + 12) / 25) % 32);
+                assert!(b.shots().is_empty());
+            }
+            assert_eq!(b.turret_yaw32(1), Some(8_640));
+            b.tick();
+            assert_eq!(b.tick_count(), 71);
+            assert!(!b.agents[0].turret.unwrap().parked.unwrap().rotating);
+            assert!(b.shots().is_empty());
+            b.tick();
+            let shot = b.shots().first().unwrap();
+            assert_eq!((shot.tick, shot.from, shot.to, shot.yaw32), (72, 1, 2, 8_640));
+            b.stop(&[1]);
+            for _ in 0..40 {
+                b.tick();
+                assert_eq!(b.turret_yaw32(1), Some(8_640));
+            }
+            b.tick();
+            assert_eq!(b.tick_count(), 113);
+            assert!(b.turret_yaw32(1).unwrap() > 8_640);
+        }
+    }
+
+    #[test]
+    fn parked_guided_weapon_uses_its_own_cone_and_configured_dwell() {
+        let mut b = parked_vehicle(5, true);
+        assert!(b.configure_turret_dwell(1, 2));
+        b.attack(&[1], 2);
+        for _ in 0..22 {
+            b.tick();
+            assert!(b.shots().is_empty());
+        }
+        b.tick();
+        assert_eq!(b.shots()[0].tick, 23);
+        assert!(b.agents[0].turret.unwrap().parked.unwrap().rotating);
+        b.stop(&[1]);
+        for _ in 0..6 {
+            b.tick();
+        }
+        assert_eq!(b.turret_yaw32(1), Some(8_640));
+        b.tick();
+        assert!(b.turret_yaw32(1).unwrap() > 8_640);
+    }
+
+    #[test]
+    fn parked_turn_holds_across_retarget_but_yields_to_drive() {
+        let mut b = parked_vehicle(5, false);
+        b.attack(&[1], 2);
+        b.tick();
+        b.attack(&[1], 3);
+        for _ in 0..25 {
+            b.tick();
+            assert!(b.shots().is_empty());
+            assert_eq!(b.agents[0].turret.unwrap().parked.unwrap().destination, 16_383);
+        }
+        b.tick();
+        assert!(b.shots().is_empty());
+        assert_eq!(b.agents[0].turret.unwrap().parked.unwrap().destination, 0);
+        b.move_to(&[1], 1, 5);
+        b.tick();
+        assert!(b.agents[0].turret.unwrap().parked.is_none());
+    }
+
+    #[test]
+    fn mount_age_starts_on_install_and_survives_weapon_changes() {
+        let unit = u(1, SIDE_PLAYER, KIND_BASE, 0, 0);
+        let mut b = Battle::new(2, 2, vec![unit], open_map(2, 2));
+        b.tick = 77;
+        assert_eq!(b.turret_pose(1), None);
+        assert!(b.configure_turret(1, 360, [true; 2], [false; 2]));
+        assert_eq!(b.turret_pose(1), Some((0, 0)));
+        b.tick += 3;
+        assert!(b.configure_turret(1, 180, [false; 2], [false; 2]));
+        assert_eq!(b.turret_pose(1), Some((0, 3)));
+    }
+
+    #[test]
+    fn stationary_air_defense_tracks_then_launches_without_a_move_order() {
+        let mut b = Battle::new(
+            5,
+            7,
+            vec![
+                u(1, SIDE_PLAYER, KIND_BASE, 1, 1),
+                u(2, SIDE_ENEMY, KIND_TANK, 1, 5),
+                u(3, SIDE_ENEMY, KIND_TANK, 2, 1),
+            ],
+            open_map(5, 7),
+        );
+        let mut launcher = armed(6, 10, 30);
+        launcher.speed = 0;
+        launcher.targets = TARGETS_AIR;
+        assert!(b.configure(1, launcher));
+        assert!(b.configure(2, unarmed()));
+        assert!(b.configure(3, unarmed()));
+        assert!(b.set_mobility(2, MOBILITY_FLY));
+        assert!(b.configure_turret(1, STEP_ROT8, [true, false], [false, false]));
+        let mut weapon = Ballistics::default();
+        weapon.mount.building = true;
+        weapon.mount.voxel = true;
+        assert!(b.configure_ballistics(1, weapon, Ballistics::default()));
+        b.set_passive_search(27, Some(14));
+        b.agents[0].order = Order::Guard { target: 2 };
+        // Due south is one heading unit short of a half-turn. The barrel
+        // turns clockwise in fifteen samples. Fire waits for visit seventeen.
+        for step in 1..=16 {
+            b.tick();
+            let raw = 32_767 - 2_184 * (15 - step.min(15));
+            assert_eq!(b.turret_yaw32(1), Some(DriveTurn::yaw_from_raw(raw)));
+            assert!(b.shots().is_empty());
+        }
+        b.tick();
+        assert_eq!(b.shots().len(), 1);
+        assert_eq!((b.shots()[0].from, b.shots()[0].to), (1, 2));
+        assert_eq!(b.shots()[0].yaw32, 180 * 32);
+        assert_eq!((b.units()[0].x, b.units()[0].y), (1, 1));
+    }
+
+    #[test]
+    fn building_gate_depends_on_mount_not_projectile_turn_rate() {
+        let mut b = Battle::new(
+            7,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_BASE, 1, 1),
+                u(2, SIDE_ENEMY, KIND_TANK, 5, 1),
+            ],
+            open_map(7, 4),
+        );
+        assert!(b.configure(1, armed(6, 10, 30)));
+        assert!(b.configure(2, unarmed()));
+        assert!(b.configure_turret(1, STEP_ROT8, [true; 2], [false; 2]));
+        let mount = GunMount {
+            building: true,
+            voxel: true,
+            flh: [90, 50, 100],
+            ..Default::default()
+        };
+        b.agents[0].ballistics[0].mount = mount;
+        b.agents[0].order = Order::Guard { target: 2 };
+        b.aim_turrets();
+        for _ in 0..7 {
+            assert!(!b.turret_may_fire(0, 1));
+            b.turn_turrets();
+        }
+        assert!(b.turret_may_fire(0, 1));
+        assert_eq!(b.turret_yaw32(1), Some(8640));
+        let moving = DriveTurn::yaw_from_raw(stationary_bearing((8, -2), (-13, 53), mount.aim_offset()).unwrap());
+        assert_eq!(moving, 8994);
+        assert_eq!(mount.offset(moving, 0), [-50, -194, 100]);
+
+        let turret = b.agents[0].turret.as_mut().unwrap();
+        turret.desired_yaw32 = 0;
+        turret.yaw32 = YAW_CIRCLE - GATE_NORMAL;
+        assert!(!b.turret_may_fire(0, 1));
+        b.agents[0].ballistics[0].mount.voxel = false;
+        assert!(b.turret_may_fire(0, 1));
+        b.agents[0].turret.as_mut().unwrap().yaw32 -= 1;
+        assert!(!b.turret_may_fire(0, 1));
+    }
+
+    #[test]
+    fn offset_tower_finishes_its_turn_before_the_shell_leaves() {
+        let mut b = Battle::new(
+            10,
+            4,
+            vec![
+                u(1, SIDE_PLAYER, KIND_BASE, 1, 1),
+                u(2, SIDE_ENEMY, KIND_TANK, 8, 1),
+            ],
+            open_map(10, 4),
+        );
+        assert!(b.reserve_structure(1, 2, 2));
+        assert!(b.configure(1, armed(12, 10, 90)));
+        assert!(b.configure(2, unarmed()));
+        let mount = GunMount {
+            building: true,
+            voxel: true,
+            flh: [250, 0, 230],
+            turret_xy: [3, 28],
+            ..Default::default()
+        };
+        let shell = Ballistics {
+            style: 1,
+            gravity: 6,
+            instant: Default::default(),
+            speed_256: 101,
+            mount,
+            ..Default::default()
+        };
+        assert!(b.configure_ballistics(1, shell, Ballistics::default()));
+        assert!(b.configure_turret(1, 45, [false; 2], [false; 2]));
+        assert_eq!(b.building_aim(0, 1).map(DriveTurn::yaw_from_raw), Some(9079));
+        b.agents[0].order = Order::Guard { target: 2 };
+        for _ in 0..54 {
+            b.tick();
+            assert!(b.shots().is_empty());
+        }
+        b.tick();
+        let shot = b.shots()[0];
+        assert_eq!(shot.yaw32, 9079);
+        assert_eq!(mount.offset(shot.yaw32, 0), [368, 50, 230]);
+        assert_eq!(shot.effect.arc, Some([96, -3, 28, 6]));
+        assert_eq!(shot.flight, 13);
+    }
+
+    #[test]
+    fn stationary_mount_aims_from_foundation_center_and_keeps_bearing() {
+        let mut b = Battle::new(
+            9,
+            8,
+            vec![
+                u(1, SIDE_PLAYER, KIND_BASE, 1, 1),
+                u(2, SIDE_ENEMY, KIND_BASE, 1, 5),
+                u(3, SIDE_ENEMY, KIND_INFANTRY, 6, 2),
+            ],
+            open_map(9, 8),
+        );
+        assert!(b.reserve_structure(1, 2, 2));
+        assert!(b.reserve_structure(2, 4, 2));
+        assert_eq!(b.turret_target_delta(0, 1), (2, 8));
+        assert_eq!(b.turret_target_delta(0, 2), (9, 1));
+        assert!(b.configure_turret(1, 0, [false; 2], [false; 2]));
+        b.agents[0].order = Order::Guard { target: 3 };
+        b.aim_turrets();
+        b.turn_turrets();
+        assert_eq!(b.turret_yaw32(1), Some(8462));
+        b.agents[0].order = Order::Idle;
+        b.aim_turrets();
+        b.turn_turrets();
+        assert_eq!(b.turret_yaw32(1), Some(8462));
+    }
 
     #[test]
     fn ordinary_rot8_south_fires_on_t17() {

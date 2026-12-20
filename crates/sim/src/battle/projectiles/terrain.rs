@@ -1,0 +1,172 @@
+//! Resolve the line of fire before committing a shot. Range and pursuit
+//! share this decision, so a blocked weapon can seek a clear firing cell.
+use super::{Ballistics, Battle};
+
+impl Battle {
+    pub(in crate::battle) fn has_clear_shot(&self, ai: usize, ti: usize, gun: Ballistics) -> bool {
+        if !gun.subject_to_cliffs && !gun.subject_to_walls {
+            return true;
+        }
+        let a = self.units[ai];
+        self.clear_from(a.x, a.y, self.unit_on_bridge(a.id), ti, gun)
+    }
+
+    /// Pursuit normally follows the path to the victim. If a weapon is
+    /// already within reach but obstructed, stop at a reachable adjacent
+    /// firing position instead of driving through it to attack at point blank.
+    pub(in crate::battle) fn firing_step(&self, ai: usize, ti: usize) -> Option<(i32, i32)> {
+        if !self.is_ground_drive(ai) {
+            return None;
+        }
+        let a = self.units[ai];
+        let t = self.units[ti];
+        let (slot, weapon) = self.select_engage_weapon(ai, ti)?;
+        let gun = self.agents[ai].ballistics[usize::from(slot)];
+        let range = |x, y| {
+            let dist = super::super::chebyshev(x, y, t.x, t.y);
+            super::super::weapon_in_range(weapon, dist)
+                && super::super::weapon_above_minimum(gun.minimum_256, dist)
+        };
+        if !gun.subject_to_cliffs || !range(a.x, a.y) || self.has_clear_shot(ai, ti, gun) {
+            return None;
+        }
+        let from = self.cell_index(a.x, a.y)?;
+        let deck = self.unit_on_bridge(a.id);
+        let grid = self.terrain_grid()?;
+        let mut best = None;
+        for (dx, dy) in [
+            (0, -1),
+            (1, 0),
+            (0, 1),
+            (-1, 0),
+            (-1, -1),
+            (1, -1),
+            (1, 1),
+            (-1, 1),
+        ] {
+            let (x, y) = (a.x + dx, a.y + dy);
+            let Some(to) = self.cell_index(x, y) else {
+                continue;
+            };
+            if !self.cell_playable(x, y)
+                || !range(x, y)
+                || !self.ground_edge_ok(from, to, self.agents[ai].mobility, a.id)
+                || !self.clear_from(x, y, deck && grid.cells()[to].has_bridge(), ti, gun)
+            {
+                continue;
+            }
+            let rank = (dx * dx + dy * dy, (x - t.x).abs() + (y - t.y).abs());
+            if best.is_none_or(|(prior, _)| rank < prior) {
+                best = Some((rank, (x, y)));
+            }
+        }
+        best.map(|(_, cell)| cell)
+    }
+
+    /// The next grid cell is reserved before its centre is reached. When
+    /// leaving cover, the reservation alone must not grant a line of fire.
+    pub(in crate::battle) fn entering_firing_position(&self, ai: usize, ti: usize) -> bool {
+        let a = &self.agents[ai];
+        if a.move_cooldown == 0 || !self.is_ground_drive(ai) {
+            return false;
+        }
+        let Some((slot, _)) = self.select_engage_weapon(ai, ti) else {
+            return false;
+        };
+        let gun = a.ballistics[usize::from(slot)];
+        let m = &a.motion;
+        gun.subject_to_cliffs
+            && !self.clear_from(
+                i32::from(m.from_x),
+                i32::from(m.from_y),
+                m.from_bridge,
+                ti,
+                gun,
+            )
+    }
+
+    fn clear_from(&self, ax: i32, ay: i32, deck: bool, ti: usize, gun: Ballistics) -> bool {
+        let Some(grid) = self.terrain_grid() else {
+            return true;
+        };
+        let t = self.units[ti];
+        let steps = (t.x - ax).abs().max((t.y - ay).abs());
+        if steps < 2 {
+            return true;
+        }
+        let Some(origin) = grid.get(ax, ay) else {
+            return true;
+        };
+        let source = origin.height(deck);
+        let walls =
+            gun.subject_to_walls && grid.get(t.x, t.y).is_some_and(|cell| cell.z >= origin.z);
+        let mut last = source;
+        // Walk centre to centre in integer subcell coordinates. Truncating
+        // after each *cell* instead would bias diagonal rays toward the firer.
+        let dx = (t.x - ax) * 256 / steps;
+        let dy = (t.y - ay) * 256 / steps;
+        for i in 1..steps {
+            let x = ax + (128 + i * dx).div_euclid(256);
+            let y = ay + (128 + i * dy).div_euclid(256);
+            let Some(cell) = grid.get(x, y) else { continue };
+            if gun.subject_to_cliffs {
+                let anchor = cell.is_high_bridge()
+                    && self
+                        .field_bridge_overlay(x, y)
+                        .is_some_and(|(_, _, live)| live);
+                let level = cell.height(anchor);
+                if level > source && level.saturating_sub(last) >= 4 {
+                    return false;
+                }
+                last = level;
+            }
+            if walls && cell.wall && cell.wall_hp > 0 && !gun.wall && !gun.wall_absolute {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::battle::{KIND_TANK, SIDE_ENEMY, SIDE_PLAYER, Unit};
+    use crate::map::terrain::Grid;
+    use alloc::vec;
+
+    #[test]
+    fn rising_cliff_rejects_only_obstructed_projectiles() {
+        let tank = |id, side, x| Unit {
+            id,
+            side,
+            kind: KIND_TANK,
+            x,
+            y: 0,
+            hp: 100,
+        };
+        let mut b = Battle::new(
+            6,
+            1,
+            vec![tank(1, SIDE_PLAYER, 5), tank(2, SIDE_ENEMY, 0)],
+            vec![false; 6],
+        );
+        let mut grid = Grid::default();
+        grid.resize(6, 1);
+        for (x, level) in [6, 6, 6, 2, 2, 2].into_iter().enumerate() {
+            grid.cells_mut()[x].z = level;
+        }
+        assert!(b.bind_terrain(grid));
+        let gun = Ballistics {
+            subject_to_cliffs: true,
+            ..Ballistics::default()
+        };
+        assert!(!b.has_clear_shot(0, 1, gun));
+        assert!(b.has_clear_shot(1, 0, gun));
+        assert!(b.has_clear_shot(0, 1, Ballistics::default()));
+        for (x, level) in [6, 5, 4, 3, 2, 2].into_iter().enumerate() {
+            b.terrain_grid_mut().unwrap().cells_mut()[x].z = level;
+        }
+        assert!(b.has_clear_shot(0, 1, gun));
+    }
+}

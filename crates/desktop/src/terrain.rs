@@ -63,6 +63,8 @@ struct Art {
 }
 
 struct Cell {
+    bridge_column: bool,
+    morphable: bool,
     rx: i32,
     ry: i32,
     dx: i32,
@@ -136,6 +138,7 @@ impl GroundFrame {
 /// Loaded isometric terrain for one map.
 pub struct Terrain {
     pub map: Map,
+    pub(crate) ground_palette: Palette,
     /// Empty TMP sub-slots and similar soft misses (never fabricated).
     pub missing: u32,
     cells: Vec<Cell>,
@@ -167,6 +170,8 @@ impl Terrain {
         let ini_bytes = lib.read(theater.ini)?;
         let ini = Ini::parse(&ini_bytes).map_err(|e| format!("{}: {e}", theater.ini))?;
         let sets = ini.tile_sets();
+        let bridge_set = ini.get("General","BridgeSet").and_then(|v| v.trim().parse::<usize>().ok())
+            .and_then(|i|sets.get(i)).or_else(|| sets.iter().find(|s|s.name.eq_ignore_ascii_case("Bridges")));
         if sets.is_empty() {
             return Err(format!("{}: no tile sets", theater.ini));
         }
@@ -253,6 +258,8 @@ impl Terrain {
                 .saturating_mul(1024)
                 .saturating_add(i32::from(tile.z));
             let cell = Cell {
+                bridge_column: bridge_set.is_some_and(|b| b.first == set.first) && (7..=16).contains(&tile_number),
+                morphable: set.morphable,
                 rx: tile.rx,
                 ry: tile.ry,
                 dx: tile.dx,
@@ -305,6 +312,7 @@ impl Terrain {
 
         let out = Self {
             map,
+            ground_palette: palette,
             missing,
             cells,
             by_cell,
@@ -330,6 +338,52 @@ impl Terrain {
         Ok(out)
     }
 
+    /// Apply the configured cliff-back rule to the surface used by both
+    /// placement and path finding. The original tile art remains intact.
+    pub(crate) fn apply_cliff_back(&mut self, mode: u8) {
+        if mode != 2 { return; }
+        const PROBES: [(i32, i32); 6] = [(0,-1),(-1,0),(2,2),(1,1),(-1,1),(1,-1)];
+        for i in 0..self.cells.len() {
+            let cell = &self.cells[i];
+            if matches!(cell.terrain, 0..=4 | 9 | 10 | 13) && PROBES.iter().any(|&(dx,dy)| {
+                self.z_at(cell.rx + dx,cell.ry + dy).saturating_sub(cell.z) >= 4
+            }) {
+                self.cells[i].terrain = TERRAIN_ROCK1;
+            }
+        }
+    }
+
+    pub(crate) fn terrain_byte(&self, x:i32, y:i32) -> u8 {
+        self.by_cell.get(&(x,y)).map_or(0, |&i| self.cells[i].terrain)
+    }
+
+    pub(crate) fn faces_bridge_column(&self, x: i32, y: i32) -> bool {
+        [(x+1,y),(x,y+1),(x+1,y+1)].iter().any(|p| self.by_cell.get(p).is_some_and(|&i| self.cells[i].bridge_column))
+    }
+
+    pub(crate) fn ramps(&self) -> Vec<(i32,i32,u8)> {
+        self.cells.iter().filter(|c| c.ramp != 0).map(|c| (c.rx,c.ry,c.ramp)).collect()
+    }
+
+    pub(crate) fn rise(&self, x:i32, y:i32, dx:i32, dy:i32) -> i32 {
+        self.by_cell.get(&(x,y)).map_or(0,|&i|
+            rera21_match::battle::ramp_rise(self.cells[i].ramp,dx,dy))
+    }
+
+    pub(crate) fn pick_surface(&self, wx:i32, wy:i32, session:&rera21_match::battle::BattleSession)
+        -> Option<(i32,i32)>
+    {
+        // Only the actual live deck can displace a ground hit. The same
+        // screen position falls back to the lower surface after demolition.
+        if let Some((x,y)) = self.pick_where(wx, wy.saturating_add(4*HALF_H), |x, y| {
+            session.bridge_height(x,y) == Some(4)
+        })
+        {
+            return Some((x,y));
+        }
+        self.pick(wx,wy)
+    }
+
     /// Cell → world pixel: `((x-y)*30, (x+y-z)*15)`.
     pub fn world(&self, x: i32, y: i32) -> (i32, i32) {
         self.world_lifted(x, y, 0)
@@ -337,11 +391,16 @@ impl Terrain {
 
     /// A bridge and the ground below it share a map cell.
     pub(crate) fn world_lifted(&self, x: i32, y: i32, lift: u8) -> (i32, i32) {
-        world_point(x, y, i32::from(self.z_at(x, y)) + i32::from(lift))
+        let (wx,wy) = world_point(x, y, i32::from(self.z_at(x, y)) + i32::from(lift));
+        (wx,wy - (self.rise(x,y,0,0)*HALF_H+52)/104)
     }
 
     /// Inverse pick in world pixels → cell, or `None`.
     pub fn pick(&self, wx: i32, wy: i32) -> Option<(i32, i32)> {
+        self.pick_where(wx, wy, |_, _| true)
+    }
+
+    fn pick_where(&self, wx: i32, wy: i32, accept: impl Fn(i32, i32) -> bool) -> Option<(i32, i32)> {
         let lift = i32::from(self.max_z);
         let radius = PICK_RADIUS + (lift + 1) / 2 + 1;
         let flat = world_to_cell(wx, wy, 0);
@@ -360,15 +419,29 @@ impl Terrain {
                 let (cx, cy) = world_point(rx, ry, i32::from(cell.z));
                 let lx = wx - cx;
                 let ly = wy - cy;
-                let ramp_lift = if cell.ramp != 0 { 0.35_f64 } else { 0.0 };
-                let half_h = f64::from(HALF_H) * (1.0 + ramp_lift);
-                if f64::from(lx.abs()) / f64::from(HALF_W) + f64::from(ly.abs()) / half_h > 1.0 {
-                    continue;
-                }
+                if lx.abs() > HALF_W { continue; }
+                let extent = HALF_H * (HALF_W - lx.abs()) / HALF_W;
+                let center_y = if cell.ramp == 0 {
+                    if ly.abs() > extent { continue; }
+                    ly
+                } else {
+                    // Project both ends of this vertical slice through the
+                    // tile. The slope can compress or expand the diamond.
+                    let edge = |v| {
+                        let dx = (2*v + lx) * 128 / HALF_W;
+                        let dy = (2*v - lx) * 128 / HALF_W;
+                        let rise = rera21_match::battle::ramp_rise(cell.ramp,dx,dy);
+                        v - (rise * HALF_H + 52)/104
+                    };
+                    let (top, bottom) = (edge(-extent),edge(extent));
+                    if ly < top.min(bottom) || ly > top.max(bottom) {continue;}
+                    ly + (rera21_match::battle::ramp_rise(cell.ramp,0,0)*HALF_H+52)/104
+                };
+                if !accept(rx, ry) { continue; }
                 // Center distance first so world→pick round-trips; depth only
                 // breaks ties (keeps edge determinism without stealing centers).
                 let depth = -(((rx + ry) as i64) * 256 + i64::from(cell.z));
-                let dist = i64::from(lx.abs()) + i64::from(ly.abs()) * 2;
+                let dist = i64::from(lx.abs()) + i64::from(center_y.abs()) * 2;
                 if dist < best_dist || (dist == best_dist && depth < best_depth) {
                     best_dist = dist;
                     best_depth = depth;
@@ -387,6 +460,18 @@ impl Terrain {
             return SURFACE_VOID;
         };
         surface_of(self.cells[idx].terrain)
+    }
+
+    pub(crate) fn accepts_impact_mark(&self, x: i32, y: i32) -> bool {
+        self.by_cell.get(&(x, y)).is_some_and(|&i| {
+            let cell = &self.cells[i];
+            // Ground damage uses the full map diamond. The camera crop,
+            // elevation projection and vehicle passability do not define it.
+            cell.morphable
+                && cell.ramp == 0
+                && (cell.dx as usize) < self.map.width.saturating_mul(2).saturating_sub(1)
+                && (cell.dy as usize) < self.map.height.saturating_mul(2)
+        })
     }
 
     /// Whether map cell `(x,y)` lies in the playable buildable rect (O(1)).
@@ -1109,6 +1194,8 @@ pub(crate) fn test_terrain_with_map(
         let order = (rx + ry) * 1024 + i32::from(z);
         let idx = out_cells.len();
         out_cells.push(Cell {
+            bridge_column: false,
+            morphable: true,
             rx,
             ry,
             dx,
@@ -1145,6 +1232,7 @@ pub(crate) fn test_terrain_with_map(
         build_radar_image(&out_cells, &arts, map.width, map.height);
     Terrain {
         map,
+        ground_palette: Palette { colors: [[0; 3]; 256] },
         missing: 0,
         cells: out_cells,
         by_cell,
@@ -1194,6 +1282,35 @@ mod tests {
     }
 
     #[test]
+    fn impact_marks_follow_flat_morphable_tiles_inside_the_map_diamond() {
+        let mut land = terrain_with_cells(vec![
+            (1, 50, 0, 13),
+            (50, 1, 0, 13),
+            (75, 75, 0, 13),
+            (50, 50, 0, 13),
+            (50, 51, 0, TERRAIN_WATER),
+            (51, 50, 0, TERRAIN_ROCK1),
+            (51, 1, 0, 13),
+            (76, 75, 0, 13),
+        ]);
+        assert!(!land.in_playable(1, 50));
+        for (x, y) in [(1, 50), (50, 1), (75, 75), (50, 50), (51, 50)] {
+            assert!(land.accepts_impact_mark(x, y));
+        }
+        for (x, y) in [(51, 1), (76, 75), (50, 49)] {
+            assert!(!land.accepts_impact_mark(x, y));
+        }
+        for (x, y) in [(50, 50), (50, 51)] {
+            let i = land.by_cell[&(x, y)];
+            land.cells[i].morphable = false;
+            assert!(!land.accepts_impact_mark(x, y));
+            land.cells[i].morphable = true;
+            land.cells[i].ramp = 1;
+            assert!(!land.accepts_impact_mark(x, y));
+        }
+    }
+
+    #[test]
     fn scrolling_ground_matches_clean_redraw_over_edges_and_jumps() {
         let mut land = terrain_with_cells(
             (6..=44).flat_map(|x| (7..=43).map(move |y| (x, y, 0, (x % 3) as u8))).collect()
@@ -1214,6 +1331,33 @@ mod tests {
             assert!(expected.pixels.chunks_exact(4).any(|p| p[0] != 0));
             assert!(expected.pixels == actual.pixels, "ground diverged at {cam:?}");
         }
+    }
+
+    #[test]
+    fn slope_centres_pick_and_deck_projection_filters_the_front_bank() {
+        let mut land = test_terrain_with_map(12, 12, [0,0,12,12], vec![
+            (5, 5, 2, 0), (7, 7, 6, 0), (9, 6, 2, 0),
+        ]);
+        let (wx, wy) = land.world(5, 5);
+        assert_eq!(land.pick(wx, wy), Some((7, 7)));
+        assert_eq!(land.pick_where(wx, wy, |x,y| (x,y) == (5,5)), Some((5,5)));
+        let i = land.by_cell[&(9, 6)];
+        land.cells[i].ramp = 3;
+        assert_eq!(land.rise(9,6,0,0), 52);
+        let (sx, sy) = land.world(9,6);
+        assert_eq!(land.pick(sx,sy), Some((9,6)));
+    }
+
+    #[test]
+    fn cliff_back_probes_only_change_supported_terrain_at_a_four_level_drop() {
+        let mut land = test_terrain_with_map(12, 12, [0,0,12,12], vec![
+            (5, 5, 2, 0), (5, 4, 6, 0), (7, 7, 3, 0), (7, 6, 6, 0),
+        ]);
+        land.apply_cliff_back(0);
+        assert_eq!(land.terrain_byte(5,5), 0);
+        land.apply_cliff_back(2);
+        assert_eq!(land.terrain_byte(5,5), TERRAIN_ROCK1);
+        assert_eq!(land.terrain_byte(7,7), 0);
     }
 
     #[test]
@@ -1275,12 +1419,14 @@ mod tests {
     fn find_set_covers_index_ranges() {
         let sets = vec![
             TileSet {
+                morphable: false,
                 first: 0,
                 count: 4,
                 file: "clear".into(),
                 name: "Clear".into(),
             },
             TileSet {
+                morphable: false,
                 first: 4,
                 count: 2,
                 file: "water".into(),
@@ -1379,6 +1525,8 @@ mod tests {
             color_right: [40, 50, 60],
         }];
         let cells = vec![Cell {
+            bridge_column: false,
+            morphable: false,
             rx: 6,
             ry: 6,
             dx: 7,

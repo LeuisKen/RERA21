@@ -10,7 +10,6 @@ use alloc::vec::Vec;
 use super::super::{
     Battle, KIND_BASE, KIND_INFANTRY, KIND_TANK, MOBILITY_FLY, MOBILITY_LAND, MOBILITY_WATER, Order,
 };
-use crate::map::occupancy::INFANTRY_SUB_CELLS;
 use crate::map::terrain::SpeedClass;
 use crate::movement::Facing;
 
@@ -313,6 +312,10 @@ impl Battle {
             return false;
         }
         self.agents[i].motion.kind = kind as u8;
+        self.agents[i].motion.sail = Default::default();
+        if kind != LocomotorKind::Jumpjet {
+            self.agents[i].motion.jet = 0;
+        }
         self.agents[i].motion.carry = 0;
         self.agents[i].motion.pace = 0;
         self.agents[i].motion.track_clock = false;
@@ -505,7 +508,7 @@ impl Battle {
         if self.units[i].hp <= 0 || self.units[i].kind == KIND_BASE {
             return LocoStep::Held;
         }
-        if self.agents[i].mobility == MOBILITY_FLY {
+        if self.agents[i].mobility == MOBILITY_FLY || self.agents[i].motion.bridge_fall != 0 {
             return LocoStep::Held;
         }
         if !self.in_bounds(x, y) {
@@ -547,6 +550,13 @@ impl Battle {
         if !matches!(kind, LocomotorKind::Jumpjet | LocomotorKind::Winged) {
             return false;
         }
+        if kind == LocomotorKind::Jumpjet && self.agents[i].motion.jet != 0 {
+            let previous_height = self.agents[i].motion.air_height;
+            let result = self.advance_jumpjet(i);
+            self.attach_deployment(i);
+            self.advance_rotor_frame(i, previous_height);
+            return result;
+        }
         let flags = self.agents[i].motion.flags;
         let balloon = flags & FLAG_BALLOON != 0;
         let landable = flags & FLAG_LANDABLE != 0 || kind == LocomotorKind::Jumpjet;
@@ -587,38 +597,22 @@ impl Battle {
 
     /// After a successful ground cell step: crush victims and rebind infantry sub-cell.
     pub fn on_cell_entered(&mut self, ui: usize, from: (i32, i32), to: (i32, i32)) {
-        if ui >= self.units.len() || self.units[ui].hp <= 0 {
+        if ui >= self.units.len() || self.units[ui].hp <= 0 || self.agents[ui].mobility == MOBILITY_FLY {
             return;
         }
         let id = self.units[ui].id;
         let crush = self.unit_crush_profile(ui);
         if crush.crusher || crush.omni_crusher {
             self.set_crush_walls(crush.crush_walls || crush.crusher);
-            self.loco_crush_at(ui, to.0, to.1);
+            self.loco_crush_at(ui, to.0, to.1, self.unit_on_bridge(id));
             self.set_crush_walls(false);
         }
         if self.units[ui].kind == KIND_INFANTRY {
-            // Release any slot we may hold on the prior cell (try all sub indices).
-            for sub in 0u8..=4 {
-                let _ = self.release_sub_cell(from.0, from.1, sub, id);
+            if from != to {
+                self.infantry_release_at(id, from.0, from.1);
             }
-            // Prefer baseline infantry order; first successful occupy wins.
-            let mut placed = false;
-            for &sub in &INFANTRY_SUB_CELLS {
-                if self.occupy_sub_cell(to.0, to.1, sub, id) {
-                    let _ = self.set_unit_sub_cell(id, sub);
-                    placed = true;
-                    break;
-                }
-            }
-            if !placed {
-                for sub in [0u8, 1] {
-                    if self.occupy_sub_cell(to.0, to.1, sub, id) {
-                        let _ = self.set_unit_sub_cell(id, sub);
-                        break;
-                    }
-                }
-            }
+            // Direct entries and reserved steps must agree on the physical slot.
+            let _ = self.infantry_claim_at(id, to.0, to.1, self.unit_sub_cell(id));
         }
         // Drive/Hover carry-over leptons are owned by inertia commit — do not clear here.
     }
@@ -640,7 +634,7 @@ impl Battle {
 
     /// Budget for an admitted ground drive segment. Combine land, grade
     /// and damage as one fraction so only the final pace is truncated.
-    pub(super) fn drive_track_pace(&self, ui: usize, speed: u16) -> u16 {
+    pub(in crate::battle) fn drive_track_pace(&self, ui: usize, speed: u16) -> u16 {
         let u = self.units[ui];
         let m = &self.agents[ui].motion;
         let downhill = m.flags & FLAG_STEP_PENDING != 0
@@ -712,6 +706,9 @@ impl Battle {
         }
         // A fixed-speed vehicle may steer through an admitted two-cell
         // bend. A fresh order at the end of a straight needs a new heading.
+        if self.is_ship_drive(ui) {
+            return true;
+        }
         if self.fixed_ground_drive(ui) {
             return !self.agents[ui].motion.track.exiting();
         }
@@ -723,20 +720,9 @@ impl Battle {
         Facing::from_cell_delta(dx, dy).degrees()
     }
 
-    /// Mirror bridge flag into Motion.flags and ground_path.
+    /// Set both the movement layer and its stationary occupancy.
     pub fn set_loco_bridge(&mut self, id: u32, on_bridge: bool) -> bool {
-        if !self.set_unit_on_bridge(id, on_bridge) {
-            return false;
-        }
-        let Some(i) = self.index_of(id) else {
-            return false;
-        };
-        if on_bridge {
-            self.agents[i].motion.flags |= FLAG_ON_BRIDGE;
-        } else {
-            self.agents[i].motion.flags &= !FLAG_ON_BRIDGE;
-        }
-        true
+        self.set_unit_on_bridge(id, on_bridge)
     }
 
     // ── internals ──────────────────────────────────────────────────────────
@@ -753,22 +739,34 @@ impl Battle {
     fn loco_teleport_land(&mut self, ui: usize, x: i32, y: i32) -> LocoStep {
         let id = self.units[ui].id;
         let mode = self.agents[ui].mobility;
-        if !self.terrain_passable(x, y, mode) {
+        let Some((ci, deck)) = self.move_surface(x, y, mode, Some(id)) else {
             self.agents[ui].order = Order::Idle;
             self.agents[ui].motion.pace = 0;
             return LocoStep::Held;
-        }
-        let Some(ci) = self.cell_index(x, y) else {
-            return LocoStep::Held;
         };
-        self.loco_crush_at(ui, x, y);
+        self.ensure_occupancy();
+        self.loco_crush_at(ui, x, y, deck);
+        let upper = deck && self.high_deck_at(ci);
+        let mark = (ui as u32).saturating_add(1);
+        let dest = self.deck_mark(ci, upper);
+        if dest != 0 && dest != mark && self.units.get((dest - 1) as usize).is_none_or(|u| u.hp > 0) {
+            return LocoStep::Held;
+        }
         let from = (self.units[ui].x, self.units[ui].y);
+        if self.units[ui].kind == KIND_INFANTRY {
+            self.infantry_release_at(id, from.0, from.1);
+        }
         if let Some(fi) = self.cell_index(from.0, from.1) {
-            self.set_layer_mark(fi, mode, 0);
+            self.occ_vacate_ground(fi, mode, mark);
         }
         self.units[ui].x = x;
         self.units[ui].y = y;
-        self.set_layer_mark(ci, mode, (ui as u32).saturating_add(1));
+        self.write_bridge_flag(ui, deck);
+        if upper {
+            self.deck_traffic.entry(ci).or_default().id = id;
+        } else {
+            self.set_layer_mark(ci, mode, mark);
+        }
         self.agents[ui].order = Order::Idle;
         self.agents[ui].path_outside = false;
         self.agents[ui].motion.carry = 0;
@@ -778,6 +776,7 @@ impl Battle {
         self.cancel_boarding(&batch);
         self.cancel_capture(&batch);
         if self.units[ui].kind == KIND_INFANTRY {
+            let _ = self.infantry_claim_at(id, x, y, None);
             self.on_cell_entered(ui, from, (x, y));
         }
         LocoStep::Teleported { x, y }
@@ -795,10 +794,10 @@ impl Battle {
         self.agents[ui].motion.zone = MoveZone::Ground as u8;
         let _ = self.set_mobility(id, MOBILITY_LAND);
         let (x, y) = (self.units[ui].x, self.units[ui].y);
-        self.loco_crush_at(ui, x, y);
+        self.loco_crush_at(ui, x, y, self.unit_on_bridge(id));
     }
 
-    fn loco_can_land(&self, ui: usize) -> bool {
+    pub(in crate::battle) fn loco_can_land(&self, ui: usize) -> bool {
         let u = self.units[ui];
         if self.cell_is_water(u.x, u.y) {
             return false;
@@ -817,18 +816,22 @@ impl Battle {
         oi < self.units.len() && self.units[oi].id == u.id
     }
 
-    fn loco_crush_at(&mut self, ui: usize, x: i32, y: i32) {
+    fn loco_crush_at(&mut self, ui: usize, x: i32, y: i32, on_bridge: bool) {
         let profile = self.unit_crush_profile(ui);
         if !profile.crusher && !profile.omni_crusher {
             return;
         }
         let attacker = self.units[ui].id;
+        let high = self.cell_index(x, y).is_some_and(|c| self.high_deck_at(c));
+        let upper = high && on_bridge;
         let mut doomed: Vec<u32> = Vec::new();
         for (ti, t) in self.units.iter().enumerate() {
-            if ti == ui || t.hp <= 0 || t.id == attacker {
+            if ti == ui || t.hp <= 0 || t.id == attacker || self.agents[ti].motion.bridge_fall != 0 {
                 continue;
             }
-            if t.x != x || t.y != y {
+            if t.x != x || t.y != y || self.agents[ti].mobility == MOBILITY_FLY
+                || (high && self.unit_on_bridge(t.id) != upper)
+            {
                 continue;
             }
             let target = CrushTarget {
@@ -846,7 +849,7 @@ impl Battle {
                 doomed.push(t.id);
             }
         }
-        if profile.crush_walls || profile.crusher {
+        if !upper && (profile.crush_walls || profile.crusher) {
             let _ = self.damage_terrain_wall(x, y, u16::MAX);
         }
         for id in doomed {

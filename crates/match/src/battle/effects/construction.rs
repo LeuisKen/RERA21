@@ -37,6 +37,7 @@ pub(super) fn update(
     mission.expire_ion_storm_lighting(tick, battle);
     // Actions 71–73 / 142–144: rate/step + ambient/RGB targets → field.
     mission.apply_pending_lighting(battle);
+    crate::battle::houses::advance(battle, mission, rules);
     let Some(rules) = rules else {
         return;
     };
@@ -291,6 +292,7 @@ fn enqueue_recruit_needs(
         }
     }
     for ri in 0..n_rows {
+        let ri = mission.houses.production_row(ri);
         let Some((house_slot, type_idx, count)) = mission.recruit_production_row(ri) else {
             break;
         };
@@ -367,6 +369,7 @@ fn enqueue_recruit_needs(
             mission.recruit_busy_scratch = busy;
             mission.recruit_budget_scratch[plan_i] = budget.saturating_sub(cost);
             let done = tick.saturating_add(factory::ticks_for(cost));
+            mission.houses.started(house_slot, type_idx);
             mission.recruit_jobs.push(UnitProdJob {
                 owner,
                 type_id,

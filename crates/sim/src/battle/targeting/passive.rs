@@ -1,0 +1,581 @@
+//! Passive target searches, guard mission visits, and weapon readiness use
+//! separate simulation clocks. None of these timers rate-limit player orders.
+use super::super::{Battle, KIND_BASE, Order, chebyshev};
+use crate::time::scenario::ScenarioRng;
+
+const INITIAL_DELAY: u32 = 45;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::battle) struct PassiveScan {
+    next: u32,
+    pub(in crate::battle) visit: u32,
+    pending: u32,
+    pub(in crate::battle) fire_at: u32,
+    pub(in crate::battle) firing_at_id: u32,
+}
+
+impl PassiveScan {
+    pub(in crate::battle) fn new(born: u32) -> Self {
+        let first = born.saturating_add(1);
+        Self {
+            next: first.saturating_add(INITIAL_DELAY),
+            visit: first,
+            pending: 0,
+            fire_at: 0,
+            firing_at_id: 0,
+        }
+    }
+
+    pub(in crate::battle) fn ordered(&mut self) {
+        self.pending = 0;
+        self.fire_at = 0;
+        self.firing_at_id = 0;
+    }
+
+    pub(in crate::battle) fn lost(&mut self, now: u32, rng: &mut ScenarioRng) {
+        // Losing the object shortens a long wait. An imminent or overdue
+        // search keeps its deadline and consumes no random value.
+        if self.next.saturating_sub(now) > 10 {
+            self.next = now.saturating_add(rng.range(4..=8));
+        }
+        self.ordered();
+    }
+
+    pub(in crate::battle) fn schedule(&mut self, tick: u32, delay: u16, rng: &mut ScenarioRng) {
+        let interval = u32::from(delay) + rng.range(0..=2);
+        self.next = tick.saturating_add(interval.max(1));
+    }
+
+    pub(in crate::battle) fn tracking(&self, order: Order) -> Option<u32> {
+        match order {
+            Order::Attack { target } | Order::Guard { target } => Some(target),
+            Order::Idle if self.pending != 0 => Some(self.pending),
+            _ => None,
+        }
+    }
+}
+
+impl Battle {
+    /// Resolve target expiry before rolling any effects for this casualty.
+    /// Build once per damage phase and reuse the allocation. Stable ids
+    /// survive roster compaction and spawning.
+    pub(in crate::battle) fn expire_combat_target(&mut self, target: u32) {
+        if self.targeting_delay == 0 {
+            return;
+        }
+        if !self.target_watch_ready {
+            self.target_watch.clear();
+            for (unit, a) in self.units.iter().zip(&self.agents) {
+                if unit.hp > 0 && let Some(id) = a.scan.tracking(a.order) {
+                    self.target_watch.push((id, unit.id));
+                }
+            }
+            self.target_watch.sort_unstable();
+            self.target_watch_ready = true;
+        }
+        let start = self.target_watch.partition_point(|&(id, _)| id < target);
+        for &(id, observer) in &self.target_watch[start..] {
+            if id != target {
+                break;
+            }
+            let Some(i) = self.index_of(observer) else { continue };
+            let a = &mut self.agents[i];
+            if self.units[i].hp > 0 && a.scan.tracking(a.order) == Some(target) {
+                a.order = Order::Idle;
+                a.scan.lost(self.tick, &mut self.scenario_rng);
+            }
+        }
+    }
+
+    pub fn scenario_ground_guard(&mut self, id: u32, rate: u32) {
+        let Some(i) = self.index_of(id) else { return };
+        if self.units[i].kind != KIND_BASE && self.agents[i].mobility != super::super::MOBILITY_FLY {
+            self.agents[i].ground_guard = Some(rate);
+        }
+    }
+
+    pub fn set_infantry_attack_ticks(&mut self, ticks: u32) {
+        self.infantry_attack_ticks = Some(ticks);
+    }
+
+    pub(in crate::battle) fn visit_ground_guard(&mut self, i: usize) {
+        let a = &mut self.agents[i];
+        let Some(rate) = a.ground_guard else { return };
+        // A sentry answering incoming fire retains the outstanding mission
+        // deadline. Subsequent Attack visits are independent of rearming.
+        if matches!(a.order, Order::Attack { .. })
+            && self.units[i].kind == super::super::KIND_INFANTRY
+            && a.motion.jet != 0 && a.mobility == super::super::MOBILITY_FLY
+            && let Some(attack) = self.infantry_attack_ticks
+        {
+            if !a.sleeping && !a.hunting && self.tick >= a.scan.visit {
+                let delay = attack.saturating_add(self.scenario_rng.range(0..=2)).max(1);
+                a.scan.visit = self.tick.saturating_add(delay);
+            }
+            return;
+        }
+        if !matches!(a.order, Order::Idle | Order::Guard { .. }) {
+            a.ground_guard = None;
+            return;
+        }
+        if !a.sleeping && !a.hunting && self.tick >= a.scan.visit {
+            let delay = if a.cooldown > 0 {
+                u32::from(a.cooldown)
+            } else {
+                rate.saturating_add(self.scenario_rng.range(0..=2)).max(1)
+            };
+            a.scan.visit = self.tick.saturating_add(delay);
+        }
+    }
+
+    pub fn set_passive_search(&mut self, delay: u16, guard: Option<u32>) {
+        self.targeting_delay = delay;
+        self.guard_aa_ticks = guard;
+    }
+
+    /// A tower's Guard visit is a separate mission from firing at a contact.
+    /// Keep only due ids, since boarded units can leave the roster before then.
+    pub(in crate::battle) fn schedule_building_visit(&mut self, ui: usize) -> bool {
+        if self.units[ui].kind != KIND_BASE || self.guard_aa_ticks.is_none() || self.targeting_delay == 0 {
+            return false;
+        }
+        let scan = self.agents[ui].scan;
+        if self.tick >= scan.visit || self.tick >= scan.next {
+            self.building_visits.push(self.units[ui].id);
+        }
+        true
+    }
+
+    /// Mobile weapons have rearmed, but no projectiles have been visited.
+    /// The building may switch to attack here. It first aims on its next visit.
+    pub(in crate::battle) fn visit_building_guards(&mut self) {
+        let mut indexed = false;
+        for entry in 0..self.building_visits.len() {
+            let Some(ui) = self.index_of(self.building_visits[entry]) else { continue };
+            let unit = self.units[ui];
+            let agent = &self.agents[ui];
+            if unit.hp <= 0 || agent.sleeping || !matches!(agent.order, Order::Idle) {
+                continue;
+            }
+            if !indexed && self.tick >= agent.scan.next {
+                self.prepare_targeting_index();
+                indexed = true;
+            }
+            if let Some(target) = self.passive_target(ui) {
+                self.agents[ui].order = if self.campaign && unit.side == super::super::SIDE_ENEMY {
+                    Order::Attack { target }
+                } else {
+                    Order::Guard { target }
+                };
+            }
+        }
+        if indexed {
+            self.invalidate_targeting_index();
+        }
+        self.building_visits.clear();
+    }
+
+    /// The acquisition radius limits new picks. A target already held can
+    /// stay engaged across reloads and turns while it remains in weapon range.
+    fn passive_contact_valid(&self, ui: usize, id: u32) -> bool {
+        let Some(ti) = self.index_of(id) else { return false };
+        let (a, t) = (self.units[ui], self.units[ti]);
+        t.hp > 0
+            && self.hostile(a.side, t.side)
+            && self.auto_target_visible(ui, ti)
+            && self.can_engage_target(ui, ti)
+            && self.in_attack_range(ui, ti, chebyshev(a.x, a.y, t.x, t.y))
+    }
+
+    /// Mobile guard visits and their searches precede building visits.
+    /// An active building attack, a direct order or a flight mission owns
+    /// its own target and does not refresh the passive guard clock.
+    pub(in crate::battle) fn visit_mobile_search(&mut self, ui: usize) {
+        if self.agents[ui].motion.jet != 0 {
+            if self.changing_deployment(ui) {
+                return;
+            }
+            // On deployment the gun resumes Guard with its assigned target.
+            // An overdue passive search precedes the first full reload.
+            if self.just_deployed(ui) && let Order::Attack { target } = self.agents[ui].order {
+                self.agents[ui].order = Order::Guard { target };
+            }
+        }
+        let a = &self.agents[ui];
+        if self.targeting_delay == 0 || self.tick < a.scan.next
+            || self.units[ui].kind == KIND_BASE || a.sleeping || a.hunting
+            || matches!(a.maneuver, super::super::maneuvers::Maneuver::Advance { .. })
+        {
+            return;
+        }
+        let held = match a.order {
+            Order::Guard { target } => Some(target),
+            Order::Idle if a.motion.parked_guard || a.ground_guard.is_some() => None,
+            _ => return,
+        };
+        if !self.has_weapon(ui) || (a.no_passive && self.refuses_passive_acquire(ui))
+            || (a.special.capacity > 0 && !self.control_can_auto_acquire(ui))
+        {
+            return;
+        }
+        self.agents[ui].scan.schedule(self.tick, self.targeting_delay, &mut self.scenario_rng);
+        if held.is_some_and(|id| self.passive_contact_valid(ui, id)) {
+            return;
+        }
+        self.agents[ui].order = self.nearest_hostile_in_weapon_range(ui)
+            .map_or(Order::Idle, |target| Order::Guard { target });
+    }
+
+    pub(in crate::battle) fn passive_target(&mut self, ui: usize) -> Option<u32> {
+        let tick = self.tick;
+        if self.agents[ui].motion.jet != 0 && self.changing_deployment(ui) {
+            return None;
+        }
+        if self.agents[ui].no_passive && self.refuses_passive_acquire(ui) {
+            return None;
+        }
+        if self.targeting_delay == 0 && !self.agents[ui].motion.parked_guard {
+            return self.nearest_hostile_in_weapon_range(ui);
+        }
+        let guard = self
+            .guard_aa_ticks
+            .filter(|_| self.units[ui].kind == KIND_BASE);
+        let scan = self.agents[ui].scan;
+        if scan.pending != 0 {
+            if tick < scan.visit && tick < scan.next {
+                return None;
+            }
+            // A guard visit that accepts a contact changes mission before
+            // the passive block runs. Until then the search clock still runs.
+            if self.passive_contact_valid(ui, scan.pending) {
+                let live = &mut self.agents[ui].scan;
+                if tick >= scan.visit {
+                    live.visit = tick.saturating_add(1);
+                    return Some(core::mem::take(&mut live.pending));
+                }
+                live.schedule(tick, self.targeting_delay, &mut self.scenario_rng);
+                return None;
+            }
+            self.agents[ui].scan.pending = 0;
+        }
+        let scan = &mut self.agents[ui].scan;
+        if let Some(base) = guard {
+            if tick >= scan.visit {
+                let delay = base.saturating_add(self.scenario_rng.range(0..=2));
+                scan.visit = tick.saturating_add(delay.max(1));
+            }
+        }
+        if tick < scan.next {
+            return None;
+        }
+        scan.schedule(tick, self.targeting_delay, &mut self.scenario_rng);
+        let id = self.nearest_hostile_in_weapon_range(ui)?;
+        // The building's Guard mission runs before its passive search. Even
+        // when both timers expire together, this visit has already finished.
+        if guard.is_some() {
+            self.agents[ui].scan.pending = id;
+            return None;
+        }
+        Some(id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::battle::{KIND_TANK, SIDE_ENEMY, SIDE_PLAYER, Unit, default_hp};
+    use alloc::vec;
+
+    fn scene(guard: Option<u32>) -> Battle {
+        let unit = |id, side, kind, x| Unit {
+            id,
+            side,
+            kind,
+            x,
+            y: 1,
+            hp: default_hp(kind),
+        };
+        let mut b = Battle::new(
+            8,
+            4,
+            vec![
+                unit(1, SIDE_PLAYER, KIND_BASE, 1),
+                unit(2, SIDE_ENEMY, KIND_TANK, 2),
+            ],
+            vec![false; 32],
+        );
+        b.set_passive_search(27, guard);
+        b
+    }
+
+    #[test]
+    fn scan_and_guard_visits_are_independent_of_orders() {
+        let mut b = scene(Some(90));
+        for tick in 1..=45 {
+            b.tick = tick;
+            assert_eq!(b.passive_target(0), None);
+        }
+        b.tick = 46;
+        assert_eq!(b.passive_target(0), None);
+        let clock = b.agents[0].scan;
+        assert!((73..=75).contains(&clock.next));
+        assert!((91..=93).contains(&clock.visit));
+        assert_eq!(clock.pending, 2);
+        b.tick = clock.visit;
+        assert_eq!(b.passive_target(0), Some(2));
+
+        let mut manual = scene(Some(90));
+        manual.attack(&[1], 2);
+        manual.tick();
+        assert!(manual.shots().iter().any(|s| s.from == 1 && s.to == 2));
+    }
+
+    #[test]
+    fn simultaneous_guard_and_search_wait_for_the_next_visit() {
+        let mut b = scene(Some(1));
+        b.tick = b.agents[0].scan.next;
+        b.agents[0].scan.visit = b.tick;
+        assert_eq!(b.passive_target(0), None);
+        let clock = b.agents[0].scan;
+        assert_eq!(clock.pending, 2);
+        assert!((1..=3).contains(&(clock.visit - b.tick)));
+        assert!(clock.visit < clock.next);
+        for tick in b.tick..clock.visit {
+            b.tick = tick;
+            assert_eq!(b.passive_target(0), None);
+            assert_eq!(b.agents[0].scan, clock);
+        }
+        b.tick = clock.visit;
+        let rng = b.scenario_rng.clone();
+        assert_eq!(b.passive_target(0), Some(2));
+        assert_eq!(b.agents[0].scan.pending, 0);
+        assert_eq!(b.agents[0].scan.visit, b.tick + 1);
+        assert_eq!(b.scenario_rng, rng);
+    }
+
+    #[test]
+    fn sub_tick_guard_clamps_after_jitter_and_visits_once_per_tick() {
+        let mut b = scene(Some(0));
+        let mut expected = b.scenario_rng.clone();
+        for _ in 0..20 {
+            b.tick = b.agents[0].scan.visit;
+            assert!(b.tick < b.agents[0].scan.next);
+            let delay = expected.range(0..=2).max(1);
+            assert_eq!(b.passive_target(0), None);
+            assert_eq!(b.agents[0].scan.visit, b.tick + delay);
+            assert_eq!(b.passive_target(0), None);
+            assert_eq!(b.scenario_rng, expected);
+        }
+        b.tick = b.agents[0].scan.next;
+        assert_eq!(b.passive_target(0), None);
+        assert_eq!(b.agents[0].scan.pending, 2);
+    }
+
+    #[test]
+    fn guard_visits_do_not_delay_mobile_or_unconfigured_searches() {
+        let mut b = scene(Some(90));
+        b.tick = b.agents[1].scan.next;
+        assert_eq!(b.passive_target(1), Some(1));
+        assert_eq!(b.agents[1].scan.pending, 0);
+
+        let mut b = scene(None);
+        b.tick = b.agents[0].scan.next;
+        assert_eq!(b.passive_target(0), Some(2));
+        assert_eq!(b.agents[0].scan.pending, 0);
+    }
+
+    #[test]
+    fn new_orders_and_lost_targets_clear_the_scheduled_shot() {
+        let mut b = scene(Some(1));
+        let mut scan = b.agents[0].scan;
+        assert_eq!((scan.fire_at, scan.firing_at_id), (0, 0));
+        scan.pending = 2;
+        scan.fire_at = 48;
+        scan.firing_at_id = 2;
+        let mut lost = scan;
+        scan.ordered();
+        assert_eq!((scan.pending, scan.fire_at, scan.firing_at_id), (0, 0, 0));
+        lost.lost(47, &mut b.scenario_rng);
+        assert_eq!((lost.pending, lost.fire_at, lost.firing_at_id), (0, 0, 0));
+        assert_eq!(lost.next, 46);
+    }
+
+    #[test]
+    fn only_a_long_remaining_search_interval_is_shortened() {
+        for remaining in [0, 4, 10, 11, 20] {
+            let mut scan = PassiveScan::new(0);
+            let mut rng = ScenarioRng::new(3);
+            let mut expected = rng.clone();
+            scan.next = 82 + remaining;
+            let wait = if remaining > 10 { expected.range(4..=8) } else { remaining };
+            scan.lost(82, &mut rng);
+            assert_eq!(scan.next, 82 + wait);
+            assert_eq!(rng, expected);
+        }
+    }
+
+    #[test]
+    fn pending_guard_refreshes_while_waiting_and_loses_target_on_death() {
+        let mut b = scene(Some(90));
+        b.tick = 1;
+        assert_eq!(b.passive_target(0), None);
+        b.tick = 46;
+        assert_eq!(b.passive_target(0), None);
+        b.tick = b.agents[0].scan.next;
+        let mut rng = b.scenario_rng.clone();
+        let next = b.tick + 27 + rng.range(0..=2);
+        assert_eq!(b.passive_target(0), None);
+        assert_eq!(b.agents[0].scan.pending, 2);
+        assert_eq!(b.agents[0].scan.next, next);
+        assert_eq!(b.scenario_rng, rng);
+        b.tick = 82;
+        b.units[1].hp = 0;
+        b.combat_fell(1, 0);
+        assert_eq!(b.agents[0].scan.pending, 0);
+        assert_eq!(b.agents[0].scan.next, 82 + rng.range(4..=8));
+        assert_eq!(b.scenario_rng, rng);
+        b.cull_dead();
+        assert_eq!(b.scenario_rng, rng, "the cull must not repeat expiry");
+        b.tick = b.agents[0].scan.visit;
+        assert_eq!(b.passive_target(0), None);
+    }
+
+    #[test]
+    fn guard_retains_a_valid_target_on_refresh_and_replaces_one_out_of_range() {
+        let mut b = scene(None);
+        assert!(b.reinforce_exact(Unit {
+            id: 3, side: SIDE_PLAYER, kind: KIND_TANK, x: 5, y: 1, hp: 100,
+        }, crate::battle::MOBILITY_LAND));
+        b.agents[1].order = Order::Guard { target: 3 };
+        b.agents[1].scan.next = 73;
+        b.tick = 73;
+        let mut rng = b.scenario_rng.clone();
+        let next = 73 + 27 + rng.range(0..=2);
+        b.visit_mobile_search(1);
+        assert_eq!(b.agents[1].order, Order::Guard { target: 3 });
+        assert_eq!(b.agents[1].scan.next, next);
+        b.visit_mobile_search(1);
+        assert_eq!(b.scenario_rng, rng);
+        b.units[2].x = 7;
+        b.tick = next;
+        b.visit_mobile_search(1);
+        assert_eq!(b.agents[1].order, Order::Guard { target: 1 });
+        assert_eq!(b.agents[1].scan.next, next + 27 + rng.range(0..=2));
+        assert_eq!(b.scenario_rng, rng, "leaving range does not expire an object");
+        b.tick = b.agents[1].scan.next;
+        b.agents[1].order = Order::Attack { target: 3 };
+        b.visit_mobile_search(1);
+        assert_eq!(b.agents[1].order, Order::Attack { target: 3 });
+        assert_eq!(b.scenario_rng, rng);
+    }
+
+    #[test]
+    fn mobile_reload_and_tower_visit_share_one_ordered_clock() {
+        use crate::battle::{TARGETS_ALL, UnitSpec};
+        let mut b = scene(Some(14));
+        b.set_campaign(true);
+        let gun = UnitSpec {
+            max_hp: 300, targets: TARGETS_ALL, range_256: 5 * 256, damage: 1,
+            rof: 30, speed: 0, armor: 0, verses: [1000; 11], secondary: None,
+        };
+        assert!(b.configure(1, gun));
+        assert!(b.configure(2, gun));
+        b.seed_scenario(3);
+        for _ in 0..276 {
+            b.scenario_rng.next_u32();
+        }
+        b.agents[1].order = Order::Attack { target: 1 };
+        b.agents[0].scan.visit = 48;
+        b.agents[0].scan.next = 73;
+        b.tick = 47;
+        b.tick();
+        assert!(b.shots().iter().any(|s| s.from == 2));
+        assert_eq!(b.agents[1].cooldown, 30);
+        assert_eq!(b.agents[0].scan.visit, 64);
+    }
+
+    #[test]
+    fn accepting_the_contact_precedes_the_first_turret_step() {
+        use crate::battle::{Ballistics, TARGETS_ALL, UnitSpec};
+        let mut b = scene(Some(14));
+        b.set_base_ai(true);
+        assert!(b.configure(1, UnitSpec {
+            max_hp: 300, targets: TARGETS_ALL, range_256: 5 * 256, damage: 1,
+            rof: 30, speed: 0, armor: 0, verses: [1000; 11], secondary: None,
+        }));
+        let mut launcher = Ballistics::default();
+        launcher.mount.building = true;
+        launcher.mount.voxel = true;
+        assert!(b.configure_ballistics(1, launcher, Ballistics::default()));
+        assert!(b.configure_turret(1, 360, [true, false], [false; 2]));
+        b.agents[1].sleeping = true;
+        b.agents[0].scan.pending = 2;
+        b.agents[0].scan.visit = 1;
+        b.tick();
+        assert_eq!(b.agents[0].order, Order::Guard { target: 2 });
+        assert_eq!(b.turret_yaw32(1), Some(0));
+        assert!(b.shots().is_empty());
+        b.tick();
+        assert_ne!(b.turret_yaw32(1), Some(0));
+        assert!(b.shots().is_empty());
+    }
+
+    #[test]
+    fn flight_guard_scans_before_tower_even_if_tower_has_lower_id() {
+        use crate::battle::{JumpjetProfile, KIND_INFANTRY, TARGETS_ALL, UnitSpec};
+        let mut b = scene(Some(16));
+        b.set_campaign(true);
+        b.units[1].kind = KIND_INFANTRY;
+        assert!(b.configure(1, UnitSpec {
+            max_hp: 200, targets: TARGETS_ALL, range_256: 5 * 256, damage: 20,
+            rof: 30, speed: 0, armor: 0, verses: [1000; 11], secondary: None,
+        }));
+        assert!(b.configure_jumpjet(2, JumpjetProfile {
+            height: 500, climb: 500, crash: None, speed: 0, acceleration: 1,
+            turn_rate: 5, guard_ticks: 26, ground_fire_up: 0, fire_frames: 0, hover_frames: 0, balloon_hover: true,
+            deploy_to_land: false, deploy_frames: 0, deploy_frame_ticks: 0, hover_attack: true,
+            walk_rate: 1, idle_rate: 0,
+        }));
+        b.scenario_jumpjet_guard(2);
+        b.agents[0].scan.visit = 80;
+        b.agents[1].scan.visit = 54;
+        b.agents[1].cooldown = 100;
+        b.scenario_rng = ScenarioRng::new(3);
+        for _ in 0..274 {
+            b.scenario_rng.next_u32();
+        }
+        b.tick = 45;
+        b.tick();
+        assert_eq!(b.agents[1].order, Order::Guard { target: 1 });
+        assert_eq!(b.agents[1].scan.next, 74);
+        assert_eq!(b.agents[0].scan.next, 73);
+        assert_eq!(b.agents[0].scan.pending, 2);
+    }
+
+    #[test]
+    fn casualty_batch_reuses_watchers_and_an_order_rebuilds_them() {
+        let mut b = scene(None);
+        for (id, side) in [(3, SIDE_PLAYER), (4, SIDE_ENEMY), (5, SIDE_PLAYER)] {
+            assert!(b.reinforce_exact(Unit {
+                id, side, kind: KIND_TANK, x: id as i32, y: 1, hp: 100,
+            }, crate::battle::MOBILITY_LAND));
+        }
+        b.agents[0].order = Order::Guard { target: 2 };
+        b.agents[2].order = Order::Attack { target: 4 };
+        b.agents[4].order = Order::Guard { target: 2 };
+        let mut rng = b.scenario_rng.clone();
+        b.units[1].hp = 0;
+        b.combat_fell(1, 0);
+        assert_eq!(b.target_watch, [(2, 1), (2, 5), (4, 3)]);
+        assert_eq!(b.agents[0].scan.next, rng.range(4..=8));
+        assert_eq!(b.agents[4].scan.next, rng.range(4..=8));
+        assert!(b.target_watch_ready);
+        b.units[3].hp = 0;
+        b.combat_fell(3, 0);
+        assert_eq!(b.agents[2].scan.next, rng.range(4..=8));
+        assert_eq!(b.target_watch.len(), 3, "reuse the index across kills");
+        assert_eq!(b.scenario_rng, rng);
+        b.stop(&[1]);
+        assert!(!b.target_watch_ready);
+    }
+}

@@ -1,0 +1,425 @@
+//! Bind map houses to campaign strategy clocks and recruit factory requests.
+
+use super::{Battle, Mission, MissionSections, Rules, StartRequest, section_entry};
+use rera21_sim::battle::houses::{CampaignHouse, FactoryClass, Need};
+use std::collections::BTreeMap;
+
+struct House {
+    name: String,
+    state: CampaignHouse,
+    plan: Option<usize>,
+    needs: [Vec<Need>; 3],
+}
+
+#[derive(Default)]
+pub(crate) struct Houses {
+    rows: Vec<House>,
+    by_slot: Vec<Option<usize>>,
+    plan_count: usize,
+    catalog: BTreeMap<String, (FactoryClass, usize)>,
+    difficulty: usize,
+    last_frame: Option<u32>,
+    order: Vec<usize>,
+}
+
+fn entries<'a>(sections: &'a MissionSections, key: &str) -> &'a [(String, String)] {
+    sections
+        .iter()
+        .find(|(s, _)| s.eq_ignore_ascii_case(key))
+        .map_or(&[], |(_, rows)| rows.as_slice())
+}
+
+/// House constructors run in map order, before placing any of the map's units.
+/// A missing Country uses the first country type, even for a named civilian house.
+pub(super) fn initialize(battle: &mut Battle, req: &StartRequest) -> Houses {
+    let mut houses = Houses::default();
+    let Some(map) = req.scenario.as_ref().filter(|_| req.campaign) else {
+        return houses;
+    };
+    let list = entries(map, "Houses");
+    if list.is_empty() {
+        return houses;
+    }
+    let rules = req.rules.as_ref();
+    let value = |section: &str, key: &str| {
+        section_entry(map, section, key)
+            .or_else(|| rules.and_then(|r| section_entry(r, section, key)))
+            .map(str::trim)
+    };
+    let delay = value("AI", "AttackDelay")
+        .and_then(|s| s.parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(0.5);
+    let player = section_entry(map, "Basic", "Player").unwrap_or("").trim();
+    let countries = rules.map_or(&[][..], |r| entries(r, "Countries"));
+    let first_country = countries.first().map_or("", |(_, name)| name.trim());
+    houses.difficulty = match req.difficulty.as_str() {
+        "hard" => 0,
+        "easy" => 2,
+        _ => 1,
+    };
+    for (_, name) in list {
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let country = section_entry(map, name, "Country")
+            .map(str::trim)
+            .filter(|s| {
+                !s.is_empty()
+                    && (countries.is_empty()
+                        || countries
+                            .iter()
+                            .any(|(_, v)| v.trim().eq_ignore_ascii_case(s)))
+            })
+            .unwrap_or(first_country);
+        let player_control = section_entry(map, name, "PlayerControl")
+            .is_some_and(|v| crate::rules::parse_bool(v, false));
+        let passive = !country.is_empty()
+            && value(country, "MultiplayPassive")
+                .is_some_and(|v| crate::rules::parse_bool(v, false));
+        let automated = !player.eq_ignore_ascii_case(name) && !player_control && !passive;
+        let state = CampaignHouse::new(battle, automated, |base| {
+            (f64::from(base) * f64::from(delay)) as u32
+        });
+        houses.rows.push(House {
+            name: name.to_ascii_uppercase(),
+            state,
+            plan: None,
+            needs: Default::default(),
+        });
+    }
+    // Catalog membership matters: flying infantry and jumpjet vehicles keep
+    // their own factories. Movement type alone cannot identify aircraft.
+    if let Some(rules) = rules {
+        for (section, class) in [
+            ("VehicleTypes", FactoryClass::Vehicle),
+            ("InfantryTypes", FactoryClass::Infantry),
+            ("AircraftTypes", FactoryClass::Aircraft),
+        ] {
+            for (index, (_, id)) in entries(rules, section).iter().enumerate() {
+                houses
+                    .catalog
+                    .entry(id.trim().to_ascii_uppercase())
+                    .or_insert((class, index));
+            }
+        }
+    }
+    houses
+}
+
+/// Invoked even when construction is disabled. The initial mission pass at
+/// tick zero only binds orders; the first completed object pass is frame zero.
+pub(super) fn advance(battle: &mut Battle, mission: &mut Mission, rules: Option<&Rules>) {
+    let Some(frame) = battle.tick_count().checked_sub(1) else {
+        return;
+    };
+    if mission.houses.rows.is_empty() || mission.houses.last_frame == Some(frame) {
+        return;
+    }
+    let mut houses = std::mem::take(&mut mission.houses);
+    if houses.last_frame.is_none() || houses.plan_count != mission.plans.len() {
+        houses.plan_count = mission.plans.len();
+        for (index, house) in houses.rows.iter_mut().enumerate() {
+            house.plan = mission
+                .plans
+                .iter()
+                .position(|plan| plan.owner == house.name);
+            if let Some(slot) = mission.production_house_slot(&house.name) {
+                if slot >= houses.by_slot.len() {
+                    houses.by_slot.resize(slot + 1, None);
+                }
+                houses.by_slot[slot].get_or_insert(index);
+            }
+        }
+    }
+    houses.last_frame = Some(frame);
+    houses.update(battle, mission, rules, frame);
+    mission.houses = houses;
+}
+
+impl Houses {
+    fn update(
+        &mut self,
+        battle: &mut Battle,
+        mission: &Mission,
+        rules: Option<&Rules>,
+        frame: u32,
+    ) {
+        let rows = mission.recruit_production_rows();
+        self.order.clear();
+        self.order.extend(0..rows.len());
+        let fill = rules
+            .and_then(|r| r.general.skirmish_ai.fill_earliest[self.difficulty])
+            .unwrap_or(100)
+            .clamp(0, 100) as u8;
+        for house in &mut self.rows {
+            for lane in &mut house.needs {
+                lane.clear();
+            }
+        }
+        if let Some(rules) = rules {
+            for (ri, &(slot, product, quantity)) in rows.iter().enumerate() {
+                let Some(&Some(index)) = self.by_slot.get(slot as usize) else {
+                    continue;
+                };
+                let house = &mut self.rows[index];
+                if quantity == 0 || house.state.next_strategy_frame().is_none() {
+                    continue;
+                }
+                let Some(name) = mission.recruit_type_name(product) else {
+                    continue;
+                };
+                let Some(&(class, _)) = self.catalog.get(name) else {
+                    continue;
+                };
+                let credits = house
+                    .plan
+                    .and_then(|i| mission.plans.get(i))
+                    .map_or(0, |p| p.credits);
+                if rules.get(name).is_none_or(|t| t.cost > credits) {
+                    continue;
+                }
+                let lane = &mut house.needs[class as usize];
+                if let Some(need) = lane.iter_mut().find(|n| n.product == product) {
+                    need.quantity = need.quantity.saturating_add(u32::from(quantity));
+                } else {
+                    let Ok(first_request) = u32::try_from(ri) else {
+                        continue;
+                    };
+                    lane.push(Need {
+                        product,
+                        quantity: u32::from(quantity),
+                        first_request,
+                    });
+                }
+            }
+        }
+        for house in &mut self.rows {
+            if house.state.next_strategy_frame().is_none() {
+                continue;
+            }
+            let credits = house
+                .plan
+                .and_then(|i| mission.plans.get(i))
+                .map_or(0, |p| p.credits);
+            for lane in &mut house.needs {
+                lane.sort_unstable_by_key(|need| {
+                    mission
+                        .recruit_type_name(need.product)
+                        .and_then(|id| self.catalog.get(id))
+                        .map(|(_, rank)| *rank)
+                });
+            }
+            let [vehicles, infantry, aircraft] = &house.needs;
+            house
+                .state
+                .advance(battle, frame, credits, fill, [vehicles, infantry, aircraft]);
+            // Keep other houses, factories, and script order intact. Existing
+            // funding, producer ownership and queue checks still decide admission.
+            for class in [
+                FactoryClass::Vehicle,
+                FactoryClass::Infantry,
+                FactoryClass::Aircraft,
+            ] {
+                let Some(pick) = house.state.choice(class) else {
+                    continue;
+                };
+                let lane = &house.needs[class as usize];
+                let first = lane.iter().map(|n| n.first_request).min();
+                let chosen = lane.iter().find(|n| n.product == pick);
+                if let (Some(first), Some(chosen)) = (first, chosen) {
+                    self.order
+                        .swap(first as usize, chosen.first_request as usize);
+                }
+            }
+        }
+    }
+
+    pub(super) fn production_row(&self, index: usize) -> usize {
+        self.order.get(index).copied().unwrap_or(index)
+    }
+
+    pub(super) fn started(&mut self, slot: u32, product: u32) {
+        if let Some(&Some(index)) = self.by_slot.get(slot as usize) {
+            self.rows[index].state.started(product);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn scene() -> Battle {
+        let mut battle = Battle::new(4, 4, vec![], vec![false; 16]);
+        battle.set_campaign(true);
+        battle.seed_scenario(3);
+        battle
+    }
+
+    #[test]
+    fn initial_reports_and_guard_precede_the_first_house_production_pass() {
+        use rera21_sim::battle::{KIND_TANK, Unit};
+
+        let map = MissionSections::from([
+            ("Basic".into(), vec![("Player".into(), "Side0".into())]),
+            (
+                "Houses".into(),
+                (0..13)
+                    .map(|i| (i.to_string(), format!("Side{i}")))
+                    .collect(),
+            ),
+        ]);
+        let units = (1..=6)
+            .map(|id| Unit {
+                id,
+                side: 0,
+                kind: KIND_TANK,
+                x: id as i32,
+                y: 2,
+                hp: 100,
+            })
+            .collect();
+        let mut b = Battle::new(8, 8, units, vec![false; 64]);
+        b.set_campaign(true);
+        b.seed_scenario(3);
+        let mut mission = Mission::new(&map);
+        let req = StartRequest {
+            campaign: true,
+            scenario: Some(map),
+            ..Default::default()
+        };
+        mission.houses = initialize(&mut b, &req);
+        b.initialize_reports(&[(2, 0), (4, 0), (5, 0), (6, 0), (1, 0), (3, 0)]);
+        assert_eq!(b.report_index(2, 65536), Some(55788));
+        assert_eq!(b.report_index(3, 65536), Some(40741));
+        b.scenario_ground_guard(2, 26);
+        b.tick();
+        advance(&mut b, &mut mission, None);
+        let due: Vec<_> = mission
+            .houses
+            .rows
+            .iter()
+            .filter_map(|h| h.state.next_strategy_frame())
+            .collect();
+        assert_eq!(
+            due,
+            [112, 108, 111, 108, 112, 112, 106, 112, 110, 106, 111, 109]
+        );
+        for _ in 0..8 {
+            b.tick();
+            advance(&mut b, &mut mission, None);
+        }
+        let later = CampaignHouse::new(&mut b, false, |span| span);
+        assert_eq!(later.first_attack_frame(), 1345);
+    }
+
+    #[test]
+    fn roster_is_independent_of_base_plans_and_uses_country_zero_when_absent() {
+        let map: MissionSections = serde_json::from_value(json!({
+            "Basic": [["Player", "Local"]],
+            "Houses": [["0", "Local"], ["1", "Other"], ["2", "Civil"],
+                       ["3", "Partner"], ["4", "Empty"]],
+            "Other": [["Country", "Civil"]],
+            "Partner": [["PlayerControl", "yes"]],
+            "AI": [["AttackDelay", "0.25"]]
+        }))
+        .unwrap();
+        let rules = serde_json::from_value(json!({
+            "Countries": [["0", "First"], ["1", "Civil"]],
+            "Civil": [["MultiplayPassive", "yes"]],
+            "AI": [["AttackDelay", "1.0"]]
+        }))
+        .unwrap();
+        let mut m = Mission::new(&map);
+        let mut b = scene();
+        let mut req = StartRequest {
+            scenario: Some(map),
+            rules: Some(rules),
+            ..Default::default()
+        };
+        assert!(initialize(&mut b, &req).rows.is_empty());
+        req.campaign = true;
+        m.houses = initialize(&mut b, &req);
+        let timers: Vec<_> = m
+            .houses
+            .rows
+            .iter()
+            .map(|h| h.state.first_attack_frame())
+            .collect();
+        assert_eq!(timers, [128, 441, 350, 169, 278]);
+        advance(&mut b, &mut m, None);
+        assert_eq!(m.houses.last_frame, None);
+        b.tick();
+        advance(&mut b, &mut m, None);
+        let due: Vec<_> = m
+            .houses
+            .rows
+            .iter()
+            .map(|h| h.state.next_strategy_frame())
+            .collect();
+        assert_eq!(due, [None, None, Some(108), None, Some(111)]);
+        assert!(m.plans.iter().all(|p| !p.enabled));
+        advance(&mut b, &mut m, None);
+        // The next constructor must see the same stream after a repeated visit.
+        let mut control = scene();
+        let mut other = Mission::new(req.scenario.as_ref().unwrap());
+        other.houses = initialize(&mut control, &req);
+        control.tick();
+        advance(&mut control, &mut other, None);
+        let next =
+            |b: &mut Battle| CampaignHouse::new(b, false, |ticks| ticks).first_attack_frame();
+        assert_eq!(next(&mut b), next(&mut control));
+    }
+
+    #[test]
+    fn factory_choice_reorders_live_team_demands_and_clears_on_acceptance() {
+        let map: MissionSections = serde_json::from_value(json!({
+            "Basic": [["Player", "Local"]],
+            "Houses": [["0", "Local"], ["1", "Remote"]],
+            "Remote": [["Credits", "50"]],
+            "ScriptTypes": [["0", "move"]],
+            "move": [["0", "42,2"]],
+            "TaskForces": [["0", "fill"]],
+            "fill": [["0", "1,Scout"], ["1", "3,Heavy"]],
+            "TeamTypes": [["0", "team"]],
+            "team": [["House", "Remote"], ["TaskForce", "fill"], ["Script", "move"], ["Full", "yes"]],
+            "Triggers": [["start", "Remote,<none>,training,0,1,1,1,0"]],
+            "Events": [["start", "1,8,0,0"]],
+            "Actions": [["start", "2,3,0,1,0,0,0,0,A,4,0,team,0,0,0,0,A"]]
+        })).unwrap();
+        let defs: MissionSections = serde_json::from_value(json!({
+            "General": [["FillEarliestTeamProbability", "100,0,100"]],
+            "VehicleTypes": [["0", "Scout"], ["1", "Heavy"]],
+            "Scout": [["Strength", "100"], ["Cost", "100"]],
+            "Heavy": [["Strength", "200"], ["Cost", "200"]]
+        }))
+        .unwrap();
+        let rules = Rules::new(&defs);
+        let mut m = Mission::new(&map);
+        let mut b = scene();
+        let req = StartRequest {
+            campaign: true,
+            scenario: Some(map),
+            rules: Some(defs),
+            ..Default::default()
+        };
+        m.houses = initialize(&mut b, &req);
+        m.advance(0);
+        m.tick_teams(&mut b);
+        assert_eq!(m.recruit_production_row_count(), 2);
+        b.tick();
+        advance(&mut b, &mut m, Some(&rules));
+        assert_eq!(m.houses.production_row(0), 1);
+        assert_eq!(m.houses.production_row(1), 0);
+        let (slot, product, _) = m.recruit_production_row(1).unwrap();
+        assert_eq!(
+            m.houses.rows[1].state.choice(FactoryClass::Vehicle),
+            Some(product)
+        );
+        m.houses.started(slot, product);
+        assert_eq!(m.houses.rows[1].state.choice(FactoryClass::Vehicle), None);
+    }
+}

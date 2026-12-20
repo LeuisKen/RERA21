@@ -150,6 +150,8 @@ pub struct Mission {
     effects: Vec<WorldEffect>,
     /// AI base plans from map house nodes; action 3 enables a non-player house plan.
     pub(crate) plans: Vec<BasePlan>,
+    /// Ordered campaign houses, including those without base nodes or a factory.
+    pub(crate) houses: crate::battle::houses::Houses,
     /// In-flight TaskForce fills (same-house factory); deducted from production needs.
     pub(crate) recruit_jobs: Vec<UnitProdJob>,
     /// Scratch `(type_idx, count)` while folding [`Self::recruit_jobs`] into recruit.run.
@@ -602,6 +604,7 @@ impl Mission {
             world,
             effects: Vec::new(),
             plans: construction::read_plans(&index),
+            houses: Default::default(),
             recruit_jobs: Vec::new(),
             recruit_under_scratch: Vec::new(),
             recruit_budget_scratch: Vec::new(),
@@ -755,6 +758,11 @@ impl Mission {
     /// House-ordered fill rows `(pop_slot, type_idx, count)` after the last recruit pass.
     pub(crate) fn recruit_production_rows(&self) -> &[(u32, u32, u16)] {
         self.recruits.production_rows()
+    }
+
+    /// House names from the campaign roster are already normalized.
+    pub(crate) fn production_house_slot(&self, name: &str) -> Option<usize> {
+        self.house_pop_index.get(name).copied()
     }
 
     /// Length of [`Self::recruit_production_rows`] — index walk without holding the slice.

@@ -87,28 +87,22 @@ impl Health {
         }
     }
 
-    /// Map-authored health byte `0..=256` → living HP.
-    ///
-    /// Matches UnitClass / AircraftClass / InfantryClass Read_INI: value `0`
-    /// places a living mobile object at 1 HP; near-full (`> strength - 3`) snaps
-    /// to full strength.
+    /// Mobile objects with zero authored health still enter play at one HP.
     pub fn from_map_health(authored: u16, maximum: u32) -> Self {
-        if maximum == 0 {
-            return Self {
-                current: 0,
-                maximum: 0,
-            };
+        let mut health = Self::building_from_map_health(authored, maximum);
+        if maximum > 0 {
+            health.current = health.current.max(1);
         }
-        let strength = maximum;
-        let scaled = (u32::from(authored).saturating_mul(strength)) / 256;
-        let hit = if scaled > strength.saturating_sub(3) {
-            strength
-        } else {
-            scaled.max(1)
-        };
+        health
+    }
+
+    /// A structure may start at zero. Truncate only after applying the actual
+    /// strength, then restore a deficit of at most two points to full health.
+    pub fn building_from_map_health(authored: u16, maximum: u32) -> Self {
+        let scaled = (u64::from(authored.min(256)) * u64::from(maximum) / 256) as u32;
         Self {
-            current: hit,
-            maximum: strength,
+            current: if maximum - scaled < 3 { maximum } else { scaled },
+            maximum,
         }
     }
 

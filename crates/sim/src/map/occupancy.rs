@@ -256,6 +256,13 @@ impl SubCellSlots {
         }
         None
     }
+
+    /// A terrain object leaves only the unmasked infantry quadrants.
+    pub fn pick_ground(&self, preferred: u8, object_mask: Option<u8>) -> Option<u8> {
+        let Some(mask) = object_mask else { return self.pick_free(preferred) };
+        core::iter::once(preferred).chain(INFANTRY_SUB_CELLS)
+            .find(|&s| (2..=4).contains(&s) && !OccupationBits::test(s, mask) && self.is_free(s))
+    }
 }
 
 /// Ground / air layer selector for dynamic occupancy.

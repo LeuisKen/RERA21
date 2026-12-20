@@ -1,8 +1,12 @@
 //! World animations from the mounted SHP files. Only a visible frame is
 //! decoded, and identical effects share the same cropped RGBA images.
+mod debris;
+mod falling;
 mod impacts;
 mod particles;
 mod rounds;
+mod smudges;
+mod wakes;
 
 use super::{
     Art, flag_yes, parse_seq, resolve_art_section, resolve_image_stem, resolve_rules_image,
@@ -10,6 +14,7 @@ use super::{
 };
 use crate::canvas::{Canvas, Image};
 use crate::library::Library;
+use crate::lighting::FrameLight;
 use crate::terrain::Terrain;
 use rera21_assets::{ini::Ini, pal::Palette, shp::Shp};
 use rera21_match::battle::{CombatVisual, CombatVisualKind};
@@ -23,19 +28,46 @@ struct Cel {
 
 struct Clip {
     name: String,
+    full_light: bool,
     bytes: Vec<u8>,
     palette: Palette,
     team: Option<[u8; 3]>,
     first: usize,
     rate: u32,
-    translucent: bool,
+    /// None uses a sequence fade. Fixed blends apply unchanged to every frame.
+    opacity: Option<u8>,
     bounds: Vec<[i32; 4]>,
     frames: Vec<OnceCell<Option<Cel>>>,
 }
 
+fn fixed_alpha(value: Option<&str>) -> u8 {
+    let translucency = value
+        .and_then(|v| v.trim().trim_end_matches('%').parse::<u16>().ok())
+        .unwrap_or(0)
+        .min(100);
+    ((100 - translucency) * 256 / 100).min(255) as u8
+}
+
+// Translucent animations fade in steps over the authored sequence.
+// The last two fifths share the faintest visible blend.
+fn frame_alpha(frame: usize, count: usize) -> u8 {
+    match frame.saturating_mul(5).saturating_sub(1) / count.max(1) {
+        0 => 255,
+        1 => 192,
+        2 => 128,
+        _ => 64,
+    }
+}
+
+fn steps_per_frame(rate: u32) -> u32 {
+    (900 / rate.max(1)).max(1)
+}
+
 impl Clip {
     fn index(&self, age: u32, looping: bool) -> Option<usize> {
-        let step = u64::from(age) * u64::from(self.rate) / 900;
+        // The animation clock reloads a whole-step timer for each cel.
+        // No fractional remainder carries into the next timer.
+        let step = u64::from(age / steps_per_frame(self.rate));
         let n = self.frames.len() as u64;
         if looping {
             Some((step % n) as usize)
@@ -48,12 +80,11 @@ impl Clip {
         let shp = Shp::parse(&self.bytes).ok()?;
         let f = shp.frame(self.first + frame).ok()?;
         let mut rgba = Vec::with_capacity(f.pixels.len() * 4);
+        let alpha = self.opacity.unwrap_or_else(|| frame_alpha(frame, self.frames.len()));
         for index in f.pixels {
             let mut color = self.palette.rgba(index, self.team);
-            if index == 0 {
-                color[3] = 0;
-            } else if self.translucent {
-                color[3] = 128;
+            if index != 0 {
+                color[3] = alpha;
             }
             rgba.extend_from_slice(&color);
         }
@@ -110,12 +141,21 @@ impl Clip {
         Some(Self {
             bounds,
             name: name.to_owned(),
+            // The alternate unit palette has a single shade. It remains at
+            // native brightness even for animations that sample ground light.
+            full_light: sequence.is_some()
+                || flag_yes(ini.get(name, "UseNormalLight"))
+                || flag_yes(ini.get(name, "AltPalette")),
             bytes,
             palette: pal,
             team,
             first,
             rate,
-            translucent: flag_yes(ini.get(name, "Translucent")),
+            opacity: if flag_yes(ini.get(name, "Translucent")) {
+                None
+            } else {
+                Some(fixed_alpha(ini.get(name, "Translucency")))
+            },
             frames: (0..count).map(|_| OnceCell::new()).collect(),
         })
     }
@@ -124,6 +164,44 @@ impl Clip {
 struct Playing {
     event: CombatVisual,
     clip: Rc<Clip>,
+    hold_first: bool,
+}
+
+impl Playing {
+    fn age(&self, now: u32) -> Option<u32> {
+        let elapsed = now.checked_sub(self.event.tick)?;
+        Some(elapsed.saturating_sub(u32::from(self.hold_first)))
+    }
+
+    fn paint(
+        &self,
+        c: &mut Canvas,
+        drawn: &mut Option<Vec<Drawn>>,
+        land: &Terrain,
+        cam: (i32, i32),
+        now: u32,
+        light: FrameLight<'_>,
+    ) -> bool {
+        let Some(age) = self.age(now) else {
+            return true;
+        };
+        let Some(frame) = self.clip.index(age, false) else {
+            return false;
+        };
+        let e = self.event;
+        let (wx, wy) = land.world_lifted(e.x, e.y, e.deck);
+        let (dx, dy) = center(e.footprint.0, e.footprint.1);
+        paint_at(
+            c,
+            drawn,
+            &self.clip,
+            e.target,
+            frame,
+            (556 + wx - cam.0 + dx, 480 + wy - cam.1 + dy),
+            Some((light, (e.x, e.y, land.z_at(e.x, e.y)))),
+        );
+        true
+    }
 }
 
 struct Drawn {
@@ -142,6 +220,18 @@ fn paint(
     frame: usize,
     x: i32,
     y: i32,
+) {
+    paint_at(canvas, drawn, clip, id, frame, (x, y), None);
+}
+
+fn paint_at(
+    canvas: &mut Canvas,
+    drawn: &mut Option<Vec<Drawn>>,
+    clip: &Rc<Clip>,
+    id: u32,
+    frame: usize,
+    (x, y): (i32, i32),
+    surface: Option<(FrameLight<'_>, (i32, i32, u8))>,
 ) {
     let Some(slot) = clip.frames.get(frame) else {
         return;
@@ -163,7 +253,9 @@ fn paint(
     {
         return;
     }
-    canvas.blit(&cel.image, left, top);
+    let gain = surface.filter(|_| !clip.full_light)
+        .map_or(4096, |(light, cell)| light.animation_gain(cell));
+    canvas.blit_animation(&cel.image, left, top, gain);
     let Some(drawn) = drawn else { return };
     drawn.push(Drawn {
         id,
@@ -176,10 +268,16 @@ fn paint(
 
 #[derive(Default)]
 pub(super) struct Effects {
+    debris: debris::Debris,
+    falling: Vec<falling::Loss>,
+    fall_shadow: OnceCell<super::CachedSprite>,
     bursts: impacts::Bursts,
     particles: particles::Clouds,
     rounds: rounds::Rounds,
+    smudges: HashMap<u16, Option<Cel>>,
+    wakes: wakes::Wakes,
     clips: HashMap<String, Option<Rc<Clip>>>,
+    vehicle_blasts: Vec<Playing>,
     active: Vec<Playing>,
     drawn: Option<Vec<Drawn>>,
     fire_points: HashMap<String, Vec<(i32, i32)>>,
@@ -250,10 +348,13 @@ impl Art {
     }
 
     pub(crate) fn expire_combat_effects(&mut self, now: u32) {
-        self.effects.active.retain(|playing| {
-            now.checked_sub(playing.event.tick)
-                .is_some_and(|age| playing.clip.index(age, false).is_some())
-        });
+        let keep = |p: &Playing| {
+            p.age(now)
+                .is_none_or(|age| p.clip.index(age, false).is_some())
+        };
+        self.effects.vehicle_blasts.retain(keep);
+        self.effects.active.retain(keep);
+        self.effects.wakes.expire(now);
         self.expire_strikes(now);
     }
 
@@ -277,15 +378,17 @@ impl Art {
         if let Some(cached) = self.effects.clips.get(key) {
             return cached.clone();
         }
-        let palette = if key.eq_ignore_ascii_case("BOMBCURS") {
-            "mousepal.pal"
+        let palette = if flag_yes(self.art_ini.get(key, "AltPalette")) {
+            self.palette.clone()
         } else {
-            "anim.pal"
+            let name = if key.eq_ignore_ascii_case("BOMBCURS") {
+                "mousepal.pal"
+            } else {
+                "anim.pal"
+            };
+            lib.read(name).ok().and_then(|p| Palette::parse(&p).ok())
         };
-        let clip = lib
-            .read(palette)
-            .ok()
-            .and_then(|p| Palette::parse(&p).ok())
+        let clip = palette
             .and_then(|p| Clip::load(lib, &self.art_ini, key, p, None))
             .map(Rc::new);
         self.effects.clips.insert(key.to_owned(), clip.clone());
@@ -319,9 +422,36 @@ impl Art {
         clip
     }
 
+    #[cfg(test)]
     pub(crate) fn note_combat(&mut self, lib: &Library, event: CombatVisual, tid: Option<&str>) {
+        self.note_combat_effect(lib, event, tid, None, None);
+    }
+
+    pub(crate) fn note_combat_effect(
+        &mut self,
+        lib: &Library,
+        event: CombatVisual,
+        tid: Option<&str>,
+        loss: Option<&rera21_match::battle::debris::Loss>,
+        land: Option<&Terrain>,
+    ) {
         let clip = match event.kind {
+            CombatVisualKind::AirborneInfantryDeath(fall) => {
+                if let Some(land) = land {
+                    self.note_air_loss_blast(lib, event, land, fall);
+                }
+                if let Some(tid) = tid {
+                    self.note_fall(lib, event, tid, fall);
+                }
+                return;
+            }
             CombatVisualKind::ChargeBlast => tid.and_then(|name| self.clip(lib, name)),
+            CombatVisualKind::VehicleDeath => {
+                tid.and_then(|id| match loss {
+                    Some(plan) => self.vehicle_loss_prepared(lib, event, id, plan),
+                    None => self.vehicle_loss(lib, event, id),
+                })
+            }
             CombatVisualKind::InfantryDeath(code @ (1 | 2)) => {
                 tid.and_then(|id| self.infantry_end(lib, id, event.side, code))
             }
@@ -333,7 +463,24 @@ impl Art {
             }
         };
         if let Some(clip) = clip {
-            self.effects.active.push(Playing { event, clip });
+            if event.kind == CombatVisualKind::VehicleDeath {
+                // The explosion is visible on the next presentation even
+                // when its first visit was deferred by a removed slot.
+                self.effects.vehicle_blasts.push(Playing {
+                    event: CombatVisual {
+                        tick: event.tick.saturating_add(1),
+                        ..event
+                    },
+                    clip,
+                    hold_first: loss.is_some_and(|l| l.deferred_explosion),
+                });
+            } else {
+                self.effects.active.push(Playing {
+                    event,
+                    clip,
+                    hold_first: false,
+                });
+            }
         }
     }
 
@@ -343,29 +490,19 @@ impl Art {
         land: &Terrain,
         cam: (i32, i32),
         now: u32,
+        light: FrameLight<'_>,
     ) {
+        // A lethal hit creates the vehicle explosion before its own contact
+        // animation. Preserve that overlap without moving other death effects.
         let fx = &mut self.effects;
-        fx.active.retain(|playing| {
-            let e = playing.event;
-            let Some(age) = now.checked_sub(e.tick) else {
-                return false;
-            };
-            let Some(frame) = playing.clip.index(age, false) else {
-                return false;
-            };
-            let (wx, wy) = land.world_lifted(e.x, e.y, e.deck);
-            let (dx, dy) = center(e.footprint.0, e.footprint.1);
-            paint(
-                c,
-                &mut fx.drawn,
-                &playing.clip,
-                e.target,
-                frame,
-                556 + wx - cam.0 + dx,
-                480 + wy - cam.1 + dy,
-            );
-            true
-        });
+        fx.vehicle_blasts
+            .retain(|p| p.paint(c, &mut fx.drawn, land, cam, now, light));
+        self.paint_impacts(c, cam, now, light);
+        let fx = &mut self.effects;
+        fx.falling
+            .retain_mut(|loss| loss.paint(c, &mut fx.drawn, land, cam, now));
+        fx.active
+            .retain(|p| p.paint(c, &mut fx.drawn, land, cam, now, light));
     }
 
     pub(crate) fn paint_charge(
@@ -450,6 +587,35 @@ impl Art {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a local game data directory in RERA21_ASSETS"]
+    fn mounted_animation_uses_the_declared_palette_and_shading() {
+        let root = std::path::PathBuf::from(std::env::var_os("RERA21_ASSETS").unwrap());
+        let lib = Library::open(&[root], "yuri").unwrap();
+        let rules = crate::art::load_ini_chain(&lib, lib.rules_ini_names());
+        let mut art = Art::new(&lib, "yuri", "urban", rules);
+        let cloud = art.clip(&lib, "WCCLOUD1").unwrap();
+        assert_eq!(&cloud.palette, art.palette.as_ref().unwrap());
+        assert!(cloud.full_light);
+        let explosion = art.clip(&lib, "TWLT070").unwrap();
+        assert!(explosion.full_light);
+        let wake = art.clip(&lib, "WAKE1").unwrap();
+        assert!(!wake.full_light);
+        assert_eq!(wake.palette, Palette::parse(&lib.read("anim.pal").unwrap()).unwrap());
+    }
+
+    #[test]
+    fn translucent_sequences_keep_the_initial_flash_then_fade_in_quarters() {
+        assert_eq!([None, Some("25"), Some("50%"), Some("75")].map(fixed_alpha), [255, 192, 128, 64]);
+        assert_eq!([0, 1, 2, 3].map(|f| frame_alpha(f, 4)), [255, 192, 128, 64]);
+        for (count, changes) in [(15, [4, 7, 10]), (21, [5, 9, 13]), (26, [6, 11, 16])] {
+            let steps: Vec<_> = (1..count)
+                .filter(|&i| frame_alpha(i - 1, count) != frame_alpha(i, count))
+                .collect();
+            assert_eq!(steps, changes);
+        }
+    }
 
     #[test]
     fn clock_uses_six_pairs_and_global_flicker() {

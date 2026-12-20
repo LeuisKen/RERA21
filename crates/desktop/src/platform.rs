@@ -16,6 +16,7 @@ use winit::window::{Window, WindowId};
 use crate::canvas::Canvas;
 use crate::config::Config;
 use crate::game::Game;
+use crate::menu::font::Overlay;
 use crate::present::{CONTENT_HEIGHT, CONTENT_WIDTH, Presenter, logical};
 
 // Pace the surface independently. A simulation wake does not imply a repaint.
@@ -30,21 +31,20 @@ pub fn run(cfg: Config) -> Result<(), String> {
         None => Vec::new(),
     };
 
-    let fixed_step = script.iter().any(|e| matches!(e.kind, ScriptKind::FixedStep));
+    let offscreen = cfg.offscreen;
+    let fixed_step = offscreen || script.iter().any(|e| matches!(e.kind, ScriptKind::FixedStep));
     if fixed_step && frames_limit.is_none() {
         return Err("fixed-step requires --frames".into());
     }
     // Mid-run captures activate only with `--frames` + `--script` + `--snapshot`.
-    let capture_frames = plan_capture_frames(&script, frames_limit.is_some(), snapshot.is_some())?;
+    let capture_frames = plan_capture_frames(&script, frames_limit.is_some(), snapshot.is_some());
 
     let game = Game::new(cfg)?;
-    let event_loop = EventLoop::new().map_err(|e| format!("event loop: {e}"))?;
-    event_loop.set_control_flow(ControlFlow::Wait);
 
     // Only `--frames` measurement keeps wall samples; capacity is the bound.
     let frame_ms = match frames_limit {
-        Some(n) => Vec::with_capacity(n as usize),
-        None => Vec::new(),
+        Some(n) if !offscreen => Vec::with_capacity(n as usize),
+        _ => Vec::new(),
     };
 
     let mut app = App {
@@ -52,6 +52,7 @@ pub fn run(cfg: Config) -> Result<(), String> {
         canvas: Canvas::new(),
         window: None,
         presenter: None,
+        offscreen: offscreen.then(|| Overlay::new(CONTENT_WIDTH, CONTENT_HEIGHT)),
         surface_w: CONTENT_WIDTH,
         surface_h: CONTENT_HEIGHT,
         measure_size: PhysicalSize::new(CONTENT_WIDTH, CONTENT_HEIGHT),
@@ -86,9 +87,19 @@ pub fn run(cfg: Config) -> Result<(), String> {
         finished: false,
     };
 
-    event_loop
-        .run_app(&mut app)
-        .map_err(|e| format!("event loop: {e}"))?;
+    // Creating the native event loop alone can activate the application.
+    // Scripted captures need neither a window nor a GPU surface.
+    if offscreen {
+        while !app.finished {
+            app.render_frame()?;
+        }
+    } else {
+        let event_loop = EventLoop::new().map_err(|e| format!("event loop: {e}"))?;
+        event_loop.set_control_flow(ControlFlow::Wait);
+        event_loop
+            .run_app(&mut app)
+            .map_err(|e| format!("event loop: {e}"))?;
+    }
 
     if let Some(err) = app.fatal {
         return Err(err);
@@ -125,6 +136,7 @@ struct App {
     canvas: Canvas,
     window: Option<Arc<Window>>,
     presenter: Option<Presenter>,
+    offscreen: Option<Overlay>,
     surface_w: u32,
     surface_h: u32,
     measure_size: PhysicalSize<u32>,
@@ -193,7 +205,7 @@ impl App {
         event_loop.exit();
     }
 
-    fn finish_frames(&mut self, event_loop: &ActiveEventLoop) {
+    fn finish_frames(&mut self) {
         if self.finished {
             return;
         }
@@ -202,6 +214,10 @@ impl App {
             if let Err(err) = self.write_canvas(&path) {
                 self.fatal = Some(err);
             }
+        }
+        if self.offscreen.is_some() {
+            println!("offscreen frames={} tick={}", self.presented, self.game.tick());
+            return;
         }
         if !self.move_submit_ms.is_empty() {
             println!(
@@ -234,7 +250,6 @@ impl App {
             self.game.tick(),
             &self.frame_ms,
         );
-        event_loop.exit();
     }
 
     /// `--frames` measurement / scripted acceptance: keep wall time even unfocused.
@@ -338,7 +353,12 @@ impl App {
                 }
                 ScriptKind::Resize(size) => {
                     self.measure_size = size;
-                    if let Some(actual) = self.window.as_ref().and_then(|w| w.request_inner_size(size)) {
+                    if let Some(overlay) = self.offscreen.as_mut() {
+                        if let Some((_, _, w, h)) = crate::present::fit(size.width, size.height) {
+                            *overlay = Overlay::new(w.max(1), h.max(1));
+                            self.resize_surface(size);
+                        }
+                    } else if let Some(actual) = self.window.as_ref().and_then(|w| w.request_inner_size(size)) {
                         self.resize_surface(actual);
                     }
                 }
@@ -383,19 +403,26 @@ impl App {
         next
     }
 
-    fn render_frame(&mut self, event_loop: &ActiveEventLoop) {
+    fn render_frame(&mut self) -> Result<(), String> {
         if self.finished {
-            return;
+            return Ok(());
         }
         if let Some(limit) = self.frames_limit {
             if self.presented >= limit {
-                self.finish_frames(event_loop);
-                return;
+                self.finish_frames();
+                return Ok(());
             }
         }
 
         let now = Instant::now();
-        let wall_ms = now.duration_since(self.last_frame).as_secs_f64() * 1000.0;
+        let wall_ms = if self.offscreen.is_some() {
+            // PNG encoding and background scheduling must not advance the
+            // power meter, tooltip delays or other HUD animation timers.
+            self.game.set_capture_time(self.started + PAINT_PERIOD * self.presented);
+            PAINT_PERIOD.as_secs_f64() * 1000.0
+        } else {
+            now.duration_since(self.last_frame).as_secs_f64() * 1000.0
+        };
         // Normal play: focus lost freezes the clock (no catch-up on resume).
         // `--frames` measurement: always advance by real wall time.
         let dt_ms = frame_delta_ms(self.focused, self.measuring(), wall_ms);
@@ -425,7 +452,7 @@ impl App {
             held("ArrowRight") - held("ArrowLeft"),
             held("ArrowDown") - held("ArrowUp"),
         ));
-        let input_done = self.measuring().then(Instant::now);
+        let input_done = (self.measuring() && self.offscreen.is_none()).then(Instant::now);
         self.canvas.labels.begin();
         let after_submit = self.game.frame(dt_ms, &mut self.canvas);
         let pos = if self.script.is_empty() {
@@ -435,27 +462,26 @@ impl App {
         self.set_cursor_hidden(painted && self.live_input());
 
         let submit = input_done.map(|_| Instant::now());
-        let Some(presenter) = self.presenter.as_mut() else {
-            return;
-        };
-        if let Err(err) = presenter.present(&self.canvas) {
-            self.fail(event_loop, err);
-            return;
+        if let Some(overlay) = self.offscreen.as_mut() {
+            overlay.update(&self.canvas.labels);
+        } else if let Some(presenter) = self.presenter.as_mut() {
+            presenter.present(&self.canvas)?;
+        } else {
+            return Ok(());
         }
 
         let submitted = submit.map(|_| Instant::now());
         // Optional mid-run PNG: same canvas as this present, never the final path.
-        if let Err(err) = self.write_capture_if_needed() {
-            self.fail(event_loop, err);
-            return;
-        }
+        self.write_capture_if_needed()?;
 
         // Frame-indexed capture is opt-in. All other simulations advance
         // independently in the event pump, including timed measurements.
         let during_paint = std::mem::take(&mut self.sim_elapsed);
         if let Some(frame) = after_submit {
             if frame.new_move {
-                if let Some(end) = submitted {
+                if self.offscreen.is_some() {
+                    self.game.drain_move_inputs(|_| {});
+                } else if let Some(end) = submitted {
                     // A later input can already be queued when this order first appears.
                     self.game.drain_move_inputs(|release| {
                         self.move_submit_ms.push(end.duration_since(release).as_secs_f64() * 1000.0);
@@ -497,21 +523,14 @@ impl App {
         }
         self.presented = self.presented.saturating_add(1);
 
-        if self.game.quit {
-            if self.frames_limit.is_some() {
-                self.finish_frames(event_loop);
-            } else {
-                self.finished = true;
-                event_loop.exit();
-            }
-            return;
-        }
-
         if let Some(limit) = self.frames_limit {
-            if self.presented >= limit {
-                self.finish_frames(event_loop);
+            if self.game.quit || self.presented >= limit {
+                self.finish_frames();
             }
+        } else if self.game.quit {
+            self.finished = true;
         }
+        Ok(())
     }
 
     fn set_cursor_hidden(&mut self, hidden: bool) {
@@ -624,7 +643,9 @@ impl App {
     }
 
     fn write_canvas(&self, path: &Path) -> Result<(), String> {
-        if let Some(presenter) = &self.presenter {
+        if let Some(overlay) = &self.offscreen {
+            write_png(path, &overlay.capture(&self.canvas))
+        } else if let Some(presenter) = &self.presenter {
             write_png(path, &presenter.capture(&self.canvas))
         } else {
             write_png(path, &self.canvas)
@@ -778,7 +799,11 @@ impl ApplicationHandler for App {
                 if let Some(window) = self.window.as_ref() {
                     window.pre_present_notify();
                 }
-                self.render_frame(event_loop);
+                if let Err(err) = self.render_frame() {
+                    self.fail(event_loop, err);
+                } else if self.finished {
+                    event_loop.exit();
+                }
             }
             _ => {}
         }
@@ -944,30 +969,19 @@ fn capture_frame_path(snapshot: &Path, frame: u32) -> PathBuf {
 }
 
 /// Unique capture frames when `--frames`/`--script`/`--snapshot` are all set; else empty.
-/// Fixed frames merge. Each effect trigger reserves one additional PNG.
+/// Only explicit frame requests are scheduled here. Effect triggers are
+/// resolved as clips are drawn. Each capture is written before the next frame.
 fn plan_capture_frames(
     script: &[ScriptEvent],
     has_frames: bool,
     has_snapshot: bool,
-) -> Result<HashSet<u32>, String> {
+) -> HashSet<u32> {
     if !has_frames || !has_snapshot {
-        return Ok(HashSet::new());
+        return HashSet::new();
     }
-    let mut frames = HashSet::new();
-    let mut triggers = 0;
-    for event in script {
-        match event.kind {
-            ScriptKind::Capture => {
-                frames.insert(event.frame);
-            }
-            ScriptKind::CaptureEffect(..) => triggers += 1,
-            _ => continue,
-        }
-        if frames.len() + triggers > 32 {
-            return Err("capture allows at most 32 frames".into());
-        }
-    }
-    Ok(frames)
+    script.iter()
+        .filter_map(|event| matches!(event.kind, ScriptKind::Capture).then_some(event.frame))
+        .collect()
 }
 
 /// Wall delta applied to the sim: measuring runs ignore focus; normal play freezes.
@@ -1274,17 +1288,17 @@ mod tests {
     }
 
     #[test]
-    fn capture_effect_needs_a_clip_frame_and_shares_the_png_budget() {
+    fn capture_effect_requires_a_clip_and_does_not_limit_fixed_frames() {
         let mut script = parse_script("2 capture-effect BURST 4\n").unwrap();
         assert_eq!(script[0].kind, ScriptKind::CaptureEffect("BURST".into(), 4));
         assert!(parse_script("0 capture-effect BURST").is_err());
         assert!(parse_script("0 capture-effect BURST 0 file.png").is_err());
-        assert!(plan_capture_frames(&script, true, true).unwrap().is_empty());
+        assert!(plan_capture_frames(&script, true, true).is_empty());
         for frame in 0..32 {
             script.push(ScriptEvent { frame, kind: ScriptKind::Capture });
         }
-        assert!(plan_capture_frames(&script, true, true).is_err());
-        assert!(plan_capture_frames(&script, false, true).unwrap().is_empty());
+        assert_eq!(plan_capture_frames(&script, true, true).len(), 32);
+        assert!(plan_capture_frames(&script, false, true).is_empty());
     }
 
     #[test]
@@ -1311,37 +1325,17 @@ mod tests {
     }
 
     #[test]
-    fn plan_capture_merges_duplicates_caps_at_32_and_needs_flags() {
-        let script = parse_script("1 capture\n1 capture\n2 capture\n").unwrap();
-        let planned = plan_capture_frames(&script, true, true).unwrap();
-        assert_eq!(planned.len(), 2);
-        assert!(planned.contains(&1));
-        assert!(planned.contains(&2));
-        assert!(
-            plan_capture_frames(&script, false, true)
-                .unwrap()
-                .is_empty()
-        );
-        assert!(
-            plan_capture_frames(&script, true, false)
-                .unwrap()
-                .is_empty()
-        );
-
-        let mut many = String::new();
-        for frame in 0..33u32 {
-            many.push_str(&format!("{frame} capture\n"));
+    fn plan_capture_merges_duplicates_and_supports_a_whole_return_flight() {
+        let mut text = String::from("1 capture\n2 capture\n");
+        for frame in 0..320u32 {
+            text.push_str(&format!("{frame} capture\n"));
         }
-        let too_many = parse_script(&many).unwrap();
-        assert!(plan_capture_frames(&too_many, true, true).is_err());
-        let ok32 = parse_script(
-            &(0..32u32)
-                .map(|f| format!("{f} capture"))
-                .collect::<Vec<_>>()
-                .join("\n"),
-        )
-        .unwrap();
-        assert_eq!(plan_capture_frames(&ok32, true, true).unwrap().len(), 32);
+        let script = parse_script(&text).unwrap();
+        let planned = plan_capture_frames(&script, true, true);
+        assert_eq!(planned.len(), 320);
+        assert!((0..320).all(|frame| planned.contains(&frame)));
+        assert!(plan_capture_frames(&script, false, true).is_empty());
+        assert!(plan_capture_frames(&script, true, false).is_empty());
     }
 
     #[test]

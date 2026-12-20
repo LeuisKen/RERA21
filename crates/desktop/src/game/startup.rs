@@ -190,6 +190,15 @@ pub(super) fn load_decor(lib: &Library, cfg: &Config, land: &Terrain, map_ini: &
     Decor::load(lib, &cfg.profile, land, map_ini)
 }
 
+/// A mission's local house has its own remap, independent of skirmish seats.
+fn player_remap(map: &Ini) -> Option<u8> {
+    let player = map.get("Basic", "Player")?.trim();
+    let color = map.get(player, "Color")?.trim();
+    crate::art::HOUSE_COLORS.iter()
+        .position(|name| name.eq_ignore_ascii_case(color))
+        .map(|i| i as u8)
+}
+
 /// Art, map lighting, fog, motion, HUD, and bottom bar.
 pub(super) fn load_art_hud(
     lib: &Library,
@@ -197,10 +206,14 @@ pub(super) fn load_art_hud(
     land: &Terrain,
     state: &BattleResponse,
     session: &BattleSession,
+    map: &Ini,
     hud_rules: Ini,
     initial_facings: HashMap<u32, u8>,
 ) -> ArtHudBundle {
     let mut art = Art::new(lib, &cfg.profile, &land.map.theater, hud_rules.clone());
+    if let BattleResponse::State { units, tick, .. } = state {
+        art.update_damage_particles(lib, units, *tick);
+    }
     if cfg.frames.is_some() {
         art.enable_effect_report();
     }
@@ -213,7 +226,15 @@ pub(super) fn load_art_hud(
     // Sidebar chrome / cameo sort follow the opening local faction (same as mount_side).
     hud.set_side(cfg.faction);
     hud.load_assets(lib, hud_rules);
-    if !cfg.campaign {
+    if cfg.campaign {
+        if let Some(index) = player_remap(map) {
+            let mut colors = [None; 10];
+            colors[0] = Some(index);
+            art.set_player_color(index);
+            art.set_seat_colors(colors);
+            hud.set_seat_colors(colors);
+        }
+    } else {
         let colors = cfg.setup.resolved_colors();
         art.set_seat_colors(colors);
         hud.set_seat_colors(colors);
@@ -241,7 +262,7 @@ pub(super) fn prepare_sync(lib: &mut Library, cfg: &Config) -> Result<Parts, Str
         input,
         hud,
         bar,
-    } = load_art_hud(lib, cfg, &land, &state, &session, hud_rules, initial_facings);
+    } = load_art_hud(lib, cfg, &land, &state, &session, &map_ini, hud_rules, initial_facings);
     Ok(Parts {
         land,
         session,
@@ -328,7 +349,8 @@ pub(super) fn advance(
             let initial_facings = std::mem::take(&mut startup.initial_facings);
             let session = startup.session.as_ref().ok_or("startup missing session")?;
             let hud_rules = startup.hud_rules.take().ok_or("startup missing sidebar rules")?;
-            let bundle = load_art_hud(lib, cfg, land, state, session, hud_rules, initial_facings);
+            let map = startup.map_ini.as_ref().ok_or("startup missing map")?;
+            let bundle = load_art_hud(lib, cfg, land, state, session, map, hud_rules, initial_facings);
             startup.art = Some(bundle.art);
             startup.fog = Some(bundle.fog);
             startup.motion = Some(bundle.motion);
@@ -351,6 +373,15 @@ pub(super) fn advance(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn campaign_remap_follows_local_house() {
+        let map = super::Ini::parse(
+            b"[Basic]\nPlayer=BlueTeam\n[Other]\nColor=DarkRed\n[BlueTeam]\nColor=Green\n",
+        ).unwrap();
+        assert_eq!(super::player_remap(&map), Some(2));
+        assert_eq!(super::player_remap(&super::Ini::default()), None);
+    }
+
     use super::*;
 
     #[test]

@@ -8,6 +8,8 @@
 //! skipped (never invented); load never panics.
 
 mod alpha;
+mod bridges;
+pub(crate) use bridges::Decks;
 mod lighting;
 
 use crate::canvas::{Canvas, Image};
@@ -23,7 +25,7 @@ use lighting::{
 use rera21_assets::ini::Ini;
 use rera21_assets::pal::Palette;
 use rera21_assets::shp::Shp;
-use rera21_match::battle::{BattleResponse, UnitDto};
+use rera21_match::battle::{BattleResponse, BattleSession, UnitDto};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
@@ -92,8 +94,32 @@ struct ObjectArt {
     foundation: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Anchor {
+    Center(i32),
+    Overlay,
+    Foundation,
+}
+
+impl Anchor {
+    fn terrain(spawns_ore: bool) -> Self {
+        Self::Center(if spawns_ore { -16 } else { 0 })
+    }
+
+    fn top(self, y: i32, height: i32) -> i32 {
+        match self {
+            // Both the body and its shadow use the untrimmed canvas.
+            Self::Center(offset) => y + offset - height / 2,
+            Self::Overlay => y - (height * 3 + 2) / 4,
+            Self::Foundation => y - BUILDING_TOP_DY - height / 2,
+        }
+    }
+}
+
 struct DrawItem {
-    /// Fractional cell for projection (bridge / foundation centers).
+    /// Original overlay id for a dynamic bridge section.
+    bridge: Option<u8>,
+    /// Fractional cell for projection (foundation centers).
     rx: f64,
     ry: f64,
     /// Integer cell for depleted checks and bucket keys.
@@ -101,8 +127,7 @@ struct DrawItem {
     cell_ry: i32,
     depth: f64,
     shadow_start: usize,
-    /// 0.5 low bridge, 0.75 default HUD lift (ignored when `building_anchor`).
-    anchor_y: f64,
+    anchor: Anchor,
     ore: bool,
     /// Cleared by `apply_ore_update(..., None)`; ignored when not ore.
     ore_gone: bool,
@@ -114,8 +139,6 @@ struct DrawItem {
     shadow: usize,
     /// Indices into `Decor::anim_layers` (Idle/Active…); empty = static body only.
     anims: Vec<usize>,
-    /// Building-style center anchor at diamond top (body + looping layers).
-    building_anchor: bool,
     /// Theater lighting sample mode for body + looping layers (unless layer opts out).
     light: crate::lighting::Mode,
     /// Added to `land.z_at` when sampling FrameLight (high-bridge deck only).
@@ -151,6 +174,7 @@ pub struct Decor {
     items: Vec<DrawItem>,
     buckets: HashMap<(i32, i32), Vec<usize>>,
     frames: Vec<Image>,
+    bridges: bridges::Sheets,
     /// Shared ore/gem body frame ids; cells store an index into this table.
     ore_sheets: Vec<Vec<usize>>,
     /// Looping Idle/Active layers referenced by `DrawItem::anims`.
@@ -169,6 +193,11 @@ pub struct Decor {
 }
 
 impl Decor {
+    /// Align the depth buffer with the playfield before the first scroll.
+    pub(crate) fn set_depth_origin(&mut self, viewport_top: i32) {
+        self.bridges.depth_origin = viewport_top;
+    }
+
     /// Resolve OverlayTypes / Terrain / neutral Structures into cached frames.
     /// Soft-fails on missing theater, palette, or SHP — never panics or invents art.
     pub fn load(lib: &Library, profile: &str, land: &Terrain, ini: &Ini) -> Self {
@@ -208,6 +237,10 @@ impl Decor {
         let mut ore_sheets: Vec<Vec<usize>> = Vec::new();
         let mut ore_sheet_keys: HashMap<String, usize> = HashMap::new();
 
+        let bridges = bridges::Sheets::load(
+            lib, land, &overlay_names, &rules, &art_ini, theater, &mut palettes,
+            &mut shp_cache, &mut frame_index, &mut frames,
+        );
         for overlay in &land.map.overlays {
             let rx = overlay.rx;
             let ry = overlay.ry;
@@ -219,77 +252,27 @@ impl Decor {
             }
 
             if is_low_bridge(id) || is_high_bridge(id) {
-                let type_name = overlay_names.get(&id).cloned().unwrap_or_default();
-                if type_name.is_empty() {
-                    continue;
-                }
-                let rules_fields = section_map(&rules, &type_name);
-                let art = resolve_object_art(&art_ini, &type_name, Kind::Overlay, &rules_fields);
-                let foundation = foundation_for_bridge(id, &art.foundation);
-                let low = is_low_bridge(id);
-                if !should_draw_bridge_piece(id, data) {
-                    continue;
-                }
-                let Some(shp) = resolve_shp(lib, &art, theater) else {
+                let Some(frame) = bridges.lookup(rx, ry, u16::from(overlay.id), overlay.data, true) else {
                     continue;
                 };
-                let pal_name = resolve_palette_name(
-                    theater,
-                    &unit_pal_name,
-                    &art,
-                    &rules_fields,
-                    Kind::Overlay,
-                );
-                let Some(pal) = cached_palette(lib, &pal_name, &mut palettes) else {
-                    continue;
-                };
-                let frame = if low { 1 } else { data.max(0) as usize };
-                let shadow_hint: i32 = if low { 0 } else { -1 };
-                let (body, shadow, shadow_start) = warm_item(
-                    lib,
-                    &shp,
-                    frame,
-                    shadow_hint,
-                    None,
-                    art.has_shadow,
-                    &pal_name,
-                    pal,
-                    &mut shp_cache,
-                    &mut frame_index,
-                    &mut frames,
-                );
-                if body == usize::MAX {
-                    continue;
-                }
-                let (frx, fry) = if low {
-                    (f64::from(rx), f64::from(ry))
-                } else {
-                    (
-                        f64::from(rx) + f64::from(foundation.0 - 1) * 0.5,
-                        f64::from(ry) + f64::from(foundation.1 - 1) * 0.5,
-                    )
-                };
+                let high = is_high_bridge(id);
                 items.push(DrawItem {
-                    rx: frx,
-                    ry: fry,
+                    bridge: Some(overlay.id),
+                    rx: f64::from(rx),
+                    ry: f64::from(ry),
                     cell_rx: rx,
                     cell_ry: ry,
-                    depth: f64::from(rx + ry) + if is_high_bridge(id) { 0.5 } else { 0.25 },
-                    shadow_start,
-                    anchor_y: if low { 0.5 } else { 0.75 },
+                    depth: f64::from(rx + ry) + if high { 0.5 } else { 0.25 },
+                    shadow_start: frame.shadow_start,
+                    anchor: Anchor::Center(bridges::origin_y(id)),
                     ore: false,
                     ore_gone: false,
                     ore_sheet: usize::MAX,
-                    body,
-                    shadow,
+                    body: frame.body,
+                    shadow: frame.shadow,
                     anims: Vec::new(),
-                    building_anchor: false,
-                    light: light_mode_for(&art, &rules_fields, Kind::Overlay),
-                    deck_elev: if is_high_bridge(id) {
-                        HIGH_BRIDGE_DECK_ELEV
-                    } else {
-                        0
-                    },
+                    light: crate::lighting::Mode::Full,
+                    deck_elev: if high { HIGH_BRIDGE_DECK_ELEV } else { 0 },
                 });
                 continue;
             }
@@ -380,6 +363,7 @@ impl Decor {
                 continue;
             }
             items.push(DrawItem {
+                bridge: None,
                 rx: f64::from(rx),
                 ry: f64::from(ry),
                 cell_rx: rx,
@@ -393,14 +377,13 @@ impl Decor {
                         0.05
                     },
                 shadow_start,
-                anchor_y: 0.75,
+                anchor: Anchor::Overlay,
                 ore: is_ore_cell,
                 ore_gone: false,
                 ore_sheet,
                 body,
                 shadow,
                 anims: Vec::new(),
-                building_anchor: false,
                 light: light_mode_for(&art, &art_rules, Kind::Overlay),
                 deck_elev: 0,
             });
@@ -421,12 +404,12 @@ impl Decor {
                     continue;
                 }
                 let rules_fields = rules_for_placed_type(&rules, ini, type_name);
+                let spawns_ore = flag_yes(lighting::rules_get(&rules_fields, "SpawnsTiberium"));
                 // AlphaImage is independent of body art — warm even when SHP body is missing.
                 if let Some(frame) =
                     warm_alpha_image(lib, theater, &rules_fields, &mut alphas, &mut shp_cache)
                 {
-                    let at_ground = flag_yes(lighting::rules_get(&rules_fields, "SpawnsTiberium"));
-                    alphas.push_frame(frame, f64::from(rx), f64::from(ry), at_ground);
+                    alphas.push_frame(frame, f64::from(rx), f64::from(ry), spawns_ore);
                 }
                 let art = resolve_object_art(&art_ini, type_name, Kind::Terrain, &rules_fields);
                 let Some(shp) = resolve_shp(lib, &art, theater) else {
@@ -460,20 +443,20 @@ impl Decor {
                     continue;
                 }
                 items.push(DrawItem {
+                    bridge: None,
                     rx: f64::from(rx),
                     ry: f64::from(ry),
                     cell_rx: rx,
                     cell_ry: ry,
                     depth: f64::from(rx + ry) + 0.3,
                     shadow_start,
-                    anchor_y: 0.75,
+                    anchor: Anchor::terrain(spawns_ore),
                     ore: false,
                     ore_gone: false,
                     ore_sheet: usize::MAX,
                     body,
                     shadow,
                     anims: Vec::new(),
-                    building_anchor: false,
                     light: light_mode_for(&art, &rules_fields, Kind::Terrain),
                     deck_elev: 0,
                 });
@@ -624,22 +607,21 @@ impl Decor {
                     &mut frames,
                     &mut anim_layers,
                 );
-                let building_anchor = !anims.is_empty();
                 items.push(DrawItem {
+                    bridge: None,
                     rx: frx,
                     ry: fry,
                     cell_rx: rx,
                     cell_ry: ry,
                     depth: f64::from(rx + ry + foundation.0 + foundation.1),
                     shadow_start,
-                    anchor_y: 0.75,
+                    anchor: if anims.is_empty() { Anchor::Overlay } else { Anchor::Foundation },
                     ore: false,
                     ore_gone: false,
                     ore_sheet: usize::MAX,
                     body,
                     shadow,
                     anims,
-                    building_anchor,
                     light: light_mode_for(&art, &rules_fields, Kind::Building),
                     deck_elev: 0,
                 });
@@ -667,6 +649,7 @@ impl Decor {
             items,
             buckets,
             frames,
+            bridges,
             ore_sheets,
             anim_layers,
             max_z,
@@ -721,7 +704,7 @@ impl Decor {
     /// Blit visible decor. Ore/gem cells listed in `state.depleted` are skipped.
     /// Ground lamps still run when `items` is empty.
     pub fn draw(&self, c: &mut Canvas, land: &Terrain, cam: (i32, i32), state: &BattleResponse) {
-        self.paint_items(c, land, cam, state, None);
+        self.paint_items(c, land, cam, state, None, None).paint_before(c, i32::MAX, None);
         self.draw_lights(c, land, cam, Some(state));
     }
 
@@ -739,7 +722,7 @@ impl Decor {
         state: &BattleResponse,
         light: crate::lighting::FrameLight<'_>,
     ) {
-        self.paint_items(c, land, cam, state, Some(light));
+        self.paint_items(c, land, cam, state, Some(light), None).paint_before(c, i32::MAX, None);
     }
 
     /// Draw a view with no shroud, including previews outside a battle.
@@ -808,16 +791,21 @@ impl Decor {
         draw_alpha_items(&self.alphas, &live.alphas, c, land, cam);
     }
 
-    fn paint_items(
+    pub(crate) fn paint_items(
         &self,
         c: &mut Canvas,
         land: &Terrain,
         cam: (i32, i32),
         state: &BattleResponse,
         light: Option<crate::lighting::FrameLight<'_>>,
-    ) {
+        session: Option<&BattleSession>,
+    ) -> Decks<'_> {
+        let mut decks = Decks::default();
+        decks.origin = cam.1 - ORIGIN_Y;
+        decks.scroll_y = decks.origin - self.bridges.depth_origin;
+        decks.left = cam.0 - ORIGIN_X;
         if self.items.is_empty() {
-            return;
+            return decks;
         }
         // Only initialize the index if a visible ore sprite needs a lookup.
         let mut depleted = None;
@@ -879,23 +867,18 @@ impl Decor {
 
         for idx in visible {
             let item = &self.items[idx];
-            if item.body >= self.frames.len() {
+            let Some(frame) = self.live_frame(item, session) else {
                 continue;
-            }
-            let body = &self.frames[item.body];
+            };
+            let Some(body) = self.frames.get(frame.body) else {
+                continue;
+            };
             let (wx, wy) = project_point(land, item.rx, item.ry);
             let sx = wx - cam.0 + ORIGIN_X;
             let sy = wy - cam.1 + ORIGIN_Y;
             let dw = body.w as i32;
             let dh = body.h as i32;
-            let (dx, dy) = if item.building_anchor {
-                (sx - dw / 2, sy - BUILDING_TOP_DY - dh / 2)
-            } else {
-                (
-                    sx - dw / 2,
-                    sy - ((dh as f64) * item.anchor_y).round() as i32,
-                )
-            };
+            let (dx, dy) = (sx - dw / 2, item.anchor.top(sy, dh));
             let body_gain = light.map(|l| {
                 if item.deck_elev == 0 {
                     l.gain(land, item.cell_rx, item.cell_ry, item.light)
@@ -906,12 +889,21 @@ impl Decor {
             if dx + dw < 0 || dy + dh < 0 || dx > VIEW_W || dy > VIEW_H {
                 // Body off-screen; looping layers may still land inside — keep going.
             } else {
-                if item.shadow_start > 0 && item.shadow < self.frames.len() {
-                    blit_shadow(c, &self.frames[item.shadow], dx, dy);
+                if frame.shadow_start > 0 && frame.shadow < self.frames.len() {
+                    let bank = if item.deck_elev != 0 {
+                        self.bridges.bank(item.cell_rx, item.cell_ry)
+                    } else {
+                        None
+                    };
+                    blit_shadow(c, &self.frames[frame.shadow], dx, dy, bank);
                 }
-                match body_gain {
-                    Some(gain) => c.blit_gain(body, dx, dy, gain),
-                    None => c.blit(body, dx, dy),
+                if item.deck_elev != 0 {
+                    decks.push(body, dx, dy, sy, item_light_z(land, item), body_gain);
+                } else {
+                    match body_gain {
+                        Some(gain) => c.blit_gain(body, dx, dy, gain),
+                        None => c.blit(body, dx, dy),
+                    }
                 }
             }
             for &layer_id in &item.anims {
@@ -944,7 +936,7 @@ impl Decor {
                 }
                 if let Some(&shadow_id) = layer.shadows.get(rel) {
                     if shadow_id < self.frames.len() {
-                        blit_shadow(c, &self.frames[shadow_id], ldx, ldy);
+                        blit_shadow(c, &self.frames[shadow_id], ldx, ldy, None);
                     }
                 }
                 match body_gain {
@@ -953,6 +945,8 @@ impl Decor {
                 }
             }
         }
+        decks.sort();
+        decks
     }
 }
 
@@ -1485,7 +1479,7 @@ struct AnimArtConfig {
     alt_palette: bool,
     terrain_palette: bool,
     custom_palette: Option<String>,
-    /// UseNormalLight declared → layer ignores parent building ambient gain.
+    /// UseNormalLight=yes → layer ignores parent building ambient gain.
     use_normal_light: bool,
 }
 
@@ -1509,7 +1503,7 @@ fn resolve_anim_art_config(art_ini: &Ini, active_name: &str) -> AnimArtConfig {
     let mut alt_palette = false;
     let mut terrain_palette = false;
     let mut custom_palette = None;
-    let mut use_normal_light = false;
+    let use_normal_light = crate::art::flag_yes(art_ini.get(original, "UseNormalLight"));
     let mut saw_section = false;
 
     while !name.is_empty() {
@@ -1583,7 +1577,6 @@ fn resolve_anim_art_config(art_ini: &Ini, active_name: &str) -> AnimArtConfig {
         if flag_yes(section_ci(&section, "TerrainPalette")) {
             terrain_palette = true;
         }
-        use_normal_light |= section_ci(&section, "UseNormalLight").is_some();
         if let Some(p) = section_ci(&section, "Palette")
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty() && !eq_ignore(s, "none") && !eq_ignore(s, "null"))
@@ -2326,7 +2319,7 @@ fn raster_frame(
     Image::new(sheet_w, sheet_h, pixels)
 }
 
-fn blit_shadow(c: &mut Canvas, img: &Image, x: i32, y: i32) {
+fn blit_shadow(c: &mut Canvas, img: &Image, x: i32, y: i32, bank: Option<&bridges::BankMask>) {
     if img.w == 0 || img.h == 0 {
         return;
     }
@@ -2351,7 +2344,7 @@ fn blit_shadow(c: &mut Canvas, img: &Image, x: i32, y: i32) {
             let dx = (dst_x0 + col) as usize;
             let si = (sy * img.w + sx) * 4;
             let cover = img.pixels[si + 3];
-            if cover == 0 {
+            if cover == 0 || bank.is_some_and(|mask| mask.blocks(si / 4)) {
                 continue;
             }
             let di = (dy * c.w + dx) * 4;
@@ -2436,20 +2429,6 @@ fn lerp(a: f64, b: f64, t: f64) -> f64 {
 
 fn parse_foundation(text: &str) -> (i32, i32) {
     rera21_match::rules::parse_foundation_size(text).unwrap_or((1, 1))
-}
-
-fn foundation_for_bridge(id: i32, art_foundation: &str) -> (i32, i32) {
-    let parsed = parse_foundation(art_foundation);
-    if parsed.0 > 1 || parsed.1 > 1 {
-        return parsed;
-    }
-    if is_low_bridge(id) {
-        return if is_x_bridge(id) { (1, 3) } else { (3, 1) };
-    }
-    if is_high_bridge(id) {
-        return if is_x_bridge(id) { (1, 2) } else { (2, 1) };
-    }
-    (1, 1)
 }
 
 fn should_draw_bridge_piece(id: i32, data: i32) -> bool {
@@ -2723,6 +2702,7 @@ mod tests {
             sortie: false,
             stride: 0,
             stride_age: 0,
+            air_height: 0,
             flash_until: 0,
         }
     }
@@ -4465,6 +4445,14 @@ ActiveAnim=GAPOLE_A\n\
     }
 
     #[test]
+    fn terrain_uses_integer_canvas_center_and_ore_spawner_lift() {
+        assert_eq!(Anchor::terrain(false).top(100, 101), 50);
+        assert_eq!(Anchor::terrain(false).top(100, 133), 34);
+        assert_eq!(Anchor::terrain(true).top(100, 56), 56);
+        assert_eq!(Anchor::Overlay.top(100, 60), 55);
+    }
+
+    #[test]
     fn neutral_active_anim_loads_new_theater_sheet_not_body_flag() {
         let (root, lib) = fixture_lib_with_loop_anims();
         let land = bare_land("TEMPERATE", vec![]);
@@ -4473,7 +4461,7 @@ ActiveAnim=GAPOLE_A\n\
         let decor = Decor::load(&lib, "ra2", &land, &map_ini);
         assert_eq!(decor.items.len(), 1);
         let item = &decor.items[0];
-        assert!(item.building_anchor);
+        assert_eq!(item.anchor, Anchor::Foundation);
         assert_eq!(item.anims.len(), 1);
         assert_eq!(
             item.light,
@@ -4572,7 +4560,7 @@ ActiveAnim=GAPOLE_A\n\
             .find(|i| i.cell_rx == 1 && i.cell_ry == 1)
             .expect("miss body");
         assert!(miss.anims.is_empty());
-        assert!(!miss.building_anchor);
+        assert_eq!(miss.anchor, Anchor::Overlay);
         let other = decor
             .items
             .iter()
@@ -4694,8 +4682,8 @@ UseNormalLight=yes\nShadow=no\n",
             .find(|i| i.cell_rx == 4 && i.cell_ry == 4)
             .expect("glow");
         assert!(
-            decor.anim_layers[lamp.anims[0]].normal_light,
-            "explicit UseNormalLight=no selects independent lighting"
+            !decor.anim_layers[lamp.anims[0]].normal_light,
+            "explicit UseNormalLight=no keeps building ambient"
         );
         assert!(
             decor.anim_layers[glow.anims[0]].normal_light,
@@ -4996,6 +4984,28 @@ UseNormalLight=yes\nShadow=no\n",
         );
         assert_eq!(item_light_z(&land, low), land.z_at(4, 4));
         assert_eq!(item_light_z(&land, wall), land.z_at(3, 3));
+        assert_eq!(high.light, crate::lighting::Mode::Full);
+        assert_eq!(low.light, crate::lighting::Mode::Full);
+
+        // ISO art is red, the ordinary overlay palette is green. Only the
+        // high body waits for units travelling below it to be painted.
+        let mut c = Canvas::new();
+        let ground = [0, 0, 80, 255];
+        c.clear(ground);
+        let cam = land.world(2, 2);
+        let mut decks = decor.paint_items(&mut c, &land, cam, &state_depleted(vec![]), None, None);
+        let (sx, sy) = (ORIGIN_X, ORIGIN_Y - 16);
+        let (lx, ly) = land.world(4, 4);
+        assert_eq!(pixel_at(&c, ORIGIN_X + lx - cam.0, ORIGIN_Y + ly - cam.1), rgba8(63, 0, 0));
+        assert_eq!(pixel_at(&c, sx, sy), ground);
+        assert!(!decks.paint_before(&mut c, ORIGIN_Y, Some((sx, sy))));
+        let vehicle = Image::new(1, 1, vec![30, 60, 90, 255]);
+        c.blit(&vehicle, sx, sy);
+        assert!(decks.paint_before(&mut c, i32::MAX, Some((sx, sy))));
+        assert_eq!(pixel_at(&c, sx, sy), rgba8(63, 0, 0));
+        c.blit(&vehicle, sx, sy);
+        assert!(!decks.paint_before(&mut c, i32::MAX, Some((sx, sy))));
+        assert_eq!(pixel_at(&c, sx, sy), [30, 60, 90, 255]);
         let _ = fs::remove_dir_all(&root);
     }
 

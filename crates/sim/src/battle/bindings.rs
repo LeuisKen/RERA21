@@ -298,6 +298,10 @@ impl Battle {
         if !self.assemble_spawned(id, side, kind) {
             return false;
         }
+        self.agents[ui].scan = super::targeting::PassiveScan::new(self.tick);
+        if self.campaign {
+            self.agents[ui].report_variant = self.scenario_rng.next_u32() as u16;
+        }
         // Birth: claim a free sub-cell without covering a stayer.
         if kind == KIND_INFANTRY {
             let _ = self.infantry_claim_at(id, x, y, None);

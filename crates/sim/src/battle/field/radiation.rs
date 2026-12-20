@@ -906,7 +906,7 @@ impl Battle {
                 // Modifiers already applied once above — do not re-verse here.
                 let dealt = self.power_damage(id, applied, 0, 0, true);
                 if dealt > 0 && self.units[ui].hp <= 0 {
-                    self.infantry_fell(ui, self.site_death);
+                    self.combat_fell(ui, self.site_death);
                 }
             }
             self.field.radiation.scratch = victims;

@@ -394,6 +394,9 @@ pub struct VisionState {
     snapshot: OnceLock<VisionBits>,
 }
 
+mod screen;
+pub(super) use screen::ScreenSight;
+
 /// Per-combatant fog layers (MapShroudTrait.shroudByPlayer).
 /// Sorted by side; refresh mutates one layer in place — no per-frame clone.
 #[derive(Clone)]
@@ -604,6 +607,8 @@ impl VisionState {
             revision: 0,
         }
     }
+
+    pub(super) fn explored_bytes(&self) -> &[u8] { &self.explored.bytes }
 
     pub fn revision(&self) -> u32 {
         self.revision

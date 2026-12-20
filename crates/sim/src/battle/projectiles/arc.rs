@@ -1,0 +1,337 @@
+//! Firing sockets and discrete projectile travel. All coordinates are leptons.
+//! Launch, collision timing and presentation must use the same muzzle.
+use super::super::{Battle, turret};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GunMount {
+    pub flh: [i16; 3],
+    pub pivot: i16,
+    pub building: bool,
+    /// A voxel mount must finish rotating before it can fire.
+    pub voxel: bool,
+    pub turret_xy: [i16; 2],
+}
+
+impl GunMount {
+    /// Fixed screen offset from the building's aiming centre, in map axes.
+    pub(in crate::battle) fn aim_offset(self) -> [i32; 2] {
+        let [sx, sy] = self.turret_xy.map(i32::from);
+        [(2 * sy + sx) * 128 / 30, (2 * sy - sx) * 128 / 30]
+    }
+
+    fn facing(angle: u16) -> i32 {
+        (32 - (i32::from(angle) + 180) / 360).rem_euclid(32)
+    }
+
+    /// Signed half-step lookup rounds odd negative angles toward zero.
+    fn rotation(delta: i32) -> (i64, i64) {
+        let phase = -256 * delta + 2 * i32::from(delta > 0);
+        super::guidance::phase_wave(phase.rem_euclid(8192) as usize)
+    }
+
+    /// The vehicle art has separate quantized body and relative turret
+    /// rotations. Preserve their signed deltas until after phase rounding.
+    fn vehicle_offset(self, yaw: u16, hull: u16) -> [i32; 3] {
+        use super::guidance::SCALE;
+        let body = Self::facing(hull);
+        let (ts, tc) = Self::rotation(Self::facing(yaw) - body);
+        let (bs, bc) = Self::rotation(body - 8);
+        // Compose the two Q24 transforms before truncating the socket.
+        // Combining angles instead loses the precision of each rotation.
+        let s = (bs * tc + bc * ts) / SCALE;
+        let c = (bc * tc - bs * ts) / SCALE;
+        let [f, l, h] = self.flh.map(i64::from);
+        let pivot = i64::from(self.pivot);
+        [
+            ((f * c - l * s + pivot * bc) / SCALE) as i32,
+            ((-f * s - l * c - pivot * bs) / SCALE) as i32,
+            h as i32,
+        ]
+    }
+
+    /// Map axes (x, y, height), relative to the cell centre.
+    pub fn offset(self, yaw: u16, hull: u16) -> [i32; 3] {
+        let [f, l, h] = self.flh;
+        let (mut x, mut y) = if self.building && self.voxel {
+            // A fixed mount has a single world rotation and no chassis.
+            let (s, c) = Self::rotation(Self::facing(yaw) - 8);
+            let (f, l) = (i64::from(f), i64::from(l));
+            let scale = super::guidance::SCALE;
+            (((f * c - l * s) / scale) as i32, ((-f * s - l * c) / scale) as i32)
+        } else {
+            rotate(f, l, yaw)
+        };
+        if self.pivot != 0 {
+            let (px, py) = rotate(self.pivot, 0, hull);
+            x += px;
+            y += py;
+        }
+        if self.building {
+            // The building anchor is a cell corner. TurretAnimX/Y are pixels
+            // in a 60 x 30 isometric tile; neither rotates with the turret.
+            let [tx, ty] = self.aim_offset();
+            x += tx - 128;
+            y += ty - 128;
+        }
+        [x, y, i32::from(h)]
+    }
+}
+
+fn rotate(forward: i16, left: i16, yaw: u16) -> (i32, i32) {
+    // Sockets rotate with the displayed 32-way mount. Preserve the full
+    // logical heading on the vehicle so sub-frame turns continue to accrue.
+    let dir = (usize::from(yaw) + 180) / 360 % 32;
+    let (sin, cos) = turret::socket_direction(dir);
+    let f = i64::from(forward);
+    let l = i64::from(left);
+    (
+        ((-f * sin - l * cos) / 1_000_000_000_000) as i32,
+        ((-f * cos + l * sin) / 1_000_000_000_000) as i32,
+    )
+}
+
+/// Only shells on maps with a deck need a live surface probe. Ordinary
+/// shots use their analytic end tick without visiting the grid in flight.
+#[derive(Clone, Copy)]
+pub(super) struct Shell {
+    pub position: [i32; 3],
+    pub step: [i32; 4],
+}
+
+impl Shell {
+    pub(super) fn cross_deck(
+        &mut self,
+        grid: &crate::map::terrain::Grid,
+    ) -> Option<super::ImpactCollision> {
+        let before = self.position;
+        self.step[2] -= self.step[3];
+        for (p, v) in self.position.iter_mut().zip(self.step) {
+            *p = p.saturating_add(v);
+        }
+        let cell = |p: [i32; 3]| ((p[0] + 128).div_euclid(256), (p[1] + 128).div_euclid(256));
+        let (x, y) = cell(self.position);
+        let surface = grid.get(x, y)?;
+        if !surface.is_high_bridge() {
+            let (px, py) = cell(before);
+            if !grid.get(px, py).is_some_and(|c| c.is_high_bridge()) {
+                return None;
+            }
+        }
+        let deck = surface.surface_z(
+            false,
+            self.position[0] - x * 256,
+            self.position[1] - y * 256,
+        ) + 4 * 104;
+        if before[2] >= deck && self.position[2] < deck {
+            self.position[2] = deck;
+            Some(super::ImpactCollision::OnBridge)
+        } else if before[2] < deck && self.position[2] >= deck {
+            self.position[2] = deck - 20;
+            Some(super::ImpactCollision::UnderBridge)
+        } else {
+            None
+        }
+    }
+}
+
+impl Battle {
+    pub(super) fn shell_origin(&self, ai: usize, mount: GunMount, yaw: u16, hull: u16) -> [i32; 3] {
+        let base = self.missile_target(Some(ai), 0, 0);
+        let offset = if self.is_ground_drive(ai) && self.agents[ai].turret.is_some() {
+            mount.vehicle_offset(yaw, hull)
+        } else {
+            mount.offset(yaw, hull)
+        };
+        core::array::from_fn(|n| base[n].saturating_add(offset[n]))
+    }
+
+    pub(super) fn launch_arc(
+        &self,
+        ai: usize,
+        ti: usize,
+        aim: (i32, i32),
+        mount: GunMount,
+        bearings: (u16, u16),
+        gravity: u16,
+    ) -> (u16, [i32; 4]) {
+        let [ox, oy, oz] = self.shell_origin(ai, mount, bearings.0, bearings.1);
+        let height = |ui: usize, x: i32, y: i32| {
+            let deck = self.unit_on_bridge(self.units[ui].id);
+            let z = self
+                .terrain_grid()
+                .and_then(|g| g.get(x, y))
+                .map_or(0, |cell| cell.surface_z(deck, 0, 0));
+            i64::from(z) + i64::from(self.agents[ui].motion.air_height)
+        };
+        let dx = i64::from(aim.0) * 256 - i64::from(ox);
+        let dy = i64::from(aim.1) * 256 - i64::from(oy);
+        let dz = height(ti, aim.0, aim.1) - i64::from(oz);
+        solve(dx, dy, dz, i64::from(gravity))
+    }
+}
+
+// The range calculation keeps 13 significant fractional bits before the
+// square root. A nominally integral range can land just below a speed boundary.
+fn range(n: u64) -> i64 {
+    crate::battle::range_square(n).isqrt() as i64
+}
+
+/// Integer tangent bins over the first quadrant, mirrored into the other
+/// quadrants. Truncate the slope before normalizing the direction.
+pub(super) fn heading(dx: i64, dy: i64) -> (i128, i128) {
+    const BINS: i64 = 4096;
+    const MAX: i64 = 100;
+    if dx == 0 || dy.abs() >= dx.abs() * MAX {
+        return (0, i128::from(dy.signum()) * i128::from(BINS));
+    }
+    let bin = dy.abs() * BINS / (dx.abs() * MAX);
+    (
+        i128::from(dx.signum() * BINS),
+        i128::from(dy.signum() * bin * MAX),
+    )
+}
+
+pub(super) fn solve(dx: i64, dy: i64, dz: i64, g: i64) -> (u16, [i32; 4]) {
+    let square = dx * dx + dy * dy;
+    let d = range(square as u64);
+    if d == 0 || g == 0 {
+        return (0, [0; 4]);
+    }
+    // Positive height uses the fixed 45 degree launch angle. A shell
+    // launched uphill must not gain energy to force a mathematical hit.
+    let speed = (6 * d * g / 5).isqrt();
+    let v2 = i128::from(speed * speed);
+    let gd = i128::from(g * d);
+    let disc = (v2 * (v2 - i128::from(2 * g * dz)) - gd * gd).max(0);
+    let rise = if dz > 0 { gd } else { v2 - disc.isqrt() };
+    let length = (gd * gd + rise * rise).isqrt();
+    let speed = i128::from(speed);
+    let (axis_x, axis_y) = heading(dx, dy);
+    let scale = (axis_x * axis_x + axis_y * axis_y).isqrt();
+    let vx = (speed * gd * axis_x).div_euclid(length * scale);
+    let vy = (speed * gd * axis_y).div_euclid(length * scale);
+    let vz = (speed * rise).div_euclid(length);
+    let step = [vx as i32, vy as i32, vz as i32, g as i32];
+    // Integration precedes the first paint. Test the shell against the target
+    // in all three dimensions, including its height above terrain.
+    let vx = vx as i64;
+    let vy = vy as i64;
+    let vz = vz as i64;
+    let crossed = |n: i64| {
+        let x = dx - vx * n;
+        let y = dy - vy * n;
+        let z = dz - vz * n + g * n * (n + 1) / 2;
+        x * dx + y * dy <= 0
+            || (dz <= 0 && z >= 0 && g * n >= vz)
+            || (dz > 0 && x * x + y * y <= 128 * 128)
+            || (x.abs() <= 128
+                && y.abs() <= 128
+                && z.abs() <= 128
+                && x * x + y * y + z * z <= 128 * 128)
+    };
+    let mut lo = 1;
+    let mut hi = 1;
+    while hi < 65_536 && !crossed(hi) {
+        lo = hi + 1;
+        hi *= 2;
+    }
+    while lo < hi {
+        let n = (lo + hi) / 2;
+        if crossed(n) {
+            hi = n;
+        } else {
+            lo = n + 1;
+        }
+    }
+    ((lo - 1) as u16, step)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn turret_socket_composes_body_and_relative_rotation_before_truncation() {
+        let gun = GunMount {
+            flh: [150, 0, 100],
+            ..Default::default()
+        };
+        assert_eq!(gun.vehicle_offset(270 * 32, 270 * 32), [150, 0, 100]);
+        assert_eq!(gun.vehicle_offset(270 * 32, 90 * 32), [149, 0, 100]);
+        assert_eq!(gun.vehicle_offset(180 * 32, 135 * 32), [0, 149, 100]);
+        assert_eq!(gun.vehicle_offset(90 * 32, 270 * 32), [-149, 0, 100]);
+        for (frame, x, y) in [(10, 138, 57), (12, 106, 105), (3, 83, -124), (14, 57, 138)] {
+            assert_eq!(
+                gun.vehicle_offset((32 - frame) * 360, 270 * 32),
+                [x, y, 100]
+            );
+        }
+        for body in 0..32 {
+            let yaw = ((32 - body) % 32) * 360;
+            let north = if matches!(body, 0 | 8) { -150 } else { -149 };
+            assert_eq!(gun.vehicle_offset(0, yaw), [0, north, 100]);
+            let east = if body == 8 { 150 } else { 149 };
+            assert_eq!(gun.vehicle_offset(270 * 32, yaw), [east, 0, 100]);
+        }
+    }
+
+    #[test]
+    fn shell_retains_its_horizontal_step_at_deck_contact() {
+        use crate::map::terrain::{BridgeDeck, Grid, LandKind};
+        let mut g = Grid::default();
+        g.resize(2, 1);
+        g.cells_mut()[1].z = 2;
+        assert!(g.set_bridge(1, 0, BridgeDeck::High, 4, Some(LandKind::Road)));
+        let mut shell = Shell {
+            position: [121, 0, 654],
+            step: [74, 0, -34, 6],
+        };
+        assert_eq!(
+            shell.cross_deck(&g),
+            Some(crate::combat::ImpactCollision::OnBridge)
+        );
+        assert_eq!(shell.position, [195, 0, 624]);
+        assert_eq!(super::super::scatter::damage(600, 61, 76, 500, 1000), 359);
+        let mut below = Shell {
+            position: [121, 0, 600],
+            step: [74, 0, 34, 6],
+        };
+        assert_eq!(
+            below.cross_deck(&g),
+            Some(crate::combat::ImpactCollision::UnderBridge)
+        );
+        assert_eq!(below.position, [195, 0, 604]);
+    }
+
+    #[test]
+    fn firing_socket_uses_world_axes_and_pixel_pivot() {
+        let gun = GunMount {
+            flh: [90, 50, 100],
+            building: true,
+            ..Default::default()
+        };
+        assert_eq!(gun.offset(270 * 32, 0), [-38, -178, 100]);
+        let mounted = GunMount { voxel: true, ..gun };
+        assert_eq!(mounted.offset(270 * 32, 0), [-38, -178, 100]);
+        assert_eq!(mounted.offset(270 * 32 - 360, 0), [-31, -159, 100]);
+        assert_eq!(mounted.offset(180 * 32, 0), [-78, -39, 100]);
+        let gun = GunMount {
+            flh: [250, 0, 230],
+            building: true,
+            turret_xy: [3, 28],
+            ..Default::default()
+        };
+        assert_eq!(gun.offset(270 * 32 + 360, 0), [368, 50, 230]);
+    }
+    #[test]
+    fn shell_displacement_and_contact_are_measured_from_the_muzzle() {
+        for (d, t, step) in [
+            (362, 4, [49, 0, 8, 6]),
+            (618, 7, [63, 0, 19, 6]),
+            (874, 10, [74, 0, 26, 6]),
+        ] {
+            assert_eq!(solve(d, 0, -100, 6), (t, step));
+        }
+        assert_eq!(solve(1424, -50, -230, 6), (13, [96, -3, 28, 6]));
+        assert_eq!(solve(106, 0, -100, 6).0, 0);
+    }
+}

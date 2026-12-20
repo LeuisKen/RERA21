@@ -20,8 +20,10 @@ impl Battle {
     pub(super) fn run_tick_tasks(&mut self) {
         self.begin_wound_tick();
         self.tick = self.tick.saturating_add(1);
+        self.target_watch_ready = false;
         self.shot_buf.clear();
         self.combat_visuals.clear();
+        self.losses.clear();
         self.launches.clear();
         self.demolitions.clear();
         // Pad ability rows for any append-only spawn that skipped insert hooks.
@@ -44,11 +46,16 @@ impl Battle {
         self.base_defense();
         self.enemy_aggression();
         self.player_retaliation();
+        self.target_watch_ready = false;
         self.invalidate_targeting_index();
         self.tick_factory_exits();
         // Factory lane spawns via stacked occ insert; keep ability rows aligned.
         self.sync_binding_rows();
         self.resolve_movement();
+        // Aircraft visit their approach mission before airports poll the
+        // occupied berths, including ticks on which both timers expire.
+        self.inspect_airports();
+        self.reposition_obscured_vehicles();
         // Perception after movers: restamp sensors / gap / psychic to new cells
         // before projectile & combat gates that read cloak / disguise / sensors.
         self.tick_detection();
@@ -56,20 +63,22 @@ impl Battle {
         self.tick_engineers();
         self.tick_garrisons();
         self.tick_entries();
+        self.target_watch_ready = false;
 
         // --- combat / projectiles / field -----------------------------------
         self.tick_bursts();
         self.tick_spin();
         self.advance_projectiles();
-        // Reveal delayed hits before instant fire (cloak/disguise once per victim).
-        self.abilities_on_combat_wounds();
-        let instant_start = self.combat_wounds().len();
-        // Aim before combat (gate uses pre-turn facing); turn after the fire check.
+        // Units commit their shots before the ordered projectile visit.
         self.aim_turrets();
         self.resolve_combat();
-        self.reveal_wounds_since(instant_start);
+        self.visit_building_guards();
+        self.target_watch_ready = false;
+        self.visit_projectiles(0);
+        self.abilities_on_combat_wounds();
         // Turret step then body TurnTask step in one pass (see turn_turrets).
         self.turn_turrets();
+        self.target_watch_ready = false;
         self.tick_field();
         self.tick_order_queues();
 

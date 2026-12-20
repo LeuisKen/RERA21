@@ -4,6 +4,28 @@ use super::{Battle, Order, turret::yaw32_from_delta};
 
 type Step = (i8, i8);
 
+/// Interpolation moves the hull between track points. Its floor changes
+/// only when a point has been crossed.
+#[derive(Clone, Copy, Default)]
+struct TravelSample {
+    offset: (i16, i16),
+    contact: (i16, i16),
+}
+
+impl TravelSample {
+    fn at(offset: (i16, i16)) -> Self {
+        Self { offset, contact: offset }
+    }
+}
+
+/// A world-space surface trail detached from its source at emission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WakeSample {
+    pub tick: u32,
+    pub from: u32,
+    pub position: [i32; 3],
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Track {
     // Budget before the first sample of this leg. A negative value is debt.
@@ -16,6 +38,7 @@ pub(super) struct Track {
 struct Bend {
     entry: Step,
     exit: Step,
+    entry_on_bridge: bool,
     second: bool,
 }
 
@@ -127,17 +150,27 @@ impl Track {
         i32::from(self.start) + i32::from(elapsed) * i32::from(self.speed)
     }
 
-    fn offset(self, step: Step, elapsed: u16) -> (i16, i16) {
+    fn sample(self, step: Step, elapsed: u16) -> TravelSample {
         let amount = self.budget(elapsed).max(0);
         if let Some(bend) = self.bend {
-            return bend.offset(amount);
+            return TravelSample::at(bend.offset(amount));
         }
         let spacing = if diagonal(step) { 8 } else { 11 };
-        let paid = (amount / 7 * spacing).min(256);
-        // The final axial interval is only three subunits long.
-        let distance = paid + (amount % 7) * spacing.min(256 - paid) / 7;
-        let behind = (distance - 256) as i16;
-        (i16::from(step.0) * behind, i16::from(step.1) * behind)
+        // Spending the next seven units requires a strictly positive balance
+        // afterwards. Hold the last point until the cell transition is paid.
+        let points = (amount - 1).max(0) / 7;
+        let paid = (points * spacing).min(256);
+        let remainder = amount - points * 7;
+        let distance = if paid + spacing < 256 {
+            paid + remainder * spacing / 7
+        } else {
+            paid
+        };
+        let project = |progress: i32| {
+            let behind = (progress - 256) as i16;
+            (i16::from(step.0) * behind, i16::from(step.1) * behind)
+        };
+        TravelSample { offset: project(distance), contact: project(paid) }
     }
 
     pub(super) fn exiting(self) -> bool {
@@ -166,6 +199,7 @@ impl Battle {
             self.agents[ui].motion.track.bend = Some(Bend {
                 entry,
                 exit,
+                entry_on_bridge: self.agents[ui].motion.from_bridge,
                 second: false,
             });
         }
@@ -205,12 +239,151 @@ impl Battle {
     }
 
     /// Subcell offsets relative to the reserved cell, now and one tick ahead.
-    /// Only a real ground-drive stride supplies samples.
+    /// Ground drive strides and airborne crossings provide sub-cell samples.
     pub fn drive_offsets_256(&self, id: u32) -> Option<[(i16, i16); 2]> {
-        let i = self.index_of(id)?;
+        self.travel_samples(self.index_of(id)?).map(|pair| pair.map(|p| p.offset))
+    }
+
+    /// Return the physical floor, not the centre of the reserved destination.
+    /// A turn may sample a corner of either lane before the cell hand-off.
+    pub(super) fn floor_at_offset(&self, i: usize, offset: (i16, i16)) -> (i32, bool) {
         let u = self.units[i];
+        let m = &self.agents[i].motion;
+        let (dx, dy) = (i32::from(offset.0), i32::from(offset.1));
+        let (cx, cy) = ((dx + 128).div_euclid(256), (dy + 128).div_euclid(256));
+        let (x, y) = (u.x + cx, u.y + cy);
+        let upper = if (cx, cy) != (0, 0) && (x, y) == (i32::from(m.from_x), i32::from(m.from_y)) {
+            m.from_bridge
+        } else {
+            m.flags & super::FLAG_ON_BRIDGE != 0
+        };
+        let Some(cell) = self.terrain_grid().and_then(|g| g.get(x, y)) else {
+            return (0, false);
+        };
+        let deck = upper && cell.has_bridge();
+        (cell.surface_z(deck, dx - cx * 256, dy - cy * 256), deck)
+    }
+
+    /// Cell and world height at the last ground arrival. Reserving the
+    /// next cell or transferring occupancy mid-curve does not reveal it.
+    /// Airborne sources retain their live altitude and terrain sample.
+    pub fn sight_origin(&self, ui: usize) -> Option<[i32; 3]> {
+        let u = self.units.get(ui)?;
+        let a = &self.agents[ui];
+        let m = &a.motion;
+        if a.mobility != super::MOBILITY_FLY && m.jet == 0 && m.bridge_fall == 0
+            && m.stride > 0 && a.move_cooldown > 0
+        {
+            let (mut x, mut y) = (i32::from(m.from_x), i32::from(m.from_y));
+            if (u.x - x).abs().max((u.y - y).abs()) == 1 {
+                let mut deck = m.from_bridge;
+                if let Some(bend) = m.track.bend.filter(|b| b.second) {
+                    x -= i32::from(bend.entry.0);
+                    y -= i32::from(bend.entry.1);
+                    deck = bend.entry_on_bridge;
+                }
+                let height = self.terrain_grid().and_then(|g| g.get(x, y))
+                    .map_or(0, |cell| cell.surface_z(deck && cell.has_bridge(), 0, 0));
+                return Some([x, y, height]);
+            }
+        }
+        let offset = self.travel_samples(ui).map(|p| p[0].contact).unwrap_or_default();
+        let z = self.floor_at_offset(ui, offset).0
+            .saturating_add(i32::from(m.bridge_fall))
+            .saturating_add(i32::try_from(m.air_height).unwrap_or(i32::MAX));
+        Some([u.x, u.y, z])
+    }
+
+    /// A water crossing reserves the destination before the hull reaches it.
+    /// Measure the current position within this stride, including reverse travel.
+    fn surface_sample(&self, i: usize) -> TravelSample {
+        if let Some(samples) = self.travel_samples(i) {
+            return samples[0];
+        }
         let a = &self.agents[i];
         let m = &a.motion;
+        if !matches!(a.mobility, super::MOBILITY_WATER | super::MOBILITY_AMPHIBIOUS)
+            || m.stride == 0 || a.move_cooldown == 0
+        {
+            return TravelSample::default();
+        }
+        let u = self.units[i];
+        let dx = i32::from(m.from_x) - u.x;
+        let dy = i32::from(m.from_y) - u.y;
+        if dx.abs().max(dy.abs()) != 1 {
+            return TravelSample::default();
+        }
+        let stride = i32::from(m.stride);
+        let left = (i32::from(a.move_cooldown.min(m.stride)) * 256 + stride / 2) / stride;
+        TravelSample::at(((dx * left) as i16, (dy * left) as i16))
+    }
+
+    /// The last command can have finished by presentation time. Record water
+    /// positions on the simulation clock, before a batched step loses them.
+    pub fn visit_wakes(&self, mut emit: impl FnMut(WakeSample)) {
+        let Some(frame) = self.tick.checked_sub(1) else { return };
+        if !frame.is_multiple_of(8) && !frame.is_multiple_of(10) {
+            return;
+        }
+        let Some(grid) = self.terrain_grid() else { return };
+        for (i, (unit, a)) in self.units.iter().zip(&self.agents).enumerate() {
+            let period = u32::from(a.naval.wake_period);
+            if period == 0 || !frame.is_multiple_of(period) || unit.hp <= 0
+                || a.move_cooldown == 0 || a.motion.stride == 0 || a.motion.bridge_fall != 0
+                || a.naval.underwater
+            {
+                continue;
+            }
+            let TravelSample { offset, contact } = self.surface_sample(i);
+            let (z, deck) = self.floor_at_offset(i, contact);
+            let x = unit.x * 256 + i32::from(offset.0);
+            let y = unit.y * 256 + i32::from(offset.1);
+            let (cx,cy) = ((x+128).div_euclid(256), (y+128).div_euclid(256));
+            if deck || grid.get(cx, cy).is_none_or(|c| c.land != crate::map::terrain::LandKind::Water) {
+                continue;
+            }
+            emit(WakeSample { tick: self.tick, from: unit.id, position: [x, y, z] });
+        }
+    }
+
+    /// Physical position in leptons, with cell (0,0) centred at the origin.
+    pub fn surface_position(&self, id: u32) -> Option<([i32; 3], bool)> {
+        Some(self.surface_position_at(self.index_of(id)?))
+    }
+
+    pub(super) fn surface_position_at(&self, i: usize) -> ([i32; 3], bool) {
+        let u = self.units[i];
+        let TravelSample { offset, contact } = self.surface_sample(i);
+        let (z, deck) = self.floor_at_offset(i, contact);
+        let height = z + i32::from(self.agents[i].motion.bridge_fall);
+        ([u.x * 256 + i32::from(offset.0), u.y * 256 + i32::from(offset.1), height], deck)
+    }
+
+    /// Drive interpolation samples use the same floor as projectile targeting.
+    pub fn drive_samples(&self, id: u32) -> Option<([(i16, i16); 2], Option<[i32; 2]>)> {
+        let i = self.index_of(id)?;
+        let samples = self.travel_samples(i)?;
+        let heights = (self.agents[i].mobility != super::MOBILITY_FLY && self.terrain_grid().is_some())
+            .then(|| samples.map(|p| self.floor_at_offset(i, p.contact).0));
+        Some((samples.map(|p| p.offset), heights))
+    }
+
+    fn travel_samples(&self, i: usize) -> Option<[TravelSample; 2]> {
+        let id = self.units[i].id;
+        let u = self.units[i];
+        let a = &self.agents[i];
+        // A placed flight infantryman keeps the same quarter-cell aim
+        // point across the ground-to-air layer switch.
+        if a.motion.jet != 0 {
+            return self.jumpjet_samples(i).map(|pair| pair.map(TravelSample::at));
+        }
+        if a.mobility == super::MOBILITY_FLY {
+            return self.airfield.samples(id).map(|pair| pair.map(TravelSample::at));
+        }
+        let m = &a.motion;
+        if m.sail.underway() {
+            return self.ship_samples(i).map(|pair| pair.map(TravelSample::at));
+        }
         if !m.track_clock
             || m.track.speed == 0
             || a.move_cooldown == 0
@@ -225,8 +398,8 @@ impl Battle {
         let step = (dx as i8, dy as i8);
         let age = m.stride.saturating_sub(a.move_cooldown);
         Some([
-            m.track.offset(step, age),
-            m.track.offset(step, age.saturating_add(1)),
+            m.track.sample(step, age),
+            m.track.sample(step, age.saturating_add(1)),
         ])
     }
 }
@@ -236,15 +409,76 @@ mod tests {
     use super::*;
 
     #[test]
+    fn wake_samples_the_water_lane_independently_of_the_reserved_cell() {
+        use crate::battle::{KIND_TANK, MOBILITY_WATER, SIDE_PLAYER, Unit};
+        use crate::map::terrain::{BridgeDeck, Grid, LandKind};
+        use alloc::vec;
+
+        let ship = Unit { id: 1, side: SIDE_PLAYER, x: 1, y: 0, kind: KIND_TANK, hp: 100 };
+        let mut b = Battle::new(3, 1, vec![ship], vec![false; 3]);
+        let mut grid = Grid::default();
+        grid.resize(3, 1);
+        for cell in grid.cells_mut() {
+            cell.z = 2;
+            cell.land = LandKind::Water;
+        }
+        assert!(b.bind_terrain(grid));
+        assert!(b.set_terrain_bridge(1, 0, BridgeDeck::High, 4, Some(LandKind::Road)));
+        assert!(b.set_mobility(1, MOBILITY_WATER));
+        let a = &mut b.agents[0];
+        a.naval.wake_period = 8;
+        a.motion.stride = 12;
+        a.motion.from_x = 0;
+        a.motion.from_y = 0;
+        a.move_cooldown = 3;
+        let mut samples = vec![];
+        b.tick = 8;
+        b.visit_wakes(|s| samples.push(s));
+        assert!(samples.is_empty());
+        b.tick = 9;
+        b.visit_wakes(|s| samples.push(s));
+        assert_eq!(samples[0].position, [192, 0, 208]);
+        assert_eq!(b.surface_position(1), Some((samples[0].position, false)));
+        b.agents[0].motion.flags |= crate::battle::FLAG_ON_BRIDGE;
+        b.visit_wakes(|s| samples.push(s));
+        b.agents[0].motion.flags &= !crate::battle::FLAG_ON_BRIDGE;
+        b.agents[0].naval.underwater = true;
+        b.visit_wakes(|s| samples.push(s));
+        b.agents[0].naval.underwater = false;
+        b.agents[0].move_cooldown = 0;
+        b.visit_wakes(|s| samples.push(s));
+        assert_eq!(samples.len(), 1);
+        assert_eq!(samples[0].position, [192, 0, 208]);
+    }
+
+    #[test]
     fn straight_progress_includes_carry_and_short_terminal_interval() {
         let mut track = Track::default();
         assert_eq!(track.start_leg(0, 17, false), (10, 7));
-        assert_eq!(track.offset((0, -1), 0), (0, 256));
-        assert_eq!(track.offset((0, -1), 1), (0, 230));
+        assert_eq!(track.sample((0, -1), 0).offset, (0, 256));
+        assert_eq!(track.sample((0, -1), 1).offset, (0, 230));
         assert_eq!(track.start_leg(7, 17, false), (10, 14));
-        assert_eq!(track.offset((0, -1), 0), (0, 245));
+        assert_eq!(track.sample((0, -1), 0).offset, (0, 245));
         assert_eq!(track.start_leg(14, 17, false), (10, 21));
-        assert_eq!(track.offset((0, -1), 9), (0, 1));
+        assert_eq!(track.sample((0, -1), 9).offset, (0, 3));
+        assert_eq!(track.sample((0, -1), 10).offset, (0, 0));
+    }
+
+    #[test]
+    fn moving_hull_keeps_the_height_of_the_last_completed_point() {
+        let mut track = Track::default();
+        track.start_leg(0, 17, false);
+        let a = track.sample((-1, 0), 5);
+        assert_eq!(a.offset, (123, 0));
+        assert_eq!(a.contact, (124, 0));
+        let mut ramp = crate::map::terrain::Cell::default();
+        ramp.z = 2;
+        ramp.ramp = 3;
+        assert_eq!(ramp.surface_z(false, i32::from(a.contact.0), 0), 209);
+        let b = track.sample((-1, 0), 7);
+        assert_eq!(b.offset, (69, 0));
+        assert_eq!(b.contact, (80, 0));
+        assert_eq!(ramp.surface_z(false, i32::from(b.contact.0), 0), 227);
     }
 
     #[test]
@@ -258,6 +492,7 @@ mod tests {
             let mut bend = Bend {
                 entry,
                 exit,
+                entry_on_bridge: false,
                 second: false,
             };
             let mut track = Track {
@@ -266,16 +501,16 @@ mod tests {
             };
             let (first, carry) = track.start_leg(0, 17, diagonal(entry));
             assert_eq!(first, split);
-            let (x, y) = track.offset(entry, first);
+            let (x, y) = track.sample(entry, first).offset;
             bend.second = true;
             track.bend = Some(bend);
             let (last, _) = track.start_leg(carry, 17, diagonal(exit));
             assert_eq!(first + last, duration);
             assert_eq!(
-                track.offset(exit, 0),
+                track.sample(exit, 0).offset,
                 (x - 256 * i16::from(exit.0), y - 256 * i16::from(exit.1))
             );
-            assert_eq!(track.offset(exit, last), (0, 0));
+            assert_eq!(track.sample(exit, last).offset, (0, 0));
         }
     }
 }

@@ -138,6 +138,7 @@ pub struct CombatGlobals {
     pub bunker_rof_1000: u16,
     pub bunker_range_bonus_cells: i32,
     pub iron_curtain_frames: u32,
+    pub bridge_strength: u16,
     pub force_shield_frames: u32,
     pub drain_money_frame_delay: u32,
     pub drain_money_amount: u32,
@@ -164,6 +165,7 @@ impl Default for CombatGlobals {
             bunker_rof_1000: 1000,
             bunker_range_bonus_cells: 0,
             iron_curtain_frames: 0,
+            bridge_strength: 1000,
             force_shield_frames: 0,
             drain_money_frame_delay: 0,
             drain_money_amount: 0,
@@ -272,8 +274,12 @@ impl ParadropGlobals {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PrismGlobals {
     pub type_id: String,
+    pub fire_up: u16,
+    pub animated_fire: bool,
     pub support_height: u16,
     pub support_max: u16,
+    pub support_delay: Option<u16>,
+    pub support_duration: Option<u16>,
     /// Support damage multiplier as millipercent; default 1000.
     pub support_modifier_1000: u16,
 }
@@ -282,8 +288,12 @@ impl Default for PrismGlobals {
     fn default() -> Self {
         Self {
             type_id: String::new(),
+            fire_up: 0,
+            animated_fire: false,
             support_height: 0,
             support_max: 0,
+            support_delay: None,
+            support_duration: None,
             support_modifier_1000: 1000,
         }
     }
@@ -427,6 +437,9 @@ impl Default for RadarGlobals {
 /// AudioVisual ambient / intel-share knobs used by field lighting and vision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AudioVisualGlobals {
+    pub pose_dir: u8,
+    /// Nominal idle period in Q16 simulation ticks, before randomization.
+    pub idle_period_q16: u32,
     /// AllyReveal — seed for [`rera21_sim::world::vision::IntelShare`] party links.
     pub ally_reveal: bool,
     /// AmbientChangeRate as milliscale (1000 = 1.0).
@@ -438,6 +451,8 @@ pub struct AudioVisualGlobals {
 impl Default for AudioVisualGlobals {
     fn default() -> Self {
         Self {
+            pose_dir: 0,
+            idle_period_q16: 135 << 16,
             ally_reveal: false,
             ambient_change_rate_1000: 100,
             ambient_change_step_1000: 10,
@@ -653,6 +668,13 @@ pub struct General {
     pub camera_range: u16,
     pub normal_targeting_delay: u16,
     pub guard_area_targeting_delay: u16,
+    /// Guard.AARate before the per-visit jitter. A sub-tick rate is Some(0).
+    pub guard_aa_ticks: Option<u32>,
+    pub guard_ground_ticks: u32,
+    /// Mission rate before the random delay applied on each Hunt visit.
+    pub hunt_ticks: u32,
+    /// Mission interval for an infantry attack before the visit jitter.
+    pub attack_ticks: u32,
     pub pad_aircraft: Vec<String>,
     pub engineer_type: String,
     pub technician_type: String,
@@ -709,6 +731,10 @@ impl Default for General {
             camera_range: 9,
             normal_targeting_delay: 0,
             guard_area_targeting_delay: 0,
+            guard_aa_ticks: None,
+            guard_ground_ticks: 14,
+            hunt_ticks: 14,
+            attack_ticks: 14,
             pad_aircraft: Vec::new(),
             engineer_type: String::new(),
             technician_type: String::new(),
@@ -742,6 +768,19 @@ impl General {
         let mut g = Self::default();
         g.skirmish_ai = SkirmishAiRules::read(lookup);
         g.queue_capacity = parse_queue_capacity(lookup);
+        // An explicit zero inherits Rate. A nonzero sub-tick value still
+        // overrides it. Jitter is applied by the mission, after truncation.
+        g.guard_ground_ticks = lookup.value("Guard", "Rate")
+            .and_then(super::mission_rate_ticks).unwrap_or(14);
+        g.hunt_ticks = lookup.value("Hunt", "Rate")
+            .and_then(super::mission_rate_ticks).unwrap_or(g.hunt_ticks);
+        g.attack_ticks = lookup.value("Attack", "Rate")
+            .and_then(super::mission_rate_ticks).unwrap_or(g.attack_ticks);
+        g.guard_aa_ticks = Some(lookup.value("Guard", "AARate")
+            .filter(|s| s.trim().parse::<f32>().is_ok_and(|rate| rate > 0.0))
+            .and_then(super::mission_rate_ticks)
+            .or_else(|| lookup.value("Guard", "Rate").and_then(super::mission_rate_ticks))
+            .unwrap_or(14));
         if let Some(ticks) = lookup.value("General", "MaximumCheerRate").and_then(super::parse_u32_clamped) {
             g.cheer_cooldown = ticks;
         }
@@ -1103,6 +1142,8 @@ fn parse_combat(lookup: &SectionIndex<'_>) -> CombatGlobals {
     )
     .unwrap_or(0)
     .max(0);
+    c.bridge_strength = parse_i32_floor(lookup.value("CombatDamage", "BridgeStrength").unwrap_or(""))
+        .unwrap_or(1000).clamp(1, i32::from(u16::MAX)) as u16;
     c.iron_curtain_frames = trunc_u32_clamped(
         lookup
             .value("CombatDamage", "IronCurtainDuration")
@@ -1303,14 +1344,28 @@ fn parse_paradrop_squad(inf_raw: &str, num_raw: &str) -> Vec<ParadropEntry> {
 }
 
 fn parse_prism(lookup: &SectionIndex<'_>) -> PrismGlobals {
+    let type_id = clamp_name(lookup.value("General", "PrismType").unwrap_or("").trim());
+    let animated_fire = parse_bool(lookup.value(&type_id, "IsAnimDelayedFire").unwrap_or(""), false);
+    let fire_up = lookup.value(&type_id, "FireUp").and_then(parse_u16_clamped)
+        .filter(|ticks| *ticks != 0).unwrap_or_else(|| {
+            if animated_fire {
+                lookup.value(&type_id, "DelayedFireDelay").and_then(parse_u16_clamped).unwrap_or(0)
+            } else {
+                0
+            }
+        });
     PrismGlobals {
-        type_id: clamp_name(lookup.value("General", "PrismType").unwrap_or("").trim()),
+        type_id,
+        fire_up,
+        animated_fire,
         support_height: parse_u16_clamped(
             lookup.value("General", "PrismSupportHeight").unwrap_or(""),
         )
         .unwrap_or(0),
         support_max: parse_u16_clamped(lookup.value("General", "PrismSupportMax").unwrap_or(""))
             .unwrap_or(0),
+        support_delay: lookup.value("General", "PrismSupportDelay").and_then(parse_u16_clamped),
+        support_duration: lookup.value("General", "PrismSupportDuration").and_then(parse_u16_clamped),
         support_modifier_1000: parse_millipercent_u16(
             lookup
                 .value("General", "PrismSupportModifier")
@@ -1488,6 +1543,13 @@ fn parse_radar(lookup: &SectionIndex<'_>) -> RadarGlobals {
 
 fn parse_audio_visual(lookup: &SectionIndex<'_>) -> AudioVisualGlobals {
     let mut av = AudioVisualGlobals::default();
+    if let Some(minutes) = lookup.value("AudioVisual", "IdleActionFrequency")
+        .and_then(parse_number).filter(|v| *v >= 0.0)
+    {
+        av.idle_period_q16 = (minutes * 900.0 * 65_536.0).round() as u32;
+    }
+    av.pose_dir = lookup.value("AudioVisual", "PoseDir")
+        .and_then(|v| v.trim().parse::<i32>().ok()).unwrap_or_default() as u8;
     // AllyReveal / Ambient* live under [AudioVisual]; fall back to [General] keys.
     av.ally_reveal = parse_bool(
         lookup
@@ -1938,6 +2000,37 @@ mod tests {
             &[("RadColor", "40, 50, 60")],
         )]));
         assert_eq!(custom.general.radiation.color, [40, 50, 60]);
+    }
+
+    #[test]
+    fn attack_rate_does_not_inherit_guard_or_hunt() {
+        let rules = Rules::new(&sections(&[
+            ("Guard", &[("Rate", ".050")]),
+            ("Hunt", &[("Rate", ".030")]),
+            ("Attack", &[("Rate", ".016")]),
+        ]));
+        assert_eq!(rules.general.attack_ticks, 14);
+        assert_eq!(rules.general.hunt_ticks, 26);
+        assert_eq!(rules.general.guard_ground_ticks, 45);
+    }
+
+    #[test]
+    fn hunt_period_is_independent_of_guard_and_allows_subtick_values() {
+        for (value, ticks) in [(".016", 14), (".030", 26), (".001", 0)] {
+            let rules = Rules::new(&sections(&[
+                ("Guard", &[("Rate", ".050")]),
+                ("Hunt", &[("Rate", value)]),
+            ]));
+            assert_eq!(rules.general.hunt_ticks, ticks);
+        }
+    }
+
+    #[test]
+    fn idle_period_preserves_subticks_and_explicit_zero() {
+        for (value, period) in [("0", 0), (".015", 27 << 15), ("bad", 135 << 16)] {
+            let rules = Rules::new(&sections(&[("AudioVisual", &[("IdleActionFrequency", value)])]));
+            assert_eq!(rules.general.audio_visual.idle_period_q16, period);
+        }
     }
 
     #[test]

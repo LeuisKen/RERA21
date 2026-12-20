@@ -690,6 +690,24 @@ impl super::BattleSession {
         battle.unit_panicked(id)
     }
 
+    /// Visible attack sequence, including the recovery cels after release.
+    pub fn infantry_fire_stage(&self, id: u32) -> Option<u16> {
+        let battle = self.battle.as_ref()?;
+        let stage = battle.infantry_fire_frame(id)?;
+        let unit = super::unit_by_sorted_id(battle.units(), id)?;
+        (unit.kind == KIND_INFANTRY && unit.hp > 0
+            && super::unit_visible(unit, self.vision.as_ref(), battle))
+            .then_some(stage)
+    }
+
+    /// Rotor and landing transitions use the same visibility gate as other unit poses.
+    pub fn rotor_pose(&self, id: u32) -> Option<(u32, Option<(bool, u32)>)> {
+        let battle = self.battle.as_ref()?;
+        let state = battle.rotor_pose(id)?;
+        let unit = super::unit_by_sorted_id(battle.units(), id)?;
+        super::unit_visible(unit, self.vision.as_ref(), battle).then_some(state)
+    }
+
     /// Living, visible infantry deploy / undeploy age for native sprites.
     ///
     /// Probes sim `Battle::infantry_stance` first so never-swapped ids exit after

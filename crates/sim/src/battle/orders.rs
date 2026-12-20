@@ -1158,7 +1158,7 @@ impl Battle {
         match self.index_of(id) {
             Some(i) => {
                 let u = self.units[i];
-                u.side == SIDE_PLAYER && u.hp > 0
+                u.side == SIDE_PLAYER && u.hp > 0 && self.agents[i].motion.bridge_fall == 0
             }
             None => false,
         }

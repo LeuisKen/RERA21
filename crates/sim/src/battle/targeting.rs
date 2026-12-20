@@ -7,6 +7,9 @@
 //! combat visibility from [`super::detection`]. Limbo / OpenTopped passive
 //! acquire uses [`Battle::nearest_hostile_from_cell`] with the same cloak gate.
 
+mod passive;
+pub(super) use passive::PassiveScan;
+
 use alloc::vec::Vec;
 
 use crate::spatial::{Point, SpatialIndex};
@@ -88,6 +91,17 @@ impl Battle {
         self.is_shelter(id) && self.shelter_cargo_count(id) > 0
     }
 
+    /// A map-assigned jumpjet guard can engage a nearby hostile structure
+    /// even when its threat score is zero. Do not extend this exception to
+    /// other missions, illegal targets, or long-range candidate queries.
+    fn local_guard_candidate(&self, attacker: usize, ui: usize) -> bool {
+        self.auto_candidate(ui)
+            || (self.agents[ui].low_threat_structure
+                && self.agents[attacker].motion.parked_guard
+                && !self.agents[attacker].hunting
+                && self.hostile(self.units[attacker].side, self.units[ui].side))
+    }
+
     /// `CanPassiveAquire=no`: refuse picking a new auto-acquire target.
     /// Berserk overrides the passive gate (baseline AttackTrait).
     fn refuses_passive_acquire(&self, attacker: usize) -> bool {
@@ -154,7 +168,7 @@ impl Battle {
             if !self.targeting_candidate_ok(attacker, ui, side) {
                 continue;
             }
-            if !self.auto_candidate(ui) {
+            if !self.local_guard_candidate(attacker, ui) {
                 continue;
             }
             if !self.can_engage_target(attacker, ui) {
@@ -218,7 +232,7 @@ impl Battle {
             if !self.targeting_candidate_ok(attacker, ui, side) {
                 continue;
             }
-            if !self.auto_candidate(ui) {
+            if !self.local_guard_candidate(attacker, ui) {
                 continue;
             }
             if !self.can_engage_target(attacker, ui) {
@@ -443,6 +457,12 @@ mod tests {
 
     fn min_ballistics(minimum_cells: u32) -> Ballistics {
         Ballistics {
+            arm: 0,
+            turn: 0,
+            gravity: 0,
+            instant: Default::default(),
+            mount: Default::default(),
+            laser_id: 0,
             impact_id: 0,
             style: 0,
             speed_256: 0,
@@ -456,6 +476,7 @@ mod tests {
             launch_ticks: 0,
             acceleration_q8: 0,
             beam: None,
+            ..Default::default()
         }
     }
 

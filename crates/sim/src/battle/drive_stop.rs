@@ -73,10 +73,11 @@ impl Battle {
                     continue;
                 }
                 let (x, y) = (u.x + dx, u.y + dy);
-                let Some(cell) = self.cell_index(x, y) else {
+                let Some((cell, deck)) = self.move_surface(x, y, MOBILITY_LAND, Some(u.id)) else {
                     continue;
                 };
-                let Some(mark) = self.layer_mark(cell, MOBILITY_LAND).checked_sub(1) else {
+                let upper = deck && self.high_deck_at(cell);
+                let Some(mark) = self.deck_mark(cell, upper).checked_sub(1) else {
                     continue;
                 };
                 let other = mark as usize;
@@ -87,8 +88,7 @@ impl Battle {
                     || (peer.x, peer.y) != (x, y)
                     || !self.unit_mobile(other)
                     || !self.allied(u.side, peer.side)
-                    || self.unit_on_bridge(peer.id) != on_bridge
-                    || !self.terrain_passable_at(cell, MOBILITY_LAND)
+                    || self.unit_on_bridge(peer.id) != deck
                     || (!self.agents[ui].path_outside && !self.cell_playable(x, y))
                 {
                     continue;
@@ -104,13 +104,13 @@ impl Battle {
                     continue;
                 }
                 if let Some(grid) = self.terrain_grid() {
-                    if grid.edge_ok((u.x, u.y), on_bridge, (x, y), on_bridge) == EdgeLink::Blocked
+                    if grid.edge_ok((u.x, u.y), on_bridge, (x, y), deck) == EdgeLink::Blocked
                         || grid.passable_speed(
                             x,
                             y,
                             SpeedClass::Track,
                             false,
-                            on_bridge,
+                            deck,
                             self.crush_walls(),
                         ) == 0
                     {

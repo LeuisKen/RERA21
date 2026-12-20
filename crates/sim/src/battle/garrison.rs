@@ -50,6 +50,10 @@ pub struct Quarters {
     pub evac_at: Option<u32>,
     /// Building accepts engineer repair (`Repairable=yes`).
     pub repairable: bool,
+    /// Engineers restore a nearby broken span instead of healing this building.
+    pub bridge_repair_hut: bool,
+    /// An idle vehicle must leave the footprint of a newly restored high span.
+    pub too_big_to_fit_under_bridge: bool,
     /// Building accepts spy infiltrate (`Spyable=yes`).
     pub spyable: bool,
     /// Infantry hospital enter / heal (`Hospital=yes`).
@@ -85,6 +89,8 @@ impl Default for Quarters {
             claim_side: CLAIM_UNSET,
             evac_at: None,
             repairable: false,
+            bridge_repair_hut: false,
+            too_big_to_fit_under_bridge: false,
             spyable: false,
             hospital: false,
             grinding: false,
@@ -929,7 +935,7 @@ impl Battle {
         if u.hp <= 0 || u.kind != KIND_INFANTRY {
             return false;
         }
-        if self.agents[ui].mobility == MOBILITY_FLY {
+        if self.agents[ui].mobility == MOBILITY_FLY || self.agents[ui].motion.bridge_fall != 0 {
             return false;
         }
         if !self.agents[ui]

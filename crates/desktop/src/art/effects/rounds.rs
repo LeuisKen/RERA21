@@ -4,7 +4,7 @@ use super::{
 };
 use crate::art::{beam_cell_world3, beam_muzzle_world3, beam_world3_to_iso};
 use rera21_assets::ini::Ini;
-use rera21_match::battle::{ShotDto, UnitDto};
+use rera21_match::battle::{MissileSample, RoundHold, ShotDto, UnitDto};
 use std::{collections::HashMap, rc::Rc};
 
 type Point = (i32, i32);
@@ -24,7 +24,7 @@ struct Plan {
     offset: Point,
     body: Option<Rc<Clip>>,
     rotates: bool,
-    gravity: f64,
+    shadows: Vec<std::cell::OnceCell<crate::canvas::Image>>,
     smoke: Option<(String, u32)>,
     line: Option<Line>,
 }
@@ -32,16 +32,42 @@ struct Plan {
 struct Flash {
     id: u32,
     tick: u32,
+    clock: u64,
+    age: u32,
     at: Point,
     clip: Rc<Clip>,
 }
 
+impl Rounds {
+    pub(super) fn sync_flashes(&mut self, mut age: impl FnMut(u64) -> Option<u32>) {
+        self.flashes.retain_mut(|flash| {
+            if flash.clock == 0 {
+                return true;
+            }
+            let Some(current) = age(flash.clock) else { return false };
+            flash.age = current;
+            true
+        });
+    }
+
+    pub(super) fn finish_shell(&mut self, from: u32, slot: u8, tick: u32) {
+        self.flying.retain(|r| (r.id, r.slot, r.tick) != (from, slot, tick));
+    }
+}
+
 struct Round {
+    slot: u8,
+    guided: bool,
+    pending_launch: bool,
+    direction: Option<World>,
     id: u32,
     tracking: Option<(u32, u8)>,
+    arc: Option<[i32; 4]>,
     tick: u32,
     duration: u32,
     elapsed: u32,
+    held: u32,
+    last_hold: u32,
     at: World,
     aim: World,
     plan: Rc<Plan>,
@@ -86,7 +112,8 @@ fn weapon_parts<'a>(
     secondary: bool,
 ) -> (&'a str, Option<&'a str>, bool) {
     let slot = if secondary { "Secondary" } else { "Primary" };
-    let Some(weapon) = rules.get(tid, slot).and_then(stem) else {
+    let indexed = if secondary { "Weapon2" } else { "Weapon1" };
+    let Some(weapon) = rules.get(tid, slot).or_else(|| rules.get(tid, indexed)).and_then(stem) else {
         return ("", None, false);
     };
     let flashes = if flag_yes(rules.get(weapon, "LimboLaunch")) {
@@ -103,16 +130,13 @@ fn weapon_parts<'a>(
     (
         flashes,
         rules.get(proj, "Image").and_then(stem),
-        flag_yes(rules.get(proj, "Arcing")),
+        !super::super::flag_no(rules.get(proj, "Shadow")),
     )
 }
 
 // Muzzle lists run clockwise from screen north. Map north projects northeast.
 fn flash_index(yaw32: u16, count: usize) -> usize {
-    if count == 1 {
-        return 0;
-    }
-    ((45 * 32 - i32::from(yaw32) + 45 * 16).rem_euclid(360 * 32) / (45 * 32)) as usize
+    rera21_match::battle::Ballistics::muzzle_index(yaw32, count)
 }
 
 // Projectile SHP faces run counterclockwise. A moving missile can turn after launch.
@@ -192,7 +216,7 @@ impl Art {
         {
             return Rc::clone(plan);
         }
-        let (anim, image, arcing) = weapon_parts(&self.rules, tid, secondary);
+        let (anim, image, casts_shadow) = weapon_parts(&self.rules, tid, secondary);
         let image = image.map(str::to_owned);
         let names = anim.to_owned();
         let mut plan = Plan::default();
@@ -210,13 +234,8 @@ impl Art {
             plan.rotates = flag_yes(self.art_ini.get(&name, "Rotates"));
             plan.smoke = smoke_spec(&self.art_ini, &name);
             plan.line = line_spec(&self.art_ini, &name);
-            if arcing {
-                plan.gravity = self
-                    .rules
-                    .get("AudioVisual", "Gravity")
-                    .and_then(|v| v.trim().parse::<f64>().ok())
-                    .filter(|g| g.is_finite() && *g >= 0.0)
-                    .unwrap_or(6.0);
+            if casts_shadow && let Some(clip) = &plan.body {
+                plan.shadows.resize_with(clip.frames.len(), Default::default);
             }
         }
         let plan = Rc::new(plan);
@@ -240,13 +259,19 @@ impl Art {
         };
         let plan = self.round_plan(lib, tid.trim(), shot.slot != 0);
         let source_z = land.z_at(shot.x, shot.y).saturating_add(shot.source_lift);
-        let at = beam_muzzle_world3(shot.x, shot.y, source_z, delta.0, delta.1, delta.2);
+        let mut at = beam_muzzle_world3(shot.x, shot.y, source_z, delta.0, delta.1, delta.2);
+        at.1 += f64::from(shot.source_air_height) + f64::from(land.rise(shot.x,shot.y,0,0));
+        if let Some([x, y, z]) = shot.projectile_position {
+            at = (f64::from(x), f64::from(z), f64::from(y));
+        }
         let index = flash_index(shot.yaw32, plan.flashes.len());
         if let Some(Some(clip)) = plan.flashes.get(index) {
             let (x, y) = project(at);
             self.effects.rounds.flashes.push(Flash {
                 id: shot.from,
                 tick: shot.tick,
+                clock: shot.animation_id,
+                age: 0,
                 clip: Rc::clone(clip),
                 at: (x + plan.offset.0, y + plan.offset.1),
             });
@@ -256,16 +281,22 @@ impl Art {
             return;
         }
         let target_z = land.z_at(shot.tx, shot.ty).saturating_add(shot.target_lift);
-        let aim = beam_cell_world3(shot.tx, shot.ty, target_z);
-        if let Some((kind, _)) = &plan.smoke {
-            self.trail_particle(lib, kind, project(at), shot.tick, shot.from);
-        }
+        let mut aim = beam_cell_world3(shot.tx, shot.ty, target_z);
+        aim.1 += f64::from(shot.target_air_height) + f64::from(land.rise(shot.tx,shot.ty,0,0));
+        let guided = shot.style == 2 && shot.projectile_position.is_some();
         self.effects.rounds.flying.push(Round {
+            slot: shot.slot,
+            guided,
+            pending_launch: !guided,
+            direction: None,
             id: shot.from,
+            arc: shot.arc,
             tracking: (shot.style == 2 && shot.to != 0).then_some((shot.to, shot.target_lift)),
             tick: shot.tick,
             duration: u32::from(shot.flight),
             elapsed: 0,
+            held: 0,
+            last_hold: 0,
             at,
             aim,
             plan,
@@ -279,10 +310,11 @@ impl Art {
         land: &Terrain,
         units: &[UnitDto],
         now: u32,
+        (samples, holds): (&[MissileSample], &[RoundHold]),
     ) {
         let rounds = &mut self.effects.rounds;
         rounds.flashes.retain(|f| {
-            now.checked_sub(f.tick)
+            f.clock != 0 || now.checked_sub(f.tick)
                 .and_then(|age| f.clip.index(age, false))
                 .is_some()
         });
@@ -290,13 +322,41 @@ impl Art {
         // Reuse capacity while allowing the particle system to access Art.
         let mut flying = std::mem::take(&mut rounds.flying);
         flying.retain_mut(|round| {
+            if round.guided {
+                let key = (round.tick, round.id, round.slot);
+                let i = samples.partition_point(|sample| sample.key() < key);
+                let mut last = None;
+                for s in samples[i..].iter().take_while(|sample| sample.key() == key) {
+                    let a = project(round.at);
+                    let [x, y, z] = s.position.map(f64::from);
+                    round.at = (x, z, y);
+                    let [dx, dy, dz] = s.velocity.map(f64::from);
+                    round.direction = Some((x+dx, z+dz, y+dy));
+                    let b = project(round.at);
+                    if let Some(line) = round.plan.line {
+                        let segment = Segment { a, b, tick: s.tick, line };
+                        if a != b && segment.alpha(now)>0 {
+                            self.effects.rounds.lines.push(segment);
+                        }
+                    }
+                    if let Some((kind, delay)) = &round.plan.smoke {
+                        if (s.tick - s.launched) % *delay == 0 {
+                            self.trail_particle(lib, kind, b, s.tick, round.id);
+                        }
+                    }
+                    last = Some(s.tick);
+                    round.guided = true;
+                }
+                return last == Some(now);
+            }
             if let Some((id, lift)) = round.tracking {
                 if let Some(u) = unit(units, id).filter(|u| u.hp > 0) {
                     round.aim =
                         beam_cell_world3(u.x, u.y, land.z_at(u.x, u.y).saturating_add(lift));
+                    round.aim.1 += f64::from(u.air_height) + f64::from(land.rise(u.x,u.y,0,0));
                 }
             }
-            round.progress(now, |sample| match sample {
+            round.progress_with_holds(now, holds, |sample| match sample {
                 Trail::Line(segment) => self.effects.rounds.lines.push(segment),
                 Trail::Smoke(kind, at, tick, id) => self.trail_particle(lib, kind, at, tick, id),
             })
@@ -304,17 +364,15 @@ impl Art {
         self.effects.rounds.flying = flying;
     }
 
-    pub(crate) fn paint_rounds(&mut self, c: &mut Canvas, _land: &Terrain, cam: Point, now: u32) {
+    pub(crate) fn paint_rounds(&mut self, c: &mut Canvas, land: &Terrain, cam: Point, now: u32) {
         let fx = &mut self.effects;
         let offset = (556 - cam.0, 480 - cam.1);
         for segment in &fx.rounds.lines {
             segment.paint(c, offset, now);
         }
         for flash in &fx.rounds.flashes {
-            let Some(frame) = now
-                .checked_sub(flash.tick)
-                .and_then(|age| flash.clip.index(age, false))
-            else {
+            let age = if flash.clock != 0 { flash.age } else { now.saturating_sub(flash.tick) };
+            let Some(frame) = flash.clip.index(age, false) else {
                 continue;
             };
             paint(
@@ -328,15 +386,34 @@ impl Art {
             );
         }
         for round in &fx.rounds.flying {
+            if now < round.tick {
+                continue;
+            }
             let Some(clip) = &round.plan.body else {
                 continue;
             };
             let frame = if round.plan.rotates && clip.frames.len() >= 32 {
-                shell_index(round.at, round.aim)
+                shell_index(round.at, round.direction.unwrap_or(round.aim))
             } else {
                 0
             };
             let (x, y) = project(round.at);
+            if let Some(shadow) = round.plan.shadows.get(frame)
+                && let Some(cel) = clip.frames[frame].get_or_init(|| clip.decode(frame))
+            {
+                let mask = shadow.get_or_init(|| {
+                    let mut pixels = vec![0; cel.image.pixels.len()];
+                    for (dest, src) in pixels.chunks_exact_mut(4).zip(cel.image.pixels.chunks_exact(4)) {
+                        dest[3] = src[3] / 2;
+                    }
+                    crate::canvas::Image::new(cel.image.w, cel.image.h, pixels)
+                });
+                let cx = (round.at.0 / 256.0).round() as i32;
+                let cy = (round.at.2 / 256.0).round() as i32;
+                let floor = beam_cell_world3(cx, cy, land.z_at(cx, cy)).1;
+                let sy = project((round.at.0, floor, round.at.2)).1;
+                c.blit(mask, x + offset.0 + cel.dx, sy + offset.1 + cel.dy);
+            }
             paint(
                 c,
                 &mut fx.drawn,
@@ -356,10 +433,43 @@ enum Trail<'a> {
 }
 
 impl Round {
+    fn progress_with_holds(&mut self, now: u32, holds: &[RoundHold], mut emit: impl FnMut(Trail<'_>)) -> bool {
+        if !holds.is_empty() {
+            let key = (self.tick, self.id, self.slot);
+            let i = holds.partition_point(|h| h.key() < key);
+            for h in holds[i..].iter().take_while(|h| h.key() == key) {
+                // Consecutive holds can begin on the launch visit, before
+                // there is any elapsed movement to disambiguate a repaint.
+                if h.tick > now || (self.held != 0 && h.tick <= self.last_hold) {
+                    continue;
+                }
+                if h.tick > self.tick && !self.progress(h.tick - 1, &mut emit) {
+                    return false;
+                }
+                self.held = self.held.saturating_add(1);
+                self.last_hold = h.tick;
+            }
+        }
+        self.progress(now, emit)
+    }
+
     fn progress(&mut self, now: u32, mut emit: impl FnMut(Trail<'_>)) -> bool {
-        let Some(age) = now.checked_sub(self.tick) else {
-            return false;
+        let Some(age) = now.checked_sub(self.tick.saturating_add(self.held)) else {
+            return now >= self.tick;
         };
+        // A projectile exists at its socket as soon as it is fired. Only
+        // the first actual visit advances it and emits the initial trail.
+        if self.pending_launch {
+            self.pending_launch = false;
+            if let Some([vx, vy, vz, g]) = self.arc {
+                self.at.0 += f64::from(vx);
+                self.at.2 += f64::from(vy);
+                self.at.1 += f64::from(vz - g);
+            }
+            if let Some((kind, _)) = &self.plan.smoke {
+                emit(Trail::Smoke(kind, project(self.at), self.tick + self.held, self.id));
+            }
+        }
         let end = age.min(self.duration);
         if end <= self.elapsed {
             return end < self.duration;
@@ -371,7 +481,7 @@ impl Round {
             while self.elapsed < end {
                 self.advance_to(self.elapsed + 1);
                 let b = project(self.at);
-                let tick = self.tick + self.elapsed;
+                let tick = self.tick + self.held + self.elapsed;
                 if let Some(line) = self.plan.line {
                     let seg = Segment { a, b, tick, line };
                     if a != b && seg.alpha(now) > 0 {
@@ -394,10 +504,18 @@ impl Round {
     /// retroactively moving the missile when the target changes course.
     fn advance_to(&mut self, end: u32) {
         let dt = f64::from(end - self.elapsed);
+        if let Some([vx, vy, vz, g]) = self.arc {
+            let sum = dt * (f64::from(self.elapsed) + f64::from(end) + 3.0) * 0.5;
+            self.at.0 += f64::from(vx) * dt;
+            self.at.2 += f64::from(vy) * dt;
+            self.at.1 += f64::from(vz) * dt - f64::from(g) * sum;
+            self.elapsed = end;
+            return;
+        }
         let left = f64::from(self.duration - self.elapsed);
         let t = dt / left;
         self.at.0 += (self.aim.0 - self.at.0) * t;
-        self.at.1 += (self.aim.1 - self.at.1) * t + self.plan.gravity * 0.5 * dt * (left - dt);
+        self.at.1 += (self.aim.1 - self.at.1) * t;
         self.at.2 += (self.aim.2 - self.at.2) * t;
         self.elapsed = end;
     }
@@ -489,22 +607,67 @@ mod tests {
 
     fn flight(gravity: f64) -> Round {
         Round {
+            slot: 0,
+            guided: false,
+            pending_launch: false,
+            direction: None,
             id: 7,
             tracking: None,
+            arc: (gravity > 0.0).then_some([74, 0, 26, gravity as i32]),
             tick: 90_000,
             duration: 8,
             elapsed: 0,
+            held: 0,
+            last_hold: 0,
             at: beam_muzzle_world3(2, 2, 4, 0, 100, -150),
             aim: beam_cell_world3(6, 2, 2),
             plan: Rc::new(Plan {
-                gravity,
                 ..Plan::default()
             }),
         }
     }
 
     #[test]
-    fn multi_tick_arc_matches_single_steps_and_lands_on_the_deck() {
+    fn consecutive_holds_can_delay_the_first_visible_sample() {
+        let mut shell = flight(6.0);
+        shell.pending_launch = true;
+        let at = shell.at;
+        let first = RoundHold { launched: shell.tick, from: shell.id, slot: 0, tick: shell.tick };
+        let holds = [first, RoundHold { tick: first.tick + 1, ..first }];
+        for now in [90_000, 90_001, 90_001] {
+            assert!(shell.progress_with_holds(now, &holds, |_| {}));
+            assert_eq!(shell.elapsed, 0);
+            assert_eq!(shell.at, at);
+        }
+        assert_eq!(shell.held, 2);
+        for _ in 0..2 {
+            assert!(shell.progress_with_holds(90_002, &holds, |_| {}));
+            assert_eq!(shell.at, (at.0 + 74., at.1 + 20., at.2));
+        }
+        assert!(shell.progress_with_holds(90_003, &holds, |_| {}));
+        assert_eq!(shell.elapsed, 1);
+    }
+
+    #[test]
+    fn repeated_batch_holds_only_the_matching_round_and_never_advances_on_repaint() {
+        let mut shell = flight(6.0);
+        let mut expected = flight(6.0);
+        let hold = RoundHold { launched: 90_000, from: 7, slot: 0, tick: 90_003 };
+        let holds = [RoundHold { from: 6, ..hold }, hold, RoundHold { slot: 1, ..hold }];
+        expected.advance_to(2);
+        for _ in 0..2 {
+            assert!(shell.progress_with_holds(90_003, &holds, |_| {}));
+            assert_eq!(shell.at, expected.at);
+            assert_eq!(shell.held, 1);
+        }
+        expected.advance_to(7);
+        assert!(shell.progress_with_holds(90_008, &holds, |_| {}));
+        assert_eq!(shell.at, expected.at);
+        assert!(!shell.progress_with_holds(90_009, &holds, |_| {}));
+    }
+
+    #[test]
+    fn multi_tick_arc_matches_single_steps_and_preserves_the_launch_velocity() {
         let mut batch = flight(6.0);
         let mut single = flight(6.0);
         let start = batch.at;
@@ -513,9 +676,10 @@ mod tests {
             single.advance_to(tick);
         }
         assert_eq!(project(batch.at), project(single.at));
-        assert!((batch.at.1 - (start.1 + batch.aim.1) / 2.0 - 48.0).abs() < 1e-8);
+        assert_eq!(batch.at.1 - start.1, 20.0);
+        assert_eq!(batch.at.0 - start.0, 296.0);
         batch.advance_to(8);
-        assert_eq!(project(batch.at), (120, 90));
+        assert_eq!(batch.at.1 - start.1, -56.0);
     }
 
     #[test]
@@ -557,6 +721,7 @@ mod tests {
                 image: Image::new(1, 1, vec![80, 160, 240, 255]),
             };
             Rc::new(Clip {
+                full_light: true,
                 name: name.to_owned(),
                 bounds: Vec::new(),
                 bytes: Vec::new(),
@@ -564,7 +729,7 @@ mod tests {
                 team: None,
                 first: 0,
                 rate: 900,
-                translucent: false,
+                opacity: Some(255),
                 frames: vec![OnceCell::from(Some(frame))],
             })
         };
@@ -577,6 +742,8 @@ mod tests {
             at: origin,
             id: shell.id,
             tick: shell.tick,
+            clock: 0,
+            age: 0,
             clip: clip("Flash"),
         });
         art.effects.rounds.flying.push(shell);

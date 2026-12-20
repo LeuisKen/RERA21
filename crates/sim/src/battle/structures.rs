@@ -552,11 +552,12 @@ impl Battle {
     pub(super) fn rebuild_occupancy_with_structures(&mut self) {
         self.occ.fill(0);
         self.air_occ.clear();
+        self.deck_traffic.clear();
         self.occ_covered.clear();
         let n = self.units.len();
         for i in 0..n {
             let u = self.units[i];
-            if u.hp <= 0 {
+            if u.hp <= 0 || self.agents[i].motion.bridge_fall != 0 {
                 continue;
             }
             let mark = (i as u32).saturating_add(1);
@@ -568,6 +569,15 @@ impl Battle {
                     .get(i)
                     .map(|a| a.mobility)
                     .unwrap_or(MOBILITY_LAND);
+                if mode != MOBILITY_FLY && self.agents[i].motion.flags & super::FLAG_ON_BRIDGE != 0
+                    && self.high_deck_at(c)
+                {
+                    self.deck_traffic.entry(c).or_default().id = u.id;
+                    if u.kind == super::KIND_INFANTRY {
+                        let _ = self.infantry_claim_at(u.id, u.x, u.y, self.unit_sub_cell(u.id));
+                    }
+                    continue;
+                }
                 if mode != MOBILITY_FLY {
                     let cur = self.occ.get(c).copied().unwrap_or(0);
                     if cur != 0 && cur != mark {
@@ -677,7 +687,7 @@ impl Battle {
             while dx < w {
                 let cx = x + dx;
                 let cy = y + dy;
-                if !terrain_ok(self, cx, cy) {
+                if !terrain_ok(self, cx, cy) || self.terrain_object_mask(cx, cy).is_some() {
                     return false;
                 }
                 if self.cell_held_by_other(cx, cy, ignore_id) {

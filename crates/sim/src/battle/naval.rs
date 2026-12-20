@@ -22,6 +22,10 @@ pub struct NavalProfile {
     pub naval: bool,
     /// SpeedType = Float (water building / floater).
     pub floats: bool,
+    /// Movement wake period in simulation steps. Zero for submerged types.
+    pub wake_period: u8,
+    /// Only a water-bound ship locomotor owns a sailing track.
+    pub ship: Option<super::ShipRules>,
     /// Attacker is a spawned craft (UnderwaterSecondary uses primary vs subs).
     pub spawned: bool,
     /// Attacker had secondary promoted into the primary slot (no real secondary).

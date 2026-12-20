@@ -2,9 +2,12 @@
 
 mod building;
 mod effects;
+mod flight;
 mod infantry_fire;
 mod mining;
 mod voxel_layers;
+mod voxel_light;
+use voxel_light::{VoxelPages, VoxelPalette};
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -49,6 +52,10 @@ pub(crate) const PLAYER_COLORS: [[u8; 3]; 8] = [
     [40, 220, 220],
     [255, 110, 180],
 ];
+pub(crate) const HOUSE_COLORS: [&str; 8] = [
+    "DarkBlue", "DarkRed", "Green", "Gold", "Orange", "Purple", "LightBlue", "Magenta",
+];
+
 const HALF_W: f32 = 30.0;
 const HALF_H: f32 = 15.0;
 const UNIT_SCALE: f32 = 0.707_106_77 / HALF_W; // cos(45°)/30
@@ -187,6 +194,7 @@ enum TypeKind {
     },
     VehicleVxl {
         stem: String,
+        shadow_index: Option<usize>,
         /// Parsed geometry for this type; `Rc` shares across pose clones, `RefCell`
         /// lets the Art-wide byte budget drop a resident kit without replacing the type.
         kit: Rc<RefCell<Option<VxlVehicleKit>>>,
@@ -244,6 +252,9 @@ struct VehicleYaw {
 /// One retained pulsed beam (slots grow with active events on [`BeamBag`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct BeamEntry {
+    pub laser: Option<rera21_match::battle::LaserDto>,
+    pub source_air_height: u32,
+    pub target_air_height: u32,
     pub from: u32,
     pub to: u32,
     pub fire_tick: u32,
@@ -263,17 +274,42 @@ pub(crate) struct BeamEntry {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct BeamMount {
     pub sockets: [Option<(i32, i32, i32)>; 2],
+    pub fixed_pixels: [Option<[i16; 2]>; 2],
     pub turret: i32,
+    pub turret_xy: [i16; 2],
 }
 
 /// Per-battle pulsed-beam retain bag — owned by [`Art`], no process globals.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct BeamBag {
     mounts: HashMap<String, BeamMount>,
+    light_by_color: [Option<[u8; 3]>; HOUSE_COLORS.len()],
     /// Active beams; capacity reused across frames (no per-frame alloc on steady load).
     pub entries: Vec<BeamEntry>,
     /// Snapshot tick whose shots were already ingested — redraw skips re-admit.
     pub synced_tick: Option<u32>,
+}
+
+/// Emitted light uses the house hue, independent of the brightness of the
+/// unit's shaded paint. Approximate the measured full-strength pulse with
+/// one exposure curve across the palette, including custom color entries.
+fn house_light(hsv: &str) -> Option<[u8; 3]> {
+    let mut fields = hsv.split(',').map(|s| s.trim().parse::<u8>().ok());
+    let h = f64::from(fields.next()??) * 6.0 / 256.0;
+    let s = f64::from(fields.next()??) / 255.0;
+    if fields.next()?? == 0 {
+        return Some([0; 3]);
+    }
+    // Retain the white component of pastels. Strong colors reach full
+    // saturation, with a smooth transition in between.
+    let saturation = s.max((4.0 * (s - 0.30)).min(1.0));
+    let linear = [5.0, 3.0, 1.0].map(|shift| {
+        let k = (h + shift) % 6.0;
+        let component = 1.0 - saturation * k.min(4.0 - k).clamp(0.0, 1.0);
+        component.powf(0.6)
+    });
+    let norm = linear.iter().map(|x| x * x).sum::<f64>().sqrt();
+    Some(linear.map(|v| (235.0 * v / norm).round() as u8))
 }
 
 impl BeamBag {
@@ -291,7 +327,10 @@ impl BeamBag {
 pub struct Art {
     effects: effects::Effects,
     infantry_fire: infantry_fire::Tracks,
+    recoil: building::RecoilTracks,
     vehicle_layers: voxel_layers::Layers,
+    deployments: HashMap<String, Rc<flight::Deployment>>,
+    voxel_pages: Option<VoxelPages>,
     /// Pulsed combat beams for the active battle (isolated per `Art`).
     pub(crate) beams: BeamBag,
     theater: TheaterInfo,
@@ -328,7 +367,10 @@ impl Art {
         Self {
             effects: Default::default(),
             infantry_fire: Default::default(),
+            recoil: Default::default(),
             vehicle_layers: Default::default(),
+            deployments: HashMap::new(),
+            voxel_pages: None,
             beams: BeamBag::default(),
             idle_action_ticks: 0,
             shovel: mining::Shovel::default(),
@@ -375,7 +417,10 @@ impl Art {
         let mut art = Self {
             effects: Default::default(),
             infantry_fire: Default::default(),
+            recoil: Default::default(),
             vehicle_layers: Default::default(),
+            deployments: HashMap::new(),
+            voxel_pages: lib.read("voxels.vpl").ok().and_then(|data| VoxelPages::read(&data)),
             beams: BeamBag::default(),
             idle_action_ticks: idle_action_period_ticks(&rules),
             shovel: mining::Shovel::load(lib).unwrap_or_default(),
@@ -401,6 +446,22 @@ impl Art {
             let _ = art.resolve_type(lib, id, kind_hint_for_priority(id));
         }
         art
+    }
+
+    pub(crate) fn beam_house_rgb(&mut self, side: u8) -> [u8; 3] {
+        let index = self.seat_colors.get(side as usize).copied().flatten()
+            .or_else(|| match side {
+                0 => Some(self.player_color),
+                1 => Some(1),
+                _ => None,
+            });
+        if let Some(i) = index.map(usize::from).filter(|&i| i < HOUSE_COLORS.len()) {
+            return *self.beams.light_by_color[i].get_or_insert_with(|| {
+                self.rules.get("Colors", HOUSE_COLORS[i]).and_then(house_light)
+                    .unwrap_or(PLAYER_COLORS[i])
+            });
+        }
+        team_rgb(side, self.player_color, &self.seat_colors, self.neutral_rgb)
     }
 
     /// Remap side-0 team tint to skirmish seat color `0..7`. Clears sprite cache on change.
@@ -495,6 +556,22 @@ impl Art {
         )
     }
 
+    /// A ground sentry's simulation action has priority over the generic
+    /// standing animation. A missing or finished sequence returns to Ready.
+    pub(crate) fn sentry_idle_frame(
+        &mut self,
+        lib: &Library,
+        type_id: &str,
+        facing: u8,
+        (slot, age): (u8, u32),
+    ) -> Option<usize> {
+        if slot == 0 {
+            return None;
+        }
+        let seqs = infantry_idle_sequences(self, lib, type_id)?;
+        sentry_frame(seqs, slot, age, facing)
+    }
+
     /// Same as [`Art::sprite`], with infantry Panic and optional scripted VXL chassis yaw.
     ///
     /// Still frames (`frame == 0`) keep Ready even when panicked. Missing / empty Panic
@@ -527,7 +604,7 @@ impl Art {
             kind: pose.kind,
             side: pose.side,
             facing: pose.facing % FACINGS,
-            frame: pose.frame.min(6),
+            frame: if pose.kind == KIND_VEHICLE { pose.frame } else { pose.frame.min(6) },
             turret_yaw32: pose.turret_yaw32.map(|y| y % YAW32_CIRCLE),
             chassis_yaw32: pose.chassis_yaw32.map(|y| y % YAW32_CIRCLE),
             panicked: pose.panicked,
@@ -667,7 +744,7 @@ impl Art {
                     ShpAnchor::Infantry,
                 )
             }
-            TypeKind::VehicleVxl { stem, kit } => {
+            TypeKind::VehicleVxl { stem, kit, .. } => {
                 let hva_frame = if pose.frame == 0 {
                     0
                 } else {
@@ -808,6 +885,7 @@ impl Art {
             return Some(TypeArt {
                 kind: TypeKind::VehicleVxl {
                     stem,
+                    shadow_index: flight::shadow_index(&self.art_ini, &art_name),
                     kit: Rc::new(RefCell::new(None)),
                 },
             });
@@ -910,7 +988,7 @@ impl Art {
         hva_frame: usize,
         team: [u8; 3],
     ) -> Option<CachedSprite> {
-        let pal = self.palette.as_ref()?;
+        let pal = VoxelPalette { colors: self.palette.as_ref()?, pages: self.voxel_pages.as_ref() };
         // Hit: borrow retained geometry only — no type-table walk.
         {
             let guard = kit_cell.borrow();
@@ -939,6 +1017,10 @@ impl Art {
                 }
                 _ => None,
             })
+            .chain(self.building_plans.borrow().values().filter_map(|plan| {
+                let kit = plan.as_ref()?.turret_kit()?;
+                kit.borrow().as_ref().map(|parsed| parsed.bytes)
+            }))
             .fold(0usize, usize::saturating_add)
     }
 
@@ -960,7 +1042,9 @@ impl Art {
             }
         });
         let Some(key) = victim else {
-            return false;
+            return self.building_plans.borrow().values()
+                .filter_map(|plan| plan.as_ref()?.turret_kit())
+                .any(|kit| !Rc::ptr_eq(kit, skip) && kit.borrow_mut().take().is_some());
         };
         match self.types.get(&key) {
             Some(Some(TypeArt {
@@ -1041,6 +1125,10 @@ struct VxlVehicleKit {
     bytes: usize,
 }
 
+fn voxel_display_yaw(yaw: u16) -> u16 {
+    ((yaw % YAW32_CIRCLE + 180) / 360 * 360) % YAW32_CIRCLE
+}
+
 impl VxlVehicleKit {
     fn animation_frame(&self, frame: usize) -> usize {
         let period = self.parts.iter()
@@ -1057,9 +1145,8 @@ impl VxlVehicleKit {
             pose.facing = 0;
             // Chassis and barrel choose their own display bin. The simulation
             // keeps its full angle for movement and firing.
-            let display = |yaw: u16| ((yaw % YAW32_CIRCLE + 180) / 360 * 360) % YAW32_CIRCLE;
-            pose.chassis_yaw32 = pose.chassis_yaw32.map(display);
-            pose.turret_yaw32 = pose.turret_yaw32.map(display);
+            pose.chassis_yaw32 = pose.chassis_yaw32.map(voxel_display_yaw);
+            pose.turret_yaw32 = pose.turret_yaw32.map(voxel_display_yaw);
         }
         if self.parts.len() == 1 {
             pose.turret_yaw32 = None;
@@ -1070,7 +1157,7 @@ impl VxlVehicleKit {
 
 fn raster_vehicle_kit(
     kit: &VxlVehicleKit,
-    pal: &Palette,
+    pal: VoxelPalette<'_>,
     yaw: VehicleYaw,
     hva_frame: usize,
     team: [u8; 3],
@@ -1128,7 +1215,7 @@ fn load_vxl_part(lib: &Library, vxl_name: &str, hva_name: &str) -> Option<VxlPar
     if vxl.sections.is_empty() {
         return None;
     }
-    let hva = if lib.has(hva_name) {
+    let hva = if !hva_name.is_empty() && lib.has(hva_name) {
         lib.read(hva_name)
             .ok()
             .and_then(|b| Hva::parse(&b).ok())
@@ -1185,11 +1272,31 @@ struct Frag {
 
 fn rasterize_vxl(
     parts: &[VxlPart],
-    pal: &Palette,
+    pal: VoxelPalette<'_>,
     team: [u8; 3],
     body_rad: f32,
     turret_rad: Option<f32>,
     frame: usize,
+) -> Option<voxel_layers::Plane> {
+    rasterize_voxel_parts(parts, pal, team, body_rad, turret_rad, frame, VoxelPass::Vehicle)
+}
+
+#[derive(Clone, Copy)]
+enum VoxelPass {
+    Vehicle,
+    Mount(building::mount::Transform),
+    Airframe,
+    GroundProjection(usize),
+}
+
+fn rasterize_voxel_parts(
+    parts: &[VxlPart],
+    pal: VoxelPalette<'_>,
+    team: [u8; 3],
+    body_rad: f32,
+    turret_rad: Option<f32>,
+    frame: usize,
+    pass: VoxelPass,
 ) -> Option<voxel_layers::Plane> {
     let light = light_dir_map();
     let mut body = Vec::new();
@@ -1198,6 +1305,8 @@ fn rasterize_vxl(
     let mut min_sy = f32::INFINITY;
     let mut max_sx = f32::NEG_INFINITY;
     let mut max_sy = f32::NEG_INFINITY;
+    let mut model_bottom = None;
+    let mut model_top = i32::MAX;
 
     let expand = |min_sx: &mut f32,
                   min_sy: &mut f32,
@@ -1217,9 +1326,43 @@ fn rasterize_vxl(
         let angle = part_yaw_rad(part_index, body_rad, turret_rad);
         let cos = angle.cos();
         let sin = angle.sin();
+        let pitch = match pass {
+            VoxelPass::Mount(transform) => transform.pitch_rad(part_index),
+            _ => 0.0,
+        };
+        let mut lit_normals = None;
+        let mut extent = (f32::INFINITY, f32::NEG_INFINITY);
         for (si, section) in part.sections.iter().enumerate() {
-            let mat = section_matrix(part, section, si, frame);
+            if let VoxelPass::GroundProjection(index) = pass {
+                if part_index != 0 || si != index {
+                    continue;
+                }
+            }
+            let mut mat = section_matrix(part, section, si, frame);
+            if matches!(pass, VoxelPass::Vehicle) {
+                // Depth follows the projected section boxes, including empty
+                // space inside the model. Soft shadows have their own plane.
+                for x in [section.min[0], section.max[0]] {
+                    for y in [section.min[1], section.max[1]] {
+                        for z in [section.min[2], section.max[2]] {
+                            let [u, v, w] = mul_mat_point(&mat, x, y, z);
+                            let row = (HALF_H * (u*(cos+sin) - v*(cos-sin)) - HEIGHT*w) * UNIT_SCALE;
+                            extent.0 = extent.0.min(row);
+                            extent.1 = extent.1.max(row);
+                        }
+                    }
+                }
+            }
+            if let VoxelPass::Mount(transform) = pass {
+                transform.apply(part_index, &mut mat);
+            }
             let normals = normals_for(section.normals_mode)?;
+            if pal.pages.is_some() && !matches!(pass, VoxelPass::GroundProjection(_))
+                && !matches!(lit_normals, Some((mode, _)) if mode == section.normals_mode)
+            {
+                let pages = voxel_light::light_pages(normals, cos, sin, pitch);
+                lit_normals = Some((section.normals_mode, pages));
+            }
             let step = section_step(section);
             let cover = coverage_from_step(step, cos, sin);
             for v in &section.voxels {
@@ -1230,34 +1373,65 @@ fn rasterize_vxl(
                 let ly = section.min[1] + (v.y as f32 + 0.5) * step[1];
                 let lz = section.min[2] + (v.z as f32 + 0.5) * step[2];
                 let local = mul_mat_point(&mat, lx, ly, lz);
-                let rx = (local[0] * cos - local[1] * sin) * UNIT_SCALE;
-                let ry = (local[0] * sin + local[1] * cos) * UNIT_SCALE;
+                // VXL local Y is left-handed relative to map XY. Convert
+                // after section animation and before world yaw, for all passes.
+                let rx = (local[0] * cos + local[1] * sin) * UNIT_SCALE;
+                let ry = (local[0] * sin - local[1] * cos) * UNIT_SCALE;
+                if matches!(pass, VoxelPass::Vehicle | VoxelPass::GroundProjection(_)) {
+                    let shy = HALF_H * (rx + ry);
+                    let shx = HALF_W * (rx - ry);
+                    let shy_h = cover.1.min(cover.0);
+                    shadow.push(Frag {
+                        normal: 0,
+                        sx: shx,
+                        sy: shy,
+                        z: rx + ry - 1_000.0,
+                        r: 0,
+                        g: 0,
+                        b: 0,
+                        a: SHADOW_A,
+                        hx: cover.0,
+                        hy: shy_h,
+                    });
+                    expand(
+                        &mut min_sx,
+                        &mut min_sy,
+                        &mut max_sx,
+                        &mut max_sy,
+                        shx,
+                        shy,
+                        cover.0,
+                        shy_h,
+                    );
+                    if matches!(pass, VoxelPass::GroundProjection(_)) {
+                        continue;
+                    }
+                }
                 let rz = local[2] * UNIT_SCALE;
                 let sx = HALF_W * (rx - ry);
                 let sy = HALF_H * (rx + ry) - HEIGHT * rz;
                 let depth = rx + ry + rz * 2.0;
-                let rgba = pal.rgba(v.color, Some(team));
+                let (index, normal) = match (pal.pages, &lit_normals) {
+                    (Some(vpl), Some((_, table))) => {
+                        // Material zero receives only the live scene gain.
+                        // The authored lookup has already shaded the surface.
+                        (vpl.lookup(table[usize::from(v.normal)], v.color), 0)
+                    }
+                    _ => {
+                        let ni = usize::from(v.normal).min((normals.len() / 3).checked_sub(1)?) * 3;
+                        let [x, y, z] = mul_mat_normal(&mat, normals[ni], normals[ni + 1], normals[ni + 2]);
+                        (v.color, normal_code(x*cos + y*sin, x*sin - y*cos, z, light))
+                    }
+                };
+                let rgba = pal.colors.rgba(index, Some(team));
                 if rgba[3] == 0 {
                     continue;
                 }
-                let n_count = normals.len() / 3;
-                if n_count == 0 {
-                    continue;
-                }
-                // VXL normal is a 0-based table index; OOB clamps to last (mode-4 pads).
-                let ni = usize::from(v.normal).min(n_count - 1) * 3;
-                // Point and normal share the same yaw; light is in Rust map axes.
-                let local_n = mul_mat_normal(&mat, normals[ni], normals[ni + 1], normals[ni + 2]);
-                let nrx = local_n[0] * cos - local_n[1] * sin;
-                let nry = local_n[0] * sin + local_n[1] * cos;
-                let nrz = local_n[2];
-                // Cache the material, not the illuminated result: a change of light
-                // must not lose bright detail or require another model rasterization.
                 body.push(Frag {
                     sx,
                     sy,
                     z: depth,
-                    normal:normal_code(nrx,nry,nrz,light),
+                    normal,
                     r:rgba[0],
                     g:rgba[1],
                     b:rgba[2],
@@ -1275,36 +1449,19 @@ fn rasterize_vxl(
                     cover.0,
                     cover.1,
                 );
-                let shy = HALF_H * (rx + ry);
-                let shx = HALF_W * (rx - ry);
-                let shy_h = cover.1.min(cover.0);
-                shadow.push(Frag {
-                    normal: 0,
-                    sx: shx,
-                    sy: shy,
-                    z: rx + ry - 1_000.0,
-                    r: 0,
-                    g: 0,
-                    b: 0,
-                    a: SHADOW_A,
-                    hx: cover.0,
-                    hy: shy_h,
-                });
-                expand(
-                    &mut min_sx,
-                    &mut min_sy,
-                    &mut max_sx,
-                    &mut max_sy,
-                    shx,
-                    shy,
-                    cover.0,
-                    shy_h,
-                );
             }
+        }
+        if extent.0 <= extent.1 {
+            // Each independently cached part gets a four-row margin on
+            // either side before composing hull, turret and barrel.
+            let center = ((extent.0 + extent.1) * 0.5) as i32;
+            let span = (extent.1 - extent.0) as i32 + 8;
+            model_top = model_top.min(center - span/2);
+            model_bottom = model_bottom.max(Some(center + span - span / 2));
         }
     }
 
-    if body.is_empty() {
+    if body.is_empty() && shadow.is_empty() {
         return None;
     }
     let origin_x = min_sx.floor() as i32 - PAD;
@@ -1322,7 +1479,7 @@ fn rasterize_vxl(
     );
     Some(voxel_layers::Plane {
         x: origin_x, y: origin_y, w: width, h: height,
-        rgba: out, material, depth: zbuf,
+        rgba: out, material, depth: zbuf, model_bottom, model_top,
     })
 }
 
@@ -2036,11 +2193,33 @@ fn infantry_idle_cache_tag(
         return None;
     }
     let (unit_id, still) = pose.idle?;
+    let seqs = infantry_idle_sequences(art, lib, type_id)?;
+    let (tag, _seq, anim, face) =
+        pick_idle_fidget(seqs, unit_id, still, art.idle_action_ticks)?;
+    Some((tag, anim, face))
+}
+
+fn sentry_frame(seqs: InfantrySeqs, slot: u8, age: u32, facing: u8) -> Option<usize> {
+    const STAGE_TICKS: u32 = 4;
+    let (seq, lock) = match slot {
+        IDLE_TAG_1 => (seqs.idle1, seqs.idle1_facing),
+        IDLE_TAG_2 => (seqs.idle2, seqs.idle2_facing),
+        _ => return None,
+    };
+    let stage = (age / STAGE_TICKS) as usize;
+    if stage >= seq.frames {
+        return None;
+    }
+    let facing = lock.map(shp_facing_to_map).unwrap_or(facing);
+    Some(sequence_frame(seq.start, seq.frames, seq.facing_mult, facing, stage, 0))
+}
+
+fn infantry_idle_sequences(art: &mut Art, lib: &Library, type_id: &str) -> Option<InfantrySeqs> {
     let (idle1, idle2, face1, face2) = match infantry_idle_seqs_from_types(art, type_id) {
         TypesIdleHit::Hit(a, b, f1, f2) => (a, b, f1, f2),
         TypesIdleHit::Negative => return None,
         TypesIdleHit::Miss => {
-            let type_art = art.resolve_type(lib, type_id, pose.kind)?;
+            let type_art = art.resolve_type(lib, type_id, KIND_INFANTRY)?;
             match &type_art.kind {
                 TypeKind::Infantry {
                     idle1,
@@ -2053,7 +2232,7 @@ fn infantry_idle_cache_tag(
             }
         }
     };
-    let seqs = InfantrySeqs {
+    Some(InfantrySeqs {
         ready: empty_seq(),
         walk: empty_seq(),
         panic: empty_seq(),
@@ -2064,10 +2243,7 @@ fn infantry_idle_cache_tag(
         idle2,
         idle1_facing: face1,
         idle2_facing: face2,
-    };
-    let (tag, _seq, anim, face) =
-        pick_idle_fidget(seqs, unit_id, still, art.idle_action_ticks)?;
-    Some((tag, anim, face))
+    })
 }
 
 /// Result of a no-alloc `types` lookup for Idle1 / Idle2.
@@ -2713,7 +2889,7 @@ fn is_synthetic(id: &str) -> bool {
     matches!(normalize_id(id).as_str(), "" | "BASE" | "TANK" | "INFANTRY")
 }
 
-fn flag_yes(value: Option<&str>) -> bool {
+pub(crate) fn flag_yes(value: Option<&str>) -> bool {
     match value {
         Some(s) => {
             let s = s.trim().to_ascii_lowercase();
@@ -2809,36 +2985,6 @@ pub(crate) fn parse_turret_offset(raw: Option<&str>) -> i32 {
     parse_flh_component(raw.unwrap_or("")).unwrap_or(0)
 }
 
-/// Rotate FLH map-plane `(lateral, forward)` by muzzle facing (yaw32, 0=north CCW).
-/// Returns map-plane `(x, y)` before world remap (`world_z = -y`).
-pub(crate) fn beam_rotate_muzzle(lateral: i32, forward: i32, yaw32: u16) -> (f64, f64) {
-    let deg = f64::from((yaw32 % 11_520) / 32);
-    let rad = deg.to_radians();
-    let (sin, cos) = rad.sin_cos();
-    let lat = f64::from(lateral);
-    let fwd = f64::from(forward);
-    (lat * cos - fwd * sin, lat * sin + fwd * cos)
-}
-
-/// World lepton delta from cell centre for one muzzle (FLH + optional turret offset).
-/// `yaw32` rotates FLH; `body_yaw32` rotates `TurretOffset` (same as muzzle when equal).
-pub(crate) fn beam_muzzle_world_delta(
-    forward: i32,
-    lateral: i32,
-    vertical: i32,
-    yaw32: u16,
-    turret_offset: i32,
-    body_yaw32: u16,
-) -> (i32, i32, i32) {
-    let (mut mx, mut my) = beam_rotate_muzzle(lateral, forward, yaw32);
-    if turret_offset != 0 {
-        let (tx, ty) = beam_rotate_muzzle(0, turret_offset, body_yaw32);
-        mx += tx;
-        my += ty;
-    }
-    (mx.round() as i32, vertical, (-my).round() as i32)
-}
-
 /// Cell centre + muzzle delta → lepton world `(X, Y-up, Z)`.
 pub(crate) fn beam_muzzle_world3(
     cell_x: i32,
@@ -2861,9 +3007,26 @@ impl Art {
         if let Some(&mount) = self.beams.mounts.get(type_id) {
             return mount;
         }
+        let fixed_pixels = if flag_yes(self.rules.get(type_id, "Turret")) {
+            [None; 2]
+        } else {
+            let image = resolve_rules_image(&self.rules, type_id);
+            let section = resolve_art_section(&self.art_ini, &image, type_id);
+            ["PrimaryFirePixelOffset", "SecondaryFirePixelOffset"].map(|key| {
+                let raw = self.rules.get(type_id, key)
+                    .or_else(|| self.art_ini.get(&section, key))
+                    .or_else(|| self.art_ini.get(type_id, key))?;
+                let (x, y) = raw.split_once(',')?;
+                Some([x.trim().parse().ok()?, y.trim().parse().ok()?])
+            })
+        };
         let mount = BeamMount {
             sockets: [self.fire_flh(type_id, 0), self.fire_flh(type_id, 1)],
+            fixed_pixels,
             turret: self.turret_offset_leptons(type_id),
+            turret_xy: ["TurretAnimX", "TurretAnimY"].map(|k| {
+                self.rules.get(type_id, k).and_then(|s| s.trim().parse().ok()).unwrap_or(0)
+            }),
         };
         self.beams.mounts.insert(type_id.to_owned(), mount);
         mount
@@ -2883,8 +3046,12 @@ impl Art {
         } else {
             "SecondaryFireFLH"
         };
-        parse_fire_flh(self.art_ini.get(&art_name, key))
-            .or_else(|| parse_fire_flh(self.art_ini.get(raw, key)))
+        let numbered = if slot == 0 { "Weapon1FLH" } else { "Weapon2FLH" };
+        [key, numbered].into_iter().find_map(|field| {
+            parse_fire_flh(self.rules.get(raw, field))
+                .or_else(|| parse_fire_flh(self.art_ini.get(&art_name, field)))
+                .or_else(|| parse_fire_flh(self.art_ini.get(raw, field)))
+        })
     }
 
     /// `TurretOffset` leptons for a type id; missing → 0.
@@ -2955,6 +3122,29 @@ pub(crate) fn beam_for_each_wave_point(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn optical_house_light_tracks_authored_hues_and_neutral_intensity() {
+        // Peak increments sampled before a bright background clips a channel.
+        for (hsv, observed) in [
+            ("104,241,195", [0, 206, 123]),
+            ("153,214,212", [0, 125, 206]),
+            ("43,239,255", [165, 166, 0]),
+            ("0,230,255", [231, 0, 0]),
+            ("25,230,255", [198, 137, 0]),
+            ("201,201,189", [148, 0, 181]),
+            ("119,143,255", [0, 178, 156]),
+            ("221,102,255", [156, 105, 148]),
+        ] {
+            let color = house_light(hsv).unwrap();
+            assert!(color.into_iter().zip(observed).all(|(v, ref_v)| v.abs_diff(ref_v) <= 8),
+                "{hsv} produced {color:?}");
+        }
+        let [r, g, b] = house_light("0,0,240").unwrap();
+        assert!(r == g && g == b);
+        assert_eq!(house_light("0,0,0"), Some([0; 3]));
+        assert_eq!(house_light("broken"), None);
+    }
 
     #[test]
     fn beam_amplitude_grows_over_life_and_truncates() {
@@ -3042,14 +3232,12 @@ mod tests {
         assert_eq!(parse_turret_offset(None), 0);
         assert_eq!(parse_turret_offset(Some("128")), 128);
 
-        // North (yaw 0): forward → −world Z; lateral → +world X; vertical lifts Y.
-        let north = beam_muzzle_world_delta(100, 40, 80, 0, 0, 0);
-        assert_eq!(north, (40, 80, -100));
-        // East (270°): forward → +world X.
-        let east = beam_muzzle_world_delta(100, 0, 0, 270 * 32, 0, 0);
-        assert_eq!(east.0, 100);
-        assert_eq!(east.1, 0);
-        assert!(east.2.abs() <= 1, "east forward stays on X: {east:?}");
+        let gun = rera21_match::battle::GunMount {
+            flh: [100, 40, 80],
+            ..Default::default()
+        };
+        assert_eq!(gun.offset(0, 0), [-40, -100, 80]);
+        assert_eq!(gun.offset(270 * 32, 0), [100, -40, 80]);
         // Height only: iso wy decreases vs foot cell.
         let foot = beam_muzzle_world3(2, 3, 0, 0, 0, 0);
         let lifted = beam_muzzle_world3(2, 3, 0, 0, 80, 0);
@@ -3063,10 +3251,11 @@ mod tests {
     fn art_fire_flh_picks_slot_without_kind_guess() {
         let art = Art::bare_beams_with_art_ini(
             Ini::parse(
-                b"[DESO]\nPrimaryFireFLH=0,0,120\nSecondaryFireFLH=5,5,40\nTurretOffset=16\n",
+                b"[DESO]\nPrimaryFireFLH=0,0,120\nSecondaryFireFLH=5,5,40\nTurretOffset=16\n[Optics]\nWeapon1FLH=48,0,184\n",
             )
             .unwrap(),
         );
+        assert_eq!(art.fire_flh("Optics", 0), Some((48, 0, 184)));
         assert_eq!(art.fire_flh("DESO", 0), Some((0, 0, 120)));
         assert_eq!(art.fire_flh("DESO", 1), Some((5, 5, 40)));
         assert_eq!(art.turret_offset_leptons("DESO"), 16);
@@ -3080,6 +3269,9 @@ mod tests {
         let mut a = BeamBag::default();
         let mut b = BeamBag::default();
         a.entries.push(BeamEntry {
+            laser: None,
+            source_air_height: 0,
+            target_air_height: 0,
             from: 1,
             to: 2,
             fire_tick: 9,
@@ -3100,6 +3292,9 @@ mod tests {
         assert_eq!(a.len(), 0);
         assert_eq!(b.len(), 0);
         b.entries.push(BeamEntry {
+            laser: None,
+            source_air_height: 0,
+            target_air_height: 0,
             from: 0,
             to: 0,
             fire_tick: 0,
@@ -4123,6 +4318,20 @@ Deploy=300,15,0\nDeployed=292,1,1\nUndeploy=276,2,2\n",
     }
 
     #[test]
+    fn sentry_idle_follows_the_selected_slot_once_and_holds_each_stage_four_ticks() {
+        let art = Ini::parse(
+            b"[Guard]\nSequence=Seq\n[Seq]\nReady=0,1,1\nIdle1=56,15,0,S\nIdle2=71,15,0,E\n",
+        ).unwrap();
+        let seqs = infantry_sequence(&art, "Guard", 128);
+        for (age, frame) in [(0, 56), (11, 58), (12, 59), (15, 59), (16, 60), (59, 70)] {
+            assert_eq!(sentry_frame(seqs, 1, age, 3), Some(frame));
+        }
+        assert_eq!(sentry_frame(seqs, 1, 60, 3), None);
+        assert_eq!(sentry_frame(seqs, 2, 0, 3), Some(71));
+        assert_eq!(sentry_frame(seqs, 0, 0, 3), None);
+    }
+
+    #[test]
     fn infantry_sequence_reads_idle_slots_and_facing_letters() {
         let art = Ini::parse(
             b"[GI]\nSequence=GISequence\n[GISequence]\nReady=0,1,1\nWalk=8,6,6\n\
@@ -4363,7 +4572,10 @@ Idle1=56,15,0,W\nIdle2=71,14,0,E\n",
         Art {
             effects: Default::default(),
             infantry_fire: Default::default(),
+            recoil: Default::default(),
             vehicle_layers: Default::default(),
+            deployments: HashMap::new(),
+            voxel_pages: None,
             beams: BeamBag::default(),
             idle_action_ticks: idle_action_period_ticks(&rules),
             shovel: mining::Shovel::default(),
@@ -4566,8 +4778,9 @@ Idle1=56,15,0,W\nIdle2=71,14,0,E\n",
             for tur in [0, 24, 71, 723, 2801, 5130, 9959] {
                 let a = yaw32_to_rad(body);
                 let b = yaw32_to_rad(tur);
-                let expected = rasterize_vxl(&kit.parts, &pal, team, a, Some(b), 0).unwrap().sprite();
-                let got = cache.composite("vehicle", &kit.parts, &pal, team, (a,b), 0).unwrap();
+                let colors = VoxelPalette { colors: &pal, pages: None };
+                let expected = rasterize_vxl(&kit.parts, colors, team, a, Some(b), 0).unwrap().sprite();
+                let got = cache.composite("vehicle", &kit.parts, colors, team, (a,b), 0).unwrap();
                 assert_eq!((got.ox,got.oy), (expected.ox,expected.oy));
                 assert_eq!(got.image, expected.image);
             }
@@ -4611,6 +4824,7 @@ Idle1=56,15,0,W\nIdle2=71,14,0,E\n",
         TypeArt {
             kind: TypeKind::VehicleVxl {
                 stem: stem.to_ascii_lowercase(),
+                shadow_index: Some(0),
                 kit: Rc::new(RefCell::new(None)),
             },
         }
@@ -4669,6 +4883,7 @@ Idle1=56,15,0,W\nIdle2=71,14,0,E\n",
         let a = TypeArt {
             kind: TypeKind::VehicleVxl {
                 stem: "mtnk".into(),
+                shadow_index: Some(0),
                 kit: Rc::clone(&cell),
             },
         };

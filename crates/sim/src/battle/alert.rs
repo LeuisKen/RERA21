@@ -48,7 +48,8 @@ impl Battle {
 
     /// Cancel orders / board / garrison / capture and begin map-wide hunt.
     /// Side 0↔1 only; skips workers, unarmed units, and buildings.
-    /// Acquires once immediately; later idle retries are staggered in [`tick_hunters`].
+    /// Rotorcraft with a bound mission rate acquire on the first Hunt visit.
+    /// Other units acquire immediately and stagger their later idle retries.
     pub fn scenario_hunt(&mut self, ids: &[u32]) {
         if !self.campaign || self.winner.is_some() || ids.is_empty() {
             return;
@@ -89,6 +90,11 @@ impl Battle {
             self.agents[i].hunting = true;
             self.agents[i].retaliate = false;
             self.agents[i].maneuver = Maneuver::None;
+            if self.rotor_hunt_rate(i).is_some() {
+                self.agents[i].scan.visit = self.tick.saturating_add(1);
+                self.agents[i].order = Order::Idle;
+                continue;
+            }
             if let Some(target) = self.hunt_nearest_foe(i) {
                 self.agents[i].order = Order::Attack { target };
             } else {
@@ -97,7 +103,8 @@ impl Battle {
         }
     }
 
-    /// Persist hunt: keep a valid Attack, else idle-retry on a 15-tick id cadence.
+    /// Keep a valid target. Bound rotorcraft visit their own mission clock;
+    /// other idle hunters retry on a 15-tick id cadence.
     pub(super) fn tick_hunters(&mut self) {
         if !self.campaign || self.winner.is_some() {
             return;
@@ -113,6 +120,10 @@ impl Battle {
             let side = self.units[ui].side;
             if side != SIDE_PLAYER && side != SIDE_ENEMY {
                 self.agents[ui].hunting = false;
+                continue;
+            }
+            if let Some(rate) = self.rotor_hunt_rate(ui) {
+                self.visit_rotor_hunt(ui, rate);
                 continue;
             }
             if let Order::Attack { target } = self.agents[ui].order {
@@ -144,7 +155,7 @@ impl Battle {
     /// Nearest engageable combatant foe (Chebyshev; equal distance → smaller id).
     /// Skips targets that fail [`Battle::can_engage_target`] (weapon / captive rules)
     /// or [`Battle::auto_target_visible`] (cloak / disguise), matching auto-acquire.
-    fn hunt_nearest_foe(&self, ui: usize) -> Option<u32> {
+    pub(super) fn hunt_nearest_foe(&self, ui: usize) -> Option<u32> {
         if !self.has_weapon(ui) || self.agents[ui].worker {
             return None;
         }

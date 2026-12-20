@@ -2,7 +2,7 @@
 //!
 //! Explored bits stay lit (FogOfWar=no). With player `shroud.shp`, explored cells
 //! beside unexplored neighbours stamp soft edge frames; unexplored cells stay
-//! opaque iso diamonds with height bridges. Without the SHP, `Default` keeps the
+//! on the same flat lattice as their neighbours. Without the SHP, `Default` keeps the
 //! soft-diamond fallback. A single 1112×960 alpha mask is rebuilt only when
 //! vision revision/size or camera changes — never full-map scans or per-pixel
 //! `Terrain::pick`.
@@ -114,10 +114,15 @@ impl Fog {
 
     /// Prepare before drawing lights; the mask itself still goes on after effects.
     pub(crate) fn prepare(&mut self, land: &Terrain, cam: (i32, i32), state: &BattleResponse) {
-        let Some(key) = vision_key(state) else {
+        self.prepare_projected(land, cam, state, None);
+    }
+
+    pub(crate) fn prepare_projected(&mut self, land: &Terrain, cam: (i32, i32), state: &BattleResponse, screen: Option<(u32,&[u8])>) {
+        let Some(mut key) = vision_key(state) else {
             self.release();
             return;
         };
+        if let Some((revision,_)) = screen { key.revision = revision; }
         if key.width <= 0 || key.height <= 0 {
             self.release();
             return;
@@ -133,7 +138,7 @@ impl Fog {
             || self.revision != key.revision
             || self.bits.len() != cells.div_ceil(8);
         if bits_stale {
-            let Some(raw) = vision_bits(state) else {
+            let Some(raw) = screen.map(|(_,b)|b).or_else(||vision_bits(state)) else {
                 self.release();
                 return;
             };
@@ -235,7 +240,7 @@ impl Fog {
     }
 
     fn rebuild_mask(&mut self, land: &Terrain, cam: (i32, i32)) {
-        let max_z = i32::from(land.max_z());
+        let max_z = 0;
         let (min_rx, max_rx, min_ry, max_ry) = cell_range_for_view(cam, max_z);
         let hw = HALF_W as f32;
         let hh = HALF_H as f32;
@@ -264,15 +269,6 @@ impl Fog {
                             // Soft outer rim bleeds into explored neighbours.
                             stamp_diamond(&mut self.mask, sx, sy);
                         }
-                    }
-                    // Height bridges: seal cliff gaps between contiguous fog cells.
-                    if self.unexplored(rx + 1, ry) {
-                        let next = cell_screen(land, rx + 1, ry, cam);
-                        fill_height_bridge(&mut self.mask, (sx, sy), next, BridgeAxis::East);
-                    }
-                    if self.unexplored(rx, ry + 1) {
-                        let next = cell_screen(land, rx, ry + 1, cam);
-                        fill_height_bridge(&mut self.mask, (sx, sy), next, BridgeAxis::South);
                     }
                     continue;
                 }
@@ -320,12 +316,6 @@ impl Fog {
     }
 }
 
-#[derive(Clone, Copy)]
-enum BridgeAxis {
-    East,
-    South,
-}
-
 fn vision_key(state: &BattleResponse) -> Option<VisionKey> {
     match state {
         BattleResponse::State {
@@ -358,8 +348,10 @@ fn mask_len() -> usize {
     (VIEW_W as usize).saturating_mul(VIEW_H as usize)
 }
 
-fn cell_screen(land: &Terrain, rx: i32, ry: i32, cam: (i32, i32)) -> (i32, i32) {
-    let (wx, wy) = land.world(rx, ry);
+// Height is accounted for when sight is revealed. Projecting each cell
+// again would tear neighbouring masks apart along cliff faces.
+fn cell_screen(_land: &Terrain, rx: i32, ry: i32, cam: (i32, i32)) -> (i32, i32) {
+    let (wx, wy) = ((rx-ry)*HALF_W, (rx+ry)*HALF_H);
     (wx - cam.0 + ORIGIN_X, wy - cam.1 + ORIGIN_Y)
 }
 
@@ -502,81 +494,6 @@ fn stamp_frame(mask: &mut [u8], frame: &ShroudFrame, cx: i32, cy: i32) {
             }
         }
     }
-}
-
-fn fill_height_bridge(mask: &mut [u8], a: (i32, i32), b: (i32, i32), axis: BridgeAxis) {
-    // Coplanar neighbours (Δsx=30, Δsy=15) already share diamond edges — no bridge.
-    if (b.0 - a.0).abs() == HALF_W && (b.1 - a.1).abs() == HALF_H {
-        return;
-    }
-    let hw = SEAL_HW;
-    let hh = SEAL_HH;
-    let (sx0, sy0) = a;
-    let (sx1, sy1) = b;
-    let (ax0, ay0, ax1, ay1, bx0, by0, bx1, by1) = match axis {
-        BridgeAxis::East => (
-            sx0 as f32 + hw,
-            sy0 as f32,
-            sx0 as f32,
-            sy0 as f32 + hh,
-            sx1 as f32,
-            sy1 as f32 - hh,
-            sx1 as f32 - hw,
-            sy1 as f32,
-        ),
-        BridgeAxis::South => (
-            sx0 as f32 - hw,
-            sy0 as f32,
-            sx0 as f32,
-            sy0 as f32 + hh,
-            sx1 as f32,
-            sy1 as f32 - hh,
-            sx1 as f32 + hw,
-            sy1 as f32,
-        ),
-    };
-    if (ax0 - bx0).abs() < 0.01
-        && (ay0 - by0).abs() < 0.01
-        && (ax1 - bx1).abs() < 0.01
-        && (ay1 - by1).abs() < 0.01
-    {
-        return;
-    }
-    fill_tri(mask, (ax0, ay0), (ax1, ay1), (bx1, by1), 255);
-    fill_tri(mask, (ax0, ay0), (bx1, by1), (bx0, by0), 255);
-}
-
-fn fill_tri(mask: &mut [u8], a: (f32, f32), b: (f32, f32), c: (f32, f32), alpha: u8) {
-    let min_x = a.0.min(b.0).min(c.0).floor() as i32;
-    let max_x = a.0.max(b.0).max(c.0).ceil() as i32;
-    let min_y = a.1.min(b.1).min(c.1).floor() as i32;
-    let max_y = a.1.max(b.1).max(c.1).ceil() as i32;
-    let x0 = min_x.max(0);
-    let y0 = min_y.max(0);
-    let x1 = (max_x + 1).min(VIEW_W);
-    let y1 = (max_y + 1).min(VIEW_H);
-    if x0 >= x1 || y0 >= y1 {
-        return;
-    }
-    let area = edge(a, b, c);
-    if area.abs() < 1e-3 {
-        return;
-    }
-    for py in y0..y1 {
-        for px in x0..x1 {
-            let p = (px as f32 + 0.5, py as f32 + 0.5);
-            let w0 = edge(b, c, p);
-            let w1 = edge(c, a, p);
-            let w2 = edge(a, b, p);
-            if (w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0) || (w0 <= 0.0 && w1 <= 0.0 && w2 <= 0.0) {
-                max_blend(mask, px, py, alpha);
-            }
-        }
-    }
-}
-
-fn edge(a: (f32, f32), b: (f32, f32), c: (f32, f32)) -> f32 {
-    (c.0 - a.0) * (b.1 - a.1) - (c.1 - a.1) * (b.0 - a.0)
 }
 
 fn max_blend(mask: &mut [u8], x: i32, y: i32, alpha: u8) {
@@ -1196,33 +1113,17 @@ mod tests {
     }
 
     #[test]
-    fn coplanar_bridge_is_skipped() {
-        let mut mask = vec![0u8; mask_len()];
-        let before = mask.clone();
-        // Flat east neighbour: Δsx=30, Δsy=15.
-        fill_height_bridge(
-            &mut mask,
-            (400, 400),
-            (400 + HALF_W, 400 + HALF_H),
-            BridgeAxis::East,
-        );
-        assert_eq!(mask, before, "coplanar east must not fill");
-        // Flat south neighbour: Δsx=-30, Δsy=15.
-        fill_height_bridge(
-            &mut mask,
-            (400, 400),
-            (400 - HALF_W, 400 + HALF_H),
-            BridgeAxis::South,
-        );
-        assert_eq!(mask, before, "coplanar south must not fill");
-        // Height gap (Δsy != 15) must still bridge.
-        fill_height_bridge(
-            &mut mask,
-            (400, 400),
-            (400 + HALF_W, 400 + HALF_H + 30),
-            BridgeAxis::East,
-        );
-        assert_ne!(mask, before, "cliff gap must seal");
+    fn adjacent_flat_masks_cover_the_entire_view_without_height_seams() {
+        let mut mask = vec![0u8;mask_len()];
+        for y in -4..=4 {
+            for x in -4..=4 {
+                stamp_solid_diamond(&mut mask,400+(x-y)*HALF_W,400+(x+y)*HALF_H);
+            }
+        }
+        for y in 340..460 {
+            let start = y*VIEW_W as usize+300;
+            assert!(mask[start..start+200].iter().all(|&a|a==255));
+        }
     }
 
     #[test]

@@ -1,22 +1,36 @@
 //! Keep impact animations and their transient light on the same simulation
 //! timeline. Projection is deferred so moving the camera also moves the light.
-use super::{Art, Canvas, Clip, Image, Library, Rc, Terrain, paint};
-use rera21_match::battle::ShotDto;
+use super::{Art, Canvas, Clip, CombatVisual, FrameLight, Image, Library, Rc, Terrain, falling, paint_at};
+use rera21_match::battle::{InfantryFall, ShotDto};
 use std::collections::HashMap;
 
 #[derive(Default)]
 pub(super) struct Bursts {
     events: Vec<Strike>,
+    airborne: Vec<Strike>,
     gradients: HashMap<u8, Image>,
     painted_lights: usize,
+    air_lights: usize,
 }
 
 struct Strike {
+    animation_id: u64,
+    animation_age: u32,
     target: u32,
     origin: (i32, i32),
+    cell: (i32, i32, u8),
     tick: u32,
     anim: Option<Rc<Clip>>,
     brightness: Option<u8>,
+}
+
+fn contact_origin([x, y, z]: [i32; 3], airborne: bool) -> (i32, i32) {
+    if airborne {
+        let (wx, wy) = falling::footpoint((0, 0), (x, y), 0, z.max(0) as u32);
+        (wx, wy - 1)
+    } else {
+        crate::art::beam_world3_to_iso(f64::from(x), f64::from(z), f64::from(y))
+    }
 }
 
 fn pulse(strength: u8, age: u32) -> Option<u8> {
@@ -42,7 +56,71 @@ fn gradient(level: u8) -> Image {
 }
 
 impl Art {
+    /// Debris can finish between presentations. Preserve its actual landing
+    /// position and tick without fabricating a second weapon impact.
+    pub(super) fn note_debris_animation(
+        &mut self,
+        target: u32,
+        origin: (i32, i32),
+        cell: (i32, i32, u8),
+        tick: u32,
+        clip: &Rc<Clip>,
+    ) {
+        self.effects.bursts.events.push(Strike {
+            animation_id: 0,
+            animation_age: 0,
+            target,
+            origin,
+            cell,
+            tick,
+            anim: Some(Rc::clone(clip)),
+            brightness: None,
+        });
+    }
+
+    pub(super) fn note_air_loss_blast(
+        &mut self,
+        lib: &Library,
+        event: CombatVisual,
+        land: &Terrain,
+        fall: InfantryFall,
+    ) {
+        let Some(name) = self.rules.get("General", "InfantryExplode").map(str::to_owned) else {
+            return;
+        };
+        let Some(clip) = self.clip(lib, &name) else { return };
+        let (x, y, deck) = (event.x, event.y, event.deck);
+        let base = land.z_at(x, y);
+        let floor = (u32::from(base) + u32::from(deck)) * 104;
+        let offset = (i32::from(fall.offset.0), i32::from(fall.offset.1));
+        let (wx, wy) = falling::footpoint(land.world_lifted(x, y, deck), offset, floor, fall.height);
+        let burst = Strike {
+            animation_id: fall.blast_id,
+            animation_age: 0,
+            target: event.target,
+            origin: (wx, wy - 1),
+            cell: (x, y, base),
+            tick: event.tick,
+            anim: Some(clip),
+            brightness: None,
+        };
+        // Combat visuals are drained after contacts. Restore the actual
+        // insertion order so the contact still overlaps its victim's flash.
+        let air = &mut self.effects.bursts.airborne;
+        let pos = if burst.animation_id != 0 {
+            air.partition_point(|e| e.animation_id < burst.animation_id)
+        } else {
+            air.len()
+        };
+        air.insert(pos, burst);
+    }
+
     pub(crate) fn note_impact(&mut self, lib: &Library, land: &Terrain, shot: &ShotDto) {
+        // A deck can intercept a shell before its predicted time of flight.
+        if shot.style == 1 && shot.projectile_position.is_some() {
+            let launch = shot.tick.saturating_sub(u32::from(shot.flight));
+            self.effects.rounds.finish_shell(shot.from, shot.slot, launch);
+        }
         let anim = if shot.anim.is_empty() {
             None
         } else {
@@ -51,35 +129,86 @@ impl Art {
         if anim.is_none() && shot.impact_light.is_none() {
             return;
         }
-        self.effects.bursts.events.push(Strike {
+        let airborne = shot.target_air_height != 0;
+        let origin = if let Some(point) = shot.projectile_position {
+            contact_origin(point, airborne)
+        } else {
+            let ground = land.world_lifted(shot.tx, shot.ty, shot.target_lift);
+            if airborne {
+                let floor = (u32::from(land.z_at(shot.tx, shot.ty)) + u32::from(shot.target_lift)) * 104;
+                let (x, y) = falling::footpoint(ground, (0, 0), floor, shot.target_air_height);
+                (x, y - 1)
+            } else {
+                ground
+            }
+        };
+        let bursts = &mut self.effects.bursts;
+        let events = if airborne { &mut bursts.airborne } else { &mut bursts.events };
+        events.push(Strike {
+            animation_id: shot.animation_id,
+            animation_age: 0,
             target: shot.to,
-            origin: land.world_lifted(shot.tx, shot.ty, shot.target_lift),
+            origin,
+            cell: (shot.tx, shot.ty, land.z_at(shot.tx, shot.ty)),
             tick: shot.tick,
             anim,
             brightness: shot.impact_light,
         });
     }
 
-    pub(super) fn expire_strikes(&mut self, now: u32) {
-        self.effects.bursts.events.retain(|event| {
-            let age = now.wrapping_sub(event.tick);
-            event.anim.as_ref().is_some_and(|clip| clip.index(age, false).is_some())
-                || event.brightness.and_then(|b| pulse(b, age)).is_some()
-        });
+    /// The sprite follows actual simulation visits, including skipped slots.
+    /// Flash brightness runs on the independent light clock.
+    pub(crate) fn sync_impact_clocks(&mut self, mut age: impl FnMut(u64) -> Option<u32>) {
+        self.effects.rounds.sync_flashes(&mut age);
+        let bursts = &mut self.effects.bursts;
+        for event in bursts.events.iter_mut().chain(&mut bursts.airborne) {
+            if event.animation_id != 0 {
+                if let Some(current) = age(event.animation_id) {
+                    event.animation_age = current;
+                } else {
+                    event.anim = None;
+                }
+            }
+        }
     }
 
-    pub(crate) fn paint_impacts(&mut self, canvas: &mut Canvas, cam: (i32, i32), now: u32) {
+    pub(super) fn expire_strikes(&mut self, now: u32) {
+        let keep = |event: &Strike| {
+            let age = now.wrapping_sub(event.tick);
+            let cel_age = if event.animation_id == 0 { age } else { event.animation_age };
+            event.anim.as_ref().is_some_and(|clip| clip.index(cel_age, false).is_some())
+                || event.brightness.and_then(|b| pulse(b, age)).is_some()
+        };
+        self.effects.bursts.events.retain(keep);
+        self.effects.bursts.airborne.retain(keep);
+    }
+
+    pub(crate) fn paint_impacts(&mut self, canvas: &mut Canvas, cam: (i32, i32), now: u32, light: FrameLight<'_>) {
+        self.paint_strikes(canvas, cam, now, light, false);
+    }
+
+    pub(crate) fn paint_air_impacts(&mut self, canvas: &mut Canvas, cam: (i32, i32), now: u32, light: FrameLight<'_>) {
+        self.paint_strikes(canvas, cam, now, light, true);
+    }
+
+    fn paint_strikes(&mut self, canvas: &mut Canvas, cam: (i32, i32), now: u32, light: FrameLight<'_>, airborne: bool) {
         let fx = &mut self.effects;
         let bursts = &mut fx.bursts;
-        bursts.painted_lights = 0;
-        bursts.events.retain(|event| {
+        let (events, lights) = if airborne {
+            (&mut bursts.airborne, &mut bursts.air_lights)
+        } else {
+            (&mut bursts.events, &mut bursts.painted_lights)
+        };
+        *lights = 0;
+        events.retain(|event| {
             let age = now.wrapping_sub(event.tick);
+            let cel_age = if event.animation_id == 0 { age } else { event.animation_age };
             let x = 556 + event.origin.0 - cam.0;
             let y = 480 + event.origin.1 - cam.1;
             let mut active = false;
             if let Some(clip) = &event.anim {
-                if let Some(index) = clip.index(age, false) {
-                    paint(canvas, &mut fx.drawn, clip, event.target, index, x, y);
+                if let Some(index) = clip.index(cel_age, false) {
+                    paint_at(canvas, &mut fx.drawn, clip, event.target, index, (x, y), Some((light, event.cell)));
                     active = true;
                 }
             }
@@ -95,7 +224,7 @@ impl Art {
                         .entry(level)
                         .or_insert_with(|| gradient(level));
                     canvas.blit(sprite, x - radius, y - radius / 2);
-                    bursts.painted_lights += 1;
+                    *lights += 1;
                 }
                 active = true;
             }
@@ -104,13 +233,29 @@ impl Art {
     }
 
     pub(crate) fn painted_impact_lights(&self) -> usize {
-        self.effects.bursts.painted_lights
+        self.effects.bursts.painted_lights + self.effects.bursts.air_lights
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aerial_contacts_use_the_flying_footpoint_without_moving_ground_bursts() {
+        let screen = |point| {
+            let (x, y) = contact_origin(point, true);
+            (x + 976, y - 1500)
+        };
+        assert_eq!(screen([14_400, 17_600, 708]), (601, 272));
+        assert_eq!(screen([14_400, 17_728, 708]), (586, 279));
+        assert_eq!(screen([14_080, 17_408, 708]), (586, 242));
+        let ground = [13_024, 17_410, 208];
+        assert_eq!(
+            contact_origin(ground, false),
+            crate::art::beam_world3_to_iso(13024.0, 208.0, 17410.0)
+        );
+    }
 
     #[test]
     fn light_peak_and_falloff_end_without_a_final_stale_frame() {
@@ -133,17 +278,20 @@ mod tests {
         let mut canvas = Canvas::new();
         for target in 0..128 {
             art.effects.bursts.events.push(Strike {
+                animation_id: 0,
+                animation_age: 0,
                 target,
                 origin: (0, 0),
+                cell: (0, 0, 0),
                 tick: 7,
                 anim: None,
                 brightness: Some(25),
             });
         }
-        art.paint_impacts(&mut canvas, (0, 0), 9);
+        art.paint_impacts(&mut canvas, (0, 0), 9, Default::default());
         assert_eq!(art.painted_impact_lights(), 128);
         assert_eq!(art.effects.bursts.gradients.len(), 1);
-        art.paint_impacts(&mut canvas, (9000, 9000), 10);
+        art.paint_impacts(&mut canvas, (9000, 9000), 10, Default::default());
         assert_eq!(art.painted_impact_lights(), 0);
         assert_eq!(art.effects.bursts.events.len(), 128);
         art.expire_combat_effects(17);

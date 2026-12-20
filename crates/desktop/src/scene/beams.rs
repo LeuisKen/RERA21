@@ -1,18 +1,18 @@
-//! Pulsed waveform combat beams from `ShotDto.beam` RGB.
+//! Retained radiation waves and straight optical pulses.
 //!
 //! State lives on [`crate::art::BeamBag`] per battle `Art` — no process-global bag.
 //! Muzzle origin uses fire-time weapon slot + yaw32 with Art Primary/SecondaryFireFLH.
 
-use rera21_match::battle::{ShotDto, UnitDto};
+use rera21_match::battle::{LaserDto, ShotDto, UnitDto};
 
 use crate::art::{
     Art, BEAM_LIFE_TICKS, BeamBag, BeamEntry, beam_amplitude, beam_for_each_wave_point,
-    beam_muzzle_world3, beam_muzzle_world_delta, beam_world3_to_iso,
+    beam_muzzle_world3, beam_world3_to_iso,
 };
 use crate::canvas::Canvas;
 use crate::terrain::Terrain;
 
-use super::{VIEW_H, VIEW_W, Snapshot, draw_line, in_battlefield, world_to_screen};
+use super::{Snapshot, VIEW_H, VIEW_W, draw_line, in_battlefield, world_to_screen};
 
 /// Max screen pad for wave lift (lepton amp → iso wy).
 const WAVE_VIEW_PAD: i32 = 48;
@@ -37,16 +37,34 @@ pub(super) fn retain(art: &mut Art, land: &Terrain, snap: &Snapshot<'_>) {
         return;
     }
     for shot in snap.shots {
-        if shot.beam.is_none() || snap.tick.wrapping_sub(shot.tick) >= BEAM_LIFE_TICKS {
+        if shot.beam.is_none() || snap.tick.wrapping_sub(shot.tick) >= lifetime(shot.laser) {
             continue;
         }
-        let (ox, oy, oz) = muzzle_delta_for(art, snap.units, shot);
+        let (ox, oy, oz) = match shot.laser {
+            Some(LaserDto {
+                reflected: true, ..
+            }) => (0, 0, 0),
+            Some(LaserDto {
+                support_height: Some(height),
+                ..
+            }) => (-128, i32::from(height), -128),
+            _ => muzzle_delta_for(art, snap.units, shot),
+        };
         let dx = (ox + 128).div_euclid(256);
         let dy = (oz + 128).div_euclid(256);
-        if (dx != 0 || dy != 0) && land.cell_dx_dy(shot.x + dx, shot.y + dy).is_none() {
+        if shot.laser.is_none()
+            && (dx != 0 || dy != 0)
+            && land.cell_dx_dy(shot.x + dx, shot.y + dy).is_none()
+        {
             push_beam(&mut art.beams, shot, 0, 0, 0);
         } else {
             push_beam(&mut art.beams, shot, ox, oy, oz);
+        }
+        if let Some(side) = shot.laser.and_then(|laser| laser.house) {
+            let color = art.beam_house_rgb(side);
+            if let Some(entry) = art.beams.entries.last_mut() {
+                entry.color = color;
+            }
         }
     }
 }
@@ -63,32 +81,47 @@ fn begin_tick(bag: &mut BeamBag, now: u32) -> bool {
 }
 
 /// Fire-time muzzle lepton delta from Art FLH + shot slot/yaw. No type → feet (0,0,0).
-pub(super) fn muzzle_delta_for(art: &mut Art, units: &[UnitDto], shot: &ShotDto) -> (i32, i32, i32) {
-    let Some(type_id) = unit_type_id(units, shot.from) else {
+pub(super) fn muzzle_delta_for(
+    art: &mut Art,
+    units: &[UnitDto],
+    shot: &ShotDto,
+) -> (i32, i32, i32) {
+    let Some(unit) = super::unit_by_id(units, shot.from).filter(|_| shot.from != 0) else {
+        return (0, 0, 0);
+    };
+    let Some(type_id) = unit
+        .type_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
         return (0, 0, 0);
     };
     let mount = art.beam_mount(type_id);
-    let Some((forward, lateral, vertical)) = mount.sockets[usize::from(shot.slot != 0)] else {
-        return (0, 0, 0);
+    let slot = usize::from(shot.slot != 0);
+    let fixed =
+        mount.fixed_pixels[slot].filter(|_| unit.kind == super::KIND_BASE && shot.laser.is_some());
+    let (forward, lateral, vertical) = match (mount.sockets[slot], fixed) {
+        (Some(flh), _) => flh,
+        (None, Some(_)) => (0, 0, 0),
+        (None, None) => return (0, 0, 0),
     };
-    beam_muzzle_world_delta(
-        forward,
-        lateral,
-        vertical,
-        shot.yaw32,
-        mount.turret,
-        shot.hull_yaw32,
-    )
-}
-
-fn unit_type_id(units: &[UnitDto], id: u32) -> Option<&str> {
-    if id == 0 {
-        return None;
+    let gun = rera21_match::battle::GunMount {
+        flh: [forward as i16, lateral as i16, vertical as i16],
+        pivot: mount.turret as i16,
+        building: unit.kind == super::KIND_BASE,
+        turret_xy: mount.turret_xy,
+        ..Default::default()
+    };
+    let [mut x, mut y, height] = gun.offset(shot.yaw32, shot.hull_yaw32);
+    if let Some([sx, sy]) = fixed {
+        // A fixed building's screen correction is applied after FLH. Invert
+        // the 60x30 tile projection once so the correction never rotates.
+        let (sx, sy) = (i32::from(sx), i32::from(sy));
+        x += (2 * sy + sx) * 128 / 30;
+        y += (2 * sy - sx) * 128 / 30;
     }
-    super::unit_by_id(units, id)
-        .and_then(|u| u.type_id.as_deref())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    (x, height, y)
 }
 
 /// Admit without scanning the bag (caller gates redraw via `synced_tick`).
@@ -97,6 +130,9 @@ fn push_beam(bag: &mut BeamBag, shot: &ShotDto, ox: i32, oy: i32, oz: i32) {
         return;
     };
     bag.entries.push(BeamEntry {
+        laser: shot.laser,
+        source_air_height: shot.source_air_height,
+        target_air_height: shot.target_air_height,
         from: shot.from,
         to: shot.to,
         fire_tick: shot.tick,
@@ -113,16 +149,31 @@ fn push_beam(bag: &mut BeamBag, shot: &ShotDto, ox: i32, oy: i32, oz: i32) {
     });
 }
 
+fn lifetime(laser: Option<LaserDto>) -> u32 {
+    laser.map_or(BEAM_LIFE_TICKS, |s| u32::from(s.duration))
+}
+
 fn expire(bag: &mut BeamBag, now: u32) {
     bag.entries
-        .retain(|beam| now.saturating_sub(beam.fire_tick) < BEAM_LIFE_TICKS);
+        .retain(|beam| now.wrapping_sub(beam.fire_tick) < lifetime(beam.laser));
 }
 
 fn draw_one(c: &mut Canvas, land: &Terrain, cam: (i32, i32), beam: &BeamEntry, now: u32) {
     let src_z = land.z_at(beam.x, beam.y).saturating_add(beam.source_lift);
     let dst_z = land.z_at(beam.tx, beam.ty).saturating_add(beam.target_lift);
-    let source = beam_muzzle_world3(beam.x, beam.y, src_z, beam.ox, beam.oy, beam.oz);
-    let target = beam_muzzle_world3(beam.tx, beam.ty, dst_z, 0, 0, 0);
+    let mut source = beam_muzzle_world3(beam.x, beam.y, src_z, beam.ox, beam.oy, beam.oz);
+    let support = beam.laser.and_then(|s| s.support_height);
+    let corner = if support.is_some() { -128 } else { 0 };
+    let mut target = beam_muzzle_world3(
+        beam.tx,
+        beam.ty,
+        dst_z,
+        corner,
+        i32::from(support.unwrap_or(0)),
+        corner,
+    );
+    source.1 += f64::from(beam.source_air_height) + f64::from(land.rise(beam.x,beam.y,0,0));
+    target.1 += f64::from(beam.target_air_height) + f64::from(land.rise(beam.tx,beam.ty,0,0));
     let src_iso = beam_world3_to_iso(source.0, source.1, source.2);
     let dst_iso = beam_world3_to_iso(target.0, target.1, target.2);
     let src_scr = world_to_screen(cam, src_iso);
@@ -132,12 +183,21 @@ fn draw_one(c: &mut Canvas, land: &Terrain, cam: (i32, i32), beam: &BeamEntry, n
     }
 
     let elapsed = now.saturating_sub(beam.fire_tick);
+    if let Some(laser) = beam.laser {
+        draw_laser(c, src_scr, dst_scr, beam.color, laser, elapsed);
+        return;
+    }
     let amplitude = beam_amplitude(elapsed);
     // Flat foot endpoints (zero FLH) must match `Terrain::world`.
-    if beam.ox == 0 && beam.oy == 0 && beam.oz == 0 {
+    if beam.ox == 0 && beam.oy == 0 && beam.oz == 0 && beam.source_air_height == 0 {
         debug_assert_eq!(src_iso, land.world_lifted(beam.x, beam.y, beam.source_lift));
     }
-    debug_assert_eq!(dst_iso, land.world_lifted(beam.tx, beam.ty, beam.target_lift));
+    if beam.target_air_height == 0 {
+        debug_assert_eq!(
+            dst_iso,
+            land.world_lifted(beam.tx, beam.ty, beam.target_lift)
+        );
+    }
 
     let color = [beam.color[0], beam.color[1], beam.color[2], 255];
     let mut prev: Option<(i32, i32)> = None;
@@ -153,6 +213,59 @@ fn draw_one(c: &mut Canvas, land: &Terrain, cam: (i32, i32), beam: &BeamEntry, n
         }
         prev = Some(screen);
     });
+}
+
+/// Sample only a narrow band along the dominant axis. Additive falloff
+/// keeps terrain detail and lets rays brighten where they overlap.
+fn draw_laser(
+    c: &mut Canvas,
+    a: (i32, i32),
+    b: (i32, i32),
+    rgb: [u8; 3],
+    laser: LaserDto,
+    elapsed: u32,
+) {
+    let duration = u32::from(laser.duration);
+    if elapsed >= duration || a == b {
+        return;
+    }
+    let steep = a.0.abs_diff(b.0) < a.1.abs_diff(b.1);
+    let axes = |(x, y)| if steep { (y, x) } else { (x, y) };
+    let (mut start, mut end) = (axes(a), axes(b));
+    if end.0 < start.0 {
+        core::mem::swap(&mut start, &mut end);
+    }
+    let (width, height) = axes((VIEW_W.min(c.w as i32), VIEW_H.min(c.h as i32)));
+    let dx = i64::from(end.0 - start.0);
+    let dy = i64::from(end.1 - start.1);
+    let radius = i32::from(laser.width.max(1));
+    let core = radius.saturating_sub(3).max(0);
+    let light = rgb.map(|v| (u32::from(v) * (duration - elapsed) / duration) as u16);
+    for x in start.0.max(0)..=end.0.min(width - 1) {
+        let center = start.1 + (dy * i64::from(x - start.0) + dx / 2).div_euclid(dx) as i32;
+        for y in (center - radius).max(0)..=(center + radius).min(height - 1) {
+            let distance = (center - y).abs();
+            let falloff = (distance - core).clamp(0, 8);
+            let (sx, sy) = axes((x, y));
+            let i = (sy as usize * c.w + sx as usize) * 4;
+            let pixel = &mut c.pixels[i..i + 3];
+            let mut sum = [0; 3];
+            let mut peak = 0;
+            for channel in 0..3 {
+                // The halo loses half its light at each pixel. A focused
+                // pulse carries an additional bright central band.
+                let value = light[channel];
+                let extra = if distance < core { value * 3 / 4 } else { 0 };
+                sum[channel] = u16::from(pixel[channel]) + (value >> falloff) + extra;
+                peak = peak.max(sum[channel]);
+            }
+            // Saturated channels lift neighbouring components towards white.
+            let spill = peak.saturating_sub(255) / 2;
+            for (channel, value) in pixel.iter_mut().zip(sum) {
+                *channel = (value + spill).min(255) as u8;
+            }
+        }
+    }
 }
 
 fn segment_may_show(a: (i32, i32), b: (i32, i32)) -> bool {
@@ -172,6 +285,7 @@ mod tests {
 
     fn shot_beam(tick: u32, from: u32, color: [u8; 3]) -> ShotDto {
         ShotDto {
+            laser: None,
             from,
             to: from + 1,
             x: 1,
@@ -188,12 +302,18 @@ mod tests {
             hull_yaw32: 0,
             source_lift: 0,
             impact_light: None,
+            animation_id: 0,
+            source_air_height: 0,
+            target_air_height: 0,
+            arc: None,
+            projectile_position: None,
             target_lift: 0,
         }
     }
 
     fn shot_tracer(tick: u32) -> ShotDto {
         ShotDto {
+            laser: None,
             from: 9,
             to: 10,
             x: 0,
@@ -210,6 +330,11 @@ mod tests {
             hull_yaw32: 0,
             source_lift: 0,
             impact_light: None,
+            animation_id: 0,
+            source_air_height: 0,
+            target_air_height: 0,
+            arc: None,
+            projectile_position: None,
             target_lift: 0,
         }
     }
@@ -228,6 +353,7 @@ mod tests {
             sortie: false,
             stride: 0,
             stride_age: 0,
+            air_height: 0,
             flash_until: 0,
         }
     }
@@ -252,6 +378,105 @@ mod tests {
         assert_eq!(bag.len(), 0);
         assert!(!begin_tick(&mut bag, 0));
         assert!(begin_tick(&mut BeamBag::default(), 0));
+    }
+
+    #[test]
+    fn optical_pulse_fades_additively_and_clips_at_the_sidebar() {
+        let mut c = Canvas::new();
+        let ray = LaserDto {
+            duration: 10,
+            width: 3,
+            ..LaserDto::default()
+        };
+        let x = VIEW_W - 2;
+        let offset = |x: i32, y: i32| (y as usize * 1280 + x as usize) * 4;
+        let center = offset(x, 20);
+        let edge = offset(x, 21);
+        for (elapsed, green) in [(0, 255), (5, 180), (10, 80)] {
+            c.clear([20, 80, 0, 255]);
+            draw_laser(
+                &mut c,
+                (x - 4, 20),
+                (x + 12, 20),
+                [0, 200, 80],
+                ray,
+                elapsed,
+            );
+            assert_eq!(c.pixels[center + 1], green);
+            assert_eq!(c.pixels[center], if elapsed == 0 { 32 } else { 20 });
+            assert_eq!(c.pixels[offset(VIEW_W, 20) + 1], 80);
+            if elapsed < 10 {
+                assert!(c.pixels[edge + 1] > 80 && c.pixels[edge + 1] < green);
+            }
+        }
+    }
+
+    #[test]
+    fn optical_halo_is_symmetric_and_boosted_only_in_the_core() {
+        let mut c = Canvas::new();
+        c.clear([0, 0, 0, 255]);
+        let mut ray = LaserDto {
+            duration: 15,
+            width: 3,
+            ..LaserDto::default()
+        };
+        draw_laser(&mut c, (10, 10), (30, 30), [0, 192, 64], ray, 0);
+        let green = |c: &Canvas, x: usize, y: usize| c.pixels[(y * c.w + x) * 4 + 1];
+        for (n, value) in [192, 96, 48, 24, 0].into_iter().enumerate() {
+            assert_eq!(green(&c, 20, 20 - n), value);
+            assert_eq!(green(&c, 20, 20 + n), value);
+        }
+        ray.width = 5;
+        draw_laser(&mut c, (40, 10), (40, 30), [0, 192, 64], ray, 0);
+        assert_eq!(green(&c, 40, 20), 255);
+        assert_eq!(green(&c, 42, 20), 192);
+        assert_eq!(green(&c, 45, 20), 24);
+        assert_eq!(green(&c, 46, 20), 0);
+    }
+
+    #[test]
+    fn fixed_building_pixels_apply_per_socket_after_flh_only_for_optics() {
+        let mut art = Art::bare_beams_with_art_ini(Ini::parse(
+            b"[POST]\nPrimaryFireFLH=0,0,378\nPrimaryFirePixelOffset=0,-4\nSecondaryFirePixelOffset=15,0\n"
+        ).unwrap());
+        let mut source = unit(1, Some("POST"));
+        source.kind = super::super::KIND_BASE;
+        let mut shot = shot_beam(1, 1, [0, 200, 100]);
+        let units = [source];
+        assert_eq!(muzzle_delta_for(&mut art, &units, &shot), (-128, 378, -128));
+        shot.laser = Some(LaserDto::default());
+        let (x, y, z) = muzzle_delta_for(&mut art, &units, &shot);
+        assert_eq!(beam_world3_to_iso(x.into(), y.into(), z.into()), (0, -73));
+        shot.slot = 1;
+        let (x, y, z) = muzzle_delta_for(&mut art, &units, &shot);
+        assert_eq!(beam_world3_to_iso(x.into(), y.into(), z.into()), (15, -15));
+    }
+
+    #[test]
+    fn optical_and_wave_beams_expire_independently() {
+        let mut bag = BeamBag::default();
+        let mut ray = shot_beam(8, 1, [255, 0, 0]);
+        ray.laser = Some(LaserDto {
+            duration: 4,
+            width: 2,
+            ..LaserDto::default()
+        });
+        ray.source_air_height = 79;
+        ray.target_air_height = 281;
+        push_beam(&mut bag, &ray, 0, 0, 0);
+        push_beam(&mut bag, &shot_beam(8, 2, [0, 255, 0]), 0, 0, 0);
+        expire(&mut bag, 11);
+        assert_eq!(bag.len(), 2);
+        assert_eq!(
+            (
+                bag.entries[0].source_air_height,
+                bag.entries[0].target_air_height
+            ),
+            (79, 281)
+        );
+        expire(&mut bag, 12);
+        assert_eq!(bag.len(), 1);
+        assert!(bag.entries[0].laser.is_none());
     }
 
     #[test]
@@ -367,9 +592,8 @@ mod tests {
 
     #[test]
     fn muzzle_direction_rotates_forward_with_yaw() {
-        let mut art = Art::bare_beams_with_art_ini(
-            Ini::parse(b"[GUN]\nPrimaryFireFLH=100,0,0\n").unwrap(),
-        );
+        let mut art =
+            Art::bare_beams_with_art_ini(Ini::parse(b"[GUN]\nPrimaryFireFLH=100,0,0\n").unwrap());
         let units = [unit(2, Some("GUN"))];
         let mut north = shot_beam(1, 2, [1, 1, 1]);
         north.yaw32 = 0;
@@ -405,6 +629,10 @@ mod tests {
         let cap = art.beams.entries.capacity();
         sync_and_draw(&mut c, &land, (0, 0), &snap, &mut art);
         assert_eq!(art.beams.len(), 2, "redraw must not double-admit");
-        assert_eq!(art.beams.entries.capacity(), cap, "steady redraw keeps capacity");
+        assert_eq!(
+            art.beams.entries.capacity(),
+            cap,
+            "steady redraw keeps capacity"
+        );
     }
 }

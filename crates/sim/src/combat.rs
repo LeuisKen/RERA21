@@ -4,6 +4,7 @@
 //! impact overlays (wall / shrapnel / scatter) live here. Weapon selection, aim,
 //! ballistics travel, and detonation stay on [`crate::battle`].
 
+pub mod debris;
 pub mod health;
 
 pub use health::{DamageSource, Health, HealthChange, HealthLevel, HealthState, PROJECTED_FLOOR};
@@ -38,6 +39,8 @@ pub struct ImpactProfile {
     pub inaccurate: bool,
     /// Max Chebyshev×256 scatter when [`Self::inaccurate`].
     pub scatter_256: u16,
+    /// Maximum radial scatter at nominal range, in 1/256 cells.
+    pub flak_scatter_256: u32,
     /// Child split count after detonation (`0` = none).
     pub shrapnel_count: u8,
     pub shrapnel_damage: i32,

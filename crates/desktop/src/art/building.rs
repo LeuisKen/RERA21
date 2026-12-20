@@ -5,9 +5,12 @@
 //! (scene draws it before bodies). Ground factory doors use `factory_door` (UnderDoor
 //! behind the vehicle / Deploying+Active in front). Occupied shelters use body frame 2
 //! and `*Garrisoned` overlay substitutes. Side-3 owners pause/hide Active/Idle per
-//! `*Powered` / `*PoweredLight` (crane stops, flag continues). Roof doors / SpecialAnim
-//! are not wired yet.
+//! `*Powered` / `*PoweredLight` (crane stops, flag continues). Delayed tower fire plays SpecialAnim
+//! for its live windup. Roof doors are not wired yet.
 
+pub(super) mod mount;
+
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -102,6 +105,83 @@ struct FactoryDoorLayers {
     deploying: OverlayLayer,
 }
 
+type TurretKit = Rc<RefCell<Option<super::VxlVehicleKit>>>;
+
+#[derive(Debug)]
+enum TurretArt {
+    Voxel { gun: Box<mount::Gun>, no_hva: bool, kit: TurretKit },
+    Sheet { shp: String, frames: usize, shadow: usize, normal_light: bool },
+}
+
+#[derive(Debug)]
+struct TurretLayer {
+    recoil: [Stroke; 2],
+    x: i32,
+    y: i32,
+    art: TurretArt,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Stroke {
+    travel: u32,
+    compress: u32,
+    hold: u32,
+    recover: u32,
+}
+
+impl Stroke {
+    fn read(rules: &Ini, id: &str, name: &str) -> Self {
+        let value = |suffix: &str| {
+            bounded_i32(rules.get(id, &format!("{name}{suffix}")), 0).max(0) as u32
+        };
+        Self {
+            travel: value("Travel"),
+            compress: value("CompressFrames"),
+            hold: value("HoldFrames"),
+            recover: value("RecoverFrames"),
+        }
+    }
+
+    fn duration(self) -> u32 {
+        if self.travel == 0 { 0 } else { self.compress + self.hold + self.recover }
+    }
+
+    fn shift(self, age: u32) -> u32 {
+        let scale = |elapsed: u32, length: u32| {
+            ((u64::from(self.travel) * u64::from(elapsed) + u64::from(length / 2))
+                / u64::from(length)) as u32
+        };
+        if age >= self.duration() {
+            0
+        } else if age < self.compress {
+            scale(age + 1, self.compress)
+        } else if age < self.compress + self.hold {
+            self.travel
+        } else {
+            scale(self.duration() - age - 1, self.recover)
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct RecoilTracks(HashMap<u32, (u32, u32)>);
+
+#[derive(Clone, Copy)]
+struct TurretPose {
+    frame: usize,
+    pitch: i8,
+    travel: [u32; 2],
+}
+
+impl BuildingPlan {
+    pub(super) fn turret_kit(&self) -> Option<&TurretKit> {
+        match &self.turret.as_ref()?.art {
+            TurretArt::Voxel { kit, .. } => Some(kit),
+            TurretArt::Sheet { .. } => None,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct BuildingPlan {
     body_shp: String,
@@ -113,8 +193,10 @@ pub(super) struct BuildingPlan {
     buildup: Option<AnimVariant>,
     /// Construction-yard delivery crane; absent when art omits ProductionAnim.
     production: Option<OverlayLayer>,
+    special: Option<OverlayLayer>,
     /// Ground DeployingAnim + UnderDoorAnim; both must resolve or `None`.
     door: Option<FactoryDoorLayers>,
+    turret: Option<TurretLayer>,
     overlays: Vec<OverlayLayer>,
 }
 
@@ -130,6 +212,19 @@ struct AnimTiming {
 }
 
 impl Art {
+    pub(crate) fn expire_recoil(&mut self, now: u32) {
+        self.recoil.0.retain(|_, (start, end)| *start <= now && now < *end);
+    }
+
+    pub(crate) fn note_recoil(&mut self, lib: &Library, id: u32, tid: &str, tick: u32) {
+        let Some(plan) = self.building_plan(lib, tid) else { return };
+        let Some(layer) = &plan.turret else { return };
+        let duration = layer.recoil[0].duration().max(layer.recoil[1].duration());
+        if duration != 0 {
+            self.recoil.0.insert(id, (tick, tick.saturating_add(duration)));
+        }
+    }
+
     /// Multilayer building sprite (body + Idle/Active…, or Buildup-only).
     /// `buildup` is `(elapsed, total)` from `BattleSession::buildup`; `None` = ready.
     /// `delivery` is sim ticks since a building-factory Delivering event (`0` = start);
@@ -149,6 +244,8 @@ impl Art {
         damaged: bool,
         delivery: Option<u32>,
         occupied: bool,
+        mount: Option<(u32, u16, u32)>,
+        charge: Option<u32>,
     ) -> Option<(&Image, i32, i32)> {
         let tid = type_id.trim();
         if tid.is_empty() {
@@ -157,10 +254,33 @@ impl Art {
         let team = team_rgb(side, self.player_color, &self.seat_colors, self.neutral_rgb);
         let plan = self.building_plan(lib, tid)?;
 
-        let key = building_cache_key(tid, side, tick, buildup, damaged, delivery, occupied, &plan);
+        let mut key = building_cache_key(tid, side, tick, buildup, damaged, delivery, occupied, &plan);
+        let special = charge.filter(|_| buildup.is_none()).and_then(|elapsed| {
+            use std::fmt::Write;
+            let layer = plan.special.as_ref()?;
+            let variant = overlay_variant(layer, damaged);
+            let mut timing = timing_of(variant);
+            timing.loop_count = 1;
+            let frame = anim_frame(timing, elapsed);
+            let _ = write!(key, "|s{frame}");
+            Some((layer, variant, frame))
+        });
+        let turret = plan.turret.as_ref().filter(|_| buildup.is_none()).map(|layer| {
+            use std::fmt::Write;
+            let (id, yaw, age) = mount.unwrap_or_default();
+            let mut travel = [0, 0];
+            if let Some(&(start, _)) = self.recoil.0.get(&id) {
+                if let Some(age) = tick.checked_sub(start) {
+                    travel = layer.recoil.map(|stroke| stroke.shift(age));
+                }
+            }
+            let pose = layer.pose(yaw, age, travel);
+            let _ = write!(key, "|t{}:{}:{}:{}", pose.frame, pose.pitch, travel[0], travel[1]);
+            (layer, pose)
+        });
         if !self.cache.contains_key(&key) {
             let rendered = render_building(
-                self, lib, &plan, side, team, tick, buildup, damaged, delivery, occupied,
+                self, lib, &plan, side, team, tick, buildup, damaged, delivery, occupied, turret, special,
             )?;
             self.insert_cache(key.clone(), rendered);
         }
@@ -362,6 +482,8 @@ fn render_building(
     damaged: bool,
     delivery: Option<u32>,
     occupied: bool,
+    turret: Option<(&TurretLayer, TurretPose)>,
+    special: Option<(&OverlayLayer, &AnimVariant, usize)>,
 ) -> Option<CachedSprite> {
     // Buildup in progress: only buildup layer; missing art falls back to ready body.
     if let Some((elapsed, total)) = buildup {
@@ -400,7 +522,7 @@ fn render_building(
     // Ready: body + IdleAnim (or ProductionAnim while delivering) + ActiveAnim…Four.
     // BibShape is drawn separately via `building_bib` (not composited here).
     // Ground factory doors are drawn via `factory_door`, not this composite.
-    // TODO(compat): SpecialAnim / roof factory doors are not drawn yet.
+    // Roof factory doors are not drawn here.
     let powered = building_powered(side);
     let mut parts: Vec<LayerBlit> = Vec::new();
     let body_frame = building_body_frame(plan, damaged, occupied);
@@ -437,6 +559,10 @@ fn render_building(
     });
 
     for layer in &plan.overlays {
+        if special.is_some() && layer.key == "ActiveAnim" {
+            // The charge sheet replaces the spinning head while winding up.
+            continue;
+        }
         if !powered && layer.hide_unpowered {
             continue;
         }
@@ -469,6 +595,18 @@ fn render_building(
     // No IdleAnim slot: still draw production above body when delivering.
     if let Some(blit) = prod_pending {
         parts.insert(1.min(parts.len()), blit);
+    }
+    if let Some((layer, v, frame)) = special {
+        if let Some(blit) = cached_layer_blit(
+            art, lib, &v.shp, frame, v.shadow_start, side, team, layer.x, layer.y, v.normal_light,
+        ) {
+            parts.push(blit);
+        }
+    }
+    if let Some((layer, pose)) = turret {
+        if let Some(blit) = layer.blit(art, lib, side, team, pose) {
+            parts.push(blit);
+        }
     }
 
     Some(composite_layers(parts))
@@ -575,6 +713,14 @@ fn layer_to_cached(mut layer: LayerBlit) -> CachedSprite {
     }
 }
 
+/// During the final deployment cel, the unit underneath is already visible.
+pub(super) fn overlay_unit((image, ox, oy): (&Image, i32, i32), top: CachedSprite) -> CachedSprite {
+    composite_layers(vec![
+        LayerBlit { image: image.clone(), ox, oy, normal_light: false },
+        LayerBlit { image: top.image, ox: top.ox, oy: top.oy, normal_light: false },
+    ])
+}
+
 fn composite_layers(parts: Vec<LayerBlit>) -> CachedSprite {
     if parts.is_empty() {
         let image = Image::new(1, 1, vec![0, 0, 0, 0]);
@@ -675,7 +821,7 @@ fn blit_image(out: &mut Image, src: &Image, dx: i32, dy: i32, normal_light: bool
             out.pixels[di + 3] = a;
             // Covering lit body restores; unlit body opts out of ambient gain.
             if !is_soft_shadow(&src.pixels[si..si + 4]) {
-                out.mark_unlit(ox as usize, oy as usize, normal_light);
+                out.copy_material(di / 4, src, si / 4, normal_light);
             }
         }
     }
@@ -758,9 +904,137 @@ fn load_building_plan(
         bib,
         buildup,
         production,
+        special: load_named_overlay_layer(lib, art_ini, theater, section, "SpecialAnim"),
         door,
+        turret: load_turret(lib, rules, art_ini, theater, raw, &art_name),
         overlays,
     })
+}
+
+fn load_turret(
+    lib: &Library,
+    rules: &Ini,
+    art: &Ini,
+    theater: &TheaterInfo,
+    type_id: &str,
+    art_id: &str,
+) -> Option<TurretLayer> {
+    if !flag_yes(rules.get(type_id, "Turret")) {
+        return None;
+    }
+    let name = strip_shape_ext(&clean_name(rules.get(type_id, "TurretAnim"))?);
+    let source = if flag_yes(rules.get(type_id, "TurretAnimIsVoxel")) {
+        TurretArt::Voxel {
+            gun: Box::new(mount::Gun::load(lib, rules, art, type_id, art_id, &name)?),
+            no_hva: flag_yes(art.get(art_id, "NoHVA")),
+            kit: Rc::default(),
+        }
+    } else {
+        let config = resolve_anim_art_config(art, &name, false);
+        let use_theater = config.use_theater || flag_yes(art.get(art_id, "Theater"));
+        let shp = resolve_shp(lib, &config.image_stem, use_theater, theater)?;
+        let bytes = lib.read(&shp).ok()?;
+        let count = rera21_assets::shp::Shp::parse(&bytes).ok()?.frame_count();
+        if count == 0 {
+            return None;
+        }
+        let shadow = if config.has_shadow && count % 2 == 0 { count / 2 } else { 0 };
+        TurretArt::Sheet {
+            shp,
+            frames: count - shadow,
+            shadow,
+            normal_light: config.use_normal_light,
+        }
+    };
+    let recoil = if flag_yes(rules.get(type_id, "TurretRecoil")) {
+        [Stroke::read(rules, type_id, "Turret"), Stroke::read(rules, type_id, "Barrel")]
+    } else {
+        [Stroke::default(); 2]
+    };
+    Some(TurretLayer {
+        recoil,
+        x: bounded_i32(rules.get(type_id, "TurretAnimX"), 0),
+        y: bounded_i32(rules.get(type_id, "TurretAnimY"), 0),
+        art: source,
+    })
+}
+
+fn load_turret_kit(lib: &Library, gun: &mount::Gun, no_hva: bool) -> Option<super::VxlVehicleKit> {
+    let part = |name: &str| {
+        let hva = if no_hva { String::new() } else { format!("{name}.hva") };
+        super::load_vxl_part(lib, &format!("{name}.vxl"), &hva)
+    };
+    let parts = gun.turret.iter().chain(&gun.barrel)
+        .map(|stem| part(stem)).collect::<Option<Vec<_>>>()?;
+    let bytes = super::vxl_storage_bytes(&parts);
+    Some(super::VxlVehicleKit { parts, bytes })
+}
+
+impl TurretLayer {
+    fn pose(&self, yaw: u16, age: u32, travel: [u32; 2]) -> TurretPose {
+        let frame = match &self.art {
+            TurretArt::Voxel { .. } => usize::from(super::voxel_display_yaw(yaw)),
+            TurretArt::Sheet { frames, .. } => {
+                let turn = usize::from(super::YAW32_CIRCLE);
+                ((usize::from(yaw) % turn * frames + turn / 2) / turn) % frames
+            }
+        };
+        let pitch = match &self.art {
+            TurretArt::Voxel { gun, .. } => gun.sample(frame, age, travel != [0, 0]),
+            TurretArt::Sheet { .. } => 0,
+        };
+        TurretPose { frame, pitch, travel }
+    }
+
+    fn blit(
+        &self,
+        art: &mut Art,
+        lib: &Library,
+        side: u8,
+        team: [u8; 3],
+        pose: TurretPose,
+    ) -> Option<LayerBlit> {
+        let TurretPose { frame, pitch, travel } = pose;
+        match &self.art {
+            TurretArt::Sheet { shp, shadow, normal_light, .. } => cached_layer_blit(
+                art, lib, shp, frame, *shadow, side, team, self.x, self.y, *normal_light,
+            ),
+            TurretArt::Voxel { gun, no_hva, kit } => {
+                let transform = gun.transform(pitch, travel);
+                let key = format!(
+                    "bt|{:?}|{:?}|{no_hva}|{side}|{frame}|{transform:?}", gun.turret, gun.barrel,
+                );
+                if !art.cache.contains_key(&key) {
+                    let temporary = if kit.borrow().is_none() {
+                        let loaded = load_turret_kit(lib, gun, *no_hva)?;
+                        art.install_vxl_kit(kit, loaded)
+                    } else {
+                        None
+                    };
+                    let resident = kit.borrow();
+                    let model = temporary.as_ref().or(resident.as_ref())?;
+                    // Both parts share one pivot and depth buffer. The building
+                    // sheet already contains the shadow on the ground.
+                    let plane = super::rasterize_voxel_parts(
+                        &model.parts,
+                        super::VoxelPalette { colors: art.palette.as_ref()?, pages: art.voxel_pages.as_ref() },
+                        team,
+                        super::yaw32_to_rad(frame as u16), None, 0, super::VoxelPass::Mount(transform),
+                    )?;
+                    art.insert_cache(key.clone(), plane.sprite());
+                }
+                let sprite = art.cache.get(&key)?;
+                Some(LayerBlit {
+                    image: sprite.image.clone(),
+                    ox: sprite.ox.saturating_add(self.x),
+                    // A voxel has its own pivot, unlike the centered SHP canvas.
+                    // Both mounts are relative to the top vertex of the first tile.
+                    oy: sprite.oy.saturating_add(self.y).saturating_sub(BUILDING_TOP_DY),
+                    normal_light: false,
+                })
+            }
+        }
+    }
 }
 
 /// BibShape underlay metadata: parent Theater / Shadow, optional Image redirect stem.
@@ -1109,7 +1383,7 @@ struct AnimArtConfig {
     rate: u32,
     reverse: bool,
     loop_count: i32,
-    /// UseNormalLight declared → layer body pixels skip building ambient gain.
+    /// UseNormalLight=yes → layer body pixels skip building ambient gain.
     use_normal_light: bool,
 }
 
@@ -1131,7 +1405,8 @@ fn resolve_anim_art_config(
     let mut rate = DEFAULT_RATE;
     let mut reverse = false;
     let mut loop_count: i32 = -1; // building overlays typically loop; art may override
-    let mut use_normal_light = false;
+    // Image redirects select artwork. The animation owns the lighting flag.
+    let use_normal_light = flag_yes(art_ini.get(original, "UseNormalLight"));
     let mut sections = Vec::new();
 
     while !name.is_empty() && visited.insert(name.to_ascii_lowercase()) {
@@ -1214,10 +1489,6 @@ fn resolve_anim_art_config(
                 rate = r as u32;
             }
         }
-
-        // Declaring the property selects independent animation lighting,
-        // including an explicit false value. An absent key inherits the body.
-        use_normal_light |= section.iter().any(|(k,_)| k.eq_ignore_ascii_case("UseNormalLight"));
     }
 
     AnimArtConfig {
@@ -1415,7 +1686,7 @@ pub(super) fn light_grey_rgb(rules: &Ini) -> [u8; 3] {
     hsv_to_rgb(raw).unwrap_or(DEFAULT_NEUTRAL)
 }
 
-fn hsv_to_rgb(text: &str) -> Option<[u8; 3]> {
+pub(super) fn hsv_to_rgb(text: &str) -> Option<[u8; 3]> {
     let mut parts = text.split(',').map(|s| s.trim());
     let h = parts.next()?.parse::<f64>().ok()?;
     let s = parts.next()?.parse::<f64>().ok()?;
@@ -1586,8 +1857,8 @@ mod tests {
             "yes opts the anim out of building ambient"
         );
         assert!(
-            resolve_anim_art_config(&art, "DIM", false).use_normal_light,
-            "explicit no is a declared light override"
+            !resolve_anim_art_config(&art, "DIM", false).use_normal_light,
+            "explicit no keeps building ambient"
         );
         assert!(
             !resolve_anim_art_config(&art, "PLAIN", false).use_normal_light,
@@ -1595,10 +1866,10 @@ mod tests {
         );
         // A redirect keeps the declared exception.
         assert!(
-            resolve_anim_art_config(&art, "VIA", false).use_normal_light,
-            "lighting stays independent across a redirect"
+            !resolve_anim_art_config(&art, "VIA", false).use_normal_light,
+            "the selected animation can share a bright image without inheriting its flag"
         );
-        // Both declarations select independent lighting.
+        // An explicit yes also survives a redirect to a dim image.
         let chain = Ini::parse(
             b"[A]\nImage=B\nUseNormalLight=yes\n[B]\nImage=B\nUseNormalLight=no\n",
         )
@@ -1699,6 +1970,155 @@ mod tests {
     }
 
     #[test]
+    fn turret_sheet_uses_bearing_offsets_and_construction_visibility() {
+        let mut north = [0u8; 16];
+        let mut west = north;
+        north[1] = 1;
+        west[4] = 1;
+        let (_root, lib) = bib_fixture_lib(&[
+            ("tower.shp", &raw_shp(4, 4, &[&[1; 16]])),
+            ("mount.shp", &raw_shp(4, 4, &[&north, &west, &north, &west])),
+        ]);
+        let rules = Ini::parse(
+            b"[TOWER]\nTurret=yes\nTurretAnim=HEAD\nTurretAnimX=5\nTurretAnimY=-3\n",
+        ).unwrap();
+        let ini = Ini::parse(b"[TOWER]\nShadow=no\n[HEAD]\nImage=MOUNT\nShadow=no\n").unwrap();
+        let mut art = test_art_with_palette(rules, ini);
+        let mut draw = |yaw, buildup| {
+            let (img, x, y) = art.building_sprite(
+                &lib, "TOWER", 0, 8, buildup, false, None, false, Some((1, yaw, 0)), None,
+            ).unwrap();
+            (img.clone(), x, y)
+        };
+        let (n, x, y) = draw(0, None);
+        assert_eq!((n.w, n.h, x, y), (9, 7, -2, -5 - BUILDING_TOP_DY));
+        assert_eq!(n.pixels[6 * 4 + 3], 255);
+        let (w, _, _) = draw(90 * 32, None);
+        assert_eq!(w.pixels[6 * 4 + 3], 0);
+        assert_eq!(w.pixels[(w.w + 5) * 4 + 3], 255);
+        assert_eq!(draw(360 * 32, None).0, n);
+        let (building, _, _) = draw(0, Some((1, 4)));
+        assert_eq!((building.w, building.h), (4, 4));
+    }
+
+    #[test]
+    fn turret_recoil_follows_each_part_and_recovers_without_a_residual_shift() {
+        let rules = Ini::parse(
+            b"[Tower]\nTurretTravel=0\nBarrelTravel=8\nBarrelCompressFrames=3\nBarrelHoldFrames=3\nBarrelRecoverFrames=40\n",
+        ).unwrap();
+        let barrel = Stroke::read(&rules, "Tower", "Barrel");
+        let turret = Stroke::read(&rules, "Tower", "Turret");
+        assert_eq!(barrel.duration(), 46);
+        assert_eq!(turret.duration(), 0);
+        assert_eq!(turret.shift(0), 0);
+        assert_eq!([0, 1, 2, 5, 25, 45, 46].map(|age| barrel.shift(age)), [3, 5, 8, 8, 4, 0, 0]);
+        assert_eq!(Stroke { travel: 3, hold: 2, ..Default::default() }.shift(2), 0);
+    }
+
+    #[test]
+    fn turret_normal_codes_survive_compositing_and_clear_under_a_sheet() {
+        let mut image = Image::new(2, 1, vec![0; 8]);
+        let model = Image::new(2, 1, vec![255; 8]).with_normals(vec![81, 109]);
+        blit_image(&mut image, &model, 0, 0, false);
+        assert_eq!(image, model);
+        blit_image(&mut image, &Image::new(1, 1, vec![255; 4]), 1, 0, false);
+        assert_eq!(image, Image::new(2, 1, vec![255; 8]).with_normals(vec![81, 0]));
+    }
+
+    /// A single off-axis point in an otherwise empty model.
+    fn point_model(x: f32) -> Vec<u8> {
+        let body = [0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1];
+        let mut data = vec![0; 16];
+        for field in [1, 1, 1, body.len() as u32] {
+            push_u32(&mut data, field);
+        }
+        data.resize(data.len() + 2 + 768 + 28, 0);
+        data.extend_from_slice(&body);
+        for field in [0, 4, 8] {
+            push_u32(&mut data, field);
+        }
+        for component in [
+            1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0,
+            x, 0.0, 12.0, x + 1.0, 1.0, 13.0,
+        ] {
+            data.extend_from_slice(&component.to_le_bytes());
+        }
+        data.extend_from_slice(&[1, 1, 1, 2]);
+        data
+    }
+
+    #[test]
+    fn turret_and_barrel_rotate_together_without_extra_shadow_or_geometry_loads() {
+        let (_root, lib) = bib_fixture_lib(&[
+            ("tower.shp", &raw_shp(4, 4, &[&[1; 16]])),
+            ("top1Tur.vxl", &point_model(6.0)),
+            ("top1Barl.vxl", &point_model(21.0)),
+        ]);
+        let rules = Ini::parse(
+            b"[TOWER]\nTurret=yes\nTurretAnim=TOP1TUR\nTurretAnimIsVoxel=yes\nTurretAnimX=-4\nTurretAnimY=3\n",
+        ).unwrap();
+        let mut art = test_art_with_palette(rules, Ini::parse(b"[TOWER]\nShadow=no\n").unwrap());
+        let plan = art.building_plan(&lib, "TOWER").unwrap();
+        let turret = plan.turret.as_ref().unwrap();
+        let north = turret.blit(&mut art, &lib, 0, [0; 3], turret.pose(0, 0, [0; 2])).unwrap();
+        let bytes = art.resident_vxl_kit_bytes();
+        assert!(bytes > 0);
+        let kit = plan.turret_kit().unwrap();
+        assert_eq!(kit.borrow().as_ref().unwrap().parts.len(), 2);
+        assert!(north.image.pixels.chunks_exact(4).all(|p| p[3] == 0 || p[3] == 255));
+        let south = turret.blit(&mut art, &lib, 0, [0; 3], turret.pose(180 * 32, 0, [0; 2])).unwrap();
+        assert_eq!(art.resident_vxl_kit_bytes(), bytes);
+        assert!(north.ox > south.ox && north.oy < south.oy);
+        assert!(north.oy < -BUILDING_TOP_DY);
+        let (image, _, _) = art.building_sprite(
+            &lib, "TOWER", 0, 0, None, false, None, false, Some((1, 0, 0)), None,
+        ).unwrap();
+        assert!(image.storage_bytes() > image.pixels.len());
+        assert!(image.w > 4 && image.h > 4);
+    }
+
+    #[test]
+    #[ignore = "requires a local game data directory in RERA21_ASSETS"]
+    fn mounted_defense_turrets_change_the_composite_at_distinct_bearings() {
+        let path = PathBuf::from(std::env::var_os("RERA21_ASSETS").unwrap());
+        let lib = Library::open(&[path], "yuri").unwrap();
+        let rules = super::super::load_ini_chain(&lib, lib.rules_ini_names());
+        let mut art = Art::new(&lib, "yuri", "temperate", rules);
+        for id in ["NASAM", "GTGCAN", "NAFLAK", "YAGGUN"] {
+            let plan = art.building_plan(&lib, id).unwrap_or_else(|| panic!("{id} body"));
+            let kit = plan.turret_kit().unwrap_or_else(|| panic!("{id} mount"));
+            let mut draw = |yaw| {
+                let (image, x, y) = art.building_sprite(
+                    &lib, id, 0, 0, None, false, None, false, Some((1, yaw, 0)), None,
+                ).unwrap();
+                (image.clone(), x, y)
+            };
+            let first = draw(0);
+            let second = draw(90 * 32);
+            assert!(first != second, "{id} did not turn");
+            assert!(first.0.storage_bytes() > first.0.pixels.len(), "{id} material");
+            if id == "GTGCAN" {
+                art.note_recoil(&lib, 1, id, 10);
+                let mut draw_at = |unit, tick| {
+                    let (img, x, y) = art.building_sprite(
+                        &lib, id, 0, tick, None, false, None, false, Some((unit, 0, tick)), None,
+                    ).unwrap();
+                    (img.clone(), x, y)
+                };
+                assert_ne!(draw_at(1, 12), first);
+                assert_eq!(draw_at(2, 12), first, "other emplacement");
+                assert_eq!(draw_at(1, 56), first, "recovered");
+                art.expire_recoil(56);
+                assert!(art.recoil.0.is_empty());
+            }
+            let loaded = kit.borrow();
+            let parts = &loaded.as_ref().unwrap().parts;
+            assert!(!parts.is_empty(), "{id} geometry");
+            eprintln!("{id} parts {} HVA {}", parts.len(), parts.iter().filter(|p| p.hva.is_some()).count());
+        }
+    }
+
+    #[test]
     fn building_plan_propagates_use_normal_light_into_composite() {
         use crate::canvas::Canvas;
 
@@ -1728,7 +2148,7 @@ ActiveAnim=GLOW\n\
         );
 
         let (img, _, _) = art
-            .building_sprite(&lib, "HUT", 0, 0, None, false, None, false)
+            .building_sprite(&lib, "HUT", 0, 0, None, false, None, false, None, None)
             .expect("sprite");
         assert!(
             img.storage_bytes() > img.pixels.len(),
@@ -1869,6 +2289,7 @@ ActiveAnim=GLOW\n\
 
     fn sample_plan(rate: u32, count: usize) -> BuildingPlan {
         BuildingPlan {
+            turret: None,
             body_shp: "body.shp".into(),
             body_shadow: 0,
             body_frames: 2,
@@ -1884,6 +2305,7 @@ ActiveAnim=GLOW\n\
                 normal_light: false,
             }),
             production: None,
+            special: None,
             door: None,
             overlays: vec![OverlayLayer {
                 key: "IdleAnim",
@@ -2427,17 +2849,17 @@ ActiveAnim=GLOW\n\
         let mut art = test_art_with_palette(rules, art_ini);
 
         let (empty, _, _) = art
-            .building_sprite(&lib, "MOCKHUT", 0, 0, None, false, None, false)
+            .building_sprite(&lib, "MOCKHUT", 0, 0, None, false, None, false, None, None)
             .expect("empty hut");
         assert_eq!(empty.w, 4);
         let before = art.cache.len();
         let _ = art
-            .building_sprite(&lib, "MOCKHUT", 0, 0, None, false, None, false)
+            .building_sprite(&lib, "MOCKHUT", 0, 0, None, false, None, false, None, None)
             .expect("cache hit");
         assert_eq!(art.cache.len(), before);
 
         let (occ, _, _) = art
-            .building_sprite(&lib, "MOCKHUT", 0, 0, None, false, None, true)
+            .building_sprite(&lib, "MOCKHUT", 0, 0, None, false, None, true, None, None)
             .expect("occupied hut");
         assert_eq!(occ.w, 4);
         assert!(art.cache.len() > before, "occupied composite is a distinct cache entry");
@@ -2742,7 +3164,7 @@ ActiveAnim=GLOW\n\
 
         // Body composite stays independent (no bib pixels / size).
         let (body, _, _) = art
-            .building_sprite(&lib, "MOCKBLD", 0, 0, None, false, None, false)
+            .building_sprite(&lib, "MOCKBLD", 0, 0, None, false, None, false, None, None)
             .expect("body");
         assert_eq!(body.w, 4);
         assert_eq!(body.h, 4);
@@ -2755,7 +3177,7 @@ ActiveAnim=GLOW\n\
         assert!(art_nobib.building_bib(&lib2, "NOBIB", 0, false).is_none());
         assert!(
             art_nobib
-                .building_sprite(&lib2, "NOBIB", 0, 0, None, false, None, false)
+                .building_sprite(&lib2, "NOBIB", 0, 0, None, false, None, false, None, None)
                 .is_some()
         );
     }
@@ -2998,7 +3420,7 @@ ActiveAnim=GLOW\n\
         );
         assert!(
             art_nodoor
-                .building_sprite(&lib2, "NODOOR", 0, 0, None, false, None, false)
+                .building_sprite(&lib2, "NODOOR", 0, 0, None, false, None, false, None, None)
                 .is_some()
         );
 
@@ -3022,7 +3444,10 @@ ActiveAnim=GLOW\n\
         Art {
             effects: Default::default(),
             infantry_fire: Default::default(),
+            recoil: Default::default(),
             vehicle_layers: Default::default(),
+            deployments: Default::default(),
+            voxel_pages: None,
             beams: Default::default(),
             theater: super::super::theater_info("temperate"),
             rules,

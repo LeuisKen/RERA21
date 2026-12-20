@@ -9,6 +9,8 @@ const MAX_TILE_SETS: usize = 4096;
 /// One theater tile-set block with a running global tile index base.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TileSet {
+    /// Terrain accepts surface damage such as craters.
+    pub morphable: bool,
     pub first: usize,
     pub count: usize,
     pub file: String,
@@ -217,6 +219,10 @@ impl Ini {
             let first = next_first;
             next_first = next_first.saturating_add(count);
             out.push(TileSet {
+                morphable: entry_get(sec, "Morphable").is_some_and(|v| {
+                    let v = v.trim();
+                    v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
+                }),
                 first,
                 count,
                 file,
@@ -452,11 +458,11 @@ Item+=b\n\
 Tags[]=one\n\
 Tags[]=two\n\
 [TileSet0001]\n\
-FileName=b.tem\n\
+;Morphable=true\nFileName=b.tem\n\
 TilesInSet=2\n\
 SetName=Second\n\
 [TileSet0000]\n\
-FileName=a.tem\n\
+Morphable=true\nFileName=a.tem\n\
 TilesInSet=3\n\
 SetName=First\n\
 ",
@@ -476,6 +482,7 @@ SetName=First\n\
         assert_eq!(
             sets[0],
             TileSet {
+                morphable: true,
                 first: 0,
                 count: 3,
                 file: "a.tem".into(),
@@ -485,6 +492,7 @@ SetName=First\n\
         assert_eq!(
             sets[1],
             TileSet {
+                morphable: false,
                 first: 3,
                 count: 2,
                 file: "b.tem".into(),

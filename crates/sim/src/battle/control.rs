@@ -438,7 +438,7 @@ impl Battle {
             return false;
         };
         let weapon = primary_weapon(spec);
-        let air = self.agents[ti].mobility == MOBILITY_FLY;
+        let air = self.air_target(ti);
         let armor = self.agents[ti].spec.map(|s| s.armor).unwrap_or(0);
         weapon_can_hit(weapon, air, armor)
     }
@@ -1287,6 +1287,12 @@ mod tests {
         assert!(b.configure_ballistics(
             8,
             Ballistics {
+                arm: 0,
+                turn: 0,
+                gravity: 0,
+                instant: Default::default(),
+                mount: Default::default(),
+                laser_id: 0,
                 impact_id: 0,
                 style: 0,
                 speed_256: 0,
@@ -1300,6 +1306,7 @@ mod tests {
                 launch_ticks: 0,
                 acceleration_q8: 0,
                 beam: None,
+                ..Default::default()
             },
             Ballistics::default(),
         ));

@@ -733,7 +733,7 @@ pub struct Techno {
     pub size_limit: u8,
     /// Open-topped cargo fire (OpenTopped). Default false.
     pub open_topped: bool,
-    /// DeployFire brace stance (Deployer+DeployFire infantry with dual non-area, non-MC weapons).
+    /// DeployFire weapon swap for infantry and landing deployers.
     pub brace: bool,
     /// Mind-control / engineer / capture flags for battle specials.
     pub special: Special,
@@ -749,6 +749,7 @@ pub struct Techno {
     pub movement_scale: u8,
     /// Handles sharing a scale still have different facing and terrain rules.
     pub locomotor: Option<LocomotorKind>,
+    pub jumpjet: Option<rera21_sim::battle::JumpjetProfile>,
     /// Per-tick acceleration in thousandths, absent for constant-speed vehicles.
     pub drive_acceleration: Option<u16>,
     /// Hidden objects do not consume a marquee. Some visible objects do,
@@ -756,6 +757,8 @@ pub struct Techno {
     pub marquee: Option<bool>,
     /// Skip for automatic acquisition (LegalTarget=no / Insignificant / low ThreatPosed).
     pub ignore_auto: bool,
+    /// A legal structure filtered by its threat score alone.
+    pub low_threat_structure: bool,
     /// Player sell refused when true (Unsellable=yes).
     pub unsellable: bool,
     /// C4=yes infantry: floor(CombatDamage.C4Delay minutes × 900) ticks; else None.
@@ -786,7 +789,7 @@ pub struct Techno {
     pub can_be_occupied: bool,
     /// ConstructionYard=yes (default false).
     pub construction_yard: bool,
-    /// Turret=yes non-aircraft vehicle: `Some(step32)` with step32 = round(ROT×45) in 1/32°.
+    /// Turret=yes building or non-aircraft vehicle: `Some(step32)` with step32 = round(ROT×45) in 1/32°.
     /// `Some(0)` means instant turn; `None` means no turret bind.
     pub turret: Option<u16>,
     /// Hull turn for infantry / non-aircraft vehicles: `Some(round(ROT×45))` in 1/32°.
@@ -843,6 +846,8 @@ pub struct SpinRules {
 #[derive(Debug, Clone)]
 pub struct Weapon {
     pub radiation: Option<RadHitSpec>,
+    /// Maximum radial scatter at nominal range, in 1/256 cells.
+    pub flak_scatter_256: u32,
     pub damage: i32,
     pub range_256: i32,
     pub rof: u16,
@@ -861,6 +866,9 @@ pub(super) struct SectionIndex<'a> {
     map: BTreeMap<String, &'a [(String, String)]>,
     /// One-based local ids in the same order as the presentation rows.
     impact_ids: BTreeMap<String, u32>,
+    muzzle_ids: BTreeMap<String, u32>,
+    /// One-based optical weapon ids, stable across normal/elite slot binding.
+    laser_ids: BTreeMap<String, u32>,
 }
 
 impl<'a> SectionIndex<'a> {
@@ -880,7 +888,23 @@ impl<'a> SectionIndex<'a> {
             .enumerate()
             .map(|(i, (name, _))| (name.clone(), (i + 1) as u32))
             .collect();
-        Self { map, impact_ids }
+        let laser_ids = map
+            .iter()
+            .filter(|(_, entries)| entries.iter().rev().find(|(k, _)| eq_key(k, "IsLaser"))
+                .is_some_and(|(_, raw)| parse_bool(raw, false)))
+            .enumerate()
+            .map(|(i, (name, _))| (name.clone(), (i + 1) as u32))
+            .collect();
+        let muzzle_ids = map
+            .iter()
+            .filter(|(_, entries)| {
+                entries.iter().rev().find(|(k, _)| eq_key(k, "Anim"))
+                    .is_some_and(|(_, value)| !value.trim().is_empty())
+            })
+            .enumerate()
+            .map(|(i, (name, _))| (name.clone(), (i + 1) as u32))
+            .collect();
+        Self { map, impact_ids, laser_ids, muzzle_ids }
     }
 
     pub(super) fn get(&self, name: &str) -> Option<&'a [(String, String)]> {
@@ -895,6 +919,23 @@ impl<'a> SectionIndex<'a> {
             .rev()
             .find(|(k, _)| eq_key(k, key))
             .map(|(_, v)| v.as_str())
+    }
+
+    /// Single numbered weapons also occur on vehicles without an IFV or
+    /// staged-weapon controller. Named slots retain priority when present.
+    fn primary_name(&self, section: &str, elite: bool) -> &'a str {
+        let slot = if elite { "ElitePrimary" } else { "Primary" };
+        if let Some(raw) = self.value(section, slot) {
+            return raw.trim();
+        }
+        if self.value(section, "WeaponCount").and_then(parse_u16_clamped) != Some(1)
+            || parse_bool(self.value(section, "Gunner").unwrap_or(""), false)
+            || parse_bool(self.value(section, "IsGattling").unwrap_or(""), false)
+        {
+            return "";
+        }
+        self.value(section, if elite { "EliteWeapon1" } else { "Weapon1" })
+            .unwrap_or("").trim()
     }
 }
 
@@ -954,10 +995,10 @@ fn parse_techno(lookup: &SectionIndex<'_>, id: String, kind: u8, from_aircraft: 
     let owner = parse_list(lookup.value(section, "Owner").unwrap_or(""));
     let prerequisites = parse_list(lookup.value(section, "Prerequisite").unwrap_or(""));
     let armor = clamp_name(lookup.value(section, "Armor").unwrap_or("").trim());
-    let burst_delays = parse_burst_delays(lookup.value(section, "BurstDelay").unwrap_or(""));
+    let burst_delays = parse_burst_delays(lookup, section);
     let mut primary = resolve_weapon(
         lookup,
-        lookup.value(section, "Primary").unwrap_or(""),
+        lookup.primary_name(section, false),
         &burst_delays,
         Some(section),
     );
@@ -975,10 +1016,23 @@ fn parse_techno(lookup: &SectionIndex<'_>, id: String, kind: u8, from_aircraft: 
             w.radiation = None;
         }
     }
-    let spin = parse_spin(lookup, section, &burst_delays);
+    let mut spin = parse_spin(lookup, section, &burst_delays);
     if let Some((_, first, second)) = spin.as_ref().and_then(|r| r.stages.first()) {
         primary = Some(first.clone());
         secondary = Some(second.clone());
+    }
+    for (slot, weapon) in [&mut primary, &mut secondary].into_iter().enumerate() {
+        if let Some(weapon) = weapon {
+            weapon.ballistics.mount = weapons::mount(lookup, section, slot != 0, kind == 2);
+        }
+    }
+    // A spin stage replaces both live weapon slots. Keep the building's
+    // sockets and tracking requirements when the rate of fire changes.
+    if let (Some(spin), Some(ground), Some(air)) = (&mut spin, &primary, &secondary) {
+        for (_, first, second) in &mut spin.stages {
+            first.ballistics.mount = ground.ballistics.mount;
+            second.ballistics.mount = air.ballistics.mount;
+        }
     }
     // Wing slots follow pre-strip weapon_pair occupancy (carriers are not Spawned).
     let wing = wing::parse_wing(lookup, section, primary.is_some(), secondary.is_some());
@@ -1011,8 +1065,31 @@ fn parse_techno(lookup: &SectionIndex<'_>, id: String, kind: u8, from_aircraft: 
     );
     let special = parse_special(lookup, section);
     let quarters = parse_quarters(lookup, section, kind, &burst_delays);
-    let naval = parse_naval(lookup, section, &primary, &secondary);
-    let (movement_scale, locomotor) = parse_locomotor(lookup.value(section, "Locomotor").unwrap_or(""));
+    let mut naval = parse_naval(lookup, section, &primary, &secondary);
+    let motor = lookup.value(section, "Locomotor").unwrap_or("").trim();
+    let (movement_scale, locomotor) = parse_locomotor(motor);
+    naval.wake_period = match locomotor {
+        Some(LocomotorKind::Drive) if eq_key(motor, "Ship") || eq_key(motor, SHIP_CLSID) => {
+            if mobility == rera21_sim::battle::MOBILITY_WATER {
+                let rate = |key, default| {
+                    let factor = lookup.value(section, key).and_then(parse_number).unwrap_or(default);
+                    (factor.clamp(0.0, 1.0) * 1_000_000.0).round() as u32
+                };
+                naval.ship = Some(rera21_sim::battle::ShipRules::new(
+                    lookup.value(section, "Accelerates").is_none_or(|s| parse_bool(s, true)),
+                    rate("AccelerationFactor", 0.03),
+                    rate("DeaccelerationFactor", 0.002),
+                    lookup.value(section, "SlowdownDistance").and_then(parse_u32_clamped).unwrap_or(500),
+                ));
+            }
+            if naval.underwater || naval.cloaking_speed > 0 { 0 } else { 8 }
+        }
+        Some(LocomotorKind::Drive | LocomotorKind::Hover) => 10,
+        _ => 0,
+    };
+    let jumpjet = (locomotor == Some(LocomotorKind::Jumpjet)
+        || (locomotor.is_none() && parse_bool(lookup.value(section, "JumpJet").unwrap_or(""), false)))
+        .then(|| jumpjet_profile(lookup, section, kind));
     let drive_acceleration = (locomotor == Some(LocomotorKind::Drive)
         && parse_bool(lookup.value(section, "Accelerates").unwrap_or(""), false))
         .then(|| {
@@ -1021,7 +1098,12 @@ fn parse_techno(lookup: &SectionIndex<'_>, id: String, kind: u8, from_aircraft: 
         });
     let marquee = (!is_explicit_yes(lookup.value(section, "InvisibleInGame")))
         .then(|| parse_bool(lookup.value(section, "Selectable").unwrap_or(""), true));
-    let ignore_auto = parse_ignore_auto(lookup, section, kind, from_aircraft, harvester);
+    let forbidden = is_explicit_no(lookup.value(section, "LegalTarget"))
+        || is_explicit_yes(lookup.value(section, "Insignificant"));
+    let ignore_auto = forbidden || low_auto_threat(lookup, section, kind, from_aircraft, harvester);
+    let low_threat_structure = kind == 2 && ignore_auto && !forbidden && marquee.is_some()
+        && !is_explicit_yes(lookup.value(section, "Immune"))
+        && !is_explicit_yes(lookup.value(section, "Wall"));
     let unsellable = is_explicit_yes(lookup.value(section, "Unsellable"));
     let c4_delay = parse_c4_delay(lookup, section, kind);
     let can_c4 = parse_can_c4(lookup, section, kind);
@@ -1043,7 +1125,11 @@ fn parse_techno(lookup: &SectionIndex<'_>, id: String, kind: u8, from_aircraft: 
         false,
     );
     let turret = parse_turret_step32(lookup, section, kind, from_aircraft);
-    let body_turn = parse_body_turn_step32(lookup, section, kind, from_aircraft);
+    let body_turn = if let Some(jet) = jumpjet {
+        Some(jet.turn_rate.saturating_mul(45))
+    } else {
+        parse_body_turn_step32(lookup, section, kind, from_aircraft)
+    };
 
     Techno {
         burst_tail: split_list(lookup.value(section, "BurstDelay").unwrap_or(""))
@@ -1085,9 +1171,11 @@ fn parse_techno(lookup: &SectionIndex<'_>, id: String, kind: u8, from_aircraft: 
         wing,
         movement_scale,
         locomotor,
+        jumpjet,
         drive_acceleration,
         marquee,
         ignore_auto,
+        low_threat_structure,
         unsellable,
         c4_delay,
         can_c4,
@@ -1108,14 +1196,14 @@ fn parse_techno(lookup: &SectionIndex<'_>, id: String, kind: u8, from_aircraft: 
     }
 }
 
-/// VehicleTypes only: Turret=yes → round(ROT×45) as 1/32° step (default ROT 0 → step 0).
+/// Vehicles and buildings: Turret=yes → round(ROT×45) as 1/32° step (default ROT 0 → step 0).
 fn parse_turret_step32(
     lookup: &SectionIndex<'_>,
     section: &str,
     kind: u8,
     from_aircraft: bool,
 ) -> Option<u16> {
-    if kind != 1 || from_aircraft {
+    if !matches!(kind, 1 | 2) || from_aircraft {
         return None;
     }
     if !parse_bool(lookup.value(section, "Turret").unwrap_or(""), false) {
@@ -1246,6 +1334,8 @@ fn parse_quarters(
 
     // Buildings: CanBeOccupied + MaxNumberOccupants in 1..=255.
     if kind == 2 {
+        quarters.bridge_repair_hut =
+            parse_bool(lookup.value(section, "BridgeRepairHut").unwrap_or(""), false);
         let can_be_occupied =
             parse_bool(lookup.value(section, "CanBeOccupied").unwrap_or(""), false);
         if can_be_occupied {
@@ -1409,11 +1499,21 @@ fn parse_spin(
     Some(SpinRules { stages, up, down })
 }
 
-/// Unit BurstDelay CSV → up to seven inter-shot delays (0 = runtime 3..5 fallback).
-fn parse_burst_delays(raw: &str) -> [u8; MAX_BURST_DELAYS] {
+/// The four numbered unit settings override individual entries of the
+/// optional extended list. The list's remaining tail is bound separately.
+fn parse_burst_delays(lookup: &SectionIndex<'_>, section: &str) -> [u8; MAX_BURST_DELAYS] {
     let mut out = [0u8; MAX_BURST_DELAYS];
+    let raw = lookup.value(section, "BurstDelay").unwrap_or("");
     for (i, part) in split_list(raw).take(MAX_BURST_DELAYS).enumerate() {
         out[i] = parse_u8_range(part, 0, 0, u8::MAX);
+    }
+    let numbered = ["BurstDelay0", "BurstDelay1", "BurstDelay2", "BurstDelay3"];
+    for (gap, key) in out.iter_mut().zip(numbered) {
+        if let Some(value) = lookup.value(section, key).and_then(parse_i32_floor) {
+            // -1 requests a random gap. A literal zero requests the next
+            // firing opportunity, which occurs on the following tick.
+            *gap = if value < 0 { 0 } else { value.clamp(1, i32::from(u8::MAX)) as u8 };
+        }
     }
     out
 }
@@ -1427,10 +1527,14 @@ fn parse_brace(
     has_primary: bool,
     has_secondary: bool,
 ) -> bool {
-    if kind != 0 || !has_primary || !has_secondary {
+    if !has_primary || !has_secondary {
         return false;
     }
-    if !parse_bool(lookup.value(section, "Deployer").unwrap_or(""), false) {
+    let flag = |key| parse_bool(lookup.value(section, key).unwrap_or(""), false);
+    let infantry = kind == 0 && flag("Deployer");
+    let landing = kind == 1 && flag("DeployToLand") && flag("IsSimpleDeployer")
+        && (flag("JumpJet") || parse_locomotor(lookup.value(section, "Locomotor").unwrap_or("")).1 == Some(LocomotorKind::Jumpjet));
+    if !infantry && !landing {
         return false;
     }
     if !parse_bool(lookup.value(section, "DeployFire").unwrap_or(""), false) {
@@ -1694,8 +1798,9 @@ fn parse_mp_dialog(lookup: &SectionIndex<'_>) -> MpDialog {
     );
     m.must_ally = parse_bool(lookup.value(section, "MustAlly").unwrap_or(""), false);
     m.bridge_destruction = parse_bool(
-        lookup
-            .value(section, "BridgeDestruction")
+        lookup.value("SpecialFlags", "DestroyableBridges")
+            .or_else(|| lookup.value(section, "BridgeDestruction"))
+            .or_else(|| lookup.value("CombatDamage", "DestroyableBridges"))
             .unwrap_or("yes"),
         true,
     );
@@ -1955,12 +2060,13 @@ fn default_base_units() -> Vec<String> {
         .collect()
 }
 
+const SHIP_CLSID: &str = "{2BEA74E1-7CCA-11d3-BE14-00104B62A16C}";
+
 /// Resolve the movement class and its scale together at rules import.
 fn parse_locomotor(raw: &str) -> (u8, Option<LocomotorKind>) {
     use LocomotorKind::*;
     let value = raw.trim();
     // Full CLSID strings from standard locomotor assets (match rules layer only).
-    const SHIP: &str = "{2BEA74E1-7CCA-11d3-BE14-00104B62A16C}";
     const VEHICLE: &str = "{4A582741-9839-11d1-B709-00A024DDAFD1}";
     const CHRONO: &str = "{4A582747-9839-11d1-B709-00A024DDAFD1}";
     const AIRCRAFT: &str = "{4A582746-9839-11d1-B709-00A024DDAFD1}";
@@ -1970,7 +2076,7 @@ fn parse_locomotor(raw: &str) -> (u8, Option<LocomotorKind>) {
     const MISSILE: &str = "{B7B49766-E576-11d3-9BD9-00104B972FE8}";
     for (name, clsid, scale, kind) in [
         ("Vehicle", VEHICLE, 65, Drive),
-        ("Ship", SHIP, 65, Drive),
+        ("Ship", SHIP_CLSID, 65, Drive),
         ("Chrono", CHRONO, 65, Chrono),
         ("Infantry", INFANTRY, 100, Foot),
         ("Hover", HOVER, 100, Hover),
@@ -1986,6 +2092,52 @@ fn parse_locomotor(raw: &str) -> (u8, Option<LocomotorKind>) {
         return (100, None);
     }
     (0, None)
+}
+
+fn jumpjet_profile(lookup: &SectionIndex<'_>, section: &str, kind: u8) -> rera21_sim::battle::JumpjetProfile {
+    let read = |field, default_field, fallback| {
+        lookup.value(section, field).and_then(parse_u32_clamped)
+            .or_else(|| lookup.value("JumpjetControls", default_field).and_then(parse_u32_clamped))
+            .unwrap_or(fallback)
+    };
+    let flag = |field| parse_bool(lookup.value(section, field).unwrap_or(""), false);
+    // Only the exact per-type key overrides the flight controller. A
+    // similarly spelled JumpJetTurnRate occurs in unit data but leaves
+    // the controller's rate unchanged. Body and approach must agree.
+    let turn_rate = lookup.get(section).and_then(|entries| {
+        entries.iter().rev().find(|(key, _)| key == "JumpjetTurnRate")
+            .and_then(|(_, value)| parse_u16_clamped(value))
+    }).or_else(|| lookup.value("JumpjetControls", "TurnRate").and_then(parse_u16_clamped))
+        .unwrap_or(4);
+    rera21_sim::battle::JumpjetProfile {
+        // Cruise requires two terrain levels of clearance. The takeoff and
+        // landing steps themselves may still pass through lower heights.
+        height: read("JumpjetHeight", "CruiseHeight", 500).max(rera21_sim::battle::AIR_TARGET_HEIGHT),
+        climb: read("JumpjetClimb", "Climb", 5).max(1),
+        crash: flag("Crashable").then(|| read("JumpjetCrash", "Crash", 5)),
+        speed: read("JumpjetSpeed", "Speed", 14).min(u32::from(u16::MAX)) as u16,
+        turn_rate,
+        // The horizontal ramp follows the shared controls. JumpJetAccel
+        // is not the lepton increment of a horizontal movement step.
+        acceleration: lookup.value("JumpjetControls", "Acceleration").and_then(parse_u16_clamped)
+            .filter(|&value| value != 0).unwrap_or(2),
+        guard_ticks: lookup.value("Guard", "Rate").and_then(mission_rate_ticks)
+            .unwrap_or(14),
+        ground_fire_up: if kind == rera21_sim::battle::KIND_INFANTRY {
+            lookup.value(section, "FireUp").and_then(parse_u16_clamped).unwrap_or(0)
+        } else {
+            0
+        },
+        fire_frames: lookup.value(section, "FireFlyFrames").and_then(parse_u16_clamped).unwrap_or(0),
+        hover_frames: lookup.value(section, "HoverFrames").and_then(parse_u16_clamped).unwrap_or(0),
+        balloon_hover: flag("BalloonHover"),
+        deploy_to_land: flag("DeployToLand"),
+        deploy_frames: lookup.value(section, "DeployFrames").and_then(|s| s.trim().parse().ok()).unwrap_or(0),
+        deploy_frame_ticks: lookup.value(section, "DeployFrameTicks").and_then(|s| s.trim().parse().ok()).unwrap_or(0),
+        walk_rate: lookup.value(section, "WalkRate").and_then(parse_u32_clamped).unwrap_or(1).max(1),
+        idle_rate: lookup.value(section, "IdleRate").and_then(parse_u32_clamped).unwrap_or(0),
+        hover_attack: flag("HoverAttack"),
+    }
 }
 
 /// Mobility: 0 land, 1 water, 2 fly, 3 amphibious.
@@ -2273,6 +2425,17 @@ fn parse_no_passive(lookup: &SectionIndex<'_>, section: &str) -> bool {
     is_explicit_no(raw)
 }
 
+/// Mission rates are loaded as single-precision minutes, then widened for
+/// the multiplication. For example .030 minutes falls just short of 27 ticks.
+pub(super) fn mission_rate_ticks(raw: &str) -> Option<u32> {
+    let value = raw.trim();
+    if value.is_empty() || value.len() > MAX_VALUE {
+        return None;
+    }
+    let minutes = value.parse::<f32>().ok()?;
+    (minutes.is_finite() && minutes >= 0.0).then(|| (f64::from(minutes) * 900.0) as u32)
+}
+
 /// Non-negative decimal minutes → floor(minutes × 900) ticks without f64.
 /// Accepts `.03` / `0.03`; saturates on overflow; illegal / empty → None.
 pub(super) fn parse_nonneg_minutes_ticks_900(raw: &str) -> Option<u32> {
@@ -2342,22 +2505,16 @@ pub(super) fn parse_nonneg_minutes_ticks_900(raw: &str) -> Option<u32> {
     }
 }
 
-/// Auto-acquire skip: LegalTarget=no, Insignificant=yes, or explicit ThreatPosed<=1
+/// Auto-acquire threat filter: explicit ThreatPosed<=1
 /// (except harvester / aircraft / positive SpecialThreatValue non-building).
 /// Missing ThreatPosed without an explicit forbid keeps ignore_auto=false.
-fn parse_ignore_auto(
+fn low_auto_threat(
     lookup: &SectionIndex<'_>,
     section: &str,
     kind: u8,
     from_aircraft: bool,
     harvester: bool,
 ) -> bool {
-    if is_explicit_no(lookup.value(section, "LegalTarget")) {
-        return true;
-    }
-    if is_explicit_yes(lookup.value(section, "Insignificant")) {
-        return true;
-    }
     let Some(threat_raw) = lookup.value(section, "ThreatPosed") else {
         return false;
     };
@@ -2837,6 +2994,143 @@ mod tests {
             "vehicles never ally-anchor"
         );
         assert!(!rules.allows_ally_placement(u16::MAX));
+    }
+
+    #[test]
+    fn jumpjet_clearance_and_guard_rate_fallback() {
+        for (configured, expected) in [("100", 208), ("207", 208), ("208", 208), ("249", 249)] {
+            let rules = Rules::new(&sections(&[
+                ("Guard", &[("Rate", ".030"), ("AARate", "0.0")]),
+                ("InfantryTypes", &[("0", "TROOPER")]),
+                ("TROOPER", &[("Locomotor", "Jumpjet"), ("JumpjetHeight", configured)]),
+            ]));
+            let jet = rules.get("TROOPER").unwrap().jumpjet.unwrap();
+            assert_eq!(jet.height, expected);
+            assert_eq!(jet.ground_fire_up, 0);
+            assert_eq!(jet.crash, None);
+            assert_eq!(rules.general.guard_aa_ticks, Some(26));
+        }
+    }
+
+    #[test]
+    fn guard_rates_distinguish_sub_tick_overrides_from_missing_values() {
+        for (fields, guard, air) in [
+            (&[][..], 14, Some(14)),
+            (&[("Rate", ".030")][..], 26, Some(26)),
+            (&[("Rate", ".030"), ("AARate", ".001")][..], 26, Some(0)),
+            (&[("Rate", ".001"), ("AARate", "0")][..], 0, Some(0)),
+            (&[("Rate", "0"), ("AARate", ".016")][..], 0, Some(14)),
+            (&[("AARate", ".001")][..], 14, Some(0)),
+            (&[("Rate", ".040")][..], 35, Some(35)),
+        ] {
+            let rules = Rules::new(&sections(&[
+                ("Guard", fields),
+                ("InfantryTypes", &[("0", "TROOPER")]),
+                ("TROOPER", &[("Locomotor", "Jumpjet")]),
+            ]));
+            let jet = rules.get("TROOPER").unwrap().jumpjet.unwrap();
+            assert_eq!(jet.guard_ticks, guard, "{fields:?}");
+            assert_eq!(rules.general.guard_aa_ticks, air, "{fields:?}");
+        }
+    }
+
+    #[test]
+    fn flight_turn_rate_and_braking_share_the_same_authored_key() {
+        let rules = Rules::new(&sections(&[
+            ("JumpjetControls", &[("TurnRate", "4")]),
+            ("InfantryTypes", &[("0", "GUARD"), ("1", "SCOUT")]),
+            ("VehicleTypes", &[("0", "ROTOR")]),
+            ("GUARD", &[("Locomotor", "Jumpjet"), ("JumpJetTurnRate", "10")]),
+            ("ROTOR", &[("Locomotor", "Jumpjet"), ("JumpJetTurnRate", "6")]),
+            ("SCOUT", &[
+                ("Locomotor", "Jumpjet"), ("JumpjetTurnRate", "7"), ("JumpJetTurnRate", "9"),
+            ]),
+        ]));
+        for (name, expected) in [("GUARD", 4), ("ROTOR", 4), ("SCOUT", 7)] {
+            let unit = rules.get(name).unwrap();
+            assert_eq!(unit.jumpjet.unwrap().turn_rate, expected, "{name}");
+            assert_eq!(unit.body_turn, Some(expected * 45), "{name}");
+        }
+    }
+
+    #[test]
+    fn jumpjet_controls_are_overridden_per_airframe_only() {
+        let rules = Rules::new(&sections(&[
+            ("Guard", &[("Rate", ".030"), ("AARate", ".016")]),
+            ("JumpjetControls", &[("Speed", "17"), ("Climb", "7"), ("CruiseHeight", "625")]),
+            ("InfantryTypes", &[("0", "TROOPER")]),
+            ("VehicleTypes", &[("0", "COPTER")]),
+            ("AircraftTypes", &[("0", "PLANE")]),
+            ("TROOPER", &[
+                ("Locomotor", "Jumpjet"), ("JumpJetSpeed", "30"), ("JumpjetHeight", "500"),
+                ("Speed", "9"), ("JumpjetClimb", "20"), ("BalloonHover", "yes"),
+                ("Crashable", "yes"), ("JumpjetCrash", "25"),
+                ("FireUp", "2"),
+            ]),
+            ("COPTER", &[
+                ("Locomotor", "Jumpjet"), ("HoverAttack", "yes"), ("DeployToLand", "yes"),
+                ("DeployFrames", "11"), ("DeployFrameTicks", "9"),
+                ("FireUp", "3"),
+                ("IsSimpleDeployer", "yes"), ("DeployFire", "yes"), ("Primary", "CANNON"), ("Secondary", "ARTILLERY")
+            ]),
+            ("CANNON", &[("Damage", "8"), ("ROF", "4"), ("Range", "5")]),
+            ("ARTILLERY", &[("Damage", "100"), ("ROF", "15"), ("Range", "12")]),
+            ("PLANE", &[("Locomotor", "Aircraft"), ("MovementZone", "Fly")]),
+        ]));
+        let trooper = rules.get("TROOPER").unwrap();
+        assert_eq!(trooper.speed, 9);
+        let jet = trooper.jumpjet.unwrap();
+        assert_eq!((jet.speed, jet.height, jet.climb), (30, 500, 20));
+        assert_eq!(jet.crash, Some(25));
+        assert_eq!(jet.guard_ticks, 26);
+        assert_eq!(jet.ground_fire_up, 2);
+        assert_eq!(rules.general.guard_aa_ticks, Some(14));
+        assert!(jet.balloon_hover && !jet.deploy_to_land);
+        assert_eq!((jet.deploy_frames, jet.deploy_frame_ticks), (0, 0));
+        let rotor = rules.get("COPTER").unwrap().jumpjet.unwrap();
+        assert_eq!((rotor.deploy_frames, rotor.deploy_frame_ticks), (11, 9));
+        assert_eq!(rotor.ground_fire_up, 0);
+        assert_eq!((rotor.speed, rotor.height, rotor.climb), (17, 625, 7));
+        assert!(rotor.hover_attack && rotor.deploy_to_land && !rotor.balloon_hover);
+        assert!(rules.get("COPTER").unwrap().brace);
+        assert!(rules.get("PLANE").unwrap().jumpjet.is_none());
+    }
+
+    #[test]
+    fn wakes_follow_locomotor_and_static_submersible_rules() {
+        let ini = sections(&[
+            ("VehicleTypes", &[("0", "A"), ("1", "B"), ("2", "C"), ("3", "D"), ("4", "E")]),
+            ("A", &[("Locomotor", "Ship")]),
+            ("B", &[("Locomotor", SHIP_CLSID)]),
+            ("C", &[("Locomotor", "Ship"), ("Underwater", "yes"), ("Naval", "yes")]),
+            ("D", &[("Locomotor", "Hover")]),
+            ("E", &[("Locomotor", "Jumpjet")]),
+        ]);
+        let rules = Rules::new(&ini);
+        let periods = ["A", "B", "C", "D", "E"].map(|t| rules.get(t).unwrap().naval.wake_period);
+        assert_eq!(periods, [8, 8, 0, 10, 0]);
+    }
+
+    #[test]
+    fn ship_motion_binds_only_to_a_water_drive_and_is_independent_of_wakes() {
+        use rera21_sim::battle::ShipRules;
+        let ini = sections(&[
+            ("VehicleTypes", &[("0", "A"), ("1", "B"), ("2", "C"), ("3", "D"), ("4", "E")]),
+            ("A", &[("Locomotor", "Ship"), ("Naval", "yes")]),
+            ("B", &[("Locomotor", SHIP_CLSID), ("SpeedType", "Float"), ("Underwater", "yes"),
+                     ("AccelerationFactor", ".05"), ("DeaccelerationFactor", ".005"),
+                     ("SlowdownDistance", "247")]),
+            ("C", &[("Locomotor", "Ship"), ("MovementZone", "Amphibious")]),
+            ("D", &[("Locomotor", "Hover"), ("Naval", "yes")]),
+            ("E", &[("Locomotor", "Ship"), ("MovementZone", "Water"), ("Accelerates", "no")]),
+        ]);
+        let rules = Rules::new(&ini);
+        let ship = |id| rules.get(id).unwrap().naval.ship;
+        assert_eq!(ship("A"), Some(ShipRules::new(true, 30_000, 2_000, 500)));
+        assert_eq!(ship("B"), Some(ShipRules::new(true, 50_000, 5_000, 247)));
+        assert_eq!(ship("C"), None);
+        assert_eq!(ship("D"), None);
+        assert_eq!(ship("E"), Some(ShipRules::new(false, 30_000, 2_000, 500)));
     }
 
     #[test]
@@ -3709,7 +4003,8 @@ mod tests {
 
         let arc = rules.get("ARC").unwrap().primary.as_ref().unwrap();
         assert_eq!(arc.ballistics.style, 1);
-        assert_eq!(arc.ballistics.speed_256, 96);
+        assert_eq!(arc.ballistics.gravity, 6);
+        assert_eq!(arc.ballistics.speed_256, 0, "speed is solved at launch");
         // 2.7 * 256 = 691.2 → round → 691 (must not trunc to 2 cells first).
         assert_eq!(arc.ballistics.spread_256, 691);
         // PercentAtMax=.5 → 500 millipercent.
@@ -3736,9 +4031,9 @@ mod tests {
         anim2[..9].copy_from_slice(b"OK-Name_1");
         assert_eq!(hom.ballistics.anim, anim2);
 
-        // .3 * 256 = 76.8 → 77; PercentAtMax=.5 → 500.
+        // CellSpread uses whole leptons. The fractional part is discarded.
         let frac3 = rules.get("FRAC3").unwrap().primary.as_ref().unwrap();
-        assert_eq!(frac3.ballistics.spread_256, 77);
+        assert_eq!(frac3.ballistics.spread_256, 76);
         assert_eq!(frac3.ballistics.edge_1000, 500);
         // .5 * 256 = 128.
         let frac5 = rules.get("FRAC5").unwrap().primary.as_ref().unwrap();
@@ -4243,7 +4538,7 @@ mod tests {
         let rules = Rules::new(&ini);
         let slots = rules.rad_hit_slots_of("RADGUN");
         assert_eq!(slots[0], Some(RadHitSpec { level: 80, radius_256: 640 }));
-        assert_eq!(slots[1], Some(RadHitSpec { level: 40, radius_256: 333 }));
+        assert_eq!(slots[1], Some(RadHitSpec { level: 40, radius_256: 256 + 76 }));
         // RadLevel without CellSpread → no hit site.
         assert_eq!(rules.rad_hit_slots_of("NOSPREAD"), [None, None]);
         assert!(rules.rad_deploy_of("RADGUN").is_none());
@@ -4450,6 +4745,45 @@ mod tests {
     }
 
     #[test]
+    fn numbered_unit_delays_override_only_their_own_gaps_in_each_slot() {
+        let ini = sections(&[
+            ("VehicleTypes", &[("0", "SALVO")]),
+            (
+                "SALVO",
+                &[
+                    ("Primary", "Gun"),
+                    ("Secondary", "Gun"),
+                    ("ElitePrimary", "Gun"),
+                    ("BurstDelay", "2,2,2,2,5,6,7,8,9"),
+                    ("BurstDelay0", "3"),
+                    ("burstdelay1", "7"),
+                    ("BurstDelay2", "0"),
+                    ("BurstDelay3", "-1"),
+                ],
+            ),
+            (
+                "Gun",
+                &[
+                    ("Damage", "10"),
+                    ("Range", "4"),
+                    ("ROF", "30"),
+                    ("Burst", "10"),
+                    ("Warhead", "SA"),
+                ],
+            ),
+            ("SA", &[("Verses", "100%")]),
+        ]);
+        let rules = Rules::new(&ini);
+        let unit = rules.get("SALVO").unwrap();
+        let abilities = rules.abilities(unit.index).unwrap();
+        for weapon in [&unit.primary, &unit.secondary, &abilities.elite_primary_weapon] {
+            let ballistics = weapon.as_ref().unwrap().ballistics;
+            assert_eq!(ballistics.burst_delays, [3, 7, 1, 0, 5, 6, 7]);
+        }
+        assert_eq!(&*unit.burst_tail, &[8, 9]);
+    }
+
+    #[test]
     fn yaggun_numbered_weapons_three_stages_without_primary() {
         // YAGGUN-style: no Primary/Secondary, Weapon1..6 + Stage 200/400/600.
         let ini = sections(&[
@@ -4458,6 +4792,10 @@ mod tests {
                 "YAGGUN",
                 &[
                     ("IsGattling", "yes"),
+                    ("TurretAnimIsVoxel", "true"),
+                    ("TurretAnimY", "15"),
+                    ("PrimaryFireFLH", "150,60,200"),
+                    ("SecondaryFireFLH", "150,-60,200"),
                     ("WeaponCount", "6"),
                     ("WeaponStages", "3"),
                     ("Weapon1", "AGGun1"),
@@ -4536,6 +4874,12 @@ mod tests {
         let gun = rules.get("YAGGUN").unwrap();
         let spin = gun.spin.as_ref().expect("yaggun spin");
         assert_eq!(spin.stages.len(), 3);
+        for (_, ground, air) in &spin.stages {
+            assert!(ground.ballistics.mount.voxel && air.ballistics.mount.voxel);
+            assert_eq!(ground.ballistics.mount.turret_xy, [0, 15]);
+            assert_eq!(ground.ballistics.mount.flh, [150, 60, 200]);
+            assert_eq!(air.ballistics.mount.flh, [150, -60, 200]);
+        }
         assert_eq!(spin.up, 2);
         assert_eq!(spin.down, 1);
         assert_eq!(spin.stages[0].0, 200);
@@ -6317,6 +6661,35 @@ mod tests {
         assert!(!none.can_be_occupied);
         assert!(!none.construction_yard);
         assert!(!none.returnable);
+    }
+
+    #[test]
+    fn turreted_building_uses_weapon_tracking_without_a_hull_turn() {
+        let ini = sections(&[
+            ("BuildingTypes", &[("0", "TOWER"), ("1", "BUNKER")]),
+            (
+                "TOWER",
+                &[
+                    ("Turret", "yes"),
+                    ("TurretAnim", "GUN"),
+                    ("ROT", "8"),
+                    ("Primary", "Missile"),
+                    ("Strength", "900"),
+                ],
+            ),
+            ("BUNKER", &[("ROT", "8"), ("Primary", "Missile")]),
+            (
+                "Missile",
+                &[("Damage", "25"), ("Range", "8"), ("ROF", "12"), ("Projectile", "Track")],
+            ),
+            ("Track", &[("ROT", "3"), ("AA", "yes"), ("AG", "no")]),
+        ]);
+        let rules = Rules::new(&ini);
+        let tower = rules.get("TOWER").unwrap();
+        assert_eq!(tower.turret, Some(360));
+        assert_eq!(tower.body_turn, None);
+        assert!(tower.primary.as_ref().unwrap().guided);
+        assert_eq!(rules.get("BUNKER").unwrap().turret, None);
     }
 
     #[test]

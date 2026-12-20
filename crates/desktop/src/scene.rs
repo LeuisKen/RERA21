@@ -16,11 +16,11 @@ use rera21_match::battle::{BattleResponse, BattleSession, Card, InfantryStance, 
 
 use crate::art::{Art, SpritePose};
 use crate::canvas::{Canvas, Image};
-use crate::decor::Decor;
+use crate::decor::{Decks, Decor};
 use crate::fog::Fog;
 use crate::input::{Input, Mode};
 use crate::library::Library;
-use crate::motion::Pose;
+use crate::motion::{Pose, air_lift};
 use crate::placement::{PlaceSpec, place_spec};
 use rera21_match::rules::within_build_reach as rects_within;
 use crate::terrain::{SURFACE_LAND, SURFACE_WATER, Terrain};
@@ -59,6 +59,7 @@ pub fn accept_effects(
     land: &Terrain,
     state: &BattleResponse,
     previous: Option<&BattleResponse>,
+    samples: (&[rera21_match::battle::MissileSample], &[rera21_match::battle::RoundHold]),
 ) {
     let Some(snap) = Snapshot::from(state) else { return };
     beams::retain(art, land, &snap);
@@ -66,10 +67,15 @@ pub fn accept_effects(
         BattleResponse::State { deployed, .. } => deployed.as_deref().unwrap_or_default(),
         BattleResponse::Error { .. } => return,
     };
+    art.advance_debris(land, snap.tick);
     art.expire_combat_effects(snap.tick);
     art.expire_infantry_fire(snap.tick, snap.units);
+    art.expire_recoil(snap.tick);
     for shot in snap.shots.iter().filter(|s| s.from != 0) {
         let source = unit_by_id(snap.units, shot.from);
+        if let Some(unit) = source.filter(|u| u.kind == KIND_BASE && u.hp > 0) {
+            art.note_recoil(lib, unit.id, unit_type_id_ref(unit), shot.tick);
+        }
         if let Some(unit) = source.filter(|u| u.kind == KIND_INFANTRY && u.hp > 0) {
             let braced = deployed.binary_search(&unit.id).is_ok();
             let wet = shot.source_lift == 0
@@ -89,7 +95,7 @@ pub fn accept_effects(
         let delta = beams::muzzle_delta_for(art, units, shot);
         art.note_round(lib, land, units, shot, delta);
     }
-    art.advance_rounds(lib, land, snap.units, snap.tick);
+    art.advance_rounds(lib, land, snap.units, snap.tick, samples);
     for hit in snap.impacts {
         art.note_impact(lib, land, hit);
     }
@@ -122,11 +128,18 @@ pub fn draw(
     session: Option<&BattleSession>,
 ) -> Option<u32> {
     art.reset_effect_report();
-    fog.prepare(land, cam, state);
-    decor.draw_lit(c, land, cam, state, crate::lighting::FrameLight::new(session));
+    fog.prepare_projected(land, cam, state, session.and_then(BattleSession::projected_shroud));
+    if let Some(session) = session {
+        art.paint_ground_marks(c, lib, land, cam, session);
+    }
+    let light = crate::lighting::FrameLight::new(session);
+    let mut decks = decor.paint_items(
+        c, land, cam, state, Some(light), session,
+    );
 
     let Some(snap) = Snapshot::from(state) else {
         art.beams.clear();
+        decks.paint_before(c, i32::MAX, None);
         decor.draw_visible_lights(c, land, cam, Some(state), fog.visible_rows());
         fog.apply(c);
         draw_cursors(c, land, state, input, cam, &[], session);
@@ -134,11 +147,16 @@ pub fn draw(
         return None;
     };
 
-    let hover = draw_units(c, lib, art, &snap, input, poses, session, land);
+    // Bridge shadows have darkened the water. Solid deck pixels and hulls
+    // are still pending, so they occlude individual trail pixels naturally.
+    art.paint_wakes(c, land, cam, snap.tick, light);
+    let hover = draw_units(c, lib, art, &snap, input, poses, session, land, cam, &mut decks);
     // Living buildings sync lamps here (create / destroy / sell); map posts stay static.
     decor.draw_visible_lights(c, land, cam, Some(state), fog.visible_rows());
     draw_combat_fx(c, land, cam, &snap, art);
-    art.paint_combat(c, land, cam, snap.tick);
+    // The thrown pieces are obscured by the hull blast until they clear it.
+    art.paint_debris(c, lib, land, cam);
+    art.paint_combat(c, land, cam, snap.tick, light);
     if let Some(s) = session {
         hazards::draw_charges(c, lib, art, &snap, poses, s);
     }
@@ -181,8 +199,10 @@ fn visible_order<'a>(
     poses: &'a [Pose],
     units: &'a [UnitDto],
     art: &Art,
-) -> Vec<(&'a Pose, &'a UnitDto)> {
+    on_deck: impl Fn(&UnitDto) -> bool,
+) -> (Vec<(&'a Pose, &'a UnitDto)>, usize) {
     let mut order = Vec::with_capacity(poses.len());
+    let mut above = Vec::new();
     for (i, pose) in poses.iter().enumerate() {
         let Some(unit) = units
             .get(i)
@@ -192,11 +212,23 @@ fn visible_order<'a>(
             continue;
         };
         if unit.hp > 0 && unit_in_view(unit, pose.x, pose.y, art) {
-            order.push((pose, unit));
+            if unit.air_height != 0 || on_deck(unit) {
+                above.push((pose, unit));
+            } else {
+                order.push((pose, unit));
+            }
         }
     }
+    // Deck and aircraft pivots are lifted on screen. Sort within each surface,
+    // keeping the deck between a vehicle below and one crossing above it.
     order.sort_by(|a, b| depth_ord(a.0, b.0));
-    order
+    let first_above = order.len();
+    above.sort_by(|a, b| {
+        (a.1.air_height > 0).cmp(&(b.1.air_height > 0))
+            .then_with(|| depth_ord(a.0, b.0))
+    });
+    order.extend(above);
+    (order, first_above)
 }
 
 /// Preserve input and control-group order. The usual sorted selection is borrowed.
@@ -219,9 +251,13 @@ fn draw_units(
     poses: &[Pose],
     session: Option<&BattleSession>,
     land: &Terrain,
+    cam: (i32, i32),
+    decks: &mut Decks<'_>,
 ) -> Option<u32> {
     let light = crate::lighting::FrameLight::new(session);
-    let order = visible_order(poses, snap.units, art);
+    let (order, first_above) = visible_order(poses, snap.units, art, |unit| {
+        !decks.is_empty() && session.is_some_and(|s| s.deck_elevation(unit.id, unit.x, unit.y) != 0)
+    });
 
     // Pass 0: BibShape under every body — infantry / vehicles always above pads.
     // Not used for hover, selection, HP pips, or hit tests. Delivery keeps pads.
@@ -263,10 +299,35 @@ fn draw_units(
         }
     }
 
+    // Detached shadows are painted onto the surface, never on top of a body.
+    art.paint_falling_shadows(c, land, cam, snap.tick);
+    for &(pose, unit) in order.iter().rev().take_while(|(_, u)| u.air_height != 0) {
+        let sprite = flight_pose(session, unit, pose);
+        let windup = infantry_windup(lib, art, session, unit, pose.facing);
+        if let Some((img, ox, oy)) = art.flight_sprite(
+            lib, unit_type_id_ref(unit), unit.id, snap.tick, sprite, windup, true,
+        ) {
+            c.blit(img, pose.x + ox, pose.y + air_lift(unit.air_height) + oy);
+        }
+    }
+
     // Pass 1: depth-sorted bodies only — overlays come after every sprite so
     // later buildings cannot cover earlier selection / hover chrome.
     let mut hover = HoverPick::new(input);
+    let mut air_pending = true;
     for (index, &(pose, unit)) in order.iter().enumerate() {
+        if !decks.is_empty() {
+            let cutoff = if index >= first_above { i32::MAX } else { pose.y };
+            if decks.paint_before(c, cutoff, hover.point) {
+                hover.front = None;
+            }
+        }
+        // Air bursts sit behind the flying bodies, including a surviving
+        // target. The last victim can already be absent from this snapshot.
+        if air_pending && unit.air_height != 0 {
+            art.paint_air_impacts(c, cam, snap.tick, light);
+            air_pending = false;
+        }
         // Product already painted between factory door layers (any depth order).
         if door_skip.contains(&unit.id) {
             continue;
@@ -300,10 +361,24 @@ fn draw_units(
             if let Some((img, ox, oy)) =
                 unit_sprite(lib, art, unit, pose, snap.tick, session, type_id)
             {
+                let mut shade = false;
+                let visible = if index < first_above && unit.kind != KIND_BASE && decks.has_spans() {
+                    let z = session.and_then(|s| s.surface_position(unit.id))
+                        .map_or_else(|| i32::from(land.z_at(unit.x, unit.y)) * 104, |(p, _)| p[2]);
+                    let cell = decks.ground_cell((pose.x,pose.y),z);
+                    shade = cell.is_some_and(|(x,y)| session.is_some_and(|s|s.bridge_shadow_at(x,y)));
+                    decks.vehicle(img, (pose.x + ox, pose.y + oy), pose.y, z, || {
+                        cell.is_some_and(|(x,y)| session.is_some_and(|s| s.split_bridge_model(unit.id,x,y))
+                            && !land.faces_bridge_column(x,y))
+                    })
+                } else {
+                    Cow::Borrowed(img)
+                };
+                let img = visible.as_ref();
                 hover.body(index, pose, unit, (img, ox, oy));
                 // Sprite already embeds soft shadow + real shape for SHP/VXL.
                 // Target-click flash lights body pixels only (shadows untouched).
-                c.blit_gain(img, pose.x + ox, pose.y + oy, light.body(land,unit, pose.flash_q8));
+                c.blit_gain(img, pose.x + ox, pose.y + oy, light.body_in_shade(land, unit, pose.flash_q8, shade));
                 if unit.kind==KIND_VEHICLE {
                     if let Some(age)=session.and_then(|s|s.miner_view(unit.id)).and_then(|m|m.gathering) {
                         let (face, yaw)=unit_body_facing(session,unit,pose);
@@ -330,6 +405,12 @@ fn draw_units(
         }
     }
 
+    if decks.paint_before(c, i32::MAX, hover.point) {
+        hover.front = None;
+    }
+    if air_pending {
+        art.paint_air_impacts(c, cam, snap.tick, light);
+    }
     let hover_id = hover.resolve(&order, &door_plans, &door_skip, |pose, unit, (x, y)| {
         let tid = unit_type_id_ref(unit);
         !tid.is_empty()
@@ -368,7 +449,8 @@ fn draw_units(
 /// Infantry / vehicle: fixed [`UNIT_VIEW_PAD`]. Buildings expand by foundation.
 fn unit_in_view(unit: &UnitDto, x: i32, y: i32, art: &Art) -> bool {
     if unit.kind != KIND_BASE {
-        return unit_near_view(x, y);
+        return unit_near_view(x, y)
+            || (unit.air_height > 0 && unit_near_view(x, y + air_lift(unit.air_height)));
     }
     let (fw, fh, height) = art.building_shape(unit_type_id_ref(unit));
     near_view_with_pad(x, y, building_view_pad(fw, fh, height))
@@ -465,9 +547,9 @@ impl HoverPick {
     }
 }
 
-/// Query absolute turret yaw for one visible vehicle id — never scans a turret table.
+/// Read the same absolute yaw for a visible mobile or stationary turret.
 fn unit_turret_yaw(session: Option<&BattleSession>, unit: &UnitDto) -> Option<u16> {
-    if unit.kind != KIND_VEHICLE {
+    if !matches!(unit.kind, KIND_VEHICLE | KIND_BASE) {
         return None;
     }
     session.and_then(|s| s.turret_yaw32(unit.id))
@@ -477,11 +559,19 @@ fn unit_turret_yaw(session: Option<&BattleSession>, unit: &UnitDto) -> Option<u1
 ///
 /// Vehicle drive turns start while the unit still occupies the previous cell.
 /// Infantry walk sequences follow displacement unless a script directs them.
+/// In flight the gunner can face an enemy while moving in another direction.
 fn unit_body_facing(
     session: Option<&BattleSession>,
     unit: &UnitDto,
     pose: &Pose,
 ) -> (u8, Option<u16>) {
+    if unit.kind == KIND_INFANTRY && unit.air_height != 0 {
+        let facing = session
+            .and_then(|s| s.body_yaw32(unit.id))
+            .map(flying_infantry_facing)
+            .unwrap_or(pose.facing);
+        return (facing, None);
+    }
     resolve_body_facing(
         unit.kind,
         pose.facing,
@@ -489,12 +579,20 @@ fn unit_body_facing(
             if unit.kind == KIND_VEHICLE {
                 s.body_yaw32(unit.id)
             } else if unit.kind == KIND_INFANTRY {
-                s.scripted_body_yaw32(unit.id)
+                s.infantry_body_yaw32(unit.id)
             } else {
                 None
             }
         }),
     )
+}
+
+/// Flight first rounds clockwise to a 32-way heading. Each set of four
+/// headings then selects one row of the infantry action.
+pub(crate) fn flying_infantry_facing(yaw32: u16) -> u8 {
+    let clockwise = 11_520 - yaw32 % 11_520;
+    let heading = (clockwise + 180) / 360;
+    ((heading + 2) / 4 % 8) as u8
 }
 
 /// Return the SHP octant and optional visibility-filtered VXL chassis angle.
@@ -577,6 +675,50 @@ fn unit_delivery_elapsed(session: Option<&BattleSession>, unit: &UnitDto) -> Opt
     session.and_then(|s| s.building_delivery_elapsed(unit.id))
 }
 
+/// Body, shadow and picking sample the same action without advancing it.
+/// The combat facing can differ from the direction of travel.
+fn infantry_windup(
+    lib: &Library,
+    art: &mut Art,
+    session: Option<&BattleSession>,
+    unit: &UnitDto,
+    fallback: u8,
+) -> Option<usize> {
+    if unit.kind != KIND_INFANTRY {
+        return None;
+    }
+    let session = session?;
+    let stage = session.infantry_fire_stage(unit.id);
+    let motion = if stage.is_none() { session.flight_infantry_pose(unit.id) } else { None };
+    if stage.is_none() && motion.is_none() {
+        return None;
+    }
+    let facing = session.body_yaw32(unit.id)
+        .map(flying_infantry_facing)
+        .unwrap_or(fallback);
+    if let Some(stage) = stage {
+        art.infantry_windup_frame(lib, unit_type_id_ref(unit), facing, stage)
+    } else {
+        let (moving, phase) = motion?;
+        art.infantry_flight_frame(lib, unit_type_id_ref(unit), facing, moving, phase)
+    }
+}
+
+fn flight_pose(session: Option<&BattleSession>, unit: &UnitDto, pose: &Pose) -> SpritePose {
+    let (facing, chassis_yaw32) = unit_body_facing(session, unit, pose);
+    SpritePose {
+        kind: unit.kind,
+        side: unit.side,
+        facing,
+        frame: pose.frame,
+        turret_yaw32: unit_turret_yaw(session, unit),
+        chassis_yaw32,
+        panicked: false,
+        stance: None,
+        idle: None,
+    }
+}
+
 /// Infantry/vehicle via `Art::sprite`; buildings via multilayer `building_sprite`.
 /// Ground war-factory vehicle delivery uses the front door layer for hover hits
 /// so opaque picks match the top painted door sandwich (body/Idle hidden).
@@ -606,7 +748,30 @@ fn unit_sprite<'a>(
         }
         // Construction-yard ProductionAnim path — unchanged when doors unavailable.
         let delivery = unit_delivery_elapsed(session, unit);
-        return art.building_sprite(lib, type_id, unit.side, tick, buildup, damaged, delivery, pose.occupied);
+        return art.building_sprite(
+            lib, type_id, unit.side, tick, buildup, damaged, delivery, pose.occupied,
+            session.and_then(|s| s.turret_pose(unit.id)).map(|(yaw, age)| (unit.id, yaw, age)),
+            session.and_then(|s| s.prism_charge_elapsed(unit.id)),
+        );
+    }
+    let windup = infantry_windup(lib, art, session, unit, pose.facing);
+    let rotor = if unit.kind == KIND_VEHICLE {
+        session.and_then(|s| s.rotor_pose(unit.id))
+    } else {
+        None
+    };
+    if unit.air_height > 0 {
+        let body_tick = rotor.map_or(tick, |(frame, _)| frame);
+        return art.flight_sprite(lib, type_id, unit.id, body_tick, flight_pose(session, unit, pose), windup, false);
+    }
+    if let Some((frame, phase)) = rotor {
+        let mut body = flight_pose(session, unit, pose);
+        // Ground VXL reserves zero for an idle pose. Motion cels are one-based.
+        body.frame = frame.saturating_add(1);
+        return match phase {
+            Some(state) => art.landed_sprite(lib, type_id, body, state),
+            None => art.sprite_pose(lib, type_id, body),
+        };
     }
     let turret_yaw = unit_turret_yaw(session, unit);
     let (facing, chassis_yaw32) = unit_body_facing(session, unit, pose);
@@ -614,6 +779,12 @@ fn unit_sprite<'a>(
     let panicked = infantry_move_panicked(session, unit, pose);
     // Deploy / undeploy age: infantry + session only; includes undeploy (deployed=false).
     let stance = unit_infantry_stance(session, unit);
+    let sentry = if unit.kind == KIND_INFANTRY && pose.frame == 0 && stance.is_none() {
+        session.and_then(|s| s.sentry_idle(unit.id))
+    } else {
+        None
+    };
+    let body_frame = windup.or_else(|| art.sentry_idle_frame(lib, type_id, facing, sentry?));
     let unloading=unit.kind==KIND_VEHICLE && session.and_then(|s|s.miner_view(unit.id)).is_some_and(|v|v.unloading);
     let alternate=unloading.then(||art.unloading_class(lib,type_id)).flatten();
     art.sprite_for_unit(
@@ -630,8 +801,10 @@ fn unit_sprite<'a>(
             chassis_yaw32,
             panicked,
             stance,
-            idle: (unit.kind == KIND_INFANTRY && pose.frame == 0 && pose.idle_ticks > 0).then_some((unit.id,pose.idle_ticks)),
+            idle: (sentry.is_none() && unit.kind == KIND_INFANTRY && pose.frame == 0 && pose.idle_ticks > 0)
+                .then_some((unit.id, pose.idle_ticks)),
         },
+        body_frame,
     )
 }
 
@@ -697,10 +870,11 @@ fn draw_combat_fx(
     snap: &Snapshot<'_>,
     art: &mut Art,
 ) {
+    // Death events from the last step may already be several ticks old.
+    art.advance_debris(land, snap.tick);
     art.paint_particles(c, land, cam, snap.tick);
     art.paint_rounds(c, land, cam, snap.tick);
     beams::sync_and_draw(c, land, cam, snap, art);
-    art.paint_impacts(c, cam, snap.tick);
 }
 
 fn draw_cursors(
@@ -1206,6 +1380,7 @@ mod tests {
             sortie: false,
             stride: 0,
             stride_age: 0,
+            air_height: 0,
             flash_until: 0,
         }
     }
@@ -1474,7 +1649,7 @@ mod tests {
     }
 
     #[test]
-    fn turret_yaw_query_only_for_vehicles_and_skips_without_session() {
+    fn turret_yaw_query_skips_without_session() {
         let infantry = unit(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0, "E1");
         let vehicle = unit(2, SIDE_PLAYER, KIND_VEHICLE, 1, 0, "MTNK");
         let building = unit(3, SIDE_PLAYER, KIND_BASE, 2, 0, "GACNST");
@@ -1482,10 +1657,18 @@ mod tests {
         assert_eq!(unit_turret_yaw(None, &infantry), None);
         assert_eq!(unit_turret_yaw(None, &vehicle), None);
         assert_eq!(unit_turret_yaw(None, &building), None);
-        // Non-vehicles never query even if a session pointer were present.
-        assert_eq!(unit_turret_yaw(None, &infantry), None);
-        assert_ne!(infantry.kind, KIND_VEHICLE);
-        assert_eq!(vehicle.kind, KIND_VEHICLE);
+    }
+
+    #[test]
+    fn airborne_infantry_rounds_heading_before_selecting_a_sequence_row() {
+        for (heading, facing) in [
+            (16_384_u16, 2), (18_503, 2), (19_551, 3), (26_887, 3),
+            (27_935, 4), (35_381, 4), (36_460, 5), (44_012, 5),
+            (45_125, 6), (50_420, 6), (65_535, 0),
+        ] {
+            let yaw = ((u32::from(heading.wrapping_neg()) * 45 + 128) / 256) as u16;
+            assert_eq!(flying_infantry_facing(yaw), facing);
+        }
     }
 
     #[test]
@@ -1780,6 +1963,37 @@ mod tests {
     }
 
     #[test]
+    fn flight_is_above_ground_bodies_even_when_only_its_shadow_intersects_the_view() {
+        let art = Art::bare_beams_host();
+        let mut units = [1, 2, 3].map(|id| unit(id, SIDE_PLAYER, KIND_VEHICLE, 0, 0, "X"));
+        units[0].air_height = 500;
+        units[2].air_height = 500;
+        let poses = [
+            pick_pose(1, 20, 20),
+            pick_pose(2, 20, 92),
+            pick_pose(3, 20, -UNIT_VIEW_PAD - 20),
+        ];
+        let (order, _) = visible_order(&poses, &units, &art, |_| false);
+        assert_eq!(order.iter().map(|(_, u)| u.id).collect::<Vec<_>>(), [2, 3, 1]);
+    }
+
+    #[test]
+    fn crossing_orders_the_ground_deck_and_air_before_drawing_pips() {
+        let art = Art::bare_beams_host();
+        let mut units = [1, 2, 3, 4].map(|id| unit(id, SIDE_PLAYER, KIND_VEHICLE, 5, 5, "X"));
+        units[2].air_height = 256;
+        let poses = [
+            pick_pose(1, 40, 120),
+            pick_pose(2, 40, 60),
+            pick_pose(3, 40, 20),
+            pick_pose(4, 30, 110),
+        ];
+        let (order, first_above) = visible_order(&poses, &units, &art, |u| u.id == 2);
+        assert_eq!(first_above, 2);
+        assert_eq!(order.iter().map(|(_, u)| u.id).collect::<Vec<_>>(), [4, 1, 2, 3]);
+    }
+
+    #[test]
     fn visible_order_matches_ids_with_missing_and_dead_poses() {
         let art = Art::bare_beams_host();
         let mut units = [1, 2, 4, 5, 7].map(|id| unit(id, SIDE_PLAYER, KIND_VEHICLE, 0, 0, "X"));
@@ -1792,7 +2006,7 @@ mod tests {
             pick_pose(2, 20, 20),
             pick_pose(5, -1, 19),
         ];
-        let order = visible_order(&poses, &units, &art);
+        let (order, _) = visible_order(&poses, &units, &art, |_| false);
         let pairs: Vec<_> = order.iter().map(|(p, u)| (p.id, u.id)).collect();
         assert_eq!(pairs, [(5, 5), (1, 1), (7, 7)]);
     }
@@ -1983,6 +2197,7 @@ mod tests {
             vec![(1, 1, 0, 13), (5, 1, 0, 13)],
         );
         let beam_shot = ShotDto {
+            laser: None,
             from: 1,
             to: 2,
             x: 1,
@@ -1999,6 +2214,11 @@ mod tests {
             hull_yaw32: 0,
             source_lift: 0,
             impact_light: None,
+            animation_id: 0,
+            source_air_height: 0,
+            target_air_height: 0,
+            arc: None,
+            projectile_position: None,
             target_lift: 0,
         };
         let mut state = state_with(vec![unit(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1, "DESO")], vec![]);
@@ -2084,6 +2304,7 @@ mod tests {
         let mut shots = Vec::with_capacity(DENSE + 40);
         for i in 0..DENSE {
             shots.push(ShotDto {
+                laser: None,
                 from: 1 + i as u32,
                 to: 2 + i as u32,
                 x: (i % 14) as i32 + 1,
@@ -2100,12 +2321,18 @@ mod tests {
                 hull_yaw32: 0,
                 source_lift: 0,
                 impact_light: None,
+                animation_id: 0,
+                source_air_height: 0,
+                target_air_height: 0,
+                arc: None,
+                projectile_position: None,
                 target_lift: 0,
             });
         }
         // Mixed ordinary tracers share the snapshot; beams must not be capped at 64.
         for i in 0..40 {
             shots.push(ShotDto {
+                laser: None,
                 from: 900 + i as u32,
                 to: 901 + i as u32,
                 x: 2,
@@ -2122,6 +2349,11 @@ mod tests {
                 hull_yaw32: 0,
                 source_lift: 0,
                 impact_light: None,
+                animation_id: 0,
+                source_air_height: 0,
+                target_air_height: 0,
+                arc: None,
+                projectile_position: None,
                 target_lift: 0,
             });
         }
@@ -2164,6 +2396,7 @@ mod tests {
         let mut art_a = Art::bare_beams_host();
         let mut art_b = Art::bare_beams_host();
         let shot_a = ShotDto {
+            laser: None,
             from: 1,
             to: 2,
             x: 1,
@@ -2180,9 +2413,15 @@ mod tests {
             hull_yaw32: 0,
             source_lift: 0,
             impact_light: None,
+            animation_id: 0,
+            source_air_height: 0,
+            target_air_height: 0,
+            arc: None,
+            projectile_position: None,
             target_lift: 0,
         };
         let shot_b = ShotDto {
+            laser: None,
             from: 3,
             to: 4,
             x: 1,
@@ -2199,6 +2438,11 @@ mod tests {
             hull_yaw32: 0,
             source_lift: 0,
             impact_light: None,
+            animation_id: 0,
+            source_air_height: 0,
+            target_air_height: 0,
+            arc: None,
+            projectile_position: None,
             target_lift: 0,
         };
         let mut state_a = state_with(vec![], vec![]);

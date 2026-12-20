@@ -223,10 +223,13 @@ impl PadBook {
                         .unwrap_or((1, 1))
                 }
             };
-            let (dx, dy) = dock_cell(pad_u.x, pad_u.y, w, h, dock);
+            let offsets = meta.get(&pad).and_then(|m| m.type_id.as_deref())
+                .and_then(|name| rules.get(name)).and_then(|t| rules.abilities(t.index))
+                .map_or(&[][..], |ab| ab.docking_offsets.as_slice());
+            let (dx, dy) = dock_cell(pad_u.x, pad_u.y, w, h, dock, offsets);
             let craft_u = &b.units()[ci];
             // Still docked only while on the booked cell (Chebyshev 0).
-            craft_u.x == dx && craft_u.y == dy
+            craft_u.x == dx && craft_u.y == dy && !b.aircraft_airborne(craft)
         });
     }
 
@@ -272,7 +275,7 @@ impl PadBook {
                 if self.is_taken(unit.id, dock) {
                     continue;
                 }
-                let (dx, dy) = dock_cell(unit.x, unit.y, w, h, dock);
+                let (dx, dy) = dock_cell(unit.x, unit.y, w, h, dock, &ab.docking_offsets);
                 free_cells.push(((dx, dy), unit.id, dock));
             }
         }
@@ -286,7 +289,7 @@ impl PadBook {
             if unit.side != SIDE_PLAYER || unit.hp <= 0 || unit.kind == KIND_BUILDING {
                 continue;
             }
-            if self.holds_craft(unit.id) {
+            if self.holds_craft(unit.id) || b.aircraft_airborne(unit.id) {
                 continue;
             }
             let Some(tid) = meta.get(&unit.id).and_then(|m| m.type_id.as_deref()) else {
@@ -750,13 +753,12 @@ pub(super) fn barracks_route(
     (start, end)
 }
 
-/// Helipad dock cell inside the footprint (art offsets unavailable → grid walk).
-pub(super) fn dock_cell(fx: i32, fy: i32, w: i32, h: i32, dock: u8) -> (i32, i32) {
-    let fw = w.max(1);
-    let fh = h.max(1);
-    let n = fw.saturating_mul(fh).max(1);
-    let i = i32::from(dock) % n;
-    (fx.saturating_add(i % fw), fy.saturating_add(i / fw))
+/// Production, landing and dock accounting use the same authored offset.
+fn dock_cell(fx: i32, fy: i32, w: i32, h: i32, dock: u8,
+    offsets: &[Option<rera21_sim::battle::AirfieldSlot>]) -> (i32, i32) {
+    let authored = offsets.get(usize::from(dock)).copied().flatten();
+    let (x, y) = rera21_sim::battle::AirfieldSlot::offset(w, h, dock, authored);
+    (fx + (x + 128).div_euclid(256), fy + (y + 128).div_euclid(256))
 }
 
 /// Pick primary (then id-ordered) air factory with a free dock for AirportBound spawn.
@@ -808,7 +810,7 @@ pub(super) fn find_air_pad(
                 Some(size) if size.0 > 0 && size.1 > 0 => size,
                 _ => techno_foundation(techno),
             };
-            let (x, y) = dock_cell(u.x, u.y, w, h, dock);
+            let (x, y) = dock_cell(u.x, u.y, w, h, dock, &ab.docking_offsets);
             return Some((u.id, dock, x, y));
         }
         if pass == 0 && prefer.is_none() {

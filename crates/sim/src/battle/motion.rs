@@ -16,6 +16,22 @@ use super::{Battle, KIND_INFANTRY, KIND_TANK, MOBILITY_LAND};
 /// `scale == 0` means legacy move periods.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Motion {
+    /// Altitude relative to the surface below the unit, in leptons.
+    pub air_height: u32,
+    /// Remaining height above the floor while falling through a broken span.
+    /// This does not reserve an aircraft cell or enable flight controls.
+    pub bridge_fall: u16,
+    /// One-based index into the battle's immutable jumpjet profiles.
+    pub jet: u32,
+    /// Per-unit body animation, retained across landing and deployment.
+    pub(super) rotor_frame: u32,
+    pub(super) flight_action: super::jumpjet::FlightAction,
+    pub(super) jet_target_height: u32,
+    pub(super) jet_leg: super::jumpjet::FlightLeg,
+    /// Map-placed sentries can begin parked, even if they hover after flight.
+    pub(super) parked_guard: bool,
+    /// Selected by the Guard mission before the first step off the ground.
+    pub(super) guard_station: Option<super::jumpjet::HoverStation>,
     /// Movement scale; 0 disables scaled strides.
     pub scale: u8,
     /// Script Panic flag (fills scale padding; no heap). Cleared on configure.
@@ -45,6 +61,7 @@ pub(super) struct Motion {
     /// across a live ground / water or ground / air mobility change.
     pub(super) track_clock: bool,
     pub(super) track: super::drive::Track,
+    pub(super) sail: super::sailing::Sailing,
     /// Drive: AccelerationFactor×1000 (default 30). Hover: accel seconds.
     pub accel: u8,
     /// Hover: brake seconds. Drive unused (0).
@@ -64,6 +81,29 @@ const ORTHO_LEPTONS: u32 = 256;
 const DIAG_LEPTONS: u32 = 362;
 
 impl Battle {
+    /// Live altitude above terrain or deck, in leptons. Ground units return zero.
+    pub fn air_height(&self, id: u32) -> u32 {
+        self.index_of(id).map_or(0, |ui| self.agents[ui].motion.air_height)
+    }
+
+    /// Height above the underlying terrain, in leptons, during bridge collapse.
+    pub fn bridge_fall_height(&self, id: u32) -> Option<u32> {
+        let ui = self.index_of(id)?;
+        let height = self.agents[ui].motion.bridge_fall;
+        (self.units[ui].hp > 0 && height != 0).then_some(u32::from(height))
+    }
+
+    /// External flight controllers own their altitude, but cannot raise a
+    /// grounded craft without claiming its air cell first.
+    pub fn set_air_height(&mut self, id: u32, height: u32) -> bool {
+        let Some(ui) = self.index_of(id) else { return false };
+        if self.units[ui].hp <= 0 || (height != 0 && self.agents[ui].mobility != super::MOBILITY_FLY) {
+            return false;
+        }
+        self.agents[ui].motion.air_height = height;
+        true
+    }
+
     /// Ground Drive shares one classification for turning and stride timing.
     pub(super) fn is_ground_drive(&self, ui: usize) -> bool {
         let a = &self.agents[ui];
@@ -103,6 +143,15 @@ impl Battle {
         let brake = self.agents[i].motion.brake;
         let last_tile = self.agents[i].motion.last_tile;
         self.agents[i].motion = Motion {
+            air_height: self.agents[i].motion.air_height,
+            bridge_fall: self.agents[i].motion.bridge_fall,
+            jet: self.agents[i].motion.jet,
+            rotor_frame: self.agents[i].motion.rotor_frame,
+            flight_action: self.agents[i].motion.flight_action,
+            jet_target_height: self.agents[i].motion.jet_target_height,
+            jet_leg: Default::default(),
+            parked_guard: false,
+            guard_station: None,
             scale,
             panic: false,
             rem,
@@ -117,6 +166,7 @@ impl Battle {
             from_bridge: false,
             track_clock: false,
             track: super::drive::Track::default(),
+            sail: Default::default(),
             accel,
             brake,
             wp: loco::WaypointKind::None as u8,
@@ -246,7 +296,17 @@ impl Battle {
     /// Drive/Hover inertia updates `pace`/`carry` via acceleration rules (not a fixed Δ).
     /// Applies terrain speed stretch, then crush / infantry sub-cell via pending from-cell.
     pub(super) fn commit_move_stride(&mut self, ui: usize, diagonal: bool) -> u16 {
-        let ticks = self.start_stride_clock(ui, diagonal);
+        self.commit_travel_stride(ui, diagonal, false)
+    }
+
+    pub(super) fn commit_travel_stride(&mut self, ui: usize, diagonal: bool, coasting: bool) -> u16 {
+        let ticks = if self.is_ship_drive(ui) && self.agents[ui].motion.flags & loco::FLAG_STEP_PENDING != 0 {
+            self.start_ship(ui)
+        } else if self.agents[ui].motion.jet != 0 {
+            self.jumpjet_stride(ui, if diagonal { DIAG_LEPTONS } else { ORTHO_LEPTONS }, coasting)
+        } else {
+            self.start_stride_clock(ui, diagonal)
+        };
         // Crush / sub-cell / drive carry — real resolve_movement entry.
         let to = (self.units[ui].x, self.units[ui].y);
         let from = if self.agents[ui].motion.flags & loco::FLAG_STEP_PENDING != 0 {
@@ -584,6 +644,30 @@ mod tests {
     }
 
     #[test]
+    fn sight_advances_on_arrival_even_when_the_next_stride_starts_immediately() {
+        let mut b = ground_vehicle(7, 100);
+        let mut grid = crate::map::terrain::Grid::default();
+        grid.resize(16, 16);
+        grid.get_mut(1, 1).unwrap().z = 2;
+        grid.get_mut(2, 1).unwrap().z = 3;
+        grid.get_mut(3, 1).unwrap().z = 3;
+        assert!(b.bind_terrain(grid));
+        b.move_to(&[1], 3, 1);
+        b.tick();
+        for _ in 0..b.stride_ticks(1) {
+            assert_eq!(b.units()[0].x, 2);
+            assert_eq!(b.sight_origin(0), Some([1, 1, 208]));
+            b.tick();
+        }
+        assert_eq!(b.units()[0].x, 3);
+        assert_eq!(b.sight_origin(0), Some([2, 1, 312]));
+        for _ in 0..b.stride_ticks(1) {
+            b.tick();
+        }
+        assert_eq!(b.sight_origin(0), Some([3, 1, 312]));
+    }
+
+    #[test]
     fn ground_drive_first_and_continuous_cell_times() {
         for (dy, expected) in [(0, [10, 10, 10, 9, 10, 9]), (1, [14, 13, 13, 14, 13, 13])] {
             let mut b = ground_vehicle(7, 100);
@@ -678,8 +762,10 @@ mod tests {
         assert_eq!(b.stride_ticks(1), 13);
         assert!(b.agents[0].motion.track.exiting());
         for _ in 0..13 {
+            assert_eq!(b.sight_origin(0), Some([0, 0, 0]));
             b.tick();
         }
+        assert_eq!(b.sight_origin(0), Some([2, 1, 0]));
         assert!(!b.agents[0].motion.track.bending());
         assert_eq!((b.units()[0].x, b.units()[0].y), (2, 1));
         assert!(matches!(

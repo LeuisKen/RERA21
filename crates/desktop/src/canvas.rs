@@ -6,7 +6,7 @@ const FONT_W: i32 = 5;
 const FONT_H: i32 = 7;
 const FONT_ADV: i32 = 6;
 /// Ground-shadow alpha baked by art (`SHADOW_A`); body pixels stay above this.
-const SHADOW_A: u8 = 96;
+pub(crate) const SHADOW_A: u8 = 96;
 
 /// Owned RGBA8 image buffer.
 #[derive(Clone, Debug)]
@@ -17,6 +17,10 @@ pub struct Image {
     pub pixels: Vec<u8>,
     // Optional material plane. Empty for ordinary terrain and UI sprites.
     material: Vec<u8>,
+    /// Exclusive bottom of the posed model relative to its pivot. Independent
+    /// of canvas padding, transparent pixels and the separate ground shadow.
+    pub(crate) model_top: i32,
+    pub(crate) model_bottom: Option<i32>,
 }
 
 impl Image {
@@ -25,7 +29,7 @@ impl Image {
         if pixels.len() != need {
             pixels.resize(need, 0);
         }
-        Self { w, h, pixels, material: Vec::new() }
+        Self { w, h, pixels, material: Vec::new(), model_bottom: None, model_top: 0 }
     }
 
     pub(crate) fn mark_unlit(&mut self, x: usize, y: usize, unlit: bool) {
@@ -35,6 +39,18 @@ impl Image {
             self.material.resize(self.w*self.h, 0);
         }
         self.material[y*self.w+x] = if unlit { 255 } else { 0 };
+    }
+
+    /// A covered pixel takes the top layer's lighting data, including voxel normals.
+    pub(crate) fn copy_material(&mut self, dst: usize, src: &Image, at: usize, unlit: bool) {
+        let value = if unlit { 255 } else { src.material.get(at).copied().unwrap_or(0) };
+        if self.material.is_empty() {
+            // Indexed voxel colours still own their material at zero gain
+            // code, so a composite keeps the plane for later overlays.
+            if value == 0 && src.material.is_empty() { return; }
+            self.material.resize(self.w * self.h, 0);
+        }
+        self.material[dst] = value;
     }
 
     pub(crate) fn storage_bytes(&self) -> usize {
@@ -135,6 +151,11 @@ impl Canvas {
     /// Per-channel diffuse multiplier in Q12. Never changes alpha or the source sprite.
     pub(crate) fn blit_gain(&mut self, img: &Image, x: i32, y: i32, gain: impl Into<crate::lighting::BodyLight>) {
         self.blit_modulated(img,x,y,gain.into(),2048);
+    }
+
+    /// Animated palette levels truncate before blending onto the water or ground.
+    pub(crate) fn blit_animation(&mut self, img: &Image, x: i32, y: i32, gain: u32) {
+        self.blit_modulated(img, x, y, [gain; 3].into(), 0);
     }
 
     fn blit_modulated(&mut self, img: &Image, x: i32, y: i32, light: crate::lighting::BodyLight, bias: u32) {

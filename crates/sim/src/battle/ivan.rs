@@ -192,7 +192,7 @@ impl Battle {
             }
             self.push_campaign_health_change_pre_clear(id, vi, before, after, true);
             if before > 0 && after == 0 {
-                self.infantry_fell(vi, self.charge_death);
+                self.combat_fell(vi, self.charge_death);
                 self.record_campaign_event(super::CampaignEvent::Destroyed { id, attacker });
                 let _ = self.abilities_note_kill(attacker, id, false);
             }

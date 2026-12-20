@@ -55,7 +55,7 @@ fn fs(in: VOut) -> @location(0) vec4f {
 /// Choose the limiting axis exactly. A floating-point scale multiplied back
 /// by the canvas extent can put the viewport just outside a resized surface.
 /// The viewport, scissor and pointer all share these physical pixel edges.
-fn fit(width: u32, height: u32) -> Option<(u32, u32, u32, u32)> {
+pub(crate) fn fit(width: u32, height: u32) -> Option<(u32, u32, u32, u32)> {
     if width == 0 || height == 0 {
         return None;
     }

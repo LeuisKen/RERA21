@@ -1,0 +1,120 @@
+//! Surface trails stay at the water position sampled on the movement step.
+use super::{Art, Canvas, Clip, FrameLight, Library, Rc, Terrain, paint_at};
+use rera21_match::battle::WakeSample;
+
+#[derive(Default)]
+pub(super) struct Wakes {
+    clip: Option<Option<Rc<Clip>>>,
+    live: Vec<WakeSample>,
+}
+
+impl Wakes {
+    pub(super) fn expire(&mut self, now: u32) {
+        if let Some(Some(clip)) = &self.clip {
+            self.live
+                .retain(|w| clip.index(now.saturating_sub(w.tick), false).is_some());
+        }
+    }
+}
+
+fn project([x, y, z]: [i32; 3]) -> (i32, i32) {
+    let (x, y, z) = (i64::from(x), i64::from(y), i64::from(z));
+    (
+        ((x - y) * 30).div_euclid(256) as i32,
+        (((x + y) * 104 - z * 256) * 15).div_euclid(256 * 104) as i32,
+    )
+}
+
+impl Art {
+    pub(crate) fn note_wake(&mut self, lib: &Library, sample: WakeSample) {
+        if self.effects.wakes.clip.is_none() {
+            let name = self
+                .rules
+                .get("General", "Wake")
+                .map(str::trim)
+                .filter(|name| !name.is_empty() && !name.eq_ignore_ascii_case("none"))
+                .map(str::to_owned);
+            let clip = name.and_then(|name| self.clip(lib, &name));
+            self.effects.wakes.clip = Some(clip);
+        }
+        let w = &mut self.effects.wakes;
+        if matches!(w.clip, Some(Some(_))) {
+            w.live.push(sample);
+        }
+    }
+
+    pub(crate) fn paint_wakes(
+        &mut self,
+        c: &mut Canvas,
+        land: &Terrain,
+        cam: (i32, i32),
+        tick: u32,
+        light: FrameLight<'_>,
+    ) {
+        let fx = &mut self.effects;
+        let Some(Some(clip)) = &fx.wakes.clip else {
+            return;
+        };
+        for sample in &fx.wakes.live {
+            let Some(age) = tick.checked_sub(sample.tick) else {
+                continue;
+            };
+            let Some(frame) = clip.index(age, false) else {
+                continue;
+            };
+            let (x, y) = project(sample.position);
+            let [wx, wy, _] = sample.position;
+            let cx = wx.saturating_add(128).div_euclid(256);
+            let cy = wy.saturating_add(128).div_euclid(256);
+            let cell = (cx, cy, land.z_at(cx, cy));
+            paint_at(
+                c,
+                &mut fx.drawn,
+                clip,
+                sample.from,
+                frame,
+                (556 + x - cam.0, 480 + y - cam.1),
+                Some((light, cell)),
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    #[ignore = "requires a local game data directory in RERA21_ASSETS"]
+    fn mounted_water_trail_resolves_the_general_rule_and_stops_after_one_sequence() {
+        let root = std::path::PathBuf::from(std::env::var_os("RERA21_ASSETS").unwrap());
+        let lib = Library::open(&[root], "yuri").unwrap();
+        let rules = crate::art::load_ini_chain(&lib, lib.rules_ini_names());
+        let mut art = Art::new(&lib, "yuri", "urban", rules);
+        let sample = WakeSample {
+            tick: 17,
+            from: 1,
+            position: [0, 0, 0],
+        };
+        art.note_wake(&lib, sample);
+        let wake = &mut art.effects.wakes;
+        let clip = wake.clip.as_ref().unwrap().as_ref().unwrap();
+        assert_eq!(clip.frames.len(), 15);
+        assert_eq!(clip.index(6, false), Some(0));
+        assert_eq!(clip.index(7, false), Some(1));
+        assert_eq!(clip.index(104, false), Some(14));
+        assert_eq!(clip.index(105, false), None);
+        assert_eq!(clip.opacity, None);
+        assert!(clip.decode(14).is_some());
+        wake.expire(121);
+        assert_eq!(wake.live, [sample]);
+        wake.expire(122);
+        assert!(wake.live.is_empty());
+    }
+
+    #[test]
+    fn projected_origin_is_on_water_even_under_a_span() {
+        assert_eq!(project([108 * 256, 52 * 256, 208]), (1680, 2370));
+        assert_eq!(project([-1, 0, 0]), (-1, -1));
+        assert_eq!(super::super::steps_per_frame(120), 7);
+    }
+}

@@ -14,13 +14,13 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 const SIDE_NEUTRAL: u8 = 3;
 const KIND_BASE: u8 = 2;
-const HP_BASE: i32 = 800;
 const MAX_OCCUPANTS: i32 = u8::MAX as i32;
 const FOUNDATION_MIN: i32 = 1;
 const MAX_SITE_ID: u32 = i32::MAX as u32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SiteClass {
+    BridgeHut,
     Shelter,
     Capturable,
 }
@@ -65,16 +65,17 @@ pub(super) fn adopt_neutral_sites(
     width: i32,
     height: i32,
     out: &mut SiteOut<'_>,
-) {
+) -> HashMap<u32, u16> {
+    let mut map_health = HashMap::new();
     if width < 1 || height < 1 {
-        return;
+        return map_health;
     }
     let Some(rules) = rules else {
-        return;
+        return map_health;
     };
     let building_types = building_type_set(rules);
     if building_types.is_empty() {
-        return;
+        return map_health;
     }
     let known_tags = crate::campaign::known_tag_ids(map);
 
@@ -107,11 +108,6 @@ pub(super) fn adopt_neutral_sites(
             continue;
         }
 
-        let hp = scale_hp_base(row.health);
-        if hp <= 0 {
-            continue;
-        }
-
         // Already entityized at this anchor (parallel bind / re-entry): keep the
         // final id, attach tag/owner, never recreate or rewrite side.
         if land.site_size(row.rx, row.ry).is_some() {
@@ -134,19 +130,24 @@ pub(super) fn adopt_neutral_sites(
 
         let id = next_id;
         next_id = next_id.saturating_add(1);
+        let fraction = row.health.clamp(0, 256) as u16;
+        if fraction < 256 {
+            map_health.insert(id, fraction);
+        }
         out.units.push(UnitDto {
             id,
             side: SIDE_NEUTRAL,
             kind: KIND_BASE,
             x: row.rx,
             y: row.ry,
-            hp,
+            hp: rera21_match::battle::default_map_hp(KIND_BASE, fraction),
             type_id: None,
             max_hp: None,
             sight: None,
             sortie: false,
             stride: 0,
             stride_age: 0,
+            air_height: 0,
             flash_until: 0,
         });
         let key = id.to_string();
@@ -157,6 +158,7 @@ pub(super) fn adopt_neutral_sites(
         claim_footprint(out.occupied, row.rx, row.ry, fw, fh);
         land.mark_site(row.rx, row.ry, fw, fh);
     }
+    map_health
 }
 
 /// Open pad cell: playable land that is not void / water / blocked.
@@ -246,6 +248,9 @@ fn collect_structure_rows(map: &Ini) -> Vec<SiteCand> {
 }
 
 fn classify_site(rules: &Sections, type_id: &str) -> Option<SiteClass> {
+    if flag_yes(super::section_field(Some(rules), type_id, "BridgeRepairHut").unwrap_or("")) {
+        return Some(SiteClass::BridgeHut);
+    }
     let capacity = shelter_capacity(rules, type_id);
     if capacity >= 1 {
         return Some(SiteClass::Shelter);
@@ -403,16 +408,6 @@ fn facing_byte(raw: i32) -> u8 {
     raw.rem_euclid(256) as u8
 }
 
-/// Same rounding as campaign `scale_hp` for kind-2 baselines.
-fn scale_hp_base(health_field: i32) -> i32 {
-    if health_field <= 0 {
-        return 0;
-    }
-    let capped = health_field.min(256);
-    let rounded = (i64::from(HP_BASE) * i64::from(capped) + 128) / 256;
-    rounded.max(1) as i32
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -499,6 +494,9 @@ mod tests {
         let site = rules_with(&[("CAOUTP", &[("Capturable", "yes"), ("Foundation", "1x1")])]);
         assert_eq!(classify_site(&site, "CAOUTP"), Some(SiteClass::Capturable));
 
+        let hut = rules_with(&[("REPAIRPOST", &[("BridgeRepairHut", "yes"), ("Immune", "yes")])]);
+        assert_eq!(classify_site(&hut, "REPAIRPOST"), Some(SiteClass::BridgeHut));
+
         let plain = rules_with(&[("CAHUT", &[("Foundation", "1x1")])]);
         assert_eq!(classify_site(&plain, "CAHUT"), None);
 
@@ -547,7 +545,7 @@ mod tests {
         )
         .expect("ini");
         let rows = collect_structure_rows(&map);
-        // Americans skipped; short row skipped; health 0 kept for later hp reject.
+        // Americans skipped; short row skipped; zero-health structure stays in the map.
         assert!(rows.iter().any(|r| r.type_id == "CAOILD" && r.rx == 1));
         assert!(
             rows.iter()
@@ -577,6 +575,9 @@ mod tests {
 
     #[test]
     fn scale_hp_matches_campaign_base_rounding() {
+        let scale_hp_base = |fraction: i32| {
+            rera21_match::battle::default_map_hp(KIND_BASE, fraction.clamp(0, 256) as u16)
+        };
         assert_eq!(scale_hp_base(256), 800);
         assert_eq!(scale_hp_base(128), 400); // half Strength
         assert_eq!(scale_hp_base(0), 0);
@@ -585,7 +586,7 @@ mod tests {
         assert_eq!(scale_hp_base(1), 3);
         // Cap at 256 Strength; above does not increase HP.
         assert_eq!(scale_hp_base(257), 800);
-        assert_eq!(scale_hp_base(255), 797); // (800*255+128)/256
+        assert_eq!(scale_hp_base(255), 796); // 800*255/256
     }
 
     #[test]
@@ -605,6 +606,7 @@ mod tests {
                 sortie: false,
                 stride: 0,
                 stride_age: 0,
+                air_height: 0,
                 flash_until: 0,
             },
             UnitDto {
@@ -620,6 +622,7 @@ mod tests {
                 sortie: false,
                 stride: 0,
                 stride_age: 0,
+                air_height: 0,
                 flash_until: 0,
             },
         ];
@@ -728,8 +731,9 @@ mod tests {
                 "CABHUT",
                 &[
                     ("Foundation", "1x1"),
-                    ("CanBeOccupied", "yes"),
-                    ("MaxNumberOccupants", "5"),
+                    ("Repairable", "true"),
+                    ("BridgeRepairHut", "yes"),
+                    ("Immune", "yes"),
                 ],
             ),
             ("CAOILD", &[("Foundation", "1x1"), ("Capturable", "yes")]),
@@ -918,6 +922,7 @@ mod tests {
             sortie: false,
             stride: 0,
             stride_age: 0,
+            air_height: 0,
             flash_until: 0,
         }];
         let mut types = BTreeMap::new();

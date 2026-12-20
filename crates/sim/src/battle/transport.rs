@@ -990,7 +990,7 @@ impl Battle {
 
     /// Host is idle for player boarding: not pathing and not mid-stride.
     fn transport_carrier_idle(&self, ti: usize) -> bool {
-        if self.agents[ti].move_cooldown > 0 {
+        if self.agents[ti].move_cooldown > 0 || self.agents[ti].motion.bridge_fall != 0 {
             return false;
         }
         !matches!(self.agents[ti].order, Order::Move { .. })
@@ -1014,7 +1014,9 @@ impl Battle {
             return false;
         }
         // Passengers stay restricted even for campaign air carriers.
-        if u.kind == KIND_BASE || self.agents[ui].mobility == MOBILITY_FLY {
+        if u.kind == KIND_BASE || self.agents[ui].mobility == MOBILITY_FLY
+            || self.agents[ui].motion.bridge_fall != 0
+        {
             return false;
         }
         if self.is_carried(id) || self.transport_pending_passenger(id) {
@@ -1613,7 +1615,8 @@ impl Battle {
         vi: usize,
     ) -> Option<(u8, WeaponSpec, Ballistics)> {
         let entry = self.transport.cargo.get(cargo_idx)?;
-        let air = self.agents.get(vi).is_some_and(|a| a.mobility == MOBILITY_FLY);
+        self.agents.get(vi)?;
+        let air = self.air_target(vi);
         let spec = entry.agent.spec.as_ref()?;
         let want_primary = entry.open_weapon <= 0;
         let want_secondary = entry.open_weapon < 0 || entry.open_weapon == 1;

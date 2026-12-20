@@ -20,7 +20,7 @@ pub struct InfantryStance {
     pub elapsed: u32,
 }
 
-/// Stashed alternate weapon / ballistics for a brace-capable infantry unit.
+/// Stashed alternate weapon / ballistics for a deployable unit.
 /// `deployed` is true while the alternate profile occupies the primary slots.
 /// `switched_at` is the absolute [`Battle::tick`] of the last successful swap;
 /// `None` until the first successful toggle / leave swap (configure starts empty).
@@ -29,7 +29,10 @@ pub(super) struct Stance {
     weapon: WeaponSpec,
     ballistics: Ballistics,
     deployed: bool,
+    /// Wait for a successful landing before enabling the ground weapon.
+    landing: bool,
     switched_at: Option<u32>,
+    animation: u64,
 }
 
 impl Battle {
@@ -47,7 +50,7 @@ impl Battle {
         if !enabled {
             return true;
         }
-        if self.units[i].kind != KIND_INFANTRY {
+        if self.units[i].kind != KIND_INFANTRY && !self.deploys_to_land(i) {
             return false;
         }
         let agent = &mut self.agents[i];
@@ -63,7 +66,9 @@ impl Battle {
             weapon: secondary,
             ballistics: stash_ballistics,
             deployed: false,
+            landing: false,
             switched_at: None,
+            animation: 0,
         }));
         true
     }
@@ -114,8 +119,22 @@ impl Battle {
         self.agents[i].order = Order::Idle;
         self.agents[i].retaliate = false;
         self.agents[i].maneuver = Maneuver::None;
+        if self.deploys_to_land(i) {
+            self.agents[i].ground_guard = None;
+        }
+        if self.deploys_to_land(i) && self.agents[i].motion.air_height > 0 {
+            if let Some(stance) = self.agents[i].stance.as_mut() {
+                stance.landing = !stance.landing;
+                return true;
+            }
+        }
         // Fire cooldown is intentionally preserved across the swap.
         self.swap_stance_at(i);
+        // A ground order is queued now and enters its mission on the next
+        // simulation visit. Touchdown already runs inside that visit.
+        if self.deploys_to_land(i) && let Some(stance) = self.agents[i].stance.as_mut() {
+            stance.switched_at = Some(self.tick.saturating_add(1));
+        }
         true
     }
 
@@ -125,9 +144,86 @@ impl Battle {
             return true;
         }
         match self.index_of(id) {
-            Some(ui) => self.is_braced(ui),
+            Some(ui) => self.is_braced(ui) != self.changing_deployment(ui),
             None => false,
         }
+    }
+
+    /// Landing animation direction and age on the simulation clock. The last
+    /// cel can still be visible after the deployment mission has completed.
+    pub(super) fn vehicle_stance(&self, i: usize) -> Option<(bool, u32)> {
+        let stance = self.agents[i].stance.as_ref()?;
+        let start = stance.switched_at?;
+        if self.tick < start {
+            // A queued toggle leaves the settled model on screen until its visit.
+            if stance.deployed {
+                return None;
+            }
+            let profile = self.jet_profile(i);
+            let duration = u32::from(profile.deploy_frames) * u32::from(profile.deploy_frame_ticks);
+            return Some((true, duration));
+        }
+        let age = if stance.animation == 0 {
+            self.tick - start
+        } else {
+            self.impact_age(stance.animation).unwrap_or(self.tick - start)
+        };
+        Some((stance.deployed, age))
+    }
+
+    pub(super) fn attach_deployment(&mut self, i: usize) {
+        let Some(stance) = self.agents[i].stance.as_ref() else { return };
+        if stance.switched_at != Some(self.tick) {
+            return;
+        }
+        let profile = self.jet_profile(i);
+        // Reverse playback retires on reaching the start cel. The forward
+        // animation retains its final cel for one full frame interval.
+        let frames = profile.deploy_frames.saturating_sub(u16::from(!stance.deployed));
+        let duration = u32::from(frames) * u32::from(profile.deploy_frame_ticks);
+        if duration != 0 && (stance.animation == 0 || self.impact_age(stance.animation).is_none()) {
+            let id = self.admit_animation(duration);
+            self.agents[i].stance.as_mut().unwrap().animation = id;
+        }
+    }
+
+    pub(super) fn detach_deployment(&mut self, i: usize) {
+        if let Some(stance) = self.agents[i].stance.as_ref() && stance.animation != 0 {
+            self.detach_animation(stance.animation);
+        }
+    }
+
+    /// A deployment mission first attaches the animation, then watches its
+    /// stage. Packing hands off to takeoff one stage earlier than deploying.
+    fn deployment_handoff(&self, ui: usize) -> Option<(bool, u32, u32)> {
+        let stance = self.agents[ui].stance.as_ref()?;
+        let elapsed = self.tick.saturating_sub(stance.switched_at?);
+        if !self.deploys_to_land(ui) {
+            return None;
+        }
+        let profile = self.jet_profile(ui);
+        if profile.deploy_frames == 0 || profile.deploy_frame_ticks == 0 {
+            return None;
+        }
+        let stage = profile.deploy_frames.saturating_sub(if stance.deployed { 1 } else { 2 });
+        let ready = 1 + u32::from(stage) * u32::from(profile.deploy_frame_ticks);
+        Some((stance.deployed, elapsed, ready))
+    }
+
+    pub(super) fn changing_deployment(&self, ui: usize) -> bool {
+        self.deployment_handoff(ui).is_some_and(|(_, elapsed, ready)| elapsed < ready)
+    }
+
+    pub(super) fn just_packed(&self, ui: usize) -> bool {
+        self.deployment_handoff(ui).is_some_and(|(deployed, elapsed, ready)| !deployed && elapsed == ready)
+    }
+
+    pub(super) fn just_deployed(&self, ui: usize) -> bool {
+        self.deployment_handoff(ui).is_some_and(|(deployed, elapsed, ready)| deployed && elapsed == ready)
+    }
+
+    pub(super) fn deployment_blocks_move(&self, ui: usize) -> bool {
+        self.deployment_handoff(ui).is_some_and(|(deployed, elapsed, ready)| deployed || elapsed < ready)
     }
 
     /// Living infantry that has successfully swapped stance / rad-deployed at least once.
@@ -176,6 +272,7 @@ impl Battle {
     /// Switch a braced / rad-deployed unit back (no order changes).
     pub(super) fn leave_stance(&mut self, ui: usize) {
         self.leave_rad_deploy(ui);
+        self.cancel_deploy_landing(ui);
         if !self.is_braced(ui) {
             return;
         }
@@ -187,7 +284,11 @@ impl Battle {
     /// Allies must pass their own side; same-team peer sides are not owners.
     fn toggle_stance_eligible_for(&self, side: u8, i: usize) -> bool {
         let u = self.units[i];
-        if u.hp <= 0 || u.side != side || u.kind != KIND_INFANTRY {
+        if u.hp <= 0 || u.side != side || self.changing_deployment(i) {
+            return false;
+        }
+        if u.kind != KIND_INFANTRY && (!self.deploys_to_land(i)
+            || (!self.landing_for_deploy(i) && !self.is_braced(i) && !self.loco_can_land(i))) {
             return false;
         }
         if self.is_controlled(u.id) {
@@ -197,6 +298,23 @@ impl Battle {
             return false;
         }
         self.agents[i].spec.is_some()
+    }
+
+    pub(super) fn landing_for_deploy(&self, ui: usize) -> bool {
+        self.agents[ui].stance.as_ref().is_some_and(|s| s.landing)
+    }
+
+    pub(super) fn cancel_deploy_landing(&mut self, ui: usize) {
+        if let Some(stance) = self.agents[ui].stance.as_mut() {
+            stance.landing = false;
+        }
+    }
+
+    pub(super) fn finish_deploy_landing(&mut self, ui: usize) {
+        if self.landing_for_deploy(ui) {
+            self.cancel_deploy_landing(ui);
+            self.swap_stance_at(ui);
+        }
     }
 
     /// Swap primary weapon + primary ballistics with the stance stash; flip `deployed`.
@@ -315,6 +433,102 @@ mod tests {
         assert!(b.configure(id, dual_infantry()));
         assert!(b.configure_ballistics(id, primary_ballistics(), secondary_ballistics()));
         assert!(b.configure_stance(id, true));
+    }
+
+    fn landed_profile() -> crate::battle::JumpjetProfile {
+        crate::battle::JumpjetProfile {
+            height: 500, climb: 10, speed: 30, crash: None, acceleration: 2, turn_rate: 4,
+            guard_ticks: 26, ground_fire_up: 0, fire_frames: 0, hover_frames: 0, hover_attack: true, balloon_hover: false,
+            deploy_to_land: true, deploy_frames: 11, deploy_frame_ticks: 9, walk_rate: 1, idle_rate: 0,
+        }
+    }
+
+    #[test]
+    fn deployed_gun_resumes_search_before_reloading_an_ordered_shot() {
+        let mut b = Battle::new(
+            10, 7,
+            vec![u(1, SIDE_PLAYER, KIND_TANK, 4, 3), u(2, SIDE_ENEMY, KIND_TANK, 8, 3)],
+            open_map(10, 7),
+        );
+        b.set_campaign(true);
+        b.seed_scenario(3);
+        b.set_passive_search(27, None);
+        b.agents[1].sleeping = true;
+        assert!(b.configure_jumpjet(1, landed_profile()));
+        ready_brace(&mut b, 1);
+        b.scenario_jumpjet_guard(1);
+        let mut expected = b.scenario_rng.clone();
+        let first = 1 + 26 + expected.range(0..=2);
+        b.tick();
+        assert_eq!(b.agents[0].scan.visit, first);
+        while b.tick < 31 {
+            b.tick();
+        }
+        assert_eq!(b.agents[0].scan.visit, first + 26 + expected.range(0..=2));
+        assert!(b.toggle_stance(1));
+        while b.tick < 122 {
+            if b.tick == 63 {
+                b.attack(&[1], 2);
+            }
+            b.tick();
+            assert!(b.shots().is_empty());
+        }
+        assert_eq!(b.agents[0].order, Order::Attack { target: 2 });
+        assert_eq!(b.scenario_rng, expected);
+        expected.range(0..=2);
+        let reload = 14 + expected.range(0..=2) as u16;
+        b.tick();
+        assert_eq!(b.agents[0].order, Order::Guard { target: 2 });
+        assert_eq!(b.shots()[0].tick, 123);
+        assert_eq!(b.agents[0].cooldown, reload);
+        assert_eq!(b.scenario_rng, expected);
+    }
+
+    #[test]
+    fn landed_deployment_locks_orders_then_hands_off_before_the_last_cel_expires() {
+        let mut b = Battle::new(
+            9, 7,
+            vec![u(1, SIDE_PLAYER, KIND_TANK, 4, 3), u(2, SIDE_PLAYER, KIND_INFANTRY, 3, 3)],
+            open_map(9, 7),
+        );
+        b.set_campaign(true);
+        assert!(b.configure_jumpjet(1, landed_profile()));
+        ready_brace(&mut b, 1);
+        ready_brace(&mut b, 2);
+        assert_eq!(b.rotor_pose(1), Some((0, None)));
+        assert!(b.toggle_stance(2));
+        assert_eq!(b.rotor_pose(2), None);
+        assert!(b.toggle_stance(1));
+        assert_eq!(b.rotor_pose(1), Some((0, None)));
+        for _ in 0..91 {
+            b.tick();
+            assert!(!b.is_deployed(1));
+            assert!(!b.can_toggle_stance(1));
+            assert_eq!(b.air_height(1), 0);
+        }
+        b.tick();
+        assert!(b.is_deployed(1));
+        assert_eq!(b.rotor_pose(1), Some((0, Some((true, 91)))));
+        b.move_to(&[1], 7, 3);
+        assert!(b.is_deployed(1));
+        assert_eq!(b.agents[0].order, Order::Idle);
+        assert!(b.toggle_stance(1));
+        for _ in 0..82 {
+            b.tick();
+            assert!(b.is_deployed(1));
+            assert_eq!(b.air_height(1), 0);
+        }
+        b.tick();
+        assert!(!b.is_deployed(1));
+        assert_eq!(b.rotor_pose(1), Some((1, Some((false, 82)))));
+        assert!(b.just_packed(0));
+        assert_eq!(b.air_height(1), 0);
+        b.tick();
+        assert!(!b.just_packed(0));
+        assert_eq!(b.air_height(1), 10);
+        assert_eq!(b.rotor_pose(1), Some((2, Some((false, 83)))));
+        b.units[0].hp = 0;
+        assert_eq!(b.rotor_pose(1), None);
     }
 
     fn primary_damage(b: &Battle, id: u32) -> i32 {

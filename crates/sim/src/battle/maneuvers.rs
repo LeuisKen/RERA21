@@ -16,6 +16,8 @@ pub(super) enum Maneuver {
     },
     /// Manual hold-ground: keep auto-acquiring in-range enemies without chase.
     Hold,
+    /// Terrain obscures the parked vehicle. This navigation has no player line.
+    ClearView,
 }
 
 impl Battle {
@@ -494,8 +496,20 @@ impl Battle {
             if self.agents[ui].worker {
                 continue;
             }
+            // Guard visits precede this object's passive target search.
+            if self.agents[ui].motion.parked_guard {
+                self.poll_jumpjet_guard(ui);
+            } else if self.agents[ui].ground_guard.is_some() {
+                self.visit_ground_guard(ui);
+            }
+            self.visit_mobile_search(ui);
             match self.agents[ui].maneuver {
                 Maneuver::None => {}
+                Maneuver::ClearView => {
+                    if !matches!(self.agents[ui].order, Order::Move { .. }) {
+                        self.agents[ui].maneuver = Maneuver::None;
+                    }
+                }
                 Maneuver::Advance { x, y } => self.update_advance(ui, x, y),
                 Maneuver::Hold => self.update_hold(ui),
             }
@@ -619,11 +633,15 @@ impl Battle {
         }
     }
 
-    fn pick_maneuver_target(&self, ui: usize) -> Option<u32> {
+    fn pick_maneuver_target(&mut self, ui: usize) -> Option<u32> {
         if !self.has_weapon(ui) {
             return None;
         }
-        let target = self.nearest_hostile_in_weapon_range(ui)?;
+        let target = if self.agents[ui].maneuver == Maneuver::Hold {
+            self.passive_target(ui)?
+        } else {
+            self.nearest_hostile_in_weapon_range(ui)?
+        };
         let ti = self.index_of(target)?;
         if !self.can_engage_target(ui, ti) {
             return None;
@@ -632,7 +650,7 @@ impl Battle {
     }
 
     /// Living enemy still in selected-weapon range (no chase).
-    fn maneuver_target_valid(&self, ui: usize, target: u32) -> bool {
+    pub(super) fn maneuver_target_valid(&self, ui: usize, target: u32) -> bool {
         let Some(ti) = self.index_of(target) else {
             return false;
         };

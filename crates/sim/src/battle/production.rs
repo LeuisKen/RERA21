@@ -482,6 +482,7 @@ impl Battle {
             if let Some(i) = self.index_of(id) {
                 self.agents[i].order = Order::Idle;
                 self.agents[i].retaliate = false;
+                self.cancel_deploy_landing(i);
                 self.clear_maneuver(i);
             }
         }

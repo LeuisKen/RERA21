@@ -16,9 +16,6 @@ const SIDE_PLAYER: u8 = 0;
 const SIDE_ENEMY: u8 = 1;
 const SIDE_ALLY: u8 = 2;
 const SIDE_NEUTRAL: u8 = 3;
-const HP_INFANTRY: i32 = 100;
-const HP_TANK: i32 = 240;
-const HP_BASE: i32 = 800;
 
 const MOBILITY_LAND: u8 = 0;
 const MOBILITY_WATER: u8 = 1;
@@ -44,15 +41,33 @@ pub fn populate(
     }
     req.width = width;
     req.height = height;
-    populate_core(req, map, width, height, |x, y| land.surface(x, y))
+    let mut decks = HashMap::new();
+    for ov in &land.map.overlays {
+        if let Some((cells, high)) = rera21_match::battle::BridgePiece::map_lanes(
+            ov.rx, ov.ry, u16::from(ov.id), ov.data,
+        ) {
+            for cell in cells {
+                decks.insert(cell, high);
+            }
+        }
+    }
+    populate_layers(req, map, width, height, |x, y| land.surface(x, y), &decks)
 }
 
-fn populate_core<F>(
+#[cfg(test)]
+fn populate_core<F: FnMut(i32, i32) -> u8>(
+    req: &mut StartRequest, map: &Ini, width: i32, height: i32, surface: F,
+) -> Result<HashMap<u32, u8>, String> {
+    populate_layers(req, map, width, height, surface, &HashMap::new())
+}
+
+fn populate_layers<F>(
     req: &mut StartRequest,
     map: &Ini,
     width: i32,
     height: i32,
     mut surface: F,
+    decks: &HashMap<(i32, i32), bool>,
 ) -> Result<HashMap<u32, u8>, String>
 where
     F: FnMut(i32, i32) -> u8,
@@ -86,10 +101,11 @@ where
             &fields[1],
             parse_i32(&fields[3]),
             parse_i32(&fields[4]),
-            parse_i32(&fields[2]),
+            fields[2].trim().parse::<i32>().unwrap_or(-1),
             parse_i32(&fields[7]),
             false,
-            false,
+            fields.get(11).is_some_and(|v| parse_i32(v) != 0),
+            fields[5].parse::<u8>().ok().filter(|&spot| spot <= 4),
             fields.get(8).map(String::as_str).unwrap_or(""),
             fields.get(6).map(String::as_str).unwrap_or(""),
             &player_keys,
@@ -113,10 +129,11 @@ where
             &fields[1],
             parse_i32(&fields[3]),
             parse_i32(&fields[4]),
-            parse_i32(&fields[2]),
+            fields[2].trim().parse::<i32>().unwrap_or(-1),
             parse_i32(&fields[5]),
             false,
-            false,
+            fields.get(10).is_some_and(|v| parse_i32(v) != 0),
+            None,
             fields.get(7).map(String::as_str).unwrap_or(""),
             fields.get(6).map(String::as_str).unwrap_or(""),
             &player_keys,
@@ -140,10 +157,11 @@ where
             &fields[1],
             parse_i32(&fields[3]),
             parse_i32(&fields[4]),
-            parse_i32(&fields[2]),
+            fields[2].trim().parse::<i32>().unwrap_or(-1),
             parse_i32(&fields[5]),
             true,
-            true,
+            false,
+            None,
             fields.get(7).map(String::as_str).unwrap_or(""),
             fields.get(6).map(String::as_str).unwrap_or(""),
             &player_keys,
@@ -167,10 +185,11 @@ where
             &fields[1],
             parse_i32(&fields[3]),
             parse_i32(&fields[4]),
-            parse_i32(&fields[2]),
+            fields[2].trim().parse::<i32>().unwrap_or(-1),
             parse_i32(&fields[5]) & 0xff,
             true,
             false,
+            None,
             fields.get(6).map(String::as_str).unwrap_or(""),
             "",
             &player_keys,
@@ -186,6 +205,10 @@ where
 
     let layer_aware = rules.is_some();
     let mut occupied: HashSet<(i32, i32)> = HashSet::new();
+    let mut occupied_deck = HashSet::new();
+    let mut bridge_units = Vec::new();
+    let mut map_health = HashMap::new();
+    let mut placements = Vec::with_capacity(candidates.len());
     let mut occupied_air: HashSet<(i32, i32)> = HashSet::new();
     let mut units: Vec<UnitDto> = Vec::new();
     let mut types: BTreeMap<String, String> = BTreeMap::new();
@@ -193,6 +216,9 @@ where
     let mut object_tags: BTreeMap<String, String> = BTreeMap::new();
     let mut foundations: BTreeMap<String, [i32; 2]> = BTreeMap::new();
     let mut sleeping: Vec<u32> = Vec::new();
+    let mut hunting = Vec::new();
+    let mut guarding = Vec::new();
+    let mut infantry_spots = Vec::new();
     let mut facings: HashMap<u32, u8> = HashMap::new();
     let mut next_id: u32 = 1;
 
@@ -214,7 +240,23 @@ where
             (1, 1)
         };
 
-        let cell = if c.kind == KIND_BASE && (fw > 1 || fh > 1) {
+        let anchor = (c.rx, c.ry);
+        let mobile = !is_air && c.kind != KIND_BASE;
+        let deck = decks.get(&anchor).copied().filter(|&high| {
+            mobile && place_mode != MOBILITY_WATER && (!high || c.on_bridge)
+        });
+        let in_bounds = (0..width).contains(&c.rx) && (0..height).contains(&c.ry);
+        let cell = if let Some(upper) = deck {
+            let layer = if upper { &occupied_deck } else { &occupied };
+            (in_bounds && surface(c.rx, c.ry) != SURFACE_VOID && !layer.contains(&anchor))
+                .then_some(anchor)
+        } else if mobile && in_bounds && !occupied.contains(&anchor)
+            && matches!(surface(c.rx, c.ry), SURFACE_LAND | SURFACE_WATER)
+        {
+            // A scenario may place a vehicle on a surface it cannot enter
+            // by driving. Keep its authored position and lower traffic layer.
+            Some(anchor)
+        } else if c.kind == KIND_BASE && (fw > 1 || fh > 1) {
             place_footprint(
                 width,
                 height,
@@ -244,7 +286,12 @@ where
             continue;
         };
 
-        if is_air {
+        if deck.is_some() {
+            bridge_units.push(next_id);
+        }
+        if deck == Some(true) {
+            occupied_deck.insert((px, py));
+        } else if is_air {
             occupied_air.insert((px, py));
         } else if c.kind == KIND_BASE {
             claim_cells(&mut occupied, px, py, fw, fh);
@@ -260,15 +307,20 @@ where
             kind: c.kind,
             x: px,
             y: py,
-            hp: c.hp,
+            hp: rera21_match::battle::default_map_hp(c.kind, c.health),
             type_id: None,
             max_hp: None,
             sight: None,
             sortie: false,
             stride: 0,
             stride_age: 0,
+            air_height: 0,
             flash_until: 0,
         });
+        placements.push((c.section, c.order, id, c.facing));
+        if c.health < 256 {
+            map_health.insert(id, c.health);
+        }
         let key = id.to_string();
         if !c.type_id.is_empty() {
             types.insert(key.clone(), c.type_id.clone());
@@ -282,8 +334,14 @@ where
         if c.kind == KIND_BASE && (fw > 1 || fh > 1) {
             foundations.insert(key, [fw, fh]);
         }
-        if c.sleeping {
-            sleeping.push(id);
+        match c.mission {
+            PlacedMission::Sleep => sleeping.push(id),
+            PlacedMission::Hunt if matches!(c.side, SIDE_PLAYER | SIDE_ENEMY) => hunting.push(id),
+            PlacedMission::Guard if matches!(c.side, SIDE_PLAYER | SIDE_ENEMY) => guarding.push(id),
+            _ => {}
+        }
+        if let Some(spot) = c.infantry_spot {
+            infantry_spots.push((id, spot));
         }
         // Only placed non-buildings keep map facing, keyed by final id.
         if c.kind != KIND_BASE {
@@ -301,6 +359,15 @@ where
     req.owners = owners;
     req.object_tags = object_tags;
     req.sleeping = sleeping;
+    req.hunting = hunting;
+    req.guarding = guarding;
+    req.infantry_spots = infantry_spots;
+    req.bridge_units = bridge_units;
+    req.map_health = map_health;
+    // Placement priority resolves overlaps independently from the order in
+    // which a scenario constructs each category of object.
+    placements.sort_unstable();
+    req.placement_order = placements.into_iter().map(|(_, _, id, facing)| (id, facing)).collect();
     req.foundations = foundations;
     req.skirmish_ai = false;
     if req.difficulty.trim().is_empty() {
@@ -316,17 +383,28 @@ struct Candidate {
     kind: u8,
     rx: i32,
     ry: i32,
-    hp: i32,
+    health: u16,
     type_id: String,
     owner: String,
     ignore_blocked: bool,
+    on_bridge: bool,
     mobility: u8,
     priority: i32,
+    section: u8,
     order: u32,
     tag: Option<String>,
-    sleeping: bool,
+    mission: PlacedMission,
+    infantry_spot: Option<u8>,
     /// Map-authored facing in `0..255` (raw field mod 256).
     facing: u8,
+}
+
+#[derive(Clone, Copy)]
+enum PlacedMission {
+    None,
+    Sleep,
+    Guard,
+    Hunt,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -341,9 +419,10 @@ fn consider(
     health_field: i32,
     facing: i32,
     ignore_blocked: bool,
-    _from_aircraft: bool,
+    on_bridge: bool,
+    infantry_spot: Option<u8>,
     tag_raw: &str,
-    sleep_raw: &str,
+    mission_raw: &str,
     player_keys: &HashSet<String>,
     allies: &HashSet<String>,
     known_tags: &HashSet<String>,
@@ -376,8 +455,7 @@ fn consider(
             None => return,
         }
     };
-    let hp = scale_hp(kind, health_field);
-    if hp <= 0 {
+    if health_field < 0 {
         return;
     }
     // Fly mobility from AircraftTypes / MovementZone=Fly in rules.
@@ -398,16 +476,28 @@ fn consider(
         kind,
         rx,
         ry,
-        hp,
+        health: health_field.min(256) as u16,
         type_id: type_id.trim().to_string(),
         owner: house.to_string(),
         ignore_blocked: ignore,
+        on_bridge,
         mobility,
         priority,
+        section: match kind {
+            KIND_INFANTRY => 2,
+            KIND_BASE => 3,
+            _ => u8::from(ignore_blocked),
+        },
         order: seq,
         tag: resolve_object_tag(tag_raw, known_tags),
-        sleeping: is_sleep_or_harmless(sleep_raw),
+        mission: match mission_raw.trim() {
+            v if is_sleep_or_harmless(v) => PlacedMission::Sleep,
+            v if v.eq_ignore_ascii_case("hunt") => PlacedMission::Hunt,
+            v if v.eq_ignore_ascii_case("guard") => PlacedMission::Guard,
+            _ => PlacedMission::None,
+        },
         facing: facing_byte(facing),
+        infantry_spot,
     });
 }
 
@@ -582,21 +672,6 @@ fn eq_ignore(a: &str, b: &str) -> bool {
 fn is_sleep_or_harmless(raw: &str) -> bool {
     let v = raw.trim().to_ascii_lowercase();
     v == "sleep" || v == "harmless"
-}
-
-fn scale_hp(kind: u8, health_field: i32) -> i32 {
-    let full = match kind {
-        KIND_TANK => HP_TANK,
-        KIND_BASE => HP_BASE,
-        _ => HP_INFANTRY,
-    };
-    if health_field <= 0 {
-        return 0;
-    }
-    let capped = health_field.min(256);
-    // Match Math.round(full * capped / 256).
-    let rounded = (i64::from(full) * i64::from(capped) + 128) / 256;
-    rounded.max(1) as i32
 }
 
 fn resolve_player_keys(ini: &Ini, player_name: &str) -> HashSet<String> {
@@ -1053,12 +1128,39 @@ mod tests {
     }
 
     #[test]
-    fn scale_hp_matches_baseline_full_and_half() {
+    fn map_defaults_when_no_type_strength_is_available() {
+        use rera21_match::battle::default_map_hp as scale_hp;
         assert_eq!(scale_hp(KIND_INFANTRY, 256), 100);
         assert_eq!(scale_hp(KIND_TANK, 256), 240);
         assert_eq!(scale_hp(KIND_BASE, 256), 800);
         assert_eq!(scale_hp(KIND_INFANTRY, 128), 50);
         assert_eq!(scale_hp(KIND_BASE, 0), 0);
+    }
+
+    #[test]
+    fn map_hunt_and_guard_follow_real_ids_and_ignore_passive_houses() {
+        let map = ini(r#"
+[Basic]
+Player=Greece
+[Greece]
+Country=Americans
+Allies=France
+[Infantry]
+0=Greece,E1,256,3,2,1,gUaRd,64,None
+1=France,E1,256,4,2,4,Hunt,0,None
+2=Neutral,E1,256,5,2,5,Hunt,0,None
+[Units]
+0=Greece,MTNK,256,6,2,0,Hunt,None,0,-1,0,-1,1,0
+1=Russians,MTNK,256,8,2,0,Sleep,None,0,-1,0,-1,1,0
+"#);
+        let cells = (0..16).map(|x| ((x,2), SURFACE_LAND)).collect();
+        let mut req = base_req(tiny_rules());
+        populate_core(&mut req, &map, 16, 16, land_surface(&cells)).unwrap();
+        let id = |x| req.units.iter().find(|u| u.x == x).unwrap().id;
+        assert_eq!(req.guarding, vec![id(3)]);
+        assert_eq!(req.infantry_spots, vec![(id(3), 1), (id(4), 4)]);
+        assert_eq!(req.hunting, vec![id(6)]);
+        assert_eq!(req.sleeping, vec![id(8)]);
     }
 
     #[test]
@@ -1156,6 +1258,30 @@ Alpha=1,Name
             .find(|u| u.side == SIDE_ENEMY && u.kind == KIND_INFANTRY)
             .unwrap();
         assert!(req.sleeping.contains(&enemy_inf.id));
+    }
+
+    #[test]
+    fn authored_water_positions_and_upper_lane_are_independent_of_load_order() {
+        let lower = "Greece,MTNK,256,2,2,0,Guard,None,0,-1,0,0";
+        let upper = "Greece,MTNK,256,2,2,0,Guard,None,0,-1,1,0";
+        let cells = HashMap::from([
+            ((2, 2), SURFACE_WATER),
+            ((3, 2), SURFACE_WATER),
+            ((4, 2), SURFACE_LAND),
+        ]);
+        for (a, b, deck_id) in [(lower, upper, 2), (upper, lower, 1)] {
+            let map = ini(&format!(
+                "[Basic]\nPlayer=Greece\n[Units]\n0={a}\n1={b}\n\
+                 2=Greece,MTNK,256,3,2,0,Guard,None,0,-1,0,0\n"
+            ));
+            let mut req = base_req(tiny_rules());
+            populate_layers(
+                &mut req, &map, 8, 8, land_surface(&cells), &HashMap::from([((2, 2), true)]),
+            ).unwrap();
+            let cells: Vec<_> = req.units.iter().map(|u| (u.x, u.y)).collect();
+            assert_eq!(cells, [(2, 2), (2, 2), (3, 2)]);
+            assert_eq!(req.bridge_units, [deck_id]);
+        }
     }
 
     #[test]
@@ -1318,8 +1444,12 @@ Allies=
         let mut req = base_req(tiny_rules());
         let facings = populate_core(&mut req, &map, 8, 8, land_surface(&cells)).unwrap();
 
-        // Health 0 and empty owner rows are skipped; remaining ids stay aligned.
-        assert_eq!(req.units.len(), 3);
+        // Zero health is valid for a mobile object. The empty owner is skipped.
+        assert_eq!(req.units.len(), 4);
+        let injured = req.units.iter().find(|u| u.x == 2).unwrap();
+        assert_eq!(injured.hp, 1);
+        assert_eq!(req.map_health.get(&injured.id), Some(&0));
+        assert_eq!(facings.get(&injured.id), Some(&99));
         let first = req
             .units
             .iter()
@@ -1338,9 +1468,8 @@ Allies=
         assert_eq!(facings.get(&first.id).copied(), Some(40));
         assert_eq!(facings.get(&second.id).copied(), Some(120));
         assert_eq!(facings.get(&tank.id).copied(), Some(55));
-        assert_eq!(facings.len(), 3);
-        // No phantom facing for the skipped health-0 / empty-owner rows.
-        assert!(!facings.values().any(|&f| f == 99 || f == 77));
+        assert_eq!(facings.len(), 4);
+        assert!(!facings.values().any(|&f| f == 77));
     }
 
     #[test]

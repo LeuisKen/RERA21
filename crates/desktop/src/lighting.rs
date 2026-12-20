@@ -56,7 +56,25 @@ impl<'a> FrameLight<'a> {
         diffuse(base, z, mode, extra, local)
     }
 
+    /// The world animation palette has 53 brightness rows. It samples the
+    /// surface light level without inheriting the ground palette's RGB tint.
+    pub(crate) fn animation_gain(&self, (x, y, z): (i32, i32, u8)) -> u32 {
+        let Some(s) = self.state else { return 4096 };
+        let field = self.field.map_or(0, |(session, _, max, power)| {
+            (u32::from(session.radiation_at(x, y).min(max)) * u32::from(power)
+                / u32::from(max.max(1))) as i32
+        });
+        let level = s.ambient.saturating_sub(s.ground)
+            .saturating_add(s.level.saturating_mul(i32::from(z)))
+            .saturating_add(field);
+        palette_gain(level)
+    }
+
     pub(crate) fn body(&self, land: &Terrain, unit: &UnitDto, flash: u8) -> BodyLight {
+        self.body_in_shade(land, unit, flash, false)
+    }
+
+    pub(crate) fn body_in_shade(&self, land: &Terrain, unit: &UnitDto, flash: u8, shade: bool) -> BodyLight {
         let Some(s) = self.state else {
             return [4096 + u32::from(flash) * 16; 3].into();
         };
@@ -73,7 +91,7 @@ impl<'a> FrameLight<'a> {
         let dose = self.field.map_or(0.0, |(session, _, max, power)| {
             fraction(session.radiation_at(unit.x, unit.y), max) * f32::from(power) * 0.001
         });
-        BodyLight::sample(s, z, extra, dose, flash)
+        BodyLight::sample(s, z, extra.saturating_sub(if shade { 500 } else { 0 }), dose, flash)
     }
 }
 
@@ -135,6 +153,12 @@ impl BodyLight {
     }
 }
 
+fn palette_gain(level: i32) -> u32 {
+    let intensity = ((level.clamp(0, 2000) as u32 * 261) >> 11).min(254);
+    let row = intensity * 52 / 254;
+    row * 4096 / 26
+}
+
 fn q12(v: f32) -> u32 {
     (v * 4096.0).round().clamp(0.0, 65535.0) as u32
 }
@@ -176,6 +200,19 @@ fn diffuse(
 mod tests {
     use super::*;
     use crate::canvas::{Canvas, Image};
+
+    #[test]
+    fn animation_uses_the_surface_row_without_terrain_hue() {
+        let light = FrameLight {
+            state: Some(SceneLight { ambient: 800, level: 28, tint: [1000,1000,680], ..white() }),
+            ..FrameLight::default()
+        };
+        assert_eq!(light.animation_gain((0, 0, 2)), 22 * 4096 / 26);
+        assert_eq!(palette_gain(1000), 4096);
+        assert_eq!(palette_gain(500), 12 * 4096 / 26);
+        assert_eq!(palette_gain(-1), 0);
+        assert_eq!(palette_gain(2001), 8192);
+    }
 
     fn white() -> SceneLight {
         SceneLight {

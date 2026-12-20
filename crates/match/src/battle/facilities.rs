@@ -51,6 +51,7 @@ struct TypeBonus {
 #[derive(Clone, Copy, Debug, Default)]
 struct FacilityMarks {
     repairable: bool,
+    too_big_to_fit_under_bridge: bool,
     spyable: bool,
     hospital: bool,
     grinding: bool,
@@ -1055,6 +1056,7 @@ fn ingest_mobile_list(
 
 fn apply_marks_to_quarters(q: &mut Quarters, marks: FacilityMarks) {
     q.repairable = marks.repairable;
+    q.too_big_to_fit_under_bridge = marks.too_big_to_fit_under_bridge;
     q.spyable = marks.spyable;
     q.hospital = marks.hospital;
     q.grinding = marks.grinding;
@@ -1099,6 +1101,9 @@ fn parse_facility_marks_indexed(
     for (k, v) in entries {
         if eq_key(k, "Repairable") {
             m.repairable = parse_bool(v, false);
+            m.any = true;
+        } else if eq_key(k, "TooBigToFitUnderBridge") {
+            m.too_big_to_fit_under_bridge = parse_bool(v, false);
             m.any = true;
         } else if eq_key(k, "Spyable") {
             m.spyable = parse_bool(v, false);
@@ -2579,6 +2584,30 @@ mod tests {
         b.tick(); // 6 due
         let _ = fac.tick(&mut b, &meta);
         assert_eq!(hp_of(&b, 4), 45, "reused id heals as MTNK after prune");
+    }
+
+    #[test]
+    fn bridge_facilities_bind_by_rule_not_type_name() {
+        let mut sections: Sections = BTreeMap::new();
+        sections.insert("BuildingTypes".into(), vec![("0".into(), "POST".into())]);
+        sections.insert("POST".into(), vec![("Repairable".into(), "yes".into())]);
+        sections.insert("VehicleTypes".into(), vec![("0".into(), "SHIP".into())]);
+        sections.insert("SHIP".into(), vec![("TooBigToFitUnderBridge".into(), "true".into())]);
+        let mut b = open_battle(vec![
+            Unit { id: 1, side: SIDE_PLAYER, x: 1, y: 1, hp: 800, kind: KIND_BASE },
+            Unit { id: 2, side: SIDE_PLAYER, x: 2, y: 1, hp: 200, kind: KIND_TANK },
+        ]);
+        let mut meta = HashMap::new();
+        // The initial type binding has already parsed the hut rule.
+        assert!(b.configure_quarters(1, Quarters {
+            bridge_repair_hut: true, ..Default::default()
+        }));
+        insert_meta(&mut meta, 1, "POST");
+        insert_meta(&mut meta, 2, "SHIP");
+        let mut fac = Facilities::new(Some(&sections), &b, &meta);
+        fac.bind_quarters(&mut b, &meta);
+        assert!(b.quarters(1).unwrap().bridge_repair_hut);
+        assert!(b.quarters(2).unwrap().too_big_to_fit_under_bridge);
     }
 
     #[test]

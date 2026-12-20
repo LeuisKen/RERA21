@@ -1,5 +1,5 @@
 //! Projected vehicle parts. Angles remain at their original precision.
-use super::{rasterize_vxl, CachedSprite, Image, Palette, VxlPart, MAX_CANVAS};
+use super::{rasterize_vxl, CachedSprite, Image, VoxelPalette, VxlPart, MAX_CANVAS};
 use std::{
     collections::{HashMap, VecDeque},
     rc::Rc,
@@ -32,6 +32,8 @@ pub(super) struct Plane {
     pub(super) rgba: Vec<u8>,
     pub(super) material: Vec<u8>,
     pub(super) depth: Vec<f32>,
+    pub(super) model_top: i32,
+    pub(super) model_bottom: Option<i32>,
 }
 
 impl Plane {
@@ -42,7 +44,9 @@ impl Plane {
     }
 
     pub(super) fn sprite(self) -> CachedSprite {
-        let image = Image::new(self.w, self.h, self.rgba).with_normals(self.material);
+        let mut image = Image::new(self.w, self.h, self.rgba).with_normals(self.material);
+        image.model_bottom = self.model_bottom;
+        image.model_top = self.model_top;
         let bytes = image.storage_bytes();
         CachedSprite {
             image,
@@ -97,7 +101,9 @@ impl Plane {
                 material[j] = top.material[i];
             }
         }
-        let image = Image::new(w, h, rgba).with_normals(material);
+        let mut image = Image::new(w, h, rgba).with_normals(material);
+        image.model_top = self.model_top.min(top.model_top);
+        image.model_bottom = self.model_bottom.max(top.model_bottom);
         let bytes = image.storage_bytes();
         Some(CachedSprite {
             image,
@@ -114,7 +120,7 @@ impl Layers {
         self.entries.len()
     }
 
-    fn project(&mut self, key: Key, parts: &[VxlPart], pal: &Palette) -> Option<Rc<Plane>> {
+    fn project(&mut self, key: Key, parts: &[VxlPart], pal: VoxelPalette<'_>) -> Option<Rc<Plane>> {
         if let Some(hit) = self.entries.get(&key) {
             return Some(Rc::clone(hit));
         }
@@ -143,7 +149,7 @@ impl Layers {
         &mut self,
         stem: &str,
         parts: &[VxlPart],
-        pal: &Palette,
+        pal: VoxelPalette<'_>,
         team: [u8; 3],
         angles: (f32, f32),
         frame: usize,

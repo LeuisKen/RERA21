@@ -1226,6 +1226,7 @@ mod tests {
             faction: 0,
             speed: 6,
             direct: false,
+            offscreen: false,
             frames: None,
             snapshot: None,
             script: None,

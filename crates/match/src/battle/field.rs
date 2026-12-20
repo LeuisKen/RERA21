@@ -100,6 +100,7 @@ pub struct FieldHost {
     crates_appear: bool,
     /// MpDialog / map rule: bridge collapse enabled (session may gate damage).
     bridge_destruction: bool,
+    bridge_strength: u16,
     /// Resolved mineral growth pulse interval (Riparius / GrowthRate / 300).
     mineral_pulse: u32,
     grant_buf: Vec<CrateGrant>,
@@ -145,6 +146,7 @@ impl FieldHost {
             bound: true,
             crates_appear,
             bridge_destruction,
+            bridge_strength: rules.map_or(1000, |r| r.general.combat.bridge_strength),
             mineral_pulse,
             grant_buf: Vec::new(),
             gas_buf: Vec::new(),
@@ -164,9 +166,10 @@ impl FieldHost {
         if !self.bound {
             return;
         }
+        battle.configure_bridge_damage(self.bridge_destruction, self.bridge_strength);
+        battle.field_seed_bridges(overlays, self.bridge_strength);
         for &(x, y, id, value) in overlays {
             if is_bridge_overlay(id) {
-                let _ = battle.field_add_bridge(x, y, id, 1000);
                 continue;
             }
             let wall_hp = if is_wall_overlay(id) { 100 } else { 0 };

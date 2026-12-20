@@ -32,6 +32,17 @@ const GUNNER_RESERVE: usize = 16;
 /// Baseline derives duration from SHP + Rate; 15 ticks ≈ 1s at 15 Hz.
 const MUTATION_ANIM_TICKS: u32 = 15;
 
+impl super::BattleSession {
+    /// A placed sentry's current idle sequence and simulation age. Slot zero
+    /// means Ready; None leaves other infantry on their own animation path.
+    pub fn sentry_idle(&self, id: u32) -> Option<(u8, u32)> {
+        let battle = self.battle.as_ref()?;
+        let action = battle.sentry_idle(id)?;
+        let unit = super::unit_by_sorted_id(battle.units(), id)?;
+        super::unit_visible(unit, self.vision.as_ref(), battle).then_some(action)
+    }
+}
+
 /// Per-session ability binder.
 #[derive(Default)]
 pub(super) struct SessionAbilities {
@@ -96,6 +107,26 @@ impl SessionAbilities {
         };
         if let Some(rules) = rules {
             session.ingest_rules(rules);
+            battle.set_rotor_hunt_ticks(rules.general.hunt_ticks);
+            battle.set_infantry_attack_ticks(rules.general.attack_ticks);
+            let cfg = &rules.general.prism;
+            let support = rules.get(&cfg.type_id).and_then(|tower| {
+                let secondary = tower.secondary.as_ref()?;
+                let secondary_laser = secondary.ballistics.laser_id.checked_sub(1)?;
+                let profile = rules.weapons.lasers.get(secondary_laser as usize)?;
+                Some(rera21_sim::battle::PrismSupport {
+                    type_key: *session.type_keys.get(&tower.index)?,
+                    fire_up: cfg.fire_up,
+                    animated_fire: cfg.animated_fire,
+                    range_256: secondary.range_256.max(0) as u32,
+                    height: cfg.support_height,
+                    max: cfg.support_max,
+                    modifier_1000: cfg.support_modifier_1000,
+                    duration: cfg.support_duration.unwrap_or(profile.duration),
+                    delay: cfg.support_delay.unwrap_or(secondary.rof),
+                })
+            });
+            battle.set_laser_profiles(&rules.weapons.lasers, support);
             session.apply_combat_damage(battle, rules);
             session.apply_mutation_animation(battle, rules);
             session.apply_open_topped_combat(battle, rules);
@@ -162,6 +193,34 @@ impl SessionAbilities {
         let bind = self.make_bind(rules, techno, &profile, side);
         if !battle.configure_abilities(id, bind) {
             return false;
+        }
+        if techno.kind == KIND_INFANTRY && techno.jumpjet.is_some() {
+            battle.configure_sentry_idle(id, rules.general.audio_visual.idle_period_q16);
+        }
+        if techno.turret.is_some() {
+            battle.configure_turret_dwell(id, rules.general.guard_area_targeting_delay);
+        }
+        if techno.kind == KIND_BASE && profile.helipad {
+            battle.configure_airfield(id, techno.index, profile.unit_reload, &profile.docking_offsets);
+            if (profile.unit_reload || profile.unit_repair) && techno.primary.is_none() {
+                battle.set_airport_inspection(id, rules.general.guard_ground_ticks, profile.unit_repair);
+            }
+        } else if techno.mobility == rera21_sim::battle::MOBILITY_FLY && techno.jumpjet.is_none()
+            && (profile.airport_bound || rules.is_pad_aircraft(type_id))
+        {
+            let rule = rera21_sim::battle::FixedWingProfile {
+                speed: techno.speed,
+                turn_step32: profile.aircraft_turn_step32,
+                flight_level: rules.flight_level_of(techno),
+                ammo: profile.ammo,
+                initial_ammo: profile.initial_ammo,
+                reload_ticks: profile.aircraft_reload_ticks,
+                attack_rate_ticks: profile.aircraft_attack_rate_ticks,
+                slowdown_distance: profile.aircraft_slowdown_distance,
+            };
+            if !battle.configure_fixed_wing(id, rule, rules.dock_allow_list(type_id)) {
+                return false;
+            }
         }
         self.bind_transport_loadout(battle, rules, techno, &profile, id);
         true
@@ -441,10 +500,7 @@ impl SessionAbilities {
         );
         let cost = techno.cost;
         let initial_level = initial_veteran_level(rules, techno, profile);
-        let prism = rules.general.prism.type_id.as_str();
-        let overpower = techno.kind == KIND_BASE
-            && !prism.is_empty()
-            && eq_type(techno.id.as_str(), prism);
+        let overpower = techno.kind == KIND_BASE && profile.overpowerable;
         let mut bind = UnitAbilityBind {
             cost,
             purchase: rules.soylent_or_cost(techno),
@@ -1060,15 +1116,20 @@ mod tests {
         let enemy_hp = |b: &Battle| b.units().iter().find(|u| u.id == 9).map(|u| u.hp).unwrap();
         let before_mg = enemy_hp(&battle);
         battle.attack(&[3], 9);
-        let mut mg_hit = false;
+        // A launch and its contact can be separated by another round.
+        // Check the firer's own damage, independent of other attackers.
+        let mut mg_launched = false;
+        let mut mg_hit = None;
         for _ in 0..48 {
             battle.tick();
-            if battle.shots().iter().any(|s| s.from == 3) {
-                mg_hit = true;
+            mg_launched |= battle.shots().iter().any(|s| s.from == 3 && s.to == 9);
+            if let Some(hit) = battle.combat_wounds().iter().find(|w| w.3 == 3 && w.0 == 9) {
+                mg_hit = Some(hit.5);
                 break;
             }
         }
-        assert!(mg_hit, "IFV with boarded GI must fire");
+        assert!(mg_launched);
+        assert_eq!(mg_hit, Some(25));
         let after_mg = enemy_hp(&battle);
         assert!(
             before_mg - after_mg >= 20,
@@ -1081,15 +1142,20 @@ mod tests {
         assert_eq!(battle.veteran_level(5), Some(VeteranLevel::Elite));
         let before_elite = enemy_hp(&battle);
         battle.attack(&[5], 9);
-        let mut elite_hit = false;
+        // A launch and its contact can be separated by another round.
+        // Check the firer's own damage, independent of other attackers.
+        let mut elite_launched = false;
+        let mut elite_hit = None;
         for _ in 0..48 {
             battle.tick();
-            if battle.shots().iter().any(|s| s.from == 5) {
-                elite_hit = true;
+            elite_launched |= battle.shots().iter().any(|s| s.from == 5 && s.to == 9);
+            if let Some(hit) = battle.combat_wounds().iter().find(|w| w.3 == 5 && w.0 == 9) {
+                elite_hit = Some(hit.5);
                 break;
             }
         }
-        assert!(elite_hit, "elite-armed tank must fire");
+        assert!(elite_launched);
+        assert_eq!(elite_hit, Some(55));
         let after_elite = enemy_hp(&battle);
         assert!(
             before_elite - after_elite >= 50,

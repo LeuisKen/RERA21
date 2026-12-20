@@ -292,6 +292,7 @@ impl Battle {
         self.field.radiation.forget_unit(id);
         self.field.crates.forget_unit(id);
         self.forget_burst_tail(id);
+        self.airfield.forget(id);
     }
 
     /// Replace ambient-change globals (rate/step in milliscale).
@@ -434,18 +435,85 @@ impl Battle {
 
     // --- Smudges ------------------------------------------------------------
 
+    /// Resolve a mixed scorch/crater animation once, before looking at the
+    /// ground or at the number of usable art variants.
+    pub fn field_mark_is_burn(&mut self, scorch: bool, crater: bool) -> bool {
+        const HIGHEST: u32 = i32::MAX as u32 - 1;
+        scorch && (!crater || self.scenario_rng.range(0..=HIGHEST) <= HIGHEST / 2)
+    }
+
+    /// Only the filtered, placeable list participates in the scenario draw.
+    /// Empty and single-entry lists leave the next combat roll untouched.
+    pub fn field_choose_mark(&mut self, candidates: &[FieldSmudge]) -> Option<FieldSmudge> {
+        let last = u32::try_from(candidates.len().checked_sub(1)?).ok()?;
+        Some(candidates[self.scenario_rng.range(0..=last) as usize])
+    }
+
     pub fn field_add_smudge(&mut self, smudge: FieldSmudge) -> bool {
-        if !self.in_bounds(i32::from(smudge.x), i32::from(smudge.y)) {
+        let cells = |m: FieldSmudge| {
+            (0..i16::from(m.height)).flat_map(move |dy| {
+                (0..i16::from(m.width)).map(move |dx| (m.x.saturating_add(dx), m.y.saturating_add(dy)))
+            })
+        };
+        if smudge.width == 0 || smudge.height == 0 ||
+            !self.in_bounds(i32::from(smudge.x), i32::from(smudge.y)) ||
+            !self.in_bounds(i32::from(smudge.x) + i32::from(smudge.width) - 1,
+                i32::from(smudge.y) + i32::from(smudge.height) - 1) {
             return false;
         }
         let key = (smudge.x, smudge.y);
-        if let Some(&i) = self.field.smudge_at.get(&key) {
+        let existing = self.field.smudge_at.get(&key).copied();
+        if cells(smudge).any(|cell| self.field.smudge_at.get(&cell).is_some_and(|&i| Some(i) != existing)) {
+            return false;
+        }
+        let i = if let Some(i) = existing {
+            let old = self.field.smudges[i];
+            if (old.x, old.y) != key { return false; }
+            for cell in cells(old) {
+                self.field.smudge_at.remove(&cell);
+            }
             self.field.smudges[i] = smudge;
+            i
         } else {
-            self.field.smudge_at.insert(key, self.field.smudges.len());
             self.field.smudges.push(smudge);
+            self.field.smudges.len() - 1
+        };
+        for cell in cells(smudge) {
+            self.field.smudge_at.insert(cell, i);
         }
         true
+    }
+
+    /// A contact may add a mark only to bare ground. An existing mark and
+    /// any multi-cell extension have equal priority over a later explosion.
+    pub fn field_can_place_mark(&mut self, mark: FieldSmudge) -> bool {
+        if !(mark.crater || mark.burn) || mark.width == 0 || mark.height == 0 {
+            return false;
+        }
+        self.ensure_occupancy();
+        for dy in 0..mark.height {
+            for dx in 0..mark.width {
+                let x = i32::from(mark.x) + i32::from(dx);
+                let y = i32::from(mark.y) + i32::from(dy);
+                if !self.in_bounds(x, y)
+                    || self.field.overlay_blocks_crate(x, y)
+                    || self.field.smudge_at.contains_key(&(x as i16, y as i16))
+                {
+                    return false;
+                }
+                let mut ids = core::mem::take(&mut self.field.cell_scratch);
+                self.collect_ground_at_cell(x, y, &mut ids);
+                let blocked = ids.iter().any(|&id| self.index_of(id).is_some_and(|i|
+                    self.units[i].kind == super::KIND_BASE && self.units[i].hp > 0));
+                self.field.cell_scratch = ids;
+                if blocked { return false; }
+            }
+        }
+        true
+    }
+
+    pub fn field_place_mark(&mut self, mark: FieldSmudge) -> bool {
+        self.field_can_place_mark(mark) && self.field_add_smudge(mark)
     }
 
     /// Spawn a crater/burn smudge from an animation effect.
@@ -857,6 +925,28 @@ mod tests {
     use alloc::vec;
 
     #[test]
+    fn marks_share_the_scenario_stream_and_only_draw_for_real_choices() {
+        let mut battle = Battle::new(4, 1, vec![], vec![false; 4]);
+        let mut expected = battle.scenario_rng.clone();
+        let mark = FieldSmudge {
+            x: 0, y: 0, kind: 1, width: 1, height: 1, crater: true, burn: false,
+        };
+        assert!(!battle.field_mark_is_burn(false, true));
+        assert!(battle.field_mark_is_burn(true, false));
+        assert_eq!(battle.field_choose_mark(&[]), None);
+        assert_eq!(battle.field_choose_mark(&[mark]), Some(mark));
+        assert_eq!(battle.scenario_rng, expected);
+        let candidates = [mark, FieldSmudge { kind: 2, ..mark }, FieldSmudge { kind: 3, ..mark }];
+        for _ in 0..12 {
+            let roll = expected.range(0..=2_147_483_646);
+            assert_eq!(battle.field_mark_is_burn(true, true), roll < 1_073_741_824);
+            let index = expected.range(0..=2);
+            assert_eq!(battle.field_choose_mark(&candidates), Some(candidates[index as usize]));
+            assert_eq!(battle.scenario_rng, expected);
+        }
+    }
+
+    #[test]
     fn large_surface_keeps_all_cells_and_reindexes_after_swap_and_clear() {
         let mut b = Battle::new(128, 64, vec![], vec![false; 8192]);
         for n in 0..5000 {
@@ -883,6 +973,12 @@ mod tests {
         b.field_clear_smudges();
         assert!(b.field_add_smudge(smudge));
         assert_eq!(b.field_smudges(), &[smudge]);
+        let wide = FieldSmudge { x: 15, y: 50, width: 2, height: 2, ..smudge };
+        assert!(b.field_place_mark(wide));
+        let inside = FieldSmudge { x: 16, y: 51, ..smudge };
+        assert!(!b.field_place_mark(inside));
+        b.field_clear_smudges();
+        assert!(b.field_place_mark(inside));
     }
 
     #[test]

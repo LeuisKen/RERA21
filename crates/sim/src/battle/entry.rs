@@ -361,7 +361,7 @@ impl Battle {
         if u.hp <= 0 || u.kind == KIND_BASE {
             return false;
         }
-        if self.agents[ui].mobility == MOBILITY_FLY {
+        if self.agents[ui].mobility == MOBILITY_FLY || self.agents[ui].motion.bridge_fall != 0 {
             return false;
         }
         if self.is_controlled(u.id) || self.is_carried(u.id) {

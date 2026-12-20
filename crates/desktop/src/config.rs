@@ -300,6 +300,7 @@ pub struct Config {
     pub faction: u8,
     pub speed: u32,
     pub direct: bool,
+    pub offscreen: bool,
     pub frames: Option<u32>,
     pub snapshot: Option<PathBuf>,
     pub script: Option<PathBuf>,
@@ -341,6 +342,7 @@ fn parse_from(
     let mut faction = DEFAULT_FACTION;
     let mut speed = DEFAULT_SPEED;
     let mut direct = false;
+    let mut offscreen = false;
     let mut frames = None;
     let mut snapshot = None;
     let mut script = None;
@@ -409,6 +411,7 @@ fn parse_from(
             flag if flag.starts_with("--faction=") => {
                 faction = parse_faction(&flag["--faction=".len()..])?;
             }
+            "--offscreen" => offscreen = true,
             "--frames" => {
                 i += 1;
                 let value = args
@@ -462,6 +465,9 @@ fn parse_from(
         i += 1;
     }
 
+    if offscreen && frames.unwrap_or(0) == 0 {
+        return Err("--offscreen requires a positive --frames count".into());
+    }
     let roots = resolve_roots(&assets, assets_env)?;
     let max_faction = max_faction_for_profile(&profile);
     if faction > max_faction {
@@ -481,6 +487,7 @@ fn parse_from(
         faction,
         speed,
         direct,
+        offscreen,
         frames,
         snapshot,
         script,
@@ -614,6 +621,7 @@ Options:
   --speed N             Playback gear 0..{MAX_SPEED} (default: {DEFAULT_SPEED})
   --faction N           Player side 0..1 (ra2) or 0..2 (yuri); default {DEFAULT_FACTION}
   --frames N            Exit after N presented frames
+  --offscreen           Draw without a window, one simulation step per frame (requires --frames)
   --snapshot PATH       Write a PNG snapshot path when frames complete
   --script PATH         Optional scripted input path
   --seed N              Match seed (interactive: fresh per start; --frames: map CRC)
@@ -647,6 +655,18 @@ mod tests {
     }
 
     #[test]
+    fn offscreen_capture_must_be_bounded() {
+        let root = temp_dir("offscreen");
+        for flags in [&["--offscreen"][..], &["--frames=0", "--offscreen"]] {
+            assert!(parse_from(args(flags), Some(root.clone().into_os_string())).is_err());
+        }
+        let cfg = parse_from(args(&["--offscreen", "--frames", "3"]), Some(root.into_os_string()))
+            .unwrap();
+        assert!(cfg.offscreen);
+        assert_eq!(cfg.frames, Some(3));
+    }
+
+    #[test]
     fn defaults_with_explicit_assets() {
         let root = temp_dir("defaults");
         let cfg = parse_from(args(&["--assets", root.to_str().unwrap()]), None).unwrap();
@@ -656,6 +676,7 @@ mod tests {
         assert_eq!(cfg.map, "XMP29U2.map");
         assert!(!cfg.campaign);
         assert!(!cfg.direct);
+        assert!(!cfg.offscreen);
         assert_eq!(cfg.faction, 0);
         assert_eq!(cfg.speed, 6);
         assert_eq!(cfg.frames, None);

@@ -40,11 +40,13 @@
 //! match `facilities`; call [`Battle::heal_mobile`] from there as today.
 
 mod mutation;
+mod prism;
 mod repair;
 mod stealth;
 mod veterancy;
 
 use alloc::vec::Vec;
+pub use prism::{LaserProfile, LaserSplit, LaserTrace, PrismSupport};
 
 use super::{
     Ballistics, Battle, KIND_BASE, KIND_INFANTRY, KIND_TANK, Order, SIDE_NEUTRAL, WeaponSpec,
@@ -319,6 +321,12 @@ impl Default for UnitAbility {
 /// Contiguous ability tables owned by [`Battle`].
 #[derive(Default)]
 pub(super) struct Abilities {
+    pub(super) lasers: Vec<LaserProfile>,
+    prism_support: Option<PrismSupport>,
+    prism_charges: alloc::collections::BTreeMap<u32, prism::Charge>,
+    prism_links: alloc::collections::BTreeMap<u32, u32>,
+    prism_heads: Vec<prism::Head>,
+    prism_candidates: Vec<(i64, u32, usize)>,
     pub rows: Vec<UnitAbility>,
     pub globals: AbilityGlobals,
     pub centers: Vec<PowerCenter>,

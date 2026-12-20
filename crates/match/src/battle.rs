@@ -1,5 +1,6 @@
 //! Per-instance battle command surface. JSON DTOs stay outside `rera21_sim`.
 mod abilities;
+pub(crate) mod houses;
 mod actions;
 mod bindings;
 mod deploy;
@@ -9,6 +10,10 @@ mod factory;
 mod feedback;
 mod field;
 mod environment;
+mod smudges;
+pub use smudges::{GroundMarks, GroundEffect, loss_seed};
+pub use rera21_sim::battle::FieldSmudge;
+pub use rera21_sim::combat::debris;
 pub use environment::SceneLight;
 mod harvest;
 mod opening;
@@ -54,7 +59,9 @@ pub use opening::{
     plan_opening_at, reorder_starts_farthest,
 };
 pub use settlement::{ExitKind, LifeEvent};
-pub use rera21_sim::battle::{CombatVisual, CombatVisualKind, InfantryStance, OrderTarget};
+pub use rera21_sim::map::terrain::ramp_rise;
+pub use rera21_sim::battle::Ballistics;
+pub use rera21_sim::battle::{BridgePiece, MissileSample, RoundHold, WakeSample, GunMount, CombatVisual, CombatVisualKind, InfantryFall, InfantryStance, OrderTarget};
 /// Deterministic draw used by openings and local country fills.
 pub use rera21_sim::time::random::Random;
 
@@ -127,6 +134,9 @@ pub struct UnitDto {
     /// Snapshot-only: start payloads cannot drive motion or visuals.
     #[serde(default, skip_serializing_if = "is_zero_u16", rename = "strideAge")]
     pub stride_age: u16,
+    /// Flight height above the local surface, in leptons. Snapshot only.
+    #[serde(default, skip_serializing_if = "is_zero_u32", rename = "airHeight")]
+    pub air_height: u32,
     /// Mission flash overlay end tick (actions 104 / 131); omitted when 0.
     #[serde(default, skip_serializing_if = "is_zero_u32", rename = "flashUntil")]
     pub flash_until: u32,
@@ -158,8 +168,23 @@ pub struct MinerView {
     pub unloading:bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, Serialize, PartialEq, Eq)]
+pub struct LaserDto {
+    pub duration: u16,
+    pub house: Option<u8>,
+    pub width: u8,
+    pub support_height: Option<u16>,
+    pub reflected: bool,
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct ShotDto {
+    /// Discrete launch velocity in map X, map Y, height and downward gravity.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub arc: Option<[i32; 4]>,
+    /// Guided launch or physical contact point relative to the centre of cell (0,0).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub projectile_position: Option<[i32; 3]>,
     pub from: u32,
     pub to: u32,
     pub x: i32,
@@ -168,7 +193,8 @@ pub struct ShotDto {
     pub ty: i32,
     /// Fire or impact tick for this event.
     pub tick: u32,
-    /// Flight duration in ticks at fire time (0 for instant).
+    /// Predicted ticks at launch, actual ticks on impact. Guidance can change
+    /// the duration in flight. Zero is an immediate contact.
     pub flight: u16,
     /// 0 instant, 1 arcing, 2 homing.
     pub style: u8,
@@ -177,7 +203,13 @@ pub struct ShotDto {
     /// Local flash size (1..=63), emitted once at detonation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub impact_light: Option<u8>,
-    /// Weapon-slot `IsRadBeam` RGB; omitted from JSON when `None`.
+    /// Match-local animation timer, kept off the network and replay formats.
+    #[serde(skip)]
+    pub animation_id: u64,
+    /// Laser metadata distinguishes straight optical pulses from radiation waves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub laser: Option<LaserDto>,
+    /// Authored beam RGB, before owner remap.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub beam: Option<[u8; 3]>,
     /// Fired weapon slot (`0` primary / `1` secondary) for presentation FLH.
@@ -191,6 +223,11 @@ pub struct ShotDto {
     pub source_lift: u8,
     #[serde(default, skip_serializing_if = "is_zero_u8")]
     pub target_lift: u8,
+    /// Flight height in leptons, separate from the surface height in terrain steps.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub source_air_height: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub target_air_height: u32,
 }
 
 /// One carrier's limbo passengers in a snapshot. Omitted entirely when empty.
@@ -352,6 +389,24 @@ pub struct StartRequest {
     /// Applied only when `campaign` is true.
     #[serde(default)]
     pub sleeping: Vec<u32>,
+    /// Explicit opening missions, keyed by final placement id.
+    #[serde(default)]
+    pub hunting: Vec<u32>,
+    #[serde(default)]
+    pub guarding: Vec<u32>,
+    /// Map infantry placement field, keyed by the final unit id.
+    #[serde(default, rename = "infantrySpots")]
+    pub infantry_spots: Vec<(u32, u8)>,
+    /// Native placement IDs whose surface is the authored bridge.
+    #[serde(skip)]
+    pub bridge_units: Vec<u32>,
+    /// Native map placements retain the original health fraction until
+    /// type Strength is resolved. Omitted for legacy baseline-HP requests.
+    #[serde(skip)]
+    pub map_health: HashMap<u32, u16>,
+    /// Final ids and raw facings in map object creation order.
+    #[serde(skip)]
+    pub placement_order: Vec<(u32, u8)>,
     /// Skirmish AI. Default false; only skirmish + rules + true starts it.
     #[serde(default, rename = "skirmishAi")]
     pub skirmish_ai: bool,
@@ -401,6 +456,12 @@ impl Default for StartRequest {
             owners: BTreeMap::new(),
             object_tags: BTreeMap::new(),
             sleeping: Vec::new(),
+            hunting: Vec::new(),
+            guarding: Vec::new(),
+            infantry_spots: Vec::new(),
+            bridge_units: Vec::new(),
+            map_health: HashMap::new(),
+            placement_order: Vec::new(),
             skirmish_ai: false,
             difficulty: default_start_difficulty(),
             foundations: BTreeMap::new(),
@@ -429,6 +490,10 @@ pub struct NativeOpening<'a> {
     pub facings: &'a HashMap<u32, u8>,
     /// Theater terrain bytes (row-major); empty → Clear land until overlays stamp.
     pub terrain: Vec<u8>,
+    /// Sparse non-flat TMP shapes in map coordinates.
+    pub ramps: Vec<(i32, i32, u8)>,
+    /// Terrain objects with ground occupation, independent of the surface and deck.
+    pub terrain_objects: Vec<(i32, i32, u8)>,
     /// Authored overlays `(x, y, id, value)` for walls / bridges / ore marks.
     pub overlays: Vec<(i32, i32, u16, u8)>,
     /// Authored smudges `(x, y, kind, w, h, crater, burn)`.
@@ -517,7 +582,11 @@ struct UnitMeta {
 /// One live battle per match instance. Failed `start` keeps the previous fight.
 pub struct BattleSession {
     battle: Option<Battle>,
-    visuals: Vec<(CombatVisual, Option<String>)>,
+    visuals: Vec<(CombatVisual, Option<String>, Option<debris::Loss>)>,
+    missile_samples: Vec<MissileSample>,
+    round_holds: Vec<RoundHold>,
+    wake_samples: Vec<WakeSample>,
+    ground_marks: GroundMarks,
     /// Profile economy flag retained for every snapshot after a successful start.
     stock: bool,
     width: i32,
@@ -533,6 +602,7 @@ pub struct BattleSession {
     /// Skirmish AI controllers ordered by side; empty when disabled, campaign, or no rules.
     opponents: Vec<opponent::Opponent>,
     vision: Option<VisionState>,
+    screen_sight: Option<ScreenSight>,
     /// Unit ids already passed to `Mission::register_owner`.
     registered_owners: HashSet<u32>,
     /// `Basic.Player` house name for side-0 defaults; campaign only.
@@ -588,6 +658,10 @@ impl Default for BattleSession {
         Self {
             battle: None,
             visuals: Vec::new(),
+            missile_samples: Vec::new(),
+            round_holds: Vec::new(),
+            wake_samples: Vec::new(),
+            ground_marks: GroundMarks::default(),
             stock: false,
             width: 0,
             height: 0,
@@ -600,6 +674,7 @@ impl Default for BattleSession {
             facilities: facilities::Facilities::default(),
             opponents: Vec::new(),
             vision: None,
+            screen_sight: None,
             registered_owners: HashSet::new(),
             player_house: None,
             wings: wings::Wings::default(),
@@ -881,12 +956,17 @@ impl BattleSession {
     /// unit fails [`unit_visible`] under the session shroud. Missing / non-turret
     /// units return `None`. Does not allocate or mutate session / DTO state.
     pub fn turret_yaw32(&self, id: u32) -> Option<u16> {
+        self.turret_pose(id).map(|(yaw, _)| yaw)
+    }
+
+    /// The rotation and age are exposed only for a visible mount.
+    pub fn turret_pose(&self, id: u32) -> Option<(u16, u32)> {
         let battle = self.battle.as_ref()?;
         let unit = unit_by_sorted_id(battle.units(), id)?;
         if !unit_visible(unit, self.vision.as_ref(), battle) {
             return None;
         }
-        battle.turret_yaw32(id)
+        battle.turret_pose(id)
     }
 
     pub fn miner_view(&self,id:u32)->Option<MinerView> {
@@ -929,6 +1009,66 @@ impl BattleSession {
         battle.drive_offsets_256(id)
     }
 
+    pub fn drive_samples(&self, id: u32) -> Option<([(i16, i16); 2], Option<[i32; 2]>)> {
+        let battle = self.battle.as_ref()?;
+        let unit = unit_by_sorted_id(battle.units(), id)?;
+        if !unit_visible(unit, self.vision.as_ref(), battle) {
+            return None;
+        }
+        battle.drive_samples(id)
+    }
+
+    /// Falling actors have left the deck but never occupy the aircraft layer.
+    pub fn visible_bridge_falls(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
+        self.battle.iter().flat_map(move |battle| {
+            battle.bridge_falls().filter_map(move |id| {
+                let u = unit_by_sorted_id(battle.units(), id)?;
+                unit_visible(u, self.vision.as_ref(), battle).then_some((id, battle.bridge_fall_height(id)?))
+            })
+        })
+    }
+
+    pub fn bridge_shadow_at(&self, x: i32, y: i32) -> bool {
+        self.battle.as_ref().is_some_and(|b| b.bridge_shadow_at(x,y))
+    }
+
+    /// Large composites use a separate depth gradient near an elevated
+    /// span. Query the drawn cell, since the simulation may reserve ahead.
+    pub fn split_bridge_model(&self, id: u32, x: i32, y: i32) -> bool {
+        let Some(battle) = self.battle.as_ref() else { return false };
+        if !battle.quarters(id).is_some_and(|q|q.too_big_to_fit_under_bridge) { return false; }
+        let Some(grid) = battle.terrain_grid() else { return false };
+        grid.get(x,y).is_some_and(|c| c.is_high_bridge()) ||
+            [(x,y-1,true),(x,y+1,true),(x-1,y,false),(x+1,y,false)].into_iter().any(|(cx,cy,along_x)| {
+                grid.get(cx,cy).is_some_and(|c|c.is_high_bridge() && c.bridge_along_x == Some(along_x))
+            })
+    }
+
+    pub fn surface_position(&self, id: u32) -> Option<([i32; 3], bool)> {
+        let battle = self.battle.as_ref()?;
+        let unit = unit_by_sorted_id(battle.units(), id)?;
+        if !unit_visible(unit, self.vision.as_ref(), battle) {
+            return None;
+        }
+        battle.surface_position(id)
+    }
+
+    /// Visible flight action and frame. Repeated drawing and picking are read-only.
+    pub fn flight_infantry_pose(&self, id: u32) -> Option<(bool, u32)> {
+        let battle = self.battle.as_ref()?;
+        let pose = battle.flight_infantry_pose(id)?;
+        let unit = unit_by_sorted_id(battle.units(), id)?;
+        unit_visible(unit, self.vision.as_ref(), battle).then_some(pose)
+    }
+
+    /// Body direction overriding a walking or idle infantry sprite.
+    pub fn infantry_body_yaw32(&self, id: u32) -> Option<u16> {
+        let battle = self.battle.as_ref()?;
+        let yaw = battle.infantry_body_yaw32(id)?;
+        let unit = unit_by_sorted_id(battle.units(), id)?;
+        unit_visible(unit, self.vision.as_ref(), battle).then_some(yaw)
+    }
+
     /// Absolute vehicle hull angle, including turns before the next movement step.
     pub fn body_yaw32(&self, id: u32) -> Option<u16> {
         let battle = self.battle.as_ref()?;
@@ -936,7 +1076,7 @@ impl BattleSession {
         if !unit_visible(unit, self.vision.as_ref(), battle) {
             return None;
         }
-        battle.body_yaw32(id)
+        battle.airframe_yaw32(id).or_else(|| battle.body_yaw32(id))
     }
 
     /// Scripted hull yaw in 1/32° when a ForceFacing turn actually changed facing.
@@ -973,6 +1113,14 @@ impl BattleSession {
     /// `None`. Display-only; not on the network request surface.
     pub fn factory_delivery(&self, id: u32) -> Option<(u32, u32)> {
         self.battle.as_ref()?.factory_delivery(id)
+    }
+
+    /// Windup animation age of a visible tower, including support weapons.
+    pub fn prism_charge_elapsed(&self, id: u32) -> Option<u32> {
+        let battle = self.battle.as_ref()?;
+        let age = battle.prism_charge_elapsed(id)?;
+        let unit = unit_by_sorted_id(battle.units(), id)?;
+        unit_visible(unit, self.vision.as_ref(), battle).then_some(age)
     }
 
     /// Elapsed sim ticks since the latest successful building-place delivery.
@@ -1030,6 +1178,15 @@ impl BattleSession {
             None => true,
             Some(vision) => vision.is_explored(x, y),
         }
+    }
+
+    pub fn bridge_overlay(&self, x: i32, y: i32) -> Option<(u16, u8, bool)> {
+        self.battle.as_ref()?.field_bridge_overlay(x, y)
+    }
+
+    pub fn bridge_height(&self, x: i32, y: i32) -> Option<u8> {
+        let cell = self.battle.as_ref()?.terrain_grid()?.get(x, y)?;
+        cell.bridge_land.map(|_| cell.bridge_elev)
     }
 
     /// Render the bridge deck only for a unit actually travelling on it.
@@ -1384,14 +1541,21 @@ impl BattleSession {
                 Ok(battle) => battle,
                 Err(code) => return BattleResponse::error(code),
             };
+        let campaign_houses = houses::initialize(&mut prepared, &req);
+        prepared.initialize_reports(&req.placement_order);
         if let Err(code) = apply_skirmish_teams(&mut prepared, &req.skirmish_seats) {
             return BattleResponse::error(code);
         }
         // Profile flag only — never infer from economy / filename / faction.
         prepared.set_strict_garrison(profile.module.strict_garrison);
         if let Some(rules) = &rules {
+            prepared.set_aircraft_pose_dir(rules.general.audio_visual.pose_dir);
             prepared.set_drive_stop_radius(rules.general.close_enough_256);
             prepared.set_cheer_cooldown(rules.general.cheer_cooldown);
+            prepared.set_passive_search(
+                rules.general.normal_targeting_delay,
+                rules.general.guard_aa_ticks,
+            );
         }
         prepared.enable_production(stock);
         if req.campaign {
@@ -1400,8 +1564,10 @@ impl BattleSession {
             prepared.scenario_sleep(&req.sleeping);
         }
 
-        configure_known_units(&mut prepared, rules.as_ref(), &unit_meta);
         apply_unit_mobility(&mut prepared, rules.as_ref(), &unit_meta);
+        // Bind VTOL controllers after initial layers are known. A clear surface
+        // permits grounded spawns, an occupied surface requires an air start.
+        configure_known_units(&mut prepared, rules.as_ref(), &unit_meta);
         if let Some(rules_ref) = rules.as_ref() {
             prepared.set_overload(rules_ref.overload);
         }
@@ -1511,12 +1677,15 @@ impl BattleSession {
         let mut pending_terrain: Vec<u8> = Vec::new();
         let mut pending_levels: Vec<u8> = Vec::new();
         let mut native_field_seed = false;
+        let aircraft_facings = opening.as_ref().map(|o| o.facings);
         if let Some(open) = opening {
             let NativeOpening {
                 playable,
                 ground_levels,
                 facings,
                 terrain,
+                ramps,
+                terrain_objects,
                 overlays,
                 smudges,
                 bridges,
@@ -1536,6 +1705,14 @@ impl BattleSession {
                 req.width,
                 req.height,
             );
+            if let Some(grid) = prepared.terrain_grid_mut() {
+                for (x,y,shape) in ramps {
+                    if let Some(cell) = grid.get_mut(x,y) { cell.ramp = shape; }
+                }
+                for (x, y, mask) in terrain_objects {
+                    grid.set_occupy_bits(x, y, mask);
+                }
+            }
         }
 
         // Support catalog before tick-0 effects so 129/132/133 can touch owned charges.
@@ -1600,9 +1777,59 @@ impl BattleSession {
                 &pending_bridges,
             );
         }
+        for &id in &req.bridge_units {
+            let rows = prepared.units();
+            let valid = rows.binary_search_by_key(&id, |unit| unit.id).ok().map(|i| &rows[i])
+                .filter(|unit| unit.kind != KIND_BASE)
+                .and_then(|unit| prepared.terrain_grid()?.get(unit.x, unit.y))
+                .is_some_and(|cell| cell.bridge_land.is_some());
+            if !valid || !prepared.set_loco_bridge(id, true) {
+                return BattleResponse::error("invalid_layout");
+            }
+        }
         session_bindings.rebind_roster(&mut prepared, rules.as_ref(), &unit_meta);
 
+        for &(id, facing) in &req.placement_order {
+            prepared.seed_airport_heading(id, facing);
+        }
+
+        // The airport controller is bound after foundations are reserved.
+        if let Some(facings) = aircraft_facings {
+            for (&id, &yaw) in facings {
+                if prepared.aircraft_offset_256(id).is_some() {
+                    let _ = prepared.seed_body_yaw(id, yaw);
+                }
+            }
+        }
+
+        if req.campaign && let Some(rules) = rules.as_ref() {
+            // Resolve the opening spot after binding flight profiles and
+            // surface occupancy, before any scenario order can cause lift.
+            for (id, spot) in req.infantry_spots {
+                prepared.seed_jumpjet_spot(id, spot);
+            }
+            // Initial orders need the real weapons and target layers, but must
+            // precede tick-zero scripts so explicit mission actions may override.
+            let hunters: Vec<_> = req.hunting.into_iter().filter(|&id| {
+                techno_for(&unit_meta, rules, id).is_some_and(|t| {
+                    !t.harvester && !rules.is_pad_aircraft(&t.id)
+                        && (t.mobility != MOBILITY_FLY || t.jumpjet.is_some())
+                })
+            }).collect();
+            prepared.scenario_hunt(&hunters);
+            // Ground guards already have their campaign AI. The player-side
+            // stationary flight patrol uses only local weapon-range acquisition.
+            for id in req.guarding {
+                if techno_for(&unit_meta, rules, id).is_some_and(|t| t.jumpjet.is_some() && !t.harvester) {
+                    prepared.scenario_jumpjet_guard(id);
+                } else {
+                    prepared.scenario_ground_guard(id, rules.general.guard_ground_ticks);
+                }
+            }
+        }
+
         if let Some(mission) = mission.as_mut() {
+            mission.houses = campaign_houses;
             // Campaign only: one script-RNG reset per mission load / replay.
             mission.set_script_seed(req.simulation_seed);
             seed_mission_owners(
@@ -1670,12 +1897,17 @@ impl BattleSession {
             }
         }
 
+        let mut screen_sight = req.shroud.then(|| ScreenSight::new(req.width, req.height,
+            req.rules.as_ref().and_then(|r| section_entry(r,"General","RevealByHeight"))
+                .is_none_or(|v| !matches!(v.split(';').next().unwrap_or("").trim().to_ascii_lowercase().as_str(),"no"|"false"|"0"))));
         let vision = if req.shroud {
             let mut vision = VisionState::new(req.width, req.height);
-            refresh_vision(&mut vision, &prepared, &unit_meta);
+            let mut sources = Vec::new();
+            collect_sight_sources(&prepared, &unit_meta, &mut sources, screen_sight.as_mut());
+            vision.refresh_from(&sources);
             // Scripted effects apply after live sight so reveal/hide can override.
             if let Some(mission) = mission.as_mut() {
-                apply_sight_effects(&mut vision, mission.drain_sight());
+                apply_sight_effects(&mut vision, screen_sight.as_mut(), &prepared, mission.drain_sight());
             }
             Some(vision)
         } else {
@@ -1711,7 +1943,11 @@ impl BattleSession {
         let allow_pause = profile.module.opening.allow_pause && !req.campaign;
 
         self.battle = Some(prepared);
+        self.ground_marks = GroundMarks::default();
         self.visuals.clear();
+        self.missile_samples.clear();
+        self.round_holds.clear();
+        self.wake_samples.clear();
         self.stock = stock;
         self.width = req.width;
         self.height = req.height;
@@ -1724,6 +1960,7 @@ impl BattleSession {
         self.facilities = facilities;
         self.opponents = opponents;
         self.vision = vision;
+        self.screen_sight = screen_sight;
         self.registered_owners = registered_owners;
         self.player_house = player_house;
         self.wings = wings::Wings::default();
@@ -1770,6 +2007,9 @@ impl BattleSession {
         // Bound presentation events even when the host does not consume them.
         drop(self.drain_doorway_births());
         self.visuals.clear();
+        self.missile_samples.clear();
+        self.round_holds.clear();
+        self.wake_samples.clear();
         // Locked at batch entry: drop selected for the whole step so unlock mid-batch
         // (action 47) cannot apply a selection injected while locked.
         let selected: &[u32] = if self.mission.as_ref().is_some_and(Mission::input_locked) {
@@ -1921,6 +2161,9 @@ impl BattleSession {
             }
             // Drain field grants + ability pulses once (no second field/ability tick).
             self.tick_session_bindings();
+            // Animation visits precede the houses' production decisions.
+            // Both consume the same deterministic scenario stream.
+            self.settle_ground_marks();
             // Ended this tick: skip mission + economy; keep this frame, stop the batch.
             // Later steps also no-op at the guard above (sim ticks stay frozen).
             if self.campaign_ended() {
@@ -1940,7 +2183,7 @@ impl BattleSession {
             // Live sight first; scripted drain_sight may reveal or re-cover afterward.
             self.refresh_session_vision();
             if let Some(vision) = self.vision.as_mut() {
-                apply_sight_effects(vision, sight);
+                apply_sight_effects(vision, self.screen_sight.as_mut(), self.battle.as_ref().unwrap(), sight);
             }
             // Accumulate after this tick's vision so shroud matches fire-time sight,
             // not a later re-cover in the same fast-forward batch.
@@ -1961,22 +2204,106 @@ impl BattleSession {
     /// Drain only the last step batch. Each event carries its original tick
     /// even when the client advances several ticks between presentations.
     pub fn drain_combat_visuals(&mut self) -> impl Iterator<Item = (CombatVisual, Option<String>)> + '_ {
+        self.visuals.drain(..).map(|(event, name, _)| (event, name))
+    }
+
+    pub fn drain_combat_effects(&mut self) -> impl Iterator<Item = (CombatVisual, Option<String>, Option<debris::Loss>)> + '_ {
         self.visuals.drain(..)
     }
 
+    pub fn configure_impact_timing(&mut self, lifetime: impl FnMut(&str) -> u32) {
+        if let (Some(battle), Some(rules)) = (&mut self.battle, &self.rules) {
+            battle.set_impact_timing(rules.weapons.impact_timing(lifetime));
+        }
+    }
+
+    pub fn configure_muzzle_timing(&mut self, lifetime: impl FnMut(&str) -> u32) {
+        if let (Some(battle), Some(rules)) = (&mut self.battle, &self.rules) {
+            battle.set_muzzle_timing(rules.weapons.muzzle_timing(lifetime));
+        }
+    }
+
+    pub fn set_infantry_blast_ticks(&mut self, ticks: u32) {
+        if let Some(battle) = &mut self.battle {
+            battle.set_infantry_blast_ticks(ticks);
+        }
+    }
+
+    pub fn impact_age(&self, id: u64) -> Option<u32> {
+        self.battle.as_ref()?.impact_age(id)
+    }
+
+    pub fn configure_vehicle_losses(&mut self, mut profile: impl FnMut(&str) -> debris::Profile) {
+        let (Some(battle), Some(rules)) = (&mut self.battle, &self.rules) else {
+            return;
+        };
+        let mut profiles = BTreeMap::new();
+        for unit in rules.iter().filter(|t| t.kind == rera21_sim::battle::KIND_TANK) {
+            let key = self.bindings.abilities.type_key_of(&unit.id);
+            if key != 0 {
+                profiles.insert(key, profile(&unit.id));
+            }
+        }
+        battle.set_loss_profiles(profiles);
+    }
+
+    /// Trail positions visible at their emission step.
+    pub fn drain_wakes(&mut self) -> impl Iterator<Item = WakeSample> + '_ {
+        self.wake_samples.drain(..)
+    }
+
+    /// Visible positions collected during the most recent batch of steps.
+    pub fn visible_missiles(&self) -> &[MissileSample] {
+        &self.missile_samples
+    }
+
+    /// Draw each combat step once, including the intermediate samples of a
+    /// batch. The event-time shroud is authoritative for each sample.
+    pub fn missile_samples(&mut self) -> &[MissileSample] {
+        self.round_samples().0
+    }
+
+    pub fn round_samples(&mut self) -> (&[MissileSample], &[RoundHold]) {
+        self.missile_samples.sort_unstable_by_key(|s| (s.key(), s.tick));
+        self.round_holds.sort_unstable_by_key(|s| (s.key(), s.tick));
+        (&self.missile_samples, &self.round_holds)
+    }
+
     fn collect_tick_fx(&mut self, shots: &mut Vec<ShotDto>, impacts: &mut Vec<ShotDto>) {
+        let mut losses = self.battle.as_mut().expect("session present").take_vehicle_losses();
         let battle = self.battle.as_ref().expect("session present");
         let vision = self.vision.as_ref();
+        battle.visit_wakes(|wake| {
+            let [x, y, _] = wake.position;
+            if vision.is_none_or(|v| {
+                v.is_explored((x + 128).div_euclid(256), (y + 128).div_euclid(256))
+                    && shroud_id_visible(wake.from, battle, v)
+            }) {
+                self.wake_samples.push(wake);
+            }
+        });
+        self.missile_samples.extend(battle.missile_samples().filter(|s| {
+            let x = s.position[0].saturating_add(128).div_euclid(256);
+            let y = s.position[1].saturating_add(128).div_euclid(256);
+            vision.is_none_or(|v| v.is_explored(x, y) && shroud_id_visible(s.from, battle, v))
+        }));
+        self.round_holds.extend(battle.round_holds().iter().copied().filter(|h| {
+            vision.is_none_or(|v| shroud_id_visible(h.from, battle, v))
+        }));
         for &event in battle.combat_visuals() {
             if vision.is_some_and(|v| !v.is_explored(event.x, event.y)) {
                 continue;
             }
             let name = match event.kind {
                 CombatVisualKind::ChargeBlast => self.charge_animation().map(str::to_owned),
-                CombatVisualKind::InfantryDeath(1 | 2) => self.unit_meta.get(&event.target).and_then(|m| m.type_id.clone()),
+                CombatVisualKind::InfantryDeath(1 | 2)
+                | CombatVisualKind::AirborneInfantryDeath(_)
+                | CombatVisualKind::VehicleDeath => {
+                    self.unit_meta.get(&event.target).and_then(|m| m.type_id.clone())
+                }
                 _ => None,
             };
-            self.visuals.push((event, name));
+            self.visuals.push((event, name, losses.remove(&event.target)));
         }
         let rules = self.rules.as_ref();
         append_visible_fx(shots, battle.shots(), battle, vision, rules, shroud_shot);
@@ -3126,6 +3453,7 @@ impl BattleSession {
             if touch_player {
                 if let Some(vision) = self.vision.as_mut() {
                     vision.apply_effect(SightEffect::Reset);
+                    if let Some(screen) = &mut self.screen_sight { screen.plane.apply_effect(SightEffect::Reset); }
                 }
             }
         }
@@ -3519,6 +3847,10 @@ impl BattleSession {
         if viewer == 0 {
             if let Some(vision) = self.vision.as_mut() {
                 vision.reveal_building(x, y, fw, fh, radius);
+                if let (Some(screen),Some(battle)) = (&mut self.screen_sight, &self.battle) {
+                    let dz = ground_sight_shift(battle, x, y);
+                    screen.plane.reveal_building(x-dz, y-dz, fw, fh, radius);
+                }
             }
         }
     }
@@ -3566,6 +3898,7 @@ impl BattleSession {
             if enable {
                 if let Some(vision) = self.vision.as_mut() {
                     vision.apply_effect(SightEffect::RevealAll);
+                    if let Some(screen) = &mut self.screen_sight { screen.plane.apply_effect(SightEffect::RevealAll); }
                 }
             }
         }
@@ -3788,6 +4121,7 @@ impl BattleSession {
             if touch_player {
                 if let Some(vision) = self.vision.as_mut() {
                     vision.apply_effect(SightEffect::RevealAll);
+                    if let Some(screen) = &mut self.screen_sight { screen.plane.apply_effect(SightEffect::RevealAll); }
                 }
             }
         }
@@ -3796,6 +4130,7 @@ impl BattleSession {
             if touch_player {
                 if let Some(vision) = self.vision.as_mut() {
                     vision.apply_effect(SightEffect::Reset);
+                    if let Some(screen) = &mut self.screen_sight { screen.plane.apply_effect(SightEffect::Reset); }
                 }
             }
         }
@@ -4138,12 +4473,19 @@ impl BattleSession {
         self.snapshot_shots(Vec::new(), Vec::new())
     }
 
+    /// Projected map for the native shroud. Rules, radar and target selection
+    /// retain the original ground coordinates and visibility revision.
+    pub fn projected_shroud(&self) -> Option<(u32, &[u8])> {
+        let layer = &self.screen_sight.as_ref()?.plane;
+        Some((layer.revision(), layer.explored_bytes()))
+    }
+
     fn refresh_session_vision(&mut self) {
         {
             let Some(battle) = self.battle.as_ref() else {
                 return;
             };
-            collect_sight_sources(battle, &self.unit_meta, &mut self.sight_scratch);
+            collect_sight_sources(battle, &self.unit_meta, &mut self.sight_scratch, self.screen_sight.as_mut());
         }
         if let Some(vision) = self.vision.as_mut() {
             vision.refresh_from(&self.sight_scratch);
@@ -4199,6 +4541,7 @@ impl BattleSession {
                     battle.sortie_home(unit.id).is_some(),
                     battle.stride_ticks(unit.id),
                     battle.stride_age(unit.id),
+                    battle.air_height(unit.id),
                     flash_until,
                 )
             })
@@ -4407,27 +4750,39 @@ fn controls_snapshot(battle: &Battle, vision: Option<&VisionState>) -> Option<Bo
     Some(links.into_boxed_slice())
 }
 
-fn apply_sight_effects(vision: &mut VisionState, effects: Vec<SightEffect>) {
-    for effect in effects {
-        vision.apply_effect(effect);
-    }
+use vision::ScreenSight;
+
+fn ground_sight_shift(battle: &Battle, x: i32, y: i32) -> i32 {
+    battle.terrain_grid().and_then(|grid| grid.get(x, y)).map_or(0, |c| i32::from(c.z) / 2)
 }
 
-fn refresh_vision(vision: &mut VisionState, battle: &Battle, unit_meta: &HashMap<u32, UnitMeta>) {
-    // Hot path still allocates a short-lived sources vec; session path prefers
-    // [`BattleSession::refresh_session_vision`] which reuses `sight_scratch`.
-    let mut sources = Vec::new();
-    collect_sight_sources(battle, unit_meta, &mut sources);
-    vision.refresh_from(&sources);
+fn apply_sight_effects(vision: &mut VisionState, mut screen: Option<&mut ScreenSight>, battle: &Battle, effects: Vec<SightEffect>) {
+    for effect in effects {
+        if let Some(layer) = screen.as_deref_mut() {
+            let mut projected = effect.clone();
+            match &mut projected {
+                SightEffect::Reveal { x, y, .. } | SightEffect::Hide { x, y, .. } => {
+                    let dz = ground_sight_shift(battle, *x, *y);
+                    *x -= dz;
+                    *y -= dz;
+                }
+                _ => {}
+            }
+            layer.plane.apply_effect(projected);
+        }
+        vision.apply_effect(effect);
+    }
 }
 
 fn collect_sight_sources(
     battle: &Battle,
     unit_meta: &HashMap<u32, UnitMeta>,
     out: &mut Vec<SightSource>,
+    mut screen: Option<&mut ScreenSight>,
 ) {
     out.clear();
-    for unit in battle.units() {
+    if let Some(layer) = screen.as_deref_mut() { layer.sources.clear(); }
+    for (ui,unit) in battle.units().iter().enumerate() {
         if unit.hp <= 0 || !sight_contributor(battle, unit.side) {
             continue;
         }
@@ -4436,14 +4791,21 @@ fn collect_sight_sources(
         let (fw, fh) = battle
             .structure_size(unit.id)
             .unwrap_or_else(|| factory::foundation_of(type_id, unit.kind));
-        out.push(SightSource {
+        let source = SightSource {
             x: unit.x,
             y: unit.y,
             radius: sight_radius(battle, unit.id, meta.and_then(|m| m.sight)),
             footprint_w: fw,
             footprint_h: fh,
-        });
+        };
+        out.push(source);
+        if let Some(layer) = screen.as_deref_mut()
+            && let Some([x, y, height]) = battle.sight_origin(ui)
+        {
+            layer.sources.push((SightSource { x, y, ..source }, height));
+        }
     }
+    if let Some(layer) = screen { layer.refresh(battle); }
 }
 
 fn pair_key(a: u8, b: u8) -> (u8, u8) {
@@ -4532,14 +4894,22 @@ fn shroud_shot(mut shot: ShotDto, battle: &Battle, vision: &VisionState) -> Opti
     }
     if !shroud_id_visible(shot.from, battle, vision) {
         shot.from = SHROUD_CLEARED_ID;
+        shot.arc = None;
+        shot.projectile_position = None;
+        if let Some(laser) = shot.laser.as_mut() {
+            laser.house = None;
+        }
         shot.slot = 0;
         shot.yaw32 = 0;
         shot.hull_yaw32 = 0;
         shot.source_lift = 0;
+        shot.source_air_height = 0;
     }
     if !shroud_id_visible(shot.to, battle, vision) {
         shot.to = SHROUD_CLEARED_ID;
+        shot.arc = None;
         shot.target_lift = 0;
+        shot.target_air_height = 0;
     }
     Some(shot)
 }
@@ -4553,16 +4923,24 @@ fn shroud_impact(mut shot: ShotDto, battle: &Battle, vision: &VisionState) -> Op
         vision.is_explored(shot.x, shot.y) && shroud_id_visible(shot.from, battle, vision);
     if !source_visible {
         shot.from = SHROUD_CLEARED_ID;
+        shot.arc = None;
+        if let Some(laser) = shot.laser.as_mut() {
+            laser.house = None;
+        }
         shot.slot = 0;
         shot.yaw32 = 0;
         shot.hull_yaw32 = 0;
         shot.source_lift = 0;
+        shot.source_air_height = 0;
         shot.x = shot.tx;
         shot.y = shot.ty;
     }
     if !shroud_id_visible(shot.to, battle, vision) {
         shot.to = SHROUD_CLEARED_ID;
+        shot.projectile_position = None;
+        shot.arc = None;
         shot.target_lift = 0;
+        shot.target_air_height = 0;
     }
     Some(shot)
 }
@@ -4609,6 +4987,8 @@ fn append_visible_fx(
 fn shot_dto(shot: &Shot, rules: Option<&Rules>) -> ShotDto {
     let (anim, impact_light) = rules.map_or((shot.anim, None), |r| r.weapons.shot_art(shot));
     ShotDto {
+        arc: shot.effect.arc,
+        projectile_position: shot.effect.projectile_position,
         from: shot.from,
         to: shot.to,
         x: shot.x,
@@ -4620,11 +5000,21 @@ fn shot_dto(shot: &Shot, rules: Option<&Rules>) -> ShotDto {
         style: shot.style,
         anim: anim_name(&anim),
         impact_light,
+        animation_id: shot.effect.animation_id,
+        laser: shot.effect.laser.map(|s| LaserDto {
+            duration: s.duration,
+            house: s.house,
+            width: s.width,
+            support_height: s.support_height,
+            reflected: s.reflected,
+        }),
         beam: shot.beam,
         slot: shot.slot,
         yaw32: shot.yaw32,
         hull_yaw32: shot.hull_yaw32,
         source_lift: 0,
+        source_air_height: shot.effect.source_air_height,
+        target_air_height: shot.effect.target_air_height,
         target_lift: 0,
     }
 }
@@ -4646,6 +5036,7 @@ fn unit_dto(
     sortie: bool,
     stride: u16,
     stride_age: u16,
+    air_height: u32,
     flash_until: u32,
 ) -> UnitDto {
     let meta = meta.cloned().unwrap_or_default();
@@ -4662,6 +5053,7 @@ fn unit_dto(
         sortie,
         stride,
         stride_age,
+        air_height,
         flash_until,
     }
 }
@@ -4842,10 +5234,14 @@ fn prepare_battle(
     let mut infantry_spots = HashMap::<(i32, i32), (u8, usize)>::new();
     // MOBILITY_FLY mobiles only; ground (land/water/amphibious/buildings) stay in occupied.
     let mut air_occupied = HashSet::with_capacity(req.units.len());
+    let mut deck_occupied = HashSet::with_capacity(req.bridge_units.len());
+    let on_deck: HashSet<_> = req.bridge_units.iter().copied().collect();
     // Pre-resolve type so side-3 shelters can claim their full rectangle.
     let mut pending: Vec<(UnitDto, Option<String>)> = Vec::with_capacity(req.units.len());
     for unit in &req.units {
-        if unit.kind > 2 || unit.hp <= 0 {
+        let zero_structure = unit.kind == KIND_BASE && unit.hp == 0
+            && req.map_health.get(&unit.id) == Some(&0);
+        if unit.kind > 2 || (unit.hp <= 0 && !zero_structure) {
             return Err("invalid_units");
         }
         if !seen_ids.insert(unit.id) {
@@ -4874,8 +5270,8 @@ fn prepare_battle(
             return Err("invalid_layout");
         }
         if unit.side == SIDE_NEUTRAL && unit.kind == 2 {
-            // Neutral kind-2: shelters (capacity > 0) or engineer-capturable sites
-            // (Capturable=yes, capacity == 0). Ordinary houses stay rejected.
+            // Neutral buildings must expose a real interaction in their rules.
+            // A bridge repair hut admits an engineer even at full health.
             let Some(rules) = rules else {
                 return Err("invalid_units");
             };
@@ -4890,7 +5286,7 @@ fn prepare_battle(
             }
             let shelter = techno.quarters.capacity > 0;
             let capturable_site = techno.special.capturable && techno.quarters.capacity == 0;
-            if !shelter && !capturable_site {
+            if !shelter && !capturable_site && !techno.quarters.bridge_repair_hut {
                 return Err("invalid_units");
             }
             let (w, h) = resolve_start_foundation(foundation, Some(techno), tid, unit.kind);
@@ -4952,6 +5348,11 @@ fn prepare_battle(
                 if let Some((w, h)) = foundation {
                     footprints.insert(unit.id, (w, h));
                 }
+            } else if on_deck.contains(&unit.id) {
+                claim_air_anchor_cell(
+                    (unit.x, unit.y), (width, height), cells, &blocked, true, voids.as_deref(),
+                    &mut deck_occupied,
+                )?;
             } else if share_spots
                 && unit.kind == rera21_sim::battle::KIND_INFANTRY
                 && unit.id != 0
@@ -5002,7 +5403,10 @@ fn prepare_battle(
             if let (Some(rules), Some(tid)) = (rules, type_id.as_deref()) {
                 if let Some(techno) = rules.get(tid) {
                     if techno.strength > 0 {
-                        hp = scale_hp(unit.hp, unit.kind, techno.strength);
+                        hp = match req.map_health.get(&unit.id) {
+                            Some(&fraction) => map_hp(unit.kind, fraction, techno.strength),
+                            None => scale_hp(unit.hp, unit.kind, techno.strength),
+                        };
                         meta.type_id = Some(techno.id.clone());
                         meta.max_hp = Some(techno.strength);
                         meta.sight = Some(techno.sight);
@@ -5027,6 +5431,7 @@ fn prepare_battle(
         blocked,
         share_spots.then_some(req.simulation_seed),
     );
+    battle.seed_scenario(req.simulation_seed);
     if water.is_some() || voids.is_some() {
         battle.set_surfaces(
             water.unwrap_or_else(|| vec![false; cells]),
@@ -5468,6 +5873,22 @@ fn seed_opening_facings(battle: &mut Battle, facings: &HashMap<u32, u8>) {
     }
 }
 
+/// Initial value for a map placement whose type has no rules entry.
+pub fn default_map_hp(kind: u8, fraction: u16) -> i32 {
+    map_hp(kind, fraction, default_hp(kind))
+}
+
+fn map_hp(kind: u8, fraction: u16, strength: i32) -> i32 {
+    use rera21_sim::combat::health::Health;
+    let maximum = strength.max(0) as u32;
+    let health = if kind == KIND_BASE {
+        Health::building_from_map_health(fraction, maximum)
+    } else {
+        Health::from_map_health(fraction, maximum)
+    };
+    health.current as i32
+}
+
 /// Frontend sends baseline 100/240/800; scale into real Strength proportionally.
 fn scale_hp(baseline_hp: i32, kind: u8, strength: i32) -> i32 {
     let base = default_hp(kind);
@@ -5496,7 +5917,9 @@ fn configure_techno(battle:&mut Battle, id:u32, techno:&Techno) -> bool {
     for (slot, weapon) in [(0,primary),(1,secondary)] {
         let mut profile = battle.impact_profile(id, slot);
         let next = weapon.and_then(|w| w.radiation);
-        if next.is_none() && profile.rad_level == 0 { continue; }
+        let scatter = weapon.map_or(0, |w| w.flak_scatter_256);
+        if next.is_none() && profile.rad_level == 0 && profile.flak_scatter_256 == scatter { continue; }
+        profile.flak_scatter_256 = scatter;
         profile.rad_level = next.map_or(0, |site| site.level);
         profile.rad_radius_256 = next.map_or(0, |site| site.radius_256);
         if !battle.configure_impact(id,slot,profile) {return false;}
@@ -5506,6 +5929,11 @@ fn configure_techno(battle:&mut Battle, id:u32, techno:&Techno) -> bool {
     }
     if !battle.configure_special(id, techno.special) {
         return false;
+    }
+    if let Some(profile) = techno.jumpjet {
+        if !battle.configure_jumpjet(id, profile) {
+            return false;
+        }
     }
     // After specials only; re-running each tick would drop an active brace stash.
     if !battle.configure_stance(id, techno.brace) {
@@ -5558,7 +5986,7 @@ fn configure_techno(battle:&mut Battle, id:u32, techno:&Techno) -> bool {
         return false;
     }
     // Auto-acquire only; manual attack / script attack / capture / script sell stay open.
-    if !battle.set_ignore_auto(id, techno.ignore_auto) {
+    if !battle.configure_auto_filter(id, techno.ignore_auto, techno.low_threat_structure) {
         return false;
     }
     // Hull turn before turret so an existing body yaw can seed a new barrel bind.
@@ -5717,7 +6145,7 @@ fn registerable_object_tags(tags: &BTreeMap<String, String>) -> BTreeMap<String,
     out
 }
 
-/// Pulse world events from the live battle; `mobility == 2` counts as airborne.
+/// Air-capable units may be parked on the surface.
 fn observe_mission_world(
     mission: &mut Mission,
     battle: &Battle,
@@ -5728,7 +6156,11 @@ fn observe_mission_world(
         let type_id = unit_meta.get(&id)?.type_id.as_deref()?;
         let airborne = rules
             .and_then(|rules| rules.get(type_id))
-            .is_some_and(|techno| techno.mobility == 2);
+            .is_some_and(|techno| if techno.jumpjet.is_some() {
+                battle.air_height(id) != 0
+            } else {
+                techno.mobility == MOBILITY_FLY
+            });
         Some((type_id, airborne))
     });
     if let Some(rules) = rules {
@@ -5953,6 +6385,106 @@ mod tests {
             "IsoMapPack5": [["1", "should-be-ignored"]],
             "OverlayPack": [["0", "ignored"]]
         })
+    }
+
+    #[test]
+    fn placed_flight_guard_can_fire_on_an_enemy_structure_before_lift() {
+        for (extra, engages) in [
+            (["LegalTarget", "yes"], true),
+            (["LegalTarget", "no"], false),
+            (["Insignificant", "yes"], false),
+        ] {
+            let mut start = start_body();
+            start["campaign"] = json!(true);
+            start["blocked"] = json!([]);
+            start["units"] = json!([
+                {"id":1,"side":0,"kind":2,"x":1,"y":1,"hp":400},
+                {"id":2,"side":1,"kind":0,"x":5,"y":1,"hp":125}
+            ]);
+            start["types"] = json!({"1":"GAPILL", "2":"E1"});
+            start["guarding"] = json!([2]);
+            start["infantrySpots"] = json!([[2,1]]);
+            let mut rules = rules_sections();
+            rules["Guard"] = json!([["Rate",".030"]]);
+            rules["GAPILL"] = json!([
+                ["Strength","400"], ["Armor","steel"], ["ThreatPosed","0"], extra
+            ]);
+            rules["E1"] = json!([
+                ["Strength","125"], ["Speed","9"], ["Primary","M1Carbine"],
+                ["Locomotor","Jumpjet"], ["MovementZone","Fly"], ["JumpjetClimb","20"], ["FireUp","2"],
+                ["BalloonHover","yes"], ["HoverAttack","yes"]
+            ]);
+            start["rules"] = rules;
+            let mut session = BattleSession::new();
+            assert!(matches!(handle(&mut session, &start), BattleResponse::State { .. }));
+            let battle = session.battle.as_mut().unwrap();
+            assert_eq!(battle.unit_sub_cell(2), Some(0));
+            for _ in 0..47 {
+                battle.tick();
+                assert!(battle.shots().is_empty());
+                assert_eq!(battle.air_height(2), 0);
+            }
+            battle.tick();
+            assert_eq!(battle.shots().iter().any(|s| s.from == 2 && s.to == 1), engages);
+            assert_eq!(battle.air_height(2), 0);
+            // Two Guard intervals of 26..=28 ticks, then the first
+            // vertical step after the navigation request.
+            let mut lift = None;
+            for step in 49..=58 {
+                battle.tick();
+                if battle.air_height(2) != 0 {
+                    lift.get_or_insert(step);
+                }
+                assert_eq!(battle.air_height(2),
+                    lift.map_or(0, |first| (step - first + 1) * 20));
+                assert_eq!(battle.drive_offsets_256(2).unwrap_or_default()[0], (0, 0));
+            }
+            assert_eq!(lift.is_some(), engages);
+            assert!(lift.is_none_or(|step| (54..=58).contains(&step)));
+        }
+    }
+
+    #[test]
+    fn map_hunt_reaches_the_target_and_guard_only_engages_in_range() {
+        let mut start = start_body();
+        start["campaign"] = json!(true);
+        start["width"] = json!(16);
+        start["blocked"] = json!([]);
+        start["units"] = json!([
+            {"id": 1, "side": 0, "kind": 1, "x": 1, "y": 1, "hp": 240},
+            {"id": 2, "side": 1, "kind": 1, "x": 9, "y": 1, "hp": 240}
+        ]);
+        start["types"] = json!({"1":"ROTOR", "2":"HTK"});
+        let mut rules = rules_sections();
+        rules["VehicleTypes"] = json!([["0", "HTK"],["1","ROTOR"]]);
+        rules["105mm"] = json!([["Damage","35"], ["Range","6"], ["ROF","40"], ["Warhead","AP"], ["OmniFire","yes"]]);
+        rules["ROTOR"] = json!([
+            ["Strength","240"],["Speed","14"],["Locomotor","Jumpjet"],["MovementZone","Fly"],
+            ["JumpjetHeight","500"],["JumpjetClimb","10"],["JumpjetSpeed","30"],["HoverAttack","yes"],
+            ["Primary","105mm"]
+        ]);
+        start["rules"] = rules;
+        start["sleeping"] = json!([2]);
+        start["guarding"] = json!([1]);
+        let mut session = BattleSession::new();
+        assert!(matches!(handle(&mut session, &start), BattleResponse::State { .. }));
+        let battle = session.battle.as_mut().unwrap();
+        for _ in 0..90 { battle.tick(); }
+        assert_eq!(battle.units()[0].x, 1);
+        assert_eq!(battle.air_height(1), 0);
+        start["guarding"] = json!([]);
+        start["hunting"] = json!([1]);
+        assert!(matches!(handle(&mut session, &start), BattleResponse::State { .. }));
+        let battle = session.battle.as_mut().unwrap();
+        let hp = battle.units()[1].hp;
+        for _ in 0..50 { battle.tick(); }
+        assert_eq!(battle.units()[1].hp, hp, "reserving a cell is not yet arrival");
+        battle.tick();
+        assert_eq!(battle.air_height(1), 500);
+        assert_eq!(battle.shots()[0].effect.source_air_height, 500);
+        assert!(battle.units()[1].hp < hp);
+        for _ in 0..40 { battle.tick(); }
+        assert_eq!(battle.units()[0].x, 4, "braking must not keep chasing");
     }
 
     #[test]
@@ -6794,6 +7326,21 @@ mod tests {
     }
 
     #[test]
+    fn map_health_uses_type_strength_without_intermediate_rounding() {
+        let cases = [(0, 1, 0), (1, 1, 2), (24, 37, 70), (254, 396, 744),
+                     (255, 400, 747), (256, 400, 750)];
+        for (fraction, tank, base) in cases {
+            assert_eq!(map_hp(1, fraction, 400), tank);
+            assert_eq!(map_hp(KIND_BASE, fraction, 750), base);
+        }
+        assert_eq!(map_hp(0, 24, 125), 11);
+        assert_eq!(map_hp(1, 24, 150), 14);
+        assert_eq!(map_hp(1, 0, 0), 0);
+        assert_eq!(map_hp(1, 0, 2), 2);
+        assert_eq!(map_hp(KIND_BASE, 128, i32::MAX), i32::MAX / 2);
+    }
+
+    #[test]
     fn rules_scale_hp_and_expose_type_metadata() {
         let mut session = BattleSession::new();
         let mut body = start_body();
@@ -6954,6 +7501,7 @@ mod tests {
             armor: "none".into(),
             primary: Some(crate::rules::Weapon {
                 radiation: None,
+                flak_scatter_256: 0,
                 damage: 25,
                 range_256: 5 * 256,
                 rof: 20,
@@ -6985,9 +7533,11 @@ mod tests {
             wing: None,
             movement_scale: 0,
             locomotor: None,
+            jumpjet: None,
             drive_acceleration: None,
             marquee: Some(true),
             ignore_auto: false,
+            low_threat_structure: false,
             unsellable: false,
             c4_delay: None,
             can_c4: false,
@@ -7016,6 +7566,7 @@ mod tests {
     fn sample_weapon(targets: u8, damage: i32, range_256: i32, rof: u16) -> crate::rules::Weapon {
         crate::rules::Weapon {
             radiation: None,
+            flak_scatter_256: 0,
             damage,
             range_256,
             rof,
@@ -7071,9 +7622,11 @@ mod tests {
             wing: None,
             movement_scale: 0,
             locomotor: None,
+            jumpjet: None,
             drive_acceleration: None,
             marquee: Some(true),
             ignore_auto: false,
+            low_threat_structure: false,
             unsellable: false,
             c4_delay: None,
             can_c4: false,
@@ -7302,6 +7855,27 @@ mod tests {
     }
 
     #[test]
+    fn flak_scatter_follows_the_bound_slot_and_clears_on_transform() {
+        let unit = Unit { id: 1, side: 0, kind: 1, x: 0, y: 0, hp: 300 };
+        let mut battle = Battle::new(4, 1, vec![unit], vec![false; 4]);
+        let mut techno = sample_techno(
+            Some(sample_weapon(1, 20, 5 * 256, 15)),
+            Some(sample_weapon(2, 40, 12 * 256, 20)),
+        );
+        techno.secondary.as_mut().unwrap().flak_scatter_256 = 512;
+        assert!(configure_techno(&mut battle, 1, &techno));
+        assert_eq!(battle.impact_profile(1, 0).flak_scatter_256, 0);
+        assert_eq!(battle.impact_profile(1, 1).flak_scatter_256, 512);
+        techno.primary = None;
+        assert!(configure_techno(&mut battle, 1, &techno));
+        assert_eq!(battle.impact_profile(1, 0).flak_scatter_256, 512);
+        assert_eq!(battle.impact_profile(1, 1).flak_scatter_256, 0);
+        techno.secondary.as_mut().unwrap().flak_scatter_256 = 0;
+        assert!(configure_techno(&mut battle, 1, &techno));
+        assert_eq!(battle.impact_profile(1, 0).flak_scatter_256, 0);
+    }
+
+    #[test]
     fn configure_techno_binds_weapon_rad_hit_impact() {
         let mut battle = Battle::new(
             4,
@@ -7339,6 +7913,44 @@ mod tests {
         assert!(configure_techno(&mut battle, 1, &techno));
         assert_eq!(battle.impact_profile(1, 0).rad_level, 0);
         assert_eq!(battle.impact_profile(1, 1).rad_radius_256, 0);
+    }
+
+    #[test]
+    fn a_batched_vehicle_loss_keeps_its_type_after_removal_and_drains_once() {
+        let mut session = BattleSession::new();
+        let start = json!({
+            "op": "start", "profileId": "ra2", "width": 8, "height": 4, "blocked": [],
+            "rules": {
+                "InfantryTypes": [["0", "GUNNER"]],
+                "VehicleTypes": [["0", "HULL"]],
+                "GUNNER": [["Strength", "200"], ["Sight", "7"], ["Primary", "Cannon"]],
+                "HULL": [["Strength", "20"], ["Sight", "2"], ["Explosion", "Blast"]],
+                "Cannon": [["Damage", "100"], ["Range", "6"], ["ROF", "80"],
+                           ["Projectile", "Shell"], ["Warhead", "Payload"]],
+                "Shell": [["Arcing", "no"]],
+                "Payload": [["Verses", "100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%"]]
+            },
+            "types": {"1": "GUNNER", "2": "HULL", "3": "HULL"},
+            "units": [
+                {"id": 1, "side": 0, "kind": 0, "x": 1, "y": 1, "hp": 100},
+                {"id": 2, "side": 1, "kind": 1, "x": 3, "y": 1, "hp": 20},
+                {"id": 3, "side": 1, "kind": 1, "x": 7, "y": 3, "hp": 20}
+            ]
+        });
+        assert!(matches!(handle(&mut session, &start), BattleResponse::State { .. }));
+        let order = json!({"op": "attack", "ids": [1], "target": 2});
+        assert!(matches!(handle(&mut session, &order), BattleResponse::State { .. }));
+        let state = handle(&mut session, &json!({"op": "step", "ticks": 8}));
+        let BattleResponse::State { units, tick, .. } = state else { panic!() };
+        assert!(!units.iter().any(|u| u.id == 2));
+        let events: Vec<_> = session.drain_combat_visuals().collect();
+        assert_eq!(events.len(), 1);
+        let (event, name) = &events[0];
+        assert_eq!(event.kind, CombatVisualKind::VehicleDeath);
+        assert_eq!(name.as_deref(), Some("HULL"));
+        assert!(event.tick < tick);
+        assert_eq!((event.target, event.x, event.y), (2, 3, 1));
+        assert!(session.drain_combat_visuals().next().is_none());
     }
 
     #[test]
@@ -7897,7 +8509,9 @@ mod tests {
         assert!(encoded.get("cargo").is_none());
         // Optional effects disappear from the wire when absent.
         let shot = serde_json::to_value(ShotDto {
+            laser: None,
             impact_light: None,
+            animation_id: 0,
             from: 1,
             to: 2,
             x: 0,
@@ -7913,6 +8527,10 @@ mod tests {
             yaw32: 0,
             hull_yaw32: 0,
             source_lift: 0,
+            source_air_height: 0,
+            target_air_height: 0,
+            arc: None,
+            projectile_position: None,
             target_lift: 0,
         })
         .unwrap();
@@ -7925,7 +8543,9 @@ mod tests {
         assert_eq!(shot.get("slot").and_then(|v| v.as_u64()), Some(0));
         assert_eq!(shot.get("yaw32").and_then(|v| v.as_u64()), Some(0));
         let beamed = serde_json::to_value(ShotDto {
+            laser: None,
             impact_light: None,
+            animation_id: 0,
             from: 1,
             to: 2,
             x: 0,
@@ -7941,6 +8561,10 @@ mod tests {
             yaw32: 2880,
             hull_yaw32: 0,
             source_lift: 0,
+            source_air_height: 0,
+            target_air_height: 0,
+            arc: None,
+            projectile_position: None,
             target_lift: 0,
         })
         .unwrap();
@@ -8279,7 +8903,9 @@ mod tests {
 
     fn sample_shot(from: u32, to: u32, x: i32, y: i32, tx: i32, ty: i32) -> ShotDto {
         ShotDto {
+            laser: None,
             impact_light: None,
+            animation_id: 0,
             from,
             to,
             x,
@@ -8295,6 +8921,10 @@ mod tests {
             yaw32: 0,
             hull_yaw32: 0,
             source_lift: 0,
+            source_air_height: 0,
+            target_air_height: 0,
+            arc: None,
+            projectile_position: None,
             target_lift: 0,
         }
     }
@@ -8388,6 +9018,8 @@ mod tests {
         oriented.beam = Some([1, 2, 3]);
         oriented.slot = 1;
         oriented.source_lift = 4;
+        oriented.source_air_height = 500;
+        oriented.target_air_height = 320;
         oriented.yaw32 = 90 * 32;
         oriented.hull_yaw32 = 180 * 32;
         let (shots, _) =
@@ -8397,6 +9029,8 @@ mod tests {
         assert_eq!(shots[0].yaw32, 0);
         assert_eq!(shots[0].hull_yaw32, 0);
         assert_eq!(shots[0].source_lift, 0);
+        assert_eq!(shots[0].source_air_height, 0);
+        assert_eq!(shots[0].target_air_height, 320);
     }
 
     #[test]
@@ -8405,9 +9039,11 @@ mod tests {
         let battle = fog_battle();
         let arc = Shot {
             effect: ShotEffect {
+                laser: None,
                 profile: 7,
                 damage: 70,
                 contact: ShotContact::Redirected { intended_x: 7, intended_y: 5 },
+                ..ShotEffect::default()
             },
             from: 1, to: 2, x: 1, y: 1, tx: 3, ty: 3, tick: 2,
             flight: 6, style: 1, anim: *b"LEGACY_IMPACT_FX", beam: None,
@@ -8887,6 +9523,26 @@ mod tests {
             "SA": [["Verses", "100%,100%,100%,50%,25%,100%,100%,100%,100%,100%,100%"]],
             "AP": [["Verses", "20%,20%,20%,80%,100%,100%,10%,100%,50%,100%,100%"]]
         })
+    }
+
+    #[test]
+    fn neutral_bridge_hut_does_not_require_garrison_or_capture_flags() {
+        let mut body = start_body();
+        body["rules"] = capturable_site_rules();
+        body["rules"]["GAGAP"] = json!([["Strength","800"],["BridgeRepairHut","yes"],["Repairable","yes"]]);
+        body["types"] = json!({ "1": "ENG", "2": "HTK", "3": "GAGAP" });
+        body["owners"] = json!({ "3": "Neutral" });
+        body["foundations"] = json!({ "3": [1, 1] });
+        body["units"] = json!([
+            {"id": 1, "side": 0, "kind": 0, "x": 2, "y": 2, "hp": 100},
+            {"id": 2, "side": 1, "kind": 1, "x": 7, "y": 5, "hp": 240},
+            {"id": 3, "side": 3, "kind": 2, "x": 3, "y": 2, "hp": 800}
+        ]);
+        let mut session = BattleSession::new();
+        assert!(matches!(handle(&mut session, &body), BattleResponse::State { .. }));
+        assert!(session.battle.as_ref().unwrap().quarters(3).unwrap().bridge_repair_hut);
+        body["rules"]["GAGAP"][1][1] = json!("no");
+        assert_eq!(handle(&mut BattleSession::new(), &body), BattleResponse::error("invalid_units"));
     }
 
     #[test]
@@ -9404,18 +10060,22 @@ mod tests {
             sortie: false,
             stride: 0,
             stride_age: 0,
+            air_height: 0,
             flash_until: 0,
         };
         let encoded = serde_json::to_value(&quiet).unwrap();
         assert!(encoded.get("flashUntil").is_none());
         assert!(encoded.get("strideAge").is_none());
+        assert!(encoded.get("airHeight").is_none());
 
         let lit = UnitDto {
+            air_height: 500,
             flash_until: 45,
             ..quiet.clone()
         };
         let encoded = serde_json::to_value(&lit).unwrap();
         assert_eq!(encoded.get("flashUntil"), Some(&json!(45)));
+        assert_eq!(encoded.get("airHeight"), Some(&json!(500)));
 
         let aged = UnitDto {
             stride: 9,
@@ -11754,6 +12414,8 @@ mod tests {
                     terrain: Vec::new(),
                     overlays: Vec::new(),
                     smudges: Vec::new(),
+                    ramps: Vec::new(),
+                    terrain_objects: Vec::new(),
                     bridges: Vec::new(),
                 },
             )
@@ -11811,6 +12473,8 @@ mod tests {
                 terrain: Vec::new(),
                 overlays: Vec::new(),
                 smudges: Vec::new(),
+                ramps: Vec::new(),
+                terrain_objects: Vec::new(),
                 bridges: Vec::new(),
             },
         );
@@ -11843,6 +12507,8 @@ mod tests {
                 terrain: Vec::new(),
                 overlays: Vec::new(),
                 smudges: Vec::new(),
+                ramps: Vec::new(),
+                terrain_objects: Vec::new(),
                 bridges: Vec::new(),
             },
         );
@@ -11939,6 +12605,8 @@ mod tests {
                 terrain: Vec::new(),
                 overlays: Vec::new(),
                 smudges: Vec::new(),
+                ramps: Vec::new(),
+                terrain_objects: Vec::new(),
                 bridges: Vec::new(),
             },
         );

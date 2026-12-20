@@ -236,7 +236,7 @@ impl Battle {
         if !self.agents[ui].special.engineer {
             return false;
         }
-        if self.agents[ui].mobility == MOBILITY_FLY {
+        if self.agents[ui].mobility == MOBILITY_FLY || self.agents[ui].motion.bridge_fall != 0 {
             return false;
         }
         if self.is_controlled(u.id) {
@@ -264,7 +264,7 @@ impl Battle {
         {
             return false;
         }
-        if self.agents[ui].mobility == MOBILITY_FLY {
+        if self.agents[ui].mobility == MOBILITY_FLY || self.agents[ui].motion.bridge_fall != 0 {
             return false;
         }
         if self.is_controlled(u.id) {
@@ -282,28 +282,28 @@ impl Battle {
         if b.hp <= 0 || b.kind != KIND_BASE {
             return false;
         }
-        if !self.agents[ti]
-            .quarters
-            .as_ref()
-            .is_some_and(|q| q.repairable)
-        {
+        let Some(quarters) = self.agents[ti].quarters.as_ref() else {
             return false;
-        }
+        };
         if self.is_controlled(b.id) {
             return false;
         }
         if self.building_up(ti) {
             return false;
         }
-        let max = self.unit_max_hp(ti);
-        if b.hp >= max {
+        let side = self.units[ui].side;
+        if quarters.bridge_repair_hut {
+            // An intact, immune hut is a control point for its span.
+            return (b.side == SIDE_NEUTRAL || self.allied(side, b.side))
+                && self.field_bridge_repairable(b.x, b.y);
+        }
+        if !quarters.repairable || b.hp >= self.unit_max_hp(ti) {
             return false;
         }
-        let side = self.units[ui].side;
         if b.side == side {
             return true;
         }
-        // Neutral shelter with repairable (bridge hut / tech repair) — not capturable sites.
+        // Neutral shelter with repairable — not capturable sites.
         if b.side == SIDE_NEUTRAL {
             return self.agents[ti]
                 .quarters
@@ -352,10 +352,17 @@ impl Battle {
     fn apply_repair(&mut self, eng_ui: usize, building_ui: usize) {
         let building_id = self.units[building_ui].id;
         let eng_id = self.units[eng_ui].id;
-        let max = self.unit_max_hp(building_ui);
-        self.units[building_ui].hp = max;
-        self.agents[building_ui].order = Order::Idle;
-        self.agents[building_ui].retaliate = false;
+        if self.is_bridge_hut(building_ui) {
+            let hut = self.units[building_ui];
+            if !self.engineer_restore_span(hut.x, hut.y) {
+                self.clear_capture_at(eng_ui);
+                return;
+            }
+        } else {
+            self.units[building_ui].hp = self.unit_max_hp(building_ui);
+            self.agents[building_ui].order = Order::Idle;
+            self.agents[building_ui].retaliate = false;
+        }
 
         self.units[eng_ui].hp = 0;
         self.agents[eng_ui].engineer_target = None;
@@ -415,7 +422,7 @@ impl Battle {
         if u.hp <= 0 || u.kind != KIND_BASE {
             return false;
         }
-        if !self.agents[ti].special.capturable {
+        if self.is_bridge_hut(ti) || !self.agents[ti].special.capturable {
             return false;
         }
         if self.is_controlled(u.id) {
@@ -444,6 +451,47 @@ impl Battle {
         let eng = self.units[ui];
         let (bx, by, w, h) = self.capture_footprint(ti);
         dist_to_rect(eng.x, eng.y, bx, by, w, h) <= 1
+            && (!self.is_bridge_hut(ti)
+                || self.hut_level_matches(ti, eng.x, eng.y, self.unit_on_bridge(eng.id)))
+    }
+
+    fn is_bridge_hut(&self, ti: usize) -> bool {
+        self.agents[ti].quarters.as_ref().is_some_and(|q| q.bridge_repair_hut)
+    }
+
+    fn hut_level_matches(&self, ti: usize, x: i32, y: i32, deck: bool) -> bool {
+        let Some(grid) = self.terrain_grid() else { return true };
+        let hut = self.units[ti];
+        grid.get(hut.x, hut.y).zip(grid.get(x, y))
+            .is_some_and(|(hut, edge)| hut.height(false) == edge.height(deck))
+    }
+
+    // Use the same two-layer route search as ordinary movement. A surface-only
+    // flood can reject the bridge leading to the hut or accept a cell below it.
+    fn hut_approach(&mut self, ui: usize, ti: usize) -> Option<(i32, i32)> {
+        let (x, y, w, h) = self.capture_footprint(ti);
+        let eng = self.units[ui];
+        let mut edges = alloc::vec::Vec::new();
+        for cy in y - 1..=y + h {
+            for cx in x - 1..=x + w {
+                if self.capture_edge_cell_valid(ui, ti, cx, cy) {
+                    edges.push((eng.x.abs_diff(cx) + eng.y.abs_diff(cy), cy, cx));
+                }
+            }
+        }
+        edges.sort_unstable();
+        let start = (eng.x, eng.y);
+        // This is an admission check. A partial move toward a sealed
+        // destination cannot establish reachability.
+        let saved = core::mem::replace(&mut self.agents[ui].order, Order::Idle);
+        let result = self.with_path_playable_gate(true, |battle| {
+            edges.into_iter().find_map(|(_, y, x)| {
+                let to = (x, y);
+                (start == to || battle.ground_step(start, to, eng.id).is_some()).then_some(to)
+            })
+        });
+        self.agents[ui].order = saved;
+        result
     }
 
     fn capture_footprint(&self, ti: usize) -> (i32, i32, i32, i32) {
@@ -506,6 +554,9 @@ impl Battle {
     /// Stops at the first hit — no full-map flood, no building interior, no water/walls.
     /// Order / re-path only; not a per-tick hot path when the edge Move stays valid.
     pub(super) fn capture_approach_cell(&mut self, ui: usize, ti: usize) -> Option<(i32, i32)> {
+        if self.is_bridge_hut(ti) && self.terrain_grid().is_some() {
+            return self.hut_approach(ui, ti);
+        }
         let eng = self.units[ui];
         let self_id = eng.id;
         let mode = self.agents[ui].mobility;
@@ -590,6 +641,14 @@ impl Battle {
         }
         if dist_to_rect(x, y, bx, by, w, h) != 1 {
             return false;
+        }
+        if self.is_bridge_hut(ti) {
+            let Some((cell, deck)) = self.move_surface(x, y, mode, Some(self_id)) else {
+                return false;
+            };
+            let mark = self.deck_mark(cell, deck && self.high_deck_at(cell));
+            return self.cell_playable(x, y) && self.hut_level_matches(ti, x, y, deck)
+                && (mark == 0 || mark == ui as u32 + 1);
         }
         self.capture_edge_standable(x, y, mode, self_id)
     }
@@ -710,6 +769,77 @@ mod tests {
     fn mark_capturable(b: &mut Battle, id: u32) {
         let i = b.index_of(id).unwrap();
         b.agents[i].special.capturable = true;
+    }
+
+    #[test]
+    fn engineer_walks_to_full_health_hut_and_repairs_only_its_broken_span() {
+        use crate::map::terrain::Grid;
+        let mut b = Battle::new(
+            10, 7,
+            vec![u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 3), u(2, SIDE_NEUTRAL, KIND_BASE, 2, 3)],
+            open_map(10, 7),
+        );
+        b.set_campaign(true);
+        mark_engineer(&mut b, 1);
+        assert!(b.configure_quarters(2, crate::battle::Quarters {
+            bridge_repair_hut: true, ..Default::default()
+        }));
+        let mut grid = Grid::default();
+        grid.resize(10, 7);
+        for y in 0..7 {
+            for x in 0..=3 {
+                grid.get_mut(x, y).unwrap().z = 4;
+            }
+        }
+        assert!(b.bind_terrain(grid));
+        b.field_seed_bridges(&[(4,3,24,0), (5,3,24,0), (6,3,24,0)], 1573);
+        assert_eq!(b.engineer_target(1, 2), None);
+        assert!(b.field_destroy_bridge_at(5, 2));
+        assert_eq!(b.engineer_target(1, 2), Some(false));
+        assert!(b.repair_building(1, 2));
+        assert!(matches!(b.agents[0].order, Order::Move { .. }));
+        assert!(!b.field_bridge_overlay(5, 3).unwrap().2);
+        for _ in 0..32 {
+            b.tick();
+            if b.index_of(1).is_none() { break; }
+        }
+        assert!(b.index_of(1).is_none());
+        let hut = b.units[b.index_of(2).unwrap()];
+        assert_eq!((hut.side, hut.hp), (SIDE_NEUTRAL, default_hp(KIND_BASE)));
+        assert!(!b.field_bridge_repairable(2, 3));
+        assert!(b.field_bridge_pieces().iter().all(|p| p.hp == 1573));
+        for y in 2..=4 {
+            assert!(b.terrain_grid().unwrap().get(5, y).unwrap().bridge_land.is_some());
+        }
+    }
+
+    #[test]
+    fn closed_gap_cancels_a_second_engineer_without_consuming_it() {
+        use crate::map::terrain::Grid;
+        let mut b = Battle::new(9, 7, vec![
+            u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 3),
+            u(2, SIDE_NEUTRAL, KIND_BASE, 2, 3),
+            u(3, SIDE_PLAYER, KIND_INFANTRY, 1, 4),
+        ], open_map(9, 7));
+        b.set_campaign(true);
+        mark_engineer(&mut b, 1);
+        mark_engineer(&mut b, 3);
+        b.configure_quarters(2, crate::battle::Quarters {
+            bridge_repair_hut: true, ..Default::default()
+        });
+        let mut grid = Grid::default();
+        grid.resize(9, 7);
+        assert!(b.bind_terrain(grid));
+        b.field_seed_bridges(&[(4,3,94,1), (5,3,74,1), (6,3,92,1)], 1337);
+        assert!(b.field_destroy_bridge_at(5,3));
+        assert!(b.repair_building(1,2));
+        assert!(b.repair_building(3,2));
+        b.tick_engineers();
+        assert_eq!(b.units[0].hp, 0);
+        assert!(b.units[2].hp > 0);
+        assert_eq!(b.agents[2].engineer_target, None);
+        assert_eq!(b.engineer_target(3,2), None);
+        assert!(b.field_bridge_overlay(5,3).unwrap().2);
     }
 
     #[test]

@@ -341,6 +341,9 @@ impl Clouds {
             started: now,
             band: None,
         });
+        // Loading a map with reduced Strength is not a damage event. Admit
+        // the emitter on a hit and keep it alive through the damaged band.
+        let band = band.filter(|_| unit.hp < state.hp || state.band.is_some());
         let mut offset = plan.offset;
         if unit.kind == KIND_BUILDING {
             offset.1 -= 15;
@@ -399,8 +402,11 @@ impl Art {
         let state = Smoke::read(&self.rules, name, &particle, clip.frames.len())?;
         // Some sheets have no animation entry. Give the particle its own
         // cached translucent frames without changing other uses of the sheet.
-        if number(&self.rules, &particle, "Translucency", 0u8) == 50 && !clip.translucent {
+        let blend = self.rules.get(&particle, "Translucency");
+        let opacity = Some(super::fixed_alpha(blend));
+        if blend.is_some() && clip.opacity != opacity {
             clip = Rc::new(Clip {
+                full_light: clip.full_light,
                 name: clip.name.clone(),
                 bounds: clip.bounds.clone(),
                 bytes: clip.bytes.clone(),
@@ -408,7 +414,7 @@ impl Art {
                 first: clip.first,
                 team: clip.team,
                 rate: clip.rate,
-                translucent: true,
+                opacity,
                 frames: (0..clip.frames.len()).map(|_| Default::default()).collect(),
             });
         }
@@ -581,6 +587,7 @@ mod tests {
             sortie: false,
             stride: 0,
             stride_age: 0,
+            air_height: 0,
             flash_until: 0,
         }
     }
@@ -657,7 +664,9 @@ mod tests {
             crate::terrain::test_terrain_with_map(16, 16, [0, 0, 16, 16], vec![(8, 8, 0, 13)]);
         let mut canvas = Canvas::new();
         let mut unit = power_plant();
+        unit.hp = 350;
         art.update_damage_particles(&lib, std::slice::from_ref(&unit), 0);
+        assert!(art.effects.particles.puffs.is_empty());
         unit.hp = 300;
         for _ in 0..2 {
             art.update_damage_particles(&lib, std::slice::from_ref(&unit), 1);

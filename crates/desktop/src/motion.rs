@@ -38,6 +38,15 @@ const FLASH_FRAME_SLOTS: u32 = 4;
 /// Q8 of maxAmount 0.5 — `rgb' = rgb + rgb*q8/256` (palette extraLight).
 const FLASH_Q8_ON: u8 = 128;
 
+/// A flight height is relative to the current surface or bridge deck.
+/// Keep the same projection as the projectile and beam paths.
+pub(crate) fn air_lift(height: u32) -> i32 {
+    if height == 0 {
+        return 0;
+    }
+    -crate::art::beam_world3_to_iso(0.0, f64::from(height), 0.0).1
+}
+
 /// Screen footpoint pose for one living unit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Pose {
@@ -172,14 +181,22 @@ impl Motion {
         alpha: f64,
         session: &BattleSession,
     ) -> Vec<Pose> {
-        self.sample_poses(
+        let mut poses = self.sample_poses(
             state,
             land,
             cam,
             alpha,
             |id, x, y| session.deck_elevation(id, x, y),
-            |id| session.drive_offsets_256(id),
-        )
+            |id| session.drive_samples(id),
+        );
+        // The gap removes the deck immediately. Only lower the actor's feet;
+        // it must still pass behind surviving sections and ground scenery.
+        for (id, height) in session.visible_bridge_falls() {
+            if let Ok(i) = poses.binary_search_by_key(&id, |p| p.id) {
+                poses[i].y -= (height as i32 * TILE_HALF_H + 52) / 104;
+            }
+        }
+        poses
     }
 
     fn sync_snapshot(
@@ -219,7 +236,7 @@ impl Motion {
         cam: (i32, i32),
         alpha: f64,
         mut deck: impl FnMut(u32, i32, i32) -> u8,
-        mut drive: impl FnMut(u32) -> Option<[(i16, i16); 2]>,
+        mut drive: impl FnMut(u32) -> Option<([(i16, i16); 2], Option<[i32; 2]>)>,
     ) -> Vec<Pose> {
         let BattleResponse::State { tick, units, cargo, .. } = state else {
             return Vec::new();
@@ -236,7 +253,7 @@ impl Motion {
             let (mx, my, elev, facing, frame, flash_q8) = match self.tracks.get(&unit.id) {
                 Some(track) => {
                     let (mx, my, elev, facing, frame) = sample_track(track, tick, frac, unit);
-                    if unit.kind == KIND_INFANTRY {
+                    if unit.kind == KIND_INFANTRY && unit.air_height == 0 {
                         spot_offset = track.spot_offset(tick, frac);
                     }
                     if frame==0 {
@@ -259,7 +276,7 @@ impl Motion {
             };
             // A vehicle can drive within one cell before its first grid step.
             // The session supplies samples only while the drive is active.
-            let offsets = if unit.kind == KIND_VEHICLE {
+            let offsets = if unit.kind == KIND_VEHICLE || unit.air_height != 0 {
                 drive(unit.id)
             } else {
                 None
@@ -271,7 +288,7 @@ impl Motion {
             out.push(Pose {
                 id: unit.id,
                 x: sx + spot_offset.0,
-                y: sy + spot_offset.1,
+                y: sy + spot_offset.1 - air_lift(unit.air_height),
                 facing,
                 frame,
                 flash_q8,
@@ -632,15 +649,20 @@ fn map_to_screen(land: &Terrain, rx: f64, ry: f64, cam: (i32, i32), elev: f64) -
 fn drive_to_screen(
     land: &Terrain,
     unit: &UnitDto,
-    [from, to]: [(i16, i16); 2],
+    ([from, to], floor): ([(i16, i16); 2], Option<[i32; 2]>),
     frac: f64,
     cam: (i32, i32),
     elev: f64,
 ) -> (i32, i32) {
     let rx = f64::from(unit.x) + lerp(f64::from(from.0), f64::from(to.0), frac) / 256.0;
     let ry = f64::from(unit.y) + lerp(f64::from(from.1), f64::from(to.1), frac) / 256.0;
-    let (wx, wy) = project_map_frac(|x, y| land.world(x, y), rx, ry);
-    let lift = elev * f64::from(TILE_HALF_H);
+    let (wx, wy, lift) = if let Some([a, b]) = floor {
+        let z = lerp(f64::from(a), f64::from(b), frac) / 104.0;
+        ((rx - ry) * 30.0, (rx + ry - z) * f64::from(TILE_HALF_H), 0.0)
+    } else {
+        let (x, y) = project_map_frac(|x, y| land.world(x, y), rx, ry);
+        (x, y, elev * f64::from(TILE_HALF_H))
+    };
     (
         wx.floor() as i32 - cam.0 + ORIGIN_X,
         (wy - lift).floor() as i32 - cam.1 + ORIGIN_Y,
@@ -1016,6 +1038,7 @@ mod tests {
             sortie: false,
             stride: 0,
             stride_age: 0,
+            air_height: 0,
             flash_until: 0,
         };
         let s0 = state_with(0, vec![u0.clone()]);
@@ -1059,6 +1082,7 @@ mod tests {
             sortie: false,
             stride: 0,
             stride_age: 0,
+            air_height: 0,
             flash_until: 0,
         };
         motion.update(&state_with(0, vec![u0.clone()]));
@@ -1579,6 +1603,7 @@ mod tests {
             sortie: false,
             stride: 0,
             stride_age: 0,
+            air_height: 0,
             flash_until: 0,
         }
     }
@@ -1598,6 +1623,23 @@ mod tests {
             type_id: Some("MTNK".into()),
             ..infantry(id, x, y)
         }
+    }
+
+    #[test]
+    fn air_height_lifts_the_pick_point_and_preserves_ground_projection() {
+        let motion = Motion::default();
+        let land = flat_land();
+        let mut aircraft = vehicle(1, 4, 4);
+        let cam = (10, 60);
+        let (x, y) = map_to_screen(&land, 4.0, 4.0, cam, 0.0);
+        for height in [0, 10, 500, 750, 0] {
+            aircraft.air_height = height;
+            let state = state_with(1, vec![aircraft.clone()]);
+            let pose = motion.poses(&state, &land, cam, 0.0)[0];
+            assert_eq!((pose.x, pose.y + air_lift(height)), (x, y));
+        }
+        assert_eq!(air_lift(500), 72);
+        assert_eq!(air_lift(750), 108);
     }
 
     #[test]
@@ -1638,7 +1680,7 @@ mod tests {
                 cam,
                 alpha,
                 |_, _, _| 0,
-                |_| Some([(1, -25), (2, -50)]),
+                |_| Some(([(1, -25), (2, -50)], None)),
             )[0];
             (pose.x - cx, pose.y - cy)
         };
@@ -1663,7 +1705,7 @@ mod tests {
             (0, 0),
             1.0,
             |_, _, _| 0,
-            |_| Some([(0, -235), (0, -261)]),
+            |_| Some(([(0, -235), (0, -261)], None)),
         )[0];
         let mut next = vehicle(1, 4, 3);
         next.stride = 8;
@@ -1675,7 +1717,7 @@ mod tests {
             (0, 0),
             0.0,
             |_, _, _| 0,
-            |_| Some([(0, -5), (0, -31)]),
+            |_| Some(([(0, -5), (0, -31)], None)),
         )[0];
         assert_eq!((end.x, end.y), (start.x, start.y));
         assert!(start.frame > 0);
@@ -1705,7 +1747,7 @@ mod tests {
             0.0,
             |_, _, _| 0,
             |id| match id {
-                1 => Some([(1, -25), (2, -50)]),
+                1 => Some(([(1, -25), (2, -50)], None)),
                 2 => None,
                 _ => panic!("unexpected drive lookup for {id}"),
             },

@@ -187,6 +187,7 @@ pub struct AbilityProfile {
     pub factory_plant: bool,
     pub cost_bonus: CostBonus,
     pub powered_unit: bool,
+    pub overpowerable: bool,
     pub powers_unit: String,
     pub drainable: bool,
     pub is_base_defense: bool,
@@ -224,6 +225,11 @@ pub struct AbilityProfile {
     pub hover_attack: bool,
     pub under_water: bool,
     pub number_of_docks: u8,
+    pub docking_offsets: Vec<Option<rera21_sim::battle::AirfieldSlot>>,
+    pub aircraft_turn_step32: u16,
+    pub aircraft_reload_ticks: u32,
+    pub aircraft_attack_rate_ticks: u32,
+    pub aircraft_slowdown_distance: u32,
     pub weapons_factory: bool,
     pub infantry_absorb: bool,
     pub unit_absorb: bool,
@@ -366,6 +372,7 @@ impl Default for AbilityProfile {
             factory_plant: false,
             cost_bonus: CostBonus::default(),
             powered_unit: false,
+            overpowerable: false,
             powers_unit: String::new(),
             drainable: false,
             is_base_defense: false,
@@ -394,6 +401,11 @@ impl Default for AbilityProfile {
             hover_attack: false,
             under_water: false,
             number_of_docks: 0,
+            docking_offsets: Vec::new(),
+            aircraft_turn_step32: 0,
+            aircraft_reload_ticks: 0,
+            aircraft_attack_rate_ticks: 14,
+            aircraft_slowdown_distance: 500,
             weapons_factory: false,
             infantry_absorb: false,
             unit_absorb: false,
@@ -444,9 +456,8 @@ fn parse_abilities(lookup: &SectionIndex<'_>, techno: &Techno) -> AbilityProfile
     let parasiteable_default = kind != 2;
     let bunkerable_default = kind == 1;
 
-    let burst_delays = parse_burst_delay_list(lookup.value(section, "BurstDelay").unwrap_or(""));
-    let elite_primary_name =
-        clamp_name(lookup.value(section, "ElitePrimary").unwrap_or("").trim());
+    let burst_delays = super::parse_burst_delays(lookup, section);
+    let elite_primary_name = clamp_name(lookup.primary_name(section, true));
     let elite_secondary_name =
         clamp_name(lookup.value(section, "EliteSecondary").unwrap_or("").trim());
     let elite_primary_weapon =
@@ -608,6 +619,7 @@ fn parse_abilities(lookup: &SectionIndex<'_>, techno: &Techno) -> AbilityProfile
         factory_plant: parse_bool(lookup.value(section, "FactoryPlant").unwrap_or(""), false),
         cost_bonus: parse_cost_bonus(lookup, section),
         powered_unit: parse_bool(lookup.value(section, "PoweredUnit").unwrap_or(""), false),
+        overpowerable: parse_bool(lookup.value(section, "Overpowerable").unwrap_or(""), false),
         powers_unit: clamp_name(lookup.value(section, "PowersUnit").unwrap_or("").trim()),
         drainable: parse_bool(lookup.value(section, "Drainable").unwrap_or(""), false),
         is_base_defense: parse_bool(lookup.value(section, "IsBaseDefense").unwrap_or(""), false),
@@ -645,6 +657,20 @@ fn parse_abilities(lookup: &SectionIndex<'_>, techno: &Techno) -> AbilityProfile
         hover_attack: parse_bool(lookup.value(section, "HoverAttack").unwrap_or(""), false),
         under_water: parse_bool(lookup.value(section, "Underwater").unwrap_or(""), false),
         number_of_docks: parse_docks(lookup, section),
+        docking_offsets: Vec::new(),
+        // ROT is measured in 256ths of a revolution per simulation step.
+        aircraft_turn_step32: parse_u16_clamped(lookup.value(section, "ROT").unwrap_or(""))
+            .unwrap_or(0).min(127) * 45,
+        aircraft_attack_rate_ticks: lookup.value("Attack", "Rate")
+            .and_then(super::mission_rate_ticks)
+            .unwrap_or(14),
+        aircraft_slowdown_distance: super::parse_u32_clamped(
+            lookup.value(section, "SlowdownDistance").unwrap_or(""),
+        ).unwrap_or(500),
+        aircraft_reload_ticks: super::parse_nonneg_minutes_ticks_900(
+            lookup.value(section, "ReloadRate").or_else(|| lookup.value("General", "ReloadRate"))
+                .unwrap_or(""),
+        ).unwrap_or(0),
         weapons_factory: parse_bool(lookup.value(section, "WeaponsFactory").unwrap_or(""), false),
         infantry_absorb: parse_bool(lookup.value(section, "InfantryAbsorb").unwrap_or(""), false),
         unit_absorb: parse_bool(lookup.value(section, "UnitAbsorb").unwrap_or(""), false),
@@ -661,6 +687,17 @@ fn parse_abilities(lookup: &SectionIndex<'_>, techno: &Techno) -> AbilityProfile
 
     let ammo = parse_ammo(lookup.value(section, "Ammo").unwrap_or(""));
     profile.ammo = ammo;
+    if profile.helipad {
+        profile.docking_offsets = (0..profile.number_of_docks.max(1)).map(|slot| {
+            let raw = lookup.value(section, &format!("DockingOffset{slot}"))?;
+            let mut parts = raw.split(',').map(str::trim);
+            Some(rera21_sim::battle::AirfieldSlot {
+                x: parts.next()?.parse().ok()?,
+                y: parts.next()?.parse().ok()?,
+                z: parts.next().unwrap_or("0").parse().ok()?,
+            })
+        }).collect();
+    }
     // Missing InitialAmmo inherits Ammo (reference ObjectRules behaviour).
     profile.initial_ammo = if lookup.value(section, "InitialAmmo").is_none() {
         ammo
@@ -738,20 +775,6 @@ fn weapon_to_spec_empty() -> WeaponSpec {
         rof: 0,
         verses: [1000; 11],
     }
-}
-
-fn parse_burst_delay_list(raw: &str) -> [u8; MAX_BURST_DELAYS] {
-    let mut out = [0u8; MAX_BURST_DELAYS];
-    for (i, part) in raw.split(',').take(MAX_BURST_DELAYS).enumerate() {
-        let trimmed = part.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Some(n) = parse_number(trimmed) {
-            out[i] = n.trunc().clamp(0.0, 255.0) as u8;
-        }
-    }
-    out
 }
 
 fn parse_ifv_mode(raw: &str) -> u8 {
@@ -1040,6 +1063,24 @@ mod tests {
             );
         }
         map
+    }
+
+    #[test]
+    fn aircraft_turn_slowdown_and_attack_rate_preserve_explicit_zero() {
+        let ini = sections(&[
+            ("AircraftTypes", &[("0", "JET"), ("1", "STATIC")]),
+            ("Attack", &[("Rate", "0.02")]),
+            ("JET", &[("Strength", "100"), ("ROT", "3")]),
+            ("STATIC", &[("Strength", "100"), ("ROT", "0"), ("SlowdownDistance", "0")]),
+        ]);
+        let rules = Rules::new(&ini);
+        let jet = rules.abilities(rules.get("JET").unwrap().index).unwrap();
+        assert_eq!(jet.aircraft_turn_step32, 135);
+        assert_eq!(jet.aircraft_attack_rate_ticks, 17);
+        assert_eq!(jet.aircraft_slowdown_distance, 500);
+        let stationary = rules.abilities(rules.get("STATIC").unwrap().index).unwrap();
+        assert_eq!(stationary.aircraft_turn_step32, 0);
+        assert_eq!(stationary.aircraft_slowdown_distance, 0);
     }
 
     #[test]

@@ -6,6 +6,7 @@
 
 mod opening;
 mod sites;
+mod smudges;
 mod skirmish_ai;
 
 use crate::campaign;
@@ -111,11 +112,19 @@ pub fn load(lib: &Library, cfg: &Config) -> Result<LoadedScenario, String> {
     let mut rules = load_rules_sections(lib, profile)?;
     let map_sections = ini_to_sections(&map_ini);
     rules = apply_map_rules_overlay(rules, &map_sections);
-    if let Some(art) = load_art_sections_optional(lib, profile) {
+    let cliff_back = section_field(Some(&rules), "General", "CliffBackImpassability")
+        .and_then(|s| s.trim().parse::<u8>().ok()).unwrap_or_default();
+    land.apply_cliff_back(cliff_back);
+    let art_sections = load_art_sections_optional(lib, profile);
+    let art_ini = art_sections.as_ref().map(Ini::from_sections);
+    if let (Some(art), Some(ini)) = (&art_sections, &art_ini) {
         rules = merge_art_foundations(rules, &art);
         merge_weather_rates(&mut rules, &art);
+        merge_weapon_mounts(&mut rules, &art);
+        merge_deployment_timing(&mut rules, |name| crate::art::Art::deployment_timing(lib, ini, name));
     }
 
+    let terrain_objects = terrain_occupation(&map_ini, &rules, &land.map.theater, art_sections.as_ref());
     let (mut width, mut height) = grid_size(&land.map, &[]);
     if width < 1 || height < 1 || width > MAX_DIM || height > MAX_DIM {
         return Err(format!("map size {width}x{height} exceeds session limits"));
@@ -161,7 +170,7 @@ pub fn load(lib: &Library, cfg: &Config) -> Result<LoadedScenario, String> {
         // Skirmish: reserve start cells, entityize neutral sites first so escort
         // rings avoid them, then place faction MCVs / budgeted escorts.
         let rules_ref = req.rules.as_ref();
-        let (units, types, foundations, site_facings, plan) = skirmish_units_with_sites(
+        let (units, types, foundations, site_facings, map_health, plan) = skirmish_units_with_sites(
             &mut land,
             &map_ini,
             width,
@@ -176,6 +185,7 @@ pub fn load(lib: &Library, cfg: &Config) -> Result<LoadedScenario, String> {
         req.units = units;
         req.types = types;
         req.foundations = foundations;
+        req.map_health = map_health;
         req.skirmish_ai = req.rules.is_some();
         bind_skirmish_seats(&mut req, setup)?;
         // MCV redeploy, crates and superweapons still need rule overrides.
@@ -190,7 +200,7 @@ pub fn load(lib: &Library, cfg: &Config) -> Result<LoadedScenario, String> {
         sites::claim_existing_units(&mut occupied, &req.units, &req.foundations);
         let mut owners = std::mem::take(&mut req.owners);
         let mut object_tags = std::mem::take(&mut req.object_tags);
-        sites::adopt_neutral_sites(
+        let site_health = sites::adopt_neutral_sites(
             &mut land,
             &map_ini,
             req.rules.as_ref(),
@@ -206,6 +216,7 @@ pub fn load(lib: &Library, cfg: &Config) -> Result<LoadedScenario, String> {
                 object_tags: Some(&mut object_tags),
             },
         );
+        req.map_health.extend(site_health);
         req.owners = owners;
         req.object_tags = object_tags;
     }
@@ -259,7 +270,7 @@ pub fn load(lib: &Library, cfg: &Config) -> Result<LoadedScenario, String> {
     let playable = collect_playable_mask(&land, width, height);
     let terrain = collect_terrain_bytes(&land, width, height);
     let overlays = collect_overlay_seed(&land.map, width, height);
-    let smudges = collect_smudge_seed(&map_ini, width, height);
+    let smudges = smudges::authored(&map_ini, &hud_rules, width, height);
     let response = session.start_native(
         req,
         NativeOpening {
@@ -267,6 +278,8 @@ pub fn load(lib: &Library, cfg: &Config) -> Result<LoadedScenario, String> {
             ground_levels: levels,
             facings: &initial_facings,
             terrain,
+            ramps: land.ramps(),
+            terrain_objects,
             overlays,
             smudges,
             bridges: Vec::new(),
@@ -279,12 +292,76 @@ pub fn load(lib: &Library, cfg: &Config) -> Result<LoadedScenario, String> {
         session.set_ally_build(cfg.setup.flags[4]);
         session.apply_opening_remainders(plan);
     }
+    if let (Some(art), Some(ini)) = (&art_sections, &art_ini) {
+        session.configure_impact_timing(|name| smudges::animation_ticks(lib, ini, name));
+        let requires_muzzle_art = cfg.profile.eq_ignore_ascii_case("yuri");
+        session.configure_muzzle_timing(|name| {
+            // The expansion loads an animation image only when its art
+            // section is present. Classic data can use an implicit SHP.
+            if requires_muzzle_art && ini.section(name).is_none() {
+                0
+            } else {
+                smudges::animation_ticks(lib, ini, name)
+            }
+        });
+        if let Some(name) = hud_rules.get("General", "InfantryExplode") {
+            session.set_infantry_blast_ticks(smudges::animation_ticks(lib, ini, name));
+        }
+        session.configure_vehicle_losses(|id| crate::art::Art::vehicle_loss_profile(&hud_rules, ini, id));
+        session.configure_ground_marks(smudges::configure(lib, &hud_rules, art, &land, width, height));
+    }
     // Tick-0 local ore cells: [rx, ry, raw data, credits per share] (unchanged path).
     if !session.set_map_ore(&ore) {
         return Err("map ore rejected".into());
     }
     // initial_facings returned for the desktop motion tracker (not re-seeded).
     Ok((land, session, response, map_ini, hud_rules, initial_facings))
+}
+
+/// Resolve the ground slots once, using the rules and art for this scenario.
+fn terrain_occupation(ini: &Ini, rules: &Sections, theater: &str, art: Option<&Sections>) -> Vec<(i32, i32, u8)> {
+    let Some(entries) = ini.section("Terrain") else { return Vec::new() };
+    let Some(types) = find_section_key(rules, "TerrainTypes").and_then(|k| rules.get(k)) else {
+        return Vec::new();
+    };
+    let key = if theater.eq_ignore_ascii_case("snow") {
+        "SnowOccupationBits"
+    } else {
+        "TemperateOccupationBits"
+    };
+    let mut by_name = HashMap::with_capacity(types.len());
+    for (_, name) in types {
+        let name = name.trim();
+        if name.is_empty() { continue; }
+        let mask = section_field(Some(rules), name, key)
+            .and_then(|s| s.trim().parse::<i32>().ok())
+            .unwrap_or(7) & 7;
+        let image = section_field(Some(rules), name, "Image").unwrap_or(name);
+        let size = section_field(Some(rules), name, "Foundation")
+            .or_else(|| section_field(art, image, "Foundation"))
+            .and_then(parse_valid_foundation)
+            .unwrap_or((1, 1));
+        // Terrain has its own footprint table. Its last slot is a
+        // four-by-two rectangle despite the building selector's name.
+        let size = match size {
+            (1, 1 | 2) | (2, 1..=3) | (3, 2 | 3) => size,
+            (3, 5) => (4, 2),
+            _ => continue,
+        };
+        by_name.insert(name.to_ascii_uppercase(), (mask as u8, size));
+    }
+    let mut out = Vec::with_capacity(entries.len());
+    for (location, name) in entries {
+        let Ok(packed) = location.trim().parse::<i32>() else { continue };
+        if packed <= 0 { continue; }
+        let Some(&(bits, (w, h))) = by_name.get(&name.trim().to_ascii_uppercase()) else { continue };
+        for dy in 0..h {
+            for dx in 0..w {
+                out.push((packed % 1000 + dx, packed / 1000 + dy, bits));
+            }
+        }
+    }
+    out
 }
 
 /// Row-major playable mask from terrain `in_playable` for the final battle grid.
@@ -346,11 +423,7 @@ fn collect_ground_levels(map: &Map, width: i32, height: i32) -> Vec<u8> {
     levels
 }
 
-/// Row-major theater terrain bytes from desktop surface classes.
-///
-/// Maps `SURFACE_*` → theater bytes consumed by sim `Grid::bind_surface`
-/// (water 9, rock 7, void/clear 0/1). Finer TMP types are not exposed on
-/// [`Terrain`]; overlays still stamp walls / bridges after bind.
+/// Preserve the individual TMP terrain bytes after the cliff-back pass.
 fn collect_terrain_bytes(land: &Terrain, width: i32, height: i32) -> Vec<u8> {
     let cells = if width > 0 && height > 0 {
         (width as usize).saturating_mul(height as usize)
@@ -365,12 +438,7 @@ fn collect_terrain_bytes(land: &Terrain, width: i32, height: i32) -> Vec<u8> {
     for y in 0..height {
         for x in 0..width {
             let idx = (y as usize).saturating_mul(w) + (x as usize);
-            out[idx] = match land.surface(x, y) {
-                SURFACE_WATER => 9,
-                SURFACE_BLOCKED => 7,
-                SURFACE_VOID => 0,
-                _ => 1,
-            };
+            out[idx] = land.terrain_byte(x, y);
         }
     }
     out
@@ -384,32 +452,6 @@ fn collect_overlay_seed(map: &Map, width: i32, height: i32) -> Vec<(i32, i32, u1
             continue;
         }
         out.push((*rx, *ry, u16::from(*id), *data));
-    }
-    out
-}
-
-/// Authored `[Smudge]` entries from the map INI (`name,rx,ry`).
-fn collect_smudge_seed(ini: &Ini, width: i32, height: i32) -> Vec<(i32, i32, u16, u8, u8, bool, bool)> {
-    let Some(entries) = ini.section("Smudge") else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for (_, value) in entries {
-        let mut parts = value.split(',');
-        let name = parts.next().unwrap_or("").trim();
-        let Some(rx) = parts.next().and_then(|s| s.trim().parse::<i32>().ok()) else {
-            continue;
-        };
-        let Some(ry) = parts.next().and_then(|s| s.trim().parse::<i32>().ok()) else {
-            continue;
-        };
-        if rx < 0 || ry < 0 || rx >= width || ry >= height {
-            continue;
-        }
-        let upper = name.to_ascii_uppercase();
-        let crater = upper.contains("CRATER");
-        let burn = upper.contains("BURN");
-        out.push((rx, ry, 0u16, 1u8, 1u8, crater, burn));
     }
     out
 }
@@ -629,6 +671,7 @@ fn unit_dto(id: u32, side: u8, kind: u8, x: i32, y: i32) -> UnitDto {
         sortie: false,
         stride: 0,
         stride_age: 0,
+        air_height: 0,
         flash_until: 0,
     }
 }
@@ -954,7 +997,7 @@ fn apply_map_rules_overlay(base: Sections, map: &Sections) -> Sections {
         if base_index.contains_key(&lower) {
             continue;
         }
-        if !new_type_ids.contains(&lower) {
+        if lower != "specialflags" && !new_type_ids.contains(&lower) {
             continue;
         }
         out.insert(map_key.clone(), map_entries.clone());
@@ -1097,7 +1140,7 @@ fn resolve_art_section_name(
     Some(current)
 }
 
-fn merge_art_foundations(rules: Sections, art: &Sections) -> Sections {
+fn merge_art_foundations(mut rules: Sections, art: &Sections) -> Sections {
     let art_index = index_art_sections(art);
     if art_index.is_empty() {
         return rules;
@@ -1127,9 +1170,7 @@ fn merge_art_foundations(rules: Sections, art: &Sections) -> Sections {
             .and_then(|k| rules.get(k))
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        if valid_foundation_from_entries(entries) {
-            continue;
-        }
+        let has_foundation = valid_foundation_from_entries(entries);
         let fields = entries_field_map(entries);
         let rules_image = fields
             .get("Image")
@@ -1141,6 +1182,30 @@ fn merge_art_foundations(rules: Sections, art: &Sections) -> Sections {
         let Some(art_fields) = art_index.get(&art_name.to_ascii_lowercase()) else {
             continue;
         };
+        // Keep timing from the same Image section as the animated building.
+        // Explicit scenario values win even when the foundation was supplied.
+        if let Some(entries) = section_key.as_ref().and_then(|k| rules.get_mut(k)) {
+            for name in ["IsAnimDelayedFire", "DelayedFireDelay", "FireUp"] {
+                if entries.iter().any(|(key, _)| key.eq_ignore_ascii_case(name)) {
+                    continue;
+                }
+                if let Some((_, value)) = art_fields.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)) {
+                    entries.push((name.to_string(), value.clone()));
+                }
+            }
+            let docks = entries.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case("NumberOfDocks"))
+                .and_then(|(_, v)| v.trim().parse::<u8>().ok()).unwrap_or(0);
+            for slot in 0..docks {
+                let key = format!("DockingOffset{slot}");
+                if entries.iter().any(|(k, _)| k.eq_ignore_ascii_case(&key)) { continue; }
+                if let Some((_, v)) = art_fields.iter().find(|(k, _)| k.eq_ignore_ascii_case(&key)) {
+                    entries.push((key, v.clone()));
+                }
+            }
+        }
+        if has_foundation {
+            continue;
+        }
         let foundation_text = art_fields
             .get("Foundation")
             .or_else(|| art_fields.get("foundation"))
@@ -1174,6 +1239,75 @@ fn merge_art_foundations(rules: Sections, art: &Sections) -> Sections {
         set_foundation_entry(entries, &text);
     }
     out
+}
+
+/// Bind weapon sockets and infantry action timing once per map.
+/// Preserve explicit scenario overrides.
+fn merge_weapon_mounts(rules: &mut Sections, art: &Sections) {
+    let art = index_art_sections(art);
+    let types: Vec<_> = ["VehicleTypes", "AircraftTypes", "InfantryTypes", "BuildingTypes"]
+        .iter()
+        .filter_map(|&name| Some((rules.get(find_section_key(rules, name)?)?, name == "InfantryTypes")))
+        .flat_map(|(rows, infantry)| rows.iter().map(move |(_, id)| (id.trim().to_owned(), infantry)))
+        .collect();
+    for (id, infantry) in types {
+        let Some(key) = find_section_key(rules, &id).map(str::to_owned) else { continue };
+        let Some(entries) = rules.get_mut(&key) else { continue };
+        let image = entries.iter().rev().find(|(k,_)| k.eq_ignore_ascii_case("Image"))
+            .map_or(id.as_str(), |(_,v)| v.trim());
+        let Some(fields) = art.get(&image.to_ascii_lowercase())
+            .or_else(|| art.get(&id.to_ascii_lowercase())) else { continue };
+        if infantry {
+            // Follow the body image redirect. FireUp on the Sequence is a
+            // sprite strip, whereas FireUp on the image is a scalar delay.
+            let body = fields.iter().find(|(k, _)| k.eq_ignore_ascii_case("Image"))
+                .map(|(_, value)| value.trim().to_ascii_lowercase())
+                .filter(|name| !matches!(name.as_str(), "" | "null" | "none"))
+                .and_then(|name| art.get(name.trim_end_matches(".shp").trim_end_matches(".vxl")))
+                .unwrap_or(fields);
+            if !entries.iter().any(|(k, _)| k.eq_ignore_ascii_case("FireUp"))
+                && let Some((_, value)) = body.iter().find(|(k, _)| k.eq_ignore_ascii_case("FireUp"))
+                && value.trim().parse::<u32>().is_ok()
+            {
+                entries.push(("FireUp".into(), value.clone()));
+            }
+            if let Some((_, name)) = body.iter().find(|(k, _)| k.eq_ignore_ascii_case("Sequence"))
+                && let Some(sequence) = art.get(&name.trim().to_ascii_lowercase())
+            {
+                for (action, key) in [("FireFly", "FireFlyFrames"), ("Hover", "HoverFrames")] {
+                    if !entries.iter().any(|(k, _)| k.eq_ignore_ascii_case(key))
+                        && let Some((_, strip)) = sequence.iter().find(|(k, _)| k.eq_ignore_ascii_case(action))
+                        && let Some(frames) = strip.split(',').nth(1).and_then(|n| n.trim().parse::<u16>().ok())
+                    {
+                        entries.push((key.into(), frames.to_string()));
+                    }
+                }
+            }
+        }
+        for name in ["PrimaryFireFLH","SecondaryFireFLH","Weapon1FLH","Weapon2FLH","TurretOffset"] {
+            if !entries.iter().any(|(k,_)| k.eq_ignore_ascii_case(name))
+                && let Some((_,value)) = fields.iter().find(|(k,_)| k.eq_ignore_ascii_case(name)) {
+                entries.push((name.to_owned(),value.clone()));
+            }
+        }
+    }
+}
+
+/// Bind the visible cel count and period before the simulation creates any
+/// units, including units built later. The player data on disk is unchanged.
+fn merge_deployment_timing(rules: &mut Sections, mut timing: impl FnMut(&str) -> Option<(u16, u16)>) {
+    for entries in rules.values_mut() {
+        let field = |name: &str| entries.iter().rev()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.trim());
+        let Some(name) = field("DeployingAnim") else { continue };
+        if !field("DeployToLand").is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("yes") || v.eq_ignore_ascii_case("true")) {
+            continue;
+        }
+        let Some((frames, ticks)) = timing(name) else { continue };
+        entries.push(("DeployFrames".into(), frames.to_string()));
+        entries.push(("DeployFrameTicks".into(), ticks.to_string()));
+    }
 }
 
 /// Resolve cloud animation rates once, before the headless simulation is created.
@@ -1678,6 +1812,7 @@ type SkirmishStartUnits = (
     BTreeMap<String, String>,
     BTreeMap<String, [i32; 2]>,
     HashMap<u32, u8>,
+    HashMap<u32, u16>,
     OpeningPlan,
 );
 
@@ -1710,7 +1845,7 @@ fn skirmish_units_with_sites(
 
     // Entityize Neutral/Special/Civilian capturable / shelter pads before escorts.
     // Skirmish keeps owners / object_tags unset (campaign binds those maps).
-    sites::adopt_neutral_sites(
+    let map_health = sites::adopt_neutral_sites(
         land,
         map_ini,
         rules,
@@ -1786,7 +1921,7 @@ fn skirmish_units_with_sites(
             register_escort(&mut units, &mut types, &mut next_id, side, escort);
         }
     }
-    Ok((units, types, foundations, facings, plan))
+    Ok((units, types, foundations, facings, map_health, plan))
 }
 
 #[cfg(test)]
@@ -2141,6 +2276,123 @@ mod tests {
     }
 
     #[test]
+    fn airport_slots_resolve_image_offsets_and_aircraft_use_the_authored_flight_rules() {
+        let mut rules = Sections::new();
+        rules.insert("General".into(), vec![
+            ("FlightLevel".into(), "1500".into()), ("ReloadRate".into(), "0.3".into()),
+        ]);
+        rules.insert("BuildingTypes".into(), vec![("0".into(), "AIRPORT".into())]);
+        rules.insert("AircraftTypes".into(), vec![("0".into(), "PLANE".into())]);
+        rules.insert("PLANE".into(), vec![
+            ("ROT".into(), "3".into()), ("Ammo".into(), "1".into()),
+            ("AirportBound".into(), "yes".into()),
+        ]);
+        rules.insert("AIRPORT".into(), vec![
+            ("Image".into(), "PAD".into()), ("Foundation".into(), "3x2".into()),
+            ("Helipad".into(), "yes".into()), ("NumberOfDocks".into(), "2".into()),
+            ("DockingOffset1".into(), "48, 96, 2".into()),
+        ]);
+        let mut art = Sections::new();
+        art.insert("PAD".into(), vec![
+            ("DockingOffset0".into(), "0,-128,0".into()),
+            ("DockingOffset1".into(), "0,128,0".into()),
+        ]);
+        let sections = merge_art_foundations(rules, &art);
+        let rules = rera21_match::rules::Rules::new(&sections);
+        let slots = &rules.abilities(rules.get("AIRPORT").unwrap().index).unwrap().docking_offsets;
+        assert_eq!(slots.len(), 2);
+        let first = slots[0].unwrap();
+        let second = slots[1].unwrap();
+        assert_eq!((first.x, first.y, first.z), (0, -128, 0));
+        assert_eq!((second.x, second.y, second.z), (48, 96, 2));
+        let plane = rules.get("PLANE").unwrap();
+        let profile = rules.abilities(plane.index).unwrap();
+        assert_eq!(rules.flight_level_of(plane), 1500);
+        assert!(profile.airport_bound);
+        assert_eq!((profile.aircraft_turn_step32, profile.aircraft_reload_ticks), (135, 270));
+        assert_eq!((profile.initial_ammo, profile.ammo), (1, 1));
+    }
+
+    #[test]
+    fn deployment_timing_uses_only_the_effective_landing_animation() {
+        let mut rules = Sections::new();
+        for (id, flag) in [("PLANE", "no"), ("COPTER", "yes")] {
+            rules.insert(id.into(), vec![
+                ("DeployToLand".into(), flag.into()),
+                ("DeployingAnim".into(), "Old".into()),
+                ("DeployingAnim".into(), "Current".into()),
+            ]);
+        }
+        merge_deployment_timing(&mut rules, |name| (name == "Current").then_some((11, 9)));
+        let merged = Ini::from_sections(&rules);
+        assert_eq!(merged.get("COPTER", "DeployFrames"), Some("11"));
+        assert_eq!(merged.get("COPTER", "DeployFrameTicks"), Some("9"));
+        assert_eq!(merged.get("PLANE", "DeployFrames"), None);
+    }
+
+    #[test]
+    fn flight_infantry_use_body_fire_up_unless_overridden() {
+        let mut rules = Sections::new();
+        rules.insert("InfantryTypes".into(), vec![("0".into(), "TROOPER".into())]);
+        rules.insert("TROOPER".into(), vec![
+            ("Locomotor".into(), "Jumpjet".into()), ("Image".into(), "Suit".into()),
+        ]);
+        let mut art = Sections::new();
+        art.insert("SUIT".into(), vec![
+            ("Image".into(), "body.shp".into()), ("FireUp".into(), "5".into()),
+        ]);
+        art.insert("BODY".into(), vec![
+            ("Sequence".into(), "Moves".into()), ("FireUp".into(), "2".into()),
+        ]);
+        art.insert("MOVES".into(), vec![
+            ("FireUp".into(), "35,4,4".into()), ("FireFly".into(), "80,7,7".into()),
+            ("Hover".into(), "160,5,5".into()),
+        ]);
+        let timing = |mut sections: Sections, art: &Sections| {
+            merge_weapon_mounts(&mut sections, art);
+            let rules = rera21_match::rules::Rules::new(&sections);
+            let jet = rules.get("TROOPER").unwrap().jumpjet.unwrap();
+            (jet.ground_fire_up, jet.fire_frames, jet.hover_frames)
+        };
+        assert_eq!(timing(rules.clone(), &art), (2, 7, 5));
+        let mut overridden = rules.clone();
+        overridden.get_mut("TROOPER").unwrap().extend([
+            ("fireup".into(), "0".into()), ("hoverframes".into(), "9".into()),
+        ]);
+        assert_eq!(timing(overridden, &art), (0, 7, 9));
+        let mut disabled = rules.clone();
+        disabled.get_mut("TROOPER").unwrap().push(("HoverFrames".into(), "0".into()));
+        assert_eq!(timing(disabled, &art), (2, 7, 0));
+        art.get_mut("BODY").unwrap().pop();
+        assert_eq!(timing(rules.clone(), &art), (0, 7, 5));
+        art.get_mut("MOVES").unwrap().pop();
+        assert_eq!(timing(rules.clone(), &art), (0, 7, 0));
+        art.remove("MOVES");
+        assert_eq!(timing(rules, &art), (0, 0, 0));
+    }
+
+    #[test]
+    fn prism_art_fire_delay_honors_image_and_scenario_overrides() {
+        let mut rules = Sections::new();
+        rules.insert("General".into(), vec![("PrismType".into(), "TOWER".into())]);
+        rules.insert("BuildingTypes".into(), vec![("0".into(), "TOWER".into())]);
+        rules.insert("TOWER".into(), vec![
+            ("Image".into(), "LENS".into()), ("Foundation".into(), "1x1".into()),
+        ]);
+        let mut art = Sections::new();
+        art.insert("LENS".into(), vec![
+            ("IsAnimDelayedFire".into(), "yes".into()), ("DelayedFireDelay".into(), "28".into()),
+        ]);
+        let delay = |rules| {
+            let sections = merge_art_foundations(rules, &art);
+            rera21_match::rules::Rules::new(&sections).general.prism.fire_up
+        };
+        assert_eq!(delay(rules.clone()), 28);
+        rules.get_mut("TOWER").unwrap().push(("DelayedFireDelay".into(), "7".into()));
+        assert_eq!(delay(rules), 7);
+    }
+
+    #[test]
     fn art_foundation_fills_missing_building_foundation() {
         let mut rules = Sections::new();
         rules.insert("BuildingTypes".into(), vec![("0".into(), "GACNST".into())]);
@@ -2270,6 +2522,7 @@ mod tests {
             faction: 0,
             speed: 6,
             direct: false,
+            offscreen: false,
             frames: None,
             snapshot: None,
             script: None,
@@ -2655,6 +2908,17 @@ mod tests {
         assert_eq!(meta["Lighting"].len(), 1);
         let other = Ini::parse(b"[Basic]\nPlayer=FORCE\n").unwrap();
         assert!(skirmish_metadata(&ini_to_sections(&other)).is_none());
+    }
+
+    #[test]
+    fn terrain_occupation_uses_registered_types_and_theater_specific_low_bits() {
+        let rules = Ini::parse(b"[TerrainTypes]\n0=OAK\n1=PINE\n2=BUSH\n[OAK]\nTemperateOccupationBits=12\nSnowOccupationBits=-2\n[BUSH]\nTemperateOccupationBits=8\n").unwrap();
+        let map = Ini::parse(b"[Terrain]\n75089=Oak\n77087=PINE\nBAD=OAK\n-2=OAK\n4009=BAD\n5009=BUSH\n").unwrap();
+        let rules = ini_to_sections(&rules);
+        assert_eq!(terrain_occupation(&map, &rules, "URBAN", None), [(89, 75, 4), (87, 77, 7), (9, 5, 0)]);
+        let art = ini_to_sections(&Ini::parse(b"[PINE]\nFoundation=2x1\n").unwrap());
+        assert_eq!(terrain_occupation(&map, &rules, "URBAN", Some(&art))[2], (88, 77, 7));
+        assert_eq!(terrain_occupation(&map, &rules, "snow", None), [(89, 75, 6), (87, 77, 7), (9, 5, 7)]);
     }
 
     #[test]

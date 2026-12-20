@@ -139,7 +139,7 @@ pub struct Hud {
     tip_last_pos: Option<(i32, i32)>,
     /// After click / 10s auto-hide: stay quiet until the pointer moves.
     tip_suppress: bool,
-    /// Shared UI clock override for presentation tests.
+    /// Scripted capture time. Interactive play uses the monotonic clock.
     ui_clock: Option<Instant>,
     icon_flashes: HashMap<String, u32>,
     last_cue_seq: u32,
@@ -977,6 +977,10 @@ impl Hud {
 
     fn push_hit(&mut self, hit: HitRegion) {
         self.hits.push(hit);
+    }
+
+    pub(crate) fn set_capture_time(&mut self, time: Instant) {
+        self.ui_clock = Some(time);
     }
 
     fn ui_now(&self) -> Instant {
@@ -2835,6 +2839,7 @@ mod tests {
             sortie: false,
             stride: 0,
             stride_age: 0,
+            air_height: 0,
             flash_until: 0,
         }
     }
@@ -5508,6 +5513,7 @@ mod tests {
                 sortie: false,
                 stride: 0,
                 stride_age: 0,
+                air_height: 0,
                 flash_until: 0,
             }];
         }

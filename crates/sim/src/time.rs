@@ -3,6 +3,7 @@
 pub mod activity;
 pub mod countdown;
 pub mod random;
+pub(crate) mod scenario;
 
 /// Simulation ticks that equal one game second (match clock / countdown seconds).
 pub const BASE_TICKS_PER_SECOND: u32 = 15;

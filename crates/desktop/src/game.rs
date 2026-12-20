@@ -45,7 +45,6 @@ const EDGE_PX: i32 = 28;
 const EDGE_SPEED: f64 = 0.55;
 const CAM_KEY_STEP: i32 = 48;
 const MAX_STEP_BATCH: u32 = 8;
-const REPORT_UNITS: usize = 30;
 const MAX_SPEED: u32 = 9;
 const BAR_Y0: i32 = 928;
 /// Bottommost pixels that still allow downward edge-pan over bar buttons.
@@ -377,6 +376,10 @@ impl Game {
         }
     }
 
+    pub(crate) fn set_capture_time(&mut self, time: std::time::Instant) {
+        self.hud.set_capture_time(time);
+    }
+
     /// Render current orders before advancing the battle. Use the same phase
     /// every frame so a command cannot repeat one pose and skip the next.
     #[must_use]
@@ -559,6 +562,8 @@ impl Game {
         };
         let (beams, shot_beams) = report_beam_counts(self.art.as_ref(), self.state.as_ref());
         let mut vehicles=Vec::new();
+        let mut surfaces = Vec::new();
+        let mut mounts = Vec::new();
         let mut unlocked=Vec::new();
         let mut occupied=Vec::new();
         let mut orders=Vec::new();
@@ -588,7 +593,22 @@ impl Game {
             }
         }
         if let (Some(s),Some(BattleResponse::State{units,catalog,cargo,..}))=(&self.session,&self.state) {
-            for u in units.iter().filter(|u|u.hp>0 && u.kind==1) {
+            for u in units.iter().filter(|u| u.hp > 0) {
+                if u.kind == 2 {
+                    if let Some((yaw, _)) = s.turret_pose(u.id) {
+                        mounts.push((u.id, yaw));
+                    }
+                    continue;
+                }
+                if u.kind != 1 && u.air_height == 0 {
+                    continue;
+                }
+                if let Some(([x, y, z], deck)) = s.surface_position(u.id) {
+                    surfaces.push((u.id, x, y, z, deck));
+                }
+                if u.kind != 1 {
+                    continue;
+                }
                 let mine=s.miner_view(u.id).map(|m|serde_json::json!({
                     "ore":m.ore,"gems":m.gems,"capacity":m.capacity,
                     "gathering":m.gathering,"unloading":m.unloading
@@ -600,7 +620,17 @@ impl Game {
                 occupied.extend(rows.iter().map(|r|(r.carrier,r.passengers.len())));
             }
         }
-        let value = serde_json::json!({
+        // Only inspect the filtered snapshot. Scripted captures share this path
+        // with live rendering and never query hidden combatants.
+        let (shots, impacts, altitude) = match self.state.as_ref() {
+            Some(BattleResponse::State { shots, impacts, units, .. }) => {
+                let heights = units.iter().filter(|u| u.air_height != 0)
+                    .map(|u| [u.id, u.air_height]).collect::<Vec<_>>();
+                (shots.as_slice(), impacts.as_deref().map_or(&[][..], Vec::as_slice), heights)
+            }
+            _ => (&[][..], &[][..], Vec::new()),
+        };
+        let mut value = serde_json::json!({
             "tick": tick,
             "unlocked":unlocked,
             "vehicles":vehicles,
@@ -651,6 +681,17 @@ impl Game {
             "beams": beams,
             "shotBeams": shot_beams,
         });
+        value["surfaces"] = serde_json::json!(surfaces);
+        value["mounts"] = serde_json::json!(mounts);
+        value["shots"] = serde_json::json!(shots);
+        value["impacts"] = serde_json::json!(impacts);
+        value["altitude"] = serde_json::json!(altitude);
+        if let Some(session) = &self.session {
+            let missiles: Vec<_> = session.visible_missiles().iter()
+                .map(|s| (s.tick, s.from, s.launched, s.position))
+                .collect();
+            value["missiles"] = serde_json::json!(missiles);
+        }
         serde_json::to_string(&value).unwrap_or_else(|_| {
             "{\"tick\":0,\"speed\":0,\"paused\":false,\"menu\":true,\"hud_menu\":false,\"mode\":\"normal\",\"message\":null,\"selected\":[],\"credits\":0,\"cam\":[0,0],\"winner\":null,\"units\":[],\"vision\":null,\"production\":[],\"catalog\":[],\"page\":\"main\",\"map\":\"\",\"seed\":0,\"unitCount\":0,\"faction\":0,\"flags\":[true,true,true,true,true],\"seats\":[],\"visibleSides\":{},\"transitioning\":false,\"loadingPercent\":null,\"beams\":0,\"shotBeams\":0}".into()
         })
@@ -790,7 +831,7 @@ impl Game {
             land,
             session,
             state,
-            decor,
+            mut decor,
             art,
             fog,
             motion,
@@ -801,6 +842,9 @@ impl Game {
         let lim = land.camera_limits(CAM_ORIGIN_X * 2, CAM_ORIGIN_Y * 2);
         let mut cam = center_camera(&land, &state);
         cam = clamp_cam(lim, cam);
+        // Input and the framebuffer use the full canvas. The initial depth
+        // plane is centred in the usable field above the command strip.
+        decor.set_depth_origin(cam.1 - BAR_Y0 / 2);
         self.clock.set_local_speed(self.cfg.speed);
         self.clock.reset();
         self.pending_order_tick = None;
@@ -1163,7 +1207,7 @@ impl Game {
             // Ground orders stay on playable cells; unit/building picks use feet
             // via Input::release (roof in view with foundation in B still hits).
             let cell = if (0..BATTLE_W).contains(&px) && (0..BATTLE_H).contains(&py) {
-                land.pick(wx, wy)
+                land.pick_surface(wx, wy, session)
                     .filter(|&(cx, cy)| land.in_playable(cx, cy))
             } else {
                 None
@@ -1265,12 +1309,16 @@ impl Game {
                 // Fast-forward may replace state several times before draw — retain beams now.
                 if let (Some(art), Some(land)) = (self.art.as_mut(), self.land.as_ref()) {
                     if stepping {
-                        scene::accept_effects(art, &self.lib, land, &resp, self.state.as_ref());
+                        scene::accept_effects(art, &self.lib, land, &resp, self.state.as_ref(), session.round_samples());
+                        art.sync_impact_clocks(|id| session.impact_age(id));
                     } else {
                         scene::retain_combat_beams(art, land, &resp);
                     }
-                    for (event, tid) in session.drain_combat_visuals() {
-                        art.note_combat(&self.lib, event, tid.as_deref());
+                    for wake in session.drain_wakes() {
+                        art.note_wake(&self.lib, wake);
+                    }
+                    for (event, tid, loss) in session.drain_combat_effects() {
+                        art.note_combat_effect(&self.lib, event, tid.as_deref(), loss.as_ref(), Some(land));
                     }
                 }
                 self.state = Some(resp);
@@ -1529,13 +1577,12 @@ impl Game {
             }
             _ => Vec::new(),
         };
-        let mut rows = Vec::new();
-        for unit in units.iter().take(REPORT_UNITS) {
-            let (sx, sy) = poses
-                .iter()
-                .find(|p| p.id == unit.id)
-                .map(|p| (p.x, p.y))
-                .unwrap_or((0, 0));
+        // The pose pass keeps snapshot order and omits destroyed units.
+        let mut poses = poses.iter().peekable();
+        let mut rows = Vec::with_capacity(units.len());
+        for unit in units.iter() {
+            let (sx, sy) = poses.next_if(|p| p.id == unit.id)
+                .map_or((0, 0), |p| (p.x, p.y));
             let type_id = match unit.type_id.as_deref() {
                 Some(t) => serde_json::json!(t),
                 None => serde_json::Value::Null,
@@ -1544,7 +1591,6 @@ impl Game {
                 unit.id, type_id, unit.side, unit.x, unit.y, unit.hp, sx, sy
             ]));
         }
-        // Full fog-filtered unit list (not capped by REPORT_UNITS).
         let visible_sides = report_visible_sides(units);
         (*credits, winner_json, rows, visible_sides)
     }
@@ -2034,6 +2080,7 @@ mod tests {
                 sortie: false,
                 stride: 0,
                 stride_age: 0,
+                air_height: 0,
                 flash_until: 0,
             },
             UnitDto {
@@ -2049,6 +2096,7 @@ mod tests {
                 sortie: false,
                 stride: 0,
                 stride_age: 0,
+                air_height: 0,
                 flash_until: 0,
             },
             UnitDto {
@@ -2064,6 +2112,7 @@ mod tests {
                 sortie: false,
                 stride: 0,
                 stride_age: 0,
+                air_height: 0,
                 flash_until: 0,
             },
         ];
@@ -2083,6 +2132,7 @@ mod tests {
             sortie: false,
             stride: 0,
             stride_age: 0,
+            air_height: 0,
             flash_until: 0,
         }];
         assert_eq!(focus_cell(&dead_only, true), None);
@@ -2106,6 +2156,7 @@ mod tests {
                 sortie: false,
                 stride: 0,
                 stride_age: 0,
+                air_height: 0,
                 flash_until: 0,
             },
             UnitDto {
@@ -2121,6 +2172,7 @@ mod tests {
                 sortie: false,
                 stride: 0,
                 stride_age: 0,
+                air_height: 0,
                 flash_until: 0,
             },
             UnitDto {
@@ -2136,6 +2188,7 @@ mod tests {
                 sortie: false,
                 stride: 0,
                 stride_age: 0,
+                air_height: 0,
                 flash_until: 0,
             },
         ];
@@ -2480,6 +2533,7 @@ mod tests {
                 sortie: false,
                 stride: 0,
                 stride_age: 0,
+                air_height: 0,
                 flash_until: 0,
             }
         }
@@ -2574,6 +2628,9 @@ mod tests {
         assert_eq!(report_beam_counts(None, None), (0, 0));
         let mut art = Art::bare_beams_host();
         art.beams.entries.push(crate::art::BeamEntry {
+            laser: None,
+            source_air_height: 0,
+            target_air_height: 0,
             from: 1,
             to: 2,
             fire_tick: 3,
@@ -2590,6 +2647,7 @@ mod tests {
         });
         let shots = vec![
             ShotDto {
+                laser: None,
                 from: 1,
                 to: 2,
                 x: 0,
@@ -2606,9 +2664,15 @@ mod tests {
                 hull_yaw32: 0,
                 source_lift: 0,
                 impact_light: None,
+                animation_id: 0,
+                source_air_height: 0,
+                target_air_height: 0,
+                arc: None,
+                projectile_position: None,
                 target_lift: 0,
             },
             ShotDto {
+                laser: None,
                 from: 3,
                 to: 4,
                 x: 0,
@@ -2625,6 +2689,11 @@ mod tests {
                 hull_yaw32: 0,
                 source_lift: 0,
                 impact_light: None,
+                animation_id: 0,
+                source_air_height: 0,
+                target_air_height: 0,
+                arc: None,
+                projectile_position: None,
                 target_lift: 0,
             },
         ];
@@ -2820,6 +2889,7 @@ mod tests {
             faction: 0,
             speed: 6,
             direct: false,
+            offscreen: false,
             frames: None,
             snapshot: None,
             script: None,
@@ -2884,6 +2954,7 @@ mod tests {
                 sortie: false,
                 stride: 0,
                 stride_age: 0,
+                air_height: 0,
                 flash_until: 0,
             });
         }
@@ -2900,6 +2971,7 @@ mod tests {
             sortie: false,
             stride: 0,
             stride_age: 0,
+            air_height: 0,
             flash_until: 0,
         });
         units.push(UnitDto {
@@ -2915,6 +2987,7 @@ mod tests {
             sortie: false,
             stride: 0,
             stride_age: 0,
+            air_height: 0,
             flash_until: 0,
         });
         let sides = report_visible_sides(&units);
@@ -2949,6 +3022,7 @@ mod tests {
             sortie: false,
             stride: 0,
             stride_age: 0,
+            air_height: 0,
             flash_until: 0,
         };
         let state = BattleResponse::State {
