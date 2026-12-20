@@ -22,6 +22,16 @@ struct Pending {
 }
 
 impl Pending {
+    fn new(tick: u32, x: i32, y: i32, effect: GroundEffect, animation_id: u64) -> Option<Self> {
+        (effect.crater || effect.scorch).then_some(Self {
+            due: tick.saturating_add(effect.delay),
+            animation_id,
+            x,
+            y,
+            effect,
+        })
+    }
+
     // An impact that ended without reaching its middle cannot leave a mark.
     // Unclocked effects and immediate first-frame marks use their creation step.
     fn ready(&self, tick: u32, age: impl FnOnce(u64) -> Option<u32>) -> Option<bool> {
@@ -33,6 +43,29 @@ impl Pending {
         }
         Some(age(self.animation_id)? >= self.effect.delay)
     }
+}
+
+// Each source receives increasing animation ids from the same visit queue.
+// Merge only new requests. An unclocked entry (id zero) keeps its position
+// within its source and cannot hold up a later clocked entry in that source.
+fn visit_order(
+    impacts: impl Iterator<Item = Pending>,
+    losses: impl Iterator<Item = Pending>,
+    fragments: impl Iterator<Item = Pending>,
+) -> impl Iterator<Item = Pending> {
+    fn merge(
+        left: impl Iterator<Item = Pending>,
+        right: impl Iterator<Item = Pending>,
+    ) -> impl Iterator<Item = Pending> {
+        let mut left = left.peekable();
+        let mut right = right.peekable();
+        std::iter::from_fn(move || match (left.peek(), right.peek()) {
+            (Some(a), Some(b)) if a.animation_id > b.animation_id => right.next(),
+            (Some(_), _) => left.next(),
+            _ => right.next(),
+        })
+    }
+    merge(merge(impacts, losses), fragments)
 }
 
 #[derive(Default)]
@@ -75,18 +108,6 @@ impl GroundMarks {
             .collect();
         if choices.iter().any(|m| m.crater || m.scorch) {
             self.losses.insert(name.to_ascii_uppercase(), choices);
-        }
-    }
-
-    fn request(&mut self, tick: u32, x: i32, y: i32, effect: GroundEffect, id: u64) {
-        if effect.crater || effect.scorch {
-            self.pending.push(Pending {
-                due: tick.saturating_add(effect.delay),
-                animation_id: id,
-                x,
-                y,
-                effect,
-            });
         }
     }
 
@@ -162,10 +183,6 @@ impl GroundMarks {
     }
 }
 
-pub fn loss_seed(target: u32, tick: u32) -> u32 {
-    target.wrapping_mul(2654435761) ^ tick.rotate_left(13)
-}
-
 impl BattleSession {
     pub fn configure_ground_marks(&mut self, marks: GroundMarks) {
         self.ground_marks = marks;
@@ -183,54 +200,53 @@ impl BattleSession {
         let Some(battle) = self.battle.as_mut() else {
             return;
         };
-        for shot in battle.impacts() {
+        let impacts = battle.impacts().iter().filter_map(|shot| {
             if shot.effect.target_air_height >= 30 || battle.unit_on_bridge(shot.to) {
-                continue;
+                return None;
             }
             let anim = self
                 .rules
                 .as_ref()
                 .map_or(shot.anim, |r| r.weapons.shot_art(shot).0);
-            let Some(effect) = marks
+            let effect = marks
                 .animations
                 .get(&anim.map(|b| b.to_ascii_uppercase()))
-                .copied()
-            else {
-                continue;
-            };
-            marks.request(
+                .copied()?;
+            Pending::new(
                 shot.tick,
                 shot.tx,
                 shot.ty,
                 effect,
                 shot.effect.animation_id,
-            );
-        }
-        for e in battle.combat_visuals() {
+            )
+        });
+        let losses = battle.combat_visuals().iter().filter_map(|e| {
             if e.deck != 0 || e.kind != CombatVisualKind::VehicleDeath {
-                continue;
+                return None;
             }
-            let Some(id) = self
-                .unit_meta
-                .get(&e.target)
-                .and_then(|m| m.type_id.as_deref())
-            else {
-                continue;
-            };
-            let Some(choices) = marks.losses.get(id) else {
-                continue;
-            };
-            let Some(loss) = battle.vehicle_loss(e.target) else {
-                continue;
-            };
-            let Some(effect) = loss.explosion.and_then(|index| choices.get(index)) else {
-                continue;
-            };
-            // A deferred first visit delays the middle by one step. Drawing
-            // retains an additional first frame, which has no logical visit.
-            let hold = u32::from(loss.deferred_explosion && effect.delay != 0);
-            marks.request(e.tick.saturating_add(hold), e.x, e.y, *effect, 0);
-        }
+            let id = self.unit_meta.get(&e.target)?.type_id.as_deref()?;
+            let choices = marks.losses.get(id)?;
+            let loss = battle.vehicle_loss(e.target)?;
+            let effect = choices.get(loss.explosion?)?;
+            Pending::new(e.tick, e.x, e.y, *effect, loss.explosion_id)
+        });
+        let fragments = battle.fragment_effects().iter().filter_map(|emission| {
+            if !emission.on_ground {
+                return None;
+            }
+            let effect = marks.animations.get(&emission.name).copied()?;
+            let [x, y, _] = emission.position;
+            Pending::new(
+                emission.tick,
+                (x + 128).div_euclid(256),
+                (y + 128).div_euclid(256),
+                effect,
+                emission.animation_id,
+            )
+        });
+        marks
+            .pending
+            .extend(visit_order(impacts, losses, fragments));
         let now = battle.tick_count();
         marks.settle(battle, now);
     }
@@ -239,6 +255,12 @@ impl BattleSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl GroundMarks {
+        fn request(&mut self, tick: u32, x: i32, y: i32, effect: GroundEffect, id: u64) {
+            self.pending.extend(Pending::new(tick, x, y, effect, id));
+        }
+    }
 
     fn template(kind: u16, size: u8, burn: bool) -> FieldSmudge {
         FieldSmudge {
@@ -251,6 +273,66 @@ mod tests {
             burn,
         }
     }
+
+    #[test]
+    fn shared_cell_and_family_draws_follow_animation_creation_order() {
+        let mut marks = GroundMarks::new(
+            4,
+            vec![true; 4],
+            vec![template(1, 1, false), template(2, 1, true)],
+        );
+        let mut battle = rera21_sim::battle::Battle::new(4, 1, vec![], vec![false; 4]);
+        battle.seed_scenario(2);
+        let crater = GroundEffect {
+            crater: true,
+            ..Default::default()
+        };
+        let scorch = GroundEffect {
+            scorch: true,
+            ..Default::default()
+        };
+        let mixed = GroundEffect {
+            scorch: true,
+            ..crater
+        };
+        // The older pending mark stays first. The loss beats its own impact
+        // to cell 0, and the fragment takes the first mixed roll (scorch).
+        marks.request(10, 3, 0, GroundEffect { delay: 1, ..crater }, 0);
+        let at = |x, effect, id| Pending::new(11, x, 0, effect, id).unwrap();
+        marks.pending.extend(visit_order(
+            [at(0, crater, 22), at(2, mixed, 26)].into_iter(),
+            std::iter::once(at(0, scorch, 20)),
+            std::iter::once(at(1, mixed, 21)),
+        ));
+        marks.settle(&mut battle, 11);
+        assert_eq!(
+            battle
+                .field_smudges()
+                .iter()
+                .map(|m| (m.x, m.kind))
+                .collect::<Vec<_>>(),
+            [(3, 1), (0, 2), (1, 2), (2, 1)]
+        );
+        assert!(marks.pending.is_empty());
+    }
+
+    #[test]
+    fn unclocked_requests_keep_source_order_without_masking_later_ids() {
+        let e = GroundEffect {
+            crater: true,
+            ..Default::default()
+        };
+        let at = |x, id| Pending::new(4, x, 0, e, id).unwrap();
+        let cells = visit_order(
+            [at(0, 3), at(1, 0), at(2, 5)].into_iter(),
+            [at(3, 0), at(4, 2), at(5, 6)].into_iter(),
+            std::iter::once(at(6, 4)),
+        )
+        .map(|mark| mark.x)
+        .collect::<Vec<_>>();
+        assert_eq!(cells, [3, 4, 0, 1, 6, 2, 5]);
+    }
+
     #[test]
     fn ground_contact_tracks_the_actual_middle_visit_of_its_own_animation() {
         let mut marks = GroundMarks::default();
@@ -361,7 +443,13 @@ mod tests {
         marks.settle(&mut battle, 4);
         marks.settle(&mut battle, 4);
         assert!(marks.pending.is_empty());
-        assert_eq!(battle.field_smudges(), &[FieldSmudge { x: 1, ..template(1, 1, false) }]);
+        assert_eq!(
+            battle.field_smudges(),
+            &[FieldSmudge {
+                x: 1,
+                ..template(1, 1, false)
+            }]
+        );
     }
 
     #[test]

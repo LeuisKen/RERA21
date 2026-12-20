@@ -5,6 +5,7 @@
 //! Missing TMP sub-slots are counted, never invented.
 
 mod bounds;
+pub(crate) mod occlusion;
 
 use crate::canvas::{Canvas, Image};
 use crate::library::Library;
@@ -50,6 +51,8 @@ struct TheaterSpec {
 
 struct Art {
     image: Image,
+    /// Per-pixel TMP depth, in the same coordinates as the composed image.
+    depth: Box<[u8]>,
     ox: i32,
     oy: i32,
     bw: i32,
@@ -854,8 +857,15 @@ fn compose_art(bw: usize, bh: usize, tile: &TmpTile, palette: &Palette) -> Resul
     }
     let (cw, ch) = (cw as usize, ch as usize);
     let mut pixels = vec![0u8; cw.saturating_mul(ch).saturating_mul(4)];
+    let mut depth = if tile.z.is_empty() && tile.extra_z.is_empty() {
+        Vec::new()
+    } else {
+        vec![u8::MAX; cw * ch]
+    };
     blit_indexed(
         &mut pixels,
+        &mut depth,
+        &tile.z,
         cw,
         ch,
         ox,
@@ -868,6 +878,8 @@ fn compose_art(bw: usize, bh: usize, tile: &TmpTile, palette: &Palette) -> Resul
     if has_extra {
         blit_indexed(
             &mut pixels,
+            &mut depth,
+            &tile.extra_z,
             cw,
             ch,
             ex,
@@ -881,6 +893,7 @@ fn compose_art(bw: usize, bh: usize, tile: &TmpTile, palette: &Palette) -> Resul
     let (color_left, color_right) = resolve_radar_colors(tile, &tile.pixels[..main_len], palette);
     Ok(Art {
         image: Image::new(cw, ch, pixels),
+        depth: depth.into_boxed_slice(),
         ox,
         oy,
         bw: bw as i32,
@@ -1043,6 +1056,8 @@ fn put_radar_pixel(pixels: &mut [u8], rw: i32, x: i32, y: i32, rgb: [u8; 3]) {
 #[allow(clippy::too_many_arguments)]
 fn blit_indexed(
     dst: &mut [u8],
+    depth: &mut [u8],
+    source_z: &[u8],
     dw: usize,
     dh: usize,
     dx: i32,
@@ -1066,6 +1081,9 @@ fn blit_indexed(
             }
             let o = ((py as usize) * dw + (px as usize)) * 4;
             dst[o..o + 4].copy_from_slice(&rgba);
+            if !depth.is_empty() {
+                depth[o / 4] = source_z.get(row * iw + col).copied().unwrap_or(u8::MAX);
+            }
         }
     }
 }
@@ -1179,6 +1197,7 @@ pub(crate) fn test_terrain_with_map(
             let id = arts.len();
             let color = synthetic_radar_color(terrain);
             arts.push(Art {
+                depth: Box::default(),
                 image: Image::new(1, 1, vec![color[0], color[1], color[2], 255]),
                 ox: 0,
                 oy: 0,
@@ -1213,6 +1232,7 @@ pub(crate) fn test_terrain_with_map(
     }
     if arts.is_empty() {
         arts.push(Art {
+            depth: Box::default(),
             image: Image::new(1, 1, vec![0, 0, 0, 0]),
             ox: 0,
             oy: 0,
@@ -1485,8 +1505,8 @@ mod tests {
             radar_right: [90, 110, 70],
             pixels: vec![1, 0, 0, 1],
             extra: vec![2, 2],
-            z: Vec::new(),
-            extra_z: Vec::new(),
+            z: vec![3, 4, 5, 6],
+            extra_z: vec![7, 8],
         };
         let art = compose_art(2, 2, &tile, &pal).expect("compose");
         assert_eq!(art.terrain, 13);
@@ -1497,6 +1517,15 @@ mod tests {
         // Main pixel (0,0) lands at (ox,oy) with palette index 1.
         let o = ((art.oy as usize) * art.image.w + art.ox as usize) * 4;
         assert_eq!(&art.image.pixels[o..o + 4], &[10, 20, 30, 255]);
+        assert_eq!(&art.depth[..2], &[7, 8]);
+        assert_eq!(art.depth[o / 4], 3);
+        assert_eq!(art.depth[o / 4 + 1], u8::MAX);
+        let mut overlap = tile;
+        overlap.extra_x = overlap.x;
+        overlap.extra_y = overlap.y;
+        overlap.extra = vec![0, 2];
+        let shared = compose_art(2, 2, &overlap, &pal).unwrap();
+        assert_eq!(&*shared.depth, &[3, 8, u8::MAX, 6]);
         // Header RGB is halved for the radar plate.
         assert_eq!(art.color_left, [50, 60, 40]);
         assert_eq!(art.color_right, [45, 55, 35]);
@@ -1532,6 +1561,7 @@ mod tests {
     #[test]
     fn radar_dual_face_paints_left_then_right_at_scale_one() {
         let arts = vec![Art {
+            depth: Box::default(),
             image: Image::new(1, 1, vec![0, 0, 0, 0]),
             ox: 0,
             oy: 0,

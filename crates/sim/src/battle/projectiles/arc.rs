@@ -1,6 +1,7 @@
 //! Firing sockets and discrete projectile travel. All coordinates are leptons.
 //! Launch, collision timing and presentation must use the same muzzle.
 use super::super::{Battle, turret};
+use super::guidance;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GunMount {
@@ -183,19 +184,71 @@ fn range(n: u64) -> i64 {
     crate::battle::range_square(n).isqrt() as i64
 }
 
-/// Integer tangent bins over the first quadrant, mirrored into the other
-/// quadrants. Truncate the slope before normalizing the direction.
-pub(super) fn heading(dx: i64, dy: i64) -> (i128, i128) {
-    const BINS: i64 = 4096;
-    const MAX: i64 = 100;
-    if dx == 0 || dy.abs() >= dx.abs() * MAX {
-        return (0, i128::from(dy.signum()) * i128::from(BINS));
+// Both roots use a 14-significant-bit operand. Keep the intervening
+// fractional velocity in Q24 instead of rounding it to a whole lepton.
+const ONE: u128 = 1 << 24;
+
+fn round_mantissa(value: u128) -> u128 {
+    let shift = (u128::BITS - value.leading_zeros()).saturating_sub(24);
+    if shift == 0 {
+        return value;
     }
-    let bin = dy.abs() * BINS / (dx.abs() * MAX);
-    (
-        i128::from(dx.signum() * BINS),
-        i128::from(dy.signum() * bin * MAX),
-    )
+    let half = 1u128 << (shift - 1);
+    let ties = (value >> shift) & 1;
+    ((value + half - 1 + ties) >> shift) << shift
+}
+
+fn root_q24(value: u128) -> u128 {
+    let value = round_mantissa(value);
+    let bits = u128::BITS - value.leading_zeros();
+    let drop = bits.saturating_sub(14);
+    // Shift in pairs for the square root. Only discarded bits may be
+    // removed here, even at the longest range of an artillery piece.
+    let pairs = bits.saturating_sub(104).next_multiple_of(2);
+    let square = (value >> drop) << (drop - pairs + 24);
+    round_mantissa(square.isqrt() << (pairs / 2))
+}
+
+/// Invert the quarter wave on the same 2048 cosine bins used at launch.
+/// The angle is first truncated to a bearing (65534 units per turn), then
+/// converted to half phases and rounded. In phase units the threshold for
+/// sample i is (8i - 4.5) * 8192 / 65534. Interpolate the adjacent cosines
+/// at that boundary so a half phase isn't rounded twice.
+fn elevation(bin: i64) -> usize {
+    let mut low = 0;
+    let mut high = 2048;
+    while low < high {
+        let mid = (low + high + 1) / 2;
+        let left = 18_432 - mid as i64;
+        let right = 32_767 - left;
+        let at_boundary = guidance::phase_wave(mid - 1).1 * left + guidance::phase_wave(mid).1 * right;
+        if at_boundary > bin * (guidance::SCALE / 2048) * 32_767 {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    low
+}
+
+fn pitch(d: i64, dz: i64, g: i64, speed: i64) -> (i64, i64) {
+    let v2 = i128::from(speed).pow(2);
+    let g = i128::from(g);
+    let z = i128::from(dz);
+    let d2 = i128::from(d).pow(2);
+    let discriminant = v2 * (v2 - 2 * g * z) - g * g * d2;
+    if dz > 0 || discriminant <= 0 {
+        // Use a 45-degree launch without adding energy to reach the target.
+        return guidance::phase_wave(1024);
+    }
+    // Horizontal speed squared for the low arc. The velocity, not the
+    // already rounded elevation, decides whether the barrel points down.
+    let numerator = (v2 - g * z) as u128 * ONE + root_q24(discriminant as u128 * ONE);
+    let denominator = (2 * (d2 + z * z)) as u128;
+    let horizontal = root_q24(numerator * d2 as u128 / denominator);
+    let bin = (horizontal * 2048 / (speed as u128 * ONE)) as i64;
+    let (sin, cos) = guidance::phase_wave(elevation(bin));
+    (if g * d2 + 2 * v2 * z < 0 { -sin } else { sin }, cos)
 }
 
 pub(super) fn solve(dx: i64, dy: i64, dz: i64, g: i64) -> (u16, [i32; 4]) {
@@ -214,19 +267,14 @@ pub(super) fn trajectory(
     if d == 0 || g == 0 || speed == 0 {
         return (0, [0; 4], false);
     }
-    // Positive height uses the fixed 45 degree launch angle. A shell
-    // launched uphill must not gain energy to force a mathematical hit.
-    let v2 = i128::from(speed * speed);
-    let gd = i128::from(g * d);
-    let disc = (v2 * (v2 - i128::from(2 * g * dz)) - gd * gd).max(0);
-    let rise = if dz > 0 { gd } else { v2 - disc.isqrt() };
-    let length = (gd * gd + rise * rise).isqrt();
-    let speed = i128::from(speed);
-    let (axis_x, axis_y) = heading(dx, dy);
-    let scale = (axis_x * axis_x + axis_y * axis_y).isqrt();
-    let vx = (speed * gd * axis_x).div_euclid(length * scale);
-    let vy = (speed * gd * axis_y).div_euclid(length * scale);
-    let vz = (speed * rise).div_euclid(length);
+    let (up, across) = pitch(d, dz, g, speed);
+    let (north, east) = guidance::wave(guidance::bearing(-dy, dx));
+    let scale = i128::from(guidance::SCALE);
+    let horizontal = i128::from(speed) * i128::from(across);
+    let vx = (horizontal * i128::from(east)).div_euclid(scale * scale);
+    let vy = (-horizontal * i128::from(north)).div_euclid(scale * scale);
+    let vertical = i128::from(speed) * i128::from(up);
+    let vz = vertical.div_euclid(scale);
     let step = [vx as i32, vy as i32, vz as i32, g as i32];
     // Integration precedes the first paint. Test the shell against the target
     // in all three dimensions, including its height above terrain.
@@ -259,7 +307,7 @@ pub(super) fn trajectory(
             lo = n + 1;
         }
     }
-    ((lo - 1) as u16, step, speed * rise % length != 0)
+    ((lo - 1) as u16, step, vertical % scale != 0)
 }
 
 #[cfg(test)]
@@ -340,6 +388,23 @@ mod tests {
         };
         assert_eq!(gun.offset(270 * 32 + 360, 0), [368, 50, 230]);
     }
+    #[test]
+    fn launch_pitch_is_quantized_before_each_velocity_component() {
+        for (range, height, speed, phase) in [
+            (733, -100, 76, 349),
+            (361, -100, 50, 220),
+            (874, -100, 79, 452),
+            (378, -143, 52, 58),
+            (874, -310, 79, 91),
+            (1183, 216, 92, 1024),
+        ] {
+            assert_eq!(pitch(range, height, 6, speed), guidance::phase_wave(phase));
+        }
+        let (_, step, fractional) = trajectory(-314, -663, -100, 6, 733, 76);
+        assert_eq!(step, [-32, -67, 20, 6]);
+        assert!(fractional);
+    }
+
     #[test]
     fn shell_displacement_and_contact_are_measured_from_the_muzzle() {
         for (d, t, step) in [

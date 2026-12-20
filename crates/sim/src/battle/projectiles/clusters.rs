@@ -47,17 +47,7 @@ impl Battle {
                 flight.collision = ImpactCollision::None;
             }
             let index = self.projectiles.impacts.len();
-            let first = self.combat_visuals.len();
             self.detonate_flight(flight);
-            // Record the actual insertion point before this cluster's impact
-            // animation. Later detonations can remove more earlier vehicles.
-            let p = &mut self.projectiles;
-            for event in &self.combat_visuals[first..] {
-                if event.kind == crate::battle::CombatVisualKind::VehicleDeath {
-                    p.wreckage
-                        .push((event.target, p.flights.len() + p.animations.len()));
-                }
-            }
             if flight.inviso {
                 let direction = self.scenario_rng.next_u32() as u8;
                 let position = self.radial_point(point, 32, direction);

@@ -13,6 +13,8 @@ use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 use crate::combat::{ImpactCollision, ImpactProfile};
 mod animation;
 mod clusters;
+mod fragments;
+pub use fragments::{FragmentEffect, FragmentSample};
 pub use animation::ImpactTiming;
 mod arc;
 mod guidance;
@@ -156,10 +158,8 @@ pub(super) struct Projectiles {
     pub(super) infantry_blast_ticks: u32,
     animations: Vec<animation::Animation>,
     animation_id: u64,
-    /// Per-round vehicle losses and their insertion points in the object pass.
-    wreckage: Vec<(u32, usize)>,
-    /// Retired contacts still presenting the last image of a deferred visit.
-    final_images: Vec<(u64, u32)>,
+    fragments: Vec<fragments::Fragment>,
+    fragment_effects: Vec<FragmentEffect>,
     impacts: Vec<Shot>,
     hits: Vec<Shot>,
     /// Ordered damage records shared by combat observers and AI.
@@ -197,7 +197,7 @@ struct BoundDrain {
     slots: [bool; 2],
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Flight {
     /// Row of a newly launched guided round, valid only during this visit.
     launch_row: Option<usize>,
@@ -438,7 +438,7 @@ impl Battle {
     pub(super) fn advance_projectiles(&mut self) {
         self.projectiles.impacts.clear();
         self.projectiles.holds.clear();
-        self.projectiles.final_images.clear();
+        self.projectiles.fragment_effects.clear();
         self.projectiles.hits.clear();
         self.projectiles.combat_start = self.projectiles.wounds.len();
         // Same-tick cleanup as hits: drop prior readable campaign HP events, then
@@ -454,6 +454,12 @@ impl Battle {
         &self.projectiles.holds
     }
 
+    fn removed_vehicles_since(&self, first: usize) -> usize {
+        self.combat_visuals[first..].iter()
+            .filter(|row| row.kind == super::CombatVisualKind::VehicleDeath)
+            .count()
+    }
+
     /// Visit rounds in insertion order, including fragments appended during
     /// this pass. Removing a slot moves its successor into the slot just
     /// visited. Keep that successor for the next tick. Compact in one pass.
@@ -464,10 +470,11 @@ impl Battle {
         self.ensure_occupancy();
         let mut read = start;
         let mut write = start;
-        let mut shifted = false;
+        let mut skipped = 0usize;
+        let mut read_piece = 0;
+        let mut write_piece = 0;
         let mut read_fx = 0;
         let mut write_fx = 0;
-        let mut wreckage = 0;
         while read < self.projectiles.flights.len() || read_fx < self.projectiles.animations.len() {
             // Both arrays keep insertion order. Store the flight prefix on each
             // animation so a timer never needs a full projectile-sized slot.
@@ -475,22 +482,39 @@ impl Battle {
                 && fx.before <= read
             {
                 read_fx += 1;
-                shifted = !shifted && fx.finished();
-                if !shifted {
+                let held = skipped != 0;
+                skipped = skipped.saturating_sub(1);
+                // Fragment ids are a sparse, ordered subset of animation ids.
+                // Both vectors can grow during this pass and compact in place.
+                let done = if let Some(mut piece) = self.projectiles.fragments.get(read_piece).copied()
+                    && piece.id == fx.id
+                {
+                    read_piece += 1;
+                    let first = self.combat_visuals.len();
+                    let done = !held && piece.visit(self);
+                    skipped += self.removed_vehicles_since(first);
+                    if !done {
+                        self.projectiles.fragments[write_piece] = piece;
+                        write_piece += 1;
+                    }
+                    done
+                } else {
+                    !held && fx.finished()
+                };
+                if done {
+                    skipped += 1;
+                } else {
                     fx.before = write;
                     self.projectiles.animations[write_fx] = fx;
                     write_fx += 1;
-                } else if let Some(image) = fx.final_image() {
-                    // Keep the presentation sample, never a second object
-                    // capable of shifting a later round's physical visit.
-                    self.projectiles.final_images.push(image);
                 }
                 continue;
             }
             let mut flight = self.projectiles.flights[read];
             read += 1;
             let row = flight.launch_row.take();
-            let course = if shifted {
+            let course = if skipped != 0 {
+                skipped -= 1;
                 if flight.style == 1 && !flight.is_shrapnel {
                     self.projectiles.holds.push(RoundHold {
                         launched: flight.due_tick.saturating_sub(u32::from(flight.flight)),
@@ -505,10 +529,11 @@ impl Battle {
             } else {
                 self.guide_missile(&mut flight)
             };
-            shifted = !matches!(course, guidance::Course::Flying);
+            let removed = !matches!(course, guidance::Course::Flying);
+            skipped += usize::from(removed);
             if let Some(index) = row {
                 let tracer = &mut self.shot_buf[index];
-                if shifted {
+                if removed {
                     tracer.flight = 0;
                     tracer.style = 0;
                 } else {
@@ -522,47 +547,19 @@ impl Battle {
                     write += 1;
                 }
                 guidance::Course::Impact => {
-                    let first_fx = self.projectiles.animations.len();
-                    self.projectiles.wreckage.clear();
+                    // Vehicles already had their turn. Each removal before
+                    // the cursor also moves a successor behind that cursor.
+                    let first = self.combat_visuals.len();
                     self.resolve_clusters(flight);
-                    if !self.projectiles.wreckage.is_empty() {
-                        wreckage += self.first_wreckage_visit(read + read_fx, first_fx, wreckage);
-                    }
+                    skipped += self.removed_vehicles_since(first);
                 }
                 guidance::Course::Expired => {}
             }
         }
         self.projectiles.flights.truncate(write);
         self.projectiles.animations.truncate(write_fx);
-    }
-
-    /// A vehicle has already acted by the time its killer reaches contact.
-    /// Removing both the round and its victims shifts the remaining objects
-    /// left. Those already queued absorb the shift before newly appended
-    /// fragments. Record only the initial visit, independent of visibility.
-    fn first_wreckage_visit(&mut self, cursor: usize, first_fx: usize, previous: usize) -> usize {
-        let p = &mut self.projectiles;
-        let mut vehicles = p.wreckage.iter().copied().peekable();
-        let boundary = (cursor + 1 + vehicles.len()).saturating_sub(previous);
-        let mut appended = 0;
-        // Merge only this round's effects. The final iteration drains losses
-        // from a detonation that has no contact animation of its own.
-        for i in first_fx..=p.animations.len() {
-            let slot = p.animations.get(i).map_or(usize::MAX, |fx| fx.before + i);
-            while let Some((target, before)) = vehicles.next_if(|&(_, pos)| pos <= slot) {
-                if let Some(loss) = self.losses.get_mut(&target) {
-                    let skipped = boundary.saturating_sub(before + appended);
-                    loss.deferred_pieces = skipped.min(loss.pieces.len());
-                    loss.deferred_explosion =
-                        loss.explosion.is_some() && skipped > loss.pieces.len();
-                    appended += loss.pieces.len() + usize::from(loss.explosion.is_some());
-                }
-            }
-            if let Some(fx) = p.animations.get_mut(i) {
-                fx.deferred = slot + appended < boundary;
-            }
-        }
-        appended
+        debug_assert_eq!(read_piece, self.projectiles.fragments.len());
+        self.projectiles.fragments.truncate(write_piece);
     }
 
     #[cfg(test)]
@@ -1358,17 +1355,31 @@ impl Battle {
             return;
         }
 
+        self.resolve_blast(&flight, (impact_x, impact_y), homing_alive, delay_kill_primary, Some(impact_index));
+        self.spawn_shrapnel(&flight, impact_x, impact_y);
+    }
+
+    /// A falling part can detonate a warhead at a physical coordinate
+    /// without creating a weapon shot or a second impact animation.
+    fn resolve_blast(
+        &mut self,
+        flight: &Flight,
+        (impact_x, impact_y): (i32, i32),
+        homing_alive: bool,
+        delay_kill_primary: bool,
+        impact_index: Option<usize>,
+    ) {
         self.projectiles.candidates.clear();
         if flight.collision == ImpactCollision::Wall && flight.spread_256 == 0 {
             // Wall clip with no CellSpread: no phantom unit hit beyond the wall.
         } else if flight.spread_256 == 0 {
             if let Some((victim_id, dist)) =
-                self.direct_victim(&flight, impact_x, impact_y, homing_alive)
+                self.direct_victim(flight, impact_x, impact_y, homing_alive)
             {
                 self.projectiles.candidates.push((victim_id, dist));
             }
         } else {
-            self.collect_spread_candidates(&flight, impact_x, impact_y);
+            self.collect_spread_candidates(flight, impact_x, impact_y);
             // During a stride the reserved cell can be one cell ahead of the
             // target. A confirmed physical contact still receives full damage.
             if homing_alive && (flight.missile.is_some() || flight.live_shell()) {
@@ -1396,12 +1407,14 @@ impl Battle {
             if self.units[vi].hp <= 0 {
                 continue;
             }
-            if !self.splash_eligible(&flight, vi) {
+            if !self.splash_eligible(flight, vi) {
                 continue;
             }
             // Iron curtain / temporal warp: no ordinary HP from this detonation.
             if self.status_invulnerable(victim_id) {
-                self.projectiles.impacts[impact_index].effect.contact = ShotContact::Nullified;
+                if let Some(index) = impact_index {
+                    self.projectiles.impacts[index].effect.contact = ShotContact::Nullified;
+                }
                 continue;
             }
             let armor = self.agents[vi].spec.map(|s| s.armor.min(10)).unwrap_or(0);
@@ -1475,7 +1488,12 @@ impl Battle {
                 anim: flight.anim,
                 effect: ShotEffect {
                     target_air_height: self.agents[vi].motion.air_height,
-                    ..self.projectiles.impacts[impact_index].effect
+                    ..impact_index.map(|i| self.projectiles.impacts[i].effect).unwrap_or_else(|| ShotEffect {
+                        projectile_position: flight.contact_point,
+                        damage: flight.damage,
+                        contact: ShotContact::Impact,
+                        ..ShotEffect::default()
+                    })
                 },
                 beam: None,
                 slot: flight.slot,
@@ -1486,11 +1504,10 @@ impl Battle {
 
         // Finish direct and area damage on the original layer. A collapse
         // removes ground victims and detaches actors from the deck.
-        self.apply_terrain_damage(&flight, impact_x, impact_y);
+        self.apply_terrain_damage(flight, impact_x, impact_y);
         if primary_hurt {
-            self.retaliate_from_primary(&flight);
+            self.retaliate_from_primary(flight);
         }
-        self.spawn_shrapnel(&flight, impact_x, impact_y);
     }
 
     fn impact_cell(&self, flight: &Flight) -> (i32, i32, bool) {
@@ -2295,8 +2312,10 @@ mod tests {
         let health = hp(&b, 1);
         let shot = b.shots()[0];
         assert_eq!((shot.tx, shot.ty), (1, 2));
-        assert_eq!(shot.effect.arc, Some([-29, -72, 22, 6]));
-        assert_eq!(b.missile_samples().next().unwrap().position, [739, 1208, 116]);
+        // The 824-lepton intercept resolves to phase 381 of 8192.
+        // A speed of 80 therefore produces a vertical component of 23.0466.
+        assert_eq!(shot.effect.arc, Some([-29, -72, 23, 6]));
+        assert_eq!(b.missile_samples().next().unwrap().position, [739, 1208, 117]);
         for _ in 0..8 {
             b.tick();
             assert!(b.impacts().is_empty());
@@ -3873,6 +3892,7 @@ mod tests {
                 min: 3,
                 max: 4,
                 pieces: vec![Launch::shp(25_000, 25_000, 900, None)],
+                explosions_ticks: vec![21],
                 explosions: 1,
                 ..Profile::default()
             },
@@ -3888,22 +3908,12 @@ mod tests {
         b.tick();
         let loss = b.vehicle_loss(2).unwrap();
         assert_eq!(loss.pieces.len(), 3);
-        assert_eq!(loss.deferred_pieces, 2);
-        assert!(!loss.deferred_explosion);
-        let original = loss.pieces.clone();
-        // Other objects after the round absorb the shift first.
-        for (waiting, deferred) in [(1, 1), (2, 0), (4, 0)] {
-            assert_eq!(b.first_wreckage_visit(1, 0, waiting), 4);
-            let loss = b.vehicle_loss(2).unwrap();
-            assert_eq!(loss.deferred_pieces, deferred);
-            assert_eq!(loss.pieces, original);
-        }
-        // Without debris the explosion itself can miss its creation visit.
-        b.losses.get_mut(&2).unwrap().pieces.clear();
-        for waiting in 0..=2 {
-            assert_eq!(b.first_wreckage_visit(1, 0, waiting), 1);
-            assert_eq!(b.vehicle_loss(2).unwrap().deferred_explosion, waiting < 2);
-        }
+        let first = loss.first_piece_id;
+        assert_ne!(first, 0);
+        assert_eq!(b.fragment_sample(first).unwrap().age, 0);
+        assert_eq!(b.fragment_sample(first + 1).unwrap().age, 0);
+        assert_eq!(b.fragment_sample(first + 2).unwrap().age, 1);
+        assert_eq!(b.impact_age(loss.explosion_id), Some(0));
         assert_eq!(b.hits().len(), 1);
         assert_eq!(
             b.campaign_events(),

@@ -164,13 +164,15 @@ impl Clip {
 struct Playing {
     event: CombatVisual,
     clip: Rc<Clip>,
-    hold_first: bool,
+    origin: Option<[i32; 3]>,
+    animation_id: u64,
+    animation_age: u32,
 }
 
 impl Playing {
     fn age(&self, now: u32) -> Option<u32> {
         let elapsed = now.checked_sub(self.event.tick)?;
-        Some(elapsed.saturating_sub(u32::from(self.hold_first)))
+        Some(if self.animation_id == 0 { elapsed } else { self.animation_age })
     }
 
     fn paint(
@@ -189,7 +191,10 @@ impl Playing {
             return false;
         };
         let e = self.event;
-        let (wx, wy) = land.world_lifted(e.x, e.y, e.deck);
+        let (wx, wy) = match self.origin {
+            Some([x, y, z]) => crate::motion::project_leptons(f64::from(x), f64::from(y), f64::from(z)),
+            None => land.world_lifted(e.x, e.y, e.deck),
+        };
         let (dx, dy) = center(e.footprint.0, e.footprint.1);
         paint_at(
             c,
@@ -435,11 +440,6 @@ impl Art {
         clip
     }
 
-    #[cfg(test)]
-    pub(crate) fn note_combat(&mut self, lib: &Library, event: CombatVisual, tid: Option<&str>) {
-        self.note_combat_effect(lib, event, tid, None, None);
-    }
-
     pub(crate) fn note_combat_effect(
         &mut self,
         lib: &Library,
@@ -459,12 +459,9 @@ impl Art {
                 return;
             }
             CombatVisualKind::ChargeBlast => tid.and_then(|name| self.clip(lib, name)),
-            CombatVisualKind::VehicleDeath => {
-                tid.and_then(|id| match loss {
-                    Some(plan) => self.vehicle_loss_prepared(lib, event, id, plan),
-                    None => self.vehicle_loss(lib, event, id),
-                })
-            }
+            CombatVisualKind::VehicleDeath => tid.zip(loss).and_then(|(id, plan)| {
+                self.vehicle_loss_prepared(lib, event, id, plan)
+            }),
             CombatVisualKind::InfantryDeath(code @ (1 | 2)) => {
                 tid.and_then(|id| self.infantry_end(lib, id, event.side, code))
             }
@@ -476,23 +473,17 @@ impl Art {
             }
         };
         if let Some(clip) = clip {
+            let playing = Playing {
+                event,
+                clip,
+                origin: loss.map(|l| l.origin),
+                animation_id: loss.map_or(0, |l| l.explosion_id),
+                animation_age: 0,
+            };
             if event.kind == CombatVisualKind::VehicleDeath {
-                // The explosion is visible on the next presentation even
-                // when its first visit was deferred by a removed slot.
-                self.effects.vehicle_blasts.push(Playing {
-                    event: CombatVisual {
-                        tick: event.tick.saturating_add(1),
-                        ..event
-                    },
-                    clip,
-                    hold_first: loss.is_some_and(|l| l.deferred_explosion),
-                });
+                self.effects.vehicle_blasts.push(playing);
             } else {
-                self.effects.active.push(Playing {
-                    event,
-                    clip,
-                    hold_first: false,
-                });
+                self.effects.active.push(playing);
             }
         }
     }

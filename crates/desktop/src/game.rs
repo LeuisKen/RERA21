@@ -1310,7 +1310,6 @@ impl Game {
                 if let (Some(art), Some(land)) = (self.art.as_mut(), self.land.as_ref()) {
                     if stepping {
                         scene::accept_effects(art, &self.lib, land, &resp, self.state.as_ref(), session.round_batch());
-                        art.sync_impact_clocks(|id| session.impact_age(id));
                     } else {
                         scene::retain_combat_beams(art, land, &resp);
                     }
@@ -1319,6 +1318,13 @@ impl Game {
                     }
                     for (event, tid, loss) in session.drain_combat_effects() {
                         art.note_combat_effect(&self.lib, event, tid.as_deref(), loss.as_ref(), Some(land));
+                    }
+                    if stepping {
+                        for effect in session.drain_fragment_effects() {
+                            art.note_fragment_effect(&self.lib, land, effect);
+                        }
+                        art.sync_fragments(|id| session.fragment_sample(id));
+                        art.sync_impact_clocks(|id| session.impact_age(id));
                     }
                 }
                 self.state = Some(resp);

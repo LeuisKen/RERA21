@@ -89,7 +89,7 @@ pub use motion::loco::{
 pub use naval::NavalProfile;
 pub use sailing::ShipRules;
 pub use orders::{AllianceIntent, OrderBank, OrderEffect, resolve_order_kind};
-pub use projectiles::{Ballistics, ImpactTiming, GunMount, InstantAim, MissileSample, RoundHold};
+pub use projectiles::{Ballistics, FragmentSample, FragmentEffect, ImpactTiming, GunMount, InstantAim, MissileSample, RoundHold};
 pub use sorties::AirLaunch;
 pub use stance::InfantryStance;
 
@@ -1172,12 +1172,7 @@ impl Battle {
                 // Resolve the whole loss before visibility filtering. Drawing the
                 // wreck, skipping a frame or observing another house cannot
                 // change the next combat roll.
-                if let Some(profile) = self.abilities.rows.get(ui)
-                    .and_then(|row| self.loss_profiles.get(&row.type_key))
-                {
-                    let loss = profile.roll(&mut || self.scenario_rng.next_u32());
-                    self.losses.insert(self.units[ui].id, loss);
-                }
+                self.admit_vehicle_loss(ui);
                 self.emit_visual(ui, CombatVisualKind::VehicleDeath);
             }
             _ => {}
@@ -1185,14 +1180,24 @@ impl Battle {
     }
 
     fn emit_visual(&mut self, ui: usize, mut kind: CombatVisualKind) {
-        let unit = self.units[ui];
+        let mut unit = self.units[ui];
+        // Occupancy can already belong to the next cell during a drive.
+        // Shroud, lighting and ground marks use the actual loss position.
+        let on_deck = if kind == CombatVisualKind::VehicleDeath {
+            let ([x, y, _], deck) = self.surface_position_at(ui);
+            unit.x = (x + 128).div_euclid(256);
+            unit.y = (y + 128).div_euclid(256);
+            deck
+        } else {
+            self.unit_on_bridge(unit.id)
+        };
         let deck = self.terrain_grid()
             .and_then(|grid| grid.get(unit.x, unit.y))
             .filter(|cell| {
                 if !cell.has_bridge() {
                     return false;
                 }
-                if self.unit_on_bridge(unit.id) {
+                if on_deck {
                     return true;
                 }
                 if let CombatVisualKind::AirborneInfantryDeath(fall) = &mut kind {

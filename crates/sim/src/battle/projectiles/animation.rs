@@ -50,23 +50,14 @@ impl ImpactTiming {
 pub(super) struct Animation {
     /// How many rounds precede this effect in the shared visit order.
     pub before: usize,
-    id: u64,
+    pub(super) id: u64,
     duration: u32,
     visits: u32,
-    pub deferred: bool,
 }
 
 impl Animation {
     fn logical_age(&self) -> u32 {
         self.visits.saturating_sub(1)
-    }
-
-    fn age(&self) -> u32 {
-        self.logical_age().saturating_sub(u32::from(self.deferred))
-    }
-
-    pub fn final_image(&self) -> Option<(u64, u32)> {
-        (self.deferred && self.duration != 0).then(|| (self.id, self.age()))
     }
 
     pub fn finished(&mut self) -> bool {
@@ -109,16 +100,11 @@ impl Battle {
 
     pub fn impact_age(&self, id: u64) -> Option<u32> {
         let rows = &self.projectiles.animations;
-        if let Ok(i) = rows.binary_search_by_key(&id, |row| row.id) {
-            return (rows[i].duration != 0).then(|| rows[i].age());
-        }
-        let last = &self.projectiles.final_images;
-        let i = last.binary_search_by_key(&id, |&(key, _)| key).ok()?;
-        Some(last[i].1)
+        let i = rows.binary_search_by_key(&id, |row| row.id).ok()?;
+        (rows[i].duration != 0).then(|| rows[i].logical_age())
     }
 
-    /// Ground effects run on the animation's visit, independent of any
-    /// extra first or last image retained for presentation.
+    /// Includes the logical visit of an effect with no renderable image.
     pub fn impact_logic_age(&self, id: u64) -> Option<u32> {
         let rows = &self.projectiles.animations;
         let i = rows.binary_search_by_key(&id, |row| row.id).ok()?;
@@ -147,7 +133,6 @@ impl Battle {
             id: p.animation_id,
             duration,
             visits,
-            deferred: false,
         });
         p.animation_id
     }
@@ -198,55 +183,29 @@ impl Battle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::combat::debris::Loss;
     use alloc::vec;
 
     #[test]
-    fn one_lost_visit_holds_only_its_contact_and_preserves_the_last_image() {
-        let mut battle = Battle::new(2, 1, vec![], vec![false; 2]);
-        battle.losses.insert(
-            8,
-            Loss {
-                explosion: Some(0),
-                ..Loss::default()
-            },
-        );
-        // One round removes an earlier vehicle. Only the hull animation
-        // and the first of the two contacts fall behind the cursor.
-        battle.projectiles.wreckage.push((8, 1));
-        for id in [7, 8] {
-            battle.projectiles.animations.push(Animation {
-                before: 1,
-                id,
-                duration: 3,
-                visits: 0,
-                deferred: false,
-            });
-        }
-        assert_eq!(battle.first_wreckage_visit(1, 0, 0), 1);
-        assert!(battle.vehicle_loss(8).unwrap().deferred_explosion);
-        assert!(battle.projectiles.animations[0].deferred);
-        assert!(!battle.projectiles.animations[1].deferred);
-        // At the next pass the round has gone. The second contact has a
-        // longer lifetime so it can witness the ordinary physical skip.
-        for fx in &mut battle.projectiles.animations {
-            fx.before = 0;
-        }
-        battle.projectiles.animations[1].duration = 6;
-        for (a, logical, b) in [
-            (Some(0), Some(0), 0),
-            (Some(0), Some(1), 1),
-            (Some(1), Some(2), 2),
-            (Some(2), None, 2),
-            (None, None, 3),
+    fn expiry_defers_one_successor_without_retaining_an_extra_image() {
+        let mut b = Battle::new(2, 1, vec![], vec![false; 2]);
+        let first = b.queue_animation(1);
+        let second = b.queue_animation(3);
+        let third = b.queue_animation(6);
+        for ages in [
+            [Some(0), Some(0), Some(0)],
+            [None, Some(0), Some(1)],
+            [None, Some(1), Some(2)],
+            [None, Some(2), Some(3)],
+            [None, None, Some(3)],
+            [None, None, Some(4)],
         ] {
-            battle.advance_projectiles();
-            battle.visit_projectiles(0);
-            assert_eq!(battle.impact_age(7), a);
-            assert_eq!(battle.impact_logic_age(7), logical);
-            assert_eq!(battle.impact_age(8), Some(b));
-            assert_eq!(battle.impact_logic_age(8), Some(b));
-            assert_eq!(battle.impact_age(7), a);
+            b.advance_projectiles();
+            b.visit_projectiles(0);
+            assert_eq!([first, second, third].map(|id| b.impact_age(id)), ages);
+            assert_eq!(
+                [first, second, third].map(|id| b.impact_logic_age(id)),
+                ages
+            );
         }
     }
 }

@@ -67,7 +67,6 @@ pub fn accept_effects(
         BattleResponse::State { deployed, .. } => deployed.as_deref().unwrap_or_default(),
         BattleResponse::Error { .. } => return,
     };
-    art.advance_debris(land, snap.tick);
     art.expire_combat_effects(snap.tick);
     art.expire_infantry_fire(snap.tick, snap.units);
     art.expire_recoil(snap.tick);
@@ -153,11 +152,10 @@ pub fn draw(
     let hover = draw_units(c, lib, art, &snap, input, poses, session, land, cam, &mut decks);
     // Living buildings sync lamps here (create / destroy / sell); map posts stay static.
     decor.draw_visible_lights(c, land, cam, Some(state), fog.visible_rows());
-    art.advance_debris(land, snap.tick);
     art.paint_particles(c, land, cam, snap.tick);
     art.paint_rounds(c, land, cam, snap.tick);
     // The thrown pieces are obscured by the hull blast until they clear it.
-    art.paint_debris(c, lib, land, cam);
+    art.paint_debris(c, lib, cam);
     art.paint_combat(c, land, cam, snap.tick, light);
     // The line pass blends against the current impact and casualty pixels.
     beams::sync_and_draw(c, land, cam, &snap, art);
@@ -367,10 +365,15 @@ fn draw_units(
             {
                 let mut shade = false;
                 let visible = if index < first_above && unit.kind != KIND_BASE && decks.has_spans() {
-                    let z = session.and_then(|s| s.surface_position(unit.id))
-                        .map_or_else(|| i32::from(land.z_at(unit.x, unit.y)) * 104, |(p, _)| p[2]);
-                    let cell = decks.ground_cell((pose.x,pose.y),z);
-                    shade = cell.is_some_and(|(x,y)| session.is_some_and(|s|s.bridge_shadow_at(x,y)));
+                    // The lighting transition follows the world position.
+                    // Reversing a rounded screen point can lose a cell at the
+                    // edge of a bridge. Art clipping still uses the drawn pose.
+                    let surface = session.and_then(|s| s.surface_position(unit.id));
+                    let z = surface.map_or_else(|| i32::from(land.z_at(unit.x, unit.y)) * 104, |(p, _)| p[2]);
+                    let cell = decks.ground_cell((pose.x, pose.y), z);
+                    if let (Some(s), Some((x, y))) = (session, surface.and_then(under_bridge_cell)) {
+                        shade = s.bridge_shadow_at(x, y);
+                    }
                     decks.vehicle(img, (pose.x + ox, pose.y + oy), pose.y, z, || {
                         cell.is_some_and(|(x,y)| session.is_some_and(|s| s.split_bridge_model(unit.id,x,y))
                             && !land.faces_bridge_column(x,y))
@@ -1334,11 +1337,26 @@ fn put_battlefield(c: &mut Canvas, x: i32, y: i32, color: [u8; 4]) {
     c.pixels[i + 3] = out_a.min(255) as u8;
 }
 
+fn under_bridge_cell(([x, y, _], on_deck): ([i32; 3], bool)) -> Option<(i32, i32)> {
+    (!on_deck).then(|| ((x + 128).div_euclid(256), (y + 128).div_euclid(256)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::motion::Pose;
     use rera21_match::battle::Power;
+
+    #[test]
+    fn bridge_shadow_follows_hull_position_on_both_edges() {
+        for (x, cell) in [
+            (27001, 105), (27024, 106), (28273, 110),
+            (28287, 110), (28288, 111), (28296, 111),
+        ] {
+            assert_eq!(under_bridge_cell(([x, 13312, 208], false)), Some((cell, 52)));
+            assert_eq!(under_bridge_cell(([x, 13312, 624], true)), None);
+        }
+    }
 
     fn card(type_id: &str, w: i32, h: i32, water_bound: bool, adjacent: i32) -> Card {
         Card {

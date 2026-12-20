@@ -1,0 +1,427 @@
+use super::*;
+use crate::battle::{
+    Ballistics, ImpactTiming, KIND_TANK, SIDE_ENEMY, SIDE_PLAYER, Shot, Unit, UnitAbilityBind,
+};
+use crate::combat::debris::{Launch, Motion, Profile, SCALE};
+use crate::map::{BridgeDeck, Grid};
+use alloc::{collections::BTreeMap, vec, vec::Vec};
+
+fn effect(name: &[u8], ticks: u32) -> Effect {
+    let mut value = Effect {
+        ticks,
+        ..Effect::default()
+    };
+    value.name[..name.len()].copy_from_slice(name);
+    value
+}
+
+fn flat(width: u16, height: u16, units: Vec<Unit>) -> Battle {
+    let n = usize::from(width) * usize::from(height);
+    let mut b = Battle::new(width.into(), height.into(), units, vec![false; n]);
+    assert!(b.bind_terrain(Grid::from_surface(width, height, &vec![1; n], &vec![2; n]).unwrap()));
+    b
+}
+
+fn visit(b: &mut Battle, tick: u32) {
+    b.tick = tick;
+    b.advance_projectiles();
+    b.visit_projectiles(0);
+}
+
+fn lethal_hit() -> Battle {
+    let tank = |id, side, x| Unit {
+        id,
+        side,
+        x,
+        y: 68,
+        kind: KIND_TANK,
+        hp: 1,
+    };
+    let mut b = flat(
+        60,
+        72,
+        vec![tank(1, SIDE_PLAYER, 51), tank(2, SIDE_ENEMY, 55)],
+    );
+    assert!(b.configure_abilities(
+        2,
+        UnitAbilityBind {
+            type_key: 6,
+            ..Default::default()
+        }
+    ));
+    b.set_loss_profiles(BTreeMap::from([(
+        6,
+        Profile {
+            min: 3,
+            max: 3,
+            explosions: 1,
+            explosions_ticks: vec![21],
+            pieces: vec![Launch::shp(25_000, 25_000, 900, Some((220, 600)))],
+            materials: vec![Material {
+                expire: effect(b"Landing", 17),
+                ..Material::default()
+            }],
+            ..Profile::default()
+        },
+    )]));
+    b.set_impact_timing(vec![ImpactTiming {
+        land: vec![13],
+        ..ImpactTiming::default()
+    }]);
+    assert!(b.configure_ballistics(
+        1,
+        Ballistics {
+            impact_id: 1,
+            ..Ballistics::default()
+        },
+        Ballistics::default()
+    ));
+    b.tick = 82;
+    b.shot_buf.push(Shot {
+        from: 1,
+        to: 2,
+        tick: 82,
+        x: 51,
+        y: 68,
+        tx: 55,
+        ty: 68,
+        flight: 0,
+        style: 0,
+        anim: [0; 16],
+        slot: 0,
+        yaw32: 0,
+        hull_yaw32: 0,
+        beam: None,
+        effect: Default::default(),
+    });
+    assert!(b.enqueue_shot(0, 0, 0, 1));
+    // Resume at the first loss draw, independently of setup and weapon reload.
+    b.scenario_rng = crate::time::scenario::ScenarioRng::new(3);
+    for _ in 0..443 {
+        b.scenario_rng.next_u32();
+    }
+    assert_eq!(b.scenario_rng.clone().next_u32(), 1_016_953_153);
+    b.visit_projectiles(0);
+    b
+}
+
+#[test]
+fn three_fragments_and_their_landing_clocks_follow_the_shared_visit_order() {
+    // Absolute heights observed after each visit pass, starting at tick 82.
+    // Unvisited sprites first appear ten leptons below their flight origin.
+    let heights: [&[i32]; 3] = [
+        &[
+            228, 266, 293, 319, 344, 367, 388, 408, 427, 445, 461, 475, 488, 500, 511, 520, 527,
+            533, 538, 542, 544, 544, 543, 541, 538, 533, 526, 518, 509, 499, 487, 473, 458, 442,
+            425, 406, 385, 363, 340, 316, 290, 262, 233,
+        ],
+        &[
+            228, 263, 287, 310, 332, 352, 370, 387, 403, 418, 431, 442, 452, 461, 469, 475, 479,
+            482, 484, 485, 484, 481, 477, 472, 466, 458, 448, 437, 425, 412, 397, 380, 362, 343,
+            323, 301, 277, 252, 226,
+        ],
+        &[
+            275, 311, 346, 379, 411, 442, 471, 499, 525, 550, 574, 596, 617, 636, 654, 671, 686,
+            700, 712, 723, 733, 741, 748, 753, 757, 760, 761, 761, 759, 756, 752, 746, 739, 730,
+            720, 709, 696, 682, 666, 666, 649, 631, 611, 611, 590, 567, 543, 518, 491, 463, 433,
+            402, 370, 336, 301, 264, 226,
+        ],
+    ];
+    let mut b = lethal_hit();
+    let loss = b.vehicle_loss(2).unwrap();
+    assert_eq!(loss.origin, [14080, 17408, 208]);
+    assert_eq!(loss.pieces.len(), 3);
+    let first = loss.first_piece_id;
+    let explosion = loss.explosion_id;
+    let contact = b.impacts()[0].effect.animation_id;
+    let mut landings = [0; 3];
+    for tick in 82..=157 {
+        if tick != 82 {
+            visit(&mut b, tick);
+        }
+        let elapsed = tick - 82;
+        assert_eq!(b.impact_age(explosion), (tick < 103).then_some(elapsed));
+        assert_eq!(b.impact_age(contact), (tick < 95).then_some(elapsed));
+        let last_age = elapsed + 1 - u32::from(tick >= 121) - u32::from(tick >= 125);
+        for (i, (vx, vy, age)) in [(-2, -10, elapsed), (-18, 9, elapsed), (-3, -18, last_age)]
+            .into_iter()
+            .enumerate()
+        {
+            let sample = b.fragment_sample(first + i as u64);
+            let Some(&height) = heights[i].get(elapsed as usize) else {
+                assert_eq!(sample, None, "piece {i} t{tick}");
+                continue;
+            };
+            let p = sample.unwrap();
+            assert_eq!(
+                (p.age, p.floor, p.delay),
+                (age, 208, 1),
+                "piece {i} t{tick}"
+            );
+            let n = age as i32;
+            let z = height + if age == 0 { 10 } else { 0 };
+            assert_eq!(
+                p.position,
+                [14080 + vx * n, 17408 + vy * n, z],
+                "piece {i} t{tick}"
+            );
+        }
+        let landing = match tick {
+            121 => Some((0, [13378, 17759, 208])),
+            125 => Some((1, [13994, 16978, 208])),
+            139 => Some((2, [13912, 16400, 208])),
+            _ => None,
+        };
+        if let Some((i, point)) = landing {
+            let [fx] = b.fragment_effects() else {
+                panic!("expected one landing at t{tick}")
+            };
+            assert_eq!((fx.tick, fx.target, fx.position), (tick, 2, point));
+            assert_eq!(fx.name, effect(b"Landing", 17).name);
+            assert!(fx.on_ground);
+            landings[i] = fx.animation_id;
+        } else {
+            assert!(b.fragment_effects().is_empty(), "stale effect at t{tick}");
+        }
+        // The second clock loses visits on 138 and 139, the third on 144.
+        let expected = [
+            (121..=137).contains(&tick).then(|| tick - 121),
+            (125..=143)
+                .contains(&tick)
+                .then(|| tick - 125 - u32::from(tick >= 138) - u32::from(tick >= 139)),
+            (139..=156)
+                .contains(&tick)
+                .then(|| tick - 139 - u32::from(tick >= 144)),
+        ];
+        assert_eq!(landings.map(|id| b.impact_age(id)), expected, "t{tick}");
+    }
+    assert!(b.projectiles.animations.is_empty());
+    assert!(b.projectiles.fragments.is_empty());
+}
+
+fn launch(b: &mut Battle, x: i32, height: i32, vx: i32, vz: i32, material: Material) -> u64 {
+    let id = b.queue_animation(u32::MAX);
+    let motion = Motion {
+        z: height * SCALE,
+        vx: vx * SCALE,
+        vz: vz * SCALE,
+        delay: 1,
+        ..Motion::default()
+    };
+    b.projectiles.fragments.push(Fragment {
+        id,
+        target: 9,
+        side: SIDE_ENEMY,
+        age: 0,
+        flight: Flight::new(motion, x, 0, 208),
+        floor: 208,
+        material,
+    });
+    id
+}
+
+#[test]
+fn lossless_bounces_require_a_finite_lifetime() {
+    for (elasticity, duration, rebounds) in [(SCALE, 0, false), (SCALE, 22, true), (800, 0, true)] {
+        let mut b = flat(1, 1, vec![]);
+        let material = Material {
+            elasticity,
+            duration,
+            expire: effect(b"Landing", 1),
+            ..Material::default()
+        };
+        let id = launch(&mut b, 0, 30, 0, 0, material);
+        b.projectiles.fragments[0].flight = Flight::new(
+            Motion {
+                vz: 3500,
+                ..Motion::default()
+            },
+            0,
+            0,
+            238,
+        );
+        let mut contacts = 0;
+        for t in 1..=128 {
+            visit(&mut b, t);
+            if t == 9 {
+                assert_eq!(b.fragment_sample(id).is_some(), rebounds);
+            }
+            for fx in b.fragment_effects() {
+                assert_eq!(fx.name, material.expire.name);
+                contacts += 1;
+                if !rebounds {
+                    assert_eq!((fx.tick, fx.position, fx.on_ground), (9, [0, 0, 208], true));
+                }
+            }
+        }
+        assert_eq!(contacts, 1);
+        assert!(b.projectiles.fragments.is_empty());
+        assert!(b.projectiles.animations.is_empty());
+    }
+}
+
+#[test]
+fn trail_emits_once_per_interval_and_contact_replaces_the_last_puff() {
+    let mut b = flat(2, 1, vec![]);
+    let material = Material {
+        interval: 2,
+        trailer: effect(b"Trail", 1),
+        expire: effect(b"Landing", 2),
+        ..Material::default()
+    };
+    let id = launch(&mut b, 0, 10, 0, 3, material);
+    for tick in 1..=7 {
+        visit(&mut b, tick);
+        assert_eq!(b.fragment_sample(id).is_some(), tick < 6);
+        if tick % 2 != 0 {
+            assert!(b.fragment_effects().is_empty());
+            continue;
+        }
+        let [fx] = b.fragment_effects() else {
+            panic!("expected one emission at t{tick}")
+        };
+        assert_eq!((fx.tick, fx.target, fx.on_ground), (tick, 9, tick == 6));
+        assert_eq!(
+            fx.name,
+            if tick == 6 {
+                material.expire.name
+            } else {
+                material.trailer.name
+            }
+        );
+        assert_eq!(
+            fx.position,
+            [0, 0, [219, 216, 208][(tick / 2 - 1) as usize]]
+        );
+        assert_eq!(b.impact_age(fx.animation_id), Some(0));
+    }
+}
+
+#[test]
+fn bridge_crossing_selects_the_live_deck_or_the_water_below_it() {
+    for (height, deck) in [(418, true), (2, false)] {
+        let mut b = flat(2, 1, vec![]);
+        b.set_surfaces(vec![false, true], vec![]);
+        assert!(b.set_terrain_bridge(1, 0, BridgeDeck::High, 4, None));
+        let material = Material {
+            elasticity: if deck { 0 } else { 800 },
+            expire: effect(b"Hit", 1),
+            splash: effect(b"Splash", 1),
+            ..Material::default()
+        };
+        let id = launch(&mut b, 125, height, 8, -4, material);
+        visit(&mut b, 1);
+        assert!(b.fragment_sample(id).is_none());
+        let [fx] = b.fragment_effects() else {
+            panic!("missing surface impact")
+        };
+        assert_eq!(fx.position, [133, 0, if deck { 624 } else { 208 }]);
+        assert_eq!(
+            fx.name,
+            if deck {
+                material.expire.name
+            } else {
+                material.splash.name
+            }
+        );
+        assert!(!fx.on_ground);
+    }
+}
+
+#[test]
+fn a_collapsed_span_cannot_catch_a_falling_piece() {
+    let mut b = flat(2, 1, vec![]);
+    b.set_surfaces(vec![false, true], vec![]);
+    assert!(b.set_terrain_bridge(1, 0, BridgeDeck::High, 4, None));
+    let id = launch(&mut b, 256, 422, 0, 0, Material::default());
+    visit(&mut b, 1);
+    assert_eq!(b.fragment_sample(id).unwrap().floor, 624);
+    assert!(b.destroy_terrain_bridge(1, 0));
+    visit(&mut b, 2);
+    visit(&mut b, 3);
+    let p = b.fragment_sample(id).unwrap();
+    assert_eq!((p.position, p.floor), ([256, 0, 621], 208));
+}
+
+#[test]
+fn ground_contact_uses_the_subcell_ramp_height_at_the_landing_point() {
+    let mut b = flat(2, 1, vec![]);
+    b.terrain_grid_mut().unwrap().get_mut(1, 0).unwrap().ramp = 1;
+    let material = Material {
+        expire: effect(b"Hit", 1),
+        ..Material::default()
+    };
+    let id = launch(&mut b, 312, 79, 8, -4, material);
+    visit(&mut b, 1);
+    assert!(b.fragment_sample(id).is_none());
+    let [fx] = b.fragment_effects() else {
+        panic!("missing slope impact")
+    };
+    assert_eq!(fx.position, [320, 0, 286]);
+    assert!(fx.on_ground);
+}
+
+#[test]
+fn contact_damage_uses_physical_distance_armor_and_warhead_spread_without_an_extra_shot() {
+    use crate::battle::UnitSpec;
+    use crate::combat::debris::Blast;
+    for (dx, dy, damage) in [(-114, -5, 3), (18, 88, 4), (129, 0, 0)] {
+        let mut b = flat(
+            4,
+            4,
+            vec![Unit {
+                id: 1,
+                side: SIDE_PLAYER,
+                kind: KIND_TANK,
+                x: 1,
+                y: 1,
+                hp: 400,
+            }],
+        );
+        assert!(b.configure(
+            1,
+            UnitSpec {
+                max_hp: 400,
+                targets: 0,
+                range_256: 0,
+                damage: 0,
+                rof: 0,
+                speed: 0,
+                armor: 5,
+                verses: [0; 11],
+                secondary: None,
+            }
+        ));
+        let material = Material {
+            blast: Some(Blast {
+                damage: 20,
+                spread_256: 128,
+                edge_1000: 500,
+                verses: [1000, 1000, 1000, 700, 700, 350, 750, 400, 200, 800, 1000],
+                affects_allies: true,
+                ..Blast::default()
+            }),
+            expire: effect(b"Contact", 17),
+            ..Material::default()
+        };
+        launch(&mut b, 256 + dx, 1, 0, -2, material);
+        b.projectiles.fragments[0].flight = Flight::new(
+            Motion {
+                vz: -2 * SCALE,
+                ..Motion::default()
+            },
+            256 + dx,
+            256 + dy,
+            209,
+        );
+        visit(&mut b, 131);
+        assert_eq!(b.units[0].hp, 400 - damage);
+        assert_eq!(b.hits().len(), usize::from(damage != 0));
+        assert!(b.impacts().is_empty());
+        assert_eq!(b.fragment_effects().len(), 1);
+        visit(&mut b, 132);
+        assert_eq!(b.units[0].hp, 400 - damage);
+        assert!(b.hits().is_empty());
+        assert!(b.fragment_effects().is_empty());
+    }
+}

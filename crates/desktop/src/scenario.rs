@@ -310,7 +310,13 @@ pub fn load(lib: &Library, cfg: &Config) -> Result<LoadedScenario, String> {
         if let Some(name) = hud_rules.get("General", "MoveFlash") {
             session.set_local_move_flash_ticks(smudges::animation_ticks(lib, ini, name));
         }
-        session.configure_vehicle_losses(|id| crate::art::Art::vehicle_loss_profile(&hud_rules, ini, id));
+        let mut durations = HashMap::new();
+        session.configure_vehicle_losses(|id, rules| {
+            crate::art::Art::vehicle_loss_profile(&hud_rules, ini, id, Some(rules), |name| {
+                *durations.entry(name.to_ascii_uppercase())
+                    .or_insert_with(|| smudges::animation_ticks(lib, ini, name))
+            })
+        });
         session.configure_ground_marks(smudges::configure(lib, &hud_rules, art, &land, width, height));
     }
     // Tick-0 local ore cells: [rx, ry, raw data, credits per share] (unchanged path).

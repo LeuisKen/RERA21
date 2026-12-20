@@ -393,6 +393,7 @@ impl Decor {
         let mut alpha_recipes: HashMap<String, AlphaRecipe> = HashMap::new();
 
         if let Some(entries) = ini.section("Terrain") {
+            let faces = crate::terrain::occlusion::Faces::new(land);
             for (key, value) in entries {
                 let Ok(cell) = key.trim().parse::<i32>() else {
                     continue;
@@ -442,6 +443,11 @@ impl Decor {
                 if body == usize::MAX {
                     continue;
                 }
+                let anchor = Anchor::terrain(spawns_ore);
+                let (wx, wy) = land.world(rx, ry);
+                let image = &frames[body];
+                let origin = (wx - image.w as i32 / 2, anchor.top(wy, image.h as i32));
+                let body = faces.place(&mut frames, body, rx + ry, origin, wy);
                 items.push(DrawItem {
                     bridge: None,
                     rx: f64::from(rx),
@@ -450,7 +456,7 @@ impl Decor {
                     cell_ry: ry,
                     depth: f64::from(rx + ry) + 0.3,
                     shadow_start,
-                    anchor: Anchor::terrain(spawns_ore),
+                    anchor,
                     ore: false,
                     ore_gone: false,
                     ore_sheet: usize::MAX,

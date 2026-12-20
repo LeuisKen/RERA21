@@ -11,7 +11,8 @@ mod feedback;
 mod field;
 mod environment;
 mod smudges;
-pub use smudges::{GroundMarks, GroundEffect, loss_seed};
+pub use smudges::{GroundMarks, GroundEffect};
+pub use rera21_sim::battle::{FragmentEffect, FragmentSample};
 pub use rera21_sim::battle::FieldSmudge;
 pub use rera21_sim::combat::debris;
 pub use environment::SceneLight;
@@ -601,6 +602,7 @@ pub struct BattleSession {
     obscured_rounds: Vec<(u32, u32, u8)>,
     round_holds: Vec<RoundHold>,
     wake_samples: Vec<WakeSample>,
+    fragment_effects: Vec<FragmentEffect>,
     ground_marks: GroundMarks,
     /// Profile economy flag retained for every snapshot after a successful start.
     stock: bool,
@@ -677,6 +679,7 @@ impl Default for BattleSession {
             obscured_rounds: Vec::new(),
             round_holds: Vec::new(),
             wake_samples: Vec::new(),
+            fragment_effects: Vec::new(),
             ground_marks: GroundMarks::default(),
             stock: false,
             width: 0,
@@ -1975,6 +1978,7 @@ impl BattleSession {
         self.obscured_rounds.clear();
         self.round_holds.clear();
         self.wake_samples.clear();
+        self.fragment_effects.clear();
         self.stock = stock;
         self.width = req.width;
         self.height = req.height;
@@ -2038,6 +2042,7 @@ impl BattleSession {
         self.obscured_rounds.clear();
         self.round_holds.clear();
         self.wake_samples.clear();
+        self.fragment_effects.clear();
         // Locked at batch entry: drop selected for the whole step so unlock mid-batch
         // (action 47) cannot apply a selection injected while locked.
         let selected: &[u32] = if self.mission.as_ref().is_some_and(Mission::input_locked) {
@@ -2269,7 +2274,7 @@ impl BattleSession {
         self.battle.as_ref()?.impact_age(id)
     }
 
-    pub fn configure_vehicle_losses(&mut self, mut profile: impl FnMut(&str) -> debris::Profile) {
+    pub fn configure_vehicle_losses(&mut self, mut profile: impl FnMut(&str, &Rules) -> debris::Profile) {
         let (Some(battle), Some(rules)) = (&mut self.battle, &self.rules) else {
             return;
         };
@@ -2277,10 +2282,18 @@ impl BattleSession {
         for unit in rules.iter().filter(|t| t.kind == rera21_sim::battle::KIND_TANK) {
             let key = self.bindings.abilities.type_key_of(&unit.id);
             if key != 0 {
-                profiles.insert(key, profile(&unit.id));
+                profiles.insert(key, profile(&unit.id, rules));
             }
         }
         battle.set_loss_profiles(profiles);
+    }
+
+    pub fn fragment_sample(&self, id: u64) -> Option<FragmentSample> {
+        self.battle.as_ref()?.fragment_sample(id)
+    }
+
+    pub fn drain_fragment_effects(&mut self) -> impl Iterator<Item = FragmentEffect> + '_ {
+        self.fragment_effects.drain(..)
     }
 
     /// Trail positions visible at their emission step.
@@ -2319,6 +2332,12 @@ impl BattleSession {
         let mut losses = self.battle.as_mut().expect("session present").take_vehicle_losses();
         let battle = self.battle.as_ref().expect("session present");
         let vision = self.vision.as_ref();
+        for &effect in battle.fragment_effects() {
+            let [x, y, _] = effect.position;
+            if vision.is_none_or(|v| v.is_explored((x + 128).div_euclid(256), (y + 128).div_euclid(256))) {
+                self.fragment_effects.push(effect);
+            }
+        }
         battle.visit_wakes(|wake| {
             let [x, y, _] = wake.position;
             if vision.is_none_or(|v| {
@@ -7974,10 +7993,8 @@ mod tests {
         assert_eq!(battle.impact_profile(1, 1).rad_radius_256, 0);
     }
 
-    #[test]
-    fn a_batched_vehicle_loss_keeps_its_type_after_removal_and_drains_once() {
-        let mut session = BattleSession::new();
-        let start = json!({
+    fn vehicle_loss_map() -> serde_json::Value {
+        json!({
             "op": "start", "profileId": "ra2", "width": 8, "height": 4, "blocked": [],
             "rules": {
                 "InfantryTypes": [["0", "GUNNER"]],
@@ -7995,7 +8012,69 @@ mod tests {
                 {"id": 2, "side": 1, "kind": 1, "x": 3, "y": 1, "hp": 20},
                 {"id": 3, "side": 1, "kind": 1, "x": 7, "y": 3, "hp": 20}
             ]
-        });
+        })
+    }
+
+    #[test]
+    fn fragment_trails_landing_and_marks_are_independent_of_presentation_batches() {
+        let start = vehicle_loss_map();
+        let run = |steps: &[u32]| {
+            let mut session = BattleSession::new();
+            assert!(matches!(handle(&mut session, &start), BattleResponse::State { .. }));
+            let effect = |name: &[u8]| {
+                let mut e = debris::Effect { ticks: 9, ..Default::default() };
+                e.name[..name.len()].copy_from_slice(name);
+                e
+            };
+            session.configure_vehicle_losses(|_, _| debris::Profile {
+                min: 1, max: 2,
+                pieces: vec![debris::Launch {
+                    horizontal: 0, vertical: (0, 0), spin: (0, 0), voxel: false, delay: (1, 1),
+                }],
+                materials: vec![debris::Material {
+                    interval: 2, trailer: effect(b"TRAIL"), expire: effect(b"CONTACT"),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+            let mut marks = GroundMarks::new(8, vec![true; 32], vec![FieldSmudge {
+                x: 0, y: 0, kind: 4, width: 1, height: 1, crater: false, burn: true,
+            }]);
+            marks.animation("CONTACT", GroundEffect { scorch: true, delay: 4, ..Default::default() });
+            session.configure_ground_marks(marks);
+            let order = json!({"op": "attack", "ids": [1], "target": 2});
+            assert!(matches!(handle(&mut session, &order), BattleResponse::State { .. }));
+            let mut events = Vec::new();
+            let mut effects = Vec::new();
+            let mut now = 0;
+            for &n in steps {
+                now += n;
+                let state = handle(&mut session, &json!({"op":"step", "ticks": n}));
+                assert!(matches!(state, BattleResponse::State { tick, .. } if tick == now));
+                events.extend(session.drain_combat_effects());
+                effects.extend(session.drain_fragment_effects());
+                assert_eq!(session.drain_fragment_effects().count(), 0);
+            }
+            assert_eq!(events.len(), 1);
+            let loss = events[0].2.as_ref().unwrap();
+            assert_eq!(loss.pieces.len(), 1);
+            assert!(session.fragment_sample(loss.first_piece_id).is_none());
+            assert!(effects.iter().any(|e| e.name == effect(b"TRAIL").name));
+            let contact = effects.last().unwrap();
+            assert!(contact.on_ground && contact.name == effect(b"CONTACT").name);
+            assert_eq!(contact.position, [768, 256, 0]);
+            let marks = session.ground_marks().to_vec();
+            assert_eq!(marks.len(), 1);
+            assert_eq!((marks[0].x, marks[0].y, marks[0].kind), (3, 1, 4));
+            (events, effects, marks)
+        };
+        assert_eq!(run(&[1; 16]), run(&[3, 5, 8]));
+    }
+
+    #[test]
+    fn a_batched_vehicle_loss_keeps_its_type_after_removal_and_drains_once() {
+        let mut session = BattleSession::new();
+        let start = vehicle_loss_map();
         assert!(matches!(handle(&mut session, &start), BattleResponse::State { .. }));
         let order = json!({"op": "attack", "ids": [1], "target": 2});
         assert!(matches!(handle(&mut session, &order), BattleResponse::State { .. }));

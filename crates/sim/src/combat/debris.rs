@@ -2,18 +2,50 @@
 //! creation, even for offscreen fragments. Rendering only reads the result.
 use alloc::vec::Vec;
 
-/// Positions and velocities are in thousandths of a lepton. Angles use the
-/// same scale in degrees. This keeps the per-tick gravity of 1.4 exact.
+/// Launch offsets and velocities use thousandths of a lepton, angles use
+/// thousandths of a degree. In-flight coordinates use absolute leptons.
 pub const SCALE: i32 = 1_000;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Effect {
+    pub name: [u8; 16],
+    pub ticks: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Blast {
+    pub damage: i32,
+    pub verses: [i32; 11],
+    pub spread_256: u16,
+    pub edge_1000: u16,
+    pub affects_allies: bool,
+    pub infantry_death: u8,
+    pub wall: bool,
+    pub wall_absolute: bool,
+    pub wood: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Material {
+    pub blast: Option<Blast>,
+    pub elasticity: i32,
+    pub duration: u32,
+    pub interval: u32,
+    pub trailer: Effect,
+    pub expire: Effect,
+    pub splash: Effect,
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Profile {
     pub min: u32,
     pub max: u32,
     pub explosions: usize,
+    pub explosions_ticks: Vec<u32>,
     pub force_last: bool,
     /// Indices follow rule order, including entries without mounted artwork.
     pub pieces: Vec<Launch>,
+    pub materials: Vec<Material>,
     /// Empty for sprite debris. Voxel types are visited in order, cyclically.
     pub voxel_maximums: Vec<u32>,
 }
@@ -22,11 +54,9 @@ pub struct Profile {
 pub struct Loss {
     pub explosion: Option<usize>,
     pub pieces: Vec<(usize, Motion)>,
-    /// Leading fragments that moved behind the object cursor when slots
-    /// were removed. Only the remaining suffix moves on its creation tick.
-    pub deferred_pieces: usize,
-    /// The explosion follows all fragments in the same queue.
-    pub deferred_explosion: bool,
+    pub origin: [i32; 3],
+    pub first_piece_id: u64,
+    pub explosion_id: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,6 +77,21 @@ pub struct Motion {
     pub vx: i32,
     pub vy: i32,
     pub vz: i32,
+    pub angle: i32,
+    pub spin: i32,
+    pub axis: [i32; 3],
+    pub delay: u32,
+}
+
+/// A running fragment, separate from the immutable result of a launch roll.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Flight {
+    x: f32,
+    y: f32,
+    z: f32,
+    vx: f32,
+    vy: f32,
+    vz: f32,
     pub angle: i32,
     pub spin: i32,
     pub axis: [i32; 3],
@@ -129,12 +174,11 @@ impl Profile {
             }
         }
         let explosion = pick_explosion(self.explosions, self.force_last, next);
-        // Outside the projectile pass there is no active object cursor.
+        // The caller assigns the world origin and IDs when enqueuing the loss.
         Loss {
-            deferred_pieces: pieces.len(),
-            deferred_explosion: false,
             pieces,
             explosion,
+            ..Loss::default()
         }
     }
 }
@@ -194,13 +238,65 @@ impl Launch {
     }
 }
 
-impl Motion {
+#[expect(
+    clippy::float_arithmetic,
+    reason = "fragment velocity and absolute position each round to binary32 on every step"
+)]
+impl Flight {
+    /// The origin is in world leptons before applying the launch offsets.
+    pub fn new(motion: Motion, x: i32, y: i32, z: i32) -> Self {
+        let leptons = |v: i32| v as f32 / SCALE as f32;
+        Self {
+            x: x as f32 + leptons(motion.x),
+            y: y as f32 + leptons(motion.y),
+            z: z as f32 + leptons(motion.z),
+            vx: leptons(motion.vx),
+            vy: leptons(motion.vy),
+            vz: leptons(motion.vz),
+            angle: motion.angle,
+            spin: motion.spin,
+            axis: motion.axis,
+            delay: motion.delay,
+        }
+    }
+
+    /// Quantize the complete coordinate, including the origin, only on read.
+    pub fn position(&self) -> (i32, i32, i32) {
+        (self.x as i32, self.y as i32, self.z as i32)
+    }
+
     pub fn step(&mut self) {
-        self.vz = self.vz.saturating_sub(1_400);
-        self.z = self.z.saturating_add(self.vz);
-        self.x = self.x.saturating_add(self.vx);
-        self.y = self.y.saturating_add(self.vy);
-        self.angle = (self.angle + self.spin).rem_euclid(360_000);
+        self.vz -= 1.4;
+        self.z += self.vz;
+        self.x += self.vx;
+        self.y += self.vy;
+        self.angle = (i64::from(self.angle) + i64::from(self.spin)).rem_euclid(360_000) as i32;
+    }
+
+    pub fn below(&self, ground: i32) -> bool {
+        self.z < ground as f32
+    }
+
+    /// Clamp to the contact plane. Pass zero elasticity to suppress bouncing.
+    /// Returns true if the fragment should keep flying after contact.
+    pub fn land(&mut self, ground: i32, elasticity: i32) -> bool {
+        self.z = ground as f32;
+        if elasticity <= 0 {
+            return false;
+        }
+        let factor = elasticity as f32 / SCALE as f32;
+        self.vx *= factor;
+        self.vy *= factor;
+        self.vz *= -factor;
+        self.spin = self.spin.saturating_neg();
+        // Integer speed components decide whether there is a rebound. Any
+        // component reaching three suffices, so bound only the squared test.
+        [self.vx, self.vy, self.vz]
+            .into_iter()
+            .map(|v| (v as i32).clamp(-3, 3))
+            .map(|v| v * v)
+            .sum::<i32>()
+            >= 9
     }
 }
 
@@ -247,17 +343,122 @@ mod tests {
         assert_eq!(loss.explosion, Some(0));
         assert_eq!(loss.pieces.len(), 3);
         let expected = [(-2, -10, 30, 48), (-18, 9, 27, 38), (-3, -18, 39, 78)];
-        for ((index, mut m), (x, y, z, distance)) in loss.pieces.into_iter().zip(expected) {
+        for ((index, m), (x, y, z, distance)) in loss.pieces.into_iter().zip(expected) {
             assert_eq!(index, 0);
             assert_eq!(m.delay, 1);
             assert_eq!(m.z, 30 * SCALE);
             assert_eq!((m.vx, m.vy, m.vz), (x * SCALE, y * SCALE, z * SCALE));
+            let mut flight = Flight::new(m, 55 * 256, 68 * 256, 208);
             for _ in 0..23 {
-                m.step();
+                flight.step();
             }
-            assert_eq!((m.x, m.y), (x * 23 * SCALE, y * 23 * SCALE));
-            assert_eq!((m.z * 15 + 52 * SCALE) / (104 * SCALE), distance);
+            let (px, py, pz) = flight.position();
+            assert_eq!((px, py), (55 * 256 + x * 23, 68 * 256 + y * 23));
+            assert_eq!(((pz - 208) * 15 + 52) / 104, distance);
         }
+    }
+
+    #[test]
+    fn absolute_position_and_velocity_round_separately_before_landing() {
+        // Ages count actual updates. Removal of another object can skip a visit.
+        // The two bursts originate at a cell centre and a moving subcell point.
+        for (x, vx, vy, vz, ages, heights, contact, hit) in [
+            (
+                14080,
+                -2,
+                -10,
+                30,
+                [4, 10, 14, 15, 42],
+                [344, 461, 511, 520, 233],
+                43,
+                (13994, 16978),
+            ),
+            (
+                14080,
+                -18,
+                9,
+                27,
+                [4, 10, 14, 15, 38],
+                [332, 431, 469, 475, 226],
+                39,
+                (13378, 17759),
+            ),
+            (
+                14080,
+                -3,
+                -18,
+                39,
+                [4, 10, 14, 54, 55],
+                [379, 550, 636, 264, 226],
+                56,
+                (13912, 16400),
+            ),
+            (
+                13418,
+                21,
+                -4,
+                27,
+                [4, 10, 14, 15, 38],
+                [332, 431, 469, 475, 226],
+                39,
+                (14237, 17252),
+            ),
+            (
+                13418,
+                20,
+                -5,
+                36,
+                [4, 10, 14, 15, 51],
+                [367, 521, 595, 610, 217],
+                52,
+                (14458, 17148),
+            ),
+        ] {
+            let m = Motion {
+                z: 30 * SCALE,
+                vx: vx * SCALE,
+                vy: vy * SCALE,
+                vz: vz * SCALE,
+                ..Motion::default()
+            };
+            let mut f = Flight::new(m, x, 68 * 256, 208);
+            assert_eq!(f.position(), (x, 68 * 256, 238));
+            for age in 1..=contact {
+                f.step();
+                if let Some(i) = ages.iter().position(|&a| a == age) {
+                    assert_eq!(f.position().2, heights[i], "vz={vz} age={age}");
+                }
+                assert_eq!(f.below(208), age == contact, "vz={vz} age={age}");
+            }
+            assert!(!f.land(208, 0));
+            assert_eq!(f.position(), (hit.0, hit.1, 208));
+        }
+    }
+
+    #[test]
+    fn bounce_retains_fractional_motion_and_reverses_spin() {
+        let motion = Motion {
+            vx: 6 * SCALE,
+            vy: -3 * SCALE,
+            vz: -5 * SCALE,
+            angle: 359 * SCALE,
+            spin: SCALE,
+            ..Motion::default()
+        };
+        let mut f = Flight::new(motion, 200, 300, 208);
+        assert!(!f.below(208));
+        f.step();
+        assert!(f.below(208));
+        assert_eq!(f.angle, 0);
+        let mut slow = f;
+        assert!(!slow.land(208, 200));
+        assert!(f.land(208, 500));
+        assert_eq!(f.position(), (206, 297, 208));
+        f.step();
+        assert_eq!(f.angle, 359 * SCALE);
+        assert_eq!(f.position(), (209, 295, 209));
+        f.step();
+        assert_eq!(f.position(), (212, 294, 210));
     }
 
     #[test]

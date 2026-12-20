@@ -2,9 +2,8 @@
 //! Keep the explosion and any thrown parts on the simulation timeline.
 use super::{Art, Canvas, Clip, CombatVisual, Image, Ini, Library, Terrain, flag_yes, paint};
 use crate::art::{KIND_VEHICLE, SpritePose, in_type_list};
-use crate::terrain::{SURFACE_VOID, SURFACE_WATER};
-use rera21_match::battle::Random;
-use rera21_match::battle::debris::{Launch, Loss, Motion, Profile, SCALE};
+use rera21_match::battle::debris::{Blast, Effect, Launch, Loss, Material, Profile, SCALE};
+use rera21_match::battle::{FragmentEffect, FragmentSample};
 use std::{cell::OnceCell, collections::HashMap, rc::Rc};
 
 #[derive(Default)]
@@ -12,11 +11,9 @@ pub(super) struct Debris {
     plans: HashMap<String, Rc<Plan>>,
     parts: HashMap<String, Option<Rc<Part>>>,
     flying: Vec<Fragment>,
-    advanced: Option<u32>,
 }
 
 struct Plan {
-    profile: Profile,
     explosions: Vec<Option<Rc<Clip>>>,
     pieces: Vec<Option<Rc<Part>>>,
 }
@@ -67,43 +64,35 @@ impl Cycle {
 
 struct Part {
     body: Body,
-    elasticity: i32,
-    duration: u32,
-    trailer: Option<Rc<Clip>>,
-    interval: u32,
-    expire: Option<Rc<Clip>>,
-    splash: Option<Rc<Clip>>,
 }
 
 struct Fragment {
     part: Rc<Part>,
     event: CombatVisual,
-    first_visit: bool,
-    age: u32,
-    ground: i32,
-    motion: Motion,
+    id: u64,
+    sample: Option<FragmentSample>,
 }
 
-fn launch_plane(land: &Terrain, e: CombatVisual) -> i32 {
-    (i32::from(land.z_at(e.x, e.y)) + i32::from(e.deck)) * 104 + land.rise(e.x, e.y, 0, 0)
-}
-
-// An animation's vertical transform rounds independently of the map plane.
-// The high-altitude correction starts at the seventh terrain level.
 fn lift(z: i32) -> i32 {
-    (f64::from(z) * 0.143_503_600_826_600_85 + 0.5) as i32 + i32::from(z >= 7 * 104)
+    crate::motion::height_pixels(f64::from(z))
 }
 
-fn project(origin: (i32, i32), m: &Motion, base: i32, z: i32) -> (i32, i32) {
-    let x = m.x.div_euclid(SCALE);
-    let y = m.y.div_euclid(SCALE);
-    // Truncate the complete signed X coordinate. Y is a positive map row,
-    // so a negative fractional displacement must round down, not toward zero.
-    (
-        (origin.0 * 256 + (x - y) * 30) / 256,
-        origin.1 + ((x + y) * 15).div_euclid(256) + (base * 15 + 52) / 104
-            - lift(base + z.div_euclid(SCALE)),
-    )
+fn project([x, y, z]: [i32; 3]) -> (i32, i32) {
+    crate::motion::project_leptons(f64::from(x), f64::from(y), f64::from(z))
+}
+
+fn timed(name: Option<&str>, ticks: &mut impl FnMut(&str) -> u32) -> Effect {
+    let Some(name) = names(name).next() else {
+        return Effect::default();
+    };
+    let mut effect = Effect {
+        ticks: ticks(name),
+        ..Effect::default()
+    };
+    for (dst, src) in effect.name.iter_mut().zip(name.bytes()) {
+        *dst = src.to_ascii_uppercase();
+    }
+    effect
 }
 
 fn valid(raw: &str) -> bool {
@@ -171,13 +160,20 @@ fn debris_names(rules: &Ini, tid: &str) -> Vec<String> {
 
 impl Art {
     /// Build the simulation table without loading or filtering any artwork.
-    pub(crate) fn vehicle_loss_profile(rules: &Ini, art_ini: &Ini, tid: &str) -> Profile {
+    pub(crate) fn vehicle_loss_profile(
+        rules: &Ini,
+        art_ini: &Ini,
+        tid: &str,
+        combat: Option<&rera21_match::rules::Rules>,
+        mut ticks: impl FnMut(&str) -> u32,
+    ) -> Profile {
         let min = number(rules, tid, "MinDebris", 0.) as u32;
         let max = (number(rules, tid, "MaxDebris", 0.) as u32).max(min);
         let mut profile = Profile {
             min,
             max,
             explosions: names(rules.get(tid, "Explosion")).count(),
+            explosions_ticks: names(rules.get(tid, "Explosion")).map(&mut ticks).collect(),
             force_last: flag_yes(rules.get(tid, "Explodes"))
                 && number(rules, tid, "Ammo", -1.) != 0.,
             ..Profile::default()
@@ -187,10 +183,38 @@ impl Art {
         }
         let voxel = names(rules.get(tid, "DebrisTypes")).next().is_some();
         let table = if voxel { rules } else { art_ini };
-        profile.pieces = debris_names(rules, tid)
-            .iter()
-            .map(|name| launch(table, name, voxel))
-            .collect();
+        let splash = timed(rules.get("CombatDamage", "SplashList"), &mut ticks);
+        for name in debris_names(rules, tid) {
+            profile.pieces.push(launch(table, &name, voxel));
+            let damage = number(table, &name, "Damage", 0.) as i32;
+            let blast = combat.and_then(|rules| {
+                let wh = rules.warhead(table.get(&name, "Warhead")?.trim())?;
+                let mut verses = [1000; 11];
+                for (v, &value) in verses.iter_mut().zip(&wh.verses) {
+                    *v = value;
+                }
+                (damage > 0).then_some(Blast {
+                    damage,
+                    verses,
+                    spread_256: wh.spread_256,
+                    edge_1000: wh.edge_1000,
+                    affects_allies: wh.affects_allies,
+                    infantry_death: wh.infantry_death,
+                    wall: wh.wall,
+                    wall_absolute: wh.wall_absolute_destroyer,
+                    wood: wh.wood,
+                })
+            });
+            profile.materials.push(Material {
+                blast,
+                elasticity: quantity(table, &name, "Elasticity", 0.8).clamp(0, SCALE),
+                duration: number(table, &name, "Duration", 0.) as u32,
+                interval: (number(table, &name, "TrailerSeperation", 1.) as u32).max(1),
+                trailer: timed(table.get(&name, "TrailerAnim"), &mut ticks),
+                expire: timed(table.get(&name, "ExpireAnim"), &mut ticks),
+                splash,
+            });
+        }
         if voxel {
             let mut limits = rules
                 .get(tid, "DebrisMaximums")
@@ -241,36 +265,20 @@ impl Art {
             let shadows = (0..cycle.end).map(|_| OnceCell::new()).collect();
             Body::Frames(clip, cycle, shadows)
         };
-        let ini = if voxel { &self.rules } else { &self.art_ini };
-        let interval = number(ini, name, "TrailerSeperation", 1.) as u32;
-        let trailer = names(ini.get(name, "TrailerAnim"))
-            .next()
-            .map(str::to_owned);
-        let expire = names(ini.get(name, "ExpireAnim")).next().map(str::to_owned);
-        let splash = names(self.rules.get("CombatDamage", "SplashList"))
-            .next()
-            .map(str::to_owned);
-        Some(Part {
-            body,
-            elasticity: quantity(ini, name, "Elasticity", 0.8).clamp(0, SCALE),
-            duration: number(ini, name, "Duration", 0.) as u32,
-            trailer: trailer.and_then(|s| self.clip(lib, &s)),
-            interval: interval.max(1),
-            expire: expire.and_then(|s| self.clip(lib, &s)),
-            splash: splash.and_then(|s| self.clip(lib, &s)),
-        })
+        Some(Part { body })
     }
 
     fn vehicle_plan(&mut self, lib: &Library, tid: &str) -> Rc<Plan> {
         if let Some(plan) = self.effects.debris.plans.get(tid) {
             return Rc::clone(plan);
         }
-        let profile = Self::vehicle_loss_profile(&self.rules, &self.art_ini, tid);
         let explosions = list(&self.rules, tid, "Explosion")
             .iter()
             .map(|name| self.clip(lib, name))
             .collect();
-        let pieces = if profile.pieces.is_empty() {
+        let pieces = if number(&self.rules, tid, "MaxDebris", 0.) == 0.
+            && number(&self.rules, tid, "MinDebris", 0.) == 0.
+        {
             Vec::new()
         } else {
             debris_names(&self.rules, tid)
@@ -278,29 +286,12 @@ impl Art {
                 .map(|name| self.fragment_art(lib, name))
                 .collect()
         };
-        let plan = Rc::new(Plan {
-            profile,
-            explosions,
-            pieces,
-        });
+        let plan = Rc::new(Plan { explosions, pieces });
         self.effects
             .debris
             .plans
             .insert(tid.to_owned(), Rc::clone(&plan));
         plan
-    }
-
-    pub(super) fn vehicle_loss(
-        &mut self,
-        lib: &Library,
-        event: CombatVisual,
-        tid: &str,
-    ) -> Option<Rc<Clip>> {
-        let plan = self.vehicle_plan(lib, tid);
-        // Callers with a recorded loss use vehicle_loss_prepared directly.
-        let mut rng = Random::from_seed(rera21_match::battle::loss_seed(event.target, event.tick));
-        let loss = plan.profile.roll(&mut || rng.next_u32());
-        self.queue_vehicle_loss(&plan, event, &loss)
     }
 
     pub(super) fn vehicle_loss_prepared(
@@ -321,68 +312,68 @@ impl Art {
         loss: &Loss,
     ) -> Option<Rc<Clip>> {
         let debris = &mut self.effects.debris;
-        // Present the entire loss together on the next frame. Use the actual
-        // queue position even if a preceding fragment's artwork is missing.
-        let event = CombatVisual {
-            tick: event.tick.saturating_add(1),
-            ..event
-        };
-        for (slot, &(index, motion)) in loss.pieces.iter().enumerate() {
+        // Missing artwork must never change which simulated object is drawn.
+        for (slot, &(index, _)) in loss.pieces.iter().enumerate() {
             let Some(Some(part)) = plan.pieces.get(index) else {
                 continue;
             };
             debris.flying.push(Fragment {
                 part: Rc::clone(part),
                 event,
-                first_visit: slot >= loss.deferred_pieces,
-                age: 0,
-                ground: 0,
-                motion,
+                id: loss.first_piece_id + slot as u64,
+                sample: None,
             });
-            debris.advanced = None;
         }
         loss.explosion.and_then(|i| plan.explosions.get(i)?.clone())
     }
 
-    pub(crate) fn advance_debris(&mut self, land: &Terrain, now: u32) {
-        let debris = &mut self.effects.debris;
-        if debris.flying.is_empty() || debris.advanced == Some(now) {
-            return;
-        }
-        debris.advanced = Some(now);
-        let mut flying = std::mem::take(&mut debris.flying);
-        flying.retain_mut(|piece| piece.advance(self, land, now));
-        self.effects.debris.flying = flying;
+    pub(crate) fn sync_fragments(&mut self, mut sample: impl FnMut(u64) -> Option<FragmentSample>) {
+        self.effects.debris.flying.retain_mut(|piece| {
+            piece.sample = sample(piece.id);
+            piece.sample.is_some()
+        });
     }
 
-    pub(crate) fn paint_debris(
+    pub(crate) fn note_fragment_effect(
         &mut self,
-        c: &mut Canvas,
         lib: &Library,
         land: &Terrain,
-        cam: (i32, i32),
+        event: FragmentEffect,
     ) {
+        let Ok(name) = std::str::from_utf8(&event.name) else {
+            return;
+        };
+        let Some(clip) = self.clip(lib, name.trim_end_matches(char::from(0))) else {
+            return;
+        };
+        let [x, y, _] = event.position;
+        let (x, y) = ((x + 128).div_euclid(256), (y + 128).div_euclid(256));
+        self.note_debris_animation(
+            event.target,
+            project(event.position),
+            (x, y, land.z_at(x, y)),
+            event.tick,
+            event.animation_id,
+            &clip,
+        );
+    }
+
+    pub(crate) fn paint_debris(&mut self, c: &mut Canvas, lib: &Library, cam: (i32, i32)) {
         let flying = std::mem::take(&mut self.effects.debris.flying);
-        let now = self.effects.debris.advanced;
         for piece in &flying {
             let e = piece.event;
-            if now.is_none_or(|tick| tick < e.tick) {
-                continue;
+            let Some(sample) = piece.sample else { continue };
+            let mut position = sample.position;
+            // The initial SHP image is ten leptons below the bounce origin.
+            if sample.age == 0 && matches!(piece.part.body, Body::Frames(..)) {
+                position[2] -= 10;
             }
-            let origin = land.world_lifted(e.x, e.y, e.deck);
-            // Sprite fragments are created at the source, ten leptons below
-            // the bounce origin. Their first movement replaces this coordinate.
-            let z = if piece.age == 0 && matches!(piece.part.body, Body::Frames(..)) {
-                piece.motion.z - 10 * SCALE
-            } else {
-                piece.motion.z
-            };
-            let pos = project(origin, &piece.motion, launch_plane(land, e), z);
+            let pos = project(position);
             let (x, y) = (556 + pos.0 - cam.0, 480 + pos.1 - cam.1);
             match &piece.part.body {
                 Body::Frames(clip, cycle, shadows) => {
-                    let i = cycle.image_at(piece.age, piece.motion.delay);
-                    let shadow_y = y + lift(z.div_euclid(SCALE) - piece.ground / SCALE);
+                    let i = cycle.image_at(sample.age, sample.delay);
+                    let shadow_y = y + lift(position[2] - sample.floor);
                     let [l, t, r, b] = clip.bounds[i];
                     if x + l >= 1112
                         || x + r <= 0
@@ -413,7 +404,7 @@ impl Art {
                         facing: 0,
                         frame: 0,
                         turret_yaw32: None,
-                        chassis_yaw32: Some((piece.motion.angle * 32 / SCALE) as u16),
+                        chassis_yaw32: Some((sample.angle * 32 / SCALE) as u16),
                         panicked: false,
                         stance: None,
                         idle: None,
@@ -428,103 +419,14 @@ impl Art {
     }
 }
 
-impl Fragment {
-    fn advance(&mut self, art: &mut Art, land: &Terrain, now: u32) -> bool {
-        let e = self.event;
-        let origin = land.world_lifted(e.x, e.y, e.deck);
-        let launch_height = launch_plane(land, e);
-        let config = &self.part;
-        let Some(elapsed) = now.checked_sub(e.tick) else {
-            return true;
-        };
-        let initial = u32::from(self.first_visit);
-        while self.age < elapsed.saturating_add(initial) {
-            self.age += 1;
-            let tick = e.tick + (self.age - initial);
-            let expired = config.duration != 0 && self.age > config.duration;
-            let m = &mut self.motion;
-            if !expired {
-                m.step();
-            }
-            let offset = |v: i32| {
-                let l = v.div_euclid(SCALE) + 128;
-                (l.div_euclid(256), l.rem_euclid(256) - 128)
-            };
-            let (dx, sub_x) = offset(m.x);
-            let (dy, sub_y) = offset(m.y);
-            let x = e.x.saturating_add(dx);
-            let y = e.y.saturating_add(dy);
-            let surface = land.surface(x, y);
-            if surface == SURFACE_VOID {
-                return false;
-            }
-            let deck = if (x, y) == (e.x, e.y) { e.deck } else { 0 };
-            let terrain = land.z_at(x, y);
-            let level = i32::from(terrain) + i32::from(deck);
-            let ground = (level * 104 + land.rise(x, y, sub_x, sub_y) - launch_height) * SCALE;
-            self.ground = ground;
-            let wet = surface == SURFACE_WATER && deck == 0;
-            if expired || m.z < ground {
-                if !expired {
-                    m.z = ground;
-                }
-                if !expired
-                    && !wet
-                    && config.elasticity > 0
-                    && (config.duration != 0 || config.elasticity < SCALE)
-                {
-                    let attenuate = |v: i32| {
-                        (i64::from(v) * i64::from(config.elasticity) / i64::from(SCALE)) as i32
-                    };
-                    m.vx = attenuate(m.vx);
-                    m.vy = attenuate(m.vy);
-                    m.vz = attenuate(m.vz).saturating_neg();
-                    m.spin = -m.spin;
-                    let v = [m.vx, m.vy, m.vz].map(|v| i64::from(v / SCALE));
-                    // The speed's integer part must be at least three for a rebound.
-                    if v.iter().map(|v| v * v).sum::<i64>() >= 9 {
-                        continue;
-                    }
-                }
-                let clip = if wet {
-                    &self.part.splash
-                } else {
-                    &self.part.expire
-                };
-                if let Some(clip) = clip {
-                    art.note_debris_animation(
-                        e.target,
-                        project(origin, m, launch_height, m.z),
-                        (x, y, terrain),
-                        tick,
-                        clip,
-                    );
-                }
-                return false;
-            }
-            if tick % self.part.interval == 0 {
-                if let Some(clip) = &self.part.trailer {
-                    art.note_debris_animation(
-                        e.target,
-                        project(origin, m, launch_height, m.z),
-                        (x, y, terrain),
-                        tick,
-                        clip,
-                    );
-                }
-            }
-        }
-        true
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::art::effects::Cel;
     use crate::terrain::test_terrain_with_map;
     use rera21_assets::pal::Palette;
-    use rera21_match::battle::CombatVisualKind;
+    use rera21_match::battle::debris::{Flight, Motion};
+    use rera21_match::battle::{CombatVisualKind, Random};
 
     fn event() -> CombatVisual {
         CombatVisual {
@@ -583,7 +485,7 @@ mod tests {
         )
         .unwrap();
         let art = Ini::parse(b"[Plate]\nMinZVel=25\nMaxXYVel=25\nRandomRate=220,600\n").unwrap();
-        let profile = |id| Art::vehicle_loss_profile(&rules, &art, id);
+        let profile = |id| Art::vehicle_loss_profile(&rules, &art, id, None, |_| 0);
         let hull = profile("Hull");
         assert_eq!(hull.explosions, 2);
         assert!(hull.force_last);
@@ -600,108 +502,84 @@ mod tests {
     }
 
     #[test]
-    fn prepared_indices_keep_missing_art_slots_and_wait_for_the_first_update() {
+    fn missing_art_does_not_renumber_flights_and_redraw_never_advances_them() {
         let plan = Plan {
-            profile: Profile::default(),
             explosions: vec![None, Some(marker("Blast"))],
             pieces: vec![
                 None,
                 Some(Rc::new(Part {
                     body: Body::Voxel("Wheel".to_owned()),
-                    elasticity: 0,
-                    duration: 0,
-                    trailer: None,
-                    interval: 1,
-                    expire: None,
-                    splash: None,
                 })),
             ],
         };
         let mut art = Art::bare_beams_host();
         let e = event();
-        let launch = Motion {
-            z: 30 * SCALE,
-            vx: -2 * SCALE,
-            vy: -10 * SCALE,
-            vz: 30 * SCALE,
-            delay: 1,
-            ..Motion::default()
-        };
         let loss = Loss {
-            pieces: vec![(0, Motion::default()), (1, launch)],
+            pieces: vec![(0, Motion::default()), (1, Motion::default())],
             explosion: Some(1),
-            deferred_pieces: 2,
-            deferred_explosion: false,
+            first_piece_id: 31,
+            ..Loss::default()
         };
         let blast = art.queue_vehicle_loss(&plan, e, &loss).unwrap();
         assert_eq!(blast.name, "Blast");
         assert_eq!(art.effects.debris.flying.len(), 1);
-        let land = test_terrain_with_map(16, 16, [0, 0, 16, 16], vec![(8, 8, 0, 13)]);
-        for tick in [e.tick, e.tick + 1] {
-            art.advance_debris(&land, tick);
-            let f = &art.effects.debris.flying[0];
-            assert_eq!(f.event.tick, e.tick + 1);
-            assert_eq!(f.age, 0);
-            assert_eq!(f.motion, launch);
+        for age in [0, 1, 1, 5] {
+            let sample = FragmentSample {
+                age,
+                position: [2048, 2048, 30],
+                floor: 0,
+                delay: 1,
+                angle: 0,
+            };
+            art.sync_fragments(|id| {
+                assert_eq!(id, 32);
+                Some(sample)
+            });
+            let piece = &art.effects.debris.flying[0];
+            assert_eq!(piece.event.tick, e.tick);
+            assert_eq!(piece.sample, Some(sample));
         }
-        for _ in 0..2 {
-            art.advance_debris(&land, e.tick + 2);
-            let f = &art.effects.debris.flying[0];
-            assert_eq!(f.age, 1);
-            assert_eq!(
-                (f.motion.x, f.motion.y, f.motion.z),
-                (-2_000, -10_000, 58_600)
-            );
-        }
-        assert_eq!(loss.pieces[1].1, launch);
-
-        // The missing piece still occupies the deferred slot. Both the
-        // initial step and a subsequent catch-up must happen exactly once.
-        let mut art = Art::bare_beams_host();
-        let loss = Loss {
-            deferred_pieces: 1,
-            ..loss
-        };
-        art.queue_vehicle_loss(&plan, e, &loss).unwrap();
-        art.advance_debris(&land, e.tick);
-        assert_eq!(art.effects.debris.flying[0].age, 0);
-        for _ in 0..2 {
-            art.advance_debris(&land, e.tick + 1);
-            assert_eq!(art.effects.debris.flying[0].age, 1);
-        }
-        art.advance_debris(&land, e.tick + 5);
-        let f = &art.effects.debris.flying[0];
-        assert_eq!((f.age, f.motion.x, f.motion.y), (5, -10_000, -50_000));
+        art.sync_fragments(|_| None);
+        assert!(art.effects.debris.flying.is_empty());
     }
 
     #[test]
-    fn vehicle_blast_is_below_contact_and_a_deferred_first_frame_survives_expiry() {
+    fn hull_and_contact_share_the_subcell_and_follow_their_own_clocks() {
         let mut art = Art::bare_beams_host();
         art.enable_effect_report();
-        let e = event();
-        let land = test_terrain_with_map(16, 16, [0, 0, 16, 16], vec![(8, 8, 0, 13)]);
+        let e = CombatVisual {
+            x: 52,
+            y: 68,
+            ..event()
+        };
+        let land = test_terrain_with_map(80, 80, [0, 0, 80, 80], vec![(52, 68, 2, 13)]);
         let mut canvas = Canvas::new();
         art.effects.vehicle_blasts.push(super::super::Playing {
             event: e,
             clip: marker("Hull"),
-            hold_first: true,
+            origin: Some([13418, 17408, 208]),
+            animation_id: 8,
+            animation_age: 0,
         });
         art.note_debris_animation(
             e.target,
-            land.world(e.x, e.y),
-            (e.x, e.y, 0),
+            (-467, 1776),
+            (e.x, e.y, 2),
             e.tick,
+            9,
             &marker("Contact"),
         );
         for (age, expected) in [(0, 2), (0, 2), (1, 1), (2, 0)] {
             let tick = e.tick + age;
+            art.sync_impact_clocks(|id| (age == 0 || (age == 1 && id == 8)).then_some(0));
             art.expire_combat_effects(tick);
             art.reset_effect_report();
-            art.paint_combat(&mut canvas, &land, (0, 0), tick, Default::default());
+            art.paint_combat(&mut canvas, &land, (-420, 1980), tick, Default::default());
             let report = art.effect_report();
             assert_eq!(report.len(), expected);
             if expected > 0 {
                 assert_eq!(report[0].1, "Hull");
+                assert_eq!((report[0].3, report[0].4), (509, 276));
             }
             if expected == 2 {
                 assert_eq!(report[1].1, "Contact");
@@ -720,66 +598,47 @@ mod tests {
             (-18, 9, 27, 23, -72, -51, -13),
             (-3, -18, 39, 24, 43, -109, -31),
         ] {
-            let mut m = Motion {
+            let m = Motion {
                 z: 30 * SCALE,
                 vx: vx * SCALE,
                 vy: vy * SCALE,
                 vz: vz * SCALE,
                 ..Motion::default()
             };
+            let mut flight = Flight::new(m, 55 * 256, 68 * 256, 208);
             for _ in 0..age {
-                m.step();
+                flight.step();
             }
-            let (x, y) = project(origin, &m, 208, m.z);
+            let (wx, wy, z) = flight.position();
+            let (x, y) = project([wx, wy, z]);
             assert_eq!((x - origin.0, y - origin.1), (dx, dy));
-            assert_eq!(y + lift(m.z / SCALE) - origin.1, shadow);
+            assert_eq!(y + lift(z - 208) - origin.1, shadow);
         }
     }
 
     #[test]
-    fn batched_flight_emits_each_trail_once_and_expires_at_ground_contact() {
-        let ini = Ini::parse(b"[Shard]\nMinZVel=3\nMaxZVel=3\nElasticity=0\n").unwrap();
-        let config = launch(&ini, "Shard", true);
-        let land = test_terrain_with_map(16, 16, [0, 0, 16, 16], vec![(8, 8, 2, 13)]);
+    fn a_batched_trail_and_landing_are_visible_only_while_their_clocks_live() {
         let mut art = Art::bare_beams_host();
         art.enable_effect_report();
         let e = event();
-        let make = || Fragment {
-            part: Rc::new(Part {
-                body: Body::Voxel("Wheel".to_owned()),
-                elasticity: 0,
-                duration: 0,
-                trailer: Some(marker("Trail")),
-                interval: 2,
-                expire: Some(marker("Landing")),
-                splash: None,
-            }),
-            event: e,
-            motion: config.start(&mut || 15),
-            first_visit: false,
-            age: 0,
-            ground: 0,
-        };
-        let mut single = make();
-        let mut other = Art::bare_beams_host();
-        for age in 1..=4 {
-            assert!(single.advance(&mut other, &land, e.tick + age));
-        }
-        art.effects.debris.flying.push(make());
         let mut canvas = Canvas::new();
-        for _ in 0..2 {
-            art.advance_debris(&land, e.tick + 4);
-            assert_eq!(art.effects.debris.flying[0].motion, single.motion);
-            art.reset_effect_report();
-            art.paint_impacts(&mut canvas, (0, 0), e.tick + 4, Default::default());
-            assert_eq!(art.effect_report().len(), 1);
-            assert!(art.drew_effect("Trail", 0));
+        for (offset, id, name) in [(2, 1, "Trail"), (4, 2, "Trail"), (6, 3, "Landing")] {
+            art.note_debris_animation(
+                e.target,
+                (0, 210),
+                (8, 8, 2),
+                e.tick + offset,
+                id,
+                &marker(name),
+            );
         }
-        art.advance_debris(&land, e.tick + 6);
-        assert!(art.effects.debris.flying.is_empty());
-        art.reset_effect_report();
-        art.paint_impacts(&mut canvas, (0, 0), e.tick + 6, Default::default());
-        assert_eq!(art.effect_report(), vec![(41, "Landing", 0, 556, 690)]);
+        art.sync_impact_clocks(|id| (id == 3).then_some(0));
+        for _ in 0..2 {
+            art.reset_effect_report();
+            art.paint_impacts(&mut canvas, (0, 0), e.tick + 6, Default::default());
+            assert_eq!(art.effect_report(), vec![(41, "Landing", 0, 556, 690)]);
+        }
+        art.sync_impact_clocks(|_| None);
         art.reset_effect_report();
         art.paint_impacts(&mut canvas, (0, 0), e.tick + 7, Default::default());
         assert!(art.effect_report().is_empty());
@@ -795,7 +654,10 @@ mod tests {
         art.rules = crate::art::load_ini_chain(&lib, lib.rules_ini_names());
         art.art_ini = crate::art::load_ini_chain(&lib, lib.art_ini_names());
         let plan = art.vehicle_plan(&lib, "MTNK");
-        assert_eq!(plan.profile.max, 2);
+        let profile = Art::vehicle_loss_profile(&art.rules, &art.art_ini, "MTNK", None, |_| 1);
+        assert_eq!(profile.max, 2);
+        assert_eq!(profile.materials.len(), 20);
+        assert_eq!(profile.explosions_ticks.len(), 5);
         assert_eq!(plan.explosions.len(), 5);
         assert_eq!(plan.pieces.len(), 20);
         assert!(matches!(
@@ -805,39 +667,84 @@ mod tests {
         let e = event();
         let land = test_terrain_with_map(16, 16, [0, 0, 16, 16], vec![(8, 8, 0, 13)]);
         let mut canvas = Canvas::new();
+        let now = e.tick + 2;
+        let mut expected = Vec::new();
+        let mut samples = HashMap::new();
         for target in 1..=16 {
-            art.note_combat(&lib, CombatVisual { target, ..e }, Some("MTNK"));
+            let mut rng = Random::from_seed(target);
+            let mut loss = profile.roll(&mut || rng.next_u32());
+            loss.first_piece_id = u64::from(target) * 2;
+            loss.origin = [2048, 2048, 0];
+            art.note_combat_effect(
+                &lib,
+                CombatVisual { target, ..e },
+                Some("MTNK"),
+                Some(&loss),
+                Some(&land),
+            );
+            for (slot, &(index, motion)) in loss.pieces.iter().enumerate() {
+                let mut f = Flight::new(motion, 2048, 2048, 0);
+                f.step();
+                let (x, y, z) = f.position();
+                let position = [x, y, z];
+                samples.insert(
+                    loss.first_piece_id + slot as u64,
+                    FragmentSample {
+                        age: 1,
+                        delay: f.delay,
+                        angle: f.angle,
+                        position,
+                        floor: 0,
+                    },
+                );
+                let m = profile.materials[index];
+                if m.trailer.name[0] != 0 && now % m.interval == 0 {
+                    art.note_fragment_effect(
+                        &lib,
+                        &land,
+                        FragmentEffect {
+                            target,
+                            tick: now,
+                            position,
+                            animation_id: 0,
+                            name: m.trailer.name,
+                            on_ground: false,
+                        },
+                    );
+                    expected.push((target, m.trailer.name));
+                }
+            }
         }
+        art.sync_fragments(|id| samples.get(&id).copied());
         let n = art.effects.debris.flying.len();
         assert!((1..=16).contains(&n));
-        let now = e.tick + 2;
-        art.advance_debris(&land, now);
+        assert_eq!(samples.len(), n);
         art.paint_combat(&mut canvas, &land, (0, 0), now, Default::default());
-        // Hull explosions precede trails emitted during the same advance.
-        // Account for both by target and clip, not just total draw count.
         let report = art.effect_report();
         let (blasts, trails) = report.split_at(16);
         for (target, &(id, name, ..)) in (1..=16).zip(blasts) {
             assert_eq!(id, target);
-            assert!(plan.explosions.iter().flatten().any(|clip| clip.name == name));
-        }
-        let flying = &art.effects.debris.flying;
-        assert_eq!(flying.len(), n);
-        let mut expected = Vec::new();
-        for piece in flying {
-            // Standalone losses have no in-progress projectile pass. Their
-            // first visit is the step after insertion.
-            assert_eq!(piece.age, 1);
-            if let Some(trailer) = &piece.part.trailer {
-                if now % piece.part.interval == 0 {
-                    expected.push((piece.event.target, trailer.name.as_str()));
-                }
-            }
+            assert!(
+                plan.explosions
+                    .iter()
+                    .flatten()
+                    .any(|clip| clip.name == name)
+            );
         }
         assert!(!expected.is_empty());
-        assert_eq!(trails.iter().map(|r| (r.0, r.1)).collect::<Vec<_>>(), expected);
+        assert_eq!(expected.len(), trails.len());
+        for (&(id, name, ..), (target, raw)) in trails.iter().zip(expected) {
+            assert_eq!(id, target);
+            assert!(
+                name.eq_ignore_ascii_case(
+                    std::str::from_utf8(&raw)
+                        .unwrap()
+                        .trim_end_matches(char::from(0))
+                )
+            );
+        }
         art.reset_effect_report();
-        art.paint_debris(&mut canvas, &lib, &land, (0, 0));
+        art.paint_debris(&mut canvas, &lib, (0, 0));
         let report = art.effect_report();
         assert_eq!(report.len(), n);
         for (piece, &(id, name, ..)) in art.effects.debris.flying.iter().zip(&report) {
