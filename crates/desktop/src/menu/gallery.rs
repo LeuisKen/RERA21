@@ -362,7 +362,7 @@ impl Gallery {
     pub fn draw(&mut self, c: &mut Canvas, now_ms: u128) -> bool {
         match self.present.as_mut() {
             Some(Present::Clip(clip)) => {
-                if clip.draw(c) {
+                if clip.draw(c, now_ms) {
                     return true;
                 }
                 self.present = None;

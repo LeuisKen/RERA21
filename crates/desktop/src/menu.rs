@@ -210,7 +210,8 @@ impl Menu {
         match self.page {
             // Gallery reuses the main-menu backdrop movie; clip/credits stop it first.
             "main" | "single" | "gallery" => {
-                self.movie.draw(&mut self.logic);
+                let now_ms = self.ui_now_ms();
+                self.movie.draw(&mut self.logic, now_ms);
             }
             "setup" => {
                 let players = self.maps.players(false).max(2);
@@ -716,6 +717,17 @@ impl Menu {
         self.press_row = None;
         self.press_rail = false;
         self.panel.close();
+    }
+
+    pub(crate) fn cancel_press(&mut self) {
+        self.press_row = None;
+        self.press_rail = false;
+        self.panel.drag = None;
+    }
+
+    /// Navigation, credits and both video players use visible menu time.
+    pub(crate) fn resume_after_hide(&mut self, hidden_at: Instant, now: Instant) {
+        self.ui_origin += now.saturating_duration_since(hidden_at.max(self.ui_origin));
     }
 
     fn ui_now_ms(&self) -> u128 {
@@ -1733,6 +1745,29 @@ mod tests {
 
     /// One phase needs row-8 delay (8) + 6 slide frames at 30fps → 14 ticks ≈ 467ms.
     const PHASE_MS: u128 = 500;
+
+    #[test]
+    fn hidden_time_does_not_advance_the_menu_or_confirm_an_old_press() {
+        use std::time::Duration;
+
+        let root = temp_root("hide");
+        let lib = open_yuri_lib(&root);
+        let mut cfg = base_cfg(&root);
+        let mut menu = Menu::new(&lib, &cfg);
+        let now = Instant::now();
+        let hidden_at = now - Duration::from_secs(60);
+        menu.ui_origin = hidden_at - Duration::from_millis(33);
+        menu.resume_after_hide(hidden_at, now);
+        assert_eq!(now.duration_since(menu.ui_origin), Duration::from_millis(33));
+
+        let (x, y) = phys_of_logic(RAIL_X0 + 8, RAIL_LAST_CENTER_Y);
+        menu.pointer("down", x, y, &mut cfg, &lib);
+        assert_eq!(menu.press_row, Some(8));
+        menu.cancel_press();
+        menu.pointer("up", x, y, &mut cfg, &lib);
+        assert!(!menu.quit);
+        let _ = fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn nav_anim_blocks_until_ui_clock_advances() {

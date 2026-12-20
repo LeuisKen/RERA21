@@ -20,7 +20,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
 
 const MOVIE_NAME: &str = "ra2ts_l.bik";
 const MOVIE_W: usize = 632;
@@ -44,8 +43,7 @@ pub struct Movie {
     current: Option<Image>,
     session: Option<Session>,
     started: bool,
-    clock: Option<Instant>,
-    presented: u64,
+    cadence: FrameCadence,
     /// Technical faults are logged to stderr once; never drawn on the canvas.
     fault_logged: bool,
 }
@@ -55,10 +53,8 @@ pub struct Clip {
     meta: ClipMeta,
     current: Option<Image>,
     session: Option<Session>,
-    clock: Option<Instant>,
-    presented: u64,
+    cadence: FrameCadence,
     playing: bool,
-    drained: bool,
     fault_logged: bool,
 }
 
@@ -70,6 +66,37 @@ struct ClipMeta {
     fps_num: u32,
     /// Bink frame rate denominator (bytes 32..36); treated as 1 when zero.
     fps_den: u32,
+}
+
+/// Only advance on a decoded image. Normal paint jitter preserves the video
+/// cadence, but an empty pipe or a missed frame never creates a backlog.
+#[derive(Default)]
+struct FrameCadence {
+    next_ms: Option<f64>,
+}
+
+impl FrameCadence {
+    fn poll(&mut self, rx: &Receiver<Image>, now_ms: u128, fps: f64) -> Result<Image, TryRecvError> {
+        let now = now_ms as f64;
+        let due = self.next_ms.unwrap_or(now);
+        // The menu clock is truncated to whole milliseconds. Compare at
+        // that resolution, but keep fractional phase for 15/30 Hz video.
+        if now < due.floor() {
+            return Err(TryRecvError::Empty);
+        }
+        let frame = match rx.try_recv() {
+            Ok(frame) => frame,
+            Err(err) => {
+                self.next_ms = None;
+                return Err(err);
+            }
+        };
+        let period = 1000.0 / fps;
+        // Re-anchor after a stall, even if several frames are ready in the pipe.
+        let start = if now - due >= period { now } else { due };
+        self.next_ms = Some(start + period);
+        Ok(frame)
+    }
 }
 
 struct Session {
@@ -85,24 +112,29 @@ impl Movie {
     /// The optional decoder starts on the first [`Self::draw`] only.
     pub fn new(lib: &Library) -> Self {
         let fallback = load_shp_fallback(lib);
-        let bik = load_bik(lib).ok();
+        let bik = match load_bik(lib) {
+            Ok(bik) => Some(bik),
+            Err(err) => {
+                eprintln!("menu movie: using static background ({err})");
+                None
+            }
+        };
         Self {
             bik,
             fallback,
             current: None,
             session: None,
             started: false,
-            clock: None,
-            presented: 0,
+            cadence: FrameCadence::default(),
             fault_logged: false,
         }
     }
 
     /// Present the current frame (or SHP fallback) at `(0, 0)`.
-    pub fn draw(&mut self, c: &mut Canvas) {
+    pub fn draw(&mut self, c: &mut Canvas, now_ms: u128) {
         self.ensure_decoder();
         self.pump_errors();
-        self.pump_frames();
+        self.pump_frames(now_ms);
 
         if let Some(img) = &self.current {
             c.blit(img, 0, 0);
@@ -117,8 +149,7 @@ impl Movie {
             session.shutdown();
         }
         self.started = false;
-        self.clock = None;
-        self.presented = 0;
+        self.cadence = FrameCadence::default();
         self.current = None;
     }
 
@@ -131,7 +162,7 @@ impl Movie {
             return;
         };
         let Some(ffmpeg) = resolve_ffmpeg() else {
-            // No local decoder: keep the real SHP backdrop, do not retry.
+            self.log_fault("menu movie: ffmpeg not found, using static background");
             return;
         };
         match spawn_session(ffmpeg, bik, LoopMode::Loop, MovieFrameLayout)
@@ -153,26 +184,12 @@ impl Movie {
         }
     }
 
-    fn pump_frames(&mut self) {
+    fn pump_frames(&mut self, now_ms: u128) {
         let Some(session) = &self.session else {
             return;
         };
-        if self.clock.is_none() {
-            self.clock = Some(Instant::now());
-        }
-        let Some(clock) = self.clock else {
-            return;
-        };
-        let due = (clock.elapsed().as_secs_f64() * MOVIE_FPS as f64).floor() as u64;
-        while self.presented <= due {
-            match session.rx.try_recv() {
-                Ok(img) => {
-                    self.current = Some(img);
-                    self.presented = self.presented.saturating_add(1);
-                }
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => break,
-            }
+        if let Ok(img) = self.cadence.poll(&session.rx, now_ms, MOVIE_FPS as f64) {
+            self.current = Some(img);
         }
     }
 
@@ -201,17 +218,15 @@ impl Clip {
             meta,
             current: None,
             session: Some(session),
-            clock: None,
-            presented: 0,
+            cadence: FrameCadence::default(),
             playing: true,
-            drained: false,
             fault_logged: false,
         })
     }
 
     /// Draw the current frame centered. Returns `true` while playing, `false` when
     /// finished or failed. Drop (or a false return that stops) reclaims the decoder.
-    pub fn draw(&mut self, c: &mut Canvas) -> bool {
+    pub fn draw(&mut self, c: &mut Canvas, now_ms: u128) -> bool {
         if !self.playing {
             return false;
         }
@@ -219,7 +234,7 @@ impl Clip {
         if !self.playing {
             return false;
         }
-        self.pump_frames();
+        self.pump_frames(now_ms);
 
         if let Some(img) = &self.current {
             blit_fit_center(c, img);
@@ -236,7 +251,6 @@ impl Clip {
         if let Some(mut session) = self.session.take() {
             session.shutdown();
         }
-        self.clock = None;
         self.playing = false;
     }
 
@@ -253,53 +267,19 @@ impl Clip {
         }
     }
 
-    fn pump_frames(&mut self) {
+    fn pump_frames(&mut self, now_ms: u128) {
         let Some(session) = &self.session else {
-            if self.drained {
+            return;
+        };
+        match self.cadence.poll(&session.rx, now_ms, self.meta.fps()) {
+            Ok(img) => self.current = Some(img),
+            Err(TryRecvError::Empty) => {}
+            // The queue is checked only when the last displayed frame is due to end.
+            Err(TryRecvError::Disconnected) => {
+                if self.current.is_none() {
+                    self.log_fault("menu clip: ffmpeg produced no frames");
+                }
                 self.playing = false;
-            }
-            return;
-        };
-        if self.clock.is_none() {
-            // Start the presentation clock on the first poll after open so audio
-            // (started with the process) and video share the same origin.
-            self.clock = Some(Instant::now());
-        }
-        let Some(clock) = self.clock else {
-            return;
-        };
-        let fps = self.meta.fps();
-        let due = (clock.elapsed().as_secs_f64() * fps).floor() as u64;
-        while self.presented <= due {
-            match session.rx.try_recv() {
-                Ok(img) => {
-                    self.current = Some(img);
-                    self.presented = self.presented.saturating_add(1);
-                }
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => {
-                    self.drained = true;
-                    break;
-                }
-            }
-        }
-        if self.drained {
-            // No more frames will arrive; end once the clock has covered what we showed.
-            match session.rx.try_recv() {
-                Ok(img) => {
-                    self.current = Some(img);
-                    self.presented = self.presented.saturating_add(1);
-                    self.drained = false;
-                }
-                Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => {
-                    if self.presented == 0 {
-                        self.log_fault("menu clip: ffmpeg produced no frames");
-                        self.playing = false;
-                    } else if due >= self.presented {
-                        // Last frame has occupied its 1/fps slot; no further frames.
-                        self.playing = false;
-                    }
-                }
             }
         }
     }
@@ -912,6 +892,64 @@ mod tests {
         CLIP_MAX_BYTES, MOVIE_H, MOVIE_W, clip_asset_name, fit_center, parse_clip_meta,
         validate_bik,
     };
+
+    use super::{FrameCadence, Image, TryRecvError, mpsc};
+
+    fn frame(id: u8) -> Image {
+        Image::new(1, 1, vec![id, 0, 0, 255])
+    }
+
+    #[test]
+    fn decoded_frames_do_not_burst_after_a_long_gap() {
+        let (tx, rx) = mpsc::sync_channel(3);
+        let mut cadence = FrameCadence::default();
+        for id in 0..3 {
+            tx.send(frame(id)).unwrap();
+        }
+        drop(tx);
+        assert_eq!(cadence.poll(&rx, 0, 15.0), Ok(frame(0)));
+        assert_eq!(cadence.poll(&rx, 30_000, 15.0), Ok(frame(1)));
+        for t in [30_000, 30_016, 30_050, 30_065] {
+            assert_eq!(cadence.poll(&rx, t, 15.0), Err(TryRecvError::Empty));
+        }
+        assert_eq!(cadence.poll(&rx, 30_067, 15.0), Ok(frame(2)));
+        assert_eq!(cadence.poll(&rx, 30_100, 15.0), Err(TryRecvError::Empty));
+        assert_eq!(cadence.poll(&rx, 30_134, 15.0), Err(TryRecvError::Disconnected));
+    }
+
+    #[test]
+    fn first_frame_and_decoder_starvation_do_not_accumulate_time() {
+        let (tx, rx) = mpsc::channel();
+        let mut cadence = FrameCadence::default();
+        assert_eq!(cadence.poll(&rx, 0, 25.0), Err(TryRecvError::Empty));
+        tx.send(frame(1)).unwrap();
+        assert_eq!(cadence.poll(&rx, 545, 25.0), Ok(frame(1)));
+        assert_eq!(cadence.poll(&rx, 585, 25.0), Err(TryRecvError::Empty));
+        tx.send(frame(2)).unwrap();
+        tx.send(frame(3)).unwrap();
+        assert_eq!(cadence.poll(&rx, 600, 25.0), Ok(frame(2)));
+        assert_eq!(cadence.poll(&rx, 625, 25.0), Err(TryRecvError::Empty));
+        assert_eq!(cadence.poll(&rx, 640, 25.0), Ok(frame(3)));
+    }
+
+    #[test]
+    fn video_rate_is_independent_of_display_refresh() {
+        for (fps, refresh) in [(15, 60), (15, 75), (15, 120), (30, 30), (30, 60), (60, 60)] {
+            let (tx, rx) = mpsc::channel();
+            let mut cadence = FrameCadence::default();
+            let mut count = 0;
+            for _ in 0..=60 * fps {
+                tx.send(frame(0)).unwrap();
+            }
+            for draw in 0..60 * refresh {
+                let now_ms = draw * 1000 / refresh;
+                if cadence.poll(&rx, now_ms, f64::from(fps)).is_ok() {
+                    count += 1;
+                }
+            }
+            assert_eq!(count, 60 * fps, "{fps} fps on a {refresh} Hz display");
+        }
+    }
 
     /// Synthetic header matching the measured native Bink LE u32 layout.
     fn synthetic_bik(len: usize) -> Vec<u8> {

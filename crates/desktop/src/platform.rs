@@ -75,6 +75,7 @@ pub fn run(cfg: Config) -> Result<(), String> {
         fixed_step,
         started: Instant::now(),
         focused: true,
+        visibility: Visibility::default(),
         dragging: false,
         cursor_physical: None,
         cursor_hidden: false,
@@ -93,6 +94,30 @@ pub fn run(cfg: Config) -> Result<(), String> {
         return Err(err);
     }
     Ok(())
+}
+
+/// A visible window can lose keyboard focus. Only a non-drawable surface
+/// pauses the shell clock. Overlapping hide reasons share one interval.
+#[derive(Default)]
+struct Visibility {
+    occluded: bool,
+    suspended: bool,
+    hidden_at: Option<Instant>,
+}
+
+impl Visibility {
+    fn drawable(&self) -> bool {
+        self.hidden_at.is_none()
+    }
+
+    fn update(&mut self, w: u32, h: u32, measuring: bool, now: Instant) -> Option<Instant> {
+        if self.suspended || w == 0 || h == 0 || (self.occluded && !measuring) {
+            self.hidden_at.get_or_insert(now);
+            None
+        } else {
+            self.hidden_at.take()
+        }
+    }
 }
 
 struct App {
@@ -124,6 +149,7 @@ struct App {
     fixed_step: bool,
     started: Instant,
     focused: bool,
+    visibility: Visibility,
     dragging: bool,
     cursor_physical: Option<(f64, f64)>,
     cursor_hidden: bool,
@@ -216,9 +242,29 @@ impl App {
         self.frames_limit.is_some()
     }
 
-    /// Live OS pointer/key drives the game only when no script is loaded.
+    /// Scripted input is independent of OS focus and pointer events.
     fn live_input(&self) -> bool {
-        self.script.is_empty()
+        self.script.is_empty() && self.focused && self.visibility.drawable()
+    }
+
+    fn update_visibility(&mut self) {
+        let now = Instant::now();
+        let was_drawable = self.visibility.drawable();
+        let measuring = self.measuring();
+        let resumed = self.visibility.update(self.surface_w, self.surface_h, measuring, now);
+        if let Some(hidden_at) = resumed {
+            self.game.resume_after_hide(hidden_at, now);
+            self.last_frame = now;
+            self.next_paint = now;
+            if let Some(window) = &self.window {
+                window.request_redraw();
+            }
+        } else if was_drawable && !self.visibility.drawable() {
+            self.game.suspend_clock(now);
+            if !measuring {
+                self.clear_presses();
+            }
+        }
     }
 
     fn clear_presses(&mut self) {
@@ -246,6 +292,7 @@ impl App {
     fn resize_surface(&mut self, size: PhysicalSize<u32>) {
         self.surface_w = size.width;
         self.surface_h = size.height;
+        self.update_visibility();
         if let Some(presenter) = self.presenter.as_mut() {
             presenter.resize(size.width, size.height);
         }
@@ -381,7 +428,7 @@ impl App {
         let input_done = self.measuring().then(Instant::now);
         self.canvas.labels.begin();
         let after_submit = self.game.frame(dt_ms, &mut self.canvas);
-        let pos = if self.live_input() {
+        let pos = if self.script.is_empty() {
             self.cursor_physical.filter(|_|self.focused).and_then(|(x,y)|logical(self.surface_w,self.surface_h,x,y))
         } else { self.pointer_logical };
         let painted=pos.is_some_and(|p|self.game.draw_pointer(&mut self.canvas,p,wall_ms));
@@ -477,9 +524,13 @@ impl App {
     }
 
     fn on_cursor(&mut self, x: f64, y: f64) {
+        if !self.script.is_empty() || !self.visibility.drawable() {
+            return;
+        }
+        // Remember the position for a click that reactivates the window,
+        // without forwarding hover or drag events to an inactive game.
         self.cursor_physical = Some((x, y));
-        // Scripted runs own pointer events; OS moves must not fight them.
-        if !self.live_input() {
+        if !self.focused {
             return;
         }
         match logical(self.surface_w, self.surface_h, x, y) {
@@ -603,8 +654,15 @@ impl App {
 }
 
 impl ApplicationHandler for App {
+    fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
+        self.visibility.suspended = true;
+        self.update_visibility();
+    }
+
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        self.visibility.suspended = false;
         if self.window.is_some() {
+            self.update_visibility();
             return;
         }
 
@@ -637,6 +695,7 @@ impl ApplicationHandler for App {
         self.last_frame = Instant::now();
         self.window = Some(window);
         self.presenter = Some(presenter);
+        self.update_visibility();
 
         if let Some(window) = self.window.as_ref() {
             window.request_redraw();
@@ -670,33 +729,30 @@ impl ApplicationHandler for App {
                     window.request_redraw();
                 }
             }
+            WindowEvent::Occluded(occluded) => {
+                self.visibility.occluded = occluded;
+                self.update_visibility();
+            }
             WindowEvent::Focused(focused) => {
-                if !focused {self.set_cursor_hidden(false);}
-                if self.measuring() {
-                    // Script / `--frames` runs keep wall time; do not clear
-                    // script-owned drag/keys when the OS steals focus.
-                    self.focused = focused;
-                    if focused {
-                        if let Some(window) = self.window.as_ref() {
-                            window.request_redraw();
-                        }
-                    }
-                } else if focused {
-                    self.focused = true;
-                    // Resume without catching up time spent unfocused.
+                self.focused = focused;
+                if !focused {
+                    self.set_cursor_hidden(false);
+                }
+                if !self.measuring() {
+                    // Preserve the local battle pause independently of menu playback.
                     self.last_frame = Instant::now();
-                    if let Some(window) = self.window.as_ref() {
+                    if !focused {
+                        self.game.suspend_clock(self.last_frame);
+                        self.clear_presses();
+                    }
+                }
+                if (focused || !self.measuring()) && self.visibility.drawable() {
+                    if let Some(window) = &self.window {
                         window.request_redraw();
                     }
-                } else {
-                    self.focused = false;
-                    self.game.suspend_clock(Instant::now());
-                    self.clear_presses();
-                    self.last_frame = Instant::now();
                 }
             }
-            WindowEvent::ModifiersChanged(modifiers) => {
-                // Still track OS modifiers; script events carry their own flags.
+            WindowEvent::ModifiersChanged(modifiers) if self.live_input() => {
                 self.modifiers = modifiers.state();
             }
             WindowEvent::CursorMoved { position, .. } => {
@@ -718,7 +774,7 @@ impl ApplicationHandler for App {
             WindowEvent::KeyboardInput { event, .. } => {
                 self.on_key(event);
             }
-            WindowEvent::RedrawRequested => {
+            WindowEvent::RedrawRequested if self.visibility.drawable() => {
                 if let Some(window) = self.window.as_ref() {
                     window.pre_present_notify();
                 }
@@ -732,14 +788,19 @@ impl ApplicationHandler for App {
         if self.finished {
             return;
         }
-        if self.window.is_none() || !(self.focused || self.measuring()) {
+        let active = self.focused || self.measuring();
+        if self.window.is_none()
+            || !self.visibility.drawable()
+            || (!active && !self.game.animates_unfocused())
+        {
             event_loop.set_control_flow(ControlFlow::Wait);
             return;
         }
 
         let now = Instant::now();
-        let urgent = !self.fixed_step && self.game.order_needs_paint();
-        let wake = if self.fixed_step || urgent || self.presented == 0 {
+        let advance = !self.fixed_step && active;
+        let urgent = advance && self.game.order_needs_paint();
+        let wake = if !advance || urgent || self.presented == 0 {
             self.next_paint
         } else {
             self.pump(now).map_or(self.next_paint, |t| t.min(self.next_paint))
@@ -1084,6 +1145,37 @@ fn parse_script_line(line: &str) -> Result<ScriptEvent, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlapping_hide_events_resume_once_after_the_last_blocker() {
+        let start = Instant::now();
+        let later = start + Duration::from_secs(9);
+        let mut visibility = Visibility::default();
+        assert!(visibility.drawable());
+        visibility.occluded = true;
+        assert_eq!(visibility.update(800, 600, false, start), None);
+        assert!(!visibility.drawable());
+        visibility.suspended = true;
+        visibility.occluded = false;
+        assert_eq!(visibility.update(800, 600, false, later), None);
+        visibility.suspended = false;
+        assert_eq!(visibility.update(0, 600, false, later), None);
+        assert_eq!(visibility.update(800, 0, false, later), None);
+        assert!(!visibility.drawable());
+        assert_eq!(visibility.update(800, 600, false, later), Some(start));
+        assert!(visibility.drawable());
+        assert_eq!(visibility.update(800, 600, false, later), None);
+    }
+
+    #[test]
+    fn measurements_allow_occlusion_but_require_a_surface() {
+        let mut visibility = Visibility { occluded: true, ..Visibility::default() };
+        let now = Instant::now();
+        visibility.update(800, 600, true, now);
+        assert!(visibility.drawable());
+        visibility.update(0, 0, true, now);
+        assert!(!visibility.drawable());
+    }
 
     #[test]
     fn frame_deadlines_do_not_accumulate_small_wake_delays() {

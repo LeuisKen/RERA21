@@ -227,6 +227,9 @@ impl Game {
 
     /// Moving off the canvas cancels a gesture, preserving the current orders and selection.
     pub fn leave_canvas(&mut self) {
+        if let Some(menu) = self.menu.as_mut() {
+            menu.cancel_press();
+        }
         if self.press_origin.take().is_some() {
             self.abort_field_gesture();
         }
@@ -448,6 +451,18 @@ impl Game {
 
     pub(crate) fn suspend_clock(&mut self, now: Instant) {
         self.clock.suspend(now);
+    }
+
+    /// Menu animations and staged loading continue while a visible window
+    /// is inactive. A paused battlefield only needs OS-requested redraws.
+    pub(crate) fn animates_unfocused(&self) -> bool {
+        self.in_shell() || self.is_loading()
+    }
+
+    pub(crate) fn resume_after_hide(&mut self, hidden_at: Instant, now: Instant) {
+        if let Some(menu) = self.menu.as_mut() {
+            menu.resume_after_hide(hidden_at, now);
+        }
     }
 
     pub(crate) fn timed_fast_forward(&self) -> bool {
