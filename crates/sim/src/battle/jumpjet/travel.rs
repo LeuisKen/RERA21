@@ -8,14 +8,13 @@ use crate::battle::airfield::steering::displacement;
 use crate::battle::turret::{DriveTurn, YAW_CIRCLE, flight_vector, turn_toward, yaw32_from_delta};
 
 const CELL: i32 = 256;
-const APPROACH: i32 = 362;
 
 #[derive(Clone, Copy, Default, Debug)]
 pub(super) struct RotorTurn {
     offset: (i16, i16),
     delta: (i16, i16),
     heading: JetHeading,
-    hover_cell: (i32, i32),
+    destination: (i32, i32),
 }
 
 impl RotorTurn {
@@ -53,7 +52,7 @@ impl Battle {
             return false;
         }
         let leg = a.motion.jet_leg;
-        if leg.turn.is_some_and(|turn| turn.hover_cell == (x, y)) {
+        if leg.turn.is_some_and(|turn| turn.destination == (x, y)) {
             return true;
         }
         let unit = self.units[ui];
@@ -76,7 +75,7 @@ impl Battle {
         a.motion.stride = 0;
         a.motion.carry = 0;
         a.motion.jet_leg = FlightLeg {
-            turn: Some(RotorTurn { offset, hover_cell: (x, y), ..Default::default() }),
+            turn: Some(RotorTurn { offset, destination: (x, y), ..Default::default() }),
             station: super::station::Approach::cruise(heading, cruise),
             cruise,
             velocity: leg.velocity,
@@ -141,12 +140,21 @@ impl Battle {
                 offset,
                 delta: (0, 0),
                 heading: JetHeading::new(DriveTurn::heading(body.yaw32)),
-                hover_cell: (0, 0),
+                destination: (x, y),
             }),
             velocity,
             ..FlightLeg::default()
         };
         true
+    }
+
+    fn rotor_approach(&self, ui: usize, profile: JumpjetProfile, distance: i32) -> FlightLeg {
+        let mut leg = self.agents[ui].motion.jet_leg;
+        let speed = self.veteran_speed_q16(self.units[ui].id);
+        leg.cruise = Self::scale_u16_q16(profile.speed, speed).max(1);
+        leg.remaining = u16::try_from(distance).unwrap_or(u16::MAX);
+        leg.braking = true;
+        leg
     }
 
     pub(super) fn rotor_target_height(&self, ui: usize, profile: JumpjetProfile) -> u32 {
@@ -163,13 +171,7 @@ impl Battle {
         }
         let unit = self.units[ui];
         let (_, _, distance) = turn.remaining((x - unit.x, y - unit.y));
-        if distance <= CELL / 4 {
-            1
-        } else if distance <= APPROACH {
-            profile.height - profile.height / 4
-        } else {
-            profile.height
-        }
+        self.rotor_approach(ui, profile, distance).rotor_demand(profile).1
     }
 
     pub(in crate::battle) fn advance_rotor_move(&mut self, ui: usize) -> bool {
@@ -202,31 +204,29 @@ impl Battle {
             self.advance_infantry_action(ui, profile);
             return self.apply_air_step(ui, turn, step, speed, arrived);
         }
-        // The bearing update reads the height before this vertical step.
+        // The turn already in progress finishes its visit before the new
+        // destination takes over. Translation still uses the current order.
+        let (tx, ty) = core::mem::replace(&mut turn.destination, (x, y));
         if height != profile.height && height.saturating_sub(profile.climb) <= profile.height / 4 {
+            self.agents[ui].motion.jet_leg.turn = Some(turn);
             return true;
         }
+        let (hx, hy) = (dx + (tx - x) * CELL, dy + (ty - y) * CELL);
         let before = turn.heading.yaw();
-        let heading = turn.heading.advance(dx, dy, profile.turn_rate);
+        let heading = turn.heading.advance(hx, hy, profile.turn_rate);
         let yaw = turn.heading.yaw();
         let prev = a.motion.jet_leg.velocity;
-        let mut leg = a.motion.jet_leg;
         self.set_rolling_heading(ui, yaw);
         if height <= profile.height / 2 && prev == 0 {
             self.agents[ui].motion.jet_leg.turn = Some(turn);
             return true;
         }
-        let cruise = Self::scale_u16_q16(profile.speed, self.veteran_speed_q16(unit.id)).max(1);
-        // A turning flight and a straight approach have the same speed
-        // demand. The landing decision only affects the vertical phase.
-        leg.remaining = u16::try_from(distance).unwrap_or(u16::MAX);
-        leg.cruise = cruise;
-        leg.braking = true;
+        let mut leg = self.rotor_approach(ui, profile, distance);
         leg.brake_rotor(profile);
         let speed = leg.velocity;
         // Slow down on tight reversals so the flight radius can shrink
         // inside the remaining distance instead of orbiting the target.
-        let limit = if turn.heading.aligned() {
+        let limit = if turn.heading.aligned() || leg.departure.is_some_and(super::rotor::Departure::climbing) {
             i32::from(speed)
         } else {
             let change = before.abs_diff(yaw);

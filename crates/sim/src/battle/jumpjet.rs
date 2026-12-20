@@ -738,7 +738,7 @@ impl Battle {
         let mut level_off = false;
         if steering && let Some(departure) = prior.departure {
             let a = &mut self.agents[ui];
-            let at_hover_cell = profile.deploy_to_land
+            let at_hover_cell = unit.kind == super::KIND_TANK
                 && matches!(a.order, Order::Move { x, y } if (x, y) == (unit.x, unit.y));
             let (next, hold) = if at_hover_cell {
                 departure.enter_hover_cell()
@@ -1418,7 +1418,11 @@ mod tests {
 
     #[test]
     fn player_stop_during_liftoff_finishes_the_climb_and_diverts_to_a_neighbor() {
-        for (start, stop, dest) in [(59, 64, (13, 10)), (60, 74, (11, 11))] {
+        let cases = [
+            (59, 64, (13, 10),  97, (156, 0), 360, 8640, 138),
+            (60, 74, (11, 11), 103, (-168, 212), 410, 3713, 144),
+        ];
+        for (start, stop, dest, level_tick, offset, height, yaw, touchdown) in cases {
             let mut b = helicopter();
             b.tick = start;
             assert_eq!(b.order_move(&[1], 16, 7, false), 1);
@@ -1430,7 +1434,18 @@ mod tests {
             assert_eq!(b.unit_order_depth(1), 0);
             b.tick();
             assert_eq!(b.air_height(1), z + 10);
-            for _ in 0..120 { b.tick(); }
+            while b.tick < level_tick - 1 {
+                b.tick();
+            }
+            assert_eq!(b.air_height(1), height);
+            b.tick();
+            assert_eq!(b.air_height(1), height);
+            assert_eq!(position(&b), offset);
+            assert_eq!(b.body_yaw32(1), Some(yaw));
+            while b.tick < touchdown {
+                assert_ne!(b.air_height(1), 0, "early touchdown at {}", b.tick);
+                b.tick();
+            }
             assert_eq!((b.units[0].x, b.units[0].y), dest);
             assert_eq!(b.air_height(1), 0);
             assert!(b.order_idle(1));

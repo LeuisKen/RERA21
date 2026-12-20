@@ -17,6 +17,10 @@ impl Departure {
         }
     }
 
+    pub(super) fn climbing(self) -> bool {
+        self.until_flight != 0
+    }
+
     pub(super) fn step(self) -> Self {
         Self {
             until_flight: self.until_flight.saturating_sub(1),
@@ -41,7 +45,7 @@ impl FlightLeg {
         let distance = u32::from(self.remaining);
         let speed = u32::from(self.cruise);
         let approach = 50 * speed / u32::from(profile.turn_rate.max(1));
-        if !self.braking || self.departure.is_some_and(|d| d.until_flight > 0) {
+        if !self.braking || self.departure.is_some_and(Departure::climbing) {
             (self.cruise, profile.height)
         } else if distance < speed {
             ((self.cruise / 8).max(1), profile.height / 2)
