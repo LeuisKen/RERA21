@@ -4,6 +4,7 @@ mod abilities;
 mod build_rate;
 mod factory_lane;
 mod general;
+mod land;
 mod missiles;
 mod resource_economy;
 mod teams;
@@ -146,6 +147,7 @@ pub struct Rules {
     aircraft_ids: BTreeSet<u16>,
     /// Once-parsed `[General]` / `[CombatDamage]` globals.
     pub general: General,
+    pub(crate) land_speeds: rera21_sim::map::terrain::LandSpeeds,
     /// Pre-indexed warhead / weapon-flag tables.
     pub weapons: WeaponIndex,
     /// Per-techno ability overlays keyed by `Techno.index`.
@@ -204,6 +206,7 @@ impl Default for Rules {
             soylents: BTreeMap::new(),
             aircraft_ids: BTreeSet::new(),
             general: General::default(),
+            land_speeds: Default::default(),
             weapons: WeaponIndex::default(),
             abilities: BTreeMap::new(),
             countries: BTreeMap::new(),
@@ -368,6 +371,7 @@ impl Rules {
             soylents,
             aircraft_ids,
             general,
+            land_speeds: land::read(&lookup),
             weapons,
             abilities: ability_tables.by_index,
             countries: ability_tables.countries,
@@ -749,6 +753,7 @@ pub struct Techno {
     pub movement_scale: u8,
     /// Handles sharing a scale still have different facing and terrain rules.
     pub locomotor: Option<LocomotorKind>,
+    pub speed_class: Option<rera21_sim::map::terrain::SpeedClass>,
     pub jumpjet: Option<rera21_sim::battle::JumpjetProfile>,
     /// Per-tick acceleration in thousandths, absent for constant-speed vehicles.
     pub drive_acceleration: Option<u16>,
@@ -1048,6 +1053,7 @@ fn parse_techno(lookup: &SectionIndex<'_>, id: String, kind: u8, from_aircraft: 
     let refinery = parse_bool(lookup.value(section, "Refinery").unwrap_or(""), false);
     let factory = clamp_name(lookup.value(section, "Factory").unwrap_or("").trim());
     let mobility = parse_mobility(lookup, section, from_aircraft);
+    let speed_class = lookup.value(section, "SpeedType").and_then(land::speed_class);
     let tech_level = parse_i32_floor(lookup.value(section, "TechLevel").unwrap_or("")).unwrap_or(0);
     let build_cat = clamp_name(lookup.value(section, "BuildCat").unwrap_or("").trim());
     let deploys_into = clamp_name(lookup.value(section, "DeploysInto").unwrap_or("").trim());
@@ -1171,6 +1177,7 @@ fn parse_techno(lookup: &SectionIndex<'_>, id: String, kind: u8, from_aircraft: 
         wing,
         movement_scale,
         locomotor,
+        speed_class,
         jumpjet,
         drive_acceleration,
         marquee,
@@ -2141,7 +2148,8 @@ fn jumpjet_profile(lookup: &SectionIndex<'_>, section: &str, kind: u8) -> rera21
 }
 
 /// Mobility: 0 land, 1 water, 2 fly, 3 amphibious.
-/// Flight wins; Amphibious/Hover beat Naval=yes; then water/float/naval; else land.
+/// Flight wins, followed by amphibious and hover movement. A vessel that
+/// can use beaches still belongs to the water layer.
 fn parse_mobility(lookup: &SectionIndex<'_>, section: &str, from_aircraft: bool) -> u8 {
     let zone = lookup.value(section, "MovementZone").unwrap_or("").trim();
     let speed_type = lookup.value(section, "SpeedType").unwrap_or("").trim();
@@ -2150,10 +2158,12 @@ fn parse_mobility(lookup: &SectionIndex<'_>, section: &str, from_aircraft: bool)
     if from_aircraft || eq_key(zone, "Fly") {
         return 2;
     }
-    if amphibious_zone(zone) || eq_key(speed_type, "Hover") || eq_key(zone, "Hover") {
+    if amphibious_zone(zone) || eq_key(speed_type, "Amphibious")
+        || eq_key(speed_type, "Hover") || eq_key(zone, "Hover")
+    {
         return 3;
     }
-    if eq_key(zone, "Water") || eq_key(speed_type, "Float") || naval {
+    if eq_key(zone, "Water") || eq_key(speed_type, "Float") || eq_key(speed_type, "FloatBeach") || naval {
         return 1;
     }
     0
@@ -3134,6 +3144,24 @@ mod tests {
     }
 
     #[test]
+    fn surface_speeds_bind_percentages_fractions_and_explicit_zeroes() {
+        use rera21_sim::map::terrain::{LandKind, SpeedClass};
+        let rules = Rules::new(&sections(&[
+            ("VehicleTypes", &[("0", "SCOUT")]),
+            ("SCOUT", &[("Locomotor", "Vehicle"), ("SpeedType", " wheel ")]),
+            ("Rough", &[("Track", "100%"), ("Wheel", "0.4"), ("Foot", "invalid")]),
+            ("Beach", &[("Track", "0%"), ("FloatBeach", "100%")]),
+        ]));
+        assert_eq!(rules.get("SCOUT").unwrap().speed_class, Some(SpeedClass::Wheel));
+        let speeds = rules.land_speeds;
+        assert_eq!(speeds.get(LandKind::Rough, SpeedClass::Track), 1000);
+        assert_eq!(speeds.get(LandKind::Rough, SpeedClass::Wheel), 400);
+        assert_eq!(speeds.get(LandKind::Rough, SpeedClass::Foot), 700);
+        assert_eq!(speeds.get(LandKind::Beach, SpeedClass::Track), 0);
+        assert_eq!(speeds.get(LandKind::Beach, SpeedClass::FloatBeach), 1000);
+    }
+
+    #[test]
     fn movement_scale_from_locomotor_names_and_clsids() {
         let ini = sections(&[
             (
@@ -3341,6 +3369,24 @@ mod tests {
             ids,
             vec!["E1", "ENGINEER", "FACT", "GAREFN", "HARV", "ORCA"]
         );
+    }
+
+    #[test]
+    fn shore_access_preserves_the_ship_layer_and_distinguishes_amphibious_movers() {
+        use rera21_sim::battle::{MOBILITY_AMPHIBIOUS, MOBILITY_FLY, MOBILITY_WATER};
+        use rera21_sim::map::terrain::SpeedClass;
+        let rules = Rules::new(&sections(&[
+            ("VehicleTypes", &[("0", "LANDER"), ("1", "AMP"), ("2", "AIR")]),
+            ("LANDER", &[("SpeedType", " floatBeach "), ("Locomotor", "Ship")]),
+            ("AMP", &[("SpeedType", "Amphibious"), ("Naval", "yes")]),
+            ("AIR", &[("SpeedType", "Amphibious"), ("MovementZone", "Fly")]),
+        ]));
+        let ship = rules.get("LANDER").unwrap();
+        assert_eq!(ship.mobility, MOBILITY_WATER);
+        assert_eq!(ship.speed_class, Some(SpeedClass::FloatBeach));
+        assert!(ship.naval.ship.is_some());
+        assert_eq!(rules.get("AMP").unwrap().mobility, MOBILITY_AMPHIBIOUS);
+        assert_eq!(rules.get("AIR").unwrap().mobility, MOBILITY_FLY);
     }
 
     #[test]

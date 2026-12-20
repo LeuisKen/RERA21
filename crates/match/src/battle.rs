@@ -579,11 +579,26 @@ struct UnitMeta {
     sight: Option<u16>,
 }
 
+/// Presentation samples from a step batch. A hidden round may still be
+/// in flight at batch end. Never expose its coordinates or velocity.
+pub struct RoundBatch<'a> {
+    pub visible: &'a [MissileSample],
+    pub holds: &'a [RoundHold],
+    obscured: &'a [(u32, u32, u8)],
+}
+
+impl RoundBatch<'_> {
+    pub fn obscured(&self, key: (u32, u32, u8)) -> bool {
+        self.obscured.binary_search(&key).is_ok()
+    }
+}
+
 /// One live battle per match instance. Failed `start` keeps the previous fight.
 pub struct BattleSession {
     battle: Option<Battle>,
     visuals: Vec<(CombatVisual, Option<String>, Option<debris::Loss>)>,
     missile_samples: Vec<MissileSample>,
+    obscured_rounds: Vec<(u32, u32, u8)>,
     round_holds: Vec<RoundHold>,
     wake_samples: Vec<WakeSample>,
     ground_marks: GroundMarks,
@@ -659,6 +674,7 @@ impl Default for BattleSession {
             battle: None,
             visuals: Vec::new(),
             missile_samples: Vec::new(),
+            obscured_rounds: Vec::new(),
             round_holds: Vec::new(),
             wake_samples: Vec::new(),
             ground_marks: GroundMarks::default(),
@@ -1551,6 +1567,7 @@ impl BattleSession {
         if let Some(rules) = &rules {
             prepared.set_aircraft_pose_dir(rules.general.audio_visual.pose_dir);
             prepared.set_drive_stop_radius(rules.general.close_enough_256);
+            prepared.set_ground_move_ticks(rules.general.move_ticks);
             prepared.set_cheer_cooldown(rules.general.cheer_cooldown);
             prepared.set_passive_search(
                 rules.general.normal_targeting_delay,
@@ -1706,6 +1723,9 @@ impl BattleSession {
                 req.height,
             );
             if let Some(grid) = prepared.terrain_grid_mut() {
+                if let Some(rules) = &rules {
+                    grid.set_land_speeds(rules.land_speeds);
+                }
                 for (x,y,shape) in ramps {
                     if let Some(cell) = grid.get_mut(x,y) { cell.ramp = shape; }
                 }
@@ -1816,6 +1836,12 @@ impl BattleSession {
                         && (t.mobility != MOBILITY_FLY || t.jumpjet.is_some())
                 })
             }).collect();
+            prepared.configure_ground_hunt(
+                rules.general.hunt_ticks,
+                rules.general.approach_reset_multiplier,
+                &req.placement_order,
+                &hunters,
+            );
             prepared.scenario_hunt(&hunters);
             // Ground guards already have their campaign AI. The player-side
             // stationary flight patrol uses only local weapon-range acquisition.
@@ -1946,6 +1972,7 @@ impl BattleSession {
         self.ground_marks = GroundMarks::default();
         self.visuals.clear();
         self.missile_samples.clear();
+        self.obscured_rounds.clear();
         self.round_holds.clear();
         self.wake_samples.clear();
         self.stock = stock;
@@ -2008,6 +2035,7 @@ impl BattleSession {
         drop(self.drain_doorway_births());
         self.visuals.clear();
         self.missile_samples.clear();
+        self.obscured_rounds.clear();
         self.round_holds.clear();
         self.wake_samples.clear();
         // Locked at batch entry: drop selected for the whole step so unlock mid-batch
@@ -2229,6 +2257,14 @@ impl BattleSession {
         }
     }
 
+    /// Bind only for a local campaign or skirmish. There is no wire
+    /// option for clients to change synchronized timing using local art.
+    pub fn set_local_move_flash_ticks(&mut self, ticks: u32) {
+        if let Some(battle) = &mut self.battle {
+            battle.set_local_move_flash_ticks(ticks);
+        }
+    }
+
     pub fn impact_age(&self, id: u64) -> Option<u32> {
         self.battle.as_ref()?.impact_age(id)
     }
@@ -2264,9 +2300,19 @@ impl BattleSession {
     }
 
     pub fn round_samples(&mut self) -> (&[MissileSample], &[RoundHold]) {
+        let batch = self.round_batch();
+        (batch.visible, batch.holds)
+    }
+
+    pub fn round_batch(&mut self) -> RoundBatch<'_> {
         self.missile_samples.sort_unstable_by_key(|s| (s.key(), s.tick));
         self.round_holds.sort_unstable_by_key(|s| (s.key(), s.tick));
-        (&self.missile_samples, &self.round_holds)
+        self.obscured_rounds.sort_unstable();
+        RoundBatch {
+            visible: &self.missile_samples,
+            holds: &self.round_holds,
+            obscured: &self.obscured_rounds,
+        }
     }
 
     fn collect_tick_fx(&mut self, shots: &mut Vec<ShotDto>, impacts: &mut Vec<ShotDto>) {
@@ -2282,11 +2328,18 @@ impl BattleSession {
                 self.wake_samples.push(wake);
             }
         });
-        self.missile_samples.extend(battle.missile_samples().filter(|s| {
-            let x = s.position[0].saturating_add(128).div_euclid(256);
-            let y = s.position[1].saturating_add(128).div_euclid(256);
-            vision.is_none_or(|v| v.is_explored(x, y) && shroud_id_visible(s.from, battle, v))
-        }));
+        // Keep every visible sample, but only the current set of hidden
+        // flights. Absence from both sets on the final step ends a flight.
+        self.obscured_rounds.clear();
+        for sample in battle.missile_samples() {
+            let x = sample.position[0].saturating_add(128).div_euclid(256);
+            let y = sample.position[1].saturating_add(128).div_euclid(256);
+            if vision.is_none_or(|v| v.is_explored(x, y) && shroud_id_visible(sample.from, battle, v)) {
+                self.missile_samples.push(sample);
+            } else {
+                self.obscured_rounds.push(sample.key());
+            }
+        }
         self.round_holds.extend(battle.round_holds().iter().copied().filter(|h| {
             vision.is_none_or(|v| shroud_id_visible(h.from, battle, v))
         }));
@@ -2549,6 +2602,7 @@ impl BattleSession {
         if let Some(code) = result.err() {
             return BattleResponse::error(code);
         }
+        battle.note_player_move_flash();
         battle.cancel_boarding(ids);
         self.harvest.interrupt(ids, tick);
         if let Some(mission) = self.mission.as_mut() {
@@ -5972,6 +6026,9 @@ fn configure_techno(battle:&mut Battle, id:u32, techno:&Techno) -> bool {
     if !battle.configure_motion(id, techno.movement_scale) {
         return false;
     }
+    if !battle.configure_speed_class(id, techno.speed_class) {
+        return false;
+    }
     // Wing launcher bits (0 clears). Match layer spawns craft from AirLaunch requests.
     let slots = techno.wing.as_ref().map(|wing| wing.slots).unwrap_or(0);
     if !battle.configure_wing(id, slots) {
@@ -7533,6 +7590,7 @@ mod tests {
             wing: None,
             movement_scale: 0,
             locomotor: None,
+            speed_class: None,
             jumpjet: None,
             drive_acceleration: None,
             marquee: Some(true),
@@ -7622,6 +7680,7 @@ mod tests {
             wing: None,
             movement_scale: 0,
             locomotor: None,
+            speed_class: None,
             jumpjet: None,
             drive_acceleration: None,
             marquee: Some(true),
@@ -11963,6 +12022,35 @@ mod tests {
         // Non-player / absent attacker id stays None (sim gates).
         assert_eq!(session.player_order_target(5), None);
         assert_eq!(session.player_order_target(99), None);
+    }
+
+    #[test]
+    fn local_move_feedback_is_one_object_per_accepted_order_only() {
+        let mut start = start_body();
+        start["units"].as_array_mut().unwrap().push(
+            json!({"id": 4, "side": 0, "kind": 1, "x": 2, "y": 1, "hp": 240}),
+        );
+        let order = json!({"op": "move", "ids": [1, 4], "x": 4, "y": 2});
+        let mut session = BattleSession::new();
+        assert!(matches!(handle(&mut session, &start), BattleResponse::State { .. }));
+        assert!(matches!(handle(&mut session, &order), BattleResponse::State { .. }));
+        assert_eq!(session.impact_age(1), None);
+        session.set_local_move_flash_ticks(3);
+        let bad = json!({"op": "move", "ids": [2], "x": 4, "y": 2});
+        assert!(matches!(handle(&mut session, &bad), BattleResponse::Error { .. }));
+        assert_eq!(session.impact_age(1), None);
+        assert!(matches!(handle(&mut session, &order), BattleResponse::State { .. }));
+        assert_eq!(session.impact_age(1), Some(0));
+        assert_eq!(session.impact_age(2), None);
+        let battle = session.battle.as_mut().unwrap();
+        for age in [Some(1), Some(2), None] {
+            battle.tick();
+            assert_eq!(battle.impact_age(1), age);
+        }
+        battle.set_local_move_flash_ticks(1);
+        battle.note_player_move_flash();
+        battle.tick();
+        assert_eq!(battle.impact_age(2), Some(1));
     }
 
     #[test]

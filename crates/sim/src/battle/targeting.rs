@@ -1,4 +1,5 @@
-//! Spatial Chebyshev weapon-range targeting for auto-aggro / retaliation.
+//! Spatial candidate search for auto-aggro and retaliation. Bound vehicles
+//! measure weapon reach from their physical positions after the grid query.
 //! Builds one reusable [`SpatialIndex`] before the auto-target phase; falls back
 //! to a full scan on overflow, out-of-bounds, or dirty index data.
 //!
@@ -8,7 +9,8 @@
 //! acquire uses [`Battle::nearest_hostile_from_cell`] with the same cloak gate.
 
 mod passive;
-pub(super) use passive::PassiveScan;
+mod reach;
+pub(super) use passive::{GroundGuard, PassiveScan};
 
 use alloc::vec::Vec;
 
@@ -25,6 +27,8 @@ pub(super) struct TargetingState {
     points: Vec<Point>,
     /// True only after a successful rebuild in the current auto-target phase.
     ready: bool,
+    /// Largest offset from a building's indexed anchor to its far side.
+    structure_span: u16,
 }
 
 impl TargetingState {
@@ -36,6 +40,7 @@ impl TargetingState {
             grid,
             points: Vec::new(),
             ready: false,
+            structure_span: 0,
         })
     }
 
@@ -53,6 +58,9 @@ impl Battle {
         };
         state.ready = false;
         state.points.clear();
+        state.structure_span = self.structures.iter()
+            .map(|f| f.w.max(f.h).clamp(0, i32::from(u16::MAX)) as u16)
+            .max().unwrap_or(0);
         let width = self.width;
         let height = self.height;
         for (i, u) in self.units.iter().enumerate() {
@@ -111,11 +119,17 @@ impl Battle {
         self.agents[attacker].no_passive
     }
 
-    /// Auto-acquire Chebyshev cap. `guard_range == 0` keeps full weapon-range detect.
-    /// Never expands weapon max or relaxes minimum; only tightens the auto search.
-    fn within_auto_guard(&self, attacker: usize, dist: i32) -> bool {
+    /// A positive guard radius can only narrow the set of weapon contacts.
+    fn within_auto_guard(&self, attacker: usize, target: usize, dist: i32) -> bool {
         let guard = self.agents[attacker].guard_range;
-        guard == 0 || dist <= i32::from(guard)
+        if guard == 0 {
+            return true;
+        }
+        if self.is_ground_drive(attacker) {
+            return self.vehicle_reach(attacker, target)
+                .within_horizontal(u64::from(guard) * 256);
+        }
+        dist <= i32::from(guard)
     }
 
     /// Side filter for auto-acquire. Configured skirmish uses attacker↔candidate
@@ -179,7 +193,7 @@ impl Battle {
                 continue;
             }
             let d = chebyshev(ax, ay, u.x, u.y);
-            if !self.within_auto_guard(attacker, d) {
+            if !self.within_auto_guard(attacker, ui, d) {
                 continue;
             }
             if !self.in_attack_range(attacker, ui, d) {
@@ -216,7 +230,12 @@ impl Battle {
         }
         let ax = u16::try_from(ax_i).ok()?;
         let ay = u16::try_from(ay_i).ok()?;
-        let radius = self.attack_range_query_radius(attacker)?;
+        let mut radius = self.attack_range_query_radius(attacker)?;
+        if self.is_ground_drive(attacker) {
+            // Index entries use reserved cells. Either endpoint can still
+            // occupy its previous cell. A building is indexed by one corner.
+            radius = radius.saturating_add(1).saturating_add(state.structure_span.max(1));
+        }
 
         let mut best: Option<(i32, u32)> = None;
         for p in state.grid.candidates(ax, ay, radius) {
@@ -242,7 +261,7 @@ impl Battle {
                 continue;
             }
             let d = chebyshev(ax_i, ay_i, u.x, u.y);
-            if !self.within_auto_guard(attacker, d) {
+            if !self.within_auto_guard(attacker, ui, d) {
                 continue;
             }
             if !self.in_attack_range(attacker, ui, d) {
@@ -478,6 +497,40 @@ mod tests {
             beam: None,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn ground_gunner_checks_diagonal_distance_in_both_search_paths() {
+        let mut b = Battle::new(64, 32, vec![
+            u(1, SIDE_PLAYER, KIND_TANK, 27, 11),
+            u(2, SIDE_ENEMY, KIND_TANK, 32, 14),
+        ], open_map(64, 32));
+        assert!(b.configure(2, range_spec(5)));
+        assert!(b.configure_motion(2, 65));
+        assert!(b.configure_locomotor(2, crate::battle::LocomotorKind::Drive));
+        let gun = Ballistics { style: 1, gravity: 6, ..min_ballistics(0) };
+        assert!(b.configure_ballistics(2, gun, Ballistics::default()));
+        for (x, expected) in [(27, None), (28, Some(1)), (29, Some(1))] {
+            b.test_set_unit_xy(1, x, 11);
+            b.prepare_targeting_index();
+            assert_eq!(b.try_nearest_living_in_weapon_range_spatial(1, SIDE_PLAYER), Some(expected));
+            assert_eq!(b.nearest_living_in_weapon_range_scan(1, SIDE_PLAYER), expected);
+        }
+    }
+
+    #[test]
+    fn search_includes_a_foundation_when_only_its_near_edge_is_in_range() {
+        let mut b = Battle::new(64, 32, vec![
+            u(1, SIDE_PLAYER, KIND_BASE, 31, 10),
+            u(2, SIDE_ENEMY, KIND_TANK, 37, 11),
+        ], open_map(64, 32));
+        assert!(b.reserve_structure(1, 4, 4));
+        assert!(b.configure(2, range_spec(3)));
+        assert!(b.configure_motion(2, 65));
+        assert!(b.configure_locomotor(2, crate::battle::LocomotorKind::Drive));
+        b.prepare_targeting_index();
+        assert_eq!(b.try_nearest_living_in_weapon_range_spatial(1, SIDE_PLAYER), Some(Some(1)));
+        assert_eq!(b.nearest_living_in_weapon_range_scan(1, SIDE_PLAYER), Some(1));
     }
 
     #[test]

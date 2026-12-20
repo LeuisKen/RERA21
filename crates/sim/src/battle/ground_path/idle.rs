@@ -22,7 +22,7 @@ impl Battle {
         false
     }
 
-    fn idle_destination(&self, ui: usize) -> Option<(i32, i32)> {
+    fn idle_destination(&self, ui: usize, frame: u32) -> Option<(i32, i32)> {
         let u = self.units[ui];
         let grid = self.terrain_grid()?;
         let (x, y) = (u.x, u.y);
@@ -69,10 +69,12 @@ impl Battle {
                 break;
             }
         }
+        // The search rotates through candidates by frame, without advancing
+        // the scenario random stream. Both lists use the same frame number.
         if direct != 0 {
-            Some(choices[self.tick as usize % direct])
+            Some(choices[frame as usize % direct])
         } else if n != 0 {
-            Some(choices[choices.len() - 1 - self.tick as usize % n])
+            Some(choices[choices.len() - 1 - frame as usize % n])
         } else {
             None
         }
@@ -81,7 +83,10 @@ impl Battle {
     /// Runs after the drive phase. An automatic destination still needs
     /// normal hull rotation, path selection, occupancy and turn admission.
     pub(in crate::battle) fn reposition_obscured_vehicles(&mut self) {
-        if self.tick % 64 != 63 || self.terrain_grid().is_none() {
+        // The battle counter advances at the start of a step. The last
+        // frame of the first scan period is frame 63, processed on tick 64.
+        let Some(frame) = self.tick.checked_sub(1) else { return };
+        if frame % 64 != 63 || self.terrain_grid().is_none() {
             return;
         }
         self.ensure_occupancy();
@@ -106,7 +111,7 @@ impl Battle {
             {
                 continue;
             }
-            if let Some((x, y)) = self.idle_destination(ui) {
+            if let Some((x, y)) = self.idle_destination(ui, frame) {
                 let a = &mut self.agents[ui];
                 a.order = Order::Move { x, y };
                 a.maneuver = Maneuver::ClearView;

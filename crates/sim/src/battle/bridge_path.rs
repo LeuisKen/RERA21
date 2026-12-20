@@ -3,8 +3,10 @@
 
 use super::{
     Battle, FLAG_ON_BRIDGE, KIND_BASE, KIND_INFANTRY, MOBILITY_FLY, MOBILITY_LAND, MOBILITY_WATER,
+    ground_path::MoverFacts,
 };
 use crate::map::occupancy::SubCellSlots;
+use crate::map::terrain::{LandKind, SpeedClass};
 
 #[derive(Default)]
 pub(super) struct DeckCell {
@@ -58,7 +60,9 @@ impl Battle {
                 || self.agents[ui].motion.bridge_fall != 0
                 || matches!(mode, MOBILITY_FLY | MOBILITY_WATER)
                 || !self.terrain_grid().is_some_and(|g| {
-                    g.cells()[cell].has_bridge() && g.cells()[cell].bridge_land.is_some()
+                    let mover = self.ground_mover_at(id, mode, Some(ui));
+                    g.cells()[cell].has_bridge()
+                        && g.passable_speed(u.x, u.y, mover.speed, mover.infantry, true, mover.crush_walls) != 0
                 }))
         {
             return false;
@@ -147,6 +151,18 @@ impl Battle {
             && (!self.surfaces || !self.voids[cell])
     }
 
+    /// Coarse surface gate shared by movement and path admission. Only
+    /// shore-capable vessels may leave the water mask onto an authored beach.
+    /// The detailed speed table can still close that beach to this class.
+    #[inline]
+    pub(super) fn ground_surface_allows(&self, cell: usize, mode: u8, speed: SpeedClass) -> bool {
+        if mode == MOBILITY_WATER && speed == SpeedClass::FloatBeach && self.surfaces && !self.water[cell] {
+            return self.terrain_passable_at(cell, MOBILITY_LAND)
+                && self.terrain_grid().is_some_and(|g| g.cells()[cell].land == LandKind::Beach);
+        }
+        self.terrain_passable_at(cell, mode)
+    }
+
     /// Resolve the destination layer before the formation checks occupancy.
     /// The path search still validates every edge, including entry and exit.
     pub(super) fn move_surface(
@@ -156,34 +172,49 @@ impl Battle {
         mode: u8,
         id: Option<u32>,
     ) -> Option<(usize, bool)> {
+        let mover = id.and_then(|id| {
+            let i = self.index_of(id)?;
+            Some((i, self.ground_mover_at(id, mode, Some(i))))
+        });
+        self.move_surface_at(x, y, mode, mover)
+    }
+
+    /// Formation searches resolve the mover once and reuse its terrain
+    /// capabilities across all candidate cells.
+    pub(super) fn move_surface_at(
+        &self,
+        x: i32,
+        y: i32,
+        mode: u8,
+        mover: Option<(usize, MoverFacts)>,
+    ) -> Option<(usize, bool)> {
         let cell = self.cell_index(x, y)?;
-        let ground = self.terrain_passable_at(cell, mode)
-            && (mode == MOBILITY_FLY || !self.terrain_grid().is_some_and(|grid| {
-                let tile = &grid.cells()[cell];
-                tile.terrain_object && tile.object_blocks(
-                    id.and_then(|id| self.index_of(id)).is_some_and(|i| self.units[i].kind == KIND_INFANTRY)
-                )
-            }));
-        let Some(grid) = self
-            .terrain_grid()
-            .filter(|g| mode != MOBILITY_FLY && g.cells()[cell].has_bridge())
-        else {
-            return ground.then_some((cell, false));
+        let Some(grid) = self.terrain_grid().filter(|_| mode != MOBILITY_FLY) else {
+            return self.terrain_passable_at(cell, mode).then_some((cell, false));
         };
         let tile = &grid.cells()[cell];
-        if tile.bridge_land.is_none() {
-            return (tile.is_high_bridge() && ground).then_some((cell, false));
+        let open = |upper| match mover {
+            Some((_, m)) => grid.passable_speed(x, y, m.speed, m.infantry, upper, m.crush_walls) != 0,
+            None => upper || !tile.object_blocks(false),
+        };
+        let ground = match mover {
+            Some((_, m)) => self.ground_surface_allows(cell, mode, m.speed),
+            None => self.terrain_passable_at(cell, mode),
+        } && open(false);
+        if !tile.has_bridge() {
+            return ground.then_some((cell, false));
         }
+        let deck_open = tile.bridge_land.is_some() && self.deck_allowed(cell, mode) && open(true);
         if !tile.is_high_bridge() {
-            return self.deck_allowed(cell, mode).then_some((cell, true));
+            return deck_open.then_some((cell, true));
         }
-        if !self.deck_allowed(cell, mode) {
+        if !deck_open {
             return ground.then_some((cell, false));
         }
         if !ground {
             return Some((cell, true));
         }
-        let deck = id.and_then(|id| self.index_of(id)).is_some_and(|ui| {
+        let deck = mover.is_some_and(|(ui, _)| {
             let unit = self.units[ui];
             let on = self.agents[ui].motion.flags & FLAG_ON_BRIDGE != 0;
             grid.get(unit.x, unit.y).is_some_and(|from| {
@@ -197,9 +228,9 @@ impl Battle {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{KIND_TANK, SIDE_PLAYER, Unit, default_hp};
+    use super::super::{KIND_TANK, MOBILITY_AMPHIBIOUS, SIDE_PLAYER, Unit, default_hp};
     use super::*;
-    use crate::map::terrain::{BridgeDeck, Grid, LandKind};
+    use crate::map::terrain::{BridgeDeck, Grid, LandKind, LandSpeeds};
     use alloc::{vec, vec::Vec};
 
     fn unit(id: u32, x: i32, kind: u8) -> Unit {
@@ -228,6 +259,84 @@ mod tests {
         }
         assert!(b.bind_terrain(g));
         b
+    }
+
+    #[test]
+    fn closed_deck_rejects_ground_travel_and_teleport_by_class() {
+        use super::super::{ChronoRules, LocoStep};
+        for deck in [BridgeDeck::High, BridgeDeck::Low] {
+            let mut b = crossing(vec![unit(1, 0, KIND_TANK)], deck);
+            let mut speeds = LandSpeeds::default();
+            speeds.set(LandKind::Road, SpeedClass::Wheel, 0);
+            b.terrain_grid_mut().unwrap().set_land_speeds(speeds);
+            assert!(b.configure_speed_class(1, Some(SpeedClass::Wheel)));
+            assert_eq!(b.move_surface(1, 0, MOBILITY_LAND, Some(1)), None);
+            assert_eq!(b.ground_step((0, 0), (3, 0), 1), None);
+            let instant = ChronoRules { trigger: false, ..Default::default() };
+            assert_eq!(b.chrono_move_to(1, 1, 0, instant, false), LocoStep::Held);
+            assert_eq!(b.units[0].x, 0);
+            assert!(b.configure_speed_class(1, Some(SpeedClass::Track)));
+            assert_eq!(b.move_surface(1, 0, MOBILITY_LAND, Some(1)), Some((1, true)));
+            assert_eq!(b.ground_step((0, 0), (3, 0), 1), Some((1, 0)));
+        }
+    }
+
+    #[test]
+    fn mixed_formation_keeps_a_skipped_deck_for_a_compatible_vehicle() {
+        let mut b = crossing(vec![unit(1, 0, KIND_TANK), unit(2, 3, KIND_TANK)], BridgeDeck::Low);
+        let mut speeds = LandSpeeds::default();
+        speeds.set(LandKind::Road, SpeedClass::Wheel, 0);
+        b.terrain_grid_mut().unwrap().set_land_speeds(speeds);
+        assert!(b.configure_speed_class(1, Some(SpeedClass::Wheel)));
+        assert!(b.configure_speed_class(2, Some(SpeedClass::Track)));
+        b.move_to(&[2, 1], 1, 0);
+        assert_eq!(b.dests, [(0, 0), (1, 0)]);
+    }
+
+    #[test]
+    fn amphibious_unit_checks_underpass_and_deck_independently() {
+        let mut b = crossing(vec![unit(1, 1, KIND_TANK)], BridgeDeck::High);
+        assert!(b.set_mobility(1, MOBILITY_AMPHIBIOUS));
+        assert!(b.configure_speed_class(1, Some(SpeedClass::Amphibious)));
+        let mut speeds = LandSpeeds::default();
+        speeds.set(LandKind::Road, SpeedClass::Amphibious, 0);
+        b.terrain_grid_mut().unwrap().set_land_speeds(speeds);
+        assert_eq!(b.move_surface(2, 0, MOBILITY_AMPHIBIOUS, Some(1)), Some((2, false)));
+        assert!(!b.set_loco_bridge(1, true));
+
+        speeds.set(LandKind::Road, SpeedClass::Amphibious, 1000);
+        speeds.set(LandKind::Water, SpeedClass::Amphibious, 0);
+        b.terrain_grid_mut().unwrap().set_land_speeds(speeds);
+        assert_eq!(b.move_surface(2, 0, MOBILITY_AMPHIBIOUS, Some(1)), Some((2, true)));
+        assert!(b.set_loco_bridge(1, true));
+    }
+
+    #[test]
+    fn shore_vessels_can_reach_beaches_without_crossing_dry_land() {
+        let mut b = Battle::new(3, 1, vec![unit(1, 0, KIND_TANK)], vec![true, false, false]);
+        b.set_campaign(true);
+        b.set_surfaces(vec![true, false, false], vec![false; 3]);
+        assert!(b.bind_terrain(Grid::from_surface(3, 1, &[9, 10, 1], &[0; 3]).unwrap()));
+        assert!(b.set_mobility(1, MOBILITY_WATER));
+        assert!(b.configure_speed_class(1, Some(SpeedClass::Float)));
+        assert_eq!(b.move_surface(1, 0, MOBILITY_WATER, Some(1)), None);
+        assert_eq!(b.ground_step((0, 0), (1, 0), 1), None);
+        assert!(b.configure_speed_class(1, Some(SpeedClass::FloatBeach)));
+        assert_eq!(b.move_surface(1, 0, MOBILITY_WATER, Some(1)), Some((1, false)));
+        assert_eq!(b.ground_step((0, 0), (1, 0), 1), Some((1, 0)));
+        assert_eq!(b.move_surface(2, 0, MOBILITY_WATER, Some(1)), None);
+        assert_eq!(b.ground_step((0, 0), (2, 0), 1), None);
+        b.set_surfaces(vec![true, false, false], vec![false, true, false]);
+        assert_eq!(b.move_surface(1, 0, MOBILITY_WATER, Some(1)), None);
+        b.set_surfaces(vec![true, false, false], vec![false; 3]);
+        let mut speeds = LandSpeeds::default();
+        speeds.set(LandKind::Beach, SpeedClass::FloatBeach, 0);
+        b.terrain_grid_mut().unwrap().set_land_speeds(speeds);
+        assert_eq!(b.move_surface(1, 0, MOBILITY_WATER, Some(1)), None);
+        assert_eq!(b.ground_step((0, 0), (1, 0), 1), None);
+        assert!(b.set_mobility(1, MOBILITY_AMPHIBIOUS));
+        assert!(b.configure_speed_class(1, Some(SpeedClass::Amphibious)));
+        assert_eq!(b.ground_step((0, 0), (2, 0), 1), Some((1, 0)));
     }
 
     #[test]

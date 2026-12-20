@@ -24,13 +24,8 @@ struct Strike {
     brightness: Option<u8>,
 }
 
-fn contact_origin([x, y, z]: [i32; 3], airborne: bool) -> (i32, i32) {
-    if airborne {
-        let (wx, wy) = falling::footpoint((0, 0), (x, y), 0, z.max(0) as u32);
-        (wx, wy - 1)
-    } else {
-        crate::art::beam_world3_to_iso(f64::from(x), f64::from(z), f64::from(y))
-    }
+fn contact_origin([x, y, z]: [i32; 3]) -> (i32, i32) {
+    crate::motion::project_leptons(f64::from(x), f64::from(y), f64::from(z))
 }
 
 fn pulse(strength: u8, age: u32) -> Option<u8> {
@@ -91,14 +86,13 @@ impl Art {
         let Some(clip) = self.clip(lib, &name) else { return };
         let (x, y, deck) = (event.x, event.y, event.deck);
         let base = land.z_at(x, y);
-        let floor = (u32::from(base) + u32::from(deck)) * 104;
         let offset = (i32::from(fall.offset.0), i32::from(fall.offset.1));
-        let (wx, wy) = falling::footpoint(land.world_lifted(x, y, deck), offset, floor, fall.height);
+        let (wx, wy) = falling::footpoint(land, (x, y, deck), offset, fall.height);
         let burst = Strike {
             animation_id: fall.blast_id,
             animation_age: 0,
             target: event.target,
-            origin: (wx, wy - 1),
+            origin: (wx, wy),
             cell: (x, y, base),
             tick: event.tick,
             anim: Some(clip),
@@ -116,11 +110,6 @@ impl Art {
     }
 
     pub(crate) fn note_impact(&mut self, lib: &Library, land: &Terrain, shot: &ShotDto) {
-        // A deck can intercept a shell before its predicted time of flight.
-        if shot.style == 1 && shot.projectile_position.is_some() {
-            let launch = shot.tick.saturating_sub(u32::from(shot.flight));
-            self.effects.rounds.finish_shell(shot.from, shot.slot, launch);
-        }
         let anim = if shot.anim.is_empty() {
             None
         } else {
@@ -131,16 +120,11 @@ impl Art {
         }
         let airborne = shot.target_air_height != 0;
         let origin = if let Some(point) = shot.projectile_position {
-            contact_origin(point, airborne)
+            contact_origin(point)
+        } else if airborne {
+            falling::footpoint(land, (shot.tx, shot.ty, shot.target_lift), (0, 0), shot.target_air_height)
         } else {
-            let ground = land.world_lifted(shot.tx, shot.ty, shot.target_lift);
-            if airborne {
-                let floor = (u32::from(land.z_at(shot.tx, shot.ty)) + u32::from(shot.target_lift)) * 104;
-                let (x, y) = falling::footpoint(ground, (0, 0), floor, shot.target_air_height);
-                (x, y - 1)
-            } else {
-                ground
-            }
+            land.world_lifted(shot.tx, shot.ty, shot.target_lift)
         };
         let bursts = &mut self.effects.bursts;
         let events = if airborne { &mut bursts.airborne } else { &mut bursts.events };
@@ -242,19 +226,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn aerial_contacts_use_the_flying_footpoint_without_moving_ground_bursts() {
+    fn air_and_ground_contacts_keep_the_projectile_anchor() {
         let screen = |point| {
-            let (x, y) = contact_origin(point, true);
+            let (x, y) = contact_origin(point);
             (x + 976, y - 1500)
         };
-        assert_eq!(screen([14_400, 17_600, 708]), (601, 272));
-        assert_eq!(screen([14_400, 17_728, 708]), (586, 279));
-        assert_eq!(screen([14_080, 17_408, 708]), (586, 242));
-        let ground = [13_024, 17_410, 208];
-        assert_eq!(
-            contact_origin(ground, false),
-            crate::art::beam_world3_to_iso(13024.0, 208.0, 17410.0)
-        );
+        assert_eq!(screen([14_400, 17_600, 708]), (601, 273));
+        assert_eq!(screen([14_400, 17_728, 708]), (586, 280));
+        assert_eq!(screen([14_080, 17_408, 708]), (586, 243));
+        assert_eq!(screen([13_480, 17_408, 208]), (516, 279));
+        assert_eq!(screen([13_433, 17_408, 208]), (511, 277));
     }
 
     #[test]

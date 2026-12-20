@@ -1,7 +1,7 @@
 //! Ground vehicle responses after a failed path probe.
 
 use super::{Battle, MOBILITY_LAND, Order, turret::yaw32_from_delta};
-use crate::map::terrain::{EdgeLink, SpeedClass};
+use crate::map::terrain::EdgeLink;
 
 const CELL: u64 = 256;
 const LEVEL: u64 = 104;
@@ -108,10 +108,10 @@ impl Battle {
                         || grid.passable_speed(
                             x,
                             y,
-                            SpeedClass::Track,
+                            self.loco_speed_class(ui),
                             false,
                             deck,
-                            self.crush_walls(),
+                            self.crush_walls() || self.can_break_wall(ui),
                         ) == 0
                     {
                         continue;

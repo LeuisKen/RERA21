@@ -54,11 +54,12 @@ const SEALED_PROBE_BUDGET: u32 = 64;
 
 /// Per-search mover facts so neighbour expand never re-resolves id → unit/mode.
 #[derive(Clone, Copy)]
-struct MoverFacts {
+pub(super) struct MoverFacts {
     id: u32,
     mode: u8,
-    speed: SpeedClass,
-    infantry: bool,
+    pub(super) speed: SpeedClass,
+    pub(super) infantry: bool,
+    pub(super) crush_walls: bool,
     sub: Option<u8>,
 }
 
@@ -95,7 +96,7 @@ pub(super) struct Scratch {
     /// Per-unit preferred infantry sub-cell (id → 0..=4). Sparse parallel vecs.
     sub_ids: Vec<u32>,
     sub_vals: Vec<u8>,
-    /// When set, pathing treats Wall land as Clear (Track / crush unit).
+    /// Explicit map-wide override. Per-unit abilities never write this flag.
     crush_walls: bool,
     /// Per-speed-class island planes (Foot / Amphibious / … share no single buffer).
     islands: IslandBank,
@@ -411,6 +412,15 @@ impl Battle {
         self.ground_path.crush_walls
     }
 
+    /// Prepare connectivity for this unit's speed and wall-breaking capability.
+    /// Other units retain their own traversal rules regardless of query order.
+    pub fn sync_crush_path(&mut self, id: u32) -> bool {
+        let Some(i) = self.index_of(id) else { return false };
+        let facts = self.ground_mover_at(id, self.agents[i].mobility, Some(i));
+        let _ = self.ensure_islands(&facts);
+        true
+    }
+
     /// Change a stationary unit's layer and occupancy together.
     pub fn set_unit_on_bridge(&mut self, id: u32, on_bridge: bool) -> bool {
         self.place_on_bridge(id, on_bridge)
@@ -535,14 +545,19 @@ impl Battle {
         self.ground_mover_at(id, mode, self.index_of(id))
     }
 
-    fn ground_mover_at(&self, id: u32, mode: u8, ui: Option<usize>) -> MoverFacts {
+    pub(super) fn ground_mover_at(&self, id: u32, mode: u8, ui: Option<usize>) -> MoverFacts {
         let infantry = ui.is_some_and(|i| self.units[i].kind == KIND_INFANTRY);
-        let speed = match mode {
-            MOBILITY_WATER => SpeedClass::Float,
-            MOBILITY_AMPHIBIOUS => SpeedClass::Amphibious,
-            _ if infantry => SpeedClass::Foot,
-            _ if self.ground_path.crush_walls => SpeedClass::Track,
-            _ => SpeedClass::Wheel,
+        let speed = if let Some(i) = ui
+            && (self.agents[i].speed_class.is_some() || self.is_ground_drive(i))
+        {
+            self.loco_speed_class(i)
+        } else {
+            match mode {
+                MOBILITY_WATER => SpeedClass::Float,
+                MOBILITY_AMPHIBIOUS => SpeedClass::Amphibious,
+                _ if infantry => SpeedClass::Foot,
+                _ => SpeedClass::Wheel,
+            }
         };
         let sub = match self.ground_path.sub_ids.binary_search(&id) {
             Ok(i) => Some(self.ground_path.sub_vals[i]),
@@ -553,6 +568,7 @@ impl Battle {
             mode,
             speed,
             infantry,
+            crush_walls: self.crush_walls() || ui.is_some_and(|i| self.can_break_wall(i)),
             sub,
         }
     }
@@ -1302,13 +1318,12 @@ impl Battle {
             {
                 return (false, 0);
             }
-        } else if !self.terrain_passable_at(cell, mover.mode) {
+        } else if !self.ground_surface_allows(cell, mover.mode, mover.speed) {
             return (false, 0);
         }
         let mut speed: u16 = 1000;
         if let Some(grid) = self.ground_path.terrain.as_ref() {
-            let crush = self.ground_path.crush_walls;
-            speed = grid.passable_speed(x, y, mover.speed, mover.infantry, on_bridge, crush);
+            speed = grid.passable_speed(x, y, mover.speed, mover.infantry, on_bridge, mover.crush_walls);
             if speed == 0 {
                 return (false, 0);
             }
@@ -1397,7 +1412,7 @@ impl Battle {
         let key = IslandKey {
             speed: facts.speed,
             infantry: facts.infantry,
-            crush_walls: self.ground_path.crush_walls,
+            crush_walls: facts.crush_walls,
         };
         let grid = self.ground_path.terrain.as_ref()?;
         self.ground_path.islands.ensure(grid, key);
@@ -1725,11 +1740,21 @@ mod tests {
             assert_eq!(b.agents[0].motion.track.exiting(), second);
             let ticks = b.stride_ticks(1);
             assert!(ticks > 0);
-            for _ in 0..ticks {
+            assert_eq!(b.stride_age(1), u16::from(!second));
+            for _ in b.stride_age(1)..ticks {
                 assert_eq!(b.sight_origin(0), Some([5, 3, 208]));
-                let ([x, y, _], deck) = b.surface_position(1).unwrap();
+                let ([x, y, z], deck) = b.surface_position(1).unwrap();
                 assert!(!deck);
                 assert_ne!((x, y), (4 * 256, 4 * 256));
+                // Ground contact moves only on a paid interval, independent
+                // of the visible hull's fractional motion across the slope.
+                match b.tick_count() {
+                    1 => assert_eq!((x, y, z), (5 * 256 - 11, 3 * 256 + 11, 214)),
+                    9 => assert_eq!((x, y, z), (5 * 256 - 166, 3 * 256 + 166, 325)),
+                    12 => assert_eq!((x, y, z), (5 * 256 - 228, 3 * 256 + 207, 352)),
+                    19 => assert_eq!((x, y, z), (5 * 256 - 396, 4 * 256, 420)),
+                    _ => {}
+                }
                 b.tick();
             }
         }
@@ -1751,10 +1776,10 @@ mod tests {
         assert_eq!(b.winner(), None);
         let pieces = (3..=7).map(|y| (5, y, 25, 9)).collect::<Vec<_>>();
         b.field_seed_bridges(&pieces, 1000);
-        b.tick = 62;
+        b.tick = 63;
         b.reposition_obscured_vehicles();
         assert_eq!(b.agents[0].order, Order::Idle);
-        b.tick = 63;
+        b.tick = 64;
         b.agents[0].sleeping = true;
         b.reposition_obscured_vehicles();
         assert_eq!(b.agents[0].order, Order::Idle);
@@ -1776,6 +1801,31 @@ mod tests {
     }
 
     #[test]
+    fn idle_exit_uses_the_last_frame_of_each_period_without_drawing_randomness() {
+        let pieces = (1..=9).map(|y| (5, y, 25, 9)).collect::<Vec<_>>();
+        for (tick, y) in [(64, 5), (128, 4)] {
+            let mut b = Battle::new(
+                12,
+                12,
+                vec![u(1, SIDE_PLAYER, KIND_TANK, 5, 5)],
+                open_map(12, 12),
+            );
+            b.set_campaign(true);
+            b.field_seed_bridges(&pieces, 1000);
+            let before = b.scenario_rng.clone();
+            b.tick = tick - 1;
+            b.reposition_obscured_vehicles();
+            assert_eq!(b.agents[0].order, Order::Idle);
+            b.tick = tick;
+            b.reposition_obscured_vehicles();
+            // On a long vertical span only the far side is visible. The
+            // second ring visits its rows in order 3, 7, 4, 5, 6.
+            assert_eq!(b.agents[0].order, Order::Move { x: 7, y });
+            assert_eq!(b.scenario_rng, before);
+        }
+    }
+
+    #[test]
     fn player_move_to_the_same_automatic_exit_shows_the_manual_target() {
         let mut b = Battle::new(
             12,
@@ -1787,6 +1837,8 @@ mod tests {
         let pieces = (3..=7).map(|y| (5, y, 25, 9)).collect::<Vec<_>>();
         b.field_seed_bridges(&pieces, 1000);
         b.tick = 62;
+        b.tick();
+        assert_eq!(b.agents[0].order, Order::Idle);
         b.tick();
         let Order::Move { x, y } = b.agents[0].order else {
             panic!("the idle sentry must have chosen a ground exit");
@@ -2379,6 +2431,71 @@ mod tests {
         assert!(b.same_island(0, 0, false, 2, 0, false, 1));
         assert_eq!(b.ground_step((0, 0), (2, 0), 1), Some((1, 0)));
         assert!(b.last_path_on_bridge());
+    }
+
+    #[test]
+    fn path_queries_do_not_share_wall_breaking_between_tracks() {
+        use crate::map::terrain::Grid;
+        for breaker in [1, 2] {
+            let mut b = Battle::new(
+                3, 2,
+                vec![u(1, SIDE_PLAYER, KIND_TANK, 0, 0), u(2, SIDE_PLAYER, KIND_TANK, 0, 1)],
+                open_map(3, 2),
+            );
+            let mut grid = Grid::default();
+            grid.resize(3, 2);
+            assert!(b.bind_terrain(grid));
+            for id in [1, 2] {
+                assert!(b.set_terrain_wall(1, id as i32 - 1, 50));
+                assert!(b.configure_locomotor(id, crate::battle::LocomotorKind::Drive));
+                assert!(b.configure_motion(id, 65));
+                assert!(b.configure_loco_flags(id, true, false, id == breaker, false, false));
+            }
+            for id in [1, 2, 1, 2] {
+                let y = id as i32 - 1;
+                assert!(b.sync_crush_path(3 - id));
+                assert!(!b.crush_walls());
+                assert_eq!(b.island_id(1, y, false, id).is_some(), id == breaker);
+                let step = b.ground_step((0, y), (2, y), id);
+                assert_eq!(step, (id == breaker).then_some((1, y)));
+            }
+            let y = breaker as i32 - 1;
+            b.on_cell_entered(breaker as usize - 1, (0, y), (1, y));
+            let grid = b.terrain_grid().unwrap();
+            assert!(!grid.get(1, y).unwrap().wall);
+            assert!(grid.get(1, 1 - y).unwrap().wall);
+        }
+    }
+
+    #[test]
+    fn drive_route_and_pace_use_the_same_surface_class() {
+        use crate::map::terrain::{Grid, LandKind, LandSpeeds, SpeedClass};
+        let mut b = Battle::new(
+            3, 2, vec![u(1, SIDE_PLAYER, KIND_TANK, 0, 0)], open_map(3, 2),
+        );
+        let mut grid = Grid::default();
+        grid.resize(3, 2);
+        grid.cells_mut()[0].land = LandKind::Rough;
+        grid.cells_mut()[1].land = LandKind::Rough;
+        let mut speeds = LandSpeeds::default();
+        speeds.set(LandKind::Rough, SpeedClass::Track, 1000);
+        speeds.set(LandKind::Rough, SpeedClass::Wheel, 400);
+        grid.set_land_speeds(speeds);
+        assert!(b.bind_terrain(grid));
+        assert!(b.configure_locomotor(1, crate::battle::LocomotorKind::Drive));
+        assert!(b.configure_motion(1, 65));
+        assert_eq!(b.tile_speed_permille(0), 1000);
+        assert_eq!(b.ground_step((0, 0), (2, 0), 1), Some((1, 0)));
+        assert!(b.configure_speed_class(1, Some(SpeedClass::Wheel)));
+        assert_eq!(b.tile_speed_permille(0), 400);
+        assert_eq!(b.ground_step((0, 0), (2, 0), 1), Some((1, 1)));
+        speeds.set(LandKind::Rough, SpeedClass::Wheel, 1500);
+        b.terrain_grid_mut().unwrap().set_land_speeds(speeds);
+        assert_eq!(b.drive_track_pace(0, 20), 30);
+        assert!(b.island_id(1, 0, false, 1).is_some());
+        speeds.set(LandKind::Rough, SpeedClass::Wheel, 0);
+        b.terrain_grid_mut().unwrap().set_land_speeds(speeds);
+        assert_eq!(b.island_id(1, 0, false, 1), None);
     }
 
     #[test]

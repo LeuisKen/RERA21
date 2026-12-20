@@ -2,10 +2,10 @@
 use super::{
     Art, Canvas, Clip, Library, Terrain, flag_yes, paint, resolve_art_section, resolve_rules_image,
 };
-use crate::art::{beam_cell_world3, beam_muzzle_world3, beam_world3_to_iso};
-use rera21_assets::ini::Ini;
+use crate::motion::{height_pixels, project_leptons};
+use rera21_assets::{ini::Ini, pal::Palette};
 use rera21_match::battle::{MissileSample, RoundHold, ShotDto, UnitDto};
-use std::{collections::HashMap, rc::Rc};
+use std::{cell::OnceCell, collections::HashMap, rc::Rc};
 
 type Point = (i32, i32);
 type World = (f64, f64, f64);
@@ -13,9 +13,11 @@ type World = (f64, f64, f64);
 #[derive(Default)]
 pub(super) struct Rounds {
     plans: HashMap<String, [Option<Rc<Plan>>; 2]>,
+    palette: OnceCell<Option<Palette>>,
     flashes: Vec<Flash>,
     flying: Vec<Round>,
     lines: Vec<Segment>,
+    contacts: Vec<(u32, u32, u8)>,
 }
 
 #[derive(Default)]
@@ -50,14 +52,11 @@ impl Rounds {
         });
     }
 
-    pub(super) fn finish_shell(&mut self, from: u32, slot: u8, tick: u32) {
-        self.flying.retain(|r| (r.id, r.slot, r.tick) != (from, slot, tick));
-    }
 }
 
 struct Round {
     slot: u8,
-    guided: bool,
+    sampled: bool,
     pending_launch: bool,
     direction: Option<World>,
     id: u32,
@@ -82,12 +81,35 @@ struct Line {
 struct Segment {
     a: Point,
     b: Point,
+    depth_steps: i32,
     tick: u32,
     line: Line,
 }
 
 fn project(at: World) -> Point {
-    beam_world3_to_iso(at.0, at.1, at.2)
+    project_leptons(at.0, at.2, at.1)
+}
+
+/// Analytic rounds share the physical height datum of sampled rounds.
+fn flight_origin(land: &Terrain, x: i32, y: i32, deck: u8, altitude: u32) -> World {
+    let levels = i32::from(land.z_at(x, y)) + i32::from(deck);
+    (
+        f64::from(x) * 256.0,
+        f64::from(levels * 104 + land.rise(x, y, 0, 0)) + f64::from(altitude),
+        f64::from(y) * 256.0,
+    )
+}
+
+/// Shadow displacement is relative to the surface under the shot. A
+/// descending shell may pass below that surface before it expires.
+fn shadow_lift(land: &Terrain, (x, z, y): World) -> Option<i32> {
+    let (x, y) = (x as i32, y as i32);
+    let cx = (x + 128).div_euclid(256);
+    let cy = (y + 128).div_euclid(256);
+    let floor = i32::from(land.z_at(cx, cy)) * 104
+        + land.rise(cx, cy, x - cx * 256, y - cy * 256);
+    let height = z - f64::from(floor);
+    (height > 0.0).then(|| height_pixels(height))
 }
 
 fn unit(units: &[UnitDto], id: u32) -> Option<&UnitDto> {
@@ -192,15 +214,22 @@ impl Art {
         if flag_yes(self.art_ini.get(name, "Voxel")) {
             return None;
         }
-        if flag_yes(self.art_ini.get(name, "AnimPalette")) {
+        if flag_yes(self.art_ini.get(name, "AnimPalette"))
+            || flag_yes(self.art_ini.get(name, "AltPalette"))
+        {
             return self.clip(lib, name);
         }
-        // Projectile images normally use the current theater's unit palette.
+        // The same SHP can also be used as an animation with a different palette.
         let key = format!("round:{name}");
         if let Some(clip) = self.effects.clips.get(&key) {
             return clip.clone();
         }
-        let clip = Clip::load(lib, &self.art_ini, name, self.palette.clone()?, None).map(Rc::new);
+        let palette = self.effects.rounds.palette.get_or_init(|| {
+            Palette::parse(&lib.read("palette.pal").ok()?).ok()
+        });
+        let clip = palette.as_ref()
+            .and_then(|pal| Clip::load(lib, &self.art_ini, name, pal.clone(), None))
+            .map(Rc::new);
         self.effects.clips.insert(key, clip.clone());
         clip
     }
@@ -258,12 +287,12 @@ impl Art {
             return;
         };
         let plan = self.round_plan(lib, tid.trim(), shot.slot != 0);
-        let source_z = land.z_at(shot.x, shot.y).saturating_add(shot.source_lift);
-        let mut at = beam_muzzle_world3(shot.x, shot.y, source_z, delta.0, delta.1, delta.2);
-        at.1 += f64::from(shot.source_air_height) + f64::from(land.rise(shot.x,shot.y,0,0));
-        if let Some([x, y, z]) = shot.projectile_position {
-            at = (f64::from(x), f64::from(z), f64::from(y));
-        }
+        let at = if let Some([x, y, z]) = shot.projectile_position {
+            (f64::from(x), f64::from(z), f64::from(y))
+        } else {
+            let (x, z, y) = flight_origin(land, shot.x, shot.y, shot.source_lift, shot.source_air_height);
+            (x + f64::from(delta.0), z + f64::from(delta.1), y + f64::from(delta.2))
+        };
         let index = flash_index(shot.yaw32, plan.flashes.len());
         if let Some(Some(clip)) = plan.flashes.get(index) {
             let (x, y) = project(at);
@@ -280,13 +309,11 @@ impl Art {
         {
             return;
         }
-        let target_z = land.z_at(shot.tx, shot.ty).saturating_add(shot.target_lift);
-        let mut aim = beam_cell_world3(shot.tx, shot.ty, target_z);
-        aim.1 += f64::from(shot.target_air_height) + f64::from(land.rise(shot.tx,shot.ty,0,0));
+        let aim = flight_origin(land, shot.tx, shot.ty, shot.target_lift, shot.target_air_height);
         let guided = shot.style == 2 && shot.projectile_position.is_some();
         self.effects.rounds.flying.push(Round {
             slot: shot.slot,
-            guided,
+            sampled: guided,
             pending_launch: !guided,
             direction: None,
             id: shot.from,
@@ -310,7 +337,8 @@ impl Art {
         land: &Terrain,
         units: &[UnitDto],
         now: u32,
-        (samples, holds): (&[MissileSample], &[RoundHold]),
+        batch: rera21_match::battle::RoundBatch<'_>,
+        impacts: &[ShotDto],
     ) {
         let rounds = &mut self.effects.rounds;
         rounds.flashes.retain(|f| {
@@ -318,58 +346,55 @@ impl Art {
                 .and_then(|age| f.clip.index(age, false))
                 .is_some()
         });
-        rounds.lines.retain(|s| s.alpha(now) > 0);
+        rounds.lines.retain(|s| s.alpha(now) >= 8);
+        // A deck can intercept a shell early. Process all such contacts
+        // during the existing flight pass, including simultaneous volleys.
+        let mut contacts = std::mem::take(&mut rounds.contacts);
+        contacts.clear();
+        contacts.extend(impacts.iter().filter_map(|hit| {
+            (hit.style == 1 && hit.projectile_position.is_some()).then(|| {
+                (hit.tick.saturating_sub(u32::from(hit.flight)), hit.from, hit.slot)
+            })
+        }));
+        contacts.sort_unstable();
         // Reuse capacity while allowing the particle system to access Art.
         let mut flying = std::mem::take(&mut rounds.flying);
         flying.retain_mut(|round| {
-            if round.guided {
-                let key = (round.tick, round.id, round.slot);
-                let i = samples.partition_point(|sample| sample.key() < key);
-                let mut last = None;
-                for s in samples[i..].iter().take_while(|sample| sample.key() == key) {
-                    let a = project(round.at);
-                    let [x, y, z] = s.position.map(f64::from);
-                    round.at = (x, z, y);
-                    let [dx, dy, dz] = s.velocity.map(f64::from);
-                    round.direction = Some((x+dx, z+dz, y+dy));
-                    let b = project(round.at);
-                    if let Some(line) = round.plan.line {
-                        let segment = Segment { a, b, tick: s.tick, line };
-                        if a != b && segment.alpha(now)>0 {
-                            self.effects.rounds.lines.push(segment);
-                        }
-                    }
-                    if let Some((kind, delay)) = &round.plan.smoke {
-                        if (s.tick - s.launched) % *delay == 0 {
-                            self.trail_particle(lib, kind, b, s.tick, round.id);
-                        }
-                    }
-                    last = Some(s.tick);
-                    round.guided = true;
-                }
-                return last == Some(now);
+            let key = (round.tick, round.id, round.slot);
+            let hidden = batch.obscured(key);
+            if let Some(alive) = round.progress_samples(now, batch.visible, hidden, |sample| match sample {
+                Trail::Line(segment) => self.effects.rounds.lines.push(segment),
+                Trail::Smoke(kind, at, tick, id) => self.trail_particle(lib, kind, at, tick, id),
+            }) {
+                return alive && contacts.binary_search(&key).is_err();
+            }
+            if contacts.binary_search(&key).is_ok() {
+                return false;
             }
             if let Some((id, lift)) = round.tracking {
                 if let Some(u) = unit(units, id).filter(|u| u.hp > 0) {
-                    round.aim =
-                        beam_cell_world3(u.x, u.y, land.z_at(u.x, u.y).saturating_add(lift));
-                    round.aim.1 += f64::from(u.air_height) + f64::from(land.rise(u.x,u.y,0,0));
+                    round.aim = flight_origin(land, u.x, u.y, lift, u.air_height);
                 }
             }
-            round.progress_with_holds(now, holds, |sample| match sample {
+            round.progress_with_holds(now, batch.holds, |sample| match sample {
                 Trail::Line(segment) => self.effects.rounds.lines.push(segment),
                 Trail::Smoke(kind, at, tick, id) => self.trail_particle(lib, kind, at, tick, id),
             })
         });
         self.effects.rounds.flying = flying;
+        self.effects.rounds.contacts = contacts;
+    }
+
+    pub(crate) fn paint_trails(&self, c: &mut Canvas, cam: Point, now: u32) {
+        let offset = (556 - cam.0, 480 - cam.1);
+        for segment in self.effects.rounds.lines.iter().rev() {
+            segment.paint(c, offset, now);
+        }
     }
 
     pub(crate) fn paint_rounds(&mut self, c: &mut Canvas, land: &Terrain, cam: Point, now: u32) {
         let fx = &mut self.effects;
         let offset = (556 - cam.0, 480 - cam.1);
-        for segment in &fx.rounds.lines {
-            segment.paint(c, offset, now);
-        }
         for flash in &fx.rounds.flashes {
             let age = if flash.clock != 0 { flash.age } else { now.saturating_sub(flash.tick) };
             let Some(frame) = flash.clip.index(age, false) else {
@@ -386,7 +411,7 @@ impl Art {
             );
         }
         for round in &fx.rounds.flying {
-            if now < round.tick {
+            if now < round.tick || (round.sampled && !round.has_position_at(now)) {
                 continue;
             }
             let Some(clip) = &round.plan.body else {
@@ -399,6 +424,7 @@ impl Art {
             };
             let (x, y) = project(round.at);
             if let Some(shadow) = round.plan.shadows.get(frame)
+                && let Some(lift) = shadow_lift(land, round.at)
                 && let Some(cel) = clip.frames[frame].get_or_init(|| clip.decode(frame))
             {
                 let mask = shadow.get_or_init(|| {
@@ -408,11 +434,7 @@ impl Art {
                     }
                     crate::canvas::Image::new(cel.image.w, cel.image.h, pixels)
                 });
-                let cx = (round.at.0 / 256.0).round() as i32;
-                let cy = (round.at.2 / 256.0).round() as i32;
-                let floor = beam_cell_world3(cx, cy, land.z_at(cx, cy)).1;
-                let sy = project((round.at.0, floor, round.at.2)).1;
-                c.blit(mask, x + offset.0 + cel.dx, sy + offset.1 + cel.dy);
+                c.blit(mask, x + offset.0 + cel.dx, y + lift + offset.1 + cel.dy);
             }
             paint(
                 c,
@@ -433,6 +455,55 @@ enum Trail<'a> {
 }
 
 impl Round {
+    fn has_position_at(&self, now: u32) -> bool {
+        self.direction.is_some() && self.tick.saturating_add(self.elapsed) == now
+    }
+
+    /// Guided missiles and shells aimed at moving vehicles share the
+    /// simulation's physical samples. Once a round adopts that clock it
+    /// must never also spend the analytic arc's launch or hold steps.
+    fn progress_samples(
+        &mut self,
+        now: u32,
+        samples: &[MissileSample],
+        hidden: bool,
+        mut emit: impl FnMut(Trail<'_>),
+    ) -> Option<bool> {
+        if hidden {
+            self.sampled = true;
+            self.pending_launch = false;
+        }
+        if !self.sampled && (self.arc.is_none() || samples.is_empty()) {
+            return None;
+        }
+        let key = (self.tick, self.id, self.slot);
+        let i = samples.partition_point(|s| s.key() < key);
+        for s in samples[i..].iter().take_while(|s| s.key() == key && s.tick <= now) {
+            let age = s.tick.saturating_sub(self.tick);
+            if self.sampled && self.direction.is_some() && age <= self.elapsed {
+                continue;
+            }
+            self.sampled = true;
+            self.pending_launch = false;
+            let continuous = self.direction.is_some() && age == self.elapsed.saturating_add(1);
+            self.elapsed = age;
+            let previous = self.at;
+            let [x, y, z] = s.position.map(f64::from);
+            self.at = (x, z, y);
+            let [dx, dy, dz] = s.velocity.map(|v| f64::from(v) / 4096.0);
+            self.direction = Some((x + dx, z + dz, y + dy));
+            if continuous && let Some(line) = self.plan.line {
+                line.connect(previous, self.at, s.tick, now, &mut emit);
+            }
+            if let Some((kind, delay)) = &self.plan.smoke
+                && age % *delay == 0
+            {
+                emit(Trail::Smoke(kind, project(self.at), s.tick, self.id));
+            }
+        }
+        self.sampled.then_some(hidden || self.has_position_at(now))
+    }
+
     fn progress_with_holds(&mut self, now: u32, holds: &[RoundHold], mut emit: impl FnMut(Trail<'_>)) -> bool {
         if !holds.is_empty() {
             let key = (self.tick, self.id, self.slot);
@@ -477,23 +548,18 @@ impl Round {
         if self.plan.line.is_none() && self.plan.smoke.is_none() {
             self.advance_to(end);
         } else {
-            let mut a = project(self.at);
             while self.elapsed < end {
+                let previous = self.at;
                 self.advance_to(self.elapsed + 1);
-                let b = project(self.at);
                 let tick = self.tick + self.held + self.elapsed;
                 if let Some(line) = self.plan.line {
-                    let seg = Segment { a, b, tick, line };
-                    if a != b && seg.alpha(now) > 0 {
-                        emit(Trail::Line(seg));
-                    }
+                    line.connect(previous, self.at, tick, now, &mut emit);
                 }
                 if let Some((kind, delay)) = &self.plan.smoke {
                     if self.elapsed < self.duration && self.elapsed % *delay == 0 {
-                        emit(Trail::Smoke(kind, b, tick, self.id));
+                        emit(Trail::Smoke(kind, project(self.at), tick, self.id));
                     }
                 }
-                a = b;
             }
         }
         end < self.duration
@@ -521,50 +587,70 @@ impl Round {
     }
 }
 
+impl Line {
+    fn connect<'a>(
+        self, previous: World, current: World, tick: u32, now: u32,
+        emit: &mut impl FnMut(Trail<'a>),
+    ) {
+        if previous == current {
+            return;
+        }
+        // The leading endpoint belongs to this segment. Vertical segments
+        // keep their new endpoint first, even while the missile descends.
+        let (mut a, mut b) = (project(current), project(previous));
+        if a.0 > b.0 {
+            std::mem::swap(&mut a, &mut b);
+        }
+        let depth_steps = (height_pixels(current.1) - height_pixels(previous.1)).abs();
+        let segment = Segment { a, b, depth_steps, tick, line: self };
+        if segment.alpha(now) >= 8 {
+            emit(Trail::Line(segment));
+        }
+    }
+}
+
 impl Segment {
     fn alpha(&self, now: u32) -> u8 {
-        let age = now.wrapping_sub(self.tick);
+        // The first decrement occurs on the update that records the point.
+        let age = now.wrapping_sub(self.tick).saturating_add(1);
         255u32.saturating_sub(age.saturating_mul(u32::from(self.line.decrement))) as u8
     }
 
     fn paint(&self, c: &mut Canvas, offset: Point, now: u32) {
+        let strength = u32::from(self.alpha(now));
+        if strength < 8 {
+            return;
+        }
         let (x, y) = (self.a.0 + offset.0, self.a.1 + offset.1);
         let (tx, ty) = (self.b.0 + offset.0, self.b.1 + offset.1);
         if x.max(tx) < 0 || x.min(tx) >= 1112 || y.max(ty) < 0 || y.min(ty) >= 960 {
             return;
         }
+        // Step in three dimensions. During a steep climb several consecutive
+        // depth samples can cover the same pixel, each contributing light.
         let (dx, dy) = (i64::from(tx - x), i64::from(ty - y));
-        let count = dx.abs().max(dy.abs());
-        let [r, g, b] = self.line.color;
-        let color = [r, g, b, self.alpha(now)];
-        // Limit the stepping axis to the visible part even after a long retarget.
-        let (start, length) = if dx.abs() >= dy.abs() {
-            (
-                if dx < 0 {
-                    i64::from(x) - 1111
-                } else {
-                    -i64::from(x)
-                },
-                1112,
-            )
-        } else {
-            (
-                if dy < 0 {
-                    i64::from(y) - 959
-                } else {
-                    -i64::from(y)
-                },
-                960,
-            )
-        };
-        for i in start.max(0)..count.min(start + length) {
-            c.rect(
-                x + (dx * i / count) as i32,
-                y + (dy * i / count) as i32,
-                1,
-                1,
-                color,
-            );
+        let count = dx.abs().max(dy.abs()).max(i64::from(self.depth_steps));
+        let add = self.line.color.map(|v| u32::from(v) * strength >> 8);
+        let (mut px, mut py) = (x, y);
+        let (mut ex, mut ey) = (-count, -count);
+        for _ in 0..count {
+            if (0..1112).contains(&px) && (0..960).contains(&py) {
+                let pos = (py as usize * c.w + px as usize) * 4;
+                for ((v, src), mask) in c.pixels[pos..pos + 3].iter_mut().zip(add).zip([248, 252, 248]) {
+                    let base = u32::from(*v & mask) * (256 - strength) >> 8;
+                    *v = ((base + src) * 127 >> 7) as u8 & mask;
+                }
+            }
+            ex += dx.abs() * 2;
+            ey += dy.abs() * 2;
+            if ex > 0 {
+                px += dx.signum() as i32;
+                ex -= count * 2;
+            }
+            if ey > 0 {
+                py += dy.signum() as i32;
+                ey -= count * 2;
+            }
         }
     }
 }
@@ -572,6 +658,117 @@ impl Segment {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::art::{beam_cell_world3, beam_muzzle_world3};
+
+    #[test]
+    fn rounds_separate_ground_projection_height_and_shadow_displacement() {
+        assert_eq!(project((13028., 327., 17249.)), (-494, 1727));
+        assert_eq!(project((13038., 374., 17251.)), (-493, 1720));
+        assert_eq!(height_pixels(727.), 104);
+        assert_eq!(height_pixels(728.), 105);
+        let land = crate::terrain::test_terrain_with_map(8, 8, [0, 0, 8, 8], vec![(4, 4, 2, 13)]);
+        let high = flight_origin(&land, 4, 4, 4, 104);
+        assert_eq!(high, (1024., 728., 1024.));
+        assert_eq!(project(high), (0, 15));
+        let shadow = |z| shadow_lift(&land, (1024., z, 1024.));
+        assert_eq!(shadow(164.), None);
+        assert_eq!(shadow(208.), None);
+        assert_eq!(shadow(327.), Some(17));
+    }
+
+    #[test]
+    #[ignore = "requires a local game data directory in RERA21_ASSETS"]
+    fn mounted_rounds_do_not_share_the_animation_palette_cache() {
+        let root = std::path::PathBuf::from(std::env::var_os("RERA21_ASSETS").unwrap());
+        let lib = Library::open(&[root], "yuri").unwrap();
+        let rules = crate::art::load_ini_chain(&lib, lib.rules_ini_names());
+        let mut art = Art::new(&lib, "yuri", "urban", rules);
+        let palette = Palette::parse(&lib.read("palette.pal").unwrap()).unwrap();
+        let animation = Palette::parse(&lib.read("anim.pal").unwrap()).unwrap();
+        for name in ["120MM", "DRAGON"] {
+            let clip = art.clip(&lib, name).unwrap();
+            let body = art.round_body(&lib, name).unwrap();
+            assert_eq!(body.palette, palette);
+            assert_eq!(clip.palette, animation);
+            assert!(Rc::ptr_eq(&body, &art.round_body(&lib, name).unwrap()));
+            assert!(Rc::ptr_eq(&clip, &art.clip(&lib, name).unwrap()));
+        }
+    }
+
+    #[test]
+    fn vertical_trail_blends_each_depth_sample_from_the_new_end() {
+        let line = Line { color: [216, 216, 255], decrement: 16 };
+        let mut c = Canvas::new();
+        c.clear([64, 64, 64, 255]);
+        let segment = Segment { a: (5, 10), b: (5, 13), depth_steps: 4, tick: 30, line };
+        segment.paint(&mut c, (0, 0), 30);
+        let pixel = |y: usize| &c.pixels[(y * c.w + 5) * 4..][..4];
+        assert_eq!(pixel(10), [200, 200, 240, 255]);
+        assert_eq!(pixel(11), [208, 212, 248, 255]);
+        assert_eq!(pixel(12), pixel(10));
+        assert_eq!(pixel(13), [64, 64, 64, 255]);
+    }
+
+    #[test]
+    fn first_guided_sample_does_not_connect_to_the_launcher() {
+        let mut missile = flight(0.);
+        missile.sampled = true;
+        Rc::get_mut(&mut missile.plan).unwrap().line = Some(Line {
+            color: [255; 3], decrement: 16,
+        });
+        let first = MissileSample {
+            from: missile.id, slot: 0, launched: missile.tick, tick: missile.tick,
+            position: [13028, 17249, 327], velocity: [0, 0, 0],
+        };
+        let samples = [
+            first,
+            MissileSample { tick: first.tick + 1, ..first },
+            MissileSample { tick: first.tick + 2, position: [13032, 17250, 349], ..first },
+        ];
+        let mut segments = Vec::new();
+        for _ in 0..2 {
+            missile.progress_samples(first.tick + 2, &samples, false, |e| {
+                if let Trail::Line(seg) = e { segments.push(seg) }
+            });
+        }
+        assert_eq!(segments.len(), 1);
+        assert_eq!((segments[0].a, segments[0].b), ((-494, 1724), (-494, 1727)));
+    }
+
+    #[test]
+    fn shroud_gap_preserves_flight_without_connecting_across_hidden_ticks() {
+        let check = |batched: bool| {
+            let mut missile = flight(0.);
+            missile.sampled = true;
+            Rc::get_mut(&mut missile.plan).unwrap().line = Some(Line {
+                color: [255; 3], decrement: 16,
+            });
+            let start = MissileSample {
+                from: missile.id, slot: missile.slot, launched: missile.tick, tick: missile.tick,
+                position: [13028, 17249, 327], velocity: [0; 3],
+            };
+            let next = MissileSample { tick: start.tick + 2, position: [13100, 17250, 349], ..start };
+            let end = MissileSample { tick: start.tick + 3, position: [13140, 17250, 355], ..start };
+            let mut lines = Vec::new();
+            let mut emit = |e: Trail<'_>| {
+                if let Trail::Line(seg) = e { lines.push((seg.a, seg.b)); }
+            };
+            if batched {
+                assert_eq!(missile.progress_samples(end.tick, &[start, next, end], false, &mut emit), Some(true));
+            } else {
+                assert_eq!(missile.progress_samples(start.tick, &[start], false, &mut emit), Some(true));
+                assert_eq!(missile.progress_samples(start.tick + 1, &[], true, &mut emit), Some(true));
+                assert!(!missile.has_position_at(start.tick + 1));
+                assert_eq!(missile.progress_samples(next.tick, &[next], false, &mut emit), Some(true));
+                assert_eq!(missile.progress_samples(end.tick, &[end], false, &mut emit), Some(true));
+            }
+            assert!(missile.has_position_at(end.tick));
+            assert_eq!(missile.progress_samples(end.tick + 1, &[], false, &mut emit), Some(false));
+            assert_eq!(lines.len(), 1);
+            lines
+        };
+        assert_eq!(check(false), check(true));
+    }
 
     #[test]
     fn weapon_slot_separates_muzzle_flight_and_impact() {
@@ -608,7 +805,7 @@ mod tests {
     fn flight(gravity: f64) -> Round {
         Round {
             slot: 0,
-            guided: false,
+            sampled: false,
             pending_launch: false,
             direction: None,
             id: 7,
@@ -625,6 +822,59 @@ mod tests {
                 ..Plan::default()
             }),
         }
+    }
+
+    #[test]
+    fn physical_shell_visits_replace_analytic_ticks_and_outlive_the_estimate() {
+        let mut shell = flight(6.0);
+        shell.pending_launch = true;
+        shell.duration = 1;
+        shell.plan = Rc::new(Plan {
+            smoke: Some(("trail".into(), 1)),
+            ..Plan::default()
+        });
+        let launch = MissileSample {
+            from: shell.id, slot: shell.slot, launched: shell.tick, tick: shell.tick,
+            position: [1000, 2000, 300], velocity: [61, -41, 36].map(|v| v * 4096),
+        };
+        let samples = [
+            launch,
+            MissileSample { tick: 90_001, ..launch },
+            MissileSample { tick: 90_002, position: [1061, 1959, 330], ..launch },
+        ];
+        let mut particles = Vec::new();
+        for _ in 0..2 {
+            assert_eq!(shell.progress_samples(90_002, &samples, false, |event| {
+                if let Trail::Smoke(_, _, tick, _) = event {
+                    particles.push(tick);
+                }
+            }), Some(true));
+            assert_eq!(shell.at, (1061., 330., 1959.));
+            assert_eq!(shell.direction, Some((1122., 366., 1918.)));
+            assert!(!shell.pending_launch);
+        }
+        assert_eq!(particles, [90_000, 90_001, 90_002]);
+        assert_eq!(shell.progress_samples(90_003, &[], false, |_| {}), Some(false));
+    }
+
+    #[test]
+    fn physical_samples_are_scoped_to_one_launch_and_slot() {
+        let mut shell = flight(6.0);
+        let other = MissileSample {
+            from: shell.id, slot: 1, launched: shell.tick, tick: shell.tick,
+            position: [1, 2, 3], velocity: [4096, 0, 0],
+        };
+        let at = shell.at;
+        assert_eq!(shell.progress_samples(90_000, &[other], false, |_| {}), None);
+        assert_eq!(shell.at, at);
+        assert!(shell.progress_with_holds(90_001, &[], |_| {}));
+        assert_eq!(shell.at.0, at.0 + 74.);
+        let mut missile = flight(0.);
+        missile.sampled = true;
+        missile.slot = 1;
+        assert_eq!(missile.progress_samples(90_000, &[other], false, |_| {}), Some(true));
+        assert_eq!(missile.at, (1., 3., 2.));
+        assert_eq!(missile.progress_samples(90_001, &[], false, |_| {}), Some(false));
     }
 
     #[test]
@@ -784,11 +1034,12 @@ mod tests {
         let seg = Segment {
             a: (0, 0),
             b: (2, 3),
+            depth_steps: 4,
             tick: 90_000,
             line,
         };
-        assert_eq!(seg.alpha(90_000), 255);
-        assert_eq!(seg.alpha(90_015), 15);
-        assert_eq!(seg.alpha(90_016), 0);
+        assert_eq!(seg.alpha(90_000), 239);
+        assert_eq!(seg.alpha(90_014), 15);
+        assert_eq!(seg.alpha(90_015), 0);
     }
 }

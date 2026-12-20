@@ -38,6 +38,37 @@ const FLASH_FRAME_SLOTS: u32 = 4;
 /// Q8 of maxAmount 0.5 — `rgb' = rgb + rgb*q8/256` (palette extraLight).
 const FLASH_Q8_ON: u8 = 128;
 
+/// Absolute world height is rounded separately from the ground plane.
+/// The seventh level is the first to need an extra scanline.
+pub(crate) fn height_pixels(z: f64) -> i32 {
+    (z * 0.143_503_600_826_600_85 + 0.5) as i32 + i32::from(z >= 7.0 * 104.0)
+}
+
+/// Lepton coordinates relative to the centre of cell (0, 0). Translate
+/// by the camera only after truncation, including west of the origin.
+pub(crate) fn project_leptons(x: f64, y: f64, z: f64) -> (i32, i32) {
+    (
+        ((x - y) * (30.0 / 256.0)) as i32,
+        ((x + y) * (15.0 / 256.0)) as i32 - height_pixels(z),
+    )
+}
+
+/// Body and contact shadow share a subcell, including the slope under
+/// the actor. Round the two absolute heights independently.
+pub(crate) fn infantry_projection(
+    land: &Terrain,
+    (x, y): (i32, i32),
+    deck: f64,
+    (dx, dy): (f64, f64),
+    height: u32,
+) -> ((i32, i32), i32) {
+    let floor = (f64::from(land.z_at(x, y)) + deck) * 104.0
+        + f64::from(land.rise(x, y, dx as i32, dy as i32));
+    let z = floor + f64::from(height);
+    let point = project_leptons(f64::from(x) * 256.0 + dx, f64::from(y) * 256.0 + dy, z);
+    (point, height_pixels(z) - height_pixels(floor))
+}
+
 /// A flight height is relative to the current surface or bridge deck.
 /// Keep the same projection as the projectile and beam paths.
 pub(crate) fn air_lift(height: u32) -> i32 {
@@ -57,6 +88,8 @@ pub struct Pose {
     pub frame: u32,
     /// Target-click body highlight in Q8 (`0` off, `128` = 0.5); never map-duration glow.
     pub flash_q8: u8,
+    /// Distance from the sprite footpoint to its contact shadow.
+    pub shadow_drop: i32,
     pub idle_ticks: u32,
     pub occupied: bool,
 }
@@ -281,17 +314,30 @@ impl Motion {
             } else {
                 None
             };
-            let (sx, sy) = match offsets {
-                Some(samples) => drive_to_screen(land, unit, samples, frac, cam, elev),
-                None => map_to_screen(land, mx, my, cam, elev),
+            let (sx, sy, shadow_drop) = if unit.kind == KIND_INFANTRY && unit.air_height != 0 {
+                let ([a, b], _) = offsets.unwrap_or(([(0, 0); 2], None));
+                let dx = lerp(f64::from(a.0), f64::from(b.0), frac);
+                let dy = lerp(f64::from(a.1), f64::from(b.1), frac);
+                let ((wx, wy), lift) = infantry_projection(
+                    land, (unit.x, unit.y), elev, (dx, dy), unit.air_height,
+                );
+                (wx - cam.0 + ORIGIN_X, wy - cam.1 + ORIGIN_Y, lift)
+            } else {
+                let (x, y) = match offsets {
+                    Some(samples) => drive_to_screen(land, unit, samples, frac, cam, elev),
+                    None => map_to_screen(land, mx, my, cam, elev),
+                };
+                let lift = air_lift(unit.air_height);
+                (x, y - lift, lift)
             };
             out.push(Pose {
                 id: unit.id,
                 x: sx + spot_offset.0,
-                y: sy + spot_offset.1 - air_lift(unit.air_height),
+                y: sy + spot_offset.1,
                 facing,
                 frame,
                 flash_q8,
+                shadow_drop,
                 idle_ticks,
                 occupied: unit.kind==2 && cargo.as_deref().is_some_and(|rows|
                     rows.binary_search_by_key(&unit.id, |r|r.carrier).is_ok()),
@@ -1663,6 +1709,23 @@ mod tests {
         let track = &motion.tracks[&1];
         assert_eq!(track.spot_offset(3, 0.0), (7, 3));
         assert_eq!(track.spot_offset(5, 0.0), (0, 7));
+    }
+
+    #[test]
+    fn airborne_infantry_use_absolute_height_and_truncate_before_camera_translation() {
+        let motion = Motion::default();
+        let land = crate::terrain::test_terrain_with_map(
+            16, 16, [0, 0, 14, 14], vec![(4, 5, 2, 0)],
+        );
+        let mut foot = infantry(1, 4, 5);
+        foot.air_height = 60;
+        let state = state_with(1, vec![foot]);
+        let pose = motion.sample_poses(
+            &state, &land, (0, 0), 0., |_, _, _| 0,
+            |_| Some(([(0, 1); 2], None)),
+        )[0];
+        assert_eq!((pose.x, pose.y), (ORIGIN_X - 30, ORIGIN_Y + 135 - 38));
+        assert_eq!(pose.y + pose.shadow_drop, ORIGIN_Y + 105);
     }
 
     #[test]

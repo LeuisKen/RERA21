@@ -1334,6 +1334,24 @@ mod tests {
     }
 
     #[test]
+    fn airborne_body_and_shadow_follow_the_subcell_on_a_slope() {
+        let mut land = test_terrain_with_map(12, 12, [0, 0, 12, 12], vec![(5, 5, 2, 0)]);
+        let i = land.by_cell[&(5, 5)];
+        land.cells[i].ramp = 17;
+        let ((x, y), drop) = crate::motion::infantry_projection(&land, (5, 5), 0., (0., 0.), 500);
+        assert_eq!((x, y), (0, 150 - 110));
+        assert_eq!((x, y + drop), (0, 150 - 37));
+        land.cells[i].ramp = 1;
+        for dx in [-95, 0, 100] {
+            let offset = (f64::from(dx), 0.);
+            let ((x, y), drop) = crate::motion::infantry_projection(&land, (5, 5), 0., offset, 500);
+            let floor = 208 + land.rise(5, 5, dx, 0);
+            let contact = crate::motion::project_leptons(1280. + offset.0, 1280., f64::from(floor));
+            assert_eq!((x, y + drop), contact);
+        }
+    }
+
+    #[test]
     fn slope_centres_pick_and_deck_projection_filters_the_front_bank() {
         let mut land = test_terrain_with_map(12, 12, [0,0,12,12], vec![
             (5, 5, 2, 0), (7, 7, 6, 0), (9, 6, 2, 0),

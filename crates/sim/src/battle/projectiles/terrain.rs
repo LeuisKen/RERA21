@@ -22,12 +22,10 @@ impl Battle {
         let t = self.units[ti];
         let (slot, weapon) = self.select_engage_weapon(ai, ti)?;
         let gun = self.agents[ai].ballistics[usize::from(slot)];
-        let range = |x, y| {
-            let dist = super::super::chebyshev(x, y, t.x, t.y);
-            super::super::weapon_in_range(weapon, dist)
-                && super::super::weapon_above_minimum(gun.minimum_256, dist)
-        };
-        if !gun.subject_to_cliffs || !range(a.x, a.y) || self.has_clear_shot(ai, ti, gun) {
+        if !gun.subject_to_cliffs
+            || !self.vehicle_reach(ai, ti).allows(weapon.range_256, gun.minimum_256, gun.style == 1)
+            || self.has_clear_shot(ai, ti, gun)
+        {
             return None;
         }
         let from = self.cell_index(a.x, a.y)?;
@@ -48,10 +46,14 @@ impl Battle {
             let Some(to) = self.cell_index(x, y) else {
                 continue;
             };
+            let cell = &grid.cells()[to];
+            let upper = deck && cell.has_bridge();
+            let origin = [x * 256, y * 256, cell.surface_z(upper, 0, 0)];
             if !self.cell_playable(x, y)
-                || !range(x, y)
+                || !self.vehicle_reach_from(ai, ti, origin)
+                    .allows(weapon.range_256, gun.minimum_256, gun.style == 1)
                 || !self.ground_edge_ok(from, to, self.agents[ai].mobility, a.id)
-                || !self.clear_from(x, y, deck && grid.cells()[to].has_bridge(), ti, gun)
+                || !self.clear_from(x, y, upper, ti, gun)
             {
                 continue;
             }
@@ -85,7 +87,7 @@ impl Battle {
             )
     }
 
-    fn clear_from(&self, ax: i32, ay: i32, deck: bool, ti: usize, gun: Ballistics) -> bool {
+    pub(in crate::battle) fn clear_from(&self, ax: i32, ay: i32, deck: bool, ti: usize, gun: Ballistics) -> bool {
         let Some(grid) = self.terrain_grid() else {
             return true;
         };

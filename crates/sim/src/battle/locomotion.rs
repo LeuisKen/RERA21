@@ -425,14 +425,9 @@ impl Battle {
         true
     }
 
-    /// Mirror this unit's crush profile into the ground-path crush_walls gate (auto sync).
-    pub fn sync_crush_path(&mut self, id: u32) -> bool {
-        let Some(i) = self.index_of(id) else {
-            return false;
-        };
-        let p = self.unit_crush_profile(i);
-        self.set_crush_walls(p.crush_walls || p.crusher);
-        true
+    pub(in crate::battle) fn can_break_wall(&self, ui: usize) -> bool {
+        let p = self.unit_crush_profile(ui);
+        (p.crusher || p.omni_crusher) && p.crush_walls
     }
 
     /// Read bound locomotor kind (`Foot` when missing).
@@ -603,9 +598,7 @@ impl Battle {
         let id = self.units[ui].id;
         let crush = self.unit_crush_profile(ui);
         if crush.crusher || crush.omni_crusher {
-            self.set_crush_walls(crush.crush_walls || crush.crusher);
             self.loco_crush_at(ui, to.0, to.1, self.unit_on_bridge(id));
-            self.set_crush_walls(false);
         }
         if self.units[ui].kind == KIND_INFANTRY {
             if from != to {
@@ -625,10 +618,7 @@ impl Battle {
         let speed = self.loco_speed_class(ui);
         let infantry = u.kind == KIND_INFANTRY;
         let on_bridge = self.agents[ui].motion.flags & FLAG_ON_BRIDGE != 0;
-        let crush = {
-            let p = self.unit_crush_profile(ui);
-            p.crush_walls || p.crusher
-        };
+        let crush = self.crush_walls() || self.can_break_wall(ui);
         grid.passable_speed(u.x, u.y, speed, infantry, on_bridge, crush)
     }
 
@@ -645,7 +635,7 @@ impl Battle {
                     from.height(m.from_bridge) > to.height(m.flags & FLAG_ON_BRIDGE != 0)
                 })
             });
-        let land = u32::from(self.raw_tile_speed(ui).min(1000));
+        let land = u32::from(self.raw_tile_speed(ui));
         // Stock grades are 1 uphill and 6/5 downhill. A zero product
         // substitutes half speed here only, never for path admission.
         let grade = if downhill { 6 } else { 5 };
@@ -653,8 +643,8 @@ impl Battle {
         let yellow = i64::from(self.ability_globals().condition_yellow_1000);
         let damaged = i64::from(u.hp) * 1000 <= i64::from(self.unit_max_hp(ui)) * yellow;
         let health = if damaged { 3 } else { 4 };
-        let pace = u32::from(speed) * terrain * health / (1000 * 5 * 4);
-        pace.clamp(1, u32::from(u16::MAX)) as u16
+        let pace = u64::from(speed) * u64::from(terrain) * health / (1000 * 5 * 4);
+        pace.clamp(1, u64::from(u16::MAX)) as u16
     }
 
     /// Terrain speed multiplier for movers whose zero-rate fallback uses
@@ -849,7 +839,7 @@ impl Battle {
                 doomed.push(t.id);
             }
         }
-        if !upper && (profile.crush_walls || profile.crusher) {
+        if !upper && self.can_break_wall(ui) {
             let _ = self.damage_terrain_wall(x, y, u16::MAX);
         }
         for id in doomed {
@@ -877,7 +867,23 @@ impl Battle {
         }
     }
 
-    fn loco_speed_class(&self, ui: usize) -> SpeedClass {
+    /// Bind the optional movement type independently of obstacle crushing.
+    pub fn configure_speed_class(&mut self, id: u32, class: Option<SpeedClass>) -> bool {
+        let Some(i) = self.index_of(id) else { return false };
+        if self.units[i].hp <= 0 {
+            return false;
+        }
+        self.agents[i].speed_class = class;
+        true
+    }
+
+    pub(in crate::battle) fn loco_speed_class(&self, ui: usize) -> SpeedClass {
+        if let Some(class) = self.agents[ui].speed_class {
+            return class;
+        }
+        if self.agents[ui].mobility == super::super::MOBILITY_AMPHIBIOUS {
+            return SpeedClass::Amphibious;
+        }
         match LocomotorKind::from_u8(self.agents[ui].motion.kind) {
             LocomotorKind::Foot | LocomotorKind::Chrono => SpeedClass::Foot,
             LocomotorKind::Hover => SpeedClass::Hover,

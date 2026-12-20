@@ -89,6 +89,24 @@ impl Battle {
         self.projectiles.infantry_blast_ticks = ticks;
     }
 
+    /// Single-player only. A network client's click marker must never
+    /// participate in the synchronized projectile visit order.
+    pub fn set_local_move_flash_ticks(&mut self, ticks: u32) {
+        if self.tick == 0 {
+            self.projectiles.local_move_flash_ticks = ticks;
+        }
+    }
+
+    /// A successful player move creates one effect at command acceptance,
+    /// between combat passes. Its first image is already current before
+    /// the next object visit. AI path changes do not create click effects.
+    pub fn note_player_move_flash(&mut self) {
+        let ticks = self.projectiles.local_move_flash_ticks;
+        if ticks != 0 {
+            self.insert_animation(ticks, 1);
+        }
+    }
+
     pub fn impact_age(&self, id: u64) -> Option<u32> {
         let rows = &self.projectiles.animations;
         if let Ok(i) = rows.binary_search_by_key(&id, |row| row.id) {
@@ -118,13 +136,17 @@ impl Battle {
 
     /// A named effect with no image still has an initial logical visit.
     pub(super) fn queue_animation(&mut self, duration: u32) -> u64 {
+        self.insert_animation(duration, 0)
+    }
+
+    fn insert_animation(&mut self, duration: u32, visits: u32) -> u64 {
         let p = &mut self.projectiles;
         p.animation_id += 1;
         p.animations.push(Animation {
             before: p.flights.len(),
             id: p.animation_id,
             duration,
-            visits: 0,
+            visits,
             deferred: false,
         });
         p.animation_id

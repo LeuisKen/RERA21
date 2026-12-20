@@ -16,6 +16,7 @@ mod clusters;
 pub use animation::ImpactTiming;
 mod arc;
 mod guidance;
+mod lead;
 mod terrain;
 pub(super) use guidance::{bearing as mount_bearing, phase_wave, SCALE as WAVE_SCALE};
 pub use guidance::MissileSample;
@@ -142,6 +143,8 @@ impl RoundHold {
 /// In-flight and per-tick impact / hit buffers. Scratch vecs are reused across detonations.
 #[derive(Default)]
 pub(super) struct Projectiles {
+    /// Only vehicles with an active stride or turn need a pre-movement pose.
+    drive_targets: Vec<lead::DriveTarget>,
     bridge_strength: Option<u16>,
     jitter_rearm: bool,
     burst_tails: BTreeMap<u32, BurstTail>,
@@ -149,6 +152,7 @@ pub(super) struct Projectiles {
     holds: Vec<RoundHold>,
     timings: Vec<ImpactTiming>,
     muzzle_ticks: Vec<alloc::boxed::Box<[Option<u32>]>>,
+    local_move_flash_ticks: u32,
     pub(super) infantry_blast_ticks: u32,
     animations: Vec<animation::Animation>,
     animation_id: u64,
@@ -694,12 +698,22 @@ impl Battle {
         }
 
         let mut effect = effect;
+        let mut travelling = None;
         let flight = if style == 1 && ballistics.launch_ticks == 0 && ballistics.gravity > 0 {
             let (flight, step) = if let Some(position) = scattered {
                 let base = self.missile_target(Some(ai), 0, 0);
                 let offset = ballistics.mount.offset(yaw32, hull_yaw32);
                 let delta = |i: usize| i64::from(position[i]) - i64::from(base[i]) - i64::from(offset[i]);
                 arc::solve(delta(0), delta(1), delta(2), i64::from(ballistics.gravity))
+            } else if !impact.inaccurate && collision != ImpactCollision::Wall
+                && let Some((shell, estimate, [x, y])) =
+                    self.drive_launch(ai, ti, ballistics, yaw32, hull_yaw32)
+            {
+                // Intercept alters the velocity, never the saved target cell.
+                flight_aim_x = x;
+                flight_aim_y = y;
+                travelling = Some(shell);
+                (estimate, shell.step)
             } else {
                 self.launch_arc(
                     ai, ti, (flight_aim_x, flight_aim_y), ballistics.mount,
@@ -727,7 +741,10 @@ impl Battle {
         self.shot_buf[index].effect = effect;
         if delayed && style == 1 {
             let tracer = &mut self.shot_buf[index];
-            if (tracer.tx, tracer.ty) != (flight_aim_x, flight_aim_y) {
+            if travelling.is_some() {
+                tracer.tx = flight_aim_x;
+                tracer.ty = flight_aim_y;
+            } else if (tracer.tx, tracer.ty) != (flight_aim_x, flight_aim_y) {
                 tracer.effect.contact = ShotContact::Redirected {
                     intended_x: tracer.tx,
                     intended_y: tracer.ty,
@@ -754,11 +771,16 @@ impl Battle {
             self.shot_buf[index].yaw32 = bearing;
             missile
         });
-        let shell = effect.arc.and_then(|step| {
+        let shell = if let Some(shell) = travelling {
+            self.shot_buf[index].effect.projectile_position = Some(shell.position);
+            Some(shell)
+        } else if let Some(step) = effect.arc {
             let position = self.shell_origin(ai, ballistics.mount, yaw32, hull_yaw32);
             self.shot_buf[index].effect.projectile_position = Some(position);
-            (!self.field_bridge_pieces().is_empty()).then_some(arc::Shell { position, step })
-        });
+            (!self.field_bridge_pieces().is_empty()).then_some(arc::Shell { position, step, lead: None })
+        } else {
+            None
+        };
         if !delayed && ballistics.burst > 1 && ballistics.mount.flh[1] != 0 {
             // Invisible rounds have no in-flight sample. Their muzzle
             // flashes still need the launch socket of this particular shot.
@@ -1349,7 +1371,7 @@ impl Battle {
             self.collect_spread_candidates(&flight, impact_x, impact_y);
             // During a stride the reserved cell can be one cell ahead of the
             // target. A confirmed physical contact still receives full damage.
-            if flight.missile.is_some() && homing_alive {
+            if homing_alive && (flight.missile.is_some() || flight.live_shell()) {
                 self.projectiles.candidates.push((flight.to_id, 0));
             }
             // Multi-cell footprints can push the same id from several cells;
@@ -1472,15 +1494,17 @@ impl Battle {
     }
 
     fn impact_cell(&self, flight: &Flight) -> (i32, i32, bool) {
-        if let Some(missile) = &flight.missile {
-            let [mx, my, _] = missile.position;
+        if let Some(position) = flight.missile.map(|m| m.position)
+            .or_else(|| flight.contact_point.filter(|_| flight.live_shell()))
+        {
+            let [mx, my, _] = position;
             let x = mx.saturating_add(128).div_euclid(256);
             let y = my.saturating_add(128).div_euclid(256);
             // A lost lock or an obstacle cannot teleport the explosion
             // to a target which has moved beyond the contact cell.
             let hit = self.index_of(flight.to_id).is_some_and(|i| {
                 self.units[i].hp > 0
-                    && self.missile_target(Some(i), x, y) == missile.position
+                    && self.missile_target(Some(i), x, y) == position
             });
             return (x, y, hit);
         }
@@ -1510,6 +1534,7 @@ impl Battle {
             return None;
         }
         match flight.style {
+            1 if flight.live_shell() => return homing_alive.then_some((flight.to_id, 0)),
             1 => {
                 // Arc: no phantom hit if the target left the aimed cell.
                 if !self.unit_covers_cell(ti, flight.aim_x, flight.aim_y) {
@@ -2210,6 +2235,114 @@ mod tests {
 
     fn ai(b: &Battle, id: u32) -> usize {
         b.index_of(id).unwrap()
+    }
+
+    fn crossing_vehicle(shooter: u32, mover: u32) -> Battle {
+        let target = u(mover, SIDE_PLAYER, KIND_TANK, 1, 2);
+        let mut b = Battle::new(
+            10, 8, vec![target, u(shooter, SIDE_ENEMY, KIND_TANK, 3, 5)], open_map(10, 8),
+        );
+        assert!(b.configure(mover, UnitSpec { max_hp: target.hp, speed: 6, ..unarmed() }));
+        assert!(b.configure(shooter, gunner(35, 60)));
+        for id in [mover, shooter] {
+            assert!(b.configure_motion(id, 65));
+            assert!(b.configure_locomotor(id, crate::battle::LocomotorKind::Drive));
+            assert!(b.configure_drive_accel(id, false, 30));
+        }
+        assert!(b.configure_body_turn(mover, 5 * 45));
+        assert!(b.seed_body_yaw(mover, 64));
+        let mut gun = arc_burst(1, [0; 7]);
+        gun.mount.flh = [0, 0, 100];
+        gun.gravity = 6;
+        assert!(b.configure_ballistics(shooter, gun, Ballistics::default()));
+        let firer = ai(&b, shooter);
+        b.agents[firer].sleeping = true;
+        b.move_to(&[mover], 8, 2);
+        b.tick();
+        b
+    }
+
+    #[test]
+    fn earlier_shooter_sees_the_prior_drive_but_later_shooter_sees_this_tick() {
+        for (shooter, mover) in [(1, 2), (2, 1)] {
+            let mut b = crossing_vehicle(shooter, mover);
+            let (from, to) = (ai(&b, shooter), ai(&b, mover));
+            let prior = b.surface_position_at(to).0;
+            b.tick_cooldowns();
+            let current = b.surface_position_at(to).0;
+            assert_ne!(prior, current);
+            assert_eq!(b.fire_target_position(from, to), if from < to { prior } else { current });
+            b.finish_drive_aim();
+            assert_eq!(b.fire_target_position(from, to), current);
+        }
+    }
+
+    fn shoot_across_track() -> Battle {
+        let mut b = crossing_vehicle(2, 1);
+        let tick = b.tick;
+        b.shot_buf.push(Shot {
+            from: 2, to: 1, tick, x: 3, y: 5, tx: 2, ty: 2,
+            flight: 0, style: 0, anim: [0; 16], slot: 0, yaw32: 0, hull_yaw32: 0,
+            beam: None, effect: Default::default(),
+        });
+        assert!(b.fire_shot(0, 1, 0));
+        b
+    }
+
+    #[test]
+    fn live_shell_lands_on_the_crossing_vehicle_after_it_leaves_the_aim_cell() {
+        let mut b = shoot_across_track();
+        let health = hp(&b, 1);
+        let shot = b.shots()[0];
+        assert_eq!((shot.tx, shot.ty), (1, 2));
+        assert_eq!(shot.effect.arc, Some([-29, -72, 22, 6]));
+        assert_eq!(b.missile_samples().next().unwrap().position, [739, 1208, 116]);
+        for _ in 0..8 {
+            b.tick();
+            assert!(b.impacts().is_empty());
+            assert_eq!(hp(&b, 1), health);
+        }
+        b.tick();
+        assert_eq!(b.missile_samples().count(), 0);
+        let hit = b.impacts()[0];
+        assert_eq!(hit.flight, 9);
+        assert_eq!((hit.tx, hit.ty), (2, 2));
+        assert_eq!(hit.effect.projectile_position, Some(b.surface_position_at(0).0));
+        assert_eq!(hp(&b, 1), health - 35);
+    }
+
+    #[test]
+    fn missed_shell_keeps_flying_beyond_the_estimate_until_ground_contact() {
+        let mut b = shoot_across_track();
+        let mut grid = crate::map::terrain::Grid::default();
+        grid.resize(10, 8);
+        for x in 0..10 {
+            for y in 0..8 {
+                grid.get_mut(x, y).unwrap().z = 2;
+            }
+        }
+        assert!(b.bind_terrain(grid));
+        let mut flight = b.projectiles.flights[0];
+        let mut shell = flight.shell.unwrap();
+        shell.position = [874, 1174, 308];
+        shell.step = [61, -41, 42, 6];
+        shell.lead.as_mut().unwrap().fractional_z = true;
+        flight.shell = Some(shell);
+        flight.aim_x = 6;
+        flight.aim_y = 2;
+        flight.to_id = 0;
+        flight.due_tick = b.tick;
+        for n in 1..=21 {
+            assert_eq!(b.guide_missile(&mut flight), guidance::Course::Flying, "{n}");
+            if n == 19 {
+                assert_eq!(flight.shell.unwrap().position, [2033, 395, -33]);
+            }
+            b.tick += 1;
+        }
+        assert_eq!(b.guide_missile(&mut flight), guidance::Course::Impact);
+        assert_eq!(flight.contact_point, Some([2216, 272, 208]));
+        assert_eq!(flight.flight, 21);
+        assert_eq!(b.direct_victim(&flight, 9, 1, false), None);
     }
 
     #[test]

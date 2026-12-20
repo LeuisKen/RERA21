@@ -1,0 +1,243 @@
+//! A gun leads the current drive heading once. Its shell then travels
+//! ballistically, with a fixed launch cell and a live contact test.
+use super::super::turret::DriveTurn;
+use super::{Ballistics, Battle, Flight, ImpactCollision, arc, guidance, scatter};
+
+#[derive(Clone, Copy)]
+pub(super) struct DriveTarget {
+    id: u32,
+    position: [i32; 3],
+    heading: u16,
+    pace: u16,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Travel {
+    pub launched: u32,
+    pub fractional_z: bool,
+}
+
+impl Flight {
+    pub(super) fn live_shell(&self) -> bool {
+        self.shell.is_some_and(|s| s.lead.is_some())
+    }
+}
+
+impl Battle {
+    fn drive_target(&self, i: usize) -> Option<DriveTarget> {
+        let a = &self.agents[i];
+        let pivot = a.body.and_then(|b| b.drive_heading());
+        if (a.move_cooldown == 0 && pivot.is_none()) || !self.is_ground_drive(i) {
+            return None;
+        }
+        let heading = pivot.or_else(|| {
+            let yaw = a.body.map(|b| b.yaw32).or_else(|| a.turret.map(|t| t.body_yaw32))?;
+            Some(DriveTurn::heading(yaw))
+        })?;
+        let m = &a.motion;
+        let pace = if m.track_clock {
+            m.pace
+        } else {
+            // Inertial movement stores the applied type speed, before
+            // conversion to leptons. A fixed track already stores leptons.
+            (m.pace.min(100) * 256 / 100).min(255)
+        };
+        Some(DriveTarget {
+            id: self.units[i].id,
+            position: self.surface_position_at(i).0,
+            heading,
+            pace,
+        })
+    }
+
+    pub(in crate::battle) fn remember_drive_target(&mut self, i: usize) {
+        if let Some(target) = self.drive_target(i) {
+            self.projectiles.drive_targets.push(target);
+        }
+    }
+
+    pub(in crate::battle) fn finish_drive_aim(&mut self) {
+        self.projectiles.drive_targets.clear();
+    }
+
+    // The movement and combat passes are batched, but the earlier actor
+    // sees a later vehicle before it has spent this tick's drive budget.
+    fn visible_drive(&self, ai: usize, ti: usize) -> Option<DriveTarget> {
+        if ai >= ti {
+            return self.drive_target(ti);
+        }
+        let prior = &self.projectiles.drive_targets;
+        let index = prior.binary_search_by_key(&self.units[ti].id, |p| p.id).ok()?;
+        Some(prior[index])
+    }
+
+    pub(in crate::battle) fn fire_target_position(&self, ai: usize, ti: usize) -> [i32; 3] {
+        self.visible_drive(ai, ti)
+            .map_or_else(|| self.missile_target(Some(ti), 0, 0), |p| p.position)
+    }
+
+    pub(super) fn drive_launch(
+        &self,
+        ai: usize,
+        ti: usize,
+        gun: Ballistics,
+        yaw: u16,
+        hull: u16,
+    ) -> Option<(arc::Shell, u16, [i32; 2])> {
+        if gun.turn != 0 || !self.is_ground_drive(ai) || !self.is_ground_drive(ti) {
+            return None;
+        }
+        let target = self.visible_drive(ai, ti)?;
+        let speed = if target.pace == 0 {
+            // Pivoting between strides resets the track budget, but does
+            // not cancel the drive or change the vehicle's rated speed.
+            let base = (self.agents[ti].spec?.speed.min(100) * 256 / 100).min(255);
+            Self::scale_u16_q16(base, self.veteran_speed_q16(target.id))
+        } else {
+            target.pace
+        };
+        let centre = self.surface_position_at(ai).0;
+        let origin = self.shell_origin(ai, gun.mount, yaw, hull);
+        let (ticks, step, fractional_z) = launch(
+            centre, origin, target.position, target.heading, speed, gun.gravity,
+        );
+        (step[3] > 0).then_some((
+            arc::Shell {
+                position: origin,
+                step,
+                lead: Some(Travel { launched: self.tick, fractional_z }),
+            },
+            ticks.max(1),
+            cell(target.position),
+        ))
+    }
+
+    /// The stored aim, the tracked object and the local surface are three
+    /// different contact tests. Do not steer the shell after launch.
+    pub(super) fn visit_drive_shell(
+        &self,
+        flight: &mut Flight,
+        before: arc::Shell,
+        travel: Travel,
+        crossing: Option<ImpactCollision>,
+    ) -> guidance::Course {
+        let shell = flight.shell.expect("integrated shell");
+        let [x, y] = cell(shell.position);
+        let mut point = shell.position;
+        if let Some(side) = crossing {
+            flight.collision = side;
+        } else {
+            if !self.in_bounds(x, y) {
+                return guidance::Course::Expired;
+            }
+            let ground = |p: [i32; 3]| {
+                let [cx, cy] = cell(p);
+                self.terrain_grid().and_then(|grid| grid.get(cx, cy)).map_or(0, |tile| {
+                    tile.surface_z(false, p[0] - cx * 256, p[1] - cy * 256)
+                })
+            };
+            let floor = ground(point);
+            let target = self.index_of(flight.to_id)
+                .filter(|&i| self.units[i].hp > 0)
+                .map(|i| self.missile_target(Some(i), x, y));
+            let near = (x, y) == (flight.aim_x, flight.aim_y)
+                && before.position[2] - ground(before.position) < 2 * 104;
+            if near {
+                point[2] = point[2].max(floor);
+                if let Some(target) = target.filter(|&p| close_to_aim(point, p, before.step)) {
+                    point = target;
+                }
+            } else if let Some(target) = target.filter(|&p| {
+                cell(p) == [x, y] && scatter::distance(point, p) < 128
+            }) {
+                point = target;
+            } else if point[2] <= floor - 4 * 104 {
+                // Passing through the target plane alone does not detonate
+                // a missed round. Keep flying to the ground penetration test.
+                point[2] = floor;
+                flight.collision = ImpactCollision::Ground;
+            } else {
+                return guidance::Course::Flying;
+            }
+        }
+        flight.contact_point = Some(point);
+        [flight.aim_x, flight.aim_y] = cell(point);
+        flight.flight = self.tick.saturating_sub(travel.launched).min(u32::from(u16::MAX)) as u16;
+        guidance::Course::Impact
+    }
+}
+
+fn close_to_aim(mut point: [i32; 3], target: [i32; 3], step: [i32; 4]) -> bool {
+    // The near-cell test evaluates the midpoint in height, then divides
+    // the integer distance by three before checking two velocity steps.
+    point[2] = ((i64::from(point[2]) + i64::from(target[2])) / 2) as i32;
+    let distance = u64::from(scatter::distance(point, target)) / 3;
+    let speed_squared: u64 = step[..3].iter().map(|v| u64::from(v.unsigned_abs()).pow(2)).sum();
+    distance <= 128 || distance * distance <= speed_squared.saturating_mul(4)
+}
+
+fn cell([x, y, _]: [i32; 3]) -> [i32; 2] {
+    [x, y].map(|n| n.saturating_add(128).div_euclid(256))
+}
+
+fn launch(
+    centre: [i32; 3],
+    origin: [i32; 3],
+    target: [i32; 3],
+    heading: u16,
+    pace: u16,
+    gravity: u16,
+) -> (u16, [i32; 4], bool) {
+    let g = i64::from(gravity);
+    let delta = |from: [i32; 3]| -> [i64; 3] {
+        core::array::from_fn(|i| i64::from(target[i]) - i64::from(from[i]))
+    };
+    // Time to intercept uses the two objects' centres and 90% of the
+    // nominal speed at that range. The muzzle speed is a separate query
+    // against the unshifted horizontal range, even for a turning target.
+    let range = guidance::length(delta(centre));
+    let lead = (range * i64::from(pace) * 10)
+        .checked_div(9 * arc::muzzle_speed(range, g))
+        .unwrap_or(0);
+    let [dx, dy, dz] = delta(origin);
+    let speed = arc::muzzle_speed(guidance::length([dx, dy, 0]), g);
+    let (sin, cos) = guidance::wave(heading as i16);
+    let project = |component: i64| (component * lead).div_euclid(guidance::SCALE);
+    let dx = dx + project(cos);
+    let dy = dy + project(-sin);
+    arc::trajectory(dx, dy, dz, g, guidance::length([dx, dy, 0]), speed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn launch_uses_hull_heading_and_both_ranges_before_the_first_gravity_step() {
+        // All coordinates are relative to the firer. The first vehicle is
+        // turning in place; the second follows a bend. The straight tracks
+        // differ only in target position, track speed and socket rotation.
+        for (origin, target, heading, pace, first_step) in [
+            ([138, -57, 100], [1024, -512, 0], 38_230, 15, [77, -27, 14]),
+            ([138, 57, 100], [1000, 532, 0], 32_000, 15, [59, 45, 31]),
+            ([-57, -138, 100], [-150, -768, 0], 16_384, 15, [8, -64, 13]),
+            ([-106, -105, 100], [-556, -768, 0], 16_384, 15, [-27, -68, 13]),
+            ([106, -106, 100], [881, -768, 0], 16_384, 15, [61, -41, 36]),
+            ([106, -106, 100], [834, -768, 0], 16_384, 15, [60, -42, 34]),
+            ([-106, -105, 100], [-674, -768, 0], 16_384, 10, [-42, -64, 15]),
+            ([57, -138, 100], [284, -768, 0], 16_384, 10, [31, -57, 18]),
+        ] {
+            let (_, [vx, vy, vz, gravity], _) = launch([0; 3], origin, target, heading, pace, 6);
+            assert_eq!([vx, vy, vz - gravity], first_step, "{target:?}");
+        }
+    }
+
+    #[test]
+    fn near_cell_snap_uses_half_height_and_the_larger_velocity_gate() {
+        let step = [80, 0, 0, 6];
+        assert!(close_to_aim([0, 0, 964], [0; 3], step));
+        assert!(!close_to_aim([0, 0, 966], [0; 3], step));
+        assert!(close_to_aim([386, 0, 0], [0; 3], [0; 4]));
+        assert!(!close_to_aim([387, 0, 0], [0; 3], [0; 4]));
+    }
+}

@@ -233,6 +233,21 @@ fn paint_at(
     (x, y): (i32, i32),
     surface: Option<(FrameLight<'_>, (i32, i32, u8))>,
 ) {
+    paint_frame(drawn, clip, id, frame, (x, y), |image, left, top| {
+        let gain = surface.filter(|_| !clip.full_light)
+            .map_or(4096, |(light, cell)| light.animation_gain(cell));
+        canvas.blit_animation(image, left, top, gain);
+    });
+}
+
+fn paint_frame(
+    drawn: &mut Option<Vec<Drawn>>,
+    clip: &Rc<Clip>,
+    id: u32,
+    frame: usize,
+    (x, y): (i32, i32),
+    draw: impl FnOnce(&Image, i32, i32),
+) {
     let Some(slot) = clip.frames.get(frame) else {
         return;
     };
@@ -253,9 +268,7 @@ fn paint_at(
     {
         return;
     }
-    let gain = surface.filter(|_| !clip.full_light)
-        .map_or(4096, |(light, cell)| light.animation_gain(cell));
-    canvas.blit_animation(&cel.image, left, top, gain);
+    draw(&cel.image, left, top);
     let Some(drawn) = drawn else { return };
     drawn.push(Drawn {
         id,
@@ -500,7 +513,7 @@ impl Art {
         self.paint_impacts(c, cam, now, light);
         let fx = &mut self.effects;
         fx.falling
-            .retain_mut(|loss| loss.paint(c, &mut fx.drawn, land, cam, now));
+            .retain_mut(|loss| loss.paint(c, &mut fx.drawn, land, cam, now, light));
         fx.active
             .retain(|p| p.paint(c, &mut fx.drawn, land, cam, now, light));
     }

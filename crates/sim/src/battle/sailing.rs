@@ -43,8 +43,8 @@ enum Phase {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Sailing {
-    throttle: u32,
-    limit: u32,
+    throttle: u64,
+    limit: u64,
     balance: i32,
     distance: u16,
     sample: u8,
@@ -76,13 +76,13 @@ impl Sailing {
     }
 
     fn advance(&mut self, rules: ShipRules, base: u16, top: u16, slow: bool, diagonal: bool) {
-        let braking = rules.braking.saturating_mul(u32::from(base));
+        let braking = u64::from(rules.braking) * u64::from(base);
         self.throttle = if !rules.accelerates {
             self.limit
         } else if slow {
-            self.throttle.saturating_sub(braking).max(MIN_APPROACH)
+            self.throttle.saturating_sub(braking).max(u64::from(MIN_APPROACH).min(self.limit))
         } else if self.throttle < self.limit {
-            (self.throttle + rules.acceleration).min(self.limit)
+            (self.throttle + u64::from(rules.acceleration)).min(self.limit)
         } else {
             self.throttle.saturating_sub(braking).max(self.limit)
         };
@@ -90,7 +90,7 @@ impl Sailing {
         // movement budget on the same tick.
         if self.phase != Phase::Handoff {
             self.balance = self.balance.saturating_add(
-                (u64::from(top) * u64::from(self.throttle) / u64::from(FULL)) as i32,
+                (u64::from(top) * self.throttle / u64::from(FULL)) as i32,
             );
         }
         self.phase = Phase::Crossing;
@@ -174,8 +174,8 @@ impl Battle {
         let mut sail = self.agents[i].motion.sail;
         sail.sample = 0;
         sail.distance = 0;
-        let permille = self.drive_track_pace(i, 1000).min(1000);
-        sail.limit = (u64::from(permille) * u64::from(FULL) / 1000) as u32;
+        let permille = self.drive_track_pace(i, 1000);
+        sail.limit = u64::from(permille) * u64::from(FULL) / 1000;
         let sail = self.ship_tick(i, sail);
         let m = &mut self.agents[i].motion;
         m.sail = sail;
@@ -296,7 +296,7 @@ mod tests {
 
     #[test]
     fn diagonal_midpoint_stays_on_departure_side_and_final_payment_can_leave_debt() {
-        let mut s = Sailing { phase: Phase::Crossing, limit: FULL, ..Sailing::default() };
+        let mut s = Sailing { phase: Phase::Crossing, limit: u64::from(FULL), ..Sailing::default() };
         let fixed = ShipRules::new(false, 0, 0, 0);
         s.advance(fixed, 15, 16 * 7 + 1, false, true);
         assert_eq!(s.distance, 128);

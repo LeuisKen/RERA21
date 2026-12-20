@@ -2,7 +2,10 @@
 //! planned bend share a track. Replacing the order cannot reshape it.
 use super::{Battle, Order, turret::yaw32_from_delta};
 
+mod curves;
+
 type Step = (i8, i8);
+type Offset = (i16, i16);
 
 /// Interpolation moves the hull between track points. Its floor changes
 /// only when a point has been crossed.
@@ -15,6 +18,25 @@ struct TravelSample {
 impl TravelSample {
     fn at(offset: (i16, i16)) -> Self {
         Self { offset, contact: offset }
+    }
+
+    fn between(contact: Offset, next: Offset, remainder: i16) -> Self {
+        let offset = (
+            contact.0 + (next.0 - contact.0) * remainder / 7,
+            contact.1 + (next.1 - contact.1) * remainder / 7,
+        );
+        // A diagonal may straddle two cell boundaries. Integer interpolation
+        // must not place a vehicle in a third cell that neither endpoint owns.
+        let cell = |(x, y): Offset| ((x + 128).div_euclid(256), (y + 128).div_euclid(256));
+        let here = cell(offset);
+        let offset = if here == cell(contact) || here == cell(next) {
+            offset
+        } else if remainder > 3 {
+            next
+        } else {
+            contact
+        };
+        Self { offset, contact }
     }
 }
 
@@ -31,6 +53,8 @@ pub(super) struct Track {
     // Budget before the first sample of this leg. A negative value is debt.
     start: i16,
     speed: u16,
+    // Only a leg admitted at this deadline shares the terminal payment.
+    pub(super) handoff_tick: u32,
     bend: Option<Bend>,
 }
 
@@ -82,23 +106,8 @@ impl Bend {
         let i = (budget - 1).max(0) / 7 - 1;
         // Steering changes on a paid sample. The axial right-angle turn
         // eases in and out, while mixed and diagonal turns have constant ROT.
-        let angle = if p.samples == 39 {
-            let points = [
-                (5, 0),
-                (11, 5),
-                (14, 16),
-                (18, 32),
-                (22, 47),
-                (26, 60),
-                (29, 64),
-            ];
-            points
-                .windows(2)
-                .find_map(|pair| {
-                    let [(a, u), (b, v)] = [pair[0], pair[1]];
-                    (i <= b).then(|| u + ((v - u) * (i - a).max(0) + (b - a) / 2) / (b - a))
-                })
-                .unwrap_or(64)
+        let angle = if !diagonal(self.entry) && !diagonal(self.exit) {
+            curves::axial_steering(i + 1)
         } else {
             let len = p.end - p.start;
             ((i - p.start).clamp(0, len) * p.arc + len / 2) / len
@@ -109,23 +118,13 @@ impl Bend {
         (i32::from(initial) - i32::from(sense) * angle * 45).rem_euclid(11520) as u16
     }
 
-    fn offset(self, budget: i32) -> (i16, i16) {
-        // Integrate the incoming and outgoing tangents over the steering
-        // interval. Both legs sample the same curve across the cell handoff.
-        let p = self.profile();
-        let (a, b, end) = ((p.start + 1) * 7, (p.end + 1) * 7, p.samples * 7);
-        let t = budget.clamp(0, end);
-        let ramp = (t - a).clamp(0, b - a);
-        let out = ramp * ramp + 2 * (b - a) * (t - b).max(0);
-        let incoming = 2 * t * (b - a) - out;
-        let normalize = |area, width| (area * 256 + width / 2) / width;
-        let u = normalize(incoming, (b - a) * (a + b)) - 256;
-        let v = normalize(out, (b - a) * (2 * end - a - b)) - if self.second { 256 } else { 0 };
-        let axis = |i, j| (i32::from(i) * u + i32::from(j) * v) as i16;
-        (
-            axis(self.entry.0, self.exit.0),
-            axis(self.entry.1, self.exit.1),
-        )
+    fn sample(self, paid: i32, remainder: i16) -> TravelSample {
+        let last = self.profile().samples;
+        let contact = self.point(paid.min(last));
+        if paid + 1 >= last {
+            return TravelSample::at(contact);
+        }
+        TravelSample::between(contact, self.point(paid + 1), remainder)
     }
 }
 
@@ -152,24 +151,27 @@ impl Track {
 
     fn sample(self, step: Step, elapsed: u16) -> TravelSample {
         let amount = self.budget(elapsed).max(0);
-        if let Some(bend) = self.bend {
-            return TravelSample::at(bend.offset(amount));
-        }
-        let spacing = if diagonal(step) { 8 } else { 11 };
         // Spending the next seven units requires a strictly positive balance
         // afterwards. Hold the last point until the cell transition is paid.
         let points = (amount - 1).max(0) / 7;
-        let paid = (points * spacing).min(256);
-        let remainder = amount - points * 7;
-        let distance = if paid + spacing < 256 {
-            paid + remainder * spacing / 7
-        } else {
-            paid
-        };
+        let remainder = (amount - points * 7) as i16;
+        if let Some(bend) = self.bend {
+            return bend.sample(points, remainder);
+        }
         let project = |progress: i32| {
             let behind = (progress - 256) as i16;
             (i16::from(step.0) * behind, i16::from(step.1) * behind)
         };
+        if diagonal(step) {
+            let contact = project(curves::diagonal_run(points.min(32)));
+            return if points < 31 {
+                TravelSample::between(contact, project(curves::diagonal_run(points + 1)), remainder)
+            } else {
+                TravelSample::at(contact)
+            };
+        }
+        let paid = (points * 11).min(256);
+        let distance = if paid + 11 < 256 { paid + i32::from(remainder) * 11 / 7 } else { paid };
         TravelSample { offset: project(distance), contact: project(paid) }
     }
 
@@ -184,7 +186,10 @@ impl Track {
 
 impl Battle {
     pub(super) fn admit_drive_bend(&mut self, ui: usize, at: (i32, i32)) {
-        if !self.fixed_ground_drive(ui) || !matches!(self.agents[ui].order, Order::Move { .. }) {
+        if !self.fixed_ground_drive(ui)
+            || !(matches!(self.agents[ui].order, Order::Move { .. })
+                || (self.timed_ground_hunter(ui) && self.agents[ui].hunt_goal.is_some()))
+        {
             return;
         }
         let Some(next) = self.following_ground_step() else {
@@ -512,5 +517,50 @@ mod tests {
             );
             assert_eq!(track.sample(exit, last).offset, (0, 0));
         }
+    }
+
+    #[test]
+    fn bend_motion_and_contact_follow_the_paid_intervals_through_reflections() {
+        for (entry, exit, elapsed, visible, contact, yaw) in [
+            ((0, -1), (1, -1), 9, (22, -228), (19, -220), 9),
+            ((0, -1), (1, 0), 9, (77, -212), (70, -208), 39),
+            ((1, -1), (1, 1), 12, (236, -211), (235, -211), 56),
+            ((1, -1), (1, 0), 1, (11, -11), (8, -8), 32),
+            ((1, -1), (1, 0), 12, (228, -207), (227, -206), 48),
+            ((1, -1), (1, 0), 19, (396, -256), (395, -256), 64),
+        ] {
+            for sign in [-1i8, 1] {
+                let bend = Bend {
+                    entry: (sign * entry.0, entry.1),
+                    exit: (sign * exit.0, exit.1),
+                    entry_on_bridge: false,
+                    second: false,
+                };
+                let track = Track { speed: 17, bend: Some(bend), ..Default::default() };
+                let sample = track.sample(bend.entry, elapsed);
+                let project = |(x, y): Offset| {
+                    (i16::from(sign) * (x - 256 * i16::from(entry.0)), y - 256 * i16::from(entry.1))
+                };
+                assert_eq!(sample.offset, project(visible));
+                assert_eq!(sample.contact, project(contact));
+                assert_eq!(bend.yaw(track.budget(elapsed)), (-i32::from(sign) * yaw * 45).rem_euclid(11520) as u16);
+            }
+        }
+    }
+
+    #[test]
+    fn diagonal_interpolation_cannot_graze_a_third_cell() {
+        let bend = Bend {
+            entry: (1, 1),
+            exit: (-1, 1),
+            entry_on_bridge: false,
+            second: true,
+        };
+        // Both axes cross a boundary, but rounding to the corner would
+        // put the hull in a cell outside this diagonal.
+        let sample = bend.sample(46, 1);
+        assert_eq!(sample.contact, (129, -129));
+        assert_eq!(sample.offset, sample.contact);
+        assert_eq!(bend.sample(46, 4).offset, (124, -124));
     }
 }

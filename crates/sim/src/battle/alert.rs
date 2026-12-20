@@ -1,11 +1,65 @@
 //! Campaign sleep / wake / hunt: hold fire, resume, and staggered map-wide seek.
 
 use super::{Battle, KIND_BASE, Order, SIDE_ENEMY, SIDE_PLAYER, chebyshev, maneuvers::Maneuver};
+use alloc::vec::Vec;
+
+mod approach;
+
+#[derive(Clone, Debug)]
+pub(super) struct GroundHunt {
+    rate: u32,
+    reset: u32,
+    /// Usually empty. Some maps assign ids in a different order from placement.
+    placement: Vec<u32>,
+}
 
 /// Idle hunt retries are spaced 15 ticks apart, dispersed by unit id.
 const HUNT_RETRY_PERIOD: u32 = 15;
 
 impl Battle {
+    /// Set the mission rate independently of Guard, Attack and weapon reload.
+    pub fn configure_ground_hunt(
+        &mut self, rate: u32, reset: u32, placements: &[(u32, u8)], hunters: &[u32],
+    ) {
+        let mut placement = Vec::new();
+        if hunters.iter().any(|&id| self.index_of(id).is_some_and(|i| self.is_ground_drive(i))) {
+            let drives = placements.iter().map(|&(id, _)| id)
+                .filter(|&id| self.index_of(id).is_some_and(|i| self.is_ground_drive(i)));
+            if !drives.clone().is_sorted() {
+                placement.extend(drives);
+            }
+        }
+        self.ground_hunt = Some(GroundHunt { rate, reset, placement });
+    }
+
+    pub(super) fn timed_ground_hunter(&self, i: usize) -> bool {
+        self.agents[i].hunting && self.ground_hunt.is_some()
+            && self.agents[i].spec.is_some() && self.is_ground_drive(i)
+    }
+
+    /// A guard and a hunter scheduled on the same frame share the scenario
+    /// sequence. On reordered maps, service the initial vehicles in map order.
+    /// Their new deadlines prevent a second visit in the mobile pass.
+    fn visit_placed_drives(&mut self) {
+        let Some(config) = &mut self.ground_hunt else { return };
+        if config.placement.is_empty() { return; }
+        let mut ids = core::mem::take(&mut config.placement);
+        ids.retain(|&id| {
+            let Some(i) = self.index_of(id) else { return false };
+            if self.units[i].hp <= 0 { return false; }
+            if self.timed_ground_hunter(i) {
+                self.visit_ground_hunt(i);
+            } else if self.agents[i].ground_guard.is_some() && !self.agents[i].worker {
+                self.visit_ground_guard(i);
+                self.visit_mobile_search(i);
+            }
+            true
+        });
+        if let Some(config) = &mut self.ground_hunt {
+            config.placement = ids;
+        }
+    }
+
     /// Mark living non-building units as sleeping (suppresses autonomous fire).
     /// No-op outside an active campaign.
     pub fn scenario_sleep(&mut self, ids: &[u32]) {
@@ -48,8 +102,8 @@ impl Battle {
 
     /// Cancel orders / board / garrison / capture and begin map-wide hunt.
     /// Side 0↔1 only; skips workers, unarmed units, and buildings.
-    /// Rotorcraft with a bound mission rate acquire on the first Hunt visit.
-    /// Other units acquire immediately and stagger their later idle retries.
+    /// Drives and rotorcraft with a bound mission rate acquire on their
+    /// first visit. Other units acquire immediately and stagger idle retries.
     pub fn scenario_hunt(&mut self, ids: &[u32]) {
         if !self.campaign || self.winner.is_some() || ids.is_empty() {
             return;
@@ -88,9 +142,10 @@ impl Battle {
             self.agents[i].engineer_target = None;
             self.agents[i].sleeping = false;
             self.agents[i].hunting = true;
+            self.agents[i].hunt_goal = None;
             self.agents[i].retaliate = false;
             self.agents[i].maneuver = Maneuver::None;
-            if self.rotor_hunt_rate(i).is_some() {
+            if self.rotor_hunt_rate(i).is_some() || self.timed_ground_hunter(i) {
                 self.agents[i].scan.visit = self.tick.saturating_add(1);
                 self.agents[i].order = Order::Idle;
                 continue;
@@ -103,8 +158,7 @@ impl Battle {
         }
     }
 
-    /// Keep a valid target. Bound rotorcraft visit their own mission clock;
-    /// other idle hunters retry on a 15-tick id cadence.
+    /// Keep a valid target. Ground missions share the mobile turn with Guard.
     pub(super) fn tick_hunters(&mut self) {
         if !self.campaign || self.winner.is_some() {
             return;
@@ -124,6 +178,9 @@ impl Battle {
             }
             if let Some(rate) = self.rotor_hunt_rate(ui) {
                 self.visit_rotor_hunt(ui, rate);
+                continue;
+            }
+            if self.timed_ground_hunter(ui) {
                 continue;
             }
             if let Order::Attack { target } = self.agents[ui].order {
@@ -150,6 +207,44 @@ impl Battle {
                 self.agents[ui].maneuver = Maneuver::None;
             }
         }
+        self.visit_placed_drives();
+    }
+
+    pub(super) fn visit_ground_hunt(&mut self, ui: usize) {
+        let a = &self.agents[ui];
+        if a.sleeping || a.worker || self.tick < a.scan.visit
+            || !matches!(a.order, Order::Attack { .. } | Order::Idle)
+        {
+            return;
+        }
+        let Some(config) = &self.ground_hunt else { return };
+        let (rate, reset) = (config.rate, config.reset);
+        // Refresh the search deadline even when retaining a live contact.
+        // The next mission interval is drawn only after the approach visit.
+        self.agents[ui].scan.schedule(self.tick, self.targeting_delay, &mut self.scenario_rng);
+        let held = match self.agents[ui].order {
+            Order::Attack { target } => self.index_of(target).filter(|&ti| {
+                self.units[ti].hp > 0
+                    && self.hostile(self.units[ui].side, self.units[ti].side)
+                    && self.can_engage_target(ui, ti)
+                    && self.auto_target_visible(ui, ti)
+            }),
+            _ => None,
+        };
+        let contact = held.or_else(|| self.hunt_nearest_foe(ui).and_then(|id| self.index_of(id)));
+        if let Some(ti) = contact {
+            let target = self.units[ti].id;
+            let previous = held.and(self.agents[ui].hunt_goal);
+            self.agents[ui].order = Order::Attack { target };
+            self.agents[ui].retaliate = false;
+            self.ensure_occupancy();
+            self.agents[ui].hunt_goal = self.hunt_approach(ui, ti, previous, reset);
+        } else {
+            self.agents[ui].order = Order::Idle;
+            self.agents[ui].hunt_goal = None;
+        }
+        let interval = rate.saturating_add(self.scenario_rng.range(0..=2)).max(1);
+        self.agents[ui].scan.visit = self.tick.saturating_add(interval);
     }
 
     /// Nearest engageable combatant foe (Chebyshev; equal distance → smaller id).

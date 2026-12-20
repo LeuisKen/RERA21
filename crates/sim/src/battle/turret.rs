@@ -174,6 +174,15 @@ pub(super) struct BodyTurn {
     drive: DriveTurn,
 }
 
+impl BodyTurn {
+    /// An in-place drive pivot retains its destination even while the track
+    /// is stopped. Scripted turns and idle weapon aiming have no drive arc.
+    pub(super) fn drive_heading(self) -> Option<u16> {
+        (self.drive.remaining != 0)
+            .then(|| self.drive.sample(DriveTurn::heading(self.desired_yaw32)))
+    }
+}
+
 /// Stop an in-progress scripted body turn without clearing yaw / scripted overlay.
 /// Order loops pass only the agent `body` field (no full `&mut Battle`).
 #[inline]
@@ -579,7 +588,9 @@ impl Battle {
     /// A fresh drive turn uses this tick for facing, even for a sub-tick
     /// angle. The first aligned check can then admit the vehicle.
     pub(super) fn prepare_drive_step(&mut self, ui: usize, dx: i32, dy: i32) -> bool {
-        let rolling = self.agents[ui].motion.pace > 0;
+        // A fixed ground track already paid for its terminal point. A
+        // stationary pivot starts at elapsed zero, just as it does at rest.
+        let rolling = self.agents[ui].motion.pace > 0 && !self.fixed_ground_drive(ui);
         if !self.drive_facing_blocks(ui, dx, dy) {
             return true;
         }
@@ -642,6 +653,13 @@ impl Battle {
     }
 
     fn parked_bearing(&self, ui: usize, ti: usize) -> Option<u16> {
+        if self.is_ground_drive(ti) {
+            let [tx, ty, _] = self.fire_target_position(ui, ti);
+            let [x, y, _] = self.surface_position_at(ui).0;
+            let (dx, dy) = (i64::from(tx) - i64::from(x), i64::from(ty) - i64::from(y));
+            return (dx != 0 || dy != 0)
+                .then(|| super::projectiles::mount_bearing(-dy, dx) as u16);
+        }
         self.target_bearing_from(ui, ti, (0, 0))
     }
 

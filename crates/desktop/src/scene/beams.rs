@@ -26,7 +26,11 @@ pub(super) fn sync_and_draw(
     art: &mut Art,
 ) {
     retain(art, land, snap);
-    for beam in &art.beams.entries {
+    for beam in art.beams.entries.iter().filter(|b| b.laser.is_some()) {
+        draw_one(c, land, cam, beam, snap.tick);
+    }
+    art.paint_trails(c, cam, snap.tick);
+    for beam in art.beams.entries.iter().filter(|b| b.laser.is_none()) {
         draw_one(c, land, cam, beam, snap.tick);
     }
 }

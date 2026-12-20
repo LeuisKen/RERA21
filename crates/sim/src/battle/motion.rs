@@ -332,6 +332,7 @@ impl Battle {
         let motion = &mut self.agents[ui].motion;
         if motion.track_clock != track_clock {
             motion.track_clock = track_clock;
+            motion.track.handoff_tick = 0;
             motion.pace = 0;
             motion.carry = 0;
         }
@@ -342,11 +343,23 @@ impl Battle {
             let veteran = Self::scale_u16_q16(base, self.veteran_speed_q16(self.units[ui].id));
             let pace = self.drive_track_pace(ui, veteran);
             let motion = &mut self.agents[ui].motion;
-            let (ticks, balance) = motion.track.start_leg(motion.carry as i16, pace, diagonal);
+            // A successful admission spends the current tick immediately,
+            // including the tick on which a pivot finishes. Consecutive
+            // legs share the payment that just finished the previous leg.
+            let entering = motion.flags & loco::FLAG_STEP_PENDING != 0;
+            let fresh = entering && motion.track.handoff_tick != self.tick;
+            let carry = if fresh { 0 } else { motion.carry as i16 };
+            let (ticks, balance) = motion.track.start_leg(carry, pace, diagonal);
+            let remaining = ticks - u16::from(fresh);
+            motion.track.handoff_tick = if entering {
+                self.tick.saturating_add(u32::from(remaining))
+            } else {
+                0
+            };
             motion.carry = balance as u16;
             motion.pace = pace;
             motion.stride = ticks;
-            return ticks;
+            return remaining;
         }
         let kind = loco::LocomotorKind::from_u8(self.agents[ui].motion.kind);
         let inertia = matches!(
@@ -494,6 +507,12 @@ impl Battle {
         }
         let goal = match self.agents[ui].order {
             super::Order::Move { x, y } => (x, y),
+            super::Order::Attack { .. } if self.agents[ui].motion.track_clock => {
+                // A chase can continue straight through the next center.
+                // Its residual budget expires at the same deadline as Move.
+                self.agents[ui].motion.wp = loco::WaypointKind::None as u8;
+                return;
+            }
             _ => {
                 // Stop / arrival cleared Move — drop momentum.
                 self.agents[ui].motion.wp = loco::WaypointKind::None as u8;
@@ -654,7 +673,8 @@ mod tests {
         assert!(b.bind_terrain(grid));
         b.move_to(&[1], 3, 1);
         b.tick();
-        for _ in 0..b.stride_ticks(1) {
+        assert_eq!(b.stride_age(1), 1);
+        for _ in 1..b.stride_ticks(1) {
             assert_eq!(b.units()[0].x, 2);
             assert_eq!(b.sight_origin(0), Some([1, 1, 208]));
             b.tick();
@@ -676,7 +696,7 @@ mod tests {
             for (n, interval) in expected.into_iter().enumerate() {
                 let pos = (2 + n as i32, 1 + (n as i32 + 1) * dy);
                 assert_eq!(b.stride_ticks(1), interval);
-                for elapsed in 0..interval {
+                for elapsed in u16::from(n == 0)..interval {
                     let tank = b.units()[0];
                     assert_eq!((tank.x, tank.y), pos);
                     assert_eq!(b.stride_age(1), elapsed);
@@ -686,6 +706,32 @@ mod tests {
             assert_eq!(b.stride_ticks(1), 0);
             assert_eq!(b.agents[0].motion.carry, 0);
             assert_eq!(b.agents[0].motion.pace, 0);
+        }
+    }
+
+    #[test]
+    fn fixed_track_pays_on_admission_and_once_per_tick_through_a_handoff() {
+        for (facing, turn) in [(64, 0), (192, 25)] {
+            let mut b = ground_vehicle(6, 100);
+            assert!(b.configure_body_turn(1, 5 * 45));
+            assert!(b.seed_body_yaw(1, facing));
+            b.move_to(&[1], 12, 1);
+            for _ in 0..turn {
+                b.tick();
+                assert_eq!(b.surface_position(1).unwrap().0[0], 256);
+            }
+            for (tick, x) in [
+                (1, 23), (2, 47), (3, 70), (11, 253), (12, 282), (13, 306),
+            ] {
+                while b.tick_count() < turn + tick {
+                    b.tick();
+                }
+                assert_eq!(b.surface_position(1).unwrap().0[0], 256 + x, "step {tick}");
+                if tick == 2 {
+                    b.move_to(&[1], 14, 1);
+                    b.move_to(&[1], 13, 1);
+                }
+            }
         }
     }
 
@@ -755,7 +801,8 @@ mod tests {
         assert_eq!(b.stride_ticks(1), 10);
         assert!(b.agents[0].motion.track.bending());
         b.move_to(&[1], 0, 0);
-        for _ in 0..10 {
+        assert_eq!(b.stride_age(1), 1);
+        for _ in 1..10 {
             b.tick();
         }
         assert_eq!((b.units()[0].x, b.units()[0].y), (2, 1));

@@ -450,7 +450,7 @@ pub const MOBILITY_AMPHIBIOUS: u8 = 3;
 struct Agent {
     scan: targeting::PassiveScan,
     report_variant: u16,
-    ground_guard: Option<u32>,
+    ground_guard: Option<targeting::GroundGuard>,
     order: Order,
     cooldown: u16,
     move_cooldown: u16,
@@ -461,6 +461,7 @@ struct Agent {
     ballistics: [Ballistics; 2],
     /// Movement surface mode: land / water / fly / amphibious.
     mobility: u8,
+    speed_class: Option<crate::map::terrain::SpeedClass>,
     /// Armed worker / harvester: skips skirmish map-wide auto-attack.
     worker: bool,
     /// Normally excluded from auto-acquire unless already a garrisoned building.
@@ -500,6 +501,8 @@ struct Agent {
     pub(super) sleeping: bool,
     /// Campaign hunt: map-wide seek driven by [`Battle::tick_hunters`].
     pub(super) hunting: bool,
+    /// A hunting vehicle can keep a combat target while changing its approach.
+    hunt_goal: Option<(u16, u16)>,
     /// Land / naval targeting profile ([`NavalProfile`]).
     naval: NavalProfile,
     /// Wing launcher mask: bit0 = primary, bit1 = secondary. Zero = ordinary guns.
@@ -540,6 +543,7 @@ fn idle_agent() -> Agent {
         spec: None,
         ballistics: [Ballistics::default(); 2],
         mobility: MOBILITY_LAND,
+        speed_class: None,
         worker: false,
         ignore_auto: false,
         low_threat_structure: false,
@@ -559,6 +563,7 @@ fn idle_agent() -> Agent {
         lift: [0, 1, 1],
         sleeping: false,
         hunting: false,
+        hunt_goal: None,
         naval: NavalProfile::default(),
         wing_slots: 0,
         sortie_home: 0,
@@ -668,7 +673,9 @@ pub struct Battle {
     scenario_rng: crate::time::scenario::ScenarioRng,
     guard_aa_ticks: Option<u32>,
     rotor_hunt_ticks: Option<u32>,
+    ground_hunt: Option<alert::GroundHunt>,
     infantry_attack_ticks: Option<u32>,
+    ground_move_ticks: Option<u32>,
     /// Ids with a building mission or passive search due after mobile actions.
     building_visits: Vec<u32>,
     targeting_delay: u16,
@@ -795,7 +802,9 @@ impl Battle {
             scenario_rng: crate::time::scenario::ScenarioRng::new(0),
             guard_aa_ticks: None,
             rotor_hunt_ticks: None,
+            ground_hunt: None,
             infantry_attack_ticks: None,
+            ground_move_ticks: None,
             building_visits: Vec::new(),
             targeting_delay: 0,
             target_watch: Vec::new(),
@@ -1571,7 +1580,10 @@ impl Battle {
     }
 
     fn tick_cooldowns(&mut self) {
-        for a in &mut self.agents {
+        for ui in 0..self.agents.len() {
+            // Stride age depends on move_cooldown. Sample before spending it.
+            self.remember_drive_target(ui);
+            let a = &mut self.agents[ui];
             if a.cooldown > 0 {
                 a.cooldown -= 1;
             }
@@ -1596,7 +1608,7 @@ impl Battle {
             if self.units[ui].hp <= 0 || self.agents[ui].worker {
                 continue;
             }
-            if self.agents[ui].sleeping {
+            if self.agents[ui].sleeping || self.timed_ground_hunter(ui) {
                 continue;
             }
             if !matches!(self.agents[ui].order, Order::Idle) {
@@ -1675,7 +1687,7 @@ impl Battle {
                 if self.units[ei].side != SIDE_ENEMY || self.units[ei].hp <= 0 {
                     continue;
                 }
-                if self.agents[ei].sleeping {
+                if self.agents[ei].sleeping || self.timed_ground_hunter(ei) {
                     continue;
                 }
                 if !matches!(self.agents[ei].order, Order::Idle) {
@@ -1898,12 +1910,21 @@ impl Battle {
                         if self.below_weapon_minimum(ui, ti, dist) {
                             continue;
                         }
+                        // A vehicle on passive watch checks reach at the next
+                        // search. It can keep tracking without chasing or firing.
+                        if guard && self.targeting_delay != 0 && self.is_ground_drive(ui) {
+                            continue;
+                        }
                         // Guard and braced deploy never chase; undeployed Attack may.
                         if guard || braced {
                             self.agents[ui].order = Order::Idle;
                             continue;
                         }
-                        self.firing_step(ui, ti).or(Some((self.units[ti].x, self.units[ti].y)))
+                        if self.timed_ground_hunter(ui) {
+                            self.agents[ui].hunt_goal.map(|(x, y)| (i32::from(x), i32::from(y)))
+                        } else {
+                            self.firing_step(ui, ti).or(Some((self.units[ti].x, self.units[ti].y)))
+                        }
                     }
                 }
                 Order::Idle => None,
@@ -2360,7 +2381,7 @@ impl Battle {
         self.dests.resize(self.order_ids.len(), (x, y));
         // Use live occupancy + this-order claims only (no full-map bool clone).
         self.ensure_occupancy();
-        // Ground claims stamp bfs_seen. Fly uses exclusive rings[2], which walks
+        // Ground claims stamp bfs_seen. Fly uses one exclusive cursor, which walks
         // cells monotonically without repeats, so no sparse air_claimed list.
         self.bfs_stamp = self.bfs_stamp.wrapping_add(1);
         if self.bfs_stamp == 0 {
@@ -2370,30 +2391,35 @@ impl Battle {
         let stamp = self.bfs_stamp;
         // No allocation for formations that never claim elevated cells.
         let mut upper_claims = alloc::collections::BTreeSet::new();
-        // An underpass and a deck can both take a unit of the same mode.
-        // Keep independent cursors for those orders without rescanning rings.
-        let mut rings: [rings::Rings; 6] = core::array::from_fn(|_| {
-            rings::Rings::new(x, y, self.width, self.height)
-        });
+        // A cell passed over by one class may be open to the next. Keep a
+        // monotone cursor per terrain capability and layer, sharing claims.
+        const PROFILES: usize = (crate::map::terrain::SpeedClass::Winged as usize + 1) * 2 * 2;
+        let mut rings: [Option<rings::Rings>; 5 * PROFILES + 1] = [const { None }; 5 * PROFILES + 1];
+        let detailed = self.terrain_grid().is_some();
         let high_goal = self.cell_index(x, y).is_some_and(|cell| self.high_deck_at(cell));
         for (n, &id) in self.order_ids.iter().enumerate() {
-            let mode = self
-                .index_of(id)
+            let ui = self.index_of(id);
+            let mode = ui
                 .map(|i| if self.agents[i].motion.jet != 0 { MOBILITY_FLY } else { self.agents[i].mobility })
                 .unwrap_or(MOBILITY_LAND);
-            let slot = if high_goal && matches!(mode, MOBILITY_LAND | MOBILITY_AMPHIBIOUS)
-                && self.move_surface(x, y, mode, Some(id)).is_some_and(|(_, deck)| deck)
-            {
-                if mode == MOBILITY_LAND { 4 } else { 5 }
-            } else if mode <= MOBILITY_AMPHIBIOUS {
-                mode as usize
-            } else {
-                MOBILITY_LAND as usize
-            };
             let air = mode == MOBILITY_FLY;
+            let mover = ui.filter(|_| detailed && !air)
+                .map(|i| (i, self.ground_mover_at(id, mode, Some(i))));
+            let profile = mover.map_or(0, |(_, m)| {
+                (m.speed as usize * 2 + m.infantry as usize) * 2 + m.crush_walls as usize
+            });
+            let elevated = high_goal && matches!(mode, MOBILITY_LAND | MOBILITY_AMPHIBIOUS)
+                && self.move_surface_at(x, y, mode, mover).is_some_and(|(_, deck)| deck);
+            let slot = match mode {
+                MOBILITY_FLY => 5 * PROFILES,
+                MOBILITY_WATER => 4 * PROFILES + profile,
+                MOBILITY_AMPHIBIOUS => (2 + elevated as usize) * PROFILES + profile,
+                _ => elevated as usize * PROFILES + profile,
+            };
             let mut upper = false;
-            let cell = rings[slot].find(|&(cx, cy)| {
-                let Some((i, deck)) = self.move_surface(cx, cy, mode, Some(id)) else {
+            let cursor = rings[slot].get_or_insert_with(|| rings::Rings::new(x, y, self.width, self.height));
+            let cell = cursor.find(|&(cx, cy)| {
+                let Some((i, deck)) = self.move_surface_at(cx, cy, mode, mover) else {
                     return false;
                 };
                 upper = deck && self.high_deck_at(i);
@@ -2869,6 +2895,12 @@ impl Battle {
             Some(_) => match self.select_engage_weapon(attacker, target) {
                 Some((slot, weapon)) => {
                     let minimum = self.agents[attacker].ballistics[usize::from(slot)].minimum_256;
+                    if self.is_ground_drive(attacker) {
+                        let gun = &self.agents[attacker].ballistics[usize::from(slot)];
+                        return self.vehicle_reach(attacker, target)
+                            .allows(weapon.range_256, minimum, gun.style == 1)
+                            && self.has_clear_shot(attacker, target, *gun);
+                    }
                     if self.agents[attacker].motion.jet != 0 && self.agents[attacker].motion.air_height != 0 {
                         let (distance, footprint) = self.jet_range(attacker, target);
                         let arc = self.agents[attacker].ballistics[usize::from(slot)].style == 1;
@@ -2909,7 +2941,7 @@ impl Battle {
         }
     }
 
-    /// True when Chebyshev×256 is strictly below the selected weapon's minimum.
+    /// Use the same distance and endpoint as the selected weapon's fire gate.
     fn below_weapon_minimum(&self, attacker: usize, target: usize, dist_cells: i32) -> bool {
         if attacker >= self.units.len() || target >= self.units.len() {
             return false;
@@ -2919,6 +2951,9 @@ impl Battle {
         } else {
             self.selected_ballistics_minimum(attacker, target)
         };
+        if minimum != 0 && self.is_ground_drive(attacker) && self.agents[attacker].special.capacity == 0 {
+            return self.vehicle_reach(attacker, target).below_minimum(minimum);
+        }
         if minimum != 0 && self.agents[attacker].motion.jet != 0 && self.agents[attacker].motion.air_height != 0 {
             return self.jet_range(attacker, target).0 < u64::from(minimum).pow(2);
         }

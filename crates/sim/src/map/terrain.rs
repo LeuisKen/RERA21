@@ -206,12 +206,38 @@ impl Cell {
     }
 }
 
+/// Terrain modifiers indexed by surface and movement class, in thousandths.
+/// A zero modifier closes that surface to the class.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LandSpeeds([[u16; SpeedClass::Winged as usize + 1]; LandKind::Cliff as usize + 1]);
+
+impl Default for LandSpeeds {
+    fn default() -> Self {
+        use LandKind::*;
+        use SpeedClass::*;
+        let classes = [Foot, Track, Wheel, Hover, Float, FloatBeach, Amphibious, Winged];
+        Self([Clear, Road, Rock, Beach, Rough, Railroad, Weeds, Water, Wall, Tiberium, Cliff]
+            .map(|land| classes.map(|class| land_speed(land, class))))
+    }
+}
+
+impl LandSpeeds {
+    pub fn set(&mut self, land: LandKind, class: SpeedClass, value: u16) {
+        self.0[land as usize][class as usize] = value;
+    }
+
+    pub fn get(&self, land: LandKind, class: SpeedClass) -> u16 {
+        self.0[land as usize][class as usize]
+    }
+}
+
 /// Row-major terrain grid. Empty until [`Grid::resize`].
 #[derive(Clone, Debug, Default)]
 pub struct Grid {
     width: u16,
     height: u16,
     cells: Vec<Cell>,
+    speeds: LandSpeeds,
     /// Generation bumped on wall / bridge / land edits (path caches).
     generation: u32,
 }
@@ -315,6 +341,13 @@ impl IslandBank {
 }
 
 impl Grid {
+    pub fn set_land_speeds(&mut self, speeds: LandSpeeds) {
+        if self.speeds != speeds {
+            self.speeds = speeds;
+            self.generation = self.generation.wrapping_add(1);
+        }
+    }
+
     /// Allocate / replace with `width × height` clear cells.
     pub fn resize(&mut self, width: u16, height: u16) {
         let n = usize::from(width).saturating_mul(usize::from(height));
@@ -499,7 +532,7 @@ impl Grid {
 
     /// Passable speed in milliscale (`0` = blocked, `1000` = full).
     ///
-    /// `crush_walls`: Track / explicit crush treats Wall land as Clear.
+    /// A wall breaker traverses the ground below the overlay.
     /// `on_bridge`: consult bridge land; missing bridge land → blocked.
     #[inline]
     pub fn passable_speed(
@@ -522,13 +555,13 @@ impl Grid {
         let Some(mut land) = cell.land_for(on_bridge) else {
             return 0;
         };
-        if land == LandKind::Wall && (crush_walls || speed == SpeedClass::Track) {
+        if land == LandKind::Wall && crush_walls {
             land = LandKind::from_terrain_byte(cell.terrain);
         }
         if !on_bridge && speed != SpeedClass::Winged && cell.object_blocks(infantry) {
             return 0;
         }
-        land_speed(land, speed)
+        self.speeds.get(land, speed)
     }
 
     /// Whether an infantry sub-cell is free of terrain occupation bits.
@@ -804,7 +837,7 @@ pub enum EdgeLink {
     Open { from_bridge: bool, to_bridge: bool },
 }
 
-/// Default land speed milliscale (1000 = full). Rules INI may override later.
+/// Default terrain modifiers for missing rule entries and unbound maps.
 fn land_speed(land: LandKind, speed: SpeedClass) -> u16 {
     match land {
         LandKind::Clear | LandKind::Road | LandKind::Railroad | LandKind::Tiberium => 1000,
@@ -924,7 +957,8 @@ mod tests {
         g.resize(1, 1);
         assert!(g.set_wall(0, 0, 100));
         assert_eq!(g.passable_speed(0, 0, SpeedClass::Foot, true, false, false), 0);
-        assert!(g.passable_speed(0, 0, SpeedClass::Track, false, false, false) > 0);
+        assert_eq!(g.passable_speed(0, 0, SpeedClass::Track, false, false, false), 0);
+        assert!(g.passable_speed(0, 0, SpeedClass::Track, false, false, true) > 0);
         assert!(g.passable_speed(0, 0, SpeedClass::Foot, true, false, true) > 0);
         assert!(g.damage_wall(0, 0, 100));
         assert_eq!(g.get(0, 0).unwrap().land, LandKind::Clear);

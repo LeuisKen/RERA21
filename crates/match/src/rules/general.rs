@@ -671,8 +671,11 @@ pub struct General {
     /// Guard.AARate before the per-visit jitter. A sub-tick rate is Some(0).
     pub guard_aa_ticks: Option<u32>,
     pub guard_ground_ticks: u32,
+    pub move_ticks: u32,
     /// Mission rate before the random delay applied on each Hunt visit.
     pub hunt_ticks: u32,
+    /// Multiplier on the approach distance before a moving target forces a new goal.
+    pub approach_reset_multiplier: u32,
     /// Mission interval for an infantry attack before the visit jitter.
     pub attack_ticks: u32,
     pub pad_aircraft: Vec<String>,
@@ -733,7 +736,9 @@ impl Default for General {
             guard_area_targeting_delay: 0,
             guard_aa_ticks: None,
             guard_ground_ticks: 14,
+            move_ticks: 14,
             hunt_ticks: 14,
+            approach_reset_multiplier: 1,
             attack_ticks: 14,
             pad_aircraft: Vec::new(),
             engineer_type: String::new(),
@@ -772,8 +777,16 @@ impl General {
         // overrides it. Jitter is applied by the mission, after truncation.
         g.guard_ground_ticks = lookup.value("Guard", "Rate")
             .and_then(super::mission_rate_ticks).unwrap_or(14);
+        g.move_ticks = lookup.value("Move", "Rate")
+            .and_then(super::mission_rate_ticks).unwrap_or(g.move_ticks);
         g.hunt_ticks = lookup.value("Hunt", "Rate")
             .and_then(super::mission_rate_ticks).unwrap_or(g.hunt_ticks);
+        // This rule uses the integer reader, even when the value has a fractional suffix.
+        if let Some(multiplier) = lookup.value("General", "ApproachTargetResetMultiplier")
+            .and_then(|s| s.trim().split('.').next()?.parse::<u32>().ok())
+        {
+            g.approach_reset_multiplier = multiplier;
+        }
         g.attack_ticks = lookup.value("Attack", "Rate")
             .and_then(super::mission_rate_ticks).unwrap_or(g.attack_ticks);
         g.guard_aa_ticks = Some(lookup.value("Guard", "AARate")
@@ -2003,15 +2016,27 @@ mod tests {
     }
 
     #[test]
-    fn attack_rate_does_not_inherit_guard_or_hunt() {
+    fn mission_rates_are_independent() {
         let rules = Rules::new(&sections(&[
             ("Guard", &[("Rate", ".050")]),
             ("Hunt", &[("Rate", ".030")]),
+            ("Move", &[("Rate", ".040")]),
             ("Attack", &[("Rate", ".016")]),
         ]));
         assert_eq!(rules.general.attack_ticks, 14);
+        assert_eq!(rules.general.move_ticks, 35);
         assert_eq!(rules.general.hunt_ticks, 26);
         assert_eq!(rules.general.guard_ground_ticks, 45);
+    }
+
+    #[test]
+    fn approach_reset_is_an_integer_multiplier() {
+        for (raw, expected) in [("1.5", 1), ("2.75", 2), ("0", 0), ("invalid", 1)] {
+            let rules = Rules::new(&sections(&[
+                ("General", &[("ApproachTargetResetMultiplier", raw)]),
+            ]));
+            assert_eq!(rules.general.approach_reset_multiplier, expected);
+        }
     }
 
     #[test]

@@ -307,6 +307,9 @@ pub fn load(lib: &Library, cfg: &Config) -> Result<LoadedScenario, String> {
         if let Some(name) = hud_rules.get("General", "InfantryExplode") {
             session.set_infantry_blast_ticks(smudges::animation_ticks(lib, ini, name));
         }
+        if let Some(name) = hud_rules.get("General", "MoveFlash") {
+            session.set_local_move_flash_ticks(smudges::animation_ticks(lib, ini, name));
+        }
         session.configure_vehicle_losses(|id| crate::art::Art::vehicle_loss_profile(&hud_rules, ini, id));
         session.configure_ground_marks(smudges::configure(lib, &hud_rules, art, &land, width, height));
     }

@@ -1304,6 +1304,7 @@ mod tests {
             facing: 0,
             frame: 0,
             flash_q8: 0,
+            shadow_drop: 0,
             idle_ticks: 0,
             occupied: false,
         }

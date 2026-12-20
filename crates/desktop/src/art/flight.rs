@@ -99,8 +99,7 @@ pub(super) fn infantry_contact_shadow() -> CachedSprite {
         bytes: pixels.len(),
         image: Image::new(9, 5, pixels),
         ox: -HALF_WIDTH,
-        // The widest row sits one pixel above the projected footpoint.
-        oy: -HALF_HEIGHT - 1,
+        oy: -HALF_HEIGHT,
     }
 }
 
@@ -376,9 +375,9 @@ mod tests {
     }
 
     #[test]
-    fn flight_empty_infantry_shadow_covers_ground_rows_minus_three_through_one() {
+    fn flight_empty_infantry_shadow_centres_the_widest_row_on_the_ground_point() {
         let shadow = super::infantry_contact_shadow();
-        assert_eq!((shadow.ox, shadow.oy), (-4, -3));
+        assert_eq!((shadow.ox, shadow.oy), (-4, -2));
         let rows: Vec<_> = shadow
             .image
             .pixels

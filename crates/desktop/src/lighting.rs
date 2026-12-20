@@ -88,10 +88,20 @@ impl<'a> FrameLight<'a> {
             .session
             .map_or(0, |s| s.deck_elevation(unit.id, unit.x, unit.y));
         let z = land.z_at(unit.x, unit.y).saturating_add(deck);
+        self.sample_body(s, (unit.x, unit.y, z), extra.saturating_sub(if shade { 500 } else { 0 }), flash)
+    }
+
+    /// The actor can leave the live unit list before its last airborne frame.
+    pub(crate) fn falling_infantry(&self, cell: (i32, i32, u8)) -> BodyLight {
+        let Some(s) = self.state else { return [4096; 3].into() };
+        self.sample_body(s, cell, s.extra_infantry, 0)
+    }
+
+    fn sample_body(&self, s: SceneLight, (x, y, z): (i32, i32, u8), extra: i32, flash: u8) -> BodyLight {
         let dose = self.field.map_or(0.0, |(session, _, max, power)| {
-            fraction(session.radiation_at(unit.x, unit.y), max) * f32::from(power) * 0.001
+            fraction(session.radiation_at(x, y), max) * f32::from(power) * 0.001
         });
-        BodyLight::sample(s, z, extra.saturating_sub(if shade { 500 } else { 0 }), dose, flash)
+        BodyLight::sample(s, z, extra, dose, flash)
     }
 }
 

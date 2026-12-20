@@ -91,11 +91,21 @@ pub(super) struct HoverStation {
     pending: bool,
 }
 
+/// A destination can remain active over an unlandable surface. Descent
+/// checks and stationary holds have distinct locomotor animation states.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LandingVisit {
+    Descend,
+    Hold,
+}
+
 /// Current progress toward a reserved cell. Advance once per simulation
 /// step. Rendering samples a copy so drawing cannot advance the craft.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct FlightLeg {
     turn: Option<travel::RotorTurn>,
+    arrival_yaw: Option<u16>,
+    landing: Option<LandingVisit>,
     idle: Option<idle::Clock>,
     departure: Option<rotor::Departure>,
     station: station::Approach,
@@ -223,7 +233,9 @@ impl Battle {
             self.agents[ui].motion.guard_station = Some(station);
             // The locomotor takes the request on its next step. Guard keeps
             // visiting during flight, waking on rearm if a round is pending.
-            self.agents[ui].ground_guard = Some(self.jet_profile(ui).guard_ticks);
+            self.agents[ui].ground_guard = Some(super::targeting::GroundGuard::new(
+                self.jet_profile(ui).guard_ticks,
+            ));
             self.visit_ground_guard(ui);
             return;
         }
@@ -231,6 +243,26 @@ impl Battle {
         let base = self.jet_profile(ui).guard_ticks;
         let delay = base.saturating_add(self.scenario_rng.range(0..=2)).max(1);
         self.agents[ui].scan.visit = self.tick.saturating_add(delay);
+    }
+
+    /// The pilot needs a landing cell even after the player's navigation
+    /// target has been cancelled during vertical takeoff.
+    pub(super) fn takeoff_stop_destination(&self, ui: usize) -> Option<Order> {
+        let agent = &self.agents[ui];
+        let unit = self.units[ui];
+        let motion = &agent.motion;
+        if unit.kind != super::KIND_TANK || motion.jet == 0
+            || motion.jet_leg.departure.is_none() || motion.air_height == 0
+            || !matches!(agent.order, Order::Move { .. })
+        {
+            return None;
+        }
+        let profile = self.jet_profile(ui);
+        if profile.balloon_hover || profile.deploy_to_land || motion.air_height > profile.height / 2 {
+            return None;
+        }
+        let (dx, dy) = self.open_hover_cell(ui)?;
+        Some(Order::Move { x: unit.x + i32::from(dx), y: unit.y + i32::from(dy) })
     }
 
     fn open_hover_cell(&self, ui: usize) -> Option<(i8, i8)> {
@@ -381,8 +413,6 @@ impl Battle {
             return true;
         }
         if self.agents[ui].mobility == MOBILITY_FLY {
-            // A craft placed on water, blocked terrain or above a ground unit
-            // must start aloft, never displace the existing surface occupant.
             if !self.land_jumpjet(ui) {
                 self.agents[ui].motion.zone = MoveZone::Air as u8;
                 self.agents[ui].motion.air_height = profile.height;
@@ -426,8 +456,12 @@ impl Battle {
         let m = &agent.motion;
         // Both accepting the first flight leg and completing a descent are
         // movement visits, even with the grounded model at zero height.
-        let moving = m.jet_leg.departure.is_some() || m.air_height != previous_height
-            || agent.move_cooldown != 0 || (m.air_height != 0 && matches!(agent.order, Order::Move { .. }));
+        let moving = match m.jet_leg.landing {
+            Some(visit) => visit == LandingVisit::Descend,
+            None => m.jet_leg.departure.is_some() || m.air_height != previous_height
+                || agent.move_cooldown != 0
+                || (m.air_height != 0 && matches!(agent.order, Order::Move { .. })),
+        };
         let walking = moving || (profile.hover_attack && !self.is_braced(i)
             && matches!(agent.order, Order::Attack { .. } | Order::Guard { .. }));
         let step = self.tick.saturating_sub(1);
@@ -497,6 +531,14 @@ impl Battle {
         // not use the infantry sentry's hover-station assignment.
         let profile = self.jet_profile(ui);
         if unit.kind == super::KIND_TANK && !profile.balloon_hover {
+            // A map guard may be parked over water or another object.
+            // Preserve its separate reservation without displacing that
+            // occupant. Reinforcements do not go through scenario setup.
+            if self.agents[ui].mobility == MOBILITY_FLY && !self.loco_can_land(ui) {
+                let m = &mut self.agents[ui].motion;
+                m.zone = MoveZone::Ground as u8;
+                m.air_height = 0;
+            }
             self.scenario_ground_guard(id, profile.guard_ticks);
         }
     }
@@ -554,6 +596,7 @@ impl Battle {
         }
         self.agents[ui].motion.zone = MoveZone::Ground as u8;
         self.agents[ui].motion.jet_leg.departure = None;
+        self.agents[ui].motion.jet_leg.landing = None;
         self.finish_deploy_landing(ui);
         if unit.kind == KIND_INFANTRY {
             let _ = self.infantry_claim_at(unit.id, unit.x, unit.y, None);
@@ -564,6 +607,34 @@ impl Battle {
     pub(super) fn advance_jumpjet(&mut self, ui: usize) -> bool {
         let profile = self.jet_profile(ui);
         let unit = self.units[ui];
+        // Reissuing the current destination completes that command without
+        // restarting the landing controller or losing the last bearing.
+        if self.agents[ui].motion.jet_leg.landing.is_some()
+            && matches!(self.agents[ui].order, Order::Move { x, y } if (x, y) == (unit.x, unit.y))
+        {
+            self.agents[ui].order = Order::Idle;
+        }
+        if let Some(yaw) = self.agents[ui].motion.jet_leg.arrival_yaw.take()
+            && self.agents[ui].order == Order::Idle
+            && !self.agents[ui].body.is_some_and(|body| body.scripted)
+        {
+            self.set_rolling_heading(ui, yaw);
+        }
+        if let Some(visit) = self.agents[ui].motion.jet_leg.landing {
+            if self.agents[ui].order == Order::Idle && self.cell_is_water(unit.x, unit.y) {
+                // A refused descent returns to a hover without releasing
+                // the navigation target. Holding retries the landing.
+                let m = &mut self.agents[ui].motion;
+                m.jet_leg.landing = Some(match visit {
+                    LandingVisit::Descend => LandingVisit::Hold,
+                    LandingVisit::Hold => LandingVisit::Descend,
+                });
+                m.jet_target_height = profile.height;
+                m.air_height = profile.approach_height(m.air_height, profile.height);
+                return true;
+            }
+            self.agents[ui].motion.jet_leg.landing = None;
+        }
         if profile.deploy_to_land && self.changing_deployment(ui) {
             return true;
         }
@@ -629,7 +700,9 @@ impl Battle {
         }
         let starting = self.agents[ui].motion.jet_leg.turn.is_none();
         let hover_move = unit.kind == KIND_INFANTRY && self.prepare_hover_move(ui, profile);
-        if self.agents[ui].mobility != MOBILITY_FLY {
+        if self.agents[ui].mobility != MOBILITY_FLY
+            || (rotor && height == 0 && self.agents[ui].motion.zone == MoveZone::Ground as u8)
+        {
             if !stay_up {
                 self.agents[ui].motion.jet_leg.departure = None;
                 return true;
@@ -641,7 +714,9 @@ impl Battle {
             if rotor && self.agents[ui].motion.jet_leg.departure.is_none() {
                 // A new navigation request owns this visit. Do not vacate
                 // the ground layer or climb until the next movement step.
-                if !self.spawn_cell_open(unit.x, unit.y, MOBILITY_FLY) {
+                if self.agents[ui].mobility != MOBILITY_FLY
+                    && !self.spawn_cell_open(unit.x, unit.y, MOBILITY_FLY)
+                {
                     return false;
                 }
                 self.agents[ui].motion.jet_leg.departure = Some(rotor::Departure::new(profile));
@@ -869,6 +944,8 @@ impl Battle {
         let motion = &mut self.agents[ui].motion;
         let mut leg = FlightLeg {
             turn: None,
+            arrival_yaw: None,
+            landing: None,
             idle: None,
             departure: motion.jet_leg.departure,
             station: Default::default(),
@@ -1277,6 +1354,145 @@ mod tests {
     }
 
     #[test]
+    fn parked_map_rotor_does_not_displace_an_existing_ground_unit() {
+        let mut b = runway(KIND_TANK);
+        assert!(b.set_mobility(1, MOBILITY_FLY));
+        let ground = Unit { side: SIDE_PLAYER, ..unit(2, KIND_TANK, 1) };
+        assert!(b.reinforce_exact(ground, MOBILITY_LAND));
+        assert!(b.configure_jumpjet(1, craft()));
+        b.scenario_jumpjet_guard(1);
+        for _ in 0..8 {
+            b.tick();
+            assert_eq!(b.air_height(1), 0);
+            assert!(!b.air_target(0));
+            assert_eq!(b.rotor_pose(1), Some((0, None)));
+            assert_eq!(b.layer_mark(1, MOBILITY_LAND), 2);
+            assert_eq!(b.layer_mark(1, MOBILITY_FLY), 1);
+        }
+        b.move_to(&[1], 8, 0);
+        b.tick();
+        assert_eq!(b.air_height(1), 0);
+        b.tick();
+        assert_eq!(b.air_height(1), 10);
+        assert_eq!(b.layer_mark(1, MOBILITY_LAND), 2);
+    }
+
+    #[test]
+    fn straight_water_approach_keeps_the_destination_until_a_new_order() {
+        let mut b = helicopter();
+        let mut water = vec![false; 28 * 24];
+        water[10 * 28 + 16] = true;
+        b.set_surfaces(water, vec![]);
+        b.move_to(&[1], 16, 10);
+        for step in 1..=80 {
+            b.tick();
+            let x = match step {
+                27 => 2,
+                55 => 660,
+                56 => 687,
+                73 => 960,
+                74 => 975,
+                75 => 987,
+                76 => 996,
+                77 => 1002,
+                78..=80 => 1024,
+                _ => continue,
+            };
+            assert_eq!(position(&b), (x, 0), "step {step}");
+            assert_eq!(b.air_height(1), ((step - 1) * 10).min(500));
+            if step < 78 {
+                assert_eq!(b.agents[0].order, Order::Move { x: 16, y: 10 });
+            } else {
+                assert!(b.order_idle(1));
+                assert!(b.agents[0].motion.jet_leg.landing.is_some());
+            }
+        }
+        b.move_to(&[1], 19, 10);
+        for _ in 0..150 {
+            b.tick();
+        }
+        assert_eq!(position(&b), (1792, 0));
+        assert_eq!(b.air_height(1), 0);
+        assert_eq!(b.layer_mark(10 * 28 + 19, MOBILITY_LAND), 1);
+    }
+
+    #[test]
+    fn player_stop_during_liftoff_finishes_the_climb_and_diverts_to_a_neighbor() {
+        for (start, stop, dest) in [(59, 64, (13, 10)), (60, 74, (11, 11))] {
+            let mut b = helicopter();
+            b.tick = start;
+            assert_eq!(b.order_move(&[1], 16, 7, false), 1);
+            while b.tick < stop {
+                b.tick();
+            }
+            let z = b.air_height(1);
+            assert_eq!(b.order_stop(&[1]), 1);
+            assert_eq!(b.unit_order_depth(1), 0);
+            b.tick();
+            assert_eq!(b.air_height(1), z + 10);
+            for _ in 0..120 { b.tick(); }
+            assert_eq!((b.units[0].x, b.units[0].y), dest);
+            assert_eq!(b.air_height(1), 0);
+            assert!(b.order_idle(1));
+        }
+    }
+
+    #[test]
+    fn arriving_over_water_releases_the_next_queued_leg() {
+        let mut b = helicopter();
+        let mut water = vec![false; 28 * 24];
+        water[7 * 28 + 16] = true;
+        b.set_surfaces(water, vec![]);
+        assert_eq!(b.order_move(&[1], 16, 7, false), 1);
+        assert_eq!(b.order_move(&[1], 19, 7, true), 1);
+        for _ in 0..88 {
+            b.tick();
+        }
+        assert_eq!(position(&b), (1024, -768));
+        assert_eq!(b.air_height(1), 500);
+        for _ in 0..180 {
+            b.tick();
+        }
+        assert_eq!(b.unit_order_depth(1), 0);
+        assert_eq!(position(&b), (1792, -768));
+        assert_eq!(b.air_height(1), 0);
+        assert_eq!(b.layer_mark(7 * 28 + 19, MOBILITY_LAND), 1);
+    }
+
+    #[test]
+    fn helicopter_brakes_before_water_and_retains_the_last_physical_bearing() {
+        let mut b = helicopter();
+        let mut water = vec![false; 28 * 24];
+        water[7 * 28 + 16] = true;
+        b.set_surfaces(water, vec![]);
+        b.move_to(&[1], 16, 7);
+        for step in 1..=85 {
+            b.tick();
+            if step == 85 {
+                assert_eq!(position(&b), (1000, -755));
+            }
+        }
+        for (x, y, yaw) in [
+            (1002, -757, 9544), (1004, -759, 9473), (1024, -768, 9399), (1024, -768, 9284),
+        ] {
+            b.tick();
+            assert_eq!(position(&b), (x, y));
+            assert_eq!(b.body_yaw32(1), Some(yaw));
+            assert_eq!(b.air_height(1), 500);
+        }
+        let held = b.rotor_pose(1).unwrap().0;
+        for t in 1..=12_u32 {
+            if t == 3 || t == 8 {
+                assert_eq!(b.order_move(&[1], 16, 7, false), 1);
+            }
+            b.tick();
+            assert!(b.order_idle(1));
+            assert_eq!(b.air_height(1), 500);
+            assert_eq!(b.rotor_pose(1).unwrap().0 - held, t.div_ceil(2));
+        }
+    }
+
+    #[test]
     fn diagonal_hover_uses_quantized_bearings_through_the_braking_step() {
         let mut b = helicopter();
         assert!(b.configure_jumpjet(1, JumpjetProfile {
@@ -1301,6 +1517,11 @@ mod tests {
                 _ => (256, -256),
             };
             assert_eq!(position(&b), point, "step {age}");
+            if age == 45 {
+                assert_eq!(b.body_yaw32(1), Some(9910));
+            } else if age > 45 {
+                assert_eq!(b.body_yaw32(1), Some(9856));
+            }
         }
     }
 
@@ -1717,7 +1938,7 @@ mod tests {
             assert!(b.set_mobility(id, MOBILITY_FLY));
             let a = &mut b.agents[(id - 1) as usize];
             a.motion.air_height = 500;
-            a.ground_guard = Some(26);
+            a.ground_guard = Some(crate::battle::targeting::GroundGuard::new(26));
             a.order = Order::Guard { target: 3 - id };
             a.scan.visit = 124;
             a.cooldown = 7;

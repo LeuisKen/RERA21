@@ -111,7 +111,10 @@ impl Battle {
             return false;
         }
         let desired = yaw32_from_delta(x - unit.x, y - unit.y);
-        if desired == body.yaw32 {
+        // A surface stride consumes its destination when the last cell is
+        // reserved. Over water the flight must retain that destination
+        // until the landing check, even if the heading is already aligned.
+        if desired == body.yaw32 && !self.cell_is_water(x, y) {
             return false;
         }
         // Near a blocked edge keep the existing pivot and routed stride.
@@ -171,6 +174,9 @@ impl Battle {
 
     pub(in crate::battle) fn advance_rotor_move(&mut self, ui: usize) -> bool {
         let a = &self.agents[ui];
+        if a.motion.jet_leg.landing.is_some() {
+            return true;
+        }
         let (Order::Move { x, y }, Some(_), Some(mut turn)) =
             (a.order, a.body, a.motion.jet_leg.turn)
         else {
@@ -196,7 +202,6 @@ impl Battle {
             self.advance_infantry_action(ui, profile);
             return self.apply_air_step(ui, turn, step, speed, arrived);
         }
-        let departing = profile.deploy_to_land && a.motion.jet_leg.departure.is_some();
         // The bearing update reads the height before this vertical step.
         if height != profile.height && height.saturating_sub(profile.climb) <= profile.height / 4 {
             return true;
@@ -212,50 +217,44 @@ impl Battle {
             return true;
         }
         let cruise = Self::scale_u16_q16(profile.speed, self.veteran_speed_q16(unit.id)).max(1);
-        let speed = if departing {
-            // The destination is a hover point, not a landing site. During
-            // lift the forward speed is unrestricted, even on a short leg.
-            leg.remaining = u16::try_from(distance).unwrap_or(u16::MAX);
-            leg.cruise = cruise;
-            leg.braking = true;
-            leg.brake_rotor(profile);
-            leg.velocity
-        } else if distance <= CELL / 4 {
-            prev.saturating_sub(profile.brake()).max(1)
-        } else if distance <= APPROACH && prev > cruise.div_ceil(2) {
-            prev.saturating_sub(profile.brake()).max(cruise.div_ceil(2))
+        // A turning flight and a straight approach have the same speed
+        // demand. The landing decision only affects the vertical phase.
+        leg.remaining = u16::try_from(distance).unwrap_or(u16::MAX);
+        leg.cruise = cruise;
+        leg.braking = true;
+        leg.brake_rotor(profile);
+        let speed = leg.velocity;
+        // Slow down on tight reversals so the flight radius can shrink
+        // inside the remaining distance instead of orbiting the target.
+        let limit = if turn.heading.aligned() {
+            i32::from(speed)
         } else {
-            let cap = if distance <= APPROACH {
-                cruise.div_ceil(2)
-            } else {
-                cruise
-            };
-            prev.saturating_add(profile.acceleration.max(1)).min(cap)
+            let change = before.abs_diff(yaw);
+            let step = change.min(YAW_CIRCLE - change);
+            (i64::from(distance) * i64::from(step) * 6 / i64::from(YAW_CIRCLE)).max(1) as i32
         };
-        let arrived = if departing {
-            leg.remaining == 0
-        } else {
-            distance <= i32::from(cruise)
+        let magnitude = i32::from(speed).min(limit);
+        let step = match displacement(heading, magnitude) {
+            (0, 0) if turn.heading.aligned() => (dx.signum(), dy.signum()),
+            step => step,
         };
-        let (vx, vy) = if arrived {
-            (dx, dy)
-        } else {
-            // Slow down on tight reversals so the flight radius can shrink
-            // inside the remaining distance instead of orbiting the target.
-            let limit = if turn.heading.aligned() {
-                i32::from(speed)
-            } else {
-                let change = before.abs_diff(yaw);
-                let step = change.min(YAW_CIRCLE - change);
-                (i64::from(distance) * i64::from(step) * 6 / i64::from(YAW_CIRCLE)).max(1) as i32
-            };
-            let magnitude = i32::from(speed).min(limit);
-            match displacement(heading, magnitude) {
-                (0, 0) if turn.heading.aligned() => (dx.signum(), dy.signum()),
-                step => step,
-            }
-        };
-        self.apply_air_step(ui, turn, (vx, vy), speed, arrived)
+        if leg.remaining != 0 {
+            return self.apply_air_step(ui, turn, step, speed, false);
+        }
+        // Position snaps on the last visit. Facing still samples the
+        // residual vector of the physical step on the following visit.
+        let mut arrival = turn.heading;
+        arrival.advance(dx - step.0, dy - step.1, profile.turn_rate);
+        if !self.apply_air_step(ui, turn, (dx, dy), speed, true) {
+            return false;
+        }
+        self.agents[ui].motion.jet_leg.arrival_yaw = Some(arrival.yaw());
+        if !profile.deploy_to_land && self.cell_is_water(x, y) {
+            // The landing controller retains this cell independently of
+            // the completed order. Queued orders may leave immediately.
+            self.agents[ui].motion.jet_leg.landing = Some(super::LandingVisit::Descend);
+        }
+        true
     }
 
     fn apply_air_step(

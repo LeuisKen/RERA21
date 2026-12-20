@@ -486,7 +486,7 @@ impl Battle {
     /// Armed workers are owned by the shared harvest return / slave path — Hold/Advance
     /// must not cancel dock, chrono, gather, or slave-deposit moves between economy ticks.
     /// Harvest interrupt/resume lives in match `Harvest` (`Interrupted` → Idle after delay).
-    /// Also ticks Jumpjet / Winged air↔ground, chrono warp, and crush-path auto sync
+    /// Also ticks Jumpjet / Winged air↔ground and chrono warp
     /// before [`Battle::resolve_movement`].
     pub(super) fn update_maneuvers(&mut self) {
         for ui in 0..self.units.len() {
@@ -497,7 +497,9 @@ impl Battle {
                 continue;
             }
             // Guard visits precede this object's passive target search.
-            if self.agents[ui].motion.parked_guard {
+            if self.timed_ground_hunter(ui) {
+                self.visit_ground_hunt(ui);
+            } else if self.agents[ui].motion.parked_guard {
                 self.poll_jumpjet_guard(ui);
             } else if self.agents[ui].ground_guard.is_some() {
                 self.visit_ground_guard(ui);
@@ -514,20 +516,13 @@ impl Battle {
                 Maneuver::Hold => self.update_hold(ui),
             }
         }
-        // Air↔ground + chrono warp + crush sync (real tick entries; no battle.rs edit).
+        // Air transitions and teleport orders precede ground traversal.
         for ui in 0..self.units.len() {
             if self.units[ui].hp <= 0 {
                 continue;
             }
             let kind = self.agents[ui].motion.kind;
             let id = self.units[ui].id;
-            // Auto-sync crush_walls for movers about to path this tick.
-            if matches!(
-                self.agents[ui].order,
-                Order::Move { .. } | Order::Attack { .. } | Order::Guard { .. }
-            ) {
-                let _ = self.sync_crush_path(id);
-            }
             if kind == super::motion::loco::LocomotorKind::Jumpjet as u8
                 || kind == super::motion::loco::LocomotorKind::Winged as u8
             {
@@ -553,17 +548,6 @@ impl Battle {
                     }
                 }
             }
-        }
-        // Clear global crush gate when no crusher is mid-path (avoid sticky walls).
-        let any_crush = self.agents.iter().enumerate().any(|(i, a)| {
-            self.units.get(i).is_some_and(|u| u.hp > 0)
-                && (a.motion.flags
-                    & (super::motion::loco::FLAG_CRUSHER | super::motion::loco::FLAG_CRUSH_WALLS)
-                    != 0)
-                && matches!(a.order, Order::Move { .. } | Order::Attack { .. })
-        });
-        if !any_crush {
-            self.set_crush_walls(false);
         }
     }
 

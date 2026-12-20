@@ -59,7 +59,7 @@ pub fn accept_effects(
     land: &Terrain,
     state: &BattleResponse,
     previous: Option<&BattleResponse>,
-    samples: (&[rera21_match::battle::MissileSample], &[rera21_match::battle::RoundHold]),
+    samples: rera21_match::battle::RoundBatch<'_>,
 ) {
     let Some(snap) = Snapshot::from(state) else { return };
     beams::retain(art, land, &snap);
@@ -95,7 +95,7 @@ pub fn accept_effects(
         let delta = beams::muzzle_delta_for(art, units, shot);
         art.note_round(lib, land, units, shot, delta);
     }
-    art.advance_rounds(lib, land, snap.units, snap.tick, samples);
+    art.advance_rounds(lib, land, snap.units, snap.tick, samples, snap.impacts);
     for hit in snap.impacts {
         art.note_impact(lib, land, hit);
     }
@@ -153,10 +153,14 @@ pub fn draw(
     let hover = draw_units(c, lib, art, &snap, input, poses, session, land, cam, &mut decks);
     // Living buildings sync lamps here (create / destroy / sell); map posts stay static.
     decor.draw_visible_lights(c, land, cam, Some(state), fog.visible_rows());
-    draw_combat_fx(c, land, cam, &snap, art);
+    art.advance_debris(land, snap.tick);
+    art.paint_particles(c, land, cam, snap.tick);
+    art.paint_rounds(c, land, cam, snap.tick);
     // The thrown pieces are obscured by the hull blast until they clear it.
     art.paint_debris(c, lib, land, cam);
     art.paint_combat(c, land, cam, snap.tick, light);
+    // The line pass blends against the current impact and casualty pixels.
+    beams::sync_and_draw(c, land, cam, &snap, art);
     if let Some(s) = session {
         hazards::draw_charges(c, lib, art, &snap, poses, s);
     }
@@ -307,7 +311,7 @@ fn draw_units(
         if let Some((img, ox, oy)) = art.flight_sprite(
             lib, unit_type_id_ref(unit), unit.id, snap.tick, sprite, windup, true,
         ) {
-            c.blit(img, pose.x + ox, pose.y + air_lift(unit.air_height) + oy);
+            c.blit(img, pose.x + ox, pose.y + pose.shadow_drop + oy);
         }
     }
 
@@ -863,20 +867,6 @@ fn sprite_body_hit(
     a > SHADOW_ALPHA
 }
 
-fn draw_combat_fx(
-    c: &mut Canvas,
-    land: &Terrain,
-    cam: (i32, i32),
-    snap: &Snapshot<'_>,
-    art: &mut Art,
-) {
-    // Death events from the last step may already be several ticks old.
-    art.advance_debris(land, snap.tick);
-    art.paint_particles(c, land, cam, snap.tick);
-    art.paint_rounds(c, land, cam, snap.tick);
-    beams::sync_and_draw(c, land, cam, snap, art);
-}
-
 fn draw_cursors(
     c: &mut Canvas,
     land: &Terrain,
@@ -1421,6 +1411,7 @@ mod tests {
                 facing: 0,
                 frame: 0,
                 flash_q8: 0,
+                shadow_drop: 0,
                 idle_ticks: 0,
                 occupied: false,
             },
@@ -1431,6 +1422,7 @@ mod tests {
                 facing: 0,
                 frame: 0,
                 flash_q8: 0,
+                shadow_drop: 0,
                 idle_ticks: 0,
                 occupied: false,
             },
@@ -1441,6 +1433,7 @@ mod tests {
                 facing: 0,
                 frame: 0,
                 flash_q8: 0,
+                shadow_drop: 0,
                 idle_ticks: 0,
                 occupied: false,
             },
@@ -1714,6 +1707,7 @@ mod tests {
             facing: travel,
             frame: 0,
             flash_q8: 0,
+            shadow_drop: 0,
             idle_ticks: 0,
             occupied: false,
         };
@@ -1762,6 +1756,7 @@ mod tests {
             facing: 2,
             frame: 0,
             flash_q8: 0,
+            shadow_drop: 0,
             idle_ticks: 0,
             occupied: false,
         };
@@ -1772,6 +1767,7 @@ mod tests {
             facing: 2,
             frame: 3,
             flash_q8: 0,
+            shadow_drop: 0,
             idle_ticks: 0,
             occupied: false,
         };
@@ -1957,6 +1953,7 @@ mod tests {
             facing: 5,
             frame: 3,
             flash_q8: 0,
+            shadow_drop: 0,
             idle_ticks: 0,
             occupied: false,
         }
@@ -2232,7 +2229,7 @@ mod tests {
         let snap = Snapshot::from(&state).expect("state");
         let mut c = Canvas::new();
         let before = c.pixels.clone();
-        draw_combat_fx(&mut c, &land, (0, 0), &snap, &mut art);
+        beams::sync_and_draw(&mut c, &land, (0, 0), &snap, &mut art);
         assert_ne!(c.pixels, before, "beam must paint on fire tick");
         // Ordinary tracer colour must not be used when beam RGB is set.
         let painted_tracer = c.pixels.chunks_exact(4).any(|p| p == TRACER);
@@ -2265,7 +2262,7 @@ mod tests {
         }
         let snap = Snapshot::from(&state).expect("state");
         let mut mid = Canvas::new();
-        draw_combat_fx(&mut mid, &land, (0, 0), &snap, &mut art);
+        beams::sync_and_draw(&mut mid, &land, (0, 0), &snap, &mut art);
         assert_ne!(mid.pixels, before, "beam must persist within life");
 
         if let BattleResponse::State { tick, .. } = &mut state {
@@ -2273,7 +2270,7 @@ mod tests {
         }
         let snap = Snapshot::from(&state).expect("state");
         let mut done = Canvas::new();
-        draw_combat_fx(&mut done, &land, (0, 0), &snap, &mut art);
+        beams::sync_and_draw(&mut done, &land, (0, 0), &snap, &mut art);
         assert_eq!(done.pixels, before, "beam must clear after life");
         assert_eq!(art.beams.len(), 0);
 
@@ -2283,7 +2280,7 @@ mod tests {
         }
         let snap = Snapshot::from(&state).expect("state");
         for _ in 0..2 {
-            draw_combat_fx(&mut done, &land, (0, 0), &snap, &mut art);
+            beams::sync_and_draw(&mut done, &land, (0, 0), &snap, &mut art);
             assert_eq!(art.beams.len(), 0);
             assert_eq!(done.pixels, before);
         }
@@ -2368,7 +2365,7 @@ mod tests {
         let snap = Snapshot::from(&state).expect("state");
         let mut c = Canvas::new();
         let before = c.pixels.clone();
-        draw_combat_fx(&mut c, &land, (0, 0), &snap, &mut art);
+        beams::sync_and_draw(&mut c, &land, (0, 0), &snap, &mut art);
         assert_eq!(art.beams.len(), DENSE, "active beam count must follow events");
         assert!(
             art.beams.entries.capacity() >= DENSE,
@@ -2378,7 +2375,7 @@ mod tests {
         let painted_tracer = c.pixels.chunks_exact(4).any(|p| p == TRACER);
         assert!(!painted_tracer, "no substitute tracer for a shot without artwork");
         // Redraw same snap: no duplicate admit.
-        draw_combat_fx(&mut c, &land, (0, 0), &snap, &mut art);
+        beams::sync_and_draw(&mut c, &land, (0, 0), &snap, &mut art);
         assert_eq!(art.beams.len(), DENSE);
         // Mid-batch retain API keeps the same bag without a second walk for dedupe.
         retain_combat_beams(&mut art, &land, &state);
@@ -2465,8 +2462,8 @@ mod tests {
         let snap_b = Snapshot::from(&state_b).expect("b");
         let mut ca = Canvas::new();
         let mut cb = Canvas::new();
-        draw_combat_fx(&mut ca, &land, (0, 0), &snap_a, &mut art_a);
-        draw_combat_fx(&mut cb, &land, (0, 0), &snap_b, &mut art_b);
+        beams::sync_and_draw(&mut ca, &land, (0, 0), &snap_a, &mut art_a);
+        beams::sync_and_draw(&mut cb, &land, (0, 0), &snap_b, &mut art_b);
         assert_eq!(art_a.beams.len(), 1);
         assert_eq!(art_b.beams.len(), 1);
         assert_eq!(art_a.beams.entries[0].color, [0, 255, 0]);
@@ -2699,6 +2696,7 @@ mod tests {
             facing: 2,
             frame: 0,
             flash_q8: 0,
+            shadow_drop: 0,
             idle_ticks: 0,
             occupied: false,
         };
@@ -2881,6 +2879,7 @@ mod tests {
             facing: 0,
             frame: 0,
             flash_q8: 128,
+            shadow_drop: 0,
             idle_ticks: 0,
             occupied: false,
         };
@@ -2910,6 +2909,7 @@ mod tests {
             facing: 0,
             frame: 0,
             flash_q8: 0,
+            shadow_drop: 0,
             idle_ticks: 0,
             occupied: false,
         }];

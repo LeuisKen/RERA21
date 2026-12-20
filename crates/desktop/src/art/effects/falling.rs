@@ -1,11 +1,11 @@
 //! The impact, airborne sequence and landing share a single simulation clock.
-use super::{Art, Canvas, Clip, CombatVisual, Drawn, Library, Rc, Terrain, paint};
+use super::{Art, Canvas, Clip, CombatVisual, Drawn, FrameLight, Library, Rc, Terrain, paint_frame};
 use crate::art::{
     KIND_INFANTRY, Seq, TypeKind, clamp_seq, parse_seq, resolve_art_section,
     resolve_rules_image, sequence_frame, team_rgb,
 };
 use crate::art::flight::{infantry_contact_shadow, shadow_index};
-use crate::motion::air_lift;
+use crate::motion::infantry_projection;
 use crate::scene::flying_infantry_facing;
 use rera21_match::battle::InfantryFall;
 
@@ -52,32 +52,21 @@ fn body_frame(
     })
 }
 
-/// Truncate world coordinates before translating by the camera. Height
-/// uses the same absolute datum for the airborne and ground projections.
 pub(super) fn footpoint(
-    (x, y): (i32, i32),
+    land: &Terrain,
+    (x, y, deck): (i32, i32, u8),
     (dx, dy): (i32, i32),
-    floor: u32,
     height: u32,
 ) -> (i32, i32) {
-    let (dx, dy) = (i64::from(dx), i64::from(dy));
-    let wx = (i64::from(x) * 256 + (dx - dy) * 30) / 256;
-    let wy = (i64::from(y) * 256 + (dx + dy) * 15) / 256;
-    let lift = if height == 0 {
-        0
-    } else {
-        air_lift(floor.saturating_add(height)) - air_lift(floor)
-    };
-    (wx as i32, wy as i32 - lift)
+    infantry_projection(
+        land, (x, y), f64::from(deck), (f64::from(dx), f64::from(dy)), height,
+    ).0
 }
 
 impl Loss {
     fn sample(&mut self, land: &Terrain, cam: (i32, i32), age: u32, height: u32) -> (i32, i32, u16) {
         let (dx, dy, yaw) = self.flight.advance_to(age);
-        let (cx, cy, deck) = self.cell;
-        let ground = land.world_lifted(cx, cy, deck);
-        let floor = (u32::from(land.z_at(cx, cy)) + u32::from(deck)) * 104;
-        let (x, y) = footpoint(ground, (dx, dy), floor, height);
+        let (x, y) = footpoint(land, self.cell, (dx, dy), height);
         (556 + x - cam.0, 480 + y - cam.1, yaw)
     }
 
@@ -88,6 +77,7 @@ impl Loss {
         land: &Terrain,
         cam: (i32, i32),
         now: u32,
+        light: FrameLight<'_>,
     ) -> bool {
         let Some(age) = now.checked_sub(self.tick) else {
             return true;
@@ -105,8 +95,11 @@ impl Loss {
         let Some(frame) = frame else {
             return age < landing;
         };
-        // Align the SHP pivot with the contact shadow's widest row.
-        paint(canvas, drawn, &self.clip, self.target, frame, x, y - 1);
+        paint_frame(drawn, &self.clip, self.target, frame, (x, y), |image, left, top| {
+            let (cx, cy, deck) = self.cell;
+            let cell = (cx, cy, land.z_at(cx, cy).saturating_add(deck));
+            canvas.blit_gain(image, left, top, light.falling_infantry(cell));
+        });
         true
     }
 }
@@ -206,12 +199,13 @@ mod tests {
 
     #[test]
     fn subcell_drift_and_absolute_height_share_the_same_ground_point() {
-        let origin = (-390, 1845);
-        assert_eq!(footpoint(origin, (9, 27), 208, 500), (-392, 1775));
-        assert_eq!(footpoint(origin, (-5, 33), 208, 475), (-394, 1778));
-        assert_eq!(footpoint(origin, (-64, -64), 208, 115), (-390, 1821));
-        assert_eq!(footpoint(origin, (-64, -64), 208, 25), (-390, 1834));
-        assert_eq!(footpoint(origin, (-64, -64), 208, 0), (-390, 1837));
+        let land = crate::terrain::test_terrain_with_map(80, 80, [0, 0, 80, 80], vec![(56, 69, 2, 0)]);
+        let cell = (56, 69, 0);
+        assert_eq!(footpoint(&land, cell, (9, 27), 500), (-392, 1775));
+        assert_eq!(footpoint(&land, cell, (-5, 33), 475), (-394, 1778));
+        assert_eq!(footpoint(&land, cell, (-64, -64), 115), (-390, 1821));
+        assert_eq!(footpoint(&land, cell, (-64, -64), 25), (-390, 1834));
+        assert_eq!(footpoint(&land, cell, (-64, -64), 0), (-390, 1837));
     }
 
     #[test]

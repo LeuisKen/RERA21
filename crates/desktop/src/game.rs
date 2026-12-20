@@ -1309,7 +1309,7 @@ impl Game {
                 // Fast-forward may replace state several times before draw — retain beams now.
                 if let (Some(art), Some(land)) = (self.art.as_mut(), self.land.as_ref()) {
                     if stepping {
-                        scene::accept_effects(art, &self.lib, land, &resp, self.state.as_ref(), session.round_samples());
+                        scene::accept_effects(art, &self.lib, land, &resp, self.state.as_ref(), session.round_batch());
                         art.sync_impact_clocks(|id| session.impact_age(id));
                     } else {
                         scene::retain_combat_beams(art, land, &resp);

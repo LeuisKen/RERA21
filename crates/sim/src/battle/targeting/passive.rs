@@ -6,6 +6,26 @@ use crate::time::scenario::ScenarioRng;
 const INITIAL_DELAY: u32 = 45;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Duty {
+    Guard,
+    Move,
+    Assigned,
+}
+
+/// A sentry keeps its guard rate when a different mission takes over.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::battle) struct GroundGuard {
+    rate: u32,
+    duty: Duty,
+}
+
+impl GroundGuard {
+    pub(in crate::battle) fn new(rate: u32) -> Self {
+        Self { rate, duty: Duty::Guard }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(in crate::battle) struct PassiveScan {
     next: u32,
     pub(in crate::battle) visit: u32,
@@ -90,7 +110,7 @@ impl Battle {
     pub fn scenario_ground_guard(&mut self, id: u32, rate: u32) {
         let Some(i) = self.index_of(id) else { return };
         if self.units[i].kind != KIND_BASE && self.agents[i].mobility != super::super::MOBILITY_FLY {
-            self.agents[i].ground_guard = Some(rate);
+            self.agents[i].ground_guard = Some(GroundGuard::new(rate));
         }
     }
 
@@ -98,9 +118,50 @@ impl Battle {
         self.infantry_attack_ticks = Some(ticks);
     }
 
+    pub fn set_ground_move_ticks(&mut self, ticks: u32) {
+        self.ground_move_ticks = Some(ticks);
+    }
+
+    fn finishing_drive(&self, i: usize) -> bool {
+        let a = &self.agents[i];
+        a.move_cooldown > 0 && a.order == Order::Idle
+            && a.maneuver == super::super::maneuvers::Maneuver::None
+            && a.ground_guard.is_some_and(|g| g.duty == Duty::Move)
+            && self.is_ground_drive(i)
+    }
+
     pub(in crate::battle) fn visit_ground_guard(&mut self, i: usize) {
+        use super::super::maneuvers::Maneuver;
+        let drive = self.is_ground_drive(i);
+        let finishing = self.finishing_drive(i);
         let a = &mut self.agents[i];
-        let Some(rate) = a.ground_guard else { return };
+        let Some(guard) = &mut a.ground_guard else { return };
+        let rate = guard.rate;
+        if drive && let Some(period) = self.ground_move_ticks {
+            // A drive reserves its final cell before the last stride ends.
+            // Clearing an obstruction is part of Guard, even while driving.
+            let duty = match (a.order, a.maneuver) {
+                (Order::Move { .. }, Maneuver::None) => Duty::Move,
+                (Order::Idle, _) if finishing => Duty::Move,
+                (Order::Move { .. }, Maneuver::ClearView)
+                | (Order::Idle | Order::Guard { .. }, _) => Duty::Guard,
+                _ => Duty::Assigned,
+            };
+            if guard.duty != duty {
+                guard.duty = duty;
+                a.scan.visit = self.tick;
+            }
+            if duty != Duty::Guard {
+                if duty == Duty::Move && !a.sleeping && !a.hunting && self.tick >= a.scan.visit {
+                    let delay = period.saturating_add(self.scenario_rng.range(0..=2)).max(1);
+                    a.scan.visit = self.tick.saturating_add(delay);
+                }
+                return;
+            }
+        } else if guard.duty != Duty::Guard {
+            guard.duty = Duty::Guard;
+            a.scan.visit = self.tick;
+        }
         // A sentry answering incoming fire retains the outstanding mission
         // deadline. Subsequent Attack visits are independent of rearming.
         if matches!(a.order, Order::Attack { .. })
@@ -114,7 +175,9 @@ impl Battle {
             }
             return;
         }
-        if !matches!(a.order, Order::Idle | Order::Guard { .. }) {
+        if !matches!(a.order, Order::Idle | Order::Guard { .. })
+            && a.maneuver != Maneuver::ClearView
+        {
             a.ground_guard = None;
             return;
         }
@@ -184,7 +247,10 @@ impl Battle {
             && self.hostile(a.side, t.side)
             && self.auto_target_visible(ui, ti)
             && self.can_engage_target(ui, ti)
-            && self.in_attack_range(ui, ti, chebyshev(a.x, a.y, t.x, t.y))
+            // Reloading masks a range failure on a guard's contact check.
+            // Actual fire still has a separate weapon-range gate.
+            && ((self.is_ground_drive(ui) && self.agents[ui].cooldown != 0)
+                || self.in_attack_range(ui, ti, chebyshev(a.x, a.y, t.x, t.y)))
     }
 
     /// Mobile guard visits and their searches precede building visits.
@@ -202,7 +268,7 @@ impl Battle {
             }
         }
         let a = &self.agents[ui];
-        if self.targeting_delay == 0 || self.tick < a.scan.next
+        if self.targeting_delay == 0 || self.tick < a.scan.next || self.finishing_drive(ui)
             || self.units[ui].kind == KIND_BASE || a.sleeping || a.hunting
             || matches!(a.maneuver, super::super::maneuvers::Maneuver::Advance { .. })
         {
@@ -228,6 +294,9 @@ impl Battle {
 
     pub(in crate::battle) fn passive_target(&mut self, ui: usize) -> Option<u32> {
         let tick = self.tick;
+        if self.finishing_drive(ui) {
+            return None;
+        }
         if self.agents[ui].motion.jet != 0 && self.changing_deployment(ui) {
             return None;
         }
@@ -467,6 +536,100 @@ mod tests {
         b.visit_mobile_search(1);
         assert_eq!(b.agents[1].order, Order::Attack { target: 3 });
         assert_eq!(b.scenario_rng, rng);
+    }
+
+    #[test]
+    fn drive_visits_start_on_admission_and_return_to_guard_after_the_stride() {
+        let mut b = scene(None);
+        assert!(b.configure_motion(2, 65));
+        assert!(b.configure_locomotor(2, crate::battle::LocomotorKind::Drive));
+        b.scenario_ground_guard(2, 26);
+        b.set_ground_move_ticks(14);
+        b.agents[1].scan.visit = 81;
+        b.tick = 57;
+        b.agents[1].order = Order::Attack { target: 1 };
+        let mut expected = b.scenario_rng.clone();
+        b.visit_ground_guard(1);
+        assert_eq!(b.scenario_rng, expected);
+
+        b.tick = 58;
+        b.agents[1].order = Order::Move { x: 6, y: 1 };
+        b.visit_ground_guard(1);
+        let due = 58 + 14 + expected.range(0..=2);
+        assert_eq!(b.agents[1].scan.visit, due);
+        b.visit_ground_guard(1);
+        assert_eq!(b.scenario_rng, expected);
+        b.tick = due;
+        b.visit_ground_guard(1);
+        assert_eq!(b.agents[1].scan.visit, due + 14 + expected.range(0..=2));
+
+        b.tick += 1;
+        b.agents[1].order = Order::Idle;
+        b.agents[1].move_cooldown = 1;
+        b.visit_ground_guard(1);
+        b.visit_mobile_search(1);
+        assert_eq!(b.passive_target(1), None);
+        assert_eq!(b.scenario_rng, expected);
+
+        b.tick += 1;
+        b.agents[1].move_cooldown = 0;
+        b.visit_ground_guard(1);
+        assert_eq!(b.agents[1].scan.visit, b.tick + 26 + expected.range(0..=2));
+        assert_eq!(b.scenario_rng, expected);
+        b.visit_mobile_search(1);
+        assert_eq!(b.agents[1].order, Order::Guard { target: 1 });
+    }
+
+    #[test]
+    fn clearing_obstructions_and_changing_mobility_do_not_leave_a_move_clock() {
+        use crate::battle::{LocomotorKind, MOBILITY_AMPHIBIOUS, maneuvers::Maneuver};
+        let mut b = scene(None);
+        assert!(b.configure_motion(2, 65));
+        assert!(b.configure_locomotor(2, LocomotorKind::Drive));
+        b.scenario_ground_guard(2, 26);
+        b.set_ground_move_ticks(14);
+        b.tick = 64;
+        b.agents[1].scan.visit = 84;
+        b.agents[1].order = Order::Move { x: 4, y: 1 };
+        b.agents[1].maneuver = Maneuver::ClearView;
+        let before = b.scenario_rng.clone();
+        b.visit_ground_guard(1);
+        assert_eq!(b.agents[1].scan.visit, 84);
+        assert_eq!(b.scenario_rng, before);
+        b.agents[1].maneuver = Maneuver::None;
+        b.visit_ground_guard(1);
+        b.agents[1].order = Order::Idle;
+        b.agents[1].move_cooldown = 1;
+        assert!(b.finishing_drive(1));
+        assert!(b.set_mobility(2, MOBILITY_AMPHIBIOUS));
+        assert!(!b.finishing_drive(1));
+        b.visit_ground_guard(1);
+        assert_eq!(b.agents[1].ground_guard, Some(GroundGuard::new(26)));
+    }
+
+    #[test]
+    fn mobile_guard_keeps_tracking_during_reload_without_chasing_or_shooting() {
+        let mut b = scene(None);
+        assert!(b.configure_motion(2, 65));
+        assert!(b.configure_locomotor(2, crate::battle::LocomotorKind::Drive));
+        b.units[0].x = 7;
+        b.agents[1].order = Order::Guard { target: 1 };
+        b.agents[1].cooldown = 3;
+        b.agents[1].scan.next = 1;
+        b.tick = 1;
+        b.visit_mobile_search(1);
+        assert_eq!(b.agents[1].order, Order::Guard { target: 1 });
+        b.agents[1].cooldown = 0;
+        b.tick = b.agents[1].scan.next - 1;
+        b.visit_mobile_search(1);
+        b.resolve_movement();
+        b.resolve_combat();
+        assert_eq!(b.units[1].x, 2);
+        assert!(b.shots().is_empty());
+        assert_eq!(b.agents[1].order, Order::Guard { target: 1 });
+        b.tick += 1;
+        b.visit_mobile_search(1);
+        assert_eq!(b.agents[1].order, Order::Idle);
     }
 
     #[test]

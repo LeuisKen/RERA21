@@ -161,7 +161,7 @@ fn approach(from: i16, to: i16, limit: i32) -> i16 {
 
 // The squared range has thirteen significant fraction bits. Scale large
 // coordinates down in pairs of bits so the root still fits in a u64.
-fn length([x, y, z]: [i64; 3]) -> i64 {
+pub(super) fn length([x, y, z]: [i64; 3]) -> i64 {
     let square = |v: i64| i128::from(v).pow(2) as u128;
     let sum = square(x) + square(y) + square(z);
     let shift = (128 - sum.leading_zeros()).saturating_sub(14);
@@ -411,16 +411,20 @@ impl Battle {
     }
 
     pub(super) fn guide_missile(&self, flight: &mut Flight) -> Course {
-        if let Some(shell) = &mut flight.shell
-            && let Some(grid) = self.terrain_grid()
-            && let Some(side) = shell.cross_deck(grid)
-        {
-            flight.collision = side;
-            flight.contact_point = Some(shell.position);
-            flight.aim_x = grid_cell(shell.position[0]);
-            flight.aim_y = grid_cell(shell.position[1]);
-            flight.flight = flight.flight.saturating_sub(flight.due_tick.saturating_sub(self.tick) as u16);
-            return Course::Impact;
+        if let Some(shell) = &mut flight.shell {
+            let before = *shell;
+            let crossing = shell.cross_deck(self.terrain_grid());
+            if let Some(travel) = before.lead {
+                return self.visit_drive_shell(flight, before, travel, crossing);
+            }
+            if let Some(side) = crossing {
+                flight.collision = side;
+                flight.contact_point = Some(shell.position);
+                flight.aim_x = grid_cell(shell.position[0]);
+                flight.aim_y = grid_cell(shell.position[1]);
+                flight.flight = flight.flight.saturating_sub(flight.due_tick.saturating_sub(self.tick) as u16);
+                return Course::Impact;
+            }
         }
         let Some(missile) = flight.missile.as_mut() else {
             return if flight.due_tick <= self.tick {
@@ -470,6 +474,17 @@ impl Battle {
 
     pub fn missile_samples(&self) -> impl Iterator<Item = MissileSample> + '_ {
         self.projectiles.flights.iter().filter_map(|flight| {
+            if let Some(shell) = flight.shell && let Some(travel) = shell.lead {
+                let [x, y, z, _] = shell.step;
+                return Some(MissileSample {
+                    from: flight.from_id,
+                    launched: travel.launched,
+                    slot: flight.slot,
+                    tick: self.tick,
+                    position: shell.position,
+                    velocity: [x, y, z].map(|v| v.saturating_mul(4096)),
+                });
+            }
             let m = flight.missile?;
             Some(MissileSample {
                 from: flight.from_id,

@@ -90,24 +90,31 @@ fn rotate(forward: i16, left: i16, yaw: u16) -> (i32, i32) {
     )
 }
 
-/// Only shells on maps with a deck need a live surface probe. Ordinary
-/// shots use their analytic end tick without visiting the grid in flight.
+/// A deck crossing or a moving target needs a physical sample. Ordinary
+/// stationary shots retain their analytic end tick.
 #[derive(Clone, Copy)]
 pub(super) struct Shell {
     pub position: [i32; 3],
     pub step: [i32; 4],
+    pub lead: Option<super::lead::Travel>,
 }
 
 impl Shell {
     pub(super) fn cross_deck(
         &mut self,
-        grid: &crate::map::terrain::Grid,
+        grid: Option<&crate::map::terrain::Grid>,
     ) -> Option<super::ImpactCollision> {
         let before = self.position;
-        self.step[2] -= self.step[3];
+        self.step[2] = self.step[2].saturating_sub(self.step[3]);
         for (p, v) in self.position.iter_mut().zip(self.step) {
             *p = p.saturating_add(v);
         }
+        // World coordinates truncate after the addition. Below zero this
+        // differs by one from adding a velocity rounded down at launch.
+        if self.position[2] < 0 && self.lead.is_some_and(|p| p.fractional_z) {
+            self.position[2] += 1;
+        }
+        let grid = grid?;
         let cell = |p: [i32; 3]| ((p[0] + 128).div_euclid(256), (p[1] + 128).div_euclid(256));
         let (x, y) = cell(self.position);
         let surface = grid.get(x, y)?;
@@ -192,14 +199,23 @@ pub(super) fn heading(dx: i64, dy: i64) -> (i128, i128) {
 }
 
 pub(super) fn solve(dx: i64, dy: i64, dz: i64, g: i64) -> (u16, [i32; 4]) {
-    let square = dx * dx + dy * dy;
-    let d = range(square as u64);
-    if d == 0 || g == 0 {
-        return (0, [0; 4]);
+    let d = range((dx * dx + dy * dy) as u64);
+    let (ticks, step, _) = trajectory(dx, dy, dz, g, d, muzzle_speed(d, g));
+    (ticks, step)
+}
+
+pub(super) fn muzzle_speed(distance: i64, gravity: i64) -> i64 {
+    (6 * distance * gravity / 5).isqrt()
+}
+
+pub(super) fn trajectory(
+    dx: i64, dy: i64, dz: i64, g: i64, d: i64, speed: i64,
+) -> (u16, [i32; 4], bool) {
+    if d == 0 || g == 0 || speed == 0 {
+        return (0, [0; 4], false);
     }
     // Positive height uses the fixed 45 degree launch angle. A shell
     // launched uphill must not gain energy to force a mathematical hit.
-    let speed = (6 * d * g / 5).isqrt();
     let v2 = i128::from(speed * speed);
     let gd = i128::from(g * d);
     let disc = (v2 * (v2 - i128::from(2 * g * dz)) - gd * gd).max(0);
@@ -243,7 +259,7 @@ pub(super) fn solve(dx: i64, dy: i64, dz: i64, g: i64) -> (u16, [i32; 4]) {
             lo = n + 1;
         }
     }
-    ((lo - 1) as u16, step)
+    ((lo - 1) as u16, step, speed * rise % length != 0)
 }
 
 #[cfg(test)]
@@ -282,21 +298,23 @@ mod tests {
         g.cells_mut()[1].z = 2;
         assert!(g.set_bridge(1, 0, BridgeDeck::High, 4, Some(LandKind::Road)));
         let mut shell = Shell {
+            lead: None,
             position: [121, 0, 654],
             step: [74, 0, -34, 6],
         };
         assert_eq!(
-            shell.cross_deck(&g),
+            shell.cross_deck(Some(&g)),
             Some(crate::combat::ImpactCollision::OnBridge)
         );
         assert_eq!(shell.position, [195, 0, 624]);
         assert_eq!(super::super::scatter::damage(600, 61, 76, 500, 1000), 359);
         let mut below = Shell {
+            lead: None,
             position: [121, 0, 600],
             step: [74, 0, 34, 6],
         };
         assert_eq!(
-            below.cross_deck(&g),
+            below.cross_deck(Some(&g)),
             Some(crate::combat::ImpactCollision::UnderBridge)
         );
         assert_eq!(below.position, [195, 0, 604]);

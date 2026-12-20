@@ -9,7 +9,6 @@
 //! Cell-step deltas feed drive facing (`prepare_drive_step`) before commit.
 
 use super::{Battle, chebyshev, neighbors4};
-use crate::map::terrain::SpeedClass;
 use crate::movement::{
     expand8, neighbour_edge, octile_h, COST_DIAG, COST_ORTH, PathResult, PathSearch,
 };
@@ -211,13 +210,8 @@ impl Battle {
                 return None;
             }
             if let Some(grid) = self.terrain_grid() {
-                let speed = self.route_speed_class(id);
-                let infantry = self
-                    .index_of(id)
-                    .and_then(|i| self.units.get(i))
-                    .is_some_and(|u| u.kind == super::KIND_INFANTRY);
-                let crush = self.crush_walls();
-                let cost = grid.weighted_step_cost(nx, ny, speed, infantry, false, crush, base);
+                let mover = self.ground_mover_at(id, self.mobility_of(id), self.index_of(id));
+                let cost = grid.weighted_step_cost(nx, ny, mover.speed, mover.infantry, false, mover.crush_walls, base);
                 if cost == 0 || cost != base {
                     return None;
                 }
@@ -248,13 +242,8 @@ impl Battle {
         };
         let tx = (to % w) as i32;
         let ty = (to / w) as i32;
-        let speed = self.route_speed_class(id);
-        let infantry = self
-            .index_of(id)
-            .and_then(|i| self.units.get(i))
-            .is_some_and(|u| u.kind == super::KIND_INFANTRY);
-        let crush = self.crush_walls();
-        let cost = grid.weighted_step_cost(tx, ty, speed, infantry, false, crush, base);
+        let mover = self.ground_mover_at(id, self.mobility_of(id), self.index_of(id));
+        let cost = grid.weighted_step_cost(tx, ty, mover.speed, mover.infantry, false, mover.crush_walls, base);
         if cost == 0 {
             // Impassable land: callers should also reject via admit; keep a large
             // finite cost so a missed admit cannot look cheaper than a detour.
@@ -300,23 +289,6 @@ impl Battle {
             },
             |a, b| battle.route_terrain_edge_cost(a, b, id),
         )
-    }
-
-    #[inline]
-    fn route_speed_class(&self, id: u32) -> SpeedClass {
-        match self.mobility_of(id) {
-            super::MOBILITY_WATER => SpeedClass::Float,
-            super::MOBILITY_AMPHIBIOUS => SpeedClass::Amphibious,
-            _ if self
-                .index_of(id)
-                .and_then(|i| self.units.get(i))
-                .is_some_and(|u| u.kind == super::KIND_INFANTRY) =>
-            {
-                SpeedClass::Foot
-            }
-            _ if self.crush_walls() => SpeedClass::Track,
-            _ => SpeedClass::Wheel,
-        }
     }
 
     /// Greedy NESW monotone walk from `start` to `goal`.
@@ -376,13 +348,15 @@ impl Battle {
 
     #[inline]
     fn monotone_cell_ok(&self, x: i32, y: i32, mode: u8, id: u32) -> bool {
-        if !self.terrain_passable(x, y, mode) {
-            return false;
-        }
         let Some(i) = self.cell_index(x, y) else {
             return false;
         };
-        !self.route_layer_blocked(i, mode, id)
+        let mover = self.ground_mover_at(id, mode, self.index_of(id));
+        self.ground_surface_allows(i, mode, mover.speed)
+            && self.terrain_grid().is_none_or(|grid| {
+                grid.passable_speed(x, y, mover.speed, mover.infantry, false, mover.crush_walls) != 0
+            })
+            && !self.route_layer_blocked(i, mode, id)
     }
 
     /// Path wrap-up before giving up a sealed near Move.
@@ -401,8 +375,6 @@ impl Battle {
         if start == goal {
             return PathWrapResult::Arrived;
         }
-        // Crushers path with wall overlays passable for this probe.
-        let _ = self.sync_crush_path(id);
         if let Some(step) = self.octile_clear_step(start, goal, id) {
             return PathWrapResult::Step(step);
         }

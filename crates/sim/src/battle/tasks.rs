@@ -73,6 +73,7 @@ impl Battle {
         self.aim_turrets();
         self.resolve_combat();
         self.visit_building_guards();
+        self.finish_drive_aim();
         self.target_watch_ready = false;
         self.visit_projectiles(0);
         self.abilities_on_combat_wounds();

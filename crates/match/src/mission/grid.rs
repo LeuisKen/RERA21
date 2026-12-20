@@ -197,6 +197,7 @@ mod tests {
             wing: None,
             movement_scale: 0,
             locomotor: None,
+            speed_class: None,
             jumpjet: None,
             drive_acceleration: None,
             marquee: Some(true),

@@ -1119,8 +1119,12 @@ impl Battle {
     }
 
     fn exec_stop(&mut self, id: u32) -> bool {
+        let divert = self.index_of(id).and_then(|i| self.takeoff_stop_destination(i));
         self.cancel_unit_orders(&[id]);
         self.stop(&[id]);
+        if let Some(order) = divert && let Some(i) = self.index_of(id) {
+            self.agents[i].order = order;
+        }
         self.order_bank
             .effects
             .push(OrderEffect::HarvestStop { unit: id });
