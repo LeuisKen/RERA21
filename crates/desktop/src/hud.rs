@@ -73,8 +73,6 @@ const MAX_SPEED: u32 = 9;
 const MIN_SPEED: u32 = 1;
 const CUE_TAB: u32 = 114;
 const CUE_ICON_FLASH: u32 = 115;
-const MAX_ICON_FLASHES: usize = 8;
-const MAX_ICON_FLASH_TICKS: u32 = 3600;
 /// Canvas ping half-size in radar pixels (rule colors only; not a substitute art asset).
 const RADAR_EVENT_MARK_HALF: i32 = 3;
 
@@ -1598,7 +1596,7 @@ impl Hud {
             .map(|s| crate::menu::font::measure_wrap(s, text_w, 12).1.min(bottom - y))
             .unwrap_or(0);
         let end = bottom - timer_height;
-        for text in mission.texts.iter().take(4) {
+        for text in &mission.texts {
             if text.is_empty() {
                 continue;
             }
@@ -1732,13 +1730,6 @@ impl Hud {
                 if let Some((type_id, until)) =
                     parse_mission_icon_flash(&cue.value, cue.duration, Some(cue.tick.max(tick)))
                 {
-                    if self.icon_flashes.len() >= MAX_ICON_FLASHES
-                        && !self.icon_flashes.contains_key(&type_id)
-                    {
-                        if let Some(oldest) = self.icon_flashes.keys().next().cloned() {
-                            self.icon_flashes.remove(&oldest);
-                        }
-                    }
                     self.icon_flashes.insert(type_id, until);
                 }
             } else if cue.kind == CUE_RADAR_EVENT {
@@ -2288,7 +2279,7 @@ fn parse_mission_icon_flash(
     if type_id.is_empty() {
         return None;
     }
-    let dur = duration.filter(|&d| d > 0)?.min(MAX_ICON_FLASH_TICKS);
+    let dur = duration.filter(|&d| d > 0)?;
     let start = tick.unwrap_or(0);
     let until = start.saturating_add(dur);
     if until == 0 {

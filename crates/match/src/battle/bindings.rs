@@ -627,7 +627,7 @@ pub fn human_seat_count(seats: &[(u8, u8)], campaign: bool) -> u8 {
         return 1;
     }
     let humans = seats.iter().filter(|(_, cpu)| *cpu == 0).count();
-    humans.max(1).min(8) as u8
+    u8::try_from(humans.max(1)).unwrap_or(u8::MAX)
 }
 
 /// Ore / vein growth gates at session open.
@@ -718,6 +718,7 @@ mod tests {
     #[test]
     fn human_seat_count_defaults() {
         assert_eq!(human_seat_count(&[], false), 1);
+        assert_eq!(human_seat_count(&[(0, 0); 30], false), 30);
         assert_eq!(human_seat_count(&[(0, 0), (1, 1)], false), 1);
         assert_eq!(human_seat_count(&[(0, 0), (1, 0)], false), 2);
         assert_eq!(human_seat_count(&[(0, 0)], true), 1);

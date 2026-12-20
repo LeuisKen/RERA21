@@ -5,7 +5,7 @@ use crate::economy::ledger::{Entry, Ledger};
 use alloc::vec::Vec;
 
 use super::{
-    Agent, Battle, KIND_BASE, KIND_INFANTRY, KIND_TANK, Order, SIDE_ENEMY, SIDE_PLAYER, UNIT_CAP,
+    Agent, Battle, KIND_BASE, KIND_INFANTRY, KIND_TANK, Order, SIDE_ENEMY, SIDE_PLAYER,
     Unit, default_hp,
 };
 
@@ -13,13 +13,10 @@ const INITIAL_CREDITS: u64 = 2000;
 const INCOME_INTERVAL: u32 = 60;
 const INCOME_AMOUNT: u64 = 100;
 const STOCK_CAP: u64 = 500;
-const QUEUE_CAP: usize = 8;
 const REPAIR_COST: u64 = 50;
 const REPAIR_HEAL: i32 = 100;
 const ENEMY_REINFORCE_INTERVAL: u32 = 300;
 const STALEMATE_LIMIT: u32 = 90;
-/// Soft cap so periodic enemy trains cannot pile forever.
-const ENEMY_MOBILE_SOFT_CAP: usize = 6;
 
 /// Per-battle production / economy state. Absent until [`Battle::enable_production`].
 pub(super) struct Production {
@@ -223,9 +220,6 @@ impl Battle {
         if unit.id == 0 || unit.hp <= 0 {
             return false;
         }
-        if self.units.len() + self.carried_count() >= UNIT_CAP {
-            return false;
-        }
         if self.index_of(unit.id).is_some() || self.is_carried(unit.id) {
             return false;
         }
@@ -302,9 +296,6 @@ impl Battle {
         if unit.id == 0 || unit.hp <= 0 {
             return false;
         }
-        if self.units.len() + self.carried_count() >= UNIT_CAP {
-            return false;
-        }
         if self.index_of(unit.id).is_some() || self.is_carried(unit.id) {
             return false;
         }
@@ -328,7 +319,7 @@ impl Battle {
             let base = self.units[pi];
             if unit.kind != KIND_INFANTRY || mode == super::MOBILITY_FLY
                 || base.side != unit.side || base.hp <= 0 || base.kind != KIND_BASE
-                || self.building_up(pi) || self.layer_mark(c, mode) != (pi + 1) as u16
+                || self.building_up(pi) || self.layer_mark(c, mode) != (pi + 1) as u32
                 || self.occ_covered.contains_key(&c)
             {
                 return false;
@@ -391,9 +382,6 @@ impl Battle {
             return Err("no_base");
         }
         let p = self.production.as_ref().unwrap();
-        if p.queue.len() >= QUEUE_CAP {
-            return Err("queue_full");
-        }
         if p.available() < cost {
             return Err("no_credits");
         }
@@ -535,6 +523,7 @@ impl Battle {
         any && self.has_living_base(SIDE_PLAYER) && self.has_living_base(SIDE_ENEMY)
     }
 
+    #[cfg(test)]
     fn enemy_mobile_count(&self) -> usize {
         self.units
             .iter()
@@ -630,12 +619,6 @@ impl Battle {
             }
             p.enemy_counter = 0;
         }
-        if self.enemy_mobile_count() >= ENEMY_MOBILE_SOFT_CAP {
-            return;
-        }
-        if self.units.len() + self.carried_count() >= UNIT_CAP {
-            return;
-        }
         let _ = self.try_spawn_unit(SIDE_ENEMY, KIND_INFANTRY, Order::Idle);
     }
 
@@ -664,9 +647,6 @@ impl Battle {
             }
             p.stalemate_counter = 0;
         }
-        if self.units.len() + self.carried_count() >= UNIT_CAP {
-            return;
-        }
         let target = self
             .units
             .iter()
@@ -680,9 +660,6 @@ impl Battle {
     }
 
     fn try_spawn_unit(&mut self, side: u8, kind: u8, order: Order) -> bool {
-        if self.units.len() + self.carried_count() >= UNIT_CAP {
-            return false;
-        }
         let Some((bx, by)) = self.living_base_cell(side) else {
             return false;
         };
@@ -814,12 +791,12 @@ mod tests {
     }
 
     #[test]
-    fn queue_cap_and_no_base() {
+    fn funded_queue_and_no_base() {
         let mut b = duel_bases();
-        for _ in 0..QUEUE_CAP {
+        for _ in 0..9 {
             assert_eq!(b.produce(KIND_INFANTRY), Ok(()));
         }
-        assert_eq!(b.produce(KIND_INFANTRY), Err("queue_full"));
+        assert_eq!(b.production.as_ref().unwrap().queue.len(), 9);
 
         let w = 4;
         let h = 4;
@@ -994,14 +971,12 @@ mod tests {
     }
 
     #[test]
-    fn enemy_reinforce_respects_soft_cap() {
+    fn reinforcements_continue_while_cells_are_available() {
         let mut b = duel_bases();
-        // Many reinforce intervals; mobiles stay within soft cap (+ at most one stalemate tank).
         for _ in 0..(ENEMY_REINFORCE_INTERVAL * 20) {
             b.production_tick();
         }
-        assert!(b.enemy_mobile_count() <= ENEMY_MOBILE_SOFT_CAP + 1);
-        assert!(b.enemy_mobile_count() >= 1);
+        assert!(b.enemy_mobile_count() > 6);
     }
 
     #[test]
@@ -1153,8 +1128,12 @@ mod tests {
     }
 
     #[test]
-    fn unit_cap_constant_is_4096() {
-        assert_eq!(UNIT_CAP, 4096);
+    fn reinforcement_above_four_thousand_obeys_occupancy() {
+        let units = (0..4096).map(|id| u(id + 1, SIDE_PLAYER, KIND_TANK, (id % 64) as i32, (id / 64) as i32)).collect();
+        let mut b = Battle::new(65, 64, units, open_map(65, 64));
+        assert!(b.reinforce_as(u(4097, SIDE_PLAYER, KIND_TANK, 64, 0), crate::battle::MOBILITY_LAND));
+        assert_eq!(b.units().len(), 4097);
+        assert!(!b.reinforce_as(u(4097, SIDE_PLAYER, KIND_TANK, 64, 1), crate::battle::MOBILITY_LAND));
     }
 
     #[test]

@@ -309,15 +309,7 @@ fn building_footprint(unit: &UnitDto, land: &Terrain, rules: &Ini) -> (i32, i32)
 }
 
 fn parse_foundation(text: &str) -> Option<(i32, i32)> {
-    let t = text.trim();
-    let (a, b) = t.split_once('x').or_else(|| t.split_once('X'))?;
-    let w: i32 = a.trim().parse().ok()?;
-    let h: i32 = b.trim().parse().ok()?;
-    if (1..=12).contains(&w) && (1..=12).contains(&h) {
-        Some((w, h))
-    } else {
-        None
-    }
+    rera21_match::rules::parse_foundation_size(text)
 }
 
 fn known_building_foundation(type_id: &str) -> (i32, i32) {

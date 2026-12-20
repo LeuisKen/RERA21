@@ -3,7 +3,7 @@
 //! Spawner examples keep their placeholder damage.
 
 use super::{
-    SectionIndex, Weapon, WingRules, clamp_name, eq_key, parse_bool, parse_number,
+    SectionIndex, Weapon, WingRules, clamp_name, eq_key, parse_bool,
     parse_u16_clamped, resolve_weapon,
 };
 
@@ -11,8 +11,6 @@ use super::{
 pub const WING_PRIMARY: u8 = 1;
 /// Secondary weapon is a wing launcher (matches sim `WING_SECONDARY`).
 pub const WING_SECONDARY: u8 = 2;
-
-const MAX_WING: u8 = 8;
 
 /// Host `Spawns` names a configured Spawned=yes craft that is not MissileSpawn
 /// and does not itself Spawns another techno (no recursive wing chains).
@@ -60,25 +58,6 @@ fn spawner_weapon(lookup: &SectionIndex<'_>, weapon_name: &str) -> bool {
         return false;
     }
     parse_bool(lookup.value(name, "Spawner").unwrap_or(""), false)
-}
-
-/// Empty / non-finite → `default`; otherwise clamp into 1..=MAX_WING.
-/// Invalid `<=0` must not drop wing parse (would leave launcher direct damage).
-fn clamp_wing_count(raw: &str, default: u8) -> u8 {
-    match parse_number(raw) {
-        None => default,
-        Some(n) if !n.is_finite() => default,
-        Some(n) => {
-            let v = n.trunc() as i64;
-            if v < 1 {
-                1
-            } else if v > i64::from(MAX_WING) {
-                MAX_WING
-            } else {
-                v as u8
-            }
-        }
-    }
 }
 
 /// After missile overlay: wing Spawner copies aircraft Primary damage/verses/targets
@@ -163,8 +142,8 @@ pub(super) fn parse_wing(
     }
 
     // SpawnsNumber = hangar berths on the host; Ammo = bombs per craft (aircraft section).
-    let count = clamp_wing_count(lookup.value(section, "SpawnsNumber").unwrap_or(""), 1);
-    let ammo = clamp_wing_count(lookup.value(&aircraft, "Ammo").unwrap_or(""), 1);
+    let count = parse_u16_clamped(lookup.value(section, "SpawnsNumber").unwrap_or("")).unwrap_or(1).max(1);
+    let ammo = parse_u16_clamped(lookup.value(&aircraft, "Ammo").unwrap_or("")).unwrap_or(1).max(1);
     let reload =
         parse_u16_clamped(lookup.value(section, "SpawnReloadRate").unwrap_or("")).unwrap_or(0);
     let regen =
@@ -233,7 +212,7 @@ mod tests {
                 &[
                     ("Primary", "AirLaunch"),
                     ("Spawns", "ORCA"),
-                    ("SpawnsNumber", "3"),
+                    ("SpawnsNumber", "29"),
                     // Host Ammo must not feed WingRules.ammo (aircraft Ammo does).
                     ("Ammo", "7"),
                     ("SpawnReloadRate", "50"),
@@ -247,7 +226,7 @@ mod tests {
                     ("MissileSpawn", "no"),
                     ("Primary", "OrcaGun"),
                     ("Secondary", "Crash"),
-                    ("Ammo", "4"),
+                    ("Ammo", "301"),
                     ("Strength", "200"),
                     ("Speed", "14"),
                 ],
@@ -292,8 +271,8 @@ mod tests {
         let wing = carrier.wing.as_ref().expect("wing rules");
         assert_eq!(wing.slots, WING_PRIMARY);
         assert_eq!(wing.aircraft, "ORCA");
-        assert_eq!(wing.count, 3);
-        assert_eq!(wing.ammo, 4);
+        assert_eq!(wing.count, 29);
+        assert_eq!(wing.ammo, 301);
         assert_eq!(wing.reload, 50);
         assert_eq!(wing.regen, 100);
 

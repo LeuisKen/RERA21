@@ -180,6 +180,7 @@ fn build_plan(
     active: &[(usize, Seat)],
     stock: bool,
 ) -> Result<OpeningPlan, String> {
+    let colors = setup.resolved_colors();
     let seats: Vec<OpeningSeat> = active
         .iter()
         .enumerate()
@@ -190,11 +191,8 @@ fn build_plan(
                 team: seat.team,
                 cpu: if row == 0 { 0 } else { seat.cpu },
                 country,
-                color: if seat.color < 8 {
-                    seat.color
-                } else {
-                    (i as u8) % 8
-                },
+                color: colors.get(usize::from(Setup::side_for_row(row)))
+                    .copied().flatten().unwrap_or(seat.color),
                 start: if seat.start > 0 {
                     seat.start
                 } else {
@@ -209,8 +207,8 @@ fn build_plan(
     Ok(OpeningPlan {
         map: rera21_match::battle::MapOverride::new(map_id, true),
         budget: OpeningBudget {
-            credits: setup.credits.min(100_000),
-            unit_count: setup.unit_count.min(10),
+            credits: setup.credits,
+            unit_count: setup.unit_count,
         },
         seats,
         remainders: Vec::new(),
@@ -286,6 +284,20 @@ mod tests {
             );
         }
         sections
+    }
+
+    #[test]
+    fn setup_budget_is_not_capped_again_during_placement() {
+        let mut setup = Setup::default();
+        setup.credits = 600_000;
+        setup.unit_count = 512;
+        setup.rows[0].color = 1;
+        let seats = [(0, setup.rows[0]), (1, setup.rows[1])];
+        let plan = build_plan(&setup, "map", &seats, true).unwrap();
+        assert_eq!(plan.budget.credits, 600_000);
+        assert_eq!(plan.budget.unit_count, 512);
+        assert_eq!(plan.seats[0].color, 1);
+        assert_eq!(plan.seats[1].color, 0);
     }
 
     #[test]

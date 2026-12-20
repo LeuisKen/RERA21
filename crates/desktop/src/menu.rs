@@ -443,8 +443,7 @@ impl Menu {
                 }
                 2 => {
                     // Skirmish lobby always reads the skirmish committed pick.
-                    self.maps.leave_campaign_browse();
-                    self.set_page("setup");
+                    self.enter_setup(cfg);
                     false
                 }
                 8 => {
@@ -480,7 +479,7 @@ impl Menu {
             "maps" => match row {
                 0 => {
                     let _ = self.maps.commit(cfg);
-                    self.set_page("setup");
+                    self.enter_setup(cfg);
                     false
                 }
                 8 => {
@@ -540,12 +539,18 @@ impl Menu {
         }
     }
 
+    fn enter_setup(&mut self, cfg: &mut Config) {
+        self.maps.leave_campaign_browse();
+        self.panel.prepare(cfg, self.maps.committed_dialog());
+        self.set_page("setup");
+    }
+
     fn confirm_page(&mut self, cfg: &mut Config) -> bool {
         match self.page {
             "setup" => self.try_start(cfg, false),
             "maps" => {
                 let _ = self.maps.commit(cfg);
-                self.set_page("setup");
+                self.enter_setup(cfg);
                 false
             }
             "campaign" => {
@@ -560,7 +565,7 @@ impl Menu {
                 false
             }
             "single" => {
-                self.set_page("setup");
+                self.enter_setup(cfg);
                 false
             }
             "options" | "notice" | "gallery" => {

@@ -89,8 +89,6 @@ pub struct PingPulse {
     pub y: i32,
 }
 
-/// Soft cap on pending pulses drained per frame.
-const PULSE_CAP: usize = 32;
 /// Baseline SoundHandler gate: 250 ms ≈ 4 ticks at 15 Hz.
 const VOICE_COOLDOWN_TICKS: u32 = 4;
 
@@ -103,16 +101,38 @@ pub struct SessionFeedback {
     last_kind: OrderFeedback,
 }
 
+impl super::BattleSession {
+    /// End a presentation frame after consuming any wanted audio or map pulses.
+    /// Leftovers expire together, even when several logic ticks were batched.
+    pub fn finish_feedback_frame(&mut self) {
+        self.finish_pulses();
+        self.acknowledge_cues(u32::MAX);
+    }
+
+    pub(crate) fn finish_pulses(&mut self) {
+        self.feedback.finish_frame();
+    }
+
+    pub(crate) fn acknowledge_cues(&mut self, through: u32) {
+        if let Some(mission) = self.mission.as_mut() {
+            mission.acknowledge_cues(through);
+        }
+    }
+}
+
 impl SessionFeedback {
-    pub fn clear(&mut self) {
+    pub fn finish_frame(&mut self) {
         self.pulses.clear();
         self.pings.clear();
+    }
+
+    pub fn clear(&mut self) {
+        self.finish_frame();
         self.last_voice_tick = None;
         self.last_kind = OrderFeedback::None;
     }
 
-    /// Record an accepted order. Voice-class pulses respect the cooldown;
-    /// `None` is stored only when explicitly useful for cursor clear.
+    /// Record an accepted order, respecting the voice cooldown.
     pub fn record_order(
         &mut self,
         kind: OrderKind,
@@ -127,25 +147,7 @@ impl SessionFeedback {
         if special {
             fb = fb.special_attack();
         }
-        if fb.is_none() {
-            return;
-        }
-        if !self.voice_allowed(tick, fb) {
-            return;
-        }
-        if self.pulses.len() >= PULSE_CAP {
-            self.pulses.remove(0);
-        }
-        self.pulses.push(FeedbackPulse {
-            kind: fb,
-            tick,
-            unit,
-            x,
-            y,
-            target,
-        });
-        self.last_voice_tick = Some(tick);
-        self.last_kind = fb;
+        self.record_class(fb, tick, unit, x, y, target);
     }
 
     /// Record feedback from a JSON request path where only the class is known.
@@ -164,9 +166,6 @@ impl SessionFeedback {
         if !self.voice_allowed(tick, kind) {
             return;
         }
-        if self.pulses.len() >= PULSE_CAP {
-            self.pulses.remove(0);
-        }
         self.pulses.push(FeedbackPulse {
             kind,
             tick,
@@ -180,26 +179,25 @@ impl SessionFeedback {
     }
 
     pub fn record_ping(&mut self, tick: u32, x: i32, y: i32) {
-        if self.pings.len() >= PULSE_CAP {
-            self.pings.remove(0);
-        }
         self.pings.push(PingPulse { tick, x, y });
     }
 
-    /// Drain order pulses since the last take (keeps capacity).
+    /// Drain order pulses since the last take in this frame.
     /// Single consumption: subsequent drains are empty until new records.
     pub fn drain_orders(&mut self) -> Vec<FeedbackPulse> {
-        let out = core::mem::take(&mut self.pulses);
-        self.pulses.reserve(out.len().min(PULSE_CAP));
-        out
+        if self.pulses.is_empty() {
+            return Vec::new();
+        }
+        core::mem::take(&mut self.pulses)
     }
 
     /// Drain map pings since the last take.
     /// Single consumption: subsequent drains are empty until new records.
     pub fn drain_pings(&mut self) -> Vec<PingPulse> {
-        let out = core::mem::take(&mut self.pings);
-        self.pings.reserve(out.len().min(PULSE_CAP));
-        out
+        if self.pings.is_empty() {
+            return Vec::new();
+        }
+        core::mem::take(&mut self.pings)
     }
 
     /// True when no order / ping pulses remain (post-drain or idle).
@@ -319,6 +317,29 @@ mod tests {
         let drained = fb.drain_orders();
         assert_eq!(drained.len(), 3);
         assert!(fb.pending_orders().is_empty());
+    }
+
+    #[test]
+    fn burst_preserves_every_accepted_pulse_until_presentation() {
+        let mut fb = SessionFeedback::default();
+        for i in 0..96 {
+            let order = if i % 2 == 0 { OrderKind::Attack } else { OrderKind::Move };
+            fb.record_order(order, 7, i + 1, 0, 0, 0, false);
+            fb.record_ping(7, i as i32, 0);
+        }
+        let orders = fb.drain_orders();
+        assert_eq!(orders.len(), 96);
+        assert_eq!((orders[0].unit, orders[95].unit), (1, 96));
+        assert_eq!(fb.pending_pings().len(), 96);
+        assert_eq!(fb.pending_pings()[0].x, 0);
+        fb.finish_frame();
+        assert!(fb.is_clear());
+        fb.record_order(OrderKind::Move, 8, 1, 9, 0, 0, false);
+        assert!(fb.is_clear(), "frame boundary must preserve voice cooldown");
+        fb.record_order(OrderKind::Move, 11, 1, 9, 0, 0, false);
+        assert_eq!(fb.pending_orders().len(), 1);
+        fb.finish_frame();
+        assert!(fb.is_clear());
     }
 
     #[test]

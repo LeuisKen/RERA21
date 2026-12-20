@@ -490,7 +490,7 @@ pub(super) struct SellCandidate {
     pub id: u32,
     pub refund: u32,
     /// Plan index (higher = sold first during recovery); u16::MAX = no plan order.
-    pub plan_order: u16,
+    pub plan_order: usize,
 }
 
 /// AI sell refund: full purchase value (Soylent/Cost). Walls always 0.
@@ -515,32 +515,18 @@ pub(super) fn pick_recovery_sales(
         return (0, credits);
     }
     // Sort copy indices by descending plan_order, then descending id.
-    let mut order = [0u16; 32];
-    let n = candidates.len().min(order.len());
-    for i in 0..n {
-        order[i] = i as u16;
-    }
-    for i in 1..n {
-        let mut j = i;
-        while j > 0 {
-            let a = candidates[order[j] as usize];
-            let b = candidates[order[j - 1] as usize];
-            let better = a.plan_order > b.plan_order
-                || (a.plan_order == b.plan_order && a.id > b.id);
-            if !better {
-                break;
-            }
-            order.swap(j, j - 1);
-            j -= 1;
-        }
-    }
+    let mut order: Vec<_> = (0..candidates.len()).collect();
+    order.sort_unstable_by_key(|&i| {
+        let c = &candidates[i];
+        core::cmp::Reverse((c.plan_order, c.id))
+    });
     let mut cash = credits;
     let mut written = 0usize;
-    for &oi in order[..n].iter() {
+    for oi in order {
         if cash >= need || written >= out.len() {
             break;
         }
-        let c = candidates[oi as usize];
+        let c = candidates[oi];
         if c.refund == 0 {
             continue;
         }
@@ -554,17 +540,9 @@ pub(super) fn pick_recovery_sales(
 /// Fire-sale: every candidate including zero-refund walls (stable ascending id).
 /// Retail Sell_Back(1) packs the whole base; walls still leave for 0 credits.
 pub(super) fn pick_liquidation_sales(candidates: &[SellCandidate], out: &mut [u32]) -> usize {
-    let mut ids = [0u32; 32];
-    let mut n = 0usize;
-    for c in candidates {
-        if n >= ids.len() {
-            break;
-        }
-        ids[n] = c.id;
-        n += 1;
-    }
-    ids[..n].sort_unstable();
-    let take = n.min(out.len());
+    let mut ids: Vec<_> = candidates.iter().map(|c| c.id).collect();
+    ids.sort_unstable();
+    let take = ids.len().min(out.len());
     out[..take].copy_from_slice(&ids[..take]);
     take
 }
@@ -572,6 +550,18 @@ pub(super) fn pick_liquidation_sales(candidates: &[SellCandidate], out: &mut [u3
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_base_sales_cover_all_plan_entries() {
+        let cands: Vec<_> = (1..=96).map(|id| SellCandidate {
+            id, refund: 1, plan_order: id as usize,
+        }).collect();
+        let mut ids = vec![0; 96];
+        assert_eq!(pick_recovery_sales(&cands, 0, 96, &mut ids), (96, 96));
+        assert_eq!((ids[0], ids[95]), (96, 1));
+        assert_eq!(pick_liquidation_sales(&cands, &mut ids), 96);
+        assert_eq!((ids[0], ids[95]), (1, 96));
+    }
 
     #[test]
     fn production_mode_starved_clears_above_cutoff() {

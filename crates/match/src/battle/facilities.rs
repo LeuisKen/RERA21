@@ -32,15 +32,6 @@ pub(super) use energy::{
 };
 pub(super) use infiltration::InfiltrateEffects as FacilityInfiltrateEffects;
 
-/// Upper bound for self-heal frame intervals after trunc.
-const MAX_FRAMES: u32 = 1_000_000;
-/// Upper bound for self-heal HP amount after trunc.
-const MAX_HEAL_AMOUNT: i32 = 10_000;
-/// Upper bound for per-building heal gain stacks.
-const MAX_GAIN: u32 = 255;
-/// Upper bound for cash startup / amount / delay after trunc.
-const MAX_CASH: u32 = 1_000_000_000;
-
 #[derive(Clone, Copy, Debug)]
 struct CashRules {
     startup: u32,
@@ -953,7 +944,7 @@ impl Facilities {
             let si = usize::from(unit.side);
             let amount = match unit.kind {
                 KIND_INFANTRY if heal_inf && infantry_gain[si] > 0 => {
-                    h.infantry_amount.saturating_mul(infantry_gain[si] as i32)
+                    h.infantry_amount.saturating_mul(i32::try_from(infantry_gain[si]).unwrap_or(i32::MAX))
                 }
                 KIND_TANK => {
                     let tid = meta.get(&unit.id).and_then(|m| m.type_id.as_deref());
@@ -964,12 +955,12 @@ impl Facilities {
                     } else if mobile.organic {
                         // Organic vehicles share the infantry arm / interval / amount.
                         if heal_inf && infantry_gain[si] > 0 {
-                            h.infantry_amount.saturating_mul(infantry_gain[si] as i32)
+                            h.infantry_amount.saturating_mul(i32::try_from(infantry_gain[si]).unwrap_or(i32::MAX))
                         } else {
                             0
                         }
                     } else if heal_unt && units_gain[si] > 0 {
-                        h.unit_amount.saturating_mul(units_gain[si] as i32)
+                        h.unit_amount.saturating_mul(i32::try_from(units_gain[si]).unwrap_or(i32::MAX))
                     } else {
                         0
                     }
@@ -1145,10 +1136,10 @@ fn parse_facility_marks_indexed(
         } else if eq_key(k, "Power") {
             m.power = parse_i32_floor(v).unwrap_or(0);
         } else if eq_key(k, "Cost") {
-            cost = clamp_u32_trunc(v, 0, MAX_CASH);
+            cost = clamp_u32_trunc(v, 0, u32::MAX);
         } else if eq_key(k, "Soylent") {
             saw_soylent = true;
-            soylent = clamp_u32_trunc(v, 0, MAX_CASH);
+            soylent = clamp_u32_trunc(v, 0, u32::MAX);
         }
     }
     if vehicle_bunkerable_default && !saw_bunkerable {
@@ -1175,16 +1166,16 @@ fn parse_facility_marks_indexed(
 fn parse_heal_rules_indexed(index: &HashMap<String, &[(String, String)]>) -> HealRules {
     let mut heal = HealRules::default();
     if let Some(v) = section_value_indexed(index, "general", "SelfHealInfantryFrames") {
-        heal.infantry_frames = clamp_u32_trunc(v, 1000, MAX_FRAMES);
+        heal.infantry_frames = clamp_u32_trunc(v, 1000, u32::MAX);
     }
     if let Some(v) = section_value_indexed(index, "general", "SelfHealInfantryAmount") {
-        heal.infantry_amount = clamp_i32_trunc(v, 1, MAX_HEAL_AMOUNT);
+        heal.infantry_amount = clamp_i32_trunc(v, 1, i32::MAX);
     }
     if let Some(v) = section_value_indexed(index, "general", "SelfHealUnitFrames") {
-        heal.unit_frames = clamp_u32_trunc(v, 1000, MAX_FRAMES);
+        heal.unit_frames = clamp_u32_trunc(v, 1000, u32::MAX);
     }
     if let Some(v) = section_value_indexed(index, "general", "SelfHealUnitAmount") {
-        heal.unit_amount = clamp_i32_trunc(v, 1, MAX_HEAL_AMOUNT);
+        heal.unit_amount = clamp_i32_trunc(v, 1, i32::MAX);
     }
     heal
 }
@@ -1206,17 +1197,17 @@ fn parse_type_bonus_indexed(
     for (k, v) in entries {
         if eq_key(k, "ProduceCashStartup") {
             saw_cash = true;
-            startup = Some(clamp_u32_trunc(v, 0, MAX_CASH));
+            startup = Some(clamp_u32_trunc(v, 0, u32::MAX));
         } else if eq_key(k, "ProduceCashAmount") {
             saw_cash = true;
-            amount = Some(clamp_u32_trunc(v, 0, MAX_CASH));
+            amount = Some(clamp_u32_trunc(v, 0, u32::MAX));
         } else if eq_key(k, "ProduceCashDelay") {
             saw_cash = true;
-            delay = Some(clamp_u32_trunc(v, 0, MAX_CASH));
+            delay = Some(clamp_u32_trunc(v, 0, u32::MAX));
         } else if eq_key(k, "InfantryGainSelfHeal") {
-            infantry_gain = clamp_u32_trunc(v, 0, MAX_GAIN);
+            infantry_gain = clamp_u32_trunc(v, 0, u32::MAX);
         } else if eq_key(k, "UnitsGainSelfHeal") {
-            units_gain = clamp_u32_trunc(v, 0, MAX_GAIN);
+            units_gain = clamp_u32_trunc(v, 0, u32::MAX);
         }
     }
 

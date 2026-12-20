@@ -6,7 +6,7 @@ use super::clock::BattleClock;
 use super::{MAX_INPUT, Report, launch, list_profiles};
 use std::cell::RefCell;
 
-/// Separate battle exchange for v2 snapshots (up to 2048×2048 / 4096 units).
+/// Separate battle exchange for v2 snapshots (up to 2048×2048).
 const BATTLE_CAPACITY_V2: usize = 4 * 1024 * 1024;
 
 thread_local! {
@@ -54,12 +54,25 @@ pub extern "C" fn battle(len: u32) -> u32 {
     BATTLE.with(|session| {
         BUFFER.with_borrow_mut(|bytes| {
             let reply = match bytes.get(..len as usize) {
-                Some(input) => session.borrow_mut().handle(input),
+                Some(input) => {
+                    let mut session = session.borrow_mut();
+                    let response = session.handle(input);
+                    session.finish_pulses();
+                    response
+                }
                 None => BattleResponse::error("input_too_large"),
             };
             write_response(bytes, &reply)
         })
     })
+}
+
+/// A snapshot can be fetched multiple times before the host presents it.
+// SAFETY: only advances the current instance's presentation cursor.
+#[allow(unsafe_code)]
+#[unsafe(export_name = "rera21_battle_ack_cues_v1")]
+pub extern "C" fn battle_ack_cues(through: u32) {
+    BATTLE.with_borrow_mut(|session| session.acknowledge_cues(through));
 }
 
 // SAFETY: lazy heap slab; pointer stays fixed for the instance lifetime.
@@ -84,7 +97,12 @@ pub extern "C" fn battle_v2(len: u32) -> u32 {
         BATTLE_BUFFER_V2.with_borrow_mut(|slot| {
             let bytes = battle_buffer_v2_bytes(slot);
             let reply = match bytes.get(..len as usize) {
-                Some(input) => session.borrow_mut().handle(input),
+                Some(input) => {
+                    let mut session = session.borrow_mut();
+                    let response = session.handle(input);
+                    session.finish_pulses();
+                    response
+                }
                 None => BattleResponse::error("input_too_large"),
             };
             write_battle_v2(bytes, &reply)

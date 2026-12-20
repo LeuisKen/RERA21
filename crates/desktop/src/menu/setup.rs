@@ -5,12 +5,14 @@
 
 use crate::canvas::{Canvas, Image};
 use crate::config::{
-    Config, RANDOM_COUNTRY, Seat, country_display_index, country_dropdown_len,
+    Config, RANDOM_COUNTRY, Seat, Setup, country_display_index, country_dropdown_len,
     country_from_dropdown, faction_for_country, seat_country_valid,
 };
 use crate::library::Library;
+use rera21_assets::ini::Ini;
 use rera21_assets::pal::{Palette, Pcx};
 use rera21_assets::shp::Shp;
+use rera21_match::rules::{MpDialog, Sections};
 
 const PANEL_RIGHT: i32 = 632;
 const HEADER_Y: i32 = 35;
@@ -133,6 +135,49 @@ pub(super) struct OpenDrop {
     pub(super) field: Field,
 }
 
+const DIALOG: &str = "MultiplayerDialogSettings";
+
+fn profile_dialog(lib: &Library) -> Option<Vec<(String, String)>> {
+    // Use the first usable rules file for this profile, even if it omits the dialog.
+    let ini = lib.rules_ini_names().iter().find_map(|name| {
+        let ini = Ini::parse(&lib.read(name).ok()?).ok()?;
+        let populated = ini.names().next().is_some();
+        populated.then_some(ini)
+    })?;
+    Some(ini.section(DIALOG)?.to_vec())
+}
+
+pub(super) fn map_dialog(bytes: &[u8]) -> Option<Vec<(String, String)>> {
+    // Most maps have no overrides. Only parse a matching INI while its preview
+    // bytes are already available, and retain just the dialog section.
+    if !bytes.split(|&b| b == b'[').skip(1).any(|section| {
+        section
+            .get(..DIALOG.len())
+            .is_some_and(|name| name.eq_ignore_ascii_case(DIALOG.as_bytes()))
+    }) {
+        return None;
+    }
+    Some(Ini::parse(bytes).ok()?.section(DIALOG)?.to_vec())
+}
+
+fn dialog_rules(base: Option<&[(String, String)]>, overlay: &[(String, String)]) -> MpDialog {
+    // Missing keys retain the classic menu settings. Explicit zero units is valid.
+    let mut rows = vec![
+        ("UnitCount".into(), Setup::default().unit_count.to_string()),
+        ("MoneyIncrement".into(), "1000".into()),
+    ];
+    if let Some(base) = base {
+        // The match overlays existing rule sections, with the last key winning.
+        rows.extend_from_slice(base);
+        rows.extend_from_slice(overlay);
+    }
+    let mut mp = MpDialog::from_sections(&Sections::from([(DIALOG.to_owned(), rows)]));
+    mp.max_money = mp.max_money.max(mp.min_money);
+    mp.max_unit_count = mp.max_unit_count.max(mp.min_unit_count);
+    mp.money_increment = mp.money_increment.max(1);
+    mp
+}
+
 /// Interactive skirmish seat / option panel (left 632 px).
 pub struct Panel {
     pub flags: [Option<Image>; 11],
@@ -145,6 +190,8 @@ pub struct Panel {
     pub arrow_press: Option<Image>,
     pub(super) open: Option<OpenDrop>,
     pub(super) drag: Option<SliderKind>,
+    base_dialog: Option<Vec<(String, String)>>,
+    dialog: MpDialog,
 }
 
 impl Panel {
@@ -158,7 +205,10 @@ impl Panel {
             .or_else(|| load_shp_frame(lib, "dnarrow.shp", "shell.pal", 0))
             .or_else(|| Some(make_red_arrow()));
         let arrow_press = load_pcx(lib, "dnarrowp.pcx").or_else(|| arrow.clone());
+        let base_dialog = profile_dialog(lib);
         Self {
+            dialog: dialog_rules(base_dialog.as_deref(), &[]),
+            base_dialog,
             flags,
             check_on: load_pcx(lib, "cce_i.pcx"),
             check_off: load_pcx(lib, "cue_i.pcx"),
@@ -168,6 +218,24 @@ impl Panel {
             open: None,
             drag: None,
         }
+    }
+
+    pub(super) fn prepare(&mut self, cfg: &mut Config, overlay: &[(String, String)]) {
+        self.dialog = dialog_rules(self.base_dialog.as_deref(), overlay);
+        let mp = &self.dialog;
+        let setup = &mut cfg.setup;
+        if !setup.skirmish_sliders_initialized {
+            let initial = Setup::default();
+            if setup.credits == initial.credits {
+                setup.credits = mp.money;
+            }
+            if setup.unit_count == initial.unit_count {
+                setup.unit_count = mp.unit_count;
+            }
+            setup.skirmish_sliders_initialized = true;
+        }
+        setup.credits = setup.credits.clamp(mp.min_money, mp.max_money);
+        setup.unit_count = setup.unit_count.clamp(mp.min_unit_count, mp.max_unit_count);
     }
 
     /// Paint headers, seats, flags, checkboxes, and sliders into an 800×600 canvas.
@@ -370,14 +438,22 @@ impl Panel {
             );
             c.outline(SLIDER_X0, track_y, SLIDER_TRACK_W, SLIDER_H, BORDER);
             let (value, t) = match i {
-                0 => (cfg.speed as i32, cfg.speed as f32 / 9.0),
+                0 => (cfg.speed, cfg.speed as f32 / 9.0),
                 1 => (
-                    cfg.setup.credits as i32,
-                    (cfg.setup.credits.saturating_sub(5_000)) as f32 / 5_000.0,
+                    cfg.setup.credits,
+                    slider_position(
+                        cfg.setup.credits,
+                        self.dialog.min_money,
+                        self.dialog.max_money,
+                    ),
                 ),
                 _ => (
-                    i32::from(cfg.setup.unit_count),
-                    f32::from(cfg.setup.unit_count) / 10.0,
+                    cfg.setup.unit_count,
+                    slider_position(
+                        cfg.setup.unit_count,
+                        self.dialog.min_unit_count,
+                        self.dialog.max_unit_count,
+                    ),
                 ),
             };
             let gw = self.grip.as_ref().map(|g| g.w as i32).unwrap_or(10);
@@ -389,10 +465,10 @@ impl Panel {
                 c.rect(gx - 5, cy - 6, 10, 12, YELLOW);
                 c.outline(gx - 5, cy - 6, 10, 12, BORDER);
             }
-            let vw = SLIDER_VALUE_X1 - SLIDER_VALUE_X0;
+            let label = format!("{value}");
+            let vw = (SLIDER_VALUE_X1 - SLIDER_VALUE_X0).max(label.len() as i32 * 9 + 2);
             c.rect(SLIDER_VALUE_X0, track_y, vw, SLIDER_H, VALUE_BG);
             c.outline(SLIDER_VALUE_X0, track_y, vw, SLIDER_H, VALUE_EDGE);
-            let label = format!("{value}");
             super::font::label(
                 c,
                 &label,
@@ -431,7 +507,7 @@ impl Panel {
             "up" => self.drag.take().is_some(),
             "move" => {
                 if let Some(kind) = self.drag {
-                    apply_slider(cfg, kind, x);
+                    apply_slider(cfg, &self.dialog, kind, x);
                     return true;
                 }
                 false
@@ -480,7 +556,7 @@ impl Panel {
                     1 => SliderKind::Credits,
                     _ => SliderKind::Units,
                 };
-                apply_slider(cfg, kind, x);
+                apply_slider(cfg, &self.dialog, kind, x);
                 self.drag = Some(kind);
                 return true;
             }
@@ -824,20 +900,37 @@ fn slider_grip_x(t: f32, grip_w: i32) -> i32 {
     left + gw / 2
 }
 
-fn apply_slider(cfg: &mut Config, kind: SliderKind, x: i32) {
-    // Map inclusive ends [SLIDER_X0, SLIDER_X1] → [0, 1]; outside clamps.
-    let span = (SLIDER_X1 - SLIDER_X0).max(1) as f32;
-    let t = ((x - SLIDER_X0) as f32 / span).clamp(0.0, 1.0);
+fn slider_position(value: u32, min: u32, max: u32) -> f32 {
+    (value.clamp(min, max) - min) as f32 / (max - min).max(1) as f32
+}
+
+fn slider_value(x: i32, min: u32, max: u32, increment: u32) -> u32 {
+    // Snap to the nearest legal value, including a possibly shorter last step.
+    // Keep sub-step precision until the comparison, even for a full u32 range.
+    let pixels = (SLIDER_X1 - SLIDER_X0) as u64;
+    let distance = (x.clamp(SLIDER_X0, SLIDER_X1) - SLIDER_X0) as u64;
+    let target = distance * u64::from(max - min);
+    let step = pixels * u64::from(increment);
+    let lower = target / step * step;
+    let upper = (lower + step).min(pixels * u64::from(max - min));
+    let nearest = if target - lower < upper - target {
+        lower
+    } else {
+        upper
+    };
+    min + (nearest / pixels) as u32
+}
+
+fn apply_slider(cfg: &mut Config, mp: &MpDialog, kind: SliderKind, x: i32) {
     match kind {
         SliderKind::Speed => {
-            cfg.speed = (t * 9.0).round() as u32;
+            cfg.speed = slider_value(x, 0, 9, 1);
         }
         SliderKind::Credits => {
-            let step = (t * 5.0).round() as u32;
-            cfg.setup.credits = 5_000 + step * 1_000;
+            cfg.setup.credits = slider_value(x, mp.min_money, mp.max_money, mp.money_increment);
         }
         SliderKind::Units => {
-            cfg.setup.unit_count = (t * 10.0).round() as u8;
+            cfg.setup.unit_count = slider_value(x, mp.min_unit_count, mp.max_unit_count, 1);
         }
     }
 }
@@ -1239,6 +1332,79 @@ mod tests {
         panel.close();
         assert!(panel.open.is_none());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn skirmish_sliders_follow_profile_bounds_and_retain_player_choices() {
+        let root = temp_root("dialog");
+        write_bytes(
+            &root.join("rules.ini"),
+            b"[MultiplayerDialogSettings]\nMaxUnitCount=2\n",
+        );
+        write_bytes(
+            &root.join("rulesmd.ini"),
+            b"[MultiplayerDialogSettings]\nMinUnitCount=8\nUnitCount=320\nMaxUnitCount=512\n\
+              MinMoney=2000\nMoney=13750\nMaxMoney=22000\nMoneyIncrement=250\n",
+        );
+        let lib = open_lib(&root);
+        let mut cfg = base_cfg(&root);
+        let mut panel = Panel::new(&lib);
+        panel.prepare(&mut cfg, &[]);
+        assert_eq!((cfg.setup.unit_count, cfg.setup.credits), (320, 13_750));
+        let mid = (SLIDER_X0 + SLIDER_X1) / 2;
+        for (x, count, money) in [
+            (SLIDER_X0, 8, 2_000),
+            (mid, 260, 12_000),
+            (SLIDER_X1, 512, 22_000),
+        ] {
+            for y in [SLIDER_YS[1], SLIDER_YS[2]] {
+                assert!(panel.pointer("down", x, y, &mut cfg, 2));
+                assert!(panel.pointer("up", x, y, &mut cfg, 2));
+            }
+            assert_eq!((cfg.setup.unit_count, cfg.setup.credits), (count, money));
+        }
+        assert_eq!(slider_position(260, 8, 512), 0.5);
+        assert!(panel.pointer("down", SLIDER_X0, SLIDER_YS[1], &mut cfg, 2));
+        assert!(panel.pointer("move", SLIDER_X0 + 1, SLIDER_YS[1], &mut cfg, 2));
+        assert!(panel.pointer("up", SLIDER_X0 + 1, SLIDER_YS[1], &mut cfg, 2));
+        let mut reopened = Panel::new(&lib);
+        reopened.prepare(&mut cfg, &[]);
+        assert_eq!((cfg.setup.unit_count, cfg.setup.credits), (512, 2_250));
+        let rows = map_dialog(b"[multiplayerdialogsettings]\nMaxUnitCount=48\n").unwrap();
+        reopened.prepare(&mut cfg, &rows);
+        assert_eq!((cfg.setup.unit_count, cfg.setup.credits), (48, 2_250));
+        let mut restored = base_cfg(&root);
+        restored.setup.unit_count = 299;
+        restored.setup.credits = 8_000;
+        restored.setup.seed = Some(17);
+        restored.speed = 7;
+        reopened.prepare(&mut restored, &[]);
+        assert_eq!((restored.setup.unit_count, restored.setup.credits), (299, 8_000));
+        assert_eq!((restored.setup.seed, restored.speed), (Some(17), 7));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn skirmish_sliders_handle_zero_fixed_and_wide_ranges() {
+        let classic = dialog_rules(None, &[]);
+        assert_eq!((classic.unit_count, classic.money_increment), (10, 1_000));
+        let rows = map_dialog(
+            b"[MultiplayerDialogSettings]\nUnitCount=0\nMaxUnitCount=0\n\
+              MinMoney=8000\nMaxMoney=5000\nMoneyIncrement=0\n",
+        )
+        .unwrap();
+        let mp = dialog_rules(Some(&[]), &rows);
+        assert_eq!((mp.unit_count, mp.max_unit_count), (0, 0));
+        assert_eq!(
+            (mp.min_money, mp.max_money, mp.money_increment),
+            (8_000, 8_000, 1)
+        );
+        assert_eq!(slider_position(0, 0, 0), 0.0);
+        assert_eq!(slider_value(SLIDER_X1, 0, 0, 1), 0);
+        assert_eq!(slider_value(SLIDER_X1, 100, 550, 200), 550);
+        assert_eq!(slider_value(i32::MIN, 10, u32::MAX, 1), 10);
+        assert_eq!(slider_value(i32::MAX, 10, u32::MAX, 1), u32::MAX);
+        assert_eq!(slider_value(SLIDER_X1, 10, u32::MAX, u32::MAX), u32::MAX);
     }
 
     #[test]

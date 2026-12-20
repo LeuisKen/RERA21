@@ -46,7 +46,9 @@ pub struct Seat {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Setup {
     pub credits: u32,
-    pub unit_count: u8,
+    pub unit_count: u32,
+    /// Keep player choices when the shell is recreated after a match.
+    pub(crate) skirmish_sliders_initialized: bool,
     /// Setup checkboxes: [0] short/quick game (wired), [1] MCV redeploy,
     /// [2] crates, [3] superweapons, [4] ally-build. [0] and [4] affect skirmish.
     pub flags: [bool; 5],
@@ -79,6 +81,7 @@ impl Default for Setup {
         Self {
             credits: 10_000,
             unit_count: 10,
+            skirmish_sliders_initialized: false,
             // Flags 1 through 3 currently stay menu-only.
             flags: [true; 5],
             rows,

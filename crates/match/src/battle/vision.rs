@@ -110,6 +110,8 @@ struct ExploredPlane {
     width: i32,
     height: i32,
     bytes: Vec<u8>,
+    /// Once a disk reveals the whole map, further reveals are free until a clear.
+    known_full: bool,
 }
 
 impl ExploredPlane {
@@ -119,6 +121,7 @@ impl ExploredPlane {
             width,
             height,
             bytes: vec![0u8; cells.div_ceil(8)],
+            known_full: false,
         }
     }
 
@@ -144,6 +147,7 @@ impl ExploredPlane {
             *byte |= mask;
         } else {
             *byte &= !mask;
+            self.known_full = false;
         }
         was != value
     }
@@ -165,6 +169,10 @@ impl ExploredPlane {
             return false;
         }
         if value {
+            if self.known_full {
+                return false;
+            }
+            self.known_full = true;
             if self.all_eq(true) {
                 return false;
             }
@@ -173,6 +181,7 @@ impl ExploredPlane {
             true
         } else if self.bytes.iter().any(|&b| b != 0) {
             self.bytes.fill(0);
+            self.known_full = false;
             true
         } else {
             false
@@ -202,6 +211,7 @@ impl ExploredPlane {
             return false;
         }
         self.bytes.copy_from_slice(&other.bytes);
+        self.known_full = other.known_full;
         true
     }
 
@@ -234,6 +244,9 @@ impl ExploredPlane {
         let end = end.min(cells - 1);
         if end < start {
             return false;
+        }
+        if !value {
+            self.known_full = false;
         }
         let mut changed = false;
         let mut i = start;
@@ -726,20 +739,7 @@ impl VisionState {
     }
 
     fn paint_source(&mut self, source: &SightSource) -> bool {
-        let radius = source.radius.max(0);
-        let fw = source.footprint_w.max(1);
-        let fh = source.footprint_h.max(1);
-        let mut changed = false;
-        for oy in 0..fh {
-            for ox in 0..fw {
-                let cx = source.x.saturating_add(ox);
-                let cy = source.y.saturating_add(oy);
-                if self.paint_disk(cx, cy, radius, true) {
-                    changed = true;
-                }
-            }
-        }
-        changed
+        self.paint_footprint(*source, true)
     }
 
     fn bump(&mut self) {
@@ -754,22 +754,44 @@ impl VisionState {
     }
 
     fn paint_disk(&mut self, cx: i32, cy: i32, radius: i32, value: bool) -> bool {
+        self.paint_footprint(
+            SightSource { x: cx, y: cy, radius, footprint_w: 1, footprint_h: 1 },
+            value,
+        )
+    }
+
+    /// The union of equal disks on a rectangular footprint is one span per row.
+    /// Use the closest footprint row and expand its endpoints, clipped to the map.
+    fn paint_footprint(&mut self, source: SightSource, value: bool) -> bool {
+        if value && self.explored.known_full {
+            return false;
+        }
+        let SightSource { x: cx, y: cy, radius, footprint_w, footprint_h } = source;
+        let right = cx.saturating_add(footprint_w.max(1) - 1);
+        let bottom = cy.saturating_add(footprint_h.max(1) - 1);
         let radius = radius.max(0);
-        // Bounding square, then per-row Euclidean span (same cells as cell-wise).
         let min_x = cx.saturating_sub(radius).max(0);
-        let max_x = cx.saturating_add(radius).min(self.width.saturating_sub(1));
+        let max_x = right.saturating_add(radius).min(self.width.saturating_sub(1));
         let min_y = cy.saturating_sub(radius).max(0);
-        let max_y = cy.saturating_add(radius).min(self.height.saturating_sub(1));
+        let max_y = bottom.saturating_add(radius).min(self.height.saturating_sub(1));
         if min_x > max_x || min_y > max_y {
             return false;
         }
         // dx²+dy² <= r²+1 (r=1 keeps the 8-neighbourhood). u64 avoids overflow on huge r.
         let r = u64::from(u32::try_from(radius).unwrap_or(0));
         let limit = r.saturating_mul(r).saturating_add(1);
+        if min_x == 0 && min_y == 0 && max_x == self.width - 1 && max_y == self.height - 1 {
+            // The farthest map corner is at the larger uncovered gap on each axis.
+            let dx = cx.max(max_x.saturating_sub(right)).max(0) as u64;
+            let dy = cy.max(max_y.saturating_sub(bottom)).max(0) as u64;
+            if dx * dx + dy * dy <= limit {
+                return self.set_all(value);
+            }
+        }
         let width = self.width as usize;
         let mut changed = false;
         for y in min_y..=max_y {
-            let dy = u64::from(y.abs_diff(cy));
+            let dy = u64::from(y.abs_diff(y.clamp(cy, bottom)));
             let dy2 = dy.saturating_mul(dy);
             if dy2 > limit {
                 continue;
@@ -780,7 +802,7 @@ impl VisionState {
                 Err(_) => i32::MAX,
             };
             let lo = cx.saturating_sub(dx_max).max(min_x);
-            let hi = cx.saturating_add(dx_max).min(max_x);
+            let hi = right.saturating_add(dx_max).min(max_x);
             if lo > hi {
                 continue;
             }
@@ -844,8 +866,8 @@ pub fn shares_live_sight(side: u8) -> bool {
     side == SIDE_PLAYER || side == SIDE_ALLY
 }
 
-pub fn sight_radius(sight: Option<u16>) -> i32 {
-    i32::from(sight.unwrap_or(DEFAULT_SIGHT))
+pub fn sight_radius(battle: &super::Battle, id: u32, sight: Option<u16>) -> i32 {
+    i32::from(battle.effective_sight_cells(id, sight.unwrap_or(DEFAULT_SIGHT)))
 }
 
 /// STANDARD base64 of an already-packed LSB-first explored plane.
@@ -1479,6 +1501,57 @@ mod tests {
         assert!(vision.is_explored(5, 5));
         assert!(vision.is_explored(7, 5));
         assert!(vision.revision() > rev);
+    }
+
+    #[test]
+    fn whole_map_footprints_survive_hide_copy_and_reset() {
+        let mut vision = VisionState::new(37, 29);
+        let giant = SightSource {
+            x: -1,
+            y: -1,
+            radius: 0,
+            footprint_w: i32::MAX,
+            footprint_h: i32::MAX,
+        };
+        vision.refresh_from(&[giant]);
+        assert!(vision.explored.known_full);
+        assert!(vision.explored.all_eq(true));
+        let revision = vision.revision();
+        let moving = SightSource {
+            x: 20,
+            y: 15,
+            radius: i32::from(u16::MAX),
+            footprint_w: 1,
+            footprint_h: 1,
+        };
+        vision.refresh_from(&[moving]);
+        assert_eq!(vision.revision(), revision);
+        assert!(vision.hide_disk(8, 9, 1));
+        assert!(!vision.is_explored(8, 9));
+        vision.refresh_from(&[moving]);
+        assert!(vision.explored.all_eq(true));
+        assert!(vision.copy_explored_from(&VisionState::new(37, 29)));
+        assert!(!vision.is_explored(8, 9));
+        vision.refresh_from(&[moving]);
+        assert!(vision.explored.all_eq(true));
+        vision.apply_effect(SightEffect::Reset);
+        vision.refresh_from(&[moving]);
+        assert!(vision.explored.all_eq(true));
+    }
+
+    #[test]
+    fn large_and_clipped_footprints_match_the_union_of_their_cells() {
+        for (x, y, radius) in [(-4, -3, 1), (7, 9, 0), (-3, 3, 12), (24, 21, 20), (6, 4, 75)] {
+            let mut fast = VisionState::new(23, 19);
+            let mut slow = VisionState::new(23, 19);
+            fast.reveal_building(x, y, 7, 4, radius);
+            for oy in 0..4 {
+                for ox in 0..7 {
+                    slow.paint_disk_cellwise(x + ox, y + oy, radius, true);
+                }
+            }
+            assert_eq!(fast.explored.bytes, slow.explored.bytes);
+        }
     }
 
     #[test]

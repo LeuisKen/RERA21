@@ -434,7 +434,7 @@ impl Battle {
             self.cell_index(self.units[ui].x, self.units[ui].y),
             self.cell_index(nx, ny),
         ) {
-            let mark = (ui as u16).saturating_add(1);
+            let mark = (ui as u32).saturating_add(1);
             self.set_layer_mark(f, mode, 0);
             self.set_layer_mark(t, mode, mark);
         }

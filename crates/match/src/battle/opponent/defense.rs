@@ -274,31 +274,17 @@ pub(super) fn choose_defense(
 
     for &category in &order {
         // Candidates with positive value in this category, reverse registration order.
-        let mut picks: [DefenseType; 16] = [DefenseType {
-            index: 0,
-            values: [0; 3],
-        }; 16];
-        let mut pick_len = 0usize;
-        for &cand in candidates.iter().rev() {
-            if cand.values[category] > 0 && pick_len < picks.len() {
-                picks[pick_len] = cand;
-                pick_len += 1;
-            }
-        }
-        if pick_len == 0 {
+        let mut picks = candidates.iter().rev().filter(|p| p.values[category] > 0);
+        let Some(mut picked) = picks.next() else {
             continue;
-        }
-        let mut picked = picks[0];
-        if pick_len > 1 {
-            let mut total = 0i32;
-            for p in picks[..pick_len].iter() {
-                total = total.saturating_add(p.values[category]);
-            }
+        };
+        let total = picks.fold(picked.values[category], |n, p| n.saturating_add(p.values[category]));
+        if total > picked.values[category] {
             let mut remaining = draw(1, total);
-            for p in picks[..pick_len].iter() {
+            for p in candidates.iter().rev().filter(|p| p.values[category] > 0) {
                 remaining -= p.values[category];
                 if remaining <= 0 {
-                    picked = *p;
+                    picked = p;
                     break;
                 }
             }

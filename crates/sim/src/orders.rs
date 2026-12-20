@@ -7,13 +7,6 @@ pub mod admission;
 pub mod batch;
 pub mod undo;
 
-/// Hard cap on units processed by one OrderUnits action (baseline `ORDER_UNIT_LIMIT`).
-pub const ORDER_UNIT_LIMIT: u32 = 128;
-/// Wait ticks inserted between a queued order and the next (baseline WaitTicks 5).
-pub const QUEUE_GAP_TICKS: u32 = 5;
-/// Soft cap on pending orders per living unit (contiguous ring).
-pub const MAX_QUEUED_PER_UNIT: u32 = 16;
-
 /// Baseline `OrderType` discriminant. Stable numeric order — do not renumber.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 #[repr(u8)]

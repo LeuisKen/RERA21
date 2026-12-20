@@ -8,9 +8,6 @@ use super::{
     SIDE_ENEMY, SIDE_NEUTRAL, SIDE_PLAYER, maneuvers::Maneuver, rings,
 };
 
-/// Chrono placement searches at most this Chebyshev radius around the waypoint.
-const TELEPORT_RADIUS: i32 = 10;
-
 impl Battle {
     /// Remove living units by id. Campaign only; clears occupancy, control, and cargo.
     pub fn scenario_destroy(&mut self, ids: &[u32]) {
@@ -116,7 +113,7 @@ impl Battle {
             let _ = self.scenario_bridge_cell_damage(x, y);
             return;
         }
-        let ui = usize::from(mark.saturating_sub(1));
+        let ui = mark.saturating_sub(1) as usize;
         if ui >= self.units.len() || self.units[ui].hp <= 0 {
             let _ = self.scenario_bridge_cell_damage(x, y);
             return;
@@ -155,9 +152,8 @@ impl Battle {
     ///
     /// Skips dead units, buildings, flyers, and limbo passengers (cargo stays with
     /// the carrier). Illegal / out-of-bounds destinations are a full no-op. Placement
-    /// walks a [`rings::Rings`] spiral per mobility (formation-style), capped at
-    /// [`TELEPORT_RADIUS`], sharing occupancy so teleports never overlap. Exhausting
-    /// one mode's local radius skips that mode only; other mobilities keep searching.
+    /// walks a map-bounded [`rings::Rings`] spiral per mobility, sharing
+    /// occupancy so units never overlap. Each mode exhausts independently.
     /// Orders / boarding / capture / garrison clear only for units that actually move.
     pub fn scenario_teleport(&mut self, ids: &[u32], x: i32, y: i32) -> Vec<u32> {
         if !self.campaign || self.winner.is_some() || ids.is_empty() || !self.in_bounds(x, y) {
@@ -223,11 +219,6 @@ impl Battle {
                     mode_done[slot] = true;
                     break None;
                 };
-                let radius = (cx - x).abs().max((cy - y).abs());
-                if radius > TELEPORT_RADIUS {
-                    mode_done[slot] = true;
-                    break None;
-                }
                 if !self.terrain_passable(cx, cy, mode) {
                     continue;
                 }
@@ -255,7 +246,7 @@ impl Battle {
             self.units[ui].x = nx;
             self.units[ui].y = ny;
             if let Some(ci) = self.cell_index(nx, ny) {
-                self.set_layer_mark(ci, mode, (ui as u16).saturating_add(1));
+                self.set_layer_mark(ci, mode, (ui as u32).saturating_add(1));
             }
             self.occ_dirty = false;
             batch[wrote] = id;
@@ -339,7 +330,7 @@ impl Battle {
         self.occ_clear_unit_cells(ui);
         self.units[ui].x = x;
         self.units[ui].y = y;
-        self.set_layer_mark(ci, mode, (ui as u16).saturating_add(1));
+        self.set_layer_mark(ci, mode, (ui as u32).saturating_add(1));
         self.occ_dirty = false;
         let batch = [id];
         self.cancel_boarding(&batch);
@@ -1178,6 +1169,22 @@ mod tests {
         assert!(b.is_carried(1));
         assert!(b.is_carried(2));
         assert_eq!(b.carried_count(), 2);
+    }
+
+    #[test]
+    fn teleport_uses_nearest_legal_map_cell_beyond_ten_rings() {
+        let mut blocked = vec![true; 15];
+        blocked[11] = false;
+        blocked[14] = false;
+        let mut b = Battle::new(
+            15,
+            1,
+            vec![u(1, SIDE_PLAYER, KIND_INFANTRY, 14, 0)],
+            blocked,
+        );
+        b.set_campaign(true);
+        assert_eq!(b.scenario_teleport(&[1], 0, 0), vec![1]);
+        assert_eq!(b.units[b.index_of(1).unwrap()].x, 11);
     }
 
     #[test]

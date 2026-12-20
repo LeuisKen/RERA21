@@ -9,8 +9,6 @@ use crate::rules::{eq_key, parse_bool, parse_i32_floor, parse_number};
 
 use super::super::UnitMeta;
 
-/// Upper bound for spy power blackout frames after trunc.
-const MAX_BLACKOUT: u32 = 1_000_000;
 /// Millipercent clamp for SpyMoneyStealPercent (1000 = 100%).
 const MAX_STEAL_1000: u32 = 1000;
 
@@ -102,7 +100,7 @@ pub(super) fn parse_spy_globals(
 ) -> SpyGlobals {
     let mut g = SpyGlobals::default();
     if let Some(v) = section_value(index, "general", "SpyPowerBlackout") {
-        g.blackout_frames = clamp_u32_trunc(v, 0, MAX_BLACKOUT);
+        g.blackout_frames = clamp_u32_trunc(v, 0, u32::MAX);
     }
     if let Some(v) = section_value(index, "general", "SpyMoneyStealPercent") {
         // Accept 0..1 float or 0..100 percent; store millipercent.
@@ -146,7 +144,7 @@ pub(super) fn parse_infiltrate_target(
         } else if eq_key(k, "Power") {
             t.power = parse_i32_floor(v).unwrap_or(0);
         } else if eq_key(k, "Storage") {
-            t.storage = clamp_u32_trunc(v, 0, MAX_BLACKOUT);
+            t.storage = clamp_u32_trunc(v, 0, u32::MAX);
         } else if eq_key(k, "Factory") {
             factory = v.trim().to_ascii_lowercase();
         } else if eq_key(k, "AIBasePlanningSide") {

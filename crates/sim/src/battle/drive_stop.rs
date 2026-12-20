@@ -79,7 +79,7 @@ impl Battle {
                 let Some(mark) = self.layer_mark(cell, MOBILITY_LAND).checked_sub(1) else {
                     continue;
                 };
-                let other = usize::from(mark);
+                let other = mark as usize;
                 let Some(peer) = self.units.get(other) else {
                     continue;
                 };

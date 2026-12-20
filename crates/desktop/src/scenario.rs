@@ -23,7 +23,7 @@ use rera21_match::battle::{
 use rera21_match::mission::Sections;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-const MAX_DIM: i32 = 2048;
+use rera21_match::battle::MAX_MAP_AXIS as MAX_DIM;
 const KIND_INFANTRY: u8 = 0;
 const KIND_TANK: u8 = 1;
 const KIND_BASE: u8 = 2;
@@ -36,9 +36,6 @@ const FORMATION_MAX: i32 = 5;
 const DEPLOY_ANCHOR_OFFSET: i32 = 1;
 const ORE_STAGE_CREDITS: u32 = 25;
 const GEM_STAGE_CREDITS: u32 = 50;
-const FOUNDATION_MIN: i32 = 1;
-const FOUNDATION_MAX: i32 = 12;
-const ORE_VALUE_MAX_LEN: usize = 5;
 const SKIRMISH_START_SLOTS: u8 = 8;
 
 /// Faction index 0 allied / 1 soviet / 2 yuri.
@@ -1004,14 +1001,7 @@ fn apply_map_rules_overlay(base: Sections, map: &Sections) -> Sections {
 }
 
 fn parse_valid_foundation(text: &str) -> Option<(i32, i32)> {
-    let lower = text.trim().to_ascii_lowercase();
-    let (left, right) = lower.split_once('x')?;
-    let w: i32 = left.trim().parse().ok()?;
-    let h: i32 = right.trim().parse().ok()?;
-    if w < FOUNDATION_MIN || h < FOUNDATION_MIN || w > FOUNDATION_MAX || h > FOUNDATION_MAX {
-        return None;
-    }
-    Some((w, h))
+    rera21_match::rules::parse_foundation_size(text)
 }
 
 fn valid_foundation_from_entries(entries: &[(String, String)]) -> bool {
@@ -1216,14 +1206,14 @@ fn section_field<'a>(
 
 fn parse_ore_gem_value(raw: &str, fallback: u32) -> u32 {
     let value = raw.trim();
-    if value.is_empty() || value.len() > ORE_VALUE_MAX_LEN {
+    if value.is_empty() {
         return fallback;
     }
     if !value.bytes().all(|b| b.is_ascii_digit()) {
         return fallback;
     }
     match value.parse::<u32>() {
-        Ok(n) if (1..=65535).contains(&n) => n,
+        Ok(n) if (1..=i32::MAX as u32).contains(&n) => n,
         _ => fallback,
     }
 }
@@ -1980,7 +1970,8 @@ mod tests {
         assert_eq!(parse_ore_gem_value("25", 1), 25);
         assert_eq!(parse_ore_gem_value("0", 25), 25);
         assert_eq!(parse_ore_gem_value("abc", 25), 25);
-        assert_eq!(parse_ore_gem_value("65536", 25), 25);
+        assert_eq!(parse_ore_gem_value("65536", 25), 65_536);
+        assert_eq!(parse_ore_gem_value("2147483648", 25), 25);
         let prices = resolve_ore_unit_prices(None);
         assert_eq!(prices.riparius, ORE_STAGE_CREDITS);
         assert_eq!(prices.cruentus, GEM_STAGE_CREDITS);

@@ -262,16 +262,15 @@ fn detonate_warhead_action(
     let radius = ((u32::from(wh.spread_256) + 255) / 256) as i32;
     let edge_1000 = wh.edge_1000;
     let verses = wh.verses.as_slice();
-    let r = radius.max(0).min(16);
     // (id, chebyshev dist) collected in one roster walk.
     let mut hits: Vec<(u32, i32)> = Vec::new();
     for u in battle.units() {
         if u.hp <= 0 {
             continue;
         }
-        let dist = (u.x - x).abs().max((u.y - y).abs());
-        if dist <= r {
-            hits.push((u.id, dist));
+        let dist = u.x.abs_diff(x).max(u.y.abs_diff(y));
+        if dist <= radius as u32 {
+            hits.push((u.id, dist as i32));
         }
     }
     hits.sort_unstable_by_key(|&(id, _)| id);
@@ -1149,6 +1148,25 @@ mod set_object_tech_level_tests {
             );
         }
         map
+    }
+
+    #[test]
+    fn scripted_detonation_obeys_configured_radius_beyond_sixteen_cells() {
+        use rera21_sim::battle::{KIND_TANK, SIDE_ENEMY, Unit};
+
+        let rules = Rules::new(&sections(&[
+            ("General", &[("DropPodWeapon", "Detonator")]),
+            ("Detonator", &[("Warhead", "Wide"), ("Damage", "20")]),
+            ("Wide", &[("CellSpread", "19"), ("PercentAtMax", "100%"), ("Verses", "100%")]),
+        ]));
+        let units = [19, 20].into_iter().map(|x| Unit {
+            id: x as u32, side: SIDE_ENEMY, kind: KIND_TANK, x, y: 3, hp: 100,
+        }).collect();
+        let mut battle = Battle::new(32, 8, units, vec![false; 32 * 8]);
+        battle.set_campaign(true);
+        super::detonate_warhead_action(&mut battle, Some(&rules), 0, 0, 3);
+        assert_eq!(battle.units()[0].hp, 80);
+        assert_eq!(battle.units()[1].hp, 100);
     }
 
     fn tech_mission() -> Mission {

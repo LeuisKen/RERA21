@@ -4,8 +4,8 @@
 /// Highest owner side (computer seat 160 → side 162).
 pub const SIDE_MAX: u8 = 162;
 const SIDE_SLOTS: usize = (SIDE_MAX as usize) + 1;
-/// Cap on concurrent alliance pair rows (MP + scenario overlays).
-const PAIR_CAP: usize = 64;
+
+use alloc::vec::Vec;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Direction {
@@ -56,8 +56,7 @@ struct PairRow {
 /// Sparse alliance table keyed by unordered side pairs.
 #[derive(Clone, Debug)]
 pub struct AllianceTable {
-    rows: [PairRow; PAIR_CAP],
-    len: u8,
+    rows: Vec<PairRow>,
     /// Registered combatant bits (seat presence; independent of team id).
     combatant: [bool; SIDE_SLOTS],
     /// AI / CPU seat bits (human seats stay false).
@@ -73,14 +72,7 @@ impl Default for AllianceTable {
 impl AllianceTable {
     pub fn new() -> Self {
         Self {
-            rows: [PairRow {
-                a: 0,
-                b: 0,
-                status: AllianceStatus::Requested,
-                shares_vision: false,
-                directions: None,
-            }; PAIR_CAP],
-            len: 0,
+            rows: Vec::new(),
             combatant: [false; SIDE_SLOTS],
             ai: [false; SIDE_SLOTS],
         }
@@ -107,13 +99,13 @@ impl AllianceTable {
     }
 
     pub fn clear(&mut self) {
-        self.len = 0;
+        self.rows.clear();
         self.combatant = [false; SIDE_SLOTS];
         self.ai = [false; SIDE_SLOTS];
     }
 
     pub fn pair_count(&self) -> usize {
-        self.len as usize
+        self.rows.len()
     }
 
     /// Snapshot of one pair as a directional [`Alliance`] from `from` toward `to`.
@@ -325,7 +317,7 @@ impl AllianceTable {
     /// Fill `out` with mutual allies of `side`. Returns written count.
     pub fn allies_into(&self, side: u8, out: &mut [u8]) -> usize {
         let mut n = 0;
-        let len = self.len as usize;
+        let len = self.rows.len();
         for i in 0..len {
             let row = self.rows[i];
             if row.status != AllianceStatus::Formed {
@@ -375,7 +367,7 @@ impl AllianceTable {
 
     fn break_all_involving(&mut self, side: u8) {
         let mut i = 0;
-        while i < self.len as usize {
+        while i < self.rows.len() {
             if self.rows[i].a == side || self.rows[i].b == side {
                 self.remove_at(i);
             } else {
@@ -392,7 +384,7 @@ impl AllianceTable {
         if a == b {
             return None;
         }
-        let len = self.len as usize;
+        let len = self.rows.len();
         for i in 0..len {
             let row = &self.rows[i];
             if (row.a == a && row.b == b) || (row.a == b && row.b == a) {
@@ -410,31 +402,23 @@ impl AllianceTable {
         shares_vision: bool,
         directions: Option<[bool; 2]>,
     ) -> bool {
-        let n = self.len as usize;
-        if n >= PAIR_CAP || a == b {
+        if a == b {
             return false;
         }
-        self.rows[n] = PairRow {
+        self.rows.push(PairRow {
             a,
             b,
             status,
             shares_vision,
             directions,
-        };
-        self.len = self.len.saturating_add(1);
+        });
         true
     }
 
     fn remove_at(&mut self, i: usize) {
-        let n = self.len as usize;
-        if i >= n {
-            return;
+        if i < self.rows.len() {
+            self.rows.swap_remove(i);
         }
-        let last = n - 1;
-        if i != last {
-            self.rows[i] = self.rows[last];
-        }
-        self.len = last as u8;
     }
 }
 
@@ -462,6 +446,22 @@ mod tests {
         assert!(t.are_mutual(0, 1));
         assert!(t.break_alliance(0, 1));
         assert!(!t.are_allied(0, 1));
+    }
+
+    #[test]
+    fn alliance_edges_span_all_registered_seats() {
+        let mut t = AllianceTable::new();
+        for i in 0..=SIDE_MAX {
+            t.set_combatant(i, true, false);
+        }
+        for i in 2..=SIDE_MAX {
+            assert!(t.set_formed(0, i, true, false));
+            assert!(t.set_formed(1, i, true, false));
+        }
+        assert_eq!(t.pair_count(), 2 * (usize::from(SIDE_MAX) - 1));
+        assert!(t.are_allied(1, SIDE_MAX));
+        t.clear();
+        assert_eq!(t.pair_count(), 0);
     }
 
     #[test]

@@ -9,9 +9,6 @@ use super::{
     Battle, KIND_BASE, chebyshev, mul_millipercent, primary_weapon, weapon_above_minimum,
 };
 
-/// Hard cap on splash scan radius in cells.
-const MAX_SPREAD_CELLS: i32 = 8;
-
 impl Battle {
     pub fn can_plant_charge(&self, id: u32, target: u32) -> bool {
         if id == target || self.winner.is_some() || !self.warhead_effects(id, 0).ivan_bomb {
@@ -139,7 +136,7 @@ impl Battle {
         let profile = self.charge_profile();
         let spread = profile.spread_256;
         let edge = profile.edge_1000;
-        let radius = spread_scan_radius(spread);
+        let radius = super::projectiles::spread_scan_radius(spread);
 
         let mut ids = alloc::vec::Vec::new();
         ids.push(primary_id);
@@ -240,14 +237,6 @@ fn dist_to_rect(px: i32, py: i32, bx: i32, by: i32, w: i32, h: i32) -> i32 {
     (px - cx).abs().max((py - cy).abs())
 }
 
-fn spread_scan_radius(spread_256: u16) -> i32 {
-    if spread_256 == 0 {
-        return 0;
-    }
-    let cells = (u32::from(spread_256).saturating_add(255)) / 256;
-    (cells as i32).clamp(1, MAX_SPREAD_CELLS)
-}
-
 fn falloff_damage(center: i32, dist_256: u32, spread_256: u16, edge_1000: u16) -> i32 {
     if spread_256 == 0 || dist_256 == 0 {
         return center;
@@ -304,6 +293,25 @@ mod tests {
             verses: [1000; 11],
             secondary: None,
         }
+    }
+
+    #[test]
+    fn charge_reaches_the_configured_outer_ring_only() {
+        let mut b = Battle::new(
+            13,
+            1,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 10, 0),
+                u(3, SIDE_ENEMY, KIND_INFANTRY, 11, 0),
+            ],
+            open(13, 1),
+        );
+        b.set_ivan_detonation([1000; 11], 10 * 256, 1000);
+        let center = b.index_of(1).unwrap();
+        b.ivan_detonate(center, 0, SIDE_PLAYER, 10);
+        assert_eq!(b.units[b.index_of(2).unwrap()].hp, default_hp(KIND_INFANTRY) - 10);
+        assert_eq!(b.units[b.index_of(3).unwrap()].hp, default_hp(KIND_INFANTRY));
     }
 
     #[test]

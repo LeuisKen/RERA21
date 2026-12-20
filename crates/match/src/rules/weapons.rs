@@ -7,13 +7,12 @@ use std::collections::BTreeMap;
 use rera21_sim::battle::{Ballistics, Shot, ShotContact, WeaponSpec};
 
 use super::{
-    MAX_BURST, MAX_NAME, SectionIndex, Weapon, clamp_name, eq_key, missiles, normalize_key,
+    MAX_NAME, SectionIndex, Weapon, clamp_name, eq_key, missiles, normalize_key,
     parse_bool, parse_i32_floor, parse_millipercent, parse_number, parse_u16_clamped, parse_verses,
     wing,
 };
 
 const MAX_BURST_DELAYS: usize = 7;
-const MAX_WARHEADS: usize = 4_096;
 
 /// Weapon-section flags beyond the compact [`Weapon`] combat payload.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -247,9 +246,6 @@ fn ingest_warhead_list(lookup: &SectionIndex<'_>, out: &mut BTreeMap<String, War
         return;
     };
     for (_idx, name) in list {
-        if out.len() >= MAX_WARHEADS {
-            break;
-        }
         let trimmed = name.trim();
         if trimmed.is_empty() || trimmed.len() > MAX_NAME {
             continue;
@@ -321,7 +317,7 @@ fn ingest_weapon_flags_from_lists(lookup: &SectionIndex<'_>, index: &mut WeaponI
             let count = parse_number(lookup.value(section, "WeaponCount").unwrap_or(""))
                 .map(|n| n.trunc() as i64)
                 .unwrap_or(0)
-                .clamp(0, 16) as u8;
+                .clamp(0, i64::from(u8::MAX) + 1) as u16;
             let stages = if count == 0 { 16 } else { count };
             for n in 1..=stages {
                 let key = format!("Weapon{n}");
@@ -377,9 +373,6 @@ fn ensure_warhead(lookup: &SectionIndex<'_>, out: &mut BTreeMap<String, WarheadP
     if name.is_empty() || eq_key(name, "none") {
         return;
     }
-    if out.len() >= MAX_WARHEADS {
-        return;
-    }
     let id = clamp_name(name);
     if id.is_empty() {
         return;
@@ -418,7 +411,7 @@ fn parse_weapon_flags(lookup: &SectionIndex<'_>, weapon: &str) -> WeaponFlags {
             false,
         ),
         is_rad_beam: parse_bool(lookup.value(weapon, "IsRadBeam").unwrap_or(""), false),
-        burst: parse_u8_range(lookup.value(weapon, "Burst").unwrap_or(""), 0, 0, MAX_BURST),
+        burst: parse_u8_range(lookup.value(weapon, "Burst").unwrap_or(""), 0, 0, u8::MAX),
         minimum_256: missiles::minimum_range_256(lookup.value(weapon, "MinimumRange").unwrap_or("")),
     }
 }
@@ -709,7 +702,7 @@ pub(crate) fn parse_ballistics(
         ballistics.impact_id = super::map_get_normalized(&lookup.impact_ids, warhead).copied().unwrap_or_default();
     }
 
-    ballistics.burst = parse_u8_range(lookup.value(weapon, "Burst").unwrap_or(""), 0, 0, MAX_BURST);
+    ballistics.burst = parse_u8_range(lookup.value(weapon, "Burst").unwrap_or(""), 0, 0, u8::MAX);
     ballistics.burst_delays = *burst_delays;
 
     // IsRadBeam reads the weapon slot itself — not unit name, not RadLevel.

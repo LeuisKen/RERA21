@@ -7,13 +7,10 @@
 use alloc::vec::Vec;
 
 use super::super::{
-    Battle, KIND_BASE, KIND_INFANTRY, KIND_TANK, MOBILITY_AMPHIBIOUS, MOBILITY_LAND, chebyshev,
+    Battle, KIND_BASE, KIND_INFANTRY, KIND_TANK, MOBILITY_AMPHIBIOUS, MOBILITY_LAND,
 };
 use crate::map::terrain::{LandKind, SpeedClass};
 
-/// Soft caps.
-const MAX_CRATES: usize = 64;
-const MAX_POWERUPS: usize = 32;
 /// Default invulnerability window when CombatDamage.IronCurtainDuration is absent.
 const DEFAULT_INVULN_TICKS: u32 = 750;
 /// Money crate credit jitter: milliscale factor in `[550, 1450]`.
@@ -209,7 +206,7 @@ impl Crates {
 
     pub(super) fn set_weights(&mut self, weights: &[PowerupWeight]) {
         self.weights.clear();
-        for w in weights.iter().take(MAX_POWERUPS) {
+        for w in weights {
             if w.shares > 0 && !w.kind.unsupported() {
                 self.weights.push(*w);
             }
@@ -231,7 +228,8 @@ impl Crates {
     }
 
     pub(super) fn min_crates(&self) -> usize {
-        usize::from(self.rules.minimum).saturating_mul(usize::from(self.humans))
+        // Normally one per human, within the authored global bounds.
+        usize::from(self.humans.max(self.rules.minimum).min(self.rules.maximum))
     }
 
     fn next_rand(&mut self, max: u32) -> u32 {
@@ -249,24 +247,29 @@ impl Crates {
     }
 
     fn choose_powerup(&mut self, water: bool) -> Option<PowerupWeight> {
-        let total: u32 = self
+        let total: u64 = self
             .weights
             .iter()
             .filter(|w| !water || w.water_ok)
-            .map(|w| u32::from(w.shares))
+            .map(|w| u64::from(w.shares))
             .sum();
         if total == 0 {
             return None;
         }
-        let mut roll = self.next_rand(total);
+        let mut roll = if let Ok(bound) = u32::try_from(total) {
+            u64::from(self.next_rand(bound))
+        } else {
+            let high = u64::from(self.next_rand(u32::MAX));
+            ((high << 32) | u64::from(self.next_rand(u32::MAX))) % total
+        };
         for w in &self.weights {
             if water && !w.water_ok {
                 continue;
             }
-            if roll < u32::from(w.shares) {
+            if roll < u64::from(w.shares) {
                 return Some(*w);
             }
-            roll -= u32::from(w.shares);
+            roll -= u64::from(w.shares);
         }
         self.weights.first().copied()
     }
@@ -280,7 +283,7 @@ impl Crates {
         water: bool,
         regen: bool,
     ) -> bool {
-        if self.crates.len() >= MAX_CRATES {
+        if self.crates.len() >= usize::from(self.rules.maximum) {
             return false;
         }
         // Random generator refuses unsupported kinds; mission CreateCrate may force them.
@@ -532,15 +535,17 @@ impl Battle {
             .crates
             .min_crates()
             .saturating_sub(self.field.crates.crates.len());
-        if need == 0 {
+        if need == 0 || self.field.crates.weights.is_empty() {
             return 0;
         }
         let mut spawned = 0u32;
         for _ in 0..need {
-            if let Some((x, y, water)) = self.pick_crate_tile() {
-                if self.field.crates.spawn_random_at(x, y, water, true) {
-                    spawned = spawned.saturating_add(1);
-                }
+            let Some((x, y, water)) = self.pick_crate_tile() else {
+                // The exhaustive placement fallback found no usable tile.
+                break;
+            };
+            if self.field.crates.spawn_random_at(x, y, water, true) {
+                spawned = spawned.saturating_add(1);
             }
         }
         spawned
@@ -676,13 +681,13 @@ impl Battle {
         };
         let mark = self.layer_mark(ci, MOBILITY_LAND);
         if mark != 0 {
-            let ui = usize::from(mark.saturating_sub(1));
+            let ui = mark.saturating_sub(1) as usize;
             if ui < self.units.len() && self.units[ui].hp > 0 {
                 return true;
             }
         }
         if let Some(&prev) = self.occ_covered.get(&ci) {
-            let ui = usize::from(prev.saturating_sub(1));
+            let ui = prev.saturating_sub(1) as usize;
             if ui < self.units.len() && self.units[ui].hp > 0 {
                 return true;
             }
@@ -934,51 +939,21 @@ impl Battle {
     }
 
     fn collect_crate_radius(&mut self, x: i32, y: i32, side: u8) {
-        let r = i32::from(self.field.crates.rules.radius);
         let mut scratch = core::mem::take(&mut self.field.crates.scratch);
-        let mut cell_buf = core::mem::take(&mut self.field.cell_scratch);
-        scratch.clear();
-        for dy in -r..=r {
-            for dx in -r..=r {
-                if chebyshev(0, 0, dx, dy) > r {
-                    continue;
-                }
-                self.collect_ground_at_cell(x.saturating_add(dx), y.saturating_add(dy), &mut cell_buf);
-                for &id in &cell_buf {
-                    let Some(ui) = self.index_of(id) else {
-                        continue;
-                    };
-                    let u = self.units[ui];
-                    if u.hp <= 0 || u.side != side || u.kind == KIND_BASE {
-                        continue;
-                    }
-                    if matches!(u.kind, KIND_INFANTRY | KIND_TANK) && !scratch.contains(&id) {
-                        scratch.push(id);
-                    }
-                }
-            }
-        }
-        scratch.sort_unstable();
-        self.field.cell_scratch = cell_buf;
+        self.collect_ground_square(x, y, self.field.crates.rules.radius, &mut scratch);
+        scratch.retain(|&id| {
+            self.index_of(id).is_some_and(|ui| {
+                let u = self.units[ui];
+                u.hp > 0 && u.side == side && matches!(u.kind, KIND_INFANTRY | KIND_TANK)
+            })
+        });
         self.field.crates.scratch = scratch;
     }
 
     fn field_detonate_at(&mut self, x: i32, y: i32, damage: i32) -> i32 {
         let mut total = 0i32;
         let mut ids = core::mem::take(&mut self.field.radius_scratch);
-        let mut cell_buf = core::mem::take(&mut self.field.cell_scratch);
-        ids.clear();
-        for dy in -1..=1 {
-            for dx in -1..=1 {
-                self.collect_ground_at_cell(x.saturating_add(dx), y.saturating_add(dy), &mut cell_buf);
-                for &id in &cell_buf {
-                    if !ids.contains(&id) {
-                        ids.push(id);
-                    }
-                }
-            }
-        }
-        ids.sort_unstable();
+        self.collect_ground_square(x, y, 1, &mut ids);
         for &id in &ids {
             let Some(ui) = self.index_of(id) else {
                 continue;
@@ -998,7 +973,6 @@ impl Battle {
             }
             total = total.saturating_add(before.saturating_sub(after));
         }
-        self.field.cell_scratch = cell_buf;
         self.field.radius_scratch = ids;
         total
     }
@@ -1044,6 +1018,32 @@ mod tests {
         }
     }
 
+    #[test]
+    fn global_bounds_apply_to_player_count_and_every_supported_weight() {
+        let mut crates = Crates::default();
+        crates.set_rules(CrateRules {
+            minimum: 3,
+            maximum: 180,
+            ..CrateRules::default()
+        });
+        for (humans, expected) in [(160, 160), (255, 180), (1, 3)] {
+            crates.configure(humans, true, 11);
+            assert_eq!(crates.min_crates(), expected);
+        }
+        let mut weights = vec![money_weight(); 40];
+        weights.push(explosion_weight());
+        crates.set_weights(&weights);
+        assert_eq!(crates.weights, weights);
+        for x in 0..180 {
+            assert!(crates.spawn_random_at(x, 0, false, false));
+        }
+        assert!(!crates.spawn_random_at(180, 0, false, false));
+        crates.clear();
+        crates.set_rules(CrateRules { maximum: 0, ..CrateRules::default() });
+        assert_eq!(crates.min_crates(), 0);
+        assert!(!crates.spawn_random_at(0, 0, false, false));
+    }
+
     /// Occupied tank cell must not receive a random crate (turret (1,1) underfoot fix).
     #[test]
     fn random_spawn_skips_occupied_ground_cell() {
@@ -1084,6 +1084,10 @@ mod tests {
             vec![false; 36],
         );
         assert!(b.reserve_structure(1, 2, 2));
+        b.ensure_occupancy();
+        let mut occupants = Vec::new();
+        b.collect_ground_square(0, 0, u8::MAX, &mut occupants);
+        assert_eq!(occupants, [1], "a multi-cell building contributes only once");
         assert!(
             !b.crate_cell_ok(2, 2) && !b.crate_cell_ok(3, 2) && !b.crate_cell_ok(2, 3),
             "footprint cells must reject crates"

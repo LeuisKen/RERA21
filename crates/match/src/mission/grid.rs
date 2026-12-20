@@ -162,6 +162,7 @@ mod tests {
 
     fn techno(id: &str, power: i32, factory: &str) -> Techno {
         Techno {
+            burst_tail: Box::default(),
             id: id.into(),
             index: 0,
             kind: 2,

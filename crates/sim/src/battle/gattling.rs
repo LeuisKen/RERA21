@@ -170,7 +170,7 @@ impl Battle {
 
 fn profile_ok(profile: &SpinProfile) -> bool {
     let n = profile.stages.len();
-    if !(2..=8).contains(&n) {
+    if !(2..=usize::from(u8::MAX)).contains(&n) {
         return false;
     }
     for i in 1..n {
@@ -347,12 +347,12 @@ mod tests {
             }
         ));
 
-        // Too many stages (>8).
+        // Nine ascending thresholds are valid.
         let mut stages = Vec::new();
         for i in 0..9u32 {
             stages.push(stage(10 * (i + 1), 10, 11, b'X'));
         }
-        assert!(!b.configure_spin(
+        assert!(b.configure_spin(
             1,
             SpinProfile {
                 stages,
@@ -360,7 +360,7 @@ mod tests {
                 down: 1
             }
         ));
-        assert!(b.spin_stage(1).is_none());
+        assert!(b.spin_stage(1).is_some());
 
         // Missing unit / dead / no spec.
         assert!(!b.configure_spin(99, ladder3(10, 5)));

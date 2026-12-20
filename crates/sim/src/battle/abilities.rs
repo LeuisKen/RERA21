@@ -785,10 +785,12 @@ impl Battle {
         ((i64::from(damage).saturating_mul(Q16)) / armor_q16) as i32
     }
 
-    /// Effective sight cells after veteran SIGHT (capped at baseline MAX_SIGHT=11).
+    /// Effective radius in cells. Visibility consumers clip it to the map.
     pub fn effective_sight_cells(&self, id: u32, base: u16) -> u16 {
-        const MAX_SIGHT: u16 = 11;
-        Self::scale_u16_q16(base, self.veteran_sight_q16(id)).min(MAX_SIGHT)
+        if self.abilities.globals.veteran.sight_q16 == Q16 {
+            return base;
+        }
+        Self::scale_u16_q16(base, self.veteran_sight_q16(id))
     }
 
     /// Effective weapon ROF delay after veteran ROF and berserk (/2).
@@ -1492,6 +1494,32 @@ mod tests {
             verses: [1000; 11],
             secondary: None,
         }
+    }
+
+    #[test]
+    fn authored_sight_and_promotions_use_the_full_radius() {
+        let mut b = Battle::new(
+            2,
+            1,
+            vec![Unit { id: 1, side: SIDE_PLAYER, x: 0, y: 0, hp: 200, kind: KIND_TANK }],
+            open_map(2, 1),
+        );
+        for sight in [0, 11, 12, 50, u16::MAX] {
+            assert_eq!(b.effective_sight_cells(1, sight), sight);
+        }
+        let mut globals = AbilityGlobals::default();
+        globals.veteran.sight_q16 = Q16 * 2;
+        b.set_ability_globals(globals);
+        assert!(b.configure_abilities(1, UnitAbilityBind {
+            trainable: true,
+            cost: 100,
+            veteran_bits: AbilityBits::SIGHT,
+            ..UnitAbilityBind::default()
+        }));
+        assert_eq!(b.effective_sight_cells(1, 12), 12);
+        assert!(b.abilities_promote(1, 1));
+        assert_eq!(b.effective_sight_cells(1, 12), 24);
+        assert_eq!(b.effective_sight_cells(1, u16::MAX), u16::MAX);
     }
 
     #[test]

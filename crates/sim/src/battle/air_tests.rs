@@ -29,8 +29,8 @@ fn duel(w: i32, h: i32, units: Vec<Unit>) -> Battle {
     Battle::new(w, h, units, open_map(w, h))
 }
 
-fn mark_of(b: &Battle, id: u32) -> u16 {
-    (b.index_of(id).unwrap() as u16).saturating_add(1)
+fn mark_of(b: &Battle, id: u32) -> u32 {
+    (b.index_of(id).unwrap() as u32).saturating_add(1)
 }
 
 fn step_once(b: &mut Battle, id: u32) {
@@ -522,7 +522,7 @@ fn middle_insert_remaps_air_occupancy_marks() {
 
     let flyer_idx_before = b.index_of(3).unwrap();
     let air_mark_before = b.layer_mark(cell, MOBILITY_FLY);
-    assert_eq!(air_mark_before, (flyer_idx_before as u16).saturating_add(1));
+    assert_eq!(air_mark_before, (flyer_idx_before as u32).saturating_add(1));
 
     // Unload middle-inserts id 2 between 1 and 3 → flyer index and air mark bump.
     assert!(b.unload(4));

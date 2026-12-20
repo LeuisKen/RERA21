@@ -7,9 +7,6 @@ use std::collections::{BTreeMap, HashMap};
 
 use super::{is_none, normalize};
 
-const MAX_FLASH_DURATION: u32 = 3600;
-const MAX_PENDING: usize = 64;
-const MAX_BOUND: usize = 512;
 const KIND_BUILDING: u8 = 2;
 
 #[derive(Clone)]
@@ -45,12 +42,11 @@ impl Flashes {
         if team.is_empty() || is_none(&team) {
             return;
         }
-        let duration = duration.min(MAX_FLASH_DURATION);
         if duration == 0 {
             return;
         }
         let until = tick.saturating_add(duration);
-        self.push_pending(Pending::Team { team, until });
+        self.pending.push(Pending::Team { team, until });
     }
 
     /// Queue a BuildingType flash (action 131). `duration` must already be positive.
@@ -59,18 +55,16 @@ impl Flashes {
         if type_id.is_empty() || is_none(&type_id) {
             return;
         }
-        let duration = duration.min(MAX_FLASH_DURATION);
         if duration == 0 {
             return;
         }
         let until = tick.saturating_add(duration);
-        self.push_pending(Pending::Building { type_id, until });
+        self.pending.push(Pending::Building { type_id, until });
     }
 
     /// Flash specific unit ids (script action 50). Instance-scoped via `flash_until`;
     /// does not expand to other groups of the same TeamType and never emits cell arrays.
     pub(super) fn flash_ids(&mut self, ids: &[u32], tick: u32, duration: u32) {
-        let duration = duration.min(MAX_FLASH_DURATION);
         if duration == 0 || ids.is_empty() {
             return;
         }
@@ -78,7 +72,6 @@ impl Flashes {
         for &id in ids {
             self.set_until(id, until);
         }
-        self.prune_cap();
     }
 
     /// Resolve pending flashes against living units / team members at `tick`.
@@ -130,19 +123,11 @@ impl Flashes {
                 }
             }
         }
-        self.prune_cap();
     }
 
     /// Exclusive end tick for `id`, or 0 when unbound.
     pub(super) fn flash_until(&self, id: u32) -> u32 {
         self.until.get(&id).copied().unwrap_or(0)
-    }
-
-    fn push_pending(&mut self, item: Pending) {
-        if self.pending.len() >= MAX_PENDING {
-            self.pending.remove(0);
-        }
-        self.pending.push(item);
     }
 
     fn set_until(&mut self, id: u32, until: u32) {
@@ -155,28 +140,15 @@ impl Flashes {
         }
     }
 
-    fn prune_cap(&mut self) {
-        if self.until.len() <= MAX_BOUND {
-            return;
-        }
-        // Drop lowest ids first so deterministic overflow stays bounded.
-        let mut ids: Vec<u32> = self.until.keys().copied().collect();
-        ids.sort_unstable();
-        let drop_n = self.until.len() - MAX_BOUND;
-        for id in ids.into_iter().take(drop_n) {
-            self.until.remove(&id);
-        }
-    }
 }
 
-/// Cap authored flash durations at 3600 ticks; reject non-positive values.
+/// Parse a positive duration in simulation ticks.
 pub(super) fn parse_flash_duration(raw: &str) -> Option<u32> {
     let n = super::parse_i64(raw)?;
     if n <= 0 {
         return None;
     }
-    let n = u32::try_from(n).ok()?;
-    Some(n.min(MAX_FLASH_DURATION))
+    u32::try_from(n).ok()
 }
 
 /// Sidebar tab slot for action 114: only 0..=3.
@@ -247,10 +219,25 @@ mod tests {
     }
 
     #[test]
-    fn duration_helpers_reject_invalid_and_cap() {
+    fn flash_bind_keeps_early_requests_and_low_ids_in_large_groups() {
+        let mut flashes = Flashes::new();
+        flashes.queue_building("YARD", 0, 15);
+        for i in 1..=70 {
+            flashes.queue_building(&format!("B{i}"), 0, 5);
+        }
+        flashes.bind(1, (1..=600).map(|id| (id, KIND_BUILDING, "YARD")), |_| Vec::new());
+        assert_eq!(flashes.flash_until(1), 15);
+        assert_eq!(flashes.flash_until(600), 15);
+        flashes.bind(15, std::iter::empty(), |_| Vec::new());
+        assert_eq!(flashes.flash_until(1), 0);
+        assert_eq!(flashes.flash_until(600), 0);
+    }
+
+    #[test]
+    fn duration_helpers_preserve_long_intervals_and_reject_invalid() {
         assert_eq!(parse_flash_duration("0"), None);
         assert_eq!(parse_flash_duration("-1"), None);
-        assert_eq!(parse_flash_duration("3601"), Some(3600));
+        assert_eq!(parse_flash_duration("3601"), Some(3601));
         assert_eq!(parse_flash_duration("15"), Some(15));
         assert_eq!(parse_sidebar_slot("0"), Some(0));
         assert_eq!(parse_sidebar_slot("3"), Some(3));

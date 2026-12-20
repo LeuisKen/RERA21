@@ -1,7 +1,7 @@
 //! Neutral / Special / Civilian Structures → side-3 kind-2 start units.
 //!
 //! Capturable pads (`Capturable=yes`, no garrison capacity) and occupiable
-//! shelters (`CanBeOccupied=yes` with `MaxNumberOccupants` in 1..=32) become
+//! shelters (`CanBeOccupied=yes` with `MaxNumberOccupants` in 1..=255) become
 //! real battle entities. Ordinary civilian props stay decor-only. Successful
 //! placements call [`Terrain::mark_site`] for later dedup / interaction; they
 //! never rewrite terrain blocked masks.
@@ -15,10 +15,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 const SIDE_NEUTRAL: u8 = 3;
 const KIND_BASE: u8 = 2;
 const HP_BASE: i32 = 800;
-const MAX_OCCUPANTS: i32 = 32;
+const MAX_OCCUPANTS: i32 = u8::MAX as i32;
 const FOUNDATION_MIN: i32 = 1;
-const FOUNDATION_MAX: i32 = 12;
-const MAX_UNITS: usize = 4096;
 const MAX_SITE_ID: u32 = i32::MAX as u32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,7 +88,7 @@ pub(super) fn adopt_neutral_sites(
     // Map file order only — do not sort by cell or split classes for id order.
     let rows = collect_structure_rows(map);
     for row in &rows {
-        if out.units.len() >= MAX_UNITS || next_id > MAX_SITE_ID {
+        if next_id > MAX_SITE_ID {
             break;
         }
         if !building_types.contains(&row.type_id.to_ascii_lowercase()) {
@@ -294,7 +292,7 @@ fn site_foundation(rules: &Sections, type_id: &str) -> (i32, i32) {
 }
 
 fn valid_foundation_axes(w: i32, h: i32) -> bool {
-    (FOUNDATION_MIN..=FOUNDATION_MAX).contains(&w) && (FOUNDATION_MIN..=FOUNDATION_MAX).contains(&h)
+    (FOUNDATION_MIN..=super::MAX_DIM).contains(&w) && (FOUNDATION_MIN..=super::MAX_DIM).contains(&h)
 }
 
 fn building_type_set(rules: &Sections) -> HashSet<String> {
@@ -514,7 +512,7 @@ mod tests {
             "OVER",
             &[("CanBeOccupied", "yes"), ("MaxNumberOccupants", "33")],
         )]);
-        assert_eq!(classify_site(&over, "OVER"), None);
+        assert_eq!(classify_site(&over, "OVER"), Some(SiteClass::Shelter));
     }
 
     #[test]

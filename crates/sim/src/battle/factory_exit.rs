@@ -2,7 +2,7 @@
 //! Callers supply exit start / door `end_x` / deploy delay; this module never spirals.
 
 use super::{
-    Battle, KIND_BASE, KIND_TANK, MOBILITY_AMPHIBIOUS, MOBILITY_LAND, Order, UNIT_CAP, Unit,
+    Battle, KIND_BASE, KIND_TANK, MOBILITY_AMPHIBIOUS, MOBILITY_LAND, Order, Unit,
     idle_agent,
 };
 
@@ -79,9 +79,6 @@ impl Battle {
             return false;
         }
         if unit.x > end_x {
-            return false;
-        }
-        if self.units.len() + self.carried_count() >= UNIT_CAP {
             return false;
         }
         if self.index_of(unit.id).is_some() || self.is_carried(unit.id) {
@@ -556,11 +553,11 @@ impl Battle {
 
     /// Insert occupancy with structure stack preserve (factory interior exit).
     pub(super) fn occ_note_insert_stacked(&mut self, pos: usize, x: i32, y: i32) {
-        let pos_u = pos as u16;
+        let pos_u = pos as u32;
         if pos.saturating_add(1) < self.units.len() {
             for j in (pos.saturating_add(1)..self.units.len()).rev() {
-                let old_mark = j as u16;
-                let new_mark = (j as u16).saturating_add(1);
+                let old_mark = j as u32;
+                let new_mark = (j as u32).saturating_add(1);
                 self.occ_remap_unit_marks(j, old_mark, new_mark);
             }
         }
@@ -583,7 +580,7 @@ impl Battle {
             return;
         };
         let mode = self.unit_occ_mode(ui);
-        let mark = (ui as u16).saturating_add(1);
+        let mark = (ui as u32).saturating_add(1);
         if self.layer_mark(c, mode) != mark {
             return;
         }
@@ -599,7 +596,7 @@ impl Battle {
             return;
         };
         let mode = self.unit_occ_mode(ui);
-        let mark = (ui as u16).saturating_add(1);
+        let mark = (ui as u32).saturating_add(1);
         let cur = self.layer_mark(c, mode);
         if cur != 0 && cur != mark {
             self.occ_covered.insert(c, cur);
@@ -768,7 +765,7 @@ mod tests {
             0, None));
         let start = b.cell_index(3, 2).unwrap();
         let vi = b.index_of(2).unwrap();
-        let vmark = (vi as u16).saturating_add(1);
+        let vmark = (vi as u32).saturating_add(1);
         assert_eq!(b.layer_mark(start, MOBILITY_LAND), vmark);
         assert!(b.occ_covered.contains_key(&start), "factory under vehicle");
 
@@ -779,7 +776,7 @@ mod tests {
             b.tick();
         }
         let fi = b.index_of(1).unwrap();
-        let fmark = (fi as u16).saturating_add(1);
+        let fmark = (fi as u32).saturating_add(1);
         // Interior (non-apron) cell restores the factory mark after the tank leaves.
         assert_eq!(b.layer_mark(start, MOBILITY_LAND), fmark);
         assert!(!b.occ_covered.contains_key(&start));
@@ -972,11 +969,11 @@ mod tests {
         let fi = b.index_of(1).unwrap();
         assert_eq!(
             b.layer_mark(cell, MOBILITY_LAND),
-            (vi as u16).saturating_add(1)
+            (vi as u32).saturating_add(1)
         );
         assert_eq!(
             b.occ_covered.get(&cell).copied(),
-            Some((fi as u16).saturating_add(1))
+            Some((fi as u32).saturating_add(1))
         );
     }
 
@@ -1025,7 +1022,7 @@ mod tests {
         let fi = b.index_of(1).unwrap();
         assert_eq!(
             b.layer_mark(mid, MOBILITY_LAND),
-            (fi as u16).saturating_add(1)
+            (fi as u32).saturating_add(1)
         );
     }
 

@@ -768,7 +768,7 @@ impl Battle {
         }
         self.units[ui].x = x;
         self.units[ui].y = y;
-        self.set_layer_mark(ci, mode, (ui as u16).saturating_add(1));
+        self.set_layer_mark(ci, mode, (ui as u32).saturating_add(1));
         self.agents[ui].order = Order::Idle;
         self.agents[ui].path_outside = false;
         self.agents[ui].motion.carry = 0;

@@ -10,8 +10,6 @@ use std::collections::{HashMap, HashSet};
 
 use super::super::TriggerEvent;
 
-const MAX_BRIDGE_PULSES: usize = 256;
-const MAX_DELIVERED: usize = 4096;
 
 /// Kinds whose runtime pulse is specifically EnterObject (building / transport).
 #[inline]
@@ -115,9 +113,6 @@ impl DeliveredEntries {
     }
 
     pub(super) fn note(&mut self, trigger: u32, target: u32) -> bool {
-        if self.keys.len() >= MAX_DELIVERED {
-            return false;
-        }
         self.keys.insert(EntryKey { trigger, target })
     }
 
@@ -216,25 +211,14 @@ impl BridgeState {
             };
             if hp > 0 {
                 self.next.insert(cell, hp);
-            } else if self.seeded {
-                // Dead wreck: if it was alive last frame, pulse collapse.
-                if self.prev.contains_key(&cell) {
-                    if self.pulses.len() < MAX_BRIDGE_PULSES {
-                        self.pulses.push(cell);
-                    }
-                }
+            } else if self.seeded && self.prev.remove(&cell).is_some() {
+                // Consume the prior cell once, even for repeated wreck records.
+                self.pulses.push(cell);
             }
         }
-        // Pieces removed entirely from the registry also count as collapse.
         if self.seeded {
-            for (&cell, _) in &self.prev {
-                if self.next.contains_key(&cell) {
-                    continue;
-                }
-                if self.pulses.iter().any(|&c| c == cell) {
-                    continue;
-                }
-                if self.pulses.len() < MAX_BRIDGE_PULSES {
+            for &cell in self.prev.keys() {
+                if !self.next.contains_key(&cell) {
                     self.pulses.push(cell);
                 }
             }
@@ -345,6 +329,21 @@ mod tests {
         // Full remove of last piece (3,3) → 3003.
         b.observe(std::iter::empty());
         assert_eq!(b.pulses(), &[3003]);
+    }
+
+    #[test]
+    fn large_collapse_and_entry_sets_keep_their_last_targets_once() {
+        let mut b = BridgeState::default();
+        b.observe((0..600).map(|x| (x, 1, 100)));
+        b.observe((0..300).flat_map(|x| [(x, 1, 0), (x, 1, 0)]));
+        assert_eq!(b.pulses().len(), 600);
+        assert!(b.matches(Some(&[1599])));
+        let mut delivered = DeliveredEntries::default();
+        for id in 1..=4100 {
+            assert!(delivered.note(1, id));
+        }
+        assert!(!delivered.note(1, 4100));
+        assert!(delivered.contains(1, 4100));
     }
 
 }

@@ -5,7 +5,6 @@
 
 use super::{Mission, PopCheck, TriggerEvent, TICKS_PER_SECOND};
 
-const MAX_PULSES: usize = 256;
 
 /// One infiltration / spy pulse against a tagged world target.
 #[derive(Clone, Copy, Debug)]
@@ -73,9 +72,6 @@ impl Mission {
         disguise_house: Option<usize>,
         as_infantry: bool,
     ) {
-        if self.conds.infil.len() >= MAX_PULSES {
-            return;
-        }
         self.conds.infil.push(InfilPulse {
             target,
             source_house,
@@ -88,17 +84,12 @@ impl Mission {
     pub(crate) fn observe_crate_pickup(&mut self, tagged_id: Option<u32>) {
         self.conds.crate_any = true;
         if let Some(id) = tagged_id {
-            if self.conds.crate_tagged.len() < MAX_PULSES {
-                self.conds.crate_tagged.push(id);
-            }
+            self.conds.crate_tagged.push(id);
         }
     }
 
     /// Bridge overlay destroyed; `tag_key` 0 matches any DestroyedBridge trigger.
     pub(crate) fn observe_bridge_destroy(&mut self, tag_key: u32) {
-        if self.conds.bridge_tags.len() >= MAX_PULSES {
-            return;
-        }
         self.conds.bridge_tags.push(tag_key);
     }
 

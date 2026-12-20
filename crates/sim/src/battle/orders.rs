@@ -3,103 +3,22 @@
 //! area guard, designated gather, engineer capture/repair, dock rearm, and
 //! runtime alliance intents.
 //!
-//! # Integrator wiring (outside this card's write set)
-//! In `crates/sim/src/battle.rs`:
-//! - `mod orders;`
-//! - `pub use orders::{AllianceIntent, OrderBank, OrderEffect, resolve_order_kind};`
-//! - field `order_bank: orders::OrderBank`
-//! - `order_bank: orders::OrderBank::default()` inside `Battle::new`
-//! - after ordinary order resolution each tick: `self.tick_order_queues();`
-//! - from stop / ownership-change cancel sites: `self.cancel_unit_orders(ids);`
-//!
-//! Match session should call [`Battle::issue_player_orders`] (or the typed
-//! helpers) from the JSON / action surface instead of re-implementing queues.
+//! Queued work is allocated only for units with pending commands.
 
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 
-use crate::orders::admission::{OrderCaps, OrderOccupancy};
-use crate::orders::{
-    MAX_QUEUED_PER_UNIT, ORDER_UNIT_LIMIT, OrderFocus, OrderKind, OrderSpec, QUEUE_GAP_TICKS,
-};
+use crate::orders::{OrderFocus, OrderKind, OrderSpec};
 
 use super::{Battle, KIND_BASE, Order, SIDE_NEUTRAL, SIDE_PLAYER, Unit, maneuvers::Maneuver};
-
-/// Contiguous pending slots per unit (head = active / next).
-const QUEUE_SLOTS: usize = MAX_QUEUED_PER_UNIT as usize;
-/// Runtime alliance overlay pairs (from, to) with formed flag packed in bit0 of meta.
-const ALLY_CAP: usize = 64;
-/// Cheer cooldown ticks (baseline `maximumCheerRate` default when rules absent).
-const CHEER_COOLDOWN: u32 = 15 * 15;
 
 /// One queued / in-flight order for a unit.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Pending {
     kind: OrderKind,
     focus: OrderFocus,
-    /// Absolute tick when this pending may start (queued gap).
-    ready_at: u32,
-    sequence: u32,
-}
-
-/// Per-unit contiguous order ring.
-#[derive(Clone, Copy, Debug)]
-struct UnitOrders {
-    unit: u32,
-    len: u8,
-    slots: [Pending; QUEUE_SLOTS],
-}
-
-impl UnitOrders {
-    fn empty(unit: u32) -> Self {
-        Self {
-            unit,
-            len: 0,
-            slots: [Pending {
-                kind: OrderKind::Stop,
-                focus: OrderFocus::None,
-                ready_at: 0,
-                sequence: 0,
-            }; QUEUE_SLOTS],
-        }
-    }
-
-    fn depth(&self) -> u32 {
-        u32::from(self.len)
-    }
-
-    fn clear(&mut self) {
-        self.len = 0;
-    }
-
-    fn push(&mut self, pending: Pending) -> bool {
-        if self.len as usize >= QUEUE_SLOTS {
-            return false;
-        }
-        self.slots[self.len as usize] = pending;
-        self.len = self.len.saturating_add(1);
-        true
-    }
-
-    fn pop_front(&mut self) -> Option<Pending> {
-        if self.len == 0 {
-            return None;
-        }
-        let head = self.slots[0];
-        let n = self.len as usize;
-        for i in 1..n {
-            self.slots[i - 1] = self.slots[i];
-        }
-        self.len = self.len.saturating_sub(1);
-        Some(head)
-    }
-
-    fn front(&self) -> Option<&Pending> {
-        if self.len == 0 {
-            None
-        } else {
-            Some(&self.slots[0])
-        }
-    }
+    /// Shared by all recipients of a single command, even for identical targets.
+    sequence: u64,
 }
 
 /// Runtime alliance intent drained by match / diplomacy wiring.
@@ -135,10 +54,13 @@ pub enum OrderEffect {
     SetPrimary { building: u32 },
 }
 
-/// Contiguous order bank owned by [`Battle`].
+/// Order bank owned by [`Battle`].
 #[derive(Clone, Debug, Default)]
 pub struct OrderBank {
-    units: Vec<UnitOrders>,
+    // Iteration order is deterministic even when actors are added out of order.
+    units: BTreeMap<u32, VecDeque<Pending>>,
+    // Executing a queue head must not interrupt the remaining waypoints.
+    advancing: bool,
     scratch: Vec<u32>,
     /// Reused (unit, pending) pairs for [`Battle::tick_order_queues`].
     ready: Vec<(u32, Pending)>,
@@ -146,21 +68,13 @@ pub struct OrderBank {
     alliance: Vec<AllianceIntent>,
     /// Packed pairs `(lo, hi)` of allied sides from runtime toggles.
     ally_pairs: Vec<(u8, u8)>,
-    caps: OrderCaps,
-    next_sequence: u32,
+    next_sequence: u64,
     cheer_ready_at: u32,
+    cheer_cooldown: Option<u32>,
     pending_total: u32,
 }
 
 impl OrderBank {
-    pub fn caps(&self) -> OrderCaps {
-        self.caps
-    }
-
-    pub fn set_caps(&mut self, caps: OrderCaps) {
-        self.caps = caps;
-    }
-
     pub fn pending_total(&self) -> u32 {
         self.pending_total
     }
@@ -182,47 +96,29 @@ impl OrderBank {
         self.alliance.clear();
     }
 
-    fn find_mut(&mut self, unit: u32) -> Option<&mut UnitOrders> {
-        self.units
-            .binary_search_by_key(&unit, |u| u.unit)
-            .ok()
-            .map(|i| &mut self.units[i])
+    fn depth(&self, unit: u32) -> u32 {
+        // A queue cannot exceed the checked global count.
+        self.units.get(&unit).map_or(0, |q| q.len() as u32)
     }
 
-    fn find(&self, unit: u32) -> Option<&UnitOrders> {
-        self.units
-            .binary_search_by_key(&unit, |u| u.unit)
-            .ok()
-            .map(|i| &self.units[i])
+    fn new_sequence(&mut self) -> u64 {
+        let next = self.next_sequence;
+        self.next_sequence = next.wrapping_add(1);
+        next
     }
 
-    fn find_index(&self, unit: u32) -> Option<usize> {
-        self.units.binary_search_by_key(&unit, |u| u.unit).ok()
-    }
-
-    /// Keep `units` sorted by id so mass issue / dequeue stay O(log n) per row.
-    fn ensure(&mut self, unit: u32) -> &mut UnitOrders {
-        match self.units.binary_search_by_key(&unit, |u| u.unit) {
-            Ok(i) => &mut self.units[i],
-            Err(i) => {
-                self.units.insert(i, UnitOrders::empty(unit));
-                &mut self.units[i]
-            }
-        }
-    }
-
-    fn recompute_pending(&mut self) {
-        let mut total = 0u32;
-        for u in &self.units {
-            total = total.saturating_add(u.depth());
-        }
+    fn enqueue(&mut self, id: u32, pending: Pending) -> bool {
+        let Some(total) = self.pending_total.checked_add(1) else {
+            return false;
+        };
+        self.units.entry(id).or_default().push_back(pending);
         self.pending_total = total;
+        true
     }
 
-    fn occupancy(&self, unit: u32) -> OrderOccupancy {
-        OrderOccupancy {
-            pending_total: self.pending_total,
-            unit_depth: self.find(unit).map(UnitOrders::depth).unwrap_or(0),
+    fn discard(&mut self, id: u32) {
+        if let Some(orders) = self.units.remove(&id) {
+            self.pending_total -= orders.len() as u32;
         }
     }
 
@@ -232,26 +128,31 @@ impl OrderBank {
 
     fn has_ally_pair(&self, a: u8, b: u8) -> bool {
         let key = Self::ally_index(a, b);
-        self.ally_pairs.iter().any(|&p| p == key)
+        self.ally_pairs.binary_search(&key).is_ok()
     }
 
     fn set_ally_pair(&mut self, a: u8, b: u8, form: bool) {
         let key = Self::ally_index(a, b);
-        if form {
-            if !self.has_ally_pair(a, b) && self.ally_pairs.len() < ALLY_CAP {
-                self.ally_pairs.push(key);
+        match (self.ally_pairs.binary_search(&key), form) {
+            (Err(i), true) => self.ally_pairs.insert(i, key),
+            (Ok(i), false) => {
+                self.ally_pairs.remove(i);
             }
-        } else {
-            self.ally_pairs.retain(|&p| p != key);
+            _ => {}
         }
     }
 }
 
 impl Battle {
+    /// Shared player cooldown, in simulation ticks.
+    pub fn set_cheer_cooldown(&mut self, ticks: u32) {
+        self.order_bank.cheer_cooldown = Some(ticks);
+    }
+
     /// Issue one order kind to many units. Returns how many units accepted work.
     ///
-    /// Non-queued: clears that unit's pending ring and executes immediately
-    /// (interrupt). Queued: appends behind current work when capacity allows.
+    /// Non-queued: clears that unit's queue and executes immediately
+    /// (interrupt). Queued: appends behind current work.
     ///
     /// Group Move / ForceMove / AttackMove / Scatter / Attack / ForceAttack /
     /// GuardArea / Gather run as one batch so formation / group-center length is
@@ -260,30 +161,31 @@ impl Battle {
         if self.winner.is_some() || ids.is_empty() {
             return 0;
         }
-        let limit = self.order_bank.caps.admit_batch(ids.len() as u32);
-        if limit == 0 {
+        if matches!(spec.kind, OrderKind::Move | OrderKind::ForceMove | OrderKind::AttackMove)
+            && spec.focus.cell().is_some_and(|(x, y)| !self.in_bounds(x, y) || !self.player_dest_playable(x, y))
+        {
             return 0;
         }
-        self.order_bank.scratch.clear();
-        for &id in ids.iter().take(limit as usize) {
-            if self.living_player(id) {
-                self.order_bank.scratch.push(id);
-            }
-        }
-        self.order_bank.scratch.sort_unstable();
-        self.order_bank.scratch.dedup();
-        // Hard action cap.
-        if self.order_bank.scratch.len() > ORDER_UNIT_LIMIT as usize {
-            self.order_bank.scratch.truncate(ORDER_UNIT_LIMIT as usize);
-        }
-        let selected = core::mem::take(&mut self.order_bank.scratch);
+        let mut selected = core::mem::take(&mut self.order_bank.scratch);
+        selected.extend(
+            ids.iter()
+                .copied()
+                .filter(|&id| self.living_player(id) && !self.is_berserk(id)),
+        );
+        selected.sort_unstable();
+        selected.dedup();
         let accepted = if !spec.queued && Self::batches_as_group(spec.kind) {
             self.execute_group_orders(&selected, spec)
         } else {
+            let sequence = if spec.queued {
+                self.order_bank.new_sequence()
+            } else {
+                0
+            };
             let mut n = 0u32;
             for &id in &selected {
-                if self.accept_one_order(id, spec) {
-                    n = n.saturating_add(1);
+                if self.accept_one_order(id, spec, sequence) {
+                    n += 1;
                 }
             }
             n
@@ -316,12 +218,11 @@ impl Battle {
         if !spec.kind.target_optional() && spec.focus.is_none() {
             return 0;
         }
-        for &id in ids {
-            if let Some(q) = self.order_bank.find_mut(id) {
-                q.clear();
-            }
+        // Attack first resolves weapon eligibility. Only recipients should
+        // interrupt their previous work, including pending waypoints.
+        if spec.kind != OrderKind::Attack {
+            self.cancel_unit_orders(ids);
         }
-        self.order_bank.recompute_pending();
         match spec.kind {
             OrderKind::Move => {
                 let Some((x, y)) = spec.focus.cell() else {
@@ -364,6 +265,13 @@ impl Battle {
                 self.count_group_moved(ids)
             }
             OrderKind::AttackMove => {
+                if let OrderFocus::Cell { x, y } = spec.focus {
+                    if !self.in_bounds(x, y) || !self.player_dest_playable(x, y) {
+                        return 0;
+                    }
+                    self.attack_move(ids, x, y);
+                    return self.count_group_moved(ids);
+                }
                 let mut n = 0u32;
                 for &id in ids {
                     if self.exec_attack_move(id, spec.focus) {
@@ -382,7 +290,7 @@ impl Battle {
                     return 0;
                 };
                 self.attack(ids, target);
-                self.count_group_attacked(ids)
+                self.order_ids.len() as u32
             }
             OrderKind::ForceAttack => {
                 let mut n = 0u32;
@@ -439,21 +347,6 @@ impl Battle {
         n
     }
 
-    fn count_group_attacked(&self, ids: &[u32]) -> u32 {
-        let mut n = 0u32;
-        for &id in ids {
-            if self.index_of(id).is_some_and(|i| {
-                matches!(
-                    self.agents[i].order,
-                    Order::Attack { .. } | Order::Move { .. } | Order::Guard { .. }
-                )
-            }) {
-                n = n.saturating_add(1);
-            }
-        }
-        n
-    }
-
     /// Typed helpers — same path as [`Self::issue_player_orders`].
     pub fn order_move(&mut self, ids: &[u32], x: i32, y: i32, queued: bool) -> u32 {
         self.issue_player_orders(
@@ -475,6 +368,15 @@ impl Battle {
                 queued,
             },
         )
+    }
+
+    /// Issue one immediate order and borrow just the units that can engage.
+    /// The host can interrupt their tasks without touching other selected units.
+    pub fn order_attack_now(&mut self, ids: &[u32], target: u32) -> &[u32] {
+        if self.order_attack(ids, target, false) == 0 {
+            return &[];
+        }
+        &self.order_ids
     }
 
     pub fn order_attack(&mut self, ids: &[u32], target: u32, queued: bool) -> u32 {
@@ -628,7 +530,7 @@ impl Battle {
         }
         let mut all_player = true;
         let mut any = false;
-        for &id in ids.iter().take(ORDER_UNIT_LIMIT as usize) {
+        for &id in ids {
             let Some(i) = self.index_of(id) else {
                 continue;
             };
@@ -650,13 +552,13 @@ impl Battle {
             return 0;
         }
         let mut accepted = 0u32;
-        for &id in ids.iter().take(ORDER_UNIT_LIMIT as usize) {
+        for &id in ids {
             if self.cheer_one(id) {
                 accepted = accepted.saturating_add(1);
             }
         }
         if accepted > 0 && all_player {
-            self.order_bank.cheer_ready_at = self.tick.saturating_add(CHEER_COOLDOWN);
+            self.order_bank.cheer_ready_at = self.tick.saturating_add(self.order_bank.cheer_cooldown.unwrap_or(300));
         }
         accepted
     }
@@ -752,9 +654,6 @@ impl Battle {
         if self.skirmish_eliminated(from) || self.skirmish_eliminated(to) {
             return false;
         }
-        if self.order_bank.alliance.len() >= ALLY_CAP {
-            return false;
-        }
         self.order_bank.set_ally_pair(from, to, form);
         self.order_bank.alliance.push(AllianceIntent { from, to, form });
         true
@@ -782,87 +681,69 @@ impl Battle {
         self.allied(a, b)
     }
 
-    /// Drop pending rings for the listed units (ownership change / stop).
+    /// A new external order interrupts waypoints. Internal execution uses
+    /// the same movement helpers but consumes only the queue head.
     pub fn cancel_unit_orders(&mut self, ids: &[u32]) {
-        if ids.is_empty() {
+        if self.order_bank.advancing || self.order_bank.units.is_empty() {
             return;
         }
-        self.order_bank.scratch.clear();
         for &id in ids {
-            self.order_bank.scratch.push(id);
+            self.order_bank.discard(id);
         }
-        self.order_bank.scratch.sort_unstable();
-        self.order_bank.scratch.dedup();
-        let selected = core::mem::take(&mut self.order_bank.scratch);
-        for &id in &selected {
-            if let Some(i) = self.order_bank.find_index(id) {
-                self.order_bank.units[i].clear();
-            }
-        }
-        self.order_bank.scratch = selected;
-        self.order_bank.scratch.clear();
-        self.order_bank.units.retain(|u| u.len > 0);
-        self.order_bank.recompute_pending();
     }
 
-    /// Advance queued orders when a unit is idle and the gap clock has elapsed.
+    /// Advance at most one ready head per idle actor in a simulation step.
     pub fn tick_order_queues(&mut self) {
         if self.winner.is_some() || self.order_bank.units.is_empty() {
             return;
         }
-        let tick = self.tick;
-        // Pass 1: record ready queue *indices* (no secondary id→row scan later).
-        self.order_bank.scratch.clear();
-        let qn = self.order_bank.units.len();
-        for i in 0..qn {
-            let q = &self.order_bank.units[i];
-            if q.len == 0 {
-                continue;
+        let mut queues = core::mem::take(&mut self.order_bank.units);
+        let mut ready = core::mem::take(&mut self.order_bank.ready);
+        ready.clear();
+        queues.retain(|&id, queue| {
+            if !self.living_player(id) {
+                self.order_bank.pending_total -= queue.len() as u32;
+                return false;
             }
-            let Some(front) = q.front() else {
-                continue;
-            };
-            if front.ready_at > tick {
-                continue;
+            if self.unit_order_idle(id) {
+                if let Some(head) = queue.pop_front() {
+                    self.order_bank.pending_total -= 1;
+                    ready.push((id, head));
+                }
             }
-            if !self.unit_order_idle(q.unit) {
-                continue;
+            !queue.is_empty()
+        });
+        self.order_bank.units = queues;
+        if !ready.is_empty() {
+            // Keep unrelated orders distinct. Group members that became
+            // ready together share a destination spiral or a scatter center.
+            ready.sort_unstable_by_key(|(id, p)| (p.sequence, *id));
+            self.order_bank.advancing = true;
+            let mut ids = core::mem::take(&mut self.order_bank.scratch);
+            for group in ready.chunk_by(|a, b| a.1.sequence == b.1.sequence) {
+                let head = group[0].1;
+                let spec = OrderSpec::immediate(head.kind, head.focus);
+                if matches!(spec.kind, OrderKind::Move | OrderKind::AttackMove | OrderKind::Scatter) {
+                    ids.clear();
+                    ids.extend(group.iter().map(|&(id, _)| id));
+                    self.execute_group_orders(&ids, spec);
+                } else {
+                    for &(id, _) in group {
+                        self.execute_order(id, spec);
+                    }
+                }
             }
-            self.order_bank.scratch.push(i as u32);
+            ids.clear();
+            self.order_bank.scratch = ids;
+            self.order_bank.advancing = false;
         }
-        // Pass 2: pop by index into reusable ready buffer, then execute.
-        self.order_bank.ready.clear();
-        let indices = core::mem::take(&mut self.order_bank.scratch);
-        for &qi in &indices {
-            let i = qi as usize;
-            if i >= self.order_bank.units.len() {
-                continue;
-            }
-            let unit = self.order_bank.units[i].unit;
-            if let Some(pending) = self.order_bank.units[i].pop_front() {
-                self.order_bank.ready.push((unit, pending));
-            }
-        }
-        self.order_bank.scratch = indices;
-        self.order_bank.scratch.clear();
-        let ready = core::mem::take(&mut self.order_bank.ready);
-        for &(unit, pending) in &ready {
-            let spec = OrderSpec {
-                kind: pending.kind,
-                focus: pending.focus,
-                queued: false,
-            };
-            let _ = self.execute_order(unit, spec);
-        }
+        ready.clear();
         self.order_bank.ready = ready;
-        self.order_bank.ready.clear();
-        self.order_bank.units.retain(|u| u.len > 0);
-        self.order_bank.recompute_pending();
     }
 
     /// Read-only pending depth for UI / tests.
     pub fn unit_order_depth(&self, id: u32) -> u32 {
-        self.order_bank.find(id).map(UnitOrders::depth).unwrap_or(0)
+        self.order_bank.depth(id)
     }
 
     /// Side-effect buffer since last clear (gather / rearm / cheer / harvest /
@@ -883,43 +764,21 @@ impl Battle {
         self.order_bank.clear_alliance();
     }
 
-    fn accept_one_order(&mut self, id: u32, spec: OrderSpec) -> bool {
-        if !self.living_player(id) {
-            return false;
-        }
-        // Baseline UnitOrderTrait.addOrder: refuse while berserk.
-        if self.is_berserk(id) {
-            return false;
-        }
+    fn accept_one_order(&mut self, id: u32, spec: OrderSpec, sequence: u64) -> bool {
         if !spec.kind.target_optional() && spec.focus.is_none() {
             return false;
         }
-        let occ = self.order_bank.occupancy(id);
         if spec.queued {
-            if !occ.may_accept(self.order_bank.caps, spec.kind) {
-                return false;
-            }
-            let ready_at = self.tick.saturating_add(QUEUE_GAP_TICKS);
-            let sequence = self.order_bank.next_sequence;
-            self.order_bank.next_sequence = sequence.saturating_add(1);
-            let pending = Pending {
-                kind: spec.kind,
-                focus: spec.focus,
-                ready_at,
-                sequence,
-            };
-            let q = self.order_bank.ensure(id);
-            if !q.push(pending) {
-                return false;
-            }
-            self.order_bank.recompute_pending();
-            true
+            self.order_bank.enqueue(
+                id,
+                Pending {
+                    kind: spec.kind,
+                    focus: spec.focus,
+                    sequence,
+                },
+            )
         } else {
-            // Interrupt: clear ring, cancel harvest marker, execute now.
-            if let Some(q) = self.order_bank.find_mut(id) {
-                q.clear();
-            }
-            self.order_bank.recompute_pending();
+            self.order_bank.discard(id);
             self.execute_order(id, spec)
         }
     }
@@ -1103,7 +962,7 @@ impl Battle {
         if !self.in_bounds(x, y) || !self.player_dest_playable(x, y) {
             return false;
         }
-        // Move then hold — Hold is applied after the move lands via queue gap,
+        // Move then hold when the actor becomes idle,
         // but for immediate issue we move and stamp Hold when already adjacent.
         let Some(i) = self.index_of(id) else {
             return false;
@@ -1120,17 +979,15 @@ impl Battle {
                     self.agents[i].maneuver = Maneuver::Advance { x, y };
                 }
                 // Queue a follow-up Guard so Hold engages after arrival.
-                let ready_at = self.tick.saturating_add(QUEUE_GAP_TICKS);
-                let sequence = self.order_bank.next_sequence;
-                self.order_bank.next_sequence = sequence.saturating_add(1);
-                let q = self.order_bank.ensure(id);
-                let _ = q.push(Pending {
-                    kind: OrderKind::Guard,
-                    focus: OrderFocus::None,
-                    ready_at,
-                    sequence,
-                });
-                self.order_bank.recompute_pending();
+                let sequence = self.order_bank.new_sequence();
+                self.order_bank.enqueue(
+                    id,
+                    Pending {
+                        kind: OrderKind::Guard,
+                        focus: OrderFocus::None,
+                        sequence,
+                    },
+                );
             }
         }
         self.order_bank.effects.push(OrderEffect::HarvestStop { unit: id });
@@ -1287,7 +1144,7 @@ impl Battle {
             return false;
         }
         if self.living_player(id) {
-            self.order_bank.cheer_ready_at = self.tick.saturating_add(CHEER_COOLDOWN);
+            self.order_bank.cheer_ready_at = self.tick.saturating_add(self.order_bank.cheer_cooldown.unwrap_or(300));
         }
         true
     }
@@ -1384,5 +1241,215 @@ fn kind_fits(
         OrderKind::Gather => harvester && focus.cell().is_some(),
         // Deploy on a factory crowns primary; DeploySelected / Cheer stay broadly valid.
         OrderKind::Deploy | OrderKind::DeploySelected | OrderKind::Cheer => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::battle::{KIND_INFANTRY, KIND_TANK, SIDE_ENEMY, default_hp};
+    use alloc::vec;
+
+    fn roster(count: u32, kind: u8) -> Battle {
+        let mut units: Vec<_> = (1..=count)
+            .map(|id| Unit {
+                id,
+                side: SIDE_PLAYER,
+                x: ((id - 1) % 32) as i32,
+                y: ((id - 1) / 32) as i32,
+                hp: default_hp(kind),
+                kind,
+            })
+            .collect();
+        units.push(Unit {
+            id: count + 1,
+            side: SIDE_ENEMY,
+            x: 95,
+            y: 95,
+            hp: default_hp(KIND_INFANTRY),
+            kind: KIND_INFANTRY,
+        });
+        Battle::new(96, 96, units, vec![false; 96 * 96])
+    }
+
+    fn destinations(b: &Battle, count: u32) -> Vec<(i32, i32)> {
+        (1..=count)
+            .map(|id| match b.agents[b.index_of(id).unwrap()].order {
+                Order::Move { x, y } => (x, y),
+                other => panic!("unit {id} did not move: {other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn occupancy_and_orders_cross_the_sixteen_bit_boundary() {
+        let count = 65_537u32;
+        let ids: Vec<u32> = (1..=count).collect();
+        let mut units: Vec<_> = ids.iter().map(|&id| Unit {
+            id, side: SIDE_PLAYER, kind: KIND_TANK, hp: default_hp(KIND_TANK),
+            x: ((id - 1) % 512) as i32, y: ((id - 1) / 512) as i32,
+        }).collect();
+        units.push(Unit {
+            id: count + 1, side: SIDE_ENEMY, kind: KIND_TANK,
+            x: 511, y: 319, hp: default_hp(KIND_TANK),
+        });
+        let mut b = Battle::new(512, 320, units, vec![false; 512 * 320]);
+        assert_eq!(b.order_move(&ids, 255, 229, false), count);
+        for id in [1, 65_535, 65_536, 65_537] {
+            let i = (id - 1) as usize;
+            assert_eq!(b.occ[i], id);
+            assert!(matches!(b.agents[i].order, Order::Move { .. }));
+        }
+        assert!(b.set_mobility(count, crate::battle::MOBILITY_FLY));
+        b.ensure_occupancy();
+        assert_eq!(b.occ[count as usize - 1], 0);
+        assert_eq!(b.air_occ[&(count as usize - 1)], count);
+    }
+
+    #[test]
+    fn full_selection_uses_one_formation_after_filtering() {
+        for count in [129, 182, 512] {
+            let mut b = roster(count, KIND_TANK);
+            let mut ids = vec![count + 1, u32::MAX, count, count];
+            ids.extend((1..=count).rev());
+            assert_eq!(b.order_move(&ids, 60, 60, false), count);
+            let mut cells = destinations(&b, count);
+            assert_eq!(cells[0], (60, 60));
+            assert!(b.order_is_idle(count + 1));
+            assert_eq!(b.order_attack_move(&ids, 60, 60, false), count);
+            assert_eq!(destinations(&b, count), cells);
+            cells.sort_unstable();
+            cells.dedup();
+            assert_eq!(cells.len(), count as usize);
+            assert_eq!(b.order_attack(&ids, count + 1, false), count);
+            for id in 1..=count {
+                assert_eq!(b.agents[b.index_of(id).unwrap()].order, Order::Attack { target: count + 1 });
+            }
+            assert_eq!(b.order_stop(&ids), count);
+            assert!((1..=count).all(|id| b.order_is_idle(id)));
+        }
+    }
+
+    #[test]
+    fn attack_only_interrupts_units_able_to_engage() {
+        let mut b = roster(182, KIND_TANK);
+        let ids: Vec<_> = (1..=182).collect();
+        b.agents[127].special.engineer = true;
+        assert_eq!(b.order_move(&ids, 55, 60, false), 182);
+        assert_eq!(b.order_move(&ids, 64, 65, true), 182);
+        let recipients = b.order_attack_now(&ids, 183);
+        assert_eq!(recipients.len(), 181);
+        assert_eq!(recipients.last(), Some(&182));
+        assert!(!recipients.contains(&128));
+        assert!(matches!(b.agents[127].order, Order::Move { .. }));
+        assert_eq!(b.unit_order_depth(128), 1);
+        assert_eq!(b.unit_order_depth(182), 0);
+        assert!(b.order_attack_now(&[128], 183).is_empty());
+        assert!(b.order_attack_now(&ids, 999).is_empty());
+        assert_eq!(b.unit_order_depth(128), 1);
+    }
+
+    #[test]
+    fn ready_moves_keep_the_formation_and_the_next_waypoint() {
+        let ids: Vec<_> = (1..=182).collect();
+        let mut b = roster(182, KIND_TANK);
+        assert_eq!(b.order_move(&ids, 65, 65, true), 182);
+        assert_eq!(b.order_move(&ids, 50, 50, true), 182);
+        assert_eq!(b.order_bank.pending_total(), 364);
+        b.tick += 1;
+        b.tick_order_queues();
+        let mut cells = destinations(&b, 182);
+        cells.sort_unstable();
+        cells.dedup();
+        assert_eq!(cells.len(), 182);
+        assert!(ids.iter().all(|&id| b.unit_order_depth(id) == 1));
+        b.tick += 1;
+        b.tick_order_queues();
+        assert_eq!(b.order_bank.pending_total(), 182);
+        assert_eq!(b.order_move(&ids, 40, 40, false), 182);
+        assert_eq!(b.order_bank.pending_total(), 0);
+        assert!(b.order_bank.units.is_empty());
+    }
+
+    #[test]
+    fn separate_queued_commands_with_identical_targets_do_not_merge() {
+        let mut b = roster(4, KIND_TANK);
+        assert_eq!(b.order_move(&[1, 3], 60, 60, true), 2);
+        assert_eq!(b.order_move(&[2, 4], 60, 60, true), 2);
+        b.tick += 1;
+        b.tick_order_queues();
+        let cells = destinations(&b, 4);
+        assert_eq!(cells[0], cells[1]);
+        assert_eq!(cells[2], cells[3]);
+        assert_ne!(cells[0], cells[2]);
+    }
+
+    #[test]
+    fn deep_queue_drains_in_order_past_byte_depth() {
+        let mut b = roster(1, KIND_BASE);
+        for i in 0..300 {
+            assert_eq!(b.order_move(&[1], i % 64, i / 64 + 1, true), 1);
+        }
+        assert_eq!(b.unit_order_depth(1), 300);
+        b.tick += 1;
+        for i in 0..300 {
+            b.tick_order_queues();
+            assert_eq!(
+                b.order_effects(),
+                &[OrderEffect::RallyAt {
+                    building: 1,
+                    x: i % 64,
+                    y: i / 64 + 1,
+                }]
+            );
+            b.clear_order_effects();
+            b.tick += 1;
+        }
+        assert_eq!(b.order_bank.pending_total(), 0);
+        assert!(b.order_bank.units.is_empty());
+    }
+
+    #[test]
+    fn lost_ownership_releases_pending_orders() {
+        let mut b = roster(3, KIND_TANK);
+        assert_eq!(b.order_guard(&[1, 2, 3], true), 3);
+        assert_eq!(b.order_guard(&[1, 2, 2, 4], true), 2);
+        b.cancel_unit_orders(&[2, 2]);
+        assert_eq!(b.order_bank.pending_total(), 3);
+        b.units[0].side = SIDE_ENEMY;
+        b.units[2].hp = 0;
+        b.tick_order_queues();
+        assert_eq!(b.order_bank.pending_total(), 0);
+    }
+
+    #[test]
+    fn cheer_checks_every_recipient_for_effects_and_cooldown() {
+        let mut b = roster(182, KIND_INFANTRY);
+        let mut ids: Vec<_> = (1..=182).collect();
+        b.set_cheer_cooldown(42);
+        assert_eq!(b.order_cheer(&ids), 182);
+        assert_eq!(b.order_bank.cheer_ready_at, b.tick + 42);
+        assert_eq!(b.order_effects().last(), Some(&OrderEffect::Cheer { unit: 182 }));
+        assert_eq!(b.order_cheer(&ids), 0);
+        ids.push(183);
+        assert_eq!(b.order_cheer(&ids), 183);
+    }
+
+    #[test]
+    fn alliance_intents_and_overlay_keep_every_valid_pair() {
+        let mut b = roster(1, KIND_INFANTRY);
+        let mut seats = vec![(SIDE_PLAYER, 0), (SIDE_ENEMY, 0)];
+        seats.extend((4..=72).map(|id| (id, 0)));
+        assert!(b.set_skirmish_teams(&seats));
+        for id in (4..=72).rev() {
+            assert!(b.toggle_alliance(SIDE_PLAYER, id, true));
+            assert!(b.orders_allied(id, SIDE_PLAYER));
+        }
+        assert_eq!(b.alliance_intents().len(), 69);
+        assert!(!b.toggle_alliance(SIDE_PLAYER, SIDE_NEUTRAL, true));
+        b.clear_alliance_intents();
+        assert!(b.toggle_alliance(4, SIDE_PLAYER, false));
+        assert!(b.orders_hostile(SIDE_PLAYER, 4));
+        assert!(b.orders_allied(SIDE_PLAYER, 5));
     }
 }

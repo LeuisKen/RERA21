@@ -22,7 +22,7 @@ use alloc::vec::Vec;
 
 use super::{
     Ballistics, Battle, KIND_BASE, KIND_INFANTRY, MOBILITY_FLY, MOBILITY_LAND, Order, SIDE_ALLY,
-    SIDE_ENEMY, SIDE_NEUTRAL, SIDE_PLAYER, UNIT_CAP, UnitSpec, WeaponSpec, chebyshev,
+    SIDE_ENEMY, SIDE_NEUTRAL, SIDE_PLAYER, UnitSpec, WeaponSpec, chebyshev,
     maneuvers::Maneuver,
 };
 
@@ -524,7 +524,7 @@ impl Battle {
 
     /// Soft-stack preserve: mark belongs to this unit's garrison target building.
     #[inline]
-    pub(super) fn garrison_ingress_covers_mark(&self, ui: usize, mark: u16) -> bool {
+    pub(super) fn garrison_ingress_covers_mark(&self, ui: usize, mark: u32) -> bool {
         if mark == 0 || !self.garrison_uses_ingress(ui) {
             return false;
         }
@@ -651,7 +651,7 @@ impl Battle {
         }
         let uid = self.units[ui].id;
         let mode = self.agents[ui].mobility;
-        let mark = (ui as u16).saturating_add(1);
+        let mark = (ui as u32).saturating_add(1);
         let ox = self.units[ui].x;
         let oy = self.units[ui].y;
         let infantry = self.units[ui].kind == KIND_INFANTRY;
@@ -1066,9 +1066,6 @@ impl Battle {
 
     fn try_door_exit_one(&mut self, carrier: u32) {
         self.ensure_occupancy();
-        if self.units.len() >= UNIT_CAP {
-            return;
-        }
         let Some(ti) = self.index_of(carrier) else {
             return;
         };
@@ -1116,9 +1113,7 @@ impl Battle {
             } else {
                 (dx, dy)
             };
-            if self.transport.exits.len() < UNIT_CAP {
-                self.transport.exits.push((pid, origin.0, origin.1));
-            }
+            self.transport.exits.push((pid, origin.0, origin.1));
             if walking {
                 let diagonal = dx != origin.0 && dy != origin.1;
                 self.agents[ui].move_cooldown = self.start_stride_clock(ui, diagonal);
@@ -1180,9 +1175,6 @@ impl Battle {
         self.ensure_occupancy();
         let mut exited = Vec::new();
         while self.shelter_cargo_count(carrier) > 0 {
-            if self.units.len() >= UNIT_CAP {
-                break;
-            }
             let Some(ti) = self.index_of(carrier) else {
                 break;
             };
@@ -2961,7 +2953,7 @@ mod tests {
         assert_eq!(b.garrison_display_cell(2), Some((4, 4)));
 
         let bi = b.index_of(1).unwrap();
-        let shelter_mark = (bi as u16).saturating_add(1);
+        let shelter_mark = (bi as u32).saturating_add(1);
         let mut embarked = false;
         let mut saw_stride = false;
         let mut saw_soft = false;
@@ -2993,7 +2985,7 @@ mod tests {
         let bi = b.index_of(1).unwrap();
         assert_eq!(
             b.layer_mark(c, MOBILITY_LAND),
-            (bi as u16).saturating_add(1)
+            (bi as u32).saturating_add(1)
         );
         assert!(!b.occ_covered.contains_key(&c));
     }
@@ -3078,7 +3070,7 @@ mod tests {
         let bi = b.index_of(1).unwrap();
         assert_eq!(
             b.layer_mark(c, MOBILITY_LAND),
-            (bi as u16).saturating_add(1),
+            (bi as u32).saturating_add(1),
             "shelter mark restored after eject"
         );
 

@@ -7,10 +7,6 @@ use std::collections::{BTreeMap, HashSet};
 
 use super::{SectionIndex, entry, is_none, normalize, parse_i64};
 
-/// Cap authored node slots; also bounds malicious `NodeCount` walks.
-const MAX_NODES: usize = 256;
-/// Stop scanning an oversized house section after this many entries.
-const MAX_SECTION_ENTRIES: usize = 4096;
 const MAX_NAME: usize = 256;
 /// Exclusive map coordinate bound (matches battle `MAX_SIZE`).
 const COORD_LIMIT: i32 = 2048;
@@ -153,18 +149,13 @@ fn read_nodes(entries: &[(String, String)]) -> Option<Vec<BaseNode>> {
     if node_count == 0 {
         return None;
     }
-    let limit = node_count.min(MAX_NODES);
-
-    // One bounded pass: first key wins, sort by index, keep idx < limit.
+    // Allocate only for supplied valid nodes, even with a sparse or huge NodeCount.
     let mut by_idx: BTreeMap<usize, BaseNode> = BTreeMap::new();
-    for (i, (key, value)) in entries.iter().enumerate() {
-        if i >= MAX_SECTION_ENTRIES {
-            break;
-        }
+    for (key, value) in entries {
         let Some(idx) = parse_node_key(key) else {
             continue;
         };
-        if idx >= limit || by_idx.contains_key(&idx) {
+        if idx >= node_count || by_idx.contains_key(&idx) {
             continue;
         }
         let Some(node) = parse_node(value) else {
@@ -204,9 +195,7 @@ fn parse_node_key(raw: &str) -> Option<usize> {
     if t.is_empty() {
         return None;
     }
-    // Accept `000` / `0` / `010`; reject non-decimal and out-of-cap indices.
-    let idx = t.parse::<usize>().ok()?;
-    if idx >= MAX_NODES { None } else { Some(idx) }
+    t.parse::<usize>().ok()
 }
 
 fn parse_node(raw: &str) -> Option<BaseNode> {
@@ -405,8 +394,7 @@ mod tests {
     }
 
     #[test]
-    fn sorts_sparse_keys_and_caps_huge_node_count() {
-        let over_cap = format!("{MAX_NODES}");
+    fn sorts_sparse_keys_without_allocating_the_claimed_node_count() {
         let mut rows: Vec<(String, Vec<(String, String)>)> = vec![
             ("Basic".into(), vec![("Player".into(), "A".into())]),
             ("A".into(), vec![("Allies".into(), "A".into())]),
@@ -417,7 +405,8 @@ mod tests {
                     ("002".into(), "C,2,2".into()),
                     ("000".into(), "A,0,0".into()),
                     ("001".into(), "B,1,1".into()),
-                    (over_cap, "Z,3,3".into()),
+                    ("512".into(), "Z,3,3".into()),
+                    ("999999".into(), "OUT,4,4".into()),
                 ],
             ),
             (
@@ -433,14 +422,13 @@ mod tests {
         let got = read_plans(&index);
         assert_eq!(got.len(), 2);
         assert!(got[0].nodes.is_empty()); // house A: no NodeCount → ledger only
-        // Indices < MAX_NODES kept in key order; over-cap key dropped.
         assert_eq!(
             got[1]
                 .nodes
                 .iter()
                 .map(|n| n.type_id.as_str())
                 .collect::<Vec<_>>(),
-            vec!["A", "B", "C"]
+            vec!["A", "B", "C", "Z"]
         );
     }
 

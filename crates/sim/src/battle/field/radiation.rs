@@ -24,8 +24,6 @@ use super::super::{Battle, KIND_BASE, MOBILITY_FLY, Q16};
 const SITE_RESERVE: usize = 512;
 /// Soft reserve for densified level rows (grows past this; not a hard cap).
 const LEVEL_RESERVE: usize = 8192;
-/// Per-cell level absolute ceiling (baseline clamps addends at 1000).
-const LEVEL_CAP: u16 = 1000;
 /// Soft reserve on simultaneous area-fire rad deployers (grows past this; not a hard cap).
 const DEPLOYER_RESERVE: usize = 512;
 /// Initial prepare delay before the first deploy fire (baseline `15 + other ROF`).
@@ -380,7 +378,7 @@ impl Radiation {
                 let y = cy.saturating_add(dy);
                 self.pending.push(RadLevel {
                     key: pack_xy(x, y),
-                    level: fall.min(u32::from(LEVEL_CAP)) as u16,
+                    level: fall as u16,
                 });
             }
         }
@@ -407,7 +405,7 @@ impl Radiation {
                 self.merge_buf.push(right);
                 j += 1;
             } else {
-                let next = left.level.saturating_add(right.level).min(LEVEL_CAP);
+                let next = left.level.saturating_add(right.level);
                 self.merge_buf.push(RadLevel {
                     key: left.key,
                     level: next,
@@ -475,7 +473,7 @@ impl Radiation {
         if capped == 0 || factor == 0 {
             return 0;
         }
-        (i32::from(capped).saturating_mul(i32::from(factor))) / 1000
+        (u32::from(capped) * u32::from(factor) / 1000) as i32
     }
 }
 
@@ -513,8 +511,7 @@ fn coalesce_pending(pending: &mut Vec<RadLevel>) {
         if pending[r].key == pending[w].key {
             pending[w].level = pending[w]
                 .level
-                .saturating_add(pending[r].level)
-                .min(LEVEL_CAP);
+                .saturating_add(pending[r].level);
         } else {
             w += 1;
             pending[w] = pending[r];
@@ -985,6 +982,21 @@ mod tests {
         assert_ne!(rad.revision, revision);
         rad.apply_decay(410);
         assert!(rad.levels.is_empty());
+    }
+
+    #[test]
+    fn overlapping_sites_store_the_sum_and_apply_the_rules_limit_only_to_damage() {
+        let mut b = Battle::new(4, 1, vec![], open_map(4, 1));
+        b.set_radiation_rules(RadiationRules {
+            level_max: 1500,
+            level_factor: 1000,
+            ..RadiationRules::default()
+        });
+        assert!(b.create_rad_site(1, 0, 1200, 2));
+        assert!(b.create_rad_site(2, 0, 1200, 2));
+        let level = b.rad_level_at(1, 0);
+        assert_eq!(level, 1800);
+        assert_eq!(b.field.radiation.cell_damage(level), 1500);
     }
 
     #[test]

@@ -1,25 +1,12 @@
 //! Session-facing player order dispatch: ownership, vision, bounds, then sim
 //! queues / typed helpers. Applies harvest / wing / board / deploy side effects.
-//!
-//! # Integrator wiring (outside this card's write set)
-//! In `crates/match/src/battle.rs`:
-//! - `mod orders;`
-//! - Prefer routing new ops through [`dispatch_order`] / [`apply_order_effects`]
-//!   from `BattleSession` handlers (move / attack / attackMove / guard / stop /
-//!   scatter / capture / board / deploy / …) instead of duplicating interrupt
-//!   + detach logic.
-//! - After each sim tick batch: `battle.tick_order_queues()` then
-//!   `orders::apply_order_effects(session bits…)`.
-//! - Parent still owns JSON `Request` variants; this module supplies the bodies.
-//!
-//! Cross-card hooks not yet on `Harvest` / `Wings` are listed at the bottom.
 
 use std::collections::HashMap;
 
 use rera21_sim::battle::Battle;
-use rera21_sim::orders::{ORDER_UNIT_LIMIT, OrderFocus, OrderKind, OrderSpec};
+use rera21_sim::orders::{OrderFocus, OrderKind, OrderSpec};
 
-use super::{Rules, UnitMeta};
+use super::{Rules, UnitMeta, player_owned, unit_by_sorted_id};
 
 /// Outcome of one session order dispatch.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -51,26 +38,13 @@ impl OrderResult {
 /// Static gates shared by every player order (length, ownership, session).
 pub fn validate_ids(battle: &Battle, ids: &[u32], width: i32, height: i32) -> Result<(), &'static str> {
     let _ = (width, height);
-    if ids.is_empty() || ids.len() > ORDER_UNIT_LIMIT as usize {
+    if ids.is_empty() {
         return Err("invalid_request");
     }
     if !player_owned(battle, ids) {
         return Err("invalid_request");
     }
     Ok(())
-}
-
-/// Whether every id is a living player unit (same gate as legacy handlers).
-pub fn player_owned(battle: &Battle, ids: &[u32]) -> bool {
-    for &id in ids {
-        let Some(unit) = battle.units().iter().find(|u| u.id == id) else {
-            return false;
-        };
-        if unit.side != 0 || unit.hp <= 0 {
-            return false;
-        }
-    }
-    true
 }
 
 /// Cell inside the session map.
@@ -87,10 +61,8 @@ pub fn target_explored(
     let Some(probe) = explored else {
         return true;
     };
-    battle
-        .units()
-        .iter()
-        .any(|u| u.id == target && u.hp > 0 && probe(u.x, u.y))
+    unit_by_sorted_id(battle.units(), target)
+        .is_some_and(|u| u.hp > 0 && probe(u.x, u.y))
 }
 
 /// Dispatch a typed order through the sim order bank / helpers.
@@ -161,27 +133,13 @@ pub fn dispatch_attack(
     height: i32,
     explored: Option<&dyn Fn(i32, i32) -> bool>,
 ) -> OrderResult {
-    if let Err(code) = validate_ids(battle, ids, width, height) {
-        return OrderResult::Err(code);
-    }
-    if !force {
-        // Ordinary attack requires a hostile living target under overlay rules.
-        let Some(tgt) = battle.units().iter().find(|u| u.id == target && u.hp > 0) else {
-            return OrderResult::Err("invalid_request");
-        };
-        if !battle.orders_hostile(0, tgt.side) {
-            return OrderResult::Err("invalid_request");
-        }
-        if !target_explored(battle, target, explored) {
-            return OrderResult::Err("invalid_request");
-        }
-    } else {
-        let Some(_) = battle.units().iter().find(|u| u.id == target && u.hp > 0) else {
-            return OrderResult::Err("invalid_request");
-        };
-        if !target_explored(battle, target, explored) {
-            return OrderResult::Err("invalid_request");
-        }
+    let Some(tgt) = unit_by_sorted_id(battle.units(), target) else {
+        return OrderResult::Err("invalid_request");
+    };
+    if tgt.hp <= 0 || (!force && !battle.orders_hostile(0, tgt.side))
+        || !target_explored(battle, target, explored)
+    {
+        return OrderResult::Err("invalid_request");
     }
     let kind = if force {
         OrderKind::ForceAttack
@@ -539,7 +497,7 @@ pub fn dispatch_alliance(battle: &mut Battle, from: u8, to: u8, form: bool) -> O
 
 /// Hooks for [`apply_order_effects_full`]. Factory fields may be no-ops until wired.
 pub struct OrderEffectHooks<'a> {
-    pub interrupt_harvest: &'a mut dyn FnMut(&[u32], u32),
+    pub interrupt_harvest: &'a mut dyn FnMut(u32),
     pub gather_at: &'a mut dyn FnMut(u32, i32, i32, u32),
     pub rearm_dock: &'a mut dyn FnMut(u32, u32),
     /// Player board — must call [`Battle::board`] (rejects flying carriers).
@@ -549,37 +507,6 @@ pub struct OrderEffectHooks<'a> {
     pub set_rally: &'a mut dyn FnMut(u32, i32, i32),
     pub set_primary: &'a mut dyn FnMut(u32),
     pub reset_rally: &'a mut dyn FnMut(u32),
-}
-
-/// Legacy five-hook drain (current parent call site).
-/// Factory rally / primary are dropped here — parent should switch to
-/// [`apply_order_effects_full`] with Factory hooks.
-pub fn apply_order_effects(
-    battle: &mut Battle,
-    tick: u32,
-    interrupt_harvest: &mut dyn FnMut(&[u32], u32),
-    gather_at: &mut dyn FnMut(u32, i32, i32, u32),
-    rearm_dock: &mut dyn FnMut(u32, u32),
-    board: &mut dyn FnMut(u32, u32),
-    deploy: &mut dyn FnMut(u32),
-) {
-    let mut nop_rally = |_b: u32, _x: i32, _y: i32| {};
-    let mut nop_primary = |_b: u32| {};
-    let mut nop_reset = |_b: u32| {};
-    apply_order_effects_full(
-        battle,
-        tick,
-        &mut OrderEffectHooks {
-            interrupt_harvest,
-            gather_at,
-            rearm_dock,
-            board,
-            deploy,
-            set_rally: &mut nop_rally,
-            set_primary: &mut nop_primary,
-            reset_rally: &mut nop_reset,
-        },
-    );
 }
 
 /// Full drain including factory rally / primary.
@@ -597,12 +524,9 @@ pub fn apply_order_effects_full(
 ) {
     use rera21_sim::battle::OrderEffect;
 
-    let snap: Vec<OrderEffect> = battle.order_effects().to_vec();
-    battle.clear_order_effects();
-    let mut stop_ids: Vec<u32> = Vec::new();
-    for effect in snap {
+    for &effect in battle.order_effects() {
         match effect {
-            OrderEffect::HarvestStop { unit } => stop_ids.push(unit),
+            OrderEffect::HarvestStop { unit } => (hooks.interrupt_harvest)(unit),
             OrderEffect::GatherAt { unit, x, y } => (hooks.gather_at)(unit, x, y, tick),
             OrderEffect::RearmDock { unit, dock } => (hooks.rearm_dock)(unit, dock),
             OrderEffect::Board { unit, carrier } => (hooks.board)(unit, carrier),
@@ -613,11 +537,7 @@ pub fn apply_order_effects_full(
             OrderEffect::RallyReset { building } => (hooks.reset_rally)(building),
         }
     }
-    if !stop_ids.is_empty() {
-        stop_ids.sort_unstable();
-        stop_ids.dedup();
-        (hooks.interrupt_harvest)(&stop_ids, tick);
-    }
+    battle.clear_order_effects();
 }
 
 /// Resolve primary kind with fallback priorities using session techno flags.
@@ -629,7 +549,7 @@ pub fn resolve_for_unit(
     id: u32,
     focus: OrderFocus,
 ) -> OrderKind {
-    let Some(unit) = battle.units().iter().find(|u| u.id == id).copied() else {
+    let Some(unit) = super::unit_by_sorted_id(battle.units(), id).copied() else {
         return OrderKind::Stop;
     };
     let techno = meta
@@ -662,23 +582,3 @@ pub fn player_order_target(
 ) -> Option<rera21_sim::battle::OrderTarget> {
     battle.player_order_target(id)
 }
-
-/*
-Parent-file call sites still required (do not edit here):
-
-crates/sim/src/battle.rs
-  - mod orders; field order_bank; pub use OrderBank / OrderEffect / …
-  - tick_order_queues(); cancel_unit_orders(ids);
-
-crates/match/src/battle.rs
-  - Request handlers → orders::dispatch_* (force / gather / dock / reload /
-    load / deploy / rally / set_primary / alliance / …)
-  - After step: tick_order_queues(); apply_order_effects_full(&mut OrderEffectHooks { … })
-    (legacy apply_order_effects drops factory intents)
-  - gather_at → Harvest::gather_at(battle, &[id], x, y, tick)
-  - rearm_dock → Harvest::dock_at(battle, rules, meta, &[id], dock, tick)
-  - set_rally / reset_rally / set_primary → Factory::{set_rally, set_primary_factory}
-
-crates/match/src/battle/harvest.rs / wings.rs / factory.rs (cross-card)
-  - honour GatherAt / RearmDock / RallyAt / SetPrimary / RallyReset / Deploy
-*/

@@ -58,7 +58,7 @@ pub struct ClassicOptions {
     pub credits: Option<u32>,
     /// Escort / mobile starting count. Omitted → profile default.
     #[serde(default, rename = "unitCount")]
-    pub unit_count: Option<u8>,
+    pub unit_count: Option<u32>,
     /// Local / test pause latch. Omitted → profile `allow_pause`.
     #[serde(default, rename = "allowPause")]
     pub allow_pause: Option<bool>,

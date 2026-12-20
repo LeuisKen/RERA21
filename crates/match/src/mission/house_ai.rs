@@ -25,9 +25,6 @@ use std::collections::{HashMap, HashSet};
 
 use super::Sections;
 
-const MAX_TRIGGERS: usize = 512;
-const MAX_HOUSES: usize = 64;
-const MAX_TEAM_NAMES: usize = 512;
 const CONDITION_HEX_LEN: usize = 64;
 /// Weight that forces exclusive selection (baseline priority band).
 const WEIGHT_PRIORITY: i32 = 5000;
@@ -378,10 +375,7 @@ impl HouseAi {
         if key.is_empty() {
             return;
         }
-        if self.forced_defense_full.len() < MAX_HOUSES || self.forced_defense_full.contains(&key)
-        {
-            self.forced_defense_full.insert(key);
-        }
+        self.forced_defense_full.insert(key);
     }
 
     /// Decrement reserved instance count after an eviction (active / pending).
@@ -413,9 +407,7 @@ impl HouseAi {
         if key.is_empty() || is_none(house) {
             return;
         }
-        if self.ai_on.len() < MAX_HOUSES || self.ai_on.contains_key(&key) {
-            self.ai_on.insert(key, enabled);
-        }
+        self.ai_on.insert(key, enabled);
     }
 
     pub(crate) fn set_ai_ratio(&mut self, house: &str, ratio: i32) {
@@ -423,9 +415,7 @@ impl HouseAi {
         if key.is_empty() {
             return;
         }
-        if self.ratio.len() < MAX_HOUSES || self.ratio.contains_key(&key) {
-            self.ratio.insert(key, ratio);
-        }
+        self.ratio.insert(key, ratio);
     }
 
     pub(crate) fn set_preferred_target(&mut self, house: &str, target_type: i32) {
@@ -433,9 +423,7 @@ impl HouseAi {
         if key.is_empty() {
             return;
         }
-        if self.preferred_target.len() < MAX_HOUSES || self.preferred_target.contains_key(&key) {
-            self.preferred_target.insert(key, target_type);
-        }
+        self.preferred_target.insert(key, target_type);
     }
 
     pub(crate) fn preferred_target(&self, house: &str) -> i32 {
@@ -452,9 +440,7 @@ impl HouseAi {
         }
         match cell {
             Some(c) => {
-                if self.preferred_cell.len() < MAX_HOUSES || self.preferred_cell.contains_key(&key) {
-                    self.preferred_cell.insert(key, c);
-                }
+                self.preferred_cell.insert(key, c);
             }
             None => {
                 self.preferred_cell.remove(&key);
@@ -477,9 +463,7 @@ impl HouseAi {
             self.anger.remove(&a);
         }
         let pair = ally_pair(&a, &b);
-        if self.alliances.len() < MAX_HOUSES * 2 {
-            self.alliances.insert(pair);
-        }
+        self.alliances.insert(pair);
     }
 
     pub(crate) fn make_enemy(&mut self, a: &str, b: &str) {
@@ -489,9 +473,7 @@ impl HouseAi {
             return;
         }
         self.alliances.remove(&ally_pair(&a, &b));
-        if self.anger.len() < MAX_HOUSES || self.anger.contains_key(&a) {
-            self.anger.insert(a, b);
-        }
+        self.anger.insert(a, b);
     }
 
     pub(crate) fn allied(&self, a: &str, b: &str) -> bool {
@@ -508,9 +490,7 @@ impl HouseAi {
             return;
         }
         if on {
-            if self.production.len() < MAX_HOUSES {
-                self.production.insert(key);
-            }
+            self.production.insert(key);
         } else {
             self.production.remove(&key);
         }
@@ -522,9 +502,7 @@ impl HouseAi {
             return;
         }
         if on {
-            if self.autocreate.len() < MAX_HOUSES {
-                self.autocreate.insert(key);
-            }
+            self.autocreate.insert(key);
         } else {
             self.autocreate.remove(&key);
         }
@@ -555,9 +533,7 @@ impl HouseAi {
                 return;
             }
         }
-        if self.obs.len() < MAX_HOUSES || self.obs.contains_key(&key) {
-            self.obs.insert(key, obs);
-        }
+        self.obs.insert(key, obs);
     }
 
     /// Copy current observation (or default) so callers can fold team counts.
@@ -589,14 +565,14 @@ impl HouseAi {
         let key = (house_slot, type_idx);
         if count == 0 {
             self.type_counts.remove(&key);
-        } else if self.type_counts.len() < MAX_TRIGGERS * 4 || self.type_counts.contains_key(&key) {
+        } else {
             self.type_counts.insert(key, count);
         }
     }
 
     /// Add reserved instances for one TeamType (active / pending / waiting).
     /// `team_key` must already be the recruiter catalog key (normalized).
-    /// Hot path: mutate existing slots without allocating; new keys only when under cap.
+    /// Reuse interned keys whenever possible.
     pub(crate) fn add_team_reserved(&mut self, team_key: &str, count: u32) {
         if count == 0 || team_key.is_empty() {
             return;
@@ -608,10 +584,6 @@ impl HouseAi {
         let key = normalize(team_key);
         if let Some(slot) = self.team_reserved.get_mut(&key) {
             *slot = slot.saturating_add(count);
-            return;
-        }
-        // Cap admits in walk order (active → pending → waiting); never hash-truncate.
-        if self.team_reserved.len() >= MAX_TEAM_NAMES {
             return;
         }
         self.team_reserved.insert(key, count);
@@ -789,7 +761,7 @@ impl HouseAi {
                 continue;
             }
             let key = normalize(id);
-            if self.teams.contains_key(&key) || self.teams.len() >= MAX_TEAM_NAMES {
+            if self.teams.contains_key(&key) {
                 continue;
             }
             let Some(entries) = index.get(id) else {
@@ -844,9 +816,6 @@ impl HouseAi {
             } else {
                 continue;
             };
-            if self.triggers.len() >= MAX_TRIGGERS {
-                break;
-            }
             let key = normalize(trig_id);
             if self.by_id.contains_key(&key) {
                 continue;
@@ -1261,10 +1230,7 @@ fn intern_type_name(
     if let Some(&idx) = type_index.get(&key) {
         return Some(idx);
     }
-    if type_index.len() >= MAX_TEAM_NAMES {
-        return None;
-    }
-    let idx = type_index.len() as u32;
+    let idx = u32::try_from(type_index.len()).ok()?;
     type_names.push(key.clone());
     type_index.insert(key, idx);
     Some(idx)
@@ -1358,6 +1324,23 @@ mod tests {
         let mut type_names = Vec::new();
         let ai = HouseAi::new(map, None, &mut type_index, &mut type_names);
         (ai, type_index, type_names)
+    }
+
+    #[test]
+    fn large_house_and_team_catalogs_keep_updates_to_late_rows() {
+        let (mut ai, _, _) = fresh_ai(&Sections::new());
+        for i in 1..=160 {
+            let name = format!("HOUSE{i}");
+            ai.set_preferred_target(&name, i);
+            ai.make_ally(&name, "BASE");
+        }
+        ai.set_preferred_target("HOUSE160", 42);
+        assert_eq!(ai.preferred_target("HOUSE160"), 42);
+        assert!(ai.allied("BASE", "HOUSE160"));
+        for i in 0..600 {
+            ai.add_team_reserved(&format!("TEAM{i}"), 1);
+        }
+        assert_eq!(ai.team_reserved.get("TEAM599"), Some(&1));
     }
 
     #[test]

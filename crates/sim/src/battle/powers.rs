@@ -14,9 +14,6 @@ use super::{
     SIDE_ENEMY, SIDE_PLAYER,
 };
 
-/// Soft cap on scratch occupant / victim ids reused across power detonations.
-const POWER_SCRATCH: usize = 64;
-
 impl Battle {
     /// Map bounds probe for support / superweapon targeting.
     pub fn power_in_bounds(&self, x: i32, y: i32) -> bool {
@@ -28,14 +25,14 @@ impl Battle {
         let ci = self.cell_index(x, y)?;
         let ground = self.layer_mark(ci, MOBILITY_LAND);
         if ground != 0 {
-            let ui = usize::from(ground.saturating_sub(1));
+            let ui = ground.saturating_sub(1) as usize;
             if ui < self.units.len() && self.units[ui].hp > 0 {
                 return Some(self.units[ui].id);
             }
         }
         let air = self.layer_mark(ci, MOBILITY_FLY);
         if air != 0 {
-            let ui = usize::from(air.saturating_sub(1));
+            let ui = air.saturating_sub(1) as usize;
             if ui < self.units.len() && self.units[ui].hp > 0 {
                 return Some(self.units[ui].id);
             }
@@ -206,8 +203,8 @@ impl Battle {
     }
 
     /// Splash damage around `(x, y)` with Chebyshev radius `radius` cells.
-    /// `edge_1000` scales edge cells (1000 = full). Victims collected into a
-    /// bounded scratch then damaged in ascending id order.
+    /// `edge_1000` scales edge cells (1000 = full). Collect living origins once
+    /// before applying damage in ascending id order, regardless of map radius.
     pub fn power_splash(
         &mut self,
         x: i32,
@@ -223,49 +220,28 @@ impl Battle {
         if self.winner.is_some() || center_damage <= 0 || radius < 0 {
             return 0;
         }
-        scratch.clear();
-        let r = radius.min(16);
-        let mut cell_ids = core::mem::take(&mut self.order_ids);
-        for dy in -r..=r {
-            for dx in -r..=r {
-                let cx = x.saturating_add(dx);
-                let cy = y.saturating_add(dy);
-                self.power_units_at(cx, cy, &mut cell_ids);
-                for &id in &cell_ids {
-                    if scratch.len() >= POWER_SCRATCH {
-                        break;
-                    }
-                    if !scratch.contains(&id) {
-                        scratch.push(id);
-                    }
-                }
-                cell_ids.clear();
-            }
-        }
-        self.order_ids = cell_ids;
-        scratch.sort_unstable();
-        scratch.dedup();
+        self.power_units_ring(x, y, radius, scratch);
         let mut total = 0i32;
         for &id in scratch.iter() {
             let Some(ui) = self.index_of(id) else {
                 continue;
             };
-            if self.units[ui].hp <= 0 {
+            let unit = &self.units[ui];
+            if unit.hp <= 0 || !self.in_bounds(unit.x, unit.y) {
                 continue;
             }
-            let dist = (self.units[ui].x - x)
-                .abs()
-                .max((self.units[ui].y - y).abs());
-            if dist > r {
+            let dist = unit.x.abs_diff(x).max(unit.y.abs_diff(y));
+            if dist > radius as u32 {
                 continue;
             }
-            let dmg = if dist == 0 || r == 0 {
+            let dmg = if dist == 0 {
                 center_damage
             } else {
-                let edge = i32::from(edge_1000).min(1000);
-                let t = (r - dist).saturating_mul(1000) / r;
-                let scale = edge + (1000 - edge).saturating_mul(t) / 1000;
-                center_damage.saturating_mul(scale) / 1000
+                let edge = i64::from(edge_1000).min(1000);
+                let r = i64::from(radius);
+                let t = (r - i64::from(dist)) * 1000 / r;
+                let scale = edge + (1000 - edge) * t / 1000;
+                (i64::from(center_damage) * scale / 1000) as i32
             };
             total = total.saturating_add(self.power_damage(
                 id,
@@ -309,7 +285,12 @@ impl Battle {
     /// Rejects neutral / invalid sides. Returns whether the living unit flipped or
     /// was already on `side`.
     pub fn power_capture(&mut self, id: u32, side: u8) -> bool {
-        if self.winner.is_some() || !capture_side_ok(side) {
+        let owner_valid = if self.skirmish_configured() {
+            self.is_combatant(side)
+        } else {
+            matches!(side, SIDE_PLAYER | SIDE_ENEMY | SIDE_ALLY)
+        };
+        if self.winner.is_some() || !owner_valid {
             return false;
         }
         let Some(ui) = self.index_of(id) else {
@@ -376,7 +357,7 @@ impl Battle {
         };
         let occ = self.layer_mark(ci, mode);
         if occ != 0 {
-            let oi = usize::from(occ.saturating_sub(1));
+            let oi = occ.saturating_sub(1) as usize;
             if oi != ui {
                 return false;
             }
@@ -386,7 +367,7 @@ impl Battle {
         self.occ_clear_unit_cells(ui);
         self.units[ui].x = x;
         self.units[ui].y = y;
-        self.set_layer_mark(ci, mode, (ui as u16).saturating_add(1));
+        self.set_layer_mark(ci, mode, (ui as u32).saturating_add(1));
         self.occ_dirty = false;
         let batch = [id];
         self.cancel_boarding(&batch);
@@ -450,13 +431,12 @@ impl Battle {
         if radius < 0 {
             return;
         }
-        let r = radius.min(16);
         for u in &self.units {
             if u.hp <= 0 {
                 continue;
             }
-            let dist = (u.x - x).abs().max((u.y - y).abs());
-            if dist <= r {
+            let dist = u.x.abs_diff(x).max(u.y.abs_diff(y));
+            if dist <= radius as u32 {
                 out.push(u.id);
             }
         }
@@ -493,10 +473,6 @@ impl Battle {
         };
         self.power_damage(id, scaled, firer_id, firer_side, true)
     }
-}
-
-fn capture_side_ok(side: u8) -> bool {
-    matches!(side, SIDE_PLAYER | SIDE_ENEMY | SIDE_ALLY)
 }
 
 #[cfg(test)]
@@ -558,6 +534,26 @@ mod tests {
     }
 
     #[test]
+    fn capture_uses_the_registered_owner_table_in_skirmish() {
+        let units = [SIDE_PLAYER, 4, 9].into_iter().enumerate().map(|(i, side)| Unit {
+            id: i as u32 + 1,
+            side,
+            x: i as i32 + 1,
+            y: 1,
+            hp: 100,
+            kind: KIND_TANK,
+        }).collect();
+        let mut b = Battle::new(8, 8, units, vec![false; 64]);
+        assert!(b.set_skirmish_teams(&[(SIDE_PLAYER, 0), (4, 0), (9, 0)]));
+        for side in [SIDE_ENEMY, SIDE_ALLY, crate::battle::SIDE_NEUTRAL, 8, u8::MAX] {
+            assert!(!b.power_capture(1, side));
+            assert_eq!(b.units()[0].side, SIDE_PLAYER);
+        }
+        assert!(b.power_capture(1, 9));
+        assert_eq!(b.units()[0].side, 9);
+    }
+
+    #[test]
     fn capture_flips_side_and_relocate_moves() {
         let mut b = open(vec![Unit {
             id: 1,
@@ -599,6 +595,33 @@ mod tests {
         assert!(dealt > 0);
         assert!(b.units()[0].hp < 100);
         assert!(b.units()[1].hp < 100);
+    }
+
+    #[test]
+    fn splash_reaches_every_live_origin_in_a_large_radius() {
+        let units = (0..=99).map(|i| Unit {
+            id: (i + 1) as u32,
+            side: SIDE_ENEMY,
+            x: i % 25,
+            y: i / 25,
+            hp: 100,
+            kind: KIND_TANK,
+        }).collect();
+        let mut b = Battle::new(32, 8, units, vec![false; 32 * 8]);
+        b.set_campaign(true);
+        let mut scratch = Vec::new();
+        let dealt = b.power_splash(0, 0, 23, 10, 1000, 0, SIDE_PLAYER, true, &mut scratch);
+        assert_eq!(dealt, 960);
+        assert_eq!(scratch.len(), 96);
+        assert_eq!((scratch[0], scratch[95]), (1, 99));
+        assert!(scratch.windows(2).all(|w| w[0] < w[1]));
+        for unit in b.units() {
+            assert_eq!(unit.hp, if unit.x > 23 { 100 } else { 90 });
+        }
+        b.power_units_ring(i32::MIN, 0, i32::MAX, &mut scratch);
+        assert!(scratch.is_empty());
+        let dealt = b.power_splash(0, 0, i32::MAX, 10, 1000, 0, SIDE_PLAYER, true, &mut scratch);
+        assert_eq!(dealt, 1000);
     }
 
     #[test]

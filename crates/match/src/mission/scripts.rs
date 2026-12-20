@@ -16,7 +16,6 @@ use rera21_sim::battle::{
 };
 
 const MAX_SCRIPT_SLOTS: usize = 50;
-const MAX_GROUPS: u32 = 1024;
 const MAX_STEPS_PER_TICK: u32 = 16;
 const MOVE_TIMEOUT_TICKS: u32 = TICKS_PER_SECOND.saturating_mul(120);
 /// LoadOntoTransport wait budget; matches boarding reservation lifetime.
@@ -115,9 +114,6 @@ impl ScriptFx<'_> {
             y,
             duration: None,
         });
-        while self.cues.len() > 32 {
-            self.cues.remove(0);
-        }
     }
 
     /// Same polarity as `effects::effect_side` / `Mission::side_of` for ChangeHouse.
@@ -347,9 +343,7 @@ impl Teams {
         if team.is_empty() || is_none(&team) {
             return;
         }
-        if self.pending_outcomes.len() < 64 {
-            self.pending_outcomes.push((team, succeeded));
-        }
+        self.pending_outcomes.push((team, succeeded));
     }
 
     /// Mark campaign trucks eligible for opcodes 44/45.
@@ -372,7 +366,7 @@ impl Teams {
     }
 
     /// Allocate a group for `team_id`. Returns `0` when the team has no usable script
-    /// or the group cap is reached.
+    /// or its nonzero group ID space is exhausted.
     pub(super) fn start(&mut self, team_id: &str, side: u8) -> u32 {
         let key = normalize(team_id);
         if key.is_empty() || is_none(&key) {
@@ -392,14 +386,11 @@ impl Teams {
         {
             return 0;
         }
-        if self.next_group == 0 || self.groups.len() as u32 >= MAX_GROUPS {
+        if self.next_group == 0 {
             return 0;
         }
         let id = self.next_group;
-        self.next_group = self.next_group.saturating_add(1);
-        if self.next_group == 0 {
-            self.next_group = 1;
-        }
+        self.next_group = self.next_group.checked_add(1).unwrap_or(0);
         self.groups.insert(
             id,
             Group {
@@ -1488,7 +1479,7 @@ impl Teams {
                     }
                     if action.param >= 0 {
                         let duration = if action.param > 0 {
-                            (action.param as u32).min(3600)
+                            action.param as u32
                         } else {
                             1
                         };
@@ -1727,9 +1718,7 @@ impl Teams {
             ACT_FIRE_SALE => {
                 // Leader-once: queue house FireSale for Mission → WorldEffect.
                 if let Some(h) = self.leader_house_name(group_id, fx) {
-                    if self.pending_fire_sales.len() < 32
-                        && !self.pending_fire_sales.iter().any(|n| n == &h)
-                    {
+                    if !self.pending_fire_sales.iter().any(|n| n == &h) {
                         self.pending_fire_sales.push(h);
                     }
                 }
@@ -2267,7 +2256,7 @@ impl Teams {
             }
             return;
         }
-        if self.next_group == 0 || self.groups.len() as u32 >= MAX_GROUPS {
+        if self.next_group == 0 {
             if let Some(g) = self.groups.get_mut(&group_id) {
                 g.phase = Phase::LineHold;
             }
@@ -2324,10 +2313,7 @@ impl Teams {
         }
 
         let new_id = self.next_group;
-        self.next_group = self.next_group.saturating_add(1);
-        if self.next_group == 0 {
-            self.next_group = 1;
-        }
+        self.next_group = self.next_group.checked_add(1).unwrap_or(0);
         // Restore forward member order for stable flash / bind lists.
         members.reverse();
         members.sort_unstable();
@@ -3187,6 +3173,26 @@ mod tests {
         assert_eq!(actions.len(), 50);
         assert_eq!(actions[0].param, 0);
         assert_eq!(actions[49].param, 49);
+    }
+
+    #[test]
+    fn scripted_groups_and_outcomes_follow_actual_instance_count() {
+        let secs = sections(&[
+            ("ScriptTypes", &[("0", "sc")]),
+            ("sc", &[("0", "5,1")]),
+            ("TeamTypes", &[("0", "tm")]),
+            ("tm", &[("Script", "sc")]),
+        ]);
+        let mut teams = Teams::new(&secs);
+        for id in 1..=1025 {
+            assert_eq!(teams.start("tm", SIDE_PLAYER), id);
+            teams.push_team_outcome("TM".into(), true);
+        }
+        assert_eq!(teams.take_team_outcomes().len(), 1025);
+        teams.next_group = u32::MAX;
+        assert_eq!(teams.start("tm", SIDE_PLAYER), u32::MAX);
+        assert_eq!(teams.start("tm", SIDE_PLAYER), 0);
+        assert_eq!(teams.groups.len(), 1026);
     }
 
     #[test]

@@ -14,7 +14,6 @@ use rera21_sim::battle::{Battle, CampaignEvent, KIND_BASE};
 
 use super::{Mission, Sections};
 
-const MAX_TYPE_NAMES: usize = 4096;
 
 /// Scenario type role for clear polls; absent / unknown must not force a clear.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -338,9 +337,6 @@ fn ingest_types(
         return;
     };
     for (key, value) in entries {
-        if roles.len() >= MAX_TYPE_NAMES {
-            break;
-        }
         if key.trim().parse::<i64>().is_err() {
             continue;
         }
@@ -364,9 +360,6 @@ fn ingest_infantry_or_vehicle(
         return;
     };
     for (key, value) in entries {
-        if roles.len() >= MAX_TYPE_NAMES {
-            break;
-        }
         if key.trim().parse::<i64>().is_err() {
             continue;
         }

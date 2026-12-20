@@ -13,7 +13,6 @@ use super::{
 };
 
 const DROP_ZONE_RADIUS: i32 = 4;
-const MAX_HOUSE_FLAGS: usize = 64;
 /// Baseline MapLighting ordinary defaults (×1000 milliscale).
 const MAP_LIGHT_DEFAULT: LightingState = LightingState {
     ambient: 1000,
@@ -123,9 +122,7 @@ impl State {
             return;
         }
         let pair = ally_pair(&a, &b);
-        if self.alliances.len() < MAX_HOUSE_FLAGS * 2 {
-            self.alliances.insert(pair);
-        }
+        self.alliances.insert(pair);
     }
 }
 
@@ -287,9 +284,7 @@ impl Mission {
         idx: usize,
         action: &TriggerAction,
         tick: u32,
-        depth: u32,
         arrivals: &mut Vec<Arrival>,
-        fires: &mut u32,
     ) {
         match action.kind {
             0 => {} // NoAction
@@ -343,11 +338,7 @@ impl Mission {
             11 => {
                 self.push_text(&action.params[1]);
             }
-            22 => {
-                if let Some(tidx) = self.find_trigger(&action.params[1]) {
-                    self.force_trigger(tidx, tick, depth + 1, arrivals, fires);
-                }
-            }
+            // ForceTrigger (22) is handled by the iterative action walk.
             23 => {
                 self.timer_running = self.timer_remaining_ticks.is_some_and(|t| t > 0);
             }
@@ -620,9 +611,7 @@ impl Mission {
                 let house = self.trigger_house_key(idx);
                 let value = parse_i64(&action.params[1]).unwrap_or(0) as i32;
                 if let Some(house) = house {
-                    if self.acts.preferred_target.len() < MAX_HOUSE_FLAGS {
-                        self.acts.preferred_target.insert(house.clone(), value);
-                    }
+                    self.acts.preferred_target.insert(house.clone(), value);
                     self.recruits.set_preferred_target(&house, value);
                 }
             }
@@ -673,9 +662,7 @@ impl Mission {
             76 => {
                 if let Some(house) = self.trigger_house_key(idx) {
                     let value = parse_i64(&action.params[1]).unwrap_or(0) as i32;
-                    if self.acts.ai_ratio.len() < MAX_HOUSE_FLAGS {
-                        self.acts.ai_ratio.insert(house.clone(), value);
-                    }
+                    self.acts.ai_ratio.insert(house.clone(), value);
                     self.recruits.set_ai_ratio(&house, value);
                 }
             }
@@ -687,9 +674,7 @@ impl Mission {
                         78 => &mut self.acts.team_infantry,
                         _ => &mut self.acts.team_units,
                     };
-                    if map.len() < MAX_HOUSE_FLAGS {
-                        map.insert(house, value);
-                    }
+                    map.insert(house, value);
                 }
             }
             85 => {
@@ -711,9 +696,7 @@ impl Mission {
             135 => {
                 if let Some(house) = self.trigger_house_key(idx) {
                     if let Some(cell) = self.cell_from_waypoint_param(&action.params[6]) {
-                        if self.acts.preferred_cell.len() < MAX_HOUSE_FLAGS {
-                            self.acts.preferred_cell.insert(house.clone(), cell);
-                        }
+                        self.acts.preferred_cell.insert(house.clone(), cell);
                         self.recruits.set_preferred_cell(&house, Some(cell));
                     }
                 }
@@ -727,9 +710,7 @@ impl Mission {
             137 => {
                 if let Some(house) = self.trigger_house_key(idx) {
                     if let Some(cell) = self.cell_from_waypoint_param(&action.params[6]) {
-                        if self.acts.base_center.len() < MAX_HOUSE_FLAGS {
-                            self.acts.base_center.insert(house, cell);
-                        }
+                        self.acts.base_center.insert(house, cell);
                     }
                 }
             }
@@ -775,9 +756,7 @@ impl Mission {
                 if let Some(id) = parse_i64(&action.params[1]) {
                     if let Some(owner) = self.house_by_id.get(&id).cloned() {
                         let key = normalize(&owner);
-                        if self.acts.production.len() < MAX_HOUSE_FLAGS {
-                            self.acts.production.insert(key.clone());
-                        }
+                        self.acts.production.insert(key.clone());
                         self.recruits.set_production(&key, true);
                     }
                 }
@@ -787,9 +766,7 @@ impl Mission {
                 if let Some(id) = parse_i64(&action.params[1]) {
                     if let Some(owner) = self.house_by_id.get(&id).cloned() {
                         let key = normalize(&owner);
-                        if self.acts.autocreate.len() < MAX_HOUSE_FLAGS {
-                            self.acts.autocreate.insert(key.clone(), true);
-                        }
+                        self.acts.autocreate.insert(key.clone(), true);
                         self.recruits.set_autocreate(&key, true);
                     }
                 }
@@ -820,10 +797,7 @@ impl Mission {
         let Some(house) = house else {
             return;
         };
-        if self.acts.ai_triggers.len() < MAX_HOUSE_FLAGS || self.acts.ai_triggers.contains_key(&house)
-        {
-            self.acts.ai_triggers.insert(house.clone(), enabled);
-        }
+        self.acts.ai_triggers.insert(house.clone(), enabled);
         self.recruits.set_ai_triggers(&house, enabled);
     }
 
@@ -843,9 +817,7 @@ impl Mission {
         }
         let pair = ally_pair(&owner, &other);
         if form {
-            if self.acts.alliances.len() < MAX_HOUSE_FLAGS * 2 {
-                self.acts.alliances.insert(pair);
-            }
+            self.acts.alliances.insert(pair);
             self.recruits.make_ally(&owner, &other);
             // Keep side_of consistent when allying with the local player.
             if self.player_keys.contains(&owner) {
@@ -863,13 +835,11 @@ impl Mission {
             }
         }
         let _ = idx;
-        if self.effects.len() < 512 {
-            self.effects.push(WorldEffect::Alliance {
-                owner,
-                other,
-                form,
-            });
-        }
+        self.effects.push(WorldEffect::Alliance {
+            owner,
+            other,
+            form,
+        });
     }
 
     /// P7 waypoint → packed cell `y * 1000 + x` (CellTags convention).

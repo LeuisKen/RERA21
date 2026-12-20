@@ -19,9 +19,6 @@ pub(super) const SIDE_MAX: u8 = 162;
 /// Dense side table length (`0..=SIDE_MAX`).
 pub(super) const SIDE_SLOTS: usize = (SIDE_MAX as usize) + 1;
 
-/// Fixed lost-building reclaim slots (BuildingClass::ChangeOwner memory).
-const LOST_CAP: usize = 4;
-
 #[inline]
 fn side_ok(side: u8) -> bool {
     (side as usize) < SIDE_SLOTS
@@ -551,8 +548,7 @@ pub(super) struct ThreatState {
     /// Airborne bucket tracker.
     pub air: AirTracker,
     /// Buildings this house lost to capture / transfer (id, current owner, x, y).
-    lost: [(u32, u8, i32, i32); LOST_CAP],
-    lost_len: u8,
+    lost: Vec<(u32, u8, i32, i32)>,
     /// Seat-local base cell cache (filled from [`StrategyShare`] or a side rebuild).
     base: BaseSlot,
 }
@@ -568,8 +564,7 @@ impl Default for ThreatState {
             hate_delays: DEFAULT_HATE_DELAYS,
             spatial: SpatialThreat::default(),
             air: AirTracker::default(),
-            lost: [(0, 0, 0, 0); LOST_CAP],
-            lost_len: 0,
+            lost: Vec::new(),
             base: BaseSlot::default(),
         }
     }
@@ -672,45 +667,36 @@ impl ThreatState {
         self.rescan_local();
     }
 
-    /// Record a building this house lost (capture / transfer). Overwrites oldest.
+    /// Record a building this house lost (capture / transfer).
     pub(super) fn note_lost_building(&mut self, id: u32, new_owner: u8, x: i32, y: i32) {
         if id == 0 {
             return;
         }
-        let len = self.lost_len as usize;
-        if let Some(slot) = self.lost[..len].iter_mut().find(|s| s.0 == id) {
+        if let Some(slot) = self.lost.iter_mut().find(|s| s.0 == id) {
             *slot = (id, new_owner, x, y);
-            return;
+        } else {
+            self.lost.push((id, new_owner, x, y));
         }
-        if len < LOST_CAP {
-            self.lost[len] = (id, new_owner, x, y);
-            self.lost_len = self.lost_len.saturating_add(1);
-            return;
-        }
-        // Drop oldest.
-        for i in 1..LOST_CAP {
-            self.lost[i - 1] = self.lost[i];
-        }
-        self.lost[LOST_CAP - 1] = (id, new_owner, x, y);
+    }
+
+    pub(super) fn refresh_lost_buildings(&mut self, battle: &Battle, side: u8) {
+        self.lost.retain_mut(|entry| {
+            let Some(unit) = super::super::unit_by_sorted_id(battle.units(), entry.0) else {
+                return false;
+            };
+            *entry = (unit.id, unit.side, unit.x, unit.y);
+            unit.hp > 0 && unit.side != side
+        });
     }
 
     /// Clear a lost entry when the building dies or returns.
     pub(super) fn clear_lost_building(&mut self, id: u32) {
-        let len = self.lost_len as usize;
-        if let Some(i) = self.lost[..len].iter().position(|s| s.0 == id) {
-            let last = len - 1;
-            self.lost[i] = self.lost[last];
-            self.lost[last] = (0, 0, 0, 0);
-            self.lost_len = last as u8;
-        }
+        self.lost.retain(|entry| entry.0 != id);
     }
 
     /// First living lost building still owned by a hostile (for engineer reclaim).
     pub(super) fn lost_building(&self) -> Option<(u32, u8, i32, i32)> {
-        self.lost[..self.lost_len as usize]
-            .iter()
-            .copied()
-            .find(|(id, _, _, _)| *id != 0)
+        self.lost.first().copied()
     }
 
     /// Age anger nodes (House Update before the independent strategy check).

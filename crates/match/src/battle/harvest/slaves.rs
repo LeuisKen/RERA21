@@ -671,7 +671,7 @@ fn slave_master_spec(rules: &Rules, index: u16) -> Option<MasterSpec> {
         slaves_number: ability.slaves_number,
         regen_rate: u32::from(ability.slave_regen_rate),
         reload_rate: if ability.reload_ticks > 0 {
-            ability.reload_ticks.min(900)
+            ability.reload_ticks
         } else {
             DEFAULT_RELOAD
         },

@@ -1,44 +1,22 @@
-//! Paradrop flights: spawn PDPLANE, fly to target, spaced releases, delayed land, return/dock.
+//! Paradrop flights: spawn the configured plane, fly to target, spaced releases, delayed land, return/dock.
 //! Independent of carrier wings; only docks craft this module spawned.
-//! Released infantry descend for [`DESCENT_TICKS`] before `reinforce_as` / techno config.
+//! Released infantry descend for [`DESCENT_TICKS`] before `reinforce_exact` / techno config.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, VecDeque};
 
 use rera21_sim::battle::{Battle, MOBILITY_FLY, Unit};
 use serde::Serialize;
 
-use super::super::{MAX_UNITS, UnitMeta, advance_next_id, configure_techno};
+use super::super::{UnitMeta, advance_next_id, configure_techno};
 use crate::rules::Rules;
 
-/// Stock RA2 paradrop transport type id ([General] ParadropPlane default).
-const PLANE_TYPE: &str = "PDPLANE";
-/// Concurrent active flights hard cap.
-const MAX_FLIGHTS: usize = 8;
-/// Infantry dropped per launch (MN02 expand ceiling).
-const MAX_DROPS: usize = 32;
-/// Hard cap on concurrent descending parachuters (`MAX_FLIGHTS * MAX_DROPS`).
-const MAX_DESCENTS: usize = MAX_FLIGHTS * MAX_DROPS;
-/// Chebyshev tiles from target to begin dropping.
-const DROP_RADIUS: i32 = 2;
 /// Expandable ring radius around the drop target while searching infantry cells.
 const DROP_SEARCH_MAX: i32 = 4;
-/// Reserved 4-connected steps from the plane toward its host (escape corridor).
-const ESCAPE_LEN: i32 = 3;
 /// Ticks between successful releases (no whole-squad teleport).
 const DROP_INTERVAL: u32 = 2;
 /// Simulated frames from release to landing (`end - start`).
 const DESCENT_TICKS: u32 = 32;
-/// Consecutive failed drop attempts before aborting remaining cargo.
-const DROP_FAIL_LIMIT: u32 = 8;
-/// Soft outbound floor; longer legs scale up via [`outbound_soft_limit`].
-const FLIGHT_TIMEOUT: u32 = 600;
-/// Absolute outbound safety cap (distance-adaptive flight still cannot exceed this).
-const FLIGHT_HARD_CAP: u32 = 3600;
-/// No Chebyshev progress for this long → soft timeout may fire.
-const PROGRESS_STALL: u32 = 180;
-/// Force dock if still returning this long after launch.
-const RETURN_FORCE: u32 = 1800;
-/// Re-issue move toward the drop cell this often while outbound (not while hovering).
+/// Retry an interrupted route at the normal order refresh cadence.
 const MOVE_REFRESH: u32 = 8;
 const KIND_INFANTRY: u8 = 0;
 
@@ -66,59 +44,64 @@ struct Descent {
     from_y: i32,
     start: u32,
     end: u32,
+    /// Retry a blocked landing without rewinding the visible descent clock.
+    retry_at: u32,
 }
 
 /// Live paradrop aircraft queue. Caller drives [`Flights::tick`] each frame after sync.
 #[derive(Default)]
 pub(super) struct Flights {
     active: Vec<Flight>,
-    /// Bounded parachute queue (≤ [`MAX_DESCENTS`]); survives plane return / loss.
+    /// Released parachutes survive aircraft return or loss.
     descents: Vec<Descent>,
+    next_landing: Option<u32>,
+}
+
+/// Counted groups keep even large authored counts proportional to the INI rows.
+#[derive(Clone)]
+pub(super) struct CargoGroup {
+    pub(super) type_id: String,
+    pub(super) remaining: u32,
+}
+
+#[cfg(test)]
+impl From<&str> for CargoGroup {
+    fn from(type_id: &str) -> Self {
+        Self { type_id: type_id.to_owned(), remaining: 1 }
+    }
 }
 
 struct Flight {
     plane: u32,
     host: u32,
     target: (i32, i32),
-    /// Remaining infantry type ids (one entry per soldier).
-    cargo: Vec<String>,
-    launched: u32,
-    /// Next tick at which another drop may occur.
+    /// One front group is consumed in authored order, one release per interval.
+    cargo: VecDeque<CargoGroup>,
     drop_at: u32,
-    fail_streak: u32,
     returning: bool,
+    return_to: Option<(i32, i32)>,
     last_move: u32,
-    /// Chebyshev entry→target at launch; drives distance-adaptive soft timeout.
-    range0: i32,
-    /// Best Chebyshev distance to target observed while outbound.
-    best_dist: i32,
-    /// Tick when [`Self::best_dist`] last improved.
-    progress_at: u32,
     /// Once true, hold near the target and stop re-issuing outbound move orders.
     hovering: bool,
 }
 
 impl Flights {
-    /// Spawn one PDPLANE bound to `host`, load filtered `infantry`, and order it toward `target`.
-    /// Returns `false` without leaving map remnants when the plane type, cargo, host, or caps fail.
+    /// Spawn one paradrop aircraft bound to `host`, load filtered `infantry`, and order it toward `target`.
+    /// Returns `false` without leaving map remnants when the plane, cargo, host or target is invalid.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn launch(
         &mut self,
         host: u32,
         target: (i32, i32),
-        infantry: &[String],
+        infantry: &[CargoGroup],
         battle: &mut Battle,
         rules: &Rules,
         meta: &mut HashMap<u32, UnitMeta>,
         next_id: &mut u32,
     ) -> bool {
-        if self.active.len() >= MAX_FLIGHTS {
-            return false;
-        }
-        if target.0 == i32::MIN
-            || target.1 == i32::MIN
-            || target.0 == i32::MAX
-            || target.1 == i32::MAX
+        if !(0..battle.map_width()).contains(&target.0)
+            || !(0..battle.map_height()).contains(&target.1)
+            || !battle.cell_playable(target.0, target.1)
         {
             return false;
         }
@@ -130,15 +113,6 @@ impl Flights {
         };
         let cargo = filter_cargo(rules, infantry);
         if cargo.is_empty() {
-            return false;
-        }
-        let need = 1usize.saturating_add(cargo.len());
-        let occupied = battle
-            .units()
-            .len()
-            .saturating_add(battle.carried_count())
-            .saturating_add(self.descents.len());
-        if occupied.saturating_add(need) > MAX_UNITS {
             return false;
         }
         let Some(side) = unit_side(battle, host) else {
@@ -160,24 +134,21 @@ impl Flights {
             abort_plane(battle, meta, plane);
             return false;
         }
-        battle.move_to(&[plane], target.0, target.1);
+        // A bound sortie accepts a destination for any owning side.
+        if !battle.sortie_land(plane, target.0, target.1) {
+            abort_plane(battle, meta, plane);
+            return false;
+        }
         let tick = battle.tick_count();
-        let range0 = unit_pos(battle, plane)
-            .map(|(px, py)| chebyshev(px, py, target.0, target.1))
-            .unwrap_or(0);
         self.active.push(Flight {
             plane,
             host,
             target,
             cargo,
-            launched: tick,
             drop_at: tick,
-            fail_streak: 0,
             returning: false,
+            return_to: None,
             last_move: tick,
-            range0,
-            best_dist: range0,
-            progress_at: tick,
             hovering: false,
         });
         true
@@ -215,183 +186,138 @@ impl Flights {
         next_id: &mut u32,
     ) {
         let tick = battle.tick_count();
-        // Split `active` so release registration can mutably borrow `descents`.
-        let mut pending = std::mem::take(&mut self.active);
-        if !pending.is_empty() {
-            let mut dock = Vec::new();
-            let mut clear_meta = Vec::new();
-            let mut keep = Vec::with_capacity(pending.len());
-
-            for mut flight in pending.drain(..) {
-                let plane = flight.plane;
-                if !unit_alive(battle, plane) || battle.is_controlled(plane) {
-                    // Unreleased cargo dies with the flight; in-air descents continue.
-                    if unit_alive(battle, plane) && battle.sortie_home(plane).is_some() {
-                        dock.push(plane);
-                    }
-                    clear_meta.push(plane);
-                    continue;
-                }
-                if !host_usable(battle, flight.host) {
+        let mut dock = Vec::new();
+        let mut reserved = None;
+        let descents = &mut self.descents;
+        let initial_len = descents.len();
+        self.active.retain_mut(|flight| {
+            let plane = flight.plane;
+            if !unit_alive(battle, plane)
+                || battle.is_controlled(plane)
+                || !host_usable(battle, flight.host)
+            {
+                // Released parachutes survive the loss of either endpoint.
+                if battle.sortie_home(plane).is_some() {
                     dock.push(plane);
-                    clear_meta.push(plane);
-                    continue;
                 }
-
-                if !flight.returning {
-                    let timed_out = outbound_timed_out(battle, &flight, tick);
-                    if timed_out && !flight.cargo.is_empty() {
-                        flight.cargo.clear();
-                    }
-                    if flight.cargo.is_empty() || timed_out {
-                        flight.returning = true;
-                        flight.hovering = false;
-                        let _ = battle.sortie_return(plane);
-                    } else {
-                        drive_outbound(battle, rules, &mut self.descents, &mut flight, tick);
-                    }
+                meta.remove(&plane);
+                return false;
+            }
+            if !flight.returning {
+                drive_outbound(battle, rules, descents, &mut reserved, flight, tick);
+            }
+            if flight.returning {
+                if near_host(battle, plane, flight.host) {
+                    dock.push(plane);
+                    meta.remove(&plane);
+                    return false;
                 }
-
-                if flight.returning {
-                    let _ = battle.sortie_return(plane);
-                    if tick.saturating_sub(flight.launched) >= RETURN_FORCE {
-                        dock.push(plane);
-                        clear_meta.push(plane);
-                        continue;
-                    }
-                    if near_host(battle, plane, flight.host) {
-                        dock.push(plane);
-                        clear_meta.push(plane);
-                        continue;
+                let home = unit_pos(battle, flight.host);
+                if flight.return_to != home || needs_new_order(battle, flight, tick) {
+                    if battle.sortie_return(plane) {
+                        flight.return_to = home;
+                        flight.last_move = tick;
                     }
                 }
-
-                keep.push(flight);
             }
-
-            self.active = keep;
-            if !dock.is_empty() {
-                dock.sort_unstable();
-                dock.dedup();
-                battle.dock_sorties(&dock);
-            }
-            for id in clear_meta {
-                meta.remove(&id);
-            }
+            true
+        });
+        if !dock.is_empty() {
+            dock.sort_unstable();
+            battle.dock_sorties(&dock);
         }
-
-        land_due(battle, rules, meta, next_id, &mut self.descents, tick);
+        if descents.len() > initial_len {
+            let first = descents[initial_len].end;
+            self.next_landing = Some(self.next_landing.map_or(first, |old| old.min(first)));
+        }
+        if self.next_landing.is_some_and(|due| due <= tick) {
+            land_due(battle, rules, meta, next_id, descents, tick);
+            self.next_landing = descents.iter().map(|d| d.retry_at).min();
+        }
     }
+}
+
+fn needs_new_order(battle: &Battle, flight: &Flight, tick: u32) -> bool {
+    tick.saturating_sub(flight.last_move) >= MOVE_REFRESH && battle.order_idle(flight.plane)
+}
+
+/// General.ParadropRadius is a distance in leptons. Compare squared distances
+/// so fractional cell ranges and diagonal approaches keep their boundaries.
+fn in_drop_range(plane: (i32, i32), target: (i32, i32), radius: u32) -> bool {
+    let dx = u64::from(plane.0.abs_diff(target.0)) * 256;
+    let dy = u64::from(plane.1.abs_diff(target.1)) * 256;
+    let radius = u64::from(radius);
+    dx <= radius && dy <= radius && dx * dx <= radius * radius - dy * dy
 }
 
 fn drive_outbound(
     battle: &mut Battle,
     rules: &Rules,
     descents: &mut Vec<Descent>,
+    reserved: &mut Option<BTreeSet<(i32, i32)>>,
     flight: &mut Flight,
     tick: u32,
 ) {
-    let Some((px, py)) = unit_pos(battle, flight.plane) else {
-        return;
-    };
-    let (tx, ty) = flight.target;
-    let dist = chebyshev(px, py, tx, ty);
-    if dist < flight.best_dist {
-        flight.best_dist = dist;
-        flight.progress_at = tick;
-    }
-    let in_range = dist <= DROP_RADIUS;
-
-    if in_range {
-        if !flight.hovering {
-            // Lock the approach cell so drops do not keep re-steering the plane.
-            flight.hovering = true;
-            battle.move_to(&[flight.plane], px, py);
-            flight.last_move = tick;
-        }
-        if tick >= flight.drop_at && !flight.cargo.is_empty() {
-            let type_id = flight.cargo[0].clone();
-            match try_release(battle, rules, descents, flight, &type_id, tick) {
-                DropResult::Done => {
-                    flight.cargo.remove(0);
-                    flight.fail_streak = 0;
-                    flight.drop_at = tick.saturating_add(DROP_INTERVAL);
-                }
-                DropResult::Wait => {
-                    flight.fail_streak = flight.fail_streak.saturating_add(1);
-                    if flight.fail_streak >= DROP_FAIL_LIMIT {
-                        flight.cargo.clear();
-                    }
-                }
-                DropResult::Stop => {
-                    flight.cargo.clear();
-                }
-            }
-        }
-        if flight.cargo.is_empty() {
-            flight.returning = true;
-            flight.hovering = false;
-            let _ = battle.sortie_return(flight.plane);
-        }
-        // Hold hover: do not refresh outbound move_to while dropping.
-        return;
-    }
-
-    flight.hovering = false;
     if flight.cargo.is_empty() {
         flight.returning = true;
-        let _ = battle.sortie_return(flight.plane);
         return;
     }
-
-    if tick.saturating_sub(flight.last_move) >= MOVE_REFRESH {
-        battle.move_to(&[flight.plane], tx, ty);
+    let Some(pos) = unit_pos(battle, flight.plane) else {
+        return;
+    };
+    let target = flight.target;
+    if !in_drop_range(pos, target, rules.general.paradrop.radius_leptons) {
+        flight.hovering = false;
+        if needs_new_order(battle, flight, tick) {
+            let _ = battle.sortie_land(flight.plane, target.0, target.1);
+            flight.last_move = tick;
+        }
+        return;
+    }
+    if !flight.hovering {
+        flight.hovering = true;
+        let _ = battle.sortie_land(flight.plane, pos.0, pos.1);
         flight.last_move = tick;
+    }
+    if tick < flight.drop_at {
+        return;
+    }
+    // Share reservations between all planes attempting a release this tick.
+    let cells = reserved.get_or_insert_with(|| descent_cells(descents));
+    flight.drop_at = tick.saturating_add(DROP_INTERVAL);
+    let type_id = &flight.cargo[0].type_id;
+    if try_release(battle, rules, descents, cells, flight, type_id, tick) {
+        flight.cargo[0].remaining -= 1;
+        if flight.cargo[0].remaining == 0 {
+            flight.cargo.pop_front();
+        }
+        flight.returning = flight.cargo.is_empty();
     }
 }
 
-enum DropResult {
-    Done,
-    Wait,
-    Stop,
-}
-
-/// Register a parachute; defer `reinforce_as` / `configure_techno` / id advance until landing.
+/// Register a parachute; defer `reinforce_exact` / `configure_techno` / id advance until landing.
 fn try_release(
     battle: &Battle,
     rules: &Rules,
     descents: &mut Vec<Descent>,
+    reserved: &mut BTreeSet<(i32, i32)>,
     flight: &Flight,
     type_id: &str,
     tick: u32,
-) -> DropResult {
-    if descents.len() >= MAX_DESCENTS {
-        return DropResult::Wait;
-    }
-    let occupied = battle
-        .units()
-        .len()
-        .saturating_add(battle.carried_count())
-        .saturating_add(descents.len());
-    if occupied >= MAX_UNITS {
-        return DropResult::Stop;
-    }
-    let Some(techno) = rules.get(type_id) else {
-        return DropResult::Done;
+) -> bool {
+    let Some(techno) = rules.get(type_id).filter(|row| row.kind == KIND_INFANTRY) else {
+        return false;
     };
-    if techno.kind != KIND_INFANTRY {
-        return DropResult::Done;
-    }
     let Some((px, py)) = unit_pos(battle, flight.plane) else {
-        return DropResult::Stop;
+        return false;
     };
     let Some(side) = unit_side(battle, flight.plane) else {
-        return DropResult::Stop;
+        return false;
     };
-    let reserved = descent_cells(descents);
-    let Some((dx, dy)) = drop_cell(battle, px, py, flight.target, flight.host, &reserved) else {
-        return DropResult::Wait;
+    let Some((dx, dy)) = find_drop_candidate(battle, flight.target, reserved) else {
+        return false;
     };
+    reserved.insert((dx, dy));
     let end = tick.saturating_add(DESCENT_TICKS);
     descents.push(Descent {
         type_id: techno.id.clone(),
@@ -402,8 +328,9 @@ fn try_release(
         from_y: py,
         start: tick,
         end,
+        retry_at: end,
     });
-    DropResult::Done
+    true
 }
 
 /// Spawn infantry whose descent clock has elapsed; plane may already be gone.
@@ -421,26 +348,24 @@ fn land_due(
     let mut waiting = Vec::with_capacity(descents.len());
     let mut due = Vec::new();
     for d in descents.drain(..) {
-        if tick >= d.end {
+        if tick >= d.retry_at {
             due.push(d);
         } else {
             waiting.push(d);
         }
     }
-    let mut placed: Vec<(i32, i32)> = Vec::new();
-    for d in due {
-        let mut reserved = descent_cells(&waiting);
-        reserved.extend_from_slice(&placed);
-        let Some((x, y)) = landing_cell(battle, (d.x, d.y), &reserved) else {
-            // Cell still blocked: keep falling and retry next tick.
-            waiting.push(d);
-            continue;
-        };
-        if !spawn_infantry(battle, rules, meta, next_id, &d.type_id, d.side, (x, y)) {
-            waiting.push(d);
-            continue;
+    let mut reserved = descent_cells(&waiting);
+    for mut d in due {
+        let position = find_drop_candidate(battle, (d.x, d.y), &reserved);
+        if let Some(cell) = position {
+            if spawn_infantry(battle, rules, meta, next_id, &d.type_id, d.side, cell) {
+                reserved.insert(cell);
+                continue;
+            }
         }
-        placed.push((x, y));
+        reserved.insert((d.x, d.y));
+        d.retry_at = tick.saturating_add(DROP_INTERVAL);
+        waiting.push(d);
     }
     *descents = waiting;
 }
@@ -454,10 +379,6 @@ fn spawn_infantry(
     side: u8,
     pos: (i32, i32),
 ) -> bool {
-    let occupied = battle.units().len().saturating_add(battle.carried_count());
-    if occupied >= MAX_UNITS {
-        return false;
-    }
     let Some(techno) = rules.get(type_id) else {
         // Unknown type: drop the parachute rather than retry forever.
         return true;
@@ -478,7 +399,7 @@ fn spawn_infantry(
         hp,
         kind: KIND_INFANTRY,
     };
-    if !battle.reinforce_as(unit, techno.mobility) {
+    if !battle.reinforce_exact(unit, techno.mobility) {
         return false;
     }
     meta.insert(
@@ -494,57 +415,23 @@ fn spawn_infantry(
     true
 }
 
-fn descent_cells(descents: &[Descent]) -> Vec<(i32, i32)> {
+fn descent_cells(descents: &[Descent]) -> BTreeSet<(i32, i32)> {
     descents.iter().map(|d| (d.x, d.y)).collect()
 }
 
-/// Recheck planned cell; if blocked, only nearby legal on-map cells (no full-map walk).
-fn landing_cell(
-    battle: &Battle,
-    planned: (i32, i32),
-    reserved: &[(i32, i32)],
-) -> Option<(i32, i32)> {
-    let (x, y) = planned;
-    if !reserved.contains(&(x, y)) && battle.can_place(x, y, 1, 1) {
-        return Some((x, y));
-    }
-    find_drop_candidate(battle, planned, None, reserved)
-}
-
-/// Launch gate: at least one infantry-sized cell within [`DROP_SEARCH_MAX`] of `target`.
 fn has_nearby_drop_cell(battle: &Battle, target: (i32, i32)) -> bool {
-    find_drop_candidate(battle, target, None, &[]).is_some()
+    find_drop_candidate(battle, target, &BTreeSet::new()).is_some()
 }
 
-/// Prefer cells near the drop target; expand rings; never land on the escape corridor
-/// or other descending planned cells; respect terrain / occupancy (`can_place`).
-fn drop_cell(
-    battle: &Battle,
-    px: i32,
-    py: i32,
-    target: (i32, i32),
-    host: u32,
-    occupied: &[(i32, i32)],
-) -> Option<(i32, i32)> {
-    let mut reserved = escape_corridor(battle, px, py, host);
-    for cell in occupied {
-        if !reserved.contains(cell) {
-            reserved.push(*cell);
-        }
-    }
-    find_drop_candidate(battle, target, Some((px, py)), &reserved)
-}
-
-/// Ring search around `target` only (no full-map walk). Shared by launch gate and drops.
+/// Chebyshev rings, then row-major order within each ring. A flying plane
+/// has its own occupancy layer and need not reserve a ground escape path.
 fn find_drop_candidate(
     battle: &Battle,
     target: (i32, i32),
-    plane: Option<(i32, i32)>,
-    reserved: &[(i32, i32)],
+    reserved: &BTreeSet<(i32, i32)>,
 ) -> Option<(i32, i32)> {
     let (tx, ty) = target;
     for r in 0..=DROP_SEARCH_MAX {
-        let mut best: Option<(i32, i32, i32)> = None;
         for dy in -r..=r {
             for dx in -r..=r {
                 if dx.abs().max(dy.abs()) != r {
@@ -552,95 +439,13 @@ fn find_drop_candidate(
                 }
                 let x = tx.saturating_add(dx);
                 let y = ty.saturating_add(dy);
-                if reserved.contains(&(x, y)) {
-                    continue;
-                }
-                if !battle.can_place(x, y, 1, 1) {
-                    continue;
-                }
-                // Keep drops near the hovering plane; do not teleport across the map.
-                if let Some((px, py)) = plane {
-                    if chebyshev(px, py, x, y) > DROP_RADIUS.saturating_add(DROP_SEARCH_MAX) {
-                        continue;
-                    }
-                }
-                let score = chebyshev(x, y, tx, ty);
-                let take = match best {
-                    None => true,
-                    Some((bs, bx, by)) => score < bs || (score == bs && (y, x) < (by, bx)),
-                };
-                if take {
-                    best = Some((score, x, y));
+                if !reserved.contains(&(x, y)) && battle.can_place(x, y, 1, 1) {
+                    return Some((x, y));
                 }
             }
         }
-        if let Some((_, x, y)) = best {
-            return Some((x, y));
-        }
     }
     None
-}
-
-/// Plane cell plus a short 4-connected path toward the living host.
-fn escape_corridor(battle: &Battle, px: i32, py: i32, host: u32) -> Vec<(i32, i32)> {
-    let mut cells = vec![(px, py)];
-    let Some((hx, hy)) = unit_pos(battle, host) else {
-        // No host fix: still keep the four cardinal exits free so the plane is not boxed in.
-        for (ox, oy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
-            cells.push((px.saturating_add(ox), py.saturating_add(oy)));
-        }
-        return cells;
-    };
-    let mut x = px;
-    let mut y = py;
-    for _ in 0..ESCAPE_LEN {
-        let dx = hx - x;
-        let dy = hy - y;
-        if dx == 0 && dy == 0 {
-            break;
-        }
-        if dx.abs() >= dy.abs() && dx != 0 {
-            x = x.saturating_add(dx.signum());
-        } else if dy != 0 {
-            y = y.saturating_add(dy.signum());
-        } else {
-            break;
-        }
-        cells.push((x, y));
-    }
-    cells
-}
-
-/// Soft travel budget from launch range; never below [`FLIGHT_TIMEOUT`] or above hard cap.
-fn outbound_soft_limit(range0: i32) -> u32 {
-    let travel = u32::try_from(range0.max(0))
-        .unwrap_or(u32::MAX)
-        .saturating_mul(10)
-        .saturating_add(200);
-    travel.clamp(FLIGHT_TIMEOUT, FLIGHT_HARD_CAP)
-}
-
-fn outbound_timed_out(battle: &Battle, flight: &Flight, tick: u32) -> bool {
-    let elapsed = tick.saturating_sub(flight.launched);
-    if elapsed >= FLIGHT_HARD_CAP {
-        return true;
-    }
-    if flight.hovering {
-        // Already on station: do not abort a live drop for travel soft-timeout.
-        return false;
-    }
-    let soft = outbound_soft_limit(flight.range0);
-    if elapsed < soft {
-        return false;
-    }
-    let stalled = tick.saturating_sub(flight.progress_at) >= PROGRESS_STALL;
-    if !stalled {
-        return false;
-    }
-    match unit_pos(battle, flight.plane) {
-        Some((px, py)) => chebyshev(px, py, flight.target.0, flight.target.1) > DROP_RADIUS,
-        None => true,
-    }
 }
 
 /// Engine requires ids strictly above the live field max; bump stale counters first.
@@ -707,28 +512,21 @@ fn spawn_plane(
 }
 
 fn plane_techno(rules: &Rules) -> Option<&str> {
-    let techno = rules.get(PLANE_TYPE)?;
+    let techno = rules.get(&rules.general.paradrop.plane)?;
     if techno.mobility != MOBILITY_FLY {
         return None;
     }
-    Some(PLANE_TYPE)
+    Some(&techno.id)
 }
 
-fn filter_cargo(rules: &Rules, infantry: &[String]) -> Vec<String> {
-    let mut out = Vec::new();
-    for id in infantry {
-        if out.len() >= MAX_DROPS {
-            break;
-        }
-        let Some(techno) = rules.get(id) else {
-            continue;
-        };
-        if techno.kind != KIND_INFANTRY {
-            continue;
-        }
-        out.push(techno.id.clone());
-    }
-    out
+fn filter_cargo(rules: &Rules, infantry: &[CargoGroup]) -> VecDeque<CargoGroup> {
+    infantry.iter().filter_map(|group| {
+        let techno = rules.get(&group.type_id)?;
+        (group.remaining != 0 && techno.kind == KIND_INFANTRY).then(|| CargoGroup {
+            type_id: techno.id.clone(),
+            remaining: group.remaining,
+        })
+    }).collect()
 }
 
 /// Entry from the authorizing host (base). Map-edge hosts are accepted as-is.
@@ -899,6 +697,30 @@ mod tests {
     }
 
     #[test]
+    fn flight_uses_the_configured_aircraft_and_release_radius() {
+        for (radius, released) in [("767", 0), ("768", 1)] {
+            let ini = sections(&[
+                ("General", &[("ParadropPlane", "LIFTER"), ("ParadropRadius", radius)]),
+                ("InfantryTypes", &[("0", "E1")]),
+                ("AircraftTypes", &[("0", "LIFTER")]),
+                ("E1", &[("Strength", "100"), ("Speed", "4")]),
+                ("LIFTER", &[("Strength", "200"), ("Speed", "12")]),
+            ]);
+            let rules = Rules::new(&ini);
+            let (mut battle, mut meta, mut next_id) = battle_host();
+            let mut flights = Flights::default();
+            assert!(flights.launch(
+                1, (5, 2), &["E1".into(), "E1".into()], &mut battle, &rules, &mut meta, &mut next_id,
+            ));
+            let plane = flights.active[0].plane;
+            assert_eq!(meta[&plane].type_id.as_deref(), Some("LIFTER"));
+            assert_eq!(unit_pos(&battle, plane), Some((2, 2)));
+            flights.tick(&mut battle, &rules, &mut meta, &mut next_id);
+            assert_eq!(flights.descents.len(), released);
+        }
+    }
+
+    #[test]
     fn launch_rejects_missing_pdplane_without_remnants() {
         let ini = sections(&[
             ("InfantryTypes", &[("0", "E1")]),
@@ -1023,15 +845,15 @@ mod tests {
     }
 
     #[test]
-    fn launch_rejects_over_flight_cap() {
+    fn independent_flights_keep_all_aircraft_and_delayed_drops() {
         let rules = paradrop_rules();
         let (mut battle, mut meta, mut next_id) = battle_host();
         let mut flights = Flights::default();
-        for i in 0..MAX_FLIGHTS {
+        for i in 0..12 {
             assert!(
                 flights.launch(
                     1,
-                    (6 + i as i32, 6),
+                    (4 + i % 10, 6),
                     &["E1".into()],
                     &mut battle,
                     &rules,
@@ -1041,18 +863,23 @@ mod tests {
                 "flight {i} should launch"
             );
         }
-        let units_at_cap = battle.units().len();
-        assert!(!flights.launch(
-            1,
-            (4, 4),
-            &["E1".into()],
-            &mut battle,
-            &rules,
-            &mut meta,
-            &mut next_id,
+        assert_eq!(flights.active.len(), 12);
+        for flight in &flights.active {
+            assert_eq!(battle.sortie_home(flight.plane), Some(1));
+        }
+        let flight = &flights.active[0];
+        // Existing drops outside this target must not prevent a legal release.
+        for _ in 0..256 {
+            flights.descents.push(Descent {
+                type_id: "E1".into(), side: 0, x: 15, y: 15,
+                from_x: 15, from_y: 15, start: 0, end: DESCENT_TICKS, retry_at: DESCENT_TICKS,
+            });
+        }
+        let mut cells = descent_cells(&flights.descents);
+        assert!(try_release(
+            &battle, &rules, &mut flights.descents, &mut cells, flight, "E1", 0,
         ));
-        assert_eq!(flights.active.len(), MAX_FLIGHTS);
-        assert_eq!(battle.units().len(), units_at_cap);
+        assert_eq!(flights.descents.len(), 257);
     }
 
     #[test]
@@ -1118,16 +945,10 @@ mod tests {
         assert_eq!(flights.descents.len(), 2, "second release after interval");
         assert_eq!(count_infantry(&battle), infantry_before);
 
-        // Dock without burning past descent end. Tick is still << RETURN_FORCE, so
-        // `launched = tick.saturating_sub(RETURN_FORCE)` clamps to 0 and cannot fire;
-        // empty cargo + returning + near_host (plane still on host entry) docks now.
+        // Empty cargo and a nearby host permit docking while chutes are still falling.
         let land_first = flights.descents.iter().map(|d| d.end).min().unwrap();
         let land_last = flights.descents.iter().map(|d| d.end).max().unwrap();
         assert_eq!(land_first, first_end);
-        assert!(
-            battle.tick_count() < RETURN_FORCE,
-            "early-dock case must run while tick is still small"
-        );
         assert!(
             battle.tick_count() < land_first,
             "must still be mid-descent before forcing early dock"
@@ -1135,7 +956,7 @@ mod tests {
         let host = flights.active[0].host;
         assert!(
             near_host(&battle, plane, host),
-            "plane remains on host entry so near_host docks without RETURN_FORCE wait"
+            "the plane must still be near the host"
         );
         flights.active[0].cargo.clear();
         flights.active[0].returning = true;
@@ -1319,13 +1140,9 @@ mod tests {
             &mut next_id,
         ));
         let plane = flights.active[0].plane;
-        // Empty cargo + aged launch → RETURN_FORCE docks only this plane.
+        assert!(near_host(&battle, plane, 1));
         flights.active[0].cargo.clear();
         flights.active[0].returning = true;
-        flights.active[0].launched = 0;
-        for _ in 0..RETURN_FORCE {
-            battle.tick();
-        }
         flights.tick(&mut battle, &rules, &mut meta, &mut next_id);
 
         assert!(flights.active.is_empty());
@@ -1340,28 +1157,76 @@ mod tests {
     }
 
     #[test]
-    fn filter_cargo_caps_and_skips_non_infantry() {
+    fn filter_cargo_preserves_groups_and_skips_non_infantry() {
         let rules = paradrop_rules();
-        let mut ids = vec!["E1".into(); MAX_DROPS + 4];
+        let mut ids = vec![CargoGroup::from("E1"); 40];
+        ids[0].remaining = 500_000;
         ids.push("PDPLANE".into());
         let cargo = filter_cargo(&rules, &ids);
-        assert_eq!(cargo.len(), MAX_DROPS);
-        assert!(cargo.iter().all(|id| id == "E1"));
+        assert_eq!(cargo.len(), 40);
+        assert_eq!(cargo[0].remaining, 500_000);
+        assert!(cargo.iter().all(|group| group.type_id == "E1"));
     }
 
     #[test]
-    fn chebyshev_drop_radius() {
-        assert_eq!(chebyshev(0, 0, 0, 0), 0);
-        assert_eq!(chebyshev(2, 2, 4, 2), 2);
-        assert!(chebyshev(2, 2, 5, 2) > DROP_RADIUS);
+    fn release_distance_in_leptons_includes_the_boundary_but_not_square_corners() {
+        assert!(in_drop_range((2, 2), (6, 2), 1024));
+        assert!(!in_drop_range((2, 2), (6, 2), 1023));
+        assert!(!in_drop_range((2, 2), (5, 5), 1024));
+        assert!(in_drop_range((2, 2), (2, 2), 0));
+        assert!(!in_drop_range((2, 2), (2, 3), 0));
+        assert!(in_drop_range((0, 0), (1000, 1000), u32::MAX));
     }
 
     #[test]
-    fn outbound_soft_limit_scales_with_range_and_caps() {
-        assert_eq!(outbound_soft_limit(0), FLIGHT_TIMEOUT);
-        assert_eq!(outbound_soft_limit(40), FLIGHT_TIMEOUT);
-        assert!(outbound_soft_limit(80) > FLIGHT_TIMEOUT);
-        assert_eq!(outbound_soft_limit(10_000), FLIGHT_HARD_CAP);
+    fn congested_zone_keeps_cargo_until_a_real_landing_slot_opens() {
+        let rules = paradrop_rules();
+        let (mut battle, mut meta, mut next_id) = battle_host();
+        let mut playable = vec![false; 256];
+        playable[2 * 16 + 2] = true;
+        playable[3 * 16 + 3] = true;
+        assert!(battle.set_playable(playable));
+        let mut flights = Flights::default();
+        assert!(flights.launch(
+            1, (3, 3), &["E1".into()], &mut battle, &rules, &mut meta, &mut next_id,
+        ));
+        let blocker = next_id;
+        let unit = Unit { id: blocker, side: 0, x: 3, y: 3, hp: 100, kind: 1 };
+        assert!(battle.reinforce_exact(unit, rera21_sim::battle::MOBILITY_LAND));
+        next_id += 1;
+        for _ in 0..40 {
+            flights.tick(&mut battle, &rules, &mut meta, &mut next_id);
+            battle.tick();
+        }
+        assert_eq!(flights.active[0].cargo[0].remaining, 1);
+        assert!(flights.descents.is_empty());
+        battle.scenario_destroy(&[blocker]);
+        flights.tick(&mut battle, &rules, &mut meta, &mut next_id);
+        assert_eq!(flights.descents.len(), 1);
+        assert_eq!((flights.descents[0].x, flights.descents[0].y), (3, 3));
+        for _ in 0..DESCENT_TICKS {
+            battle.tick();
+            flights.tick(&mut battle, &rules, &mut meta, &mut next_id);
+        }
+        assert!(flights.descents.is_empty());
+        assert_eq!(count_infantry(&battle), 1);
+    }
+
+    #[test]
+    fn a_live_plane_keeps_a_long_outbound_order_and_its_cargo() {
+        let rules = paradrop_rules();
+        let (mut battle, mut meta, mut next_id) = battle_host();
+        let mut flights = Flights::default();
+        assert!(flights.launch(
+            1, (12, 12), &["E1".into()], &mut battle, &rules, &mut meta, &mut next_id,
+        ));
+        let flight = &mut flights.active[0];
+        let mut reserved = None;
+        drive_outbound(&mut battle, &rules, &mut flights.descents, &mut reserved, flight, 5000);
+        assert!(!flight.returning);
+        assert_eq!(flight.cargo[0].remaining, 1);
+        assert!(flights.descents.is_empty());
+        assert!(!battle.order_idle(flight.plane));
     }
 
     fn count_infantry(battle: &Battle) -> usize {
@@ -1377,7 +1242,7 @@ mod tests {
         let rules = paradrop_rules();
         let (mut battle, mut meta, mut next_id) = battle_host();
         let mut flights = Flights::default();
-        let cargo = vec!["E1".into(); n];
+        let cargo = vec![CargoGroup { type_id: "E1".into(), remaining: n as u32 }];
         let target = (8, 8);
         assert!(flights.launch(
             1,
@@ -1394,12 +1259,12 @@ mod tests {
         let mut reached_drop = false;
         let mut released = 0usize;
 
-        // Open 16×16: travel + spaced release + return must beat RETURN_FORCE by a wide margin.
-        for _ in 0..(RETURN_FORCE / 2) {
+        // Bound the test run independently of gameplay.
+        for _ in 0..900 {
             flights.tick(&mut battle, &rules, &mut meta, &mut next_id);
             battle.tick();
             if let Some((px, py)) = unit_pos(&battle, plane) {
-                if chebyshev(px, py, target.0, target.1) <= DROP_RADIUS {
+                if in_drop_range((px, py), target, rules.general.paradrop.radius_leptons) {
                     reached_drop = true;
                 }
             }
@@ -1415,7 +1280,7 @@ mod tests {
         assert!(reached_drop, "{n}-squad plane must reach the drop radius");
         assert!(
             flights.active.is_empty(),
-            "{n}-squad flight must finish without RETURN_FORCE"
+            "{n}-squad flight must complete the return trip"
         );
         assert!(
             battle.units().iter().all(|u| u.id != plane),
@@ -1441,8 +1306,8 @@ mod tests {
         );
         let elapsed = battle.tick_count().saturating_sub(launched_at);
         assert!(
-            elapsed < RETURN_FORCE / 3,
-            "{n}-squad open-map recovery elapsed {elapsed}, expected << {RETURN_FORCE}"
+            elapsed < 600,
+            "{n}-squad open-map recovery elapsed {elapsed} ticks"
         );
         // Landed near the ordered target, not teleported onto the host.
         let near_target = battle
@@ -1458,12 +1323,12 @@ mod tests {
     }
 
     #[test]
-    fn drops_eight_infantry_and_docks_before_return_force() {
+    fn drops_eight_infantry_and_docks_after_return() {
         assert_squad_drop_docks_early(8);
     }
 
     #[test]
-    fn drops_nine_infantry_and_docks_before_return_force() {
+    fn drops_nine_infantry_and_docks_after_return() {
         assert_squad_drop_docks_early(9);
     }
 }

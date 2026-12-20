@@ -25,10 +25,8 @@ use crate::rules::{
     AbilityProfile, CountrySide, General, RepairGlobals, Rules, Techno, VeteranGlobals, veteran_bit,
 };
 
-/// Soft cap on tracked power centers / scratch.
-const CENTER_CAP: usize = 512;
-/// Soft cap on IFV gunner mode scratch (matches sim transport).
-const GUNNER_MODE_CAP: usize = 16;
+/// Initial reserve for the reusable gunner scratch vector.
+const GUNNER_RESERVE: usize = 16;
 
 /// Deterministic MakeInfantry stand-in when art frame counts are unavailable.
 /// Baseline derives duration from SHP + Rate; 15 ticks ≈ 1s at 15 Hz.
@@ -551,8 +549,8 @@ impl SessionAbilities {
     }
 
     fn push_gunner_modes(&mut self, profile: &AbilityProfile, elite: bool) {
-        if self.gunner_scratch.capacity() < GUNNER_MODE_CAP {
-            self.gunner_scratch.reserve(GUNNER_MODE_CAP);
+        if self.gunner_scratch.capacity() < GUNNER_RESERVE {
+            self.gunner_scratch.reserve(GUNNER_RESERVE);
         }
         profile.gunner_mode_rows(elite, &mut self.gunner_scratch);
     }
@@ -634,9 +632,6 @@ impl SessionAbilities {
         for unit in battle.units() {
             if unit.hp <= 0 || unit.kind != KIND_BASE {
                 continue;
-            }
-            if self.centers.len() >= CENTER_CAP {
-                break;
             }
             let Some(tid) = meta.get(&unit.id).and_then(|m| m.type_id.as_deref()) else {
                 continue;

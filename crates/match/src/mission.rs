@@ -135,7 +135,7 @@ pub struct Mission {
     winner: Option<u8>,
     texts: Vec<String>,
     text_revision: u32,
-    /// Presentation cues (actions 19/21/48/55/99/112/116); capped, seq from 1.
+    /// Presentation cues (actions 19/21/48/55/99/112/116), pending until presentation, seq from 1.
     cues: Vec<MissionCue>,
     /// Last issued cue seq within this mission instance (0 = none yet).
     cue_seq: u32,
@@ -288,20 +288,11 @@ fn is_discrete_event(kind: u32) -> bool {
 }
 
 const TICKS_PER_SECOND: u32 = 15;
-const MAX_FORCE_DEPTH: u32 = 32;
-const MAX_ARRIVALS_PER_ADVANCE: usize = 256;
-const MAX_TRIGGER_FIRES_PER_ADVANCE: u32 = 64;
 const MAX_STATUS_TEXTS: usize = 6;
-const MAX_STATUS_CUES: usize = 32;
 /// Trigger / mission difficulty allow bits (INI fields 4 / 5 / 6).
 const DIFF_EASY: u8 = 1 << 0;
 const DIFF_NORMAL: u8 = 1 << 1;
 const DIFF_HARD: u8 = 1 << 2;
-const MAX_CUE_VALUE_CHARS: usize = 64;
-const MAX_TIMER_SECONDS: u32 = 1_000_000;
-/// Cap authored event/action counts before `Vec::with_capacity` trusts the INI.
-const MAX_EVENTS_PER_TRIGGER: usize = 64;
-const MAX_ACTIONS_PER_TRIGGER: usize = 64;
 /// Stock GeneralRules fallback when rules INI omits RevealTriggerRadius (capped at 10 there).
 const DEFAULT_REVEAL_TRIGGER_RADIUS: i32 = 9;
 
@@ -458,8 +449,8 @@ impl Mission {
         }
 
         let tags_by_id = read_tags(&index);
-        let events_by = read_events(&index);
-        let actions_by = read_actions(&index);
+        let mut events_by = read_events(&index);
+        let mut actions_by = read_actions(&index);
 
         let mut triggers = Vec::new();
         let mut by_id = HashMap::new();
@@ -502,8 +493,8 @@ impl Mission {
                     house_pop_index.get(&normalize(owner_raw)).copied()
                 };
                 let key = normalize(id);
-                let events = events_by.get(&key).cloned().unwrap_or_default();
-                let actions = actions_by.get(&key).cloned().unwrap_or_default();
+                let events = events_by.remove(&key).unwrap_or_default();
+                let actions = actions_by.remove(&key).unwrap_or_default();
                 let event_driven = events.iter().any(|ev| is_discrete_event(ev.kind));
                 by_id.insert(key, triggers.len());
                 triggers.push(TriggerInst {
@@ -1138,9 +1129,7 @@ impl Mission {
         }
         // FireSale (30) → WorldEffect queue for battle/effects apply.
         for owner in scripted.take_fire_sales() {
-            if effects.len() < 512 {
-                effects.push(WorldEffect::FireSale { owner });
-            }
+            effects.push(WorldEffect::FireSale { owner });
         }
         // Instance release / cleanup → AITrigger weight feedback (Success latch).
         // Pending DestroyTeam failures are recorded inside Recruiter::apply_cancels.
@@ -1336,7 +1325,6 @@ impl Mission {
         // EnterObject-only triggers fire immediately after observe (capture path:
         // Enter → actions → OwnerChanged) before the ordinary candidate walk.
         let mut arrivals = self.deliver_immediate_entries(tick);
-        let mut fires = 0u32;
 
         // Snapshot runnable ids in precomputed order so EnableTrigger cannot run a
         // later entry this tick; discrete destroy/entry pulses still outrank state polls.
@@ -1354,10 +1342,6 @@ impl Mission {
         let candidates = mem::take(&mut self.candidates);
 
         for idx in candidates.iter().copied() {
-            if fires >= MAX_TRIGGER_FIRES_PER_ADVANCE || arrivals.len() >= MAX_ARRIVALS_PER_ADVANCE
-            {
-                break;
-            }
             if !self.conditions_met(idx, tick) {
                 continue;
             }
@@ -1365,7 +1349,7 @@ impl Mission {
             if !self.world.consume(idx, &self.triggers[idx].events) {
                 continue;
             }
-            self.fire_trigger(idx, tick, 0, &mut arrivals, &mut fires);
+            self.fire_trigger(idx, tick, &mut arrivals);
         }
 
         self.candidates = candidates;
@@ -1376,17 +1360,7 @@ impl Mission {
     }
 
 
-    fn fire_trigger(
-        &mut self,
-        idx: usize,
-        tick: u32,
-        depth: u32,
-        arrivals: &mut Vec<Arrival>,
-        fires: &mut u32,
-    ) {
-        if depth > MAX_FORCE_DEPTH || *fires >= MAX_TRIGGER_FIRES_PER_ADVANCE {
-            return;
-        }
+    fn fire_trigger(&mut self, idx: usize, tick: u32, arrivals: &mut Vec<Arrival>) {
         if idx >= self.triggers.len() {
             return;
         }
@@ -1405,18 +1379,9 @@ impl Mission {
         self.triggers[idx].execution_count = self.triggers[idx].execution_count.saturating_add(1);
         self.triggers[idx].fired_edge = true;
         self.triggers[idx].last_executed_tick = Some(tick);
-        *fires += 1;
-
-        let actions = self.triggers[idx].actions.clone();
         // Attached-trigger chains may inherit the parent's tag repeat mode.
         let repeat = self.world.repeat(idx).unwrap_or(self.triggers[idx].repeat);
-
-        for action in actions {
-            if arrivals.len() >= MAX_ARRIVALS_PER_ADVANCE {
-                break;
-            }
-            self.run_action(idx, &action, tick, depth, arrivals, fires);
-        }
+        self.run_trigger_actions(idx, tick, arrivals);
 
         match repeat {
             RepeatMode::Repeat => {
@@ -1445,44 +1410,47 @@ impl Mission {
         }
     }
 
-    /// Native ForceTrigger: execute actions without condition or disabled checks.
-    /// Out-of-difficulty targets stay dormant (cannot be force-run).
-    fn force_trigger(
-        &mut self,
-        idx: usize,
-        tick: u32,
-        depth: u32,
-        arrivals: &mut Vec<Arrival>,
-        fires: &mut u32,
-    ) {
-        if depth > MAX_FORCE_DEPTH || *fires >= MAX_TRIGGER_FIRES_PER_ADVANCE {
-            return;
-        }
-        if idx >= self.triggers.len() {
-            return;
-        }
-        if self.triggers[idx].destroyed {
-            return;
-        }
-        if !self.difficulty_allows(idx) {
-            return;
-        }
-        // Same-tick re-entry (candidate + Force, or Force self-loop) must not re-run.
-        if self.triggers[idx].last_executed_tick == Some(tick) {
-            return;
-        }
-        self.triggers[idx].execution_count = self.triggers[idx].execution_count.saturating_add(1);
-        self.triggers[idx].last_executed_tick = Some(tick);
-        *fires += 1;
-        let actions = self.triggers[idx].actions.clone();
-        for action in actions {
-            if arrivals.len() >= MAX_ARRIVALS_PER_ADVANCE {
-                break;
+    /// Execute nested force actions depth first. The same-tick latch bounds
+    /// this walk by the authored triggers, including self and mutual cycles.
+    fn run_trigger_actions(&mut self, root: usize, tick: u32, arrivals: &mut Vec<Arrival>) {
+        let mut parents = Vec::new();
+        let mut idx = root;
+        let mut actions = mem::take(&mut self.triggers[idx].actions);
+        let mut next = 0;
+        loop {
+            let Some(action) = actions.get(next) else {
+                self.triggers[idx].actions = actions;
+                let Some(parent) = parents.pop() else {
+                    break;
+                };
+                (idx, actions, next) = parent;
+                continue;
+            };
+            next += 1;
+            if action.kind != 22 {
+                self.run_action(idx, action, tick, arrivals);
+                continue;
             }
-            self.run_action(idx, &action, tick, depth, arrivals, fires);
+            // ForceTrigger bypasses normal conditions and the disabled flag,
+            // but still respects permanent deletion and scenario difficulty.
+            let Some(child) = self.find_trigger(&action.params[1]) else {
+                continue;
+            };
+            if !self.difficulty_allows(child) {
+                continue;
+            }
+            let t = &mut self.triggers[child];
+            if t.destroyed || t.last_executed_tick == Some(tick) {
+                continue;
+            }
+            t.last_executed_tick = Some(tick);
+            t.execution_count = t.execution_count.saturating_add(1);
+            parents.push((idx, actions, next));
+            idx = child;
+            actions = mem::take(&mut t.actions);
+            next = 0;
         }
     }
-
 
     fn waypoint_xy_from_action_param(&self, raw: &str) -> Option<(i32, i32)> {
         let wp = parse_waypoint_number(raw).or_else(|| parse_alpha_waypoint(raw))?;
@@ -1543,8 +1511,8 @@ impl Mission {
         };
         let before = arrivals.len();
         for entry in entries {
-            if entry.count == 0 || arrivals.len() >= MAX_ARRIVALS_PER_ADVANCE {
-                break;
+            if entry.count == 0 {
+                continue;
             }
             arrivals.push(Arrival {
                 type_id: entry.type_id.clone(),
@@ -1666,6 +1634,12 @@ impl Mission {
         Some(self.player_keys.contains(key) || self.ally_keys.contains(key))
     }
 
+    /// All cues emitted since the previous presentation share a single batch.
+    pub(crate) fn acknowledge_cues(&mut self, through: u32) {
+        let count = self.cues.partition_point(|cue| cue.seq <= through);
+        self.cues.drain(..count);
+    }
+
     fn push_text(&mut self, raw: &str) {
         let key = raw.trim();
         if key.is_empty() || is_none(key) {
@@ -1697,9 +1671,6 @@ impl Mission {
             y,
             duration,
         });
-        while self.cues.len() > MAX_STATUS_CUES {
-            self.cues.remove(0);
-        }
     }
 
     /// Bind pending 104 / 131 flashes to living units after same-tick arrivals.
@@ -1721,14 +1692,13 @@ impl Mission {
     }
 
     fn set_timer_seconds(&mut self, seconds: u32) {
-        let seconds = seconds.min(MAX_TIMER_SECONDS);
         self.timer_remaining_ticks = Some(seconds.saturating_mul(TICKS_PER_SECOND));
     }
 
     fn add_timer_seconds(&mut self, delta: i64) {
         let cur_ticks = self.timer_remaining_ticks.unwrap_or(0) as i64;
         let delta_ticks = delta.saturating_mul(TICKS_PER_SECOND as i64);
-        let max_ticks = (MAX_TIMER_SECONDS as i64).saturating_mul(TICKS_PER_SECOND as i64);
+        let max_ticks = i64::from(u32::MAX);
         let next = cur_ticks.saturating_add(delta_ticks).clamp(0, max_ticks) as u32;
         self.timer_remaining_ticks = Some(next);
         if self.timer_running && next == 0 {
@@ -1900,7 +1870,7 @@ fn build_house_id_index(
 fn parse_timer_seconds(raw: &str) -> i64 {
     parse_i64(raw)
         .unwrap_or(0)
-        .clamp(-(MAX_TIMER_SECONDS as i64), MAX_TIMER_SECONDS as i64)
+        .clamp(-i64::from(u32::MAX), i64::from(u32::MAX))
 }
 
 fn read_task_force(index: &SectionIndex<'_>, id: &str) -> Option<Vec<TaskEntry>> {
@@ -2004,12 +1974,9 @@ fn parse_events(value: &str) -> Option<Vec<TriggerEvent>> {
     if tokens.is_empty() {
         return None;
     }
-    let count = parse_i64(tokens[0])?.max(0) as usize;
+    let count = usize::try_from(parse_i64(tokens[0])?).ok()?;
     if count == 0 {
         return Some(Vec::new());
-    }
-    if count > MAX_EVENTS_PER_TRIGGER {
-        return None;
     }
     // Variable-length: type, paramKind, then 1 param (or 2 when paramKind == 2).
     // Lower-bound tokens before allocating; each event needs at least 3 fields.
@@ -2057,12 +2024,9 @@ fn parse_actions(value: &str) -> Option<Vec<TriggerAction>> {
     if tokens.is_empty() {
         return None;
     }
-    let count = parse_i64(tokens[0])?.max(0) as usize;
+    let count = usize::try_from(parse_i64(tokens[0])?).ok()?;
     if count == 0 {
         return Some(Vec::new());
-    }
-    if count > MAX_ACTIONS_PER_TRIGGER {
-        return None;
     }
     // Each action: type + 7 parameters.
     let stride = 8;
@@ -2212,20 +2176,10 @@ fn parse_variable_index(raw: &str) -> Option<u32> {
     u32::try_from(n).ok()
 }
 
-/// Trim / length-cap cue payload; reject blank and `<none>`.
+/// Preserve the full identifier for lookup.
 fn sanitize_cue_value(raw: &str) -> Option<String> {
     let t = raw.trim();
-    if t.is_empty() || is_none(t) {
-        return None;
-    }
-    let mut out = String::new();
-    for (i, ch) in t.chars().enumerate() {
-        if i >= MAX_CUE_VALUE_CHARS {
-            break;
-        }
-        out.push(ch);
-    }
-    if out.is_empty() { None } else { Some(out) }
+    (!t.is_empty() && !is_none(t)).then(|| t.to_string())
 }
 
 #[cfg(test)]
@@ -2249,6 +2203,55 @@ mod tests {
     fn action_line(kind: u32, team: &str, waypoint: &str) -> String {
         // count, type, p1..p7
         format!("1,{kind},0,{team},0,0,0,0,{waypoint}")
+    }
+
+    #[test]
+    fn full_trigger_pass_keeps_every_action_and_reinforcement() {
+        let mut secs = sections(&[
+            ("Basic", &[("Player", "Greece")]),
+            ("Houses", &[("0", "Greece")]),
+            ("Waypoints", &[("0", "1001")]),
+            ("TaskForces", &[("0", "tf")]),
+            ("tf", &[("0", "1,E1")]),
+            ("TeamTypes", &[("0", "tm")]),
+            ("tm", &[("House", "Greece"), ("TaskForce", "tf"), ("Waypoint", "A")]),
+        ]);
+        let many_events = format!("65{}", ",8,0,0".repeat(65));
+        let many_actions = format!("260{}", ",7,0,tm,0,0,0,0,A".repeat(260));
+        for i in 0..130 {
+            let key = format!("trig{i}");
+            secs.entry("Triggers".into()).or_default()
+                .push((key.clone(), "Greece,<none>,n,0,1,1,1,0".into()));
+            secs.entry("Events".into()).or_default()
+                .push((key.clone(), many_events.clone()));
+            let actions = if i == 0 { many_actions.clone() } else { action_line(7, "tm", "A") };
+            secs.entry("Actions".into()).or_default().push((key, actions));
+        }
+        let mut mission = Mission::new(&secs);
+        assert_eq!(mission.advance(0).len(), 389);
+        assert!(mission.triggers.iter().all(|t| t.execution_count == 1));
+        assert!(mission.advance(0).is_empty());
+    }
+
+    #[test]
+    fn force_chain_unwinds_in_order_and_a_cycle_runs_once_per_tick() {
+        let mut secs = Sections::new();
+        for i in 0..130 {
+            let key = format!("t{i}");
+            let disabled = u8::from(i != 0);
+            secs.entry("Triggers".into()).or_default()
+                .push((key.clone(), format!("Greece,<none>,n,{disabled},1,1,1,0")));
+            secs.entry("Events".into()).or_default()
+                .push((key.clone(), "1,8,0,0".into()));
+            let child = (i + 1) % 130;
+            // A post-force action must resume at the caller, even through a cycle.
+            let actions = format!("2,22,0,t{child},0,0,0,0,A,11,0,n{i},0,0,0,0,A");
+            secs.entry("Actions".into()).or_default().push((key, actions));
+        }
+        let mut mission = Mission::new(&secs);
+        let _ = mission.advance(1);
+        assert!(mission.triggers.iter().all(|t| t.execution_count == 1 && t.actions.len() == 2));
+        assert_eq!(mission.texts.last().map(String::as_str), Some("n0"));
     }
 
     #[test]
@@ -3028,7 +3031,7 @@ mod tests {
                 "Actions",
                 &[
                     ("late", &action_line(7, "tm", "A")),
-                    // Mutual force would recurse forever without a depth cap.
+                    // Mutual force terminates at the same-tick latch.
                     ("loop", "2,22,0,loop,0,0,0,0,A,53,0,late,0,0,0,0,A"),
                 ],
             ),
@@ -4089,8 +4092,8 @@ mod tests {
     }
 
     #[test]
-    fn presentation_cues_cap_at_thirty_two_and_blank_value_skips() {
-        // 33 PlaySoundFx actions in one fire → keep the newest 32 (seq 2..=33).
+    fn presentation_preserves_a_full_batch_and_blank_value_skips() {
+        // Every cue remains available until the client presents this batch.
         let mut parts = Vec::with_capacity(33);
         for i in 0..33 {
             parts.push(format!("19,0,S{i},0,0,0,0,A"));
@@ -4100,12 +4103,16 @@ mod tests {
         let rev = mission.status().revision;
         let _ = mission.advance(0);
         let cues = mission.status().cues;
-        assert_eq!(cues.len(), 32);
-        assert_eq!(cues[0].seq, 2);
-        assert_eq!(cues[0].value, "S1");
-        assert_eq!(cues[31].seq, 33);
-        assert_eq!(cues[31].value, "S32");
+        assert_eq!(cues.len(), 33);
+        assert_eq!(cues[0].seq, 1);
+        assert_eq!(cues[0].value, "S0");
+        assert_eq!(cues[32].seq, 33);
+        assert_eq!(cues[32].value, "S32");
         assert_eq!(mission.status().revision, rev);
+        mission.acknowledge_cues(32);
+        assert_eq!(mission.status().cues[0].seq, 33);
+        mission.acknowledge_cues(33);
+        assert!(mission.status().cues.is_empty());
 
         // Empty / <none> sound must not emit and must not touch text_revision.
         let mut blank = cue_mission("2,19,0,,0,0,0,0,A,19,0,<none>,0,0,0,0,A");
@@ -4244,11 +4251,11 @@ mod tests {
         assert_eq!(mission.flash_until(9), 0);
         assert_eq!(mission.flash_until(1), 30);
 
-        // Duration capped at 3600; unknown team still queues nothing usable without members.
-        let mut capped = cue_mission(&cue_action(131, "FACT", "9999"));
-        let _ = capped.advance(0);
-        capped.bind_flashes(0, [(5u32, 2u8, "FACT")].into_iter());
-        assert_eq!(capped.flash_until(5), 3600);
+        // Preserve the authored flash duration through mission binding.
+        let mut long_flash = cue_mission(&cue_action(131, "FACT", "9999"));
+        let _ = long_flash.advance(0);
+        long_flash.bind_flashes(0, [(5u32, 2u8, "FACT")].into_iter());
+        assert_eq!(long_flash.flash_until(5), 9999);
     }
 
     #[test]

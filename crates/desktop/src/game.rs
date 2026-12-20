@@ -1441,6 +1441,9 @@ impl Game {
                 c, msg, 16, 16, BATTLE_W - 32, BATTLE_H - 48, 14, [255, 160, 96, 255],
             );
         }
+        if let Some(session) = self.session.as_mut() {
+            session.finish_feedback_frame();
+        }
         new_move
     }
 

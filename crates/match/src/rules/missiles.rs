@@ -2,7 +2,7 @@
 //! MissileSpawn aircraft ballistics. Ordinary Spawner aircraft are left alone.
 
 use super::{
-    MAX_BURST, SectionIndex, Weapon, clamp_name, eq_key, parse_bool, parse_i32_floor, parse_number,
+    SectionIndex, Weapon, clamp_name, eq_key, parse_bool, parse_i32_floor, parse_number,
     parse_u16_clamped, parse_verses,
 };
 
@@ -140,7 +140,7 @@ fn family_acceleration_q8(lookup: &SectionIndex<'_>, family: Family) -> u16 {
     }
 }
 
-/// Host `SpawnsNumber`; empty / illegal → 1; clamp 0..=8 for burst caps.
+/// Host `SpawnsNumber`; empty / illegal → 1.
 fn spawns_number(lookup: &SectionIndex<'_>, host: &str) -> u8 {
     match parse_number(lookup.value(host, "SpawnsNumber").unwrap_or("")) {
         None => 1,
@@ -150,7 +150,7 @@ fn spawns_number(lookup: &SectionIndex<'_>, host: &str) -> u8 {
             if v < 0 {
                 1
             } else {
-                v.clamp(0, i64::from(MAX_BURST)) as u8
+                v.clamp(0, i64::from(u8::MAX)) as u8
             }
         }
     }
@@ -240,7 +240,7 @@ pub(super) fn overlay_spawned_missile(
         parse_u16_clamped(lookup.value("General", family.tilt_key()).unwrap_or("")).unwrap_or(0);
     ballistics.launch_ticks = pause.saturating_add(tilt);
 
-    let cap = spawns_number(lookup, host).min(MAX_BURST);
+    let cap = spawns_number(lookup, host);
     ballistics.burst = ballistics.burst.min(cap);
     weapon.ballistics = ballistics;
 
@@ -250,7 +250,7 @@ pub(super) fn overlay_spawned_missile(
 
 #[cfg(test)]
 mod tests {
-    use super::super::{MAX_BURST, Rules, Sections};
+    use super::super::{Rules, Sections};
     use super::minimum_range_256;
 
     fn sections(entries: &[(&str, &[(&str, &str)])]) -> Sections {
@@ -546,11 +546,11 @@ mod tests {
         assert_eq!(gi.ballistics.style, 0);
         assert_eq!(gi.warhead, "SA");
         assert_eq!(gi.verses, vec![1000]);
-        assert!(gi.ballistics.burst <= MAX_BURST);
+        assert_eq!(gi.ballistics.burst, 0);
     }
 
     #[test]
-    fn burst_clamped_to_spawns_number_and_eight() {
+    fn burst_limited_by_spawns_number() {
         let ini = sections(&[
             ("VehicleTypes", &[("0", "HUGE")]),
             (
@@ -588,7 +588,7 @@ mod tests {
         ]);
         let rules = Rules::new(&ini);
         let w = rules.get("HUGE").unwrap().primary.as_ref().unwrap();
-        assert_eq!(w.ballistics.burst, 8);
+        assert_eq!(w.ballistics.burst, 99);
         assert_eq!(w.damage, 50);
     }
 

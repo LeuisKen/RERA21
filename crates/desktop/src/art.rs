@@ -59,8 +59,6 @@ pub(crate) const BUILDING_TOP_DY: i32 = 15;
 pub(crate) const BEAM_LEPTONS_PER_TILE: f64 = 256.0;
 /// Beam lifetime in simulation ticks (1s at base 15 Hz).
 pub(crate) const BEAM_LIFE_TICKS: u32 = 15;
-const FOUNDATION_MIN: i32 = 1;
-const FOUNDATION_MAX: i32 = 12;
 const HEIGHT_MAX: i32 = 64;
 const PAD: i32 = 2;
 pub(super) const MAX_CANVAS: usize = 512;
@@ -2280,20 +2278,7 @@ fn resolve_building_shape(rules: &Ini, art: &Ini, type_id: &str) -> (i32, i32, i
 }
 
 fn parse_building_foundation(text: Option<&str>) -> Option<(i32, i32)> {
-    let raw = text?.trim();
-    if raw.is_empty() {
-        return None;
-    }
-    let lower = raw.to_ascii_lowercase();
-    let (left, right) = lower.split_once('x')?;
-    let w: i32 = left.trim().parse().ok()?;
-    let h: i32 = right.trim().parse().ok()?;
-    if !(FOUNDATION_MIN..=FOUNDATION_MAX).contains(&w)
-        || !(FOUNDATION_MIN..=FOUNDATION_MAX).contains(&h)
-    {
-        return None;
-    }
-    Some((w, h))
+    rera21_match::rules::parse_foundation_size(text?)
 }
 
 /// Explicit `Height=0` stays 0; absent/invalid → 0. Clamped to `0..=HEIGHT_MAX`.
@@ -4919,10 +4904,10 @@ Idle1=56,15,0,W\nIdle2=71,14,0,E\n",
         assert_eq!(art.building_shape("MISSING"), (1, 1, 0));
         assert_eq!(art.building_shape("BASE"), (1, 1, 0));
         assert_eq!(art.building_shape(""), (1, 1, 0));
-        // Out-of-range foundation → 1×1; Height still applies.
-        let bad = Ini::parse(b"[WIDE]\nFoundation=13x2\nHeight=3\n").expect("art");
-        let art_bad = test_art(Ini::default(), bad);
-        assert_eq!(art_bad.building_shape("WIDE"), (1, 1, 3));
+        let wide = Ini::parse(b"[WIDE]\nFoundation=13x2\nHeight=3\n").expect("art");
+        let art_wide = test_art(Ini::default(), wide);
+        assert_eq!(art_wide.building_shape("WIDE"), (13, 2, 3));
+        assert_eq!(parse_building_foundation(Some("2049x2")), None);
     }
 
     #[test]

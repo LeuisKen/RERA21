@@ -15,11 +15,7 @@ use super::{
 use super::weapons::gunner_mode_tuple;
 
 const MAX_COUNTRIES: usize = 256;
-const MAX_CASH: u32 = 1_000_000_000;
-const MAX_GAIN: u32 = 255;
 const MAX_AMMO: u16 = 65_535;
-const MAX_BUILD_LIMIT: i32 = 1_000_000;
-const MAX_GUNNER_MODES: usize = 16;
 const MAX_BURST_DELAYS: usize = 7;
 
 /// VeteranAbility bit positions (FASTER=0 … CRUSHER=15).
@@ -211,7 +207,7 @@ pub struct AbilityProfile {
     /// OpenTransportWeapon: -1 both, 0 primary, 1 secondary.
     pub open_transport_weapon: i8,
     /// WeaponCount for IFV special-weapon table (0 when not a gunner table).
-    pub weapon_count: u8,
+    pub weapon_count: u16,
     /// Rook IFV modes Weapon1..N (empty when !gunner or gattling).
     pub gunner_modes: Vec<GunnerWeaponMode>,
     /// Elite IFV modes EliteWeaponN falling back to WeaponN.
@@ -463,7 +459,7 @@ fn parse_abilities(lookup: &SectionIndex<'_>, techno: &Techno) -> AbilityProfile
     let weapon_count = parse_number(lookup.value(section, "WeaponCount").unwrap_or(""))
         .map(|n| n.trunc() as i64)
         .unwrap_or(0)
-        .clamp(0, MAX_GUNNER_MODES as i64) as u8;
+        .clamp(0, i64::from(u8::MAX) + 1) as u16;
     let (gunner_modes, gunner_elite_modes) = if gunner && !is_gattling && weapon_count > 0 {
         parse_gunner_modes(lookup, section, &burst_delays, weapon_count)
     } else {
@@ -577,11 +573,11 @@ fn parse_abilities(lookup: &SectionIndex<'_>, techno: &Techno) -> AbilityProfile
         produce_cash: parse_produce_cash(lookup, section),
         infantry_gain_self_heal: trunc_u32(
             lookup.value(section, "InfantryGainSelfHeal").unwrap_or(""),
-            MAX_GAIN,
+            u32::MAX,
         ),
         units_gain_self_heal: trunc_u32(
             lookup.value(section, "UnitsGainSelfHeal").unwrap_or(""),
-            MAX_GAIN,
+            u32::MAX,
         ),
         hospital: parse_bool(lookup.value(section, "Hospital").unwrap_or(""), false),
         helipad: parse_bool(lookup.value(section, "Helipad").unwrap_or(""), false),
@@ -656,7 +652,7 @@ fn parse_abilities(lookup: &SectionIndex<'_>, techno: &Techno) -> AbilityProfile
         enslaves: clamp_name(lookup.value(section, "Enslaves").unwrap_or("").trim()),
         slaves_number: parse_u16_clamped(lookup.value(section, "SlavesNumber").unwrap_or(""))
             .unwrap_or(0)
-            .min(32) as u8,
+            .min(u16::from(u8::MAX)) as u8,
         slave_regen_rate: parse_u16_clamped(lookup.value(section, "SlaveRegenRate").unwrap_or(""))
             .unwrap_or(0),
         harvest_rate: parse_u16_clamped(lookup.value(section, "HarvestRate").unwrap_or(""))
@@ -687,9 +683,9 @@ fn parse_gunner_modes(
     lookup: &SectionIndex<'_>,
     section: &str,
     burst_delays: &[u8; MAX_BURST_DELAYS],
-    weapon_count: u8,
+    weapon_count: u16,
 ) -> (Vec<GunnerWeaponMode>, Vec<GunnerWeaponMode>) {
-    let n = usize::from(weapon_count).min(MAX_GUNNER_MODES);
+    let n = usize::from(weapon_count);
     let mut rook = Vec::with_capacity(n);
     let mut elite = Vec::with_capacity(n);
     for i in 1..=n {
@@ -836,15 +832,15 @@ fn match_ability_name(name: &str) -> u16 {
 fn parse_produce_cash(lookup: &SectionIndex<'_>, section: &str) -> Option<ProduceCash> {
     let startup = trunc_u32(
         lookup.value(section, "ProduceCashStartup").unwrap_or(""),
-        MAX_CASH,
+        u32::MAX,
     );
     let amount = trunc_u32(
         lookup.value(section, "ProduceCashAmount").unwrap_or(""),
-        MAX_CASH,
+        u32::MAX,
     );
     let delay = trunc_u32(
         lookup.value(section, "ProduceCashDelay").unwrap_or(""),
-        MAX_CASH,
+        u32::MAX,
     );
     if startup == 0 && amount == 0 {
         return None;
@@ -900,7 +896,7 @@ fn parse_build_limit(raw: &str) -> i32 {
     match parse_number(raw) {
         Some(n) if n.is_finite() => {
             let v = n.trunc() as i64;
-            v.clamp(0, i64::from(MAX_BUILD_LIMIT)) as i32
+            v.clamp(0, i64::from(i32::MAX)) as i32
         }
         _ => 0,
     }
@@ -910,7 +906,7 @@ fn parse_docks(lookup: &SectionIndex<'_>, section: &str) -> u8 {
     match parse_number(lookup.value(section, "NumberOfDocks").unwrap_or("")) {
         Some(n) if n.is_finite() => {
             let v = n.trunc() as i64;
-            v.clamp(0, 32) as u8
+            v.clamp(0, i64::from(u8::MAX)) as u8
         }
         _ => 0,
     }

@@ -18,9 +18,6 @@ mod house_ai;
 pub(crate) use house_ai::{AiDifficulty, HouseObs};
 pub(super) use house_ai::{HouseAi, TeamPick};
 
-const MAX_PENDING_REQUESTS: usize = 64;
-const MAX_WAITING: usize = 64;
-const MAX_TYPE_NAMES: usize = 512;
 const ACT_CREATE_TEAM: u32 = 4;
 const ACT_DESTROY_TEAM: u32 = 5;
 
@@ -345,9 +342,6 @@ impl Recruiter {
                     return;
                 }
                 if self.waiting.iter().any(|k| k == &key) {
-                    return;
-                }
-                if self.waiting.len() >= MAX_WAITING {
                     return;
                 }
                 let born = self.next_born_seq();
@@ -1124,7 +1118,7 @@ impl Recruiter {
                     scripted.attach(group, id);
                 }
                 let keep_augment = !complete && recruiter && !full && group != 0;
-                if keep_augment && self.requests.len() < MAX_PENDING_REQUESTS {
+                if keep_augment {
                     self.requests.push(Request {
                         team_key,
                         pending: Vec::new(),
@@ -1149,10 +1143,6 @@ impl Recruiter {
                 active.saturating_add(pending) < pending_cap(max)
             };
             if !deferred_ok {
-                self.scratch_picks = picks;
-                break;
-            }
-            if self.requests.len() >= MAX_PENDING_REQUESTS {
                 self.scratch_picks = picks;
                 break;
             }
@@ -1373,10 +1363,7 @@ impl Recruiter {
         if let Some(&idx) = self.type_index.get(&key) {
             return Some(idx);
         }
-        if self.type_index.len() >= MAX_TYPE_NAMES {
-            return None;
-        }
-        let idx = self.type_index.len() as u32;
+        let idx = u32::try_from(self.type_index.len()).ok()?;
         self.type_names.push(key.clone());
         self.type_index.insert(key, idx);
         Some(idx)
@@ -1462,10 +1449,14 @@ fn read_task_force(
 ) -> Option<Vec<TaskEntry>> {
     let entries = index.get(id)?;
     let mut out = Vec::new();
-    for slot in 0..32u32 {
-        let Some(raw) = entry(entries, &slot.to_string()) else {
-            continue;
-        };
+    // Sparse keys must not require walking up to the largest authored index.
+    let mut slots = std::collections::BTreeMap::new();
+    for (key, value) in entries {
+        if let Ok(slot) = key.trim().parse::<u32>() {
+            slots.entry(slot).or_insert(value.as_str());
+        }
+    }
+    for raw in slots.into_values() {
         let mut parts = raw.splitn(2, ',');
         let count = parse_i32(parts.next().unwrap_or(""))?;
         if count <= 0 {
@@ -1479,10 +1470,7 @@ fn read_task_force(
         let type_idx = if let Some(&idx) = type_index.get(&key) {
             idx
         } else {
-            if type_index.len() >= MAX_TYPE_NAMES {
-                continue;
-            }
-            let idx = type_index.len() as u32;
+            let idx = u32::try_from(type_index.len()).ok()?;
             type_names.push(key.clone());
             type_index.insert(key, idx);
             idx
@@ -1629,6 +1617,25 @@ mod tests {
         names: &'a HashMap<u32, &'a str>,
     ) -> impl Fn(u32) -> Option<(&'a str, bool)> + 'a {
         move |id| names.get(&id).map(|n| (*n, false))
+    }
+
+    #[test]
+    fn waiting_teams_keep_fifo_order_and_reject_duplicates() {
+        let mut secs = catalog_two_houses(false, 1);
+        for i in 0..129 {
+            let team = format!("T{i}");
+            let def = secs["allyTeam"].clone();
+            secs.insert(team.clone(), def);
+            secs.get_mut("TeamTypes").unwrap().push(((i + 2).to_string(), team));
+        }
+        let mut recruiter = Recruiter::new(&secs);
+        for i in 0..129 {
+            recruiter.queue(ACT_CREATE_TEAM, &format!("T{i}"));
+        }
+        recruiter.queue(ACT_CREATE_TEAM, "T12");
+        assert_eq!(recruiter.waiting.len(), 129);
+        assert_eq!(recruiter.waiting_born.len(), 129);
+        assert_eq!(recruiter.waiting.back().map(String::as_str), Some("T128"));
     }
 
     #[test]

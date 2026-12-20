@@ -8,7 +8,7 @@
 //! DrainWeapon attaches via [`Battle::configure_drain_weapon`] + [`Battle::drain_attach`]
 //! on fire (no ordinary HP). Cloak / disguise gates use [`Battle::auto_target_visible`].
 
-use alloc::vec::Vec;
+use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 
 use crate::combat::{ImpactCollision, ImpactProfile};
 // ImpactProfile lives in public `combat` so callers need no battle.rs re-export.
@@ -20,10 +20,11 @@ use super::{
 
 /// Instant / arcing / homing profile bound via [`Battle::configure_ballistics`].
 /// `style`: 0 instant, 1 arc, 2 homing. Distances use 256-fixed cells; `edge_1000` is millipercent.
-/// `burst` 0/1 = single shot; 2..=8 multi-shot volley (clamped at 8).
-/// `burst_delays[i]` is the inter-shot cooldown after shot `i+1`; `0` → deterministic 3..=5 ticks.
+/// `burst` 0/1 = single shot. Longer volleys use the full configured shot count.
+/// `burst_delays[i]` is the cooldown after shot `i+1`. Additional intervals are
+/// bound by [`Battle::configure_burst_tail`]. Zero uses a deterministic 3..=5 tick delay.
 /// `minimum_256`: Chebyshev×256 below this cannot fire (equal OK). `launch_ticks`: prep before travel;
-/// when positive, aim like style 1 at the launch-time ground cell and allow flight up to 1800.
+/// when positive, aim like style 1 at the launch-time ground cell.
 /// `acceleration_q8`: missile accel in 1/256 lepton/tick²; 0 = no ramp (immediate speed cap).
 /// `beam`: weapon-slot `IsRadBeam` RGB (independent of `RadLevel`); `None` = no beam tracer.
 #[derive(Clone, Copy, Default, Debug, Eq, PartialEq)]
@@ -60,17 +61,20 @@ pub(super) struct BurstState {
     delays: [u8; 7],
 }
 
-/// Hard cap on Burst (Weapon.txt / rules); 0/1 keep single-shot ROF behaviour.
-const MAX_BURST: u8 = 8;
+/// Only units with more inter-shot intervals than fit inline need a row.
+/// Keep the committed delays stable if the weapon is rebound during a volley.
+#[derive(Default)]
+struct BurstTail {
+    configured: Option<Arc<[u8]>>,
+    committed: Option<Arc<[u8]>>,
+}
 
-/// Flight duration clamp (ticks). Prep missiles or accel (`acceleration_q8 > 0`) use 1800.
 const MIN_FLIGHT: u16 = 1;
-const MAX_FLIGHT: u16 = 300;
-const MAX_FLIGHT_MISSILE: u16 = 1800;
 
 /// In-flight and per-tick impact / hit buffers. Scratch vecs are reused across detonations.
 #[derive(Default)]
 pub(super) struct Projectiles {
+    burst_tails: BTreeMap<u32, BurstTail>,
     flights: Vec<Flight>,
     impacts: Vec<Shot>,
     hits: Vec<Shot>,
@@ -166,7 +170,42 @@ impl Battle {
             return false;
         }
         self.agents[i].ballistics = [primary, secondary];
+        if !self.projectiles.burst_tails.is_empty() {
+            self.set_burst_tail(i, &[]);
+        }
         true
+    }
+
+    /// Bind the unit's extra BurstDelay entries, starting at the eighth gap.
+    /// Both weapon slots use the same unit-level delay list.
+    pub fn configure_burst_tail(&mut self, id: u32, tail: &[u8]) -> bool {
+        let Some(i) = self.index_of(id) else { return false };
+        if self.units[i].hp <= 0 {
+            return false;
+        }
+        self.set_burst_tail(i, tail);
+        true
+    }
+
+    fn set_burst_tail(&mut self, i: usize, tail: &[u8]) {
+        let id = self.units[i].id;
+        let rows = &mut self.projectiles.burst_tails;
+        if tail.is_empty() {
+            if self.agents[i].burst.left == 0 {
+                rows.remove(&id);
+            } else if let Some(row) = rows.get_mut(&id) {
+                row.configured = None;
+            }
+        } else {
+            let row = rows.entry(id).or_default();
+            if row.configured.as_deref() != Some(tail) {
+                row.configured = Some(Arc::from(tail));
+            }
+        }
+    }
+
+    pub(super) fn forget_burst_tail(&mut self, id: u32) {
+        self.projectiles.burst_tails.remove(&id);
     }
 
     /// Bind wall / scatter / shrapnel overlay on a living unit's weapon slot (`0`/`1`).
@@ -773,7 +812,16 @@ impl Battle {
             if self.agents[ai].burst.left > 0 {
                 let index = usize::from(self.agents[ai].burst.index);
                 let unit_id = self.units[ai].id;
-                let delay = burst_inter_delay(&self.agents[ai].burst.delays, index, unit_id);
+                let delays = &self.agents[ai].burst.delays;
+                let delay = if index < delays.len() {
+                    burst_inter_delay(delays, index, unit_id)
+                } else {
+                    let configured = self.projectiles.burst_tails.get(&unit_id)
+                        .and_then(|row| row.committed.as_deref())
+                        .and_then(|tail| tail.get(index - delays.len()))
+                        .copied().unwrap_or(0);
+                    resolved_delay(configured, index, unit_id)
+                };
                 self.agents[ai].cooldown = u16::from(delay);
             } else {
                 self.agents[ai].cooldown = self.agents[ai].burst.rof;
@@ -782,7 +830,7 @@ impl Battle {
             return;
         }
 
-        let burst_n = ballistics.burst.min(MAX_BURST);
+        let burst_n = ballistics.burst;
         if burst_n <= 1 {
             self.agents[ai].cooldown = rof;
             self.agents[ai].burst = BurstState::default();
@@ -798,6 +846,11 @@ impl Battle {
             delays: ballistics.burst_delays,
         };
         let unit_id = self.units[ai].id;
+        if usize::from(burst_n - 1) > ballistics.burst_delays.len() {
+            if let Some(row) = self.projectiles.burst_tails.get_mut(&unit_id) {
+                row.committed.clone_from(&row.configured);
+            }
+        }
         let delay = burst_inter_delay(&ballistics.burst_delays, 0, unit_id);
         self.agents[ai].cooldown = u16::from(delay);
     }
@@ -1172,11 +1225,11 @@ impl Battle {
     }
 
     /// Push one occupancy mark into splash candidates when in range (id dedup later).
-    fn push_spread_mark(&mut self, flight: &Flight, impact_x: i32, impact_y: i32, mark: u16) {
+    fn push_spread_mark(&mut self, flight: &Flight, impact_x: i32, impact_y: i32, mark: u32) {
         if mark == 0 {
             return;
         }
-        let ui = usize::from(mark.saturating_sub(1));
+        let ui = mark.saturating_sub(1) as usize;
         if ui >= self.units.len() || self.units[ui].hp <= 0 {
             return;
         }
@@ -1530,7 +1583,10 @@ fn scatter_delta(seed_a: u32, seed_b: u32, scatter_256: u16) -> (i32, i32) {
 
 /// Inter-shot cooldown: configured BurstDelay, or deterministic 3..=5 (no global RNG).
 fn burst_inter_delay(delays: &[u8; 7], index: usize, unit_id: u32) -> u8 {
-    let configured = delays.get(index).copied().unwrap_or(0);
+    resolved_delay(delays.get(index).copied().unwrap_or(0), index, unit_id)
+}
+
+fn resolved_delay(configured: u8, index: usize, unit_id: u32) -> u8 {
     if configured != 0 {
         configured
     } else {
@@ -1538,45 +1594,21 @@ fn burst_inter_delay(delays: &[u8; 7], index: usize, unit_id: u32) -> u8 {
     }
 }
 
-fn spread_scan_radius(spread_256: u16) -> i32 {
-    if spread_256 == 0 {
-        return 0;
-    }
+pub(super) fn spread_scan_radius(spread_256: u16) -> i32 {
     i32::from(spread_256.div_ceil(256))
 }
 
-/// Prep (`launch_ticks`) + travel, saturated then narrowed to `u16`.
-/// Ordinary shells (`acceleration_q8 == 0`, no prep) keep the 300-tick cap. Prep missiles
-/// or any accel (`acceleration_q8 > 0`, even with `launch_ticks == 0`) allow up to 1800.
-/// Accel 0 → immediate speed cap (ceil dist/speed). Accel > 0 → Q8 ramp via
-/// arithmetic series + binary search (≤11 probes), no per-tick simulation.
+/// Prep plus travel in simulation ticks. Only the public shot clock's
+/// representation bounds the duration. Compute distance without ticking ahead.
 fn flight_ticks(dist_256: u32, speed_256: u16, launch_ticks: u16, acceleration_q8: u16) -> u16 {
-    let max = if launch_ticks > 0 || acceleration_q8 > 0 {
-        u32::from(MAX_FLIGHT_MISSILE)
-    } else {
-        u32::from(MAX_FLIGHT)
-    };
     let speed = speed_256.max(1);
     let travel = if acceleration_q8 > 0 {
-        let max_travel = max
-            .saturating_sub(u32::from(launch_ticks))
-            .max(u32::from(MIN_FLIGHT));
-        let max_travel = u16::try_from(max_travel.min(u32::from(u16::MAX))).unwrap_or(u16::MAX);
-        u32::from(accel_travel_ticks(
-            dist_256,
-            speed,
-            acceleration_q8,
-            max_travel,
-        ))
+        accel_travel_ticks(dist_256, speed, acceleration_q8, u16::MAX - launch_ticks)
     } else {
-        // Ordinary shells and zero-accel missiles: ceil(dist_256 / speed).
-        let s = u32::from(speed);
-        let travel = dist_256.saturating_add(s.saturating_sub(1)) / s;
-        travel.max(u32::from(MIN_FLIGHT))
+        let ticks = dist_256.div_ceil(u32::from(speed));
+        u16::try_from(ticks).unwrap_or(u16::MAX).max(MIN_FLIGHT)
     };
-    let total = u32::from(launch_ticks).saturating_add(travel);
-    let capped = total.min(max).max(u32::from(MIN_FLIGHT));
-    u16::try_from(capped.min(u32::from(u16::MAX))).unwrap_or(u16::MAX)
+    launch_ticks.saturating_add(travel)
 }
 
 /// Cumulative Q8 distance after `n` post-launch ticks.
@@ -1605,7 +1637,8 @@ fn missile_travel_q8(n: u64, speed_256: u16, acceleration_q8: u16) -> u64 {
     sum_ramp.saturating_add(rest.saturating_mul(cap))
 }
 
-/// First travel tick count whose Q8 distance is ≥ `dist_256·256`, clamped to `max_travel`.
+/// First travel tick whose Q8 distance reaches the target, or the last
+/// tick representable after preparation.
 fn accel_travel_ticks(dist_256: u32, speed_256: u16, acceleration_q8: u16, max_travel: u16) -> u16 {
     let need = u64::from(dist_256).saturating_mul(256);
     if need == 0 {
@@ -1618,13 +1651,10 @@ fn accel_travel_ticks(dist_256: u32, speed_256: u16, acceleration_q8: u16, max_t
     if missile_travel_q8(u64::from(max_travel), speed, acceleration_q8) < need {
         return max_travel;
     }
-    // Binary search first n ∈ [1, max_travel] with travel_q8(n) ≥ need (≤11 probes).
+    // The interval shrinks on every iteration, including at the u16 boundary.
     let mut lo: u16 = 1;
     let mut hi: u16 = max_travel;
-    for _ in 0..11 {
-        if lo >= hi {
-            break;
-        }
+    while lo < hi {
         let mid = lo + (hi - lo) / 2;
         if missile_travel_q8(u64::from(mid), speed, acceleration_q8) >= need {
             hi = mid;
@@ -1981,7 +2011,7 @@ mod tests {
     }
 
     #[test]
-    fn burst_clamps_above_eight_and_queues_arc_each_shot() {
+    fn long_arc_volley_uses_each_gap_and_keeps_its_snapshot() {
         let mut b = Battle::new(
             6,
             1,
@@ -1993,36 +2023,59 @@ mod tests {
         );
         assert!(b.configure(1, gunner(5, 30)));
         assert!(b.configure(2, unarmed()));
-        // burst 9 → clamp 8; delay 2 between every shot.
-        assert!(b.configure_ballistics(1, arc_burst(9, [2; 7]), Ballistics::default(),));
+        assert!(b.configure_ballistics(1, arc_burst(10, [2; 7]), Ballistics::default()));
+        assert!(b.configure_burst_tail(1, &[9, 7]));
+        assert!(!b.configure_burst_tail(99, &[1]));
         let ti = ai(&b, 2);
         b.units[ti].hp = 500;
         b.attack(&[1], 2);
-
-        b.tick();
-        assert_eq!(b.shots().len(), 1);
-        assert_eq!(b.shots()[0].style, 1);
-        assert!(b.shots()[0].flight > 0);
-        assert_eq!(b.impacts().len(), 0);
-        assert!(b.bursting(ai(&b, 1)));
-        // 7 remaining after first of 8.
-        assert_eq!(b.agents[ai(&b, 1)].burst.left, 7);
-
-        let mut arc_shots = 1u8;
-        for _ in 0..20 {
+        let mut fired = Vec::new();
+        for tick in 1..=31 {
             b.tick();
-            if !b.shots().is_empty() {
-                assert_eq!(b.shots()[0].style, 1);
-                assert!(b.shots()[0].flight > 0);
-                arc_shots += 1;
+            if tick == 1 {
+                assert_eq!(b.agents[ai(&b, 1)].burst.left, 9);
+                // This replacement only applies to the next volley.
+                assert!(b.configure_burst_tail(1, &[1, 1]));
             }
-            if !b.bursting(ai(&b, 1)) && b.agents[ai(&b, 1)].cooldown == 30 {
-                break;
+            for shot in b.shots() {
+                assert_eq!(shot.style, 1);
+                assert!(shot.flight > 0);
+                fired.push(tick);
             }
         }
-        assert_eq!(arc_shots, 8);
+        assert_eq!(fired, [1, 3, 5, 7, 9, 11, 13, 15, 24, 31]);
         assert!(!b.bursting(ai(&b, 1)));
         assert_eq!(b.agents[ai(&b, 1)].cooldown, 30);
+        assert!(b.configure_burst_tail(1, &[]));
+        assert!(b.projectiles.burst_tails.is_empty());
+    }
+
+    #[test]
+    fn burst_counter_reaches_the_last_representable_gap_without_wrapping() {
+        let mut b = Battle::new(
+            2,
+            1,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 0, 0),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 1, 0),
+            ],
+            open_map(2, 1),
+        );
+        let weapon = arc_burst(u8::MAX, [1; 7]);
+        let mut tail = [1; 247];
+        tail[246] = 19;
+        assert!(b.configure_burst_tail(1, &tail));
+        let i = ai(&b, 1);
+        for shot in 1..=u8::MAX {
+            b.apply_burst_after_fire(i, 2, &weapon, 40);
+            let delay = match shot {
+                254 => 19,
+                255 => 40,
+                _ => 1,
+            };
+            assert_eq!(b.agents[i].cooldown, delay);
+            assert_eq!(b.agents[i].burst.left, u8::MAX - shot);
+        }
     }
 
     #[test]
@@ -2168,11 +2221,10 @@ mod tests {
     }
 
     #[test]
-    fn missile_flight_cap_allows_beyond_300() {
-        let ticks = flight_ticks(32 * 400, 32, 1, 0);
-        assert!(ticks > 300);
-        assert!(ticks <= 1800);
-        assert_eq!(flight_ticks(32 * 400, 32, 0, 0), 300);
+    fn long_flight_preserves_travel_and_preparation() {
+        assert_eq!(flight_ticks(32 * 400, 32, 1, 0), 401);
+        assert_eq!(flight_ticks(32 * 400, 32, 0, 0), 400);
+        assert_eq!(flight_ticks(32 * 400, 32, 2400, 0), 2800);
         assert_eq!(flight_ticks(8 * 256, 32, 30, 0), 94);
     }
 
@@ -2200,8 +2252,9 @@ mod tests {
         let zero = flight_ticks(8 * 256, 81, 30, 0);
         let slow = flight_ticks(8 * 256, 81, 30, 1);
         assert!(slow > zero);
-        assert!(slow <= 1800);
-        assert_eq!(slow, 30 + accel_travel_ticks(8 * 256, 81, 1, 1770));
+        let expected = u64::from(8u32 * 256 * 256);
+        assert!(missile_travel_q8(u64::from(slow - 30), 81, 1) >= expected);
+        assert!(missile_travel_q8(u64::from(slow - 31), 81, 1) < expected);
     }
 
     #[test]
@@ -2209,11 +2262,12 @@ mod tests {
         assert_eq!(flight_ticks(0, 81, 30, 256), 31); // prep + MIN_FLIGHT
         assert_eq!(flight_ticks(0, 81, 0, 0), 1);
         assert_eq!(accel_travel_ticks(0, 81, 256, 100), 1);
-        // Accel with launch_ticks=0 still ramps and uses the 1800 cap.
         assert_eq!(flight_ticks(8 * 256, 81, 0, 256), 64);
-        assert_eq!(flight_ticks(300 * 256, 1, 0, u16::MAX), 1800);
-        // Ordinary shell (acceleration_q8=0) keeps the 300 cap.
-        assert_eq!(flight_ticks(300 * 256, 1, 0, 0), 300);
+        assert_eq!(flight_ticks(210 * 256, 1, 0, u16::MAX), 53_760);
+        assert_eq!(flight_ticks(210 * 256, 1, 0, 0), 53_760);
+        assert_eq!(flight_ticks(300 * 256, 1, 0, u16::MAX), u16::MAX);
+        assert_eq!(flight_ticks(300 * 256, 1, 0, 0), u16::MAX);
+        assert_eq!(flight_ticks(1, 1, u16::MAX, 1), u16::MAX);
     }
 
     #[test]
@@ -2221,10 +2275,11 @@ mod tests {
         let far = u32::from(u16::MAX).saturating_mul(256);
         let ticks = flight_ticks(far, u16::MAX, 0, 0);
         assert_eq!(ticks, 256);
-        assert_eq!(flight_ticks(u32::MAX, u16::MAX, 0, 0), 300);
+        assert_eq!(flight_ticks(u32::MAX, u16::MAX, 0, 0), u16::MAX);
         let missile = flight_ticks(far, u16::MAX, 1, u16::MAX);
-        assert!(missile >= 1);
-        assert!(missile <= 1800);
+        let need = u64::from(far) * 256;
+        assert!(missile_travel_q8(u64::from(missile - 1), u16::MAX, u16::MAX) >= need);
+        assert!(missile_travel_q8(u64::from(missile - 2), u16::MAX, u16::MAX) < need);
         // Saturating Q8 sum must not panic and must be finite.
         let q8 = missile_travel_q8(1800, u16::MAX, u16::MAX);
         assert!(q8 > 0);

@@ -9,7 +9,6 @@ use rera21_match::battle::{StartRequest, UnitDto};
 use rera21_match::mission::Sections;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-const MAX_UNITS: usize = 4096;
 const KIND_INFANTRY: u8 = 0;
 const KIND_TANK: u8 = 1;
 const KIND_BASE: u8 = 2;
@@ -20,8 +19,6 @@ const SIDE_NEUTRAL: u8 = 3;
 const HP_INFANTRY: i32 = 100;
 const HP_TANK: i32 = 240;
 const HP_BASE: i32 = 800;
-const FOUNDATION_MIN: i32 = 1;
-const FOUNDATION_MAX: i32 = 12;
 
 const MOBILITY_LAND: u8 = 0;
 const MOBILITY_WATER: u8 = 1;
@@ -183,13 +180,6 @@ where
             rules,
             &fly_types,
         );
-    }
-
-    if candidates.len() > MAX_UNITS {
-        return Err(format!(
-            "campaign units {} exceed cap {MAX_UNITS}; refusing to truncate",
-            candidates.len()
-        ));
     }
 
     candidates.sort_by(|a, b| a.priority.cmp(&b.priority).then(a.order.cmp(&b.order)));
@@ -781,19 +771,7 @@ fn resolve_foundation(rules: Option<&Sections>, type_id: &str) -> (i32, i32) {
 }
 
 fn parse_foundation(raw: &str) -> Option<(i32, i32)> {
-    let lower = raw.trim().to_ascii_lowercase();
-    if lower.is_empty() {
-        return None;
-    }
-    let (left, right) = lower.split_once('x')?;
-    let w: i32 = left.trim().parse().ok()?;
-    let h: i32 = right.trim().parse().ok()?;
-    if !(FOUNDATION_MIN..=FOUNDATION_MAX).contains(&w)
-        || !(FOUNDATION_MIN..=FOUNDATION_MAX).contains(&h)
-    {
-        return None;
-    }
-    Some((w, h))
+    rera21_match::rules::parse_foundation_size(raw)
 }
 
 fn known_foundation(type_id: &str) -> (i32, i32) {

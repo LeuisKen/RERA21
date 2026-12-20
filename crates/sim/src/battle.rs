@@ -96,8 +96,6 @@ pub const SIDE_ENEMY: u8 = 1;
 pub const SIDE_ALLY: u8 = 2;
 /// Neutral map shelter / civilian. No vision, orders, auto-attack, or win weight.
 pub const SIDE_NEUTRAL: u8 = 3;
-/// Hard cap on living + queued units in one battle (production and reinforce).
-pub(super) const UNIT_CAP: usize = 4096;
 
 /// Infantry.
 pub const KIND_INFANTRY: u8 = 0;
@@ -624,14 +622,15 @@ pub struct Battle {
     production: Option<production::Production>,
     /// Reserved kind-2 footprints by unit id (sorted). Anchor is the unit cell.
     structures: Vec<StructureFootprint>,
-    // Ground occupancy: unit index + 1, or 0 empty (covers reserved footprints).
+    // Ground occupancy: one-based roster index. Zero means empty.
+    // A large map can contain more than 65535 independently occupied cells.
     // Land / water / amphibious / buildings share this layer.
-    occ: Vec<u16>,
+    occ: Vec<u32>,
     /// Air occupancy for `MOBILITY_FLY` only: sparse cell → index+1. Empty cells absent.
-    air_occ: BTreeMap<usize, u16>,
+    air_occ: BTreeMap<usize, u32>,
     /// Ground marks overwritten during occupancy paint (same-cell stacks). Sparse;
     /// consumed when the covering unit lifts to air so the prior mark can return.
-    occ_covered: BTreeMap<usize, u16>,
+    occ_covered: BTreeMap<usize, u32>,
     /// When set, path/reinforce helpers rebuild occupancy before reading it.
     occ_dirty: bool,
     /// Infantry sub-cell slots for spatial queries (crates / gas / rad / detect).
@@ -865,7 +864,7 @@ impl Battle {
             let Some(c) = self.cell_index(x, y) else {
                 return false;
             };
-            let mark = (i as u16).saturating_add(1);
+            let mark = (i as u32).saturating_add(1);
             let dest = self.layer_mark(c, mode);
             if dest != 0 && dest != mark {
                 return false;
@@ -1135,6 +1134,7 @@ impl Battle {
 
     /// Issue an attack for living player units. Ignores enemy IDs and invalid targets.
     pub fn attack(&mut self, ids: &[u32], target: u32) {
+        self.order_ids.clear();
         if self.winner.is_some() {
             return;
         }
@@ -1144,7 +1144,6 @@ impl Battle {
         if self.units[ti].hp <= 0 || !self.hostile(SIDE_PLAYER, self.units[ti].side) {
             return;
         }
-        self.order_ids.clear();
         for &id in ids {
             if let Some(i) = self.index_of(id) {
                 let u = self.units[i];
@@ -1784,7 +1783,7 @@ impl Battle {
                 }
                 if let (Some(f), Some(t)) = (from, to) {
                     let mode = self.agents[ui].mobility;
-                    let mark = (ui as u16).saturating_add(1);
+                    let mark = (ui as u32).saturating_add(1);
                     self.occ_vacate_ground(f, mode, mark);
                     let cur = self.layer_mark(t, mode);
                     let soft_inf =
@@ -2836,7 +2835,7 @@ impl Battle {
     }
 
     /// Vacate a ground/air mark without wiping co-located infantry stayers.
-    fn occ_vacate_ground(&mut self, cell: usize, mode: u8, leaving_mark: u16) {
+    fn occ_vacate_ground(&mut self, cell: usize, mode: u8, leaving_mark: u32) {
         if self.layer_mark(cell, mode) != leaving_mark {
             if mode != MOBILITY_FLY && self.occ_covered.get(&cell).copied() == Some(leaving_mark) {
                 self.occ_covered.remove(&cell);
@@ -2859,7 +2858,7 @@ impl Battle {
     }
 
     /// First living infantry still on `cell` via `occ_subs` → layer mark (index+1).
-    fn promote_sub_occupant_mark(&self, cell: usize) -> Option<u16> {
+    fn promote_sub_occupant_mark(&self, cell: usize) -> Option<u32> {
         let (x, y) = self.cell_xy(cell);
         let slots = self.occ_subs.sub_slots(x, y)?;
         let mut best: Option<u32> = None;
@@ -2883,15 +2882,15 @@ impl Battle {
             }
         }
         best.and_then(|id| self.index_of(id))
-            .map(|ui| (ui as u16).saturating_add(1))
+            .map(|ui| (ui as u32).saturating_add(1))
     }
 
     #[inline]
-    pub(crate) fn mark_is_living_infantry(&self, mark: u16) -> bool {
+    pub(crate) fn mark_is_living_infantry(&self, mark: u32) -> bool {
         if mark == 0 {
             return false;
         }
-        let ui = usize::from(mark.saturating_sub(1));
+        let ui = mark.saturating_sub(1) as usize;
         self.units
             .get(ui)
             .is_some_and(|u| u.hp > 0 && u.kind == KIND_INFANTRY)
@@ -2899,7 +2898,7 @@ impl Battle {
 
     /// Read occupancy mark for `mode`'s layer (`0` = empty). Air uses sparse map.
     #[inline]
-    pub(super) fn layer_mark(&self, cell: usize, mode: u8) -> u16 {
+    pub(super) fn layer_mark(&self, cell: usize, mode: u8) -> u32 {
         if mode == MOBILITY_FLY {
             self.air_occ.get(&cell).copied().unwrap_or(0)
         } else if cell < self.occ.len() {
@@ -2911,7 +2910,7 @@ impl Battle {
 
     /// Write occupancy mark for `mode`'s layer. Air `mark == 0` removes the entry.
     #[inline]
-    pub(super) fn set_layer_mark(&mut self, cell: usize, mode: u8, mark: u16) {
+    pub(super) fn set_layer_mark(&mut self, cell: usize, mode: u8, mark: u32) {
         if mode == MOBILITY_FLY {
             if mark == 0 {
                 self.air_occ.remove(&cell);
@@ -2926,15 +2925,15 @@ impl Battle {
     /// After inserting a unit at `pos`, bump shifted indices and write the new cell.
     /// Append (common): only the new cell; middle insert remaps later units' footprints only.
     pub(super) fn occ_note_insert(&mut self, pos: usize, x: i32, y: i32) {
-        let pos_u = pos as u16;
+        let pos_u = pos as u32;
         // Appended at end: no later unit indices exist, so skip remap.
         // Middle insert: units now at pos+1.. were previously at pos..; remap high→low
         // so a unit's new mark is never mistaken for a still-pending neighbor's old mark.
         if pos.saturating_add(1) < self.units.len() {
             for j in (pos.saturating_add(1)..self.units.len()).rev() {
                 // Current row j was previously j-1 → old mark == j, new mark == j+1.
-                let old_mark = j as u16;
-                let new_mark = (j as u16).saturating_add(1);
+                let old_mark = j as u32;
+                let new_mark = (j as u32).saturating_add(1);
                 self.occ_remap_unit_marks(j, old_mark, new_mark);
             }
         }
@@ -2967,7 +2966,7 @@ impl Battle {
     fn occ_clear_unit_cells(&mut self, ui: usize) {
         let u = self.units[ui];
         let base_wall = u.kind == KIND_BASE;
-        let mark = (ui as u16).saturating_add(1);
+        let mark = (ui as u32).saturating_add(1);
         // Death / embark: drop this id's sub-cell before vacating so stayers promote.
         if u.kind == KIND_INFANTRY {
             self.infantry_release_at(u.id, u.x, u.y);
@@ -3001,13 +3000,13 @@ impl Battle {
         if old_i == new_i {
             return;
         }
-        let old_mark = (old_i as u16).saturating_add(1);
-        let new_mark = (new_i as u16).saturating_add(1);
+        let old_mark = (old_i as u32).saturating_add(1);
+        let new_mark = (new_i as u32).saturating_add(1);
         self.occ_remap_unit_marks(old_i, old_mark, new_mark);
     }
 
     /// Remap occupancy for the unit currently stored at `ui` from `old_mark` to `new_mark`.
-    fn occ_remap_unit_marks(&mut self, ui: usize, old_mark: u16, new_mark: u16) {
+    fn occ_remap_unit_marks(&mut self, ui: usize, old_mark: u32, new_mark: u32) {
         if old_mark == new_mark {
             return;
         }
@@ -3846,20 +3845,20 @@ mod tests {
             open_map(5, 1),
         );
         let i2 = b.index_of(2).unwrap();
-        assert_eq!(b.occ[2], (i2 as u16) + 1);
+        assert_eq!(b.occ[2], (i2 as u32) + 1);
         b.units[i2].hp = 0;
         b.cull_dead();
         assert!(b.index_of(2).is_none());
         let i1 = b.index_of(1).unwrap();
         let i3 = b.index_of(3).unwrap();
-        assert_eq!(b.occ[0], (i1 as u16) + 1);
+        assert_eq!(b.occ[0], (i1 as u32) + 1);
         assert_eq!(b.occ[2], 0, "dead cell must free");
-        assert_eq!(b.occ[4], (i3 as u16) + 1);
+        assert_eq!(b.occ[4], (i3 as u32) + 1);
         // Reinforce must see the freed cell and keep sorted insert occupancy coherent.
         assert!(b.reinforce(u(4, SIDE_PLAYER, KIND_INFANTRY, 2, 0)));
         let i4 = b.index_of(4).unwrap();
         assert_eq!(b.units[i4].x, 2);
-        assert_eq!(b.occ[2], (i4 as u16) + 1);
+        assert_eq!(b.occ[2], (i4 as u32) + 1);
     }
 
     #[test]
@@ -3914,7 +3913,7 @@ mod tests {
         }
         let from = b.cell_index(1, 0).unwrap();
         let i1 = b.index_of(1).unwrap();
-        assert_eq!(b.occ[from], (i1 as u16) + 1);
+        assert_eq!(b.occ[from], (i1 as u32) + 1);
         b.resolve_movement();
         let stepped = b.units().iter().find(|unit| unit.id == 1).unwrap();
         assert_eq!(
@@ -3924,11 +3923,11 @@ mod tests {
         );
         assert_eq!(b.occ[from], 0, "vacated cell cleared without full rebuild");
         let to = b.cell_index(2, 0).unwrap();
-        assert_eq!(b.occ[to], (b.index_of(1).unwrap() as u16) + 1);
+        assert_eq!(b.occ[to], (b.index_of(1).unwrap() as u32) + 1);
         // Max existing id is 9; reinforce with a fresh id past that.
         assert!(b.reinforce(u(10, SIDE_PLAYER, KIND_INFANTRY, 1, 0)));
         assert_eq!(b.units().iter().find(|unit| unit.id == 10).unwrap().x, 1);
-        assert_eq!(b.occ[from], (b.index_of(10).unwrap() as u16) + 1);
+        assert_eq!(b.occ[from], (b.index_of(10).unwrap() as u32) + 1);
     }
 
     #[test]
@@ -5400,7 +5399,7 @@ mod tests {
             // Occupancy: only this living infantry on the new cell.
             let ci = b.cell_index(next.0, next.1).unwrap();
             let mark = b.layer_mark(ci, MOBILITY_LAND);
-            assert_eq!(mark, (b.index_of(1).unwrap() as u16).saturating_add(1));
+            assert_eq!(mark, (b.index_of(1).unwrap() as u32).saturating_add(1));
             pos = next;
             steps += 1;
             if pos == (5, 5) {
@@ -5930,7 +5929,7 @@ mod tests {
         // Death of the unit that owns the layer mark must promote a stayer.
         let ci = b.cell_index(0, 0).unwrap();
         let owner_mark = b.layer_mark(ci, MOBILITY_LAND);
-        let owner_ui = usize::from(owner_mark.saturating_sub(1));
+        let owner_ui = owner_mark.saturating_sub(1) as usize;
         let owner_id = b.units[owner_ui].id;
         b.units[owner_ui].hp = 0;
         b.occ_clear_unit_cells(owner_ui);

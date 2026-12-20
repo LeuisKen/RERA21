@@ -19,8 +19,8 @@ pub struct OpeningDefaults {
     /// Inclusive credit cap (match StartRequest / opening plan).
     pub max_credits: u32,
     /// Default escort / mobile count (`0..=max_unit_count`).
-    pub default_unit_count: u8,
-    pub max_unit_count: u8,
+    pub default_unit_count: u32,
+    pub max_unit_count: u32,
     /// Human + computer seats (desktop lobby rows).
     pub max_seats: u8,
     /// Multiplayer country rows available for random country draws.
@@ -37,9 +37,9 @@ impl Default for OpeningDefaults {
     fn default() -> Self {
         Self {
             default_credits: 10_000,
-            max_credits: 100_000,
+            max_credits: u32::MAX,
             default_unit_count: 10,
-            max_unit_count: 10,
+            max_unit_count: u32::MAX,
             max_seats: 8,
             country_count: 10,
             color_count: 8,
@@ -64,7 +64,7 @@ impl OpeningDefaults {
     }
 
     /// Unit count within `[0, max_unit_count]`.
-    pub fn validate_unit_count(self, unit_count: u8) -> bool {
+    pub fn validate_unit_count(self, unit_count: u32) -> bool {
         unit_count <= self.max_unit_count
     }
 
@@ -84,7 +84,7 @@ impl OpeningDefaults {
     }
 
     /// Clamp unit count into policy range.
-    pub fn clamp_unit_count(self, unit_count: u8) -> u8 {
+    pub fn clamp_unit_count(self, unit_count: u32) -> u32 {
         unit_count.min(self.max_unit_count)
     }
 }
@@ -135,9 +135,9 @@ impl ClassicRts {
 
 const RA2_OPENING: OpeningDefaults = OpeningDefaults {
     default_credits: 10_000,
-    max_credits: 100_000,
+    max_credits: u32::MAX,
     default_unit_count: 10,
-    max_unit_count: 10,
+    max_unit_count: u32::MAX,
     max_seats: 8,
     country_count: 9,
     color_count: 8,
@@ -147,9 +147,9 @@ const RA2_OPENING: OpeningDefaults = OpeningDefaults {
 
 const YURI_OPENING: OpeningDefaults = OpeningDefaults {
     default_credits: 10_000,
-    max_credits: 100_000,
+    max_credits: u32::MAX,
     default_unit_count: 10,
-    max_unit_count: 10,
+    max_unit_count: u32::MAX,
     max_seats: 8,
     // America..Yuri inclusive → 10 countries; random sentinel = 10.
     country_count: 10,
@@ -240,8 +240,10 @@ mod tests {
         assert!(!ra2.module.opening.validate_map_id(""));
         assert!(!ra2.module.opening.validate_map_id(" bad"));
         assert!(ra2.module.opening.validate_credits(10_000));
-        assert!(!ra2.module.opening.validate_credits(100_001));
-        assert_eq!(ra2.module.opening.clamp_unit_count(99), 10);
+        assert!(ra2.module.opening.validate_credits(100_001));
+        assert_eq!(ra2.module.opening.clamp_unit_count(512), 512);
+        let custom = OpeningDefaults { max_unit_count: 10, ..ra2.module.opening };
+        assert_eq!(custom.clamp_unit_count(99), 10);
 
         assert!(!ra2.module.uses_stock_opening_budget());
         assert!(yuri.module.uses_stock_opening_budget());

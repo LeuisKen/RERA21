@@ -183,6 +183,7 @@ mod tests {
 
     fn bare_vehicle(id: &str, naval: bool, mobility: u8) -> Techno {
         Techno {
+            burst_tail: Box::default(),
             id: id.into(),
             index: 0,
             kind: KIND_VEHICLE,
@@ -242,6 +243,7 @@ mod tests {
 
     fn bare_yard(id: &str, water: bool) -> Techno {
         Techno {
+            burst_tail: Box::default(),
             id: id.into(),
             index: 0,
             kind: KIND_BUILDING,

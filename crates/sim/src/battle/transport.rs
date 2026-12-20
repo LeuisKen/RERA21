@@ -8,15 +8,9 @@ use alloc::vec::Vec;
 
 use super::{
     Agent, Ballistics, Battle, KIND_BASE, KIND_INFANTRY, KIND_TANK, MOBILITY_FLY, Order, Quarters,
-    SIDE_ALLY, SIDE_ENEMY, SIDE_NEUTRAL, SIDE_PLAYER, TICKS_PER_SECOND, UNIT_CAP, Unit, WeaponSpec,
+    SIDE_ALLY, SIDE_ENEMY, SIDE_NEUTRAL, SIDE_PLAYER, Unit, WeaponSpec,
     abilities::UnitAbility, chebyshev, default_hp, maneuvers::Maneuver, targets_match,
 };
-
-/// Ticks before a pending board reservation is cancelled.
-const BOARDING_TIMEOUT_TICKS: u32 = 30 * TICKS_PER_SECOND;
-
-/// Soft cap on IFV special-weapon modes (Gunner turret table).
-const MAX_GUNNER_MODES: usize = 16;
 
 /// Compact limbo cargo + pending board queue for one battle.
 pub(super) struct Transport {
@@ -65,8 +59,8 @@ struct GunnerBind {
     modes: Vec<GunnerMode>,
     /// Last known “has living cargo” edge for GunnerTrait-style refresh.
     occupied: bool,
-    /// Mode index currently applied to the carrier primary (`u8::MAX` = never).
-    applied: u8,
+    /// None until the first weapon refresh. All u8 values are valid rider modes.
+    applied: Option<u8>,
 }
 
 /// Rider-side transport fire / IFV flags bound before boarding.
@@ -115,7 +109,6 @@ struct PendingBoard {
     carrier_id: u32,
     capacity: u8,
     size_limit: u8,
-    deadline: u32,
     /// Player reservation: revoked if the carrier leaves the origin cell or leaves idle.
     /// Script approach keeps tracking through carrier motion (force-load path).
     player: bool,
@@ -171,7 +164,7 @@ impl Battle {
         id: u32,
         modes: &[(WeaponSpec, WeaponSpec, Ballistics, Ballistics)],
     ) -> bool {
-        if modes.is_empty() || modes.len() > MAX_GUNNER_MODES {
+        if modes.is_empty() || modes.len() > usize::from(u8::MAX) + 1 {
             return false;
         }
         let Some(i) = self.index_of(id) else {
@@ -199,13 +192,13 @@ impl Battle {
         {
             slot.modes = table;
             slot.occupied = occupied;
-            slot.applied = u8::MAX;
+            slot.applied = None;
         } else {
             self.transport.gunners.push(GunnerBind {
                 carrier_id: id,
                 modes: table,
                 occupied,
-                applied: u8::MAX,
+                applied: None,
             });
         }
         self.refresh_gunner(id);
@@ -492,9 +485,6 @@ impl Battle {
             if keep_last && self.cargo_count(target) <= 1 {
                 break;
             }
-            if self.units.len() >= UNIT_CAP {
-                break;
-            }
             let mode = self.transport.cargo[ci].agent.mobility;
             let Some((x, y)) = self.first_free_adjacent_open_for(cx, cy, mode) else {
                 break;
@@ -678,7 +668,7 @@ impl Battle {
         hit
     }
 
-    /// Advance pending boarders: track carrier, embark when adjacent, timeout cancel.
+    /// Advance pending boarders, dropping invalid or ended approaches.
     /// Player reservations revoke when the host leaves idle or its origin cell.
     /// Script reservations keep following a moving host. Also ticks limbo cooldowns,
     /// OpenTopped rider fire, Gunner IFV weapon refresh, and dying-carrier escape
@@ -694,10 +684,6 @@ impl Battle {
         let mut i = 0;
         while i < self.transport.pending.len() {
             let pending = self.transport.pending[i];
-            if self.tick >= pending.deadline {
-                self.release_pending_at(i);
-                continue;
-            }
             let Some(ti) = self.index_of(pending.carrier_id) else {
                 self.release_pending_at(i);
                 continue;
@@ -749,6 +735,19 @@ impl Battle {
             let cx = self.units[ti].x;
             let cy = self.units[ti].y;
             let dist = chebyshev(self.units[ui].x, self.units[ui].y, cx, cy);
+            let moved = (cx, cy) != (pending.follow_x, pending.follow_y);
+            // Movement runs before boarding. A blocked approach that settled
+            // outside the entry ring is over, but a retrying Move still owns
+            // its seat. A script carrier may have left the old destination.
+            let ended = match self.agents[ui].order {
+                Order::Idle => dist > 1 && !moved,
+                Order::Move { .. } => false,
+                Order::Attack { .. } | Order::Guard { .. } => true,
+            };
+            if ended {
+                self.release_pending_at(i);
+                continue;
+            }
             // FIFO: only the first pending for this carrier may embark.
             let first_for_carrier = !self.transport.pending[..i]
                 .iter()
@@ -759,10 +758,13 @@ impl Battle {
                 self.embark_at(ui, pending.size, pending.carrier_id, true);
                 continue;
             }
-            // Track moving carriers without resetting an identical Move every tick.
-            self.ensure_board_move(ui, cx, cy);
-            self.transport.pending[i].follow_x = cx;
-            self.transport.pending[i].follow_y = cy;
+            // Let a mover finish its local detour. Only an actual carrier
+            // displacement invalidates the movement system's destination.
+            if moved {
+                self.ensure_board_move(ui, cx, cy);
+                self.transport.pending[i].follow_x = cx;
+                self.transport.pending[i].follow_y = cy;
+            }
             i += 1;
         }
     }
@@ -916,11 +918,9 @@ impl Battle {
                 .exit_cell_for_dying(cx, cy, mode)
                 .or_else(|| self.first_free_adjacent_open_for(cx, cy, mode));
             if let Some((x, y)) = land {
-                if self.units.len() < UNIT_CAP {
-                    self.restore_passenger(entry.unit, entry.agent, entry.ability, x, y);
-                    self.transport.riders.retain(|r| r.id != pid);
-                    continue;
-                }
+                self.restore_passenger(entry.unit, entry.agent, entry.ability, x, y);
+                self.transport.riders.retain(|r| r.id != pid);
+                continue;
             }
             self.record_passenger_carrier_loss(pid, carrier);
             self.transport.riders.retain(|r| r.id != pid);
@@ -1048,14 +1048,12 @@ impl Battle {
             // Adjacent board is a real embark (not Full preload).
             self.embark_at(ui, size, target, true);
         } else {
-            let deadline = self.tick.saturating_add(BOARDING_TIMEOUT_TICKS);
             self.transport.pending.push(PendingBoard {
                 passenger_id: id,
                 size,
                 carrier_id: target,
                 capacity,
                 size_limit,
-                deadline,
                 player,
                 origin_x: cx,
                 origin_y: cy,
@@ -1263,9 +1261,6 @@ impl Battle {
     /// Restore one limbo passenger of `carrier` onto a caller-validated empty cell.
     /// LIFO (last boarded first), matching vehicle unload / building evacuate.
     pub(super) fn exit_passenger(&mut self, carrier: u32, x: i32, y: i32) -> bool {
-        if self.units.len() >= UNIT_CAP {
-            return false;
-        }
         let Some(ci) = self
             .transport
             .cargo
@@ -1395,7 +1390,7 @@ impl Battle {
                 .any(|e| e.carrier_id == g.carrier_id);
             if g.occupied != occupied {
                 g.occupied = occupied;
-                g.applied = u8::MAX;
+                g.applied = None;
                 dirty.push(g.carrier_id);
             }
         }
@@ -1432,8 +1427,7 @@ impl Battle {
             return;
         }
         let idx = usize::from(mode).min(modes_len - 1);
-        let already = self.transport.gunners[gi].applied != u8::MAX
-            && usize::from(self.transport.gunners[gi].applied) == idx;
+        let already = self.transport.gunners[gi].applied == Some(idx as u8);
         if already {
             self.transport.gunners[gi].occupied = self
                 .transport
@@ -1444,7 +1438,7 @@ impl Battle {
         }
         let stage = self.transport.gunners[gi].modes[idx].clone();
         apply_gunner_mode(&mut self.agents[ti], &stage);
-        self.transport.gunners[gi].applied = idx as u8;
+        self.transport.gunners[gi].applied = Some(idx as u8);
         self.transport.gunners[gi].occupied = self
             .transport
             .cargo
@@ -1913,24 +1907,106 @@ mod tests {
     }
 
     #[test]
-    fn boarding_timeout_cancels_pending() {
+    fn boarding_does_not_expire_on_long_routes_or_in_the_adjacent_queue() {
         let mut b = Battle::new(
             12,
             2,
             vec![
                 u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+                u(2, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
                 u(3, SIDE_PLAYER, KIND_TANK, 10, 0),
             ],
             open_map(12, 2),
         );
         b.set_campaign(true);
-        assert!(b.board(&[(1, 1)], 3, 4, 1));
-        assert!(b.transport_pending_passenger(1));
-        b.tick = b.tick.saturating_add(BOARDING_TIMEOUT_TICKS);
+        assert!(b.board(&[(1, 1), (2, 1)], 3, 2, 1));
+        let first = b.index_of(1).unwrap();
+        let second = b.index_of(2).unwrap();
+        b.units[second].x = 9;
+        b.agents[second].order = Order::Idle;
+        b.tick += 10_000;
         b.tick_boarding();
+        assert_eq!(b.transport_occupied_size(3), 2);
+        for x in 1..9 {
+            b.units[first].x = x;
+            b.tick += 10_000;
+            b.tick_boarding();
+            assert!(b.transport_pending_passenger(1));
+            assert!(b.transport_pending_passenger(2));
+        }
+        b.units[first].x = 9;
+        b.tick += 10_000;
+        b.tick_boarding();
+        assert!(b.is_carried(1));
+        assert!(b.is_carried(2));
+    }
+
+    #[test]
+    fn far_block_keeps_the_move_and_reservation_until_the_route_reopens() {
+        let mut blocked = open_map(12, 1);
+        blocked[1] = true;
+        let mut b = Battle::new(
+            12,
+            1,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+                u(3, SIDE_PLAYER, KIND_TANK, 10, 0),
+            ],
+            blocked,
+        );
+        b.set_campaign(true);
+        assert!(b.board(&[(1, 1)], 3, 1, 1));
+        b.tick += 10_000;
+        b.resolve_movement();
+        b.tick_boarding();
+        assert!(b.transport_pending_passenger(1));
+        assert_eq!(b.transport_occupied_size(3), 1);
+        b.blocked[1] = false;
+        b.invalidate_path_caches();
+        for _ in 0..100 {
+            b.tick();
+            if b.is_carried(1) {
+                break;
+            }
+        }
+        assert!(b.is_carried(1));
+    }
+
+    #[test]
+    fn settled_move_behind_a_wall_releases_the_seat() {
+        let mut b = Battle::new(
+            3,
+            3,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 1),
+                u(2, SIDE_PLAYER, KIND_INFANTRY, 2, 2),
+                u(3, SIDE_PLAYER, KIND_TANK, 2, 1),
+            ],
+            vec![false, true, false, false, true, false, false, true, false],
+        );
+        b.set_campaign(true);
+        assert!(b.board(&[(1, 1)], 3, 1, 1));
+        assert!(b.transport_pending_passenger(1));
+        assert!(!b.board(&[(2, 1)], 3, 1, 1));
+        // The carrier occupies the requested goal. Movement may first approach
+        // its open neighbour, then settle at the best reachable cell on this
+        // side of the wall. Run the actual stride and boarding phases together.
+        let ui = b.index_of(1).unwrap();
+        for _ in 0..(2 * u32::from(b.unit_move_period(ui)) + 3) {
+            b.tick();
+            assert!(!b.is_carried(1));
+            assert_eq!(b.units[b.index_of(1).unwrap()].x, 0);
+            if b.order_idle(1) {
+                break;
+            }
+            assert!(b.transport_pending_passenger(1));
+            assert_eq!(b.transport_occupied_size(3), 1);
+        }
+        assert!(b.order_idle(1), "movement must settle on the sealed side");
         assert!(!b.transport_pending_passenger(1));
-        assert!(!b.is_carried(1));
-        assert!(b.index_of(1).is_some());
+        assert_eq!(b.transport_occupied_size(3), 0);
+        assert!(b.board(&[(2, 1)], 3, 1, 1));
+        assert!(b.is_carried(2));
     }
 
     #[test]
@@ -2513,9 +2589,12 @@ mod tests {
         // Script force-load may reserve while the host is mid-stride / pathing.
         assert!(b.scenario_board_one(SIDE_PLAYER, 1, 1, 3, 4, 1));
         assert!(b.scenario_pending(1));
-        // Carrier cell change must not revoke script approach.
+        // The passenger settled at the last destination as the carrier moved.
+        let pi = b.index_of(1).unwrap();
+        b.agents[pi].order = Order::Idle;
         b.units[ti].x = 9;
         b.tick_boarding();
+        assert_eq!(b.agents[pi].order, Order::Move { x: 9, y: 0 });
         assert!(
             b.scenario_pending(1),
             "script pending survives carrier motion"
@@ -2802,6 +2881,39 @@ mod tests {
             verses: [1000; 11],
         };
         (primary, secondary, Ballistics::default(), Ballistics::default())
+    }
+
+    #[test]
+    fn gunner_accepts_seventeen_weapons_and_the_last_addressable_mode() {
+        for mode in [16, u8::MAX] {
+            let mut b = Battle::new(
+                5,
+                4,
+                vec![u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1), u(3, SIDE_PLAYER, KIND_TANK, 1, 2)],
+                open_map(5, 4),
+            );
+            b.set_campaign(true);
+            let mut modes = vec![gun_mode(10, 5, 8); usize::from(mode) + 1];
+            modes[usize::from(mode)] = gun_mode(42, 6, 10);
+            assert!(b.configure(3, super::super::UnitSpec {
+                max_hp: 300,
+                targets: super::super::TARGETS_ALL,
+                range_256: 5 * 256,
+                damage: 10,
+                rof: 8,
+                speed: 4,
+                armor: 0,
+                verses: [1000; 11],
+                secondary: Some(modes[0].1),
+            }));
+            assert!(b.configure_gunner(3, &modes));
+            assert!(b.configure_rider(1, mode, -1, true, true));
+            assert!(b.board(&[(1, 1)], 3, 1, 1));
+            assert_eq!(b.transport.gunners[0].applied, Some(mode));
+            assert_eq!(b.agents[b.index_of(3).unwrap()].spec.as_ref().unwrap().damage, 42);
+            assert!(b.unload_all(3));
+            assert_eq!(b.transport.gunners[0].applied, Some(0));
+        }
     }
 
     #[test]

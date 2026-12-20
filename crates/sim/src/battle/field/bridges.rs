@@ -4,13 +4,11 @@
 //! Terrain decks sync through [`Battle::set_terrain_bridge`] /
 //! [`Battle::destroy_terrain_bridge`].
 
-use alloc::vec::Vec;
+use alloc::{collections::BTreeMap, vec::Vec};
 
 use super::super::{Battle, FLAG_ON_BRIDGE, KIND_BASE, MOBILITY_LAND};
 use crate::map::terrain::{BridgeDeck, LandKind};
 
-/// Soft cap on simultaneous bridge pieces.
-const MAX_PIECES: usize = 1024;
 
 /// Overlay id ranges (classic RA2/YR Theater).
 pub mod overlay_ids {
@@ -91,6 +89,8 @@ pub struct BridgeSpec {
 #[derive(Default)]
 pub(super) struct Bridges {
     pieces: Vec<BridgePiece>,
+    /// Keep the slot across damage and repair so links stay representable.
+    slots: BTreeMap<(i16, i16), u16>,
     /// Scratch tile list for repair / damage walks.
     scratch: Vec<(i16, i16)>,
     /// Pending image refresh indices (sorted unique).
@@ -100,6 +100,7 @@ pub(super) struct Bridges {
 impl Bridges {
     pub(super) fn clear(&mut self) {
         self.pieces.clear();
+        self.slots.clear();
         self.scratch.clear();
         self.dirty.clear();
     }
@@ -109,9 +110,9 @@ impl Bridges {
     }
 
     pub(super) fn piece_at(&self, x: i32, y: i32) -> Option<usize> {
-        self.pieces
-            .iter()
-            .position(|p| i32::from(p.x) == x && i32::from(p.y) == y && p.hp > 0)
+        let key = (i16::try_from(x).ok()?, i16::try_from(y).ok()?);
+        let i = usize::from(*self.slots.get(&key)?);
+        self.pieces[i].alive().then_some(i)
     }
 
     /// Insert / replace a piece at `(x,y)`. Relinks axis neighbours.
@@ -123,7 +124,7 @@ impl Bridges {
         max_hp: u16,
         high: bool,
     ) -> Option<usize> {
-        if max_hp == 0 || self.pieces.len() >= MAX_PIECES {
+        if max_hp == 0 {
             return None;
         }
         if x < i32::from(i16::MIN) || x > i32::from(i16::MAX) {
@@ -146,8 +147,12 @@ impl Bridges {
             self.mark_dirty(i as u16);
             return Some(i);
         }
-        let idx = self.pieces.len();
-        self.pieces.push(BridgePiece {
+        let idx = self.slots.get(&(sx, sy)).map_or(self.pieces.len(), |&i| usize::from(i));
+        // The public neighbour links use u16::MAX as the missing-piece sentinel.
+        if idx >= usize::from(u16::MAX) {
+            return None;
+        }
+        let piece = BridgePiece {
             x: sx,
             y: sy,
             overlay_id,
@@ -160,7 +165,13 @@ impl Bridges {
             head: BridgeHead::None,
             prev: u16::MAX,
             next: u16::MAX,
-        });
+        };
+        if idx == self.pieces.len() {
+            self.pieces.push(piece);
+            self.slots.insert((sx, sy), idx as u16);
+        } else {
+            self.pieces[idx] = piece;
+        }
         self.relink(idx);
         self.mark_dirty(idx as u16);
         Some(idx)
@@ -478,11 +489,7 @@ impl Bridges {
         for _ in 1..len {
             x = x.saturating_add(dir_x);
             y = y.saturating_add(dir_y);
-            let occupied = self
-                .pieces
-                .iter()
-                .any(|p| p.x == x && p.y == y && p.hp > 0);
-            if !occupied {
+            if self.piece_at(i32::from(x), i32::from(y)).is_none() {
                 out.push((x, y));
             }
         }
@@ -885,4 +892,27 @@ fn high_bridge_overlay(kind: BridgeKind, x_axis: bool) -> u16 {
         BridgeKind::Wood => overlay_ids::HIGH_WOOD_MIN,
     };
     base + if x_axis { 0 } else { 1 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn large_bridge_sets_reuse_slots_after_damage_and_reset() {
+        let mut bridges = Bridges::default();
+        let wood = overlay_ids::LOW_WOOD_MIN;
+        for i in 0..1152 {
+            assert_eq!(bridges.upsert(i * 3, 0, wood, 50, false), Some(i as usize));
+        }
+        for _ in 0..4 {
+            assert!(bridges.destroy_piece(1030));
+            assert_eq!(bridges.piece_at(3090, 0), None);
+            assert_eq!(bridges.upsert(3090, 0, wood, 50, false), Some(1030));
+            assert_eq!(bridges.pieces().len(), 1152);
+        }
+        bridges.clear();
+        assert_eq!(bridges.piece_at(3090, 0), None);
+        assert_eq!(bridges.upsert(3090, 0, wood, 50, false), Some(0));
+    }
 }

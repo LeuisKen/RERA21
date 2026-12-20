@@ -92,29 +92,22 @@ impl Comparator {
 }
 
 /// One TaskForce member type demand.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct ForceMember {
     pub class: u8,
-    pub count: u16,
+    pub count: u32,
     pub cost: u32,
-    pub type_bytes: [u8; 24],
-    pub type_len: u8,
+    type_name: Option<std::sync::Arc<str>>,
 }
 
 impl ForceMember {
     pub(super) fn with_type(mut self, id: &str) -> Self {
-        let bytes = id.as_bytes();
-        let n = bytes.len().min(self.type_bytes.len());
-        self.type_bytes[..n].copy_from_slice(&bytes[..n]);
-        self.type_len = n as u8;
+        self.type_name = (!id.is_empty()).then(|| id.into());
         self
     }
 
     pub(super) fn type_id(&self) -> Option<&str> {
-        if self.type_len == 0 {
-            return None;
-        }
-        std::str::from_utf8(&self.type_bytes[..self.type_len as usize]).ok()
+        self.type_name.as_deref()
     }
 }
 
@@ -129,8 +122,7 @@ struct TriggerDef {
     /// Ownership / cash comparator operand (when applicable).
     cmp: Option<(Comparator, i32)>,
     /// Object type name for Owns conditions (empty = none).
-    object: [u8; 24],
-    object_len: u8,
+    object: Option<std::sync::Arc<str>>,
     weight_current: i32,
     weight_min: i32,
     weight_max: i32,
@@ -144,7 +136,7 @@ struct TriggerDef {
     /// Primary TaskForce members.
     force: Vec<ForceMember>,
     /// Desired living combat size before attack release (sum of force counts).
-    desired: u16,
+    desired: u32,
 }
 
 impl Default for TriggerDef {
@@ -155,8 +147,7 @@ impl Default for TriggerDef {
             team: 0,
             condition: ConditionKind::None,
             cmp: None,
-            object: [0; 24],
-            object_len: 0,
+            object: None,
             weight_current: 50,
             weight_min: 30,
             weight_max: 70,
@@ -207,7 +198,7 @@ pub(super) struct TriggerObs {
 pub(super) struct TeamPick {
     pub trigger_slot: usize,
     pub base_defense: bool,
-    pub desired: u16,
+    pub desired: u32,
 }
 
 /// Active recruit request remaining counts (per class / type).
@@ -216,11 +207,11 @@ struct ActiveRecruit {
     trigger_slot: usize,
     created_tick: u32,
     base_defense: bool,
-    desired: u16,
+    desired: u32,
     /// Remaining force members to produce.
     force: Vec<ForceMember>,
     /// Produced toward this team (combat mobiles counted for release).
-    produced: u16,
+    produced: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -376,11 +367,11 @@ impl TriggerEngine {
         !self.triggers.is_empty()
     }
 
-    pub(super) fn active_desired(&self) -> Option<u16> {
+    pub(super) fn active_desired(&self) -> Option<u32> {
         self.active.as_ref().map(|a| a.desired)
     }
 
-    pub(super) fn active_produced(&self) -> u16 {
+    pub(super) fn active_produced(&self) -> u32 {
         self.active.as_ref().map(|a| a.produced).unwrap_or(0)
     }
 
@@ -459,7 +450,7 @@ impl TriggerEngine {
         if active.base_defense {
             return false;
         }
-        let desired = u32::from(active.desired).max(1);
+        let desired = active.desired.max(1);
         living_combat >= desired && active.produced >= active.desired
     }
 
@@ -517,13 +508,13 @@ impl TriggerEngine {
             weight_current: 70,
             weight_min: 40,
             weight_max: 100,
-            desired: (DEFAULT_ASSAULT_INF + DEFAULT_ASSAULT_VEH) as u16,
+            desired: DEFAULT_ASSAULT_INF + DEFAULT_ASSAULT_VEH,
             ..TriggerDef::default()
         };
         assault.force.push(
             ForceMember {
                 class: 0,
-                count: DEFAULT_ASSAULT_INF as u16,
+                count: DEFAULT_ASSAULT_INF,
                 cost: inf_cost,
                 ..ForceMember::default()
             }
@@ -532,7 +523,7 @@ impl TriggerEngine {
         assault.force.push(
             ForceMember {
                 class: 1,
-                count: DEFAULT_ASSAULT_VEH as u16,
+                count: DEFAULT_ASSAULT_VEH,
                 cost: veh_cost,
                 ..ForceMember::default()
             }
@@ -587,15 +578,10 @@ impl TriggerEngine {
             enabled: true,
             ..TriggerDef::default()
         };
-        if let Some(obj) = object {
-            let bytes = obj.as_bytes();
-            let n = bytes.len().min(def.object.len());
-            def.object[..n].copy_from_slice(&bytes[..n]);
-            def.object_len = n as u8;
-        }
-        let mut desired = 0u16;
+        def.object = object.map(Into::into);
+        let mut desired = 0u32;
         for m in members {
-            def.force.push(*m);
+            def.force.push(m.clone());
             desired = desired.saturating_add(m.count);
         }
         def.desired = desired.max(1);
@@ -652,11 +638,8 @@ impl TriggerEngine {
                 let Some(techno) = m.index.and_then(|i| rules.get_by_index(i)) else {
                     break;
                 };
-                let Ok(count) = u16::try_from(m.count) else {
-                    break;
-                };
+                let count = m.count;
                 if count == 0
-                    || m.type_id.len() > 24
                     || techno.kind == super::KIND_BUILDING
                     || !rules.available_to_country(techno, country)
                 {
@@ -813,7 +796,7 @@ impl TriggerEngine {
         for (index, member) in force.iter_mut().enumerate() {
             if member.type_id().is_none() {
                 let (inf, veh) = super::army_types(obs.country_side);
-                *member = member.with_type(if index == 0 { inf } else { veh });
+                member.type_name = Some(if index == 0 { inf } else { veh }.into());
             }
         }
         self.active = Some(ActiveRecruit {
@@ -841,23 +824,17 @@ impl TriggerEngine {
         let Some(active) = self.active.as_ref() else {
             return;
         };
-        for i in 0..active.force.len() {
-            let m = active.force[i];
-            if m.count == 0 {
-                continue;
+        for (index, member) in active.force.iter().enumerate() {
+            if member.count > 0 {
+                offer(TeamNeed {
+                    index,
+                    count: i32::try_from(member.count).unwrap_or(i32::MAX),
+                    created_tick: active.created_tick,
+                    class: member.class,
+                    cost: member.cost,
+                    type_name: member.type_name.clone(),
+                });
             }
-            let mut need = TeamNeed {
-                index: i as u16,
-                count: i32::from(m.count),
-                created_tick: active.created_tick,
-                class: m.class,
-                cost: m.cost,
-                ..TeamNeed::default()
-            };
-            if let Some(tid) = m.type_id() {
-                need = need.with_type_id(tid);
-            }
-            offer(need);
         }
     }
 
@@ -1182,6 +1159,22 @@ mod tests {
     }
 
     #[test]
+    fn large_recruitment_counts_stay_compact_and_debit_once() {
+        let mut engine = TriggerEngine::new(1);
+        let member = ForceMember { count: 70_000, cost: 100, ..ForceMember::default() }
+            .with_type("E1");
+        assert!(engine.push_member_trigger(
+            ConditionKind::None, None, None, 50, 10, 100, 0, false, (true, true, true), &[member],
+        ));
+        let pick = engine.tick(0, 2, TriggerObs::default(), true, 1).unwrap();
+        assert_eq!(pick.desired, 70_000);
+        engine.note_mobile_exit("E1", false);
+        let mut remaining = Vec::new();
+        engine.emit_needs(&mut |need| remaining.push(need.count));
+        assert_eq!(remaining, [69_999]);
+    }
+
+    #[test]
     fn recruitment_matches_exact_types_and_consumes_duplicate_rows_once() {
         let mut eng = TriggerEngine::new(1);
         let infantry = ForceMember {
@@ -1199,7 +1192,7 @@ mod tests {
             0,
             false,
             (true, true, true),
-            &[infantry, infantry.with_type("B"), infantry.with_type("E1")],
+            &[infantry.clone(), infantry.clone().with_type("B"), infantry.with_type("E1")],
         ));
         assert!(eng.tick(0, 2, TriggerObs::default(), true, 1).is_some());
         eng.note_mobile_exit("B", true);

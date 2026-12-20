@@ -18,7 +18,6 @@ use crate::mission::{BaseNode, Mission, UnitProdJob};
 const KIND_BUILDING: u8 = 2;
 const FACTORY_BUILDING: &str = "BuildingType";
 const RETRY_TICKS: u32 = 15;
-const MAX_RECRUIT_JOBS: usize = 64;
 
 /// Advance enabled non-player base plans once per tick (including tick 0).
 pub(super) fn update(
@@ -317,13 +316,10 @@ fn enqueue_recruit_needs(
                 .recruit_jobs
                 .iter()
                 .filter(|j| j.type_idx == type_idx && j.owner.eq_ignore_ascii_case(owner))
-                .count() as u16
+                .count()
         };
-        let missing = count.saturating_sub(queued);
+        let missing = usize::from(count).saturating_sub(queued);
         for _ in 0..missing {
-            if mission.recruit_jobs.len() >= MAX_RECRUIT_JOBS {
-                return;
-            }
             let Some(plan_i) = ({
                 let Some(owner) = mission.recruit_house_for_slot(house_slot) else {
                     break;

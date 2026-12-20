@@ -44,16 +44,10 @@ use rera21_sim::battle::{
 /// Ordered INI sections: section name → `(key, value)` entries.
 pub type Sections = BTreeMap<String, Vec<(String, String)>>;
 
-const MAX_TECHNOS: usize = 8_192;
+const MAX_TECHNOS: usize = u16::MAX as usize;
 pub(super) const MAX_NAME: usize = 256;
 const MAX_VALUE: usize = 4_096;
-const MAX_LIST: usize = 64;
-const MAX_VERSES: usize = 32;
-const MAX_SIGHT: u16 = 11;
-const MAX_SPIN_STAGES: usize = 8;
-pub(super) const MAX_BURST: u8 = 8;
 const MAX_BURST_DELAYS: usize = 7;
-const MAX_OCCUPANTS: u8 = 32;
 const DEFAULT_CONDITION_RED: u8 = 25;
 const DEFAULT_OCCUPY_RANGE_CELLS: i32 = 5;
 const VERSE_SLOTS: usize = 11;
@@ -63,7 +57,6 @@ const DEFAULT_OVERLOAD_DAMAGE: [u16; 4] = [0, 50, 100, 500];
 const DEFAULT_OVERLOAD_FRAMES: [u16; 4] = [30, 60, 60, 60];
 const DEFAULT_QUEUE_CAPACITY: usize = 30;
 const MIN_FOUNDATION: i32 = 1;
-const MAX_FOUNDATION: i32 = 12;
 /// Number of empty cells permitted between foundations when Adjacent is omitted.
 pub const DEFAULT_ADJACENT: i32 = 3;
 const DEFAULT_ORE_VALUE: u32 = 25;
@@ -98,7 +91,7 @@ pub struct Rules {
     by_id: BTreeMap<String, Techno>,
     /// CombatDamage Overload*= tables (Mastermind).
     pub overload: Overload,
-    /// Infantry/vehicle queue slots: General.MaximumQueuedObjects + 1 (default 30, clamp 1..=64).
+    /// Infantry/vehicle queue slots: General.MaximumQueuedObjects + 1 (default 30).
     pub queue_capacity: usize,
     /// Non-flying VehicleTypes miners with valid Storage (lowercased id).
     miners: BTreeMap<String, MinerProfile>,
@@ -234,9 +227,9 @@ pub struct MpDialog {
     pub money: u32,
     pub max_money: u32,
     pub money_increment: u32,
-    pub min_unit_count: u8,
-    pub unit_count: u8,
-    pub max_unit_count: u8,
+    pub min_unit_count: u32,
+    pub unit_count: u32,
+    pub max_unit_count: u32,
     pub crates: bool,
     pub game_speed: u8,
     pub mcv_redeploys: bool,
@@ -250,6 +243,13 @@ pub struct MpDialog {
     pub bridge_destruction: bool,
     pub multi_engineer: bool,
     pub tiberium_grows: bool,
+}
+
+impl MpDialog {
+    /// Read lobby defaults without constructing the full technology catalog.
+    pub fn from_sections(sections: &Sections) -> Self {
+        parse_mp_dialog(&SectionIndex::build(sections))
+    }
 }
 
 impl Default for MpDialog {
@@ -700,6 +700,8 @@ pub struct MinerProfile {
 #[derive(Debug, Clone)]
 pub struct Techno {
     pub id: String,
+    /// Unit delays following the inline entries shared by both weapons.
+    pub burst_tail: Box<[u8]>,
     /// Stable index within one `Rules` instance (lowercased id order); set in `Rules::new`.
     pub index: u16,
     pub kind: u8,
@@ -723,11 +725,11 @@ pub struct Techno {
     pub build_cat: String,
     pub deploys_into: String,
     pub undeploys_into: String,
-    /// Transport capacity (Passengers). Default 0; clamped to 0..=64.
+    /// Transport capacity (Passengers). Default 0; stored as a byte.
     pub passengers: u8,
-    /// Passenger footprint (Size). Default 1; clamped to 1..=64.
+    /// Passenger footprint (Size). Default 1; positive byte.
     pub size: u8,
-    /// Max passenger Size accepted (SizeLimit). Default 1; clamped to 1..=64.
+    /// Max passenger Size accepted (SizeLimit). Default 1; positive byte.
     pub size_limit: u8,
     /// Open-topped cargo fire (OpenTopped). Default false.
     pub open_topped: bool,
@@ -764,7 +766,7 @@ pub struct Techno {
     pub guard_range: u16,
     /// True when CanPassiveAquire/Acquire is explicitly no — skip automatic new targets.
     pub no_passive: bool,
-    /// Building footprint from rules `Foundation=WxH` (each axis 1..=12). Units ignore.
+    /// Building footprint from rules `Foundation=WxH`. Units ignore.
     pub foundation: Option<(i32, i32)>,
     /// Water-bound structure: explicit `WaterBound` wins; else building && `Naval=yes`.
     pub water_bound: bool,
@@ -820,10 +822,10 @@ pub struct WingRules {
     /// Bit0 = primary, bit1 = secondary (after weapon_pair promotion).
     pub slots: u8,
     pub aircraft: String,
-    /// Host `SpawnsNumber`: hangar berths (craft slots), clamped 1..=8.
-    pub count: u8,
-    /// Aircraft-section `Ammo`: bombs each craft may drop, clamped 1..=8 (default 1).
-    pub ammo: u8,
+    /// Host hangar berths from SpawnsNumber.
+    pub count: u16,
+    /// Bombs per craft from Ammo (default 1).
+    pub ammo: u16,
     pub reload: u16,
     pub regen: u16,
 }
@@ -939,7 +941,7 @@ fn parse_techno(lookup: &SectionIndex<'_>, id: String, kind: u8, from_aircraft: 
     let sight = if needs_engineer {
         6
     } else {
-        sight_raw.clamp(0, i64::from(MAX_SIGHT)) as u16
+        sight_raw.clamp(0, i64::from(u16::MAX)) as u16
     };
     let cost = parse_u32_clamped(lookup.value(section, "Cost").unwrap_or("")).unwrap_or(0);
     let power = parse_i32_floor(lookup.value(section, "Power").unwrap_or("")).unwrap_or(0);
@@ -996,9 +998,9 @@ fn parse_techno(lookup: &SectionIndex<'_>, id: String, kind: u8, from_aircraft: 
     let build_cat = clamp_name(lookup.value(section, "BuildCat").unwrap_or("").trim());
     let deploys_into = clamp_name(lookup.value(section, "DeploysInto").unwrap_or("").trim());
     let undeploys_into = clamp_name(lookup.value(section, "UndeploysInto").unwrap_or("").trim());
-    let passengers = parse_u8_range(lookup.value(section, "Passengers").unwrap_or(""), 0, 0, 64);
-    let size = parse_u8_range(lookup.value(section, "Size").unwrap_or(""), 1, 1, 64);
-    let size_limit = parse_u8_range(lookup.value(section, "SizeLimit").unwrap_or(""), 1, 1, 64);
+    let passengers = parse_u8_range(lookup.value(section, "Passengers").unwrap_or(""), 0, 0, u8::MAX);
+    let size = parse_u8_range(lookup.value(section, "Size").unwrap_or(""), 1, 1, u8::MAX);
+    let size_limit = parse_u8_range(lookup.value(section, "SizeLimit").unwrap_or(""), 1, 1, u8::MAX);
     let open_topped = parse_bool(lookup.value(section, "OpenTopped").unwrap_or(""), false);
     let brace = parse_brace(
         lookup,
@@ -1044,6 +1046,11 @@ fn parse_techno(lookup: &SectionIndex<'_>, id: String, kind: u8, from_aircraft: 
     let body_turn = parse_body_turn_step32(lookup, section, kind, from_aircraft);
 
     Techno {
+        burst_tail: split_list(lookup.value(section, "BurstDelay").unwrap_or(""))
+            .skip(MAX_BURST_DELAYS)
+            .take(usize::from(u8::MAX) - 1 - MAX_BURST_DELAYS)
+            .map(|part| parse_u8_range(part, 0, 0, u8::MAX))
+            .collect(),
         id,
         index: 0,
         kind,
@@ -1237,7 +1244,7 @@ fn parse_quarters(
 ) -> Quarters {
     let mut quarters = Quarters::default();
 
-    // Buildings: CanBeOccupied + MaxNumberOccupants in 1..=32.
+    // Buildings: CanBeOccupied + MaxNumberOccupants in 1..=255.
     if kind == 2 {
         let can_be_occupied =
             parse_bool(lookup.value(section, "CanBeOccupied").unwrap_or(""), false);
@@ -1245,7 +1252,7 @@ fn parse_quarters(
             let max = parse_number(lookup.value(section, "MaxNumberOccupants").unwrap_or(""))
                 .map(|n| n.trunc() as i64)
                 .unwrap_or(0);
-            if (1..=i64::from(MAX_OCCUPANTS)).contains(&max) {
+            if (1..=i64::from(u8::MAX)).contains(&max) {
                 quarters.capacity = max as u8;
                 // Missing CanOccupyFire → RA2-compatible allow fire.
                 quarters.can_fire = match lookup.value(section, "CanOccupyFire") {
@@ -1358,12 +1365,12 @@ fn parse_spin(
     let weapon_count = parse_number(lookup.value(section, "WeaponCount").unwrap_or(""))
         .map(|n| n.trunc() as i64)
         .unwrap_or(0)
-        .clamp(0, 16) as usize;
+        .clamp(0, i64::from(u8::MAX)) as usize;
     let stage_cap = parse_number(lookup.value(section, "WeaponStages").unwrap_or(""))
         .map(|n| n.trunc() as i64)
         .unwrap_or(1)
-        .clamp(0, i64::from(MAX_SPIN_STAGES as u32)) as usize;
-    let n = (weapon_count / 2).min(stage_cap).min(MAX_SPIN_STAGES);
+        .clamp(0, i64::from(u8::MAX)) as usize;
+    let n = (weapon_count / 2).min(stage_cap);
     if n < 2 {
         return None;
     }
@@ -1486,7 +1493,7 @@ fn parse_special(lookup: &SectionIndex<'_>, section: &str) -> Special {
         return special;
     }
     let damage = parse_i32_floor(lookup.value(&weapon, "Damage").unwrap_or("")).unwrap_or(0);
-    special.capacity = damage.clamp(1, 64) as u8;
+    special.capacity = damage.clamp(1, i32::from(u8::MAX)) as u8;
     special.infinite = parse_bool(
         lookup.value(&weapon, "InfiniteMindControl").unwrap_or(""),
         false,
@@ -1575,9 +1582,6 @@ fn parse_powerups(lookup: &SectionIndex<'_>) -> (Vec<PowerupWeight>, String) {
                 icbm = name;
             }
         }
-        if out.len() >= 32 {
-            continue;
-        }
         out.push(PowerupWeight {
             kind,
             shares,
@@ -1656,20 +1660,14 @@ fn parse_powerup_data(raw: &str) -> i32 {
 fn parse_mp_dialog(lookup: &SectionIndex<'_>) -> MpDialog {
     let mut m = MpDialog::default();
     let section = "MultiplayerDialogSettings";
-    m.min_money = trunc_u32_money(lookup.value(section, "MinMoney").unwrap_or(""), m.min_money);
-    m.money = trunc_u32_money(lookup.value(section, "Money").unwrap_or(""), m.money);
-    m.max_money = trunc_u32_money(lookup.value(section, "MaxMoney").unwrap_or(""), m.max_money);
+    m.min_money = trunc_u32(lookup.value(section, "MinMoney").unwrap_or(""), m.min_money);
+    m.money = trunc_u32(lookup.value(section, "Money").unwrap_or(""), m.money);
+    m.max_money = trunc_u32(lookup.value(section, "MaxMoney").unwrap_or(""), m.max_money);
     m.money_increment =
-        trunc_u32_money(lookup.value(section, "MoneyIncrement").unwrap_or(""), m.money_increment);
-    m.min_unit_count = parse_u16_clamped(lookup.value(section, "MinUnitCount").unwrap_or(""))
-        .unwrap_or(u16::from(m.min_unit_count))
-        .min(255) as u8;
-    m.unit_count = parse_u16_clamped(lookup.value(section, "UnitCount").unwrap_or(""))
-        .unwrap_or(u16::from(m.unit_count))
-        .min(255) as u8;
-    m.max_unit_count = parse_u16_clamped(lookup.value(section, "MaxUnitCount").unwrap_or(""))
-        .unwrap_or(u16::from(m.max_unit_count))
-        .min(255) as u8;
+        trunc_u32(lookup.value(section, "MoneyIncrement").unwrap_or(""), m.money_increment);
+    m.min_unit_count = trunc_u32(lookup.value(section, "MinUnitCount").unwrap_or(""), m.min_unit_count);
+    m.unit_count = trunc_u32(lookup.value(section, "UnitCount").unwrap_or(""), m.unit_count);
+    m.max_unit_count = trunc_u32(lookup.value(section, "MaxUnitCount").unwrap_or(""), m.max_unit_count);
     m.crates = parse_bool(lookup.value(section, "Crates").unwrap_or(""), m.crates);
     m.game_speed = parse_u16_clamped(lookup.value(section, "GameSpeed").unwrap_or(""))
         .unwrap_or(u16::from(m.game_speed))
@@ -1710,11 +1708,11 @@ fn parse_mp_dialog(lookup: &SectionIndex<'_>) -> MpDialog {
     m
 }
 
-fn trunc_u32_money(raw: &str, default: u32) -> u32 {
+fn trunc_u32(raw: &str, default: u32) -> u32 {
     match parse_number(raw) {
         Some(n) if n.is_finite() && n >= 0.0 => {
             let v = n.trunc() as i64;
-            v.clamp(0, 100_000) as u32
+            v.clamp(0, i64::from(u32::MAX)) as u32
         }
         _ => default,
     }
@@ -2045,9 +2043,6 @@ fn safe_shp_basename(raw: &str) -> Option<&str> {
 pub(super) fn parse_verses(raw: &str) -> Vec<i32> {
     let mut out = Vec::new();
     for part in split_list(raw) {
-        if out.len() >= MAX_VERSES {
-            break;
-        }
         if let Some(v) = parse_millipercent(part) {
             out.push(v);
         }
@@ -2058,9 +2053,6 @@ pub(super) fn parse_verses(raw: &str) -> Vec<i32> {
 pub(super) fn parse_list(raw: &str) -> Vec<String> {
     let mut out = Vec::new();
     for part in split_list(raw) {
-        if out.len() >= MAX_LIST {
-            break;
-        }
         let item = clamp_name(part);
         if !item.is_empty() {
             out.push(item);
@@ -2084,7 +2076,7 @@ fn parse_dock_allows(
         if names.is_empty() {
             continue;
         }
-        let mut indices = Vec::with_capacity(names.len().min(MAX_LIST));
+        let mut indices = Vec::with_capacity(names.len());
         for name in names {
             let Some(target) = map_get_normalized(by_id, &name) else {
                 continue;
@@ -2188,20 +2180,25 @@ fn parse_can_c4(lookup: &SectionIndex<'_>, section: &str, kind: u8) -> bool {
     parse_bool(lookup.value(section, "CanC4").unwrap_or(""), true)
 }
 
-/// Buildings only: `Foundation=WxH` with each axis in 1..=12. Units / malformed → None.
+/// Buildings only: `Foundation=WxH` within map dimension bounds. Units / malformed → None.
 fn parse_foundation(raw: &str, kind: u8) -> Option<(i32, i32)> {
     if kind != 2 {
         return None;
     }
-    let lower = raw.trim().to_ascii_lowercase();
-    if lower.is_empty() || lower.len() > MAX_VALUE {
+    parse_foundation_size(raw)
+}
+
+/// Read rectangular cell dimensions consistently for rules, art and map objects.
+pub fn parse_foundation_size(raw: &str) -> Option<(i32, i32)> {
+    let text = raw.trim();
+    if text.len() > MAX_VALUE {
         return None;
     }
-    let (left, right) = lower.split_once('x')?;
+    let (left, right) = text.split_once(['x', 'X'])?;
     let w: i32 = left.trim().parse().ok()?;
     let h: i32 = right.trim().parse().ok()?;
-    if !(MIN_FOUNDATION..=MAX_FOUNDATION).contains(&w)
-        || !(MIN_FOUNDATION..=MAX_FOUNDATION).contains(&h)
+    if !(MIN_FOUNDATION..=crate::battle::MAX_MAP_AXIS).contains(&w)
+        || !(MIN_FOUNDATION..=crate::battle::MAX_MAP_AXIS).contains(&h)
     {
         return None;
     }
@@ -3222,9 +3219,9 @@ mod tests {
         assert!(apc.open_topped);
 
         let huge = rules.get("HUGE").unwrap();
-        assert_eq!(huge.passengers, 64);
-        assert_eq!(huge.size, 64);
-        assert_eq!(huge.size_limit, 64);
+        assert_eq!(huge.passengers, u8::MAX);
+        assert_eq!(huge.size, 100);
+        assert_eq!(huge.size_limit, 80);
         assert!(huge.open_topped);
 
         // Size / SizeLimit floor at 1; Passengers may be 0.
@@ -3301,8 +3298,8 @@ mod tests {
     #[test]
     fn clamps_malicious_values_and_skips_blank_types() {
         let huge = "X".repeat(MAX_NAME + 50);
-        let owners = format!("{}B", "A,".repeat(MAX_LIST + 5));
-        let verses = std::iter::repeat_n("50%,", MAX_VERSES + 5).collect::<String>();
+        let owners = format!("{}B", "A,".repeat(69));
+        let verses = std::iter::repeat_n("50%,", 37).collect::<String>();
         let ini = sections(&[
             (
                 "VehicleTypes",
@@ -3335,16 +3332,27 @@ mod tests {
         let tank = rules.get("TANK").unwrap();
         assert_eq!(tank.strength, i32::MAX);
         assert_eq!(tank.speed, 0);
-        assert_eq!(tank.sight, MAX_SIGHT);
+        assert_eq!(tank.sight, 100);
         assert_eq!(tank.cost, 0);
-        assert!(tank.owner.len() <= MAX_LIST);
+        assert_eq!(tank.owner.len(), 70);
+        assert_eq!(tank.owner.last().unwrap(), "B");
         let gun = tank.primary.as_ref().unwrap();
         assert_eq!(gun.damage, 0);
         assert_eq!(gun.rof, u16::MAX);
-        assert!(gun.verses.len() <= MAX_VERSES);
+        assert_eq!(gun.verses.len(), 37);
         assert!(gun.verses.iter().all(|&v| v == 500));
         assert!(rules.get(&huge).is_none());
         assert_eq!(rules.get("TANK").map(|t| t.id.as_str()), Some("TANK"));
+    }
+
+    #[test]
+    fn dialog_reads_full_opening_count() {
+        let raw = sections(&[("MultiplayerDialogSettings", &[
+            ("MinUnitCount", "12"), ("UnitCount", "300"), ("MaxUnitCount", "512"),
+        ])]);
+        let mp = MpDialog::from_sections(&raw);
+        assert_eq!((mp.min_unit_count, mp.unit_count, mp.max_unit_count), (12, 300, 512));
+        assert_eq!(mp, Rules::new(&raw).mp);
     }
 
     #[test]
@@ -3441,7 +3449,7 @@ mod tests {
                 &[("MaximumQueuedObjects", "100")]
             )]))
             .queue_capacity,
-            64
+            101
         );
         assert_eq!(
             Rules::new(&sections(&[("General", &[("MaximumQueuedObjects", "-1")])])).queue_capacity,
@@ -3972,10 +3980,10 @@ mod tests {
         assert!(eng.special.engineer);
         assert_eq!(eng.special.capacity, 0);
 
-        // Damage 0 → clamp to 1; oversized → 64; bad InfiniteMindControl → false.
+        // Damage 0 → clamp to 1; oversized → byte maximum; bad InfiniteMindControl → false.
         assert_eq!(rules.get("WEAK").unwrap().special.capacity, 1);
         let strong = rules.get("STRONG").unwrap();
-        assert_eq!(strong.special.capacity, 64);
+        assert_eq!(strong.special.capacity, u8::MAX);
         assert!(!strong.special.infinite);
 
         let gap = rules.get("GAGAP").unwrap();
@@ -4431,7 +4439,8 @@ mod tests {
         assert_eq!(secondary.ballistics.burst_delays, [3, 7, 9, 0, 0, 0, 0]);
 
         let clamp = rules.get("CLAMP").unwrap().primary.as_ref().unwrap();
-        assert_eq!(clamp.ballistics.burst, 8);
+        assert_eq!(clamp.ballistics.burst, 99);
+        assert_eq!(&*rules.get("CLAMP").unwrap().burst_tail, &[8, 9]);
         assert_eq!(clamp.ballistics.burst_delays, [1, 2, 3, 4, 5, 6, 7]);
 
         let bare = rules.get("BARE").unwrap().primary.as_ref().unwrap();
@@ -4806,7 +4815,7 @@ mod tests {
     }
 
     #[test]
-    fn gattling_stage_cap_eight_and_rate_defaults() {
+    fn gattling_extra_stages_and_rate_defaults() {
         let ini = sections(&[
             ("VehicleTypes", &[("0", "OCTO")]),
             (
@@ -4833,6 +4842,8 @@ mod tests {
                     ("Weapon14", "W14"),
                     ("Weapon15", "W15"),
                     ("Weapon16", "W16"),
+                    ("Weapon17", "W1"),
+                    ("Weapon18", "W2"),
                     ("Stage1", "10"),
                     ("Stage2", "20"),
                     ("Stage3", "30"),
@@ -4992,8 +5003,9 @@ mod tests {
         ]);
         let rules = Rules::new(&ini);
         let octo = rules.get("OCTO").unwrap();
-        let spin = octo.spin.as_ref().expect("8-stage spin");
-        assert_eq!(spin.stages.len(), 8);
+        let spin = octo.spin.as_ref().expect("9-stage spin");
+        assert_eq!(spin.stages.len(), 9);
+        assert_eq!(spin.stages[8].2.damage, 2);
         assert_eq!(spin.stages[7].0, 80);
         assert_eq!(spin.stages[7].1.damage, 15);
         assert_eq!(spin.stages[7].2.damage, 16);
@@ -5616,7 +5628,7 @@ mod tests {
         assert_eq!(rules.get("SPACED").unwrap().foundation, Some((4, 3)));
         assert_eq!(rules.get("UPPER").unwrap().foundation, Some((2, 2)));
         assert_eq!(rules.get("ZERO").unwrap().foundation, None);
-        assert_eq!(rules.get("OVER").unwrap().foundation, None);
+        assert_eq!(rules.get("OVER").unwrap().foundation, Some((13, 2)));
         assert_eq!(rules.get("BAD").unwrap().foundation, None);
         assert_eq!(rules.get("MISSING").unwrap().foundation, None);
         // Infantry / vehicles ignore Foundation even when present.

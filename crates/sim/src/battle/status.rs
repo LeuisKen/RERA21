@@ -250,10 +250,10 @@ impl Battle {
     }
 
     pub fn is_berserk(&self, id: u32) -> bool {
-        self.control.status
-            .berserk
-            .iter()
-            .any(|e| e.id == id && e.ticks_left > 0)
+        let entries = &self.control.status.berserk;
+        entries
+            .binary_search_by_key(&id, |e| e.id)
+            .is_ok_and(|i| entries[i].ticks_left > 0)
     }
 
     pub fn is_infested(&self, id: u32) -> bool {
@@ -1549,6 +1549,23 @@ mod tests {
 
     fn open(w: i32, h: i32) -> Vec<bool> {
         vec![false; (w * h) as usize]
+    }
+
+    #[test]
+    fn an_ineligible_member_does_not_block_later_units() {
+        let mut units: Vec<_> = (1..=182)
+            .map(|id| u(id, SIDE_PLAYER, KIND_TANK, (id % 32) as i32, (id / 32) as i32))
+            .collect();
+        units.push(u(183, SIDE_ENEMY, KIND_INFANTRY, 95, 95));
+        let mut b = Battle::new(96, 96, units, open(96, 96));
+        let ids: Vec<_> = (1..=182).collect();
+        assert!(b.status_berserk_start(127, 10));
+        assert_eq!(b.order_move(&ids, 60, 60, false), 181);
+        assert!(!matches!(b.agents[127].order, Order::Move { .. }));
+        assert!(matches!(b.agents[181].order, Order::Move { .. }));
+        assert_eq!(b.order_move(&ids, 62, 62, true), 181);
+        assert_eq!(b.unit_order_depth(128), 0);
+        assert_eq!(b.unit_order_depth(182), 1);
     }
 
     #[test]

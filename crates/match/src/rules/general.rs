@@ -240,7 +240,8 @@ pub struct ParadropGlobals {
     pub yuri: Vec<ParadropEntry>,
     /// Default `PDPLANE` when unset (RA2 executable fallback).
     pub plane: String,
-    pub radius_cells: u16,
+    /// Plane distance to the drop target, in 1/256 cells.
+    pub radius_leptons: u32,
 }
 
 impl Default for ParadropGlobals {
@@ -251,7 +252,7 @@ impl Default for ParadropGlobals {
             sov: Vec::new(),
             yuri: Vec::new(),
             plane: "PDPLANE".to_string(),
-            radius_cells: 0,
+            radius_leptons: 1024,
         }
     }
 }
@@ -628,6 +629,7 @@ impl SkirmishAiRules {
 pub struct General {
     pub skirmish_ai: SkirmishAiRules,
     pub queue_capacity: usize,
+    pub cheer_cooldown: u32,
     pub buildup_ticks: u32,
     pub harvester_too_far: u32,
     pub chrono_harv_too_far: u32,
@@ -685,6 +687,7 @@ impl Default for General {
         Self {
             skirmish_ai: SkirmishAiRules::default(),
             queue_capacity: 30,
+            cheer_cooldown: 300,
             buildup_ticks: 0,
             harvester_too_far: DEFAULT_HARVESTER_TOO_FAR,
             chrono_harv_too_far: DEFAULT_CHRONO_HARV_TOO_FAR,
@@ -739,6 +742,9 @@ impl General {
         let mut g = Self::default();
         g.skirmish_ai = SkirmishAiRules::read(lookup);
         g.queue_capacity = parse_queue_capacity(lookup);
+        if let Some(ticks) = lookup.value("General", "MaximumCheerRate").and_then(super::parse_u32_clamped) {
+            g.cheer_cooldown = ticks;
+        }
         g.buildup_ticks =
             parse_nonneg_minutes_ticks_900(lookup.value("General", "BuildupTime").unwrap_or(""))
                 .unwrap_or(0);
@@ -886,7 +892,7 @@ fn parse_queue_capacity(lookup: &SectionIndex<'_>) -> usize {
             if v < 0 {
                 (DEFAULT_QUEUE_OBJECTS as u64).saturating_add(1) as usize
             } else {
-                (v as u64).saturating_add(1).clamp(1, 64) as usize
+                usize::try_from(v).unwrap_or(usize::MAX).saturating_add(1)
             }
         }
     }
@@ -1027,7 +1033,7 @@ fn parse_veteran(lookup: &SectionIndex<'_>) -> VeteranGlobals {
     v.rof_q16 = parse_q16(lookup.value("General", "VeteranROF").unwrap_or(""), Q16);
     v.cap = parse_u16_clamped(lookup.value("General", "VeteranCap").unwrap_or("2"))
         .unwrap_or(2)
-        .min(8) as u8;
+        .min(u16::from(u8::MAX)) as u8;
     v.initial_veteran =
         parse_bool(lookup.value("General", "InitialVeteran").unwrap_or(""), false);
     v
@@ -1254,8 +1260,9 @@ fn parse_paradrop(lookup: &SectionIndex<'_>) -> ParadropGlobals {
     } else {
         plane
     };
-    p.radius_cells =
-        parse_u16_clamped(lookup.value("General", "ParadropRadius").unwrap_or("")).unwrap_or(0);
+    if let Some(radius) = lookup.value("General", "ParadropRadius").and_then(super::parse_u32_clamped) {
+        p.radius_leptons = radius;
+    }
     p
 }
 
@@ -1644,9 +1651,6 @@ fn parse_u16_list(raw: &str) -> Vec<u16> {
         let trimmed = part.trim();
         if trimmed.is_empty() {
             continue;
-        }
-        if out.len() >= 64 {
-            break;
         }
         if let Some(v) = parse_u16_clamped(trimmed) {
             out.push(v);

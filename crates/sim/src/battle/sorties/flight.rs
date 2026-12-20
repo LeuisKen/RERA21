@@ -6,13 +6,11 @@ use super::super::{Battle, Order, MOBILITY_FLY, maneuvers::Maneuver};
 
 /// Default crash descent length when rules omit a flight level (grid ticks).
 const DEFAULT_CRASH_TICKS: u16 = 30;
-/// Hard cap on crash descent so orphan craft cannot linger indefinitely.
-const MAX_CRASH_TICKS: u16 = 180;
 
 impl Battle {
     /// Bind craft ammo + crashability on a living flyer. Does not change orders.
     /// Missing / dead / non-fly ids return `false`.
-    pub fn configure_craft(&mut self, id: u32, ammo: u8, ammo_max: u8, crashable: bool) -> bool {
+    pub fn configure_craft(&mut self, id: u32, ammo: u16, ammo_max: u16, crashable: bool) -> bool {
         let Some(i) = self.index_of(id) else {
             return false;
         };
@@ -32,7 +30,7 @@ impl Battle {
     }
 
     /// Remaining craft ammo, or `None` when missing / not a craft overlay.
-    pub fn craft_ammo(&self, id: u32) -> Option<u8> {
+    pub fn craft_ammo(&self, id: u32) -> Option<u16> {
         let i = self.index_of(id)?;
         let n = &self.agents[i].naval;
         if n.ammo_max == 0 && n.ammo == 0 && !n.crashable && n.crash_left == 0 {
@@ -42,7 +40,7 @@ impl Battle {
     }
 
     /// Spend up to `n` craft rounds; returns the amount actually spent.
-    pub fn spend_craft_ammo(&mut self, id: u32, n: u8) -> u8 {
+    pub fn spend_craft_ammo(&mut self, id: u32, n: u16) -> u16 {
         let Some(i) = self.index_of(id) else {
             return 0;
         };
@@ -89,7 +87,7 @@ impl Battle {
         let left = if ticks == 0 {
             DEFAULT_CRASH_TICKS
         } else {
-            ticks.min(MAX_CRASH_TICKS)
+            ticks
         };
         self.agents[i].naval.crash_left = left;
         self.agents[i].naval.crashable = true;
@@ -275,9 +273,11 @@ mod tests {
         assert!(b.configure(2, gun()));
         assert!(b.set_mobility(2, MOBILITY_FLY));
         assert!(b.sortie_attack(2, 1, 9));
-        assert!(b.begin_crash(2, 2));
+        assert!(b.begin_crash(2, 241));
         assert!(b.is_crashing(2));
-        b.tick_crashes();
+        for _ in 0..240 {
+            b.tick_crashes();
+        }
         assert!(b.units().iter().any(|x| x.id == 2 && x.hp > 0));
         assert_eq!(b.agents[b.index_of(2).unwrap()].naval.crash_left, 1);
         b.tick_crashes();

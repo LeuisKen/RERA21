@@ -12,6 +12,8 @@ use rera21_assets::map;
 use rera21_assets::pal::{Pcx, parse_csf};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+type MapDialogs = HashMap<String, Vec<(String, String)>>;
+
 const LEFT_W: i32 = 632;
 const TITLE_X: i32 = 280;
 const TITLE_Y: i32 = 32;
@@ -79,6 +81,7 @@ pub struct Catalog {
     pub scroll: i32,
     pub selected: usize,
     pub skirmish: Vec<Entry>,
+    dialogs: MapDialogs,
     pub campaigns: Vec<Entry>,
     pub filtered: Vec<usize>,
     pub candidate_name: String,
@@ -101,7 +104,8 @@ impl Catalog {
     pub fn new(lib: &Library, cfg: &Config) -> Self {
         let profile = cfg.profile.as_str();
         let csf = load_csf(lib, profile);
-        let skirmish = collect_skirmish(lib, profile, &csf);
+        let mut dialogs = MapDialogs::new();
+        let skirmish = collect_skirmish(lib, profile, &csf, &mut dialogs);
         let campaigns = collect_campaign(lib, profile, &csf);
         let (scroll_up, scroll_down, scroll_grip) = load_scroll_chrome(lib);
 
@@ -114,6 +118,7 @@ impl Catalog {
             scroll: 0,
             selected: 0,
             skirmish,
+            dialogs,
             campaigns,
             filtered: Vec::new(),
             candidate_name: String::new(),
@@ -140,6 +145,13 @@ impl Catalog {
         }
         cat.opened = false;
         cat
+    }
+
+    pub(super) fn committed_dialog(&self) -> &[(String, String)] {
+        self.dialogs
+            .get(&self.committed_name)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
     }
 
     /// Leave campaign browse without touching the skirmish committed pick.
@@ -611,7 +623,12 @@ fn promote_default_map(order: &mut [String], profile: &str) {
     }
 }
 
-fn collect_skirmish(lib: &Library, profile: &str, csf: &HashMap<String, String>) -> Vec<Entry> {
+fn collect_skirmish(
+    lib: &Library,
+    profile: &str,
+    csf: &HashMap<String, String>,
+    dialogs: &mut MapDialogs,
+) -> Vec<Entry> {
     let exts = map_exts(profile);
     let mut order: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
@@ -681,7 +698,7 @@ fn collect_skirmish(lib: &Library, profile: &str, csf: &HashMap<String, String>)
         .into_iter()
         .filter_map(|name| {
             let (label, modes, mut players) = meta.remove(&name)?;
-            let (preview, seats) = load_preview(lib, &name);
+            let (preview, seats) = load_preview(lib, &name, Some(&mut *dialogs));
             if seats > 0 {
                 players = seats;
             }
@@ -717,7 +734,7 @@ fn collect_campaign(lib: &Library, profile: &str, csf: &HashMap<String, String>)
             continue;
         }
         let label = campaign_label(&name, profile, csf);
-        let (preview, players) = load_preview(lib, &name);
+        let (preview, players) = load_preview(lib, &name, None);
         out.push(Entry {
             name,
             label,
@@ -730,10 +747,19 @@ fn collect_campaign(lib: &Library, profile: &str, csf: &HashMap<String, String>)
     out
 }
 
-fn load_preview(lib: &Library, name: &str) -> (Option<Image>, usize) {
+fn load_preview(
+    lib: &Library,
+    name: &str,
+    dialogs: Option<&mut MapDialogs>,
+) -> (Option<Image>, usize) {
     let Ok(bytes) = lib.read(name) else {
         return (None, 0);
     };
+    if let Some(dialogs) = dialogs {
+        if let Some(rows) = super::setup::map_dialog(&bytes) {
+            dialogs.insert(name.to_owned(), rows);
+        }
+    }
     let Ok(p) = map::preview(&bytes) else {
         return (None, 0);
     };
@@ -1441,6 +1467,7 @@ mod tests {
             scroll: 0,
             selected: 0,
             skirmish: Vec::new(),
+            dialogs: MapDialogs::new(),
             campaigns: Vec::new(),
             filtered: Vec::new(),
             candidate_name: "maps/alpha.map".into(),

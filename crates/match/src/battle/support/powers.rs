@@ -16,11 +16,6 @@ use super::weather::{LightningEffect, WeatherGlobals};
 use crate::mission::SightEffect;
 use crate::rules::Rules;
 
-/// Concurrent running effects hard cap.
-const MAX_EFFECTS: usize = 32;
-/// Concurrent invulnerability clocks.
-const MAX_SHIELDS: usize = 256;
-
 /// Invulnerability kind (Iron Curtain vs Force Shield).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ShieldKind {
@@ -242,9 +237,6 @@ impl Powers {
             w.until = until;
             return;
         }
-        if self.warped.len() >= MAX_SHIELDS {
-            self.warped.swap_remove(0);
-        }
         self.warped.push(WarpHold { id, until });
     }
 
@@ -270,17 +262,6 @@ impl Powers {
                 s.kind = kind;
             }
             return;
-        }
-        if self.shields.len() >= MAX_SHIELDS {
-            // Drop earliest expiry.
-            if let Some((i, _)) = self
-                .shields
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, s)| s.until)
-            {
-                self.shields.swap_remove(i);
-            }
         }
         self.shields.push(Shield { id, until, kind });
     }
@@ -339,64 +320,42 @@ impl Powers {
         self.dominator_busy = busy;
     }
 
-    pub(super) fn can_add(&self) -> bool {
-        self.active.len() < MAX_EFFECTS
-    }
-
     pub(super) fn add_chrono(&mut self, effect: ChronoEffect) {
-        if self.can_add() {
-            self.active.push(Active::Chrono(effect));
-        }
+        self.active.push(Active::Chrono(effect));
     }
 
     pub(super) fn add_storm(&mut self, effect: LightningEffect, owner_side: u8) {
-        if self.can_add() {
-            self.storm_owner = Some(owner_side);
-            self.active.push(Active::Storm(effect));
-        }
+        self.storm_owner = Some(owner_side);
+        self.active.push(Active::Storm(effect));
     }
 
     pub(super) fn add_nuke(&mut self, effect: NukeEffect) {
-        if self.can_add() {
-            self.active.push(Active::Nuke(effect));
-        }
+        self.active.push(Active::Nuke(effect));
     }
 
     pub(super) fn add_iron(&mut self, effect: IronCurtainEffect) {
-        if self.can_add() {
-            self.active.push(Active::Iron(effect));
-        }
+        self.active.push(Active::Iron(effect));
     }
 
     pub(super) fn add_force_shield(&mut self, effect: ForceShieldEffect) {
-        if self.can_add() {
-            self.active.push(Active::Shield(effect));
-        }
+        self.active.push(Active::Shield(effect));
     }
 
     pub(super) fn add_dominator(&mut self, effect: PsychicDominatorEffect) {
-        if self.can_add() {
-            self.dominator_busy = true;
-            self.active.push(Active::Dominator(effect));
-        }
+        self.dominator_busy = true;
+        self.active.push(Active::Dominator(effect));
     }
 
     pub(super) fn add_mutate(&mut self, effect: GeneticEffect) {
-        if self.can_add() {
-            self.active.push(Active::Mutate(effect));
-        }
+        self.active.push(Active::Mutate(effect));
     }
 
     pub(super) fn add_reveal(&mut self, effect: PsychicRevealEffect) {
-        if self.can_add() {
-            self.active.push(Active::Reveal(effect));
-        }
+        self.active.push(Active::Reveal(effect));
     }
 
     pub(super) fn add_spy(&mut self, effect: SpyPlaneEffect) {
-        if self.can_add() {
-            self.active.push(Active::Spy(effect));
-        }
+        self.active.push(Active::Spy(effect));
     }
 
     /// Advance shields and every running effect. Paradrop flights stay in `flights`.
@@ -533,6 +492,30 @@ mod sky_tests {
     use crate::rules::Rules;
     use rera21_sim::battle::Battle;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn simultaneous_powers_and_protections_keep_early_and_late_targets() {
+        let mut powers = Powers::default();
+        for id in 1..=513 {
+            powers.set_shield(id, 90, 10, ShieldKind::IronCurtain);
+            powers.set_warped(id, 120);
+            powers.add_iron(IronCurtainEffect::new(1, id as i32, 0));
+        }
+        let views = powers.views().unwrap();
+        assert_eq!(views.len(), 513);
+        for id in 1..=513 {
+            assert_eq!(views[id as usize - 1].x, id as i32);
+            assert!(powers.is_shielded(id, 99));
+            assert!(!powers.is_shielded(id, 100));
+            assert!(powers.is_warped(id, 119));
+            assert!(!powers.is_warped(id, 120));
+        }
+        powers.set_shield(1, 1, 10, ShieldKind::ForceShield);
+        assert!(powers.is_shielded(1, 99));
+        powers.clear_warped(1);
+        assert!(powers.allows_hit(1, 100));
+        assert!(!powers.allows_hit(2, 100));
+    }
 
     #[test]
     fn dominator_outranks_manifesting_storm() {

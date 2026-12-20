@@ -439,7 +439,7 @@ impl Battle {
 
         if local {
             // Index unchanged: only vacate the proven old ground cell, then paint the yard.
-            let mark = (ui as u16).saturating_add(1);
+            let mark = (ui as u32).saturating_add(1);
             if let Some(c) = self.cell_index(old_x, old_y) {
                 if self.layer_mark(c, MOBILITY_LAND) == mark {
                     self.set_layer_mark(c, MOBILITY_LAND, 0);
@@ -493,7 +493,7 @@ impl Battle {
         let Some(c) = self.cell_index(old_x, old_y) else {
             return false;
         };
-        let mark = (ui as u16).saturating_add(1);
+        let mark = (ui as u32).saturating_add(1);
         // Exclusive ground ownership; stacked cover cannot be proven safe.
         if self.layer_mark(c, mode) != mark {
             return false;
@@ -559,7 +559,7 @@ impl Battle {
             if u.hp <= 0 {
                 continue;
             }
-            let mark = (i as u16).saturating_add(1);
+            let mark = (i as u32).saturating_add(1);
             if let Some(fp) = self.footprint(u.id) {
                 self.paint_structure_occ(i, u.x, u.y, fp.w, fp.h);
             } else if let Some(c) = self.cell_index(u.x, u.y) {
@@ -581,7 +581,7 @@ impl Battle {
     }
 
     fn paint_structure_occ(&mut self, ui: usize, x: i32, y: i32, w: i32, h: i32) {
-        let mark = (ui as u16).saturating_add(1);
+        let mark = (ui as u32).saturating_add(1);
         let id = self.units.get(ui).map(|u| u.id).unwrap_or(0);
         // Apron only clears the east column when a wider footprint still paints the rest.
         let skip_east = self.has_factory_apron(id) && w > 1;

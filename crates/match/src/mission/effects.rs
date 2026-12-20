@@ -12,7 +12,6 @@ use super::{
     parse_waypoint_number,
 };
 
-const MAX_EFFECTS_PER_ADVANCE: usize = 512;
 const APPLY_DAMAGE_AMOUNT: i32 = 100;
 const TRIGGER_OWNER_HOUSE_ID: i64 = 8997;
 /// Non-enemy side used for Neutral / Special house targets.
@@ -141,12 +140,8 @@ pub(crate) enum WorldEffect {
 }
 
 impl Mission {
-    /// Decode a scripted effect action into `effects` (capped per advance).
-    /// Action 3 activates an existing plan and does not consume the effects cap.
+    /// Decode world mutations in authored action order.
     pub(super) fn queue_effect(&mut self, idx: usize, action: &TriggerAction) {
-        if !matches!(action.kind, 3 | 30) && self.effects.len() >= MAX_EFFECTS_PER_ADVANCE {
-            return;
-        }
         match action.kind {
             3 | 30 => {
                 // ProductionBegins (3): house id in P2. AutoBaseBuilding (30): trigger house.
@@ -540,9 +535,6 @@ impl Mission {
     /// Test inject for battle `apply` coverage (decode is covered via `queue_effect`).
     #[cfg(test)]
     pub(crate) fn push_effect_for_test(&mut self, effect: WorldEffect) {
-        if self.effects.len() >= MAX_EFFECTS_PER_ADVANCE {
-            return;
-        }
         self.effects.push(effect);
     }
 
@@ -779,13 +771,13 @@ mod tests {
     }
 
     #[test]
-    fn effect_queue_caps_at_512_and_drain_clears() {
+    fn effect_queue_preserves_every_mutation_and_drain_clears() {
         let mut mission = mission_with_tags();
         for _ in 0..520 {
             mission.queue_effect(0, &action(63, "5", "0"));
         }
         let got = mission.drain_effects();
-        assert_eq!(got.len(), 512);
+        assert_eq!(got.len(), 520);
         assert!(mission.drain_effects().is_empty());
         assert!(matches!(
             got[0],

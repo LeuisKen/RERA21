@@ -9,8 +9,9 @@ use super::{
 /// Highest owner side (computer seat 160 → side 162).
 const SKIRMISH_SIDE_MAX: u8 = 162;
 const SKIRMISH_SIDE_SLOTS: usize = (SKIRMISH_SIDE_MAX as usize) + 1;
-/// Cap on unordered campaign ally pairs (MakeAlly / MakeEnemy overlay).
-const CAMPAIGN_ALLY_CAP: usize = 32;
+
+use alloc::collections::BTreeSet;
+
 /// Sentinel: no anger / preferred-enemy side.
 const NO_ANGER: u8 = 255;
 /// PreferredTarget "Anything" (RA2 enum value 1).
@@ -28,7 +29,7 @@ const PREFERRED_ENGINEER: i32 = 11;
 
 /// Compact seat table. Absent until [`Battle::set_skirmish_teams`] succeeds.
 /// Campaign overlays (ally pairs, anger, preferred quarry) always apply.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) struct Diplomacy {
     configured: bool,
     /// Registered combatant sides.
@@ -39,9 +40,7 @@ pub(super) struct Diplomacy {
     /// Combatant / team rows stay so end-of-match display can still read seats.
     eliminated: [bool; SKIRMISH_SIDE_SLOTS],
     /// Unordered campaign ally pairs `(lo, hi)` with `lo <= hi`.
-    ally_lo: [u8; CAMPAIGN_ALLY_CAP],
-    ally_hi: [u8; CAMPAIGN_ALLY_CAP],
-    ally_len: u8,
+    allies: BTreeSet<(u8, u8)>,
     /// Per-side anger / preferred enemy (`NO_ANGER` = none). MakeEnemy sets; MakeAlly clears.
     anger: [u8; SKIRMISH_SIDE_SLOTS],
     /// PreferredTarget quarry type per side (`0` → treat as [`PREFERRED_ANYTHING`]).
@@ -64,9 +63,7 @@ impl Default for Diplomacy {
             combatant: [false; SKIRMISH_SIDE_SLOTS],
             team: [0; SKIRMISH_SIDE_SLOTS],
             eliminated: [false; SKIRMISH_SIDE_SLOTS],
-            ally_lo: [0; CAMPAIGN_ALLY_CAP],
-            ally_hi: [0; CAMPAIGN_ALLY_CAP],
-            ally_len: 0,
+            allies: BTreeSet::new(),
             anger: [NO_ANGER; SKIRMISH_SIDE_SLOTS],
             preferred_target: [0; SKIRMISH_SIDE_SLOTS],
             pref_cell_x: [0; SKIRMISH_SIDE_SLOTS],
@@ -96,49 +93,20 @@ impl Diplomacy {
         if a == b {
             return true;
         }
-        let (lo, hi) = Self::pair_key(a, b);
-        let n = self.ally_len as usize;
-        for i in 0..n {
-            if self.ally_lo[i] == lo && self.ally_hi[i] == hi {
-                return true;
-            }
-        }
-        false
+        self.allies.contains(&Self::pair_key(a, b))
     }
 
     fn set_campaign_ally(&mut self, a: u8, b: u8, form: bool) -> bool {
         if a == b || a == SIDE_NEUTRAL || b == SIDE_NEUTRAL {
             return false;
         }
-        let (lo, hi) = Self::pair_key(a, b);
-        let n = self.ally_len as usize;
-        let mut idx = None;
-        for i in 0..n {
-            if self.ally_lo[i] == lo && self.ally_hi[i] == hi {
-                idx = Some(i);
-                break;
-            }
-        }
+        let pair = Self::pair_key(a, b);
         if form {
-            if idx.is_some() {
-                return true;
-            }
-            if n >= CAMPAIGN_ALLY_CAP {
-                return false;
-            }
-            self.ally_lo[n] = lo;
-            self.ally_hi[n] = hi;
-            self.ally_len = self.ally_len.saturating_add(1);
-            true
-        } else if let Some(i) = idx {
-            let last = n - 1;
-            self.ally_lo[i] = self.ally_lo[last];
-            self.ally_hi[i] = self.ally_hi[last];
-            self.ally_len = self.ally_len.saturating_sub(1);
-            true
+            self.allies.insert(pair);
         } else {
-            true
+            self.allies.remove(&pair);
         }
+        true
     }
 
     fn set_anger(&mut self, from: u8, to: Option<u8>) {

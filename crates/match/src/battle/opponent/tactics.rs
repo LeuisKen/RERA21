@@ -5,20 +5,17 @@
 #[derive(Clone, Copy, Debug)]
 pub(super) struct UnitNeed {
     /// Catalog / roster index (caller interprets).
-    pub index: u16,
+    pub index: usize,
     /// Remaining count demand (higher wins the equal-weight pool).
     pub count: i32,
     /// Creation tick used by the fill-earliest path.
     pub created_tick: u32,
 }
 
-/// Hard cap on simultaneous choice candidates (no heap on the chooser path).
-const CHOICE_CAP: usize = 32;
-
 /// `AI.FillEarliestTeamPercentage` default (percent).
 pub(super) const DEFAULT_FILL_EARLIEST_PERCENT: i32 = 0;
 
-const UNIT_ROLL_MAX: i32 = 0x7fff_fffe;
+const UNIT_ROLL_MAX: i32 = i32::MAX - 1;
 
 /// Type-array pass + two draw paths of House AI_Choose_Unit.
 ///
@@ -33,13 +30,12 @@ pub(super) fn choose_unit(
     candidates: &[UnitNeed],
     fill_earliest_percent: i32,
     draw: &mut dyn FnMut(i32, i32) -> i32,
-) -> Option<u16> {
+) -> Option<usize> {
     if candidates.is_empty() {
         return None;
     }
     let mut earliest: Option<UnitNeed> = None;
     let mut largest_need = 0i32;
-    let mut choices = [0u16; CHOICE_CAP];
     let mut choice_len = 0usize;
 
     for &cand in candidates {
@@ -49,8 +45,7 @@ pub(super) fn choose_unit(
         }
         // Pool holds only the current largest-need band. A strictly larger count
         // clears earlier entries; lower counts stay out of the draw registry.
-        if cand.count == largest_need && choice_len < CHOICE_CAP {
-            choices[choice_len] = cand.index;
+        if cand.count == largest_need {
             choice_len += 1;
         }
         let better_early = match earliest {
@@ -75,7 +70,7 @@ pub(super) fn choose_unit(
         return None;
     }
     let pick = draw(0, (choice_len as i32) - 1).clamp(0, (choice_len as i32) - 1) as usize;
-    Some(choices[pick])
+    candidates.iter().filter(|c| c.count == largest_need).nth(pick).map(|c| c.index)
 }
 
 /// Team under-strength gate: desired>2 → total ≤ desired/3; else total < desired.
@@ -140,10 +135,10 @@ pub(super) fn fire_score(
 }
 
 /// One rostered team production need (scenario / AITrigger recruit remainder).
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct TeamNeed {
     /// Catalog index into the caller's type table.
-    pub index: u16,
+    pub index: usize,
     /// Remaining count to produce.
     pub count: i32,
     /// Creation tick of the recruit request.
@@ -153,58 +148,42 @@ pub(super) struct TeamNeed {
     /// Techno cost gate.
     pub cost: u32,
     /// UTF-8 type id when the recruiter / AITrigger supplies one; empty → index fallback.
-    pub type_bytes: [u8; 24],
-    pub type_len: u8,
+    pub type_name: Option<std::sync::Arc<str>>,
 }
 
 impl TeamNeed {
-    /// Attach a concrete techno type id for squad production start.
-    pub(super) fn with_type_id(mut self, id: &str) -> Self {
-        let bytes = id.as_bytes();
-        let n = bytes.len().min(self.type_bytes.len());
-        self.type_bytes[..n].copy_from_slice(&bytes[..n]);
-        self.type_len = n as u8;
-        self
-    }
-
     pub(super) fn type_id(&self) -> Option<&str> {
-        if self.type_len == 0 {
-            return None;
-        }
-        std::str::from_utf8(&self.type_bytes[..self.type_len as usize]).ok()
+        self.type_name.as_deref()
     }
 }
 
-/// Fixed squad production scratch (House holds one choice per mobile class).
+/// Reused squad production scratch and one committed choice per class.
 #[derive(Clone, Debug, Default)]
 pub(super) struct SquadProduction {
     /// Active choice per class: Some(catalog index).
-    pub choice: [Option<u16>; 3],
-    needs: [TeamNeed; CHOICE_CAP],
-    need_len: u8,
+    pub choice: [Option<usize>; 3],
+    needs: Vec<TeamNeed>,
+    candidates: Vec<UnitNeed>,
 }
 
 impl SquadProduction {
     pub(super) fn clear_choices(&mut self) {
         self.choice = [None, None, None];
-        self.need_len = 0;
+        self.needs.clear();
     }
 
     pub(super) fn begin_needs(&mut self) {
-        self.need_len = 0;
+        self.needs.clear();
     }
 
-    pub(super) fn need_len(&self) -> u8 {
-        self.need_len
+    pub(super) fn need_len(&self) -> usize {
+        self.needs.len()
     }
 
     pub(super) fn offer_need(&mut self, need: TeamNeed) {
-        if need.count <= 0 || (self.need_len as usize) >= CHOICE_CAP {
-            return;
+        if need.count > 0 {
+            self.needs.push(need);
         }
-        let i = self.need_len as usize;
-        self.needs[i] = need;
-        self.need_len = self.need_len.saturating_add(1);
     }
 
     /// ChooseNativeTeamProduction: fill earliest / largest-need for one class.
@@ -215,65 +194,33 @@ impl SquadProduction {
         credits: u32,
         fill_earliest_percent: i32,
         draw: &mut dyn FnMut(i32, i32) -> i32,
-    ) -> Option<u16> {
+    ) -> Option<usize> {
         let class = class.min(2) as usize;
         if self.choice[class].is_some() {
             return self.choice[class];
         }
-        let mut cands = [UnitNeed {
-            index: 0,
-            count: 0,
-            created_tick: 0,
-        }; CHOICE_CAP];
-        let mut n = 0usize;
-        for i in 0..self.need_len as usize {
-            let need = self.needs[i];
-            if need.class as usize != class || need.count <= 0 || need.cost > credits {
-                continue;
-            }
-            if n < CHOICE_CAP {
-                cands[n] = UnitNeed {
+        self.candidates.clear();
+        for need in &self.needs {
+            if need.class as usize == class && need.count > 0 && need.cost <= credits {
+                self.candidates.push(UnitNeed {
                     index: need.index,
                     count: need.count,
                     created_tick: need.created_tick,
-                };
-                n += 1;
+                });
             }
         }
-        let picked = choose_unit(&cands[..n], fill_earliest_percent, draw)?;
+        let picked = choose_unit(&self.candidates, fill_earliest_percent, draw)?;
         self.choice[class] = Some(picked);
         Some(picked)
     }
 
     /// Type id attached to the need that produced `choice` for `class`, if any.
-    pub(super) fn type_for_choice(&self, class: u8, choice: u16) -> Option<&str> {
-        let class = class.min(2);
-        self.needs[..self.need_len as usize]
-            .iter()
-            .find(|n| n.class == class && n.index == choice)
-            .and_then(TeamNeed::type_id)
+    pub(super) fn type_for_choice(&self, class: u8, choice: usize) -> Option<std::sync::Arc<str>> {
+        self.needs.iter().find(|n| n.class == class && n.index == choice)
+            .and_then(|n| n.type_name.clone())
     }
 
-    /// Copy type bytes for `choice` so callers can release `&self` before `&mut self` work.
-    pub(super) fn copy_type_for_choice(
-        &self,
-        class: u8,
-        choice: u16,
-        out: &mut [u8; 24],
-    ) -> Option<u8> {
-        let class = class.min(2);
-        let need = self.needs[..self.need_len as usize]
-            .iter()
-            .find(|n| n.class == class && n.index == choice)?;
-        if need.type_len == 0 {
-            return None;
-        }
-        let n = need.type_len as usize;
-        out[..n].copy_from_slice(&need.type_bytes[..n]);
-        Some(need.type_len)
-    }
-
-    pub(super) fn choice(&self, class: u8) -> Option<u16> {
+    pub(super) fn choice(&self, class: u8) -> Option<usize> {
         self.choice[class.min(2) as usize]
     }
 
@@ -412,6 +359,25 @@ mod tests {
         let mut tids = [out[0].1, out[1].1, out[2].1];
         tids.sort_unstable();
         assert!(tids.contains(&10) && tids.contains(&11));
+    }
+
+    #[test]
+    fn late_candidates_and_long_type_ids_survive_recruitment() {
+        let mut squad = SquadProduction::default();
+        let last = "MobileInfantryReinforcementVeteran";
+        for index in 0..300 {
+            squad.offer_need(TeamNeed {
+                index,
+                count: 1,
+                type_name: Some(if index == 299 { last } else { "E1" }.into()),
+                ..TeamNeed::default()
+            });
+        }
+        let picked = squad.choose_for_class(0, 10, 0, &mut |_, hi| hi).unwrap();
+        assert_eq!(picked, 299);
+        assert_eq!(squad.type_for_choice(0, picked).as_deref(), Some(last));
+        squad.clear_choices();
+        assert_eq!(squad.need_len(), 0);
     }
 
     #[test]

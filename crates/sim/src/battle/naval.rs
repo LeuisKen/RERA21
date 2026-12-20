@@ -42,8 +42,8 @@ pub struct NavalProfile {
     pub dive_bits: u8,
 
     // --- Sortie / missile craft overlay (see sorties::flight / missile). ---
-    pub ammo: u8,
-    pub ammo_max: u8,
+    pub ammo: u16,
+    pub ammo_max: u16,
     pub crashable: bool,
     pub crash_left: u16,
     pub missile_spawn: bool,

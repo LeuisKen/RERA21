@@ -49,7 +49,7 @@ mod bridges;
 mod crates;
 mod radiation;
 
-use alloc::vec::Vec;
+use alloc::{collections::BTreeMap, vec::Vec};
 
 use super::{Battle, MOBILITY_FLY, MOBILITY_LAND, TICKS_PER_SECOND};
 
@@ -61,13 +61,6 @@ pub use radiation::{RadDeployBind, RadSite, RadiationRules};
 
 /// Leptons per tile (baseline `Coords.LEPTONS_PER_TILE`).
 const LEPTONS: i32 = 256;
-/// Soft caps for surface / particle tables.
-const MAX_OVERLAYS: usize = 4096;
-const MAX_SMUDGES: usize = 2048;
-const MAX_DEBRIS: usize = 256;
-const MAX_GAS: usize = 256;
-const MAX_GAS_PENDING: usize = 64;
-
 /// Milliscale lighting channel (1000 = 1.0).
 pub type LightMilli = i32;
 
@@ -170,11 +163,6 @@ struct GasPending {
     x_lep: i32,
     y_lep: i32,
     z_lep: i32,
-}
-
-#[derive(Clone, Copy)]
-struct GasProfile {
-    kind: u16,
     damage: u16,
     period: u16,
     lifetime: u16,
@@ -193,12 +181,14 @@ pub(super) struct Field {
     pub(super) radiation: radiation::Radiation,
     pub(super) crates: crates::Crates,
     pub(super) bridges: bridges::Bridges,
+    // Keep insertion order for presentation, with sparse indices for map loading.
     overlays: Vec<FieldOverlay>,
+    overlay_at: BTreeMap<(i16, i16), usize>,
+    smudge_at: BTreeMap<(i16, i16), usize>,
     smudges: Vec<FieldSmudge>,
     debris: Vec<Debris>,
     gas: Vec<GasParticle>,
     gas_pending: Vec<GasPending>,
-    gas_profiles: Vec<GasProfile>,
     gas_events: Vec<GasParticleView>,
     next_gas_id: u32,
     lighting: LightingState,
@@ -217,19 +207,11 @@ pub(super) struct Field {
 
 impl Field {
     pub(super) fn overlay_blocks_crate(&self, x: i32, y: i32) -> bool {
-        self.overlays
-            .iter()
-            .any(|o| i32::from(o.x) == x && i32::from(o.y) == y)
-            || self.smudges.iter().any(|s| {
-                // Smudges alone do not block crates (baseline filters them out).
-                let _ = s;
-                false
-            })
-            || self
-                .bridges
-                .pieces()
-                .iter()
-                .any(|p| p.hp > 0 && i32::from(p.x) == x && i32::from(p.y) == y)
+        let (Ok(x), Ok(y)) = (i16::try_from(x), i16::try_from(y)) else {
+            return false;
+        };
+        self.overlay_at.contains_key(&(x, y))
+            || self.bridges.piece_at(i32::from(x), i32::from(y)).is_some()
     }
 }
 
@@ -271,6 +253,26 @@ impl Battle {
         out.dedup();
     }
 
+    /// Collect once per occupied unit even when a footprint spans many cells.
+    fn collect_ground_square(&mut self, x: i32, y: i32, radius: u8, ids: &mut Vec<u32>) {
+        let r = i32::from(radius);
+        let mut cell_buf = core::mem::take(&mut self.field.cell_scratch);
+        ids.clear();
+        let left = x.saturating_sub(r).max(0);
+        let right = x.saturating_add(r).min(self.width.saturating_sub(1));
+        let top = y.saturating_sub(r).max(0);
+        let bottom = y.saturating_add(r).min(self.height.saturating_sub(1));
+        for cy in top..=bottom {
+            for cx in left..=right {
+                self.collect_ground_at_cell(cx, cy, &mut cell_buf);
+                ids.extend_from_slice(&cell_buf);
+            }
+        }
+        self.field.cell_scratch = cell_buf;
+        ids.sort_unstable();
+        ids.dedup();
+    }
+
     /// Ground + covered + air occupants at `(x, y)` (detection / multi-layer targets).
     pub(crate) fn collect_layers_at_cell(&self, x: i32, y: i32, out: &mut Vec<u32>) {
         self.collect_ground_at_cell(x, y, out);
@@ -289,6 +291,7 @@ impl Battle {
     pub fn field_forget(&mut self, id: u32) {
         self.field.radiation.forget_unit(id);
         self.field.crates.forget_unit(id);
+        self.forget_burst_tail(id);
     }
 
     /// Replace ambient-change globals (rate/step in milliscale).
@@ -389,20 +392,15 @@ impl Battle {
         if !self.in_bounds(i32::from(overlay.x), i32::from(overlay.y)) {
             return false;
         }
-        if let Some(i) = self
-            .field
-            .overlays
-            .iter()
-            .position(|o| o.x == overlay.x && o.y == overlay.y)
-        {
-            self.field.overlays[i] = overlay;
-            return true;
-        }
-        if self.field.overlays.len() >= MAX_OVERLAYS {
-            return false;
-        }
-        self.field.overlays.push(overlay);
-        if overlay.wall_hp > 0 {
+        let key = (overlay.x, overlay.y);
+        let previous_hp = if let Some(&i) = self.field.overlay_at.get(&key) {
+            core::mem::replace(&mut self.field.overlays[i], overlay).wall_hp
+        } else {
+            self.field.overlay_at.insert(key, self.field.overlays.len());
+            self.field.overlays.push(overlay);
+            0
+        };
+        if overlay.wall_hp > 0 || previous_hp > 0 {
             let _ = self.set_terrain_wall(
                 i32::from(overlay.x),
                 i32::from(overlay.y),
@@ -418,16 +416,16 @@ impl Battle {
 
     /// Remove overlay at cell (also clears wall when present).
     pub fn field_clear_overlay(&mut self, x: i32, y: i32) -> bool {
-        let Some(i) = self
-            .field
-            .overlays
-            .iter()
-            .position(|o| i32::from(o.x) == x && i32::from(o.y) == y)
-        else {
+        let (Ok(sx), Ok(sy)) = (i16::try_from(x), i16::try_from(y)) else {
             return false;
         };
-        let wall = self.field.overlays[i].wall_hp > 0;
-        self.field.overlays.swap_remove(i);
+        let Some(i) = self.field.overlay_at.remove(&(sx, sy)) else {
+            return false;
+        };
+        let wall = self.field.overlays.swap_remove(i).wall_hp > 0;
+        if let Some(moved) = self.field.overlays.get(i) {
+            self.field.overlay_at.insert((moved.x, moved.y), i);
+        }
         if wall {
             let _ = self.set_terrain_wall(x, y, 0);
         }
@@ -440,20 +438,13 @@ impl Battle {
         if !self.in_bounds(i32::from(smudge.x), i32::from(smudge.y)) {
             return false;
         }
-        if self.field.smudges.len() >= MAX_SMUDGES {
-            return false;
-        }
-        // One smudge per origin cell.
-        if let Some(i) = self
-            .field
-            .smudges
-            .iter()
-            .position(|s| s.x == smudge.x && s.y == smudge.y)
-        {
+        let key = (smudge.x, smudge.y);
+        if let Some(&i) = self.field.smudge_at.get(&key) {
             self.field.smudges[i] = smudge;
-            return true;
+        } else {
+            self.field.smudge_at.insert(key, self.field.smudges.len());
+            self.field.smudges.push(smudge);
         }
-        self.field.smudges.push(smudge);
         true
     }
 
@@ -493,6 +484,7 @@ impl Battle {
     /// Mission ClearAllSmudges.
     pub fn field_clear_smudges(&mut self) {
         self.field.smudges.clear();
+        self.field.smudge_at.clear();
     }
 
     // --- Debris -------------------------------------------------------------
@@ -511,7 +503,7 @@ impl Battle {
         elasticity_1000: u16,
         seed: u32,
     ) -> bool {
-        if !self.in_bounds(x, y) || self.field.debris.len() >= MAX_DEBRIS {
+        if !self.in_bounds(x, y) {
             return false;
         }
         let mut rng = seed | 1;
@@ -557,7 +549,7 @@ impl Battle {
                 .saturating_add(i32::from(self.field.debris[i].vz));
             let expired = self.field.debris[i].age >= self.field.debris[i].duration;
             let grounded = self.field.debris[i].z_lep <= 0;
-            if grounded && self.field.debris[i].elasticity_1000 > 0
+            if !expired && grounded && self.field.debris[i].elasticity_1000 > 0
                 && self.field.debris[i].vz.unsigned_abs() >= 1
             {
                 // Bounce once.
@@ -583,29 +575,8 @@ impl Battle {
         }
         let cx = d.x_lep.div_euclid(LEPTONS);
         let cy = d.y_lep.div_euclid(LEPTONS);
-        let r = i32::from(d.damage_radius);
         let mut ids = core::mem::take(&mut self.field.radius_scratch);
-        let mut cell_buf = core::mem::take(&mut self.field.cell_scratch);
-        ids.clear();
-        // Prefer per-cell occupancy over a full-army walk (radius is small).
-        for dy in -r..=r {
-            for dx in -r..=r {
-                if dx.abs().max(dy.abs()) > r {
-                    continue;
-                }
-                self.collect_ground_at_cell(
-                    cx.saturating_add(dx),
-                    cy.saturating_add(dy),
-                    &mut cell_buf,
-                );
-                for &id in &cell_buf {
-                    if !ids.contains(&id) {
-                        ids.push(id);
-                    }
-                }
-            }
-        }
-        ids.sort_unstable();
+        self.collect_ground_square(cx, cy, d.damage_radius, &mut ids);
         let dmg = i32::from(d.damage);
         for &id in &ids {
             let Some(ui) = self.index_of(id) else {
@@ -625,7 +596,6 @@ impl Battle {
                 });
             }
         }
-        self.field.cell_scratch = cell_buf;
         self.field.radius_scratch = ids;
         // Crater smudge on ground impact.
         let _ = self.field_spawn_smudge(cx, cy, 1, true, false, false);
@@ -645,47 +615,23 @@ impl Battle {
         damage_period: u16,
         lifetime: u16,
     ) -> bool {
-        if !self.in_bounds(x, y) || count == 0 || self.field.gas_pending.len() >= MAX_GAS_PENDING {
+        if !self.in_bounds(x, y) || count == 0 {
             return false;
         }
         let tick = self.tick.saturating_add(u32::from(delay));
         self.field.gas_pending.push(GasPending {
             tick,
-            count: count.min(64),
+            count,
+            damage,
+            period: damage_period.max(1),
+            lifetime: lifetime.max(1),
             kind,
             x_lep: x.saturating_mul(LEPTONS) + LEPTONS / 2,
             y_lep: y.saturating_mul(LEPTONS) + LEPTONS / 2,
             z_lep: 8,
         });
         self.field.gas_rng ^= u32::from(kind);
-        self.remember_gas_profile(kind, damage, damage_period, lifetime);
         true
-    }
-
-    fn remember_gas_profile(&mut self, kind: u16, damage: u16, period: u16, life: u16) {
-        if let Some(p) = self.field.gas_profiles.iter_mut().find(|p| p.kind == kind) {
-            p.damage = damage;
-            p.period = period.max(1);
-            p.lifetime = life.max(1);
-            return;
-        }
-        if self.field.gas_profiles.len() < 64 {
-            self.field.gas_profiles.push(GasProfile {
-                kind,
-                damage,
-                period: period.max(1),
-                lifetime: life.max(1),
-            });
-        }
-    }
-
-    fn gas_profile(&self, kind: u16) -> (u16, u16, u16) {
-        self.field
-            .gas_profiles
-            .iter()
-            .find(|p| p.kind == kind)
-            .map(|p| (p.damage, p.period, p.lifetime))
-            .unwrap_or((50, 15, 60))
     }
 
     fn tick_gas(&mut self) {
@@ -698,16 +644,16 @@ impl Battle {
                 continue;
             }
             let pending = self.field.gas_pending.swap_remove(i);
-            let (damage, period, life) = self.gas_profile(pending.kind);
+            self.field.gas.reserve(usize::from(pending.count));
             for _ in 0..pending.count {
                 self.spawn_gas_particle(
                     pending.kind,
                     pending.x_lep,
                     pending.y_lep,
                     pending.z_lep,
-                    damage,
-                    period,
-                    life,
+                    pending.damage,
+                    pending.period,
+                    pending.lifetime,
                     None,
                 );
             }
@@ -795,14 +741,8 @@ impl Battle {
         life: u16,
         prev: Option<&GasParticle>,
     ) {
-        if self.field.gas.len() >= MAX_GAS {
-            return;
-        }
-        self.field.next_gas_id = self.field.next_gas_id.saturating_add(1).max(1);
+        self.field.next_gas_id = self.field.next_gas_id.wrapping_add(1).max(1);
         let id = self.field.next_gas_id;
-        let mut rng = self.field.gas_rng;
-        let jitter = (xorshift(&mut rng) % u32::from(life.max(1))) as u16;
-        self.field.gas_rng = rng;
         self.field.gas.push(GasParticle {
             id,
             x_lep: x,
@@ -810,7 +750,7 @@ impl Battle {
             z_lep: z,
             drift_x: prev.map(|p| p.drift_x).unwrap_or(0),
             drift_z: prev.map(|p| p.drift_z).unwrap_or(0),
-            remaining: life.saturating_add(jitter),
+            remaining: life,
             damage_left: period.max(1),
             damage_period: period.max(1),
             damage,
@@ -851,9 +791,6 @@ impl Battle {
     }
 
     fn push_gas_event(&mut self, p: &GasParticle, expired: bool) {
-        if self.field.gas_events.len() >= MAX_GAS * 2 {
-            self.field.gas_events.clear();
-        }
         self.field.gas_events.push(GasParticleView {
             id: p.id,
             x_lep: p.x_lep,
@@ -870,11 +807,11 @@ impl Battle {
     }
 }
 
-fn push_occ_mark(battle: &Battle, mark: u16, out: &mut Vec<u32>) {
+fn push_occ_mark(battle: &Battle, mark: u32, out: &mut Vec<u32>) {
     if mark == 0 {
         return;
     }
-    let ui = usize::from(mark.saturating_sub(1));
+    let ui = mark.saturating_sub(1) as usize;
     if ui < battle.units.len() && battle.units[ui].hp > 0 {
         let id = battle.units[ui].id;
         if !out.contains(&id) {
@@ -918,6 +855,66 @@ mod tests {
     use super::*;
     use crate::battle::{KIND_INFANTRY, SIDE_PLAYER, Unit, default_hp};
     use alloc::vec;
+
+    #[test]
+    fn large_surface_keeps_all_cells_and_reindexes_after_swap_and_clear() {
+        let mut b = Battle::new(128, 64, vec![], vec![false; 8192]);
+        for n in 0..5000 {
+            let x = (n % 128) as i16;
+            let y = (n / 128) as i16;
+            assert!(b.field_add_overlay(FieldOverlay {
+                x, y, overlay_id: 1, value: 0, wall_hp: 0,
+            }));
+            assert!(b.field_add_smudge(FieldSmudge {
+                x, y, kind: 1, width: 1, height: 1, crater: true, burn: false,
+            }));
+        }
+        assert_eq!(b.field_overlays().len(), 5000);
+        assert_eq!(b.field_smudges().len(), 5000);
+        let mut last = *b.field_overlays().last().unwrap();
+        assert!(b.field_clear_overlay(0, 0));
+        last.value = 42;
+        assert!(b.field_add_overlay(last));
+        assert_eq!(b.field_overlays().len(), 4999);
+        assert_eq!(b.field_overlays()[0], last);
+        assert!(b.field_clear_overlay(i32::from(last.x), i32::from(last.y)));
+        assert!(!b.field_clear_overlay(i32::from(last.x), i32::from(last.y)));
+        let smudge = *b.field_smudges().last().unwrap();
+        b.field_clear_smudges();
+        assert!(b.field_add_smudge(smudge));
+        assert_eq!(b.field_smudges(), &[smudge]);
+    }
+
+    #[test]
+    fn debris_expires_even_when_it_would_bounce_on_the_last_tick() {
+        let mut b = Battle::new(2, 1, vec![], vec![false; 2]);
+        for seed in 0..300 {
+            assert!(b.field_spawn_debris(0, 0, 0, -100, -100, 1, 0, 0, 1000, seed));
+        }
+        assert_eq!(b.field.debris.len(), 300);
+        b.tick_debris();
+        assert!(b.field.debris.is_empty());
+    }
+
+    #[test]
+    fn overlapping_gas_batches_keep_their_lifetimes_and_all_expiry_events() {
+        let mut b = Battle::new(2, 1, vec![], vec![false; 2]);
+        for kind in 0..65 {
+            assert!(b.field_spawn_gas(0, 0, kind, 8, 0, 0, 1, 2));
+        }
+        assert!(b.field_spawn_gas(0, 0, 0, 100, 0, 0, 1, 1));
+        b.tick_gas();
+        assert_eq!(b.field.gas.len(), 520);
+        b.tick += 1;
+        b.tick_gas();
+        assert!(b.field.gas.is_empty());
+        let mut events = Vec::new();
+        b.field_drain_gas_events(&mut events);
+        assert_eq!(events.len(), 1140);
+        let expired: alloc::collections::BTreeSet<_> =
+            events.iter().filter(|e| e.expired).map(|e| e.id).collect();
+        assert_eq!(expired.len(), 620);
+    }
 
     fn u(id: u32, side: u8, kind: u8, x: i32, y: i32) -> Unit {
         Unit {

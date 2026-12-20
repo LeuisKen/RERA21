@@ -22,12 +22,6 @@ use conditions::{
 
 pub(crate) use conditions::EventSubject as EnterLossSubject;
 
-const MAX_ATTACH_DEPTH: usize = 32;
-const MAX_CELL_TAGS: usize = 4096;
-const MAX_OBJECT_TAGS: usize = 4096;
-const MAX_BUILDING_TYPES: usize = 512;
-const MAX_PRODUCE_TYPES: usize = 512;
-const MAX_TRIGGERS: usize = 4096;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum TargetId {
@@ -184,10 +178,10 @@ impl WorldEvents {
             .copied()
             .max()
             .map_or(0, |i| i.saturating_add(1));
-        let n = n.min(MAX_TRIGGERS);
         let mut binds = vec![None; n];
-        // INI order: later Tags overwrite earlier binds on the same trigger chain.
-        for (tag, info) in &tags {
+        // Later tags win. A visited link and its entire suffix are already
+        // bound, so a cycle or shared chain requires no extra traversal.
+        for (tag, info) in tags.iter().rev() {
             if tag.is_empty() {
                 continue;
             }
@@ -195,11 +189,7 @@ impl WorldEvents {
                 continue;
             };
             let mut idx = start;
-            let mut guard = HashSet::new();
-            for _ in 0..MAX_ATTACH_DEPTH {
-                if idx >= binds.len() || !guard.insert(idx) {
-                    break;
-                }
+            while idx < binds.len() && binds[idx].is_none() {
                 binds[idx] = Some(TagBind {
                     tag: tag.clone(),
                     repeat: info.repeat,
@@ -224,9 +214,7 @@ impl WorldEvents {
         let mut line_cells_v: HashMap<String, Vec<i32>> = HashMap::new();
         if let Some(entries) = index.get("CellTags") {
             for (key, value) in entries {
-                if cell_to_tag.len() >= MAX_CELL_TAGS {
-                    break;
-                }
+
                 if is_none(value) {
                     continue;
                 }
@@ -340,30 +328,10 @@ impl WorldEvents {
         self.aircraft_index.clear();
         if let Some(rules) = rule_sections {
             let index = SectionIndex::new(rules);
-            load_type_index(
-                &index,
-                "BuildingTypes",
-                MAX_BUILDING_TYPES,
-                &mut self.building_index,
-            );
-            load_type_index(
-                &index,
-                "VehicleTypes",
-                MAX_PRODUCE_TYPES,
-                &mut self.vehicle_index,
-            );
-            load_type_index(
-                &index,
-                "InfantryTypes",
-                MAX_PRODUCE_TYPES,
-                &mut self.infantry_index,
-            );
-            load_type_index(
-                &index,
-                "AircraftTypes",
-                MAX_PRODUCE_TYPES,
-                &mut self.aircraft_index,
-            );
+            load_type_index(&index, "BuildingTypes", &mut self.building_index);
+            load_type_index(&index, "VehicleTypes", &mut self.vehicle_index);
+            load_type_index(&index, "InfantryTypes", &mut self.infantry_index);
+            load_type_index(&index, "AircraftTypes", &mut self.aircraft_index);
         }
 
         // Drop prior unit targets from OnceAll sets, then re-register.
@@ -372,9 +340,7 @@ impl WorldEvents {
         }
         self.object_tags.clear();
         for (id_raw, tag_raw) in object_tags {
-            if self.object_tags.len() >= MAX_OBJECT_TAGS {
-                break;
-            }
+
             let Ok(id) = id_raw.trim().parse::<u32>() else {
                 continue;
             };
@@ -1347,7 +1313,6 @@ impl Mission {
     /// Returns reinforce arrivals produced.
     pub(crate) fn deliver_immediate_entries(&mut self, tick: u32) -> Vec<super::Arrival> {
         let mut arrivals = Vec::new();
-        let mut fires = 0u32;
         // Snapshot runnable indices so EnableTrigger cannot enlarge this set.
         let mut candidates: Vec<usize> = Vec::new();
         for &idx in &self.run_order {
@@ -1365,9 +1330,6 @@ impl Mission {
             candidates.push(idx);
         }
         for idx in candidates {
-            if fires >= 64 || arrivals.len() >= 256 {
-                break;
-            }
             let tag = match self.world.bind(idx) {
                 Some(b) if !b.tag.is_empty() => b.tag.clone(),
                 _ => continue,
@@ -1406,7 +1368,7 @@ impl Mission {
             if !ready {
                 continue;
             }
-            self.fire_trigger(idx, tick, 0, &mut arrivals, &mut fires);
+            self.fire_trigger(idx, tick, &mut arrivals);
         }
         arrivals
     }
@@ -1517,7 +1479,6 @@ fn read_tags(index: &SectionIndex<'_>) -> Vec<(String, TagInfo)> {
 fn load_type_index(
     index: &SectionIndex<'_>,
     section: &str,
-    max: usize,
     out: &mut HashMap<String, usize>,
 ) {
     let Some(entries) = index.get(section) else {
@@ -1525,9 +1486,6 @@ fn load_type_index(
     };
     let mut seen = HashSet::new();
     for (key, value) in entries {
-        if out.len() >= max {
-            break;
-        }
         if key.trim().parse::<i64>().is_err() {
             continue;
         }
@@ -1664,8 +1622,10 @@ fn event_kinds(value: &str) -> Vec<u32> {
     let Ok(count) = tokens[0].parse::<i64>() else {
         return Vec::new();
     };
-    let count = count.max(0) as usize;
-    if count == 0 || count > MAX_TRIGGERS {
+    let Ok(count) = usize::try_from(count) else {
+        return Vec::new();
+    };
+    if count == 0 || count > tokens.len().saturating_sub(1) / 3 {
         return Vec::new();
     }
     let mut out = Vec::with_capacity(count.min(16));

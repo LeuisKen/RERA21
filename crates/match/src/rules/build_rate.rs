@@ -11,7 +11,7 @@ const Q16_BITS: u32 = 16;
 /// MultipleFactory power base after Q16: floor to 6 decimal places (1e-6 units).
 const MICRO: i64 = 1_000_000;
 const CHARGE_STEP: u32 = 54;
-const MAX_TECHNOS: usize = 8_192;
+use super::MAX_TECHNOS;
 const TYPE_LISTS: [&str; 4] = [
     "InfantryTypes",
     "VehicleTypes",

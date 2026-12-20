@@ -13,7 +13,7 @@ use rera21_sim::battle::{Battle, KIND_BASE, SIDE_ALLY, SIDE_ENEMY, SIDE_PLAYER};
 use serde::Serialize;
 
 use self::chrono::{ChronoEffect, ChronoGlobals};
-use self::flights::Flights;
+use self::flights::{CargoGroup, Flights};
 use self::powers::{PowerGlobals, PowerKind, Powers};
 use self::strikes::{
     ForceShieldEffect, GeneticEffect, IronCurtainEffect, NukeEffect, PsychicDominatorEffect,
@@ -33,18 +33,10 @@ pub use flights::DescentView;
 /// Running non-paradrop effect snapshot rows.
 pub use powers::EffectView;
 
-/// Cap on indexed paradrop superweapons from `SuperWeaponTypes`.
-const MAX_SUPPORT: usize = 64;
-/// Expanded infantry payload hard cap (per activation).
-const MAX_DROP: usize = 32;
 /// `RechargeTime` minutes → ticks (`60 * 15`).
 const TICKS_PER_MINUTE: u32 = 900;
-/// Upper bound for minutes before tick multiply saturates.
-const MAX_RECHARGE_MINUTES: f64 = 4_772_183.0;
 /// Scratch cap for allocation-free building-id lookup. Longer ids compare in place.
 const GRANT_KEY_CAP: usize = 256;
-
-const _: () = assert!(MAX_SUPPORT <= u64::BITS as usize);
 
 /// One HUD / snapshot entry for an owned paradrop support power.
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -121,10 +113,10 @@ pub(crate) struct Support {
     gifts: BTreeMap<(u8, usize), bool>,
     /// Lowercased building type → catalog indices from SuperWeapon / SuperWeapon2.
     building_grants: HashMap<String, Vec<usize>>,
-    /// Expanded infantry type ids for `Type=ParaDrop` (faction squad).
-    squad_faction: Vec<String>,
-    /// Expanded infantry type ids for `Type=AmerParaDrop`.
-    squad_amer: Vec<String>,
+    /// Counted infantry groups for `Type=ParaDrop` (faction squad).
+    squad_faction: Vec<CargoGroup>,
+    /// Counted infantry groups for `Type=AmerParaDrop`.
+    squad_amer: Vec<CargoGroup>,
     /// Owned charges keyed by `(side, catalog_index)` (BTree → stable order).
     owned: BTreeMap<(u8, usize), Charge>,
     flights: Flights,
@@ -142,8 +134,8 @@ pub(crate) struct Support {
     pending_chrono: Option<(usize, i32, i32, u8)>,
     /// Catalog index of ChronoWarp (post-click), if any.
     chrono_warp_idx: Option<usize>,
-    /// Scratch: side → granted bitset while syncing (reused, no hot-path alloc growth).
-    sync_granted: BTreeMap<u8, u64>,
+    /// Sorted distinct grants, reused across ticks in side and catalog order.
+    sync_granted: Vec<(u8, usize)>,
     /// General.AIMinorSuperReadyPercent (0..=1 millipercent as 0..=1000). Default 120.
     minor_super_ready_1000: u32,
     /// CombatDamage.IronCurtainDuration ticks for script fallback clocks.
@@ -326,57 +318,34 @@ impl Support {
             else {
                 continue;
             };
-            let bits = self.sync_granted.entry(unit.side).or_insert(0);
-            for &idx in indices {
-                if idx < MAX_SUPPORT {
-                    *bits |= 1u64 << idx;
-                }
-            }
+            self.sync_granted.extend(indices.iter().map(|&idx| (unit.side, idx)));
         }
-        // Scripted gifts survive without a mounting building.
-        for &(side, idx) in self.gifts.keys() {
-            if idx < MAX_SUPPORT {
-                *self.sync_granted.entry(side).or_insert(0) |= 1u64 << idx;
-            }
-        }
-
-        // Drop charges whose side lost every grant and gift.
+        self.sync_granted.extend(self.gifts.keys().copied());
+        self.sync_granted.sort_unstable();
+        self.sync_granted.dedup();
         let granted = &self.sync_granted;
-        self.owned.retain(|&(side, idx), _| {
-            idx < MAX_SUPPORT
-                && granted
-                    .get(&side)
-                    .is_some_and(|bits| (*bits & (1u64 << idx)) != 0)
-        });
+        self.owned.retain(|key, _| granted.binary_search(key).is_ok());
 
-        // Insert / power-gate each granted (side, idx).
-        let sides: Vec<(u8, u64)> = self.sync_granted.iter().map(|(&s, &b)| (s, b)).collect();
-        for (side, mut bits) in sides {
-            // Local session power applies to the human seat; other houses stay up
-            // until per-seat power is wired. Blackout still reports the firer side.
-            let side_powered = if side == SIDE_PLAYER { powered } else { true };
-            while bits != 0 {
-                let idx = bits.trailing_zeros() as usize;
-                bits &= bits - 1;
-                if idx >= self.catalog.len() {
-                    continue;
-                }
-                let is_powered = self.catalog[idx].is_powered;
-                let total = self.full_total(side, idx);
-                let key = (side, idx);
-                let gift_ready = self.gifts.get(&key).copied().unwrap_or(false);
-                match self.owned.get_mut(&key) {
-                    Some(charge) => apply_power(charge, is_powered, side_powered),
-                    None => {
-                        let mut charge = Charge {
-                            remaining: if gift_ready { 0 } else { total },
-                            ready: gift_ready,
-                            paused: false,
-                            timer: true,
-                        };
-                        apply_power(&mut charge, is_powered, side_powered);
-                        self.owned.insert(key, charge);
-                    }
+        for &(side, idx) in granted {
+            let side_powered = side != SIDE_PLAYER || powered;
+            if idx >= self.catalog.len() {
+                continue;
+            }
+            let is_powered = self.catalog[idx].is_powered;
+            let total = self.full_total(side, idx);
+            let key = (side, idx);
+            let gift_ready = self.gifts.get(&key).copied().unwrap_or(false);
+            match self.owned.get_mut(&key) {
+                Some(charge) => apply_power(charge, is_powered, side_powered),
+                None => {
+                    let mut charge = Charge {
+                        remaining: if gift_ready { 0 } else { total },
+                        ready: gift_ready,
+                        paused: false,
+                        timer: true,
+                    };
+                    apply_power(&mut charge, is_powered, side_powered);
+                    self.owned.insert(key, charge);
                 }
             }
         }
@@ -508,9 +477,6 @@ impl Support {
         let Some(&idx) = self.by_rule.get(&rule_index) else {
             return false;
         };
-        if idx >= MAX_SUPPORT {
-            return false;
-        }
         self.gifts.insert((side, idx), one_time);
         let total = self.full_total(side, idx);
         let key = (side, idx);
@@ -705,22 +671,12 @@ impl Support {
         next_id: &mut u32,
     ) -> bool {
         let amer = self.catalog[idx].kind == PowerKind::AmerParaDrop;
-        let infantry = {
-            let raw = if amer {
-                self.squad_amer.as_slice()
-            } else {
-                self.squad_faction.as_slice()
-            };
-            legal_infantry(raw, rules)
-        };
-        if infantry.is_empty() {
-            return false;
-        }
+        let infantry = if amer { &self.squad_amer } else { &self.squad_faction };
         let Some(host) = grant_host(battle, meta, &self.building_grants, idx, side) else {
             return false;
         };
         self.flights
-            .launch(host, (x, y), &infantry, battle, rules, meta, next_id)
+            .launch(host, (x, y), infantry, battle, rules, meta, next_id)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -761,9 +717,6 @@ impl Support {
                 true
             }
             PowerKind::LightningStorm => {
-                if !self.powers.can_add() {
-                    return false;
-                }
                 self.powers.add_storm(
                     LightningEffect::new(side, x, y, &self.globals.weather),
                     side,
@@ -926,9 +879,6 @@ impl Support {
             let Some(kind) = PowerKind::parse(type_raw) else {
                 continue;
             };
-            if self.catalog.len() >= MAX_SUPPORT {
-                continue;
-            }
             let total = entry_value(entries, "RechargeTime")
                 .and_then(minutes_to_ticks)
                 .unwrap_or(0);
@@ -1264,19 +1214,6 @@ fn grant_host(
     best
 }
 
-fn legal_infantry(raw: &[String], rules: &Rules) -> Vec<String> {
-    let mut out = Vec::new();
-    for id in raw {
-        if out.len() >= MAX_DROP {
-            break;
-        }
-        if rules.get(id).is_some_and(|t| t.kind == 0) {
-            out.push(id.clone());
-        }
-    }
-    out
-}
-
 fn weapon_name_index(by_id: &HashMap<String, usize>, raw: &str) -> Option<usize> {
     let name = raw.trim();
     if name.is_empty() || eq_key(name, "none") {
@@ -1290,8 +1227,7 @@ fn minutes_to_ticks(raw: &str) -> Option<u32> {
     if !n.is_finite() || n < 0.0 {
         return None;
     }
-    let minutes = n.min(MAX_RECHARGE_MINUTES);
-    let ticks = (minutes * f64::from(TICKS_PER_MINUTE)).floor();
+    let ticks = (n * f64::from(TICKS_PER_MINUTE)).floor();
     if ticks <= 0.0 {
         Some(0)
     } else if ticks >= f64::from(u32::MAX) {
@@ -1317,7 +1253,7 @@ fn entry_value<'a>(entries: &'a [(String, String)], key: &str) -> Option<&'a str
         .map(|(_, v)| v.as_str())
 }
 
-fn expand_faction_squad(index: &HashMap<String, &[(String, String)]>, faction: u8) -> Vec<String> {
+fn expand_faction_squad(index: &HashMap<String, &[(String, String)]>, faction: u8) -> Vec<CargoGroup> {
     match faction {
         0 => expand_named_squad(index, "AllyParaDropInf", "AllyParaDropNum"),
         1 => expand_named_squad(index, "SovParaDropInf", "SovParaDropNum"),
@@ -1330,7 +1266,7 @@ fn expand_named_squad(
     index: &HashMap<String, &[(String, String)]>,
     inf_key: &str,
     num_key: &str,
-) -> Vec<String> {
+) -> Vec<CargoGroup> {
     let Some(general) = index.get("general") else {
         return Vec::new();
     };
@@ -1338,9 +1274,6 @@ fn expand_named_squad(
     let nums = split_csv(entry_value(general, num_key).unwrap_or(""));
     let mut out = Vec::new();
     for (inf, num_raw) in infs.iter().zip(nums.iter()) {
-        if out.len() >= MAX_DROP {
-            break;
-        }
         let n = match parse_i32_floor(num_raw) {
             Some(v) if v > 0 => v as u32,
             _ => continue,
@@ -1349,12 +1282,7 @@ fn expand_named_squad(
         if id.is_empty() {
             continue;
         }
-        for _ in 0..n {
-            if out.len() >= MAX_DROP {
-                break;
-            }
-            out.push(id.clone());
-        }
+        out.push(CargoGroup { type_id: id, remaining: n });
     }
     out
 }
@@ -1489,6 +1417,35 @@ mod tests {
             y: 10,
             hp: 100,
             kind: 0,
+        }
+    }
+
+    #[test]
+    fn high_index_support_and_large_squad_keep_rule_identity() {
+        let mut sections = para_sections("1", "no");
+        for i in 1..=129 {
+            let id = format!("S{i}");
+            sections.get_mut("SuperWeaponTypes").unwrap().push((i.to_string(), id.clone()));
+            sections.insert(id, vec![("Type".into(), "IronCurtain".into())]);
+        }
+        sections.get_mut("GAPAD").unwrap().push(("SuperWeapon2".into(), "S129".into()));
+        sections.insert("General".into(), vec![
+            ("AllyParaDropInf".into(), "E1,E1".into()),
+            ("AllyParaDropNum".into(), "10000000,2".into()),
+        ]);
+        let battle = open_battle(vec![player_pad(1), foe(2)]);
+        let mut meta = HashMap::new();
+        insert_meta(&mut meta, 1, "GAPAD");
+        let mut support = Support::new(Some(&sections), 0);
+        assert_eq!(support.squad_faction.len(), 2);
+        assert_eq!(support.squad_faction[0].remaining, 10_000_000);
+        assert_eq!(support.squad_faction[1].remaining, 2);
+        assert!(support.gift_by_index(SIDE_PLAYER, 100, true));
+        for _ in 0..2 {
+            support.sync(&battle, &meta, true);
+            assert!(support.owned.contains_key(&(SIDE_PLAYER, 100)));
+            assert!(support.owned.contains_key(&(SIDE_PLAYER, 129)));
+            assert_eq!(support.owned.len(), 3);
         }
     }
 

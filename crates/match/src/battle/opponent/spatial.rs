@@ -6,8 +6,7 @@
 //! occupants × ThreatPerOccupant fold in at publish. Seat refresh rebuilds from
 //! the battle snapshot only on the strategy clock (no per-tick
 //! full-unit remap). Shared base / hit / roster indices live in
-//! `threat::StrategyShare`. publish + air buffers cover a full
-//! `MAX_UNITS` field so multi-seat refreshes do not truncate threat stats.
+//! `threat::StrategyShare`. Publication and air buffers follow the live roster.
 //! Published id lookups use a reusable index (no linear 查重 on rebuild).
 //! Grid slot keys and air membership ids keep HashMap indices so large inserts
 //! stay near-amortized O(1) instead of scanning the sparse table each time.
@@ -22,9 +21,6 @@ pub(super) type HouseCell = (i32, i32);
 
 /// Threat bucket is 4×4 cells.
 const BUCKET_SHIFT: i32 = 2;
-/// Occupied threat slots per owner grid (sparse).
-/// Sized for a full line of publishes with ±1 falloff (≫64 entries).
-const SLOT_CAP: usize = 1024;
 /// Air tracker: 20×20 buckets over the map extent.
 const AIR_SIDE: i32 = 20;
 /// Air bucket count (fixed 20×20).
@@ -61,32 +57,12 @@ pub(super) struct FieldContribution {
     pub building: bool,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-struct Slot {
-    key: u32,
-    value: i32,
-}
-
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 struct HouseGrid {
     owner: u8,
-    slots: [Slot; SLOT_CAP],
-    len: u16,
     revision: u32,
-    /// slot key → index into `slots[..len]` (avoids O(len) insert 查重).
-    keys: HashMap<u32, u16>,
-}
-
-impl Default for HouseGrid {
-    fn default() -> Self {
-        Self {
-            owner: 0,
-            slots: [Slot::default(); SLOT_CAP],
-            len: 0,
-            revision: 0,
-            keys: HashMap::new(),
-        }
-    }
+    // Read by key only. Zero-value cells are removed on withdrawal.
+    values: HashMap<u32, i32>,
 }
 
 /// Per-seat spatial threat (hostile technos projected onto 4×4 buckets ±1 falloff).
@@ -95,7 +71,7 @@ impl Default for HouseGrid {
 pub(super) struct SpatialThreat {
     published: Vec<Published>,
     /// id → published index (avoids linear scans on publish / withdraw / rebuild).
-    id_index: HashMap<u32, u16>,
+    id_index: HashMap<u32, usize>,
     /// Sparse owner grids (one per viewer seat that received a contribution).
     grids: Vec<HouseGrid>,
     /// Reusable descending-id order for [`Self::rebuild`].
@@ -141,11 +117,7 @@ impl SpatialThreat {
         self.grids
             .iter()
             .find(|g| g.owner == owner)
-            .and_then(|g| {
-                g.keys
-                    .get(&key)
-                    .map(|&i| g.slots[i as usize].value)
-            })
+            .and_then(|g| g.values.get(&key).copied())
             .unwrap_or(0)
     }
 
@@ -208,7 +180,6 @@ impl SpatialThreat {
     ) {
         let bucket = threat_bucket(cell);
         let idx = self.published.len();
-        debug_assert!(idx < u16::MAX as usize, "published entries exceed u16 index");
         self.published.push(Published {
             id,
             source,
@@ -216,7 +187,7 @@ impl SpatialThreat {
             value,
             building,
         });
-        self.id_index.insert(id, idx as u16);
+        self.id_index.insert(id, idx);
         self.distribute(source, bucket, value, viewers, allied);
     }
 
@@ -226,7 +197,7 @@ impl SpatialThreat {
         viewers: &[u8],
         allied: &dyn Fn(u8, u8) -> bool,
     ) {
-        let Some(i) = self.id_index.remove(&id).map(usize::from) else {
+        let Some(i) = self.id_index.remove(&id) else {
             return;
         };
         let last = self.published.len().saturating_sub(1);
@@ -234,7 +205,7 @@ impl SpatialThreat {
         if i < last {
             // Fix index for the entry swapped into `i`.
             let moved_id = self.published[i].id;
-            self.id_index.insert(moved_id, i as u16);
+            self.id_index.insert(moved_id, i);
         }
         self.distribute(entry.source, entry.bucket, -entry.value, viewers, allied);
     }
@@ -252,7 +223,7 @@ impl SpatialThreat {
         let Some(&idx) = self.id_index.get(&id) else {
             return;
         };
-        let prev = self.published[idx as usize];
+        let prev = self.published[idx];
         if prev.building {
             return;
         }
@@ -278,9 +249,7 @@ impl SpatialThreat {
             "spatial rebuild owner out of skirmish range: {owner}"
         );
         let gi = self.ensure_grid(owner);
-        self.grids[gi].slots = [Slot::default(); SLOT_CAP];
-        self.grids[gi].len = 0;
-        self.grids[gi].keys.clear();
+        self.grids[gi].values.clear();
         self.revision = self.revision.wrapping_add(1);
         self.grids[gi].revision = self.revision;
         // Higher id first (stable reverse registration order); reuse order_buf.
@@ -333,7 +302,7 @@ impl SpatialThreat {
                 value: e.value,
                 building: e.building,
             });
-            self.id_index.insert(e.id, idx as u16);
+            self.id_index.insert(e.id, idx);
         }
         self.rebuild(owner, true, allied);
     }
@@ -396,42 +365,28 @@ impl SpatialThreat {
                     continue;
                 }
                 let delta = if value < 0 { -part } else { part };
-                let len = self.grids[gi].len as usize;
-                if let Some(&si) = self.grids[gi].keys.get(&key) {
-                    let slot = &mut self.grids[gi].slots[si as usize];
-                    let next = (slot.value + delta).max(0);
-                    if next != slot.value {
-                        changed = true;
-                        slot.value = next;
+                use std::collections::hash_map::Entry;
+                match self.grids[gi].values.entry(key) {
+                    Entry::Occupied(mut cell) => {
+                        let next = cell.get().saturating_add(delta).max(0);
+                        if next != *cell.get() {
+                            changed = true;
+                            if next == 0 {
+                                cell.remove();
+                            } else {
+                                *cell.get_mut() = next;
+                            }
+                        }
                     }
-                } else if delta > 0 && len < SLOT_CAP {
-                    self.grids[gi].slots[len] = Slot { key, value: delta };
-                    self.grids[gi].keys.insert(key, len as u16);
-                    self.grids[gi].len = (len as u16).saturating_add(1);
-                    changed = true;
+                    Entry::Vacant(cell) if delta > 0 => {
+                        cell.insert(delta);
+                        changed = true;
+                    }
+                    _ => {}
                 }
             }
         }
-        // Compact zero slots when changed; keep `keys` aligned with slots.
         if changed {
-            let len = self.grids[gi].len as usize;
-            let mut w = 0usize;
-            for r in 0..len {
-                let slot = self.grids[gi].slots[r];
-                if slot.value > 0 {
-                    if w != r {
-                        self.grids[gi].slots[w] = slot;
-                    }
-                    self.grids[gi].keys.insert(slot.key, w as u16);
-                    w += 1;
-                } else {
-                    self.grids[gi].keys.remove(&slot.key);
-                }
-            }
-            for z in w..len {
-                self.grids[gi].slots[z] = Slot::default();
-            }
-            self.grids[gi].len = w as u16;
             self.revision = self.revision.wrapping_add(1);
             self.grids[gi].revision = self.revision;
         }
@@ -464,7 +419,7 @@ pub(super) struct AirTracker {
     /// (id, bucket_key) — reusable member buffer.
     members: Vec<(u32, i16)>,
     /// id → members index (incremental track / remove without O(n) 查重).
-    id_index: HashMap<u32, u16>,
+    id_index: HashMap<u32, usize>,
 }
 
 impl Default for AirTracker {
@@ -509,33 +464,31 @@ impl AirTracker {
     pub(super) fn track(&mut self, id: u32, cell: HouseCell) {
         let next = self.bucket_for(cell);
         if let Some(&i) = self.id_index.get(&id) {
-            self.members[i as usize].1 = next;
+            self.members[i].1 = next;
             return;
         }
         let idx = self.members.len();
-        debug_assert!(idx < u16::MAX as usize, "air members exceed u16 index");
         self.members.push((id, next));
-        self.id_index.insert(id, idx as u16);
+        self.id_index.insert(id, idx);
     }
 
     /// Append after [`Self::clear`] / fresh tracker (no id scan).
     pub(super) fn track_fresh(&mut self, id: u32, cell: HouseCell) {
         let next = self.bucket_for(cell);
         let idx = self.members.len();
-        debug_assert!(idx < u16::MAX as usize, "air members exceed u16 index");
         self.members.push((id, next));
-        self.id_index.insert(id, idx as u16);
+        self.id_index.insert(id, idx);
     }
 
     pub(super) fn remove(&mut self, id: u32) {
-        let Some(i) = self.id_index.remove(&id).map(usize::from) else {
+        let Some(i) = self.id_index.remove(&id) else {
             return;
         };
         let last = self.members.len().saturating_sub(1);
         self.members.swap_remove(i);
         if i < last {
             let moved_id = self.members[i].0;
-            self.id_index.insert(moved_id, i as u16);
+            self.id_index.insert(moved_id, i);
         }
     }
 
@@ -573,15 +526,15 @@ impl AirTracker {
         written
     }
 
-    pub(super) fn len(&self) -> u8 {
-        u8::try_from(self.members.len().min(u8::MAX as usize)).unwrap_or(u8::MAX)
+    pub(super) fn len(&self) -> usize {
+        self.members.len()
     }
 }
 
 struct AirBucketIter {
-    keys: [i16; 64],
-    len: u8,
-    at: u8,
+    keys: [i16; AIR_BUCKETS],
+    len: usize,
+    at: usize,
 }
 
 impl AirBucketIter {
@@ -600,13 +553,12 @@ impl AirBucketIter {
         let north = ((center - cardinal(0, -1)) / AIR_SIDE as i16) as i32;
         let south = ((cardinal(0, 1) - center) / AIR_SIDE as i16) as i32;
         let west = (center - cardinal(-1, 0)) as i32;
-        let mut keys = [0i16; 64];
-        let mut len = 0u8;
-        let push = |keys: &mut [i16; 64], len: &mut u8, v: i16| {
-            if (*len as usize) < keys.len() {
-                keys[*len as usize] = v;
-                *len = len.saturating_add(1);
-            }
+        let mut keys = [0i16; AIR_BUCKETS];
+        let mut len = 0usize;
+        // Each key belongs to one quadrant or axis of the map.
+        let push = |keys: &mut [i16; AIR_BUCKETS], len: &mut usize, v: i16| {
+            keys[*len] = v;
+            *len += 1;
         };
         push(&mut keys, &mut len, center);
         for (count, step) in [
@@ -650,7 +602,7 @@ impl Iterator for AirBucketIter {
         if self.at >= self.len {
             return None;
         }
-        let v = self.keys[self.at as usize];
+        let v = self.keys[self.at];
         self.at = self.at.saturating_add(1);
         Some(v)
     }
@@ -729,6 +681,22 @@ pub(super) fn refresh_field_from_units<I>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sparse_threat_keeps_more_than_a_thousand_buckets_and_clears_them() {
+        let mut grid = SpatialThreat::default();
+        let owner = grid.ensure_grid(1);
+        for i in 0..144 {
+            let cell = ((i % 12) * 4, (i / 12) * 4);
+            grid.adjust(owner, cell, 40);
+        }
+        assert_eq!(grid.grids[owner].values.len(), 144 * 9);
+        assert_eq!(grid.at(1, (176, 176)), 40);
+        for i in 0..144 {
+            grid.adjust(owner, ((i % 12) * 4, (i / 12) * 4), -40);
+        }
+        assert!(grid.grids[owner].values.is_empty());
+    }
 
     #[test]
     fn spatial_falloff_neighbours_and_withdraw() {

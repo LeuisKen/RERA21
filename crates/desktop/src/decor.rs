@@ -2435,19 +2435,7 @@ fn lerp(a: f64, b: f64, t: f64) -> f64 {
 }
 
 fn parse_foundation(text: &str) -> (i32, i32) {
-    let lower = text.trim().to_ascii_lowercase();
-    let mut parts = lower.split('x');
-    let w = parts
-        .next()
-        .and_then(|s| s.trim().parse::<i32>().ok())
-        .unwrap_or(1)
-        .max(1);
-    let h = parts
-        .next()
-        .and_then(|s| s.trim().parse::<i32>().ok())
-        .unwrap_or(1)
-        .max(1);
-    (w, h)
+    rera21_match::rules::parse_foundation_size(text).unwrap_or((1, 1))
 }
 
 fn foundation_for_bridge(id: i32, art_foundation: &str) -> (i32, i32) {

@@ -18,15 +18,18 @@ const LOCAL_MAX_LEVEL: u32 = 9;
 #[derive(Debug)]
 pub struct BattleClock {
     level: u32,
-    /// Accumulator in tick units (1 = one sim step). Fractional part is alpha.
-    acc: f64,
+    /// Whole ticks awaiting a later batch, independent of playback speed.
+    pending: u64,
+    /// Sub-tick interpolation phase, kept separate even under sustained load.
+    fraction: f64,
 }
 
 impl Default for BattleClock {
     fn default() -> Self {
         Self {
             level: DEFAULT_LEVEL,
-            acc: 0.0,
+            pending: 0,
+            fraction: 0.0,
         }
     }
 }
@@ -54,77 +57,48 @@ impl BattleClock {
         SPEED_HZ[self.level as usize]
     }
 
-    /// Clear fractional remainder only; keep the current speed level.
+    /// Discard all pending ticks and the interpolation phase, keeping speed.
     pub fn reset(&mut self) {
-        self.acc = 0.0;
+        self.pending = 0;
+        self.fraction = 0.0;
     }
 
     pub fn alpha(&self) -> f64 {
-        if !self.acc.is_finite() || self.acc <= 0.0 {
-            0.0
-        } else if self.acc >= 1.0 {
-            1.0
-        } else {
-            self.acc
-        }
+        self.fraction.max(0.0)
     }
 
-    /// Emit 0..8 steps (0..24 at 7/8, 0..48 at local 9). Long frames drop excess debt, keep fraction.
-    /// `running == false` freezes remainder. Non-finite / negative `delta_ms` is a no-op.
-    /// Oversized products that overflow to non-finite reset the accumulator and emit 0.
+    /// Emit one batch of at most 8 steps (24 at 7/8, 48 at local 9).
+    /// Later calls, including zero deltas, drain previously accrued ticks.
+    /// A pause or invalid delta leaves both pending steps and phase untouched.
     pub fn advance(&mut self, delta_ms: f64, running: bool, fast: bool) -> u32 {
-        if !running {
-            return 0;
-        }
-        if !delta_ms.is_finite() {
+        if !running || !delta_ms.is_finite() || delta_ms < 0.0 {
             return 0;
         }
         if delta_ms > 0.0 {
-            let hz = if fast {
-                FAST_FORWARD_HZ
-            } else {
-                SPEED_HZ[self.level as usize]
-            };
-            // Multiply first so huge deltas overflow to non-finite (hz/1000 < 1 would not).
-            let add = (delta_ms * f64::from(hz)) / 1000.0;
-            if !add.is_finite() {
-                self.acc = 0.0;
+            let hz = if fast { FAST_FORWARD_HZ } else { self.hz() };
+            let ticks = delta_ms * f64::from(hz) / 1000.0;
+            // The first unrepresentable whole tick is 2^64. Reject before
+            // casting, as a saturating float cast would poison future batches.
+            if ticks >= u64::MAX as f64 {
                 return 0;
             }
-            self.acc += add;
-        } else if delta_ms < 0.0 {
-            return 0;
+            let phase = self.fraction + ticks.fract();
+            let carry = (phase + STEP_EPS) as u32;
+            let Some(pending) = self
+                .pending
+                .checked_add(ticks as u64)
+                .and_then(|n| n.checked_add(u64::from(carry)))
+            else {
+                return 0;
+            };
+            self.pending = pending;
+            // Keep any tiny negative rounding correction for the next delta.
+            self.fraction = phase - f64::from(carry);
         }
 
-        if !self.acc.is_finite() {
-            self.acc = 0.0;
-            return 0;
-        }
-
-        let mut whole = (self.acc + STEP_EPS).floor();
-        if whole < 0.0 {
-            whole = 0.0;
-        }
-
-        let max_steps = max_steps_for(self.level);
-
-        if whole > f64::from(max_steps) {
-            // Cap and drop runaway debt; keep only the sub-tick remainder.
-            self.acc -= whole;
-            if self.acc < 0.0 {
-                self.acc = 0.0;
-            }
-            if self.acc >= 1.0 {
-                self.acc -= self.acc.floor();
-            }
-            return max_steps;
-        }
-
-        self.acc -= whole;
-        if self.acc < 0.0 {
-            self.acc = 0.0;
-        }
-        whole as u32
+        let steps = self.pending.min(u64::from(max_steps_for(self.level)));
+        self.pending -= steps;
+        steps as u32
     }
 }
 
@@ -254,6 +228,17 @@ mod tests {
         c
     }
 
+    fn assert_batches(c: &mut BattleClock, mut remaining: u32, budget: u32) {
+        let alpha = c.alpha();
+        while remaining > 0 {
+            let batch = remaining.min(budget);
+            assert_eq!(c.advance(0.0, true, false), batch);
+            assert_eq!(c.alpha(), alpha);
+            remaining -= batch;
+        }
+        assert_eq!(c.advance(0.0, true, false), 0);
+    }
+
     #[test]
     fn default_is_speed_six_with_zero_alpha() {
         let mut c = BattleClock::default();
@@ -300,12 +285,12 @@ mod tests {
         assert!(c.alpha() >= 0.0 && c.alpha() < 0.05);
 
         assert_eq!(c.advance(10_000.0, true, false), MAX_STEPS_NORMAL);
-        assert!(c.alpha() >= 0.0 && c.alpha() <= 1.0);
-        assert!(c.advance(1000.0 / 60.0, true, false) <= 1);
+        assert_batches(&mut c, 600 - MAX_STEPS_NORMAL, MAX_STEPS_NORMAL);
+        assert_eq!(c.advance(1000.0 / 60.0, true, false), 1);
     }
 
     #[test]
-    fn pause_freezes_remainder_reset_clears_alpha_only() {
+    fn pause_freezes_remainder_reset_keeps_speed() {
         let mut c = clock_at(6.0);
         c.advance(1000.0 / 60.0 / 2.0, true, false);
         let frozen = c.alpha();
@@ -353,15 +338,17 @@ mod tests {
     }
 
     #[test]
-    fn hidden_tab_recovery_caps_without_debt() {
+    fn slow_frame_catches_up_alongside_new_ticks() {
         let mut c = clock_at(6.0);
-        assert_eq!(c.advance(5_000.0, true, false), MAX_STEPS_NORMAL);
-        assert!(c.alpha() >= 0.0 && c.alpha() <= 1.0);
-        let mut got = 0u32;
+        let mut got = c.advance(5_000.0, true, false);
+        assert_eq!(got, MAX_STEPS_NORMAL);
         for _ in 0..60 {
-            got += c.advance(1000.0 / 60.0, true, false);
+            let batch = c.advance(1000.0 / 60.0, true, false);
+            assert!(batch <= MAX_STEPS_NORMAL);
+            got += batch;
         }
-        assert_eq!(got, 60);
+        assert_eq!(got, 360);
+        assert_eq!(c.advance(0.0, true, false), 0);
     }
 
     #[test]
@@ -465,17 +452,17 @@ mod tests {
 
     #[test]
     fn step_caps_differ_for_normal_and_fast_tiers() {
-        for level in 0u32..=6 {
-            let mut c = clock_at(f64::from(level));
-            assert_eq!(c.advance(60_000.0, true, false), MAX_STEPS_NORMAL);
-            assert!(c.alpha() >= 0.0 && c.alpha() <= 1.0);
-            assert!(c.advance(1000.0 / f64::from(c.hz()), true, false) <= 1);
-        }
-        for level in [7u32, 8] {
-            let mut c = clock_at(f64::from(level));
-            assert_eq!(c.advance(60_000.0, true, false), MAX_STEPS_FAST);
-            assert!(c.alpha() >= 0.0 && c.alpha() <= 1.0);
-            assert!(c.advance(1000.0 / f64::from(c.hz()), true, false) <= 1);
+        for level in 0..=9 {
+            let mut c = clock_local(level);
+            let budget = match level {
+                0..=6 => MAX_STEPS_NORMAL,
+                7..=8 => MAX_STEPS_FAST,
+                _ => MAX_STEPS_EXTREME,
+            };
+            let expected = 60 * c.hz();
+            assert_eq!(c.advance(60_000.0, true, false), budget);
+            assert_batches(&mut c, expected - budget, budget);
+            assert_eq!(c.advance(1000.0 / f64::from(c.hz()), true, false), 1);
         }
     }
 
@@ -502,19 +489,17 @@ mod tests {
     }
 
     #[test]
-    fn extreme_long_frames_cap_without_backlog() {
+    fn long_frames_keep_pending_ticks_and_fraction_separate() {
         let mut c6 = clock_at(6.0);
         c6.advance(1000.0 / 60.0 / 3.0, true, false);
         assert_eq!(c6.advance(120_000.0, true, false), MAX_STEPS_NORMAL);
-        assert!(c6.alpha() >= 0.0 && c6.alpha() < 1.0);
-        assert!(c6.advance(1.0, true, false) <= 1);
+        assert!((c6.alpha() - 1.0 / 3.0).abs() < STEP_EPS);
+        assert_batches(&mut c6, 7_200 - MAX_STEPS_NORMAL, MAX_STEPS_NORMAL);
 
         let mut c8 = clock_at(8.0);
         assert_eq!(c8.advance(1_000_000.0, true, false), MAX_STEPS_FAST);
-        let rem = c8.alpha();
-        assert!((0.0..1.0).contains(&rem));
-        assert!(c8.advance(1000.0 / 300.0, true, false) <= 1);
-        assert!(c8.alpha() >= 0.0 && c8.alpha() <= 1.0);
+        assert_batches(&mut c8, 300_000 - MAX_STEPS_FAST, MAX_STEPS_FAST);
+        assert_eq!(c8.advance(1000.0 / 300.0, true, false), 1);
     }
 
     #[test]
@@ -545,12 +530,28 @@ mod tests {
     }
 
     #[test]
-    fn overflow_acc_resets_without_emitting() {
+    fn invalid_and_out_of_range_deltas_neither_add_nor_consume_pending_ticks() {
         let mut c = clock_at(8.0);
-        // Push accumulator into non-finite territory via huge delta.
-        assert_eq!(c.advance(f64::MAX, true, false), 0);
-        assert_eq!(c.alpha(), 0.0);
+        assert_eq!(c.advance(105.0, true, false), MAX_STEPS_FAST);
+        for invalid in [f64::NAN, f64::INFINITY, -1.0, 1e21, f64::MAX] {
+            assert_eq!(c.advance(invalid, true, false), 0);
+            assert_eq!(c.alpha(), 0.5);
+        }
+        assert_batches(&mut c, 31 - MAX_STEPS_FAST, MAX_STEPS_FAST);
         assert_eq!(c.advance(1000.0 / 300.0, true, false), 1);
+    }
+
+    #[test]
+    fn pending_integer_overflow_rejects_only_the_invalid_addition() {
+        let mut c = clock_at(7.0);
+        assert_eq!(c.advance(12.5, true, false), 1);
+        assert_eq!(c.advance(1e20, true, false), MAX_STEPS_FAST);
+        assert_eq!(c.advance(1e20, true, false), 0);
+        assert_eq!(c.alpha(), 0.5);
+        assert_eq!(c.advance(0.0, true, false), MAX_STEPS_FAST);
+        c.reset();
+        assert_eq!(c.advance(0.0, true, false), 0);
+        assert_eq!(c.alpha(), 0.0);
     }
 
     #[test]
@@ -576,15 +577,17 @@ mod tests {
     }
 
     #[test]
-    fn local_extreme_caps_at_forty_eight_without_debt() {
+    fn sustained_low_refresh_retains_fifteen_minutes_at_local_extreme() {
         let mut c = clock_local(9);
-        assert_eq!(c.advance(60_000.0, true, false), MAX_STEPS_EXTREME);
-        assert!(c.alpha() >= 0.0 && c.alpha() < 1.0);
-        assert!(c.advance(1000.0 / 900.0, true, false) <= 1);
-
-        c.advance(1000.0 / 900.0 / 3.0, true, false);
-        assert_eq!(c.advance(1_000_000.0, true, false), MAX_STEPS_EXTREME);
-        assert!(c.alpha() >= 0.0 && c.alpha() < 1.0);
+        let seconds = 15 * 60;
+        let mut emitted = 0;
+        for _ in 0..seconds * 15 {
+            let steps = c.advance(1000.0 / 15.0, true, false);
+            assert_eq!(steps, MAX_STEPS_EXTREME);
+            emitted += steps;
+        }
+        assert_batches(&mut c, seconds * 900 - emitted, MAX_STEPS_EXTREME);
+        assert!(c.alpha() < STEP_EPS);
     }
 
     #[test]
@@ -660,6 +663,31 @@ mod tests {
         assert!(!m.is_paused());
         assert_eq!(m.advance(1000.0 / 60.0 / 2.0), 1);
         assert!(m.alpha() < 0.05);
+    }
+
+    #[test]
+    fn pause_speed_changes_and_reset_with_a_pending_batch() {
+        let mut m = MatchClock::new();
+        m.set_fast(true);
+        assert_eq!(m.advance(212.5), MAX_STEPS_NORMAL); // 25.5 ticks
+        m.pause();
+        assert_eq!(m.advance(0.0), 0);
+        assert_eq!(m.advance(60_000.0), 0);
+        assert_eq!(m.alpha(), 0.5);
+        m.set_fast(false);
+        m.set_local_speed(9);
+        m.resume();
+        assert_eq!(m.advance(5.0), 22); // 17.5 pending + 4.5 at the new rate
+        assert_eq!(m.alpha(), 0.0);
+        assert_eq!(m.advance(0.0), 0);
+        assert_eq!(m.advance(105.0), MAX_STEPS_EXTREME);
+        m.pause();
+        m.reset();
+        assert!(m.is_paused());
+        assert_eq!(m.speed(), 9);
+        assert_eq!(m.alpha(), 0.0);
+        m.resume();
+        assert_eq!(m.advance(0.0), 0);
     }
 
     #[test]

@@ -1,31 +1,16 @@
 //! Player action decode / queue / apply for the battle session.
-//! Mirrors baseline `ActionType` + `ActionQueue` / `LocalSkirmishActionQueue`
-//! and routes `OrderUnits` / `ToggleAlliance` into [`super::orders`].
-//!
-//! # Integrator wiring (outside this card's write set)
-//! In `crates/match/src/battle.rs`:
-//! - `mod actions;`
-//! - Hold `actions::SessionActions` on `BattleSession` (or process one-shot)
-//! - Each network / UI turn: `session_actions.push_*` then
-//!   `session_actions.dequeue_and_apply(&mut ApplyCtx { … })`
-//! - Map JSON `Request` variants onto `PlayerAction` where appropriate
-//! - Production `UpdateQueue` continues to use `Factory` (this module only
-//!   validates / admits quantities)
 
 use rera21_sim::battle::Battle;
 use rera21_sim::orders::admission::{Limits, QueueUpdate, admit_queue_update};
-use rera21_sim::orders::batch::{ActionBatch, ActorQueue};
+use rera21_sim::orders::batch::ActorQueue;
 use rera21_sim::orders::undo::UndoLog;
 use rera21_sim::orders::{
-    ActionKind, ORDER_UNIT_LIMIT, OrderFocus, OrderKind, OrderSpec,
+    ActionKind, OrderFocus, OrderKind, OrderSpec,
 };
 
 use super::orders::{
-    OrderResult, dispatch_alliance, dispatch_order, dispatch_stop, player_owned,
+    OrderResult, dispatch_alliance, dispatch_order, dispatch_stop,
 };
-
-/// Soft cap on pending actions per local skirmish actor.
-const ACTION_QUEUE_CAP: usize = 256;
 
 /// Decoded player action (strong types — no script objects).
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -275,14 +260,9 @@ impl SessionActions {
             PlayerAction::SelectUnits { ids } => Some(ids.clone()),
             _ => None,
         };
-        if !self.queue.push_for_limited(actor, action, ACTION_QUEUE_CAP) {
-            return false;
-        }
+        self.queue.push_for(actor, action);
         if let Some(ids) = select {
             self.selection = ids;
-            if self.selection.len() > ORDER_UNIT_LIMIT as usize {
-                self.selection.truncate(ORDER_UNIT_LIMIT as usize);
-            }
         }
         let _ = self.undo.push(actor);
         true
@@ -298,9 +278,6 @@ impl SessionActions {
         let mut owned = ids.to_vec();
         if owned.is_empty() {
             owned.extend_from_slice(&self.selection);
-        }
-        if owned.len() > ORDER_UNIT_LIMIT as usize {
-            owned.truncate(ORDER_UNIT_LIMIT as usize);
         }
         self.push(PlayerAction::OrderUnits {
             kind,
@@ -402,14 +379,9 @@ impl SessionActions {
     /// Drain and apply every pending action through `ctx`.
     pub fn dequeue_and_apply(&mut self, ctx: &mut ApplyCtx<'_>) -> ApplySummary {
         let mut summary = ApplySummary::default();
-        // Move attributed entries into a reusable local batch.
-        let mut ready: ActionBatch<PlayerAction> = ActionBatch::new();
+        self.undo.clear();
         for entry in self.queue.dequeue_attributed() {
-            ready.push(entry.action.clone());
-        }
-        let actions = ready.dequeue_all();
-        for action in actions.iter() {
-            match apply_one(action, ctx) {
+            match apply_one(&entry.action, ctx) {
                 ApplyOne::Ok => summary.applied = summary.applied.saturating_add(1),
                 ApplyOne::Rejected => summary.rejected = summary.rejected.saturating_add(1),
                 ApplyOne::HandledExtern => summary.external = summary.external.saturating_add(1),
@@ -505,9 +477,6 @@ fn apply_one(action: &PlayerAction, ctx: &mut ApplyCtx<'_>) -> ApplyOne {
             queued,
             ids,
         } => {
-            if ids.is_empty() || !player_owned(ctx.battle, ids) {
-                return ApplyOne::Rejected;
-            }
             // Stop is never queued.
             let result = if *kind == OrderKind::Stop {
                 dispatch_stop(ctx.battle, ids, ctx.width, ctx.height)
@@ -629,10 +598,7 @@ pub fn order_units_from_payload(
     selection: &[u32],
 ) -> Option<PlayerAction> {
     let kind = payload.order_kind()?;
-    let mut ids = selection.to_vec();
-    if ids.len() > ORDER_UNIT_LIMIT as usize {
-        ids.truncate(ORDER_UNIT_LIMIT as usize);
-    }
+    let ids = selection.to_vec();
     Some(PlayerAction::OrderUnits {
         kind,
         focus: payload.focus(),
@@ -663,13 +629,25 @@ pub fn apply_order_spec(
     )
 }
 
-/*
-Parent-file call sites still required:
 
-crates/match/src/battle.rs
-  - field `actions: actions::SessionActions`
-  - handle(): map Request → push_* / orders::dispatch_*
-    (forceMove/forceAttack/gather/dock/reload/load/deploy/rally/primary/alliance)
-  - ExternalActions for place/sell/support/factory/repair-mode
-  - step: dequeue_and_apply; then orders::apply_order_effects (nine hooks)
-*/
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn large_selection_survives_wire_and_pending_actions() {
+        let ids: Vec<_> = (1..=512).rev().collect();
+        let mut actions = SessionActions::new(0);
+        assert!(actions.push(PlayerAction::SelectUnits { ids: ids.clone() }));
+        let payload = OrderUnitsPayload::decode(&[OrderKind::Move as u8, 1, 7, 0, 8, 0]).unwrap();
+        let decoded = order_units_from_payload(payload, actions.selection()).unwrap();
+        for _ in 0..300 {
+            assert!(actions.push_order_units(OrderKind::Move, payload.focus(), false, &[]));
+        }
+        assert_eq!(actions.pending_len(), 301);
+        for _ in 0..300 {
+            assert_eq!(actions.undo_last().as_ref(), Some(&decoded));
+        }
+        assert!(matches!(decoded, PlayerAction::OrderUnits { ids: received, .. } if received == ids));
+    }
+}

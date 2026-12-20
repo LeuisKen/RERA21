@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use rera21_sim::battle::{Battle, KIND_BASE, KIND_INFANTRY, MOBILITY_FLY, Unit};
 
-use super::super::{MAX_UNITS, UnitMeta, advance_next_id, configure_techno};
+use super::super::{UnitMeta, advance_next_id, configure_techno};
 use super::powers::{
     PowerGlobals, Powers, ShieldKind, CAPTURE_BAND_COUNTS, CELL_3X3, NATIVE_SPREAD,
 };
@@ -829,10 +829,6 @@ impl SpyPlaneEffect {
             return false;
         };
         if techno.mobility != MOBILITY_FLY {
-            return false;
-        }
-        let occupied = battle.units().len().saturating_add(battle.carried_count());
-        if occupied >= MAX_UNITS {
             return false;
         }
         // Approach: three deterministic map-edge seeds (baseline SpyPlane).
