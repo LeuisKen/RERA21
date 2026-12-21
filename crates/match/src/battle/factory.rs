@@ -747,6 +747,21 @@ impl Factory {
         }
     }
 
+    /// Borrow the same job used by place / place_type. No HUD queue projection.
+    pub(super) fn ready_building(&self, type_id: Option<&str>) -> Option<(&str, i32, i32)> {
+        let head = match type_id {
+            Some(tid) => {
+                let job = self.tabs[self.queue_of_type(tid)?].head()?;
+                if !eq_id(&job.type_id, tid) {
+                    return None;
+                }
+                job
+            }
+            None => project_current(&self.tabs)?.1,
+        };
+        (head.kind == KIND_BUILDING && head.ready).then_some((&head.type_id, head.w, head.h))
+    }
+
     pub(super) fn place(
         &mut self,
         b: &mut Battle,
@@ -765,7 +780,9 @@ impl Factory {
             (qi as usize, job.clone())
         };
         let placed = commit_place(b, rules, meta, next_id, (x, y), &job, self.ally_build)?;
-        self.note_free_unit(b, rules, meta, next_id, placed);
+        if let Some(id) = placed {
+            self.note_free_unit(b, rules, meta, next_id, id);
+        }
         let _ = self.tabs[qi].items.pop_front();
         self.tabs[qi].paused = false;
         if self.tabs.iter().all(|q| q.is_empty()) {
@@ -798,7 +815,9 @@ impl Factory {
             head.clone()
         };
         let placed = commit_place(b, rules, meta, next_id, cell, &job, self.ally_build)?;
-        self.note_free_unit(b, rules, meta, next_id, placed);
+        if let Some(id) = placed {
+            self.note_free_unit(b, rules, meta, next_id, id);
+        }
         *self.lifetime_built.entry(job.type_id.clone()).or_insert(0) += 1;
         let _ = self.tabs[qi].items.pop_front();
         self.tabs[qi].paused = false;
@@ -1997,7 +2016,7 @@ fn commit_place(
     cell: (i32, i32),
     job: &Job,
     ally_build: bool,
-) -> Result<u32, &'static str> {
+) -> Result<Option<u32>, &'static str> {
     let (x, y) = cell;
     let w = job.w;
     let h = job.h;
@@ -2014,6 +2033,15 @@ fn commit_place(
     }
     if !adjacent_to_own(b, rules, meta, x, y, w, h, adjacent, ally_build) {
         return Err("cannot_place");
+    }
+    // The queue paid once for the origin. Fillers do not allocate unit IDs,
+    // activate building traits, or draw additional credits.
+    if let Some(wall) = rules.wall_material(techno) {
+        if !b.build_wall(wall, SIDE_PLAYER, x, y) {
+            return Err("cannot_place");
+        }
+        b.score_production(SIDE_PLAYER, techno.kind);
+        return Ok(None);
     }
     if !advance_next_id(b, meta, next_id) {
         return Err("unit_cap");
@@ -2056,7 +2084,7 @@ fn commit_place(
     super::construction::Placement::Player.begin(b, id, rules, techno);
     b.score_production(SIDE_PLAYER, techno.kind);
     *next_id = next_id.saturating_add(1);
-    Ok(id)
+    Ok(Some(id))
 }
 
 fn spawn_mobile(
@@ -2708,6 +2736,66 @@ mod tests {
         assert!(pile.enabled, "POWER alias should unlock barracks");
         let refn = catalog.iter().find(|c| c.type_id == "GAREFN").unwrap();
         assert!(refn.enabled, "POWER alias should unlock refinery");
+    }
+
+    #[test]
+    fn wall_queue_bills_the_origin_once_and_sell_targets_only_one_segment() {
+        use super::super::{BattleResponse, BattleSession, Request};
+        let mut ini = allied_rules_sections();
+        ini.get_mut("BuildingTypes").unwrap().push(("6".into(), "GAWALL".into()));
+        ini.extend(sections(&[
+            ("OverlayTypes", &[("5", "ROCK"), ("9", "FENCE")]),
+            ("FENCE", &[("Wall", "yes"), ("Strength", "300"), ("DamageLevels", "3")]),
+            ("GAWALL", &[
+                ("Wall", "yes"), ("ToOverlay", "fence"), ("Strength", "300"), ("GuardRange", "5"),
+                ("Adjacent", "8"), ("Cost", "100"), ("BuildCat", "Combat"), ("Foundation", "1x1"),
+                ("Owner", "Americans"), ("TechLevel", "1"), ("Prerequisite", "GACNST"),
+            ]),
+        ]));
+        let rules = Rules::new(&ini);
+        let (mut b, mut meta, mut next_id) = yard_battle();
+        let mut grid = rera21_sim::map::terrain::Grid::default();
+        grid.resize(16, 16);
+        assert!(b.bind_terrain(grid));
+        b.bind_wall_types(&rules.overlay_walls);
+        let mut factory = Factory::new(0);
+        factory.refresh(&b, &rules, &meta);
+        for x in [6, 11] {
+            factory.build(&mut b, "GAWALL").unwrap();
+            let total = factory.view().1.unwrap().total;
+            for _ in 0..total {
+                factory.tick(&mut b, &rules, &mut meta, &mut next_id);
+            }
+            if x == 6 {
+                factory.place(&mut b, &rules, &mut meta, &mut next_id, x, 2).unwrap();
+            } else {
+                assert_eq!(factory.place_type(&mut b, &rules, &mut meta, &mut next_id,
+                    (6, 2), "GAWALL"), Err("cannot_place"));
+                assert!(factory.ready_building(Some("GAWALL")).is_some());
+                factory.place_type(&mut b, &rules, &mut meta, &mut next_id,
+                    (x, 2), "GAWALL").unwrap();
+            }
+        }
+        assert_eq!((next_id, meta.len(), b.units().len()), (2, 1, 1));
+        assert_eq!(b.credits(), 9800);
+        let mut session = BattleSession::new();
+        session.width = 16;
+        session.height = 16;
+        session.rules = Some(rules);
+        session.battle = Some(b);
+        session.factory = factory;
+        session.unit_meta = meta;
+        assert!(session.is_wall_type("gawall"));
+        assert_eq!(session.wall_segments((6, 2), (11, 2)).count(), 6);
+        assert!(!session.can_place_wall(7, 2));
+        assert!(session.can_sell_wall(8, 2));
+        assert!(matches!(session.dispatch(Request::SellWall { x: 8, y: 2 }),
+            BattleResponse::State { .. }));
+        assert_eq!(session.battle.as_ref().unwrap().credits(), 9800);
+        assert!(session.can_place_wall(8, 2));
+        assert!(!session.can_sell_wall(8, 2));
+        let neighbors: Vec<_> = session.wall_segments((7, 2), (9, 2)).collect();
+        assert_eq!(neighbors, [(7, 2, 1, 8, 0), (9, 2, 1, 2, 0)]);
     }
 
     #[test]

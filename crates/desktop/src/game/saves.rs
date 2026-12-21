@@ -272,7 +272,7 @@ fn rebuild(source: Source, cfg: Config, progress: &Progress) -> Result<Box<Resto
     }
     update(16)?;
     let (land, mut session, _, map, rules, facings) = startup::load_scenario(&lib, &cfg)?;
-    let mut decor = startup::load_decor(&lib, &cfg, &land, &map);
+    let mut decor = startup::load_decor(&lib, &cfg, &land, &map, &session);
     update(24)?;
     let state = journal::restore(&mut body, header.tick, &mut session, &mut decor, |tick| {
         let ratio = u64::from(tick) * 70 / u64::from(header.tick.max(1));

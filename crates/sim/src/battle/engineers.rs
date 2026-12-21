@@ -401,6 +401,15 @@ impl Battle {
                 self.clear_capture_at(eng_ui);
                 return;
             }
+            // Capture both cells before consuming the engineer. The alert
+            // belongs to the engineer's house, the effect to the repair hut.
+            let engineer = self.units[eng_ui];
+            self.push_radar_event(
+                super::RadarEventKind::BridgeRepaired,
+                engineer.side,
+                (engineer.x, engineer.y),
+                (hut.x, hut.y),
+            );
         } else {
             self.units[building_ui].hp = self.unit_max_hp(building_ui);
             self.agents[building_ui].order = Order::Idle;
@@ -876,12 +885,23 @@ mod tests {
         assert!(b.field_destroy_bridge_at(5,3));
         assert!(b.repair_building(1,2));
         assert!(b.repair_building(3,2));
+        assert!(b.drain_radar_pulses().is_empty());
         b.tick_engineers();
         assert_eq!(b.units[0].hp, 0);
         assert!(b.units[2].hp > 0);
         assert_eq!(b.agents[2].engineer_target, None);
         assert_eq!(b.engineer_target(3,2), None);
         assert!(b.field_bridge_overlay(5,3).unwrap().2);
+        assert_eq!(b.drain_radar_pulses(), [crate::battle::RadarPulse {
+            kind: crate::battle::RadarEventKind::BridgeRepaired,
+            side: SIDE_PLAYER,
+            x: 1,
+            y: 3,
+            source: (2, 3),
+            tick: b.tick_count(),
+        }]);
+        b.tick_engineers();
+        assert!(b.drain_radar_pulses().is_empty());
     }
 
     #[test]

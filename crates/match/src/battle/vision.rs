@@ -23,7 +23,7 @@
 mod detection;
 
 pub use detection::{
-    GapPulseRow, RadarHud, RadarHudDto, RadarPulseDto, ally_reveal_applies,
+    BridgeRepairCue, GapPulseRow, RadarHud, RadarHudDto, RadarPulseDto, ally_reveal_applies,
     apply_friendly_gap_darken, apply_gap_pulses, apply_hostile_gaps, drain_and_apply_gaps,
     ingest_sim_radar, live_gap_disks, live_gap_disks_into, sim_unit_visible_in_bank,
     sim_unit_visible_to_player, sync_detection_after_tick, sync_friendly_gap_darken,

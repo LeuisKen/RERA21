@@ -24,24 +24,28 @@ pub(super) struct RadarCover {
 }
 
 impl RadarCover {
-    pub fn update(&mut self, enabled: bool, len: usize, now: Instant) {
+    /// Report the start of each direction change exactly once. Initial load,
+    /// restored frames and visits that merely step the sheet are silent.
+    pub fn update(&mut self, enabled: bool, len: usize, now: Instant) -> bool {
         let epoch = *self.epoch.get_or_insert(now);
         let last = len.saturating_sub(1);
         let target = if enabled { last } else { 0 };
+        let changed = self.requested.is_some_and(|old| old != enabled);
         if self.requested != Some(enabled) {
             // Start at the correct endpoint on initial load. Subsequent signal
             // reversals retain both the current frame and the pending timer.
-            self.moving = self.requested.replace(enabled).is_some();
+            self.requested = Some(enabled);
+            self.moving = changed;
         }
         if !self.moving || last == 0 {
             self.frame = target;
             self.moving = false;
-            return;
+            return changed;
         }
         self.frame = self.frame.min(last);
         let tick = now.saturating_duration_since(epoch).as_millis() / COVER_TICK_MS;
         if tick < self.next_tick {
-            return;
+            return changed;
         }
         // A due UI visit advances one image and rearms the timer from now.
         // A slow presentation must not skip through the rest of the sheet.
@@ -52,6 +56,7 @@ impl RadarCover {
             self.frame.saturating_sub(1)
         };
         self.moving = self.frame != target;
+        changed
     }
 
     pub fn transitioning(&self) -> bool {
@@ -256,6 +261,22 @@ impl SavedIndicators {
 mod tests {
     use super::*;
     use crate::canvas::Image;
+
+    #[test]
+    fn radar_sound_follows_edges_not_animation_frames_or_save_restoration() {
+        let now = Instant::now();
+        for initial in [false, true] {
+            let mut cover = RadarCover::default();
+            assert!(!cover.update(initial, 33, now));
+            assert!(cover.update(!initial, 33, now));
+            assert!(!cover.update(!initial, 33, now + Duration::from_millis(64)));
+            let saved = SavedIndicators::capture(&PowerMeter::default(), &cover, now);
+            let (_, mut restored) = saved.restore(now);
+            assert!(!restored.update(!initial, 33, now));
+            assert!(restored.update(initial, 33, now));
+            assert!(!restored.update(initial, 33, now));
+        }
+    }
 
     #[test]
     fn radar_cover_steps_on_four_ui_ticks_and_opens_at_the_last_image() {

@@ -80,6 +80,7 @@ decisions! {
     Garrison { ids: Vec<u32>, target: u32 },
     Support { key: String, x: i32, y: i32 },
     ChronoShift { key: String, source: [i32; 2], target: [i32; 2] },
+    SellWall { x: i32, y: i32 },
 }
 
 impl Decision {
@@ -91,6 +92,7 @@ impl Decision {
             | Self::AttackGround { x, y, .. }
             | Self::AttackTerrain { x, y, .. }
             | Self::AttackMove { x, y, .. }
+            | Self::SellWall { x, y }
             | Self::Place { x, y, .. }
             | Self::Support { x, y, .. } => {
                 let cells = -MAX_MAP_AXIS..=MAX_MAP_AXIS;

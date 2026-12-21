@@ -1,7 +1,7 @@
 //! Upright sprites and the depth relief of structures share a ground-relative
 //! axis. Smaller values are nearer. Only test pixels where two sheets overlap.
 
-use super::{Image, SHADOW_A};
+use super::{Canvas, Image, SHADOW_A};
 use std::borrow::Cow;
 use std::sync::Arc;
 
@@ -115,10 +115,23 @@ struct Wall {
     relief: Arc<Relief>,
 }
 
+impl Wall {
+    fn depth_base(&self, scroll: i32) -> i32 {
+        self.relief
+            .upright
+            .map_or(self.base, |b| Upright::new(b - self.base, 0, scroll).seed)
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Walls {
     // A cache eviction during the pass must not invalidate an earlier layer.
     painted: Vec<Wall>,
+    // Ground scenery precedes the unit pass. Later structures must not
+    // compete with their own factory underlay or delivery layers.
+    scenery_end: usize,
+    scroll: i32,
+    mask: Occlusion,
     // Horizontal bands in logical canvas coordinates. Edge bands include
     // offscreen margins so no geometry is dropped during scrolling.
     bands: [Vec<usize>; 9],
@@ -128,7 +141,144 @@ fn band(x: i32) -> usize {
     x.div_euclid(128).clamp(0, 8) as usize
 }
 
+/// Source byte ranges hidden by an earlier surface. Only touched rows
+/// need scratch space; the cached RGBA and material planes stay immutable.
+#[derive(Default)]
+pub(super) struct Occlusion {
+    runs: Vec<(usize, usize)>,
+    next: usize,
+    row: Vec<u8>,
+}
+
+impl Occlusion {
+    fn hide(&mut self, start: usize, end: usize) {
+        self.runs.push((start, end));
+    }
+
+    pub(super) fn visible_row<'a>(&'a mut self, start: usize, pixels: &'a [u8]) -> &'a [u8] {
+        let end = start + pixels.len();
+        let mut copied = false;
+        while let Some(&(a, b)) = self.runs.get(self.next) {
+            if a >= end {
+                break;
+            }
+            if b > start {
+                if !copied {
+                    self.row.clear();
+                    self.row.extend_from_slice(pixels);
+                    copied = true;
+                }
+                self.row[a.max(start) - start..b.min(end) - start].fill(0);
+            }
+            self.next += 1;
+        }
+        if copied { &self.row } else { pixels }
+    }
+}
+
+impl Relief {
+    fn base(&self, y: i32, lift: i32, scroll: i32) -> i32 {
+        let base = self.adjust - y - lift;
+        self.upright
+            .map_or(base, |b| Upright::new(b - base, 0, scroll).seed)
+    }
+}
+
 impl Walls {
+    pub(crate) fn begin_scene(&mut self, scroll: i32) {
+        self.scroll = scroll;
+    }
+
+    pub(crate) fn register_scenery(&mut self, img: &Image, at: (i32, i32), lift: i32) {
+        self.register(img, at, lift);
+        self.scenery_end = self.painted.len();
+    }
+
+    /// Compare only overlapping, covered fragments. A building uses its own
+    /// relief, a detached apron lies on the ground and shadows never occlude.
+    pub(crate) fn blit_structure(
+        &mut self,
+        c: &mut Canvas,
+        img: &Image,
+        (x, y): (i32, i32),
+        lift: i32,
+        light: impl Into<crate::lighting::BodyLight>,
+        opacity: u8,
+    ) {
+        if self.scenery_end == 0 || img.w == 0 || img.h == 0 {
+            c.blit_faded(img, x, y, light, opacity);
+            return;
+        }
+        let relief = img.relief.as_deref();
+        let base = relief.map_or(0, |r| r.base(y, lift, self.scroll));
+        let mask = &mut self.mask;
+        mask.runs.clear();
+        for column in band(x)..=band(x + img.w as i32 - 1) {
+            for &idx in &self.bands[column] {
+                if idx >= self.scenery_end {
+                    break;
+                }
+                let other = &self.painted[idx];
+                let left = x.max(other.x);
+                if band(left) != column {
+                    continue;
+                }
+                let right = (x + img.w as i32).min(other.x + other.w);
+                let top = y.max(other.y);
+                let end = (y + img.h as i32).min(other.y + other.h);
+                if left >= right || top >= end {
+                    continue;
+                }
+                let near = other.depth_base(self.scroll);
+                for row in top..end {
+                    let span = &other.relief.spans[(row - other.y) as usize];
+                    let origin = other.x + span.first;
+                    let first = left.max(origin);
+                    let last = right.min(origin + span.len);
+                    if first >= last {
+                        continue;
+                    }
+                    let start = span.start + (first - origin) as usize;
+                    let old = &other.relief.samples[start..start + (last - first) as usize];
+                    let sy = (row - y) as usize;
+                    let mut src = (sy * img.w + (first - x) as usize) * 4;
+                    let mut run = None;
+                    for (offset, &z) in old.iter().enumerate() {
+                        let alpha = img.pixels[src + 3];
+                        let covered = z != CLEAR
+                            && alpha != 0
+                            && (alpha <= SHADOW_A || {
+                                let depth = if let Some(r) = relief {
+                                    let span = &r.spans[sy];
+                                    let col = first + offset as i32 - x - span.first;
+                                    base + i32::from(r.samples[span.start + col as usize])
+                                } else {
+                                    -row - lift - 3
+                                };
+                                depth >= near + i32::from(z)
+                            });
+                        if covered {
+                            run.get_or_insert(src);
+                        } else if let Some(a) = run.take() {
+                            mask.hide(a, src);
+                        }
+                        src += 4;
+                    }
+                    if let Some(a) = run {
+                        mask.hide(a, src);
+                    }
+                }
+            }
+        }
+        if mask.runs.is_empty() {
+            c.blit_faded(img, x, y, light, opacity);
+        } else {
+            mask.runs.sort_unstable();
+            mask.next = 0;
+            c.blit_masked(img, (x, y), light.into(), opacity, mask);
+        }
+    }
+
     pub(crate) fn register(&mut self, img: &Image, (x, y): (i32, i32), lift: i32) {
         if let Some(relief) = &img.relief {
             for strip in &mut self.bands[band(x)..=band(x + img.w as i32 - 1)] {
@@ -182,10 +332,7 @@ impl Walls {
                 if left >= right || top >= end {
                     continue;
                 }
-                let base = match wall.relief.upright {
-                    None => wall.base,
-                    Some(b) => Upright::new(b - wall.base, 0, scroll).seed,
-                };
+                let base = wall.depth_base(scroll);
                 for row in top..end {
                     let span = &wall.relief.spans[(row - wall.y) as usize];
                     let origin = wall.x + span.first;
@@ -216,6 +363,73 @@ impl Walls {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pixel(c: &Canvas, x: usize, y: usize) -> [u8; 4] {
+        let i = 4 * (y * c.w + x);
+        c.pixels[i..i + 4].try_into().unwrap()
+    }
+
+    const WALL: [u8; 4] = [60, 100, 30, 255];
+    const BODY: [u8; 4] = [180, 10, 200, 255];
+
+    #[test]
+    fn relief_clips_behind_the_pillar_but_not_in_front_or_through_a_hole() {
+        let mut c = Canvas::new();
+        let mut scenery = Image::new(5, 1, WALL.repeat(5));
+        scenery.pixels[11] = 0;
+        scenery.cache_relief(0, None, |_, _| -10);
+        let mut building = Image::new(5, 1, BODY.repeat(5));
+        building.pixels[16..20].copy_from_slice(&[0, 0, 0, SHADOW_A]);
+        building.mark_emissive(3);
+        building.cache_relief(0, None, |x, _| [-8, -10, -8, -12, 0][x as usize]);
+        let cached = building.clone();
+        let mut walls = Walls::default();
+        walls.register_scenery(&scenery, (126, 10), 0);
+        c.blit(&scenery, 126, 10);
+        walls.blit_structure(&mut c, &building, (126, 10), 0, [4096; 3], 255);
+        // Front, tie, transparent gap, protruding roof and cast shadow.
+        assert_eq!(
+            (126..131).map(|x| pixel(&c, x, 10)).collect::<Vec<_>>(),
+            [WALL, WALL, BODY, BODY, WALL]
+        );
+        walls.blit_structure(&mut c, &building, (126, 10), 15, [4096; 3], 255);
+        assert_eq!(pixel(&c, 126, 10), BODY);
+        assert_eq!(pixel(&c, 130, 10), WALL);
+        assert_eq!(building, cached);
+    }
+
+    #[test]
+    fn apron_and_factory_layers_keep_the_same_upright_occluder_while_scrolling() {
+        let mut c = Canvas::new();
+        let mut post = Image::new(1, 2, WALL.repeat(2));
+        post.shp_bottom = Some(26);
+        post.cache_upright();
+        let apron = Image::new(4, 2, BODY.repeat(8));
+        let mut under = apron.clone();
+        under.cache_relief(0, None, |_, _| -10);
+        let mut front = Image::new(4, 2, [230, 30, 70, 255].repeat(8));
+        front.cache_relief(0, None, |_, _| -10);
+        for (x, y, scroll) in [(-1, -1, 11), (126, 10, 0), (127, 11, -1)] {
+            let mut walls = Walls::default();
+            walls.begin_scene(scroll);
+            // Register right to left. One row spans a band boundary.
+            for wx in [x + 3, x + 1] {
+                c.blit(&post, wx, y);
+                walls.register_scenery(&post, (wx, y), 0);
+            }
+            let at = (x, y);
+            let read = |c: &Canvas, dx: i32| pixel(c, (x + dx) as usize, (y + 1) as usize);
+            walls.blit_structure(&mut c, &apron, at, 0, [4096; 3], 255);
+            assert_eq!([read(&c, 1), read(&c, 2), read(&c, 3)], [WALL, BODY, WALL]);
+            walls.blit_structure(&mut c, &under, at, 0, [4096; 3], 255);
+            walls.register(&under, at, 0);
+            walls.blit_structure(&mut c, &front, at, 0, [4096; 3], 255);
+            assert_eq!(
+                [read(&c, 1), read(&c, 2), read(&c, 3)],
+                [WALL, [230, 30, 70, 255], WALL]
+            );
+        }
+    }
 
     #[test]
     fn canopy_cuts_the_rear_sprite_across_bands_but_preserves_front_and_holes() {

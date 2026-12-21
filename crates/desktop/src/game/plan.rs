@@ -206,6 +206,7 @@ impl Plan {
             | Request::PauseBuild { .. }
             | Request::Place { .. }
             | Request::Sell { .. }
+            | Request::SellWall { .. }
             | Request::CancelBuild { .. }
             | Request::CancelAllBuild { .. }
             | Request::Support { .. } | Request::ChronoShift { .. } => return Err(request),

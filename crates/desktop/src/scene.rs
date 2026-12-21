@@ -50,6 +50,8 @@ const MISSING_LABEL: [u8; 4] = [255, 80, 255, 255];
 #[cfg(test)]
 const TRACER: [u8; 4] = [255, 236, 160, 255];
 const PLACE_OK: [u8; 4] = [80, 220, 120, 200];
+// Less opaque than the paid origin, so the span is clearly a preview.
+const WALL_LINK: [u8; 4] = [0, 200, 0, 128];
 const PLACE_BAD: [u8; 4] = [220, 70, 70, 200];
 
 /// Each successful step delivers a fresh batch. Input-only snapshots and
@@ -363,7 +365,9 @@ fn draw_units<'a>(
         if let Some((img, ox, oy)) = art.building_bib(lib, type_id, art.unit_owner(session, unit), damaged) {
             // Independent bib ox/oy from Art — same pose foot as the body.
             // Bib pads share the terrain exposure, without target-click highlight.
-            c.blit_gain(img, pose.x + ox, pose.y + oy, light.body(land,unit, 0));
+            let lift = i32::from(land.z_at(unit.x, unit.y)) * HALF_H;
+            decks.scenery.blit_structure(c, img, (pose.x + ox, pose.y + oy), lift,
+                light.body(land, unit, 0), 255);
         }
         if let Some(session) = session {
             door::plan_factory_door(
@@ -541,9 +545,7 @@ fn draw_units<'a>(
                     Cow::Borrowed(img)
                 };
                 let at = (pose.x + ox, pose.y + oy);
-                if unit.kind == KIND_BASE {
-                    walls.register(img, at, i32::from(land.z_at(unit.x, unit.y)) * HALF_H);
-                } else if index < first_above {
+                if unit.kind != KIND_BASE && index < first_above {
                     walls.clip(&mut visible, at, pose.y, decks.scroll_y, || {
                         session.and_then(|s| s.surface_position(unit.id))
                             .map_or_else(|| i32::from(land.z_at(unit.x, unit.y)) * HALF_H,
@@ -574,8 +576,14 @@ fn draw_units<'a>(
                 } else {
                     opacity
                 };
-                c.blit_faded(img, pose.x + ox, pose.y + oy,
-                    light.body_in_shade(land, unit, pose.flash_q8, shade), opacity);
+                let gain = light.body_in_shade(land, unit, pose.flash_q8, shade);
+                if unit.kind == KIND_BASE {
+                    let lift = i32::from(land.z_at(unit.x, unit.y)) * HALF_H;
+                    walls.blit_structure(c, img, at, lift, gain, opacity);
+                    walls.register(img, at, lift);
+                } else {
+                    c.blit_faded(img, at.0, at.1, gain, opacity);
+                }
                 if unit.kind == KIND_VEHICLE
                     && let Some(time) = session.and_then(|s| s.harvest_animation(unit.id))
                 {
@@ -1187,7 +1195,13 @@ fn draw_cursors(
             let spec = place_spec(state, type_id);
             let (cx, cy) = spec.origin((cx, cy));
             // Whole footprint is one verdict — never paint a mixed green/red ghost.
-            let ok = place_allowed(land, state, units, cx, cy, &spec, session);
+            let ok = place_allowed(land, state, units, cx, cy, &spec, session)
+                && session.is_none_or(|s| !s.is_wall_type(type_id) || s.can_place_wall(cx, cy));
+            if ok && let Some(session) = session {
+                session.wall_preview(type_id, cx, cy, |x, y| {
+                    draw_iso_cell(c, land, cam, x, y, WALL_LINK, false);
+                });
+            }
             let color = if ok { PLACE_OK } else { PLACE_BAD };
             for dy in 0..spec.h {
                 for dx in 0..spec.w {
@@ -1254,7 +1268,7 @@ fn place_allowed(
                 return false;
             }
             if let Some(session) = session {
-                if !session.explored_cell(cx, cy) {
+                if !session.explored_cell(cx, cy) || session.wall_at(cx, cy) {
                     return false;
                 }
             } else if let Some(shroud) = shroud.as_ref() {
@@ -1433,15 +1447,16 @@ fn draw_iso_cell(
     rx: i32,
     ry: i32,
     color: [u8; 4],
-    fill: bool,
+    outline: bool,
 ) {
     // Diamond tips via half-cell world projections (matches terrain HALF_W/HALF_H).
     let top = cell_frac_to_screen(land, cam, rx as f64 - 0.5, ry as f64 - 0.5);
     let right = cell_frac_to_screen(land, cam, rx as f64 + 0.5, ry as f64 - 0.5);
     let bottom = cell_frac_to_screen(land, cam, rx as f64 + 0.5, ry as f64 + 0.5);
     let left = cell_frac_to_screen(land, cam, rx as f64 - 0.5, ry as f64 + 0.5);
-    if fill {
-        fill_quad(c, top, right, bottom, left, color);
+    fill_quad(c, top, right, bottom, left, color);
+    if !outline {
+        return;
     }
     draw_line(c, top.0, top.1, right.0, right.1, solid(color));
     draw_line(c, right.0, right.1, bottom.0, bottom.1, solid(color));

@@ -18,7 +18,7 @@
 //! - On alliance form / building birth / capture: [`ally_reveal_applies`] then
 //!   paint the base footprint via [`super::VisionState::reveal_building`].
 
-use rera21_sim::battle::{Battle, RadarPulse};
+use rera21_sim::battle::{Battle, RadarEventKind, RadarPulse};
 use rera21_sim::world::{VisionLink, VisionParty, reveals_allied_base};
 
 use super::{VisionBank, VisionState};
@@ -46,11 +46,26 @@ pub struct RadarPulseDto {
     pub tick: u32,
 }
 
+/// The hut is a world sound source. Only the engineer's house gets the
+/// notification cell; no actor identity crosses the visibility boundary.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BridgeRepairCue {
+    pub hut: (i32, i32),
+    pub local_alert: Option<(i32, i32)>,
+    pub tick: u32,
+}
+
+impl BridgeRepairCue {
+    pub const EVENT_TYPE: u8 = RadarEventKind::BridgeRepaired as u8;
+}
+
 /// Session-local radar lamp + pulse ring (no sim mutation).
 #[derive(Clone, Debug, Default)]
 pub struct RadarHud {
     enabled: bool,
     pulses: Vec<RadarPulseDto>,
+    /// One-shot presentation batch, independent of retained marker history.
+    repairs: Vec<BridgeRepairCue>,
     /// Max retained pulses (deterministic trim from the front).
     cap: usize,
 }
@@ -60,6 +75,7 @@ impl RadarHud {
         Self {
             enabled: false,
             pulses: Vec::new(),
+            repairs: Vec::new(),
             cap: cap.max(1),
         }
     }
@@ -86,6 +102,13 @@ impl RadarHud {
     /// Ingest typed [`RadarPulse`] values from `battle.drain_radar_pulses()`.
     pub fn ingest_radar_pulses(&mut self, viewer: u8, pulses: &[RadarPulse]) {
         for p in pulses {
+            if p.kind == RadarEventKind::BridgeRepaired {
+                self.repairs.push(BridgeRepairCue {
+                    hut: p.source,
+                    local_alert: (p.side == viewer).then_some((p.x, p.y)),
+                    tick: p.tick,
+                });
+            }
             if p.side != viewer {
                 continue;
             }
@@ -97,6 +120,10 @@ impl RadarHud {
             });
         }
         self.trim();
+    }
+
+    pub fn drain_bridge_repairs(&mut self) -> impl Iterator<Item = BridgeRepairCue> + '_ {
+        self.repairs.drain(..)
     }
 
     fn trim(&mut self) {
@@ -436,6 +463,24 @@ mod tests {
         assert_eq!(hud.dto().pulses.len(), 2);
         assert_eq!(hud.dto().pulses[0].x, 1);
         assert_eq!(hud.dto().pulses[1].kind, 5);
+    }
+
+    #[test]
+    fn bridge_repairs_preserve_each_world_sound_and_only_the_viewers_alerts() {
+        let mut hud = RadarHud::new(1);
+        for (tick, side) in [(71, 0), (72, 1), (73, 0)] {
+            hud.ingest_radar_pulses(0, &[RadarPulse {
+                kind: RadarEventKind::BridgeRepaired,
+                x: 10, y: 11, source: (11, 11), side, tick,
+            }]);
+        }
+        assert_eq!(hud.dto().pulses.len(), 1);
+        assert_eq!(hud.drain_bridge_repairs().collect::<Vec<_>>(), [
+            BridgeRepairCue { hut: (11, 11), local_alert: Some((10, 11)), tick: 71 },
+            BridgeRepairCue { hut: (11, 11), local_alert: None, tick: 72 },
+            BridgeRepairCue { hut: (11, 11), local_alert: Some((10, 11)), tick: 73 },
+        ]);
+        assert_eq!(hud.drain_bridge_repairs().count(), 0);
     }
 
     #[test]

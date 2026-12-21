@@ -190,8 +190,10 @@ pub(super) fn load_scenario(lib: &Library, cfg: &Config) -> Result<LoadedScenari
 }
 
 /// Map decor overlays.
-pub(super) fn load_decor(lib: &Library, cfg: &Config, land: &Terrain, map_ini: &Ini) -> Decor {
-    Decor::load(lib, &cfg.profile, land, map_ini)
+pub(super) fn load_decor(
+    lib: &Library, cfg: &Config, land: &Terrain, map_ini: &Ini, session: &BattleSession,
+) -> Decor {
+    Decor::load_with_session(lib, &cfg.profile, land, map_ini, Some(session))
 }
 
 /// A mission's local house has its own remap, independent of skirmish seats.
@@ -275,7 +277,7 @@ fn home_waypoint(campaign: bool, map: &Ini) -> Option<u32> {
 pub(super) fn prepare_sync(lib: &mut Library, cfg: &Config) -> Result<Parts, String> {
     mount_side(lib, cfg.faction)?;
     let (land, session, state, map_ini, hud_rules, initial_facings) = load_scenario(lib, cfg)?;
-    let decor = load_decor(lib, cfg, &land, &map_ini);
+    let decor = load_decor(lib, cfg, &land, &map_ini, &session);
     let ArtHudBundle {
         art,
         fog,
@@ -355,7 +357,8 @@ pub(super) fn advance(
                 .map_ini
                 .as_ref()
                 .ok_or_else(|| "startup decor without map_ini".to_string())?;
-            startup.decor = Some(load_decor(lib, cfg, land, map_ini));
+            let session = startup.session.as_ref().ok_or("startup missing session")?;
+            startup.decor = Some(load_decor(lib, cfg, land, map_ini, session));
             startup.bump(PCT_DECOR);
             startup.step = Step::ArtHud;
             Ok(false)

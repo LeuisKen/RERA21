@@ -42,7 +42,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rera21_sim::battle::{
     Ballistics, CrateRules, LocomotorKind, NavalProfile, Overload, PowerupKind, PowerupWeight, Quarters,
-    RadiationRules, Special, WeaponSpec,
+    RadiationRules, Special, WallMaterial, WeaponSpec,
 };
 
 /// Ordered INI sections: section name → `(key, value)` entries.
@@ -100,9 +100,9 @@ pub struct Rules {
     /// Non-flying VehicleTypes miners with valid Storage (lowercased id).
     miners: BTreeMap<String, MinerDefinition>,
     /// Zero-based map overlay slots. Non-wall overlays carry no blocking HP.
-    pub(crate) overlay_walls: Vec<u16>,
-    /// Same zero-based slots as overlay_walls. Unspecified walls need CrusherAll.
-    pub(crate) overlay_crushable: Vec<bool>,
+    pub(crate) overlay_walls: Vec<WallMaterial>,
+    /// Wall building index → ToOverlay slot, resolved once at load.
+    wall_links: BTreeMap<u16, u16>,
     /// Riparius.Value credits per ore unit (default 25).
     pub ore_value: u32,
     /// Cruentus.Value credits per gem unit (default 50).
@@ -191,7 +191,7 @@ impl Default for Rules {
             queue_capacity: DEFAULT_QUEUE_CAPACITY,
             miners: BTreeMap::new(),
             overlay_walls: Vec::new(),
-            overlay_crushable: Vec::new(),
+            wall_links: BTreeMap::new(),
             ore_value: DEFAULT_ORE_VALUE,
             gem_value: DEFAULT_GEM_VALUE,
             harvester_too_far: DEFAULT_HARVESTER_TOO_FAR,
@@ -348,7 +348,7 @@ impl Rules {
         let (powerups, icbm_type) = parse_powerups(&lookup);
         let radiation = general.radiation.to_rules();
         let rad_deploys = collect_rad_deploys(&lookup, &by_id);
-        let (overlay_walls, overlay_crushable) = parse_overlay_walls(&lookup);
+        let (overlay_walls, wall_links) = parse_overlay_walls(&lookup, &by_id);
         Self {
             skirmish_teams: teams::load(&lookup, &by_id),
             has_skirmish_teams: lookup.get("AITriggerTypes").is_some(),
@@ -357,7 +357,7 @@ impl Rules {
             queue_capacity: general.queue_capacity,
             miners: parse_miner_profiles(&lookup, general.chrono_harv_too_far),
             overlay_walls,
-            overlay_crushable,
+            wall_links,
             ore_value: parse_ore_gem_value(
                 lookup.value("Riparius", "Value").unwrap_or(""),
                 DEFAULT_ORE_VALUE,
@@ -403,6 +403,16 @@ impl Rules {
             icbm_type,
             mp: parse_mp_dialog(&lookup),
         }
+    }
+
+    pub(crate) fn wall_material(&self, techno: &Techno) -> Option<WallMaterial> {
+        if !techno.wall {
+            return None;
+        }
+        let slot = self.wall_links.get(&techno.index)?;
+        let mut wall = *self.overlay_walls.get(usize::from(*slot))?;
+        wall.range = techno.guard_range;
+        Some(wall)
     }
 
     /// Case-insensitive techno lookup by type id.
@@ -2063,13 +2073,16 @@ fn parse_ore_gem_value(raw: &str, default: u32) -> u32 {
 
 /// Map IDs index the ordered, case-insensitively deduplicated type list.
 /// Numeric keys in the INI are labels and can start at one or have gaps.
-fn parse_overlay_walls(lookup: &SectionIndex<'_>) -> (Vec<u16>, Vec<bool>) {
+fn parse_overlay_walls(
+    lookup: &SectionIndex<'_>,
+    by_id: &BTreeMap<String, Techno>,
+) -> (Vec<WallMaterial>, BTreeMap<u16, u16>) {
     let Some(types) = lookup.get("OverlayTypes") else {
         return Default::default();
     };
     let mut seen = BTreeSet::new();
     let mut walls = Vec::with_capacity(types.len());
-    let mut crushable = Vec::with_capacity(types.len());
+    let mut slots = BTreeMap::new();
     for (key, raw) in types {
         let name = raw.trim();
         if key.trim().parse::<i32>().is_err() || name.is_empty()
@@ -2082,10 +2095,37 @@ fn parse_overlay_walls(lookup: &SectionIndex<'_>) -> (Vec<u16>, Vec<bool>) {
         } else {
             0
         };
-        walls.push(hp);
-        crushable.push(hp != 0 && is_explicit_yes(lookup.value(name, "Crushable")));
+        let Ok(overlay) = u16::try_from(walls.len()) else { break };
+        if hp != 0 {
+            slots.insert(name.to_ascii_lowercase(), overlay);
+        }
+        walls.push(WallMaterial {
+            overlay,
+            strength: hp,
+            crushable: hp != 0 && is_explicit_yes(lookup.value(name, "Crushable")),
+            wood: lookup.value(name, "Armor").is_some_and(|a| a.trim().eq_ignore_ascii_case("wood")),
+            sellable: false,
+            damage_levels: lookup.value(name, "DamageLevels")
+                .and_then(parse_u16_clamped).unwrap_or(0).min(16) as u8,
+            range: 0,
+        });
     }
-    (walls, crushable)
+    let mut links = BTreeMap::new();
+    let mut bound = BTreeSet::new();
+    for (_, building) in lookup.get("BuildingTypes").unwrap_or_default() {
+        let Some(t) = map_get_normalized(by_id, building).filter(|t| t.kind == 2 && t.wall) else {
+            continue;
+        };
+        let Some(target) = lookup.value(&t.id, "ToOverlay") else { continue };
+        if let Some(&id) = map_get_normalized(&slots, target) {
+            links.insert(t.index, id);
+            // Sale checks the first building that declares the overlay.
+            if bound.insert(id) {
+                walls[usize::from(id)].sellable = !t.unsellable;
+            }
+        }
+    }
+    (walls, links)
 }
 
 /// VehicleTypes-only miners: Harvester=yes or id CMIN/HARV, non-flying, Storage 1..=65535.

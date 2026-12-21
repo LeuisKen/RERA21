@@ -250,7 +250,7 @@ impl Audio {
             Guard { .. } => result.general = Some("guardsound"),
             Scatter { .. } => result.general = Some("scattersound"),
             Repair { .. } => result.eva = Some("eva_repairing"),
-            Sell { .. } => {
+            Sell { .. } | SellWall { .. } => {
                 result.eva = Some("eva_structuresold");
                 result.general = Some("sellsound");
             }
@@ -386,6 +386,24 @@ impl Audio {
         if let Some(p) = id.and_then(|id| self.spatial(id, origin, (x, y), land, cam)) {
             self.send(Command::Play(p));
         }
+    }
+    pub fn radar_change(&self, online: bool) {
+        self.general(if online { "radaron" } else { "radaroff" });
+    }
+    pub fn bridge_repaired(
+        &self,
+        (x, y): (i32, i32),
+        announce: bool,
+        land: &Terrain,
+        cam: (i32, i32),
+    ) {
+        if announce {
+            self.eva("eva_bridgerepaired");
+        }
+        // An independent world effect. It can be global, spatial or absent
+        // according to the selected rules and sound catalog.
+        let id = self.cues.general.get("repairbridgesound").copied();
+        self.at(id, Origin::Cell(x, y), x, y, land, cam);
     }
     pub fn loss(&mut self, event: CombatVisual, ty: Option<&str>, land: &Terrain, cam: (i32, i32)) {
         match event.kind {

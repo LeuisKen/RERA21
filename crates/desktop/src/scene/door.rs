@@ -208,13 +208,10 @@ pub(super) fn blit_factory_door_sandwich(
     };
     let lift = i32::from(ctx.land.z_at(ctx.factory.x, ctx.factory.y)) * super::HALF_H;
     // These layers occlude neighbours. Our own product stays between them.
-    walls.register(under, (ctx.factory_pose.x + uox, ctx.factory_pose.y + uoy), lift);
-    c.blit_gain(
-        under,
-        ctx.factory_pose.x + uox,
-        ctx.factory_pose.y + uoy,
-        light.body(ctx.land,ctx.factory,ctx.factory_pose.flash_q8),
-    );
+    let at = (ctx.factory_pose.x + uox, ctx.factory_pose.y + uoy);
+    walls.blit_structure(c, under, at, lift,
+        light.body(ctx.land, ctx.factory, ctx.factory_pose.flash_q8), 255);
+    walls.register(under, at, lift);
 
     if ctx.plan.paint_vehicle {
         if let Some(vpose) = ctx.poses.iter().find(|p| p.id == ctx.plan.vehicle_id) {
@@ -247,13 +244,10 @@ pub(super) fn blit_factory_door_sandwich(
         // front vanishes mid-frame leave under and treat as handled (no double body).
         return true;
     };
-    walls.register(front, (ctx.factory_pose.x + fox, ctx.factory_pose.y + foy), lift);
-    c.blit_gain(
-        front,
-        ctx.factory_pose.x + fox,
-        ctx.factory_pose.y + foy,
-        light.body(ctx.land,ctx.factory,ctx.factory_pose.flash_q8),
-    );
+    let at = (ctx.factory_pose.x + fox, ctx.factory_pose.y + foy);
+    walls.blit_structure(c, front, at, lift,
+        light.body(ctx.land, ctx.factory, ctx.factory_pose.flash_q8), 255);
+    walls.register(front, at, lift);
     true
 }
 

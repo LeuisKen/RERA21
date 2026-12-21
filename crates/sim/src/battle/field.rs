@@ -48,6 +48,9 @@
 mod bridges;
 mod crates;
 mod radiation;
+mod walls;
+
+pub use walls::WallMaterial;
 
 use alloc::{collections::BTreeMap, vec::Vec};
 
@@ -184,6 +187,10 @@ pub(super) struct Field {
     // Keep insertion order for presentation, with sparse indices for map loading.
     overlays: Vec<FieldOverlay>,
     overlay_at: BTreeMap<(i16, i16), usize>,
+    /// Only placed walls have an owner. Key by row first for viewport queries.
+    wall_owners: BTreeMap<(i16, i16), u8>,
+    wall_types: Vec<WallMaterial>,
+    live_walls: usize,
     smudge_at: BTreeMap<(i16, i16), usize>,
     smudges: Vec<FieldSmudge>,
     debris: Vec<Debris>,
@@ -400,13 +407,19 @@ impl Battle {
         }
         let key = (overlay.x, overlay.y);
         let previous_hp = if let Some(&i) = self.field.overlay_at.get(&key) {
-            core::mem::replace(&mut self.field.overlays[i], overlay).wall_hp
+            let old = core::mem::replace(&mut self.field.overlays[i], overlay);
+            if old.wall_hp > 0 {
+                self.field.detach_wall(old);
+            }
+            old.wall_hp
         } else {
             self.field.overlay_at.insert(key, self.field.overlays.len());
             self.field.overlays.push(overlay);
             0
         };
         if overlay.wall_hp > 0 || previous_hp > 0 {
+            self.field.live_walls += usize::from(overlay.wall_hp > 0);
+            self.field.live_walls -= usize::from(previous_hp > 0);
             let _ = self.set_terrain_wall_with_crushability(
                 i32::from(overlay.x),
                 i32::from(overlay.y),
@@ -449,9 +462,15 @@ impl Battle {
             return None;
         }
         let i = entry.remove();
-        self.field.overlays.swap_remove(i);
+        let old = self.field.overlays.swap_remove(i);
+        // The moved tail can be one of the neighbors about to be retiled.
+        // Publish its new index before any lookup, even for mixed overlays.
         if let Some(moved) = self.field.overlays.get(i) {
             self.field.overlay_at.insert((moved.x, moved.y), i);
+        }
+        if wall {
+            self.field.live_walls -= 1;
+            self.field.detach_wall(old);
         }
         Some(wall)
     }

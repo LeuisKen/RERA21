@@ -14,6 +14,7 @@ use super::super::{
 };
 use crate::map::terrain::{BridgeDeck, Grid, LandKind, SpeedClass};
 
+const HIGH_DECK_LEVELS: u8 = 4;
 
 /// Overlay id ranges (classic RA2/YR Theater).
 pub mod overlay_ids {
@@ -90,6 +91,27 @@ pub struct BridgeSpec {
     pub kind: BridgeKind,
     pub high: bool,
     pub x_axis: bool,
+}
+
+impl BridgeSpec {
+    fn anchors(self) -> impl Iterator<Item = (i16, i16)> {
+        let dx = i32::from(self.end_x) - i32::from(self.start_x);
+        let dy = i32::from(self.end_y) - i32::from(self.start_y);
+        (0..=dx.abs().max(dy.abs())).map(move |n| {
+            let x = i32::from(self.start_x) + n * dx.signum();
+            let y = i32::from(self.start_y) + n * dy.signum();
+            (x as i16, y as i16)
+        })
+    }
+
+    /// The intact centre overlay for a newly installed section.
+    fn deck_overlay(self) -> (u16, u8) {
+        if self.high {
+            (high_bridge_overlay(self.kind, self.x_axis), if self.x_axis { 0 } else { 9 })
+        } else {
+            (low_bridge_overlay(self.kind, self.x_axis), 1)
+        }
+    }
 }
 
 /// A removed deck releases its occupants before the descent finishes.
@@ -497,22 +519,16 @@ impl Bridges {
 
     /// Flush dirty image updates (bridge trait tick).
     pub(super) fn flush_dirty(&mut self) {
-        let dirty = core::mem::take(&mut self.dirty);
-        for idx in dirty {
-            self.refresh_overlay(idx as usize);
+        for pos in 0..self.dirty.len() {
+            self.refresh_overlay(usize::from(self.dirty[pos]));
         }
+        self.dirty.clear();
     }
 
     // A missing authored section can be a torn endpoint as well as an
     // interior gap. The original span survives even after both ends collapse.
     fn gaps(&self, spec: BridgeSpec) -> impl Iterator<Item = (i16, i16)> + '_ {
-        let dx = i32::from(spec.end_x) - i32::from(spec.start_x);
-        let dy = i32::from(spec.end_y) - i32::from(spec.start_y);
-        (0..=dx.abs().max(dy.abs())).filter_map(move |n| {
-            let x = i32::from(spec.start_x) + n * dx.signum();
-            let y = i32::from(spec.start_y) + n * dy.signum();
-            self.piece_at(x,y).is_none().then_some((x as i16, y as i16))
-        })
+        spec.anchors().filter(move |&(x, y)| self.piece_at(x.into(), y.into()).is_none())
     }
 
     /// A hut operates the closest abutment at its own elevation. At a
@@ -621,7 +637,7 @@ impl Battle {
         } else {
             BridgeDeck::Low
         };
-        let elev = if high { 4 } else { 0 };
+        let elev = if high { HIGH_DECK_LEVELS } else { 0 };
         let _ = self.set_terrain_bridge(x, y, deck, elev, Some(LandKind::Road));
         true
     }
@@ -809,11 +825,7 @@ impl Battle {
         gaps.clear();
         gaps.extend(bridges.gaps(spec));
         let authored = bridges.spans.contains(&spec);
-        let overlay = if spec.high {
-            high_bridge_overlay(spec.kind, spec.x_axis)
-        } else {
-            low_bridge_overlay(spec.kind, spec.x_axis)
-        };
+        let (overlay, _) = spec.deck_overlay();
         let mut restored = Vec::with_capacity(gaps.len());
         for &(x,y) in &gaps {
             let id = if !spec.high {
@@ -826,9 +838,10 @@ impl Battle {
             }
         }
         bridges.scratch = gaps;
-        // Rebuild both neighbours of a repaired gap, including their
-        // connected-end frames. Keep unrelated sections untouched.
-        for i in 0..bridges.pieces.len() {
+        // Relinking marks the new sections and both neighbours. Refresh only
+        // those links so intact pavement keeps its authored texture variants.
+        for pos in 0..bridges.dirty.len() {
+            let i = usize::from(bridges.dirty[pos]);
             let p = &mut bridges.pieces[i];
             if p.alive() && p.high == spec.high && p.x_axis == spec.x_axis
                 && p.kind == spec.kind && on_span(&spec,p.x,p.y) {

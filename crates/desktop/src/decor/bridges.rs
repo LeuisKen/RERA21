@@ -1,5 +1,5 @@
-//! Bridge art is attached to the original map anchor, including while a
-//! broken span is invisible. Damage and repairs only switch cached frames.
+//! Bridge art is indexed at every section, including gaps in the map pack.
+//! Damage and repairs only switch cached frames.
 
 use super::*;
 use std::borrow::Cow;
@@ -100,6 +100,7 @@ impl Sheets {
     pub(super) fn load(
         lib: &Library,
         land: &Terrain,
+        gaps: &[rera21_assets::map::Overlay],
         names: &HashMap<i32, String>,
         rules: &Ini,
         art_ini: &Ini,
@@ -152,7 +153,6 @@ impl Sheets {
                         &shp,
                         usize::from(pose),
                         if low { 0 } else { -1 },
-                        None,
                         art.has_shadow,
                         theater.iso,
                         pal,
@@ -173,7 +173,7 @@ impl Sheets {
                 }
             }
         }
-        for overlay in &land.map.overlays {
+        for overlay in land.map.overlays.iter().chain(gaps) {
             let id = i32::from(overlay.id);
             if !is_high_bridge(id) {
                 continue;

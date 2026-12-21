@@ -88,7 +88,7 @@ pub use entry::{BuildingPulse, BuildingUse};
 pub use events::{EventInterest, EventLog, SimPulse};
 pub use field::{
     BridgeHead, BridgeKind, BridgePiece, BridgeSpec, CrateBonuses, CrateGrant, CrateRules,
-    FieldCrate, FieldGlobals, FieldOverlay, FieldSmudge, GasParticleView, LightingState,
+    FieldCrate, FieldGlobals, FieldOverlay, FieldSmudge, GasParticleView, LightingState, WallMaterial,
     PowerupKind, PowerupWeight, RadSite, RadiationRules, overlay_ids,
 };
 pub use garrison::Quarters;

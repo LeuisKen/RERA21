@@ -972,7 +972,7 @@ impl Battle {
         if self.surfaces && (self.voids[i] || self.water[i]) {
             return false;
         }
-        true
+        !self.terrain_grid().and_then(|g| g.get(x, y)).is_some_and(|cell| cell.wall)
     }
 
     /// Water building rules: explicit surfaces, water cell, non-void, non-blocked.

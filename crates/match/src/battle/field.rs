@@ -101,8 +101,6 @@ pub struct FieldHost {
     /// MpDialog / map rule: bridge collapse enabled (session may gate damage).
     bridge_destruction: bool,
     bridge_strength: u16,
-    overlay_walls: Vec<u16>,
-    overlay_crushable: Vec<bool>,
     /// Resolved mineral growth pulse interval (Riparius / GrowthRate / 300).
     mineral_pulse: u32,
     grant_buf: Vec<CrateGrant>,
@@ -121,6 +119,7 @@ impl FieldHost {
         crates_appear: bool,
         seed: u32,
     ) -> Self {
+        battle.bind_wall_types(rules.map_or(&[], |r| r.overlay_walls.as_slice()));
         let rad = radiation_from_rules(rules);
         battle.set_radiation_rules(rad);
         bind_rad_site_warhead(battle, rules);
@@ -149,8 +148,6 @@ impl FieldHost {
             crates_appear,
             bridge_destruction,
             bridge_strength: rules.map_or(1000, |r| r.general.combat.bridge_strength),
-            overlay_walls: rules.map(|r| r.overlay_walls.clone()).unwrap_or_default(),
-            overlay_crushable: rules.map(|r| r.overlay_crushable.clone()).unwrap_or_default(),
             mineral_pulse,
             grant_buf: Vec::new(),
             gas_buf: Vec::new(),
@@ -176,8 +173,9 @@ impl FieldHost {
             if is_bridge_overlay(id) {
                 continue;
             }
-            let wall_hp = self.overlay_walls.get(usize::from(id)).copied().unwrap_or(0);
-            let crushable = wall_hp != 0 && self.overlay_crushable.get(usize::from(id)).copied().unwrap_or(false);
+            let wall = battle.wall_type(id);
+            let wall_hp = wall.map_or(0, |w| w.strength);
+            let crushable = wall.is_some_and(|w| w.crushable);
             let overlay = FieldOverlay {
                 x: x as i16,
                 y: y as i16,
@@ -338,12 +336,73 @@ impl super::BattleSession {
     /// Live state of a destructible map wall. Keep the authored frame for
     /// unbound terrain, other overlay types and cells still under shroud.
     pub fn wall_overlay(&self, x: i32, y: i32, id: u8) -> Option<bool> {
-        let strength = *self.bindings.field.overlay_walls.get(usize::from(id))?;
-        if strength == 0 || !self.explored_cell(x, y) {
+        let battle = self.battle.as_ref()?;
+        battle.wall_type(id.into())?;
+        if !self.explored_cell(x, y) {
             return None;
         }
-        let cell = self.battle.as_ref()?.terrain_grid()?.get(x, y)?;
-        Some(cell.wall && cell.wall_hp > 0)
+        let cell = battle.terrain_grid()?.get(x, y)?;
+        Some(cell.wall && cell.wall_hp > 0 && battle.wall_owner(x, y).is_none()
+            && battle.field_wall(x, y).is_some_and(|wall| wall.overlay_id == u16::from(id)))
+    }
+
+    pub fn wall_frame(&self, x: i32, y: i32, id: u8) -> Option<u8> {
+        let battle = self.battle.as_ref()?;
+        let wall = battle.field_wall(x, y)?;
+        (wall.overlay_id == u16::from(id) && battle.wall_owner(x, y).is_none()
+            && self.explored_cell(x, y)).then_some(wall.value)
+    }
+
+    pub fn wall_at(&self, x: i32, y: i32) -> bool {
+        self.battle.as_ref().is_some_and(|b| b.field_wall(x, y).is_some())
+            && self.explored_cell(x, y)
+    }
+
+    /// Visible placed walls only, inclusive bounds. Coordinates, overlay, frame, owner.
+    pub fn wall_segments(
+        &self, min: (i32, i32), max: (i32, i32),
+    ) -> impl Iterator<Item = (i32, i32, u8, u8, u8)> + '_ {
+        self.battle.iter().flat_map(move |b| b.placed_walls(min, max))
+            .filter_map(move |(wall, owner)| {
+                let (x, y) = (i32::from(wall.x), i32::from(wall.y));
+                let id = u8::try_from(wall.overlay_id).ok()?;
+                self.explored_cell(x, y).then_some((x, y, id, wall.value, owner))
+            })
+    }
+
+    /// Sheets that may enter play via construction, including other houses.
+    pub fn construction_wall_ids(&self) -> impl Iterator<Item = u8> + '_ {
+        self.rules.iter().flat_map(|rules| {
+            rules.iter().filter_map(move |techno| {
+                u8::try_from(rules.wall_material(techno)?.overlay).ok()
+            })
+        })
+    }
+
+    pub fn is_wall_type(&self, type_id: &str) -> bool {
+        self.rules.as_ref().is_some_and(|r| r.get(type_id).and_then(|t| r.wall_material(t)).is_some())
+    }
+
+    pub fn can_place_wall(&self, x: i32, y: i32) -> bool {
+        self.battle.as_ref().is_some_and(|b| b.can_place_wall(x, y)) && self.explored_cell(x, y)
+    }
+
+    /// Additional cells only. The caller handles ordinary origin adjacency and tint.
+    pub fn wall_preview(&self, type_id: &str, x: i32, y: i32, mut emit: impl FnMut(i32, i32)) {
+        let (Some(b), Some(rules)) = (&self.battle, &self.rules) else { return };
+        let Some(wall) = rules.get(type_id).and_then(|t| rules.wall_material(t)) else { return };
+        b.preview_wall(wall, super::SIDE_PLAYER, x, y, |cx, cy| {
+            if self.explored_cell(cx, cy) {
+                emit(cx, cy);
+            }
+        });
+    }
+
+    pub fn can_sell_wall(&self, x: i32, y: i32) -> bool {
+        self.battle.as_ref().is_some_and(|b| {
+            b.wall_owner(x, y) == Some(super::SIDE_PLAYER)
+                && b.field_wall(x, y).and_then(|o| b.wall_type(o.overlay_id)).is_some_and(|w| w.sellable)
+        }) && self.explored_cell(x, y)
     }
 }
 

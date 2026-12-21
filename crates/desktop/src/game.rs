@@ -1582,6 +1582,10 @@ impl Game {
                 }
                 if let Some(land) = &self.land {
                     self.audio.updates(&resp,self.state.as_ref(),land,self.cam);
+                    for cue in session.drain_bridge_repairs() {
+                        let announce = self.hud.bridge_repair_alert(cue);
+                        self.audio.bridge_repaired(cue.hut, announce, land, self.cam);
+                    }
                 }
                 // Successful Place exits targeting; reject keeps Mode::Place for retry.
                 if placing {
@@ -1705,7 +1709,14 @@ impl Game {
         match &self.input.mode {
             crate::input::Mode::Place(_)=>return Icon::Arrow,
             crate::input::Mode::Repair=>return Icon::Repair(building && target.is_some_and(|u|u.max_hp.is_some_and(|hp|u.hp<hp))),
-            crate::input::Mode::Sell=>return Icon::Sell(building),
+            crate::input::Mode::Sell => {
+                let wall = self.session.as_ref().is_some_and(|session| {
+                    let (wx, wy) = screen_to_world(cam, x, y);
+                    land.pick_surface(wx, wy, session)
+                        .is_some_and(|(cx, cy)| land.in_playable(cx, cy) && session.can_sell_wall(cx, cy))
+                });
+                return Icon::Sell(building || wall);
+            }
             crate::input::Mode::AttackMove=>return Icon::AttackMove,
             Mode::ChronoTarget { .. } => return Icon::Chrono,
             Mode::Support(key) => return if self.session.as_ref()
@@ -1906,7 +1917,7 @@ impl Game {
                 None
             }
         });
-        self.hud.draw_battle(
+        let radar_change = self.hud.draw_battle(
             c,
             &self.lib,
             self.state.as_ref().unwrap(),
@@ -1918,6 +1929,9 @@ impl Game {
             SidebarReadout::for_seat(observer, self.show_clock, elapsed),
             self.session.as_ref().zip(self.art.as_ref()),
         );
+        if let Some(online) = radar_change {
+            self.audio.radar_change(online);
+        }
         if let Some(msg) = self.message.as_deref() {
             crate::menu::font::label_wrap(
                 c, msg, 16, 16, BATTLE_W - 32, BATTLE_H - 48, 14, [255, 160, 96, 255],

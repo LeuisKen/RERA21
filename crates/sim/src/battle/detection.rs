@@ -45,6 +45,7 @@ const HOUSE_SLOTS: usize = (HOUSE_SIDE_MAX as usize) + 1;
 pub enum RadarEventKind {
     GenericNonCombat = 1,
     EnemyObjectSensed = 5,
+    BridgeRepaired = 14,
     RadarOn = 100,
     RadarOff = 101,
 }
@@ -56,6 +57,8 @@ pub struct RadarPulse {
     pub side: u8,
     pub x: i32,
     pub y: i32,
+    /// World source when a notification and its effect use different cells.
+    pub source: (i32, i32),
     pub tick: u32,
 }
 
@@ -1663,11 +1666,22 @@ impl Battle {
     }
 
     fn push_radar_pulse(&mut self, kind: RadarEventKind, side: u8, x: i32, y: i32) {
+        self.push_radar_event(kind, side, (x, y), (x, y));
+    }
+
+    pub(super) fn push_radar_event(
+        &mut self,
+        kind: RadarEventKind,
+        side: u8,
+        (x, y): (i32, i32),
+        source: (i32, i32),
+    ) {
         self.detection.events.push(RadarPulse {
             kind,
             side,
             x,
             y,
+            source,
             tick: self.tick,
         });
     }

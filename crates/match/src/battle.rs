@@ -33,6 +33,7 @@ mod score;
 pub use score::SkirmishResult;
 pub mod support;
 mod vision;
+pub use vision::BridgeRepairCue;
 mod wings;
 
 #[cfg(test)]
@@ -390,6 +391,8 @@ pub enum Request {
     },
     #[serde(rename = "sell")]
     Sell { id: u32 },
+    #[serde(rename = "sellWall")]
+    SellWall { x: i32, y: i32 },
     #[serde(rename = "cancelBuild")]
     CancelBuild {
         #[serde(default, rename = "typeId")]
@@ -1260,6 +1263,11 @@ impl BattleSession {
         Some(battle.radar_enabled_with_power(0, self.factory.control_powered()))
     }
 
+    /// Consume the current presentation batch once, in simulation tick order.
+    pub fn drain_bridge_repairs(&mut self) -> impl Iterator<Item = BridgeRepairCue> + '_ {
+        self.radar_hud.drain_bridge_repairs()
+    }
+
     /// Current infantry spot used by the rendered feet and the pick target.
     pub fn infantry_sub_cell(&self, id: u32) -> Option<u8> {
         let battle = self.battle.as_ref()?;
@@ -1493,6 +1501,11 @@ impl BattleSession {
             None => true,
             Some(vision) => vision.is_explored(x, y),
         }
+    }
+
+    /// Potential deck anchors omitted from the initial map overlay pack.
+    pub fn bridge_gaps(&self) -> impl Iterator<Item = (i32, i32, u16, u8)> + '_ {
+        self.battle.iter().flat_map(|battle| battle.field_bridge_gaps())
     }
 
     pub fn bridge_overlay(&self, x: i32, y: i32) -> Option<(u16, u8, bool)> {
@@ -2087,6 +2100,7 @@ impl BattleSession {
             Request::PauseBuild { type_id } => self.pause_build(&type_id),
             Request::Place { x, y, type_id } => self.place_structure(x, y, type_id.as_deref()),
             Request::Sell { id } => self.sell_structure(id),
+            Request::SellWall { x, y } => self.sell_wall(x, y),
             Request::CancelBuild { type_id } => self.cancel_build(type_id.as_deref(), false),
             Request::CancelAllBuild { type_id } => self.cancel_build(Some(&type_id), true),
             Request::Deploy { id } => self.deploy_unit(id),
@@ -2711,6 +2725,7 @@ impl BattleSession {
             return false;
         };
         self.advance_batch(ticks, selected, || true, false);
+        drop(self.drain_bridge_repairs());
         self.finish_feedback_frame();
         self.battle.as_ref().is_some_and(|b| b.tick_count() == end)
     }
@@ -2743,6 +2758,7 @@ impl BattleSession {
     ) -> (u32, Vec<ShotDto>, Vec<ShotDto>) {
         // Bound presentation events even when the host does not consume them.
         drop(self.drain_doorway_births());
+        drop(self.drain_bridge_repairs());
         self.visuals.clear();
         self.missile_samples.clear();
         self.obscured_rounds.clear();
@@ -3862,16 +3878,15 @@ impl BattleSession {
         }
         // Ready building only: every footprint cell must already be explored.
         // empty_queue / not_ready / invalid_type stay with factory (higher priority).
-        if let Some((w, h)) = self.ready_building_footprint(type_id) {
+        let mut wall = false;
+        if let Some((tid, w, h)) = self.factory.ready_building(type_id) {
             if !self.placement_explored(x, y, w, h) {
                 return BattleResponse::error("cannot_place");
             }
+            wall = self.rules.as_ref().and_then(|r| r.get(tid)).is_some_and(|t| t.wall);
         }
         // Delivery mark excludes the structure committed by this place only.
         let prior_next = self.next_id;
-        let wall = type_id
-            .and_then(|tid| self.rules.as_ref().and_then(|r| r.get(tid)))
-            .is_some_and(|t| t.wall);
         let result = {
             let Some(battle) = self.battle.as_mut() else {
                 return BattleResponse::error("no_session");
@@ -3957,29 +3972,17 @@ impl BattleSession {
             .map(|u| u.id)
     }
 
-    /// Real place width/height when a ready building job would be committed.
-    ///
-    /// Mirrors `factory.place` / `place_type` head selection; returns `None` when
-    /// factory would report empty_queue / not_ready / invalid_type first.
-    fn ready_building_footprint(&self, type_id: Option<&str>) -> Option<(i32, i32)> {
-        let rules = self.rules.as_ref()?;
-        let queues = self.factory.queues();
-        let head = match type_id {
-            Some(tid) => queues
-                .iter()
-                .find(|q| q.head.type_id.eq_ignore_ascii_case(tid))
-                .map(|q| &q.head)?,
-            // Ready heads first in tab order — same as project_current.
-            None => queues.iter().find(|q| q.head.ready).map(|q| &q.head)?,
-        };
-        if !head.ready {
-            return None;
+    /// A wall is sold by map coordinate. It has no unit, refund or mission tag.
+    fn sell_wall(&mut self, x: i32, y: i32) -> BattleResponse {
+        if self.battle.is_none() {
+            return BattleResponse::error("no_session");
         }
-        let techno = rules.get(&head.type_id)?;
-        if techno.kind != 2 {
-            return None;
+        if !self.can_sell_wall(x, y)
+            || !self.battle.as_mut().is_some_and(|b| b.field_clear_overlay(x, y))
+        {
+            return BattleResponse::error("invalid_target");
         }
-        Some((head.w, head.h))
+        self.snapshot_shots(Vec::new(), Vec::new())
     }
 
     fn placement_explored(&self, x: i32, y: i32, w: i32, h: i32) -> bool {
@@ -4944,6 +4947,9 @@ impl BattleSession {
     /// Field + ability clocks + mutation/survivor spawn drains.
     fn tick_session_bindings(&mut self) {
         if !self.bindings.is_live() {
+            if let Some(battle) = self.battle.as_mut() {
+                ingest_sim_radar(&mut self.radar_hud, battle, SIDE_PLAYER);
+            }
             return;
         }
         if self.battle.is_none() {

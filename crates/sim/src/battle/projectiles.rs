@@ -1366,6 +1366,11 @@ impl Battle {
         delay_kill_primary: bool,
         impact_index: Option<usize>,
     ) {
+        if flight.wall || flight.wall_absolute || flight.wood {
+            let damage = if flight.wall_absolute { -1 } else { flight.damage };
+            self.wall_blast((impact_x, impact_y), flight.spread_256, damage,
+                !flight.wall && !flight.wall_absolute);
+        }
         self.projectiles.candidates.clear();
         if flight.collision == ImpactCollision::Wall && flight.spread_256 == 0 {
             // Wall clip with no CellSpread: no phantom unit hit beyond the wall.
@@ -1818,7 +1823,8 @@ impl Battle {
             .terrain_grid()
             .and_then(|g| g.get(x, y))
             .is_some_and(|c| c.wall && c.wall_hp > 0);
-        if !has_wall {
+        // Authored materials already took their stage hit in the blast walk.
+        if !has_wall || self.field_wall(x, y).and_then(|o| self.wall_type(o.overlay_id)).is_some() {
             return;
         }
         let damage = if flight.wall_absolute {

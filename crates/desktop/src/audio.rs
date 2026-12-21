@@ -262,6 +262,57 @@ impl Audio {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires standard Yuri audio archives in RERA21_ASSETS"]
+    fn mounted_bridge_and_radar_sounds_reach_the_silent_mixer() {
+        use std::fs;
+        let root = PathBuf::from(std::env::var_os("RERA21_ASSETS").unwrap());
+        let lib = Library::open(&[root], "yuri").unwrap();
+        let dir = std::env::temp_dir().join(format!("rera21-radar-mix-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let settings = Settings::default();
+        let (catalog, bank) = Catalog::load(&lib, "yuri");
+        let current = Arc::new(AtomicUsize::new(usize::MAX));
+        let mixer = mix::Mixer::new(44100, catalog.clone(), bank, settings, current.clone());
+        let mut audio = Audio {
+            settings,
+            current,
+            cues: events::Cues::new(&catalog, &lib),
+            catalog,
+            path: None,
+            music_enabled: false,
+            out: output::Output::new(mixer, None, Some(&dir)),
+        };
+        let land = crate::terrain::test_terrain_with_map(4, 4, [0, 0, 4, 4], vec![(3, 3, 0, 0)]);
+        for enabled in [true, false] {
+            audio.radar_change(enabled);
+            audio.advance(2000.);
+        }
+        for side in 0..3 {
+            audio.cues.side = side;
+            audio.bridge_repaired((3, 3), true, &land, (0, 0));
+            audio.advance(2000.);
+        }
+        audio.bridge_repaired((3, 3), false, &land, (0, 0));
+        audio.advance(2000.);
+        drop(audio);
+
+        let log = fs::read_to_string(dir.join("events.tsv")).unwrap();
+        let pcm = fs::read(dir.join("mix.s16le")).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        let clips: Vec<_> = log.lines().map(|s| s.split_whitespace().nth(2).unwrap()).collect();
+        assert_eq!(clips, [
+            "uradaron.wav", "uradarof.wav",
+            "ceva046.wav", "urepair.wav", "csof046.wav", "urepair.wav",
+            "cyur046.wav", "urepair.wav", "urepair.wav",
+        ]);
+        assert_eq!(pcm.len(), 6 * 44100 * 2 * 4);
+        for block in pcm.chunks_exact(44100 * 2 * 4) {
+            assert!(block.iter().any(|&byte| byte != 0));
+        }
+    }
+
     #[test]
     fn audio_settings_round_trip_without_modifying_game_data() {
         let dir = std::env::temp_dir().join(format!("rera21-sound-test-{}", std::process::id()));

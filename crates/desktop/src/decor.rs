@@ -9,6 +9,7 @@
 
 mod alpha;
 mod bridges;
+mod walls;
 pub(crate) use bridges::Decks;
 mod lighting;
 
@@ -137,7 +138,7 @@ impl Anchor {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum OverlayState {
     Cached,
-    Bridge,
+    Bridge { authored: bool },
     Wall(u8),
 }
 
@@ -207,6 +208,7 @@ pub struct Decor {
     buckets: HashMap<(i32, i32), Vec<usize>>,
     frames: Vec<Image>,
     bridges: bridges::Sheets,
+    walls: walls::Sheets,
     /// Shared ore/gem body frame ids; cells store an index into this table.
     ore_sheets: Vec<Vec<usize>>,
     minerals: Minerals,
@@ -233,7 +235,17 @@ impl Decor {
 
     /// Resolve OverlayTypes / Terrain / neutral Structures into cached frames.
     /// Soft-fails on missing theater, palette, or SHP — never panics or invents art.
+    #[cfg(test)]
     pub fn load(lib: &Library, profile: &str, land: &Terrain, ini: &Ini) -> Self {
+        Self::load_with_session(lib, profile, land, ini, None)
+    }
+
+    /// Index the complete repairable spans at startup. Missing sections share
+    /// the usual depth order, buckets and shadow masks but need a live deck.
+    pub(crate) fn load_with_session(
+        lib: &Library, profile: &str, land: &Terrain, ini: &Ini,
+        session: Option<&BattleSession>,
+    ) -> Self {
         let profile = normalize_profile(profile);
         let theater_key = land.map.theater.trim().to_ascii_lowercase();
         let Some(theater) = resolve_theater(&theater_key, profile) else {
@@ -270,19 +282,32 @@ impl Decor {
         let mut ore_sheets: Vec<Vec<usize>> = Vec::new();
         let mut ore_sheet_keys: HashMap<String, usize> = HashMap::new();
 
+        let gaps: Vec<_> = session.into_iter().flat_map(BattleSession::bridge_gaps)
+            .filter_map(|(rx, ry, id, data)| {
+                Some(rera21_assets::map::Overlay { rx, ry, id: u8::try_from(id).ok()?, data })
+            }).collect();
         let bridges = bridges::Sheets::load(
-            lib, land, &overlay_names, &rules, &art_ini, theater, &mut palettes,
+            lib, land, &gaps, &overlay_names, &rules, &art_ini, theater, &mut palettes,
             &mut shp_cache, &mut frame_index, &mut frames,
         );
         // Load all variants of each present species once. A flat cell can
         // acquire its first deposit mid-match without touching the archive.
         let mut minerals = Minerals::default();
         let mut needed = [false; 256];
+        let mut wall_ids = [false; 256];
+        for id in session.into_iter().flat_map(BattleSession::construction_wall_ids) {
+            wall_ids[usize::from(id)] = true;
+        }
         for overlay in &land.map.overlays {
+            wall_ids[usize::from(overlay.id)] = true;
             if let Some(base) = mineral_base_for_id(overlay.id) {
                 needed[usize::from(base)] = true;
             }
         }
+        let walls = walls::Sheets::load(
+            lib, &wall_ids, &overlay_names, &rules, ini, &art_ini, theater, &unit_pal_name,
+            &mut palettes, &mut frames,
+        );
         for id in u8::MIN..=u8::MAX {
             let Some(base) = mineral_base_for_id(id) else { continue };
             if !needed[usize::from(base)] { continue; }
@@ -306,11 +331,11 @@ impl Decor {
                 });
             }
         }
-        for overlay in &land.map.overlays {
+        let authored = land.map.overlays.iter().map(|overlay| (overlay, true));
+        for (overlay, authored) in authored.chain(gaps.iter().map(|overlay| (overlay, false))) {
             let rx = overlay.rx;
             let ry = overlay.ry;
             let id = i32::from(overlay.id);
-            let data = i32::from(overlay.data);
 
             if is_bridge_placeholder(id) {
                 continue;
@@ -322,7 +347,7 @@ impl Decor {
                 };
                 let high = is_high_bridge(id);
                 items.push(DrawItem {
-                    overlay: OverlayState::Bridge,
+                    overlay: OverlayState::Bridge { authored },
                     rx: f64::from(rx),
                     ry: f64::from(ry),
                     cell_rx: rx,
@@ -348,48 +373,9 @@ impl Decor {
                 }
                 continue;
             }
-            let Some(type_name) = overlay_names.get(&id) else { continue };
-            let art_rules = section_map(&rules, type_name);
-            if !flag_yes(lighting::rules_get(&art_rules, "Wall")) { continue; }
-            let art = resolve_object_art(&art_ini, type_name, Kind::Overlay, &art_rules);
-            let Some(shp) = resolve_shp(lib, &art, theater) else {
-                continue;
-            };
-            let pal_name =
-                resolve_palette_name(theater, &unit_pal_name, &art, &art_rules, Kind::Overlay);
-            let Some(pal) = cached_palette(lib, &pal_name, &mut palettes) else {
-                continue;
-            };
-            let damage_levels = parse_positive_i32(lighting::rules_get(&art_rules, "DamageLevels"))
-                .unwrap_or(0);
-            let (body, shadow, shadow_start) = warm_item(
-                lib, &shp, data.max(0) as usize, 0, Some((damage_levels, art.has_shadow)),
-                art.has_shadow, &pal_name, pal, &mut shp_cache, &mut frame_index, &mut frames,
-            );
-            if body == usize::MAX {
-                continue;
+            if let Some(item) = walls.item(rx, ry, overlay.id, overlay.data, true) {
+                items.push(item);
             }
-            // The upright face occludes a vehicle approaching from behind
-            // until the impact removes this overlay. Never register its shadow.
-            frames[body].cache_upright();
-            items.push(DrawItem {
-                overlay: OverlayState::Wall(overlay.id),
-                rx: f64::from(rx),
-                ry: f64::from(ry),
-                cell_rx: rx,
-                cell_ry: ry,
-                depth: f64::from(rx + ry) + 0.2,
-                shadow_start,
-                anchor: Anchor::Overlay,
-                ore: false,
-                ore_gone: false,
-                ore_sheet: usize::MAX,
-                body,
-                shadow,
-                anims: Vec::new(),
-                light: light_mode_for(&art, &art_rules, Kind::Overlay),
-                deck_elev: 0,
-            });
         }
 
         // A chosen terrain id need not also occur in the map's static terrain.
@@ -407,7 +393,7 @@ impl Decor {
                 let palette = resolve_palette_name(theater, &unit_pal_name, &art, &fields, Kind::Terrain);
                 let Some(pal) = cached_palette(lib, &palette, &mut palettes) else { continue };
                 let (body, shadow, start) = warm_item(
-                    lib, &shp, 0, if art.has_shadow { -1 } else { 0 }, None, art.has_shadow,
+                    lib, &shp, 0, if art.has_shadow { -1 } else { 0 }, art.has_shadow,
                     &palette, pal, &mut shp_cache, &mut frame_index, &mut frames,
                 );
                 if body < frames.len() {
@@ -463,7 +449,6 @@ impl Decor {
                     &shp,
                     0,
                     shadow_hint,
-                    None,
                     art.has_shadow,
                     &pal_name,
                     pal,
@@ -622,7 +607,6 @@ impl Decor {
                     &shp,
                     0,
                     shadow_hint,
-                    None,
                     art.has_shadow,
                     &pal_name,
                     pal,
@@ -699,6 +683,7 @@ impl Decor {
             buckets,
             frames,
             bridges,
+            walls,
             ore_sheets,
             minerals,
             anim_layers,
@@ -861,14 +846,19 @@ impl Decor {
     ) -> Option<bridges::Frame> {
         let (x, y) = (item.cell_rx, item.cell_ry);
         match (item.overlay, session) {
-            (OverlayState::Bridge, Some(session)) => {
-                if let Some((id, data, alive)) = session.bridge_overlay(x, y) {
+            (OverlayState::Bridge { authored }, session) => {
+                if let Some((id, data, alive)) = session.and_then(|s| s.bridge_overlay(x, y)) {
                     return self.bridges.lookup(x, y, id, data, alive);
+                }
+                if !authored {
+                    return None;
                 }
             }
             (OverlayState::Wall(id), Some(session)) => {
-                if session.wall_overlay(x, y, id) == Some(false) {
-                    return None;
+                match session.wall_overlay(x, y, id) {
+                    Some(false) => return None,
+                    Some(true) => return self.walls.frame(id, session.wall_frame(x, y, id)?),
+                    None => {}
                 }
             }
             _ => {}
@@ -892,8 +882,9 @@ impl Decor {
         let mut decks = Decks::default();
         decks.origin = cam.1 - ORIGIN_Y;
         decks.scroll_y = decks.origin - self.bridges.depth_origin;
+        decks.scenery.begin_scene(decks.scroll_y);
         decks.left = cam.0 - ORIGIN_X;
-        if self.items.is_empty() {
+        if self.items.is_empty() && session.is_none() {
             return decks;
         }
         // Only initialize the index if a visible ore sprite needs a lookup.
@@ -909,7 +900,19 @@ impl Decor {
         let by0 = floor_div(range.2, CELL_BUCKET);
         let by1 = floor_div(range.3, CELL_BUCKET);
 
-        let mut visible: Vec<usize> = Vec::new();
+        // Keep the sort list compact. A constructed wall needs only a cell and
+        // frame key until its turn in the same depth order as static scenery.
+        #[derive(Clone, Copy)]
+        enum Entry {
+            Map(usize),
+            Wall(i32, i32, u8, u8),
+        }
+        let mut visible = Vec::new();
+        if let Some(session) = session {
+            for (x, y, id, frame, _) in session.wall_segments((range.0, range.2), (range.1, range.3)) {
+                visible.push(Entry::Wall(x, y, id, frame));
+            }
+        }
         for by in by0..=by1 {
             for bx in bx0..=bx1 {
                 let Some(bucket) = self.buckets.get(&(bx, by)) else {
@@ -940,22 +943,29 @@ impl Decor {
                     {
                         continue;
                     }
-                    visible.push(idx);
+                    visible.push(Entry::Map(idx));
                 }
             }
         }
-        visible.sort_by(|&a, &b| {
-            let ia = &self.items[a];
-            let ib = &self.items[b];
-            ia.depth
-                .partial_cmp(&ib.depth)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(ia.cell_rx.cmp(&ib.cell_rx))
-                .then(ia.cell_ry.cmp(&ib.cell_ry))
-        });
+        let key = |entry: Entry| match entry {
+            Entry::Map(idx) => {
+                let item = &self.items[idx];
+                (item.depth, item.cell_rx, item.cell_ry)
+            }
+            Entry::Wall(x, y, ..) => (walls::depth(x, y), x, y),
+        };
+        visible.sort_by(|&a, &b| key(a).partial_cmp(&key(b)).unwrap_or(std::cmp::Ordering::Equal));
 
-        for idx in visible {
-            let item = &self.items[idx];
+        for entry in visible {
+            let wall;
+            let item = match entry {
+                Entry::Map(idx) => &self.items[idx],
+                Entry::Wall(x, y, id, frame) => {
+                    let Some(piece) = self.walls.item(x, y, id, frame, false) else { continue };
+                    wall = piece;
+                    &wall
+                }
+            };
             let Some(frame) = self.live_frame(item, session) else {
                 continue;
             };
@@ -988,10 +998,15 @@ impl Decor {
                 }
                 if item.deck_elev != 0 {
                     decks.push(body, dx, dy, sy, item_light_z(land, item), body_gain);
+                } else if item.anchor == Anchor::Foundation {
+                    let lift = i32::from(land.z_at(item.cell_rx, item.cell_ry)) * crate::terrain::HALF_H;
+                    decks.scenery.blit_structure(c, body, (dx, dy), lift,
+                        body_gain.unwrap_or([4096; 3]), 255);
+                    decks.scenery.register_scenery(body, (dx, dy), lift);
                 } else {
                     if body.has_relief() {
                         let lift = i32::from(land.z_at(item.cell_rx, item.cell_ry)) * crate::terrain::HALF_H;
-                        decks.scenery.register(body, (dx,dy), lift);
+                        decks.scenery.register_scenery(body, (dx, dy), lift);
                     }
                     match body_gain {
                         Some(gain) => c.blit_gain(body, dx, dy, gain),
@@ -1526,7 +1541,6 @@ fn load_one_anim_layer(
             &shp_name,
             abs,
             hint,
-            None,
             cfg.has_shadow,
             &pal_name,
             pal,
@@ -2203,7 +2217,6 @@ fn warm_item(
     shp_name: &str,
     want_frame: usize,
     shadow_hint: i32,
-    wall_meta: Option<(i32, bool)>,
     has_shadow: bool,
     pal_name: &str,
     pal: &Palette,
@@ -2222,13 +2235,7 @@ fn warm_item(
         return (usize::MAX, usize::MAX, 0);
     }
 
-    let mut shadow_start = if let Some((dl, wall_shadow)) = wall_meta {
-        if dl > 0 && count == (32 * dl as usize) && wall_shadow {
-            count / 2
-        } else {
-            0
-        }
-    } else if shadow_hint < 0 {
+    let mut shadow_start = if shadow_hint < 0 {
         if has_shadow && count >= 2 && count % 2 == 0 {
             count / 2
         } else {
@@ -3287,6 +3294,9 @@ mod tests {
         assert_eq!(sample(1, 0), Some(rgba8(0, 0, 63)), "wall → unit pal");
         let wall = decor.items.iter().find(|item| item.cell_rx == 1).unwrap();
         assert_eq!(wall.overlay, OverlayState::Wall(10));
+        for height in [60, 64, 66, 70, 74, 100] {
+            assert_eq!(wall.anchor.top(100, height) + height / 2, 88);
+        }
         assert!(decor.frames[wall.body].has_relief());
         for session in [None, Some(&BattleSession::new())] {
             let frame = decor.live_frame(wall, session).expect("preview retains map wall");
@@ -4908,6 +4918,82 @@ UseNormalLight=yes\nShadow=no\n",
             bg,
             "mid-game build without a pre-placed peer must still light"
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn engineer_repair_makes_a_missing_bridge_section_visible_and_occluding() {
+        use rera21_match::battle::{NativeOpening, Request};
+        let root = temp_root("decor-bridge-repair");
+        write_ra2_mixes(&root);
+        write_bytes(&root.join("isotem.pal"), &rgb_pal(63, 0, 0));
+        let mut rules = String::from("[OverlayTypes]\n");
+        for i in 0..24 {
+            rules.push_str(&format!("{i}=OV{i}\n"));
+        }
+        rules.push_str("24=HIBRDG\n[HIBRDG]\nImage=HIBRDG\n");
+        write_bytes(&root.join("rules.ini"), rules.as_bytes());
+        write_bytes(&root.join("art.ini"), b"[HIBRDG]\nImage=HIBRDG\nTheater=yes\nShadow=no\n");
+        let px = [1u8; 16];
+        write_bytes(&root.join("hibrdg.tem"), &raw_shp(4, 4, &[&px[..]; 9]));
+        let lib = Library::open(std::slice::from_ref(&root), "ra2").unwrap();
+        let land = bare_land("TEMPERATE", vec![
+            (3, 3, 24, 0), (4, 3, 24, 8), (6, 3, 24, 7), (7, 3, 24, 0),
+        ]);
+        let req = serde_json::from_value(serde_json::json!({
+            "profileId": "ra2", "width": 8, "height": 8, "blocked": [],
+            "rules": {
+                "InfantryTypes": [["0", "ENG"]], "VehicleTypes": [["0", "HTK"]],
+                "BuildingTypes": [["0", "CABHUT"]],
+                "ENG": [["Strength","100"],["Engineer","yes"],["Speed","4"],["Sight","5"]],
+                "HTK": [["Strength","300"],["Speed","6"]],
+                "CABHUT": [["Strength","800"],["BridgeRepairHut","yes"],["Repairable","yes"]]
+            },
+            "types": {"1":"ENG", "2":"HTK", "3":"CABHUT"},
+            "owners": {"3":"Neutral"}, "foundations": {"3":[1,1]},
+            "units": [
+                {"id":1, "side":0, "kind":0, "x":0, "y":3, "hp":100},
+                {"id":2, "side":1, "kind":1, "x":7, "y":7, "hp":300},
+                {"id":3, "side":3, "kind":2, "x":1, "y":3, "hp":800}
+            ]
+        })).unwrap();
+        let mut session = BattleSession::new();
+        let state = session.start_native(req, NativeOpening {
+            playable: vec![true; 64], ground_levels: vec![0; 64], facings: &HashMap::new(),
+            terrain: vec![], ramps: vec![], terrain_objects: vec![], smudges: vec![], bridges: vec![],
+            overlays: land.map.overlays.iter().map(|o| (o.rx, o.ry, o.id.into(), o.data)).collect(),
+        });
+        assert!(matches!(state, BattleResponse::State { .. }), "{state:?}");
+        assert!(session.bridge_gaps().eq([(5, 3, 24, 0)]));
+        let decor = Decor::load_with_session(&lib, "ra2", &land, &Ini::default(), Some(&session));
+        let mut canvas = Canvas::new();
+        let mut visible = |session: Option<&BattleSession>, state: &BattleResponse| {
+            let cam = project_point(&land, 5.0, 3.0);
+            let point = (ORIGIN_X, ORIGIN_Y + bridges::origin_y(24));
+            let bg = [7, 7, 7, 255];
+            canvas.clear(bg);
+            let mut decks = decor.paint_items(&mut canvas, &land, cam, state, None, session);
+            let covered = decks.paint_before(&mut canvas, i32::MAX, Some(point));
+            assert_eq!(pixel_at(&canvas, point.0, point.1) != bg, covered);
+            covered
+        };
+        assert!(!visible(None, &state));
+        assert!(!visible(Some(&session), &state));
+        let order = session.contextual_order(&[1], 3).expect("engineer can repair the span");
+        assert!(matches!(session.dispatch(order), BattleResponse::State { .. }));
+        assert_eq!(session.drain_bridge_repairs().count(), 0);
+        let state = session.dispatch(Request::Step { ticks: 1, selected: vec![] });
+        assert_eq!(session.bridge_overlay(5, 3), Some((24, 0, true)));
+        assert!(visible(Some(&session), &state));
+        assert!(!visible(None, &state));
+        let mut repairs = session.drain_bridge_repairs();
+        let cue = repairs.next().expect("the repaired span emits one cue");
+        assert_eq!(cue.hut, (1, 3));
+        assert_eq!(cue.local_alert, Some((0, 3)));
+        assert!(repairs.next().is_none());
+        let mut hud = crate::hud::Hud::default();
+        assert!(hud.bridge_repair_alert(cue));
+        assert!(!hud.bridge_repair_alert(cue));
         let _ = fs::remove_dir_all(&root);
     }
 

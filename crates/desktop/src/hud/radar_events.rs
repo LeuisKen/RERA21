@@ -141,16 +141,24 @@ impl RadarEventState {
         if !is_radar_event_type(radar_type) {
             return;
         }
-        let event_type = radar_type as u8;
-        let battle = self.last_tick;
+        self.insert(radar_type as u8, x, y, tick, self.last_tick);
+    }
+
+    /// Live notifications already carry the event index and original tick.
+    /// A simulation batch can advance several ticks between HUD draws.
+    pub(super) fn notify(&mut self, event_type: u8, x: i32, y: i32, tick: u32) -> bool {
+        self.insert(event_type, x, y, tick, self.last_tick.max(tick))
+    }
+
+    fn insert(&mut self, event_type: u8, x: i32, y: i32, tick: u32, battle: u32) -> bool {
         let duration = duration_for(self.uses_yuri, &self.classic_duration, event_type);
         // Already past lifetime vs the live clock → drop (do not restart at receive).
         if battle.saturating_sub(tick) >= duration {
-            return;
+            return false;
         }
         self.expire(battle);
         if self.should_suppress(event_type, x, y) {
-            return;
+            return false;
         }
         self.events.push(ActiveRadarEvent {
             event_type,
@@ -158,6 +166,7 @@ impl RadarEventState {
             y,
             start_tick: tick,
         });
+        true
     }
 
     /// Remove events past their lifetime.
@@ -227,17 +236,15 @@ impl RadarEventState {
         if !self.should_suppress_event(event_type) {
             return false;
         }
-        let distance = self.event_suppression(event_type);
+        // Classic compares truncated distance <= radius. Yuri uses < radius.
+        let limit = u128::from(self.event_suppression(event_type)) + u128::from(!self.uses_yuri);
         self.events.iter().any(|e| {
             if e.event_type != event_type {
                 return false;
             }
-            let dist = tile_distance(x, y, e.x, e.y);
-            if self.uses_yuri {
-                dist < distance
-            } else {
-                dist <= distance
-            }
+            let dx = u128::from(x.abs_diff(e.x));
+            let dy = u128::from(y.abs_diff(e.y));
+            dx * dx + dy * dy < limit * limit
         })
     }
 
@@ -317,13 +324,6 @@ fn parse_type_param(value: &str) -> Option<i32> {
         return None;
     }
     t.parse::<i32>().ok()
-}
-
-/// Truncated Euclidean tile distance on map cells (rx/ry).
-fn tile_distance(ax: i32, ay: i32, bx: i32, by: i32) -> u32 {
-    let dx = f64::from(ax.wrapping_sub(bx));
-    let dy = f64::from(ay.wrapping_sub(by));
-    (dx.hypot(dy).trunc() as i64).max(0) as u32
 }
 
 fn rgb_u32(packed: u32) -> [u8; 4] {
@@ -569,6 +569,18 @@ mod tests {
         let mut s = RadarEventState::default();
         s.configure(false, &ini);
         s
+    }
+
+    #[test]
+    fn bridge_repair_alerts_obey_distance_and_expire_between_draws() {
+        let mut s = yuri_state();
+        let kind = rera21_match::battle::BridgeRepairCue::EVENT_TYPE;
+        assert!(s.notify(kind, 10, 10, 12));
+        assert!(!s.notify(kind, 13, 14, 211));
+        assert!(s.notify(kind, 18, 10, 211));
+        assert!(s.notify(kind, 10, 10, 212));
+        assert_eq!(s.active().len(), 2);
+        assert!(!s.has_visible_marker(212));
     }
 
     #[test]

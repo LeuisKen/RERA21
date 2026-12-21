@@ -173,7 +173,7 @@ impl Canvas {
     }
 
     fn blit_modulated(&mut self, img: &Image, x: i32, y: i32, light: crate::lighting::BodyLight, bias: u32) {
-        self.blit_lit::<false>(img, x, y, light, bias, 255);
+        self.blit_lit::<false>(img, x, y, light, bias, 255, None);
     }
 
     /// Fade only the body. The cached sprite and ground shadow remain unchanged.
@@ -183,12 +183,24 @@ impl Canvas {
         if opacity == 255 {
             self.blit_gain(img, x, y, light);
         } else {
-            self.blit_lit::<true>(img, x, y, light.into(), 2048, opacity);
+            self.blit_lit::<true>(img, x, y, light.into(), 2048, opacity, None);
         }
     }
 
+    fn blit_masked(&mut self, img: &Image, (x, y): (i32, i32), light: crate::lighting::BodyLight,
+        opacity: u8, mask: &mut depth::Occlusion,
+    ) {
+        if opacity == 255 {
+            self.blit_lit::<false>(img, x, y, light, 2048, 255, Some(mask));
+        } else {
+            self.blit_lit::<true>(img, x, y, light, 2048, opacity, Some(mask));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn blit_lit<const FADE: bool>(
         &mut self, img: &Image, x: i32, y: i32, light: crate::lighting::BodyLight, bias: u32, opacity: u8,
+        mut mask: Option<&mut depth::Occlusion>,
     ) {
         let alpha = |value: u8| if FADE {
             ((u32::from(value) * u32::from(opacity) + 127) / 255) as u8
@@ -225,6 +237,10 @@ impl Canvas {
             let dst_off = (dy * self.w + dst_x0 as usize) * 4;
             let bytes = (copy_w as usize) * 4;
             let src_row = &img.pixels[src_off..src_off + bytes];
+            let src_row = match mask.as_deref_mut() {
+                Some(mask) => mask.visible_row(src_off, src_row),
+                None => src_row,
+            };
             let dst_row = &mut self.pixels[dst_off..dst_off + bytes];
 
             if !img.material.is_empty() {

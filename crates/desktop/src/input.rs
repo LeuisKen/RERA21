@@ -443,6 +443,11 @@ impl Input {
                 return None;
             }
             Mode::Sell => {
+                if let Some((x, y)) = cell
+                    && session.is_some_and(|s| s.can_sell_wall(x, y))
+                {
+                    return Some(Request::SellWall { x, y });
+                }
                 if let Some(u) = pick().filter(|u| u.side == SIDE_PLAYER && u.kind == KIND_BASE) {
                     return Some(Request::Sell { id: u.id });
                 }

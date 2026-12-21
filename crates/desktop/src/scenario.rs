@@ -1246,7 +1246,7 @@ fn merge_art_foundations(
                     entries.push(("BuildupFrames".into(), frames.to_string()));
                 }
             }
-            for name in ["IsAnimDelayedFire", "DelayedFireDelay", "FireUp", "Height"] {
+            for name in ["IsAnimDelayedFire", "DelayedFireDelay", "FireUp", "Height", "ToOverlay", "DamageLevels"] {
                 if entries.iter().any(|(key, _)| key.eq_ignore_ascii_case(name)) {
                     continue;
                 }
@@ -2479,6 +2479,26 @@ mod tests {
         assert_eq!(timing(rules.clone(), &art), (0, 7, 0));
         art.remove("MOVES");
         assert_eq!(timing(rules, &art), (0, 0, 0));
+    }
+
+    #[test]
+    fn wall_art_contributes_overlay_and_respects_scenario_damage_levels() {
+        let mut rules = Sections::new();
+        rules.insert("BuildingTypes".into(), vec![("0".into(), "FENCE".into())]);
+        rules.insert("FENCE".into(), vec![
+            ("Image".into(), "FENCEART".into()), ("Foundation".into(), "1x1".into()),
+            ("DamageLevels".into(), "2".into()),
+        ]);
+        let mut art = Sections::new();
+        art.insert("FENCEART".into(), vec![
+            ("ToOverlay".into(), "WOOD".into()), ("DamageLevels".into(), "3".into()),
+        ]);
+        let merged = merge_art_foundations(rules, &art, |_, _| None);
+        let entries = &merged["FENCE"];
+        assert!(entries.iter().any(|(k, v)| k == "ToOverlay" && v == "WOOD"));
+        let levels: Vec<_> = entries.iter().filter(|(k, _)| k == "DamageLevels")
+            .map(|(_, v)| v.as_str()).collect();
+        assert_eq!(levels, ["2"]);
     }
 
     #[test]

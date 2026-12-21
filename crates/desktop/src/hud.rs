@@ -28,7 +28,7 @@ use rera21_assets::ini::Ini;
 use rera21_assets::pal::{parse_csf, Palette};
 use rera21_assets::shp::Shp;
 use rera21_match::battle::support::SupportView;
-use rera21_match::battle::{BattleResponse, Card, Current, Power, QueueView, Request};
+use rera21_match::battle::{BattleResponse, BridgeRepairCue, Card, Current, Power, QueueView, Request};
 #[cfg(test)]
 use rera21_match::battle::UnitDto;
 use rera21_match::mission::MissionStatus;
@@ -308,10 +308,10 @@ impl Hud {
         land: &Terrain,
         cam: (i32, i32),
     ) {
-        self.draw_battle(c, lib, state, input, speed, land, cam, None, SidebarReadout::Funds, None);
+        let _ = self.draw_battle(c, lib, state, input, speed, land, cam, None, SidebarReadout::Funds, None);
     }
 
-    /// Draw sidebar chrome, production, radar, mission tips, and menu overlay.
+    /// Draw the sidebar and report a new radar opening (true) or closing (false).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn draw_battle(
         &mut self,
@@ -325,13 +325,13 @@ impl Hud {
         hovered: Option<u32>,
         readout: SidebarReadout,
         owners: Option<(&rera21_match::battle::BattleSession, &crate::art::Art)>,
-    ) {
+    ) -> Option<bool> {
         self.ensure_assets(lib);
         self.pending_pause.clear();
         self.hits.clear();
         if self.menu {
             self.draw_panel(c, lib, input.hover, speed, owners.map(|(session, _)| session));
-            return;
+            return None;
         }
 
         let BattleResponse::State {
@@ -349,7 +349,7 @@ impl Hud {
         } = state
         else {
             self.draw_fallback_strip(c);
-            return;
+            return None;
         };
 
         // Side is fixed at startup via `set_side`; never re-guess from live units.
@@ -389,7 +389,7 @@ impl Hud {
         let available = !mission_offline && self.radar_signal
             .unwrap_or_else(|| self.radar_sources.online(units, power, rules));
         let frames = self.sheet(radar_name).map_or(0, |art| art.frames.len());
-        self.radar_cover.update(available, frames, now);
+        let radar_change = self.radar_cover.update(available, frames, now).then_some(available);
         let radar_live = self.radar_cover.live();
         self.blit_sheet(c, radar_name, self.radar_cover.frame, sx, radar_y);
 
@@ -696,6 +696,7 @@ impl Hud {
             Mode::AttackMove => c.text("ATTACK MOVE", BATTLE_W / 2 - 60, 8, 14, COLOR_GOLD),
             Mode::Normal | Mode::Support(_) | Mode::ChronoTarget { .. } => {}
         }
+        radar_change
     }
 
     pub(crate) fn scroll_sidebar(&mut self, up: bool) {
@@ -1226,6 +1227,7 @@ impl Hud {
 
     pub(crate) fn load_assets(&mut self, lib: &Library, rules_ini: Ini) {
         self.radar_cover = RadarCover::default();
+        self.radar_events.clear();
         self.radar_sources = RadarSources::default();
         self.power_meter = PowerMeter::default();
         self.grid_caption = None;
@@ -1823,6 +1825,12 @@ impl Hud {
         }
     }
 
+    pub(crate) fn bridge_repair_alert(&mut self, cue: BridgeRepairCue) -> bool {
+        cue.local_alert.is_some_and(|(x, y)| {
+            self.radar_events.notify(BridgeRepairCue::EVENT_TYPE, x, y, cue.tick)
+        })
+    }
+
     fn apply_mission_cues(&mut self, mission: &Option<Box<MissionStatus>>, tick: u32) {
         // Rewind clears alerts and restores lower cue-seq consumption.
         if self.radar_events.note_tick(tick) {
@@ -1831,13 +1839,12 @@ impl Hud {
             self.power_meter = PowerMeter::default();
             self.radar_shroud.clear();
         }
+        // Live alerts also exist outside scripted missions.
+        self.radar_events.expire(tick);
         let Some(mission) = mission else {
-            self.radar_events.clear();
-            self.radar_events.note_tick(tick);
             self.last_cue_seq = 0;
             return;
         };
-        self.radar_events.expire(tick);
         for cue in &mission.cues {
             if cue.seq <= self.last_cue_seq {
                 continue;
@@ -3215,9 +3222,15 @@ mod tests {
         let now = Instant::now();
         let x = SIDEBAR_X + 80;
         let y = CREDITS_FALLBACK_H + 32 + 50;
+        let mut sounds = Vec::new();
         let mut paint = |hud: &mut Hud, state: &BattleResponse, ms, speed| {
             hud.ui_clock = Some(now + Duration::from_millis(ms));
-            hud.draw(&mut canvas, &lib, state, &input, speed, &land, (0, 0));
+            if let Some(online) = hud.draw_battle(
+                &mut canvas, &lib, state, &input, speed, &land, (0, 0), None,
+                SidebarReadout::Funds, None,
+            ) {
+                sounds.push((ms, online));
+            }
             let hit = hud.hit_at(x, y).expect("radar region");
             (sample_rgba(&canvas, x, y), hit.kind)
         };
@@ -3234,6 +3247,7 @@ mod tests {
         assert_eq!(paint(&mut hud, &state, 65, 6), ([128, 160, 192, 255], HitKind::Consume));
         assert_eq!(paint(&mut hud, &state, 128, 6), ([32, 64, 96, 255], HitKind::Consume));
         assert_eq!(paint(&mut hud, &state, 192, 6), ([252, 224, 80, 255], HitKind::Consume));
+        assert_eq!(sounds, [(1, true), (65, false)]);
         let _ = fs::remove_dir_all(&root);
     }
 

@@ -849,6 +849,16 @@ impl Opponent {
             self.refund_job();
             return;
         };
+        if let Some(wall) = rules.wall_material(techno) {
+            if b.build_wall(wall, self.side, x, y) {
+                b.score_production(self.side, techno.kind);
+                self.job = None;
+                self.low_power_skip = false;
+                self.note_production_exit(rules, true);
+                self.refresh(b, rules, meta);
+            }
+            return;
+        }
         if !advance_next_id(b, meta, next_id) {
             return;
         }
