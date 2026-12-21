@@ -96,6 +96,8 @@ impl TargetLines {
             request,
             Request::Move { .. }
                 | Request::Attack { .. }
+                | Request::ForceAttack { .. }
+                | Request::AttackGround { .. }
                 | Request::AttackTerrain { .. }
                 | Request::Stop { .. }
                 | Request::AttackMove { .. }
@@ -264,9 +266,14 @@ impl TargetLines {
                 world_to_screen(view.cam, view.land.world_lifted(x, y, lift))
             };
             let (x1, y1, color) = match order {
-                OrderTarget::Move { x, y } => {
+                OrderTarget::Move { x, y } | OrderTarget::AttackGround { x, y } => {
                     let (sx, sy) = cell_screen(x, y);
-                    (sx, sy, MOVE_COLOR)
+                    let color = if matches!(order, OrderTarget::AttackGround { .. }) {
+                        ATTACK_COLOR
+                    } else {
+                        MOVE_COLOR
+                    };
+                    (sx, sy, color)
                 }
                 OrderTarget::Approach { target } | OrderTarget::Attack { target }
                 | OrderTarget::Repair { target } => {
@@ -413,7 +420,7 @@ fn world_to_screen(cam: (i32, i32), world: (i32, i32)) -> (i32, i32) {
     (world.0 - cam.0 + ORIGIN_X, world.1 - cam.1 + ORIGIN_Y)
 }
 
-fn paint_segment(c: &mut Canvas, x0: i32, y0: i32, x1: i32, y1: i32, color: [u8; 4]) -> bool {
+pub(super) fn paint_segment(c: &mut Canvas, x0: i32, y0: i32, x1: i32, y1: i32, color: [u8; 4]) -> bool {
     let painted = draw_line(c, x0, y0, x1, y1, color);
     painted | paint_head(c, x0, y0, color) | paint_head(c, x1, y1, color)
 }
@@ -429,7 +436,7 @@ fn paint_head(c: &mut Canvas, cx: i32, cy: i32, color: [u8; 4]) -> bool {
     painted
 }
 
-fn draw_line(c: &mut Canvas, mut x0: i32, mut y0: i32, x1: i32, y1: i32, color: [u8; 4]) -> bool {
+pub(super) fn draw_line(c: &mut Canvas, mut x0: i32, mut y0: i32, x1: i32, y1: i32, color: [u8; 4]) -> bool {
     let mut painted = false;
     let dx = (x1 - x0).abs();
     let sx = if x0 < x1 { 1 } else { -1 };
@@ -454,7 +461,7 @@ fn draw_line(c: &mut Canvas, mut x0: i32, mut y0: i32, x1: i32, y1: i32, color: 
     painted
 }
 
-fn put_field(c: &mut Canvas, x: i32, y: i32, color: [u8; 4]) -> bool {
+pub(super) fn put_field(c: &mut Canvas, x: i32, y: i32, color: [u8; 4]) -> bool {
     if x < 0 || y < 0 || x >= VIEW_W || y >= VIEW_H {
         return false;
     }

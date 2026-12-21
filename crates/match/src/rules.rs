@@ -790,6 +790,8 @@ pub struct Techno {
     /// Hidden objects do not consume a marquee. Some visible objects do,
     /// even though they cannot join the selection.
     pub marquee: Option<bool>,
+    /// Explicit group-selection policy; a weapon alone does not enroll a unit.
+    pub selectable_combatant: bool,
     /// Skip for automatic acquisition (LegalTarget=no / Insignificant / low ThreatPosed).
     pub ignore_auto: bool,
     /// A legal structure filtered by its threat score alone.
@@ -1158,6 +1160,7 @@ fn parse_techno(lookup: &SectionIndex<'_>, id: String, kind: u8, from_aircraft: 
             let factor = lookup.value(section, "AccelerationFactor").and_then(parse_number).unwrap_or(0.03);
             (factor * 1000.0).round().clamp(0.0, u16::MAX as f64) as u16
         });
+    let selectable_combatant = is_explicit_yes(lookup.value(section, "IsSelectableCombatant"));
     let marquee = (!is_explicit_yes(lookup.value(section, "InvisibleInGame")))
         .then(|| parse_bool(lookup.value(section, "Selectable").unwrap_or(""), true));
     let forbidden = is_explicit_no(lookup.value(section, "LegalTarget"))
@@ -1245,6 +1248,7 @@ fn parse_techno(lookup: &SectionIndex<'_>, id: String, kind: u8, from_aircraft: 
         jumpjet,
         drive_acceleration,
         marquee,
+        selectable_combatant,
         ignore_auto,
         low_threat_structure,
         unsellable,

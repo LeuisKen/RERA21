@@ -3,7 +3,8 @@
 use super::{Canvas, Power, ShpArt};
 use std::time::{Duration, Instant};
 
-const COVER_FPS: u32 = 30;
+const COVER_TICK_MS: u128 = 16;
+const COVER_INTERVAL: u128 = 4;
 const PIP_STEP: Duration = Duration::from_millis(50);
 const FLASH_FPS: u32 = 15;
 const FLASH_CYCLES: usize = 10;
@@ -16,34 +17,45 @@ fn elapsed_frames(start: Instant, now: Instant, fps: u32) -> usize {
 #[derive(Default)]
 pub(super) struct RadarCover {
     requested: Option<bool>,
-    started: Option<Instant>,
+    epoch: Option<Instant>,
+    next_tick: u128,
+    moving: bool,
     pub frame: usize,
 }
 
 impl RadarCover {
     pub fn update(&mut self, enabled: bool, len: usize, now: Instant) {
-        if self.requested != Some(enabled) {
-            // The initial snapshot opens directly at the appropriate endpoint.
-            self.started = (self.requested.is_some() && len > 1).then_some(now);
-            self.requested = Some(enabled);
-        }
+        let epoch = *self.epoch.get_or_insert(now);
         let last = len.saturating_sub(1);
-        let step = self
-            .started
-            .map_or(len, |start| elapsed_frames(start, now, COVER_FPS));
-        if step >= len {
-            self.started = None;
+        let target = if enabled { last } else { 0 };
+        if self.requested != Some(enabled) {
+            // Start at the correct endpoint on initial load. Subsequent signal
+            // reversals retain both the current frame and the pending timer.
+            self.moving = self.requested.replace(enabled).is_some();
         }
-        // Hold the final image for its full frame before revealing the map.
+        if !self.moving || last == 0 {
+            self.frame = target;
+            self.moving = false;
+            return;
+        }
+        self.frame = self.frame.min(last);
+        let tick = now.saturating_duration_since(epoch).as_millis() / COVER_TICK_MS;
+        if tick < self.next_tick {
+            return;
+        }
+        // A due UI visit advances one image and rearms the timer from now.
+        // A slow presentation must not skip through the rest of the sheet.
+        self.next_tick = tick + COVER_INTERVAL;
         self.frame = if enabled {
-            step.min(last)
+            (self.frame + 1).min(last)
         } else {
-            last.saturating_sub(step)
+            self.frame.saturating_sub(1)
         };
+        self.moving = self.frame != target;
     }
 
     pub fn transitioning(&self) -> bool {
-        self.started.is_some()
+        self.moving
     }
 
     pub fn live(&self) -> bool {
@@ -181,28 +193,47 @@ mod tests {
     use crate::canvas::Image;
 
     #[test]
-    fn radar_sheet_plays_in_both_directions_and_holds_its_end_frame() {
+    fn radar_cover_steps_on_four_ui_ticks_and_opens_at_the_last_image() {
         let now = Instant::now();
         let mut cover = RadarCover::default();
         cover.update(false, 33, now);
         assert!(!cover.live() && !cover.transitioning());
         for open in [true, false] {
-            let start = if open {
-                now
-            } else {
-                now + Duration::from_secs(2)
-            };
-            for frame in 0usize..33 {
-                let at = start + Duration::from_millis((frame as u64 * 1000).div_ceil(30));
+            let start = if open { now } else { now + Duration::from_secs(4) };
+            for step in 1usize..=32 {
+                let at = start + Duration::from_millis((step as u64 - 1) * 64);
+                if step > 1 {
+                    cover.update(open, 33, at - Duration::from_millis(1));
+                    assert!(cover.transitioning() && !cover.live());
+                    assert_eq!(cover.frame, if open { step - 1 } else { 33 - step });
+                }
                 cover.update(open, 33, at);
-                assert_eq!(cover.frame, if open { frame } else { 32 - frame });
-                assert!(cover.transitioning() && !cover.live());
+                assert_eq!(cover.frame, if open { step } else { 32 - step });
+                assert_eq!(cover.transitioning(), step != 32);
+                assert_eq!(cover.live(), open && step == 32);
             }
-            cover.update(open, 33, start + Duration::from_millis(1099));
-            assert!(!cover.live());
-            cover.update(open, 33, start + Duration::from_millis(1100));
-            assert!(!cover.transitioning());
-            assert_eq!(cover.live(), open);
+        }
+    }
+
+    #[test]
+    fn radar_reverses_in_place_and_a_stalled_draw_advances_only_one_image() {
+        let start = Instant::now();
+        let mut cover = RadarCover::default();
+        cover.update(false, 33, start);
+        for (ms, enabled, expected) in [
+            (15, true, 1),
+            (63, true, 1),
+            (64, true, 2),
+            (65, false, 2),
+            (128, false, 1),
+            (170, true, 1),
+            (192, true, 2),
+            (10_000, true, 3),
+            (10_000, true, 3),
+        ] {
+            cover.update(enabled, 33, start + Duration::from_millis(ms));
+            assert_eq!(cover.frame, expected);
+            assert!(cover.transitioning() && !cover.live());
         }
     }
 

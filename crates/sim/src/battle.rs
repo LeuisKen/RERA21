@@ -25,6 +25,7 @@ mod formation;
 mod foot_move;
 mod garrison;
 mod group;
+mod ground_fire;
 pub use group::MemberAction;
 mod gattling;
 mod bridge_path;
@@ -57,6 +58,8 @@ mod rings;
 mod routes;
 mod scenario;
 mod sailing;
+mod score;
+pub use score::ScoreEvent;
 mod sorties;
 mod stance;
 mod structures;
@@ -442,6 +445,7 @@ pub enum OrderTarget {
     Approach { target: u32 },
     Move { x: i32, y: i32 },
     Attack { target: u32 },
+    AttackGround { x: i32, y: i32 },
     /// A repair weapon follows the firing line without granting hostile orders.
     Repair { target: u32 },
 }
@@ -455,6 +459,8 @@ enum Order {
         x: i32,
         y: i32,
     },
+    /// Fire at a fixed cell, independent of objects entering or leaving it.
+    AttackGround { x: i32, y: i32 },
     /// Manual or scripted attack: may chase out of current weapon range.
     Attack {
         target: u32,
@@ -494,9 +500,9 @@ struct Agent {
     cooldown: u16,
     move_cooldown: u16,
     retaliate: bool,
-    /// Permission for the current explicit attack only. A neutral site never
-    /// becomes eligible for autonomous fire or diplomacy changes.
-    neutral_fire: bool,
+    /// An explicit firing order may name a friendly object. Ownership changes
+    /// invalidate that permission. It is never used for autonomous acquisition.
+    directed_side: Option<u8>,
     /// Optional real weapon / armor profile. `None` keeps kind defaults.
     spec: Option<UnitSpec>,
     /// Primary / secondary ballistics. Reset when [`Battle::configure`] rebinds weapons.
@@ -604,7 +610,7 @@ fn idle_agent() -> Agent {
         cooldown: 0,
         move_cooldown: 0,
         retaliate: false,
-        neutral_fire: false,
+        directed_side: None,
         spec: None,
         ballistics: [Ballistics::default(); 2],
         mobility: MOBILITY_LAND,
@@ -723,6 +729,7 @@ pub struct Battle {
     campaign_events: Vec<CampaignEvent>,
     /// Match-hosted skirmish end: `refresh_winner` stays off; only [`Battle::finish_skirmish`].
     skirmish_end_managed: bool,
+    score_events: Vec<ScoreEvent>,
     /// Skirmish hold/defend AI (local fire + delayed map chase). Off by default.
     base_ai: bool,
     drive_stop_radius: u32,
@@ -864,6 +871,7 @@ impl Battle {
             campaign: false,
             campaign_events: Vec::new(),
             skirmish_end_managed: false,
+            score_events: Vec::new(),
             base_ai: false,
             drive_stop_radius: 576,
             strict_garrison: false,
@@ -1068,12 +1076,17 @@ impl Battle {
         self.campaign_events.clear();
     }
 
-    /// Append one campaign lifecycle event. No-op when not in campaign mode.
+    /// Send each lifecycle change to its mode's observer. Skirmish records
+    /// only true destruction, never sales, consumption or ownership changes.
     pub fn record_campaign_event(&mut self, event: CampaignEvent) {
-        if !self.campaign {
-            return;
+        if self.campaign {
+            self.campaign_events.push(event);
+        } else if self.skirmish_end_managed
+            && let CampaignEvent::Destroyed { id, attacker } = event
+        {
+            let origin = self.index_of(attacker).filter(|_| attacker != 0).map(|i| self.units[i].side);
+            self.score_loss(id, origin);
         }
-        self.campaign_events.push(event);
     }
 
     /// Enable skirmish base defense / delayed map aggression. Default `false`.
@@ -1403,11 +1416,12 @@ impl Battle {
 
     /// Issue a move for living player mobile units. Enemy IDs and bases ignored.
     pub fn move_to(&mut self, ids: &[u32], x: i32, y: i32) {
-        self.move_mobile_group(ids, x, y, false);
+        self.move_mobile_group(ids, x, y, None);
     }
 
     /// A single-unit caller can use the result to attach effects only to an admitted move.
-    fn move_mobile_group(&mut self, ids: &[u32], x: i32, y: i32, ordinary_move: bool) -> bool {
+    /// Ordinary moves additionally carry the selection order for formation ties.
+    fn move_mobile_group(&mut self, ids: &[u32], x: i32, y: i32, selection: Option<&[u32]>) -> bool {
         if self.winner.is_some() {
             return false;
         }
@@ -1438,7 +1452,7 @@ impl Battle {
         self.cancel_boarding_for_orders();
         self.cancel_engineer_for_orders();
         self.with_path_playable_gate(true, |b| {
-            if !ordinary_move || !b.assign_ground_formation(x, y) {
+            if !selection.is_some_and(|order| b.assign_ground_formation(x, y, order)) {
                 b.assign_move_destinations(x, y);
             }
         });
@@ -1452,7 +1466,7 @@ impl Battle {
                 self.agents[i].order = Order::Move { x: dx, y: dy };
                 self.agents[i].retaliate = false;
                 self.agents[i].path_outside = false;
-                self.start_move_maneuver(i, ordinary_move);
+                self.start_move_maneuver(i, selection.is_some());
             }
         }
         true
@@ -1519,12 +1533,16 @@ impl Battle {
     // Normal, forced and scripted attacks enter the same mission. An
     // autonomous response may instead retain a guard's pending deadline.
     fn assign_explicit_attack(&mut self, i: usize, target: u32) {
+        self.assign_attack_order(i, Order::Attack { target });
+    }
+
+    fn assign_attack_order(&mut self, i: usize, order: Order) {
         if self.is_walking_infantry(i) {
             self.agents[i].scan.visit = self.tick.saturating_add(1);
         }
         let agent = &mut self.agents[i];
-        agent.order = Order::Attack { target };
-        agent.neutral_fire = false;
+        agent.order = order;
+        agent.directed_side = None;
         agent.firing_goal = None;
         agent.retaliate = false;
         agent.path_outside = false;
@@ -1781,6 +1799,7 @@ impl Battle {
                 maneuvers::Maneuver::GuardMove | maneuvers::Maneuver::C4Retreat { .. }) => None,
             Order::Attack { .. } if self.agents[i].maneuver == maneuvers::Maneuver::C4Planted => None,
             Order::Move { x, y } => Some(OrderTarget::Move { x, y }),
+            Order::AttackGround { x, y } => Some(OrderTarget::AttackGround { x, y }),
             Order::Repair { target } => {
                 let ti = self.index_of(target)?;
                 self.repair_weapon(i, ti).map(|_| OrderTarget::Repair { target })
@@ -2157,7 +2176,7 @@ impl Battle {
                     } else {
                         // Mind-control / team flip: drop chase when the target is no longer hostile.
                         if !self.hostile(self.units[ui].side, self.units[ti].side)
-                            && !self.directed_structure_fire(ui, ti)
+                            && !self.directed_fire(ui, ti)
                         {
                             self.agents[ui].order = Order::Idle;
                             continue;
@@ -2203,6 +2222,7 @@ impl Battle {
                     }
                 }
                 Order::Repair { target } => self.repair_destination(ui, target),
+                Order::AttackGround { x, y } => self.ground_firing_destination(ui, x, y),
                 Order::Unfold { side, facing, scripted } => {
                     if self.units[ui].side != side || self.is_controlled(self.units[ui].id) {
                         self.agents[ui].order = Order::Idle;
@@ -2406,6 +2426,26 @@ impl Battle {
         due == self.tick
     }
 
+    fn collect_shot(&mut self, ui: usize, to: u32, tx: i32, ty: i32) {
+        self.shot_buf.push(Shot {
+            effect: Default::default(),
+            from: self.units[ui].id,
+            to,
+            x: self.units[ui].x,
+            y: self.units[ui].y,
+            tx,
+            ty,
+            tick: self.tick,
+            flight: 0,
+            style: 0,
+            anim: [0; 16],
+            beam: None,
+            slot: 0,
+            yaw32: 0,
+            hull_yaw32: 0,
+        });
+    }
+
     fn resolve_combat(&mut self) {
         // A prior delayed impact may already have emitted reflected rays.
         let prior = self.shot_buf.len();
@@ -2433,6 +2473,10 @@ impl Battle {
                 (0, 0)
             };
             let target = match self.agents[ui].order {
+                Order::AttackGround { x, y } => {
+                    self.collect_ground_shot(ui, x, y);
+                    continue;
+                }
                 Order::Attack { target } | Order::Guard { target } | Order::Repair { target } => target,
                 _ => continue,
             };
@@ -2484,7 +2528,7 @@ impl Battle {
             }
             // Explicit orders against a neutral structure do not make its
             // owner a combatant. Stop as soon as the building joins our side.
-            if !self.combat_may_target(ui, ti) && !self.directed_structure_fire(ui, ti) {
+            if !self.combat_may_target(ui, ti) && !self.directed_fire(ui, ti) {
                 self.agents[ui].order = Order::Idle;
                 continue;
             }
@@ -2542,23 +2586,7 @@ impl Battle {
             if flight_infantry && !self.flight_infantry_ready(ui, target, previous_action) {
                 continue;
             }
-            self.shot_buf.push(Shot {
-                effect: Default::default(),
-                from: self.units[ui].id,
-                to: self.units[ti].id,
-                x: self.units[ui].x,
-                y: self.units[ui].y,
-                tx: self.units[ti].x,
-                ty: self.units[ti].y,
-                tick: self.tick,
-                flight: 0,
-                style: 0,
-                anim: [0; 16],
-                beam: None,
-                slot: 0,
-                yaw32: 0,
-                hull_yaw32: 0,
-            });
+            self.collect_shot(ui, self.units[ti].id, self.units[ti].x, self.units[ti].y);
         }
         // Apply after collect so simultaneous fire is stable by attacker id order.
         // fire_shot owns cooldown, damage, and retaliation / counter-fire.
@@ -2580,6 +2608,17 @@ impl Battle {
             let Some(ai) = self.index_of(from_id) else {
                 continue;
             };
+            if to_id == 0 && matches!(self.agents[ai].order, Order::AttackGround { .. }) {
+                if self.agents[ai].cooldown == 0 && self.enqueue_aim(s, w, ai, None) {
+                    self.note_turret_fire(ai);
+                    self.rotate_garrison(ai);
+                    if w != s {
+                        self.shot_buf[w] = self.shot_buf[s];
+                    }
+                    w += 1;
+                }
+                continue;
+            }
             let Some(ti) = self.index_of(to_id) else {
                 continue;
             };
@@ -2593,10 +2632,7 @@ impl Battle {
             if self.agents[ai].cooldown != 0 {
                 continue;
             }
-            if self.units[ti].side == SIDE_NEUTRAL {
-                continue;
-            }
-            if !self.combat_may_target(ai, ti) {
+            if !self.combat_may_target(ai, ti) && !self.directed_fire(ai, ti) {
                 continue;
             }
             if self.hit_damage(ai, ti) <= 0 {

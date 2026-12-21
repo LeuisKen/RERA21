@@ -203,7 +203,7 @@ impl Battle {
     pub(super) fn admit_drive_bend(&mut self, ui: usize, at: (i32, i32)) {
         if !(self.fixed_ground_drive(ui) || (self.is_ground_drive(ui) && self.is_ship_drive(ui)))
             || !(matches!(self.agents[ui].order, Order::Move { .. })
-                || (matches!(self.agents[ui].order, Order::Attack { .. } | Order::Repair { .. })
+                || (matches!(self.agents[ui].order, Order::Attack { .. } | Order::AttackGround { .. } | Order::Repair { .. })
                     && self.agents[ui].firing_goal.is_some()))
         {
             return;

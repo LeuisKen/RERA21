@@ -795,6 +795,7 @@ impl Opponent {
         let finished = self.job.take().expect("job present");
         match spawn_mobile(b, rules, meta, next_id, &finished, self.side) {
             Ok(id) => {
+                b.score_production(self.side, finished.kind);
                 let harvester = rules.get(&finished.type_id).is_some_and(|t| t.harvester);
                 match finished.kind {
                     KIND_INFANTRY => self.produced_inf = self.produced_inf.saturating_add(1),
@@ -884,6 +885,7 @@ impl Opponent {
         );
         let _ = configure_techno(b, id, techno);
         super::construction::Placement::Computer.begin(b, id, rules, techno);
+        b.score_production(self.side, techno.kind);
         *next_id = next_id.saturating_add(1);
         self.remember_plan_id(id);
         self.job = None;

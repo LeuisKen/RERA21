@@ -6,15 +6,14 @@
 //! records a hollow marquee. The release point determines the click target.
 //! A non-additive empty marquee falls through to ordinary click handling.
 //! Shift adds to the selection. Right-click clears mode or
-//! selection without issuing move. KeyA enters [`Mode::AttackMove`] when own
-//! mobile troops are selected (ground left-click issues; right-click cancels).
-//! Control groups: `Ctrl+Digit0..9` store, `Digit0..9` recall, `Shift+Digit`
-//! append+dedupe; `KeyT` selects same `type_id` among controllable friendlies.
+//! selection without issuing moves. Keyboard events and bottom buttons
+//! share commands. A unit belongs to at most one numbered group.
 //! Ground / enemy orders, MCV double-select deploy, engineer capture, garrison,
 //! board, and Ctrl+Shift attack-move follow the classic desktop path.
 
 use std::collections::HashSet;
 
+use crate::commands::{Command, Team};
 use crate::motion::Pose;
 use crate::terrain::Terrain;
 use rera21_match::battle::{BattleResponse, BattleSession, Card, CargoDto, Request, UnitDto};
@@ -110,10 +109,58 @@ impl TargetAction {
     }
 }
 
+#[derive(Clone, Copy, Default, Debug)]
+struct PointerModifiers {
+    shift: bool,
+    ctrl: bool,
+    alt: bool,
+}
+
+/// The same physical pointer may name an object or its underlying cell.
+/// Resolve that distinction before normal selection or context orders.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PointerOverride {
+    Fire(u32, bool),
+    Ground(i32, i32, bool),
+    Terrain(i32, i32, bool),
+    Move(i32, i32),
+    Advance(i32, i32),
+    NoEnter,
+    Blocked,
+}
+
+impl PointerOverride {
+    pub(crate) fn icon(self) -> crate::cursor::Icon {
+        use crate::cursor::Icon;
+        match self {
+            Self::Fire(_, near) | Self::Ground(_, _, near) | Self::Terrain(_, _, near) => Icon::attack(near),
+            Self::Move(..) => Icon::Move,
+            Self::Advance(..) => Icon::AttackMove,
+            Self::NoEnter => Icon::NoEnter,
+            Self::Blocked => Icon::Blocked,
+        }
+    }
+
+    fn request(self, selected: &[u32]) -> Option<Request> {
+        if matches!(self, Self::Blocked | Self::NoEnter) { return None; }
+        let ids = selected.to_vec();
+        Some(match self {
+            Self::Fire(target, _) => Request::ForceAttack { ids, target },
+            Self::Ground(x, y, _) => Request::AttackGround { ids, x, y },
+            Self::Terrain(x, y, _) => Request::AttackTerrain { ids, x, y, force: true },
+            Self::Advance(x, y) => Request::AttackMove { ids, x, y },
+            Self::Move(x, y) => Request::Move { ids, x, y },
+            Self::Blocked | Self::NoEnter => return None,
+        })
+    }
+}
+
 /// Pointer / selection state consumed by scene and HUD.
 #[derive(Default, Debug)]
 pub struct Input {
     pub selected: Vec<u32>,
+    /// Sorted uppercase type names whose new selections are prepended.
+    pub(crate) front_types: Vec<String>,
     /// Foreign targets can retain selection chrome but never enter command groups.
     pub(crate) inspected: Option<u32>,
     /// Ten control-group slots (`Digit0`..`Digit9`); ids pruned on use.
@@ -123,6 +170,7 @@ pub struct Input {
     pub hover: (i32, i32),
     pub mode: Mode,
     press: Option<FieldPress>,
+    modifiers: PointerModifiers,
     /// Last sole-selected id for MCV double-select deploy.
     last_select: Option<u32>,
     /// Skirmish friend/foe by side; `None` keeps legacy enemy=1.
@@ -197,8 +245,13 @@ impl Input {
         let Some(press) = self.press.as_mut() else {
             return;
         };
+        if self.mode != Mode::Normal {
+            self.drag = None;
+            return;
+        }
         press.dragging = press.is_drag(x, y);
-        self.drag = press.dragging.then_some((press.origin.0, press.origin.1, x, y));
+        let (end_x, end_y) = crate::game::field_endpoint((x, y));
+        self.drag = press.dragging.then_some((press.origin.0, press.origin.1, end_x, end_y));
     }
 
     /// Right-button: exit place/repair/sell/support/attack-move, else clear selection.
@@ -337,6 +390,21 @@ impl Input {
             feet_gate,
         };
 
+        // A captured band can finish over chrome. The clamped endpoint is
+        // only a selection boundary, never a synthetic click on an edge cell.
+        let end = crate::game::field_endpoint((x, y));
+        if self.mode == Mode::Normal
+            && let Some(press) = press.filter(|p| p.is_drag(x, y))
+            && (self.box_select(press.origin, end, shift, &world) || shift)
+        {
+            if !self.selected.is_empty() {
+                self.inspected = None;
+            }
+            return None;
+        }
+        if end != (x, y) {
+            return None;
+        }
         let pick = || world.pick(x, y, sprite_hit);
 
         // Mode targeting consumes the click (no select / move).
@@ -398,15 +466,6 @@ impl Input {
             Mode::Normal => {}
         }
 
-        if let Some(press) = press.filter(|p| p.is_drag(x, y)) {
-            if self.box_select(press.origin, (x, y), shift, &world) || shift {
-                if !self.selected.is_empty() {
-                    self.inspected = None;
-                }
-                return None;
-            }
-        }
-
         self.prune_selection(world.units, world.cargo);
         let intent = self.handle_click(pick(), shift, ctrl, &world, cell);
         // A miss, including painted terrain, leaves the current inspection
@@ -420,77 +479,28 @@ impl Input {
         intent
     }
 
-    /// Hotkeys: winit `KeyCode` Debug names, plus chord literals
-    /// (`"Ctrl+Digit1"`, `"Shift+Digit1"`, `"Digit1"`, `"KeyT"`).
-    pub fn key(&mut self, key: &str, state: &BattleResponse) -> Option<Request> {
-        let BattleResponse::State {
-            units,
-            cargo,
-            deployed,
-            ..
-        } = state
-        else {
-            return None;
-        };
+    pub(crate) fn command(&mut self, cmd: Command, state: &BattleResponse) -> Option<Request> {
+        let BattleResponse::State {units, cargo, deployed, ..} = state else {return None};
         self.prune_selection(units, cargo.as_deref());
-        if key == "Escape" && self.mode == Mode::Normal {
-            self.inspected = None;
-        }
-        if let Some(slot) = control_group_slot(key) {
-            if !matches!(slot.op, GroupOp::Assign) {
-                self.inspected = None;
-            }
-            match slot.op {
-                GroupOp::Assign => self.assign_group(slot.index),
-                GroupOp::Recall => self.recall_group(slot.index, false),
-                GroupOp::Append => self.recall_group(slot.index, true),
-            }
-            return None;
-        }
-        match key {
-            "KeyS" => {
-                if self.selected.is_empty() {
-                    return None;
-                }
-                Some(Request::Stop {
-                    ids: self.selected.clone(),
-                })
-            }
-            "KeyG" => {
-                if self.selected.is_empty() {
-                    return None;
-                }
-                Some(Request::Guard {
-                    ids: self.selected.clone(),
-                })
-            }
-            "KeyX" => {
-                if self.selected.is_empty() {
-                    return None;
-                }
-                Some(Request::Scatter {
-                    ids: self.selected.clone(),
-                })
-            }
-            "KeyD" => self.issue_deploy_or_unload(units, cargo.as_deref(), deployed.as_deref()),
-            "KeyA" => {
-                // Enter attack-move targeting when own mobile troops are selected.
-                if self.selection_has_mobile(units) {
-                    self.mode = Mode::AttackMove;
+        match cmd {
+            Command::Team(op, slot) => {
+                let i=usize::from(slot);
+                match op {
+                    Team::Create => self.assign_group(i),
+                    Team::Select | Team::Center | Team::Add => {
+                        self.mode=Mode::Normal;
+                        self.inspected=None;
+                        self.recall_group(i, op == Team::Add, units);
+                    }
                 }
                 None
             }
-            "KeyT" => {
-                self.select_same_type(units, cargo.as_deref());
-                None
-            }
-            "Escape" => {
-                if self.mode != Mode::Normal {
-                    self.mode = Mode::Normal;
-                } else {
-                    self.selected.clear();
-                    self.last_select = None;
-                }
+            Command::StopObject if !self.selected.is_empty() => Some(Request::Stop { ids:self.selected.clone() }),
+            Command::GuardObject if !self.selected.is_empty() => Some(Request::Guard { ids:self.selected.clone() }),
+            Command::ScatterObject if !self.selected.is_empty() => Some(Request::Scatter { ids:self.selected.clone() }),
+            Command::DeployObject => self.issue_deploy_or_unload(units, cargo.as_deref(), deployed.as_deref()),
+            Command::AttackMove => {
+                if self.selection_has_mobile(units) {self.mode=Mode::AttackMove;}
                 None
             }
             _ => None,
@@ -592,6 +602,58 @@ impl Input {
         if t.side == SIDE_PLAYER { TargetAction::Select } else { TargetAction::Inspect }
     }
 
+    pub(crate) fn set_modifiers(&mut self, shift: bool, ctrl: bool, alt: bool) {
+        self.modifiers = PointerModifiers { shift, ctrl, alt };
+    }
+
+    pub(crate) fn has_pointer_override(&self) -> bool {
+        !self.selected.is_empty() && (self.modifiers.ctrl || self.modifiers.alt)
+    }
+
+    pub(crate) fn pointer_override(
+        &self, target: Option<&UnitDto>, session: &BattleSession, units: &[UnitDto],
+        cell: Option<(i32, i32)>,
+    ) -> Option<PointerOverride> {
+        use PointerOverride::*;
+        let ids = &self.selected;
+        if ids.is_empty() { return None; }
+        let PointerModifiers { shift, ctrl, alt } = self.modifiers;
+        if ctrl && !shift {
+            if let Some(t) = target {
+                return Some(if session.can_force_attack(ids, t.id) {
+                    Fire(t.id, session.attack_in_reach(ids, t.id))
+                } else {
+                    Blocked
+                });
+            }
+            let Some((x, y)) = cell else { return Some(Blocked) };
+            if session.can_attack_terrain(ids, x, y, true) {
+                return Some(Terrain(x, y, session.ground_attack_reach(ids, x, y).unwrap_or(false)));
+            }
+            return Some(session.ground_attack_reach(ids, x, y)
+                .map_or(Blocked, |near| Ground(x, y, near)));
+        }
+        if alt && !ctrl {
+            if !self.selection_has_mobile(units) { return Some(Blocked); }
+            if let Some(t) = target {
+                return Some(if session.can_move_over(ids, t.id) {
+                    Move(t.x, t.y)
+                } else if t.kind == KIND_VEHICLE && session.boarding_refused(ids, t.id) {
+                    NoEnter
+                } else {
+                    Blocked
+                });
+            }
+            return Some(cell.map_or(Blocked, |(x, y)| Move(x, y)));
+        }
+        if ctrl && shift && target.is_none() {
+            return Some(if self.selection_has_mobile(units) {
+                cell.map_or(Blocked, |(x, y)| Advance(x, y))
+            } else { Blocked });
+        }
+        None
+    }
+
     fn handle_click(
         &mut self,
         target: Option<&UnitDto>,
@@ -600,6 +662,12 @@ impl Input {
         world: &WorldView<'_>,
         cell: Option<(i32, i32)>,
     ) -> Option<Request> {
+        self.set_modifiers(shift, ctrl, self.modifiers.alt);
+        if self.has_pointer_override() && let Some(session) = world.session
+            && let Some(action) = self.pointer_override(target, session, world.units, cell)
+        {
+            return action.request(&self.selected);
+        }
         let attack_move = ctrl && shift;
         if target.is_none()
             && let (Some(session), Some((x, y))) = (world.session, cell)
@@ -717,7 +785,11 @@ impl Input {
             self.selected.retain(|id| *id != unit.id);
             self.last_select = None;
         } else if !self.selected.contains(&unit.id) {
-            self.selected.push(unit.id);
+            if self.prepends(unit) {
+                self.selected.insert(0, unit.id);
+            } else {
+                self.selected.push(unit.id);
+            }
             self.last_select = Some(unit.id);
         } else {
             self.last_select = Some(unit.id);
@@ -745,6 +817,7 @@ impl Input {
         let ys = y0.min(y1)..=y0.max(y1);
         let passengers = passenger_id_set(world.cargo);
         let mut caught = false;
+        let start = if additive { self.selected.len() } else { 0 };
         let mut prior = None;
         // The two snapshots are in id order. Walk them once even for a full-screen band.
         let mut poses = world.poses.iter().peekable();
@@ -786,7 +859,52 @@ impl Input {
                 self.selected.push(unit.id);
             }
         }
+        if caught && world.session.is_some() {
+            self.selected[start..].sort_by_cached_key(|id| {
+                unit_by_sorted_id(world.units, *id)
+                    .map(|u| (u.air_height > 0, i64::from(u.x) + i64::from(u.y)))
+            });
+            self.order_additions(world.units, start);
+        }
         caught
+    }
+
+    /// Establish the leader and the next/previous-object traversal anchor
+    /// without repeated front insertion or reordering the simulation roster.
+    pub(crate) fn order_selection(&mut self,units:&[UnitDto]) {
+        self.order_additions(units, 0);
+    }
+
+    fn prepends(&self, unit: &UnitDto) -> bool {
+        let Some(name) = unit.type_id.as_deref() else { return false };
+        self.front_types.binary_search_by(|key| {
+            key.bytes().cmp(name.bytes().map(|b| b.to_ascii_uppercase()))
+        }).is_ok()
+    }
+
+    // Replay head and tail insertions in one pass. Shift keeps all previous
+    // members in their relative order between the two batches.
+    pub(crate) fn order_additions(&mut self, units: &[UnitDto], start: usize) {
+        if self.selected.len() < 2 || start >= self.selected.len() {
+            return;
+        }
+        let mut front = Vec::new();
+        let mut write = start;
+        for read in start..self.selected.len() {
+            let id = self.selected[read];
+            if unit_by_sorted_id(units, id).is_some_and(|u| self.prepends(u)) {
+                front.push(id);
+            } else {
+                self.selected[write] = id;
+                write += 1;
+            }
+        }
+        let count = front.len();
+        if count > 0 {
+            self.selected.truncate(write);
+            self.selected.extend(front.into_iter().rev());
+            self.selected.rotate_right(count);
+        }
     }
 
     fn ground_order(
@@ -897,68 +1015,76 @@ impl Input {
         }
     }
 
-    fn assign_group(&mut self, slot: usize) {
-        if let Some(group) = self.groups.get_mut(slot) {
-            group.clone_from(&self.selected);
+    pub(crate) fn extend_by_type(&mut self,units:&[UnitDto],eligible:&[u32]){
+        let mut names=HashSet::new();
+        for &id in &self.selected{
+            if let Some(name)=unit_by_sorted_id(units,id).and_then(|u|u.type_id.as_deref()){
+                names.insert(name.trim());
+            }
+        }
+        if names.is_empty(){return;}
+        let mut seen:HashSet<_>=self.selected.iter().copied().collect();
+        for &id in eligible{
+            if seen.contains(&id){continue;}
+            if let Some(name)=unit_by_sorted_id(units,id).and_then(|u|u.type_id.as_deref())
+                && (names.contains(name)||names.iter().any(|s|s.eq_ignore_ascii_case(name))){
+                seen.insert(id);
+                self.selected.push(id);
+            }
         }
     }
 
-    fn recall_group(&mut self, slot: usize, append: bool) {
-        let Some(group) = self.groups.get(slot).cloned() else {
+    pub(crate) fn group_button(&mut self,slot:u8,state:&BattleResponse)->Team{
+        if let BattleResponse::State{units,cargo,..}=state{
+            self.prune_selection(units,cargo.as_deref());
+        }
+        let group=&self.groups[slot as usize];
+        if group.is_empty(){return Team::Create;}
+        let selected:HashSet<_>=self.selected.iter().copied().collect();
+        if group.iter().all(|id|selected.contains(id)){Team::Center}else{Team::Select}
+    }
+
+    fn assign_group(&mut self, slot: usize) {
+        if slot >= self.groups.len() {return;}
+        let taking: HashSet<_> = self.selected.iter().copied().collect();
+        for (index, group) in self.groups.iter_mut().enumerate(){
+            if index==slot { group.clone_from(&self.selected); }
+            else {group.retain(|id|!taking.contains(id));}
+        }
+    }
+
+    fn recall_group(&mut self, slot: usize, append: bool, units: &[UnitDto]) {
+        let Some(group) = self.groups.get(slot).filter(|group| !group.is_empty()) else {
             return;
         };
         if !append {
             self.selected.clear();
-            self.last_select = None;
         }
-        for id in group {
-            if !self.selected.contains(&id) {
-                self.selected.push(id);
-            }
+        let start = self.selected.len();
+        if start == 0 {
+            self.selected.extend_from_slice(group);
+        } else {
+            let seen: HashSet<_> = self.selected.iter().copied().collect();
+            self.selected.extend(group.iter().filter(|id| !seen.contains(id)).copied());
         }
+        self.selected[start..].sort_unstable();
+        self.order_additions(units, start);
         self.last_select = self.selected.last().copied();
     }
 
-    /// Replace selection with all controllable friendlies matching selected types.
-    fn select_same_type(&mut self, units: &[UnitDto], cargo: Option<&[CargoDto]>) {
-        if self.selected.is_empty() {
-            return;
-        }
-        let mut types = Vec::new();
-        for &id in &self.selected {
-            let Some(unit) = units.iter().find(|u| u.id == id) else {
-                continue;
-            };
-            let tid = unit_type_key(unit);
-            if tid.is_empty() || types.contains(&tid) {
-                continue;
-            }
-            types.push(tid);
-        }
-        if types.is_empty() {
-            return;
-        }
+    pub(crate) fn replace_selection(&mut self, ids:impl IntoIterator<Item=u32>){
+        self.mode=Mode::Normal;
+        self.inspected=None;
         self.selected.clear();
-        self.last_select = None;
-        for unit in units {
-            if !unit_is_controllable(units, cargo, unit.id) {
-                continue;
-            }
-            let tid = unit_type_key(unit);
-            if tid.is_empty() || !types.contains(&tid) {
-                continue;
-            }
-            self.selected.push(unit.id);
-        }
-        self.last_select = self.selected.last().copied();
+        self.selected.extend(ids);
+        self.last_select=self.selected.last().copied();
     }
 
     /// True when selection includes at least one living own infantry / vehicle.
     fn selection_has_mobile(&self, units: &[UnitDto]) -> bool {
         self.selected.iter().any(|&id| {
-            units.iter().any(|u| {
-                u.id == id
-                    && u.side == SIDE_PLAYER
+            unit_by_sorted_id(units,id).is_some_and(|u| {
+                u.side == SIDE_PLAYER
                     && u.hp > 0
                     && (u.kind == KIND_INFANTRY || u.kind == KIND_VEHICLE)
             })
@@ -966,57 +1092,8 @@ impl Input {
     }
 }
 
-#[derive(Clone, Copy)]
-struct GroupSlot {
-    op: GroupOp,
-    index: usize,
-}
-
-#[derive(Clone, Copy)]
-enum GroupOp {
-    Assign,
-    Recall,
-    Append,
-}
-
-pub(crate) fn recalls_group(key: &str) -> bool {
-    control_group_slot(key).is_some_and(|slot| matches!(slot.op, GroupOp::Recall | GroupOp::Append))
-}
-
-fn control_group_slot(key: &str) -> Option<GroupSlot> {
-    if let Some(rest) = key.strip_prefix("Ctrl+") {
-        return digit_index(rest).map(|index| GroupSlot {
-            op: GroupOp::Assign,
-            index,
-        });
-    }
-    if let Some(rest) = key.strip_prefix("Shift+") {
-        return digit_index(rest).map(|index| GroupSlot {
-            op: GroupOp::Append,
-            index,
-        });
-    }
-    digit_index(key).map(|index| GroupSlot {
-        op: GroupOp::Recall,
-        index,
-    })
-}
-
-fn digit_index(key: &str) -> Option<usize> {
-    let n = key.strip_prefix("Digit")?.parse::<usize>().ok()?;
-    (n <= 9).then_some(n)
-}
-
-fn unit_type_key(unit: &UnitDto) -> String {
-    unit.type_id
-        .as_deref()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_uppercase()
-}
-
 /// Units are id-ascending; binary search, not a linear scan per selected id.
-fn unit_by_sorted_id(units: &[UnitDto], id: u32) -> Option<&UnitDto> {
+pub(crate) fn unit_by_sorted_id(units: &[UnitDto], id: u32) -> Option<&UnitDto> {
     let i = units.binary_search_by_key(&id, |u| u.id).ok()?;
     Some(&units[i])
 }
@@ -1029,7 +1106,7 @@ fn unit_is_controllable(units: &[UnitDto], cargo: Option<&[CargoDto]>, id: u32) 
 }
 
 /// One-shot passenger id set when cargo is non-empty; `None` skips membership tests.
-fn passenger_id_set(cargo: Option<&[CargoDto]>) -> Option<HashSet<u32>> {
+pub(crate) fn passenger_id_set(cargo: Option<&[CargoDto]>) -> Option<HashSet<u32>> {
     let entries = cargo?;
     if entries.is_empty() {
         return None;
@@ -1429,6 +1506,43 @@ mod tests {
         assert_eq!(ground_hit_from(&p, (592, 435), 605, 430, (1, 1)), Some(177));
         assert_eq!(ground_hit_from(&p, (592, 435), 565, 434, (1, 1)), Some(PICK_SCORE));
         assert_eq!(ground_hit_from(&p, (565, 435), 605, 430, (1, 1)), None);
+    }
+
+    #[test]
+    fn captured_band_clips_to_the_field_and_cannot_fire_at_a_control() {
+        let mut input = Input::default();
+        let st = state((1..=4).map(|id| unit(id, SIDE_PLAYER, KIND_VEHICLE, 2, 2)).collect());
+        let poses = [pose(1, 530, 440), pose(2, 1111, 927), pose(3, 1112, 600), pose(4, 510, 928)];
+        input.down(400, 350);
+        input.motion(1221, 950);
+        assert_eq!(input.drag, Some((400, 350, 1111, 927)));
+        assert_eq!(input.hover, (1221, 950));
+        assert!(input.up(1221, 950, false, false, &st, &poses, Some((4, 4))).is_none());
+        assert_eq!(input.selected, [1, 2]);
+        input.down(404, 490);
+        input.motion(1200, 512);
+        assert!(input.up(1200, 512, false, false, &st, &poses, Some((5, 5))).is_none());
+        assert_eq!(input.selected, [1, 2]);
+        assert!(input.drag.is_none() && input.press.is_none());
+    }
+
+    #[test]
+    fn captured_band_reenters_and_mode_cannot_open_a_marquee() {
+        let mut input = Input::default();
+        let st = state(vec![unit(1, SIDE_PLAYER, KIND_VEHICLE, 2, 2)]);
+        let poses = [pose(1, 530, 440)];
+        input.down(400, 350);
+        input.motion(1220, 685);
+        input.motion(638, 492);
+        assert_eq!(input.drag, Some((400, 350, 638, 492)));
+        assert!(input.up(638, 492, false, false, &st, &poses, None).is_none());
+        assert_eq!(input.selected, [1]);
+        input.mode = Mode::Place("B".to_string());
+        input.down(400, 350);
+        input.motion(1220, 685);
+        assert!(input.drag.is_none());
+        assert!(input.up(1220, 685, false, false, &st, &poses, Some((1, 1))).is_none());
+        assert_eq!(input.mode, Mode::Place("B".to_string()));
     }
 
     #[test]
@@ -1929,15 +2043,15 @@ mod tests {
             unit(2, SIDE_PLAYER, KIND_VEHICLE, 1, 0),
         ]);
         assert!(matches!(
-            input.key("KeyS", &st),
+            input.command(Command::StopObject, &st),
             Some(Request::Stop { ids }) if ids == vec![1, 2]
         ));
         assert!(matches!(
-            input.key("KeyG", &st),
+            input.command(Command::GuardObject, &st),
             Some(Request::Guard { ids }) if ids == vec![1, 2]
         ));
         assert!(matches!(
-            input.key("KeyX", &st),
+            input.command(Command::ScatterObject, &st),
             Some(Request::Scatter { ids }) if ids == vec![1, 2]
         ));
 
@@ -1985,19 +2099,19 @@ mod tests {
             with_type(unit(3, SIDE_PLAYER, KIND_VEHICLE, 2, 0), "AMCV"),
         ]);
         assert!(matches!(
-            input.key("KeyD", &st),
+            input.command(Command::DeployObject, &st),
             Some(Request::DeploySelected { ids }) if ids == vec![3, 1, 2]
         ));
 
         // Single MCV / brace → Deploy; loaded carrier → Unload.
         input.selected = vec![3];
         assert!(matches!(
-            input.key("KeyD", &st),
+            input.command(Command::DeployObject, &st),
             Some(Request::Deploy { id: 3 })
         ));
         input.selected = vec![1];
         assert!(matches!(
-            input.key("KeyD", &st),
+            input.command(Command::DeployObject, &st),
             Some(Request::Deploy { id: 1 })
         ));
 
@@ -2015,7 +2129,7 @@ mod tests {
         );
         input.selected = vec![4];
         assert!(matches!(
-            input.key("KeyD", &st_cargo),
+            input.command(Command::DeployObject, &st_cargo),
             Some(Request::Unload { id: 4 })
         ));
         // Multi still uses DeploySelected even when one id is a carrier.
@@ -2034,7 +2148,7 @@ mod tests {
             }]),
         );
         assert!(matches!(
-            input.key("KeyD", &st_multi),
+            input.command(Command::DeployObject, &st_multi),
             Some(Request::DeploySelected { ids }) if ids == vec![4, 3]
         ));
     }
@@ -2076,13 +2190,13 @@ mod tests {
 
         // Esc clears support targeting the same way.
         input.mode = Mode::Support("AmerParaDrop".into());
-        assert!(input.key("Escape", &st).is_none());
+        input.cancel();
         assert_eq!(input.mode, Mode::Normal);
         assert_eq!(input.selected, vec![1]);
     }
 
     #[test]
-    fn key_a_attack_move_mode_ground_cancel_and_ctrl_shift() {
+    fn attack_move_mode_ground_cancel_and_ctrl_shift() {
         let mut input = Input::default();
         let units = vec![
             unit(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
@@ -2091,14 +2205,14 @@ mod tests {
         let poses = vec![pose(1, 100, 100), pose(3, 200, 200)];
         let st = state(units);
 
-        // Building-only selection: KeyA must not enter attack-move.
+        // Building-only selection: AttackMove must not enter attack-move.
         input.selected = vec![3];
-        assert!(input.key("KeyA", &st).is_none());
+        assert!(input.command(Command::AttackMove, &st).is_none());
         assert_eq!(input.mode, Mode::Normal);
 
-        // Own mobile selected → KeyA enters Mode::AttackMove.
+        // Own mobile selected → AttackMove enters Mode::AttackMove.
         input.selected = vec![1];
-        assert!(input.key("KeyA", &st).is_none());
+        assert!(input.command(Command::AttackMove, &st).is_none());
         assert_eq!(input.mode, Mode::AttackMove);
 
         // Ground left-click issues AttackMove.
@@ -2303,9 +2417,39 @@ mod tests {
     }
 
     #[test]
+    fn selection_priority_is_per_type_for_even_odd_and_appended_groups() {
+        let units = [
+            with_type(unit(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0), "Scout"),
+            with_type(unit(2, SIDE_PLAYER, KIND_VEHICLE, 1, 0), "tank"),
+            with_type(unit(3, SIDE_PLAYER, KIND_VEHICLE, 2, 0), "Tank"),
+            with_type(unit(4, SIDE_PLAYER, KIND_VEHICLE, 3, 0), "Tank"),
+            with_type(unit(5, SIDE_PLAYER, KIND_VEHICLE, 4, 0), "Tank"),
+        ];
+        let mut input = Input::default();
+        for count in 2..=4 {
+            input.selected = (2..2 + count).collect();
+            input.order_selection(&units);
+            assert!(input.selected.is_sorted());
+        }
+        input.front_types = vec!["TANK".into()];
+        for count in 2..=4 {
+            input.selected = (2..2 + count).collect();
+            input.order_selection(&units);
+            assert_eq!(input.selected, (2..2 + count).rev().collect::<Vec<_>>());
+        }
+        input.selected = vec![2, 3, 1, 4, 5];
+        input.order_additions(&units, 2);
+        assert_eq!(input.selected, [5, 4, 2, 3, 1]);
+        input.selected = vec![1, 2];
+        let _ = input.click_select(&units[2], true, None, None);
+        assert_eq!(input.selected, [3, 1, 2]);
+    }
+
+    #[test]
     fn control_groups_assign_recall_append_and_prune() {
         let mut input = Input {
             selected: vec![1, 2],
+            front_types: vec!["E1".into()],
             ..Default::default()
         };
         let alive = vec![
@@ -2316,19 +2460,30 @@ mod tests {
         ];
         let st = state(alive.clone());
 
-        assert!(input.key("Ctrl+Digit1", &st).is_none());
+        assert!(input.command(Command::Team(Team::Create, 1), &st).is_none());
         assert_eq!(input.groups[1], vec![1, 2]);
 
         input.selected = vec![3];
-        assert!(input.key("Digit1", &st).is_none());
-        assert_eq!(input.selected, vec![1, 2]);
+        assert!(input.command(Command::Team(Team::Select, 1), &st).is_none());
+        assert_eq!(input.selected, vec![2, 1]);
 
-        assert!(input.key("Shift+Digit1", &st).is_none());
-        assert_eq!(input.selected, vec![1, 2], "append dedupes existing ids");
+        assert!(input.command(Command::Team(Team::Add, 1), &st).is_none());
+        assert_eq!(input.selected, vec![2, 1], "append dedupes existing ids");
 
         input.selected = vec![3];
-        assert!(input.key("Shift+Digit1", &st).is_none());
-        assert_eq!(input.selected, vec![3, 1, 2]);
+        assert!(input.command(Command::Team(Team::Add, 1), &st).is_none());
+        assert_eq!(input.selected, vec![2, 1, 3]);
+
+        assert_eq!(input.groups[1], [1, 2]);
+        input.selected = vec![1];
+        input.command(Command::Team(Team::Create, 2), &st);
+        assert_eq!(input.groups[1], [2]);
+        assert_eq!(input.groups[2], [1]);
+        input.command(Command::Team(Team::Select, 3), &st);
+        assert_eq!(input.selected, [1]);
+        input.command(Command::Team(Team::Select, 1), &st);
+        input.command(Command::Team(Team::Add, 2), &st);
+        assert_eq!(input.selected, [1, 2]);
 
         // Dead / flipped / passenger dropped from selection and stored groups.
         let mut dead = alive;
@@ -2345,10 +2500,10 @@ mod tests {
         );
         input.selected = vec![1, 2, 3, 4];
         input.groups[1] = vec![1, 2, 3, 4];
-        assert!(input.key("Digit1", &st).is_none());
+        assert!(input.command(Command::Team(Team::Select, 1), &st).is_none());
         assert_eq!(input.selected, vec![3]);
         assert_eq!(input.groups[1], vec![3]);
-        assert!(input.key("KeyS", &st).is_some(), "prior hotkeys still work");
+        assert!(input.command(Command::StopObject, &st).is_some(), "prior hotkeys still work");
     }
 
     #[test]
@@ -2375,12 +2530,14 @@ mod tests {
                 used: 1,
             }]),
         );
-        assert!(input.key("KeyT", &st).is_none());
-        assert_eq!(input.selected, vec![1, 2], "same type, controllable only");
-
+        let BattleResponse::State{units,cargo,..}=&st else{unreachable!()};
+        let eligible=crate::game::selection::eligible(units,cargo.as_deref()).map(|u|u.id).collect::<Vec<_>>();
+        assert_eq!(eligible,[1,2,3]);
+        input.extend_by_type(units,&eligible);
+        assert_eq!(input.selected,[1,2]);
         input.selected.clear();
-        assert!(input.key("KeyT", &st).is_none());
-        assert!(input.selected.is_empty(), "empty selection is a no-op");
+        input.extend_by_type(units,&eligible);
+        assert!(input.selected.is_empty());
     }
 
     #[test]
@@ -2449,11 +2606,16 @@ mod tests {
             "far feet cannot overflow the pick score"
         );
 
-        // Box-select sparse far GI via body bounds.
+        // Pan to the sparse far GI. The selection band uses viewport
+        // coordinates and is clipped to the battlefield during capture.
         input.selected.clear();
-        input.down(59_990, 59_970);
-        input.motion(60_010, 60_005);
-        let _ = input.up(60_010, 60_005, false, false, &st, &poses, None);
+        for pose in &mut poses {
+            pose.x -= 60_000 - 556;
+            pose.y -= 60_000 - 480;
+        }
+        input.down(546, 450);
+        input.motion(566, 485);
+        let _ = input.up(566, 485, false, false, &st, &poses, None);
         assert_eq!(input.selected, vec![9001], "sparse far infantry box-select");
     }
 
@@ -2876,8 +3038,8 @@ mod tests {
                 } else {
                     assert!(input.selected.is_empty());
                     assert_eq!(input.inspected, Some(3));
-                    for key in ["KeyS", "KeyG", "KeyD", "Ctrl+Digit1"] {
-                        assert!(input.key(key, &st).is_none());
+                    for key in [Command::StopObject, Command::GuardObject, Command::DeployObject, Command::Team(Team::Create,1)] {
+                        assert!(input.command(key, &st).is_none());
                     }
                     assert!(input.groups.iter().all(Vec::is_empty));
                     input.sync_live_selection(&[], None);
@@ -3003,6 +3165,40 @@ mod tests {
         assert!(matches!(&command, Request::Board { ids, target: 2 } if ids == &[4]));
         assert!(matches!(session.dispatch(command), BattleResponse::State { .. }));
         assert!(session.boarding_approach(&[4], 2));
+    }
+
+    #[test]
+    fn modifier_feedback_and_release_share_the_live_target() {
+        let (mut session, state) = session_with_neutral_shelter();
+        let BattleResponse::State { units, .. } = &state else { panic!("state") };
+        let mut input = Input { selected: vec![1], ..Default::default() };
+        let poses = [pose(1, 100, 100), pose(4, 200, 200)];
+        let friend = units.iter().find(|u| u.id == 4).unwrap();
+        input.set_modifiers(false, true, false);
+        let fire = input.pointer_override(Some(friend), &session, units, Some((1,1))).unwrap();
+        assert_eq!(fire.icon(), crate::cursor::Icon::AttackInRange);
+        input.down(200, 200);
+        let order = input.release_gated(
+            200, 200, false, true, &state, &poses, Some((1,1)), Some(&session), &|_, _| true,
+        ).unwrap();
+        assert!(matches!(&order, Request::ForceAttack { ids, target:4 } if ids == &[1]));
+        assert!(matches!(session.dispatch(order), BattleResponse::State { .. }));
+        assert_eq!(session.player_order_target(1), Some(rera21_match::battle::OrderTarget::Attack { target: 4 }));
+        input.down(30, 30);
+        let order = input.release_gated(
+            30, 30, false, true, &state, &poses, Some((3,2)), Some(&session), &|_, _| true,
+        ).unwrap();
+        assert!(matches!(&order, Request::AttackGround { ids, x:3, y:2 } if ids == &[1]));
+        assert!(matches!(session.dispatch(order), BattleResponse::State { .. }));
+        assert_eq!(session.player_order_target(1), Some(rera21_match::battle::OrderTarget::AttackGround { x:3, y:2 }));
+        input.set_modifiers(false, false, true);
+        assert_eq!(input.pointer_override(Some(friend), &session, units, Some((1,1))), Some(PointerOverride::Blocked));
+        assert_eq!(input.pointer_override(None, &session, units, Some((3,2))), Some(PointerOverride::Move(3,2)));
+        input.down(200, 200);
+        assert!(input.release_gated(
+            200, 200, false, false, &state, &poses, Some((1,1)), Some(&session), &|_, _| true,
+        ).is_none());
+        assert_eq!(input.selected, [1]);
     }
 
     #[test]

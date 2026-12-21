@@ -447,6 +447,8 @@ impl Default for RadarGlobals {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AudioVisualGlobals {
     pub pose_dir: u8,
+    /// In-game delay after a skirmish has been decided, in logic steps.
+    pub savour_ticks: u32,
     /// Nominal idle period in Q16 simulation ticks, before randomization.
     pub idle_period_q16: u32,
     /// AllyReveal — seed for [`rera21_sim::world::vision::IntelShare`] party links.
@@ -461,6 +463,7 @@ impl Default for AudioVisualGlobals {
     fn default() -> Self {
         Self {
             pose_dir: 0,
+            savour_ticks: 27,
             idle_period_q16: 135 << 16,
             ally_reveal: false,
             ambient_change_rate_1000: 100,
@@ -1609,6 +1612,11 @@ fn parse_radar(lookup: &SectionIndex<'_>) -> RadarGlobals {
 
 fn parse_audio_visual(lookup: &SectionIndex<'_>) -> AudioVisualGlobals {
     let mut av = AudioVisualGlobals::default();
+    if let Some(minutes) = lookup.value("AudioVisual", "SavourDelay")
+        .and_then(parse_number).filter(|v| *v >= 0.0)
+    {
+        av.savour_ticks = (minutes * 900.0) as u32;
+    }
     if let Some(minutes) = lookup.value("AudioVisual", "IdleActionFrequency")
         .and_then(parse_number).filter(|v| *v >= 0.0)
     {
@@ -2140,6 +2148,14 @@ mod tests {
                 ("Hunt", &[("Rate", value)]),
             ]));
             assert_eq!(rules.general.hunt_ticks, ticks);
+        }
+    }
+
+    #[test]
+    fn savour_delay_uses_minutes_and_allows_immediate_results() {
+        for (value, ticks) in [("0", 0), (".1", 90), ("10%", 90), (".015", 13), ("bad", 27)] {
+            let rules = Rules::new(&sections(&[("AudioVisual", &[("SavourDelay", value)])]));
+            assert_eq!(rules.general.audio_visual.savour_ticks, ticks);
         }
     }
 

@@ -91,8 +91,6 @@ impl RadarEventState {
         self.last_tick = 0;
     }
 
-    /// Test-only view of the live queue; production uses [`Self::for_each_visible_marker`].
-    #[cfg(test)]
     pub fn active(&self) -> &[ActiveRadarEvent] {
         &self.events
     }

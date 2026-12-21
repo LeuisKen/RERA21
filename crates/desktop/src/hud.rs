@@ -2,6 +2,8 @@
 
 mod cameo;
 mod indicators;
+mod panel;
+pub(crate) use panel::{PanelCommand, PanelPage};
 mod radar;
 mod radar_events;
 
@@ -42,13 +44,13 @@ const SIDEBAR_X: i32 = BATTLE_W;
 
 /// Contract probe points for the top chrome pair (allied layout).
 #[cfg(test)]
-const MENU_CONTRACT_X: i32 = 1145;
+const BRIEFING_CONTRACT_X: i32 = 1145;
 #[cfg(test)]
-const MENU_CONTRACT_Y: i32 = 35;
+const BRIEFING_CONTRACT_Y: i32 = 35;
 #[cfg(test)]
-const PAUSE_CONTRACT_X: i32 = 1234;
+const OPTIONS_CONTRACT_X: i32 = 1234;
 #[cfg(test)]
-const PAUSE_CONTRACT_Y: i32 = 34;
+const OPTIONS_CONTRACT_Y: i32 = 34;
 const DIPLO_FALLBACK_W: i32 = 72;
 const DIPLO_FALLBACK_H: i32 = 24;
 const OPT_FALLBACK_W: i32 = 72;
@@ -69,8 +71,8 @@ const CAMEO_FALLBACK_W: i32 = 60;
 const CAMEO_FALLBACK_H: i32 = 48;
 const CREDITS_TEXT_LEFT: i32 = 15;
 const CLOCK_TEXT_RIGHT: i32 = 10;
-const MAX_SPEED: u32 = 9;
-const MIN_SPEED: u32 = 1;
+// The native rail presents seven speed detents. Faster host rates remain valid.
+const SLIDER_MAX_SPEED: u32 = 6;
 const CUE_TAB: u32 = 114;
 const CUE_ICON_FLASH: u32 = 115;
 /// Canvas ping half-size in radar pixels (rule colors only; not a substitute art asset).
@@ -78,8 +80,6 @@ const RADAR_EVENT_MARK_HALF: i32 = 3;
 
 const COLOR_GOLD: [u8; 4] = [231, 216, 120, 255];
 const COLOR_HOVER: [u8; 4] = [255, 240, 160, 255];
-const COLOR_PANEL: [u8; 4] = [24, 28, 36, 230];
-const COLOR_PANEL_EDGE: [u8; 4] = [180, 170, 120, 255];
 const COLOR_TEXT: [u8; 4] = [230, 230, 220, 255];
 /// Cameo clock overlay opacity numerator/denominator (source α × 1/2).
 const CLOCK_ALPHA_NUM: u16 = 1;
@@ -137,6 +137,8 @@ impl SidebarReadout {
 pub struct Hud {
     pub paused: bool,
     pub menu: bool,
+    panel: panel::Panel,
+    defeat_notices: Vec<(u8, String)>,
     pub return_to_menu: bool,
     active_tab: u8,
     page_offset: usize,
@@ -182,8 +184,8 @@ pub struct Hud {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HitKind {
-    Menu,
-    Pause,
+    Briefing,
+    Options,
     Repair,
     Sell,
     Tab(u8),
@@ -205,10 +207,6 @@ enum HitKind {
         paused: bool,
         remaining: u32,
     },
-    SpeedDown,
-    SpeedUp,
-    Continue,
-    ReturnMenu,
     Consume,
 }
 
@@ -233,6 +231,14 @@ enum TipHoverId {
     Support(usize),
     Other(i32, i32),
     Field(u32),
+}
+
+/// A press follows the control that was actually shown, not whichever
+/// control later occupies the release pixel. Queue progress can change.
+pub(crate) struct PressedControl {
+    identity: TipHoverId,
+    kind: std::mem::Discriminant<HitKind>,
+    menu: bool,
 }
 
 struct ShpArt {
@@ -321,6 +327,10 @@ impl Hud {
         self.ensure_assets(lib);
         self.pending_pause.clear();
         self.hits.clear();
+        if self.menu {
+            self.draw_panel(c, lib, input.hover, speed, owners.map(|(session, _)| session));
+            return;
+        }
 
         let BattleResponse::State {
             tick,
@@ -457,7 +467,7 @@ impl Hud {
         let opt_h = self.art_h("optbtn.shp", OPT_FALLBACK_H).max(1);
         let top_band_y = credits_h;
         let top_band_h = top_h.max(1);
-        // Opaque SHP bounds clipped to the top strip — dead chrome must not claim menu/pause.
+        // Opaque SHP bounds clipped to the top strip — dead chrome must not claim briefing/options.
         let menu_box = clip_hit_to_band(
             visible_sheet_hit(
                 self.sheet("diplobtn.shp"),
@@ -475,7 +485,7 @@ impl Hud {
         let pause_box = clip_hit_to_band(
             visible_sheet_hit(
                 self.sheet("optbtn.shp"),
-                usize::from(self.paused),
+                0,
                 opt_x,
                 diplo_y,
                 opt_w,
@@ -488,13 +498,8 @@ impl Hud {
         );
         let menu_hot = point_in_box(input.hover, menu_box);
         let pause_hot = point_in_box(input.hover, pause_box);
-        // Real hover highlight via SHP frame 1 when present; paused latch still wins on opt.
         let diplo_frame = usize::from(menu_hot);
-        let opt_frame = if self.paused {
-            1
-        } else {
-            usize::from(pause_hot)
-        };
+        let opt_frame = usize::from(pause_hot);
         self.blit_sheet(c, "diplobtn.shp", diplo_frame, diplo_x, diplo_y);
         self.blit_sheet(c, "optbtn.shp", opt_frame, opt_x, diplo_y);
         if menu_box.2 > 0 && menu_box.3 > 0 {
@@ -503,9 +508,9 @@ impl Hud {
                 menu_box.1,
                 menu_box.2,
                 menu_box.3,
-                HitKind::Menu,
+                HitKind::Briefing,
                 "",
-                "暂停菜单",
+                self.briefing_tip(),
             ));
         }
         if pause_box.2 > 0 && pause_box.3 > 0 {
@@ -514,9 +519,9 @@ impl Hud {
                 pause_box.1,
                 pause_box.2,
                 pause_box.3,
-                HitKind::Pause,
+                HitKind::Options,
                 "",
-                "暂停/继续",
+                self.panel_text("tip:optionsbutton", "选项"),
             ));
         }
 
@@ -642,20 +647,18 @@ impl Hud {
         if self.paused && !self.menu {
             c.text("PAUSED", 24, 24, 18, COLOR_GOLD);
         }
-        if self.menu {
-            self.draw_menu_overlay(c, speed, input.hover);
-        }
 
         // Hover outline always; tip text waits real-time delay / auto-hide.
         // Geometry only here — identity / title resolved inside update without
         // per-frame format, normalize, or title clone unless they actually change.
-        let tip_geom = self.hit_at(input.hover.0, input.hover.1).and_then(|h| {
+        let tip_geom = self.hit_at(input.hover.0, input.hover.1)
+            .filter(|_| input.drag.is_none()).and_then(|h| {
             if h.catch_all || h.title.is_empty() {
                 None
             } else {
                 let edge = match h.kind {
                     HitKind::Build { .. } | HitKind::Support { .. } => Some(sidebar_ink(self.side)),
-                    HitKind::Consume | HitKind::Radar => None,
+                    HitKind::Consume | HitKind::Radar | HitKind::Briefing | HitKind::Options => None,
                     _ => Some(COLOR_HOVER),
                 };
                 Some((h.x, h.y, h.w, h.h, edge))
@@ -667,8 +670,10 @@ impl Hud {
             if let Some(ink) = edge {
                 c.outline(hx, hy, hw, hh, ink);
             }
-            self.update_hover_tip(c, input.hover, hx, hy, hw, hh);
-        } else if !self.menu && !self.paused
+            if self.panel.tooltips {
+                self.update_hover_tip(c, input.hover, hx, hy, hw, hh);
+            }
+        } else if self.panel.tooltips && !self.menu && !self.paused
             && let Some(id) = hovered
             && let Ok(i) = units.binary_search_by_key(&id, |u| u.id)
             && units[i].hp > 0
@@ -691,6 +696,33 @@ impl Hud {
         }
     }
 
+    pub(crate) fn scroll_sidebar(&mut self, up: bool) {
+        if up {
+            self.page_offset = self.page_offset.saturating_sub(CAMEO_COLUMNS);
+        } else {
+            self.page_offset = self.page_offset.saturating_add(CAMEO_COLUMNS);
+        }
+    }
+
+    pub(crate) fn begin_control(&mut self, x: i32, y: i32) -> Option<PressedControl> {
+        if !self.menu && self.hits.is_empty() {
+            self.seed_contract_hits();
+        }
+        let hit = self.hit_at(x, y).filter(|hit| !hit.catch_all)?;
+        Some(PressedControl {
+            identity: tip_hover_id_from(hit),
+            kind: std::mem::discriminant(&hit.kind),
+            menu: self.menu,
+        })
+    }
+
+    pub(crate) fn still_over_control(&self, press: &PressedControl, x: i32, y: i32) -> bool {
+        self.menu == press.menu && self.hit_at(x, y).is_some_and(|hit| {
+            !hit.catch_all && std::mem::discriminant(&hit.kind) == press.kind
+                && tip_hover_matches(&press.identity, hit)
+        })
+    }
+
     /// Handle a left click on HUD / menu. May mutate modes, camera, speed, flags.
     #[allow(clippy::too_many_arguments)]
     pub fn click(
@@ -705,13 +737,19 @@ impl Hud {
     ) -> Option<Request> {
         input.hover = (x, y);
         if self.menu {
-            if !self
-                .hits
-                .iter()
-                .any(|h| matches!(h.kind, HitKind::Continue))
-            {
-                self.rebuild_menu_hits(*speed);
+            self.panel_pointer("down", x, y, speed);
+            match self.panel_pointer("up", x, y, speed) {
+                PanelCommand::Resume => {
+                    self.dismiss_panel();
+                    self.paused = false;
+                }
+                PanelCommand::Leave => {
+                    self.dismiss_panel();
+                    self.return_to_menu = true;
+                }
+                _ => {}
             }
+            return None;
         } else if self.hits.is_empty() {
             self.seed_contract_hits();
         }
@@ -794,78 +832,56 @@ impl Hud {
 }
 
 impl Hud {
+    pub(crate) fn last_alert(&self)->Option<(i32,i32)> {
+        self.radar_events.active().last().map(|a|(a.x,a.y))
+    }
+
+    pub(crate) fn sidebar_command(&mut self,cmd:crate::commands::Command,input:&mut Input){
+        use crate::commands::Command;
+        match cmd {
+            Command::ToggleSell | Command::ToggleRepair=>{
+                let mode=if cmd==Command::ToggleSell{Mode::Sell}else{Mode::Repair};
+                if input.mode==mode {input.mode=Mode::Normal;}
+                else {input.replace_selection([]);input.mode=mode;}
+            }
+            Command::Tab(tab) if self.active_tab!=tab=>{self.active_tab=tab;self.page_offset=0;}
+            Command::SidebarUp | Command::SidebarDown=>self.scroll_sidebar(cmd==Command::SidebarUp),
+            _=>{}
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn handle_hit(
         &mut self,
         hit: &HitRegion,
         state: &BattleResponse,
         input: &mut Input,
-        speed: &mut u32,
+        _speed: &mut u32,
         land: &Terrain,
         cam: &mut (i32, i32),
         x: i32,
         y: i32,
     ) -> Option<Request> {
         match hit.kind {
-            HitKind::Menu => {
-                self.menu = true;
-                self.paused = true;
-                self.rebuild_menu_hits(*speed);
+            HitKind::Briefing => {
+                self.show_panel(self.briefing_page());
                 None
             }
-            HitKind::Pause => {
-                self.paused = !self.paused;
+            HitKind::Options => {
+                self.show_panel(PanelPage::Options);
                 None
             }
-            HitKind::Continue => {
-                self.menu = false;
-                self.paused = false;
+            HitKind::Repair | HitKind::Sell | HitKind::Tab(_) => {
+                use crate::commands::Command;
+                self.sidebar_command(match hit.kind{
+                    HitKind::Tab(n)=>Command::Tab(n),
+                    HitKind::Repair=>Command::ToggleRepair,
+                    _=>Command::ToggleSell,
+                },input);
                 None
             }
-            HitKind::ReturnMenu => {
-                self.menu = false;
-                self.return_to_menu = true;
-                None
-            }
-            HitKind::SpeedDown => {
-                *speed = (*speed).saturating_sub(1).max(MIN_SPEED);
-                self.rebuild_menu_hits(*speed);
-                None
-            }
-            HitKind::SpeedUp => {
-                *speed = (*speed).saturating_add(1).min(MAX_SPEED);
-                self.rebuild_menu_hits(*speed);
-                None
-            }
-            HitKind::Repair => {
-                input.mode = if matches!(input.mode, Mode::Repair) {
-                    Mode::Normal
-                } else {
-                    Mode::Repair
-                };
-                None
-            }
-            HitKind::Sell => {
-                input.mode = if matches!(input.mode, Mode::Sell) {
-                    Mode::Normal
-                } else {
-                    Mode::Sell
-                };
-                None
-            }
-            HitKind::Tab(tab) => {
-                if self.active_tab != tab {
-                    self.active_tab = tab;
-                    self.page_offset = 0;
-                }
-                None
-            }
-            HitKind::PageUp => {
-                self.page_offset = self.page_offset.saturating_sub(CAMEO_COLUMNS);
-                None
-            }
-            HitKind::PageDown => {
-                self.page_offset = self.page_offset.saturating_add(CAMEO_COLUMNS);
+            HitKind::PageUp | HitKind::PageDown => {
+                self.scroll_sidebar(hit.kind == HitKind::PageUp);
                 None
             }
             HitKind::Radar => {
@@ -931,7 +947,7 @@ impl Hud {
 
     fn seed_contract_hits(&mut self) {
         self.hits.clear();
-        // Allied fallback strip: (1145,35) menu, (1234,34) pause — sprite-sized, not half-sidebar.
+        // Allied fallback strip: (1145,35) briefing, (1234,34) options — sprite-sized, not half-sidebar.
         let (dip_x, dip_y) = side_diplo_pos(0);
         let diplo_x = SIDEBAR_X + dip_x;
         let diplo_y = CREDITS_FALLBACK_H + dip_y;
@@ -940,18 +956,18 @@ impl Hud {
             diplo_y,
             DIPLO_FALLBACK_W,
             DIPLO_FALLBACK_H,
-            HitKind::Menu,
+            HitKind::Briefing,
             "",
-            "暂停菜单",
+            self.briefing_tip(),
         ));
         self.push_hit(region(
             diplo_x + DIPLO_FALLBACK_W,
             diplo_y,
             OPT_FALLBACK_W,
             OPT_FALLBACK_H,
-            HitKind::Pause,
+            HitKind::Options,
             "",
-            "暂停/继续",
+            self.panel_text("tip:optionsbutton", "选项"),
         ));
         self.push_hit(HitRegion {
             x: SIDEBAR_X,
@@ -1002,6 +1018,7 @@ impl Hud {
             })
             .collect();
         serde_json::json!({
+            "dialog": self.panel_report(),
             "tab": self.active_tab,
             "side": self.side,
             "ready_label": ready_label,
@@ -1238,6 +1255,9 @@ impl Hud {
                 sheets.insert((*name).to_string(), art);
             }
         }
+        if let Some(art) = load_shp_art(lib, "grfxtxt.shp", load_pal(lib, "grfxtxt.pal").as_ref()) {
+            sheets.insert("grfxtxt.shp".into(), art);
+        }
         self.assets = Some(HudAssets {
             cameo_pal,
             unavailable: load_slot_mask(lib),
@@ -1253,6 +1273,49 @@ impl Hud {
         });
     }
 
+    pub(crate) fn announce_defeats(&mut self, sides: &[u8]) {
+        self.defeat_notices.clear();
+        for &side in sides {
+            let name = self.skirmish_player_name(side);
+            let template = self.panel_text("txt_player_defeated", "%s has been defeated!");
+            let message = template.replacen("%s", name, 1);
+            self.defeat_notices.push((side, message));
+        }
+    }
+
+    pub(crate) fn draw_skirmish_outcome(
+        &self, c: &mut Canvas, result: u8, width: i32, height: i32,
+    ) {
+        use crate::menu::font;
+        for (row, (side, message)) in self.defeat_notices.iter().enumerate() {
+            let y = row as i32 * 18;
+            if y >= height {
+                break;
+            }
+            let w = font::line_width(message, 15).min(width - 4);
+            let color = if *side == 0 {
+                [255, 255, 0, 255]
+            } else {
+                radar::radar_unit_rgba(*side, false, &self.seat_colors)
+            };
+            c.rect(0, y, w + 4, 18, [0, 0, 0, 255]);
+            font::label(c, message, 2, y, w, 15, false, color);
+        }
+        // The first pair belongs to missions. Multiplayer uses frames 2 and 3.
+        if let Some(image) = self.sheet("grfxtxt.shp")
+            .and_then(|sheet| sheet.frames.get(2 + usize::from(result)))
+        {
+            c.blit(image, (width - image.w as i32) / 2, (height - image.h as i32) / 2);
+            return;
+        }
+        let caption = if result == 0 {
+            self.panel_text("txt_victorious", "Victory")
+        } else {
+            self.panel_text("txt_lost", "Game Over")
+        };
+        crate::menu::font::label(c, caption, 0, height / 2 - 16, width, 32, true, [255, 255, 255, 255]);
+    }
+
     fn sheet(&self, name: &str) -> Option<&ShpArt> {
         self.assets.as_ref()?.sheets.get(name)
     }
@@ -1265,7 +1328,7 @@ impl Hud {
             .unwrap_or_else(|| ("READY".into(), "HOLD".into()))
     }
 
-    fn rules_ini(&self) -> Option<&Ini> {
+    pub(crate) fn rules_ini(&self) -> Option<&Ini> {
         self.assets.as_ref().map(|a| &a.rules_ini)
     }
 
@@ -1758,92 +1821,6 @@ impl Hud {
         }
     }
 
-    fn draw_menu_overlay(&mut self, c: &mut Canvas, speed: u32, hover: (i32, i32)) {
-        c.rect(0, 0, BATTLE_W, CANVAS_H, [0, 0, 0, 120]);
-        let pw = 320i32;
-        let ph = 220i32;
-        let px = (BATTLE_W - pw) / 2;
-        let py = (CANVAS_H - ph) / 2;
-        c.labels.cover(px, py, pw, ph, c.w as i32);
-        c.rect(px, py, pw, ph, COLOR_PANEL);
-        c.outline(px, py, pw, ph, COLOR_PANEL_EDGE);
-        c.text("MENU", px + 24, py + 20, 18, COLOR_GOLD);
-
-        let row_y = py + 70;
-        let minus = (px + 40, row_y, 36, 28);
-        let plus = (px + pw - 76, row_y, 36, 28);
-        let cont = (px + 40, py + 120, pw - 80, 32);
-        let ret = (px + 40, py + 164, pw - 80, 32);
-        draw_button(c, minus, "-", hover);
-        let speed_label = format!("SPEED {speed}");
-        c.text(
-            &speed_label,
-            px + pw / 2 - text_width(&speed_label, 14) / 2,
-            row_y + 6,
-            14,
-            COLOR_TEXT,
-        );
-        draw_button(c, plus, "+", hover);
-        draw_button(c, cont, "CONTINUE", hover);
-        draw_button(c, ret, "RETURN TO MENU", hover);
-        self.rebuild_menu_hits(speed);
-    }
-
-    fn rebuild_menu_hits(&mut self, _speed: u32) {
-        let pw = 320i32;
-        let px = (BATTLE_W - pw) / 2;
-        let py = (CANVAS_H - 220) / 2;
-        self.hits
-            .retain(|h| matches!(h.kind, HitKind::Menu | HitKind::Pause));
-        let row_y = py + 70;
-        self.push_hit(region(
-            px + 40,
-            row_y,
-            36,
-            28,
-            HitKind::SpeedDown,
-            "",
-            "减速",
-        ));
-        self.push_hit(region(
-            px + pw - 76,
-            row_y,
-            36,
-            28,
-            HitKind::SpeedUp,
-            "",
-            "加速",
-        ));
-        self.push_hit(region(
-            px + 40,
-            py + 120,
-            pw - 80,
-            32,
-            HitKind::Continue,
-            "",
-            "继续",
-        ));
-        self.push_hit(region(
-            px + 40,
-            py + 164,
-            pw - 80,
-            32,
-            HitKind::ReturnMenu,
-            "",
-            "返回主菜单",
-        ));
-        self.push_hit(HitRegion {
-            x: 0,
-            y: 0,
-            w: CANVAS_W,
-            h: CANVAS_H,
-            kind: HitKind::Consume,
-            type_id: String::new(),
-            title: String::new(),
-            catch_all: true,
-        });
-    }
-
     fn apply_mission_cues(&mut self, mission: &Option<Box<MissionStatus>>, tick: u32) {
         // Rewind clears alerts and restores lower cue-seq consumption.
         if self.radar_events.note_tick(tick) {
@@ -2151,24 +2128,6 @@ fn hit_priority(hit: &HitRegion) -> u8 {
         HitKind::Consume => 2,
         _ => 3,
     }
-}
-
-fn draw_button(c: &mut Canvas, box_: (i32, i32, i32, i32), label: &str, hover: (i32, i32)) {
-    let (x, y, w, h) = box_;
-    let hot = hover.0 >= x && hover.0 < x + w && hover.1 >= y && hover.1 < y + h;
-    c.rect(
-        x,
-        y,
-        w,
-        h,
-        if hot {
-            [48, 52, 64, 255]
-        } else {
-            [36, 40, 52, 255]
-        },
-    );
-    c.outline(x, y, w, h, if hot { COLOR_HOVER } else { COLOR_PANEL_EDGE });
-    crate::menu::font::label(c, label, x, y + (h - 14) / 2, w, 14, true, COLOR_TEXT);
 }
 
 fn layout_minimap(sx: i32, radar_top: i32, radar_w: i32, radar_h: i32) -> (i32, i32, i32, i32) {
@@ -2750,7 +2709,28 @@ mod tests {
     }
 
     #[test]
-    fn menu_and_pause_contract_regions_toggle() {
+    fn sidebar_scroll_uses_rows_and_stops_at_the_top() {
+        let mut hud = Hud::default();
+        hud.scroll_sidebar(false);
+        assert_eq!(hud.page_offset, CAMEO_COLUMNS);
+        hud.scroll_sidebar(true);
+        hud.scroll_sidebar(true);
+        assert_eq!(hud.page_offset, 0);
+    }
+
+    #[test]
+    fn pressing_one_control_does_not_activate_a_neighbour_or_replacement() {
+        let mut hud = Hud::default();
+        let press = hud.begin_control(1145, 35).expect("menu");
+        assert!(hud.still_over_control(&press, 1145, 35));
+        assert!(!hud.still_over_control(&press, 1234, 34));
+        hud.hits.clear();
+        hud.push_hit(region(1130, 25, 30, 30, HitKind::Sell, "", ""));
+        assert!(!hud.still_over_control(&press, 1145, 35));
+    }
+
+    #[test]
+    fn top_chrome_opens_diplomacy_and_options() {
         let (root, lib) = test_lib();
         let land = empty_land(&lib);
         let state = state_with(1000, 30, Vec::new());
@@ -2764,18 +2744,18 @@ mod tests {
         let menu = hud
             .hits
             .iter()
-            .find(|h| matches!(h.kind, HitKind::Menu))
+            .find(|h| matches!(h.kind, HitKind::Briefing))
             .cloned()
             .expect("menu hit");
-        assert_eq!(menu.title, "暂停菜单");
+        assert_eq!(menu.title, "外交");
         assert!(
-            contains(&menu, MENU_CONTRACT_X, MENU_CONTRACT_Y),
+            contains(&menu, BRIEFING_CONTRACT_X, BRIEFING_CONTRACT_Y),
             "contract (1145,35) must stay inside the real menu hit"
         );
         assert!(hud
             .click(
-                MENU_CONTRACT_X,
-                MENU_CONTRACT_Y,
+                BRIEFING_CONTRACT_X,
+                BRIEFING_CONTRACT_Y,
                 &state,
                 &mut input,
                 &mut speed,
@@ -2788,31 +2768,32 @@ mod tests {
 
         // Continue from overlay.
         hud.draw(&mut canvas, &lib, &state, &input, speed, &land, cam);
-        let cont_x = (BATTLE_W - 320) / 2 + 50;
-        let cont_y = (CANVAS_H - 220) / 2 + 130;
+        assert_eq!(hud.panel.page, PanelPage::Diplomacy);
+        let cont_x = 1195;
+        let cont_y = 915;
         assert!(hud
             .click(cont_x, cont_y, &state, &mut input, &mut speed, &land, &mut cam)
             .is_none());
         assert!(!hud.menu);
         assert!(!hud.paused);
 
-        // Pause / continue contract point.
+        // The other crest opens options.
         hud.draw(&mut canvas, &lib, &state, &input, speed, &land, cam);
         let pause = hud
             .hits
             .iter()
-            .find(|h| matches!(h.kind, HitKind::Pause))
+            .find(|h| matches!(h.kind, HitKind::Options))
             .cloned()
-            .expect("pause hit");
-        assert_eq!(pause.title, "暂停/继续");
+            .expect("options hit");
+        assert_eq!(pause.title, "选项");
         assert!(
-            contains(&pause, PAUSE_CONTRACT_X, PAUSE_CONTRACT_Y),
-            "contract (1234,34) must stay inside the real pause hit"
+            contains(&pause, OPTIONS_CONTRACT_X, OPTIONS_CONTRACT_Y),
+            "contract (1234,34) must stay inside the real options hit"
         );
         assert!(hud
             .click(
-                PAUSE_CONTRACT_X,
-                PAUSE_CONTRACT_Y,
+                OPTIONS_CONTRACT_X,
+                OPTIONS_CONTRACT_Y,
                 &state,
                 &mut input,
                 &mut speed,
@@ -2820,7 +2801,8 @@ mod tests {
                 &mut cam
             )
             .is_none());
-        assert!(hud.paused);
+        assert!(hud.menu && hud.paused);
+        assert_eq!(hud.panel.page, PanelPage::Options);
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -2835,21 +2817,21 @@ mod tests {
         let mut canvas = Canvas::new();
         hud.draw(&mut canvas, &lib, &state, &input, 4, &land, (0, 0));
 
-        // Dead chrome beside the real buttons must not invent menu/pause ops.
+        // Dead chrome beside the real buttons must not invent briefing/options ops.
         let gutter = hud
             .hit_at(SIDEBAR_X + 2, CREDITS_FALLBACK_H + 2)
             .expect("sidebar absorb");
         assert!(
             matches!(gutter.kind, HitKind::Consume),
-            "gutter must consume, not menu/pause"
+            "gutter must consume, not briefing/options"
         );
-        assert!(!matches!(gutter.kind, HitKind::Menu | HitKind::Pause));
+        assert!(!matches!(gutter.kind, HitKind::Briefing | HitKind::Options));
 
         let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn menu_pause_hover_shows_clear_titles() {
+    fn top_buttons_show_different_tooltips() {
         let (root, lib) = test_lib();
         let land = empty_land(&lib);
         let state = state_with(0, 0, Vec::new());
@@ -2857,31 +2839,31 @@ mod tests {
         let mut input = Input::default();
         let mut canvas = Canvas::new();
 
-        input.hover = (MENU_CONTRACT_X, MENU_CONTRACT_Y);
+        input.hover = (BRIEFING_CONTRACT_X, BRIEFING_CONTRACT_Y);
         settle_hover_tip(&mut hud, &mut canvas, &lib, &state, &input, &land);
-        assert_eq!(hud.tip, "暂停菜单");
+        assert_eq!(hud.tip, "外交");
 
-        input.hover = (PAUSE_CONTRACT_X, PAUSE_CONTRACT_Y);
+        input.hover = (OPTIONS_CONTRACT_X, OPTIONS_CONTRACT_Y);
         canvas = Canvas::new();
         settle_hover_tip(&mut hud, &mut canvas, &lib, &state, &input, &land);
-        assert_eq!(hud.tip, "暂停/继续");
+        assert_eq!(hud.tip, "选项");
 
         let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn seed_contract_hits_cover_menu_pause_probes() {
+    fn seed_contract_hits_cover_both_dialog_probes() {
         let mut hud = Hud::default();
         hud.seed_contract_hits();
         assert!(matches!(
-            hud.hit_at(MENU_CONTRACT_X, MENU_CONTRACT_Y)
+            hud.hit_at(BRIEFING_CONTRACT_X, BRIEFING_CONTRACT_Y)
                 .map(|h| &h.kind),
-            Some(HitKind::Menu)
+            Some(HitKind::Briefing)
         ));
         assert!(matches!(
-            hud.hit_at(PAUSE_CONTRACT_X, PAUSE_CONTRACT_Y)
+            hud.hit_at(OPTIONS_CONTRACT_X, OPTIONS_CONTRACT_Y)
                 .map(|h| &h.kind),
-            Some(HitKind::Pause)
+            Some(HitKind::Options)
         ));
         assert!(
             matches!(
@@ -2889,92 +2871,36 @@ mod tests {
                     .map(|h| &h.kind),
                 Some(HitKind::Consume)
             ),
-            "gutter beside buttons must not be menu/pause"
+            "gutter beside buttons must not be briefing/options"
         );
     }
 
     #[test]
-    fn speed_buttons_and_return_to_menu() {
+    fn speed_slider_and_explicit_abort_confirmation() {
         let (root, lib) = test_lib();
         let land = empty_land(&lib);
         let state = state_with(0, 0, Vec::new());
         let mut hud = Hud::default();
         let mut input = Input::default();
-        let mut speed = 4u32;
         let mut cam = (0, 0);
-        let mut canvas = Canvas::new();
-
-        hud.draw(&mut canvas, &lib, &state, &input, speed, &land, cam);
-        let _ = hud.click(
-            MENU_CONTRACT_X,
-            MENU_CONTRACT_Y,
-            &state,
-            &mut input,
-            &mut speed,
-            &land,
-            &mut cam,
-        );
-        hud.draw(&mut canvas, &lib, &state, &input, speed, &land, cam);
-
-        let px = (BATTLE_W - 320) / 2;
-        let py = (CANVAS_H - 220) / 2;
-        let _ = hud.click(
-            px + 50,
-            py + 80,
-            &state,
-            &mut input,
-            &mut speed,
-            &land,
-            &mut cam,
-        );
-        assert_eq!(speed, 3);
-        let _ = hud.click(
-            px + 260,
-            py + 80,
-            &state,
-            &mut input,
-            &mut speed,
-            &land,
-            &mut cam,
-        );
-        assert_eq!(speed, 4);
-
-        // Local extreme gear reaches MAX_SPEED=9 and clamps.
-        speed = 8;
-        hud.draw(&mut canvas, &lib, &state, &input, speed, &land, cam);
-        let _ = hud.click(
-            px + 260,
-            py + 80,
-            &state,
-            &mut input,
-            &mut speed,
-            &land,
-            &mut cam,
-        );
-        assert_eq!(speed, 9);
-        let _ = hud.click(
-            px + 260,
-            py + 80,
-            &state,
-            &mut input,
-            &mut speed,
-            &land,
-            &mut cam,
-        );
-        assert_eq!(speed, MAX_SPEED);
-
-        let _ = hud.click(
-            px + 50,
-            py + 170,
-            &state,
-            &mut input,
-            &mut speed,
-            &land,
-            &mut cam,
-        );
-        assert!(hud.return_to_menu);
-        assert!(!hud.menu);
-
+        let mut speed = 4;
+        let mut click = |hud: &mut Hud, speed: &mut u32, x, y| {
+            hud.click(x, y, &state, &mut input, speed, &land, &mut cam)
+        };
+        for (x, y) in [(OPTIONS_CONTRACT_X, OPTIONS_CONTRACT_Y), (1195, 237), (455, 350)] {
+            let _ = click(&mut hud, &mut speed, x, y);
+        }
+        assert_eq!(hud.panel.page, PanelPage::Controls);
+        assert_eq!(speed, 0);
+        let _ = click(&mut hud, &mut speed, 649, 350);
+        assert_eq!(speed, SLIDER_MAX_SPEED);
+        for (x, y) in [(1195, 914), (1195, 336)] {
+            let _ = click(&mut hud, &mut speed, x, y);
+        }
+        assert_eq!(hud.panel.page, PanelPage::Abort);
+        assert!(!hud.return_to_menu);
+        let _ = click(&mut hud, &mut speed, 1195, 238);
+        assert!(hud.return_to_menu && !hud.menu);
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -3218,7 +3144,7 @@ mod tests {
         assert_eq!(input.mode, Mode::Place("GAPOWR".into()));
 
         // Esc / right-click cancel leaves Place.
-        assert!(input.key("Escape", &state).is_none());
+        input.cancel();
         assert_eq!(input.mode, Mode::Normal);
 
         let _ = fs::remove_dir_all(&root);
@@ -3297,16 +3223,15 @@ mod tests {
         assert_eq!(paint(&mut hud, &state, 0, 6), ([252, 224, 80, 255], HitKind::Consume));
         // The session can grant free radar without a local radar structure.
         hud.set_radar_signal(Some(true));
-        assert_eq!(paint(&mut hud, &state, 1, 6).1, HitKind::Consume);
-        assert_eq!(paint(&mut hud, &state, 35, 9), ([32, 64, 96, 255], HitKind::Consume));
-        assert_eq!(paint(&mut hud, &state, 100, 9), ([128, 160, 192, 255], HitKind::Consume));
-        assert_eq!(paint(&mut hud, &state, 101, 6), ([0, 0, 0, 255], HitKind::Radar));
+        assert_eq!(paint(&mut hud, &state, 1, 6), ([32, 64, 96, 255], HitKind::Consume));
+        assert_eq!(paint(&mut hud, &state, 63, 9), ([32, 64, 96, 255], HitKind::Consume));
+        assert_eq!(paint(&mut hud, &state, 64, 6), ([0, 0, 0, 255], HitKind::Radar));
         if let BattleResponse::State { mission, .. } = &mut state {
             *mission = Some(Box::new(mission_radar_offline(true)));
         }
-        assert_eq!(paint(&mut hud, &state, 102, 6).1, HitKind::Consume);
-        assert_eq!(paint(&mut hud, &state, 136, 6), ([32, 64, 96, 255], HitKind::Consume));
-        assert_eq!(paint(&mut hud, &state, 202, 6), ([252, 224, 80, 255], HitKind::Consume));
+        assert_eq!(paint(&mut hud, &state, 65, 6), ([128, 160, 192, 255], HitKind::Consume));
+        assert_eq!(paint(&mut hud, &state, 128, 6), ([32, 64, 96, 255], HitKind::Consume));
+        assert_eq!(paint(&mut hud, &state, 192, 6), ([252, 224, 80, 255], HitKind::Consume));
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -4854,7 +4779,7 @@ mod tests {
         ));
 
         // Esc cancel: subsequent map release must not emit a support command.
-        assert!(input.key("Escape", &state).is_none());
+        input.cancel();
         assert_eq!(input.mode, Mode::Normal);
         input.down(30, 30);
         assert!(

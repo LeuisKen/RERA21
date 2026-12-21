@@ -16,7 +16,8 @@ impl Battle {
     pub(super) fn flak_aim(
         &mut self,
         ai: usize,
-        ti: usize,
+        ti: Option<usize>,
+        cell: (i32, i32),
         rules: Ballistics,
         bearings: (u16, u16),
         limit: u32,
@@ -28,10 +29,13 @@ impl Battle {
         {
             return None;
         }
-        let target = self.missile_target(Some(ti), 0, 0);
+        let target = self.missile_target(ti, cell.0, cell.1);
         let mut point = target;
         if limit != 0 {
-            let (_, weapon, _) = self.select_base_weapon(ai, ti)?;
+            let weapon = match ti {
+                Some(ti) => self.select_base_weapon(ai, ti)?.1,
+                None => self.ground_weapon(ai, cell.0, cell.1)?.1,
+            };
             let range = u32::try_from(weapon.range_256).ok().filter(|&r| r != 0)?;
             let base = self.missile_target(Some(ai), 0, 0);
             let offset = rules.mount.offset(bearings.0, bearings.1);
@@ -48,7 +52,7 @@ impl Battle {
             let drop = i32::from(rules.gravity);
             point[2] = point[2].saturating_sub(drop);
             if rules.instant != InstantAim::Inaccurate {
-                let radius = if self.air_target(ti) { 128 } else { 42 };
+                let radius = if ti.is_some_and(|i| self.air_target(i)) { 128 } else { 42 };
                 if (rules.instant == InstantAim::ArmedProximity && drop < 64)
                     || distance(point, target) < radius
                 {

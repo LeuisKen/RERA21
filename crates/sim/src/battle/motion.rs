@@ -565,7 +565,7 @@ impl Battle {
         }
         let goal = match self.agents[ui].order {
             super::Order::Move { x, y } => (x, y),
-            super::Order::Attack { .. } | super::Order::Repair { .. } if self.agents[ui].motion.track_clock => {
+            super::Order::Attack { .. } | super::Order::AttackGround { .. } | super::Order::Repair { .. } if self.agents[ui].motion.track_clock => {
                 // A chase can continue straight through the next center.
                 // Its residual budget expires at the same deadline as Move.
                 self.agents[ui].motion.wp = loco::WaypointKind::None as u8;

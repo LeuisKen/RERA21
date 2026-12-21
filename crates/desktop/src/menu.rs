@@ -5,7 +5,10 @@ mod gallery;
 pub(crate) mod loading;
 mod maps;
 mod movie;
+pub(crate) mod results;
 mod setup;
+pub(crate) use setup::{FLAG_FILES, load_pcx};
+pub(crate) use maps::battlefield_label;
 mod skin;
 
 use crate::canvas::Canvas;
@@ -538,6 +541,12 @@ impl Menu {
             },
             _ => false,
         }
+    }
+
+    pub(crate) fn resume_skirmish(&mut self, cfg: &mut Config) {
+        self.maps.leave_campaign_browse();
+        self.panel.prepare(cfg, self.maps.committed_dialog());
+        self.apply_page("setup");
     }
 
     fn enter_setup(&mut self, cfg: &mut Config) {

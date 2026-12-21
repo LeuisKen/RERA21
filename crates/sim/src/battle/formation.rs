@@ -13,7 +13,10 @@ const SPAN: usize = (REACH * 2 + 1) as usize;
 
 #[derive(Clone, Copy)]
 pub(super) struct Member {
+    /// Index in the sorted admitted list, also the destination slot.
     order: usize,
+    /// First occurrence in the player selection before filtering and sorting.
+    rank: usize,
     ui: usize,
     position: [i32; 3],
     source: usize,
@@ -51,7 +54,7 @@ fn mark((dx, dy): Cell) -> usize {
 impl Battle {
     /// Return false for moves using other surface or movement models. They
     /// retain their own layer, terrain and lane allocation.
-    pub(super) fn assign_ground_formation(&mut self, x: i32, y: i32) -> bool {
+    pub(super) fn assign_ground_formation(&mut self, x: i32, y: i32, selection: &[u32]) -> bool {
         if self.order_ids.len() < 2 || self.terrain_grid().and_then(|g| g.get(x, y)).is_none() {
             return false;
         }
@@ -90,6 +93,7 @@ impl Battle {
             }
             self.formation.push(Member {
                 order,
+                rank: order,
                 ui,
                 position,
                 source,
@@ -97,13 +101,22 @@ impl Battle {
             });
         }
         let centroid = sum.map(|v| (v / self.formation.len() as i64) as i32);
-        // Ties for the center use the last recipient. The outward sweep
-        // visits equal distances in the original admitted order.
+        // Occupancy and cancellation require sorted, unique IDs. Restore
+        // the relative input order only for admitted formation members.
+        // Iterating backwards makes the first occurrence of duplicates win.
+        if selection != self.order_ids.as_slice() {
+            for (rank, id) in selection.iter().enumerate().rev() {
+                if let Ok(index) = self.order_ids.binary_search(id) {
+                    self.formation[index].rank = rank;
+                }
+            }
+        }
+        // Later selections win center ties. The outward sweep visits equal
+        // distances in their original selection order.
         let Some(&anchor) = self
             .formation
             .iter()
-            .rev()
-            .min_by_key(|m| distance(m.position, centroid))
+            .min_by_key(|m| (distance(m.position, centroid), core::cmp::Reverse(m.rank)))
         else {
             return false;
         };
@@ -112,7 +125,7 @@ impl Battle {
             m.distance = distance(m.position, anchor.position);
         }
         self.formation
-            .sort_unstable_by_key(|m| (m.distance, m.order));
+            .sort_unstable_by_key(|m| (m.distance, m.rank));
         self.dests.resize(self.order_ids.len(), (x, y));
         // Reuse the path scratch as a source-cell -> first member index.
         // No path search runs here. Surface connectivity uses its own cache.
@@ -386,6 +399,47 @@ mod tests {
         assert_eq!(goal(&b, 1), (16, 16));
         assert_eq!(b.order_attack_move(&[1, 2], 20, 20, false), 2);
         assert_eq!(goal(&b, 1), (20, 20));
+    }
+
+    #[test]
+    fn formation_ties_preserve_first_occurrence_after_filtering_and_sorting() {
+        let mut b = squad(&[(KIND_TANK, 2, 2), (KIND_TANK, 8, 2)]);
+        assert_eq!(b.order_move(&[2, u32::MAX, 1, 2], 16, 16, false), 2);
+        assert_eq!(goal(&b, 1), (16, 16));
+        assert_eq!(goal(&b, 2), (17, 16));
+        assert_eq!(b.order_ids, [1, 2]);
+    }
+
+    #[test]
+    fn formation_even_center_choices_follow_selection_and_odd_center_is_stable() {
+        let mut b = squad(&[
+            (KIND_TANK, 2, 2), (KIND_TANK, 3, 2), (KIND_TANK, 4, 2), (KIND_TANK, 5, 2),
+        ]);
+        for (ids, center) in [
+            (&[1, 2, 3, 4][..], 3),
+            (&[4, 3, 2, 1][..], 2),
+            (&[1, 2, 3][..], 2),
+            (&[3, 2, 1][..], 2),
+        ] {
+            assert_eq!(b.order_move(ids, 16, 16, false), ids.len() as u32);
+            assert_eq!(goal(&b, center), (16, 16));
+        }
+    }
+
+    #[test]
+    fn queued_moves_preserve_relative_order_and_deduplicate_each_command() {
+        let mut b = squad(&[(KIND_TANK, 2, 2), (KIND_TANK, 8, 2)]);
+        for _ in 0..2 {
+            assert_eq!(b.order_move(&[2, u32::MAX, 1, 2], 16, 16, true), 2);
+        }
+        assert_eq!(b.unit_order_depth(1), 2);
+        assert_eq!(b.unit_order_depth(2), 2);
+        b.tick_order_queues();
+        assert_eq!(goal(&b, 1), (16, 16));
+        assert_eq!(goal(&b, 2), (17, 16));
+        assert_eq!(b.order_ids, [1, 2]);
+        assert_eq!(b.unit_order_depth(1), 1);
+        assert_eq!(b.unit_order_depth(2), 1);
     }
 
     #[test]

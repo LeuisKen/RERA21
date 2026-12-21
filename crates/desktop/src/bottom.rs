@@ -5,6 +5,7 @@ use rera21_assets::shp::Shp;
 
 use crate::canvas::{Canvas, Image};
 use crate::library::Library;
+use crate::commands::{Command, Team};
 
 const BATTLE_W: i32 = 1112;
 const BAR_X0: i32 = 0;
@@ -14,19 +15,21 @@ const CAP_W: i32 = 28;
 const BTN_W: i32 = 52;
 const BTN_H: i32 = 32;
 
-/// Icon file → winit `KeyCode` Debug name returned by [`Bar::hit`].
-const BUTTONS: &[(&str, &str)] = &[
-    ("button00.shp", "Digit1"),
-    ("button01.shp", "Digit2"),
-    ("button03.shp", "KeyT"),
-    ("button04.shp", "KeyD"),
-    ("button06.shp", "KeyG"),
-    ("button08.shp", "KeyS"),
+/// Icon file and logical action. Remapping keys never changes the buttons.
+const BUTTONS: &[(&str, Command)] = &[
+    ("button00.shp", Command::Team(Team::Select, 1)),
+    ("button01.shp", Command::Team(Team::Select, 2)),
+    ("button03.shp", Command::TypeSelect),
+    ("button04.shp", Command::DeployObject),
+    ("button06.shp", Command::GuardObject),
+    ("button09.shp", Command::PlanningMode),
 ];
 
 /// Bottom action bar drawn across the battle strip (`0..1112`, `928..960`).
 pub struct Bar {
     lendcap: Option<Image>,
+    closed_cap: Option<Image>,
+    spacer: Option<Image>,
     rendcap: Option<Image>,
     bttnbkgd: Option<Image>,
     buttons: Vec<Option<ButtonArt>>,
@@ -34,7 +37,7 @@ pub struct Bar {
 
 struct ButtonArt {
     frames: Vec<Image>,
-    command: &'static str,
+    command: Command,
 }
 
 type ButtonLayoutItem<'a> = ((i32, i32, i32, i32), &'a ButtonArt);
@@ -45,7 +48,10 @@ impl Bar {
     /// Missing or undecodable assets stay `None`; nothing is invented.
     pub fn new(lib: &Library) -> Self {
         let pal = load_pal(lib, "sidebar.pal");
-        let lendcap = load_first_frame(lib, "lendcap.shp", pal.as_ref());
+        let mut caps = load_frames(lib, "lendcap.shp", pal.as_ref()).into_iter();
+        let lendcap = caps.next();
+        let closed_cap = caps.nth(1);
+        let spacer = load_first_frame(lib, "lspacer.shp", pal.as_ref());
         let rendcap = load_first_frame(lib, "rendcap.shp", pal.as_ref());
         let bttnbkgd = load_first_frame(lib, "bttnbkgd.shp", pal.as_ref());
         let mut buttons = Vec::with_capacity(BUTTONS.len());
@@ -59,16 +65,28 @@ impl Bar {
         }
         Self {
             lendcap,
+            closed_cap,
+            spacer,
             rendcap,
             bttnbkgd,
             buttons,
         }
     }
 
-    /// Draw real chrome and buttons into the battle bottom strip.
-    ///
-    /// Frame 0 is idle; frame 1 is used while `hover` lies inside that button.
-    pub fn draw(&self, c: &mut Canvas, hover: (i32, i32)) {
+    /// The message plate does not repeat across a wider display. Its two
+    /// command-strip end caps close together at the sidebar edge.
+    pub(crate) fn draw_message_strip(&self, c: &mut Canvas) {
+        if let Some(img) = &self.spacer {
+            c.blit(img, BAR_X0, BAR_Y0);
+        }
+        let mut x = BATTLE_W;
+        for img in [&self.rendcap, &self.closed_cap].into_iter().flatten() {
+            x -= img.w as i32;
+            c.blit(img, x, BAR_Y0);
+        }
+    }
+
+    fn draw_chrome(&self, c: &mut Canvas) {
         let left_w = self
             .lendcap
             .as_ref()
@@ -116,9 +134,16 @@ impl Bar {
         if let Some(img) = &self.rendcap {
             c.blit(img, BATTLE_W - right_w, BAR_Y0);
         }
+    }
 
+    #[cfg(test)]
+    fn draw(&self,c:&mut Canvas,hover:(i32,i32)){self.draw_commands(c,hover,false);}
+
+    pub(crate) fn draw_commands(&self, c: &mut Canvas, held: (i32, i32), planning:bool) {
+        self.draw_chrome(c);
         for (rect, art) in self.button_layout() {
-            let frame = if point_in(hover, rect) && art.frames.len() > 1 {
+            let pressed=if art.command==Command::PlanningMode {planning}else{point_in(held,rect)};
+            let frame = if pressed && art.frames.len() > 1 {
                 1
             } else {
                 0
@@ -132,7 +157,7 @@ impl Bar {
     /// Map a pointer to the command key for the button under `(x, y)`.
     ///
     /// Decorative chrome (caps / tiles / empty strip) returns `None`.
-    pub fn hit(&self, x: i32, y: i32) -> Option<&'static str> {
+    pub fn hit(&self, x: i32, y: i32) -> Option<Command> {
         if !(BAR_Y0..BAR_Y0 + BAR_H).contains(&y) || !(BAR_X0..BATTLE_W).contains(&x) {
             return None;
         }
@@ -144,26 +169,22 @@ impl Bar {
         None
     }
 
-    fn button_layout(&self) -> Vec<ButtonLayoutItem<'_>> {
+    fn button_layout(&self) -> impl Iterator<Item=ButtonLayoutItem<'_>> {
         let left_w = self
             .lendcap
             .as_ref()
             .map(|img| img.w as i32)
             .unwrap_or(CAP_W);
         let mut x = BAR_X0 + left_w;
-        let mut out = Vec::new();
-        for slot in &self.buttons {
-            let Some(art) = slot.as_ref() else {
-                continue;
-            };
+        self.buttons.iter().flatten().map(move |art| {
             let img = art.frames.first();
             let w = img.map(|i| i.w as i32).unwrap_or(BTN_W);
             let h = img.map(|i| i.h as i32).unwrap_or(BTN_H);
             let y = BAR_Y0 + ((BAR_H - h).max(0) / 2);
-            out.push(((x, y, w, h), art));
-            x += w;
-        }
-        out
+            let item=((x,y,w,h),art);
+            x+=w;
+            item
+        })
     }
 }
 
@@ -445,6 +466,27 @@ mod tests {
     }
 
     #[test]
+    fn message_strip_uses_closed_caps_and_does_not_tile_the_command_background() {
+        let root = temp_root("dialog");
+        write_bytes(&root.join("sidebar.pal"), &solid_pal());
+        let open = [1; 4];
+        let closed = [2; 4];
+        write_bytes(&root.join("lendcap.shp"), &raw_shp(2, 2, &[&open, &open, &closed]));
+        write_bytes(&root.join("rendcap.shp"), &raw_shp(2, 2, &[&open]));
+        write_bytes(&root.join("lspacer.shp"), &raw_shp(2, 2, &[&open]));
+        write_bytes(&root.join("bttnbkgd.shp"), &raw_shp(2, 2, &[&closed]));
+        let bar = Bar::new(&open_ra2(&root));
+        let mut canvas = Canvas::new();
+        canvas.clear([0, 0, 0, 255]);
+        bar.draw_message_strip(&mut canvas);
+        assert_eq!(sample(&canvas, 0, BAR_Y0), [252, 224, 80, 255]);
+        assert_eq!(sample(&canvas, 2, BAR_Y0), [0, 0, 0, 255]);
+        assert_eq!(sample(&canvas, BATTLE_W - 4, BAR_Y0), [0, 252, 252, 255]);
+        assert_eq!(sample(&canvas, BATTLE_W - 2, BAR_Y0), [252, 224, 80, 255]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn draws_real_chrome_and_maps_hits_to_keys() {
         let root = temp_root("full");
         write_bytes(&root.join("sidebar.pal"), &solid_pal());
@@ -487,7 +529,7 @@ mod tests {
         assert_ne!(sample(&c, CAP_W + 1, BAR_Y0 + 1), [0, 0, 0, 255]);
         assert_ne!(sample(&c, BATTLE_W - 2, BAR_Y0 + 1), [0, 0, 0, 255]);
 
-        let expected = ["Digit1", "Digit2", "KeyT", "KeyD", "KeyG", "KeyS"];
+        let expected = [Command::Team(Team::Select, 1), Command::Team(Team::Select, 2), Command::TypeSelect, Command::DeployObject, Command::GuardObject, Command::PlanningMode];
         for (i, key) in expected.iter().enumerate() {
             let x = CAP_W + (i as i32) * BTN_W + BTN_W / 2;
             let y = BAR_Y0 + BTN_H / 2;
@@ -500,7 +542,7 @@ mod tests {
         assert!(bar.hit(CAP_W + 6 * BTN_W + 10, BAR_Y0 + 1).is_none());
         assert!(bar.hit(40, 10).is_none());
 
-        // Hover swaps to the second frame (cyan vs yellow).
+        // Press swaps to the second frame (cyan vs yellow).
         let idle = sample(&c, CAP_W + 1, BAR_Y0 + 1);
         let mut hovered = Canvas::new();
         hovered.clear([0, 0, 0, 255]);
@@ -538,8 +580,8 @@ mod tests {
         let lib = open_ra2(&root);
         let bar = Bar::new(&lib);
         // Packed layout: Digit1 then KeyT (missing slots do not invent placeholders).
-        assert_eq!(bar.hit(CAP_W + BTN_W / 2, BAR_Y0 + 1), Some("Digit1"));
-        assert_eq!(bar.hit(CAP_W + BTN_W + BTN_W / 2, BAR_Y0 + 1), Some("KeyT"));
+        assert_eq!(bar.hit(CAP_W + BTN_W / 2, BAR_Y0 + 1), Some(Command::Team(Team::Select, 1)));
+        assert_eq!(bar.hit(CAP_W + BTN_W + BTN_W / 2, BAR_Y0 + 1), Some(Command::TypeSelect));
         assert!(bar.hit(CAP_W + 2 * BTN_W + BTN_W / 2, BAR_Y0 + 1).is_none());
 
         let mut c = Canvas::new();

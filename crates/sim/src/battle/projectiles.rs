@@ -579,18 +579,25 @@ impl Battle {
 
     /// Commit the weapon and its cooldown before the projectile pass.
     pub(super) fn enqueue_shot(&mut self, index: usize, output: usize, ai: usize, ti: usize) -> bool {
-        if index >= self.shot_buf.len() || ai >= self.units.len() || ti >= self.units.len() {
+        self.enqueue_aim(index, output, ai, Some(ti))
+    }
+
+    /// Cell fire uses the same weapon, dispersion, flight and detonation as
+    /// object fire. Only a real target can acquire a lock or provide a lead.
+    pub(super) fn enqueue_aim(
+        &mut self, index: usize, output: usize, ai: usize, ti: Option<usize>,
+    ) -> bool {
+        if index >= self.shot_buf.len() || ai >= self.units.len() || self.units[ai].hp <= 0 {
             return false;
         }
-        if self.units[ai].hp <= 0 || self.units[ti].hp <= 0 {
+        if ti.is_some_and(|i| i >= self.units.len() || self.units[i].hp <= 0
+            || !self.tracked_target_visible(ai, i))
+        {
             return false;
         }
-        // Terrain camouflage blocks passive acquisition, not a weapon already
-        // aimed at the object. True cloaking still interrupts the shot.
-        if !self.tracked_target_visible(ai, ti) {
-            return false;
-        }
-        let Some(payload) = self.shot_payload(ai, ti) else {
+        let cell = ti.map_or((self.shot_buf[index].tx, self.shot_buf[index].ty),
+            |i| (self.units[i].x, self.units[i].y));
+        let Some(payload) = self.shot_payload(ai, ti, cell) else {
             return false;
         };
         let (slot, mut ballistics, mut damage, verses, rof, targets) = payload;
@@ -601,7 +608,7 @@ impl Battle {
         let from_x = self.units[ai].x;
         let from_y = self.units[ai].y;
         let from_id = self.units[ai].id;
-        let to_id = self.units[ti].id;
+        let to_id = ti.map_or(0, |i| self.units[i].id);
         // The stored index names the preceding gap. Mirror the lateral
         // component before rotating this shot, never the bound weapon.
         let volley = &self.agents[ai].burst;
@@ -619,7 +626,7 @@ impl Battle {
         }
         let rof = self.effective_rof_delay(from_id, rof);
 
-        let (yaw32, hull_yaw32) = self.fire_bearings(ai, ti);
+        let (yaw32, hull_yaw32) = self.fire_bearings(ai, cell);
         let laser = self.focus_laser(ai, ballistics.laser_id, slot, &mut damage);
         let effect = ShotEffect {
             animation_id: 0,
@@ -627,14 +634,14 @@ impl Battle {
             projectile_position: None,
             laser,
             source_air_height: self.agents[ai].motion.air_height,
-            target_air_height: self.agents[ti].motion.air_height,
+            target_air_height: ti.map_or(0, |i| self.agents[i].motion.air_height),
             profile: ballistics.impact_id,
             damage,
             contact: ShotContact::Fired,
         };
 
         // DrainWeapon: attach power drain and skip ordinary HP / flights.
-        if self.is_drain_weapon(from_id, slot) {
+        if let Some(ti) = ti && self.is_drain_weapon(from_id, slot) {
             let range_cells = self
                 .select_engage_weapon(ai, ti)
                 .map(|(_, w)| w.range_256.saturating_div(256))
@@ -661,9 +668,9 @@ impl Battle {
         impact.wall |= ballistics.wall;
         impact.wall_absolute |= ballistics.wall_absolute;
 
-        let (mut aim_x, mut aim_y) = (self.units[ti].x, self.units[ti].y);
+        let (mut aim_x, mut aim_y) = cell;
         let mut scattered = self.flak_aim(
-            ai, ti, ballistics, (yaw32, hull_yaw32), impact.flak_scatter_256,
+            ai, ti, cell, ballistics, (yaw32, hull_yaw32), impact.flak_scatter_256,
         );
         if let Some([x, y, _]) = scattered {
             aim_x = x.saturating_add(128).div_euclid(256);
@@ -686,7 +693,7 @@ impl Battle {
         let powered = style != 0 && ballistics.speed_256 > 0;
 
         // SubjectToWalls: clip path onto the first living wall; detonate there.
-        let mut collision = if self.unit_on_bridge(to_id) && scattered.is_none() {
+        let mut collision = if ti.is_some() && self.unit_on_bridge(to_id) && scattered.is_none() {
             ImpactCollision::OnBridge
         } else {
             ImpactCollision::None
@@ -710,7 +717,7 @@ impl Battle {
                 let offset = ballistics.mount.offset(yaw32, hull_yaw32);
                 let delta = |i: usize| i64::from(position[i]) - i64::from(base[i]) - i64::from(offset[i]);
                 arc::solve(delta(0), delta(1), delta(2), i64::from(ballistics.gravity))
-            } else if !impact.inaccurate && collision != ImpactCollision::Wall
+            } else if let Some(ti) = ti && !impact.inaccurate && collision != ImpactCollision::Wall
                 && let Some((shell, estimate, [x, y])) =
                     self.drive_launch(ai, ti, ballistics, yaw32, hull_yaw32)
             {
@@ -1215,6 +1222,9 @@ impl Battle {
             return false;
         }
         let target = match self.agents[ui].order {
+            Order::AttackGround { x, y } => {
+                return self.agents[ui].burst.target == 0 && self.ground_weapon(ui, x, y).is_some();
+            }
             Order::Attack { target } | Order::Guard { target } => target,
             _ => return false,
         };
@@ -1228,7 +1238,7 @@ impl Battle {
             return false;
         }
         // Skirmish / campaign: keep volley while combat targeting still allows it.
-        if !self.combat_may_target(ui, ti) {
+        if !self.combat_may_target(ui, ti) && !self.directed_fire(ui, ti) {
             return false;
         }
         if !self.can_engage_target(ui, ti) {
@@ -1243,11 +1253,15 @@ impl Battle {
     fn shot_payload(
         &self,
         ai: usize,
-        ti: usize,
+        ti: Option<usize>,
+        cell: (i32, i32),
     ) -> Option<(u8, Ballistics, i32, [i32; 11], u16, u8)> {
         match self.agents[ai].spec.as_ref() {
             Some(_) => {
-                let (slot, weapon) = self.select_engage_weapon(ai, ti)?;
+                let (slot, weapon) = match ti {
+                    Some(ti) => self.select_engage_weapon(ai, ti)?,
+                    None => self.ground_weapon(ai, cell.0, cell.1)?,
+                };
                 let ballistics = self.agents[ai].ballistics[usize::from(slot)];
                 // Deploy moves the alternate ballistics to the primary
                 // position. Profiles and presentation still use the source
@@ -1277,7 +1291,7 @@ impl Battle {
     }
 
     /// Sample once while the attacker and the target are still indexed.
-    fn fire_bearings(&self, ai: usize, ti: usize) -> (u16, u16) {
+    fn fire_bearings(&self, ai: usize, cell: (i32, i32)) -> (u16, u16) {
         let agent = &self.agents[ai];
         if agent.mobility == MOBILITY_FLY {
             if let Some(yaw) = self.airfield.yaw(self.units[ai].id) {
@@ -1290,8 +1304,8 @@ impl Battle {
         }
         let facing = agent.body.map_or_else(
             || {
-                let dx = self.units[ti].x - self.units[ai].x;
-                let dy = self.units[ti].y - self.units[ai].y;
+                let dx = cell.0 - self.units[ai].x;
+                let dy = cell.1 - self.units[ai].y;
                 super::turret::yaw32_from_delta(dx, dy)
             },
             |body| body.yaw32,
@@ -1498,10 +1512,7 @@ impl Battle {
             // Mutual exclusion: already-dead victims skipped above; non-lethal skips here.
             if before > 0 && after <= 0 {
                 self.combat_fell(vi, flight.infantry_death);
-                self.record_campaign_event(super::CampaignEvent::Destroyed {
-                    id: victim_id,
-                    attacker: flight.from_id,
-                });
+                self.record_combat_loss(victim_id, flight.from_id, Some(flight.firer_side));
                 let _ = self.abilities_note_kill(flight.from_id, victim_id, false);
             }
             if victim_id == flight.to_id {
@@ -3168,7 +3179,7 @@ mod tests {
             let ai = ai(&b, 1);
             let target = b.missile_target(Some(ti), 0, 0);
             shot.instant = InstantAim::ArmedProximity;
-            assert_eq!(b.flak_aim(ai, ti, shot, (0, 0), 512), Some(target));
+            assert_eq!(b.flak_aim(ai, Some(ti), (0, 0), shot, (0, 0), 512), Some(target));
         }
     }
 

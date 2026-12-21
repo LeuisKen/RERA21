@@ -891,6 +891,9 @@ impl Factory {
         )
         .is_ok()
         {
+            if let Some(techno) = rules.get(&type_id) {
+                b.score_production(SIDE_PLAYER, techno.kind);
+            }
             *self.lifetime_built.entry(type_id).or_insert(0) += 1;
             let _ = self.tabs[tab].items.pop_front();
             self.tabs[tab].paused = false;
@@ -969,6 +972,9 @@ impl Factory {
         )
         .is_ok()
         {
+            if let Some(techno) = rules.get(&type_id) {
+                b.score_production(SIDE_PLAYER, techno.kind);
+            }
             *self.lifetime_built.entry(type_id).or_insert(0) += 1;
             let _ = self.tabs[tab].items.pop_front();
             self.tabs[tab].paused = false;
@@ -2016,6 +2022,7 @@ fn commit_place(
     let _ = configure_techno(b, id, techno);
     register_apron_if_needed(b, rules, meta, id);
     super::construction::Placement::Player.begin(b, id, rules, techno);
+    b.score_production(SIDE_PLAYER, techno.kind);
     *next_id = next_id.saturating_add(1);
     Ok(id)
 }

@@ -15,6 +15,7 @@ use winit::window::{Window, WindowId};
 
 use crate::canvas::Canvas;
 use crate::config::Config;
+use crate::commands::Chord;
 use crate::game::Game;
 use crate::menu::font::Overlay;
 use crate::present::{CONTENT_HEIGHT, CONTENT_WIDTH, Presenter, logical};
@@ -86,7 +87,6 @@ pub fn run(cfg: Config) -> Result<(), String> {
         cursor_physical: None,
         cursor_hidden: false,
         pointer_logical: None,
-        pressed: HashSet::new(),
         modifiers: ModifiersState::empty(),
         fatal: None,
         finished: false,
@@ -201,7 +201,6 @@ struct App {
     cursor_physical: Option<(f64, f64)>,
     cursor_hidden: bool,
     pointer_logical: Option<(i32, i32)>,
-    pressed: HashSet<String>,
     modifiers: ModifiersState,
     fatal: Option<String>,
     finished: bool,
@@ -221,9 +220,11 @@ enum ScriptKind {
         y: i32,
         shift: bool,
         ctrl: bool,
+        alt: bool,
     },
     Key(String),
-    HeldArrow(String, bool),
+    HeldKey(String, bool),
+    Wheel(bool),
     Resize(PhysicalSize<u32>),
     Report,
     FixedStep,
@@ -353,7 +354,7 @@ impl App {
     }
 
     fn clear_presses(&mut self) {
-        self.pressed.clear();
+        self.game.clear_keys();
         self.modifiers = ModifiersState::empty();
         self.cursor_physical = None;
         self.leave_canvas();
@@ -409,6 +410,7 @@ impl App {
                     y,
                     shift,
                     ctrl,
+                    alt,
                 } => {
                     if action == "down" {
                         self.dragging = true;
@@ -416,13 +418,18 @@ impl App {
                         self.dragging = false;
                     }
                     self.pointer_logical = Some((x, y));
-                    self.game.pointer(&action, x, y, shift, ctrl);
+                    if alt {
+                        self.game.pointer_with_alt(&action, x, y, shift, ctrl, true);
+                    } else {
+                        self.game.pointer(&action, x, y, shift, ctrl);
+                    }
                 }
+                ScriptKind::Wheel(up) => self.game.wheel(up),
                 ScriptKind::Key(key) => {
                     self.game.key(&key);
                 }
-                ScriptKind::HeldArrow(key, down) => {
-                    if down { self.pressed.insert(key); } else { self.pressed.remove(&key); }
+                ScriptKind::HeldKey(key, down) => {
+                    if let Some(chord)=Chord::script(&key){self.game.key_event(chord,down);}
                 }
                 ScriptKind::Resize(size) => {
                     self.measure_size = size;
@@ -557,11 +564,6 @@ impl App {
         if !self.fixed_step && self.game.order_needs_step() {
             self.pump(Instant::now());
         }
-        let held = |name: &str| i32::from(self.pressed.contains(name));
-        self.game.set_scroll_keys((
-            held("ArrowRight") - held("ArrowLeft"),
-            held("ArrowDown") - held("ArrowUp"),
-        ));
         let input_done = (self.measuring() && self.offscreen.is_none()).then(Instant::now);
         self.canvas.labels.begin();
         let after_submit = self.game.frame(wall_ms, &mut self.canvas);
@@ -599,6 +601,9 @@ impl App {
 
         let submitted = submit.map(|_| Instant::now());
         self.game.presented();
+        if std::mem::take(&mut self.game.capture_requested) {
+            if let Err(e)=self.save_screenshot(){eprintln!("Screenshot: {e}");}
+        }
         // Optional mid-run PNG: same canvas as this present, never the final path.
         self.write_capture_if_needed()?;
 
@@ -684,7 +689,7 @@ impl App {
         match logical(self.surface_w, self.surface_h, x, y) {
             Some((lx, ly)) => {
                 self.pointer_logical = Some((lx, ly));
-                self.game.pointer("move", lx, ly, self.shift(), self.ctrl());
+                self.game.pointer_with_alt("move", lx, ly, self.shift(), self.ctrl(), self.modifiers.alt_key());
             }
             None => self.leave_canvas(),
         }
@@ -703,7 +708,7 @@ impl App {
                 if let Some((lx, ly)) = logical_pos {
                     self.pointer_logical = Some((lx, ly));
                     self.dragging = true;
-                    self.game.pointer("down", lx, ly, self.shift(), self.ctrl());
+                    self.game.pointer_with_alt("down", lx, ly, self.shift(), self.ctrl(), self.modifiers.alt_key());
                 }
             }
             (MouseButton::Left, ElementState::Released) => {
@@ -714,7 +719,7 @@ impl App {
                     Some((lx, ly)) => {
                         self.pointer_logical = Some((lx, ly));
                         self.dragging = false;
-                        self.game.pointer("up", lx, ly, self.shift(), self.ctrl());
+                        self.game.pointer_with_alt("up", lx, ly, self.shift(), self.ctrl(), self.modifiers.alt_key());
                     }
                     None => {
                         // Release outside content: cancel instead of committing.
@@ -722,12 +727,13 @@ impl App {
                     }
                 }
             }
-            (MouseButton::Right, ElementState::Pressed) => {
-                self.dragging = false;
+            (MouseButton::Right, edge) => {
                 if let Some((lx, ly)) = logical_pos {
                     self.pointer_logical = Some((lx, ly));
-                    self.game
-                        .pointer("right", lx, ly, self.shift(), self.ctrl());
+                    let action = if edge == ElementState::Pressed { "rightdown" } else { "rightup" };
+                    self.game.pointer_with_alt(action, lx, ly, self.shift(), self.ctrl(), self.modifiers.alt_key());
+                } else if edge == ElementState::Released {
+                    self.leave_canvas();
                 }
             }
             _ => {}
@@ -738,25 +744,13 @@ impl App {
         if !self.live_input() {
             return;
         }
-        let Some(name) = key_code_name(event.physical_key) else {
-            return;
-        };
-        match event.state {
-            ElementState::Pressed => {
-                if event.repeat {
-                    return;
-                }
-                if name.starts_with("Arrow") {
-                    self.pressed.insert(name);
-                    return;
-                }
-                // Digit chords become Ctrl+/Shift+ literals for Input::key / scripts.
-                let key = battle_key_name(&name, self.modifiers);
-                self.game.key(&key);
-            }
-            ElementState::Released => {
-                self.pressed.remove(&name);
-            }
+        if event.repeat {return;}
+        let PhysicalKey::Code(code)=event.physical_key else {return};
+        let down=event.state==ElementState::Pressed;
+        if self.game.in_shell(){
+            if down {self.game.key(&format!("{code:?}"));}
+        } else if let Some(chord)=Chord::physical(code,self.modifiers){
+            self.game.key_event(chord,down);
         }
     }
 
@@ -766,9 +760,21 @@ impl App {
         if !self.live_input() {
             return;
         }
-        if let Some(key) = wheel_arrow_key(delta) {
-            self.game.key(key);
+        if let Some(up) = wheel_direction(delta) {
+            self.game.wheel(up);
         }
+    }
+
+    fn save_screenshot(&self)->Result<(),String>{
+        let frame;
+        let canvas=if let Some(overlay)=&self.offscreen{
+            frame=overlay.capture(&self.canvas);
+            &frame
+        }else if let Some(presenter)=&self.presenter{
+            frame=presenter.capture(&self.canvas);
+            &frame
+        }else{&self.canvas};
+        crate::commands::save_screenshot(canvas)
     }
 
     fn write_canvas(&self, path: &Path) -> Result<(), String> {
@@ -889,6 +895,7 @@ impl ApplicationHandler for App {
             WindowEvent::Focused(focused) => self.set_focus(focused),
             WindowEvent::ModifiersChanged(modifiers) if self.live_input() => {
                 self.modifiers = modifiers.state();
+                self.game.pointer_modifiers(self.shift(), self.ctrl(), self.modifiers.alt_key());
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.on_cursor(position.x, position.y);
@@ -1020,40 +1027,13 @@ fn live_window_logical(max_w: f64, max_h: f64) -> LogicalSize<f64> {
     LogicalSize::new(TARGET_W * scale, TARGET_H * scale)
 }
 
-/// Map vertical wheel motion to arrow keys. Positive Y → up (winit convention).
-fn wheel_arrow_key(delta: MouseScrollDelta) -> Option<&'static str> {
+/// Vertical wheel messages drive the sidebar regardless of cursor position.
+fn wheel_direction(delta: MouseScrollDelta) -> Option<bool> {
     let dy = match delta {
         MouseScrollDelta::LineDelta(_, y) => f64::from(y),
         MouseScrollDelta::PixelDelta(pos) => pos.y,
     };
-    if dy > 0.0 {
-        Some("ArrowUp")
-    } else if dy < 0.0 {
-        Some("ArrowDown")
-    } else {
-        None
-    }
-}
-
-fn key_code_name(physical: PhysicalKey) -> Option<String> {
-    match physical {
-        PhysicalKey::Code(code) => Some(format!("{code:?}")),
-        PhysicalKey::Unidentified(_) => None,
-    }
-}
-
-/// Map physical Digit + modifiers to `Ctrl+DigitN` / `Shift+DigitN` / `DigitN`.
-/// Other keys keep their winit Debug name. Ctrl wins over Shift when both held.
-fn battle_key_name(physical_name: &str, modifiers: ModifiersState) -> String {
-    if physical_name.starts_with("Digit") {
-        if modifiers.control_key() {
-            return format!("Ctrl+{physical_name}");
-        }
-        if modifiers.shift_key() {
-            return format!("Shift+{physical_name}");
-        }
-    }
-    physical_name.to_string()
+    (dy != 0.0 && dy.is_finite()).then_some(dy > 0.0)
 }
 
 fn write_png(path: &Path, canvas: &Canvas) -> Result<(), String> {
@@ -1227,11 +1207,11 @@ fn parse_script_line(line: &str) -> Result<ScriptEvent, String> {
             Ok(ScriptEvent { frame, kind: ScriptKind::Resize(size) })
         }
         "hold" | "release" => {
-            let key = parts.next().ok_or_else(|| "expected arrow key".to_string())?;
-            if !matches!(key, "ArrowLeft" | "ArrowRight" | "ArrowUp" | "ArrowDown") || parts.next().is_some() {
-                return Err("expected one arrow key".into());
+            let key = parts.next().ok_or_else(|| "expected key".to_string())?;
+            if Chord::script(key).is_none() || parts.next().is_some() {
+                return Err("expected one key".into());
             }
-            Ok(ScriptEvent { frame, kind: ScriptKind::HeldArrow(key.to_owned(), action == "hold") })
+            Ok(ScriptEvent { frame, kind: ScriptKind::HeldKey(key.to_owned(), action == "hold") })
         }
         "key" => {
             let key = parts
@@ -1248,17 +1228,27 @@ fn parse_script_line(line: &str) -> Result<ScriptEvent, String> {
                 kind: ScriptKind::Key(key.to_string()),
             })
         }
-        "move" | "down" | "up" | "right" => {
+        "wheel" => {
+            let up = match (parts.next(), parts.next()) {
+                (Some("up"), None) => true,
+                (Some("down"), None) => false,
+                _ => return Err("expected wheel up or down".into()),
+            };
+            Ok(ScriptEvent { frame, kind: ScriptKind::Wheel(up) })
+        }
+        "move" | "down" | "up" | "right" | "rightdown" | "rightup" => {
             let x_tok = parts.next().ok_or_else(|| format!("{action} requires x"))?;
             let y_tok = parts.next().ok_or_else(|| format!("{action} requires y"))?;
             let x: i32 = x_tok.parse().map_err(|_| format!("invalid x '{x_tok}'"))?;
             let y: i32 = y_tok.parse().map_err(|_| format!("invalid y '{y_tok}'"))?;
             let mut shift = false;
             let mut ctrl = false;
+            let mut alt = false;
             for flag in parts {
                 match flag {
                     "shift" => shift = true,
                     "ctrl" => ctrl = true,
+                    "alt" => alt = true,
                     other => return Err(format!("unknown pointer flag '{other}'")),
                 }
             }
@@ -1270,6 +1260,7 @@ fn parse_script_line(line: &str) -> Result<ScriptEvent, String> {
                     y,
                     shift,
                     ctrl,
+                    alt,
                 },
             })
         }
@@ -1413,7 +1404,8 @@ mod tests {
                 x: 10,
                 y: 20,
                 shift: false,
-                ctrl: false
+                ctrl: false,
+                alt: false
             } if action == "move"
         ));
         assert!(matches!(
@@ -1446,7 +1438,9 @@ mod tests {
         assert!(parse_script("0 key").is_err());
         assert!(parse_script("0 key KeyD extra").is_err());
         assert!(parse_script("0 report now").is_err());
-        assert!(parse_script("0 move 1 2 alt").is_err());
+        assert!(parse_script("0 move 1 2 invalid").is_err());
+        assert!(matches!(parse_script("0 move 1 2 alt").unwrap()[0].kind,
+            ScriptKind::Pointer { alt: true, .. }));
     }
 
     #[test]
@@ -1568,39 +1562,12 @@ mod tests {
     }
 
     #[test]
-    fn key_code_debug_names_match_winit() {
+    fn physical_and_script_chords_preserve_modifiers() {
         use winit::keyboard::KeyCode;
-        assert_eq!(
-            key_code_name(PhysicalKey::Code(KeyCode::KeyD)).as_deref(),
-            Some("KeyD")
-        );
-        assert_eq!(
-            key_code_name(PhysicalKey::Code(KeyCode::ArrowLeft)).as_deref(),
-            Some("ArrowLeft")
-        );
-    }
-
-    #[test]
-    fn battle_key_maps_digit_chords_and_scripts_accept_literals() {
-        let none = ModifiersState::empty();
-        let mut ctrl = ModifiersState::empty();
-        ctrl.set(ModifiersState::CONTROL, true);
-        let mut shift = ModifiersState::empty();
-        shift.set(ModifiersState::SHIFT, true);
-        let mut both = ModifiersState::empty();
-        both.set(ModifiersState::CONTROL, true);
-        both.set(ModifiersState::SHIFT, true);
-
-        assert_eq!(battle_key_name("Digit1", none), "Digit1");
-        assert_eq!(battle_key_name("Digit1", ctrl), "Ctrl+Digit1");
-        assert_eq!(battle_key_name("Digit1", shift), "Shift+Digit1");
-        assert_eq!(
-            battle_key_name("Digit1", both),
-            "Ctrl+Digit1",
-            "Ctrl wins over Shift"
-        );
-        assert_eq!(battle_key_name("KeyT", ctrl), "KeyT");
-
+        let both=ModifiersState::CONTROL | ModifiersState::SHIFT;
+        assert_eq!(Chord::physical(KeyCode::KeyT,both),Chord::script("Ctrl+Shift+KeyT"));
+        assert_ne!(Chord::physical(KeyCode::KeyT,both),Chord::script("KeyT"));
+        assert_eq!(Chord::physical(KeyCode::Digit3,ModifiersState::ALT),Chord::script("Alt+Digit3"));
         let script = parse_script("0 key Ctrl+Digit1\n1 key Shift+Digit9\n2 key Digit0\n").unwrap();
         assert!(matches!(&script[0].kind, ScriptKind::Key(k) if k == "Ctrl+Digit1"));
         assert!(matches!(&script[1].kind, ScriptKind::Key(k) if k == "Shift+Digit9"));
@@ -1608,28 +1575,17 @@ mod tests {
     }
 
     #[test]
-    fn wheel_vertical_maps_to_arrow_keys() {
-        assert_eq!(
-            wheel_arrow_key(MouseScrollDelta::LineDelta(0.0, 1.0)),
-            Some("ArrowUp")
-        );
-        assert_eq!(
-            wheel_arrow_key(MouseScrollDelta::LineDelta(0.0, -1.0)),
-            Some("ArrowDown")
-        );
-        assert_eq!(wheel_arrow_key(MouseScrollDelta::LineDelta(3.0, 0.0)), None);
-        assert_eq!(
-            wheel_arrow_key(MouseScrollDelta::PixelDelta(
-                winit::dpi::PhysicalPosition::new(0.0, 12.0)
-            )),
-            Some("ArrowUp")
-        );
-        assert_eq!(
-            wheel_arrow_key(MouseScrollDelta::PixelDelta(
-                winit::dpi::PhysicalPosition::new(0.0, -4.0)
-            )),
-            Some("ArrowDown")
-        );
+    fn wheel_moves_the_sidebar_and_allows_both_right_button_edges() {
+        let script = parse_script("0 rightdown 300 400\n1 move 350 400\n2 rightup 350 400\n3 wheel down").unwrap();
+        assert!(matches!(script[3].kind, ScriptKind::Wheel(false)));
+        assert!(parse_script("4 wheel down up").is_err());
+        assert!(parse_script("4 wheel left").is_err());
+        assert_eq!(wheel_direction(MouseScrollDelta::LineDelta(0.0, 1.0)), Some(true));
+        assert_eq!(wheel_direction(MouseScrollDelta::LineDelta(0.0, -1.0)), Some(false));
+        assert_eq!(wheel_direction(MouseScrollDelta::LineDelta(3.0, 0.0)), None);
+        let pixels = |y| MouseScrollDelta::PixelDelta(winit::dpi::PhysicalPosition::new(0.0, y));
+        assert_eq!(wheel_direction(pixels(12.0)), Some(true));
+        assert_eq!(wheel_direction(pixels(-4.0)), Some(false));
     }
 
     #[test]

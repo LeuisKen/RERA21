@@ -827,18 +827,7 @@ impl Battle {
             {
                 continue;
             }
-            let target = CrushTarget {
-                crushable: t.kind == KIND_INFANTRY || (t.kind == KIND_TANK && profile.omni_crusher),
-                wall: false,
-                deployed: self.is_deployed(t.id),
-                deployed_crushable: true,
-                omni_crush_resistant: false,
-                invulnerable: false,
-                is_building: t.kind == KIND_BASE,
-                is_overlay: false,
-                is_techno: t.kind != KIND_BASE,
-            };
-            if can_crush(profile, target) {
+            if self.can_roll_over(profile, ti) {
                 doomed.push(t.id);
             }
         }
@@ -859,6 +848,33 @@ impl Battle {
                 self.record_campaign_event(super::super::CampaignEvent::Destroyed { id, attacker });
             }
         }
+    }
+
+    pub fn can_move_over(&self, ids: &[u32], target: u32) -> bool {
+        let Some(ti) = self.index_of(target) else { return false };
+        let t = self.units[ti];
+        t.hp > 0 && self.hostile(super::super::SIDE_PLAYER, t.side)
+            && self.agents[ti].mobility != MOBILITY_FLY && self.agents[ti].motion.bridge_fall == 0
+            && ids.iter().any(|&id| self.index_of(id).is_some_and(|ui| {
+                self.units[ui].side == super::super::SIDE_PLAYER && self.units[ui].hp > 0
+                    && self.can_roll_over(self.unit_crush_profile(ui), ti)
+            }))
+    }
+
+    fn can_roll_over(&self, profile: CrushProfile, ti: usize) -> bool {
+        let t = self.units[ti];
+        let target = CrushTarget {
+            crushable: t.kind == KIND_INFANTRY || (t.kind == KIND_TANK && profile.omni_crusher),
+            wall: false,
+            deployed: self.is_deployed(t.id),
+            deployed_crushable: true,
+            omni_crush_resistant: false,
+            invulnerable: false,
+            is_building: t.kind == KIND_BASE,
+            is_overlay: false,
+            is_techno: t.kind != KIND_BASE,
+        };
+        can_crush(profile, target)
     }
 
     fn unit_crush_profile(&self, ui: usize) -> CrushProfile {

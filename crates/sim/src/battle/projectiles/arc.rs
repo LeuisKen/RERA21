@@ -156,7 +156,7 @@ impl Battle {
     pub(super) fn launch_arc(
         &self,
         ai: usize,
-        ti: usize,
+        ti: Option<usize>,
         aim: (i32, i32),
         mount: GunMount,
         bearings: (u16, u16),
@@ -173,7 +173,10 @@ impl Battle {
         };
         let dx = i64::from(aim.0) * 256 - i64::from(ox);
         let dy = i64::from(aim.1) * 256 - i64::from(oy);
-        let dz = height(ti, aim.0, aim.1) - i64::from(oz);
+        let dz = ti.map_or_else(
+            || i64::from(self.missile_target(None, aim.0, aim.1)[2]),
+            |ti| height(ti, aim.0, aim.1),
+        ) - i64::from(oz);
         solve(dx, dy, dz, i64::from(gravity))
     }
 }

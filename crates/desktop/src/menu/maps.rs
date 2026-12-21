@@ -1050,6 +1050,14 @@ const DIGITS: [[u8; 5]; 10] = [
     [0b111, 0b101, 0b111, 0b001, 0b111],
 ];
 
+/// Resolve a direct launch without loading every preview from the catalog.
+pub(crate) fn battlefield_label(lib: &Library, cfg: &Config, csf: &HashMap<String, String>) -> String {
+    let pkt = read_missions(lib, &cfg.profile);
+    let stem = stem_of(&cfg.map);
+    let description = pkt.as_ref().and_then(|ini| ini.get(&stem, "Description")).unwrap_or("");
+    resolve_label(description, &cfg.map, csf, cfg.campaign)
+}
+
 fn read_missions(lib: &Library, profile: &str) -> Option<Ini> {
     let name = missions_pkt(profile);
     if !lib.has(name) {

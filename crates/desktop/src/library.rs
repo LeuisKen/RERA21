@@ -439,14 +439,24 @@ impl Library {
         self.profile.uses_yuri_radar_events()
     }
 
-    /// Read the player's display preference once, from the active profile.
-    pub(crate) fn unit_action_lines(&self) -> bool {
+    pub(crate) fn keyboard_file(&self) -> &'static str {
+        match self.profile {
+            ProfileId::Ra2 => "keyboard.ini",
+            ProfileId::Yuri => "keyboardmd.ini",
+        }
+    }
+
+    /// The active profile determines the settings file, even in mixed asset roots.
+    pub(crate) fn profile_settings(&self) -> Option<Ini> {
         let file = match self.profile {
             ProfileId::Ra2 => "ra2.ini",
             ProfileId::Yuri => "ra2md.ini",
         };
         self.read(file).ok().and_then(|data| Ini::parse(&data).ok())
-            .is_none_or(|ini| action_lines_enabled(&ini))
+    }
+
+    pub(crate) fn unit_action_lines(&self) -> bool {
+        self.profile_settings().is_none_or(|ini| action_lines_enabled(&ini))
     }
 
     /// Read a logical asset by name (directory loose files win over MIX).

@@ -543,7 +543,7 @@ fn campaign_loading_stem(map: &str) -> Option<String> {
         .to_ascii_lowercase();
     let stem = base.split('.').next().unwrap_or(&base);
     let bytes = stem.as_bytes();
-    if bytes.len() < 5 {
+    if bytes.len() < 5 || !stem.is_char_boundary(3) {
         return None;
     }
     let side = match &stem[..3] {
@@ -580,7 +580,7 @@ fn campaign_side_of(map: &str) -> CampaignSide {
     }
 }
 
-fn campaign_text_keys(map: &str, profile: &str) -> (Option<String>, Option<String>) {
+pub(crate) fn campaign_text_keys(map: &str, profile: &str) -> (Option<String>, Option<String>) {
     let base = map
         .rsplit(['/', '\\'])
         .next()
@@ -588,7 +588,7 @@ fn campaign_text_keys(map: &str, profile: &str) -> (Option<String>, Option<Strin
         .to_ascii_uppercase();
     let stem = base.split('.').next().unwrap_or(&base);
     let bytes = stem.as_bytes();
-    if bytes.len() < 5 {
+    if bytes.len() < 5 || !stem.is_char_boundary(3) {
         return (None, None);
     }
     let side = &stem[..3];

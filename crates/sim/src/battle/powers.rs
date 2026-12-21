@@ -143,10 +143,7 @@ impl Battle {
         self.push_campaign_health_change(id, ui, before, after, true);
         if before > 0 && after <= 0 {
             // Living→dead once; missing firer keeps attacker id 0 (source-free).
-            self.record_campaign_event(CampaignEvent::Destroyed {
-                id,
-                attacker: firer_id,
-            });
+            self.record_combat_loss(id, firer_id, (firer_id != 0).then_some(seat));
             let _ = self.abilities_note_kill(firer_id, id, false);
         }
         dealt

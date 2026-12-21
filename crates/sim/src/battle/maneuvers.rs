@@ -625,7 +625,7 @@ impl Battle {
                     self.agents[ui].retaliate = false;
                 }
             }
-            Order::Attack { .. } | Order::Repair { .. } | Order::Unfold { .. } => {
+            Order::Attack { .. } | Order::AttackGround { .. } | Order::Repair { .. } | Order::Unfold { .. } => {
                 // Explicit orders supersede advance. Their issuers clear the maneuver.
             }
         }
@@ -654,7 +654,7 @@ impl Battle {
                     self.agents[ui].order = Order::Guard { target };
                 }
             }
-            Order::Attack { .. } | Order::Repair { .. } | Order::Unfold { .. } => {}
+            Order::Attack { .. } | Order::AttackGround { .. } | Order::Repair { .. } | Order::Unfold { .. } => {}
         }
     }
 

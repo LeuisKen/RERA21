@@ -3,6 +3,12 @@
 mod camera;
 mod chrono;
 mod pace;
+mod hotkeys;
+mod plan;
+pub(crate) mod selection;
+mod pointer;
+mod panels;
+mod results;
 mod startup;
 mod target_lines;
 
@@ -28,6 +34,8 @@ use rera21_match::battle::{
     fresh_skirmish_seed,
 };
 use pace::{LocalPace, MatchTime};
+use pointer::{Capture, RightDrag};
+pub(crate) use pointer::field_endpoint;
 use startup::{Parts, Startup};
 use std::collections::BTreeMap;
 use std::time::Instant;
@@ -41,14 +49,11 @@ const CAM_ORIGIN_Y: i32 = 480;
 const TILE_HALF_W: i32 = 30;
 #[cfg(test)]
 const TILE_HALF_H: i32 = 15;
-const EDGE_PX: i32 = 28;
 const EDGE_SPEED: f64 = 0.55;
 const CAM_KEY_STEP: i32 = 48;
 const MAX_STEP_BATCH: u32 = 8;
 const MAX_SPEED: u32 = 9;
 pub(crate) const BAR_Y0: i32 = 928;
-/// Bottommost pixels that still allow downward edge-pan over bar buttons.
-const BAR_EDGE_DOWN_PX: i32 = 3;
 
 /// Where the active left-button gesture began (blocks cross-HUD misfires).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,6 +67,11 @@ enum PressOrigin {
 /// Orchestrates library, menu, battle session, HUD, motion, and the battle clock.
 pub struct Game {
     pub quit: bool,
+    bindings: crate::commands::Bindings,
+    held: hotkeys::Held,
+    nav: selection::Navigation,
+    plan: plan::Plan,
+    pub(crate) capture_requested: bool,
     pointer: Option<crate::cursor::Pointer>,
     pub(crate) timing_ms: (f64, f64),
     /// Only allocated for scripted measurement runs.
@@ -94,6 +104,7 @@ pub struct Game {
     bar: Option<crate::bottom::Bar>,
     clock: LocalPace,
     match_time: MatchTime,
+    results: Option<crate::menu::results::Results>,
     host_available: bool,
     show_clock: bool,
     show_action_lines: bool,
@@ -106,7 +117,8 @@ pub struct Game {
     cam_lim: ((i32, i32), (i32, i32)),
     /// True when launched with `--direct` (return-to-menu becomes quit).
     direct: bool,
-    press_origin: Option<PressOrigin>,
+    press_origin: Option<Capture>,
+    mouse_scroll: pointer::Scroll,
     /// Drop the next `frame` dt so load/menu rebuild wall time does not jump the clock.
     skip_frame_dt: bool,
     /// `paused` snapshot taken when the in-battle menu opens; restored on leave.
@@ -230,6 +242,11 @@ impl Game {
         clock.set_local_speed(cfg.speed);
         let mut game = Self {
             quit: false,
+            bindings: crate::commands::Bindings::load(&lib),
+            held: Default::default(),
+            nav: Default::default(),
+            plan: Default::default(),
+            capture_requested: false,
             pointer: crate::cursor::Pointer::load(&lib, cfg.profile.eq_ignore_ascii_case("yuri")),
             timing_ms: (0.0, 0.0),
             last_field_action: None,
@@ -256,6 +273,7 @@ impl Game {
             bar: None,
             clock,
             match_time: MatchTime::default(),
+            results: None,
             host_available: true,
             show_clock: std::env::var_os("RERA21_SHOW_CLOCK").is_some_and(|v| v == "1"),
             pending_order_tick: None,
@@ -265,6 +283,7 @@ impl Game {
             cam_lim: ((0_i32, 0_i32), (0_i32, 0_i32)),
             direct,
             press_origin: None,
+            mouse_scroll: pointer::Scroll::new(None, None),
             skip_frame_dt: false,
             pause_held: false,
             startup: None,
@@ -284,157 +303,145 @@ impl Game {
 
     /// Moving off the canvas cancels a gesture, preserving the current orders and selection.
     pub fn leave_canvas(&mut self) {
+        self.hud.cancel_panel_press();
+        if let Some(results) = &mut self.results {
+            results.cancel_press();
+        }
         if let Some(menu) = self.menu.as_mut() {
             menu.cancel_press();
         }
-        if self.press_origin.take().is_some() {
-            self.abort_field_gesture();
-        }
+        self.abort_field_gesture();
+        self.mouse_scroll.stop();
+        self.hud.clear_hover_tip_state();
         self.hover = None;
+        self.pointer_modifiers(false, false, false);
         self.input.hover = (-1, -1);
         self.body_hit = None;
     }
 
-    /// Pointer actions: `"move"` / `"down"` / `"up"` / `"right"`.
+    /// A scripted right click is a complete down/up pair. Live input sends
+    /// those edges separately so a held drag can pan without deselecting.
     pub fn pointer(&mut self, action: &str, x: i32, y: i32, shift: bool, ctrl: bool) {
+        self.pointer_with_alt(action, x, y, shift, ctrl, false);
+    }
+
+    pub fn pointer_modifiers(&mut self, shift: bool, ctrl: bool, alt: bool) {
+        self.input.set_modifiers(shift, ctrl, alt);
+    }
+
+    pub fn pointer_with_alt(&mut self, action: &str, x: i32, y: i32, shift: bool, ctrl: bool, alt: bool) {
+        if self.results_pointer(action, x, y) {
+            return;
+        }
+        self.pointer_modifiers(shift, ctrl, alt);
         self.hover = Some((x, y));
         if self.is_loading() {
-            // Loading blocks menu and battlefield input.
-            self.press_origin = None;
+            self.abort_field_gesture();
             return;
         }
         if self.in_shell() {
             self.press_origin = None;
-            self.shell_pointer(action, x, y);
+            if action != "rightup" {
+                self.shell_pointer(if action == "rightdown" { "right" } else { action }, x, y);
+            }
             return;
         }
 
+        if self.hud.menu {
+            self.panel_pointer(action, x, y);
+            return;
+        }
         let zone = pointer_zone(x, y, self.hud.menu);
         let block_field = self.hud.menu || self.hud.paused;
-        if zone == PressOrigin::Field && matches!(action, "down" | "right") {
-            self.hud.clear_hover_tip_state();
+        self.input.hover = (x, y);
+        if matches!(action, "down" | "rightdown" | "right") {
+            if self.press_origin.is_some() {
+                return;
+            }
+            self.mouse_scroll.stop();
+            if zone == PressOrigin::Field {
+                self.hud.clear_hover_tip_state();
+            }
         }
-
         match action {
-            "move" => {
-                if zone == PressOrigin::Field && !block_field {
-                    self.input.motion(x, y);
-                } else {
-                    self.input.hover = (x, y);
-                    // Crossing into HUD / bar / overlay mid-drag: drop the marquee paint.
-                    if self.press_origin == Some(PressOrigin::Field) {
-                        self.input.drag = None;
-                    }
-                }
+            "move" if !block_field && matches!(self.press_origin, Some(Capture::Field)) => {
+                // Track the physical pointer even over chrome. Only the
+                // marquee's endpoint is clipped to the tactical surface.
+                self.input.motion(x, y);
             }
             "down" => {
-                if block_field && zone == PressOrigin::Field {
-                    // Pause / menu must not start a battlefield gesture.
-                    self.abort_field_gesture();
+                self.input.abort_press();
+                self.press_origin = match zone {
+                    PressOrigin::Field if block_field => None,
+                    PressOrigin::Field => {
+                        if let Some(node) = self.waypoint_at((x, y)) {
+                            Some(Capture::Waypoint(node))
+                        } else {
+                            let icon = self.press_icon(x, y);
+                            self.input.begin_press(x, y, icon);
+                            Some(Capture::Field)
+                        }
+                    }
+                    PressOrigin::Hud => self.hud.begin_control(x, y).map(Capture::Hud),
+                    PressOrigin::Bar => Some(Capture::Bar((x, y))),
+                };
+            }
+            "up" => match self.press_origin.take() {
+                Some(Capture::Waypoint(pressed)) if !block_field => {
+                    let released = self.waypoint_at((x, y));
+                    self.plan.release_node(pressed, released, self.hud.ui_now());
+                }
+                Some(Capture::Field) if !block_field => self.field_up(x, y, shift, ctrl),
+                Some(Capture::Hud(press)) if zone == PressOrigin::Hud
+                    && self.hud.still_over_control(&press, x, y) => self.hud_pointer(x, y),
+                Some(Capture::Bar((sx, sy))) if zone == PressOrigin::Bar && !block_field
+                    && self.bar.as_ref().is_some_and(|bar| bar.hit(sx, sy) == bar.hit(x, y)) => {
+                    self.bar_pointer(x, y, ctrl);
+                }
+                _ => self.input.abort_press(),
+            },
+            "rightdown" | "right" => {
+                if zone == PressOrigin::Bar {
+                    if let Some(crate::commands::Command::Team(_,n))=self.bar.as_ref().and_then(|bar|bar.hit(x,y)){
+                        self.input.groups[n as usize].clear();
+                        self.nav.group=None;
+                    }
                 } else if zone == PressOrigin::Hud {
-                    // Drop any prior field press/marquee; selection/mode are preserved.
-                    self.abort_field_gesture();
-                    self.press_origin = Some(PressOrigin::Hud);
-                } else if zone == PressOrigin::Bar {
-                    // Bottom strip is its own origin — no field/HUD cross-fire.
-                    self.abort_field_gesture();
-                    self.press_origin = Some(PressOrigin::Bar);
-                } else {
-                    self.press_origin = Some(PressOrigin::Field);
-                    self.input.abort_press();
-                    let icon = self.press_icon(x, y);
-                    self.input.begin_press(x, y, icon);
-                }
-            }
-            "up" => {
-                let origin = self.press_origin.take();
-                match origin {
-                    Some(PressOrigin::Field) if zone == PressOrigin::Field && !block_field => {
-                        self.field_up(x, y, shift, ctrl);
-                    }
-                    Some(PressOrigin::Field) => {
-                        // Field → HUD / bar / overlay / pause: no button, no leftover drag.
-                        self.abort_field_gesture();
-                    }
-                    Some(PressOrigin::Hud) if zone == PressOrigin::Hud => {
-                        self.hud_pointer(x, y);
-                    }
-                    Some(PressOrigin::Hud) => {
-                        // HUD → field/bar: no select / move (and no HUD click).
-                    }
-                    Some(PressOrigin::Bar) if zone == PressOrigin::Bar => {
-                        self.bar_pointer(x, y, ctrl);
-                    }
-                    Some(PressOrigin::Bar) => {
-                        // Bar → field/HUD: consume without firing a command.
-                    }
-                    None => {
-                        self.input.abort_press();
-                    }
-                }
-            }
-            "right" => {
-                self.press_origin = None;
-                let zone = pointer_zone(x, y, self.hud.menu);
-                if zone == PressOrigin::Hud {
-                    // Sidebar production pause/cancel; empty chrome consumes — no ground order.
-                    // Preserve selection (and Place unless cancel matches the placing type).
-                    self.abort_field_gesture();
-                    let req = self.state.as_ref().and_then(|state| {
+                    let request = self.state.as_ref().and_then(|state| {
                         self.hud.right_click(x, y, state, shift, &mut self.input)
                     });
-                    if let Some(req) = req {
-                        self.dispatch(req);
+                    if let Some(request) = request {
+                        self.dispatch(request);
                     }
-                } else if zone == PressOrigin::Bar {
-                    // Bottom chrome consumes right-click; still exit targeting modes.
-                    self.abort_field_gesture();
-                    self.input.cancel();
-                } else {
-                    // Battlefield: exit modes / clear selection — never ground-move.
-                    self.input.cancel();
+                } else if !block_field && zone == PressOrigin::Field {
+                    self.press_origin = Some(Capture::Right(RightDrag::new((x, y))));
+                    if action == "right" {
+                        self.right_release();
+                    }
                 }
             }
+            "rightup" => self.right_release(),
             _ => {}
         }
     }
 
-    /// Keyboard: winit `KeyCode` Debug text (`Escape`, `Equal`, `KeyD`, …).
-    pub fn key(&mut self, key: &str) {
-        if self.is_loading() {
-            return;
-        }
+    pub(crate) fn wheel(&mut self, up: bool) {
+        if self.is_loading() { return; }
         if self.in_shell() {
-            self.shell_key(key);
-            return;
+            self.shell_key(if up { "ArrowUp" } else { "ArrowDown" });
+        } else if !self.hud.menu && !self.hud.paused {
+            self.hud.scroll_sidebar(up);
         }
-        match key {
-            "Escape" => self.on_escape(),
-            "Equal" | "NumpadEqual" => self.adjust_speed(1),
-            "Minus" | "NumpadSubtract" => self.adjust_speed(-1),
-            // screen = world − cam + offset → ArrowRight / down increase cam.
-            "ArrowLeft" => self.pan_cam(-CAM_KEY_STEP, 0),
-            "ArrowRight" => self.pan_cam(CAM_KEY_STEP, 0),
-            "ArrowUp" => self.pan_cam(0, -CAM_KEY_STEP),
-            "ArrowDown" => self.pan_cam(0, CAM_KEY_STEP),
-            // H: jump camera to own MCV / base; selection and modes stay intact.
-            "KeyH" => self.focus_player_base_cam(),
-            _ => {
-                if self.hud.menu || self.hud.paused {
-                    return;
-                }
-                let req = {
-                    let Some(state) = self.state.as_ref() else {
-                        return;
-                    };
-                    self.input.key(key, state)
-                };
-                if let Some(req) = req {
-                    self.dispatch(req);
-                } else if crate::input::recalls_group(key) {
-                    self.target_lines.restart(self.tick());
-                }
+    }
+
+    fn right_release(&mut self) {
+        if let Some(Capture::Right(drag)) = self.press_origin.take() {
+            if !drag.engaged && !self.hud.paused && !self.hud.menu {
+                self.plan.deselect();
+                self.input.cancel();
             }
+        } else {
+            self.input.abort_press();
         }
     }
 
@@ -482,19 +489,24 @@ impl Game {
             return None;
         }
 
+        if self.draw_results(c) {
+            return None;
+        }
+
         let cam_dt = if dt_ms.is_finite() && dt_ms > 0.0 {
             dt_ms.min(100.0)
         } else {
             0.0
         };
         // Focus loss clears held keys and hover without stopping camera cues.
-        if !self.hud.menu && !self.hud.paused && cam_dt > 0.0 {
+        if !self.hud.menu && !self.hud.paused && !self.closing_skirmish() && cam_dt > 0.0 {
             self.apply_edge_scroll(cam_dt);
         }
 
         // Mission camera cues: wall-clock only; never advances LocalPace.
         if !self.hud.menu {
             self.apply_script_camera(cam_dt);
+            self.follow_camera();
         }
 
         let draw_start = self.cfg.frames.map(|_| std::time::Instant::now());
@@ -679,6 +691,7 @@ impl Game {
             for &id in selected {
                 match s.player_order_target(id) {
                     Some(OrderTarget::Approach { target }) => orders.push(serde_json::json!([id, "approach", target])),
+                    Some(OrderTarget::AttackGround { x, y }) => orders.push(serde_json::json!([id, "attackGround", x, y])),
                     Some(OrderTarget::Move { x, y }) => orders.push(serde_json::json!([id, "move", x, y])),
                     Some(OrderTarget::Attack { target }) => orders.push(serde_json::json!([id, "attack", target])),
                     Some(OrderTarget::Repair { target }) => orders.push(serde_json::json!([id, "repair", target])),
@@ -803,7 +816,7 @@ impl Game {
 }
 
 impl Game {
-    fn in_shell(&self) -> bool {
+    pub(crate) fn in_shell(&self) -> bool {
         self.session.is_none() && self.startup.is_none()
     }
 
@@ -812,6 +825,9 @@ impl Game {
     }
 
     fn report_page(&self) -> &str {
+        if self.results.is_some() {
+            return "score";
+        }
         if self.is_loading() {
             return "loading";
         }
@@ -932,6 +948,7 @@ impl Game {
 
     fn deliver_parts(&mut self, parts: Parts) {
         let Parts {
+            home,
             land,
             mut session,
             state,
@@ -946,8 +963,10 @@ impl Game {
         art.start_ore_twinkles(&self.lib, &mut session);
         session.drain_mineral_updates(|x, y, id, data| decor.apply_mineral_update(x, y, id, data));
         let lim = land.camera_limits(CAM_ORIGIN_X * 2, CAM_ORIGIN_Y * 2);
-        let mut cam = center_camera(&land, &state);
-        cam = clamp_cam(lim, cam);
+        let focus = home.and_then(|id| land.map.waypoints.get(&id))
+            .map(|&(x, y)| land.world(x, y))
+            .unwrap_or_else(|| center_camera(&land, &state));
+        let cam = clamp_cam(lim, field_centered_camera(focus));
         // Input and the framebuffer use the full canvas. The initial depth
         // plane is centred in the usable field above the command strip.
         decor.set_depth_origin(cam.1 - BAR_Y0 / 2);
@@ -962,8 +981,12 @@ impl Game {
         self.decor = Some(decor);
         self.fog = fog;
         self.motion = motion;
+        self.clear_keys();
+        self.nav=Default::default();
         self.input = input;
+        self.mouse_scroll = pointer::Scroll::new(self.lib.profile_settings().as_ref(), hud.rules_ini());
         self.hud = hud;
+        self.hud.configure_panel(&self.lib, &self.cfg, self.show_action_lines);
         self.art = Some(art);
         self.bar = Some(bar);
         self.cam_lim = lim;
@@ -1057,6 +1080,7 @@ impl Game {
     }
 
     fn leave_battle(&mut self) {
+        self.results = None;
         self.session = None;
         self.land = None;
         self.ground = Default::default();
@@ -1064,6 +1088,8 @@ impl Game {
         self.art = None;
         self.decor = None;
         self.fog = Fog::default();
+        self.clear_keys();
+        self.nav=Default::default();
         self.input = Input::default();
         self.motion = Motion::default();
         self.hud = Hud::default();
@@ -1113,15 +1139,17 @@ impl Game {
             return;
         }
         self.abort_field_gesture();
+        if self.hud.menu {
+            if !self.hud.panel_back() {
+                self.close_battle_menu();
+            }
+            return;
+        }
         if self.input.mode != Mode::Normal {
             self.input.mode = Mode::Normal;
             return;
         }
-        if self.hud.menu {
-            self.close_battle_menu();
-        } else {
-            self.open_battle_menu();
-        }
+        self.open_battle_menu();
     }
 
     /// Open the in-battle overlay; remember pause so leave can restore it.
@@ -1129,11 +1157,21 @@ impl Game {
         if self.hud.menu {
             return;
         }
-        let (held, menu, paused) = menu_open_pause_state(self.hud.paused);
-        self.pause_held = held;
-        self.hud.menu = menu;
-        self.hud.paused = paused;
+        let paused = self.hud.paused;
+        self.hud.show_panel(crate::hud::PanelPage::Options);
+        self.enter_modal(paused);
         self.sync_match_time();
+    }
+
+    /// Stop held gestures before either top button or Options takes focus.
+    /// Releasing a planning or scroll key inside the panel cannot issue orders.
+    fn enter_modal(&mut self, was_paused: bool) {
+        self.clear_keys();
+        self.abort_field_gesture();
+        let (held, menu, paused) = menu_open_pause_state(was_paused);
+        self.pause_held = held;
+        debug_assert!(menu && paused);
+        self.hud.paused = paused;
     }
 
     /// Leave the overlay (Esc or Continue); restore pre-menu pause. Speed stays.
@@ -1142,7 +1180,8 @@ impl Game {
             return;
         }
         let (menu, paused) = menu_close_pause_state(self.pause_held);
-        self.hud.menu = menu;
+        debug_assert!(!menu);
+        self.hud.dismiss_panel();
         self.hud.paused = paused;
         self.sync_match_time();
     }
@@ -1164,9 +1203,7 @@ impl Game {
         let Some(cell) = focus_base_or_mcv(units) else {
             return;
         };
-        let cam = land.world(cell.0, cell.1);
-        self.script_cam.cancel_manual();
-        self.cam = clamp_cam(self.cam_lim, cam);
+        self.center_world(land.world(cell.0, cell.1));
     }
 
     /// Drain MissionStatus cues 48 / 112 into `self.cam` (presentation only).
@@ -1195,6 +1232,7 @@ impl Game {
             return;
         }
         self.script_cam.cancel_manual();
+        self.nav.follow=None;
         self.cam.0 = self.cam.0.wrapping_add(dx);
         self.cam.1 = self.cam.1.wrapping_add(dy);
         self.cam = clamp_cam(self.cam_lim, self.cam);
@@ -1219,34 +1257,38 @@ impl Game {
         let Some((x, y)) = self.hover else {
             return;
         };
-        if !(0..BATTLE_W).contains(&x) || !(0..BATTLE_H).contains(&y) {
-            return;
-        }
-        if self.input.drag.is_some() || self.press_origin.is_some() {
-            return;
-        }
-        let speed = (EDGE_SPEED * dt_ms).round() as i32;
-        if speed == 0 {
-            return;
-        }
-        let over_button = self.bar.as_ref().and_then(|bar| bar.hit(x, y)).is_some();
-        let (dx, dy) = edge_scroll_delta(x, y, speed, over_button);
-        if dx != 0 || dy != 0 {
+        let (dx, dy) = match self.press_origin.as_mut() {
+            Some(Capture::Right(drag)) => drag.step((x, y), &self.mouse_scroll),
+            Some(_) => return,
+            None => {
+                let (limits, camera) = (self.cam_lim, self.cam);
+                self.mouse_scroll.step((x, y), dt_ms, |(dx, dy)| {
+                    clamp_cam(limits, (camera.0 + dx, camera.1 + dy)) != camera
+                })
+            }
+        };
+        if (dx, dy) != (0, 0) {
             self.pan_cam(dx, dy);
         }
     }
 
-    /// Bottom-bar click → same hotkeys as keyboard (`Digit1`, `Ctrl+Digit1`, …).
+    /// Buttons submit logical commands independently of the key map.
     fn bar_pointer(&mut self, x: i32, y: i32, ctrl: bool) {
         let Some(cmd) = self.bar.as_ref().and_then(|bar| bar.hit(x, y)) else {
             return;
         };
-        let key = bar_command_key(cmd, ctrl);
-        self.key(&key);
+        use crate::commands::{Command,Team};
+        let mut cmd=cmd.button(ctrl);
+        if let Command::Team(Team::Select,slot)=cmd {
+            let Some(state)=self.state.as_ref() else{return};
+            cmd=Command::Team(self.input.group_button(slot,state),slot);
+        }
+        self.run_command(cmd);
     }
 
     fn abort_field_gesture(&mut self) {
         self.press_origin = None;
+        self.mouse_scroll.stop();
         self.input.abort_press();
     }
 
@@ -1295,9 +1337,7 @@ impl Game {
         };
         // HUD Menu / Continue mutate pause directly — align with Esc restore rules.
         if !was_menu && self.hud.menu {
-            let (held, _menu, paused) = menu_open_pause_state(was_paused);
-            self.pause_held = held;
-            self.hud.paused = paused;
+            self.enter_modal(was_paused);
         } else if was_menu && !self.hud.menu && !self.hud.return_to_menu {
             let (_menu, paused) = menu_close_pause_state(self.pause_held);
             self.hud.paused = paused;
@@ -1320,6 +1360,7 @@ impl Game {
     }
 
     fn field_up(&mut self, x: i32, y: i32, shift: bool, ctrl: bool) {
+        self.nav.interrupt();
         let input_at = self.cfg.frames.map(|_| std::time::Instant::now());
         let displayed = self.views.displayed.as_ref();
         let cam = displayed.map_or(self.cam, |view| view.camera);
@@ -1346,7 +1387,7 @@ impl Game {
             };
             // Ground orders stay on playable cells; unit/building picks use feet
             // via Input::release (roof in view with foundation in B still hits).
-            let cell = if (0..BATTLE_W).contains(&px) && (0..BATTLE_H).contains(&py) {
+            let cell = if field_endpoint((px, py)) == (px, py) {
                 land.pick_surface(wx, wy, session)
                     .filter(|&(cx, cy)| land.in_playable(cx, cy))
             } else {
@@ -1358,7 +1399,7 @@ impl Game {
                 let kind = match &intent {
                     Some(Request::Place {..}) => "place",
                     Some(Request::Move {..}) => "move",
-                    Some(Request::Attack {..} | Request::AttackTerrain {..}) => "attack",
+                    Some(Request::Attack {..} | Request::AttackTerrain {..} | Request::ForceAttack {..} | Request::AttackGround {..}) => "attack",
                     Some(Request::Gather {..}) => "gather",
                     Some(Request::Dock {..}) => "dock",
                     Some(Request::PlantCharge {..}) => "charge",
@@ -1385,6 +1426,9 @@ impl Game {
             }
             intent
         };
+        if !self.input.selected.is_empty() {
+            self.plan.deselect();
+        }
         if let Some(req) = req {
             self.dispatch_at(req, input_at);
         } else if self.input.mode == Mode::Normal {
@@ -1410,8 +1454,14 @@ impl Game {
 
     fn dispatch_at(&mut self, request: Request, input_at: Option<Instant>) {
         let tick = self.tick();
+        let request = if self.plan.active && !matches!(request,Request::Step {..}) {
+            match self.plan.record(request, self.session.as_ref(), self.hud.ui_now()) {
+                Ok(()) => return,
+                Err(request) => request,
+            }
+        } else { request };
         let stepping = matches!(request, Request::Step { .. });
-        let attacking = matches!(request, Request::Attack { .. } | Request::AttackTerrain { .. } | Request::AttackMove { .. });
+        let attacking = matches!(request, Request::Attack { .. } | Request::AttackTerrain { .. } | Request::ForceAttack { .. } | Request::AttackGround { .. } | Request::AttackMove { .. });
         let placing = matches!(request, Request::Place { .. });
         let supporting = matches!(request, Request::Support { .. });
         // Keep the old target for the current tick. The simulation still
@@ -1438,6 +1488,8 @@ impl Game {
             | Request::Board { ids, .. }
             | Request::Guard { ids }
             | Request::Attack { ids, .. }
+            | Request::ForceAttack { ids, .. }
+            | Request::AttackGround { ids, .. }
             | Request::AttackTerrain { ids, .. }
             | Request::AttackMove { ids, .. } => Some(ids.clone()),
             Request::Demolish { id, .. } | Request::Capture { id, .. } | Request::PlantCharge { id, .. }
@@ -1447,7 +1499,9 @@ impl Game {
         let Some(session) = self.session.as_mut() else {
             return;
         };
+        let announcing = session.skirmish_announcement().is_some();
         let resp = session.dispatch(request);
+        let begin_announcement = !announcing && session.skirmish_announcement().is_some();
         match resp {
             BattleResponse::State { .. } => {
                 // Successful Place exits targeting; reject keeps Mode::Place for retry.
@@ -1514,6 +1568,9 @@ impl Game {
                         decor.apply_mineral_update(x, y, id, data);
                     });
                 }
+                if begin_announcement {
+                    self.begin_skirmish_announcement();
+                }
             }
             BattleResponse::Error { error } => {
                 if placing {
@@ -1540,17 +1597,18 @@ impl Game {
         use crate::cursor::Icon;
         let (Some((x,y)), Some(land), Some(BattleResponse::State { units, cargo, .. })) =
             (self.hover, self.land.as_ref(), self.state.as_ref()) else {return Icon::Arrow;};
-        if self.input.drag.is_some() || x>=BATTLE_W || y>=BATTLE_H {return Icon::Arrow;}
-        let over_button = self.bar.as_ref().and_then(|bar| bar.hit(x, y)).is_some();
-        let (dx,dy)=edge_scroll_delta(x,y,1,over_button);
-        if (dx,dy)!=(0,0) && self.press_origin.is_none() {
+        if self.input.drag.is_some() { return Icon::Arrow; }
+        if matches!(&self.press_origin, Some(Capture::Right(drag)) if drag.engaged) {
+            return Icon::Pan;
+        }
+        if self.press_origin.is_none() && let Some((dx,dy)) = pointer::edge((x, y)) {
             let dir = match (dx,dy) {
                 (0,-1)=>0,(1,-1)=>1,(1,0)=>2,(1,1)=>3,(0,1)=>4,(-1,1)=>5,(-1,0)=>6,_=>7
             };
             let stopped=clamp_cam(self.cam_lim,(self.cam.0+dx,self.cam.1+dy))==self.cam;
             return Icon::Scroll(dir,stopped);
         }
-        if y>=BAR_Y0 {return Icon::Arrow;}
+        if field_endpoint((x, y)) != (x, y) { return Icon::Arrow; }
         // Keep only the button-down artwork. Painting still picks the current
         // body for hover feedback and publishes it for release.
         if let Some(icon) = self.input.held_icon() {
@@ -1567,6 +1625,15 @@ impl Game {
             crate::input::Mode::Normal=>{}
         }
         let Some(session) = self.session.as_ref() else { return Icon::Arrow; };
+        if self.input.has_pointer_override() {
+            let cell = || {
+                let (wx, wy) = screen_to_world(cam, x, y);
+                land.pick_surface(wx, wy, session).filter(|&(cx, cy)| land.in_playable(cx, cy))
+            };
+            if let Some(action) = self.input.pointer_override(target, session, units, cell()) {
+                return action.icon();
+            }
+        }
         if let Some(t) = target {
             let icon = self.input.target_action(t, session, cargo.as_deref()).icon();
             return match icon {
@@ -1662,6 +1729,14 @@ impl Game {
 
     fn draw_battle(&mut self, c: &mut Canvas) -> bool {
         let elapsed = self.sync_match_time();
+        if self.hud.menu {
+            c.clear([0, 0, 0, 255]);
+            if let Some(bar) = self.bar.as_ref() {
+                bar.draw_message_strip(c);
+            }
+            self.hud.draw_panel(c, &self.lib, self.input.hover, self.clock.speed(), self.session.as_ref());
+            return false;
+        }
         let observer = self.session.as_ref().is_some_and(BattleSession::local_is_observer);
         let cam = self.cam;
         let speed = self.clock.speed();
@@ -1676,6 +1751,12 @@ impl Game {
             self.session.as_ref(),
             self.state.as_ref(),
         ) {
+            if self.plan.draw(c, land, &view, &self.input) {
+                self.pointer_icon = crate::cursor::Icon::Waypoint;
+            }
+            if let Some((key,fallback))=self.plan.prompt(self.hud.ui_now()) {
+                crate::menu::font::label(c,self.hud.panel_text(key,fallback),3,0,BATTLE_W-6,15,false,[0,208,96,255]);
+            }
             self.target_lines.draw(
                 c,
                 DrawView {
@@ -1708,7 +1789,11 @@ impl Game {
         self.chrono.apply(c, chrono_phase);
         // Bottom bar above the scene, under the menu overlay drawn by Hud.
         if let Some(bar) = self.bar.as_ref() {
-            bar.draw(c, self.hover.unwrap_or((-1, -1)));
+            let pressed=match self.press_origin.as_ref(){
+                Some(Capture::Bar((x,y))) if self.hover.is_some_and(|(hx,hy)|bar.hit(hx,hy)==bar.hit(*x,*y))=>(*x,*y),
+                _=>(-1,-1),
+            };
+            bar.draw_commands(c, pressed, self.plan.active);
         }
         self.hud.set_radar_signal(
             self.session.as_ref().and_then(BattleSession::local_radar_online),
@@ -1740,6 +1825,9 @@ impl Game {
             crate::menu::font::label_wrap(
                 c, msg, 16, 16, BATTLE_W - 32, BATTLE_H - 48, 14, [255, 160, 96, 255],
             );
+        }
+        if let Some(result) = self.session.as_ref().and_then(BattleSession::skirmish_announcement) {
+            self.hud.draw_skirmish_outcome(c, result, BATTLE_W, BAR_Y0);
         }
         self.views.ready = Some(view);
         new_move
@@ -1953,16 +2041,6 @@ fn pointer_zone(x: i32, y: i32, menu: bool) -> PressOrigin {
     }
 }
 
-/// Map a bottom-bar hit to the keyboard chord `Input::key` expects.
-fn bar_command_key(cmd: &str, ctrl: bool) -> String {
-    if ctrl && matches!(cmd, "Digit1" | "Digit2") {
-        format!("Ctrl+{cmd}")
-    } else {
-        cmd.to_string()
-    }
-}
-
-/// Edge-pan deltas. Buttons suppress pan; bottommost [`BAR_EDGE_DOWN_PX`] still pan down.
 /// Round only the accumulated logical distance. Key repeat is OS-dependent.
 fn scroll_pixels(direction: (i32, i32), ms: f64, carry: &mut (f64, f64)) -> (i32, i32) {
     let step = EDGE_SPEED * ms;
@@ -1972,22 +2050,6 @@ fn scroll_pixels(direction: (i32, i32), ms: f64, carry: &mut (f64, f64)) -> (i32
     carry.0 -= f64::from(delta.0);
     carry.1 -= f64::from(delta.1);
     delta
-}
-
-fn edge_scroll_delta(x: i32, y: i32, speed: i32, over_button: bool) -> (i32, i32) {
-    let mut dx = 0;
-    let mut dy = 0;
-    if x < EDGE_PX && !over_button {
-        dx -= speed;
-    } else if x > BATTLE_W - EDGE_PX && !over_button {
-        dx += speed;
-    }
-    if y < EDGE_PX && !over_button {
-        dy -= speed;
-    } else if y > BATTLE_H - EDGE_PX && (y >= BATTLE_H - BAR_EDGE_DOWN_PX || !over_button) {
-        dy += speed;
-    }
-    (dx, dy)
 }
 
 fn screen_to_world(cam: (i32, i32), sx: i32, sy: i32) -> (i32, i32) {
@@ -2111,6 +2173,12 @@ fn cam_limits_wh(w: i32, h: i32, max_z: i32) -> ((i32, i32), (i32, i32)) {
 }
 
 /// Prefer a living player base (kind 2), else any living player unit.
+/// Camera coordinates use the full canvas origin. Command focus and
+/// scenario starts use the playable area above the bottom command strip.
+fn field_centered_camera((x, y): (i32, i32)) -> (i32, i32) {
+    (x + (CAM_ORIGIN_X - BATTLE_W / 2), y + (CAM_ORIGIN_Y - BAR_Y0 / 2))
+}
+
 fn center_camera(land: &Terrain, state: &BattleResponse) -> (i32, i32) {
     let BattleResponse::State { units, .. } = state else {
         return (0_i32, 0_i32);
@@ -2530,23 +2598,12 @@ mod tests {
     }
 
     #[test]
-    fn bar_command_key_assigns_groups_with_ctrl() {
-        assert_eq!(bar_command_key("Digit1", false), "Digit1");
-        assert_eq!(bar_command_key("Digit2", false), "Digit2");
-        assert_eq!(bar_command_key("Digit1", true), "Ctrl+Digit1");
-        assert_eq!(bar_command_key("Digit2", true), "Ctrl+Digit2");
-        // Other bar hotkeys ignore Ctrl for assign (keyboard chords stay Digit-only).
-        assert_eq!(bar_command_key("KeyT", true), "KeyT");
-        assert_eq!(bar_command_key("KeyD", true), "KeyD");
-    }
-
-    #[test]
-    fn only_group_recall_and_append_refresh_lines_from_selection_hotkeys() {
-        use crate::input::recalls_group;
-        assert!(recalls_group(&bar_command_key("Digit1", false)));
-        assert!(recalls_group("Shift+Digit9"));
-        assert!(!recalls_group(&bar_command_key("Digit1", true)));
-        assert!(!recalls_group("KeyT"));
+    fn bar_clicks_are_independent_of_bindings() {
+        use crate::commands::{Command, Team};
+        let select=Command::Team(Team::Select,1);
+        assert_eq!(select.button(false),select);
+        assert_eq!(select.button(true),Command::Team(Team::Create,1));
+        assert_eq!(Command::DeployObject.button(true),Command::DeployObject);
     }
 
     #[test]
@@ -2628,6 +2685,13 @@ mod tests {
         let old_bottom = TILE_HALF_H * ((h * 2 - 1) + w + 1) - TILE_HALF_H;
         assert_eq!(old_right - right, TILE_HALF_W);
         assert_eq!(old_bottom - bottom, TILE_HALF_H);
+    }
+
+    #[test]
+    fn focused_cell_is_centered_above_the_command_strip() {
+        let target = (-450, 1785);
+        let cam = field_centered_camera(target);
+        assert_eq!(screen_to_world(cam, BATTLE_W / 2, BAR_Y0 / 2), target);
     }
 
     #[test]
@@ -2877,39 +2941,6 @@ mod tests {
             },
         );
         assert_eq!(input.selected, vec![1, 9]);
-    }
-
-    #[test]
-    fn edge_scroll_signs_match_arrow_keys() {
-        // Right / bottom edges must increase cam (same as ArrowRight / ArrowDown).
-        let (dx, dy) = edge_scroll_delta(BATTLE_W - 1, BATTLE_H - 1, 4, false);
-        assert_eq!((dx, dy), (4, 4));
-    }
-
-    #[test]
-    fn edge_scroll_blocks_bar_buttons_except_bottom_three() {
-        let speed = 4;
-        // Over a button mid-strip: no pan, including near the usual edge band.
-        assert_eq!(
-            edge_scroll_delta(40, BATTLE_H - EDGE_PX + 1, speed, true),
-            (0, 0)
-        );
-        assert_eq!(
-            edge_scroll_delta(EDGE_PX - 1, BAR_Y0 + 1, speed, true),
-            (0, 0)
-        );
-        // Bottommost 3px still allow downward pan over buttons; left/right stay blocked.
-        let y_allow = BATTLE_H - BAR_EDGE_DOWN_PX;
-        assert_eq!(edge_scroll_delta(40, y_allow, speed, true), (0, speed));
-        assert_eq!(
-            edge_scroll_delta(EDGE_PX - 1, y_allow, speed, true),
-            (0, speed)
-        );
-        // Without a button under the cursor, chrome / empty strip still pans down.
-        assert_eq!(
-            edge_scroll_delta(BATTLE_W / 2, BATTLE_H - EDGE_PX + 1, speed, false),
-            (0, speed)
-        );
     }
 
     #[test]

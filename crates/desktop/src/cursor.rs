@@ -9,7 +9,9 @@ use rera21_assets::{pal::Palette, shp::Shp};
 pub enum Icon {
     #[default]
     Arrow,
+    Waypoint,
     Scroll(u8, bool),
+    Pan,
     Select,
     Move,
     Blocked,
@@ -39,12 +41,29 @@ impl Icon {
         }
     }
 
+    /// The pointer remains on the boundary while the entire scroll shape
+    /// extends inward. Hotspots refer to the sheet canvas, not the sprite crop.
+    fn hotspot(self, w: i32, h: i32) -> (i32, i32) {
+        match self {
+            Self::Arrow | Self::Waypoint => (0, 0),
+            Self::Scroll(direction, _) => {
+                let d = direction % 8;
+                let x = match d { 1..=3 => w, 5..=7 => 0, _ => w / 2 };
+                let y = match d { 7 | 0 | 1 => 0, 3..=5 => h, _ => h / 2 };
+                (x, y)
+            }
+            _ => (w / 2, h / 2),
+        }
+    }
+
     fn frames(self) -> (usize, usize) {
         match self {
             Self::Arrow => (0, 1),
+            Self::Waypoint => (1, 1),
             Self::Scroll(direction, stopped) => {
                 ((if stopped { 10 } else { 2 }) + (direction % 8) as usize, 1)
             }
+            Self::Pan => (385, 1),
             Self::Select => (18, 13),
             Self::Move => (31, 10),
             Self::Blocked => (41, 1),
@@ -131,7 +150,8 @@ impl Pointer {
             .and_then(Option::as_ref)
             .filter(|_| base != 0)
         {
-            let (left, top) = (x - img.w as i32 / 2, y - img.h as i32 / 2);
+            let (hx, hy) = icon.hotspot(img.w as i32, img.h as i32);
+            let (left, top) = (x - hx, y - hy);
             c.labels.cursor(img, left, top);
             c.blit(img, left, top);
         } else if let Some(Some(img)) = self.frames.first() {
@@ -150,6 +170,18 @@ mod tests {
         assert_eq!(Icon::attack(false).frames(), (58, 5));
         assert_eq!(Icon::Gather.frames(), (68, 5));
         assert_eq!(Icon::Blocked.frames(), (41, 1));
+    }
+
+    #[test]
+    fn scroll_art_faces_inward_for_active_and_blocked_edges() {
+        for stopped in [false, true] {
+            let expected = [(27,0), (55,0), (55,21), (55,43), (27,43), (0,43), (0,21), (0,0)];
+            for (direction, point) in expected.into_iter().enumerate() {
+                assert_eq!(Icon::Scroll(direction as u8, stopped).hotspot(55,43), point);
+            }
+        }
+        assert_eq!(Icon::Pan.hotspot(55,43), (27,21));
+        assert_eq!(Icon::Pan.frames(), (385,1));
     }
 
     #[test]

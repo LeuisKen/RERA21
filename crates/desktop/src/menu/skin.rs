@@ -115,16 +115,27 @@ pub struct Skin {
 impl Skin {
     /// Decode and cache the shell SHP/PAL sheets needed by the native menu.
     pub fn new(lib: &Library) -> Self {
+        Self::with_backdrop(lib, None)
+    }
+
+    pub(super) fn with_backdrop(lib: &Library, results: Option<&str>) -> Self {
         let shell = load_pal(lib, "shell.pal");
         let shell2 = load_pal(lib, "shell2.pal");
         let btn_pal = load_pal(lib, "sdbtnanm.pal");
-        let setup_pal = load_pal(lib, "mnscrnlcoopgamesetup.pal");
-        let maps_pal = load_pal(lib, "mnscrnlcustomizebattle.pal");
+        let panel = |stem: &str| {
+            let pal = load_pal(lib, &format!("{stem}.pal"))?;
+            load_frame(lib, &format!("{stem}.shp"), Some(&pal), 0)
+        };
 
         Self {
-            mnscrnl: load_frame(lib, "mnscrnl.shp", shell.as_ref(), 0),
-            setup_bg: load_frame(lib, "mnscrnlcoopgamesetup.shp", setup_pal.as_ref(), 0),
-            maps_bg: load_frame(lib, "mnscrnlcustomizebattle.shp", maps_pal.as_ref(), 0),
+            mnscrnl: if let Some(stem) = results {
+                let pal = load_pal(lib, &format!("{stem}.pal"));
+                load_frame(lib, &format!("{stem}l.shp"), pal.as_ref(), 0)
+            } else {
+                load_frame(lib, "mnscrnl.shp", shell.as_ref(), 0)
+            },
+            setup_bg: results.is_none().then(|| panel("mnscrnlcoopgamesetup")).flatten(),
+            maps_bg: results.is_none().then(|| panel("mnscrnlcustomizebattle")).flatten(),
             lwscrnl: load_frame(lib, "lwscrnl.shp", shell.as_ref(), 0),
             sdtp: load_frames(lib, "sdtp.shp", shell.as_ref()),
             sdwrntmp: load_frames(lib, "sdwrntmp.shp", shell.as_ref()),
@@ -205,7 +216,7 @@ impl Skin {
         nav: RailNav,
     ) {
         let preview_pages = page == "setup" || page == "maps" || page == "campaign";
-        let warn_pages = page == "main" || page == "single";
+        let warn_pages = matches!(page, "main" | "single" | "results");
         let preview_hole = preview_pages && nav.preview_anim_frame.is_none();
 
         let sdtp_frame = if nav.sdtp_open { 1usize } else { 0usize };

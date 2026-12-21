@@ -2,6 +2,8 @@
 mod abilities;
 pub(crate) mod houses;
 mod actions;
+mod plan;
+pub use plan::{PlanBlock, PlannedOrder};
 pub use rera21_sim::battle::MemberAction;
 mod bindings;
 mod construction;
@@ -25,6 +27,8 @@ mod opening;
 mod opponent;
 mod orders;
 mod settlement;
+mod score;
+pub use score::SkirmishResult;
 pub mod support;
 mod vision;
 mod wings;
@@ -339,6 +343,10 @@ pub enum Request {
     Dock { ids: Vec<u32>, target: u32 },
     #[serde(rename = "attack")]
     Attack { ids: Vec<u32>, target: u32 },
+    #[serde(skip)]
+    ForceAttack { ids: Vec<u32>, target: u32 },
+    #[serde(skip)]
+    AttackGround { ids: Vec<u32>, x: i32, y: i32 },
     #[serde(rename = "attackTerrain")]
     AttackTerrain {
         ids: Vec<u32>, x: i32, y: i32,
@@ -969,6 +977,15 @@ impl BattleSession {
             .drop_player(battle, self.rules.as_ref(), &self.unit_meta, side)
     }
 
+    /// Mutual alliance at the instant a player opens the diplomacy screen.
+    pub fn skirmish_allied(&self, side: u8) -> bool {
+        self.battle.as_ref().is_some_and(|battle| {
+            battle.is_combatant(side)
+                && battle.allied(SIDE_PLAYER, side)
+                && battle.allied(side, SIDE_PLAYER)
+        })
+    }
+
     /// Current local seat, including transitions to observer during a match.
     pub fn local_is_observer(&self) -> bool {
         self.settlement.players().seat(SIDE_PLAYER).observer
@@ -994,6 +1011,26 @@ impl BattleSession {
         let events = players.drain_events().to_vec();
         players.clear_events();
         events
+    }
+
+    /// Map experience to the order used by rank navigation (highest first).
+    pub fn unit_rank(&self, id: u32) -> u8 {
+        self.battle.as_ref().and_then(|b| b.veteran_level(id)).unwrap_or_default() as u8
+    }
+
+    /// Resolve the authored selection group once, including the mobile and
+    /// deployed forms. The index is local to the immutable type table.
+    pub fn selection_type(&self,id:u32)->Option<(u16,Option<u16>)> {
+        let rules=self.rules.as_ref()?;
+        let t=techno_for(&self.unit_meta,rules,id)?;
+        let alt=if t.kind==KIND_BASE{&t.undeploys_into}else{&t.deploys_into};
+        let other=if alt.is_empty(){None}else{rules.get(alt).map(|v|v.index)};
+        Some((t.index,other))
+    }
+
+    pub fn selectable_combatant(&self,id:u32)->bool{
+        self.rules.as_ref().and_then(|rules|techno_for(&self.unit_meta,rules,id))
+            .is_some_and(|t|t.kind!=KIND_BASE && t.marquee==Some(true) && t.selectable_combatant)
     }
 
     /// Preserve the logical object through door approaches, replans and arrival.
@@ -1058,7 +1095,11 @@ impl BattleSession {
         req: StartRequest,
         opening: NativeOpening<'_>,
     ) -> BattleResponse {
-        self.start(req, Some(opening))
+        let response = self.start(req, Some(opening));
+        if matches!(response, BattleResponse::State { .. }) && let Some(rules) = &self.rules {
+            self.settlement.set_savour_delay(rules.general.audio_visual.savour_ticks);
+        }
+        response
     }
 
     /// Absolute turret yaw in 1/32° (0 north, 90 west, 180 south, 270 east).
@@ -1147,10 +1188,21 @@ impl BattleSession {
         unit_visible(u,self.vision.as_ref(),b).then_some(view)
     }
 
+    /// A local elimination and a final team result are distinct. A surviving
+    /// ally can win, but the defeated player still observes the closing turns.
+    fn observing_skirmish_defeat(&self) -> bool {
+        self.mission.is_none()
+            && self.settlement.announcement().is_some()
+            && self.settlement.defeated(SIDE_PLAYER)
+    }
+
     /// Local radar availability after the most recent economy change. An
     /// incomplete ruleset leaves the presentation layer's fallback intact.
     /// Scripted HUD outages remain part of the mission status.
     pub fn local_radar_online(&self) -> Option<bool> {
+        if self.observing_skirmish_defeat() {
+            return Some(true);
+        }
         if !self.radar_configured {
             return None;
         }
@@ -1525,6 +1577,57 @@ impl BattleSession {
         self.battle.as_ref().is_some_and(|b| b.attack_in_reach(ids, target))
     }
 
+    pub fn can_move_over(&self, ids: &[u32], target: u32) -> bool {
+        self.group_selection(ids, target).is_some_and(|b| b.can_move_over(ids, target))
+    }
+
+    pub fn can_force_attack(&self, ids: &[u32], target: u32) -> bool {
+        self.group_selection(ids, target).is_some_and(|b| b.can_force_attack(ids, target))
+    }
+
+    pub fn ground_attack_reach(&self, ids: &[u32], x: i32, y: i32) -> Option<bool> {
+        self.battle.as_ref()?.ground_attack_reach(ids, x, y)
+    }
+
+    fn force_attack(&mut self, mut ids: Vec<u32>, focus: rera21_sim::orders::OrderFocus) -> BattleResponse {
+        use rera21_sim::orders::OrderFocus;
+        let Some(battle) = self.battle.as_mut() else {
+            return BattleResponse::error("no_session");
+        };
+        if !valid_ids_len(&ids) || !player_owned(battle, &ids) {
+            return BattleResponse::error("invalid_request");
+        }
+        let (target, x, y) = match focus {
+            OrderFocus::Unit { id } if unit_by_sorted_id(battle.units(), id)
+                .is_some_and(|t| unit_visible(t, self.vision.as_ref(), battle)) =>
+            {
+                ids.retain(|&unit| battle.can_force_attack(&[unit], id));
+                (id, -1, -1)
+            }
+            OrderFocus::Cell { x, y } => {
+                ids.retain(|&unit| battle.ground_attack_reach(&[unit], x, y).is_some());
+                (0, x, y)
+            }
+            _ => return BattleResponse::error("invalid_request"),
+        };
+        let Some(&unit) = ids.first() else {
+            return BattleResponse::error("invalid_request");
+        };
+        let result = orders::dispatch_order(
+            battle, &ids, OrderKind::ForceAttack, focus, false, self.width, self.height,
+        );
+        if let Some(code) = result.err() {
+            return BattleResponse::error(code);
+        }
+        let tick = battle.tick_count();
+        self.harvest.interrupt(&ids, tick);
+        if let Some(mission) = self.mission.as_mut() {
+            mission.detach_orders(&ids);
+        }
+        self.feedback.record_order(OrderKind::ForceAttack, tick, unit, x, y, target, false);
+        self.snapshot_shots(Vec::new(), Vec::new())
+    }
+
     pub fn group_pointer(&self, ids: &[u32], target: u32) -> Option<MemberAction> {
         self.group_selection(ids, target)?.group_pointer(ids, target)
     }
@@ -1892,6 +1995,8 @@ impl BattleSession {
             Request::Gather { ids, x, y } => self.gather_units(&ids, x, y),
             Request::Dock { ids, target } => self.dock_miners(&ids, target),
             Request::Attack { ids, target } => self.attack_units(&ids, target, false),
+            Request::ForceAttack { ids, target } => self.force_attack(ids, rera21_sim::orders::OrderFocus::Unit { id: target }),
+            Request::AttackGround { ids, x, y } => self.force_attack(ids, rera21_sim::orders::OrderFocus::Cell { x, y }),
             Request::AttackTerrain { ids, x, y, force } => self.attack_terrain(ids, x, y, force),
             Request::Produce { kind } => self.produce_unit(kind),
             Request::Cancel {} => self.cancel_produce(),
@@ -2668,10 +2773,25 @@ impl BattleSession {
                 // Support / SW after AI read — same-tick power wounds do not feed AI anger.
                 self.drive_support();
             }
+            // Only an irrevocable local defeat enters the closing spectator
+            // view. Capture it before the last turn consumes the decision.
+            let observe_defeat = self.observing_skirmish_defeat();
+            if let Some(battle) = self.battle.as_mut() {
+                self.settlement.collect_scores(battle);
+                self.settlement.complete_if_due(battle);
+            }
             // Live sight first; scripted drain_sight may reveal or re-cover afterward.
             self.refresh_session_vision();
             if let Some(vision) = self.vision.as_mut() {
                 apply_sight_effects(vision, self.screen_sight.as_mut(), self.battle.as_ref().unwrap(), sight);
+                if observe_defeat {
+                    // Private playback only. Never contribute this effect to a
+                    // faction's sight sources, shared bank or satellite state.
+                    vision.apply_effect(SightEffect::RevealAll);
+                    if let Some(screen) = self.screen_sight.as_mut() {
+                        screen.plane.apply_effect(SightEffect::RevealAll);
+                    }
+                }
             }
             // Accumulate after this tick's vision so shroud matches fire-time sight,
             // not a later re-cover in the same fast-forward batch.
@@ -8297,6 +8417,7 @@ mod tests {
             jumpjet: None,
             drive_acceleration: None,
             marquee: Some(true),
+            selectable_combatant: true,
             ignore_auto: false,
             low_threat_structure: false,
             unsellable: false,
@@ -8391,6 +8512,7 @@ mod tests {
             jumpjet: None,
             drive_acceleration: None,
             marquee: Some(true),
+            selectable_combatant: true,
             ignore_auto: false,
             low_threat_structure: false,
             unsellable: false,
@@ -13037,6 +13159,50 @@ mod tests {
                 {"id": 2, "side": 1, "kind": 2, "x": 6, "y": 4, "hp": 800}
             ]
         })
+    }
+
+    #[test]
+    fn only_local_defeat_opens_the_closing_world_and_projected_planes() {
+        let mut session = BattleSession::new();
+        let mut req = seated_infantry_vs_yard(true);
+        req["shroud"] = json!(true);
+        req["width"] = json!(64);
+        req["height"] = json!(64);
+        req["units"][1]["x"] = json!(48);
+        req["units"][1]["y"] = json!(48);
+        let far = |s: &BattleSession| {
+            (s.explored_cell(32, 32),
+             s.screen_sight.as_ref().unwrap().plane.is_explored(32, 32))
+        };
+        for (local, enemy) in [(0, 1), (1, 0)] {
+            req["units"][0]["side"] = json!(local);
+            req["units"][1]["side"] = json!(enemy);
+            let start = handle(&mut session, &req);
+            assert!(matches!(start, BattleResponse::State { .. }), "{start:?}");
+            session.settlement.set_savour_delay(3);
+            assert!(session.skirmish_announced_defeats().is_empty());
+            assert_eq!(far(&session), (false, false));
+            let initial_radar = session.local_radar_online();
+            assert_ne!(initial_radar, Some(true));
+            for tick in 1..=3 {
+                let state = handle(&mut session, &json!({"op":"step","ticks":1}));
+                let BattleResponse::State { units, .. } = state else { panic!() };
+                let defeated = local == 0;
+                assert_eq!(far(&session), (defeated, defeated));
+                let radar = if defeated && tick < 3 { Some(true) } else { initial_radar };
+                assert_eq!(session.local_radar_online(), radar);
+                let bank = session.bindings.vision_bank().unwrap();
+                assert!(!bank.get(0).unwrap().is_explored(32, 32));
+                assert!(units.iter().any(|u| u.id == 2));
+                if tick < 3 {
+                    assert_eq!(session.skirmish_announcement(), Some(enemy));
+                    assert_eq!(session.skirmish_announced_defeats(), &[local]);
+                } else {
+                    assert_eq!(session.skirmish_announcement(), None);
+                    assert!(session.skirmish_announced_defeats().is_empty());
+                }
+            }
+        }
     }
 
     #[test]

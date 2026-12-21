@@ -57,6 +57,10 @@ impl VehicleReach {
 }
 
 impl Battle {
+    pub(in crate::battle) fn cell_reach_from(origin: [i32; 3], target: [i32; 3]) -> VehicleReach {
+        VehicleReach::between(origin, target, None)
+    }
+
     pub(in crate::battle) fn vehicle_reach(&self, ai: usize, ti: usize) -> VehicleReach {
         self.vehicle_reach_from(ai, ti, self.surface_position_at(ai).0)
     }

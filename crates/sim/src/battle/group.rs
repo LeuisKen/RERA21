@@ -68,12 +68,12 @@ impl Battle {
             && (self.is_shelter_unit(ti) || self.agents[ti].special.capturable)
     }
 
-    pub(super) fn directed_structure_fire(&self, ui: usize, ti: usize) -> bool {
+    pub(super) fn directed_fire(&self, ui: usize, ti: usize) -> bool {
         self.units[ui].side == SIDE_PLAYER
-            && self.agents[ui].neutral_fire
+            && self.agents[ui].directed_side == Some(self.units[ti].side)
             && !self.agents[ui].retaliate
             && matches!(self.agents[ui].order, Order::Attack { target } if target == self.units[ti].id)
-            && self.neutral_structure(ti)
+            && self.units[ti].hp > 0
     }
 
     fn member_action(&self, id: u32, ti: usize, open: bool) -> Option<MemberAction> {
@@ -280,11 +280,11 @@ mod tests {
         assert_eq!(accepted, [1, 2, 3]);
         assert_eq!(b.garrison_target_of(2), Some(4));
         assert_eq!(b.garrison_target_of(3), Some(4));
-        assert!(b.directed_structure_fire(0, 3));
+        assert!(b.directed_fire(0, 3));
         assert!(!b.hostile(SIDE_PLAYER, SIDE_NEUTRAL));
         b.tick_garrisons();
         assert_eq!(b.shelter_cargo_count(4), 2);
-        assert!(!b.directed_structure_fire(0, b.index_of(4).unwrap()));
+        assert!(!b.directed_fire(0, b.index_of(4).unwrap()));
     }
 
     #[test]
@@ -348,5 +348,33 @@ mod tests {
         assert!(matches!(b.agents[0].order, Order::Attack { target: 5 }));
         assert!(!matches!(b.agents[1].order, Order::Attack { .. }));
         assert!(b.order_group_target(vec![5], 1).is_empty());
+    }
+
+    #[test]
+    fn queued_object_resolves_each_member_and_preserves_followup_movement() {
+        let mut b = squad(2);
+        assert!(b.queue_group_target(&[1, 2, 3], 4));
+        assert_eq!(b.order_move(&[1], 7, 7, true), 1);
+        assert_eq!(b.garrison_target_of(2), None);
+        assert!(!b.directed_fire(0, 3));
+        b.tick_order_queues();
+        assert_eq!(b.garrison_target_of(2), Some(4));
+        assert_eq!(b.garrison_target_of(3), Some(4));
+        assert!(b.directed_fire(0, 3));
+        assert_eq!(b.unit_order_depth(1), 1);
+        assert_eq!(b.unit_order_depth(2), 0);
+    }
+
+    #[test]
+    fn queued_attack_rechecks_hostility_and_skips_a_lost_target() {
+        let mut b = squad(1);
+        assert!(b.queue_group_target(&[1], 5));
+        assert_eq!(b.order_move(&[1], 7, 7, true), 1);
+        b.units[4].side = SIDE_PLAYER;
+        b.tick_order_queues();
+        assert!(!matches!(b.agents[0].order, Order::Attack { .. }));
+        assert_eq!(b.unit_order_depth(1), 1);
+        b.tick_order_queues();
+        assert!(matches!(b.agents[0].order, Order::Move { .. }));
     }
 }

@@ -89,7 +89,7 @@ impl Battle {
             }
         }
         let origin = self.surface_position_at(ai).0;
-        let (x, y) = self.seek_hunt_cell(ai, ti, (origin, centre), radius.saturating_add(allowance), range, gun)?;
+        let (x, y) = self.seek_hunt_cell(ai, Some(ti), (origin, centre), radius.saturating_add(allowance), range, gun)?;
         Some((x.try_into().ok()?, y.try_into().ok()?))
     }
 
@@ -121,8 +121,27 @@ impl Battle {
             || self.same_island(a.x, a.y, self.unit_on_bridge(a.id), x, y, deck, a.id)
     }
 
+    pub(in crate::battle) fn seek_ground_firing_cell(
+        &mut self, ai: usize, target: [i32; 3], range: i32, gun: crate::battle::Ballistics,
+    ) -> Option<Cell> {
+        let a = self.units[ai];
+        if let Some((x, y)) = self.agents[ai].firing_goal {
+            let p = (i32::from(x), i32::from(y));
+            if p != (a.x, a.y) && self.hunt_cell_open(ai, p)
+                && self.hunt_firing_cell(ai, None, target, p, range, gun)
+            {
+                return Some(p);
+            }
+        }
+        let origin = self.surface_position_at(ai).0;
+        let radius = if range >= 512 { range - 128 } else { range };
+        let next = self.seek_hunt_cell(ai, None, (origin, target), radius, range, gun);
+        self.agents[ai].firing_goal = next.and_then(|(x,y)| Some((x.try_into().ok()?, y.try_into().ok()?)));
+        next
+    }
+
     fn seek_hunt_cell(
-        &mut self, ai: usize, ti: usize, ray: ([i32; 3], [i32; 3]), radius: i32, range: i32,
+        &mut self, ai: usize, ti: Option<usize>, ray: ([i32; 3], [i32; 3]), radius: i32, range: i32,
         gun: crate::battle::Ballistics,
     ) -> Option<Cell> {
         let ([ax, ay, _], [cx, cy, _]) = ray;
@@ -141,7 +160,7 @@ impl Battle {
                 for heading in [direction.wrapping_add(angle), direction.wrapping_sub(angle)] {
                     let (dx, dy) = steering::displacement(heading, radius);
                     let candidate = cell_at(cx + dx, cy + dy);
-                    if self.hunt_firing_cell(ai, ti, candidate, range, gun) {
+                    if self.hunt_firing_cell(ai, ti, ray.1, candidate, range, gun) {
                         fallback = candidate;
                         if self.hunt_cell_open(ai, candidate) {
                             return Some(candidate);
@@ -149,7 +168,7 @@ impl Battle {
                         for (nx, ny) in NEIGHBORS {
                             let point = (candidate.0 + nx, candidate.1 + ny);
                             if self.hunt_cell_open(ai, point)
-                                && self.hunt_firing_cell(ai, ti, point, range, gun)
+                                && self.hunt_firing_cell(ai, ti, ray.1, point, range, gun)
                             {
                                 return Some(point);
                             }
@@ -164,9 +183,14 @@ impl Battle {
     }
 
     fn hunt_firing_cell(
-        &self, ai: usize, ti: usize, point: Cell, range: i32, gun: crate::battle::Ballistics,
+        &self, ai: usize, ti: Option<usize>, target: [i32; 3], point: Cell, range: i32, gun: crate::battle::Ballistics,
     ) -> bool {
         let Some((origin, deck)) = self.hunt_surface(ai, point) else { return false };
+        let Some(ti) = ti else {
+            return Self::cell_reach_from(origin, target).allows(range, gun.minimum_256, gun.style == 1)
+                && (!(gun.subject_to_cliffs || gun.subject_to_walls)
+                    || self.clear_to_cell(point.0, point.1, deck, cell_at(target[0], target[1]), gun));
+        };
         self.vehicle_reach_from(ai, ti, origin).allows(range, gun.minimum_256, gun.style == 1)
             && (!(gun.subject_to_cliffs || gun.subject_to_walls)
                 || self.clear_from(point.0, point.1, deck, ti, gun))
@@ -345,7 +369,7 @@ mod tests {
             b.tick = tick;
             let before = b.scenario_rng.clone();
             let ray = ([x - 128, y - 128, 0], centre);
-            assert_eq!(b.seek_hunt_cell(1, 2, ray, 768, 256, shell), Some(goal), "tick {tick}");
+            assert_eq!(b.seek_hunt_cell(1, Some(2), ray, 768, 256, shell), Some(goal), "tick {tick}");
             assert_eq!(b.scenario_rng, before);
         }
     }

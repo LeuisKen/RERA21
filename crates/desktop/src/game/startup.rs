@@ -12,7 +12,7 @@ use crate::input::Input;
 use crate::library::Library;
 use crate::menu::loading::LoadingScreen;
 use crate::motion::Motion;
-use crate::scenario::{self, LoadedScenario};
+use crate::scenario::{self, ClientRules, LoadedScenario};
 use crate::terrain::Terrain;
 use rera21_assets::ini::Ini;
 use rera21_match::battle::{BattleResponse, BattleSession};
@@ -53,6 +53,7 @@ pub(super) enum Step {
 
 /// Partial battle assets accumulated across async stages.
 pub(super) struct Parts {
+    pub home: Option<u32>,
     pub land: Terrain,
     pub session: BattleSession,
     pub state: BattleResponse,
@@ -81,8 +82,9 @@ pub(super) struct Startup {
     pub percent: u8,
     pub step: Step,
     last_ui: Option<Instant>,
+    home: Option<u32>,
     map_ini: Option<Ini>,
-    hud_rules: Option<Ini>,
+    hud_rules: Option<ClientRules>,
     land: Option<Terrain>,
     session: Option<BattleSession>,
     state: Option<BattleResponse>,
@@ -104,6 +106,7 @@ impl Startup {
             percent: initial_percent(campaign),
             step: Step::ShowStart,
             last_ui: None,
+            home: None,
             map_ini: None,
             hud_rules: None,
             land: None,
@@ -132,6 +135,7 @@ impl Startup {
     /// Finish async assembly into owned battle parts.
     pub(super) fn into_parts(self) -> Result<Parts, String> {
         Ok(Parts {
+            home: self.home,
             land: self
                 .land
                 .ok_or_else(|| "startup missing land".to_string())?,
@@ -207,9 +211,10 @@ pub(super) fn load_art_hud(
     state: &BattleResponse,
     session: &BattleSession,
     map: &Ini,
-    hud_rules: Ini,
+    client: ClientRules,
     initial_facings: HashMap<u32, u8>,
 ) -> ArtHudBundle {
+    let ClientRules { hud: hud_rules, front_types } = client;
     let mut art = Art::new(lib, &cfg.profile, &land.map.theater, hud_rules.clone());
     art.pips.apply_passenger_map(map);
     art.configure_particle_detail(map);
@@ -224,6 +229,7 @@ pub(super) fn load_art_hud(
     let mut motion = Motion::with_initial_facings(initial_facings);
     motion.update_with_session(state, session);
     let mut input = Input::default();
+    input.front_types = front_types;
     let mut hud = Hud::default();
     // Sidebar chrome / cameo sort follow the opening local faction (same as mount_side).
     hud.set_side(cfg.faction);
@@ -253,6 +259,18 @@ pub(super) fn load_art_hud(
     }
 }
 
+/// A scenario can start away from the construction yard. Multiplayer maps
+/// share the waypoint table, but their view belongs to the local seat.
+fn home_waypoint(campaign: bool, map: &Ini) -> Option<u32> {
+    if !campaign {
+        return None;
+    }
+    match map.get("Basic", "HomeCell") {
+        Some(value) => value.trim().parse().ok(),
+        None => Some(98),
+    }
+}
+
 /// Run every stage synchronously (`--direct`).
 pub(super) fn prepare_sync(lib: &mut Library, cfg: &Config) -> Result<Parts, String> {
     mount_side(lib, cfg.faction)?;
@@ -267,6 +285,7 @@ pub(super) fn prepare_sync(lib: &mut Library, cfg: &Config) -> Result<Parts, Str
         bar,
     } = load_art_hud(lib, cfg, &land, &state, &session, &map_ini, hud_rules, initial_facings);
     Ok(Parts {
+        home: home_waypoint(cfg.campaign, &map_ini),
         land,
         session,
         state,
@@ -316,6 +335,7 @@ pub(super) fn advance(
         }
         Step::Scenario => {
             let (land, session, state, map_ini, hud_rules, initial_facings) = load_scenario(lib, cfg)?;
+            startup.home = home_waypoint(cfg.campaign, &map_ini);
             startup.land = Some(land);
             startup.session = Some(session);
             startup.state = Some(state);
@@ -386,6 +406,14 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn campaign_home_references_a_waypoint_and_skirmish_uses_its_seat() {
+        let ini = Ini::parse(b"[Basic]\nHomeCell=15\n").unwrap();
+        assert_eq!(home_waypoint(true, &ini), Some(15));
+        assert_eq!(home_waypoint(false, &ini), None);
+        assert_eq!(home_waypoint(true, &Ini::default()), Some(98));
+    }
 
     #[test]
     fn initial_percent_skirmish_zero_campaign_three() {

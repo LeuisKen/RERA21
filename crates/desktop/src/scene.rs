@@ -4,6 +4,7 @@
 
 mod beams;
 mod door;
+mod groups;
 mod hazards;
 
 use std::borrow::Cow;
@@ -287,14 +288,17 @@ fn selection_index(ids: &[u32]) -> Cow<'_, [u32]> {
 struct UnitMarkers<'a> {
     order: Vec<(&'a Pose, &'a UnitDto)>,
     selected: Cow<'a, [u32]>,
+    groups: Vec<Option<u8>>,
     inspected: Option<u32>,
     hover: Option<u32>,
 }
 
 impl UnitMarkers<'_> {
-    fn selected_or_inspected(&self, id: u32) -> bool {
-        self.selected.binary_search(&id).is_ok()
-            || (self.selected.is_empty() && self.inspected == Some(id))
+    fn selection(&self, id: u32) -> (bool, Option<u8>) {
+        match self.selected.binary_search(&id) {
+            Ok(index) => (true, self.groups.get(index).copied().flatten()),
+            Err(_) => (self.selected.is_empty() && self.inspected == Some(id), None),
+        }
     }
 }
 
@@ -371,9 +375,11 @@ fn draw_units<'a>(
 
     // Rear selection edges belong behind the building. The same predicate
     // also drives the visible front edges and the health strip in pass 2.
+    let selected = selection_index(&input.selected);
     let mut markers = UnitMarkers {
         order,
-        selected: selection_index(&input.selected),
+        groups: groups::selected_slots(&selected, &input.groups),
+        selected,
         inspected: input.inspected,
         hover: None,
     };
@@ -434,7 +440,7 @@ fn draw_units<'a>(
         let type_id = unit_type_id_ref(unit);
         let mut drew = false;
         if unit.kind == KIND_BASE {
-            if markers.selected_or_inspected(unit.id) {
+            if markers.selection(unit.id).0 {
                 let shape = art.building_shape(type_id);
                 art.pips.draw_building_rear(c, (pose.x, pose.y), shape);
             }
@@ -569,8 +575,9 @@ fn finish_world(
     if markers.selected.is_empty() && markers.inspected.is_none() && markers.hover.is_none() {
         return;
     }
+    let mut badges = groups::Badges::default();
     for &(pose, unit) in &markers.order {
-        let selected = markers.selected_or_inspected(unit.id);
+        let (selected, slot) = markers.selection(unit.id);
         if !should_show_pips(selected, markers.hover, unit.id) {
             continue;
         }
@@ -583,8 +590,12 @@ fn finish_world(
                 art.pips.draw_garrison(c, (pose.x, pose.y), shape, unit, cargo, session);
             }
         } else {
-            art.pips
-                .draw_unit(c, (pose.x, pose.y), unit.kind, unit_type_id_ref(unit), health, selected);
+            let badge = slot
+                .filter(|_| unit.side == SIDE_PLAYER && !unit.sortie)
+                .and_then(|number| badges.image(number, art.group_color(session, unit)?));
+            art.pips.draw_unit(
+                c, (pose.x, pose.y), unit.kind, unit_type_id_ref(unit), health, selected, badge,
+            );
             if let (KIND_VEHICLE, Some(session)) = (unit.kind, session) {
                 art.pips.draw_capacity(c, (pose.x, pose.y), unit, cargo, session);
             }
@@ -862,7 +873,9 @@ fn infantry_windup(
     let stage = session.infantry_fire_stage(unit.id);
     let motion = if stage.is_none() { session.flight_infantry_pose(unit.id) } else { None };
     if stage.is_none() && motion.is_none() {
-        return None;
+        if unit.stride>0 || unit.air_height>0 {return None;}
+        let age=session.cheer_age(unit.id)?;
+        return art.infantry_cheer_frame(lib,unit_type_id_ref(unit),fallback,age);
     }
     let facing = session.body_yaw32(unit.id)
         .map(flying_infantry_facing)
@@ -2237,6 +2250,7 @@ mod tests {
         let mut markers = UnitMarkers {
             order,
             selected: Cow::Borrowed(&[3]),
+            groups: Vec::new(),
             inspected: None,
             hover: Some(2),
         };

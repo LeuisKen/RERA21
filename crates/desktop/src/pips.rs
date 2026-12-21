@@ -134,6 +134,7 @@ impl Pips {
     ///
     /// Hover (`selected == false`) draws fill only. Selected blits the real `pipbrd.shp`
     /// frame (transparent / shaded rim) — never a solid white outline over that art.
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_unit(
         &self,
         c: &mut Canvas,
@@ -142,6 +143,7 @@ impl Pips {
         type_id: &str,
         health: (i32, i32),
         selected: bool,
+        badge: Option<&Image>,
     ) {
         let (hp, max_hp) = health;
         if hp <= 0 {
@@ -166,6 +168,18 @@ impl Pips {
         if selected {
             let origin = (at.0.saturating_add(border_x), baseline);
             blit_centered_crop(c, brd, origin, self.border_size.0, self.border_size.1);
+            if let Some(badge) = badge {
+                // Infantry labels sit beside the strip. Wider vehicle bars
+                // keep the label below their left edge.
+                let left = origin.0 + brd.x - self.border_size.0 / 2;
+                let top = origin.1 + brd.y - self.border_size.1 / 2;
+                let (x, y) = if infantry {
+                    (left - badge.w as i32, top)
+                } else {
+                    (left, top + brd.img.h as i32)
+                };
+                c.blit(badge, x, y);
+            }
         }
 
         let pip_w = self
@@ -250,6 +264,11 @@ impl Pips {
                 blit_centered_crop(c, sp, base, self.sheet_w, self.sheet_h);
             }
         }
+    }
+
+    pub(crate) fn health_band(&self,hp:i32,max:i32)->u8 {
+        let ratio=f64::from(hp)/f64::from(max.max(1));
+        if ratio>self.yellow {2} else if ratio>self.red {1} else {0}
     }
 
     fn unit_pip_for(&self, ratio: f64) -> Option<&Crop> {
@@ -688,8 +707,8 @@ mod tests {
         let clear = [7, 8, 9, 255];
         c.clear(clear);
         let before = c.pixels.clone();
-        pips.draw_unit(&mut c, (200, 200), 1, "", (0, 240), true);
-        pips.draw_unit(&mut c, (200, 200), 0, "", (50, 100), false);
+        pips.draw_unit(&mut c, (200, 200), 1, "", (0, 240), true, None);
+        pips.draw_unit(&mut c, (200, 200), 0, "", (50, 100), false, None);
         assert_eq!(c.pixels, before);
     }
 
@@ -856,7 +875,7 @@ mod tests {
 
         let mut c = Canvas::new();
         c.clear([0, 0, 0, 255]);
-        pips.draw_unit(&mut c, (300, 300), 1, "", (240, 240), true);
+        pips.draw_unit(&mut c, (300, 300), 1, "", (240, 240), true, None);
         // On the shared 36x4 border sheet the vehicle anchor is (301, 274).
         let bx = 301 - 18;
         let by = 274 - 2;
@@ -869,7 +888,7 @@ mod tests {
         // Hover: fill only — no pipbrd rim pixels at the frame corner.
         let mut hover = Canvas::new();
         hover.clear([0, 0, 0, 255]);
-        pips.draw_unit(&mut hover, (300, 300), 0, "", (100, 100), false);
+        pips.draw_unit(&mut hover, (300, 300), 0, "", (100, 100), false, None);
         let ibx = 311 - 18;
         let iby = 275 - 2;
         assert_eq!(
@@ -885,12 +904,26 @@ mod tests {
         );
 
         // A type override shifts the whole strip, including the fill during hover.
-        pips.draw_unit(&mut hover, (100, 100), 0, "tAll", (100, 100), true);
+        pips.draw_unit(&mut hover, (100, 100), 0, "tAll", (100, 100), true, None);
         assert_eq!(sample(&hover, 93, 65), BRD_GREY);
         assert_eq!(sample(&hover, 94, 66), [0, 252, 0, 255]);
-        pips.draw_unit(&mut hover, (200, 100), 1, "SHORT", (240, 240), false);
+        pips.draw_unit(&mut hover, (200, 100), 1, "SHORT", (240, 240), false, None);
         assert_eq!(sample(&hover, 183, 81), [0, 0, 0, 255]);
         assert_eq!(sample(&hover, 184, 82), [0, 252, 0, 255]);
+
+        // Group numbers track the same type offsets as the bar.
+        let badge = Image::new(10, 13, [32, 96, 221, 255].repeat(10 * 13));
+        let blue = [32, 96, 221, 255];
+        pips.draw_unit(&mut hover, (100, 100), 0, "Tall", (100, 100), true, Some(&badge));
+        assert_eq!(sample(&hover, 83, 65), blue);
+        assert_eq!(sample(&hover, 92, 77), blue);
+        assert_eq!(sample(&hover, 93, 65), BRD_GREY);
+        pips.draw_unit(&mut hover, (200, 100), 1, "Short", (240, 240), false, Some(&badge));
+        assert_ne!(sample(&hover, 183, 85), blue);
+        pips.draw_unit(&mut hover, (200, 100), 1, "Short", (240, 240), true, Some(&badge));
+        assert_eq!(sample(&hover, 183, 84), BRD_GREY);
+        assert_eq!(sample(&hover, 183, 85), blue);
+        assert_eq!(sample(&hover, 192, 97), blue);
 
         // Building diagonal green pip near roof+(2,3) with crop offset.
         // Roof top for at.y=500, H=4: 500 - 15 - 60 = 425.
@@ -956,7 +989,7 @@ mod tests {
         let clear = [11, 22, 33, 255];
         c.clear(clear);
         let before = c.pixels.clone();
-        pips.draw_unit(&mut c, (100, 100), 1, "", (100, 100), true);
+        pips.draw_unit(&mut c, (100, 100), 1, "", (100, 100), true, None);
         // Building without art still may draw brackets when selected.
         pips.draw_building(&mut c, (100, 100), (1, 1, 0), (100, 100), false);
         assert_eq!(c.pixels, before);

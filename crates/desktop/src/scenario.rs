@@ -70,7 +70,13 @@ const FACTION_SKIRMISH: [FactionKit; 3] = [
     },
 ];
 
-/// Loaded session tuple: terrain, match session, start response, map INI, and
+/// Keep the selection policy fixed alongside the merged UI rules for this battle.
+pub struct ClientRules {
+    pub hud: Ini,
+    pub front_types: Vec<String>,
+}
+
+/// Loaded session tuple: terrain, match session, start response, map INI, client rules, and
 /// campaign initial facings (final unit id → map facing `0..255`). Non-campaign
 /// loads use an empty facing map.
 pub type LoadedScenario = (
@@ -78,7 +84,7 @@ pub type LoadedScenario = (
     BattleSession,
     BattleResponse,
     Ini,
-    Ini,
+    ClientRules,
     HashMap<u32, u8>,
 );
 
@@ -111,6 +117,7 @@ pub fn load(lib: &Library, cfg: &Config) -> Result<LoadedScenario, String> {
 
     let mut rules = load_rules_sections(lib, profile)?;
     let map_sections = ini_to_sections(&map_ini);
+    let front_types = selection_front_types(&rules, &map_sections);
     rules = apply_map_rules_overlay(rules, &map_sections);
     let cliff_back = section_field(Some(&rules), "General", "CliffBackImpassability")
         .and_then(|s| s.trim().parse::<u8>().ok()).unwrap_or_default();
@@ -309,7 +316,8 @@ pub fn load(lib: &Library, cfg: &Config) -> Result<LoadedScenario, String> {
         return Err("map mineral surfaces rejected".into());
     }
     // initial_facings returned for the desktop motion tracker (not re-seeded).
-    Ok((land, session, response, map_ini, hud_rules, initial_facings))
+    let client = ClientRules { hud: hud_rules, front_types };
+    Ok((land, session, response, map_ini, client, initial_facings))
 }
 
 /// Resolve the ground slots once, using the rules and art for this scenario.
@@ -946,6 +954,49 @@ fn merge_section_entries(target: &mut Vec<(String, String)>, overlay: &[(String,
             target.push((key.clone(), value.clone()));
         }
     }
+}
+
+/// Only types reloaded by the scenario can see damage from the earlier
+/// weapon pass. At that point the type can already change its weapon slot,
+/// but changes to damage in this scenario have not been applied yet.
+fn selection_front_types(base: &Sections, map: &Sections) -> Vec<String> {
+    fn field<'a>(entries: &'a [(String, String)], key: &str) -> Option<&'a str> {
+        entries.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, v)| v.trim())
+    }
+    fn first_slot<'a>(
+        previous: &'a [(String, String)], current: &'a [(String, String)],
+        weapon: Option<&'a str>,
+    ) -> Option<&'a str> {
+        let get = |key: &str| field(current, key).or_else(|| field(previous, key));
+        let positive = |key| get(key).and_then(|v| v.parse::<i32>().ok()).is_some_and(|n| n > 0);
+        if crate::art::flag_yes(get("ClearAllWeapons")) {
+            return None;
+        }
+        if positive("TurretCount") {
+            if !positive("WeaponCount") {
+                return weapon;
+            }
+            field(current, "Weapon1").or(weapon)
+        } else {
+            field(current, "Primary").or(weapon)
+        }
+    }
+
+    let mut front = Vec::new();
+    for (name, changes) in map {
+        let old = find_section_key(base, name).and_then(|key| base.get(key))
+            .map(Vec::as_slice).unwrap_or_default();
+        let first = first_slot(&[], old, None);
+        let Some(weapon) = first_slot(old, changes, first) else { continue };
+        if section_field(Some(base), weapon, "Damage")
+            .and_then(|v| v.trim().parse::<i32>().ok()).is_some_and(|n| n > 0)
+        {
+            front.push(name.to_ascii_uppercase());
+        }
+    }
+    front.sort_unstable();
+    front
 }
 
 /// Merge map INI onto base rules without pulling bulky script sections in.
@@ -2281,6 +2332,19 @@ mod tests {
             assert!(airport.needs_engineer);
             assert_eq!(airport.sight, sight);
         }
+    }
+
+    #[test]
+    fn selection_order_uses_the_current_slot_but_preceding_weapon_pass() {
+        let sections = |b: &[u8]| ini_to_sections(&Ini::parse(b).unwrap());
+        let base = sections(b"[Tank]\nPrimary=Gun\n[Scout]\nPrimary=Gun\n[Drone]\nPrimary=Gun\n\
+            [Engineer]\nPrimary=Repair\n[Plane]\nPrimary=Repair\n[Transport]\nTurretCount=2\n\
+            WeaponCount=2\nWeapon1=Gun\n[Gun]\nDamage=10\n[Repair]\nDamage=-8\n");
+        assert!(selection_front_types(&base, &Sections::new()).is_empty());
+        let map = sections(b"[tank]\nSight=10\n[Gun]\nDamage=0\n[Drone]\nClearAllWeapons=yes\n\
+            [Engineer]\nSight=5\n[Plane]\nPrimary=Gun\n[Transport]\nSight=6\n\
+            [NewTank]\nPrimary=NewGun\n[NewGun]\nDamage=40\n");
+        assert_eq!(selection_front_types(&base, &map), ["PLANE", "TANK", "TRANSPORT"]);
     }
 
     #[test]

@@ -9,6 +9,8 @@ mod campaign;
 #[cfg(not(target_arch = "wasm32"))]
 mod canvas;
 #[cfg(not(target_arch = "wasm32"))]
+mod commands;
+#[cfg(not(target_arch = "wasm32"))]
 mod config;
 #[cfg(not(target_arch = "wasm32"))]
 mod cursor;

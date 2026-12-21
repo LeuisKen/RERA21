@@ -762,6 +762,7 @@ impl Battle {
                                     self.repair_weapon(ui, ti).is_some()
                                 } else {
                                     self.hostile(self.units[ui].side, self.units[ti].side)
+                                        || self.directed_fire(ui, ti)
                                 } =>
                         {
                             if self.units[ui].kind == KIND_BASE {
@@ -788,6 +789,33 @@ impl Battle {
                         }
                         _ => rest,
                     },
+                    Order::AttackGround { x, y } => {
+                        let u = self.units[ui];
+                        let (dx, dy) = (x - u.x, y - u.y);
+                        if u.kind == KIND_BASE {
+                            let (w, h) = self.footprint(u.id).map_or((1, 1), |f| (f.w, f.h));
+                            let slots = &self.agents[ui].ballistics;
+                            let mount = if slots[0].mount.building { slots[0].mount } else { slots[1].mount };
+                            let center = (2 * dx + 1 - w, 2 * dy + 1 - h);
+                            if let Some(raw) = stationary_bearing(center, (0, 0), mount.aim_offset())
+                                && let Some(tur) = &mut self.agents[ui].turret
+                            {
+                                tur.track_mount(raw);
+                            }
+                            continue;
+                        }
+                        if parked {
+                            let sight = self.ground_weapon(ui, x, y)
+                                .filter(|(slot, _)| !turret.omni[usize::from(*slot)])
+                                .filter(|_| dx != 0 || dy != 0)
+                                .map(|_| super::projectiles::mount_bearing(-i64::from(dy), i64::from(dx)) as u16);
+                            if let Some(tur) = &mut self.agents[ui].turret {
+                                tur.track_from_rest(sight);
+                            }
+                            continue;
+                        }
+                        (dx != 0 || dy != 0).then(|| yaw32_from_delta(dx, dy))
+                    }
                     Order::Move { x, y } if self.is_ground_drive(ui) => {
                         // The turret follows a new move target immediately, even
                         // while the chassis must finish the committed track.
@@ -827,41 +855,49 @@ impl Battle {
             if body.drive.remaining != 0 || (body.scripted && body.turning) {
                 continue;
             }
-            let target = match self.agents[ui].order {
-                Order::Attack { target } | Order::Guard { target } | Order::Repair { target } => target,
-                _ => continue,
-            };
-            let Some(ti) = self.index_of(target) else {
-                continue;
-            };
-            let contact = matches!(self.agents[ui].order, Order::Attack { .. })
-                && self.charge_weapon_vs(ui, ti);
-            if self.units[ti].hp <= 0
-                || (!contact && !matches!(self.agents[ui].order, Order::Repair { .. })
-                    && !self.hostile(self.units[ui].side, self.units[ti].side))
-            {
-                continue;
-            }
-            let dist = super::chebyshev(
-                self.units[ui].x,
-                self.units[ui].y,
-                self.units[ti].x,
-                self.units[ti].y,
-            );
-            // A sapper at the footprint edge can be several cells from the anchor.
-            let in_reach = if contact {
-                self.ivan_in_range(ui, ti)
-            } else if matches!(self.agents[ui].order, Order::Repair { .. }) {
-                self.repair_weapon(ui, ti)
-                    .is_some_and(|(slot, gun)| self.repair_in_reach(ui, ti, slot, gun))
+            let (x, y) = if let Order::AttackGround { x, y } = self.agents[ui].order {
+                if !self.in_ground_range(ui, x, y) {
+                    continue;
+                }
+                (x, y)
             } else {
-                self.in_attack_range(ui, ti, dist)
+                let target = match self.agents[ui].order {
+                    Order::Attack { target } | Order::Guard { target } | Order::Repair { target } => target,
+                    _ => continue,
+                };
+                let Some(ti) = self.index_of(target) else {
+                    continue;
+                };
+                let contact = matches!(self.agents[ui].order, Order::Attack { .. })
+                    && self.charge_weapon_vs(ui, ti);
+                if self.units[ti].hp <= 0
+                    || (!contact && !matches!(self.agents[ui].order, Order::Repair { .. })
+                        && !self.hostile(self.units[ui].side, self.units[ti].side) && !self.directed_fire(ui, ti))
+                {
+                    continue;
+                }
+                let dist = super::chebyshev(
+                    self.units[ui].x,
+                    self.units[ui].y,
+                    self.units[ti].x,
+                    self.units[ti].y,
+                );
+                // A sapper at the footprint edge can be several cells from the anchor.
+                let in_reach = if contact {
+                    self.ivan_in_range(ui, ti)
+                } else if matches!(self.agents[ui].order, Order::Repair { .. }) {
+                    self.repair_weapon(ui, ti)
+                        .is_some_and(|(slot, gun)| self.repair_in_reach(ui, ti, slot, gun))
+                } else {
+                    self.in_attack_range(ui, ti, dist)
+                };
+                if !in_reach {
+                    continue;
+                }
+                (self.units[ti].x, self.units[ti].y)
             };
-            if !in_reach {
-                continue;
-            }
-            let dx = self.units[ti].x - self.units[ui].x;
-            let dy = self.units[ti].y - self.units[ui].y;
+            let dx = x - self.units[ui].x;
+            let dy = y - self.units[ui].y;
             if dx == 0 && dy == 0 {
                 continue;
             }
@@ -999,12 +1035,11 @@ impl Battle {
     /// Fire-aim gate for a selected engage pair. No turret / omni ⇒ allow.
     /// Building mounts use a wrapped bearing independent of projectile steering.
     pub(super) fn turret_may_fire(&self, ui: usize, ti: usize) -> bool {
-        let Some(tur) = self.agents[ui].turret else {
-            return true;
-        };
-        let Some((slot, _)) = self.tracked_weapon(ui, ti) else {
-            return true;
-        };
+        self.tracked_weapon(ui, ti).is_none_or(|(slot, _)| self.turret_slot_ready(ui, slot))
+    }
+
+    pub(super) fn turret_slot_ready(&self, ui: usize, slot: u8) -> bool {
+        let Some(tur) = self.agents[ui].turret else { return true };
         let slot = usize::from(slot.min(1));
         if let Some(aim) = tur.parked {
             let guided = tur.guided[slot];
@@ -1045,14 +1080,18 @@ impl Battle {
     /// Hull fire gate for units without a turret. Turret / unbound / omni ⇒ allow.
     /// Same plain-abs / ordinary gate as the non-guided turret path; judge before turn.
     pub(super) fn body_may_fire(&self, ui: usize, ti: usize) -> bool {
+        self.body_facing_cell(ui, self.units[ti].x, self.units[ti].y)
+    }
+
+    pub(super) fn body_facing_cell(&self, ui: usize, x: i32, y: i32) -> bool {
         if self.agents[ui].turret.is_some() {
             return true;
         }
         let Some(body) = self.agents[ui].body else {
             return true;
         };
-        let dx = self.units[ti].x - self.units[ui].x;
-        let dy = self.units[ti].y - self.units[ui].y;
+        let dx = x - self.units[ui].x;
+        let dy = y - self.units[ui].y;
         if dx == 0 && dy == 0 {
             return true;
         }

@@ -362,6 +362,10 @@ impl Missile {
 }
 
 impl Battle {
+    pub(in crate::battle) fn ground_aim_point(&self, x: i32, y: i32) -> [i32; 3] {
+        self.missile_target(None, x, y)
+    }
+
     pub(super) fn missile_target(&self, ti: Option<usize>, x: i32, y: i32) -> [i32; 3] {
         if let Some(i) = ti
             && self.agents[i].mobility != super::super::MOBILITY_FLY

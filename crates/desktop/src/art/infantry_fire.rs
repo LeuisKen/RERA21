@@ -19,6 +19,7 @@ struct Strip {
 pub(super) struct Sheet {
     tid: String,
     standing: Option<Strip>,
+    cheer: Option<Strip>,
     secondary: Option<Strip>,
     braced: Option<Strip>,
     wet: Option<Strip>,
@@ -57,6 +58,7 @@ impl Sheet {
         Self {
             tid: tid.to_owned(),
             standing: read("FireUp"),
+            cheer: read("Cheer"),
             secondary: read("SecondaryFire"),
             braced: read("DeployedFire").or_else(|| read("DeployFire")),
             wet: read("WetAttack"),
@@ -220,6 +222,16 @@ impl Art {
             TypeKind::Infantry { fire, .. } => Some(fire),
             _ => None,
         }
+    }
+
+    pub(crate) fn infantry_cheer_frame(
+        &mut self,lib:&Library,tid:&str,facing:u8,age:u32
+    )->Option<usize>{
+        let strip=self.infantry_fire_sheet(lib,tid)?.cheer?;
+        let face=strip.locked.map(shp_facing_to_map).unwrap_or(facing);
+        let seq=strip.seq;
+        let frame=(age/TICKS_PER_FRAME) as usize;
+        (frame<seq.frames).then(||sequence_frame(seq.start,seq.frames,seq.facing_mult,face,frame,0))
     }
 
     pub(crate) fn infantry_windup_frame(

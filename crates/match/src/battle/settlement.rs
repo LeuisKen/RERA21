@@ -33,12 +33,21 @@ struct SideLife {
     short: bool,
 }
 
+/// A decision is final, but its announcement still belongs to live simulation.
+struct Decision {
+    result: u8,
+    at: u32,
+    defeated: Vec<u8>,
+}
+
 /// Per-match skirmish settlement state (seat order + sticky defeats + lifecycle).
 pub(super) struct Settlement {
     seats: Vec<SkirmishSeat>,
     short_game: bool,
     defeated: [bool; SIDE_SLOTS],
     players: Players,
+    savour_ticks: u32,
+    decision: Option<Decision>,
 }
 
 impl Default for Settlement {
@@ -58,6 +67,8 @@ impl Settlement {
             short_game,
             defeated: [false; SIDE_SLOTS],
             players: Players::from_seats(&roster, false, true),
+            savour_ticks: 0,
+            decision: None,
         }
     }
 
@@ -74,6 +85,28 @@ impl Settlement {
         &mut self.players
     }
 
+    pub(super) fn set_savour_delay(&mut self, ticks: u32) {
+        self.savour_ticks = ticks;
+    }
+
+    pub(super) fn announcement(&self) -> Option<u8> {
+        self.decision.as_ref().map(|d| d.result)
+    }
+
+    pub(super) fn announced_defeats(&self) -> &[u8] {
+        self.decision.as_ref().map_or(&[], |d| d.defeated.as_slice())
+    }
+
+    /// Test the real turn counter after each complete step, including in a
+    /// fast-forward batch. Rendering and polling cannot shorten the delay.
+    pub(super) fn complete_if_due(&mut self, b: &mut Battle) {
+        if self.decision.as_ref().is_some_and(|d| {
+            b.tick_count().wrapping_sub(d.at) >= self.savour_ticks
+        }) {
+            self.finish(b);
+        }
+    }
+
     /// Called at the start of each logic step.
     /// Stalemate advances every tick; wipe scan runs on tick 0 / every 15 ticks
     /// (or immediately when stalemate force-defeat is armed).
@@ -84,6 +117,10 @@ impl Settlement {
         meta: &HashMap<u32, UnitMeta>,
     ) {
         if self.seats.is_empty() || !b.skirmish_configured() || b.winner().is_some() {
+            return;
+        }
+
+        if self.decision.is_some() {
             return;
         }
 
@@ -111,6 +148,7 @@ impl Settlement {
         // One forward pass: first life scan, then each seat once. After a wipe,
         // rescan only feeds later seats — never restart to rejudge earlier ones.
         let mut life = scan_life(b, rules, meta);
+        let mut defeated = Vec::new();
         let mut i = 0;
         while i < self.seats.len() {
             let side = self.seats[i].side;
@@ -128,18 +166,23 @@ impl Settlement {
                 ExitKind::Wipe
             };
             self.mark_defeated_kind(side, kind, b);
+            defeated.push(side);
             let neutrals = neutral_buildings_for(b, rules, meta, side);
             b.eliminate_skirmish_owner(side, &neutrals);
             life = scan_life(b, rules, meta);
         }
 
-        if !self.should_end(b) {
-            return;
+        if self.should_end(b) {
+            if self.savour_ticks == 0 {
+                self.finish(b);
+            } else {
+                self.decision = Some(Decision {
+                    result: self.end_result(b),
+                    at: b.tick_count(),
+                    defeated,
+                });
+            }
         }
-        let result = self.end_result(b);
-        // Score-page vs end-dialog presentation stay with the UI card; settlement
-        // only publishes the numeric finish code here.
-        b.finish_skirmish(result);
     }
 
     /// Resign entry for [`super::actions::ExternalActions::resign`].
@@ -167,7 +210,7 @@ impl Settlement {
             self.mark_defeated_kind(side, ExitKind::Resign, b);
         }
         if self.should_end(b) {
-            b.finish_skirmish(self.end_result(b));
+            self.finish(b);
         }
         true
     }
@@ -195,7 +238,7 @@ impl Settlement {
             self.mark_defeated_kind(side, ExitKind::Drop, b);
         }
         if self.should_end(b) {
-            b.finish_skirmish(self.end_result(b));
+            self.finish(b);
         }
         true
     }
@@ -218,7 +261,7 @@ impl Settlement {
         b.eliminate_skirmish_owner(side, &neutrals);
         self.sync_defeated_bit(side);
         if self.should_end(b) {
-            b.finish_skirmish(self.end_result(b));
+            self.finish(b);
         }
         true
     }
@@ -342,6 +385,18 @@ impl Settlement {
         }
         let neutrals = neutral_buildings_for(b, rules, meta, side);
         b.eliminate_skirmish_owner(side, &neutrals);
+    }
+
+    fn finish(&mut self, b: &mut Battle) {
+        self.collect_scores(b);
+        let result = self.decision.take().map_or_else(|| self.end_result(b), |d| d.result);
+        b.finish_skirmish(result);
+        for seat in &self.seats {
+            if !self.defeated(seat.side) {
+                let value = self.players.seat(seat.side).score;
+                self.players.add_score(seat.side, b.victory_bonus(value));
+            }
+        }
     }
 
     /// Local solo: player defeat ends immediately; also end when no living human
@@ -762,6 +817,25 @@ mod tests {
     }
 
     #[test]
+    fn announcing_multiple_eliminations_does_not_consume_the_life_ledger() {
+        let seats = [seat(0, 0, 0), seat(4, 0, 2), seat(1, 0, 2)];
+        let units = vec![
+            u(1, 0, KIND_INFANTRY, 0, 0, default_hp(KIND_INFANTRY)),
+            u(2, 1, KIND_INFANTRY, 4, 0, 0),
+            u(4, 4, KIND_INFANTRY, 8, 0, 0),
+        ];
+        let mut b = managed(units, &[(0, 0), (1, 0), (4, 0)]);
+        let mut s = Settlement::new(&seats, false);
+        s.set_savour_delay(90);
+        let rules = settle_rules();
+        let m = meta(&[(1, "E1"), (2, "E1"), (4, "E1")]);
+        s.check(&mut b, Some(&rules), &m);
+        assert_eq!(s.announced_defeats(), &[4, 1]);
+        let events = s.players_mut().drain_events();
+        assert_eq!(events.iter().filter(|e| matches!(e, LifeEvent::Defeated { .. })).count(), 2);
+    }
+
+    #[test]
     fn simultaneous_wipe_yields_loss_result() {
         let rules = settle_rules();
         let units = vec![
@@ -775,6 +849,35 @@ mod tests {
         s.check(&mut b, Some(&rules), &m);
         assert!(s.defeated(0) && s.defeated(1));
         assert_eq!(b.winner(), Some(1), "no living ally → result 1");
+    }
+
+    #[test]
+    fn the_outcome_is_announced_once_and_simulation_continues_for_the_rule_delay() {
+        let rules = settle_rules();
+        let m = meta(&[(1, "E1"), (2, "E1")]);
+        let seats = [seat(0, 0, 0), seat(1, 0, 2)];
+        for result in [0u8, 1u8] {
+            let units = vec![
+                u(1, 0, KIND_INFANTRY, 0, 0, if result == 0 { 100 } else { 0 }),
+                u(2, 1, KIND_INFANTRY, 8, 0, if result == 1 { 100 } else { 0 }),
+            ];
+            let mut b = managed(units, &[(0, 0), (1, 0)]);
+            let mut s = Settlement::new(&seats, false);
+            s.set_savour_delay(90);
+            s.check(&mut b, Some(&rules), &m);
+            for step in 0..90 {
+                assert_eq!(s.announcement(), Some(result));
+                assert_eq!(b.tick_count(), step);
+                assert_eq!(b.winner(), None);
+                s.check(&mut b, Some(&rules), &m);
+                s.complete_if_due(&mut b);
+                b.tick();
+                s.complete_if_due(&mut b);
+            }
+            assert_eq!(s.announcement(), None);
+            assert_eq!(b.tick_count(), 90);
+            assert_eq!(b.winner(), Some(result));
+        }
     }
 
     #[test]

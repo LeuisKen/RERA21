@@ -2202,6 +2202,7 @@ impl Harvest {
         if dumping.is_some_and(|due| tick < due) {
             return 0;
         }
+        let stored = miner.loads;
         let mut amount=self.docks.settle_purifiers(rules,side,raw);
         miner.take_bail(kind,raw);
         if exact {
@@ -2214,6 +2215,7 @@ impl Harvest {
                 miner.take_bail(next,credits);
             }
         }
+        b.score_harvest(side, stored.saturating_sub(miner.loads));
         if !exact && miner.ore_loads==0 && miner.gem_loads==0 {
             miner.clear_cargo();
             miner.last_gather_tick = None;

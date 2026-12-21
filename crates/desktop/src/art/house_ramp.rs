@@ -85,6 +85,13 @@ impl Art {
         self.owner_for_slot(unit.side, slot)
     }
 
+    /// Selection labels use the same unlit highlight as the owning house.
+    pub(crate) fn group_color(&self, session: Option<&BattleSession>, unit: &UnitDto) -> Option<[u8; 4]> {
+        let paint = self.unit_owner(session, unit).paint(self);
+        let [r, g, b] = self.house_palettes.get(paint.0)?.colors[16];
+        Some([r, g, b, 255])
+    }
+
     pub(crate) fn campaign_dot(&self, session: &BattleSession, unit: &UnitDto) -> Option<[u8; 4]> {
         let paint = self.unit_owner(Some(session), unit).campaign?;
         let [r, g, b] = self.house_palettes.get(paint.0)?.colors[16];

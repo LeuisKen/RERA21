@@ -34,7 +34,7 @@ const HEADERS: &[(i32, &str)] = &[
     (544, "小隊"),
 ];
 
-const FLAG_FILES: &[&str] = &[
+pub(crate) const FLAG_FILES: &[&str] = &[
     "usai.pcx", "frai.pcx", "geri.pcx", "gbri.pcx", "rusi.pcx", "lati.pcx", "djbi.pcx", "arbi.pcx",
     "japi.pcx", "yrii.pcx", "rani.pcx",
 ];
@@ -102,7 +102,7 @@ const HEADER_SIZE: u32 = 14;
 const DROP_ITEM_H: i32 = 18;
 
 /// Classic skirmish palette; index 0 is the human default blue.
-const COLORS: [[u8; 4]; 8] = [
+pub(super) const COLORS: [[u8; 4]; 8] = [
     [40, 100, 255, 255],
     [220, 40, 40, 255],
     [40, 200, 60, 255],
@@ -1035,7 +1035,7 @@ fn find_start_owner(cfg: &Config, start: u8, except: usize, n: usize) -> Option<
     None
 }
 
-fn load_pcx(lib: &Library, name: &str) -> Option<Image> {
+pub(crate) fn load_pcx(lib: &Library, name: &str) -> Option<Image> {
     if !lib.has(name) {
         return None;
     }

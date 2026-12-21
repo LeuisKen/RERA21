@@ -88,11 +88,17 @@ impl Battle {
     }
 
     pub(in crate::battle) fn clear_from(&self, ax: i32, ay: i32, deck: bool, ti: usize, gun: Ballistics) -> bool {
+        let t = self.units[ti];
+        self.clear_to_cell(ax, ay, deck, (t.x, t.y), gun)
+    }
+
+    pub(in crate::battle) fn clear_to_cell(
+        &self, ax: i32, ay: i32, deck: bool, (tx, ty): (i32, i32), gun: Ballistics,
+    ) -> bool {
         let Some(grid) = self.terrain_grid() else {
             return true;
         };
-        let t = self.units[ti];
-        let steps = (t.x - ax).abs().max((t.y - ay).abs());
+        let steps = (tx - ax).abs().max((ty - ay).abs());
         if steps < 2 {
             return true;
         }
@@ -101,12 +107,12 @@ impl Battle {
         };
         let source = origin.height(deck);
         let walls =
-            gun.subject_to_walls && grid.get(t.x, t.y).is_some_and(|cell| cell.z >= origin.z);
+            gun.subject_to_walls && grid.get(tx, ty).is_some_and(|cell| cell.z >= origin.z);
         let mut last = source;
         // Walk centre to centre in integer subcell coordinates. Truncating
         // after each *cell* instead would bias diagonal rays toward the firer.
-        let dx = (t.x - ax) * 256 / steps;
-        let dy = (t.y - ay) * 256 / steps;
+        let dx = (tx - ax) * 256 / steps;
+        let dy = (ty - ay) * 256 / steps;
         for i in 1..steps {
             let x = ax + (128 + i * dx).div_euclid(256);
             let y = ay + (128 + i * dy).div_euclid(256);
