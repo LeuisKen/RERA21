@@ -1,30 +1,90 @@
-# RERA21 · Open-source Rust RTS engine
+# RERA21 · Rust RTS engine for Red Alert 2 and Yuri’s Revenge
 
-<img width="714" height="128" alt="image" src="https://github.com/user-attachments/assets/c200bcb8-9281-4db8-915a-97fcc2419bee" />
+<img width="536" alt="RERA21 · Open-source real-time strategy engine" src="https://github.com/user-attachments/assets/c200bcb8-9281-4db8-915a-97fcc2419bee">
 
-**English** · [简体中文](README.zh-CN.md) · [MIT license](LICENSE) · [Open an issue](https://github.com/ra2web/rera21/issues/new) · [Submit a pull request](https://github.com/ra2web/rera21/compare)
+**English** · [简体中文](README.zh-CN.md) · [Run on macOS](#run-on-macos) · [MIT license](LICENSE) · [Report an issue](https://github.com/ra2web/RERA21/issues/new) · [Submit a PR](https://github.com/ra2web/RERA21/compare)
 
-**RERA21 is an MIT-licensed real-time strategy (RTS) game engine that RA2WEB is building in Rust for native platforms and the web.** Our benchmarks are *Command & Conquer: Red Alert 2* (RA2) and *Red Alert 2: Yuri’s Revenge* (YR). We want orders to feel responsive, large battles to run smoothly, and every player to see the same outcome.
+**RERA21 is an independent, open-source real-time strategy (RTS) engine written in Rust by RA2WEB.** It supports game profiles for *Command & Conquer: Red Alert 2* (RA2) and *Yuri’s Revenge* (YR). The engine code is MIT-licensed.
 
-[中文简介](README.zh-CN.md) · RERA21 是 RA2WEB 用 Rust 开发的开源即时战略游戏引擎，采用 MIT 许可证，以《红警2》和《红警2：尤里的复仇》为体验标杆。
+**Can I play it today?** The native macOS client runs skirmishes with game files you own or have permission to use. Campaign support is in progress. The WebAssembly (Wasm) adapter lets platforms test match setup. Live multiplayer is still in development.
 
-2026.12.19 开发中截图
-<img width="2034" height="1532" alt="image" src="https://github.com/user-attachments/assets/5b7ddf0a-3bc6-4999-969a-2c8872b0358a" />
-<img width="1224" height="910" alt="image" src="https://github.com/user-attachments/assets/6f8796df-9aad-47c2-910a-3de8cc65be9d" />
+[中文简介](README.zh-CN.md) · RERA21 是用 Rust 开发的《红色警戒2》（红警2）与《尤里的复仇》开源即时战略引擎。macOS 客户端已可试玩遭遇战。
 
+## How to test tank movement in a clean-room exercise
 
+**Why does a tank look airborne on a slope?** Try this black-box test. Keep the map, camera, heading and move order fixed. Give the implementer only the steps, screenshots and expected behavior. After each change, replay the order and compare when the tracks meet the slope and when the barrel levels out.
 
-**Can I play it yet?** You can try skirmishes in the native macOS client with game files you own or have permission to use. Campaign support is in progress. Live multiplayer is unavailable.
+| Reference client | RERA21 before | RERA21 after |
+| :---: | :---: | :---: |
+| <img width="180" alt="Reference · Tank tracks follow the incline and the barrel points downhill" src=".github/screenshots/tank-slope-reference.png"> | <img width="180" alt="RERA21 before · The tank rises but its hull stays level" src=".github/screenshots/tank-slope-before.png"> | <img width="180" alt="RERA21 after · Tracks, turret and barrel tilt with the slope" src=".github/screenshots/tank-slope-after.png"> |
 
-## Can I build a commercial game with RERA21?
+The middle image shows the bug. The tank’s center rose but the hull stayed level. Now the [hull, turret and barrel share the terrain tilt](crates/desktop/src/art/incline.rs). Across 34 slope samples, mean absolute RGB error in a 50 × 50 pixel crop around the tank fell from **33.74 to 23.28**. That measures local appearance. Checking motion also requires consecutive frames.
 
-**Yes. You decide whether to publish your own source code.** We chose the permissive [MIT License](LICENSE) so you can build an open-source game, sell a proprietary RTS, or integrate the engine into a commercial multiplayer platform. Keep the copyright and permission notices in copies or substantial portions of the engine.
+This clean-room exercise uses only inputs and visible results.
 
-The [MIT License](https://opensource.org/license/mit) does not impose the source distribution requirements that [GPLv3](https://opensource.org/license/gpl-3.0#section6) places on covered software. Third-party code and assets retain their own terms. RERA21 is an independent project and includes no original Red Alert game assets.
+<details>
+<summary>Compare three more cases · vehicle rocking, bridge repair and wall occlusion</summary>
+
+| Reference client | RERA21 before | RERA21 after |
+| :---: | :---: | :---: |
+| <img width="194" alt="Reference · Battle Fortress lifts its front tracks on contact" src=".github/screenshots/vehicle-rock-reference.png"> | <img width="194" alt="RERA21 before · The hull stays flat during the crush" src=".github/screenshots/vehicle-rock-before.png"> | <img width="194" alt="RERA21 after · The front lifts as the tracks pass over the target" src=".github/screenshots/vehicle-rock-after.png"> |
+| <img width="194" alt="Reference · An engineer has restored the bridge deck" src=".github/screenshots/bridge-repair-reference.png"> | <img width="194" alt="RERA21 before · A gap remains visible even though vehicles can cross" src=".github/screenshots/bridge-repair-before.png"> | <img width="194" alt="RERA21 after · The deck and rails reconnect after repair" src=".github/screenshots/bridge-repair-after.png"> |
+| <img width="96" alt="Reference · A wall cap is visible in front of the barracks" src=".github/screenshots/wall-depth-reference.png"> | <img width="96" alt="RERA21 before · The foundation covers the wall cap" src=".github/screenshots/wall-depth-before.png"> | <img width="96" alt="RERA21 after · The post correctly hides part of the foundation" src=".github/screenshots/wall-depth-after.png"> |
+
+- **Vehicle rocking.** Align both runs at the first movement. Watch the Battle Fortress lift its front tracks on contact, then check when they settle in the following frames.
+- **Bridge repair.** A tank could drive across a visible gap. The [bridge deck and railings](crates/desktop/src/decor/bridges.rs) now reappear when the engineer restores the crossing.
+- **Wall occlusion.** Build a T-junction in front of the barracks. In a 22 × 12 pixel crop around the post cap, 210 pixels changed in the reference, 41 before the fix and 204 after it. We counted pixels where any RGB channel changed by more than 20 after placement. Move the wall behind the building to check the [reverse depth order](crates/desktop/src/canvas/depth.rs).
+
+</details>
+
+<details>
+<summary>Pixel measurements and a fixed-step capture command</summary>
+
+The three columns show a reference client and two RERA21 builds running the same scene. We aligned the slope crops by up to one pixel horizontally and two vertically. We matched frames by map position and elevation, excluding two spawn points that shifted to neighboring cells. Frame numbers can differ between clients.
+
+After [setting up the client](#run-on-macos), this example runs 120 steps with a fixed seed and saves a local screenshot. To reproduce a specific scene, also match the map, starting positions and input sequence.
+
+~~~sh
+mkdir -p artifacts
+printf '0 fixed-step\n' > artifacts/capture.txt
+./tools/desktop.sh --assets "/path/to/game" --profile yuri --direct --seed 42 \
+  --offscreen --frames 120 --script artifacts/capture.txt --snapshot artifacts/frame.png
+~~~
+
+</details>
+
+<details>
+<summary>View two full-size screenshots from an earlier build</summary>
+
+<a href="https://github.com/user-attachments/assets/5b7ddf0a-3bc6-4999-969a-2c8872b0358a"><img width="320" alt="RERA21 desktop development build 1" src="https://github.com/user-attachments/assets/5b7ddf0a-3bc6-4999-969a-2c8872b0358a"></a> <a href="https://github.com/user-attachments/assets/6f8796df-9aad-47c2-910a-3de8cc65be9d"><img width="320" alt="RERA21 desktop development build 2" src="https://github.com/user-attachments/assets/6f8796df-9aad-47c2-910a-3de8cc65be9d"></a>
+
+</details>
+
+## Run on macOS
+
+Install [Rust with rustup](https://rustup.rs/). From the repository root, replace `/path/to/game` with the absolute path to your game data directory. The first run builds the native client.
+
+~~~sh
+cargo fetch --locked
+./tools/desktop.sh --assets "/path/to/game" --profile yuri
+~~~
+
+| Game | Launch option | Required MIX archives |
+| --- | --- | --- |
+| Red Alert 2 | `--profile ra2` | `language.mix`, `ra2.mix`, `multi.mix` |
+| Yuri’s Revenge | `--profile yuri` | `langmd.mix`, `ra2md.mix`, `multimd.mix` |
+
+Add `--direct` to start a skirmish without the lobby. You can also set `RERA21_ASSETS` instead of passing `--assets`. Keep the rest of your game installation available for maps, art and audio. See the [game profiles](crates/profiles/src/classic.rs) and [asset loader](crates/desktop/src/library.rs).
+
+## Can I build a commercial RTS with RERA21?
+
+**Yes.** The [MIT License](LICENSE) lets you build open-source or proprietary games and integrate the engine into a commercial platform. Keep the copyright and permission notices in copies or substantial portions of the engine. You choose whether to publish your own source code.
+
+The game files are supplied separately. The screenshots illustrate behavior during testing. Third-party code and game content retain their own terms.
 
 ## How large are the battles we’re designing for?
 
-These are **three engineering targets**. We have yet to benchmark them individually or together.
+These **design targets** still need validation, both separately and together.
 
 | Workload | Target | How we’ll test it |
 | --- | --- | --- |
@@ -36,35 +96,25 @@ These are **three engineering targets**. We have yet to benchmark them individua
 
 The planned architecture gives one Rust simulation control of the match. Rendering and audio read snapshots. Pathfinding and AI can compute in parallel, then the simulation applies their decisions in a fixed order. A slower display or a different number of worker threads should leave the outcome unchanged.
 
-We’ll replay the same commands on native and Wasm builds and compare each tick. If two runs end with the same score but disagree halfway through, the [trace comparator](crates/trace/src/lib.rs) can pinpoint the first divergent frame.
+Our goal is to replay the same commands on native and Wasm builds and compare each tick. If two runs end with the same score but disagree halfway through, the [trace comparator](crates/trace/src/lib.rs) can pinpoint the first divergent frame.
 
 ## Can I use AI to contribute?
 
 **Yes. We actively encourage AI-assisted development and pull requests, including draft PRs.** Use your preferred coding agent to investigate a bug, write a failing test, improve documentation, or implement a feature.
 
-Stuck halfway through? [Open a draft PR](https://github.com/ra2web/rera21/compare) with what you tried, what you expected, and where it broke. **The maintainers will take responsibility for resolving blockers**, including integration issues and failing checks. A small reproducible example is enough to get started.
+Stuck halfway through? [Open a draft PR](https://github.com/ra2web/RERA21/compare) with what you tried, what you expected, and where it broke. **The maintainers will take responsibility for resolving blockers**, including integration issues and failing checks. A small reproducible example is enough to get started.
 
 ## Every contribution gets credit
 
 We credit **everyone who contributes**, including people who share the project, make videos, write tutorials, submit PRs, report bugs, provide useful references in issues, test builds, or translate documentation.
 
-Tell us the name or handle you want us to use in the PR or issue. If your contribution happened elsewhere, [send us a link or a short description](https://github.com/ra2web/rera21/issues/new?title=Contributor%20credit). We’ll include your name and what you contributed in the project credits. You can also choose to remain anonymous.
+Tell us the name or handle you want us to use in the PR or issue. If your contribution happened elsewhere, [send us a link or a short description](https://github.com/ra2web/RERA21/issues/new?title=Contributor%20credit). We’ll include your name and what you contributed in the project credits. You can also choose to remain anonymous.
 
-## Run the native client on macOS
-
-Install [rustup](https://rustup.rs/) and run the commands below from the project root. Replace the path in the last command with your game data directory. Commercial game assets are distributed separately.
-
-~~~sh
-cargo fetch --locked
-./tools/desktop.sh --help
-./tools/desktop.sh --assets "/path/to/game" --profile yuri
-~~~
-
-Use `--profile ra2` to select the other profile. Add `--direct` to skip the lobby. The first run compiles the client.
+## Developer tools and platform integration
 
 ### How do I check Rust changes quickly?
 
-The first command scans source files only. The second checks types and lints and can cache dependencies. The full suite in `./tools/check.sh` also requires Node.js 22 or newer.
+The first command scans Rust source without building. It returns a nonzero status on patterns that need review, including long numeric literals. The second command runs Clippy and may compile dependencies. The full suite in `./tools/check.sh` also requires Node.js 22 or newer.
 
 ~~~sh
 ./tools/check-desktop.sh --source-only
@@ -81,9 +131,9 @@ Run this command on a native machine with a GPU and open `artifacts/world/index.
 cargo run --locked -p rera21-render-wgpu --features preview --example world
 ```
 
-### How do I switch between RA2 and Yuri?
+### How does a platform select Red Alert 2 or Yuri’s Revenge?
 
-The [game catalog](crates/profiles/src/lib.rs) registers `ra2` and `yuri` with the same classic RTS module. A platform can discover profiles and select one per match using the v2 launch protocol. The v1 request keeps its existing event format and defaults to Yuri. Other game types can supply their own options and session data. The standalone launch interface validates requests and runs a synthetic probe. Online sessions are in development.
+The [classic RTS module](crates/profiles/src/classic.rs) defines `ra2` and `yuri` as separate profiles. A platform can discover profiles and select one per match using the v2 launch protocol. The v1 request keeps its existing event format and defaults to Yuri. Other game types can supply their own options and session data. The standalone launch interface validates requests and runs a synthetic probe. Online sessions are in development.
 
 ```sh
 cargo run --locked -p rera21-match -- --list-profiles

@@ -1,20 +1,88 @@
-# rera21 · 开源 Rust 即时战略游戏引擎
+# RERA21 · 开源 Rust RTS 引擎（红警2 / 尤里的复仇）
 
-[English](README.md) · **简体中文** · [MIT 许可证](LICENSE) · [提交 Issue](https://github.com/ra2web/rera21/issues/new) · [发起 PR](https://github.com/ra2web/rera21/compare)
+<img width="536" alt="RERA21 开源即时战略游戏引擎" src="https://github.com/user-attachments/assets/c200bcb8-9281-4db8-915a-97fcc2419bee">
 
-**rera21 是 RA2WEB 用 Rust 开发的开源即时战略（RTS）游戏引擎，采用 MIT 许可证，面向原生客户端和浏览器。** 我们以《红色警戒2》（红警2，RA2）和《红色警戒2：尤里的复仇》（YR）为体验标杆。我们的目标是让你在超大地图上同时调动多支部队时，操作依然跟手、画面保持流畅，所有玩家看到的战局始终一致。
+[English](README.md) · **简体中文** · [在 macOS 上试玩](#在-macos-上试玩) · [MIT 许可证](LICENSE) · [提交问题](https://github.com/ra2web/RERA21/issues/new) · [发起 PR](https://github.com/ra2web/RERA21/compare)
 
-**现在能玩吗？** macOS 原生客户端已可试玩遭遇战。请使用自己拥有或获准使用的游戏资源。战役支持仍在开发，线上对战尚未开放。
+**RERA21 是 RA2WEB 团队用 Rust 独立开发的开源即时战略（RTS）游戏引擎。** 引擎采用 MIT 许可证，支持《命令与征服：红色警戒2》（红警2，RA2）与《尤里的复仇》（Yuri’s Revenge，YR）两套游戏配置。
 
-## 可以用 rera21 做商业游戏吗？
+**现在能玩吗？** macOS 原生客户端已可试玩遭遇战。请使用你拥有或获准使用的游戏文件。战役和在线对战仍在开发。WebAssembly（Wasm）接口目前供对战平台测试开局参数和接入流程。
 
-**可以。自己的项目是否开源，由你决定。** 你可以用 rera21 开发开源游戏、发行闭源商业 RTS，也可以把它接入自己的对战平台。分发引擎副本或其中的重要部分时，保留[许可证](LICENSE)中的版权和许可声明即可。
+## 洁净室开发示例（clean-room） · 逐帧对比坦克上坡
 
-我们选择宽松的 [MIT 许可证](https://opensource.org/license/mit)，让你保留发行方式的选择权。[GPLv3 第 6 条](https://opensource.org/license/gpl-3.0#section6)对分发受其许可的二进制程序规定了提供相应源码的义务。MIT 不附带这项要求。第三方代码和素材仍适用各自的许可。rera21 是独立项目，仓库不包含《红色警戒》原版游戏素材。
+**坦克已经开到坡上，为什么看起来还悬在空中？** 在这项黑盒练习中，测试者固定地图、镜头、车辆朝向和移动指令，只把操作步骤、连续截图和预期表现交给实现者。实现者用 Rust 调整车辆姿态，重放同一组指令，逐帧检查履带何时贴上斜坡、炮管何时回到水平。
+
+| 参照客户端 | RERA21 修复前 | RERA21 修复后 |
+| :---: | :---: | :---: |
+| <img width="180" alt="参照画面 · 斜坡上，坦克履带贴着路面，炮管向下倾斜" src=".github/screenshots/tank-slope-reference.png"> | <img width="180" alt="RERA21 修复前 · 车身升高后仍保持水平" src=".github/screenshots/tank-slope-before.png"> | <img width="180" alt="RERA21 修复后 · 履带贴合斜坡，炮塔和炮管随车身倾斜" src=".github/screenshots/tank-slope-after.png"> |
+
+旧版只改变了车体中心的高度。现在[车身、炮塔和炮管共用坡面倾角](crates/desktop/src/art/incline.rs)。对照 34 组坡面样本，车身中心 50 × 50 像素区域内的 RGB 平均绝对误差从 **33.74 降至 23.28**。这个数值只反映局部画面，动作时机要看连续帧。
+
+这里的洁净室练习只依赖输入和可见结果。
+
+<details>
+<summary>展开另外三组实测图，查看碾压、修桥和围墙遮挡</summary>
+
+| 参照客户端 | RERA21 修复前 | RERA21 修复后 |
+| :---: | :---: | :---: |
+| <img width="194" alt="参照画面 · 战斗要塞碾压时前端抬起" src=".github/screenshots/vehicle-rock-reference.png"> | <img width="194" alt="RERA21 修复前 · 碾压时车身保持水平" src=".github/screenshots/vehicle-rock-before.png"> | <img width="194" alt="RERA21 修复后 · 履带接触目标后前端抬起" src=".github/screenshots/vehicle-rock-after.png"> |
+| <img width="194" alt="参照画面 · 工程师修桥后路面连续" src=".github/screenshots/bridge-repair-reference.png"> | <img width="194" alt="RERA21 修复前 · 桥已可通行，桥面仍有缺口" src=".github/screenshots/bridge-repair-before.png"> | <img width="194" alt="RERA21 修复后 · 修桥后桥面和护栏连通" src=".github/screenshots/bridge-repair-after.png"> |
+| <img width="96" alt="参照画面 · 兵营前的墙柱顶端完整可见" src=".github/screenshots/wall-depth-reference.png"> | <img width="96" alt="RERA21 修复前 · 兵营地基遮住了柱帽" src=".github/screenshots/wall-depth-before.png"> | <img width="96" alt="RERA21 修复后 · 墙柱正确挡住后面的地基" src=".github/screenshots/wall-depth-after.png"> |
+
+- **车辆碾压**　以首次移动为起点，观察战斗要塞前端在接触目标时是否抬起，再检查后续帧中车身何时落回地面。
+- **工程师修桥**　旧版的坦克能开过画面中的缺口。修复后，[桥面和护栏](crates/desktop/src/decor/bridges.rs)随可通行状态一起恢复。
+- **围墙遮挡**　在兵营前接出丁字墙。落墙前后，参照画面的柱帽处有 210 个像素发生变化。旧版只有 41 个，修复后为 204 个。统计区域为 22 × 12 像素，任一 RGB 通道变化超过 20 即计入。再把墙放到建筑后方，确认[深度判断](crates/desktop/src/canvas/depth.rs)在反方向也正确。
+
+</details>
+
+<details>
+<summary>查看像素测量方法和固定步进截图命令</summary>
+
+三列截图分别来自参照客户端、修复前和修复后的 RERA21，均为同一场景。坡面测试在水平方向最多移动 1 像素、垂直方向最多移动 2 像素来对齐画面。只统计两端出生点一致的样本，排除了两处被移到邻格的出生点。配对时按地图位置和高度选择画面，两端帧号可以不同。
+
+下面的命令以固定种子运行 120 步并保存一张本地图像。请先[安装运行环境](#在-macos-上试玩)。复查具体场景时，还要固定地图、初始位置和操作序列。
+
+~~~sh
+mkdir -p artifacts
+printf '0 fixed-step\n' > artifacts/capture.txt
+./tools/desktop.sh --assets "/path/to/game" --profile yuri --direct --seed 42 \
+  --offscreen --frames 120 --script artifacts/capture.txt --snapshot artifacts/frame.png
+~~~
+
+</details>
+
+<details>
+<summary>查看两张早期客户端全景截图</summary>
+
+<a href="https://github.com/user-attachments/assets/5b7ddf0a-3bc6-4999-969a-2c8872b0358a"><img width="320" alt="RERA21 开发版实机截图 1" src="https://github.com/user-attachments/assets/5b7ddf0a-3bc6-4999-969a-2c8872b0358a"></a> <a href="https://github.com/user-attachments/assets/6f8796df-9aad-47c2-910a-3de8cc65be9d"><img width="320" alt="RERA21 开发版实机截图 2" src="https://github.com/user-attachments/assets/6f8796df-9aad-47c2-910a-3de8cc65be9d"></a>
+
+</details>
+
+## 在 macOS 上试玩
+
+用 [rustup](https://rustup.rs/) 安装 Rust，在仓库根目录运行以下命令。将 `/path/to/game` 换成游戏资料目录的绝对路径。首次运行会编译原生客户端。
+
+~~~sh
+cargo fetch --locked
+./tools/desktop.sh --assets "/path/to/game" --profile yuri
+~~~
+
+| 游戏 | 启动参数 | 必需的 MIX 资源包 |
+| --- | --- | --- |
+| 红色警戒2 | `--profile ra2` | `language.mix`、`ra2.mix`、`multi.mix` |
+| 尤里的复仇 | `--profile yuri` | `langmd.mix`、`ra2md.mix`、`multimd.mix` |
+
+加上 `--direct` 可跳过大厅直接进入遭遇战。也可以设置 `RERA21_ASSETS` 环境变量来指定资源目录。请保留完整的游戏安装文件，以便读取地图、美术和音频。详见[游戏配置](crates/profiles/src/classic.rs)和[资源加载逻辑](crates/desktop/src/library.rs)。
+
+## 可以用 RERA21 做商业游戏吗？
+
+**可以。** 你可以用 RERA21 开发开源游戏、发行闭源商业 RTS，或接入自己的对战平台。分发引擎副本或其中的重要部分时，请保留 [MIT 许可证](LICENSE)中的版权和许可声明。自己的项目是否开源，由你决定。
+
+游戏文件由玩家另行提供。文中的截图用于展示测试结果，第三方代码和游戏内容仍适用各自的许可。
 
 ## 一局能有多少个 AI？地图能有多大？多少人能稳定联机？
 
-下面是 rera21 的**三项设计目标**。单项上限和三项叠加时的表现都还需要实测。
+下面是 RERA21 的**三项设计目标**。单项上限和三项叠加时的表现都还需要实测。
 
 | 场景 | 设计目标 | 如何验证 |
 | --- | --- | --- |
@@ -32,29 +100,19 @@
 
 **非常欢迎。我们鼓励用 AI 开发，也鼓励尽早提交 Pull Request（PR），包括还没做完的草稿。** 你可以用自己熟悉的 AI 编程助手排查问题、写一个能复现故障的测试、改进文档，或动手做一个新功能。
 
-做到一半卡住了，就[发起草稿 PR](https://github.com/ra2web/rera21/compare)，告诉我们你试过什么、预期发生什么、实际卡在哪里。**测试没通过、接口对不上、合并有冲突，项目组会负责跟进解决。** 哪怕你只找到一个稳定复现问题的方法，也值得提出来。
+做到一半卡住了，就[发起草稿 PR](https://github.com/ra2web/RERA21/compare)，告诉我们你试过什么、预期发生什么、实际卡在哪里。**测试没通过、接口对不上、合并有冲突，项目组会负责跟进解决。** 哪怕你只找到一个稳定复现问题的方法，也值得提出来。
 
 ## 每一份贡献都会署名
 
 **无论有没有代码提交，我们都会为贡献者署名。** 帮忙宣传、做视频、写教程、提交 PR、报告问题、在 Issue 里提供有价值的参考资料、参与测试或翻译文档，都算贡献。
 
-请在 PR 或 Issue 里留下你希望展示的名字或昵称。如果你在其他地方介绍了项目，可以[把链接或简短说明发给我们](https://github.com/ra2web/rera21/issues/new?title=贡献者署名)。我们会在项目致谢中写明你的名字和所做的贡献。希望匿名也可以告诉我们。
+请在 PR 或 Issue 里留下你希望展示的名字或昵称。如果你在其他地方介绍了项目，可以[把链接或简短说明发给我们](https://github.com/ra2web/RERA21/issues/new?title=贡献者署名)。我们会在项目致谢中写明你的名字和所做的贡献。希望匿名也可以告诉我们。
 
-## 在 macOS 上运行原生客户端
-
-安装 [rustup](https://rustup.rs/)，在仓库根目录执行以下命令。将最后一行的路径换成游戏资源所在的文件夹。仓库不包含商业游戏素材。
-
-~~~sh
-cargo fetch --locked
-./tools/desktop.sh --help
-./tools/desktop.sh --assets "/path/to/game" --profile yuri
-~~~
-
-可以将配置名换为 `ra2`，或添加 `--direct` 跳过大厅。首次启动会编译客户端。
+## 开发工具与对战平台接入
 
 ### 怎样快速检查 Rust 代码？
 
-第一条命令只扫描源码。第二条命令做类型和 lint 检查，可能生成依赖缓存。完整检查用 `./tools/check.sh`，需要 Node.js 22 或更新版本。
+第一条命令只扫描 Rust 源码，不触发编译。遇到较长的数字常量等需人工复核的写法时，脚本会以非零状态退出。第二条命令运行 Clippy，可能需要编译依赖。完整检查用 `./tools/check.sh`，需要 Node.js 22 或更新版本。
 
 ~~~sh
 ./tools/check-desktop.sh --source-only
@@ -71,9 +129,9 @@ cargo clippy --locked --offline --release --no-deps --all-targets -j1 -p rera21-
 cargo run --locked -p rera21-render-wgpu --features preview --example world
 ```
 
-### 如何切换 RA2 和尤里的复仇？
+### 对战平台如何切换红警2和尤里的复仇？
 
-[游戏注册表](crates/profiles/src/lib.rs)提供 `ra2` 和 `yuri` 两项配置，复用经典 RTS 模块。平台可先查询列表，再用 v2 的 profileId 按局选择。原有 v1 默认为 Yuri，返回格式不变。其他类型的游戏可以定义自己的启动选项和会话数据。独立启动接口可校验参数并运行合成探针，在线对局仍在开发。
+[经典 RTS 模块](crates/profiles/src/classic.rs)提供 `ra2` 和 `yuri` 两项配置。平台可先查询列表，再用 v2 的 profileId 按局选择。原有 v1 默认为 Yuri，返回格式不变。其他类型的游戏可以定义自己的启动选项和会话数据。独立启动接口可校验参数并运行合成探针，在线对局仍在开发。
 
 ```sh
 cargo run --locked -p rera21-match -- --list-profiles
