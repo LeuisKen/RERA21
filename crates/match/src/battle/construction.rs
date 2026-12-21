@@ -39,7 +39,11 @@ impl BattleSession {
         let control = self.rules.as_ref()
             .and_then(|rules| techno_for(&self.unit_meta, rules, id))
             .and_then(|building| building.construction);
-        Some(control.map_or(progress, |c| c.animation(progress.0, progress.1)))
+        let (elapsed, cycle) = control.map_or(progress, |c| c.animation(progress.0, progress.1));
+        if self.packing.iter().any(|order| order.id == id) {
+            return Some((cycle.saturating_sub(1).saturating_sub(elapsed), cycle));
+        }
+        Some((elapsed, cycle))
     }
 }
 

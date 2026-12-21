@@ -15,7 +15,7 @@ use std::collections::HashSet;
 
 use crate::commands::{Command, Team};
 use crate::motion::Pose;
-use crate::terrain::Terrain;
+use crate::terrain::{SurfaceCell, Terrain};
 use rera21_match::battle::{BattleResponse, BattleSession, Card, CargoDto, Request, UnitDto};
 
 /// A rendered empty pixel is a definite miss. Only a pointer position not
@@ -100,7 +100,7 @@ impl TargetAction {
             Self::Command(Request::DisarmCharge { .. }) => Icon::Disarm,
             Self::Sabotage | Self::Command(Request::Demolish { .. }) => Icon::Demolish,
             Self::Command(Request::EngineerRepair { .. } | Request::RepairTarget { .. }) => Icon::EngineerRepair,
-            Self::Command(Request::Unload { .. } | Request::Deploy { .. }) => Icon::Deploy,
+            Self::Command(Request::Unload { .. } | Request::Deploy { .. } | Request::SetPrimary { .. }) => Icon::Deploy,
             Self::Boarding | Self::Garrison | Self::Command(_) => Icon::Enter,
             Self::Group(icon) | Self::Blocked(icon) => *icon,
             Self::Select | Self::Inspect => Icon::Select,
@@ -282,7 +282,7 @@ impl Input {
         ctrl: bool,
         state: &BattleResponse,
         poses: &[Pose],
-        cell: Option<(i32, i32)>,
+        surface: Option<SurfaceCell>,
         session: &BattleSession,
         land: &Terrain,
         sprite_hit: Option<PaintedPick>,
@@ -294,7 +294,7 @@ impl Input {
             ctrl,
             state,
             poses,
-            cell,
+            surface,
             Some(session),
             Some(land),
             sprite_hit,
@@ -316,7 +316,7 @@ impl Input {
         poses: &[Pose],
         cell: Option<(i32, i32)>,
     ) -> Option<Request> {
-        self.finish(x, y, shift, ctrl, state, poses, cell, None, None, None, None)
+        self.finish(x, y, shift, ctrl, state, poses, cell.map(|xy| SurfaceCell { xy, lift: 0 }), None, None, None, None)
     }
 
     /// Test helper: optional session size + explicit feet predicate (no Terrain load).
@@ -341,7 +341,7 @@ impl Input {
             ctrl,
             state,
             poses,
-            cell,
+            cell.map(|xy| SurfaceCell { xy, lift: 0 }),
             session,
             None,
             None,
@@ -358,7 +358,7 @@ impl Input {
         ctrl: bool,
         state: &BattleResponse,
         poses: &[Pose],
-        cell: Option<(i32, i32)>,
+        surface: Option<SurfaceCell>,
         session: Option<&BattleSession>,
         land: Option<&Terrain>,
         sprite_hit: Option<PaintedPick>,
@@ -378,6 +378,7 @@ impl Input {
         else {
             return None;
         };
+        let cell = surface.map(|c| c.xy);
         let world = WorldView {
             units,
             poses,
@@ -405,7 +406,7 @@ impl Input {
         if end != (x, y) {
             return None;
         }
-        let pick = || world.pick(x, y, sprite_hit);
+        let pick = || world.pick(x, y, sprite_hit, surface);
 
         // Mode targeting consumes the click (no select / move).
         match &self.mode {
@@ -558,6 +559,13 @@ impl Input {
                 return TargetAction::Group(crate::cursor::Icon::Attack);
             }
             if ids == [t.id] {
+                if t.kind == KIND_BASE && let Some(promote) = session.primary_action(t.id) {
+                    return if promote {
+                        TargetAction::Command(Request::SetPrimary { id: t.id })
+                    } else {
+                        TargetAction::Blocked(crate::cursor::Icon::Arrow)
+                    };
+                }
                 if t.kind == KIND_VEHICLE && session.cutting_at(t.id, t.x, t.y) {
                     return TargetAction::Blocked(crate::cursor::Icon::Blocked);
                 }
@@ -911,8 +919,11 @@ impl Input {
         &self, cell: Option<(i32, i32)>, attack_move: bool, world: &WorldView<'_>,
     ) -> Option<Request> {
         let (x, y) = cell?;
-        if world.session.is_some() && !self.selection_has_mobile(world.units) {
-            return None;
+        if let Some(session) = world.session && !self.selection_has_mobile(world.units) {
+            let [id] = self.selected.as_slice() else { return None };
+            if attack_move { return None; }
+            session.building_ground(*id)?;
+            return Some(Request::Move { ids: vec![*id], x, y });
         }
         let ids = self.selected.clone();
         Some(if attack_move {
@@ -1133,7 +1144,7 @@ struct WorldView<'a> {
 }
 
 impl<'a> WorldView<'a> {
-    fn pick(&self, x: i32, y: i32, rendered: Option<PaintedPick>) -> Option<&'a UnitDto> {
+    fn pick(&self, x: i32, y: i32, rendered: Option<PaintedPick>, surface: Option<SurfaceCell>) -> Option<&'a UnitDto> {
         match rendered {
             Some(PaintedPick(id)) => id
                 .and_then(|id| unit_by_sorted_id(self.units, id))
@@ -1141,7 +1152,7 @@ impl<'a> WorldView<'a> {
                     u.hp > 0 && !u.sortie && feet_playable(u, self)
                         && !unit_is_passenger(self.cargo, u.id)
                 }),
-            None => hit_unit(x, y, self),
+            None => hit_unit(x, y, self, surface),
         }
     }
 }
@@ -1155,6 +1166,7 @@ pub(crate) fn press_target(
     session: &BattleSession,
     land: &Terrain,
     rendered: Option<PaintedPick>,
+    camera: (i32, i32),
 ) -> Option<u32> {
     let BattleResponse::State { units, cargo, deployed, catalog, .. } = state else {
         return None;
@@ -1170,7 +1182,13 @@ pub(crate) fn press_target(
         #[cfg(test)]
         feet_gate: None,
     };
-    world.pick(point.0, point.1, rendered).map(|u| u.id)
+    let surface = if rendered.is_none() {
+        let (wx, wy) = crate::game::screen_to_world(camera, point.0, point.1);
+        land.pointer_cell(wx, wy, session)
+    } else {
+        None
+    };
+    world.pick(point.0, point.1, rendered, surface).map(|u| u.id)
 }
 
 /// Select / box / hostile pick: require map feet inside playable when land is bound.
@@ -1201,11 +1219,11 @@ fn seat_side_for_row(row: usize) -> u8 {
     }
 }
 
-/// Test a half-open rectangle in map space. Screen rows refer to the
-/// baseline above the projected foot. Shared edges belong to just one cell.
+/// Test a half-open rectangle in map space. Poses and input already use
+/// the same camera origin. Shared edges belong to just one cell.
 fn footprint_hit(pose: &Pose, x: i32, y: i32, w: i32, h: i32) -> bool {
     let dx = i64::from(x) - i64::from(pose.x) - i64::from(pose.cell_offset.0);
-    let dy = i64::from(y) + 1 - i64::from(pose.y) - i64::from(pose.cell_offset.1);
+    let dy = i64::from(y) - i64::from(pose.y) - i64::from(pose.cell_offset.1);
     let row = 2 * dy + i64::from(HALF_W);
     let span = i64::from(2 * HALF_W);
     (0..span * i64::from(w.max(1))).contains(&(row + dx))
@@ -1214,22 +1232,23 @@ fn footprint_hit(pose: &Pose, x: i32, y: i32, w: i32, h: i32) -> bool {
 
 fn anchor_score((x, y): (i32, i32), px: i32, py: i32) -> Option<u32> {
     let dx = x.abs_diff(px);
-    let dy = (i64::from(y) - 1 - i64::from(py)).unsigned_abs();
+    let dy = y.abs_diff(py);
     if dx > HALF_W as u32 || dy > 20 {
         return None;
     }
-    Some(dx * dx + (dy * dy / 2) as u32)
+    Some(dx * dx + dy * dy / 2)
 }
 
 /// All body hits outrank all ground hits. The foot can be a long way
 /// from the opposite edge of its occupied cell, especially during a walk.
+#[cfg(test)]
 pub(crate) fn ground_hit(
     pose: &Pose,
     px: i32,
     py: i32,
     (w, h): (i32, i32),
 ) -> Option<u32> {
-    ground_hit_from(pose, (pose.x, pose.y), px, py, (w, h))
+    ground_hit_from(pose, (pose.x, pose.y), px, py, (w, h), None)
 }
 
 /// The last body drawn and the cell occupied when the pointer is sampled
@@ -1240,15 +1259,22 @@ pub(crate) fn ground_hit_from(
     px: i32,
     py: i32,
     (w, h): (i32, i32),
+    surface: Option<SurfaceCell>,
 ) -> Option<u32> {
     if let Some(score) = anchor_score(anchor, px, py).filter(|&s| s < PICK_SCORE) {
         return Some(score);
+    }
+    if let (Some(origin), Some(point)) = (pose.surface, surface) {
+        return (point.lift == origin.lift
+            && (0..w.max(1)).contains(&(point.xy.0 - origin.xy.0))
+            && (0..h.max(1)).contains(&(point.xy.1 - origin.xy.1)))
+            .then_some(PICK_SCORE);
     }
     footprint_hit(pose, px, py, w, h).then_some(PICK_SCORE)
 }
 
 /// Click between presentations. Rank the same displayed geometry as hover.
-fn hit_unit<'a>(px: i32, py: i32, world: &WorldView<'a>) -> Option<&'a UnitDto> {
+fn hit_unit<'a>(px: i32, py: i32, world: &WorldView<'a>, surface: Option<SurfaceCell>) -> Option<&'a UnitDto> {
     let mut best = None;
     for (idx, unit) in world.units.iter().enumerate() {
         if unit.hp <= 0 || unit.sortie || !feet_playable(unit, world) {
@@ -1260,7 +1286,9 @@ fn hit_unit<'a>(px: i32, py: i32, world: &WorldView<'a>) -> Option<&'a UnitDto> 
             KIND_BASE => foundation_size(unit, world.catalog, world.session),
             _ => continue,
         };
-        let Some(score) = ground_hit(pose, px, py, size) else { continue };
+        let Some(score) = ground_hit_from(pose, (pose.x, pose.y), px, py, size, surface) else {
+            continue;
+        };
         let candidate = (score, unit.id, idx);
         if best.is_none_or(|prior| candidate < prior) && !unit_is_passenger(world.cargo, unit.id) {
             best = Some(candidate);
@@ -1492,6 +1520,7 @@ mod tests {
             frame: 0,
             flash_q8: 0,
             cell_offset: (0, 0),
+            surface: None,
             shadow_drop: 0,
             idle_ticks: 0,
             occupied: false,
@@ -1500,12 +1529,12 @@ mod tests {
 
     #[test]
     fn body_score_uses_the_registered_anchor_but_cell_pick_follows_the_new_foot() {
-        let mut p = pose(1, 585, 435);
+        let mut p = pose(1, 585, 434);
         p.cell_offset = (-20, 0);
         assert_eq!(ground_hit(&p, 605, 430, (1, 1)), None);
-        assert_eq!(ground_hit_from(&p, (592, 435), 605, 430, (1, 1)), Some(177));
-        assert_eq!(ground_hit_from(&p, (592, 435), 565, 434, (1, 1)), Some(PICK_SCORE));
-        assert_eq!(ground_hit_from(&p, (565, 435), 605, 430, (1, 1)), None);
+        assert_eq!(ground_hit_from(&p, (592, 434), 605, 430, (1, 1), None), Some(177));
+        assert_eq!(ground_hit_from(&p, (592, 434), 565, 434, (1, 1), None), Some(PICK_SCORE));
+        assert_eq!(ground_hit_from(&p, (565, 434), 605, 430, (1, 1), None), None);
     }
 
     #[test]
@@ -1616,7 +1645,7 @@ mod tests {
             let mut input = Input { mode, ..Default::default() };
             input.down(100, 100);
             let req = input.finish(
-                100, 100, false, false, &st, &poses, Some((0, 0)), None, None,
+                100, 100, false, false, &st, &poses, Some(SurfaceCell { xy: (0, 0), lift: 0 }), None, None,
                 Some(PaintedPick(None)), None,
             );
             assert!(req.is_none() && input.selected.is_empty());
@@ -1636,8 +1665,49 @@ mod tests {
     }
 
     #[test]
+    fn mobile_selection_uses_the_anchor_then_the_visible_cell_even_between_frames() {
+        let session = BattleSession::new();
+        let land = crate::terrain::test_terrain_with_map(
+            50, 50, [0, 0, 50, 50],
+            (35..=45)
+                .flat_map(|x| (35..=45).map(move |y| (x, y, 2, 0)))
+                .collect(),
+        );
+        let candidate = with_type(unit(1, SIDE_PLAYER, KIND_VEHICLE, 40, 40), "AMCV");
+        let state = state(vec![candidate]);
+        let camera = land.world(40, 40);
+        let mut p = pose(1, 556, 480);
+        p.surface = Some(SurfaceCell { xy: (40, 40), lift: 0 });
+        for facing in [0, 3, 5, 7] {
+            p.facing = facing;
+            for (dx, dy, hit) in [
+                (20, -11, false), (23, -9, false), (26, -6, false),
+                (27, 1, true), (28, 1, false), (0, -19, true), (0, -20, false),
+                (29, 0, true), (30, 0, false),
+            ] {
+                let point = (p.x + dx, p.y + dy);
+                let (wx, wy) = crate::game::screen_to_world(camera, point.0, point.1);
+                let surface = land.pointer_cell(wx, wy, &session);
+                let hover = ground_hit_from(&p, (p.x, p.y), point.0, point.1, (1, 1), surface);
+                assert_eq!(hover.is_some(), hit, "hover at {point:?}");
+                for sampled in [None, Some(PaintedPick(hover.map(|_| p.id)))] {
+                    let target = press_target(point, &state, &[p], &session, &land, sampled, camera);
+                    assert_eq!(target, hit.then_some(1), "press at {point:?}");
+                    let mut input = Input::default();
+                    input.down(point.0, point.1);
+                    input.release(
+                        point.0, point.1, false, false, &state, &[p], surface,
+                        &session, &land, sampled,
+                    );
+                    assert_eq!(input.selected.as_slice() == [1], hit, "release at {point:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn pointer_region_combines_cell_and_origin_without_a_sprite_rectangle() {
-        let p = pose(1, 100, 100);
+        let p = pose(1, 100, 99);
         for (dx, dy, inside) in [
             (27, 0, true), (28, 0, false), (0, -20, true), (0, -21, false),
             (0, 18, true), (0, 19, false), (11, 11, true), (12, 10, false),
@@ -1658,9 +1728,9 @@ mod tests {
 
     #[test]
     fn off_center_infantry_do_not_drag_a_whole_tile_over_the_adjacent_foundation() {
-        let mut foot = pose(1, 451, 390);
+        let mut foot = pose(1, 451, 389);
         foot.cell_offset = (15, 0);
-        let building = pose(2, 376, 375);
+        let building = pose(2, 376, 374);
         for x in 428..=440 {
             let person = ground_hit(&foot, x, 390, (1, 1));
             let site = ground_hit(&building, x, 390, (2, 2));
@@ -1676,7 +1746,7 @@ mod tests {
     fn click_score_and_special_action_are_decided_at_release() {
         let st = state(vec![unit(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
                             unit(2, SIDE_ENEMY, KIND_VEHICLE, 1, 0)]);
-        let poses = [pose(1, 100, 100), pose(2, 200, 100)];
+        let poses = [pose(1, 100, 100), pose(2, 200, 99)];
         for (x, y, attack) in [(173,100,true),(172,100,false),(200,118,true),(200,119,false)] {
             let mut input = Input { selected: vec![1], ..Default::default() };
             input.down(if x < 200 { 345 - x } else { x }, y);

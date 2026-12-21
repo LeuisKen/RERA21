@@ -1352,7 +1352,7 @@ impl Game {
             return crate::cursor::Icon::Arrow;
         };
         let target = crate::input::press_target(
-            (x, y), state, &view.poses, session, land, self.painted_at(x, y),
+            (x, y), state, &view.poses, session, land, self.painted_at(x, y), view.camera,
         );
         self.field_icon(target, view.camera)
     }
@@ -1435,14 +1435,15 @@ impl Game {
             };
             // Ground orders stay on playable cells; unit/building picks use feet
             // via Input::release (roof in view with foundation in B still hits).
-            let cell = if field_endpoint((px, py)) == (px, py) {
-                land.pick_surface(wx, wy, session)
-                    .filter(|&(cx, cy)| land.in_playable(cx, cy))
+            let surface = if field_endpoint((px, py)) == (px, py) {
+                land.pointer_cell(wx, wy, session)
+                    .filter(|c| land.in_playable(c.xy.0, c.xy.1))
             } else {
                 None
             };
+            let cell = surface.map(|c| c.xy);
             let sprite_hit = self.painted_at(x, y);
-            let intent = self.input.release(x, y, shift, ctrl, state, poses, cell, session, land, sprite_hit);
+            let intent = self.input.release(x, y, shift, ctrl, state, poses, surface, session, land, sprite_hit);
             if self.cfg.frames.is_some() {
                 let kind = match &intent {
                     Some(Request::Place {..}) => "place",
@@ -1713,7 +1714,13 @@ impl Game {
             };
         }
         if !scene::selection_has_mobile(&self.input.selected,units) {
-            return Icon::Arrow;
+            let [id] = self.input.selected.as_slice() else { return Icon::Arrow };
+            if session.building_ground(*id).is_none() { return Icon::Arrow; }
+            let (wx, wy) = screen_to_world(cam, x, y);
+            if !land.pick_surface(wx, wy, session).is_some_and(|(cx, cy)| land.in_playable(cx, cy)) {
+                return Icon::Blocked;
+            }
+            return Icon::Move;
         }
         let (wx, wy) = screen_to_world(cam, x, y);
         match land.pick_surface(wx, wy, session) {
@@ -2123,7 +2130,7 @@ fn scroll_pixels(direction: (i32, i32), ms: f64, carry: &mut (f64, f64)) -> (i32
     delta
 }
 
-fn screen_to_world(cam: (i32, i32), sx: i32, sy: i32) -> (i32, i32) {
+pub(crate) fn screen_to_world(cam: (i32, i32), sx: i32, sy: i32) -> (i32, i32) {
     (sx + cam.0 - CAM_ORIGIN_X, sy + cam.1 - CAM_ORIGIN_Y)
 }
 
@@ -2331,6 +2338,7 @@ mod tests {
             tick, camera: (x, 25), hovered: Some(tick),
             poses: vec![Pose { id: tick, x, y: 30, facing: 3, frame: 0, flash_q8: 0,
                 cell_offset: (0, 0),
+                surface: None,
                 shadow_drop: 0, idle_ticks: 0, occupied: false }],
         };
         let mut views = BattleViews::default();

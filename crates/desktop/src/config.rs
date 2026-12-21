@@ -50,7 +50,7 @@ pub struct Setup {
     /// Keep player choices when the shell is recreated after a match.
     pub(crate) skirmish_sliders_initialized: bool,
     /// Setup checkboxes: [0] short/quick game (wired), [1] MCV redeploy,
-    /// [2] crates, [3] superweapons, [4] ally-build. [0] and [4] affect skirmish.
+    /// [2] crates, [3] superweapons, [4] ally-build. [0], [1] and [4] affect skirmish.
     pub flags: [bool; 5],
     pub rows: [Seat; 8],
     /// Explicit `--seed`, or a once-per-start host seed; `None` → CRC32 of map name.

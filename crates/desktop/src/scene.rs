@@ -397,7 +397,12 @@ fn draw_units<'a>(
     }
     terrain.sort_unstable_by_key(|&(key, _)| key);
     let mut terrain = terrain.into_iter().peekable();
+    let mut walls = crate::canvas::depth::Walls::default();
     let mut hover = HoverPick::new(input);
+    if let (Some((x, y)), Some(session)) = (hover.point, session) {
+        let (wx, wy) = crate::game::screen_to_world(cam, x, y);
+        hover.surface = land.pointer_cell(wx, wy, session);
+    }
     let mut air_pending = true;
     for (index, &(pose, unit)) in order.iter().enumerate() {
         let key = (index >= first_above, pose.y, pose.x);
@@ -450,6 +455,7 @@ fn draw_units<'a>(
                         c,
                         lib,
                         art,
+                        &mut walls,
                         door::DoorBlit {
                             land,
                             units: snap.units,
@@ -478,7 +484,7 @@ fn draw_units<'a>(
                 unit_sprite(lib, art, unit, pose, snap.tick, session, type_id)
             {
                 let mut shade = false;
-                let visible = if index < first_above && unit.kind != KIND_BASE && decks.has_spans() {
+                let mut visible = if index < first_above && unit.kind != KIND_BASE && decks.has_spans() {
                     // The lighting transition follows the world position.
                     // Reversing a rounded screen point can lose a cell at the
                     // edge of a bridge. Art clipping still uses the drawn pose.
@@ -495,6 +501,16 @@ fn draw_units<'a>(
                 } else {
                     Cow::Borrowed(img)
                 };
+                let at = (pose.x + ox, pose.y + oy);
+                if unit.kind == KIND_BASE {
+                    walls.register(img, at, i32::from(land.z_at(unit.x, unit.y)) * HALF_H);
+                } else if index < first_above {
+                    walls.clip(&mut visible, at, pose.y, decks.scroll_y, || {
+                        session.and_then(|s| s.surface_position(unit.id))
+                            .map_or_else(|| i32::from(land.z_at(unit.x, unit.y)) * HALF_H,
+                                |(p, _)| (p[2] * HALF_H + 52).div_euclid(104))
+                    });
+                }
                 let img = visible.as_ref();
                 if land.in_playable(unit.x, unit.y) {
                     // A ground sprite may extend far outside its selectable cells.
@@ -648,6 +664,7 @@ fn hoverable_body(unit: &UnitDto) -> bool {
 }
 
 struct HoverPick {
+    surface: Option<crate::terrain::SurfaceCell>,
     point: Option<(i32, i32)>,
     front: Option<usize>,
     score: Option<u32>,
@@ -657,6 +674,7 @@ impl HoverPick {
     fn new(input: &Input) -> Self {
         let (x, y) = input.hover;
         Self {
+            surface: None,
             point: (input.drag.is_none() && in_battlefield(x, y)).then_some((x, y)),
             front: None,
             score: None,
@@ -669,7 +687,7 @@ impl HoverPick {
     fn ground_from(&mut self, index: usize, order: &[(&Pose, &UnitDto)], size: (i32, i32), anchor: (i32, i32)) {
         let Some((x, y)) = self.point else { return };
         let (pose, unit) = order[index];
-        let Some(score) = crate::input::ground_hit_from(pose, anchor, x, y, size) else { return };
+        let Some(score) = crate::input::ground_hit_from(pose, anchor, x, y, size, self.surface) else { return };
         if !hoverable_body(unit) {
             return;
         }
@@ -1616,6 +1634,7 @@ mod tests {
                 frame: 0,
                 flash_q8: 0,
                 cell_offset: (0, 0),
+                surface: None,
                 shadow_drop: 0,
                 idle_ticks: 0,
                 occupied: false,
@@ -1628,6 +1647,7 @@ mod tests {
                 frame: 0,
                 flash_q8: 0,
                 cell_offset: (0, 0),
+                surface: None,
                 shadow_drop: 0,
                 idle_ticks: 0,
                 occupied: false,
@@ -1640,6 +1660,7 @@ mod tests {
                 frame: 0,
                 flash_q8: 0,
                 cell_offset: (0, 0),
+                surface: None,
                 shadow_drop: 0,
                 idle_ticks: 0,
                 occupied: false,
@@ -1915,6 +1936,7 @@ mod tests {
             frame: 0,
             flash_q8: 0,
             cell_offset: (0, 0),
+            surface: None,
             shadow_drop: 0,
             idle_ticks: 0,
             occupied: false,
@@ -1965,6 +1987,7 @@ mod tests {
             frame: 0,
             flash_q8: 0,
             cell_offset: (0, 0),
+            surface: None,
             shadow_drop: 0,
             idle_ticks: 0,
             occupied: false,
@@ -1977,6 +2000,7 @@ mod tests {
             frame: 3,
             flash_q8: 0,
             cell_offset: (0, 0),
+            surface: None,
             shadow_drop: 0,
             idle_ticks: 0,
             occupied: false,
@@ -2164,6 +2188,7 @@ mod tests {
             frame: 3,
             flash_q8: 0,
             cell_offset: (0, 0),
+            surface: None,
             shadow_drop: 0,
             idle_ticks: 0,
             occupied: false,
@@ -2293,7 +2318,7 @@ mod tests {
             unit(1, 3, KIND_VEHICLE, 0, 0, "V"),
             unit(2, 3, KIND_INFANTRY, 1, 1, "I"),
         ];
-        let poses = [pick_pose(1, 200, 200), pick_pose(2, 200, 230)];
+        let poses = [pick_pose(1, 200, 199), pick_pose(2, 200, 229)];
         let order = [(&poses[0], &units[0]), (&poses[1], &units[1])];
         for visible in [order, [order[1], order[0]]] {
             for x in [192, 200, 208] {
@@ -2308,7 +2333,7 @@ mod tests {
                 }
             }
         }
-        let mut hover = HoverPick { point: Some((200, 211)), front: None, score: None };
+        let mut hover = HoverPick { surface: None, point: Some((200, 211)), front: None, score: None };
         hover.ground_from(0, &order, (1, 1), (order[0].0.x, order[0].0.y));
         assert_eq!(hover.front, Some(0));
         hover.front = None; // opaque deck between the candidates
@@ -2372,6 +2397,7 @@ mod tests {
             (Some(1), false, 2),
         ] {
             let hover = HoverPick {
+                surface: None,
                 point: Some((20, 20)),
                 front,
                 score: None,
@@ -2995,6 +3021,7 @@ mod tests {
             frame: 0,
             flash_q8: 0,
             cell_offset: (0, 0),
+            surface: None,
             shadow_drop: 0,
             idle_ticks: 0,
             occupied: false,
@@ -3179,6 +3206,7 @@ mod tests {
             frame: 0,
             flash_q8: 128,
             cell_offset: (0, 0),
+            surface: None,
             shadow_drop: 0,
             idle_ticks: 0,
             occupied: false,
@@ -3210,6 +3238,7 @@ mod tests {
             frame: 0,
             flash_q8: 0,
             cell_offset: (0, 0),
+            surface: None,
             shadow_drop: 0,
             idle_ticks: 0,
             occupied: false,

@@ -181,6 +181,7 @@ pub(super) fn blit_factory_door_sandwich(
     c: &mut Canvas,
     lib: &Library,
     art: &mut Art,
+    walls: &mut crate::canvas::depth::Walls,
     ctx: DoorBlit<'_>,
 ) -> bool {
     let light = crate::lighting::FrameLight::new(ctx.session);
@@ -193,6 +194,9 @@ pub(super) fn blit_factory_door_sandwich(
     else {
         return false;
     };
+    let lift = i32::from(ctx.land.z_at(ctx.factory.x, ctx.factory.y)) * super::HALF_H;
+    // These layers occlude neighbours. Our own product stays between them.
+    walls.register(under, (ctx.factory_pose.x + uox, ctx.factory_pose.y + uoy), lift);
     c.blit_gain(
         under,
         ctx.factory_pose.x + uox,
@@ -231,6 +235,7 @@ pub(super) fn blit_factory_door_sandwich(
         // front vanishes mid-frame leave under and treat as handled (no double body).
         return true;
     };
+    walls.register(front, (ctx.factory_pose.x + fox, ctx.factory_pose.y + foy), lift);
     c.blit_gain(
         front,
         ctx.factory_pose.x + fox,
@@ -337,6 +342,7 @@ mod tests {
             frame: 2,
             flash_q8: 0,
             cell_offset: (0, 0),
+            surface: None,
             shadow_drop: 0,
             idle_ticks: 0,
             occupied: false,
@@ -376,6 +382,7 @@ mod tests {
             frame: 2,
             flash_q8: 0,
             cell_offset: (0, 0),
+            surface: None,
             shadow_drop: 0,
             idle_ticks: 0,
             occupied: false,

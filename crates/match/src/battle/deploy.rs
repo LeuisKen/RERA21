@@ -78,14 +78,14 @@ fn deploy_player(
     let from = rules.get(type_id).ok_or("invalid_request")?;
     let plan = resolve_pair(from, rules).ok_or("invalid_request")?;
 
-    // Packing up while expanding or a structure/unit job is queued is forbidden.
+    // Completed yards can relocate during production. Losing the final
+    // eligible producer settles its queue through the normal factory gates.
     if !plan.deploying {
         if battle.buildup(id).is_some() {
             return Err("busy");
         }
-        let (_, current, _) = factory.view();
-        if current.is_some() {
-            return Err("busy");
+        if !rules.mp.mcv_redeploys {
+            return Err("invalid_request");
         }
     }
 
@@ -132,7 +132,7 @@ fn deploy_player(
     if plan.deploying {
         super::construction::Placement::Unfold.begin(battle, id, rules, plan.target);
     }
-    factory.refresh(battle, rules, meta);
+    factory.refresh_morph(battle, rules, meta);
     Ok(true)
 }
 
@@ -414,6 +414,10 @@ fn is_allowed_mcv(id: &str) -> bool {
     ALLOWED_MCVS.iter().any(|&v| eq_id(id, v))
 }
 
+pub(super) fn can_pack(from: &Techno, rules: &Rules) -> bool {
+    rules.mp.mcv_redeploys && resolve_pair(from, rules).is_some_and(|p| !p.deploying)
+}
+
 fn is_allowed_structure(id: &str) -> bool {
     ALLOWED_STRUCTURES.iter().any(|&s| eq_id(id, s))
 }
@@ -617,7 +621,7 @@ pub(super) fn can_morph_unit(
     let Some(from) = rules.get(type_id) else {
         return false;
     };
-    resolve_pair(from, rules).is_some()
+    resolve_pair(from, rules).is_some_and(|plan| plan.deploying || rules.mp.mcv_redeploys)
 }
 
 /// Split classified DeploySelected rows: passthrough first, then filtered toggles.
@@ -1162,7 +1166,7 @@ mod tests {
     }
 
     #[test]
-    fn undeploy_rejects_while_build_job_pending() {
+    fn relocating_final_yard_settles_the_orphaned_queue() {
         let mut session = BattleSession::new();
         let mut body = start_with_yard(800);
         let mut rules = deploy_rules();
@@ -1203,11 +1207,74 @@ mod tests {
             units.iter().find(|u| u.id == 1).unwrap().type_id.as_deref(),
             Some("GACNST")
         );
-        assert_eq!(
-            handle(&mut session, &json!({"op": "deploy", "id": 1})),
-            BattleResponse::error("busy")
+        let accepted = handle(&mut session, &json!({"op":"move","ids":[1],"x":7,"y":6}));
+        assert!(matches!(accepted, BattleResponse::State { .. }));
+        let result = session.step(2, &[]);
+        let BattleResponse::State { units, current, credits, .. } = result else {
+            panic!("expected state");
+        };
+        assert_eq!(units[0].type_id.as_deref(), Some("AMCV"));
+        assert!(current.is_none());
+        assert_eq!(credits, 10000);
+    }
+
+    #[test]
+    fn relocation_choice_controls_pointer_move_and_explicit_pack() {
+        let mut session = BattleSession::new();
+        let mut body = start_with_yard(800);
+        body["mcvRedeploys"] = json!(false);
+        handle(&mut session, &body);
+        assert_eq!(session.building_ground(1), None);
+        let before = session.saved_state();
+        for request in [
+            json!({"op":"move","ids":[1],"x":7,"y":6}),
+            json!({"op":"deploy","id":1}),
+        ] {
+            assert!(matches!(handle(&mut session, &request), BattleResponse::Error { .. }));
+            assert_eq!(session.saved_state(), before);
+        }
+        body["rules"]["MultiplayerDialogSettings"] = json!([["MCVRedeploys","no"]]);
+        body["mcvRedeploys"] = json!(true);
+        body["rules"]["General"] = json!([["BuildupTime","0.02"]]);
+        handle(&mut session, &body);
+        assert_eq!(session.building_ground(1), Some(crate::battle::BuildingGround::Relocate));
+        assert!(matches!(handle(&mut session, &json!({"op":"move","ids":[1],"x":7,"y":6})),
+            BattleResponse::State { .. }));
+        session.step(1, &[]);
+        let first = session.buildup_animation(1).unwrap();
+        session.step(5, &[]);
+        assert!(session.buildup_animation(1).unwrap().0 < first.0);
+        assert!(session.building_ground(1).is_none());
+        assert!(session.advance_saved(240, &[]));
+        let result = session.saved_state();
+        let BattleResponse::State { units, .. } = result else { panic!("expected state"); };
+        assert_eq!(units[0].type_id.as_deref(), Some("AMCV"));
+        assert_eq!((units[0].x, units[0].y), (7, 6));
+    }
+
+    #[test]
+    fn a_second_yard_can_take_over_delivery_and_yield_it_on_departure() {
+        let mut session = BattleSession::new();
+        let mut body = start_with_yard(800);
+        body["width"] = json!(24);
+        body["types"]["3"] = json!("GACNST");
+        body["units"].as_array_mut().unwrap().push(
+            json!({"id":3,"side":0,"kind":2,"x":13,"y":2,"hp":800})
         );
-        assert_eq!(handle(&mut session, &json!({"op": "state"})), before);
+        handle(&mut session, &body);
+        assert_eq!(session.primary_action(3), Some(true));
+        assert_eq!(session.primary_action(2), None);
+        assert!(matches!(handle(&mut session, &json!({"op":"setPrimary","id":2})),
+            BattleResponse::Error { .. }));
+        assert!(matches!(handle(&mut session, &json!({"op":"setPrimary","id":3})),
+            BattleResponse::State { .. }));
+        assert_eq!(session.pick_delivery_factory(0), Some(3));
+        assert_eq!(session.primary_action(3), Some(false));
+        assert_eq!(session.primary_action(1), Some(true));
+        handle(&mut session, &json!({"op":"move","ids":[3],"x":18,"y":5}));
+        session.step(2, &[]);
+        assert_eq!(session.pick_delivery_factory(0), Some(1));
+        assert_eq!(session.primary_action(3), None);
     }
 
     #[test]

@@ -254,17 +254,15 @@ struct Deck<'a> {
 /// in world space so panning cannot move the intersection across the body.
 struct ModelDepth {
     bottom: i32,
-    seed: i32,
+    upright: crate::canvas::depth::Upright,
     upper: Option<i32>,
 }
 
 impl ModelDepth {
     fn new(bottom: i32, lift: i32, scroll_y: i32) -> Self {
-        let far = 32_768 - scroll_y;
-        let seed = (far - bottom - lift).div_euclid(3) * 3 + 1 - far;
         Self {
             bottom,
-            seed,
+            upright: crate::canvas::depth::Upright::new(bottom, lift, scroll_y),
             upper: None,
         }
     }
@@ -277,7 +275,7 @@ impl ModelDepth {
         {
             return -row - lift - 1 - 5 < -row - deck_lift - 2;
         }
-        self.seed + (row - self.bottom).div_euclid(3) < -row - deck_lift - 2
+        self.upright.at(row) < -row - deck_lift - 2
     }
 }
 
@@ -287,7 +285,7 @@ pub(crate) struct Decks<'a> {
     next: usize,
     pub(super) origin: i32,
     pub(super) left: i32,
-    pub(super) scroll_y: i32,
+    pub(crate) scroll_y: i32,
 }
 
 impl<'a> Decks<'a> {

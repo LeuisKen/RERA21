@@ -91,6 +91,9 @@ pub struct Pose {
     /// Offset from the rendered foot to the projected occupied cell.
     /// Keep both in the displayed snapshot when simulation runs ahead.
     pub cell_offset: (i32, i32),
+    /// Sample the actual occupied cell with the pose. A simulation update
+    /// between display and click may already have reserved the next cell.
+    pub(crate) surface: Option<crate::terrain::SurfaceCell>,
     /// Distance from the sprite footpoint to its contact shadow.
     pub shadow_drop: i32,
     pub idle_ticks: u32,
@@ -358,6 +361,10 @@ impl Motion {
             };
             let x = sx + spot_offset.0;
             let y = sy + spot_offset.1;
+            let mut surface = (unit.air_height == 0).then_some(crate::terrain::SurfaceCell {
+                xy: (unit.x, unit.y),
+                lift: elev as u8,
+            });
             let cell_offset = if unit.air_height == 0 && (unit.kind == KIND_INFANTRY || unit.kind == KIND_VEHICLE)
                 && (offsets.is_some() || unit.stride != 0)
             {
@@ -377,6 +384,7 @@ impl Motion {
                         && (t.from_x, t.from_y) == (f64::from(cx), f64::from(cy)) => t.from_elev,
                     _ => deck(unit.id, cx, cy),
                 };
+                surface = Some(crate::terrain::SurfaceCell { xy: (cx, cy), lift });
                 let (wx, wy) = land.world_lifted(cx, cy, lift);
                 (wx - cam.0 + ORIGIN_X - x, wy - cam.1 + ORIGIN_Y - y)
             } else {
@@ -387,6 +395,7 @@ impl Motion {
                 x,
                 y,
                 cell_offset,
+                surface,
                 facing,
                 frame,
                 flash_q8,

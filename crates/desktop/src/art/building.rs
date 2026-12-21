@@ -8,6 +8,7 @@
 //! `*Powered` / `*PoweredLight` (crane stops, flag continues). Delayed tower fire plays SpecialAnim
 //! for its live windup. Roof doors are not wired yet.
 
+mod depth;
 pub(super) mod mount;
 
 use std::cell::RefCell;
@@ -185,6 +186,7 @@ impl BuildingPlan {
 
 #[derive(Debug)]
 pub(super) struct BuildingPlan {
+    depth: depth::Profile,
     body_shp: String,
     body_shadow: usize,
     body_frames: usize,
@@ -340,9 +342,10 @@ impl Art {
             (layer, pose)
         });
         if !self.cache.contains_key(&key) {
-            let rendered = render_building(
+            let mut rendered = render_building(
                 self, lib, &plan, side, team, clock, buildup, damaged, delivery, occupied, turret, special,
             )?;
+            plan.depth.bake(&mut rendered, self.building_relief.as_ref(), buildup.is_some());
             self.insert_cache(key.clone(), rendered);
         }
         let entry = self.cache.get(&key)?;
@@ -431,11 +434,13 @@ impl Art {
             let under = render_factory_door_under(self, lib, doors, side, team, damaged, elapsed);
             let face = render_factory_door_front(self, lib, &plan, side, team, damaged, time);
             match (under, face) {
-                (Some(u), Some(f)) => {
+                (Some(mut u), Some(mut f)) => {
                     if need_under {
+                        plan.depth.bake(&mut u, self.building_relief.as_ref(), false);
                         self.insert_cache(under_key.clone(), u);
                     }
                     if need_front {
+                        plan.depth.bake(&mut f, self.building_relief.as_ref(), false);
                         self.insert_cache(front_key.clone(), f);
                     }
                 }
@@ -839,6 +844,9 @@ fn composite_layers(parts: Vec<LayerBlit>) -> CachedSprite {
         vec![0u8; width.saturating_mul(height).saturating_mul(4)],
     );
 
+    // The first part is the body. An animation can grow the canvas without
+    // moving the bottom of the crop used for depth.
+    image.shp_bottom = parts[0].image.shp_bottom.map(|b| b + parts[0].oy - min_y);
     for p in &parts {
         blit_image(
             &mut image,
@@ -980,7 +988,9 @@ fn load_building_plan(
         });
     }
 
+    let (w, h, _) = super::resolve_building_shape(rules, art_ini, raw);
     Some(BuildingPlan {
+        depth: depth::Profile::read(section, (w, h)),
         body_shp,
         body_shadow,
         body_frames,
@@ -2496,6 +2506,7 @@ ActiveAnim=GLOW\n\
     fn sample_plan(rate: u32, count: usize) -> BuildingPlan {
         BuildingPlan {
             turret: None,
+            depth: depth::Profile::default(),
             body_shp: "body.shp".into(),
             body_shadow: 0,
             body_frames: 2,
@@ -3729,6 +3740,7 @@ ActiveAnim=GLOW\n\
             types: HashMap::new(),
             shapes: std::cell::RefCell::new(HashMap::new()),
             building_plans: std::cell::RefCell::new(HashMap::new()),
+            building_relief: None,
             cache: HashMap::new(),
             order: std::collections::VecDeque::new(),
             cache_bytes: 0,

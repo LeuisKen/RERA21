@@ -1,5 +1,7 @@
 //! Fixed-size RGBA8 software canvas and image blit helpers.
 
+pub(crate) mod depth;
+
 const CANVAS_W: usize = 1280;
 const CANVAS_H: usize = 960;
 const FONT_W: i32 = 5;
@@ -23,6 +25,9 @@ pub struct Image {
     /// of canvas padding, transparent pixels and the separate ground shadow.
     pub(crate) model_top: i32,
     pub(crate) model_bottom: Option<i32>,
+    /// Exclusive crop bottom relative to this canvas, excluding the shadow.
+    pub(crate) shp_bottom: Option<i32>,
+    relief: Option<std::sync::Arc<depth::Relief>>,
 }
 
 impl Image {
@@ -31,7 +36,7 @@ impl Image {
         if pixels.len() != need {
             pixels.resize(need, 0);
         }
-        Self { w, h, pixels, material: Vec::new(), model_bottom: None, model_top: 0 }
+        Self { w, h, pixels, material: Vec::new(), model_bottom: None, model_top: 0, shp_bottom: None, relief: None }
     }
 
     pub(crate) fn mark_unlit(&mut self, x: usize, y: usize, unlit: bool) {
@@ -63,7 +68,7 @@ impl Image {
     }
 
     pub(crate) fn storage_bytes(&self) -> usize {
-        self.pixels.len() + self.material.len()
+        self.pixels.len() + self.material.len() + self.relief.as_ref().map_or(0, |r| r.bytes())
     }
 
     pub(crate) fn with_normals(mut self, material: Vec<u8>) -> Self {

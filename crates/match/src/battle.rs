@@ -10,6 +10,8 @@ mod construction;
 mod camouflage;
 pub use camouflage::{Camouflage, TerrainImage};
 mod deploy;
+mod producer_orders;
+pub use producer_orders::BuildingGround;
 mod effects;
 mod facilities;
 mod factory;
@@ -400,6 +402,8 @@ pub enum Request {
     },
     #[serde(rename = "deploy")]
     Deploy { id: u32 },
+    #[serde(rename = "setPrimary")]
+    SetPrimary { id: u32 },
     /// Multi-select deploy / unload / brace toggle in one desktop order.
     /// Match filters by living ownership, control, and live capabilities.
     #[serde(rename = "deploySelected")]
@@ -528,6 +532,9 @@ pub struct StartRequest {
     /// Short-game win/loss (buildings / base units). Omitted → false.
     #[serde(default, rename = "shortGame")]
     pub short_game: bool,
+    /// An explicit lobby choice overrides the rules default for this match.
+    #[serde(default, rename = "mcvRedeploys")]
+    pub mcv_redeploys: Option<bool>,
     /// Pre-resolved game seed for native callers. Omitted → 0.
     #[serde(default, rename = "simulationSeed")]
     pub simulation_seed: u32,
@@ -570,6 +577,7 @@ impl Default for StartRequest {
             starting_credits: None,
             skirmish_seats: Vec::new(),
             short_game: false,
+            mcv_redeploys: None,
             simulation_seed: 0,
         }
     }
@@ -698,6 +706,7 @@ impl RoundBatch<'_> {
 /// One live battle per match instance. Failed `start` keeps the previous fight.
 pub struct BattleSession {
     battle: Option<Battle>,
+    packing: Vec<producer_orders::Packing>,
     visuals: Vec<(CombatVisual, Option<String>, Option<debris::Loss>)>,
     missile_samples: Vec<MissileSample>,
     obscured_rounds: Vec<(u32, u32, u8)>,
@@ -777,6 +786,7 @@ impl Default for BattleSession {
     fn default() -> Self {
         Self {
             battle: None,
+            packing: Vec::new(),
             visuals: Vec::new(),
             missile_samples: Vec::new(),
             obscured_rounds: Vec::new(),
@@ -1900,7 +1910,8 @@ impl BattleSession {
         let battle = self.battle.as_ref()?;
         let unit = unit_by_sorted_id(battle.units(), id)?;
         if unit.side != rera21_sim::battle::SIDE_PLAYER || unit.kind != KIND_BASE || unit.hp <= 0
-            || battle.buildup(id).is_some() || !unit_visible(unit, self.vision.as_ref(), battle)
+            || (battle.buildup(id).is_some() && !self.packing.iter().any(|order| order.id == id))
+            || !unit_visible(unit, self.vision.as_ref(), battle)
         {
             return None;
         }
@@ -2024,6 +2035,7 @@ impl BattleSession {
             Request::CancelBuild { type_id } => self.cancel_build(type_id.as_deref(), false),
             Request::CancelAllBuild { type_id } => self.cancel_build(Some(&type_id), true),
             Request::Deploy { id } => self.deploy_unit(id),
+            Request::SetPrimary { id } => self.choose_primary(id),
             Request::DeploySelected { ids } => self.deploy_selected_units(&ids),
             Request::Board { ids, target } => self.board_units(&ids, target),
             Request::Unload { id } => self.unload_unit(id),
@@ -2064,6 +2076,10 @@ impl BattleSession {
         let stock = profile.module.economy == classic::Economy::StockResources;
 
         let mut rules = req.rules.as_ref().map(Rules::new);
+        if let Some(rules) = rules.as_mut() {
+            rules.mp.mcv_redeploys = !req.campaign
+                && req.mcv_redeploys.unwrap_or(rules.mp.mcv_redeploys);
+        }
         let free_radar = req.scenario.as_ref()
             .and_then(|map| section_entry(map, "Basic", "FreeRadar"))
             .is_some_and(|value| crate::rules::parse_bool(value, false));
@@ -2498,6 +2514,7 @@ impl BattleSession {
         let allow_pause = profile.module.opening.allow_pause && !req.campaign;
 
         self.battle = Some(prepared);
+        self.packing.clear();
         self.ground_marks = GroundMarks::default();
         self.visuals.clear();
         self.missile_samples.clear();
@@ -2795,6 +2812,7 @@ impl BattleSession {
                 deploy::finish_unfolds(battle, rules, &mut self.factory, &mut self.unit_meta);
             }
             // Order effects once — produced by the single tick_order_queues inside Battle::tick.
+            self.finish_packing();
             self.apply_session_order_effects();
             {
                 let battle = self.battle.as_mut().unwrap();
@@ -3270,6 +3288,13 @@ impl BattleSession {
     }
 
     fn move_units(&mut self, ids: &[u32], x: i32, y: i32) -> BattleResponse {
+        if let [id] = ids
+            && let Some(b) = self.battle.as_ref()
+            && unit_by_sorted_id(b.units(), *id).is_some_and(|unit| unit.kind == KIND_BASE)
+            && (self.building_ground(*id).is_none() || !b.cell_playable(x, y))
+        {
+            return BattleResponse::error("invalid_request");
+        }
         if !valid_ids_len(ids) {
             return BattleResponse::error("invalid_request");
         }
@@ -3809,35 +3834,22 @@ impl BattleSession {
 
     /// Own completed BuildingType factory used for the place delivery anim.
     ///
-    /// TODO(compat): temporary first-valid yard scan until formal primary factory
-    /// selection and inheritance (spawn first-wins; unspawn / capture heir) replace
-    /// this. Skips unfinished, dead, and the structure just placed.
+    /// A completed primary delivers first. A yard which is folding or
+    /// changing ownership cannot deliver the building it just lost.
     fn pick_delivery_factory(&self, exclude_id: u32) -> Option<u32> {
         let battle = self.battle.as_ref()?;
         let rules = self.rules.as_ref()?;
-        for unit in battle.units() {
-            if unit.id == exclude_id || unit.side != 0 || unit.hp <= 0 || unit.kind != 2 {
-                continue;
-            }
-            if battle.buildup(unit.id).is_some() {
-                continue;
-            }
-            let Some(tid) = self
-                .unit_meta
-                .get(&unit.id)
-                .and_then(|m| m.type_id.as_deref())
-            else {
-                continue;
-            };
-            let Some(techno) = rules.get(tid) else {
-                continue;
-            };
-            if !techno.factory.eq_ignore_ascii_case("BuildingType") {
-                continue;
-            }
-            return Some(unit.id);
-        }
-        None
+        let eligible = |u: &Unit| {
+            u.id != exclude_id && u.side == 0 && u.hp > 0 && u.kind == KIND_BASE
+                && battle.buildup(u.id).is_none() && !battle.is_controlled(u.id)
+                && techno_for(&self.unit_meta, rules, u.id)
+                    .is_some_and(|t| t.factory.eq_ignore_ascii_case(factory::FACTORY_BUILDING))
+        };
+        self.factory.primary_yard()
+            .and_then(|id| unit_by_sorted_id(battle.units(), id))
+            .filter(|u| eligible(u))
+            .or_else(|| battle.units().iter().find(|u| eligible(u)))
+            .map(|u| u.id)
     }
 
     /// Real place width/height when a ready building job would be committed.
@@ -4790,16 +4802,14 @@ impl BattleSession {
             self.harvest.dock_at(battle, rules, &self.unit_meta, &dock_buf, tick);
         }
         for &(building, x, y) in &rally_buf {
-            let _ = self.factory.set_rally(building, x, y);
+            self.apply_building_ground(building, x, y);
         }
         for &building in &primary_buf {
-            if let Some(slot) = self.producer_slot_of(building) {
-                let _ = self.factory.set_primary_factory(slot, building);
-            }
+            self.promote_factory(building);
         }
         for &building in &reset_buf {
             if let Some((x, y)) = self.default_rally_cell(building) {
-                let _ = self.factory.set_rally(building, x, y);
+                self.factory.reset_rally(building, x, y);
             }
         }
         for &(fb, unit) in &receipt_buf {
@@ -4814,14 +4824,6 @@ impl BattleSession {
         for unit in deploys {
             let _ = self.apply_deploy_unit(unit);
         }
-    }
-
-    /// Factory= class slot for a living producer building.
-    fn producer_slot_of(&self, building: u32) -> Option<usize> {
-        let rules = self.rules.as_ref()?;
-        let tid = self.unit_meta.get(&building)?.type_id.as_deref()?;
-        let techno = rules.get(tid)?;
-        producer_slot_of(techno)
     }
 
     /// Default rally cell just outside the producer footprint.
@@ -6614,26 +6616,6 @@ fn spawn_arrivals(
             }
             *next_id = next_id.saturating_add(1);
         }
-    }
-}
-
-/// Factory= class → primary slot (Building / Infantry / War / Ship / Air).
-fn producer_slot_of(techno: &Techno) -> Option<usize> {
-    let f = techno.factory.as_str();
-    if f.eq_ignore_ascii_case(factory::FACTORY_BUILDING) {
-        Some(0)
-    } else if f.eq_ignore_ascii_case(factory::FACTORY_INFANTRY) {
-        Some(1)
-    } else if f.eq_ignore_ascii_case("AircraftType") {
-        Some(4)
-    } else if f.eq_ignore_ascii_case(factory::FACTORY_UNIT) {
-        if techno.water_bound {
-            Some(3)
-        } else {
-            Some(2)
-        }
-    } else {
-        None
     }
 }
 

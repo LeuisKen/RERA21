@@ -65,6 +65,7 @@ decisions! {
     CancelBuild { type_id: Option<String> },
     CancelAllBuild { type_id: String },
     Deploy { id: u32 },
+    SetPrimary { id: u32 },
     DeploySelected { ids: Vec<u32> },
     Board { ids: Vec<u32>, target: u32 },
     Unload { id: u32 },
@@ -358,6 +359,72 @@ mod tests {
             };
             assert_eq!(restored.dispatch(advance()), again.dispatch(advance()));
         }
+    }
+
+    #[test]
+    fn primary_and_pending_yard_destination_survive_a_save_boundary() {
+        let start = serde_json::json!({
+            "op":"start", "profileId":"ra2", "width":32, "height":32, "blocked":[],
+            "simulationSeed":13, "mcvRedeploys":true,
+            "rules":{
+                "General":[["BuildupTime","0.02"]],
+                "VehicleTypes":[["0","AMCV"]],
+                "BuildingTypes":[["0","GACNST"]],
+                "GACNST":[["Strength","1000"],["ConstructionYard","yes"],
+                    ["Factory","BuildingType"],["UndeploysInto","AMCV"]],
+                "AMCV":[["Strength","1000"],["Speed","4"],["DeploysInto","GACNST"]]
+            },
+            "types":{"1":"GACNST","2":"GACNST","3":"AMCV"},
+            "units":[
+                {"id":1,"side":0,"kind":2,"x":3,"y":3,"hp":800},
+                {"id":2,"side":0,"kind":2,"x":12,"y":3,"hp":800},
+                {"id":3,"side":1,"kind":1,"x":26,"y":27,"hp":240}
+            ]
+        });
+        let new_session = || {
+            let mut session = BattleSession::new();
+            let response = session.handle(&serde_json::to_vec(&start).unwrap());
+            assert!(matches!(response, BattleResponse::State { .. }));
+            session
+        };
+        let mut live = new_session();
+        let mut journal = Journal::default();
+        for cmd in [
+            Request::SetPrimary { id: 2 },
+            Request::Move {
+                ids: vec![1],
+                x: 8,
+                y: 8,
+            },
+        ] {
+            journal.record(0, &cmd, false, &live);
+            assert!(matches!(live.dispatch(cmd), BattleResponse::State { .. }));
+        }
+        live.dispatch(Request::Step {
+            ticks: 6,
+            selected: vec![],
+        });
+        assert!(live.buildup_animation(1).is_some());
+        let encoded = serde_json::to_vec(&journal).unwrap();
+        let mut decoded: Journal = serde_json::from_slice(&encoded).unwrap();
+        let mut loaded = new_session();
+        decoded.play(6, &mut loaded, |_| {}, |_| Ok(())).unwrap();
+        assert_eq!(loaded.primary_action(2), Some(false));
+        assert_eq!(live.buildup_animation(1), loaded.buildup_animation(1));
+        for _ in 0..40 {
+            for session in [&mut live, &mut loaded] {
+                session.dispatch(Request::Step {
+                    ticks: 6,
+                    selected: vec![],
+                });
+            }
+            assert_eq!(live.saved_state(), loaded.saved_state());
+            assert_eq!(live.save_stamp(), loaded.save_stamp());
+        }
+        let BattleResponse::State { units, .. } = loaded.saved_state() else {
+            panic!()
+        };
+        assert_eq!((units[0].x, units[0].y), (8, 8));
     }
 
     #[test]

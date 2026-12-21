@@ -27,37 +27,50 @@ pub(super) const P_AIR: usize = 4;
 /// Sorted sparse rally points keyed by producer building id.
 #[derive(Clone, Default)]
 pub(super) struct RallyBook {
-    /// `(producer_id, x, y)` ascending by producer.
-    entries: Vec<(u32, i32, i32)>,
+    entries: Vec<Rally>,
+}
+
+#[derive(Clone, Copy)]
+struct Rally {
+    producer: u32,
+    cell: (i32, i32),
+    /// An automatic ground exit is not a flight destination.
+    assigned: bool,
 }
 
 impl RallyBook {
-    pub(super) fn get(&self, producer: u32) -> Option<(i32, i32)> {
+    fn entry(&self, producer: u32) -> Option<Rally> {
         self.entries
-            .binary_search_by_key(&producer, |e| e.0)
+            .binary_search_by_key(&producer, |e| e.producer)
             .ok()
-            .map(|i| (self.entries[i].1, self.entries[i].2))
+            .map(|i| self.entries[i])
     }
 
-    pub(super) fn set(&mut self, producer: u32, x: i32, y: i32) {
-        match self.entries.binary_search_by_key(&producer, |e| e.0) {
-            Ok(i) => {
-                self.entries[i].1 = x;
-                self.entries[i].2 = y;
-            }
-            Err(i) => self.entries.insert(i, (producer, x, y)),
+    pub(super) fn get(&self, producer: u32) -> Option<(i32, i32)> {
+        self.entry(producer).map(|r| r.cell)
+    }
+
+    pub(super) fn assigned(&self, producer: u32) -> Option<(i32, i32)> {
+        self.entry(producer).filter(|r| r.assigned).map(|r| r.cell)
+    }
+
+    pub(super) fn set(&mut self, producer: u32, cell: (i32, i32), assigned: bool) {
+        let point = Rally { producer, cell, assigned };
+        match self.entries.binary_search_by_key(&producer, |e| e.producer) {
+            Ok(i) => self.entries[i] = point,
+            Err(i) => self.entries.insert(i, point),
         }
     }
 
     pub(super) fn clear(&mut self, producer: u32) {
-        if let Ok(i) = self.entries.binary_search_by_key(&producer, |e| e.0) {
+        if let Ok(i) = self.entries.binary_search_by_key(&producer, |e| e.producer) {
             self.entries.remove(i);
         }
     }
 
     /// Drop rallies whose producer is no longer a living player building.
     pub(super) fn retain_live(&mut self, live: &[u32]) {
-        self.entries.retain(|(id, _, _)| live.binary_search(id).is_ok());
+        self.entries.retain(|e| live.binary_search(&e.producer).is_ok());
     }
 }
 

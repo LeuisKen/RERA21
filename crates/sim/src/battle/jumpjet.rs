@@ -264,6 +264,32 @@ impl Battle {
     }
 
     fn open_hover_cell(&self, ui: usize) -> Option<(i8, i8)> {
+        let unit = self.units[ui];
+        self.hover_neighbor((unit.x, unit.y), unit.kind == KIND_INFANTRY)
+    }
+
+    /// Plan a door departure without spending a subcell draw on failed
+    /// production retries. A commanded rally goes straight to the flight
+    /// controller, otherwise use the same local scatter as other hovers.
+    pub fn barracks_flight_destination(
+        &mut self,
+        door: (i32, i32),
+        rally: Option<(i32, i32)>,
+    ) -> Option<(i32, i32)> {
+        if !self.spawn_cell_open(door.0, door.1, MOBILITY_FLY) {
+            return None;
+        }
+        if let Some((x, y)) = rally
+            && (x, y) != door
+            && self.player_dest_playable(x, y)
+        {
+            return Some((x, y));
+        }
+        let (dx, dy) = self.hover_neighbor(door, true)?;
+        Some((door.0 + i32::from(dx), door.1 + i32::from(dy)))
+    }
+
+    fn hover_neighbor(&self, origin: (i32, i32), infantry: bool) -> Option<(i8, i8)> {
         // Enumerate top and bottom edges column by column, then the sides.
         // The frame selects among legal cells. Only the subcell draws from
         // the simulation stream, once, when the destination is assigned.
@@ -277,15 +303,14 @@ impl Battle {
             (-1, 0),
             (1, 0),
         ];
-        let unit = self.units[ui];
         let mut open = [(0, 0); RING.len()];
         let mut count = 0;
         for (dx, dy) in RING {
-            let x = unit.x + i32::from(dx);
-            let y = unit.y + i32::from(dy);
+            let x = origin.0 + i32::from(dx);
+            let y = origin.1 + i32::from(dy);
             if self.player_dest_playable(x, y)
                 && self.spawn_cell_open_ready(x, y, MOBILITY_FLY)
-                && (unit.kind != KIND_INFANTRY
+                && (!infantry
                     || self.occ_subs.sub_slots(x, y)
                         .is_none_or(|s| (2..=4).any(|spot| s.is_free(spot))))
             {

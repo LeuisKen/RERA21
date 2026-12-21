@@ -340,6 +340,20 @@ impl Factory {
         self.veteran_types
     }
 
+    pub(super) fn producer_class(&self, id: u32, techno: &Techno) -> Option<usize> {
+        self.live_factories.binary_search(&id).ok()?;
+        producer_slot(techno)
+    }
+
+    pub(super) fn primary_yard(&self) -> Option<u32> {
+        self.primary_factory(catalog::P_BUILDING)
+    }
+
+    pub(super) fn refresh_morph(&mut self, battle: &mut Battle, rules: &Rules, meta: &HashMap<u32, UnitMeta>) {
+        self.refresh(battle, rules, meta);
+        self.flush_refund(battle);
+    }
+
     /// Crown a living producer as primary for factory class `slot` (Building/Infantry/War/Ship/Air).
     pub(super) fn set_primary_factory(&mut self, slot: usize, producer: u32) -> bool {
         if slot >= catalog::PRIMARY_SLOTS {
@@ -399,8 +413,14 @@ impl Factory {
         if self.live_factories.binary_search(&producer).is_err() {
             return false;
         }
-        self.rallies.set(producer, x, y);
+        self.rallies.set(producer, (x, y), true);
         true
+    }
+
+    pub(super) fn reset_rally(&mut self, producer: u32, x: i32, y: i32) {
+        if self.live_factories.binary_search(&producer).is_ok() {
+            self.rallies.set(producer, (x, y), false);
+        }
     }
 
     /// Rally cell for `producer`, if any.
@@ -1347,7 +1367,7 @@ impl Factory {
             };
             let u = &b.units()[idx];
             let (rx, ry) = default_rally_for(b, rules, id, u.x, u.y, techno);
-            self.rallies.set(id, rx, ry);
+            self.rallies.set(id, (rx, ry), false);
         }
     }
 
@@ -2093,6 +2113,21 @@ fn spawn_mobile(
         let (w, h) = live_foundation(b, producer, source);
         let door = source.and_then(|id| rules.get(id)).and_then(|t| rules.barracks_door(t.index));
         let (start, preferred) = barracks_route(fx, fy, w, h, door);
+        if techno.jumpjet.is_some() {
+            // A flight trainee starts on the producer's ground slot. Its
+            // first climb restores the building underneath it. There is no
+            // pedestrian exit order or scripted walking pose before flight.
+            let origin = if b.structure_size(producer).is_some() { start } else { (fx, fy) };
+            let (x, y) = b
+                .barracks_flight_destination(origin, rallies.assigned(producer))
+                .ok_or("cannot_place")?;
+            let id = spawn_named_at(
+                b, rules, meta, next_id, type_id, origin, (SIDE_PLAYER, Placement::Door(producer)),
+            )?;
+            b.move_to(&[id], x, y);
+            promote_if_veteran(b, rules, techno, id, veteran_types);
+            return Ok(());
+        }
         let cell = infantry_exit_cell(b, (fx, fy), (w, h), start, preferred, techno.mobility)
             .ok_or("cannot_place")?;
         // Real barracks: always birth on the door and walk to preferred / ring cell so a
@@ -2360,7 +2395,14 @@ fn spawn_named_at(
     let placed = match placement {
         Placement::Exact => b.reinforce_exact(unit, techno.mobility),
         Placement::Near => b.reinforce_as(unit, techno.mobility),
-        Placement::Door(producer) => b.spawn_barracks_infantry(unit, techno.mobility, producer),
+        Placement::Door(producer) => {
+            let layer = if techno.jumpjet.is_some() {
+                rera21_sim::battle::MOBILITY_LAND
+            } else {
+                techno.mobility
+            };
+            b.spawn_barracks_infantry(unit, layer, producer)
+        }
     };
     if !placed {
         return Err("cannot_place");
@@ -2938,6 +2980,95 @@ mod tests {
         }
         assert!(!b.spawn_cell_open(7, 5, 0), "door remains the barracks footprint");
         assert_eq!(factory.rally_of(11), Some((7, 6)), "default rally unchanged");
+    }
+
+    #[test]
+    fn trained_jumpjets_take_off_from_the_door_and_release_the_infantry_queue() {
+        use rera21_sim::battle::{MOBILITY_FLY, MOBILITY_LAND, OrderTarget};
+
+        let mut data = allied_rules_sections();
+        data.get_mut("InfantryTypes").unwrap().push(("1".into(), "AIRFOOT".into()));
+        data.extend(sections(&[(
+            "AIRFOOT",
+            &[
+                ("Strength", "125"),
+                ("Cost", "600"),
+                ("Speed", "9"),
+                ("TechLevel", "3"),
+                ("Owner", "Americans"),
+                ("Prerequisite", "GAPILE"),
+                ("JumpJet", "yes"),
+                ("Locomotor", "Jumpjet"),
+                ("MovementZone", "Fly"),
+                ("SpeedType", "Hover"),
+                ("ConsideredAircraft", "yes"),
+                ("JumpjetHeight", "500"),
+                ("JumpjetClimb", "20"),
+                ("JumpjetSpeed", "30"),
+                ("BalloonHover", "yes"),
+            ],
+        )]));
+        let rules = Rules::new(&data);
+        let (mut b, mut meta, mut next_id) = yard_battle();
+        b.set_campaign(true);
+        seed_building(&mut b, &rules, &mut meta, &mut next_id, 10, "GAPOWR", (6, 2));
+        seed_building(&mut b, &rules, &mut meta, &mut next_id, 11, "GAPILE", (6, 4));
+        let mut factory = Factory::new(0);
+        factory.refresh(&b, &rules, &meta);
+        for tid in ["AIRFOOT", "AIRFOOT", "E1"] {
+            factory.build(&mut b, tid).unwrap();
+        }
+        let first = next_id;
+        let ticks = factory.view().1.unwrap().total;
+        for _ in 0..ticks {
+            factory.tick(&mut b, &rules, &mut meta, &mut next_id);
+        }
+        assert_eq!(next_id, first + 1);
+        let trainee = *b.units().last().unwrap();
+        assert_eq!((trainee.x, trainee.y, trainee.kind), (7, 5, KIND_INFANTRY));
+        assert_eq!(b.air_height(first), 0);
+        assert!(b.spawn_cell_open(7, 5, MOBILITY_FLY));
+        assert!(factory.doorway_births.is_empty());
+        assert!(factory.set_rally(11, 12, 12));
+        // Without a movement pass the first trainee still occupies the door.
+        let paid = b.credits();
+        for _ in 0..=ticks {
+            factory.tick(&mut b, &rules, &mut meta, &mut next_id);
+        }
+        assert_eq!(next_id, first + 1);
+        assert_eq!(b.credits(), paid);
+        for _ in 0..4 {
+            b.tick();
+        }
+        assert!((1..500).contains(&b.air_height(first)));
+        assert!(!b.spawn_cell_open(7, 5, MOBILITY_FLY));
+        for _ in 0..150 {
+            b.tick();
+        }
+        assert_eq!(b.air_height(first), 500);
+        let hover = *b.units().last().unwrap();
+        assert_eq!(hover.x.abs_diff(7).max(hover.y.abs_diff(5)), 1);
+        assert!(!b.spawn_cell_open(7, 5, MOBILITY_LAND));
+        assert!(b.spawn_cell_open(7, 5, MOBILITY_FLY));
+        factory.tick(&mut b, &rules, &mut meta, &mut next_id);
+        let second = first + 1;
+        assert_eq!(next_id, second + 1);
+        assert_eq!(b.credits(), paid);
+        assert_eq!(b.player_order_target(second), Some(OrderTarget::Move { x: 12, y: 12 }));
+        assert_eq!(b.unit_order_depth(second), 0);
+        for _ in 0..180 {
+            b.tick();
+        }
+        let flyer = *b.units().last().unwrap();
+        assert_eq!((flyer.x, flyer.y, b.air_height(second)), (12, 12, 500));
+        factory.reset_rally(11, 7, 6);
+        assert_eq!(factory.rallies.assigned(11), None);
+        let ticks = factory.view().1.unwrap().total;
+        for _ in 0..ticks {
+            factory.tick(&mut b, &rules, &mut meta, &mut next_id);
+        }
+        assert!(factory.view().1.is_none());
+        assert_eq!(factory.doorway_births, [(second + 1, 7, 5)]);
     }
 
     #[test]

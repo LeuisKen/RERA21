@@ -139,6 +139,13 @@ impl GroundFrame {
     }
 }
 
+/// Ground or deck tile beneath the pointer or occupied by a displayed unit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SurfaceCell {
+    pub xy: (i32, i32),
+    pub lift: u8,
+}
+
 /// Loaded isometric terrain for one map.
 pub struct Terrain {
     pub map: Map,
@@ -379,18 +386,56 @@ impl Terrain {
             rera21_match::battle::ramp_rise(self.cells[i].ramp,dx,dy))
     }
 
-    pub(crate) fn pick_surface(&self, wx:i32, wy:i32, session:&rera21_match::battle::BattleSession)
-        -> Option<(i32,i32)>
-    {
-        // Only the actual live deck can displace a ground hit. The same
-        // screen position falls back to the lower surface after demolition.
-        if let Some((x,y)) = self.pick_where(wx, wy.saturating_add(4*HALF_H), |x, y| {
-            session.bridge_height(x,y) == Some(4)
-        })
-        {
-            return Some((x,y));
+    pub(crate) fn pick_surface(
+        &self,
+        wx: i32,
+        wy: i32,
+        session: &rera21_match::battle::BattleSession,
+    ) -> Option<(i32, i32)> {
+        self.pointer_cell(wx, wy, session).map(|c| c.xy)
+    }
+
+    pub(crate) fn pointer_cell(
+        &self,
+        wx: i32,
+        wy: i32,
+        session: &rera21_match::battle::BattleSession,
+    ) -> Option<SurfaceCell> {
+        self.column_contact(wx, wy, |x, y| session.bridge_height(x, y))
+    }
+
+    /// Walk the projected column from front to back, skipping straight to
+    /// each successive diamond. A ramp raises the model anchor continuously,
+    /// but the first occupied tile is determined by its integer base level.
+    /// Test the live bridge only at the deck plane, leaving the space below
+    /// it open. Keep the same half-open pixel convention at shared edges.
+    fn column_contact(
+        &self,
+        wx: i32,
+        wy: i32,
+        bridge: impl Fn(i32, i32) -> Option<u8>,
+    ) -> Option<SurfaceCell> {
+        const DECK: i32 = 4;
+        let baseline = wy;
+        let mut row = baseline + (i32::from(self.max_z) + DECK) * HALF_H;
+        while row >= baseline {
+            let x = (2 * row + wx + HALF_W).div_euclid(2 * HALF_W);
+            let y = (2 * row - wx + HALF_W).div_euclid(2 * HALF_W);
+            let dx = (wx - (x - y) * HALF_W).abs();
+            let first = (x + y - 1) * HALF_H + (dx + 1) / 2;
+            if let Some(&index) = self.by_cell.get(&(x, y)) {
+                let level = baseline + i32::from(self.cells[index].z) * HALF_H;
+                let deck = level + DECK * HALF_H;
+                if (first..=row).contains(&deck) && bridge(x, y) == Some(DECK as u8) {
+                    return Some(SurfaceCell { xy: (x, y), lift: DECK as u8 });
+                }
+                if first <= level {
+                    return Some(SurfaceCell { xy: (x, y), lift: 0 });
+                }
+            }
+            row = first - 1;
         }
-        self.pick(wx,wy)
+        None
     }
 
     /// Cell → world pixel: `((x-y)*30, (x+y-z)*15)`.
@@ -1447,6 +1492,50 @@ mod tests {
             let contact = crate::motion::project_leptons(1280. + offset.0, 1280., f64::from(floor));
             assert_eq!((x, y + drop), contact);
         }
+    }
+
+    #[test]
+    fn pointer_column_resolves_the_front_edge_on_a_descending_slope() {
+        let mut land = terrain_with_cells(
+            (37..=43)
+                .flat_map(|x| (37..=43).map(move |y| (x, y, (43 - x) as u8, 0)))
+                .collect(),
+        );
+        for cell in &mut land.cells {
+            cell.ramp = 3;
+        }
+        let (x, y) = world_point(40, 40, 3);
+        assert_eq!(land.world(40, 40), (x, y - 8));
+        let center = Some(SurfaceCell { xy: (40, 40), lift: 0 });
+        let pick = |dx, dy| land.column_contact(x + dx, y + dy, |_, _| None);
+        // Both sides touch the raised model. Only the side above lower
+        // terrain continues to own the strip in front of the base tile.
+        for dx in [-20, 20] {
+            assert_ne!(pick(dx, -7), center);
+            assert_eq!(pick(dx, -3), center);
+            assert_eq!(pick(dx, 1), center);
+        }
+        assert_ne!(pick(-20, 5), center);
+        assert_eq!(pick(20, 11), center);
+        assert_eq!(pick(-15, 6), center);
+        assert_ne!(pick(-15, 11), center);
+    }
+
+    #[test]
+    fn pointer_column_distinguishes_water_from_a_live_deck_and_a_removed_deck() {
+        let land = terrain_with_cells(
+            (35..=45)
+                .flat_map(|x| (35..=45).map(move |y| (x, y, 0, TERRAIN_WATER)))
+                .collect(),
+        );
+        let bridge = |x, y| ((x, y) == (40, 40)).then_some(4);
+        let (x, y) = land.world(40, 40);
+        assert_eq!(land.column_contact(x, y - 60, bridge),
+                   Some(SurfaceCell { xy: (40, 40), lift: 4 }));
+        assert_eq!(land.column_contact(x, y, bridge),
+                   Some(SurfaceCell { xy: (40, 40), lift: 0 }));
+        assert_eq!(land.column_contact(x, y - 60, |_, _| None),
+                   Some(SurfaceCell { xy: (38, 38), lift: 0 }));
     }
 
     #[test]

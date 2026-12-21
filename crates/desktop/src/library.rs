@@ -22,7 +22,7 @@ const MAX_CAMPAIGN_JSON: usize = 1024 * 1024;
 const MAX_CAMPAIGN_ENTRIES: usize = 4096;
 
 const LOOSE_EXT: &[&str] = &[
-    "map", "mpr", "yrm", "ini", "pal", "shp", "vxl", "hva", "tem", "sno", "urb", "ubn", "lun",
+    "map", "mpr", "yrm", "ini", "pal", "shp", "sha", "vxl", "hva", "tem", "sno", "urb", "ubn", "lun",
     "des", "tmp", "pcx", "csf", "fnt", "idx", "bag", "wav", "pkt",
 ];
 

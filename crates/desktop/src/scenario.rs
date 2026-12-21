@@ -202,7 +202,7 @@ pub fn load(lib: &Library, cfg: &Config) -> Result<LoadedScenario, String> {
         req.map_health = map_health;
         req.skirmish_ai = req.rules.is_some();
         bind_skirmish_seats(&mut req, setup)?;
-        // MCV redeploy, crates and superweapons still need rule overrides.
+        req.mcv_redeploys = Some(setup.flags[1]);
         site_facings
     };
     // Skirmish: player and opponent share setup credits. Campaign: scenario funds.

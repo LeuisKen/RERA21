@@ -358,6 +358,7 @@ pub struct Art {
     shapes: RefCell<HashMap<String, (i32, i32, i32)>>,
     /// Building overlay / buildup metadata (independent of sprite RGBA cache).
     building_plans: RefCell<building::BuildingPlanCache>,
+    building_relief: Option<rera21_assets::shp::Frame>,
     pub(super) cache: HashMap<String, CachedSprite>,
     order: VecDeque<String>,
     cache_bytes: usize,
@@ -394,6 +395,7 @@ impl Art {
             types: HashMap::new(),
             shapes: RefCell::new(HashMap::new()),
             building_plans: RefCell::new(HashMap::new()),
+            building_relief: None,
             cache: HashMap::new(),
             order: VecDeque::new(),
             cache_bytes: 0,
@@ -447,6 +449,8 @@ impl Art {
             types: HashMap::new(),
             shapes: RefCell::new(HashMap::new()),
             building_plans: RefCell::new(HashMap::new()),
+            building_relief: lib.read("buildngz.sha").ok()
+                .and_then(|data| Shp::parse(&data).ok()?.frame(0).ok()),
             cache: HashMap::new(),
             order: VecDeque::new(),
             cache_bytes: 0,
@@ -981,6 +985,7 @@ impl Art {
             }
         }
         let fr = shp.frame(body).ok()?;
+        image.shp_bottom = Some(fr.y + fr.height as i32);
         blit_frame_indices(&mut image, &fr, pal, FrameKind::Unit);
 
         // Fixed sheet-size anchor (not per-frame opaque bounds) so walk frames stay steady.
@@ -4656,6 +4661,7 @@ Idle1=56,15,0,W\nIdle2=71,14,0,E\n",
             types: HashMap::new(),
             shapes: RefCell::new(HashMap::new()),
             building_plans: RefCell::new(HashMap::new()),
+            building_relief: None,
             cache: HashMap::new(),
             order: VecDeque::new(),
             cache_bytes: 0,
