@@ -122,6 +122,12 @@ impl BattleSession {
         self.terrain_target(ids, x, y, force).is_some()
     }
 
+    /// Only report reach for an actionable cell, without exposing its occupant.
+    pub fn terrain_attack_reach(&self, ids: &[u32], x: i32, y: i32) -> Option<bool> {
+        let (target, _) = self.terrain_target(ids, x, y, false)?;
+        Some(self.attack_in_reach(ids, target))
+    }
+
     /// Attackers engage the object. Other mobile members receive the clicked
     /// cell and must not learn the concealed target's id or follow a moving hull.
     pub(super) fn attack_terrain(

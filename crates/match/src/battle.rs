@@ -1520,6 +1520,11 @@ impl BattleSession {
             && player_owned(battle, ids)).then_some(battle)
     }
 
+    /// Called after resolving a valid attack action for a visible object.
+    pub fn attack_in_reach(&self, ids: &[u32], target: u32) -> bool {
+        self.battle.as_ref().is_some_and(|b| b.attack_in_reach(ids, target))
+    }
+
     pub fn group_pointer(&self, ids: &[u32], target: u32) -> Option<MemberAction> {
         self.group_selection(ids, target)?.group_pointer(ids, target)
     }
@@ -6629,7 +6634,9 @@ fn configure_techno(battle:&mut Battle, id:u32, techno:&Techno) -> bool {
         return false;
     }
     // GuardRange / CanPassiveAquire bind before ignore_auto; 0 keeps weapon-range detect.
-    if !battle.configure_guard(id, techno.guard_range, techno.no_passive) {
+    if !battle.configure_guard(id, techno.guard_range, techno.no_passive)
+        || !battle.configure_air_range_bonus(id, techno.air_range_bonus_256)
+    {
         return false;
     }
     // Auto-acquire only; manual attack / script attack / capture / script sell stay open.
@@ -8297,6 +8304,7 @@ mod tests {
             close_range: false,
             can_c4: false,
             guard_range: 0,
+            air_range_bonus_256: 0,
             no_passive: false,
             foundation: None,
             water_bound: false,
@@ -8390,6 +8398,7 @@ mod tests {
             close_range: false,
             can_c4: false,
             guard_range: 0,
+            air_range_bonus_256: 0,
             no_passive: false,
             foundation: None,
             water_bound: false,
@@ -8434,6 +8443,27 @@ mod tests {
         assert_eq!(spec.range_256, 6 * 256);
         assert_eq!(spec.rof, 20);
         assert!(spec.secondary.is_none());
+    }
+
+    #[test]
+    fn configuring_a_new_type_replaces_air_range_without_changing_the_weapon() {
+        let mut battle = Battle::new(
+            16,
+            4,
+            vec![
+                Unit { id: 1, side: 0, kind: 1, x: 1, y: 1, hp: 200 },
+                Unit { id: 2, side: 1, kind: 1, x: 9, y: 1, hp: 200 },
+            ],
+            vec![false; 64],
+        );
+        assert!(battle.set_mobility(2, rera21_sim::battle::MOBILITY_FLY));
+        let mut techno = sample_techno(Some(sample_weapon(3, 25, 6 * 256, 50)), None);
+        techno.air_range_bonus_256 = 4 * 256;
+        assert!(configure_techno(&mut battle, 1, &techno));
+        assert!(battle.in_attack_range(0, 1, 8));
+        techno.air_range_bonus_256 = 0;
+        assert!(configure_techno(&mut battle, 1, &techno));
+        assert!(!battle.in_attack_range(0, 1, 8));
     }
 
     #[test]

@@ -1681,6 +1681,8 @@ impl Battle {
         if self.transport.cargo[cargo_idx].agent.cooldown > 0 {
             return;
         }
+        // The rider owns the weapon and the airborne reach, not the transport.
+        let ranges = self.opentop_ranges(cargo_idx, range_bonus);
         // Active: carrier-assigned target when still hostile / living / visible.
         let mut target_id = None;
         if let Some(tid) = assigned {
@@ -1690,7 +1692,7 @@ impl Battle {
                     && self.auto_target_visible(carrier_ui, vi)
                 {
                     if self.opentop_select_weapon(cargo_idx, vi).is_some() {
-                        let range = self.opentop_range_cells(cargo_idx, range_bonus);
+                        let range = ranges[usize::from(self.air_target(vi))];
                         let dist = chebyshev(cx, cy, self.units[vi].x, self.units[vi].y);
                         if dist <= range {
                             target_id = Some(tid);
@@ -1702,13 +1704,12 @@ impl Battle {
         // Passive: scan from carrier cell when CanPassiveAquire allows.
         if target_id.is_none() {
             let no_passive = self.transport.cargo[cargo_idx].agent.no_passive;
-            let range = self.opentop_range_cells(cargo_idx, range_bonus);
             if let Some(tid) = self.nearest_hostile_from_cell(
                 carrier_ui,
                 firer_side,
                 cx,
                 cy,
-                range,
+                ranges,
                 no_passive,
             ) {
                 if let Some(vi) = self.index_of(tid) {
@@ -1739,8 +1740,8 @@ impl Battle {
         let from_id = self.transport.cargo[cargo_idx].unit.id;
         let mut fired_weapon = weapon;
         // Apply open-topped range bonus into the weapon copy for limbo fire gates.
-        fired_weapon.range_256 = fired_weapon
-            .range_256
+        fired_weapon.range_256 = self.transport.cargo[cargo_idx].agent
+            .target_range(weapon.range_256, self.air_target(vi))
             .saturating_add(range_bonus.saturating_mul(256));
         let ok = self.fire_limbo_shot(
             from_id,
@@ -1760,19 +1761,14 @@ impl Battle {
         let _ = slot;
     }
 
-    fn opentop_range_cells(&self, cargo_idx: usize, range_bonus: i32) -> i32 {
-        let entry = match self.transport.cargo.get(cargo_idx) {
-            Some(e) => e,
-            None => return range_bonus.max(0),
+    fn opentop_ranges(&self, cargo_idx: usize, range_bonus: i32) -> [i32; 2] {
+        let agent = &self.transport.cargo[cargo_idx].agent;
+        let Some(spec) = agent.spec.as_ref() else {
+            return [range_bonus.max(0); 2];
         };
-        let Some(spec) = entry.agent.spec.as_ref() else {
-            return range_bonus.max(0);
-        };
-        let mut max_r = spec.range_256 / 256;
-        if let Some(sec) = spec.secondary {
-            max_r = max_r.max(sec.range_256 / 256);
-        }
-        max_r.saturating_add(range_bonus.max(0))
+        let base = spec.secondary.map_or(spec.range_256, |w| spec.range_256.max(w.range_256));
+        [base, agent.target_range(base, true)]
+            .map(|range| (range / 256).saturating_add(range_bonus.max(0)))
     }
 
     fn opentop_select_weapon(
@@ -3436,6 +3432,38 @@ mod tests {
         assert_eq!(b.carried_count(), 1, "gunner keeps last rider");
         assert!(b.unload_all(3));
         assert_eq!(b.carried_count(), 0);
+    }
+
+    #[test]
+    fn open_topped_air_range_follows_the_passenger() {
+        for (rider_bonus, carrier_bonus, airborne, hits) in [
+            (3, 0, true, true),
+            (3, 0, false, false),
+            (0, 3, true, false),
+        ] {
+            let mut b = Battle::new(12, 4, vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                u(3, SIDE_PLAYER, KIND_TANK, 1, 2),
+                u(9, SIDE_ENEMY, KIND_INFANTRY, 8, 2),
+            ], open_map(12, 4));
+            b.set_campaign(true);
+            assert!(b.configure(1, super::super::UnitSpec {
+                max_hp: 100, targets: super::super::TARGETS_ALL,
+                range_256: 4 * 256, damage: 20, rof: 5, speed: 4,
+                armor: 0, verses: [1000; 11], secondary: None,
+            }));
+            if airborne {
+                assert!(b.set_mobility(9, super::super::MOBILITY_FLY));
+            }
+            assert!(b.configure_air_range_bonus(1, rider_bonus * 256));
+            assert!(b.configure_air_range_bonus(3, carrier_bonus * 256));
+            assert!(b.configure_open_topped(3, true));
+            assert!(b.configure_rider(1, 0, 0, true, false));
+            assert!(b.board(&[(1, 1)], 3, 4, 1));
+            let hp = b.units[b.index_of(9).unwrap()].hp;
+            b.tick_boarding();
+            assert_eq!(b.units[b.index_of(9).unwrap()].hp < hp, hits);
+        }
     }
 
     #[test]

@@ -96,6 +96,7 @@ pub struct UnitAssembly {
     pub ballistics: Option<(Ballistics, Ballistics)>,
     pub lift: Option<(u8, u8, u8)>,
     pub guard_range: Option<u16>,
+    pub air_range_bonus_256: Option<i32>,
     pub no_passive: Option<bool>,
     pub wing_slots: Option<u8>,
     pub status: Option<StatusBind>,
@@ -180,6 +181,11 @@ impl Battle {
                     .unwrap_or(false)
             });
             if !self.configure_guard(id, range, no_passive) {
+                return false;
+            }
+        }
+        if let Some(bonus) = pack.air_range_bonus_256 {
+            if !self.configure_air_range_bonus(id, bonus) {
                 return false;
             }
         }

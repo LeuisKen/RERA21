@@ -70,6 +70,22 @@ impl Default for Pips {
 }
 
 impl Pips {
+    #[cfg(test)]
+    pub(crate) fn test_infantry_strip() -> Self {
+        let crop = |w| Crop {
+            img: Image::new(w, 1, [0, 255, 0, 255].repeat(w)),
+            x: 0,
+            y: 0,
+        };
+        Self {
+            infantry_brd: Some(crop(16)),
+            unit_green: Some(crop(2)),
+            sheet_w: 2,
+            sheet_h: 1,
+            ..Self::default()
+        }
+    }
+
     /// Load palette + SHPs and AudioVisual thresholds once. Missing assets soft-fail.
     pub fn load(lib: &Library, rules: &Ini) -> Self {
         let yellow = parse_ratio(rules.get("AudioVisual", "ConditionYellow"), DEFAULT_YELLOW);

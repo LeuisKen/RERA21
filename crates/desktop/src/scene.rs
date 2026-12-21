@@ -129,7 +129,7 @@ impl DrawnFeet<'_> {
     }
 }
 
-/// Draw the world below shroud, then placement hints and the selection marquee.
+/// Draw the world below shroud, then unit markers, placement hints and the marquee.
 /// Does not paint the right-hand HUD strip.
 /// `session` supplies per-visible-vehicle turret yaw; `None` keeps body-only sprites.
 #[allow(clippy::too_many_arguments)]
@@ -178,7 +178,9 @@ pub fn draw(
         BattleResponse::State { cargo, .. } => cargo.as_deref().unwrap_or_default(),
         BattleResponse::Error { .. } => &[],
     };
-    let hover = draw_units(c, lib, art, &snap, cargo, input, poses, drawn, session, land, cam, decor, &mut decks);
+    let markers = draw_units(
+        c, lib, art, &snap, input, poses, drawn, session, land, cam, decor, &mut decks,
+    );
     // Living buildings sync lamps here (create / destroy / sell); map posts stay static.
     decor.draw_visible_lights(c, land, cam, Some(state), fog.visible_rows());
     if let Some(session) = session {
@@ -198,10 +200,10 @@ pub fn draw(
     if let Some(s) = session {
         hazards::draw_charges(c, lib, art, &snap, poses, s);
     }
-    fog.apply(c);
+    finish_world(c, fog, &markers, art, cargo, session);
     draw_cursors(c, land, state, input, cam, snap.units, session);
     draw_marquee(c, input.drag);
-    hover
+    markers.hover
 }
 
 struct Snapshot<'a> {
@@ -280,21 +282,36 @@ fn selection_index(ids: &[u32]) -> Cow<'_, [u32]> {
     }
 }
 
-fn draw_units(
+/// Only the current visibility-filtered snapshot contributes markers. Keep its
+/// depth order through compositing, even when an elevated bar projects over fog.
+struct UnitMarkers<'a> {
+    order: Vec<(&'a Pose, &'a UnitDto)>,
+    selected: Cow<'a, [u32]>,
+    inspected: Option<u32>,
+    hover: Option<u32>,
+}
+
+impl UnitMarkers<'_> {
+    fn selected_or_inspected(&self, id: u32) -> bool {
+        self.selected.binary_search(&id).is_ok()
+            || (self.selected.is_empty() && self.inspected == Some(id))
+    }
+}
+
+fn draw_units<'a>(
     c: &mut Canvas,
     lib: &Library,
     art: &mut Art,
-    snap: &Snapshot<'_>,
-    cargo: &[CargoDto],
-    input: &Input,
-    poses: &[Pose],
+    snap: &Snapshot<'a>,
+    input: &'a Input,
+    poses: &'a [Pose],
     drawn: DrawnFeet<'_>,
     session: Option<&BattleSession>,
     land: &Terrain,
     cam: (i32, i32),
     decor: &Decor,
     decks: &mut Decks<'_>,
-) -> Option<u32> {
+) -> UnitMarkers<'a> {
     let light = crate::lighting::FrameLight::new(session);
     let (order, first_above) = visible_order(poses, snap.units, art, |unit| {
         !decks.is_empty() && session.is_some_and(|s| s.deck_elevation(unit.id, unit.x, unit.y) != 0)
@@ -354,11 +371,13 @@ fn draw_units(
 
     // Rear selection edges belong behind the building. The same predicate
     // also drives the visible front edges and the health strip in pass 2.
-    let selected_ids = selection_index(&input.selected);
-    let selected_or_inspected = |id| {
-        selected_ids.binary_search(&id).is_ok()
-            || (selected_ids.is_empty() && input.inspected == Some(id))
+    let mut markers = UnitMarkers {
+        order,
+        selected: selection_index(&input.selected),
+        inspected: input.inspected,
+        hover: None,
     };
+    let order = markers.order.as_slice();
     // Unidentified enemy forms participate in ground/deck ordering but
     // never enter the roster, hover inspection, marquee or pip passes.
     let mut terrain = Vec::new();
@@ -406,7 +425,7 @@ fn draw_units(
             let form = rera21_match::battle::TerrainImage { x: unit.x, y: unit.y, lift, type_id };
             if decor.paint_disguise(c, land, light, form, (pose.x, pose.y), opacity) {
                 if hover.point.is_some() && land.in_playable(unit.x, unit.y) {
-                    hover.ground_from(index, &order, (1, 1), drawn.anchor(pose, cam));
+                    hover.ground_from(index, order, (1, 1), drawn.anchor(pose, cam));
                 }
                 continue;
             }
@@ -415,7 +434,7 @@ fn draw_units(
         let type_id = unit_type_id_ref(unit);
         let mut drew = false;
         if unit.kind == KIND_BASE {
-            if selected_or_inspected(unit.id) {
+            if markers.selected_or_inspected(unit.id) {
                 let shape = art.building_shape(type_id);
                 art.pips.draw_building_rear(c, (pose.x, pose.y), shape);
             }
@@ -483,7 +502,7 @@ fn draw_units(
                         } else {
                             (pose.x, pose.y)
                         };
-                        hover.ground_from(index, &order, size, anchor);
+                        hover.ground_from(index, order, size, anchor);
                     }
                 }
                 // Sprite already embeds soft shadow + real shape for SHP/VXL.
@@ -528,20 +547,31 @@ fn draw_units(
     if air_pending {
         art.paint_air_impacts(c, cam, snap.tick, light);
     }
-    let hover_id = hover.resolve(&order, &door_plans, &door_skip, |pose, unit, (x, y)| {
+    markers.hover = hover.resolve(order, &door_plans, &door_skip, |pose, unit, (x, y)| {
         let tid = unit_type_id_ref(unit);
         !tid.is_empty()
             && !is_synthetic(tid)
             && unit_sprite(lib, art, unit, pose, snap.tick, session, tid)
                 .is_some_and(|(img, ox, oy)| sprite_body_hit(img, ox, oy, pose.x, pose.y, x, y))
     });
-    // Pass 2: same visible order — selected + one hover target show HP pips.
-    if input.selected.is_empty() && input.inspected.is_none() && hover_id.is_none() {
-        return None;
+    markers
+}
+
+fn finish_world(
+    c: &mut Canvas,
+    fog: &Fog,
+    markers: &UnitMarkers<'_>,
+    art: &Art,
+    cargo: &[CargoDto],
+    session: Option<&BattleSession>,
+) {
+    fog.apply(c);
+    if markers.selected.is_empty() && markers.inspected.is_none() && markers.hover.is_none() {
+        return;
     }
-    for &(pose, unit) in &order {
-        let selected = selected_or_inspected(unit.id);
-        if !should_show_pips(selected, hover_id, unit.id) {
+    for &(pose, unit) in &markers.order {
+        let selected = markers.selected_or_inspected(unit.id);
+        if !should_show_pips(selected, markers.hover, unit.id) {
             continue;
         }
         let health = (unit.hp, unit_hp_max(unit));
@@ -560,7 +590,6 @@ fn draw_units(
             }
         }
     }
-    hover_id
 }
 
 /// Infantry / vehicle: fixed [`UNIT_VIEW_PAD`]. Buildings expand by foundation.
@@ -2176,6 +2205,54 @@ mod tests {
         let (order, _) = visible_order(&poses, &units, &art, |_| false);
         let pairs: Vec<_> = order.iter().map(|(p, u)| (p.id, u.id)).collect();
         assert_eq!(pairs, [(5, 5), (1, 1), (7, 7)]);
+    }
+
+    #[test]
+    fn hover_strip_survives_shroud_above_a_visible_body_but_not_a_stale_pose() {
+        let mut session = BattleSession::new();
+        let state = session.handle(
+            &serde_json::to_vec(&serde_json::json!({
+                "op": "start", "profileId": "ra2", "shroud": true,
+                "width": 16, "height": 16, "blocked": [],
+                "units": [
+                    {"id":1, "side":0, "kind":0, "x":7, "y":8, "hp":100, "sight":1},
+                    {"id":2, "side":1, "kind":0, "x":8, "y":8, "hp":100},
+                    {"id":3, "side":1, "kind":0, "x":7, "y":3, "hp":100}
+                ]
+            }))
+            .unwrap(),
+        );
+        let snap = Snapshot::from(&state).expect("battle");
+        assert!(unit_by_id(snap.units, 2).is_some());
+        assert!(unit_by_id(snap.units, 3).is_none());
+        let land = crate::terrain::test_terrain_with_map(16, 16, [0, 0, 16, 16], vec![]);
+        let mut fog = Fog::default();
+        fog.prepare(&land, land.world(8, 8), &state);
+        let mut art = Art::bare_beams_host();
+        art.pips = crate::pips::Pips::test_infantry_strip();
+        // The raised marker projects onto an unexplored row three cells up.
+        let y = ORIGIN_Y - 66;
+        let poses = [pick_pose(2, ORIGIN_X, y), pick_pose(3, ORIGIN_X + 120, y)];
+        let (order, _) = visible_order(&poses, snap.units, &art, |_| false);
+        let mut markers = UnitMarkers {
+            order,
+            selected: Cow::Borrowed(&[3]),
+            inspected: None,
+            hover: Some(2),
+        };
+        let mut canvas = Canvas::new();
+        let pixel = |c: &Canvas, x: i32| {
+            let i = ((y - 24) as usize * c.w + x as usize) * 4;
+            <[u8; 4]>::try_from(&c.pixels[i..i + 4]).unwrap()
+        };
+        canvas.clear(WHITE);
+        finish_world(&mut canvas, &fog, &markers, &art, &[], None);
+        assert_eq!(pixel(&canvas, ORIGIN_X), [0, 255, 0, 255]);
+        assert_eq!(pixel(&canvas, ORIGIN_X + 120), [0, 0, 0, 255]);
+        markers.hover = None;
+        canvas.clear(WHITE);
+        finish_world(&mut canvas, &fog, &markers, &art, &[], None);
+        assert_eq!(pixel(&canvas, ORIGIN_X), [0, 0, 0, 255]);
     }
 
     #[test]

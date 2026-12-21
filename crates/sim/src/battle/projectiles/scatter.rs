@@ -31,7 +31,7 @@ impl Battle {
         let target = self.missile_target(Some(ti), 0, 0);
         let mut point = target;
         if limit != 0 {
-            let (_, weapon) = self.select_engage_weapon(ai, ti)?;
+            let (_, weapon, _) = self.select_base_weapon(ai, ti)?;
             let range = u32::try_from(weapon.range_256).ok().filter(|&r| r != 0)?;
             let base = self.missile_target(Some(ai), 0, 0);
             let offset = rules.mount.offset(bearings.0, bearings.1);

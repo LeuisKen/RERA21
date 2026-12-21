@@ -14,6 +14,7 @@ pub enum Icon {
     Move,
     Blocked,
     Attack,
+    AttackInRange,
     Gather,
     Dynamite,
     Disarm,
@@ -30,6 +31,14 @@ pub enum Icon {
 }
 
 impl Icon {
+    pub(crate) fn attack(in_reach: bool) -> Self {
+        if in_reach {
+            Self::AttackInRange
+        } else {
+            Self::Attack
+        }
+    }
+
     fn frames(self) -> (usize, usize) {
         match self {
             Self::Arrow => (0, 1),
@@ -39,8 +48,9 @@ impl Icon {
             Self::Select => (18, 13),
             Self::Move => (31, 10),
             Self::Blocked => (41, 1),
-            Self::Attack => (53, 5),
-            Self::Gather => (58, 5),
+            Self::AttackInRange => (53, 5),
+            Self::Attack => (58, 5),
+            Self::Gather => (68, 5),
             Self::Dynamite => (204, 5),
             Self::Disarm => (369, 15),
             Self::Demolish => (309, 10),
@@ -134,6 +144,14 @@ impl Pointer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn attack_feedback_and_harvesting_use_distinct_strips() {
+        assert_eq!(Icon::attack(true).frames(), (53, 5));
+        assert_eq!(Icon::attack(false).frames(), (58, 5));
+        assert_eq!(Icon::Gather.frames(), (68, 5));
+        assert_eq!(Icon::Blocked.frames(), (41, 1));
+    }
+
     #[test]
     fn disarm_uses_the_dedicated_animated_strip() {
         assert_eq!(Icon::Disarm.frames(), (369, 15));

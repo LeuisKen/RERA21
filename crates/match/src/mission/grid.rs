@@ -210,6 +210,7 @@ mod tests {
             close_range: false,
             can_c4: false,
             guard_range: 0,
+            air_range_bonus_256: 0,
             no_passive: false,
             foundation: None,
             water_bound: false,

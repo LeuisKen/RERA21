@@ -126,6 +126,21 @@ impl Battle {
         None
     }
 
+    /// An attack reticle only promises immediate reach for a single attacker.
+    /// Group commands can involve different weapons and movement orders.
+    pub fn attack_in_reach(&self, ids: &[u32], target: u32) -> bool {
+        let [id] = ids else { return false };
+        let (Some(ai), Some(ti)) = (self.index_of(*id), self.index_of(target)) else {
+            return false;
+        };
+        let (a, t) = (&self.units[ai], &self.units[ti]);
+        ai != ti
+            && a.side == SIDE_PLAYER
+            && a.hp > 0
+            && t.hp > 0
+            && self.in_attack_range(ai, ti, super::chebyshev(a.x, a.y, t.x, t.y))
+    }
+
     /// Hover is read-only and does not run path finding or materialize ids.
     pub fn group_pointer(&self, ids: &[u32], target: u32) -> Option<MemberAction> {
         let ti = self.index_of(target)?;
@@ -307,6 +322,22 @@ mod tests {
                 ));
             }
         }
+    }
+
+    #[test]
+    fn immediate_reach_is_for_one_shooter_and_never_changes_its_orders() {
+        let mut b = squad(1);
+        b.units[4].x = 2;
+        b.units[4].y = 4;
+        let order = b.agents[0].order;
+        assert!(b.attack_in_reach(&[1], 5));
+        assert!(!b.attack_in_reach(&[1, 2], 5));
+        assert!(!b.attack_in_reach(&[2, 1], 5));
+        assert!(!b.attack_in_reach(&[1], 99));
+        assert!(!b.attack_in_reach(&[], 5));
+        b.units[4].x = 9;
+        assert!(!b.attack_in_reach(&[1], 5));
+        assert_eq!(b.agents[0].order, order);
     }
 
     #[test]

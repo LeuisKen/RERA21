@@ -561,6 +561,7 @@ struct Agent {
     pub(super) motion: motion::Motion,
     /// Auto-acquire Chebyshev cap in cells. `0` keeps full weapon-range auto detect.
     guard_range: u16,
+    air_range_bonus_256: i32,
     /// When true, refuse passive auto-acquire of new targets.
     no_passive: bool,
     /// Independent turret aim (`None` = no facing gate). See [`turret`].
@@ -576,6 +577,18 @@ struct Agent {
     path_outside: bool,
     /// Producer id while this unit is mid war-factory delivery (`None` = normal).
     factory_producer: Option<u32>,
+}
+
+impl Agent {
+    // The chassis keeps this offset when the mounted weapon changes. Apply it
+    // to a selected slot only, never to the weapon data or its minimum range.
+    fn target_range(&self, base: i32, air: bool) -> i32 {
+        if air && base > 0 && base != i32::MAX {
+            base.saturating_add(self.air_range_bonus_256)
+        } else {
+            base
+        }
+    }
 }
 
 /// Default idle agent (worker unset). Submodules should reuse this constructor.
@@ -624,6 +637,7 @@ fn idle_agent() -> Agent {
         sortie_home: 0,
         motion: motion::Motion::default(),
         guard_range: 0,
+        air_range_bonus_256: 0,
         no_passive: false,
         turret: None,
         body: None,
@@ -1151,6 +1165,18 @@ impl Battle {
             self.agents[i].motion.sail = Default::default();
         }
         self.agents[i].naval = profile;
+        true
+    }
+
+    /// Bind the unit type's additive reach against airborne targets.
+    pub fn configure_air_range_bonus(&mut self, id: u32, bonus_256: i32) -> bool {
+        let Some(i) = self.index_of(id) else {
+            return false;
+        };
+        if self.units[i].hp <= 0 {
+            return false;
+        }
+        self.agents[i].air_range_bonus_256 = bonus_256;
         true
     }
 
@@ -3154,6 +3180,14 @@ impl Battle {
     /// Unified weapon pick: `(slot, weapon)` with air / land / naval gates.
     /// Air keeps the legacy AA primary→secondary path; land/sea prefs otherwise.
     fn select_engage_weapon(&self, ai: usize, ti: usize) -> Option<(u8, WeaponRef<'_>)> {
+        let (slot, mut weapon, air) = self.select_base_weapon(ai, ti)?;
+        weapon.range_256 = self.agents[ai].target_range(weapon.range_256, air);
+        Some((slot, weapon))
+    }
+
+    // Projectile dispersion uses the authored range even when the shooter
+    // gets additional reach against the selected target.
+    fn select_base_weapon(&self, ai: usize, ti: usize) -> Option<(u8, WeaponRef<'_>, bool)> {
         let spec = self.agents.get(ai)?.spec.as_ref()?;
         if ti >= self.units.len() {
             return None;
@@ -3161,7 +3195,9 @@ impl Battle {
         let air = self.air_target(ti);
         let armor = self.agents[ti].spec.map(|s| s.armor).unwrap_or(0);
         let pref = self.weapon_preference(ai, ti, air);
-        select_weapon_pref(spec, air, armor, pref, self.agents[ai].naval.promoted)
+        let (slot, weapon) =
+            select_weapon_pref(spec, air, armor, pref, self.agents[ai].naval.promoted)?;
+        Some((slot, weapon, air))
     }
 
     fn weapon_preference(&self, ai: usize, ti: usize, air: bool) -> naval::WeaponSlotPref {

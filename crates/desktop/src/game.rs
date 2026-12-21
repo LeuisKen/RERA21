@@ -1568,7 +1568,11 @@ impl Game {
         }
         let Some(session) = self.session.as_ref() else { return Icon::Arrow; };
         if let Some(t) = target {
-            return self.input.target_action(t, session, cargo.as_deref()).icon();
+            let icon = self.input.target_action(t, session, cargo.as_deref()).icon();
+            return match icon {
+                Icon::Attack => Icon::attack(session.attack_in_reach(&self.input.selected, t.id)),
+                other => other,
+            };
         }
         if !scene::selection_has_mobile(&self.input.selected,units) {
             return Icon::Arrow;
@@ -1576,8 +1580,8 @@ impl Game {
         let (wx, wy) = screen_to_world(cam, x, y);
         match land.pick_surface(wx, wy, session) {
             Some((cx,cy)) if land.in_playable(cx,cy) => {
-                if session.can_attack_terrain(&self.input.selected, cx, cy, false) {
-                    Icon::Attack
+                if let Some(in_reach) = session.terrain_attack_reach(&self.input.selected, cx, cy) {
+                    Icon::attack(in_reach)
                 } else if session.can_gather(&self.input.selected, cx, cy) {
                     Icon::Gather
                 } else {

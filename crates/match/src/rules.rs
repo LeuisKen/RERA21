@@ -804,6 +804,8 @@ pub struct Techno {
     pub can_c4: bool,
     /// Auto-acquire Chebyshev cells from GuardRange; 0 keeps weapon-range detect.
     pub guard_range: u16,
+    /// Extra weapon reach against an airborne target, in 1/256 cells.
+    pub air_range_bonus_256: i32,
     /// True when CanPassiveAquire/Acquire is explicitly no — skip automatic new targets.
     pub no_passive: bool,
     /// Building footprint from rules `Foundation=WxH`. Units ignore.
@@ -1169,6 +1171,11 @@ fn parse_techno(lookup: &SectionIndex<'_>, id: String, kind: u8, from_aircraft: 
     let close_range = kind == 0 && is_explicit_yes(lookup.value(section, "CloseRange"));
     let can_c4 = parse_can_c4(lookup, section, kind);
     let guard_range = parse_guard_range(lookup.value(section, "GuardRange").unwrap_or(""));
+    let air_range_bonus_256 = lookup
+        .value(section, "AirRangeBonus")
+        .and_then(parse_number)
+        .filter(|&value| value != -1.0)
+        .map_or(0, |value| clamp_i32((value * 256.0).trunc() as i64));
     let no_passive = parse_no_passive(lookup, section);
     let foundation = parse_foundation(lookup.value(section, "Foundation").unwrap_or(""), kind);
     let water_bound = parse_water_bound(lookup, section, kind, &naval);
@@ -1245,6 +1252,7 @@ fn parse_techno(lookup: &SectionIndex<'_>, id: String, kind: u8, from_aircraft: 
         close_range,
         can_c4,
         guard_range,
+        air_range_bonus_256,
         no_passive,
         foundation,
         water_bound,
@@ -6044,6 +6052,22 @@ mod tests {
             ("SEAL", &[("C4", "yes")]),
         ]));
         assert_eq!(dotted.get("SEAL").unwrap().c4_delay, Some(27));
+    }
+
+    #[test]
+    fn air_range_is_a_per_type_offset_in_fractional_cells() {
+        let ini = sections(&[
+            ("VehicleTypes", &[("0", "FV"), ("1", "OTHER"), ("2", "BARE"), ("3", "DEFAULT")]),
+            ("FV", &[("AirRangeBonus", "4"), ("Strength", "200")]),
+            ("OTHER", &[("airrangebonus", "1.25"), ("Strength", "200")]),
+            ("BARE", &[("Strength", "200")]),
+            ("DEFAULT", &[("AirRangeBonus", "-1"), ("Strength", "200")]),
+        ]);
+        let rules = Rules::new(&ini);
+        assert_eq!(rules.get("FV").unwrap().air_range_bonus_256, 1024);
+        assert_eq!(rules.get("OTHER").unwrap().air_range_bonus_256, 320);
+        assert_eq!(rules.get("BARE").unwrap().air_range_bonus_256, 0);
+        assert_eq!(rules.get("DEFAULT").unwrap().air_range_bonus_256, 0);
     }
 
     #[test]

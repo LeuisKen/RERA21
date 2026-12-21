@@ -285,7 +285,7 @@ impl Battle {
     ///
     /// `observer_ui` supplies cloak / disguise visibility (usually the carrier).
     /// `firer_side` is the hostility seat (carrier side, or transport controller).
-    /// Candidates must be hostile, living, within `range_cells`, and visible to the
+    /// Candidates must be hostile, living, within the ground or air range, and visible to the
     /// observer — never treat cloaked enemies as constant-visible.
     pub(super) fn nearest_hostile_from_cell(
         &self,
@@ -293,10 +293,10 @@ impl Battle {
         firer_side: u8,
         cx: i32,
         cy: i32,
-        range_cells: i32,
+        ranges: [i32; 2],
         no_passive: bool,
     ) -> Option<u32> {
-        if no_passive || observer_ui >= self.units.len() || range_cells < 0 {
+        if no_passive || observer_ui >= self.units.len() {
             return None;
         }
         let mut best: Option<(i32, u32)> = None;
@@ -325,7 +325,7 @@ impl Battle {
                 continue;
             }
             let d = chebyshev(cx, cy, u.x, u.y);
-            if d > range_cells {
+            if d > ranges[usize::from(self.air_target(ui))] {
                 continue;
             }
             let better = match best {
@@ -361,8 +361,10 @@ impl Battle {
                 } else if max_range <= 0 {
                     Some(0)
                 } else {
-                    // dist * 256 <= range_256  ⇒  dist <= range_256 / 256
-                    u16::try_from(max_range / 256).ok()
+                    // Search both classes. Floor only after combining fractional
+                    // cells. The selected slot and actual height decide the hit.
+                    let air = self.agents[ui].target_range(max_range, true);
+                    u16::try_from(max_range.max(air) / 256).ok()
                 }
             }
             None => u16::try_from(kind_stats(self.units[ui].kind).range).ok(),
@@ -500,6 +502,80 @@ mod tests {
             beam: None,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn airborne_reach_drives_scan_pursuit_and_fire_without_changing_ground_reach() {
+        let mut b = Battle::new(40, 20, vec![
+            u(1, SIDE_PLAYER, KIND_TANK, 20, 10),
+            u(2, SIDE_ENEMY, KIND_INFANTRY, 11, 9),
+        ], open_map(40, 20));
+        assert!(b.configure(1, range_spec(6)));
+        assert!(b.configure_motion(1, 65));
+        assert!(b.configure_locomotor(1, crate::battle::LocomotorKind::Drive));
+        assert!(b.configure_air_range_bonus(1, 4 * 256));
+        let check = |b: &mut Battle, hit: bool| {
+            b.prepare_targeting_index();
+            let wanted = hit.then_some(2);
+            assert_eq!(b.in_attack_range(0, 1, 9), hit);
+            assert_eq!(b.nearest_living_in_weapon_range_scan(0, SIDE_ENEMY), wanted);
+            assert_eq!(b.try_nearest_living_in_weapon_range_spatial(0, SIDE_ENEMY), Some(wanted));
+        };
+        check(&mut b, false);
+        assert!(b.set_mobility(2, MOBILITY_FLY));
+        b.agents[1].motion.jet = 1;
+        b.agents[1].motion.air_height = crate::battle::AIR_TARGET_HEIGHT - 1;
+        check(&mut b, false);
+        b.agents[1].motion.air_height = 500;
+        check(&mut b, true);
+        b.agents[1].motion.air_height = 5 * 256;
+        check(&mut b, false);
+        b.agents[1].motion.air_height = 500;
+        assert!(b.configure_air_range_bonus(1, 0));
+        check(&mut b, false);
+        assert!(b.configure_air_range_bonus(1, 4 * 256));
+        assert!(b.configure_guard(1, 5, false));
+        b.prepare_targeting_index();
+        assert_eq!(nearest_living_in_weapon_range(&b, 0, SIDE_ENEMY), None);
+        assert!(b.in_attack_range(0, 1, 9));
+        assert_eq!(b.agents[0].spec.unwrap().range_256, 6 * 256);
+        assert_eq!(b.select_base_weapon(0, 1).unwrap().1.range_256, 6 * 256);
+        // A normal airborne unit can be fired on before the vehicle has
+        // driven a single step. No scripted jumpjet movement is needed.
+        b.agents[1].motion.jet = 0;
+        b.attack(&[1], 2);
+        let before = b.units[1].hp;
+        b.tick();
+        assert_eq!((b.units[0].x, b.units[0].y), (20, 10));
+        assert!(b.units[1].hp < before);
+    }
+
+    #[test]
+    fn air_reach_respects_slot_minimum_and_unlimited_range_on_weapon_changes() {
+        let mut b = Battle::new(32, 10, vec![
+            u(1, SIDE_PLAYER, KIND_TANK, 10, 4),
+            u(2, SIDE_ENEMY, KIND_TANK, 17, 4),
+        ], open_map(32, 10));
+        assert!(b.set_mobility(2, MOBILITY_FLY));
+        let mut spec = ground_primary_air_secondary(4, 5);
+        spec.secondary.as_mut().unwrap().range_256 += 192;
+        assert!(b.configure(1, spec));
+        assert!(b.configure_air_range_bonus(1, 320));
+        b.prepare_targeting_index();
+        assert_eq!(b.select_engage_weapon(0, 1).unwrap().0, 1);
+        assert_eq!(b.try_nearest_living_in_weapon_range_spatial(0, SIDE_ENEMY), Some(Some(2)));
+        assert!(b.configure_ballistics(1, Ballistics::default(), min_ballistics(8)));
+        assert!(!b.in_attack_range(0, 1, 7));
+        spec.secondary = None;
+        assert!(b.configure(1, spec));
+        assert!(!b.in_attack_range(0, 1, 7));
+        spec.targets = 3;
+        spec.range_256 = i32::MAX;
+        assert!(b.configure(1, spec));
+        assert_eq!(b.select_engage_weapon(0, 1).unwrap().1.range_256, i32::MAX);
+        spec.range_256 = 0;
+        assert!(b.configure(1, spec));
+        assert!(!b.in_attack_range(0, 1, 7));
     }
 
     #[test]
@@ -1079,7 +1155,7 @@ mod tests {
         assert!(b.is_cloaked(2));
         let oi = b.index_of(1).unwrap();
         // Cloaked 2 at dist 2 must lose to visible 3 at dist 3.
-        let hit = b.nearest_hostile_from_cell(oi, SIDE_PLAYER, 1, 1, 5, false);
+        let hit = b.nearest_hostile_from_cell(oi, SIDE_PLAYER, 1, 1, [5; 2], false);
         assert_eq!(hit, Some(3), "cloaked enemy must not win limbo passive scan");
     }
 }
