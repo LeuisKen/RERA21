@@ -8,6 +8,8 @@ mod infantry_fire;
 use house_ramp::Paint;
 pub(crate) use house_ramp::Owner;
 mod mining;
+mod incline;
+pub(crate) use incline::Incline;
 mod voxel_layers;
 mod voxel_light;
 use voxel_light::{VoxelPages, VoxelPalette};
@@ -239,6 +241,7 @@ pub struct SpritePose {
     pub turret_yaw32: Option<u16>,
     pub turret_model: u16,
     pub chassis_yaw32: Option<u16>,
+    pub(crate) incline: Incline,
     pub panicked: bool,
     pub stance: Option<InfantryStance>,
     /// Infantry standing fidget: `(unit_id, sim ticks since last motion)`.
@@ -248,6 +251,7 @@ pub struct SpritePose {
 /// VXL chassis / turret yaw for [`Art::raster_vehicle`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct VehicleYaw {
+    incline: Incline,
     turret_model: u16,
     facing8: u8,
     chassis_yaw32: Option<u16>,
@@ -565,6 +569,7 @@ impl Art {
                 turret_yaw32,
                 turret_model: 0,
                 chassis_yaw32: None,
+                incline: Default::default(),
                 panicked: false,
                 stance: None,
                 idle: None,
@@ -624,6 +629,7 @@ impl Art {
             turret_yaw32: pose.turret_yaw32.map(|y| y % YAW32_CIRCLE),
             turret_model: pose.turret_model,
             chassis_yaw32: pose.chassis_yaw32.map(|y| y % YAW32_CIRCLE),
+            incline: pose.incline,
             panicked: pose.panicked,
             stance: pose.stance,
             idle: pose.idle,
@@ -769,6 +775,7 @@ impl Art {
                         turret_model: pose.turret_model,
                         facing8: pose.facing,
                         chassis_yaw32: pose.chassis_yaw32,
+                        incline: pose.incline,
                         turret_yaw32: pose.turret_yaw32,
                     },
                     hva_frame,
@@ -1214,11 +1221,11 @@ fn raster_vehicle_kit(
     // Single-part and clipped models still use a single depth buffer.
     if kit.parts.len() > 1 {
         let angles = (body_rad, turret_rad.unwrap_or(body_rad));
-        if let Some(sprite) = layers.composite(stem, &kit.parts, pal, team, angles, frame) {
+        if let Some(sprite) = layers.composite(stem, &kit.parts, pal, team, angles, frame, yaw.incline) {
             return Some(sprite);
         }
     }
-    rasterize_vxl(&kit.parts, pal, body_rad, turret_rad, frame)
+    rasterize_vxl(&kit.parts, pal, body_rad, turret_rad, frame, yaw.incline)
         .map(voxel_layers::Plane::sprite)
 }
 
@@ -1325,13 +1332,14 @@ fn rasterize_vxl(
     body_rad: f32,
     turret_rad: Option<f32>,
     frame: usize,
+    incline: Incline,
 ) -> Option<voxel_layers::Plane> {
-    rasterize_voxel_parts(parts, pal, body_rad, turret_rad, frame, VoxelPass::Vehicle)
+    rasterize_voxel_parts(parts, pal, body_rad, turret_rad, frame, VoxelPass::Vehicle(incline))
 }
 
 #[derive(Clone, Copy)]
 enum VoxelPass {
-    Vehicle,
+    Vehicle(Incline),
     Mount(building::mount::Transform),
     Airframe,
     GroundProjection(usize),
@@ -1346,6 +1354,10 @@ fn rasterize_voxel_parts(
     pass: VoxelPass,
 ) -> Option<voxel_layers::Plane> {
     let light = light_dir_map();
+    let rotations = match pass {
+        VoxelPass::Vehicle(incline) => incline.rotations(),
+        _ => None,
+    };
     let mut body = Vec::new();
     let mut shadow = Vec::new();
     let mut min_sx = f32::INFINITY;
@@ -1386,14 +1398,19 @@ fn rasterize_voxel_parts(
                 }
             }
             let mut mat = section_matrix(part, section, si, frame);
-            if matches!(pass, VoxelPass::Vehicle) {
+            if matches!(pass, VoxelPass::Vehicle(_)) {
                 // Depth follows the projected section boxes, including empty
                 // space inside the model. Soft shadows have their own plane.
                 for x in [section.min[0], section.max[0]] {
                     for y in [section.min[1], section.max[1]] {
                         for z in [section.min[2], section.max[2]] {
                             let [u, v, w] = mul_mat_point(&mat, x, y, z);
-                            let row = (HALF_H * (u*(cos+sin) - v*(cos-sin)) - HEIGHT*w) * UNIT_SCALE;
+                            let row = if let Some((body, _)) = rotations {
+                                let [x, y, z] = body.apply([u*cos + v*sin, u*sin - v*cos, w]);
+                                (HALF_H * (x + y) - HEIGHT*z) * UNIT_SCALE
+                            } else {
+                                (HALF_H * (u*(cos+sin) - v*(cos-sin)) - HEIGHT*w) * UNIT_SCALE
+                            };
                             extent.0 = extent.0.min(row);
                             extent.1 = extent.1.max(row);
                         }
@@ -1407,11 +1424,14 @@ fn rasterize_voxel_parts(
             if pal.pages.is_some() && !matches!(pass, VoxelPass::GroundProjection(_))
                 && !matches!(lit_normals, Some((mode, _)) if mode == section.normals_mode)
             {
-                let pages = voxel_light::light_pages(normals, cos, sin, pitch);
+                let pages = voxel_light::light_pages(normals, cos, sin, pitch, rotations.map(|p| p.0));
                 lit_normals = Some((section.normals_mode, pages));
             }
             let step = section_step(section);
-            let cover = coverage_from_step(step, cos, sin);
+            let cover = match rotations {
+                Some((body, _)) => body.coverage(step, cos, sin),
+                None => coverage_from_step(step, cos, sin),
+            };
             for v in &section.voxels {
                 if v.color == 0 {
                     continue;
@@ -1424,15 +1444,19 @@ fn rasterize_voxel_parts(
                 // after section animation and before world yaw, for all passes.
                 let rx = (local[0] * cos + local[1] * sin) * UNIT_SCALE;
                 let ry = (local[0] * sin - local[1] * cos) * UNIT_SCALE;
-                if matches!(pass, VoxelPass::Vehicle | VoxelPass::GroundProjection(_)) {
-                    let shy = HALF_H * (rx + ry);
-                    let shx = HALF_W * (rx - ry);
+                if matches!(pass, VoxelPass::Vehicle(_) | VoxelPass::GroundProjection(_)) {
+                    let [gx, gy, gz] = match rotations {
+                        Some((_, ground)) => ground.apply([rx, ry, 0.]),
+                        None => [rx, ry, 0.],
+                    };
+                    let shy = HALF_H * (gx + gy) - HEIGHT * gz;
+                    let shx = HALF_W * (gx - gy);
                     let shy_h = cover.1.min(cover.0);
                     shadow.push(Frag {
                         normal: 0,
                         sx: shx,
                         sy: shy,
-                        z: rx + ry - 1_000.0,
+                        z: gx + gy + 2.0 * gz - 1_000.0,
                         r: 0,
                         g: 0,
                         b: 0,
@@ -1454,7 +1478,11 @@ fn rasterize_voxel_parts(
                         continue;
                     }
                 }
-                let rz = local[2] * UNIT_SCALE;
+                let point = [rx, ry, local[2] * UNIT_SCALE];
+                let [rx, ry, rz] = match rotations {
+                    Some((body, _)) => body.apply(point),
+                    None => point,
+                };
                 let sx = HALF_W * (rx - ry);
                 let sy = HALF_H * (rx + ry) - HEIGHT * rz;
                 let depth = rx + ry + rz * 2.0;
@@ -1466,7 +1494,9 @@ fn rasterize_voxel_parts(
                     _ => {
                         let ni = usize::from(v.normal).min((normals.len() / 3).checked_sub(1)?) * 3;
                         let [x, y, z] = mul_mat_normal(&mat, normals[ni], normals[ni + 1], normals[ni + 2]);
-                        (v.color, normal_code(x*cos + y*sin, x*sin - y*cos, z, light))
+                        let world = [x*cos + y*sin, x*sin - y*cos, z];
+                        let [x, y, z] = rotations.map_or(world, |(body, _)| body.apply(world));
+                        (v.color, normal_code(x, y, z, light))
                     }
                 };
                 let rgba = pal.colors.rgba(index, None);
@@ -1967,6 +1997,9 @@ fn write_sprite_cache_key(
         && frame > 0;
     let panic_tag = if panic_slot { "|P" } else { "" };
     let _ = write!(buf, "|{}|{}|{}|{}", pose.kind, pose.owner.sprite_key(), face, frame);
+    if pose.incline != Incline::default() {
+        let _ = write!(buf, "|s{}", pose.incline.key());
+    }
     match (pose.chassis_yaw32, pose.turret_yaw32) {
         (Some(body), Some(tur)) => {
             let _ = write!(
@@ -3430,6 +3463,7 @@ mod tests {
             turret_yaw32,
             turret_model: 0,
             chassis_yaw32,
+            incline: Default::default(),
             panicked,
             stance: None,
             idle: None,
@@ -3450,6 +3484,7 @@ mod tests {
             turret_yaw32: None,
             turret_model: 0,
             chassis_yaw32: None,
+            incline: Default::default(),
             panicked,
             stance,
             idle: None,
@@ -4530,6 +4565,7 @@ Idle1=56,15,0,W\nIdle2=71,14,0,E\n",
             turret_yaw32: None,
             turret_model: 0,
             chassis_yaw32: None,
+            incline: Default::default(),
             panicked: false,
             stance: None,
             idle: Some((7, 100)),
@@ -4846,18 +4882,35 @@ Idle1=56,15,0,W\nIdle2=71,14,0,E\n",
         let mut cache = voxel_layers::Layers::default();
         kit.parts.push(turret);
         let team = Paint(0);
-        for body in [0, 72, 270, 513, 2059] {
-            for tur in [0, 24, 71, 723, 2801, 5130, 9959] {
-                let a = yaw32_to_rad(body);
-                let b = yaw32_to_rad(tur);
-                let colors = VoxelPalette { colors: &pal, pages: None };
-                let expected = rasterize_vxl(&kit.parts, colors, a, Some(b), 0).unwrap().sprite();
-                let got = cache.composite("vehicle", &kit.parts, colors, team, (a,b), 0).unwrap();
-                assert_eq!((got.ox,got.oy), (expected.ox,expected.oy));
-                assert_eq!(got.image, expected.image);
+        let history = [[0; 4], [3; 4], [2; 4], [3, 3, 0, 0], [0, 3, 3, 3], [0; 4]];
+        for (pass, samples) in history.into_iter().enumerate() {
+            let incline = Incline::sample(samples);
+            for body in [0, 72, 270, 513, 2059] {
+                for tur in [0, 24, 71, 723, 2801, 5130, 9959] {
+                    let a = yaw32_to_rad(body);
+                    let b = yaw32_to_rad(tur);
+                    let colors = VoxelPalette { colors: &pal, pages: None };
+                    let expected = rasterize_vxl(&kit.parts, colors, a, Some(b), 0, incline)
+                        .unwrap().sprite();
+                    let got = cache.composite("vehicle", &kit.parts, colors, team, (a, b), 0, incline)
+                        .unwrap();
+                    assert_eq!((got.ox, got.oy), (expected.ox, expected.oy));
+                    assert_eq!(got.image, expected.image);
+                }
             }
+            // Five distinct inclines. The last pass reuses the flat layers.
+            assert_eq!(cache.entry_count(), 12 * (pass + 1).min(5));
         }
-        assert_eq!(cache.entry_count(), 12);
+    }
+
+    #[test]
+    fn vehicle_cache_distinguishes_banks_and_both_ends_of_a_transition() {
+        let mut pose = cache_pose(KIND_VEHICLE, 0, 2, 0, Some(2880), Some(2880), false);
+        let mut keys = std::collections::HashSet::new();
+        for history in [[0; 4], [1; 4], [3; 4], [3, 0, 0, 0], [3, 3, 0, 0], [3, 3, 3, 0], [0, 3, 3, 3]] {
+            pose.incline = Incline::sample(history);
+            assert!(keys.insert(sprite_cache_key("vehicle", pose)));
+        }
     }
 
     fn tiny_vxl_kit(voxel_count: usize) -> VxlVehicleKit {

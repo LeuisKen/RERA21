@@ -15,6 +15,7 @@ struct Key {
     frame: usize,
     angle: u32,
     rotating: bool,
+    incline: super::Incline,
 }
 
 #[derive(Default)]
@@ -130,6 +131,7 @@ impl Layers {
             f32::from_bits(key.angle),
             None,
             key.frame,
+            key.incline,
         )?);
         let bytes = layer.bytes();
         if bytes <= LAYER_BYTES {
@@ -152,6 +154,7 @@ impl Layers {
         team: super::Paint,
         angles: (f32, f32),
         frame: usize,
+        incline: super::Incline,
     ) -> Option<CachedSprite> {
         let key = Key {
             stem: Rc::from(stem),
@@ -159,6 +162,7 @@ impl Layers {
             frame,
             angle: angles.0.to_bits(),
             rotating: false,
+            incline,
         };
         let top_key = Key {
             angle: angles.1.to_bits(),

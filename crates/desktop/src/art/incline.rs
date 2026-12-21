@@ -1,0 +1,202 @@
+//! A ground pose is shared by all rigid parts, regardless of their yaw.
+//! Integer contact samples keep cache keys independent of camera and frame rate.
+
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub(crate) struct Incline {
+    from: u8,
+    to: u8,
+    elapsed: u8,
+}
+
+impl Incline {
+    pub(crate) fn sample(history: [u8; 4]) -> Self {
+        // The two halves of a corner have different height profiles but
+        // the same vehicle attitude. Half-height plateaus are level.
+        let [to, a, b, c] = history.map(|ramp| match ramp {
+            1..=8 | 13..=16 => ramp,
+            9..=12 => ramp - 4,
+            _ => 0,
+        });
+        for (elapsed, from) in [a, b, c].into_iter().enumerate() {
+            if from != to {
+                return Self {
+                    from,
+                    to,
+                    elapsed: elapsed as u8,
+                };
+            }
+        }
+        Self {
+            from: to,
+            to,
+            elapsed: 0,
+        }
+    }
+
+    pub(super) fn key(self) -> u16 {
+        u16::from(self.from) | (u16::from(self.to) << 5) | (u16::from(self.elapsed) << 10)
+    }
+
+    /// Shadow follows the contacted plane at once. The body takes three
+    /// simulation steps to settle, even when several steps share one draw.
+    pub(super) fn rotations(self) -> Option<(Rotation, Rotation)> {
+        if self == Self::default() {
+            return None;
+        }
+        let end = Rotor::surface(self.to);
+        let ground = end.matrix();
+        let body = if self.from == self.to {
+            ground
+        } else {
+            Rotor::surface(self.from).toward(end, self.elapsed).matrix()
+        };
+        Some((body, ground))
+    }
+}
+
+// Rotate about the horizontal cross-slope axis. The quaternion has no
+// vertical component, including during changes of slope direction.
+#[derive(Clone, Copy)]
+struct Rotor([f32; 3]);
+
+impl Rotor {
+    fn surface(ramp: u8) -> Self {
+        // Calibrated model angles, separate from the height of the footpoint.
+        let (dx, dy, degrees) = match ramp {
+            1 => (1., 0., 29.31153_f32),
+            2 => (0., 1., 29.31153),
+            3 => (-1., 0., 29.31153),
+            4 => (0., -1., 29.31153),
+            5..=8 | 13..=16 => {
+                let d = std::f32::consts::FRAC_1_SQRT_2;
+                let (x, y) = [(d, d), (-d, d), (-d, -d), (d, -d)][usize::from((ramp - 5) % 4)];
+                (x, y, if ramp < 9 { 21.357425 } else { 29.31153 })
+            }
+            _ => return Self([0., 0., 1.]),
+        };
+        let (s, c) = (degrees.to_radians() * 0.5).sin_cos();
+        Self([dy * s, -dx * s, c])
+    }
+
+    fn toward(self, end: Self, elapsed: u8) -> Self {
+        if elapsed == 0 {
+            return self;
+        }
+        let cosine = dot(self.0, end.0);
+        if cosine >= 1.0 - f32::EPSILON {
+            return end;
+        }
+        // All rotations lie in the same hemisphere.
+        let angle = cosine.acos();
+        let part = angle * (f32::from(elapsed) / 3.);
+        let inv = angle.sin().recip();
+        let (a, b) = ((angle - part).sin() * inv, part.sin() * inv);
+        Self(std::array::from_fn(|i| a * self.0[i] + b * end.0[i]))
+    }
+
+    fn matrix(self) -> Rotation {
+        let [x, y, w] = self.0;
+        let xy = 2. * x * y;
+        let xw = 2. * x * w;
+        let yw = 2. * y * w;
+        Rotation([
+            [1. - 2. * y * y, xy, yw],
+            [xy, 1. - 2. * x * x, -xw],
+            [-yw, xw, 1. - 2. * (x * x + y * y)],
+        ])
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Rotation([[f32; 3]; 3]);
+
+fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+impl Rotation {
+    #[inline]
+    pub(super) fn apply(self, v: [f32; 3]) -> [f32; 3] {
+        self.0.map(|row| dot(row, v))
+    }
+
+    pub(super) fn inverse(self, [x, y, z]: [f32; 3]) -> [f32; 3] {
+        let [a, b, c] = self.0;
+        std::array::from_fn(|i| x * a[i] + y * b[i] + z * c[i])
+    }
+
+    /// Project all three axes. A raised voxel can span columns as well as rows.
+    pub(super) fn coverage(self, step: [f32; 3], cos: f32, sin: f32) -> (f32, f32) {
+        use super::{COVER_CAP, HALF_H, HALF_W, HEIGHT, UNIT_SCALE};
+        let mut hx = 0.0_f32;
+        let mut hy = 0.0_f32;
+        for (axis, width) in [[cos, sin, 0.], [sin, -cos, 0.], [0., 0., 1.]]
+            .into_iter()
+            .zip(step)
+        {
+            let [x, y, z] = self.apply(axis);
+            let radius = width.abs() * 0.5 * UNIT_SCALE;
+            hx = hx.max((HALF_W * (x - y)).abs() * radius);
+            hy = hy.max((HALF_H * (x + y) - HEIGHT * z).abs() * radius);
+        }
+        (hx.clamp(0.51, COVER_CAP), hy.clamp(0.51, COVER_CAP))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opposing_ramps_lift_opposite_ends_and_transverse_tracks_bank() {
+        for (r, x, y) in [
+            (1, 1., 0.),
+            (2, 0., 1.),
+            (3, -1., 0.),
+            (4, 0., -1.),
+            (5, 1., 1.),
+            (6, -1., 1.),
+            (7, -1., -1.),
+            (8, 1., -1.),
+        ] {
+            let (m, _) = Incline::sample([r; 4]).rotations().unwrap();
+            assert!(m.apply([x, y, 0.])[2] > 0.48);
+            assert!(m.apply([-y, x, 0.])[2].abs() < 1e-6);
+            let v = [1., -2., 3.];
+            let inv = m.inverse(m.apply(v));
+            for k in 0..3 {
+                assert!((inv[k] - v[k]).abs() < 1e-5);
+            }
+        }
+        for r in 5..=8 {
+            assert_eq!(
+                Incline::sample([r, r + 4, r, r + 4]),
+                Incline::sample([r; 4])
+            );
+            assert_ne!(Incline::sample([r + 8; 4]), Incline::sample([r; 4]));
+        }
+        for r in [0, 17, 18, 19, 20, 255] {
+            assert!(Incline::sample([r; 4]).rotations().is_none());
+        }
+    }
+
+    #[test]
+    fn contact_shadow_changes_immediately_while_body_takes_three_steps() {
+        let axis = [-1., 0., 0.];
+        for n in 0..=3 {
+            let rising = Incline::sample(std::array::from_fn(|i| if i <= n { 3 } else { 0 }));
+            let leaving = Incline::sample(std::array::from_fn(|i| if i <= n { 0 } else { 3 }));
+            let (body, ground) = rising.rotations().unwrap();
+            let expected = (29.31153_f32.to_radians() * n as f32 / 3.).sin();
+            assert!((body.apply(axis)[2] - expected).abs() < 1e-5);
+            assert!(ground.apply(axis)[2] > 0.48);
+            if n == 3 {
+                assert!(leaving.rotations().is_none());
+            } else {
+                let (body, ground) = leaving.rotations().unwrap();
+                assert!(body.apply(axis)[2] > 0.);
+                assert_eq!(ground.apply(axis), axis);
+            }
+        }
+    }
+}

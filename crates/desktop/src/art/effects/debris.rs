@@ -406,6 +406,7 @@ impl Art {
                         turret_model: 0,
                         turret_yaw32: None,
                         chassis_yaw32: Some((sample.angle * 32 / SCALE) as u16),
+                        incline: Default::default(),
                         panicked: false,
                         stance: None,
                         idle: None,

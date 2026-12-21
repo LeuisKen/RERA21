@@ -415,6 +415,7 @@ mod tests {
                 turret_model: 0,
                 turret_yaw32: None,
                 chassis_yaw32: None,
+                incline: Default::default(),
                 panicked: false,
                 stance: None,
                 idle: None,

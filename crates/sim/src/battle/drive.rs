@@ -269,6 +269,11 @@ impl Battle {
     /// Return the physical floor, not the centre of the reserved destination.
     /// A turn may sample a corner of either lane before the cell hand-off.
     pub(super) fn floor_at_offset(&self, i: usize, offset: (i16, i16)) -> (i32, bool) {
+        let (height, deck, _) = self.ground_contact(i, offset);
+        (height, deck)
+    }
+
+    fn ground_contact(&self, i: usize, offset: Offset) -> (i32, bool, u8) {
         let u = self.units[i];
         let m = &self.agents[i].motion;
         let (dx, dy) = (i32::from(offset.0), i32::from(offset.1));
@@ -280,10 +285,44 @@ impl Battle {
             m.flags & super::FLAG_ON_BRIDGE != 0
         };
         let Some(cell) = self.terrain_grid().and_then(|g| g.get(x, y)) else {
-            return (0, false);
+            return (0, false, 0);
         };
         let deck = upper && cell.has_bridge();
-        (cell.surface_z(deck, dx - cx * 256, dy - cy * 256), deck)
+        let ramp = if deck { 0 } else { cell.ramp };
+        (cell.surface_z(deck, dx - cx * 256, dy - cy * 256), deck, ramp)
+    }
+
+    #[inline]
+    fn rolling_contact(&self, i: usize) -> Option<u8> {
+        let a = &self.agents[i];
+        let m = &a.motion;
+        if self.units[i].kind != super::KIND_TANK || m.jet != 0 || m.air_height != 0
+            || m.bridge_fall != 0
+            || (m.kind != super::LocomotorKind::Drive as u8 && a.naval.ship.is_none())
+        {
+            return None;
+        }
+        Some(self.ground_contact(i, self.surface_sample(i).contact).2)
+    }
+
+    /// Sample before spending the stride. Several steps can pass between
+    /// snapshots, and a turn can cross a ramp before the cell hand-off.
+    pub(super) fn remember_drive_surface(&mut self, i: usize) {
+        let history = self.rolling_contact(i).and_then(|ramp| {
+            let a = &self.agents[i];
+            let old = a.motion.ramp_history.unwrap_or([ramp; 3]);
+            (a.move_cooldown != 0 || old[..2] != [ramp; 2]).then_some([ramp, old[0], old[1]])
+        });
+        self.agents[i].motion.ramp_history = history;
+    }
+
+    /// Current supporting tile followed by its three preceding samples.
+    /// New and stationary objects have a settled surface immediately.
+    pub fn vehicle_surfaces_at(&self, i: usize) -> [u8; 4] {
+        if i >= self.agents.len() { return [0; 4]; }
+        let Some(ramp) = self.rolling_contact(i) else { return [0; 4] };
+        let [a, b, c] = self.agents[i].motion.ramp_history.unwrap_or([ramp; 3]);
+        [ramp, a, b, c]
     }
 
     /// Cell and world height at the last ground arrival. Reserving the

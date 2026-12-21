@@ -1131,6 +1131,16 @@ impl BattleSession {
         battle.vehicle_mount(id)
     }
 
+    /// Fetch the mount and recent ground contacts under one visibility check.
+    pub fn vehicle_pose(&self, id: u32) -> Option<(Option<(u16, u16)>, [u8; 4])> {
+        let battle = self.battle.as_ref()?;
+        let i = battle.units().binary_search_by_key(&id, |unit| unit.id).ok()?;
+        if !unit_visible(&battle.units()[i], self.vision.as_ref(), battle) {
+            return None;
+        }
+        Some((battle.vehicle_mount(id), battle.vehicle_surfaces_at(i)))
+    }
+
     /// The rotation and age are exposed only for a visible mount.
     pub fn turret_pose(&self, id: u32) -> Option<(u16, u32)> {
         let battle = self.battle.as_ref()?;

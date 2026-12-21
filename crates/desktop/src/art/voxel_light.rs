@@ -59,8 +59,18 @@ fn key(cos: f32, sin: f32, pitch: f32) -> [f32; 3] {
 
 /// Compute once per model normal table, outside the voxel loop. Section
 /// animation changes geometry after lighting has selected the colour pages.
-pub(super) fn light_pages(normals: &[f32], cos: f32, sin: f32, pitch: f32) -> [u8; 256] {
-    let light = key(cos, sin, pitch);
+pub(super) fn light_pages(
+    normals: &[f32], cos: f32, sin: f32, pitch: f32, incline: Option<super::incline::Rotation>,
+) -> [u8; 256] {
+    let light = if let Some(rotation) = incline {
+        // Invert the ground rotation in map axes before undoing the
+        // individual part yaw and the model's reflected lateral axis.
+        let [x, y, z] = key(1., 0., 0.);
+        let [x, y, z] = rotation.inverse([x, -y, z]);
+        [x*cos + y*sin, x*sin - y*cos, z]
+    } else {
+        key(cos, sin, pitch)
+    };
     let half = unit([light[0], light[1], light[2] + 1.0]);
     let mut result = [16; 256];
     for (page, v) in result[..253].iter_mut().zip(normals.chunks_exact(3)) {
@@ -93,7 +103,7 @@ mod tests {
     #[test]
     fn opposing_faces_have_distinct_light_and_keep_ambient_indices() {
         let v = key(1., 0., 0.);
-        let pages = light_pages(&[v[0], v[1], v[2], -v[0], -v[1], -v[2]], 1., 0., 0.);
+        let pages = light_pages(&[v[0], v[1], v[2], -v[0], -v[1], -v[2]], 1., 0., 0., None);
         assert!(pages[0] > 16);
         assert_eq!(pages[1], 0);
         assert_eq!(&pages[253..], &[16, 16, 16]);
@@ -106,7 +116,7 @@ mod tests {
         let lib = crate::library::Library::open(&[path], "yuri").unwrap();
         let pages = VoxelPages::read(&lib.read("voxels.vpl").unwrap()).unwrap();
         let normals = crate::art::normals_for(2).unwrap();
-        let light = light_pages(normals, 1., 0., 0.);
+        let light = light_pages(normals, 1., 0., 0., None);
         assert_eq!(light[17], 25);
         assert_eq!(pages.lookup(light[17], 92), 81);
         assert_ne!(pages.lookup(light[17], 92), pages.lookup(light[19], 92));

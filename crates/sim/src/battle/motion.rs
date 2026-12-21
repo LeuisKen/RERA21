@@ -84,6 +84,8 @@ pub(super) struct Motion {
     /// Distinguishes signed track credit from other locomotor carry units
     /// across a live ground / water or ground / air mobility change.
     pub(super) track_clock: bool,
+    /// Last three completed surface samples, newest first. None at rest.
+    pub(super) ramp_history: Option<[u8; 3]>,
     pub(super) track: super::drive::Track,
     pub(super) sail: super::sailing::Sailing,
     /// Drive: AccelerationFactor×1000 (default 30). Hover: accel seconds.
@@ -219,6 +221,7 @@ impl Battle {
             from_y: 0,
             from_bridge: false,
             track_clock: false,
+            ramp_history: None,
             track: super::drive::Track::default(),
             sail: Default::default(),
             accel,

@@ -1892,6 +1892,9 @@ impl Battle {
             }
             // Stride age depends on move_cooldown. Sample before spending it.
             self.remember_drive_target(ui);
+            if self.agents[ui].move_cooldown > 0 || self.agents[ui].motion.ramp_history.is_some() {
+                self.remember_drive_surface(ui);
+            }
             let a = &mut self.agents[ui];
             a.ground_handoff = false;
             if a.cooldown > 0 {

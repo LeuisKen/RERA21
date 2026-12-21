@@ -916,6 +916,7 @@ fn flight_pose(art: &Art, session: Option<&BattleSession>, unit: &UnitDto, pose:
         turret_yaw32: unit_turret_yaw(session, unit),
         turret_model: 0,
         chassis_yaw32,
+        incline: Default::default(),
         panicked: false,
         stance: None,
         idle: None,
@@ -979,11 +980,12 @@ fn unit_sprite<'a>(
         };
     }
     // One snapshot drives picking, shadows and the final chassis/arm composite.
-    let (turret_yaw, turret_model) = if unit.kind == KIND_VEHICLE {
-        session.and_then(|s| s.vehicle_mount(unit.id))
-            .map_or((None, 0), |(yaw, model)| (Some(yaw), model))
+    let (turret_yaw, turret_model, contacts) = if unit.kind == KIND_VEHICLE {
+        let (mount, contacts) = session.and_then(|s| s.vehicle_pose(unit.id)).unwrap_or_default();
+        let (yaw, model) = mount.map_or((None, 0), |(yaw, model)| (Some(yaw), model));
+        (yaw, model, contacts)
     } else {
-        (unit_turret_yaw(session, unit), 0)
+        (unit_turret_yaw(session, unit), 0, [0; 4])
     };
     let (facing, chassis_yaw32) = unit_body_facing(session, unit, pose);
     // Panic only for moving infantry that need it; session already gates shroud.
@@ -1011,6 +1013,7 @@ fn unit_sprite<'a>(
             turret_yaw32: turret_yaw,
             turret_model,
             chassis_yaw32,
+            incline: crate::art::Incline::sample(contacts),
             panicked,
             stance,
             idle: (sentry.is_none() && unit.kind == KIND_INFANTRY && pose.frame == 0 && pose.idle_ticks > 0)
