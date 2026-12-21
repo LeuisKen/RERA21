@@ -144,6 +144,7 @@ pub struct AbilityProfile {
     pub omni_crusher: bool,
     pub passenger_ports: Box<[[i16; 3]]>,
     pub crush_walls: bool,
+    pub tilts_when_crushing: bool,
     pub crushable: bool,
     pub deployed_crushable: bool,
     pub omni_crush_resistant: bool,
@@ -340,6 +341,7 @@ impl Default for AbilityProfile {
             omni_crusher: false,
             passenger_ports: Box::default(),
             crush_walls: false,
+            tilts_when_crushing: true,
             crushable: false,
             deployed_crushable: true,
             omni_crush_resistant: false,
@@ -552,6 +554,7 @@ fn parse_abilities(lookup: &SectionIndex<'_>, techno: &Techno) -> AbilityProfile
         } else {
             Box::default()
         },
+        tilts_when_crushing: parse_bool(lookup.value(section, "TiltsWhenCrushes").unwrap_or(""), true),
         crush_walls: lookup.value(section, "MovementZone")
             .is_some_and(|name| name.trim().eq_ignore_ascii_case("CrusherAll")),
         crushable: parse_bool(lookup.value(section, "Crushable").unwrap_or(""), kind == 0),
@@ -1130,6 +1133,19 @@ mod tests {
             );
         }
         map
+    }
+
+    #[test]
+    fn crushing_tilt_defaults_on_and_can_be_disabled_per_type() {
+        let ini = sections(&[
+            ("VehicleTypes", &[("0", "A"), ("1", "B")]),
+            ("A", &[("Strength", "100")]),
+            ("B", &[("Strength", "100"), ("TiltsWhenCrushes", "no")]),
+        ]);
+        let rules = Rules::new(&ini);
+        let tilt = |name| rules.abilities(rules.get(name).unwrap().index).unwrap().tilts_when_crushing;
+        assert!(tilt("A"));
+        assert!(!tilt("B"));
     }
 
     #[test]

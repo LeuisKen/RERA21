@@ -273,6 +273,11 @@ impl Battle {
         (height, deck)
     }
 
+    pub(super) fn track_entered_destination(&self, i: usize) -> bool {
+        let (dx, dy) = self.surface_sample(i).contact;
+        (-128..128).contains(&dx) && (-128..128).contains(&dy)
+    }
+
     fn ground_contact(&self, i: usize, offset: Offset) -> (i32, bool, u8) {
         let u = self.units[i];
         let m = &self.agents[i].motion;

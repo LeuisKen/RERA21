@@ -111,7 +111,7 @@ impl Battle {
                             self.loco_speed_class(ui),
                             false,
                             deck,
-                            self.crush_walls() || self.can_break_wall(ui),
+                            self.path_wall_pass(Some(ui)),
                         ) == 0
                     {
                         continue;

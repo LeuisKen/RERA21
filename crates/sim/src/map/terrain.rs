@@ -76,6 +76,31 @@ pub enum SpeedClass {
     Winged = 7,
 }
 
+/// Wall materials this mover may cross. The ground under a wall must still
+/// admit the mover's terrain class.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[repr(u8)]
+pub enum WallPass {
+    #[default]
+    Blocked,
+    Crushable,
+    All,
+}
+
+impl WallPass {
+    #[inline]
+    pub(crate) fn permits(self, cell: &Cell) -> bool {
+        self == Self::All || (self == Self::Crushable && cell.wall_crushable)
+    }
+}
+
+// Preserve the original all-or-nothing override for callers without a unit.
+impl From<bool> for WallPass {
+    fn from(all: bool) -> Self {
+        if all { Self::All } else { Self::Blocked }
+    }
+}
+
 /// Bridge deck on a cell (overlay). High decks sit above ground traffic.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 #[repr(u8)]
@@ -107,6 +132,8 @@ pub struct Cell {
     pub bridge_along_x: Option<bool>,
     /// Overlay / building wall flag (crushable when speed allows).
     pub wall: bool,
+    /// A live wall admitting ordinary crushers (e.g. sandbags).
+    pub wall_crushable: bool,
     /// Wall / rubble hit points; `0` = no living wall.
     pub wall_hp: u16,
     /// Terrain-object occupation bits for infantry sub-cells (`OccupationBits::ALL` = full).
@@ -127,6 +154,7 @@ impl Default for Cell {
             bridge_land: None,
             bridge_along_x: None,
             wall: false,
+            wall_crushable: false,
             wall_hp: 0,
             occupy_bits: 0,
             terrain_object: false,
@@ -238,22 +266,24 @@ pub struct Grid {
     height: u16,
     cells: Vec<Cell>,
     speeds: LandSpeeds,
+    /// Skip the additional connectivity profile on maps without soft walls.
+    crushable_walls: usize,
     /// Generation bumped on wall / bridge / land edits (path caches).
     generation: u32,
 }
 
 /// Cache key for dual-deck island ids (one slot per mover class).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct IslandKey {
+pub struct IslandKey<C = bool> {
     pub speed: SpeedClass,
     pub infantry: bool,
-    pub crush_walls: bool,
+    pub crush_walls: C,
 }
 
 /// One cached island id plane (`2 × cells`); reused across queries with the same key.
 #[derive(Clone, Debug, Default)]
 struct IslandSlot {
-    key: IslandKey,
+    key: IslandKey<WallPass>,
     /// [`Grid::generation`] observed when `ids` were last rebuilt.
     generation: u32,
     ids: Vec<u16>,
@@ -307,6 +337,14 @@ impl IslandBank {
     ///
     /// Cache key = mover class ([`IslandKey`]) + map version ([`Grid::generation`]).
     pub fn islands(&mut self, grid: &Grid, key: IslandKey) -> &[u16] {
+        self.islands_for(grid, IslandKey {
+            speed: key.speed,
+            infantry: key.infantry,
+            crush_walls: key.crush_walls.into(),
+        })
+    }
+
+    pub(crate) fn islands_for(&mut self, grid: &Grid, key: IslandKey<WallPass>) -> &[u16] {
         let generation = grid.generation();
         if let Some(i) = self
             .slots
@@ -354,6 +392,7 @@ impl Grid {
         self.width = width;
         self.height = height;
         self.cells = vec![Cell::default(); n];
+        self.crushable_walls = 0;
         self.generation = self.generation.wrapping_add(1);
     }
 
@@ -442,9 +481,21 @@ impl Grid {
 
     /// Place or refresh a wall overlay. `hp == 0` clears.
     pub fn set_wall(&mut self, x: i32, y: i32, hp: u16) -> bool {
+        self.set_wall_with_crushability(x, y, hp, false)
+    }
+
+    #[inline]
+    pub(crate) fn has_crushable_walls(&self) -> bool {
+        self.crushable_walls != 0
+    }
+
+    pub fn set_wall_with_crushability(&mut self, x: i32, y: i32, hp: u16, crushable: bool) -> bool {
         let Some(cell) = self.get_mut(x, y) else {
             return false;
         };
+        let was_crushable = cell.wall_crushable;
+        let crushable = hp > 0 && crushable;
+        cell.wall_crushable = crushable;
         if hp == 0 {
             cell.wall = false;
             cell.wall_hp = 0;
@@ -454,6 +505,8 @@ impl Grid {
             cell.wall_hp = hp;
             cell.land = LandKind::Wall;
         }
+        self.crushable_walls += usize::from(crushable);
+        self.crushable_walls -= usize::from(was_crushable);
         self.generation = self.generation.wrapping_add(1);
         true
     }
@@ -467,11 +520,7 @@ impl Grid {
             return false;
         }
         if damage >= cell.wall_hp {
-            cell.wall = false;
-            cell.wall_hp = 0;
-            cell.land = LandKind::from_terrain_byte(cell.terrain);
-            self.generation = self.generation.wrapping_add(1);
-            return true;
+            return self.set_wall(x, y, 0);
         }
         cell.wall_hp = cell.wall_hp.saturating_sub(damage);
         self.generation = self.generation.wrapping_add(1);
@@ -542,7 +591,7 @@ impl Grid {
         speed: SpeedClass,
         infantry: bool,
         on_bridge: bool,
-        crush_walls: bool,
+        crush_walls: impl Into<WallPass>,
     ) -> u16 {
         let Some(cell) = self.get(x, y) else {
             return 0;
@@ -555,7 +604,7 @@ impl Grid {
         let Some(mut land) = cell.land_for(on_bridge) else {
             return 0;
         };
-        if land == LandKind::Wall && crush_walls {
+        if land == LandKind::Wall && crush_walls.into().permits(cell) {
             land = LandKind::from_terrain_byte(cell.terrain);
         }
         if !on_bridge && speed != SpeedClass::Winged && cell.object_blocks(infantry) {
@@ -666,7 +715,7 @@ impl Grid {
         speed: SpeedClass,
         infantry: bool,
         to_bridge: bool,
-        crush_walls: bool,
+        crush_walls: impl Into<WallPass>,
         base: u32,
     ) -> u32 {
         let mod_speed = self.passable_speed(to_x, to_y, speed, infantry, to_bridge, crush_walls);
@@ -687,7 +736,7 @@ impl Grid {
         speed: SpeedClass,
         infantry: bool,
         to_bridge: bool,
-        crush_walls: bool,
+        crush_walls: impl Into<WallPass>,
     ) -> u32 {
         let base = Self::octile_step_base(to.0 - from.0, to.1 - from.1);
         self.weighted_step_cost(to.0, to.1, speed, infantry, to_bridge, crush_walls, base)
@@ -702,10 +751,11 @@ impl Grid {
         &self,
         speed: SpeedClass,
         infantry: bool,
-        crush_walls: bool,
+        crush_walls: impl Into<WallPass>,
         ids: &mut Vec<u16>,
         stack: &mut Vec<usize>,
     ) {
+        let crush_walls = crush_walls.into();
         let cells = self.cells.len();
         let need = cells.saturating_mul(2);
         if ids.len() != need {
@@ -949,6 +999,37 @@ mod tests {
             g.passable_speed(0, 0, SpeedClass::Foot, true, true, false),
             1000
         );
+    }
+
+    #[test]
+    fn crushable_wall_keeps_underlying_cost_and_resets_on_replacement() {
+        let mut grid = Grid::default();
+        grid.resize(3, 1);
+        let mut speeds = LandSpeeds::default();
+        speeds.set(LandKind::Road, SpeedClass::Track, 800);
+        grid.set_land_speeds(speeds);
+        grid.cells_mut()[1].terrain = 11;
+        grid.cells_mut()[2].terrain = 9;
+        let cost = |g: &Grid, x, walls: WallPass| {
+            g.weighted_step_cost(x, 0, SpeedClass::Track, false, false, walls, 1000)
+        };
+        for x in [1, 1, 2] {
+            assert!(grid.set_wall_with_crushability(x, 0, 50, true));
+        }
+        assert!(grid.has_crushable_walls());
+        assert_eq!(cost(&grid, 1, WallPass::Blocked), 0);
+        assert_eq!(cost(&grid, 1, WallPass::Crushable), 1250);
+        assert_eq!(cost(&grid, 2, WallPass::All), 0);
+        assert!(!grid.damage_wall(1, 0, 49));
+        assert_eq!(cost(&grid, 1, WallPass::Crushable), 1250);
+        assert!(grid.set_wall(1, 0, 50));
+        assert_eq!(cost(&grid, 1, WallPass::Crushable), 0);
+        assert_eq!(cost(&grid, 1, WallPass::All), 1250);
+        assert!(grid.has_crushable_walls());
+        assert!(grid.damage_wall(2, 0, 50));
+        assert!(!grid.has_crushable_walls());
+        assert!(!grid.cells()[2].wall_crushable);
+        assert_eq!(grid.cells()[2].land, LandKind::Water);
     }
 
     #[test]

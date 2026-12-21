@@ -242,6 +242,7 @@ impl SessionAbilities {
                 return false;
             }
         }
+        battle.set_tilts_when_crushing(id, profile.tilts_when_crushing);
         battle.configure_crushing(id, rera21_sim::battle::CrushProfile {
             crusher: profile.crusher,
             omni_crusher: profile.omni_crusher,

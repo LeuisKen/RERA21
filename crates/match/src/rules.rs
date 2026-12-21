@@ -101,6 +101,8 @@ pub struct Rules {
     miners: BTreeMap<String, MinerDefinition>,
     /// Zero-based map overlay slots. Non-wall overlays carry no blocking HP.
     pub(crate) overlay_walls: Vec<u16>,
+    /// Same zero-based slots as overlay_walls. Unspecified walls need CrusherAll.
+    pub(crate) overlay_crushable: Vec<bool>,
     /// Riparius.Value credits per ore unit (default 25).
     pub ore_value: u32,
     /// Cruentus.Value credits per gem unit (default 50).
@@ -189,6 +191,7 @@ impl Default for Rules {
             queue_capacity: DEFAULT_QUEUE_CAPACITY,
             miners: BTreeMap::new(),
             overlay_walls: Vec::new(),
+            overlay_crushable: Vec::new(),
             ore_value: DEFAULT_ORE_VALUE,
             gem_value: DEFAULT_GEM_VALUE,
             harvester_too_far: DEFAULT_HARVESTER_TOO_FAR,
@@ -345,6 +348,7 @@ impl Rules {
         let (powerups, icbm_type) = parse_powerups(&lookup);
         let radiation = general.radiation.to_rules();
         let rad_deploys = collect_rad_deploys(&lookup, &by_id);
+        let (overlay_walls, overlay_crushable) = parse_overlay_walls(&lookup);
         Self {
             skirmish_teams: teams::load(&lookup, &by_id),
             has_skirmish_teams: lookup.get("AITriggerTypes").is_some(),
@@ -352,7 +356,8 @@ impl Rules {
             overload: parse_overload(&lookup),
             queue_capacity: general.queue_capacity,
             miners: parse_miner_profiles(&lookup, general.chrono_harv_too_far),
-            overlay_walls: parse_overlay_walls(&lookup),
+            overlay_walls,
+            overlay_crushable,
             ore_value: parse_ore_gem_value(
                 lookup.value("Riparius", "Value").unwrap_or(""),
                 DEFAULT_ORE_VALUE,
@@ -2058,12 +2063,13 @@ fn parse_ore_gem_value(raw: &str, default: u32) -> u32 {
 
 /// Map IDs index the ordered, case-insensitively deduplicated type list.
 /// Numeric keys in the INI are labels and can start at one or have gaps.
-fn parse_overlay_walls(lookup: &SectionIndex<'_>) -> Vec<u16> {
+fn parse_overlay_walls(lookup: &SectionIndex<'_>) -> (Vec<u16>, Vec<bool>) {
     let Some(types) = lookup.get("OverlayTypes") else {
-        return Vec::new();
+        return Default::default();
     };
     let mut seen = BTreeSet::new();
     let mut walls = Vec::with_capacity(types.len());
+    let mut crushable = Vec::with_capacity(types.len());
     for (key, raw) in types {
         let name = raw.trim();
         if key.trim().parse::<i32>().is_err() || name.is_empty()
@@ -2077,8 +2083,9 @@ fn parse_overlay_walls(lookup: &SectionIndex<'_>) -> Vec<u16> {
             0
         };
         walls.push(hp);
+        crushable.push(hp != 0 && is_explicit_yes(lookup.value(name, "Crushable")));
     }
-    walls
+    (walls, crushable)
 }
 
 /// VehicleTypes-only miners: Harvester=yes or id CMIN/HARV, non-flying, Storage 1..=65535.

@@ -2,7 +2,6 @@
 //! broken span is invisible. Damage and repairs only switch cached frames.
 
 use super::*;
-use rera21_match::battle::BattleSession;
 use std::borrow::Cow;
 
 #[derive(Clone, Copy)]
@@ -202,28 +201,6 @@ impl Sheets {
             return None;
         }
         self.frames.get(&(id, body_frame(id, data, x, y))).copied()
-    }
-}
-
-impl Decor {
-    pub(super) fn live_frame(
-        &self,
-        item: &DrawItem,
-        session: Option<&BattleSession>,
-    ) -> Option<Frame> {
-        if let Some((id, data, alive)) = item
-            .bridge
-            .and_then(|_| session?.bridge_overlay(item.cell_rx, item.cell_ry))
-        {
-            return self
-                .bridges
-                .lookup(item.cell_rx, item.cell_ry, id, data, alive);
-        }
-        Some(Frame {
-            body: item.body,
-            shadow: item.shadow,
-            shadow_start: item.shadow_start,
-        })
     }
 }
 

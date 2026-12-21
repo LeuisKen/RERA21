@@ -134,9 +134,15 @@ impl Anchor {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum OverlayState {
+    Cached,
+    Bridge,
+    Wall(u8),
+}
+
 struct DrawItem {
-    /// Original overlay id for a dynamic bridge section.
-    bridge: Option<u8>,
+    overlay: OverlayState,
     /// Fractional cell for projection (foundation centers).
     rx: f64,
     ry: f64,
@@ -316,7 +322,7 @@ impl Decor {
                 };
                 let high = is_high_bridge(id);
                 items.push(DrawItem {
-                    bridge: Some(overlay.id),
+                    overlay: OverlayState::Bridge,
                     rx: f64::from(rx),
                     ry: f64::from(ry),
                     cell_rx: rx,
@@ -363,8 +369,11 @@ impl Decor {
             if body == usize::MAX {
                 continue;
             }
+            // The upright face occludes a vehicle approaching from behind
+            // until the impact removes this overlay. Never register its shadow.
+            frames[body].cache_upright();
             items.push(DrawItem {
-                bridge: None,
+                overlay: OverlayState::Wall(overlay.id),
                 rx: f64::from(rx),
                 ry: f64::from(ry),
                 cell_rx: rx,
@@ -474,7 +483,7 @@ impl Decor {
                 // different masks, even if they share the same source frame.
                 frames[body].cache_upright();
                 items.push(DrawItem {
-                    bridge: None,
+                    overlay: OverlayState::Cached,
                     rx: f64::from(rx),
                     ry: f64::from(ry),
                     cell_rx: rx,
@@ -646,7 +655,7 @@ impl Decor {
                     &mut anim_layers,
                 );
                 items.push(DrawItem {
-                    bridge: None,
+                    overlay: OverlayState::Cached,
                     rx: f64::from(rx),
                     ry: f64::from(ry),
                     cell_rx: rx,
@@ -841,6 +850,34 @@ impl Decor {
         }
         draw_lamp_items(&self.lamps, &live.items, c, land, cam, visible_rows);
         draw_alpha_items(&self.alphas, &live.alphas, c, land, cam);
+    }
+
+    /// Resolve only culled-in items. A removed piece must skip the entire
+    /// draw, including its shadow mask and any scenery depth registration.
+    fn live_frame(
+        &self,
+        item: &DrawItem,
+        session: Option<&BattleSession>,
+    ) -> Option<bridges::Frame> {
+        let (x, y) = (item.cell_rx, item.cell_ry);
+        match (item.overlay, session) {
+            (OverlayState::Bridge, Some(session)) => {
+                if let Some((id, data, alive)) = session.bridge_overlay(x, y) {
+                    return self.bridges.lookup(x, y, id, data, alive);
+                }
+            }
+            (OverlayState::Wall(id), Some(session)) => {
+                if session.wall_overlay(x, y, id) == Some(false) {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+        Some(bridges::Frame {
+            body: item.body,
+            shadow: item.shadow,
+            shadow_start: item.shadow_start,
+        })
     }
 
     pub(crate) fn paint_items(
@@ -1839,7 +1876,7 @@ fn mineral_pattern(id: u8, x: i32, y: i32, ramp: u8) -> Option<u8> {
 fn mineral_item(x: i32, y: i32, id: u8, data: u8, art: MineralArt, sheets: &[Vec<usize>]) -> DrawItem {
     let sheet = &sheets[art.sheet];
     DrawItem {
-        bridge: None,
+        overlay: OverlayState::Cached,
         rx: f64::from(x),
         ry: f64::from(y),
         cell_rx: x,
@@ -3248,6 +3285,13 @@ mod tests {
 
         assert_eq!(sample(0, 0), Some(rgba8(0, 63, 0)), "ore → overlay pal");
         assert_eq!(sample(1, 0), Some(rgba8(0, 0, 63)), "wall → unit pal");
+        let wall = decor.items.iter().find(|item| item.cell_rx == 1).unwrap();
+        assert_eq!(wall.overlay, OverlayState::Wall(10));
+        assert!(decor.frames[wall.body].has_relief());
+        for session in [None, Some(&BattleSession::new())] {
+            let frame = decor.live_frame(wall, session).expect("preview retains map wall");
+            assert_eq!((frame.body, frame.shadow), (wall.body, wall.shadow));
+        }
         assert_eq!(sample(0, 2), Some(rgba8(63, 0, 0)), "tree → iso pal");
         assert_eq!(sample(0, 3), Some(rgba8(0, 0, 63)), "ore tree → unit pal");
 

@@ -1913,6 +1913,8 @@ impl Battle {
                 self.remember_drive_surface(ui);
             }
             let a = &mut self.agents[ui];
+            // Spend last step's impulse before a new contact can be committed.
+            a.motion.rock.advance();
             a.ground_handoff = false;
             if a.cooldown > 0 {
                 a.cooldown -= 1;
@@ -1920,6 +1922,9 @@ impl Battle {
             if a.move_cooldown > 0 {
                 a.move_cooldown -= 1;
                 if let Some(walk) = &mut a.motion.walk { walk.advance(); }
+                if a.motion.wall_crossing {
+                    self.check_wall_crossing(ui);
+                }
             }
         }
     }
@@ -2356,9 +2361,6 @@ impl Battle {
                 if station.is_none() && !self.prepare_drive_step(ui, dx, dy) {
                     continue;
                 }
-                if !entering && exit.is_none() {
-                    self.admit_drive_bend(ui, (nx, ny));
-                }
                 let from = self.cell_index(ux, uy);
                 let to = self.cell_index(nx, ny);
                 let infantry = self.units[ui].kind == KIND_INFANTRY
@@ -2369,6 +2371,11 @@ impl Battle {
                     && self.agents[ui].mobility != MOBILITY_FLY
                     && self.last_path_on_bridge()
                     && self.terrain_grid().and_then(|g| g.get(nx, ny)).is_some_and(|c| c.has_bridge()));
+                let ordinary = !entering && exit.is_none() && station.is_none() && boarding_deck.is_none();
+                let wall_leg = self.prepare_wall_leg(ui, (nx, ny), ordinary && !on_bridge);
+                if !entering && exit.is_none() && !wall_leg {
+                    self.admit_drive_bend(ui, (nx, ny));
+                }
                 let walk = if self.is_walking_infantry(ui) {
                     let Some(leg) = self.walking_leg(ui, (nx, ny), on_bridge, boarding_deck.is_some()) else {
                         continue;
@@ -2395,7 +2402,8 @@ impl Battle {
                     let upper = on_bridge && self.high_deck_at(t);
                     let crush = !infantry && mode != MOBILITY_FLY && !entering && exit.is_none()
                         && self.deck_mark(t, upper) != 0 && self.can_crush_cell(ui, t, upper);
-                    self.agents[ui].motion.crush_layer = crush.then_some(upper);
+                    let wall = wall_leg && self.can_crush_wall_at(ui, nx, ny);
+                    self.agents[ui].motion.crush_layer = (crush || wall).then_some(upper);
                     self.occ_vacate_ground(f, mode, mark);
                     if boarding_deck.is_some() {
                         // The host keeps its solid mark. Only the passenger's
@@ -2441,6 +2449,9 @@ impl Battle {
                     }
                     None => self.commit_travel_stride(ui, dx != 0 && dy != 0, coasting),
                 };
+                if self.agents[ui].motion.wall_crossing {
+                    self.check_wall_crossing(ui);
+                }
                 if self.agents[ui].motion.crush_layer.is_some() && self.agents[ui].move_cooldown == 0 {
                     self.arrive_crush_stride(ui);
                 }
@@ -2874,7 +2885,8 @@ impl Battle {
         let mut upper_claims = alloc::collections::BTreeSet::new();
         // A cell passed over by one class may be open to the next. Keep a
         // monotone cursor per terrain capability and layer, sharing claims.
-        const PROFILES: usize = (crate::map::terrain::SpeedClass::Winged as usize + 1) * 2 * 2;
+        const WALL_PROFILES: usize = crate::map::terrain::WallPass::All as usize + 1;
+        const PROFILES: usize = (crate::map::terrain::SpeedClass::Winged as usize + 1) * 2 * WALL_PROFILES;
         let mut rings: [Option<rings::Rings>; 5 * PROFILES + 1] = [const { None }; 5 * PROFILES + 1];
         let detailed = self.terrain_grid().is_some();
         let high_goal = self.cell_index(x, y).is_some_and(|cell| self.high_deck_at(cell));
@@ -2887,7 +2899,7 @@ impl Battle {
             let mover = ui.filter(|_| detailed && !air)
                 .map(|i| (i, self.ground_mover_at(id, mode, Some(i))));
             let profile = mover.map_or(0, |(_, m)| {
-                (m.speed as usize * 2 + m.infantry as usize) * 2 + m.crush_walls as usize
+                (m.speed as usize * 2 + m.infantry as usize) * WALL_PROFILES + m.crush_walls as usize
             });
             let elevated = high_goal && matches!(mode, MOBILITY_LAND | MOBILITY_AMPHIBIOUS)
                 && self.move_surface_at(x, y, mode, mover).is_some_and(|(_, deck)| deck);

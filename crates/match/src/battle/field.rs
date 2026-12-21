@@ -102,6 +102,7 @@ pub struct FieldHost {
     bridge_destruction: bool,
     bridge_strength: u16,
     overlay_walls: Vec<u16>,
+    overlay_crushable: Vec<bool>,
     /// Resolved mineral growth pulse interval (Riparius / GrowthRate / 300).
     mineral_pulse: u32,
     grant_buf: Vec<CrateGrant>,
@@ -149,6 +150,7 @@ impl FieldHost {
             bridge_destruction,
             bridge_strength: rules.map_or(1000, |r| r.general.combat.bridge_strength),
             overlay_walls: rules.map(|r| r.overlay_walls.clone()).unwrap_or_default(),
+            overlay_crushable: rules.map(|r| r.overlay_crushable.clone()).unwrap_or_default(),
             mineral_pulse,
             grant_buf: Vec::new(),
             gas_buf: Vec::new(),
@@ -175,13 +177,15 @@ impl FieldHost {
                 continue;
             }
             let wall_hp = self.overlay_walls.get(usize::from(id)).copied().unwrap_or(0);
-            let _ = battle.field_add_overlay(FieldOverlay {
+            let crushable = wall_hp != 0 && self.overlay_crushable.get(usize::from(id)).copied().unwrap_or(false);
+            let overlay = FieldOverlay {
                 x: x as i16,
                 y: y as i16,
                 overlay_id: id,
                 value,
                 wall_hp,
-            });
+            };
+            let _ = battle.field_add_overlay_with_crushability(overlay, crushable);
         }
         for &(x, y, kind, w, h, crater, burn) in smudges {
             let _ = battle.field_add_smudge(FieldSmudge {
@@ -327,6 +331,19 @@ impl FieldHost {
     /// CratesAppear latch from open (campaign triggers still spawn via CreateCrate).
     pub fn crates_appear(&self) -> bool {
         self.crates_appear
+    }
+}
+
+impl super::BattleSession {
+    /// Live state of a destructible map wall. Keep the authored frame for
+    /// unbound terrain, other overlay types and cells still under shroud.
+    pub fn wall_overlay(&self, x: i32, y: i32, id: u8) -> Option<bool> {
+        let strength = *self.bindings.field.overlay_walls.get(usize::from(id))?;
+        if strength == 0 || !self.explored_cell(x, y) {
+            return None;
+        }
+        let cell = self.battle.as_ref()?.terrain_grid()?.get(x, y)?;
+        Some(cell.wall && cell.wall_hp > 0)
     }
 }
 
@@ -584,6 +601,31 @@ mod tests {
     }
 
     #[test]
+    fn seeded_walls_use_overlay_crushability_and_clear_it_on_replacement() {
+        let rules = Rules::new(&sections(&[
+            ("OverlayTypes", &[("1", "GASAND"), ("2", "CAFNCP"), ("3", "HEAVY"), ("4", "ORE")]),
+            ("GASAND", &[("Wall", "yes"), ("Crushable", "yes")]),
+            ("CAFNCP", &[("Wall", "yes"), ("Crushable", "true")]),
+            ("HEAVY", &[("Wall", "yes")]),
+            ("ORE", &[("Crushable", "yes")]),
+        ]));
+        let mut battle = Battle::new(4, 1, vec![], vec![false; 4]);
+        let mut grid = rera21_sim::map::Grid::default();
+        grid.resize(4, 1);
+        assert!(battle.bind_terrain(grid));
+        let host = FieldHost::bind(&mut battle, Some(&rules), 1, false, 3);
+        host.seed_map(&mut battle, &[(0, 0, 0, 0), (1, 0, 1, 0), (2, 0, 2, 0), (3, 0, 3, 0)], &[], &[]);
+        let cells = battle.terrain_grid().unwrap().cells();
+        assert!(cells[0].wall_crushable && cells[1].wall_crushable);
+        assert!(cells[2].wall && !cells[2].wall_crushable);
+        assert!(!cells[3].wall && !cells[3].wall_crushable);
+        host.seed_map(&mut battle, &[(0, 0, 2, 0), (1, 0, 3, 0)], &[], &[]);
+        let cells = battle.terrain_grid().unwrap().cells();
+        assert!(cells[0].wall && !cells[0].wall_crushable);
+        assert!(!cells[1].wall && !cells[1].wall_crushable);
+    }
+
+    #[test]
     fn overlay_walls_follow_list_order_and_leave_minerals_walkable() {
         let mut ini = sections(&[("BARRIER", &[("Wall", "yes"), ("Strength", "900")])]);
         let mut names: Vec<_> = (1..=26).map(|i| (i.to_string(), format!("SCENERY{i}"))).collect();
@@ -598,6 +640,33 @@ mod tests {
         let overlays = battle.field_overlays();
         assert_eq!(overlays[0].wall_hp, 900);
         assert_eq!(overlays[1].wall_hp, 0);
+    }
+
+    #[test]
+    fn wall_overlay_follows_live_terrain_only_for_bound_walls() {
+        let rules = Rules::new(&sections(&[
+            ("OverlayTypes", &[("0", "FENCE"), ("1", "ROCK")]),
+            ("FENCE", &[("Wall", "yes"), ("Strength", "100")]),
+        ]));
+        let mut session = super::super::BattleSession::new();
+        let mut battle = Battle::new(4, 4, vec![], vec![false; 16]);
+        let mut grid = rera21_sim::map::terrain::Grid::default();
+        grid.resize(4, 4);
+        assert!(battle.bind_terrain(grid));
+        let field = FieldHost::bind(&mut battle, Some(&rules), 1, false, 1);
+        field.seed_map(&mut battle, &[(1, 1, 0, 0), (2, 1, 1, 0)], &[], &[]);
+        session.bindings.field = field;
+        session.width = 4;
+        session.height = 4;
+        session.battle = Some(battle);
+        assert_eq!(session.wall_overlay(1, 1, 0), Some(true));
+        assert_eq!(session.wall_overlay(2, 1, 1), None);
+        assert_eq!(session.wall_overlay(1, 1, 2), None);
+        assert_eq!(session.wall_overlay(-1, 1, 0), None);
+        assert!(!session.battle.as_mut().unwrap().damage_terrain_wall(1, 1, 99));
+        assert_eq!(session.wall_overlay(1, 1, 0), Some(true));
+        assert!(session.battle.as_mut().unwrap().damage_terrain_wall(1, 1, 1));
+        assert_eq!(session.wall_overlay(1, 1, 0), Some(false));
     }
 
     #[test]

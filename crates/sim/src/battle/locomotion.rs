@@ -428,9 +428,11 @@ impl Battle {
         true
     }
 
-    pub(in crate::battle) fn can_break_wall(&self, ui: usize) -> bool {
-        let p = self.unit_crush_profile(ui);
-        (p.crusher || p.omni_crusher) && p.crush_walls
+    /// The approach switch does not suppress recoil at actual contact.
+    pub fn set_tilts_when_crushing(&mut self, id: u32, enabled: bool) -> bool {
+        let Some(ui) = self.index_of(id) else { return false };
+        self.agents[ui].motion.suppress_crush_tilt = !enabled;
+        true
     }
 
     /// Read bound locomotor kind (`Foot` when missing).
@@ -633,7 +635,7 @@ impl Battle {
         let speed = self.loco_speed_class(ui);
         let infantry = u.kind == KIND_INFANTRY;
         let on_bridge = self.agents[ui].motion.flags & FLAG_ON_BRIDGE != 0;
-        let crush = self.crush_walls() || self.can_break_wall(ui);
+        let crush = self.path_wall_pass(Some(ui));
         grid.passable_speed(u.x, u.y, speed, infantry, on_bridge, crush)
     }
 
@@ -936,6 +938,7 @@ impl Battle {
     /// An aborted stride cannot kill the unit it was approaching. Restore
     /// the source if it is still open, never overwrite a following vehicle.
     pub(in crate::battle) fn cancel_crush_stride(&mut self, ui: usize) {
+        self.agents[ui].motion.wall_crossing = false;
         let Some(upper) = self.agents[ui].motion.crush_layer else { return };
         self.ensure_occupancy();
         self.agents[ui].motion.crush_layer = None;
@@ -976,11 +979,16 @@ impl Battle {
         if self.deck_mark(cell, upper) == ui as u32 + 1
             && upper == (self.unit_on_bridge(u.id) && self.high_deck_at(cell))
             && u.hp > 0 && self.agents[ui].motion.bridge_fall == 0
-            && !self.crush_at_contact(ui, cell, upper)
-            && self.covered_crush_target(cell, upper).is_some_and(|i| self.units[i].hp > 0)
         {
-            self.cancel_crush_stride(ui);
-            return;
+            if !self.crush_at_contact(ui, cell, upper)
+                && self.covered_crush_target(cell, upper).is_some_and(|i| self.units[i].hp > 0)
+            {
+                self.cancel_crush_stride(ui);
+                return;
+            }
+            if !upper {
+                self.crush_wall_at_contact(ui, u.x, u.y);
+            }
         }
         self.agents[ui].motion.crush_layer = None;
     }
@@ -996,6 +1004,9 @@ impl Battle {
             self.combat_fell(ti, 0);
             self.record_combat_loss(victim.id, attacker.id, Some(attacker.side));
             self.abilities_note_kill(attacker.id, victim.id, false);
+            if victim.kind == KIND_TANK {
+                self.agents[ui].motion.rock.crush_vehicle();
+            }
             if self.agents[ui].motion.crush_layer.is_some() {
                 self.occ_clear_unit_cells(ti);
             }
@@ -1011,8 +1022,16 @@ impl Battle {
         if mark != 0 && mark != ui as u32 + 1 {
             self.crush_at_contact(ui, cell, upper);
         }
-        if !upper && self.can_break_wall(ui) {
-            let _ = self.damage_terrain_wall(x, y, u16::MAX);
+        // An occupied drive leg already owns its destination, but the hull
+        // is still approaching it. Direct entries have no later arrival.
+        if !upper && self.agents[ui].motion.crush_layer.is_none() {
+            self.crush_wall_at_contact(ui, x, y);
+        }
+    }
+
+    fn crush_wall_at_contact(&mut self, ui: usize, x: i32, y: i32) {
+        if self.can_crush_wall_at(ui, x, y) && self.damage_terrain_wall(x, y, u16::MAX) {
+            self.agents[ui].motion.rock.release_wall();
         }
     }
 
@@ -1044,7 +1063,7 @@ impl Battle {
         can_crush(profile, target)
     }
 
-    fn unit_crush_profile(&self, ui: usize) -> CrushProfile {
+    pub(in crate::battle) fn unit_crush_profile(&self, ui: usize) -> CrushProfile {
         let f = self.agents.get(ui).map(|a| a.motion.flags).unwrap_or(0);
         CrushProfile {
             crusher: f & FLAG_CRUSHER != 0 || self.abilities.rows.get(ui).is_some_and(|r| r.crusher),
@@ -1354,6 +1373,17 @@ mod tests {
             assert_eq!(b.units()[0].x, 1);
             assert_eq!(b.veteran_level(1), Some(VeteranLevel::Veteran));
             assert_eq!(b.abilities.rows[0].veteran.xp, 19);
+            assert_eq!(b.vehicle_pitch_mrad_at(0), 0);
+            // The vehicle has arrived. The remaining motion is independent
+            // of its move order and of how often it is drawn.
+            for expected in [
+                -50, -95, -135, -170, -200, -225, -245, -260, -270, -275, -275,
+                -270, -260, -245, -225, -200, -170, -135, -95, -50, 0, 0,
+            ] {
+                b.tick();
+                assert_eq!(b.vehicle_pitch_mrad_at(0), expected);
+                assert_eq!(b.units()[0].x, 1);
+            }
         }
     }
 
@@ -1379,6 +1409,7 @@ mod tests {
             assert!(!b.crush_at_contact(0, cell, false));
         }
         assert!(b.units().iter().all(|u| u.hp > 0));
+        assert_eq!(b.agents[0].motion.rock, Default::default());
     }
 
     #[test]
@@ -1398,6 +1429,7 @@ mod tests {
         let i = b.index_of(1).unwrap();
         b.on_cell_entered(i, (0, 0), (1, 0));
         assert_eq!(b.units().iter().find(|u| u.id == 2).unwrap().hp, 0);
+        assert_eq!(b.agents[i].motion.rock, Default::default());
     }
 
     #[test]

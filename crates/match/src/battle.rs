@@ -715,6 +715,14 @@ impl RoundBatch<'_> {
     }
 }
 
+/// Rigid parts share a single visible chassis sample.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VehicleAttitude {
+    pub mount: Option<(u16, u16)>,
+    pub contacts: [u8; 4],
+    pub pitch_mrad: i16,
+}
+
 /// One live battle per match instance. Failed `start` keeps the previous fight.
 pub struct BattleSession {
     battle: Option<Battle>,
@@ -1147,12 +1155,20 @@ impl BattleSession {
 
     /// Fetch the mount and recent ground contacts under one visibility check.
     pub fn vehicle_pose(&self, id: u32) -> Option<(Option<(u16, u16)>, [u8; 4])> {
+        self.vehicle_attitude(id).map(|pose| (pose.mount, pose.contacts))
+    }
+
+    pub fn vehicle_attitude(&self, id: u32) -> Option<VehicleAttitude> {
         let battle = self.battle.as_ref()?;
         let i = battle.units().binary_search_by_key(&id, |unit| unit.id).ok()?;
         if !unit_visible(&battle.units()[i], self.vision.as_ref(), battle) {
             return None;
         }
-        Some((battle.vehicle_mount(id), battle.vehicle_surfaces_at(i)))
+        Some(VehicleAttitude {
+            mount: battle.vehicle_mount(id),
+            contacts: battle.vehicle_surfaces_at(i),
+            pitch_mrad: battle.vehicle_pitch_mrad_at(i),
+        })
     }
 
     /// The rotation and age are exposed only for a visible mount.

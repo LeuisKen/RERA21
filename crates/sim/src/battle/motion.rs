@@ -30,6 +30,54 @@ pub(in crate::battle) fn displacement(heading: u16, speed: i32) -> (i32, i32) {
     (axis(cos), axis(-sin))
 }
 
+/// Chassis pitch, in milliradians and milliradians per simulation step.
+/// Independent of terrain, occupancy, weapon aim and the movement clock.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Rock {
+    pitch: i16,
+    rate: i16,
+    loaded: bool,
+}
+
+impl Rock {
+    fn crush_vehicle(&mut self) {
+        // At the turning point the rate is zero for a step, but the
+        // suspension is still loaded. Repeated contacts cannot restart it.
+        if *self == Self::default() {
+            self.rate = -50;
+        }
+    }
+
+    fn approach_wall(&mut self) {
+        self.loaded = true;
+        self.rate = -50;
+    }
+
+    fn release_wall(&mut self) {
+        self.loaded = false;
+        self.rate += 20;
+    }
+
+    #[inline]
+    pub(super) fn advance(&mut self) {
+        if *self == Self::default() {
+            return;
+        }
+        let old = self.pitch;
+        self.pitch += self.rate;
+        let limit = if self.loaded { 314 } else { 785 };
+        if self.pitch.abs() > limit {
+            self.pitch = self.pitch.clamp(-limit, limit);
+            self.rate = 0;
+        }
+        if (old < 0 && self.pitch >= 0) || (old > 0 && self.pitch <= 0) {
+            *self = Self::default();
+        } else {
+            self.rate += if old > 0 { -5 } else { 5 };
+        }
+    }
+}
+
 /// Per-agent scaled stride + compact locomotor runtime.
 /// `scale == 0` means legacy move periods.
 #[derive(Clone, Copy, Debug, Default)]
@@ -89,6 +137,9 @@ pub(super) struct Motion {
     pub(super) track_clock: bool,
     /// Last three completed surface samples, newest first. None at rest.
     pub(super) ramp_history: Option<[u8; 3]>,
+    pub(super) rock: Rock,
+    pub(super) suppress_crush_tilt: bool,
+    pub(super) wall_crossing: bool,
     pub(super) track: super::drive::Track,
     pub(super) sail: super::sailing::Sailing,
     /// Drive: AccelerationFactor×1000 (default 30). Hover: accel seconds.
@@ -110,6 +161,42 @@ const ORTHO_LEPTONS: u32 = 256;
 const DIAG_LEPTONS: u32 = 362;
 
 impl Battle {
+    /// Body-local pitch relative to the supporting surface. Negative lifts the nose.
+    pub fn vehicle_pitch_mrad_at(&self, i: usize) -> i16 {
+        self.agents.get(i).map_or(0, |a| a.motion.rock.pitch)
+    }
+
+    /// The route may arm two straight legs. Only a wall on the actual
+    /// destination is reserved for destruction. A bend cannot bypass it.
+    pub(super) fn prepare_wall_leg(&mut self, i: usize, at: (i32, i32), ground: bool) -> bool {
+        self.agents[i].motion.wall_crossing = false;
+        if !ground || !self.fixed_ground_drive(i) {
+            return false;
+        }
+        let profile = self.unit_crush_profile(i);
+        if !profile.crusher && !profile.omni_crusher {
+            return false;
+        }
+        let wall = self.can_crush_wall_at(i, at.0, at.1);
+        // On the final leg the forward probe continues along the entry
+        // direction. It may tilt the chassis but must never remove that wall.
+        let u = self.units[i];
+        let (x, y) = self.ground_path.next_floor.unwrap_or((2 * at.0 - u.x, 2 * at.1 - u.y));
+        let armed = wall || self.can_crush_wall_at(i, x, y);
+        self.agents[i].motion.wall_crossing = armed && (wall || profile.crush_walls)
+            && !self.agents[i].motion.suppress_crush_tilt;
+        armed
+    }
+
+    /// A reservation may precede actual track contact by many steps.
+    pub(super) fn check_wall_crossing(&mut self, i: usize) {
+        if self.track_entered_destination(i) {
+            let m = &mut self.agents[i].motion;
+            m.wall_crossing = false;
+            m.rock.approach_wall();
+        }
+    }
+
     /// Visit a ground worker once after locomotion. The visible pose belongs
     /// to the step just processed, before this visit advances the body clock.
     /// Turning counts as movement even when the hull stays on one spot.
@@ -227,6 +314,9 @@ impl Battle {
             crush_layer: None,
             track_clock: false,
             ramp_history: None,
+            rock: self.agents[i].motion.rock,
+            suppress_crush_tilt: self.agents[i].motion.suppress_crush_tilt,
+            wall_crossing: false,
             track: super::drive::Track::default(),
             sail: Default::default(),
             accel,
@@ -728,6 +818,85 @@ mod tests {
         b
     }
 
+    fn wall_run(tilt: bool, end: i32) -> Battle {
+        let mut b = ground_vehicle(4, 100);
+        let mut grid = crate::map::terrain::Grid::default();
+        grid.resize(16, 16);
+        assert!(b.bind_terrain(grid));
+        assert!(b.configure_loco_flags(1, true, true, true, false, false));
+        assert!(b.set_tilts_when_crushing(1, tilt));
+        assert!(b.field_add_overlay(crate::battle::FieldOverlay {
+            x: 3, y: 1, overlay_id: 2, value: 0, wall_hp: 300,
+        }));
+        assert_eq!(b.order_move(&[1], end, 1, false), 1);
+        b
+    }
+
+    #[test]
+    fn wall_contact_uses_two_crossings_and_one_recoil() {
+        for tilt in [true, false] {
+            let mut b = wall_run(tilt, 5);
+            let mut pitches = alloc::vec::Vec::new();
+            let mut destroyed = None;
+            for step in 0..55 {
+                b.tick();
+                let wall = b.terrain_grid().unwrap().get(3, 1).unwrap().wall;
+                assert_eq!(wall, !b.field_overlays().is_empty());
+                if !wall { destroyed.get_or_insert(step); }
+                pitches.push(b.vehicle_pitch_mrad_at(0));
+            }
+            let hit = destroyed.unwrap();
+            if tilt {
+                assert_eq!(&pitches[hit - 8..=hit + 4],
+                    &[-250, -295, -314, -309, -299, -284, -264, -239, -209, -154, -94, -29, 0]);
+            } else {
+                assert!(pitches[..=hit].iter().all(|&p| p == 0));
+                assert_eq!(&pitches[hit + 1..=hit + 7], &[20, 45, 65, 80, 90, 95, 95]);
+            }
+            assert_eq!(pitches.last(), Some(&0));
+        }
+    }
+
+    #[test]
+    fn approaching_a_wall_is_not_permission_to_destroy_it() {
+        for stop in [false, true] {
+            let mut b = wall_run(true, if stop { 5 } else { 2 });
+            let mut lifted = false;
+            let mut cancelled = false;
+            for _ in 0..50 {
+                b.tick();
+                lifted |= b.vehicle_pitch_mrad_at(0) < 0;
+                if stop && !cancelled && b.agents[0].motion.crush_layer.is_some() {
+                    assert!(b.interrupt_move(1));
+                    cancelled = true;
+                }
+            }
+            assert!(lifted);
+            assert_eq!(stop, cancelled);
+            assert_eq!(b.vehicle_pitch_mrad_at(0), 0);
+            assert_eq!(b.units[0].x, 2);
+            assert_eq!(b.field_overlays().len(), 1);
+            assert!(b.terrain_grid().unwrap().get(3, 1).unwrap().wall);
+        }
+    }
+
+    #[test]
+    fn another_contact_does_not_restart_pitch_even_at_the_apex() {
+        let mut rock = super::Rock::default();
+        rock.crush_vehicle();
+        let mut uninterrupted = rock;
+        for _ in 0..21 {
+            rock.crush_vehicle();
+            rock.advance();
+            uninterrupted.advance();
+            assert_eq!(rock, uninterrupted);
+        }
+        assert_eq!(rock, Default::default());
+        rock.crush_vehicle();
+        rock.advance();
+        assert_eq!(rock.pitch, -50);
+    }
+
     #[test]
     fn crushing_waits_for_track_contact_across_speeds_and_rebuilds() {
         for speed in [4, 8, 14] {
@@ -737,6 +906,7 @@ mod tests {
                 assert!(b.surface_position_at(0).0[0] < 256);
                 assert_eq!(b.units[1].hp, default_hp(KIND_TANK));
                 assert_eq!(b.abilities.rows[0].veteran.xp, 0);
+                assert_eq!(b.agents[0].motion.rock, Default::default());
                 b.tick();
             }
             assert_eq!(b.units[1].hp, default_hp(KIND_TANK));
@@ -746,7 +916,9 @@ mod tests {
             assert_eq!(b.abilities.rows[0].veteran.xp, 19);
             assert_eq!(b.deck_mark(1, false), 1);
             assert!(b.occ_covered.is_empty());
+            assert_eq!(b.vehicle_pitch_mrad_at(0), 0);
             b.tick();
+            assert_eq!(b.vehicle_pitch_mrad_at(0), -50);
             assert_eq!(b.abilities.rows[0].veteran.xp, 19);
         }
     }
@@ -785,7 +957,10 @@ mod tests {
             } else {
                 assert!(b.status_set_invulnerable(2, 100));
             }
-            for _ in 0..24 { b.tick(); }
+            for _ in 0..24 {
+                b.tick();
+                assert_eq!(b.agents[0].motion.rock, Default::default());
+            }
             assert_eq!(b.units[1].hp, default_hp(KIND_TANK));
             assert_eq!(b.abilities.rows[0].veteran.xp, 0);
             assert_eq!((b.deck_mark(0, false), b.deck_mark(1, false)), (1, 2));

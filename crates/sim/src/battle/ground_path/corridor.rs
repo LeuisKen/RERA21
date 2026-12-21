@@ -159,7 +159,7 @@ impl Battle {
             return Some((self.ground_levels.get(i).copied().unwrap_or(0), 1000));
         };
         let c = &grid.cells()[i];
-        if c.has_bridge() || c.ramp != 0 || c.wall || c.terrain_object {
+        if c.has_bridge() || c.ramp != 0 || c.terrain_object {
             return None;
         }
         let speed =
@@ -218,7 +218,10 @@ impl Battle {
                 continue;
             };
             if self.touches_corridor(at, cell, (u, v), mover, true)
-                || self.terrain_grid().is_some_and(|g| g.cells()[cell].wall)
+                || self.terrain_grid().is_some_and(|g| {
+                    let tile = &g.cells()[cell];
+                    tile.wall && !mover.crush_walls.permits(tile)
+                })
                 || self.borders_apron(cell, u, v)
             {
                 return true;
@@ -364,6 +367,7 @@ impl Battle {
             && let Some(second) = back.next()
         {
             let next = self.cell_xy(second);
+            self.ground_path.next_floor = Some(next);
             let a = (at.0 - start.0, at.1 - start.1);
             let b = (next.0 - at.0, next.1 - at.1);
             if a != b

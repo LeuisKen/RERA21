@@ -390,6 +390,11 @@ impl Battle {
 
     /// Upsert a non-bridge overlay cell.
     pub fn field_add_overlay(&mut self, overlay: FieldOverlay) -> bool {
+        self.field_add_overlay_with_crushability(overlay, false)
+    }
+
+    /// Apply the authored wall material in the same edit as its health.
+    pub fn field_add_overlay_with_crushability(&mut self, overlay: FieldOverlay, crushable: bool) -> bool {
         if !self.in_bounds(i32::from(overlay.x), i32::from(overlay.y)) {
             return false;
         }
@@ -402,10 +407,11 @@ impl Battle {
             0
         };
         if overlay.wall_hp > 0 || previous_hp > 0 {
-            let _ = self.set_terrain_wall(
+            let _ = self.set_terrain_wall_with_crushability(
                 i32::from(overlay.x),
                 i32::from(overlay.y),
                 overlay.wall_hp,
+                crushable,
             );
         }
         true
@@ -420,17 +426,34 @@ impl Battle {
         let (Ok(sx), Ok(sy)) = (i16::try_from(x), i16::try_from(y)) else {
             return false;
         };
-        let Some(i) = self.field.overlay_at.remove(&(sx, sy)) else {
-            return false;
-        };
-        let wall = self.field.overlays.swap_remove(i).wall_hp > 0;
-        if let Some(moved) = self.field.overlays.get(i) {
-            self.field.overlay_at.insert((moved.x, moved.y), i);
-        }
+        let Some(wall) = self.remove_overlay_record(sx, sy, false) else { return false };
         if wall {
             let _ = self.set_terrain_wall(x, y, 0);
         }
         true
+    }
+
+    /// The terrain was already removed. Do not bump its generation twice
+    /// or discard another overlay at the same map coordinate.
+    pub(super) fn remove_destroyed_wall(&mut self, x: i32, y: i32) {
+        if let (Ok(x), Ok(y)) = (i16::try_from(x), i16::try_from(y)) {
+            self.remove_overlay_record(x, y, true);
+        }
+    }
+
+    fn remove_overlay_record(&mut self, x: i16, y: i16, wall_only: bool) -> Option<bool> {
+        let entry = self.field.overlay_at.entry((x, y));
+        let alloc::collections::btree_map::Entry::Occupied(entry) = entry else { return None };
+        let wall = self.field.overlays[*entry.get()].wall_hp > 0;
+        if wall_only && !wall {
+            return None;
+        }
+        let i = entry.remove();
+        self.field.overlays.swap_remove(i);
+        if let Some(moved) = self.field.overlays.get(i) {
+            self.field.overlay_at.insert((moved.x, moved.y), i);
+        }
+        Some(wall)
     }
 
     // --- Smudges ------------------------------------------------------------

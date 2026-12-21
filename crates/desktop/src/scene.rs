@@ -1024,12 +1024,13 @@ fn unit_sprite<'a>(
         };
     }
     // One snapshot drives picking, shadows and the final chassis/arm composite.
-    let (turret_yaw, turret_model, contacts) = if unit.kind == KIND_VEHICLE {
-        let (mount, contacts) = session.and_then(|s| s.vehicle_pose(unit.id)).unwrap_or_default();
-        let (yaw, model) = mount.map_or((None, 0), |(yaw, model)| (Some(yaw), model));
-        (yaw, model, contacts)
+    let (turret_yaw, turret_model, incline) = if unit.kind == KIND_VEHICLE {
+        let state = session.and_then(|s| s.vehicle_attitude(unit.id)).unwrap_or_default();
+        let (yaw, model) = state.mount.map_or((None, 0), |(yaw, model)| (Some(yaw), model));
+        let incline = crate::art::Incline::sample(state.contacts).with_pitch(state.pitch_mrad);
+        (yaw, model, incline)
     } else {
-        (unit_turret_yaw(session, unit), 0, [0; 4])
+        (unit_turret_yaw(session, unit), 0, Default::default())
     };
     let (facing, chassis_yaw32) = unit_body_facing(session, unit, pose);
     // Panic only for moving infantry that need it; session already gates shroud.
@@ -1057,7 +1058,7 @@ fn unit_sprite<'a>(
             turret_yaw32: turret_yaw,
             turret_model,
             chassis_yaw32,
-            incline: crate::art::Incline::sample(contacts),
+            incline,
             panicked,
             stance,
             idle: (sentry.is_none() && unit.kind == KIND_INFANTRY && pose.frame == 0 && pose.idle_ticks > 0)

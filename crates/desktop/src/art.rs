@@ -1224,7 +1224,9 @@ fn raster_vehicle_kit(
     let frame = kit.animation_frame(hva_frame);
     // The hull and the rotating assembly can reuse projections independently.
     // Single-part and clipped models still use a single depth buffer.
-    if kit.parts.len() > 1 {
+    // A rocking mount depends on hull yaw and dimensions. Only the complete
+    // sprite cache has both angles, so draw these parts in one depth buffer.
+    if kit.parts.len() > 1 && !yaw.incline.rocking() {
         let angles = (body_rad, turret_rad.unwrap_or(body_rad));
         if let Some(sprite) = layers.composite(stem, &kit.parts, pal, team, angles, frame, yaw.incline) {
             return Some(sprite);
@@ -1359,10 +1361,17 @@ fn rasterize_voxel_parts(
     pass: VoxelPass,
 ) -> Option<voxel_layers::Plane> {
     let light = light_dir_map();
-    let rotations = match pass {
-        VoxelPass::Vehicle(incline) => incline.rotations(),
+    let transform = match pass {
+        VoxelPass::Vehicle(incline) => {
+            let length = parts.first()?.sections.first()?.size[0];
+            incline.transform(body_rad, length)
+        }
         _ => None,
     };
+    let scaled = transform.map(|mut t| {
+        t.offset = t.offset.map(|x| x * UNIT_SCALE);
+        t
+    });
     let mut body = Vec::new();
     let mut shadow = Vec::new();
     let mut min_sx = f32::INFINITY;
@@ -1410,8 +1419,8 @@ fn rasterize_voxel_parts(
                     for y in [section.min[1], section.max[1]] {
                         for z in [section.min[2], section.max[2]] {
                             let [u, v, w] = mul_mat_point(&mat, x, y, z);
-                            let row = if let Some((body, _)) = rotations {
-                                let [x, y, z] = body.apply([u*cos + v*sin, u*sin - v*cos, w]);
+                            let row = if let Some(t) = transform {
+                                let [x, y, z] = t.point([u*cos + v*sin, u*sin - v*cos, w]);
                                 (HALF_H * (x + y) - HEIGHT*z) * UNIT_SCALE
                             } else {
                                 (HALF_H * (u*(cos+sin) - v*(cos-sin)) - HEIGHT*w) * UNIT_SCALE
@@ -1429,13 +1438,19 @@ fn rasterize_voxel_parts(
             if pal.pages.is_some() && !matches!(pass, VoxelPass::GroundProjection(_))
                 && !matches!(lit_normals, Some((mode, _)) if mode == section.normals_mode)
             {
-                let pages = voxel_light::light_pages(normals, cos, sin, pitch, rotations.map(|p| p.0));
+                let pages = voxel_light::light_pages(normals, cos, sin, pitch, transform.map(|t| t.body));
                 lit_normals = Some((section.normals_mode, pages));
             }
             let step = section_step(section);
-            let cover = match rotations {
-                Some((body, _)) => body.coverage(step, cos, sin),
+            let cover = match transform {
+                Some(t) => t.body.coverage(step, cos, sin),
                 None => coverage_from_step(step, cos, sin),
+            };
+            let footprint = match (pass, transform) {
+                (VoxelPass::Vehicle(incline), Some(t)) if incline.rocking() => {
+                    t.ground.coverage(step, cos, sin)
+                }
+                _ => cover,
             };
             for v in &section.voxels {
                 if v.color == 0 {
@@ -1450,13 +1465,13 @@ fn rasterize_voxel_parts(
                 let rx = (local[0] * cos + local[1] * sin) * UNIT_SCALE;
                 let ry = (local[0] * sin - local[1] * cos) * UNIT_SCALE;
                 if matches!(pass, VoxelPass::Vehicle(_) | VoxelPass::GroundProjection(_)) {
-                    let [gx, gy, gz] = match rotations {
-                        Some((_, ground)) => ground.apply([rx, ry, 0.]),
+                    let [gx, gy, gz] = match transform {
+                        Some(t) => t.ground.apply([rx, ry, 0.]),
                         None => [rx, ry, 0.],
                     };
                     let shy = HALF_H * (gx + gy) - HEIGHT * gz;
                     let shx = HALF_W * (gx - gy);
-                    let shy_h = cover.1.min(cover.0);
+                    let shy_h = footprint.1.min(footprint.0);
                     shadow.push(Frag {
                         normal: 0,
                         sx: shx,
@@ -1466,7 +1481,7 @@ fn rasterize_voxel_parts(
                         g: 0,
                         b: 0,
                         a: SHADOW_A,
-                        hx: cover.0,
+                        hx: footprint.0,
                         hy: shy_h,
                     });
                     expand(
@@ -1476,7 +1491,7 @@ fn rasterize_voxel_parts(
                         &mut max_sy,
                         shx,
                         shy,
-                        cover.0,
+                        footprint.0,
                         shy_h,
                     );
                     if matches!(pass, VoxelPass::GroundProjection(_)) {
@@ -1484,8 +1499,8 @@ fn rasterize_voxel_parts(
                     }
                 }
                 let point = [rx, ry, local[2] * UNIT_SCALE];
-                let [rx, ry, rz] = match rotations {
-                    Some((body, _)) => body.apply(point),
+                let [rx, ry, rz] = match scaled {
+                    Some(t) => t.point(point),
                     None => point,
                 };
                 let sx = HALF_W * (rx - ry);
@@ -1500,7 +1515,7 @@ fn rasterize_voxel_parts(
                         let ni = usize::from(v.normal).min((normals.len() / 3).checked_sub(1)?) * 3;
                         let [x, y, z] = mul_mat_normal(&mat, normals[ni], normals[ni + 1], normals[ni + 2]);
                         let world = [x*cos + y*sin, x*sin - y*cos, z];
-                        let [x, y, z] = rotations.map_or(world, |(body, _)| body.apply(world));
+                        let [x, y, z] = transform.map_or(world, |t| t.body.apply(world));
                         (v.color, normal_code(x, y, z, light))
                     }
                 };

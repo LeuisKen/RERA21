@@ -40,7 +40,7 @@ use super::{
 };
 use crate::map::occupancy::TileMap;
 use crate::map::terrain::{
-    BridgeDeck, EdgeLink, Grid as TerrainGrid, IslandBank, IslandKey, LandKind, SpeedClass,
+    BridgeDeck, EdgeLink, Grid as TerrainGrid, IslandBank, IslandKey, LandKind, SpeedClass, WallPass,
     pack_deck, unpack_deck,
 };
 use alloc::collections::{BTreeMap, BinaryHeap};
@@ -61,7 +61,7 @@ pub(super) struct MoverFacts {
     mode: u8,
     pub(super) speed: SpeedClass,
     pub(super) infantry: bool,
-    pub(super) crush_walls: bool,
+    pub(super) crush_walls: WallPass,
     sub: Option<u8>,
     walker_side: Option<u8>,
 }
@@ -107,6 +107,8 @@ pub(super) struct Scratch {
     last_arrive_bridge: bool,
     /// Second cell of a legal ground bend from the latest search, if any.
     following: Option<(i32, i32)>,
+    /// The second route cell on the lower surface, including straight legs.
+    pub(super) next_floor: Option<(i32, i32)>,
     /// Only movers with a retained path pay for a cell queue.
     routes: BTreeMap<u32, Vec<u32>>,
     sectors: corridor::SectorChain,
@@ -127,6 +129,7 @@ impl Scratch {
 
     fn invalidate_caches(&mut self) {
         self.following = None;
+        self.next_floor = None;
         self.routes.clear();
         self.islands.invalidate();
         // Drop fact generation so a later search cannot read pre-edit standability.
@@ -359,10 +362,16 @@ impl Battle {
 
     /// Place / refresh a wall cell via the bound terrain grid.
     pub fn set_terrain_wall(&mut self, x: i32, y: i32, hp: u16) -> bool {
+        self.set_terrain_wall_with_crushability(x, y, hp, false)
+    }
+
+    pub(in crate::battle) fn set_terrain_wall_with_crushability(
+        &mut self, x: i32, y: i32, hp: u16, crushable: bool,
+    ) -> bool {
         let Some(grid) = self.ground_path.terrain.as_mut() else {
             return false;
         };
-        if !grid.set_wall(x, y, hp) {
+        if !grid.set_wall_with_crushability(x, y, hp, crushable) {
             return false;
         }
         self.invalidate_path_caches();
@@ -376,6 +385,7 @@ impl Battle {
         };
         let destroyed = grid.damage_wall(x, y, damage);
         if destroyed {
+            self.remove_destroyed_wall(x, y);
             self.invalidate_path_caches();
         }
         destroyed
@@ -421,6 +431,42 @@ impl Battle {
     #[inline]
     pub fn crush_walls(&self) -> bool {
         self.ground_path.crush_walls
+    }
+
+    #[inline]
+    fn wall_power(&self, ui: usize) -> WallPass {
+        let profile = self.unit_crush_profile(ui);
+        if !profile.crusher && !profile.omni_crusher {
+            WallPass::Blocked
+        } else if profile.crush_walls {
+            WallPass::All
+        } else {
+            WallPass::Crushable
+        }
+    }
+
+    /// Ordinary crushers share the blocked profile until a soft wall exists.
+    #[inline]
+    pub(in crate::battle) fn path_wall_pass(&self, ui: Option<usize>) -> WallPass {
+        if self.crush_walls() {
+            return WallPass::All;
+        }
+        let Some(i) = ui else { return WallPass::Blocked };
+        if self.agents[i].motion.flags & super::FLAG_CRUSH_WALLS == 0
+            && !self.terrain_grid().is_some_and(TerrainGrid::has_crushable_walls)
+        {
+            return WallPass::Blocked;
+        }
+        self.wall_power(i)
+    }
+
+    /// Contact checks use the vehicle's actual ability. The path override
+    /// never grants a destructive action. The caller resolves the deck.
+    #[inline]
+    pub(in crate::battle) fn can_crush_wall_at(&self, ui: usize, x: i32, y: i32) -> bool {
+        self.terrain_grid().and_then(|grid| grid.get(x, y)).is_some_and(|cell| {
+            cell.wall && cell.wall_hp != 0 && self.wall_power(ui).permits(cell)
+        })
     }
 
     /// Prepare connectivity for this unit's speed and wall-breaking capability.
@@ -493,6 +539,7 @@ impl Battle {
         id: u32,
     ) -> Option<(i32, i32)> {
         self.ground_path.following = None;
+        self.ground_path.next_floor = None;
         if start == goal {
             return None;
         }
@@ -594,7 +641,7 @@ impl Battle {
             mode,
             speed,
             infantry,
-            crush_walls: self.crush_walls() || ui.is_some_and(|i| self.can_break_wall(i)),
+            crush_walls: self.path_wall_pass(ui),
             sub,
             walker_side: ui.filter(|&i| infantry && self.is_walking_infantry(i))
                 .map(|i| self.units[i].side),
@@ -1112,6 +1159,9 @@ impl Battle {
                     (node, false)
                 };
                 let next = self.cell_xy(exit);
+                if !bridge {
+                    self.ground_path.next_floor = Some(next);
+                }
                 let a = (first.0 - start.0, first.1 - start.1);
                 let b = (next.0 - first.0, next.1 - first.1);
                 // Preserve the two admitted edges. A straight shortcut from
@@ -1497,7 +1547,7 @@ impl Battle {
             crush_walls: facts.crush_walls,
         };
         let grid = self.ground_path.terrain.as_ref()?;
-        self.ground_path.islands.ensure(grid, key);
+        self.ground_path.islands.islands_for(grid, key);
         Some(())
     }
 
@@ -2529,6 +2579,75 @@ mod tests {
         assert!(b.same_island(0, 0, false, 2, 0, false, 1));
         assert_eq!(b.ground_step((0, 0), (2, 0), 1), Some((1, 0)));
         assert!(b.last_path_on_bridge());
+    }
+
+    #[test]
+    fn wall_material_gates_intermediate_steps_contact_and_connectivity_per_mover() {
+        use crate::map::terrain::{Grid, SpeedClass, WallPass};
+        let mut b = Battle::new(
+            5, 1, vec![u(1, SIDE_PLAYER, KIND_TANK, 0, 0)], open_map(5, 1),
+        );
+        let mut grid = Grid::default();
+        grid.resize(5, 1);
+        grid.cells_mut()[1].terrain = 10; // beach underneath the overlay
+        assert!(b.bind_terrain(grid));
+        assert!(b.configure_locomotor(1, crate::battle::LocomotorKind::Drive));
+        assert!(b.configure_motion(1, 65));
+        assert!(b.configure_speed_class(1, Some(SpeedClass::Track)));
+        assert!(b.configure_loco_flags(1, true, false, false, false, false));
+        assert!(b.set_terrain_wall(3, 0, 50));
+        assert_eq!(b.path_wall_pass(Some(0)), WallPass::Blocked);
+        assert!(b.set_terrain_wall_with_crushability(1, 0, 50, true));
+        for (crusher, omni, all, soft, hard) in [
+            (true, false, false, true, false),
+            (false, false, false, false, false),
+            (false, true, true, true, true),
+            (false, true, false, true, false),
+            (false, false, true, false, false),
+            (true, false, true, true, true),
+            (true, false, false, true, false),
+        ] {
+            assert!(b.configure_loco_flags(1, crusher, omni, all, false, false));
+            assert_eq!(b.can_crush_wall_at(0, 1, 0), soft);
+            assert_eq!(b.can_crush_wall_at(0, 3, 0), hard);
+            assert!(!b.can_crush_wall_at(0, 2, 0));
+            assert_eq!(b.same_island(0, 0, false, 2, 0, false, 1), soft);
+            assert_eq!(b.same_island(0, 0, false, 4, 0, false, 1), hard);
+            assert_eq!(b.ground_step((0, 0), (2, 0), 1), soft.then_some((1, 0)));
+            assert_eq!(b.ground_step((0, 0), (4, 0), 1), hard.then_some((1, 0)));
+            assert_eq!(b.route_terrain_edge_cost(0, 1, 1), if soft { 1250 } else { u32::MAX / 4 });
+        }
+        b.set_crush_walls(true);
+        assert!(b.same_island(0, 0, false, 4, 0, false, 1));
+        assert!(!b.can_crush_wall_at(0, 3, 0));
+        b.set_crush_walls(false);
+        assert!(b.damage_terrain_wall(1, 0, 50));
+        assert_eq!(b.path_wall_pass(Some(0)), WallPass::Blocked);
+        assert!(!b.can_crush_wall_at(0, 1, 0));
+        // While a stride reserves the destination, the overlay may still
+        // be present. Travel uses the same beach speed as the search.
+        b.terrain_grid_mut().unwrap().cells_mut()[0].terrain = 10;
+        assert!(b.set_terrain_wall_with_crushability(0, 0, 50, true));
+        assert_eq!(b.tile_speed_permille(0), 800);
+    }
+
+    #[test]
+    fn formation_does_not_skip_a_wall_open_to_the_next_mover() {
+        let mut b = Battle::new(
+            5, 1, vec![u(1, SIDE_PLAYER, KIND_TANK, 0, 0), u(2, SIDE_PLAYER, KIND_TANK, 1, 0)],
+            open_map(5, 1),
+        );
+        let mut grid = crate::map::Grid::default();
+        grid.resize(5, 1);
+        assert!(grid.set_wall_with_crushability(3, 0, 50, true));
+        assert!(b.bind_terrain(grid));
+        b.order_ids = vec![1, 2];
+        for id in [1, 2] {
+            assert!(b.configure_loco_flags(id, id == 2, false, false, false, false));
+        }
+        b.assign_move_destinations(3, 0);
+        assert_ne!(b.dests[0], (3, 0));
+        assert_eq!(b.dests[1], (3, 0));
     }
 
     #[test]
