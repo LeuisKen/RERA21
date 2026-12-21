@@ -1,4 +1,4 @@
-//! Shared garrison door geometry: one preferred perimeter cell for enter / exit.
+//! Shared garrison exit geometry for normal unload and cancelled ingress.
 //!
 //! Ring order matches south-first RadialTileFinder (bottom → right → top → left).
 //! Normal unload paces one occupant per [`EXIT_GAP_TICKS`] when the door is free;

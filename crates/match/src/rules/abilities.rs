@@ -99,6 +99,9 @@ impl Default for CostBonus {
 /// One IFV / Gunner special-weapon mode (WeaponN / EliteWeaponN), resolved once.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GunnerWeaponMode {
+    pub turret_model: u16,
+    pub guided: bool,
+    pub omni: bool,
     pub primary: WeaponSpec,
     pub secondary: WeaponSpec,
     pub primary_ballistics: Ballistics,
@@ -123,6 +126,7 @@ pub struct AbilityProfile {
     pub sensors: bool,
     pub sensor_array: bool,
     pub sensors_sight: u16,
+    pub bomb_sight: u16,
     /// AllowedToStartInMultiplayer; missing → true (baseline ObjectRules default).
     pub allowed_to_start: bool,
     /// OccupyWeapon name (infantry Occupier); empty when unset.
@@ -144,6 +148,7 @@ pub struct AbilityProfile {
     pub agent: bool,
     pub infiltrate: bool,
     pub civilian: bool,
+    pub fraidycat: bool,
     pub crewed: bool,
     pub explodes: bool,
     pub immune: bool,
@@ -182,6 +187,7 @@ pub struct AbilityProfile {
     pub bunker: bool,
     pub bunkerable: bool,
     pub unit_repair: bool,
+    pub impassable_rows: Option<u16>,
     pub unit_reload: bool,
     pub unit_sell: bool,
     pub factory_plant: bool,
@@ -316,6 +322,7 @@ impl Default for AbilityProfile {
             sensors: false,
             sensor_array: false,
             sensors_sight: 0,
+            bomb_sight: 0,
             allowed_to_start: true,
             occupy_weapon: String::new(),
             elite_occupy_weapon: String::new(),
@@ -332,6 +339,7 @@ impl Default for AbilityProfile {
             agent: false,
             infiltrate: false,
             civilian: false,
+            fraidycat: false,
             crewed: false,
             explodes: false,
             immune: false,
@@ -367,6 +375,7 @@ impl Default for AbilityProfile {
             bunker: false,
             bunkerable: false,
             unit_repair: false,
+            impassable_rows: None,
             unit_reload: false,
             unit_sell: false,
             factory_plant: false,
@@ -503,6 +512,8 @@ fn parse_abilities(lookup: &SectionIndex<'_>, techno: &Techno) -> AbilityProfile
         sensor_array: parse_bool(lookup.value(section, "SensorArray").unwrap_or(""), false),
         sensors_sight: parse_u16_clamped(lookup.value(section, "SensorsSight").unwrap_or(""))
             .unwrap_or(0),
+        bomb_sight: parse_u16_clamped(lookup.value(section, "BombSight").unwrap_or(""))
+            .unwrap_or(0),
         allowed_to_start: parse_bool(
             lookup
                 .value(section, "AllowedToStartInMultiplayer")
@@ -535,6 +546,7 @@ fn parse_abilities(lookup: &SectionIndex<'_>, techno: &Techno) -> AbilityProfile
         agent: parse_bool(lookup.value(section, "Agent").unwrap_or(""), false),
         infiltrate: parse_bool(lookup.value(section, "Infiltrate").unwrap_or(""), false),
         civilian: parse_bool(lookup.value(section, "Civilian").unwrap_or(""), false),
+        fraidycat: parse_bool(lookup.value(section, "Fraidycat").unwrap_or(""), false),
         crewed: parse_bool(lookup.value(section, "Crewed").unwrap_or(""), false),
         explodes: parse_bool(lookup.value(section, "Explodes").unwrap_or(""), false),
         immune: parse_bool(lookup.value(section, "Immune").unwrap_or(""), false),
@@ -614,6 +626,8 @@ fn parse_abilities(lookup: &SectionIndex<'_>, techno: &Techno) -> AbilityProfile
             bunkerable_default,
         ),
         unit_repair: parse_bool(lookup.value(section, "UnitRepair").unwrap_or(""), false),
+        impassable_rows: lookup.value(section, "NumberImpassableRows")
+            .and_then(parse_i32_floor).and_then(|v| u16::try_from(v).ok()),
         unit_reload: parse_bool(lookup.value(section, "UnitReload").unwrap_or(""), false),
         unit_sell: parse_bool(lookup.value(section, "UnitSell").unwrap_or(""), false),
         factory_plant: parse_bool(lookup.value(section, "FactoryPlant").unwrap_or(""), false),
@@ -687,7 +701,7 @@ fn parse_abilities(lookup: &SectionIndex<'_>, techno: &Techno) -> AbilityProfile
 
     let ammo = parse_ammo(lookup.value(section, "Ammo").unwrap_or(""));
     profile.ammo = ammo;
-    if profile.helipad {
+    if profile.helipad || profile.unit_repair {
         profile.docking_offsets = (0..profile.number_of_docks.max(1)).map(|slot| {
             let raw = lookup.value(section, &format!("DockingOffset{slot}"))?;
             let mut parts = raw.split(',').map(str::trim);
@@ -745,12 +759,39 @@ fn parse_gunner_modes(
             elite_primary.as_ref().unwrap_or(&primary),
         ));
     }
+    // The named pairs use zero-based weapon slots, independent of
+    // WeaponN numbering. Alternate and promoted armaments share mounts.
+    let count = parse_u16_clamped(lookup.value(section, "TurretCount").unwrap_or(""))
+        .unwrap_or(0);
+    if count > 0 {
+        for (key, value) in lookup.get(section).unwrap_or_default() {
+            let key = key.trim();
+            let suffix = "TurretWeapon";
+            let Some((prefix, field)) = key.split_at_checked(key.len().saturating_sub(suffix.len()))
+                else { continue };
+            if !field.eq_ignore_ascii_case(suffix) {
+                continue;
+            }
+            let Some(slot) = value.trim().parse::<usize>().ok().filter(|&slot| slot < n) else {
+                continue;
+            };
+            let index = lookup.value(section, &format!("{prefix}TurretIndex"))
+                .and_then(|v| v.trim().parse::<u16>().ok())
+                .filter(|&index| index < count)
+                .unwrap_or(0);
+            rook[slot].turret_model = index;
+            elite[slot].turret_model = index;
+        }
+    }
     (rook, elite)
 }
 
 fn mode_from_primary(primary: &Weapon) -> GunnerWeaponMode {
     let (p, s, pb, sb) = gunner_mode_tuple(primary, None);
     GunnerWeaponMode {
+        turret_model: 0,
+        guided: primary.guided,
+        omni: primary.omni,
         primary: p,
         secondary: s,
         primary_ballistics: pb,
@@ -760,6 +801,9 @@ fn mode_from_primary(primary: &Weapon) -> GunnerWeaponMode {
 
 fn empty_gunner_mode() -> GunnerWeaponMode {
     GunnerWeaponMode {
+        turret_model: 0,
+        guided: false,
+        omni: false,
         primary: weapon_to_spec_empty(),
         secondary: weapon_to_spec_empty(),
         primary_ballistics: Ballistics::default(),

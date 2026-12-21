@@ -21,6 +21,8 @@ use crate::present::{CONTENT_HEIGHT, CONTENT_WIDTH, Presenter, logical};
 
 // Pace the surface independently. A simulation wake does not imply a repaint.
 const PAINT_PERIOD: Duration = Duration::from_millis(15);
+// Yield to queued input between slices even when simulation is always due.
+const INPUT_SLICE: Duration = Duration::from_millis(5);
 
 /// Run the desktop shell until the window closes, the game quits, or `--frames` completes.
 pub fn run(cfg: Config) -> Result<(), String> {
@@ -32,7 +34,7 @@ pub fn run(cfg: Config) -> Result<(), String> {
     };
 
     let offscreen = cfg.offscreen;
-    let fixed_step = offscreen || script.iter().any(|e| matches!(e.kind, ScriptKind::FixedStep));
+    let fixed_step = fixed_capture(offscreen, &script)?;
     if fixed_step && frames_limit.is_none() {
         return Err("fixed-step requires --frames".into());
     }
@@ -63,6 +65,7 @@ pub fn run(cfg: Config) -> Result<(), String> {
         capture_frames,
         effect_captures: Vec::new(),
         presented: 0,
+        submissions: Vec::new(),
         frame_ms,
         sim_ms: Vec::new(),
         draw_ms: Vec::new(),
@@ -72,6 +75,8 @@ pub fn run(cfg: Config) -> Result<(), String> {
         move_submit_ms: Vec::new(),
         last_frame: Instant::now(),
         next_paint: Instant::now(),
+        shown_tick: 0,
+        compose_elapsed: Duration::ZERO,
         sim_elapsed: Duration::ZERO,
         fixed_step,
         started: Instant::now(),
@@ -91,6 +96,17 @@ pub fn run(cfg: Config) -> Result<(), String> {
     // Scripted captures need neither a window nor a GPU surface.
     if offscreen {
         while !app.finished {
+            if !fixed_step {
+                loop {
+                    let (draw, wake) = app.dispatch(true);
+                    if draw {
+                        break;
+                    }
+                    if let ControlFlow::WaitUntil(deadline) = wake {
+                        std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+                    }
+                }
+            }
             app.render_frame()?;
         }
     } else {
@@ -107,12 +123,13 @@ pub fn run(cfg: Config) -> Result<(), String> {
     Ok(())
 }
 
-/// A visible window can lose keyboard focus. Only a non-drawable surface
-/// pauses the shell clock. Overlapping hide reasons share one interval.
+/// Occlusion stops surface delivery and shell movies. A local battle can
+/// still advance until the system suspends or the surface loses its size.
 #[derive(Default)]
 struct Visibility {
     occluded: bool,
     suspended: bool,
+    zero_sized: bool,
     hidden_at: Option<Instant>,
 }
 
@@ -121,8 +138,21 @@ impl Visibility {
         self.hidden_at.is_none()
     }
 
+    fn host_available(&self) -> bool {
+        !self.suspended && !self.zero_sized
+    }
+
+    fn needs_frames(&self, playing: bool) -> bool {
+        self.drawable() || self.host_available() && playing
+    }
+
+    fn accepts_input(&self, focused: bool) -> bool {
+        focused && self.drawable()
+    }
+
     fn update(&mut self, w: u32, h: u32, measuring: bool, now: Instant) -> Option<Instant> {
-        if self.suspended || w == 0 || h == 0 || (self.occluded && !measuring) {
+        self.zero_sized = w == 0 || h == 0;
+        if !self.host_available() || (self.occluded && !measuring) {
             self.hidden_at.get_or_insert(now);
             None
         } else {
@@ -148,6 +178,9 @@ struct App {
     capture_frames: HashSet<u32>,
     effect_captures: Vec<(String, usize)>,
     presented: u32,
+    /// Only collected for real-time, surface-free measurements. Defer output
+    /// until the run ends so pipe backpressure cannot change the schedule.
+    submissions: Vec<(Duration, u32)>,
     frame_ms: Vec<f64>,
     sim_ms: Vec<f64>,
     draw_ms: Vec<f64>,
@@ -157,6 +190,8 @@ struct App {
     move_submit_ms: Vec<f64>,
     last_frame: Instant,
     next_paint: Instant,
+    shown_tick: u32,
+    compose_elapsed: Duration,
     sim_elapsed: Duration,
     fixed_step: bool,
     started: Instant,
@@ -192,10 +227,25 @@ enum ScriptKind {
     Resize(PhysicalSize<u32>),
     Report,
     FixedStep,
+    Realtime,
     /// Save this presented frame beside `--snapshot` as `{stem}-f{frame}.png`.
     Capture,
     /// Arm a single capture for the first presentation at or past a clip frame.
     CaptureEffect(String, usize),
+}
+
+fn fixed_capture(offscreen: bool, script: &[ScriptEvent]) -> Result<bool, String> {
+    let fixed = script.iter().any(|e| matches!(e.kind, ScriptKind::FixedStep));
+    if script.iter().any(|e| matches!(e.kind, ScriptKind::Realtime)) {
+        if fixed {
+            return Err("realtime and fixed-step are mutually exclusive".into());
+        }
+        if !offscreen {
+            return Err("realtime requires --offscreen".into());
+        }
+        return Ok(false);
+    }
+    Ok(offscreen || fixed)
 }
 
 impl App {
@@ -216,6 +266,9 @@ impl App {
             }
         }
         if self.offscreen.is_some() {
+            for (frame, (elapsed, tick)) in self.submissions.iter().enumerate() {
+                println!("submission frame={frame} elapsed_ns={} tick={tick}", elapsed.as_nanos());
+            }
             println!("offscreen frames={} tick={}", self.presented, self.game.tick());
             return;
         }
@@ -252,14 +305,22 @@ impl App {
         );
     }
 
-    /// `--frames` measurement / scripted acceptance: keep wall time even unfocused.
     fn measuring(&self) -> bool {
         self.frames_limit.is_some()
     }
 
-    /// Scripted input is independent of OS focus and pointer events.
     fn live_input(&self) -> bool {
-        self.script.is_empty() && self.focused && self.visibility.drawable()
+        self.script.is_empty() && self.visibility.accepts_input(self.focused)
+    }
+
+    fn set_focus(&mut self, focused: bool) {
+        self.focused = focused;
+        if !focused {
+            self.set_cursor_hidden(false);
+            if self.script.is_empty() {
+                self.clear_presses();
+            }
+        }
     }
 
     fn update_visibility(&mut self) {
@@ -267,16 +328,25 @@ impl App {
         let was_drawable = self.visibility.drawable();
         let measuring = self.measuring();
         let resumed = self.visibility.update(self.surface_w, self.surface_h, measuring, now);
-        if let Some(hidden_at) = resumed {
-            self.game.resume_after_hide(hidden_at, now);
+        let available = self.visibility.host_available();
+        let changed = self.game.set_host_available(available);
+        if !self.game.running() {
+            self.game.suspend_clock(now);
+        }
+        // The surface may still be occluded after sleep or a zero size.
+        if resumed.is_some() || (changed && available) {
             self.last_frame = now;
             self.next_paint = now;
+        }
+        if let Some(hidden_at) = resumed {
+            self.game.resume_after_hide(hidden_at, now);
+            self.game.discard_prepared_view();
             if let Some(window) = &self.window {
                 window.request_redraw();
             }
         } else if was_drawable && !self.visibility.drawable() {
-            self.game.suspend_clock(now);
-            if !measuring {
+            self.game.discard_prepared_view();
+            if self.script.is_empty() {
                 self.clear_presses();
             }
         }
@@ -328,6 +398,9 @@ impl App {
                 continue;
             }
             let kind = event.kind.clone();
+            if !matches!(kind, ScriptKind::Capture | ScriptKind::Report) {
+                self.game.discard_prepared_view();
+            }
             self.script_index += 1;
             match kind {
                 ScriptKind::Pointer {
@@ -362,7 +435,7 @@ impl App {
                         self.resize_surface(actual);
                     }
                 }
-                ScriptKind::FixedStep => {}
+                ScriptKind::FixedStep | ScriptKind::Realtime => {}
                 ScriptKind::Report => {
                     // `presented` is the zero-based frame about to be drawn.
                     let elapsed_ms = self.started.elapsed().as_secs_f64() * 1000.0;
@@ -384,19 +457,54 @@ impl App {
         }
     }
 
+    /// The OS loop and real-time offscreen runs must make the same decision
+    /// about advancing a turn, publishing a frame or sleeping until a deadline.
+    fn dispatch(&mut self, active: bool) -> (bool, ControlFlow) {
+        let now = Instant::now();
+        let advance = !self.fixed_step && active;
+        let wake = if !advance || self.presented == 0 {
+            self.next_paint
+        } else {
+            self.pump(now).map_or(self.next_paint, |t| t.min(self.next_paint))
+        };
+        let urgent = advance && self.game.order_needs_paint();
+        let end = Instant::now();
+        let flow = if urgent || wake <= end {
+            ControlFlow::Poll
+        } else {
+            ControlFlow::WaitUntil(wake)
+        };
+        (urgent || end >= self.next_paint, flow)
+    }
+
     fn pump(&mut self, now: Instant) -> Option<Instant> {
-        // Some window managers coalesce multiple timer wakes into one.
-        // Drain already-due batches within one short slice. A single wake
-        // must not turn into a limit of eight steps per display refresh.
-        let mut next = self.game.pump_clock(now);
-        if self.game.timed_fast_forward() {
-            while next.is_some_and(|deadline| deadline <= now) {
-                if now.elapsed() >= Duration::from_millis(5) {
-                    break;
-                }
-                next = self.game.pump_clock(now);
+        if self.game.free_running() {
+            let before = self.game.tick();
+            let next = self.game.pump_clock(now, self.next_paint, self.shown_tick);
+            let at = Instant::now();
+            if self.measuring() {
+                self.sim_elapsed += at.saturating_duration_since(now);
             }
+            if self.game.tick() != before {
+                self.game.discard_prepared_view();
+                // The surface is throttled separately. Retain the newest
+                // complete scene until it is presented or superseded.
+                if at < self.next_paint && !self.game.order_needs_paint() {
+                    self.canvas.labels.begin();
+                    self.game.prepare_world(&mut self.canvas);
+                    if self.measuring() {
+                        self.compose_elapsed += at.elapsed();
+                    }
+                }
+            }
+            return next;
         }
+        let next = pump_due(
+            now,
+            self.next_paint,
+            |paint| self.game.pump_clock(now, paint, self.shown_tick),
+            Instant::now,
+        );
         if self.measuring() {
             self.sim_elapsed += now.elapsed();
         }
@@ -415,22 +523,24 @@ impl App {
         }
 
         let now = Instant::now();
-        let wall_ms = if self.offscreen.is_some() {
-            // PNG encoding and background scheduling must not advance the
-            // power meter, tooltip delays or other HUD animation timers.
+        if self.fixed_step {
+            // Fixed captures use the same elapsed time on either surface.
+            // Do not count PNG encoding, scheduling delays or simulation ticks.
             self.game.set_capture_time(self.started + PAINT_PERIOD * self.presented);
+        }
+        let wall_ms = if self.offscreen.is_some() && self.fixed_step {
             PAINT_PERIOD.as_secs_f64() * 1000.0
         } else {
             now.duration_since(self.last_frame).as_secs_f64() * 1000.0
         };
-        // Normal play: focus lost freezes the clock (no catch-up on resume).
-        // `--frames` measurement: always advance by real wall time.
-        let dt_ms = frame_delta_ms(self.focused, self.measuring(), wall_ms);
         self.last_frame = now;
         self.next_paint = paint_deadline(self.next_paint, now);
 
         let between_paints = std::mem::take(&mut self.sim_elapsed);
-        self.apply_script_for_frame();
+        let between_views = std::mem::take(&mut self.compose_elapsed);
+        if self.visibility.drawable() {
+            self.apply_script_for_frame();
+        }
         if self.measuring() && self.presented < 8
             && (self.surface_w, self.surface_h) != (self.measure_size.width, self.measure_size.height)
         {
@@ -442,9 +552,9 @@ impl App {
                 self.resize_surface(actual);
             }
         }
-        // At free speed a complete target line lifetime can fit between two
-        // paints. Submit the first post-command tick before another batch.
-        if !self.fixed_step && (self.focused || self.measuring()) && self.game.order_needs_paint() {
+        // A command can be admitted after the redraw was requested.
+        // Advance it once here only if dispatch has not already done so.
+        if !self.fixed_step && self.game.order_needs_step() {
             self.pump(Instant::now());
         }
         let held = |name: &str| i32::from(self.pressed.contains(name));
@@ -454,15 +564,32 @@ impl App {
         ));
         let input_done = (self.measuring() && self.offscreen.is_none()).then(Instant::now);
         self.canvas.labels.begin();
-        let after_submit = self.game.frame(dt_ms, &mut self.canvas);
+        let after_submit = self.game.frame(wall_ms, &mut self.canvas);
+        self.game.timing_ms.1 += between_views.as_secs_f64() * 1000.0;
         let pos = if self.script.is_empty() {
             self.cursor_physical.filter(|_|self.focused).and_then(|(x,y)|logical(self.surface_w,self.surface_h,x,y))
         } else { self.pointer_logical };
         let painted=pos.is_some_and(|p|self.game.draw_pointer(&mut self.canvas,p,wall_ms));
         self.set_cursor_hidden(painted && self.live_input());
 
-        let submit = input_done.map(|_| Instant::now());
+        let submitting = Instant::now();
+        let submit = input_done.map(|_| submitting);
+        if !self.fixed_step && self.game.free_running() {
+            // A late composition must not shorten the next surface interval.
+            // The loop keeps updating the scene while the surface waits.
+            self.next_paint = submitting + PAINT_PERIOD;
+        }
+        // A covered battle still completes the frame, including the command
+        // feedback barrier. No surface, capture or submission counter is used.
+        if !self.visibility.drawable() {
+            self.game.finish_hidden_frame();
+            self.shown_tick = self.game.tick();
+            return Ok(());
+        }
         if let Some(overlay) = self.offscreen.as_mut() {
+            if !self.fixed_step {
+                self.submissions.push((submitting.duration_since(self.started), self.game.tick()));
+            }
             overlay.update(&self.canvas.labels);
         } else if let Some(presenter) = self.presenter.as_mut() {
             presenter.present(&self.canvas)?;
@@ -471,6 +598,7 @@ impl App {
         }
 
         let submitted = submit.map(|_| Instant::now());
+        self.game.presented();
         // Optional mid-run PNG: same canvas as this present, never the final path.
         self.write_capture_if_needed()?;
 
@@ -501,7 +629,7 @@ impl App {
         // encoding. Submission time alone measures the response to input.
         if let (Some(input_done), Some(submit), Some(end)) = (input_done, submit, submitted) {
             let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
-            let total_ms = ms(end.duration_since(now)) + post_ms;
+            let total_ms = ms(end.duration_since(now) + between_views) + post_ms;
             if total_ms >= 50.0 {
                 println!(
                     "slow_frame={} tick={} total_ms={total_ms:.3} input_ms={:.3} sim_ms={:.3} draw_ms={:.3} present_ms={:.3}",
@@ -512,7 +640,7 @@ impl App {
             // Measure only scripted runs. The gap includes event dispatch and
             // waiting for another redraw, excluding the previous frame's work.
             let gap = self.work_ended.map_or(0.0, |t| {
-                ms(now.duration_since(t).saturating_sub(between_paints))
+                ms(now.duration_since(t).saturating_sub(between_paints + between_views))
             });
             self.present_ms.push(ms(end.duration_since(submit)));
             self.event_gap_ms.push(gap);
@@ -521,6 +649,7 @@ impl App {
             self.draw_ms.push(self.game.timing_ms.1);
             self.work_ended = Some(Instant::now());
         }
+        self.shown_tick = self.game.tick();
         self.presented = self.presented.saturating_add(1);
 
         if let Some(limit) = self.frames_limit {
@@ -733,6 +862,9 @@ impl ApplicationHandler for App {
             return;
         }
 
+        if !matches!(event, WindowEvent::RedrawRequested) {
+            self.game.discard_prepared_view();
+        }
         match event {
             WindowEvent::CloseRequested => {
                 self.finished = true;
@@ -754,25 +886,7 @@ impl ApplicationHandler for App {
                 self.visibility.occluded = occluded;
                 self.update_visibility();
             }
-            WindowEvent::Focused(focused) => {
-                self.focused = focused;
-                if !focused {
-                    self.set_cursor_hidden(false);
-                }
-                if !self.measuring() {
-                    // Preserve the local battle pause independently of menu playback.
-                    self.last_frame = Instant::now();
-                    if !focused {
-                        self.game.suspend_clock(self.last_frame);
-                        self.clear_presses();
-                    }
-                }
-                if (focused || !self.measuring()) && self.visibility.drawable() {
-                    if let Some(window) = &self.window {
-                        window.request_redraw();
-                    }
-                }
-            }
+            WindowEvent::Focused(focused) => self.set_focus(focused),
             WindowEvent::ModifiersChanged(modifiers) if self.live_input() => {
                 self.modifiers = modifiers.state();
             }
@@ -813,34 +927,40 @@ impl ApplicationHandler for App {
         if self.finished {
             return;
         }
-        let active = self.focused || self.measuring();
-        if self.window.is_none()
-            || !self.visibility.drawable()
-            || (!active && !self.game.animates_unfocused())
-        {
+        if self.window.is_none() || !self.visibility.needs_frames(self.game.running()) {
             event_loop.set_control_flow(ControlFlow::Wait);
             return;
         }
 
-        let now = Instant::now();
-        let advance = !self.fixed_step && active;
-        let urgent = advance && self.game.order_needs_paint();
-        let wake = if !advance || urgent || self.presented == 0 {
-            self.next_paint
-        } else {
-            self.pump(now).map_or(self.next_paint, |t| t.min(self.next_paint))
-        };
-        let end = Instant::now();
-        if urgent || end >= self.next_paint {
-            if let Some(window) = self.window.as_ref() {
+        let (draw, flow) = self.dispatch(self.visibility.host_available());
+        if draw {
+            if !self.visibility.drawable() {
+                // An occluded window may never receive RedrawRequested.
+                if let Err(err) = self.render_frame() {
+                    self.fail(event_loop, err);
+                    return;
+                }
+            } else if let Some(window) = self.window.as_ref() {
                 window.request_redraw();
             }
         }
-        event_loop.set_control_flow(if urgent || wake <= end {
-            ControlFlow::Poll
-        } else {
-            ControlFlow::WaitUntil(wake)
-        });
+        event_loop.set_control_flow(flow);
+    }
+}
+
+// Timed work may span multiple dispatches per wake.
+fn pump_due(
+    now: Instant,
+    paint: Instant,
+    mut dispatch: impl FnMut(Instant) -> Option<Instant>,
+    mut read_time: impl FnMut() -> Instant,
+) -> Option<Instant> {
+    let yield_at = paint.min(now + INPUT_SLICE);
+    loop {
+        let next = dispatch(paint)?;
+        if next > now || read_time() >= yield_at {
+            return Some(next);
+        }
     }
 }
 
@@ -984,11 +1104,6 @@ fn plan_capture_frames(
         .collect()
 }
 
-/// Wall delta applied to the sim: measuring runs ignore focus; normal play freezes.
-fn frame_delta_ms(focused: bool, measuring: bool, wall_ms: f64) -> f64 {
-    if focused || measuring { wall_ms } else { 0.0 }
-}
-
 fn print_run_report(
     frames: u32,
     resolution_w: u32,
@@ -1055,6 +1170,12 @@ fn parse_script_line(line: &str) -> Result<ScriptEvent, String> {
     let action = parts.next().ok_or_else(|| "missing action".to_string())?;
 
     match action {
+        "realtime" => {
+            if frame != 0 || parts.next().is_some() {
+                return Err("realtime is a frame-zero directive without arguments".into());
+            }
+            Ok(ScriptEvent { frame, kind: ScriptKind::Realtime })
+        }
         "fixed-step" => {
             if frame != 0 || parts.next().is_some() {
                 return Err("fixed-step is a frame-zero directive without arguments".into());
@@ -1192,6 +1313,46 @@ mod tests {
     }
 
     #[test]
+    fn due_batches_share_a_wake_and_yield_to_paint_and_input() {
+        let start = Instant::now();
+        for (paint_ms, expected_ms) in [(2, 2), (15, 5)] {
+            let mut elapsed = Duration::ZERO;
+            let mut batches = 0;
+            let next = pump_due(
+                start,
+                start + Duration::from_millis(paint_ms),
+                |limit| {
+                    assert_eq!(limit, start + Duration::from_millis(paint_ms));
+                    batches += 1;
+                    Some(start)
+                },
+                || {
+                    elapsed += Duration::from_micros(250);
+                    start + elapsed
+                },
+            );
+            assert_eq!(next, Some(start));
+            assert_eq!(batches, expected_ms * 4);
+        }
+    }
+
+    #[test]
+    fn a_future_tick_or_feedback_barrier_ends_the_slice_immediately() {
+        let start = Instant::now();
+        for stop in [None, Some(start + Duration::from_millis(1))] {
+            let mut deadlines = [Some(start), stop].into_iter();
+            let next = pump_due(
+                start,
+                start + PAINT_PERIOD,
+                |_| deadlines.next().expect("advanced past the barrier"),
+                || start,
+            );
+            assert_eq!(next, stop);
+            assert_eq!(deadlines.len(), 0);
+        }
+    }
+
+    #[test]
     fn frame_deadlines_do_not_accumulate_small_wake_delays() {
         let start = Instant::now();
         let phase = start + Duration::from_micros(321);
@@ -1199,6 +1360,19 @@ mod tests {
         let late = start + PAINT_PERIOD * 6;
         assert_eq!(paint_deadline(start, late), late + PAINT_PERIOD);
         assert_eq!(paint_deadline(late, phase), phase + PAINT_PERIOD);
+    }
+
+    #[test]
+    fn realtime_offscreen_is_explicit_and_never_mixes_with_capture_steps() {
+        let clock = parse_script("0 realtime\n1 report").unwrap();
+        assert!(!fixed_capture(true, &clock).unwrap());
+        assert!(fixed_capture(false, &clock).is_err());
+        assert!(fixed_capture(true, &[]).unwrap());
+        assert!(!fixed_capture(false, &[]).unwrap());
+        let both = parse_script("0 fixed-step\n0 realtime").unwrap();
+        assert!(fixed_capture(true, &both).is_err());
+        assert!(parse_script("1 realtime").is_err());
+        assert!(parse_script("0 realtime 100").is_err());
     }
 
     #[test]
@@ -1362,11 +1536,35 @@ mod tests {
     }
 
     #[test]
-    fn frame_delta_advances_when_measuring_even_if_unfocused() {
-        assert_eq!(frame_delta_ms(false, true, 16.5), 16.5);
-        assert_eq!(frame_delta_ms(true, true, 16.5), 16.5);
-        assert_eq!(frame_delta_ms(false, false, 16.5), 0.0);
-        assert_eq!(frame_delta_ms(true, false, 16.5), 16.5);
+    fn focus_gates_input_while_visible_battles_and_movies_keep_running() {
+        let visibility = Visibility::default();
+        assert!(!visibility.accepts_input(false));
+        assert!(visibility.accepts_input(true));
+        assert!(visibility.needs_frames(true));
+        assert!(visibility.needs_frames(false));
+    }
+
+    #[test]
+    fn hidden_battle_keeps_frames_except_while_suspended_or_zero_sized() {
+        let mut v = Visibility { occluded: true, ..Visibility::default() };
+        let now = Instant::now();
+        assert_eq!(v.update(800, 600, false, now), None);
+        assert!(!v.drawable() && !v.accepts_input(true));
+        assert!(v.needs_frames(true));
+        assert!(!v.needs_frames(false)); // menu, loading, pause or game over
+        v.suspended = true;
+        let later = now + Duration::from_secs(4);
+        assert_eq!(v.update(800, 600, false, later), None);
+        assert!(!v.needs_frames(true));
+        v.suspended = false;
+        assert_eq!(v.update(0, 600, false, later), None);
+        assert!(!v.needs_frames(true));
+        assert_eq!(v.update(800, 600, false, later), None);
+        assert!(v.needs_frames(true));
+        assert!(!v.drawable());
+        v.occluded = false;
+        assert_eq!(v.update(800, 600, false, later), Some(now));
+        assert!(v.drawable() && v.needs_frames(true));
     }
 
     #[test]

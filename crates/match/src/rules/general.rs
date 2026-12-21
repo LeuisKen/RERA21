@@ -463,6 +463,9 @@ impl Default for AudioVisualGlobals {
 /// Mineral / ore growth gates and pulse interval from `[General]` + Tiberiums.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MineralGlobals {
+    /// Exclusive cell radii for continuing a cut and starting a new search.
+    pub short_scan: u16,
+    pub long_scan: u16,
     /// General.TiberiumGrows default (map/mission may override).
     pub tiberium_grows: bool,
     /// General.TiberiumSpreads default.
@@ -476,6 +479,8 @@ pub struct MineralGlobals {
 impl Default for MineralGlobals {
     fn default() -> Self {
         Self {
+            short_scan: 6,
+            long_scan: 32,
             tiberium_grows: true,
             tiberium_spreads: true,
             growth_rate_ticks: 0,
@@ -672,12 +677,23 @@ pub struct General {
     pub guard_aa_ticks: Option<u32>,
     pub guard_ground_ticks: u32,
     pub move_ticks: u32,
+    /// Base mission intervals before per-visit jitter.
+    pub repair_visit_ticks: u32,
+    pub harvest_ticks: u32,
+    pub enter_ticks: u32,
+    pub capture_ticks: u32,
+    pub unload_ticks: u32,
+    /// Ticks per loading animation stage after a successful cut.
+    pub harvester_load_rate: u32,
+    /// Whole stages required to transfer a resource type at a refinery.
+    pub harvester_dump_ticks: u32,
     /// Mission rate before the random delay applied on each Hunt visit.
     pub hunt_ticks: u32,
     /// Multiplier on the approach distance before a moving target forces a new goal.
     pub approach_reset_multiplier: u32,
     /// Mission interval for an infantry attack before the visit jitter.
     pub attack_ticks: u32,
+    pub sabotage_ticks: u32,
     pub pad_aircraft: Vec<String>,
     pub engineer_type: String,
     pub technician_type: String,
@@ -737,9 +753,17 @@ impl Default for General {
             guard_aa_ticks: None,
             guard_ground_ticks: 14,
             move_ticks: 14,
+            repair_visit_ticks: 0,
+            harvest_ticks: 14,
+            enter_ticks: 14,
+            capture_ticks: 14,
+            unload_ticks: 14,
+            harvester_load_rate: 2,
+            harvester_dump_ticks: 15,
             hunt_ticks: 14,
             approach_reset_multiplier: 1,
             attack_ticks: 14,
+            sabotage_ticks: 14,
             pad_aircraft: Vec::new(),
             engineer_type: String::new(),
             technician_type: String::new(),
@@ -779,6 +803,24 @@ impl General {
             .and_then(super::mission_rate_ticks).unwrap_or(14);
         g.move_ticks = lookup.value("Move", "Rate")
             .and_then(super::mission_rate_ticks).unwrap_or(g.move_ticks);
+        g.repair_visit_ticks = lookup.value("Repair", "Rate")
+            .and_then(super::mission_rate_ticks).unwrap_or(g.repair_visit_ticks);
+        g.harvest_ticks = lookup.value("Harvest", "Rate")
+            .and_then(super::mission_rate_ticks).unwrap_or(g.harvest_ticks);
+        g.enter_ticks = lookup.value("Enter", "Rate")
+            .and_then(super::mission_rate_ticks).unwrap_or(g.enter_ticks);
+        g.capture_ticks = lookup.value("Capture", "Rate")
+            .and_then(super::mission_rate_ticks).unwrap_or(g.capture_ticks);
+        g.unload_ticks = lookup.value("Unload", "Rate")
+            .and_then(super::mission_rate_ticks).unwrap_or(g.unload_ticks);
+        g.harvester_load_rate = lookup.value("General", "HarvesterLoadRate")
+            .and_then(|s| s.trim().split('.').next()?.parse::<u32>().ok())
+            .unwrap_or(g.harvester_load_rate);
+        // The integer stage must reach the full double-precision threshold.
+        g.harvester_dump_ticks = lookup.value("General", "HarvesterDumpRate")
+            .and_then(parse_number)
+            .map(|minutes| (minutes * 900.0).ceil() as u32)
+            .unwrap_or(g.harvester_dump_ticks);
         g.hunt_ticks = lookup.value("Hunt", "Rate")
             .and_then(super::mission_rate_ticks).unwrap_or(g.hunt_ticks);
         // This rule uses the integer reader, even when the value has a fractional suffix.
@@ -787,6 +829,8 @@ impl General {
         {
             g.approach_reset_multiplier = multiplier;
         }
+        g.sabotage_ticks = lookup.value("Sabotage", "Rate")
+            .and_then(super::mission_rate_ticks).unwrap_or(g.sabotage_ticks);
         g.attack_ticks = lookup.value("Attack", "Rate")
             .and_then(super::mission_rate_ticks).unwrap_or(g.attack_ticks);
         g.guard_aa_ticks = Some(lookup.value("Guard", "AARate")
@@ -1592,6 +1636,10 @@ fn parse_audio_visual(lookup: &SectionIndex<'_>) -> AudioVisualGlobals {
 
 fn parse_mineral(lookup: &SectionIndex<'_>) -> MineralGlobals {
     let mut m = MineralGlobals::default();
+    m.short_scan = lookup.value("General", "TiberiumShortScan")
+        .and_then(parse_u16_clamped).unwrap_or(m.short_scan);
+    m.long_scan = lookup.value("General", "TiberiumLongScan")
+        .and_then(parse_u16_clamped).unwrap_or(m.long_scan);
     m.tiberium_grows = parse_bool(
         lookup.value("General", "TiberiumGrows").unwrap_or("yes"),
         true,
@@ -2016,14 +2064,50 @@ mod tests {
     }
 
     #[test]
+    fn mineral_search_radii_are_independent_of_slave_miner_rules() {
+        let rules = Rules::new(&sections(&[]));
+        let empty = &rules.general.mineral;
+        assert_eq!((empty.short_scan, empty.long_scan), (6, 32));
+        let custom = Rules::new(&sections(&[("General", &[
+            ("TiberiumShortScan", "0"), ("TiberiumLongScan", "48"),
+            ("SlaveMinerLongScan", "7"),
+        ])]));
+        let m = &custom.general.mineral;
+        assert_eq!((m.short_scan, m.long_scan), (0, 48));
+        assert_eq!(custom.general.slave_miner.long_scan, 7);
+    }
+
+    #[test]
+    fn harvester_stage_clocks_are_independent_of_mission_rates() {
+        let read = |g: &General| [
+            g.harvest_ticks, g.enter_ticks, g.unload_ticks,
+            g.harvester_load_rate, g.harvester_dump_ticks,
+        ];
+        assert_eq!(read(&Rules::new(&sections(&[])).general), [14, 14, 14, 2, 15]);
+        let rules = Rules::new(&sections(&[
+            ("Harvest", &[("Rate", ".030")]),
+            ("Enter", &[("Rate", ".040")]),
+            ("Unload", &[("Rate", ".001")]),
+            ("General", &[("HarvesterLoadRate", "3"), ("HarvesterDumpRate", ".03001")]),
+        ]));
+        assert_eq!(read(&rules.general), [26, 35, 0, 3, 28]);
+    }
+
+    #[test]
     fn mission_rates_are_independent() {
         let rules = Rules::new(&sections(&[
             ("Guard", &[("Rate", ".050")]),
             ("Hunt", &[("Rate", ".030")]),
             ("Move", &[("Rate", ".040")]),
             ("Attack", &[("Rate", ".016")]),
+            ("Sabotage", &[("Rate", ".050")]),
+            ("Capture", &[("Rate", ".030")]),
+            ("Enter", &[("Rate", ".001")]),
         ]));
         assert_eq!(rules.general.attack_ticks, 14);
+        assert_eq!(rules.general.sabotage_ticks, 45);
+        assert_eq!(rules.general.capture_ticks, 26);
+        assert_eq!(rules.general.enter_ticks, 0);
         assert_eq!(rules.general.move_ticks, 35);
         assert_eq!(rules.general.hunt_ticks, 26);
         assert_eq!(rules.general.guard_ground_ticks, 45);

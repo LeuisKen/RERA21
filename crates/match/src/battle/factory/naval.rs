@@ -183,6 +183,7 @@ mod tests {
 
     fn bare_vehicle(id: &str, naval: bool, mobility: u8) -> Techno {
         Techno {
+            construction: None,
             burst_tail: Box::default(),
             id: id.into(),
             index: 0,
@@ -205,6 +206,7 @@ mod tests {
             tech_level: 1,
             build_cat: String::new(),
             deploys_into: String::new(),
+            deploy_facing: 4,
             undeploys_into: String::new(),
             passengers: 0,
             size: 1,
@@ -226,6 +228,7 @@ mod tests {
             low_threat_structure: false,
             unsellable: false,
             c4_delay: None,
+            close_range: false,
             can_c4: false,
             guard_range: 0,
             no_passive: false,
@@ -246,6 +249,7 @@ mod tests {
 
     fn bare_yard(id: &str, water: bool) -> Techno {
         Techno {
+            construction: None,
             burst_tail: Box::default(),
             id: id.into(),
             index: 0,
@@ -268,6 +272,7 @@ mod tests {
             tech_level: 2,
             build_cat: String::new(),
             deploys_into: String::new(),
+            deploy_facing: 4,
             undeploys_into: String::new(),
             passengers: 0,
             size: 1,
@@ -289,6 +294,7 @@ mod tests {
             low_threat_structure: false,
             unsellable: false,
             c4_delay: None,
+            close_range: false,
             can_c4: true,
             guard_range: 0,
             no_passive: false,

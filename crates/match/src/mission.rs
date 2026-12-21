@@ -120,6 +120,9 @@ pub struct Mission {
     house_by_id: HashMap<i64, String>,
     /// Normalized house name → dense population slot (stable, no per-frame string clones).
     house_pop_index: HashMap<String, usize>,
+    /// Map declarations are directional. Transfer them to the simulation
+    /// once, before the first mission action or boarding request.
+    initial_house_links: Vec<(u32, u32)>,
     /// Living unit / building counts and whether the house ever appeared on-map.
     house_pops: Vec<HousePop>,
     /// Unit id → house population slot from `register_owner` / side-0 default.
@@ -374,8 +377,13 @@ impl Mission {
         let mut house_pops = Vec::new();
         let mut house_keys: Vec<&String> = house_meta.keys().collect();
         house_keys.sort();
+        // Reserve every explicit house before binding country aliases. Two
+        // houses using the same country still own different objects.
+        for key in &house_keys {
+            ensure_house_pop_slot(&mut house_pop_index, &mut house_pops, key);
+        }
         for key in house_keys {
-            let idx = ensure_house_pop_slot(&mut house_pop_index, &mut house_pops, key);
+            let idx = house_pop_index[key];
             if let Some(meta) = house_meta.get(key) {
                 for alias in &meta.aliases {
                     house_pop_index.entry(alias.clone()).or_insert(idx);
@@ -537,11 +545,18 @@ impl Mission {
         let mut recruits = recruit::Recruiter::new(sections);
         recruits.set_ai_difficulty(recruit::AiDifficulty::from_mask_label(difficulty));
         let mut acts = actions::State::default();
+        if let Some(raw) = index.get("Basic").and_then(|e| entry(e, "TiberiumGrowthEnabled")) {
+            acts.tiberium_growth = crate::rules::parse_bool(raw, true);
+        }
         // Map Allies= edges seed both diplomacy lookups and House AI anger resolution.
+        let mut initial_house_links = Vec::new();
         for (key, meta) in &house_meta {
             for ally in &meta.allies {
                 acts.seed_ally(key, ally);
                 recruits.make_ally(key, ally);
+                if let Some(&other) = house_pop_index.get(ally) {
+                    initial_house_links.push((house_pop_index[key] as u32, other as u32));
+                }
             }
         }
         let scripted = scripts::Teams::new(sections);
@@ -585,6 +600,7 @@ impl Mission {
             ally_keys,
             house_by_id,
             house_pop_index,
+            initial_house_links,
             house_pops,
             owner_by_unit: HashMap::new(),
             basic_player_idx,
@@ -1190,6 +1206,29 @@ impl Mission {
         }
         let idx = ensure_house_pop_slot(&mut self.house_pop_index, &mut self.house_pops, name);
         self.owner_by_unit.insert(id, idx);
+    }
+
+    pub(crate) fn seed_battle_houses(&mut self, battle: &mut rera21_sim::battle::Battle) {
+        battle.configure_mission_houses(
+            self.basic_player_idx.map(|i| i as u32),
+            mem::take(&mut self.initial_house_links),
+        );
+        for (&id, &slot) in &self.owner_by_unit {
+            battle.assign_mission_house(id, slot as u32);
+        }
+    }
+
+    pub(crate) fn bind_battle_owner(
+        &mut self, battle: &mut rera21_sim::battle::Battle, id: u32, name: &str,
+    ) {
+        self.register_owner(id, name);
+        if let Some(&slot) = self.owner_by_unit.get(&id) {
+            battle.assign_mission_house(id, slot as u32);
+        }
+    }
+
+    pub(crate) fn house_slot(&self, name: &str) -> Option<u32> {
+        self.house_pop_index.get(&normalize(name)).map(|&slot| slot as u32)
     }
 
     /// Whether a permanent house change should raise `OwnerChanged`.
@@ -2211,6 +2250,40 @@ mod tests {
     fn action_line(kind: u32, team: &str, waypoint: &str) -> String {
         // count, type, p1..p7
         format!("1,{kind},0,{team},0,0,0,0,{waypoint}")
+    }
+
+    #[test]
+    fn transport_consent_uses_named_houses_even_on_the_same_ally_side() {
+        use rera21_sim::battle::{Battle, KIND_INFANTRY, KIND_TANK, SIDE_ALLY};
+        let mut mission = Mission::new(&sections(&[
+            ("Basic", &[("Player", "Local")]),
+            ("Local", &[("Country", "Home"), ("Allies", "East,West")]),
+            ("East", &[("Country", "West"), ("Allies", "Home")]),
+            ("West", &[("Country", "West"), ("Allies", "West")]),
+            ("North", &[("Country", "North"), ("Allies", "Local")]),
+        ]));
+        let mut b = Battle::new(10, 4, vec![
+            Unit { id: 1, side: SIDE_PLAYER, kind: KIND_INFANTRY, x: 1, y: 1, hp: 100 },
+            Unit { id: 2, side: SIDE_ALLY, kind: KIND_TANK, x: 8, y: 1, hp: 100 },
+            Unit { id: 3, side: SIDE_ALLY, kind: KIND_TANK, x: 7, y: 1, hp: 100 },
+        ], vec![false; 40]);
+        b.set_campaign(true);
+        mission.register_owner(1, "home");
+        mission.register_owner(2, "East");
+        mission.register_owner(3, "WEST");
+        mission.seed_battle_houses(&mut b);
+        let eligible = |b: &Battle, host| b.boarding_candidates(host, 1, 1, [(1, 1)].into_iter());
+        assert_eq!(eligible(&b, 2), vec![1]);
+        assert!(eligible(&b, 3).is_empty());
+        assert!(!b.boarding_refused(3, 1, 1, [(1, 2)].into_iter()));
+        assert!(!b.board(&[(1, 1)], 3, 1, 1));
+        assert!(b.order_idle(1));
+        assert!(b.board(&[(1, 1)], 2, 1, 1));
+        assert!(b.boarding_into(1, 2));
+        mission.bind_battle_owner(&mut b, 2, "North");
+        assert!(!b.boarding_into(1, 2));
+        assert_eq!(mission.house_slot("Local"), mission.house_slot("home"));
+        assert_ne!(mission.house_slot("East"), mission.house_slot("West"));
     }
 
     #[test]

@@ -261,6 +261,8 @@ pub struct UnitAbility {
     pub purchase: u32,
     /// Packed techno type key (disguise / PowersUnit match); 0 = unset.
     pub type_key: u16,
+    /// First visit of this building's active animation, including restarts.
+    active_since: u32,
     pub crewed: bool,
     pub construction_yard: bool,
     pub powers_key: u16,
@@ -297,6 +299,7 @@ impl Default for UnitAbility {
             detect: DetectProfile::default(),
             purchase: 0,
             type_key: 0,
+            active_since: 0,
             crewed: false,
             construction_yard: false,
             powers_key: 0,
@@ -460,6 +463,11 @@ impl Battle {
             true,
         );
         row.powered.bind(bind.powered_unit, bind.type_key);
+        if kind == KIND_BASE && row.type_key != bind.type_key {
+            // A newly placed building is visited for the first time next tick.
+            // Refreshing the same rule binding must not rephase a live head.
+            row.active_since = self.tick.saturating_add(1);
+        }
         row.type_key = bind.type_key;
         row.overpower.bind(bind.overpower && kind == KIND_BASE, true);
         row.detect = DetectProfile {

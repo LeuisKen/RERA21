@@ -1,7 +1,6 @@
 //! Surface-relative VTOL movement. Orders survive the vertical phase and
 //! occupancy changes only when the corresponding layer can be claimed.
 mod descent;
-mod idle;
 mod animation;
 pub(super) use animation::FlightAction;
 mod rotor;
@@ -106,7 +105,6 @@ pub(super) struct FlightLeg {
     turn: Option<travel::RotorTurn>,
     arrival_yaw: Option<u16>,
     landing: Option<LandingVisit>,
-    idle: Option<idle::Clock>,
     departure: Option<rotor::Departure>,
     station: station::Approach,
     remaining: u16,
@@ -555,11 +553,17 @@ impl Battle {
         if a.scan.firing_at_id == 0
             || a.scan.fire_at < self.tick
             || self.units[ui].hp <= 0
-            || a.motion.jet == 0
+            || self.units[ui].kind != KIND_INFANTRY
         {
             return None;
         }
-        let delay = self.jet_profile(ui).ground_fire_up;
+        let delay = if a.motion.jet != 0 {
+            self.jet_profile(ui).ground_fire_up
+        } else {
+            let ti = self.index_of(a.scan.firing_at_id)?;
+            let (slot, _) = self.select_engage_weapon(ui, ti)?;
+            a.ballistics[usize::from(slot)].contact_fire_up
+        };
         Some(delay.saturating_sub((a.scan.fire_at - self.tick) as u16))
     }
 
@@ -575,18 +579,12 @@ impl Battle {
         if a.motion.jet_leg.infantry_in_motion() {
             return false;
         }
-        let due = if prior.0 == target && prior.1 >= self.tick {
-            prior.1
-        } else {
-            self.tick
-                .saturating_add(u32::from(self.jet_profile(ui).ground_fire_up))
-        };
-        self.agents[ui].scan.firing_at_id = target;
-        self.agents[ui].scan.fire_at = due;
-        if self.tick == due && self.agents[ui].motion.air_height > 0 {
+        let delay = self.jet_profile(ui).ground_fire_up;
+        let ready = self.infantry_release_ready(ui, target, prior, delay);
+        if ready && self.agents[ui].motion.air_height > 0 {
             self.release_infantry_action(ui);
         }
-        due == self.tick
+        ready
     }
 
     fn land_jumpjet(&mut self, ui: usize) -> bool {
@@ -946,7 +944,6 @@ impl Battle {
             turn: None,
             arrival_yaw: None,
             landing: None,
-            idle: None,
             departure: motion.jet_leg.departure,
             station: Default::default(),
             remaining: 0,

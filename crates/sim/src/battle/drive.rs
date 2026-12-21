@@ -1,4 +1,4 @@
-//! Subcell progress for fixed-speed ground vehicles. The two legs of a
+//! Subcell progress for ground vehicles. The two legs of a
 //! planned bend share a track. Replacing the order cannot reshape it.
 use super::{Battle, Order, turret::yaw32_from_delta};
 
@@ -55,11 +55,11 @@ pub(super) struct Track {
     speed: u16,
     // Only a leg admitted at this deadline shares the terminal payment.
     pub(super) handoff_tick: u32,
-    bend: Option<Bend>,
+    pub(super) bend: Option<Bend>,
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Bend {
+pub(super) struct Bend {
     entry: Step,
     exit: Step,
     entry_on_bridge: bool,
@@ -81,6 +81,21 @@ fn diagonal((dx, dy): Step) -> bool {
 }
 
 impl Bend {
+    /// A variable-speed drive pays one point at a time. The reservation
+    /// changes halfway through a bend without restarting its clock.
+    pub(super) fn leg_end(self) -> u8 {
+        let p = self.profile();
+        (if self.second { p.samples } else { p.handoff }) as u8
+    }
+
+    pub(super) fn offset(self, paid: u8) -> Offset {
+        self.point(i32::from(paid))
+    }
+
+    pub(super) fn heading(self, paid: u8) -> u16 {
+        self.yaw(i32::from(paid) * 7 + 1)
+    }
+
     fn profile(self) -> Profile {
         // Paid samples up to the occupancy handoff and through the exit,
         // terminal budget adjustment, and bounds of the steering interval.
@@ -186,9 +201,10 @@ impl Track {
 
 impl Battle {
     pub(super) fn admit_drive_bend(&mut self, ui: usize, at: (i32, i32)) {
-        if !self.fixed_ground_drive(ui)
+        if !(self.fixed_ground_drive(ui) || (self.is_ground_drive(ui) && self.is_ship_drive(ui)))
             || !(matches!(self.agents[ui].order, Order::Move { .. })
-                || (self.timed_ground_hunter(ui) && self.agents[ui].hunt_goal.is_some()))
+                || (matches!(self.agents[ui].order, Order::Attack { .. } | Order::Repair { .. })
+                    && self.agents[ui].firing_goal.is_some()))
         {
             return;
         }
@@ -216,10 +232,11 @@ impl Battle {
         let agent = &self.agents[ui];
         let track = agent.motion.track;
         let mut bend = track.bend?;
-        let elapsed = agent.motion.stride.saturating_sub(agent.move_cooldown);
         let finished = agent.move_cooldown == 0;
-        let yaw = bend.yaw(track.budget(elapsed));
-        self.set_rolling_heading(ui, yaw);
+        if !self.is_ship_drive(ui) {
+            let elapsed = agent.motion.stride.saturating_sub(agent.move_cooldown);
+            self.set_rolling_heading(ui, bend.yaw(track.budget(elapsed)));
+        }
         if !finished {
             return None;
         }
@@ -384,6 +401,9 @@ impl Battle {
         }
         if a.mobility == super::MOBILITY_FLY {
             return self.airfield.samples(id).map(|pair| pair.map(TravelSample::at));
+        }
+        if self.is_walking_infantry(i) {
+            return Some(self.walk_samples(i).map(TravelSample::at));
         }
         let m = &a.motion;
         if m.sail.underway() {

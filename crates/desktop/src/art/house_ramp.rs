@@ -1,0 +1,306 @@
+//! Build the sixteen owner-colour entries of an indexed unit palette.
+
+use super::{Art, HOUSE_COLORS, Ini, PLAYER_COLORS, Palette};
+use rera21_match::battle::{BattleSession, UnitDto};
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(super) struct Paint(pub(super) usize);
+
+/// Keep gameplay ownership (e.g. an unpowered neutral pump) separate
+/// from the palette shared by units of the same campaign house.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Owner {
+    pub(super) side: u8,
+    campaign: Option<Paint>,
+}
+
+impl From<u8> for Owner {
+    fn from(side: u8) -> Self {
+        Self { side, campaign: None }
+    }
+}
+
+impl Owner {
+    pub(super) fn paint(self, art: &Art) -> Paint {
+        self.campaign.unwrap_or_else(|| art.paint(self.side))
+    }
+
+    pub(super) fn sprite_key(self) -> usize {
+        self.campaign.map_or(usize::from(self.side), |p| usize::from(u8::MAX) + 1 + p.0)
+    }
+
+    pub(super) fn tag_building(self, key: &mut String) {
+        if let Some(p) = self.campaign {
+            use std::fmt::Write;
+            let _ = write!(key, "|house{}", p.0);
+        }
+    }
+}
+
+const NEUTRAL: usize = HOUSE_COLORS.len();
+const OTHER: usize = NEUTRAL + 1;
+
+impl Art {
+    pub(crate) fn bind_campaign_colors(&mut self, map: &Ini, session: &BattleSession) {
+        self.bind_house_palettes(map, |name| session.campaign_house_slot(name));
+    }
+
+    pub(super) fn bind_house_palettes(&mut self, map: &Ini, slot: impl Fn(&str) -> Option<u32>) {
+        self.campaign_paints.clear();
+        let Some(base) = self.palette.as_ref() else { return };
+        let named = map.section("Houses").unwrap_or_default().iter().map(|(_, name)| name.trim());
+        let extra = map.sections().filter_map(|(name, fields)| {
+            fields.iter().any(|(k, _)| k.eq_ignore_ascii_case("Country")).then_some(name)
+        });
+        for name in named.chain(extra).chain(map.get("Basic", "Player").map(str::trim)) {
+            let Some(slot) = slot(name).map(|slot| slot as usize) else { continue };
+            if self.campaign_paints.get(slot).is_some_and(Option::is_some) {
+                continue;
+            }
+            let Some(shades) = campaign_ramp(map, &self.rules, name) else { continue };
+            let idx = self.house_palettes.iter().position(|p| p.colors[16..32] == shades)
+                .unwrap_or_else(|| {
+                    let mut pal = base.clone();
+                    pal.colors[16..32].copy_from_slice(&shades);
+                    self.house_palettes.push(pal);
+                    self.house_palettes.len() - 1
+                });
+            if self.campaign_paints.len() <= slot {
+                self.campaign_paints.resize(slot + 1, None);
+            }
+            self.campaign_paints[slot] = Some(Paint(idx));
+        }
+    }
+
+    pub(super) fn owner_for_slot(&self, side: u8, slot: Option<u32>) -> Owner {
+        let campaign = slot.and_then(|s| self.campaign_paints.get(s as usize)).copied().flatten();
+        Owner { side, campaign }
+    }
+
+    pub(crate) fn unit_owner(&self, session: Option<&BattleSession>, unit: &UnitDto) -> Owner {
+        if self.campaign_paints.is_empty() {
+            return unit.side.into();
+        }
+        let slot = session.and_then(|s| s.campaign_unit_house(unit.id));
+        self.owner_for_slot(unit.side, slot)
+    }
+
+    pub(crate) fn campaign_dot(&self, session: &BattleSession, unit: &UnitDto) -> Option<[u8; 4]> {
+        let paint = self.unit_owner(Some(session), unit).campaign?;
+        let [r, g, b] = self.house_palettes.get(paint.0)?.colors[16];
+        Some([r, g, b, 255])
+    }
+
+    pub(super) fn paint(&self, side: u8) -> Paint {
+        let seat = self.seat_colors.get(usize::from(side)).copied().flatten();
+        Paint(match seat {
+            Some(color) => usize::from(color) % HOUSE_COLORS.len(),
+            None => match side {
+                0 => usize::from(self.player_color) % HOUSE_COLORS.len(),
+                1 => 1,
+                3 => NEUTRAL,
+                _ => OTHER,
+            },
+        })
+    }
+}
+
+/// The scenario rules pass has already applied country overrides. A map
+/// house without Country inherits the first registered country, even
+/// when the house itself is named after another registered country.
+fn campaign_ramp(map: &Ini, rules: &Ini, house: &str) -> Option<[[u8; 3]; 16]> {
+    let lookup = |name: &str| rules.get("Colors", name.trim()).and_then(ramp);
+    if let Some(shades) = map.get(house, "Color").and_then(lookup) {
+        return Some(shades);
+    }
+    let mut countries = rules.section("Countries")?.iter()
+        .map(|(_, id)| id.trim()).filter(|id| !id.is_empty());
+    let country = match map.get(house, "Country").map(str::trim).filter(|id| !id.is_empty()) {
+        None => countries.next()?,
+        Some(name) => countries.find(|id| id.eq_ignore_ascii_case(name)
+            || rules.get(id, "Name").is_some_and(|alias| alias.trim().eq_ignore_ascii_case(name)))?,
+    };
+    rules.get(country, "Color").and_then(lookup)
+}
+
+/// Index the result of a VPL lookup just like a native SHP texel. Neither
+/// the base palette nor the owner ramp needs to change while drawing.
+pub(super) fn palettes(base: Option<&Palette>, rules: &Ini, neutral: [u8; 3]) -> Vec<Palette> {
+    let Some(base) = base else { return Vec::new() };
+    let make = |key: Option<&str>, fallback: [u8; 3]| {
+        let mut palette = base.clone();
+        let shades = key
+            .and_then(|k| rules.get("Colors", k))
+            .and_then(ramp)
+            .unwrap_or_else(|| {
+                std::array::from_fn(|i| {
+                    let [r, g, b, _] = base.rgba(16 + i as u8, Some(fallback));
+                    [r, g, b]
+                })
+            });
+        palette.colors[16..32].copy_from_slice(&shades);
+        palette
+    };
+    let mut palettes = Vec::with_capacity(OTHER + 1);
+    for (key, fallback) in HOUSE_COLORS.into_iter().zip(PLAYER_COLORS) {
+        palettes.push(make(Some(key), fallback));
+    }
+    palettes.push(make(Some("LightGrey"), neutral));
+    palettes.push(make(None, [164, 68, 212]));
+    palettes
+}
+
+const TURN: usize = 8192;
+
+/// Sample the curve at the nearest angular step, then truncate the component.
+fn component(value: u8, phase: usize) -> u8 {
+    let angle = std::f64::consts::TAU * phase as f64 / TURN as f64;
+    (f64::from(value) * angle.sin()) as u8
+}
+
+fn phase(degree_thirds: usize) -> usize {
+    (degree_thirds * TURN + 540) / 1080
+}
+
+/// The hue circle has six sectors and its endpoints both denote red.
+/// Quantize saturation before applying the shade's value.
+fn rgb(hue: u8, saturation: u8, value: u8) -> [u8; 3] {
+    let hue = u32::from(hue) * 6;
+    let sector = (hue / 255) % 6;
+    let offset = hue % 255;
+    let distance = if sector & 1 == 0 {
+        255 - offset
+    } else {
+        offset
+    };
+    let scale = |loss: u32| ((255 - loss) * u32::from(value) / 255) as u8;
+    let low = scale(u32::from(saturation));
+    let middle = scale(distance * u32::from(saturation) / 255);
+    match sector {
+        0 => [value, middle, low],
+        1 => [middle, value, low],
+        2 => [low, value, middle],
+        3 => [low, middle, value],
+        4 => [middle, low, value],
+        _ => [value, low, middle],
+    }
+}
+
+/// Parse one INI `[Colors]` HSV triple. The returned array replaces
+/// palette indices 16 through 31, in order from highlight to black.
+pub(super) fn ramp(hsv: &str) -> Option<[[u8; 3]; 16]> {
+    let mut fields = hsv.split(';').next()?.split(',').map(str::trim);
+    let hue = fields.next()?.parse().ok()?;
+    let saturation = fields.next()?.parse().ok()?;
+    let value = fields.next()?.parse().ok()?;
+    if fields.next().is_some() {
+        return None;
+    }
+    Some(std::array::from_fn(|shade| {
+        // Saturation follows 50° to 90°. Value follows 70° to 0°,
+        // with a brighter first entry at 7/32 of a turn.
+        let sat = phase(150 + 8 * shade);
+        let val = if shade == 0 {
+            7 * TURN / 32
+        } else {
+            phase(14 * (15 - shade))
+        };
+        rgb(hue, component(saturation, sat), component(value, val))
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn campaign_colors_follow_the_registered_country_and_named_house() {
+        let rules = Ini::parse(
+            b"[Countries]\n0=Americans\n1=Neutral\n[Americans]\nColor=Green\n\
+              [Neutral]\nColor=Grey\n[Colors]\nGreen=104,241,195\nGrey=0,0,131\nIce=119,143,255\n",
+        ).unwrap();
+        let map = Ini::parse(
+            b"[Houses]\n0=Americans\n1=Neutral\n2=Guest\n3=Other\n4=Custom\n\
+              [Americans]\nColor=Green\n[Guest]\nCountry=Neutral\nColor=Unknown\n\
+              [Other]\nCountry=Unknown\n[Custom]\nCountry=Neutral\nColor=iCe\n",
+        ).unwrap();
+        assert_eq!(campaign_ramp(&map, &rules, "Neutral"), ramp("104,241,195"));
+        assert_eq!(campaign_ramp(&map, &rules, "Guest"), ramp("0,0,131"));
+        assert_eq!(campaign_ramp(&map, &rules, "Custom"), ramp("119,143,255"));
+        assert_eq!(campaign_ramp(&map, &rules, "Other"), None);
+    }
+
+    #[test]
+    fn owners_only_replace_the_remap_band_and_rebind_by_seat() {
+        let base = Palette {
+            colors: [[24, 28, 32]; 256],
+        };
+        let rules = Ini::parse(b"[Colors]\nGreen=104,241,195\nLightGrey=0,0,180\n").unwrap();
+        let table = palettes(Some(&base), &rules, [240; 3]);
+        let mut art = Art::bare_beams_host();
+        let mut seats = [None; 10];
+        seats[4] = Some(2);
+        art.set_seat_colors(seats);
+        let owner = &table[art.paint(4).0];
+        assert_eq!(owner.rgba(23, None), [14, 118, 61, 255]);
+        assert_eq!(owner.colors[..16], base.colors[..16]);
+        assert_eq!(owner.colors[32..], base.colors[32..]);
+        assert_eq!(
+            table[art.paint(3).0].colors[23],
+            ramp("0,0,180").unwrap()[7]
+        );
+        art.set_player_color(2);
+        assert_eq!(art.paint(0), art.paint(4));
+        seats[4] = Some(1);
+        art.set_seat_colors(seats);
+        assert_ne!(art.paint(0), art.paint(4));
+        assert_eq!(art.paint(1), art.paint(4));
+    }
+
+    #[test]
+    fn green_paint_matches_highlight_midtone_and_shadow() {
+        let colors = ramp("104, 241, 195 ; green").unwrap();
+        assert_eq!(colors[0], [53, 191, 115]);
+        assert_eq!(colors[7], [14, 118, 61]);
+        assert_eq!(colors[11], [4, 62, 30]);
+        assert_eq!(colors[15], [0; 3]);
+    }
+
+    #[test]
+    fn hue_and_saturation_survive_indexed_lighting() {
+        // RGB565 components at light row 25 for palette entries 16 and 27.
+        let displayed = |color: [u8; 3]| {
+            let [r, g, b] = color.map(|c| (u32::from(c) * (25 * 4096 / 26)) >> 12);
+            [r >> 3, g >> 2, b >> 3]
+        };
+        for (hsv, bright, dark) in [
+            ("0,230,255", [30, 18, 9], [9, 2, 1]),
+            ("25,230,255", [30, 43, 9], [9, 12, 1]),
+            ("43,239,255", [29, 60, 8], [9, 19, 0]),
+            ("104,241,195", [6, 45, 13], [0, 14, 3]),
+            ("119,143,255", [17, 60, 27], [4, 19, 8]),
+            ("201,201,189", [18, 17, 22], [5, 3, 7]),
+            ("221,102,255", [30, 41, 28], [9, 11, 8]),
+        ] {
+            let colors = ramp(hsv).unwrap();
+            assert_eq!(displayed(colors[0]), bright, "{hsv}");
+            assert_eq!(displayed(colors[11]), dark, "{hsv}");
+        }
+    }
+
+    #[test]
+    fn hue_wraps_and_neutral_shades_have_no_chroma() {
+        assert_eq!(ramp("255,230,255"), ramp("0,230,255"));
+        for [r, g, b] in ramp("84,0,240").unwrap() {
+            assert_eq!([r, g], [b, b]);
+        }
+        assert_eq!(ramp("45,179,0"), Some([[0; 3]; 16]));
+    }
+
+    #[test]
+    fn invalid_components_do_not_replace_palette_entries() {
+        for input in ["", "100,127", "30,,22", "-1,0,1", "0,256,0", "0,0,1,2"] {
+            assert_eq!(ramp(input), None);
+        }
+    }
+}

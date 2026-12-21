@@ -11,6 +11,8 @@ const MAX_TILE_SETS: usize = 4096;
 pub struct TileSet {
     /// Terrain accepts surface damage such as craters.
     pub morphable: bool,
+    /// Permits mineral spread on otherwise eligible ground.
+    pub allow_tiberium: bool,
     pub first: usize,
     pub count: usize,
     pub file: String,
@@ -157,6 +159,11 @@ impl Ini {
         self.find_section(name).map(|sec| sec.entries.as_slice())
     }
 
+    /// Iterate once over sections and their ordered entries, without another name lookup.
+    pub fn sections(&self) -> impl Iterator<Item = (&str, &[(String, String)])> {
+        self.sections.iter().map(|s| (s.name.as_str(), s.entries.as_slice()))
+    }
+
     pub fn names(&self) -> impl Iterator<Item = &str> + '_ {
         self.sections.iter().map(|sec| sec.name.as_str())
     }
@@ -218,11 +225,15 @@ impl Ini {
                 .unwrap_or(0);
             let first = next_first;
             next_first = next_first.saturating_add(count);
-            out.push(TileSet {
-                morphable: entry_get(sec, "Morphable").is_some_and(|v| {
+            let enabled = |key| {
+                entry_get(sec, key).is_some_and(|v| {
                     let v = v.trim();
                     v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
-                }),
+                })
+            };
+            out.push(TileSet {
+                morphable: enabled("Morphable"),
+                allow_tiberium: enabled("AllowTiberium"),
                 first,
                 count,
                 file,
@@ -458,7 +469,7 @@ Item+=b\n\
 Tags[]=one\n\
 Tags[]=two\n\
 [TileSet0001]\n\
-;Morphable=true\nFileName=b.tem\n\
+;Morphable=true\nAllowTiberium=YES\nFileName=b.tem\n\
 TilesInSet=2\n\
 SetName=Second\n\
 [TileSet0000]\n\
@@ -483,6 +494,7 @@ SetName=First\n\
             sets[0],
             TileSet {
                 morphable: true,
+                allow_tiberium: false,
                 first: 0,
                 count: 3,
                 file: "a.tem".into(),
@@ -493,6 +505,7 @@ SetName=First\n\
             sets[1],
             TileSet {
                 morphable: false,
+                allow_tiberium: true,
                 first: 3,
                 count: 2,
                 file: "b.tem".into(),

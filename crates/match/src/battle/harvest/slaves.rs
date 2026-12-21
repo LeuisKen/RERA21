@@ -605,7 +605,7 @@ impl SlaveYard {
                 let kind = field.kind_at(pos);
                 let price = field.cell_price(rules.ore_value, rules.gem_value, pos);
                 let took = if field.map_prices.contains_key(&pos) {
-                    match field.take_map_action(pos) {
+                    match field.take_map_action(b, pos) {
                         Some((true, _)) => price,
                         _ => 0,
                     }

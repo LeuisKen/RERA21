@@ -17,8 +17,10 @@ pub(super) fn register_apron_if_needed(
     meta: &HashMap<u32, UnitMeta>,
     id: u32,
 ) {
-    if meta.get(&id).and_then(|m|m.type_id.as_deref()).and_then(|name|rules.get(name)).is_some_and(|t|t.refinery) {
-        b.set_refinery_dock(id);
+    if let Some(refinery) = meta.get(&id).and_then(|m| m.type_id.as_deref())
+        .and_then(|name| rules.get(name)).filter(|t| t.refinery)
+    {
+        b.set_refinery_access(id, rules.refinery_apron(refinery.index));
         return;
     }
     let Some(lane) = lane_for_unit(b, rules, meta, id) else {

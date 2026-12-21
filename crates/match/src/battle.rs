@@ -3,6 +3,7 @@ mod abilities;
 pub(crate) mod houses;
 mod actions;
 mod bindings;
+mod construction;
 mod deploy;
 mod effects;
 mod facilities;
@@ -35,7 +36,7 @@ use factory::Factory;
 use harvest::Harvest;
 use rera21_profiles::classic;
 use rera21_sim::battle::{
-    Battle, CampaignEvent, KIND_BASE, MOBILITY_FLY, MOBILITY_WATER, Shot, SpinProfile, SpinStage,
+    Battle, CampaignEvent, KIND_BASE, MOBILITY_FLY, MOBILITY_WATER, SIDE_PLAYER, Shot, SpinProfile, SpinStage,
     Unit, UnitSpec, WeaponSpec, default_hp,
 };
 use rera21_sim::orders::OrderKind;
@@ -54,6 +55,12 @@ use crate::mission::{Arrival, Mission, MissionStatus, Sections as MissionSection
 use crate::rules::{Rules, Techno};
 
 pub use factory::{Card, Current, Power, QueueView};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StructureReadout {
+    Primary,
+    Grid,
+}
 pub use feedback::{FeedbackPulse, OrderFeedback, PingPulse};
 pub use opening::{
     MapOverride, OpeningBudget, OpeningPlan, OpeningRequest, OpeningSeat, SeatDraft,
@@ -65,6 +72,13 @@ pub use rera21_sim::battle::Ballistics;
 pub use rera21_sim::battle::{BridgePiece, MissileSample, RoundHold, WakeSample, GunMount, CombatVisual, CombatVisualKind, InfantryFall, InfantryStance, OrderTarget};
 /// Deterministic draw used by openings and local country fills.
 pub use rera21_sim::time::random::Random;
+
+/// Simulation age of the currently displayed tower head, in visits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrismHead {
+    Rotating(u32),
+    Charging(u32),
+}
 
 const MIN_SIZE: i32 = 1;
 /// Largest side supported by the map planes and their serialized masks.
@@ -151,6 +165,47 @@ fn is_zero_u8(value: &u8) -> bool {
     *value == 0
 }
 
+/// A smoke particle in leptons relative to the center of a refinery's
+/// anchor tile. The particle remains in world space after owner loss.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RefinerySmoke<'a> {
+    pub owner: u32,
+    pub cell: (i32, i32),
+    pub offset: [i32; 3],
+    pub image: &'a str,
+    /// Rendering must retain particles whose type declares a nonzero Damage.
+    pub damaging: bool,
+    pub frame: u16,
+    pub translucency: u8,
+}
+
+/// Row-major ground admission for mineral processing. A source-only tile
+/// may sustain existing ore, but cannot receive a new overlay.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum MineralSurface {
+    Blocked,
+    Source,
+    Spread,
+}
+
+/// First overlay and total variant count (flat plus slope) for a mineral image.
+pub fn mineral_image_range(image: i32) -> Option<(u8, u8)> {
+    match image {
+        0 | 1 => Some((102, 20)),
+        2 => Some((27, 12)),
+        3 => Some((127, 20)),
+        4 => Some((147, 20)),
+        _ => None,
+    }
+}
+
+/// A non-mineral overlay between image groups does not belong to either group.
+pub fn mineral_base_for_id(id: u8) -> Option<u8> {
+    (1..=4).filter_map(mineral_image_range)
+        .find_map(|(base, count)| (id >= base && id - base < count).then_some(base))
+}
+
 fn is_zero_u16(value: &u16) -> bool {
     *value == 0
 }
@@ -235,9 +290,20 @@ pub struct ShotDto {
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct CargoDto {
     pub carrier: u32,
+    /// Live presentation needs boarding order. The wire format uses ascending IDs.
+    #[serde(serialize_with = "sorted_passengers")]
     pub passengers: Vec<u32>,
     /// Sum of boarded passenger `Size` values (default 1 when unresolved).
     pub used: u16,
+}
+
+fn sorted_passengers<S: serde::Serializer>(ids: &[u32], out: S) -> Result<S::Ok, S::Error> {
+    if ids.is_sorted() {
+        return ids.serialize(out);
+    }
+    let mut sorted = ids.to_vec();
+    sorted.sort_unstable();
+    sorted.serialize(out)
 }
 
 /// One mind-control link in a snapshot. Omitted entirely when empty.
@@ -261,6 +327,10 @@ pub enum Request {
     },
     #[serde(rename = "move")]
     Move { ids: Vec<u32>, x: i32, y: i32 },
+    #[serde(rename = "gather")]
+    Gather { ids: Vec<u32>, x: i32, y: i32 },
+    #[serde(rename = "dock")]
+    Dock { ids: Vec<u32>, target: u32 },
     #[serde(rename = "attack")]
     Attack { ids: Vec<u32>, target: u32 },
     #[serde(rename = "produce")]
@@ -322,8 +392,16 @@ pub enum Request {
     Capture { id: u32, target: u32 },
     #[serde(rename = "plantCharge")]
     PlantCharge { id: u32, target: u32 },
+    #[serde(rename = "disarmCharge")]
+    DisarmCharge { ids: Vec<u32>, target: u32 },
     #[serde(rename = "engineerRepair")]
     EngineerRepair { id: u32, target: u32 },
+    #[serde(rename = "repairTarget")]
+    RepairTarget { ids: Vec<u32>, target: u32 },
+    #[serde(rename = "infiltrate")]
+    Infiltrate { id: u32, target: u32 },
+    #[serde(rename = "enterFacility")]
+    EnterFacility { ids: Vec<u32>, target: u32 },
     #[serde(rename = "demolish")]
     Demolish { id: u32, target: u32 },
     #[serde(rename = "garrison")]
@@ -395,6 +473,8 @@ pub struct StartRequest {
     pub hunting: Vec<u32>,
     #[serde(default)]
     pub guarding: Vec<u32>,
+    #[serde(default)]
+    pub harvesting: Vec<u32>,
     /// Map infantry placement field, keyed by the final unit id.
     #[serde(default, rename = "infantrySpots")]
     pub infantry_spots: Vec<(u32, u8)>,
@@ -459,6 +539,7 @@ impl Default for StartRequest {
             sleeping: Vec::new(),
             hunting: Vec::new(),
             guarding: Vec::new(),
+            harvesting: Vec::new(),
             infantry_spots: Vec::new(),
             bridge_units: Vec::new(),
             map_health: HashMap::new(),
@@ -872,6 +953,11 @@ impl BattleSession {
             .drop_player(battle, self.rules.as_ref(), &self.unit_meta, side)
     }
 
+    /// Current local seat, including transitions to observer during a match.
+    pub fn local_is_observer(&self) -> bool {
+        self.settlement.players().seat(SIDE_PLAYER).observer
+    }
+
     /// Observe-game promotion for `side`.
     pub fn observe_player(&mut self, side: u8) -> bool {
         let Some(battle) = self.battle.as_mut() else {
@@ -894,36 +980,26 @@ impl BattleSession {
         events
     }
 
-    /// Read-only explicit player Move / Attack target for UI overlays.
-    ///
-    /// Pending garrison approaches remap to the shelter interior via
-    /// [`Battle::garrison_display_cell`] so order lines aim at the visible
-    /// building rather than the door / edge path cell. Ordinary Move cells
-    /// pass through unchanged. Attack targets that fail [`unit_visible`] under
-    /// the session shroud are withheld (same gate for garrison shelters).
-    /// Attack visibility resolves the target via [`unit_by_sorted_id`]
-    /// (`Battle::units` is strictly sorted by id). Does not allocate or mutate
-    /// session / DTO state.
+    /// Preserve the logical object through door approaches, replans and arrival.
+    /// A lost target must never expose its last navigation cell under the shroud.
     pub fn player_order_target(&self, id: u32) -> Option<OrderTarget> {
         let battle = self.battle.as_ref()?;
-        if let Some((x, y)) = battle.garrison_display_cell(id) {
-            let shelter = battle.garrison_target_of(id)?;
-            let unit = unit_by_sorted_id(battle.units(), shelter)?;
-            if !unit_visible(unit, self.vision.as_ref(), battle) {
+        if battle.winner().is_some() {
+            return None;
+        }
+        let order = battle.player_interaction_target(id)
+            .map(|target| OrderTarget::Approach { target })
+            .or_else(|| self.harvest.order_target(id))
+            .or_else(|| battle.player_order_target(id))?;
+        if let OrderTarget::Attack { target } | OrderTarget::Approach { target }
+            | OrderTarget::Repair { target } = order
+        {
+            let unit = unit_by_sorted_id(battle.units(), target)?;
+            if unit.hp <= 0 || !unit_visible(unit, self.vision.as_ref(), battle) {
                 return None;
             }
-            return Some(OrderTarget::Move { x, y });
         }
-        match battle.player_order_target(id)? {
-            OrderTarget::Move { x, y } => Some(OrderTarget::Move { x, y }),
-            OrderTarget::Attack { target } => {
-                let unit = unit_by_sorted_id(battle.units(), target)?;
-                if !unit_visible(unit, self.vision.as_ref(), battle) {
-                    return None;
-                }
-                Some(OrderTarget::Attack { target })
-            }
-        }
+        Some(order)
     }
 
     /// Bind per-cell ground height after a successful start.
@@ -978,6 +1054,16 @@ impl BattleSession {
         self.turret_pose(id).map(|(yaw, _)| yaw)
     }
 
+    /// Public appearance only. The passenger identity remains private.
+    pub fn vehicle_mount(&self, id: u32) -> Option<(u16, u16)> {
+        let battle = self.battle.as_ref()?;
+        let unit = unit_by_sorted_id(battle.units(), id)?;
+        if !unit_visible(unit, self.vision.as_ref(), battle) {
+            return None;
+        }
+        battle.vehicle_mount(id)
+    }
+
     /// The rotation and age are exposed only for a visible mount.
     pub fn turret_pose(&self, id: u32) -> Option<(u16, u32)> {
         let battle = self.battle.as_ref()?;
@@ -986,6 +1072,56 @@ impl BattleSession {
             return None;
         }
         battle.turret_pose(id)
+    }
+
+    /// Resolve a named campaign house once when binding presentation data.
+    pub fn campaign_house_slot(&self, name: &str) -> Option<u32> {
+        self.mission.as_ref()?.house_slot(name)
+    }
+
+    /// Tactical sides may contain several distinct campaign houses.
+    pub fn campaign_unit_house(&self, id: u32) -> Option<u32> {
+        self.mission.as_ref()?;
+        self.battle.as_ref()?.mission_house(id)
+    }
+
+    /// A visible opponent may be inspected, but its cargo is private.
+    pub fn can_view_capacity(&self, owner: u8) -> bool {
+        self.battle.as_ref().is_some_and(|b| b.allied(SIDE_PLAYER, owner))
+    }
+
+    fn visible_capacity_owner(&self, id: u32) -> Option<&Battle> {
+        let battle = self.battle.as_ref()?;
+        let unit = unit_by_sorted_id(battle.units(), id)?;
+        (unit.hp > 0 && self.can_view_capacity(unit.side)
+            && unit_visible(unit, self.vision.as_ref(), battle))
+            .then_some(battle)
+    }
+
+    /// Fixed-wing stores, including an empty load while returning to the pad.
+    pub fn aircraft_ammo(&self, id: u32) -> Option<(u16, u16)> {
+        self.visible_capacity_owner(id)?.aircraft_ammo(id)
+    }
+
+    /// Docked aircraft occupy berths even while reloading.
+    pub fn docked_aircraft(&self, id: u32) -> Option<(usize, usize)> {
+        self.visible_capacity_owner(id)?;
+        let host = techno_for(&self.unit_meta, self.rules.as_ref()?, id)?;
+        Some(self.wings.docked(id, host.wing.as_ref()?))
+    }
+
+    /// Resolve type, size and vehicle status for passengers in a visible cargo row.
+    /// Boarded units keep their type metadata while absent from the field.
+    pub fn boarded_types<'a>(
+        &'a self,
+        row: &'a CargoDto,
+    ) -> impl Iterator<Item = (&'a str, u8, bool)> + 'a {
+        let rules = self.rules.as_ref().filter(|_| self.visible_capacity_owner(row.carrier).is_some());
+        let meta = &self.unit_meta;
+        row.passengers.iter().filter_map(move |&id| {
+            let ty = techno_for(meta, rules?, id)?;
+            Some((ty.id.as_str(), ty.size, ty.kind == rera21_sim::battle::KIND_TANK))
+        })
     }
 
     pub fn miner_view(&self,id:u32)->Option<MinerView> {
@@ -1090,12 +1226,20 @@ impl BattleSession {
 
     /// Absolute vehicle hull angle, including turns before the next movement step.
     pub fn body_yaw32(&self, id: u32) -> Option<u16> {
+        let battle = self.visible_body(id)?;
+        battle.airframe_yaw32(id).or_else(|| battle.body_yaw32(id))
+    }
+
+    /// Visible chassis direction shared by hit testing and drawing.
+    pub fn render_body_yaw32(&self, id: u32) -> Option<u16> {
+        let battle = self.visible_body(id)?;
+        battle.airframe_yaw32(id).or_else(|| battle.render_body_yaw32(id))
+    }
+
+    fn visible_body(&self, id: u32) -> Option<&Battle> {
         let battle = self.battle.as_ref()?;
         let unit = unit_by_sorted_id(battle.units(), id)?;
-        if !unit_visible(unit, self.vision.as_ref(), battle) {
-            return None;
-        }
-        battle.airframe_yaw32(id).or_else(|| battle.body_yaw32(id))
+        unit_visible(unit, self.vision.as_ref(), battle).then_some(battle)
     }
 
     /// Scripted hull yaw in 1/32° when a ForceFacing turn actually changed facing.
@@ -1134,12 +1278,31 @@ impl BattleSession {
         self.battle.as_ref()?.factory_delivery(id)
     }
 
+    pub fn service_arm(&self, id: u32) -> Option<(bool, u32)> {
+        let battle = self.battle.as_ref()?;
+        let phase = battle.service_arm(id)?;
+        let unit = unit_by_sorted_id(battle.units(), id)?;
+        unit_visible(unit, self.vision.as_ref(), battle).then_some(phase)
+    }
+
     /// Windup animation age of a visible tower, including support weapons.
     pub fn prism_charge_elapsed(&self, id: u32) -> Option<u32> {
         let battle = self.battle.as_ref()?;
         let age = battle.prism_charge_elapsed(id)?;
         let unit = unit_by_sorted_id(battle.units(), id)?;
         unit_visible(unit, self.vision.as_ref(), battle).then_some(age)
+    }
+
+    /// The same local phase is used for both sprite drawing and opaque picks.
+    pub fn prism_head(&self, id: u32) -> Option<PrismHead> {
+        let battle = self.battle.as_ref()?;
+        let head = if let Some(elapsed) = battle.prism_charge_elapsed(id) {
+            PrismHead::Charging(elapsed)
+        } else {
+            PrismHead::Rotating(battle.prism_rotation_elapsed(id)?)
+        };
+        let unit = unit_by_sorted_id(battle.units(), id)?;
+        unit_visible(unit, self.vision.as_ref(), battle).then_some(head)
     }
 
     /// Elapsed sim ticks since the latest successful building-place delivery.
@@ -1243,15 +1406,82 @@ impl BattleSession {
 
     pub fn charge_ticks(&self, id: u32) -> Option<u32> {
         let b = self.battle.as_ref()?;
-        let ticks = b.ivan_ticks_left(id)?;
+        let ticks = b.visible_ivan_ticks(id)?;
         let unit = unit_by_sorted_id(b.units(), id)?;
         unit_visible(unit, self.vision.as_ref(), b).then_some(ticks)
+    }
+
+    /// A visible occupiable building shows its garrison to all sides. Read
+    /// only real occupants, in arrival order, excluding reserved walk-in slots.
+    pub fn shelter_occupants<'a>(
+        &'a self,
+        id: u32,
+        cargo: &'a [CargoDto],
+    ) -> Option<(u8, impl Iterator<Item = Option<&'a str>> + 'a)> {
+        let battle = self.battle.as_ref()?;
+        let unit = unit_by_sorted_id(battle.units(), id)?;
+        if unit.kind != KIND_BASE || !unit_visible(unit, self.vision.as_ref(), battle) {
+            return None;
+        }
+        let capacity = battle.quarters(id)?.capacity;
+        if capacity == 0 {
+            return None;
+        }
+        let row = cargo.binary_search_by_key(&id, |row| row.carrier).ok().map(|i| &cargo[i]);
+        let occupants = row.into_iter().flat_map(|row| row.passengers.iter()).map(move |rider| {
+            self.unit_meta.get(rider).and_then(|meta| meta.type_id.as_deref())
+        });
+        Some((capacity, occupants))
     }
 
     pub fn occupied_shelter(&self, target: u32) -> bool {
         self.battle.as_ref().is_some_and(|b| {
             b.is_shelter(target) && player_owned(b, &[target])
                 && b.passengers().any(|(carrier, u)| carrier == target && u.hp > 0)
+        })
+    }
+
+    pub fn repair_only_selection(&self, ids: &[u32]) -> bool {
+        !ids.is_empty() && self.battle.as_ref().is_some_and(|b|
+            ids.iter().all(|&id| b.player_repair_weapon(id)))
+    }
+
+    pub fn is_player_engineer(&self, id: u32) -> bool {
+        self.battle.as_ref().is_some_and(|b| b.is_player_engineer(id))
+    }
+
+    pub fn boarding_approach(&self, ids: &[u32], target: u32) -> bool {
+        self.battle.as_ref().is_some_and(|battle|
+            ids.iter().any(|&id| battle.boarding_into(id, target)))
+    }
+
+    pub fn boarding_refused(&self, ids: &[u32], target: u32) -> bool {
+        let (Some(battle), Some(rules)) = (self.battle.as_ref(), self.rules.as_ref()) else {
+            return false;
+        };
+        let Some(host) = techno_for(&self.unit_meta, rules, target) else { return false; };
+        if host.passengers == 0 || ids.contains(&target) || !player_owned(battle, ids)
+            || !unit_by_sorted_id(battle.units(), target)
+                .is_some_and(|u| unit_visible(u, self.vision.as_ref(), battle))
+        {
+            return false;
+        }
+        let riders = ids.iter().filter_map(|&id| {
+            Some((id, techno_for(&self.unit_meta, rules, id)?.size))
+        });
+        battle.boarding_refused(target, host.passengers, host.size_limit, riders)
+    }
+
+    pub fn demolition_approach(&self, ids: &[u32], target: u32) -> bool {
+        !ids.is_empty() && self.battle.as_ref().is_some_and(|battle|
+            ids.iter().all(|&id| battle.approaches_for_demolition(id, target)))
+    }
+
+    pub fn can_attack(&self, ids: &[u32], target: u32) -> bool {
+        let Some(battle) = self.battle.as_ref() else { return false; };
+        unit_by_sorted_id(battle.units(), target).is_some_and(|unit| {
+            unit_visible(unit, self.vision.as_ref(), battle)
+                && battle.can_player_attack(ids, target)
         })
     }
 
@@ -1264,8 +1494,15 @@ impl BattleSession {
         {
             return None;
         }
+        if battle.disarm_cursor(ids, target) {
+            let responders: Vec<_> = ids.iter().copied()
+                .filter(|&id| battle.can_disarm_charge(id, target)).collect();
+            return (!responders.is_empty()).then_some(Request::DisarmCharge {
+                ids: responders, target,
+            });
+        }
         if ids == [target] {
-            if self.occupied_shelter(target) {
+            if self.occupied_shelter(target) || battle.can_exit_facility(target) {
                 return Some(Request::Unload { id: target });
             }
             return battle.can_toggle_stance(target).then_some(Request::Deploy { id: target });
@@ -1275,9 +1512,15 @@ impl BattleSession {
                 return Some(Request::PlantCharge { id: *id, target });
             }
         }
+        if tgt.kind != KIND_BASE && battle.orders_allied(0, tgt.side) {
+            let repairers: Vec<_> = ids.iter().copied()
+                .filter(|&id| battle.can_repair_target(id, target)).collect();
+            if !repairers.is_empty() {
+                return Some(Request::RepairTarget { ids: repairers, target });
+            }
+        }
         if tgt.kind == rera21_sim::battle::KIND_TANK
             && !ids.contains(&target)
-            && player_owned(battle, &[target])
         {
             let rules = self.rules.as_ref()?;
             let host = techno_for(&self.unit_meta, rules, target)?;
@@ -1288,12 +1531,26 @@ impl BattleSession {
             return (!ids.is_empty()).then_some(Request::Board { ids, target });
         }
         if tgt.kind == KIND_BASE {
+            if let Some(order) = self.mining_dock_order(ids, target) {
+                return Some(order);
+            }
             for &id in ids {
-                match battle.engineer_target(id, target) {
-                    Some(true) => return Some(Request::Capture { id, target }),
-                    Some(false) => return Some(Request::EngineerRepair { id, target }),
-                    None => {}
+                if battle.visible_ivan_ticks(target).is_none() {
+                    match battle.engineer_target(id, target) {
+                        Some(true) => return Some(Request::Capture { id, target }),
+                        Some(false) => return Some(Request::EngineerRepair { id, target }),
+                        None => {}
+                    }
                 }
+                if battle.can_infiltrate(id, target) {
+                    return Some(Request::Infiltrate { id, target });
+                }
+                if battle.can_demolish(id, target) && battle.is_shelter(target) {
+                    return Some(Request::Demolish { id, target });
+                }
+            }
+            if let Some(ids) = battle.facility_entrants(ids, target) {
+                return Some(Request::EnterFacility { ids, target });
             }
         }
         None
@@ -1312,6 +1569,50 @@ impl BattleSession {
         self.harvest.interrupt(&[id], battle.tick_count());
         if let Some(mission) = self.mission.as_mut() {
             mission.detach_orders(&[id]);
+        }
+        self.snapshot_shots(Vec::new(), Vec::new())
+    }
+
+    fn disarm_charge(&mut self, ids: &[u32], target: u32) -> BattleResponse {
+        let Some(battle) = self.battle.as_mut() else {
+            return BattleResponse::error("no_session");
+        };
+        if !valid_ids_len(ids) || !player_owned(battle, ids)
+            || !unit_by_sorted_id(battle.units(), target)
+                .is_some_and(|unit| unit_visible(unit, self.vision.as_ref(), battle))
+        {
+            return BattleResponse::error("invalid_disarm");
+        }
+        let tick = battle.tick_count();
+        let accepted = battle.order_disarm_charge(ids, target);
+        if accepted.is_empty() {
+            return BattleResponse::error("invalid_disarm");
+        }
+        self.harvest.interrupt(accepted, tick);
+        if let Some(mission) = self.mission.as_mut() {
+            mission.detach_orders(accepted);
+        }
+        self.snapshot_shots(Vec::new(), Vec::new())
+    }
+
+    fn repair_target(&mut self, ids: &[u32], target: u32) -> BattleResponse {
+        let Some(battle) = self.battle.as_mut() else {
+            return BattleResponse::error("no_session");
+        };
+        if !valid_ids_len(ids) || !player_owned(battle, ids)
+            || !unit_by_sorted_id(battle.units(), target)
+                .is_some_and(|t| unit_visible(t, self.vision.as_ref(), battle))
+        {
+            return BattleResponse::error("invalid_repair");
+        }
+        let tick = battle.tick_count();
+        let accepted = battle.order_repair_target(ids, target);
+        if accepted.is_empty() {
+            return BattleResponse::error("invalid_repair");
+        }
+        self.harvest.interrupt(accepted, tick);
+        if let Some(mission) = self.mission.as_mut() {
+            mission.detach_orders(accepted);
         }
         self.snapshot_shots(Vec::new(), Vec::new())
     }
@@ -1400,6 +1701,24 @@ impl BattleSession {
         battle.structure_size(id)
     }
 
+    /// A single selected producer shows its role before its grid contribution.
+    /// Inspection of another house never reveals a production or power state.
+    pub fn structure_readout(&self, id: u32) -> Option<StructureReadout> {
+        let battle = self.battle.as_ref()?;
+        let unit = unit_by_sorted_id(battle.units(), id)?;
+        if unit.side != rera21_sim::battle::SIDE_PLAYER || unit.kind != KIND_BASE || unit.hp <= 0
+            || battle.buildup(id).is_some() || !unit_visible(unit, self.vision.as_ref(), battle)
+        {
+            return None;
+        }
+        let techno = techno_for(&self.unit_meta, self.rules.as_ref()?, id)?;
+        if self.factory.is_primary(id, techno) {
+            Some(StructureReadout::Primary)
+        } else {
+            (techno.power > 0).then_some(StructureReadout::Grid)
+        }
+    }
+
     /// Classification for an already projected object. Hidden units are not
     /// exposed. A drawn building can consume a band without joining the group.
     pub fn marquee_candidate(&self, id: u32) -> Option<bool> {
@@ -1451,6 +1770,9 @@ impl BattleSession {
                 return false;
             }
         }
+        if self.harvest.minerals_configured() {
+            return false;
+        }
         self.harvest.set_map_ore(cells);
         true
     }
@@ -1488,6 +1810,8 @@ impl BattleSession {
             Request::Start(req) => self.start(*req, None),
             Request::Step { ticks, selected } => self.step(ticks, &selected),
             Request::Move { ids, x, y } => self.move_units(&ids, x, y),
+            Request::Gather { ids, x, y } => self.gather_units(&ids, x, y),
+            Request::Dock { ids, target } => self.dock_miners(&ids, target),
             Request::Attack { ids, target } => self.attack_units(&ids, target),
             Request::Produce { kind } => self.produce_unit(kind),
             Request::Cancel {} => self.cancel_produce(),
@@ -1509,7 +1833,11 @@ impl BattleSession {
             Request::Unload { id } => self.unload_unit(id),
             Request::Capture { id, target } => self.capture_building(id, target),
             Request::EngineerRepair { id, target } => self.service_with_engineer(id, target),
+            Request::RepairTarget { ids, target } => self.repair_target(&ids, target),
+            Request::Infiltrate { id, target } => self.infiltrate_building(id, target),
+            Request::EnterFacility { ids, target } => self.enter_facility(&ids, target),
             Request::PlantCharge { id, target } => self.plant_timed_charge(id, target),
+            Request::DisarmCharge { ids, target } => self.disarm_charge(&ids, target),
             Request::Demolish { id, target } => self.demolish_building(id, target),
             Request::Garrison { ids, target } => self.garrison_units(&ids, target),
             Request::Support { key, x, y } => self.activate_support(&key, x, y),
@@ -1561,6 +1889,9 @@ impl BattleSession {
                 Err(code) => return BattleResponse::error(code),
             };
         let campaign_houses = houses::initialize(&mut prepared, &req);
+        if opening.is_some() {
+            prepared.start_object_visits(&req.placement_order);
+        }
         prepared.initialize_reports(&req.placement_order);
         if let Err(code) = apply_skirmish_teams(&mut prepared, &req.skirmish_seats) {
             return BattleResponse::error(code);
@@ -1604,6 +1935,8 @@ impl BattleSession {
             Factory::default()
         };
         let mut harvest = Harvest::new(&req.ore).with_gems(&req.gem_cells);
+        harvest.read_minerals(req.scenario.as_ref(), req.rules.as_ref(), req.campaign);
+        harvest.read_refinery_smoke(req.scenario.as_ref(), req.rules.as_ref());
 
         let player_house = if req.campaign {
             campaign_player_house(req.scenario.as_ref())
@@ -1825,12 +2158,13 @@ impl BattleSession {
             }
         }
 
+        if !req.campaign && let Some(rules) = rules.as_ref() {
+            prepared.set_approach_reset(rules.general.approach_reset_multiplier);
+        }
         if req.campaign && let Some(rules) = rules.as_ref() {
             // Resolve the opening spot after binding flight profiles and
             // surface occupancy, before any scenario order can cause lift.
-            for (id, spot) in req.infantry_spots {
-                prepared.seed_jumpjet_spot(id, spot);
-            }
+            prepared.seed_infantry_spots(&req.infantry_spots);
             // Initial orders need the real weapons and target layers, but must
             // precede tick-zero scripts so explicit mission actions may override.
             let hunters: Vec<_> = req.hunting.into_iter().filter(|&id| {
@@ -1843,12 +2177,11 @@ impl BattleSession {
                 rules.general.hunt_ticks,
                 rules.general.approach_reset_multiplier,
                 &req.placement_order,
-                &hunters,
             );
             prepared.scenario_hunt(&hunters);
             // Ground guards already have their campaign AI. The player-side
             // stationary flight patrol uses only local weapon-range acquisition.
-            for id in req.guarding {
+            for &id in &req.guarding {
                 if techno_for(&unit_meta, rules, id).is_some_and(|t| t.jumpjet.is_some() && !t.harvester) {
                     prepared.scenario_jumpjet_guard(id);
                 } else {
@@ -1868,6 +2201,7 @@ impl BattleSession {
                 player_house.as_deref(),
                 &mut registered_owners,
             );
+            mission.seed_battle_houses(&mut prepared);
             let object_tags = registerable_object_tags(&req.object_tags);
             mission.configure_world(req.rules.as_ref(), &object_tags);
             mission.observe_population(prepared.units(), prepared.credits());
@@ -1967,6 +2301,12 @@ impl BattleSession {
             bindings::growth_flags(rules.as_ref(), req.campaign)
         };
         harvest.set_growth_flags(grow_tib, grow_vein);
+        if let Some(rules) = rules.as_ref() {
+            harvest.bind_player_miners(&mut prepared, rules, &unit_meta, &req.guarding);
+            if req.campaign && !req.harvesting.is_empty() {
+                harvest.start_harvesting(&mut prepared, rules, &unit_meta, &req.harvesting);
+            }
+        }
 
         // Local pause only when the profile allows and this is not a campaign.
         let allow_pause = profile.module.opening.allow_pause && !req.campaign;
@@ -2029,6 +2369,17 @@ impl BattleSession {
     }
 
     fn step(&mut self, ticks: u32, selected: &[u32]) -> BattleResponse {
+        self.step_while(ticks, selected, || true)
+    }
+
+    /// Run one local presentation batch. The host can stop between complete
+    /// ticks, never inside a tick. Fixed steps and network commands use step().
+    pub fn step_while(
+        &mut self,
+        ticks: u32,
+        selected: &[u32],
+        mut continue_batch: impl FnMut() -> bool,
+    ) -> BattleResponse {
         if !(MIN_TICKS..=MAX_TICKS).contains(&ticks) {
             return BattleResponse::error("invalid_ticks");
         }
@@ -2052,7 +2403,13 @@ impl BattleSession {
         };
         let mut shots = Vec::new();
         let mut impacts = Vec::new();
-        for _ in 0..ticks {
+        let mut span = ticks;
+        for index in 0..ticks {
+            // Let the first tick make progress even when the last paint overran.
+            if index != 0 && !continue_batch() {
+                span = index;
+                break;
+            }
             // Already ended: stop the batch; keep the terminal frame (no re-tick / shot replay).
             if self.campaign_ended() {
                 break;
@@ -2126,6 +2483,10 @@ impl BattleSession {
                 }
                 let battle = self.battle.as_mut().unwrap();
                 battle.set_control_power(powered);
+                self.harvest.advance_minerals(battle);
+                if let Some(rules) = &self.rules {
+                    self.harvest.dispatch_harvest_routes(battle, rules, &self.unit_meta);
+                }
                 // One sim pass: clocks → abilities → combat → field → order queues.
                 // Do not call tick_order_queues / tick_field / tick_abilities again.
                 battle.tick();
@@ -2180,6 +2541,9 @@ impl BattleSession {
                         .note_owner_change(true, prev_neutral, still_allied);
                 }
             }
+            if let (Some(battle), Some(rules)) = (&mut self.battle, &self.rules) {
+                deploy::finish_unfolds(battle, rules, &mut self.factory, &mut self.unit_meta);
+            }
             // Order effects once — produced by the single tick_order_queues inside Battle::tick.
             self.apply_session_order_effects();
             {
@@ -2205,6 +2569,13 @@ impl BattleSession {
                 self.collect_tick_fx(&mut shots, &mut impacts);
                 break;
             }
+            // Worker missions share the scenario stream with house decisions.
+            // Only visit their timers here. Income stays in the economy pass.
+            if let (Some(battle), Some(rules)) = (&mut self.battle, &self.rules)
+                && battle.winner().is_none()
+            {
+                self.harvest.visit_missions(battle, rules, &self.unit_meta);
+            }
             let sight = self.apply_mission_tick(selected);
             self.sync_campaign_winner();
             if !self.campaign_ended() {
@@ -2227,7 +2598,7 @@ impl BattleSession {
             }
         }
         // Multi-tick batches must respect both event-time and final visibility.
-        if ticks == 1 {
+        if span == 1 {
             self.snapshot_visible(shots, impacts)
         } else {
             self.snapshot_shots(shots, impacts)
@@ -2274,12 +2645,26 @@ impl BattleSession {
         self.battle.as_ref()?.impact_age(id)
     }
 
-    pub fn configure_vehicle_losses(&mut self, mut profile: impl FnMut(&str, &Rules) -> debris::Profile) {
+    pub fn configure_vehicle_losses(&mut self, profile: impl FnMut(&str, &Rules) -> debris::Profile) {
+        self.bind_loss_profiles(false, profile);
+    }
+
+    pub fn configure_combat_losses(&mut self, profile: impl FnMut(&str, &Rules) -> debris::Profile) {
+        self.bind_loss_profiles(true, profile);
+    }
+
+    fn bind_loss_profiles(
+        &mut self,
+        buildings: bool,
+        mut profile: impl FnMut(&str, &Rules) -> debris::Profile,
+    ) {
         let (Some(battle), Some(rules)) = (&mut self.battle, &self.rules) else {
             return;
         };
         let mut profiles = BTreeMap::new();
-        for unit in rules.iter().filter(|t| t.kind == rera21_sim::battle::KIND_TANK) {
+        for unit in rules.iter().filter(|t| {
+            t.kind == rera21_sim::battle::KIND_TANK || (buildings && t.kind == KIND_BASE)
+        }) {
             let key = self.bindings.abilities.type_key_of(&unit.id);
             if key != 0 {
                 profiles.insert(key, profile(&unit.id, rules));
@@ -2329,7 +2714,7 @@ impl BattleSession {
     }
 
     fn collect_tick_fx(&mut self, shots: &mut Vec<ShotDto>, impacts: &mut Vec<ShotDto>) {
-        let mut losses = self.battle.as_mut().expect("session present").take_vehicle_losses();
+        let mut losses = self.battle.as_mut().expect("session present").take_combat_losses();
         let battle = self.battle.as_ref().expect("session present");
         let vision = self.vision.as_ref();
         for &effect in battle.fragment_effects() {
@@ -2363,19 +2748,29 @@ impl BattleSession {
             vision.is_none_or(|v| shroud_id_visible(h.from, battle, v))
         }));
         for &event in battle.combat_visuals() {
-            if vision.is_some_and(|v| !v.is_explored(event.x, event.y)) {
+            if vision.is_some_and(|v| {
+                !(0..event.footprint.1).any(|dy| {
+                    (0..event.footprint.0).any(|dx| v.is_explored(event.x + dx, event.y + dy))
+                })
+            }) {
                 continue;
             }
             let name = match event.kind {
                 CombatVisualKind::ChargeBlast => self.charge_animation().map(str::to_owned),
                 CombatVisualKind::InfantryDeath(1 | 2)
                 | CombatVisualKind::AirborneInfantryDeath(_)
-                | CombatVisualKind::VehicleDeath => {
+                | CombatVisualKind::VehicleDeath
+                | CombatVisualKind::BuildingDeath => {
                     self.unit_meta.get(&event.target).and_then(|m| m.type_id.clone())
                 }
                 _ => None,
             };
-            self.visuals.push((event, name, losses.remove(&event.target)));
+            let loss = if matches!(event.kind, CombatVisualKind::VehicleDeath | CombatVisualKind::BuildingDeath) {
+                losses.remove(&event.target)
+            } else {
+                None
+            };
+            self.visuals.push((event, name, loss));
         }
         let rules = self.rules.as_ref();
         append_visible_fx(shots, battle.shots(), battle, vision, rules, shroud_shot);
@@ -2466,7 +2861,7 @@ impl BattleSession {
         }
         let (arrivals, sight) = {
             let vision = self.vision.as_ref();
-            let battle = self.battle.as_ref().expect("checked above");
+            let battle = self.battle.as_mut().expect("checked above");
             let tick = battle.tick_count();
             let credits = battle.credits();
             let units: &[Unit] = &self.alive_roster;
@@ -2480,7 +2875,7 @@ impl BattleSession {
             let mission = self.mission.as_mut().expect("checked above");
             if let Some(ref player) = player {
                 for &id in &defaults {
-                    mission.register_owner(id, player);
+                    mission.bind_battle_owner(battle, id, player);
                 }
             }
             mission.observe_population(pop_units, credits);
@@ -2739,7 +3134,7 @@ impl BattleSession {
         let Some(battle) = self.battle.as_mut() else {
             return BattleResponse::error("no_session");
         };
-        let tick = battle.tick_count();
+        let pending = battle.order_effects().len();
         let width = self.width;
         let height = self.height;
         let result = orders::dispatch_stop(battle, ids, width, height);
@@ -2747,10 +3142,17 @@ impl BattleSession {
             return BattleResponse::error(code);
         }
         battle.cancel_boarding(ids);
-        self.harvest.interrupt(ids, tick);
-        if let Some(mission) = self.mission.as_mut() {
-            mission.detach_orders(ids);
+        // Move and Stop both interrupt mining. Only the accepted Stop batch
+        // enters Guard, even when another drive was issued in this same tick.
+        let mut stopped = Vec::new();
+        for effect in &battle.order_effects()[pending..] {
+            if let rera21_sim::battle::OrderEffect::HarvestStop { unit } = *effect {
+                stopped.push(unit);
+            }
         }
+        stopped.sort_unstable();
+        stopped.dedup();
+        self.drain_session_order_effects(&stopped);
         self.snapshot_shots(Vec::new(), Vec::new())
     }
 
@@ -2855,7 +3257,9 @@ impl BattleSession {
                 return BattleResponse::error("invalid_transport");
             };
             let battle = self.battle.as_ref().expect("checked above");
-            if !player_owned(battle, ids) || !player_owned(battle, &[target]) {
+            if !player_owned(battle, ids) || !unit_by_sorted_id(battle.units(), target)
+                .is_some_and(|u| unit_visible(u, self.vision.as_ref(), battle))
+            {
                 return BattleResponse::error("invalid_transport");
             }
             let Some(carrier) = techno_for(&self.unit_meta, rules, target) else {
@@ -2958,6 +3362,45 @@ impl BattleSession {
         }
         // Occupation / engineer capture: AllyReveal the new owner's base footprint.
         self.apply_ally_reveal_for_unit(target);
+        self.refresh_session_vision();
+        self.snapshot_shots(Vec::new(), Vec::new())
+    }
+
+    fn infiltrate_building(&mut self, id: u32, target: u32) -> BattleResponse {
+        if !matches!(self.contextual_order(&[id], target), Some(Request::Infiltrate { .. })) {
+            return BattleResponse::error("invalid_infiltration");
+        }
+        let Some(battle) = self.battle.as_mut() else {
+            return BattleResponse::error("no_session");
+        };
+        if !battle.infiltrate(id, target) {
+            return BattleResponse::error("invalid_infiltration");
+        }
+        self.harvest.interrupt(&[id], battle.tick_count());
+        if let Some(mission) = self.mission.as_mut() {
+            mission.detach_orders(&[id]);
+        }
+        self.snapshot_shots(Vec::new(), Vec::new())
+    }
+
+    fn enter_facility(&mut self, ids: &[u32], target: u32) -> BattleResponse {
+        let Some(battle) = self.battle.as_mut() else {
+            return BattleResponse::error("no_session");
+        };
+        let Some(kind) = battle.facility_kind(target) else {
+            return BattleResponse::error("invalid_facility");
+        };
+        if !valid_ids_len(ids) || !player_owned(battle, ids)
+            || !unit_by_sorted_id(battle.units(), target)
+                .is_some_and(|u| unit_visible(u, self.vision.as_ref(), battle))
+            || !battle.enter(ids, target, kind)
+        {
+            return BattleResponse::error("invalid_facility");
+        }
+        self.harvest.interrupt(ids, battle.tick_count());
+        if let Some(mission) = self.mission.as_mut() {
+            mission.detach_orders(ids);
+        }
         self.refresh_session_vision();
         self.snapshot_shots(Vec::new(), Vec::new())
     }
@@ -3290,8 +3733,7 @@ impl BattleSession {
         if battle.toggle_stance(id) {
             return Ok(false);
         }
-        deploy::try_deploy(battle, rules, &mut self.factory, &mut self.unit_meta, id)?;
-        Ok(true)
+        deploy::try_deploy(battle, rules, &mut self.factory, &mut self.unit_meta, id)
     }
 
     /// Unload / evacuate without snapshot. `Ok(true)` always refreshes vision on success.
@@ -3304,6 +3746,8 @@ impl BattleSession {
         }
         let ok = if battle.is_shelter(id) {
             battle.begin_shelter_exit(id)
+        } else if battle.can_exit_facility(id) {
+            battle.exit_building(id)
         } else {
             battle.unload(id)
         };
@@ -3981,6 +4425,10 @@ impl BattleSession {
 
     /// Apply sim order side-effects onto harvest / board / deploy / factory hooks.
     fn apply_session_order_effects(&mut self) {
+        self.drain_session_order_effects(&[]);
+    }
+
+    fn drain_session_order_effects(&mut self, stopped: &[u32]) {
         let Some(battle) = self.battle.as_mut() else {
             return;
         };
@@ -4056,9 +4504,15 @@ impl BattleSession {
         if !stop_buf.is_empty() {
             stop_buf.sort_unstable();
             stop_buf.dedup();
-            self.harvest.interrupt(&stop_buf, tick);
             if let Some(mission) = self.mission.as_mut() {
                 mission.detach_orders(&stop_buf);
+            }
+            if !stopped.is_empty() && let Some(rules) = self.rules.as_ref() {
+                self.harvest.stop(battle, stopped, rules.general.guard_ground_ticks);
+                stop_buf.retain(|id| stopped.binary_search(id).is_err());
+            }
+            if !stop_buf.is_empty() {
+                self.harvest.interrupt_ordered(&stop_buf, tick);
             }
         }
         for &(unit, x, y, t) in &gather_buf {
@@ -4066,11 +4520,8 @@ impl BattleSession {
                 self.harvest.gather_at(battle, &[unit], x, y, t);
             }
         }
-        for &(unit, dock) in &dock_buf {
-            if let (Some(battle), Some(rules)) = (self.battle.as_mut(), self.rules.as_ref()) {
-                self.harvest
-                    .dock_at(battle, rules, &self.unit_meta, &[unit], dock, tick);
-            }
+        if let (Some(battle), Some(rules)) = (self.battle.as_mut(), self.rules.as_ref()) {
+            self.harvest.dock_at(battle, rules, &self.unit_meta, &dock_buf, tick);
         }
         for &(building, x, y) in &rally_buf {
             let _ = self.factory.set_rally(building, x, y);
@@ -4778,12 +5229,11 @@ fn cargo_snapshot(
     }
     let cargo: Box<[CargoDto]> = by_carrier
         .into_iter()
-        .filter_map(|(carrier, mut passengers)| {
+        .filter_map(|(carrier, passengers)| {
             let carrier_unit = unit_by_sorted_id(units, carrier)?;
             if !unit_visible(carrier_unit, vision, battle) {
                 return None;
             }
-            passengers.sort_unstable();
             let used = passengers.iter().fold(0u16, |acc, &id| {
                 let size = rules
                     .and_then(|rules| techno_for(unit_meta, rules, id))
@@ -5426,7 +5876,7 @@ fn prepare_battle(
                     (unit.x, unit.y), (width, height), cells, &blocked, true, voids.as_deref(),
                     &mut deck_occupied,
                 )?;
-            } else if share_spots
+            } else if (share_spots || (req.campaign && !req.infantry_spots.is_empty()))
                 && unit.kind == rera21_sim::battle::KIND_INFANTRY
                 && unit.id != 0
                 && foundation.is_none()
@@ -5846,7 +6296,7 @@ fn spawn_arrivals(
             }
             if let Some(mission) = mission.as_mut() {
                 if !arrival.owner.is_empty() {
-                    mission.register_owner(id, &arrival.owner);
+                    mission.bind_battle_owner(battle, id, &arrival.owner);
                     if let Some(registered) = registered.as_mut() {
                         registered.insert(id);
                     }
@@ -6055,6 +6505,9 @@ fn configure_techno(battle:&mut Battle, id:u32, techno:&Techno) -> bool {
     }
     // C4 sapper delay / building CanC4; no new command — Attack path uses these flags.
     if !battle.configure_c4(id, techno.c4_delay, techno.can_c4) {
+        return false;
+    }
+    if !battle.configure_close_range(id, techno.close_range) {
         return false;
     }
     // GuardRange / CanPassiveAquire bind before ignore_auto; 0 keeps weapon-range detect.
@@ -6382,6 +6835,30 @@ mod tests {
 
     fn handle(session: &mut BattleSession, value: &serde_json::Value) -> BattleResponse {
         session.handle(&serde_json::to_vec(value).unwrap())
+    }
+
+    #[test]
+    fn yielding_between_steps_preserves_state_and_resumes_at_the_next_tick() {
+        for accepted in [1, 3, 8] {
+            let mut full = BattleSession::new();
+            let mut local = BattleSession::new();
+            for session in [&mut full, &mut local] {
+                assert!(matches!(handle(session, &start_body()), BattleResponse::State { tick: 0, .. }));
+                session.dispatch(Request::Move { ids: vec![1], x: 4, y: 3 });
+            }
+            let mut checks = 0;
+            let result = local.step_while(8, &[1], || {
+                checks += 1;
+                checks < accepted
+            });
+            assert_eq!(checks, accepted.min(7));
+            assert!(matches!(result, BattleResponse::State { tick, .. } if tick == accepted));
+            let expected = full.step(accepted, &[1]);
+            assert_eq!(serde_json::to_value(&result).unwrap(), serde_json::to_value(&expected).unwrap());
+            let resumed = local.step(3, &[1]);
+            let expected = full.step(3, &[1]);
+            assert_eq!(serde_json::to_value(resumed).unwrap(), serde_json::to_value(expected).unwrap());
+        }
     }
 
     fn rules_sections() -> serde_json::Value {
@@ -7562,6 +8039,7 @@ mod tests {
 
         // Weapon with empty Verses still configures non-zero verses so damage applies.
         let techno = Techno {
+            construction: None,
             burst_tail: Box::default(),
             id: "E1".into(),
             index: 0,
@@ -7596,6 +8074,7 @@ mod tests {
             tech_level: 0,
             build_cat: String::new(),
             deploys_into: String::new(),
+            deploy_facing: 4,
             undeploys_into: String::new(),
             passengers: 0,
             size: 1,
@@ -7617,6 +8096,7 @@ mod tests {
             low_threat_structure: false,
             unsellable: false,
             c4_delay: None,
+            close_range: false,
             can_c4: false,
             guard_range: 0,
             no_passive: false,
@@ -7664,6 +8144,7 @@ mod tests {
         let mut naval = NavalProfile::default();
         naval.promoted = promoted;
         Techno {
+            construction: None,
             burst_tail: Box::default(),
             id: "UNIT".into(),
             index: 0,
@@ -7686,6 +8167,7 @@ mod tests {
             tech_level: 0,
             build_cat: String::new(),
             deploys_into: String::new(),
+            deploy_facing: 4,
             undeploys_into: String::new(),
             passengers: 0,
             size: 1,
@@ -7707,6 +8189,7 @@ mod tests {
             low_threat_structure: false,
             unsellable: false,
             c4_delay: None,
+            close_range: false,
             can_c4: false,
             guard_range: 0,
             no_passive: false,
@@ -8013,6 +8496,40 @@ mod tests {
                 {"id": 3, "side": 1, "kind": 1, "x": 7, "y": 3, "hp": 20}
             ]
         })
+    }
+
+    #[test]
+    fn a_batched_building_loss_keeps_its_type_and_center_after_culling() {
+        let mut start = vehicle_loss_map();
+        start["rules"]["BuildingTypes"] = json!([["0", "WORKSHOP"]]);
+        start["rules"]["WORKSHOP"] = json!([
+            ["Strength","20"], ["Explosion","Blast"], ["Sight","2"]
+        ]);
+        start["units"][1]["kind"] = json!(2);
+        start["types"]["2"] = json!("WORKSHOP");
+        start["foundations"] = json!({"2":[3,2]});
+        let mut session = BattleSession::new();
+        assert!(matches!(handle(&mut session, &start), BattleResponse::State { .. }));
+        session.configure_combat_losses(|name, _| {
+            if name == "WORKSHOP" {
+                debris::Profile { explosions: 1, explosions_ticks: vec![24], ..Default::default() }
+            } else {
+                debris::Profile::default()
+            }
+        });
+        handle(&mut session, &json!({"op":"attack", "ids":[1], "target":2}));
+        let response = handle(&mut session, &json!({"op":"step", "ticks":8}));
+        let BattleResponse::State { units, .. } = response else { panic!() };
+        assert!(!units.iter().any(|u| u.id == 2));
+        let mut deaths = session.drain_combat_effects();
+        let (event, kind, loss) = deaths.next().unwrap();
+        assert_eq!(event.kind, CombatVisualKind::BuildingDeath);
+        assert_eq!(event.footprint, (3, 2));
+        assert_eq!(kind.as_deref(), Some("WORKSHOP"));
+        let loss = loss.unwrap();
+        assert_eq!(&loss.origin[..2], &[4 * 256, 256 + 128]);
+        assert_eq!(loss.explosion, Some(0));
+        assert!(deaths.next().is_none());
     }
 
     #[test]
@@ -9427,6 +9944,164 @@ mod tests {
     }
 
     #[test]
+    fn boarding_a_repair_gunner_changes_the_contextual_order_and_rechecks_health() {
+        let mut body = start_body();
+        body["rules"] = json!({
+            "InfantryTypes": [["0","MECH"]],
+            "VehicleTypes": [["0","RIG"],["1","TRUCK"]],
+            "MECH": [["Strength","100"],["Speed","4"],["Size","1"],["IFVMode","1"]],
+            "RIG": [["Strength","200"],["Speed","6"],["Sight","6"],["Gunner","yes"],
+                ["Primary","Gun"],["WeaponCount","2"],["Weapon1","Gun"],["Weapon2","Tool"],
+                ["Turret","yes"],["ROT","8"],["TurretCount","4"],
+                ["ToolTurretWeapon","1"],["ToolTurretIndex","2"],
+                ["Passengers","1"],["SizeLimit","1"]],
+            "TRUCK": [["Strength","300"],["Speed","5"],["Armor","heavy"]],
+            "Gun": [["Damage","15"],["Range","3"],["ROF","20"]],
+            "Tool": [["Damage","-50"],["Range","1.8"],["ROF","80"],
+                ["Warhead","Repair"],["Projectile","Beam"]],
+            "Repair": [["Verses","0%,0%,0%,100%,100%,100%,0%,0%,0%,100%,100%"]],
+            "Beam": [["Inviso","yes"]]
+        });
+        body["types"] = json!({"1":"RIG","2":"TRUCK","3":"MECH","4":"TRUCK"});
+        // The session accepts vehicle health on a 240-point scale.
+        body["units"] = json!([
+            {"id":1,"side":0,"kind":1,"x":2,"y":3,"hp":240},
+            {"id":2,"side":0,"kind":1,"x":3,"y":4,"hp":220},
+            {"id":3,"side":0,"kind":0,"x":1,"y":3,"hp":100},
+            {"id":4,"side":1,"kind":1,"x":7,"y":5,"hp":180}
+        ]);
+        let mut session = BattleSession::new();
+        let start = handle(&mut session, &body);
+        assert!(matches!(start, BattleResponse::State { .. }), "{start:?}");
+        let truck_hp = |s: &BattleSession| {
+            s.battle.as_ref().unwrap().units().iter().find(|u| u.id == 2).unwrap().hp
+        };
+        assert_eq!(truck_hp(&session), 275);
+        assert!(session.contextual_order(&[1], 2).is_none());
+        let load = session.contextual_order(&[3], 1).unwrap();
+        assert!(matches!(session.dispatch(load), BattleResponse::State { .. }));
+        for _ in 0..100 {
+            if session.repair_only_selection(&[1]) { break; }
+            session.step(1, &[]);
+        }
+        assert!(session.repair_only_selection(&[1]));
+        assert!(!session.repair_only_selection(&[1, 2]));
+        assert_eq!(session.vehicle_mount(1).map(|(_, model)| model), Some(2));
+        let request = session.contextual_order(&[1, 2], 2).unwrap();
+        assert!(matches!(&request, Request::RepairTarget { ids, target: 2 } if ids == &[1]));
+        assert!(matches!(session.dispatch(request), BattleResponse::State { .. }));
+        assert_eq!(session.player_order_target(1), Some(OrderTarget::Repair { target: 2 }));
+        for _ in 0..64 {
+            assert!(matches!(session.step(1, &[]), BattleResponse::State { .. }));
+        }
+        assert_eq!(truck_hp(&session), 300);
+        assert!(session.contextual_order(&[1], 2).is_none());
+        for target in [2, 4] {
+            let value = json!({"op":"repairTarget","ids":[1],"target":target});
+            assert!(!matches!(handle(&mut session, &value), BattleResponse::State { .. }));
+        }
+    }
+
+    fn contextual_fixture(side: u8, marks: serde_json::Value) -> BattleSession {
+        let mut body = start_body();
+        let mut rules = garrison_rules();
+        rules["GI"] = json!([
+            ["Strength", "100"], ["Speed", "4"], ["Sight", "5"], ["Cost", "200"],
+            ["Infiltrate", "yes"], ["C4", "yes"]
+        ]);
+        rules["HTK"] = json!([
+            ["Strength", "300"], ["Speed", "6"], ["Sight", "6"], ["Size", "3"],
+            ["Turret", "yes"], ["Primary", "105mm"]
+        ]);
+        rules["CIVH"] = marks;
+        rules["CombatDamage"] = json!([["C4Delay", "0.1"]]);
+        body["rules"] = rules;
+        body["types"] = json!({"1":"GI", "2":"GI", "3":"CIVH", "4":"HTK", "5":"GI"});
+        body["foundations"] = json!({"3":[2, 2]});
+        body["units"] = json!([
+            {"id":1, "side":0, "kind":0, "x":2, "y":2, "hp":50},
+            {"id":2, "side":1, "kind":0, "x":7, "y":5, "hp":100},
+            {"id":3, "side":side, "kind":2, "x":3, "y":2, "hp":400},
+            {"id":4, "side":0, "kind":1, "x":2, "y":3, "hp":240},
+            {"id":5, "side":0, "kind":0, "x":0, "y":4, "hp":100}
+        ]);
+        let mut session = BattleSession::new();
+        let result = handle(&mut session, &body);
+        assert!(matches!(result, BattleResponse::State { .. }), "{result:?}");
+        session
+    }
+
+    #[test]
+    fn contextual_entry_spy_and_neutral_c4_use_distinct_orders() {
+        let mut session = contextual_fixture(1, json!([["Strength", "400"], ["Spyable", "yes"]]));
+        let order = session.contextual_order(&[1], 3).unwrap();
+        assert!(matches!(order, Request::Infiltrate { id: 1, target: 3 }));
+        assert!(matches!(session.dispatch(order), BattleResponse::State { .. }));
+        assert_eq!(session.battle.as_ref().unwrap().player_interaction_target(1), Some(3));
+        session.step(1, &[]);
+        assert!(!session.battle.as_ref().unwrap().units().iter().any(|u| u.id == 1 && u.hp > 0));
+
+        let mut shelter = contextual_fixture(3, json!([
+            ["Strength", "400"], ["CanBeOccupied", "yes"], ["MaxNumberOccupants", "2"]
+        ]));
+        assert!(shelter.contextual_order(&[4], 3).is_none());
+        let order = shelter.contextual_order(&[1], 3).unwrap();
+        assert!(matches!(order, Request::Demolish { id: 1, target: 3 }));
+        assert!(matches!(shelter.dispatch(order), BattleResponse::State { .. }));
+        shelter.step(1, &[]);
+        assert!(shelter.battle.as_ref().unwrap().charged(3));
+
+        let mut own = contextual_fixture(0, json!([["Strength", "400"], ["Spyable", "yes"]]));
+        assert!(own.contextual_order(&[1], 3).is_none());
+        assert_eq!(own.dispatch(Request::Infiltrate { id: 1, target: 3 }),
+            BattleResponse::error("invalid_infiltration"));
+    }
+
+    #[test]
+    fn contextual_entry_bunker_is_one_berth_without_passenger_rules() {
+        let mut session = contextual_fixture(0, json!([["Strength", "400"], ["Bunker", "yes"]]));
+        let order = session.contextual_order(&[1, 4, 4], 3).unwrap();
+        assert!(matches!(&order, Request::EnterFacility { ids, target: 3 } if ids == &[4]));
+        assert!(matches!(session.dispatch(order), BattleResponse::State { .. }));
+        assert!(session.battle.as_ref().unwrap().is_carried(4));
+        let exit = session.contextual_order(&[3], 3).unwrap();
+        assert!(matches!(exit, Request::Unload { id: 3 }));
+        assert!(matches!(session.dispatch(exit), BattleResponse::State { .. }));
+        assert!(!session.battle.as_ref().unwrap().is_carried(4));
+        assert_eq!(session.body_yaw32(4), Some(180 * 32));
+    }
+
+    #[test]
+    fn contextual_entry_reactor_reserves_space_and_stop_releases_it() {
+        let mut session = contextual_fixture(0, json!([
+            ["Strength", "400"], ["InfantryAbsorb", "yes"], ["Passengers", "1"]
+        ]));
+        assert!(session.contextual_order(&[4], 3).is_none());
+        let enter = session.contextual_order(&[5], 3).unwrap();
+        assert!(matches!(session.dispatch(enter), BattleResponse::State { .. }));
+        assert_eq!(session.battle.as_ref().unwrap().player_interaction_target(5), Some(3));
+        assert!(session.contextual_order(&[1], 3).is_none());
+        session.dispatch(Request::Stop { ids: vec![5] });
+        let enter = session.contextual_order(&[1], 3).unwrap();
+        assert!(matches!(session.dispatch(enter), BattleResponse::State { .. }));
+        assert!(session.battle.as_ref().unwrap().is_carried(1));
+    }
+
+    #[test]
+    fn contextual_entry_hospital_and_grinder_admit_different_units() {
+        let mut hospital = contextual_fixture(0, json!([["Strength", "400"], ["Hospital", "yes"]]));
+        assert!(hospital.contextual_order(&[5], 3).is_none());
+        let enter = hospital.contextual_order(&[1], 3).unwrap();
+        assert!(matches!(hospital.dispatch(enter), BattleResponse::State { .. }));
+        assert!(hospital.battle.as_ref().unwrap().is_carried(1));
+        let mut grinder = contextual_fixture(0, json!([["Strength", "400"], ["Grinding", "yes"]]));
+        let before = grinder.battle.as_ref().unwrap().credits();
+        let enter = grinder.contextual_order(&[1], 3).unwrap();
+        assert!(matches!(grinder.dispatch(enter), BattleResponse::State { .. }));
+        assert_eq!(grinder.battle.as_ref().unwrap().credits(), before + 100);
+    }
+
+    #[test]
     fn campaign_admits_side3_mobiles_with_neutral_owners() {
         let mut body = start_body();
         body["campaign"] = json!(true);
@@ -9502,6 +10177,33 @@ mod tests {
     }
 
     #[test]
+    fn visible_shelter_slots_are_public_but_fog_and_non_shelters_stay_private() {
+        let mut body = start_body();
+        body["rules"] = garrison_rules();
+        body["types"] = json!({ "1": "GI", "2": "HTK", "3": "CIVH" });
+        for side in [0, 1, 3] {
+            body["units"] = json!([
+                {"id": 1, "side": 0, "kind": 0, "x": 2, "y": 2, "hp": 100},
+                {"id": 2, "side": 1, "kind": 1, "x": 7, "y": 5, "hp": 240},
+                {"id": 3, "side": side, "kind": 2, "x": 3, "y": 2, "hp": 400}
+            ]);
+            let mut session = BattleSession::new();
+            assert!(matches!(handle(&mut session, &body), BattleResponse::State { .. }));
+            session.vision = Some(vision_revealing(&[(3, 2)]));
+            {
+                let (slots, mut occupants) = session.shelter_occupants(3, &[]).unwrap();
+                assert_eq!(slots, 5);
+                assert_eq!(occupants.next(), None);
+            }
+            assert!(session.shelter_occupants(2, &[]).is_none());
+            if side != 0 {
+                session.vision = Some(VisionState::new(8, 6));
+                assert!(session.shelter_occupants(3, &[]).is_none());
+            }
+        }
+    }
+
+    #[test]
     fn neutral_shelter_start_garrison_sell_unload_and_rejects() {
         let mut session = BattleSession::new();
         let mut body = start_body();
@@ -9574,6 +10276,10 @@ mod tests {
                         .any(|e| e.carrier == 3 && e.passengers.contains(&1))
                 })
             {
+                let rows = cargo.as_deref().unwrap();
+                let (slots, occupants) = session.shelter_occupants(3, rows).unwrap();
+                assert_eq!(slots, 5);
+                assert!(occupants.eq([Some("GI")]));
                 occupied = true;
                 break;
             }
@@ -9599,6 +10305,10 @@ mod tests {
                     .as_ref()
                     .is_some_and(|c| !c.iter().any(|e| e.carrier == 3))
         );
+        let rows = cargo.as_deref().unwrap_or_default();
+        let (slots, mut occupants) = session.shelter_occupants(3, rows).unwrap();
+        assert_eq!(slots, 5);
+        assert_eq!(occupants.next(), None);
         let shelter = units.iter().find(|u| u.id == 3).expect("shelter remains");
         assert_eq!(shelter.side, 3);
         assert!(units.iter().any(|u| u.id == 1 && u.side == 0 && u.hp > 0));
@@ -9664,6 +10374,104 @@ mod tests {
     }
 
     #[test]
+    fn visible_charge_precedes_engineer_repair_and_clears_without_consuming_the_unit() {
+        let mut body = start_body();
+        body["rules"] = capturable_site_rules();
+        body["rules"]["ENG"] = json!([
+            ["Strength","100"],["Speed","4"],["Sight","6"],["Engineer","yes"],
+            ["BombSight","4"],["Primary","Kit"]
+        ]);
+        body["rules"]["Kit"] = json!([
+            ["Damage","1"],["ROF","20"],["Range","1.5"],["CellRangefinding","yes"],
+            ["Projectile","Beam"],["Warhead","Disarm"],["FireOnce","yes"]
+        ]);
+        body["rules"]["Beam"] = json!([["Inviso","yes"]]);
+        body["rules"]["Disarm"] = json!([["BombDisarm","yes"]]);
+        body["rules"]["GAGAP"] = json!([
+            ["Strength","750"],["Repairable","yes"],["Bombable","yes"]
+        ]);
+        body["types"] = json!({"1":"ENG","2":"GACNST","3":"GAGAP"});
+        body["foundations"] = json!({"3":[2,2]});
+        body["units"] = json!([
+            {"id":1,"side":0,"kind":0,"x":2,"y":2,"hp":100},
+            {"id":2,"side":1,"kind":2,"x":7,"y":5,"hp":800},
+            {"id":3,"side":0,"kind":2,"x":3,"y":2,"hp":324}
+        ]);
+        let mut session = BattleSession::new();
+        let start = handle(&mut session, &body);
+        assert!(matches!(start, BattleResponse::State { .. }), "{start:?}");
+        let b = session.battle.as_mut().unwrap();
+        let hp = b.units()[2].hp;
+        b.set_combat_damage(rera21_sim::battle::CombatDamage {
+            ivan_timed_delay: 240, ..Default::default()
+        });
+        b.warhead_hit(1, 2, 0, 0, Some(rera21_sim::battle::WarheadEffects {
+            ivan_bomb: true, ..Default::default()
+        }));
+        assert!(b.has_ivan_charge(3));
+        assert_eq!(session.charge_ticks(3), None);
+        assert!(matches!(session.contextual_order(&[1], 3), Some(Request::EngineerRepair { .. })));
+        session.step(2, &[]);
+        assert!(session.charge_ticks(3).is_some());
+        let request = session.contextual_order(&[1], 3).unwrap();
+        assert!(matches!(&request, Request::DisarmCharge { ids, target: 3 } if ids == &[1]));
+        assert!(matches!(session.dispatch(request), BattleResponse::State { .. }));
+        assert_eq!(session.player_order_target(1), Some(OrderTarget::Attack { target: 3 }));
+        for _ in 0..40 {
+            session.step(1, &[]);
+            if session.charge_ticks(3).is_none() { break; }
+        }
+        let b = session.battle.as_ref().unwrap();
+        assert!(!b.has_ivan_charge(3));
+        assert!(b.units().iter().any(|u| u.id == 1 && u.hp > 0));
+        assert_eq!(b.units().iter().find(|u| u.id == 3).unwrap().hp, hp);
+        assert!(matches!(session.contextual_order(&[1], 3), Some(Request::EngineerRepair { .. })));
+        assert_eq!(session.dispatch(Request::DisarmCharge { ids: vec![1], target: 3 }),
+            BattleResponse::error("invalid_disarm"));
+    }
+
+    #[test]
+    fn contextual_entry_engineer_repair_survives_facility_refresh() {
+        for (side, explicit, allow) in [(0, None, true), (0, Some("no"), false),
+                                        (0, Some("yes"), true), (2, None, true)] {
+            let mut body = start_body();
+            body["campaign"] = json!(side == 2);
+            body["rules"] = capturable_site_rules();
+            let site = &mut body["rules"]["GAGAP"];
+            *site = json!([
+                ["Strength", "750"], ["Spyable", "yes"], ["Capturable", "yes"],
+                ["ClickRepairable", "no"]
+            ]);
+            if let Some(value) = explicit {
+                site.as_array_mut().unwrap().push(json!(["Repairable", value]));
+            }
+            body["types"] = json!({"1":"ENG", "2":"HTK", "3":"GAGAP"});
+            body["foundations"] = json!({"3":[2, 2]});
+            body["units"] = json!([
+                {"id":1, "side":0, "kind":0, "x":2, "y":2, "hp":100},
+                {"id":2, "side":1, "kind":1, "x":7, "y":5, "hp":240},
+                {"id":3, "side":side, "kind":2, "x":3, "y":2, "hp":324}
+            ]);
+            let mut session = BattleSession::new();
+            let start = handle(&mut session, &body);
+            assert!(matches!(start, BattleResponse::State { .. }), "{start:?}");
+            for _ in 0..3 {
+                assert_eq!(matches!(session.contextual_order(&[1], 3),
+                    Some(Request::EngineerRepair { id: 1, target: 3 })), allow);
+                session.step(1, &[]);
+            }
+            let response = session.dispatch(Request::EngineerRepair { id: 1, target: 3 });
+            assert_eq!(matches!(response, BattleResponse::State { .. }), allow);
+            session.step(1, &[]);
+            let units = session.battle.as_ref().unwrap().units();
+            let site = units.iter().find(|u| u.id == 3).unwrap();
+            assert_eq!(site.side, side);
+            assert_eq!(site.hp == 750, allow);
+            assert_eq!(units.iter().any(|u| u.id == 1 && u.hp > 0), !allow);
+        }
+    }
+
+    #[test]
     fn neutral_bridge_hut_does_not_require_garrison_or_capture_flags() {
         let mut body = start_body();
         body["rules"] = capturable_site_rules();
@@ -9681,6 +10489,29 @@ mod tests {
         assert!(session.battle.as_ref().unwrap().quarters(3).unwrap().bridge_repair_hut);
         body["rules"]["GAGAP"][1][1] = json!("no");
         assert_eq!(handle(&mut BattleSession::new(), &body), BattleResponse::error("invalid_units"));
+    }
+
+    #[test]
+    fn engineer_line_keeps_the_object_until_replaced_without_exposing_the_route() {
+        let mut session = BattleSession::new();
+        let mut body = start_body();
+        body["rules"] = capturable_site_rules();
+        body["types"] = json!({ "1": "ENG", "2": "HTK", "3": "GAGAP" });
+        body["foundations"] = json!({ "3": [2, 2] });
+        body["units"] = json!([
+            {"id":1, "side":0, "kind":0, "x":1, "y":2, "hp":100},
+            {"id":2, "side":1, "kind":1, "x":7, "y":5, "hp":240},
+            {"id":3, "side":3, "kind":2, "x":5, "y":2, "hp":800}
+        ]);
+        assert!(matches!(handle(&mut session, &body), BattleResponse::State { .. }));
+        let req = session.contextual_order(&[1], 3).unwrap();
+        assert!(matches!(req, Request::Capture { .. }));
+        assert!(matches!(session.dispatch(req), BattleResponse::State { .. }));
+        let route = session.battle.as_ref().unwrap().player_order_target(1);
+        assert!(matches!(route, Some(OrderTarget::Move { .. })));
+        assert_eq!(session.player_order_target(1), Some(OrderTarget::Approach { target: 3 }));
+        session.dispatch(Request::Move { ids: vec![1], x: 0, y: 1 });
+        assert_eq!(session.player_order_target(1), Some(OrderTarget::Move { x: 0, y: 1 }));
     }
 
     #[test]
@@ -9711,6 +10542,10 @@ mod tests {
         let site = units.iter().find(|u| u.id == 3).expect("capturable site");
         assert_eq!(site.side, 3);
         assert_eq!(site.kind, 2);
+        let neutral_house = session.campaign_house_slot("Neutral").expect("neutral house");
+        let player_house = session.campaign_house_slot("Greece").expect("player house");
+        assert_ne!(neutral_house, player_house);
+        assert_eq!(session.campaign_unit_house(3), Some(neutral_house));
         assert!(session.registered_owners.contains(&3));
         assert_eq!(session.player_house.as_deref(), Some("Greece"));
 
@@ -9761,6 +10596,7 @@ mod tests {
         }
         assert!(captured, "adjacent engineer should capture within 8 steps");
         // Occupancy id unchanged; mission rebinds captured base to Basic.Player.
+        assert_eq!(session.campaign_unit_house(3), Some(player_house));
         assert!(session.registered_owners.contains(&3));
         assert_eq!(session.player_house.as_deref(), Some("Greece"));
         let after = handle(&mut session, &json!({"op": "state"}));
@@ -9885,7 +10721,7 @@ mod tests {
         ));
         assert_eq!(
             session.player_order_target(1),
-            Some(OrderTarget::Move { x: 4, y: 4 }),
+            Some(OrderTarget::Approach { target: 3 }),
             "match overlay aims interior during Move-Inside"
         );
         let mut saw_stride = false;
@@ -9901,7 +10737,7 @@ mod tests {
                 }
                 assert_eq!(
                     session.player_order_target(1),
-                    Some(OrderTarget::Move { x: 4, y: 4 })
+                    Some(OrderTarget::Approach { target: 3 })
                 );
             }
             if cargo.as_ref().is_some_and(|c| {
@@ -9920,7 +10756,7 @@ mod tests {
     #[test]
     fn garrison_order_target_aims_interior_not_edge_path() {
         // Multi enter: match overlays converge on the shelter interior while
-        // sim Move still tracks the shared door. Cancel / fog / ordinary move
+        // sim Move tracks the near edge for each actor. Cancel / fog / ordinary move
         // stay gated separately (shelter death clearing covered in sim).
         let mut session = BattleSession::new();
         let mut body = start_body();
@@ -9953,16 +10789,20 @@ mod tests {
         let Some(OrderTarget::Move { x: px, y: py }) = sim1 else {
             panic!("sim must keep the door / edge Move, got {sim1:?}");
         };
-        assert_eq!(sim1, sim4, "batch shares one approach cell");
-        assert_ne!((px, py), (4, 4), "path cell is not the interior");
+        assert_eq!((px, py), (3, 3), "first actor approaches from the diagonal");
+        assert_eq!(
+            sim4,
+            Some(OrderTarget::Move { x: 3, y: 4 }),
+            "the second actor takes its own approach to the same footprint"
+        );
         assert_eq!(
             session.player_order_target(1),
-            Some(OrderTarget::Move { x: 4, y: 4 }),
+            Some(OrderTarget::Approach { target: 3 }),
             "match remaps to shelter interior"
         );
         assert_eq!(
             session.player_order_target(4),
-            Some(OrderTarget::Move { x: 4, y: 4 }),
+            Some(OrderTarget::Approach { target: 3 }),
             "multi-enter lines converge on the same interior"
         );
 
@@ -9972,7 +10812,7 @@ mod tests {
         assert_eq!(session.player_order_target(1), None);
         assert_eq!(
             session.player_order_target(4),
-            Some(OrderTarget::Move { x: 4, y: 4 })
+            Some(OrderTarget::Approach { target: 3 })
         );
 
         // Ordinary move is unchanged (no garrison remap).
@@ -10020,7 +10860,7 @@ mod tests {
         ));
         assert_eq!(
             fog.player_order_target(1),
-            Some(OrderTarget::Move { x: 4, y: 4 })
+            Some(OrderTarget::Approach { target: 3 })
         );
         fog.vision
             .as_mut()
@@ -10708,6 +11548,34 @@ mod tests {
             handle(&mut BattleSession::new(), &shelter),
             BattleResponse::error("invalid_layout")
         );
+    }
+
+    #[test]
+    fn aircraft_capacity_uses_initial_load_and_hides_enemy_ammo() {
+        let body = json!({
+            "op": "start", "profileId": "ra2", "width": 8, "height": 6, "blocked": [],
+            "rules": {
+                "AircraftTypes": [["0", "JET"]],
+                "VehicleTypes": [["0", "TRUCK"]],
+                "JET": [["Strength", "200"], ["Speed", "10"], ["Sight", "6"],
+                        ["AirportBound", "yes"], ["Ammo", "3"], ["InitialAmmo", "2"]],
+                "TRUCK": [["Strength", "250"], ["Speed", "5"], ["Sight", "5"]]
+            },
+            "types": { "1": "JET", "2": "JET", "3": "TRUCK" },
+            "units": [
+                {"id": 1, "side": 0, "kind": 1, "x": 2, "y": 2, "hp": 200},
+                {"id": 2, "side": 1, "kind": 1, "x": 3, "y": 2, "hp": 200},
+                {"id": 3, "side": 0, "kind": 1, "x": 1, "y": 3, "hp": 250}
+            ]
+        });
+        let mut session = BattleSession::new();
+        assert!(matches!(handle(&mut session, &body), BattleResponse::State { .. }));
+        assert_eq!(session.aircraft_ammo(1), Some((2, 3)));
+        assert_eq!(session.battle.as_ref().unwrap().aircraft_ammo(2), Some((2, 3)));
+        assert_eq!(session.aircraft_ammo(2), None);
+        assert_eq!(session.aircraft_ammo(3), None);
+        assert_eq!(session.docked_aircraft(1), None);
+        assert_eq!(session.docked_aircraft(3), None);
     }
 
     /// Air + ground may share a start cell; dual-air / void / dual-ground still reject.
@@ -12490,6 +13358,64 @@ mod tests {
     }
 
     #[test]
+    fn prism_head_age_survives_hidden_visits_without_revealing_the_tower() {
+        use rera21_sim::battle::{PrismSupport, UnitAbilityBind};
+        let mut session = BattleSession::new();
+        let mut battle = Battle::new(
+            8,
+            6,
+            vec![
+                Unit { id: 1, side: 0, kind: KIND_BASE, x: 1, y: 1, hp: 100 },
+                Unit { id: 2, side: 1, kind: KIND_BASE, x: 6, y: 4, hp: 100 },
+            ],
+            vec![false; 48],
+        );
+        battle.set_laser_profiles(&[], Some(PrismSupport {
+            type_key: 7,
+            animated_fire: true,
+            ..Default::default()
+        }));
+        assert!(battle.configure_abilities(2, UnitAbilityBind { type_key: 7, ..Default::default() }));
+        session.battle = Some(battle);
+        session.vision = Some(vision_revealing(&[(1, 1)]));
+        for _ in 0..6 {
+            session.battle.as_mut().unwrap().tick();
+            assert_eq!(session.prism_head(2), None);
+        }
+        session.vision = Some(vision_revealing(&[(6, 4)]));
+        assert_eq!(session.prism_head(1), None);
+        assert_eq!(session.prism_head(2), Some(PrismHead::Rotating(5)));
+        assert_eq!(session.prism_head(3), None);
+    }
+
+    #[test]
+    fn selected_structure_uses_live_producer_and_grid_rules() {
+        let mut session = BattleSession::new();
+        let mut body = start_body();
+        body["blocked"] = json!([]);
+        body["rules"] = json!({
+            "BuildingTypes": [["0", "PLANT"], ["1", "SHOP"], ["2", "DRAIN"]],
+            "PLANT": [["Strength", "800"], ["Power", "315"]],
+            "SHOP": [["Strength", "800"], ["Power", "27"], ["Factory", "InfantryType"]],
+            "DRAIN": [["Strength", "800"], ["Power", "-10"]]
+        });
+        body["types"] = json!({"1":"PLANT", "2":"PLANT", "3":"SHOP", "4":"DRAIN"});
+        body["units"] = json!([
+            {"id":1,"side":0,"kind":2,"x":1,"y":1,"hp":800},
+            {"id":2,"side":1,"kind":2,"x":6,"y":4,"hp":800},
+            {"id":3,"side":0,"kind":2,"x":2,"y":1,"hp":800},
+            {"id":4,"side":0,"kind":2,"x":3,"y":1,"hp":800}
+        ]);
+        let start = handle(&mut session, &body);
+        let BattleResponse::State { power, .. } = start else { panic!("{start:?}") };
+        assert_eq!((power.output, power.drain), (342, 10));
+        assert_eq!(session.structure_readout(1), Some(StructureReadout::Grid));
+        assert_eq!(session.structure_readout(2), None);
+        assert_eq!(session.structure_readout(3), Some(StructureReadout::Primary));
+        assert_eq!(session.structure_readout(4), None);
+    }
+
+    #[test]
     fn buildup_and_structure_size_respect_visibility() {
         let mut session = BattleSession::new();
         let mut body = start_body();
@@ -13886,6 +14812,14 @@ mod tests {
     /// Loaded APC unload + brace/morph mix; controlled / foreign / inert ids filtered.
     /// AMCV at x=7 → GACNST footprint x6..9 clears HTK #5 at (10,4).
     #[test]
+    fn cargo_keeps_boarding_order_without_changing_wire_ids() {
+        let row = CargoDto { carrier: 1, passengers: vec![11, 6, 9], used: 3 };
+        let value = serde_json::to_value(&row).unwrap();
+        assert_eq!(value["passengers"], serde_json::json!([6, 9, 11]));
+        assert_eq!(row.passengers, [11, 6, 9]);
+    }
+
+    #[test]
     fn deploy_selected_passenger_mix_filters_controlled_and_unavailable() {
         let mut session = BattleSession::new();
         let started = handle(&mut session, &deploy_selected_passenger_mix_start(7));
@@ -13909,6 +14843,9 @@ mod tests {
             }),
             "GI 2 must embark APC 4: {cargo:?}"
         );
+
+        let row = cargo.as_ref().unwrap().iter().find(|e| e.carrier == 4).unwrap();
+        assert!(session.boarded_types(row).eq([("GI", 1, false)]));
 
         // Mind-control foreign Deployer GI → player-side but is_controlled.
         let attacked = handle(

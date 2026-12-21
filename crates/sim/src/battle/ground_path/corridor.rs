@@ -1,0 +1,441 @@
+//! Flat ground sectors and retained routes. Static terrain determines
+//! the corridor. Dynamic occupation still decides which edges can be used.
+mod shortcut;
+
+use super::{Battle, MoverFacts, NEIGH8, unpack_deck};
+use alloc::vec::Vec;
+
+type Point = (i32, i32);
+
+/// In a uniform region an axial edge costs slightly less than a diagonal.
+/// Expand the cheaper edges first and keep the minimum number of diagonals.
+/// A straight prefix and a diagonal suffix represent this route in O(1).
+#[derive(Clone, Copy)]
+struct Sectors {
+    start: Point,
+    delta: Point,
+    length: i32,
+}
+
+impl Sectors {
+    fn new(start: Point, goal: Point, size: i32) -> Self {
+        let start = (start.0 / size, start.1 / size);
+        let delta = (goal.0 / size - start.0, goal.1 / size - start.1);
+        Self {
+            start,
+            delta,
+            length: delta.0.abs().max(delta.1.abs()),
+        }
+    }
+
+    fn at(self, i: i32) -> Point {
+        let axis = |delta: i32| delta.signum() * (delta.abs() - (self.length - i)).max(0);
+        (
+            self.start.0 + axis(self.delta.0),
+            self.start.1 + axis(self.delta.1),
+        )
+    }
+}
+
+/// Refine a uniform route one level at a time. Diagonally neighbouring
+/// parents share a single child-to-child crossing. Between those crossings
+/// use the fewest diagonals and prefer the straight prefix.
+#[derive(Default)]
+pub(super) struct SectorChain {
+    outer: Vec<Point>,
+    inner: Vec<Point>,
+}
+
+fn connect(points: &mut Vec<Point>, to: Point) {
+    let from = *points.last().unwrap();
+    let run = Sectors::new(from, to, 1);
+    points.extend((1..=run.length).map(|i| run.at(i)));
+}
+
+fn refine(parents: &[Point], path: &mut Vec<Point>, start: Point, end: Point) -> bool {
+    path.clear();
+    path.push(start);
+    for pair in parents.windows(2) {
+        let [(x, y), (nx, ny)] = [pair[0], pair[1]];
+        if x == nx || y == ny {
+            continue;
+        }
+        connect(path, (2 * x + i32::from(nx > x), 2 * y + i32::from(ny > y)));
+        path.push((2 * nx + i32::from(nx < x), 2 * ny + i32::from(ny < y)));
+    }
+    connect(path, end);
+    // A candidate that cuts a corner outside the parent chain must be
+    // re-evaluated by the unrestricted search.
+    let mut remaining = parents.iter().copied();
+    let mut parent = remaining.next();
+    for &(x, y) in path.iter() {
+        let zone = Some((x / 2, y / 2));
+        if parent != zone {
+            parent = remaining.next();
+            if parent != zone {
+                return false;
+            }
+        }
+    }
+    remaining.next().is_none()
+}
+
+impl SectorChain {
+    fn plan(&mut self, start: Point, end: Point) -> bool {
+        let coarse = Sectors::new(start, end, 8);
+        self.inner.clear();
+        self.inner.extend((0..=coarse.length).map(|i| coarse.at(i)));
+        refine(
+            &self.inner,
+            &mut self.outer,
+            (start.0 / 4, start.1 / 4),
+            (end.0 / 4, end.1 / 4),
+        ) && refine(
+            &self.outer,
+            &mut self.inner,
+            (start.0 / 2, start.1 / 2),
+            (end.0 / 2, end.1 / 2),
+        )
+    }
+
+    fn contains(&self, p: Point) -> bool {
+        let from = self.inner[0];
+        let rank = |q: Point| from.0.abs_diff(q.0) + from.1.abs_diff(q.1);
+        self.inner
+            .binary_search_by_key(&rank(p), |&q| rank(q))
+            .is_ok_and(|i| self.inner[i] == p)
+    }
+}
+
+#[cfg(test)]
+mod chain_tests {
+    use super::SectorChain;
+
+    #[test]
+    fn child_route_obeys_the_corner_between_parents_in_every_orientation() {
+        let mut chain = SectorChain::default();
+        for transpose in [false, true] {
+            for left in [false, true] {
+                for up in [false, true] {
+                    let map = |x, y, mask| {
+                        let a = if left { mask - x } else { x };
+                        let b = if up { mask - y } else { y };
+                        if transpose { (b, a) } else { (a, b) }
+                    };
+                    assert!(chain.plan(map(5, 4, 31), map(13, 17, 31)));
+                    let expected = [
+                        (2, 2),
+                        (2, 3),
+                        (2, 4),
+                        (2, 5),
+                        (2, 6),
+                        (3, 7),
+                        (4, 8),
+                        (5, 8),
+                        (6, 8),
+                    ]
+                    .map(|(x, y)| map(x, y, 15));
+                    assert_eq!(chain.inner, expected);
+                    assert!(expected.into_iter().all(|p| chain.contains(p)));
+                    assert!(!chain.contains(map(4, 7, 15)));
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Corridor {
+    floor: u8,
+    speed: u16,
+}
+
+impl Battle {
+    fn route_floor(&self, (x, y): Point, i: usize, mover: &MoverFacts) -> Option<(u8, u16)> {
+        if !self.ground_surface_allows(i, mover.mode, mover.speed) {
+            return None;
+        }
+        let Some(grid) = self.terrain_grid() else {
+            return Some((self.ground_levels.get(i).copied().unwrap_or(0), 1000));
+        };
+        let c = &grid.cells()[i];
+        if c.has_bridge() || c.ramp != 0 || c.wall || c.terrain_object {
+            return None;
+        }
+        let speed =
+            grid.passable_speed(x, y, mover.speed, mover.infantry, false, mover.crush_walls);
+        (speed > 0).then_some((c.z, speed))
+    }
+
+    /// Only take the direct sector route when each fine sector is connected,
+    /// uniform, and admitted by both coarser levels. Split regions, mixed
+    /// terrain or changes of deck need the unrestricted terrain search.
+    pub(super) fn flat_corridor(
+        &mut self,
+        start: Point,
+        goal: Point,
+        mover: &MoverFacts,
+    ) -> Option<Corridor> {
+        let (floor, speed) = self.route_floor(start, self.cell_index(start.0, start.1)?, mover)?;
+        if !self.ground_path.sectors.plan(start, goal) {
+            return None;
+        }
+        for &(sx, sy) in &self.ground_path.sectors.inner {
+            for y in 2 * sy..2 * sy + 2 {
+                for x in 2 * sx..2 * sx + 2 {
+                    let cell = self.cell_index(x, y)?;
+                    if self.route_floor((x, y), cell, mover)? != (floor, speed) {
+                        return None;
+                    }
+                }
+            }
+        }
+        Some(Corridor { floor, speed })
+    }
+
+    pub(super) fn in_corridor(
+        &self,
+        lane: Corridor,
+        (x, y): Point,
+        i: usize,
+        mover: &MoverFacts,
+    ) -> bool {
+        if self.ground_path.sectors.contains((x / 2, y / 2)) {
+            return true;
+        }
+        // A reservation blocks a stride, but it is the registered position
+        // which opens neighbouring sectors. A moving unit may still be
+        // in the cell behind the reserved head.
+        self.near_corridor_object((x, y), mover)
+            && self.route_floor((x, y), i, mover) == Some((lane.floor, lane.speed))
+    }
+
+    fn near_corridor_object(&self, at: Point, mover: &MoverFacts) -> bool {
+        let (x, y) = at;
+        for &(dx, dy) in &NEIGH8 {
+            let (u, v) = (x + dx, y + dy);
+            let Some(cell) = self.cell_index(u, v) else {
+                continue;
+            };
+            if self.touches_corridor(at, cell, (u, v), mover, true)
+                || self.terrain_grid().is_some_and(|g| g.cells()[cell].wall)
+                || self.borders_apron(cell, u, v)
+            {
+                return true;
+            }
+        }
+        // A one-cell stride into the centre or two cells away can
+        // originate in this ring. No unit-list scan is needed.
+        for dx in -2i32..=2 {
+            for dy in -2i32..=2 {
+                if dx.abs().max(dy.abs()) == 1 {
+                    continue;
+                }
+                let head = (x + dx, y + dy);
+                if let Some(cell) = self.cell_index(head.0, head.1)
+                    && self.touches_corridor(at, cell, head, mover, false)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn touches_corridor(
+        &self,
+        at: Point,
+        cell: usize,
+        head: Point,
+        mover: &MoverFacts,
+        adjacent: bool,
+    ) -> bool {
+        let Some(mark) = self.layer_mark(cell, mover.mode).checked_sub(1) else {
+            return false;
+        };
+        let ui = mark as usize;
+        let near = |index: usize| {
+            let Some(&unit) = self.units.get(index) else {
+                return false;
+            };
+            if unit.hp <= 0 {
+                return false;
+            }
+            if self.agents[index].move_cooldown == 0 || unit.kind == crate::battle::KIND_BASE {
+                return adjacent;
+            }
+            // Walkers update adjacency on arrival. Passing the halfway
+            // point of a stride does not yet transfer that registration.
+            let pos = if self.is_walking_infantry(index) {
+                let m = &self.agents[index].motion;
+                (i32::from(m.from_x), i32::from(m.from_y))
+            } else {
+                let ([px, py, _], _) = self.surface_position_at(index);
+                ((px + 128).div_euclid(256), (py + 128).div_euclid(256))
+            };
+            let (dx, dy) = (pos.0 - at.0, pos.1 - at.1);
+            dx.abs().max(dy.abs()) == 1
+        };
+        near(ui)
+            || self
+                .occ_covered
+                .get(&cell)
+                .is_some_and(|&mark| mark > 0 && near(mark as usize - 1))
+            || (self.mark_is_living_infantry(mark + 1)
+                && self.occ_subs.sub_slots(head.0, head.1).is_some_and(|sub| {
+                    sub.slots().iter().any(|&id| {
+                        id != 0
+                            && id != self.units[ui].id
+                            && self.index_of(id).is_some_and(|other| {
+                                let unit = self.units[other];
+                                (unit.x, unit.y) == head && near(other)
+                            })
+                    })
+                }))
+    }
+
+    /// A walkable apron is part of the structure for sector expansion.
+    /// Its west neighbour always carries the solid footprint, so this
+    /// lookup is local even on a map with many production buildings.
+    fn borders_apron(&self, cell: usize, x: i32, y: i32) -> bool {
+        if self.factory_aprons.is_empty() || x <= 0 {
+            return false;
+        }
+        let Some(index) = self.occ[cell - 1].checked_sub(1) else {
+            return false;
+        };
+        let u = &self.units[index as usize];
+        u.kind == crate::battle::KIND_BASE && self.is_factory_apron_cell(u.id, x, y)
+    }
+
+    /// Walk the parent chain once. Store the destination first so a
+    /// successful reservation consumes one cell without shifting the tail.
+    pub(super) fn retain_ground_route(
+        &mut self,
+        start: usize,
+        end: usize,
+        dual: bool,
+        mover: &MoverFacts,
+    ) -> Option<Point> {
+        let mut node = end;
+        let mut route = Vec::new();
+        loop {
+            let cell = if dual { unpack_deck(node).0 } else { node };
+            route.push(cell as u32);
+            if node == start {
+                break;
+            }
+            let parent = if dual {
+                self.ground_path.parent[node]
+            } else {
+                self.bfs_parent[node]
+            };
+            node = usize::try_from(parent).ok()?;
+        }
+        self.straighten_ground_route(&mut route, mover);
+        self.shortcut_ground_route(&mut route, mover);
+        let at = self.cell_xy(*route.last()? as usize);
+        let goal = self.cell_xy(*route.first()? as usize);
+        self.ground_path.routes.insert(mover.id, route);
+        self.retained_ground_step(at, goal, mover)
+    }
+
+    pub(super) fn retained_ground_step(
+        &mut self,
+        start: Point,
+        goal: Point,
+        mover: &MoverFacts,
+    ) -> Option<Point> {
+        let route = self.ground_path.routes.get(&mover.id)?;
+        let mut back = route.iter().rev().map(|&v| v as usize);
+        let from = back.next()?;
+        let first = back.next()?;
+        if self.cell_xy(from) != start
+            || self.cell_xy(route[0] as usize) != goal
+            || self.unit_on_bridge(mover.id)
+            || self.ground_edge_arrive(from, first, false, mover) != Some(false)
+        {
+            self.ground_path.routes.remove(&mover.id);
+            return None;
+        }
+        let at = self.cell_xy(first);
+        self.ground_path.last_arrive_bridge = false;
+        if !mover.infantry
+            && let Some(second) = back.next()
+        {
+            let next = self.cell_xy(second);
+            let a = (at.0 - start.0, at.1 - start.1);
+            let b = (next.0 - at.0, next.1 - at.1);
+            if a != b
+                && a.0 * b.0 + a.1 * b.1 >= 0
+                && self.drive_floor_joins(from, first, a)
+                && self.drive_floor_joins(first, second, b)
+                && self.ground_edge_arrive(first, second, false, mover) == Some(false)
+            {
+                self.ground_path.following = Some(next);
+            }
+        }
+        Some(at)
+    }
+
+    pub(in crate::battle) fn consume_ground_step(&mut self, ui: usize) {
+        let u = self.units[ui];
+        let reserved = self.cell_index(u.x, u.y).map(|i| i as u32);
+        if let Some(route) = self.ground_path.routes.get_mut(&u.id) {
+            route.pop();
+            if route.len() <= 1 || route.last().copied() != reserved {
+                self.ground_path.routes.remove(&u.id);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod adjacency_tests {
+    use super::Battle;
+    use crate::battle::motion::loco::LocomotorKind;
+    use crate::battle::{KIND_INFANTRY, MOBILITY_LAND, SIDE_PLAYER, Unit, UnitSpec};
+    use alloc::vec;
+
+    #[test]
+    fn walkers_open_the_neighbours_of_their_last_landing_until_the_stride_finishes() {
+        let walker = Unit {
+            id: 1,
+            side: SIDE_PLAYER,
+            kind: KIND_INFANTRY,
+            hp: 100,
+            x: 4,
+            y: 4,
+        };
+        let mut b = Battle::new(8, 8, vec![walker], vec![false; 64]);
+        assert!(b.configure(
+            1,
+            UnitSpec {
+                max_hp: 100,
+                targets: 0,
+                range_256: 0,
+                damage: 0,
+                rof: 1,
+                speed: 4,
+                armor: 0,
+                verses: [1000; 11],
+                secondary: None,
+            }
+        ));
+        assert!(b.configure_locomotor(1, LocomotorKind::Foot));
+        assert!(b.configure_motion(1, 65));
+        b.ensure_occupancy();
+        assert!(b.is_walking_infantry(0));
+        let mover = b.ground_mover_facts(1, MOBILITY_LAND);
+        b.agents[0].motion.from_x = 4;
+        b.agents[0].motion.from_y = 3;
+        b.agents[0].move_cooldown = 1;
+        assert!(b.near_corridor_object((4, 2), &mover));
+        assert!(b.near_corridor_object((4, 4), &mover));
+        assert!(!b.near_corridor_object((4, 5), &mover));
+        b.agents[0].move_cooldown = 0;
+        assert!(!b.near_corridor_object((4, 2), &mover));
+        assert!(!b.near_corridor_object((4, 4), &mover));
+        assert!(b.near_corridor_object((4, 5), &mover));
+    }
+}

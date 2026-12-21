@@ -25,9 +25,6 @@ pub(super) fn draw_charges(
         if unit.hp <= 0 || !unit_in_view(unit, pose.x, pose.y, art) {
             continue;
         }
-        let size = (unit.kind == KIND_BASE)
-            .then(|| session.structure_size(unit.id))
-            .flatten();
         art.paint_charge(
             c,
             lib,
@@ -36,7 +33,7 @@ pub(super) fn draw_charges(
             session.charge_duration(),
             left,
             (pose.x, pose.y),
-            size,
+            unit.kind == KIND_BASE,
         );
     }
 }

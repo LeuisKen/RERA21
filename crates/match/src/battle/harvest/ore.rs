@@ -1,8 +1,8 @@
 //! Map ore stockpile, gem tagging, growth pulses, and multi-resource pricing.
 //!
 //! JSON start cells store legacy credit/unit amounts. Map overlays store gather
-//! *actions* as `overlay_data + 1` with per-cell prices. Growth mirrors
-//! TiberiumGrowthTrait: every 300 ticks, one neighbor stacks or sprouts.
+//! *actions* as `overlay_data + 1` with per-cell prices. Native maps bind
+//! species and surfaces. Unbound scenarios retain their simple growth pulse.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -34,9 +34,10 @@ pub(super) struct OreField {
     pub depleted: BTreeSet<(i32, i32)>,
     /// Per-portion credit price for map-bound overlays only.
     pub map_prices: BTreeMap<(i32, i32), u32>,
-    /// Dirty map-ore draw updates `(x, y, Some(data)|None)`.
-    pub dirty: Vec<(i32, i32, Option<u8>)>,
+    /// Dirty map-ore draw updates `(x, y, variant, Some(data)|None)`.
+    pub dirty: Vec<(i32, i32, Option<u8>, Option<u8>)>,
     /// Campaign / map growth gates (actions 85/86 rewrite these).
+    pub minerals: Option<Box<super::minerals::Field>>,
     pub tiberium_growth: bool,
     pub vein_growth: bool,
     /// Last tick a growth pulse ran (dedupe same-tick double calls).
@@ -65,13 +66,17 @@ impl OreField {
 
     /// Tag gem cells that currently hold stock; others are ignored.
     pub(super) fn with_gems(mut self, cells: &[[i32; 2]]) -> Self {
+        self.mark_gems(cells);
+        self
+    }
+
+    pub(super) fn mark_gems(&mut self, cells: &[[i32; 2]]) {
         for cell in cells {
             let key = (cell[0], cell[1]);
             if self.ore.get(&key).copied().unwrap_or(0) > 0 {
                 self.gems.insert(key);
             }
         }
-        self
     }
 
     pub(super) fn set_growth_flags(&mut self, tiberium: bool, vein: bool) {
@@ -113,7 +118,7 @@ impl OreField {
         self.map_prices.remove(&key);
         self.gems.remove(&key);
         self.depleted.insert(key);
-        self.dirty.push((x, y, None));
+        self.dirty.push((x, y, self.variant((x, y)), None));
     }
 
     fn upsert_map_cell(&mut self, x: i32, y: i32, data: i32, price: i32, emit_dirty: bool) {
@@ -125,7 +130,7 @@ impl OreField {
             self.gems.remove(&key);
             self.depleted.insert(key);
             if emit_dirty {
-                self.dirty.push((x, y, None));
+                self.dirty.push((x, y, self.variant((x, y)), None));
             }
             return;
         }
@@ -134,12 +139,12 @@ impl OreField {
         self.depleted.remove(&key);
         if emit_dirty {
             let frame = u8::try_from(data.max(0) as u32).unwrap_or(u8::MAX);
-            self.dirty.push((x, y, Some(frame)));
+            self.dirty.push((x, y, self.variant((x, y)), Some(frame)));
         }
     }
 
     pub(super) fn drain_updates(&mut self, mut apply: impl FnMut(i32, i32, Option<u8>)) {
-        for (x, y, frame) in self.dirty.drain(..) {
+        for (x, y, _, frame) in self.dirty.drain(..) {
             apply(x, y, frame);
         }
     }
@@ -170,9 +175,72 @@ impl OreField {
         self.ore.get(&pos).copied().unwrap_or(0)
     }
 
+    /// Search populated columns from the center out. A closer eligible ring
+    /// narrows both axes, so a sparse patch never requires a whole-field scan.
+    pub(super) fn scan(
+        &self,
+        (x, y): (i32, i32),
+        radius: u16,
+        exclude: Option<(i32, i32)>,
+        mut accessible: impl FnMut(i32, i32) -> bool,
+    ) -> Option<(i32, i32)> {
+        use std::cmp::Reverse;
+
+        if exclude != Some((x, y)) && self.stock((x, y)) > 0 {
+            return Some((x, y));
+        }
+        let mut limit = i32::from(radius) - 1;
+        if limit < 1 || self.ore.is_empty() {
+            return None;
+        }
+        let mut best = None;
+        for offset in 0..=limit {
+            if offset > limit {
+                break;
+            }
+            for dx in [-offset, offset] {
+                let Some(col) = x.checked_add(dx) else { continue };
+                let bottom = (col, y.saturating_sub(limit));
+                let top = (col, y.saturating_add(limit));
+                for (&pos, &amount) in self.ore.range(bottom..=top) {
+                    let dy = pos.1 - y;
+                    let ring = offset.max(dy.abs());
+                    if ring > limit || amount <= 0 || Some(pos) == exclude {
+                        continue;
+                    }
+
+                    // Each ring visits top, bottom, left, right at each offset.
+                    // A corner belongs to two edges: take its first visit.
+                    let horizontal = (dx, if dy < 0 { 0 } else { 1 });
+                    let vertical = (dy, if dx < 0 { 2 } else { 3 });
+                    let order = if offset < ring {
+                        horizontal
+                    } else if dy.abs() < ring {
+                        vertical
+                    } else {
+                        horizontal.min(vertical)
+                    };
+                    // Overlay stock counts actions. Unpriced stock is already
+                    // denominated in credits.
+                    let price = self.map_prices.get(&pos).copied().unwrap_or(1);
+                    let value = u64::from(price) * amount as u64;
+                    let rank = (ring, Reverse(value), order);
+                    if best.is_none_or(|(previous, _)| rank < previous) && accessible(col, pos.1) {
+                        best = Some((rank, pos));
+                        limit = ring;
+                    }
+                }
+                if offset == 0 {
+                    break;
+                }
+            }
+        }
+        best.map(|(_, pos)| pos)
+    }
+
     /// Consume one map-bound gather action. Returns `(loaded_portion, left_actions)`.
     /// `loaded` is false on the final clear tick (actions was 1).
-    pub(super) fn take_map_action(&mut self, pos: (i32, i32)) -> Option<(bool, i32)> {
+    pub(super) fn take_map_action(&mut self, battle: &mut Battle, pos: (i32, i32)) -> Option<(bool, i32)> {
         let actions = self.stock(pos);
         if actions <= 0 {
             return None;
@@ -184,11 +252,14 @@ impl OreField {
             self.depleted.insert(pos);
             self.map_prices.remove(&pos);
             self.gems.remove(&pos);
-            self.dirty.push((pos.0, pos.1, None));
+            self.dirty.push((pos.0, pos.1, self.variant(pos), None));
         } else {
             self.ore.insert(pos, left);
             let frame = u8::try_from(left - 1).unwrap_or(u8::MAX);
-            self.dirty.push((pos.0, pos.1, Some(frame)));
+            self.dirty.push((pos.0, pos.1, self.variant(pos), Some(frame)));
+        }
+        if left == 0 {
+            self.reseed_neighbors(battle, pos);
         }
         Some((load, left))
     }
@@ -264,7 +335,7 @@ impl OreField {
                     self.depleted.remove(&key);
                     if self.map_prices.contains_key(&key) {
                         let frame = u8::try_from(next - 1).unwrap_or(u8::MAX);
-                        self.dirty.push((nx, ny, Some(frame)));
+                        self.dirty.push((nx, ny, None, Some(frame)));
                     }
                     return true;
                 }
@@ -282,7 +353,7 @@ impl OreField {
             }
             if let Some(price) = self.map_prices.get(&(x, y)).copied() {
                 self.map_prices.insert(key, price);
-                self.dirty.push((nx, ny, Some(0)));
+                self.dirty.push((nx, ny, None, Some(0)));
             }
             return true;
         }

@@ -112,6 +112,26 @@ impl Battle {
             .checked_sub(phase as u32)
     }
 
+    /// Clock of the active head when it is not replaced by a windup. The
+    /// timestamp lives with the unit even after its ordered visit is detached.
+    pub fn prism_rotation_elapsed(&self, id: u32) -> Option<u32> {
+        let rule = self.abilities.prism_support?;
+        let i = self.index_of(id)?;
+        let unit = &self.units[i];
+        let row = self.abilities.rows.get(i)?;
+        if !rule.animated_fire || unit.kind != KIND_BASE || unit.hp <= 0
+            || row.type_key != rule.type_key || self.building_up(i)
+            || self.prism_charge_elapsed(id).is_some()
+        {
+            return None;
+        }
+        let mut start = row.active_since;
+        if let Some((placed, duration)) = self.agents[i].buildup {
+            start = start.max(placed.saturating_add(duration).saturating_add(1));
+        }
+        Some(self.tick.saturating_sub(start))
+    }
+
     fn can_support_prism(&self, i: usize, side: u8, rule: PrismSupport) -> bool {
         let other = self.units[i];
         other.kind == KIND_BASE
@@ -235,11 +255,11 @@ impl Battle {
         heads.retain_mut(|head| {
             if head.charging && self.prism_charge_elapsed(head.tower).is_none() {
                 self.retire_animation(head.animation);
-                if self.index_of(head.tower).is_none_or(|i| self.units[i].hp <= 0) {
-                    return false;
-                }
+                let Some(i) = self.index_of(head.tower).filter(|&i| self.units[i].hp > 0)
+                else { return false };
                 // The restored head follows the shot. It can receive the
                 // skipped visit of another tower's retiring charge sequence.
+                self.abilities.rows[i].active_since = self.tick;
                 head.animation = self.admit_animation(u32::MAX);
                 head.charging = false;
             }
@@ -554,6 +574,74 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn heads_restart_individually_and_keep_phase_after_detachment() {
+        let mut b = setup_towers();
+        b.set_campaign(true);
+        let rule = b.abilities.prism_support.as_mut().unwrap();
+        rule.animated_fire = true;
+        rule.fire_up = 28;
+        for tick in 0u32..=40 {
+            if tick != 0 {
+                b.tick();
+            }
+            for (id, start) in [(2, 1), (3, 2), (1, 3)] {
+                let restored = start + 27;
+                let charging = (start..restored).contains(&tick);
+                let age = if tick < start { tick.saturating_sub(1) } else { tick.saturating_sub(restored) };
+                assert_eq!(b.prism_rotation_elapsed(id), (!charging).then_some(age), "tower {id} tick {tick}");
+                assert_eq!(b.prism_charge_elapsed(id), charging.then(|| tick - start), "tower {id} tick {tick}");
+            }
+        }
+        assert!(b.abilities.prism_heads.is_empty());
+    }
+
+    #[test]
+    fn first_visit_after_construction_and_rebinding_preserve_local_time() {
+        let mut b = setup_towers();
+        b.set_campaign(true);
+        b.units[3].hp = 0;
+        b.abilities.prism_support.as_mut().unwrap().animated_fire = true;
+        assert!(b.begin_buildup(2, 3));
+        for tick in 0u32..=12 {
+            if tick != 0 {
+                b.tick();
+            }
+            if tick == 7 {
+                assert!(b.configure_abilities(2, UnitAbilityBind { type_key: 7, ..Default::default() }));
+            }
+            assert_eq!(b.prism_rotation_elapsed(1), Some(tick.saturating_sub(1)));
+            assert_eq!(b.prism_rotation_elapsed(2), tick.checked_sub(4));
+        }
+        assert!(b.begin_buildup(2, 1));
+        b.tick();
+        assert_eq!(b.prism_rotation_elapsed(2), None);
+        b.tick();
+        assert_eq!(b.prism_rotation_elapsed(2), Some(0));
+        assert_eq!(b.prism_rotation_elapsed(1), Some(13));
+    }
+
+    #[test]
+    fn interrupted_charge_releases_the_head_before_winding_up_again() {
+        let mut b = setup_towers();
+        let rule = b.abilities.prism_support.as_mut().unwrap();
+        rule.animated_fire = true;
+        rule.fire_up = 28;
+        rule.max = 0;
+        b.tick();
+        b.tick();
+        assert_eq!(b.prism_charge_elapsed(1), Some(1));
+        assert!(b.set_building_turned_on(1, false));
+        b.tick();
+        assert_eq!(b.prism_charge_elapsed(1), None);
+        assert_eq!(b.prism_rotation_elapsed(1), Some(0));
+        assert!(b.set_building_turned_on(1, true));
+        b.attack(&[1], 4);
+        b.tick();
+        assert_eq!(b.prism_charge_elapsed(1), Some(0));
+        assert_eq!(b.prism_rotation_elapsed(1), None);
     }
 
     #[test]

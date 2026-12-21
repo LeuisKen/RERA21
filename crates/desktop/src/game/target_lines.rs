@@ -31,6 +31,7 @@ pub(super) struct DrawView<'a> {
     pub(super) session: &'a BattleSession,
     pub(super) tick: u32,
     pub(super) match_over: bool,
+    pub(super) show_action_lines: bool,
 }
 
 /// A tick alone cannot distinguish two orders in the same simulation step.
@@ -46,6 +47,9 @@ pub(super) struct MoveStamp {
 struct PendingMove {
     stamp: MoveStamp,
     previous: Option<OrderTarget>,
+    // A move releases the previous reservation before its final paint.
+    // Keep its world cell, but still require the target's visible pose.
+    previous_berth: Option<(i32, i32)>,
     previous_trail: Option<(i32, i32)>,
     previous_unpainted: Option<MoveStamp>,
 }
@@ -98,11 +102,17 @@ impl TargetLines {
                 | Request::Scatter { .. }
                 | Request::Deploy { .. }
                 | Request::DeploySelected { .. }
+                | Request::Gather { .. }
+                | Request::Dock { .. }
                 | Request::Board { .. }
                 | Request::Unload { .. }
                 | Request::Capture { .. }
+                | Request::Infiltrate { .. }
+                | Request::EnterFacility { .. }
                 | Request::PlantCharge { .. }
+                | Request::DisarmCharge { .. }
                 | Request::EngineerRepair { .. }
+                | Request::RepairTarget { .. }
                 | Request::Demolish { .. }
                 | Request::Garrison { .. }
         ) {
@@ -128,11 +138,19 @@ impl TargetLines {
             let old = pending
                 .filter(|p| p.stamp.tick == tick)
                 .map(|p| PendingMove { stamp, ..p })
-                .unwrap_or_else(|| PendingMove {
-                    stamp,
-                    previous: active.then(|| session.player_order_target(id)).flatten(),
-                    previous_trail: prior.map(|m| m.cell),
-                    previous_unpainted: pending.map(|p| p.stamp),
+                .unwrap_or_else(|| {
+                    let previous = active.then(|| session.player_order_target(id)).flatten();
+                    let previous_berth = match previous {
+                        Some(OrderTarget::Approach { target }) => session.approach_destination(id, target),
+                        _ => None,
+                    };
+                    PendingMove {
+                        stamp,
+                        previous,
+                        previous_berth,
+                        previous_trail: prior.map(|m| m.cell),
+                        previous_unpainted: pending.map(|p| p.stamp),
+                    }
                 });
             self.before_move.push((id, old));
         }
@@ -205,6 +223,9 @@ impl TargetLines {
             prune_confirmed(&mut self.confirmed, &self.id_scratch, view.units, view.tick);
         }
 
+        if !view.show_action_lines {
+            return false;
+        }
         let mut new_move = false;
         for &id in selected {
             let confirmation = self.confirmed.binary_search_by_key(&id, |m| m.id).ok();
@@ -229,19 +250,38 @@ impl TargetLines {
                 // Selection / unit no longer posed → drop immediately.
                 continue;
             };
+            let cell_screen = |x, y| {
+                let lift = view.session.deck_elevation(id, x, y);
+                world_to_screen(view.cam, view.land.world_lifted(x, y, lift))
+            };
             let (x1, y1, color) = match order {
                 OrderTarget::Move { x, y } => {
-                    let lift = view.session.deck_elevation(id, x, y);
-                    let world = view.land.world_lifted(x, y, lift);
-                    let (sx, sy) = world_to_screen(view.cam, world);
+                    let (sx, sy) = cell_screen(x, y);
                     (sx, sy, MOVE_COLOR)
                 }
-                OrderTarget::Attack { target } => {
-                    let Some((tx, ty)) = pose_xy(view.poses, target) else {
-                        // Shrouded / missing / dead target pose → drop immediately.
+                OrderTarget::Approach { target } | OrderTarget::Attack { target }
+                | OrderTarget::Repair { target } => {
+                    let Some(pose) = crate::input::pose_by_id(view.poses, target) else {
                         continue;
                     };
-                    (tx, ty, ATTACK_COLOR)
+                    let berth = match (order, prior) {
+                        (OrderTarget::Approach { .. }, Some(p)) => p.previous_berth,
+                        (OrderTarget::Approach { .. }, None) => view.session.approach_destination(id, target),
+                        _ => None,
+                    };
+                    let (tx, ty) = if let Some((x, y)) = berth {
+                        cell_screen(x, y)
+                    } else if let Some((w, h)) = view.session.structure_size(target) {
+                        crate::input::building_art_center(pose, w, h)
+                    } else {
+                        (pose.x, pose.y)
+                    };
+                    let color = if matches!(order, OrderTarget::Attack { .. } | OrderTarget::Repair { .. }) {
+                        ATTACK_COLOR
+                    } else {
+                        MOVE_COLOR
+                    };
+                    (tx, ty, color)
                 }
             };
             let painted = paint_segment(c, x0, y0, x1, y1, color);
@@ -624,6 +664,7 @@ mod tests {
                 facing: 0,
                 frame: 0,
                 flash_q8: 0,
+                cell_offset: (0, 0),
                 shadow_drop: 0,
                 idle_ticks: 0,
                 occupied: false,
@@ -640,6 +681,7 @@ mod tests {
                     session: &self.session,
                     tick,
                     match_over: false,
+                    show_action_lines: true,
                 },
                 selected,
                 |stamp| self.painted = Some(stamp),
@@ -935,6 +977,7 @@ mod tests {
                 facing: 0,
                 frame: 0,
                 flash_q8: 0,
+                cell_offset: (0, 0),
                 shadow_drop: 0,
                 idle_ticks: 0,
                 occupied: false,
@@ -946,6 +989,7 @@ mod tests {
                 facing: 0,
                 frame: 0,
                 flash_q8: 0,
+                cell_offset: (0, 0),
                 shadow_drop: 0,
                 idle_ticks: 0,
                 occupied: false,
@@ -957,6 +1001,7 @@ mod tests {
                 facing: 0,
                 frame: 0,
                 flash_q8: 0,
+                cell_offset: (0, 0),
                 shadow_drop: 0,
                 idle_ticks: 0,
                 occupied: false,

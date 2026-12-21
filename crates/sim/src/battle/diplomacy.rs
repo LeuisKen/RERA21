@@ -1,5 +1,5 @@
 //! Skirmish seat / team tables plus campaign dynamic ally / anger / preferred targets.
-//! Fixed-size O(1) side lookups; no per-unit diplomacy storage.
+//! Team lookups use the seat table. Named mission houses also have directed ties.
 
 use super::{
     Battle, KIND_BASE, KIND_INFANTRY, KIND_TANK, Order, SIDE_ALLY, SIDE_ENEMY, SIDE_NEUTRAL,
@@ -41,6 +41,9 @@ pub(super) struct Diplomacy {
     eliminated: [bool; SKIRMISH_SIDE_SLOTS],
     /// Unordered campaign ally pairs `(lo, hi)` with `lo <= hi`.
     allies: BTreeSet<(u8, u8)>,
+    /// Unlike player-relative sides, several distinct houses can share a team.
+    house_links: BTreeSet<(u32, u32)>,
+    player_house: Option<u32>,
     /// Per-side anger / preferred enemy (`NO_ANGER` = none). MakeEnemy sets; MakeAlly clears.
     anger: [u8; SKIRMISH_SIDE_SLOTS],
     /// PreferredTarget quarry type per side (`0` → treat as [`PREFERRED_ANYTHING`]).
@@ -64,6 +67,8 @@ impl Default for Diplomacy {
             team: [0; SKIRMISH_SIDE_SLOTS],
             eliminated: [false; SKIRMISH_SIDE_SLOTS],
             allies: BTreeSet::new(),
+            house_links: BTreeSet::new(),
+            player_house: None,
             anger: [NO_ANGER; SKIRMISH_SIDE_SLOTS],
             preferred_target: [0; SKIRMISH_SIDE_SLOTS],
             pref_cell_x: [0; SKIRMISH_SIDE_SLOTS],
@@ -260,6 +265,62 @@ fn preferred_kind_ok(preferred: i32, kind: u8) -> bool {
 }
 
 impl Battle {
+    /// Seed the actual directed declarations independently of the tactical sides.
+    pub fn configure_mission_houses(
+        &mut self,
+        player: Option<u32>,
+        links: impl IntoIterator<Item = (u32, u32)>,
+    ) {
+        self.diplomacy.player_house = player;
+        self.diplomacy.house_links = links.into_iter().collect();
+    }
+
+    /// Explicit diplomatic changes affect the two named houses only.
+    pub fn set_house_alliance(&mut self, a: u32, b: u32, form: bool) {
+        for edge in [(a, b), (b, a)] {
+            if form {
+                self.diplomacy.house_links.insert(edge);
+            } else {
+                self.diplomacy.house_links.remove(&edge);
+            }
+        }
+    }
+
+    pub fn assign_mission_house(&mut self, id: u32, slot: u32) {
+        if let Some(i) = self.index_of(id) {
+            self.agents[i].house = Some((slot, self.units[i].side));
+        } else {
+            self.assign_cargo_house(id, slot);
+        }
+    }
+
+    /// Current campaign owner, including control transfers since placement.
+    pub fn mission_house(&self, id: u32) -> Option<u32> {
+        self.controlling_house(self.index_of(id)?)
+    }
+
+    fn controlling_house(&self, i: usize) -> Option<u32> {
+        let side = self.units[i].side;
+        match self.agents[i].house {
+            Some((slot, bound)) if bound == side => Some(slot),
+            _ if side == SIDE_PLAYER => self.diplomacy.player_house,
+            _ => None,
+        }
+    }
+
+    /// Both participants must accept the other. A tactical ally side alone
+    /// does not imply consent from every house represented by that side.
+    pub(super) fn mutual_order_partners(&self, i: usize, j: usize) -> bool {
+        if self.campaign
+            && let (Some(a), Some(b)) = (self.controlling_house(i), self.controlling_house(j))
+        {
+            let links = &self.diplomacy.house_links;
+            return a == b || (links.contains(&(a, b)) && links.contains(&(b, a)));
+        }
+        let (a, b) = (self.units[i].side, self.units[j].side);
+        self.orders_allied(a, b) && self.orders_allied(b, a)
+    }
+
     /// Register skirmish seats `(side, team)` once at tick 0 (non-campaign).
     ///
     /// Requires exactly one side `0`, unique valid sides, at least one non-player
@@ -513,6 +574,9 @@ impl Battle {
         y: i32,
         attacker: Option<usize>,
     ) -> Option<u32> {
+        if attacker.is_some_and(|ui| self.units.get(ui).is_none_or(|u| u.in_parasite_limbo())) {
+            return None;
+        }
         let anger = self.diplomacy.anger_of(from_side);
         let preferred = self.diplomacy.preferred_target_of(from_side);
         let mut best: Option<(i32, i32, u32)> = None; // (anger_rank, dist, id)
@@ -589,6 +653,26 @@ mod tests {
 
     fn open(w: i32, h: i32) -> Vec<bool> {
         vec![false; (w * h) as usize]
+    }
+
+    #[test]
+    fn mission_house_follows_current_controller_and_same_side_reassignment() {
+        let mut b = Battle::new(3, 1, vec![u(1, SIDE_NEUTRAL, 0, 0), u(2, SIDE_NEUTRAL, 1, 0)], open(3, 1));
+        assert_eq!(b.mission_house(1), None);
+        b.set_campaign(true);
+        b.configure_mission_houses(Some(4), []);
+        b.assign_mission_house(1, 5);
+        b.assign_mission_house(2, 7);
+        assert_eq!((b.mission_house(1), b.mission_house(2)), (Some(5), Some(7)));
+        b.units[0].side = SIDE_PLAYER;
+        assert_eq!(b.mission_house(1), Some(4));
+        b.units[0].side = SIDE_ENEMY;
+        assert_eq!(b.mission_house(1), None);
+        b.assign_mission_house(1, 9);
+        assert_eq!(b.mission_house(1), Some(9));
+        b.assign_mission_house(1, 10);
+        assert_eq!(b.mission_house(1), Some(10));
+        assert_eq!(b.mission_house(2), Some(7));
     }
 
     #[test]

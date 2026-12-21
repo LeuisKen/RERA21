@@ -976,7 +976,6 @@ mod tests {
                 bounds: Vec::new(),
                 bytes: Vec::new(),
                 palette: Palette::parse(&[0; 768]).unwrap(),
-                team: None,
                 first: 0,
                 rate: 900,
                 opacity: Some(255),

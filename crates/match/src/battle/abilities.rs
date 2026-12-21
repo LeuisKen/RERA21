@@ -109,6 +109,8 @@ impl SessionAbilities {
             session.ingest_rules(rules);
             battle.set_rotor_hunt_ticks(rules.general.hunt_ticks);
             battle.set_infantry_attack_ticks(rules.general.attack_ticks);
+            battle.set_sabotage_ticks(rules.general.sabotage_ticks);
+            battle.set_ingress_ticks(rules.general.capture_ticks, rules.general.enter_ticks);
             let cfg = &rules.general.prism;
             let support = rules.get(&cfg.type_id).and_then(|tower| {
                 let secondary = tower.secondary.as_ref()?;
@@ -194,11 +196,20 @@ impl SessionAbilities {
         if !battle.configure_abilities(id, bind) {
             return false;
         }
-        if techno.kind == KIND_INFANTRY && techno.jumpjet.is_some() {
-            battle.configure_sentry_idle(id, rules.general.audio_visual.idle_period_q16);
+        if techno.kind == KIND_INFANTRY {
+            battle.configure_infantry_idle(
+                id,
+                rules.general.audio_visual.idle_period_q16,
+                profile.fraidycat,
+                type_id.eq_ignore_ascii_case("COW"),
+            );
         }
         if techno.turret.is_some() {
             battle.configure_turret_dwell(id, rules.general.guard_area_targeting_delay);
+        }
+        if techno.kind == KIND_BASE && (profile.unit_repair || profile.bunker) {
+            battle.configure_driveway(id, profile.impassable_rows,
+                profile.docking_offsets.first().copied().flatten(), rules.general.repair_visit_ticks);
         }
         if techno.kind == KIND_BASE && profile.helipad {
             battle.configure_airfield(id, techno.index, profile.unit_reload, &profile.docking_offsets);
@@ -565,8 +576,7 @@ impl SessionAbilities {
             let elite = battle
                 .veteran_level(id)
                 .is_some_and(|l| l == VeteranLevel::Elite);
-            self.push_gunner_modes(profile, elite);
-            let _ = battle.configure_gunner(id, &self.gunner_scratch);
+            self.bind_gunner_modes(battle, id, profile, elite);
         }
         // Rider IFV / open-transport fire (infantry + vehicles that board).
         if techno.kind == KIND_INFANTRY || techno.kind == KIND_TANK {
@@ -600,8 +610,13 @@ impl SessionAbilities {
         if !profile.gunner || profile.gunner_elite_modes.is_empty() {
             return;
         }
-        self.push_gunner_modes(profile, true);
-        let _ = battle.configure_gunner(id, &self.gunner_scratch);
+        self.bind_gunner_modes(battle, id, profile, true);
+    }
+
+    fn bind_gunner_modes(&mut self, battle: &mut Battle, id: u32, profile: &AbilityProfile, elite: bool) {
+        self.push_gunner_modes(profile, elite);
+        let aim = profile.gunner_table(elite).iter().map(|mode| (mode.guided, mode.omni, mode.turret_model));
+        let _ = battle.configure_gunner_aim(id, &self.gunner_scratch, aim);
     }
 
     fn push_gunner_modes(&mut self, profile: &AbilityProfile, elite: bool) {

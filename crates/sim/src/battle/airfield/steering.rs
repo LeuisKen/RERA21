@@ -1,9 +1,7 @@
 //! Fixed-wing movement keeps full headings between ticks. Only the rendered
 //! pose and the firing interface use counterclockwise display angles.
-use super::super::{
-    projectiles::{WAVE_SCALE, mount_bearing, phase_wave},
-    turret::DriveTurn,
-};
+use super::super::turret::DriveTurn;
+pub(in crate::battle) use super::super::motion::{bearing, displacement};
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Heading {
@@ -37,20 +35,6 @@ impl Heading {
     pub(super) fn advance(&mut self) {
         self.arc.advance();
     }
-}
-
-pub(in crate::battle) fn bearing(dx: i32, dy: i32) -> u16 {
-    mount_bearing(-i64::from(dy), i64::from(dx)) as u16
-}
-
-/// Quantize once, before projecting. Negative increments floor because
-/// coordinates are truncated after adding them to the map position.
-pub(in crate::battle) fn displacement(heading: u16, speed: i32) -> (i32, i32) {
-    let phase = (16_383 - i32::from(heading as i16)) * 16_384 / 65_534;
-    let index = ((phase / 2).rem_euclid(8192) + (phase & 1)).min(8191);
-    let (sin, cos) = phase_wave(index as usize);
-    let axis = |v: i64| (v * i64::from(speed)).div_euclid(WAVE_SCALE) as i32;
-    (axis(cos), axis(-sin))
 }
 
 /// Unsigned Q56. Preserve 53 significant bits at each speed change and

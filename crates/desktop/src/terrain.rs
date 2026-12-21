@@ -17,7 +17,7 @@ use rera21_assets::tmp::{Tile as TmpTile, Tmp};
 use std::collections::HashMap;
 
 const HALF_W: i32 = 30;
-const HALF_H: i32 = 15;
+pub(crate) const HALF_H: i32 = 15;
 const VIEW_W: i32 = 1112;
 const VIEW_H: i32 = 960;
 const ORIGIN_X: i32 = 556;
@@ -68,6 +68,7 @@ struct Art {
 struct Cell {
     bridge_column: bool,
     morphable: bool,
+    allow_tiberium: bool,
     rx: i32,
     ry: i32,
     dx: i32,
@@ -263,6 +264,7 @@ impl Terrain {
             let cell = Cell {
                 bridge_column: bridge_set.is_some_and(|b| b.first == set.first) && (7..=16).contains(&tile_number),
                 morphable: set.morphable,
+                allow_tiberium: set.allow_tiberium,
                 rx: tile.rx,
                 ry: tile.ry,
                 dx: tile.dx,
@@ -364,6 +366,10 @@ impl Terrain {
         [(x+1,y),(x,y+1),(x+1,y+1)].iter().any(|p| self.by_cell.get(p).is_some_and(|&i| self.cells[i].bridge_column))
     }
 
+    pub(crate) fn ramp_at(&self, x: i32, y: i32) -> u8 {
+        self.by_cell.get(&(x, y)).map_or(0, |&i| self.cells[i].ramp)
+    }
+
     pub(crate) fn ramps(&self) -> Vec<(i32,i32,u8)> {
         self.cells.iter().filter(|c| c.ramp != 0).map(|c| (c.rx,c.ry,c.ramp)).collect()
     }
@@ -463,6 +469,56 @@ impl Terrain {
             return SURFACE_VOID;
         };
         surface_of(self.cells[idx].terrain)
+    }
+
+    /// Static eligibility only. Moving units and building occupation are
+    /// resolved by the simulation when it attempts to spread.
+    pub(crate) fn mineral_surface(
+        &self,
+        width: i32,
+        height: i32,
+        rules: &rera21_assets::ini::Ini,
+        playable: &[bool],
+        terrain_objects: &[(i32, i32, u8)],
+    ) -> Vec<rera21_match::battle::MineralSurface> {
+        use rera21_match::battle::MineralSurface::{Blocked, Source, Spread};
+        let buildable = rera21_match::rules::buildable_terrain(|section| {
+            rules.get(section, "Buildable").is_some_and(|v| {
+                let v = v.trim();
+                v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
+            })
+        });
+        let index = |x: i32, y: i32| {
+            ((0..width).contains(&x) && (0..height).contains(&y))
+                .then(|| y as usize * width as usize + x as usize)
+        };
+        let mut surface = vec![Blocked; playable.len()];
+        for cell in &self.cells {
+            let Some(i) = index(cell.rx, cell.ry) else { continue };
+            surface[i] = if cell.ramp != 0 {
+                Blocked
+            } else if playable[i] && !cell.bridge_column && cell.allow_tiberium
+                && buildable[usize::from(cell.terrain)]
+            {
+                Spread
+            } else {
+                Source
+            };
+        }
+        for overlay in &self.map.overlays {
+            if rera21_match::battle::mineral_base_for_id(overlay.id).is_none()
+                && let Some(i) = index(overlay.rx, overlay.ry)
+                && matches!(surface[i], Spread)
+            {
+                surface[i] = Source;
+            }
+        }
+        for &(x, y, _) in terrain_objects {
+            if let Some(i) = index(x, y) {
+                surface[i] = Blocked;
+            }
+        }
+        surface
     }
 
     pub(crate) fn accepts_impact_mark(&self, x: i32, y: i32) -> bool {
@@ -1215,6 +1271,7 @@ pub(crate) fn test_terrain_with_map(
         out_cells.push(Cell {
             bridge_column: false,
             morphable: true,
+            allow_tiberium: false,
             rx,
             ry,
             dx,
@@ -1299,6 +1356,27 @@ mod tests {
         cells: Vec<(i32, i32, u8, u8)>,
     ) -> Terrain {
         test_terrain_with_map(width, height, local, cells)
+    }
+
+    #[test]
+    fn ore_spread_requires_both_land_and_tileset_and_respects_occupation() {
+        use rera21_match::battle::MineralSurface::{Blocked, Source, Spread};
+        let mut land = terrain_with_cells((41..50).map(|x| (x, 50, 0, 1)).collect());
+        for cell in &mut land.cells {
+            cell.allow_tiberium = cell.rx != 42;
+            if cell.rx == 43 { cell.ramp = 1; }
+            if cell.rx == 44 { cell.terrain = 9; }
+            if cell.rx == 45 { cell.bridge_column = true; }
+        }
+        land.map.overlays.push(rera21_assets::map::Overlay { rx: 46, ry: 50, id: 1, data: 0 });
+        land.map.overlays.push(rera21_assets::map::Overlay { rx: 49, ry: 50, id: 27, data: 3 });
+        let mut mask = vec![true; 100 * 100];
+        mask[5047] = false;
+        let rules = rera21_assets::ini::Ini::parse(b"[Clear]\nBuildable=yes\n").unwrap();
+        let cells = land.mineral_surface(100, 100, &rules, &mask, &[(48, 50, 1)]);
+        assert_eq!(cells[5040..5050], [
+            Blocked, Spread, Source, Blocked, Source, Source, Source, Source, Blocked, Spread,
+        ]);
     }
 
     #[test]
@@ -1458,6 +1536,7 @@ mod tests {
         let sets = vec![
             TileSet {
                 morphable: false,
+                allow_tiberium: false,
                 first: 0,
                 count: 4,
                 file: "clear".into(),
@@ -1465,6 +1544,7 @@ mod tests {
             },
             TileSet {
                 morphable: false,
+                allow_tiberium: false,
                 first: 4,
                 count: 2,
                 file: "water".into(),
@@ -1575,6 +1655,7 @@ mod tests {
         let cells = vec![Cell {
             bridge_column: false,
             morphable: false,
+            allow_tiberium: false,
             rx: 6,
             ry: 6,
             dx: 7,

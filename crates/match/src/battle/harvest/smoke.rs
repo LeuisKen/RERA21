@@ -1,0 +1,339 @@
+//! The refinery opens physical emitters, once per nonempty chimney offset.
+//! A smoke tick does not depend on the camera or on a renderer being present.
+use super::super::{BattleSession, MissionSections, RefinerySmoke, section_entry};
+use super::{Battle, Harvest};
+use rera21_sim::battle::smoke::{ONE, SmokeEmitter, SmokeProfile};
+
+#[derive(Debug)]
+struct Vent {
+    building: String,
+    offsets: Vec<[i32; 3]>,
+    image: String,
+    damaging: bool,
+    profile: SmokeProfile,
+}
+#[derive(Debug)]
+struct Outlet {
+    owner: u32,
+    cell: (i32, i32),
+    vent: usize,
+    emitter: SmokeEmitter,
+}
+#[derive(Default, Debug)]
+pub(super) struct Smoke {
+    vents: Vec<Vent>,
+    active: Vec<Outlet>,
+    next_serial: u32,
+}
+
+impl Smoke {
+    pub(super) fn open(&mut self, owner: u32, cell: (i32, i32), name: &str) {
+        let Some(index) = self
+            .vents
+            .iter()
+            .position(|v| v.building.eq_ignore_ascii_case(name))
+        else {
+            return;
+        };
+        let vent = &self.vents[index];
+        for &offset in &vent.offsets {
+            self.active.push(Outlet {
+                owner,
+                cell,
+                vent: index,
+                emitter: SmokeEmitter::new(offset, &vent.profile),
+            });
+        }
+    }
+
+    pub(super) fn step(&mut self, b: &mut Battle) {
+        self.active.retain_mut(|o| {
+            o.emitter
+                .step(b, &self.vents[o.vent].profile, &mut self.next_serial)
+        });
+    }
+    fn particles(&self) -> impl Iterator<Item = RefinerySmoke<'_>> {
+        self.active.iter().flat_map(|outlet| {
+            let vent = &self.vents[outlet.vent];
+            outlet
+                .emitter
+                .particles()
+                .iter()
+                .map(move |p| RefinerySmoke {
+                    owner: outlet.owner,
+                    cell: outlet.cell,
+                    offset: p.offset,
+                    image: &vent.image,
+                    damaging: vent.damaging,
+                    frame: p.frame,
+                    translucency: p.translucency,
+                })
+        })
+    }
+}
+
+impl BattleSession {
+    /// Includes particles from previous unloads until their own lifetime ends.
+    pub fn refinery_smoke(&self) -> impl Iterator<Item = RefinerySmoke<'_>> {
+        self.harvest.smoke.particles()
+    }
+}
+
+fn offset(value: &str) -> Option<[i32; 3]> {
+    let mut parts = value.split(',').map(|n| n.trim().parse::<i32>().ok());
+    let xyz = [parts.next()??, parts.next()??, parts.next()??];
+    (!matches!(xyz, [0, 0, 0] | [128, 128, 0])).then_some(xyz)
+}
+
+impl Harvest {
+    pub(crate) fn read_refinery_smoke(
+        &mut self,
+        map: Option<&MissionSections>,
+        rules: Option<&MissionSections>,
+    ) {
+        let get = |section: &str, key: &str| {
+            map.and_then(|m| section_entry(m, section, key))
+                .or_else(|| rules.and_then(|r| section_entry(r, section, key)))
+                .map(str::trim)
+        };
+        let number = |section: &str, key: &str, default: i32| {
+            get(section, key)
+                .and_then(|n| n.parse::<i32>().ok())
+                .unwrap_or(default)
+        };
+        let fixed = |section: &str, key: &str, default: i64| {
+            get(section, key)
+                .and_then(|n| n.parse::<f64>().ok())
+                .filter(|n| n.is_finite())
+                .map(|n| (n.clamp(-1_000_000., 1_000_000.) * ONE as f64).round() as i64)
+                .unwrap_or(default)
+        };
+        let compass = [
+            (0, -2),
+            (2, -2),
+            (2, 0),
+            (2, 2),
+            (0, 2),
+            (-2, 2),
+            (-2, 0),
+            (-2, -2),
+        ];
+        let (wx, wy) = compass
+            .get(number("General", "WindDirection", -1) as usize)
+            .copied()
+            .unwrap_or((0_i32, 0_i32));
+        for (name, entries) in map
+            .into_iter()
+            .chain(rules)
+            .flat_map(|sections| sections.iter())
+        {
+            if !entries
+                .iter()
+                .any(|(key, _)| key.eq_ignore_ascii_case("RefinerySmokeParticleSystem"))
+                || self
+                    .smoke
+                    .vents
+                    .iter()
+                    .any(|v| v.building.eq_ignore_ascii_case(name))
+            {
+                continue;
+            }
+            let Some(system) = get(name, "RefinerySmokeParticleSystem") else {
+                continue;
+            };
+            let Some(particle) = get(system, "HoldsWhat") else {
+                continue;
+            };
+            let smoke =
+                |id: &str| get(id, "BehavesLike").is_some_and(|s| s.eq_ignore_ascii_case("Smoke"));
+            if !smoke(system) || !smoke(particle) {
+                continue;
+            }
+            let offsets: Vec<_> = [
+                "RefinerySmokeOffsetOne",
+                "RefinerySmokeOffsetTwo",
+                "RefinerySmokeOffsetThree",
+                "RefinerySmokeOffsetFour",
+            ]
+            .into_iter()
+            .filter_map(|key| offset(get(name, key)?))
+            .collect();
+            if offsets.is_empty() {
+                continue;
+            }
+            let wind = number(particle, "WindEffect", 0);
+            let interval = number(system, "SpawnFrames", 0);
+            let max_ec = number(particle, "MaxEC", 0);
+            let lifetime = number(name, "RefinerySmokeFrames", 25);
+            if interval <= 0 || max_ec <= 0 || lifetime <= 0 {
+                continue;
+            }
+            let scalar = |key: &str| number(particle, key, 0).clamp(0, i32::from(u16::MAX)) as u16;
+            let profile = SmokeProfile {
+                lifetime: lifetime as u32,
+                interval: interval as u32,
+                radius: number(system, "SpawnRadius", 0).clamp(0, i32::from(u16::MAX)) as u16,
+                slowdown: fixed(system, "Slowdown", 0),
+                cutoff: fixed(system, "SpawnCutoff", i64::MAX),
+                fade: fixed(system, "SpawnTranslucencyCutoff", i64::MAX),
+                max_ec: scalar("MaxEC"),
+                translucency: scalar("Translucency").min(100) as u8,
+                velocity: fixed(particle, "Velocity", 0),
+                deceleration: fixed(particle, "Deacc", 0),
+                wind: [wx.saturating_mul(wind), wy.saturating_mul(wind)],
+                start: scalar("StartStateAI"),
+                end: scalar("EndStateAI"),
+                advance: scalar("StateAIAdvance"),
+                delete_at_end: get(particle, "DeleteOnStateLimit")
+                    .is_some_and(|s| crate::rules::parse_bool(s, false)),
+            };
+            self.smoke.vents.push(Vent {
+                building: name.clone(),
+                offsets,
+                image: get(particle, "Image").unwrap_or(particle).to_owned(),
+                damaging: number(particle, "Damage", 0) != 0,
+                profile,
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rera21_sim::battle::{KIND_BASE, SIDE_PLAYER, Unit};
+
+    #[test]
+    fn completed_empty_dump_opens_vents_once_and_smoke_survives_the_berth() {
+        let mut rules = crate::rules::Rules::new(&MissionSections::from([
+            (
+                "General".into(),
+                vec![("ChronoHarvTooFarDistance".into(), "12".into())],
+            ),
+            ("VehicleTypes".into(), vec![("0".into(), "CMIN".into())]),
+            ("BuildingTypes".into(), vec![("0".into(), "GAREFN".into())]),
+            (
+                "CMIN".into(),
+                vec![
+                    ("Strength".into(), "1000".into()),
+                    ("Teleporter".into(), "yes".into()),
+                    ("Harvester".into(), "yes".into()),
+                    ("Storage".into(), "20".into()),
+                ],
+            ),
+            (
+                "GAREFN".into(),
+                vec![
+                    ("Refinery".into(), "yes".into()),
+                    ("Strength".into(), "1000".into()),
+                ],
+            ),
+        ]));
+        let art = MissionSections::from([
+            (
+                "GAREFN".into(),
+                vec![
+                    ("RefinerySmokeOffsetOne".into(), "-92,-208,312".into()),
+                    ("RefinerySmokeOffsetTwo".into(), "-92,208,312".into()),
+                    ("RefinerySmokeOffsetThree".into(), "128,128,0".into()),
+                    ("RefinerySmokeOffsetFour".into(), "0,0,0".into()),
+                    ("RefinerySmokeFrames".into(), "1".into()),
+                    ("RefinerySmokeParticleSystem".into(), "Chimney".into()),
+                ],
+            ),
+            (
+                "Chimney".into(),
+                vec![
+                    ("BehavesLike".into(), "Smoke".into()),
+                    ("HoldsWhat".into(), "Wisp".into()),
+                    ("SpawnFrames".into(), "1".into()),
+                ],
+            ),
+            (
+                "Wisp".into(),
+                vec![
+                    ("BehavesLike".into(), "Smoke".into()),
+                    ("Image".into(), "Cloud".into()),
+                    ("Damage".into(), "1".into()),
+                    ("Translucency".into(), "50".into()),
+                    ("Velocity".into(), "9".into()),
+                    ("MaxEC".into(), "80".into()),
+                ],
+            ),
+        ]);
+        rules.general.enter_ticks = 4;
+        rules.general.unload_ticks = 7;
+        rules.general.harvester_dump_ticks = 3;
+        let mut s = BattleSession::new();
+        s.harvest.read_refinery_smoke(None, Some(&art));
+        let mut b = Battle::new(
+            16,
+            16,
+            vec![
+                Unit {
+                    id: 1,
+                    side: SIDE_PLAYER,
+                    x: 8,
+                    y: 3,
+                    hp: 100,
+                    kind: rera21_sim::battle::KIND_TANK,
+                },
+                Unit {
+                    id: 2,
+                    side: SIDE_PLAYER,
+                    x: 2,
+                    y: 2,
+                    hp: 800,
+                    kind: KIND_BASE,
+                },
+            ],
+            vec![false; 256],
+        );
+        b.set_economy(1000);
+        b.set_campaign(true);
+        assert!(b.configure_body_turn(1, 225));
+        assert!(b.seed_body_yaw(1, 64));
+        assert!(b.reserve_structure(2, 4, 3));
+        assert!(b.set_refinery_dock(2));
+        for (id, name) in [(1, "CMIN"), (2, "GAREFN")] {
+            s.unit_meta.insert(
+                id,
+                super::super::UnitMeta {
+                    type_id: Some(name.into()),
+                    max_hp: None,
+                    sight: None,
+                },
+            );
+        }
+        s.harvest
+            .bind_player_miners(&mut b, &rules, &s.unit_meta, &[]);
+        s.harvest
+            .dock_at(&mut b, &rules, &s.unit_meta, &[(1, 2)], 0);
+        for _ in 0..35 {
+            b.tick();
+            s.harvest.visit_missions(&mut b, &rules, &s.unit_meta);
+            s.harvest.tick(&mut b, &rules, &s.unit_meta);
+            if s.refinery_smoke().next().is_some() {
+                break;
+            }
+        }
+        let seen = s.refinery_smoke().collect::<Vec<_>>();
+        assert_eq!(seen.len(), 2);
+        assert!(seen.iter().all(|p| p.damaging));
+        assert_eq!(
+            (
+                seen[0].owner,
+                seen[0].cell,
+                seen[0].image,
+                seen[0].translucency
+            ),
+            (2, (2, 2), "Cloud", 50)
+        );
+        assert_eq!(seen[0].offset, [-92, -208, 322]);
+        assert_eq!(seen[1].offset, [-92, 208, 322]);
+        b.tick();
+        s.harvest.visit_missions(&mut b, &rules, &s.unit_meta);
+        assert_eq!(s.refinery_smoke().count(), 2);
+        assert!(s.refinery_smoke().all(|p| p.offset[2] > 322));
+    }
+}

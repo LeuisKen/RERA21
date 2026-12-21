@@ -1,0 +1,273 @@
+//! Ground infantry reserve a spot within the next cell, walk to it and only
+//! then reserve another. Arrival on the final stride also completes entry.
+
+use super::{Battle, KIND_INFANTRY, loco};
+use crate::map::OccupationBits;
+
+#[derive(Clone, Copy)]
+pub(in crate::battle) struct WalkLeg {
+    pub(in crate::battle) spot: u8,
+    dx: i32,
+    dy: i32,
+}
+
+/// Displacement to the reserved spot. The next update is sampled without
+/// changing the unit, so rendering and targeting see the same trajectory.
+#[derive(Clone, Copy, Debug, Default)]
+pub(in crate::battle) struct Walk {
+    dx: i16,
+    dy: i16,
+    pace: u16,
+}
+
+impl Walk {
+    pub(in crate::battle) fn advance(&mut self) {
+        if self.pace == 0 {
+            return;
+        }
+        let (x, y) = remaining(i32::from(self.dx), i32::from(self.dy), i32::from(self.pace));
+        self.dx = x as i16;
+        self.dy = y as i16;
+    }
+}
+
+/// Spot coordinates relative to the cell center, in leptons.
+fn offset(spot: u8) -> (i32, i32) {
+    match spot {
+        2 => (64, -64),
+        3 => (-64, 64),
+        4 => (64, 64),
+        _ => (0, 0),
+    }
+}
+
+impl Battle {
+    pub(in crate::battle) fn is_walking_infantry(&self, ui: usize) -> bool {
+        let agent = &self.agents[ui];
+        self.units[ui].kind == KIND_INFANTRY
+            && agent.mobility != crate::battle::MOBILITY_FLY
+            && agent.motion.walk.is_some()
+            && agent.motion.kind == loco::LocomotorKind::Foot as u8
+            && agent.motion.scale != 0
+            && agent.spec.is_some_and(|spec| spec.speed != 0)
+    }
+
+    pub(in crate::battle) fn walk_spot_offset(&self, ui: usize) -> (i32, i32) {
+        offset(self.unit_sub_cell(self.units[ui].id).unwrap_or(0))
+    }
+
+    pub(in crate::battle) fn walk_samples(&self, ui: usize) -> [(i16, i16); 2] {
+        let (x, y) = self.walk_spot_offset(ui);
+        let target = (x as i16, y as i16);
+        let a = &self.agents[ui];
+        let Some(mut walk) = a.motion.walk else {
+            return [target; 2];
+        };
+        if a.move_cooldown == 0 || walk.pace == 0 {
+            return [target; 2];
+        }
+        let current = (target.0 - walk.dx, target.1 - walk.dy);
+        walk.advance();
+        [current, (target.0 - walk.dx, target.1 - walk.dy)]
+    }
+
+    pub(in crate::battle) fn walking_leg(
+        &mut self,
+        ui: usize,
+        (x, y): (i32, i32),
+        on_bridge: bool,
+        boarding: bool,
+    ) -> Option<WalkLeg> {
+        let unit = self.units[ui];
+        let cell = self.cell_index(x, y)?;
+        let upper = on_bridge && self.high_deck_at(cell);
+        let previous = self.unit_sub_cell(unit.id).unwrap_or(0);
+        let (slots, mask) = if upper {
+            (self.deck_traffic.get(&cell).map(|d| &d.slots), None)
+        } else {
+            (
+                self.occ_subs.sub_slots(x, y),
+                self.terrain_object_mask(x, y),
+            )
+        };
+        // The carrier owns the cell. On the final stride the rider keeps
+        // its current offset, including a centered map placement. There is
+        // no new choice of a street quadrant when stepping into a vehicle.
+        if boarding && previous <= 1 {
+            if mask.is_some() || slots.is_some_and(|s| s.blocks(previous, unit.id)) {
+                return None;
+            }
+            return Some(WalkLeg {
+                spot: previous,
+                dx: (x - unit.x) * 256,
+                dy: (y - unit.y) * 256,
+            });
+        }
+        // A walker leaving the center chooses a starting quadrant once.
+        // The north corner is unavailable. Occupied spots are skipped in
+        // cyclic order. An established spot instead prefers its neighbors.
+        let order = match previous {
+            2 => [2, 4, 3],
+            3 => [3, 4, 2],
+            4 => [4, 2, 3],
+            _ => match self.scenario_rng.range(0..=3) {
+                2 => [3, 4, 2],
+                3 => [4, 2, 3],
+                _ => [2, 3, 4],
+            },
+        };
+        let spot = order.into_iter().find(|&s| {
+            mask.is_none_or(|m| !OccupationBits::test(s, m))
+                && slots.is_none_or(|slots| !slots.blocks(s, unit.id))
+        })?;
+        let (sx, sy) = offset(previous);
+        let (tx, ty) = offset(spot);
+        Some(WalkLeg {
+            spot,
+            dx: (x - unit.x) * 256 + tx - sx,
+            dy: (y - unit.y) * 256 + ty - sy,
+        })
+    }
+
+    pub(in crate::battle) fn commit_walk(
+        &mut self,
+        ui: usize,
+        leg: WalkLeg,
+        immediate: bool,
+    ) -> u16 {
+        let agent = &self.agents[ui];
+        let speed = agent.spec.map_or(0, |spec| spec.speed);
+        let veteran = self.veteran_speed_q16(self.units[ui].id);
+        let speed = Self::scale_u16_q16(speed, veteran);
+        let speed = if agent.motion.panic {
+            speed.saturating_mul(2)
+        } else {
+            speed
+        };
+        let scale = u64::from(agent.motion.scale);
+        // The surface class decides whether the walker can enter. Once a
+        // spot is reserved, the foot locomotor walks at unit speed, even
+        // when the unit uses amphibious terrain costs for path selection.
+        let pace = (u64::from(speed) * 256 / scale).clamp(1, u64::from(u16::MAX)) as i32;
+        let ticks = walk_ticks(leg.dx, leg.dy, pace);
+        let mut walk = Walk {
+            dx: leg.dx as i16,
+            dy: leg.dy as i16,
+            pace: pace as u16,
+        };
+        // An immediate process reserved this spot before the regular walk
+        // update. Spend that update on the stride, keeping its full duration.
+        if immediate {
+            walk.advance();
+        }
+        let remaining = ticks.saturating_sub(u16::from(immediate));
+        let m = &mut self.agents[ui].motion;
+        m.walk = Some(walk);
+        m.stride = ticks;
+        m.walk_arrival = self.tick.saturating_add(u32::from(remaining));
+        self.finish_cell_step(ui);
+        remaining
+    }
+}
+
+/// A step ends on the first update starting less than 17 leptons from its destination.
+const ARRIVAL: i32 = 17;
+
+fn remaining(dx: i32, dy: i32, pace: i32) -> (i32, i32) {
+    let square = dx * dx + dy * dy;
+    if square < ARRIVAL * ARRIVAL || i64::from(square) <= i64::from(pace).pow(2) {
+        return (0, 0);
+    }
+    if dx == 0 || dy == 0 {
+        return (dx - pace * dx.signum(), dy - pace * dy.signum());
+    }
+    // Quantize the bearing before projecting the step. The rounding of
+    // each update changes the next bearing, even on a long diagonal.
+    let (sx, sy) = super::displacement(super::bearing(dx, dy), pace);
+    let (x, y) = (dx - sx, dy - sy);
+    if x * x + y * y < square {
+        return (x, y);
+    }
+    // At the minimum pace both projected components can round to zero.
+    // Take one lepton on the dominant axis so the stride always converges.
+    if dx.abs() >= dy.abs() {
+        (dx - dx.signum(), dy)
+    } else {
+        (dx, dy - dy.signum())
+    }
+}
+
+fn walk_ticks(mut dx: i32, mut dy: i32, pace: i32) -> u16 {
+    let mut elapsed = 0;
+    loop {
+        if dx == 0 || dy == 0 {
+            let distance = dx.abs() + dy.abs();
+            let last = pace.max(ARRIVAL - 1);
+            return elapsed + 1 + (((distance - last).max(0) + pace - 1) / pace) as u16;
+        }
+        elapsed += 1;
+        (dx, dy) = remaining(dx, dy, pace);
+        if (dx, dy) == (0, 0) {
+            return elapsed;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quantized_heading_changes_during_a_stride() {
+        for (dx, dy, pace, sx, sy) in [
+            (320, 320, 10, 7, 6),
+            (313, 314, 10, 7, 7),
+            (200, 117, 10, 8, 4),
+            (92, 160, 10, 5, 8),
+            (-256, 256, 15, -11, 10),
+        ] {
+            assert_eq!(remaining(dx, dy, pace), (dx - sx, dy - sy));
+        }
+        for (dx, dy, ticks) in [
+            (320, 320, 46),
+            (320, 192, 40),
+            (192, 320, 40),
+            (-64, 320, 35),
+            (64, 320, 35),
+            (64, 192, 21),
+        ] {
+            assert_eq!(walk_ticks(dx, dy, 10), ticks);
+        }
+    }
+
+    #[test]
+    fn every_projected_step_makes_progress_until_real_arrival() {
+        for pace in [1, 2, 10, 15, 17, 32, 250, 65535] {
+            for dx in [-384, -17, -1, 1, 17, 384] {
+                for dy in [-384, -17, -1, 1, 17, 384] {
+                    let mut v = (dx, dy);
+                    let ticks = walk_ticks(dx, dy, pace);
+                    for _ in 0..ticks {
+                        let (x, y) = v;
+                        v = remaining(x, y, pace);
+                        assert!(v.0 * v.0 + v.1 * v.1 < x * x + y * y);
+                    }
+                    assert_eq!(v, (0, 0));
+                }
+            }
+        }
+        assert_eq!(remaining(16, 0, 1), (0, 0));
+        assert_eq!(remaining(17, 0, 1), (16, 0));
+    }
+
+    #[test]
+    fn center_to_corner_walks_include_the_actual_first_leg() {
+        assert_eq!(walk_ticks(-192, 192, 10), 27);
+        assert_eq!(walk_ticks(-320, 320, 10), 45);
+        assert_eq!(walk_ticks(-192, 320, 10), 38);
+        assert_eq!(walk_ticks(-192, 64, 10), 19);
+        assert_eq!(walk_ticks(-256, 0, 10), 25);
+        assert_eq!(walk_ticks(16, 0, 10), 1);
+        assert_eq!(walk_ticks(17, 0, 10), 2);
+    }
+}

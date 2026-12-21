@@ -21,6 +21,7 @@ pub(crate) struct FactoryLane {
 /// Sparse side tables filled once while building [`super::Rules`].
 pub(super) struct FactoryTables {
     pub lanes: BTreeMap<u16, FactoryLane>,
+    pub refinery_aprons: BTreeSet<u16>,
     pub barracks: BTreeMap<u16, super::BarracksDoor>,
     pub considered_aircraft: BTreeSet<u16>,
     /// Building `Techno.index` values with `BaseNormal=no` (default is yes).
@@ -33,6 +34,7 @@ pub(super) fn build_tables(
     by_id: &BTreeMap<String, Techno>,
 ) -> FactoryTables {
     let mut lanes = BTreeMap::new();
+    let mut refinery_aprons = BTreeSet::new();
     let mut barracks = BTreeMap::new();
     let mut considered_aircraft = BTreeSet::new();
     let mut non_base_normal = BTreeSet::new();
@@ -64,12 +66,18 @@ pub(super) fn build_tables(
                 barracks.insert(techno.index, super::BarracksDoor::Corner);
             }
         }
+        if techno.kind == 2 && techno.refinery
+            && parse_bool(lookup.value(&techno.id, "Bib").unwrap_or(""), false)
+        {
+            refinery_aprons.insert(techno.index);
+        }
         if let Some(lane) = parse_ground_factory_lane(lookup, techno) {
             lanes.insert(techno.index, lane);
         }
     }
     FactoryTables {
         lanes,
+        refinery_aprons,
         barracks,
         considered_aircraft,
         non_base_normal,

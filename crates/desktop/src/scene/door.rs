@@ -118,10 +118,11 @@ pub(super) fn plan_factory_door(
 
     let damaged = art.building_damaged(ctx.unit.hp, unit_hp_max(ctx.unit));
     let time = (ctx.tick, elapsed);
+    let owner = art.unit_owner(Some(ctx.session), ctx.unit);
     // Short-lived probe — borrow ends before maps are updated.
     // Either layer missing → Art returns None for both; fall back to body sprite.
     if art
-        .factory_door(lib, ctx.type_id, ctx.unit.side, damaged, time, false)
+        .factory_door(lib, ctx.type_id, owner, damaged, time, false)
         .is_none()
     {
         return;
@@ -185,9 +186,10 @@ pub(super) fn blit_factory_door_sandwich(
     let light = crate::lighting::FrameLight::new(ctx.session);
     let damaged = art.building_damaged(ctx.factory.hp, unit_hp_max(ctx.factory));
     let time = (ctx.tick, ctx.plan.elapsed);
+    let owner = art.unit_owner(ctx.session, ctx.factory);
 
     let Some((under, uox, uoy)) =
-        art.factory_door(lib, ctx.type_id, ctx.factory.side, damaged, time, false)
+        art.factory_door(lib, ctx.type_id, owner, damaged, time, false)
     else {
         return false;
     };
@@ -208,7 +210,7 @@ pub(super) fn blit_factory_door_sandwich(
                         lib,
                         vtype,
                         vehicle.kind,
-                        vehicle.side,
+                        art.unit_owner(ctx.session, vehicle),
                         FACTORY_EXIT_FACING,
                         vpose.frame,
                         turret_yaw,
@@ -223,7 +225,7 @@ pub(super) fn blit_factory_door_sandwich(
     }
 
     let Some((front, fox, foy)) =
-        art.factory_door(lib, ctx.type_id, ctx.factory.side, damaged, time, true)
+        art.factory_door(lib, ctx.type_id, owner, damaged, time, true)
     else {
         // Under already painted; contract says both-or-neither after probe, but if
         // front vanishes mid-frame leave under and treat as handled (no double body).
@@ -334,6 +336,7 @@ mod tests {
             facing: 0,
             frame: 2,
             flash_q8: 0,
+            cell_offset: (0, 0),
             shadow_drop: 0,
             idle_ticks: 0,
             occupied: false,
@@ -372,6 +375,7 @@ mod tests {
             facing: 0,
             frame: 2,
             flash_q8: 0,
+            cell_offset: (0, 0),
             shadow_drop: 0,
             idle_ticks: 0,
             occupied: false,

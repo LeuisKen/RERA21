@@ -1346,7 +1346,7 @@ impl Battle {
             // Baseline: attackTrait.currentTarget, else unitOrderTrait target /
             // first path node. Radius always tests that destination cell.
             let (tx, ty) = match self.agents[ti].order {
-                Order::Attack { target } | Order::Guard { target } => {
+                Order::Attack { target } | Order::Guard { target } | Order::Repair { target } => {
                     match self.index_of(target) {
                         Some(i) if self.units[i].hp > 0 => {
                             (self.units[i].x, self.units[i].y)
@@ -1355,7 +1355,7 @@ impl Battle {
                     }
                 }
                 Order::Move { x, y } => (x, y),
-                Order::Idle => continue,
+                Order::Idle | Order::Unfold { .. } => continue,
             };
             let Some(key) = SensorField::cell_key(tx, ty) else {
                 continue;

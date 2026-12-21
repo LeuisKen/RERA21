@@ -11,17 +11,23 @@ impl Battle {
     /// read from the same clock: at start `T` progress is `(0, n)`; at `T+n`
     /// still waiting; at `T+n+1` ready (`None`).
     pub fn begin_buildup(&mut self, id: u32, ticks: u32) -> bool {
+        self.set_buildup_window(id, (ticks != 0).then_some(ticks))
+    }
+
+    /// The first ready tick is exactly T + duration. A single occupied tick
+    /// is a valid window when construction starts in the current visit.
+    pub fn begin_buildup_for(&mut self, id: u32, duration: u32) -> bool {
+        self.set_buildup_window(id, duration.checked_sub(1))
+    }
+
+    fn set_buildup_window(&mut self, id: u32, last_waiting_tick: Option<u32>) -> bool {
         let Some(ui) = self.index_of(id) else {
             return false;
         };
         if self.units[ui].hp <= 0 || self.units[ui].kind != KIND_BASE {
             return false;
         }
-        if ticks == 0 {
-            self.agents[ui].buildup = None;
-            return true;
-        }
-        self.agents[ui].buildup = Some((self.tick, ticks));
+        self.agents[ui].buildup = last_waiting_tick.map(|ticks| (self.tick, ticks));
         true
     }
 

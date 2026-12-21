@@ -50,7 +50,7 @@ struct TypeBonus {
 /// Rules-bound facility admission / power marks (merged into sim [`Quarters`]).
 #[derive(Clone, Copy, Debug, Default)]
 struct FacilityMarks {
-    repairable: bool,
+    repairable: Option<bool>,
     too_big_to_fit_under_bridge: bool,
     spyable: bool,
     hospital: bool,
@@ -147,8 +147,6 @@ pub(super) struct Facilities {
     energy_buf: Vec<EnergyBonus>,
     /// Reused carrier → cargo heads (one passenger pass per economy tick).
     cargo_heads: BTreeMap<u32, CargoHeads>,
-    /// Reused unit-id scratch for Quarters sync (no per-tick alloc).
-    sync_ids: Vec<u32>,
     /// Watermark into `battle.building_pulses()` for infiltrate / recycle settle.
     pulse_cursor: usize,
     spy: SpyGlobals,
@@ -177,7 +175,6 @@ impl Default for Facilities {
             heal_targets: Vec::new(),
             energy_buf: Vec::new(),
             cargo_heads: BTreeMap::new(),
-            sync_ids: Vec::new(),
             pulse_cursor: 0,
             spy: SpyGlobals::default(),
             pending: InfiltrateEffects::default(),
@@ -513,32 +510,33 @@ impl Facilities {
         if !self.any_facility {
             return;
         }
-        self.sync_ids.clear();
-        for unit in battle.units() {
+        // Reuse adjacent type lookups only within this pass. Unit types and
+        // admission flags can change between ticks, including for reused ids.
+        let mut last = None;
+        for i in 0..battle.units().len() {
+            let unit = battle.units()[i];
             if unit.hp <= 0 {
                 continue;
             }
             let Some(tid) = meta.get(&unit.id).and_then(|m| m.type_id.as_deref()) else {
                 continue;
             };
-            if self.lookup_facility(tid).is_none() {
-                continue;
-            }
-            self.sync_ids.push(unit.id);
-        }
-        for n in 0..self.sync_ids.len() {
-            let id = self.sync_ids[n];
-            let Some(tid) = meta.get(&id).and_then(|m| m.type_id.as_deref()) else {
-                continue;
+            let marks = match last {
+                Some((key, marks)) if key == tid => marks,
+                _ => {
+                    let marks = self.lookup_facility(tid);
+                    last = Some((tid, marks));
+                    marks
+                }
             };
-            let Some(marks) = self.lookup_facility(tid) else {
-                continue;
-            };
-            let mut q = battle.quarters(id).unwrap_or_default();
+            let Some(marks) = marks else { continue };
+            let previous = battle.quarters(unit.id);
+            let mut q = previous.unwrap_or_default();
             apply_marks_to_quarters(&mut q, marks);
-            let _ = battle.configure_quarters(id, q);
+            if previous != Some(q) {
+                let _ = battle.configure_quarters(unit.id, q);
+            }
         }
-        self.sync_ids.clear();
     }
 
     fn settle_building_pulses(
@@ -1055,7 +1053,9 @@ fn ingest_mobile_list(
 }
 
 fn apply_marks_to_quarters(q: &mut Quarters, marks: FacilityMarks) {
-    q.repairable = marks.repairable;
+    if let Some(repairable) = marks.repairable {
+        q.repairable = repairable;
+    }
     q.too_big_to_fit_under_bridge = marks.too_big_to_fit_under_bridge;
     q.spyable = marks.spyable;
     q.hospital = marks.hospital;
@@ -1100,7 +1100,7 @@ fn parse_facility_marks_indexed(
     let mut saw_bunkerable = false;
     for (k, v) in entries {
         if eq_key(k, "Repairable") {
-            m.repairable = parse_bool(v, false);
+            m.repairable = Some(parse_bool(v, true));
             m.any = true;
         } else if eq_key(k, "TooBigToFitUnderBridge") {
             m.too_big_to_fit_under_bridge = parse_bool(v, false);
@@ -1150,6 +1150,13 @@ fn parse_facility_marks_indexed(
     if vehicle_bunkerable_default && !saw_bunkerable {
         m.bunkerable = true;
         m.any = true;
+    }
+    if m.bunkerable {
+        let value = |key| section_value_indexed(index, type_id_lower, key);
+        let weapon = value("Primary").or_else(|| value("Weapon1"));
+        m.bunkerable = value("Turret").is_some_and(|v| parse_bool(v, false))
+            && weapon.is_some_and(|v| !v.trim().is_empty() && !eq_key(v, "none"))
+            && !value("SpeedType").is_some_and(|v| eq_key(v, "Hover"));
     }
     // Mobile refund: Soylent when set, else Cost × RefundPercent.
     if with_refund {
@@ -2608,6 +2615,54 @@ mod tests {
         fac.bind_quarters(&mut b, &meta);
         assert!(b.quarters(1).unwrap().bridge_repair_hut);
         assert!(b.quarters(2).unwrap().too_big_to_fit_under_bridge);
+    }
+
+    #[test]
+    fn repeated_facility_types_keep_live_bindings_and_observe_changes() {
+        let mut battle = open_battle(
+            (1..=5)
+                .map(|id| Unit {
+                    id,
+                    side: SIDE_PLAYER,
+                    x: id as i32,
+                    y: 1,
+                    hp: 100,
+                    kind: KIND_BASE,
+                })
+                .collect(),
+        );
+        let mut meta = HashMap::new();
+        for (id, name) in [(1, "A"), (2, "A"), (3, "OTHER"), (4, "OTHER"), (5, "a")] {
+            insert_meta(&mut meta, id, name);
+        }
+        let mut fac = Facilities::new(None, &battle, &meta);
+        fac.any_facility = true;
+        fac.facilities.insert(
+            "a".into(),
+            FacilityMarks { hospital: true, ..Default::default() },
+        );
+        fac.facilities.insert("b".into(), FacilityMarks::default());
+        let live = Quarters {
+            claim_side: SIDE_ENEMY,
+            evac_at: Some(21),
+            capacity: 4,
+            ..Default::default()
+        };
+        assert!(battle.configure_quarters(2, live));
+        for _ in 0..2 {
+            fac.bind_quarters(&mut battle, &meta);
+            assert!(battle.quarters(1).unwrap().hospital);
+            assert!(battle.quarters(5).unwrap().hospital);
+            assert!(battle.quarters(3).is_none() && battle.quarters(4).is_none());
+            assert_eq!(battle.quarters(2), Some(Quarters { hospital: true, ..live }));
+        }
+        insert_meta(&mut meta, 2, "B");
+        insert_meta(&mut meta, 3, "B");
+        assert!(battle.configure_quarters(1, Quarters::default()));
+        fac.bind_quarters(&mut battle, &meta);
+        assert!(battle.quarters(1).unwrap().hospital);
+        assert_eq!(battle.quarters(2), Some(live));
+        assert_eq!(battle.quarters(3), Some(Quarters::default()));
     }
 
     #[test]

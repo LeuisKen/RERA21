@@ -1,4 +1,4 @@
-//! Vehicle destruction is a combat event, independent of the last hit.
+//! Vehicle and building destruction is a combat event, independent of the last hit.
 //! Keep the explosion and any thrown parts on the simulation timeline.
 use super::{Art, Canvas, Clip, CombatVisual, Image, Ini, Library, Terrain, flag_yes, paint};
 use crate::art::{KIND_VEHICLE, SpritePose, in_type_list};
@@ -160,7 +160,7 @@ fn debris_names(rules: &Ini, tid: &str) -> Vec<String> {
 
 impl Art {
     /// Build the simulation table without loading or filtering any artwork.
-    pub(crate) fn vehicle_loss_profile(
+    pub(crate) fn combat_loss_profile(
         rules: &Ini,
         art_ini: &Ini,
         tid: &str,
@@ -268,7 +268,7 @@ impl Art {
         Some(Part { body })
     }
 
-    fn vehicle_plan(&mut self, lib: &Library, tid: &str) -> Rc<Plan> {
+    fn loss_plan(&mut self, lib: &Library, tid: &str) -> Rc<Plan> {
         if let Some(plan) = self.effects.debris.plans.get(tid) {
             return Rc::clone(plan);
         }
@@ -294,18 +294,18 @@ impl Art {
         plan
     }
 
-    pub(super) fn vehicle_loss_prepared(
+    pub(super) fn combat_loss_prepared(
         &mut self,
         lib: &Library,
         event: CombatVisual,
         tid: &str,
         loss: &Loss,
     ) -> Option<Rc<Clip>> {
-        let plan = self.vehicle_plan(lib, tid);
-        self.queue_vehicle_loss(&plan, event, loss)
+        let plan = self.loss_plan(lib, tid);
+        self.queue_combat_loss(&plan, event, loss)
     }
 
-    fn queue_vehicle_loss(
+    fn queue_combat_loss(
         &mut self,
         plan: &Plan,
         event: CombatVisual,
@@ -400,9 +400,10 @@ impl Art {
                 Body::Voxel(name) => {
                     let pose = SpritePose {
                         kind: KIND_VEHICLE,
-                        side: e.side,
+                        owner: e.side.into(),
                         facing: 0,
                         frame: 0,
+                        turret_model: 0,
                         turret_yaw32: None,
                         chassis_yaw32: Some((sample.angle * 32 / SCALE) as u16),
                         panicked: false,
@@ -447,7 +448,6 @@ mod tests {
             name: name.to_owned(),
             bytes: Vec::new(),
             palette: Palette::parse(&[0; 768]).unwrap(),
-            team: None,
             first: 0,
             rate: 900,
             opacity: Some(255),
@@ -485,7 +485,7 @@ mod tests {
         )
         .unwrap();
         let art = Ini::parse(b"[Plate]\nMinZVel=25\nMaxXYVel=25\nRandomRate=220,600\n").unwrap();
-        let profile = |id| Art::vehicle_loss_profile(&rules, &art, id, None, |_| 0);
+        let profile = |id| Art::combat_loss_profile(&rules, &art, id, None, |_| 0);
         let hull = profile("Hull");
         assert_eq!(hull.explosions, 2);
         assert!(hull.force_last);
@@ -520,7 +520,7 @@ mod tests {
             first_piece_id: 31,
             ..Loss::default()
         };
-        let blast = art.queue_vehicle_loss(&plan, e, &loss).unwrap();
+        let blast = art.queue_combat_loss(&plan, e, &loss).unwrap();
         assert_eq!(blast.name, "Blast");
         assert_eq!(art.effects.debris.flying.len(), 1);
         for age in [0, 1, 1, 5] {
@@ -541,6 +541,36 @@ mod tests {
         }
         art.sync_fragments(|_| None);
         assert!(art.effects.debris.flying.is_empty());
+    }
+
+    #[test]
+    fn a_building_blast_uses_the_simulated_center_once_and_expires_on_its_clock() {
+        let mut art = Art::bare_beams_host();
+        art.enable_effect_report();
+        let e = CombatVisual {
+            footprint: (3, 2),
+            kind: CombatVisualKind::BuildingDeath,
+            ..event()
+        };
+        let land = test_terrain_with_map(16, 16, [0, 0, 16, 16], vec![(8, 8, 0, 13)]);
+        let mut canvas = Canvas::new();
+        art.effects.vehicle_blasts.push(super::super::Playing {
+            event: e,
+            clip: marker("Blast"),
+            origin: Some([9 * 256, 8 * 256 + 128, 0]),
+            animation_id: 8,
+            animation_age: 0,
+        });
+        for _ in 0..2 {
+            art.reset_effect_report();
+            art.sync_impact_clocks(|id| (id == 8).then_some(0));
+            art.paint_combat(&mut canvas, &land, (0, 0), e.tick, Default::default());
+            assert_eq!(art.effect_report(), [(41, "Blast", 0, 571, 742)]);
+        }
+        art.sync_impact_clocks(|_| None);
+        art.reset_effect_report();
+        art.paint_combat(&mut canvas, &land, (0, 0), e.tick + 1, Default::default());
+        assert!(art.effect_report().is_empty());
     }
 
     #[test]
@@ -653,8 +683,8 @@ mod tests {
         art.enable_effect_report();
         art.rules = crate::art::load_ini_chain(&lib, lib.rules_ini_names());
         art.art_ini = crate::art::load_ini_chain(&lib, lib.art_ini_names());
-        let plan = art.vehicle_plan(&lib, "MTNK");
-        let profile = Art::vehicle_loss_profile(&art.rules, &art.art_ini, "MTNK", None, |_| 1);
+        let plan = art.loss_plan(&lib, "MTNK");
+        let profile = Art::combat_loss_profile(&art.rules, &art.art_ini, "MTNK", None, |_| 1);
         assert_eq!(profile.max, 2);
         assert_eq!(profile.materials.len(), 20);
         assert_eq!(profile.explosions_ticks.len(), 5);

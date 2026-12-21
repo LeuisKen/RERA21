@@ -101,6 +101,7 @@ pub struct FieldHost {
     /// MpDialog / map rule: bridge collapse enabled (session may gate damage).
     bridge_destruction: bool,
     bridge_strength: u16,
+    overlay_walls: Vec<u16>,
     /// Resolved mineral growth pulse interval (Riparius / GrowthRate / 300).
     mineral_pulse: u32,
     grant_buf: Vec<CrateGrant>,
@@ -147,6 +148,7 @@ impl FieldHost {
             crates_appear,
             bridge_destruction,
             bridge_strength: rules.map_or(1000, |r| r.general.combat.bridge_strength),
+            overlay_walls: rules.map(|r| r.overlay_walls.clone()).unwrap_or_default(),
             mineral_pulse,
             grant_buf: Vec::new(),
             gas_buf: Vec::new(),
@@ -172,7 +174,7 @@ impl FieldHost {
             if is_bridge_overlay(id) {
                 continue;
             }
-            let wall_hp = if is_wall_overlay(id) { 100 } else { 0 };
+            let wall_hp = self.overlay_walls.get(usize::from(id)).copied().unwrap_or(0);
             let _ = battle.field_add_overlay(FieldOverlay {
                 x: x as i16,
                 y: y as i16,
@@ -560,10 +562,6 @@ fn is_bridge_overlay(id: u16) -> bool {
         || (237..=238).contains(&id)
 }
 
-fn is_wall_overlay(id: u16) -> bool {
-    (1..=10).contains(&id) || id == 27
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -583,6 +581,23 @@ mod tests {
             );
         }
         map
+    }
+
+    #[test]
+    fn overlay_walls_follow_list_order_and_leave_minerals_walkable() {
+        let mut ini = sections(&[("BARRIER", &[("Wall", "yes"), ("Strength", "900")])]);
+        let mut names: Vec<_> = (1..=26).map(|i| (i.to_string(), format!("SCENERY{i}"))).collect();
+        names.push(("27".into(), "barrier".into()));
+        names.push(("28".into(), "BARRIER".into()));
+        names.push(("29".into(), "GEMS".into()));
+        ini.insert("OverlayTypes".into(), names);
+        let rules = Rules::new(&ini);
+        let mut battle = Battle::new(8, 8, vec![], vec![false; 64]);
+        let host = FieldHost::bind(&mut battle, Some(&rules), 1, false, 3);
+        host.seed_map(&mut battle, &[(1, 1, 26, 0), (2, 1, 27, 11)], &[], &[]);
+        let overlays = battle.field_overlays();
+        assert_eq!(overlays[0].wall_hp, 900);
+        assert_eq!(overlays[1].wall_hp, 0);
     }
 
     #[test]

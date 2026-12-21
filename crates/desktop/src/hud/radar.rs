@@ -103,6 +103,7 @@ pub fn draw_radar_contents(
     units: &[UnitDto],
     selected: &[u32],
     seat_colors: &[Option<u8>; 10],
+    owners: Option<(&rera21_match::battle::BattleSession, &crate::art::Art)>,
     vision: Option<VisionSnap<'_>>,
     cam: (i32, i32),
     rules: &Ini,
@@ -112,6 +113,13 @@ pub fn draw_radar_contents(
     if !radar_live {
         return;
     }
+    let unit_color = |unit: &UnitDto| {
+        let selected = selected.contains(&unit.id);
+        if !selected && let Some(color) = owners.and_then(|(session, art)| art.campaign_dot(session, unit)) {
+            return color;
+        }
+        radar_unit_rgba(unit.side, selected, seat_colors)
+    };
     let (mx, my, mw, mh) = mini;
     if mw <= 0 || mh <= 0 {
         return;
@@ -158,7 +166,7 @@ pub fn draw_radar_contents(
         {
             continue;
         }
-        let color = radar_unit_rgba(unit.side, selected.contains(&unit.id), seat_colors);
+        let color = unit_color(unit);
         let (bw, bh) = building_footprint(unit, land, rules);
         for dy in 0..bh.max(1) {
             for dx in 0..bw.max(1) {
@@ -202,7 +210,7 @@ pub fn draw_radar_contents(
         ) else {
             continue;
         };
-        let color = radar_unit_rgba(unit.side, selected.contains(&unit.id), seat_colors);
+        let color = unit_color(unit);
         c.rect(px, py, 2, 2, color);
     }
 }

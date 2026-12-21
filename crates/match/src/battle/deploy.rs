@@ -24,16 +24,44 @@ const ALLOWED_STRUCTURES: &[&str] = &["GACNST", "NACNST", "YACNST", "GAWEAP", "N
 /// TODO(compat): drop once every living structure always resolves a techno.
 const FALLBACK_CONYARD_IDS: &[&str] = &["GACNST", "NACNST", "YACNST"];
 
-/// Deploy or undeploy a living player MCV / construction yard.
-/// On success: morph, then reconfigure, set mobility, refresh factory.
-/// Failures leave battle / meta / factory unchanged.
+impl super::BattleSession {
+    /// Use the same rules and live footprint for the cursor and the order.
+    pub fn can_deploy_mcv(&self, id: u32) -> bool {
+        let (Some(battle), Some(rules)) = (&self.battle, &self.rules) else { return false };
+        let Some(plan) = super::techno_for(&self.unit_meta, rules, id)
+            .and_then(|from| resolve_pair(from, rules))
+            .filter(|p| p.deploying)
+        else { return false };
+        let (w, h) = factory::techno_foundation(plan.target);
+        battle.can_unfold(SIDE_PLAYER, id, w, h)
+    }
+}
+
+/// Deploy or undeploy a living player MCV / construction yard. A pending
+/// pivot keeps the vehicle intact and returns false until the morph commits.
 pub(super) fn try_deploy(
     battle: &mut Battle,
     rules: &Rules,
     factory: &mut Factory,
     meta: &mut HashMap<u32, UnitMeta>,
     id: u32,
-) -> Result<(), &'static str> {
+) -> Result<bool, &'static str> {
+    deploy_player(battle, rules, factory, meta, id, DeployPhase::Order)
+}
+
+enum DeployPhase {
+    Order,
+    Aligned,
+}
+
+fn deploy_player(
+    battle: &mut Battle,
+    rules: &Rules,
+    factory: &mut Factory,
+    meta: &mut HashMap<u32, UnitMeta>,
+    id: u32,
+    phase: DeployPhase,
+) -> Result<bool, &'static str> {
     if battle.winner().is_some() {
         return Err("invalid_request");
     }
@@ -71,6 +99,17 @@ pub(super) fn try_deploy(
     let new_hp = scale_morph_hp(unit.hp, old_max, new_max);
     let (w, h) = factory::techno_foundation(plan.target);
     let (nx, ny) = if plan.deploying {
+        match phase {
+            DeployPhase::Order => {
+                if !battle.request_unfold(SIDE_PLAYER, id, w, h, plan.target.deploy_facing).ok_or("cannot_place")? {
+                    return Ok(false);
+                }
+            }
+            DeployPhase::Aligned if !battle.can_unfold(SIDE_PLAYER, id, w, h) => {
+                return Err("cannot_place");
+            }
+            DeployPhase::Aligned => {}
+        }
         (unit.x.saturating_sub(1), unit.y.saturating_sub(1))
     } else {
         (unit.x.saturating_add(1), unit.y.saturating_add(1))
@@ -91,10 +130,29 @@ pub(super) fn try_deploy(
     let _ = configure_techno(battle, id, plan.target);
     let _ = battle.set_mobility(id, plan.target.mobility);
     if plan.deploying {
-        let _ = battle.begin_buildup(id, rules.buildup_ticks);
+        super::construction::Placement::Unfold.begin(battle, id, rules, plan.target);
     }
     factory.refresh(battle, rules, meta);
-    Ok(())
+    Ok(true)
+}
+
+/// Complete pivots before other match effects, using live occupancy and
+/// damage. A blocked vehicle stays mobile. No second order receipt is sent.
+pub(super) fn finish_unfolds(
+    battle: &mut Battle,
+    rules: &Rules,
+    factory: &mut Factory,
+    meta: &mut HashMap<u32, UnitMeta>,
+) {
+    battle.visit_unfolds(|battle, side, id| {
+        if side == SIDE_PLAYER {
+            if super::unit_by_sorted_id(battle.units(), id).is_some_and(|u| u.kind == KIND_VEHICLE) {
+                let _ = deploy_player(battle, rules, factory, meta, id, DeployPhase::Aligned);
+            }
+        } else if !side_has_construction_yard(battle, rules, meta, side) {
+            deploy_ai_vehicle(battle, rules, meta, side, id);
+        }
+    });
 }
 
 /// Configured skirmish AI: expand the first idle BaseUnit with `DeploysInto` when this
@@ -116,13 +174,22 @@ pub(super) fn deploy_idle_ai(
         return;
     }
 
-    let Some((id, vx, vy, from_key, into_key)) = find_idle_base_unit(b, rules, meta, side) else {
+    if let Some(id) = find_idle_base_unit(b, rules, meta, side) {
+        deploy_ai_vehicle(b, rules, meta, side, id);
+    }
+}
+
+fn deploy_ai_vehicle(
+    b: &mut Battle,
+    rules: &Rules,
+    meta: &mut HashMap<u32, UnitMeta>,
+    side: u8,
+    id: u32,
+) {
+    let Some(from) = super::techno_for(meta, rules, id) else {
         return;
     };
-    let Some(from) = rules.get(&from_key) else {
-        return;
-    };
-    let Some(target) = rules.get(&into_key) else {
+    let Some(target) = rules.get(&from.deploys_into) else {
         return;
     };
     if target.kind != KIND_BUILDING {
@@ -146,8 +213,11 @@ pub(super) fn deploy_idle_ai(
     let new_max = target.strength.max(1);
     let new_hp = scale_morph_hp(unit.hp, old_max, new_max);
 
+    let (vx, vy) = (unit.x, unit.y);
     if b.can_deploy_ai_at(side, id, vx, vy, w, h) {
-        if !b.deploy_ai_base(side, id, new_hp, w, h) {
+        if b.prepare_unfold(side, id, w, h, target.deploy_facing, false) != Some(true)
+            || !b.deploy_ai_base(side, id, new_hp, w, h)
+        {
             return;
         }
         meta.insert(
@@ -160,11 +230,10 @@ pub(super) fn deploy_idle_ai(
         );
         let _ = configure_techno(b, id, target);
         let _ = b.set_mobility(id, target.mobility);
-        let _ = b.begin_buildup(id, rules.buildup_ticks);
+        super::construction::Placement::Unfold.begin(b, id, rules, target);
         return;
     }
 
-    // TODO(compat): deploy animation / move-task sequencing not wired; idle retry only.
     if let Some((nx, ny)) = find_ai_deploy_parking(b, side, id, (vx, vy), (w, h)) {
         b.ai_move_for(side, &[id], nx, ny);
     }
@@ -176,7 +245,7 @@ fn find_idle_base_unit(
     rules: &Rules,
     meta: &HashMap<u32, UnitMeta>,
     side: u8,
-) -> Option<(u32, i32, i32, String, String)> {
+) -> Option<u32> {
     for unit in b.units() {
         if unit.side != side || unit.hp <= 0 || unit.kind != KIND_VEHICLE {
             continue;
@@ -196,13 +265,7 @@ fn find_idle_base_unit(
         if from.deploys_into.is_empty() {
             continue;
         }
-        return Some((
-            unit.id,
-            unit.x,
-            unit.y,
-            from.id.clone(),
-            from.deploys_into.clone(),
-        ));
+        return Some(unit.id);
     }
     None
 }
@@ -397,7 +460,7 @@ impl<'a> ScriptDeploy<'a> {
     /// Try a `DeploysInto` expand for vehicle `id` owned by `side`.
     ///
     /// - `None` — not a retry candidate (no usable pair, dead, wrong owner, controlled, gone).
-    /// - `Some(false)` — eligible vehicle cannot place right now; state unchanged; retry later.
+    /// - `Some(false)` — waiting for a clear foundation or the end of the hull turn.
     /// - `Some(true)` — morph committed; meta / techno / mobility / buildup / factory refreshed.
     ///
     /// Expand only (packing stays on player [`try_deploy`]). Placement uses
@@ -433,7 +496,9 @@ impl<'a> ScriptDeploy<'a> {
         let (w, h) = factory::techno_foundation(plan.target);
 
         // Eligibility already proven; a false return is a retryable placement refuse.
-        if !battle.script_deploy_vehicle(side, id, new_hp, w, h) {
+        if battle.prepare_unfold(side, id, w, h, plan.target.deploy_facing, true) != Some(true)
+            || !battle.script_deploy_vehicle(side, id, new_hp, w, h)
+        {
             return Some(false);
         }
 
@@ -447,7 +512,7 @@ impl<'a> ScriptDeploy<'a> {
         );
         let _ = configure_techno(battle, id, plan.target);
         let _ = battle.set_mobility(id, plan.target.mobility);
-        let _ = battle.begin_buildup(id, self.rules.buildup_ticks);
+        super::construction::Placement::Unfold.begin(battle, id, self.rules, plan.target);
         self.factory.refresh(battle, self.rules, self.meta);
         Some(true)
     }
@@ -832,6 +897,180 @@ mod tests {
                 (5, Toggle)
             ]
         );
+    }
+
+    fn mobile_yard(facing: u8) -> BattleSession {
+        let mut start = start_with_mcv(240);
+        start["rules"]["AMCV"].as_array_mut().unwrap().push(json!(["ROT", "5"]));
+        let mut session = BattleSession::new();
+        assert!(matches!(handle(&mut session, &start), BattleResponse::State { .. }));
+        session.seed_turrets(&HashMap::from([(1, facing)]));
+        assert!(session.can_deploy_mcv(1));
+        assert!(!session.can_deploy_mcv(2));
+        session
+    }
+
+    #[test]
+    fn unfold_reads_the_destination_structure_octant_for_immediate_and_delayed_orders() {
+        for (initial, delay) in [(32, 0), (0, 6), (160, 25)] {
+            let mut start = start_with_mcv(240);
+            let rules = &mut start["rules"];
+            rules["AMCV"].as_array_mut().unwrap().extend([
+                json!(["ROT", "5"]), json!(["DeployFacing", "5"]),
+            ]);
+            rules["GACNST"].as_array_mut().unwrap().push(json!(["DeployFacing", "1"]));
+            let mut session = BattleSession::new();
+            assert!(matches!(handle(&mut session, &start), BattleResponse::State { .. }));
+            session.seed_turrets(&HashMap::from([(1, initial)]));
+            assert_eq!(session.apply_deploy_unit(1), Ok(delay == 0));
+            for _ in 0..delay {
+                assert!(session.battle.as_ref().unwrap().structure_size(1).is_none());
+                session.step(1, &[]);
+            }
+            assert_eq!(session.battle.as_ref().unwrap().structure_size(1), Some((4, 4)));
+        }
+    }
+
+    #[test]
+    fn mcv_unfold_eight_facings_pay_only_the_hull_pivot() {
+        for (facing, ticks) in [(0, 25), (32, 19), (64, 12), (96, 6),
+                                (128, 0), (160, 6), (192, 12), (224, 19)] {
+            let mut session = mobile_yard(facing);
+            let request = json!({"op": "deploySelected", "ids": [1]});
+            assert!(matches!(handle(&mut session, &request), BattleResponse::State { .. }));
+            for tick in 0..ticks {
+                let battle = session.battle.as_ref().unwrap();
+                assert_eq!(battle.units()[0].kind, KIND_VEHICLE, "facing {facing} tick {tick}");
+                assert_eq!(battle.structure_size(1), None);
+                assert!(battle.buildup(1).is_none());
+                assert!(!battle.order_idle(1));
+                if tick == 2 {
+                    let yaw = session.body_yaw32(1);
+                    assert_eq!(session.apply_deploy_unit(1), Ok(false));
+                    assert_eq!(session.body_yaw32(1), yaw);
+                }
+                session.step(1, &[]);
+            }
+            let battle = session.battle.as_ref().unwrap();
+            let yard = battle.units()[0];
+            assert_eq!((yard.kind, yard.x, yard.y), (KIND_BUILDING, 2, 2), "facing {facing}");
+            assert_eq!(battle.structure_size(1), Some((4, 4)));
+            assert!(!session.can_deploy_mcv(1));
+        }
+    }
+
+    fn visiting_yards(order: &[u32], a: u8, b: u8) -> BattleSession {
+        let mut start = start_with_mcv(240);
+        start["rules"]["AMCV"].as_array_mut().unwrap().push(json!(["ROT", "5"]));
+        start["types"]["3"] = json!("AMCV");
+        start["units"].as_array_mut().unwrap().push(
+            json!({"id": 3, "side": 0, "kind": 1, "x": 7, "y": 3, "hp": 240}),
+        );
+        let mut session = BattleSession::new();
+        assert!(matches!(handle(&mut session, &start), BattleResponse::State { .. }));
+        let placements: Vec<_> = order.iter().map(|&id| (id, 0)).collect();
+        session.battle.as_mut().unwrap().start_object_visits(&placements);
+        session.seed_turrets(&HashMap::from([(1, a), (3, b)]));
+        let request = json!({"op": "deploySelected", "ids": [1, 3, 1]});
+        assert!(matches!(handle(&mut session, &request), BattleResponse::State { .. }));
+        assert_eq!(yard_pair(&session), [false, false]);
+        session
+    }
+
+    fn yard_pair(s: &BattleSession) -> [bool; 2] {
+        let b = s.battle.as_ref().unwrap();
+        [1, 3].map(|id| b.structure_size(id) == Some((4, 4)))
+    }
+
+    #[test]
+    fn mcv_unfold_visits_use_placement_order_and_include_unselected_objects() {
+        for (order, first) in [
+            ([3, 1, 2], [false, true]),
+            ([1, 3, 2], [true, false]),
+            ([3, 2, 1], [true, true]),
+        ] {
+            let mut session = visiting_yards(&order, 128, 128);
+            session.step(1, &[]);
+            assert_eq!(yard_pair(&session), first);
+            session.step(1, &[]);
+            assert_eq!(yard_pair(&session), [true, true]);
+        }
+    }
+
+    #[test]
+    fn mcv_unfold_first_visit_starts_the_pivot_and_final_visit_commits_it() {
+        for (a, b, first) in [(128, 160, true), (96, 160, false)] {
+            let mut session = visiting_yards(&[1, 3, 2], a, b);
+            session.step(1, &[]);
+            assert_eq!(yard_pair(&session), [first, false]);
+            session.step(6, &[]);
+            assert_eq!(yard_pair(&session), [true, false]);
+            session.step(1, &[]);
+            assert_eq!(yard_pair(&session), [true, true]);
+        }
+    }
+
+    #[test]
+    fn mcv_unfold_rejected_footprint_does_not_remove_a_visit() {
+        let mut session = visiting_yards(&[1, 3, 2], 128, 128);
+        let blocker = Unit { id: 4, side: 0, kind: 0, x: 4, y: 3, hp: 100 };
+        let battle = session.battle.as_mut().unwrap();
+        assert!(battle.reinforce_exact(blocker, rera21_sim::battle::MOBILITY_LAND));
+        session.step(1, &[]);
+        assert_eq!(yard_pair(&session), [false, true]);
+        assert!(session.battle.as_ref().unwrap().order_idle(1));
+    }
+
+    #[test]
+    fn mcv_unfold_stop_and_move_replace_the_live_order() {
+        for move_away in [false, true] {
+            let mut session = mobile_yard(0);
+            assert_eq!(session.apply_deploy_unit(1), Ok(false));
+            session.step(3, &[]);
+            let yaw = session.body_yaw32(1).unwrap();
+            assert!(yaw > 0 && yaw < 180 * 32);
+            let battle = session.battle.as_mut().unwrap();
+            if move_away {
+                battle.move_to(&[1], 8, 3);
+            } else {
+                battle.stop(&[1]);
+            }
+            for _ in 0..5 {
+                session.step(8, &[]);
+            }
+            let unit = session.battle.as_ref().unwrap().units()[0];
+            assert_eq!(unit.kind, KIND_VEHICLE);
+            if move_away {
+                assert!(unit.x > 3);
+            } else {
+                assert_eq!(session.body_yaw32(1), Some(yaw));
+            }
+        }
+    }
+
+    #[test]
+    fn mcv_unfold_checks_the_foundation_before_and_after_the_turn() {
+        for obstruct_first in [false, true] {
+            let mut session = mobile_yard(0);
+            if !obstruct_first {
+                assert_eq!(session.apply_deploy_unit(1), Ok(false));
+                session.step(3, &[]);
+            }
+            let blocker = Unit { id: 3, side: 0, kind: 0, x: 4, y: 3, hp: 100 };
+            let battle = session.battle.as_mut().unwrap();
+            assert!(battle.reinforce_exact(blocker, rera21_sim::battle::MOBILITY_LAND));
+            assert!(!session.can_deploy_mcv(1));
+            if obstruct_first {
+                assert_eq!(session.apply_deploy_unit(1), Err("cannot_place"));
+            }
+            for _ in 0..4 {
+                session.step(8, &[]);
+            }
+            let battle = session.battle.as_ref().unwrap();
+            assert_eq!(battle.units()[0].kind, KIND_VEHICLE);
+            assert!(battle.order_idle(1));
+            assert_eq!(session.body_yaw32(1), Some(if obstruct_first { 0 } else { 180 * 32 }));
+        }
     }
 
     #[test]
@@ -1924,6 +2163,30 @@ mod tests {
     ) -> Option<(Option<String>, Option<i32>, Option<u16>)> {
         meta.get(&id)
             .map(|m| (m.type_id.clone(), m.max_hp, m.sight))
+    }
+
+    #[test]
+    fn unfolded_yard_starts_body_on_first_visit_and_opens_at_last_stage() {
+        let mut sections = deploy_rules();
+        sections.insert("General".into(), vec![("BuildupTime".into(), ".06".into())]);
+        sections.get_mut("GACNST").unwrap().push(("BuildupFrames".into(), "29".into()));
+        let rules = Rules::new(&sections);
+        let (mut b, mut meta, mut factory) = player_mcv_battle(&rules);
+        assert_eq!(try_deploy(&mut b, &rules, &mut factory, &mut meta, 1), Ok(true));
+        let mut session = super::super::BattleSession::new();
+        session.battle = Some(b);
+        session.rules = Some(rules);
+        session.unit_meta = meta;
+        for age in 0..29u32 {
+            assert_eq!(session.buildup(1), Some((age, 28)));
+            assert_eq!(session.buildup_animation(1), Some((age.saturating_sub(1), 29)));
+            session.battle.as_mut().unwrap().tick();
+        }
+        assert_eq!(session.buildup_animation(1), None);
+        let b = session.battle.as_mut().unwrap();
+        let rules = session.rules.as_ref().unwrap();
+        assert_eq!(try_deploy(b, rules, &mut factory, &mut session.unit_meta, 1), Ok(true));
+        assert_eq!(b.buildup(1), None);
     }
 
     #[test]

@@ -12,7 +12,7 @@ use std::sync::Mutex;
 
 #[cfg(test)]
 use base64::Engine;
-use rera21_match::battle::{BattleResponse, BattleSession, Card, InfantryStance, ShotDto, UnitDto};
+use rera21_match::battle::{BattleResponse, BattleSession, Card, CargoDto, InfantryStance, ShotDto, UnitDto};
 
 use crate::art::{Art, SpritePose};
 use crate::canvas::{Canvas, Image};
@@ -109,6 +109,23 @@ pub fn retain_combat_beams(art: &mut Art, land: &Terrain, state: &BattleResponse
     beams::retain(art, land, &snap);
 }
 
+/// The most recent world draw, independent of the surface presentation rate.
+/// Camera changes reproject the registered position in the same world.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct DrawnFeet<'a> {
+    pub poses: &'a [Pose],
+    pub camera: (i32, i32),
+}
+
+impl DrawnFeet<'_> {
+    fn anchor(self, pose: &Pose, camera: (i32, i32)) -> (i32, i32) {
+        match crate::input::pose_by_id(self.poses, pose.id) {
+            Some(old) => (old.x + self.camera.0 - camera.0, old.y + self.camera.1 - camera.1),
+            None => (pose.x, pose.y),
+        }
+    }
+}
+
 /// Draw the world below shroud, then placement hints and the selection marquee.
 /// Does not paint the right-hand HUD strip.
 /// `session` supplies per-visible-vehicle turret yaw; `None` keeps body-only sprites.
@@ -122,6 +139,7 @@ pub fn draw(
     input: &Input,
     cam: (i32, i32),
     poses: &[Pose],
+    drawn: DrawnFeet<'_>,
     decor: &Decor,
     fog: &mut Fog,
     session: Option<&BattleSession>,
@@ -149,9 +167,17 @@ pub fn draw(
     // Bridge shadows have darkened the water. Solid deck pixels and hulls
     // are still pending, so they occlude individual trail pixels naturally.
     art.paint_wakes(c, land, cam, snap.tick, light);
-    let hover = draw_units(c, lib, art, &snap, input, poses, session, land, cam, &mut decks);
+    art.paint_ground_effects(c, land, cam, snap.tick, light);
+    let cargo: &[CargoDto] = match state {
+        BattleResponse::State { cargo, .. } => cargo.as_deref().unwrap_or_default(),
+        BattleResponse::Error { .. } => &[],
+    };
+    let hover = draw_units(c, lib, art, &snap, cargo, input, poses, drawn, session, land, cam, &mut decks);
     // Living buildings sync lamps here (create / destroy / sell); map posts stay static.
     decor.draw_visible_lights(c, land, cam, Some(state), fog.visible_rows());
+    if let Some(session) = session {
+        art.paint_refinery_smoke(c, lib, land, cam, session);
+    }
     art.paint_particles(c, land, cam, snap.tick);
     art.paint_rounds(c, land, cam, snap.tick);
     // The thrown pieces are obscured by the hull blast until they clear it.
@@ -249,8 +275,10 @@ fn draw_units(
     lib: &Library,
     art: &mut Art,
     snap: &Snapshot<'_>,
+    cargo: &[CargoDto],
     input: &Input,
     poses: &[Pose],
+    drawn: DrawnFeet<'_>,
     session: Option<&BattleSession>,
     land: &Terrain,
     cam: (i32, i32),
@@ -276,7 +304,7 @@ fn draw_units(
             continue;
         }
         let damaged = art.building_damaged(unit.hp, unit_hp_max(unit));
-        if let Some((img, ox, oy)) = art.building_bib(lib, type_id, unit.side, damaged) {
+        if let Some((img, ox, oy)) = art.building_bib(lib, type_id, art.unit_owner(session, unit), damaged) {
             // Independent bib ox/oy from Art — same pose foot as the body.
             // Bib pads share the terrain exposure, without target-click highlight.
             c.blit_gain(img, pose.x + ox, pose.y + oy, light.body(land,unit, 0));
@@ -304,7 +332,7 @@ fn draw_units(
     // Detached shadows are painted onto the surface, never on top of a body.
     art.paint_falling_shadows(c, land, cam, snap.tick);
     for &(pose, unit) in order.iter().rev().take_while(|(_, u)| u.air_height != 0) {
-        let sprite = flight_pose(session, unit, pose);
+        let sprite = flight_pose(art, session, unit, pose);
         let windup = infantry_windup(lib, art, session, unit, pose.facing);
         if let Some((img, ox, oy)) = art.flight_sprite(
             lib, unit_type_id_ref(unit), unit.id, snap.tick, sprite, windup, true,
@@ -313,8 +341,13 @@ fn draw_units(
         }
     }
 
-    // Pass 1: depth-sorted bodies only — overlays come after every sprite so
-    // later buildings cannot cover earlier selection / hover chrome.
+    // Rear selection edges belong behind the building. The same predicate
+    // also drives the visible front edges and the health strip in pass 2.
+    let selected_ids = selection_index(&input.selected);
+    let selected_or_inspected = |id| {
+        selected_ids.binary_search(&id).is_ok()
+            || (selected_ids.is_empty() && input.inspected == Some(id))
+    };
     let mut hover = HoverPick::new(input);
     let mut air_pending = true;
     for (index, &(pose, unit)) in order.iter().enumerate() {
@@ -338,6 +371,10 @@ fn draw_units(
         let type_id = unit_type_id_ref(unit);
         let mut drew = false;
         if unit.kind == KIND_BASE {
+            if selected_or_inspected(unit.id) {
+                let shape = art.building_shape(type_id);
+                art.pips.draw_building_rear(c, (pose.x, pose.y), shape);
+            }
             if let Some(&plan) = door_plans.get(&unit.id) {
                 if !type_id.is_empty() && !is_synthetic(type_id) {
                     drew = door::blit_factory_door_sandwich(
@@ -360,6 +397,14 @@ fn draw_units(
             }
         }
         if !drew && !type_id.is_empty() && !is_synthetic(type_id) {
+            let size = if unit.kind == KIND_BASE && hover.point.is_some() {
+                session.and_then(|s| s.structure_size(unit.id)).unwrap_or_else(|| {
+                    let (w, h, _) = art.building_shape(type_id);
+                    (w, h)
+                })
+            } else {
+                (1, 1)
+            };
             if let Some((img, ox, oy)) =
                 unit_sprite(lib, art, unit, pose, snap.tick, session, type_id)
             {
@@ -382,16 +427,30 @@ fn draw_units(
                     Cow::Borrowed(img)
                 };
                 let img = visible.as_ref();
-                hover.body(index, pose, unit, (img, ox, oy));
+                if land.in_playable(unit.x, unit.y) {
+                    // A ground sprite may extend far outside its selectable cells.
+                    // Flying objects also have a visible body above the surface.
+                    if unit.air_height != 0 {
+                        hover.body(index, pose, unit, (img, ox, oy));
+                    }
+                    if hover.point.is_some() {
+                        let anchor = if unit.air_height == 0 && matches!(unit.kind, KIND_VEHICLE | KIND_INFANTRY) {
+                            drawn.anchor(pose, cam)
+                        } else {
+                            (pose.x, pose.y)
+                        };
+                        hover.ground_from(index, &order, size, anchor);
+                    }
+                }
                 // Sprite already embeds soft shadow + real shape for SHP/VXL.
                 // Target-click flash lights body pixels only (shadows untouched).
                 c.blit_gain(img, pose.x + ox, pose.y + oy, light.body_in_shade(land, unit, pose.flash_q8, shade));
-                if unit.kind==KIND_VEHICLE {
-                    if let Some(age)=session.and_then(|s|s.miner_view(unit.id)).and_then(|m|m.gathering) {
-                        let (face, yaw)=unit_body_facing(session,unit,pose);
-                        let yaw=yaw.unwrap_or_else(||u16::from((8-face%8)%8)*45*32);
-                        art.draw_harvest(c,(pose.x,pose.y),yaw,age);
-                    }
+                if unit.kind == KIND_VEHICLE
+                    && let Some(time) = session.and_then(|s| s.harvest_animation(unit.id))
+                {
+                    let (face, yaw) = unit_body_facing(session, unit, pose);
+                    let yaw = yaw.unwrap_or_else(|| u16::from((8 - face % 8) % 8) * 45 * 32);
+                    art.draw_harvest(c, (pose.x, pose.y), (unit.x, unit.y), yaw, time);
                 }
                 drew = true;
             } else {
@@ -426,12 +485,11 @@ fn draw_units(
                 .is_some_and(|(img, ox, oy)| sprite_body_hit(img, ox, oy, pose.x, pose.y, x, y))
     });
     // Pass 2: same visible order — selected + one hover target show HP pips.
-    if input.selected.is_empty() && hover_id.is_none() {
+    if input.selected.is_empty() && input.inspected.is_none() && hover_id.is_none() {
         return None;
     }
-    let selected_ids = selection_index(&input.selected);
     for &(pose, unit) in &order {
-        let selected = selected_ids.binary_search(&unit.id).is_ok();
+        let selected = selected_or_inspected(unit.id);
         if !should_show_pips(selected, hover_id, unit.id) {
             continue;
         }
@@ -440,13 +498,14 @@ fn draw_units(
             let shape = art.building_shape(unit_type_id_ref(unit));
             art.pips
                 .draw_building(c, (pose.x, pose.y), shape, health, selected);
+            if let Some(session) = session {
+                art.pips.draw_garrison(c, (pose.x, pose.y), shape, unit, cargo, session);
+            }
         } else {
             art.pips
-                .draw_unit(c, (pose.x, pose.y), unit.kind, health, selected);
-            if unit.kind==KIND_VEHICLE {
-                if let Some(mine)=session.and_then(|s|s.miner_view(unit.id)) {
-                    art.pips.draw_resources(c,(pose.x,pose.y),mine);
-                }
+                .draw_unit(c, (pose.x, pose.y), unit.kind, unit_type_id_ref(unit), health, selected);
+            if let (KIND_VEHICLE, Some(session)) = (unit.kind, session) {
+                art.pips.draw_capacity(c, (pose.x, pose.y), unit, cargo, session);
             }
         }
     }
@@ -494,12 +553,13 @@ fn should_show_pips(selected: bool, hover_id: Option<u32>, unit_id: u32) -> bool
 }
 
 fn hoverable_body(unit: &UnitDto) -> bool {
-    hoverable_unit(unit) || (unit.side == 3 && unit.kind == KIND_BASE && unit.hp > 0)
+    hoverable_unit(unit) && !unit.sortie
 }
 
 struct HoverPick {
     point: Option<(i32, i32)>,
     front: Option<usize>,
+    score: Option<u32>,
 }
 
 impl HoverPick {
@@ -508,7 +568,30 @@ impl HoverPick {
         Self {
             point: (input.drag.is_none() && in_battlefield(x, y)).then_some((x, y)),
             front: None,
+            score: None,
         }
+    }
+
+    /// Ground targets share the input scan's distance and stable snapshot
+    /// order. Only compare visible candidates on the current side of a deck
+    /// occlusion. Flying bodies and factory doors still use their own depth.
+    fn ground_from(&mut self, index: usize, order: &[(&Pose, &UnitDto)], size: (i32, i32), anchor: (i32, i32)) {
+        let Some((x, y)) = self.point else { return };
+        let (pose, unit) = order[index];
+        let Some(score) = crate::input::ground_hit_from(pose, anchor, x, y, size) else { return };
+        if !hoverable_body(unit) {
+            return;
+        }
+        if let (Some(last), Some(prior)) = (self.front, self.score) {
+            let other = order[last].1;
+            if unit.air_height == 0 && other.air_height == 0
+                && (prior, other.id) <= (score, unit.id)
+            {
+                return;
+            }
+        }
+        self.front = Some(index);
+        self.score = Some(score);
     }
 
     /// Bodies are drawn back to front. Keep only the latest opaque hit while
@@ -520,6 +603,7 @@ impl HoverPick {
         let (img, ox, oy) = sprite;
         if hoverable_body(unit) && sprite_body_hit(img, ox, oy, pose.x, pose.y, x, y) {
             self.front = Some(index);
+            self.score = None;
         }
     }
 
@@ -584,7 +668,7 @@ fn unit_body_facing(
         pose.facing,
         session.and_then(|s| {
             if unit.kind == KIND_VEHICLE {
-                s.body_yaw32(unit.id)
+                s.render_body_yaw32(unit.id)
             } else if unit.kind == KIND_INFANTRY {
                 s.infantry_body_yaw32(unit.id)
             } else {
@@ -626,12 +710,12 @@ fn resolve_body_facing(
     }
 }
 
-/// Visible building buildup `(elapsed, total)` from match; `None` when ready / hidden.
+/// Visible building body age and cycle length; `None` when ready / hidden.
 fn unit_buildup(session: Option<&BattleSession>, unit: &UnitDto) -> Option<(u32, u32)> {
     if unit.kind != KIND_BASE {
         return None;
     }
-    session.and_then(|s| s.buildup(unit.id))
+    session.and_then(|s| s.buildup_animation(unit.id))
 }
 
 /// Living ready building may paint BibShape. Buildup hides it; delivery does not.
@@ -711,14 +795,15 @@ fn infantry_windup(
     }
 }
 
-fn flight_pose(session: Option<&BattleSession>, unit: &UnitDto, pose: &Pose) -> SpritePose {
+fn flight_pose(art: &Art, session: Option<&BattleSession>, unit: &UnitDto, pose: &Pose) -> SpritePose {
     let (facing, chassis_yaw32) = unit_body_facing(session, unit, pose);
     SpritePose {
         kind: unit.kind,
-        side: unit.side,
+        owner: art.unit_owner(session, unit),
         facing,
         frame: pose.frame,
         turret_yaw32: unit_turret_yaw(session, unit),
+        turret_model: 0,
         chassis_yaw32,
         panicked: false,
         stance: None,
@@ -739,6 +824,7 @@ fn unit_sprite<'a>(
     type_id: &str,
 ) -> Option<(&'a Image, i32, i32)> {
     if unit.kind == KIND_BASE {
+        let owner = art.unit_owner(session, unit);
         let buildup = unit_buildup(session, unit);
         let damaged = art.building_damaged(unit.hp, unit_hp_max(unit));
         if buildup.is_none() {
@@ -746,19 +832,20 @@ fn unit_sprite<'a>(
                 let time = (tick, elapsed);
                 // Short-lived .is_some() probe — borrow ends before return / fallback.
                 if art
-                    .factory_door(lib, type_id, unit.side, damaged, time, true)
+                    .factory_door(lib, type_id, owner, damaged, time, true)
                     .is_some()
                 {
-                    return art.factory_door(lib, type_id, unit.side, damaged, time, true);
+                    return art.factory_door(lib, type_id, owner, damaged, time, true);
                 }
             }
         }
         // Construction-yard ProductionAnim path — unchanged when doors unavailable.
         let delivery = unit_delivery_elapsed(session, unit);
         return art.building_sprite(
-            lib, type_id, unit.side, tick, buildup, damaged, delivery, pose.occupied,
+            lib, type_id, owner, tick, buildup, damaged, delivery, pose.occupied,
             session.and_then(|s| s.turret_pose(unit.id)).map(|(yaw, age)| (unit.id, yaw, age)),
-            session.and_then(|s| s.prism_charge_elapsed(unit.id)),
+            session.and_then(|s| s.prism_head(unit.id)),
+            session.and_then(|s| s.service_arm(unit.id)),
         );
     }
     let windup = infantry_windup(lib, art, session, unit, pose.facing);
@@ -769,10 +856,10 @@ fn unit_sprite<'a>(
     };
     if unit.air_height > 0 {
         let body_tick = rotor.map_or(tick, |(frame, _)| frame);
-        return art.flight_sprite(lib, type_id, unit.id, body_tick, flight_pose(session, unit, pose), windup, false);
+        return art.flight_sprite(lib, type_id, unit.id, body_tick, flight_pose(art, session, unit, pose), windup, false);
     }
     if let Some((frame, phase)) = rotor {
-        let mut body = flight_pose(session, unit, pose);
+        let mut body = flight_pose(art, session, unit, pose);
         // Ground VXL reserves zero for an idle pose. Motion cels are one-based.
         body.frame = frame.saturating_add(1);
         return match phase {
@@ -780,7 +867,13 @@ fn unit_sprite<'a>(
             None => art.sprite_pose(lib, type_id, body),
         };
     }
-    let turret_yaw = unit_turret_yaw(session, unit);
+    // One snapshot drives picking, shadows and the final chassis/arm composite.
+    let (turret_yaw, turret_model) = if unit.kind == KIND_VEHICLE {
+        session.and_then(|s| s.vehicle_mount(unit.id))
+            .map_or((None, 0), |(yaw, model)| (Some(yaw), model))
+    } else {
+        (unit_turret_yaw(session, unit), 0)
+    };
     let (facing, chassis_yaw32) = unit_body_facing(session, unit, pose);
     // Panic only for moving infantry that need it; session already gates shroud.
     let panicked = infantry_move_panicked(session, unit, pose);
@@ -801,10 +894,11 @@ fn unit_sprite<'a>(
         tick,
         SpritePose {
             kind: unit.kind,
-            side: unit.side,
+            owner: art.unit_owner(session, unit),
             facing,
             frame: pose.frame,
             turret_yaw32: turret_yaw,
+            turret_model,
             chassis_yaw32,
             panicked,
             stance,
@@ -841,10 +935,10 @@ fn hoverable_unit(unit: &UnitDto) -> bool {
     unit.hp > 0 && hoverable_side(unit.side)
 }
 
-/// Player, first CPU, and visible skirmish seats `4..=9` may show real HP pips.
-/// Campaign passive (`2`) / neutral (`3`) stay non-hoverable — no visibility bypass.
+/// Rendering already consumes the visibility-filtered snapshot. Ownership
+/// restricts control, not the ability to inspect a visible unit.
 fn hoverable_side(side: u8) -> bool {
-    matches!(side, SIDE_PLAYER | SIDE_ENEMY | 4..=9)
+    side <= 9
 }
 
 /// True when `(px,py)` lands on a real body pixel — not empty canvas or ground shadow.
@@ -1429,6 +1523,7 @@ mod tests {
                 facing: 0,
                 frame: 0,
                 flash_q8: 0,
+                cell_offset: (0, 0),
                 shadow_drop: 0,
                 idle_ticks: 0,
                 occupied: false,
@@ -1440,6 +1535,7 @@ mod tests {
                 facing: 0,
                 frame: 0,
                 flash_q8: 0,
+                cell_offset: (0, 0),
                 shadow_drop: 0,
                 idle_ticks: 0,
                 occupied: false,
@@ -1451,6 +1547,7 @@ mod tests {
                 facing: 0,
                 frame: 0,
                 flash_q8: 0,
+                cell_offset: (0, 0),
                 shadow_drop: 0,
                 idle_ticks: 0,
                 occupied: false,
@@ -1725,6 +1822,7 @@ mod tests {
             facing: travel,
             frame: 0,
             flash_q8: 0,
+            cell_offset: (0, 0),
             shadow_drop: 0,
             idle_ticks: 0,
             occupied: false,
@@ -1774,6 +1872,7 @@ mod tests {
             facing: 2,
             frame: 0,
             flash_q8: 0,
+            cell_offset: (0, 0),
             shadow_drop: 0,
             idle_ticks: 0,
             occupied: false,
@@ -1785,6 +1884,7 @@ mod tests {
             facing: 2,
             frame: 3,
             flash_q8: 0,
+            cell_offset: (0, 0),
             shadow_drop: 0,
             idle_ticks: 0,
             occupied: false,
@@ -1971,6 +2071,7 @@ mod tests {
             facing: 5,
             frame: 3,
             flash_q8: 0,
+            cell_offset: (0, 0),
             shadow_drop: 0,
             idle_ticks: 0,
             occupied: false,
@@ -2038,13 +2139,50 @@ mod tests {
     }
 
     #[test]
+    fn drawn_anchors_follow_camera_motion_and_match_by_live_id() {
+        let previous = [pick_pose(3, 101, 251), pick_pose(17, 340, 206)];
+        let drawn = DrawnFeet { poses: &previous, camera: (17, 42) };
+        assert_eq!(drawn.anchor(&pick_pose(17, 349, 210), (21, 27)), (336, 221));
+        assert_eq!(drawn.anchor(&pick_pose(16, 349, 210), (21, 27)), (349, 210));
+    }
+
+    #[test]
+    fn overlapping_ground_hits_follow_distance_across_draw_orders() {
+        let units = [
+            unit(1, 3, KIND_VEHICLE, 0, 0, "V"),
+            unit(2, 3, KIND_INFANTRY, 1, 1, "I"),
+        ];
+        let poses = [pick_pose(1, 200, 200), pick_pose(2, 200, 230)];
+        let order = [(&poses[0], &units[0]), (&poses[1], &units[1])];
+        for visible in [order, [order[1], order[0]]] {
+            for x in [192, 200, 208] {
+                for y in 210..=218 {
+                    let mut input = Input::default();
+                    input.hover = (x, y);
+                    let mut hover = HoverPick::new(&input);
+                    hover.ground_from(0, &visible, (1, 1), (visible[0].0.x, visible[0].0.y));
+                    hover.ground_from(1, &visible, (1, 1), (visible[1].0.x, visible[1].0.y));
+                    let id = visible[hover.front.unwrap()].1.id;
+                    assert_eq!(id, if y < 215 { 1 } else { 2 }, "at {x},{y}");
+                }
+            }
+        }
+        let mut hover = HoverPick { point: Some((200, 211)), front: None, score: None };
+        hover.ground_from(0, &order, (1, 1), (order[0].0.x, order[0].0.y));
+        assert_eq!(hover.front, Some(0));
+        hover.front = None; // opaque deck between the candidates
+        hover.ground_from(1, &order, (1, 1), (order[1].0.x, order[1].0.y));
+        assert_eq!(hover.front, Some(1));
+    }
+
+    #[test]
     fn painted_alpha_picks_frontmost_body_and_resets_between_frames() {
         let mut input = Input::default();
         input.hover = (20, 20);
         let units = [
             unit(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0, "X"),
             unit(2, SIDE_ENEMY, KIND_VEHICLE, 0, 0, "Y"),
-            unit(3, 2, KIND_INFANTRY, 0, 0, "Z"),
+            UnitDto { sortie: true, ..unit(3, 2, KIND_INFANTRY, 0, 0, "Z") },
         ];
         let poses = [1, 2, 3].map(|id| pick_pose(id, 21, 22));
         let order: Vec<_> = poses.iter().zip(&units).collect();
@@ -2095,6 +2233,7 @@ mod tests {
             let hover = HoverPick {
                 point: Some((20, 20)),
                 front,
+                score: None,
             };
             let hit = hover.resolve(&order, &plans, &products, |pose, unit, _| {
                 assert_eq!(pose.frame, 3);
@@ -2134,7 +2273,7 @@ mod tests {
     }
 
     #[test]
-    fn hoverable_sides_are_friend_or_visible_enemy() {
+    fn hoverable_sides_include_visible_neutral_objects() {
         let friend = unit(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0, "E1");
         let enemy = unit(2, SIDE_ENEMY, KIND_VEHICLE, 1, 0, "MTNK");
         let mut dead = enemy.clone();
@@ -2143,15 +2282,15 @@ mod tests {
         assert!(hoverable_unit(&friend));
         assert!(hoverable_unit(&enemy));
         assert!(!hoverable_unit(&dead));
-        assert!(!hoverable_unit(&neutral));
+        assert!(hoverable_unit(&neutral));
     }
 
     #[test]
-    fn skirmish_seats_4_to_9_hover_pips_passive_neutral_do_not() {
+    fn skirmish_seats_and_campaign_passive_hover_pips() {
         assert!(hoverable_side(SIDE_PLAYER));
         assert!(hoverable_side(SIDE_ENEMY));
-        assert!(!hoverable_side(2));
-        assert!(!hoverable_side(3));
+        assert!(hoverable_side(2));
+        assert!(hoverable_side(3));
         for side in 4u8..=9 {
             let u = unit(u32::from(side), side, KIND_INFANTRY, 0, 0, "E1");
             assert!(hoverable_unit(&u), "side {side} should show HP on hover");
@@ -2160,8 +2299,8 @@ mod tests {
         assert!(!hoverable_side(10));
         let passive = unit(20, 2, KIND_VEHICLE, 0, 0, "MTNK");
         let neutral = unit(21, 3, KIND_BASE, 0, 0, "GAPILL");
-        assert!(!hoverable_unit(&passive));
-        assert!(!hoverable_unit(&neutral));
+        assert!(hoverable_unit(&passive));
+        assert!(hoverable_unit(&neutral));
     }
 
     #[test]
@@ -2714,6 +2853,7 @@ mod tests {
             facing: 2,
             frame: 0,
             flash_q8: 0,
+            cell_offset: (0, 0),
             shadow_drop: 0,
             idle_ticks: 0,
             occupied: false,
@@ -2729,7 +2869,7 @@ mod tests {
         assert_eq!(chassis, Some(mid));
         assert_eq!(face, crate::motion::map_facing_from_yaw32(mid));
         assert!(hoverable_unit(&vehicle));
-        assert!(!hoverable_unit(&unit(9, 3, KIND_VEHICLE, 0, 0, "MTNK")));
+        assert!(hoverable_unit(&unit(9, 3, KIND_VEHICLE, 0, 0, "MTNK")));
     }
 
     #[test]
@@ -2897,6 +3037,7 @@ mod tests {
             facing: 0,
             frame: 0,
             flash_q8: 128,
+            cell_offset: (0, 0),
             shadow_drop: 0,
             idle_ticks: 0,
             occupied: false,
@@ -2927,6 +3068,7 @@ mod tests {
             facing: 0,
             frame: 0,
             flash_q8: 0,
+            cell_offset: (0, 0),
             shadow_drop: 0,
             idle_ticks: 0,
             occupied: false,

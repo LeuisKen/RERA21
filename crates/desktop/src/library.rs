@@ -250,6 +250,21 @@ pub struct Library {
     campaign_maps: Vec<String>,
 }
 
+fn action_lines_enabled(options: &Ini) -> bool {
+    let raw = options.get("Options", "UnitActionLines").unwrap_or("").trim();
+    !(raw.eq_ignore_ascii_case("no") || raw.eq_ignore_ascii_case("false") || raw == "0")
+}
+
+#[test]
+fn unit_action_lines_default_to_visible_and_accept_profile_overrides() {
+    for (value, visible) in [("No", false), ("FALSE", false), ("0", false),
+                             ("Yes", true), ("", true), ("unknown", true)] {
+        let text = format!("[Options]\nUnitActionLines={value}\n");
+        assert_eq!(action_lines_enabled(&Ini::parse(text.as_bytes()).unwrap()), visible);
+    }
+    assert!(action_lines_enabled(&Ini::parse(b"[Other]\nUnitActionLines=no\n").unwrap()));
+}
+
 impl Library {
     /// Open one or more player-selected resource directories for `profile` (`ra2` / `yuri`).
     ///
@@ -424,6 +439,16 @@ impl Library {
         self.profile.uses_yuri_radar_events()
     }
 
+    /// Read the player's display preference once, from the active profile.
+    pub(crate) fn unit_action_lines(&self) -> bool {
+        let file = match self.profile {
+            ProfileId::Ra2 => "ra2.ini",
+            ProfileId::Yuri => "ra2md.ini",
+        };
+        self.read(file).ok().and_then(|data| Ini::parse(&data).ok())
+            .is_none_or(|ini| action_lines_enabled(&ini))
+    }
+
     /// Read a logical asset by name (directory loose files win over MIX).
     ///
     /// Prefers the full normalized logical path in the archive. Campaign paths
@@ -461,6 +486,27 @@ impl Library {
             }
         }
         Ok(bytes)
+    }
+
+    /// Read just the fixed prefix of a sprite and the size of its source entry.
+    /// Keep the loose-file precedence and size checks of a full asset read.
+    pub(crate) fn sprite_header(&self, name: &str) -> Option<([u8; 8], usize)> {
+        let key = normalize_logical_path(name)?;
+        if self.campaign_meta.contains_key(&key) {
+            let bytes = self.read(name).ok()?;
+            return Some((bytes.get(..8)?.try_into().ok()?, bytes.len()));
+        }
+        let (path, offset, len) = if let Some(hit) = self.loose.get(&key).filter(|_| !key.contains('/')) {
+            (&hit.path, 0, usize::try_from(hit.size).ok()?)
+        } else {
+            let loc = self.locate_in_archive(&key)?;
+            (&self.sources.get(loc.source as usize)?.path, loc.offset as u64, loc.len)
+        };
+        if len < 8 || len > MAX_READ || len > MAX_BYTES {
+            return None;
+        }
+        let bytes = read_file_range(path, offset, 8).ok()?;
+        Some((bytes.try_into().ok()?, len))
     }
 
     /// True when a logical name resolves to a loose file or mounted MIX entry.
@@ -1158,6 +1204,8 @@ mod tests {
         let root = temp_root("yuri");
         let nested = td_mix(&[("inside.ini", b"NEST")]);
         let ra2md = td_mix(&[
+            ("stage.shp", b"HEAD1234remaining"),
+            ("small.shp", b"short"),
             ("cachemd.mix", nested.as_slice()),
             ("ntrlmd.mix", nested.as_slice()),
             ("conqmd.mix", nested.as_slice()),
@@ -1194,6 +1242,8 @@ mod tests {
         write_bytes(&root.join("inside.ini"), b"LOOSE");
 
         let lib = Library::open(std::slice::from_ref(&root), "yuri").expect("open yuri");
+        assert_eq!(lib.sprite_header("STAGE.SHP"), Some((*b"HEAD1234", 17)));
+        assert_eq!(lib.sprite_header("small.shp"), None);
         assert!(lib.has("xmp29u2.map"));
         assert!(lib.has("loose.map"));
         assert!(lib.has("buried.map"));

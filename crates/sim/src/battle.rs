@@ -2,6 +2,7 @@
 //! Integer grid only; no JSON, clocks, or floating point.
 
 mod abilities;
+pub mod smoke;
 pub mod houses;
 mod alert;
 mod bindings;
@@ -20,15 +21,21 @@ mod events;
 mod factory_exit;
 mod field;
 mod flow;
+mod formation;
+mod foot_move;
 mod garrison;
 mod gattling;
 mod bridge_path;
 mod ground_path;
+mod idle;
+mod infantry_scatter;
+mod ingress;
 #[cfg(test)]
 mod movement;
 mod ivan;
 mod lift;
 mod maneuvers;
+mod mining;
 mod motion;
 mod jumpjet;
 
@@ -42,6 +49,7 @@ mod playable;
 mod powers;
 mod production;
 mod projectiles;
+mod repair_fire;
 mod rings;
 mod routes;
 mod scenario;
@@ -134,13 +142,15 @@ pub const TARGETS_AIR: u8 = 2;
 /// Weapon / unit may engage any target class.
 pub const TARGETS_ALL: u8 = 3;
 
-/// One-shot visual emitted at the impact, before dead units are removed.
+/// One-shot visuals preserve the position at which the event occurred.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CombatVisualKind {
     InfantryDeath(u8),
     AirborneInfantryDeath(InfantryFall),
     VehicleDeath,
+    BuildingDeath,
     ChargeBlast,
+    WarpOut([i32; 3]),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -280,16 +290,25 @@ fn select_weapon_pref<'a>(
     pref: naval::WeaponSlotPref,
     promoted: bool,
 ) -> Option<(u8, WeaponRef<'a>)> {
+    select_slot(spec, pref, promoted, |weapon| weapon_can_hit(weapon, air, armor))
+}
+
+fn select_slot<'a>(
+    spec: &'a UnitSpec,
+    pref: naval::WeaponSlotPref,
+    promoted: bool,
+    accepts: impl Fn(WeaponRef<'a>) -> bool,
+) -> Option<(u8, WeaponRef<'a>)> {
     match pref {
         naval::WeaponSlotPref::Forbid => None,
         naval::WeaponSlotPref::Any => {
             let primary = primary_weapon(spec);
-            if weapon_can_hit(primary, air, armor) {
+            if accepts(primary) {
                 return Some((0, primary));
             }
             let secondary = spec.secondary.as_ref()?;
             let weapon = secondary_weapon(secondary);
-            if weapon_can_hit(weapon, air, armor) {
+            if accepts(weapon) {
                 Some((1, weapon))
             } else {
                 None
@@ -297,7 +316,7 @@ fn select_weapon_pref<'a>(
         }
         naval::WeaponSlotPref::Primary => {
             let primary = primary_weapon(spec);
-            if weapon_can_hit(primary, air, armor) {
+            if accepts(primary) {
                 Some((0, primary))
             } else {
                 None
@@ -306,14 +325,14 @@ fn select_weapon_pref<'a>(
         naval::WeaponSlotPref::Secondary => {
             if let Some(secondary) = spec.secondary.as_ref() {
                 let weapon = secondary_weapon(secondary);
-                if weapon_can_hit(weapon, air, armor) {
+                if accepts(weapon) {
                     Some((1, weapon))
                 } else {
                     None
                 }
             } else if promoted {
                 let primary = primary_weapon(spec);
-                if weapon_can_hit(primary, air, armor) {
+                if accepts(primary) {
                     Some((0, primary))
                 } else {
                     None
@@ -415,13 +434,20 @@ pub fn default_hp(kind: u8) -> i32 {
 /// Internal auto Guard and idle orders are never exposed here.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OrderTarget {
+    /// A friendly interaction, including entry into a neutral or hostile object.
+    /// The navigation cell may be outside the target's footprint.
+    Approach { target: u32 },
     Move { x: i32, y: i32 },
     Attack { target: u32 },
+    /// A repair weapon follows the firing line without granting hostile orders.
+    Repair { target: u32 },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Order {
     Idle,
+    /// The vehicle still owns its cell. Team scripts poll the action themselves.
+    Unfold { side: u8, facing: u8, scripted: bool },
     Move {
         x: i32,
         y: i32,
@@ -430,6 +456,9 @@ enum Order {
     Attack {
         target: u32,
     },
+    /// A restorative weapon follows a friendly contact. It cannot turn into a
+    /// hostile attack when the gunner leaves or the target changes sides.
+    Repair { target: u32 },
     /// Auto hold-fire / local counter only ([`Battle::base_defense`], local retaliate).
     /// Never chases; clears when the target leaves weapon range.
     Guard {
@@ -448,9 +477,16 @@ pub const MOBILITY_AMPHIBIOUS: u8 = 3;
 
 #[derive(Clone, Debug)]
 struct Agent {
+    /// Stable across id-sorted roster shifts. Reassigned on entry or replacement.
+    activation: u64,
+    /// Map house and the control side at the time of the permanent assignment.
+    /// This moves with the unit, including while it is in transport cargo.
+    house: Option<(u32, u8)>,
     scan: targeting::PassiveScan,
     report_variant: u16,
     ground_guard: Option<targeting::GroundGuard>,
+    /// Shared by stationary infantry and grounded jumpjet infantry on Guard.
+    sentry_idle: Option<idle::Clock>,
     order: Order,
     cooldown: u16,
     move_cooldown: u16,
@@ -464,6 +500,8 @@ struct Agent {
     speed_class: Option<crate::map::terrain::SpeedClass>,
     /// Armed worker / harvester: skips skirmish map-wide auto-attack.
     worker: bool,
+    /// This vehicle changed its ground reservation in the current movement pass.
+    ground_handoff: bool,
     /// Normally excluded from auto-acquire unless already a garrisoned building.
     ignore_auto: bool,
     /// Unlike an illegal target, this building can trigger a local flight guard.
@@ -474,8 +512,11 @@ struct Agent {
     pub(super) special: Special,
     /// Active engineer capture target id, if any.
     pub(super) engineer_target: Option<u32>,
+    /// Next walking Capture or Enter visit. Zero outside an active approach.
+    ingress_visit: u32,
     /// C4 fuse length in ticks (`None` = not a C4 infantry).
     pub(super) c4_delay: Option<u32>,
+    close_range: bool,
     /// Building accepts C4 charges.
     pub(super) can_c4: bool,
     /// Absolute tick when a planted charge detonates (`None` = uncharged).
@@ -501,8 +542,9 @@ struct Agent {
     pub(super) sleeping: bool,
     /// Campaign hunt: map-wide seek driven by [`Battle::tick_hunters`].
     pub(super) hunting: bool,
-    /// A hunting vehicle can keep a combat target while changing its approach.
-    hunt_goal: Option<(u16, u16)>,
+    /// A vehicle retains a firing position separately from the ordered object.
+    /// Used by ground Hunt, directed fire and mobile repair, never by Guard.
+    firing_goal: Option<(u16, u16)>,
     /// Land / naval targeting profile ([`NavalProfile`]).
     naval: NavalProfile,
     /// Wing launcher mask: bit0 = primary, bit1 = secondary. Zero = ordinary guns.
@@ -533,9 +575,12 @@ struct Agent {
 /// Default idle agent (worker unset). Submodules should reuse this constructor.
 fn idle_agent() -> Agent {
     Agent {
+        activation: 0,
+        house: None,
         scan: targeting::PassiveScan::new(0),
         report_variant: 0,
         ground_guard: None,
+        sentry_idle: None,
         order: Order::Idle,
         cooldown: 0,
         move_cooldown: 0,
@@ -545,12 +590,15 @@ fn idle_agent() -> Agent {
         mobility: MOBILITY_LAND,
         speed_class: None,
         worker: false,
+        ground_handoff: false,
         ignore_auto: false,
         low_threat_structure: false,
         maneuver: maneuvers::Maneuver::None,
         special: Special::default(),
         engineer_target: None,
+        ingress_visit: 0,
         c4_delay: None,
+        close_range: false,
         can_c4: false,
         charge_until: None,
         charge_attacker: None,
@@ -563,7 +611,7 @@ fn idle_agent() -> Agent {
         lift: [0, 1, 1],
         sleeping: false,
         hunting: false,
-        hunt_goal: None,
+        firing_goal: None,
         naval: NavalProfile::default(),
         wing_slots: 0,
         sortie_home: 0,
@@ -674,7 +722,11 @@ pub struct Battle {
     guard_aa_ticks: Option<u32>,
     rotor_hunt_ticks: Option<u32>,
     ground_hunt: Option<alert::GroundHunt>,
+    approach_reset: u32,
     infantry_attack_ticks: Option<u32>,
+    sabotage_ticks: u32,
+    capture_ticks: u32,
+    enter_ticks: u32,
     ground_move_ticks: Option<u32>,
     /// Ids with a building mission or passive search due after mobile actions.
     building_visits: Vec<u32>,
@@ -699,6 +751,7 @@ pub struct Battle {
     // per-order scratch
     order_ids: Vec<u32>,
     dests: Vec<(i32, i32)>,
+    formation: Vec<formation::Member>,
     shot_buf: Vec<Shot>,
     // Presentation data only. Never consumed by targeting or random streams.
     combat_visuals: Vec<CombatVisual>,
@@ -803,7 +856,11 @@ impl Battle {
             guard_aa_ticks: None,
             rotor_hunt_ticks: None,
             ground_hunt: None,
+            approach_reset: 1,
             infantry_attack_ticks: None,
+            sabotage_ticks: 14,
+            capture_ticks: 14,
+            enter_ticks: 14,
             ground_move_ticks: None,
             building_visits: Vec::new(),
             targeting_delay: 0,
@@ -819,6 +876,7 @@ impl Battle {
             bfs_stamp: 1,
             order_ids: Vec::new(),
             dests: Vec::new(),
+            formation: Vec::new(),
             shot_buf: Vec::new(),
             combat_visuals: Vec::new(),
             loss_profiles: BTreeMap::new(),
@@ -1103,6 +1161,33 @@ impl Battle {
         true
     }
 
+    /// Native commands are consumed at the next mission visit. Map placement
+    /// order is independent of the id order used for spatial lookups.
+    pub fn start_object_visits(&mut self, placements: &[(u32, u8)]) {
+        if self.tick != 0 || self.order_bank.next_activation != 0 {
+            return;
+        }
+        self.order_bank.next_activation = 1;
+        for &(id, _) in placements {
+            if let Some(i) = self.index_of(id) && self.agents[i].activation == 0 {
+                self.activate_object(i);
+            }
+        }
+        for i in 0..self.units.len() {
+            if self.agents[i].activation == 0 {
+                self.activate_object(i);
+            }
+        }
+    }
+
+    fn activate_object(&mut self, i: usize) {
+        let serial = &mut self.order_bank.next_activation;
+        if *serial != 0 {
+            self.agents[i].activation = *serial;
+            *serial += 1;
+        }
+    }
+
     /// A unit retains its report variation for the lifetime of the object.
     pub fn initialize_reports(&mut self, order: &[(u32, u8)]) {
         if self.tick == 0 {
@@ -1140,12 +1225,20 @@ impl Battle {
         self.loss_profiles = profiles;
     }
 
-    pub fn vehicle_loss(&self, id: u32) -> Option<&crate::combat::debris::Loss> {
+    pub fn combat_loss(&self, id: u32) -> Option<&crate::combat::debris::Loss> {
         self.losses.get(&id)
     }
 
-    pub fn take_vehicle_losses(&mut self) -> BTreeMap<u32, crate::combat::debris::Loss> {
+    pub fn take_combat_losses(&mut self) -> BTreeMap<u32, crate::combat::debris::Loss> {
         core::mem::take(&mut self.losses)
+    }
+
+    pub fn vehicle_loss(&self, id: u32) -> Option<&crate::combat::debris::Loss> {
+        self.combat_loss(id)
+    }
+
+    pub fn take_vehicle_losses(&mut self) -> BTreeMap<u32, crate::combat::debris::Loss> {
+        self.take_combat_losses()
     }
 
     pub fn set_site_death(&mut self, code: u8) {
@@ -1172,8 +1265,14 @@ impl Battle {
                 // Resolve the whole loss before visibility filtering. Drawing the
                 // wreck, skipping a frame or observing another house cannot
                 // change the next combat roll.
-                self.admit_vehicle_loss(ui);
+                self.admit_combat_loss(ui);
                 self.emit_visual(ui, CombatVisualKind::VehicleDeath);
+            }
+            KIND_BASE => {
+                // The foundation and type row still exist here. Selling,
+                // capturing and packing up never enter the lethal-hit path.
+                self.admit_combat_loss(ui);
+                self.emit_visual(ui, CombatVisualKind::BuildingDeath);
             }
             _ => {}
         }
@@ -1183,7 +1282,11 @@ impl Battle {
         let mut unit = self.units[ui];
         // Occupancy can already belong to the next cell during a drive.
         // Shroud, lighting and ground marks use the actual loss position.
-        let on_deck = if kind == CombatVisualKind::VehicleDeath {
+        let on_deck = if let CombatVisualKind::WarpOut([x, y, _]) = kind {
+            unit.x = (x + 128).div_euclid(256);
+            unit.y = (y + 128).div_euclid(256);
+            self.unit_on_bridge(unit.id)
+        } else if kind == CombatVisualKind::VehicleDeath {
             let ([x, y, _], deck) = self.surface_position_at(ui);
             unit.x = (x + 128).div_euclid(256);
             unit.y = (y + 128).div_euclid(256);
@@ -1223,6 +1326,33 @@ impl Battle {
         });
     }
 
+    /// Mineral processing uses the shared scenario stream. Direction,
+    /// appearance and sparkle choices use rejection sampling.
+    pub fn mineral_choice(&mut self, last: u32) -> u32 {
+        self.scenario_rng.range(0..=last)
+    }
+
+    /// Work budgets and queue priorities fold signed draws instead.
+    pub fn mineral_batch(&mut self, limit: i32) -> i32 {
+        (self.scenario_rng.next_u32() as i32).wrapping_abs() % limit.max(1) + 1
+    }
+
+    pub fn mineral_priority(&mut self, renewal: bool) -> i32 {
+        let word = self.scenario_rng.next_u32() as i32;
+        let delay = if renewal { (word % 50).abs() } else { word.wrapping_abs() % 50 };
+        (self.tick as i32).wrapping_add(delay)
+    }
+
+    /// Ground objects inhibit spread from an occupied ore patch. Only
+    /// structures also block germination underneath them. Aircraft on the
+    /// air layer do not participate.
+    pub fn mineral_occupant(&self, x: i32, y: i32) -> Option<u8> {
+        let cell = self.cell_index(x, y)?;
+        let index = self.layer_mark(cell, MOBILITY_LAND).checked_sub(1)? as usize;
+        let unit = self.units.get(index)?;
+        (unit.hp > 0).then_some(unit.kind)
+    }
+
     /// Logical tick counter after construction / steps.
     pub fn tick_count(&self) -> u32 {
         self.tick
@@ -1230,16 +1360,21 @@ impl Battle {
 
     /// Issue a move for living player mobile units. Enemy IDs and bases ignored.
     pub fn move_to(&mut self, ids: &[u32], x: i32, y: i32) {
+        self.move_mobile_group(ids, x, y, false);
+    }
+
+    /// A single-unit caller can use the result to attach effects only to an admitted move.
+    fn move_mobile_group(&mut self, ids: &[u32], x: i32, y: i32, ordinary_move: bool) -> bool {
         if self.winner.is_some() {
-            return;
+            return false;
         }
         // Reject i32 extremes that break spiral / neighbor arithmetic.
         if x == i32::MIN || y == i32::MIN || x == i32::MAX || y == i32::MAX {
-            return;
+            return false;
         }
         // Playable-mask destinations: reject without touching existing orders.
         if !self.player_dest_playable(x, y) {
-            return;
+            return false;
         }
         self.order_ids.clear();
         for &id in ids {
@@ -1255,11 +1390,15 @@ impl Battle {
         self.order_ids.sort_unstable();
         self.order_ids.dedup();
         if self.order_ids.is_empty() {
-            return;
+            return false;
         }
         self.cancel_boarding_for_orders();
         self.cancel_engineer_for_orders();
-        self.with_path_playable_gate(true, |b| b.assign_move_destinations(x, y));
+        self.with_path_playable_gate(true, |b| {
+            if !ordinary_move || !b.assign_ground_formation(x, y) {
+                b.assign_move_destinations(x, y);
+            }
+        });
         for n in 0..self.order_ids.len() {
             let id = self.order_ids[n];
             if let Some(i) = self.index_of(id) {
@@ -1270,10 +1409,22 @@ impl Battle {
                 self.agents[i].order = Order::Move { x: dx, y: dy };
                 self.agents[i].retaliate = false;
                 self.agents[i].path_outside = false;
-                // Avoid &self.order_ids + &mut self via clear_maneuver.
-                self.agents[i].maneuver = maneuvers::Maneuver::None;
+                self.start_move_maneuver(i, ordinary_move);
             }
         }
+        true
+    }
+
+    /// Same ownership, weapon and target gates as an immediate player attack.
+    pub fn can_player_attack(&self, ids: &[u32], target: u32) -> bool {
+        let Some(ti) = self.index_of(target) else { return false; };
+        self.winner.is_none() && self.units[ti].hp > 0
+            && self.hostile(SIDE_PLAYER, self.units[ti].side)
+            && ids.iter().any(|&id| self.index_of(id).is_some_and(|i| {
+                self.units[i].side == SIDE_PLAYER && self.units[i].hp > 0
+                    && self.agents[i].motion.bridge_fall == 0
+                    && (self.can_engage_target(i, ti) || self.c4_pair(i, ti))
+            }))
     }
 
     /// Issue an attack for living player units. Ignores enemy IDs and invalid targets.
@@ -1317,12 +1468,23 @@ impl Battle {
             let id = self.order_ids[n];
             if let Some(i) = self.index_of(id) {
                 turret::cancel_body_turning(&mut self.agents[i].body);
-                self.agents[i].order = Order::Attack { target };
-                self.agents[i].retaliate = false;
-                self.agents[i].path_outside = false;
-                self.agents[i].maneuver = maneuvers::Maneuver::None;
+                self.assign_explicit_attack(i, target);
             }
         }
+    }
+
+    // Normal, forced and scripted attacks enter the same mission. An
+    // autonomous response may instead retain a guard's pending deadline.
+    fn assign_explicit_attack(&mut self, i: usize, target: u32) {
+        if self.is_walking_infantry(i) {
+            self.agents[i].scan.visit = self.tick.saturating_add(1);
+        }
+        let agent = &mut self.agents[i];
+        agent.order = Order::Attack { target };
+        agent.firing_goal = None;
+        agent.retaliate = false;
+        agent.path_outside = false;
+        agent.maneuver = maneuvers::Maneuver::None;
     }
 
     /// Lend `order_ids` to boarding cancel without cloning the Vec.
@@ -1337,10 +1499,13 @@ impl Battle {
         for &id in &ids {
             if let Some(i) = self.index_of(id) {
                 self.agents[i].garrison_target = None;
+                self.agents[i].ingress_visit = 0;
                 self.agents[i].sleeping = false;
                 self.agents[i].hunting = false;
+                self.agents[i].firing_goal = None;
                 self.agents[i].motion.parked_guard = false;
                 self.agents[i].motion.guard_station = None;
+                self.agents[i].motion.mining_approach = 0;
                 self.agents[i].scan.ordered();
             }
         }
@@ -1499,10 +1664,7 @@ impl Battle {
             let id = self.order_ids[n];
             if let Some(i) = self.index_of(id) {
                 turret::cancel_body_turning(&mut self.agents[i].body);
-                self.agents[i].order = Order::Attack { target };
-                self.agents[i].retaliate = false;
-                self.agents[i].path_outside = false;
-                self.agents[i].maneuver = maneuvers::Maneuver::None;
+                self.assign_explicit_attack(i, target);
             }
         }
     }
@@ -1548,6 +1710,14 @@ impl Battle {
         }
     }
 
+    /// A demolition approach is still an attack command for a mixed squad.
+    pub fn approaches_for_demolition(&self, id: u32, target: u32) -> bool {
+        let (Some(i), Some(t)) = (self.index_of(id), self.index_of(target)) else {
+            return false;
+        };
+        self.units[i].side == SIDE_PLAYER && self.c4_pair(i, t)
+    }
+
     /// Read-only explicit living-player Move / Attack target.
     ///
     /// Returns the scattered Move cell or Attack target id actually stored on the
@@ -1563,17 +1733,40 @@ impl Battle {
             return None;
         }
         match self.agents[i].order {
-            Order::Move { .. } if self.agents[i].maneuver == maneuvers::Maneuver::ClearView => None,
+            Order::Move { .. } if matches!(self.agents[i].maneuver,
+                maneuvers::Maneuver::GuardMove | maneuvers::Maneuver::C4Retreat { .. }) => None,
+            Order::Attack { .. } if self.agents[i].maneuver == maneuvers::Maneuver::C4Planted => None,
             Order::Move { x, y } => Some(OrderTarget::Move { x, y }),
+            Order::Repair { target } => {
+                let ti = self.index_of(target)?;
+                self.repair_weapon(i, ti).map(|_| OrderTarget::Repair { target })
+            }
             Order::Attack { target } => {
                 let ti = self.index_of(target)?;
                 if self.units[ti].hp <= 0 {
                     return None;
                 }
+                if self.c4_pair(i, ti) {
+                    return Some(OrderTarget::Approach { target });
+                }
                 Some(OrderTarget::Attack { target })
             }
-            Order::Idle | Order::Guard { .. } => None,
+            Order::Idle | Order::Unfold { .. } | Order::Guard { .. } => None,
         }
+    }
+
+    /// Resolve the active object reservation before consulting the path order.
+    /// A stationary unit at a door may still be waiting to enter.
+    pub fn player_interaction_target(&self, id: u32) -> Option<u32> {
+        let i = self.index_of(id)?;
+        let u = &self.units[i];
+        if self.winner.is_some() || u.side != SIDE_PLAYER || u.hp <= 0 {
+            return None;
+        }
+        let a = &self.agents[i];
+        a.engineer_target.or(a.garrison_target)
+            .or_else(|| self.boarding_destination(id))
+            .or_else(|| self.entry_destination(id))
     }
 
     /// Advance one deterministic simulation tick.
@@ -1586,14 +1779,23 @@ impl Battle {
 
     fn tick_cooldowns(&mut self) {
         for ui in 0..self.agents.len() {
+            if let Order::Attack { target } = self.agents[ui].order
+                && self.tick >= self.agents[ui].scan.visit
+                && self.units[ui].hp > 0
+                && self.is_walking_infantry(ui)
+            {
+                self.visit_walking_attack(ui, target);
+            }
             // Stride age depends on move_cooldown. Sample before spending it.
             self.remember_drive_target(ui);
             let a = &mut self.agents[ui];
+            a.ground_handoff = false;
             if a.cooldown > 0 {
                 a.cooldown -= 1;
             }
             if a.move_cooldown > 0 {
                 a.move_cooldown -= 1;
+                if let Some(walk) = &mut a.motion.walk { walk.advance(); }
             }
         }
     }
@@ -1815,8 +2017,14 @@ impl Battle {
     fn resolve_movement(&mut self) {
         // Occupancy is maintained across moves; rebuild only when marked dirty.
         self.ensure_occupancy();
-        // Units stay sorted by id; iterate in place.
-        for ui in 0..self.units.len() {
+        self.resolve_movers(0..self.units.len(), false);
+    }
+
+    // An immediate locomotor visit reserves a sub-cell during the mission,
+    // before its next deadline is drawn. Both paths share collision checks,
+    // bridge membership, occupation, route advancement and stride timing.
+    fn resolve_movers(&mut self, movers: core::ops::Range<usize>, immediate: bool) {
+        for ui in movers {
             if self.units[ui].hp <= 0 {
                 continue;
             }
@@ -1833,8 +2041,18 @@ impl Battle {
             if self.agents[ui].motion.sail.needs_update() && self.advance_ship(ui) {
                 continue;
             }
+            // Mission visits also run during a stride, before the first
+            // empty spot in the next cell can be reserved.
+            if self.agents[ui].maneuver == maneuvers::Maneuver::WalkMove {
+                self.visit_walk_move(ui);
+            }
+            if self.agents[ui].ingress_visit != 0 && !self.visit_ingress(ui) {
+                continue;
+            }
             let exit = self.advance_drive_path(ui);
-            if self.waiting_for_drive_turn(ui) || self.agents[ui].move_cooldown > 0 {
+            if self.waiting_for_drive_turn(ui) || self.agents[ui].move_cooldown > 0
+                || (self.tick != 0 && self.agents[ui].motion.walk_arrival == self.tick)
+            {
                 continue;
             }
             if self.agents[ui].motion.jet != 0 && self.advance_rotor_move(ui) {
@@ -1849,6 +2067,7 @@ impl Battle {
                 None
             };
             let mut coasting = false;
+            let mut immediate_walk = immediate;
             let goal = match self.agents[ui].order {
                 _ if station.is_some() => station,
                 _ if exit.is_some() => exit,
@@ -1864,20 +2083,22 @@ impl Battle {
                         self.agents[ui].order = Order::Idle;
                         continue;
                     }
-                    // Explicit Attack C4: approach footprint edge, not weapon range.
+                    // Explicit sabotage uses its own entry route, independent of weapon range.
                     if !guard && self.c4_pair(ui, ti) {
-                        match self.c4_goal(ui, ti) {
-                            Some(goal) => Some(goal),
-                            None => continue,
-                        }
-                    } else if !guard && self.ivan_weapon_vs(ui, ti) {
-                        // Timed charge: already planted → stop; else chase by
-                        // footprint+range until in placement window.
-                        if self.has_ivan_charge(self.units[ti].id) {
-                            self.agents[ui].order = Order::Idle;
-                            continue;
-                        }
-                        if !self.charge_target_open(target) || !self.can_engage_target(ui, ti) {
+                        let Some(goal) = self.c4_goal(ui, ti) else { continue };
+                        // Only the successful nearby scatter processes its
+                        // new destination immediately. Later strides and
+                        // directed scatters use normal movement admission.
+                        immediate_walk = matches!(
+                            self.agents[ui].maneuver,
+                            maneuvers::Maneuver::C4Retreat {
+                                leg: maneuvers::C4Leg::Sabotage, ..
+                            }
+                        );
+                        Some(goal)
+                    } else if !guard && self.charge_weapon_vs(ui, ti) {
+                        if !self.charge_action_ready(ui, ti) {
+                            self.clear_maneuver(ui);
                             self.agents[ui].order = Order::Idle;
                             continue;
                         }
@@ -1906,6 +2127,9 @@ impl Battle {
                             self.units[ti].y,
                         );
                         if self.in_attack_range(ui, ti, dist) {
+                            if !self.timed_ground_hunter(ui) {
+                                self.agents[ui].firing_goal = None;
+                            }
                             if guard || braced || !self.jumpjet_coasts(ui, ti, dist) {
                                 continue;
                             }
@@ -1926,11 +2150,22 @@ impl Battle {
                             continue;
                         }
                         if self.timed_ground_hunter(ui) {
-                            self.agents[ui].hunt_goal.map(|(x, y)| (i32::from(x), i32::from(y)))
+                            self.agents[ui].firing_goal.map(|(x, y)| (i32::from(x), i32::from(y)))
                         } else {
-                            self.firing_step(ui, ti).or(Some((self.units[ti].x, self.units[ti].y)))
+                            self.ordered_firing_destination(ui, ti)
                         }
                     }
+                }
+                Order::Repair { target } => self.repair_destination(ui, target),
+                Order::Unfold { side, facing, scripted } => {
+                    if self.units[ui].side != side || self.is_controlled(self.units[ui].id) {
+                        self.agents[ui].order = Order::Idle;
+                    } else if !scripted {
+                        self.order_bank.unfold_ready.push(self.units[ui].id);
+                    } else if self.face_for_unfold(ui, facing) {
+                        self.agents[ui].order = Order::Idle;
+                    }
+                    continue;
                 }
                 Order::Idle => None,
             };
@@ -1940,7 +2175,9 @@ impl Battle {
             let ux = self.units[ui].x;
             let uy = self.units[ui].y;
             if ux == gx && uy == gy {
-                if matches!(self.agents[ui].order, Order::Move { .. }) {
+                if matches!(self.agents[ui].order, Order::Move { .. })
+                    && !matches!(self.agents[ui].maneuver, maneuvers::Maneuver::C4Retreat { .. })
+                {
                     self.agents[ui].order = Order::Idle;
                     self.agents[ui].path_outside = false;
                     self.clear_maneuver(ui);
@@ -1951,12 +2188,26 @@ impl Battle {
             // Only an active script Move may leave the mask; chase / player Move stay gated.
             let restrict = !(self.agents[ui].path_outside
                 && matches!(self.agents[ui].order, Order::Move { .. }));
-            // Scaled garrison Move-Inside: step onto the target footprint without
-            // rewriting shared path helpers; ignore only that shelter's mark.
+            // Scaled building ingress: step onto the target footprint without
+            // rewriting shared path helpers; ignore only the reserved building's mark.
+            let board = self.boarding_step(ui, (gx, gy));
+            if matches!(board, Some(transport::BoardingStep::Wait)) {
+                continue;
+            }
+            let boarding_deck = match board {
+                Some(transport::BoardingStep::Enter { deck }) => Some(deck),
+                _ => None,
+            };
             let (stepped, entering) = self.with_path_playable_gate(restrict, |b| {
+                if let Some(transport::BoardingStep::Approach(x, y)) = board {
+                    return (b.next_step_ungated(ux, uy, x, y, uid), false);
+                }
+                if boarding_deck.is_some() {
+                    return (Some((gx, gy)), false);
+                }
                 if let Some(step) = station { return (Some(step), false); }
                 if let Some(step) = exit { return (Some(step), false); }
-                match b.garrison_ingress_step(ui) {
+                match b.building_ingress_step(ui) {
                     Some(n) => (Some(n), true),
                     None => (b.next_step_ungated(ux, uy, gx, gy, uid), false),
                 }
@@ -1977,10 +2228,18 @@ impl Battle {
                     && self.agents[ui].mobility != MOBILITY_FLY;
                 // Only a ground path produces an arrival layer. Direct doorway
                 // and aircraft steps must never inherit another mover's result.
-                let on_bridge = !entering && exit.is_none() && station.is_none()
+                let on_bridge = boarding_deck.unwrap_or_else(|| !entering && exit.is_none() && station.is_none()
                     && self.agents[ui].mobility != MOBILITY_FLY
                     && self.last_path_on_bridge()
-                    && self.terrain_grid().and_then(|g| g.get(nx, ny)).is_some_and(|c| c.has_bridge());
+                    && self.terrain_grid().and_then(|g| g.get(nx, ny)).is_some_and(|c| c.has_bridge()));
+                let walk = if self.is_walking_infantry(ui) {
+                    let Some(leg) = self.walking_leg(ui, (nx, ny), on_bridge, boarding_deck.is_some()) else {
+                        continue;
+                    };
+                    Some(leg)
+                } else {
+                    None
+                };
                 // Release from-sub before vacating the layer mark so stayers promote.
                 if infantry {
                     self.infantry_release_at(uid, ux, uy);
@@ -1988,16 +2247,29 @@ impl Battle {
                 if let (Some(f), Some(t)) = (from, to) {
                     let mode = self.agents[ui].mobility;
                     let mark = (ui as u32).saturating_add(1);
+                    if f != t && self.units[ui].kind == KIND_TANK
+                        && matches!(mode, MOBILITY_LAND | MOBILITY_AMPHIBIOUS)
+                    {
+                        self.agents[ui].ground_handoff = true;
+                        if self.layer_mark(f, mode) == mark {
+                            self.order_bank.vacated_ground.push((f, uid));
+                        }
+                    }
                     self.occ_vacate_ground(f, mode, mark);
-                    if on_bridge && self.high_deck_at(t) {
+                    if boarding_deck.is_some() {
+                        // The host keeps its solid mark. Only the passenger's
+                        // sub-cell is reserved during the last walking stride.
+                    } else if on_bridge && self.high_deck_at(t) {
                         self.deck_traffic.entry(t).or_default().id = uid;
                     } else {
                         let cur = self.layer_mark(t, mode);
                         let soft_inf =
                             cur != 0 && cur != mark && infantry && self.mark_is_living_infantry(cur);
                         let soft_shelter =
-                            cur != 0 && cur != mark && self.garrison_ingress_covers_mark(ui, cur);
-                        if soft_inf || soft_shelter {
+                            cur != 0 && cur != mark && self.building_ingress_covers_mark(ui, cur);
+                        let driveway = cur != 0 && cur != mark && !infantry
+                            && self.vehicle_lane((cur - 1) as usize, t, uid);
+                        if soft_inf || soft_shelter || driveway {
                             // Keep prior infantry / target shelter under cover.
                             self.occ_covered.entry(t).or_insert(cur);
                         }
@@ -2014,13 +2286,21 @@ impl Battle {
                 self.units[ui].y = ny;
                 // Claim destination sub-cell before on_cell_entered (path tiles sync).
                 if infantry {
-                    let _ = self.infantry_claim_at(uid, nx, ny, None);
+                    let _ = self.infantry_claim_at(uid, nx, ny, walk.map(|leg| leg.spot));
                 }
                 if station.is_none() {
                     self.note_turret_body_step(ui, dx, dy);
                 }
-                self.agents[ui].move_cooldown = self.commit_travel_stride(ui, dx != 0 && dy != 0, coasting);
+                self.agents[ui].move_cooldown = match walk {
+                    Some(leg) => {
+                        self.consume_ground_step(ui);
+                        self.commit_walk(ui, leg, immediate_walk)
+                    }
+                    None => self.commit_travel_stride(ui, dx != 0 && dy != 0, coasting),
+                };
                 if !self.agents[ui].motion.sail.underway()
+                    && !matches!(self.agents[ui].maneuver,
+                        maneuvers::Maneuver::C4Retreat { .. } | maneuvers::Maneuver::WalkMove)
                     && matches!(self.agents[ui].order, Order::Move { x, y } if x == nx && y == ny)
                 {
                     self.agents[ui].order = Order::Idle;
@@ -2067,6 +2347,19 @@ impl Battle {
         }
     }
 
+    /// Only uninterrupted aim on the same target advances the action.
+    /// The combat pass takes the prior request before testing eligibility.
+    fn infantry_release_ready(&mut self, ui: usize, target: u32, prior: (u32, u32), delay: u16) -> bool {
+        let due = if prior.0 == target && prior.1 >= self.tick {
+            prior.1
+        } else {
+            self.tick.saturating_add(u32::from(delay))
+        };
+        self.agents[ui].scan.firing_at_id = target;
+        self.agents[ui].scan.fire_at = due;
+        due == self.tick
+    }
+
     fn resolve_combat(&mut self) {
         // A prior delayed impact may already have emitted reflected rays.
         let prior = self.shot_buf.len();
@@ -2087,14 +2380,14 @@ impl Battle {
                 continue;
             }
             let flight_infantry = self.units[ui].kind == KIND_INFANTRY && self.agents[ui].motion.jet != 0;
-            let previous_action = if flight_infantry {
+            let previous_action = if self.units[ui].kind == KIND_INFANTRY {
                 let scan = &mut self.agents[ui].scan;
                 (core::mem::take(&mut scan.firing_at_id), core::mem::take(&mut scan.fire_at))
             } else {
                 (0, 0)
             };
             let target = match self.agents[ui].order {
-                Order::Attack { target } | Order::Guard { target } => target,
+                Order::Attack { target } | Order::Guard { target } | Order::Repair { target } => target,
                 _ => continue,
             };
             let Some(ti) = self.index_of(target) else {
@@ -2105,6 +2398,11 @@ impl Battle {
                 self.agents[ui].order = Order::Idle;
                 continue;
             }
+            // Restorative fire has an independent relation and ammunition gate.
+            if matches!(self.agents[ui].order, Order::Repair { .. }) {
+                self.resolve_repair_fire(ui, ti);
+                continue;
+            }
             // Explicit Attack C4: plant before the neutral / hostile fire gate; Guard never plants.
             // Legal empty-neutral shelters plant here; other neutrals still idle below.
             if matches!(self.agents[ui].order, Order::Attack { .. }) && self.c4_pair(ui, ti) {
@@ -2113,15 +2411,26 @@ impl Battle {
             }
             // A contact charge is an explicit utility order. It has no flight
             // time and does not deal the weapon's nominal impact damage.
-            if matches!(self.agents[ui].order, Order::Attack { .. }) && self.ivan_weapon_vs(ui, ti) {
-                if !self.charge_target_open(target) || !self.can_engage_target(ui, ti) {
+            if matches!(self.agents[ui].order, Order::Attack { .. }) && self.charge_weapon_vs(ui, ti) {
+                if !self.charge_action_ready(ui, ti) {
+                    self.clear_maneuver(ui);
                     self.agents[ui].order = Order::Idle;
                 } else if self.agents[ui].cooldown == 0 && self.ivan_in_range(ui, ti)
                     && self.turret_may_fire(ui, ti) && self.body_may_fire(ui, ti)
                 {
                     if let Some((slot, weapon)) = self.select_engage_weapon(ui, ti) {
                         let rof = weapon.rof;
+                        if self.units[ui].kind == KIND_INFANTRY {
+                            let delay = self.agents[ui].ballistics[usize::from(slot)].contact_fire_up;
+                            if !self.infantry_release_ready(ui, target, previous_action, delay) {
+                                continue;
+                            }
+                        }
                         self.warhead_hit(ui, ti, 0, slot, None);
+                        if self.agents[ui].special.engineer {
+                            self.agents[ui].order = Order::Idle;
+                            self.clear_maneuver(ui);
+                        }
                         self.agents[ui].cooldown = rof;
                     }
                 }
@@ -2433,7 +2742,9 @@ impl Battle {
                 } else {
                     !air && self.bfs_seen[i] == stamp
                 };
-                !claimed && !self.assign_cell_blocked(i, mode, upper, &[])
+                !claimed && (!self.assign_cell_blocked(i, mode, upper, &[])
+                    || ui.is_some_and(|ui| self.is_walking_infantry(ui)
+                        && self.walk_cell_open(i, upper, id, self.units[ui].side)))
             });
             if let Some(cell) = cell {
                 if !air {
@@ -2499,6 +2810,11 @@ impl Battle {
         let goal = self
             .nearest_open_toward(gx, gy, self_id)
             .unwrap_or((gx, gy));
+        let goal = if goal != (gx, gy) {
+            self.mining_approach(self_id, (sx, sy), (gx, gy)).unwrap_or(goal)
+        } else {
+            goal
+        };
         if sx == goal.0 && sy == goal.1 {
             return None;
         }
@@ -2629,16 +2945,22 @@ impl Battle {
     }
 
     fn passable_for(&self, x: i32, y: i32, self_id: u32) -> bool {
-        let mode = self.mobility_of(self_id);
-        let Some((i, deck)) = self.move_surface(x, y, mode, Some(self_id)) else {
+        let ui = self.index_of(self_id);
+        let mode = ui.map_or(MOBILITY_LAND, |i| self.agents[i].mobility);
+        let mover = ui.map(|i| (i, self.ground_mover_at(self_id, mode, Some(i))));
+        let Some((i, deck)) = self.move_surface_at(x, y, mode, mover) else {
             return false;
         };
-        let occ = if deck && self.high_deck_at(i) { self.deck_mark(i, true) } else { self.layer_mark(i, mode) };
+        let upper = deck && self.high_deck_at(i);
+        if let Some(ui) = ui && self.is_walking_infantry(ui) {
+            return self.walk_cell_open(i, upper, self_id, self.units[ui].side);
+        }
+        let occ = if upper { self.deck_mark(i, true) } else { self.layer_mark(i, mode) };
         if occ == 0 {
             return true;
         }
         let oi = (occ - 1) as usize;
-        oi < self.units.len() && self.units[oi].id == self_id
+        oi < self.units.len() && (self.units[oi].id == self_id || self.vehicle_lane(oi, i, self_id))
     }
 
     fn mobility_of(&self, id: u32) -> u8 {
@@ -2752,7 +3074,7 @@ impl Battle {
     }
 
     fn has_weapon(&self, ui: usize) -> bool {
-        // Ordinary engineers capture only — never auto-treated as gunners.
+        // A disarm tool must never participate in automatic fire.
         if self.agents[ui].special.engineer {
             return false;
         }
@@ -2822,7 +3144,12 @@ impl Battle {
         }
         let air = self.air_target(ti);
         let armor = self.agents[ti].spec.map(|s| s.armor).unwrap_or(0);
-        let pref = if air {
+        let pref = self.weapon_preference(ai, ti, air);
+        select_weapon_pref(spec, air, armor, pref, self.agents[ai].naval.promoted)
+    }
+
+    fn weapon_preference(&self, ai: usize, ti: usize, air: bool) -> naval::WeaponSlotPref {
+        if air {
             // Fast path: airborne targets ignore land/naval taboos.
             naval::WeaponSlotPref::Any
         } else if self.is_water_target(ti) {
@@ -2834,8 +3161,7 @@ impl Battle {
         } else {
             // Default land=0 → Any (same as legacy select_weapon).
             naval::land_slot(self.agents[ai].naval.land)
-        };
-        select_weapon_pref(spec, air, armor, pref, self.agents[ai].naval.promoted)
+        }
     }
 
     /// Water-zone target: pure naval, water building / floater, amphib on water, or submerged.
@@ -3133,7 +3459,35 @@ impl Battle {
             .is_some_and(|s| s.pick_ground(INFANTRY_SUB_CELLS[0], self.terrain_object_mask(x, y)).is_some())
     }
 
-    /// Rebuild sub-cell table from living infantry (id order). Deterministic.
+    /// Assign authored positions after surface and mobility binding. Vacate all
+    /// provisional spots first, so a later actor cannot block an earlier swap.
+    pub fn seed_infantry_spots(&mut self, placements: &[(u32, u8)]) {
+        if !self.campaign || self.tick != 0 {
+            return;
+        }
+        for &(id, raw) in placements {
+            let Some(i) = self.index_of(id) else { continue; };
+            let u = self.units[i];
+            if raw <= 4 && u.hp > 0 && u.kind == KIND_INFANTRY && self.agents[i].mobility != MOBILITY_FLY {
+                self.infantry_release_at(id, u.x, u.y);
+            }
+        }
+        for &(id, raw) in placements {
+            let Some(i) = self.index_of(id) else { continue; };
+            let u = self.units[i];
+            if raw > 4 || u.hp <= 0 || u.kind != KIND_INFANTRY {
+                continue;
+            }
+            if self.agents[i].motion.jet != 0 {
+                self.seed_jumpjet_spot(id, raw);
+            } else if self.agents[i].mobility != MOBILITY_FLY {
+                let requested = if raw <= 1 { 0 } else { raw };
+                self.infantry_claim_at(id, u.x, u.y, Some(requested));
+            }
+        }
+    }
+
+    /// Rebuild the sub-cell table in stable unit order.
     pub(crate) fn reseed_infantry_subs(&mut self) {
         self.assign_infantry_spots(None);
     }
@@ -3730,6 +4084,26 @@ mod tests {
         b.move_to(&[1], 1, i32::MIN);
         b.tick();
         assert_eq!(b.units().iter().find(|u| u.id == 1).unwrap().y, 0);
+    }
+
+    #[test]
+    fn campaign_ground_spots_preserve_a_swap_and_both_center_codes() {
+        let mut b = Battle::new(12, 12, vec![
+            u(1, SIDE_PLAYER, KIND_INFANTRY, 3, 4),
+            u(2, SIDE_PLAYER, KIND_INFANTRY, 3, 4),
+            u(3, SIDE_PLAYER, KIND_INFANTRY, 3, 4),
+            u(4, SIDE_PLAYER, KIND_INFANTRY, 4, 4),
+            u(5, SIDE_PLAYER, KIND_INFANTRY, 5, 4),
+            u(6, SIDE_ENEMY, KIND_TANK, 11, 11),
+        ], open_map(12, 12));
+        b.set_campaign(true);
+        b.seed_infantry_spots(&[(1, 4), (2, 3), (3, 2), (4, 0), (5, 1)]);
+        for (id, slot) in [(1,4), (2,3), (3,2), (4,0), (5,0)] {
+            assert_eq!(b.unit_sub_cell(id), Some(slot));
+        }
+        b.tick();
+        b.seed_infantry_spots(&[(1, 0)]);
+        assert_eq!(b.unit_sub_cell(1), Some(4));
     }
 
     #[test]

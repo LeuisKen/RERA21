@@ -390,6 +390,10 @@ impl Factory {
         self.primary.get(slot)
     }
 
+    pub(super) fn is_primary(&self, producer: u32, techno: &Techno) -> bool {
+        producer_slot(techno).is_some_and(|slot| self.primary_factory(slot) == Some(producer))
+    }
+
     /// Set rally cell for a living player factory building.
     pub(super) fn set_rally(&mut self, producer: u32, x: i32, y: i32) -> bool {
         if self.live_factories.binary_search(&producer).is_err() {
@@ -2011,7 +2015,7 @@ fn commit_place(
     );
     let _ = configure_techno(b, id, techno);
     register_apron_if_needed(b, rules, meta, id);
-    let _ = b.begin_buildup(id, rules.buildup_ticks);
+    super::construction::Placement::Player.begin(b, id, rules, techno);
     *next_id = next_id.saturating_add(1);
     Ok(id)
 }

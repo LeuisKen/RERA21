@@ -11,7 +11,7 @@ const LAYER_BYTES: usize = 8 * 1024 * 1024;
 #[derive(Clone, Eq, Hash, PartialEq)]
 struct Key {
     stem: Rc<str>,
-    team: [u8; 3],
+    team: super::Paint,
     frame: usize,
     angle: u32,
     rotating: bool,
@@ -127,7 +127,6 @@ impl Layers {
         let layer = Rc::new(rasterize_vxl(
             parts,
             pal,
-            key.team,
             f32::from_bits(key.angle),
             None,
             key.frame,
@@ -150,7 +149,7 @@ impl Layers {
         stem: &str,
         parts: &[VxlPart],
         pal: VoxelPalette<'_>,
-        team: [u8; 3],
+        team: super::Paint,
         angles: (f32, f32),
         frame: usize,
     ) -> Option<CachedSprite> {

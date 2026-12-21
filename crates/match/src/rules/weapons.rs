@@ -804,6 +804,8 @@ pub(crate) fn parse_ballistics(
     burst_delays: &[u8; MAX_BURST_DELAYS],
 ) -> Ballistics {
     let mut ballistics = Ballistics::default();
+    ballistics.cell_rangefinding =
+        parse_bool(lookup.value(weapon, "CellRangefinding").unwrap_or(""), false);
     ballistics.laser_id = super::map_get_normalized(&lookup.laser_ids, weapon)
         .copied()
         .unwrap_or_default();

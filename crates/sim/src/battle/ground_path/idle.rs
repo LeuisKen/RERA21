@@ -30,6 +30,24 @@ impl Battle {
         if source.ramp != 0 || !self.covered_ground(grid, x, y, source.z) {
             return None;
         }
+        self.nearby_ground_destination(ui, frame, |_, _| true)
+    }
+
+    /// Choose a passable square-ring candidate using the current frame.
+    /// Callers provide any extra exclusions, such as a foundation being vacated.
+    pub(in crate::battle) fn nearby_ground_destination(
+        &self,
+        ui: usize,
+        frame: u32,
+        allowed: impl Fn(i32, i32) -> bool,
+    ) -> Option<(i32, i32)> {
+        let u = self.units[ui];
+        let (x, y) = (u.x, u.y);
+        let grid = self.terrain_grid();
+        let level = match grid {
+            Some(grid) => grid.get(x, y)?.z,
+            None => self.ground_levels.get(self.cell_index(x, y)?).copied().unwrap_or(0),
+        };
         let mover = self.ground_mover_facts(u.id, self.agents[ui].mobility);
         // The nearby-cell search chooses from the first ring with visible
         // ground. Its 24 slots and 32 rings are specific to this search.
@@ -40,21 +58,28 @@ impl Battle {
             let rows = (-r..=r).flat_map(|d| [(x + d, y - r), (x + d, y + r)]);
             let sides = (1 - r..r).flat_map(|d| [(x - r, y + d), (x + r, y + d)]);
             for (tx, ty) in rows.chain(sides) {
-                let Some(tile) = grid.get(tx, ty) else {
-                    continue;
-                };
-                if u16::from(source.z).abs_diff(tile.height(tile.is_high_bridge())) >= 2
-                    || !self.cell_playable(tx, ty)
-                {
-                    continue;
-                }
                 let Some(cell) = self.cell_index(tx, ty) else {
                     continue;
+                };
+                if !self.cell_playable(tx, ty) || !allowed(tx, ty) {
+                    continue;
+                }
+                let projection = if let Some(grid) = grid {
+                    let Some(tile) = grid.get(tx, ty) else { continue };
+                    if u16::from(level).abs_diff(tile.height(tile.is_high_bridge())) >= 2 {
+                        continue;
+                    }
+                    Some((grid, tile.z))
+                } else {
+                    if self.ground_levels.get(cell).is_some_and(|&h| level.abs_diff(h) >= 2) {
+                        continue;
+                    }
+                    None
                 };
                 if !self.ground_cell_ok_at(cell, false, &mover) {
                     continue;
                 }
-                if self.covered_ground(grid, tx, ty, tile.z) {
+                if projection.is_some_and(|(grid, z)| self.covered_ground(grid, tx, ty, z)) {
                     choices[choices.len() - 1 - n + direct] = (tx, ty);
                 } else {
                     choices[direct] = (tx, ty);
@@ -114,7 +139,7 @@ impl Battle {
             if let Some((x, y)) = self.idle_destination(ui, frame) {
                 let a = &mut self.agents[ui];
                 a.order = Order::Move { x, y };
-                a.maneuver = Maneuver::ClearView;
+                a.maneuver = Maneuver::GuardMove;
                 a.path_outside = false;
             }
         }

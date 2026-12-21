@@ -1,4 +1,4 @@
-//! Ground Hunt keeps a navigation cell separately from its weapon target.
+//! Ground vehicle fire and repair keep a navigation cell separately from the weapon target.
 
 use crate::battle::{Battle, KIND_BASE, airfield::steering, chebyshev, range_square};
 
@@ -30,7 +30,36 @@ impl Battle {
         if self.in_attack_range(ai, ti, d) || self.below_weapon_minimum(ai, ti, d) {
             return None;
         }
-        let (slot, weapon) = self.select_engage_weapon(ai, ti)?;
+        self.firing_approach(ai, ti, previous, reset)
+    }
+
+    /// Called at a free movement boundary, after each mission's target,
+    /// minimum range, and live contact checks. A reserved cell alone does
+    /// not end the approach. A paid stride follows the normal drive clock.
+    pub(in crate::battle) fn ordered_firing_destination(
+        &mut self, ai: usize, ti: usize,
+    ) -> Option<Cell> {
+        let t = self.units[ti];
+        if !self.is_ground_drive(ai) || self.agents[ai].worker
+            || self.agents[ai].spec.is_none() || self.air_target(ti)
+            || self.agents[ti].mobility == crate::battle::MOBILITY_FLY || self.is_water_target(ti)
+        {
+            self.agents[ai].firing_goal = None;
+            return self.firing_step(ai, ti).or(Some((t.x, t.y)));
+        }
+        let prior = self.agents[ai].firing_goal.filter(|&(x, y)| {
+            (i32::from(x), i32::from(y)) != (self.units[ai].x, self.units[ai].y)
+        });
+        let next = self.firing_approach(ai, ti, prior, self.approach_reset);
+        self.agents[ai].firing_goal = next;
+        next.map(|(x, y)| (i32::from(x), i32::from(y)))
+    }
+
+    fn firing_approach(
+        &mut self, ai: usize, ti: usize, previous: Option<(u16, u16)>, reset: u32,
+    ) -> Option<(u16, u16)> {
+        let t = self.units[ti];
+        let (slot, weapon) = self.tracked_weapon(ai, ti)?;
         let range = weapon.range_256;
         if range <= 0 || range == i32::MAX {
             return self.firing_step(ai, ti).map(|(x, y)| (x as u16, y as u16));
@@ -216,6 +245,84 @@ mod tests {
         b
     }
 
+    fn field_pair(source: Cell, target: Cell, repair: bool) -> Battle {
+        let side = if repair { SIDE_PLAYER } else { SIDE_ENEMY };
+        let mut receiver = unit(2, side, KIND_TANK, target.0, target.1);
+        receiver.hp = 200;
+        let mut b = Battle::new(24, 24, vec![
+            unit(1, SIDE_PLAYER, KIND_TANK, source.0, source.1),
+            receiver,
+            unit(3, SIDE_ENEMY, KIND_TANK, 22, 21),
+        ], vec![false; 24 * 24]);
+        b.set_campaign(true);
+        let mut weapon = spec(460);
+        if repair { weapon.damage = -50; }
+        bind_drive(&mut b, 1, weapon);
+        let unarmed = UnitSpec { damage: 0, ..spec(0) };
+        assert!(b.configure(2, unarmed));
+        assert!(b.configure(3, unarmed));
+        b.ensure_occupancy();
+        if repair {
+            assert_eq!(b.order_repair_target(&[1], 2), &[1]);
+        } else {
+            b.attack(&[1], 2);
+        }
+        b
+    }
+
+    #[test]
+    fn vehicle_fire_and_repair_choose_the_near_side_and_commit_the_first_bend() {
+        for repair in [true, false] {
+            for (source, goal, first, raw) in [
+                ((15, 9), (11, 10), (14, 10), 160),
+                ((5, 11), (9, 10), (6, 10), 32),
+                ((9, 5), (10, 9), (10, 6), 96),
+                ((11, 15), (10, 11), (10, 14), 224),
+            ] {
+                let mut b = field_pair(source, (10, 10), repair);
+                assert!(b.configure_body_turn(1, 225));
+                assert!(b.seed_body_yaw(1, raw));
+                let destination = b.ordered_firing_destination(0, 1);
+                assert_eq!(destination, Some(goal));
+                assert_eq!(b.ground_step(source, goal, 1), Some(first));
+                b.admit_drive_bend(0, first);
+                assert!(b.agents[0].motion.track.bending());
+                // The first legal shooting cell is not the target's cell.
+                assert_eq!(b.agents[0].firing_goal, Some((goal.0 as u16, goal.1 as u16)));
+                assert_eq!(b.units[1].hp, 200);
+            }
+        }
+    }
+
+    #[test]
+    fn occupied_firing_positions_and_redirects_drop_a_held_approach() {
+        let mut b = field_pair((15, 9), (10, 10), true);
+        let (x, y) = b.ordered_firing_destination(0, 1).unwrap();
+        assert_eq!((x, y), (11, 10));
+        let c = b.cell_index(x, y).unwrap();
+        b.blocked[c] = true;
+        let other = b.ordered_firing_destination(0, 1).unwrap();
+        assert_ne!(other, (x, y));
+        assert_ne!(other, (10, 10));
+        assert!(b.hunt_cell_open(0, other));
+        b.move_to(&[1], 18, 13);
+        assert_eq!(b.agents[0].firing_goal, None);
+    }
+
+    #[test]
+    fn guard_and_in_range_repair_do_not_start_a_vehicle_approach() {
+        let mut guard = field_pair((15, 9), (10, 10), false);
+        guard.agents[0].order = Order::Guard { target: 2 };
+        guard.tick();
+        assert_eq!(guard.agents[0].firing_goal, None);
+        assert_eq!((guard.units[0].x, guard.units[0].y), (15, 9));
+        let mut repair = field_pair((11, 9), (10, 10), true);
+        repair.tick();
+        assert_eq!(repair.units[1].hp, 250);
+        assert_eq!(repair.agents[0].firing_goal, None);
+        assert_eq!((repair.units[0].x, repair.units[0].y), (11, 9));
+    }
+
     #[test]
     fn building_perimeter_uses_the_last_eligible_probe_and_frame() {
         let mut b = scene(1, 2);
@@ -253,7 +360,7 @@ mod tests {
                 .collect();
             let placement = [(guard, 192), (hunter, 128), (3, 0), (4, 0)];
             b.initialize_reports(&placement);
-            b.configure_ground_hunt(14, 1, &placement, &[hunter]);
+            b.configure_ground_hunt(14, 1, &placement);
             b.scenario_hunt(&[hunter]);
             b.scenario_ground_guard(guard, 26);
             let (gi, hi) = (b.index_of(guard).unwrap(), b.index_of(hunter).unwrap());
@@ -264,7 +371,7 @@ mod tests {
                 assert_eq!(b.agents[hi].order, Order::Attack { target: 3 });
                 let (due, cell) = if frame < 16 { (17, (53, 75)) } else { (32, (53, 77)) };
                 assert_eq!(b.agents[hi].scan.visit, due);
-                assert_eq!(b.agents[hi].hunt_goal, Some(cell));
+                assert_eq!(b.agents[hi].firing_goal, Some(cell));
                 for house in &mut houses {
                     house.advance(&mut b, frame, 0, 100, [&[]; 3]);
                 }

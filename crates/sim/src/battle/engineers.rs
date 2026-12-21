@@ -23,6 +23,10 @@ enum EngineerMode {
 }
 
 impl Battle {
+    pub fn is_player_engineer(&self, id: u32) -> bool {
+        self.index_of(id).is_some_and(|ui| self.capture_engineer_ok(ui))
+    }
+
     /// Static target checks for pointer feedback. Reachability is evaluated on command.
     pub fn engineer_target(&self, id: u32, target: u32) -> Option<bool> {
         let ui = self.index_of(id)?;
@@ -63,7 +67,7 @@ impl Battle {
 
         if !self.adjacent_to_capture_target(ui, ti) {
             self.ensure_occupancy();
-            if self.capture_approach_cell(ui, ti).is_none() {
+            if self.ingress_approach_cell(ui, ti).is_none() {
                 return false;
             }
         }
@@ -92,25 +96,46 @@ impl Battle {
         self.commit_engineer_approach(id, target, ui, ti)
     }
 
+    /// Admission for a spy hover. Reachability is checked when the order commits.
+    pub fn can_infiltrate(&self, id: u32, target: u32) -> bool {
+        self.infiltration_pair(id, target).is_some()
+    }
+
+    fn infiltration_pair(&self, id: u32, target: u32) -> Option<(usize, usize)> {
+        let ui = self.index_of(id)?;
+        let ti = self.index_of(target)?;
+        (self.winner.is_none() && self.infiltrate_spy_ok(ui) && self.infiltrate_building_ok(ui, ti))
+            .then_some((ui, ti))
+    }
+
     /// Order a living player spy to infiltrate a hostile spyable building.
     /// Consumes the spy on a later [`Self::tick_engineers`] once adjacent.
     pub fn infiltrate(&mut self, id: u32, target: u32) -> bool {
-        if self.winner.is_some() {
-            return false;
-        }
-        let Some(ui) = self.index_of(id) else {
+        let Some((ui, ti)) = self.infiltration_pair(id, target) else {
             return false;
         };
-        if !self.infiltrate_spy_ok(ui) {
-            return false;
-        }
-        let Some(ti) = self.index_of(target) else {
-            return false;
-        };
-        if !self.infiltrate_building_ok(ui, ti) {
-            return false;
-        }
         self.commit_engineer_approach(id, target, ui, ti)
+    }
+
+    fn pending_engineer_action(&self, ui: usize, target: u32) -> Option<(usize, EngineerMode)> {
+        let ti = self.index_of(target)?;
+        if self.infiltrate_spy_ok(ui) && self.infiltrate_building_ok(ui, ti) {
+            return Some((ti, EngineerMode::Infiltrate));
+        }
+        if !self.capture_engineer_ok(ui) {
+            return None;
+        }
+        if self.repair_building_ok(ui, ti) {
+            Some((ti, EngineerMode::Repair))
+        } else if self.capture_building_ok(ti) {
+            Some((ti, EngineerMode::Capture))
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn engineer_visit_valid(&self, ui: usize, target: u32) -> bool {
+        self.pending_engineer_action(ui, target).is_some()
     }
 
     /// Advance pending capture / repair / infiltrate orders.
@@ -121,25 +146,7 @@ impl Battle {
                 ui += 1;
                 continue;
             };
-            let spy = self.infiltrate_spy_ok(ui);
-            let eng = self.capture_engineer_ok(ui);
-            if !spy && !eng {
-                self.clear_capture_at(ui);
-                ui += 1;
-                continue;
-            }
-            let Some(ti) = self.index_of(target) else {
-                self.clear_capture_at(ui);
-                ui += 1;
-                continue;
-            };
-            let mode = if spy && self.infiltrate_building_ok(ui, ti) {
-                EngineerMode::Infiltrate
-            } else if eng && self.repair_building_ok(ui, ti) {
-                EngineerMode::Repair
-            } else if eng && self.capture_building_ok(ti) {
-                EngineerMode::Capture
-            } else {
+            let Some((ti, mode)) = self.pending_engineer_action(ui, target) else {
                 self.clear_capture_at(ui);
                 ui += 1;
                 continue;
@@ -150,13 +157,29 @@ impl Battle {
                     ui += 1;
                     continue;
                 }
-                if let Some((x, y)) = self.capture_approach_cell(ui, ti) {
+                if let Some((x, y)) = self.ingress_approach_cell(ui, ti) {
                     self.ensure_capture_move(ui, x, y);
                 } else {
                     self.clear_capture_at(ui);
                 }
                 ui += 1;
                 continue;
+            }
+            // An edge is only a staging point. Finish the stride onto the
+            // reserved footprint before changing the owner or consuming the actor.
+            // A bridge hut is serviced from its matching road level.
+            if !self.is_bridge_hut(ti) && self.building_uses_ingress(ui) {
+                if !self.on_shelter_footprint(ui, ti) {
+                    let (x, y) = self.entry_goal(ti);
+                    self.ensure_capture_move(ui, x, y);
+                    ui += 1;
+                    continue;
+                }
+                if self.agents[ui].move_cooldown > 0 {
+                    self.agents[ui].order = Order::Idle;
+                    ui += 1;
+                    continue;
+                }
             }
             match mode {
                 EngineerMode::Capture => self.apply_capture(ui, ti),
@@ -165,6 +188,31 @@ impl Battle {
             }
             ui += 1;
         }
+    }
+
+    /// Follow the bearing toward the building's center to the first edge cell.
+    /// The final stride enters the footprint separately. A blocked direct route
+    /// still uses the reachable perimeter search, and bridge huts keep their deck.
+    pub(super) fn ingress_approach_cell(&mut self, ui: usize, ti: usize) -> Option<(i32, i32)> {
+        if !self.is_bridge_hut(ti) {
+            let u = self.units[ui];
+            let (bx, by, w, h) = self.capture_footprint(ti);
+            let steps = (dist_to_rect(u.x, u.y, bx, by, w, h) - 1).max(0);
+            let (gx, gy) = self.entry_goal(ti);
+            let x = u.x + (gx - u.x).clamp(-steps, steps);
+            let y = u.y + (gy - u.y).clamp(-steps, steps);
+            if self.capture_edge_cell_valid(ui, ti, x, y)
+                && self.monotone_step((u.x, u.y), (x, y), u.id).is_some()
+            {
+                return Some((x, y));
+            }
+        }
+        self.capture_approach_cell(ui, ti)
+    }
+
+    pub(super) fn entry_goal(&self, ti: usize) -> (i32, i32) {
+        let (x, y, w, h) = self.capture_footprint(ti);
+        (x + w / 2, y + h / 2)
     }
 
     fn commit_engineer_approach(
@@ -176,10 +224,11 @@ impl Battle {
     ) -> bool {
         let adjacent = self.adjacent_to_capture_target(ui, ti);
         let approach = if adjacent {
-            None
+            (self.agents[ui].motion.scale > 0 && !self.is_bridge_hut(ti))
+                .then(|| self.entry_goal(ti))
         } else {
             self.ensure_occupancy();
-            let cell = self.capture_approach_cell(ui, ti);
+            let cell = self.ingress_approach_cell(ui, ti);
             if cell.is_none() {
                 return false;
             }
@@ -194,6 +243,7 @@ impl Battle {
         };
         self.clear_maneuver(ui);
         self.agents[ui].engineer_target = Some(target);
+        self.begin_ingress(ui);
         self.agents[ui].retaliate = false;
         match approach {
             Some((x, y)) => {
@@ -273,7 +323,7 @@ impl Battle {
         true
     }
 
-    /// Damaged repairable building: same side, or neutral shelter the engineer may service.
+    /// A damaged friendly building or a neutral shelter the engineer may service.
     fn repair_building_ok(&self, ui: usize, ti: usize) -> bool {
         if ti >= self.units.len() || ui >= self.units.len() {
             return false;
@@ -300,17 +350,10 @@ impl Battle {
         if !quarters.repairable || b.hp >= self.unit_max_hp(ti) {
             return false;
         }
-        if b.side == side {
-            return true;
-        }
-        // Neutral shelter with repairable — not capturable sites.
         if b.side == SIDE_NEUTRAL {
-            return self.agents[ti]
-                .quarters
-                .as_ref()
-                .is_some_and(|q| q.capacity > 0 || q.map_garrison);
+            return self.is_shelter_unit(ti);
         }
-        false
+        self.allied(side, b.side)
     }
 
     fn infiltrate_building_ok(&self, ui: usize, ti: usize) -> bool {
@@ -532,7 +575,11 @@ impl Battle {
             }
             return Some((bx, by));
         }
-        let (x, y) = self.capture_approach_cell(ui, ti)?;
+        let (x, y) = if self.is_walking_infantry(ui) {
+            self.ingress_approach_cell(ui, ti)?
+        } else {
+            self.capture_approach_cell(ui, ti)?
+        };
         self.agents[ui].maneuver = Maneuver::Advance { x, y };
         Some((x, y))
     }
@@ -667,7 +714,12 @@ impl Battle {
         if ui >= self.agents.len() {
             return;
         }
-        self.agents[ui].engineer_target = None;
+        self.agents[ui].ingress_visit = 0;
+        if let Some(ti) = self.agents[ui].engineer_target.take().and_then(|id| self.index_of(id)) {
+            if self.on_shelter_footprint(ui, ti) {
+                self.eject_ingress_to_door(ui, ti);
+            }
+        }
         self.agents[ui].order = Order::Idle;
         self.agents[ui].retaliate = false;
         self.clear_maneuver(ui);
@@ -843,6 +895,38 @@ mod tests {
     }
 
     #[test]
+    fn scaled_capture_keeps_the_reservation_until_landing_and_releases_on_stop() {
+        for interrupt in [false, true] {
+            let mut b = Battle::new(10, 10, vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 6, 4),
+                u(2, SIDE_NEUTRAL, KIND_BASE, 4, 4),
+                u(3, SIDE_ENEMY, KIND_INFANTRY, 9, 9),
+            ], open_map(10, 10));
+            mark_engineer(&mut b, 1);
+            mark_capturable(&mut b, 2);
+            assert!(b.reserve_structure(2, 2, 2));
+            assert!(b.configure(1, super::super::UnitSpec {
+                max_hp: 100, targets: 0, range_256: 0, damage: 0, rof: 0,
+                speed: 4, armor: 0, verses: [1000; 11], secondary: None,
+            }));
+            assert!(b.configure_motion(1, 100));
+            assert!(b.capture(1, 2));
+            b.tick();
+            assert_eq!(b.player_interaction_target(1), Some(2));
+            assert_eq!(b.units[b.index_of(2).unwrap()].side, SIDE_NEUTRAL);
+            assert!(b.on_shelter_footprint(b.index_of(1).unwrap(), b.index_of(2).unwrap()));
+            if interrupt {
+                b.stop(&[1]);
+                assert_eq!(b.player_interaction_target(1), None);
+                assert!(!b.on_shelter_footprint(b.index_of(1).unwrap(), b.index_of(2).unwrap()));
+            }
+            for _ in 0..128 { b.tick(); }
+            assert_eq!(b.index_of(1).is_some(), interrupt);
+            assert_eq!(b.units[b.index_of(2).unwrap()].side, if interrupt { SIDE_NEUTRAL } else { SIDE_PLAYER });
+        }
+    }
+
+    #[test]
     fn adjacent_capture_consumes_engineer_and_flips_building() {
         let mut b = Battle::new(
             6,
@@ -1012,6 +1096,27 @@ mod tests {
                 .engineer_target
                 .is_none()
         );
+    }
+
+    #[test]
+    fn engineer_approach_follows_center_bearing_until_the_edge() {
+        let mut b = Battle::new(
+            10,
+            10,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 7, 2),
+                u(2, SIDE_ENEMY, KIND_BASE, 2, 2),
+            ],
+            open_map(10, 10),
+        );
+        mark_engineer(&mut b, 1);
+        mark_capturable(&mut b, 2);
+        assert!(b.reserve_structure(2, 2, 2));
+        assert!(b.capture(1, 2));
+        assert!(matches!(
+            b.agents[b.index_of(1).unwrap()].order,
+            Order::Move { x: 4, y: 3 }
+        ));
     }
 
     #[test]

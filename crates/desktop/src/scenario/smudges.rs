@@ -147,7 +147,7 @@ pub(super) fn configure(
         }
         marks.animation(name, e);
     }
-    for list in ["VehicleTypes", "AircraftTypes"] {
+    for list in ["VehicleTypes", "AircraftTypes", "BuildingTypes"] {
         for (_, id) in rules.section(list).unwrap_or_default() {
             let id = id.trim();
             let valid = |s: &str| {

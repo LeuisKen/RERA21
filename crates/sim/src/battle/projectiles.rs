@@ -53,6 +53,10 @@ pub enum InstantAim {
 /// `beam`: weapon-slot `IsRadBeam` RGB (independent of `RadLevel`); `None` = no beam tracer.
 #[derive(Clone, Copy, Default, Debug, Eq, PartialEq)]
 pub struct Ballistics {
+    /// Measure from the firer's cell centre while retaining the target's actual position.
+    pub cell_rangefinding: bool,
+    /// Ground infantry action frames before a contact weapon is released.
+    pub contact_fire_up: u16,
     pub subject_to_cliffs: bool,
     pub subject_to_walls: bool,
     pub wall: bool,
@@ -1100,7 +1104,7 @@ impl Battle {
     }
 
     /// Full reloads and unspecified inter-shot gaps use distinct ranges.
-    fn full_rearm(&mut self, rof: u16) -> u16 {
+    pub(super) fn full_rearm(&mut self, rof: u16) -> u16 {
         if self.projectiles.jitter_rearm {
             rof.saturating_add(self.scenario_rng.range(0..=2) as u16)
         } else {
@@ -1114,6 +1118,29 @@ impl Battle {
         } else {
             u16::from(configured)
         }
+    }
+
+    /// Planting uses the secondary weapon's rearm timer without firing
+    /// a projectile or consuming a shot from a pending volley.
+    pub(super) fn rearm_after_sabotage(&mut self, ui: usize) {
+        let agent = &self.agents[ui];
+        let Some(secondary) = agent.spec.and_then(|spec| spec.secondary) else {
+            self.agents[ui].cooldown = 1;
+            return;
+        };
+        let index = usize::from(agent.burst.index);
+        let shot = &agent.ballistics[1];
+        let delay = if index < usize::from(shot.burst.max(1)) {
+            let configured = if (1..=4).contains(&index) {
+                shot.burst_delays[index - 1]
+            } else {
+                0
+            };
+            self.burst_inter_delay(configured)
+        } else {
+            self.full_rearm(secondary.rof)
+        };
+        self.agents[ui].cooldown = delay;
     }
 
     /// Update `Agent::burst` / cooldown after a shot that actually fires.

@@ -149,6 +149,11 @@ impl AutoRepairState {
 /// Docked unit-repair pad on a building.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct DockRepairState {
+    /// Columns starting at the west edge that remain solid to vehicles.
+    pub impassable_rows: Option<u16>,
+    pub first_visit: u32,
+    pub arm: Option<(bool, u32)>,
+    pub offset: Option<crate::battle::AirfieldSlot>,
     pub enabled: bool,
     /// UnitReload → use reload period; else u_repair period.
     pub reload_mode: bool,

@@ -162,6 +162,7 @@ mod tests {
 
     fn techno(id: &str, power: i32, factory: &str) -> Techno {
         Techno {
+            construction: None,
             burst_tail: Box::default(),
             id: id.into(),
             index: 0,
@@ -184,6 +185,7 @@ mod tests {
             tech_level: 0,
             build_cat: String::new(),
             deploys_into: String::new(),
+            deploy_facing: 4,
             undeploys_into: String::new(),
             passengers: 0,
             size: 1,
@@ -205,6 +207,7 @@ mod tests {
             low_threat_structure: false,
             unsellable: false,
             c4_delay: None,
+            close_range: false,
             can_c4: false,
             guard_range: 0,
             no_passive: false,

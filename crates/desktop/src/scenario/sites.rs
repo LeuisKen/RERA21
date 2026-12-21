@@ -27,6 +27,7 @@ enum SiteClass {
 
 #[derive(Clone, Debug)]
 struct SiteCand {
+    source_row: usize,
     owner: String,
     type_id: String,
     health: i32,
@@ -44,8 +45,40 @@ pub(super) struct SiteOut<'a> {
     pub types: &'a mut BTreeMap<String, String>,
     pub foundations: &'a mut BTreeMap<String, [i32; 2]>,
     pub facings: &'a mut HashMap<u32, u8>,
+    pub placements: Option<&'a mut crate::campaign::PlacementOrder>,
     pub owners: Option<&'a mut BTreeMap<String, String>>,
     pub object_tags: Option<&'a mut BTreeMap<String, String>>,
+}
+
+/// Keep neutral site admission separate from collision resolution for the
+/// houses. Only a newly accepted entity contributes to the placement order.
+pub(super) fn adopt_campaign_sites(
+    req: &mut rera21_match::battle::StartRequest,
+    land: &mut Terrain,
+    map: &Ini,
+    facings: &mut HashMap<u32, u8>,
+    order: &mut crate::campaign::PlacementOrder,
+) {
+    let mut occupied = HashSet::new();
+    claim_existing_units(&mut occupied, &req.units, &req.foundations);
+    let health = adopt_neutral_sites(
+        land,
+        map,
+        req.rules.as_ref(),
+        req.width,
+        req.height,
+        &mut SiteOut {
+            occupied: &mut occupied,
+            units: &mut req.units,
+            types: &mut req.types,
+            foundations: &mut req.foundations,
+            facings,
+            placements: Some(order),
+            owners: Some(&mut req.owners),
+            object_tags: Some(&mut req.object_tags),
+        },
+    );
+    req.map_health.extend(health);
 }
 
 /// Admit eligible neutral Structures into `units` / `types` / `foundations`.
@@ -154,6 +187,9 @@ pub(super) fn adopt_neutral_sites(
         out.types.insert(key.clone(), row.type_id.clone());
         out.foundations.insert(key, [fw, fh]);
         out.facings.insert(id, row.facing);
+        if let Some(order) = out.placements.as_deref_mut() {
+            order.site(row.source_row, id, row.facing);
+        }
         bind_site_meta(out, id, row, &known_tags);
         claim_footprint(out.occupied, row.rx, row.ry, fw, fh);
         land.mark_site(row.rx, row.ry, fw, fh);
@@ -207,7 +243,7 @@ fn collect_structure_rows(map: &Ini) -> Vec<SiteCand> {
     let Some(entries) = map.section("Structures") else {
         return out;
     };
-    for (_, value) in entries {
+    for (row, (_, value)) in entries.iter().enumerate() {
         let fields: Vec<&str> = value.split(',').map(str::trim).collect();
         // owner, type, health, x, y — facing optional; tag is the seventh field.
         if fields.len() < 5 {
@@ -235,6 +271,7 @@ fn collect_structure_rows(map: &Ini) -> Vec<SiteCand> {
             String::new()
         };
         out.push(SiteCand {
+            source_row: row,
             owner: owner.to_string(),
             type_id: type_id.to_string(),
             health,
@@ -756,9 +793,56 @@ mod tests {
             types,
             foundations,
             facings,
+            placements: None,
             owners: Some(owners),
             object_tags: Some(object_tags),
         }
+    }
+
+    #[test]
+    fn campaign_placements_merge_admitted_sites_by_source_row_once() {
+        let map = Ini::parse(br#"
+[Basic]
+Player=Local
+[Infantry]
+7=Local,SCOUT,256,31,32,1,Guard,192,None,0,-1,0,1,0
+[Structures]
+31=Other,HQ,256,37,30,8,None,1,0,1,0,0,None,None,None,0,0
+0=Neutral,UNKNOWN,256,32,33,4
+91=Special,CIV,256,34,34,64,None,1,0,1,0,0,None,None,None,0,0
+45=Neutral,DEPOT,256,30,30,6
+12=Local,HQ,256,30,30,128,None,1,0,1,0,0,None,None,None,0,0
+5=Neutral,DEPOT,128,36,35,-1
+6=Neutral,DEPOT,256,36,35,27
+"#).unwrap();
+        let mut rules = rules_with(&[
+            ("HQ", &[("Foundation", "1x1")]),
+            ("CIV", &[("Foundation", "1x1"), ("CanBeOccupied", "yes"),
+                      ("MaxNumberOccupants", "4")]),
+            ("DEPOT", &[("Foundation", "1x1"), ("Capturable", "yes")]),
+        ]);
+        rules.insert("InfantryTypes".into(), vec![("0".into(), "SCOUT".into())]);
+        let mut req = rera21_match::battle::StartRequest {
+            width: HARNESS_W,
+            height: HARNESS_H,
+            rules: Some(rules),
+            ..Default::default()
+        };
+        let mut land = harness_land();
+        let (mut facings, mut order) = crate::campaign::populate(&mut req, &map, &land).unwrap();
+        // Existing objects, rejected rows and a second visit cannot duplicate
+        // the report or replace the first accepted site's facing and health.
+        for _ in 0..2 {
+            adopt_campaign_sites(&mut req, &mut land, &map, &mut facings, &mut order);
+        }
+        order.finish(&mut req);
+        assert_eq!(req.units.len(), 5);
+        assert_eq!(req.placement_order, [(2, 192), (3, 8), (4, 64), (1, 128), (5, 255)]);
+        assert_eq!(facings.get(&4), Some(&64));
+        assert_eq!(facings.get(&5), Some(&255));
+        assert_eq!(req.map_health.get(&5), Some(&128));
+        assert_eq!(req.owners["4"], "Special");
+        assert_eq!(req.owners["5"], "Neutral");
     }
 
     #[test]

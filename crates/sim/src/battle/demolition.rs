@@ -1,6 +1,8 @@
-//! C4 demolition: configure fuse / vulnerability, approach footprint edge, plant, detonate.
-//! Reuses engineer edge BFS; does not rebuild occupancy or consume the planter.
-//! Sparse active-building tracking; first planter id/owner win; typed fuse results.
+//! Sabotage uses a walking approach, a building-owned fuse and a temporary
+//! retreat. The attacker may die or take new orders without disarming the fuse.
+
+use super::infantry_scatter::{Scatter, scatter_octant};
+use super::maneuvers::{C4Leg, Maneuver};
 
 use super::{
     Battle, Demolition, KIND_BASE, KIND_INFANTRY, Order, SIDE_ALLY, SIDE_ENEMY, SIDE_NEUTRAL,
@@ -8,6 +10,10 @@ use super::{
 };
 
 impl Battle {
+    pub fn set_sabotage_ticks(&mut self, ticks: u32) {
+        self.sabotage_ticks = ticks;
+    }
+
     /// Bind C4 fuse (`delay`) and building vulnerability (`can_c4`) on a living unit.
     pub fn configure_c4(&mut self, id: u32, delay: Option<u32>, can_c4: bool) -> bool {
         let Some(i) = self.index_of(id) else {
@@ -47,10 +53,8 @@ impl Battle {
         &self.demolitions
     }
 
-    /// Explicit player C4 order against a living empty neutral shelter.
-    /// Sets [`Order::Attack`]; cancels boarding / garrison / capture / maneuver.
-    /// Does not relax ordinary [`Battle::attack`], script attack, or Guard.
-    pub fn demolish(&mut self, id: u32, target: u32) -> bool {
+    /// Targeting for a neutral shelter. Hostile structures use normal attack.
+    pub fn can_demolish(&self, id: u32, target: u32) -> bool {
         if self.winner.is_some() {
             return false;
         }
@@ -63,10 +67,18 @@ impl Battle {
         let Some(ti) = self.index_of(target) else {
             return false;
         };
-        if !self.c4_pair(ui, ti) || self.units[ti].side != SIDE_NEUTRAL {
+        self.units[ti].side == SIDE_NEUTRAL && self.c4_pair(ui, ti) && !self.is_controlled(id)
+    }
+
+    /// Explicit player C4 order against a living empty neutral shelter.
+    /// Sets [`Order::Attack`]; cancels boarding / garrison / capture / maneuver.
+    /// Does not relax ordinary [`Battle::attack`], script attack, or Guard.
+    pub fn demolish(&mut self, id: u32, target: u32) -> bool {
+        if !self.can_demolish(id, target) {
             return false;
         }
 
+        self.cancel_entry(&[id]);
         self.cancel_boarding(&[id]);
         self.cancel_garrison(&[id]);
         self.cancel_capture(&[id]);
@@ -76,8 +88,7 @@ impl Battle {
         self.clear_maneuver(ui);
         self.agents[ui].sleeping = false;
         self.agents[ui].hunting = false;
-        self.agents[ui].order = Order::Attack { target };
-        self.agents[ui].retaliate = false;
+        self.assign_explicit_attack(ui, target);
         true
     }
 
@@ -131,56 +142,200 @@ impl Battle {
             && self.agents[ui].c4_delay.is_some()
     }
 
-    /// Approach goal for explicit Attack C4.
-    /// `None` when already Chebyshev-adjacent (plant next) or no legal pair.
-    /// Far legs chase the building anchor via ordinary `next_step`; near legs use
-    /// the shared edge BFS (pinned in `Maneuver::Advance`) so large maps do not
-    /// re-flood every step. See [`Battle::capture_attack_approach_goal`].
+    /// The first footprint landing plants the charge. The mission may
+    /// subsequently resume toward the center and land on an armed cell.
     pub(super) fn c4_goal(&mut self, ui: usize, ti: usize) -> Option<(i32, i32)> {
         if !self.c4_pair(ui, ti) {
             return None;
         }
-        if self.adjacent_to_capture_target(ui, ti) {
+        if !self.adjacent_to_capture_target(ui, ti) {
+            return self.capture_attack_approach_goal(ui, ti);
+        }
+        if !self.is_walking_infantry(ui) || self.status_blocks_demolition(self.units[ti].id) {
             return None;
         }
-        self.capture_attack_approach_goal(ui, ti)
+        let goal = self.entry_goal(ti);
+        if self.agents[ui].maneuver == Maneuver::C4Planted {
+            if self.tick < self.agents[ui].scan.visit {
+                return None;
+            }
+            if goal == (self.units[ui].x, self.units[ui].y) {
+                return self.start_c4_retreat(ui, ti, false);
+            }
+            self.schedule_sabotage_visit(ui);
+        }
+        // A different occupant can temporarily seal the entrance. Never
+        // path around a blocked interior as though it were a ground goal.
+        self.step_toward_interior(ui, ti, goal)?;
+        self.agents[ui].maneuver = Maneuver::None;
+        Some(goal)
     }
 
-    /// Plant on an adjacent legal pair (`setCharge`).
-    /// First positive fuse sets absolute `charge_until` plus first attacker id/owner;
-    /// repeats leave the timer and provenance alone. Non-positive delay does not arm
-    /// (sell stays unblocked via [`Battle::charged`]). Planter always drops Attack →
-    /// Idle and survives. No-op when not adjacent.
     pub(super) fn plant_c4(&mut self, ui: usize, ti: usize) {
-        if !self.c4_pair(ui, ti) {
+        if !self.c4_pair(ui, ti)
+            || !matches!(self.agents[ui].order, Order::Attack { target } if target == self.units[ti].id)
+        {
             return;
         }
-        if !matches!(self.agents[ui].order, Order::Attack { .. }) {
+        let walks = self.is_walking_infantry(ui);
+        if walks {
+            self.schedule_sabotage_visit(ui);
+            if self.agents[ui].move_cooldown != 0
+                || !self.on_shelter_footprint(ui, ti)
+                || self.agents[ui].maneuver == Maneuver::C4Planted
+            {
+                return;
+            }
+        } else if !self.adjacent_to_capture_target(ui, ti) {
             return;
         }
-        if !self.adjacent_to_capture_target(ui, ti) {
-            return;
-        }
-        // Baseline skips plant while the building is invulnerable / warped.
         if self.status_blocks_demolition(self.units[ti].id) {
             return;
         }
-        // TODO(compat): baseline EnterBuildingTask interior enter before setCharge;
-        // edge-adjacent plant stands in until that trait exists here.
-        if self.agents[ti].charge_until.is_none() {
-            let delay = self.agents[ui].c4_delay.unwrap_or(0);
-            // Non-positive duration: no arm, no sparse insert, planter still idles.
-            if delay > 0 {
-                let target_id = self.units[ti].id;
-                self.agents[ti].charge_until = Some(self.tick.saturating_add(delay));
-                self.agents[ti].charge_attacker = Some(self.units[ui].id);
-                self.agents[ti].charge_owner = Some(self.units[ui].side);
-                self.charge_insert(target_id);
-            }
+        if walks {
+            self.rearm_after_sabotage(ui);
         }
-        self.agents[ui].order = Order::Idle;
+        let armed = self.agents[ti].charge_until.is_some();
+        let delay = self.agents[ui].c4_delay.unwrap_or(0);
+        if !armed && delay != 0 {
+            let target = self.units[ti].id;
+            // A foot landing counts as the first update of the fuse.
+            let remaining = delay.saturating_sub(u32::from(walks));
+            self.agents[ti].charge_until = Some(self.tick.saturating_add(remaining));
+            self.agents[ti].charge_attacker = Some(self.units[ui].id);
+            self.agents[ti].charge_owner = Some(self.units[ui].side);
+            self.charge_insert(target);
+        }
         self.agents[ui].retaliate = false;
         self.clear_maneuver(ui);
+        if walks && armed {
+            self.start_c4_retreat(ui, ti, true);
+        } else if walks && delay != 0 {
+            self.agents[ui].maneuver = Maneuver::C4Planted;
+        } else if walks {
+            self.start_c4_retreat(ui, ti, false);
+        } else {
+            self.agents[ui].order = Order::Idle;
+        }
+    }
+
+    fn schedule_sabotage_visit(&mut self, ui: usize) {
+        if self.tick >= self.agents[ui].scan.visit {
+            let delay = self.sabotage_ticks.saturating_add(self.scenario_rng.range(0..=2));
+            self.agents[ui].scan.visit = self.tick.saturating_add(delay.max(1));
+        }
+    }
+
+    fn start_c4_retreat(&mut self, ui: usize, ti: usize, resume: bool) -> Option<(i32, i32)> {
+        self.ensure_occupancy();
+        let u = self.units[ui];
+        let b = self.units[ti];
+        let (ox, oy) = self.walk_spot_offset(ui);
+        let (x, y, leg) = if resume {
+            // A charge was already present. Scatter from the actual centre
+            // of that foundation, keeping the interrupted mission.
+            let (w, h) = self.structure_size(b.id).unwrap_or((1, 1));
+            let dx = (u.x - b.x) * 256 + ox - (w - 1) * 128;
+            let dy = (u.y - b.y) * 256 + oy - (h - 1) * 128;
+            let away = scatter_octant(super::turret::yaw32_from_delta(dx, dy));
+            let start = self.scatter_jitter(away);
+            let (x, y) = self.scatter_neighbor(ui, Some(ti), start)?;
+            (x, y, C4Leg::Resume)
+        } else {
+            let scatter = self.undirected_scatter(ui, Some(ti));
+            self.schedule_sabotage_visit(ui);
+            match scatter? {
+                Scatter::Nearby(x, y) => (x, y, C4Leg::Sabotage),
+                Scatter::Move(x, y) => (x, y, C4Leg::Move),
+            }
+        };
+        self.agents[ui].order = Order::Move { x, y };
+        self.agents[ui].maneuver = Maneuver::C4Retreat {
+            target: b.id,
+            origin: (u.x, u.y),
+            leg,
+        };
+        Some((x, y))
+    }
+
+    pub(super) fn finish_c4_retreat(
+        &mut self,
+        ui: usize,
+        target: u32,
+        origin: (i32, i32),
+        leg: C4Leg,
+    ) {
+        let Order::Move { x, y } = self.agents[ui].order else {
+            self.clear_maneuver(ui);
+            return;
+        };
+        if leg == C4Leg::Sabotage {
+            self.schedule_sabotage_visit(ui);
+        }
+        if self.agents[ui].move_cooldown != 0 {
+            return;
+        }
+        let u = self.units[ui];
+        let arrived = (x, y) == (u.x, u.y);
+        // Record a new navigation target on landing. The normal walk gate
+        // prevents reserving the next spot until the following update.
+        let landing = self.agents[ui].motion.walk_arrival == self.tick;
+        if landing && !(arrived && leg == C4Leg::Sabotage) {
+            return;
+        }
+        let building = self.index_of(target);
+        if leg == C4Leg::Resume && building.is_some_and(|ti| self.units[ti].hp <= 0) {
+            return;
+        }
+        self.ensure_occupancy();
+        if !arrived {
+            if (u.x - x).abs().max((u.y - y).abs()) > 1 || self.open_scatter_step(ui, x, y) {
+                // For walkers without a bound hull the last cell step gives
+                // the facing, even if navigation took a bend.
+                if leg == C4Leg::Sabotage {
+                    self.agents[ui].maneuver = Maneuver::C4Retreat {
+                        target, origin: (u.x, u.y), leg,
+                    };
+                }
+                return;
+            }
+            self.clear_maneuver(ui);
+            self.agents[ui].order = Order::Idle;
+            if leg != C4Leg::Move
+                && let Some(ti) = building.filter(|&ti| self.on_shelter_footprint(ui, ti))
+            {
+                self.start_c4_retreat(ui, ti, leg == C4Leg::Resume);
+            }
+            return;
+        }
+        self.clear_maneuver(ui);
+        self.agents[ui].order = Order::Idle;
+        match leg {
+            C4Leg::Resume => {
+                if let Some(ti) = building {
+                    if self.c4_pair(ui, ti) && self.charged(target) {
+                        self.agents[ui].order = Order::Attack { target };
+                    }
+                } else if self.open_scatter_step(ui, origin.0, origin.1) {
+                    self.agents[ui].order = Order::Move { x: origin.0, y: origin.1 };
+                }
+            }
+            C4Leg::Sabotage => {
+                // The cell arrival scatters away from a point one cell
+                // ahead of the body. The blast itself is a separate effect.
+                let yaw = self.body_yaw32(u.id).unwrap_or_else(|| {
+                    super::turret::yaw32_from_delta(u.x - origin.0, u.y - origin.1)
+                });
+                let start = self.scatter_jitter(scatter_octant(yaw) + 4);
+                if let Some((x, y)) = self.scatter_neighbor(ui, building, start) {
+                    self.agents[ui].order = Order::Move { x, y };
+                    self.agents[ui].maneuver = Maneuver::C4Retreat {
+                        target, origin: (u.x, u.y), leg: C4Leg::Move,
+                    };
+                }
+            }
+            C4Leg::Move => {}
+        }
     }
 
     /// Advance active fuses (`Timer.tick` / `onTick`): sparse id order only.
@@ -230,6 +385,7 @@ impl Battle {
             // No forged attacker when provenance is missing — Demolition still uses 0.
             let before = self.units[ti].hp;
             self.units[ti].hp = 0;
+            self.combat_fell(ti, 0);
             self.demolitions.push(Demolition {
                 target: id,
                 attacker: attacker.unwrap_or(0),
@@ -305,6 +461,403 @@ mod tests {
             red_percent: 25,
             ..Quarters::default()
         }
+    }
+
+    fn walking_planter(delay: u32) -> Battle {
+        walking_planter_at(delay, 8, 3)
+    }
+
+    fn walking_planter_at(delay: u32, x: i32, y: i32) -> Battle {
+        let mut b = Battle::new(
+            12,
+            7,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, x, y),
+                u(2, SIDE_ENEMY, KIND_BASE, 3, 2),
+            ],
+            open_map(12, 7),
+        );
+        b.set_campaign(true);
+        b.seed_scenario(3);
+        assert!(b.reserve_structure(2, 3, 2));
+        assert!(b.configure(
+            1,
+            super::super::UnitSpec {
+                max_hp: 100,
+                targets: 0,
+                range_256: 0,
+                damage: 0,
+                rof: 0,
+                speed: 6,
+                armor: 0,
+                verses: [1000; 11],
+                secondary: None,
+            }
+        ));
+        // Unbound campaign bases have a defensive weapon. A power plant
+        // is unarmed, so bind its actual attack capability explicitly.
+        let building = super::super::UnitSpec {
+            max_hp: default_hp(KIND_BASE),
+            speed: 0,
+            ..b.agents[0].spec.unwrap()
+        };
+        assert!(b.configure(2, building));
+        assert!(!b.has_weapon(1));
+        assert!(b.configure_motion(1, 100));
+        b.seed_infantry_spots(&[(1, 4)]);
+        assert!(b.configure_c4(1, Some(delay), false));
+        assert!(b.configure_c4(2, None, true));
+        b.attack(&[1], 2);
+        b
+    }
+
+    #[test]
+    fn planting_rearms_the_bound_secondary_only() {
+        let mut b = walking_planter(27);
+        let mut rng = b.scenario_rng.clone();
+        b.rearm_after_sabotage(0);
+        assert_eq!(b.agents[0].cooldown, 1);
+        assert_eq!(b.scenario_rng, rng);
+        b.agents[0].spec.as_mut().unwrap().secondary = Some(super::super::WeaponSpec {
+            targets: 1, range_256: 256, damage: 100, rof: 50, verses: [1000; 11],
+        });
+        b.rearm_after_sabotage(0);
+        assert_eq!(u32::from(b.agents[0].cooldown), rng.range(3..=5));
+        assert_eq!(b.scenario_rng, rng);
+    }
+
+    #[test]
+    fn sabotage_visit_precedes_first_spot_and_is_not_drawn_twice() {
+        for seed in 1..=16 {
+            let mut b = walking_planter(27);
+            b.seed_scenario(seed);
+            b.set_sabotage_ticks(14);
+            b.seed_infantry_spots(&[(1, 0)]);
+            b.tick = 1;
+            let mut rng = b.scenario_rng.clone();
+            let next = 15 + rng.range(0..=2);
+            let spot = match rng.range(0..=3) {
+                2 => 3,
+                3 => 4,
+                _ => 2,
+            };
+            b.tick_cooldowns();
+            b.resolve_movement();
+            assert_eq!(b.agents[0].scan.visit, next);
+            assert_eq!(b.unit_sub_cell(1), Some(spot));
+            b.plant_c4(0, 1);
+            assert_eq!(b.scenario_rng, rng);
+        }
+    }
+
+    #[test]
+    fn amphibious_foot_approach_uses_full_stride_on_admitted_ground() {
+        use crate::map::terrain::{Grid, LandKind, LandSpeeds, SpeedClass};
+        let mut b = walking_planter(27);
+        let mut grid = Grid::default();
+        grid.resize(12, 7);
+        let mut speeds = LandSpeeds::default();
+        speeds.set(LandKind::Rough, SpeedClass::Amphibious, 800);
+        grid.set_land_speeds(speeds);
+        for cell in grid.cells_mut() {
+            cell.land = LandKind::Rough;
+        }
+        assert!(b.bind_terrain(grid));
+        assert!(b.configure_speed_class(1, Some(SpeedClass::Amphibious)));
+        assert_eq!(b.tile_speed_permille(0), 800);
+        for (tick, x) in [(1, 7), (18, 7), (19, 6), (37, 5)] {
+            while b.tick_count() < tick {
+                b.tick();
+            }
+            assert_eq!((b.units[0].x, b.units[0].y), (x, 3));
+        }
+    }
+
+    #[test]
+    fn sabotage_nearby_search_rotates_by_frame_and_keeps_the_fallback_draw() {
+        // The caster stands on the lower right part of a two-wide
+        // foundation. The candidates follow the perimeter visitor order.
+        let square = [(3, 4), (4, 4), (5, 2), (5, 4), (5, 3)];
+        let wide = [(3, 4), (4, 4), (5, 4)];
+        for (width, exits) in [(2, square.as_slice()), (3, wide.as_slice())] {
+            for frame in 0..exits.len() * 2 {
+                let mut b = walking_planter(27);
+                assert!(b.reserve_structure(2, width, 2));
+                b.units[0].x = 4;
+                b.rebuild_occupancy();
+                b.tick = frame as u32 + 1;
+                b.agents[0].scan.visit = b.tick + 1;
+                let mut rng = b.scenario_rng.clone();
+                let _ = rng.range(0..=4);
+                assert_eq!(b.start_c4_retreat(0, 1, false), Some(exits[frame % exits.len()]));
+                assert_eq!(b.scenario_rng, rng);
+                assert!(matches!(
+                    b.agents[0].maneuver,
+                    Maneuver::C4Retreat { leg: C4Leg::Sabotage, .. }
+                ));
+                assert!(b.player_order_target(1).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn nearby_scatter_walks_on_reservation_but_approach_and_directed_scatter_wait() {
+        // Cover both signed rounding directions for a diagonal stride.
+        for (width, cycle, slot, first_x, step_x, duration) in [
+            (2, 5, 3, 5, 10, 26u16),
+            (3, 3, 0, 3, -11, 25u16),
+        ] {
+            let mut b = walking_planter_at(120, 4, 4);
+            assert!(b.reserve_structure(2, width, 2));
+            b.seed_infantry_spots(&[(1, 2)]);
+            let position = |b: &Battle| b.surface_position(1).unwrap().0;
+            let occupant = |b: &Battle, x, y| b.occ_subs.sub_slots(x, y).and_then(|s| s.get(2));
+            let start = position(&b);
+            b.tick();
+            assert_eq!(position(&b), start);
+            assert_eq!(b.stride_age(1), 0);
+            assert_eq!(occupant(&b, 4, 3), Some(1));
+            for _ in 0..b.stride_ticks(1) {
+                b.tick();
+            }
+            assert!(b.charged(2));
+            assert_eq!(b.agents[0].maneuver, Maneuver::C4Planted);
+            let origin = position(&b);
+
+            // Pick the nearby search phase, leaving both the walk and
+            // subsequent direction choice to the normal simulation.
+            let wait = (slot + cycle - b.tick % cycle) % cycle;
+            b.agents[0].scan.visit = b.tick + wait + 1;
+            for _ in 0..wait {
+                b.tick();
+                assert_eq!(position(&b), origin);
+            }
+            b.tick();
+            assert_eq!(occupant(&b, 4, 3), None);
+            assert_eq!(occupant(&b, first_x, 4), Some(1));
+            assert_eq!(b.stride_ticks(1), duration);
+            assert_eq!(b.stride_age(1), 1);
+            assert_eq!(b.agents[0].motion.walk_arrival, b.tick + u32::from(duration) - 1);
+            assert_eq!(&position(&b)[..2], &[origin[0] + step_x, origin[1] + 10]);
+
+            for _ in 1..duration {
+                b.tick();
+            }
+            let landed = position(&b);
+            assert_eq!(occupant(&b, first_x, 4), Some(1));
+            assert_eq!(b.agents[0].move_cooldown, 0);
+            let Order::Move { x, y } = b.agents[0].order else { panic!() };
+            assert_eq!(occupant(&b, x, y), None);
+            b.tick();
+            assert_eq!(occupant(&b, first_x, 4), None);
+            assert_eq!(occupant(&b, x, y), Some(1));
+            assert_eq!(position(&b), landed);
+            assert_eq!(b.stride_age(1), 0);
+            b.tick();
+            assert_ne!(position(&b), landed);
+        }
+    }
+
+    #[test]
+    fn sabotage_cell_scatter_uses_arrival_facing_and_waits_for_the_next_walk() {
+        let compass = [
+            (0, -1), (1, -1), (1, 0), (1, 1),
+            (0, 1), (-1, 1), (-1, 0), (-1, -1),
+        ];
+        for facing in 0..8 {
+            let mut b = walking_planter(27);
+            assert!(b.configure_body_turn(1, 0));
+            assert!(b.seed_body_yaw(1, (facing * 32) as u8));
+            b.tick = 1;
+            b.agents[0].motion.walk_arrival = b.tick;
+            b.agents[0].scan.visit = b.tick + 1;
+            b.agents[0].order = Order::Move { x: 8, y: 3 };
+            b.agents[0].maneuver = Maneuver::C4Retreat {
+                target: 2, origin: (7, 3), leg: C4Leg::Sabotage,
+            };
+            let mut rng = b.scenario_rng.clone();
+            let jitter = rng.range(0..=4) as usize;
+            let (dx, dy) = compass[(facing + 4 + jitter - 2) % 8];
+            b.update_maneuvers();
+            assert_eq!(b.scenario_rng, rng);
+            assert_eq!(b.agents[0].order, Order::Move { x: 8 + dx, y: 3 + dy });
+            assert!(matches!(
+                b.agents[0].maneuver,
+                Maneuver::C4Retreat { leg: C4Leg::Move, .. }
+            ));
+            assert!(b.player_order_target(1).is_none());
+            b.resolve_movement();
+            assert_eq!((b.units[0].x, b.units[0].y), (8, 3));
+            b.tick += 1;
+            b.resolve_movement();
+            assert_eq!((b.units[0].x, b.units[0].y), (8 + dx, 3 + dy));
+        }
+    }
+
+    #[test]
+    fn sabotage_abort_cancels_the_pending_cell_scatter() {
+        let mut b = walking_planter(27);
+        b.agents[0].order = Order::Move { x: 8, y: 3 };
+        b.agents[0].maneuver = Maneuver::C4Retreat {
+            target: 2, origin: (7, 3), leg: C4Leg::Sabotage,
+        };
+        b.move_to(&[1], 10, 3);
+        assert_eq!(b.agents[0].maneuver, Maneuver::None);
+        b.update_maneuvers();
+        assert_eq!(b.agents[0].order, Order::Move { x: 10, y: 3 });
+    }
+
+    #[test]
+    fn foot_sabotage_arms_on_landing_and_uses_a_building_owned_fuse() {
+        for delay in [27, 54] {
+            let mut b = walking_planter(delay);
+            for (tick, x) in [(1, 7), (19, 6), (37, 5), (53, 5)] {
+                while b.tick_count() < tick {
+                    b.tick();
+                }
+                assert_eq!((b.units[0].x, b.units[0].y), (x, 3));
+                assert!(!b.charged(2));
+            }
+            b.tick();
+            assert!(b.charged(2));
+            assert_eq!(b.agents[1].charge_until, Some(53 + delay));
+            assert_eq!(b.agents[1].charge_attacker, Some(1));
+            let mut crossed = false;
+            let mut withdrew = false;
+            for _ in 0..110 {
+                b.tick();
+                if b.tick_count() == 53 + delay {
+                    assert_eq!(b.demolitions()[0].target, 2);
+                    assert_eq!(b.demolitions()[0].attacker, 1);
+                }
+                if b.units[0].x == 4 && b.units[0].y == 3 {
+                    crossed = true;
+                }
+                if crossed && b.units[0].y == 4 {
+                    withdrew = true;
+                }
+            }
+            assert!(crossed && withdrew);
+            assert!(b.index_of(2).is_none());
+            assert_eq!((b.units[0].x, b.units[0].y), (4, 3), "delay {delay}");
+        }
+    }
+
+    #[test]
+    fn sabotage_cancel_before_and_after_planting_never_restores_an_old_order() {
+        for cancel in [40, 54] {
+            let mut b = walking_planter(27);
+            for _ in 0..cancel {
+                b.tick();
+            }
+            b.move_to(&[1], 9, 3);
+            for _ in 0..120 {
+                b.tick();
+            }
+            assert_eq!(b.index_of(2).is_some(), cancel < 54);
+            assert_eq!((b.units[0].x, b.units[0].y), (9, 3));
+            assert_eq!(b.agents[0].maneuver, Maneuver::None);
+        }
+    }
+
+    #[test]
+    fn demolition_keeps_one_centered_loss_after_the_foundation_disappears() {
+        use crate::battle::{CombatVisualKind, UnitAbilityBind};
+        use crate::combat::debris::{Launch, Profile};
+        use alloc::collections::BTreeMap;
+        let mut b = walking_planter(27);
+        assert!(b.configure_abilities(2, UnitAbilityBind { type_key: 6, ..Default::default() }));
+        b.set_loss_profiles(BTreeMap::from([(6, Profile {
+            explosions: 1,
+            explosions_ticks: vec![25],
+            min: 1,
+            max: 2,
+            pieces: vec![Launch::shp(15_000, 25_000, 900, None)],
+            ..Default::default()
+        })]));
+        for _ in 0..79 {
+            b.tick();
+            assert!(b.combat_visuals().is_empty());
+        }
+        b.tick();
+        assert!(b.index_of(2).is_none());
+        assert_eq!(b.combat_visuals().len(), 1);
+        let event = b.combat_visuals()[0];
+        assert_eq!(event.kind, CombatVisualKind::BuildingDeath);
+        assert_eq!((event.tick, event.target, event.side), (80, 2, SIDE_ENEMY));
+        assert_eq!((event.x, event.y, event.footprint), (3, 2, (3, 2)));
+        let loss = b.combat_loss(2).unwrap();
+        assert_eq!(&loss.origin[..2], &[4 * 256, 2 * 256 + 128]);
+        assert_eq!(loss.explosion, Some(0));
+        assert_eq!(loss.pieces.len(), 1);
+        assert!(b.fragment_sample(loss.first_piece_id).is_some());
+        assert!(b.impact_age(loss.explosion_id).is_some());
+        b.tick();
+        assert!(b.combat_visuals().is_empty());
+        assert!(b.combat_loss(2).is_none());
+    }
+
+    #[test]
+    fn capturing_and_selling_a_structure_create_no_loss() {
+        let mut b = Battle::new(
+            8, 6,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 2, 2),
+                u(2, SIDE_ENEMY, KIND_BASE, 3, 2),
+            ],
+            open_map(8, 6),
+        );
+        b.set_campaign(true);
+        b.agents[0].special.engineer = true;
+        b.agents[1].special.capturable = true;
+        assert!(b.reserve_structure(2, 3, 2));
+        assert!(b.capture(1, 2));
+        b.tick();
+        assert_eq!(b.units[b.index_of(2).unwrap()].side, SIDE_PLAYER);
+        assert!(b.combat_visuals().is_empty());
+        assert!(b.remove_structure(2));
+        assert!(b.combat_visuals().is_empty());
+        assert!(b.combat_loss(2).is_none());
+    }
+
+    #[test]
+    fn dead_planter_does_not_cancel_a_charge_or_leave_a_ghost() {
+        let mut b = walking_planter(27);
+        for _ in 0..54 {
+            b.tick();
+        }
+        assert!(b.charged(2));
+        b.units[0].hp = 0;
+        for _ in 0..26 {
+            b.tick();
+        }
+        assert_eq!(b.demolitions()[0].attacker, 1);
+        assert!(b.units.is_empty());
+    }
+
+    #[test]
+    fn withdrawal_does_not_overwrite_blockers_or_enter_unplayable_cells() {
+        let mut b = walking_planter(54);
+        for _ in 0..54 {
+            b.tick();
+        }
+        b.ensure_occupancy();
+        for x in 4..=6 {
+            for y in 2..=4 {
+                if !b.cell_on_shelter(1, x, y) {
+                    let cell = b.cell_index(x, y).unwrap();
+                    b.occ[cell] = 2;
+                }
+            }
+        }
+        assert_eq!(b.start_c4_retreat(0, 1, true), None);
+        let exit = b.cell_index(6, 3).unwrap();
+        b.occ[exit] = 0;
+        b.blocked[exit] = true;
+        assert_eq!(b.start_c4_retreat(0, 1, true), None);
+        b.blocked[exit] = false;
+        assert_eq!(b.start_c4_retreat(0, 1, true), Some((6, 3)));
+        assert!(b.charged(2));
     }
 
     #[test]

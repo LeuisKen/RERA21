@@ -13,8 +13,8 @@ use crate::config::{
 };
 use crate::decor::Decor;
 use crate::fog::Fog;
-use crate::hud::Hud;
-use crate::input::{Input, Mode};
+use crate::hud::{Hud, SidebarReadout};
+use crate::input::{Input, Mode, PaintedPick};
 use crate::library::Library;
 use crate::menu::Menu;
 use crate::menu::loading::LoadingScreen;
@@ -27,7 +27,7 @@ use rera21_match::battle::{
     BattleResponse, BattleSession, Card, Current, QueueView, Request, UnitDto,
     fresh_skirmish_seed,
 };
-use pace::LocalPace;
+use pace::{LocalPace, MatchTime};
 use startup::{Parts, Startup};
 use std::collections::BTreeMap;
 use std::time::Instant;
@@ -46,7 +46,7 @@ const EDGE_SPEED: f64 = 0.55;
 const CAM_KEY_STEP: i32 = 48;
 const MAX_STEP_BATCH: u32 = 8;
 const MAX_SPEED: u32 = 9;
-const BAR_Y0: i32 = 928;
+pub(crate) const BAR_Y0: i32 = 928;
 /// Bottommost pixels that still allow downward edge-pan over bar buttons.
 const BAR_EDGE_DOWN_PX: i32 = 3;
 
@@ -69,7 +69,8 @@ pub struct Game {
     last_field_action: Option<(u32, &'static str, Option<(i32,i32)>)>,
     pointer_icon: crate::cursor::Icon,
     // Reuse the topmost opaque sprite hit from the frame the player just saw.
-    body_hit: Option<(i32, i32, u32)>,
+    body_hit: Option<(i32, i32, PaintedPick)>,
+    views: BattleViews,
     cfg: Config,
     lib: Library,
     /// Absent in `--direct` and while a battle is loaded (frees movie/skin resources).
@@ -92,6 +93,10 @@ pub struct Game {
     /// Bottom command bar; loaded after `select_side`, released on leave.
     bar: Option<crate::bottom::Bar>,
     clock: LocalPace,
+    match_time: MatchTime,
+    host_available: bool,
+    show_clock: bool,
+    show_action_lines: bool,
     /// Input tick of the newest order awaiting a post-command frame.
     pending_order_tick: Option<u32>,
     cam: (i32, i32),
@@ -119,6 +124,54 @@ pub struct Game {
     lobby_faction: Option<u8>,
     /// Lobby `setup.seed` (CLI / unset) restored after skirmish so rematch re-arms.
     lobby_seed: Option<Option<u32>>,
+}
+
+/// The camera and sprite geometry must be from the same presentation.
+/// A later simulation turn may schedule a new pose before the OS sends a click.
+struct BattleView {
+    tick: u32,
+    camera: (i32, i32),
+    poses: Vec<Pose>,
+    hovered: Option<u32>,
+}
+
+#[derive(Default)]
+struct BattleViews {
+    ready: Option<BattleView>,
+    displayed: Option<BattleView>,
+    // An intermediate draw can be newer than the image on the surface.
+    // Keep its existing pose buffer for picking, never for click delivery.
+    intermediate: Option<BattleView>,
+}
+
+impl BattleViews {
+    fn take_current(&mut self, tick: u32, camera: (i32, i32)) -> Option<BattleView> {
+        let ready = self.ready.take()?;
+        if (ready.tick, ready.camera) == (tick, camera) {
+            Some(ready)
+        } else {
+            self.intermediate = Some(ready);
+            None
+        }
+    }
+
+    fn drawn_feet(&self) -> scene::DrawnFeet<'_> {
+        let last = self.ready.as_ref().or(self.intermediate.as_ref()).or(self.displayed.as_ref());
+        last.map_or_else(scene::DrawnFeet::default, |view| scene::DrawnFeet {
+            poses: &view.poses,
+            camera: view.camera,
+        })
+    }
+
+    fn publish(&mut self) -> bool {
+        if let Some(scene) = self.ready.take() {
+            self.displayed = Some(scene);
+            self.intermediate = None;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 /// Information about the submitted scene, independent of the next tick.
@@ -183,7 +236,9 @@ impl Game {
             move_inputs: cfg.frames.map(|_| Box::<MoveInputs>::default()),
             pointer_icon: Default::default(),
             body_hit: None,
+            views: BattleViews::default(),
             cfg,
+            show_action_lines: lib.unit_action_lines(),
             lib,
             menu,
             hover: None,
@@ -200,6 +255,9 @@ impl Game {
             hud: Hud::default(),
             bar: None,
             clock,
+            match_time: MatchTime::default(),
+            host_available: true,
+            show_clock: std::env::var_os("RERA21_SHOW_CLOCK").is_some_and(|v| v == "1"),
             pending_order_tick: None,
             cam: (0_i32, 0_i32),
             key_pan: (0, 0),
@@ -253,6 +311,9 @@ impl Game {
 
         let zone = pointer_zone(x, y, self.hud.menu);
         let block_field = self.hud.menu || self.hud.paused;
+        if zone == PressOrigin::Field && matches!(action, "down" | "right") {
+            self.hud.clear_hover_tip_state();
+        }
 
         match action {
             "move" => {
@@ -269,7 +330,7 @@ impl Game {
             "down" => {
                 if block_field && zone == PressOrigin::Field {
                     // Pause / menu must not start a battlefield gesture.
-                    self.press_origin = None;
+                    self.abort_field_gesture();
                 } else if zone == PressOrigin::Hud {
                     // Drop any prior field press/marquee; selection/mode are preserved.
                     self.abort_field_gesture();
@@ -280,7 +341,9 @@ impl Game {
                     self.press_origin = Some(PressOrigin::Bar);
                 } else {
                     self.press_origin = Some(PressOrigin::Field);
-                    self.input.down(x, y);
+                    self.input.abort_press();
+                    let icon = self.press_icon(x, y);
+                    self.input.begin_press(x, y, icon);
                 }
             }
             "up" => {
@@ -306,8 +369,7 @@ impl Game {
                         // Bar → field/HUD: consume without firing a command.
                     }
                     None => {
-                        // Spurious release: still clear any stale marquee.
-                        self.input.drag = None;
+                        self.input.abort_press();
                     }
                 }
             }
@@ -425,7 +487,7 @@ impl Game {
         } else {
             0.0
         };
-        // Unfocused frames pass dt_ms == 0; no hover yet → no edge pan.
+        // Focus loss clears held keys and hover without stopping camera cues.
         if !self.hud.menu && !self.hud.paused && cam_dt > 0.0 {
             self.apply_edge_scroll(cam_dt);
         }
@@ -436,6 +498,15 @@ impl Game {
         }
 
         let draw_start = self.cfg.frames.map(|_| std::time::Instant::now());
+        let tick = self.tick();
+        let active = self.running() && dt_ms > 0.0;
+        if let Some(art) = &mut self.art {
+            if active {
+                art.observe_logic_rate(tick, self.hud.ui_now());
+            } else {
+                art.reset_logic_rate_window();
+            }
+        }
         let new_move = self.draw_battle(c);
         if self.pending_order_tick.is_some_and(|issued| issued != self.tick()) {
             self.pending_order_tick = None;
@@ -446,20 +517,33 @@ impl Game {
         Some(BattleFrame { new_move })
     }
 
-    fn running(&self) -> bool {
-        !self.hud.paused && !self.hud.menu && !self.skip_frame_dt
+    pub(crate) fn running(&self) -> bool {
+        self.host_available && !self.hud.paused && !self.hud.menu && !self.skip_frame_dt
             && !self.is_loading() && self.session.is_some()
             && matches!(self.state, Some(BattleResponse::State { winner: None, .. }))
     }
 
-    pub(crate) fn suspend_clock(&mut self, now: Instant) {
-        self.clock.suspend(now);
+    /// A pause, game over and system suspension can overlap. Focus and
+    /// occlusion affect input or presentation, not the elapsed play time.
+    fn sync_match_time(&mut self) -> u32 {
+        let active = self.running();
+        self.match_time.sample(self.hud.ui_now(), active)
     }
 
-    /// Menu animations and staged loading continue while a visible window
-    /// is inactive. A paused battlefield only needs OS-requested redraws.
-    pub(crate) fn animates_unfocused(&self) -> bool {
-        self.in_shell() || self.is_loading()
+    pub(crate) fn set_host_available(&mut self, active: bool) -> bool {
+        let changed = self.host_available != active;
+        if changed {
+            self.host_available = active;
+            self.sync_match_time();
+        }
+        changed
+    }
+
+    pub(crate) fn suspend_clock(&mut self, now: Instant) {
+        self.clock.suspend(now);
+        if let Some(art) = &mut self.art {
+            art.reset_logic_rate_window();
+        }
     }
 
     pub(crate) fn resume_after_hide(&mut self, hidden_at: Instant, now: Instant) {
@@ -468,25 +552,29 @@ impl Game {
         }
     }
 
-    pub(crate) fn timed_fast_forward(&self) -> bool {
-        self.clock.speed() > 6
+    pub(crate) fn free_running(&self) -> bool {
+        self.clock.speed() == 6 && self.running()
+    }
+
+    // A new order needs a simulation step before the surface can show its
+    // new endpoint. It does not move the normal presentation deadline.
+    pub(crate) fn order_needs_step(&self) -> bool {
+        self.pending_order_tick == Some(self.tick()) && self.free_running()
     }
 
     pub(crate) fn order_needs_paint(&self) -> bool {
-        self.pending_order_tick.is_some()
-            && (self.clock.speed() == 6 || self.step_budget() == 0)
-            && self.running()
+        self.pending_order_tick.is_some() && self.step_budget() == 0 && self.running()
     }
 
     fn step_budget(&self) -> u32 {
         self.pending_order_tick.map_or(MAX_STEP_BATCH, |issued| {
-            steps_before_feedback(self.clock.speed(), self.tick().wrapping_sub(issued))
+            steps_before_feedback(self.tick().wrapping_sub(issued))
         })
     }
 
     /// Wake at the earlier of a simulation deadline and a render deadline.
     /// Dispatch backlogs in bounded slices so platform input can interleave.
-    pub(crate) fn pump_clock(&mut self, now: Instant) -> Option<Instant> {
+    pub(crate) fn pump_clock(&mut self, now: Instant, paint: Instant, shown_tick: u32) -> Option<Instant> {
         if !self.running() {
             self.suspend_clock(now);
             return None;
@@ -496,7 +584,16 @@ impl Game {
             // Leave any remaining time on the clock until the next paint.
             return None;
         }
-        let (steps, next) = self.clock.poll(now, batch);
+        // A late wake after a long present must still advance the game.
+        // If the current scene is already newer than the last presentation,
+        // give it to the surface before starting another free-running turn.
+        let free = self.clock.speed() == 6;
+        if free && now >= paint && self.tick() != shown_tick && !self.order_needs_step() {
+            return None;
+        }
+        // In uncapped play a complete turn includes a scene update. Timed
+        // gears may still dispatch multiple steps to pay down their credit.
+        let (steps, next) = self.clock.poll(now, turn_budget(free, batch));
         if steps > 0 {
             self.run_steps(steps);
         }
@@ -581,8 +678,10 @@ impl Game {
             }
             for &id in selected {
                 match s.player_order_target(id) {
+                    Some(OrderTarget::Approach { target }) => orders.push(serde_json::json!([id, "approach", target])),
                     Some(OrderTarget::Move { x, y }) => orders.push(serde_json::json!([id, "move", x, y])),
                     Some(OrderTarget::Attack { target }) => orders.push(serde_json::json!([id, "attack", target])),
+                    Some(OrderTarget::Repair { target }) => orders.push(serde_json::json!([id, "repair", target])),
                     None => {}
                 }
             }
@@ -642,7 +741,7 @@ impl Game {
             "drawnEffects": self.art.as_ref().map(Art::effect_report),
             "impactLights": self.art.as_ref().map(Art::painted_impact_lights),
             "cursor":format!("{:?}",self.pointer_icon),
-            "hoverTarget":self.body_hit.map(|(_,_,id)|id),
+            "hoverTarget":self.body_hit.and_then(|(_,_,hit)| hit.0),
             "pointerArt":self.pointer.is_some(),
             "speed": speed,
             "paused": paused,
@@ -681,6 +780,7 @@ impl Game {
             "beams": beams,
             "shotBeams": shot_beams,
         });
+        value["inspected"] = serde_json::json!(self.input.inspected);
         value["surfaces"] = serde_json::json!(surfaces);
         value["mounts"] = serde_json::json!(mounts);
         value["shots"] = serde_json::json!(shots);
@@ -829,16 +929,18 @@ impl Game {
     fn deliver_parts(&mut self, parts: Parts) {
         let Parts {
             land,
-            session,
+            mut session,
             state,
             mut decor,
-            art,
+            mut art,
             fog,
             motion,
             input,
             hud,
             bar,
         } = parts;
+        art.start_ore_twinkles(&self.lib, &mut session);
+        session.drain_mineral_updates(|x, y, id, data| decor.apply_mineral_update(x, y, id, data));
         let lim = land.camera_limits(CAM_ORIGIN_X * 2, CAM_ORIGIN_Y * 2);
         let mut cam = center_camera(&land, &state);
         cam = clamp_cam(lim, cam);
@@ -847,6 +949,7 @@ impl Game {
         decor.set_depth_origin(cam.1 - BAR_Y0 / 2);
         self.clock.set_local_speed(self.cfg.speed);
         self.clock.reset();
+        self.match_time = MatchTime::default();
         self.pending_order_tick = None;
         self.ground = Default::default();
         self.land = Some(land);
@@ -874,6 +977,7 @@ impl Game {
         self.press_origin = None;
         self.hover = None;
         self.body_hit = None;
+        self.views = BattleViews::default();
         self.skip_frame_dt = true;
         self.pause_held = false;
     }
@@ -964,6 +1068,7 @@ impl Game {
         self.cam_lim = ((0_i32, 0_i32), (0_i32, 0_i32));
         self.clock.set_local_speed(self.cfg.speed);
         self.clock.reset();
+        self.match_time = MatchTime::default();
         self.pending_order_tick = None;
         self.startup = None;
         self.target_lines = TargetLines::default();
@@ -982,6 +1087,7 @@ impl Game {
         self.press_origin = None;
         self.hover = None;
         self.body_hit = None;
+        self.views = BattleViews::default();
         self.skip_frame_dt = true;
         self.pause_held = false;
     }
@@ -1002,6 +1108,7 @@ impl Game {
         if self.in_shell() {
             return;
         }
+        self.abort_field_gesture();
         if self.input.mode != Mode::Normal {
             self.input.mode = Mode::Normal;
             return;
@@ -1022,6 +1129,7 @@ impl Game {
         self.pause_held = held;
         self.hud.menu = menu;
         self.hud.paused = paused;
+        self.sync_match_time();
     }
 
     /// Leave the overlay (Esc or Continue); restore pre-menu pause. Speed stays.
@@ -1032,6 +1140,7 @@ impl Game {
         let (menu, paused) = menu_close_pause_state(self.pause_held);
         self.hud.menu = menu;
         self.hud.paused = paused;
+        self.sync_match_time();
     }
 
     /// Center on own construction yard or MCV without touching selection / mode.
@@ -1133,13 +1242,29 @@ impl Game {
     }
 
     fn abort_field_gesture(&mut self) {
-        // Clear press/drag without wiping selection or interaction mode.
-        let selected = std::mem::take(&mut self.input.selected);
-        let mode = self.input.mode.clone();
-        self.input.cancel();
-        self.input.selected = selected;
-        self.input.mode = mode;
-        self.input.drag = None;
+        self.press_origin = None;
+        self.input.abort_press();
+    }
+
+    fn painted_at(&self, x: i32, y: i32) -> Option<PaintedPick> {
+        self.body_hit
+            .filter(|&(hx, hy, _)| hx == x && hy == y)
+            .map(|(_, _, hit)| hit)
+    }
+
+    fn press_icon(&self, x: i32, y: i32) -> crate::cursor::Icon {
+        let (Some(view), Some(state), Some(session), Some(land)) = (
+            self.views.displayed.as_ref(),
+            self.state.as_ref(),
+            self.session.as_ref(),
+            self.land.as_ref(),
+        ) else {
+            return crate::cursor::Icon::Arrow;
+        };
+        let target = crate::input::press_target(
+            (x, y), state, &view.poses, session, land, self.painted_at(x, y),
+        );
+        self.field_icon(target, view.camera)
     }
 
     fn hud_pointer(&mut self, x: i32, y: i32) {
@@ -1173,6 +1298,9 @@ impl Game {
             let (_menu, paused) = menu_close_pause_state(self.pause_held);
             self.hud.paused = paused;
         }
+        if was_menu != self.hud.menu || was_paused != self.hud.paused {
+            self.sync_match_time();
+        }
         if self.cam != cam_before {
             self.script_cam.cancel_manual();
         }
@@ -1189,8 +1317,8 @@ impl Game {
 
     fn field_up(&mut self, x: i32, y: i32, shift: bool, ctrl: bool) {
         let input_at = self.cfg.frames.map(|_| std::time::Instant::now());
-        let alpha = self.clock.alpha();
-        let cam = self.cam;
+        let displayed = self.views.displayed.as_ref();
+        let cam = displayed.map_or(self.cam, |view| view.camera);
         let (px, py) = (x, y);
         let (wx, wy) = screen_to_world(cam, px, py);
         let req = {
@@ -1203,7 +1331,15 @@ impl Game {
             let Some(session) = self.session.as_ref() else {
                 return;
             };
-            let poses = self.motion.poses_with_session(state, land, cam, alpha, session);
+            // Commands still validate the live owner and target. Only the
+            // screen geometry comes from the last successful presentation.
+            let initial;
+            let poses = if let Some(view) = displayed {
+                view.poses.as_slice()
+            } else {
+                initial = self.motion.poses_with_session(state, land, cam, self.clock.alpha(), session);
+                &initial
+            };
             // Ground orders stay on playable cells; unit/building picks use feet
             // via Input::release (roof in view with foundation in B still hits).
             let cell = if (0..BATTLE_W).contains(&px) && (0..BATTLE_H).contains(&py) {
@@ -1212,15 +1348,22 @@ impl Game {
             } else {
                 None
             };
-            let sprite_hit = self.body_hit
-                .filter(|&(hx, hy, _)| hx == x && hy == y)
-                .map(|(_, _, id)| id);
-            let intent = self.input.release(x, y, shift, ctrl, state, &poses, cell, session, land, sprite_hit);
+            let sprite_hit = self.painted_at(x, y);
+            let intent = self.input.release(x, y, shift, ctrl, state, poses, cell, session, land, sprite_hit);
             if self.cfg.frames.is_some() {
                 let kind = match &intent {
                     Some(Request::Place {..}) => "place",
                     Some(Request::Move {..}) => "move",
                     Some(Request::Attack {..}) => "attack",
+                    Some(Request::Gather {..}) => "gather",
+                    Some(Request::Dock {..}) => "dock",
+                    Some(Request::PlantCharge {..}) => "charge",
+                    Some(Request::DisarmCharge {..}) => "disarm",
+                    Some(Request::Infiltrate {..}) => "infiltrate",
+                    Some(Request::EnterFacility {..}) => "enter-facility",
+                    Some(Request::Demolish {..}) => "demolish",
+                    Some(Request::EngineerRepair {..}) => "engineer-repair",
+                    Some(Request::RepairTarget {..}) => "repair-target",
                     Some(Request::Board {..}) => "board",
                     Some(Request::Garrison {..}) => "garrison",
                     Some(Request::Capture {..}) => "capture",
@@ -1269,7 +1412,7 @@ impl Game {
         // Keep the old target for the current tick. The simulation still
         // receives the command immediately, including shelter approaches.
         let moving = match &request {
-            Request::Move { ids, .. } | Request::Garrison { ids, .. } => {
+            Request::Move { ids, .. } | Request::Gather { ids, .. } => {
                 let Some(session) = self.session.as_ref() else {
                     return;
                 };
@@ -1281,11 +1424,17 @@ impl Game {
         self.target_lines.on_dispatch(&request, tick);
         let clear_trail_ids = match &request {
             Request::Stop { ids }
+            | Request::Garrison { ids, .. }
+            | Request::EnterFacility { ids, .. }
+            | Request::RepairTarget { ids, .. }
+            | Request::DisarmCharge { ids, .. }
+            | Request::Dock { ids, .. }
+            | Request::Board { ids, .. }
             | Request::Guard { ids }
             | Request::Attack { ids, .. }
             | Request::AttackMove { ids, .. } => Some(ids.clone()),
-            Request::Capture { id, .. } | Request::PlantCharge { id, .. }
-            | Request::EngineerRepair { id, .. } => Some(vec![*id]),
+            Request::Demolish { id, .. } | Request::Capture { id, .. } | Request::PlantCharge { id, .. }
+            | Request::Infiltrate { id, .. } | Request::EngineerRepair { id, .. } => Some(vec![*id]),
             _ => None,
         };
         let Some(session) = self.session.as_mut() else {
@@ -1327,6 +1476,9 @@ impl Game {
                         art.sync_impact_clocks(|id| session.impact_age(id));
                     }
                 }
+                if matches!(&resp, BattleResponse::State { winner: Some(_), .. }) {
+                    self.match_time.sample(self.hud.ui_now(), false);
+                }
                 self.state = Some(resp);
                 self.message = None;
                 if let Some(ids) = clear_trail_ids {
@@ -1351,8 +1503,8 @@ impl Game {
                 }
                 // Local harvest frame deltas → decor (click / step success; no full rescan).
                 if let (Some(session), Some(decor)) = (self.session.as_mut(), self.decor.as_mut()) {
-                    session.drain_ore_updates(|x, y, frame| {
-                        decor.apply_ore_update(x, y, frame);
+                    session.drain_mineral_updates(|x, y, id, data| {
+                        decor.apply_mineral_update(x, y, id, data);
                     });
                 }
             }
@@ -1377,9 +1529,9 @@ impl Game {
         true
     }
 
-    fn field_icon(&self, hovered: Option<u32>) -> crate::cursor::Icon {
+    fn field_icon(&self, hovered: Option<u32>, cam: (i32, i32)) -> crate::cursor::Icon {
         use crate::cursor::Icon;
-        let (Some((x,y)), Some(land), Some(BattleResponse::State { units, .. })) =
+        let (Some((x,y)), Some(land), Some(BattleResponse::State { units, cargo, .. })) =
             (self.hover, self.land.as_ref(), self.state.as_ref()) else {return Icon::Arrow;};
         if self.input.drag.is_some() || x>=BATTLE_W || y>=BATTLE_H {return Icon::Arrow;}
         let over_button = self.bar.as_ref().and_then(|bar| bar.hit(x, y)).is_some();
@@ -1392,6 +1544,11 @@ impl Game {
             return Icon::Scroll(dir,stopped);
         }
         if y>=BAR_Y0 {return Icon::Arrow;}
+        // Keep only the button-down artwork. Painting still picks the current
+        // body for hover feedback and publishes it for release.
+        if let Some(icon) = self.input.held_icon() {
+            return icon;
+        }
         let target=hovered.and_then(|id| units.binary_search_by_key(&id,|u|u.id).ok().map(|i|&units[i]));
         let building=target.is_some_and(|u|u.side==0 && u.kind==2);
         match &self.input.mode {
@@ -1402,39 +1559,67 @@ impl Game {
             crate::input::Mode::Support(_)=>return Icon::Support,
             crate::input::Mode::Normal=>{}
         }
-        let mobile=scene::selection_has_mobile(&self.input.selected,units);
-        if let Some(t)=target {
-            if let Some(s) = self.session.as_ref() {
-                match s.contextual_order(&self.input.selected, t.id) {
-                    Some(Request::PlantCharge { .. }) => return Icon::Attack,
-                    Some(Request::Capture { .. } | Request::Board { .. }) => return Icon::Enter,
-                    Some(Request::EngineerRepair { .. }) => return Icon::Repair(true),
-                    Some(Request::Unload { .. } | Request::Deploy { .. }) => return Icon::Deploy,
-                    _ => {}
-                }
-                if !mobile && s.occupied_shelter(t.id) {
-                    return Icon::Deploy;
+        let Some(session) = self.session.as_ref() else { return Icon::Arrow; };
+        if let Some(t) = target {
+            return self.input.target_action(t, session, cargo.as_deref()).icon();
+        }
+        if !scene::selection_has_mobile(&self.input.selected,units) {
+            return Icon::Arrow;
+        }
+        let (wx, wy) = screen_to_world(cam, x, y);
+        match land.pick_surface(wx, wy, session) {
+            Some((cx,cy)) if land.in_playable(cx,cy) => {
+                if session.can_gather(&self.input.selected, cx, cy) {
+                    Icon::Gather
+                } else {
+                    Icon::Move
                 }
             }
-            if mobile && self.input.is_hostile(t.side) {return Icon::Attack;}
-            if mobile && t.kind==2 && self.session.as_ref().is_some_and(|s|s.can_garrison(&self.input.selected,t.id)){return Icon::Enter;}
-            if self.input.selected==[t.id] && crate::input::is_mcv(t){return Icon::Deploy;}
-            return Icon::Select;
+            _ => Icon::Blocked,
         }
-        if !mobile {return Icon::Arrow;}
-        if land.pick(x+self.cam.0-BATTLE_W/2, y+self.cam.1-BATTLE_H/2).is_some_and(|(cx,cy)|land.in_playable(cx,cy)) {
-            Icon::Move
-        } else {Icon::Blocked}
     }
 
-    fn draw_battle(&mut self, c: &mut Canvas) -> bool {
+    pub(crate) fn discard_prepared_view(&mut self) {
+        if let Some(view) = self.views.ready.take() {
+            self.views.intermediate = Some(view);
+        }
+    }
+
+    /// Consume transient feedback at the usual frame boundary, without
+    /// publishing unshown poses for mouse picking after the window returns.
+    pub(crate) fn finish_hidden_frame(&mut self) {
+        if self.views.ready.is_some() {
+            self.discard_prepared_view();
+            if let Some(session) = self.session.as_mut() {
+                session.finish_feedback_frame();
+            }
+        }
+    }
+
+    pub(crate) fn presented(&mut self) {
+        if self.views.publish() {
+            self.body_hit = self.hover.filter(|_| self.input.drag.is_none()).map(|(x, y)| {
+                (x, y, PaintedPick(self.views.displayed.as_ref().and_then(|v| v.hovered)))
+            });
+            if let Some(session) = self.session.as_mut() {
+                session.finish_feedback_frame();
+            }
+        }
+    }
+
+    /// Only compose the world during an intermediate turn. Input, HUD,
+    /// camera integration and acknowledgements belong to the shown frame.
+    pub(crate) fn prepare_world(&mut self, c: &mut Canvas) {
+        self.views.ready = self.paint_world(c);
+    }
+
+    fn paint_world(&mut self, c: &mut Canvas) -> Option<BattleView> {
         if self.state.is_none() || self.land.is_none() || self.art.is_none() || self.decor.is_none()
         {
             c.clear([0, 0, 0, 255]);
-            return false;
+            return None;
         }
         let alpha = self.clock.alpha();
-        let speed = self.clock.speed();
         let cam = self.cam;
         let poses = {
             let state = self.state.as_ref().unwrap();
@@ -1454,12 +1639,25 @@ impl Game {
             &self.input,
             cam,
             &poses,
+            self.views.drawn_feet(),
             self.decor.as_ref().unwrap(),
             &mut self.fog,
             self.session.as_ref(),
         );
-        self.body_hit = self.hover.zip(hovered).map(|((x,y),id)| (x,y,id));
-        self.pointer_icon = self.field_icon(hovered);
+        Some(BattleView { tick: self.tick(), camera: cam, poses, hovered })
+    }
+
+    fn draw_battle(&mut self, c: &mut Canvas) -> bool {
+        let elapsed = self.sync_match_time();
+        let observer = self.session.as_ref().is_some_and(BattleSession::local_is_observer);
+        let cam = self.cam;
+        let speed = self.clock.speed();
+        let Some(view) = self.views.take_current(self.tick(), cam).or_else(|| self.paint_world(c)) else {
+            return false;
+        };
+        let poses = &view.poses;
+        let hovered = view.hovered;
+        self.pointer_icon = self.field_icon(hovered, cam);
         let new_move = if let (Some(land), Some(session), Some(BattleResponse::State { units, winner, tick, .. })) = (
             self.land.as_ref(),
             self.session.as_ref(),
@@ -1470,11 +1668,12 @@ impl Game {
                 DrawView {
                     land,
                     cam,
-                    poses: &poses,
+                    poses,
                     units,
                     session,
                     tick: *tick,
                     match_over: winner.is_some(),
+                    show_action_lines: self.show_action_lines,
                 },
                 &self.input.selected,
                 |stamp| {
@@ -1486,6 +1685,11 @@ impl Game {
         } else {
             false
         };
+        if let (Some(session), Some(BattleResponse::State { power, .. })) =
+            (self.session.as_ref(), self.state.as_ref())
+        {
+            self.hud.draw_structure_readout(c, session, &self.input.selected, poses, power);
+        }
         // Action 127 chrono screen: battlefield view only, before bar / sidebar HUD.
         let chrono_phase = self.session.as_ref().and_then(|s| s.chrono_screen_phase());
         self.chrono.apply(c, chrono_phase);
@@ -1496,7 +1700,18 @@ impl Game {
         self.hud.set_radar_signal(
             self.session.as_ref().and_then(BattleSession::local_radar_online),
         );
-        self.hud.draw(
+        let field_target = self.hover.and_then(|(x, y)| {
+            if pointer_zone(x, y, self.hud.menu) == PressOrigin::Field
+                && self.input.drag.is_none() && self.press_origin.is_none()
+                && matches!(self.input.mode, crate::input::Mode::Normal)
+                && !matches!(self.pointer_icon, crate::cursor::Icon::Scroll(..))
+            {
+                hovered
+            } else {
+                None
+            }
+        });
+        self.hud.draw_battle(
             c,
             &self.lib,
             self.state.as_ref().unwrap(),
@@ -1504,15 +1719,16 @@ impl Game {
             speed,
             self.land.as_ref().unwrap(),
             cam,
+            field_target,
+            SidebarReadout::for_seat(observer, self.show_clock, elapsed),
+            self.session.as_ref().zip(self.art.as_ref()),
         );
         if let Some(msg) = self.message.as_deref() {
             crate::menu::font::label_wrap(
                 c, msg, 16, 16, BATTLE_W - 32, BATTLE_H - 48, 14, [255, 160, 96, 255],
             );
         }
-        if let Some(session) = self.session.as_mut() {
-            session.finish_feedback_frame();
-        }
+        self.views.ready = Some(view);
         new_move
     }
 
@@ -1934,16 +2150,14 @@ fn unit_is_mcv(unit: &rera21_match::battle::UnitDto) -> bool {
     matches!(tid.as_str(), "MCV" | "AMCV" | "SMCV" | "PCV")
 }
 
-// Never let a long dispatch skip an order's entire visible interval. Free
-// speed paints the first step. Paced play keeps its normal paint deadlines
-// unless a backlog would consume the last visible step.
-fn steps_before_feedback(speed: u32, age: u32) -> u32 {
-    let last = if speed == 6 {
-        1
-    } else {
-        target_lines::SHOW_TICKS - 1
-    };
-    last.saturating_sub(age).min(MAX_STEP_BATCH)
+fn turn_budget(free: bool, available: u32) -> u32 {
+    if free { available.min(1) } else { available }
+}
+
+// Keep normal surface deadlines for all speeds. If a late frame would
+// miss the entire line, present its last visible step before advancing.
+fn steps_before_feedback(age: u32) -> u32 {
+    (target_lines::SHOW_TICKS - 1).saturating_sub(age).min(MAX_STEP_BATCH)
 }
 
 /// Split a clock burst into `Request::Step` batch sizes (1..=8) without a temp `Vec`.
@@ -1958,6 +2172,62 @@ fn step_batches(total: u32) -> impl Iterator<Item = u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preparing_and_invalidating_a_turn_does_not_move_the_shown_hit() {
+        let view = |tick, x| BattleView {
+            tick, camera: (x, 25), hovered: Some(tick),
+            poses: vec![Pose { id: tick, x, y: 30, facing: 3, frame: 0, flash_q8: 0,
+                cell_offset: (0, 0),
+                shadow_drop: 0, idle_ticks: 0, occupied: false }],
+        };
+        let mut views = BattleViews::default();
+        views.ready = Some(view(19, 450));
+        assert!(views.publish());
+        views.ready = Some(view(20, 560));
+        assert!(views.take_current(20, (590, 25)).is_none());
+        assert!(!views.publish());
+        assert_eq!(views.drawn_feet().poses[0].id, 20);
+        assert_eq!(views.displayed.as_ref().unwrap().tick, 19);
+        views.ready = Some(view(21, 630));
+        assert!(views.take_current(22, (630, 25)).is_none());
+        views.ready = Some(view(22, 700));
+        let shown = views.displayed.as_ref().unwrap();
+        assert_eq!((shown.hovered, shown.poses[0].x, shown.camera), (Some(19), 450, (450, 25)));
+        assert!(views.publish());
+        assert_eq!(views.drawn_feet().poses[0].id, 22);
+        assert!(views.intermediate.is_none());
+        assert_eq!(views.displayed.unwrap().poses[0].x, 700);
+    }
+
+    #[test]
+    fn fixed_capture_clock_uses_frame_time_and_excludes_the_menu() {
+        let mut hud = Hud::default();
+        let mut time = MatchTime::default();
+        let start = Instant::now();
+        for frame in 0..=192 {
+            hud.set_capture_time(start + std::time::Duration::from_millis(15) * frame);
+            hud.menu = (64..128).contains(&frame);
+            let seconds = time.sample(hud.ui_now(), !hud.menu);
+            assert_eq!(seconds, match frame {
+                0..64 => 0,
+                64..192 => 1,
+                _ => 2,
+            });
+        }
+    }
+
+    #[test]
+    fn uncapped_turns_return_to_the_scene_before_the_next_step() {
+        let mut clock = LocalPace::default();
+        let now = Instant::now();
+        for _ in 0..100 {
+            let (count, next) = clock.poll(now, turn_budget(true, MAX_STEP_BATCH));
+            assert_eq!((count, next), (1, now));
+        }
+        assert_eq!(turn_budget(true, 0), 0);
+        assert_eq!(turn_budget(false, MAX_STEP_BATCH), MAX_STEP_BATCH);
+    }
 
     #[test]
     fn painted_moves_match_their_own_release_once_even_across_ticks() {
@@ -2012,20 +2282,21 @@ mod tests {
 
     #[test]
     fn pending_order_gets_a_frame_even_during_catch_up() {
-        assert_eq!(steps_before_feedback(6, 0), 1);
-        assert_eq!(steps_before_feedback(6, 1), 0);
-        for level in [7, 8, 9] {
+        for free in [false, true] {
             let mut age = 0;
             loop {
-                let batch = steps_before_feedback(level, age);
+                let batch = turn_budget(free, steps_before_feedback(age));
                 if batch == 0 {
                     break;
                 }
                 age += batch;
+                if age == 1 {
+                    assert!(steps_before_feedback(age) > 0);
+                }
                 assert!(age < target_lines::SHOW_TICKS);
             }
             assert_eq!(age, target_lines::SHOW_TICKS - 1);
-            assert_eq!(steps_before_feedback(level, age - 2), 2);
+            assert_eq!(steps_before_feedback(age - 2), 2);
         }
     }
 
@@ -2039,7 +2310,7 @@ mod tests {
         let overdue = start + Duration::from_millis(80);
         let mut steps = 0;
         loop {
-            let batch = steps_before_feedback(9, steps);
+            let batch = steps_before_feedback(steps);
             if batch == 0 {
                 break;
             }

@@ -1,6 +1,29 @@
 use super::{SectionIndex, parse_millipercent};
 use rera21_sim::map::terrain::{LandKind, LandSpeeds, SpeedClass};
 
+const LAND_SECTIONS: [(&str, LandKind); 11] = [
+    ("Clear", LandKind::Clear),
+    ("Road", LandKind::Road),
+    ("Rock", LandKind::Rock),
+    ("Beach", LandKind::Beach),
+    ("Rough", LandKind::Rough),
+    ("Railroad", LandKind::Railroad),
+    ("Weeds", LandKind::Weeds),
+    ("Water", LandKind::Water),
+    ("Wall", LandKind::Wall),
+    ("Tiberium", LandKind::Tiberium),
+    ("Cliff", LandKind::Cliff),
+];
+
+/// Translate terrain bytes through the same land table as movement.
+pub fn buildable_terrain(mut enabled: impl FnMut(&str) -> bool) -> [bool; 256] {
+    let mut buildable = [false; LAND_SECTIONS.len()];
+    for (section, land) in LAND_SECTIONS {
+        buildable[land as usize] = enabled(section);
+    }
+    core::array::from_fn(|byte| buildable[LandKind::from_terrain_byte(byte as u8) as usize])
+}
+
 const CLASSES: [(&str, SpeedClass); 8] = [
     ("Foot", SpeedClass::Foot),
     ("Track", SpeedClass::Track),
@@ -21,19 +44,7 @@ pub(super) fn speed_class(value: &str) -> Option<SpeedClass> {
 
 pub(super) fn read(lookup: &SectionIndex<'_>) -> LandSpeeds {
     let mut speeds = LandSpeeds::default();
-    for (section, land) in [
-        ("Clear", LandKind::Clear),
-        ("Road", LandKind::Road),
-        ("Rock", LandKind::Rock),
-        ("Beach", LandKind::Beach),
-        ("Rough", LandKind::Rough),
-        ("Railroad", LandKind::Railroad),
-        ("Weeds", LandKind::Weeds),
-        ("Water", LandKind::Water),
-        ("Wall", LandKind::Wall),
-        ("Tiberium", LandKind::Tiberium),
-        ("Cliff", LandKind::Cliff),
-    ] {
+    for (section, land) in LAND_SECTIONS {
         for (key, class) in CLASSES {
             if let Some(value) = lookup
                 .value(section, key)

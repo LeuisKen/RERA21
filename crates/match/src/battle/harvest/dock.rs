@@ -41,6 +41,7 @@ pub(super) const DOCK_FACING_OCTANT: i32 = 2;
 /// One ready mining dock observed during [`DockBook::rebuild_index`].
 #[derive(Clone, Copy, Debug)]
 struct ReadyPad {
+    id: u32,
     exact: bool,
     side: u8,
     x: i32,
@@ -82,6 +83,11 @@ impl Default for DockBook {
 }
 
 impl DockBook {
+    pub(super) fn pad_id(&self, anchor: (i32, i32), side: u8) -> Option<u32> {
+        self.ready.iter().find(|pad| pad.side == side && (pad.x, pad.y) == anchor)
+            .map(|pad| pad.id)
+    }
+
     pub(super) fn exact_dock(&self, anchor:(i32,i32)) -> bool {
         self.ready.iter().any(|p| (p.x,p.y)==anchor && p.exact)
     }
@@ -140,6 +146,7 @@ impl DockBook {
             }
             let (w, h) = b.structure_size(unit.id).unwrap_or(fallback);
             self.ready.push(ReadyPad {
+                id: unit.id,
                 exact: b.has_refinery_dock(unit.id),
                 side: unit.side,
                 x: unit.x,

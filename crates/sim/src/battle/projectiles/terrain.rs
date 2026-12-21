@@ -20,7 +20,7 @@ impl Battle {
         }
         let a = self.units[ai];
         let t = self.units[ti];
-        let (slot, weapon) = self.select_engage_weapon(ai, ti)?;
+        let (slot, weapon) = self.tracked_weapon(ai, ti)?;
         let gun = self.agents[ai].ballistics[usize::from(slot)];
         if !gun.subject_to_cliffs
             || !self.vehicle_reach(ai, ti).allows(weapon.range_256, gun.minimum_256, gun.style == 1)
@@ -72,7 +72,7 @@ impl Battle {
         if a.move_cooldown == 0 || !self.is_ground_drive(ai) {
             return false;
         }
-        let Some((slot, _)) = self.select_engage_weapon(ai, ti) else {
+        let Some((slot, _)) = self.tracked_weapon(ai, ti) else {
             return false;
         };
         let gun = a.ballistics[usize::from(slot)];

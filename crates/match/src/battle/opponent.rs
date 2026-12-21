@@ -883,7 +883,7 @@ impl Opponent {
             },
         );
         let _ = configure_techno(b, id, techno);
-        let _ = b.begin_buildup(id, rules.buildup_ticks);
+        super::construction::Placement::Computer.begin(b, id, rules, techno);
         *next_id = next_id.saturating_add(1);
         self.remember_plan_id(id);
         self.job = None;

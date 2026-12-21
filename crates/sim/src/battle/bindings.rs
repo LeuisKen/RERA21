@@ -256,6 +256,7 @@ impl Battle {
 
     /// Drop every per-id subsystem row before the unit leaves the living table.
     pub(super) fn forget_unit_systems(&mut self, id: u32) {
+        self.ground_path.discard_route(id);
         // Clear deck flag while the unit is still indexed (path tables + Motion).
         let _ = self.set_loco_bridge(id, false);
         // Death path: release sub-cell so stayers are not left blocked by a ghost.
@@ -298,6 +299,7 @@ impl Battle {
         if !self.assemble_spawned(id, side, kind) {
             return false;
         }
+        self.activate_object(ui);
         self.agents[ui].scan = super::targeting::PassiveScan::new(self.tick);
         if self.campaign {
             self.agents[ui].report_variant = self.scenario_rng.next_u32() as u16;

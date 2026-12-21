@@ -1,5 +1,5 @@
 //! Integer move cadence. Fixed-speed ground vehicles pay for track samples;
-//! other scaled movers use 256 / 362 leptons for straight / diagonal cells.
+//! walking infantry travel between their actual spots within adjacent cells.
 //! `scale == 0` keeps legacy kind / spec move periods.
 //! Campaign script Panic / Unpanic doubles infantry pace once on the scaled path.
 //! Drive facing holds (bound hull not yet facing the next cell) are queried here;
@@ -10,7 +10,25 @@
 #[path = "locomotion.rs"]
 pub(super) mod loco;
 
+mod walking;
+
 use super::{Battle, KIND_INFANTRY, KIND_TANK, MOBILITY_LAND};
+
+use super::projectiles::{WAVE_SCALE, mount_bearing, phase_wave};
+
+pub(in crate::battle) fn bearing(dx: i32, dy: i32) -> u16 {
+    mount_bearing(-i64::from(dy), i64::from(dx)) as u16
+}
+
+/// Quantize once, before projecting. Negative increments floor because
+/// coordinates are truncated after adding them to the map position.
+pub(in crate::battle) fn displacement(heading: u16, speed: i32) -> (i32, i32) {
+    let phase = (16_383 - i32::from(heading as i16)) * 16_384 / 65_534;
+    let index = ((phase / 2).rem_euclid(8192) + (phase & 1)).min(8191);
+    let (sin, cos) = phase_wave(index as usize);
+    let axis = |v: i64| (v * i64::from(speed)).div_euclid(WAVE_SCALE) as i32;
+    (axis(cos), axis(-sin))
+}
 
 /// Per-agent scaled stride + compact locomotor runtime.
 /// `scale == 0` means legacy move periods.
@@ -32,6 +50,8 @@ pub(super) struct Motion {
     pub(super) parked_guard: bool,
     /// Selected by the Guard mission before the first step off the ground.
     pub(super) guard_station: Option<super::jumpjet::HoverStation>,
+    /// The movement pass for which a worker is approaching a resource cell.
+    pub(super) mining_approach: u32,
     /// Movement scale; 0 disables scaled strides.
     pub scale: u8,
     /// Script Panic flag (fills scale padding; no heap). Cleared on configure.
@@ -40,6 +60,10 @@ pub(super) struct Motion {
     pub rem: u16,
     /// Last successful step interval while cooling down.
     pub stride: u16,
+    /// A foot arrival consumes its own update before the next spot is reserved.
+    pub(super) walk_arrival: u32,
+    /// A movement scale by itself does not supply a foot locomotor.
+    pub(super) walk: Option<walking::Walk>,
     /// [`super::locomotion::LocomotorKind`] as `u8` (Foot = 0).
     pub kind: u8,
     /// [`super::locomotion::MoveZone`] as `u8` (Ground = 0).
@@ -81,6 +105,32 @@ const ORTHO_LEPTONS: u32 = 256;
 const DIAG_LEPTONS: u32 = 362;
 
 impl Battle {
+    /// Visit a ground worker once after locomotion. The visible pose belongs
+    /// to the step just processed, before this visit advances the body clock.
+    /// Turning counts as movement even when the hull stays on one spot.
+    pub fn advance_worker_animation(&mut self, id: u32, walk_rate: u32, idle_rate: u32) -> Option<u32> {
+        let i = self.index_of(id)?;
+        let agent = &self.agents[i];
+        if !agent.worker || self.units[i].kind != KIND_TANK || self.units[i].hp <= 0
+            || agent.motion.jet != 0 || self.is_warped(id)
+        {
+            return None;
+        }
+        let moving = agent.body.is_some_and(|body| body.turning)
+            || if self.is_ship_drive(i) {
+                agent.motion.sail.animation_active()
+            } else {
+                agent.move_cooldown != 0 && agent.motion.stride != 0
+            };
+        let step = self.tick.saturating_sub(1);
+        let frame = agent.motion.rotor_frame;
+        let rate = if moving { walk_rate.max(1) } else { idle_rate };
+        if rate != 0 && step % rate == 0 {
+            self.agents[i].motion.rotor_frame = frame.wrapping_add(1);
+        }
+        (!moving).then_some(step.wrapping_add(frame))
+    }
+
     /// Live altitude above terrain or deck, in leptons. Ground units return zero.
     pub fn air_height(&self, id: u32) -> u32 {
         self.index_of(id).map_or(0, |ui| self.agents[ui].motion.air_height)
@@ -116,6 +166,7 @@ impl Battle {
 
     pub(super) fn fixed_ground_drive(&self, ui: usize) -> bool {
         self.is_ground_drive(ui) && self.agents[ui].motion.flags & loco::FLAG_ACCELERATES == 0
+            && self.agents[ui].naval.ship.is_none()
     }
 
     /// Bind movement scale on a living unit. Resets remainder, last stride, panic,
@@ -152,10 +203,13 @@ impl Battle {
             jet_leg: Default::default(),
             parked_guard: false,
             guard_station: None,
+            mining_approach: 0,
             scale,
             panic: false,
             rem,
             stride: 0,
+            walk_arrival: 0,
+            walk: self.agents[i].motion.walk.map(|_| Default::default()),
             kind,
             zone,
             carry: 0,
@@ -307,6 +361,11 @@ impl Battle {
         } else {
             self.start_stride_clock(ui, diagonal)
         };
+        self.finish_cell_step(ui);
+        ticks
+    }
+
+    fn finish_cell_step(&mut self, ui: usize) {
         // Crush / sub-cell / drive carry — real resolve_movement entry.
         let to = (self.units[ui].x, self.units[ui].y);
         let from = if self.agents[ui].motion.flags & loco::FLAG_STEP_PENDING != 0 {
@@ -320,7 +379,6 @@ impl Battle {
         };
         self.on_cell_entered(ui, from, to);
         self.advance_waypoint_after_commit(ui, to);
-        ticks
     }
 
     /// Account for one step at the destination. A restored passenger already
@@ -507,7 +565,7 @@ impl Battle {
         }
         let goal = match self.agents[ui].order {
             super::Order::Move { x, y } => (x, y),
-            super::Order::Attack { .. } if self.agents[ui].motion.track_clock => {
+            super::Order::Attack { .. } | super::Order::Repair { .. } if self.agents[ui].motion.track_clock => {
                 // A chase can continue straight through the next center.
                 // Its residual budget expires at the same deadline as Move.
                 self.agents[ui].motion.wp = loco::WaypointKind::None as u8;
@@ -956,6 +1014,72 @@ mod tests {
         assert!(!b.configure_motion(2, 65));
     }
 
+    fn foot_at_center() -> Battle {
+        let mut b = Battle::new(
+            8,
+            1,
+            vec![u(1, SIDE_PLAYER, KIND_INFANTRY, 6, 0)],
+            open_map(8, 1),
+        );
+        b.set_campaign(true);
+        b.seed_scenario(0);
+        assert!(b.configure(1, mobile_spec(4)));
+        assert!(b.configure_motion(1, 100));
+        b.seed_infantry_spots(&[(1, 1)]);
+        assert_eq!(b.unit_sub_cell(1), Some(0));
+        b
+    }
+
+    #[test]
+    fn variable_foot_stride_finishes_before_starting_the_next_step() {
+        let mut b = foot_at_center();
+        b.move_to(&[1], 2, 0);
+        b.tick();
+        assert_eq!(b.stride_ticks(1), 19);
+        assert_eq!(b.units[0].x, 5);
+        assert_eq!(b.surface_position_at(0).0[..2], [6 * 256, 0]);
+        for _ in 0..19 {
+            b.tick();
+            assert_eq!(b.units[0].x, 5);
+        }
+        assert_eq!(b.surface_position_at(0).0[..2], [5 * 256 + 64, 64]);
+        b.tick();
+        assert_eq!(b.units[0].x, 4);
+        assert_eq!(b.stride_ticks(1), 25);
+        assert!(b.set_script_panic(SIDE_PLAYER, 1, true));
+        assert_eq!(b.stride_ticks(1), 25);
+        for _ in 0..26 {
+            b.tick();
+        }
+        assert_eq!(b.units[0].x, 3);
+        assert_eq!(b.stride_ticks(1), 13);
+        assert!(b.configure_motion(1, 100));
+        assert!(!b.unit_panicked(1));
+        assert_eq!(b.stride_ticks(1), 0);
+        assert_eq!(b.agents[0].motion.walk_arrival, 0);
+        b.tick();
+        assert_eq!(b.units[0].x, 2);
+        assert_eq!(b.stride_ticks(1), 25);
+    }
+
+    #[test]
+    fn blocked_walk_keeps_the_original_spot_and_first_stride() {
+        let mut b = foot_at_center();
+        b.blocked[5] = true;
+        b.move_to(&[1], 0, 0);
+        for _ in 0..12 {
+            b.tick();
+            assert_eq!(b.stride_ticks(1), 0);
+            assert_eq!(b.unit_sub_cell(1), Some(0));
+            assert_eq!(b.agents[0].motion.walk_arrival, 0);
+        }
+        b.blocked[5] = false;
+        b.move_to(&[1], 1, 0);
+        b.tick();
+        assert_eq!(b.unit_sub_cell(1), Some(4));
+        assert_eq!(b.stride_ticks(1), 19);
+    }
+
     #[test]
     fn scaled_move_first_step_immediate_and_stride_while_cooling() {
         let mut b = Battle::new(
@@ -967,6 +1091,8 @@ mod tests {
             ],
             open_map(8, 1),
         );
+        // Exercise the whole-cell stride accumulator without foot spot travel.
+        assert!(b.configure_locomotor(1, super::loco::LocomotorKind::Hover));
         assert!(b.configure(1, mobile_spec(12)));
         assert!(b.configure_motion(1, 100));
         assert_eq!(b.stride_ticks(1), 0);
@@ -1035,6 +1161,8 @@ mod tests {
             ],
             blocked,
         );
+        // Exercise the whole-cell stride accumulator without foot spot travel.
+        assert!(b.configure_locomotor(1, super::loco::LocomotorKind::Hover));
         assert!(b.configure(1, mobile_spec(12)));
         assert!(b.configure_motion(1, 100));
         b.move_to(&[1], 7, 0);
@@ -1087,6 +1215,8 @@ mod tests {
             ],
             open_map(10, 1),
         );
+        // Exercise the whole-cell stride accumulator without foot spot travel.
+        assert!(b.configure_locomotor(1, super::loco::LocomotorKind::Hover));
         assert!(b.configure(1, mobile_spec(6)));
         assert!(b.configure_motion(1, 65));
         b.move_to(&[1], 8, 0);
@@ -1296,6 +1426,8 @@ mod tests {
             ],
             open_map(8, 4),
         );
+        // Exercise the whole-cell stride accumulator without foot spot travel.
+        assert!(b.configure_locomotor(1, super::loco::LocomotorKind::Hover));
         b.set_campaign(true);
         assert!(b.configure(1, mobile_spec(12)));
         assert!(b.configure_motion(1, 100));
@@ -1350,6 +1482,8 @@ mod tests {
             ],
             open_map(8, 1),
         );
+        // Exercise the whole-cell stride accumulator without foot spot travel.
+        assert!(b.configure_locomotor(1, super::loco::LocomotorKind::Hover));
         b.set_campaign(true);
 
         // Zero speed: panic still cannot invent a pace (spec period → 0).

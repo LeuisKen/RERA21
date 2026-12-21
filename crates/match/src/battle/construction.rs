@@ -1,0 +1,82 @@
+//! Building admission and visual progress use the same first mission visit.
+
+use super::{Battle, BattleSession, Rules, Techno, techno_for};
+
+#[derive(Clone, Copy)]
+pub(super) enum Placement {
+    Player,
+    Computer,
+    Unfold,
+}
+
+impl Placement {
+    fn first_visit(self) -> u32 {
+        match self {
+            // The yard queues player placement, then promotes it on its next visit.
+            Self::Player => 2,
+            // The computer starts construction in its placement visit.
+            Self::Computer => 0,
+            // A morph has already promoted the mission when the new body appears.
+            Self::Unfold => 1,
+        }
+    }
+
+    pub(super) fn begin(self, battle: &mut Battle, id: u32, rules: &Rules, building: &Techno) {
+        if let Some(control) = building.construction {
+            let duration = self.first_visit().saturating_add(control.active_ticks());
+            battle.begin_buildup_for(id, duration);
+        } else {
+            battle.begin_buildup(id, rules.buildup_ticks);
+        }
+    }
+}
+
+impl BattleSession {
+    /// Age of the active body sequence and the length of one full cycle.
+    /// The visible first frame is held while the mission is still queued.
+    pub fn buildup_animation(&self, id: u32) -> Option<(u32, u32)> {
+        let progress = self.buildup(id)?;
+        let control = self.rules.as_ref()
+            .and_then(|rules| techno_for(&self.unit_meta, rules, id))
+            .and_then(|building| building.construction);
+        Some(control.map_or(progress, |c| c.animation(progress.0, progress.1)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rules::Sections;
+    use rera21_sim::battle::{KIND_BASE, Unit};
+
+    #[test]
+    fn construction_visit_and_last_stage_follow_placement_and_sheet() {
+        for (frames, active, interval) in [(25u32, 48u32, 2u32), (26, 50, 2), (31, 30, 1), (54, 1, 0)] {
+            let mut sections = Sections::new();
+            sections.insert("General".into(), vec![("BuildupTime".into(), ".06".into())]);
+            sections.insert("BuildingTypes".into(), vec![("0".into(), "SITE".into())]);
+            sections.insert("SITE".into(), vec![("BuildupFrames".into(), frames.to_string())]);
+            let rules = Rules::new(&sections);
+            let site = rules.get("SITE").unwrap();
+            let control = site.construction.unwrap();
+            for (placement, first) in [
+                (Placement::Player, 2), (Placement::Computer, 0), (Placement::Unfold, 1),
+            ] {
+                let mut b = Battle::new(4, 4, vec![
+                    Unit { id: 1, side: 0, kind: KIND_BASE, x: 0, y: 0, hp: 1000 },
+                    Unit { id: 2, side: 1, kind: KIND_BASE, x: 3, y: 3, hp: 1000 },
+                ], vec![false; 16]);
+                placement.begin(&mut b, 1, &rules, site);
+                for age in 0..first + active {
+                    let (elapsed, last) = b.buildup(1).unwrap();
+                    assert_eq!(elapsed, age);
+                    let (body_age, cycle) = control.animation(elapsed, last);
+                    assert_eq!(body_age, age.saturating_sub(first));
+                    assert_eq!(cycle, (interval * frames).max(1));
+                    b.tick();
+                }
+                assert_eq!(b.buildup(1), None);
+            }
+        }
+    }
+}

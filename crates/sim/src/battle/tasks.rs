@@ -20,6 +20,7 @@ impl Battle {
     pub(super) fn run_tick_tasks(&mut self) {
         self.begin_wound_tick();
         self.tick = self.tick.saturating_add(1);
+        self.order_bank.vacated_ground.clear();
         self.target_watch_ready = false;
         self.shot_buf.clear();
         self.combat_visuals.clear();

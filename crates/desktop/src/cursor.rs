@@ -14,6 +14,13 @@ pub enum Icon {
     Move,
     Blocked,
     Attack,
+    Gather,
+    Dynamite,
+    Disarm,
+    Demolish,
+    EngineerRepair,
+    NoDeploy,
+    NoEnter,
     Enter,
     Deploy,
     Sell(bool),
@@ -33,6 +40,13 @@ impl Icon {
             Self::Move => (31, 10),
             Self::Blocked => (41, 1),
             Self::Attack => (53, 5),
+            Self::Gather => (58, 5),
+            Self::Dynamite => (204, 5),
+            Self::Disarm => (369, 15),
+            Self::Demolish => (309, 10),
+            Self::EngineerRepair => (150, 20),
+            Self::NoDeploy => (119, 1),
+            Self::NoEnter => (99, 1),
             Self::Enter => (89, 10),
             Self::Deploy => (110, 9),
             Self::Sell(true) => (129, 10),
@@ -120,6 +134,11 @@ impl Pointer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn disarm_uses_the_dedicated_animated_strip() {
+        assert_eq!(Icon::Disarm.frames(), (369, 15));
+    }
+
     #[test]
     fn move_animates_about_center_while_arrow_uses_top_left() {
         let mut p = Pointer::default();

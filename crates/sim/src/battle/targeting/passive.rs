@@ -114,8 +114,70 @@ impl Battle {
         }
     }
 
+    /// Begin a new Guard mission on an interrupted worker. Its first visit
+    /// belongs to the next mission pass, never the command handler.
+    pub fn start_worker_guard(&mut self, id: u32, rate: u32) {
+        let Some(i) = self.index_of(id) else { return };
+        let a = &mut self.agents[i];
+        if a.worker && self.units[i].hp > 0 && matches!(a.order, Order::Idle) {
+            a.ground_guard = Some(GroundGuard::new(rate));
+            a.scan.visit = self.tick.saturating_add(1);
+        }
+    }
+
+    /// A stationary miner keeps its placed guard clock until a field mission
+    /// takes over. Workers never use a passive target scan to drive that clock.
+    pub fn visit_worker_guard(&mut self, id: u32) {
+        let Some(i) = self.index_of(id) else { return };
+        let agent = &self.agents[i];
+        if agent.worker && self.units[i].hp > 0 && matches!(agent.order, Order::Idle) {
+            self.visit_ground_guard(i);
+        }
+    }
+
     pub fn set_infantry_attack_ticks(&mut self, ticks: u32) {
         self.infantry_attack_ticks = Some(ticks);
+    }
+
+    pub fn configure_close_range(&mut self, id: u32, enabled: bool) -> bool {
+        let Some(i) = self.index_of(id) else { return false };
+        self.agents[i].close_range = enabled;
+        true
+    }
+
+    // Mission timing runs before the next sub-cell reservation, including
+    // while a stride is in progress. Weapon cooldown is a separate clock.
+    pub(in crate::battle) fn visit_walking_attack(&mut self, ui: usize, target: u32) {
+        let Some(ti) = self.index_of(target) else { return };
+        if self.units[ti].hp <= 0 {
+            return;
+        }
+        let sabotage = self.c4_pair(ui, ti);
+        let period = if sabotage {
+            // After planting, the old deadline controls whether to advance
+            // inside or scatter. Scatter chooses its direction before rearming.
+            if self.agents[ui].maneuver == super::super::maneuvers::Maneuver::C4Planted {
+                return;
+            }
+            self.sabotage_ticks
+        } else if let Some(period) = self.infantry_attack_ticks {
+            period
+        } else {
+            return;
+        };
+        let mut delay = period.saturating_add(self.scenario_rng.range(0..=2));
+        let agent = &self.agents[ui];
+        if !sabotage && (agent.close_range || agent.spec.is_some_and(|s| {
+            s.targets != 0 && s.range_256 <= 2 * 256
+        })) {
+            // Use the pre-stride positions and the centre of a foundation,
+            // without the range bonus for shooting at its nearer edge.
+            let distance = self.vehicle_reach(ui, ti);
+            if distance.within_horizontal(3 * 256) && !distance.within_horizontal(256 * 11 / 10) {
+                delay /= 2;
+            }
+        }
+        self.agents[ui].scan.visit = self.tick.saturating_add(delay.max(1));
     }
 
     pub fn set_ground_move_ticks(&mut self, ticks: u32) {
@@ -136,6 +198,11 @@ impl Battle {
         let finishing = self.finishing_drive(i);
         let a = &mut self.agents[i];
         let Some(guard) = &mut a.ground_guard else { return };
+        // The walking mission visits next to its own spot reservation.
+        // Keep the guard profile for the first update after arrival.
+        if a.maneuver == Maneuver::WalkMove && matches!(a.order, Order::Move { .. }) {
+            return;
+        }
         let rate = guard.rate;
         if drive && let Some(period) = self.ground_move_ticks {
             // A drive reserves its final cell before the last stride ends.
@@ -143,7 +210,7 @@ impl Battle {
             let duty = match (a.order, a.maneuver) {
                 (Order::Move { .. }, Maneuver::None) => Duty::Move,
                 (Order::Idle, _) if finishing => Duty::Move,
-                (Order::Move { .. }, Maneuver::ClearView)
+                (Order::Move { .. }, Maneuver::GuardMove)
                 | (Order::Idle | Order::Guard { .. }, _) => Duty::Guard,
                 _ => Duty::Assigned,
             };
@@ -176,18 +243,24 @@ impl Battle {
             return;
         }
         if !matches!(a.order, Order::Idle | Order::Guard { .. })
-            && a.maneuver != Maneuver::ClearView
+            && a.maneuver != Maneuver::GuardMove
         {
             a.ground_guard = None;
             return;
         }
         if !a.sleeping && !a.hunting && self.tick >= a.scan.visit {
-            let delay = if a.cooldown > 0 {
-                u32::from(a.cooldown)
+            let cooldown = a.cooldown;
+            // A foot sentry makes its idle decision before the Guard timer
+            // is rearmed. Parked jumpjets have a separate mission dispatcher.
+            if self.foot_sentry(i) {
+                self.visit_sentry_idle(i);
+            }
+            let delay = if cooldown > 0 {
+                u32::from(cooldown)
             } else {
-                rate.saturating_add(self.scenario_rng.range(0..=2)).max(1)
+                self.next_mission_interval(rate)
             };
-            a.scan.visit = self.tick.saturating_add(delay);
+            self.agents[i].scan.visit = self.tick.saturating_add(delay);
         }
     }
 
@@ -375,6 +448,47 @@ mod tests {
         );
         b.set_passive_search(27, guard);
         b
+    }
+
+    #[test]
+    fn worker_guard_after_stop_visits_on_the_next_mission_pass() {
+        let mut b = scene(None);
+        b.seed_scenario(3);
+        b.set_worker(2, true);
+        b.tick = 11;
+        b.agents[1].scan.visit = 60;
+        let mut expected = b.scenario_rng.clone();
+        b.start_worker_guard(2, 26);
+        b.visit_worker_guard(2);
+        assert_eq!(b.scenario_rng, expected);
+        b.tick += 1;
+        b.visit_worker_guard(2);
+        assert_eq!(b.agents[1].scan.visit, 12 + 26 + expected.range(0..=2));
+        b.visit_worker_guard(2);
+        assert_eq!(b.scenario_rng, expected);
+    }
+
+    #[test]
+    fn worker_guard_keeps_its_deadline_without_starting_a_move_timer() {
+        let mut b = scene(None);
+        b.seed_scenario(3);
+        b.scenario_ground_guard(2, 26);
+        b.set_ground_move_ticks(14);
+        b.set_worker(2, true);
+        b.tick = 1;
+        let mut expected = b.scenario_rng.clone();
+        let due = 1 + 26 + expected.range(0..=2);
+        b.visit_worker_guard(2);
+        assert_eq!(b.agents[1].scan.visit, due);
+        b.tick = due - 1;
+        b.visit_worker_guard(2);
+        assert_eq!(b.scenario_rng, expected);
+        b.tick = due;
+        b.visit_worker_guard(2);
+        assert_eq!(b.agents[1].scan.visit, due + 26 + expected.range(0..=2));
+        b.agents[1].order = Order::Move { x: 4, y: 1 };
+        b.visit_worker_guard(2);
+        assert_eq!(b.scenario_rng, expected);
     }
 
     #[test]
@@ -591,7 +705,7 @@ mod tests {
         b.tick = 64;
         b.agents[1].scan.visit = 84;
         b.agents[1].order = Order::Move { x: 4, y: 1 };
-        b.agents[1].maneuver = Maneuver::ClearView;
+        b.agents[1].maneuver = Maneuver::GuardMove;
         let before = b.scenario_rng.clone();
         b.visit_ground_guard(1);
         assert_eq!(b.agents[1].scan.visit, 84);

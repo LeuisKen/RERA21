@@ -31,7 +31,9 @@
 //! | [`Battle::set_unit_on_bridge`] / [`Battle::last_path_on_bridge`] | Deck state |
 //! | [`Battle::field_add_bridge`] / [`Battle::field_damage_bridge_cell`] / [`Battle::field_destroy_bridge_at`] / [`Battle::field_repair_bridge`] | Piece chain + collapse → lower layer |
 
+mod corridor;
 mod idle;
+mod smoothing;
 use super::Order;
 use super::{
     Battle, KIND_INFANTRY, MOBILITY_AMPHIBIOUS, MOBILITY_FLY, MOBILITY_LAND, MOBILITY_WATER,
@@ -41,7 +43,7 @@ use crate::map::terrain::{
     BridgeDeck, EdgeLink, Grid as TerrainGrid, IslandBank, IslandKey, LandKind, SpeedClass,
     pack_deck, unpack_deck,
 };
-use alloc::collections::BinaryHeap;
+use alloc::collections::{BTreeMap, BinaryHeap};
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 
@@ -61,6 +63,7 @@ pub(super) struct MoverFacts {
     pub(super) infantry: bool,
     pub(super) crush_walls: bool,
     sub: Option<u8>,
+    walker_side: Option<u8>,
 }
 
 /// N,E,S,W then NE,SE,SW,NW. The one-based rank is the direction bias.
@@ -104,6 +107,9 @@ pub(super) struct Scratch {
     last_arrive_bridge: bool,
     /// Second cell of a legal ground bend from the latest search, if any.
     following: Option<(i32, i32)>,
+    /// Only movers with a retained path pay for a cell queue.
+    routes: BTreeMap<u32, Vec<u32>>,
+    sectors: corridor::SectorChain,
     /// Per-search cell/deck fact generation (standable + land speed).
     fact_gen: u32,
     /// Stamp parallel to [`Self::fact_ok`] / [`Self::fact_speed`] (dual = 2× cells).
@@ -115,8 +121,13 @@ pub(super) struct Scratch {
 }
 
 impl Scratch {
+    pub(super) fn discard_route(&mut self, id: u32) {
+        self.routes.remove(&id);
+    }
+
     fn invalidate_caches(&mut self) {
         self.following = None;
+        self.routes.clear();
         self.islands.invalidate();
         // Drop fact generation so a later search cannot read pre-edit standability.
         self.fact_gen = self.fact_gen.wrapping_add(1);
@@ -500,6 +511,17 @@ impl Battle {
         // fill once per cell/deck; never carried into the next search.
         self.ground_path.begin_facts(self.cell_count(), dual);
         let best_effort = ui.is_some_and(|i| matches!(self.agents[i].order, Order::Move { .. }));
+        let retain = ui.is_some_and(|i| {
+            let drive = self.is_ground_drive(i) && self.is_ship_drive(i);
+            let foot = self.is_walking_infantry(i)
+                && self.agents[i].maneuver == super::maneuvers::Maneuver::WalkMove;
+            (drive || foot)
+                && (self.units[i].x, self.units[i].y) == start
+                && matches!(self.agents[i].order, Order::Move { x, y } if (x, y) == goal)
+        });
+        if retain && let Some(step) = self.retained_ground_step(start, goal, &mover) {
+            return Some(step);
+        }
         // Island gate: sealed opposite shore → no step (strict); Move best-effort
         // improves locally without flooding the origin island for a foreign goal.
         let mut island_sealed = false;
@@ -536,8 +558,12 @@ impl Battle {
             self.ground_path.last_arrive_bridge = on_bridge;
             return Some(step);
         }
-        let step = self.ground_astar_step(start, goal, &mover, best_effort)?;
-        Some(step)
+        let corridor = if retain && !self.unit_on_bridge(id) {
+            self.flat_corridor(start, goal, &mover)
+        } else {
+            None
+        };
+        self.ground_astar_step(start, goal, &mover, best_effort, corridor)
     }
 
     #[inline]
@@ -570,6 +596,8 @@ impl Battle {
             infantry,
             crush_walls: self.crush_walls() || ui.is_some_and(|i| self.can_break_wall(i)),
             sub,
+            walker_side: ui.filter(|&i| infantry && self.is_walking_infantry(i))
+                .map(|i| self.units[i].side),
         }
     }
 
@@ -826,6 +854,7 @@ impl Battle {
         goal: (i32, i32),
         mover: &MoverFacts,
         best_effort: bool,
+        corridor: Option<corridor::Corridor>,
     ) -> Option<(i32, i32)> {
         let start_i = self.cell_index(start.0, start.1)?;
         let goal_i = self.cell_index(goal.0, goal.1)?;
@@ -928,6 +957,18 @@ impl Battle {
                 let Some(ni) = self.cell_index(nx, ny) else {
                     continue;
                 };
+                if let Some(lane) = corridor {
+                    // A corridor claims each cell on first discovery. The
+                    // unrestricted terrain search below may relax edges.
+                    let visited = if dual {
+                        self.ground_path.seen[pack_deck(ni, false)] == stamp
+                    } else {
+                        self.bfs_seen[ni] == stamp
+                    };
+                    if visited || !self.in_corridor(lane, (nx, ny), ni, mover) {
+                        continue;
+                    }
+                }
                 let bias = direction as u32 + 1;
                 if dual {
                     let has_bridge = self
@@ -1017,6 +1058,14 @@ impl Battle {
                     );
                 }
             }
+        }
+        if corridor.is_some() {
+            if found {
+                return self.retain_ground_route(start_node, found_node, dual, mover);
+            }
+            // Live blockers can seal the entire corridor. Search the full
+            // terrain graph before considering a best-effort destination.
+            return self.ground_astar_step(start, goal, mover, best_effort, None);
         }
         let end_node = if found {
             found_node
@@ -1337,6 +1386,10 @@ impl Battle {
         {
             return (false, speed);
         }
+        if let Some(side) = mover.walker_side {
+            let upper = on_bridge && self.high_deck_at(cell);
+            return (self.walk_cell_open(cell, upper, mover.id, side), speed);
+        }
         if on_bridge && self.high_deck_at(cell) {
             let Some(deck) = self.deck_traffic.get(&cell) else {
                 return (true, speed);
@@ -1378,6 +1431,31 @@ impl Battle {
             }
         }
         (!self.route_layer_blocked(cell, mover.mode, mover.id), speed)
+    }
+
+    /// Route planning and goal selection must accept every spot that the
+    /// actual stride can reserve. Probing must never advance the walk RNG.
+    pub(super) fn walk_cell_open(&self, cell: usize, upper: bool, id: u32, side: u8) -> bool {
+        let mark = self.deck_mark(cell, upper);
+        if mark != 0 {
+            let Some(other) = self.units.get(mark as usize - 1) else { return false };
+            if other.id != id && (other.kind != KIND_INFANTRY || other.hp <= 0
+                || !self.orders_allied(side, other.side))
+            {
+                return false;
+            }
+        }
+        let (x, y) = self.cell_xy(cell);
+        let (slots, mask) = if upper {
+            (self.deck_traffic.get(&cell).map(|d| &d.slots), None)
+        } else {
+            (self.occ_subs.sub_slots(x, y), self.terrain_object_mask(x, y))
+        };
+        crate::map::INFANTRY_SUB_CELLS.into_iter().any(|sub| {
+            mask.is_none_or(|m| !crate::map::OccupationBits::test(sub, m))
+                && slots.is_none_or(|s| !s.blocks(sub, id))
+                && (upper || !self.sub_cell_blocks_ground(x, y, sub, id))
+        })
     }
 
     /// Sub-cell soft block: only living ground (non-fly) infantry on this tile.
@@ -1518,6 +1596,22 @@ mod tests {
 
     fn cell(w: i32, x: i32, y: i32) -> usize {
         (y as usize) * (w as usize) + (x as usize)
+    }
+
+    #[test]
+    fn a_walkable_apron_still_admits_the_neighbouring_turn() {
+        let mut b = Battle::new(20, 20, vec![
+            u(1, SIDE_PLAYER, KIND_BASE, 9, 7),
+            u(2, SIDE_PLAYER, KIND_TANK, 11, 12),
+        ], open_map(20, 20));
+        assert!(b.reserve_structure(1, 4, 3));
+        assert!(b.set_refinery_access(1, true));
+        let mover = b.ground_mover_facts(2, super::MOBILITY_LAND);
+        let corridor = b.flat_corridor((11, 12), (13, 6), &mover).unwrap();
+        assert!(b.passable_for(12, 9, 2));
+        assert!(b.in_corridor(corridor, (13, 10), cell(20, 13, 10), &mover));
+        assert!(b.remove_structure(1));
+        assert!(!b.in_corridor(corridor, (13, 10), cell(20, 13, 10), &mover));
     }
 
     #[test]

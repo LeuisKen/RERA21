@@ -109,6 +109,8 @@ impl<'a> FrameLight<'a> {
 #[derive(Clone, Copy)]
 pub(crate) struct BodyLight {
     pub(crate) sprite: [u32; 3],
+    /// Only unit palettes have an independently lit band at 240..=254.
+    pub(crate) emissive: Option<u32>,
     indirect: [i32; 3],
     direct: [i32; 3],
 }
@@ -118,6 +120,7 @@ impl From<[u32; 3]> for BodyLight {
         let direct = sprite.map(|v| v.min(65535) as i32);
         Self {
             sprite,
+            emissive: None,
             direct,
             indirect: direct.map(|v| (v * 4 + 2) / 5),
         }
@@ -135,7 +138,15 @@ impl BodyLight {
         } else {
             [1.0; 3]
         };
-        let sprite = tint.map(|v| q12((v * (ambient + local) + extra) * (1.0 + highlight)));
+        // Unit palettes select one brightness row before applying the map tint.
+        // Truncate the Q16 tint at its upper boundary, then use Q12 per pixel.
+        let level = ((ambient + local + extra) * (1.0 + highlight) * 1000.0).round() as i32;
+        let row = palette_row(level);
+        let channels = if s.force_tint { s.tint } else { [1000; 3] };
+        let sprite = channels.map(|v| {
+            let base = (i64::from(v) * 65536 - 1).max(0) / 1000;
+            (base * i64::from(row) / (26 * 16)).min(65535) as u32
+        });
         // Ambient sky and directional light have different weights. Tile and
         // highlight irradiance feed both terms independently, before clipping.
         let additional = local + extra + 2.0 * highlight * ambient;
@@ -148,6 +159,7 @@ impl BodyLight {
         };
         Self {
             sprite,
+            emissive: Some((row * 4096 / 6).min(4096)),
             indirect: coeff(0.8),
             direct: coeff(1.0),
         }
@@ -155,18 +167,21 @@ impl BodyLight {
 
     #[inline]
     pub(crate) fn voxel(&self, normal: u8) -> [u32; 3] {
-        // Codes 1..=254 carry the clamped cosine of the light direction.
+        // Codes 1..=253 carry the clamped cosine of the light direction.
         let dot = i32::from(normal) - 1;
         std::array::from_fn(|c| {
-            (self.indirect[c] + (self.direct[c] * dot + 126) / 253).max(0) as u32
+            (self.indirect[c] + (self.direct[c] * dot + 126) / 252).max(0) as u32
         })
     }
 }
 
-fn palette_gain(level: i32) -> u32 {
+fn palette_row(level: i32) -> u32 {
     let intensity = ((level.clamp(0, 2000) as u32 * 261) >> 11).min(254);
-    let row = intensity * 52 / 254;
-    row * 4096 / 26
+    intensity * 52 / 254
+}
+
+fn palette_gain(level: i32) -> u32 {
+    palette_row(level) * 4096 / 26
 }
 
 fn q12(v: f32) -> u32 {
@@ -238,6 +253,25 @@ mod tests {
     }
 
     #[test]
+    fn unit_palette_steps_through_bridge_shade_and_preserves_lamp_intensity() {
+        let mut canvas = Canvas::new();
+        let image = Image::new(2, 1, [53, 191, 115, 255].repeat(2))
+            .with_normals(vec![0, crate::canvas::EMISSIVE]);
+        for (level, gain) in [(200, 787), (556, 2205), (700, 2835), (1000, 4095),
+            (1056, 4253), (1200, 4883)] {
+            let s = SceneLight { ambient: level, ..white() };
+            let light = BodyLight::sample(s, 0, 0, 0.0, 0);
+            assert_eq!(light.sprite, [gain; 3]);
+            canvas.blit_gain(&image, 0, 0, light);
+            assert_eq!(canvas.pixels[1], ((191 * gain) >> 12) as u8);
+            assert_eq!(canvas.pixels[5], if level == 200 { 159 } else { 191 });
+        }
+        // Ground and effect passes use their own gain and rounding policy.
+        canvas.blit_gain(&image, 0, 0, [2048; 3]);
+        assert_eq!(&canvas.pixels[..8], &[27, 96, 58, 255, 27, 96, 58, 255]);
+    }
+
+    #[test]
     fn palette_and_voxel_share_height_but_apply_local_light_independently() {
         let base = SceneLight {
             force_tint: true,
@@ -245,10 +279,10 @@ mod tests {
             ..white()
         };
         let light = BodyLight::sample(base, 5, 100, 0.06, 128);
-        assert_eq!(light.sprite, [7373, 3994, 2304]);
+        assert_eq!(light.sprite, [7246, 3623, 1811]);
         assert_eq!(light.voxel(1), [8192, 6554, 5734]);
         let mut image =
-            Image::new(3, 1, [100, 100, 100, 255].repeat(3)).with_normals(vec![1, 254, 0]);
+            Image::new(3, 1, [100, 100, 100, 255].repeat(3)).with_normals(vec![1, 253, 0]);
         image.mark_unlit(2, 0, true);
         let mut canvas = Canvas::new();
         canvas.blit_gain(&image, 0, 0, light);
@@ -260,7 +294,7 @@ mod tests {
         canvas.blit_gain(&image, 0, 0, BodyLight::sample(white(), 0, 0, 0.0, 0));
         assert_eq!(
             &canvas.pixels[..12],
-            &[80, 80, 80, 255, 180, 180, 180, 255, 100, 100, 100, 255]
+            &[80, 80, 80, 255, 180, 180, 180, 255, 99, 99, 99, 255]
         );
     }
 

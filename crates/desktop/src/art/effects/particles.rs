@@ -8,12 +8,42 @@ use std::{collections::HashMap, f64::consts::FRAC_1_SQRT_2, rc::Rc, str::FromStr
 #[derive(Default)]
 pub(super) struct Clouds {
     plans: HashMap<String, Option<DamagePlan>>,
+    refinery: Vec<SmokeSheet>,
     sources: HashMap<String, Option<Rc<Source>>>,
     emitters: HashMap<u32, Emitter>,
     puffs: Vec<Puff>,
     sparks: Vec<Spark>,
     levels: Option<(f64, f64)>,
     tick: Option<u32>,
+}
+
+// A map generally has one or two distinct refinery smoke sheets. Cache
+// misses too. The same file may have a different blend as a damage effect.
+struct SmokeSheet {
+    name: String,
+    opacity: u8,
+    clip: Option<Rc<Clip>>,
+}
+
+fn with_opacity(clip: Rc<Clip>, opacity: u8) -> Rc<Clip> {
+    if clip.opacity == Some(opacity) {
+        return clip;
+    }
+    Rc::new(Clip {
+        full_light: clip.full_light,
+        name: clip.name.clone(),
+        bounds: clip.bounds.clone(),
+        bytes: clip.bytes.clone(),
+        palette: clip.palette.clone(),
+        first: clip.first,
+        rate: clip.rate,
+        opacity: Some(opacity),
+        frames: (0..clip.frames.len()).map(|_| Default::default()).collect(),
+    })
+}
+
+fn smoke_cell((x, y): (i32, i32), [dx, dy, _]: [i32; 3]) -> (i32, i32) {
+    (x + dx.saturating_add(128).div_euclid(256), y + dy.saturating_add(128).div_euclid(256))
 }
 
 struct DamagePlan {
@@ -38,6 +68,7 @@ struct Source {
 }
 
 struct Smoke {
+    damaging: bool,
     life: u32,
     interval: u32,
     cap: u32,
@@ -63,6 +94,7 @@ struct Puff {
 }
 
 struct SparkStyle {
+    damaging: bool,
     colors: Vec<[u8; 3]>,
     speed: f64,
     life: u32,
@@ -148,6 +180,7 @@ impl Smoke {
             return None;
         }
         Some(Self {
+            damaging: number(rules, kind, "Damage", 0i32) != 0,
             life,
             advance,
             states,
@@ -209,6 +242,7 @@ impl SparkStyle {
             return None;
         }
         Some(Self {
+            damaging: number(rules, kind, "Damage", 0i32) != 0,
             colors,
             count,
             life,
@@ -403,20 +437,8 @@ impl Art {
         // Some sheets have no animation entry. Give the particle its own
         // cached translucent frames without changing other uses of the sheet.
         let blend = self.rules.get(&particle, "Translucency");
-        let opacity = Some(super::fixed_alpha(blend));
-        if blend.is_some() && clip.opacity != opacity {
-            clip = Rc::new(Clip {
-                full_light: clip.full_light,
-                name: clip.name.clone(),
-                bounds: clip.bounds.clone(),
-                bytes: clip.bytes.clone(),
-                palette: clip.palette.clone(),
-                first: clip.first,
-                team: clip.team,
-                rate: clip.rate,
-                opacity,
-                frames: (0..clip.frames.len()).map(|_| Default::default()).collect(),
-            });
+        if blend.is_some() {
+            clip = with_opacity(clip, super::fixed_alpha(blend));
         }
         Some(Rc::new(Source {
             clip,
@@ -519,6 +541,50 @@ impl Art {
         }
     }
 
+    /// Unloading emits particles in the simulation. The image cache has no
+    /// lifetime clock of its own, and selling the source does not erase smoke.
+    pub(crate) fn paint_refinery_smoke(
+        &mut self,
+        c: &mut Canvas,
+        lib: &Library,
+        land: &Terrain,
+        cam: (i32, i32),
+        session: &rera21_match::battle::BattleSession,
+    ) {
+        for particle in session.refinery_smoke() {
+            if !self.effects.detail.admits(particle.damaging) {
+                continue;
+            }
+            let (cx, cy) = smoke_cell(particle.cell, particle.offset);
+            if !session.explored_cell(cx, cy) {
+                continue;
+            }
+            let (x, y) = particle.cell;
+            let [dx, dy, dz] = particle.offset;
+            let floor = i32::from(land.z_at(x, y)) * 104 + land.rise(x, y, 0, 0);
+            let (wx, wy) = crate::motion::project_leptons(
+                f64::from(x * 256) + f64::from(dx),
+                f64::from(y * 256) + f64::from(dy),
+                f64::from(floor) + f64::from(dz),
+            );
+            let opacity = super::opacity_for_percent(particle.translucency);
+            let name = particle.image;
+            let index = self.effects.particles.refinery.iter()
+                .position(|s| s.opacity == opacity && s.name == name)
+                .unwrap_or_else(|| {
+                    let clip = self.clip(lib, name).map(|clip| with_opacity(clip, opacity));
+                    let cache = &mut self.effects.particles.refinery;
+                    cache.push(SmokeSheet { name: name.to_owned(), opacity, clip });
+                    cache.len() - 1
+                });
+            let fx = &mut self.effects;
+            if let Some(clip) = &fx.particles.refinery[index].clip {
+                paint(c, &mut fx.drawn, clip, particle.owner, usize::from(particle.frame),
+                    556 + wx - cam.0, 480 + wy - cam.1);
+            }
+        }
+    }
+
     pub(crate) fn paint_particles(
         &mut self,
         c: &mut Canvas,
@@ -528,6 +594,10 @@ impl Art {
     ) {
         let fx = &mut self.effects;
         for p in &fx.particles.puffs {
+            // A direct animation trailer has no particle type or particle gate.
+            if p.source.state.as_ref().is_some_and(|s| !fx.detail.admits(s.damaging)) {
+                continue;
+            }
             let Some(age) = now.checked_sub(p.born) else {
                 continue;
             };
@@ -546,6 +616,9 @@ impl Art {
             );
         }
         for s in &fx.particles.sparks {
+            if !fx.detail.admits(s.style.damaging) {
+                continue;
+            }
             let Some(age) = now.checked_sub(s.born) else {
                 continue;
             };
@@ -567,6 +640,14 @@ impl Art {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drifting_smoke_uses_its_own_visibility_cell() {
+        assert_eq!(smoke_cell((49, 63), [-92, -208, 322]), (49, 62));
+        assert_eq!(smoke_cell((49, 63), [-92, 208, 322]), (49, 64));
+        assert_eq!(smoke_cell((8, 8), [-128, 127, 0]), (8, 8));
+        assert_eq!(smoke_cell((8, 8), [-129, 128, 0]), (7, 9));
+    }
 
     fn damage_smoke() -> Smoke {
         let rules = Ini::parse(b"[Emitter]\nSpawnFrames=10\nParticleCap=7\n[Smoke]\nMaxEC=80\nStateAIAdvance=4\nEndStateAI=20\nVelocity=9\nDeacc=.05\nDeleteOnStateLimit=yes\n").unwrap();
@@ -595,6 +676,7 @@ mod tests {
     #[test]
     fn smoke_uses_state_cadence_and_expires_at_end() {
         let smoke = damage_smoke();
+        assert!(!smoke.damaging);
         assert_eq!(smoke.frame(3), Some(0));
         assert_eq!(smoke.frame(4), Some(1));
         assert_eq!(smoke.frame(79), Some(19));

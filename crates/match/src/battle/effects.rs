@@ -163,6 +163,9 @@ pub(super) fn apply(
                 // Mission already updated ally set; mirror onto sim diplomacy now.
                 let from = mission.house_effect_side(&owner);
                 let to = mission.house_effect_side(&other);
+                if let (Some(a), Some(b)) = (mission.house_slot(&owner), mission.house_slot(&other)) {
+                    battle.set_house_alliance(a, b, form);
+                }
                 let _ = battle.set_campaign_alliance(from, to, form);
             }
             WorldEffect::IonStorm {
@@ -233,7 +236,7 @@ pub(super) fn create_mobile(
     );
     let _ = configure_techno(battle, id, techno);
     if !owner.is_empty() {
-        mission.register_owner(id, owner);
+        mission.bind_battle_owner(battle, id, owner);
         registered.insert(id);
     }
     *next_id = next_id.saturating_add(1);
@@ -446,7 +449,7 @@ fn finish_transfer(
             if mission.known_owner_differs(id, owner) {
                 battle.record_campaign_event(CampaignEvent::OwnerChanged { id });
             }
-            mission.register_owner(id, owner);
+            mission.bind_battle_owner(battle, id, owner);
             registered.insert(id);
         }
     }
@@ -661,7 +664,7 @@ pub(super) fn create_building(
     );
     let _ = configure_techno(battle, id, techno);
     if !owner.is_empty() {
-        mission.register_owner(id, owner);
+        mission.bind_battle_owner(battle, id, owner);
         registered.insert(id);
     }
     *next_id = next_id.saturating_add(1);

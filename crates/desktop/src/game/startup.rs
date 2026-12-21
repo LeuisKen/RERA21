@@ -211,6 +211,8 @@ pub(super) fn load_art_hud(
     initial_facings: HashMap<u32, u8>,
 ) -> ArtHudBundle {
     let mut art = Art::new(lib, &cfg.profile, &land.map.theater, hud_rules.clone());
+    art.pips.apply_passenger_map(map);
+    art.configure_particle_detail(map);
     if let BattleResponse::State { units, tick, .. } = state {
         art.update_damage_particles(lib, units, *tick);
     }
@@ -227,6 +229,7 @@ pub(super) fn load_art_hud(
     hud.set_side(cfg.faction);
     hud.load_assets(lib, hud_rules);
     if cfg.campaign {
+        art.bind_campaign_colors(map, session);
         if let Some(index) = player_remap(map) {
             let mut colors = [None; 10];
             colors[0] = Some(index);

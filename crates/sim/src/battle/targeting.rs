@@ -8,6 +8,7 @@
 //! combat visibility from [`super::detection`]. Limbo / OpenTopped passive
 //! acquire uses [`Battle::nearest_hostile_from_cell`] with the same cloak gate.
 
+mod approach;
 mod passive;
 mod reach;
 pub(super) use passive::{GroundGuard, PassiveScan};
@@ -64,11 +65,11 @@ impl Battle {
         let width = self.width;
         let height = self.height;
         for (i, u) in self.units.iter().enumerate() {
-            if u.hp <= 0 {
+            if u.hp <= 0 || u.in_parasite_limbo() {
                 continue;
             }
             if u.x < 0 || u.y < 0 || u.x >= width || u.y >= height {
-                // Living unit outside the spatial grid → fall back this phase.
+                // Real positions outside the grid can still be in range.
                 return;
             }
             state.points.push(Point {
@@ -92,6 +93,9 @@ impl Battle {
     /// units qualify only while already a garrisoned shelter (cargo > 0).
     /// Short-circuits the common non-ignore path before shelter checks.
     pub(super) fn auto_candidate(&self, ui: usize) -> bool {
+        if self.units[ui].in_parasite_limbo() {
+            return false;
+        }
         if !self.agents[ui].ignore_auto {
             return true;
         }
@@ -113,10 +117,9 @@ impl Battle {
     /// `CanPassiveAquire=no`: refuse picking a new auto-acquire target.
     /// Berserk overrides the passive gate (baseline AttackTrait).
     fn refuses_passive_acquire(&self, attacker: usize) -> bool {
-        if attacker < self.units.len() && self.is_berserk(self.units[attacker].id) {
-            return false;
-        }
-        self.agents[attacker].no_passive
+        let unit = &self.units[attacker];
+        unit.in_parasite_limbo()
+            || (self.agents[attacker].no_passive && !self.is_berserk(unit.id))
     }
 
     /// A positive guard radius can only narrow the set of weapon contacts.
@@ -662,6 +665,104 @@ mod tests {
             b.nearest_living_in_weapon_range_scan(ei, SIDE_PLAYER)
         );
         assert_eq!(after_birth, Some(4));
+    }
+
+    #[test]
+    fn parasite_leaves_the_index_and_returns_after_its_host_dies() {
+        let mut b = Battle::new(
+            64,
+            8,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 34, 3),
+                u(2, SIDE_PLAYER, KIND_TANK, 28, 3),
+                u(3, SIDE_ENEMY, KIND_TANK, 31, 3),
+                u(4, SIDE_PLAYER, KIND_TANK, 30, 3),
+                u(5, SIDE_ENEMY, KIND_TANK, 32, 4),
+            ],
+            open_map(64, 8),
+        );
+        for id in 3..=5 {
+            assert!(b.configure(id, range_spec(5)));
+        }
+        let hit = crate::battle::WarheadEffects { parasite: true, ..Default::default() };
+        b.warhead_hit(3, 2, 300, 0, Some(hit));
+        assert!(b.is_infested(3));
+        b.prepare_targeting_index();
+        // Equal distances across a bucket boundary. The smaller id is
+        // visited second. A full-scan fallback would mask a broken index.
+        assert_eq!(b.try_nearest_living_in_weapon_range_spatial(2, SIDE_PLAYER), Some(Some(1)));
+        assert_eq!(b.nearest_living_in_weapon_range_scan(2, SIDE_PLAYER), Some(1));
+        assert_eq!(b.nearest_living_in_weapon_range_scan(3, SIDE_ENEMY), None);
+        assert_eq!(b.try_nearest_living_in_weapon_range_spatial(3, SIDE_ENEMY), Some(None));
+        for _ in 0..=range_spec(5).rof {
+            b.tick_status();
+        }
+        assert!(!b.is_infested(3));
+        b.prepare_targeting_index();
+        assert_eq!(b.try_nearest_living_in_weapon_range_spatial(4, SIDE_PLAYER), Some(Some(4)));
+        assert_eq!(b.nearest_living_in_weapon_range_scan(4, SIDE_PLAYER), Some(4));
+    }
+
+    #[test]
+    fn off_map_flight_can_still_be_in_weapon_range() {
+        let mut b = Battle::new(
+            64,
+            8,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 62, 3),
+                u(2, SIDE_ENEMY, KIND_TANK, 61, 3),
+            ],
+            open_map(64, 8),
+        );
+        assert!(b.set_mobility(1, MOBILITY_FLY));
+        assert!(b.configure(2, ground_primary_air_secondary(2, 3)));
+        for (x, expected) in [(65, None), (64, Some(1)), (63, Some(1))] {
+            b.test_set_unit_xy(1, x, 3);
+            b.prepare_targeting_index();
+            assert_eq!(nearest_living_in_weapon_range(&b, 1, SIDE_PLAYER), expected);
+        }
+    }
+
+    #[test]
+    fn infested_battle_matches_full_scan_including_guard_draws() {
+        let scene = || {
+            let mut b = Battle::new(
+                64,
+                8,
+                vec![
+                    u(1, SIDE_PLAYER, KIND_TANK, 31, 3),
+                    u(2, SIDE_ENEMY, KIND_TANK, 34, 3),
+                    u(3, SIDE_ENEMY, KIND_TANK, 32, 3),
+                ],
+                open_map(64, 8),
+            );
+            b.set_base_ai(true);
+            b.set_passive_search(5, None);
+            assert!(b.set_skirmish_teams(&[(SIDE_PLAYER, 0), (SIDE_ENEMY, 0)]));
+            for id in 1..=3 {
+                assert!(b.configure(id, range_spec(5)));
+            }
+            let hit = crate::battle::WarheadEffects { parasite: true, ..Default::default() };
+            b.warhead_hit(2, 0, 1, 0, Some(hit));
+            assert!(b.is_infested(1));
+            b
+        };
+        let mut indexed = scene();
+        let mut scan = scene();
+        scan.targeting = None;
+        let initial = indexed.scenario_rng.clone();
+        for _ in 0..48 {
+            indexed.tick();
+            scan.tick();
+            assert_eq!(indexed.units(), scan.units());
+            assert_eq!(indexed.scenario_rng, scan.scenario_rng);
+            for (a, b) in indexed.agents.iter().zip(&scan.agents) {
+                assert_eq!(a.order, b.order);
+                assert_eq!(a.scan, b.scan);
+            }
+        }
+        assert_ne!(indexed.scenario_rng, initial);
+        assert!(indexed.units()[1].hp < default_hp(KIND_TANK));
     }
 
     #[test]

@@ -7,6 +7,8 @@ const FONT_H: i32 = 7;
 const FONT_ADV: i32 = 6;
 /// Ground-shadow alpha baked by art (`SHADOW_A`); body pixels stay above this.
 pub(crate) const SHADOW_A: u8 = 96;
+/// Material codes: 0 indexed, 1..=253 directional, 254 lamp, 255 unlit.
+pub(crate) const EMISSIVE: u8 = 254;
 
 /// Owned RGBA8 image buffer.
 #[derive(Clone, Debug)]
@@ -39,6 +41,13 @@ impl Image {
             self.material.resize(self.w*self.h, 0);
         }
         self.material[y*self.w+x] = if unlit { 255 } else { 0 };
+    }
+
+    pub(crate) fn mark_emissive(&mut self, at: usize) {
+        if self.material.is_empty() {
+            self.material.resize(self.w * self.h, 0);
+        }
+        self.material[at] = EMISSIVE;
     }
 
     /// A covered pixel takes the top layer's lighting data, including voxel normals.
@@ -160,6 +169,8 @@ impl Canvas {
 
     fn blit_modulated(&mut self, img: &Image, x: i32, y: i32, light: crate::lighting::BodyLight, bias: u32) {
         let gain = light.sprite;
+        let sprite_bias = if light.emissive.is_some() { 0 } else { bias };
+        let lamps = light.emissive.map_or(gain, |g| [g; 3]);
         if img.w == 0 || img.h == 0 {
             return;
         }
@@ -194,7 +205,11 @@ impl Canvas {
                 for ((s,d),&m) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)).zip(material) {
                     if s[3]==0 { continue; }
                     if m==255 || is_ground_shadow(s) { blend_over(d,s); continue; }
-                    let g=if m==0 { gain } else { light.voxel(m) };
+                    let (g, bias) = match m {
+                        0 => (gain, sprite_bias),
+                        EMISSIVE => (lamps, sprite_bias),
+                        _ => (light.voxel(m), bias),
+                    };
                     let rgb=|i:usize| ((u32::from(s[i])*g[i]+bias)>>12).min(255) as u8;
                     let pixel=[rgb(0),rgb(1),rgb(2),s[3]];
                     if s[3]==255 { d.copy_from_slice(&pixel); } else { blend_over(d,&pixel); }
@@ -221,9 +236,9 @@ impl Canvas {
                     continue;
                 }
                 let lit = [
-                    ((u32::from(s[0]) * gain[0] + bias) >> 12).min(255) as u8,
-                    ((u32::from(s[1]) * gain[1] + bias) >> 12).min(255) as u8,
-                    ((u32::from(s[2]) * gain[2] + bias) >> 12).min(255) as u8,
+                    ((u32::from(s[0]) * gain[0] + sprite_bias) >> 12).min(255) as u8,
+                    ((u32::from(s[1]) * gain[1] + sprite_bias) >> 12).min(255) as u8,
+                    ((u32::from(s[2]) * gain[2] + sprite_bias) >> 12).min(255) as u8,
                     s[3],
                 ];
                 if lit[3] == 255 {

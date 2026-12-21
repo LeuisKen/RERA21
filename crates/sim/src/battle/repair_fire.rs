@@ -1,0 +1,350 @@
+//! Player-directed restorative fire. The active armament (including an
+//! embarked gunner) determines the eligible armor, dose, reach and reload.
+use super::{
+    Battle, KIND_BASE, MOBILITY_FLY, Order, SIDE_NEUTRAL, SIDE_PLAYER, WeaponRef,
+    maneuvers::Maneuver, mul_millipercent, select_slot, targets_match, turret,
+};
+
+impl Battle {
+    /// A repair-only armament has no hostile fallback when a damaged
+    /// opponent is under the pointer.
+    pub fn player_repair_weapon(&self, id: u32) -> bool {
+        let Some(ui) = self.index_of(id) else { return false };
+        let unit = self.units[ui];
+        unit.side == SIDE_PLAYER && unit.hp > 0 && self.agents[ui].spec.as_ref().is_some_and(|s| {
+            let secondary = s.secondary.as_ref().map_or(0, |gun| gun.damage);
+            (s.damage < 0 || secondary < 0) && s.damage <= 0 && secondary <= 0
+        })
+    }
+
+    /// Read-only counterpart of the immediate order. A rider in limbo is
+    /// never a separate weapon source or a target.
+    pub fn can_repair_target(&self, id: u32, target: u32) -> bool {
+        let (Some(ui), Some(ti)) = (self.index_of(id), self.index_of(target)) else {
+            return false;
+        };
+        self.winner.is_none() && self.repair_weapon(ui, ti).is_some()
+    }
+
+    /// Only actual recipients relinquish pending movement and reservations.
+    pub fn order_repair_target(&mut self, ids: &[u32], target: u32) -> &[u32] {
+        self.order_ids.clear();
+        let Some(ti) = self.index_of(target) else {
+            return &[];
+        };
+        if self.winner.is_some() {
+            return &[];
+        }
+        for &id in ids {
+            if let Some(ui) = self.index_of(id)
+                && self.repair_weapon(ui, ti).is_some()
+            {
+                self.order_ids.push(id);
+            }
+        }
+        self.order_ids.sort_unstable();
+        self.order_ids.dedup();
+        if self.order_ids.is_empty() {
+            return &[];
+        }
+        self.cancel_boarding_for_orders();
+        self.cancel_engineer_for_orders();
+        for n in 0..self.order_ids.len() {
+            let Some(ui) = self.index_of(self.order_ids[n]) else {
+                continue;
+            };
+            let a = &mut self.agents[ui];
+            turret::cancel_body_turning(&mut a.body);
+            a.order = Order::Repair { target };
+            a.maneuver = Maneuver::None;
+            a.retaliate = false;
+            a.path_outside = false;
+        }
+        &self.order_ids
+    }
+
+    /// This path handles direct ground repair, not airborne projectile
+    /// simulation or the engineer's single-use building interaction.
+    pub(super) fn repair_weapon(&self, ui: usize, ti: usize) -> Option<(u8, WeaponRef<'_>)> {
+        let source = &self.agents[ui];
+        let spec = source.spec.as_ref()?;
+        if spec.damage >= 0 && !spec.secondary.as_ref().is_some_and(|gun| gun.damage < 0) {
+            return None;
+        }
+        let u = self.units[ui];
+        let t = self.units[ti];
+        if ui == ti
+            || u.side != SIDE_PLAYER
+            || t.side == SIDE_NEUTRAL
+            || u.kind == KIND_BASE
+            || t.kind == KIND_BASE
+            || u.hp <= 0
+            || t.hp <= 0
+            || t.hp >= self.unit_max_hp(ti)
+            || !self.orders_allied(u.side, t.side)
+            || source.mobility == MOBILITY_FLY
+            || self.agents[ti].mobility == MOBILITY_FLY
+            || source.motion.bridge_fall != 0
+            || self.agents[ti].motion.bridge_fall != 0
+            || self.factory_delivering(ui)
+            || self.is_controlled(u.id)
+            || !self.weapon_powered(ui)
+        {
+            return None;
+        }
+        let armor = self.agents[ti]
+            .spec
+            .as_ref()
+            .map_or(0, |v| usize::from(v.armor.min(10)));
+        let pref = self.weapon_preference(ui, ti, false);
+        let (slot, weapon) = select_slot(spec, pref, source.naval.promoted, |weapon| {
+            weapon.damage < 0
+                && weapon.range_256 > 0
+                && targets_match(weapon.targets, false)
+                && weapon.verses[armor] > 0
+        })?;
+        let shot = source.ballistics[usize::from(slot)];
+        (shot.style == 0 && shot.launch_ticks == 0).then_some((slot, weapon))
+    }
+
+    /// Mount aiming and terrain clearance must use the same slot as the order.
+    pub(super) fn tracked_weapon(&self, ui: usize, ti: usize) -> Option<(u8, WeaponRef<'_>)> {
+        if matches!(self.agents[ui].order, Order::Repair { .. }) {
+            self.repair_weapon(ui, ti)
+        } else {
+            self.select_engage_weapon(ui, ti)
+        }
+    }
+
+    pub(super) fn repair_in_reach(
+        &self,
+        ui: usize,
+        ti: usize,
+        slot: u8,
+        weapon: WeaponRef<'_>,
+    ) -> bool {
+        let shot = self.agents[ui].ballistics[usize::from(slot)];
+        self.vehicle_reach(ui, ti)
+            .allows(weapon.range_256, shot.minimum_256, false)
+            && self.has_clear_shot(ui, ti, shot)
+    }
+
+    pub(super) fn repair_destination(&mut self, ui: usize, target: u32) -> Option<(i32, i32)> {
+        let Some(ti) = self.index_of(target) else {
+            self.agents[ui].order = Order::Idle;
+            return None;
+        };
+        let Some((slot, weapon)) = self.repair_weapon(ui, ti) else {
+            self.agents[ui].order = Order::Idle;
+            return None;
+        };
+        let minimum = self.agents[ui].ballistics[usize::from(slot)].minimum_256;
+        if self.repair_in_reach(ui, ti, slot, weapon)
+            || self.vehicle_reach(ui, ti).below_minimum(minimum)
+            || self.is_braced(ui)
+        {
+            self.agents[ui].firing_goal = None;
+            return None;
+        }
+        self.ordered_firing_destination(ui, ti)
+    }
+
+    pub(super) fn resolve_repair_fire(&mut self, ui: usize, ti: usize) {
+        let Some((slot, weapon)) = self.repair_weapon(ui, ti) else {
+            self.agents[ui].order = Order::Idle;
+            return;
+        };
+        if self.agents[ui].cooldown != 0
+            || !self.repair_in_reach(ui, ti, slot, weapon)
+            || self.entering_firing_position(ui, ti)
+            || !self.turret_may_fire(ui, ti)
+            || !self.body_may_fire(ui, ti)
+        {
+            return;
+        }
+        let target = self.units[ti].id;
+        let armor = self.agents[ti]
+            .spec
+            .as_ref()
+            .map_or(0, |v| usize::from(v.armor.min(10)));
+        let amount = mul_millipercent(weapon.damage.saturating_neg(), weapon.verses[armor]);
+        let dose = Self::scale_q16(amount, self.veteran_damage_q16(self.units[ui].id));
+        let delay = self.effective_rof_delay(self.units[ui].id, weapon.rof);
+        if self.heal_hitpoints(target, dose) {
+            self.agents[ui].cooldown = self.full_rearm(delay);
+        }
+        if dose <= 0 || self.units[ti].hp >= self.unit_max_hp(ti) {
+            self.agents[ui].order = Order::Idle;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{
+        Ballistics, KIND_INFANTRY, KIND_TANK, OrderTarget, SIDE_ENEMY, TARGETS_GROUND, Unit,
+        UnitSpec, WeaponSpec,
+    };
+    use super::*;
+    use alloc::vec;
+
+    fn fixture(x: i32, y: i32) -> Battle {
+        let mut b = Battle::new(
+            12,
+            10,
+            vec![
+                Unit {
+                    id: 1,
+                    side: SIDE_PLAYER,
+                    kind: KIND_TANK,
+                    x: 2,
+                    y: 3,
+                    hp: 200,
+                },
+                Unit {
+                    id: 2,
+                    side: SIDE_PLAYER,
+                    kind: KIND_TANK,
+                    x,
+                    y,
+                    hp: 75,
+                },
+                Unit {
+                    id: 3,
+                    side: SIDE_PLAYER,
+                    kind: KIND_INFANTRY,
+                    x: 1,
+                    y: 3,
+                    hp: 60,
+                },
+                Unit {
+                    id: 4,
+                    side: SIDE_ENEMY,
+                    kind: KIND_TANK,
+                    x: 9,
+                    y: 7,
+                    hp: 125,
+                },
+            ],
+            vec![false; 120],
+        );
+        b.set_campaign(true);
+        for id in [1, 2, 4] {
+            assert!(b.configure(
+                id,
+                UnitSpec {
+                    max_hp: 300,
+                    targets: TARGETS_GROUND,
+                    range_256: 460,
+                    damage: if id == 1 { -50 } else { 0 },
+                    rof: 4,
+                    speed: 6,
+                    armor: 5,
+                    verses: [0, 0, 0, 1000, 1000, 1000, 0, 0, 0, 1000, 1000],
+                    secondary: None,
+                }
+            ));
+        }
+        b
+    }
+
+    #[test]
+    fn restorative_fire_rechecks_alliances_and_rejects_ineligible_receivers() {
+        let mut b = fixture(3, 4);
+        for id in [1, 3, 4] {
+            assert!(!b.can_repair_target(1, id));
+        }
+        assert!(!b.can_player_attack(&[1], 4));
+        assert!(b.set_campaign_alliance(SIDE_PLAYER, SIDE_ENEMY, true));
+        assert!(b.can_repair_target(1, 4));
+        b.move_to(&[2], 5, 5);
+        let keep = b.player_order_target(2);
+        assert_eq!(b.order_repair_target(&[1, 2, 1], 4), &[1]);
+        assert_eq!(b.player_order_target(2), keep);
+        assert!(b.set_campaign_alliance(SIDE_PLAYER, SIDE_ENEMY, false));
+        b.tick();
+        assert_eq!(b.player_order_target(1), None);
+        assert_eq!(b.units[b.index_of(4).unwrap()].hp, 125);
+    }
+
+    #[test]
+    fn restorative_fire_uses_physical_reach_rearm_and_max_health() {
+        let mut b = fixture(3, 4);
+        assert_eq!(b.order_repair_target(&[1], 2), &[1]);
+        assert_eq!(
+            b.player_order_target(1),
+            Some(OrderTarget::Repair { target: 2 })
+        );
+        let mut pulses = vec![];
+        let mut health = 75;
+        for _ in 0..32 {
+            b.tick();
+            assert!(b.shot_buf.is_empty());
+            let actual = b.units[b.index_of(2).unwrap()].hp;
+            if actual != health {
+                pulses.push((b.tick_count(), actual));
+                health = actual;
+            }
+        }
+        assert_eq!(pulses, [(1, 125), (5, 175), (9, 225), (13, 275), (17, 300)]);
+        assert!(b.order_repair_target(&[1], 2).is_empty());
+        assert_eq!(b.player_order_target(1), None);
+    }
+
+    #[test]
+    fn mobile_repair_holds_fire_until_in_reach_and_stops_on_redirect() {
+        let mut b = fixture(7, 4);
+        assert_eq!(b.order_repair_target(&[1], 2), &[1]);
+        b.tick();
+        assert_eq!(b.units[1].hp, 75);
+        for _ in 0..160 {
+            if b.units[1].hp > 75 {
+                break;
+            }
+            b.tick();
+        }
+        assert_eq!(b.units[1].hp, 125);
+        assert!(b.vehicle_reach(0, 1).allows(460, 0, false));
+        b.move_to(&[1], 1, 1);
+        for _ in 0..16 {
+            b.tick();
+        }
+        assert_eq!(b.units[1].hp, 125);
+    }
+
+    #[test]
+    fn boarding_changes_guidance_and_removing_the_rider_revokes_repair() {
+        let mut b = fixture(3, 3);
+        let gun = |damage| WeaponSpec {
+            targets: TARGETS_GROUND,
+            damage,
+            range_256: 460,
+            rof: 5,
+            verses: [1000; 11],
+        };
+        let mode = |d| (gun(d), gun(0), Ballistics::default(), Ballistics::default());
+        assert!(b.configure_turret(1, 160, [true, false], [true, false]));
+        assert!(b.configure_gunner_aim(
+            1,
+            &[mode(20), mode(-50)],
+            [(true, true, 0), (false, false, 2)].into_iter()
+        ));
+        assert!(!b.can_repair_target(1, 2));
+        assert!(b.configure_rider(3, 1, -1, true, true));
+        assert!(b.board(&[(3, 1)], 1, 1, 1));
+        let turret = b.agents[0].turret.unwrap();
+        assert!(b.player_repair_weapon(1));
+        assert_eq!(turret.model, 2);
+        assert!(!turret.guided[0] && !turret.omni[0]);
+        assert_eq!(b.order_repair_target(&[1], 2), &[1]);
+        b.tick();
+        assert_eq!(b.units[1].hp, 75, "must turn before healing");
+        assert!(b.unload_all(1));
+        assert!(!b.player_repair_weapon(1));
+        assert_eq!(b.agents[0].turret.unwrap().model, 0);
+        assert!(b.agents[0].turret.unwrap().guided[0]);
+        b.tick();
+        assert_eq!(b.units[1].hp, 75);
+        assert_eq!(b.player_order_target(1), None);
+    }
+}

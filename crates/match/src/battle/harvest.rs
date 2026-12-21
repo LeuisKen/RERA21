@@ -18,9 +18,12 @@
 //! cycle and FreeSlaves on master loss.
 
 mod dock;
+mod minerals;
 mod ore;
+mod player;
 mod roster;
 mod slaves;
+mod smoke;
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -44,9 +47,33 @@ use super::{Battle, Rules, UnitMeta};
 
 /// Re-issue move orders at most this often (matches classic 15-tick harvest pacing).
 const MOVE_PERIOD: u32 = 15;
-/// Map-bound gather with a live dock: shovel at N, resume/decide at N+16
-/// (15 blocking WaitTicks after WaitMinutes(1/60) with BASE_TICKS_PER_SECOND=15).
-const MAP_GATHER_GAP: u32 = 16;
+/// A cutter completes nine stages. Mission dispatch observes the stage
+/// before the animation advances, so the completed cut is seen one tick later.
+fn cut_period(rate: u32) -> u32 {
+    9u32.saturating_mul(rate).saturating_add(1)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum WorkClock {
+    #[default]
+    Ready,
+    PlayerMove(u32),
+    Search(u32),
+    Cutting(u32),
+    LeavingPatch(u32),
+    /// Driving to a waiting cell without a berth reservation.
+    SeekingBerth(u32),
+    Returning(u32),
+    FinishingDrive,
+    /// A live Enter turn. The locomotor may invalidate the scheduled
+    /// revisit while an already committed stride still owns this turn.
+    EnterVisit { started: u32, due: u32, finishing: bool },
+    Entering(u32),
+    StartUnload(u32),
+    Dumping(u32),
+    Restart(u32),
+}
+
 /// Throttle full ore / refinery rescans while a miner is waiting.
 const SCAN_PERIOD: u32 = 30;
 /// Default harvester `Storage` when rules do not expose a capacity field.
@@ -55,18 +82,31 @@ const DEFAULT_CAPACITY: u32 = 28;
 const GATHER_RATE: u32 = 1;
 /// No position progress for this many ticks → drop target and rescan.
 const STUCK_TICKS: u32 = 90;
-/// After a manual interrupt, wait this many ticks before auto-mining again.
-const RESUME_AFTER: u32 = 30;
+/// Transition through guard and search after the manual route comes to rest.
+const SEARCH_AFTER_ARRIVAL: u32 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
     Idle,
     MovingToOre,
+    /// The last stride has finished. Keep the claim and mission deadline
+    /// without exposing a navigation destination or starting the cutter.
+    AtOre,
+    /// A competing unit took the patch. Re-scan from the reached cell on
+    /// the next Harvest visit, after the drive has given up its destination.
+    RescanOre,
+    /// A vehicle already held the destination when the command arrived.
+    /// This is a Move visit until the real goal opens or the drive settles.
+    MoveToClaim,
     Harvesting,
     MovingToRefinery,
     /// On the docking tile: face engine 270° (east) before unload.
     Docking,
     Unloading,
+    /// A placed or explicitly stopped guard, released by a new order.
+    Stationed,
+    /// The destination is gone, but a committed stride must finish.
+    Stopping,
     Interrupted,
 }
 
@@ -80,12 +120,18 @@ struct Miner {
     capacity: u32,
     /// Resolved once at miner creation; `None` keeps legacy gather/full rules.
     profile: Option<MinerProfile>,
+    walk_rate: u32,
+    idle_rate: u32,
+    /// Last stationary animation sample, independent of the next cargo visit.
+    shovel_time: Option<u32>,
     /// Portion count toward `profile.storage` (ignored without profile).
     loads: u32,
     /// Ore-class portion count (Riparius); settled before gems.
     ore_loads: u32,
     /// Gem-class portion count (Cruentus).
     gem_loads: u32,
+    /// Exact portion values at pickup, independent of the current rules price.
+    gem_credits: u32,
     target_ore: Option<(i32, i32)>,
     target_ref: Option<(i32, i32)>,
     /// Ore cell that recently failed (stuck); skipped until no alternative remains.
@@ -94,14 +140,16 @@ struct Miner {
     last_scan_tick: Option<u32>,
     /// Last profiled gather tick (15-tick pacing); cleared on unload.
     last_gather_tick: Option<u32>,
-    /// Map-bound docked shovel: block full/empty/next until this tick (N+16).
-    gather_resume_tick: Option<u32>,
+    clock: WorkClock,
+    /// The mission visit observes the drive before this step pays its last
+    /// stride. Save that fact only for a visit due on the current step.
+    driving_at_visit: bool,
     last_progress_tick: u32,
     last_x: i32,
     last_y: i32,
     interrupt_tick: u32,
-    /// After ownership change with cargo: deliver to the new owner's dock even
-    /// when not full and ore is nearby. Cleared on unload / interrupt / empty.
+    /// A change of owner or an exhausted patch can send a partial load home.
+    /// A player command or completed delivery clears this preference.
     prefer_return: bool,
     /// Last standable ore cell this miner harvested; preferred after unload.
     last_ore: Option<(i32, i32)>,
@@ -127,16 +175,21 @@ impl Miner {
             cargo: 0,
             capacity: DEFAULT_CAPACITY,
             profile,
+            walk_rate: 1,
+            idle_rate: 0,
+            shovel_time: None,
             loads: 0,
             ore_loads: 0,
             gem_loads: 0,
+            gem_credits: 0,
             target_ore: None,
             target_ref: None,
             skip_ore: None,
             last_move_tick: None,
             last_scan_tick: None,
             last_gather_tick: None,
-            gather_resume_tick: None,
+            clock: WorkClock::Ready,
+            driving_at_visit: false,
             last_progress_tick: tick,
             last_x: x,
             last_y: y,
@@ -154,6 +207,93 @@ impl Miner {
         }
     }
 
+    /// Start Enter before its movement/berth checks. A turn may be opened
+    /// before house decisions or by a new mission in the economy pass.
+    fn visit_enter(&mut self, b: &mut Battle, tick: u32, rate: u32) {
+        if matches!(self.clock, WorkClock::EnterVisit { started, .. } if started == tick)
+            || matches!(self.clock, WorkClock::Entering(due) if tick < due)
+        {
+            return;
+        }
+        self.clock = WorkClock::EnterVisit {
+            started: tick,
+            due: tick.saturating_add(b.next_mission_interval(rate)),
+            finishing: self.clock == WorkClock::FinishingDrive,
+        };
+    }
+
+    /// Finish a cut before handing off to Enter. Both a full hold and an
+    /// exhausted patch with a partial load leave on the same mission cadence.
+    fn finish_cut(&mut self, tick: u32) {
+        if matches!(self.clock, WorkClock::Cutting(_)) {
+            self.clock = WorkClock::LeavingPatch(tick.saturating_add(1));
+        }
+        self.prefer_return = !self.is_empty();
+        self.phase = Phase::Idle;
+        self.target_ore = None;
+        self.last_scan_tick = None;
+    }
+
+    fn contact_range(&self, rules: &Rules) -> u32 {
+        self.profile.filter(|p| p.teleporter)
+            .map_or(rules.harvester_too_far, |p| p.max_recall)
+    }
+
+    fn visit_return(&mut self, b: &mut Battle, rules: &Rules, tick: u32) {
+        if matches!(self.clock, WorkClock::SeekingBerth(due) if tick >= due) {
+            let wait = b.next_mission_interval(rules.general.harvest_ticks);
+            self.clock = WorkClock::SeekingBerth(tick.saturating_add(wait));
+            return;
+        }
+        if matches!(self.clock, WorkClock::LeavingPatch(due) if tick >= due) {
+            // Draw the delay on the next Harvest visit, in mission order.
+            let wait = b.next_mission_interval(rules.general.harvest_ticks);
+            self.clock = WorkClock::Returning(tick.saturating_add(wait).saturating_add(1));
+        }
+    }
+
+    fn visit_unload(&mut self, b: &mut Battle, rules: &Rules, tick: u32) {
+        match self.clock {
+            WorkClock::StartUnload(first) if tick >= first => {
+                let rate = b.next_mission_interval(rules.general.unload_ticks);
+                let stages = rules.general.harvester_dump_ticks.saturating_add(1);
+                self.clock = WorkClock::Dumping(tick.saturating_add(rate.max(stages)));
+            }
+            WorkClock::Dumping(due) if tick > due && self.is_empty() => {
+                let rate = b.next_mission_interval(rules.general.harvest_ticks);
+                self.clock = WorkClock::Restart(tick.saturating_add(rate));
+            }
+            _ => {}
+        }
+    }
+
+    fn release_job(&mut self, tick: u32) {
+        self.interrupt_tick = tick;
+        self.last_ore = None;
+        self.target_ore = None;
+        self.target_ref = None;
+        self.skip_ore = None;
+        self.last_move_tick = None;
+        self.clock = WorkClock::Ready;
+        self.driving_at_visit = false;
+        self.prefer_return = false;
+        self.explicit_gather = false;
+    }
+
+    fn resume_due(&self, tick: u32) -> bool {
+        match (self.phase, self.clock) {
+            (Phase::Interrupted, _) => {
+                tick.saturating_sub(self.interrupt_tick) >= SEARCH_AFTER_ARRIVAL
+            }
+            (Phase::Idle, WorkClock::Restart(due)) => tick >= due,
+            _ => false,
+        }
+    }
+
+    fn may_seek_ore(&self) -> bool {
+        self.is_empty() || (self.profile.is_some() && !self.is_full() && !self.prefer_return)
+    }
+
     fn is_empty(&self) -> bool {
         self.cargo == 0 && self.ore_loads == 0 && self.gem_loads == 0
     }
@@ -163,6 +303,7 @@ impl Miner {
         self.loads = 0;
         self.ore_loads = 0;
         self.gem_loads = 0;
+        self.gem_credits = 0;
     }
 
     fn add_portion(&mut self, kind: ResourceKind, credits: u32) {
@@ -170,23 +311,23 @@ impl Miner {
         self.loads = self.loads.saturating_add(1);
         match kind {
             ResourceKind::Ore => self.ore_loads = self.ore_loads.saturating_add(1),
-            ResourceKind::Gem => self.gem_loads = self.gem_loads.saturating_add(1),
+            ResourceKind::Gem => {
+                self.gem_loads = self.gem_loads.saturating_add(1);
+                self.gem_credits = self.gem_credits.saturating_add(credits);
+            }
         }
     }
 
     /// Next resource class to settle (ore before gem); returns (kind, credit).
-    fn next_bail(&self, ore_value: u32, gem_value: u32) -> Option<(ResourceKind, u32)> {
+    fn next_bail(&self) -> Option<(ResourceKind, u32)> {
         if self.ore_loads > 0 {
             return Some((
                 ResourceKind::Ore,
-                self.ore_loads.saturating_mul(ore_value),
+                self.cargo.saturating_sub(self.gem_credits),
             ));
         }
         if self.gem_loads > 0 {
-            return Some((
-                ResourceKind::Gem,
-                self.gem_loads.saturating_mul(gem_value),
-            ));
+            return Some((ResourceKind::Gem, self.gem_credits));
         }
         if self.cargo > 0 {
             // Legacy untyped cargo: settle as one lump.
@@ -207,6 +348,7 @@ impl Miner {
             ResourceKind::Gem if self.gem_loads > 0 => {
                 let n = self.gem_loads;
                 self.gem_loads = 0;
+                self.gem_credits = 0;
                 self.loads = self.loads.saturating_sub(n);
                 self.cargo = self.cargo.saturating_sub(credit);
             }
@@ -220,6 +362,8 @@ impl Miner {
 /// Per-session ore stockpile and harvester AI.
 pub(super) struct Harvest {
     field: OreField,
+    mineral_rules: minerals::Settings,
+    smoke: smoke::Smoke,
     docks: DockBook,
     slaves: SlaveYard,
     roster: Roster,
@@ -246,6 +390,25 @@ impl Default for Harvest {
 }
 
 impl Harvest {
+    /// The commanded destination survives a temporary queue cell or approach turn.
+    pub(super) fn order_target(&self, id: u32) -> Option<super::OrderTarget> {
+        let miner = self.miners.get(&id)?;
+        if miner.side != SIDE_PLAYER {
+            return None;
+        }
+        match miner.phase {
+            Phase::MovingToOre => {
+                let (x, y) = miner.target_ore?;
+                Some(super::OrderTarget::Move { x, y })
+            }
+            Phase::MovingToRefinery | Phase::Docking => {
+                let target = self.docks.pad_id(miner.target_ref?, miner.side)?;
+                Some(super::OrderTarget::Approach { target })
+            }
+            _ => None,
+        }
+    }
+
     pub(super) fn presentation(&self,id:u32, tick:u32) -> Option<super::MinerView> {
         let m=self.miners.get(&id)?;
         let capacity=m.profile.map_or(m.capacity,|p|p.storage);
@@ -262,6 +425,8 @@ impl Harvest {
     pub(super) fn new(ore: &[[i32; 3]]) -> Self {
         Self {
             field: OreField::from_start(ore),
+            mineral_rules: minerals::Settings::default(),
+            smoke: smoke::Smoke::default(),
             docks: DockBook::default(),
             slaves: SlaveYard::default(),
             roster: Roster::default(),
@@ -409,24 +574,200 @@ impl Harvest {
         income[usize::from(SIDE_ENEMY)]
     }
 
-    /// Player move / stop / attack: pause auto-mining for these units.
+    /// A player order temporarily owns these workers.
     pub(super) fn interrupt(&mut self, ids: &[u32], tick: u32) {
         let mut ordered = ids.to_vec();
         ordered.sort_unstable();
         ordered.dedup();
-        self.slaves.interrupt(&ordered);
-        for id in ordered {
+        self.interrupt_ordered(&ordered, tick);
+    }
+
+    /// Stop cancels a worker's destination immediately. Harvest switches to
+    /// Guard now, while an outstanding Move keeps its clock until arrival.
+    pub(super) fn stop(&mut self, b: &mut Battle, ordered: &[u32], guard_ticks: u32) {
+        self.slaves.interrupt(ordered);
+        for &id in ordered {
+            self.docks.release_all_for(id);
+            let Some(miner) = self.miners.get_mut(&id) else { continue };
+            let clock = miner.clock;
+            let guarding = matches!(miner.phase, Phase::Stationed | Phase::Stopping);
+            let moving = b.worker_in_transit(id);
+            miner.release_job(b.tick_count());
+            miner.phase = if moving { Phase::Stopping } else { Phase::Stationed };
+            if moving && matches!(clock, WorkClock::PlayerMove(_)) {
+                miner.clock = clock;
+            } else if !guarding {
+                b.start_worker_guard(id, guard_ticks);
+            }
+        }
+    }
+
+    pub(super) fn interrupt_ordered(&mut self, ordered: &[u32], tick: u32) {
+        self.slaves.interrupt(ordered);
+        for &id in ordered {
             self.docks.release_all_for(id);
             if let Some(miner) = self.miners.get_mut(&id) {
+                miner.release_job(tick);
                 miner.phase = Phase::Interrupted;
-                miner.interrupt_tick = tick;
-                miner.target_ore = None;
-                miner.target_ref = None;
-                miner.skip_ore = None;
-                miner.last_move_tick = None;
-                miner.gather_resume_tick = None;
-                miner.prefer_return = false;
-                miner.explicit_gather = false;
+            }
+        }
+    }
+
+    /// Check the berth from the physical position before advancing the drive.
+    /// The mission visit later in this tick owns the next timer roll.
+    fn dispatch_return_route(
+        &mut self, b: &mut Battle, rules: &Rules, meta: &HashMap<u32, UnitMeta>, step: MinerStep,
+    ) {
+        let MinerStep { id, side, pos, tick } = step;
+        let m = &self.miners[&id];
+        let Some(profile) = m.profile else { return };
+        let entering = matches!(m.clock, WorkClock::Returning(_));
+        if entering && profile.teleporter {
+            if m.target_ref.is_some() {
+                b.end_worker_approach(id);
+            }
+            return;
+        }
+        if entering && (m.is_empty() || b.worker_order_active(id) || self.docks.forced_pad(id).is_some()) {
+            return;
+        }
+        let was_seeking = matches!(m.clock, WorkClock::SeekingBerth(_));
+        if was_seeking {
+            self.miners.get_mut(&id).unwrap().clock = WorkClock::LeavingPatch(tick);
+        }
+        let Some(anchor) = self.find_pad(b, rules, meta, pos.0, pos.1, side, id) else { return };
+        let Some(pad) = self.docks.pad_id(anchor, side) else { return };
+        if !b.has_refinery_dock(pad) || b.is_warped(pad) || b.buildup(pad).is_some()
+            || super::unit_by_sorted_id(b.units(), pad)
+                .is_none_or(|u| u.hp <= 0 || u.side != side || (u.x, u.y) != anchor)
+        {
+            return;
+        }
+
+        // A conventional truck keeps its current navigation until arrival.
+        // A teleporter can contact the building during that crossing.
+        let driving = was_seeking && b.worker_move_active(id, false);
+        let in_range = b.refinery_in_range(id, pad, self.miners[&id].contact_range(rules));
+        if !entering && in_range && (profile.teleporter || !driving) {
+            return;
+        }
+        let (w, h) = self.docks.footprint_at(rules, meta, anchor.0, anchor.1, side, id);
+        if entering {
+            // A truck starts steering on the first Enter visit. Leave occupied
+            // berths and stale destinations to the normal queue/retry logic.
+            let tile = docking_tile(anchor.0, anchor.1, w, h);
+            if !in_range || !self.docks.exact_dock(anchor) || tile == pos
+                || docking_tile_blocked(b, tile.0, tile.1, id)
+                || !self.docks.try_reserve(anchor, id)
+            {
+                return;
+            }
+            let m = self.miners.get_mut(&id).unwrap();
+            m.phase = Phase::MovingToRefinery;
+            m.target_ref = Some(anchor);
+            m.last_move_tick = None;
+            m.last_progress_tick = tick;
+            m.last_scan_tick = Some(tick);
+            m.clock = WorkClock::Entering(tick);
+            self.maybe_move(b, id, tick, tile.0, tile.1);
+            return;
+        }
+        let m = self.miners.get_mut(&id).unwrap();
+        m.clock = WorkClock::SeekingBerth(tick);
+        m.target_ref = Some(anchor);
+        if driving || (!profile.teleporter && b.refinery_in_range(id, pad, 3)) {
+            return;
+        }
+        if let Some((qx, qy)) = find_queue_cell(b, anchor.0, anchor.1, w, h, id, pos.0, pos.1)
+            && (qx, qy) != pos
+        {
+            self.maybe_move(b, id, tick, qx, qy);
+        }
+    }
+
+    /// A resumed search and a cutter exhausting its patch both issue their
+    /// next destination before the drive runs. The cutting deadline advances
+    /// with each portion, so the economy pass cannot take that portion twice.
+    pub(super) fn dispatch_harvest_routes(
+        &mut self,
+        b: &mut Battle,
+        rules: &Rules,
+        meta: &HashMap<u32, UnitMeta>,
+    ) {
+        let tick = b.tick_count().saturating_add(1);
+        self.scratch_ids.clear();
+        self.scratch_ids.extend(self.miners.iter_mut().filter_map(|(&id, m)| {
+            // Mission timers and movement finish in different passes. A timer
+            // expiring on the last stride must observe the incoming drive.
+            m.driving_at_visit = match (m.phase, m.clock) {
+                (Phase::MovingToOre, WorkClock::Search(due)) if due <= tick => {
+                    b.worker_in_transit(id)
+                }
+                (Phase::MoveToClaim, WorkClock::PlayerMove(due)) if due <= tick => {
+                    b.worker_move_active(id, true)
+                }
+                _ => false,
+            };
+            if (m.phase == Phase::MoveToClaim
+                || (m.phase == Phase::MovingToOre && matches!(m.clock, WorkClock::Cutting(_))))
+                && let Some(cell) = m.target_ore
+            {
+                b.prepare_mining_approach(id, cell);
+            }
+            let cutting = m.phase == Phase::Harvesting && !m.is_full()
+                && matches!(m.clock, WorkClock::Cutting(due) if tick >= due);
+            let returning = m.phase == Phase::Idle && !m.may_seek_ore()
+                && matches!(m.clock, WorkClock::LeavingPatch(due) | WorkClock::SeekingBerth(due)
+                    | WorkClock::Returning(due) if tick >= due);
+            (cutting || returning || m.phase == Phase::RescanOre
+                || (m.resume_due(tick) && m.may_seek_ore())).then_some(id)
+        }));
+        for i in 0..self.scratch_ids.len() {
+            let id = self.scratch_ids[i];
+            let Some(unit) = super::unit_by_sorted_id(b.units(), id).copied() else {
+                continue;
+            };
+            let side = unit.side;
+            if unit.hp <= 0 || self.miners.get(&id).is_none_or(|m| m.side != side)
+                || (side != SIDE_PLAYER && !b.is_combatant(side))
+            {
+                continue;
+            }
+            let step = MinerStep { id, tick, pos: (unit.x, unit.y), side };
+            if self.miners[&id].phase == Phase::Idle && !self.miners[&id].may_seek_ore() {
+                self.dispatch_return_route(b, rules, meta, step);
+                continue;
+            }
+            if b.worker_order_active(id) {
+                continue;
+            }
+            if self.miners[&id].phase == Phase::RescanOre {
+                if self.after_empty_cell(b, rules, meta, step, true)
+                    && self.miners[&id].phase == Phase::MovingToOre
+                {
+                    self.drive_to_ore(b, rules, step);
+                }
+                continue;
+            }
+            if self.miners[&id].phase == Phase::Harvesting {
+                if self.miners[&id].target_ore == Some(step.pos)
+                    && self.field.map_prices.contains_key(&step.pos)
+                    && self.gather(b, rules, meta, step)
+                    && self.miners[&id].phase == Phase::MovingToOre
+                {
+                    self.drive_to_ore(b, rules, step);
+                }
+                continue;
+            }
+            let Some(target) = self.select_patch(b, step, rules.general.mineral.long_scan) else {
+                continue;
+            };
+            if let Some(miner) = self.miners.get_mut(&id) {
+                miner.clock = WorkClock::Ready;
+                miner.last_scan_tick = Some(tick);
+            }
+            if target != step.pos {
+                self.maybe_move(b, id, tick, target.0, target.1);
             }
         }
     }
@@ -448,22 +789,30 @@ impl Harvest {
             let Some(miner) = self.miners.get_mut(&id) else {
                 continue;
             };
+            if miner.profile.is_some() && b.another_vehicle_on_ore(id, x, y) {
+                miner.release_job(tick);
+                miner.phase = Phase::MoveToClaim;
+                miner.target_ore = Some((x, y));
+                miner.last_progress_tick = tick;
+                continue;
+            }
             miner.phase = Phase::MovingToOre;
             miner.target_ore = Some((x, y));
+            miner.last_ore = None;
             miner.target_ref = None;
             miner.skip_ore = None;
-            miner.last_move_tick = None;
-            miner.gather_resume_tick = None;
+            // The simulation already submitted the designated cell for this
+            // order. A second Move here would reset the active drive segment.
+            miner.last_move_tick = Some(tick);
+            // A new destination during a live cut keeps the Harvest mission
+            // active. A stationary guard or ordinary Move starts a new search.
+            if !matches!(miner.clock, WorkClock::Cutting(_)) {
+                miner.clock = WorkClock::Ready;
+            }
             miner.interrupt_tick = tick;
             miner.explicit_gather = true;
             miner.prefer_return = false;
             miner.last_progress_tick = tick;
-            let side = miner.side;
-            if side == SIDE_PLAYER {
-                b.move_to(&[id], x, y);
-            } else {
-                b.ai_move_for(side, &[id], x, y);
-            }
         }
     }
 
@@ -473,22 +822,24 @@ impl Harvest {
         b: &mut Battle,
         rules: &Rules,
         meta: &HashMap<u32, UnitMeta>,
-        ids: &[u32],
-        dock_unit: u32,
+        commands: &[(u32, u32)],
         tick: u32,
     ) {
-        let Some(pad) = super::unit_by_sorted_id(b.units(), dock_unit).copied() else {
+        if commands.is_empty() {
             return;
-        };
-        let anchor = (pad.x, pad.y);
-        // Fresh pad index so force_pad does not depend on a stale economy rebuild.
+        }
+        // One live index per command batch, including multi-miner returns.
         self.roster.refresh(b, rules, meta);
         self.docks.rebuild_index(b, &self.roster);
-        for &id in ids {
+        for &(id, dock_unit) in commands {
             let side = match self.miners.get(&id) {
                 Some(m) => m.side,
                 None => continue,
             };
+            let Some(pad) = super::unit_by_sorted_id(b.units(), dock_unit) else {
+                continue;
+            };
+            let anchor = (pad.x, pad.y);
             if !self.docks.force_pad(b, rules, meta, id, side, anchor) {
                 continue;
             }
@@ -500,7 +851,16 @@ impl Harvest {
                 miner.prefer_return = true;
                 miner.explicit_gather = false;
                 miner.last_move_tick = None;
-                miner.gather_resume_tick = None;
+                // Enter visits a moving worker before the locomotor finishes
+                // its committed stride. Recall cannot use that stride's final
+                // visit, even though the economy runs after movement.
+                miner.clock = if miner.profile.is_some_and(|p| p.teleporter && p.max_recall > 0)
+                    && b.worker_in_transit(id)
+                {
+                    WorkClock::FinishingDrive
+                } else {
+                    WorkClock::Ready
+                };
                 miner.last_progress_tick = tick;
                 miner.interrupt_tick = tick;
             }
@@ -654,7 +1014,9 @@ impl Harvest {
         let tick = b.tick_count();
         self.reap_dead(b);
         self.reconcile_sides(b);
-        self.field.tick_growth(b, tick, rules.mineral_growth_interval());
+        if !self.minerals_configured() {
+            self.field.tick_growth(b, tick, rules.mineral_growth_interval());
+        }
         self.slaves.reap(b, tick);
         self.roster.refresh(b, rules, meta);
         self.slaves.sync(b, rules, &self.roster);
@@ -689,15 +1051,235 @@ impl Harvest {
                 continue;
             }
             if let std::collections::btree_map::Entry::Vacant(entry) = self.miners.entry(unit.id) {
-                let profile = meta
+                let definition = meta
                     .get(&unit.id)
                     .and_then(|m| m.type_id.as_deref())
-                    .and_then(|type_id| rules.miner_profile(type_id));
-                entry.insert(Miner::new(unit.x, unit.y, tick, unit.side, profile));
+                    .and_then(|type_id| rules.miner_definition(type_id));
+                let mut miner = Miner::new(unit.x, unit.y, tick, unit.side, definition.map(|d| d.profile));
+                if let Some(d) = definition {
+                    miner.walk_rate = d.walk_rate;
+                    miner.idle_rate = d.idle_rate;
+                }
+                entry.insert(miner);
                 // Armed ore trucks must not take skirmish map-wide auto-attack.
                 b.set_worker(unit.id, true);
             }
         }
+    }
+
+    /// Accept commands on the opening snapshot before the first economy tick.
+    pub(super) fn bind_player_miners(
+        &mut self,
+        b: &mut Battle,
+        rules: &Rules,
+        meta: &HashMap<u32, UnitMeta>,
+        guarding: &[u32],
+    ) {
+        self.roster.refresh(b, rules, meta);
+        self.register_miners(b, rules, meta, b.tick_count(), true);
+        for id in guarding {
+            if let Some(miner) = self.miners.get_mut(id) {
+                miner.phase = Phase::Stationed;
+            }
+        }
+    }
+
+    /// A placed Harvest order must be ready for the first movement pass.
+    /// Only registered workers can act on the order. New player commands
+    /// replace this deadline in the same way as a post-unload restart.
+    pub(super) fn start_harvesting(
+        &mut self,
+        b: &mut Battle,
+        rules: &Rules,
+        meta: &HashMap<u32, UnitMeta>,
+        orders: &[u32],
+    ) {
+        let tick = b.tick_count();
+        self.register_miners(b, rules, meta, tick, false);
+        for id in orders {
+            if let Some(miner) = self.miners.get_mut(id)
+                && miner.phase == Phase::Idle
+            {
+                miner.clock = WorkClock::Restart(tick.saturating_add(1));
+            }
+        }
+    }
+
+    /// Visit existing missions in unit order, before the houses. The cached
+    /// dock index is rebuilt later by prepare(), so verify its live identity
+    /// and readiness here. A drive may already have claimed its berth.
+    /// Payment remains in the economy pass.
+    pub(super) fn visit_missions(
+        &mut self,
+        b: &mut Battle,
+        rules: &Rules,
+        meta: &HashMap<u32, UnitMeta>,
+    ) {
+        let tick = b.tick_count();
+        self.scratch_ids.clear();
+        self.scratch_ids.extend(self.miners.keys().copied());
+        for i in 0..self.scratch_ids.len() {
+            let id = self.scratch_ids[i];
+            let Some(unit) = super::unit_by_sorted_id(b.units(), id).copied() else { continue };
+            let Some(miner) = self.miners.get_mut(&id) else { continue };
+            let side = unit.side;
+            if unit.hp <= 0 || side != miner.side || (side != SIDE_PLAYER && !b.is_combatant(side)) {
+                continue;
+            }
+            // Even a stationary miner can animate between two mission visits.
+            miner.shovel_time = b.advance_worker_animation(id, miner.walk_rate, miner.idle_rate);
+            if miner.phase == Phase::Idle {
+                miner.visit_return(b, rules, tick);
+                if !matches!(miner.clock, WorkClock::Returning(due) if tick >= due)
+                    || miner.may_seek_ore()
+                    || !miner.profile.is_some_and(|p| p.teleporter && p.max_recall > 0)
+                    || self.docks.forced_pad(id).is_some()
+                {
+                    continue;
+                }
+            }
+            if miner.phase == Phase::Harvesting {
+                continue;
+            }
+            let step = MinerStep { id, tick, pos: (unit.x, unit.y), side };
+            if miner.phase == Phase::MoveToClaim {
+                let moving = matches!(miner.clock, WorkClock::PlayerMove(_));
+                if miner.driving_at_visit || b.worker_move_active(id, moving) {
+                    if !matches!(miner.clock, WorkClock::PlayerMove(due) if tick < due) {
+                        let period = b.next_mission_interval(rules.general.move_ticks);
+                        miner.clock = WorkClock::PlayerMove(tick.saturating_add(period));
+                    }
+                } else if miner.target_ore == Some(step.pos) {
+                    // An actual arrival follows the ordinary player drive
+                    // handoff. A stop short of it must not start a new search.
+                    miner.release_job(tick);
+                    miner.phase = Phase::Interrupted;
+                } else if !matches!(miner.clock, WorkClock::PlayerMove(due) if tick < due) {
+                    miner.release_job(tick);
+                    miner.phase = Phase::Stationed;
+                    b.start_worker_guard(id, rules.general.guard_ground_ticks);
+                }
+                continue;
+            }
+            if miner.phase == Phase::Interrupted
+                || (miner.phase == Phase::Stopping && matches!(miner.clock, WorkClock::PlayerMove(_)))
+            {
+                // A player drive replaces Harvest, but keeps visiting Move
+                // while the route is owned by the player. The same order
+                // cannot be visited again in the economy pass.
+                let moving = matches!(miner.clock, WorkClock::PlayerMove(_));
+                if !b.worker_move_active(id, moving) {
+                    miner.clock = WorkClock::Ready;
+                    if miner.phase == Phase::Stopping {
+                        miner.phase = Phase::Stationed;
+                        b.start_worker_guard(id, rules.general.guard_ground_ticks);
+                    }
+                } else if !matches!(miner.clock, WorkClock::PlayerMove(due) if tick < due) {
+                    let period = b.next_mission_interval(rules.general.move_ticks);
+                    miner.clock = WorkClock::PlayerMove(tick.saturating_add(period));
+                }
+                continue;
+            }
+            if matches!(miner.phase, Phase::Stationed | Phase::Stopping) {
+                b.visit_worker_guard(step.id);
+                if miner.phase == Phase::Stopping && !b.worker_in_transit(id) {
+                    // The cell entered by this stride can start Harvest. Stop
+                    // does not grant a search of neighbouring cells.
+                    if self.field.stock(step.pos) > 0 && !miner.is_full() {
+                        miner.phase = Phase::Idle;
+                        miner.clock = WorkClock::Restart(tick.saturating_add(1));
+                        miner.last_scan_tick = None;
+                    } else {
+                        miner.phase = Phase::Stationed;
+                    }
+                }
+                continue;
+            }
+            if matches!(miner.phase, Phase::MovingToOre | Phase::AtOre) {
+                self.visit_harvest(b, rules, step);
+                continue;
+            }
+            let anchor = if miner.phase == Phase::Idle {
+                self.docks.find_pad(rules, meta, unit.x, unit.y, side, id, None)
+            } else {
+                miner.target_ref
+            };
+            let Some(anchor) = anchor else { continue };
+            let Some(pad) = self.docks.pad_id(anchor, side) else { continue };
+            if !b.has_refinery_dock(pad) || b.is_warped(pad) || b.buildup(pad).is_some()
+                || super::unit_by_sorted_id(b.units(), pad)
+                    .is_none_or(|u| u.hp <= 0 || u.side != side || (u.x, u.y) != anchor)
+                || !self.docks.pad_still_valid(b, rules, meta, anchor.0, anchor.1, side, id)
+            {
+                continue;
+            }
+            let (w, h) = self.docks.footprint_at(rules, meta, anchor.0, anchor.1, side, id);
+            let tile = docking_tile(anchor.0, anchor.1, w, h);
+            let free = !self.docks.held_by_other(anchor, id);
+            match miner.phase {
+                Phase::Idle => {
+                    // The first Enter visit belongs to the returning worker,
+                    // before house decisions. Claim only a usable berth so two
+                    // workers cannot both start Enter for the same destination.
+                    let distance = chebyshev(unit.x, unit.y, tile.0, tile.1);
+                    if !free || !self.docks.exact_dock(anchor)
+                        || distance <= 1
+                        || !b.refinery_in_range(id, pad, miner.contact_range(rules))
+                        || docking_tile_blocked(b, tile.0, tile.1, id)
+                        || !self.docks.try_reserve(anchor, id)
+                    {
+                        continue;
+                    }
+                    if miner.target_ref.is_some() && b.worker_in_transit(id) {
+                        miner.clock = WorkClock::FinishingDrive;
+                    }
+                    miner.target_ref = Some(anchor);
+                    miner.phase = Phase::MovingToRefinery;
+                    miner.last_move_tick = None;
+                    miner.last_scan_tick = Some(tick);
+                    miner.last_progress_tick = tick;
+                    miner.visit_enter(b, tick, rules.general.enter_ticks);
+                }
+                Phase::MovingToRefinery if matches!(miner.clock, WorkClock::Entering(due) if tick >= due)
+                    && miner.profile.is_some_and(|p| !p.teleporter)
+                    && self.docks.holders.get(&anchor) == Some(&id) =>
+                {
+                    // Keep visiting Enter during the approach. If the truck
+                    // has arrived, Docking can use this visit without a reroll.
+                    miner.visit_enter(b, tick, rules.general.enter_ticks);
+                    if (step.pos != tile || b.worker_in_transit(id))
+                        && let WorkClock::EnterVisit { due, .. } = miner.clock
+                    {
+                        miner.clock = WorkClock::Entering(due);
+                    }
+                }
+                Phase::MovingToRefinery if (self.docks.forced_pad(id) == Some(anchor)
+                    || miner.clock == WorkClock::FinishingDrive)
+                    && miner.profile.is_some_and(|p| p.teleporter && p.max_recall > 0)
+                    && (miner.clock == WorkClock::FinishingDrive
+                        || (miner.clock == WorkClock::Ready && free
+                            && chebyshev(step.pos.0, step.pos.1, tile.0, tile.1) > 1
+                            && !docking_tile_blocked(b, tile.0, tile.1, id))) =>
+                {
+                    miner.visit_enter(b, tick, rules.general.enter_ticks);
+                }
+                Phase::Docking if free && step.pos == tile => {
+                    miner.visit_enter(b, tick, rules.general.enter_ticks);
+                }
+                Phase::Unloading if free && step.pos == tile => {
+                    miner.visit_unload(b, rules, tick);
+                    // The refinery opens its vents at every completed dump
+                    // stage, including the final empty check.
+                    if matches!(miner.clock, WorkClock::Dumping(due) if tick == due)
+                        && let Some(name) = meta.get(&pad).and_then(|u| u.type_id.as_deref())
+                    {
+                        self.smoke.open(pad, anchor, name);
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.smoke.step(b);
     }
 
     /// Advances one miner. Returns computer unload credits this call (0 for player).
@@ -726,13 +1308,17 @@ impl Harvest {
             None => return 0,
         };
 
-        // Resume after manual interrupt cooldown.
+        // A long route or an ongoing attack owns the worker until it ends.
         {
             let Some(miner) = self.miners.get_mut(&id) else {
                 return 0;
             };
             if miner.phase == Phase::Interrupted {
-                if tick.saturating_sub(miner.interrupt_tick) < RESUME_AFTER {
+                if b.worker_order_active(id) {
+                    miner.interrupt_tick = tick.saturating_add(1);
+                    return 0;
+                }
+                if !miner.resume_due(tick) {
                     return 0;
                 }
                 miner.phase = Phase::Idle;
@@ -762,9 +1348,13 @@ impl Harvest {
                 side,
             };
             let cont = match phase {
-                Phase::Interrupted => return 0,
+                Phase::Stationed | Phase::Stopping | Phase::Interrupted | Phase::MoveToClaim => return 0,
                 Phase::Idle => self.decide_idle(b, rules, meta, step),
-                Phase::MovingToOre => self.drive_to_ore(b, step),
+                Phase::MovingToOre | Phase::AtOre => self.drive_to_ore(b, rules, step),
+                Phase::RescanOre if tick > self.miners[&id].phase_tick => {
+                    self.after_empty_cell(b, rules, meta, step, true)
+                }
+                Phase::RescanOre => return 0,
                 Phase::Harvesting => self.gather(b, rules, meta, step),
                 Phase::MovingToRefinery => self.drive_to_refinery(b, rules, meta, step),
                 Phase::Docking => self.drive_docking(b, rules, meta, step),
@@ -785,20 +1375,24 @@ impl Harvest {
         meta: &HashMap<u32, UnitMeta>,
         step: MinerStep,
     ) -> bool {
-        let (throttle, has_cargo, full, profiled, prefer_return) = {
+        if let Some(miner) = self.miners.get_mut(&step.id) {
+            miner.visit_return(b, rules, step.tick);
+            match miner.clock {
+                WorkClock::LeavingPatch(_) | WorkClock::SeekingBerth(_) => return false,
+                WorkClock::Restart(due) | WorkClock::Returning(due) if step.tick < due => {
+                    return false;
+                }
+                _ => miner.clock = WorkClock::Ready,
+            }
+        }
+        let (throttle, has_cargo, seek_ore) = {
             let Some(miner) = self.miners.get(&step.id) else {
                 return false;
             };
             let throttle = miner.last_scan_tick.is_some_and(|last| {
                 step.tick.saturating_sub(last) < SCAN_PERIOD && miner.target_ore.is_none()
             });
-            (
-                throttle,
-                !miner.is_empty(),
-                miner.is_full(),
-                miner.profile.is_some(),
-                miner.prefer_return,
-            )
+            (throttle, !miner.is_empty(), miner.may_seek_ore())
         };
         if throttle {
             return false;
@@ -809,16 +1403,8 @@ impl Harvest {
 
         // Profiled + not full: prefer another ore cell before docking — unless a
         // post-capture delivery must go to the new owner's ready dock first.
-        if profiled && has_cargo && !full && !prefer_return {
-            if let Some((ox, oy)) = self.claim_ore(b, step.id, step.pos.0, step.pos.1) {
-                if let Some(miner) = self.miners.get_mut(&step.id) {
-                    miner.target_ore = Some((ox, oy));
-                    miner.phase = Phase::MovingToOre;
-                    miner.last_move_tick = None;
-                    miner.last_progress_tick = step.tick;
-                }
-                return true;
-            }
+        if seek_ore && self.select_patch(b, step, rules.general.mineral.long_scan).is_some() {
+            return true;
         }
 
         if has_cargo {
@@ -837,20 +1423,37 @@ impl Harvest {
             return false;
         }
 
-        if let Some((ox, oy)) = self.claim_ore(b, step.id, step.pos.0, step.pos.1) {
-            if let Some(miner) = self.miners.get_mut(&step.id) {
-                miner.target_ore = Some((ox, oy));
-                miner.phase = Phase::MovingToOre;
-                miner.last_move_tick = None;
-                miner.last_progress_tick = step.tick;
-            }
-            true
-        } else {
-            false
-        }
+        false
     }
 
-    fn drive_to_ore(&mut self, b: &mut Battle, step: MinerStep) -> bool {
+    fn select_patch(&mut self, b: &mut Battle, step: MinerStep, radius: u16) -> Option<(i32, i32)> {
+        let target = self.claim_ore(b, step, radius)?;
+        let miner = self.miners.get_mut(&step.id)?;
+        miner.target_ore = Some(target);
+        miner.phase = Phase::MovingToOre;
+        miner.last_move_tick = None;
+        miner.last_progress_tick = step.tick;
+        Some(target)
+    }
+
+    /// Only the search phase arms a mission deadline. The field pass can
+    /// enter it after a new order, or observe a deadline already set by the
+    /// current mission visit. Both paths share one clock.
+    fn visit_harvest(&mut self, b: &mut Battle, rules: &Rules, step: MinerStep) {
+        let Some(miner) = self.miners.get_mut(&step.id) else { return };
+        let Some(cell) = miner.target_ore else { return };
+        if miner.profile.is_none() || !self.field.map_prices.contains_key(&cell)
+            || matches!(miner.clock, WorkClock::Cutting(_))
+            || matches!(miner.clock, WorkClock::Search(due) if step.tick < due)
+            || (cell == step.pos && !miner.driving_at_visit && !b.worker_in_transit(step.id))
+        {
+            return;
+        }
+        let period = b.next_mission_interval(rules.general.harvest_ticks);
+        miner.clock = WorkClock::Search(step.tick.saturating_add(period));
+    }
+
+    fn drive_to_ore(&mut self, b: &mut Battle, rules: &Rules, step: MinerStep) -> bool {
         let id = step.id;
         let tick = step.tick;
         let (x, y) = step.pos;
@@ -862,7 +1465,38 @@ impl Harvest {
             return true;
         };
 
-        if self.field.ore.get(&(ox, oy)).copied().unwrap_or(0) <= 0 {
+        let depleted = self.field.stock((ox, oy)) <= 0;
+        let occupied = (x, y) != (ox, oy) && b.mineral_occupant(ox, oy)
+            .is_some_and(|kind| kind != rera21_sim::battle::KIND_BASE);
+        if (depleted || occupied)
+            && self.miners.get(&id).is_some_and(|m| m.profile.is_some()
+                && matches!(m.clock, WorkClock::Cutting(_)))
+        {
+            // A live cutter finishes its approach even if a peer reaches
+            // the same patch first. A reserved cell is not physical arrival.
+            let reached = (x, y) == (ox, oy) || (occupied && chebyshev(x, y, ox, oy) == 1);
+            if b.worker_in_transit(id) {
+                return false;
+            }
+            if reached || self.miner_stuck(id, tick) {
+                if b.worker_move_active(id, false) && step.side == SIDE_PLAYER {
+                    b.stop(&[id]);
+                }
+                if let Some(miner) = self.miners.get_mut(&id) {
+                    miner.phase = Phase::RescanOre;
+                    miner.phase_tick = tick;
+                    miner.target_ore = None;
+                    miner.last_ore = None;
+                    miner.skip_ore = Some((ox, oy));
+                    miner.last_move_tick = None;
+                    miner.last_scan_tick = None;
+                }
+                return false;
+            }
+            self.maybe_move(b, id, tick, ox, oy);
+            return false;
+        }
+        if depleted {
             if let Some(miner) = self.miners.get_mut(&id) {
                 miner.target_ore = None;
                 miner.phase = Phase::Idle;
@@ -871,8 +1505,41 @@ impl Harvest {
             return true;
         }
 
+        // Searching revisits the worker at the mission rate while the
+        // locomotor advances independently. A cutter crossing to a neighbouring
+        // patch stays armed and does not pay the start-up interval a second time.
+        self.visit_harvest(b, rules, step);
+        let arrived = (x, y) == (ox, oy) && !b.worker_in_transit(id);
+        if self.field.map_prices.contains_key(&(ox, oy))
+            && let Some(miner) = self.miners.get_mut(&id)
+            && miner.profile.is_some()
+        {
+            match miner.clock {
+                WorkClock::Cutting(_) if arrived => {
+                    // A loaded cutter can resume on the first visit after arrival.
+                    miner.clock = WorkClock::Cutting(tick.saturating_add(1));
+                }
+                WorkClock::Cutting(_) => {}
+                WorkClock::Search(due) if tick < due => {
+                    if arrived {
+                        miner.phase = Phase::AtOre;
+                        return false;
+                    }
+                    // A displaced worker must travel back to the claim.
+                    miner.phase = Phase::MovingToOre;
+                }
+                _ if arrived => {
+                    miner.clock = WorkClock::Cutting(tick.saturating_add(cut_period(2)));
+                }
+                _ => {}
+            }
+        }
+
         // Must stand on the cell — no remote / through-air mining.
         if x == ox && y == oy {
+            if !arrived {
+                return false;
+            }
             if let Some(miner) = self.miners.get_mut(&id) {
                 miner.phase = Phase::Harvesting;
                 miner.phase_tick = tick;
@@ -899,7 +1566,7 @@ impl Harvest {
         if self.miner_stuck(id, tick) {
             let failed = (ox, oy);
             // Temporarily skip the failed cell and hunt an alternative; retry later.
-            if let Some((nx, ny)) = self.pick_ore(b, x, y, Some(failed)) {
+            if let Some((nx, ny)) = self.pick_ore(b, id, (x, y), rules.general.mineral.long_scan, Some(failed)) {
                 if let Some(miner) = self.miners.get_mut(&id) {
                     miner.skip_ore = Some(failed);
                     miner.target_ore = Some((nx, ny));
@@ -934,27 +1601,18 @@ impl Harvest {
             let Some(miner) = self.miners.get_mut(&step.id) else {
                 return false;
             };
-            // Map-bound docked wait: hold full/empty/next-shovel until resume tick.
-            if let Some(resume) = miner.gather_resume_tick {
-                if step.tick < resume {
+            if let WorkClock::Cutting(due) = miner.clock {
+                if step.tick < due {
                     return false;
                 }
-                miner.gather_resume_tick = None;
-            }
-            if profiled {
-                let due = match miner.last_gather_tick {
-                    None => true,
-                    Some(last) => step.tick.saturating_sub(last) >= MOVE_PERIOD,
-                };
-                if !due {
-                    return false;
-                }
+            } else if profiled && miner.last_gather_tick.is_some_and(|last| {
+                step.tick.saturating_sub(last) < MOVE_PERIOD
+            }) {
+                return false;
             }
             // Full/empty decisions run only after the wait gate (map docked path).
             if miner.is_full() {
-                miner.phase = Phase::Idle;
-                miner.target_ore = None;
-                miner.last_scan_tick = None;
+                miner.finish_cut(step.tick);
                 return true;
             }
         }
@@ -970,7 +1628,7 @@ impl Harvest {
         }
 
         if profiled {
-            return self.gather_profiled(b, rules, step, stock);
+            return self.gather_profiled(b, rules, meta, step, stock);
         }
 
         let take = (GATHER_RATE as i32).min(stock);
@@ -1014,20 +1672,10 @@ impl Harvest {
     ) -> bool {
         let pos = step.pos;
         let price = self.field.map_prices.get(&pos).copied().unwrap_or(0);
-        let load = actions > 1;
-        let left = actions - 1;
-        if left <= 0 {
-            self.field.ore.remove(&pos);
-            self.field.depleted.insert(pos);
-            self.field.map_prices.remove(&pos);
-            self.field.gems.remove(&pos);
-            self.field.dirty.push((pos.0, pos.1, None));
-        } else {
-            self.field.ore.insert(pos, left);
-            // Live frame equals remaining actions minus one.
-            let frame = u8::try_from(left - 1).unwrap_or(u8::MAX);
-            self.field.dirty.push((pos.0, pos.1, Some(frame)));
-        }
+        debug_assert_eq!(actions, self.field.stock(pos));
+        let Some((load, left)) = self.field.take_map_action(b, pos) else {
+            return false;
+        };
 
         {
             let kind = self.field.kind_at(pos);
@@ -1051,55 +1699,14 @@ impl Harvest {
             }
         }
 
-        // Standard map miner with a live dock (or explicit GatherAt): 15 blocking
-        // ticks, resume at +16 before full / empty / retarget.
-        if profiled {
-            let explicit = self
-                .miners
-                .get(&step.id)
-                .is_some_and(|m| m.explicit_gather);
-            let has_refinery = self
-                .find_pad(b, rules, meta, step.pos.0, step.pos.1, step.side, step.id)
-                .is_some();
-            if has_refinery || explicit {
-                if let Some(miner) = self.miners.get_mut(&step.id) {
-                    miner.gather_resume_tick = Some(step.tick.saturating_add(MAP_GATHER_GAP));
-                }
-                return false;
-            }
-            // No-refinery map gather has no wait child; immediate switch.
+        if profiled && load {
+            let Some(miner) = self.miners.get_mut(&step.id) else { return false };
+            miner.phase_tick = step.tick;
+            let period = cut_period(rules.general.harvester_load_rate);
+            miner.clock = WorkClock::Cutting(step.tick.saturating_add(period));
+            return false;
         }
-
-        {
-            let Some(miner) = self.miners.get_mut(&step.id) else {
-                return false;
-            };
-            if miner.is_full() {
-                miner.phase = Phase::Idle;
-                miner.target_ore = None;
-                miner.last_scan_tick = None;
-                return true;
-            }
-        }
-
         if left <= 0 {
-            if profiled {
-                if let Some((ox, oy)) = self.claim_ore(b, step.id, step.pos.0, step.pos.1) {
-                    if let Some(miner) = self.miners.get_mut(&step.id) {
-                        miner.target_ore = Some((ox, oy));
-                        miner.phase = Phase::MovingToOre;
-                        miner.last_move_tick = None;
-                        miner.last_progress_tick = step.tick;
-                    }
-                    return true;
-                }
-                if let Some(miner) = self.miners.get_mut(&step.id) {
-                    miner.phase = Phase::Idle;
-                    miner.target_ore = None;
-                    miner.last_scan_tick = None;
-                }
-                return true;
-            }
             return self.after_empty_cell(b, rules, meta, step, profiled);
         }
         false
@@ -1110,6 +1717,7 @@ impl Harvest {
         &mut self,
         b: &mut Battle,
         rules: &Rules,
+        meta: &HashMap<u32, UnitMeta>,
         step: MinerStep,
         stock: i32,
     ) -> bool {
@@ -1148,25 +1756,7 @@ impl Harvest {
                 return true;
             }
         }
-        if depleted {
-            // Not full: prefer the next stocked cell before returning.
-            if let Some((ox, oy)) = self.claim_ore(b, step.id, step.pos.0, step.pos.1) {
-                if let Some(miner) = self.miners.get_mut(&step.id) {
-                    miner.target_ore = Some((ox, oy));
-                    miner.phase = Phase::MovingToOre;
-                    miner.last_move_tick = None;
-                    miner.last_progress_tick = step.tick;
-                }
-                return true;
-            }
-            if let Some(miner) = self.miners.get_mut(&step.id) {
-                miner.phase = Phase::Idle;
-                miner.target_ore = None;
-                miner.last_scan_tick = None;
-            }
-            return true;
-        }
-        false
+        depleted && self.after_empty_cell(b, rules, meta, step, true)
     }
 
     fn after_empty_cell(
@@ -1177,61 +1767,23 @@ impl Harvest {
         step: MinerStep,
         profiled: bool,
     ) -> bool {
-        let (cargo, full) = self
-            .miners
-            .get(&step.id)
-            .map(|m| (m.cargo, m.is_full()))
-            .unwrap_or((0, true));
-
-        // Profiled + not full: hunt another patch before docking.
-        if profiled && !full {
-            if let Some((ox, oy)) = self.claim_ore(b, step.id, step.pos.0, step.pos.1) {
-                if let Some(miner) = self.miners.get_mut(&step.id) {
-                    miner.target_ore = Some((ox, oy));
-                    miner.phase = Phase::MovingToOre;
-                    miner.last_move_tick = None;
-                    miner.last_progress_tick = step.tick;
-                }
-                return true;
-            }
-            if cargo > 0
-                && self.find_pad(b, rules, meta, step.pos.0, step.pos.1, step.side, step.id)
-                    .is_some()
-            {
-                if let Some(miner) = self.miners.get_mut(&step.id) {
-                    miner.phase = Phase::Idle;
-                    miner.target_ore = None;
-                    miner.last_scan_tick = None;
-                }
-                return true;
-            }
-            if let Some(miner) = self.miners.get_mut(&step.id) {
-                miner.phase = Phase::Idle;
-                miner.target_ore = None;
-                miner.skip_ore = None;
-                miner.last_scan_tick = None;
-            }
-            return true;
-        }
-
-        // Legacy: return load or seek another patch.
-        if cargo > 0
-            && self.find_pad(b, rules, meta, step.pos.0, step.pos.1, step.side, step.id).is_some()
+        let Some(miner) = self.miners.get(&step.id) else { return false };
+        let loaded = !miner.is_empty();
+        if profiled && !miner.is_full()
+            && self.select_patch(b, step, rules.general.mineral.short_scan).is_some()
         {
+            return true;
+        }
+
+        // Once a nearby patch is exhausted, deliver even a partial load.
+        // The idle pass must not replace this decision with a long search.
+        if loaded && self.find_pad(b, rules, meta, step.pos.0, step.pos.1, step.side, step.id).is_some() {
             if let Some(miner) = self.miners.get_mut(&step.id) {
-                miner.phase = Phase::Idle;
-                miner.target_ore = None;
-                miner.last_scan_tick = None;
+                miner.finish_cut(step.tick);
             }
             return true;
         }
-        if let Some((ox, oy)) = self.claim_ore(b, step.id, step.pos.0, step.pos.1) {
-            if let Some(miner) = self.miners.get_mut(&step.id) {
-                miner.target_ore = Some((ox, oy));
-                miner.phase = Phase::MovingToOre;
-                miner.last_move_tick = None;
-                miner.last_progress_tick = step.tick;
-            }
+        if !profiled && self.select_patch(b, step, rules.general.mineral.long_scan).is_some() {
             return true;
         }
         if let Some(miner) = self.miners.get_mut(&step.id) {
@@ -1282,7 +1834,7 @@ impl Harvest {
             .get(&step.id)
             .map(|m| m.is_empty())
             .unwrap_or(true);
-        if empty {
+        if empty && self.docks.forced_pad(step.id).is_none() {
             self.docks.release_for(step.id);
             if let Some(miner) = self.miners.get_mut(&step.id) {
                 miner.phase = Phase::Idle;
@@ -1294,6 +1846,34 @@ impl Harvest {
             return true;
         }
 
+        let finishing = self.miners.get(&step.id).filter(|m| matches!(m.clock,
+            WorkClock::FinishingDrive | WorkClock::EnterVisit { finishing: true, .. }))
+            .and_then(|m| m.target_ref);
+        if let Some(anchor) = self.docks.forced_pad(step.id).or(finishing) {
+            let moving = b.worker_in_transit(step.id);
+            if let Some(miner) = self.miners.get_mut(&step.id)
+                && matches!(miner.clock, WorkClock::FinishingDrive
+                    | WorkClock::EnterVisit { finishing: true, .. })
+            {
+                if self.docks.exact_dock(anchor) {
+                    miner.visit_enter(b, step.tick, rules.general.enter_ticks);
+                }
+                // Movement owns this visit, including the last stride step.
+                // Cancel the normal delay so Enter can retry next turn.
+                miner.clock = if moving {
+                    WorkClock::FinishingDrive
+                } else {
+                    // An Enter mission interrupting an active drive relinquishes
+                    // its throttle here. A normal harvest cycle keeps it.
+                    b.finish_worker_drive_for_recall(step.id);
+                    WorkClock::Ready
+                };
+                return false;
+            }
+            if moving {
+                return false;
+            }
+        }
         let cached = self.miners.get(&step.id).and_then(|m| m.target_ref);
         let (rx, ry) = match cached {
             Some(t)
@@ -1332,6 +1912,9 @@ impl Harvest {
         // Only maps without a registered walkable dock need the adjacency fallback.
         let exact = self.docks.exact_dock(anchor);
         if step.pos==(dock_x,dock_y) || (!exact && near_refinery(step.pos.0, step.pos.1, rx, ry, fw, fh)) {
+            if exact && b.worker_in_transit(step.id) {
+                return false;
+            }
             if self.docks.held_by_other(anchor, step.id) {
                 // Another miner holds the slot: stay queued beside the pad.
                 if let Some((qx, qy)) =
@@ -1362,11 +1945,12 @@ impl Harvest {
             return true;
         }
 
-        let dist_dock = chebyshev(step.pos.0, step.pos.1, dock_x, dock_y);
-        // DockOrder / forced pad is explicitOrder: skip HarvesterTooFar queue gate.
-        let explicit_dock = self.docks.forced_pad(step.id).is_some();
-        let too_far = !explicit_dock
-            && dist_dock > i32::try_from(rules.harvester_too_far).unwrap_or(i32::MAX);
+        // The two contact radii are alternatives. A manual Enter order has
+        // already chosen its building and skips automatic contact selection.
+        let limit = self.miners[&step.id].contact_range(rules);
+        let too_far = self.docks.forced_pad(step.id).is_none()
+            && self.docks.pad_id(anchor, step.side)
+                .is_none_or(|pad| !b.refinery_in_range(step.id, pad, limit));
         let tile_blocked = docking_tile_blocked(b, dock_x, dock_y, step.id);
         let held_other = self.docks.held_by_other(anchor, step.id);
         let congested = held_other || tile_blocked || too_far;
@@ -1397,7 +1981,7 @@ impl Harvest {
         }
 
         // Rules Teleporter + ChronoHarvTooFarDistance: exact recall when dock is ours.
-        if self.try_chrono_recall(b, step, dock_x, dock_y) {
+        if self.try_chrono_recall(b, step, dock_x, dock_y, rules.general.enter_ticks) {
             return false;
         }
 
@@ -1419,7 +2003,7 @@ impl Harvest {
             .get(&step.id)
             .map(|m| m.is_empty())
             .unwrap_or(true);
-        if empty {
+        if empty && self.docks.forced_pad(step.id).is_none() {
             self.docks.release_for(step.id);
             if let Some(miner) = self.miners.get_mut(&step.id) {
                 miner.phase = Phase::Idle;
@@ -1457,25 +2041,38 @@ impl Harvest {
             return true;
         }
 
+        let exact = self.docks.exact_dock(anchor);
+        // Validate the berth every tick. Enter issues a turn on its first
+        // visit after landing and checks alignment on its next visit.
+        let Some(miner) = self.miners.get_mut(&step.id) else { return false };
+        if matches!(miner.clock, WorkClock::Entering(due) if step.tick < due) {
+            return false;
+        }
+        if exact {
+            miner.visit_enter(b, step.tick, rules.general.enter_ticks);
+        }
         if needs_dock_facing(b, step.id) {
             request_dock_facing(b, step.side, step.id);
-            if needs_dock_facing(b, step.id) {
-                return false;
+            if let WorkClock::EnterVisit { due, .. } = miner.clock {
+                miner.clock = WorkClock::Entering(due);
             }
+            return false;
         }
-
-        if let Some(miner) = self.miners.get_mut(&step.id) {
-            miner.phase = Phase::Unloading;
-            miner.phase_tick = step.tick;
-            miner.last_move_tick = None;
+        miner.phase = Phase::Unloading;
+        miner.phase_tick = step.tick;
+        miner.last_move_tick = None;
+        if exact {
+            // The aligned Enter visit changes the mission immediately.
+            // Unload owns the next object turn and chooses its own rate.
+            miner.clock = WorkClock::StartUnload(step.tick.saturating_add(1));
         }
         true
     }
 
     /// Teleport home when enabled, in range, dock free for self, and not yet adjacent.
     /// Land in the reserved berth itself when supported. Success ends the frame.
-    /// Forced DockOrder pads skip the ChronoHarvTooFarDistance ceiling (chronoMinerCanTeleport).
-    fn try_chrono_recall(&self, b: &mut Battle, step: MinerStep, dock_x: i32, dock_y: i32) -> bool {
+    /// Contact range was checked before reserving an automatic berth.
+    fn try_chrono_recall(&mut self, b: &mut Battle, step: MinerStep, dock_x: i32, dock_y: i32, enter_ticks: u32) -> bool {
         let Some(profile) = self.miners.get(&step.id).and_then(|m| m.profile) else {
             return false;
         };
@@ -1495,15 +2092,20 @@ impl Harvest {
         if dist <= 1 {
             return false;
         }
-        let forced = self.docks.forced_pad(step.id).is_some();
-        let max = i32::try_from(profile.max_recall).unwrap_or(i32::MAX);
-        // Baseline: !forceTarget && distance > chronoHarvTooFarDistance → deny.
-        if !forced && dist > max {
-            return false;
-        }
         let land_x = if self.docks.exact_dock(anchor) {dock_x} else {dock_x.saturating_add(1)};
         let land_y = dock_y;
-        b.recall_worker(step.id, land_x, land_y)
+        if !b.recall_worker(step.id, land_x, land_y) {
+            return false;
+        }
+        if self.docks.exact_dock(anchor)
+            && let Some(miner) = self.miners.get_mut(&step.id)
+        {
+            miner.visit_enter(b, step.tick, enter_ticks);
+            if let WorkClock::EnterVisit { due, .. } = miner.clock {
+                miner.clock = WorkClock::Entering(due);
+            }
+        }
+        true
     }
 
     /// Player: grant ledger. Computer: return amount for `tick_opponents` income.
@@ -1525,28 +2127,11 @@ impl Harvest {
                 miner.side,
                 miner.target_ref,
                 miner.is_empty(),
-                miner.next_bail(rules.ore_value, rules.gem_value),
+                miner.next_bail(),
             )
         };
-        if empty || bail.is_none() {
-            self.docks.release_for(id);
-            self.docks.clear_force(id);
-            if let Some(miner) = self.miners.get_mut(&id) {
-                miner.clear_cargo();
-                miner.last_gather_tick = None;
-                miner.gather_resume_tick = None;
-                miner.target_ref = None;
-                miner.target_ore = None;
-                miner.prefer_return = false;
-                miner.explicit_gather = false;
-                miner.phase = Phase::Idle;
-                miner.last_scan_tick = None;
-                miner.last_move_tick = None;
-            }
-            return 0;
-        }
-        let (kind, raw) = bail.unwrap();
-
+        let exact = target.is_some_and(|anchor| self.docks.exact_dock(anchor));
+        let tick = b.tick_count();
         let dock_ok = match target {
             Some((rx, ry))
                 if self
@@ -1561,9 +2146,47 @@ impl Harvest {
             }
             _ => false,
         };
+        if exact && dock_ok
+            && let Some(miner) = self.miners.get_mut(&id)
+        {
+            miner.visit_unload(b, rules, tick);
+            if matches!(miner.clock, WorkClock::StartUnload(_)) {
+                return 0;
+            }
+        }
+        let dumping = match self.miners.get(&id).map(|m| m.clock) {
+            Some(WorkClock::Dumping(due)) if exact => Some(due),
+            _ => None,
+        };
+        if empty && dock_ok && dumping.is_some_and(|due| tick <= due) {
+            return 0;
+        }
+        if empty || bail.is_none() {
+            self.docks.release_for(id);
+            self.docks.clear_force(id);
+            if let Some(miner) = self.miners.get_mut(&id) {
+                miner.clear_cargo();
+                miner.last_gather_tick = None;
+                if !dock_ok || !matches!(miner.clock, WorkClock::Restart(_)) {
+                    miner.clock = WorkClock::Ready;
+                }
+
+                miner.target_ref = None;
+                miner.target_ore = None;
+                miner.prefer_return = false;
+                miner.explicit_gather = false;
+                miner.phase = Phase::Idle;
+                miner.last_scan_tick = None;
+                miner.last_move_tick = None;
+            }
+            return 0;
+        }
+        let (kind, raw) = bail.unwrap();
+
         if !dock_ok {
             self.docks.release_for(id);
             if let Some(miner) = self.miners.get_mut(&id) {
+                miner.clock = WorkClock::Ready;
                 miner.target_ref = None;
                 miner.phase = Phase::Idle;
                 miner.last_scan_tick = None;
@@ -1573,26 +2196,28 @@ impl Harvest {
             return 0;
         }
 
-        // A registered berth holds the vehicle through the unload animation.
-        // Two game seconds at 15 ticks/s. Revalidate the dock even while waiting.
-        let exact=target.is_some_and(|anchor|self.docks.exact_dock(anchor));
-        let Some(miner)=self.miners.get_mut(&id) else {return 0;};
-        if exact && b.tick_count().saturating_sub(miner.phase_tick)<30 {
+        // Settle one resource class each time the dump stage completes.
+        // A final empty stage releases the berth before the next search.
+        let Some(miner) = self.miners.get_mut(&id) else { return 0 };
+        if dumping.is_some_and(|due| tick < due) {
             return 0;
         }
         let mut amount=self.docks.settle_purifiers(rules,side,raw);
         miner.take_bail(kind,raw);
+        if exact {
+            miner.clock = WorkClock::Dumping(tick.saturating_add(rules.general.harvester_dump_ticks.max(1)));
+        }
         if !exact {
             // Abstract economies without a map berth settle all classes at once.
-            while let Some((next,credits))=miner.next_bail(rules.ore_value,rules.gem_value) {
+            while let Some((next,credits))=miner.next_bail() {
                 amount=amount.saturating_add(self.docks.settle_purifiers(rules,side,credits));
                 miner.take_bail(next,credits);
             }
         }
-        if miner.ore_loads==0 && miner.gem_loads==0 {
+        if !exact && miner.ore_loads==0 && miner.gem_loads==0 {
             miner.clear_cargo();
             miner.last_gather_tick = None;
-            miner.gather_resume_tick = None;
+            miner.clock = WorkClock::Ready;
             miner.target_ref = None;
             miner.target_ore = None;
             miner.prefer_return = false;
@@ -1625,6 +2250,9 @@ impl Harvest {
         let side = miner.side;
         miner.last_move_tick = Some(tick);
         if side == SIDE_PLAYER {
+            if b.player_order_target(id) == Some(super::OrderTarget::Move { x, y }) {
+                return;
+            }
             b.move_to(&[id], x, y);
         } else {
             b.ai_move_for(side, &[id], x, y);
@@ -1641,7 +2269,8 @@ impl Harvest {
     /// Prefer a standable ore cell, temporarily honoring `skip_ore`; if nothing
     /// else remains, clear the skip and retry so a failed pad can be reconsidered.
     /// After unload, `last_ore` wins when still stocked and standable.
-    fn claim_ore(&mut self, b: &Battle, id: u32, x: i32, y: i32) -> Option<(i32, i32)> {
+    fn claim_ore(&mut self, b: &mut Battle, step: MinerStep, radius: u16) -> Option<(i32, i32)> {
+        let MinerStep { id, pos: (x, y), .. } = step;
         let (skip, last) = self
             .miners
             .get(&id)
@@ -1651,51 +2280,38 @@ impl Harvest {
             if skip != Some((ox, oy))
                 && self.field.ore.get(&(ox, oy)).copied().unwrap_or(0) > 0
                 && ore_cell_standable(b, x, y, ox, oy)
+                && (b.terrain_grid().is_none()
+                    || b.same_island(x, y, b.unit_on_bridge(id), ox, oy, false, id))
             {
                 return Some((ox, oy));
             }
         }
-        if let Some(picked) = self.pick_ore(b, x, y, skip) {
+        if let Some(picked) = self.pick_ore(b, id, step.pos, radius, skip) {
             return Some(picked);
         }
         if skip.is_some() {
             if let Some(miner) = self.miners.get_mut(&id) {
                 miner.skip_ore = None;
             }
-            return self.pick_ore(b, x, y, None);
+            return self.pick_ore(b, id, step.pos, radius, None);
         }
         None
     }
 
-    /// Closest stocked, standable ore cell; stable by (dist, x, y). Optional exclude.
-    /// Uses `Battle::can_place(1,1)` per candidate (self cell exempt) — no per-cell unit scan here.
     fn pick_ore(
         &self,
-        b: &Battle,
-        x: i32,
-        y: i32,
+        b: &mut Battle,
+        id: u32,
+        (x, y): (i32, i32),
+        radius: u16,
         exclude: Option<(i32, i32)>,
     ) -> Option<(i32, i32)> {
-        let mut best: Option<(i32, i32, i32)> = None; // dist, ox, oy
-        for (&(ox, oy), &amount) in &self.field.ore {
-            if amount <= 0 {
-                continue;
-            }
-            if exclude == Some((ox, oy)) {
-                continue;
-            }
-            if !ore_cell_standable(b, x, y, ox, oy) {
-                continue;
-            }
-            let dist = chebyshev(x, y, ox, oy);
-            let key = (dist, ox, oy);
-            match best {
-                None => best = Some(key),
-                Some(cur) if key < cur => best = Some(key),
-                _ => {}
-            }
-        }
-        best.map(|(_, ox, oy)| (ox, oy))
+        let mut island = None;
+        self.field.scan((x, y), radius, exclude, |ox, oy| {
+            ore_cell_standable(b, x, y, ox, oy)
+                && island.get_or_insert_with(|| b.island_id(x, y, b.unit_on_bridge(id), id))
+                    .is_none_or(|start| b.island_id(ox, oy, false, id) == Some(start))
+        })
     }
 }
 
@@ -1772,7 +2388,7 @@ fn apply_owner_change(miner: &mut Miner, new_side: u8) {
     miner.skip_ore = None;
     miner.last_move_tick = None;
     miner.last_scan_tick = None;
-    miner.gather_resume_tick = None;
+    miner.clock = WorkClock::Ready;
     miner.explicit_gather = false;
     miner.prefer_return = !miner.is_empty();
     miner.phase = Phase::Idle;
@@ -2001,95 +2617,135 @@ mod tests {
     }
 
     #[test]
-    fn interrupt_pauses_then_allows_resume() {
-        let rules = test_rules();
+    fn resumed_search_dispatches_on_the_due_drive_visit() {
+        let rules = profile_rules("12");
         let mut meta = HashMap::new();
         insert_meta(&mut meta, 1, "HARV");
-
-        let units = vec![Unit {
-            id: 1,
-            side: SIDE_PLAYER,
-            x: 0,
-            y: 0,
-            hp: 100,
-            kind: KIND_TANK,
-        }];
-        let mut b = open_battle(units);
-        // Single-side Battle auto-wins at construction and freezes tick/orders.
-        // Campaign disables that so RESUME_AFTER can elapse on the real clock.
-        b.set_campaign(true);
-        let mut harvest = Harvest::new(&[[4, 0, 10]]);
-        let ore_at_interrupt = harvest.field.ore.get(&(4, 0)).copied();
-        harvest.tick(&mut b, &rules, &meta);
-        assert_eq!(
-            harvest.miners.get(&1).map(|m| m.phase),
-            Some(Phase::MovingToOre)
-        );
-        assert_eq!(harvest.miners.get(&1).map(|m| m.cargo), Some(0));
-
-        let t = b.tick_count();
-        harvest.interrupt(&[1], t);
-        assert_eq!(
-            harvest.miners.get(&1).map(|m| m.phase),
-            Some(Phase::Interrupted)
-        );
-        harvest.tick(&mut b, &rules, &meta);
-        assert_eq!(
-            harvest.miners.get(&1).map(|m| m.phase),
-            Some(Phase::Interrupted)
-        );
-
-        // Real tick advance: still paused just before the resume window ends.
-        for step in 0..(RESUME_AFTER.saturating_sub(1)) {
+        for after_unload in [false, true] {
+            let mut b = open_battle(vec![Unit {
+                id: 1, side: SIDE_PLAYER, x: 0, y: 0, hp: 100, kind: KIND_TANK,
+            }]);
+            b.set_campaign(true);
+            let mut harvest = Harvest::new(&[]);
+            harvest.set_map_ore(&[[9, 0, 9, 25]]);
+            harvest.bind_player_miners(&mut b, &rules, &meta, &[]);
+            if after_unload {
+                harvest.miners.get_mut(&1).unwrap().clock = WorkClock::Restart(2);
+            } else {
+                harvest.interrupt(&[1], b.tick_count());
+            }
+            harvest.dispatch_harvest_routes(&mut b, &rules, &meta);
+            assert!(b.order_idle(1));
             b.tick();
-            assert_eq!(
-                b.tick_count(),
-                t + step + 1,
-                "campaign must let battle ticks advance to RESUME_AFTER"
-            );
             harvest.tick(&mut b, &rules, &meta);
-            assert_eq!(
-                harvest.miners.get(&1).map(|m| m.phase),
-                Some(Phase::Interrupted),
-                "must stay interrupted before RESUME_AFTER"
-            );
-            assert_eq!(
-                harvest.field.ore.get(&(4, 0)).copied(),
-                ore_at_interrupt,
-                "must not mine while interrupted"
-            );
-            assert_eq!(harvest.miners.get(&1).map(|m| m.cargo), Some(0));
+            assert!(b.order_idle(1));
+
+            harvest.dispatch_harvest_routes(&mut b, &rules, &meta);
+            assert_eq!(harvest.miners[&1].target_ore, Some((9, 0)));
+            assert_eq!(harvest.miners[&1].last_move_tick, Some(2));
+            assert!(!b.order_idle(1));
+            b.tick();
+            assert_eq!((b.units()[0].x, b.units()[0].y), (1, 0));
+            harvest.tick(&mut b, &rules, &meta);
+            assert_eq!(harvest.miners[&1].phase, Phase::MovingToOre);
+            assert_eq!(harvest.miners[&1].last_move_tick, Some(2));
+            assert!(harvest.miners[&1].is_empty());
+            assert!(harvest.field.dirty.is_empty());
         }
+    }
 
-        // Cross the pause window with a real battle tick, then harvest AI may resume.
-        // On the resume tick the miner may already be on ore → Harvesting is valid.
+    #[test]
+    fn cutter_exhaustion_starts_the_next_drive_without_a_second_pickup() {
+        let rules = map_ore_rules("8");
+        let mut meta = HashMap::new();
+        insert_meta(&mut meta, 1, "HARV");
+        let mut b = open_battle(vec![Unit {
+            id: 1, side: SIDE_PLAYER, x: 4, y: 4, hp: 100, kind: KIND_TANK,
+        }]);
+        b.set_campaign(true);
+        let mut h = Harvest::new(&[]);
+        h.set_map_ore(&[[4, 4, 1, 20], [7, 4, 3, 20]]);
+        h.bind_player_miners(&mut b, &rules, &meta, &[]);
+        h.tick(&mut b, &rules, &meta);
+        for tick in 1..=38 {
+            h.dispatch_harvest_routes(&mut b, &rules, &meta);
+            if tick == 38 {
+                assert_eq!(h.miners[&1].target_ore, Some((7, 4)));
+                assert_eq!(h.miners[&1].last_move_tick, Some(tick));
+                assert!(!b.order_idle(1));
+            }
+            b.tick();
+            h.tick(&mut b, &rules, &meta);
+            assert_eq!(h.miners[&1].loads, u32::from(tick >= 19));
+        }
+        assert!(h.field.depleted.contains(&(4, 4)));
+        assert_eq!(h.field.ore[&(7, 4)], 4);
+    }
+
+    #[test]
+    fn player_order_on_the_restart_tick_keeps_control() {
+        let rules = profile_rules("12");
+        let mut meta = HashMap::new();
+        insert_meta(&mut meta, 1, "HARV");
+        let mut b = open_battle(vec![Unit {
+            id: 1, side: SIDE_PLAYER, x: 0, y: 0, hp: 100, kind: KIND_TANK,
+        }]);
+        b.set_campaign(true);
+        let mut harvest = Harvest::new(&[]);
+        harvest.set_map_ore(&[[9, 0, 9, 25]]);
+        harvest.bind_player_miners(&mut b, &rules, &meta, &[]);
+        harvest.interrupt(&[1], b.tick_count());
         b.tick();
-        assert_eq!(b.tick_count(), t + RESUME_AFTER);
+        b.move_to(&[1], 0, 9);
+        harvest.dispatch_harvest_routes(&mut b, &rules, &meta);
+        assert!(harvest.miners[&1].target_ore.is_none());
+        b.tick();
+        assert_eq!((b.units()[0].x, b.units()[0].y), (0, 1));
         harvest.tick(&mut b, &rules, &meta);
-        let phase = harvest.miners.get(&1).map(|m| m.phase);
-        assert!(
-            phase == Some(Phase::Idle)
-                || phase == Some(Phase::MovingToOre)
-                || phase == Some(Phase::Harvesting),
-            "expected resume, got {phase:?}"
-        );
+        assert_eq!(harvest.miners[&1].phase, Phase::Interrupted);
+    }
 
-        // Prove recovery is real: keep ticking until cargo/ore change from gathering.
-        let mut gathered = false;
+    #[test]
+    fn manual_route_stays_in_control_until_arrival_then_resumes_at_new_field() {
+        let rules = profile_rules("12");
+        let mut meta = HashMap::new();
+        insert_meta(&mut meta, 1, "HARV");
+        let mut b = open_battle(vec![Unit {
+            id: 1, side: SIDE_PLAYER, x: 0, y: 0, hp: 100, kind: KIND_TANK,
+        }]);
+        b.set_campaign(true);
+        let mut harvest = Harvest::new(&[]);
+        harvest.set_map_ore(&[[0, 0, 9, 25], [10, 0, 9, 25]]);
+        for _ in 0..19 {
+            harvest.tick(&mut b, &rules, &meta);
+            assert_eq!(harvest.miners[&1].cargo, 0, "cut still in progress");
+            assert!(harvest.field.dirty.is_empty());
+            b.tick();
+        }
+        harvest.tick(&mut b, &rules, &meta);
+        assert_eq!(harvest.miners[&1].cargo, 25);
+        b.move_to(&[1], 9, 0);
+        harvest.interrupt(&[1], b.tick_count());
+        // No synthetic timer may retract a live route.
         for _ in 0..200 {
-            let cargo = harvest.miners.get(&1).map(|m| m.cargo).unwrap_or(0);
-            let ore_left = harvest.field.ore.get(&(4, 0)).copied().unwrap_or(0);
-            if cargo > 0 || ore_left < ore_at_interrupt.unwrap_or(0) {
-                gathered = true;
+            if !b.worker_order_active(1) {
+                break;
+            }
+            harvest.tick(&mut b, &rules, &meta);
+            assert_eq!(harvest.miners[&1].phase, Phase::Interrupted);
+            assert_eq!(harvest.miners[&1].cargo, 25);
+            b.tick();
+        }
+        assert_eq!(b.units()[0].x, 9);
+        for _ in 0..80 {
+            harvest.tick(&mut b, &rules, &meta);
+            if harvest.miners[&1].cargo > 25 {
                 break;
             }
             b.tick();
-            harvest.tick(&mut b, &rules, &meta);
         }
-        assert!(
-            gathered,
-            "after RESUME_AFTER, harvester must resume real gathering"
-        );
+        assert_eq!(harvest.field.stock((0, 0)), 9);
+        assert_eq!(harvest.field.stock((10, 0)), 9);
     }
 
     #[test]
@@ -2202,14 +2858,149 @@ mod tests {
     }
 
     #[test]
+    fn automatic_search_compares_entire_deposits_within_the_first_standable_ring() {
+        let mut field = OreField::default();
+        for d in [1, 2, 5] {
+            field.set_map_ore(&[
+                [6 - d, 6, 1, 50], [6 + d, 6, 11, 25], [6, 0, 11, 1000],
+            ]);
+            let best = (6 + d, 6);
+            assert_eq!(field.scan((6, 6), 9, None, |_, _| true), Some(best));
+            assert_eq!(field.scan((6, 6), d as u16, None, |_, _| true), None);
+            assert_eq!(field.scan((6, 6), 6, Some(best), |_, _| true), Some((6 - d, 6)));
+            assert_eq!(field.scan((6, 6), 9, None, |_, y| y == 0), Some((6, 0)));
+        }
+        field.set_map_ore(&[[6, 6, 0, 1], [5, 6, 1, 25]]);
+        assert_eq!(field.scan((6, 6), 0, None, |_, _| false), Some((6, 6)));
+        assert_eq!(field.scan((6, 6), 1, Some((6, 6)), |_, _| true), None);
+    }
+
+    #[test]
+    fn equal_value_ring_uses_first_edge_visit_including_corners() {
+        for r in 1..=5 {
+            let mut order = Vec::new();
+            for offset in -r..=r {
+                for pos in [(offset, -r), (offset, r), (-r, offset), (r, offset)] {
+                    if !order.contains(&pos) {
+                        order.push(pos);
+                    }
+                }
+            }
+            let mut field = OreField::default();
+            for &pos in &order {
+                field.ore.insert(pos, 3);
+            }
+            for pos in order {
+                assert_eq!(field.scan((0, 0), 6, None, |_, _| true), Some(pos));
+                field.ore.remove(&pos);
+            }
+        }
+    }
+
+    #[test]
+    fn placed_harvest_dispatches_before_drive_but_never_replaces_a_player_target() {
+        let mut rules = map_ore_rules("8");
+        rules.general.mineral.long_scan = 6;
+        let meta = HashMap::from([meta_entry(1, "HARV")]);
+        for (distance, manual, expected) in [(5, false, Some((6, 2))), (6, false, None), (5, true, Some((9, 3)))] {
+            let mut b = open_battle(vec![Unit {
+                id: 1, side: SIDE_PLAYER, x: 1, y: 2, hp: 100, kind: KIND_TANK,
+            }]);
+            b.set_campaign(true);
+            let mut h = Harvest::default();
+            h.set_map_ore(&[[1 + distance, 2, 1, 25], [9, 3, 1, 50]]);
+            h.bind_player_miners(&mut b, &rules, &meta, &[]);
+            h.start_harvesting(&mut b, &rules, &meta, &[1]);
+            if manual {
+                h.gather_at(&mut b, &[1], 9, 3, 0);
+            }
+            h.dispatch_harvest_routes(&mut b, &rules, &meta);
+            assert_eq!(h.miners[&1].target_ore, expected);
+            if !manual {
+                assert_eq!(b.order_idle(1), expected.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn redirected_cutter_rescans_near_the_contested_patch_after_settling() {
+        let mut rules = map_ore_rules("8");
+        rules.general.mineral.short_scan = 2;
+        let meta = HashMap::from([meta_entry(1, "HARV")]);
+        for (depleted, cancel) in [(false, false), (true, false), (true, true)] {
+            let mut b = open_battle(vec![
+                Unit { id: 1, side: SIDE_PLAYER, x: 6, y: 4, hp: 100, kind: KIND_TANK },
+            ]);
+            b.set_campaign(true);
+            let mut h = Harvest::default();
+            h.set_map_ore(&[[1, 4, 11, 25], [7, 4, 1, 50], [5, 5, 1, 25]]);
+            h.bind_player_miners(&mut b, &rules, &meta, &[]);
+            let m = h.miners.get_mut(&1).unwrap();
+            m.phase = Phase::Harvesting;
+            m.clock = WorkClock::Cutting(17);
+            m.last_ore = Some((1, 4));
+            m.add_portion(ResourceKind::Ore, 25);
+            // The second vehicle takes the cell after admission.
+            h.gather_at(&mut b, &[1], 7, 4, 0);
+            let other = Unit { id: 2, side: SIDE_PLAYER, x: 7, y: 4, hp: 100, kind: KIND_TANK };
+            assert!(b.reinforce_exact(other, rera21_sim::battle::MOBILITY_LAND));
+            assert_eq!(h.miners[&1].clock, WorkClock::Cutting(17));
+            assert_eq!(h.miners[&1].last_ore, None);
+            if depleted {
+                h.field.ore.remove(&(7, 4));
+                h.field.map_prices.remove(&(7, 4));
+            }
+            h.tick(&mut b, &rules, &meta);
+            assert_eq!(h.miners[&1].phase, Phase::RescanOre);
+            assert!(h.order_target(1).is_none());
+            if cancel {
+                h.stop(&mut b, &[1], rules.general.guard_ground_ticks);
+            }
+            h.dispatch_harvest_routes(&mut b, &rules, &meta);
+            assert_eq!(h.miners[&1].target_ore, (!cancel).then_some((5, 5)));
+            assert_eq!(h.miners[&1].cargo, 25);
+            assert!(h.presentation(1, 1).unwrap().gathering.is_none());
+        }
+    }
+
+    #[test]
+    fn partial_load_returns_on_the_next_visit_when_only_distant_stock_remains() {
+        let rules = map_ore_rules("8");
+        let meta = HashMap::from([meta_entry(1, "HARV"), meta_entry(2, "GAREFN")]);
+        let mut b = open_battle(vec![
+            Unit { id: 1, side: SIDE_PLAYER, x: 3, y: 6, hp: 100, kind: KIND_TANK },
+            Unit { id: 2, side: SIDE_PLAYER, x: 1, y: 1, hp: 100, kind: KIND_BASE },
+        ]);
+        b.set_campaign(true);
+        let mut h = Harvest::default();
+        h.set_map_ore(&[[3, 6, 1, 50], [9, 6, 11, 25]]);
+        h.bind_player_miners(&mut b, &rules, &meta, &[]);
+        for _ in 1..=39 {
+            h.dispatch_harvest_routes(&mut b, &rules, &meta);
+            b.tick();
+            h.visit_missions(&mut b, &rules, &meta);
+            h.tick(&mut b, &rules, &meta);
+        }
+        assert_eq!(h.miners[&1].clock, WorkClock::LeavingPatch(40));
+        assert_eq!(h.miners[&1].loads, 1);
+        assert_eq!(h.miners[&1].target_ore, None);
+        b.tick();
+        h.visit_missions(&mut b, &rules, &meta);
+        assert!(matches!(h.miners[&1].clock, WorkClock::Returning(due) if due > 40));
+        h.tick(&mut b, &rules, &meta);
+        assert!(h.miners[&1].prefer_return);
+        assert_eq!(h.miners[&1].target_ore, None);
+    }
+
+    #[test]
     fn pick_ore_is_deterministic_for_equal_distance() {
-        let b = open_battle(vec![]);
+        let mut b = open_battle(vec![]);
         let h = Harvest::new(&[[5, 0, 1], [0, 5, 1], [3, 4, 1]]);
         // From origin, (3,4) and (5,0)/(0,5) — chebyshev 4 vs 5; prefer (3,4).
-        assert_eq!(h.pick_ore(&b, 0, 0, None), Some((3, 4)));
-        // Equal dist (5,0) vs (0,5): lower x wins.
+        assert_eq!(h.pick_ore(&mut b, 1, (0, 0), 6, None), Some((3, 4)));
+        // At offset zero the lower edge precedes the right edge.
         let h2 = Harvest::new(&[[5, 0, 1], [0, 5, 1]]);
-        assert_eq!(h2.pick_ore(&b, 0, 0, None), Some((0, 5)));
+        assert_eq!(h2.pick_ore(&mut b, 1, (0, 0), 6, None), Some((0, 5)));
     }
 
     /// Release repro: miner at (27,3) must not lock onto ore under GAREFN pad
@@ -2990,7 +3781,7 @@ mod tests {
             Unit {
                 id: 1,
                 side: SIDE_PLAYER,
-                x: 10,
+                x: 8,
                 y: 3,
                 hp: 100,
                 kind: KIND_TANK,
@@ -3019,14 +3810,14 @@ mod tests {
 
         let dock = docking_tile(2, 2, 4, 3);
         assert_eq!(dock, (5, 3));
-        let dist = chebyshev(10, 3, dock.0, dock.1);
-        assert_eq!(dist, 5, "precondition: exactly max_recall");
+        assert!(b.refinery_in_range(1, 2, 5));
+        assert!(!b.refinery_in_range(1, 2, 4));
 
         // Occupied landing cell → recall fails; miner stays put this frame.
         let mut harvest = Harvest::new(&[]);
         harvest.miners.insert(1, {
             let mut m = Miner::new(
-                10,
+                8,
                 3,
                 0,
                 SIDE_PLAYER,
@@ -3044,14 +3835,14 @@ mod tests {
         });
         harvest.tick(&mut b, &rules, &meta);
         let pos = b.units().iter().find(|u| u.id == 1).map(|u| (u.x, u.y));
-        assert_eq!(pos, Some((10, 3)), "occupied land keeps normal drive path");
+        assert_eq!(pos, Some((8, 3)), "occupied land keeps normal drive path");
 
         // Free landing: rebuild without the blocker at (6,3).
         let mut b2 = open_battle(vec![
             Unit {
                 id: 1,
                 side: SIDE_PLAYER,
-                x: 10,
+                x: 8,
                 y: 3,
                 hp: 100,
                 kind: KIND_TANK,
@@ -3785,7 +4576,438 @@ mod tests {
         assert!(!harvest.miners.contains_key(&99), "missing id reaped");
     }
 
-    /// Map ore: data=3 / price=20 → frames 2,1,0,gone at real +16 gaps; cargo 60.
+    #[test]
+    fn harvest_search_visit_is_idempotent_and_waits_after_arrival() {
+        let rules = map_ore_rules("8");
+        let mut meta = HashMap::new();
+        insert_meta(&mut meta, 1, "HARV");
+        let mut b = open_battle(vec![Unit {
+            id: 1, side: SIDE_PLAYER, x: 3, y: 4, hp: 100, kind: KIND_TANK,
+        }]);
+        b.set_campaign(true);
+        let mut h = Harvest::new(&[]);
+        h.set_map_ore(&[[4, 4, 3, 20]]);
+        h.bind_player_miners(&mut b, &rules, &meta, &[]);
+        h.gather_at(&mut b, &[1], 4, 4, 0);
+        let departing = MinerStep { id: 1, tick: 1, side: SIDE_PLAYER, pos: (3, 4) };
+        h.visit_harvest(&mut b, &rules, departing);
+        let WorkClock::Search(due) = h.miners[&1].clock else { panic!("missing visit") };
+        let base = rules.general.harvest_ticks + 1;
+        assert!((base..=base + 2).contains(&due));
+        assert!(h.order_target(1).is_some());
+        let waiting = MinerStep { tick: due - 1, pos: (4, 4), ..departing };
+        h.visit_harvest(&mut b, &rules, waiting);
+        assert!(!h.drive_to_ore(&mut b, &rules, waiting));
+        assert_eq!(h.miners[&1].clock, WorkClock::Search(due));
+        assert_eq!(h.miners[&1].phase, Phase::AtOre);
+        assert_eq!(h.miners[&1].target_ore, Some(waiting.pos));
+        assert!(h.order_target(1).is_none());
+        assert!(h.presentation(1, waiting.tick).unwrap().gathering.is_none());
+        let ready = MinerStep { tick: due, ..waiting };
+        assert!(h.drive_to_ore(&mut b, &rules, ready));
+        assert_eq!(h.miners[&1].clock, WorkClock::Cutting(due + cut_period(2)));
+        assert_eq!(h.presentation(1, due).unwrap().gathering, Some(0));
+    }
+
+    #[test]
+    fn a_search_due_on_the_arrival_stride_still_observes_the_drive() {
+        let rules = map_ore_rules("8");
+        let mut meta = HashMap::new();
+        insert_meta(&mut meta, 1, "HARV");
+        let mut b = open_battle(vec![Unit {
+            id: 1, side: SIDE_PLAYER, x: 3, y: 4, hp: 100, kind: KIND_TANK,
+        }]);
+        b.set_campaign(true);
+        assert!(b.configure_motion(1, 8));
+        let mut h = Harvest::new(&[]);
+        h.set_map_ore(&[[4, 4, 3, 20]]);
+        h.bind_player_miners(&mut b, &rules, &meta, &[]);
+        b.move_to(&[1], 4, 4);
+        h.gather_at(&mut b, &[1], 4, 4, 0);
+        b.tick();
+        assert!(b.worker_in_transit(1));
+        // Put the deadline exactly on the step that reaches the cell center.
+        for _ in 0..=b.stride_ticks(1) {
+            h.miners.get_mut(&1).unwrap().clock = WorkClock::Search(b.tick_count() + 1);
+            h.dispatch_harvest_routes(&mut b, &rules, &meta);
+            b.tick();
+            if !b.worker_in_transit(1) {
+                break;
+            }
+        }
+        assert!(!b.worker_in_transit(1));
+        h.visit_missions(&mut b, &rules, &meta);
+        let step = MinerStep { id: 1, tick: b.tick_count(), side: SIDE_PLAYER, pos: (4, 4) };
+        assert!(!h.drive_to_ore(&mut b, &rules, step));
+        assert!(matches!(h.miners[&1].clock,
+            WorkClock::Search(due) if due >= step.tick + rules.general.harvest_ticks));
+        assert_eq!(h.miners[&1].phase, Phase::AtOre);
+    }
+
+    #[test]
+    fn cutter_starts_at_two_ticks_per_stage_then_uses_the_configured_rate() {
+        let mut rules = map_ore_rules("8");
+        rules.general.harvester_load_rate = 3;
+        let mut meta = HashMap::new();
+        insert_meta(&mut meta, 1, "HARV");
+        let mut b = open_battle(vec![Unit {
+            id: 1, side: SIDE_PLAYER, x: 4, y: 4, hp: 100, kind: KIND_TANK,
+        }]);
+        b.set_campaign(true);
+        let mut h = Harvest::new(&[]);
+        h.set_map_ore(&[[4, 4, 3, 20]]);
+        for tick in 0..=47 {
+            h.tick(&mut b, &rules, &meta);
+            let expected = match tick { 0..=18 => 0, 19..=46 => 20, _ => 40 };
+            assert_eq!(h.miners[&1].cargo, expected, "tick {tick}");
+            b.tick();
+        }
+    }
+
+    #[test]
+    fn automatic_contact_uses_the_worker_type_and_stages_before_movement() {
+        for (kind, normal, chrono, stage) in [
+            ("CMIN", 1, "5", false),
+            ("CMIN", 30, "4", true),
+            ("HARV", 4, "30", true),
+            ("HARV", 5, "1", false),
+        ] {
+            let mut rules = profile_rules(chrono);
+            rules.harvester_too_far = normal;
+            let mut meta = HashMap::new();
+            insert_meta(&mut meta, 1, kind);
+            insert_meta(&mut meta, 2, "GAREFN");
+            // Distance to the centre is sqrt(4^2 + 0.5^2) cells. The berth
+            // and the vehicle differ by only four cells along the longer axis.
+            let mut b = open_battle(vec![
+                Unit { id: 1, side: SIDE_PLAYER, x: 4, y: 7, hp: 100, kind: KIND_TANK },
+                Unit { id: 2, side: SIDE_PLAYER, x: 2, y: 2, hp: 800, kind: KIND_BASE },
+            ]);
+            b.set_campaign(true);
+            assert!(b.reserve_structure(2, 4, 3));
+            assert!(b.set_refinery_dock(2));
+            let mut h = Harvest::new(&[]);
+            h.prepare(&mut b, &rules, &meta, Pass::Player);
+            let m = h.miners.get_mut(&1).unwrap();
+            m.add_portion(ResourceKind::Ore, 25);
+            m.clock = WorkClock::Cutting(0);
+            m.finish_cut(0);
+            h.dispatch_harvest_routes(&mut b, &rules, &meta);
+            assert_eq!(b.worker_move_active(1, false), stage);
+            assert!(h.docks.holders.is_empty());
+            b.tick();
+            h.visit_missions(&mut b, &rules, &meta);
+            let clock = h.miners[&1].clock;
+            if stage {
+                assert!(matches!(clock, WorkClock::SeekingBerth(due) if due > 1));
+                h.interrupt_ordered(&[1], b.tick_count());
+                assert_eq!(h.miners[&1].phase, Phase::Interrupted);
+                assert_eq!(h.miners[&1].target_ref, None);
+            } else {
+                assert!(matches!(clock, WorkClock::Returning(due) if due > 1));
+            }
+        }
+    }
+
+    #[test]
+    fn truck_starts_enter_before_drive_and_uses_one_mission_timer() {
+        let mut rules = profile_rules("1");
+        rules.harvester_too_far = 5;
+        let mut meta = HashMap::new();
+        insert_meta(&mut meta, 1, "HARV");
+        insert_meta(&mut meta, 2, "GAREFN");
+        let mut b = open_battle(vec![
+            Unit { id: 1, side: SIDE_PLAYER, x: 4, y: 7, hp: 100, kind: KIND_TANK },
+            Unit { id: 2, side: SIDE_PLAYER, x: 2, y: 2, hp: 800, kind: KIND_BASE },
+        ]);
+        b.set_campaign(true);
+        assert!(b.reserve_structure(2, 4, 3));
+        assert!(b.set_refinery_dock(2));
+        let mut h = Harvest::new(&[]);
+        h.prepare(&mut b, &rules, &meta, Pass::Player);
+        let m = h.miners.get_mut(&1).unwrap();
+        m.add_portion(ResourceKind::Ore, 25);
+        m.finish_cut(0);
+        m.clock = WorkClock::Returning(2);
+        h.dispatch_harvest_routes(&mut b, &rules, &meta);
+        assert!(!b.worker_move_active(1, false));
+        b.tick();
+        h.visit_missions(&mut b, &rules, &meta);
+        assert!(h.docks.try_reserve((2, 2), 9));
+        h.dispatch_harvest_routes(&mut b, &rules, &meta);
+        assert!(!b.worker_move_active(1, false));
+        assert_eq!(h.miners[&1].clock, WorkClock::Returning(2));
+        h.docks.release_for(9);
+        h.dispatch_harvest_routes(&mut b, &rules, &meta);
+        assert_eq!(h.miners[&1].phase, Phase::MovingToRefinery);
+        assert_eq!(h.miners[&1].clock, WorkClock::Entering(2));
+        assert_eq!(h.docks.holders.get(&(2, 2)), Some(&1));
+        assert!(b.worker_move_active(1, false));
+        b.tick();
+        h.visit_missions(&mut b, &rules, &meta);
+        let clock = h.miners[&1].clock;
+        assert!(matches!(clock, WorkClock::Entering(due)
+            if due >= 2 + rules.general.enter_ticks && due <= 4 + rules.general.enter_ticks));
+        h.visit_missions(&mut b, &rules, &meta);
+        h.tick_miner(&mut b, &rules, &meta, 1, 2);
+        assert_eq!(h.miners[&1].clock, clock);
+        h.interrupt_ordered(&[1], 2);
+        assert_eq!(h.miners[&1].phase, Phase::Interrupted);
+        assert!(h.docks.holders.is_empty());
+    }
+
+    #[test]
+    fn automatic_recall_visits_enter_once_before_the_economy_pass() {
+        let rules = profile_rules("12");
+        let mut meta = HashMap::new();
+        insert_meta(&mut meta, 1, "CMIN");
+        insert_meta(&mut meta, 2, "GAREFN");
+        let mut b = open_battle(vec![
+            Unit { id: 1, side: SIDE_PLAYER, x: 8, y: 3, hp: 100, kind: KIND_TANK },
+            Unit { id: 2, side: SIDE_PLAYER, x: 2, y: 2, hp: 800, kind: KIND_BASE },
+        ]);
+        b.set_campaign(true);
+        assert!(b.reserve_structure(2, 4, 3));
+        assert!(b.set_refinery_dock(2));
+        let mut h = Harvest::new(&[]);
+        h.prepare(&mut b, &rules, &meta, Pass::Player);
+        let m = h.miners.get_mut(&1).unwrap();
+        m.add_portion(ResourceKind::Ore, 25);
+        m.finish_cut(0);
+        m.clock = WorkClock::Returning(1);
+        h.visit_missions(&mut b, &rules, &meta);
+        assert_eq!(h.miners[&1].clock, WorkClock::Returning(1));
+        b.tick();
+        assert!(h.docks.try_reserve((2, 2), 9));
+        h.visit_missions(&mut b, &rules, &meta);
+        assert_eq!(h.miners[&1].clock, WorkClock::Returning(1));
+        h.docks.release_for(9);
+        h.visit_missions(&mut b, &rules, &meta);
+        let WorkClock::EnterVisit { started: 1, due, finishing: false } = h.miners[&1].clock
+            else { panic!("available dock must start Enter before house decisions") };
+        assert!(h.docks.held_by_other((2, 2), 9));
+        assert_eq!((b.units()[0].x, b.units()[0].y), (8, 3));
+        h.tick(&mut b, &rules, &meta);
+        assert_eq!((b.units()[0].x, b.units()[0].y), (5, 3));
+        assert_eq!(h.miners[&1].clock, WorkClock::Entering(due));
+        assert_eq!(h.miners[&1].cargo, 25);
+    }
+
+    #[test]
+    fn explicit_recall_observes_the_end_of_an_existing_stride_before_entering() {
+        let rules = profile_rules("12");
+        let mut meta = HashMap::new();
+        insert_meta(&mut meta, 1, "CMIN");
+        insert_meta(&mut meta, 2, "GAREFN");
+        for moving in [false, true] {
+            let mut b = open_battle(vec![
+                Unit { id: 1, side: SIDE_PLAYER, x: 8, y: 3, hp: 100, kind: KIND_TANK },
+                Unit { id: 2, side: SIDE_PLAYER, x: 2, y: 2, hp: 800, kind: KIND_BASE },
+            ]);
+            b.set_campaign(true);
+            let mut spec = crate::battle::techno_to_spec(rules.get("CMIN").unwrap());
+            spec.speed = 7;
+            assert!(b.configure(1, spec));
+            assert!(b.configure_motion(1, 65));
+            assert!(b.configure_locomotor(1, rera21_sim::battle::LocomotorKind::Drive));
+            assert!(b.configure_drive_accel(1, false, 30));
+            assert!(b.reserve_structure(2, 4, 3));
+            assert!(b.set_refinery_dock(2));
+            let mut h = Harvest::new(&[]);
+            h.bind_player_miners(&mut b, &rules, &meta, &[]);
+            if moving {
+                b.move_to(&[1], 9, 3);
+                b.tick();
+                assert!(b.worker_in_transit(1));
+            }
+            let issued = b.tick_count();
+            h.dock_at(&mut b, &rules, &meta, &[(1, 2)], issued);
+            for _ in 0..=b.stride_ticks(1) {
+                if !b.worker_in_transit(1) {
+                    break;
+                }
+                b.tick();
+                h.visit_missions(&mut b, &rules, &meta);
+                assert!(matches!(h.miners[&1].clock,
+                    WorkClock::EnterVisit { started, due, finishing: true }
+                    if started == b.tick_count() && due > started));
+                h.tick(&mut b, &rules, &meta);
+                assert_eq!((b.units()[0].x, b.units()[0].y), (9, 3));
+                assert_eq!(h.miners[&1].phase, Phase::MovingToRefinery);
+            }
+            assert!(!b.worker_in_transit(1));
+            b.tick();
+            h.tick(&mut b, &rules, &meta);
+            assert_eq!((b.units()[0].x, b.units()[0].y), (5, 3));
+            assert!(matches!(h.miners[&1].clock, WorkClock::Entering(_)));
+        }
+    }
+
+    #[test]
+    fn empty_return_visits_precede_settlement_and_can_be_cancelled() {
+        let mut rules = profile_rules("12");
+        rules.general.enter_ticks = 4;
+        rules.general.unload_ticks = 7;
+        rules.general.harvester_dump_ticks = 3;
+        rules.general.harvest_ticks = 11;
+        let mut meta = HashMap::new();
+        insert_meta(&mut meta, 1, "CMIN");
+        insert_meta(&mut meta, 2, "GAREFN");
+        for cancel in [false, true] {
+            let mut b = open_battle(vec![
+                Unit { id: 1, side: SIDE_PLAYER, x: 8, y: 3, hp: 100, kind: KIND_TANK },
+                Unit { id: 2, side: SIDE_PLAYER, x: 2, y: 2, hp: 800, kind: KIND_BASE },
+            ]);
+            b.set_campaign(true);
+            assert!(b.configure_body_turn(1, 225));
+            assert!(b.seed_body_yaw(1, 64));
+            assert!(b.reserve_structure(2, 4, 3));
+            assert!(b.set_refinery_dock(2));
+            let mut h = Harvest::new(&[]);
+            h.bind_player_miners(&mut b, &rules, &meta, &[]);
+            h.dock_at(&mut b, &rules, &meta, &[(1, 2)], 0);
+            let credits = b.credits();
+            let advance = |h: &mut Harvest, b: &mut Battle| {
+                b.tick();
+                h.visit_missions(b, &rules, &meta);
+                let clock = h.miners[&1].clock;
+                h.tick(b, &rules, &meta);
+                assert_eq!(b.credits(), credits);
+                clock
+            };
+            let WorkClock::EnterVisit { due, finishing: false, .. } = advance(&mut h, &mut b)
+                else { panic!("recall must open Enter") };
+            assert_eq!(h.miners[&1].clock, WorkClock::Entering(due));
+            for _ in 2..due {
+                assert_eq!(advance(&mut h, &mut b), WorkClock::Entering(due));
+            }
+            assert!(matches!(advance(&mut h, &mut b),
+                WorkClock::EnterVisit { started, .. } if started == due));
+            assert_eq!(h.miners[&1].clock, WorkClock::StartUnload(due + 1));
+            if cancel {
+                h.interrupt(&[1], b.tick_count());
+                assert_eq!(advance(&mut h, &mut b), WorkClock::Ready);
+                assert_eq!(h.miners[&1].phase, Phase::Interrupted);
+                assert!(h.docks.forced_pad(1).is_none());
+                continue;
+            }
+            let WorkClock::Dumping(end) = advance(&mut h, &mut b)
+                else { panic!("Unload begins one turn after Enter") };
+            assert!((7..=9).contains(&(end - b.tick_count())));
+            while b.tick_count() < end {
+                assert_eq!(advance(&mut h, &mut b), WorkClock::Dumping(end));
+            }
+            assert_eq!(h.miners[&1].phase, Phase::Unloading);
+            b.tick();
+            h.visit_missions(&mut b, &rules, &meta);
+            let WorkClock::Restart(next) = h.miners[&1].clock
+                else { panic!("empty stage must schedule Harvest") };
+            assert!((11..=13).contains(&(next - b.tick_count())));
+            assert!(h.docks.forced_pad(1).is_some());
+            h.tick(&mut b, &rules, &meta);
+            assert!(h.docks.forced_pad(1).is_none());
+            assert_eq!(h.miners[&1].phase, Phase::Idle);
+            assert_eq!(h.miners[&1].clock, WorkClock::Restart(next));
+        }
+    }
+
+    #[test]
+    fn recalled_worker_turns_on_enter_and_waits_for_the_next_alignment_check() {
+        let mut rules = profile_rules("12");
+        rules.general.enter_ticks = 15;
+        let mut meta = HashMap::new();
+        insert_meta(&mut meta, 1, "CMIN");
+        insert_meta(&mut meta, 2, "GAREFN");
+        for (heading, aligned) in [(32, false), (64, true)] {
+            let mut b = open_battle(vec![
+                Unit { id: 1, side: SIDE_PLAYER, x: 8, y: 3, hp: 100, kind: KIND_TANK },
+                Unit { id: 2, side: SIDE_PLAYER, x: 2, y: 2, hp: 800, kind: KIND_BASE },
+            ]);
+            b.set_campaign(true);
+            b.set_worker(1, true);
+            assert!(b.configure_body_turn(1, 225));
+            assert!(b.seed_body_yaw(1, heading));
+            let initial = b.body_yaw32(1);
+            assert!(b.reserve_structure(2, 4, 3));
+            assert!(b.set_refinery_dock(2));
+            let mut h = Harvest::new(&[]);
+            let mut m = Miner::new(8, 3, 0, SIDE_PLAYER, rules.miner_profile("CMIN"));
+            m.add_portion(ResourceKind::Gem, 50);
+            m.phase = Phase::MovingToRefinery;
+            m.target_ref = Some((2, 2));
+            h.miners.insert(1, m);
+            h.tick(&mut b, &rules, &meta);
+            let WorkClock::Entering(first) = h.miners[&1].clock else {
+                panic!("recall must schedule Enter");
+            };
+            for _ in 1..first {
+                b.tick();
+                h.tick(&mut b, &rules, &meta);
+                assert_eq!(b.body_yaw32(1), initial);
+                assert!(b.body_turn_idle(1));
+                assert_eq!(h.miners[&1].phase, Phase::Docking);
+            }
+            b.tick();
+            h.tick(&mut b, &rules, &meta);
+            if !aligned {
+                let WorkClock::Entering(next) = h.miners[&1].clock else {
+                    panic!("turn must keep the berth reserved");
+                };
+                assert!(next > first);
+                assert!(!b.body_turn_idle(1));
+                for _ in first..next {
+                    assert_eq!(h.miners[&1].phase, Phase::Docking);
+                    b.tick();
+                    h.tick(&mut b, &rules, &meta);
+                }
+            }
+            assert_eq!(h.miners[&1].phase, Phase::Unloading);
+        }
+    }
+
+    #[test]
+    fn berth_settles_on_the_dump_stage_and_releases_after_the_empty_stage() {
+        let mut rules = profile_rules("12");
+        rules.general.harvester_dump_ticks = 22;
+        let mut meta = HashMap::new();
+        insert_meta(&mut meta, 1, "CMIN");
+        insert_meta(&mut meta, 2, "GAREFN");
+        let mut b = open_battle(vec![
+            Unit { id: 1, side: SIDE_PLAYER, x: 8, y: 3, hp: 100, kind: KIND_TANK },
+            Unit { id: 2, side: SIDE_PLAYER, x: 2, y: 2, hp: 800, kind: KIND_BASE },
+        ]);
+        b.set_campaign(true);
+        assert!(b.reserve_structure(2, 4, 3));
+        assert!(b.set_refinery_dock(2));
+        let before = b.credits();
+        let mut h = Harvest::new(&[]);
+        let mut m = Miner::new(8, 3, 0, SIDE_PLAYER, rules.miner_profile("CMIN"));
+        m.add_portion(ResourceKind::Gem, 50);
+        m.phase = Phase::MovingToRefinery;
+        m.target_ref = Some((2, 2));
+        h.miners.insert(1, m);
+        let mut start = None;
+        let mut paid = None;
+        let mut released = None;
+        for tick in 0..300 {
+            h.tick(&mut b, &rules, &meta);
+            if h.miners[&1].phase == Phase::Unloading {
+                start.get_or_insert(tick);
+            } else if start.is_some() {
+                released = Some(tick);
+                break;
+            }
+            if b.credits() > before {
+                paid.get_or_insert(tick);
+                assert_eq!(b.credits(), before + 50);
+            }
+            b.tick();
+        }
+        assert_eq!(paid.unwrap() - start.unwrap(), 24);
+        assert_eq!(released.unwrap() - paid.unwrap(), 23);
+        assert!(matches!(h.miners[&1].clock, WorkClock::Restart(_)));
+    }
+
     #[test]
     fn map_ore_data3_frames_and_cargo_sixty() {
         let rules = map_ore_rules("4");
@@ -3847,11 +5069,11 @@ mod tests {
         }
 
         assert_eq!(frames, vec![Some(2), Some(1), Some(0), None]);
-        assert_eq!(gather_at.len(), 4);
+        assert_eq!(gather_at, [19, 38, 57, 76]);
         for w in gather_at.windows(2) {
             assert_eq!(
                 w[1].saturating_sub(w[0]),
-                MAP_GATHER_GAP,
+                cut_period(2),
                 "gather ticks {gather_at:?}"
             );
         }
@@ -3893,6 +5115,12 @@ mod tests {
         harvest.set_map_ore(&[[4, 4, 0, 20]]);
         assert_eq!(harvest.field.ore.get(&(4, 4)).copied(), Some(1));
 
+        for _ in 0..19 {
+            harvest.tick(&mut b, &rules, &meta);
+            assert_eq!(harvest.miners[&1].cargo, 0, "cut still in progress");
+            assert!(harvest.field.dirty.is_empty());
+            b.tick();
+        }
         harvest.tick(&mut b, &rules, &meta);
         let mut updates = Vec::new();
         harvest.drain_ore_updates(|x, y, frame| updates.push((x, y, frame)));
@@ -3973,13 +5201,19 @@ mod tests {
         let mut harvest = Harvest::new(&[]);
         harvest.set_map_ore(&[[2, 2, 1, 10], [6, 6, 1, 10]]);
 
+        for _ in 0..19 {
+            harvest.tick(&mut b, &rules, &meta);
+            assert_eq!(harvest.miners[&1].cargo, 0, "cut still in progress");
+            assert!(harvest.field.dirty.is_empty());
+            b.tick();
+        }
         harvest.tick(&mut b, &rules, &meta);
         let mut first = Vec::new();
         harvest.drain_ore_updates(|x, y, frame| first.push((x, y, frame)));
         assert_eq!(first, vec![(2, 2, Some(0))]);
         let first_tick = b.tick_count();
 
-        // Real +16 wait: second shovel on same pad clears it.
+        // A new complete cutting cycle clears the exhausted overlay.
         let mut second = Vec::new();
         let mut guard = 0u32;
         while second.is_empty() && guard < 64 {
@@ -3989,7 +5223,7 @@ mod tests {
             harvest.drain_ore_updates(|x, y, frame| second.push((x, y, frame)));
         }
         assert_eq!(second, vec![(2, 2, None)]);
-        assert_eq!(b.tick_count().saturating_sub(first_tick), MAP_GATHER_GAP);
+        assert_eq!(b.tick_count().saturating_sub(first_tick), cut_period(2));
 
         // Empty drain after publish.
         let mut third = 0;
@@ -4046,15 +5280,19 @@ mod tests {
         let mut harvest = Harvest::new(&[]);
         harvest.set_map_ore(&[[5, 5, 3, 20]]);
 
+        let mut income = [0u32; 256];
+        for _ in 0..19 {
+            harvest.tick(&mut b, &rules, &meta);
+            harvest.tick_opponents(&mut b, &rules, &meta, &mut income);
+            assert_eq!(harvest.miners[&10].cargo, 0);
+            assert_eq!(harvest.miners[&1].cargo, 0, "cut still in progress");
+            assert!(harvest.field.dirty.is_empty());
+            b.tick();
+        }
         harvest.tick(&mut b, &rules, &meta);
         assert_eq!(harvest.field.ore.get(&(5, 5)).copied(), Some(3));
         assert_eq!(harvest.miners.get(&1).map(|m| m.cargo), Some(20));
 
-        let mut income = [0u32; 256];
-        if let Some(miner) = harvest.miners.get_mut(&10) {
-            miner.last_gather_tick = None;
-            miner.phase = Phase::Harvesting;
-        }
         harvest.tick_opponents(&mut b, &rules, &meta, &mut income);
         assert_eq!(harvest.field.ore.get(&(5, 5)).copied(), Some(2));
         assert_eq!(harvest.miners.get(&10).map(|m| m.cargo), Some(20));
@@ -4093,6 +5331,12 @@ mod tests {
         let mut harvest = Harvest::new(&[]);
         harvest.set_map_ore(&[[8, 8, 2, 25]]);
 
+        for _ in 0..19 {
+            harvest.tick(&mut b, &rules, &meta);
+            assert_eq!(harvest.miners[&1].cargo, 0, "cut still in progress");
+            assert!(harvest.field.dirty.is_empty());
+            b.tick();
+        }
         harvest.tick(&mut b, &rules, &meta);
         assert_eq!(b.credits(), before);
         assert_eq!(harvest.miners.get(&1).map(|m| m.cargo), Some(25));
@@ -4103,7 +5347,7 @@ mod tests {
         assert_eq!(b.credits(), before);
         assert_eq!(harvest.miners.get(&1).map(|m| m.cargo), Some(25));
 
-        for _ in 0..(MAP_GATHER_GAP.saturating_sub(1)) {
+        for _ in 0..(cut_period(2).saturating_sub(1)) {
             b.tick();
             harvest.tick(&mut b, &rules, &meta);
             assert_eq!(
@@ -4115,7 +5359,7 @@ mod tests {
         }
         b.tick();
         harvest.tick(&mut b, &rules, &meta);
-        assert_eq!(b.tick_count().saturating_sub(first_tick), MAP_GATHER_GAP);
+        assert_eq!(b.tick_count().saturating_sub(first_tick), cut_period(2));
         assert_eq!(b.credits(), before);
         assert_eq!(harvest.miners.get(&1).map(|m| m.cargo), Some(50));
     }
@@ -5564,7 +6808,7 @@ mod tests {
             m.loads = 1;
             m.ore_loads = 1;
         }
-        harvest.dock_at(&mut b, &rules, &meta, &[1], 2, 5);
+        harvest.dock_at(&mut b, &rules, &meta, &[(1, 2)], 5);
         assert_eq!(harvest.docks.forced_pad(1), Some((0, 0)));
         assert_eq!(
             harvest.miners.get(&1).map(|m| m.phase),

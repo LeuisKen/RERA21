@@ -3,7 +3,7 @@
 use super::{
     Art, CachedSprite, Image, Ini, Library, Shp, ShpAnchor, SpritePose, TypeKind, VoxelPass,
     blit_frame_indices, facing8_to_rad, flag_no, flag_yes, load_vxl_vehicle_kit,
-    rasterize_voxel_parts, sequence_frame, shp_sprite_offset, team_rgb, vehicle_shp_facing,
+    rasterize_voxel_parts, sequence_frame, shp_sprite_offset, vehicle_shp_facing,
     voxel_display_yaw, yaw32_to_rad,
 };
 use std::fmt::Write as _;
@@ -135,17 +135,17 @@ impl Art {
             && let Some(frame) = clip.frame(deployed, elapsed)
         {
             self.key_buf.clear();
-            let _ = write!(self.key_buf, "{tid}|landing|{}|{frame}", pose.side);
+            let _ = write!(self.key_buf, "{tid}|landing|{}|{frame}", pose.owner.sprite_key());
             let attached = elapsed >= clip.handoff(deployed);
             if attached {
                 let _ = write!(self.key_buf, "|{model}|{}|{:?}|{:?}|{}", pose.facing,
                     pose.chassis_yaw32, pose.turret_yaw32, if deployed { 0 } else { pose.frame });
             }
             if !self.cache.contains_key(&self.key_buf) {
-                let team = team_rgb(pose.side, self.player_color, &self.seat_colors, self.neutral_rgb);
+                let team = pose.owner.paint(self);
                 // Deployment SHPs are centered on the map anchor like infantry.
                 if let Some(mut sprite) = self.raster_shp(
-                    lib, &clip.name, frame, clip.shadow, Some(team), ShpAnchor::Infantry,
+                    lib, &clip.name, frame, clip.shadow, team, ShpAnchor::Infantry,
                 ) {
                     if attached {
                         let key = self.key_buf.clone();
@@ -184,13 +184,8 @@ impl Art {
             self.resolve_type(lib, tid, pose.kind)?;
         }
         let kind = &self.types.get(&self.key_buf)?.as_ref()?.kind;
-        let team = team_rgb(
-            pose.side,
-            self.player_color,
-            &self.seat_colors,
-            self.neutral_rgb,
-        );
-        let side = if shadow { 0 } else { pose.side };
+        let team = pose.owner.paint(self);
+        let side = if shadow { 0 } else { pose.owner.sprite_key() };
         let _ = write!(self.key_buf, "|air|{}|{side}", u8::from(shadow));
         let rendered = match kind {
             TypeKind::VehicleVxl {
@@ -237,8 +232,7 @@ impl Art {
                 if !self.cache.contains_key(&self.key_buf) {
                     let plane = rasterize_voxel_parts(
                         &model.parts,
-                        super::VoxelPalette { colors: self.palette.as_ref()?, pages: self.voxel_pages.as_ref() },
-                        team,
+                        super::VoxelPalette { colors: self.house_palettes.get(team.0)?, pages: self.voxel_pages.as_ref() },
                         body,
                         turret,
                         frame,
@@ -318,7 +312,7 @@ impl Art {
         frame: usize,
         shadow_start: usize,
         shadow: bool,
-        team: [u8; 3],
+        team: super::Paint,
         anchor: ShpAnchor,
     ) -> Option<CachedSprite> {
         if self.cache.contains_key(&self.key_buf) || (shadow && shadow_start == 0) {
@@ -332,17 +326,17 @@ impl Art {
                 return Some(infantry_contact_shadow());
             }
             let (w, h) = (shp.width.max(1), shp.height.max(1));
-            let mut pixels = vec![0; w * h * 4];
-            blit_frame_indices(&mut pixels, w, h, &fr, self.palette.as_ref()?, None, true);
+            let mut image = Image::new(w, h, Vec::new());
+            blit_frame_indices(&mut image, &fr, self.palette.as_ref()?, super::FrameKind::Shadow);
             let (ox, oy) = shp_sprite_offset(anchor, w, h);
             Some(CachedSprite {
-                bytes: pixels.len(),
-                image: Image::new(w, h, pixels),
+                bytes: image.storage_bytes(),
+                image,
                 ox,
                 oy,
             })
         } else {
-            self.raster_shp(lib, name, frame, 0, Some(team), anchor)
+            self.raster_shp(lib, name, frame, 0, team, anchor)
         }
     }
 }
@@ -415,9 +409,10 @@ mod tests {
                 } else {
                     KIND_VEHICLE
                 },
-                side: 0,
+                owner: 0.into(),
                 facing: 2,
                 frame: 0,
+                turret_model: 0,
                 turret_yaw32: None,
                 chassis_yaw32: None,
                 panicked: false,

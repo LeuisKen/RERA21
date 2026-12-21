@@ -19,12 +19,22 @@ use alloc::vec::Vec;
 
 use super::super::{
     Battle, KIND_BASE, KIND_INFANTRY, MOBILITY_FLY, MOBILITY_LAND, Order, SIDE_ENEMY, SIDE_PLAYER,
-    chebyshev,
+    Unit, chebyshev,
 };
 use super::warheads::{clear_orders_at, CombatDamage};
 
 /// Erase budget multiplier: `10 * max_hp` (baseline TemporalTrait).
 const TEMPORAL_HP_FACTOR: i32 = 10;
+
+// Parasites retain their live row for damage, credit and release. Their
+// position is absent until they resurface, unlike a flight beyond the map.
+const PARASITE_LIMBO: (i32, i32) = (i32::MIN, i32::MIN);
+
+impl Unit {
+    pub(in crate::battle) fn in_parasite_limbo(&self) -> bool {
+        (self.x, self.y) == PARASITE_LIMBO
+    }
+}
 
 /// Sparse status tables. All lists sorted by primary id where noted.
 #[derive(Default)]
@@ -36,6 +46,9 @@ pub(super) struct Status {
     /// Victims currently warped (erase budget + attacker count).
     temporal_victims: Vec<TemporalVictim>,
     ivan: Vec<IvanCharge>,
+    // Sparse, sorted by detector id. The clock refreshes the whole list together.
+    bomb_detectors: Vec<(u32, u16)>,
+    bomb_refresh: u8,
     delay_kills: Vec<DelayKill>,
     drains: Vec<DrainLink>,
     magnets: Vec<MagnetLink>,
@@ -93,6 +106,7 @@ struct IvanCharge {
     until: u32,
     attacker: u32,
     owner: u8,
+    visible_to_player: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -271,6 +285,23 @@ impl Battle {
         self.ivan_ticks_left(id).is_some()
     }
 
+    /// The overlay and the local disarm cursor share the last detection pass.
+    pub fn visible_ivan_ticks(&self, id: u32) -> Option<u32> {
+        let charges = &self.control.status.ivan;
+        let i = charges.binary_search_by_key(&id, |e| e.target).ok()?;
+        charges[i].visible_to_player.then_some(charges[i].until)
+    }
+
+    pub fn configure_bomb_sight(&mut self, id: u32, cells: u16) {
+        let detectors = &mut self.control.status.bomb_detectors;
+        match detectors.binary_search_by_key(&id, |e| e.0) {
+            Ok(i) if cells == 0 => { detectors.remove(i); }
+            Ok(i) => detectors[i].1 = cells,
+            Err(i) if cells > 0 => detectors.insert(i, (id, cells)),
+            Err(_) => {}
+        }
+    }
+
     /// Remaining fuse ticks on `id`, if a charge is planted.
     pub fn ivan_ticks_left(&self, id: u32) -> Option<u32> {
         self.control
@@ -398,12 +429,9 @@ impl Battle {
         if self.status_invulnerable(host) {
             return false;
         }
-        // Limbo stand-in: park off-grid and drop orders. Full limbo cargo ownership is
-        // a transport cross-card concern; occupancy rebuild follows coordinate change.
         clear_orders_at(self, ai);
         self.agents[ai].ignore_auto = true;
-        self.units[ai].x = i32::MIN;
-        self.units[ai].y = i32::MIN;
+        (self.units[ai].x, self.units[ai].y) = PARASITE_LIMBO;
         self.occ_dirty = true;
         let cooldown = if period == 0 { 0 } else { period };
         match self.control.status.parasites.binary_search_by_key(&host, |e| e.host) {
@@ -658,8 +686,12 @@ impl Battle {
                         until: delay,
                         attacker,
                         owner,
+                        visible_to_player: false,
                     },
                 );
+                // An attachment schedules the second subsequent update for
+                // all charges, including those already on the field.
+                self.control.status.bomb_refresh = 1;
                 true
             }
         }
@@ -786,6 +818,7 @@ impl Battle {
     /// Planted charges on `id` detonate before drop. Charges planted *by* `id`
     /// stay armed (planter death does not disarm); attacker id is cleared to 0.
     pub fn status_forget(&mut self, id: u32) {
+        self.configure_bomb_sight(id, 0);
         self.control.status.berserk.retain(|e| e.id != id);
         self.control.status.parasites.retain(|e| e.host != id && e.parasite != id);
         self.temporal_forget(id);
@@ -1181,9 +1214,43 @@ impl Battle {
         }
     }
 
+    pub(in crate::battle) fn object_center_256(&self, ui: usize) -> [i32; 3] {
+        let (mut pos, _) = self.surface_position_at(ui);
+        pos[2] += self.agents[ui].motion.air_height.min(i32::MAX as u32 / 2) as i32;
+        if self.units[ui].kind == KIND_BASE
+            && let Some((width, height)) = self.structure_size(self.units[ui].id)
+        {
+            pos[0] += (width - 1) * 128;
+            pos[1] += (height - 1) * 128;
+        }
+        pos
+    }
+
+    fn player_detects_charge(&self, ti: usize) -> bool {
+        let point = self.object_center_256(ti);
+        self.control.status.bomb_detectors.iter().any(|&(id, sight)| {
+            let Some(ui) = self.index_of(id) else { return false };
+            if self.units[ui].hp <= 0 || self.units[ui].side != SIDE_PLAYER {
+                return false;
+            }
+            let detector = self.object_center_256(ui);
+            let distance2 = (0..3).map(|axis| {
+                let d = i64::from(point[axis]) - i64::from(detector[axis]);
+                d * d
+            }).sum::<i64>();
+            distance2 < (i64::from(sight) * 256).pow(2)
+        })
+    }
+
     fn tick_ivan(&mut self) {
         if self.control.status.ivan.is_empty() {
             return;
+        }
+        let refresh = self.control.status.bomb_refresh == 0;
+        if refresh {
+            self.control.status.bomb_refresh = 45;
+        } else {
+            self.control.status.bomb_refresh -= 1;
         }
         let damage = self.control.status.combat.ivan_damage;
         let mut i = 0;
@@ -1198,6 +1265,10 @@ impl Battle {
                 self.control.status.ivan.remove(i);
                 self.ivan_detonate(ti, row.attacker, row.owner, damage);
                 continue;
+            }
+            if refresh {
+                let visible = row.owner == SIDE_PLAYER || self.player_detects_charge(ti);
+                self.control.status.ivan[i].visible_to_player = visible;
             }
             // Timer.tick: decrement then fire when remaining hits 0 this step.
             let left = row.until.saturating_sub(1);
@@ -1468,6 +1539,10 @@ impl Battle {
         }
         let now = self.tick;
         self.control.status.invuln.retain(|e| now < e.until);
+    }
+
+    pub(in super::super) fn parasite_attached(&self, host: u32) -> bool {
+        self.control.status.parasites.binary_search_by_key(&host, |e| e.host).is_ok()
     }
 
     pub(super) fn status_sonic_hit(&mut self, ai: usize, ti: usize, damage: i32) -> bool {

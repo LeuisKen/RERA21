@@ -88,6 +88,9 @@ pub struct Pose {
     pub frame: u32,
     /// Target-click body highlight in Q8 (`0` off, `128` = 0.5); never map-duration glow.
     pub flash_q8: u8,
+    /// Offset from the rendered foot to the projected occupied cell.
+    /// Keep both in the displayed snapshot when simulation runs ahead.
+    pub cell_offset: (i32, i32),
     /// Distance from the sprite footpoint to its contact shadow.
     pub shadow_drop: i32,
     pub idle_ticks: u32,
@@ -283,7 +286,8 @@ impl Motion {
             }
             let mut idle_ticks=0;
             let mut spot_offset = (0, 0);
-            let (mx, my, elev, facing, frame, flash_q8) = match self.tracks.get(&unit.id) {
+            let track = self.tracks.get(&unit.id);
+            let (mx, my, elev, facing, frame, flash_q8) = match track {
                 Some(track) => {
                     let (mx, my, elev, facing, frame) = sample_track(track, tick, frac, unit);
                     if unit.kind == KIND_INFANTRY && unit.air_height == 0 {
@@ -309,11 +313,13 @@ impl Motion {
             };
             // A vehicle can drive within one cell before its first grid step.
             // The session supplies samples only while the drive is active.
-            let offsets = if unit.kind == KIND_VEHICLE || unit.air_height != 0 {
+            let offsets = if unit.kind == KIND_VEHICLE || unit.air_height != 0
+                || (unit.kind == KIND_INFANTRY && unit.stride > 0) {
                 drive(unit.id)
             } else {
                 None
             };
+            let mut map_foot = (mx, my);
             let (sx, sy, shadow_drop) = if unit.kind == KIND_INFANTRY && unit.air_height != 0 {
                 let ([a, b], _) = offsets.unwrap_or(([(0, 0); 2], None));
                 let dx = lerp(f64::from(a.0), f64::from(b.0), frac);
@@ -324,16 +330,51 @@ impl Motion {
                 (wx - cam.0 + ORIGIN_X, wy - cam.1 + ORIGIN_Y, lift)
             } else {
                 let (x, y) = match offsets {
-                    Some(samples) => drive_to_screen(land, unit, samples, frac, cam, elev),
+                    Some(([from, to], floor)) => {
+                        // A walked stride already includes both sub-cell offsets.
+                        spot_offset = (0, 0);
+                        map_foot = (
+                            f64::from(unit.x) + lerp(f64::from(from.0), f64::from(to.0), frac) / 256.0,
+                            f64::from(unit.y) + lerp(f64::from(from.1), f64::from(to.1), frac) / 256.0,
+                        );
+                        drive_to_screen(land, map_foot, floor, frac, cam, elev)
+                    }
                     None => map_to_screen(land, mx, my, cam, elev),
                 };
                 let lift = air_lift(unit.air_height);
                 (x, y - lift, lift)
             };
+            let x = sx + spot_offset.0;
+            let y = sy + spot_offset.1;
+            let cell_offset = if unit.air_height == 0 && (unit.kind == KIND_INFANTRY || unit.kind == KIND_VEHICLE)
+                && (offsets.is_some() || unit.stride != 0)
+            {
+                // The drive reserves the next cell before the vehicle reaches it.
+                // Pick the cell under the visible hull. A walking spot still
+                // belongs to its reserved cell, including on a shared edge.
+                let (cx, cy) = if unit.kind == KIND_VEHICLE {
+                    ((map_foot.0 + 0.5).floor() as i32, (map_foot.1 + 0.5).floor() as i32)
+                } else {
+                    (unit.x, unit.y)
+                };
+                // The host can already be off the bridge in the simulation
+                // while its displayed position still lies on the last span.
+                let lift = match track {
+                    Some(t) if unit.kind == KIND_VEHICLE && t.moving
+                        && (cx, cy) != (unit.x, unit.y)
+                        && (t.from_x, t.from_y) == (f64::from(cx), f64::from(cy)) => t.from_elev,
+                    _ => deck(unit.id, cx, cy),
+                };
+                let (wx, wy) = land.world_lifted(cx, cy, lift);
+                (wx - cam.0 + ORIGIN_X - x, wy - cam.1 + ORIGIN_Y - y)
+            } else {
+                (-spot_offset.0, -spot_offset.1)
+            };
             out.push(Pose {
                 id: unit.id,
-                x: sx + spot_offset.0,
-                y: sy + spot_offset.1,
+                x,
+                y,
+                cell_offset,
                 facing,
                 frame,
                 flash_q8,
@@ -690,18 +731,16 @@ fn map_to_screen(land: &Terrain, rx: f64, ry: f64, cam: (i32, i32), elev: f64) -
     )
 }
 
-/// Both offsets use the snapshot's cell center, even across a cell boundary.
-/// Project at full precision before flooring the final screen coordinates.
+/// Project before camera translation. The horizontal difference is signed:
+/// either side of the map diagonal discards the same fractional magnitude.
 fn drive_to_screen(
     land: &Terrain,
-    unit: &UnitDto,
-    ([from, to], floor): ([(i16, i16); 2], Option<[i32; 2]>),
+    (rx, ry): (f64, f64),
+    floor: Option<[i32; 2]>,
     frac: f64,
     cam: (i32, i32),
     elev: f64,
 ) -> (i32, i32) {
-    let rx = f64::from(unit.x) + lerp(f64::from(from.0), f64::from(to.0), frac) / 256.0;
-    let ry = f64::from(unit.y) + lerp(f64::from(from.1), f64::from(to.1), frac) / 256.0;
     let (wx, wy, lift) = if let Some([a, b]) = floor {
         let z = lerp(f64::from(a), f64::from(b), frac) / 104.0;
         ((rx - ry) * 30.0, (rx + ry - z) * f64::from(TILE_HALF_H), 0.0)
@@ -710,7 +749,7 @@ fn drive_to_screen(
         (x, y, elev * f64::from(TILE_HALF_H))
     };
     (
-        wx.floor() as i32 - cam.0 + ORIGIN_X,
+        wx.trunc() as i32 - cam.0 + ORIGIN_X,
         (wy - lift).floor() as i32 - cam.1 + ORIGIN_Y,
     )
 }
@@ -1700,6 +1739,9 @@ mod tests {
             poses.iter().map(|p| (p.x - cx, p.y - cy)).collect::<Vec<_>>(),
             [(15, 0), (-15, 0), (0, 7)]
         );
+        for pose in &poses {
+            assert_eq!((pose.x + pose.cell_offset.0, pose.y + pose.cell_offset.1), (cx, cy));
+        }
         let mut walker = infantry(1, 5, 4);
         walker.stride = 4;
         let moving = state_with(1, vec![walker]);
@@ -1729,7 +1771,19 @@ mod tests {
     }
 
     #[test]
-    fn drive_uses_fractional_offsets_before_a_grid_step_and_floors_projection() {
+    fn horizontal_projection_is_symmetric_across_the_map_diagonal() {
+        let land = flat_land();
+        for floor in [None, Some([0, 0])] {
+            for direction in [-1, 1] {
+                let x = 4.0 + f64::from(direction * 28) / 256.0;
+                let projected = drive_to_screen(&land, (x, 4.0), floor, 0.0, (91, 37), 0.0);
+                assert_eq!(projected.0, ORIGIN_X - 91 + direction * 3);
+            }
+        }
+    }
+
+    #[test]
+    fn drive_uses_fractional_offsets_before_a_grid_step() {
         let mut motion = Motion::default();
         let land = flat_land();
         let state = state_with(8, vec![vehicle(1, 4, 4)]);
@@ -1790,6 +1844,67 @@ mod tests {
     }
 
     #[test]
+    fn vehicle_pick_tracks_the_painted_cell_on_both_diagonal_approaches() {
+        let land = flat_land();
+        let cam = (10, 60);
+        let center = map_to_screen(&land, 4.0, 4.0, cam, 0.0);
+        let motion = Motion::default();
+        let state = state_with(5, vec![vehicle(1, 4, 4)]);
+        for dir in [-1i16, 1] {
+            let offsets = [(176 * dir, -176 * dir), (112 * dir, -112 * dir)];
+            let sample = |alpha| motion.sample_poses(
+                &state, &land, cam, alpha, |_, _, _| 0, |_| Some((offsets, None)),
+            )[0];
+            let before = sample(0.25);
+            let after = sample(1.0);
+            let hit = |p: &Pose| {
+                crate::input::ground_hit(p, center.0 - 11, center.1 - 5, (1, 1)).is_some()
+            };
+            assert!(!hit(&before), "the reserved cell is still empty");
+            assert!(hit(&after), "the hull crossed into the cursor cell");
+            assert_eq!(before.x + before.cell_offset.0, center.0 + i32::from(dir) * 60);
+            assert_eq!(after.x + after.cell_offset.0, center.0);
+        }
+    }
+
+    #[test]
+    fn vehicle_pick_keeps_the_departure_layer_until_the_half_cell_boundary() {
+        let land = flat_land();
+        for lift in [0u8, 4] {
+            let mut motion = Motion::default();
+            let before = state_with(1, vec![vehicle(1, 3, 4)]);
+            motion.update_with_deck_fn(&before, |_, _, _| lift);
+            let mut unit = vehicle(1, 4, 4);
+            unit.stride = 8;
+            let state = state_with(2, vec![unit]);
+            motion.update_with_deck_fn(&state, |_, _, _| 0);
+            let center = |alpha| {
+                let pose = motion.sample_poses(
+                    &state, &land, (0, 0), alpha, |_, _, _| 0,
+                    |_| Some(([(-129, 0), (-127, 0)], Some([104 * i32::from(lift), 0]))),
+                )[0];
+                (pose.x + pose.cell_offset.0, pose.y + pose.cell_offset.1)
+            };
+            assert_eq!(center(0.0), map_to_screen(&land, 3.0, 4.0, (0, 0), f64::from(lift)));
+            assert_eq!(center(0.5), map_to_screen(&land, 4.0, 4.0, (0, 0), 0.0));
+        }
+    }
+
+    #[test]
+    fn walking_infantry_pick_keeps_its_reserved_cell() {
+        let mut rider = infantry(1, 4, 4);
+        rider.stride = 8;
+        let land = flat_land();
+        let state = state_with(1, vec![rider]);
+        let pose = Motion::default().sample_poses(
+            &state, &land, (0, 0), 0.0, |_, _, _| 0,
+            |_| Some(([(-200, 64), (-190, 64)], None)),
+        )[0];
+        assert_eq!((pose.x + pose.cell_offset.0, pose.y + pose.cell_offset.1),
+                   map_to_screen(&land, 4.0, 4.0, (0, 0), 0.0));
+    }
+
+    #[test]
     fn drive_keeps_deck_and_walk_while_missing_samples_keep_the_snap() {
         let mut motion = Motion::default();
         let land = flat_land();
@@ -1820,7 +1935,10 @@ mod tests {
         let snapped = map_to_screen(&land, 6.0, 5.0, (0, 0), 0.0);
         assert_eq!((driven[1].x, driven[1].y), snapped);
         let (x, y) = map_to_screen(&land, 4.0, 4.0, (0, 0), 2.0);
-        assert_eq!(driven[0], Pose { x: x + 3, y: y - 2, ..fallback[0] });
+        let (cx, cy) = map_to_screen(&land, 4.0, 4.0, (0, 0), 0.0);
+        assert_eq!(driven[0], Pose {
+            x: x + 3, y: y - 2, cell_offset: (cx - x - 3, cy - y + 2), ..fallback[0]
+        });
     }
 
     fn state_with(tick: u32, units: Vec<UnitDto>) -> BattleResponse {

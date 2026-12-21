@@ -49,6 +49,8 @@ impl Default for Transport {
 /// One IFV special-weapon mode (primary + secondary + ballistics).
 #[derive(Clone, Debug)]
 struct GunnerMode {
+    /// The active passenger changes aim constraints without resetting yaw.
+    primary_aim: Option<(bool, bool, u16)>,
     weapons: [WeaponSpec; 2],
     ballistics: [Ballistics; 2],
 }
@@ -120,6 +122,13 @@ struct PendingBoard {
     follow_y: i32,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum BoardingStep {
+    Approach(i32, i32),
+    Enter { deck: bool },
+    Wait,
+}
+
 impl Battle {
     /// Mark a living kind-1 carrier as OpenTopped (passengers may fire from limbo).
     /// `enabled=false` clears the flag. Rejects missing / dead / non-tank.
@@ -164,6 +173,19 @@ impl Battle {
         id: u32,
         modes: &[(WeaponSpec, WeaponSpec, Ballistics, Ballistics)],
     ) -> bool {
+        self.configure_gunner_aim(id, modes, core::iter::empty())
+    }
+
+    /// Per-mode primary guidance, omnidirectional fire and turret model.
+    pub fn configure_gunner_aim(
+        &mut self,
+        id: u32,
+        modes: &[(WeaponSpec, WeaponSpec, Ballistics, Ballistics)],
+        mut aim: impl ExactSizeIterator<Item = (bool, bool, u16)>,
+    ) -> bool {
+        if aim.len() != 0 && aim.len() != modes.len() {
+            return false;
+        }
         if modes.is_empty() || modes.len() > usize::from(u8::MAX) + 1 {
             return false;
         }
@@ -179,6 +201,7 @@ impl Battle {
         let table: Vec<GunnerMode> = modes
             .iter()
             .map(|&(p, s, pb, sb)| GunnerMode {
+                primary_aim: aim.next(),
                 weapons: [p, s],
                 ballistics: [pb, sb],
             })
@@ -287,24 +310,57 @@ impl Battle {
             .count()
     }
 
-    /// Seats include passengers already walking to this host.
-    fn boarding_room(&self, target: u32, capacity: u8) -> Option<(Unit, u32)> {
+    pub(super) fn assign_cargo_house(&mut self, id: u32, slot: u32) {
+        if let Some(entry) = self.transport.cargo.iter_mut().find(|e| e.unit.id == id) {
+            entry.agent.house = Some((slot, entry.unit.side));
+        }
+    }
+
+    fn boarding_host(&self, target: u32, capacity: u8) -> Option<usize> {
         if self.winner.is_some() || capacity == 0 {
             return None;
         }
         let ti = self.index_of(target)?;
         let carrier = self.units[ti];
-        if carrier.side != SIDE_PLAYER
-            || carrier.hp <= 0
+        if carrier.hp <= 0
             || carrier.kind != KIND_TANK
             || self.agents[ti].mobility == MOBILITY_FLY
-            || !self.transport_carrier_idle(ti)
             || self.transport_pending_passenger(target)
         {
             return None;
         }
+        Some(ti)
+    }
+
+    /// Seats include passengers already walking to this host.
+    fn boarding_room(&self, target: u32, capacity: u8) -> Option<(Unit, u32)> {
+        let ti = self.boarding_host(target, capacity)?;
+        if !self.transport_carrier_idle(ti) {
+            return None;
+        }
         let room = u32::from(capacity).saturating_sub(self.transport_occupied_size(target));
-        (room > 0).then_some((carrier, room))
+        (room > 0).then_some((self.units[ti], room))
+    }
+
+    /// Only an eligible sender asking a real transport can get a refusal.
+    /// Check the receiver's size limits separately from passenger eligibility.
+    pub fn boarding_refused(
+        &self, target: u32, capacity: u8, size_limit: u8,
+        riders: impl Iterator<Item = (u32, u8)>,
+    ) -> bool {
+        let Some(ti) = self.boarding_host(target, capacity) else { return false; };
+        let room = u32::from(capacity).saturating_sub(self.transport_occupied_size(target));
+        let mut refused = false;
+        for (id, size) in riders {
+            if !self.board_passenger_ok(SIDE_PLAYER, id, size, target, u8::MAX) {
+                continue;
+            }
+            if self.transport_carrier_idle(ti) && size <= size_limit && u32::from(size) <= room {
+                return false;
+            }
+            refused = true;
+        }
+        refused
     }
 
     /// Preview a mixed selection in selection order, without reserving any seats.
@@ -334,7 +390,7 @@ impl Battle {
         ids
     }
 
-    /// Atomically order living player passengers to board a living player tank.
+    /// Atomically order living player passengers to board a friendly transport.
     /// `ids` are `(unit_id, size)`; `capacity` / `size_limit` come from Techno.
     /// Rejects foreign / dead / flyer / building / nesting / overload without mutation.
     /// Player API rejects flying carriers (baseline EnterTransport Air-zone gate);
@@ -371,7 +427,7 @@ impl Battle {
 
         let cx = carrier.x;
         let cy = carrier.y;
-        // Apply in request order: adjacent embark immediately, else queue + path.
+        // Apply in request order so the first reserved rider enters first.
         for &(id, size) in ids {
             let Some(ui) = self.index_of(id) else {
                 continue;
@@ -668,6 +724,46 @@ impl Battle {
         hit
     }
 
+    fn board_reservation_valid(&self, i: usize, ui: usize, ti: usize) -> bool {
+        let p = self.transport.pending[i];
+        let host = self.units[ti];
+        let rider = self.units[ui];
+        let allowed = if p.player {
+            rider.side == SIDE_PLAYER && self.mutual_order_partners(ui, ti)
+        } else {
+            host.side == rider.side
+        };
+        if host.hp <= 0 || host.kind != KIND_TANK || !allowed
+            || self.transport_blocked_by_control(rider.id) || p.size == 0 || p.size > p.size_limit
+        {
+            return false;
+        }
+        if p.player && ((host.x, host.y) != (p.origin_x, p.origin_y)
+            || !self.transport_carrier_idle(ti))
+        {
+            return false;
+        }
+        let others = self.transport_occupied_size_excluding_pending(p.carrier_id, i);
+        if others.saturating_add(u32::from(p.size)) > u32::from(p.capacity) {
+            return false;
+        }
+        // A waiting rider may have reserved the host cell already. A script
+        // can also follow a carrier that left the prior destination.
+        match self.agents[ui].order {
+            Order::Idle => (host.x, host.y) != (p.follow_x, p.follow_y)
+                || chebyshev(rider.x, rider.y, host.x, host.y) <= 1,
+            Order::Move { .. } => true,
+            _ => false,
+        }
+    }
+
+    pub(super) fn pending_board_visit(&self, ui: usize) -> Option<bool> {
+        let id = self.units[ui].id;
+        let i = self.transport.pending.iter().position(|p| p.player && p.passenger_id == id)?;
+        let carrier = self.transport.pending[i].carrier_id;
+        Some(self.index_of(carrier).is_some_and(|ti| self.board_reservation_valid(i, ui, ti)))
+    }
+
     /// Advance pending boarders, dropping invalid or ended approaches.
     /// Player reservations revoke when the host leaves idle or its origin cell.
     /// Script reservations keep following a moving host. Also ticks limbo cooldowns,
@@ -700,59 +796,20 @@ impl Battle {
                 self.transport.pending.remove(i);
                 continue;
             }
-            // Ownership change: cancel when passenger and carrier sides diverge.
-            if self.units[ui].side != self.units[ti].side {
+            if !self.board_reservation_valid(i, ui, ti) {
                 self.release_pending_at(i);
                 continue;
             }
-            if self.transport_blocked_by_control(pending.passenger_id) {
-                self.release_pending_at(i);
-                continue;
-            }
-            if pending.size == 0 || pending.size > pending.size_limit {
-                self.release_pending_at(i);
-                continue;
-            }
-            // Player only: host left the queued cell or is no longer idle → free seat.
-            if pending.player {
-                let hx = self.units[ti].x;
-                let hy = self.units[ti].y;
-                if hx != pending.origin_x
-                    || hy != pending.origin_y
-                    || !self.transport_carrier_idle(ti)
-                {
-                    self.release_pending_at(i);
-                    continue;
-                }
-            }
-            // Occupied without this reservation; ensure it still fits (full-load rollback).
-            let others = self.transport_occupied_size_excluding_pending(pending.carrier_id, i);
-            if others.saturating_add(u32::from(pending.size)) > u32::from(pending.capacity) {
-                self.release_pending_at(i);
-                continue;
-            }
-
             let cx = self.units[ti].x;
             let cy = self.units[ti].y;
             let dist = chebyshev(self.units[ui].x, self.units[ui].y, cx, cy);
             let moved = (cx, cy) != (pending.follow_x, pending.follow_y);
-            // Movement runs before boarding. A blocked approach that settled
-            // outside the entry ring is over, but a retrying Move still owns
-            // its seat. A script carrier may have left the old destination.
-            let ended = match self.agents[ui].order {
-                Order::Idle => dist > 1 && !moved,
-                Order::Move { .. } => false,
-                Order::Attack { .. } | Order::Guard { .. } => true,
-            };
-            if ended {
-                self.release_pending_at(i);
-                continue;
-            }
             // FIFO: only the first pending for this carrier may embark.
             let first_for_carrier = !self.transport.pending[..i]
                 .iter()
                 .any(|p| p.carrier_id == pending.carrier_id);
-            if dist <= 1 && first_for_carrier {
+            let walking = pending.player && self.walk_onto_carrier(ui, ti);
+            if dist <= 1 && first_for_carrier && (!walking || (dist == 0 && self.agents[ui].move_cooldown == 0)) {
                 self.transport.pending.remove(i);
                 // Real arrival embark — campaign Enter once per rider.
                 self.embark_at(ui, pending.size, pending.carrier_id, true);
@@ -760,7 +817,7 @@ impl Battle {
             }
             // Let a mover finish its local detour. Only an actual carrier
             // displacement invalidates the movement system's destination.
-            if moved {
+            if moved || (walking && dist == 1) {
                 self.ensure_board_move(ui, cx, cy);
                 self.transport.pending[i].follow_x = cx;
                 self.transport.pending[i].follow_y = cy;
@@ -984,6 +1041,23 @@ impl Battle {
         }
     }
 
+    pub(super) fn boarding_destination(&self, id: u32) -> Option<u32> {
+        self.transport.pending.iter()
+            .find(|p| p.player && p.passenger_id == id)
+            .map(|p| p.carrier_id)
+    }
+
+    /// A live player reservation stays valid even when it occupies the final seat.
+    pub fn boarding_into(&self, id: u32, target: u32) -> bool {
+        if self.winner.is_some() || self.boarding_destination(id) != Some(target) {
+            return false;
+        }
+        self.index_of(id).is_some_and(|ui| {
+            let rider = &self.units[ui];
+            rider.side == SIDE_PLAYER && rider.hp > 0 && self.pending_board_visit(ui) == Some(true)
+        })
+    }
+
     fn transport_pending_passenger(&self, id: u32) -> bool {
         self.transport.pending.iter().any(|p| p.passenger_id == id)
     }
@@ -1008,9 +1082,15 @@ impl Battle {
             return false;
         };
         let u = self.units[ui];
-        // TODO(compat): same-owner boarding restriction pending verification for skirmish
-        // eliminate / mixed-cargo cases; do not relax campaign-facing gates here.
+        // Boarding a friendly vehicle never transfers control of a passenger.
         if u.side != side || u.hp <= 0 {
+            return false;
+        }
+        // A non-partner is not a board target at all, even when full or
+        // moving. Only eligible riders can receive the no-room cursor.
+        if side == SIDE_PLAYER
+            && !self.index_of(target).is_some_and(|ti| self.mutual_order_partners(ui, ti))
+        {
             return false;
         }
         // Passengers stay restricted even for campaign air carriers.
@@ -1031,7 +1111,51 @@ impl Battle {
         true
     }
 
-    /// Embark when adjacent, else queue approach. Caller already validated.
+    /// A land passenger walks onto the reserved carrier's cell. A ship
+    /// across an unwalkable shoreline, or a scripted transfer, stays adjacent.
+    fn walk_onto_carrier(&self, ui: usize, ti: usize) -> bool {
+        let carrier = self.units[ti];
+        self.is_walking_infantry(ui)
+            && self.move_surface(carrier.x, carrier.y, self.agents[ui].mobility, Some(self.units[ui].id))
+                .is_some_and(|(_, deck)| deck == self.unit_on_bridge(carrier.id))
+    }
+
+    /// Route to the near side of an occupied host, then admit one reserved
+    /// rider at a time. Other movers still see a solid vehicle in the cell.
+    pub(super) fn boarding_step(&self, ui: usize, goal: (i32, i32)) -> Option<BoardingStep> {
+        if self.transport.pending.is_empty() || !self.is_walking_infantry(ui) {
+            return None;
+        }
+        let u = self.units[ui];
+        let index = self.transport.pending.iter()
+            .position(|p| p.player && p.passenger_id == u.id && (p.follow_x, p.follow_y) == goal)?;
+        let target = self.transport.pending[index].carrier_id;
+        let ti = self.index_of(target)?;
+        let host = self.units[ti];
+        if host.hp <= 0 || (host.x, host.y) != goal || !self.transport_carrier_idle(ti) {
+            return Some(BoardingStep::Wait);
+        }
+        if !self.walk_onto_carrier(ui, ti) {
+            return None;
+        }
+        let distance = chebyshev(u.x, u.y, host.x, host.y);
+        if distance > 1 {
+            let x = host.x + (u.x - host.x).signum() * i32::from((u.x - host.x).abs() == distance);
+            let y = host.y + (u.y - host.y).signum() * i32::from((u.y - host.y).abs() == distance);
+            return Some(BoardingStep::Approach(x, y));
+        }
+        if self.transport.pending[..index].iter().any(|p| p.carrier_id == target) {
+            return Some(BoardingStep::Wait);
+        }
+        let deck = self.unit_on_bridge(target);
+        let cell = self.cell_index(host.x, host.y)?;
+        if self.deck_mark(cell, deck && self.high_deck_at(cell)) != ti as u32 + 1 {
+            return Some(BoardingStep::Wait);
+        }
+        Some(BoardingStep::Enter { deck })
+    }
+
+    /// Queue a walking passenger through the arrival stride. Caller already validated.
     /// `player` marks reservations that revoke on host motion / cell change.
     fn commit_board_one(
         &mut self,
@@ -1046,7 +1170,8 @@ impl Battle {
         self.leave_stance(ui);
         let id = self.units[ui].id;
         let dist = chebyshev(self.units[ui].x, self.units[ui].y, cx, cy);
-        if dist <= 1 {
+        let walking = player && self.index_of(target).is_some_and(|ti| self.walk_onto_carrier(ui, ti));
+        if dist <= 1 && !walking {
             // Adjacent board is a real embark (not Full preload).
             self.embark_at(ui, size, target, true);
         } else {
@@ -1063,6 +1188,9 @@ impl Battle {
                 follow_y: cy,
             });
             self.ensure_board_move(ui, cx, cy);
+            if walking {
+                self.begin_ingress(ui);
+            }
         }
     }
 
@@ -1127,8 +1255,44 @@ impl Battle {
     fn release_pending_at(&mut self, index: usize) {
         let pending = self.transport.pending.remove(index);
         if let Some(ui) = self.index_of(pending.passenger_id) {
+            self.agents[ui].ingress_visit = 0;
             self.clear_board_follow(ui, pending.follow_x, pending.follow_y);
+            if pending.player && self.is_walking_infantry(ui)
+                && let Some(ti) = self.index_of(pending.carrier_id)
+                && self.units[ti].hp > 0
+                && (self.units[ui].x, self.units[ui].y) == (self.units[ti].x, self.units[ti].y)
+            {
+                self.abort_boarding_step(ui);
+            }
         }
+    }
+
+    /// A stop or replacement order during the final stride must release
+    /// the occupied host without erasing its mark or covering another unit.
+    fn abort_boarding_step(&mut self, ui: usize) {
+        let u = self.units[ui];
+        let motion = &self.agents[ui].motion;
+        let mode = self.agents[ui].mobility;
+        let (x, y) = (i32::from(motion.from_x), i32::from(motion.from_y));
+        let previous = self.move_surface(x, y, mode, Some(u.id)).and_then(|(cell, deck)| {
+            (self.deck_mark(cell, deck && self.high_deck_at(cell)) == 0).then_some((x, y, deck))
+        });
+        let Some((x, y, deck)) = previous.or_else(|| {
+            self.first_free_adjacent_open_for(u.x, u.y, mode).map(|(x, y)| (x, y, false))
+        }) else {
+            return;
+        };
+        self.infantry_release_at(u.id, u.x, u.y);
+        self.units[ui].x = x;
+        self.units[ui].y = y;
+        self.write_bridge_flag(ui, deck);
+        let agent = &mut self.agents[ui];
+        agent.move_cooldown = 0;
+        agent.motion.stride = 0;
+        agent.motion.walk = Some(Default::default());
+        agent.motion.walk_arrival = 0;
+        self.occ_dirty = true;
+        self.ensure_occupancy();
     }
 
     /// Clear the board-follow Move only; leave later player orders untouched.
@@ -1223,6 +1387,7 @@ impl Battle {
         agent.maneuver = Maneuver::None;
         agent.engineer_target = None;
         agent.garrison_target = None;
+        agent.ingress_visit = 0;
         // Preserve id / hp / kind / spec / mobility inside limbo.
         unit.hp = unit.hp.max(1);
         let (lx, ly, lm) = self
@@ -1328,6 +1493,7 @@ impl Battle {
         let pos = self.units.partition_point(|u| u.id < id);
         self.units.insert(pos, unit);
         self.agents.insert(pos, agent);
+        self.activate_object(pos);
         // occ_note_insert pads a default ability row; replace with the limbo-owned row
         // so veteran / purchase / auto-repair stay aligned with this id after exit.
         self.occ_note_insert(pos, x, y);
@@ -1663,12 +1829,17 @@ fn apply_gunner_mode(agent: &mut Agent, mode: &GunnerMode) {
     spec.verses = primary.verses;
     spec.secondary = Some(mode.weapons[1]);
     agent.ballistics = mode.ballistics;
+    if let (Some(turret), Some((guided, omni, model))) = (agent.turret.as_mut(), mode.primary_aim) {
+        turret.model = model;
+        turret.guided[0] = guided;
+        turret.omni[0] = omni;
+    }
     agent.burst = Default::default();
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::{KIND_INFANTRY, SIDE_ENEMY, default_hp};
+    use super::super::{KIND_INFANTRY, SIDE_ENEMY, UnitSpec, default_hp};
     use super::*;
     use alloc::vec;
     use alloc::vec::Vec;
@@ -1691,6 +1862,81 @@ mod tests {
     /// Full battle tick so movement cooldowns advance with boarding.
     fn step_approach(b: &mut Battle) {
         b.tick();
+    }
+
+    fn walking_boarder(x: i32) -> Battle {
+        let mut b = Battle::new(
+            8,
+            3,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, x, 1),
+                u(3, SIDE_PLAYER, KIND_TANK, 1, 1),
+            ],
+            open_map(8, 3),
+        );
+        b.set_campaign(true);
+        // Seed 3 at the recorded boarding command. The next mission
+        // interval and the first free quadrant share the scenario stream.
+        b.seed_scenario(3);
+        for _ in 0..466 {
+            b.scenario_rng.next_u32();
+        }
+        assert!(b.configure(1, UnitSpec {
+            max_hp: 100,
+            targets: 0,
+            range_256: 0,
+            damage: 0,
+            rof: 0,
+            speed: 4,
+            armor: 0,
+            verses: [1000; 11],
+            secondary: None,
+        }));
+        assert!(b.configure_locomotor(1, super::super::LocomotorKind::Foot));
+        assert!(b.configure_motion(1, 100));
+        b.seed_infantry_spots(&[(1, 1)]);
+        assert_eq!(b.unit_sub_cell(1), Some(0));
+        assert!(b.board(&[(1, 1)], 3, 1, 1));
+        b
+    }
+
+    #[test]
+    fn walking_boarder_keeps_the_carrier_solid_and_consumes_the_last_stride() {
+        let mut b = walking_boarder(6);
+        for (tick, expected_x) in [(1, 5), (21, 4), (47, 3), (73, 2), (99, 1), (123, 1)] {
+            while b.tick_count() < tick {
+                b.tick();
+            }
+            let rider = b.units[b.index_of(1).unwrap()];
+            assert_eq!((rider.x, rider.y), (expected_x, 1));
+            assert_eq!(b.unit_sub_cell(1), Some(4));
+            assert_eq!(b.cargo_count(3), 0);
+            let cell = b.cell_index(1, 1).unwrap();
+            assert_eq!(b.occ[cell], b.index_of(3).unwrap() as u32 + 1);
+        }
+        b.tick();
+        assert!(b.is_carried(1));
+        assert_eq!(b.occ[b.cell_index(1, 1).unwrap()], b.index_of(3).unwrap() as u32 + 1);
+    }
+
+    #[test]
+    fn cancelling_a_walking_boarder_preserves_both_units_and_releases_the_seat() {
+        let mut b = walking_boarder(2);
+        b.tick();
+        // One centered cell. There is no initial diagonal to a free street spot.
+        assert_eq!(b.unit_sub_cell(1), Some(0));
+        assert_eq!(b.stride_ticks(1), 25);
+        let i = b.index_of(1).unwrap();
+        assert_eq!(b.surface_position_at(i).0[..2], [2 * 256, 256]);
+        b.cancel_boarding(&[1]);
+        assert_eq!(b.transport_occupied_size(3), 0);
+        assert!(!b.is_carried(1));
+        assert_eq!(b.stride_ticks(1), 0);
+        for (id, x) in [(1, 2), (3, 1)] {
+            let i = b.index_of(id).unwrap();
+            assert_eq!((b.units[i].x, b.units[i].y), (x, 1));
+            assert_eq!(b.occ[b.cell_index(x, 1).unwrap()], i as u32 + 1);
+        }
     }
 
     #[test]
@@ -2370,6 +2616,80 @@ mod tests {
     }
 
     #[test]
+    fn allied_transport_keeps_the_riders_owner_and_unload_authority() {
+        let mut b = Battle::new(
+            8, 5,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 1, 1),
+                u(2, SIDE_ALLY, KIND_TANK, 2, 1),
+                u(3, SIDE_ALLY, KIND_INFANTRY, 1, 2),
+                u(4, SIDE_PLAYER, KIND_INFANTRY, 2, 2),
+            ],
+            open_map(8, 5),
+        );
+        b.set_campaign(true);
+        assert!(b.boarding_refused(2, 5, 2, [(1, 3)].into_iter()));
+        assert!(!b.boarding_refused(2, 5, 2, [(1, 3), (4, 1)].into_iter()));
+        assert!(!b.board(&[(3, 1)], 2, 5, 2), "cannot command an allied rider");
+        assert!(!b.board(&[(1, 3)], 2, 5, 2));
+        assert!(b.board(&[(1, 3)], 2, 3, 3));
+        assert!(b.boarding_refused(2, 3, 3, [(4, 1)].into_iter()));
+        assert!(b.carrier_holds(2, 1));
+        assert_eq!(b.passengers().next().unwrap().1.side, SIDE_PLAYER);
+        assert!(!b.unload_all(2), "boarding grants no command over the host");
+        assert!(b.scenario_unload_one(SIDE_ALLY, 2));
+        assert_eq!(b.units()[b.index_of(1).unwrap()].side, SIDE_PLAYER);
+    }
+
+    #[test]
+    fn house_break_revokes_only_that_carriers_pending_seat() {
+        let mut b = Battle::new(
+            10, 3,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+                u(2, SIDE_ALLY, KIND_TANK, 8, 0),
+                u(3, SIDE_ALLY, KIND_TANK, 8, 1),
+            ],
+            open_map(10, 3),
+        );
+        b.set_campaign(true);
+        b.configure_mission_houses(Some(1), [(1, 2), (2, 1), (1, 3)]);
+        b.assign_mission_house(2, 2);
+        b.assign_mission_house(3, 3);
+        assert!(b.board(&[(1, 1)], 2, 1, 1));
+        b.set_house_alliance(1, 3, true);
+        assert!(b.boarding_into(1, 2));
+        b.set_house_alliance(1, 2, false);
+        assert!(!b.boarding_into(1, 2));
+        b.tick_boarding();
+        assert!(b.order_idle(1));
+        assert!(!b.board(&[(1, 1)], 2, 1, 1));
+        assert!(b.board(&[(1, 1)], 3, 1, 1));
+    }
+
+    #[test]
+    fn breaking_the_alliance_revokes_the_walking_rider() {
+        let mut b = Battle::new(
+            10, 2,
+            vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+                u(3, SIDE_ENEMY, KIND_TANK, 8, 0),
+            ],
+            open_map(10, 2),
+        );
+        b.set_campaign(true);
+        assert!(!b.boarding_refused(3, 1, 1, [(1, 1)].into_iter()));
+        assert!(b.set_campaign_alliance(SIDE_PLAYER, SIDE_ENEMY, true));
+        assert!(b.board(&[(1, 1)], 3, 1, 1));
+        assert!(b.boarding_into(1, 3));
+        assert!(b.set_campaign_alliance(SIDE_PLAYER, SIDE_ENEMY, false));
+        assert!(!b.boarding_into(1, 3));
+        b.tick_boarding();
+        assert!(!b.scenario_pending(1));
+        assert!(b.order_idle(1));
+    }
+
+    #[test]
     fn tick_boarding_cancels_when_sides_diverge() {
         let mut b = Battle::new(
             10,
@@ -2476,6 +2796,7 @@ mod tests {
         b.set_campaign(true);
         let ti = b.index_of(3).unwrap();
         b.agents[ti].order = Order::Move { x: 7, y: 1 };
+        assert!(b.boarding_refused(3, 4, 1, [(1, 1)].into_iter()));
         assert!(
             !b.board(&[(1, 1)], 3, 4, 1),
             "player must reject a pathing carrier"
@@ -2507,9 +2828,11 @@ mod tests {
         assert!(b.board(&[(1, 1)], 3, 4, 1));
         assert!(b.transport_pending_passenger(1));
         // Carrier leaves the queued cell before the rider arrives.
+        assert!(b.boarding_into(1, 3));
         let ti = b.index_of(3).unwrap();
         b.units[ti].x = 9;
         b.agents[ti].order = Order::Move { x: 8, y: 0 };
+        assert!(!b.boarding_into(1, 3));
         b.tick_boarding();
         assert!(!b.transport_pending_passenger(1));
         assert!(!b.is_carried(1));

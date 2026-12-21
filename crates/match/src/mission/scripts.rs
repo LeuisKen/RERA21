@@ -5366,7 +5366,9 @@ mod tests {
     #[test]
     fn panic_holds_until_scaled_stride_before_unpanic_local() {
         // 19 Panic → 41 Unpanic → set local. Seed 0 prefers ortho east (5,4).
-        // speed=10 / scale=100 under panic → first ortho stride = 5.
+        // Keep the same quadrant at both ends so the leg is exactly one cell.
+        // Panic doubles the speed. Integer movement advances 51 leptons per
+        // tick, leaving one lepton for the arrival check on the sixth update.
         let secs = sections(&[
             ("ScriptTypes", &[("0", "sc")]),
             ("sc", &[("0", "19,0"), ("1", "41,0"), ("2", "39,11")]),
@@ -5382,6 +5384,8 @@ mod tests {
         ]);
         assert!(battle.configure(1, mobile_spec(10)));
         assert!(battle.configure_motion(1, 100));
+        battle.seed_infantry_spots(&[(1, 2)]);
+        assert_eq!(battle.unit_sub_cell(1), Some(2));
         teams.attach(group, 1);
         let mut locals = HashMap::new();
 
@@ -5396,7 +5400,7 @@ mod tests {
         );
         assert!(!locals.contains_key(&11));
 
-        // First real step lands the ortho cell and arms stride=5.
+        // Reserving the next cell does not complete the walk.
         battle.tick();
         let pos = battle
             .units()
@@ -5405,10 +5409,11 @@ mod tests {
             .map(|u| (u.x, u.y))
             .unwrap();
         assert_eq!(pos, (5, 4), "seed 0 must pick the east ortho cell");
+        assert_eq!(battle.unit_sub_cell(1), Some(2));
         assert_eq!(
             battle.stride_ticks(1),
-            5,
-            "panic ortho stride must be 5 at scale=100 speed=10"
+            256_u16.div_ceil(51),
+            "panic should double the pace for the entire stride"
         );
         assert!(
             battle.script_scatter_pending(1),

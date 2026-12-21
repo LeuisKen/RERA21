@@ -113,7 +113,10 @@ impl Battle {
     pub fn infantry_fire_frame(&self, id: u32) -> Option<u16> {
         let i = self.index_of(id)?;
         let a = &self.agents[i];
-        if self.units[i].hp <= 0 || a.motion.jet == 0 {
+        if a.motion.jet == 0 {
+            return self.infantry_fire_stage(id);
+        }
+        if self.units[i].hp <= 0 {
             return None;
         }
         if let Some(frame) = a.motion.flight_action.fire_stage(self.tick) {

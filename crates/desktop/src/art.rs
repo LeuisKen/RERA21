@@ -3,7 +3,10 @@
 mod building;
 mod effects;
 mod flight;
+mod house_ramp;
 mod infantry_fire;
+use house_ramp::Paint;
+pub(crate) use house_ramp::Owner;
 mod mining;
 mod voxel_layers;
 mod voxel_light;
@@ -230,10 +233,11 @@ struct TypeArt {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SpritePose {
     pub kind: u8,
-    pub side: u8,
+    pub(crate) owner: Owner,
     pub facing: u8,
     pub frame: u32,
     pub turret_yaw32: Option<u16>,
+    pub turret_model: u16,
     pub chassis_yaw32: Option<u16>,
     pub panicked: bool,
     pub stance: Option<InfantryStance>,
@@ -244,6 +248,7 @@ pub struct SpritePose {
 /// VXL chassis / turret yaw for [`Art::raster_vehicle`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct VehicleYaw {
+    turret_model: u16,
     facing8: u8,
     chassis_yaw32: Option<u16>,
     turret_yaw32: Option<u16>,
@@ -331,6 +336,8 @@ pub struct Art {
     vehicle_layers: voxel_layers::Layers,
     deployments: HashMap<String, Rc<flight::Deployment>>,
     voxel_pages: Option<VoxelPages>,
+    house_palettes: Vec<Palette>,
+    campaign_paints: Vec<Option<Paint>>,
     /// Pulsed combat beams for the active battle (isolated per `Art`).
     pub(crate) beams: BeamBag,
     theater: TheaterInfo,
@@ -370,6 +377,8 @@ impl Art {
             recoil: Default::default(),
             vehicle_layers: Default::default(),
             deployments: HashMap::new(),
+            campaign_paints: Vec::new(),
+            house_palettes: Vec::new(),
             voxel_pages: None,
             beams: BeamBag::default(),
             idle_action_ticks: 0,
@@ -420,18 +429,20 @@ impl Art {
             recoil: Default::default(),
             vehicle_layers: Default::default(),
             deployments: HashMap::new(),
+            campaign_paints: Vec::new(),
+            house_palettes: house_ramp::palettes(palette.as_ref(), &rules, neutral_rgb),
             voxel_pages: lib.read("voxels.vpl").ok().and_then(|data| VoxelPages::read(&data)),
             beams: BeamBag::default(),
             idle_action_ticks: idle_action_period_ticks(&rules),
             shovel: mining::Shovel::load(lib).unwrap_or_default(),
+            pips: crate::pips::Pips::load(lib, &rules),
             theater,
             rules,
             art_ini,
             palette,
             player_color: 0,
             seat_colors: [None; 10],
-            // No map yet: MapLighting field defaults Ambient=1, Ground=0.
-            pips: crate::pips::Pips::load(lib, profile),
+
             neutral_rgb,
             types: HashMap::new(),
             shapes: RefCell::new(HashMap::new()),
@@ -534,7 +545,7 @@ impl Art {
         lib: &Library,
         type_id: &str,
         kind: u8,
-        side: u8,
+        owner: Owner,
         facing: u8,
         frame: u32,
         turret_yaw32: Option<u16>,
@@ -544,10 +555,11 @@ impl Art {
             type_id,
             SpritePose {
                 kind,
-                side,
+                owner,
                 facing,
                 frame,
                 turret_yaw32,
+                turret_model: 0,
                 chassis_yaw32: None,
                 panicked: false,
                 stance: None,
@@ -602,10 +614,11 @@ impl Art {
         // Live infantry shots are sampled by sprite_for_unit before ordinary poses.
         let mut pose = SpritePose {
             kind: pose.kind,
-            side: pose.side,
+            owner: pose.owner,
             facing: pose.facing % FACINGS,
             frame: if pose.kind == KIND_VEHICLE { pose.frame } else { pose.frame.min(6) },
             turret_yaw32: pose.turret_yaw32.map(|y| y % YAW32_CIRCLE),
+            turret_model: pose.turret_model,
             chassis_yaw32: pose.chassis_yaw32.map(|y| y % YAW32_CIRCLE),
             panicked: pose.panicked,
             stance: pose.stance,
@@ -617,6 +630,7 @@ impl Art {
             self.key_buf.clear();
             self.key_buf.push_str(tid);
             self.key_buf.make_ascii_uppercase();
+            append_mount_key(&mut self.key_buf, pose.turret_model);
             if let Some(Some(TypeArt { kind: TypeKind::VehicleVxl { kit, .. } })) =
                 self.types.get(&self.key_buf)
             {
@@ -675,13 +689,8 @@ impl Art {
         pose: SpritePose,
         firing_frame: Option<usize>,
     ) -> Option<CachedSprite> {
-        let art = self.resolve_type(lib, type_id, pose.kind)?.clone();
-        let team = team_rgb(
-            pose.side,
-            self.player_color,
-            &self.seat_colors,
-            self.neutral_rgb,
-        );
+        let art = self.resolve_mounted_type(lib, type_id, pose.kind, pose.turret_model)?.clone();
+        let team = pose.owner.paint(self);
         match art.kind {
             TypeKind::Infantry {
                 shp,
@@ -700,7 +709,7 @@ impl Art {
             } => {
                 if let Some(body) = firing_frame {
                     return self.raster_shp(
-                        lib, &shp, body, shadow_start, Some(team), ShpAnchor::Infantry,
+                        lib, &shp, body, shadow_start, team, ShpAnchor::Infantry,
                     );
                 }
                 let (seq, anim, _, face_lock) = pick_infantry_draw(
@@ -740,7 +749,7 @@ impl Art {
                     &shp,
                     body,
                     shadow_start,
-                    Some(team),
+                    team,
                     ShpAnchor::Infantry,
                 )
             }
@@ -755,6 +764,7 @@ impl Art {
                     &stem,
                     &kit,
                     VehicleYaw {
+                        turret_model: pose.turret_model,
                         facing8: pose.facing,
                         chassis_yaw32: pose.chassis_yaw32,
                         turret_yaw32: pose.turret_yaw32,
@@ -783,7 +793,7 @@ impl Art {
                     &shp,
                     body,
                     shadow_start,
-                    Some(team),
+                    team,
                     ShpAnchor::Vehicle,
                 )
             }
@@ -794,7 +804,7 @@ impl Art {
                     &shp,
                     body,
                     shadow_start,
-                    Some(team),
+                    team,
                     ShpAnchor::Building,
                 )
             }
@@ -802,7 +812,14 @@ impl Art {
     }
 
     fn resolve_type(&mut self, lib: &Library, type_id: &str, kind_hint: u8) -> Option<&TypeArt> {
-        let key = normalize_id(type_id);
+        self.resolve_mounted_type(lib, type_id, kind_hint, 0)
+    }
+
+    fn resolve_mounted_type(
+        &mut self, lib: &Library, type_id: &str, kind_hint: u8, model: u16,
+    ) -> Option<&TypeArt> {
+        let mut key = normalize_id(type_id);
+        append_mount_key(&mut key, model);
         if self.types.contains_key(&key) {
             return self.types.get(&key).and_then(|v| v.as_ref());
         }
@@ -944,35 +961,35 @@ impl Art {
         })
     }
 
-    pub(super) fn raster_shp(
+    fn raster_shp(
         &self,
         lib: &Library,
         shp_name: &str,
         body: usize,
         shadow_start: usize,
-        team: Option<[u8; 3]>,
+        team: Paint,
         anchor: ShpAnchor,
     ) -> Option<CachedSprite> {
-        let pal = self.palette.as_ref()?;
+        let pal = self.house_palettes.get(team.0)?;
         let bytes = lib.read(shp_name).ok()?;
         let shp = Shp::parse(&bytes).ok()?;
         let sheet_w = shp.width.max(1);
         let sheet_h = shp.height.max(1);
-        let mut pixels = vec![0u8; sheet_w.saturating_mul(sheet_h).saturating_mul(4)];
+        let mut image = Image::new(sheet_w, sheet_h, Vec::new());
 
         if shadow_start > 0 {
             if let Ok(fr) = shp.frame(shadow_start + body) {
-                blit_frame_indices(&mut pixels, sheet_w, sheet_h, &fr, pal, None, true);
+                blit_frame_indices(&mut image, &fr, pal, FrameKind::Shadow);
             }
         }
         let fr = shp.frame(body).ok()?;
-        blit_frame_indices(&mut pixels, sheet_w, sheet_h, &fr, pal, team, false);
+        blit_frame_indices(&mut image, &fr, pal, FrameKind::Unit);
 
         // Fixed sheet-size anchor (not per-frame opaque bounds) so walk frames stay steady.
         let (ox, oy) = shp_sprite_offset(anchor, sheet_w, sheet_h);
-        let bytes = pixels.len();
+        let bytes = image.storage_bytes();
         Some(CachedSprite {
-            image: Image::new(sheet_w, sheet_h, pixels),
+            image,
             ox,
             oy,
             bytes,
@@ -986,23 +1003,32 @@ impl Art {
         kit_cell: &Rc<RefCell<Option<VxlVehicleKit>>>,
         yaw: VehicleYaw,
         hva_frame: usize,
-        team: [u8; 3],
+        team: Paint,
     ) -> Option<CachedSprite> {
-        let pal = VoxelPalette { colors: self.palette.as_ref()?, pages: self.voxel_pages.as_ref() };
+        let pal = VoxelPalette { colors: self.house_palettes.get(team.0)?, pages: self.voxel_pages.as_ref() };
+        // Independently cached mount planes also need the variant. The
+        // chassis and muzzle yaw continue through the existing depth pass.
+        let variant;
+        let key = if yaw.turret_model == 0 {
+            stem
+        } else {
+            variant = turret_stem(stem, yaw.turret_model);
+            variant.as_str()
+        };
         // Hit: borrow retained geometry only — no type-table walk.
         {
             let guard = kit_cell.borrow();
             if let Some(kit) = guard.as_ref() {
-                return raster_vehicle_kit(kit, pal, yaw, hva_frame, team, stem, &mut self.vehicle_layers);
+                return raster_vehicle_kit(kit, pal, yaw, hva_frame, team, key, &mut self.vehicle_layers);
             }
         }
-        let loaded = load_vxl_vehicle_kit(lib, stem)?;
+        let loaded = load_mounted_vehicle_kit(lib, stem, yaw.turret_model)?;
         match self.install_vxl_kit(kit_cell, loaded) {
             None => {
                 let guard = kit_cell.borrow();
-                raster_vehicle_kit(guard.as_ref()?, pal, yaw, hva_frame, team, stem, &mut self.vehicle_layers)
+                raster_vehicle_kit(guard.as_ref()?, pal, yaw, hva_frame, team, key, &mut self.vehicle_layers)
             }
-            Some(ephemeral) => raster_vehicle_kit(&ephemeral, pal, yaw, hva_frame, team, stem, &mut self.vehicle_layers),
+            Some(ephemeral) => raster_vehicle_kit(&ephemeral, pal, yaw, hva_frame, team, key, &mut self.vehicle_layers),
         }
     }
 
@@ -1160,7 +1186,7 @@ fn raster_vehicle_kit(
     pal: VoxelPalette<'_>,
     yaw: VehicleYaw,
     hva_frame: usize,
-    team: [u8; 3],
+    team: Paint,
     stem: &str,
     layers: &mut voxel_layers::Layers,
 ) -> Option<CachedSprite> {
@@ -1184,11 +1210,25 @@ fn raster_vehicle_kit(
             return Some(sprite);
         }
     }
-    rasterize_vxl(&kit.parts, pal, team, body_rad, turret_rad, frame)
+    rasterize_vxl(&kit.parts, pal, body_rad, turret_rad, frame)
         .map(voxel_layers::Plane::sprite)
 }
 
 fn load_vxl_vehicle_kit(lib: &Library, stem: &str) -> Option<VxlVehicleKit> {
+    load_mounted_vehicle_kit(lib, stem, 0)
+}
+
+fn turret_stem(stem: &str, model: u16) -> String {
+    if model == 0 { format!("{stem}tur") } else { format!("{stem}tur{model}") }
+}
+
+fn append_mount_key(key: &mut String, model: u16) {
+    if model != 0 {
+        let _ = write!(key, "|mount{model}");
+    }
+}
+
+fn load_mounted_vehicle_kit(lib: &Library, stem: &str, model: u16) -> Option<VxlVehicleKit> {
     let mut parts = Vec::with_capacity(3);
     parts.push(load_vxl_part(
         lib,
@@ -1196,7 +1236,8 @@ fn load_vxl_vehicle_kit(lib: &Library, stem: &str) -> Option<VxlVehicleKit> {
         &format!("{stem}.hva"),
     )?);
     // First part keeps body facing; tur + barl share absolute turret yaw when present.
-    if let Some(p) = load_vxl_part(lib, &format!("{stem}tur.vxl"), &format!("{stem}tur.hva")) {
+    let turret = turret_stem(stem, model);
+    if let Some(p) = load_vxl_part(lib, &format!("{turret}.vxl"), &format!("{turret}.hva")) {
         parts.push(p);
     }
     if let Some(p) = load_vxl_part(lib, &format!("{stem}barl.vxl"), &format!("{stem}barl.hva")) {
@@ -1273,12 +1314,11 @@ struct Frag {
 fn rasterize_vxl(
     parts: &[VxlPart],
     pal: VoxelPalette<'_>,
-    team: [u8; 3],
     body_rad: f32,
     turret_rad: Option<f32>,
     frame: usize,
 ) -> Option<voxel_layers::Plane> {
-    rasterize_voxel_parts(parts, pal, team, body_rad, turret_rad, frame, VoxelPass::Vehicle)
+    rasterize_voxel_parts(parts, pal, body_rad, turret_rad, frame, VoxelPass::Vehicle)
 }
 
 #[derive(Clone, Copy)]
@@ -1292,7 +1332,6 @@ enum VoxelPass {
 fn rasterize_voxel_parts(
     parts: &[VxlPart],
     pal: VoxelPalette<'_>,
-    team: [u8; 3],
     body_rad: f32,
     turret_rad: Option<f32>,
     frame: usize,
@@ -1413,9 +1452,8 @@ fn rasterize_voxel_parts(
                 let depth = rx + ry + rz * 2.0;
                 let (index, normal) = match (pal.pages, &lit_normals) {
                     (Some(vpl), Some((_, table))) => {
-                        // Material zero receives only the live scene gain.
-                        // The authored lookup has already shaded the surface.
-                        (vpl.lookup(table[usize::from(v.normal)], v.color), 0)
+                        let index = vpl.lookup(table[usize::from(v.normal)], v.color);
+                        (index, indexed_material(index))
                     }
                     _ => {
                         let ni = usize::from(v.normal).min((normals.len() / 3).checked_sub(1)?) * 3;
@@ -1423,7 +1461,7 @@ fn rasterize_voxel_parts(
                         (v.color, normal_code(x*cos + y*sin, x*sin - y*cos, z, light))
                     }
                 };
-                let rgba = pal.colors.rgba(index, Some(team));
+                let rgba = pal.colors.rgba(index, None);
                 if rgba[3] == 0 {
                     continue;
                 }
@@ -1660,7 +1698,7 @@ fn light_dir_map() -> [f32; 3] {
 fn normal_code(nx:f32,ny:f32,nz:f32,light:[f32;3])->u8 {
     let len=(nx*nx+ny*ny+nz*nz).sqrt().max(1e-6);
     let dot=(nx*light[0]+ny*light[1]+nz*light[2])/len;
-    1+(dot.clamp(0.0,1.0)*253.0).round() as u8
+    1+(dot.clamp(0.0,1.0)*252.0).round() as u8
 }
 
 fn normals_for(mode: u8) -> Option<&'static [f32]> {
@@ -1697,15 +1735,23 @@ fn decoded_normals(mode: u8) -> &'static [f32] {
         .as_slice()
 }
 
+enum FrameKind {
+    Shadow,
+    Unit,
+    Animation,
+}
+
+fn indexed_material(index: u8) -> u8 {
+    if (240..=254).contains(&index) { crate::canvas::EMISSIVE } else { 0 }
+}
+
 fn blit_frame_indices(
-    out: &mut [u8],
-    sheet_w: usize,
-    sheet_h: usize,
+    image: &mut Image,
     fr: &rera21_assets::shp::Frame,
     pal: &Palette,
-    team: Option<[u8; 3]>,
-    as_shadow: bool,
+    kind: FrameKind,
 ) {
+    let (sheet_w, sheet_h) = (image.w, image.h);
     for row in 0..fr.height {
         let dy = fr.y + row as i32;
         if dy < 0 || dy as usize >= sheet_h {
@@ -1721,7 +1767,8 @@ fn blit_frame_indices(
                 continue;
             }
             let di = (dy as usize * sheet_w + dx as usize) * 4;
-            if as_shadow {
+            if matches!(kind, FrameKind::Shadow) {
+                let out = &mut image.pixels;
                 // Only write where empty or replace with shadow (under body pass).
                 if out[di + 3] == 0 {
                     out[di] = 0;
@@ -1730,14 +1777,10 @@ fn blit_frame_indices(
                     out[di + 3] = SHADOW_A;
                 }
             } else {
-                let rgba = pal.rgba(idx, team);
-                if rgba[3] == 0 {
-                    continue;
+                image.pixels[di..di + 4].copy_from_slice(&pal.rgba(idx, None));
+                if matches!(kind, FrameKind::Unit) && indexed_material(idx) == crate::canvas::EMISSIVE {
+                    image.mark_emissive(di / 4);
                 }
-                out[di] = rgba[0];
-                out[di + 1] = rgba[1];
-                out[di + 2] = rgba[2];
-                out[di + 3] = rgba[3];
             }
         }
     }
@@ -1906,6 +1949,7 @@ fn write_sprite_cache_key(
     let id_start = buf.len();
     buf.push_str(type_id.trim());
     buf[id_start..].make_ascii_uppercase();
+    append_mount_key(buf, pose.turret_model);
     let face = pose.facing % FACINGS;
     let frame = pose.frame;
     let panic_slot = stance_tag.is_none()
@@ -1914,7 +1958,7 @@ fn write_sprite_cache_key(
         && pose.panicked
         && frame > 0;
     let panic_tag = if panic_slot { "|P" } else { "" };
-    let _ = write!(buf, "|{}|{}|{}|{}", pose.kind, pose.side, face, frame);
+    let _ = write!(buf, "|{}|{}|{}|{}", pose.kind, pose.owner.sprite_key(), face, frame);
     match (pose.chassis_yaw32, pose.turret_yaw32) {
         (Some(body), Some(tur)) => {
             let _ = write!(
@@ -3372,10 +3416,11 @@ mod tests {
     ) -> SpritePose {
         SpritePose {
             kind,
-            side,
+            owner: side.into(),
             facing,
             frame,
             turret_yaw32,
+            turret_model: 0,
             chassis_yaw32,
             panicked,
             stance: None,
@@ -3391,10 +3436,11 @@ mod tests {
     ) -> SpritePose {
         SpritePose {
             kind: KIND_INFANTRY,
-            side: 0,
+            owner: 0.into(),
             facing,
             frame,
             turret_yaw32: None,
+            turret_model: 0,
             chassis_yaw32: None,
             panicked,
             stance,
@@ -3447,6 +3493,20 @@ mod tests {
             idle1_facing: None,
             idle2_facing: None,
         }
+    }
+
+    #[test]
+    fn a_passenger_switches_mount_without_rotating_the_chassis_or_reusing_old_art() {
+        let mut pose = cache_pose(1, 0, 0, 0, Some(120), Some(320), false);
+        let original = sprite_cache_key("rig", pose);
+        assert_eq!(turret_stem("rig", 0), "rigtur");
+        pose.turret_model = 2;
+        let service = sprite_cache_key("rig", pose);
+        assert_ne!(original, service);
+        assert!(service.contains("|b320|t120"));
+        assert_eq!(turret_stem("rig", pose.turret_model), "rigtur2");
+        pose.turret_model = 0;
+        assert_eq!(sprite_cache_key("rig", pose), original);
     }
 
     #[test]
@@ -4456,10 +4516,11 @@ Idle1=56,15,0,W\nIdle2=71,14,0,E\n",
     fn idle_cache_keys_use_slot_anim_not_unit_or_still() {
         let pose_a = SpritePose {
             kind: KIND_INFANTRY,
-            side: 0,
+            owner: 0.into(),
             facing: 2,
             frame: 0,
             turret_yaw32: None,
+            turret_model: 0,
             chassis_yaw32: None,
             panicked: false,
             stance: None,
@@ -4575,6 +4636,8 @@ Idle1=56,15,0,W\nIdle2=71,14,0,E\n",
             recoil: Default::default(),
             vehicle_layers: Default::default(),
             deployments: HashMap::new(),
+            campaign_paints: Vec::new(),
+            house_palettes: Vec::new(),
             voxel_pages: None,
             beams: BeamBag::default(),
             idle_action_ticks: idle_action_period_ticks(&rules),
@@ -4701,7 +4764,7 @@ Idle1=56,15,0,W\nIdle2=71,14,0,E\n",
         let down=normal_code(0.0,0.0,-1.0,light);
         assert_eq!(down,1);
         assert!(top>down);
-        assert_eq!(normal_code(light[0],light[1],light[2],light),254);
+        assert_eq!(normal_code(light[0],light[1],light[2],light),253);
         let sample=|value|crate::lighting::BodyLight::from([value;3]).voxel(top)[0];
         assert!(sample(4096)>sample(3891));
         assert!(sample(3891)>sample(2048));
@@ -4773,13 +4836,13 @@ Idle1=56,15,0,W\nIdle2=71,14,0,E\n",
         let pal = Palette::parse(&[41; 768]).unwrap();
         let mut cache = voxel_layers::Layers::default();
         kit.parts.push(turret);
-        let team = [240, 80, 40];
+        let team = Paint(0);
         for body in [0, 72, 270, 513, 2059] {
             for tur in [0, 24, 71, 723, 2801, 5130, 9959] {
                 let a = yaw32_to_rad(body);
                 let b = yaw32_to_rad(tur);
                 let colors = VoxelPalette { colors: &pal, pages: None };
-                let expected = rasterize_vxl(&kit.parts, colors, team, a, Some(b), 0).unwrap().sprite();
+                let expected = rasterize_vxl(&kit.parts, colors, a, Some(b), 0).unwrap().sprite();
                 let got = cache.composite("vehicle", &kit.parts, colors, team, (a,b), 0).unwrap();
                 assert_eq!((got.ox,got.oy), (expected.ox,expected.oy));
                 assert_eq!(got.image, expected.image);

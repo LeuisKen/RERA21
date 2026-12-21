@@ -8,7 +8,6 @@ mod approach;
 #[derive(Clone, Debug)]
 pub(super) struct GroundHunt {
     rate: u32,
-    reset: u32,
     /// Usually empty. Some maps assign ids in a different order from placement.
     placement: Vec<u32>,
 }
@@ -17,19 +16,25 @@ pub(super) struct GroundHunt {
 const HUNT_RETRY_PERIOD: u32 = 15;
 
 impl Battle {
+    /// Reconsider a held approach when the target moves outside this
+    /// multiple of the approach radius, independently of a mission clock.
+    pub fn set_approach_reset(&mut self, multiplier: u32) {
+        self.approach_reset = multiplier;
+    }
+
     /// Set the mission rate independently of Guard, Attack and weapon reload.
     pub fn configure_ground_hunt(
-        &mut self, rate: u32, reset: u32, placements: &[(u32, u8)], hunters: &[u32],
+        &mut self, rate: u32, reset: u32, placements: &[(u32, u8)],
     ) {
-        let mut placement = Vec::new();
-        if hunters.iter().any(|&id| self.index_of(id).is_some_and(|i| self.is_ground_drive(i))) {
-            let drives = placements.iter().map(|&(id, _)| id)
-                .filter(|&id| self.index_of(id).is_some_and(|i| self.is_ground_drive(i)));
-            if !drives.clone().is_sorted() {
-                placement.extend(drives);
-            }
-        }
-        self.ground_hunt = Some(GroundHunt { rate, reset, placement });
+        // Formation ids reflect placement priority, not mission visitation.
+        // Preserve the authored interleaving of vehicles and foot soldiers
+        // only if the ordinary id pass would visit them out of order.
+        let ground = placements.iter().map(|&(id, _)| id).filter(|&id| {
+            self.index_of(id).is_some_and(|i| self.is_ground_drive(i) || self.is_walking_infantry(i))
+        });
+        let placement = if ground.clone().is_sorted() { Vec::new() } else { ground.collect() };
+        self.set_approach_reset(reset);
+        self.ground_hunt = Some(GroundHunt { rate, placement });
     }
 
     pub(super) fn timed_ground_hunter(&self, i: usize) -> bool {
@@ -38,9 +43,9 @@ impl Battle {
     }
 
     /// A guard and a hunter scheduled on the same frame share the scenario
-    /// sequence. On reordered maps, service the initial vehicles in map order.
+    /// sequence. On reordered maps, service the ground units in map order.
     /// Their new deadlines prevent a second visit in the mobile pass.
-    fn visit_placed_drives(&mut self) {
+    fn visit_placed_ground(&mut self) {
         let Some(config) = &mut self.ground_hunt else { return };
         if config.placement.is_empty() { return; }
         let mut ids = core::mem::take(&mut config.placement);
@@ -142,7 +147,7 @@ impl Battle {
             self.agents[i].engineer_target = None;
             self.agents[i].sleeping = false;
             self.agents[i].hunting = true;
-            self.agents[i].hunt_goal = None;
+            self.agents[i].firing_goal = None;
             self.agents[i].retaliate = false;
             self.agents[i].maneuver = Maneuver::None;
             if self.rotor_hunt_rate(i).is_some() || self.timed_ground_hunter(i) {
@@ -207,7 +212,7 @@ impl Battle {
                 self.agents[ui].maneuver = Maneuver::None;
             }
         }
-        self.visit_placed_drives();
+        self.visit_placed_ground();
     }
 
     pub(super) fn visit_ground_hunt(&mut self, ui: usize) {
@@ -218,7 +223,7 @@ impl Battle {
             return;
         }
         let Some(config) = &self.ground_hunt else { return };
-        let (rate, reset) = (config.rate, config.reset);
+        let (rate, reset) = (config.rate, self.approach_reset);
         // Refresh the search deadline even when retaining a live contact.
         // The next mission interval is drawn only after the approach visit.
         self.agents[ui].scan.schedule(self.tick, self.targeting_delay, &mut self.scenario_rng);
@@ -234,14 +239,14 @@ impl Battle {
         let contact = held.or_else(|| self.hunt_nearest_foe(ui).and_then(|id| self.index_of(id)));
         if let Some(ti) = contact {
             let target = self.units[ti].id;
-            let previous = held.and(self.agents[ui].hunt_goal);
+            let previous = held.and(self.agents[ui].firing_goal);
             self.agents[ui].order = Order::Attack { target };
             self.agents[ui].retaliate = false;
             self.ensure_occupancy();
-            self.agents[ui].hunt_goal = self.hunt_approach(ui, ti, previous, reset);
+            self.agents[ui].firing_goal = self.hunt_approach(ui, ti, previous, reset);
         } else {
             self.agents[ui].order = Order::Idle;
-            self.agents[ui].hunt_goal = None;
+            self.agents[ui].firing_goal = None;
         }
         let interval = rate.saturating_add(self.scenario_rng.range(0..=2)).max(1);
         self.agents[ui].scan.visit = self.tick.saturating_add(interval);

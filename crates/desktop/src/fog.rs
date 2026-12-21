@@ -3,9 +3,9 @@
 //! Explored bits stay lit (FogOfWar=no). With player `shroud.shp`, explored cells
 //! beside unexplored neighbours stamp soft edge frames; unexplored cells stay
 //! on the same flat lattice as their neighbours. Without the SHP, `Default` keeps the
-//! soft-diamond fallback. A single 1112×960 alpha mask is rebuilt only when
-//! vision revision/size or camera changes — never full-map scans or per-pixel
-//! `Terrain::pick`.
+//! soft-diamond fallback. With a fixed camera, changed bits in the packed
+//! sight map invalidate projected rows. Camera or grid changes rebuild the
+//! viewport without calling `Terrain::pick` for individual pixels.
 
 use crate::canvas::Canvas;
 use crate::library::Library;
@@ -20,6 +20,9 @@ const VIEW_H: i32 = 960;
 const ORIGIN_X: i32 = 556;
 const ORIGIN_Y: i32 = 480;
 const HALF_W: i32 = 30;
+// One bit per block inside the visible bounds, per row.
+const BLOCK: usize = 32;
+const _: () = assert!((VIEW_W as usize).div_ceil(BLOCK) <= u64::BITS as usize);
 const HALF_H: i32 = 15;
 const VIEW_PAD: i32 = 160;
 /// Soft rim past the iso diamond edge (manhattan units) — fallback path only.
@@ -58,6 +61,8 @@ pub struct Fog {
     mask: Vec<u8>,
     /// Conservative horizontal bounds of pixels that survive the final mask.
     rows: Vec<(u16, u16)>,
+    /// A set bit marks a block containing at least one non-clear pixel.
+    shaded: Vec<u64>,
     /// Decoded LSB bitset (1 = explored).
     bits: Vec<u8>,
     width: i32,
@@ -133,31 +138,77 @@ impl Fog {
             return;
         }
 
-        let bits_stale = self.width != key.width
-            || self.height != key.height
-            || self.revision != key.revision
-            || self.bits.len() != cells.div_ceil(8);
-        if bits_stale {
-            let Some(raw) = screen.map(|(_,b)|b).or_else(||vision_bits(state)) else {
+        let same_grid = self.width == key.width && self.height == key.height;
+        let bytes = cells.div_ceil(8);
+        let moved = self.cam != Some(cam) || self.mask.len() != mask_len();
+        let reload = !same_grid || self.revision != key.revision || self.bits.len() != bytes;
+        if !moved && !reload {
+            return;
+        }
+        let mut band = 0..VIEW_H as usize;
+        let radius = self.stamp_radius();
+        if reload {
+            let Some(raw) = screen.map(|(_, b)| b).or_else(|| vision_bits(state)) else {
                 self.release();
                 return;
             };
+            if same_grid && !moved && self.bits.len() == bytes && raw.len() == bytes {
+                band = self.changed_rows(raw, cam, radius);
+            }
             self.bits.clear();
-            self.bits.extend_from_slice(raw);
+            self.bits.extend_from_slice(&raw[..raw.len().min(bytes)]);
             self.width = key.width;
             self.height = key.height;
             self.revision = key.revision;
-            self.cam = None;
         }
-
-        let mask_stale = bits_stale || self.cam != Some(cam) || self.mask.len() != mask_len();
-        if mask_stale {
-            self.ensure_mask();
-            self.rebuild_mask(land, cam);
-            self.index_rows();
+        if !band.is_empty() {
+            self.mask.resize(mask_len(), 0);
+            self.rebuild_mask(land, cam, band.clone(), radius);
+            self.index_rows(band);
             self.cam = Some(cam);
             self.rebuilds = self.rebuilds.saturating_add(1);
         }
+    }
+
+    /// The opaque diamond can extend beyond a short SHP frame. Use the
+    /// decoded sheet size, including odd and non-standard mod dimensions.
+    fn stamp_radius(&self) -> i32 {
+        match &self.frames {
+            Some(frames) => frames
+                .iter()
+                .map(|f| (f.h + 1) / 2)
+                .fold(HALF_H + 1, i32::max),
+            None => (diamond_patch().h + 1) / 2,
+        }
+    }
+
+    /// Sight is already projected. A changed bit can alter the frame of
+    /// any of its eight neighbours, two half-tile heights in either direction.
+    /// Redraw the entire affected band so overlapping stamps also disappear
+    /// correctly when sight is gained, lost or reset.
+    fn changed_rows(&self, raw: &[u8], cam: (i32, i32), radius: i32) -> std::ops::Range<usize> {
+        let reach = radius + 2 * HALF_H;
+        let mut top = VIEW_H;
+        let mut bottom = 0;
+        for (byte, (&before, &after)) in self.bits.iter().zip(raw).enumerate() {
+            let mut diff = before ^ after;
+            while diff != 0 {
+                let index = (byte * 8 + diff.trailing_zeros() as usize) as i32;
+                diff &= diff - 1;
+                let y = index / self.width;
+                if y >= self.height {
+                    break;
+                }
+                let x = index % self.width;
+                let center = ((x + y) * HALF_H + ORIGIN_Y).saturating_sub(cam.1);
+                top = top.min(center.saturating_sub(reach));
+                bottom = bottom.max(center.saturating_add(reach));
+                if top <= 0 && bottom >= VIEW_H {
+                    return 0..VIEW_H as usize;
+                }
+            }
+        }
+        top.max(0) as usize..bottom.min(VIEW_H) as usize
     }
 
     /// Empty slice means no shroud. Each `[left, right)` includes feathered
@@ -166,23 +217,34 @@ impl Fog {
         &self.rows
     }
 
-    fn index_rows(&mut self) {
-        self.rows.clear();
-        self.rows
-            .extend(self.mask.chunks_exact(VIEW_W as usize).map(|row| {
-                let Some(left) = row.iter().position(|&a| a != 255) else {
-                    return (0, 0);
-                };
-                let last = row.iter().rposition(|&a| a != 255).unwrap_or(left);
-                (left as u16, (last + 1) as u16)
-            }));
+    fn index_rows(&mut self, band: std::ops::Range<usize>) {
+        const CLEAR: [u8; BLOCK] = [0; BLOCK];
+        self.rows.resize(VIEW_H as usize, (0, 0));
+        self.shaded.resize(VIEW_H as usize, 0);
+        for y in band {
+            let offset = y * VIEW_W as usize;
+            let row = &self.mask[offset..offset + VIEW_W as usize];
+            let Some(left) = row.iter().position(|&a| a != 255) else {
+                self.rows[y] = (0, 0);
+                self.shaded[y] = 0;
+                continue;
+            };
+            let right = row.iter().rposition(|&a| a != 255).unwrap_or(left) + 1;
+            self.rows[y] = (left as u16, right as u16);
+            let mut blocks = 0;
+            for (i, block) in row[left..right].chunks(BLOCK).enumerate() {
+                if block != &CLEAR[..block.len()] {
+                    blocks |= 1u64 << i;
+                }
+            }
+            self.shaded[y] = blocks;
+        }
     }
 
     /// The opaque margins can be copied as RGBA rows. Inside the bounds a
     /// second explored area can leave opaque pixels between the two areas.
     pub(crate) fn apply(&self, c: &mut Canvas) {
         static BLACK: [[u8; 4]; VIEW_W as usize] = [[0, 0, 0, 255]; VIEW_W as usize];
-        static CLEAR: [u8; VIEW_W as usize] = [0; VIEW_W as usize];
         let width = c.w.min(VIEW_W as usize);
         if width == 0 {
             return;
@@ -200,46 +262,50 @@ impl Fog {
             dst[..left * 4].copy_from_slice(&black[..left * 4]);
             dst[right * 4..].copy_from_slice(&black[..(width - right) * 4]);
             let base = y * VIEW_W as usize;
-            let alphas = &self.mask[base + left..base + right];
-            if alphas == &CLEAR[..alphas.len()] {
-                continue;
-            }
-            for (pixel, &a) in dst[left * 4..right * 4].chunks_exact_mut(4).zip(alphas) {
-                if a == 0 {
-                    continue;
+            let mut blocks = self.shaded[y];
+            while blocks != 0 {
+                let x0 = left + blocks.trailing_zeros() as usize * BLOCK;
+                if x0 >= right {
+                    break;
                 }
-                let keep = u16::from(255 - a);
-                pixel[0] = ((u16::from(pixel[0]) * keep) / 255) as u8;
-                pixel[1] = ((u16::from(pixel[1]) * keep) / 255) as u8;
-                pixel[2] = ((u16::from(pixel[2]) * keep) / 255) as u8;
-                pixel[3] = 255;
+                blocks &= blocks - 1;
+                let x1 = (x0 + BLOCK).min(right);
+                let alphas = &self.mask[base + x0..base + x1];
+                for (pixel, &a) in dst[x0 * 4..x1 * 4].chunks_exact_mut(4).zip(alphas) {
+                    if a != 0 {
+                        let keep = u16::from(255 - a);
+                        pixel[0] = ((u16::from(pixel[0]) * keep) / 255) as u8;
+                        pixel[1] = ((u16::from(pixel[1]) * keep) / 255) as u8;
+                        pixel[2] = ((u16::from(pixel[2]) * keep) / 255) as u8;
+                        pixel[3] = 255;
+                    }
+                }
             }
         }
     }
 
     fn release(&mut self) {
         self.rows.clear();
+        self.shaded.clear();
         self.mask.clear();
-        self.mask.shrink_to_fit();
         self.bits.clear();
-        self.bits.shrink_to_fit();
         self.width = 0;
         self.height = 0;
         self.revision = 0;
         self.cam = None;
     }
 
-    fn ensure_mask(&mut self) {
-        let n = mask_len();
-        if self.mask.len() != n {
-            self.mask.clear();
-            self.mask.resize(n, 0);
-        } else {
-            self.mask.fill(0);
-        }
-    }
-
-    fn rebuild_mask(&mut self, land: &Terrain, cam: (i32, i32)) {
+    fn rebuild_mask(
+        &mut self,
+        land: &Terrain,
+        cam: (i32, i32),
+        band: std::ops::Range<usize>,
+        radius: i32,
+    ) {
+        let band_top = band.start as i32;
+        let band_bottom = band.end as i32;
+        let pixels = band.start * VIEW_W as usize..band.end * VIEW_W as usize;
+        self.mask[pixels.clone()].fill(0);
         let max_z = 0;
         let (min_rx, max_rx, min_ry, max_ry) = cell_range_for_view(cam, max_z);
         let hw = HALF_W as f32;
@@ -255,6 +321,9 @@ impl Fog {
         for ry in min_ry..=max_ry {
             for rx in min_rx..=max_rx {
                 let (sx, sy) = cell_screen(land, rx, ry, cam);
+                if sy + radius <= band_top || sy - radius >= band_bottom {
+                    continue;
+                }
                 let off = (sx as f32) + hw < left
                     || (sx as f32) - hw > right
                     || (sy as f32) + hh < top
@@ -264,10 +333,10 @@ impl Fog {
                 if unexplored {
                     if !off {
                         if use_shp {
-                            stamp_solid_diamond(&mut self.mask, sx, sy);
+                            stamp_solid_diamond(&mut self.mask[pixels.clone()], sx, sy - band_top);
                         } else {
                             // Soft outer rim bleeds into explored neighbours.
-                            stamp_diamond(&mut self.mask, sx, sy);
+                            stamp_diamond(&mut self.mask[pixels.clone()], sx, sy - band_top);
                         }
                     }
                     continue;
@@ -295,7 +364,7 @@ impl Fog {
                     continue;
                 }
                 if let Some(art) = frames.as_ref().and_then(|f| f.get(usize::from(frame))) {
-                    stamp_frame(&mut self.mask, art, sx, sy);
+                    stamp_frame(&mut self.mask[pixels.clone()], art, sx, sy - band_top);
                 }
             }
         }
@@ -427,82 +496,56 @@ fn diamond_patch() -> &'static DiamondPatch {
 /// Stamp an unexplored iso diamond from the pre-rasterized soft patch.
 fn stamp_diamond(mask: &mut [u8], cx: i32, cy: i32) {
     let patch = diamond_patch();
-    let stride = patch.w as usize;
-    let dx0 = cx - patch.ox;
-    let dy0 = cy - patch.oy;
-    let x0 = dx0.max(0);
-    let y0 = dy0.max(0);
-    let x1 = (dx0 + patch.w).min(VIEW_W);
-    let y1 = (dy0 + patch.h).min(VIEW_H);
-    if x0 >= x1 || y0 >= y1 {
-        return;
-    }
-    for py in y0..y1 {
-        let src_row = ((py - dy0) as usize) * stride;
-        for px in x0..x1 {
-            let alpha = patch.alphas[src_row + (px - dx0) as usize];
-            if alpha != 0 {
-                max_blend(mask, px, py, alpha);
-            }
-        }
-    }
+    stamp_alpha(mask, &patch.alphas, patch.w, patch.h, cx - patch.ox, cy - patch.oy);
 }
 
-/// Opaque iso diamond for SHP path unexplored cells (edges come from frames).
+/// The diamond is identical at every integer center. Precompute the same
+/// half-pixel inclusion test as the rasterizer, then fill the covered runs.
 fn stamp_solid_diamond(mask: &mut [u8], cx: i32, cy: i32) {
-    let hw = SEAL_HW;
-    let hh = SEAL_HH;
-    let x0 = ((cx as f32) - hw).floor() as i32;
-    let x1 = ((cx as f32) + hw).ceil() as i32 + 1;
-    let y0 = ((cy as f32) - hh).floor() as i32;
-    let y1 = ((cy as f32) + hh).ceil() as i32 + 1;
-    let x0 = x0.max(0);
-    let y0 = y0.max(0);
-    let x1 = x1.min(VIEW_W);
-    let y1 = y1.min(VIEW_H);
-    if x0 >= x1 || y0 >= y1 {
-        return;
-    }
-    for py in y0..y1 {
-        for px in x0..x1 {
-            let mx = ((px as f32 + 0.5) - cx as f32).abs() / hw;
-            let my = ((py as f32 + 0.5) - cy as f32).abs() / hh;
-            if mx + my <= 1.0 {
-                max_blend(mask, px, py, 255);
-            }
+    const HALF: usize = HALF_H as usize + 1;
+    static SPANS: OnceLock<[i32; HALF]> = OnceLock::new();
+    let spans = SPANS.get_or_init(|| {
+        std::array::from_fn(|y| {
+            let my = (y as f32 + 0.5) / SEAL_HH;
+            (0..=HALF_W)
+                .take_while(|&x| (x as f32 + 0.5) / SEAL_HW + my <= 1.0)
+                .count() as i32
+        })
+    });
+    let height = (mask.len() / VIEW_W as usize) as i32;
+    for py in (cy - HALF as i32).max(0)..(cy + HALF as i32).min(height) {
+        let dy = if py < cy { cy - py - 1 } else { py - cy };
+        let reach = spans[dy as usize];
+        let left = (cx - reach).max(0);
+        let right = (cx + reach).min(VIEW_W);
+        if left < right {
+            let offset = py as usize * VIEW_W as usize;
+            mask[offset + left as usize..offset + right as usize].fill(255);
         }
     }
 }
 
 fn stamp_frame(mask: &mut [u8], frame: &ShroudFrame, cx: i32, cy: i32) {
-    let dx0 = cx - frame.w / 2;
-    let dy0 = cy - frame.h / 2;
-    let x0 = dx0.max(0);
-    let y0 = dy0.max(0);
-    let x1 = (dx0 + frame.w).min(VIEW_W);
-    let y1 = (dy0 + frame.h).min(VIEW_H);
-    if x0 >= x1 || y0 >= y1 {
-        return;
-    }
-    let stride = frame.w as usize;
-    for py in y0..y1 {
-        let src_row = ((py - dy0) as usize) * stride;
-        for px in x0..x1 {
-            let alpha = frame.alphas[src_row + (px - dx0) as usize];
-            if alpha != 0 {
-                max_blend(mask, px, py, alpha);
-            }
-        }
-    }
+    stamp_alpha(
+        mask, &frame.alphas, frame.w, frame.h,
+        cx - frame.w / 2, cy - frame.h / 2,
+    );
 }
 
-fn max_blend(mask: &mut [u8], x: i32, y: i32, alpha: u8) {
-    if x < 0 || y < 0 || x >= VIEW_W || y >= VIEW_H {
+fn stamp_alpha(mask: &mut [u8], src: &[u8], w: i32, h: i32, left: i32, top: i32) {
+    let height = (mask.len() / VIEW_W as usize) as i32;
+    let x0 = left.max(0);
+    let x1 = (left + w).min(VIEW_W);
+    if x0 >= x1 {
         return;
     }
-    let i = (y as usize) * (VIEW_W as usize) + (x as usize);
-    if i < mask.len() && alpha > mask[i] {
-        mask[i] = alpha;
+    let len = (x1 - x0) as usize;
+    for py in top.max(0)..(top + h).min(height) {
+        let a = (py - top) as usize * w as usize + (x0 - left) as usize;
+        let b = py as usize * VIEW_W as usize + x0 as usize;
+        for (dst, &alpha) in mask[b..b + len].iter_mut().zip(&src[a..a + len]) {
+            *dst = (*dst).max(alpha);
+        }
     }
 }
 
@@ -907,7 +950,7 @@ mod tests {
                 fog.mask[y * w + 31 + a] = a as u8;
             }
         }
-        fog.index_rows();
+        fog.index_rows(0..VIEW_H as usize);
         assert_eq!(fog.visible_rows().len(), VIEW_H as usize);
         assert_eq!(
             &fog.visible_rows()[..6],
@@ -1110,6 +1153,92 @@ mod tests {
         }
         assert!(hard > 0, "need solid diamond body");
         assert!(soft > 0, "soft rim alphas must remain");
+    }
+
+    #[test]
+    fn incremental_rows_equal_full_redraw_for_reveals_hides_and_camera_moves() {
+        let (root, lib) = test_lib_with_shroud();
+        let land = empty_land(&lib);
+        let state = shroud_state((2, 2), 2);
+        let mut deltas = [0u8; 15];
+        let mut canvas = Canvas::new();
+        let mut expected = Canvas::new();
+        for frames in [
+            None,
+            load_shroud_frames(&lib),
+            Some(vec![ShroudFrame {
+                w: 37,
+                h: 123,
+                alphas: (0..37 * 123).map(|i| (i % 256) as u8).collect(),
+            }; SHROUD_FRAME_MAX + 1]),
+        ] {
+            let mut fog = Fog { frames: frames.clone(), ..Fog::default() };
+            deltas.fill(0);
+            let mut cam = cam_for_cell(&land, 5, 4);
+            let mut buffers = None;
+            for rev in 1..=18 {
+                match rev {
+                    4 => deltas.fill(255),
+                    6 => cam.1 += 458,
+                    9 => cam.1 -= 931,
+                    12 => cam.0 += 90,
+                    13 => cam = cam_for_cell(&land, 5, 4),
+                    14 => deltas.fill(0),
+                    16 => deltas.fill(0x55),
+                    18 => {}
+                    _ => {
+                        let cell = (rev as usize * 47) % 120;
+                        deltas[cell / 8] ^= 1 << (cell % 8);
+                    }
+                }
+                let mut full = Fog { frames: frames.clone(), ..Fog::default() };
+                full.prepare_projected(&land, cam, &state, Some((rev, &deltas)));
+                let prior = fog.rebuilds;
+                fog.prepare_projected(&land, cam, &state, Some((rev, &deltas)));
+                if rev == 18 {
+                    assert_eq!(fog.rebuilds, prior);
+                }
+                let ptrs = (fog.mask.as_ptr(), fog.bits.as_ptr(), fog.shaded.as_ptr(), fog.rows.as_ptr());
+                assert_eq!(*buffers.get_or_insert(ptrs), ptrs);
+                assert!(fog.mask == full.mask, "mask revision {rev}");
+                assert!(fog.visible_rows() == full.visible_rows(), "bounds revision {rev}");
+                canvas.clear([48, 107, 239, 71]);
+                expected.clear([48, 107, 239, 71]);
+                fog.apply(&mut canvas);
+                apply_mask_reference(&mut expected, &full.mask);
+                assert!(canvas.pixels == expected.pixels, "pixels revision {rev}");
+            }
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn clipped_opaque_diamonds_keep_the_half_pixel_test() {
+        let w = VIEW_W as usize;
+        let mut actual = vec![71; w * 71];
+        let mut expected = actual.clone();
+        for (cx, cy) in [(-20, 2), (320, 31), (1111, 71), (460, 68), (340, 45)] {
+            stamp_solid_diamond(&mut actual, cx, cy);
+            for (i, alpha) in expected.iter_mut().enumerate() {
+                let dx = ((i % w) as f32 + 0.5 - cx as f32).abs() / SEAL_HW;
+                let dy = ((i / w) as f32 + 0.5 - cy as f32).abs() / SEAL_HH;
+                if dx + dy <= 1.0 {
+                    *alpha = 255;
+                }
+            }
+        }
+        assert!(actual == expected);
+    }
+
+    #[test]
+    fn changed_rows_ignore_padding_and_include_the_diagonal_neighbours() {
+        let fog = Fog { width: 9, height: 1, bits: vec![0, 0], ..Fog::default() };
+        let center = ORIGIN_Y + 8 * HALF_H;
+        let reach = 2 * HALF_H + 61;
+        let expected = (center - reach) as usize..(center + reach) as usize;
+        assert_eq!(fog.changed_rows(&[0, 1], (0, 0), 61), expected);
+        assert!(fog.changed_rows(&[0, 254], (0, 0), 61).is_empty());
+        assert!(fog.changed_rows(&[255, 255], (0, 3000), 61).is_empty());
     }
 
     #[test]

@@ -64,6 +64,14 @@ pub struct OrderBank {
     scratch: Vec<u32>,
     /// Reused (unit, pending) pairs for [`Battle::tick_order_queues`].
     ready: Vec<(u32, Pending)>,
+    /// Zero until the native mission loop takes over command execution.
+    pub(super) next_activation: u64,
+    /// Mobile units eligible for a mission visit after movement.
+    pub(super) unfold_ready: Vec<u32>,
+    pub(super) visit_order: Vec<(u64, u32)>,
+    /// Previous ground cells for this tick's successful vehicle crossings.
+    /// Keep stable IDs because the living roster can be compacted before input.
+    pub(super) vacated_ground: Vec<(usize, u32)>,
     effects: Vec<OrderEffect>,
     alliance: Vec<AllianceIntent>,
     /// Packed pairs `(lo, hi)` of allied sides from runtime toggles.
@@ -161,7 +169,7 @@ impl Battle {
         if self.winner.is_some() || ids.is_empty() {
             return 0;
         }
-        if matches!(spec.kind, OrderKind::Move | OrderKind::ForceMove | OrderKind::AttackMove)
+        if matches!(spec.kind, OrderKind::Move | OrderKind::ForceMove | OrderKind::AttackMove | OrderKind::Gather)
             && spec.focus.cell().is_some_and(|(x, y)| !self.in_bounds(x, y) || !self.player_dest_playable(x, y))
         {
             return 0;
@@ -218,9 +226,9 @@ impl Battle {
         if !spec.kind.target_optional() && spec.focus.is_none() {
             return 0;
         }
-        // Attack first resolves weapon eligibility. Only recipients should
-        // interrupt their previous work, including pending waypoints.
-        if spec.kind != OrderKind::Attack {
+        // Attack and Gather resolve eligibility per actor. Only recipients
+        // should interrupt their previous work, including pending waypoints.
+        if !matches!(spec.kind, OrderKind::Attack | OrderKind::Gather) {
             self.cancel_unit_orders(ids);
         }
         match spec.kind {
@@ -246,7 +254,7 @@ impl Battle {
                         }
                     }
                 }
-                self.move_to(ids, x, y);
+                self.move_mobile_group(ids, x, y, true);
                 self.count_group_moved(ids)
             }
             OrderKind::ForceMove => {
@@ -314,6 +322,7 @@ impl Battle {
                 let mut n = 0u32;
                 for &id in ids {
                     if self.exec_gather(id, spec.focus) {
+                        self.cancel_unit_orders(&[id]);
                         n = n.saturating_add(1);
                     }
                 }
@@ -928,10 +937,7 @@ impl Battle {
             return;
         };
         self.agents[i].garrison_target = None;
-        self.agents[i].order = Order::Attack { target };
-        self.agents[i].retaliate = false;
-        self.agents[i].path_outside = false;
-        self.agents[i].maneuver = Maneuver::None;
+        self.assign_explicit_attack(i, target);
         self.agents[i].sleeping = false;
         self.agents[i].hunting = false;
     }
@@ -1055,7 +1061,7 @@ impl Battle {
         let Some(ui) = self.index_of(id) else {
             return false;
         };
-        if self.agents[ui].mobility == super::MOBILITY_FLY {
+        if self.agents[ui].mobility == super::MOBILITY_FLY || !self.mutual_order_partners(ui, ti) {
             return false;
         }
         // Approach the carrier; match applies real passenger sizes via Board effect.
@@ -1085,6 +1091,20 @@ impl Battle {
             return false;
         }
         let (x, y) = (self.units[di].x, self.units[di].y);
+        if self.facility_kind(dock) == Some(super::BuildingUse::Service) {
+            if !self.enter(&[id], dock, super::BuildingUse::Service) {
+                return false;
+            }
+            self.order_bank.effects.push(OrderEffect::HarvestStop { unit: id });
+            return true;
+        }
+        // The economy reserves a refinery berth, not the building origin.
+        // Finish the current drive segment before recalling or rerouting.
+        if self.index_of(id).is_some_and(|i| self.agents[i].worker) {
+            self.stop(&[id]);
+            self.order_bank.effects.push(OrderEffect::RearmDock { unit: id, dock });
+            return true;
+        }
         // Sortie craft: dock_sorties; ground units: move to dock cell.
         self.dock_sorties(&[id]);
         if self.living_player(id) {
@@ -1106,10 +1126,10 @@ impl Battle {
         let Some((x, y)) = focus.cell() else {
             return false;
         };
-        if !self.in_bounds(x, y) {
+        if !self.in_bounds(x, y) || !self.move_mobile_group(&[id], x, y, false) {
             return false;
         }
-        self.move_to(&[id], x, y);
+        self.pin_resource_target(id, x, y);
         self.order_bank.effects.push(OrderEffect::GatherAt {
             unit: id,
             x,
@@ -1166,6 +1186,45 @@ impl Battle {
             }
             None => false,
         }
+    }
+
+    /// A mission visit schedules one simulation deadline. Draw only when
+    /// arming a visit, so presentation never advances the scenario stream.
+    pub fn next_mission_interval(&mut self, base: u32) -> u32 {
+        base.saturating_add(self.scenario_rng.range(0..=2)).max(1)
+    }
+
+    /// Grid ownership can transfer ahead of the end of a vehicle track.
+    pub fn worker_in_transit(&self, id: u32) -> bool {
+        self.index_of(id).is_some_and(|i| {
+            let a = &self.agents[i];
+            a.move_cooldown > 0 && a.motion.stride != 0
+        })
+    }
+
+    /// Only a plain drive has Move visits. After reserving the last cell,
+    /// continue an existing drive until the stride finishes. An idle worker
+    /// coasting after Stop must not start a new Move mission.
+    pub fn worker_move_active(&self, id: u32, finishing: bool) -> bool {
+        self.index_of(id).is_some_and(|i| {
+            let a = &self.agents[i];
+            a.worker && self.units[i].hp > 0 && !a.sleeping && !a.hunting
+                && matches!(a.maneuver, Maneuver::None)
+                && (matches!(a.order, Order::Move { .. })
+                    || (finishing && matches!(a.order, Order::Idle)
+                        && a.move_cooldown > 0 && a.motion.stride != 0))
+        })
+    }
+
+    /// A manual route, attack or hold retains control over the worker.
+    pub fn worker_order_active(&self, id: u32) -> bool {
+        self.index_of(id).is_some_and(|i| {
+            let a = &self.agents[i];
+            !matches!(a.order, Order::Idle)
+                || !matches!(a.maneuver, Maneuver::None)
+                || a.sleeping
+                || (a.move_cooldown > 0 && a.motion.stride != 0)
+        })
     }
 
     /// Idle for queue purposes: agent order is Idle (maneuver may still be Hold/Advance).
@@ -1274,6 +1333,26 @@ mod tests {
             kind: KIND_INFANTRY,
         });
         Battle::new(96, 96, units, vec![false; 96 * 96])
+    }
+
+    #[test]
+    fn worker_move_excludes_other_orders_and_only_finishes_a_known_drive() {
+        let mut b = roster(1, KIND_TANK);
+        b.set_worker(1, true);
+        b.move_to(&[1], 7, 4);
+        assert!(b.worker_move_active(1, false));
+        b.agents[0].maneuver = Maneuver::Advance { x: 7, y: 4 };
+        assert!(!b.worker_move_active(1, true));
+        b.agents[0].maneuver = Maneuver::None;
+        b.agents[0].order = Order::Attack { target: 2 };
+        assert!(!b.worker_move_active(1, true));
+        b.agents[0].order = Order::Idle;
+        b.agents[0].move_cooldown = 1;
+        b.agents[0].motion.stride = 4;
+        assert!(!b.worker_move_active(1, false));
+        assert!(b.worker_move_active(1, true));
+        b.agents[0].move_cooldown = 0;
+        assert!(!b.worker_move_active(1, true));
     }
 
     fn destinations(b: &Battle, count: u32) -> Vec<(i32, i32)> {

@@ -153,7 +153,7 @@ impl Battle {
         &self.projectiles.fragment_effects
     }
 
-    pub(in crate::battle) fn admit_vehicle_loss(&mut self, ui: usize) {
+    pub(in crate::battle) fn admit_combat_loss(&mut self, ui: usize) {
         let Some(key) = self.abilities.rows.get(ui).map(|row| row.type_key) else {
             return;
         };
@@ -166,7 +166,15 @@ impl Battle {
             .and_then(|i| profile.explosions_ticks.get(i))
             .copied();
         let target = self.units[ui].id;
-        let (origin, _) = self.surface_position_at(ui);
+        let (mut origin, _) = self.surface_position_at(ui);
+        // Projectiles and ground effects share the same origin in leptons.
+        // Even dimensions have their center between two cell centers.
+        if self.units[ui].kind == crate::battle::KIND_BASE
+            && let Some(fp) = self.footprint(target)
+        {
+            origin[0] += (fp.w - 1) * 128;
+            origin[1] += (fp.h - 1) * 128;
+        }
         loss.origin = origin;
         let [x, y, z] = origin;
         for &(index, motion) in &loss.pieces {

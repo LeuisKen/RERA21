@@ -14,7 +14,7 @@ use cameo::{
     hover_tip_box, hover_tip_text_max_w, normalize_type_id, quantity_label_offset,
     reconcile_catalog_items, resolve_cameo_shp_name, status_label_offset,
     same_type_id, show_cameo_quantity, sort_key_for_card, support_cameo_title, support_display_name, CameoRulesMeta,
-    CameoStripOrder, TAB_DEFENSE, TAB_INFANTRY, TAB_STRUCTURES, TAB_VEHICLE, TICKS_PER_SECOND,
+    CameoStripOrder, TAB_DEFENSE, TAB_INFANTRY, TAB_STRUCTURES, TAB_VEHICLE,
 };
 use indicators::{power_title, PowerMeter, RadarCover};
 use radar::{draw_radar_contents, RadarShroudCache, RadarSources, VisionSnap};
@@ -115,6 +115,23 @@ const CHROME_NAMES: &[&str] = &[
     "gclock2.shp",
 ];
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SidebarReadout {
+    Funds,
+    Elapsed(u32),
+    Both(u32),
+}
+
+impl SidebarReadout {
+    pub(crate) fn for_seat(observer: bool, show_clock: bool, seconds: u32) -> Self {
+        match (observer, show_clock) {
+            (true, _) => Self::Elapsed(seconds),
+            (false, true) => Self::Both(seconds),
+            (false, false) => Self::Funds,
+        }
+    }
+}
+
 /// Right-side HUD with pause / menu overlays and production controls.
 #[derive(Default)]
 pub struct Hud {
@@ -153,6 +170,7 @@ pub struct Hud {
     radar_sources: RadarSources,
     radar_cover: RadarCover,
     power_meter: PowerMeter,
+    grid_caption: Option<(Power, String)>,
     /// Mission cue 55 radar alerts (dedupe / expiry / visibility).
     radar_events: RadarEventState,
     /// Support list keys cached only when the live list identity changes.
@@ -214,6 +232,7 @@ enum TipHoverId {
     Build(String),
     Support(usize),
     Other(i32, i32),
+    Field(u32),
 }
 
 struct ShpArt {
@@ -268,6 +287,7 @@ impl Hud {
         self.seat_colors = out;
     }
 
+    #[cfg(test)]
     /// Draw sidebar chrome, production, radar, mission tips, and menu overlay.
     #[allow(clippy::too_many_arguments)]
     pub fn draw(
@@ -279,6 +299,24 @@ impl Hud {
         speed: u32,
         land: &Terrain,
         cam: (i32, i32),
+    ) {
+        self.draw_battle(c, lib, state, input, speed, land, cam, None, SidebarReadout::Funds, None);
+    }
+
+    /// Draw sidebar chrome, production, radar, mission tips, and menu overlay.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draw_battle(
+        &mut self,
+        c: &mut Canvas,
+        lib: &Library,
+        state: &BattleResponse,
+        input: &Input,
+        speed: u32,
+        land: &Terrain,
+        cam: (i32, i32),
+        hovered: Option<u32>,
+        readout: SidebarReadout,
+        owners: Option<(&rera21_match::battle::BattleSession, &crate::art::Art)>,
     ) {
         self.ensure_assets(lib);
         self.pending_pause.clear();
@@ -352,7 +390,7 @@ impl Hud {
         self.blit_sheet(c, "side3.shp", 0, sx, sidebar_end_y);
         self.blit_sheet(c, "addon.shp", 0, sx, sidebar_end_y + side3_h);
 
-        self.draw_credits_clock(c, sx, 0, SIDEBAR_W, credits_h, *credits, *tick);
+        self.draw_credits_clock(c, credits_h, *credits, readout);
 
         let radar_w = self.art_w(radar_name, SIDEBAR_W);
         let mini = layout_minimap(sx, radar_y, radar_w, radar_h);
@@ -369,6 +407,7 @@ impl Hud {
             units,
             &input.selected,
             &self.seat_colors,
+            owners,
             vision_snap,
             cam,
             rules,
@@ -629,6 +668,13 @@ impl Hud {
                 c.outline(hx, hy, hw, hh, ink);
             }
             self.update_hover_tip(c, input.hover, hx, hy, hw, hh);
+        } else if !self.menu && !self.paused
+            && let Some(id) = hovered
+            && let Ok(i) = units.binary_search_by_key(&id, |u| u.id)
+            && units[i].hp > 0
+            && let Some(key) = units[i].type_id.as_deref()
+        {
+            self.draw_field_tip(c, input.hover, id, key);
         } else {
             self.clear_hover_tip_state();
         }
@@ -983,11 +1029,11 @@ impl Hud {
         self.ui_clock = Some(time);
     }
 
-    fn ui_now(&self) -> Instant {
+    pub(crate) fn ui_now(&self) -> Instant {
         self.ui_clock.unwrap_or_else(Instant::now)
     }
 
-    fn clear_hover_tip_state(&mut self) {
+    pub(crate) fn clear_hover_tip_state(&mut self) {
         self.tip.clear();
         self.tip_bounds = None;
         self.tip_hover_id = TipHoverId::None;
@@ -1012,29 +1058,47 @@ impl Hud {
         hit
     }
 
-    fn update_hover_tip(
-        &mut self,
-        c: &mut Canvas,
-        hover: (i32, i32),
-        hx: i32,
-        hy: i32,
-        hw: i32,
-        hh: i32,
-    ) {
+    /// Only a target from the current visible battlefield can arm a name.
+    /// A moving target can change under a stationary pointer.
+    fn draw_field_tip(&mut self, c: &mut Canvas, hover: (i32, i32), id: u32, key: &str) {
+        let next = TipHoverId::Field(id);
+        let changed = (self.tip_hover_id != next).then_some(next);
+        if !self.tip_ready(hover, changed) {
+            return;
+        }
+        if self.tip.is_empty() {
+            let Some(a) = self.assets.as_ref() else { return };
+            self.tip = cameo::techno_display_name(Some(&a.rules_ini), Some(&a.csf), key);
+            if self.tip.is_empty() {
+                self.tip_suppress = true;
+                return;
+            }
+        }
+        use crate::menu::font;
+        const SIZE: u32 = 15;
+        const PAD: i32 = 4;
+        let (tw, th) = font::measure_wrap(&self.tip, BATTLE_W - 2 * PAD, SIZE);
+        let w = (tw + 2 * PAD).min(BATTLE_W);
+        let h = (th + 2).min(crate::game::BAR_Y0);
+        let x = hover.0.clamp(0, BATTLE_W - w);
+        let y = if hover.1 + 16 + h <= crate::game::BAR_Y0 {
+            hover.1 + 16
+        } else {
+            (hover.1 - 16 - h).max(0)
+        };
+        let ink = sidebar_ink(self.side);
+        c.labels.cover(x, y, w, h, c.w as i32);
+        c.rect(x, y, w, h, [0, 0, 0, 255]);
+        c.outline(x, y, w, h, ink);
+        font::label_wrap(c, &self.tip, x + PAD, y + 1, w - 2 * PAD, h - 2, SIZE, ink);
+        self.tip_bounds = Some((x, y, w, h));
+    }
+
+    fn tip_ready(&mut self, hover: (i32, i32), new_id: Option<TipHoverId>) -> bool {
         let now = self.ui_now();
         let moved = self.tip_last_pos != Some(hover);
-        let (key_changed, new_id) = match self.hit_at(hover.0, hover.1) {
-            Some(h) if !h.catch_all && !h.title.is_empty() => {
-                if tip_hover_matches(&self.tip_hover_id, h) {
-                    (false, None)
-                } else {
-                    (true, Some(tip_hover_id_from(h)))
-                }
-            }
-            _ => (true, Some(TipHoverId::None)),
-        };
         // Pointer move or new control restarts the real-time delay / hide window.
-        if moved || key_changed {
+        if moved || new_id.is_some() {
             self.tip_suppress = false;
             self.tip_last_pos = Some(hover);
             if let Some(id) = new_id {
@@ -1047,12 +1111,12 @@ impl Hud {
         }
 
         if self.tip_suppress {
-            return;
+            return false;
         }
 
         let hover_at = self.tip_hover_at.unwrap_or(now);
         if now.saturating_duration_since(hover_at) < TIP_SHOW_DELAY {
-            return;
+            return false;
         }
 
         let shown_at = match self.tip_shown_at {
@@ -1067,9 +1131,34 @@ impl Hud {
             self.tip_bounds = None;
             self.tip_shown_at = None;
             self.tip_suppress = true;
-            return;
+            return false;
         }
 
+        true
+    }
+
+    fn update_hover_tip(
+        &mut self,
+        c: &mut Canvas,
+        hover: (i32, i32),
+        hx: i32,
+        hy: i32,
+        hw: i32,
+        hh: i32,
+    ) {
+        let new_id = match self.hit_at(hover.0, hover.1) {
+            Some(h) if !h.catch_all && !h.title.is_empty() => {
+                if tip_hover_matches(&self.tip_hover_id, h) {
+                    None
+                } else {
+                    Some(tip_hover_id_from(h))
+                }
+            }
+            _ => Some(TipHoverId::None),
+        };
+        if !self.tip_ready(hover, new_id) {
+            return;
+        }
         // Title may refresh (support timer) without resetting the stay window.
         // Clone only when the visible text actually changes.
         let title_update = match self.hit_at(hover.0, hover.1) {
@@ -1120,6 +1209,7 @@ impl Hud {
         self.radar_cover = RadarCover::default();
         self.radar_sources = RadarSources::default();
         self.power_meter = PowerMeter::default();
+        self.grid_caption = None;
         self.radar_shroud.clear();
         let sidebar_pal = load_pal(lib, "sidebar.pal");
         let cameo_pal = load_pal(lib, "cameo.pal");
@@ -1263,28 +1353,78 @@ impl Hud {
         self.seed_contract_hits();
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn draw_credits_clock(
         &self,
         c: &mut Canvas,
-        sx: i32,
-        sy: i32,
-        width: i32,
         height: i32,
         credits: u32,
-        tick: u32,
+        readout: SidebarReadout,
     ) {
-        let mid_y = sy + height / 2 - 3;
-        c.text(
-            &credits.to_string(),
-            sx + CREDITS_TEXT_LEFT,
-            mid_y,
-            12,
-            COLOR_GOLD,
-        );
-        let clock = format_sim_clock(tick);
-        let clock_x = sx + width - CLOCK_TEXT_RIGHT - text_width(&clock, 12);
-        c.text(&clock, clock_x, mid_y, 12, COLOR_GOLD);
+        let y = height / 2 - 3;
+        let text = match readout {
+            SidebarReadout::Funds => credits.to_string(),
+            SidebarReadout::Elapsed(seconds) => {
+                let template = self.assets.as_ref()
+                    .and_then(|a| a.csf.get("txt_time_format_hours"))
+                    .map(String::as_str);
+                observer_time(seconds, template)
+            }
+            SidebarReadout::Both(seconds) => {
+                let clock = compact_time(seconds);
+                let x = SIDEBAR_X + SIDEBAR_W - CLOCK_TEXT_RIGHT - text_width(&clock, 12);
+                c.text(&credits.to_string(), SIDEBAR_X + CREDITS_TEXT_LEFT, y, 12, COLOR_GOLD);
+                c.text(&clock, x, y, 12, COLOR_GOLD);
+                return;
+            }
+        };
+        let x = SIDEBAR_X + (SIDEBAR_W - text_width(&text, 12)) / 2;
+        c.text(&text, x, y, 12, COLOR_GOLD);
+    }
+
+    /// The selected building's readout stays attached to its projected footprint
+    /// when the pointer moves away. It has no hit region or hover delay.
+    pub(crate) fn draw_structure_readout(
+        &mut self,
+        c: &mut Canvas,
+        session: &rera21_match::battle::BattleSession,
+        selected: &[u32],
+        poses: &[crate::motion::Pose],
+        power: &Power,
+    ) {
+        use crate::menu::font;
+        use rera21_match::battle::StructureReadout;
+        let &[id] = selected else { return };
+        let Some(kind) = session.structure_readout(id) else { return };
+        let Some((fw, fh)) = session.structure_size(id) else { return };
+        let Some(pose) = crate::input::pose_by_id(poses, id) else { return };
+        let (cx, cy) = crate::input::building_art_center(pose, fw, fh);
+        let Some(assets) = self.assets.as_ref() else { return };
+        let title = match kind {
+            StructureReadout::Primary => {
+                let key = if fw == 1 { "txt_pri" } else { "txt_primary" };
+                assets.csf.get(key).map_or("主要", String::as_str)
+            }
+            StructureReadout::Grid => {
+                if self.grid_caption.as_ref().is_none_or(|(previous, _)| previous != power) {
+                    let format = assets.csf.get("txt_power_drain2").map(String::as_str);
+                    let title = power_title(format, power).replace(['\r', '\n'], " ");
+                    self.grid_caption = Some((power.clone(), title));
+                }
+                let Some((_, title)) = &self.grid_caption else { return };
+                title.as_str()
+            }
+        };
+        let width = font::line_width(title, TIP_FONT_SIZE) + TIP_PAD_X * 2;
+        let height = TIP_FONT_SIZE as i32 + TIP_PAD_Y * 2;
+        let x = cx - width / 2;
+        let y = cy - crate::terrain::HALF_H - height;
+        if x >= BATTLE_W || x + width <= 0 || y >= CANVAS_H || y + height <= 0 {
+            return;
+        }
+        let ink = [0, 255, 112, 255];
+        c.rect(x, y, width, height, [0, 0, 0, 255]);
+        c.outline(x, y, width, height, ink);
+        font::label(c, title, x, y + TIP_PAD_Y, width, TIP_FONT_SIZE, true, ink);
     }
 
     fn draw_power_column(
@@ -2071,8 +2211,16 @@ fn side_power_pos(side: u8) -> (i32, i32) {
     }
 }
 
-fn format_sim_clock(tick: u32) -> String {
-    let seconds = tick / TICKS_PER_SECOND;
+fn observer_time(seconds: u32, template: Option<&str>) -> String {
+    let t = seconds.min(100 * 3600 - 1);
+    let time = format!("{:02}:{:02}:{:02}", t / 3600, t / 60 % 60, t % 60);
+    match template.and_then(|s| s.split_once("%02d:%02d:%02d")) {
+        Some((prefix, suffix)) => format!("{prefix}{time}{suffix}"),
+        None => time,
+    }
+}
+
+fn compact_time(seconds: u32) -> String {
     let h = seconds / 3600;
     let m = (seconds % 3600) / 60;
     let s = seconds % 60;
@@ -2560,11 +2708,45 @@ mod tests {
     }
 
     #[test]
-    fn sim_clock_splits_at_hour() {
-        assert_eq!(format_sim_clock(0), "0:00");
-        assert_eq!(format_sim_clock(15), "0:01");
-        assert_eq!(format_sim_clock(15 * 60), "1:00");
-        assert_eq!(format_sim_clock(15 * 3600), "1:00:00");
+    fn sidebar_clock_uses_elapsed_seconds_for_the_current_seat() {
+        assert_eq!(SidebarReadout::for_seat(false, false, 95), SidebarReadout::Funds);
+        assert_eq!(SidebarReadout::for_seat(false, true, 95), SidebarReadout::Both(95));
+        for show_clock in [false, true] {
+            assert_eq!(SidebarReadout::for_seat(true, show_clock, 95), SidebarReadout::Elapsed(95));
+        }
+        assert_eq!(compact_time(0), "0:00");
+        assert_eq!(compact_time(95), "1:35");
+        assert_eq!(compact_time(3600), "1:00:00");
+        assert_eq!(observer_time(95, None), "00:01:35");
+        assert_eq!(observer_time(3600, Some("[%02d:%02d:%02d]")), "[01:00:00]");
+        assert_eq!(observer_time(360000, None), "99:59:59");
+    }
+
+    #[test]
+    fn funds_and_observer_time_each_occupy_the_center_unless_both_are_requested() {
+        let hud = Hud::default();
+        let mut canvas = Canvas::new();
+        let mut ink = |readout, credits| {
+            canvas.rect(SIDEBAR_X, 0, SIDEBAR_W, CREDITS_FALLBACK_H, [0, 0, 0, 255]);
+            hud.draw_credits_clock(&mut canvas, CREDITS_FALLBACK_H, credits, readout);
+            let mut span = (SIDEBAR_W, 0);
+            for y in 0..CREDITS_FALLBACK_H {
+                for x in 0..SIDEBAR_W {
+                    let offset = (y * CANVAS_W + SIDEBAR_X + x) as usize * 4;
+                    if canvas.pixels[offset] == COLOR_GOLD[0] {
+                        span = (span.0.min(x), span.1.max(x));
+                    }
+                }
+            }
+            span
+        };
+        let (x, right) = ink(SidebarReadout::Funds, 1000);
+        assert!(x > 40 && x < SIDEBAR_W / 2 && right > SIDEBAR_W / 2 && right < 128);
+        let observer = ink(SidebarReadout::Elapsed(65), 1000);
+        assert_eq!(observer, ink(SidebarReadout::Elapsed(65), 0));
+        assert!(observer.0 < x && observer.1 > right);
+        let (left, end) = ink(SidebarReadout::Both(65), 1000);
+        assert!(left < 32 && end > SIDEBAR_W - 32);
     }
 
     #[test]
@@ -3938,6 +4120,31 @@ mod tests {
         assert!(bx + bw <= BATTLE_W, "hover tip stays in the battle strip");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn field_names_wait_for_the_same_object_and_stay_inside_the_view() {
+        let mut hud = Hud::default();
+        let mut c = Canvas::new();
+        let t = Instant::now();
+        let pos = (BATTLE_W - 2, crate::game::BAR_Y0 - 2);
+        hud.set_capture_time(t);
+        hud.draw_field_tip(&mut c, pos, 7, "A");
+        assert!(hud.tip_bounds.is_none());
+        hud.set_capture_time(t + TIP_SHOW_DELAY);
+        hud.tip = "Sample".into();
+        hud.draw_field_tip(&mut c, pos, 7, "A");
+        let (x, y, w, h) = hud.tip_bounds.unwrap();
+        assert!(x >= 0 && y >= 0 && x + w <= BATTLE_W && y + h <= pos.1);
+        hud.draw_field_tip(&mut c, pos, 8, "B");
+        assert!(hud.tip.is_empty() && hud.tip_bounds.is_none());
+        hud.set_capture_time(t + TIP_SHOW_DELAY * 2);
+        assert!(hud.tip_ready(pos, None));
+        hud.set_capture_time(t + TIP_SHOW_DELAY * 2 + TIP_HIDE_AFTER);
+        assert!(!hud.tip_ready(pos, None));
+        assert!(hud.tip_suppress);
+        hud.clear_hover_tip_state();
+        assert!(!hud.tip_suppress);
     }
 
     #[test]

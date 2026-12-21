@@ -621,7 +621,8 @@ Options:
   --speed N             Playback gear 0..{MAX_SPEED} (default: {DEFAULT_SPEED})
   --faction N           Player side 0..1 (ra2) or 0..2 (yuri); default {DEFAULT_FACTION}
   --frames N            Exit after N presented frames
-  --offscreen           Draw without a window, one simulation step per frame (requires --frames)
+  --offscreen           Draw without a window (requires --frames). One step per frame by default.
+                        Use '0 realtime' in --script for the live clock and submission timestamps.
   --snapshot PATH       Write a PNG snapshot path when frames complete
   --script PATH         Optional scripted input path
   --seed N              Match seed (interactive: fresh per start; --frames: map CRC)

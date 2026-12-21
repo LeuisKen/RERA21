@@ -26,6 +26,9 @@ const DEG_PER_OCTANT: u16 = 45;
 pub(super) struct Turret {
     /// First installation. Rebinding weapons does not restart the mount.
     installed_at: u32,
+    /// Visual assembly selected for the active weapon. Its bearing is
+    /// independent of the chassis and survives a passenger change.
+    pub model: u16,
     /// Hull facing; only advances on displacement (or seed).
     pub body_yaw32: u16,
     /// Current barrel / turret facing.
@@ -222,6 +225,7 @@ impl Battle {
                 let hull = self.agents[i].body.map(|b| b.yaw32).unwrap_or(0);
                 self.agents[i].turret = Some(Turret {
                     installed_at: self.tick,
+                    model: 0,
                     body_yaw32: hull,
                     yaw32: hull,
                     desired_yaw32: hull,
@@ -410,13 +414,26 @@ impl Battle {
         self.turn_hulls(side,ids,facing);
     }
 
-    /// A worker arriving at a berth must turn in all match modes.
-    pub fn face_worker(&mut self, side:u8,id:u32,facing:i32) {
-        if self.winner.is_some() {return;}
-        let Some(i) = self.index_of(id) else {return;};
-        if self.agents[i].worker && self.agents[i].body.is_some() {
-            self.turn_hulls(side,&[id],facing);
+    /// A vehicle at a berth still turns with its drive. Repeated enter
+    /// visits must not restart the same timed turn.
+    pub fn face_worker(&mut self, side: u8, id: u32, facing: i32) {
+        if self.winner.is_some() {
+            return;
         }
+        let Some(i) = self.index_of(id) else { return };
+        if !self.agents[i].worker || self.units[i].side != side || self.units[i].hp <= 0 {
+            return;
+        }
+        let Some(body) = self.agents[i].body else { return };
+        if !self.is_ground_drive(i) {
+            self.turn_hulls(side, &[id], facing);
+            return;
+        }
+        let desired = yaw32_from_facing_octant(facing);
+        if body.drive.remaining != 0 && body.desired_yaw32 == desired {
+            return;
+        }
+        self.begin_drive_turn(i, desired, false);
     }
 
     fn turn_hulls(&mut self, side:u8, ids:&[u32],facing:i32) {
@@ -501,6 +518,12 @@ impl Battle {
         self.agents.get(i)?.turret.map(|t| t.yaw32)
     }
 
+    /// One snapshot for rendering a vehicle turret independently of its hull.
+    pub fn vehicle_mount(&self, id: u32) -> Option<(u16, u16)> {
+        let turret = self.agents.get(self.index_of(id)?)?.turret?;
+        Some((turret.yaw32, turret.model))
+    }
+
     /// Yaw and elapsed simulation steps since the mount was installed.
     pub fn turret_pose(&self, id: u32) -> Option<(u16, u32)> {
         let turret = self.agents.get(self.index_of(id)?)?.turret?;
@@ -509,10 +532,30 @@ impl Battle {
 
     /// Absolute hull facing in yaw32 when a body-turn binding is present.
     pub fn body_yaw32(&self, id: u32) -> Option<u16> {
+        self.body_yaw_at(self.index_of(id)?)
+    }
+
+    /// A stationary pivot is visited at the start of a turn and painted
+    /// at its end. Sample the arc without consuming the next movement visit.
+    /// A rolling bend already advances with the stride.
+    pub fn render_body_yaw32(&self, id: u32) -> Option<u16> {
         let i = self.index_of(id)?;
         let agent = &self.agents[i];
+        if let Some(body) = agent.body
+            && body.turning && body.drive.remaining != 0 && !body.scripted
+            && agent.move_cooldown == 0 && self.is_ground_drive(i)
+        {
+            let mut arc = body.drive;
+            arc.advance();
+            return Some(arc.yaw(body.desired_yaw32));
+        }
+        self.body_yaw_at(i)
+    }
+
+    fn body_yaw_at(&self, i: usize) -> Option<u16> {
+        let agent = &self.agents[i];
         if agent.mobility == super::MOBILITY_FLY {
-            if let Some(yaw) = self.airfield.yaw(id) {
+            if let Some(yaw) = self.airfield.yaw(self.units[i].id) {
                 return Some(yaw);
             }
         }
@@ -544,6 +587,9 @@ impl Battle {
     /// Keep a physical turn when replacing the destination. A scripted
     /// facing or standing attack aim yields to a new movement order.
     pub(super) fn accept_move_facing(&mut self, ui: usize) {
+        if matches!(self.agents[ui].order, Order::Unfold { .. }) {
+            cancel_body_turning(&mut self.agents[ui].body);
+        }
         if let Some(body) = self.agents[ui].body.as_mut() {
             if body.drive.remaining == 0 {
                 body.turning = false;
@@ -583,6 +629,17 @@ impl Battle {
         body.scripted = false;
         let yaw = body.yaw32;
         self.sync_turret_hull(ui, yaw);
+    }
+
+    /// The destination structure supplies the required hull orientation.
+    /// Use the same signed arc and whole-tick timing as a stationary pivot.
+    pub(super) fn face_for_unfold(&mut self, ui: usize, facing: u8) -> bool {
+        let desired = yaw32_from_facing_octant(i32::from(facing));
+        let Some(body) = self.agents[ui].body else { return true };
+        if body.drive.remaining == 0 && body.yaw32 != desired {
+            self.begin_drive_turn(ui, desired, false);
+        }
+        self.agents[ui].body.is_some_and(|b| b.yaw32 == desired && !b.turning)
     }
 
     /// A fresh drive turn uses this tick for facing, even for a sub-tick
@@ -698,10 +755,14 @@ impl Battle {
                     Some(turret.body_yaw32)
                 };
                 let next = match self.agents[ui].order {
-                    Order::Attack { target } | Order::Guard { target } => match self.index_of(target) {
+                    Order::Attack { target } | Order::Guard { target } | Order::Repair { target } => match self.index_of(target) {
                         Some(ti)
                             if self.units[ti].hp > 0
-                                && self.hostile(self.units[ui].side, self.units[ti].side) =>
+                                && if matches!(self.agents[ui].order, Order::Repair { .. }) {
+                                    self.repair_weapon(ui, ti).is_some()
+                                } else {
+                                    self.hostile(self.units[ui].side, self.units[ti].side)
+                                } =>
                         {
                             if self.units[ui].kind == KIND_BASE {
                                 if (!self.timed_mount(ui) || !self.waiting_for_mount_visit(ui, target))
@@ -713,7 +774,7 @@ impl Battle {
                                 continue;
                             } else if parked {
                                 let omni = turret.omni;
-                                let free = omni.contains(&true) && self.select_engage_weapon(ui, ti)
+                                let free = omni.contains(&true) && self.tracked_weapon(ui, ti)
                                     .is_some_and(|(slot, _)| omni[usize::from(slot.min(1))]);
                                 let sight = if free { None } else { self.parked_bearing(ui, ti) };
                                 if let Some(tur) = &mut self.agents[ui].turret {
@@ -738,7 +799,7 @@ impl Battle {
                             Some(yaw32_from_delta(delta.0, delta.1))
                         }
                     }
-                    Order::Idle | Order::Move { .. } => rest,
+                    Order::Idle | Order::Move { .. } | Order::Unfold { .. } => rest,
                 };
                 if let (Some(yaw), Some(tur)) = (next, self.agents[ui].turret.as_mut()) {
                     if tur.parked.is_some() {
@@ -767,16 +828,17 @@ impl Battle {
                 continue;
             }
             let target = match self.agents[ui].order {
-                Order::Attack { target } | Order::Guard { target } => target,
+                Order::Attack { target } | Order::Guard { target } | Order::Repair { target } => target,
                 _ => continue,
             };
             let Some(ti) = self.index_of(target) else {
                 continue;
             };
-            let planting = matches!(self.agents[ui].order, Order::Attack { .. })
-                && self.ivan_weapon_vs(ui, ti);
+            let contact = matches!(self.agents[ui].order, Order::Attack { .. })
+                && self.charge_weapon_vs(ui, ti);
             if self.units[ti].hp <= 0
-                || (!planting && !self.hostile(self.units[ui].side, self.units[ti].side))
+                || (!contact && !matches!(self.agents[ui].order, Order::Repair { .. })
+                    && !self.hostile(self.units[ui].side, self.units[ti].side))
             {
                 continue;
             }
@@ -787,7 +849,15 @@ impl Battle {
                 self.units[ti].y,
             );
             // A sapper at the footprint edge can be several cells from the anchor.
-            if !(if planting { self.ivan_in_range(ui, ti) } else { self.in_attack_range(ui, ti, dist) }) {
+            let in_reach = if contact {
+                self.ivan_in_range(ui, ti)
+            } else if matches!(self.agents[ui].order, Order::Repair { .. }) {
+                self.repair_weapon(ui, ti)
+                    .is_some_and(|(slot, gun)| self.repair_in_reach(ui, ti, slot, gun))
+            } else {
+                self.in_attack_range(ui, ti, dist)
+            };
+            if !in_reach {
                 continue;
             }
             let dx = self.units[ti].x - self.units[ui].x;
@@ -932,7 +1002,7 @@ impl Battle {
         let Some(tur) = self.agents[ui].turret else {
             return true;
         };
-        let Some((slot, _)) = self.select_engage_weapon(ui, ti) else {
+        let Some((slot, _)) = self.tracked_weapon(ui, ti) else {
             return true;
         };
         let slot = usize::from(slot.min(1));
@@ -1405,6 +1475,38 @@ mod tests {
 
     /// ROT 8 → step32 = 8 × 45 = 360 (11.25° per tick).
     const STEP_ROT8: u16 = 8 * 45;
+
+    #[test]
+    fn docking_and_departure_use_the_same_ground_turn_clock() {
+        let mut b = Battle::new(
+            10, 8,
+            vec![u(1, SIDE_PLAYER, KIND_TANK, 2, 5), u(2, SIDE_ENEMY, KIND_TANK, 9, 1)],
+            open_map(10, 8),
+        );
+        assert!(b.configure(1, UnitSpec { speed: 4, ..unarmed() }));
+        assert!(b.configure(2, unarmed()));
+        assert!(b.configure_locomotor(1, crate::battle::LocomotorKind::Drive));
+        assert!(b.configure_motion(1, 65));
+        assert!(b.configure_body_turn(1, 5 * 45));
+        assert!(b.seed_body_yaw(1, 32));
+        b.set_worker(1, true);
+        b.face_worker(SIDE_ENEMY, 1, 2);
+        assert!(b.body_turn_idle(1));
+        for facing in [2, 3] {
+            let start = b.body_yaw32(1).unwrap();
+            b.face_worker(SIDE_PLAYER, 1, facing);
+            assert_eq!(b.body_yaw32(1), Some(start));
+            for elapsed in 1..=6 {
+                b.tick();
+                assert_eq!(b.body_yaw32(1), Some(start - elapsed * 240));
+                assert_eq!(b.body_turn_idle(1), elapsed == 6);
+                if elapsed == 2 {
+                    b.face_worker(SIDE_PLAYER, 1, facing);
+                }
+            }
+        }
+        assert_eq!(b.body_yaw32(1), Some(225 * 32));
+    }
 
     fn parked_vehicle(distance: i32, guided: bool) -> Battle {
         let mut b = Battle::new(
@@ -2259,6 +2361,33 @@ mod tests {
         }
         assert!(stepped, "drive resumes after facing the waypoint");
         assert_eq!(w.body_yaw32(1), Some(270 * 32), "hull faces east on commit");
+    }
+
+    #[test]
+    fn stationary_pivot_paints_the_end_of_the_turn_without_committing_it() {
+        let mut b = Battle::new(12, 18, vec![
+            u(1, SIDE_PLAYER, KIND_TANK, 5, 9),
+            u(2, SIDE_ENEMY, KIND_INFANTRY, 11, 17),
+        ], open_map(12, 18));
+        assert!(b.configure(1, armed(1, 0, 30)));
+        assert!(b.configure_motion(1, 65));
+        assert!(b.configure_body_turn(1, 225));
+        let i = b.index_of(1).unwrap();
+        for target in [180 * 32, 270 * 32, 0] {
+            b.begin_drive_turn(i, target, false);
+            while !b.body_turn_idle(1) {
+                let before = b.agents[i].body;
+                let drawn = b.render_body_yaw32(1);
+                assert_eq!(b.render_body_yaw32(1), drawn);
+                assert_eq!(b.agents[i].body, before);
+                b.waiting_for_drive_turn(i);
+                assert_eq!(drawn, b.body_yaw32(1));
+            }
+            assert_eq!(b.render_body_yaw32(1), Some(target));
+        }
+        b.begin_drive_turn(i, 90 * 32, true);
+        b.agents[i].move_cooldown = 1;
+        assert_eq!(b.render_body_yaw32(1), b.body_yaw32(1));
     }
 
     #[test]

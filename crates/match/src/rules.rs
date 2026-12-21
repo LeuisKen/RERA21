@@ -2,6 +2,7 @@
 
 mod abilities;
 mod build_rate;
+mod construction;
 mod factory_lane;
 mod general;
 mod land;
@@ -21,6 +22,8 @@ pub use abilities::{
     AbilityProfile, CostBonus, Country, CountrySide, ProduceCash, veteran_bit,
 };
 pub use build_rate::BuildRate;
+pub use construction::Construction;
+pub use land::buildable_terrain;
 pub(crate) use factory_lane::FactoryLane;
 pub use general::{
     AudioVisualGlobals, CombatGlobals, CrewGlobals, EngineerGlobals, General, HoverGlobals,
@@ -95,7 +98,9 @@ pub struct Rules {
     /// Infantry/vehicle queue slots: General.MaximumQueuedObjects + 1 (default 30).
     pub queue_capacity: usize,
     /// Non-flying VehicleTypes miners with valid Storage (lowercased id).
-    miners: BTreeMap<String, MinerProfile>,
+    miners: BTreeMap<String, MinerDefinition>,
+    /// Zero-based map overlay slots. Non-wall overlays carry no blocking HP.
+    pub(crate) overlay_walls: Vec<u16>,
     /// Riparius.Value credits per ore unit (default 25).
     pub ore_value: u32,
     /// Cruentus.Value credits per gem unit (default 50).
@@ -122,6 +127,7 @@ pub struct Rules {
     index_keys: Vec<String>,
     /// Ground weapons-factory exit knobs keyed by Techno.index.
     factory_lanes: BTreeMap<u16, FactoryLane>,
+    refinery_aprons: BTreeSet<u16>,
     barracks: BTreeMap<u16, BarracksDoor>,
     /// Techno.index values with ConsideredAircraft=yes.
     considered_aircraft_ids: BTreeSet<u16>,
@@ -181,6 +187,7 @@ impl Default for Rules {
             overload: Overload::default(),
             queue_capacity: DEFAULT_QUEUE_CAPACITY,
             miners: BTreeMap::new(),
+            overlay_walls: Vec::new(),
             ore_value: DEFAULT_ORE_VALUE,
             gem_value: DEFAULT_GEM_VALUE,
             harvester_too_far: DEFAULT_HARVESTER_TOO_FAR,
@@ -194,6 +201,7 @@ impl Default for Rules {
             proc_alternate: Vec::new(),
             index_keys: Vec::new(),
             factory_lanes: BTreeMap::new(),
+            refinery_aprons: BTreeSet::new(),
             barracks: BTreeMap::new(),
             considered_aircraft_ids: BTreeSet::new(),
             non_base_normal: BTreeSet::new(),
@@ -342,6 +350,7 @@ impl Rules {
             overload: parse_overload(&lookup),
             queue_capacity: general.queue_capacity,
             miners: parse_miner_profiles(&lookup, general.chrono_harv_too_far),
+            overlay_walls: parse_overlay_walls(&lookup),
             ore_value: parse_ore_gem_value(
                 lookup.value("Riparius", "Value").unwrap_or(""),
                 DEFAULT_ORE_VALUE,
@@ -359,6 +368,7 @@ impl Rules {
             proc_alternate: general.proc_alternate.clone(),
             index_keys,
             factory_lanes: factory_tables.lanes,
+            refinery_aprons: factory_tables.refinery_aprons,
             barracks: factory_tables.barracks,
             considered_aircraft_ids: factory_tables.considered_aircraft,
             non_base_normal: factory_tables.non_base_normal,
@@ -420,12 +430,20 @@ impl Rules {
 
     /// Case-insensitive miner profile for a non-flying harvest vehicle with valid Storage.
     pub fn miner_profile(&self, id: &str) -> Option<MinerProfile> {
+        self.miner_definition(id).map(|definition| definition.profile)
+    }
+
+    pub(crate) fn miner_definition(&self, id: &str) -> Option<MinerDefinition> {
         map_get_normalized(&self.miners, id).copied()
     }
 
     /// Stable iteration over indexed technos (sorted by lowercased id).
     pub fn iter(&self) -> impl Iterator<Item = &Techno> {
         self.by_id.values()
+    }
+
+    pub(crate) fn refinery_apron(&self, index: u16) -> bool {
+        self.refinery_aprons.contains(&index)
     }
 
     pub(crate) fn barracks_door(&self, index: u16) -> Option<BarracksDoor> {
@@ -700,10 +718,20 @@ pub struct MinerProfile {
     pub max_recall: u32,
 }
 
+/// Animation rates belong to the chassis and are independent of cargo pacing.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MinerDefinition {
+    pub profile: MinerProfile,
+    pub walk_rate: u32,
+    pub idle_rate: u32,
+}
+
 /// One techno type after field extraction and weapon/warhead resolution.
 #[derive(Debug, Clone)]
 pub struct Techno {
     pub id: String,
+    /// Construction control from the active theater's body sheet, if bound.
+    pub construction: Option<Construction>,
     /// Unit delays following the inline entries shared by both weapons.
     pub burst_tail: Box<[u8]>,
     /// Stable index within one `Rules` instance (lowercased id order); set in `Rules::new`.
@@ -728,6 +756,8 @@ pub struct Techno {
     pub tech_level: i32,
     pub build_cat: String,
     pub deploys_into: String,
+    /// Clockwise octant the deploying vehicle must face before conversion.
+    pub deploy_facing: u8,
     pub undeploys_into: String,
     /// Transport capacity (Passengers). Default 0; stored as a byte.
     pub passengers: u8,
@@ -768,6 +798,8 @@ pub struct Techno {
     pub unsellable: bool,
     /// C4=yes infantry: floor(CombatDamage.C4Delay minutes × 900) ticks; else None.
     pub c4_delay: Option<u32>,
+    /// Revisit a close infantry attack more frequently on approach.
+    pub close_range: bool,
     /// Buildings only: CanC4 (default yes) unless Wall / InvisibleInGame / Immune.
     pub can_c4: bool,
     /// Auto-acquire Chebyshev cells from GuardRange; 0 keeps weapon-range detect.
@@ -1029,6 +1061,10 @@ fn parse_techno(lookup: &SectionIndex<'_>, id: String, kind: u8, from_aircraft: 
     for (slot, weapon) in [&mut primary, &mut secondary].into_iter().enumerate() {
         if let Some(weapon) = weapon {
             weapon.ballistics.mount = weapons::mount(lookup, section, slot != 0, kind == 2);
+            if kind == rera21_sim::battle::KIND_INFANTRY {
+                weapon.ballistics.contact_fire_up = lookup.value(section, "FireUp")
+                    .and_then(parse_u16_clamped).unwrap_or(0);
+            }
         }
     }
     // A spin stage replaces both live weapon slots. Keep the building's
@@ -1056,6 +1092,8 @@ fn parse_techno(lookup: &SectionIndex<'_>, id: String, kind: u8, from_aircraft: 
     let speed_class = lookup.value(section, "SpeedType").and_then(land::speed_class);
     let tech_level = parse_i32_floor(lookup.value(section, "TechLevel").unwrap_or("")).unwrap_or(0);
     let build_cat = clamp_name(lookup.value(section, "BuildCat").unwrap_or("").trim());
+    let deploy_facing = lookup.value(section, "DeployFacing")
+        .and_then(parse_i32_floor).unwrap_or(4).rem_euclid(8) as u8;
     let deploys_into = clamp_name(lookup.value(section, "DeploysInto").unwrap_or("").trim());
     let undeploys_into = clamp_name(lookup.value(section, "UndeploysInto").unwrap_or("").trim());
     let passengers = parse_u8_range(lookup.value(section, "Passengers").unwrap_or(""), 0, 0, u8::MAX);
@@ -1074,21 +1112,41 @@ fn parse_techno(lookup: &SectionIndex<'_>, id: String, kind: u8, from_aircraft: 
     let mut naval = parse_naval(lookup, section, &primary, &secondary);
     let motor = lookup.value(section, "Locomotor").unwrap_or("").trim();
     let (movement_scale, locomotor) = parse_locomotor(motor);
+    // A miner's teleport is a refinery recall. Its normal travel uses
+    // vehicle tracks, steering, terrain speed and occupancy.
+    let recall_drive = harvester
+        && kind == 1
+        && locomotor == Some(LocomotorKind::Chrono)
+        && is_explicit_yes(lookup.value(section, "Teleporter"));
+    let locomotor = if recall_drive {
+        Some(LocomotorKind::Drive)
+    } else {
+        locomotor
+    };
+    let throttle = || {
+        let rate = |key, default| {
+            let factor = lookup.value(section, key).and_then(parse_number).unwrap_or(default);
+            (factor.clamp(0.0, 1.0) * 1_000_000.0).round() as u32
+        };
+        rera21_sim::battle::ShipRules::new(
+            lookup.value(section, "Accelerates").is_none_or(|s| parse_bool(s, true)),
+            rate("AccelerationFactor", 0.03),
+            rate("DeaccelerationFactor", 0.002),
+            lookup.value(section, "SlowdownDistance").and_then(parse_u32_clamped).unwrap_or(500),
+        )
+    };
     naval.wake_period = match locomotor {
         Some(LocomotorKind::Drive) if eq_key(motor, "Ship") || eq_key(motor, SHIP_CLSID) => {
             if mobility == rera21_sim::battle::MOBILITY_WATER {
-                let rate = |key, default| {
-                    let factor = lookup.value(section, key).and_then(parse_number).unwrap_or(default);
-                    (factor.clamp(0.0, 1.0) * 1_000_000.0).round() as u32
-                };
-                naval.ship = Some(rera21_sim::battle::ShipRules::new(
-                    lookup.value(section, "Accelerates").is_none_or(|s| parse_bool(s, true)),
-                    rate("AccelerationFactor", 0.03),
-                    rate("DeaccelerationFactor", 0.002),
-                    lookup.value(section, "SlowdownDistance").and_then(parse_u32_clamped).unwrap_or(500),
-                ));
+                naval.ship = Some(throttle());
             }
             if naval.underwater || naval.cloaking_speed > 0 { 0 } else { 8 }
+        }
+        // Both conventional and teleporting harvesters drive under throttle.
+        Some(LocomotorKind::Drive)
+            if harvester && kind == 1 && mobility == rera21_sim::battle::MOBILITY_LAND => {
+            naval.ship = Some(throttle());
+            0
         }
         Some(LocomotorKind::Drive | LocomotorKind::Hover) => 10,
         _ => 0,
@@ -1112,6 +1170,7 @@ fn parse_techno(lookup: &SectionIndex<'_>, id: String, kind: u8, from_aircraft: 
         && !is_explicit_yes(lookup.value(section, "Wall"));
     let unsellable = is_explicit_yes(lookup.value(section, "Unsellable"));
     let c4_delay = parse_c4_delay(lookup, section, kind);
+    let close_range = kind == 0 && is_explicit_yes(lookup.value(section, "CloseRange"));
     let can_c4 = parse_can_c4(lookup, section, kind);
     let guard_range = parse_guard_range(lookup.value(section, "GuardRange").unwrap_or(""));
     let no_passive = parse_no_passive(lookup, section);
@@ -1138,6 +1197,7 @@ fn parse_techno(lookup: &SectionIndex<'_>, id: String, kind: u8, from_aircraft: 
     };
 
     Techno {
+        construction: Construction::from_section(lookup, section, kind),
         burst_tail: split_list(lookup.value(section, "BurstDelay").unwrap_or(""))
             .skip(MAX_BURST_DELAYS)
             .take(usize::from(u8::MAX) - 1 - MAX_BURST_DELAYS)
@@ -1164,6 +1224,7 @@ fn parse_techno(lookup: &SectionIndex<'_>, id: String, kind: u8, from_aircraft: 
         tech_level,
         build_cat,
         deploys_into,
+        deploy_facing,
         undeploys_into,
         passengers,
         size,
@@ -1185,6 +1246,7 @@ fn parse_techno(lookup: &SectionIndex<'_>, id: String, kind: u8, from_aircraft: 
         low_threat_structure,
         unsellable,
         c4_delay,
+        close_range,
         can_c4,
         guard_range,
         no_passive,
@@ -1330,7 +1392,7 @@ fn parse_naval(
     profile
 }
 
-/// Shelter capacity / occupier weapon profile. Ordinary technos stay [`Quarters::default`].
+/// Building service and shelter flags, plus infantry occupier weapons.
 fn parse_quarters(
     lookup: &SectionIndex<'_>,
     section: &str,
@@ -1341,6 +1403,9 @@ fn parse_quarters(
 
     // Buildings: CanBeOccupied + MaxNumberOccupants in 1..=255.
     if kind == 2 {
+        // Engineer repair is enabled for buildings unless explicitly disabled.
+        // ClickRepairable only governs the player's paid repair tool.
+        quarters.repairable = parse_bool(lookup.value(section, "Repairable").unwrap_or(""), true);
         quarters.bridge_repair_hut =
             parse_bool(lookup.value(section, "BridgeRepairHut").unwrap_or(""), false);
         let can_be_occupied =
@@ -1980,11 +2045,36 @@ fn parse_ore_gem_value(raw: &str, default: u32) -> u32 {
     parse_strict_u32_1_to_65535(raw).unwrap_or(default)
 }
 
+/// Map IDs index the ordered, case-insensitively deduplicated type list.
+/// Numeric keys in the INI are labels and can start at one or have gaps.
+fn parse_overlay_walls(lookup: &SectionIndex<'_>) -> Vec<u16> {
+    let Some(types) = lookup.get("OverlayTypes") else {
+        return Vec::new();
+    };
+    let mut seen = BTreeSet::new();
+    let mut walls = Vec::with_capacity(types.len());
+    for (key, raw) in types {
+        let name = raw.trim();
+        if key.trim().parse::<i32>().is_err() || name.is_empty()
+            || !seen.insert(name.to_ascii_lowercase())
+        {
+            continue;
+        }
+        let hp = if is_explicit_yes(lookup.value(name, "Wall")) {
+            lookup.value(name, "Strength").and_then(parse_u16_clamped).unwrap_or(100).max(1)
+        } else {
+            0
+        };
+        walls.push(hp);
+    }
+    walls
+}
+
 /// VehicleTypes-only miners: Harvester=yes or id CMIN/HARV, non-flying, Storage 1..=65535.
 fn parse_miner_profiles(
     lookup: &SectionIndex<'_>,
     max_recall: u32,
-) -> BTreeMap<String, MinerProfile> {
+) -> BTreeMap<String, MinerDefinition> {
     let mut miners = BTreeMap::new();
     let Some(list) = lookup.get("VehicleTypes") else {
         return miners;
@@ -2021,10 +2111,10 @@ fn parse_miner_profiles(
         let teleporter = parse_bool(lookup.value(section, "Teleporter").unwrap_or(""), false);
         miners.insert(
             key,
-            MinerProfile {
-                storage,
-                teleporter,
-                max_recall,
+            MinerDefinition {
+                profile: MinerProfile { storage, teleporter, max_recall },
+                walk_rate: lookup.value(section, "WalkRate").and_then(parse_u32_clamped).unwrap_or(1).max(1),
+                idle_rate: lookup.value(section, "IdleRate").and_then(parse_u32_clamped).unwrap_or(0),
             },
         );
     }
@@ -3122,6 +3212,44 @@ mod tests {
     }
 
     #[test]
+    fn conventional_harvester_uses_configured_throttle_without_a_teleporter() {
+        use rera21_sim::battle::ShipRules;
+        let rules = Rules::new(&sections(&[
+            ("VehicleTypes", &[("0", "TRUCK"), ("1", "CAR")]),
+            ("TRUCK", &[
+                ("Harvester", "yes"), ("Locomotor", "Vehicle"), ("Speed", "4"),
+                ("AccelerationFactor", "0.05"), ("SlowdownDistance", "400"),
+            ]),
+            ("CAR", &[("Locomotor", "Vehicle"), ("Speed", "4")]),
+        ]));
+        let truck = rules.get("TRUCK").unwrap();
+        assert_eq!(truck.naval.ship, Some(ShipRules::new(true, 50_000, 2_000, 400)));
+        assert_eq!(truck.naval.wake_period, 0);
+        assert!(rules.get("CAR").unwrap().naval.ship.is_none());
+    }
+
+    #[test]
+    fn refinery_recall_keeps_ground_drive_for_ordinary_movement() {
+        use rera21_sim::battle::ShipRules;
+        let rules = Rules::new(&sections(&[
+            ("VehicleTypes", &[("0", "HAUL"), ("1", "WARP")]),
+            ("HAUL", &[
+                ("Harvester", "yes"), ("Teleporter", "yes"), ("Storage", "20"),
+                ("Locomotor", "Chrono"), ("Speed", "4"), ("MovementZone", "Crusher"),
+            ]),
+            ("WARP", &[("Teleporter", "yes"), ("Locomotor", "Chrono")]),
+        ]));
+        let hauler = rules.get("HAUL").unwrap();
+        assert_eq!(hauler.locomotor, Some(LocomotorKind::Drive));
+        assert!(rules.miner_profile("HAUL").unwrap().teleporter);
+        assert_eq!(hauler.naval.ship, Some(ShipRules::new(true, 30_000, 2_000, 500)));
+        assert_eq!(hauler.naval.wake_period, 0);
+        let warper = rules.get("WARP").unwrap();
+        assert_eq!(warper.locomotor, Some(LocomotorKind::Chrono));
+        assert!(warper.naval.ship.is_none());
+    }
+
+    #[test]
     fn ship_motion_binds_only_to_a_water_drive_and_is_independent_of_wakes() {
         use rera21_sim::battle::ShipRules;
         let ini = sections(&[
@@ -3730,7 +3858,7 @@ mod tests {
             );
             assert_eq!(
                 rules.miner_profile(id),
-                rules.miners.get(&key).copied(),
+                rules.miners.get(&key).map(|definition| definition.profile),
                 "miner_profile({id:?})"
             );
             assert_eq!(
@@ -3748,7 +3876,7 @@ mod tests {
         );
         assert_eq!(
             rules.miner_profile(&overlong),
-            rules.miners.get(&over_key).copied()
+            rules.miners.get(&over_key).map(|definition| definition.profile)
         );
         assert_eq!(
             index.get(&overlong).map(|e| e.len()),
@@ -5447,7 +5575,9 @@ mod tests {
         assert!(!civ.quarters.occupier);
         assert!(civ.quarters.weapon.is_none());
 
-        assert_eq!(rules.get("BAD").unwrap().quarters, Quarters::default());
+        assert_eq!(rules.get("BAD").unwrap().quarters, Quarters {
+            repairable: true, ..Quarters::default()
+        });
         let nofire = rules.get("NOFIRE").unwrap();
         assert_eq!(nofire.quarters.capacity, 5);
         assert!(!nofire.quarters.can_fire);
@@ -5548,7 +5678,9 @@ mod tests {
         let rules = Rules::new(&ini);
         assert_eq!(rules.get("DOG").unwrap().quarters, Quarters::default());
         assert_eq!(rules.get("MTNK").unwrap().quarters, Quarters::default());
-        assert_eq!(rules.get("GAPILE").unwrap().quarters, Quarters::default());
+        assert_eq!(rules.get("GAPILE").unwrap().quarters, Quarters {
+            repairable: true, ..Quarters::default()
+        });
         // Missing AudioVisual.ConditionRed → default 25 on a valid shelter.
         let shelter = sections(&[
             ("BuildingTypes", &[("0", "CABIN")]),
@@ -5834,7 +5966,7 @@ mod tests {
                 ],
             ),
             ("CombatDamage", &[("C4Delay", ".03")]),
-            ("SEAL", &[("C4", "yes"), ("Strength", "100")]),
+            ("SEAL", &[("C4", "yes"), ("Strength", "100"), ("CloseRange", "yes")]),
             ("TANY", &[("C4", "yes"), ("Strength", "125")]),
             ("E1", &[("Strength", "125")]),
             ("TANK", &[("C4", "yes"), ("Strength", "300")]),
@@ -5851,6 +5983,8 @@ mod tests {
 
         // .03 minutes × 900 → 27 ticks; C4 infantry only.
         assert_eq!(rules.get("SEAL").unwrap().c4_delay, Some(27));
+        assert!(rules.get("SEAL").unwrap().close_range);
+        assert!(!rules.get("E1").unwrap().close_range);
         assert!(!rules.get("SEAL").unwrap().can_c4);
         assert_eq!(rules.get("TANY").unwrap().c4_delay, Some(27));
         assert_eq!(rules.get("E1").unwrap().c4_delay, None);
@@ -6208,6 +6342,19 @@ mod tests {
         assert!(!hover.water_bound);
         assert_eq!(hover.adjacent, 99);
         assert_eq!(hover.mobility, 3);
+    }
+
+    #[test]
+    fn miner_animation_rates_follow_vehicle_sections() {
+        let rules = Rules::new(&sections(&[
+            ("VehicleTypes", &[("0", "HAUL"), ("1", "CMIN")]),
+            ("HAUL", &[("Harvester", "yes"), ("Storage", "5"), ("WalkRate", "3"), ("IdleRate", "2")]),
+            ("CMIN", &[("Storage", "10")]),
+        ]));
+        let haul = rules.miner_definition("haul").unwrap();
+        assert_eq!((haul.walk_rate, haul.idle_rate), (3, 2));
+        let other = rules.miner_definition("cmin").unwrap();
+        assert_eq!((other.walk_rate, other.idle_rate), (1, 0));
     }
 
     #[test]

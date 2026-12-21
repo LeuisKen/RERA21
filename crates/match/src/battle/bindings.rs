@@ -617,6 +617,7 @@ pub fn bind_status(battle: &mut Battle, rules: &Rules, techno: &Techno, id: u32)
         profile.immune || techno.special.immune,
         profile.immune_to_poison,
     );
+    battle.configure_bomb_sight(id, profile.bomb_sight);
     // Radiation immunity is a field row, not status — bind beside status.
     let _ = battle.field_set_rad_immune(id, profile.immune_to_radiation);
 }

@@ -5,6 +5,35 @@ use std::time::{Duration, Instant};
 const QUANTUM: Duration = Duration::from_millis(16);
 const UNIT: u128 = 1_000_000_000;
 
+/// Elapsed play time uses 60 whole 16 ms intervals per displayed second.
+/// Measure both ends against one origin so redraws never round away time.
+/// Simulation steps, speed changes and countdowns do not use this clock.
+#[derive(Default)]
+pub(super) struct MatchTime {
+    origin: Option<Instant>,
+    running_since: Option<u128>,
+    banked: u128,
+}
+
+impl MatchTime {
+    pub(super) fn sample(&mut self, now: Instant, running: bool) -> u32 {
+        if !running && self.running_since.is_none() {
+            return (self.banked / 60) as u32;
+        }
+        let origin = *self.origin.get_or_insert(now);
+        let current = now.saturating_duration_since(origin).as_millis() / QUANTUM.as_millis();
+        let active = self.running_since.map_or(0, |start| current.saturating_sub(start));
+        let total = self.banked + active;
+        if running {
+            self.running_since.get_or_insert(current);
+        } else {
+            self.running_since = None;
+            self.banked = total;
+        }
+        (total / 60) as u32
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Rate {
     Buckets(u32),
@@ -94,13 +123,17 @@ impl LocalPace {
     pub(super) fn poll(&mut self, now: Instant, batch: u32) -> (u32, Instant) {
         debug_assert_ne!(batch, 0);
         self.account(now);
+        let current = rate(self.level);
         if self.credit >= UNIT {
             let due = (self.credit / UNIT).min(u128::from(batch)) as u32;
             self.credit -= u128::from(due) * UNIT;
             self.last = Some(now);
-            return (due, self.next(now));
+            // Entering free run satisfies outstanding timed work as part of
+            // the normal batch, including a short final remainder.
+            let steps = if current == Rate::Free { batch } else { due };
+            return (steps, self.next(now));
         }
-        let steps = match rate(self.level) {
+        let steps = match current {
             Rate::Free => batch,
             Rate::Buckets(n) => {
                 if let Some(last) = self.last {
@@ -140,7 +173,7 @@ impl LocalPace {
         let Some(last) = self.last else {
             return self.frozen;
         };
-        if self.credit >= UNIT {
+        if self.credit >= UNIT && rate(self.level) != Rate::Free {
             return 1.0;
         }
         let elapsed = now.saturating_duration_since(last);
@@ -160,6 +193,39 @@ impl LocalPace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn elapsed_clock_counts_whole_intervals_across_redraws_and_speed_changes() {
+        let mut time = MatchTime::default();
+        let mut pace = LocalPace::default();
+        let start = pace.origin;
+        for ms in 0..=1920 {
+            let now = start + Duration::from_millis(ms);
+            if ms == 200 { pace.change_at(5, now); }
+            if ms == 900 { pace.change_at(6, now); }
+            if ms == 1200 { pace.change_at(9, now); }
+            let _ = pace.poll(now, 1);
+            assert_eq!(time.sample(now, true), (ms / 960) as u32);
+        }
+    }
+
+    #[test]
+    fn inactive_intervals_do_not_accumulate_or_discard_partial_seconds() {
+        let mut time = MatchTime::default();
+        let origin = Instant::now();
+        let at = |ms| origin + Duration::from_millis(ms);
+        assert_eq!(time.sample(at(0), false), 0);
+        assert_eq!(time.sample(at(2000), true), 0);
+        assert_eq!(time.sample(at(2487), false), 0);
+        assert_eq!(time.sample(at(8050), false), 0);
+        assert_eq!(time.sample(at(8464), true), 0);
+        assert_eq!(time.sample(at(8943), true), 0);
+        assert_eq!(time.sample(at(8944), true), 1);
+        assert_eq!(time.sample(at(9904), false), 2);
+        assert_eq!(time.sample(at(80000), false), 2);
+        let mut rematch = MatchTime::default();
+        assert_eq!(rematch.sample(at(80000), true), 0);
+    }
 
     #[test]
     fn all_slow_gears_wait_for_whole_clock_buckets() {
@@ -188,6 +254,22 @@ mod tests {
         for batch in [1, 8, 4, 1, 1, 8] {
             assert_eq!(c.poll(t, batch), (batch, t));
         }
+    }
+
+    #[test]
+    fn free_run_consumes_earned_work_without_shortening_a_batch_or_changing_pose() {
+        let mut c = LocalPace::default();
+        let start = c.origin;
+        c.change_at(9, start);
+        assert_eq!(c.poll(start, 8).0, 0);
+        let switch = start + Duration::from_millis(15); // 13.5 earned steps
+        c.change_at(6, switch);
+        assert_eq!(c.poll(switch, 8), (8, switch));
+        assert_eq!(c.fraction(switch), 0.0);
+        assert_eq!(c.poll(switch, 8), (8, switch));
+        c.change_at(7, switch);
+        assert_eq!(c.fraction(switch), 0.5);
+        assert_eq!(c.poll(switch + Duration::from_millis(5), 8).0, 1);
     }
 
     #[test]

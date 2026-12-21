@@ -12,6 +12,23 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 const KIND_INFANTRY: u8 = 0;
 const KIND_TANK: u8 = 1;
 const KIND_BASE: u8 = 2;
+const STRUCTURE_SECTION: u8 = 3;
+
+/// Entity ids follow occupancy priority. Initialization instead follows
+/// section order and the original row, including sites admitted in a later pass.
+pub(crate) struct PlacementOrder(Vec<(u8, usize, u32, u8)>);
+
+impl PlacementOrder {
+    pub(crate) fn site(&mut self, row: usize, id: u32, facing: u8) {
+        self.0.push((STRUCTURE_SECTION, row, id, facing));
+    }
+
+    pub(crate) fn finish(mut self, req: &mut StartRequest) {
+        self.0.sort_unstable();
+        req.placement_order = self.0.into_iter().map(|(_, _, id, facing)| (id, facing)).collect();
+    }
+}
+
 const SIDE_PLAYER: u8 = 0;
 const SIDE_ENEMY: u8 = 1;
 const SIDE_ALLY: u8 = 2;
@@ -28,12 +45,13 @@ const MOBILITY_AMPHIBIOUS: u8 = 3;
 /// dropped), `units`, `types`, `owners`, `object_tags`, `sleeping`, and known
 /// multi-cell `foundations`. Does not touch blocked / water / void masks.
 ///
-/// Returns map of final placed non-building unit id → original facing in `0..255`.
-pub fn populate(
+/// Returns mobile facings and the pending initialization order. The caller
+/// finishes the order after admitting neutral structures.
+pub(crate) fn populate(
     req: &mut StartRequest,
     map: &Ini,
     land: &Terrain,
-) -> Result<HashMap<u32, u8>, String> {
+) -> Result<(HashMap<u32, u8>, PlacementOrder), String> {
     let seeds = collect_placement_seeds(map);
     let (width, height) = resolve_dims(req, land, &seeds);
     if width <= 0 || height <= 0 {
@@ -58,7 +76,9 @@ pub fn populate(
 fn populate_core<F: FnMut(i32, i32) -> u8>(
     req: &mut StartRequest, map: &Ini, width: i32, height: i32, surface: F,
 ) -> Result<HashMap<u32, u8>, String> {
-    populate_layers(req, map, width, height, surface, &HashMap::new())
+    let (facings, order) = populate_layers(req, map, width, height, surface, &HashMap::new())?;
+    order.finish(req);
+    Ok(facings)
 }
 
 fn populate_layers<F>(
@@ -68,7 +88,7 @@ fn populate_layers<F>(
     height: i32,
     mut surface: F,
     decks: &HashMap<(i32, i32), bool>,
-) -> Result<HashMap<u32, u8>, String>
+) -> Result<(HashMap<u32, u8>, PlacementOrder), String>
 where
     F: FnMut(i32, i32) -> u8,
 {
@@ -86,7 +106,6 @@ where
     let rules_kind = rules_kind_index(rules);
 
     let mut candidates: Vec<Candidate> = Vec::new();
-    let mut order = 0u32;
 
     for value in section_values(map, "Infantry") {
         let fields = split_fields(value);
@@ -95,7 +114,7 @@ where
         }
         consider(
             &mut candidates,
-            &mut order,
+            None,
             &fields[0],
             KIND_INFANTRY,
             &fields[1],
@@ -123,7 +142,7 @@ where
         }
         consider(
             &mut candidates,
-            &mut order,
+            None,
             &fields[0],
             KIND_TANK,
             &fields[1],
@@ -151,7 +170,7 @@ where
         }
         consider(
             &mut candidates,
-            &mut order,
+            None,
             &fields[0],
             KIND_TANK,
             &fields[1],
@@ -172,14 +191,16 @@ where
             &fly_types,
         );
     }
-    for value in section_values(map, "Structures") {
+    // Count all source rows, including neutral, invalid and rejected ones.
+    // The site pass uses the same ordinal even for sparse or unordered keys.
+    for (row, (_, value)) in map.section("Structures").unwrap_or_default().iter().enumerate() {
         let fields = split_fields(value);
         if fields.len() <= 15 {
             continue;
         }
         consider(
             &mut candidates,
-            &mut order,
+            Some(row),
             &fields[0],
             KIND_BASE,
             &fields[1],
@@ -218,7 +239,9 @@ where
     let mut sleeping: Vec<u32> = Vec::new();
     let mut hunting = Vec::new();
     let mut guarding = Vec::new();
+    let mut harvesting = Vec::new();
     let mut infantry_spots = Vec::new();
+    let mut ground_groups = HashMap::<(i32, i32), (u8, usize)>::new();
     let mut facings: HashMap<u32, u8> = HashMap::new();
     let mut next_id: u32 = 1;
 
@@ -246,7 +269,14 @@ where
             mobile && place_mode != MOBILITY_WATER && (!high || c.on_bridge)
         });
         let in_bounds = (0..width).contains(&c.rx) && (0..height).contains(&c.ry);
-        let cell = if let Some(upper) = deck {
+        let ground_infantry = !is_air && c.kind == KIND_INFANTRY && deck.is_none()
+            && c.infantry_spot.is_some() && rules.is_some_and(|r| r.contains_key(&c.type_id));
+        let shared = ground_infantry && ground_groups.get(&anchor).is_some_and(|&(side, count)| {
+            side == c.side && count < rera21_match::battle::OpeningBudget::INFANTRY_PER_CELL
+        });
+        let cell = if shared {
+            Some(anchor)
+        } else if let Some(upper) = deck {
             let layer = if upper { &occupied_deck } else { &occupied };
             (in_bounds && surface(c.rx, c.ry) != SURFACE_VOID && !layer.contains(&anchor))
                 .then_some(anchor)
@@ -297,6 +327,9 @@ where
             claim_cells(&mut occupied, px, py, fw, fh);
         } else {
             occupied.insert((px, py));
+            if ground_infantry {
+                ground_groups.entry((px, py)).or_insert((c.side, 0)).1 += 1;
+            }
         }
 
         let id = next_id;
@@ -337,7 +370,10 @@ where
         match c.mission {
             PlacedMission::Sleep => sleeping.push(id),
             PlacedMission::Hunt if matches!(c.side, SIDE_PLAYER | SIDE_ENEMY) => hunting.push(id),
-            PlacedMission::Guard if matches!(c.side, SIDE_PLAYER | SIDE_ENEMY) => guarding.push(id),
+            // Guard includes the idle mission of noncombatants. Hunt is
+            // restricted separately because it assigns hostile targets.
+            PlacedMission::Guard => guarding.push(id),
+            PlacedMission::Harvest => harvesting.push(id),
             _ => {}
         }
         if let Some(spot) = c.infantry_spot {
@@ -361,20 +397,17 @@ where
     req.sleeping = sleeping;
     req.hunting = hunting;
     req.guarding = guarding;
+    req.harvesting = harvesting;
     req.infantry_spots = infantry_spots;
     req.bridge_units = bridge_units;
     req.map_health = map_health;
-    // Placement priority resolves overlaps independently from the order in
-    // which a scenario constructs each category of object.
-    placements.sort_unstable();
-    req.placement_order = placements.into_iter().map(|(_, _, id, facing)| (id, facing)).collect();
     req.foundations = foundations;
     req.skirmish_ai = false;
     if req.difficulty.trim().is_empty() {
         req.difficulty = "normal".into();
     }
     req.scenario = Some(filter_scenario_sections(ini_to_sections(map)));
-    Ok(facings)
+    Ok((facings, PlacementOrder(placements)))
 }
 
 #[derive(Clone)]
@@ -391,7 +424,7 @@ struct Candidate {
     mobility: u8,
     priority: i32,
     section: u8,
-    order: u32,
+    order: usize,
     tag: Option<String>,
     mission: PlacedMission,
     infantry_spot: Option<u8>,
@@ -405,12 +438,13 @@ enum PlacedMission {
     Sleep,
     Guard,
     Hunt,
+    Harvest,
 }
 
 #[allow(clippy::too_many_arguments)]
 fn consider(
     out: &mut Vec<Candidate>,
-    order: &mut u32,
+    structure_row: Option<usize>,
     owner: &str,
     kind: u8,
     type_id: &str,
@@ -469,8 +503,7 @@ fn consider(
         } else {
             2
         };
-    let seq = *order;
-    *order = order.saturating_add(1);
+    let seq = structure_row.unwrap_or(out.len());
     out.push(Candidate {
         side,
         kind,
@@ -485,7 +518,7 @@ fn consider(
         priority,
         section: match kind {
             KIND_INFANTRY => 2,
-            KIND_BASE => 3,
+            KIND_BASE => STRUCTURE_SECTION,
             _ => u8::from(ignore_blocked),
         },
         order: seq,
@@ -494,6 +527,7 @@ fn consider(
             v if is_sleep_or_harmless(v) => PlacedMission::Sleep,
             v if v.eq_ignore_ascii_case("hunt") => PlacedMission::Hunt,
             v if v.eq_ignore_ascii_case("guard") => PlacedMission::Guard,
+            v if v.eq_ignore_ascii_case("harvest") => PlacedMission::Harvest,
             _ => PlacedMission::None,
         },
         facing: facing_byte(facing),
@@ -1138,7 +1172,7 @@ mod tests {
     }
 
     #[test]
-    fn map_hunt_and_guard_follow_real_ids_and_ignore_passive_houses() {
+    fn guard_includes_neutral_and_allied_missions_but_hunt_excludes_passive_houses() {
         let map = ini(r#"
 [Basic]
 Player=Greece
@@ -1149,17 +1183,21 @@ Allies=France
 0=Greece,E1,256,3,2,1,gUaRd,64,None
 1=France,E1,256,4,2,4,Hunt,0,None
 2=Neutral,E1,256,5,2,5,Hunt,0,None
+3=Neutral,E1,256,9,2,1,Guard,0,None
+4=France,E1,256,10,2,1,Guard,0,None
 [Units]
 0=Greece,MTNK,256,6,2,0,Hunt,None,0,-1,0,-1,1,0
 1=Russians,MTNK,256,8,2,0,Sleep,None,0,-1,0,-1,1,0
+2=Greece,CMIN,256,11,2,0,HaRvEsT,None,0,-1,0,-1,1,0
 "#);
         let cells = (0..16).map(|x| ((x,2), SURFACE_LAND)).collect();
         let mut req = base_req(tiny_rules());
         populate_core(&mut req, &map, 16, 16, land_surface(&cells)).unwrap();
         let id = |x| req.units.iter().find(|u| u.x == x).unwrap().id;
-        assert_eq!(req.guarding, vec![id(3)]);
-        assert_eq!(req.infantry_spots, vec![(id(3), 1), (id(4), 4)]);
+        assert_eq!(req.guarding, vec![id(3), id(10), id(9)]);
+        assert_eq!(req.infantry_spots, vec![(id(3), 1), (id(4), 4), (id(10), 1), (id(9), 1)]);
         assert_eq!(req.hunting, vec![id(6)]);
+        assert_eq!(req.harvesting, vec![id(11)]);
         assert_eq!(req.sleeping, vec![id(8)]);
     }
 
@@ -1361,6 +1399,19 @@ Allies=
         let mut req = base_req(tiny_rules());
         let err = populate_core(&mut req, &map, 4, 4, land_surface(&HashMap::new())).unwrap_err();
         assert!(err.contains("Basic.Player"));
+    }
+
+    #[test]
+    fn three_authored_spots_share_one_ground_cell_without_displacing_a_vehicle() {
+        let map = ini("[Basic]\nPlayer=Greece\n[Greece]\nAllies=\n[Infantry]\n\
+            0=Greece,E1,256,3,3,4,Guard,0,None\n\
+            1=Greece,E1,256,3,3,3,Guard,0,None\n\
+            2=Greece,E1,256,3,3,2,Guard,0,None\n\
+            [Units]\n0=Greece,MTNK,256,4,3,32,Guard,None,0,-1,0,0\n");
+        let mut req = base_req(tiny_rules());
+        populate_core(&mut req, &map, 12, 12, |_, _| SURFACE_LAND).unwrap();
+        assert_eq!(req.units.iter().filter(|u| (u.x, u.y) == (3, 3)).count(), 3);
+        assert!(req.units.iter().any(|u| u.kind == KIND_TANK && (u.x, u.y) == (4, 3)));
     }
 
     #[test]

@@ -19,6 +19,11 @@ use crate::motion::Pose;
 use crate::terrain::Terrain;
 use rera21_match::battle::{BattleResponse, BattleSession, Card, CargoDto, Request, UnitDto};
 
+/// A rendered empty pixel is a definite miss. Only a pointer position not
+/// covered by the last frame needs a fresh geometric pick.
+#[derive(Clone, Copy)]
+pub(crate) struct PaintedPick(pub Option<u32>);
+
 /// The first integral pointer distance greater than four starts a marquee.
 const DRAG_PX: i32 = 5;
 /// Mobile picking uses a vertically elongated ellipse around the projected anchor.
@@ -59,6 +64,7 @@ struct SkirmishTable {
 #[derive(Debug)]
 struct FieldPress {
     origin: (i32, i32),
+    icon: crate::cursor::Icon,
     dragging: bool,
 }
 
@@ -71,10 +77,44 @@ impl FieldPress {
     }
 }
 
+/// A single decision used for both pointer art and a normal click.
+/// Batch requests are materialized only on release where possible.
+pub(crate) enum TargetAction {
+    Command(Request),
+    Attack,
+    Sabotage,
+    Garrison,
+    Boarding,
+    Select,
+    Inspect,
+    Blocked(crate::cursor::Icon),
+    Ground,
+}
+
+impl TargetAction {
+    pub(crate) fn icon(&self) -> crate::cursor::Icon {
+        use crate::cursor::Icon;
+        match self {
+            Self::Attack => Icon::Attack,
+            Self::Command(Request::PlantCharge { .. }) => Icon::Dynamite,
+            Self::Command(Request::DisarmCharge { .. }) => Icon::Disarm,
+            Self::Sabotage | Self::Command(Request::Demolish { .. }) => Icon::Demolish,
+            Self::Command(Request::EngineerRepair { .. } | Request::RepairTarget { .. }) => Icon::EngineerRepair,
+            Self::Command(Request::Unload { .. } | Request::Deploy { .. }) => Icon::Deploy,
+            Self::Boarding | Self::Garrison | Self::Command(_) => Icon::Enter,
+            Self::Blocked(icon) => *icon,
+            Self::Select | Self::Inspect => Icon::Select,
+            Self::Ground => Icon::Move,
+        }
+    }
+}
+
 /// Pointer / selection state consumed by scene and HUD.
 #[derive(Default, Debug)]
 pub struct Input {
     pub selected: Vec<u32>,
+    /// Foreign targets can retain selection chrome but never enter command groups.
+    pub(crate) inspected: Option<u32>,
     /// Ten control-group slots (`Digit0`..`Digit9`); ids pruned on use.
     pub groups: [Vec<u32>; 10],
     /// Active marquee as two screen endpoints once drag exceeds [`DRAG_PX`].
@@ -124,13 +164,29 @@ impl Input {
         self.skirmish = Some(table);
     }
 
-    /// Left-button press on the battlefield.
+    #[cfg(test)]
     pub fn down(&mut self, x: i32, y: i32) {
+        self.begin_press(x, y, crate::cursor::Icon::Arrow);
+    }
+
+    /// Capture the action artwork, never a pending command or a target id.
+    /// A unit can cross the pointer between button down and release.
+    pub(crate) fn begin_press(&mut self, x: i32, y: i32, icon: crate::cursor::Icon) {
         self.hover = (x, y);
         self.press = Some(FieldPress {
             origin: (x, y),
+            icon,
             dragging: false,
         });
+        self.drag = None;
+    }
+
+    pub(crate) fn held_icon(&self) -> Option<crate::cursor::Icon> {
+        self.press.as_ref().filter(|p| !p.dragging).map(|p| p.icon)
+    }
+
+    pub(crate) fn abort_press(&mut self) {
+        self.press = None;
         self.drag = None;
     }
 
@@ -147,13 +203,13 @@ impl Input {
     /// Right-button: exit place/repair/sell/support/attack-move, else clear selection.
     /// Never issues a ground move.
     pub fn cancel(&mut self) {
-        self.press = None;
-        self.drag = None;
+        self.abort_press();
         if self.mode != Mode::Normal {
             self.mode = Mode::Normal;
             return;
         }
         self.selected.clear();
+        self.inspected = None;
         self.last_select = None;
     }
 
@@ -175,7 +231,7 @@ impl Input {
         cell: Option<(i32, i32)>,
         session: &BattleSession,
         land: &Terrain,
-        sprite_hit: Option<u32>,
+        sprite_hit: Option<PaintedPick>,
     ) -> Option<Request> {
         self.finish(
             x,
@@ -251,7 +307,7 @@ impl Input {
         cell: Option<(i32, i32)>,
         session: Option<&BattleSession>,
         land: Option<&Terrain>,
-        sprite_hit: Option<u32>,
+        sprite_hit: Option<PaintedPick>,
         #[cfg(test)] feet_gate: Option<&dyn Fn(i32, i32) -> bool>,
     ) -> Option<Request> {
         self.hover = (x, y);
@@ -280,6 +336,8 @@ impl Input {
             feet_gate,
         };
 
+        let pick = || world.pick(x, y, sprite_hit);
+
         // Mode targeting consumes the click (no select / move).
         match &self.mode {
             Mode::Place(type_id) => {
@@ -302,13 +360,13 @@ impl Input {
                 return None;
             }
             Mode::Repair => {
-                if let Some(u) = hit_unit(x, y, |s| s == SIDE_PLAYER, &world, Some(KIND_BASE)) {
+                if let Some(u) = pick().filter(|u| u.side == SIDE_PLAYER && u.kind == KIND_BASE) {
                     return Some(Request::Repair { id: u.id });
                 }
                 return None;
             }
             Mode::Sell => {
-                if let Some(u) = hit_unit(x, y, |s| s == SIDE_PLAYER, &world, Some(KIND_BASE)) {
+                if let Some(u) = pick().filter(|u| u.side == SIDE_PLAYER && u.kind == KIND_BASE) {
                     return Some(Request::Sell { id: u.id });
                 }
                 return None;
@@ -319,7 +377,8 @@ impl Input {
                     return None;
                 }
                 let ids = self.selected.clone();
-                if let Some(enemy) = hit_unit(x, y, |s| self.is_hostile(s), &world, None) {
+                let target = pick();
+                if let Some(enemy) = target.filter(|u| self.is_hostile(u.side)) {
                     return Some(Request::AttackMove {
                         ids,
                         x: enemy.x,
@@ -327,7 +386,7 @@ impl Input {
                     });
                 }
                 // Allied body must not fall through to ground attack-move.
-                if hit_unit(x, y, |s| self.is_skirmish_ally(s), &world, None).is_some() {
+                if target.is_some_and(|u| self.is_skirmish_ally(u.side)) {
                     return None;
                 }
                 if let Some((cx, cy)) = cell {
@@ -338,29 +397,18 @@ impl Input {
             Mode::Normal => {}
         }
 
+        if !shift {
+            self.inspected = None;
+        }
         if let Some(press) = press.filter(|p| p.is_drag(x, y)) {
             if self.box_select(press.origin, (x, y), shift, &world) || shift {
                 return None;
             }
         }
 
-        // A sprite hit may refine the ordinary click only after a marquee
-        // has declined it. The cell, body and context all refer to mouse-up.
-        if !shift && !ctrl {
-            if let (Some(session), Some(id)) = (session, sprite_hit) {
-                if let Some(order) = session.contextual_order(&self.selected, id).or_else(|| {
-                    session.can_garrison(&self.selected, id).then(|| Request::Garrison {
-                        ids: self.selected.clone(), target: id,
-                    })
-                }) {
-                    self.last_select = None;
-                    return Some(order);
-                }
-            }
-        }
-        let intent = self.handle_click(x, y, shift, ctrl, &world, cell);
+        self.prune_selection(world.units, world.cargo);
+        let intent = self.handle_click(pick(), shift, ctrl, &world, cell);
         if intent.is_some() {
-            // An intervening order ends a double-select gesture.
             self.last_select = None;
         }
         intent
@@ -379,7 +427,13 @@ impl Input {
             return None;
         };
         self.prune_selection(units, cargo.as_deref());
+        if key == "Escape" && self.mode == Mode::Normal {
+            self.inspected = None;
+        }
         if let Some(slot) = control_group_slot(key) {
+            if !matches!(slot.op, GroupOp::Assign) {
+                self.inspected = None;
+            }
             match slot.op {
                 GroupOp::Assign => self.assign_group(slot.index),
                 GroupOp::Recall => self.recall_group(slot.index, false),
@@ -437,77 +491,140 @@ impl Input {
         }
     }
 
+    pub(crate) fn target_action(
+        &self, t: &UnitDto, session: &BattleSession, cargo: Option<&[CargoDto]>,
+    ) -> TargetAction {
+        let ids = self.selected.as_slice();
+        if !ids.is_empty() {
+            if let Some(order) = session.contextual_order(ids, t.id) {
+                return TargetAction::Command(order);
+            }
+            // An engineer can see the bomb attached to himself but cannot
+            // issue a shot at his own body.
+            if ids == [t.id] && session.is_player_engineer(t.id)
+                && session.charge_ticks(t.id).is_some()
+            {
+                return TargetAction::Blocked(crate::cursor::Icon::Disarm);
+            }
+            // Newly eligible riders get a command above. Repeating an existing
+            // reservation leaves its place in line and the selection intact.
+            if t.kind == KIND_VEHICLE && !ids.contains(&t.id) {
+                if session.boarding_approach(ids, t.id) {
+                    return TargetAction::Boarding;
+                }
+                if session.boarding_refused(ids, t.id) {
+                    return TargetAction::Blocked(crate::cursor::Icon::NoEnter);
+                }
+            }
+            if t.kind == KIND_BASE && session.can_garrison(ids, t.id) {
+                return TargetAction::Garrison;
+            }
+            if ids == [t.id] {
+                if t.kind == KIND_VEHICLE && session.cutting_at(t.id, t.x, t.y) {
+                    return TargetAction::Blocked(crate::cursor::Icon::Blocked);
+                }
+                if is_mcv(t) {
+                    return if session.can_deploy_mcv(t.id) {
+                        TargetAction::Command(Request::Deploy { id: t.id })
+                    } else {
+                        TargetAction::Blocked(crate::cursor::Icon::NoDeploy)
+                    };
+                }
+                if carrier_has_cargo(cargo, t.id) {
+                    return TargetAction::Command(Request::Unload { id: t.id });
+                }
+            }
+            if self.is_hostile(t.side) && session.can_attack(ids, t.id) {
+                if t.kind == KIND_BASE && session.demolition_approach(ids, t.id) {
+                    return TargetAction::Sabotage;
+                }
+                return TargetAction::Attack;
+            }
+            if self.is_hostile(t.side) && session.repair_only_selection(ids) {
+                return TargetAction::Blocked(crate::cursor::Icon::Blocked);
+            }
+            if let [id] = ids {
+                if t.kind == KIND_BASE && session.is_player_engineer(*id) {
+                    return TargetAction::Blocked(if t.side == SIDE_PLAYER || self.is_skirmish_ally(t.side) {
+                        crate::cursor::Icon::Repair(false)
+                    } else {
+                        crate::cursor::Icon::NoEnter
+                    });
+                }
+            }
+            if t.kind != KIND_BASE && ids.contains(&t.id) {
+                return TargetAction::Ground;
+            }
+        }
+        if t.side == SIDE_PLAYER { TargetAction::Select } else { TargetAction::Inspect }
+    }
+
     fn handle_click(
         &mut self,
-        px: i32,
-        py: i32,
+        target: Option<&UnitDto>,
         shift: bool,
         ctrl: bool,
         world: &WorldView<'_>,
         cell: Option<(i32, i32)>,
     ) -> Option<Request> {
-        self.prune_selection(world.units, world.cargo);
-
-        if !shift && !ctrl && !self.selected.is_empty() {
+        let attack_move = ctrl && shift;
+        if let Some(t) = target {
             if let Some(session) = world.session {
-                if let Some(target) = hit_unit(px, py, |_| true, world, None) {
-                    // An approximate ground hit must not deploy a soldier when
-                    // clicking a nearby empty cell. Sprite hits handle that case.
-                    if target.kind == KIND_BASE || !self.selected.contains(&target.id) {
-                        if let Some(order) = session.contextual_order(&self.selected, target.id) {
-                            return Some(order);
+                // A direct hostile hit still names the object. Only an area
+                // command should discard that identity in favor of a cell.
+                let directed = attack_move && !self.selected.is_empty()
+                    && (self.is_hostile(t.side) || (t.side == SIDE_PLAYER && t.kind == KIND_BASE));
+                if (!shift && !ctrl) || directed {
+                    match self.target_action(t, session, world.cargo) {
+                        TargetAction::Command(req) => return Some(req),
+                        TargetAction::Attack | TargetAction::Sabotage => return Some(Request::Attack {
+                            ids: self.selected.clone(), target: t.id,
+                        }),
+                        TargetAction::Garrison => return Some(Request::Garrison {
+                            ids: self.selected.clone(), target: t.id,
+                        }),
+                        TargetAction::Boarding | TargetAction::Blocked(_) => return None,
+                        TargetAction::Inspect => {
+                            self.selected.clear();
+                            self.last_select = None;
+                            self.inspected = Some(t.id);
+                            return None;
                         }
+                        TargetAction::Select => return self.click_select(t, false, world.cargo, world.deployed),
+                        TargetAction::Ground => return self.ground_order(cell, false, world),
                     }
                 }
             }
-        }
-        if let Some(mine) = hit_unit(px, py, |s| s == SIDE_PLAYER, world, None) {
-            // After board: own shelter garrison when session admission passes.
-            if !shift && !self.selected.is_empty() {
-                if let Some(session) = world.session {
-                    if session.can_garrison(&self.selected, mine.id) {
-                        return Some(Request::Garrison {
-                            ids: self.selected.clone(),
-                            target: mine.id,
-                        });
+            if t.side == SIDE_PLAYER {
+                if !shift && self.selected.contains(&t.id) {
+                    if let Some(req) = self.try_double_select_special(t, world.cargo, world.deployed) {
+                        return Some(req);
                     }
+                    return self.ground_order(cell, attack_move, world);
                 }
+                return self.click_select(t, shift, world.cargo, world.deployed);
             }
-            // Already-selected body: prefer ground / combat order so the large
-            // unit pick radius does not swallow near-body destination clicks.
-            // Shift toggle and sole double-select deploy / unload stay classic.
-            if !shift && self.selected.contains(&mine.id) {
-                if let Some(req) =
-                    self.try_double_select_special(&mine, world.cargo, world.deployed)
-                {
-                    return Some(req);
-                }
-                if let Some(req) = self.issue_command_at(px, py, false, world, cell) {
-                    return Some(req);
-                }
-                // No orderable cell: keep the full selection (do not collapse).
+            if self.is_skirmish_ally(t.side) {
                 return None;
             }
-            return self.click_select(mine, shift, world.cargo, world.deployed);
+            if !self.selected.is_empty() {
+                if world.session.is_none() && t.kind == KIND_BASE
+                    && (t.side == SIDE_NEUTRAL || self.is_hostile(t.side))
+                {
+                    if let Some(id) = first_selected_engineer(&self.selected, world.units) {
+                        return Some(Request::Capture { id, target: t.id });
+                    }
+                }
+                if self.is_hostile(t.side) {
+                    return Some(Request::Attack { ids: self.selected.clone(), target: t.id });
+                }
+            }
         }
-
-        // Skirmish allies are not selectable and must not pass through to move/attack.
-        if hit_unit(px, py, |s| self.is_skirmish_ally(s), world, None).is_some() {
+        if self.selected.is_empty() {
+            self.click_select_empty(shift);
             return None;
         }
-
-        // TODO(compat): other-owner single-select inspect not ported — do not open
-        // command paths for foreign-only view selection here.
-        // TODO(compat): Ctrl force-fire / force-attack not fully ported; keep the
-        // existing Ctrl+Shift attack-move chord only.
-
-        if !self.selected.is_empty() {
-            let attack_move = ctrl && shift;
-            return self.issue_command_at(px, py, attack_move, world, cell);
-        }
-
-        self.click_select_empty(shift);
-        None
+        self.ground_order(cell, attack_move, world)
     }
 
     /// Sole double-select deploy / unload when the same id is clicked again.
@@ -536,7 +653,7 @@ impl Input {
 
     fn click_select(
         &mut self,
-        unit: UnitDto,
+        unit: &UnitDto,
         shift: bool,
         cargo: Option<&[CargoDto]>,
         deployed: Option<&[u32]>,
@@ -546,7 +663,7 @@ impl Input {
         }
         // Double-select sole MCV / deployable → deploy or unload.
         if !shift {
-            if let Some(req) = self.try_double_select_special(&unit, cargo, deployed) {
+            if let Some(req) = self.try_double_select_special(unit, cargo, deployed) {
                 return Some(req);
             }
         }
@@ -630,72 +747,21 @@ impl Input {
         caught
     }
 
-    fn issue_command_at(
-        &mut self,
-        px: i32,
-        py: i32,
-        attack_move: bool,
-        world: &WorldView<'_>,
-        cell: Option<(i32, i32)>,
+    fn ground_order(
+        &self, cell: Option<(i32, i32)>, attack_move: bool, world: &WorldView<'_>,
     ) -> Option<Request> {
+        let (x, y) = cell?;
+        if world.session.is_some() && !self.selection_has_mobile(world.units) {
+            return None;
+        }
         let ids = self.selected.clone();
-        if let Some(enemy) = hit_unit(px, py, |s| self.is_hostile(s), world, None) {
-            if attack_move {
-                return Some(Request::AttackMove {
-                    ids,
-                    x: enemy.x,
-                    y: enemy.y,
-                });
-            }
-            if enemy.kind == KIND_BASE {
-                if let Some(eng) = world.session.is_none().then(|| first_selected_engineer(&ids, world.units)).flatten() {
-                    return Some(Request::Capture {
-                        id: eng,
-                        target: enemy.id,
-                    });
-                }
-            }
-            return Some(Request::Attack {
-                ids,
-                target: enemy.id,
-            });
-        }
-        if !attack_move {
-            // After friendly board: garrison neutral/own shelters when admission passes.
-            // Before engineer capture so shelters are not mis-issued as Capture.
-            if let Some(session) = world.session {
-                if let Some(shelter) = hit_unit(
-                    px,
-                    py,
-                    |s| s == SIDE_NEUTRAL || s == SIDE_PLAYER,
-                    world,
-                    Some(KIND_BASE),
-                ) {
-                    if session.can_garrison(&ids, shelter.id) {
-                        return Some(Request::Garrison {
-                            ids,
-                            target: shelter.id,
-                        });
-                    }
-                }
-            }
-            // Engineer → neutral capturable site (kind 2, side 3).
-            if let Some(eng) = world.session.is_none().then(|| first_selected_engineer(&ids, world.units)).flatten() {
-                if let Some(site) = hit_unit(px, py, |s| s == SIDE_NEUTRAL, world, Some(KIND_BASE))
-                {
-                    return Some(Request::Capture {
-                        id: eng,
-                        target: site.id,
-                    });
-                }
-            }
-        }
-        let (cx, cy) = cell?;
-        if attack_move {
-            Some(Request::AttackMove { ids, x: cx, y: cy })
+        Some(if attack_move {
+            Request::AttackMove { ids, x, y }
+        } else if world.session.is_some_and(|s| s.can_gather(&ids, x, y)) {
+            Request::Gather { ids, x, y }
         } else {
-            Some(Request::Move { ids, x: cx, y: cy })
-        }
+            Request::Move { ids, x, y }
+        })
     }
 
     /// Legacy: only side 1. Skirmish: O(1) seat table.
@@ -755,6 +821,10 @@ impl Input {
     /// No-op when nothing is selected (no retain / no extra allocation). Only
     /// clears [`Self::last_select`] when the retained set actually changes.
     pub fn sync_live_selection(&mut self, units: &[UnitDto], cargo: Option<&[CargoDto]>) {
+        self.inspected = self.inspected.filter(|&id| {
+            self.selected.is_empty() && unit_by_sorted_id(units, id)
+                .is_some_and(|u| u.side != SIDE_PLAYER && u.hp > 0 && !unit_is_passenger(cargo, id))
+        });
         if self.selected.is_empty() {
             return;
         }
@@ -943,6 +1013,47 @@ struct WorldView<'a> {
     feet_gate: Option<&'a dyn Fn(i32, i32) -> bool>,
 }
 
+impl<'a> WorldView<'a> {
+    fn pick(&self, x: i32, y: i32, rendered: Option<PaintedPick>) -> Option<&'a UnitDto> {
+        match rendered {
+            Some(PaintedPick(id)) => id
+                .and_then(|id| unit_by_sorted_id(self.units, id))
+                .filter(|u| {
+                    u.hp > 0 && !u.sortie && feet_playable(u, self)
+                        && !unit_is_passenger(self.cargo, u.id)
+                }),
+            None => hit_unit(x, y, self),
+        }
+    }
+}
+
+/// Resolve button down against the last presented geometry. The same
+/// eligibility and empty-pixel rules apply again at button up.
+pub(crate) fn press_target(
+    point: (i32, i32),
+    state: &BattleResponse,
+    poses: &[Pose],
+    session: &BattleSession,
+    land: &Terrain,
+    rendered: Option<PaintedPick>,
+) -> Option<u32> {
+    let BattleResponse::State { units, cargo, deployed, catalog, .. } = state else {
+        return None;
+    };
+    let world = WorldView {
+        units,
+        poses,
+        cargo: cargo.as_deref(),
+        deployed: deployed.as_deref(),
+        catalog,
+        session: Some(session),
+        land: Some(land),
+        #[cfg(test)]
+        feet_gate: None,
+    };
+    world.pick(point.0, point.1, rendered).map(|u| u.id)
+}
+
 /// Select / box / hostile pick: require map feet inside playable when land is bound.
 fn feet_playable(unit: &UnitDto, world: &WorldView<'_>) -> bool {
     #[cfg(test)]
@@ -956,7 +1067,7 @@ fn feet_playable(unit: &UnitDto, world: &WorldView<'_>) -> bool {
 }
 
 /// Lookup in id-ascending [`Motion::poses`] (dead ids omitted; sparse ok).
-fn pose_by_id(poses: &[Pose], id: u32) -> Option<&Pose> {
+pub(crate) fn pose_by_id(poses: &[Pose], id: u32) -> Option<&Pose> {
     let i = poses.binary_search_by_key(&id, |p| p.id).ok()?;
     Some(&poses[i])
 }
@@ -971,97 +1082,72 @@ fn seat_side_for_row(row: usize) -> u8 {
     }
 }
 
-/// Pick a living unit under the cursor whose side passes `side_ok` (one scan).
-///
-/// Mobile troops use a projected distance score. For buildings the foundation prefers [`BattleSession::structure_size`], else catalog
-/// [`Card::w`]/[`Card::h`] (else type table), then an isometric base diamond
-/// extruded upward covers roof + sides. Nearer hits win; any in-range mobile
-/// beats a background building. Targets whose map feet fail playable are skipped.
-fn hit_unit(
-    px: i32,
-    py: i32,
-    side_ok: impl Fn(u8) -> bool,
-    world: &WorldView<'_>,
-    kind_filter: Option<u8>,
-) -> Option<UnitDto> {
-    let allow_mobile = match kind_filter {
-        None => true,
-        Some(k) => k == KIND_INFANTRY || k == KIND_VEHICLE,
-    };
-    let allow_building = match kind_filter {
-        None => true,
-        Some(k) => k == KIND_BASE,
-    };
+/// Test a half-open rectangle in map space. Screen rows refer to the
+/// baseline above the projected foot. Shared edges belong to just one cell.
+fn footprint_hit(pose: &Pose, x: i32, y: i32, w: i32, h: i32) -> bool {
+    let dx = i64::from(x) - i64::from(pose.x) - i64::from(pose.cell_offset.0);
+    let dy = i64::from(y) + 1 - i64::from(pose.y) - i64::from(pose.cell_offset.1);
+    let row = 2 * dy + i64::from(HALF_W);
+    let span = i64::from(2 * HALF_W);
+    (0..span * i64::from(w.max(1))).contains(&(row + dx))
+        && (0..span * i64::from(h.max(1))).contains(&(row - dx))
+}
 
-    let mut best_mobile: Option<(u32, usize)> = None;
-    if allow_mobile {
-        for (idx, unit) in world.units.iter().enumerate() {
-            if !side_ok(unit.side) || unit.hp <= 0 || unit.sortie {
-                continue;
-            }
-            if !feet_playable(unit, world) {
-                continue;
-            }
-            if unit.kind != KIND_INFANTRY && unit.kind != KIND_VEHICLE {
-                continue;
-            }
-            if let Some(k) = kind_filter {
-                if unit.kind != k {
-                    continue;
-                }
-            }
-            let Some(pose) = pose_by_id(world.poses, unit.id) else {
-                continue;
-            };
-            let dx = pose.x.abs_diff(px);
-            let dy = pose.y.abs_diff(py);
-            if dx > 14 || dy > 19 {
-                continue;
-            }
-            let dist2 = dx * dx + dy * dy / 2;
-            if dist2 >= PICK_SCORE || unit_is_passenger(world.cargo, unit.id) {
-                continue;
-            }
-            if best_mobile.as_ref().is_none_or(|(d, _)| dist2 < *d) {
-                best_mobile = Some((dist2, idx));
-            }
-        }
-    }
-    if let Some((_, idx)) = best_mobile {
-        return Some(world.units[idx].clone());
-    }
-
-    if !allow_building {
+fn anchor_score((x, y): (i32, i32), px: i32, py: i32) -> Option<u32> {
+    let dx = x.abs_diff(px);
+    let dy = (i64::from(y) - 1 - i64::from(py)).unsigned_abs();
+    if dx > HALF_W as u32 || dy > 20 {
         return None;
     }
+    Some(dx * dx + (dy * dy / 2) as u32)
+}
 
-    let mut best_building: Option<(i64, usize)> = None;
+/// All body hits outrank all ground hits. The foot can be a long way
+/// from the opposite edge of its occupied cell, especially during a walk.
+pub(crate) fn ground_hit(
+    pose: &Pose,
+    px: i32,
+    py: i32,
+    (w, h): (i32, i32),
+) -> Option<u32> {
+    ground_hit_from(pose, (pose.x, pose.y), px, py, (w, h))
+}
+
+/// The last body drawn and the cell occupied when the pointer is sampled
+/// can straddle a cell boundary. Only the distance test uses the old anchor.
+pub(crate) fn ground_hit_from(
+    pose: &Pose,
+    anchor: (i32, i32),
+    px: i32,
+    py: i32,
+    (w, h): (i32, i32),
+) -> Option<u32> {
+    if let Some(score) = anchor_score(anchor, px, py).filter(|&s| s < PICK_SCORE) {
+        return Some(score);
+    }
+    footprint_hit(pose, px, py, w, h).then_some(PICK_SCORE)
+}
+
+/// Click between presentations. Rank the same displayed geometry as hover.
+fn hit_unit<'a>(px: i32, py: i32, world: &WorldView<'a>) -> Option<&'a UnitDto> {
+    let mut best = None;
     for (idx, unit) in world.units.iter().enumerate() {
-        if !side_ok(unit.side) || unit.hp <= 0 || unit.sortie {
+        if unit.hp <= 0 || unit.sortie || !feet_playable(unit, world) {
             continue;
         }
-        if unit.kind != KIND_BASE {
-            continue;
-        }
-        if !feet_playable(unit, world) {
-            continue;
-        }
-        let Some(pose) = pose_by_id(world.poses, unit.id) else {
-            continue;
+        let Some(pose) = pose_by_id(world.poses, unit.id) else { continue };
+        let size = match unit.kind {
+            KIND_INFANTRY | KIND_VEHICLE => (1, 1),
+            KIND_BASE => foundation_size(unit, world.catalog, world.session),
+            _ => continue,
         };
-        let (fw, fh) = foundation_size(unit, world.catalog, world.session);
-        if !building_hit(px, py, pose, fw, fh) || unit_is_passenger(world.cargo, unit.id) {
-            continue;
-        }
-        let (cx, cy) = building_art_center(pose, fw, fh);
-        let dx = i64::from(cx) - i64::from(px);
-        let dy = i64::from(cy) - i64::from(py);
-        let dist2 = dx * dx + dy * dy;
-        if best_building.as_ref().is_none_or(|(d, _)| dist2 < *d) {
-            best_building = Some((dist2, idx));
+        let Some(score) = ground_hit(pose, px, py, size) else { continue };
+        let candidate = (score, unit.id, idx);
+        if best.is_none_or(|prior| candidate < prior) && !unit_is_passenger(world.cargo, unit.id) {
+            best = Some(candidate);
         }
     }
-    best_building.map(|(_, idx)| world.units[idx].clone())
+    best.map(|(_, _, idx)| &world.units[idx])
 }
 
 /// Live [`BattleSession::structure_size`] when present; else catalog / type table.
@@ -1115,30 +1201,12 @@ fn known_building_foundation(type_id: &str) -> (i32, i32) {
 }
 
 /// Screen offset from top-left cell footpoint to foundation art centre.
-fn building_art_center(pose: &Pose, fw: i32, fh: i32) -> (i32, i32) {
+pub(crate) fn building_art_center(pose: &Pose, fw: i32, fh: i32) -> (i32, i32) {
     let dx = fw.saturating_sub(1);
     let dy = fh.saturating_sub(1);
     let ox = (dx - dy) * HALF_W / 2;
     let oy = (dx + dy) * HALF_H / 2;
     (pose.x + ox, pose.y + oy)
-}
-
-/// Isometric foundation diamond extruded upward (roof) and out to both sides.
-fn building_hit(px: i32, py: i32, pose: &Pose, fw: i32, fh: i32) -> bool {
-    let fw = fw.max(1);
-    let fh = fh.max(1);
-    let (cx, cy) = building_art_center(pose, fw, fh);
-    let hw = (fw + fh) * HALF_W / 2;
-    let hh = (fw + fh) * HALF_H / 2;
-    let roof = HALF_H;
-    let dx = (px - cx).abs();
-    if dx > hw {
-        return false;
-    }
-    let span = if hw == 0 { 0 } else { hh * (hw - dx) / hw };
-    let y_lo = cy - span - roof;
-    let y_hi = cy + span;
-    py >= y_lo && py <= y_hi
 }
 
 fn unit_is_passenger(cargo: Option<&[CargoDto]>, id: u32) -> bool {
@@ -1304,10 +1372,21 @@ mod tests {
             facing: 0,
             frame: 0,
             flash_q8: 0,
+            cell_offset: (0, 0),
             shadow_drop: 0,
             idle_ticks: 0,
             occupied: false,
         }
+    }
+
+    #[test]
+    fn body_score_uses_the_registered_anchor_but_cell_pick_follows_the_new_foot() {
+        let mut p = pose(1, 585, 435);
+        p.cell_offset = (-20, 0);
+        assert_eq!(ground_hit(&p, 605, 430, (1, 1)), None);
+        assert_eq!(ground_hit_from(&p, (592, 435), 605, 430, (1, 1)), Some(177));
+        assert_eq!(ground_hit_from(&p, (592, 435), 565, 434, (1, 1)), Some(PICK_SCORE));
+        assert_eq!(ground_hit_from(&p, (565, 435), 605, 430, (1, 1)), None);
     }
 
     #[test]
@@ -1374,16 +1453,125 @@ mod tests {
     }
 
     #[test]
+    fn painted_miss_cannot_select_through_a_covering_surface() {
+        let st = state(vec![unit(1, SIDE_PLAYER, KIND_BASE, 0, 0)]);
+        let poses = [pose(1, 100, 100)];
+        for mode in [Mode::Normal, Mode::Repair, Mode::Sell] {
+            let mut input = Input { mode, ..Default::default() };
+            input.down(100, 100);
+            let req = input.finish(
+                100, 100, false, false, &st, &poses, Some((0, 0)), None, None,
+                Some(PaintedPick(None)), None,
+            );
+            assert!(req.is_none() && input.selected.is_empty());
+        }
+    }
+
+    #[test]
+    fn disarm_and_repair_have_distinct_cursors() {
+        let action = TargetAction::Command(Request::DisarmCharge { ids: vec![3], target: 5 });
+        assert_eq!(action.icon(), crate::cursor::Icon::Disarm);
+    }
+
+    #[test]
+    fn restorative_order_uses_the_field_repair_cursor() {
+        let action = TargetAction::Command(Request::RepairTarget { ids: vec![3], target: 5 });
+        assert_eq!(action.icon(), crate::cursor::Icon::EngineerRepair);
+    }
+
+    #[test]
+    fn pointer_region_combines_cell_and_origin_without_a_sprite_rectangle() {
+        let p = pose(1, 100, 100);
+        for (dx, dy, inside) in [
+            (27, 0, true), (28, 0, false), (0, -20, true), (0, -21, false),
+            (0, 18, true), (0, 19, false), (11, 11, true), (12, 10, false),
+            (12, -10, true), (20, 4, false), (20, -5, true),
+        ] {
+            assert_eq!(ground_hit(&p, 100 + dx, 100 + dy, (1, 1)).is_some(), inside, "{dx},{dy}");
+        }
+        for (dx, dy, inside) in [
+            (57, 0, true), (58, 0, false), (0, -35, true), (0, -36, false),
+            (0, 28, true), (0, 29, false), (30, -16, true), (30, -17, false),
+            (10, -30, true), (10, -31, false),
+        ] {
+            assert_eq!(ground_hit(&p, 100 + dx, 115 + dy, (2, 2)).is_some(), inside, "{dx},{dy}");
+        }
+        assert!(ground_hit(&p, 190, 145, (4, 1)).is_some());
+        assert!(ground_hit(&p, 10, 145, (4, 1)).is_none());
+    }
+
+    #[test]
+    fn off_center_infantry_do_not_drag_a_whole_tile_over_the_adjacent_foundation() {
+        let mut foot = pose(1, 451, 390);
+        foot.cell_offset = (15, 0);
+        let building = pose(2, 376, 375);
+        for x in 428..=440 {
+            let person = ground_hit(&foot, x, 390, (1, 1));
+            let site = ground_hit(&building, x, 390, (2, 2));
+            assert_eq!(person.is_some(), x >= 437, "person at {x}");
+            assert_eq!(site.is_some(), x <= 433, "site at {x}");
+        }
+        // The far edge of the occupied cell also remains selectable.
+        assert_eq!(ground_hit(&foot, 493, 390, (1, 1)), Some(PICK_SCORE));
+        assert_eq!(ground_hit(&foot, 494, 390, (1, 1)), None);
+    }
+
+    #[test]
     fn click_score_and_special_action_are_decided_at_release() {
         let st = state(vec![unit(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
                             unit(2, SIDE_ENEMY, KIND_VEHICLE, 1, 0)]);
         let poses = [pose(1, 100, 100), pose(2, 200, 100)];
-        for (x, y, attack) in [(186,100,true),(185,100,false),(200,119,true),(200,120,false)] {
+        for (x, y, attack) in [(173,100,true),(172,100,false),(200,118,true),(200,119,false)] {
             let mut input = Input { selected: vec![1], ..Default::default() };
-            input.down(if x < 200 { 371 - x } else { x }, y);
+            input.down(if x < 200 { 345 - x } else { x }, y);
             let req = input.up(x, y, false, false, &st, &poses, Some((5, 6)));
             assert_eq!(matches!(req, Some(Request::Attack{target: 2, ..})), attack);
         }
+    }
+
+    #[test]
+    fn held_action_is_visual_only_and_release_picks_the_current_body() {
+        use crate::cursor::Icon;
+        let mut input = Input { selected: vec![1], ..Default::default() };
+        let st = state(vec![
+            unit(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+            unit(2, SIDE_ENEMY, KIND_VEHICLE, 3, 2),
+        ]);
+        input.begin_press(40, 40, Icon::NoEnter);
+        input.motion(44, 42);
+        assert_eq!(input.held_icon(), Some(Icon::NoEnter));
+        let away = [pose(1, 100, 100), pose(2, 200, 200)];
+        let req = input.up(44, 42, false, false, &st, &away, Some((5, 6)));
+        assert!(matches!(req, Some(Request::Move { x: 5, y: 6, .. })));
+        assert_eq!(input.held_icon(), None);
+
+        input.begin_press(40, 40, Icon::Move);
+        let arrived = [pose(1, 100, 100), pose(2, 40, 40)];
+        let req = input.up(40, 40, false, false, &st, &arrived, Some((5, 6)));
+        assert!(matches!(req, Some(Request::Attack { target: 2, .. })));
+        assert_eq!(input.held_icon(), None);
+    }
+
+    #[test]
+    fn marquee_and_interruption_release_the_icon_without_losing_inspection() {
+        use crate::cursor::Icon;
+        let mut input = Input { inspected: Some(7), ..Default::default() };
+        input.begin_press(40, 40, Icon::Enter);
+        input.motion(43, 44);
+        input.motion(40, 40);
+        assert!(input.drag.is_some());
+        assert_eq!(input.held_icon(), None);
+        input.abort_press();
+        assert!(input.drag.is_none());
+        assert_eq!(input.inspected, Some(7));
+        input.begin_press(40, 40, Icon::Attack);
+        input.abort_press();
+        assert_eq!(input.held_icon(), None);
+        assert_eq!(input.inspected, Some(7));
+        input.begin_press(40, 40, Icon::Enter);
+        input.cancel();
+        assert_eq!(input.held_icon(), None);
+        assert_eq!(input.inspected, None);
     }
 
     #[test]
@@ -2400,20 +2588,20 @@ mod tests {
             "session footprint must win over catalog 1×1"
         );
 
-        // Small marquee on the deck: outside 1×1 AABB, inside 3×2 session pad.
+        // The band grazes the deck but ends beyond the last occupied cell.
         input.selected.clear();
         input.down(430, 490);
-        input.motion(450, 520);
-        let _ = input.up(450, 520, false, false, &st, &poses, None);
+        input.motion(450, 530);
+        let _ = input.up(450, 530, false, false, &st, &poses, None);
         assert!(
             input.selected.is_empty(),
             "1×1 catalog box must miss deck-only marquee"
         );
         input.down(430, 490);
-        input.motion(450, 520);
+        input.motion(450, 530);
         let _ = input.release_gated(
             450,
-            520,
+            530,
             false,
             false,
             &st,
@@ -2423,6 +2611,14 @@ mod tests {
             &|_, _| true,
         );
         assert!(input.selected.is_empty(), "roof overlap alone is not a band hit");
+
+        // An empty band ending on the deck falls through to the release click.
+        input.down(430, 490);
+        input.motion(450, 520);
+        let _ = input.release_gated(
+            450, 520, false, false, &st, &poses, None, Some(&session), &|_, _| true,
+        );
+        assert_eq!(input.selected, [1]);
     }
 
     #[test]
@@ -2561,13 +2757,14 @@ mod tests {
                 "SA": [["Verses", "100%,100%,100%,50%,25%,100%,100%,100%,100%,100%,100%"]],
                 "AP": [["Verses", "20%,20%,20%,80%,100%,100%,10%,100%,50%,100%,100%"]]
             },
-            "types": { "1": "GI", "2": "HTK", "3": "CIVH", "4": "ENG" },
+            "types": { "1": "GI", "2": "HTK", "3": "CIVH", "4": "ENG", "9": "GACNST" },
             "foundations": { "3": [1, 1] },
             "units": [
                 {"id": 1, "side": 0, "kind": 0, "x": 2, "y": 2, "hp": 100},
                 {"id": 2, "side": 1, "kind": 1, "x": 10, "y": 8, "hp": 240},
                 {"id": 3, "side": 3, "kind": 2, "x": 4, "y": 2, "hp": 400},
-                {"id": 4, "side": 0, "kind": 0, "x": 1, "y": 1, "hp": 100}
+                {"id": 4, "side": 0, "kind": 0, "x": 1, "y": 1, "hp": 100},
+                {"id": 9, "side": 1, "kind": 2, "x": 12, "y": 7, "hp": 1000}
             ]
         });
         let mut session = BattleSession::new();
@@ -2577,6 +2774,38 @@ mod tests {
             "expected state, got {started:?}"
         );
         (session, started)
+    }
+
+    #[test]
+    fn inspection_is_visible_only_and_never_commandable() {
+        let (session, _) = session_with_neutral_shelter();
+        for side in [SIDE_PLAYER, SIDE_ENEMY, SIDE_NEUTRAL] {
+            for kind in [KIND_INFANTRY, KIND_VEHICLE, KIND_BASE] {
+                let mut input = Input::default();
+                let t = unit(3, side, kind, 4, 2);
+                let st = state(vec![t.clone()]);
+                let pos = [pose(3, 100, 100)];
+                assert_eq!(input.target_action(&t, &session, None).icon(), crate::cursor::Icon::Select);
+                input.down(100, 100);
+                assert!(input.release_gated(100, 100, false, false, &st, &pos, None,
+                    Some(&session), &|_, _| true).is_none());
+                if side == SIDE_PLAYER {
+                    assert_eq!(input.selected, [3]);
+                    assert_eq!(input.inspected, None);
+                } else {
+                    assert!(input.selected.is_empty());
+                    assert_eq!(input.inspected, Some(3));
+                    for key in ["KeyS", "KeyG", "KeyD", "Ctrl+Digit1"] {
+                        assert!(input.key(key, &st).is_none());
+                    }
+                    assert!(input.groups.iter().all(Vec::is_empty));
+                    input.sync_live_selection(&[], None);
+                    assert_eq!(input.inspected, None);
+                }
+                input.cancel();
+                assert!(input.selected.is_empty() && input.inspected.is_none());
+            }
+        }
     }
 
     #[test]
@@ -2635,6 +2864,67 @@ mod tests {
         assert!(matches!(&order, Request::Board { ids, target: 2 } if ids == &[1]));
         assert!(matches!(session.dispatch(order), BattleResponse::State { .. }));
         assert!(session.contextual_order(&[4], 2).is_none());
+        let BattleResponse::State { units, .. } = &st else { panic!("state") };
+        let host = units.iter().find(|u| u.id == 2).unwrap();
+        assert!(session.contextual_order(&[1, 4], 2).is_none());
+        assert!(session.boarding_approach(&[1], 2));
+        assert!(!session.boarding_approach(&[4], 2));
+        assert!(!session.boarding_approach(&[1], 3));
+        assert_eq!(input.target_action(host, &session, None).icon(), crate::cursor::Icon::Enter);
+        input.down(450, 200);
+        assert!(input.release_gated(
+            450, 200, false, false, &st, &poses, Some((6, 2)), Some(&session), &|_, _| true,
+        ).is_none());
+        assert_eq!(input.selected, [1, 4]);
+        assert_eq!(session.player_order_target(1),
+            Some(rera21_match::battle::OrderTarget::Approach { target: 2 }));
+        input.selected = vec![4];
+        assert_eq!(input.target_action(host, &session, None).icon(), crate::cursor::Icon::NoEnter);
+        input.down(450, 200);
+        assert!(input.release_gated(
+            450, 200, false, false, &st, &poses, Some((6, 2)), Some(&session), &|_, _| true,
+        ).is_none());
+        assert_eq!(input.selected, [4]);
+        session.dispatch(Request::Stop { ids: vec![1] });
+        assert!(!session.boarding_approach(&[1], 2));
+        assert_eq!(session.player_order_target(1), None);
+        assert_eq!(input.target_action(host, &session, None).icon(), crate::cursor::Icon::Enter);
+
+        let mut allied = start;
+        allied["campaign"] = serde_json::json!(true);
+        allied["units"][1]["side"] = serde_json::json!(2);
+        let mut session = BattleSession::new();
+        let state = session.handle(&serde_json::to_vec(&allied).unwrap());
+        input.down(450, 200);
+        let command = input.release_gated(
+            450, 200, false, false, &state, &poses, Some((6, 2)), Some(&session), &|_, _| true,
+        ).unwrap();
+        assert!(matches!(&command, Request::Board { ids, target: 2 } if ids == &[4]));
+        assert!(matches!(session.dispatch(command), BattleResponse::State { .. }));
+        assert!(session.boarding_approach(&[4], 2));
+    }
+
+    #[test]
+    fn ctrl_shift_tracks_hostiles_and_keeps_area_orders_for_terrain() {
+        let (session, state) = session_with_neutral_shelter();
+        let BattleResponse::State { units, .. } = &state else { panic!("state") };
+        let mut input = Input { selected: vec![1], ..Default::default() };
+        let poses = [pose(1, 100, 100), pose(2, 400, 400), pose(9, 700, 500)];
+        for (id, x, y) in [(2, 400, 400), (9, 700, 500)] {
+            let target = units.iter().find(|u| u.id == id).unwrap();
+            assert_eq!(input.target_action(target, &session, None).icon(), crate::cursor::Icon::Attack);
+            input.down(x, y);
+            let order = input.release_gated(
+                x, y, true, true, &state, &poses, Some((5, 6)), Some(&session), &|_, _| true,
+            );
+            assert!(matches!(order, Some(Request::Attack { ids, target }) if ids == [1] && target == id));
+        }
+        input.down(10, 10);
+        let order = input.release_gated(
+            10, 10, true, true, &state, &poses, Some((5, 6)), Some(&session), &|_, _| true,
+        );
+        assert!(matches!(order, Some(Request::AttackMove { ids, x: 5, y: 6 }) if ids == [1]));
+        assert_eq!(input.selected, [1]);
     }
 
     #[test]
@@ -2650,7 +2940,7 @@ mod tests {
         shelter.type_id = Some("CIVH".into());
         let mut eng = units.iter().find(|u| u.id == 4).expect("eng").clone();
         eng.type_id = Some("ENG".into());
-        let enemy = with_type(unit(9, SIDE_ENEMY, KIND_BASE, 20, 20), "NACNST");
+        let enemy = units.iter().find(|u| u.id == 9).unwrap().clone();
         let dto = vec![gi, shelter.clone(), eng, enemy];
         let poses = vec![
             pose(1, 100, 100),

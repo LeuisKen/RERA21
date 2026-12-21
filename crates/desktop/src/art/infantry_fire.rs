@@ -229,7 +229,15 @@ impl Art {
         facing: u8,
         stage: u16,
     ) -> Option<usize> {
-        self.infantry_fire_sheet(lib, tid)?.fire_fly_frame(facing, stage)
+        let sheet = self.infantry_fire_sheet(lib, tid)?;
+        if sheet.jumpjet || sheet.airborne.is_some() {
+            return sheet.fire_fly_frame(facing, stage);
+        }
+        let strip = sheet.standing?;
+        let face = strip.locked.map(shp_facing_to_map).unwrap_or(facing);
+        let seq = strip.seq;
+        let frame = usize::from(stage) / TICKS_PER_FRAME as usize;
+        (frame < seq.frames).then(|| sequence_frame(seq.start, seq.frames, seq.facing_mult, face, frame, 0))
     }
 
     pub(crate) fn infantry_flight_frame(
@@ -283,7 +291,7 @@ impl Art {
                 self.key_buf.clear();
                 self.key_buf.push_str(tid.trim());
                 self.key_buf.make_ascii_uppercase();
-                let _ = write!(self.key_buf, "|fire|{}|{body}", pose.side);
+                let _ = write!(self.key_buf, "|fire|{}|{body}", pose.owner.sprite_key());
                 return self.cached_pose(lib, tid, pose, Some(body));
             }
         }

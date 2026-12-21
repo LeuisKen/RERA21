@@ -118,7 +118,9 @@ pub fn load(lib: &Library, cfg: &Config) -> Result<LoadedScenario, String> {
     let art_sections = load_art_sections_optional(lib, profile);
     let art_ini = art_sections.as_ref().map(Ini::from_sections);
     if let (Some(art), Some(ini)) = (&art_sections, &art_ini) {
-        rules = merge_art_foundations(rules, &art);
+        rules = merge_art_foundations(rules, art, |name, gate| {
+            crate::art::Art::construction_frames(lib, ini, &land.map.theater, name, gate)
+        });
         merge_weather_rates(&mut rules, &art);
         merge_weapon_mounts(&mut rules, &art);
         merge_deployment_timing(&mut rules, |name| crate::art::Art::deployment_timing(lib, ini, name));
@@ -163,8 +165,13 @@ pub fn load(lib: &Library, cfg: &Config) -> Result<LoadedScenario, String> {
         req.scenario = skirmish_metadata(&map_sections);
     }
     let mut opening_plan: Option<OpeningPlan> = None;
-    let mut initial_facings = if cfg.campaign {
-        campaign::populate(&mut req, &map_ini, &land)?
+    let initial_facings = if cfg.campaign {
+        let (mut facings, mut order) = campaign::populate(&mut req, &map_ini, &land)?;
+        width = req.width;
+        height = req.height;
+        sites::adopt_campaign_sites(&mut req, &mut land, &map_ini, &mut facings, &mut order);
+        order.finish(&mut req);
+        facings
     } else {
         let setup = skirmish_setup.as_ref().unwrap_or(&cfg.setup);
         // Skirmish: reserve start cells, entityize neutral sites first so escort
@@ -191,35 +198,6 @@ pub fn load(lib: &Library, cfg: &Config) -> Result<LoadedScenario, String> {
         // MCV redeploy, crates and superweapons still need rule overrides.
         site_facings
     };
-    if cfg.campaign {
-        // Campaign neutrals after houses so existing pads are not duplicated.
-        // Use dims populate resolved (may exceed the initial tile bbox).
-        width = req.width;
-        height = req.height;
-        let mut occupied = HashSet::new();
-        sites::claim_existing_units(&mut occupied, &req.units, &req.foundations);
-        let mut owners = std::mem::take(&mut req.owners);
-        let mut object_tags = std::mem::take(&mut req.object_tags);
-        let site_health = sites::adopt_neutral_sites(
-            &mut land,
-            &map_ini,
-            req.rules.as_ref(),
-            width,
-            height,
-            &mut sites::SiteOut {
-                occupied: &mut occupied,
-                units: &mut req.units,
-                types: &mut req.types,
-                foundations: &mut req.foundations,
-                facings: &mut initial_facings,
-                owners: Some(&mut owners),
-                object_tags: Some(&mut object_tags),
-            },
-        );
-        req.map_health.extend(site_health);
-        req.owners = owners;
-        req.object_tags = object_tags;
-    }
     // Skirmish: player and opponent share setup credits. Campaign: scenario funds.
     req.starting_credits = resolve_starting_credits(cfg.campaign, cfg.setup.credits);
     req.short_game = resolve_short_game(cfg.campaign, cfg.setup.flags);
@@ -233,9 +211,9 @@ pub fn load(lib: &Library, cfg: &Config) -> Result<LoadedScenario, String> {
     req.width = width;
     req.height = height;
 
-    // Native path: raw data + unit price via set_map_ore (not StartRequest.ore/gem_cells).
+    // Keep mineral identity separate from prices, which map rules may override.
     // Generic JSON StartRequest::ore stays the traditional credit-amount ABI elsewhere.
-    let ore = collect_ore_list(&land.map, width, height, req.rules.as_ref());
+    let (ore, gems, variants) = collect_ore_list(&land.map, width, height, req.rules.as_ref());
 
     let (blocked_bits, water_bits, void_bits, has_water, has_void) =
         encode_surface_masks(width, height, &land);
@@ -268,6 +246,9 @@ pub fn load(lib: &Library, cfg: &Config) -> Result<LoadedScenario, String> {
     // Degree remap of authored map bytes is owned elsewhere — pass facings as-is.
     let levels = collect_ground_levels(&land.map, width, height);
     let playable = collect_playable_mask(&land, width, height);
+    let mineral_surface = (!ore.is_empty()).then(|| {
+        land.mineral_surface(width, height, &hud_rules, &playable, &terrain_objects)
+    });
     let terrain = collect_terrain_bytes(&land, width, height);
     let overlays = collect_overlay_seed(&land.map, width, height);
     let smudges = smudges::authored(&map_ini, &hud_rules, width, height);
@@ -311,17 +292,21 @@ pub fn load(lib: &Library, cfg: &Config) -> Result<LoadedScenario, String> {
             session.set_local_move_flash_ticks(smudges::animation_ticks(lib, ini, name));
         }
         let mut durations = HashMap::new();
-        session.configure_vehicle_losses(|id, rules| {
-            crate::art::Art::vehicle_loss_profile(&hud_rules, ini, id, Some(rules), |name| {
+        session.configure_combat_losses(|id, rules| {
+            crate::art::Art::combat_loss_profile(&hud_rules, ini, id, Some(rules), |name| {
                 *durations.entry(name.to_ascii_uppercase())
                     .or_insert_with(|| smudges::animation_ticks(lib, ini, name))
             })
         });
         session.configure_ground_marks(smudges::configure(lib, &hud_rules, art, &land, width, height));
     }
-    // Tick-0 local ore cells: [rx, ry, raw data, credits per share] (unchanged path).
-    if !session.set_map_ore(&ore) {
+    if !session.set_map_resources(&ore, &gems) {
         return Err("map ore rejected".into());
+    }
+    if let Some(surface) = mineral_surface
+        && !session.configure_minerals(&variants, surface)
+    {
+        return Err("map mineral surfaces rejected".into());
     }
     // initial_facings returned for the desktop motion tracker (not re-seeded).
     Ok((land, session, response, map_ini, hud_rules, initial_facings))
@@ -975,6 +960,11 @@ fn apply_map_rules_overlay(base: Sections, map: &Sections) -> Sections {
 
     for (map_key, map_entries) in map {
         let lower = map_key.to_ascii_lowercase();
+        // A map can select a house's Color, but the named HSV ramps have
+        // already been loaded from the rules for this game profile.
+        if lower == "colors" {
+            continue;
+        }
         let Some(base_key) = base_index.get(&lower).cloned() else {
             continue;
         };
@@ -1149,7 +1139,11 @@ fn resolve_art_section_name(
     Some(current)
 }
 
-fn merge_art_foundations(mut rules: Sections, art: &Sections) -> Sections {
+fn merge_art_foundations(
+    mut rules: Sections,
+    art: &Sections,
+    mut construction_frames: impl FnMut(&str, bool) -> Option<u16>,
+) -> Sections {
     let art_index = index_art_sections(art);
     if art_index.is_empty() {
         return rules;
@@ -1194,6 +1188,13 @@ fn merge_art_foundations(mut rules: Sections, art: &Sections) -> Sections {
         // Keep timing from the same Image section as the animated building.
         // Explicit scenario values win even when the foundation was supplied.
         if let Some(entries) = section_key.as_ref().and_then(|k| rules.get_mut(k)) {
+            if art_fields.keys().any(|k| k.eq_ignore_ascii_case("Buildup")) {
+                let gate = crate::art::flag_yes(entries.iter().rev()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("Gate")).map(|(_, v)| v.as_str()));
+                if let Some(frames) = construction_frames(&art_name, gate) {
+                    entries.push(("BuildupFrames".into(), frames.to_string()));
+                }
+            }
             for name in ["IsAnimDelayedFire", "DelayedFireDelay", "FireUp"] {
                 if entries.iter().any(|(key, _)| key.eq_ignore_ascii_case(name)) {
                     continue;
@@ -1361,69 +1362,40 @@ fn parse_ore_gem_value(raw: &str, fallback: u32) -> u32 {
     }
 }
 
-/// Per-share credits for each Tiberium band (rules Value, map overlay applied).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct OreUnitPrices {
-    riparius: u32,
-    cruentus: u32,
-    vinifera: u32,
-    aboreus: u32,
-}
-
-fn resolve_ore_unit_prices(rules: Option<&Sections>) -> OreUnitPrices {
-    let riparius = parse_ore_gem_value(
-        section_field(rules, "Riparius", "Value").unwrap_or(""),
-        ORE_STAGE_CREDITS,
-    );
-    let cruentus = parse_ore_gem_value(
-        section_field(rules, "Cruentus", "Value").unwrap_or(""),
-        GEM_STAGE_CREDITS,
-    );
-    // TODO(compat): Vinifera/Aboreus lack a verified default Value; when missing or
-    // malformed they temporarily reuse the ordinary (Riparius) unit price until
-    // those defaults are wired from rules.
-    let vinifera = parse_ore_gem_value(
-        section_field(rules, "Vinifera", "Value").unwrap_or(""),
-        riparius,
-    );
-    let aboreus = parse_ore_gem_value(
-        section_field(rules, "Aboreus", "Value").unwrap_or(""),
-        riparius,
-    );
-    OreUnitPrices {
-        riparius,
-        cruentus,
-        vinifera,
-        aboreus,
+/// Map the merged species list to its image groups once. First group wins
+/// when multiple species use the same artwork.
+fn resolve_ore_unit_prices(rules: Option<&Sections>) -> [Option<u32>; 256] {
+    let mut prices = [None; 256];
+    let mut ordinary = ORE_STAGE_CREDITS;
+    for (i, default) in ["Riparius", "Cruentus", "Vinifera", "Aboreus"].iter().enumerate() {
+        let section = section_field(rules, "Tiberiums", &i.to_string()).unwrap_or(default).trim();
+        let image = section_field(rules, section, "Image")
+            .and_then(|s| s.trim().parse::<i32>().ok())
+            .unwrap_or(i as i32 + 1);
+        let Some((base, count)) = rera21_match::battle::mineral_image_range(image) else { continue };
+        let fallback = if i == 1 { GEM_STAGE_CREDITS } else { ordinary };
+        let price = parse_ore_gem_value(section_field(rules, section, "Value").unwrap_or(""), fallback);
+        if i == 0 {
+            ordinary = price;
+        }
+        for id in base..base + count {
+            prices[usize::from(id)].get_or_insert(price);
+        }
     }
+    prices
 }
 
-fn in_ore_range(id: u8, lo: u8, hi: u8) -> bool {
-    id >= lo && id <= hi
-}
-
-/// Unit price for an ore overlay id; check order matches verified band priority.
-///
-/// Riparius 102..=127, Cruentus 27..=38, Vinifera 128..=146, Aboreus 147..=166.
-fn ore_unit_price_for_id(id: u8, prices: &OreUnitPrices) -> Option<u32> {
-    if in_ore_range(id, 102, 127) {
-        Some(prices.riparius)
-    } else if in_ore_range(id, 27, 38) {
-        Some(prices.cruentus)
-    } else if in_ore_range(id, 128, 146) {
-        Some(prices.vinifera)
-    } else if in_ore_range(id, 147, 166) {
-        Some(prices.aboreus)
-    } else {
-        None
-    }
-}
+type MapMinerals = (Vec<[i32; 4]>, Vec<[i32; 2]>, Vec<(i32, i32, u8)>);
 
 /// Bounded, deduped, y-then-x ore cells as `[rx, ry, raw data, unit price]`.
 ///
 /// Includes `data == 0` cells (raw frame is the live stock; zero is still a cell).
-fn collect_ore_list(map: &Map, width: i32, height: i32, rules: Option<&Sections>) -> Vec<[i32; 4]> {
+fn collect_ore_list(
+    map: &Map, width: i32, height: i32, rules: Option<&Sections>,
+) -> MapMinerals {
     let prices = resolve_ore_unit_prices(rules);
+    let mut gems = Vec::new();
+    let mut variants = Vec::new();
     // Dedup by cell (first overlay wins); order later by y then x.
     let mut by_cell: HashMap<(i32, i32), [i32; 4]> = HashMap::new();
 
@@ -1431,17 +1403,21 @@ fn collect_ore_list(map: &Map, width: i32, height: i32, rules: Option<&Sections>
         if *rx < 0 || *ry < 0 || *rx >= width || *ry >= height {
             continue;
         }
-        let Some(unit_price) = ore_unit_price_for_id(*id, &prices) else {
+        let Some(unit_price) = prices[usize::from(*id)] else {
             continue;
         };
-        by_cell
-            .entry((*rx, *ry))
-            .or_insert([*rx, *ry, i32::from(*data), unit_price as i32]);
+        by_cell.entry((*rx, *ry)).or_insert_with(|| {
+            variants.push((*rx, *ry, *id));
+            if rera21_match::battle::mineral_base_for_id(*id) == Some(27) {
+                gems.push([*rx, *ry]);
+            }
+            [*rx, *ry, i32::from(*data), unit_price as i32]
+        });
     }
 
     let mut ore: Vec<[i32; 4]> = by_cell.into_values().collect();
     ore.sort_unstable_by_key(|cell| (cell[1], cell[0]));
-    ore
+    (ore, gems, variants)
 }
 
 fn cell_key(x: i32, y: i32) -> u64 {
@@ -1866,6 +1842,7 @@ fn skirmish_units_with_sites(
             types: &mut types,
             foundations: &mut foundations,
             facings: &mut facings,
+            placements: None,
             owners: None,
             object_tags: None,
         },
@@ -2091,40 +2068,52 @@ mod tests {
     #[test]
     fn ore_overlay_ids_and_prices() {
         // Four distinct prices so band membership is asserted via the production path.
-        let bands = OreUnitPrices {
-            riparius: 11,
-            cruentus: 22,
-            vinifera: 33,
-            aboreus: 44,
-        };
-        assert_eq!(ore_unit_price_for_id(27, &bands), Some(22));
-        assert_eq!(ore_unit_price_for_id(38, &bands), Some(22));
-        assert_eq!(ore_unit_price_for_id(39, &bands), None);
-        assert_eq!(ore_unit_price_for_id(102, &bands), Some(11));
-        assert_eq!(ore_unit_price_for_id(127, &bands), Some(11)); // Riparius end (not Vinifera)
-        assert_eq!(ore_unit_price_for_id(128, &bands), Some(33)); // Vinifera start
-        assert_eq!(ore_unit_price_for_id(146, &bands), Some(33));
-        assert_eq!(ore_unit_price_for_id(147, &bands), Some(44));
-        assert_eq!(ore_unit_price_for_id(166, &bands), Some(44));
-        assert_eq!(ore_unit_price_for_id(167, &bands), None);
-        assert_eq!(ore_unit_price_for_id(150, &bands), Some(44));
-        assert_eq!(ore_unit_price_for_id(10, &bands), None);
-        assert_eq!(ore_unit_price_for_id(101, &bands), None);
-        assert_eq!(ore_unit_price_for_id(26, &bands), None);
+        let mut rules = Sections::new();
+        for (section, price) in [("Riparius", 11), ("Cruentus", 22), ("Vinifera", 33), ("Aboreus", 44)] {
+            rules.insert(section.into(), vec![("Value".into(), price.to_string())]);
+        }
+        let bands = resolve_ore_unit_prices(Some(&rules));
+        assert_eq!(bands[27], Some(22));
+        assert_eq!(bands[38], Some(22));
+        assert_eq!(bands[39], None);
+        assert_eq!(bands[102], Some(11));
+        assert_eq!(bands[121], Some(11));
+        assert_eq!(bands[122], None);
+        assert_eq!(bands[126], None);
+        assert_eq!(bands[127], Some(33));
+        assert_eq!(bands[128], Some(33));
+        assert_eq!(bands[146], Some(33));
+        assert_eq!(bands[147], Some(44));
+        assert_eq!(bands[166], Some(44));
+        assert_eq!(bands[167], None);
+        assert_eq!(bands[150], Some(44));
+        assert_eq!(bands[10], None);
+        assert_eq!(bands[101], None);
+        assert_eq!(bands[26], None);
         assert_eq!(parse_ore_gem_value("25", 1), 25);
         assert_eq!(parse_ore_gem_value("0", 25), 25);
         assert_eq!(parse_ore_gem_value("abc", 25), 25);
         assert_eq!(parse_ore_gem_value("65536", 25), 65_536);
         assert_eq!(parse_ore_gem_value("2147483648", 25), 25);
         let prices = resolve_ore_unit_prices(None);
-        assert_eq!(prices.riparius, ORE_STAGE_CREDITS);
-        assert_eq!(prices.cruentus, GEM_STAGE_CREDITS);
-        // Missing Vinifera/Aboreus Value → ordinary ore price (temporary).
-        assert_eq!(prices.vinifera, ORE_STAGE_CREDITS);
-        assert_eq!(prices.aboreus, ORE_STAGE_CREDITS);
-        assert_eq!(ore_unit_price_for_id(127, &prices), Some(ORE_STAGE_CREDITS));
-        assert_eq!(ore_unit_price_for_id(128, &prices), Some(ORE_STAGE_CREDITS));
-        assert_eq!(ore_unit_price_for_id(30, &prices), Some(GEM_STAGE_CREDITS));
+        assert_eq!(prices[102], Some(ORE_STAGE_CREDITS));
+        assert_eq!(prices[27], Some(GEM_STAGE_CREDITS));
+        assert_eq!(prices[147], Some(ORE_STAGE_CREDITS));
+        assert_eq!(prices[127], Some(ORE_STAGE_CREDITS));
+        assert_eq!(prices[128], Some(ORE_STAGE_CREDITS));
+        assert_eq!(prices[30], Some(GEM_STAGE_CREDITS));
+    }
+
+    #[test]
+    fn mineral_group_follows_the_ordered_rule_list_and_image() {
+        let mut rules = Sections::new();
+        rules.insert("Tiberiums".into(), vec![("0".into(), "Rich".into())]);
+        rules.insert("Rich".into(), vec![("Image".into(), "3".into()), ("Value".into(), "67".into())]);
+        rules.insert("Vinifera".into(), vec![("Value".into(), "20".into())]);
+        let prices = resolve_ore_unit_prices(Some(&rules));
+        assert_eq!(prices[102], None);
+        assert_eq!(prices[127], Some(67));
+        assert_eq!(prices[146], Some(67));
     }
 
     #[test]
@@ -2145,7 +2134,8 @@ mod tests {
         let mut rules = Sections::new();
         rules.insert("Riparius".into(), vec![("Value".into(), "10".into())]);
         rules.insert("Cruentus".into(), vec![("Value".into(), "20".into())]);
-        let ore = collect_ore_list(&map, 8, 8, Some(&rules));
+        let (ore, gems, _) = collect_ore_list(&map, 8, 8, Some(&rules));
+        assert_eq!(gems, vec![[1, 2]]);
         assert_eq!(ore, vec![[1, 2, 3, 20], [2, 2, 1, 10]]);
     }
 
@@ -2204,7 +2194,8 @@ mod tests {
         // Explicit Vinifera/Aboreus Values must win over the Riparius fallback.
         rules.insert("Vinifera".into(), vec![("Value".into(), "7".into())]);
         rules.insert("Aboreus".into(), vec![("Value".into(), "11".into())]);
-        let ore = collect_ore_list(&map, 8, 8, Some(&rules));
+        let (ore, gems, _) = collect_ore_list(&map, 8, 8, Some(&rules));
+        assert!(gems.is_empty(), "a duplicate overlay cannot change the mineral");
         assert_eq!(
             ore,
             vec![[3, 1, 0, 10], [4, 1, 2, 10], [0, 2, 6, 11], [1, 2, 4, 7],]
@@ -2229,7 +2220,8 @@ mod tests {
         let mut rules = Sections::new();
         rules.insert("Riparius".into(), vec![("Value".into(), "15".into())]);
         // No Vinifera/Aboreus Value → temporary ordinary-ore price.
-        let ore = collect_ore_list(&map, 8, 8, Some(&rules));
+        let (ore, gems, _) = collect_ore_list(&map, 8, 8, Some(&rules));
+        assert!(gems.is_empty());
         assert_eq!(ore, vec![[1, 1, 2, 15], [2, 1, 3, 15]]);
     }
 
@@ -2254,6 +2246,19 @@ mod tests {
         overlay.insert("Gate".into(), vec![("TechLevel".into(), "3".into())]);
         let merged = apply_map_rules_overlay(base, &overlay);
         assert_eq!(merged["GATE"][1], ("TechLevel".into(), "3".into()));
+    }
+
+    #[test]
+    fn map_can_select_a_color_without_replacing_the_profile_ramp() {
+        let mut base = Sections::new();
+        base.insert("Colors".into(), vec![("Green".into(), "104,241,195".into())]);
+        base.insert("House".into(), vec![("Color".into(), "Gold".into())]);
+        let mut map = Sections::new();
+        map.insert("COLORS".into(), vec![("Green".into(), "0,0,0".into())]);
+        map.insert("House".into(), vec![("Color".into(), "Green".into())]);
+        let out = apply_map_rules_overlay(base, &map);
+        assert_eq!(out["Colors"][0].1, "104,241,195");
+        assert_eq!(out["House"][0].1, "Green");
     }
 
     #[test]
@@ -2306,7 +2311,7 @@ mod tests {
             ("DockingOffset0".into(), "0,-128,0".into()),
             ("DockingOffset1".into(), "0,128,0".into()),
         ]);
-        let sections = merge_art_foundations(rules, &art);
+        let sections = merge_art_foundations(rules, &art, |_, _| None);
         let rules = rera21_match::rules::Rules::new(&sections);
         let slots = &rules.abilities(rules.get("AIRPORT").unwrap().index).unwrap().docking_offsets;
         assert_eq!(slots.len(), 2);
@@ -2393,12 +2398,34 @@ mod tests {
             ("IsAnimDelayedFire".into(), "yes".into()), ("DelayedFireDelay".into(), "28".into()),
         ]);
         let delay = |rules| {
-            let sections = merge_art_foundations(rules, &art);
+            let sections = merge_art_foundations(rules, &art, |_, _| None);
             rera21_match::rules::Rules::new(&sections).general.prism.fire_up
         };
         assert_eq!(delay(rules.clone()), 28);
         rules.get_mut("TOWER").unwrap().push(("DelayedFireDelay".into(), "7".into()));
         assert_eq!(delay(rules), 7);
+    }
+
+    #[test]
+    fn construction_uses_the_resolved_image_even_with_a_map_foundation() {
+        let mut rules = Sections::new();
+        rules.insert("BuildingTypes".into(), vec![("0".into(), "SITE".into())]);
+        rules.insert("SITE".into(), vec![
+            ("Foundation".into(), "2x3".into()),
+            ("Gate".into(), "yes".into()),
+            ("Image".into(), "FACADE".into()),
+        ]);
+        let mut art = Sections::new();
+        art.insert("FACADE".into(), vec![("Buildup".into(), "GATEUP".into())]);
+        let unresolved = merge_art_foundations(rules.clone(), &art, |_, _| None);
+        assert_eq!(section_field(Some(&unresolved), "SITE", "BuildupFrames"), None);
+        let bound = merge_art_foundations(rules, &art, |id, gate| {
+            assert!(id.eq_ignore_ascii_case("FACADE"));
+            assert!(gate);
+            Some(14)
+        });
+        assert_eq!(section_field(Some(&bound), "SITE", "BuildupFrames"), Some("14"));
+        assert_eq!(section_field(Some(&bound), "SITE", "Foundation"), Some("2x3"));
     }
 
     #[test]
@@ -2408,7 +2435,7 @@ mod tests {
         rules.insert("GACNST".into(), vec![("Image".into(), "GACNST".into())]);
         let mut art = Sections::new();
         art.insert("GACNST".into(), vec![("Foundation".into(), "4x4".into())]);
-        let out = merge_art_foundations(rules, &art);
+        let out = merge_art_foundations(rules, &art, |_, _| None);
         assert!(valid_foundation_from_entries(
             out.get("GACNST").map(Vec::as_slice).unwrap_or(&[])
         ));

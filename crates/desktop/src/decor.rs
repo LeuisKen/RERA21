@@ -61,10 +61,28 @@ const BRIDGE_PLACEHOLDERS: [i32; 4] = [100, 101, 231, 232];
 /// High-bridge deck elev above cell z (matches terrain bridge_elev for High).
 const HIGH_BRIDGE_DECK_ELEV: u8 = 4;
 
-const ORE_CRUENTUS: (i32, i32) = (27, 38);
-const ORE_RIPARIUS: (i32, i32) = (102, 127);
-const ORE_VINIFERA: (i32, i32) = (127, 146);
-const ORE_ABOREUS: (i32, i32) = (147, 166);
+use rera21_match::battle::mineral_base_for_id;
+
+#[derive(Clone, Copy)]
+struct MineralArt {
+    sheet: usize,
+    light: crate::lighting::Mode,
+}
+
+#[derive(Default)]
+struct Minerals {
+    art: HashMap<u8, MineralArt>,
+    patterned: HashSet<u8>,
+}
+
+impl Minerals {
+    fn at(&self, id: u8, x: i32, y: i32, ramp: u8) -> Option<MineralArt> {
+        let pattern = self.patterned.contains(&id)
+            .then(|| mineral_pattern(id, x, y, ramp))
+            .flatten();
+        pattern.and_then(|key| self.art.get(&key)).or_else(|| self.art.get(&id)).copied()
+    }
+}
 
 struct TheaterSpec {
     iso: &'static str,
@@ -129,7 +147,7 @@ struct DrawItem {
     shadow_start: usize,
     anchor: Anchor,
     ore: bool,
-    /// Cleared by `apply_ore_update(..., None)`; ignored when not ore.
+    /// Cleared by `apply_mineral_update(..., None)`; ignored when not ore.
     ore_gone: bool,
     /// Index into `Decor::ore_sheets` for ore/gem body sequences; `usize::MAX` = none.
     ore_sheet: usize,
@@ -177,6 +195,7 @@ pub struct Decor {
     bridges: bridges::Sheets,
     /// Shared ore/gem body frame ids; cells store an index into this table.
     ore_sheets: Vec<Vec<usize>>,
+    minerals: Minerals,
     /// Looping Idle/Active layers referenced by `DrawItem::anims`.
     anim_layers: Vec<AnimLayer>,
     max_z: u8,
@@ -241,6 +260,38 @@ impl Decor {
             lib, land, &overlay_names, &rules, &art_ini, theater, &mut palettes,
             &mut shp_cache, &mut frame_index, &mut frames,
         );
+        // Load all variants of each present species once. A flat cell can
+        // acquire its first deposit mid-match without touching the archive.
+        let mut minerals = Minerals::default();
+        let mut needed = [false; 256];
+        for overlay in &land.map.overlays {
+            if let Some(base) = mineral_base_for_id(overlay.id) {
+                needed[usize::from(base)] = true;
+            }
+        }
+        for id in u8::MIN..=u8::MAX {
+            let Some(base) = mineral_base_for_id(id) else { continue };
+            if !needed[usize::from(base)] { continue; }
+            let Some(name) = overlay_names.get(&i32::from(id)) else { continue };
+            let fields = section_map(&rules, name);
+            if flag_yes(lighting::rules_get(&fields, "Tiberium")) {
+                minerals.patterned.insert(id);
+            }
+            let art = resolve_object_art(&art_ini, name, Kind::Overlay, &fields);
+            let Some(shp) = resolve_shp(lib, &art, theater) else { continue };
+            let pal_name = resolve_palette_name(theater, &unit_pal_name, &art, &fields, Kind::Overlay);
+            let Some(pal) = cached_palette(lib, &pal_name, &mut palettes) else { continue };
+            let (body, sheet) = warm_ore_sheet(
+                lib, &shp, 0, &pal_name, pal, &mut shp_cache, &mut frame_index,
+                &mut frames, &mut ore_sheets, &mut ore_sheet_keys,
+            );
+            if body != usize::MAX {
+                minerals.art.insert(id, MineralArt {
+                    sheet,
+                    light: light_mode_for(&art, &fields, Kind::Overlay),
+                });
+            }
+        }
         for overlay in &land.map.overlays {
             let rx = overlay.rx;
             let ry = overlay.ry;
@@ -277,37 +328,16 @@ impl Decor {
                 continue;
             }
 
-            let Some(type_name) = overlay_names.get(&id).cloned() else {
-                continue;
-            };
-            if type_name.is_empty() {
-                continue;
-            }
-            let rules_fields = section_map(&rules, &type_name);
-            let is_wall = flag_yes(rules_fields.get("Wall")) || flag_yes(rules_fields.get("wall"));
-            let gem = is_gem_overlay(id);
-            let ore = is_ore_overlay(id);
-            if !is_wall && !gem && !ore {
+            if is_ore_overlay(id) {
+                if let Some(art) = minerals.at(overlay.id, rx, ry, land.ramp_at(rx, ry)) {
+                    items.push(mineral_item(rx, ry, overlay.id, overlay.data, art, &ore_sheets));
+                }
                 continue;
             }
-            // TODO(compat): drop Tiberium when a Terrain object shares the cell once
-            // sim exposes that overlap; do not delete resources from decor alone.
-            let tiberium =
-                flag_yes(rules_fields.get("Tiberium")) || flag_yes(rules_fields.get("tiberium"));
-            let (art, art_rules) = resolve_tiberium_pattern_art(
-                lib,
-                theater,
-                &art_ini,
-                &overlay_names,
-                &rules,
-                id,
-                rx,
-                ry,
-                land.map.width as i32,
-                &type_name,
-                &rules_fields,
-                tiberium,
-            );
+            let Some(type_name) = overlay_names.get(&id) else { continue };
+            let art_rules = section_map(&rules, type_name);
+            if !flag_yes(lighting::rules_get(&art_rules, "Wall")) { continue; }
+            let art = resolve_object_art(&art_ini, type_name, Kind::Overlay, &art_rules);
             let Some(shp) = resolve_shp(lib, &art, theater) else {
                 continue;
             };
@@ -316,49 +346,12 @@ impl Decor {
             let Some(pal) = cached_palette(lib, &pal_name, &mut palettes) else {
                 continue;
             };
-            let damage_levels = if is_wall {
-                parse_positive_i32(art_rules.get("DamageLevels"))
-                    .or_else(|| parse_positive_i32(art_rules.get("damageLevels")))
-                    .unwrap_or(0)
-            } else {
-                0
-            };
-            let wall_meta = if is_wall {
-                Some((damage_levels, art.has_shadow))
-            } else {
-                None
-            };
-            let is_ore_cell = gem || ore;
-            let (body, shadow, shadow_start, ore_sheet) = if is_ore_cell {
-                let (body, sheet) = warm_ore_sheet(
-                    lib,
-                    &shp,
-                    data.max(0) as usize,
-                    &pal_name,
-                    pal,
-                    &mut shp_cache,
-                    &mut frame_index,
-                    &mut frames,
-                    &mut ore_sheets,
-                    &mut ore_sheet_keys,
-                );
-                (body, usize::MAX, 0, sheet)
-            } else {
-                let (body, shadow, shadow_start) = warm_item(
-                    lib,
-                    &shp,
-                    data.max(0) as usize,
-                    0,
-                    wall_meta,
-                    art.has_shadow,
-                    &pal_name,
-                    pal,
-                    &mut shp_cache,
-                    &mut frame_index,
-                    &mut frames,
-                );
-                (body, shadow, shadow_start, usize::MAX)
-            };
+            let damage_levels = parse_positive_i32(lighting::rules_get(&art_rules, "DamageLevels"))
+                .unwrap_or(0);
+            let (body, shadow, shadow_start) = warm_item(
+                lib, &shp, data.max(0) as usize, 0, Some((damage_levels, art.has_shadow)),
+                art.has_shadow, &pal_name, pal, &mut shp_cache, &mut frame_index, &mut frames,
+            );
             if body == usize::MAX {
                 continue;
             }
@@ -368,19 +361,12 @@ impl Decor {
                 ry: f64::from(ry),
                 cell_rx: rx,
                 cell_ry: ry,
-                depth: f64::from(rx + ry)
-                    + if is_wall {
-                        0.2
-                    } else if gem {
-                        0.08
-                    } else {
-                        0.05
-                    },
+                depth: f64::from(rx + ry) + 0.2,
                 shadow_start,
                 anchor: Anchor::Overlay,
-                ore: is_ore_cell,
+                ore: false,
                 ore_gone: false,
-                ore_sheet,
+                ore_sheet: usize::MAX,
                 body,
                 shadow,
                 anims: Vec::new(),
@@ -657,6 +643,7 @@ impl Decor {
             frames,
             bridges,
             ore_sheets,
+            minerals,
             anim_layers,
             max_z,
             lamps,
@@ -667,43 +654,35 @@ impl Decor {
         }
     }
 
-    /// Switch ore/gem body frame at `(x, y)` from a prewarmed SHP+palette sheet.
-    /// `Some(0)` still draws; `None` hides ore on that cell only. No disk I/O.
-    pub fn apply_ore_update(&mut self, x: i32, y: i32, frame: Option<u8>) {
-        let Self {
-            buckets,
-            items,
-            ore_sheets,
-            ..
-        } = self;
-        let Some(bucket) = buckets.get(&bucket_key(x, y)) else {
+    /// A depleted slot stays in its bucket and is reused when ore returns.
+    pub fn apply_mineral_update(&mut self, x: i32, y: i32, id: Option<u8>, frame: Option<u8>) {
+        let key = bucket_key(x, y);
+        let existing = self.buckets.get(&key).and_then(|indices| {
+            indices.iter().copied().find(|&i| {
+                let item = &self.items[i];
+                item.ore && item.cell_rx == x && item.cell_ry == y
+            })
+        });
+        let Some(data) = frame else {
+            if let Some(i) = existing {
+                self.items[i].ore_gone = true;
+            }
             return;
         };
-        for &idx in bucket {
-            let item = &mut items[idx];
-            if !item.ore || item.cell_rx != x || item.cell_ry != y {
-                continue;
+        if let Some(i) = existing {
+            let item = &mut self.items[i];
+            // Slopes can be harvested, but spread only admits flat destinations.
+            if item.ore_gone && let Some(id) = id {
+                let Some(art) = self.minerals.at(id, x, y, 0) else { return };
+                *item = mineral_item(x, y, id, data, art, &self.ore_sheets);
+            } else {
+                let sheet = &self.ore_sheets[item.ore_sheet];
+                item.body = sheet[usize::from(data).min(sheet.len() - 1)];
+                item.ore_gone = false;
             }
-            match frame {
-                None => {
-                    item.ore_gone = true;
-                }
-                Some(f) => {
-                    item.ore_gone = false;
-                    let sheet_id = item.ore_sheet;
-                    if sheet_id == usize::MAX {
-                        continue;
-                    }
-                    let Some(sheet) = ore_sheets.get(sheet_id) else {
-                        continue;
-                    };
-                    if sheet.is_empty() {
-                        continue;
-                    }
-                    let fi = usize::from(f).min(sheet.len() - 1);
-                    item.body = sheet[fi];
-                }
-            }
+        } else if let Some(id) = id && let Some(art) = self.minerals.at(id, x, y, 0) {
+            self.buckets.entry(key).or_default().push(self.items.len());
+            self.items.push(mineral_item(x, y, id, data, art, &self.ore_sheets));
         }
     }
 
@@ -1774,112 +1753,38 @@ fn parse_optional_i32(value: Option<&String>) -> Option<i32> {
     value?.trim().parse::<i32>().ok()
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TibType {
-    Riparius,
-    Cruentus,
-    Vinifera,
-    Aboreus,
-}
-
-/// Display cell from map cell: dx = rx - ry + width - 1, dy = rx + ry - width - 1.
-fn map_display_pos(rx: i32, ry: i32, map_width: i32) -> (i32, i32) {
-    let dx = rx - ry + map_width - 1;
-    let dy = rx + ry - map_width - 1;
-    (dx, dy)
-}
-
-/// Truncating (signed) remainder matching JS `%` on floats.
-fn trunc_rem(a: f64, b: f64) -> f64 {
-    a - (a / b).trunc() * b
-}
-
-/// OreSpread 12-variant offset via float half-cell rem + floor (JS-compatible).
-fn ore_spread_offset(dx: i32, dy: i32) -> i32 {
-    let dx = f64::from(dx);
-    let dy = f64::from(dy);
-    let term_y = trunc_rem(
-        trunc_rem((dy - 9.0) / 2.0, 12.0) * trunc_rem((dy - 8.0) / 2.0, 12.0),
-        12.0,
-    );
-    let term_x = trunc_rem(
-        trunc_rem((dx - 13.0) / 2.0, 12.0) * trunc_rem((dx - 12.0) / 2.0, 12.0),
-        12.0,
-    );
-    let floored = (term_y - term_x + 120_000.0).floor();
-    trunc_rem(floored, 12.0) as i32
-}
-
-/// ID 127 is Riparius first (range check order), then Vinifera would also cover it.
-fn get_overlay_tib_type(overlay_id: i32) -> Option<TibType> {
-    if in_range(overlay_id, ORE_RIPARIUS) {
-        Some(TibType::Riparius)
-    } else if in_range(overlay_id, ORE_CRUENTUS) {
-        Some(TibType::Cruentus)
-    } else if in_range(overlay_id, ORE_VINIFERA) {
-        Some(TibType::Vinifera)
-    } else if in_range(overlay_id, ORE_ABOREUS) {
-        Some(TibType::Aboreus)
-    } else {
-        None
+/// Patterns use the map cell, independent of camera, theater origin
+/// or the random overlay chosen and stored by mineral spread.
+fn mineral_pattern(id: u8, x: i32, y: i32, ramp: u8) -> Option<u8> {
+    let base = mineral_base_for_id(id)?;
+    let product = i64::from(x) * i64::from(y);
+    match ramp {
+        0 => Some(base + product.rem_euclid(12) as u8),
+        1..=4 if base != 27 => Some(base + 12 + (ramp - 1) * 2 + product.rem_euclid(2) as u8),
+        _ => None,
     }
 }
 
-fn ore_spread_overlay_id(tib: TibType, dx: i32, dy: i32) -> i32 {
-    let offset = ore_spread_offset(dx, dy);
-    match tib {
-        TibType::Riparius => ORE_RIPARIUS.0 + offset,
-        TibType::Cruentus => ORE_CRUENTUS.0 + offset,
-        TibType::Vinifera => ORE_VINIFERA.0 + offset,
-        TibType::Aboreus => ORE_ABOREUS.0 + offset,
+fn mineral_item(x: i32, y: i32, id: u8, data: u8, art: MineralArt, sheets: &[Vec<usize>]) -> DrawItem {
+    let sheet = &sheets[art.sheet];
+    DrawItem {
+        bridge: None,
+        rx: f64::from(x),
+        ry: f64::from(y),
+        cell_rx: x,
+        cell_ry: y,
+        depth: f64::from(x + y) + if is_gem_overlay(i32::from(id)) { 0.08 } else { 0.05 },
+        shadow_start: 0,
+        anchor: Anchor::Overlay,
+        ore: true,
+        ore_gone: false,
+        ore_sheet: art.sheet,
+        body: sheet[usize::from(data).min(sheet.len() - 1)],
+        shadow: usize::MAX,
+        anims: Vec::new(),
+        light: art.light,
+        deck_elev: 0,
     }
-}
-
-/// For Tiberium=yes, pick the position-based pattern overlay; keep original when
-/// the replacement type or SHP is missing so ore never disappears.
-#[allow(clippy::too_many_arguments)]
-fn resolve_tiberium_pattern_art(
-    lib: &Library,
-    theater: &TheaterSpec,
-    art_ini: &Ini,
-    overlay_names: &HashMap<i32, String>,
-    rules: &Ini,
-    overlay_id: i32,
-    rx: i32,
-    ry: i32,
-    map_width: i32,
-    type_name: &str,
-    rules_fields: &HashMap<String, String>,
-    tiberium: bool,
-) -> (ObjectArt, HashMap<String, String>) {
-    let original = (
-        resolve_object_art(art_ini, type_name, Kind::Overlay, rules_fields),
-        rules_fields.clone(),
-    );
-    if !tiberium {
-        return original;
-    }
-    let Some(tib) = get_overlay_tib_type(overlay_id) else {
-        return original;
-    };
-    let (dx, dy) = map_display_pos(rx, ry, map_width);
-    let pattern_id = ore_spread_overlay_id(tib, dx, dy);
-    if pattern_id == overlay_id {
-        return original;
-    }
-    let Some(pat_name) = overlay_names.get(&pattern_id) else {
-        return original;
-    };
-    if pat_name.is_empty() {
-        return original;
-    }
-    let pat_rules = section_map(rules, pat_name);
-    let pat_art = resolve_object_art(art_ini, pat_name, Kind::Overlay, &pat_rules);
-    // Missing replacement art → keep original pattern/file.
-    if resolve_shp(lib, &pat_art, theater).is_none() {
-        return original;
-    }
-    (pat_art, pat_rules)
 }
 
 /// Palette file for an object, matching art/rules priority then type defaults.
@@ -2469,14 +2374,11 @@ fn is_x_bridge(id: i32) -> bool {
 }
 
 fn is_gem_overlay(id: i32) -> bool {
-    in_range(id, ORE_CRUENTUS)
+    u8::try_from(id).ok().and_then(mineral_base_for_id) == Some(27)
 }
 
 fn is_ore_overlay(id: i32) -> bool {
-    in_range(id, ORE_RIPARIUS)
-        || in_range(id, ORE_VINIFERA)
-        || in_range(id, ORE_ABOREUS)
-        || in_range(id, ORE_CRUENTUS)
+    u8::try_from(id).ok().and_then(mineral_base_for_id).is_some()
 }
 
 fn in_range(id: i32, range: (i32, i32)) -> bool {
@@ -3430,48 +3332,19 @@ mod tests {
     }
 
     #[test]
-    fn map_display_and_ore_spread_dx_dy_variants() {
-        assert_eq!(map_display_pos(0, 0, 8), (7, -9));
-        assert_eq!(map_display_pos(2, 3, 8), (6, -4));
-        assert_eq!(map_display_pos(5, 5, 8), (7, 1));
-        assert_eq!(ore_spread_offset(7, -9), 9);
-        assert_eq!(ore_spread_offset(6, -4), 4);
-        assert_eq!(ore_spread_offset(7, 1), 6);
-        assert_eq!(ore_spread_offset(8, -8), 3);
-        assert_ne!(
-            ore_spread_overlay_id(TibType::Cruentus, 7, -9),
-            ore_spread_overlay_id(TibType::Cruentus, 6, -4)
-        );
-        assert_eq!(ore_spread_overlay_id(TibType::Cruentus, 7, -9), 36);
-        assert_eq!(ore_spread_overlay_id(TibType::Cruentus, 6, -4), 31);
-    }
-
-    #[test]
-    fn overlay_id_127_prefers_riparius() {
-        assert_eq!(get_overlay_tib_type(127), Some(TibType::Riparius));
-        assert_eq!(get_overlay_tib_type(126), Some(TibType::Riparius));
-        assert_eq!(get_overlay_tib_type(128), Some(TibType::Vinifera));
-        assert_eq!(get_overlay_tib_type(27), Some(TibType::Cruentus));
-        let (dx, dy) = map_display_pos(0, 0, 8);
-        assert_eq!(
-            ore_spread_overlay_id(get_overlay_tib_type(127).unwrap(), dx, dy),
-            ORE_RIPARIUS.0 + ore_spread_offset(dx, dy)
-        );
-        assert_eq!(ore_spread_overlay_id(TibType::Riparius, dx, dy), 111);
-    }
-
-    #[test]
-    fn same_cell_different_ore_ids_use_own_bases() {
-        let (dx, dy) = map_display_pos(2, 3, 8);
-        let off = ore_spread_offset(dx, dy);
-        assert_eq!(ore_spread_overlay_id(TibType::Riparius, dx, dy), 102 + off);
-        assert_eq!(ore_spread_overlay_id(TibType::Cruentus, dx, dy), 27 + off);
-        assert_eq!(ore_spread_overlay_id(TibType::Vinifera, dx, dy), 127 + off);
-        assert_eq!(ore_spread_overlay_id(TibType::Aboreus, dx, dy), 147 + off);
-        assert_ne!(
-            ore_spread_overlay_id(TibType::Riparius, dx, dy),
-            ore_spread_overlay_id(TibType::Cruentus, dx, dy)
-        );
+    fn flat_and_sloped_patterns_use_map_coordinates_and_species() {
+        assert_eq!(mineral_pattern(27, 53, 68, 0), Some(31));
+        assert_eq!(mineral_pattern(31, 54, 68, 0), Some(27));
+        assert_eq!(mineral_pattern(27, 54, 67, 0), Some(33));
+        assert_eq!(mineral_pattern(102, 51, 69, 0), Some(105));
+        assert_eq!(mineral_pattern(104, 51, 70, 0), Some(108));
+        assert_eq!(mineral_pattern(113, 52, 70, 0), Some(106));
+        assert_eq!(mineral_pattern(102, 51, 69, 1), Some(115));
+        assert_eq!(mineral_pattern(102, 51, 69, 4), Some(121));
+        assert_eq!(mineral_pattern(127, 51, 69, 4), Some(146));
+        assert_eq!(mineral_pattern(147, 51, 69, 4), Some(166));
+        assert_eq!(mineral_pattern(27, 51, 69, 4), None);
+        assert_eq!(mineral_pattern(122, 51, 69, 0), None);
     }
 
     #[test]
@@ -3557,7 +3430,7 @@ mod tests {
 
         // Two recognizable body frames per pattern: index 0 is transparent;
         // frame0 marks variant slot, frame1 marks variant+8 (mod 16).
-        // Expected: gem31 → slots 4 / 12; gem36 → slots 9 / 1.
+        // Expected: gem33 → slots 6 / 14; gem27 → slots 0 / 8.
         for i in 27..=38 {
             let mark = (i as usize - 27).min(15);
             let mut frame0 = [0u8; 16];
@@ -3591,7 +3464,7 @@ mod tests {
                         id: 27,
                         data: 1,
                     },
-                    // Same cell (2,3), id 30 → same Cruentus pattern 31; data=1
+                    // Same cell (2,3), id 30 → same Cruentus pattern 33; data=1
                     // reuses the same cached body frame as id 27 above.
                     Overlay {
                         rx: 2,
@@ -3610,7 +3483,7 @@ mod tests {
             };
             Terrain::load(&lib, "ra2", map).expect("land")
         };
-        let decor = Decor::load(&lib, "ra2", &land, &Ini::default());
+        let mut decor = Decor::load(&lib, "ra2", &land, &Ini::default());
         assert_eq!(decor.items.len(), 4);
 
         let bodies_at = |rx: i32, ry: i32| -> Vec<usize> {
@@ -3626,9 +3499,9 @@ mod tests {
         assert_eq!(a.len(), 1);
         assert_eq!(b.len(), 3);
         // body is a per-frame cache index, not a file id.
-        // (0,0)→36 data=1 and (2,3)→31 data=1 use different pattern frames.
+        // (0,0)→27 data=1 and (2,3)→33 data=1 use different pattern frames.
         assert_ne!(a[0], b[0]);
-        // Same cell, ids 27/30 both remap to pattern 31 with data=1 → same frame.
+        // Same cell, ids 27/30 both remap to pattern 33 with data=1 → same frame.
         assert_eq!(b[0], b[1]);
         // data=0 keeps the same variant SHP but a distinct frame index.
         assert_ne!(b[0], b[2]);
@@ -3648,18 +3521,28 @@ mod tests {
                 })
                 .collect()
         };
-        // Pattern 36 / data=1 → opaque only at slot 1 (not shadow cover).
-        let pix36 = opaque_slots(a[0]);
-        assert_eq!(pix36, vec![(1, overlay_green)]);
-        // Pattern 31 / data=1 → opaque only at slot 12.
-        let pix31_d1 = opaque_slots(b[0]);
-        assert_eq!(pix31_d1, vec![(12, overlay_green)]);
-        assert_eq!(opaque_slots(b[1]), pix31_d1);
-        // Pattern 31 / data=0 → opaque only at slot 4.
-        let pix31_d0 = opaque_slots(b[2]);
-        assert_eq!(pix31_d0, vec![(4, overlay_green)]);
-        assert_ne!(pix36, pix31_d1);
-        assert_ne!(pix31_d0, pix31_d1);
+        // Pattern 27 / data=1 → opaque only at slot 8 (not shadow cover).
+        let pix27 = opaque_slots(a[0]);
+        assert_eq!(pix27, vec![(8, overlay_green)]);
+        // Pattern 33 / data=1 → opaque only at slot 14.
+        let pix33_d1 = opaque_slots(b[0]);
+        assert_eq!(pix33_d1, vec![(14, overlay_green)]);
+        assert_eq!(opaque_slots(b[1]), pix33_d1);
+        // Pattern 33 / data=0 → opaque only at slot 6.
+        let pix33_d0 = opaque_slots(b[2]);
+        assert_eq!(pix33_d0, vec![(6, overlay_green)]);
+        assert_ne!(pix27, pix33_d1);
+        assert_ne!(pix33_d0, pix33_d1);
+        decor.apply_mineral_update(3, 2, Some(38), Some(1));
+        assert_eq!(decor.items.len(), 5);
+        assert_eq!(decor.items[4].body, b[0]);
+        assert!(decor.buckets[&bucket_key(3, 2)].contains(&4));
+        decor.apply_mineral_update(3, 2, None, None);
+        assert!(decor.items[4].ore_gone);
+        decor.apply_mineral_update(3, 2, Some(27), Some(0));
+        assert_eq!(decor.items.len(), 5);
+        assert!(!decor.items[4].ore_gone);
+        assert_eq!(decor.items[4].body, b[2]);
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -3675,8 +3558,8 @@ mod tests {
                 tiles: Vec::new(),
                 waypoints: BTreeMap::new(),
                 overlays: vec![Overlay {
-                    rx: 0,
-                    ry: 0,
+                    rx: 3,
+                    ry: 3,
                     id: 27,
                     data: 0,
                 }],
@@ -3821,7 +3704,7 @@ mod tests {
             .expect("tree")
             .body;
 
-        decor.apply_ore_update(0, 0, Some(3));
+        decor.apply_mineral_update(0, 0, None, Some(3));
         assert!(!ore_at(&decor, 0, 0).ore_gone);
         assert_eq!(
             opaque_slots(&decor, ore_at(&decor, 0, 0).body),
@@ -3839,7 +3722,7 @@ mod tests {
         );
 
         // Some(0) must remain drawable.
-        decor.apply_ore_update(0, 0, Some(0));
+        decor.apply_mineral_update(0, 0, None, Some(0));
         assert!(!ore_at(&decor, 0, 0).ore_gone);
         assert_eq!(
             opaque_slots(&decor, ore_at(&decor, 0, 0).body),
@@ -3856,7 +3739,7 @@ mod tests {
             "Some(0) must still blit ore"
         );
 
-        decor.apply_ore_update(0, 0, None);
+        decor.apply_mineral_update(0, 0, None, None);
         assert!(ore_at(&decor, 0, 0).ore_gone);
         assert!(!ore_at(&decor, 1, 0).ore_gone);
 
@@ -3914,13 +3797,13 @@ mod tests {
             .body;
         let ore_body = decor.items.iter().find(|i| i.ore).expect("ore").body;
         // Fixture SHP has 2 body frames → sheet length 2; out-of-range clamps.
-        decor.apply_ore_update(2, 2, Some(200));
+        decor.apply_mineral_update(2, 2, None, Some(200));
         let ore = decor.items.iter().find(|i| i.ore).expect("ore");
         assert!(!ore.ore_gone);
         assert_ne!(ore.body, ore_body);
         assert_eq!(decor.ore_sheets.first().map(|s| s.len()), Some(2));
         // Non-ore cell update is a no-op.
-        decor.apply_ore_update(3, 3, None);
+        decor.apply_mineral_update(3, 3, None, None);
         assert_eq!(
             decor
                 .items

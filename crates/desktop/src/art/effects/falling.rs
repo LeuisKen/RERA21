@@ -2,7 +2,7 @@
 use super::{Art, Canvas, Clip, CombatVisual, Drawn, FrameLight, Library, Rc, Terrain, paint_frame};
 use crate::art::{
     KIND_INFANTRY, Seq, TypeKind, clamp_seq, parse_seq, resolve_art_section,
-    resolve_rules_image, sequence_frame, team_rgb,
+    resolve_rules_image, sequence_frame,
 };
 use crate::art::flight::{infantry_contact_shadow, shadow_index};
 use crate::motion::infantry_projection;
@@ -159,22 +159,17 @@ impl Art {
             return None;
         }
         // All three strips and the pose at the lethal hit use one lazy sheet.
-        let key = format!("{tid}:AirDeath:{}", event.side);
+        let team = self.paint(event.side);
+        let key = format!("{tid}:AirDeath:{}", team.0);
         let clip = if let Some(cached) = self.effects.clips.get(&key) {
             cached.clone()?
         } else {
-            let team = team_rgb(
-                event.side,
-                self.player_color,
-                &self.seat_colors,
-                self.neutral_rgb,
-            );
             let clip = Rc::new(Clip::load(
                 lib,
                 &self.art_ini,
                 &key,
-                self.palette.clone()?,
-                Some((&file, 0, count, team)),
+                self.house_palettes.get(team.0)?.clone(),
+                Some((&file, 0, count)),
             )?);
             self.effects.clips.insert(key, Some(clip.clone()));
             clip

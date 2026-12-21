@@ -37,8 +37,10 @@ pub struct Shp<'a> {
 }
 
 impl<'a> Shp<'a> {
-    pub fn parse(data: &'a [u8]) -> Result<Self, String> {
-        if data.len() > MAX_INPUT {
+    /// Validate the fixed header against the full archive entry without
+    /// allocating the frame table or loading any pixel data.
+    pub fn sheet_info(data: &[u8], file_len: usize) -> Result<(usize, usize, usize), String> {
+        if file_len > MAX_INPUT {
             return Err("shp input too large".into());
         }
         if data.len() < FILE_HEADER_LEN {
@@ -61,10 +63,14 @@ impl<'a> Shp<'a> {
                     .ok_or_else(|| "shp frame table overflow".to_string())?,
             )
             .ok_or_else(|| "shp frame table overflow".to_string())?;
-        if data.len() < headers_end {
+        if file_len < headers_end {
             return Err("shp truncated frame table".into());
         }
+        Ok((width, height, frame_count))
+    }
 
+    pub fn parse(data: &'a [u8]) -> Result<Self, String> {
+        let (width, height, frame_count) = Self::sheet_info(data, data.len())?;
         let mut frames = Vec::with_capacity(frame_count);
         for index in 0..frame_count {
             let at = FILE_HEADER_LEN + index * FRAME_HEADER_LEN;
@@ -374,6 +380,17 @@ mod tests {
         put_i16(buf, width);
         put_i16(buf, height);
         put_i16(buf, frames);
+    }
+
+    #[test]
+    fn metadata_only_reads_validate_declared_frame_table_extent() {
+        let mut header = Vec::new();
+        file_header(&mut header, 64, 48, 58);
+        let len = header.len() + 58 * FRAME_HEADER_LEN;
+        assert_eq!(Shp::sheet_info(&header, len).unwrap(), (64, 48, 58));
+        assert!(Shp::sheet_info(&header, len - 1).is_err());
+        assert!(Shp::sheet_info(&header[..7], len).is_err());
+        assert!(Shp::parse(&header).is_err());
     }
 
     #[test]

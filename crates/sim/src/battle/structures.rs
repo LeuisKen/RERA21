@@ -17,8 +17,16 @@ pub(super) struct StructureFootprint {
     pub id: u32,
     pub w: i32,
     pub h: i32,
-    /// Keep only the middle cell of the east edge open for docking.
-    pub refinery_dock: bool,
+    dock: DockAccess,
+}
+
+/// The unloading slot is always the center of the edge. A bib changes
+/// through traffic independently of that slot and of the placement mask.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DockAccess {
+    None,
+    Berth,
+    Apron,
 }
 
 impl Battle {
@@ -137,7 +145,7 @@ impl Battle {
             }
             None => {
                 let pos = self.structures.partition_point(|s| s.id < id);
-                self.structures.insert(pos, StructureFootprint { id, w, h, refinery_dock: false });
+                self.structures.insert(pos, StructureFootprint { id, w, h, dock: DockAccess::None });
             }
         }
         // Rebuild occupancy only (not terrain) so shrinks drop stale cells.
@@ -147,16 +155,31 @@ impl Battle {
         true
     }
 
-    /// Reserve a walkable berth without freeing the rest of the foundation.
-    pub fn set_refinery_dock(&mut self, id:u32) -> bool {
-        let Ok(i) = self.structures.binary_search_by_key(&id, |fp| fp.id) else {return false;};
-        if self.structures[i].w < 2 {return false;}
-        self.structures[i].refinery_dock=true;
-        self.set_factory_apron(id)
+    /// A refinery with no apron still has its individual unloading berth.
+    pub fn set_refinery_dock(&mut self, id: u32) -> bool {
+        self.set_refinery_access(id, false)
     }
 
-    pub fn has_refinery_dock(&self, id:u32) -> bool {
-        self.footprint(id).is_some_and(|fp|fp.refinery_dock)
+    pub fn set_refinery_access(&mut self, id: u32, apron: bool) -> bool {
+        let Ok(i) = self.structures.binary_search_by_key(&id, |fp| fp.id) else { return false };
+        if self.structures[i].w < 2 { return false; }
+        let old = self.structures[i].dock;
+        let new = if apron { DockAccess::Apron } else { DockAccess::Berth };
+        self.structures[i].dock = new;
+        let registered = self.has_factory_apron(id);
+        if !self.set_factory_apron(id) {
+            self.structures[i].dock = old;
+            return false;
+        }
+        if registered && old != new {
+            self.rebuild_occupancy();
+            self.flow.invalidate();
+        }
+        true
+    }
+
+    pub fn has_refinery_dock(&self, id: u32) -> bool {
+        self.footprint(id).is_some_and(|fp| fp.dock != DockAccess::None)
     }
 
     /// Sell / remove a living player kind-2 building. Releases footprint; does not edit terrain.
@@ -351,6 +374,110 @@ impl Battle {
         self.skirmish_configured() && side != SIDE_PLAYER && self.is_combatant(side)
     }
 
+    /// Live footprint check for both the deploy cursor and the vehicle order.
+    /// Only the deploying vehicle's reservation may overlap the new foundation.
+    pub fn can_unfold(&self, side: u8, id: u32, w: i32, h: i32) -> bool {
+        let Some(i) = self.index_of(id) else { return false };
+        let u = self.units[i];
+        self.winner.is_none()
+            && u.side == side
+            && u.hp > 0
+            && u.kind == KIND_TANK
+            && !self.is_controlled(id)
+            && !self.factory_delivering(i)
+            && self.agents[i].motion.bridge_fall == 0
+            && u.x > 0 && u.y > 0 && w > 0 && h > 0
+            && self.can_place_ignoring(u.x - 1, u.y - 1, w, h, Some(id))
+    }
+
+    /// A live player command only installs the mission. The synchronous
+    /// request API has no native visit loop and performs its first visit here.
+    pub fn request_unfold(&mut self, side: u8, id: u32, w: i32, h: i32, facing: u8) -> Option<bool> {
+        self.arm_unfold(side, id, (w, h), facing, false, self.order_bank.next_activation == 0)
+    }
+
+    /// None rejects an occupied site before changing orders. False waits for
+    /// the committed stride and hull pivot. True allows the caller to morph.
+    pub fn prepare_unfold(
+        &mut self, side: u8, id: u32, w: i32, h: i32, facing: u8, scripted: bool,
+    ) -> Option<bool> {
+        self.arm_unfold(side, id, (w, h), facing, scripted, true)
+    }
+
+    fn arm_unfold(
+        &mut self, side: u8, id: u32, (w, h): (i32, i32), facing: u8, scripted: bool, visit_now: bool,
+    ) -> Option<bool> {
+        if !self.can_unfold(side, id, w, h) {
+            return None;
+        }
+        let i = self.index_of(id)?;
+        let order = Order::Unfold { side, facing, scripted };
+        if self.agents[i].order == order {
+            return Some(false);
+        }
+        self.clear_maneuver(i);
+        if visit_now && self.agents[i].move_cooldown == 0
+            && !self.agents[i].motion.track.bending() && self.face_for_unfold(i, facing)
+        {
+            return Some(true);
+        }
+        self.agents[i].order = order;
+        self.agents[i].retaliate = false;
+        Some(false)
+    }
+
+    /// Handle first and final mission visits in active object order. The
+    /// locomotor advances independently between them. A successful conversion
+    /// removes the vehicle from the active list and appends the new building.
+    /// Advancing the list cursor then passes over the object shifted into the
+    /// vacated slot, even when that object was outside the selection.
+    pub fn visit_unfolds(&mut self, mut commit: impl FnMut(&mut Self, u8, u32)) {
+        if self.order_bank.unfold_ready.is_empty() {
+            return;
+        }
+        let mut ready = core::mem::take(&mut self.order_bank.unfold_ready);
+        if ready.len() == 1 || self.order_bank.next_activation == 0 {
+            for &id in &ready {
+                self.visit_unfold(id, &mut commit);
+            }
+        } else {
+            // Build the complete visit order only on concurrent mission
+            // boundaries. No extra roster walk on ordinary movement ticks.
+            let mut active = core::mem::take(&mut self.order_bank.visit_order);
+            active.extend(self.units.iter().zip(&self.agents)
+                .filter(|(u, _)| u.hp > 0)
+                .map(|(u, a)| (a.activation, u.id)));
+            active.sort_unstable();
+            ready.sort_unstable();
+            let mut cursor = active.iter();
+            while let Some(&(_, id)) = cursor.next() {
+                if ready.binary_search(&id).is_ok() && self.visit_unfold(id, &mut commit) {
+                    cursor.next();
+                }
+            }
+            active.clear();
+            self.order_bank.visit_order = active;
+        }
+        ready.clear();
+        self.order_bank.unfold_ready = ready;
+    }
+
+    fn visit_unfold(&mut self, id: u32, commit: &mut impl FnMut(&mut Self, u8, u32)) -> bool {
+        let Some(i) = self.index_of(id) else { return false };
+        let Order::Unfold { side, facing, scripted: false } = self.agents[i].order else { return false };
+        if self.units[i].hp <= 0 || self.units[i].side != side || self.is_controlled(id) {
+            self.agents[i].order = Order::Idle;
+            return false;
+        }
+        if !self.face_for_unfold(i, facing) {
+            return false;
+        }
+        self.agents[i].order = Order::Idle;
+        let serial = self.agents[i].activation;
+        commit(self, side, id);
+        self.index_of(id).is_none_or(|i| self.agents[i].activation != serial)
+    }
+
     /// Campaign / team-script vehicle→building expand for the real owning `side`.
     ///
     /// Origin is always `(unit.x−1, unit.y−1)` from the live roster cell — no teleport and no
@@ -405,6 +532,7 @@ impl Battle {
         w: i32,
         h: i32,
     ) {
+        self.activate_object(ui);
         let old_x = self.units[ui].x;
         let old_y = self.units[ui].y;
         let local = self.morph_occ_local_ok(ui, (old_x, old_y), (x, y), kind, (w, h));
@@ -422,7 +550,7 @@ impl Battle {
                 }
                 None => {
                     let pos = self.structures.partition_point(|s| s.id < id);
-                    self.structures.insert(pos, StructureFootprint { id, w, h, refinery_dock: false });
+                    self.structures.insert(pos, StructureFootprint { id, w, h, dock: DockAccess::None });
                 }
             }
         } else {
@@ -595,7 +723,7 @@ impl Battle {
         let id = self.units.get(ui).map(|u| u.id).unwrap_or(0);
         // Apron only clears the east column when a wider footprint still paints the rest.
         let skip_east = self.has_factory_apron(id) && w > 1;
-        let berth = skip_east && self.has_refinery_dock(id);
+        let berth = skip_east && self.footprint(id).is_some_and(|fp| fp.dock == DockAccess::Berth);
         let mut dy = 0;
         while dy < h {
             let mut dx = 0;
@@ -904,6 +1032,21 @@ mod tests {
         for y in 1..=3 {
             let cell=b.cell_index(4,y).unwrap();
             assert_eq!(b.occ[cell]==0,y==2);
+        }
+    }
+
+    #[test]
+    fn refinery_bib_allows_through_traffic_but_holds_every_build_cell() {
+        let mut b = base_duel();
+        assert!(b.reserve_structure(1, 4, 3));
+        for apron in [true, false, true] {
+            assert!(b.set_refinery_access(1, apron));
+            assert!(b.has_refinery_dock(1));
+            for y in 1..=3 {
+                assert!(!b.can_place(4, y, 1, 1));
+                assert_eq!(b.occ[b.cell_index(4, y).unwrap()] == 0, apron || y == 2);
+                assert_ne!(b.occ[b.cell_index(3, y).unwrap()], 0);
+            }
         }
     }
 

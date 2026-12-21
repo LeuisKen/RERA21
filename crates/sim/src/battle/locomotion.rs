@@ -312,6 +312,9 @@ impl Battle {
             return false;
         }
         self.agents[i].motion.kind = kind as u8;
+        self.agents[i].motion.walk = (kind == LocomotorKind::Foot
+            && self.units[i].kind == KIND_INFANTRY).then(Default::default);
+        self.agents[i].motion.walk_arrival = 0;
         self.agents[i].motion.sail = Default::default();
         if kind != LocomotorKind::Jumpjet {
             self.agents[i].motion.jet = 0;
@@ -694,10 +697,10 @@ impl Battle {
         if arc == 0 {
             return false;
         }
-        // A fixed-speed vehicle may steer through an admitted two-cell
+        // A ground drive may steer through an admitted two-cell
         // bend. A fresh order at the end of a straight needs a new heading.
         if self.is_ship_drive(ui) {
-            return true;
+            return !self.is_ground_drive(ui) || !self.agents[ui].motion.track.exiting();
         }
         if self.fixed_ground_drive(ui) {
             return !self.agents[ui].motion.track.exiting();

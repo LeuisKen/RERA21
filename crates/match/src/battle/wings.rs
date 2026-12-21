@@ -55,6 +55,17 @@ struct Airborne {
 }
 
 impl Wings {
+    pub(super) fn docked(&self, host: u32, wing: &WingRules) -> (usize, usize) {
+        // The queue is created on first launch. Before that all berths are occupied.
+        match self.carriers.get(&host) {
+            Some(carrier) => (carrier.hangar.len(), carrier.capacity),
+            None => {
+                let capacity = usize::from(wing.count.max(1));
+                (capacity, capacity)
+            }
+        }
+    }
+
     /// Advance reload/regen, honour launch requests, drive airborne craft, dock, and reap.
     pub(super) fn tick(
         &mut self,
@@ -628,6 +639,25 @@ mod tests {
             regen: 7,
         };
         wings.carriers.insert(host, Carrier::from_wing(&wing, target).unwrap());
+    }
+
+    #[test]
+    fn berth_indicators_count_reloading_craft_and_wait_for_regeneration() {
+        let wing = WingRules {
+            slots: 1, aircraft: "JET".into(), count: 3, ammo: 1, reload: 6, regen: 2,
+        };
+        let mut wings = Wings::default();
+        assert_eq!(wings.docked(1, &wing), (3, 3));
+        let mut host = Carrier::from_wing(&wing, 2).unwrap();
+        host.hangar.pop_front();
+        host.hangar[0] = 0;
+        host.regen_left.push(2);
+        wings.carriers.insert(1, host);
+        assert_eq!(wings.docked(1, &wing), (2, 3));
+        wings.decay_cooldowns();
+        assert_eq!(wings.docked(1, &wing), (2, 3));
+        wings.decay_cooldowns();
+        assert_eq!(wings.docked(1, &wing), (3, 3));
     }
 
     fn hangar_ammos(carrier: &Carrier) -> Vec<u16> {

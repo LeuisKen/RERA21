@@ -1,5 +1,7 @@
 //! Selection brackets and health pips from `palette.pal` + `pips.shp` / `pipbrd.shp`.
 
+mod mobile;
+
 use rera21_assets::ini::Ini;
 use rera21_assets::pal::Palette;
 use rera21_assets::shp::Shp;
@@ -15,9 +17,13 @@ const DEFAULT_RED: f64 = 0.25;
 /// Cached pip / border art. [`Default`] is empty and draws nothing but brackets.
 #[derive(Clone, Debug)]
 pub struct Pips {
-    vehicle_brd: Option<Image>,
+    vehicle_brd: Option<Crop>,
+    border_size: (i32, i32),
+    offsets: Vec<(String, i32)>,
+    mobile: mobile::Mobile,
     resource: Vec<Crop>,
-    infantry_brd: Option<Image>,
+    building_sheet: Vec<Crop>,
+    infantry_brd: Option<Crop>,
     unit_green: Option<Crop>,
     unit_yellow: Option<Crop>,
     unit_red: Option<Crop>,
@@ -42,7 +48,11 @@ impl Default for Pips {
     fn default() -> Self {
         Self {
             vehicle_brd: None,
+            border_size: (0, 0),
+            offsets: Vec::new(),
+            mobile: mobile::Mobile::default(),
             resource: Vec::new(),
+            building_sheet: Vec::new(),
             infantry_brd: None,
             unit_green: None,
             unit_yellow: None,
@@ -61,8 +71,9 @@ impl Default for Pips {
 
 impl Pips {
     /// Load palette + SHPs and AudioVisual thresholds once. Missing assets soft-fail.
-    pub fn load(lib: &Library, profile: &str) -> Self {
-        let (yellow, red) = load_conditions(lib, profile);
+    pub fn load(lib: &Library, rules: &Ini) -> Self {
+        let yellow = parse_ratio(rules.get("AudioVisual", "ConditionYellow"), DEFAULT_YELLOW);
+        let red = parse_ratio(rules.get("AudioVisual", "ConditionRed"), DEFAULT_RED);
         let Some(pal) = load_pal(lib, "palette.pal") else {
             return Self {
                 yellow,
@@ -72,8 +83,8 @@ impl Pips {
         };
 
         let brd = load_shp_crops(lib, "pipbrd.shp", &pal);
-        let vehicle_brd = brd.frames.first().map(|c| c.img.clone());
-        let infantry_brd = brd.frames.get(1).map(|c| c.img.clone());
+        let vehicle_brd = brd.frames.first().cloned();
+        let infantry_brd = brd.frames.get(1).cloned();
 
         let pips = load_shp_crops(lib, "pips.shp", &pal);
         let (g, y, r) = unit_pip_indices(&pips);
@@ -83,6 +94,9 @@ impl Pips {
 
         Self {
             vehicle_brd,
+            border_size: (brd.sheet_w, brd.sheet_h),
+            offsets: selection_offsets(rules),
+            mobile: mobile::Mobile::load(rules),
             resource: load_shp_crops(lib,"pips2.shp",&pal).frames,
             infantry_brd,
             unit_green,
@@ -92,24 +106,11 @@ impl Pips {
             bld_green: pips.frames.get(1).cloned(),
             bld_yellow: pips.frames.get(2).cloned(),
             bld_red: pips.frames.get(4).cloned(),
+            building_sheet: pips.frames,
             sheet_w: pips.sheet_w,
             sheet_h: pips.sheet_h,
             yellow,
             red,
-        }
-    }
-
-    pub fn draw_resources(&self,c:&mut Canvas,at:(i32,i32),mine:rera21_match::battle::MinerView) {
-        let (Some(empty), Some(brd)) = (self.resource.first(),self.vehicle_brd.as_ref()) else {return;};
-        if mine.capacity==0 {return;}
-        let filled=|load:u32| load.saturating_mul(5).checked_div(mine.capacity).unwrap_or(0).min(5) as i32;
-        let gem=filled(mine.gems);
-        let ore=filled(mine.ore);
-        let left=at.0-brd.w as i32/2;
-        for slot in 0..5 {
-            let index=if slot<gem {5} else if slot<gem+ore {2} else {0};
-            let pip=self.resource.get(index).unwrap_or(empty);
-            c.blit(&pip.img, left + slot*empty.img.w as i32,at.1+3);
         }
     }
 
@@ -122,6 +123,7 @@ impl Pips {
         c: &mut Canvas,
         at: (i32, i32),
         kind: u8,
+        type_id: &str,
         health: (i32, i32),
         selected: bool,
     ) {
@@ -138,19 +140,16 @@ impl Pips {
         let Some(brd) = brd else {
             return;
         };
-        let bw = brd.w as i32;
-        let bh = brd.h as i32;
-        if bw <= 0 || bh <= 0 {
-            return;
-        }
-        let cx = at.0.saturating_sub(1);
-        let cy = at.1.saturating_sub(30);
-        let bx = cx.saturating_sub(bw / 2);
-        let by = cy.saturating_sub(bh / 2);
-
-        // Selection level alone shows the pipbrd rim; hover keeps fill without it.
+        // The two border frames share a canvas but have different cropped widths.
+        // Selection height comes from the logical type, independent of its image alias.
+        let delta = self.offsets.binary_search_by(|(id, _)| {
+            id.bytes().cmp(type_id.bytes().map(|b| b.to_ascii_uppercase()))
+        }).map(|i| self.offsets[i].1).unwrap_or(0);
+        let (border_x, fill_x, rise) = if infantry { (11, -5, 25) } else { (1, -15, 26) };
+        let baseline = at.1.saturating_sub(rise).saturating_add(delta);
         if selected {
-            c.blit(brd, bx, by);
+            let origin = (at.0.saturating_add(border_x), baseline);
+            blit_centered_crop(c, brd, origin, self.border_size.0, self.border_size.1);
         }
 
         let pip_w = self
@@ -160,7 +159,7 @@ impl Pips {
             .or(self.unit_red.as_ref())
             .map(|p| p.img.w as i32)
             .unwrap_or(0);
-        let total = unit_pip_slots(bw, pip_w);
+        let total = unit_pip_slots(brd.img.w as i32, pip_w);
         if total <= 0 {
             return;
         }
@@ -173,17 +172,29 @@ impl Pips {
                 if step <= 0 {
                     return;
                 }
-                let ix = bx.saturating_add(PAD);
-                let iy = by.saturating_add(PAD);
+                let ix = at.0.saturating_add(fill_x);
+                let iy = baseline.saturating_add(PAD);
                 for i in 0..filled {
                     let x = ix.saturating_add(i.saturating_mul(step));
-                    c.blit(&pip.img, x, iy);
+                    blit_centered_crop(c, pip, (x, iy), self.sheet_w, self.sheet_h);
                 }
             }
         }
     }
 
-    /// Building roof brackets (when selected) and diagonal health pips.
+    /// Paint the rear of a selected building's box before its body and doors.
+    pub(crate) fn draw_building_rear(
+        &self,
+        c: &mut Canvas,
+        at: (i32, i32),
+        (w, h, height): (i32, i32, i32),
+    ) {
+        if height > 0 {
+            draw_building_brackets(c, roof_corners(at, w, h, height), height, Layer::Rear);
+        }
+    }
+
+    /// Front selection edges and diagonal health pips after the body.
     ///
     /// `shape` = `(foundation_w, foundation_h, art_height_H)`. `at` is first-cell center.
     pub fn draw_building(
@@ -197,7 +208,7 @@ impl Pips {
         let (w, h, height) = shape;
         let roof = roof_corners(at, w, h, height);
         if selected && height >= 1 {
-            draw_building_brackets(c, roof, height);
+            draw_building_brackets(c, roof, height, Layer::Front);
         }
 
         let (hp, max_hp) = health;
@@ -274,36 +285,77 @@ fn roof_corners(at: (i32, i32), w: i32, h: i32, height: i32) -> Roof {
     (top, right, bottom, left)
 }
 
-fn draw_building_brackets(c: &mut Canvas, roof: Roof, height: i32) {
-    let (top, right, bottom, left) = roof;
-    let drop = 15i32.saturating_mul(height) / 4;
-    corner_bracket(c, top, right, left, drop);
-    corner_bracket(c, right, top, bottom, drop);
-    corner_bracket(c, bottom, right, left, drop);
-    corner_bracket(c, left, top, bottom, drop);
+enum Layer {
+    Rear,
+    Front,
 }
 
-fn corner_bracket(c: &mut Canvas, p: (i32, i32), a: (i32, i32), b: (i32, i32), drop: i32) {
-    let da = ((a.0.saturating_sub(p.0)) / 4, (a.1.saturating_sub(p.1)) / 4);
-    let db = ((b.0.saturating_sub(p.0)) / 4, (b.1.saturating_sub(p.1)) / 4);
-    draw_line(
-        c,
-        p.0,
-        p.1,
-        p.0.saturating_add(da.0),
-        p.1.saturating_add(da.1),
-        WHITE,
-    );
-    draw_line(
-        c,
-        p.0,
-        p.1,
-        p.0.saturating_add(db.0),
-        p.1.saturating_add(db.1),
-        WHITE,
-    );
-    if drop > 0 {
-        draw_line(c, p.0, p.1, p.0, p.1.saturating_add(drop), WHITE);
+/// A projected point and its height above the flat foundation, in pixels.
+#[derive(Clone, Copy)]
+struct Corner {
+    x: i32,
+    y: i32,
+    rise: i32,
+}
+
+impl Corner {
+    fn floor(self) -> Self {
+        Self { x: self.x, y: self.y.saturating_add(self.rise), rise: 0 }
+    }
+
+    /// Stroke only the first quarter of an oriented box edge. Horizontal
+    /// edges have constant depth relative to the foundation. On a vertical
+    /// edge the screen y and rise change in opposite directions.
+    fn stroke(self, c: &mut Canvas, other: Self) {
+        let quarter = |a: i32, b: i32| a.saturating_add(b.saturating_sub(a).div_euclid(4));
+        let end_x = quarter(self.x, other.x);
+        let end_y = quarter(self.y, other.y);
+        // In the depth convention shared with flat decks, a line uses
+        // 14 - rise and the supporting plane uses -2. Equal depth is hidden.
+        const LINE_DEPTH: i32 = 14;
+        const PLANE_DEPTH: i32 = -2;
+        if self.rise == other.rise {
+            if LINE_DEPTH - self.rise < PLANE_DEPTH {
+                draw_line(c, self.x, self.y, end_x, end_y, WHITE);
+            }
+            return;
+        }
+        debug_assert_eq!(self.x, other.x);
+        let last_y = self.floor().y.saturating_sub(LINE_DEPTH - PLANE_DEPTH + 1);
+        if self.y.min(end_y) <= last_y {
+            draw_line(c, self.x, self.y.min(last_y), end_x, end_y.min(last_y), WHITE);
+        }
+    }
+
+    fn edge(self, c: &mut Canvas, other: Self) {
+        self.stroke(c, other);
+        other.stroke(c, self);
+    }
+}
+
+fn draw_building_brackets(c: &mut Canvas, roof: Roof, height: i32, layer: Layer) {
+    let rise = 15i32.saturating_mul(height);
+    let corner = |(x, y)| Corner { x, y, rise };
+    let (back, right, front, left) =
+        (corner(roof.0), corner(roof.1), corner(roof.2), corner(roof.3));
+    match layer {
+        Layer::Rear => {
+            back.edge(c, back.floor());
+            for side in [left, right] {
+                back.edge(c, side);
+                back.floor().edge(c, side.floor());
+            }
+        }
+        Layer::Front => {
+            // The three edges meeting at the front of the roof are
+            // single-ended. Their strokes start at the opposite vertices.
+            for side in [left, right] {
+                side.floor().edge(c, front.floor());
+                side.edge(c, side.floor());
+                side.stroke(c, front);
+            }
+            front.floor().stroke(c, front);
+        }
     }
 }
 
@@ -448,31 +500,17 @@ fn load_pal(lib: &Library, name: &str) -> Option<Palette> {
     Palette::parse(&bytes).ok()
 }
 
-fn load_conditions(lib: &Library, profile: &str) -> (f64, f64) {
-    let is_ra2 = profile.eq_ignore_ascii_case("ra2");
-    let names: &[&str] = if is_ra2 {
-        &["rules.ini", "rulesmd.ini"]
-    } else {
-        &["rulesmd.ini", "rules.ini"]
-    };
-    let ini = load_ini_chain(lib, names);
-    let yellow = parse_ratio(ini.get("AudioVisual", "ConditionYellow"), DEFAULT_YELLOW);
-    let red = parse_ratio(ini.get("AudioVisual", "ConditionRed"), DEFAULT_RED);
-    (yellow, red)
-}
-
-fn load_ini_chain(lib: &Library, names: &[&str]) -> Ini {
-    for name in names {
-        if !lib.has(name) {
-            continue;
-        }
-        if let Ok(bytes) = lib.read(name) {
-            if let Ok(ini) = Ini::parse(&bytes) {
-                return ini;
-            }
-        }
-    }
-    Ini::default()
+/// The active scenario already contains profile, expansion and map overrides.
+/// Resolve sparse offsets once and keep per-unit drawing free of INI scans.
+fn selection_offsets(rules: &Ini) -> Vec<(String, i32)> {
+    let mut values: Vec<_> = rules.sections().filter_map(|(id, entries)| {
+        let (_, raw) = entries.iter().rev()
+            .find(|(key, _)| key.eq_ignore_ascii_case("PixelSelectionBracketDelta"))?;
+        let delta = raw.trim().parse::<i32>().ok()?;
+        (delta != 0).then(|| (id.to_ascii_uppercase(), delta))
+    }).collect();
+    values.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    values
 }
 
 fn parse_ratio(raw: Option<&str>, fallback: f64) -> f64 {
@@ -634,8 +672,8 @@ mod tests {
         let clear = [7, 8, 9, 255];
         c.clear(clear);
         let before = c.pixels.clone();
-        pips.draw_unit(&mut c, (200, 200), 1, (0, 240), true);
-        pips.draw_unit(&mut c, (200, 200), 0, (50, 100), false);
+        pips.draw_unit(&mut c, (200, 200), 1, "", (0, 240), true);
+        pips.draw_unit(&mut c, (200, 200), 0, "", (50, 100), false);
         assert_eq!(c.pixels, before);
     }
 
@@ -663,11 +701,42 @@ mod tests {
     }
 
     #[test]
+    fn selected_building_edges_straddle_the_body_and_clip_at_floor_depth() {
+        let pips = Pips::default();
+        let mut c = Canvas::new();
+        let body = [10, 20, 30, 255];
+        for shape in [(2, 2, 4), (3, 2, 3), (2, 2, 5)] {
+            c.clear([0, 0, 0, 255]);
+            let at = (400, 400);
+            let (back, right, front, left) = roof_corners(at, shape.0, shape.1, shape.2);
+            pips.draw_building_rear(&mut c, at, shape);
+            assert_eq!(sample(&c, back.0, back.1 + 5), WHITE);
+            // A tall opaque sprite crosses a rear stroke and a side post.
+            c.rect(left.0, back.1 + 5, right.0 - left.0 + 1, 44, body);
+            pips.draw_building(&mut c, at, shape, (100, 100), true);
+            assert_eq!(sample(&c, back.0, back.1 + 5), body);
+            assert_eq!(sample(&c, left.0, left.1 + 3), WHITE);
+            assert_eq!(sample(&c, right.0, right.1 + 3), WHITE);
+            assert_eq!(sample(&c, left.0 + 6, left.1 + 3), WHITE);
+            assert_eq!(sample(&c, right.0 - 6, right.1 + 3), WHITE);
+            for (x, y) in [(0, 0), (-6, -3), (6, -3), (0, 5)] {
+                assert_ne!(sample(&c, front.0 + x, front.1 + y), WHITE);
+            }
+            for point in [left, right, front] {
+                let floor = point.1 + 15 * shape.2;
+                assert_ne!(sample(&c, point.0, floor - 16), WHITE);
+                assert_eq!(sample(&c, point.0, floor - 17) == WHITE, shape.2 == 5);
+            }
+        }
+    }
+
+    #[test]
     fn building_brackets_draw_white_short_corners() {
         let pips = Pips::default();
         let mut c = Canvas::new();
         c.clear([0, 0, 0, 255]);
         // Positive HP + no pip art → brackets only (no diagonal sprites).
+        pips.draw_building_rear(&mut c, (400, 400), (2, 2, 4));
         pips.draw_building(&mut c, (400, 400), (2, 2, 4), (800, 800), true);
         let top = (400, 325);
         assert_eq!(sample(&c, top.0, top.1), WHITE);
@@ -681,6 +750,7 @@ mod tests {
         let mut c2 = Canvas::new();
         c2.clear([0, 0, 0, 255]);
         let before = c2.pixels.clone();
+        pips.draw_building_rear(&mut c2, (400, 400), (2, 2, 0));
         pips.draw_building(&mut c2, (400, 400), (2, 2, 0), (800, 800), true);
         assert_eq!(c2.pixels, before, "H=0 skips brackets");
     }
@@ -695,12 +765,19 @@ mod tests {
     }
 
     #[test]
+    fn selection_offset_follows_the_type_and_merged_rule_order() {
+        let mut rules = Ini::parse(b"[Soldier]\nPixelSelectionBracketDelta=-8\n[Tank]\nPixelSelectionBracketDelta=10\n[Empty]\nPixelSelectionBracketDelta=bad").unwrap();
+        rules.merge(&Ini::parse(b"[soldier]\npixelselectionbracketdelta=9\n[tank]\nPixelSelectionBracketDelta=0").unwrap());
+        assert_eq!(selection_offsets(&rules), vec![("SOLDIER".to_string(), 9)]);
+    }
+
+    #[test]
     fn loads_real_crops_and_paints_unit_and_building_pixels() {
         let root = temp_root("full");
         write_bytes(&root.join("palette.pal"), &solid_pal());
         write_bytes(
             &root.join("rules.ini"),
-            b"[AudioVisual]\nConditionYellow=50\nConditionRed=25\n",
+            b"[AudioVisual]\nConditionYellow=50\nConditionRed=25\n[Tall]\nPixelSelectionBracketDelta=-8\n[Short]\nPixelSelectionBracketDelta=9\n",
         );
 
         let brd_v: Vec<u8> = vec![4u8; 36 * 4];
@@ -737,9 +814,9 @@ mod tests {
             frames.push((0, 0, 2, 2, occupy.clone()));
         }
         // RA2 unit health: 15/16/17 as 2x2 green/yellow/red (h=2 ≠ 13)
-        frames.push((0, 0, 2, 2, tiny.clone())); // 15 green
-        frames.push((0, 0, 2, 2, yel));
-        frames.push((0, 0, 2, 2, rd));
+        frames.push((7, 6, 2, 2, tiny.clone())); // 15 green
+        frames.push((7, 6, 2, 2, yel));
+        frames.push((7, 6, 2, 2, rd));
 
         let refs: Vec<(i16, i16, i16, i16, &[u8])> = frames
             .iter()
@@ -748,7 +825,7 @@ mod tests {
         write_bytes(&root.join("pips.shp"), &cropped_shp(16, 16, &refs));
 
         let lib = open_ra2(&root);
-        let pips = Pips::load(&lib, "ra2");
+        let pips = Pips::load(&lib, &Ini::parse(&lib.read("rules.ini").unwrap()).unwrap());
         assert!(pips.vehicle_brd.is_some());
         assert!(pips.infantry_brd.is_some());
         assert!(pips.unit_green.is_some());
@@ -763,10 +840,10 @@ mod tests {
 
         let mut c = Canvas::new();
         c.clear([0, 0, 0, 255]);
-        pips.draw_unit(&mut c, (300, 300), 1, (240, 240), true);
-        // Border centered at (299, 270): top-left (299-18, 270-2) = (281, 268)
-        let bx = 299 - 18;
-        let by = 270 - 2;
+        pips.draw_unit(&mut c, (300, 300), 1, "", (240, 240), true);
+        // On the shared 36x4 border sheet the vehicle anchor is (301, 274).
+        let bx = 301 - 18;
+        let by = 274 - 2;
         assert_ne!(sample(&c, bx + 2, by + 1), [0, 0, 0, 255], "border filled");
         assert_eq!(sample(&c, bx, by), BRD_GREY, "selected keeps pipbrd color");
         assert_ne!(sample(&c, bx, by), WHITE, "no solid white outline over rim");
@@ -776,9 +853,9 @@ mod tests {
         // Hover: fill only — no pipbrd rim pixels at the frame corner.
         let mut hover = Canvas::new();
         hover.clear([0, 0, 0, 255]);
-        pips.draw_unit(&mut hover, (300, 300), 0, (100, 100), false);
-        let ibx = 299 - 9;
-        let iby = 270 - 2;
+        pips.draw_unit(&mut hover, (300, 300), 0, "", (100, 100), false);
+        let ibx = 311 - 18;
+        let iby = 275 - 2;
         assert_eq!(
             sample(&hover, ibx, iby),
             [0, 0, 0, 255],
@@ -790,6 +867,14 @@ mod tests {
             sample(&hover, ibx, iby),
             "selected rim vs hover fill-only must differ"
         );
+
+        // A type override shifts the whole strip, including the fill during hover.
+        pips.draw_unit(&mut hover, (100, 100), 0, "tAll", (100, 100), true);
+        assert_eq!(sample(&hover, 93, 65), BRD_GREY);
+        assert_eq!(sample(&hover, 94, 66), [0, 252, 0, 255]);
+        pips.draw_unit(&mut hover, (200, 100), 1, "SHORT", (240, 240), false);
+        assert_eq!(sample(&hover, 183, 81), [0, 0, 0, 255]);
+        assert_eq!(sample(&hover, 184, 82), [0, 252, 0, 255]);
 
         // Building diagonal green pip near roof+(2,3) with crop offset.
         // Roof top for at.y=500, H=4: 500 - 15 - 60 = 425.
@@ -839,7 +924,7 @@ mod tests {
             &cropped_shp(36, 4, &[(0, 0, 36, 4, brd.as_slice())]),
         );
         let lib = open_ra2(&root);
-        let pips = Pips::load(&lib, "ra2");
+        let pips = Pips::load(&lib, &Ini::default());
         assert_eq!(pips.unit_green.as_ref().unwrap().img.h, 2);
         // Ensure index 16 was chosen (not the tall frame 15)
         assert_ne!(pips.unit_green.as_ref().unwrap().img.h, 13);
@@ -850,12 +935,12 @@ mod tests {
     fn missing_assets_do_not_invent_pixels() {
         let root = temp_root("empty");
         let lib = open_ra2(&root);
-        let pips = Pips::load(&lib, "ra2");
+        let pips = Pips::load(&lib, &Ini::default());
         let mut c = Canvas::new();
         let clear = [11, 22, 33, 255];
         c.clear(clear);
         let before = c.pixels.clone();
-        pips.draw_unit(&mut c, (100, 100), 1, (100, 100), true);
+        pips.draw_unit(&mut c, (100, 100), 1, "", (100, 100), true);
         // Building without art still may draw brackets when selected.
         pips.draw_building(&mut c, (100, 100), (1, 1, 0), (100, 100), false);
         assert_eq!(c.pixels, before);

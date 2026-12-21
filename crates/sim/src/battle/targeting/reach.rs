@@ -33,7 +33,7 @@ impl VehicleReach {
 
     /// Whole distance truncates after the square root. Compare squares at
     /// the next integer boundary to avoid a root for every candidate.
-    pub(super) fn within_horizontal(self, limit: u64) -> bool {
+    pub(in crate::battle) fn within_horizontal(self, limit: u64) -> bool {
         self.planar < (limit + 1).saturating_pow(2)
     }
 

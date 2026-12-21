@@ -24,7 +24,8 @@ pub struct NavalProfile {
     pub floats: bool,
     /// Movement wake period in simulation steps. Zero for submerged types.
     pub wake_period: u8,
-    /// Only a water-bound ship locomotor owns a sailing track.
+    /// Per-tick throttle profile. Water drives and ground recall miners
+    /// share the speed controller, independently of naval targeting.
     pub ship: Option<super::ShipRules>,
     /// Attacker is a spawned craft (UnderwaterSecondary uses primary vs subs).
     pub spawned: bool,

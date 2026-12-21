@@ -221,14 +221,15 @@ impl BattleSession {
             )
         });
         let losses = battle.combat_visuals().iter().filter_map(|e| {
-            if e.deck != 0 || e.kind != CombatVisualKind::VehicleDeath {
+            if e.deck != 0 || !matches!(e.kind, CombatVisualKind::VehicleDeath | CombatVisualKind::BuildingDeath) {
                 return None;
             }
             let id = self.unit_meta.get(&e.target)?.type_id.as_deref()?;
             let choices = marks.losses.get(id)?;
-            let loss = battle.vehicle_loss(e.target)?;
+            let loss = battle.combat_loss(e.target)?;
             let effect = choices.get(loss.explosion?)?;
-            Pending::new(e.tick, e.x, e.y, *effect, loss.explosion_id)
+            let [x, y, _] = loss.origin;
+            Pending::new(e.tick, (x + 128).div_euclid(256), (y + 128).div_euclid(256), *effect, loss.explosion_id)
         });
         let fragments = battle.fragment_effects().iter().filter_map(|emission| {
             if !emission.on_ground {

@@ -1,6 +1,7 @@
 //! World animations from the mounted SHP files. Only a visible frame is
 //! decoded, and identical effects share the same cropped RGBA images.
 mod debris;
+mod detail;
 mod falling;
 mod impacts;
 mod particles;
@@ -10,7 +11,7 @@ mod wakes;
 
 use super::{
     Art, flag_yes, parse_seq, resolve_art_section, resolve_image_stem, resolve_rules_image,
-    resolve_shp, team_rgb,
+    resolve_shp,
 };
 use crate::canvas::{Canvas, Image};
 use crate::library::Library;
@@ -31,7 +32,6 @@ struct Clip {
     full_light: bool,
     bytes: Vec<u8>,
     palette: Palette,
-    team: Option<[u8; 3]>,
     first: usize,
     rate: u32,
     /// None uses a sequence fade. Fixed blends apply unchanged to every frame.
@@ -45,7 +45,11 @@ fn fixed_alpha(value: Option<&str>) -> u8 {
         .and_then(|v| v.trim().trim_end_matches('%').parse::<u16>().ok())
         .unwrap_or(0)
         .min(100);
-    ((100 - translucency) * 256 / 100).min(255) as u8
+    opacity_for_percent(translucency as u8)
+}
+
+fn opacity_for_percent(translucency: u8) -> u8 {
+    ((100 - u16::from(translucency.min(100))) * 256 / 100).min(255) as u8
 }
 
 // Translucent animations fade in steps over the authored sequence.
@@ -82,7 +86,7 @@ impl Clip {
         let mut rgba = Vec::with_capacity(f.pixels.len() * 4);
         let alpha = self.opacity.unwrap_or_else(|| frame_alpha(frame, self.frames.len()));
         for index in f.pixels {
-            let mut color = self.palette.rgba(index, self.team);
+            let mut color = self.palette.rgba(index, None);
             if index != 0 {
                 color[3] = alpha;
             }
@@ -100,10 +104,10 @@ impl Clip {
         ini: &Ini,
         name: &str,
         pal: Palette,
-        sequence: Option<(&str, usize, usize, [u8; 3])>,
+        sequence: Option<(&str, usize, usize)>,
     ) -> Option<Self> {
-        let (file, first, length, team, rate) = if let Some((file, start, count, team)) = sequence {
-            (file.to_owned(), start, Some(count), Some(team), 900)
+        let (file, first, length, rate) = if let Some((file, start, count)) = sequence {
+            (file.to_owned(), start, Some(count), 900)
         } else {
             let stem = ini.get(name, "Image").unwrap_or(name).trim();
             let file = format!("{}.shp", stem.to_ascii_lowercase());
@@ -121,7 +125,7 @@ impl Clip {
                 .and_then(|v| v.trim().parse::<usize>().ok())
                 .and_then(|end| end.checked_sub(first))
                 .filter(|n| *n > 0);
-            (file, first, length, None, rate)
+            (file, first, length, rate)
         };
         let bytes = lib.read(&file).ok()?;
         let shp = Shp::parse(&bytes).ok()?;
@@ -148,7 +152,6 @@ impl Clip {
                 || flag_yes(ini.get(name, "AltPalette")),
             bytes,
             palette: pal,
-            team,
             first,
             rate,
             opacity: if flag_yes(ini.get(name, "Translucent")) {
@@ -195,7 +198,12 @@ impl Playing {
             Some([x, y, z]) => crate::motion::project_leptons(f64::from(x), f64::from(y), f64::from(z)),
             None => land.world_lifted(e.x, e.y, e.deck),
         };
-        let (dx, dy) = center(e.footprint.0, e.footprint.1);
+        let (dx, dy) = if e.kind == CombatVisualKind::BuildingDeath && self.origin.is_some() {
+            // Simulated fragments and the blast already start at foundation center.
+            (0, 0)
+        } else {
+            center(e.footprint.0, e.footprint.1)
+        };
         paint_at(
             c,
             drawn,
@@ -284,18 +292,27 @@ fn paint_frame(
     });
 }
 
+// All opening twinkles share the same start tick and source animation.
+struct OreTwinkles {
+    clip: Rc<Clip>,
+    cells: Vec<(i32, i32)>,
+}
+
 #[derive(Default)]
 pub(super) struct Effects {
+    ore_twinkles: Option<OreTwinkles>,
     debris: debris::Debris,
     falling: Vec<falling::Loss>,
     fall_shadow: OnceCell<super::CachedSprite>,
     bursts: impacts::Bursts,
+    detail: detail::ParticleDetail,
     particles: particles::Clouds,
     rounds: rounds::Rounds,
     smudges: HashMap<u16, Option<Cel>>,
     wakes: wakes::Wakes,
     clips: HashMap<String, Option<Rc<Clip>>>,
     vehicle_blasts: Vec<Playing>,
+    ground: Vec<Playing>,
     active: Vec<Playing>,
     drawn: Option<Vec<Drawn>>,
     fire_points: HashMap<String, Vec<(i32, i32)>>,
@@ -371,6 +388,7 @@ impl Art {
                 .is_none_or(|age| p.clip.index(age, false).is_some())
         };
         self.effects.vehicle_blasts.retain(keep);
+        self.effects.ground.retain(keep);
         self.effects.active.retain(keep);
         self.effects.wakes.expire(now);
         self.expire_strikes(now);
@@ -414,7 +432,8 @@ impl Art {
     }
 
     fn infantry_end(&mut self, lib: &Library, tid: &str, side: u8, code: u8) -> Option<Rc<Clip>> {
-        let key = format!("{tid}:Die{code}:{side}");
+        let team = self.paint(side);
+        let key = format!("{tid}:Die{code}:{}", team.0);
         if let Some(cached) = self.effects.clips.get(&key) {
             return cached.clone();
         }
@@ -427,13 +446,12 @@ impl Art {
         );
         let stem = resolve_image_stem(&self.art_ini, &self.rules, &art_name, tid);
         let file = resolve_shp(lib, &stem, false, &self.theater)?;
-        let team = team_rgb(side, self.player_color, &self.seat_colors, self.neutral_rgb);
         let clip = Clip::load(
             lib,
             &self.art_ini,
             &key,
-            self.palette.clone()?,
-            Some((&file, seq.start, seq.frames, team)),
+            self.house_palettes.get(team.0)?.clone(),
+            Some((&file, seq.start, seq.frames)),
         )
         .map(Rc::new);
         self.effects.clips.insert(key, clip.clone());
@@ -449,6 +467,14 @@ impl Art {
         land: Option<&Terrain>,
     ) {
         let clip = match event.kind {
+            CombatVisualKind::WarpOut(_) => {
+                let Some(name) = self.rules.get("General", "WarpOut")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
+                    .map(str::to_owned)
+                else { return };
+                self.clip(lib, &name)
+            }
             CombatVisualKind::AirborneInfantryDeath(fall) => {
                 if let Some(land) = land {
                     self.note_air_loss_blast(lib, event, land, fall);
@@ -459,8 +485,8 @@ impl Art {
                 return;
             }
             CombatVisualKind::ChargeBlast => tid.and_then(|name| self.clip(lib, name)),
-            CombatVisualKind::VehicleDeath => tid.zip(loss).and_then(|(id, plan)| {
-                self.vehicle_loss_prepared(lib, event, id, plan)
+            CombatVisualKind::VehicleDeath | CombatVisualKind::BuildingDeath => tid.zip(loss).and_then(|(id, plan)| {
+                self.combat_loss_prepared(lib, event, id, plan)
             }),
             CombatVisualKind::InfantryDeath(code @ (1 | 2)) => {
                 tid.and_then(|id| self.infantry_end(lib, id, event.side, code))
@@ -476,14 +502,70 @@ impl Art {
             let playing = Playing {
                 event,
                 clip,
-                origin: loss.map(|l| l.origin),
+                origin: match event.kind {
+                    CombatVisualKind::WarpOut(position) => Some(position),
+                    _ => loss.map(|l| l.origin),
+                },
                 animation_id: loss.map_or(0, |l| l.explosion_id),
                 animation_age: 0,
             };
-            if event.kind == CombatVisualKind::VehicleDeath {
-                self.effects.vehicle_blasts.push(playing);
-            } else {
-                self.effects.active.push(playing);
+            match event.kind {
+                CombatVisualKind::VehicleDeath | CombatVisualKind::BuildingDeath => {
+                    self.effects.vehicle_blasts.push(playing);
+                }
+                CombatVisualKind::WarpOut(_) => self.effects.ground.push(playing),
+                _ => self.effects.active.push(playing),
+            }
+        }
+    }
+
+    pub(crate) fn start_ore_twinkles(
+        &mut self,
+        lib: &Library,
+        session: &mut rera21_match::battle::BattleSession,
+    ) {
+        let mut cells = Vec::new();
+        session.drain_ore_twinkles(|x, y| cells.push((x, y)));
+        if cells.is_empty() {
+            return;
+        }
+        let Some(name) = self.rules.get("General", "OreTwinkle").map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        if let Some(clip) = self.clip(lib, &name) {
+            self.effects.ore_twinkles = Some(OreTwinkles { clip, cells });
+        }
+    }
+
+    pub(crate) fn paint_ground_effects(
+        &mut self,
+        c: &mut Canvas,
+        land: &Terrain,
+        cam: (i32, i32),
+        now: u32,
+        light: FrameLight<'_>,
+    ) {
+        let fx = &mut self.effects;
+        fx.ground.retain(|p| p.paint(c, &mut fx.drawn, land, cam, now, light));
+        if let Some(twinkles) = &fx.ore_twinkles {
+            let Some(frame) = twinkles.clip.index(now, false) else {
+                fx.ore_twinkles = None;
+                return;
+            };
+            for &(x, y) in &twinkles.cells {
+                let (wx, wy) = land.world_lifted(x, y, 0);
+                paint_at(
+                    c,
+                    &mut fx.drawn,
+                    &twinkles.clip,
+                    0,
+                    frame,
+                    (556 + wx - cam.0, 480 + wy - cam.1),
+                    Some((light, (x, y, land.z_at(x, y)))),
+                );
             }
         }
     }
@@ -518,7 +600,7 @@ impl Art {
         duration: u32,
         left: u32,
         pos: (i32, i32),
-        size: Option<(i32, i32)>,
+        building: bool,
     ) {
         if self.effects.bomb.is_none() {
             self.effects.flicker = self
@@ -531,11 +613,10 @@ impl Art {
         let fx = &mut self.effects;
         if let Some(Some(clip)) = &fx.bomb {
             let frame = charge_frame(tick, duration, left, fx.flicker).min(clip.frames.len() - 1);
-            let (dx, dy) = size.map_or((0, 0), |(w, h)| {
-                let (x, y) = center(w, h);
-                (x, y - 15)
-            });
-            paint(c, &mut fx.drawn, clip, id, frame, pos.0 + dx, pos.1 + dy);
+            // A structure carries its status at the north corner of the
+            // anchor cell. Foundation size only affects its targeting point.
+            let y = if building { pos.1 - 15 } else { pos.1 };
+            paint(c, &mut fx.drawn, clip, id, frame, pos.0, y);
         }
     }
 

@@ -513,7 +513,7 @@ pub struct OrderEffectHooks<'a> {
 ///
 /// Parent wiring:
 /// - `gather_at` → `Harvest::gather_at(battle, &[unit], x, y, tick)`
-/// - `rearm_dock` → `Harvest::dock_at(battle, rules, meta, &[unit], dock, tick)`
+/// - `rearm_dock` → `Harvest::dock_at` for the batch of actor / dock pairs.
 /// - `set_rally` → `Factory::set_rally`
 /// - `set_primary` → class slot + `Factory::set_primary_factory`
 /// - `reset_rally` → `default_rally_for` + `set_rally`

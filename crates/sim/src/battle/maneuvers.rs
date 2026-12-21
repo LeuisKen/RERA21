@@ -5,10 +5,24 @@ use alloc::vec::Vec;
 
 use super::{Battle, KIND_BASE, MOBILITY_FLY, Order, SIDE_ENEMY, SIDE_PLAYER, chebyshev, turret};
 
+/// The navigation order is independent of the active mission. A command
+/// interrupt drops both the navigation and its pending transition.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum C4Leg {
+    /// Still sabotaging, with guard queued. The destination is now a cell.
+    Sabotage,
+    /// A directed scatter away from an already armed building.
+    Resume,
+    /// Ordinary scatter movement. Its arrival must not plant again.
+    Move,
+}
+
 /// Persistent route / stance layered on top of [`Order`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Maneuver {
     None,
+    /// Ordinary walking Move keeps navigation through the final stride.
+    WalkMove,
     /// Attack-move destination (formation cell). Resume after temporary Guard.
     Advance {
         x: i32,
@@ -16,8 +30,17 @@ pub(super) enum Maneuver {
     },
     /// Manual hold-ground: keep auto-acquiring in-range enemies without chase.
     Hold,
-    /// Terrain obscures the parked vehicle. This navigation has no player line.
-    ClearView,
+    /// Temporary repositioning under Guard. No player line or change of mission.
+    GuardMove,
+    /// Contact weapon walking to a building. A fresh attack may fire from
+    /// rest without first receiving a destination.
+    ChargeApproach { target: u32 },
+    /// Stay on the chosen firing ring while the current attack is held.
+    ChargeStation { target: u32, cell: (i32, i32) },
+    /// Charge armed, awaiting the next sabotage mission visit.
+    C4Planted,
+    /// A temporary scatter move. A suspended mission can resume after landing.
+    C4Retreat { target: u32, origin: (i32, i32), leg: C4Leg },
 }
 
 impl Battle {
@@ -473,6 +496,10 @@ impl Battle {
     /// that call this are real mission-interrupt entries).
     pub(super) fn clear_maneuver(&mut self, ui: usize) {
         if ui < self.agents.len() {
+            self.ground_path.discard_route(self.units[ui].id);
+            if self.agents[ui].maneuver == Maneuver::WalkMove && self.agents[ui].order == Order::Idle {
+                self.agents[ui].scan.visit = self.tick.saturating_add(1);
+            }
             self.agents[ui].maneuver = Maneuver::None;
             self.agents[ui].motion.carry = 0;
             self.agents[ui].motion.pace = 0;
@@ -507,7 +534,21 @@ impl Battle {
             self.visit_mobile_search(ui);
             match self.agents[ui].maneuver {
                 Maneuver::None => {}
-                Maneuver::ClearView => {
+                Maneuver::ChargeApproach { target }
+                | Maneuver::ChargeStation { target, .. } => {
+                    if self.agents[ui].order != (Order::Attack { target }) {
+                        self.agents[ui].maneuver = Maneuver::None;
+                    }
+                }
+                Maneuver::C4Planted => {
+                    if !matches!(self.agents[ui].order, Order::Attack { .. }) {
+                        self.clear_maneuver(ui);
+                    }
+                }
+                Maneuver::C4Retreat { target, origin, leg } => {
+                    self.finish_c4_retreat(ui, target, origin, leg);
+                }
+                Maneuver::GuardMove | Maneuver::WalkMove => {
                     if !matches!(self.agents[ui].order, Order::Move { .. }) {
                         self.agents[ui].maneuver = Maneuver::None;
                     }
@@ -584,8 +625,8 @@ impl Battle {
                     self.agents[ui].retaliate = false;
                 }
             }
-            Order::Attack { .. } => {
-                // Explicit attack supersedes advance; clear sites drop the maneuver.
+            Order::Attack { .. } | Order::Repair { .. } | Order::Unfold { .. } => {
+                // Explicit orders supersede advance. Their issuers clear the maneuver.
             }
         }
     }
@@ -613,7 +654,7 @@ impl Battle {
                     self.agents[ui].order = Order::Guard { target };
                 }
             }
-            Order::Attack { .. } => {}
+            Order::Attack { .. } | Order::Repair { .. } | Order::Unfold { .. } => {}
         }
     }
 
