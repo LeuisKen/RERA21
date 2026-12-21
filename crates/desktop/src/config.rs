@@ -28,7 +28,7 @@ pub fn default_map_for_profile(profile: &str) -> &'static str {
 pub const RANDOM_COUNTRY: u8 = 10;
 
 /// One skirmish seat: human (row 0, `cpu == 0`) or AI / closed.
-#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Seat {
     /// 0 off (or human on row 0), 1 easy, 2 medium, 3 hard.
     pub cpu: u8,
@@ -43,7 +43,7 @@ pub struct Seat {
 }
 
 /// Skirmish setup shared by the menu and battle start.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Setup {
     pub credits: u32,
     pub unit_count: u32,

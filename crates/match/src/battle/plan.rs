@@ -5,6 +5,7 @@ use super::{
     orders, unit_by_sorted_id, unit_visible,
 };
 use rera21_sim::orders::OrderFocus;
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,8 +23,10 @@ enum Action {
     Order(OrderKind),
     Group,
     Entry,
+    Patrol,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlannedOrder {
     // Canonical membership for route rendering and waypoint lookup.
     ids: Vec<u32>,
@@ -31,11 +34,93 @@ pub struct PlannedOrder {
     selection: Option<Vec<u32>>,
     action: Action,
     focus: OrderFocus,
+    circuit: Vec<(i32, i32)>,
 }
+
+// Save only the ordered recipients, not the derived sorted index. This also
+// keeps internal-only actions out of the public network command vocabulary.
+#[derive(Serialize, Deserialize)]
+enum StoredAction {
+    Group,
+    Entry,
+    Patrol,
+    Order(u8),
+}
+
+impl Serialize for PlannedOrder {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let kind = match self.action {
+            Action::Order(k) => StoredAction::Order(k as u8),
+            Action::Group => StoredAction::Group,
+            Action::Entry => StoredAction::Entry,
+            Action::Patrol => StoredAction::Patrol,
+        };
+        (
+            self.members(),
+            kind,
+            self.cell(),
+            self.target(),
+            &self.circuit,
+        )
+            .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for PlannedOrder {
+    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        type Saved = (
+            Vec<u32>,
+            StoredAction,
+            Option<(i32, i32)>,
+            Option<u32>,
+            Vec<(i32, i32)>,
+        );
+        let (ids, kind, cell, unit, circuit) = Saved::deserialize(decoder)?;
+        let bounds = -super::MAX_MAP_AXIS..=super::MAX_MAP_AXIS;
+        if ids.is_empty()
+            || !matches!(kind, StoredAction::Patrol) && !circuit.is_empty()
+            || cell
+                .iter()
+                .chain(&circuit)
+                .any(|(x, y)| !bounds.contains(x) || !bounds.contains(y))
+        {
+            return Err(D::Error::custom("invalid waypoint"));
+        }
+        let (action, focus) = match (kind, cell, unit) {
+            (StoredAction::Group, None, Some(id)) => (Action::Group, OrderFocus::Unit { id }),
+            (StoredAction::Entry, None, Some(id)) => (Action::Entry, OrderFocus::Unit { id }),
+            (StoredAction::Patrol, None, None) if circuit.len() >= 3 => {
+                return Ok(Self::patrol(ids, circuit));
+            }
+            (StoredAction::Order(k), cell, unit) => {
+                use OrderKind::*;
+                let kind = OrderKind::from_u8(k)
+                    .ok_or_else(|| D::Error::custom("invalid waypoint action"))?;
+                let focus = match (kind, cell, unit) {
+                    (Move | ForceAttack | AttackMove | Gather, Some((x, y)), None) => {
+                        OrderFocus::Cell { x, y }
+                    }
+                    (
+                        Attack | ForceAttack | Repair | Capture | PlaceBomb | EnterTransport | Dock
+                        | Occupy,
+                        None,
+                        Some(id),
+                    ) => OrderFocus::Unit { id },
+                    _ => return Err(D::Error::custom("invalid waypoint target")),
+                };
+                (Action::Order(kind), focus)
+            }
+            _ => return Err(D::Error::custom("invalid waypoint shape")),
+        };
+        Ok(Self::new(ids, action, focus))
+    }
+}
+
 impl PlannedOrder {
     pub fn from_request(request: Request) -> Result<Self, Request> {
         use OrderFocus::{Cell, Unit};
-        let (mut ids, action, focus) = match request {
+        let (ids, action, focus) = match request {
             Request::GroupTarget { ids, target } => (ids, Action::Group, Unit { id: target }),
             Request::EnterFacility { ids, target } => (ids, Action::Entry, Unit { id: target }),
             Request::EngineerRepair { id, target } | Request::Infiltrate { id, target } => (
@@ -82,7 +167,15 @@ impl PlannedOrder {
             }
             other => return Err(other),
         };
-        let selection = if action == Action::Order(OrderKind::Move) && !ids.is_sorted() {
+        Ok(Self::new(ids, action, focus))
+    }
+
+    fn new(mut ids: Vec<u32>, action: Action, focus: OrderFocus) -> Self {
+        let selection = if matches!(
+            action,
+            Action::Order(OrderKind::Move | OrderKind::AttackMove) | Action::Patrol
+        ) && !ids.is_sorted()
+        {
             let mut seen = HashSet::with_capacity(ids.len());
             ids.retain(|id| seen.insert(*id));
             Some(ids.clone())
@@ -91,7 +184,47 @@ impl PlannedOrder {
         };
         ids.sort_unstable();
         ids.dedup();
-        Ok(Self { ids, selection, action, focus })
+        Self {
+            ids,
+            selection,
+            action,
+            focus,
+            circuit: Vec::new(),
+        }
+    }
+
+    pub fn patrol(ids: Vec<u32>, cells: Vec<(i32, i32)>) -> Self {
+        let mut order = Self::new(ids, Action::Patrol, OrderFocus::None);
+        order.circuit = cells;
+        order
+    }
+
+    pub fn members(&self) -> &[u32] {
+        self.selection.as_deref().unwrap_or(&self.ids)
+    }
+
+    pub fn for_members(&self, ids: Vec<u32>) -> Self {
+        let mut order = Self::new(ids, self.action, self.focus);
+        order.circuit.clone_from(&self.circuit);
+        order
+    }
+
+    pub fn patrol_leg(&self) -> bool {
+        matches!(
+            self.action,
+            Action::Order(OrderKind::Move | OrderKind::AttackMove)
+        )
+    }
+    pub fn make_advance(&mut self) {
+        if self.patrol_leg() {
+            self.action = Action::Order(OrderKind::AttackMove);
+        }
+    }
+    pub fn advance(&self) -> bool {
+        matches!(
+            self.action,
+            Action::Order(OrderKind::AttackMove) | Action::Patrol
+        )
     }
     pub fn cell(&self) -> Option<(i32, i32)> {
         self.focus.cell()
@@ -116,7 +249,7 @@ impl PlannedOrder {
                 return Some(PlanBlock::Continuous);
             }
             Action::Order(kind) => kind.terminal() || kind == OrderKind::Dock,
-            Action::Entry => true,
+            Action::Entry | Action::Patrol => true,
             Action::Group => matches!(
                 session.group_pointer(&[id], self.target()?),
                 Some(
@@ -131,6 +264,32 @@ impl PlannedOrder {
     }
 }
 impl BattleSession {
+    pub fn can_patrol(&self, id: u32) -> bool {
+        let Some(battle) = self.battle.as_ref() else {
+            return false;
+        };
+        let Some(unit) = unit_by_sorted_id(battle.units(), id) else {
+            return false;
+        };
+        if unit.side != SIDE_PLAYER
+            || unit.hp <= 0
+            || unit.kind == KIND_BASE
+            || battle.aircraft_offset_256(id).is_some()
+            || battle.sortie_home(id).is_some()
+        {
+            return false;
+        }
+        let Some(rules) = self.rules.as_ref() else {
+            return true;
+        };
+        let Some(techno) = super::techno_for(&self.unit_meta, rules, id) else {
+            return false;
+        };
+        !rules
+            .abilities(techno.index)
+            .is_some_and(|profile| profile.prevent_attack_move)
+    }
+
     fn planning_locked(&self) -> bool {
         self.mission.as_ref().is_some_and(Mission::input_locked)
             || self.battle.as_ref().is_none_or(|b| b.winner().is_some())
@@ -209,6 +368,7 @@ impl BattleSession {
                     return false;
                 }
                 match (step.action, step.focus) {
+                    (Action::Patrol, _) => self.can_patrol(id),
                     (Action::Order(OrderKind::ForceAttack), OrderFocus::Unit { id: target }) => {
                         battle.can_force_attack(&[id], target)
                     }
@@ -237,6 +397,14 @@ impl BattleSession {
                     .collect();
                 let battle = self.battle.as_mut().expect("live session");
                 match step.action {
+                    Action::Patrol => {
+                        if !battle.order_patrol(&ids, &step.circuit, queued) {
+                            continue;
+                        }
+                        if !queued {
+                            self.harvest.interrupt(&ids, battle.tick_count());
+                        }
+                    }
                     Action::Order(kind) => {
                         if !orders::dispatch_order(
                             battle,
@@ -467,14 +635,24 @@ mod tests {
             assert!(battle.configure_locomotor(id, LocomotorKind::Drive));
             assert!(battle.configure_motion(id, 65));
         }
-        let recorded = [12, 20].map(|x| step(Request::Move {
-            ids: vec![2, 1, 2], x, y: 15,
-        }));
+        let recorded = [12, 20].map(|x| {
+            step(Request::Move {
+                ids: vec![2, 1, 2],
+                x,
+                y: 15,
+            })
+        });
         assert_eq!(recorded[0].ids(), &[1, 2]);
         assert!(session.check_waypoint(&recorded[..1], &recorded[1]).is_ok());
         assert!(session.commit_plan(recorded.into_iter()));
-        assert_eq!(session.player_order_target(1), Some(OrderTarget::Move { x: 12, y: 15 }));
-        assert_eq!(session.player_order_target(2), Some(OrderTarget::Move { x: 13, y: 15 }));
+        assert_eq!(
+            session.player_order_target(1),
+            Some(OrderTarget::Move { x: 12, y: 15 })
+        );
+        assert_eq!(
+            session.player_order_target(2),
+            Some(OrderTarget::Move { x: 13, y: 15 })
+        );
         let battle = session.battle.as_ref().unwrap();
         assert_eq!(battle.unit_order_depth(1), 1);
         assert_eq!(battle.unit_order_depth(2), 1);
@@ -530,5 +708,79 @@ mod tests {
             y: 10,
         });
         assert_eq!(session.check_waypoint(&[], &base), Err(PlanBlock::Building));
+    }
+
+    #[test]
+    fn serialized_circuits_preserve_selection_and_validate_coordinates() {
+        let legs = vec![(7, 3), (10, 9), (3, 10)];
+        let route = [
+            step(Request::Move {
+                ids: vec![2, 1],
+                x: 7,
+                y: 4,
+            }),
+            PlannedOrder::patrol(vec![2, 1], legs),
+            step(Request::GroupTarget {
+                ids: vec![2, 1],
+                target: 3,
+            }),
+        ];
+        let data = serde_json::to_vec(&route).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Vec<PlannedOrder>>(&data).unwrap(),
+            route
+        );
+        for bad in [
+            PlannedOrder::patrol(vec![1], vec![(2, 2), (3, 3)]),
+            PlannedOrder::patrol(vec![1], vec![(2, 2), (3, 3), (i32::MIN, 8)]),
+            step(Request::Move {
+                ids: vec![1],
+                x: 2,
+                y: i32::MAX,
+            }),
+        ] {
+            let data = serde_json::to_vec(&bad).unwrap();
+            assert!(serde_json::from_slice::<PlannedOrder>(&data).is_err());
+        }
+    }
+
+    #[test]
+    fn one_way_entry_runs_once_and_the_circuit_survives_simulation_ticks() {
+        use super::super::OrderTarget;
+        let mut session = setup(false);
+        let legs = vec![(7, 3), (10, 9), (3, 10)];
+        let path = [
+            step(Request::Move {
+                ids: vec![1],
+                x: 4,
+                y: 4,
+            }),
+            PlannedOrder::patrol(vec![1], legs.clone()),
+        ];
+        let stored = serde_json::to_vec(&path).unwrap();
+        let path: Vec<PlannedOrder> = serde_json::from_slice(&stored).unwrap();
+        assert!(session.commit_plan(path.into_iter()));
+        let mut visited = Vec::new();
+        for _ in 0..800 {
+            if let Some(OrderTarget::Move { x, y }) = session.player_order_target(1)
+                && visited.last() != Some(&(x, y))
+            {
+                visited.push((x, y));
+            }
+            if visited.len() == 8 {
+                break;
+            }
+            session.dispatch(Request::Step {
+                ticks: 1,
+                selected: vec![],
+            });
+        }
+        let expected: Vec<_> = std::iter::once((4, 4))
+            .chain(legs.into_iter().cycle().take(7))
+            .collect();
+        assert_eq!(visited, expected);
+        assert_eq!(session.battle.as_ref().unwrap().unit_order_depth(1), 3);
+        session.dispatch(Request::Stop { ids: vec![1] });
+        assert_eq!(session.battle.as_ref().unwrap().unit_order_depth(1), 0);
     }
 }

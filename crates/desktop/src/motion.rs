@@ -97,7 +97,7 @@ pub struct Pose {
     pub occupied: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 struct Track {
     cell_x: i32,
     cell_y: i32,
@@ -128,7 +128,7 @@ struct Track {
 
 /// Motion tracker: call [`Motion::update`] on each battle snapshot, then
 /// [`Motion::poses`] for interpolated screen feet.
-#[derive(Default, Debug)]
+#[derive(Default, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Motion {
     tracks: HashMap<u32, Track>,
     /// Raw map facings `0..255` for scenario units; removed on first Track create.
@@ -141,6 +141,18 @@ pub struct Motion {
 }
 
 impl Motion {
+    /// Allow off-map spawn/exit interpolation but keep every coordinate in
+    /// the domain of the world-to-screen arithmetic, even for an edited save.
+    pub(crate) fn saved_positions_valid(&self) -> bool {
+        const LIMIT: i32 = 2 * rera21_match::battle::MAX_MAP_AXIS;
+        let cell = |x: i32, y: i32| (-LIMIT..=LIMIT).contains(&x) && (-LIMIT..=LIMIT).contains(&y);
+        self.tracks.values().all(|t| {
+            cell(t.cell_x, t.cell_y)
+                && t.from_x.abs() <= f64::from(LIMIT)
+                && t.from_y.abs() <= f64::from(LIMIT)
+        }) && self.doorway_births.values().all(|&(x, y)| cell(x, y))
+    }
+
     /// Build a tracker that applies each id's raw map facing once, on first Track.
     pub fn with_initial_facings(initial_facings: HashMap<u32, u8>) -> Self {
         Self {

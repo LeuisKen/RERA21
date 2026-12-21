@@ -17,6 +17,8 @@ use super::{Battle, KIND_BASE, Order, SIDE_NEUTRAL, SIDE_PLAYER, Unit, maneuvers
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum QueuedKind {
     Standard(OrderKind),
+    /// A patrol leg goes to the back of its owner's queue when consumed.
+    Patrol,
     Object(super::MemberAction),
     Entry(super::BuildingUse),
 }
@@ -797,6 +799,41 @@ impl Battle {
         }
     }
 
+    /// Install a ring behind any incoming one-way legs. Each unit advances
+    /// independently, but those reaching the same leg together share its
+    /// formation. The sequence and storage remain stable across laps.
+    pub fn order_patrol(&mut self, ids: &[u32], cells: &[(i32, i32)], queued: bool) -> bool {
+        if self.winner.is_some() || ids.is_empty() || cells.len() < 3
+            || cells.iter().any(|&(x, y)| !self.in_bounds(x, y) || !self.player_dest_playable(x, y))
+            || ids.iter().any(|&id| !self.living_player(id) || self.is_berserk(id)
+                || self.index_of(id).is_none_or(|i| self.units[i].kind == KIND_BASE))
+        {
+            return false;
+        }
+        let Some(count) = cells.len().checked_mul(ids.len())
+            .and_then(|n| u32::try_from(n).ok()) else { return false };
+        if self.order_bank.pending_total.checked_add(count).is_none() {
+            return false;
+        }
+        if !queued {
+            self.cancel_unit_orders(ids);
+            self.attack_move(ids, cells[0].0, cells[0].1);
+        }
+        let start = usize::from(!queued);
+        for &(x, y) in cells[start..].iter().chain(&cells[..start]) {
+            let sequence = self.order_bank.new_sequence();
+            for (rank, &id) in ids.iter().enumerate() {
+                self.order_bank.enqueue(id, Pending {
+                    kind: QueuedKind::Patrol,
+                    focus: OrderFocus::Cell { x, y },
+                    sequence,
+                    rank,
+                });
+            }
+        }
+        true
+    }
+
     /// Advance at most one ready head per idle actor in a simulation step.
     pub fn tick_order_queues(&mut self) {
         if self.winner.is_some() || self.order_bank.units.is_empty() {
@@ -812,7 +849,11 @@ impl Battle {
             }
             if self.unit_order_idle(id) {
                 if let Some(head) = queue.pop_front() {
-                    self.order_bank.pending_total -= 1;
+                    if head.kind == QueuedKind::Patrol {
+                        queue.push_back(head);
+                    } else {
+                        self.order_bank.pending_total -= 1;
+                    }
                     ready.push((id, head));
                 }
             }
@@ -827,9 +868,13 @@ impl Battle {
             let mut ids = core::mem::take(&mut self.order_bank.scratch);
             for group in ready.chunk_by(|a, b| a.1.sequence == b.1.sequence) {
                 let head = group[0].1;
-                let QueuedKind::Standard(kind) = head.kind else {
-                    self.advance_object_group(group, &mut ids);
-                    continue;
+                let kind = match head.kind {
+                    QueuedKind::Standard(kind) => kind,
+                    QueuedKind::Patrol => OrderKind::AttackMove,
+                    _ => {
+                        self.advance_object_group(group, &mut ids);
+                        continue;
+                    }
                 };
                 let spec = OrderSpec::immediate(kind, head.focus);
                 if matches!(spec.kind, OrderKind::Move | OrderKind::AttackMove | OrderKind::Scatter) {
@@ -1601,6 +1646,45 @@ mod tests {
         }
         assert_eq!(b.order_bank.pending_total(), 0);
         assert!(b.order_bank.units.is_empty());
+    }
+
+    #[test]
+    fn cyclic_queue_reuses_legs_and_interrupts_only_the_ordered_member() {
+        let mut b = roster(3, KIND_TANK);
+        let ring = [(22, 22), (30, 24), (34, 31)];
+        assert!(b.order_patrol(&[1, 2, 3], &ring, false));
+        assert_eq!(b.order_bank.pending_total(), 9);
+        let capacity = b.order_bank.units[&1].capacity();
+        let first = b.order_bank.units[&1].front().unwrap().sequence;
+        for step in 0..300 {
+            // Unit 1 arrives earlier than the others, which have not advanced.
+            b.agents[0].order = Order::Idle;
+            b.tick_order_queues();
+            assert_eq!(destinations(&b, 1)[0], ring[(step + 1) % 3]);
+            assert!(matches!(b.agents[0].maneuver, Maneuver::Advance { .. }));
+            assert_eq!(b.order_bank.pending_total(), 9);
+        }
+        assert_eq!(b.order_bank.units[&1].capacity(), capacity);
+        assert_eq!(b.order_bank.units[&1].front().unwrap().sequence, first);
+        assert_eq!(b.order_stop(&[1]), 1);
+        assert_eq!(b.unit_order_depth(1), 0);
+        assert_eq!(b.unit_order_depth(2), 3);
+        assert_eq!(b.order_move(&[2], 9, 12, false), 1);
+        b.units[2].side = SIDE_ENEMY;
+        b.tick_order_queues();
+        assert_eq!(b.order_bank.pending_total(), 0);
+    }
+
+    #[test]
+    fn invalid_patrol_cannot_replace_an_existing_order_or_leave_partial_legs() {
+        let mut b = roster(1, KIND_TANK);
+        assert_eq!(b.order_move(&[1], 14, 12, false), 1);
+        let before = destinations(&b, 1);
+        let points = [(6, 6), (8, 10), (96, 17)];
+        assert!(!b.order_patrol(&[1], &points[..2], false));
+        assert!(!b.order_patrol(&[1], &points, false));
+        assert_eq!(destinations(&b, 1), before);
+        assert_eq!(b.order_bank.pending_total(), 0);
     }
 
     #[test]

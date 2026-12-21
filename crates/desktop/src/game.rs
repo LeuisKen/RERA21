@@ -9,6 +9,7 @@ pub(crate) mod selection;
 mod pointer;
 mod panels;
 mod results;
+pub(crate) mod saves;
 mod startup;
 mod target_lines;
 
@@ -67,10 +68,12 @@ enum PressOrigin {
 /// Orchestrates library, menu, battle session, HUD, motion, and the battle clock.
 pub struct Game {
     pub quit: bool,
+    audio: crate::audio::Audio,
     bindings: crate::commands::Bindings,
     held: hotkeys::Held,
     nav: selection::Navigation,
     plan: plan::Plan,
+    saves: saves::Saves,
     pub(crate) capture_requested: bool,
     pointer: Option<crate::cursor::Pointer>,
     pub(crate) timing_ms: (f64, f64),
@@ -230,7 +233,9 @@ impl MoveInputs {
 impl Game {
     /// Open assets; `--direct` starts a battle immediately or fails clearly.
     pub fn new(cfg: Config) -> Result<Self, String> {
-        let lib = Library::open(&cfg.roots, &cfg.profile)?;
+        let mut lib = Library::open(&cfg.roots, &cfg.profile)?;
+        let audio = crate::audio::Audio::open(&mut lib,&cfg.profile,cfg.offscreen);
+        if !cfg.direct {audio.screen("intro");}
         let direct = cfg.direct;
         // Direct mode never builds a Menu (avoids starting the backdrop decoder).
         let menu = if direct {
@@ -242,10 +247,12 @@ impl Game {
         clock.set_local_speed(cfg.speed);
         let mut game = Self {
             quit: false,
+            audio,
             bindings: crate::commands::Bindings::load(&lib),
             held: Default::default(),
             nav: Default::default(),
             plan: Default::default(),
+            saves: Default::default(),
             capture_requested: false,
             pointer: crate::cursor::Pointer::load(&lib, cfg.profile.eq_ignore_ascii_case("yuri")),
             timing_ms: (0.0, 0.0),
@@ -389,7 +396,9 @@ impl Game {
             "up" => match self.press_origin.take() {
                 Some(Capture::Waypoint(pressed)) if !block_field => {
                     let released = self.waypoint_at((x, y));
-                    self.plan.release_node(pressed, released, self.hud.ui_now());
+                    let revision=self.plan.revision();
+                    self.join_or_select_node(pressed,released);
+                    if revision!=self.plan.revision() { self.audio.general("addplanningmodecommandsound"); }
                 }
                 Some(Capture::Field) if !block_field => self.field_up(x, y, shift, ctrl),
                 Some(Capture::Hud(press)) if zone == PressOrigin::Hud
@@ -429,7 +438,9 @@ impl Game {
         if self.is_loading() { return; }
         if self.in_shell() {
             self.shell_key(if up { "ArrowUp" } else { "ArrowDown" });
-        } else if !self.hud.menu && !self.hud.paused {
+        } else if self.hud.menu {
+            self.hud.panel_wheel(up);
+        } else if !self.hud.paused {
             self.hud.scroll_sidebar(up);
         }
     }
@@ -453,6 +464,7 @@ impl Game {
     /// every frame so a command cannot repeat one pose and skip the next.
     #[must_use]
     pub(crate) fn frame(&mut self, dt_ms: f64, c: &mut Canvas) -> Option<BattleFrame> {
+        self.audio.advance(dt_ms);
         self.timing_ms = (0.0, 0.0);
         let dt_ms = if self.skip_frame_dt {
             self.skip_frame_dt = false;
@@ -461,6 +473,10 @@ impl Game {
             dt_ms
         };
 
+        if self.saves.loading() {
+            self.frame_save_load(c);
+            return None;
+        }
         if self.is_loading() {
             self.frame_loading(c);
             return None;
@@ -472,7 +488,9 @@ impl Game {
                 if menu.quit {
                     self.quit = true;
                 }
+                let leaving = menu.transitioning();
                 menu.draw(c, &self.cfg, self.hover.unwrap_or((0, 0)));
+                if leaving && !menu.transitioning() {self.audio.general("guimoveinsound");}
                 // Setup ExitOut finished: one-shot signal for queue_menu_load.
                 menu.take_load_ready()
             } else {
@@ -517,6 +535,12 @@ impl Game {
                 art.observe_logic_rate(tick, self.hud.ui_now());
             } else {
                 art.reset_logic_rate_window();
+            }
+        }
+        if let (Some(state),Some(land))=(&self.state,&self.land) {
+            self.audio.ambient(state,land,self.cam);
+            if let Some(session) = self.session.as_ref() {
+                self.audio.charges(session, land, self.cam);
             }
         }
         let new_move = self.draw_battle(c);
@@ -665,10 +689,8 @@ impl Game {
             battle_credits
         };
         let transitioning = self.menu.as_ref().map(Menu::transitioning).unwrap_or(false);
-        let loading_percent = match self.startup.as_ref() {
-            Some(s) => serde_json::json!(s.percent),
-            None => serde_json::Value::Null,
-        };
+        let loading_percent = self.startup.as_ref().map(|s| s.percent)
+            .or_else(|| self.saves.progress());
         let (beams, shot_beams) = report_beam_counts(self.art.as_ref(), self.state.as_ref());
         let mut vehicles=Vec::new();
         let mut surfaces = Vec::new();
@@ -798,6 +820,12 @@ impl Game {
             value["support"] = serde_json::json!(support);
         }
         value["inspected"] = serde_json::json!(self.input.inspected);
+        value["groups"] = serde_json::json!(&self.input.groups);
+        if let Some(BattleResponse::State { mission: Some(m), .. }) = &self.state {
+            value["missionTimer"] = serde_json::json!(m.timer_seconds);
+        }
+        let sound = self.audio.settings();
+        value["audio"] = serde_json::json!({"effects":sound.effects,"voice":sound.voice,"music":sound.music,"shuffle":sound.shuffle,"repeat":sound.repeat,"current":self.audio.current(),"tracks":self.audio.tracks().len()});
         value["surfaces"] = serde_json::json!(surfaces);
         value["mounts"] = serde_json::json!(mounts);
         value["shots"] = serde_json::json!(shots);
@@ -817,11 +845,11 @@ impl Game {
 
 impl Game {
     pub(crate) fn in_shell(&self) -> bool {
-        self.session.is_none() && self.startup.is_none()
+        self.session.is_none() && !self.is_loading()
     }
 
     fn is_loading(&self) -> bool {
-        self.startup.is_some()
+        self.startup.is_some() || self.saves.loading()
     }
 
     fn report_page(&self) -> &str {
@@ -845,8 +873,14 @@ impl Game {
             let Some(menu) = self.menu.as_mut() else {
                 return;
             };
+            let phase = menu.transitioning();
+            let page = (action == "up").then(||menu.page().to_owned());
             // Borrow Library only for gallery open / availability refresh.
             let start = menu.pointer(action, x, y, &mut self.cfg, &self.lib);
+            if action=="up" && (start || page.as_deref() != Some(menu.page()) || !phase && menu.transitioning() || menu.quit) {
+                self.audio.general("guimainbuttonsound");
+                if menu.transitioning() { self.audio.general("guimoveoutsound"); }
+            }
             if menu.quit {
                 self.quit = true;
                 return;
@@ -854,6 +888,7 @@ impl Game {
             // Instant start (no sheets / campaign) or ExitOut already complete.
             start || menu.take_load_ready()
         };
+        self.apply_menu_action();
         if start {
             self.queue_menu_load();
         }
@@ -871,6 +906,7 @@ impl Game {
             }
             start || menu.take_load_ready()
         };
+        self.apply_menu_action();
         if start {
             self.queue_menu_load();
         }
@@ -888,6 +924,7 @@ impl Game {
             };
             LoadingScreen::new(&self.lib, &self.cfg, menu)
         };
+        self.audio.screen("loading");
         self.startup = Some(Startup::begin(screen, self.cfg.campaign));
         self.message = None;
         self.press_origin = None;
@@ -947,6 +984,7 @@ impl Game {
     }
 
     fn deliver_parts(&mut self, parts: Parts) {
+        self.saves = saves::Saves::new(&self.lib, &self.cfg);
         let Parts {
             home,
             land,
@@ -984,6 +1022,9 @@ impl Game {
         self.clear_keys();
         self.nav=Default::default();
         self.input = input;
+        if let Some(state) = &self.state {
+            self.audio.battle(&self.lib, hud.rules_ini(), self.cfg.faction,state);
+        }
         self.mouse_scroll = pointer::Scroll::new(self.lib.profile_settings().as_ref(), hud.rules_ini());
         self.hud = hud;
         self.hud.configure_panel(&self.lib, &self.cfg, self.show_action_lines);
@@ -1080,6 +1121,7 @@ impl Game {
     }
 
     fn leave_battle(&mut self) {
+        self.saves = Default::default();
         self.results = None;
         self.session = None;
         self.land = None;
@@ -1108,6 +1150,7 @@ impl Game {
         self.restore_lobby_countries();
         // Lobby chrome is always Allied; --direct never rebuilds a Menu.
         let _ = self.lib.select_side(0);
+        self.audio.screen("intro");
         self.menu = if self.direct {
             None
         } else {
@@ -1166,6 +1209,7 @@ impl Game {
     /// Stop held gestures before either top button or Options takes focus.
     /// Releasing a planning or scroll key inside the panel cannot issue orders.
     fn enter_modal(&mut self, was_paused: bool) {
+        self.prepare_options();
         self.clear_keys();
         self.abort_field_gesture();
         let (held, menu, paused) = menu_open_pause_state(was_paused);
@@ -1314,6 +1358,7 @@ impl Game {
     }
 
     fn hud_pointer(&mut self, x: i32, y: i32) {
+        let before_tab = self.hud.active_tab;
         let was_menu = self.hud.menu;
         let was_paused = self.hud.paused;
         let mut speed = self.clock.speed();
@@ -1335,6 +1380,9 @@ impl Game {
                 &mut self.cam,
             )
         };
+        if self.hud.active_tab != before_tab {
+            self.audio.general("guitabsound");
+        }
         // HUD Menu / Continue mutate pause directly — align with Esc restore rules.
         if !was_menu && self.hud.menu {
             self.enter_modal(was_paused);
@@ -1426,12 +1474,14 @@ impl Game {
             }
             intent
         };
+        if req.is_none() { self.expand_waypoint_group(); }
         if !self.input.selected.is_empty() {
             self.plan.deselect();
         }
         if let Some(req) = req {
             self.dispatch_at(req, input_at);
         } else if self.input.mode == Mode::Normal {
+            self.audio.selection(&self.input.selected);
             // Explicit click / marquee, including a repeat of the same selection.
             self.target_lines.restart(self.tick());
         }
@@ -1455,8 +1505,16 @@ impl Game {
     fn dispatch_at(&mut self, request: Request, input_at: Option<Instant>) {
         let tick = self.tick();
         let request = if self.plan.active && !matches!(request,Request::Step {..}) {
+            let revision=self.plan.revision();
             match self.plan.record(request, self.session.as_ref(), self.hud.ui_now()) {
-                Ok(()) => return,
+                Ok(()) => {
+                    if self.plan.revision() != revision {
+                        for _ in 0..self.plan.added_cues() {
+                            self.audio.general("addplanningmodecommandsound");
+                        }
+                    }
+                    return;
+                },
                 Err(request) => request,
             }
         } else { request };
@@ -1499,11 +1557,22 @@ impl Game {
         let Some(session) = self.session.as_mut() else {
             return;
         };
+        let sound = self.audio.receipt(&request, self.state.as_ref());
+        self.saves.record(tick, &request, self.cfg.campaign, session);
         let announcing = session.skirmish_announcement().is_some();
         let resp = session.dispatch(request);
+        if let BattleResponse::State { tick: now, .. } = &resp {
+            self.saves.checkpoint(tick, *now, session);
+        }
         let begin_announcement = !announcing && session.skirmish_announcement().is_some();
         match resp {
             BattleResponse::State { .. } => {
+                if !stepping {
+                    self.audio.accepted(sound, &session.drain_feedback());
+                }
+                if let Some(land) = &self.land {
+                    self.audio.updates(&resp,self.state.as_ref(),land,self.cam);
+                }
                 // Successful Place exits targeting; reject keeps Mode::Place for retry.
                 if placing {
                     apply_place_outcome(&mut self.input.mode, true);
@@ -1527,6 +1596,7 @@ impl Game {
                         art.note_wake(&self.lib, wake);
                     }
                     for (event, tid, loss) in session.drain_combat_effects() {
+                        self.audio.loss(event, tid.as_deref(), land, self.cam);
                         art.note_combat_effect(&self.lib, event, tid.as_deref(), loss.as_ref(), Some(land));
                     }
                     if stepping {
@@ -1573,6 +1643,7 @@ impl Game {
                 }
             }
             BattleResponse::Error { error } => {
+                if placing { self.audio.eva("eva_cannotdeployhere"); }
                 if placing {
                     apply_place_outcome(&mut self.input.mode, false);
                 }
@@ -1751,7 +1822,7 @@ impl Game {
             self.session.as_ref(),
             self.state.as_ref(),
         ) {
-            if self.plan.draw(c, land, &view, &self.input) {
+            if self.plan.draw(c, land, &view, &self.input, self.pointer.as_ref().and_then(crate::cursor::Pointer::waypoint_marker)) {
                 self.pointer_icon = crate::cursor::Icon::Waypoint;
             }
             if let Some((key,fallback))=self.plan.prompt(self.hud.ui_now()) {

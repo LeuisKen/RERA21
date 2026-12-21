@@ -16,6 +16,16 @@ pub(super) struct MatchTime {
 }
 
 impl MatchTime {
+    /// Preserve the partial second as well as the displayed integer counter.
+    pub(super) fn saved_quanta(&mut self, now: Instant) -> u64 {
+        self.sample(now, false);
+        self.banked.min(u128::from(u64::MAX)) as u64
+    }
+
+    pub(super) fn restored(quanta: u64) -> Self {
+        Self { banked: quanta.into(), ..Self::default() }
+    }
+
     pub(super) fn sample(&mut self, now: Instant, running: bool) -> u32 {
         if !running && self.running_since.is_none() {
             return (self.banked / 60) as u32;

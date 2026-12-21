@@ -26,7 +26,7 @@ use crate::placement::{PlaceSpec, place_spec};
 use rera21_match::rules::within_build_reach as rects_within;
 use crate::terrain::{SURFACE_LAND, SURFACE_WATER, Terrain};
 
-const VIEW_W: i32 = 1112;
+pub(crate) const VIEW_W: i32 = 1112;
 const VIEW_H: i32 = 960;
 const ORIGIN_X: i32 = 556;
 const ORIGIN_Y: i32 = 480;
@@ -1226,8 +1226,7 @@ fn explored_at(width: i32, height: i32, bits: &str, x: i32, y: i32) -> bool {
     VisionShroud { width, height, bits: &raw }.is_explored(x, y)
 }
 
-#[cfg(test)]
-fn cell_explored(state: &BattleResponse, x: i32, y: i32) -> bool {
+pub(crate) fn cell_explored(state: &BattleResponse, x: i32, y: i32) -> bool {
     match vision_shroud(state) {
         Some(shroud) => shroud.is_explored(x, y),
         None => true,

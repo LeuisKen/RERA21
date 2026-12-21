@@ -3,6 +3,8 @@
 #[cfg(not(target_arch = "wasm32"))]
 mod art;
 #[cfg(not(target_arch = "wasm32"))]
+mod audio;
+#[cfg(not(target_arch = "wasm32"))]
 mod bottom;
 #[cfg(not(target_arch = "wasm32"))]
 mod campaign;

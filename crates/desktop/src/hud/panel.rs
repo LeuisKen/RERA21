@@ -1,8 +1,12 @@
 //! Modal battlefield panels. Input and drawing use the same rail and control rectangles.
+mod files;
 mod keyboard;
+mod sound;
 use super::*;
+use crate::audio::Settings;
 use crate::commands::{Chord, Command};
 use crate::config::{Config, Setup};
+use crate::menu::dialogs::{Channel, GAME_BARS, List, Pick, Slots, Storage};
 use crate::menu::{self, font};
 use rera21_match::battle::BattleSession;
 
@@ -25,12 +29,16 @@ pub(crate) enum PanelPage {
     Controls,
     Abort,
     Keyboard,
+    Files(Storage),
+    Sound,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PanelCommand {
     #[default]
     None,
+    Click,
+    ToggleTips,
     Resume,
     Leave,
     Restart,
@@ -38,6 +46,15 @@ pub(crate) enum PanelCommand {
     OpenKeys,
     Assign(Command, Option<Chord>),
     Reset,
+    Save,
+    Load,
+    Delete,
+    RefreshSlots,
+    OpenSound,
+    Listen(usize),
+    StopMusic,
+    Preview(Settings),
+    Persist,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -54,6 +71,19 @@ enum Button {
     Tips,
     Keyboard,
     Key(keyboard::Action),
+    Open(Storage),
+    Commit,
+    Slot(Pick),
+    Edit,
+    Confirm,
+    Cancel,
+    Sound,
+    Track(Pick),
+    Listen,
+    Stop,
+    Shuffle,
+    Repeat,
+    Volume(Channel),
 }
 #[derive(Clone, Copy)]
 struct Rail {
@@ -94,16 +124,30 @@ const OPTIONS: &[Rail] = &[
         "Game Controls",
         Some(Button::Controls),
     ),
-    // Unsupported storage operations keep their place but have no active hit.
-    Rail::row(1, "gui:loadgame", "Load Game", None),
-    Rail::row(2, "gui:savegame", "Save Game", None),
-    Rail::row(3, "gui:deletegame", "Delete Game", None),
+    Rail::row(
+        1,
+        "gui:loadgame",
+        "Load Game",
+        Some(Button::Open(Storage::Load)),
+    ),
+    Rail::row(
+        2,
+        "gui:savegame",
+        "Save Game",
+        Some(Button::Open(Storage::Save)),
+    ),
+    Rail::row(
+        3,
+        "gui:deletegame",
+        "Delete Game",
+        Some(Button::Open(Storage::Delete)),
+    ),
     Rail::row(4, "gui:abortmission", "Abort Mission", Some(Button::Abort)),
     RESUME,
 ];
 const DIPLOMACY: &[Rail] = &[Rail::row(-1, "gui:return", "Return", Some(Button::Resume))];
 const CONTROLS: &[Rail] = &[
-    Rail::row(0, "gui:sound", "Sound", None),
+    Rail::row(0, "gui:sound", "Sound", Some(Button::Sound)),
     Rail::row(1, "gui:keyboard", "Keyboard", Some(Button::Keyboard)),
     Rail::row(-1, "gui:back", "Back", Some(Button::Back)),
 ];
@@ -126,6 +170,9 @@ struct Graphics {
     background: Option<ShpArt>,
     buttons: Option<ShpArt>,
     grip: Option<Image>,
+    counter: Option<Image>,
+    popup: Option<ShpArt>,
+    backdrop: Option<Image>,
     check: [Option<Image>; 2],
     flags: [Option<Image>; 11],
     button: Option<ShpArt>,
@@ -147,6 +194,14 @@ impl Graphics {
             arrow: menu::load_pcx(lib, "dnarrowr.pcx"),
             up: menu::load_pcx(lib, "uparrowr.pcx"),
             grip: menu::load_pcx(lib, "trakgrip.pcx"),
+            counter: menu::dialogs::counter(lib),
+            popup: match side {
+                1 => background("pudlgbgs.shp", "dialog.pal"),
+                2 => background("pudlgbgy.shp", "dialogy.pal"),
+                _ => background("pudlgbga.shp", "dialog.pal"),
+            }
+            .or_else(|| background("pudlgbgn.shp", "dialogn.pal")),
+            backdrop: None,
             check: ["cue_i.pcx", "cce_i.pcx"].map(|file| menu::load_pcx(lib, file)),
             flags: std::array::from_fn(|i| menu::load_pcx(lib, menu::FLAG_FILES[i])),
         }
@@ -160,6 +215,9 @@ pub(super) struct Panel {
     pub(super) page: PanelPage,
     pressed: Option<Button>,
     keyboard: keyboard::Keys,
+    files: Slots,
+    prompt: Option<files::Prompt>,
+    sound: sound::Sound,
     art: Option<Box<Graphics>>,
     campaign: bool,
     seats: Vec<Seat>,
@@ -176,6 +234,9 @@ impl Default for Panel {
             page: PanelPage::Options,
             pressed: None,
             keyboard: Default::default(),
+            files: Slots::default(),
+            prompt: None,
+            sound: Default::default(),
             art: None,
             campaign: false,
             seats: Vec::new(),
@@ -193,7 +254,8 @@ impl Panel {
     fn rail(&self) -> &'static [Rail] {
         match self.page {
             PanelPage::Options => OPTIONS,
-            PanelPage::Keyboard => BACK,
+            PanelPage::Keyboard | PanelPage::Sound => BACK,
+            PanelPage::Files(mode) => files::rail(mode),
             PanelPage::Briefing | PanelPage::Diplomacy => DIPLOMACY,
             PanelPage::Controls => CONTROLS,
             PanelPage::Abort if self.campaign => CAMPAIGN_ABORT,
@@ -201,6 +263,19 @@ impl Panel {
         }
     }
     fn hit(&self, xy: (i32, i32)) -> Option<Button> {
+        if let Some(prompt) = &self.prompt {
+            return prompt.hit(xy);
+        }
+        if let PanelPage::Files(_) = self.page
+            && let Some(button) = self.file_hit(xy)
+        {
+            return Some(button);
+        }
+        if self.page == PanelPage::Sound
+            && let Some(button) = self.sound.hit(xy)
+        {
+            return Some(button);
+        }
         if self.page == PanelPage::Controls {
             for &(rect, button) in FIELDS {
                 if point_in_box(xy, rect) {
@@ -216,7 +291,7 @@ impl Panel {
         self.rail()
             .iter()
             .find(|row| row.contains(xy))
-            .and_then(|r| r.button)
+            .and_then(|r| self.active(*r))
     }
     // The button stays at rest on hover. Its help string belongs on the message strip.
     fn hint(&self, hover: (i32, i32)) -> Option<&'static str> {
@@ -234,6 +309,12 @@ impl Panel {
             (PanelPage::Controls, Button::Scroll) => "stt:iggameoptsliderscroll",
             (PanelPage::Controls, Button::Lines) => "stt:iggameoptcboxtargetlines",
             (PanelPage::Controls, Button::Tips) => "stt:iggameoptcboxtooltips",
+            (PanelPage::Controls, Button::Sound) => "stt:iggameoptbuttonsound",
+            (PanelPage::Sound, b) => return sound::hint(b),
+            (_, Button::Open(Storage::Save)) => "stt:igsingleoptbuttonsave",
+            (_, Button::Open(Storage::Load)) => "stt:igsingleoptbuttonload",
+            (_, Button::Open(Storage::Delete)) => "stt:igsingleoptbuttondelete",
+            (PanelPage::Files(mode), b) => return files::hint(mode, b),
             (PanelPage::Controls, Button::Keyboard) => "stt:iggameoptbuttonkeyboard",
             (PanelPage::Controls, Button::Back) => "stt:iggameoptbuttonback",
             (PanelPage::Keyboard, Button::Back) => "stt:keyboardbuttonback",
@@ -241,7 +322,10 @@ impl Panel {
         })
     }
 
-    fn set_slider(&mut self, x: i32, speed: &mut u32) {
+    fn set_slider(&mut self, x: i32, speed: &mut u32) -> PanelCommand {
+        if let Some(Button::Volume(channel)) = self.pressed {
+            return self.sound.adjust(channel, x);
+        }
         let grip = self
             .art
             .as_ref()
@@ -255,8 +339,9 @@ impl Panel {
             Some(Button::Scroll) => self.scroll = value(6),
             _ => {}
         }
+        PanelCommand::None
     }
-    fn activate(&mut self, action: Button) -> PanelCommand {
+    fn activate(&mut self, action: Button, x: i32, now: Instant) -> PanelCommand {
         match action {
             Button::Resume => return PanelCommand::Resume,
             Button::Leave => return PanelCommand::Leave,
@@ -272,15 +357,46 @@ impl Panel {
             Button::Back if self.page == PanelPage::Keyboard => {
                 self.page = PanelPage::Controls;
             }
+            Button::Back if self.page == PanelPage::Sound => {
+                self.page = PanelPage::Controls;
+                return PanelCommand::Persist;
+            }
             Button::Back => self.page = PanelPage::Options,
+            Button::Sound => return PanelCommand::OpenSound,
+            Button::Track(_)
+            | Button::Listen
+            | Button::Stop
+            | Button::Repeat
+            | Button::Shuffle
+            | Button::Volume(_) => return self.sound.command(action, now),
+            Button::Open(_)
+            | Button::Commit
+            | Button::Edit
+            | Button::Slot(_)
+            | Button::Confirm
+            | Button::Cancel => {
+                let command = self.file_command(action, x, now);
+                return if command == PanelCommand::None
+                    && matches!(
+                        action,
+                        Button::Open(_) | Button::Commit | Button::Confirm | Button::Cancel
+                    ) {
+                    PanelCommand::Click
+                } else {
+                    command
+                };
+            }
             Button::Lines => {
                 self.lines = !self.lines;
                 return PanelCommand::Lines(self.lines);
             }
-            Button::Tips => self.tooltips = !self.tooltips,
-            Button::Speed | Button::Scroll => {}
+            Button::Tips => {
+                self.tooltips = !self.tooltips;
+                return PanelCommand::ToggleTips;
+            }
+            Button::Speed | Button::Scroll => return PanelCommand::None,
         }
-        PanelCommand::None
+        PanelCommand::Click
     }
 }
 
@@ -390,6 +506,7 @@ impl Hud {
         self.menu = true;
         self.paused = true;
         self.panel.page = page;
+        self.panel.prompt = None;
         self.panel.pressed = None;
         self.hits.clear();
         self.clear_hover_tip_state();
@@ -402,6 +519,18 @@ impl Hud {
     }
     pub(crate) fn panel_back(&mut self) -> bool {
         self.panel.pressed = None;
+        if self.panel.prompt.is_some() {
+            self.panel.dismiss_prompt();
+            return true;
+        }
+        if matches!(self.panel.page, PanelPage::Files(_)) {
+            self.panel.page = PanelPage::Options;
+            return true;
+        }
+        if self.panel.page == PanelPage::Sound {
+            self.panel.page = PanelPage::Controls;
+            return true;
+        }
         if self.panel.page == PanelPage::Keyboard {
             if !self.panel.keyboard.back() {
                 self.panel.page = PanelPage::Controls;
@@ -428,18 +557,32 @@ impl Hud {
         if !self.menu {
             return PanelCommand::None;
         }
+        if matches!(action, "move" | "up") {
+            let p = &mut self.panel;
+            match p.pressed {
+                Some(Button::Slot(Pick::Thumb(anchor))) => {
+                    p.files.drag(anchor, y, p.files.mode.bounds())
+                }
+                Some(Button::Track(Pick::Thumb(anchor))) => p.sound.drag(anchor, y),
+                _ => {}
+            }
+        }
         match action {
             "down" => {
                 self.panel.pressed = self.panel.hit((x, y));
-                self.panel.set_slider(x, speed)
+                return self.panel.set_slider(x, speed);
             }
-            "move" => self.panel.set_slider(x, speed),
+            "move" => return self.panel.set_slider(x, speed),
             "up" => {
-                self.panel.set_slider(x, speed);
+                let update = self.panel.set_slider(x, speed);
+                if matches!(self.panel.pressed, Some(Button::Volume(_))) {
+                    self.panel.pressed = None;
+                    return update;
+                }
                 if let Some(origin) = self.panel.pressed.take()
                     && self.panel.hit((x, y)) == Some(origin)
                 {
-                    return self.panel.activate(origin);
+                    return self.panel.activate(origin, x, self.ui_now());
                 }
             }
             "right" | "rightdown" => self.cancel_panel_press(),
@@ -452,7 +595,10 @@ impl Hud {
             return serde_json::Value::Null;
         }
         serde_json::json!({"page":format!("{:?}",self.panel.page),"scroll":self.panel.scroll,
-            "action_lines":self.panel.lines,"tooltips":self.panel.tooltips})
+            "action_lines":self.panel.lines,"tooltips":self.panel.tooltips,
+            "records":self.panel.files.rows.len(),"selected":self.panel.files.list.index,
+            "name":self.panel.files.name(),"prompt":self.panel.prompt.as_ref().map(files::Prompt::tag),
+            "volume":self.panel.sound.report()})
     }
 
     /// Draw over the already cleared command strip. No world labels or live radar
@@ -470,6 +616,14 @@ impl Hud {
         self.panel
             .art
             .get_or_insert_with(|| Box::new(Graphics::load(lib, side)));
+        if matches!(self.panel.prompt, Some(files::Prompt::Delete)) {
+            self.panel
+                .art
+                .as_mut()
+                .unwrap()
+                .backdrop
+                .get_or_insert_with(|| menu::confirmation_background(lib));
+        }
         let gfx = self.panel.art.as_ref().unwrap();
         c.labels.cover(0, 0, CANVAS_W, CANVAS_H, c.w as i32);
         c.rect(0, 0, BATTLE_W, 928, [0, 0, 0, 255]);
@@ -496,7 +650,8 @@ impl Hud {
         self.blit_sheet(c, "side3.shp", 0, SIDEBAR_X, y);
         self.blit_sheet(c, "addon.shp", 0, SIDEBAR_X, y + self.art_h("side3.shp", 0));
         for item in self.panel.rail() {
-            let hot = item.button.is_some() && item.contains(hover);
+            let enabled = self.panel.active(*item).is_some();
+            let hot = self.panel.prompt.is_none() && enabled && item.contains(hover);
             let pressed = hot && self.panel.pressed == item.button;
             let frame = usize::from(pressed);
             if let Some(img) = gfx
@@ -506,7 +661,7 @@ impl Hud {
             {
                 c.blit(img, RAIL_X, item.top);
             }
-            let color = if item.button.is_none() { DISABLED } else { INK };
+            let color = if enabled { INK } else { DISABLED };
             font::label(
                 c,
                 self.panel_text(item.key, item.label),
@@ -524,6 +679,8 @@ impl Hud {
         match self.panel.page {
             PanelPage::Options => {}
             PanelPage::Keyboard => self.panel.keyboard.draw(c, self, gfx, hover),
+            PanelPage::Files(mode) => self.draw_files(c, gfx, mode),
+            PanelPage::Sound => self.panel.sound.draw(c, self, gfx, hover),
             PanelPage::Abort => font::label(
                 c,
                 self.panel_text("gui:askabortmission", "Abort mission?"),
@@ -641,6 +798,9 @@ impl Hud {
                 }
             }
         }
+        if let Some(prompt) = &self.panel.prompt {
+            prompt.draw(c, self, gfx, hover)
+        }
     }
 }
 
@@ -730,7 +890,7 @@ mod tests {
         let mut h = Hud::default();
         let mut speed = 6;
         h.show_panel(PanelPage::Options);
-        for y in [260, 285, 310] {
+        for y in [260, 310] {
             assert_eq!(tap(&mut h, 1189, y), PanelCommand::None);
         }
         assert_eq!(h.panel.page, PanelPage::Options);
@@ -740,7 +900,7 @@ mod tests {
             PanelCommand::None
         );
         assert_eq!(h.panel.page, PanelPage::Options);
-        assert_eq!(tap(&mut h, 1190, 340), PanelCommand::None);
+        assert_eq!(tap(&mut h, 1190, 340), PanelCommand::Click);
         assert_eq!(h.panel.page, PanelPage::Abort);
         assert_eq!(tap(&mut h, 1190, 261), PanelCommand::None);
         assert!(h.panel_back());
@@ -771,7 +931,7 @@ mod tests {
         );
         assert_eq!(h.panel.page, PanelPage::Controls);
         assert_eq!(tap(&mut h, 380, 525), PanelCommand::Lines(false));
-        assert_eq!(tap(&mut h, 572, 525), PanelCommand::None);
+        assert_eq!(tap(&mut h, 572, 525), PanelCommand::ToggleTips);
         assert!(!h.panel.tooltips);
         assert_eq!(tap(&mut h, 1184, 265), PanelCommand::OpenKeys);
         assert!(h.panel_back());

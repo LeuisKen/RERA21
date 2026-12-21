@@ -631,13 +631,11 @@ impl Art {
             self.key_buf.push_str(tid);
             self.key_buf.make_ascii_uppercase();
             append_mount_key(&mut self.key_buf, pose.turret_model);
-            if let Some(Some(TypeArt { kind: TypeKind::VehicleVxl { kit, .. } })) =
-                self.types.get(&self.key_buf)
-            {
-                if let Some(kit) = kit.borrow().as_ref() {
-                    pose = kit.effective_pose(pose);
-                }
-            }
+            let resident = match self.types.get(&self.key_buf) {
+                Some(Some(TypeArt { kind: TypeKind::VehicleVxl { kit, .. } })) => Some(kit.borrow()),
+                _ => None,
+            };
+            pose = vehicle_display_pose(pose, resident.as_deref().and_then(Option::as_ref));
         }
         let stance_tag = infantry_stance_cache_tag(self, lib, tid, pose);
         // Deployed sheet missing: static Ready only — clear move/panic so keys match Ready.
@@ -1162,23 +1160,28 @@ impl VxlVehicleKit {
             .max().unwrap_or(1).max(1);
         frame % period
     }
+}
 
-    fn effective_pose(&self, mut pose: SpritePose) -> SpritePose {
-        let frame = self.animation_frame(pose.frame.saturating_sub(1) as usize);
+/// A cold or evicted voxel kit must project the same angles as a cached one.
+/// The simulation retains full precision. SHP vehicles only use the original
+/// facing and frame, so these can be canonicalized only with a known VXL kit.
+fn vehicle_display_pose(mut pose: SpritePose, kit: Option<&VxlVehicleKit>) -> SpritePose {
+    if pose.chassis_yaw32.is_some() {
+        pose.chassis_yaw32 = pose.chassis_yaw32.map(voxel_display_yaw);
+        pose.turret_yaw32 = pose.turret_yaw32.map(voxel_display_yaw);
+    }
+    if let Some(kit) = kit {
+        let frame = kit.animation_frame(pose.frame.saturating_sub(1) as usize);
         // Both the idle pose and the first movement frame use HVA frame zero.
         pose.frame = if frame == 0 { 0 } else { frame as u32 + 1 };
         if pose.chassis_yaw32.is_some() {
             pose.facing = 0;
-            // Chassis and barrel choose their own display bin. The simulation
-            // keeps its full angle for movement and firing.
-            pose.chassis_yaw32 = pose.chassis_yaw32.map(voxel_display_yaw);
-            pose.turret_yaw32 = pose.turret_yaw32.map(voxel_display_yaw);
         }
-        if self.parts.len() == 1 {
+        if kit.parts.len() == 1 {
             pose.turret_yaw32 = None;
         }
-        pose
     }
+    pose
 }
 
 fn raster_vehicle_kit(
@@ -4903,32 +4906,46 @@ Idle1=56,15,0,W\nIdle2=71,14,0,E\n",
     }
 
     #[test]
+    fn a_vehicle_turn_has_the_same_angles_before_and_after_kit_caching() {
+        let mut kit = tiny_vxl_kit(1);
+        kit.parts.push(VxlPart { sections: vec![], hva: None });
+        let pose = cache_pose(KIND_VEHICLE, 0, 4, 5, Some(4050), Some(4035), false);
+        let cold = vehicle_display_pose(pose, None);
+        let warm = vehicle_display_pose(pose, Some(&kit));
+        assert_eq!((cold.chassis_yaw32, cold.turret_yaw32), (Some(3960), Some(3960)));
+        assert_eq!(cold.chassis_yaw32, warm.chassis_yaw32);
+        assert_eq!(cold.turret_yaw32, warm.turret_yaw32);
+        // Until the kit is known, the request could be for directional SHP art.
+        assert_eq!((cold.facing, cold.frame), (pose.facing, pose.frame));
+    }
+
+    #[test]
     fn vehicle_pose_reuses_only_equivalent_rasters() {
         let mut kit = tiny_vxl_kit(1);
         let mut pose = cache_pose(KIND_VEHICLE, 0, 1, 0, Some(600), Some(1200), false);
-        let idle = kit.effective_pose(pose);
+        let idle = vehicle_display_pose(pose, Some(&kit));
         pose.facing = 4;
         pose.frame = 6;
         pose.turret_yaw32 = Some(1800);
-        assert_eq!(kit.effective_pose(pose), idle);
+        assert_eq!(vehicle_display_pose(pose, Some(&kit)), idle);
         assert_eq!(idle.chassis_yaw32, Some(1080));
         pose.chassis_yaw32 = Some(1201);
-        assert_eq!(kit.effective_pose(pose), idle);
+        assert_eq!(vehicle_display_pose(pose, Some(&kit)), idle);
         pose.chassis_yaw32 = Some(1260);
-        assert_eq!(kit.effective_pose(pose).chassis_yaw32, Some(1440));
-        assert_ne!(kit.effective_pose(pose), idle);
+        assert_eq!(vehicle_display_pose(pose, Some(&kit)).chassis_yaw32, Some(1440));
+        assert_ne!(vehicle_display_pose(pose, Some(&kit)), idle);
         pose.chassis_yaw32 = Some(11519);
-        assert_eq!(kit.effective_pose(pose).chassis_yaw32, Some(0));
+        assert_eq!(vehicle_display_pose(pose, Some(&kit)).chassis_yaw32, Some(0));
         pose.chassis_yaw32 = None;
-        assert_eq!(kit.effective_pose(pose).facing, 4);
+        assert_eq!(vehicle_display_pose(pose, Some(&kit)).facing, 4);
         let hva = kit.parts[0].hva.as_mut().unwrap();
         hva.frames.push(hva.frames[0].clone());
         kit.parts.push(VxlPart { sections: vec![], hva: None });
-        let animated = kit.effective_pose(pose);
+        let animated = vehicle_display_pose(pose, Some(&kit));
         assert_eq!(animated.frame, 2);
         assert_eq!(animated.turret_yaw32, Some(1800));
         pose.frame = 5;
-        assert_eq!(kit.effective_pose(pose).frame, 0);
+        assert_eq!(vehicle_display_pose(pose, Some(&kit)).frame, 0);
     }
 
     #[test]

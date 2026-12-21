@@ -183,6 +183,25 @@ impl LoadingScreen {
         Self::build_skirmish(lib, cfg, logic, &csf, map_label, preview, players)
     }
 
+    /// A save can be opened from a different map or directly from the battle.
+    /// Never reuse the menu's last preview, seats, or map label in that case.
+    pub(crate) fn from_save(lib: &Library, cfg: &Config) -> Self {
+        let logic = RefCell::new(Canvas {
+            labels: Default::default(),
+            w: LOGIC_W as usize,
+            h: LOGIC_H as usize,
+            pixels: vec![0; (LOGIC_W as usize) * (LOGIC_H as usize) * 4],
+        });
+        let csf = load_csf(lib, &cfg.profile);
+        let label = super::battlefield_label(lib, cfg, &csf);
+        let (preview, seats) = super::maps::load_preview(lib, &cfg.map, None);
+        if cfg.campaign {
+            Self::build_campaign(lib, cfg, logic, &csf, label, preview)
+        } else {
+            Self::build_skirmish(lib, cfg, logic, &csf, label, preview, seats.clamp(2, 8))
+        }
+    }
+
     /// Paint the loading screen into the physical canvas for `percent` (0..=100).
     pub(crate) fn draw(&self, c: &mut Canvas, percent: u8) {
         let pct = percent.min(100);

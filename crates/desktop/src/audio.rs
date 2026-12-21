@@ -1,0 +1,332 @@
+//! Local presentation only. Sound variation never advances the match RNG.
+mod catalog;
+mod events;
+mod mix;
+mod output;
+mod source;
+
+use crate::library::Library;
+use catalog::{Catalog, Id, yes};
+use rera21_assets::ini::Ini;
+use std::{
+    io::Write,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+        mpsc::Sender,
+    },
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Settings {
+    pub music: u8,
+    pub effects: u8,
+    pub voice: u8,
+    pub shuffle: bool,
+    pub repeat: bool,
+}
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            music: 40,
+            effects: 70,
+            voice: 70,
+            shuffle: false,
+            repeat: false,
+        }
+    }
+}
+impl Settings {
+    fn overlay(&mut self, ini: &Ini) {
+        let get = |k| ini.get("Audio", k);
+        let percent = |k, d| {
+            get(k)
+                .and_then(|s| s.parse::<f32>().ok())
+                .filter(|v| v.is_finite())
+                .map_or(d, |v| (v.clamp(0., 1.) * 100.).round() as u8)
+        };
+        self.music = percent("ScoreVolume", self.music);
+        self.effects = percent("SoundVolume", self.effects);
+        self.voice = percent("VoiceVolume", self.voice);
+        if let Some(v) = get("IsScoreShuffle") {
+            self.shuffle = yes(v);
+        }
+        if let Some(v) = get("IsScoreRepeat") {
+            self.repeat = yes(v);
+        }
+    }
+    fn save(self, path: &std::path::Path) -> Result<(), String> {
+        let dir = path.parent().ok_or("Audio settings folder unavailable")?;
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        let temp = path.with_extension(format!("{}.tmp", std::process::id()));
+        let mut f = std::fs::File::create_new(&temp).map_err(|e| e.to_string())?;
+        let flag = |v| if v { "yes" } else { "no" };
+        let result=writeln!(f,"[Audio]\nSoundVolume={:.2}\nVoiceVolume={:.2}\nScoreVolume={:.2}\nIsScoreShuffle={}\nIsScoreRepeat={}",
+            self.effects as f32/100.,self.voice as f32/100.,self.music as f32/100.,flag(self.shuffle),flag(self.repeat))
+            .and_then(|_|f.sync_all()).and_then(|_|std::fs::rename(&temp,path));
+        if result.is_err() {
+            let _ = std::fs::remove_file(temp);
+        }
+        result.map_err(|e| e.to_string())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Origin {
+    Ui,
+    Actor(u32),
+    Cell(i32, i32),
+    Ambient(u32),
+    Charge(u32),
+}
+#[derive(Clone, Copy)]
+struct Play {
+    id: Id,
+    origin: Origin,
+    gain: f32,
+    pan: i32,
+}
+impl Play {
+    fn ui(id: Id) -> Self {
+        Self {
+            id,
+            origin: Origin::Ui,
+            gain: 1.,
+            pan: 0,
+        }
+    }
+}
+#[derive(Clone, Copy, PartialEq)]
+enum TrackMode {
+    Stop,
+    Screen(usize),
+    List(usize),
+}
+enum Command {
+    Play(Play),
+    Position(Play),
+    StopAt(Origin),
+    Music(TrackMode),
+    Adjust(Settings),
+    Movie(u64),
+    MovieData(u64, Vec<[i16; 2]>),
+    MovieEnd(u64),
+    Clear,
+    Quit,
+}
+#[derive(Clone, Debug)]
+pub(crate) struct MoviePort {
+    pub rate: u32,
+    tx: Sender<Command>,
+}
+impl MoviePort {
+    pub fn begin(&self, id: u64) {
+        let _ = self.tx.send(Command::Movie(id));
+    }
+    pub fn send(&self, id: u64, data: Vec<[i16; 2]>) {
+        let _ = self.tx.send(Command::MovieData(id, data));
+    }
+    pub fn end(&self, id: u64) {
+        let _ = self.tx.send(Command::MovieEnd(id));
+    }
+}
+
+pub(crate) struct Audio {
+    settings: Settings,
+    path: Option<PathBuf>,
+    music_enabled: bool,
+    catalog: Arc<Catalog>,
+    current: Arc<AtomicUsize>,
+    out: output::Output,
+    cues: events::Cues,
+}
+impl Audio {
+    pub(crate) fn open(lib: &mut Library, profile: &str, offscreen: bool) -> Self {
+        let path = std::env::var_os("RERA21_CONFIG_DIR")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".config/rera21")))
+            .map(|d| {
+                d.join(if profile == "ra2" {
+                    "audio.ini"
+                } else {
+                    "audiomd.ini"
+                })
+            });
+        let mut settings = Settings::default();
+        let mut music_enabled = true;
+        if let Some(ini) = lib.profile_settings() {
+            settings.overlay(&ini);
+            music_enabled = ini.get("Audio", "InGameMusic").is_none_or(yes);
+        }
+        if let Some(path) = &path
+            && let Ok(bytes) = std::fs::read(path)
+            && let Ok(ini) = Ini::parse(&bytes)
+        {
+            settings.overlay(&ini);
+        }
+        let (catalog, bank) = Catalog::load(lib, profile);
+        let capture = std::env::var_os("RERA21_AUDIO_CAPTURE").map(PathBuf::from);
+        let silent = offscreen
+            || cfg!(test)
+            || capture.is_some()
+            || std::env::var_os("RERA21_AUDIO").is_some_and(|s| s == "silent");
+        let device = if silent {
+            None
+        } else {
+            output::Device::open()
+                .map_err(|e| eprintln!("Using silent audio: {e}"))
+                .ok()
+        };
+        let rate = device.as_ref().map_or(44100, |d| d.rate);
+        let current = Arc::new(AtomicUsize::new(usize::MAX));
+        let mixer = mix::Mixer::new(rate, catalog.clone(), bank, settings, current.clone());
+        let out = output::Output::new(mixer, device, capture.as_deref());
+        lib.movie_audio = Some(MoviePort {
+            rate,
+            tx: out.tx.clone(),
+        });
+        let cues = events::Cues::new(&catalog, lib);
+        Self {
+            settings,
+            path,
+            music_enabled,
+            catalog,
+            current,
+            out,
+            cues,
+        }
+    }
+    fn send(&self, c: Command) {
+        let _ = self.out.tx.send(c);
+    }
+    pub fn advance(&mut self, ms: f64) {
+        self.out.advance(ms);
+    }
+    pub fn settings(&self) -> Settings {
+        self.settings
+    }
+    pub fn tracks(&self) -> &[String] {
+        &self.catalog.titles
+    }
+    pub fn current(&self) -> Option<usize> {
+        let i = self.current.load(Ordering::Acquire);
+        (i < self.catalog.list.len()).then_some(i)
+    }
+    pub fn adjust(&mut self, s: Settings) {
+        if self.settings != s {
+            self.settings = s;
+            self.send(Command::Adjust(s));
+        }
+    }
+    pub fn persist(&self) -> Result<(), String> {
+        self.settings.save(
+            self.path
+                .as_deref()
+                .ok_or("Missing audio settings folder")?,
+        )
+    }
+    pub fn stop_music(&self) {
+        self.send(Command::Music(TrackMode::Stop));
+    }
+    pub fn play_track(&self, i: usize) {
+        if i < self.catalog.list.len() {
+            self.send(Command::Music(TrackMode::List(i)));
+        }
+    }
+    pub fn screen(&self, key: &str) {
+        self.send(Command::Clear);
+        if let Some(&idx) = self.catalog.tracks.get(key) {
+            self.send(Command::Music(TrackMode::Screen(idx)));
+        }
+    }
+    pub fn general(&self, key: &str) {
+        if let Some(&id) = self
+            .cues
+            .general
+            .get(key)
+            .or_else(|| self.cues.general.get(&key.to_ascii_lowercase()))
+        {
+            self.send(Command::Play(Play::ui(id)));
+        }
+    }
+    pub fn eva(&self, key: &str) {
+        if let Some(variants) = self.catalog.eva.get(key)
+            && let Some(id) = variants[self.cues.side]
+        {
+            self.send(Command::Play(Play::ui(id)));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn audio_settings_round_trip_without_modifying_game_data() {
+        let dir = std::env::temp_dir().join(format!("rera21-sound-test-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("audio.ini");
+        let s = Settings {
+            music: 0,
+            effects: 100,
+            voice: 64,
+            repeat: true,
+            shuffle: true,
+        };
+        s.save(&path).unwrap();
+        let mut copy = Settings::default();
+        copy.overlay(&Ini::parse(&std::fs::read(&path).unwrap()).unwrap());
+        assert_eq!(copy, s);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires mounted movies in RERA21_ASSETS and an FFmpeg decoder"]
+fn mounted_clip_sends_pcm_and_stops_with_video() {
+    use std::{
+        sync::mpsc,
+        time::{Duration, Instant},
+    };
+    let root = PathBuf::from(std::env::var_os("RERA21_ASSETS").unwrap());
+    let mut lib = Library::open(&[root], "yuri").unwrap();
+    let (tx, rx) = mpsc::channel();
+    lib.movie_audio = Some(MoviePort { rate: 44100, tx });
+    let mut clip = crate::menu::MovieClip::open(&lib, "renegade.bik").unwrap();
+    let Command::Movie(key) = rx.recv_timeout(Duration::from_secs(1)).unwrap() else {
+        panic!("missing start")
+    };
+    let mut canvas = crate::canvas::Canvas::new();
+    let begin = Instant::now();
+    let mut frames = 0;
+    let mut peak = 0;
+    for i in 0..300 {
+        assert!(begin.elapsed() < Duration::from_secs(12));
+        let playing = clip.draw(&mut canvas, i * 50);
+        for cmd in rx.try_iter() {
+            if let Command::MovieData(id, samples) = cmd {
+                assert_eq!(key, id);
+                frames += samples.len();
+                for [l, r] in samples {
+                    peak = peak.max(l.unsigned_abs()).max(r.unsigned_abs());
+                }
+            }
+        }
+        if !playing || (frames > 44100 && peak > 100) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    drop(clip);
+    assert!(
+        frames > 44100 && peak > 100,
+        "{frames} silent frames, peak {peak}"
+    );
+    assert!(
+        rx.try_iter()
+            .any(|cmd| matches!(cmd,Command::MovieEnd(id) if id==key))
+    );
+}

@@ -289,8 +289,13 @@ impl Hud {
                 } else {
                     (id.to_string(), format!("{id}_desc"))
                 };
-                let mut label = self.panel_text(&title, &fallback).to_string();
-                let mut help = self.panel_text(&desc, "").to_string();
+                let (fallback, detail) = if command == Command::MergeWaypoint {
+                    ("合并路径点", "路径点模式中将鼠标停在另一队的节点上，按键接入后续路线。")
+                } else {
+                    (fallback.as_str(), "")
+                };
+                let mut label = self.panel_text(&title, fallback).to_string();
+                let mut help = self.panel_text(&desc, detail).to_string();
                 if let Command::Team(_, slot) = command {
                     let slot = slot.to_string();
                     label = label.replace("%2d", &slot).replace("%d", &slot);
@@ -341,6 +346,7 @@ fn row_text(cmd: Command) -> (usize, usize, &'static str) {
         Delete => (1, 6, "cmnd:delete"),
         AllToCheer => (1, 7, "cmnd:allcheer"),
         Follow => (1, 8, "txt_follow"),
+        MergeWaypoint => (1, 9, "cmnd:mergewaypoint"),
         Team(op, n) => (
             2,
             usize::from(n),

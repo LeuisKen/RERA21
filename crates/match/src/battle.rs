@@ -1472,6 +1472,17 @@ impl BattleSession {
         self.rules.as_ref().map_or(0, |r| r.general.combat.ivan_timed_delay)
     }
 
+    /// The same sight filter used by the countdown overlay, applied to the
+    /// sparse charge list instead of probing every world entity each frame.
+    pub fn visible_charges(&self) -> impl Iterator<Item = (u32, i32, i32)> + '_ {
+        self.battle.iter().flat_map(move |b| {
+            b.detected_ivan_targets().filter_map(move |id| {
+                let unit = unit_by_sorted_id(b.units(), id)?;
+                unit_visible(unit, self.vision.as_ref(), b).then_some((id, unit.x, unit.y))
+            })
+        })
+    }
+
     pub fn charge_ticks(&self, id: u32) -> Option<u32> {
         let b = self.battle.as_ref()?;
         let ticks = b.visible_ivan_ticks(id)?;
@@ -2574,6 +2585,64 @@ impl BattleSession {
         if self.battle.is_none() {
             return BattleResponse::error("no_session");
         }
+        // Locked at batch entry: drop selected for the whole step so unlock mid-batch
+        // (action 47) cannot apply a selection injected while locked.
+        let selected: &[u32] = if self.mission.as_ref().is_some_and(Mission::input_locked) {
+            &[]
+        } else {
+            selected
+        };
+        let (span, shots, impacts) = self.advance_batch(ticks, selected, &mut continue_batch, true);
+        // Multi-tick batches must respect both event-time and final visibility.
+        if span == 1 {
+            self.snapshot_visible(shots, impacts)
+        } else {
+            self.snapshot_shots(shots, impacts)
+        }
+    }
+
+    /// Local saves record the effective mission selection at the beginning
+    /// of each live batch, including lock transitions. During restoration the
+    /// host may regroup those steps but must preserve each selection boundary.
+    /// No clock, UI, sound or network command participates in restoration.
+    pub fn advance_saved(&mut self, ticks: u32, selected: &[u32]) -> bool {
+        let Some(battle) = self.battle.as_ref() else {
+            return false;
+        };
+        let Some(end) = battle.tick_count().checked_add(ticks) else {
+            return false;
+        };
+        self.advance_batch(ticks, selected, || true, false);
+        self.finish_feedback_frame();
+        self.battle.as_ref().is_some_and(|b| b.tick_count() == end)
+    }
+
+    pub fn saved_input_locked(&self) -> bool {
+        self.mission.as_ref().is_some_and(Mission::input_locked)
+    }
+
+    /// A digest includes combatants hidden by fog. Do not expose those units
+    /// or rely on a filtered renderer snapshot for save validation.
+    pub fn save_stamp(&self) -> Option<u64> {
+        self.battle.as_ref().map(Battle::save_stamp)
+    }
+
+    /// State at a save boundary, independent of frame-local notification queues.
+    pub fn saved_state(&self) -> BattleResponse {
+        let mut state = self.state();
+        if let BattleResponse::State { mission: Some(mission), .. } = &mut state {
+            mission.cues.clear();
+        }
+        state
+    }
+
+    fn advance_batch(
+        &mut self,
+        ticks: u32,
+        selected: &[u32],
+        mut continue_batch: impl FnMut() -> bool,
+        presenting: bool,
+    ) -> (u32, Vec<ShotDto>, Vec<ShotDto>) {
         // Bound presentation events even when the host does not consume them.
         drop(self.drain_doorway_births());
         self.visuals.clear();
@@ -2582,13 +2651,6 @@ impl BattleSession {
         self.round_holds.clear();
         self.wake_samples.clear();
         self.fragment_effects.clear();
-        // Locked at batch entry: drop selected for the whole step so unlock mid-batch
-        // (action 47) cannot apply a selection injected while locked.
-        let selected: &[u32] = if self.mission.as_ref().is_some_and(Mission::input_locked) {
-            &[]
-        } else {
-            selected
-        };
         let mut shots = Vec::new();
         let mut impacts = Vec::new();
         let mut span = ticks;
@@ -2754,7 +2816,11 @@ impl BattleSession {
             if self.campaign_ended() {
                 // Filter FX under the terminal vision for this fire tick.
                 self.refresh_session_vision();
-                self.collect_tick_fx(&mut shots, &mut impacts);
+                if presenting {
+                    self.collect_tick_fx(&mut shots, &mut impacts);
+                } else {
+                    drop(self.battle.as_mut().unwrap().take_combat_losses());
+                }
                 break;
             }
             // Worker missions share the scenario stream with house decisions.
@@ -2795,18 +2861,18 @@ impl BattleSession {
             }
             // Accumulate after this tick's vision so shroud matches fire-time sight,
             // not a later re-cover in the same fast-forward batch.
-            self.collect_tick_fx(&mut shots, &mut impacts);
+            if presenting {
+                self.collect_tick_fx(&mut shots, &mut impacts);
+            } else {
+                // Never let discarded combat visuals retain destruction records.
+                drop(self.battle.as_mut().unwrap().take_combat_losses());
+            }
             // Mission/rewards/texts for the ending frame are kept; stop further iterations.
             if self.campaign_ended() {
                 break;
             }
         }
-        // Multi-tick batches must respect both event-time and final visibility.
-        if span == 1 {
-            self.snapshot_visible(shots, impacts)
-        } else {
-            self.snapshot_shots(shots, impacts)
-        }
+        (span, shots, impacts)
     }
 
     /// Drain only the last step batch. Each event carries its original tick
@@ -7104,6 +7170,28 @@ mod tests {
             let expected = full.step(3, &[1]);
             assert_eq!(serde_json::to_value(resumed).unwrap(), serde_json::to_value(expected).unwrap());
         }
+    }
+
+
+    #[test]
+    fn restore_steps_preserve_state_and_can_continue_without_replaying_effects() {
+        let (mut live, mut restored) = (BattleSession::new(), BattleSession::new());
+        assert!(!restored.advance_saved(1, &[]));
+        for session in [&mut live, &mut restored] {
+            handle(session, &start_body());
+            session.dispatch(Request::Move { ids: vec![1], x: 3, y: 3 });
+        }
+        for n in [1, 2, 3, 5] {
+            for _ in 0..n {
+                live.step(1, &[1]);
+                live.finish_feedback_frame();
+            }
+            assert!(restored.advance_saved(n, &[1]));
+            assert_eq!(restored.saved_state(), live.saved_state());
+            assert_eq!(restored.save_stamp(), live.save_stamp());
+            assert!(restored.drain_feedback().is_empty());
+        }
+        assert_eq!(restored.step(1, &[]), live.step(1, &[]));
     }
 
     fn rules_sections() -> serde_json::Value {

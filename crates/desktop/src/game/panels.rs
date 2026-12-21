@@ -2,10 +2,44 @@
 use super::Game;
 use crate::commands::Chord;
 use crate::hud::PanelCommand;
+use crate::menu::MenuAction;
 
 impl Game {
     pub(super) fn panel_chord(&mut self, chord: Chord) -> bool {
-        if self.hud.menu && chord.reserved() == Some(crate::commands::Command::Options) {
+        if !self.hud.menu {
+            return false;
+        }
+        let key = [
+            "Escape",
+            "Enter",
+            "ArrowUp",
+            "ArrowDown",
+            "PageUp",
+            "PageDown",
+            "Home",
+            "End",
+            "Backspace",
+            "Delete",
+            "ArrowLeft",
+            "ArrowRight",
+            "Ctrl+KeyA",
+            "KeyY",
+            "KeyN",
+        ]
+        .into_iter()
+        .find(|s| Chord::script(s) == Some(chord))
+        .unwrap_or("");
+        if let Some(cmd) = self.hud.dialog_key(key) {
+            self.panel_action(cmd);
+            return true;
+        }
+        if chord.reserved() == Some(crate::commands::Command::Options) {
+            if self.hud.sound_open()
+                && let Err(err) = self.audio.persist()
+            {
+                self.hud.panel_error(err);
+                return true;
+            }
             self.on_escape();
             return true;
         }
@@ -24,8 +58,95 @@ impl Game {
             self.clock.set_local_speed(speed);
             self.cfg.speed = speed;
         }
+        self.panel_action(command);
+    }
+
+    pub(super) fn prepare_options(&mut self) {
+        if self.hud.needs_slots() {
+            self.refresh_slots();
+        }
+    }
+
+    fn refresh_slots(&mut self) {
+        match self.list_saves() {
+            Ok(rows) => self.hud.load_slots(rows),
+            Err(err) => {
+                self.hud.load_slots(Vec::new());
+                self.hud.panel_error(err)
+            }
+        }
+    }
+
+    pub(crate) fn wants_save_text(&self) -> bool {
+        self.hud.editing_save() && !self.is_loading() && !self.in_shell()
+    }
+
+    pub(crate) fn save_text(&mut self, text: &str) {
+        if self.wants_save_text() {
+            self.hud.input_name(text)
+        }
+    }
+
+    pub(crate) fn select_save_text(&mut self) {
+        if self.wants_save_text() {
+            let _ = self.hud.dialog_key("Ctrl+KeyA");
+        }
+    }
+
+    pub(super) fn show_load_error(&mut self, error: String) {
+        if let Some(menu) = self.menu.as_mut() {
+            menu.show_error(error);
+        } else {
+            self.hud.panel_error(error);
+        }
+    }
+
+    pub(super) fn apply_menu_action(&mut self) {
+        let Some(action) = self.menu.as_mut().and_then(|m| m.take_action()) else {
+            return;
+        };
+        match action {
+            MenuAction::List => {
+                let rows = self.list_saves();
+                if let Some(menu) = self.menu.as_mut() {
+                    menu.load_slots(rows)
+                }
+            }
+            MenuAction::Load(id) => {
+                if let Err(err) = self.load_game(&id) {
+                    self.show_load_error(err)
+                }
+            }
+            MenuAction::Sound => {
+                if let Some(menu) = self.menu.as_mut() {
+                    menu.sound_settings(self.audio.settings());
+                }
+            }
+            MenuAction::Preview(settings) => self.audio.adjust(settings),
+            MenuAction::Persist => {
+                if let Err(err) = self.audio.persist() {
+                    self.show_load_error(err)
+                }
+            }
+        }
+    }
+
+    fn panel_action(&mut self, command: PanelCommand) {
         match command {
-            PanelCommand::None => {}
+            PanelCommand::None => (),
+            PanelCommand::Lines(_) | PanelCommand::ToggleTips => {
+                self.audio.general("guicheckboxsound")
+            }
+            PanelCommand::Preview(settings) => {
+                let old = self.audio.settings();
+                if old.shuffle != settings.shuffle || old.repeat != settings.repeat {
+                    self.audio.general("guicheckboxsound");
+                }
+            }
+            _ => self.audio.general("guimainbuttonsound"),
+        }
+        match command {
+            PanelCommand::None | PanelCommand::Click | PanelCommand::ToggleTips => {}
             PanelCommand::Resume => self.close_battle_menu(),
             PanelCommand::Lines(value) => self.show_action_lines = value,
             PanelCommand::Leave => {
@@ -41,6 +162,50 @@ impl Game {
                         self.message = Some(err);
                         self.close_battle_menu();
                     }
+                }
+            }
+            PanelCommand::Save => {
+                let id = self.hud.save_id().map(str::to_owned);
+                let title = self.hud.save_name().to_owned();
+                match self.save_game(&title, id.as_deref()) {
+                    Ok(()) => self.hud.saved_ok(),
+                    Err(err) => self.hud.panel_error(err),
+                }
+            }
+            PanelCommand::RefreshSlots => self.refresh_slots(),
+            PanelCommand::Load => {
+                if let Some(id) = self.hud.save_id().map(str::to_owned)
+                    && let Err(err) = self.load_game(&id)
+                {
+                    self.show_load_error(err)
+                }
+            }
+            PanelCommand::Delete => {
+                if let Some(id) = self.hud.save_id() {
+                    match self.delete_save(id) {
+                        Ok(()) => {
+                            self.hud.deleted_ok();
+                            self.refresh_slots();
+                        }
+                        Err(err) => self.hud.panel_error(err),
+                    }
+                }
+            }
+            PanelCommand::OpenSound => self.hud.open_sound(
+                self.audio.settings(),
+                self.audio.tracks(),
+                self.audio.current(),
+            ),
+            PanelCommand::Listen(index) => {
+                self.audio.play_track(index);
+            }
+            PanelCommand::StopMusic => {
+                self.audio.stop_music();
+            }
+            PanelCommand::Preview(settings) => self.audio.adjust(settings),
+            PanelCommand::Persist => {
+                if let Err(err) = self.audio.persist() {
+                    self.hud.panel_error(err)
                 }
             }
             PanelCommand::OpenKeys => self.hud.load_keyboard(self.bindings.rows(), None),

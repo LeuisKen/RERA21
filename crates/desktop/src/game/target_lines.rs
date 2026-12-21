@@ -62,6 +62,35 @@ struct ConfirmedMove {
     pending: Option<PendingMove>,
 }
 
+/// Only the remaining display window and the last confirmed destination
+/// survive a save. Pointer latency samples and pending strokes belong to the
+/// old presentation and cannot be acknowledged in another process.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct SavedLines {
+    start: u32,
+    destinations: Vec<(u32, i32, i32)>,
+}
+
+impl SavedLines {
+    pub(super) fn valid(&self, tick: u32) -> bool {
+        use rera21_match::battle::MAX_MAP_AXIS;
+        let cells = -MAX_MAP_AXIS..=MAX_MAP_AXIS;
+        tick.wrapping_sub(self.start) < SHOW_TICKS
+            && self.destinations.windows(2).all(|w| w[0].0 < w[1].0)
+            && self.destinations.iter().all(|(_, x, y)| cells.contains(x) && cells.contains(y))
+    }
+
+    pub(super) fn into_lines(self) -> TargetLines {
+        TargetLines {
+            start_tick: Some(self.start),
+            confirmed: self.destinations.into_iter().map(|(id, x, y)| ConfirmedMove {
+                id, cell: (x, y), pending: None,
+            }).collect(),
+            ..TargetLines::default()
+        }
+    }
+}
+
 /// Per-frame overlay of active player Move / Attack orders for the selection.
 #[derive(Default)]
 pub(super) struct TargetLines {
@@ -76,6 +105,14 @@ pub(super) struct TargetLines {
 }
 
 impl TargetLines {
+    pub(super) fn saved(&self, tick: u32) -> Option<SavedLines> {
+        let start = self.start_tick.filter(|_| self.active(tick))?;
+        Some(SavedLines {
+            start,
+            destinations: self.confirmed.iter().map(|m| (m.id, m.cell.0, m.cell.1)).collect(),
+        })
+    }
+
     fn active(&self, tick: u32) -> bool {
         self.start_tick
             .is_some_and(|start| tick.wrapping_sub(start) < SHOW_TICKS)
@@ -536,6 +573,22 @@ mod tests {
         lines.restart(16);
         assert!(!lines.begin_frame(16, true));
         assert!(!lines.begin_frame(17, false));
+    }
+
+    #[test]
+    fn restoring_a_live_order_keeps_its_deadline_and_final_stride() {
+        let mut lines = TargetLines::default();
+        lines.restart(100);
+        lines.confirmed.push(ConfirmedMove { id: 9, cell: (8, 7), pending: None });
+        let bytes = serde_json::to_vec(&lines.saved(121).unwrap()).unwrap();
+        let saved: SavedLines = serde_json::from_slice(&bytes).unwrap();
+        assert!(saved.valid(121));
+        assert!(!saved.valid(125));
+        let mut resumed = saved.into_lines();
+        assert_eq!(resumed.confirmed, lines.confirmed);
+        assert!(resumed.begin_frame(124, false));
+        assert!(!resumed.begin_frame(125, false));
+        assert!(lines.saved(125).is_none());
     }
 
     #[test]

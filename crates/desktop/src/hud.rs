@@ -6,6 +6,8 @@ mod panel;
 pub(crate) use panel::{PanelCommand, PanelPage};
 mod radar;
 mod radar_events;
+mod saved;
+pub(crate) use saved::SavedSidebar;
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -140,7 +142,7 @@ pub struct Hud {
     panel: panel::Panel,
     defeat_notices: Vec<(u8, String)>,
     pub return_to_menu: bool,
-    active_tab: u8,
+    pub(crate) active_tab: u8,
     page_offset: usize,
     catalog_tab_ready: bool,
     tab_held_by_cue: bool,

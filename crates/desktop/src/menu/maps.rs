@@ -75,6 +75,7 @@ pub struct Entry {
 /// Browse / commit map selection for skirmish or campaign.
 #[derive(Debug)]
 pub struct Catalog {
+    captions: HashMap<&'static str, String>,
     pub campaign: bool,
     pub opened: bool,
     pub mode: usize,
@@ -103,15 +104,24 @@ impl Catalog {
     /// Build skirmish + campaign lists from MIX / loose assets; seed from `cfg`.
     pub fn new(lib: &Library, cfg: &Config) -> Self {
         let profile = cfg.profile.as_str();
-        let csf = load_csf(lib, profile);
+        let mut csf = load_csf(lib, profile);
         let mut dialogs = MapDialogs::new();
         let skirmish = collect_skirmish(lib, profile, &csf, &mut dialogs);
         let campaigns = collect_campaign(lib, profile, &csf);
         let (scroll_up, scroll_down, scroll_grip) = load_scroll_chrome(lib);
 
+        let captions = [
+            "gui:audiooptions", "gui:loadmissionmenu", "gui:musicvolume",
+            "gui:soundvolume", "gui:voicevolume", "gui:loadsavedgame", "gui:load",
+            "gui:back", "gui:optionsmenu", "stt:mainoptslidermusic",
+            "stt:mainoptslidersound", "stt:mainoptslidervoice", "stt:loadlist",
+            "stt:singlebuttonloadsavedgame", "stt:loadbuttonload", "stt:loadbuttonback",
+        ].into_iter().filter_map(|k| csf.remove(k).map(|text| (k, text))).collect();
+
         // Always seed the skirmish directory + committed pick first. A campaign
         // launch cfg must not poison the skirmish lobby after returning to menu.
         let mut cat = Self {
+            captions,
             campaign: false,
             opened: false,
             mode: 0,
@@ -145,6 +155,10 @@ impl Catalog {
         }
         cat.opened = false;
         cat
+    }
+
+    pub(super) fn caption<'a>(&'a self, key: &str, fallback: &'a str) -> &'a str {
+        self.captions.get(key).map(String::as_str).unwrap_or(fallback)
     }
 
     pub(super) fn committed_dialog(&self) -> &[(String, String)] {
@@ -747,7 +761,7 @@ fn collect_campaign(lib: &Library, profile: &str, csf: &HashMap<String, String>)
     out
 }
 
-fn load_preview(
+pub(super) fn load_preview(
     lib: &Library,
     name: &str,
     dialogs: Option<&mut MapDialogs>,
@@ -1067,7 +1081,7 @@ fn read_missions(lib: &Library, profile: &str) -> Option<Ini> {
     Ini::parse(&bytes).ok()
 }
 
-pub(super) fn load_csf(lib: &Library, profile: &str) -> HashMap<String, String> {
+pub(crate) fn load_csf(lib: &Library, profile: &str) -> HashMap<String, String> {
     let mut out = HashMap::new();
     for name in csf_files(profile) {
         if !lib.has(name) {
@@ -1469,6 +1483,7 @@ mod tests {
 
     fn empty_catalog() -> Catalog {
         Catalog {
+            captions: HashMap::new(),
             campaign: false,
             opened: false,
             mode: 0,

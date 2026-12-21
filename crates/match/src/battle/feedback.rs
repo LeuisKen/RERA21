@@ -1,11 +1,8 @@
 //! Order / action feedback for the native match surface.
 //!
-//! Mirrors baseline `OrderFeedbackType` + `SoundHandler` voice gating: map an
-//! accepted order to a cursor/voice class, then throttle repeats so the host
-//! does not spam. Presentation (WAV / cursor) stays outside sim; this module
-//! only emits strong-typed pulses the UI drains each frame.
-//!
-//! Baseline: `OrderFeedbackType`, `SoundHandler.handleOrderFeedback`.
+//! Each accepted order generates a typed pulse. The presentation layer can
+//! decide whether to repeat a voice using the actual audio playback cursor.
+//! The simulation clock and audio clock run independently.
 //!
 //! order effects are snapshotted then drained once per logic tick
 //! (`apply_session_order_effects`). Callers must not re-read the same
@@ -89,15 +86,11 @@ pub struct PingPulse {
     pub y: i32,
 }
 
-/// Baseline SoundHandler gate: 250 ms ≈ 4 ticks at 15 Hz.
-const VOICE_COOLDOWN_TICKS: u32 = 4;
-
-/// Session feedback buffer + voice throttle.
+/// Transient feedback for the current presentation frame.
 #[derive(Debug, Default)]
 pub struct SessionFeedback {
     pulses: Vec<FeedbackPulse>,
     pings: Vec<PingPulse>,
-    last_voice_tick: Option<u32>,
     last_kind: OrderFeedback,
 }
 
@@ -128,11 +121,10 @@ impl SessionFeedback {
 
     pub fn clear(&mut self) {
         self.finish_frame();
-        self.last_voice_tick = None;
         self.last_kind = OrderFeedback::None;
     }
 
-    /// Record an accepted order, respecting the voice cooldown.
+    /// Record an accepted order.
     pub fn record_order(
         &mut self,
         kind: OrderKind,
@@ -163,9 +155,6 @@ impl SessionFeedback {
         if kind.is_none() {
             return;
         }
-        if !self.voice_allowed(tick, kind) {
-            return;
-        }
         self.pulses.push(FeedbackPulse {
             kind,
             tick,
@@ -174,7 +163,6 @@ impl SessionFeedback {
             y,
             target,
         });
-        self.last_voice_tick = Some(tick);
         self.last_kind = kind;
     }
 
@@ -215,17 +203,6 @@ impl SessionFeedback {
 
     pub fn last_kind(&self) -> OrderFeedback {
         self.last_kind
-    }
-
-    fn voice_allowed(&self, tick: u32, kind: OrderFeedback) -> bool {
-        let Some(last) = self.last_voice_tick else {
-            return true;
-        };
-        // Same-class spam inside the cooldown is dropped; a different class may pass.
-        if tick.saturating_sub(last) < VOICE_COOLDOWN_TICKS && kind == self.last_kind {
-            return false;
-        }
-        true
     }
 }
 
@@ -304,18 +281,19 @@ mod tests {
     }
 
     #[test]
-    fn voice_cooldown_drops_same_class() {
+    fn same_class_keeps_new_destinations() {
         let mut fb = SessionFeedback::default();
         fb.record_order(OrderKind::Move, 10, 1, 2, 3, 0, false);
         assert_eq!(fb.pending_orders().len(), 1);
         fb.record_order(OrderKind::Move, 11, 1, 4, 5, 0, false);
-        assert_eq!(fb.pending_orders().len(), 1, "cooldown must drop repeat");
+        assert_eq!(fb.pending_orders().len(), 2);
         fb.record_order(OrderKind::Attack, 11, 1, 0, 0, 9, false);
-        assert_eq!(fb.pending_orders().len(), 2, "other class may pass");
-        fb.record_order(OrderKind::Move, 20, 1, 0, 0, 0, false);
         assert_eq!(fb.pending_orders().len(), 3);
+        fb.record_order(OrderKind::Move, 20, 1, 0, 0, 0, false);
+        assert_eq!(fb.pending_orders().len(), 4);
         let drained = fb.drain_orders();
-        assert_eq!(drained.len(), 3);
+        assert_eq!(drained.len(), 4);
+        assert_eq!((drained[1].x, drained[1].y), (4,5));
         assert!(fb.pending_orders().is_empty());
     }
 
@@ -335,9 +313,9 @@ mod tests {
         fb.finish_frame();
         assert!(fb.is_clear());
         fb.record_order(OrderKind::Move, 8, 1, 9, 0, 0, false);
-        assert!(fb.is_clear(), "frame boundary must preserve voice cooldown");
-        fb.record_order(OrderKind::Move, 11, 1, 9, 0, 0, false);
         assert_eq!(fb.pending_orders().len(), 1);
+        fb.record_order(OrderKind::Move, 11, 1, 9, 0, 0, false);
+        assert_eq!(fb.pending_orders().len(), 2);
         fb.finish_frame();
         assert!(fb.is_clear());
     }

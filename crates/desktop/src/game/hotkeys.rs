@@ -27,6 +27,9 @@ impl Game {
     /// remembers the pressed binding even if its modifiers change first.
     pub fn key(&mut self, key: &str) {
         if self.is_loading() {
+            if let Some(chord) = Chord::script(key) {
+                self.key_event(chord, true);
+            }
             return;
         }
         if self.in_shell() {
@@ -60,6 +63,9 @@ impl Game {
     }
     pub(crate) fn key_event(&mut self, chord: Chord, down: bool) {
         if self.is_loading() || self.in_shell() {
+            if down && chord.reserved() == Some(Command::Options) {
+                self.saves.cancel_load();
+            }
             return;
         }
         if down && (self.results_key(chord) || self.panel_chord(chord)) {
@@ -102,6 +108,7 @@ impl Game {
         if !stroke.release && stroke.command == Command::PlanningMode {
             if down {
                 if !self.hud.menu && !self.hud.paused {
+                    self.audio.general("startplanningmodesound");
                     self.plan.begin(now, false);
                 }
             } else {
@@ -189,16 +196,24 @@ impl Game {
             | VeterancyNav => {
                 self.nav.follow = None;
                 self.select_command(cmd, shifted);
-                if !self.input.selected.is_empty() { self.plan.deselect(); }
+                self.expand_waypoint_group();
+                if !self.input.selected.is_empty() {
+                    self.plan.deselect();
+                    self.audio.selection(&self.input.selected);
+                }
             }
             Tab(_) | ToggleRepair | ToggleSell | SidebarUp | SidebarDown => {
-                self.hud.sidebar_command(cmd, &mut self.input)
+                let tab = self.hud.active_tab;
+                self.hud.sidebar_command(cmd, &mut self.input);
+                if self.hud.active_tab != tab { self.audio.general("guitabsound"); }
             }
             AllToCheer => {
-                if let (Some(session), Some(BattleResponse::State { units, .. })) =
+                if let (Some(session), Some(BattleResponse::State { units, tick, .. })) =
                     (&mut self.session, self.state.as_ref())
                 {
+                    self.saves.record_cheer(*tick);
                     session.cheer_player(units);
+                    self.audio.general("cheersound");
                 }
             }
             Team(op, n) => {
@@ -207,7 +222,11 @@ impl Game {
                     return;
                 };
                 self.input.command(cmd, state);
-                if !self.input.selected.is_empty() { self.plan.deselect(); }
+                self.expand_waypoint_group();
+                if !self.input.selected.is_empty() {
+                    self.plan.deselect();
+                    if op != Op::Create { self.audio.selection(&self.input.selected); }
+                }
                 if op == Op::Create {
                     self.nav.group = None;
                     return;
@@ -225,6 +244,7 @@ impl Game {
                 self.target_lines.restart(self.tick());
             }
             Delete => self.delete_waypoint(),
+            MergeWaypoint => self.merge_waypoint(),
             // Multiplayer communication and alliances require a remote peer.
             // Local campaign and computer opponents never receive those events.
             Taunt(_) | PageUser | ToggleAlliance | PlaceBeacon => {}
@@ -240,6 +260,7 @@ impl Game {
                 if self.plan.active {
                     self.execute_plan()
                 } else {
+                    self.audio.general("startplanningmodesound");
                     self.plan.begin(self.hud.ui_now(), true);
                 }
             }

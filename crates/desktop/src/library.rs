@@ -23,10 +23,12 @@ const MAX_CAMPAIGN_ENTRIES: usize = 4096;
 
 const LOOSE_EXT: &[&str] = &[
     "map", "mpr", "yrm", "ini", "pal", "shp", "vxl", "hva", "tem", "sno", "urb", "ubn", "lun",
-    "des", "tmp", "pcx", "csf", "fnt", "idx", "bag", "pkt",
+    "des", "tmp", "pcx", "csf", "fnt", "idx", "bag", "wav", "pkt",
 ];
 
 const RA2_NESTED: &[&str] = &[
+    "audio.mix",
+    "speech.mix",
     "cache.mix",
     "load.mix",
     "local.mix",
@@ -142,6 +144,7 @@ impl ProfileId {
     fn nested_for(self, pack: &str) -> &'static [&'static str] {
         match (self, pack) {
             (Self::Ra2, "language.mix" | "ra2.mix") => RA2_NESTED,
+            (Self::Yuri, "langmd.mix") => &["audiomd.mix", "speecmd.mix", "speechmd.mix"],
             (Self::Yuri, "ra2md.mix") => &[
                 "cachemd.mix",
                 "ntrlmd.mix",
@@ -238,6 +241,7 @@ struct LooseEntry {
 /// Mounted game-data roots with ordered MIX indexes and directory overrides.
 #[derive(Debug)]
 pub struct Library {
+    pub(crate) movie_audio: Option<crate::audio::MoviePort>,
     archive: Archive,
     sources: Vec<Source>,
     loose: HashMap<String, LooseEntry>,
@@ -285,6 +289,7 @@ impl Library {
         }
 
         let mut lib = Self {
+            movie_audio: None,
             archive: Archive::default(),
             sources: Vec::new(),
             loose,
@@ -517,6 +522,21 @@ impl Library {
         }
         let bytes = read_file_range(path, offset, 8).ok()?;
         Some((bytes.try_into().ok()?, len))
+    }
+
+    pub(crate) fn loose_sample(&self, normalized: &str) -> bool {
+        self.loose.contains_key(normalized)
+    }
+
+    /// Physical region for a streamed audio source, respecting loose overrides.
+    pub(crate) fn audio_region(&self, name: &str) -> Option<(PathBuf, u64, u64)> {
+        let key = normalize_logical_path(name)?;
+        if let Some(entry) = self.loose.get(&key) {
+            return Some((entry.path.clone(), 0, entry.size));
+        }
+        let loc = self.locate_in_archive(&key)?;
+        Some((self.sources.get(loc.source as usize)?.path.clone(),
+            loc.offset as u64, loc.len as u64))
     }
 
     /// True when a logical name resolves to a loose file or mounted MIX entry.

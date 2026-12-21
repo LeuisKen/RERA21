@@ -61,9 +61,10 @@ pub(super) fn sidebar_tab(tab: u8) -> u8 {
 
 /// Retained strip identities for sidebar tabs 0..3 (vehicle strip also holds air).
 /// Survivors keep relative order; new ids insert via [`CameoSortKey::inserts_before`].
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct CameoStripOrder {
     strips: [Vec<String>; 4],
+    #[serde(skip)]
     positions: [Vec<usize>; 4],
 }
 

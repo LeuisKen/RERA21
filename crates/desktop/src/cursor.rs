@@ -135,6 +135,11 @@ impl Pointer {
         })
     }
 
+    /// Small stationary attack-move glyph used on patrol legs.
+    pub(crate) fn waypoint_marker(&self) -> Option<&Image> {
+        self.frames.get(434)?.as_ref()
+    }
+
     pub fn draw(&mut self, c: &mut Canvas, (x, y): (i32, i32), icon: Icon, dt_ms: f64) {
         if self.icon != icon {
             self.icon = icon;

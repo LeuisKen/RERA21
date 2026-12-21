@@ -13,12 +13,20 @@ const EVENT_TYPE_MAX: u8 = 16;
 const EVENT_TYPE_COUNT: usize = (EVENT_TYPE_MAX as usize) + 1;
 
 /// Active radar alert held for suppression / display.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ActiveRadarEvent {
     pub event_type: u8,
     pub x: i32,
     pub y: i32,
     pub start_tick: u32,
+}
+
+impl ActiveRadarEvent {
+    pub(super) fn valid(&self) -> bool {
+        use rera21_match::battle::MAX_MAP_AXIS;
+        let cells = -MAX_MAP_AXIS..=MAX_MAP_AXIS;
+        self.event_type <= EVENT_TYPE_MAX && cells.contains(&self.x) && cells.contains(&self.y)
+    }
 }
 
 /// Marker ready to paint on the live radar plate.
@@ -89,6 +97,10 @@ impl RadarEventState {
     pub fn clear(&mut self) {
         self.events.clear();
         self.last_tick = 0;
+    }
+
+    pub(super) fn restore_events(&mut self, events: Vec<ActiveRadarEvent>) {
+        self.events = events;
     }
 
     pub fn active(&self) -> &[ActiveRadarEvent] {

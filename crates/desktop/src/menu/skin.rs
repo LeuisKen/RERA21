@@ -216,7 +216,7 @@ impl Skin {
         nav: RailNav,
     ) {
         let preview_pages = page == "setup" || page == "maps" || page == "campaign";
-        let warn_pages = matches!(page, "main" | "single" | "results");
+        let warn_pages = matches!(page, "main" | "single" | "results" | "options" | "load");
         let preview_hole = preview_pages && nav.preview_anim_frame.is_none();
 
         let sdtp_frame = if nav.sdtp_open { 1usize } else { 0usize };

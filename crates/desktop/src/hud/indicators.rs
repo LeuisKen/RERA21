@@ -187,6 +187,71 @@ pub(super) fn power_title(format: Option<&str>, power: &Power) -> String {
     format!("电力={}\n负载={}", power.output, power.drain)
 }
 
+/// The UI clock has no meaning in another process. Retain elapsed time
+/// within a power step or radar tick and rebase it onto the new clock.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub(super) struct SavedIndicators {
+    sample: Option<(i32, i32, i32, i32)>,
+    visible: [i32; 3],
+    target: [i32; 3],
+    step_age: Option<Duration>,
+    flash_age: Option<Duration>,
+    highlighted: bool,
+    requested: Option<bool>,
+    moving: bool,
+    frame: usize,
+    remaining: u8,
+    phase_ns: u32,
+}
+
+const COVER_QUANTUM_NS: u128 = COVER_TICK_MS * 1_000_000;
+
+impl SavedIndicators {
+    pub(super) fn capture(meter: &PowerMeter, radar: &RadarCover, now: Instant) -> Self {
+        let age = |start| now.saturating_duration_since(start);
+        let ns = radar.epoch.map_or(0, |start| age(start).as_nanos());
+        Self {
+            sample: meter.sample,
+            visible: meter.visible.0,
+            target: meter.target.0,
+            step_age: meter.last_step.map(|t| age(t).min(PIP_STEP)),
+            flash_age: meter.flash_start.map(age),
+            highlighted: meter.highlighted,
+            requested: radar.requested,
+            moving: radar.moving,
+            frame: radar.frame,
+            remaining: radar.next_tick.saturating_sub(ns / COVER_QUANTUM_NS) as u8,
+            phase_ns: (ns % COVER_QUANTUM_NS) as u32,
+        }
+    }
+
+    pub(super) fn valid(&self) -> bool {
+        self.visible.iter().chain(&self.target).all(|n| (0..=super::CANVAS_H).contains(n))
+            && u128::from(self.remaining) <= COVER_INTERVAL
+            && u128::from(self.phase_ns) < COVER_QUANTUM_NS
+    }
+
+    pub(super) fn restore(self, now: Instant) -> (PowerMeter, RadarCover) {
+        let rebase = |age| now.checked_sub(age);
+        let meter = PowerMeter {
+            sample: self.sample,
+            visible: Pips(self.visible),
+            target: Pips(self.target),
+            last_step: self.step_age.and_then(rebase),
+            flash_start: self.flash_age.and_then(rebase),
+            highlighted: self.highlighted,
+        };
+        let cover = RadarCover {
+            requested: self.requested,
+            moving: self.moving,
+            epoch: rebase(Duration::from_nanos(u64::from(self.phase_ns))),
+            next_tick: u128::from(self.remaining),
+            frame: self.frame,
+        };
+        (meter, cover)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -248,6 +313,31 @@ mod tests {
                 assert_eq!(cover.frame, 0);
                 assert!(!cover.transitioning());
             }
+        }
+    }
+
+    #[test]
+    fn loading_rebases_the_meter_and_moving_radar_on_a_new_clock() {
+        let t = Instant::now();
+        let mut meter = PowerMeter::default();
+        let mut cover = RadarCover::default();
+        let power = Power { output: 200, drain: 50 };
+        meter.update(&power, 600, 2, t);
+        cover.update(false, 33, t);
+        cover.update(true, 33, t);
+        let saved_at = t + Duration::from_millis(42);
+        let saved = SavedIndicators::capture(&meter, &cover, saved_at);
+        assert!(saved.valid());
+        let resumed_at = t + Duration::from_secs(1000);
+        let (mut resumed_meter, mut resumed_cover) = saved.restore(resumed_at);
+        for delta in [0, 7, 8, 21, 22, 23, 56, 155] {
+            let elapsed = Duration::from_millis(delta);
+            meter.update(&power, 600, 2, saved_at + elapsed);
+            cover.update(true, 33, saved_at + elapsed);
+            resumed_meter.update(&power, 600, 2, resumed_at + elapsed);
+            resumed_cover.update(true, 33, resumed_at + elapsed);
+            assert_eq!(resumed_meter.counts(), meter.counts());
+            assert_eq!(resumed_cover.frame, cover.frame);
         }
     }
 

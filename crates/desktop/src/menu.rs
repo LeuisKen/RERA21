@@ -1,14 +1,18 @@
 //! Native shell menu: 800×600 logical UI scaled 8:5 onto the 1280×960 canvas.
 
+pub(crate) mod dialogs;
 pub(crate) mod font;
 mod gallery;
+use crate::audio::Settings;
+use crate::game::saves::SaveInfo;
+use dialogs::{Channel, Pick, SHELL_BARS, SHELL_LIST, ShellAssets, Slots, Storage};
 pub(crate) mod loading;
 mod maps;
 mod movie;
 pub(crate) mod results;
 mod setup;
+pub(crate) use maps::{battlefield_label, load_csf};
 pub(crate) use setup::{FLAG_FILES, load_pcx};
-pub(crate) use maps::battlefield_label;
 mod skin;
 
 use crate::canvas::Canvas;
@@ -17,6 +21,8 @@ use crate::library::Library;
 use gallery::Gallery;
 use maps::Catalog;
 use movie::Movie;
+#[cfg(test)]
+pub(crate) use movie::Clip as MovieClip;
 use setup::Panel;
 use skin::{BTN_ROWS, RailNav, Skin};
 use std::time::Instant;
@@ -45,7 +51,7 @@ const PLATE_Y0: i32 = 157;
 const PLATE_Y1: i32 = 240;
 const PLATE_W: i32 = skin::PLATE_W;
 
-const MAX_SPEED: u32 = 8;
+const MAX_SPEED: u32 = 9;
 const YELLOW: [u8; 4] = [255, 214, 0, 255];
 
 /// Independent shell UI clock: 30 animation frames per second.
@@ -103,6 +109,14 @@ impl NavAnim {
     }
 }
 
+pub(crate) enum MenuAction {
+    List,
+    Load(String),
+    Sound,
+    Preview(Settings),
+    Persist,
+}
+
 /// Interactive lobby before a match starts.
 pub struct Menu {
     pub quit: bool,
@@ -113,6 +127,13 @@ pub struct Menu {
     movie: Movie,
     panel: Panel,
     maps: Catalog,
+    saves: Slots,
+    save_press: Option<Pick>,
+    sound: Settings,
+    sound_press: Option<Channel>,
+    control_art: ShellAssets,
+    pending_action: Option<MenuAction>,
+    error: Option<String>,
     gallery: Gallery,
     logic: Canvas,
     hover: (i32, i32),
@@ -138,6 +159,13 @@ impl Menu {
             movie: Movie::new(lib),
             panel: Panel::new(lib),
             maps: Catalog::new(lib, cfg),
+            saves: Slots::default(),
+            save_press: None,
+            sound: Settings::default(),
+            sound_press: None,
+            control_art: ShellAssets::load(lib),
+            pending_action: None,
+            error: None,
             gallery: Gallery::new(lib, &cfg.profile),
             logic: Canvas {
                 labels: Default::default(),
@@ -154,7 +182,30 @@ impl Menu {
         }
     }
 
-    /// Current shell page: `main` / `single` / `setup` / `maps` / `campaign` / `options` / `gallery` / `notice`.
+    pub(crate) fn take_action(&mut self) -> Option<MenuAction> {
+        self.pending_action.take()
+    }
+    pub(crate) fn load_slots(&mut self, rows: Result<Vec<SaveInfo>, String>) {
+        self.error = None;
+        let rows = rows.unwrap_or_else(|err| {
+            self.error = Some(err);
+            Vec::new()
+        });
+        self.saves.open(Storage::Load, rows, "", "");
+    }
+    pub(crate) fn show_error(&mut self, err: String) {
+        self.error = Some(err);
+    }
+    pub(crate) fn sound_settings(&mut self, sound: Settings) {
+        self.sound = sound;
+    }
+    fn request_load(&mut self) {
+        if let Some(id) = self.saves.id() {
+            self.pending_action = Some(MenuAction::Load(id.to_owned()));
+        }
+    }
+
+    /// Current shell page: `main` / `single` / `setup` / `maps` / `campaign` / `load` / `options` / `gallery` / `notice`.
     pub fn page(&self) -> &str {
         self.page
     }
@@ -199,12 +250,6 @@ impl Menu {
         let logic_hover = to_logic(hover.0, hover.1);
         self.hover = logic_hover;
         let pressed = self.press_row.is_some() && !self.transitioning();
-        let hint = if self.nav.show_labels {
-            hover_hint(self.page, logic_hover, cfg, &self.gallery)
-        } else {
-            String::new()
-        };
-
         std::mem::swap(&mut self.logic.labels, &mut c.labels);
         self.logic.labels.clear();
         clear_logic(&mut self.logic);
@@ -226,16 +271,34 @@ impl Menu {
             _ => {}
         }
 
-        let rows = rail_rows(self.page, cfg, &self.gallery);
+        let rows = rail_rows(
+            self.page,
+            cfg,
+            &self.gallery,
+            self.saves.can_run(),
+            &self.maps,
+        );
+        let hint = if self.nav.show_labels {
+            hover_hint(self.page, logic_hover, cfg, &rows, &self.maps)
+        } else {
+            String::new()
+        };
+
         let rail_nav = self.rail_nav(cfg);
         self.skin.rail(
             &mut self.logic,
             self.page,
-            page_title(self.page),
+            match self.page {
+                "load" => self
+                    .maps
+                    .caption("gui:loadmissionmenu", page_title(self.page)),
+                "options" => self.maps.caption("gui:optionsmenu", page_title(self.page)),
+                _ => page_title(self.page),
+            },
             &rows,
             logic_hover,
             pressed,
-            &hint,
+            self.error.as_deref().unwrap_or(&hint),
             rail_nav,
         );
 
@@ -259,7 +322,20 @@ impl Menu {
         }
 
         if self.page == "options" && self.nav.show_labels {
-            draw_options_body(&mut self.logic, cfg);
+            draw_options_body(
+                &mut self.logic,
+                cfg,
+                self.sound,
+                &self.control_art,
+                &self.maps,
+            );
+        }
+        if self.page == "load" && self.nav.show_labels {
+            self.saves.draw(
+                &mut self.logic,
+                SHELL_LIST,
+                [self.control_art.up.as_ref(), self.control_art.down.as_ref()],
+            );
         }
 
         if self.page == "notice" && self.nav.show_labels {
@@ -306,6 +382,61 @@ impl Menu {
                 self.press_rail = false;
             }
             return false;
+        }
+
+        if self.page == "options" {
+            if action == "down" {
+                self.sound_press = SHELL_BARS
+                    .iter()
+                    .find(|(_, rect)| dialogs::contains((lx, ly), *rect))
+                    .map(|(c, _)| *c);
+                if self.sound_press.is_some() {
+                    self.press_rail = false;
+                    self.press_row = None;
+                }
+            }
+            if let Some(channel) = self.sound_press {
+                if matches!(action, "move" | "down" | "up")
+                    && let Some((_, bar)) = SHELL_BARS.into_iter().find(|(c, _)| *c == channel)
+                    && channel.update(&mut self.sound, lx, bar)
+                {
+                    self.pending_action = Some(MenuAction::Preview(self.sound));
+                }
+                if action == "right" || action == "up" {
+                    self.sound_press = None;
+                }
+                return false;
+            }
+        }
+        if self.page == "load" {
+            if matches!(action, "move" | "up")
+                && let Some(dialogs::Pick::Thumb(anchor)) = self.save_press
+            {
+                self.saves.drag(anchor, ly, SHELL_LIST);
+                if action == "up" {
+                    self.save_press = None;
+                }
+                return false;
+            }
+            let target = self
+                .saves
+                .list
+                .hit((lx, ly), self.saves.count(), SHELL_LIST);
+            match action {
+                "down" => self.save_press = target,
+                "up" => {
+                    if let Some(pick) = self.save_press.take()
+                        && target == Some(pick)
+                    {
+                        self.error = None;
+                        if self.saves.pick(pick, SHELL_LIST, Some(Instant::now())) {
+                            self.request_load();
+                        }
+                    }
+                }
+                "right" => self.save_press = None,
+                _ => {}
+            }
         }
 
         match action {
@@ -379,6 +510,10 @@ impl Menu {
         if self.transitioning() || self.nav.load_ready {
             return false;
         }
+        if self.page == "load" && !matches!(key, "Escape" | "Enter" | "NumpadEnter") {
+            self.saves.key(key, SHELL_LIST);
+            return false;
+        }
         match key {
             "Escape" => {
                 self.panel.close();
@@ -407,7 +542,13 @@ impl Menu {
     }
 
     fn activate_row(&mut self, row: usize, cfg: &mut Config, lib: &Library) -> bool {
-        let rows = rail_rows(self.page, cfg, &self.gallery);
+        let rows = rail_rows(
+            self.page,
+            cfg,
+            &self.gallery,
+            self.saves.can_run(),
+            &self.maps,
+        );
         let Some((_, _, enabled)) = rows.iter().find(|(r, _, _)| *r == row).copied() else {
             return false;
         };
@@ -445,6 +586,10 @@ impl Menu {
                     self.set_page("campaign");
                     false
                 }
+                1 => {
+                    self.set_page("load");
+                    false
+                }
                 2 => {
                     // Skirmish lobby always reads the skirmish committed pick.
                     self.enter_setup(cfg);
@@ -457,6 +602,14 @@ impl Menu {
                 }
                 _ => false,
             },
+            "load" => {
+                if row == 0 {
+                    self.request_load();
+                } else if row == 8 {
+                    self.set_page("single");
+                }
+                false
+            }
             "notice" => match row {
                 8 => {
                     self.notice = "";
@@ -557,6 +710,10 @@ impl Menu {
 
     fn confirm_page(&mut self, cfg: &mut Config) -> bool {
         match self.page {
+            "load" => {
+                self.request_load();
+                false
+            }
             "setup" => self.try_start(cfg, false),
             "maps" => {
                 let _ = self.maps.commit(cfg);
@@ -598,6 +755,7 @@ impl Menu {
                 self.panel.close();
                 self.set_page("single");
             }
+            "load" => self.set_page("single"),
             "maps" => self.set_page("setup"),
             "campaign" => {
                 self.maps.leave_campaign_browse();
@@ -614,12 +772,20 @@ impl Menu {
         if self.transitioning() || self.nav.load_ready {
             return;
         }
+        self.error = None;
+        self.sound_press = None;
+        self.save_press = None;
+        self.pending_action = match page {
+            "single" => Some(MenuAction::List),
+            "options" => Some(MenuAction::Sound),
+            _ if self.page == "options" => Some(MenuAction::Persist),
+            _ => None,
+        };
         // Missing slide sheets → instant swap (safe fallback, non-blocking).
         if !self.skin.can_nav_anim() {
             self.apply_page(page);
             return;
         }
-        // TODO(compat): play GUI move-out sound when UI SFX assets are wired.
         self.begin_nav_out(page);
     }
 
@@ -729,6 +895,8 @@ impl Menu {
     }
 
     pub(crate) fn cancel_press(&mut self) {
+        self.save_press = None;
+        self.sound_press = None;
         self.press_row = None;
         self.press_rail = false;
         self.panel.drag = None;
@@ -768,7 +936,6 @@ impl Menu {
             NavPhase::Out => {
                 let pending = self.nav.pending.take().unwrap_or(self.page);
                 self.apply_page(pending);
-                // TODO(compat): play GUI move-in sound when UI SFX assets are wired.
                 self.nav.phase = NavPhase::In;
                 self.nav.phase_origin_ms = self.ui_now_ms();
                 // Open preview chrome only while expanding into a preview page.
@@ -869,7 +1036,7 @@ fn occupancy(page: &str) -> [bool; BTN_ROWS] {
         "single" => &[(0, "", true), (1, "", false), (2, "", true), (8, "", true)],
         "setup" => &[(1, "", true), (2, "", true), (8, "", true)],
         "maps" => &[(0, "", true), (1, "", false), (8, "", true)],
-        "campaign" => &[(0, "", true), (8, "", true)],
+        "campaign" | "load" => &[(0, "", true), (8, "", true)],
         "options" => &[
             (0, "", cfg_speed > 0),
             (1, "", cfg_speed < MAX_SPEED),
@@ -963,13 +1130,20 @@ fn page_title(page: &str) -> &'static str {
         "maps" => "自訂戰役",
         "campaign" => "新戰役",
         "options" => "選項",
+        "load" => "載入任務",
         "gallery" => "動畫及製作人員",
         "notice" => "暫不支援",
         _ => "",
     }
 }
 
-fn rail_rows(page: &str, cfg: &Config, gallery: &Gallery) -> Vec<(usize, &'static str, bool)> {
+fn rail_rows<'a>(
+    page: &str,
+    cfg: &Config,
+    gallery: &Gallery,
+    has_saves: bool,
+    maps: &'a Catalog,
+) -> Vec<(usize, &'a str, bool)> {
     match page {
         "main" => vec![
             (0, "單人遊戲", true),
@@ -982,8 +1156,11 @@ fn rail_rows(page: &str, cfg: &Config, gallery: &Gallery) -> Vec<(usize, &'stati
         ],
         "single" => vec![
             (0, "新戰役", true),
-            // No save system yet — stay disabled rather than faking a load.
-            (1, "載入已儲存遊戲", false),
+            (
+                1,
+                maps.caption("gui:loadsavedgame", "載入儲存遊戲"),
+                has_saves,
+            ),
             (2, "遭遇戰", true),
             (8, "主選單", true),
         ],
@@ -998,6 +1175,10 @@ fn rail_rows(page: &str, cfg: &Config, gallery: &Gallery) -> Vec<(usize, &'stati
             (8, "取消", true),
         ],
         "campaign" => vec![(0, "開始遊戲", true), (8, "上一頁", true)],
+        "load" => vec![
+            (0, maps.caption("gui:load", "載入"), has_saves),
+            (8, maps.caption("gui:back", "上一頁"), true),
+        ],
         "options" => vec![
             (0, "減慢速度", cfg.speed > 0),
             (1, "加快速度", cfg.speed < MAX_SPEED),
@@ -1009,10 +1190,32 @@ fn rail_rows(page: &str, cfg: &Config, gallery: &Gallery) -> Vec<(usize, &'stati
     }
 }
 
-fn hover_hint(page: &str, hover: (i32, i32), cfg: &Config, gallery: &Gallery) -> String {
+fn hover_hint(
+    page: &str,
+    hover: (i32, i32),
+    cfg: &Config,
+    rows: &[(usize, &str, bool)],
+    maps: &Catalog,
+) -> String {
     let Some(row) = rail_row_at(hover.0, hover.1) else {
         return if page == "options" {
-            format!("遊戲速度：{}", cfg.speed)
+            if let Some((ch, _)) = SHELL_BARS
+                .into_iter()
+                .find(|(_, rect)| dialogs::contains(hover, *rect))
+            {
+                match ch {
+                    Channel::Music => maps.caption("stt:mainoptslidermusic", "調整音樂音量大小。"),
+                    Channel::Effects => {
+                        maps.caption("stt:mainoptslidersound", "調整音效音量大小。")
+                    }
+                    Channel::Voice => maps.caption("stt:mainoptslidervoice", "調整語音音量大小。"),
+                }
+                .into()
+            } else {
+                format!("遊戲速度：{}", cfg.speed)
+            }
+        } else if page == "load" && dialogs::contains(hover, SHELL_LIST) {
+            maps.caption("stt:loadlist", "列出可供載入的遊戲。").into()
         } else if page == "notice" {
             "此功能暫不支援，可返回主選單".into()
         } else if page == "gallery" {
@@ -1021,12 +1224,13 @@ fn hover_hint(page: &str, hover: (i32, i32), cfg: &Config, gallery: &Gallery) ->
             String::new()
         };
     };
-    let rows = rail_rows(page, cfg, gallery);
     let Some((_, label, enabled)) = rows.iter().find(|(r, _, _)| *r == row) else {
         return String::new();
     };
     if !enabled {
-        return if page == "gallery" {
+        return if page == "single" || page == "load" {
+            "尚無儲存遊戲".into()
+        } else if page == "gallery" {
             format!("{label}（缺少資源）")
         } else {
             format!("{label}（暫不支援）")
@@ -1040,6 +1244,15 @@ fn hover_hint(page: &str, hover: (i32, i32), cfg: &Config, gallery: &Gallery) ->
         ("main", 4) => "調整遊戲速度等選項".into(),
         ("main", 8) => "結束並關閉遊戲".into(),
         ("single", 0) => "瀏覽戰役任務列表".into(),
+        ("single", 1) => maps
+            .caption("stt:singlebuttonloadsavedgame", "載入之前儲存的遊戲。")
+            .into(),
+        ("load", 0) => maps
+            .caption("stt:loadbuttonload", "載入選定的已儲存遊戲。")
+            .into(),
+        ("load", 8) => maps
+            .caption("stt:loadbuttonback", "回到前一個選單。")
+            .into(),
         ("single", 2) => "進入遭遇戰設定".into(),
         ("single", 8) => "返回主選單".into(),
         ("setup", 1) => "使用目前地圖開始戰鬥".into(),
@@ -1108,7 +1321,69 @@ fn draw_notice_body(c: &mut Canvas, message: &str) {
     );
 }
 
-fn draw_options_body(c: &mut Canvas, cfg: &Config) {
+pub(crate) fn confirmation_background(lib: &Library) -> crate::canvas::Image {
+    let mut c = Canvas {
+        labels: Default::default(),
+        w: 800,
+        h: 600,
+        pixels: vec![0; 800 * 600 * 4],
+    };
+    c.clear([0, 0, 0, 255]);
+    let mut skin = Skin::new(lib);
+    skin.base(&mut c, "main");
+    skin.rail(
+        &mut c,
+        "main",
+        "",
+        &[],
+        (-1, -1),
+        false,
+        "",
+        RailNav {
+            slot_frames: Some([16; BTN_ROWS]),
+            ..RailNav::default()
+        },
+    );
+    crate::canvas::Image::new(800, 600, c.pixels)
+}
+
+fn draw_options_body(
+    c: &mut Canvas,
+    cfg: &Config,
+    sound: Settings,
+    g: &ShellAssets,
+    maps: &Catalog,
+) {
+    font::label(
+        c,
+        maps.caption("gui:audiooptions", "Audio Options"),
+        30,
+        416,
+        420,
+        16,
+        false,
+        dialogs::INK,
+    );
+    for (channel, bar) in SHELL_BARS {
+        let (k, title) = channel.label();
+        font::label(
+            c,
+            maps.caption(k, title),
+            bar.0,
+            448,
+            bar.2 + 50,
+            16,
+            true,
+            dialogs::INK,
+        );
+        dialogs::slider(
+            c,
+            bar,
+            channel.position(sound),
+            g.grip.as_ref(),
+            g.counter.as_ref(),
+        );
+    }
     font::label(
         c,
         &format!("遊戲速度：{}", cfg.speed),
@@ -1121,7 +1396,7 @@ fn draw_options_body(c: &mut Canvas, cfg: &Config) {
     );
     font::label(
         c,
-        "使用右側按鈕或上下方向鍵調整（0–8）",
+        "使用右側按鈕或上下方向鍵調整（0–9）",
         40,
         160,
         560,
@@ -1768,7 +2043,10 @@ mod tests {
         let hidden_at = now - Duration::from_secs(60);
         menu.ui_origin = hidden_at - Duration::from_millis(33);
         menu.resume_after_hide(hidden_at, now);
-        assert_eq!(now.duration_since(menu.ui_origin), Duration::from_millis(33));
+        assert_eq!(
+            now.duration_since(menu.ui_origin),
+            Duration::from_millis(33)
+        );
 
         let (x, y) = phys_of_logic(RAIL_X0 + 8, RAIL_LAST_CENTER_Y);
         menu.pointer("down", x, y, &mut cfg, &lib);
@@ -2089,14 +2367,7 @@ mod tests {
         write_bytes(&root.join("multimd.mix"), &td_mix(&[("m.ini", b"M")]));
         // Synthetic CSF only — profile reuse of maps::load_csf.
         let mut csf = Vec::new();
-        for v in [
-            i32::from_le_bytes(*b"CSF "),
-            3,
-            1,
-            1,
-            0,
-            0,
-        ] {
+        for v in [i32::from_le_bytes(*b"CSF "), 3, 1, 1, 0, 0] {
             csf.extend_from_slice(&v.to_le_bytes());
         }
         csf.extend_from_slice(&i32::from_le_bytes(*b"LABL").to_le_bytes());
@@ -2140,5 +2411,57 @@ mod tests {
         assert_eq!(menu.page(), "gallery");
 
         let _ = fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn shell_load_reads_available_slots_and_submits_the_selected_record() {
+        let root = temp_root("saves");
+        let lib = open_yuri_lib(&root);
+        let mut cfg = base_cfg(&root);
+        let mut menu = Menu::new(&lib, &cfg);
+        click_rail(&mut menu, &mut cfg, &lib, 0);
+        assert!(matches!(menu.take_action(), Some(MenuAction::List)));
+        menu.load_slots(Ok((0..3)
+            .map(|i| SaveInfo {
+                id: format!("slot{i}"),
+                name: format!("Mission {i}"),
+                timestamp: 1_700_000_000 + i,
+                map: "demo".into(),
+                campaign: false,
+                tick: 12,
+            })
+            .collect()));
+        click_rail(&mut menu, &mut cfg, &lib, 1);
+        assert_eq!(menu.page(), "load");
+        click_logic(&mut menu, &mut cfg, &lib, 222, 159);
+        assert!(menu.take_action().is_none());
+        click_rail(&mut menu, &mut cfg, &lib, 0);
+        assert!(matches!(menu.take_action(),Some(MenuAction::Load(id)) if id=="slot1"));
+        menu.key("Escape", &mut cfg);
+        assert_eq!(menu.page(), "single");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn shell_sliders_use_menu_coordinates_and_share_game_audio_settings() {
+        let root = temp_root("audio");
+        let lib = open_yuri_lib(&root);
+        let mut cfg = base_cfg(&root);
+        let mut menu = Menu::new(&lib, &cfg);
+        click_rail(&mut menu, &mut cfg, &lib, 4);
+        assert!(matches!(menu.take_action(), Some(MenuAction::Sound)));
+        let mut settings = Settings::default();
+        menu.sound_settings(settings);
+        for (i, x) in [123, 267, 414].into_iter().enumerate() {
+            click_logic(&mut menu, &mut cfg, &lib, x, 480);
+            match i {
+                0 => settings.music = 0,
+                1 => settings.effects = 0,
+                _ => settings.voice = 0,
+            }
+            assert!(matches!(menu.take_action(),Some(MenuAction::Preview(s)) if s==settings))
+        }
+        menu.key("Escape", &mut cfg);
+        assert!(matches!(menu.take_action(), Some(MenuAction::Persist)));
+        let _ = fs::remove_dir_all(root);
     }
 }

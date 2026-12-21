@@ -1414,6 +1414,47 @@ impl Battle {
         self.tick
     }
 
+    /// Non-cryptographic synchronization check for a local save. The roster
+    /// has stable id order. Read a full period of buffered words from a copy
+    /// to cover the random stream without changing the next combat draw.
+    pub fn save_stamp(&self) -> u64 {
+        let mut result = 14_695_981_039_346_656_037u64;
+        let mut mix = |word: u32| {
+            result = (result ^ u64::from(word)).wrapping_mul(1_099_511_628_211);
+        };
+        mix(self.tick);
+        mix(self.credits());
+        let mut rng = self.scenario_rng.clone();
+        for _ in 0..250 {
+            mix(rng.next_u32());
+        }
+        for (u, a) in self.units.iter().zip(&self.agents) {
+            mix(u.id);
+            mix((u32::from(u.side) << 8) | u32::from(u.kind));
+            mix(u.x as u32);
+            mix(u.y as u32);
+            mix(u.hp as u32);
+            mix((u32::from(a.move_cooldown) << 16) | u32::from(a.cooldown));
+            let words = match a.order {
+                Order::Idle => [0, 0, 0],
+                Order::Unfold { side, facing, scripted } => [
+                    1,
+                    (u32::from(side) << 8) | u32::from(facing),
+                    u32::from(scripted),
+                ],
+                Order::Move { x, y } => [2, x as u32, y as u32],
+                Order::AttackGround { x, y } => [3, x as u32, y as u32],
+                Order::Attack { target } => [4, target, 0],
+                Order::Repair { target } => [5, target, 0],
+                Order::Guard { target } => [6, target, 0],
+            };
+            for word in words {
+                mix(word);
+            }
+        }
+        result
+    }
+
     /// Issue a move for living player mobile units. Enemy IDs and bases ignored.
     pub fn move_to(&mut self, ids: &[u32], x: i32, y: i32) {
         self.move_mobile_group(ids, x, y, None);

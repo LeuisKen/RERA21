@@ -223,6 +223,7 @@ enum ScriptKind {
         alt: bool,
     },
     Key(String),
+    Text(String),
     HeldKey(String, bool),
     Wheel(bool),
     Resize(PhysicalSize<u32>),
@@ -425,6 +426,7 @@ impl App {
                     }
                 }
                 ScriptKind::Wheel(up) => self.game.wheel(up),
+                ScriptKind::Text(value) => { self.game.save_text(&value); }
                 ScriptKind::Key(key) => {
                     self.game.key(&key);
                 }
@@ -744,6 +746,21 @@ impl App {
         if !self.live_input() {
             return;
         }
+        if event.state == ElementState::Pressed && self.game.wants_save_text() {
+            if self.modifiers.super_key() {
+                if matches!(event.physical_key, PhysicalKey::Code(winit::keyboard::KeyCode::KeyA)) {
+                    self.game.select_save_text();
+                }
+                return;
+            }
+            if !self.modifiers.control_key()
+                && let Some(text) = event.text.as_deref()
+                && text.chars().any(|ch| !ch.is_control())
+            {
+                self.game.save_text(text);
+                return;
+            }
+        }
         if event.repeat {return;}
         let PhysicalKey::Code(code)=event.physical_key else {return};
         let down=event.state==ElementState::Pressed;
@@ -868,6 +885,7 @@ impl ApplicationHandler for App {
             return;
         }
 
+        let editing = self.game.wants_save_text();
         if !matches!(event, WindowEvent::RedrawRequested) {
             self.game.discard_prepared_view();
         }
@@ -913,6 +931,9 @@ impl ApplicationHandler for App {
             WindowEvent::MouseWheel { delta, .. } => {
                 self.on_wheel(delta);
             }
+            WindowEvent::Ime(winit::event::Ime::Commit(text)) if editing && self.live_input() => {
+                self.game.save_text(&text);
+            }
             WindowEvent::KeyboardInput { event, .. } => {
                 self.on_key(event);
             }
@@ -927,6 +948,16 @@ impl ApplicationHandler for App {
                 }
             }
             _ => {}
+        }
+        let edit_now = self.game.wants_save_text();
+        if edit_now != editing && let Some(window) = &self.window {
+            window.set_ime_allowed(edit_now);
+            if edit_now && let Some((x, y, w, h)) = crate::present::fit(self.surface_w, self.surface_h) {
+                window.set_ime_cursor_area(
+                    winit::dpi::PhysicalPosition::new((x + 363 * w / 1280) as i32, (y + 592 * h / 960) as i32),
+                    PhysicalSize::new(396 * w / 1280, 26 * h / 960),
+                );
+            }
         }
     }
 
@@ -1212,6 +1243,11 @@ fn parse_script_line(line: &str) -> Result<ScriptEvent, String> {
                 return Err("expected one key".into());
             }
             Ok(ScriptEvent { frame, kind: ScriptKind::HeldKey(key.to_owned(), action == "hold") })
+        }
+        "text" => {
+            let value = line[frame_tok.len()..].trim_start()[action.len()..].trim();
+            if value.is_empty() { return Err("text requires a value".into()); }
+            Ok(ScriptEvent { frame, kind: ScriptKind::Text(value.to_owned()) })
         }
         "key" => {
             let key = parts

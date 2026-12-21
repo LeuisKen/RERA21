@@ -76,6 +76,7 @@ impl Game {
             self.pointer_icon = Default::default();
             self.body_hit = None;
             self.key_pan = (0, 0);
+            self.audio.screen("score");
             self.results = Some(Results::new(&self.lib, &self.cfg, &self.hud, elapsed, &rows));
         }
         if let Some(results) = &mut self.results {

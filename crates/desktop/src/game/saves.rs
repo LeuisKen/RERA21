@@ -1,0 +1,486 @@
+//! Native local saves. Persist reproducible inputs and player view, never a
+//! filtered world snapshot or pointers into a live session. Build and validate
+//! an independent session before handing it to the normal battle startup path.
+mod journal;
+mod storage;
+
+use super::{
+    BattleResponse, BattleSession, Canvas, Config, Decor, Game, Library, LoadingScreen, MatchTime,
+    Motion, Parts, Request, Setup, startup,
+};
+use crate::config::{max_faction_for_profile, seat_country_valid};
+use crate::scenario::LoadedScenario;
+use journal::Journal;
+use rera21_match::battle::{MAX_MAP_AXIS, PlannedOrder};
+use serde::{Deserialize, Serialize};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicU8, Ordering},
+};
+use std::thread::JoinHandle;
+use std::time::{SystemTime, UNIX_EPOCH};
+use storage::{Source, Store};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SaveInfo {
+    pub id: String,
+    pub name: String,
+    pub map: String,
+    pub timestamp: u64,
+    pub campaign: bool,
+    pub tick: u32,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Header {
+    name: String,
+    time_ms: u64,
+    map: String,
+    profile: String,
+    faction: u8,
+    campaign: bool,
+    setup: Setup,
+    tick: u32,
+    speed: u32,
+    assets: u32,
+}
+
+impl Header {
+    fn info(&self, id: &str) -> SaveInfo {
+        SaveInfo {
+            id: id.to_owned(),
+            name: self.name.clone(),
+            map: self.map.clone(),
+            timestamp: self.time_ms / 1000,
+            campaign: self.campaign,
+            tick: self.tick,
+        }
+    }
+
+    fn validate(&self, profile: &str) -> Result<(), String> {
+        if self.name.trim().is_empty()
+            || self.name.chars().any(char::is_control)
+            || self.name.chars().count() > 128
+        {
+            return Err("请输入有效的存档名称。".into());
+        }
+        if self.profile != profile || self.faction > max_faction_for_profile(profile) {
+            return Err("存档与当前游戏版本不符。".into());
+        }
+        if self.map.trim().is_empty()
+            || self.map.len() > 2048
+            || self
+                .map
+                .split(['/', '\\'])
+                .any(|s| matches!(s, "." | ".." | ""))
+            || self.map.chars().any(char::is_control)
+            || self.speed > 9
+            // Even a map entirely occupied by infantry has finite subcells.
+            || self.setup.unit_count > 5 * (MAX_MAP_AXIS as u32).pow(2)
+            || self.setup.rows.iter().any(|seat| {
+                seat.cpu > 3
+                    || seat.start > 8
+                    || seat.color > 8
+                    || seat.team > 4
+                    || !seat_country_valid(profile, seat.country)
+            })
+        {
+            return Err("存档中的场景设置无效。".into());
+        }
+        Ok(())
+    }
+
+    fn config(&self, host: &Config) -> Config {
+        // Assets and automation options are always taken from the live host.
+        Config {
+            map: self.map.clone(),
+            faction: self.faction,
+            campaign: self.campaign,
+            setup: self.setup.clone(),
+            speed: self.speed,
+            ..host.clone()
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct View {
+    elapsed: u64,
+    paused: bool,
+    camera: (i32, i32),
+    bookmarks: [Option<(i32, i32)>; 4],
+    follow: Option<u32>,
+    groups: [Vec<u32>; 10],
+    selected: Vec<u32>,
+    inspected: Option<u32>,
+    lines: Option<super::target_lines::SavedLines>,
+    sidebar: crate::hud::SavedSidebar,
+    lobby_countries: Option<[u8; 8]>,
+    lobby_faction: Option<u8>,
+    lobby_seed: Option<u32>,
+}
+
+impl View {
+    fn valid(&self, profile: &str) -> bool {
+        self.lobby_faction
+            .is_none_or(|id| id <= max_faction_for_profile(profile))
+            && self.lobby_countries.is_none_or(|countries| {
+                countries
+                    .into_iter()
+                    .all(|id| seat_country_valid(profile, id))
+            })
+            && self.elapsed / 60 <= u64::from(u32::MAX)
+            && self.sidebar.valid()
+    }
+}
+
+// On save borrow the two large fields. Only deserialization allocates new copies.
+#[derive(Serialize, Deserialize)]
+struct Body<M = Motion, J = Journal> {
+    stamp: u64,
+    state_crc: u32,
+    view: View,
+    motion: M,
+    journal: J,
+}
+
+fn asset_crc(lib: &Library, cfg: &Config) -> Result<u32, String> {
+    let mut crc = crc32fast::Hasher::new();
+    for name in std::iter::once(cfg.map.trim())
+        .chain(lib.rules_ini_names().iter().copied())
+        .chain(lib.art_ini_names().iter().copied())
+    {
+        let data = if lib.has(name) {
+            lib.read(name)?
+        } else {
+            Vec::new()
+        };
+        crc.update(name.as_bytes());
+        crc.update(&(data.len() as u64).to_le_bytes());
+        crc.update(&data);
+    }
+    Ok(crc.finalize())
+}
+
+fn state_crc(state: &BattleResponse) -> Result<u32, String> {
+    serde_json::to_vec(state)
+        .map(|bytes| crc32fast::hash(&bytes))
+        .map_err(|e| e.to_string())
+}
+
+#[derive(Default)]
+pub(super) struct Saves {
+    journal: Journal,
+    assets: Option<u32>,
+    load: Option<Box<Pending>>,
+}
+
+#[derive(Default)]
+struct Progress {
+    percent: AtomicU8,
+    cancelled: AtomicBool,
+}
+
+struct Pending {
+    progress: Arc<Progress>,
+    worker: Option<JoinHandle<Result<Box<Restored>, String>>>,
+    screen: LoadingScreen,
+    shown: bool,
+    ready: Option<Box<Restored>>,
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.progress.cancelled.store(true, Ordering::Relaxed);
+    }
+}
+
+// No graphics-bound resources cross the thread boundary. Only data from the
+// host's own library is interpreted as a scenario, never embedded asset paths.
+struct Restored {
+    cfg: Config,
+    lib: Library,
+    scenario: LoadedScenario,
+    decor: Decor,
+    body: Body,
+}
+
+impl Saves {
+    pub(super) fn new(lib: &Library, cfg: &Config) -> Self {
+        Self {
+            assets: asset_crc(lib, cfg).ok(),
+            ..Self::default()
+        }
+    }
+
+    #[inline]
+    pub(super) fn record(
+        &mut self,
+        tick: u32,
+        input: &Request,
+        campaign: bool,
+        session: &BattleSession,
+    ) {
+        self.journal.record(tick, input, campaign, session);
+    }
+
+    #[inline]
+    pub(super) fn checkpoint(&mut self, from: u32, to: u32, session: &BattleSession) {
+        self.journal.checkpoint(from, to, session);
+    }
+
+    pub(super) fn record_plan(&mut self, tick: u32, steps: &[PlannedOrder]) {
+        self.journal.plan(tick, steps);
+    }
+
+    pub(super) fn record_cheer(&mut self, tick: u32) {
+        self.journal.cheer(tick);
+    }
+
+    pub(super) fn progress(&self) -> Option<u8> {
+        self.load
+            .as_ref()
+            .map(|p| p.progress.percent.load(Ordering::Relaxed))
+    }
+
+    pub(super) fn loading(&self) -> bool {
+        self.load.is_some()
+    }
+
+    pub(super) fn cancel_load(&self) {
+        if let Some(p) = &self.load {
+            p.progress.cancelled.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+fn rebuild(source: Source, cfg: Config, progress: &Progress) -> Result<Box<Restored>, String> {
+    let update = |value| {
+        if progress.cancelled.load(Ordering::Relaxed) {
+            return Err(String::from("已取消读取存档。"));
+        }
+        progress.percent.store(value, Ordering::Relaxed);
+        Ok(())
+    };
+    update(2)?;
+    let (header, mut body) = source.decode()?;
+    update(8)?;
+    let mut lib = Library::open(&cfg.roots, &cfg.profile)?;
+    startup::mount_side(&mut lib, cfg.faction)?;
+    if asset_crc(&lib, &cfg)? != header.assets {
+        return Err("地图或游戏规则已改变，无法恢复此存档。".into());
+    }
+    update(16)?;
+    let (land, mut session, _, map, rules, facings) = startup::load_scenario(&lib, &cfg)?;
+    let mut decor = startup::load_decor(&lib, &cfg, &land, &map);
+    update(24)?;
+    let state = journal::restore(&mut body, header.tick, &mut session, &mut decor, |tick| {
+        let ratio = u64::from(tick) * 70 / u64::from(header.tick.max(1));
+        update(24 + ratio as u8)
+    })?;
+    update(95)?;
+    Ok(Box::new(Restored {
+        cfg,
+        lib,
+        scenario: (land, session, state, map, rules, facings),
+        decor,
+        body,
+    }))
+}
+
+impl Game {
+    pub(crate) fn list_saves(&self) -> Result<Vec<SaveInfo>, String> {
+        Store::open(&self.cfg.profile)?.list()
+    }
+
+    pub(crate) fn delete_save(&self, id: &str) -> Result<(), String> {
+        if self.is_loading() {
+            return Err("正在读取存档。".into());
+        }
+        Store::open(&self.cfg.profile)?.delete(id)
+    }
+
+    pub(crate) fn save_game(&mut self, name: &str, replace: Option<&str>) -> Result<(), String> {
+        self.save_to(&Store::open(&self.cfg.profile)?, name, replace)
+    }
+
+    fn save_to(&mut self, store: &Store, name: &str, replace: Option<&str>) -> Result<(), String> {
+        if self.is_loading()
+            || self.closing_skirmish()
+            || !matches!(self.state, Some(BattleResponse::State { winner: None, .. }))
+        {
+            return Err("当前战局无法保存。".into());
+        }
+        let session = self.session.as_ref().ok_or("没有进行中的战局。")?;
+        let header = Header {
+            name: name.trim().to_owned(),
+            time_ms: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64,
+            map: self.cfg.map.clone(),
+            profile: self.cfg.profile.clone(),
+            faction: self.cfg.faction,
+            campaign: self.cfg.campaign,
+            setup: self.cfg.setup.clone(),
+            tick: self.tick(),
+            speed: self.clock.speed(),
+            assets: self.saves.assets.ok_or("无法确认本局所用的地图和规则。")?,
+        };
+        let view = View {
+            elapsed: self.match_time.saved_quanta(self.hud.ui_now()),
+            paused: if self.hud.menu {
+                self.pause_held
+            } else {
+                self.hud.paused
+            },
+            camera: self.cam,
+            bookmarks: self.nav.views,
+            follow: self.nav.follow,
+            groups: self.input.groups.clone(),
+            selected: self.input.selected.clone(),
+            inspected: self.input.inspected,
+            lines: self.target_lines.saved(header.tick),
+            sidebar: self.hud.saved_sidebar(),
+            lobby_countries: self.lobby_countries,
+            lobby_faction: self.lobby_faction,
+            lobby_seed: self.lobby_seed.flatten(),
+        };
+        let body = Body {
+            stamp: session.save_stamp().ok_or("战局尚未开始。")?,
+            state_crc: state_crc(&session.saved_state())?,
+            view,
+            motion: &self.motion,
+            journal: &self.saves.journal,
+        };
+        store.write(&header, &body, replace)?;
+        Ok(())
+    }
+
+    pub(crate) fn load_game(&mut self, id: &str) -> Result<(), String> {
+        if self.is_loading() {
+            return Err("已经在读取存档。".into());
+        }
+        let source = Store::open(&self.cfg.profile)?.read(id)?;
+        self.start_restore(source)
+    }
+
+    fn start_restore(&mut self, source: Source) -> Result<(), String> {
+        let cfg = source.header.config(&self.cfg);
+        let screen = LoadingScreen::from_save(&self.lib, &cfg);
+        let progress = Arc::new(Progress::default());
+        let worker_progress = Arc::clone(&progress);
+        let worker = std::thread::Builder::new()
+            .name("restore".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || rebuild(source, cfg, &worker_progress))
+            .map_err(|e| e.to_string())?;
+        self.saves.load = Some(Box::new(Pending {
+            screen,
+            progress,
+            worker: Some(worker),
+            ready: None,
+            shown: false,
+        }));
+        self.leave_canvas();
+        self.sync_match_time();
+        Ok(())
+    }
+
+    pub(super) fn frame_save_load(&mut self, canvas: &mut Canvas) {
+        let Some(pending) = self.saves.load.as_mut() else {
+            return;
+        };
+        let cancelled = pending.progress.cancelled.load(Ordering::Relaxed);
+        if let Some(ready) = pending.ready.take() {
+            self.saves.load = None;
+            if !cancelled {
+                self.accept_restored(*ready);
+            }
+            return;
+        }
+        pending
+            .screen
+            .draw(canvas, pending.progress.percent.load(Ordering::Relaxed));
+        let Some(worker) = pending.worker.as_ref() else {
+            return;
+        };
+        // Frame-indexed captures need a stable loading boundary. Interactive
+        // windows must keep pumping their event loop while the worker runs.
+        if !pending.shown || (!self.cfg.offscreen && !worker.is_finished()) {
+            pending.shown = true;
+            return;
+        }
+        let result = pending
+            .worker
+            .take()
+            .unwrap()
+            .join()
+            .unwrap_or_else(|_| Err("读取存档失败。".into()));
+        if cancelled {
+            self.saves.load = None;
+            return;
+        }
+        match result {
+            Ok(ready) => {
+                pending.ready = Some(ready);
+                pending.progress.percent.store(100, Ordering::Relaxed);
+                pending.screen.draw(canvas, 100);
+            }
+            Err(err) => {
+                self.saves.load = None;
+                self.show_load_error(err);
+            }
+        }
+    }
+
+    fn accept_restored(&mut self, mut restored: Restored) {
+        restored.lib.movie_audio = self.lib.movie_audio.clone();
+        let Restored {
+            cfg,
+            lib,
+            scenario: (land, session, state, map, rules, facings),
+            decor,
+            body,
+        } = restored;
+        let bundle =
+            startup::load_art_hud(&lib, &cfg, &land, &state, &session, &map, rules, facings);
+        let ui_now = self.hud.ui_now();
+        self.lib = lib;
+        self.cfg = cfg;
+        self.results = None;
+        self.deliver_parts(Parts {
+            home: None,
+            land,
+            session,
+            state,
+            decor,
+            art: bundle.art,
+            fog: bundle.fog,
+            motion: body.motion,
+            input: bundle.input,
+            hud: bundle.hud,
+            bar: bundle.bar,
+        });
+        let view = body.view;
+        self.saves.journal = body.journal;
+        self.lobby_countries = view.lobby_countries;
+        self.lobby_faction = view.lobby_faction;
+        self.lobby_seed = (!self.cfg.campaign).then_some(view.lobby_seed);
+        self.nav.views = view.bookmarks;
+        self.nav.follow = view.follow;
+        if let Some(lines) = view.lines {
+            self.target_lines = lines.into_lines();
+        }
+        self.input.groups = view.groups;
+        self.input.selected = view.selected;
+        self.input.inspected = view.inspected;
+        if let Some(BattleResponse::State { units, cargo, .. }) = &self.state {
+            self.input.sync_live_selection(units, cargo.as_deref());
+        }
+        self.set_camera(view.camera);
+        self.hud.paused = view.paused;
+        self.hud.restore_sidebar(view.sidebar, ui_now);
+        self.match_time = MatchTime::restored(view.elapsed);
+    }
+}

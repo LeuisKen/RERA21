@@ -51,6 +51,7 @@ pub(crate) enum Command {
     VeterancyNav,
     HealthNav,
     PlanningMode,
+    MergeWaypoint,
     SidebarDown,
     SidebarUp,
     Delete,
@@ -84,6 +85,7 @@ catalog!(
     PageUser,
     ScatterObject,
     PlanningMode,
+    MergeWaypoint,
     SidebarDown,
     SidebarUp,
     Delete,
@@ -576,6 +578,18 @@ mod tests {
             assert!(seen.insert(cmd.name()));
             assert_eq!(Command::parse(&cmd.name()), Some(cmd));
         }
+    }
+
+    #[test]
+    fn merge_waypoint_has_no_default_but_round_trips_as_an_assigned_command() {
+        let mut b = Bindings::compile(None);
+        let key = Chord::script("Ctrl+KeyJ").unwrap();
+        assert!(b.keys.iter().all(|&entry| entry != Some(Command::MergeWaypoint)));
+        b.assign(Command::MergeWaypoint, Some(key));
+        let ini = Ini::parse(b.diff(&Bindings::compile(None)).as_bytes()).unwrap();
+        let mut loaded = Bindings::compile(None);
+        loaded.overlay(&ini);
+        assert_eq!(loaded.lookup(key), Some((Command::MergeWaypoint, false)));
     }
 
     #[test]

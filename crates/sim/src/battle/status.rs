@@ -285,6 +285,11 @@ impl Battle {
         self.ivan_ticks_left(id).is_some()
     }
 
+    /// Visible targets in stable id order. Does not expose hidden enemy charges.
+    pub fn detected_ivan_targets(&self) -> impl Iterator<Item = u32> + '_ {
+        self.control.status.ivan.iter().filter(|e| e.visible_to_player).map(|e|e.target)
+    }
+
     /// The overlay and the local disarm cursor share the last detection pass.
     pub fn visible_ivan_ticks(&self, id: u32) -> Option<u32> {
         let charges = &self.control.status.ivan;
