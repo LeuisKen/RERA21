@@ -1,7 +1,9 @@
 //! Unit/building artwork: SHP frames and VXL+HVA isometric soft-raster.
 
 mod building;
+pub(crate) use building::depth::Profile as StructureDepth;
 mod effects;
+pub(crate) use effects::hidden::Cover;
 mod flight;
 mod house_ramp;
 mod infantry_fire;
@@ -362,6 +364,7 @@ pub struct Art {
     shapes: RefCell<HashMap<String, (i32, i32, i32)>>,
     /// Building overlay / buildup metadata (independent of sprite RGBA cache).
     building_plans: RefCell<building::BuildingPlanCache>,
+    pub(crate) animation_speed: u32,
     building_relief: Option<rera21_assets::shp::Frame>,
     pub(super) cache: HashMap<String, CachedSprite>,
     order: VecDeque<String>,
@@ -399,6 +402,7 @@ impl Art {
             types: HashMap::new(),
             shapes: RefCell::new(HashMap::new()),
             building_plans: RefCell::new(HashMap::new()),
+            animation_speed: 3,
             building_relief: None,
             cache: HashMap::new(),
             order: VecDeque::new(),
@@ -453,6 +457,7 @@ impl Art {
             types: HashMap::new(),
             shapes: RefCell::new(HashMap::new()),
             building_plans: RefCell::new(HashMap::new()),
+            animation_speed: 3,
             building_relief: lib.read("buildngz.sha").ok()
                 .and_then(|data| Shp::parse(&data).ok()?.frame(0).ok()),
             cache: HashMap::new(),
@@ -2607,6 +2612,11 @@ fn resolve_art_section(art: &Ini, rules_name: &str, type_id: &str) -> String {
             break;
         }
     }
+    // The rules image names both the voxel kit and its metadata. An art
+    // Image entry redirects sprites only, even when it names another VXL.
+    if flag_yes(art.get(&chosen, "Voxel")) {
+        return chosen;
+    }
     if let Some(image) = art
         .get(&chosen, "Image")
         .or_else(|| art.get(&chosen, "image"))
@@ -2629,6 +2639,9 @@ fn resolve_art_section(art: &Ini, rules_name: &str, type_id: &str) -> String {
 }
 
 fn resolve_image_stem(art: &Ini, rules: &Ini, art_name: &str, type_id: &str) -> String {
+    if flag_yes(art.get(art_name, "Voxel")) {
+        return art_name.to_owned();
+    }
     let raw = art
         .get(art_name, "Image")
         .or_else(|| art.get(art_name, "image"))
@@ -4697,6 +4710,7 @@ Idle1=56,15,0,W\nIdle2=71,14,0,E\n",
             types: HashMap::new(),
             shapes: RefCell::new(HashMap::new()),
             building_plans: RefCell::new(HashMap::new()),
+            animation_speed: 3,
             building_relief: None,
             cache: HashMap::new(),
             order: VecDeque::new(),
@@ -5211,6 +5225,18 @@ Idle1=56,15,0,W\nIdle2=71,14,0,E\n",
         assert_eq!(resolve_rules_image(&rules, "MTNK"), "GTNK");
         assert_eq!(resolve_rules_image(&rules, "MCV"), "AMCV");
         assert_eq!(resolve_rules_image(&rules, "GI"), "GI");
+    }
+
+    #[test]
+    fn voxel_kit_and_metadata_share_the_rules_image() {
+        let rules = Ini::parse(b"[ALIAS]\nImage=BFRT\n").unwrap();
+        let art = Ini::parse(
+            b"[BFRT]\nVoxel=yes\nImage=SREF\n[SREF]\nVoxel=yes\n[FOOT]\nImage=SPRITE\n",
+        ).unwrap();
+        for (id, expected) in [("BFRT", "BFRT"), ("ALIAS", "BFRT"), ("SREF", "SREF"), ("FOOT", "SPRITE")] {
+            let section = resolve_art_section(&art, &resolve_rules_image(&rules, id), id);
+            assert_eq!(resolve_image_stem(&art, &rules, &section, id), expected);
+        }
     }
 
     #[test]

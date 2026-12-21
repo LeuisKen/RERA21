@@ -16,11 +16,14 @@ pub(crate) struct FactoryLane {
     pub(crate) apron: bool,
     /// `floor(DeployTime × 900)` ticks before the vehicle may leave the factory.
     pub(crate) delay: u32,
+    /// Producer mission polling interval, in simulation ticks.
+    pub(crate) unload_rate: u32,
 }
 
 /// Sparse side tables filled once while building [`super::Rules`].
 pub(super) struct FactoryTables {
     pub lanes: BTreeMap<u16, FactoryLane>,
+    pub roof_levels: BTreeMap<u16, u8>,
     pub refinery_aprons: BTreeSet<u16>,
     pub barracks: BTreeMap<u16, super::BarracksDoor>,
     pub considered_aircraft: BTreeSet<u16>,
@@ -34,6 +37,7 @@ pub(super) fn build_tables(
     by_id: &BTreeMap<String, Techno>,
 ) -> FactoryTables {
     let mut lanes = BTreeMap::new();
+    let mut roof_levels = BTreeMap::new();
     let mut refinery_aprons = BTreeSet::new();
     let mut barracks = BTreeMap::new();
     let mut considered_aircraft = BTreeSet::new();
@@ -71,12 +75,16 @@ pub(super) fn build_tables(
         {
             refinery_aprons.insert(techno.index);
         }
+        if techno.kind == 2 && let Some(height) = lookup.value(&techno.id, "Height").and_then(parse_number) {
+            roof_levels.insert(techno.index, height as u8);
+        }
         if let Some(lane) = parse_ground_factory_lane(lookup, techno) {
             lanes.insert(techno.index, lane);
         }
     }
     FactoryTables {
         lanes,
+        roof_levels,
         refinery_aprons,
         barracks,
         considered_aircraft,
@@ -109,6 +117,7 @@ fn parse_ground_factory_lane(lookup: &SectionIndex<'_>, techno: &Techno) -> Opti
         offset,
         apron,
         delay,
+        unload_rate: lookup.value("Unload", "Rate").and_then(super::mission_rate_ticks).unwrap_or(0),
     })
 }
 
@@ -222,6 +231,7 @@ mod tests {
                 offset: Some((2, 1)),
                 apron: true,
                 delay: 39,
+                unload_rate: 0,
             }
         );
         // Door parking relative x = w - 1 when apron (Bib).

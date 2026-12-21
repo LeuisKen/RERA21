@@ -217,7 +217,11 @@ impl Battle {
         let yaw = turn.heading.yaw();
         let prev = a.motion.jet_leg.velocity;
         self.set_rolling_heading(ui, yaw);
-        if height <= profile.height / 2 && prev == 0 {
+        // Hull rotation is admitted before horizontal travel. Leaving
+        // a roof uses clearance above that roof on the preceding visit.
+        let roof = self.flight_roof(ui);
+        let clearance = if roof == 0 { height } else { height.saturating_sub(profile.climb).saturating_sub(roof) };
+        if clearance <= profile.height / 2 && prev == 0 {
             self.agents[ui].motion.jet_leg.turn = Some(turn);
             return true;
         }

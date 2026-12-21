@@ -196,11 +196,12 @@ impl Battle {
         use super::super::maneuvers::Maneuver;
         let drive = self.is_ground_drive(i);
         let finishing = self.finishing_drive(i);
+        let teleport = self.is_chrono_infantry(i);
         let a = &mut self.agents[i];
         let Some(guard) = &mut a.ground_guard else { return };
         // The walking mission visits next to its own spot reservation.
         // Keep the guard profile for the first update after arrival.
-        if a.maneuver == Maneuver::WalkMove && matches!(a.order, Order::Move { .. }) {
+        if (teleport || a.maneuver == Maneuver::WalkMove) && matches!(a.order, Order::Move { .. }) {
             return;
         }
         let rate = guard.rate;

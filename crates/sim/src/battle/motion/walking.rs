@@ -52,6 +52,18 @@ impl Battle {
             && agent.spec.is_some_and(|spec| spec.speed != 0)
     }
 
+    /// A teleporter uses infantry occupation and guarding on the ground.
+    /// It has no walking stride, and must never enter the walking integrator.
+    pub(in crate::battle) fn is_chrono_infantry(&self, ui: usize) -> bool {
+        self.units[ui].kind == KIND_INFANTRY
+            && self.agents[ui].mobility != crate::battle::MOBILITY_FLY
+            && self.agents[ui].motion.kind == loco::LocomotorKind::Chrono as u8
+    }
+
+    pub(in crate::battle) fn uses_infantry_spots(&self, ui: usize) -> bool {
+        self.is_walking_infantry(ui) || self.is_chrono_infantry(ui)
+    }
+
     pub(in crate::battle) fn walk_spot_offset(&self, ui: usize) -> (i32, i32) {
         offset(self.unit_sub_cell(self.units[ui].id).unwrap_or(0))
     }
@@ -79,9 +91,25 @@ impl Battle {
         boarding: bool,
     ) -> Option<WalkLeg> {
         let unit = self.units[ui];
+        let previous = self.unit_sub_cell(unit.id).unwrap_or(0);
+        let spot = self.choose_infantry_spot(ui, (x, y), on_bridge, previous, boarding)?;
+        let (sx, sy) = offset(previous);
+        let (tx, ty) = offset(spot);
+        Some(WalkLeg {
+            spot,
+            dx: (x - unit.x) * 256 + tx - sx,
+            dy: (y - unit.y) * 256 + ty - sy,
+        })
+    }
+
+    /// Called only after accepting a real destination. Walkers request their
+    /// current spot, whereas a teleport to a cell requests its center.
+    pub(in crate::battle) fn choose_infantry_spot(
+        &mut self, ui: usize, (x, y): (i32, i32), on_bridge: bool, previous: u8, boarding: bool,
+    ) -> Option<u8> {
+        let unit = self.units[ui];
         let cell = self.cell_index(x, y)?;
         let upper = on_bridge && self.high_deck_at(cell);
-        let previous = self.unit_sub_cell(unit.id).unwrap_or(0);
         let (slots, mask) = if upper {
             (self.deck_traffic.get(&cell).map(|d| &d.slots), None)
         } else {
@@ -97,11 +125,7 @@ impl Battle {
             if mask.is_some() || slots.is_some_and(|s| s.blocks(previous, unit.id)) {
                 return None;
             }
-            return Some(WalkLeg {
-                spot: previous,
-                dx: (x - unit.x) * 256,
-                dy: (y - unit.y) * 256,
-            });
+            return Some(previous);
         }
         // A walker leaving the center chooses a starting quadrant once.
         // The north corner is unavailable. Occupied spots are skipped in
@@ -116,16 +140,9 @@ impl Battle {
                 _ => [2, 3, 4],
             },
         };
-        let spot = order.into_iter().find(|&s| {
+        order.into_iter().find(|&s| {
             mask.is_none_or(|m| !OccupationBits::test(s, m))
                 && slots.is_none_or(|slots| !slots.blocks(s, unit.id))
-        })?;
-        let (sx, sy) = offset(previous);
-        let (tx, ty) = offset(spot);
-        Some(WalkLeg {
-            spot,
-            dx: (x - unit.x) * 256 + tx - sx,
-            dy: (y - unit.y) * 256 + ty - sy,
         })
     }
 

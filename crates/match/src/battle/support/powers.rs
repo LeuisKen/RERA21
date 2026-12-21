@@ -383,7 +383,7 @@ impl Powers {
         for effect in pending.drain(..) {
             let done = match effect {
                 Active::Chrono(mut e) => {
-                    let finished = e.tick(battle, rules, meta, globals, self, missile_spawn);
+                    let finished = e.tick(battle, rules, meta, self, missile_spawn);
                     if finished {
                         true
                     } else {

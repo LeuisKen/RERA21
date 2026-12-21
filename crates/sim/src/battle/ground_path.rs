@@ -323,7 +323,7 @@ impl Battle {
             return false;
         };
         if u.hp <= 0
-            || !self.is_ground_drive(ui)
+            || !(self.is_ground_drive(ui) || self.is_ship_drive(ui))
             || self.unit_on_bridge(u.id)
             || u.x.abs_diff(to.0).max(u.y.abs_diff(to.1)) != 1
         {
@@ -343,7 +343,7 @@ impl Battle {
                 from,
                 dest,
                 false,
-                &self.ground_mover_facts(u.id, MOBILITY_LAND),
+                &self.ground_mover_facts(u.id, a.mobility),
             ) == Some(false)
     }
 
@@ -1102,7 +1102,9 @@ impl Battle {
         };
         self.ground_path.last_arrive_bridge = step_bridge;
         let first = self.cell_xy(step_cell);
-        if !start_bridge && !step_bridge && mover.mode == MOBILITY_LAND && !mover.infantry {
+        if !start_bridge && !step_bridge && !mover.infantry
+            && matches!(mover.mode, MOBILITY_LAND | MOBILITY_WATER)
+        {
             if let Some(node) = second {
                 let (exit, bridge) = if dual {
                     unpack_deck(node)
@@ -1402,7 +1404,9 @@ impl Battle {
                     && !deck.slots.blocks(sub, mover.id)
                     && deck.slots.pick_free(sub).is_some()
             });
-            return (soft, speed);
+            let crush = !mover.infantry && self.index_of(mover.id)
+                .is_some_and(|ui| self.can_crush_cell(ui, cell, true));
+            return (soft || crush, speed);
         }
         // Infantry: same-cell peers only block matching sub-cells.
         if mover.infantry {

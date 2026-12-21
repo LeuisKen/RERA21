@@ -79,6 +79,7 @@ decisions! {
     Demolish { id: u32, target: u32 },
     Garrison { ids: Vec<u32>, target: u32 },
     Support { key: String, x: i32, y: i32 },
+    ChronoShift { key: String, source: [i32; 2], target: [i32; 2] },
 }
 
 impl Decision {
@@ -94,6 +95,10 @@ impl Decision {
             | Self::Support { x, y, .. } => {
                 let cells = -MAX_MAP_AXIS..=MAX_MAP_AXIS;
                 cells.contains(x) && cells.contains(y)
+            }
+            Self::ChronoShift { source, target, .. } => {
+                let cells = -MAX_MAP_AXIS..=MAX_MAP_AXIS;
+                source.iter().chain(target).all(|coord| cells.contains(coord))
             }
             _ => true,
         }

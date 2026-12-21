@@ -6,9 +6,9 @@
 //! behind the vehicle / Deploying+Active in front). Occupied shelters use body frame 2
 //! and `*Garrisoned` overlay substitutes. Side-3 owners pause/hide Active/Idle per
 //! `*Powered` / `*PoweredLight` (crane stops, flag continues). Delayed tower fire plays SpecialAnim
-//! for its live windup. Roof doors are not wired yet.
+//! for its live windup. Front and roof doors use independently authored layer pairs.
 
-mod depth;
+pub(super) mod depth;
 pub(super) mod mount;
 
 use std::cell::RefCell;
@@ -196,11 +196,13 @@ pub(super) struct BuildingPlan {
     buildup: Option<AnimVariant>,
     /// Construction-yard delivery crane; absent when art omits ProductionAnim.
     production: Option<OverlayLayer>,
+    normalized_production: [bool; 2],
     special: Option<OverlayLayer>,
     working: Option<OverlayLayer>,
     retract: Option<OverlayLayer>,
     /// Ground DeployingAnim + UnderDoorAnim; both must resolve or `None`.
     door: Option<FactoryDoorLayers>,
+    roof: Option<FactoryDoorLayers>,
     turret: Option<TurretLayer>,
     overlays: Vec<OverlayLayer>,
 }
@@ -220,6 +222,7 @@ struct AnimTiming {
 #[derive(Clone, Copy)]
 struct OverlayClock {
     tick: u32,
+    speed: u32,
     servicing: bool,
     head: Option<PrismHead>,
 }
@@ -310,7 +313,7 @@ impl Art {
         });
         let arm = service.filter(|_| buildup.is_none())
             .and_then(|phase| service_layer(&plan, phase, damaged));
-        let clock = OverlayClock { tick, head, servicing: arm.is_some() };
+        let clock = OverlayClock { tick, speed: self.animation_speed, head, servicing: arm.is_some() };
         let mut key = composite_key(tid, side, clock, buildup, damaged, delivery, occupied, &plan);
         owner.tag_building(&mut key);
         if let Some((layer, _, frame)) = arm {
@@ -394,7 +397,7 @@ impl Art {
         is_damaged(&self.rules, hp, max_hp)
     }
 
-    /// Ground factory door layers while Delivering a land vehicle.
+    /// The active exit selects a single rear/front layer pair for the entire delivery.
     /// `time` is `(battle tick, delivery elapsed)`; door sheets advance by elapsed,
     /// Active overlays on the front layer keep using tick. `front == false` returns
     /// UnderDoorAnim alone; `front == true` returns DeployingAnim composited with
@@ -410,6 +413,7 @@ impl Art {
         damaged: bool,
         time: (u32, u32),
         front: bool,
+        roof: bool,
     ) -> Option<(&Image, i32, i32)> {
         let tid = type_id.trim();
         if tid.is_empty() {
@@ -420,11 +424,11 @@ impl Art {
         let side = owner.side;
         let team = owner.paint(self);
         let plan = self.building_plan(lib, tid)?;
-        let doors = plan.door.as_ref()?;
+        let doors = if roof { &plan.roof } else { &plan.door }.as_ref()?;
 
         let time = (tick, elapsed);
-        let mut under_key = factory_door_cache_key(tid, side, damaged, false, time, &plan)?;
-        let mut front_key = factory_door_cache_key(tid, side, damaged, true, time, &plan)?;
+        let mut under_key = factory_door_cache_key(tid, side, damaged, false, time, &plan, roof)?;
+        let mut front_key = factory_door_cache_key(tid, side, damaged, true, time, &plan, roof)?;
         owner.tag_building(&mut under_key);
         owner.tag_building(&mut front_key);
 
@@ -432,7 +436,7 @@ impl Art {
         let need_front = !self.cache.contains_key(&front_key);
         if need_under || need_front {
             let under = render_factory_door_under(self, lib, doors, side, team, damaged, elapsed);
-            let face = render_factory_door_front(self, lib, &plan, side, team, damaged, time);
+            let face = render_factory_door_front(self, lib, &plan, side, team, damaged, time, roof);
             match (under, face) {
                 (Some(mut u), Some(mut f)) => {
                     if need_under {
@@ -504,7 +508,7 @@ fn composite_key(
         key.push_str(&format!("|u{frame}"));
     } else {
         let powered = building_powered(side);
-        let prod_frame = playing_production_frame(plan, damaged, delivery);
+        let prod_frame = playing_production_frame(plan, damaged, delivery, clock.speed);
         for layer in &plan.overlays {
             if !powered && layer.hide_unpowered {
                 continue;
@@ -611,7 +615,7 @@ fn render_building(
     )?;
     parts.push(body);
 
-    let prod_frame = playing_production_frame(plan, damaged, delivery);
+    let prod_frame = playing_production_frame(plan, damaged, delivery, clock.speed);
     let mut prod_pending = prod_frame.and_then(|frame| {
         let layer = plan.production.as_ref()?;
         let v = overlay_draw_variant(layer, damaged, occupied);
@@ -958,7 +962,12 @@ fn load_building_plan(
     let gate = flag_yes(rules.get(raw, "Gate"));
     let buildup = resolve_buildup_variant(lib, art_ini, theater, section, gate);
     let production = load_named_overlay_layer(lib, art_ini, theater, section, "ProductionAnim");
+    let normalized_production = ["ProductionAnim", "ProductionAnimDamaged"].map(|key| {
+        clean_name(section_get(section, key))
+            .is_some_and(|name| flag_yes(art_ini.get(&name, "Normalized")))
+    });
     let door = load_factory_door_layers(lib, art_ini, theater, section);
+    let roof = load_factory_layers(lib, art_ini, theater, section, "UnderRoofDoorAnim", "RoofDeployingAnim");
 
     let specs = layer_specs(section);
     let mut overlays = Vec::new();
@@ -997,10 +1006,12 @@ fn load_building_plan(
         bib,
         buildup,
         production,
+        normalized_production,
         special: load_named_overlay_layer(lib, art_ini, theater, section, "SpecialAnim"),
         working: load_named_overlay_layer(lib, art_ini, theater, section, "SpecialAnimTwo"),
         retract: load_named_overlay_layer(lib, art_ini, theater, section, "SpecialAnimThree"),
         door,
+        roof,
         turret: load_turret(lib, rules, art_ini, theater, raw, &art_name),
         overlays,
     })
@@ -1263,8 +1274,19 @@ fn load_factory_door_layers(
     theater: &TheaterInfo,
     section: Option<&[(String, String)]>,
 ) -> Option<FactoryDoorLayers> {
-    let under = load_named_overlay_layer(lib, art_ini, theater, section, "UnderDoorAnim")?;
-    let deploying = load_named_overlay_layer(lib, art_ini, theater, section, "DeployingAnim")?;
+    load_factory_layers(lib, art_ini, theater, section, "UnderDoorAnim", "DeployingAnim")
+}
+
+fn load_factory_layers(
+    lib: &Library,
+    art_ini: &Ini,
+    theater: &TheaterInfo,
+    section: Option<&[(String, String)]>,
+    rear: &'static str,
+    front: &'static str,
+) -> Option<FactoryDoorLayers> {
+    let under = load_named_overlay_layer(lib, art_ini, theater, section, rear)?;
+    let deploying = load_named_overlay_layer(lib, art_ini, theater, section, front)?;
     Some(FactoryDoorLayers { under, deploying })
 }
 
@@ -1294,8 +1316,9 @@ fn factory_door_cache_key(
     front: bool,
     time: (u32, u32),
     plan: &BuildingPlan,
+    roof: bool,
 ) -> Option<String> {
-    let doors = plan.door.as_ref()?;
+    let doors = if roof { &plan.roof } else { &plan.door }.as_ref()?;
     let (tick, elapsed) = time;
     let mut key = format!(
         "fd|{}|{}|{}|{}",
@@ -1306,7 +1329,7 @@ fn factory_door_cache_key(
     );
     if front {
         let deploy = door_layer_frame(&doors.deploying, damaged, elapsed);
-        key.push_str(&format!("|DeployingAnim:{deploy}"));
+        key.push_str(&format!("|{}:{deploy}", doors.deploying.key));
         for layer in &plan.overlays {
             if !ACTIVE_LAYER_KEYS.contains(&layer.key) {
                 continue;
@@ -1317,7 +1340,7 @@ fn factory_door_cache_key(
         }
     } else {
         let under = door_layer_frame(&doors.under, damaged, elapsed);
-        key.push_str(&format!("|UnderDoorAnim:{under}"));
+        key.push_str(&format!("|{}:{under}", doors.under.key));
     }
     Some(key)
 }
@@ -1357,8 +1380,9 @@ fn render_factory_door_front(
     team: super::Paint,
     damaged: bool,
     time: (u32, u32),
+    roof: bool,
 ) -> Option<CachedSprite> {
-    let doors = plan.door.as_ref()?;
+    let doors = if roof { &plan.roof } else { &plan.door }.as_ref()?;
     let (tick, elapsed) = time;
     let mut parts: Vec<LayerBlit> = Vec::new();
     let layer = &doors.deploying;
@@ -1408,6 +1432,7 @@ fn playing_production_frame(
     plan: &BuildingPlan,
     damaged: bool,
     delivery: Option<u32>,
+    speed: u32,
 ) -> Option<usize> {
     let elapsed = delivery?;
     let layer = plan.production.as_ref()?;
@@ -1416,7 +1441,30 @@ fn playing_production_frame(
     } else {
         &layer.normal
     };
-    production_frame(timing_of(v), elapsed)
+    if plan.normalized_production[usize::from(damaged && layer.damaged.is_some())] {
+        let interval = normalized_interval(v.rate, speed);
+        // The initial visit installs a timer. The last cel is visible
+        // through its final visit before the idle slot takes over.
+        production_step(timing_of(v), elapsed.saturating_sub(2) / interval)
+    } else {
+        production_frame(timing_of(v), elapsed)
+    }
+}
+
+/// Authored Rate is quantized before local playback normalization. Short
+/// intervals use whole-tick speed presets. Faster local fast-forward modes
+/// keep the fastest preset and advance along with the simulation.
+fn normalized_interval(rate: u32, speed: u32) -> u32 {
+    let delay = 900u32.checked_div(rate).unwrap_or(0);
+    let level = speed.min(6) as usize;
+    match delay {
+        0 => 1,
+        1 => [1, 1, 1, 1, 1, 2, 2][level],
+        2 => [1, 2, 2, 2, 3, 3, 3][level],
+        3 => [2, 2, 3, 3, 4, 4, 5][level],
+        4 => [3, 4, 4, 4, 5, 6, 7][level],
+        _ => delay * 8 / (7 - level as u32),
+    }
 }
 
 fn resolve_buildup_variant(
@@ -1753,18 +1801,15 @@ fn frame_at_step(timing: AnimTiming, steps: u32) -> usize {
 /// Production delivery frame from sim `elapsed` ticks (`Rate*elapsed/900`).
 /// Finite `LoopCount` completion returns `None` so Idle resumes (no last-frame hold).
 fn production_frame(timing: AnimTiming, elapsed: u32) -> Option<usize> {
+    let steps = (u64::from(elapsed) * u64::from(timing.rate) / 900).min(u64::from(u32::MAX));
+    production_step(timing, steps as u32)
+}
+
+fn production_step(timing: AnimTiming, steps: u32) -> Option<usize> {
     let start = timing.start;
     let count = timing.count.max(1);
-    let rate = timing.rate;
     let reverse = timing.reverse;
     let loop_count = timing.loop_count;
-
-    let steps = if rate == 0 {
-        0u32
-    } else {
-        ((elapsed as u64).saturating_mul(rate as u64) / 900) as u32
-    };
-
     let rel = if loop_count < 0 {
         (steps as usize) % count
     } else if loop_count == 0 {
@@ -1937,7 +1982,7 @@ mod tests {
         occupied: bool,
         plan: &BuildingPlan,
     ) -> String {
-        let clock = OverlayClock { tick, head: None, servicing: false };
+        let clock = OverlayClock { tick, speed: 3, head: None, servicing: false };
         composite_key(type_id, side, clock, buildup, damaged, delivery, occupied, plan)
     }
 
@@ -2522,10 +2567,12 @@ ActiveAnim=GLOW\n\
                 normal_light: false,
             }),
             production: None,
+            normalized_production: [false; 2],
             special: None,
             working: None,
             retract: None,
             door: None,
+            roof: None,
             overlays: vec![OverlayLayer {
                 key: "IdleAnim",
                 x: 0,
@@ -2693,6 +2740,19 @@ ActiveAnim=GLOW\n\
         let u5 = building_cache_key("GACNST", 0, 0, Some((50, 100)), false, None, false, &plan);
         assert_ne!(u0, u5);
         assert!(u5.contains("|u5"));
+    }
+
+    #[test]
+    fn normalized_production_releases_idle_at_the_end_of_the_authored_clip() {
+        let mut plan = sample_plan_with_production(200, 41, 1);
+        plan.normalized_production = [true; 2];
+        let frame = |age, speed| playing_production_frame(&plan, false, Some(age), speed);
+        assert_eq!(frame(0, 3), Some(0));
+        assert_eq!(frame(15, 3), Some(3));
+        assert_eq!(frame(165, 3), Some(40));
+        assert_eq!(frame(166, 3), None);
+        assert_eq!(frame(166, 4), Some(32));
+        assert_eq!(frame(207, 4), None);
     }
 
     #[test]
@@ -3485,18 +3545,18 @@ ActiveAnim=GLOW\n\
 
         // rate 450 → ticks/elapsed 0 and 1 share visible frame 0.
         let under_a =
-            factory_door_cache_key("GAWEAP", 0, false, false, (0, 0), &plan).expect("under");
+            factory_door_cache_key("GAWEAP", 0, false, false, (0, 0), &plan, false).expect("under");
         let under_b =
-            factory_door_cache_key("GAWEAP", 0, false, false, (99, 1), &plan).expect("under");
+            factory_door_cache_key("GAWEAP", 0, false, false, (99, 1), &plan, false).expect("under");
         assert_eq!(under_a, under_b);
         assert!(under_a.contains("UnderDoorAnim:0"));
         assert!(!under_a.contains("|99"));
         assert!(!under_a.contains("ActiveAnim:"));
 
         let front_a =
-            factory_door_cache_key("GAWEAP", 0, false, true, (0, 0), &plan).expect("front");
+            factory_door_cache_key("GAWEAP", 0, false, true, (0, 0), &plan, false).expect("front");
         let front_b =
-            factory_door_cache_key("GAWEAP", 0, false, true, (1, 1), &plan).expect("front");
+            factory_door_cache_key("GAWEAP", 0, false, true, (1, 1), &plan, false).expect("front");
         assert_eq!(front_a, front_b);
         assert!(front_a.contains("DeployingAnim:0"));
         assert!(front_a.contains("ActiveAnim:0"));
@@ -3504,12 +3564,12 @@ ActiveAnim=GLOW\n\
 
         // Frame advance on door elapsed changes under key; tick alone does not.
         let under_next =
-            factory_door_cache_key("GAWEAP", 0, false, false, (0, 2), &plan).expect("under");
+            factory_door_cache_key("GAWEAP", 0, false, false, (0, 2), &plan, false).expect("under");
         assert_ne!(under_a, under_next);
         assert!(under_next.contains("UnderDoorAnim:1"));
 
         // Damaged selects damaged door sheets in the key identity via damaged flag.
-        let dmg = factory_door_cache_key("GAWEAP", 0, true, false, (0, 0), &plan).expect("dmg");
+        let dmg = factory_door_cache_key("GAWEAP", 0, true, false, (0, 0), &plan, false).expect("dmg");
         assert_ne!(under_a, dmg);
         assert!(dmg.contains("|1|0|"));
     }
@@ -3534,6 +3594,17 @@ ActiveAnim=GLOW\n\
             .expect("both doors");
         assert_eq!(doors.under.key, "UnderDoorAnim");
         assert_eq!(doors.deploying.key, "DeployingAnim");
+        let roof = Ini::parse(
+            b"[MOCKWEAP]\nUnderRoofDoorAnim=UNDERDOOR\nRoofDeployingAnim=DEPLOYDOOR\n[UNDERDOOR]\nRate=900\n[DEPLOYDOOR]\nRate=900\n",
+        ).unwrap();
+        let mut plan = sample_plan(450, 4);
+        plan.door = Some(doors);
+        plan.roof = load_factory_layers(&lib, &roof, &theater, roof.section("MOCKWEAP"),
+            "UnderRoofDoorAnim", "RoofDeployingAnim");
+        for front in [false, true] {
+            let key = |roof| factory_door_cache_key("MOCKWEAP", 0, false, front, (0, 0), &plan, roof).unwrap();
+            assert_ne!(key(false), key(true));
+        }
 
         let only_under = Ini::parse(
             b"[MOCKWEAP]\nFoundation=1x1\nUnderDoorAnim=UNDERDOOR\n\
@@ -3627,7 +3698,7 @@ ActiveAnim=GLOW\n\
         let mut art = test_art_with_palette(rules, art_ini);
 
         let (back, box_, boy) = art
-            .factory_door(&lib, "MOCKWEAP", 0, false, (0, 0), false)
+            .factory_door(&lib, "MOCKWEAP", 0, false, (0, 0), false, false)
             .expect("under door");
         assert_eq!(back.w, 6);
         assert_eq!(back.h, 6);
@@ -3638,7 +3709,7 @@ ActiveAnim=GLOW\n\
         );
 
         let (face, fox, foy) = art
-            .factory_door(&lib, "MOCKWEAP", 0, false, (0, 0), true)
+            .factory_door(&lib, "MOCKWEAP", 0, false, (0, 0), true, false)
             .expect("front door");
         // Deploying 8x8 at (3,-4) plus Active 5x5 at (1,-1) → composite spans both.
         assert!(face.w >= 8);
@@ -3654,26 +3725,26 @@ ActiveAnim=GLOW\n\
         // Damaged substitutes door sheets; still returns both layers.
         let before = art.cache.len();
         let (back_d, _, _) = art
-            .factory_door(&lib, "MOCKWEAP", 0, true, (0, 0), false)
+            .factory_door(&lib, "MOCKWEAP", 0, true, (0, 0), false, false)
             .expect("damaged under");
         assert_eq!(back_d.w, 6);
         let (face_d, _, _) = art
-            .factory_door(&lib, "MOCKWEAP", 0, true, (0, 0), true)
+            .factory_door(&lib, "MOCKWEAP", 0, true, (0, 0), true, false)
             .expect("damaged front");
         assert!(face_d.w >= 8);
         assert!(art.cache.len() > before);
 
         // Door frame advances with delivery elapsed (rate 900 → 1 frame/tick).
         let plan = art.building_plan(&lib, "MOCKWEAP").unwrap();
-        let key0 = factory_door_cache_key("MOCKWEAP", 0, false, false, (10, 0), &plan).unwrap();
-        let key1 = factory_door_cache_key("MOCKWEAP", 0, false, false, (10, 1), &plan).unwrap();
+        let key0 = factory_door_cache_key("MOCKWEAP", 0, false, false, (10, 0), &plan, false).unwrap();
+        let key1 = factory_door_cache_key("MOCKWEAP", 0, false, false, (10, 1), &plan, false).unwrap();
         assert_ne!(key0, key1);
         assert!(key0.contains("UnderDoorAnim:0"));
         assert!(key1.contains("UnderDoorAnim:1"));
 
         // Front Active advances with tick; Deploying stays on elapsed frame 0 (rate 450).
-        let f0 = factory_door_cache_key("MOCKWEAP", 0, false, true, (0, 0), &plan).unwrap();
-        let f1 = factory_door_cache_key("MOCKWEAP", 0, false, true, (1, 0), &plan).unwrap();
+        let f0 = factory_door_cache_key("MOCKWEAP", 0, false, true, (0, 0), &plan, false).unwrap();
+        let f1 = factory_door_cache_key("MOCKWEAP", 0, false, true, (1, 0), &plan, false).unwrap();
         assert_ne!(f0, f1);
         assert!(f0.contains("ActiveAnim:0"));
         assert!(f1.contains("ActiveAnim:1"));
@@ -3687,12 +3758,12 @@ ActiveAnim=GLOW\n\
         let mut art_nodoor = test_art_with_palette(rules2, art2);
         assert!(
             art_nodoor
-                .factory_door(&lib2, "NODOOR", 0, false, (0, 0), false)
+                .factory_door(&lib2, "NODOOR", 0, false, (0, 0), false, false)
                 .is_none()
         );
         assert!(
             art_nodoor
-                .factory_door(&lib2, "NODOOR", 0, false, (0, 0), true)
+                .factory_door(&lib2, "NODOOR", 0, false, (0, 0), true, false)
                 .is_none()
         );
         assert!(
@@ -3704,10 +3775,10 @@ ActiveAnim=GLOW\n\
         // Cache hit: same door inputs do not grow the cache.
         let cached_before = art.cache.len();
         let _ = art
-            .factory_door(&lib, "MOCKWEAP", 0, false, (0, 0), false)
+            .factory_door(&lib, "MOCKWEAP", 0, false, (0, 0), false, false)
             .expect("under cache hit");
         let _ = art
-            .factory_door(&lib, "MOCKWEAP", 0, false, (0, 0), true)
+            .factory_door(&lib, "MOCKWEAP", 0, false, (0, 0), true, false)
             .expect("front cache hit");
         assert_eq!(art.cache.len(), cached_before);
     }
@@ -3740,6 +3811,7 @@ ActiveAnim=GLOW\n\
             types: HashMap::new(),
             shapes: std::cell::RefCell::new(HashMap::new()),
             building_plans: std::cell::RefCell::new(HashMap::new()),
+            animation_speed: 3,
             building_relief: None,
             cache: HashMap::new(),
             order: std::collections::VecDeque::new(),

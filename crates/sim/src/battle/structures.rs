@@ -18,6 +18,7 @@ pub(super) struct StructureFootprint {
     pub w: i32,
     pub h: i32,
     dock: DockAccess,
+    pub roof_levels: u8,
 }
 
 /// The unloading slot is always the center of the edge. A bib changes
@@ -27,6 +28,13 @@ enum DockAccess {
     None,
     Berth,
     Apron,
+}
+
+/// Interleaved north/south then west/east cells, omitting duplicate corners.
+fn launch_ring(x: i32, y: i32, r: i32) -> impl Iterator<Item = (i32, i32)> + Clone {
+    let rows = (-r..=r).flat_map(move |d| [(x + d, y - r), (x + d, y + r)]);
+    let sides = (1 - r..r).flat_map(move |d| [(x - r, y + d), (x + r, y + d)]);
+    rows.chain(sides)
 }
 
 impl Battle {
@@ -41,6 +49,90 @@ impl Battle {
     /// Honours the playable mask when bound.
     pub fn can_place_water(&self, x: i32, y: i32, w: i32, h: i32) -> bool {
         self.can_place_water_ignoring(x, y, w, h, None)
+    }
+
+    /// Initial naval rendezvous is the centre of a clear five-cell-wide
+    /// launch area. A preplaced yard opens before painting its own footprint.
+    pub fn shipyard_rendezvous(&self, producer: u32, x: i32, y: i32) -> Option<(i32, i32)> {
+        if !self.in_bounds(x, y) {
+            return None;
+        }
+        let unpainted = (self.tick == 0).then_some(producer);
+        for radius in 1..=self.width.max(self.height) {
+            let mut water = launch_ring(x, y, radius).filter(|&(tx, ty)| {
+                self.can_place_water_ignoring(tx, ty, 5, 5, unpainted)
+            });
+            let count = water.clone().count();
+            if count > 0 {
+                let (tx, ty) = water.nth(self.tick.saturating_sub(1) as usize % count)?;
+                return Some((tx + 2, ty + 2));
+            }
+        }
+        None
+    }
+
+    /// A rendezvous chosen during opening can be obstructed by the time a
+    /// vessel launches. Resolve it from the ship's side of the obstacle.
+    pub fn shipyard_departure(
+        &self, berth: (i32, i32), target: (i32, i32),
+    ) -> Option<(i32, i32)> {
+        let (x, y) = target;
+        if !self.in_bounds(x, y) || berth == target {
+            return None;
+        }
+        let available = |&(tx, ty): &(i32, i32)| {
+            self.cell_playable(tx, ty) && self.structure_water_terrain_ok(tx, ty)
+                && !self.cell_held_by_other(tx, ty, None)
+        };
+        if available(&target) {
+            return Some(target);
+        }
+        for r in 1..=self.width.max(self.height) {
+            if let Some(dest) = launch_ring(x, y, r).filter(available).min_by_key(|&(tx, ty)| {
+                i64::from(tx - berth.0).pow(2) + i64::from(ty - berth.1).pow(2)
+            }) {
+                return Some(dest);
+            }
+        }
+        None
+    }
+
+    /// Launch toward an assigned rally from the centre of the water foundation.
+    /// Without an open directed exit, select among the nearest free berth cells
+    /// in frame order. A sealed yard keeps the product until a berth opens.
+    pub fn shipyard_exit(
+        &self, x: i32, y: i32, w: i32, h: i32, rally: Option<(i32, i32)>,
+    ) -> Option<(i32, i32)> {
+        if !self.rect_extent_ok(x, y, w, h) {
+            return None;
+        }
+        let (cx, cy) = (x + w / 2, y + h / 2);
+        let free = |&(tx, ty): &(i32, i32)| {
+            chebyshev_to_rect(tx, ty, x, y, w, h) == 1
+                && self.cell_playable(tx, ty)
+                && self.structure_water_terrain_ok(tx, ty)
+                && !self.cell_held_by_other(tx, ty, None)
+        };
+        if let Some((rx, ry)) = rally.filter(|&p| p != (x, y)) {
+            let yaw = super::turret::yaw32_from_delta(rx.saturating_sub(x), ry.saturating_sub(y));
+            let (dx, dy) = crate::movement::Facing((yaw + 16) / 32).to_cell_dir();
+            let (mut tx, mut ty) = (cx, cy);
+            while (x..x + w).contains(&tx) && (y..y + h).contains(&ty) {
+                tx += i32::from(dx.signum());
+                ty += i32::from(dy.signum());
+            }
+            if free(&(tx, ty)) {
+                return Some((tx, ty));
+            }
+        }
+        for r in (w.min(h) + 1) / 2..=w.max(h) / 2 + 1 {
+            let mut berths = launch_ring(cx, cy, r).filter(free);
+            let count = berths.clone().count();
+            if count != 0 {
+                return berths.nth(self.tick.saturating_sub(1) as usize % count);
+            }
+        }
+        None
     }
 
     /// First free water cell on the Chebyshev-1 ring outside a dock footprint.
@@ -145,7 +237,7 @@ impl Battle {
             }
             None => {
                 let pos = self.structures.partition_point(|s| s.id < id);
-                self.structures.insert(pos, StructureFootprint { id, w, h, dock: DockAccess::None });
+                self.structures.insert(pos, StructureFootprint { id, w, h, dock: DockAccess::None, roof_levels: 0 });
             }
         }
         // Rebuild occupancy only (not terrain) so shrinks drop stale cells.
@@ -158,6 +250,13 @@ impl Battle {
     /// A refinery with no apron still has its individual unloading berth.
     pub fn set_refinery_dock(&mut self, id: u32) -> bool {
         self.set_refinery_access(id, false)
+    }
+
+    /// Flight needs the actual structure height, not the garrison's firing height.
+    pub fn set_structure_roof(&mut self, id: u32, levels: u8) {
+        if let Ok(i) = self.structures.binary_search_by_key(&id, |fp| fp.id) {
+            self.structures[i].roof_levels = levels;
+        }
     }
 
     pub fn set_refinery_access(&mut self, id: u32, apron: bool) -> bool {
@@ -550,7 +649,7 @@ impl Battle {
                 }
                 None => {
                     let pos = self.structures.partition_point(|s| s.id < id);
-                    self.structures.insert(pos, StructureFootprint { id, w, h, dock: DockAccess::None });
+                    self.structures.insert(pos, StructureFootprint { id, w, h, dock: DockAccess::None, roof_levels: 0 });
                 }
             }
         } else {
@@ -700,7 +799,18 @@ impl Battle {
                 if mode != MOBILITY_FLY && self.agents[i].motion.flags & super::FLAG_ON_BRIDGE != 0
                     && self.high_deck_at(c)
                 {
-                    self.deck_traffic.entry(c).or_default().id = u.id;
+                    // Keep an in-flight vehicle above the occupied cell
+                    // independently of the two objects' creation order.
+                    let prior = self.deck_traffic.get(&c).map_or(0, |deck| deck.id);
+                    let reserved = prior != 0 && self.index_of(prior)
+                        .is_some_and(|j| self.agents[j].motion.crush_layer == Some(true));
+                    let deck = self.deck_traffic.entry(c).or_default();
+                    if reserved {
+                        deck.covered = u.id;
+                    } else {
+                        if self.agents[i].motion.crush_layer == Some(true) { deck.covered = prior; }
+                        deck.id = u.id;
+                    }
                     if u.kind == super::KIND_INFANTRY {
                         let _ = self.infantry_claim_at(u.id, u.x, u.y, self.unit_sub_cell(u.id));
                     }
@@ -709,6 +819,10 @@ impl Battle {
                 if mode != MOBILITY_FLY {
                     let cur = self.occ.get(c).copied().unwrap_or(0);
                     if cur != 0 && cur != mark {
+                        if self.agents[(cur - 1) as usize].motion.crush_layer == Some(false) {
+                            self.occ_covered.insert(c, mark);
+                            continue;
+                        }
                         self.occ_covered.insert(c, cur);
                     }
                 }
@@ -1707,6 +1821,29 @@ mod tests {
     }
 
     #[test]
+    fn shipyard_opening_point_is_rechecked_from_the_actual_launch_side() {
+        let mut b = wet_duel(3, 3);
+        b.set_surfaces(water_rect(10, 10, 1, 1, 8, 8), open_map(10, 10));
+        assert!(b.reserve_structure(1, 4, 4));
+        let rally = b.shipyard_rendezvous(1, 3, 3).unwrap();
+        assert_eq!(rally, (4, 4));
+        assert_eq!(b.shipyard_departure((6, 7), rally), Some((2, 6)));
+        assert_eq!(b.shipyard_departure((7, 4), rally), Some((6, 2)));
+        assert_eq!(b.shipyard_departure((6, 7), (8, 6)), Some((8, 6)));
+    }
+
+    #[test]
+    fn shipyard_uses_centre_rings_and_a_user_rally_ray() {
+        let mut b = wet_duel(3, 3);
+        assert!(b.reserve_structure(1, 2, 2));
+        assert_eq!(b.shipyard_exit(3, 3, 2, 2, None), Some((3, 5)));
+        assert_eq!(b.shipyard_exit(3, 3, 2, 2, Some((0, 3))), Some((2, 4)));
+        assert_eq!(b.shipyard_exit(3, 3, 2, 2, Some((3, 0))), Some((4, 2)));
+        assert!(b.reinforce_exact(u(8, SIDE_PLAYER, KIND_TANK, 4, 2), MOBILITY_WATER));
+        assert_eq!(b.shipyard_exit(3, 3, 2, 2, Some((3, 0))), Some((3, 5)));
+    }
+
+    #[test]
     fn water_exit_row_major_ring_and_sealed_none() {
         let mut b = wet_duel(3, 3);
         assert!(b.reserve_structure(1, 2, 2)); // covers (3,3)(4,3)(3,4)(4,4)
@@ -1736,6 +1873,7 @@ mod tests {
             );
         }
         assert!(b.water_exit(3, 3, 2, 2).is_none(), "sealed ring");
+        assert!(b.shipyard_exit(3, 3, 2, 2, Some((5, 5))).is_none());
     }
 
     #[test]

@@ -637,6 +637,26 @@ impl Battle {
         true
     }
 
+    /// Clearance relative to the current travel surface. The air layer,
+    /// the ground stack and the producer's apron can have different owners.
+    /// Read the building under the aircraft, not an order's old producer.
+    fn flight_roof(&self, ui: usize) -> u32 {
+        let u = self.units[ui];
+        if u.kind != super::KIND_TANK || self.structures.is_empty() {
+            return 0;
+        }
+        let Some(cell) = self.cell_index(u.x, u.y) else { return 0 };
+        let mark = self.layer_mark(cell, MOBILITY_LAND);
+        let roof = |index: u32| {
+            let building = self.units.get(index.checked_sub(1)? as usize)?;
+            if building.kind != KIND_BASE || building.hp <= 0 {
+                return None;
+            }
+            Some(u32::from(self.footprint(building.id)?.roof_levels) * super::LEVEL_HEIGHT)
+        };
+        roof(mark).or_else(|| self.occ_covered.get(&cell).copied().and_then(roof)).unwrap_or(0)
+    }
+
     pub(super) fn advance_jumpjet(&mut self, ui: usize) -> bool {
         let profile = self.jet_profile(ui);
         let unit = self.units[ui];
@@ -864,6 +884,11 @@ impl Battle {
         } else {
             profile.height
         };
+        let target = if descend || level_off {
+            target
+        } else {
+            target.saturating_add(self.flight_roof(ui))
+        };
         self.agents[ui].motion.jet_target_height = target;
         self.agents[ui].motion.air_height = profile.approach_height(height, target);
         true
@@ -874,7 +899,7 @@ impl Battle {
         self.agents[ui].mobility == MOBILITY_FLY
             && !(profile.deploy_to_land && self.changing_deployment(ui))
             && profile.speed != 0
-            && self.agents[ui].motion.air_height > profile.height / 2
+            && self.agents[ui].motion.air_height.saturating_sub(self.flight_roof(ui)) > profile.height / 2
     }
 
     pub(super) fn jumpjet_samples(&self, ui: usize) -> Option<[(i16, i16); 2]> {

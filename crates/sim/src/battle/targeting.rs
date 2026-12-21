@@ -281,62 +281,38 @@ impl Battle {
         Some(best.map(|(_, id)| id))
     }
 
-    /// OpenTopped / limbo passive acquire from a carrier cell.
-    ///
-    /// `observer_ui` supplies cloak / disguise visibility (usually the carrier).
-    /// `firer_side` is the hostility seat (carrier side, or transport controller).
-    /// Candidates must be hostile, living, within the ground or air range, and visible to the
-    /// observer — never treat cloaked enemies as constant-visible.
-    pub(super) fn nearest_hostile_from_cell(
-        &self,
-        observer_ui: usize,
-        firer_side: u8,
-        cx: i32,
-        cy: i32,
-        ranges: [i32; 2],
-        no_passive: bool,
-    ) -> Option<u32> {
-        if no_passive || observer_ui >= self.units.len() {
-            return None;
+    /// Keep the best eligible contact, including its chosen weapon. Indexed
+    /// and linear searches break distance ties by stable unit id.
+    pub(super) fn nearest_hostile_from_cell<T>(
+        &self, observer: usize, radius: i32, select: impl Fn(usize) -> Option<T>,
+    ) -> Option<(usize, T)> {
+        let origin = self.units[observer];
+        let mut best = None;
+        let mut key = (i32::MAX, u32::MAX);
+        let mut visit = |ui: usize| {
+            let u = self.units[ui];
+            if ui == observer || u.hp <= 0 || !self.hostile(origin.side, u.side)
+                || !self.auto_candidate(ui) || !self.auto_target_visible(observer, ui)
+            {
+                return;
+            }
+            let score = (chebyshev(origin.x, origin.y, u.x, u.y), u.id);
+            if score < key && let Some(payload) = select(ui) {
+                best = Some((ui, payload));
+                key = score;
+            }
+        };
+        if let Some(state) = self.targeting.as_ref().filter(|s| s.ready)
+            && let Ok(r) = u16::try_from(radius)
+        {
+            let r = r.saturating_add(1).saturating_add(state.structure_span.max(1));
+            for p in state.grid.candidates(origin.x as u16, origin.y as u16, r) {
+                visit(p.id as usize);
+            }
+        } else {
+            for i in 0..self.units.len() { visit(i); }
         }
-        let mut best: Option<(i32, u32)> = None;
-        let berserk = observer_ui < self.units.len()
-            && self.is_berserk(self.units[observer_ui].id);
-        let attack_ff = observer_ui < self.abilities.rows.len()
-            && self.abilities.rows[observer_ui].attack_friendlies;
-        for (ui, u) in self.units.iter().enumerate() {
-            if u.hp <= 0 || ui == observer_ui {
-                continue;
-            }
-            let side_ok = if berserk {
-                ui < self.abilities.rows.len() && !self.abilities.rows[ui].berserk_friendly
-            } else if attack_ff {
-                true
-            } else {
-                self.hostile(firer_side, u.side)
-            };
-            if !side_ok {
-                continue;
-            }
-            if !self.auto_candidate(ui) {
-                continue;
-            }
-            if !self.auto_target_visible(observer_ui, ui) {
-                continue;
-            }
-            let d = chebyshev(cx, cy, u.x, u.y);
-            if d > ranges[usize::from(self.air_target(ui))] {
-                continue;
-            }
-            let better = match best {
-                None => true,
-                Some((bd, bid)) => d < bd || (d == bd && u.id < bid),
-            };
-            if better {
-                best = Some((d, u.id));
-            }
-        }
-        best.map(|(_, id)| id)
+        best
     }
 
     /// Inclusive Chebyshev query radius in cells for the spatial candidate square.
@@ -1155,7 +1131,7 @@ mod tests {
         assert!(b.is_cloaked(2));
         let oi = b.index_of(1).unwrap();
         // Cloaked 2 at dist 2 must lose to visible 3 at dist 3.
-        let hit = b.nearest_hostile_from_cell(oi, SIDE_PLAYER, 1, 1, [5; 2], false);
+        let hit = b.nearest_hostile_from_cell(oi, 5, |_| Some(())).map(|(i, _)| b.units[i].id);
         assert_eq!(hit, Some(3), "cloaked enemy must not win limbo passive scan");
     }
 }

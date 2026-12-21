@@ -444,6 +444,39 @@ impl Library {
         self.profile.uses_yuri_radar_events()
     }
 
+    // Store per-profile overrides outside the mounted game data. A missing
+    // override inherits the player's existing [Options] ShowHidden setting.
+    fn hidden_path(&self) -> std::io::Result<PathBuf> {
+        let dir = std::env::var_os("RERA21_CONFIG_DIR").map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config/rera21")))
+            .ok_or_else(|| std::io::Error::other("Missing settings folder"))?;
+        Ok(dir.join(match self.profile {
+            ProfileId::Ra2 => "show-hidden.ini",
+            ProfileId::Yuri => "show-hidden-md.ini",
+        }))
+    }
+
+    pub(crate) fn hidden_preference(&self) -> Option<bool> {
+        let data = std::fs::read(self.hidden_path().ok()?).ok()?;
+        let ini = Ini::parse(&data).ok()?;
+        match ini.get("Options", "ShowHidden")?.trim().to_ascii_lowercase().as_str() {
+            "yes" | "true" | "on" | "1" => Some(true),
+            "no" | "false" | "off" | "0" => Some(false),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn save_hidden_preference(&self, enabled: bool) -> std::io::Result<()> {
+        let path = self.hidden_path()?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let temp = path.with_extension(format!("{}.tmp", std::process::id()));
+        let value = if enabled { "yes" } else { "no" };
+        std::fs::write(&temp, format!("[Options]\nShowHidden={value}\n"))?;
+        std::fs::rename(temp, path)
+    }
+
     pub(crate) fn keyboard_file(&self) -> &'static str {
         match self.profile {
             ProfileId::Ra2 => "keyboard.ini",

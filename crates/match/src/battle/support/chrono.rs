@@ -1,224 +1,113 @@
-//! ChronoSphere: warp-out delay then exact-cell settle / crush / organic kill.
-
+//! Two-point relocation. The source freezes first. Arrival recovery is
+//! independent of that timer and belongs to each unit.
 use std::collections::HashMap;
 
-use rera21_sim::battle::{Battle, KIND_BASE, KIND_INFANTRY, MOBILITY_FLY};
+use rera21_sim::battle::{Battle, KIND_BASE, KIND_INFANTRY, LocomotorKind};
 
 use super::super::UnitMeta;
-use super::powers::{PowerGlobals, Powers, CELL_3X3};
+use super::powers::{CELL_3X3, Powers};
 use crate::rules::Rules;
 
-/// Defaults when General.ChronoDelay is missing.
-const DEFAULT_CHRONO_DELAY: u32 = 60;
+// Blast, arm the departure timer on the next visit, expire it after
+// 60 ticks, then process the departure on the following visit.
+const DEPARTURE_TICKS: u32 = 1 + 60 + 1;
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct ChronoGlobals {
     pub delay: u32,
-    pub pad_aircraft: Vec<String>,
-}
-
-impl ChronoGlobals {
-    pub(super) fn from_general(
-        delay: Option<u32>,
-        pad_aircraft: &[String],
-    ) -> Self {
-        Self {
-            delay: delay.unwrap_or(DEFAULT_CHRONO_DELAY).max(1),
-            pad_aircraft: pad_aircraft.to_vec(),
-        }
-    }
 }
 
 struct Pending {
     id: u32,
-    dest_x: i32,
-    dest_y: i32,
+    slot: usize,
 }
 
 pub(super) struct ChronoEffect {
     pub side: u8,
     pub x: i32,
     pub y: i32,
-    pub x2: i32,
-    pub y2: i32,
-    delay_left: u32,
+    x2: i32,
+    y2: i32,
+    recovery: u32,
+    settle_at: Option<u32>,
     pending: Vec<Pending>,
-    started: bool,
 }
 
 impl ChronoEffect {
-    pub(super) fn new(side: u8, x: i32, y: i32, x2: i32, y2: i32, delay: u32) -> Self {
+    pub(super) fn new(side: u8, x: i32, y: i32, x2: i32, y2: i32, recovery: u32) -> Self {
         Self {
-            side,
-            x,
-            y,
-            x2,
-            y2,
-            delay_left: delay.max(1),
+            side, x, y, x2, y2, recovery,
+            settle_at: None,
             pending: Vec::new(),
-            started: false,
         }
     }
 
-    /// Returns true when finished.
+    /// Both blast animations belong to the field, even on an empty source.
     pub(super) fn tick(
         &mut self,
         battle: &mut Battle,
         rules: &Rules,
         meta: &HashMap<u32, UnitMeta>,
-        globals: &PowerGlobals,
         powers: &mut Powers,
         missile_spawn: &HashMap<String, bool>,
     ) -> bool {
-        if !self.started {
-            self.started = true;
-            self.collect(battle, rules, meta, powers, missile_spawn);
-        }
-        if self.delay_left > 0 {
-            self.delay_left -= 1;
-        }
-        if self.delay_left > 0 {
-            return false;
-        }
-        self.settle(battle, rules, meta, globals, powers);
-        true
-    }
-
-    fn collect(
-        &mut self,
-        battle: &mut Battle,
-        rules: &Rules,
-        meta: &HashMap<u32, UnitMeta>,
-        powers: &mut Powers,
-        missile_spawn: &HashMap<String, bool>,
-    ) {
         let tick = battle.tick_count();
-        let hold_until = tick.saturating_add(self.delay_left.max(1));
-        for &(dx, dy) in &CELL_3X3 {
-            let sx = self.x.saturating_add(dx);
-            let sy = self.y.saturating_add(dy);
-            let dx2 = self.x2.saturating_add(dx);
-            let dy2 = self.y2.saturating_add(dy);
-            let mut ids = Vec::new();
-            battle.power_units_at(sx, sy, &mut ids);
-            for id in ids {
-                let Some(u) = battle.units().iter().find(|u| u.id == id && u.hp > 0) else {
-                    continue;
-                };
-                if u.kind == KIND_BASE {
-                    continue;
-                }
-                if u.x != sx || u.y != sy {
-                    continue;
-                }
-                if !powers.allows_hit(id, tick) {
-                    continue;
-                }
-                let type_id = meta
-                    .get(&id)
-                    .and_then(|m| m.type_id.as_deref())
-                    .unwrap_or("");
-                if missile_spawn
-                    .get(&type_id.to_ascii_lowercase())
-                    .copied()
-                    .unwrap_or(false)
+        let Some(settle_at) = self.settle_at else {
+            battle.chrono_blast(self.side, self.x, self.y, false);
+            battle.chrono_blast(self.side, self.x2, self.y2, true);
+            let settle_at = tick.saturating_add(DEPARTURE_TICKS);
+            self.settle_at = Some(settle_at);
+            let until = settle_at.saturating_add(1);
+            // One stable roster pass. A kill marks HP here; compaction is a
+            // separate simulation phase. No grid-wide scan per selected cell.
+            for i in 0..battle.units().len() {
+                let u = battle.units()[i];
+                if u.hp <= 0 || u.kind == KIND_BASE
+                    || u.x.abs_diff(self.x) > 1 || u.y.abs_diff(self.y) > 1
+                    || !powers.allows_hit(u.id, tick) || !battle.chrono_eligible(u.id)
                 {
                     continue;
                 }
-                let organic = battle.power_organic(id)
-                    || rules
-                        .get(type_id)
-                        .is_some_and(|t| t.kind == KIND_INFANTRY);
-                let teleporter = rules.get(type_id).is_some_and(|t| {
-                    rules
-                        .abilities(t.index)
-                        .is_some_and(|a| a.teleporter)
-                });
-                // Organic non-teleporters die; others warp if dest exists.
-                if organic && !teleporter {
-                    let _ = battle.power_destroy(id, 0);
+                let Some(slot) = CELL_3X3.iter().position(|&offset| offset == (u.x - self.x, u.y - self.y))
+                    else { continue };
+                let type_id = meta.get(&u.id).and_then(|m| m.type_id.as_deref()).unwrap_or("");
+                if missile_spawn.keys().any(|name| name.eq_ignore_ascii_case(type_id)) {
                     continue;
                 }
-                if !battle.power_in_bounds(dx2, dy2) {
-                    let _ = battle.power_destroy(id, 0);
+                let can_teleport = rules.get(type_id).is_some_and(|t| {
+                    t.locomotor == Some(LocomotorKind::Chrono)
+                        || rules.abilities(t.index).is_some_and(|a| a.teleporter)
+                });
+                if (u.kind == KIND_INFANTRY || battle.power_organic(u.id)) && !can_teleport {
+                    battle.power_destroy(u.id, 0);
                     continue;
                 }
-                let _ = battle.power_clear_orders(id);
-                powers.set_warped(id, hold_until);
-                // Match-side warp + sim invuln so projectiles skip during hold.
-                let _ = battle.power_arm_invulnerable(id, hold_until);
-                self.pending.push(Pending {
-                    id,
-                    dest_x: dx2,
-                    dest_y: dy2,
-                });
+                battle.power_clear_orders(u.id);
+                battle.hold_chrono(u.id, until);
+                powers.set_warped(u.id, until);
+                battle.power_arm_invulnerable(u.id, until);
+                self.pending.push(Pending { id: u.id, slot });
             }
+            self.pending.sort_unstable_by_key(|p| (p.slot, p.id));
+            return self.pending.is_empty();
+        };
+        if tick < settle_at {
+            return false;
         }
-    }
-
-    fn settle(
-        &mut self,
-        battle: &mut Battle,
-        rules: &Rules,
-        meta: &HashMap<u32, UnitMeta>,
-        globals: &PowerGlobals,
-        powers: &mut Powers,
-    ) {
-        let firer = 0u32;
-        for p in core::mem::take(&mut self.pending) {
+        let retry_delay = (tick > settle_at).then_some(self.recovery);
+        self.pending.retain(|p| {
             powers.clear_warped(p.id);
-            let _ = battle.power_clear_invulnerable(p.id);
-            let Some(u) = battle.units().iter().find(|u| u.id == p.id && u.hp > 0) else {
-                continue;
-            };
-            if u.kind == KIND_BASE {
-                continue;
+            battle.power_clear_invulnerable(p.id);
+            let (dx, dy) = CELL_3X3[p.slot];
+            if battle.settle_chrono(p.id, self.x2 + dx, self.y2 + dy, retry_delay) {
+                return false;
             }
-            let type_id = meta
-                .get(&p.id)
-                .and_then(|m| m.type_id.as_deref())
-                .unwrap_or("");
-            let is_pad_craft = globals
-                .chrono
-                .pad_aircraft
-                .iter()
-                .any(|n| n.eq_ignore_ascii_case(type_id));
-            let mobility = rules
-                .get(type_id)
-                .map(|t| t.mobility)
-                .unwrap_or(0);
-            if mobility == MOBILITY_FLY && !is_pad_craft {
-                let _ = battle.power_destroy(p.id, firer);
-                continue;
-            }
-            // Crush ground units at destination (baseline arrival crush).
-            battle.power_crush_at(p.dest_x, p.dest_y, p.id, firer);
-            if !battle.power_relocate(p.id, p.dest_x, p.dest_y) {
-                // Radial search 1..=15 like baseline RadialTileFinder max.
-                let mut placed = false;
-                'rings: for r in 1i32..=15 {
-                    for dy in -r..=r {
-                        for dx in -r..=r {
-                            if dx.abs().max(dy.abs()) != r {
-                                continue;
-                            }
-                            let nx = p.dest_x.saturating_add(dx);
-                            let ny = p.dest_y.saturating_add(dy);
-                            if !battle.power_in_bounds(nx, ny) {
-                                continue;
-                            }
-                            battle.power_crush_at(nx, ny, p.id, firer);
-                            if battle.power_relocate(p.id, nx, ny) {
-                                placed = true;
-                                break 'rings;
-                            }
-                        }
-                    }
-                }
-                if !placed {
-                    let _ = battle.power_destroy(p.id, firer);
-                }
-            }
-        }
+            let until = tick.saturating_add(2);
+            battle.hold_chrono(p.id, until);
+            powers.set_warped(p.id, until);
+            battle.power_arm_invulnerable(p.id, until);
+            true
+        });
+        self.pending.is_empty()
     }
 }

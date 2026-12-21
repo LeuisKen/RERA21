@@ -53,6 +53,7 @@ impl Battle {
         // Factory lane spawns via stacked occ insert; keep ability rows aligned.
         self.sync_binding_rows();
         self.resolve_movement();
+        self.tick_hovercraft();
         // Aircraft visit their approach mission before airports poll the
         // occupied berths, including ticks on which both timers expire.
         self.inspect_airports();
@@ -72,6 +73,7 @@ impl Battle {
         self.tick_bursts();
         self.tick_spin();
         self.advance_projectiles();
+        self.tick_open_topped();
         // Units commit their shots before the ordered projectile visit.
         self.aim_turrets();
         self.resolve_combat();

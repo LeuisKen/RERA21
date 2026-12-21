@@ -6,14 +6,14 @@ use super::{BUILDING_TOP_DY, CachedSprite, bounded_i32, section_get};
 use rera21_assets::shp::Frame;
 
 #[derive(Debug, Default)]
-pub(super) struct Profile {
+pub(crate) struct Profile {
     foundation: (i32, i32),
     shift: (i32, i32),
     adjust: i32,
 }
 
 impl Profile {
-    pub(super) fn read(section: Option<&[(String, String)]>, foundation: (i32, i32)) -> Self {
+    pub(crate) fn read(section: Option<&[(String, String)]>, foundation: (i32, i32)) -> Self {
         let shift = section_get(section, "ZShapePointMove")
             .and_then(|s| s.split_once(','))
             .map(|(x, y)| (bounded_i32(Some(x), 0), bounded_i32(Some(y), 0)))
@@ -38,28 +38,40 @@ impl Profile {
     }
 
     pub(super) fn bake(&self, sprite: &mut CachedSprite, sheet: Option<&Frame>, building_up: bool) {
-        let Some(bottom) = sprite.image.shp_bottom else {
+        self.bake_image(
+            &mut sprite.image,
+            (sprite.ox, sprite.oy),
+            sheet,
+            building_up,
+        );
+        sprite.bytes = sprite.image.storage_bytes();
+    }
+
+    pub(crate) fn bake_image(
+        &self,
+        image: &mut crate::canvas::Image,
+        (ox, oy): (i32, i32),
+        sheet: Option<&Frame>,
+        building_up: bool,
+    ) {
+        let Some(bottom) = image.shp_bottom else {
             return;
         };
         // The shared template supports up to seven columns. Larger footprints
         // and sets without the sheet use the ordinary upright SHP gradient.
         let Some(frame) = sheet.filter(|_| self.foundation.0 < 8) else {
-            sprite
-                .image
-                .cache_relief(self.adjust, Some(bottom), |_, y| (y - bottom).div_euclid(3));
-            sprite.bytes = sprite.image.storage_bytes();
+            image.cache_relief(self.adjust, Some(bottom), |_, y| (y - bottom).div_euclid(3));
             return;
         };
         let (dx, dy) = self.offset(frame, building_up);
-        let left = dx + sprite.ox;
-        let top = dy + sprite.oy;
+        let left = dx + ox;
+        let top = dy + oy;
         // Seed at the last row of the body crop with the common two-row
         // foreground bias. Neither sheet padding nor shadow bounds affect it.
         let seed = -(bottom - 1) - 2;
-        sprite.image.cache_relief(self.adjust, None, |x, y| {
+        image.cache_relief(self.adjust, None, |x, y| {
             seed - sample(frame, left + x, top + y)
         });
-        sprite.bytes = sprite.image.storage_bytes();
     }
 }
 

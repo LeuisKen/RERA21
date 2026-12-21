@@ -1,4 +1,4 @@
-//! Ground war-factory vehicle exit: apron paint, exact spawn, delayed lane drive.
+//! Vehicle production exits, with separate apron and vertical launch paths.
 //! Callers supply exit start / door `end_x` / deploy delay; this module never spirals.
 
 use super::{
@@ -17,6 +17,8 @@ pub(super) struct FactoryExit {
     pub lane_y: i32,
     pub start_x: i32,
     pub mode: u8,
+    pub unload_rate: u32,
+    pub visit: u32,
     /// Optional post-door rally; `i32::MIN` means none.
     pub rally_x: i32,
     pub rally_y: i32,
@@ -65,10 +67,37 @@ impl Battle {
         if !self.factory_spawn_mode_ok(mode) {
             return false;
         }
+        self.spawn_factory_product(unit, mode, producer, end_x, delay, rally, 0)
+    }
+
+    /// Reserve the launch cell inside the producer. The aircraft starts
+    /// on the ground and acquires an air slot only at actual liftoff.
+    pub fn spawn_factory_aircraft(
+        &mut self,
+        unit: Unit,
+        producer: u32,
+        delay: u32,
+        unload_rate: u32,
+        destination: (i32, i32),
+    ) -> bool {
+        if !self.in_bounds(destination.0, destination.1) {
+            return false;
+        }
+        self.spawn_factory_product(
+            unit, super::MOBILITY_FLY, producer, unit.x, delay, Some(destination),
+            unload_rate,
+        )
+    }
+
+    fn spawn_factory_product(
+        &mut self, unit: Unit, mode: u8, producer: u32, end_x: i32, delay: u32,
+        rally: Option<(i32, i32)>, unload_rate: u32,
+    ) -> bool {
+        let roof = mode == super::MOBILITY_FLY;
         if unit.hp <= 0 || unit.kind == KIND_BASE {
             return false;
         }
-        // Ground war-factory products only (land vehicles).
+        // Aircraft-type pad products and infantry have separate admission.
         if unit.kind != KIND_TANK {
             return false;
         }
@@ -124,7 +153,7 @@ impl Battle {
             return false;
         }
         let door_x = factory_door_x(factory.x, fp.w, self.has_factory_apron(producer));
-        if end_x != door_x || unit.y < factory.y || unit.y >= factory.y.saturating_add(fp.h) {
+        if !roof && end_x != door_x {
             return false;
         }
 
@@ -144,18 +173,28 @@ impl Battle {
             lane_y: sy,
             start_x: sx,
             mode,
+            unload_rate,
+            visit: 1,
             rally_x,
             rally_y,
         };
         self.ensure_occupancy();
-        if !self.factory_lane_clear(&exit, sx, true) {
+        if roof {
+            let Some(cell) = self.cell_index(sx, sy) else { return false };
+            if self.layer_mark(cell, MOBILITY_LAND) != (pi + 1) as u32
+                || self.occ_covered.contains_key(&cell)
+                || !self.spawn_cell_open_ready(sx, sy, super::MOBILITY_FLY)
+            {
+                return false;
+            }
+        } else if !self.factory_lane_clear(&exit, sx, true) {
             return false;
         }
 
         let pos = self.units.partition_point(|u| u.id < id);
         self.units.insert(pos, unit);
         let mut agent = idle_agent();
-        agent.mobility = mode;
+        agent.mobility = if roof { MOBILITY_LAND } else { mode };
         agent.factory_producer = Some(producer);
         self.agents.insert(pos, agent);
         self.note_spawned_id(id);
@@ -169,11 +208,23 @@ impl Battle {
         true
     }
 
+    /// A completed vehicle starts aligned with the factory outlet, even
+    /// after scenario setup when map-facing initialization no longer applies.
+    pub fn face_factory_exit(&mut self, id: u32) {
+        if let Some(ui) = self.index_of(id) {
+            self.set_rolling_heading(ui, super::turret::yaw32_from_delta(1, 0));
+        }
+    }
+
     /// Active delivery for factory `id`: `(vehicle_id, elapsed_ticks)`.
     pub fn factory_delivery(&self, id: u32) -> Option<(u32, u32)> {
         let e = self.factory_exit_by_producer(id)?;
         let elapsed = self.tick.saturating_sub(e.start_tick);
         Some((e.vehicle, elapsed))
+    }
+
+    pub fn factory_roof_open(&self, id: u32) -> bool {
+        self.factory_exit_by_producer(id).is_some_and(|exit| exit.mode == super::MOBILITY_FLY)
     }
 
     /// Whether unit index is mid factory-lane delivery (blocks ordinary move / fire).
@@ -246,9 +297,8 @@ impl Battle {
         self.prune_factory_exits();
         let mut i = 0;
         while i < self.factory_exits.len() {
-            let producer = self.factory_exits[i].producer;
             let before = self.factory_exits.len();
-            self.tick_one_factory_exit(producer);
+            self.tick_one_factory_exit(i);
             if self.factory_exits.len() < before {
                 // Entry removed; next item shifted into `i`.
                 continue;
@@ -257,10 +307,9 @@ impl Battle {
         }
     }
 
-    fn tick_one_factory_exit(&mut self, producer: u32) {
-        let Some(exit) = self.factory_exit_by_producer(producer).copied() else {
-            return;
-        };
+    fn tick_one_factory_exit(&mut self, slot: usize) {
+        let exit = self.factory_exits[slot];
+        let producer = exit.producer;
         let Some(vi) = self.index_of(exit.vehicle) else {
             self.clear_factory_exit(producer);
             return;
@@ -280,6 +329,30 @@ impl Battle {
         }
 
         let elapsed = self.tick.saturating_sub(exit.start_tick);
+        if exit.mode == super::MOBILITY_FLY {
+            if elapsed < exit.visit {
+                return;
+            }
+            // The producer samples release AND clearance on its unload
+            // visits. Roof height affects the flight path, but the hatch
+            // waits for the craft to gain its normal flying clearance.
+            if elapsed >= exit.delay {
+                if self.agents[vi].factory_producer.take().is_some() {
+                    self.move_to(&[exit.vehicle], exit.rally_x, exit.rally_y);
+                }
+                let m = &self.agents[vi].motion;
+                let left = (self.units[vi].x, self.units[vi].y) != (exit.start_x, exit.lane_y);
+                if left || (m.air_height > 0 && (m.jet == 0 || m.air_height >= self.jet_profile(vi).height)) {
+                    self.clear_factory_exit(producer);
+                    return;
+                }
+            }
+            if exit.unload_rate != 0 {
+                let interval = exit.unload_rate.saturating_add(self.scenario_rng.range(0..=2));
+                self.factory_exits[slot].visit = elapsed.saturating_add(interval);
+            }
+            return;
+        }
         if elapsed < exit.delay {
             // Still deploying: keep clearing the door for a later retry by the caller.
             let _ = self.factory_lane_clear(&exit, exit.start_x, true);

@@ -322,55 +322,108 @@ impl Battle {
         true
     }
 
-    /// Exact-cell relocate for chrono settle (any living mobile unit, not worker-gated).
-    /// Destination must be in-bounds, terrain-passable, ground layer free (or self).
+    pub fn chrono_blast(&mut self, side: u8, x: i32, y: i32, destination: bool) {
+        if self.in_bounds(x, y) {
+            self.combat_visuals.push(super::CombatVisual {
+                tick: self.tick,
+                target: 0,
+                x,
+                y,
+                deck: 0,
+                side,
+                footprint: (1, 1),
+                kind: super::CombatVisualKind::ChronoBlast { destination },
+            });
+        }
+    }
+
+    pub fn chrono_eligible(&self, id: u32) -> bool {
+        self.index_of(id).is_some_and(|i| {
+            self.units[i].hp > 0 && self.units[i].kind != KIND_BASE
+                && self.agents[i].mobility != MOBILITY_FLY && !self.is_carried(id)
+                && self.agents[i].motion.bridge_fall == 0 && !self.factory_delivering(i)
+                && !self.chrono_frozen(i) && !self.status_invulnerable(id)
+        })
+    }
+
+    /// A war factory ramp is traversable, but it is still part of the
+    /// foundation. Landing is a placement, not a step along that ramp.
+    fn warp_site(&self, ui: usize, x: i32, y: i32) -> Option<(usize, bool)> {
+        let id = self.units[ui].id;
+        let (ci, deck) = self.move_surface(x, y, self.agents[ui].mobility, Some(id))?;
+        let upper = deck && self.high_deck_at(ci);
+        let mark = self.deck_mark(ci, upper);
+        if mark != 0 && mark != ui as u32 + 1 || !upper && self.apron_east_held(x, y, None) {
+            return None;
+        }
+        Some((ci, deck))
+    }
+
+    /// Exact-cell relocation, including sub-cell and bridge occupancy.
     pub fn power_relocate(&mut self, id: u32, x: i32, y: i32) -> bool {
-        if self.winner.is_some() {
-            return false;
-        }
-        let Some(ui) = self.index_of(id) else {
-            return false;
-        };
-        let u = self.units[ui];
-        if u.hp <= 0 || u.kind == KIND_BASE || !self.unit_mobile(ui) {
-            return false;
-        }
-        let mode = self.agents[ui].mobility;
-        if mode == MOBILITY_FLY {
-            return false;
-        }
-        if self.is_carried(id) {
-            return false;
-        }
-        if u.x == x && u.y == y {
-            return true;
-        }
-        if !self.in_bounds(x, y) || !self.terrain_passable(x, y, mode) {
+        let Some(ui) = self.index_of(id) else { return false };
+        if !self.can_relocate(ui) {
             return false;
         }
         self.ensure_occupancy();
-        let Some(ci) = self.cell_index(x, y) else {
-            return false;
-        };
-        let occ = self.layer_mark(ci, mode);
-        if occ != 0 {
-            let oi = occ.saturating_sub(1) as usize;
-            if oi != ui {
-                return false;
-            }
+        let Some((ci, deck)) = self.warp_site(ui, x, y) else { return false };
+        self.commit_warp(ui, (x, y), ci, deck, false, None);
+        true
+    }
+
+    fn can_relocate(&self, ui: usize) -> bool {
+        let u = self.units[ui];
+        self.winner.is_none() && u.hp > 0 && u.kind != KIND_BASE
+            && self.unit_mobile(ui) && !self.is_carried(u.id)
+            && self.agents[ui].mobility != MOBILITY_FLY
+    }
+
+    /// Attempt the requested cell first. Occupation by a foundation costs
+    /// one extra process step before the alternative landing is committed.
+    /// The recovery timer is written only by that retry and persists on the unit.
+    pub fn settle_chrono(
+        &mut self, id: u32, x: i32, y: i32, retry_delay: Option<u32>,
+    ) -> bool {
+        let Some(ui) = self.index_of(id) else { return true };
+        if !self.can_relocate(ui) {
+            return true;
         }
-        self.leave_stance(ui);
-        self.clear_scenario_orders(ui);
-        self.occ_clear_unit_cells(ui);
-        self.units[ui].x = x;
-        self.units[ui].y = y;
-        self.set_layer_mark(ci, mode, (ui as u32).saturating_add(1));
-        self.occ_dirty = false;
-        let batch = [id];
-        self.cancel_boarding(&batch);
-        self.cancel_capture(&batch);
-        self.cancel_garrison(&batch);
-        self.invalidate_targeting_index();
+        self.ensure_occupancy();
+        let (x, y, ci, deck) = if let Some(delay) = retry_delay {
+            self.agents[ui].sphere_recovery = delay;
+            let mut cells = super::rings::Rings::new(x, y, self.width, self.height);
+            let Some(site) = cells.find_map(|(cx, cy)| {
+                self.warp_site(ui, cx, cy).map(|(ci, deck)| (cx, cy, ci, deck))
+            }) else {
+                self.power_destroy(id, 0);
+                return true;
+            };
+            site
+        } else {
+            self.begin_warp(ui);
+            let mode = self.agents[ui].mobility;
+            let on_bridge = self.terrain_grid().and_then(|g| g.get(x, y)).is_some_and(|c| c.has_bridge());
+            let incompatible = !on_bridge && (self.cell_is_water(x, y) && mode == MOBILITY_LAND
+                || !self.cell_is_water(x, y) && mode == super::MOBILITY_WATER && self.surfaces);
+            if !self.in_bounds(x, y) || incompatible {
+                self.power_destroy(id, 0);
+                return true;
+            }
+            self.power_crush_at(x, y, id, 0);
+            if self.units[ui].hp <= 0 {
+                return true;
+            }
+            let Some((ci, deck)) = self.warp_site(ui, x, y) else { return false };
+            (x, y, ci, deck)
+        };
+        let position = self.finish_warp(ui, (x, y), ci, deck, false);
+        // Both paths release the ring one tick after departure. A blocked
+        // placement already used that tick to retry, so it plays immediately.
+        self.emit_visual(ui, super::CombatVisualKind::WarpArrival {
+            position,
+            defer_ring: retry_delay.is_none(),
+        });
+        self.agents[ui].warp_until = self.tick.saturating_add(self.agents[ui].sphere_recovery.max(1));
         true
     }
 
@@ -384,14 +437,21 @@ impl Battle {
             if u.hp <= 0 || u.id == except || u.kind == KIND_BASE {
                 continue;
             }
-            if u.x == x && u.y == y {
+            if u.x == x && u.y == y && self.mobility_of(u.id) != MOBILITY_FLY {
                 self.order_ids.push(u.id);
             }
         }
-        let doomed = core::mem::take(&mut self.order_ids);
-        for id in doomed {
-            let _ = self.power_destroy(id, firer_id);
+        let mut doomed = core::mem::take(&mut self.order_ids);
+        for id in doomed.drain(..) {
+            if self.status_invulnerable(id) {
+                self.power_destroy(except, firer_id);
+                break;
+            }
+            if self.power_destroy(id, firer_id) && let Some(i) = self.index_of(id) {
+                self.occ_clear_unit_cells(i);
+            }
         }
+        self.order_ids = doomed;
     }
 
     /// Clear orders on a living unit (chrono warp-out hold).
@@ -565,6 +625,30 @@ mod tests {
         assert!(b.power_relocate(1, 5, 5));
         assert_eq!((b.units()[0].x, b.units()[0].y), (5, 5));
         assert!(!b.power_relocate(1, 99, 99));
+    }
+
+    #[test]
+    fn sphere_retries_on_factory_apron_and_recovers_at_the_alternate_cell() {
+        let mut b = open(vec![
+            Unit { id: 1, side: SIDE_PLAYER, x: 3, y: 8, hp: 100, kind: KIND_TANK },
+            Unit { id: 2, side: SIDE_PLAYER, x: 3, y: 4, hp: 100, kind: KIND_BASE },
+        ]);
+        assert!(b.reserve_structure(2, 5, 3));
+        assert!(b.set_factory_apron(2));
+        assert!(b.passable_for(7, 4, 1));
+        assert!(!b.settle_chrono(1, 7, 4, None));
+        assert_eq!((b.units()[0].x, b.units()[0].y), (3, 8));
+        b.tick();
+        assert!(b.settle_chrono(1, 7, 4, Some(60)));
+        assert_eq!((b.units()[0].x, b.units()[0].y), (6, 3));
+        assert!(b.combat_visuals().iter().any(|e| matches!(
+            e.kind, crate::battle::CombatVisualKind::WarpArrival { defer_ring: false, .. }
+        )));
+        for _ in 0..60 {
+            assert!(b.in_chrono_transition(1));
+            b.tick();
+        }
+        assert!(!b.in_chrono_transition(1));
     }
 
     #[test]

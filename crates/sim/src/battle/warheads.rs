@@ -356,9 +356,9 @@ impl Battle {
         if effects.temporal {
             result.applied_special = true;
             result.detonate_normally = false;
-            if !self.status_invulnerable(self.units[ti].id) {
-                let _ = self.status_temporal_acquire(ai, ti);
-            }
+            // An existing temporal link repels ordinary damage but accepts
+            // additional emitters. The acquisition gate handles other shields.
+            let _ = self.status_temporal_acquire(ai, ti);
             return result;
         }
 

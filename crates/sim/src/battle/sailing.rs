@@ -622,6 +622,25 @@ mod tests {
     }
 
     #[test]
+    fn water_drive_turns_without_stopping_at_the_last_axial_cell() {
+        let mut b = ship_at(192, 10);
+        b.move_to(&[1], 6, 1);
+        let mut entered = false;
+        let mut exited = false;
+        for _ in 0..180 {
+            b.tick();
+            let track = b.agents[0].motion.track;
+            entered |= track.bending() && !track.exiting();
+            exited |= track.exiting();
+            let ([x, y, _], _) = b.surface_position(1).unwrap();
+            assert_ne!((x, y), (7 * 256, 2 * 256));
+        }
+        assert!(entered && exited);
+        let ([x, y, _], _) = b.surface_position(1).unwrap();
+        assert_eq!((x, y), (6 * 256, 256));
+    }
+
+    #[test]
     fn ship_turns_then_pays_acceleration_and_braking_on_the_live_track() {
         let mut b = ship(192);
         b.move_to(&[1], 13, 2);

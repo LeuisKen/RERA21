@@ -96,7 +96,7 @@ pub fn accept_effects(
             previous.and_then(Snapshot::from).map_or(&[][..], |s| s.units)
         };
         let delta = beams::muzzle_delta_for(art, units, shot);
-        art.note_round(lib, land, units, shot, delta);
+        art.note_round(lib, land, units, shot, delta, samples.rider_type(shot));
     }
     art.advance_rounds(lib, land, snap.units, snap.tick, samples, snap.impacts);
     for hit in snap.impacts {
@@ -191,6 +191,11 @@ pub fn draw(
     art.paint_rounds(c, land, cam, snap.tick);
     // The thrown pieces are obscured by the hull blast until they clear it.
     art.paint_debris(c, lib, cam);
+    let placement = match &input.mode {
+        Mode::ChronoTarget { source, tick, .. } => Some((*source, *tick)),
+        _ => None,
+    };
+    art.paint_chrono_source(c, lib, land, cam, placement, snap.tick);
     art.paint_combat(c, land, cam, snap.tick, light);
     art.paint_grounded_canopies(c, land, cam, snap.tick);
     if let BattleResponse::State { descents: Some(drops), .. } = state {
@@ -201,7 +206,26 @@ pub fn draw(
     if let Some(s) = session {
         hazards::draw_charges(c, lib, art, &snap, poses, s);
     }
+    art.paint_hidden(c, lib, snap.tick, &markers.order, &decor.cover);
     finish_world(c, fog, &markers, art, cargo, session);
+    if let Some(session) = session {
+        let armed = match &input.mode {
+            Mode::Support(key) => session.chrono_preview(key, false),
+            Mode::ChronoTarget { key, .. } => session.chrono_preview(key, true),
+            _ => None,
+        };
+        if let Some((range, lines)) = armed
+            && range > 0.0
+            && (0..VIEW_W).contains(&input.hover.0) && (0..VIEW_H).contains(&input.hover.1)
+            && let Some(hit) = land.pointer_cell(
+                input.hover.0 + cam.0 - ORIGIN_X, input.hover.1 + cam.1 - ORIGIN_Y, session,
+            )
+        {
+            let (wx, wy) = land.world_lifted(hit.xy.0, hit.xy.1, hit.lift);
+            let center = (ORIGIN_X + wx - cam.0, ORIGIN_Y + wy - cam.1 - HALF_H);
+            draw_chrono_range(c, center, range, lines, art.beam_house_rgb(SIDE_PLAYER), snap.tick);
+        }
+    }
     draw_cursors(c, land, state, input, cam, snap.units, session);
     draw_marquee(c, input.drag);
     markers.hover
@@ -363,6 +387,21 @@ fn draw_units<'a>(
 
     // Detached shadows are painted onto the surface, never on top of a body.
     art.paint_falling_shadows(c, land, cam, snap.tick);
+    let hover_shadows = session.into_iter().flat_map(|s| s.visible_hover_clearances())
+        .filter_map(|(id, _)| {
+            let unit = unit_by_id(snap.units, id)?;
+            let pose = &poses[poses.binary_search_by_key(&id, |p| p.id).ok()?];
+            (pose.shadow_drop > 0).then_some((pose, unit))
+        });
+    for (pose, unit) in hover_shadows {
+        if !unit_in_view(unit, pose.x, pose.y, art) { continue; }
+        let sprite = flight_pose(art, session, unit, pose);
+        if let Some((img, ox, oy)) = art.flight_sprite(
+            lib, unit_type_id_ref(unit), unit.id, snap.tick, sprite, None, true,
+        ) {
+            c.blit(img, pose.x + ox, pose.y + pose.shadow_drop + oy);
+        }
+    }
     for &(pose, unit) in order.iter().rev().take_while(|(_, u)| u.air_height != 0) {
         let sprite = flight_pose(art, session, unit, pose);
         let windup = infantry_windup(lib, art, session, unit, pose.facing);
@@ -397,7 +436,7 @@ fn draw_units<'a>(
     }
     terrain.sort_unstable_by_key(|&(key, _)| key);
     let mut terrain = terrain.into_iter().peekable();
-    let mut walls = crate::canvas::depth::Walls::default();
+    let mut walls = std::mem::take(&mut decks.scenery);
     let mut hover = HoverPick::new(input);
     if let (Some((x, y)), Some(session)) = (hover.point, session) {
         let (wx, wy) = crate::game::screen_to_world(cam, x, y);
@@ -529,8 +568,14 @@ fn draw_units<'a>(
                 }
                 // Sprite already embeds soft shadow + real shape for SHP/VXL.
                 // Target-click flash lights body pixels only (shadows untouched).
+                let opacity = mask.map_or(255, |m| m.opacity);
+                let opacity = if session.is_some_and(|s| s.in_chrono_transition(unit.id)) {
+                    opacity.div_ceil(2)
+                } else {
+                    opacity
+                };
                 c.blit_faded(img, pose.x + ox, pose.y + oy,
-                    light.body_in_shade(land, unit, pose.flash_q8, shade), mask.map_or(255, |m| m.opacity));
+                    light.body_in_shade(land, unit, pose.flash_q8, shade), opacity);
                 if unit.kind == KIND_VEHICLE
                     && let Some(time) = session.and_then(|s| s.harvest_animation(unit.id))
                 {
@@ -941,13 +986,12 @@ fn unit_sprite<'a>(
         let damaged = art.building_damaged(unit.hp, unit_hp_max(unit));
         if buildup.is_none() {
             if let Some((_, elapsed)) = door::unit_factory_delivery(session, unit) {
-                let time = (tick, elapsed);
-                // Short-lived .is_some() probe — borrow ends before return / fallback.
-                if art
-                    .factory_door(lib, type_id, owner, damaged, time, true)
-                    .is_some()
-                {
-                    return art.factory_door(lib, type_id, owner, damaged, time, true);
+                let roof = session.is_some_and(|s| s.factory_roof_open(unit.id));
+                if let Some(age) = door::door_age(roof, elapsed) {
+                    let time = (tick, age);
+                    if art.factory_door(lib, type_id, owner, damaged, time, true, roof).is_some() {
+                        return art.factory_door(lib, type_id, owner, damaged, time, true, roof);
+                    }
                 }
             }
         }
@@ -966,7 +1010,7 @@ fn unit_sprite<'a>(
     } else {
         None
     };
-    if unit.air_height > 0 {
+    if unit.air_height > 0 || (unit.kind == KIND_VEHICLE && pose.shadow_drop > 0) {
         let body_tick = rotor.map_or(tick, |(frame, _)| frame);
         return art.flight_sprite(lib, type_id, unit.id, body_tick, flight_pose(art, session, unit, pose), windup, false);
     }
@@ -1076,6 +1120,46 @@ fn sprite_body_hit(
     }
     let a = img.pixels[(ly * img.w + lx) * 4 + 3];
     a > SHADOW_ALPHA
+}
+
+// Project a circular footprint onto the isometric grid. Work in device
+// pixels so overlapping sub-pixel lines cannot inflate the amount of work.
+fn draw_chrono_range(
+    c: &mut Canvas, (x, y): (i32, i32), range: f32, lines: u32, rgb: [u8; 3], tick: u32,
+) {
+    let pixels = f64::from(HALF_W) * std::f64::consts::SQRT_2;
+    let last = (f64::from(range) * f64::from(lines)).floor() as u64;
+    let mut index = 0u64;
+    while index <= last {
+        let radius = if lines == 0 { f64::from(range.trunc()) } else { index as f64 / f64::from(lines) };
+        let rx = ((radius + 0.5) * pixels) as i32;
+        if rx > 2 * (VIEW_W + VIEW_H) {
+            break; // The whole circumference is now outside the tactical viewport.
+        }
+        let ry = rx / 2;
+        let phase = ((u64::from(tick) + index) % 20).abs_diff(10) as u32;
+        let [r, g, b] = rgb.map(|v| (u32::from(v) * (155 + 10 * phase) / 255) as u8);
+        let mut plot = |dx, dy| {
+            for px in [x - dx, x + dx] {
+                for py in [y - dy, y + dy] {
+                    put_battlefield(c, px, py, [r, g, b, 255]);
+                }
+            }
+        };
+        // Sample along the longer local tangent, then close the steep ends.
+        let mut prev = ry;
+        for dx in 0..=rx {
+            let dy = (f64::from(ry) * (1.0 - f64::from(dx * dx) / f64::from(rx * rx)).sqrt()).round() as i32;
+            plot(dx, dy);
+            for gap in (dy + 1)..prev {
+                let edge = f64::from(rx) * (1.0 - f64::from(gap * gap) / f64::from(ry * ry)).sqrt();
+                plot(edge.round() as i32, gap);
+            }
+            prev = dy;
+        }
+        let next = ((f64::from(rx + 1) / pixels - 0.5) * f64::from(lines)).ceil() as u64;
+        index = (index + 1).max(next);
+    }
 }
 
 fn draw_cursors(

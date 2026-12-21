@@ -193,11 +193,29 @@ impl Motion {
 
     /// Sync tracks and stamp each unit's match deck elev for screen lift.
     pub fn update_with_session(&mut self, state: &BattleResponse, session: &BattleSession) {
+        for (id, x, y, tick) in session.warp_arrivals() {
+            self.note_warp(id, x, y, tick);
+        }
         self.sync_snapshot(
             state,
             |id, x, y| session.deck_elevation(id, x, y),
             |id| session.infantry_sub_cell(id),
         );
+    }
+
+    /// A teleport is a discontinuity even for adjacent tiles. Keep facing,
+    /// then let a later movement in the same batch interpolate from here.
+    fn note_warp(&mut self, id: u32, x: i32, y: i32, tick: u32) {
+        if let Some(track) = self.tracks.get_mut(&id) {
+            track.cell_x = x;
+            track.cell_y = y;
+            track.from_x = f64::from(x);
+            track.from_y = f64::from(y);
+            track.start_tick = tick;
+            track.idle_since = tick;
+            track.stride_dur = 0;
+            track.moving = false;
+        }
     }
 
     /// Test helper: stamp deck elev without a live [`BattleSession`].
@@ -240,6 +258,16 @@ impl Motion {
             |id, x, y| session.deck_elevation(id, x, y),
             |id| session.drive_samples(id),
         );
+        // Keep depth, pointer cell and shadow on the travel surface.
+        for (id, clearance) in session.visible_hover_clearances() {
+            if let Ok(i) = poses.binary_search_by_key(&id, |p| p.id) {
+                let pose = &mut poses[i];
+                let lift = air_lift(clearance);
+                pose.y -= lift;
+                pose.shadow_drop += lift;
+                pose.cell_offset.1 += lift;
+            }
+        }
         // The gap removes the deck immediately. Only lower the actor's feet;
         // it must still pass behind surviving sections and ground scenery.
         for (id, height) in session.visible_bridge_falls() {
@@ -484,10 +512,8 @@ impl Motion {
             track.from_spot = track.to_spot;
             track.to_spot = spot;
             if is_stride_teleport(dx, dy) {
-                // Snap position with no lerp (same as true teleports). Facing uses
-                // the overall map delta so multi-cell host batches do not reset to 0.
-                // TODO(compat): cannot tell chronoshift/true teleport from multi-cell
-                // batch steps; replace once a teleport flag or per-step history exists.
+                // True warps have already rebased the track. A remaining
+                // multi-cell delta came from several moves in one host batch.
                 if dx != 0 || dy != 0 {
                     track.facing = facing_from_delta(dx, dy);
                 }
@@ -1193,6 +1219,12 @@ mod tests {
         };
         motion.update(&state_with(0, vec![u0.clone()]));
         let mut u1 = u0;
+        let heading = motion.tracks[&7].facing;
+        motion.note_warp(7, 2, 1, 1);
+        u1.x = 2;
+        motion.update(&state_with(1, vec![u1.clone()]));
+        assert_eq!(motion.tracks[&7].facing, heading);
+        assert!(!motion.tracks[&7].moving);
         u1.x = 5;
         u1.y = 1;
         u1.stride = 10;

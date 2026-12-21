@@ -5,10 +5,8 @@
 //! `pace` / `flags`). Nested under `motion` via `#[path]` so `battle.rs` stays
 //! untouched. Terrain speed, occupancy, and hull facing use wired battle helpers.
 
-use alloc::vec::Vec;
-
 use super::super::{
-    Battle, KIND_BASE, KIND_INFANTRY, KIND_TANK, MOBILITY_FLY, MOBILITY_LAND, MOBILITY_WATER, Order,
+    Battle, CombatVisualKind, KIND_BASE, KIND_INFANTRY, KIND_TANK, MOBILITY_FLY, MOBILITY_LAND, MOBILITY_WATER, Order,
 };
 use crate::map::terrain::SpeedClass;
 use crate::movement::Facing;
@@ -105,7 +103,7 @@ impl MoveZone {
 /// Chrono delay rules (General chrono* integers). Distances are lepton-scale.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ChronoRules {
-    /// When false, chrono tick teleports immediately without a warp hold.
+    /// When false, the post-arrival hold is constant.
     pub trigger: bool,
     /// Distances below this use `min_delay` instead of `dist / factor`.
     pub range_min: u32,
@@ -118,9 +116,9 @@ impl Default for ChronoRules {
     fn default() -> Self {
         Self {
             trigger: true,
-            range_min: 256,
-            min_delay: 15,
-            distance_factor: 256,
+            range_min: 0,
+            min_delay: 16,
+            distance_factor: 48,
         }
     }
 }
@@ -202,25 +200,26 @@ pub fn can_crush(source: CrushProfile, target: CrushTarget) -> bool {
 
 /// Chrono warp delay in ticks for a lepton-scale distance.
 pub fn chrono_delay(dist: u32, rules: ChronoRules) -> u16 {
-    if !rules.trigger {
-        return 0;
-    }
-    if dist < rules.range_min {
+    if !rules.trigger || dist < rules.range_min || rules.distance_factor == 0 {
         return rules.min_delay;
     }
-    if rules.distance_factor == 0 {
-        return rules.min_delay;
-    }
-    let ticks = dist / rules.distance_factor;
-    ticks.min(u32::from(u16::MAX)) as u16
+    (dist / rules.distance_factor).clamp(u32::from(rules.min_delay), u32::from(u16::MAX)) as u16
 }
 
-/// Manhattan lepton distance between cell centres (256 leptons per cell).
+/// Geometric distance; no platform-dependent floating point or route length.
+fn warp_distance(from: [i32; 3], to: [i32; 3]) -> u32 {
+    let mut squared = 0u64;
+    for axis in 0..3 {
+        let d = u64::from(from[axis].abs_diff(to[axis]));
+        squared = squared.saturating_add(d * d);
+    }
+    squared.isqrt() as u32
+}
+
 #[inline]
 pub fn cell_lepton_dist(ax: i32, ay: i32, bx: i32, by: i32) -> u32 {
-    let dx = ax.abs_diff(bx) as u32;
-    let dy = ay.abs_diff(by) as u32;
-    dx.saturating_add(dy).saturating_mul(256)
+    warp_distance([ax.saturating_mul(256), ay.saturating_mul(256), 0],
+                  [bx.saturating_mul(256), by.saturating_mul(256), 0])
 }
 
 /// Drive acceleration step (integer). Adds `accel_num/accel_den` of `base` — never a
@@ -311,6 +310,7 @@ impl Battle {
         if self.units[i].hp <= 0 {
             return false;
         }
+        self.bind_hover(id, kind);
         self.agents[i].motion.kind = kind as u8;
         self.agents[i].motion.walk = (kind == LocomotorKind::Foot
             && self.units[i].kind == KIND_INFANTRY).then(Default::default);
@@ -457,6 +457,7 @@ impl Battle {
         if self.units[i].hp <= 0 {
             return false;
         }
+        self.cancel_crush_stride(i);
         self.loco_clear_progress(i);
         self.agents[i].order = Order::Idle;
         self.agents[i].path_outside = false;
@@ -473,6 +474,7 @@ impl Battle {
         if self.units[i].hp <= 0 {
             return false;
         }
+        self.cancel_crush_stride(i);
         self.loco_clear_progress(i);
         if !matches!(self.agents[i].order, Order::Idle) {
             self.agents[i].order = Order::Idle;
@@ -483,8 +485,29 @@ impl Battle {
         true
     }
 
-    /// Chrono locomotor: warp toward `(x, y)` after delay (or instantly).
-    /// `cancel` finishes without moving. Crush occupants on arrival.
+    pub fn set_chrono_rules(&mut self, rules: ChronoRules) {
+        self.chrono = rules;
+    }
+
+    #[inline]
+    pub(in crate::battle) fn chrono_frozen(&self, i: usize) -> bool {
+        self.agents[i].warp_until > self.tick || self.is_warped(self.units[i].id)
+    }
+
+    pub fn in_chrono_transition(&self, id: u32) -> bool {
+        self.index_of(id).is_some_and(|i| self.chrono_frozen(i))
+    }
+
+    /// Freeze in place until the global frame deadline. A stop order or a new
+    /// navigation request cannot reset a warp that has already committed.
+    pub fn hold_chrono(&mut self, id: u32, until: u32) {
+        if let Some(i) = self.index_of(id) {
+            self.agents[i].warp_until = until;
+        }
+    }
+
+    /// Teleport once and recover at the destination. The mission owns the
+    /// destination, so an attack approach keeps its target through recovery.
     pub fn chrono_move_to(
         &mut self,
         id: u32,
@@ -497,43 +520,29 @@ impl Battle {
             let _ = self.interrupt_move(id);
             return LocoStep::Done;
         }
-        if !self.campaign || self.winner.is_some() {
-            return LocoStep::Held;
-        }
         let Some(i) = self.index_of(id) else {
             return LocoStep::Held;
         };
-        if self.units[i].hp <= 0 || self.units[i].kind == KIND_BASE {
+        if self.winner.is_some() || self.units[i].hp <= 0 || self.units[i].kind == KIND_BASE
+            || self.agents[i].motion.kind != LocomotorKind::Chrono as u8
+            || self.agents[i].mobility == MOBILITY_FLY || self.agents[i].motion.bridge_fall != 0
+            || self.chrono_frozen(i)
+            || self.move_surface(x, y, self.agents[i].mobility, Some(id)).is_none()
+        {
             return LocoStep::Held;
         }
-        if self.agents[i].mobility == MOBILITY_FLY || self.agents[i].motion.bridge_fall != 0 {
+        self.ensure_occupancy();
+        let Some((x, y)) = self.nearest_open_toward(x, y, id) else {
             return LocoStep::Held;
-        }
-        if !self.in_bounds(x, y) {
-            return LocoStep::Held;
-        }
-        // Countdown from a prior arm.
-        if self.agents[i].motion.carry > 0 {
-            self.agents[i].motion.carry = self.agents[i].motion.carry.saturating_sub(1);
-            if self.agents[i].motion.carry > 0 {
-                return LocoStep::Held;
+        };
+        if self.units[i].x == x && self.units[i].y == y {
+            if matches!(self.agents[i].order, Order::Move { .. }) {
+                self.agents[i].order = Order::Idle;
+                self.clear_maneuver(i);
             }
-            return self.loco_teleport_land(i, x, y);
-        }
-        let ux = self.units[i].x;
-        let uy = self.units[i].y;
-        if ux == x && uy == y {
             return LocoStep::Done;
         }
-        let dist = cell_lepton_dist(ux, uy, x, y);
-        let delay = chrono_delay(dist, rules);
-        if delay == 0 {
-            return self.loco_teleport_land(i, x, y);
-        }
-        self.agents[i].motion.carry = delay;
-        self.agents[i].order = Order::Move { x, y };
-        self.agents[i].retaliate = false;
-        LocoStep::Held
+        self.loco_teleport_land(i, x, y, rules)
     }
 
     /// Air↔ground for Jumpjet / Winged using bound FLAG_BALLOON / FLAG_LANDABLE.
@@ -546,6 +555,9 @@ impl Battle {
         }
         let kind = LocomotorKind::from_u8(self.agents[i].motion.kind);
         if !matches!(kind, LocomotorKind::Jumpjet | LocomotorKind::Winged) {
+            return false;
+        }
+        if self.factory_delivering(i) {
             return false;
         }
         if kind == LocomotorKind::Jumpjet && self.agents[i].motion.jet != 0 {
@@ -699,10 +711,7 @@ impl Battle {
         }
         // A ground drive may steer through an admitted two-cell
         // bend. A fresh order at the end of a straight needs a new heading.
-        if self.is_ship_drive(ui) {
-            return !self.is_ground_drive(ui) || !self.agents[ui].motion.track.exiting();
-        }
-        if self.fixed_ground_drive(ui) {
+        if self.is_ship_drive(ui) || self.fixed_ground_drive(ui) {
             return !self.agents[ui].motion.track.exiting();
         }
         self.agents[ui].motion.pace == 0 || arc >= 2880
@@ -721,6 +730,7 @@ impl Battle {
     // ── internals ──────────────────────────────────────────────────────────
 
     fn loco_clear_progress(&mut self, ui: usize) {
+        self.agents[ui].motion.crush_layer = None;
         self.agents[ui].motion.carry = 0;
         self.agents[ui].motion.pace = 0;
         self.agents[ui].motion.wp = WaypointKind::None as u8;
@@ -729,7 +739,7 @@ impl Battle {
         super::super::turret::cancel_body_turning(&mut self.agents[ui].body);
     }
 
-    fn loco_teleport_land(&mut self, ui: usize, x: i32, y: i32) -> LocoStep {
+    fn loco_teleport_land(&mut self, ui: usize, x: i32, y: i32, rules: ChronoRules) -> LocoStep {
         let id = self.units[ui].id;
         let mode = self.agents[ui].mobility;
         let Some((ci, deck)) = self.move_surface(x, y, mode, Some(id)) else {
@@ -737,42 +747,77 @@ impl Battle {
             self.agents[ui].motion.pace = 0;
             return LocoStep::Held;
         };
-        self.ensure_occupancy();
-        self.loco_crush_at(ui, x, y, deck);
-        let upper = deck && self.high_deck_at(ci);
-        let mark = (ui as u32).saturating_add(1);
-        let dest = self.deck_mark(ci, upper);
-        if dest != 0 && dest != mark && self.units.get((dest - 1) as usize).is_none_or(|u| u.hp > 0) {
-            return LocoStep::Held;
+        let spot = if self.is_chrono_infantry(ui) {
+            let Some(spot) = self.choose_infantry_spot(ui, (x, y), deck, 0, false) else {
+                return LocoStep::Held;
+            };
+            Some(spot)
+        } else {
+            None
+        };
+        let distance = self.commit_warp(ui, (x, y), ci, deck, true, spot);
+        self.agents[ui].warp_until = self.tick.saturating_add(u32::from(chrono_delay(distance, rules)));
+        LocoStep::Teleported { x, y }
+    }
+
+    /// All three teleport owners share the same spatial commit. Capture the
+    /// departing pose before retiring its track, then sample the new floor.
+    pub(in crate::battle) fn commit_warp(
+        &mut self, ui: usize, (x, y): (i32, i32), cell: usize, deck: bool, preserve_mission: bool,
+        spot: Option<u8>,
+    ) -> u32 {
+        let origin = self.begin_warp(ui);
+        // Capture the old physical position first. The destination claims
+        // this new spot as part of the same occupation update.
+        if let Some(spot) = spot {
+            self.set_unit_sub_cell(self.units[ui].id, spot);
         }
-        let from = (self.units[ui].x, self.units[ui].y);
-        if self.units[ui].kind == KIND_INFANTRY {
-            self.infantry_release_at(id, from.0, from.1);
-        }
-        if let Some(fi) = self.cell_index(from.0, from.1) {
-            self.occ_vacate_ground(fi, mode, mark);
+        let position = self.finish_warp(ui, (x, y), cell, deck, preserve_mission);
+        self.emit_visual(ui, CombatVisualKind::WarpArrival { position, defer_ring: false });
+        warp_distance(origin, position)
+    }
+
+    pub(in crate::battle) fn begin_warp(&mut self, ui: usize) -> [i32; 3] {
+        let (origin, _) = self.surface_position_at(ui);
+        self.emit_visual(ui, CombatVisualKind::WarpOut(origin));
+        origin
+    }
+
+    pub(in crate::battle) fn finish_warp(
+        &mut self, ui: usize, (x, y): (i32, i32), cell: usize, deck: bool, preserve_mission: bool,
+    ) -> [i32; 3] {
+        let u = self.units[ui];
+        let mode = self.agents[ui].mobility;
+        self.leave_stance(ui);
+        self.occ_clear_unit_cells(ui);
+        let scale = self.agents[ui].motion.scale;
+        self.configure_motion(u.id, scale);
+        self.loco_clear_progress(ui);
+        if !preserve_mission {
+            self.clear_scenario_orders(ui);
+            self.cancel_boarding(&[u.id]);
+            self.cancel_capture(&[u.id]);
+            self.cancel_garrison(&[u.id]);
+        } else if matches!(self.agents[ui].order, Order::Move { .. }) {
+            self.agents[ui].order = Order::Idle;
+            self.agents[ui].path_outside = false;
+            self.clear_maneuver(ui);
         }
         self.units[ui].x = x;
         self.units[ui].y = y;
         self.write_bridge_flag(ui, deck);
-        if upper {
-            self.deck_traffic.entry(ci).or_default().id = id;
-        } else {
-            self.set_layer_mark(ci, mode, mark);
+        if deck && self.high_deck_at(cell) {
+            let deck = self.deck_traffic.entry(cell).or_default();
+            if deck.id == 0 {
+                deck.id = u.id;
+            }
+        } else if self.layer_mark(cell, mode) == 0 {
+            self.set_layer_mark(cell, mode, (ui as u32).saturating_add(1));
         }
-        self.agents[ui].order = Order::Idle;
-        self.agents[ui].path_outside = false;
-        self.agents[ui].motion.carry = 0;
-        self.agents[ui].motion.pace = 0;
-        self.clear_maneuver(ui);
-        let batch = [id];
-        self.cancel_boarding(&batch);
-        self.cancel_capture(&batch);
-        if self.units[ui].kind == KIND_INFANTRY {
-            let _ = self.infantry_claim_at(id, x, y, None);
-            self.on_cell_entered(ui, from, (x, y));
-        }
-        LocoStep::Teleported { x, y }
+        self.on_cell_entered(ui, (u.x, u.y), (x, y));
+        let (destination, _) = self.surface_position_at(ui);
+        self.invalidate_targeting_index();
+        destination
     }
 
     fn loco_lift_off(&mut self, ui: usize) {
@@ -809,44 +854,165 @@ impl Battle {
         oi < self.units.len() && self.units[oi].id == u.id
     }
 
-    fn loco_crush_at(&mut self, ui: usize, x: i32, y: i32, on_bridge: bool) {
-        let profile = self.unit_crush_profile(ui);
-        if !profile.crusher && !profile.omni_crusher {
+    /// Bind only the bits owned by the type. Preserve drive, air and deck state.
+    pub fn configure_crushing(
+        &mut self, id: u32, source: CrushProfile, crushable: bool,
+        deployed_crushable: bool, omni_crush_resistant: bool,
+    ) -> bool {
+        let Some(ui) = self.index_of(id) else { return false };
+        if self.units[ui].hp <= 0 { return false; }
+        self.abilities.ensure_len(self.units.len());
+        let row = &mut self.abilities.rows[ui];
+        row.crushable = Some(crushable);
+        row.deployed_crushable = deployed_crushable;
+        row.omni_crush_resistant = omni_crush_resistant;
+        let flags = &mut self.agents[ui].motion.flags;
+        *flags &= !(FLAG_CRUSHER | FLAG_OMNI_CRUSHER | FLAG_CRUSH_WALLS);
+        if source.crusher { *flags |= FLAG_CRUSHER; }
+        if source.omni_crusher { *flags |= FLAG_OMNI_CRUSHER; }
+        if source.crush_walls { *flags |= FLAG_CRUSH_WALLS; }
+        true
+    }
+
+    /// The solid mark and infantry slots belong to one physical layer.
+    /// Check *all* occupants before admitting a vehicle. A protected or
+    /// friendly infantryman must never disappear under a replaced mark.
+    fn crush_occupants(&self, ui: usize, cell: usize, upper: bool) -> Option<[usize; 6]> {
+        let source = self.unit_crush_profile(ui);
+        if (!source.crusher && !source.omni_crusher) || self.agents[ui].mobility == MOBILITY_FLY {
+            return None;
+        }
+        let (x, y) = self.cell_xy(cell);
+        let slots = if upper {
+            self.deck_traffic.get(&cell).map(|d| &d.slots)
+        } else {
+            self.occ_subs.sub_slots(x, y)
+        };
+        let mut occupants = [usize::MAX; 6];
+        let mut count = 0;
+        let mark = self.deck_mark(cell, upper);
+        let mark = if mark == ui as u32 + 1 {
+            self.covered_crush_target(cell, upper)
+        } else {
+            mark.checked_sub(1).map(|i| i as usize)
+        };
+        if mark.is_some_and(|i| self.agents[i].motion.crush_layer.is_some()) {
+            return None;
+        }
+        for index in core::iter::once(mark).chain((0..5).map(|slot| {
+            slots.and_then(|s| s.get(slot)).and_then(|id| self.index_of(id))
+        })).flatten() {
+            if index == ui || occupants[..count].contains(&index) { continue; }
+            let victim = self.units.get(index)?;
+            if victim.hp <= 0 { continue; }
+            if (victim.x, victim.y) != (x, y)
+                || !self.hostile(self.units[ui].side, victim.side)
+                || self.agents[index].mobility == MOBILITY_FLY
+                || self.agents[index].motion.bridge_fall != 0
+                || !self.can_roll_over(source, index)
+            {
+                return None;
+            }
+            occupants[count] = index;
+            count += 1;
+        }
+        if count == 0 { return None; }
+        occupants[..count].sort_unstable();
+        Some(occupants)
+    }
+
+    pub(in crate::battle) fn can_crush_cell(&self, ui: usize, cell: usize, upper: bool) -> bool {
+        self.crush_occupants(ui, cell, upper).is_some()
+    }
+
+    fn covered_crush_target(&self, cell: usize, upper: bool) -> Option<usize> {
+        if upper {
+            self.index_of(self.deck_traffic.get(&cell)?.covered)
+        } else {
+            self.occ_covered.get(&cell)?.checked_sub(1).map(|i| i as usize)
+        }
+    }
+
+    /// An aborted stride cannot kill the unit it was approaching. Restore
+    /// the source if it is still open, never overwrite a following vehicle.
+    pub(in crate::battle) fn cancel_crush_stride(&mut self, ui: usize) {
+        let Some(upper) = self.agents[ui].motion.crush_layer else { return };
+        self.ensure_occupancy();
+        self.agents[ui].motion.crush_layer = None;
+        let u = self.units[ui];
+        let a = &self.agents[ui];
+        let (x, y) = (i32::from(a.motion.from_x), i32::from(a.motion.from_y));
+        let bridge = a.motion.from_bridge;
+        let mode = a.mobility;
+        let (Some(cell), Some(from)) = (self.cell_index(u.x, u.y), self.cell_index(x, y)) else { return };
+        let mark = ui as u32 + 1;
+        let high = bridge && self.high_deck_at(from);
+        if self.deck_mark(cell, upper) != mark || self.deck_mark(from, high) != 0
+            || (bridge && !self.terrain_grid().and_then(|g| g.get(x, y)).is_some_and(|c| c.has_bridge()))
+        {
             return;
         }
-        let attacker = self.units[ui].id;
-        let high = self.cell_index(x, y).is_some_and(|c| self.high_deck_at(c));
-        let upper = high && on_bridge;
-        let mut doomed: Vec<u32> = Vec::new();
-        for (ti, t) in self.units.iter().enumerate() {
-            if ti == ui || t.hp <= 0 || t.id == attacker || self.agents[ti].motion.bridge_fall != 0 {
-                continue;
+        self.occ_vacate_ground(cell, mode, mark);
+        self.units[ui].x = x;
+        self.units[ui].y = y;
+        self.write_bridge_flag(ui, bridge);
+        if high {
+            self.deck_traffic.entry(from).or_default().id = u.id;
+        } else {
+            self.set_layer_mark(from, mode, mark);
+        }
+        self.agents[ui].motion.track = Default::default();
+        self.invalidate_targeting_index();
+    }
+
+    /// A drive path reserves the destination at the start of the leg.
+    /// Resolve the actual occupants once the track reaches it, before
+    /// handing the vehicle off to another cell. Escape and death during
+    /// travel release the covered mark through ordinary occupancy updates.
+    pub(in crate::battle) fn arrive_crush_stride(&mut self, ui: usize) {
+        let Some(upper) = self.agents[ui].motion.crush_layer else { return };
+        let u = self.units[ui];
+        let Some(cell) = self.cell_index(u.x, u.y) else { return };
+        if self.deck_mark(cell, upper) == ui as u32 + 1
+            && upper == (self.unit_on_bridge(u.id) && self.high_deck_at(cell))
+            && u.hp > 0 && self.agents[ui].motion.bridge_fall == 0
+            && !self.crush_at_contact(ui, cell, upper)
+            && self.covered_crush_target(cell, upper).is_some_and(|i| self.units[i].hp > 0)
+        {
+            self.cancel_crush_stride(ui);
+            return;
+        }
+        self.agents[ui].motion.crush_layer = None;
+    }
+
+    fn crush_at_contact(&mut self, ui: usize, cell: usize, upper: bool) -> bool {
+        let Some(occupants) = self.crush_occupants(ui, cell, upper) else { return false };
+        let attacker = self.units[ui];
+        for ti in occupants {
+            if ti == usize::MAX { break; }
+            let victim = self.units[ti];
+            self.units[ti].hp = 0;
+            self.push_campaign_health_change(victim.id, ti, victim.hp, 0, true);
+            self.combat_fell(ti, 0);
+            self.record_combat_loss(victim.id, attacker.id, Some(attacker.side));
+            self.abilities_note_kill(attacker.id, victim.id, false);
+            if self.agents[ui].motion.crush_layer.is_some() {
+                self.occ_clear_unit_cells(ti);
             }
-            if t.x != x || t.y != y || self.agents[ti].mobility == MOBILITY_FLY
-                || (high && self.unit_on_bridge(t.id) != upper)
-            {
-                continue;
-            }
-            if self.can_roll_over(profile, ti) {
-                doomed.push(t.id);
-            }
+        }
+        true
+    }
+
+    fn loco_crush_at(&mut self, ui: usize, x: i32, y: i32, on_bridge: bool) {
+        let Some(cell) = self.cell_index(x, y) else { return };
+        let upper = on_bridge && self.high_deck_at(cell);
+        self.ensure_occupancy();
+        let mark = self.deck_mark(cell, upper);
+        if mark != 0 && mark != ui as u32 + 1 {
+            self.crush_at_contact(ui, cell, upper);
         }
         if !upper && self.can_break_wall(ui) {
             let _ = self.damage_terrain_wall(x, y, u16::MAX);
-        }
-        for id in doomed {
-            let Some(ti) = self.index_of(id) else {
-                continue;
-            };
-            if self.units[ti].hp <= 0 {
-                continue;
-            }
-            let before = self.units[ti].hp;
-            self.units[ti].hp = 0;
-            self.push_campaign_health_change(id, ti, before, 0, true);
-            if before > 0 {
-                self.record_campaign_event(super::super::CampaignEvent::Destroyed { id, attacker });
-            }
         }
     }
 
@@ -863,13 +1029,14 @@ impl Battle {
 
     fn can_roll_over(&self, profile: CrushProfile, ti: usize) -> bool {
         let t = self.units[ti];
+        let row = self.abilities.rows.get(ti);
         let target = CrushTarget {
-            crushable: t.kind == KIND_INFANTRY || (t.kind == KIND_TANK && profile.omni_crusher),
+            crushable: row.and_then(|r| r.crushable).unwrap_or(t.kind == KIND_INFANTRY),
             wall: false,
             deployed: self.is_deployed(t.id),
-            deployed_crushable: true,
-            omni_crush_resistant: false,
-            invulnerable: false,
+            deployed_crushable: row.is_none_or(|r| r.deployed_crushable),
+            omni_crush_resistant: row.is_some_and(|r| r.omni_crush_resistant),
+            invulnerable: self.status_invulnerable(t.id),
             is_building: t.kind == KIND_BASE,
             is_overlay: false,
             is_techno: t.kind != KIND_BASE,
@@ -880,7 +1047,7 @@ impl Battle {
     fn unit_crush_profile(&self, ui: usize) -> CrushProfile {
         let f = self.agents.get(ui).map(|a| a.motion.flags).unwrap_or(0);
         CrushProfile {
-            crusher: f & FLAG_CRUSHER != 0,
+            crusher: f & FLAG_CRUSHER != 0 || self.abilities.rows.get(ui).is_some_and(|r| r.crusher),
             omni_crusher: f & FLAG_OMNI_CRUSHER != 0,
             crush_walls: f & FLAG_CRUSH_WALLS != 0,
         }
@@ -925,7 +1092,7 @@ mod tests {
     use super::super::super::maneuvers::Maneuver;
     use super::super::super::{SIDE_ENEMY, SIDE_PLAYER, Unit, default_hp};
     use super::*;
-    use alloc::vec;
+    use alloc::{vec, vec::Vec};
 
     fn u(id: u32, side: u8, kind: u8, x: i32, y: i32) -> Unit {
         Unit {
@@ -1006,7 +1173,10 @@ mod tests {
             distance_factor: 256,
         };
         assert_eq!(chrono_delay(100, r), 15);
-        assert_eq!(chrono_delay(512, r), 2);
+        assert_eq!(chrono_delay(512, r), 15);
+        assert_eq!(chrono_delay(4096, r), 16);
+        assert_eq!(cell_lepton_dist(1, 1, 4, 5), 5 * 256);
+        assert_eq!(chrono_delay(6 * 256, ChronoRules::default()), 32);
         assert_eq!(
             chrono_delay(
                 100,
@@ -1015,7 +1185,7 @@ mod tests {
                     ..r
                 }
             ),
-            0
+            15
         );
     }
 
@@ -1063,34 +1233,66 @@ mod tests {
     }
 
     #[test]
-    fn chrono_move_delays_then_lands() {
-        let mut b = Battle::new(
-            8,
-            1,
-            vec![
-                u(1, SIDE_PLAYER, KIND_TANK, 0, 0),
-                u(9, SIDE_ENEMY, KIND_BASE, 7, 0),
-            ],
-            open_map(8, 1),
-        );
-        b.set_campaign(true);
-        assert!(b.configure_locomotor(1, LocomotorKind::Chrono));
-        let rules = ChronoRules {
-            trigger: true,
-            range_min: 10_000,
-            min_delay: 2,
-            distance_factor: 256,
-        };
-        assert_eq!(b.chrono_move_to(1, 3, 0, rules, false), LocoStep::Held);
-        let i = b.index_of(1).unwrap();
-        assert_eq!(b.agents[i].motion.carry, 2);
-        assert_eq!(b.chrono_move_to(1, 3, 0, rules, false), LocoStep::Held);
-        assert_eq!(b.agents[i].motion.carry, 1);
-        match b.chrono_move_to(1, 3, 0, rules, false) {
-            LocoStep::Teleported { x, y } => assert_eq!((x, y), (3, 0)),
-            other => panic!("expected teleport, got {other:?}"),
+    fn teleport_cell_draws_once_and_reuses_the_selected_spot_for_all_samples() {
+        for (cursor, occupied, expected) in [
+            (178, None, 3), (244, None, 2), (178, Some(3), 4), (244, Some(2), 3),
+        ] {
+            let mut units = vec![u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1)];
+            if occupied.is_some() {
+                units.push(u(2, SIDE_PLAYER, KIND_INFANTRY, 5, 1));
+            }
+            let mut b = Battle::new(8, 3, units, open_map(8, 3));
+            b.set_campaign(true);
+            assert!(b.configure_locomotor(1, LocomotorKind::Chrono));
+            b.seed_infantry_spots(&[(1, 1)]);
+            if let Some(spot) = occupied {
+                b.seed_infantry_spots(&[(2, spot)]);
+            }
+            b.scenario_rng = crate::time::scenario::ScenarioRng::new(3);
+            for _ in 0..cursor { b.scenario_rng.next_u32(); }
+            let mut after = b.scenario_rng.clone();
+            after.next_u32();
+            assert_eq!(b.chrono_move_to(1, 5, 1, ChronoRules::default(), false),
+                LocoStep::Teleported { x: 5, y: 1 });
+            assert_eq!(b.unit_sub_cell(1), Some(expected));
+            assert_eq!(b.unit_sub_cell(2), occupied);
+            let (dx, dy) = match expected { 2 => (64, -64), 3 => (-64, 64), _ => (64, 64) };
+            let (position, _) = b.surface_position_at(0);
+            assert_eq!((position[0], position[1]), (5 * 256 + dx, 256 + dy));
+            assert_eq!(b.combat_visuals()[1].kind,
+                CombatVisualKind::WarpArrival { position, defer_ring: false });
+            for _ in 0..4 {
+                let (samples, _) = b.drive_samples(1).unwrap();
+                assert_eq!(samples, [(dx as i16, dy as i16); 2]);
+            }
+            assert_eq!(b.scenario_rng, after);
         }
-        assert_eq!(b.units().iter().find(|u| u.id == 1).unwrap().x, 3);
+    }
+
+    #[test]
+    fn skirmish_chrono_arrives_before_recovery_and_cannot_warp_twice() {
+        let mut b = Battle::new(
+            10, 1, vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+                u(9, SIDE_ENEMY, KIND_BASE, 9, 0),
+            ], open_map(10, 1),
+        );
+        assert!(b.configure_locomotor(1, LocomotorKind::Chrono));
+        b.set_chrono_rules(ChronoRules { trigger: false, min_delay: 2, ..Default::default() });
+        b.move_to(&[1], 4, 0);
+        b.tick();
+        assert_eq!(b.units()[0].x, 4);
+        assert!(b.in_chrono_transition(1));
+        assert_eq!(b.combat_visuals().iter().map(|v| v.x).collect::<Vec<_>>(), [0, 4]);
+        b.move_to(&[1], 1, 0);
+        b.tick();
+        assert!(b.in_chrono_transition(1));
+        b.tick();
+        assert!(!b.in_chrono_transition(1));
+        assert_eq!(b.units()[0].x, 4);
+        b.move_to(&[1], 1, 0);
+        b.tick();
+        assert_eq!(b.units()[0].x, 1);
     }
 
     #[test]
@@ -1117,6 +1319,66 @@ mod tests {
         assert_eq!(b.move_zone_of(1), MoveZone::Ground);
         let i = b.index_of(1).unwrap();
         assert_eq!(b.agents[i].mobility, MOBILITY_LAND);
+    }
+
+    #[test]
+    fn omni_crush_follows_the_order_path_and_scores_once() {
+        use crate::battle::{UnitAbilityBind, VeteranLevel};
+        for forced in [false, true] {
+            let mut b = Battle::new(4, 1, vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 0, 0),
+                u(2, SIDE_ENEMY, KIND_TANK, 1, 0),
+            ], open_map(4, 1));
+            b.set_campaign(true);
+            assert!(b.configure_locomotor(1, LocomotorKind::Drive));
+            for (id, cost) in [(1, 100), (2, 320)] {
+                assert!(b.configure_abilities(id, UnitAbilityBind {
+                    trainable: true, cost, ..Default::default()
+                }));
+            }
+            assert!(b.configure_loco_flags(1, true, false, false, false, false));
+            assert!(!b.can_move_over(&[1], 2));
+            assert!(b.configure_loco_flags(1, true, true, true, false, false));
+            assert!(b.can_move_over(&[1], 2));
+            if forced {
+                assert_eq!(b.order_force_move(&[1], 1, 0, false), 1);
+            } else {
+                assert_eq!(b.order_move(&[1], 1, 0, false), 1);
+            }
+            assert_eq!(b.agents[0].order, Order::Move { x: 1, y: 0 });
+            for _ in 0..8 {
+                b.tick();
+                if b.index_of(2).is_none() { break; }
+            }
+            assert!(b.index_of(2).is_none());
+            assert_eq!(b.units()[0].x, 1);
+            assert_eq!(b.veteran_level(1), Some(VeteranLevel::Veteran));
+            assert_eq!(b.abilities.rows[0].veteran.xp, 19);
+        }
+    }
+
+    #[test]
+    fn omni_crush_does_not_admit_protected_vehicles_or_mixed_infantry() {
+        let mut b = Battle::new(5, 1, vec![
+            u(1, SIDE_PLAYER, KIND_TANK, 0, 0),
+            u(2, SIDE_ENEMY, KIND_TANK, 1, 0),
+            u(3, SIDE_ENEMY, KIND_TANK, 2, 0),
+            u(4, SIDE_ENEMY, KIND_INFANTRY, 3, 0),
+            u(5, SIDE_PLAYER, KIND_INFANTRY, 3, 0),
+            u(6, SIDE_ENEMY, KIND_BASE, 4, 0),
+        ], open_map(5, 1));
+        let profile = CrushProfile { crusher: true, omni_crusher: true, crush_walls: true };
+        assert!(b.configure_crushing(1, profile, false, true, true));
+        assert!(b.configure_crushing(2, profile, false, true, true));
+        assert!(b.status_set_invulnerable(3, 60));
+        b.ensure_occupancy();
+        b.reseed_infantry_subs();
+        for id in [2, 3, 5, 6] { assert!(!b.can_move_over(&[1], id)); }
+        for cell in 1..=4 {
+            assert!(!b.can_crush_cell(0, cell, false));
+            assert!(!b.crush_at_contact(0, cell, false));
+        }
+        assert!(b.units().iter().all(|u| u.hp > 0));
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! Ground war-factory apron registration and precise land-vehicle exit.
+//! Weapons-factory apron registration, roof launch and ground exits.
 
 use std::collections::HashMap;
 
@@ -17,6 +17,11 @@ pub(super) fn register_apron_if_needed(
     meta: &HashMap<u32, UnitMeta>,
     id: u32,
 ) {
+    if let Some(levels) = meta.get(&id).and_then(|m| m.type_id.as_deref())
+        .and_then(|name| rules.get(name)).and_then(|t| rules.roof_levels.get(&t.index))
+    {
+        b.set_structure_roof(id, *levels);
+    }
     if let Some(refinery) = meta.get(&id).and_then(|m| m.type_id.as_deref())
         .and_then(|name| rules.get(name)).filter(|t| t.refinery)
     {
@@ -57,11 +62,11 @@ pub(super) enum WarExit {
     Spawned { vehicle: u32, producer: u32 },
     /// Lane producers exist but none could spawn — keep the paid queue head.
     Blocked,
-    /// No `factory_lane` producer (or product is naval / considered aircraft).
+    /// No lane producer in this ruleset.
     Compat,
 }
 
-/// Precise war-factory delivery for a land (non-naval, non-aircraft) vehicle.
+/// Door and roof share a producer reservation but take different paths out.
 ///
 /// Prefers the crowned primary war factory when it has a free lane; otherwise
 /// walks producers in id order. Under construction / blocked door → `Blocked`.
@@ -76,20 +81,21 @@ pub(super) fn spawn_via_war_factory(
     next_id: &mut u32,
     product: &Techno,
     primary: &PrimaryState,
+    rallies: &super::RallyBook,
 ) -> WarExit {
     if product.kind != KIND_VEHICLE || needs_shipyard(product) {
         return WarExit::Compat;
     }
-    if rules.considered_aircraft(product.index) {
-        return WarExit::Compat;
-    }
+    // ConsideredAircraft is a targeting/category flag. The movement
+    // profile determines whether a vehicle actually needs vertical launch.
+    let vertical = product.jumpjet.is_some();
 
     let prefer = primary.get(P_WAR);
     let mut saw_lane = false;
     let n = b.units().len();
 
     // Pass 0: try primary first when set. Pass 1: remaining producers by id.
-    for pass in 0..2u8 {
+    for pass in u8::from(prefer.is_none())..2 {
         for i in 0..n {
             let (id, fx, fy, side, hp, kind) = {
                 let u = &b.units()[i];
@@ -122,10 +128,6 @@ pub(super) fn spawn_via_war_factory(
             if b.buildup(id).is_some() {
                 continue;
             }
-            // Primary busy delivering: allow other war factories (baseline UnitType rule).
-            if prefer == Some(id) && b.factory_delivery(id).is_some() && pass == 0 {
-                continue;
-            }
             if b.factory_delivery(id).is_some() {
                 continue;
             }
@@ -145,15 +147,13 @@ pub(super) fn spawn_via_war_factory(
                 hp,
                 kind: KIND_VEHICLE,
             };
-            // No rally here — deferred by caller after delivery clears.
-            if !b.spawn_factory_vehicle(
-                unit,
-                product.mobility,
-                cand.producer,
-                cand.end_x,
-                cand.delay,
-                None,
-            ) {
+            let admitted = if vertical {
+                let destination = rallies.assigned(id).unwrap_or((cand.end_x + 1, fy));
+                b.spawn_factory_aircraft(unit, id, cand.delay, lane.unload_rate, destination)
+            } else {
+                b.spawn_factory_vehicle(unit, product.mobility, id, cand.end_x, cand.delay, None)
+            };
+            if !admitted {
                 continue;
             }
             meta.insert(
@@ -165,15 +165,12 @@ pub(super) fn spawn_via_war_factory(
                 },
             );
             let _ = configure_techno(b, spawn_id, product);
+            b.face_factory_exit(spawn_id);
             *next_id = next_id.saturating_add(1);
             return WarExit::Spawned {
                 vehicle: spawn_id,
                 producer: cand.producer,
             };
-        }
-        if pass == 0 && prefer.is_none() {
-            // No primary: single full scan is enough.
-            break;
         }
     }
     if saw_lane {

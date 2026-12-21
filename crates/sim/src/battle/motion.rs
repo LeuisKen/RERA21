@@ -81,6 +81,9 @@ pub(super) struct Motion {
     pub from_y: i16,
     /// Source deck selection before the path updates the destination layer.
     pub from_bridge: bool,
+    /// A crushable occupant shares this leg's reservation until arrival.
+    /// The flag identifies the reserved physical layer, not a roster index.
+    pub crush_layer: Option<bool>,
     /// Distinguishes signed track credit from other locomotor carry units
     /// across a live ground / water or ground / air mobility change.
     pub(super) track_clock: bool,
@@ -180,6 +183,7 @@ impl Battle {
         if self.units[i].hp <= 0 {
             return false;
         }
+        self.cancel_crush_stride(i);
         let rem = if scale == 0 { 0 } else { REM_UNPRIMED };
         let kind = self.agents[i].motion.kind;
         let zone = self.agents[i].motion.zone;
@@ -220,6 +224,7 @@ impl Battle {
             from_x: 0,
             from_y: 0,
             from_bridge: false,
+            crush_layer: None,
             track_clock: false,
             ramp_history: None,
             track: super::drive::Track::default(),
@@ -721,6 +726,88 @@ mod tests {
         assert!(b.configure_locomotor(1, super::loco::LocomotorKind::Drive));
         assert!(b.configure_drive_accel(1, false, 30));
         b
+    }
+
+    #[test]
+    fn crushing_waits_for_track_contact_across_speeds_and_rebuilds() {
+        for speed in [4, 8, 14] {
+            let mut b = crush_leg(speed);
+            let remaining = b.agents[0].move_cooldown;
+            for _ in 1..remaining {
+                assert!(b.surface_position_at(0).0[0] < 256);
+                assert_eq!(b.units[1].hp, default_hp(KIND_TANK));
+                assert_eq!(b.abilities.rows[0].veteran.xp, 0);
+                b.tick();
+            }
+            assert_eq!(b.units[1].hp, default_hp(KIND_TANK));
+            b.tick();
+            assert_eq!(b.surface_position_at(0).0[0], 256);
+            assert!(b.index_of(2).is_none());
+            assert_eq!(b.abilities.rows[0].veteran.xp, 19);
+            assert_eq!(b.deck_mark(1, false), 1);
+            assert!(b.occ_covered.is_empty());
+            b.tick();
+            assert_eq!(b.abilities.rows[0].veteran.xp, 19);
+        }
+    }
+
+    fn crush_leg(speed: u16) -> Battle {
+        use crate::battle::{LocomotorKind, UnitAbilityBind};
+        let mut b = Battle::new(4, 1, vec![
+            u(1, SIDE_PLAYER, KIND_TANK, 0, 0),
+            u(2, SIDE_ENEMY, KIND_TANK, 1, 0),
+        ], open_map(4, 1));
+        b.set_campaign(true);
+        assert!(b.configure(1, UnitSpec { targets: 0, damage: 0, ..mobile_spec(speed) }));
+        assert!(b.configure_motion(1, 65));
+        assert!(b.configure_locomotor(1, LocomotorKind::Drive));
+        assert!(b.configure_drive_accel(1, false, 30));
+        for (id, cost) in [(1, 100), (2, 320)] {
+            assert!(b.configure_abilities(id, UnitAbilityBind { trainable: true, cost, ..Default::default() }));
+        }
+        assert!(b.configure_loco_flags(1, true, true, true, false, false));
+        assert_eq!(b.order_force_move(&[1], 1, 0, false), 1);
+        b.tick();
+        assert_eq!(b.agents[0].motion.crush_layer, Some(false));
+        assert!(b.agents[0].move_cooldown > 1);
+        b.rebuild_occupancy();
+        assert_eq!(b.deck_mark(1, false), 1);
+        assert_eq!(b.occ_covered.get(&1), Some(&2));
+        b
+    }
+
+    #[test]
+    fn cancelled_crush_preserves_the_other_vehicle_and_its_mark() {
+        for interrupt in [true, false] {
+            let mut b = crush_leg(6);
+            if interrupt {
+                assert!(b.interrupt_move(1));
+            } else {
+                assert!(b.status_set_invulnerable(2, 100));
+            }
+            for _ in 0..24 { b.tick(); }
+            assert_eq!(b.units[1].hp, default_hp(KIND_TANK));
+            assert_eq!(b.abilities.rows[0].veteran.xp, 0);
+            assert_eq!((b.deck_mark(0, false), b.deck_mark(1, false)), (1, 2));
+            assert!(b.occ_covered.is_empty());
+        }
+        let mut b = crush_leg(6);
+        b.units[0].hp = 0;
+        b.tick();
+        assert_eq!(b.units[0].id, 2);
+        assert_eq!(b.deck_mark(1, false), 1);
+        assert!(b.occ_covered.is_empty());
+    }
+
+    #[test]
+    fn escaping_before_contact_releases_the_covered_mark() {
+        let mut b = crush_leg(6);
+        b.agents[1].order = super::super::Order::Move { x: 2, y: 0 };
+        for _ in 0..24 { b.tick(); }
+        assert_eq!(b.units[1].hp, default_hp(KIND_TANK));
+        assert_eq!(b.abilities.rows[0].veteran.xp, 0);
+        assert_eq!((b.deck_mark(1, false), b.deck_mark(2, false)), (1, 2));
+        assert!(b.occ_covered.is_empty());
     }
 
     #[test]

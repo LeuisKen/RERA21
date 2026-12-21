@@ -1,4 +1,4 @@
-//! Ground war-factory door sandwich: UnderDoor → product → Deploying+Active.
+//! Weapon factory layers: matching rear → product → front and active overlays.
 //!
 //! BibShape stays on the separate underlay pass. Callers probe `Art::factory_door`
 //! before swallowing a product so a missing door pair falls back to the normal
@@ -40,6 +40,12 @@ pub(super) fn unit_factory_delivery(
         return None;
     }
     session.and_then(|s| s.factory_delivery(unit.id))
+}
+
+/// Placement, first unload visit, then the first visible roof cel.
+/// Drawing and hit-testing must agree while the closed roof hides the craft.
+pub(super) fn door_age(roof: bool, elapsed: u32) -> Option<u32> {
+    elapsed.checked_sub(if roof { 2 } else { 0 })
 }
 
 /// Ready living visible building with a session delivery mark (before Art probe).
@@ -116,13 +122,18 @@ pub(super) fn plan_factory_door(
         return;
     };
 
+    let roof = ctx.session.factory_roof_open(ctx.unit.id);
+    let Some(elapsed) = door_age(roof, elapsed) else {
+        skip_vehicles.insert(vehicle_id);
+        return;
+    };
     let damaged = art.building_damaged(ctx.unit.hp, unit_hp_max(ctx.unit));
     let time = (ctx.tick, elapsed);
     let owner = art.unit_owner(Some(ctx.session), ctx.unit);
     // Short-lived probe — borrow ends before maps are updated.
     // Either layer missing → Art returns None for both; fall back to body sprite.
     if art
-        .factory_door(lib, ctx.type_id, owner, damaged, time, false)
+        .factory_door(lib, ctx.type_id, owner, damaged, time, false, roof)
         .is_none()
     {
         return;
@@ -188,9 +199,10 @@ pub(super) fn blit_factory_door_sandwich(
     let damaged = art.building_damaged(ctx.factory.hp, unit_hp_max(ctx.factory));
     let time = (ctx.tick, ctx.plan.elapsed);
     let owner = art.unit_owner(ctx.session, ctx.factory);
+    let roof = ctx.session.is_some_and(|s| s.factory_roof_open(ctx.factory.id));
 
     let Some((under, uox, uoy)) =
-        art.factory_door(lib, ctx.type_id, owner, damaged, time, false)
+        art.factory_door(lib, ctx.type_id, owner, damaged, time, false, roof)
     else {
         return false;
     };
@@ -209,16 +221,16 @@ pub(super) fn blit_factory_door_sandwich(
             if let Some(vehicle) = unit_by_id(ctx.units, ctx.plan.vehicle_id) {
                 let vtype = unit_type_id_ref(vehicle);
                 if !vtype.is_empty() && !is_synthetic(vtype) {
-                    let turret_yaw = unit_turret_yaw(ctx.session, vehicle);
-                    if let Some((img, ox, oy)) = art.sprite(
-                        lib,
-                        vtype,
-                        vehicle.kind,
-                        art.unit_owner(ctx.session, vehicle),
-                        FACTORY_EXIT_FACING,
-                        vpose.frame,
-                        turret_yaw,
-                    ) {
+                    let sprite = if roof {
+                        // Use the flight controller's live yaw and HVA phase during the lift.
+                        super::unit_sprite(lib, art, vehicle, vpose, ctx.tick, ctx.session, vtype)
+                    } else {
+                        art.sprite(
+                            lib, vtype, vehicle.kind, art.unit_owner(ctx.session, vehicle),
+                            FACTORY_EXIT_FACING, vpose.frame, unit_turret_yaw(ctx.session, vehicle),
+                        )
+                    };
+                    if let Some((img, ox, oy)) = sprite {
                         c.blit_gain(img, vpose.x + ox, vpose.y + oy, light.body(ctx.land,vehicle,vpose.flash_q8));
                     } else {
                         note_missing(vtype);
@@ -229,7 +241,7 @@ pub(super) fn blit_factory_door_sandwich(
     }
 
     let Some((front, fox, foy)) =
-        art.factory_door(lib, ctx.type_id, owner, damaged, time, true)
+        art.factory_door(lib, ctx.type_id, owner, damaged, time, true, roof)
     else {
         // Under already painted; contract says both-or-neither after probe, but if
         // front vanishes mid-frame leave under and treat as handled (no double body).
@@ -247,6 +259,14 @@ pub(super) fn blit_factory_door_sandwich(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn roof_opens_after_the_initial_unload_visit() {
+        assert_eq!(super::door_age(false, 0), Some(0));
+        assert_eq!(super::door_age(true, 0), None);
+        assert_eq!(super::door_age(true, 1), None);
+        assert_eq!(super::door_age(true, 2), Some(0));
+    }
+
     use super::super::SIDE_PLAYER;
     use super::*;
 

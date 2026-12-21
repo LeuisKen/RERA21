@@ -72,6 +72,22 @@ pub(super) fn adjacent_to_own(
     false
 }
 
+pub(super) fn shipyard_anchor(
+    b: &Battle,
+    meta: &HashMap<u32, UnitMeta>,
+    rules: &Rules,
+    primary: &PrimaryState,
+    rallies: Option<&super::RallyBook>,
+) -> Option<(i32, i32, u32)> {
+    find_preferred_anchor(b, meta, rules, primary.get(P_SHIP), is_shipyard, |u, tid, _| {
+        if b.buildup(u.id).is_some() {
+            return None;
+        }
+        let (w, h) = live_foundation(b, u.id, Some(tid));
+        b.shipyard_exit(u.x, u.y, w, h, rallies.and_then(|book| book.assigned(u.id)))
+    })
+}
+
 /// Factory exit / reinforce origin `(x, y, producer_id)`.
 /// Naval products require a shipyard with a free water exit; never falls back to `(0,0)`.
 /// Prefers the crowned primary when it still qualifies.
@@ -99,17 +115,7 @@ pub(super) fn find_factory_anchor(
             is_aircraft_factory,
             |u, _, _| Some((u.x, u.y)),
         ),
-        KIND_VEHICLE if needs_shipyard(product) => find_preferred_anchor(
-            b,
-            meta,
-            rules,
-            primary.get(P_SHIP),
-            is_shipyard,
-            |u, tid, _| {
-                let (w, h) = live_foundation(b, u.id, Some(tid));
-                b.water_exit(u.x, u.y, w, h)
-            },
-        ),
+        KIND_VEHICLE if needs_shipyard(product) => shipyard_anchor(b, meta, rules, primary, None),
         KIND_VEHICLE => find_preferred_anchor(
             b,
             meta,

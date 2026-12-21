@@ -2,7 +2,7 @@
 //! capture, cloak, and bunker overlays. Flat `Rules` fields stay for existing
 //! callers; new consumers should prefer [`General`].
 
-use rera21_sim::battle::RadiationRules;
+use rera21_sim::battle::{ChronoRules, RadiationRules};
 
 use super::{
     SectionIndex, clamp_name, parse_bool, parse_i32_floor, parse_list, parse_millipercent,
@@ -311,6 +311,7 @@ impl Default for PrismGlobals {
 /// Hover locomotor knobs (Q16 where fractional).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HoverGlobals {
+    pub gravity: u32,
     pub height_q16: i64,
     pub dampen_q16: i64,
     pub bob_q16: i64,
@@ -322,6 +323,7 @@ pub struct HoverGlobals {
 impl Default for HoverGlobals {
     fn default() -> Self {
         Self {
+            gravity: 6,
             height_q16: 0,
             dampen_q16: 0,
             bob_q16: 0,
@@ -665,6 +667,7 @@ pub struct General {
     pub buildup_ticks: u32,
     pub harvester_too_far: u32,
     pub chrono_harv_too_far: u32,
+    pub chrono: ChronoRules,
     pub base_units: Vec<String>,
     /// Ordered terrain ids. Duplicate entries deliberately weight the random draw.
     pub mirage_disguises: Vec<String>,
@@ -750,6 +753,7 @@ impl Default for General {
             buildup_ticks: 0,
             harvester_too_far: DEFAULT_HARVESTER_TOO_FAR,
             chrono_harv_too_far: DEFAULT_CHRONO_HARV_TOO_FAR,
+            chrono: ChronoRules::default(),
             base_units: default_base_units(),
             mirage_disguises: Vec::new(),
             infantry_blink_ticks: 0,
@@ -868,6 +872,15 @@ impl General {
                 .unwrap_or(0);
         g.harvester_too_far = parse_harvester_too_far(lookup);
         g.chrono_harv_too_far = parse_chrono_harv_too_far(lookup);
+        g.chrono.trigger = parse_bool(
+            lookup.value("General", "ChronoTrigger").unwrap_or(""), g.chrono.trigger,
+        );
+        g.chrono.distance_factor = lookup.value("General", "ChronoDistanceFactor")
+            .and_then(super::parse_u32_clamped).unwrap_or(g.chrono.distance_factor);
+        g.chrono.range_min = lookup.value("General", "ChronoRangeMinimum")
+            .and_then(super::parse_u32_clamped).unwrap_or(g.chrono.range_min);
+        g.chrono.min_delay = lookup.value("General", "ChronoMinimumDelay")
+            .and_then(parse_u16_clamped).unwrap_or(g.chrono.min_delay);
         g.base_units = parse_base_units(lookup);
         g.mirage_disguises = parse_list(lookup.value("General", "DefaultMirageDisguises").unwrap_or(""));
         g.infantry_blink_ticks = lookup.value("General", "InfantryBlinkDisguiseTime")
@@ -1447,6 +1460,7 @@ fn parse_prism(lookup: &SectionIndex<'_>) -> PrismGlobals {
 
 fn parse_hover(lookup: &SectionIndex<'_>) -> HoverGlobals {
     HoverGlobals {
+        gravity: trunc_u32_clamped(lookup.value("AudioVisual", "Gravity").unwrap_or(""), 6, u32::from(u16::MAX)),
         height_q16: parse_q16(lookup.value("General", "HoverHeight").unwrap_or(""), 0),
         dampen_q16: parse_q16(lookup.value("General", "HoverDampen").unwrap_or(""), 0),
         bob_q16: parse_q16(lookup.value("General", "HoverBob").unwrap_or(""), 0),

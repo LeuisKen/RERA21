@@ -2,6 +2,7 @@
 //! decoded, and identical effects share the same cropped RGBA images.
 mod debris;
 mod detail;
+pub(super) mod hidden;
 mod falling;
 mod impacts;
 mod paradrop;
@@ -175,7 +176,10 @@ struct Playing {
 
 impl Playing {
     fn age(&self, now: u32) -> Option<u32> {
-        let elapsed = now.checked_sub(self.event.tick)?;
+        let mut elapsed = now.checked_sub(self.event.tick)?;
+        if matches!(self.event.kind, CombatVisualKind::WarpArrival { defer_ring: true, .. }) {
+            elapsed = elapsed.checked_sub(1)?;
+        }
         Some(if self.animation_id == 0 { elapsed } else { self.animation_age })
     }
 
@@ -301,6 +305,7 @@ struct OreTwinkles {
 
 #[derive(Default)]
 pub(super) struct Effects {
+    hidden: hidden::Hidden,
     ore_twinkles: Option<OreTwinkles>,
     debris: debris::Debris,
     airborne: paradrop::Airborne,
@@ -321,6 +326,16 @@ pub(super) struct Effects {
     fires: Option<Vec<Rc<Clip>>>,
     bomb: Option<Option<Rc<Clip>>>,
     flicker: u32,
+    chrono_source: Option<Option<(Rc<Clip>, usize, usize)>>,
+    chrono_tail: Option<([i32; 2], u32, u32)>,
+}
+
+// Once confirmed, finish the current pass through the authored loop and
+// play the remaining frames. Retain any partially elapsed frame.
+fn source_frame(step: usize, release: Option<usize>, start: usize, end: usize) -> usize {
+    let held = release.map_or(step, |s| s.min(step));
+    let current = if held < end { held } else { start + (held - start) % (end - start) };
+    current + (step - held)
 }
 
 fn charge_frame(tick: u32, duration: u32, left: u32, rate: u32) -> usize {
@@ -461,6 +476,66 @@ impl Art {
         clip
     }
 
+    fn chrono_clip(&mut self, lib: &Library, key: &str) -> Option<Rc<Clip>> {
+        let name = self.rules.get("General", key)?.trim();
+        if name.is_empty() || name.eq_ignore_ascii_case("none") {
+            return None;
+        }
+        if let Some(cached) = self.effects.clips.get(name) {
+            return cached.clone();
+        }
+        self.clip(lib, &name.to_owned())
+    }
+
+    pub(crate) fn release_chrono_source(&mut self, source: [i32; 2], start: u32, now: u32) {
+        self.effects.chrono_tail = Some((source, start, now));
+    }
+
+    /// An active placement loops until confirmation. Its exit sequence
+    /// overlaps the first frames of the transfer fields.
+    pub(crate) fn paint_chrono_source(
+        &mut self, c: &mut Canvas, lib: &Library, land: &Terrain,
+        cam: (i32, i32), placement: Option<([i32; 2], u32)>, now: u32,
+    ) {
+        if placement.is_none() && self.effects.chrono_tail.is_none() {
+            return;
+        }
+        if self.effects.chrono_source.is_none() {
+            self.effects.chrono_source = Some(self.chrono_clip(lib, "ChronoPlacement").map(|clip| {
+                let index = |key| self.art_ini.get(&clip.name, key)
+                    .and_then(|v| v.trim().parse::<usize>().ok());
+                let n = clip.frames.len();
+                let start = index("LoopStart").unwrap_or(0).saturating_sub(clip.first).min(n - 1);
+                let end = index("LoopEnd").map_or(n, |v| v.saturating_sub(clip.first)).clamp(start + 1, n);
+                (clip, start, end)
+            }));
+        }
+        let Some(Some((clip, start, end))) = &self.effects.chrono_source else {
+            self.effects.chrono_tail = None;
+            return;
+        };
+        let span = steps_per_frame(clip.rate);
+        let mut draw = |[x, y]: [i32; 2], began, released: Option<u32>| {
+            let step = (now.saturating_sub(began) / span) as usize;
+            let stop = released.map(|t| (t.saturating_sub(began) / span) as usize);
+            let frame = source_frame(step, stop, *start, *end);
+            if frame >= clip.frames.len() {
+                return false;
+            }
+            let (wx, wy) = land.world(x, y);
+            paint(c, &mut self.effects.drawn, clip, 0, frame, 556 + wx - cam.0, 480 + wy - cam.1);
+            true
+        };
+        if let Some((source, began, released)) = self.effects.chrono_tail
+            && !draw(source, began, Some(released))
+        {
+            self.effects.chrono_tail = None;
+        }
+        if let Some((source, began)) = placement {
+            draw(source, began, None);
+        }
+    }
+
     pub(crate) fn note_combat_effect(
         &mut self,
         lib: &Library,
@@ -470,14 +545,13 @@ impl Art {
         land: Option<&Terrain>,
     ) {
         let clip = match event.kind {
-            CombatVisualKind::WarpOut(_) => {
-                let Some(name) = self.rules.get("General", "WarpOut")
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
-                    .map(str::to_owned)
-                else { return };
-                self.clip(lib, &name)
-            }
+            // Self-warp and sphere relocation use the same configured ring
+            // at both endpoints. Audio distinguishes arrival from departure.
+            CombatVisualKind::WarpOut(_) | CombatVisualKind::WarpArrival { .. } => self.chrono_clip(lib, "WarpOut"),
+            CombatVisualKind::WarpAway => self.chrono_clip(lib, "WarpAway"),
+            CombatVisualKind::ChronoSparkle(_) => self.chrono_clip(lib, "ChronoSparkle1"),
+            CombatVisualKind::ChronoBlast { destination } =>
+                self.chrono_clip(lib, if destination { "ChronoBlastDest" } else { "ChronoBlast" }),
             CombatVisualKind::AirborneInfantryDeath(fall) => {
                 if let Some(land) = land {
                     self.note_air_loss_blast(lib, event, land, fall);
@@ -506,7 +580,8 @@ impl Art {
                 event,
                 clip,
                 origin: match event.kind {
-                    CombatVisualKind::WarpOut(position) => Some(position),
+                    CombatVisualKind::WarpOut(position) | CombatVisualKind::ChronoSparkle(position)
+                    | CombatVisualKind::WarpArrival { position, .. } => Some(position),
                     _ => loss.map(|l| l.origin),
                 },
                 animation_id: loss.map_or(0, |l| l.explosion_id),
@@ -516,7 +591,8 @@ impl Art {
                 CombatVisualKind::VehicleDeath | CombatVisualKind::BuildingDeath => {
                     self.effects.vehicle_blasts.push(playing);
                 }
-                CombatVisualKind::WarpOut(_) => self.effects.ground.push(playing),
+                CombatVisualKind::WarpOut(_) | CombatVisualKind::WarpArrival { .. } | CombatVisualKind::WarpAway =>
+                    self.effects.ground.push(playing),
                 _ => self.effects.active.push(playing),
             }
         }
@@ -691,6 +767,15 @@ mod tests {
         let wake = art.clip(&lib, "WAKE1").unwrap();
         assert!(!wake.full_light);
         assert_eq!(wake.palette, Palette::parse(&lib.read("anim.pal").unwrap()).unwrap());
+    }
+
+    #[test]
+    fn targeting_animation_releases_without_restarting_or_cutting_the_tail() {
+        assert_eq!(source_frame(16, None, 11, 17), 16);
+        assert_eq!(source_frame(17, None, 11, 17), 11);
+        assert_eq!(source_frame(21, Some(15), 11, 17), 21);
+        assert_eq!(source_frame(27, Some(21), 11, 17), 21);
+        assert_eq!(source_frame(30, Some(21), 11, 17), 24);
     }
 
     #[test]

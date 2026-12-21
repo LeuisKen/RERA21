@@ -32,6 +32,8 @@ use super::{
     TARGETS_ALL, WeaponSpec, kind_stats, mul_millipercent, targets_match,
 };
 
+type ShotPayload = (u8, Ballistics, i32, [i32; 11], u16, u8);
+
 /// How an invisible round resolves its first movement at the aim point.
 #[derive(Clone, Copy, Default, Debug, Eq, PartialEq)]
 pub enum InstantAim {
@@ -121,6 +123,12 @@ pub(super) struct BurstState {
     rof: u16,
     /// Snapshot of inter-shot delays for this volley.
     delays: [u8; 7],
+}
+
+impl BurstState {
+    pub(super) fn continues_at(&self, target: u32) -> bool {
+        self.left != 0 && self.target == target
+    }
 }
 
 /// Only units with more inter-shot intervals than fit inline need a row.
@@ -600,6 +608,30 @@ impl Battle {
         let Some(payload) = self.shot_payload(ai, ti, cell) else {
             return false;
         };
+        self.launch_payload(index, output, ai, ti, cell, payload, None)
+    }
+
+    /// A passenger fires from its carrier's position. The weapon, cooldown,
+    /// veterancy and projectile owner remain those of the passenger.
+    pub(super) fn enqueue_rider_shot(
+        &mut self, carrier: usize, target: usize, rider: usize, id: u32,
+        slot: u8, weapon: WeaponSpec, gun: Ballistics, multiplier: u16,
+    ) {
+        let victim = self.units[target];
+        let damage = mul_millipercent(weapon.damage, i32::from(multiplier));
+        let payload = (slot, gun, damage, weapon.verses, weapon.rof, weapon.targets);
+        let index = self.shot_buf.len();
+        self.collect_shot(carrier, victim.id, victim.x, victim.y);
+        self.shot_buf[index].from = id;
+        if !self.launch_payload(index, index, carrier, Some(target), (victim.x, victim.y), payload, Some(rider)) {
+            self.shot_buf.pop();
+        }
+    }
+
+    fn launch_payload(
+        &mut self, index: usize, output: usize, ai: usize, ti: Option<usize>,
+        cell: (i32, i32), payload: ShotPayload, rider: Option<usize>,
+    ) -> bool {
         let (slot, mut ballistics, mut damage, verses, rof, targets) = payload;
         if damage <= 0 {
             return false;
@@ -607,26 +639,34 @@ impl Battle {
 
         let from_x = self.units[ai].x;
         let from_y = self.units[ai].y;
-        let from_id = self.units[ai].id;
+        let from_id = rider.map_or(self.units[ai].id, |_| self.shot_buf[index].from);
         let to_id = ti.map_or(0, |i| self.units[i].id);
         // The stored index names the preceding gap. Mirror the lateral
         // component before rotating this shot, never the bound weapon.
-        let volley = &self.agents[ai].burst;
-        if volley.left != 0 && volley.target == to_id && volley.index % 2 == 0 {
+        let passenger = rider.map(|i| self.transport.rider_combat(i));
+        let volley = passenger.map_or(&self.agents[ai].burst, |(_, a)| &a.burst);
+        if !ballistics.mount.hull_fixed && volley.left != 0 && volley.target == to_id && volley.index % 2 == 0 {
             ballistics.mount.flh[1] = ballistics.mount.flh[1].saturating_neg();
         }
         let firer_side = self.units[ai].side;
         // Snapshot FIREPOWER at fire time (baseline Projectile.veteranDamageMult).
-        let fire_q16 = self.veteran_damage_q16(from_id);
+        let fire_q16 = passenger.map_or_else(|| self.veteran_damage_q16(from_id), |(r, _)| {
+            r.veteran.multiplier(super::AbilityBits::FIREPOWER, &self.abilities.globals.veteran)
+        });
         if fire_q16 != super::abilities::Q16 {
             damage = Self::scale_q16(damage, fire_q16);
             if damage <= 0 {
                 return false;
             }
         }
-        let rof = self.effective_rof_delay(from_id, rof);
+        let rof = passenger.map_or_else(|| self.effective_rof_delay(from_id, rof), |(r, _)| {
+            Self::scale_u16_q16(rof, r.veteran.multiplier(super::AbilityBits::ROF, &self.abilities.globals.veteran))
+        });
 
-        let (yaw32, hull_yaw32) = self.fire_bearings(ai, cell);
+        let (mut yaw32, hull_yaw32) = self.fire_bearings(ai, cell);
+        if rider.is_some() {
+            yaw32 = super::turret::yaw32_from_delta(cell.0 - from_x, cell.1 - from_y);
+        }
         let laser = self.focus_laser(ai, ballistics.laser_id, slot, &mut damage);
         let effect = ShotEffect {
             animation_id: 0,
@@ -646,7 +686,7 @@ impl Battle {
                 .select_engage_weapon(ai, ti)
                 .map(|(_, w)| w.range_256.saturating_div(256))
                 .unwrap_or(0);
-            self.apply_burst_after_fire(ai, to_id, &ballistics, rof);
+            self.rearm_weapon(ai, rider, from_id, to_id, &ballistics, rof);
             let _ = self.drain_attach(from_id, to_id, range_cells);
             // Tracer still records a zero-flight shot for UI / feedback.
             if index < self.shot_buf.len() {
@@ -772,7 +812,7 @@ impl Battle {
         self.shot_buf[index].yaw32 = yaw32;
         self.shot_buf[index].hull_yaw32 = hull_yaw32;
         // One successful fire consumes one burst slot; cooldown is inter-shot delay or ROF.
-        self.apply_burst_after_fire(ai, to_id, &ballistics, rof);
+        self.rearm_weapon(ai, rider, from_id, to_id, &ballistics, rof);
 
         // Berserk fire hits friendlies (WeaponTargeting) — snapshot into splash gate.
         let affects_allies = ballistics.affects_allies || self.is_berserk(from_id);
@@ -793,7 +833,9 @@ impl Battle {
         } else {
             None
         };
-        if !delayed && ballistics.burst > 1 && ballistics.mount.flh[1] != 0 {
+        if (rider.is_some() && self.shot_buf[index].effect.projectile_position.is_none())
+            || (!delayed && ballistics.burst > 1 && ballistics.mount.flh[1] != 0)
+        {
             // Invisible rounds have no in-flight sample. Their muzzle
             // flashes still need the launch socket of this particular shot.
             let position = self.shell_origin(ai, ballistics.mount, yaw32, hull_yaw32);
@@ -857,114 +899,6 @@ impl Battle {
             let clock = self.queue_animation(duration);
             self.shot_buf[index].effect.animation_id = clock;
         }
-        true
-    }
-
-    /// Limbo / OpenTopped rider fire from a carrier cell (firer not on the roster).
-    ///
-    /// Applies the same detonation / wound / hit / campaign accounting as roster
-    /// [`Battle::fire_shot`], using `from_id` as the sourced attacker. Instant hits
-    /// only (`style` forced to 0). `damage_1000` scales weapon damage (millipercent).
-    /// Returns whether a wounding or zero-damage contact was recorded (cooldown
-    /// is left to the caller). Cloak / disguise gates use `observer_ui`.
-    pub(super) fn fire_limbo_shot(
-        &mut self,
-        from_id: u32,
-        from_x: i32,
-        from_y: i32,
-        firer_side: u8,
-        observer_ui: usize,
-        ti: usize,
-        weapon: WeaponSpec,
-        ballistics: Ballistics,
-        damage_1000: u16,
-    ) -> bool {
-        if ti >= self.units.len() || observer_ui >= self.units.len() {
-            return false;
-        }
-        if self.units[ti].hp <= 0 || weapon.damage <= 0 {
-            return false;
-        }
-        if !self.auto_target_visible(observer_ui, ti) {
-            return false;
-        }
-        if !self.hostile(firer_side, self.units[ti].side) {
-            return false;
-        }
-        let to_id = self.units[ti].id;
-        let dist = super::chebyshev(from_x, from_y, self.units[ti].x, self.units[ti].y);
-        let range_cells = weapon.range_256.saturating_div(256);
-        if dist > range_cells {
-            return false;
-        }
-        let dist_256 = (dist as u32).saturating_mul(256);
-        if ballistics.minimum_256 > 0 && dist_256 < ballistics.minimum_256 {
-            return false;
-        }
-        let air = self.air_target(ti);
-        if !targets_match(weapon.targets, air) {
-            return false;
-        }
-        let mut scaled = mul_millipercent(weapon.damage, i32::from(damage_1000.max(1)));
-        if scaled <= 0 {
-            return false;
-        }
-        let fire_q16 = self.veteran_damage_q16(from_id);
-        if fire_q16 != super::abilities::Q16 {
-            scaled = Self::scale_q16(scaled, fire_q16);
-            if scaled <= 0 {
-                return false;
-            }
-        }
-        // DrainWeapon limbo path: attach only (rare for riders).
-        if self.is_drain_weapon(from_id, 0) {
-            let _ = self.drain_attach(from_id, to_id, range_cells);
-            return true;
-        }
-        let record = Flight {
-            launch_row: None,
-            inviso: false,
-            cluster: None,
-            missile: None,
-            shell: None,
-            contact_point: None,
-            optics: None,
-            due_tick: self.tick,
-            from_id,
-            to_id,
-            from_x,
-            from_y,
-            from_air_height: self.agents[observer_ui].motion.air_height,
-            aim_x: self.units[ti].x,
-            aim_y: self.units[ti].y,
-            style: 0,
-            flight: 0,
-            anim: ballistics.anim,
-            impact_id: ballistics.impact_id,
-            damage: scaled,
-            verses: weapon.verses,
-            firer_side,
-            targets: weapon.targets,
-            spread_256: ballistics.spread_256,
-            edge_1000: ballistics.edge_1000,
-            affects_allies: ballistics.affects_allies,
-            slot: 0,
-            infantry_death: self.warhead_effects(from_id, 0).infantry_death,
-            collision: ImpactCollision::None,
-            wall: false,
-            wall_absolute: false,
-            wood: false,
-            shrapnel_count: 0,
-            shrapnel_damage: 0,
-            shrapnel_range_256: 0,
-            shrapnel_speed_256: 0,
-            shrapnel_targets: TARGETS_ALL,
-            is_shrapnel: false,
-            rad_level: 0,
-            rad_radius_256: 0,
-        };
-        self.ensure_occupancy();
-        self.detonate_flight(record);
         true
     }
 
@@ -1162,56 +1096,68 @@ impl Battle {
         {
             row.disguise.flash_until = self.tick.saturating_add(u32::from(ballistics.disguise_flash_ticks));
         }
-        // Target switch mid-volley: drop the old commitment before starting anew.
-        if self.agents[ai].burst.left > 0 && self.agents[ai].burst.target != to_id {
-            self.agents[ai].burst = BurstState::default();
-        }
+        let mut burst = core::mem::take(&mut self.agents[ai].burst);
+        self.agents[ai].cooldown = self.advance_volley(&mut burst, self.units[ai].id, to_id, ballistics, rof);
+        self.agents[ai].burst = burst;
+    }
 
-        if self.agents[ai].burst.left > 0 {
-            self.agents[ai].burst.left -= 1;
-            self.agents[ai].burst.index = self.agents[ai].burst.index.saturating_add(1);
-            if self.agents[ai].burst.left > 0 {
-                let index = usize::from(self.agents[ai].burst.index);
-                let unit_id = self.units[ai].id;
-                let delays = &self.agents[ai].burst.delays;
-                let configured = if index < delays.len() {
-                    delays[index]
+    fn rearm_weapon(
+        &mut self, ai: usize, rider: Option<usize>, from_id: u32, to_id: u32, gun: &Ballistics, rof: u16,
+    ) {
+        let Some(i) = rider else {
+            self.apply_burst_after_fire(ai, to_id, gun, rof);
+            return;
+        };
+        let mut burst = core::mem::take(&mut self.transport.rider_combat_mut(i).1.burst);
+        let delay = self.advance_volley(&mut burst, from_id, to_id, gun, rof);
+        let (_, agent) = self.transport.rider_combat_mut(i);
+        agent.cooldown = delay;
+        agent.burst = burst;
+    }
+
+    fn advance_volley(
+        &mut self, burst: &mut BurstState, unit_id: u32, to_id: u32, ballistics: &Ballistics, rof: u16,
+    ) -> u16 {
+        if burst.left > 0 && burst.target != to_id {
+            *burst = BurstState::default();
+        }
+        if burst.left > 0 {
+            burst.left -= 1;
+            burst.index = burst.index.saturating_add(1);
+            if burst.left > 0 {
+                let index = usize::from(burst.index);
+                let configured = if index < burst.delays.len() {
+                    burst.delays[index]
                 } else {
                     self.projectiles.burst_tails.get(&unit_id)
                         .and_then(|row| row.committed.as_deref())
-                        .and_then(|tail| tail.get(index - delays.len()))
+                        .and_then(|tail| tail.get(index - burst.delays.len()))
                         .copied().unwrap_or(0)
                 };
-                self.agents[ai].cooldown = self.burst_inter_delay(configured);
-            } else {
-                self.agents[ai].cooldown = self.full_rearm(self.agents[ai].burst.rof);
-                self.agents[ai].burst = BurstState::default();
+                return self.burst_inter_delay(configured);
             }
-            return;
+            let delay = self.full_rearm(burst.rof);
+            *burst = BurstState::default();
+            return delay;
         }
-
-        let burst_n = ballistics.burst;
-        if burst_n <= 1 {
-            self.agents[ai].cooldown = self.full_rearm(rof);
-            self.agents[ai].burst = BurstState::default();
-            return;
+        let count = ballistics.burst;
+        if count <= 1 {
+            *burst = BurstState::default();
+            return self.full_rearm(rof);
         }
-
-        // First shot of a volley: arm remaining shots and the first inter-shot delay.
-        self.agents[ai].burst = BurstState {
-            left: burst_n - 1,
+        *burst = BurstState {
+            left: count - 1,
             index: 0,
             target: to_id,
             rof,
             delays: ballistics.burst_delays,
         };
-        let unit_id = self.units[ai].id;
-        if usize::from(burst_n - 1) > ballistics.burst_delays.len() {
+        if usize::from(count - 1) > ballistics.burst_delays.len() {
             if let Some(row) = self.projectiles.burst_tails.get_mut(&unit_id) {
                 row.committed.clone_from(&row.configured);
             }
         }
-        self.agents[ai].cooldown = self.burst_inter_delay(ballistics.burst_delays[0]);
+        self.burst_inter_delay(ballistics.burst_delays[0])
     }
 
     fn burst_still_valid(&self, ui: usize) -> bool {
@@ -1255,7 +1201,7 @@ impl Battle {
         ai: usize,
         ti: Option<usize>,
         cell: (i32, i32),
-    ) -> Option<(u8, Ballistics, i32, [i32; 11], u16, u8)> {
+    ) -> Option<ShotPayload> {
         match self.agents[ai].spec.as_ref() {
             Some(_) => {
                 let (slot, weapon) = match ti {

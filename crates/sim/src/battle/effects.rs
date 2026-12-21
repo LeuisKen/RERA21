@@ -325,24 +325,10 @@ impl Battle {
             return false;
         }
 
-        // Commit both endpoints only after admission. The departing hull may
-        // still be between cell centres on a manually issued return.
-        let (origin, _) = self.surface_position_at(ui);
-        self.emit_visual(ui, CombatVisualKind::WarpOut(origin));
-        self.leave_stance(ui);
-        self.clear_scenario_orders(ui);
-        self.occ_clear_unit_cells(ui);
-        self.units[ui].x = x;
-        self.units[ui].y = y;
-        self.set_layer_mark(ci, mode, (ui as u32).saturating_add(1));
-        self.occ_dirty = false;
-        let (destination, _) = self.surface_position_at(ui);
-        self.emit_visual(ui, CombatVisualKind::WarpOut(destination));
-        let batch = [id];
-        self.cancel_boarding(&batch);
-        self.cancel_capture(&batch);
-        self.cancel_garrison(&batch);
-        self.invalidate_targeting_index();
+        if self.chrono_frozen(ui) {
+            return false;
+        }
+        self.commit_warp(ui, (x, y), ci, false, false, None);
         true
     }
 
@@ -1517,8 +1503,9 @@ mod tests {
         assert_eq!(events.len(), 2, "a rejected recall must not emit effects");
         assert_eq!((events[0].x, events[0].y), (0, 0));
         assert_eq!((events[1].x, events[1].y), (3, 2));
-        assert!(events.iter().all(|event| event.tick == b.tick_count()
-            && matches!(event.kind, super::CombatVisualKind::WarpOut(_))));
+        assert!(events.iter().all(|event| event.tick == b.tick_count()));
+        assert!(matches!(events[0].kind, super::CombatVisualKind::WarpOut(_)));
+        assert!(matches!(events[1].kind, super::CombatVisualKind::WarpArrival { defer_ring: false, .. }));
         assert_eq!(
             (
                 b.units[b.index_of(1).unwrap()].x,

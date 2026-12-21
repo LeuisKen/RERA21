@@ -777,19 +777,22 @@ fn laser_table(lookup: &SectionIndex<'_>) -> Vec<rera21_sim::battle::LaserProfil
     rows
 }
 
+pub(super) fn parse_mount_flh(raw: &str) -> Option<[i16; 3]> {
+    let mut fields = raw.split(',').map(|n| n.trim().parse::<i16>().ok());
+    let values = [fields.next()??, fields.next()??, fields.next()??];
+    fields.next().is_none().then_some(values)
+}
+
 pub(super) fn mount(lookup: &SectionIndex<'_>, id: &str, secondary: bool, building: bool)
     -> rera21_sim::battle::GunMount {
     let number = |key| lookup.value(id,key).and_then(|s| s.trim().parse::<i16>().ok()).unwrap_or_default();
     let (named, indexed) = if secondary { ("SecondaryFireFLH","Weapon2FLH") } else { ("PrimaryFireFLH","Weapon1FLH") };
     let flh = lookup.value(id,named).or_else(|| lookup.value(id,indexed))
-        .and_then(|s| {
-            let mut fields = s.split(',').map(|n| n.trim().parse::<i16>().ok());
-            let values = [fields.next()??,fields.next()??,fields.next()??];
-            fields.next().is_none().then_some(values)
-        }).unwrap_or_default();
+        .and_then(parse_mount_flh).unwrap_or_default();
     rera21_sim::battle::GunMount {
         flh,
         pivot: number("TurretOffset"),
+        hull_fixed: false,
         building,
         voxel: building && parse_bool(lookup.value(id, "TurretAnimIsVoxel").unwrap_or(""), false),
         turret_xy: [number("TurretAnimX"),number("TurretAnimY")],

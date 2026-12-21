@@ -12,7 +12,7 @@ type World = (f64, f64, f64);
 
 #[derive(Default)]
 pub(super) struct Rounds {
-    plans: HashMap<String, [Option<Rc<Plan>>; 2]>,
+    plans: HashMap<String, [Option<Rc<Plan>>; 4]>,
     palette: OnceCell<Option<Palette>>,
     flashes: Vec<Flash>,
     flying: Vec<Round>,
@@ -132,6 +132,7 @@ fn weapon_parts<'a>(
     rules: &'a Ini,
     tid: &str,
     secondary: bool,
+    rider: bool,
 ) -> (&'a str, Option<&'a str>, bool) {
     let slot = if secondary { "Secondary" } else { "Primary" };
     let indexed = if secondary { "Weapon2" } else { "Weapon1" };
@@ -141,7 +142,11 @@ fn weapon_parts<'a>(
     let flashes = if flag_yes(rules.get(weapon, "LimboLaunch")) {
         ""
     } else {
-        rules.get(weapon, "Anim").unwrap_or("")
+        if rider {
+            rules.get(weapon, "OpenToppedAnim").or_else(|| rules.get(weapon, "Anim")).unwrap_or("")
+        } else {
+            rules.get(weapon, "Anim").unwrap_or("")
+        }
     };
     let Some(proj) = rules.get(weapon, "Projectile").and_then(stem) else {
         return (flashes, None, false);
@@ -234,8 +239,8 @@ impl Art {
         clip
     }
 
-    fn round_plan(&mut self, lib: &Library, tid: &str, secondary: bool) -> Rc<Plan> {
-        let slot = usize::from(secondary);
+    fn round_plan(&mut self, lib: &Library, tid: &str, secondary: bool, rider: bool) -> Rc<Plan> {
+        let slot = usize::from(secondary) + usize::from(rider) * 2;
         if let Some(plan) = self
             .effects
             .rounds
@@ -245,7 +250,7 @@ impl Art {
         {
             return Rc::clone(plan);
         }
-        let (anim, image, casts_shadow) = weapon_parts(&self.rules, tid, secondary);
+        let (anim, image, casts_shadow) = weapon_parts(&self.rules, tid, secondary, rider);
         let image = image.map(str::to_owned);
         let names = anim.to_owned();
         let mut plan = Plan::default();
@@ -279,14 +284,15 @@ impl Art {
         units: &[UnitDto],
         shot: &ShotDto,
         delta: (i32, i32, i32),
+        rider: Option<&str>,
     ) {
         if shot.beam.is_some() || shot.from == 0 {
             return;
         }
-        let Some(tid) = unit(units, shot.from).and_then(|u| u.type_id.as_deref()) else {
+        let Some(tid) = rider.or_else(|| unit(units, shot.from).and_then(|u| u.type_id.as_deref())) else {
             return;
         };
-        let plan = self.round_plan(lib, tid.trim(), shot.slot != 0);
+        let plan = self.round_plan(lib, tid.trim(), shot.slot != 0, rider.is_some());
         let at = if let Some([x, y, z]) = shot.projectile_position {
             (f64::from(x), f64::from(z), f64::from(y))
         } else {
@@ -780,14 +786,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            weapon_parts(&rules, "Unit", false),
+            weapon_parts(&rules, "Unit", false, false),
             ("Flash", Some("Body"), true)
         );
         assert_eq!(
-            weapon_parts(&rules, "Unit", true),
+            weapon_parts(&rules, "Unit", true, false),
             ("N,NE,E,SE,S,SW,W,NW", None, false)
         );
-        assert_eq!(weapon_parts(&rules, "Missing", false), ("", None, false));
+        assert_eq!(weapon_parts(&rules, "Missing", false, false), ("", None, false));
     }
 
     #[test]

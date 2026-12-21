@@ -207,6 +207,8 @@ pub(super) struct Factory {
     /// Post-door rallies deferred until `factory_delivery` clears
     /// `(vehicle, producer, rally_x, rally_y)` — continuous buffer, flushed each tick.
     pending_exit_rallies: Vec<(u32, u32, i32, i32)>,
+    /// Per-yard animation clocks are independent of other factories and of ship lifetime.
+    launch_ticks: HashMap<u32, u32>,
     doorway_births: Vec<(u32, i32, i32)>,
     /// Skirmish ally-build: place beside eligible allied buildings.
     ally_build: bool,
@@ -252,6 +254,7 @@ impl Default for Factory {
             extra_output: 0,
             stolen_dirty: false,
             pending_exit_rallies: Vec::new(),
+            launch_ticks: HashMap::new(),
             doorway_births: Vec::new(),
             ally_build: false,
         }
@@ -424,6 +427,10 @@ impl Factory {
     }
 
     /// Rally cell for `producer`, if any.
+    pub(super) fn shipyard_delivery_elapsed(&self, producer: u32, tick: u32) -> Option<u32> {
+        tick.checked_sub(*self.launch_ticks.get(&producer)?)
+    }
+
     pub(super) fn rally_of(&self, producer: u32) -> Option<(i32, i32)> {
         self.rallies.get(producer)
     }
@@ -452,6 +459,7 @@ impl Factory {
         self.live_factories.extend_from_slice(&scan.live_factories);
         self.primary.retain_live(&self.live_factories);
         self.rallies.retain_live(&self.live_factories);
+        self.launch_ticks.retain(|id, _| self.live_factories.binary_search(id).is_ok());
         self.pads.retain_live_pads(&self.live_factories);
         self.ensure_default_rallies(b, rules, meta);
         let stolen_changed = self.stolen_dirty;
@@ -502,6 +510,7 @@ impl Factory {
         self.live_factories.extend_from_slice(&scan.live_factories);
         self.primary.retain_live(&self.live_factories);
         self.rallies.retain_live(&self.live_factories);
+        self.launch_ticks.retain(|id, _| self.live_factories.binary_search(id).is_ok());
         self.pads.retain_live_pads(&self.live_factories);
         self.ensure_default_rallies(b, rules, meta);
         self.rebuild_catalog(rules);
@@ -850,6 +859,7 @@ impl Factory {
         // Drop helipad dock rows and any post-door rally still keyed to this hull.
         self.pads.release_pad(id);
         self.rallies.clear(id);
+        self.launch_ticks.remove(&id);
         self.pending_exit_rallies
             .retain(|&(_, producer, _, _)| producer != id);
         if refund > 0 {
@@ -906,6 +916,7 @@ impl Factory {
             &self.rallies,
             &mut self.pads,
             &mut self.pending_exit_rallies,
+            &mut self.launch_ticks,
             &mut self.doorway_births,
             veteran,
         )
@@ -987,6 +998,7 @@ impl Factory {
             &self.rallies,
             &mut self.pads,
             &mut self.pending_exit_rallies,
+            &mut self.launch_ticks,
             &mut self.doorway_births,
             veteran,
         )
@@ -1349,7 +1361,7 @@ impl Factory {
         meta: &HashMap<u32, UnitMeta>,
     ) {
         for &id in &self.live_factories {
-            if self.rallies.get(id).is_some() {
+            if self.rallies.initialized(id) {
                 continue;
             }
             let Some(tid) = meta.get(&id).and_then(|m| m.type_id.as_deref()) else {
@@ -1366,8 +1378,8 @@ impl Factory {
                 continue;
             };
             let u = &b.units()[idx];
-            let (rx, ry) = default_rally_for(b, rules, id, u.x, u.y, techno);
-            self.rallies.set(id, (rx, ry), false);
+            let target = default_rally_for(b, rules, id, u.x, u.y, techno);
+            self.rallies.store(id, target, false);
         }
     }
 
@@ -2057,12 +2069,13 @@ fn spawn_mobile(
     rallies: &RallyBook,
     pads: &mut PadBook,
     pending_exit_rallies: &mut Vec<(u32, u32, i32, i32)>,
+    launch_ticks: &mut HashMap<u32, u32>,
     doorway_births: &mut Vec<(u32, i32, i32)>,
     veteran_types: u8,
 ) -> Result<(), &'static str> {
     let techno = rules.get(type_id).ok_or("invalid_type")?;
     // AirportBound / PadAircraft only: book a helipad dock (baseline produceAircraftAt).
-    // ConsideredAircraft without AirportBound exits the war factory (Compat → near spawn).
+    // Vertical vehicle products are released through the weapons factory roof.
     if is_pad_aircraft(rules, techno) {
         let Some((pad, dock, x, y)) = find_air_pad(b, rules, meta, primary, pads) else {
             return Err("cannot_place");
@@ -2081,19 +2094,17 @@ fn spawn_mobile(
             }
         }
     } else if techno.kind == KIND_VEHICLE && !needs_shipyard(techno) {
-        // Land vehicles with WeaponsFactory lanes use precise exit; busy/blocked keeps head.
-        match spawn_via_war_factory(b, rules, meta, next_id, techno, primary) {
+        // Both routes retry a blocked door without consuming another product.
+        match spawn_via_war_factory(b, rules, meta, next_id, techno, primary, rallies) {
             WarExit::Spawned { vehicle, producer } => {
-                if let Some((rx, ry)) = rallies.get(producer) {
+                if !b.factory_roof_open(producer) && let Some((rx, ry)) = rallies.get(producer) {
                     pending_exit_rallies.push((vehicle, producer, rx, ry));
                 }
                 promote_if_veteran(b, rules, techno, vehicle, veteran_types);
                 Ok(())
             }
             WarExit::Blocked => Err("cannot_place"),
-            // TODO(compat): rules without WeaponsFactory / factory_lane keep the legacy
-            // min-id war-factory anchor reinforce; replace when every land producer exposes
-            // a lane (incl. considered-aircraft products that never take this path).
+            // Non-weapons producers have no authored exit lane.
             WarExit::Compat => {
                 let (fx, fy, producer) =
                     find_factory_anchor(b, meta, rules, techno, primary).ok_or("cannot_place")?;
@@ -2156,11 +2167,18 @@ fn spawn_mobile(
         promote_if_veteran(b, rules, techno, id, veteran_types);
         Ok(())
     } else {
-        // Naval: exit beside their factory; keep the head on failure for retry.
+        // A directed launch and a rendezvous are separate decisions.
+        // An automatic point can be inside the completed yard.
         let (fx, fy, producer) =
-            find_factory_anchor(b, meta, rules, techno, primary).ok_or("cannot_place")?;
-        let id = spawn_named_near_side(b, rules, meta, next_id, type_id, (fx, fy), SIDE_PLAYER)?;
-        if let Some((rx, ry)) = rallies.get(producer) {
+            naval::shipyard_anchor(b, meta, rules, primary, Some(rallies)).ok_or("cannot_place")?;
+        let id = spawn_named_exact_side(b, rules, meta, next_id, type_id, (fx, fy), SIDE_PLAYER)?;
+        b.face_factory_exit(id);
+        // The producer visits its unload mission on the next simulation step.
+        launch_ticks.insert(producer, b.tick_count().saturating_add(1));
+        let rendezvous = rallies.assigned(producer).or_else(|| {
+            rallies.get(producer).and_then(|point| b.shipyard_departure((fx, fy), point))
+        });
+        if let Some((rx, ry)) = rendezvous {
             b.move_to(&[id], rx, ry);
         }
         promote_if_veteran(b, rules, techno, id, veteran_types);
@@ -5220,6 +5238,10 @@ mod tests {
         let on_ring = rects_within((ship.x, ship.y, 1, 1), (fx, fy, fw, fh), 1)
             && !((ship.x >= fx && ship.x < fx + fw) && (ship.y >= fy && ship.y < fy + fh));
         assert!(on_ring, "spawn at ring cell {},{}", ship.x, ship.y);
+        assert_eq!((ship.x, ship.y), (fx, fy + fh));
+        assert_eq!(factory.shipyard_delivery_elapsed(20, b.tick_count()), None);
+        assert_eq!(factory.shipyard_delivery_elapsed(20, b.tick_count() + 1), Some(0));
+        assert_eq!(factory.shipyard_delivery_elapsed(20, b.tick_count() + 9), Some(8));
 
         // Seal the exit ring so the next DEST stays queued (no (0,0) teleport).
         assert!(factory.build(&mut b, "DEST").is_ok());
@@ -7460,6 +7482,103 @@ mod tests {
         seed_building(b, rules, meta, next_id, 10, "GAPOWR", (6, 2));
         seed_building(b, rules, meta, next_id, 11, "GAPILE", (6, 4));
         seed_building(b, rules, meta, next_id, 12, "GAREFN", (9, 2));
+    }
+
+    #[test]
+    fn fortress_order_keeps_its_id_and_strength_through_delivery() {
+        let mut data = war_lane_rules_sections();
+        for (key, name, hp, cost) in [("2", "SREF", "150", "1200"), ("3", "BFRT", "600", "2000")] {
+            data.get_mut("VehicleTypes").unwrap().push((key.into(), name.into()));
+            let mut fields = data["MTNK"].clone();
+            fields.push(("Strength".into(), hp.into()));
+            fields.push(("Cost".into(), cost.into()));
+            data.insert(name.into(), fields);
+        }
+        let rules = Rules::new(&data);
+        for (name, hp, cost) in [("BFRT", 600, 2000), ("SREF", 150, 1200)] {
+            let (mut b, mut meta, mut next_id) = yard_battle();
+            b.set_campaign(true);
+            seed_lane_prereqs(&mut b, &rules, &mut meta, &mut next_id);
+            seed_war_factory(&mut b, &rules, &mut meta, &mut next_id, 20, (2, 8));
+            let mut factory = Factory::new(0);
+            factory.refresh(&b, &rules, &meta);
+            let before = b.credits();
+            factory.build(&mut b, name).unwrap();
+            let head = factory.tabs[Q_LAND].head().unwrap();
+            assert_eq!(head.type_id, name);
+            for _ in 0..head.total {
+                factory.tick(&mut b, &rules, &mut meta, &mut next_id);
+            }
+            let (id, _) = b.factory_delivery(20).unwrap();
+            assert_eq!(meta[&id].type_id.as_deref(), Some(name));
+            assert_eq!(b.units().iter().find(|u| u.id == id).unwrap().hp, hp);
+            assert_eq!(before - b.credits(), cost);
+        }
+    }
+
+    #[test]
+    fn vertical_product_waits_at_its_own_roof_and_climbs_before_horizontal_travel() {
+        let mut data = war_lane_rules_sections();
+        data.get_mut("GAWEAP").unwrap().push(("Height".into(), "4".into()));
+        data.get_mut("VehicleTypes").unwrap().push(("2".into(), "ROTOR".into()));
+        data.extend(sections(&[
+            ("Unload", &[("Rate", ".016")]),
+            ("ROTOR", &[
+                ("Strength", "175"), ("Cost", "1000"), ("Speed", "14"), ("TechLevel", "7"),
+                ("Owner", "Americans"), ("Prerequisite", "GAWEAP"), ("Locomotor", "Jumpjet"),
+                ("MovementZone", "Fly"), ("ConsideredAircraft", "yes"), ("JumpJet", "yes"),
+                ("JumpjetHeight", "500"), ("JumpjetClimb", "10"), ("JumpjetSpeed", "30"),
+                ("JumpjetTurnRate", "6"), ("ROT", "5"), ("Landable", "yes"),
+            ]),
+        ]));
+        let rules = Rules::new(&data);
+        let (mut b, mut meta, mut next_id) = yard_battle();
+        b.set_campaign(true);
+        seed_lane_prereqs(&mut b, &rules, &mut meta, &mut next_id);
+        seed_war_factory(&mut b, &rules, &mut meta, &mut next_id, 20, (2, 8));
+        let mut factory = Factory::new(0);
+        factory.refresh(&b, &rules, &meta);
+        factory.build(&mut b, "ROTOR").unwrap();
+        let total = factory.view().1.unwrap().total;
+        for _ in 0..total {
+            factory.tick(&mut b, &rules, &mut meta, &mut next_id);
+        }
+        let (id, elapsed) = b.factory_delivery(20).unwrap();
+        assert_eq!(elapsed, 0);
+        assert!(b.factory_roof_open(20));
+        let location = |b: &Battle| {
+            let u = b.units().iter().find(|u| u.id == id).unwrap();
+            (u.x, u.y)
+        };
+        assert_eq!(location(&b), (4, 9));
+        let mut lift = 0;
+        let mut peak = 0;
+        for tick in 1..=240 {
+            b.tick();
+            let height = b.air_height(id);
+            if height > 0 && lift == 0 {
+                lift = tick;
+            }
+            peak = peak.max(height);
+            if tick <= 39 {
+                assert!(b.factory_roof_open(20));
+                assert_eq!(height, 0);
+            }
+            if peak < 500 {
+                assert!(b.factory_roof_open(20), "hatch closed below flying clearance");
+            }
+            if peak < 666 {
+                assert_eq!(location(&b), (4, 9), "moved inside the building");
+            }
+            if peak >= 680 {
+                assert!(!b.factory_roof_open(20), "hatch remained open after clearance");
+            }
+        }
+        assert!((45..=51).contains(&lift), "first lift at {lift}");
+        assert!(peak > 800);
+        assert!(!b.factory_roof_open(20));
+        assert_eq!(location(&b), (7, 8));
+        assert_eq!(b.air_height(id), 0);
     }
 
     #[test]

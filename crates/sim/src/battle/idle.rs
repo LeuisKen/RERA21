@@ -96,7 +96,7 @@ impl Battle {
         a.sentry_idle.is_some()
             && a.ground_guard.is_some()
             && a.motion.jet == 0
-            && self.is_walking_infantry(i)
+            && self.uses_infantry_spots(i)
     }
 
     fn can_fidget(&self, i: usize) -> bool {
@@ -261,6 +261,22 @@ mod tests {
             rng.next_u32();
         }
         rng
+    }
+
+    #[test]
+    fn teleport_infantry_keeps_the_guard_action_independent_of_a_walking_stride() {
+        let mut b = foot_guard();
+        assert!(b.configure_locomotor(1, crate::battle::LocomotorKind::Chrono));
+        assert!(!b.is_walking_infantry(0));
+        b.tick = 27;
+        b.agents[0].scan.visit = 28;
+        b.scenario_rng = at_cursor(172);
+        b.tick();
+        assert_eq!(b.sentry_idle(1), Some((1, 0)));
+        assert_eq!(b.scenario_rng, at_cursor(178));
+        b.agents[0].order = Order::Move { x: 3, y: 1 };
+        b.visit_ground_guard(0);
+        assert!(b.foot_sentry(0));
     }
 
     #[test]

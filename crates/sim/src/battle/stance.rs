@@ -35,6 +35,52 @@ pub(super) struct Stance {
     animation: u64,
 }
 
+impl super::Agent {
+    /// Boarding leaves a brace stance. Its alternate gun is still a valid
+    /// transport slot even though it cannot fire while walking.
+    pub(super) fn rider_secondary(&self) -> Option<(&WeaponSpec, &Ballistics)> {
+        if let Some(stance) = self.stance.as_deref() {
+            debug_assert!(!stance.deployed);
+            return Some((&stance.weapon, &stance.ballistics));
+        }
+        Some((self.spec.as_ref()?.secondary.as_ref()?, &self.ballistics[1]))
+    }
+
+    /// Promotion must replace both profiles without exposing a brace-only
+    /// weapon on foot or discarding it when the passenger disembarks.
+    pub(super) fn equip_weapons(
+        &mut self,
+        primary: WeaponSpec,
+        secondary: Option<WeaponSpec>,
+        ballistics: [Ballistics; 2],
+    ) -> bool {
+        let Some(spec) = self.spec.as_mut() else { return false };
+        if let Some(stance) = self.stance.as_deref_mut() {
+            if stance.deployed {
+                stance.weapon = primary;
+                stance.ballistics = ballistics[0];
+                if let Some(weapon) = secondary {
+                    apply_primary(spec, weapon);
+                    self.ballistics[0] = ballistics[1];
+                }
+            } else {
+                apply_primary(spec, primary);
+                self.ballistics[0] = ballistics[0];
+                if let Some(weapon) = secondary {
+                    stance.weapon = weapon;
+                    stance.ballistics = ballistics[1];
+                }
+            }
+        } else {
+            apply_primary(spec, primary);
+            spec.secondary = secondary;
+            self.ballistics = ballistics;
+        }
+        self.burst = Default::default();
+        true
+    }
+}
+
 impl Battle {
     /// Enable brace capability after configure / ballistics / special.
     /// `enabled == true` takes `spec.secondary` and secondary ballistics as the
@@ -589,6 +635,54 @@ mod tests {
         assert!(!b.is_braced(i));
         assert_eq!(primary_anim_prefix(&b, 1), *b"PRIMARY");
         assert_eq!(b.agents[i].ballistics[1], Ballistics::default());
+    }
+
+    #[test]
+    fn open_topped_reads_the_stashed_weapon_without_deploying_the_passenger() {
+        for (deployed, elite) in [(false, false), (false, true), (true, true)] {
+            let mut b = Battle::new(
+                9, 4,
+                vec![
+                    u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+                    u(3, SIDE_PLAYER, KIND_TANK, 1, 2),
+                    u(9, SIDE_ENEMY, KIND_TANK, 7, 2),
+                ],
+                open_map(9, 4),
+            );
+            b.set_campaign(true);
+            ready_brace(&mut b, 1);
+            let ui = b.index_of(1).unwrap();
+            if deployed {
+                assert!(b.toggle_stance(1));
+            }
+            let mut mobile = primary_as_weapon(&dual_infantry());
+            let mut braced = dual_infantry().secondary.unwrap();
+            let mut gun = secondary_ballistics();
+            if elite {
+                mobile.damage = 20;
+                braced.damage = 50;
+                gun.speed_256 = 128;
+                assert!(b.agents[ui].equip_weapons(mobile, Some(braced), [primary_ballistics(), gun]));
+            }
+            assert!(b.configure_open_topped(3, true));
+            assert!(b.configure_rider(1, 0, 1, true, true));
+            b.set_open_topped_combat(1200, 1);
+            assert!(b.board(&[(1, 1)], 3, 1, 1));
+            b.tick();
+            let shot = b.shots().iter().find(|s| s.from == 1).unwrap();
+            assert_eq!((shot.to, shot.slot, shot.anim), (9, 1, gun.anim));
+            assert_eq!(shot.effect.damage, if elite { 60 } else { 30 });
+            assert!(shot.flight > 0);
+            assert!(b.unload_all(3));
+            let ui = b.index_of(1).unwrap();
+            assert!(!b.is_deployed(1));
+            let packed = b.agents[ui].spec.as_ref().unwrap();
+            assert!(packed.secondary.is_none());
+            assert_eq!(primary_as_weapon(packed), mobile);
+            assert!(b.toggle_stance(1));
+            assert_eq!(primary_as_weapon(b.agents[ui].spec.as_ref().unwrap()), braced);
+            assert_eq!(b.agents[ui].ballistics[0], gun);
+        }
     }
 
     #[test]

@@ -7,6 +7,8 @@ use super::guidance;
 pub struct GunMount {
     pub flh: [i16; 3],
     pub pivot: i16,
+    /// A passenger points its weapon at the target from a fixed hull port.
+    pub hull_fixed: bool,
     pub building: bool,
     /// A voxel mount must finish rotating before it can fire.
     pub voxel: bool,
@@ -34,6 +36,7 @@ impl GunMount {
     /// rotations. Preserve their signed deltas until after phase rounding.
     fn vehicle_offset(self, yaw: u16, hull: u16) -> [i32; 3] {
         use super::guidance::SCALE;
+        let yaw = if self.hull_fixed { hull } else { yaw };
         let body = Self::facing(hull);
         let (ts, tc) = Self::rotation(Self::facing(yaw) - body);
         let (bs, bc) = Self::rotation(body - 8);
@@ -52,6 +55,7 @@ impl GunMount {
 
     /// Map axes (x, y, height), relative to the cell centre.
     pub fn offset(self, yaw: u16, hull: u16) -> [i32; 3] {
+        let yaw = if self.hull_fixed { hull } else { yaw };
         let [f, l, h] = self.flh;
         let (mut x, mut y) = if self.building && self.voxel {
             // A fixed mount has a single world rotation and no chassis.

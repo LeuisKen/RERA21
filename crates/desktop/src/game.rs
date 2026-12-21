@@ -1522,7 +1522,16 @@ impl Game {
         let stepping = matches!(request, Request::Step { .. });
         let attacking = matches!(request, Request::Attack { .. } | Request::AttackTerrain { .. } | Request::ForceAttack { .. } | Request::AttackGround { .. } | Request::AttackMove { .. });
         let placing = matches!(request, Request::Place { .. });
-        let supporting = matches!(request, Request::Support { .. });
+        if let Request::Support { key, x, y } = &request
+            && self.session.as_ref().is_some_and(|s| s.can_place_chrono_source(key, [*x, *y]))
+        {
+            self.audio.general("chronoplacement");
+            self.input.mode = Mode::ChronoTarget {
+                key: key.clone(), source: [*x, *y], tick,
+            };
+            return;
+        }
+        let supporting = matches!(request, Request::Support { .. } | Request::ChronoShift { .. });
         // Keep the old target for the current tick. The simulation still
         // receives the command immediately, including shelter approaches.
         let moving = match &request {
@@ -1580,6 +1589,11 @@ impl Game {
                 }
                 // Successful Support exits targeting; reject keeps Mode::Support for retry.
                 if supporting {
+                    if let Mode::ChronoTarget { source, tick: start, .. } = &self.input.mode
+                        && let Some(art) = &mut self.art
+                    {
+                        art.release_chrono_source(*source, *start, tick);
+                    }
                     apply_support_outcome(&mut self.input.mode, true);
                 }
                 sync_selection_after_state(&mut self.input, &resp);
@@ -1693,7 +1707,10 @@ impl Game {
             crate::input::Mode::Repair=>return Icon::Repair(building && target.is_some_and(|u|u.max_hp.is_some_and(|hp|u.hp<hp))),
             crate::input::Mode::Sell=>return Icon::Sell(building),
             crate::input::Mode::AttackMove=>return Icon::AttackMove,
-            crate::input::Mode::Support(_)=>return Icon::Support,
+            Mode::ChronoTarget { .. } => return Icon::Chrono,
+            Mode::Support(key) => return if self.session.as_ref()
+                .is_some_and(|session| session.chrono_preview(key, false).is_some())
+            { Icon::Chrono } else { Icon::Support },
             crate::input::Mode::Normal=>{}
         }
         let Some(session) = self.session.as_ref() else { return Icon::Arrow; };
@@ -1788,6 +1805,8 @@ impl Game {
             }
         };
         self.ground.paint(c, self.land.as_ref().unwrap(), cam, crate::lighting::FrameLight::new(self.session.as_ref()));
+        self.art.as_mut().unwrap().set_show_hidden(self.hud.show_hidden());
+        self.art.as_mut().unwrap().animation_speed = self.clock.speed();
         let hovered = scene::draw(
             c,
             &self.lib,
@@ -2141,6 +2160,7 @@ fn mode_json(mode: &Mode) -> serde_json::Value {
         Mode::Sell => serde_json::json!("sell"),
         Mode::Place(id) => serde_json::json!({ "place": id }),
         Mode::Support(key) => serde_json::json!({ "support": key }),
+        Mode::ChronoTarget { key, source, .. } => serde_json::json!({ "support": key, "source": source }),
         Mode::AttackMove => serde_json::json!("attack_move"),
     }
 }
@@ -2177,7 +2197,7 @@ fn apply_place_outcome(mode: &mut Mode, success: bool) {
 
 /// After a Support dispatch: success leaves targeting; failure keeps Support for retry.
 fn apply_support_outcome(mode: &mut Mode, success: bool) {
-    if success && matches!(mode, Mode::Support(_)) {
+    if success && matches!(mode, Mode::Support(_) | Mode::ChronoTarget { .. }) {
         *mode = Mode::Normal;
     }
 }
@@ -2185,7 +2205,7 @@ fn apply_support_outcome(mode: &mut Mode, success: bool) {
 /// Drop stale Support targeting when the armed key is missing, unready, paused, or charging.
 /// Compares in place — no per-frame key clone into a new Mode.
 fn sync_support_mode_after_state(input: &mut Input, resp: &BattleResponse) {
-    let Mode::Support(key) = &input.mode else {
+    let (Mode::Support(key) | Mode::ChronoTarget { key, .. }) = &input.mode else {
         return;
     };
     let BattleResponse::State { support, .. } = resp else {

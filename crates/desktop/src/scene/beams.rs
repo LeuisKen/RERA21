@@ -52,6 +52,11 @@ pub(super) fn retain(art: &mut Art, land: &Terrain, snap: &Snapshot<'_>) {
                 support_height: Some(height),
                 ..
             }) => (-128, i32::from(height), -128),
+            _ if shot.projectile_position.is_some() => {
+                let [x, y, z] = shot.projectile_position.unwrap();
+                let level = i32::from(land.z_at(shot.x, shot.y)) + i32::from(shot.source_lift);
+                (x - shot.x * 256, z - level * 104, y - shot.y * 256)
+            }
             _ => muzzle_delta_for(art, snap.units, shot),
         };
         let dx = (ox + 128).div_euclid(256);

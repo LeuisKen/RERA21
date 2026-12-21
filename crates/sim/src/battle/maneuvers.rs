@@ -557,9 +557,23 @@ impl Battle {
                 Maneuver::Hold => self.update_hold(ui),
             }
         }
-        // Air transitions and teleport orders precede ground traversal.
+        // Air transitions precede ground traversal. Teleports use the resolved mission goal.
         for ui in 0..self.units.len() {
             if self.units[ui].hp <= 0 {
+                continue;
+            }
+            if self.chrono_frozen(ui) {
+                if self.tick % 24 == 0 && self.units[ui].kind != super::KIND_BASE {
+                    // Ground sparkle origin is displaced equally along both
+                    // map axes. Keep the real subcell and floor elevation.
+                    let (mut origin, _) = self.surface_position_at(ui);
+                    if self.agents[ui].mobility != super::MOBILITY_FLY {
+                        const SPARKLE_OFFSET_LEPTONS: i32 = 120;
+                        origin[0] += SPARKLE_OFFSET_LEPTONS;
+                        origin[1] += SPARKLE_OFFSET_LEPTONS;
+                    }
+                    self.emit_visual(ui, super::CombatVisualKind::ChronoSparkle(origin));
+                }
                 continue;
             }
             let kind = self.agents[ui].motion.kind;
@@ -568,26 +582,6 @@ impl Battle {
                 || kind == super::motion::loco::LocomotorKind::Winged as u8
             {
                 let _ = self.update_air_ground(id);
-            }
-            if kind == super::motion::loco::LocomotorKind::Chrono as u8
-                && self.agents[ui].motion.carry > 0
-            {
-                match self.agents[ui].order {
-                    Order::Move { x, y } => {
-                        let _ = self.chrono_move_to(
-                            id,
-                            x,
-                            y,
-                            super::motion::loco::ChronoRules::default(),
-                            false,
-                        );
-                    }
-                    // Stop / attack / guard preempted the warp — drop the arm.
-                    _ => {
-                        self.agents[ui].motion.carry = 0;
-                        self.agents[ui].motion.pace = 0;
-                    }
-                }
             }
         }
     }

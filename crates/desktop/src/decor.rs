@@ -195,6 +195,7 @@ struct TerrainSprite {
 /// Pre-loaded map decor sprites (ore/gems, trees/rocks, neutral buildings).
 #[derive(Default)]
 pub struct Decor {
+    pub(crate) cover: crate::art::Cover,
     items: Vec<DrawItem>,
     disguises: HashMap<String, TerrainSprite>,
     buckets: HashMap<(i32, i32), Vec<usize>>,
@@ -469,6 +470,9 @@ impl Decor {
                 let image = &frames[body];
                 let origin = (wx - image.w as i32 / 2, anchor.top(wy, image.h as i32));
                 let body = faces.place(&mut frames, body, rx + ry, origin, wy);
+                // Cache only the visible canopy. Cliff-cut variants have
+                // different masks, even if they share the same source frame.
+                frames[body].cache_upright();
                 items.push(DrawItem {
                     bridge: None,
                     rx: f64::from(rx),
@@ -517,6 +521,9 @@ impl Decor {
                 }
             }
         }
+        let mut cover = crate::art::Cover::default();
+        let sheet = std::cell::LazyCell::new(|| lib.read("buildngz.sha").ok()
+            .and_then(|data| Shp::parse(&data).ok()?.frame(0).ok()));
         let mut anim_layers: Vec<AnimLayer> = Vec::new();
         if let Some(entries) = ini.section("Structures") {
             for (_, value) in entries {
@@ -617,11 +624,15 @@ impl Decor {
                 if body == usize::MAX {
                     continue;
                 }
-                let art_section = section_map(&art_ini, &resolve_art_section_name(
-                    &art_ini,
-                    type_name,
-                    &rules_fields,
-                ));
+                let section = resolve_art_section_name(&art_ini, type_name, &rules_fields);
+                cover.insert(&art_ini, &section, (rx, ry), foundation);
+                let frame = &mut frames[body];
+                if !frame.has_relief() {
+                    let profile = crate::art::StructureDepth::read(art_ini.section(&section), foundation);
+                    let offset = crate::art::building_sprite_offset(frame.w, frame.h);
+                    profile.bake_image(frame, offset, sheet.as_ref(), false);
+                }
+                let art_section = section_map(&art_ini, &section);
                 let anims = load_structure_anim_layers(
                     lib,
                     theater,
@@ -636,13 +647,13 @@ impl Decor {
                 );
                 items.push(DrawItem {
                     bridge: None,
-                    rx: frx,
-                    ry: fry,
+                    rx: f64::from(rx),
+                    ry: f64::from(ry),
                     cell_rx: rx,
                     cell_ry: ry,
                     depth: f64::from(rx + ry + foundation.0 + foundation.1),
                     shadow_start,
-                    anchor: if anims.is_empty() { Anchor::Overlay } else { Anchor::Foundation },
+                    anchor: Anchor::Foundation,
                     ore: false,
                     ore_gone: false,
                     ore_sheet: usize::MAX,
@@ -673,6 +684,7 @@ impl Decor {
 
         let max_z = land_max_z(land);
         Self {
+            cover,
             items,
             disguises,
             buckets,
@@ -940,6 +952,10 @@ impl Decor {
                 if item.deck_elev != 0 {
                     decks.push(body, dx, dy, sy, item_light_z(land, item), body_gain);
                 } else {
+                    if body.has_relief() {
+                        let lift = i32::from(land.z_at(item.cell_rx, item.cell_ry)) * crate::terrain::HALF_H;
+                        decks.scenery.register(body, (dx,dy), lift);
+                    }
                     match body_gain {
                         Some(gain) => c.blit_gain(body, dx, dy, gain),
                         None => c.blit(body, dx, dy),
@@ -2282,7 +2298,11 @@ fn raster_frame(
             }
         }
     }
-    Image::new(sheet_w, sheet_h, pixels)
+    let mut image = Image::new(sheet_w, sheet_h, pixels);
+    if !as_shadow {
+        image.shp_bottom = Some(fr.y + fr.height as i32);
+    }
+    image
 }
 
 fn blit_shadow(c: &mut Canvas, img: &Image, x: i32, y: i32, bank: Option<&bridges::BankMask>) {
@@ -4521,13 +4541,17 @@ ActiveAnim=GAPOLE_A\n\
             .find(|i| i.cell_rx == 1 && i.cell_ry == 1)
             .expect("miss body");
         assert!(miss.anims.is_empty());
-        assert_eq!(miss.anchor, Anchor::Overlay);
+        // A missing loop must not shift the body from its foundation to an
+        // unrelated overlay origin or discard its occluding pixels.
+        assert_eq!(miss.anchor, Anchor::Foundation);
+        assert!(decor.frames[miss.body].has_relief());
         let other = decor
             .items
             .iter()
             .find(|i| i.cell_rx == 5 && i.cell_ry == 5)
             .expect("other pole");
         assert_eq!(other.anims.len(), 1);
+        assert_eq!(other.anchor, miss.anchor);
         assert_eq!(decor.anim_layers[other.anims[0]].bodies.len(), 3);
         assert!(!decor.items.iter().any(|i| i.cell_rx == 6 && i.cell_ry == 6));
         let _ = fs::remove_dir_all(&root);

@@ -142,6 +142,11 @@ pub struct AbilityProfile {
     pub fearless: bool,
     pub crusher: bool,
     pub omni_crusher: bool,
+    pub passenger_ports: Box<[[i16; 3]]>,
+    pub crush_walls: bool,
+    pub crushable: bool,
+    pub deployed_crushable: bool,
+    pub omni_crush_resistant: bool,
     pub bombable: bool,
     pub parasiteable: bool,
     pub ivan: bool,
@@ -333,6 +338,11 @@ impl Default for AbilityProfile {
             fearless: false,
             crusher: false,
             omni_crusher: false,
+            passenger_ports: Box::default(),
+            crush_walls: false,
+            crushable: false,
+            deployed_crushable: true,
+            omni_crush_resistant: false,
             bombable: false,
             parasiteable: false,
             ivan: false,
@@ -534,6 +544,19 @@ fn parse_abilities(lookup: &SectionIndex<'_>, techno: &Techno) -> AbilityProfile
         fearless: parse_bool(lookup.value(section, "Fearless").unwrap_or(""), false),
         crusher: parse_bool(lookup.value(section, "Crusher").unwrap_or(""), false),
         omni_crusher: parse_bool(lookup.value(section, "OmniCrusher").unwrap_or(""), false),
+        passenger_ports: if techno.open_topped {
+            (0..techno.passengers).map(|i| {
+                lookup.value(section, &format!("AlternateFLH{i}"))
+                    .and_then(super::weapons::parse_mount_flh).unwrap_or_default()
+            }).collect()
+        } else {
+            Box::default()
+        },
+        crush_walls: lookup.value(section, "MovementZone")
+            .is_some_and(|name| name.trim().eq_ignore_ascii_case("CrusherAll")),
+        crushable: parse_bool(lookup.value(section, "Crushable").unwrap_or(""), kind == 0),
+        deployed_crushable: parse_bool(lookup.value(section, "DeployedCrushable").unwrap_or(""), true),
+        omni_crush_resistant: parse_bool(lookup.value(section, "OmniCrushResistant").unwrap_or(""), false),
         bombable: parse_bool(
             lookup.value(section, "Bombable").unwrap_or(""),
             bombable_default,

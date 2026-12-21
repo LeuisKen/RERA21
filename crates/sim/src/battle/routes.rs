@@ -114,7 +114,8 @@ impl Battle {
         }
         let oi = (occ as usize).saturating_sub(1);
         oi >= self.units.len() || (self.units[oi].id != id
-            && !self.vehicle_lane(oi, cell, id))
+            && !self.vehicle_lane(oi, cell, id)
+            && !self.index_of(id).is_some_and(|ui| self.can_crush_cell(ui, cell, false)))
     }
 
     /// Reverse walkability probe from `goal` toward `start`.

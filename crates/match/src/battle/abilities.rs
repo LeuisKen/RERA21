@@ -191,8 +191,17 @@ impl SessionAbilities {
         let Some(techno) = rules.get(type_id) else {
             return battle.configure_abilities(id, UnitAbilityBind::default());
         };
-        let profile = rules.abilities(techno.index).cloned().unwrap_or_default();
-        let bind = self.make_bind(rules, techno, &profile, side);
+        let fallback;
+        let profile = if let Some(profile) = rules.abilities(techno.index) {
+            profile
+        } else {
+            fallback = AbilityProfile {
+                crushable: techno.kind == KIND_INFANTRY,
+                ..Default::default()
+            };
+            &fallback
+        };
+        let bind = self.make_bind(rules, techno, profile, side);
         if !battle.configure_abilities(id, bind) {
             return false;
         }
@@ -233,7 +242,12 @@ impl SessionAbilities {
                 return false;
             }
         }
-        self.bind_transport_loadout(battle, rules, techno, &profile, id);
+        battle.configure_crushing(id, rera21_sim::battle::CrushProfile {
+            crusher: profile.crusher,
+            omni_crusher: profile.omni_crusher,
+            crush_walls: profile.crush_walls,
+        }, profile.crushable, profile.deployed_crushable, profile.omni_crush_resistant);
+        self.bind_transport_loadout(battle, rules, techno, profile, id);
         true
     }
 
@@ -570,8 +584,11 @@ impl SessionAbilities {
         profile: &AbilityProfile,
         id: u32,
     ) {
-        if techno.open_topped {
-            let _ = battle.configure_open_topped(id, true);
+        if techno.kind == KIND_TANK {
+            let _ = battle.configure_open_topped(id, techno.open_topped);
+            if techno.open_topped {
+                battle.configure_passenger_ports(id, &profile.passenger_ports);
+            }
         }
         if profile.gunner && !profile.gunner_modes.is_empty() {
             let elite = battle
@@ -967,6 +984,52 @@ mod tests {
     }
 
     #[test]
+    fn fortress_identity_and_crush_rules_survive_binding() {
+        let rules = Rules::new(&sections(&[
+            ("VehicleTypes", &[("0", "SREF"), ("1", "BFRT")]),
+            ("InfantryTypes", &[("0", "GUARD")]),
+            ("CombatDamage", &[("OpenToppedDamageMultiplier", "1.2"), ("OpenToppedRangeBonus", "2")]),
+            ("BFRT", &[
+                ("Strength", "600"), ("Speed", "4"), ("Cost", "2000"), ("Size", "6"),
+                ("Passengers", "5"), ("SizeLimit", "2"), ("OpenTopped", "yes"),
+                ("Crusher", "yes"), ("OmniCrusher", "yes"), ("MovementZone", "CrusherAll"),
+                ("OmniCrushResistant", "yes"),
+            ]),
+            ("SREF", &[("Strength", "150"), ("Speed", "4"), ("Crusher", "yes")]),
+            ("GUARD", &[("Strength", "125"), ("Speed", "4"), ("Crushable", "no")]),
+        ]));
+        let heavy = rules.get("BFRT").unwrap();
+        let light = rules.get("SREF").unwrap();
+        assert_ne!(heavy.index, light.index);
+        assert_eq!((heavy.strength, heavy.cost, heavy.passengers, heavy.size_limit), (600, 2000, 5, 2));
+        assert_eq!(rules.general.combat.open_topped_damage_1000, 1200);
+        assert_eq!(rules.general.combat.open_topped_range_bonus_cells, 2);
+        assert!(rules.abilities(heavy.index).unwrap().crush_walls);
+        let mut battle = Battle::new(8, 3, vec![
+            Unit { id: 1, side: SIDE_PLAYER, x: 0, y: 0, hp: 600, kind: KIND_TANK },
+            Unit { id: 2, side: SIDE_PLAYER, x: 0, y: 1, hp: 150, kind: KIND_TANK },
+            Unit { id: 3, side: SIDE_ENEMY, x: 3, y: 0, hp: 600, kind: KIND_TANK },
+            Unit { id: 4, side: SIDE_ENEMY, x: 4, y: 0, hp: 150, kind: KIND_TANK },
+            Unit { id: 5, side: SIDE_ENEMY, x: 5, y: 0, hp: 125, kind: KIND_INFANTRY },
+        ], open_map(8, 3));
+        let types = HashMap::from([
+            meta(1, "BFRT"), meta(2, "SREF"), meta(3, "BFRT"), meta(4, "SREF"), meta(5, "GUARD"),
+        ]);
+        for id in 1..=5 {
+            let ty = rules.get(types[&id].type_id.as_deref().unwrap()).unwrap();
+            assert!(super::super::configure_techno(&mut battle, id, ty));
+        }
+        let _session = SessionAbilities::new(Some(&rules), &mut battle, &types);
+        assert!(battle.is_open_topped(1));
+        assert!(!battle.is_open_topped(2));
+        assert!(!battle.can_move_over(&[1], 3));
+        for id in [4, 5] {
+            assert!(battle.can_move_over(&[1], id));
+            assert!(!battle.can_move_over(&[2], id));
+        }
+    }
+
+    #[test]
     fn rules_to_gunner_rider_elite_fire_and_score_flags() {
         let ini = sections(&[
             ("VehicleTypes", &[("0", "FV"), ("1", "MTNK")]),
@@ -1132,6 +1195,9 @@ mod tests {
         assert!(battle.is_open_topped(3));
 
         // Board GI → IFVMode=1 swaps host to MachineGun (damage 25).
+        // Keep the tank idle until promotion. An earlier autonomous shot
+        // could otherwise arrive during the ElitePrimary observation.
+        battle.scenario_sleep(&[5, 9]);
         assert!(battle.board(&[(1, 1)], 3, 1, 1));
         let enemy_hp = |b: &Battle| b.units().iter().find(|u| u.id == 9).map(|u| u.hp).unwrap();
         let before_mg = enemy_hp(&battle);
@@ -1142,6 +1208,7 @@ mod tests {
         let mut mg_hit = None;
         for _ in 0..48 {
             battle.tick();
+            assert!(!battle.shots().iter().any(|s| s.from == 5));
             mg_launched |= battle.shots().iter().any(|s| s.from == 3 && s.to == 9);
             if let Some(hit) = battle.combat_wounds().iter().find(|w| w.3 == 3 && w.0 == 9) {
                 mg_hit = Some(hit.5);
@@ -1161,6 +1228,7 @@ mod tests {
         assert!(battle.abilities_promote(5, 2));
         assert_eq!(battle.veteran_level(5), Some(VeteranLevel::Elite));
         let before_elite = enemy_hp(&battle);
+        battle.scenario_wake(&[5]);
         battle.attack(&[5], 9);
         // A launch and its contact can be separated by another round.
         // Check the firer's own damage, independent of other attackers.

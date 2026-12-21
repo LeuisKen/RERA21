@@ -30,6 +30,7 @@ pub enum Icon {
     Repair(bool),
     AttackMove,
     Support,
+    Chrono,
 }
 
 impl Icon {
@@ -84,6 +85,7 @@ impl Icon {
             Self::Repair(false) => (190, 1),
             Self::AttackMove => (404, 9),
             Self::Support => (259, 10),
+            Self::Chrono => (357, 1),
         }
     }
 }
@@ -174,6 +176,7 @@ mod tests {
         assert_eq!(Icon::attack(true).frames(), (53, 5));
         assert_eq!(Icon::attack(false).frames(), (58, 5));
         assert_eq!(Icon::Gather.frames(), (68, 5));
+        assert_eq!(Icon::Chrono.frames(), (357, 1));
         assert_eq!(Icon::Blocked.frames(), (41, 1));
     }
 

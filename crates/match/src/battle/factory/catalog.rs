@@ -33,7 +33,7 @@ pub(super) struct RallyBook {
 #[derive(Clone, Copy)]
 struct Rally {
     producer: u32,
-    cell: (i32, i32),
+    cell: Option<(i32, i32)>,
     /// An automatic ground exit is not a flight destination.
     assigned: bool,
 }
@@ -47,14 +47,22 @@ impl RallyBook {
     }
 
     pub(super) fn get(&self, producer: u32) -> Option<(i32, i32)> {
-        self.entry(producer).map(|r| r.cell)
+        self.entry(producer).and_then(|r| r.cell)
     }
 
     pub(super) fn assigned(&self, producer: u32) -> Option<(i32, i32)> {
-        self.entry(producer).filter(|r| r.assigned).map(|r| r.cell)
+        self.entry(producer).filter(|r| r.assigned).and_then(|r| r.cell)
     }
 
     pub(super) fn set(&mut self, producer: u32, cell: (i32, i32), assigned: bool) {
+        self.store(producer, Some(cell), assigned);
+    }
+
+    pub(super) fn initialized(&self, producer: u32) -> bool {
+        self.entry(producer).is_some()
+    }
+
+    pub(super) fn store(&mut self, producer: u32, cell: Option<(i32, i32)>, assigned: bool) {
         let point = Rally { producer, cell, assigned };
         match self.entries.binary_search_by_key(&producer, |e| e.producer) {
             Ok(i) => self.entries[i] = point,
@@ -702,24 +710,21 @@ pub(super) fn default_rally_for(
     fx: i32,
     fy: i32,
     factory_t: &Techno,
-) -> (i32, i32) {
+) -> Option<(i32, i32)> {
     let (w, h) = match b.structure_size(producer) {
         Some(size) if size.0 > 0 && size.1 > 0 => size,
         _ => techno_foundation(factory_t),
     };
     if is_shipyard(factory_t) {
-        // One cell south of footprint center — naval exit continues from water_exit.
-        let cx = fx.saturating_add(w / 2);
-        let cy = fy.saturating_add(h);
-        return (cx, cy);
+        return b.shipyard_rendezvous(producer, fx, fy);
     }
     if is_aircraft_factory(factory_t) {
-        return (fx.saturating_add(w / 2), fy.saturating_add(h / 2));
+        return Some((fx.saturating_add(w / 2), fy.saturating_add(h / 2)));
     }
     // Infantry factories use the barracks exterior rally (south / SE of exit), not the
     // war-factory door-east default — that lands units behind the pad or through walls.
     if eq_id(&factory_t.factory, FACTORY_INFANTRY) {
-        return barracks_route(fx, fy, w, h, rules.barracks_door(factory_t.index)).1;
+        return Some(barracks_route(fx, fy, w, h, rules.barracks_door(factory_t.index)).1);
     }
     // Ground war factory: one cell east of the factory door (Bib apron → door at x+w−1).
     let apron = rules
@@ -729,7 +734,7 @@ pub(super) fn default_rally_for(
         .saturating_add(w)
         .saturating_sub(i32::from(apron));
     let lane_y = fy.saturating_add(h / 2);
-    (door_x.saturating_add(1), lane_y)
+    Some((door_x.saturating_add(1), lane_y))
 }
 
 /// Relative exit cell inside an infantry-factory footprint.

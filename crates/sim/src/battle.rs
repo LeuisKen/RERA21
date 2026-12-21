@@ -19,6 +19,7 @@ mod engineers;
 mod entry;
 mod events;
 mod factory_exit;
+mod hover;
 mod field;
 mod flow;
 mod formation;
@@ -157,6 +158,12 @@ pub enum CombatVisualKind {
     BuildingDeath,
     ChargeBlast,
     WarpOut([i32; 3]),
+    /// Position takes effect immediately. A direct sphere placement
+    /// reaches the arrival-ring phase on the next visit.
+    WarpArrival { position: [i32; 3], defer_ring: bool },
+    WarpAway,
+    ChronoSparkle([i32; 3]),
+    ChronoBlast { destination: bool },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -499,6 +506,9 @@ struct Agent {
     order: Order,
     cooldown: u16,
     move_cooldown: u16,
+    /// Exclusive simulation deadline. Movement resets must not shorten a warp.
+    warp_until: u32,
+    sphere_recovery: u32,
     retaliate: bool,
     /// An explicit firing order may name a friendly object. Ownership changes
     /// invalidate that permission. It is never used for autonomous acquisition.
@@ -609,6 +619,8 @@ fn idle_agent() -> Agent {
         order: Order::Idle,
         cooldown: 0,
         move_cooldown: 0,
+        warp_until: 0,
+        sphere_recovery: 0,
         retaliate: false,
         directed_side: None,
         spec: None,
@@ -721,6 +733,7 @@ pub struct Battle {
     surfaces: bool,
     units: Vec<Unit>,
     agents: Vec<Agent>,
+    chrono: ChronoRules,
     tick: u32,
     winner: Option<u8>,
     /// Campaign / story mission: no auto-win, side-2 allies, periodic enemy push.
@@ -745,6 +758,7 @@ pub struct Battle {
     /// Air occupancy for `MOBILITY_FLY` only: sparse cell → index+1. Empty cells absent.
     air_occ: BTreeMap<usize, u32>,
     deck_traffic: BTreeMap<usize, bridge_path::DeckCell>,
+    hover_fleet: hover::HoverFleet,
     jumpjet_profiles: Vec<JumpjetProfile>,
     scenario_rng: crate::time::scenario::ScenarioRng,
     guard_aa_ticks: Option<u32>,
@@ -866,6 +880,7 @@ impl Battle {
             surfaces: false,
             units,
             agents,
+            chrono: ChronoRules::default(),
             tick: 0,
             winner: None,
             campaign: false,
@@ -880,6 +895,7 @@ impl Battle {
             occ: vec![0; cells],
             air_occ: BTreeMap::new(),
             deck_traffic: BTreeMap::new(),
+            hover_fleet: Default::default(),
             jumpjet_profiles: Vec::new(),
             scenario_rng: crate::time::scenario::ScenarioRng::new(0),
             guard_aa_ticks: None,
@@ -1338,7 +1354,8 @@ impl Battle {
         let mut unit = self.units[ui];
         // Occupancy can already belong to the next cell during a drive.
         // Shroud, lighting and ground marks use the actual loss position.
-        let on_deck = if let CombatVisualKind::WarpOut([x, y, _]) = kind {
+        let on_deck = if let CombatVisualKind::WarpOut([x, y, _])
+            | CombatVisualKind::WarpArrival { position: [x, y, _], .. } = kind {
             unit.x = (x + 128).div_euclid(256);
             unit.y = (y + 128).div_euclid(256);
             self.unit_on_bridge(unit.id)
@@ -1479,7 +1496,7 @@ impl Battle {
             if let Some(i) = self.index_of(id) {
                 let u = self.units[i];
                 if u.side == SIDE_PLAYER && u.hp > 0 && self.unit_mobile(i)
-                    && !self.deployment_blocks_move(i)
+                    && !self.chrono_frozen(i) && !self.deployment_blocks_move(i)
                 {
                     self.order_ids.push(id);
                 }
@@ -2132,7 +2149,7 @@ impl Battle {
     // bridge membership, occupation, route advancement and stride timing.
     fn resolve_movers(&mut self, movers: core::ops::Range<usize>, immediate: bool) {
         for ui in movers {
-            if self.units[ui].hp <= 0 {
+            if self.units[ui].hp <= 0 || self.chrono_frozen(ui) {
                 continue;
             }
             if self.agents[ui].mobility == MOBILITY_FLY && self.advance_fixed_wing(ui) {
@@ -2140,6 +2157,9 @@ impl Battle {
             }
             if !self.unit_mobile(ui) {
                 continue;
+            }
+            if self.agents[ui].move_cooldown == 0 && self.agents[ui].motion.crush_layer.is_some() {
+                self.arrive_crush_stride(ui);
             }
             // War-factory delivery drives its own lane steps; keep any player order.
             if self.factory_delivering(ui) {
@@ -2298,6 +2318,13 @@ impl Battle {
             // Only an active script Move may leave the mask; chase / player Move stay gated.
             let restrict = !(self.agents[ui].path_outside
                 && matches!(self.agents[ui].order, Order::Move { .. }));
+            if self.agents[ui].motion.kind == LocomotorKind::Chrono as u8 {
+                let rules = self.chrono;
+                self.with_path_playable_gate(restrict, |battle| {
+                    battle.chrono_move_to(uid, gx, gy, rules, false)
+                });
+                continue;
+            }
             // Scaled building ingress: step onto the target footprint without
             // rewriting shared path helpers; ignore only the reserved building's mark.
             let board = self.boarding_step(ui, (gx, gy));
@@ -2365,12 +2392,18 @@ impl Battle {
                             self.order_bank.vacated_ground.push((f, uid));
                         }
                     }
+                    let upper = on_bridge && self.high_deck_at(t);
+                    let crush = !infantry && mode != MOBILITY_FLY && !entering && exit.is_none()
+                        && self.deck_mark(t, upper) != 0 && self.can_crush_cell(ui, t, upper);
+                    self.agents[ui].motion.crush_layer = crush.then_some(upper);
                     self.occ_vacate_ground(f, mode, mark);
                     if boarding_deck.is_some() {
                         // The host keeps its solid mark. Only the passenger's
                         // sub-cell is reserved during the last walking stride.
-                    } else if on_bridge && self.high_deck_at(t) {
-                        self.deck_traffic.entry(t).or_default().id = uid;
+                    } else if upper {
+                        let deck = self.deck_traffic.entry(t).or_default();
+                        if crush { deck.covered = deck.id; }
+                        deck.id = uid;
                     } else {
                         let cur = self.layer_mark(t, mode);
                         let soft_inf =
@@ -2379,7 +2412,7 @@ impl Battle {
                             cur != 0 && cur != mark && self.building_ingress_covers_mark(ui, cur);
                         let driveway = cur != 0 && cur != mark && !infantry
                             && self.vehicle_lane((cur - 1) as usize, t, uid);
-                        if soft_inf || soft_shelter || driveway {
+                        if crush || soft_inf || soft_shelter || driveway {
                             // Keep prior infantry / target shelter under cover.
                             self.occ_covered.entry(t).or_insert(cur);
                         }
@@ -2408,6 +2441,9 @@ impl Battle {
                     }
                     None => self.commit_travel_stride(ui, dx != 0 && dy != 0, coasting),
                 };
+                if self.agents[ui].motion.crush_layer.is_some() && self.agents[ui].move_cooldown == 0 {
+                    self.arrive_crush_stride(ui);
+                }
                 if !self.agents[ui].motion.sail.underway()
                     && !matches!(self.agents[ui].maneuver,
                         maneuvers::Maneuver::C4Retreat { .. } | maneuvers::Maneuver::WalkMove)
@@ -2460,14 +2496,20 @@ impl Battle {
     /// Only uninterrupted aim on the same target advances the action.
     /// The combat pass takes the prior request before testing eligibility.
     fn infantry_release_ready(&mut self, ui: usize, target: u32, prior: (u32, u32), delay: u16) -> bool {
-        let due = if prior.0 == target && prior.1 >= self.tick {
+        Self::infantry_fireup_ready(&mut self.agents[ui].scan, self.tick, target, prior, delay)
+    }
+
+    fn infantry_fireup_ready(
+        scan: &mut targeting::PassiveScan, tick: u32, target: u32, prior: (u32, u32), delay: u16,
+    ) -> bool {
+        let due = if prior.0 == target && prior.1 >= tick {
             prior.1
         } else {
-            self.tick.saturating_add(u32::from(delay))
+            tick.saturating_add(u32::from(delay))
         };
-        self.agents[ui].scan.firing_at_id = target;
-        self.agents[ui].scan.fire_at = due;
-        due == self.tick
+        scan.firing_at_id = target;
+        scan.fire_at = due;
+        due == tick
     }
 
     fn collect_shot(&mut self, ui: usize, to: u32, tx: i32, ty: i32) {
@@ -2496,6 +2538,9 @@ impl Battle {
         // Units stay sorted by id; iterate in place. Move cadence never blocks fire.
         for ui in 0..self.units.len() {
             if self.units[ui].hp <= 0 || self.agents[ui].motion.bridge_fall != 0 {
+                continue;
+            }
+            if self.chrono_frozen(ui) {
                 continue;
             }
             if self.agents[ui].motion.jet != 0 && self.changing_deployment(ui) {
@@ -2865,7 +2910,8 @@ impl Battle {
                     !air && self.bfs_seen[i] == stamp
                 };
                 !claimed && (!self.assign_cell_blocked(i, mode, upper, &[])
-                    || ui.is_some_and(|ui| self.is_walking_infantry(ui)
+                    || ui.is_some_and(|ui| self.can_crush_cell(ui, i, upper))
+                    || ui.is_some_and(|ui| self.uses_infantry_spots(ui)
                         && self.walk_cell_open(i, upper, id, self.units[ui].side)))
             });
             if let Some(cell) = cell {
@@ -3074,7 +3120,7 @@ impl Battle {
             return false;
         };
         let upper = deck && self.high_deck_at(i);
-        if let Some(ui) = ui && self.is_walking_infantry(ui) {
+        if let Some(ui) = ui && self.uses_infantry_spots(ui) {
             return self.walk_cell_open(i, upper, self_id, self.units[ui].side);
         }
         let occ = if upper { self.deck_mark(i, true) } else { self.layer_mark(i, mode) };
@@ -3082,7 +3128,8 @@ impl Battle {
             return true;
         }
         let oi = (occ - 1) as usize;
-        oi < self.units.len() && (self.units[oi].id == self_id || self.vehicle_lane(oi, i, self_id))
+        oi < self.units.len() && (self.units[oi].id == self_id || self.vehicle_lane(oi, i, self_id)
+            || ui.is_some_and(|ui| self.can_crush_cell(ui, i, upper)))
     }
 
     fn mobility_of(&self, id: u32) -> u8 {

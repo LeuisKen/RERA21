@@ -39,6 +39,7 @@ pub(crate) enum PanelCommand {
     None,
     Click,
     ToggleTips,
+    ShowHidden(bool),
     Resume,
     Leave,
     Restart,
@@ -69,6 +70,7 @@ enum Button {
     Scroll,
     Lines,
     Tips,
+    ShowHidden,
     Keyboard,
     Key(keyboard::Action),
     Open(Storage),
@@ -163,6 +165,7 @@ const FIELDS: &[(Rect, Button)] = &[
     ((SLIDER_X, 391, TRACK_W, 26), Button::Scroll),
     ((373, 516, 178, 18), Button::Lines),
     ((561, 516, 190, 18), Button::Tips),
+    ((373, 546, 178, 18), Button::ShowHidden),
 ];
 
 #[derive(Default)]
@@ -227,6 +230,7 @@ pub(super) struct Panel {
     scroll: u32,
     lines: bool,
     pub(super) tooltips: bool,
+    show_hidden: bool,
 }
 impl Default for Panel {
     fn default() -> Self {
@@ -246,6 +250,7 @@ impl Default for Panel {
             scroll: 3,
             lines: true,
             tooltips: true,
+            show_hidden: false,
         }
     }
 }
@@ -308,6 +313,7 @@ impl Panel {
             (PanelPage::Controls, Button::Speed) => "stt:iggameoptsliderspeed",
             (PanelPage::Controls, Button::Scroll) => "stt:iggameoptsliderscroll",
             (PanelPage::Controls, Button::Lines) => "stt:iggameoptcboxtargetlines",
+            (PanelPage::Controls, Button::ShowHidden) => "stt:iggameoptcboxhidden",
             (PanelPage::Controls, Button::Tips) => "stt:iggameoptcboxtooltips",
             (PanelPage::Controls, Button::Sound) => "stt:iggameoptbuttonsound",
             (PanelPage::Sound, b) => return sound::hint(b),
@@ -390,6 +396,10 @@ impl Panel {
                 self.lines = !self.lines;
                 return PanelCommand::Lines(self.lines);
             }
+            Button::ShowHidden => {
+                self.show_hidden = !self.show_hidden;
+                return PanelCommand::ShowHidden(self.show_hidden);
+            }
             Button::Tips => {
                 self.tooltips = !self.tooltips;
                 return PanelCommand::ToggleTips;
@@ -401,6 +411,10 @@ impl Panel {
 }
 
 impl Hud {
+    pub(crate) fn show_hidden(&self) -> bool {
+        self.panel.show_hidden
+    }
+
     pub(crate) fn configure_panel(&mut self, lib: &Library, cfg: &Config, lines: bool) {
         self.ensure_assets(lib);
         let mut panel = Panel {
@@ -420,6 +434,7 @@ impl Hud {
             {
                 panel.scroll = 6 - rate.min(6);
             }
+            panel.show_hidden = crate::art::flag_yes(ini.get("Options", "ShowHidden"));
             panel.tooltips = ini.get("Options", "ToolTips").is_none_or(|s| {
                 !matches!(
                     s.trim().to_ascii_lowercase().as_str(),
@@ -429,6 +444,9 @@ impl Hud {
             if let Some(handle) = ini.get("MultiPlayer", "Handle") {
                 panel.local_name = decode_handle(handle);
             }
+        }
+        if let Some(enabled) = lib.hidden_preference() {
+            panel.show_hidden = enabled;
         }
         if let Some(assets) = self.assets.as_ref() {
             if cfg.campaign {
@@ -595,7 +613,7 @@ impl Hud {
             return serde_json::Value::Null;
         }
         serde_json::json!({"page":format!("{:?}",self.panel.page),"scroll":self.panel.scroll,
-            "action_lines":self.panel.lines,"tooltips":self.panel.tooltips,
+            "action_lines":self.panel.lines,"show_hidden":self.panel.show_hidden,"tooltips":self.panel.tooltips,
             "records":self.panel.files.rows.len(),"selected":self.panel.files.list.index,
             "name":self.panel.files.name(),"prompt":self.panel.prompt.as_ref().map(files::Prompt::tag),
             "volume":self.panel.sound.report()})
@@ -782,7 +800,7 @@ impl Hud {
                         self.panel.tooltips,
                         true,
                     ),
-                    (373, 546, "gui:showhidden", "Show Hidden", false, false),
+                    (373, 546, "gui:showhidden", "Show Hidden", self.panel.show_hidden, true),
                 ] {
                     gfx.checkbox(c, x, y, checked);
                     font::label(
@@ -933,6 +951,10 @@ mod tests {
         assert_eq!(tap(&mut h, 380, 525), PanelCommand::Lines(false));
         assert_eq!(tap(&mut h, 572, 525), PanelCommand::ToggleTips);
         assert!(!h.panel.tooltips);
+        assert_eq!(tap(&mut h, 380, 554), PanelCommand::ShowHidden(true));
+        assert!(h.show_hidden());
+        assert_eq!(tap(&mut h, 380, 554), PanelCommand::ShowHidden(false));
+        assert!(!h.show_hidden());
         assert_eq!(tap(&mut h, 1184, 265), PanelCommand::OpenKeys);
         assert!(h.panel_back());
         assert_eq!(h.panel.page, PanelPage::Controls);

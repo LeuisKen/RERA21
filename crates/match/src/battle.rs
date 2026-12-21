@@ -432,6 +432,9 @@ pub enum Request {
     Garrison { ids: Vec<u32>, target: u32 },
     #[serde(rename = "support")]
     Support { key: String, x: i32, y: i32 },
+    /// A two-click ability enters the command stream only after confirmation.
+    #[serde(rename = "chronoShift")]
+    ChronoShift { key: String, source: [i32; 2], target: [i32; 2] },
 }
 
 /// Groups `start` inputs so the handler stays within clippy's argument limit.
@@ -695,9 +698,18 @@ pub struct RoundBatch<'a> {
     pub visible: &'a [MissileSample],
     pub holds: &'a [RoundHold],
     obscured: &'a [(u32, u32, u8)],
+    riders: &'a [(u32, u32, u16)],
+    rules: Option<&'a Rules>,
 }
 
 impl RoundBatch<'_> {
+    /// Carried shooters have no independent world sprite. Retain their
+    /// weapon type only for a visible fire event in this batch.
+    pub fn rider_type(&self, shot: &ShotDto) -> Option<&str> {
+        let i = self.riders.binary_search_by_key(&(shot.tick, shot.from), |e| (e.0, e.1)).ok()?;
+        Some(&self.rules?.get_by_index(self.riders[i].2)?.id)
+    }
+
     pub fn obscured(&self, key: (u32, u32, u8)) -> bool {
         self.obscured.binary_search(&key).is_ok()
     }
@@ -711,6 +723,7 @@ pub struct BattleSession {
     missile_samples: Vec<MissileSample>,
     obscured_rounds: Vec<(u32, u32, u8)>,
     round_holds: Vec<RoundHold>,
+    rider_shots: Vec<(u32, u32, u16)>,
     wake_samples: Vec<WakeSample>,
     fragment_effects: Vec<FragmentEffect>,
     ground_marks: GroundMarks,
@@ -791,6 +804,7 @@ impl Default for BattleSession {
             missile_samples: Vec::new(),
             obscured_rounds: Vec::new(),
             round_holds: Vec::new(),
+            rider_shots: Vec::new(),
             wake_samples: Vec::new(),
             fragment_effects: Vec::new(),
             ground_marks: GroundMarks::default(),
@@ -1271,6 +1285,16 @@ impl BattleSession {
         })
     }
 
+    /// Surface hover never changes which weapons can target this vehicle.
+    pub fn visible_hover_clearances(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
+        self.battle.iter().flat_map(move |battle| {
+            battle.hover_clearances().filter(move |&(id, height)| {
+                height > 0 && unit_by_sorted_id(battle.units(), id)
+                    .is_some_and(|u| u.hp > 0 && unit_visible(u, self.vision.as_ref(), battle))
+            })
+        })
+    }
+
     pub fn bridge_shadow_at(&self, x: i32, y: i32) -> bool {
         self.battle.as_ref().is_some_and(|b| b.bridge_shadow_at(x,y))
     }
@@ -1366,6 +1390,10 @@ impl BattleSession {
         self.battle.as_ref()?.factory_delivery(id)
     }
 
+    pub fn factory_roof_open(&self, id: u32) -> bool {
+        self.battle.as_ref().is_some_and(|b| b.factory_roof_open(id))
+    }
+
     pub fn service_arm(&self, id: u32) -> Option<(bool, u32)> {
         let battle = self.battle.as_ref()?;
         let phase = battle.service_arm(id)?;
@@ -1395,11 +1423,12 @@ impl BattleSession {
 
     /// Elapsed sim ticks since the latest successful building-place delivery.
     ///
-    /// `id` must be the recorded own completed primary `BuildingType` factory.
-    /// Returns `Some(0)` on the place tick. Never happened / wrong id / captured /
-    /// not player-owned / destroyed / not a BuildingType factory / still building
-    /// up → `None`. Display-only; not on the network request surface.
+    /// A construction yard starts on placement. Naval yards enter their
+    /// production sequence on the step following a launch, independently.
     pub fn building_delivery_elapsed(&self, id: u32) -> Option<u32> {
+        if self.building_delivery.is_none_or(|(producer, _)| producer != id) {
+            return self.factory.shipyard_delivery_elapsed(id, self.battle.as_ref()?.tick_count());
+        }
         let &(factory_id, start_tick) = self.building_delivery.as_ref()?;
         if factory_id != id {
             return None;
@@ -2060,6 +2089,16 @@ impl BattleSession {
             Request::GroupTarget { ids, target } => self.group_target(ids, target),
             Request::Garrison { ids, target } => self.garrison_units(&ids, target),
             Request::Support { key, x, y } => self.activate_support(&key, x, y),
+            Request::ChronoShift { key, source, target } => {
+                let Some(idx) = self.chrono_source(&key, source) else {
+                    return BattleResponse::error("invalid_support");
+                };
+                if !self.valid_support_cell(target) {
+                    return BattleResponse::error("invalid_support");
+                }
+                self.support.shift_pair(idx, source, target);
+                self.snapshot_shots(Vec::new(), Vec::new())
+            }
         }
     }
 
@@ -2125,8 +2164,11 @@ impl BattleSession {
         prepared.set_strict_garrison(profile.module.strict_garrison);
         if let Some(rules) = &rules {
             prepared.set_aircraft_pose_dir(rules.general.audio_visual.pose_dir);
+            let hover = &rules.general.hover;
+            prepared.set_hover_suspension(hover.height_q16, hover.dampen_q16, hover.bob_q16, hover.gravity);
             prepared.set_drive_stop_radius(rules.general.close_enough_256);
             prepared.set_ground_move_ticks(rules.general.move_ticks);
+            prepared.set_chrono_rules(rules.general.chrono);
             prepared.set_cheer_cooldown(rules.general.cheer_cooldown);
             prepared.set_passive_search(
                 rules.general.normal_targeting_delay,
@@ -2168,13 +2210,25 @@ impl BattleSession {
         } else {
             None
         };
-        // The first refresh builds the catalog. A country is not a mission owner.
+        // Bind the owning house and its country before building the first
+        // catalog. Campaign house names need not be country identifiers.
         let country = if req.campaign {
-            player_house.as_deref()
+            let field = |key| section_entry(req.scenario.as_ref()?, player_house.as_deref()?, key);
+            if let Some(level) = field("TechLevel").and_then(|s| s.trim().parse::<i32>().ok()) {
+                factory.set_max_tech(level);
+            }
+            field("Country")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or(player_house.as_deref())
         } else {
+            if let Some(rules) = &rules {
+                factory.set_max_tech(i32::from(rules.mp.tech_level));
+            }
             req.player_country.as_deref()
         };
-        factory.set_country(country);
+        let country = country.map(str::to_owned);
+        factory.set_country(country.as_deref());
         let mut start_credits = prepared.credits();
         if let Some(rules_ref) = rules.as_ref() {
             let credits = if req.campaign {
@@ -2325,7 +2379,7 @@ impl BattleSession {
         }
         let bind_ctx = bindings::BindContext {
             faction: req.faction,
-            country: country.map(str::to_owned),
+            country,
             vision_sides,
             map_w: req.width,
             map_h: req.height,
@@ -2530,6 +2584,7 @@ impl BattleSession {
         self.missile_samples.clear();
         self.obscured_rounds.clear();
         self.round_holds.clear();
+        self.rider_shots.clear();
         self.wake_samples.clear();
         self.fragment_effects.clear();
         self.stock = stock;
@@ -2676,6 +2731,7 @@ impl BattleSession {
         self.missile_samples.clear();
         self.obscured_rounds.clear();
         self.round_holds.clear();
+        self.rider_shots.clear();
         self.wake_samples.clear();
         self.fragment_effects.clear();
         let mut shots = Vec::new();
@@ -2905,6 +2961,13 @@ impl BattleSession {
 
     /// Drain only the last step batch. Each event carries its original tick
     /// even when the client advances several ticks between presentations.
+    pub fn warp_arrivals(&self) -> impl Iterator<Item = (u32, i32, i32, u32)> + '_ {
+        self.visuals.iter().filter_map(|(event, _, _)| {
+            matches!(event.kind, CombatVisualKind::WarpArrival { .. })
+                .then_some((event.target, event.x, event.y, event.tick))
+        })
+    }
+
     pub fn drain_combat_visuals(&mut self) -> impl Iterator<Item = (CombatVisual, Option<String>)> + '_ {
         self.visuals.drain(..).map(|(event, name, _)| (event, name))
     }
@@ -3004,7 +3067,10 @@ impl BattleSession {
         self.missile_samples.sort_unstable_by_key(|s| (s.key(), s.tick));
         self.round_holds.sort_unstable_by_key(|s| (s.key(), s.tick));
         self.obscured_rounds.sort_unstable();
+        self.rider_shots.sort_unstable();
         RoundBatch {
+            riders: &self.rider_shots,
+            rules: self.rules.as_ref(),
             visible: &self.missile_samples,
             holds: &self.round_holds,
             obscured: &self.obscured_rounds,
@@ -3071,7 +3137,20 @@ impl BattleSession {
             self.visuals.push((event, name, loss));
         }
         let rules = self.rules.as_ref();
+        let first = shots.len();
         append_visible_fx(shots, battle.shots(), battle, vision, rules, shroud_shot);
+        if battle.carried_count() != 0 && let Some(rules) = rules {
+            for shot in &shots[first..] {
+                if shot.from != SHROUD_CLEARED_ID
+                    && unit_by_sorted_id(battle.units(), shot.from).is_none()
+                    && battle.open_transporter(shot.from).is_some()
+                    && let Some(id) = self.unit_meta.get(&shot.from).and_then(|m| m.type_id.as_deref())
+                    && let Some(techno) = rules.get(id)
+                {
+                    self.rider_shots.push((shot.tick, shot.from, techno.index));
+                }
+            }
+        }
         append_visible_fx(impacts, battle.impacts(), battle, vision, rules, shroud_impact);
     }
 
@@ -5235,6 +5314,35 @@ impl BattleSession {
     ///
     /// Order: key → session → ended → bounds → shroud → rules/activate (grant / cooldown).
     /// `input_locked` is rejected earlier in [`Self::dispatch`].
+    fn valid_support_cell(&self, [x, y]: [i32; 2]) -> bool {
+        (0..self.width).contains(&x) && (0..self.height).contains(&y)
+            && self.vision.as_ref().is_none_or(|v| v.is_explored(x, y))
+    }
+
+    fn chrono_source(&self, key: &str, cell: [i32; 2]) -> Option<usize> {
+        if key.is_empty() || key.len() > MAX_SUPPORT_KEY || self.battle.is_none()
+            || self.rules.is_none() || self.campaign_ended()
+            || self.mission.as_ref().is_some_and(Mission::input_locked)
+            || !self.valid_support_cell(cell)
+        {
+            return None;
+        }
+        self.support.ready_sphere(key)
+    }
+
+    /// Source placement is local UI state and survives no cancellation or save.
+    pub fn can_place_chrono_source(&self, key: &str, cell: [i32; 2]) -> bool {
+        self.chrono_source(key, cell).is_some()
+    }
+
+    pub fn chrono_preview(&self, key: &str, destination: bool) -> Option<(f32, u32)> {
+        self.support.chrono_preview(key, destination)
+    }
+
+    pub fn in_chrono_transition(&self, id: u32) -> bool {
+        self.battle.as_ref().is_some_and(|b| b.in_chrono_transition(id))
+    }
+
     fn activate_support(&mut self, key: &str, x: i32, y: i32) -> BattleResponse {
         if key.is_empty() || key.len() > MAX_SUPPORT_KEY {
             return BattleResponse::error("invalid_support");
@@ -5245,13 +5353,8 @@ impl BattleSession {
         if self.campaign_ended() {
             return BattleResponse::error("invalid_support");
         }
-        if x < 0 || y < 0 || x >= self.width || y >= self.height {
+        if !self.valid_support_cell([x, y]) {
             return BattleResponse::error("invalid_support");
-        }
-        if let Some(vision) = self.vision.as_ref() {
-            if !vision.is_explored(x, y) {
-                return BattleResponse::error("invalid_support");
-            }
         }
         let Some(battle) = self.battle.as_mut() else {
             return BattleResponse::error("no_session");
@@ -5725,7 +5828,10 @@ fn shroud_id_visible(id: u32, battle: &Battle, vision: &VisionState) -> bool {
     if id == SHROUD_CLEARED_ID {
         return true;
     }
-    match unit_by_sorted_id(battle.units(), id) {
+    let source = unit_by_sorted_id(battle.units(), id).or_else(|| {
+        unit_by_sorted_id(battle.units(), battle.open_transporter(id)?)
+    });
+    match source {
         Some(unit) => unit_visible(unit, Some(vision), battle),
         None => true,
     }
@@ -5793,7 +5899,13 @@ fn deck_lift(battle: &Battle, id: u32, x: i32, y: i32) -> u8 {
     let Some(cell) = battle.terrain_grid().and_then(|grid| grid.get(x, y)) else {
         return 0;
     };
-    if cell.has_bridge() && battle.unit_on_bridge(id) { cell.bridge_elev } else { 0 }
+    if cell.has_bridge() && (battle.unit_on_bridge(id)
+        || battle.open_transporter(id).is_some_and(|carrier| battle.unit_on_bridge(carrier)))
+    {
+        cell.bridge_elev
+    } else {
+        0
+    }
 }
 
 /// Event volume follows the simulated volley. Preserve order and allow neither
@@ -9262,6 +9374,37 @@ mod tests {
     }
 
     #[test]
+    fn first_production_catalog_respects_house_level_and_country() {
+        for (campaign, level) in [(true, 8), (true, 10), (false, 8), (false, 10)] {
+            let mut body = start_body();
+            body["rules"] = rules_sections();
+            body["rules"]["VehicleTypes"] = json!([["0","HTK"],["1","HEAVY"],["2","LIGHT"]]);
+            for (name, tech) in [("LIGHT", 8), ("HEAVY", 10)] {
+                body["rules"][name] = json!([
+                    ["Owner","Americans,French"], ["RequiredHouses","Americans"],
+                    ["Cost","1000"], ["TechLevel",tech.to_string()]
+                ]);
+            }
+            if campaign {
+                body["campaign"] = json!(true);
+                body["scenario"] = json!({
+                    "Basic": [["Player", "West"]],
+                    "West": [["Country", "Americans"], ["TechLevel", level.to_string()]],
+                    "Houses": [["0", "West"]]
+                });
+            } else {
+                body["playerCountry"] = json!("Americans");
+                body["rules"]["MultiplayerDialogSettings"] = json!([["TechLevel",level.to_string()]]);
+            }
+            let response = handle(&mut BattleSession::new(), &body);
+            let BattleResponse::State { catalog, .. } = response else { panic!("start failed") };
+            let has = |name: &str| catalog.iter().any(|c| c.type_id.eq_ignore_ascii_case(name));
+            assert!(has("LIGHT"), "{campaign} {level}");
+            assert_eq!(has("HEAVY"), level >= 10, "{campaign} {level}");
+        }
+    }
+
+    #[test]
     fn skirmish_country_is_applied_before_the_first_catalog() {
         let mut body=start_body();
         body["rules"]=rules_sections();
@@ -12467,6 +12610,54 @@ mod tests {
                 {"id": 2, "side": 1, "kind": 0, "x": 10, "y": 10, "hp": 100}
             ]
         })
+    }
+
+    #[test]
+    fn chrono_shift_confirms_both_cells_and_preserves_the_group_offsets() {
+        let mut s = BattleSession::new();
+        let mut start = para_support_start("0");
+        start["rules"]["ParaDrop"][0][1] = json!("ChronoSphere");
+        start["rules"]["VehicleTypes"] = json!([["0", "V"]]);
+        start["rules"]["V"] = json!([["Strength", "100"], ["Speed", "4"], ["Locomotor", "Vehicle"]]);
+        start["rules"]["InfantryTypes"] = json!([["0", "E1"], ["1", "T"]]);
+        start["rules"]["T"] = json!([["Strength", "100"], ["Speed", "4"], ["Locomotor", "Chrono"], ["Teleporter", "yes"]]);
+        start["types"] = json!({"1":"GAPAD","2":"E1","3":"V","4":"T","5":"E1"});
+        start["units"] = json!([
+            {"id":1,"side":0,"kind":2,"x":2,"y":2,"hp":800},
+            {"id":2,"side":1,"kind":0,"x":10,"y":10,"hp":100},
+            {"id":3,"side":0,"kind":1,"x":4,"y":4,"hp":100},
+            {"id":4,"side":0,"kind":0,"x":4,"y":5,"hp":100},
+            {"id":5,"side":0,"kind":0,"x":3,"y":4,"hp":100}
+        ]);
+        assert!(matches!(handle(&mut s, &start), BattleResponse::State { .. }));
+        let step = json!({"op":"step","ticks":1});
+        // Even a zero-duration grant becomes ready on the first charge update.
+        handle(&mut s, &step);
+        assert!(s.can_place_chrono_source("ParaDrop", [4, 4]));
+        let mut shift = json!({"op":"chronoShift","key":"ParaDrop","source":[4,4],"target":[-1,7]});
+        assert_eq!(handle(&mut s, &shift), BattleResponse::error("invalid_support"));
+        assert!(s.can_place_chrono_source("ParaDrop", [4, 4]));
+        shift["target"] = json!([7,7]);
+        assert!(matches!(handle(&mut s, &shift), BattleResponse::State { .. }));
+        handle(&mut s, &step);
+        let events: Vec<_> = s.drain_combat_visuals().map(|(event, _)| event.kind).collect();
+        assert!(events.contains(&CombatVisualKind::ChronoBlast { destination: false }));
+        assert!(events.contains(&CombatVisualKind::ChronoBlast { destination: true }));
+        assert!(s.in_chrono_transition(3) && s.in_chrono_transition(4));
+        let coord = |s: &BattleSession, id| unit_by_sorted_id(s.battle.as_ref().unwrap().units(), id)
+            .filter(|u| u.hp > 0).map(|u| (u.x, u.y));
+        assert_eq!(coord(&s, 5), None);
+        for _ in 0..61 { handle(&mut s, &step); }
+        assert_eq!(coord(&s, 3), Some((4, 4)));
+        handle(&mut s, &step);
+        assert_eq!(coord(&s, 3), Some((7, 7)));
+        assert_eq!(coord(&s, 4), Some((7, 8)));
+        assert_eq!(s.warp_arrivals().count(), 2);
+        assert_eq!(s.drain_combat_visuals().filter(|(event, _)| matches!(
+            event.kind, CombatVisualKind::WarpArrival { defer_ring: true, .. }
+        )).count(), 2);
+        handle(&mut s, &step);
+        assert!(!s.in_chrono_transition(3));
     }
 
     #[test]

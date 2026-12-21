@@ -286,6 +286,7 @@ pub(crate) struct Decks<'a> {
     pub(super) origin: i32,
     pub(super) left: i32,
     pub(crate) scroll_y: i32,
+    pub(crate) scenery: crate::canvas::depth::Walls,
 }
 
 impl<'a> Decks<'a> {

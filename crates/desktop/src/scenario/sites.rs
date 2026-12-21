@@ -149,7 +149,8 @@ pub(super) fn adopt_neutral_sites(
             }
             continue;
         }
-        // in_playable for map bounds; land surface so a bad pad cannot fail Start.
+        // LocalSize restricts player orders, not the map author's structures.
+        // Every tile of a border foundation must still exist on usable ground.
         // Sites are never written into blocked masks (removable entities stay soft).
         if !footprint_clear(
             (width, height),
@@ -197,9 +198,9 @@ pub(super) fn adopt_neutral_sites(
     map_health
 }
 
-/// Open pad cell: playable land that is not void / water / blocked.
+/// Open pad cell on the physical map, including its non-playable fringe.
 fn cell_open_for_site(land: &Terrain, x: i32, y: i32) -> bool {
-    land.in_playable(x, y) && !super::cell_placement_blocked(land, x, y)
+    !super::cell_placement_blocked(land, x, y)
 }
 
 /// Final entity id for a neutral base already sitting on `(rx, ry)`.
@@ -1277,6 +1278,14 @@ Player=Local
         );
         assert!(units.is_empty(), "blocked cell must reject");
         assert_eq!(land_blocked.site_size(35, 35), None);
+    }
+
+    #[test]
+    fn map_sites_can_cross_the_order_boundary_but_not_the_physical_map() {
+        let land = harness_land_with(&[(1, 1, TERRAIN_CLEAR)]);
+        assert!(!land.in_playable(1, 1));
+        assert!(cell_open_for_site(&land, 1, 1));
+        assert!(!cell_open_for_site(&land, 1, 2));
     }
 
     #[test]

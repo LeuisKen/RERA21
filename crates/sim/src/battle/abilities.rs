@@ -257,6 +257,9 @@ pub struct UnitAbility {
     pub no_retaliation: bool,
     pub fearless: bool,
     pub crusher: bool,
+    pub crushable: Option<bool>,
+    pub deployed_crushable: bool,
+    pub omni_crush_resistant: bool,
     pub c4: bool,
     pub guard_area: bool,
     pub radar_invisible: bool,
@@ -295,6 +298,9 @@ impl Default for UnitAbility {
             no_retaliation: false,
             fearless: false,
             crusher: false,
+            crushable: None,
+            deployed_crushable: true,
+            omni_crush_resistant: false,
             c4: false,
             guard_area: false,
             radar_invisible: false,
@@ -513,25 +519,20 @@ impl Battle {
         if ui >= self.abilities.rows.len() || ui >= self.agents.len() {
             return false;
         }
-        if self.abilities.rows[ui].elite_weapons_applied {
+        Self::equip_elite(&mut self.abilities.rows[ui], &mut self.agents[ui])
+    }
+
+    fn equip_elite(row: &mut UnitAbility, agent: &mut super::Agent) -> bool {
+        if row.elite_weapons_applied {
             return false;
         }
-        let Some(pack) = self.abilities.rows[ui].elite_weapons else {
+        let Some(pack) = row.elite_weapons else {
             return false;
         };
-        let Some(spec) = self.agents[ui].spec.as_mut() else {
+        if !agent.equip_weapons(pack.primary, pack.secondary, pack.ballistics) {
             return false;
-        };
-        // Keep hull / mobility; rewrite combat slots like ArmedTrait.toggleEliteWeapons.
-        spec.targets = pack.primary.targets;
-        spec.range_256 = pack.primary.range_256;
-        spec.damage = pack.primary.damage;
-        spec.rof = pack.primary.rof;
-        spec.verses = pack.primary.verses;
-        spec.secondary = pack.secondary;
-        self.agents[ui].ballistics = pack.ballistics;
-        self.agents[ui].burst = Default::default();
-        self.abilities.rows[ui].elite_weapons_applied = true;
+        }
+        row.elite_weapons_applied = true;
         true
     }
 
@@ -855,23 +856,24 @@ impl Battle {
     }
 
     fn abilities_award_kill_inner(&mut self, killer: u32, victim: u32, special: bool) -> bool {
-        let (Some(ki), Some(vi)) = (self.index_of(killer), self.index_of(victim)) else {
-            return false;
-        };
-        if ki >= self.abilities.rows.len() || vi >= self.abilities.rows.len() {
-            return false;
-        }
-        if self.units[ki].hp <= 0 {
-            return false;
-        }
-        let victim_row = self.abilities.rows[vi];
+        let Some(vi) = self.index_of(victim) else { return false };
+        let Some(&victim_row) = self.abilities.rows.get(vi) else { return false };
         if victim_row.dont_score || victim_row.insignificant {
             return false;
         }
-        // Friendly fire yields no XP unless a special warhead (temporal / parasite-organic).
-        let friendly = self.allied(self.units[ki].side, self.units[vi].side)
-            || self.units[ki].side == self.units[vi].side;
-        if friendly && !special {
+        // Resolve the firing unit at impact, including a passenger that has
+        // boarded or unloaded during flight. The projectile keeps its own ID.
+        let actor = self.index_of(killer);
+        let passenger = if actor.is_none() { self.transport.open_rider(killer) } else { None };
+        let side = if let Some(i) = actor {
+            if self.units[i].hp <= 0 { return false; }
+            self.units[i].side
+        } else if let Some((_, _, side)) = passenger {
+            side
+        } else {
+            return false;
+        };
+        if !special && (side == self.units[vi].side || self.allied(side, self.units[vi].side)) {
             return false;
         }
         let cost = victim_row.veteran.cost;
@@ -880,17 +882,29 @@ impl Battle {
         if amount == 0 {
             return false;
         }
-        let rules = self.abilities.globals.veteran;
-        let gained = gain_xp(&mut self.abilities.rows[ki].veteran, amount, &rules);
-        if gained == 0 {
+        // A trainable open transport receives the kill even when already
+        // elite. Only an untrainable host lets its passenger earn the XP.
+        let host = passenger.and_then(|(_, id, _)| self.index_of(id)).filter(|&i| {
+            self.abilities.rows.get(i).is_some_and(|r| r.veteran.trainable)
+        });
+        let (id, row, agent) = if let Some(i) = actor.or(host) {
+            if self.units[i].hp <= 0 { return false; }
+            let Some(row) = self.abilities.rows.get_mut(i) else { return false };
+            (self.units[i].id, row, &mut self.agents[i])
+        } else if let Some((slot, _, _)) = passenger {
+            let (row, agent) = self.transport.rider_combat_mut(slot);
+            (killer, row, agent)
+        } else {
+            return false;
+        };
+        if gain_xp(&mut row.veteran, amount, &self.abilities.globals.veteran) == 0 {
             return false;
         }
-        self.apply_veteran_passives(ki);
-        if self.abilities.rows[ki].veteran.is_elite() {
-            self.apply_elite_weapons(ki);
+        Self::grant_passives(row, &self.abilities.globals);
+        if row.veteran.is_elite() {
+            Self::equip_elite(row, agent);
         }
-        let id = self.units[ki].id;
-        let level = self.abilities.rows[ki].veteran.level;
+        let level = row.veteran.level;
         self.abilities
             .pulses
             .push(AbilityPulse::Promoted { id, level });
@@ -1071,42 +1085,46 @@ impl Battle {
         if ui >= self.abilities.rows.len() {
             return;
         }
-        let fresh = fresh_passive_bits(&self.abilities.rows[ui].veteran);
+        Self::grant_passives(&mut self.abilities.rows[ui], &self.abilities.globals);
+    }
+
+    fn grant_passives(row: &mut UnitAbility, globals: &AbilityGlobals) {
+        let fresh = fresh_passive_bits(&row.veteran);
         if fresh == 0 {
             return;
         }
         if fresh & AbilityBits::SELF_HEAL != 0 {
-            let period = self.abilities.globals.repair.self_heal_period;
-            self.abilities.rows[ui].self_heal.bind(true, period);
+            let period = globals.repair.self_heal_period;
+            row.self_heal.bind(true, period);
         }
         if fresh & AbilityBits::CLOAK != 0 {
-            let delay = self.abilities.globals.cloak_delay_ticks;
-            let sub = self.abilities.rows[ui].cloak.needs_submerge;
-            self.abilities.rows[ui].cloak.bind(true, delay, sub);
+            let delay = globals.cloak_delay_ticks;
+            let sub = row.cloak.needs_submerge;
+            row.cloak.bind(true, delay, sub);
         }
         if fresh & AbilityBits::EXPLODES != 0 {
-            self.abilities.rows[ui].explodes = true;
+            row.explodes = true;
         }
         if fresh & AbilityBits::RADAR_INVISIBLE != 0 {
-            self.abilities.rows[ui].radar_invisible = true;
-            self.abilities.rows[ui].detect.radar_invisible = true;
+            row.radar_invisible = true;
+            row.detect.radar_invisible = true;
         }
         if fresh & AbilityBits::SENSORS != 0 {
-            self.abilities.rows[ui].detect.sensors = true;
+            row.detect.sensors = true;
         }
         if fresh & AbilityBits::FEARLESS != 0 {
-            self.abilities.rows[ui].fearless = true;
+            row.fearless = true;
         }
         if fresh & AbilityBits::C4 != 0 {
-            self.abilities.rows[ui].c4 = true;
+            row.c4 = true;
         }
         if fresh & AbilityBits::GUARD_AREA != 0 {
-            self.abilities.rows[ui].guard_area = true;
+            row.guard_area = true;
         }
         if fresh & AbilityBits::CRUSHER != 0 {
-            self.abilities.rows[ui].crusher = true;
+            row.crusher = true;
         }
-        mark_granted(&mut self.abilities.rows[ui].veteran, fresh);
+        mark_granted(&mut row.veteran, fresh);
     }
 
     fn tick_powered_units(&mut self) {
@@ -1728,16 +1746,29 @@ mod tests {
         );
         let before = b.units[b.index_of(9).unwrap()].hp;
         b.attack(&[3], 9);
-        let mut hit = false;
+        // The passenger can reload before the host hits. Attribute every
+        // wound, including repeat shots, up to the first hit from each.
+        let mut launched = [false; 2];
+        let mut wounds = [None; 2];
+        let mut inflicted = 0;
         for _ in 0..48 {
             b.tick();
-            if b.shots().iter().any(|s| s.from == 3) {
-                hit = true;
+            for (slot, id) in [1, 3].into_iter().enumerate() {
+                launched[slot] |= b.shots().iter().any(|s| s.from == id && s.to == 9);
+                for w in b.combat_wounds().iter().filter(|w| w.3 == id && w.0 == 9) {
+                    assert!(launched[slot]);
+                    assert_eq!(w.5, [15, 25][slot]);
+                    inflicted += w.5;
+                    wounds[slot] = Some(w.5);
+                }
+            }
+            if wounds.iter().all(Option::is_some) {
                 break;
             }
         }
-        assert!(hit);
+        assert_eq!(launched, [true, true]);
+        assert_eq!(wounds, [Some(15), Some(25)]);
         let after = b.units[b.index_of(9).unwrap()].hp;
-        assert!(before - after >= 20, "gunner mode fire; delta={}", before - after);
+        assert_eq!(before - after, inflicted);
     }
 }

@@ -1246,7 +1246,7 @@ fn merge_art_foundations(
                     entries.push(("BuildupFrames".into(), frames.to_string()));
                 }
             }
-            for name in ["IsAnimDelayedFire", "DelayedFireDelay", "FireUp"] {
+            for name in ["IsAnimDelayedFire", "DelayedFireDelay", "FireUp", "Height"] {
                 if entries.iter().any(|(key, _)| key.eq_ignore_ascii_case(name)) {
                     continue;
                 }
@@ -1343,6 +1343,16 @@ fn merge_weapon_mounts(rules: &mut Sections, art: &Sections) {
                         entries.push((key.into(), frames.to_string()));
                     }
                 }
+            }
+        }
+        // Passenger gun ports are numbered, and may be sparse. Preserve
+        // explicit map overrides exactly as for the hull's own weapons.
+        for (name, value) in fields {
+            if name.get(..12).is_some_and(|prefix| prefix.eq_ignore_ascii_case("AlternateFLH"))
+                && name[12..].parse::<u8>().is_ok()
+                && !entries.iter().any(|(k, _)| k.eq_ignore_ascii_case(name))
+            {
+                entries.push((name.to_owned(), value.clone()));
             }
         }
         for name in ["PrimaryFireFLH","SecondaryFireFLH","Weapon1FLH","Weapon2FLH","TurretOffset"] {

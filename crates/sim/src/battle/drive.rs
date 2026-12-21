@@ -201,7 +201,7 @@ impl Track {
 
 impl Battle {
     pub(super) fn admit_drive_bend(&mut self, ui: usize, at: (i32, i32)) {
-        if !(self.fixed_ground_drive(ui) || (self.is_ground_drive(ui) && self.is_ship_drive(ui)))
+        if !(self.fixed_ground_drive(ui) || self.is_ship_drive(ui))
             || !(matches!(self.agents[ui].order, Order::Move { .. })
                 || (matches!(self.agents[ui].order, Order::Attack { .. } | Order::AttackGround { .. } | Order::Repair { .. })
                     && self.agents[ui].firing_goal.is_some()))
@@ -441,7 +441,7 @@ impl Battle {
         if a.mobility == super::MOBILITY_FLY {
             return self.airfield.samples(id).map(|pair| pair.map(TravelSample::at));
         }
-        if self.is_walking_infantry(i) {
+        if self.uses_infantry_spots(i) {
             return Some(self.walk_samples(i).map(TravelSample::at));
         }
         let m = &a.motion;

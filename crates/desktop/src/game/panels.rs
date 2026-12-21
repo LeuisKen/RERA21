@@ -134,7 +134,7 @@ impl Game {
     fn panel_action(&mut self, command: PanelCommand) {
         match command {
             PanelCommand::None => (),
-            PanelCommand::Lines(_) | PanelCommand::ToggleTips => {
+            PanelCommand::Lines(_) | PanelCommand::ShowHidden(_) | PanelCommand::ToggleTips => {
                 self.audio.general("guicheckboxsound")
             }
             PanelCommand::Preview(settings) => {
@@ -148,6 +148,11 @@ impl Game {
         match command {
             PanelCommand::None | PanelCommand::Click | PanelCommand::ToggleTips => {}
             PanelCommand::Resume => self.close_battle_menu(),
+            PanelCommand::ShowHidden(enabled) => {
+                if let Err(err) = self.lib.save_hidden_preference(enabled) {
+                    self.show_load_error(err.to_string());
+                }
+            }
             PanelCommand::Lines(value) => self.show_action_lines = value,
             PanelCommand::Leave => {
                 self.close_battle_menu();

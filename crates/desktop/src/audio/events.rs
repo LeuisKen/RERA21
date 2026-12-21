@@ -22,6 +22,8 @@ struct UnitSounds {
     capture: Option<Id>,
     deploy: Option<Id>,
     die: Option<Id>,
+    warp_out: Option<Id>,
+    warp_in: Option<Id>,
     start: Option<Id>,
     on: Option<Id>,
     off: Option<Id>,
@@ -69,7 +71,7 @@ impl Cues {
     fn general(&mut self, c: &Catalog, rules: &Ini) {
         for section in ["General", "AudioVisual"] {
             for (k, v) in rules.section(section).unwrap_or_default() {
-                if let Some(id) = c.sound(v) {
+                if let Some(id) = c.sound(v).or_else(|| get(&self.art, v).copied()) {
                     self.general.insert(k.to_ascii_lowercase(), id);
                 }
             }
@@ -107,6 +109,8 @@ impl Cues {
                     "voicedeploy" => &mut sounds.deploy,
                     "voiceharvest" => &mut sounds.harvest,
                     "diesound" => &mut sounds.die,
+                    "chronooutsound" => &mut sounds.warp_out,
+                    "chronoinsound" => &mut sounds.warp_in,
                     "movesound" => &mut sounds.start,
                     "deploysound" => &mut sounds.on,
                     "undeploysound" => &mut sounds.off,
@@ -384,9 +388,23 @@ impl Audio {
         }
     }
     pub fn loss(&mut self, event: CombatVisual, ty: Option<&str>, land: &Terrain, cam: (i32, i32)) {
-        if matches!(event.kind, CombatVisualKind::WarpOut(_)) {
-            self.general("chronooutsound");
-            return;
+        match event.kind {
+            CombatVisualKind::ChronoSparkle(_) => return,
+            CombatVisualKind::WarpOut(_) | CombatVisualKind::WarpArrival { .. }
+            | CombatVisualKind::ChronoBlast { .. } | CombatVisualKind::WarpAway => {
+                let actor = self.cues.actors.get(&event.target);
+                let (cue, key) = match event.kind {
+                    CombatVisualKind::WarpOut(_) => (actor.and_then(|s| s.warp_out), "chronooutsound"),
+                    CombatVisualKind::WarpArrival { .. } => (actor.and_then(|s| s.warp_in), "chronoinsound"),
+                    CombatVisualKind::ChronoBlast { destination: true } => (None, "chronoblastdest"),
+                    CombatVisualKind::ChronoBlast { destination: false } => (None, "chronoblast"),
+                    _ => (None, "warpaway"),
+                };
+                self.at(cue.or_else(|| self.cues.general.get(key).copied()),
+                    Origin::Actor(event.target), event.x, event.y, land, cam);
+                return;
+            }
+            _ => {}
         }
         let kind = ty
             .and_then(|key| get(&self.cues.units, key))

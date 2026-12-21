@@ -12,6 +12,8 @@ use crate::map::terrain::{LandKind, SpeedClass};
 pub(super) struct DeckCell {
     // Use stable ids so roster inserts and compaction need no second remap.
     pub(super) id: u32,
+    /// Prior occupant while a crusher is still travelling to this deck cell.
+    pub(super) covered: u32,
     pub(super) slots: SubCellSlots,
 }
 
@@ -124,11 +126,17 @@ impl Battle {
         let Some(unit) = self.units.get(leaving_mark.wrapping_sub(1) as usize) else {
             return false;
         };
+        if deck.covered == unit.id {
+            deck.covered = 0;
+            return true;
+        }
         if deck.id != unit.id {
             return false;
         }
         deck.slots.release_id(unit.id);
-        if let Some(id) = deck
+        if deck.covered != 0 {
+            deck.id = core::mem::take(&mut deck.covered);
+        } else if let Some(id) = deck
             .slots
             .slots()
             .iter()
@@ -272,6 +280,7 @@ mod tests {
             assert!(b.configure_speed_class(1, Some(SpeedClass::Wheel)));
             assert_eq!(b.move_surface(1, 0, MOBILITY_LAND, Some(1)), None);
             assert_eq!(b.ground_step((0, 0), (3, 0), 1), None);
+            assert!(b.configure_locomotor(1, super::super::LocomotorKind::Chrono));
             let instant = ChronoRules { trigger: false, ..Default::default() };
             assert_eq!(b.chrono_move_to(1, 1, 0, instant, false), LocoStep::Held);
             assert_eq!(b.units[0].x, 0);
@@ -425,6 +434,40 @@ mod tests {
     }
 
     #[test]
+    fn deck_crush_reservation_survives_repaint_without_stealing_the_floor() {
+        use super::super::SIDE_ENEMY;
+        for abort in [true, false] {
+            let mut b = crossing(
+                vec![unit(1, 1, KIND_TANK), unit(2, 1, KIND_TANK), unit(3, 1, KIND_TANK)],
+                BridgeDeck::High,
+            );
+            b.units[1].side = SIDE_ENEMY;
+            b.units[2].side = SIDE_ENEMY;
+            assert!(b.configure_loco_flags(1, true, true, true, false, false));
+            b.write_bridge_flag(0, true);
+            b.write_bridge_flag(1, true);
+            b.agents[0].motion.crush_layer = Some(true);
+            b.agents[0].motion.from_x = 0;
+            b.rebuild_occupancy();
+            assert_eq!(b.deck_mark(1, true), 1);
+            assert_eq!(b.deck_mark(1, false), 3);
+            if abort {
+                assert!(b.interrupt_move(1));
+                assert_eq!(b.deck_mark(1, true), 2);
+                assert_eq!(b.deck_mark(0, false), 1);
+                assert!(b.units[1].hp > 0);
+            } else {
+                b.arrive_crush_stride(0);
+                assert_eq!(b.deck_mark(1, true), 1);
+                assert_eq!(b.units[1].hp, 0);
+            }
+            assert!(b.units[2].hp > 0);
+            assert_eq!(b.deck_mark(1, false), 3);
+            assert_eq!(b.deck_traffic[&1].covered, 0);
+        }
+    }
+
+    #[test]
     fn teleport_crush_and_departure_do_not_touch_the_underpass() {
         use super::super::{ChronoRules, LocoStep};
         let mut b = crossing(
@@ -432,11 +475,19 @@ mod tests {
             BridgeDeck::High,
         );
         assert!(b.configure_loco_flags(1, true, true, true, false, false));
+        assert!(b.configure_locomotor(1, super::super::LocomotorKind::Chrono));
         let rules = ChronoRules {
             trigger: false,
             ..Default::default()
         };
         for x in [1, 3] {
+            if x == 3 {
+                assert!(b.in_chrono_transition(1));
+                for _ in 0..rules.min_delay {
+                    b.tick();
+                }
+                assert!(!b.in_chrono_transition(1));
+            }
             assert_eq!(
                 b.chrono_move_to(1, x, 0, rules, false),
                 LocoStep::Teleported { x, y: 0 }

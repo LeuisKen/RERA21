@@ -63,7 +63,7 @@ pub(super) struct Status {
     /// Scratch for magnet crush victims (reused; cleared each use).
     crush_scratch: Vec<u32>,
     /// Reused temporal tick accumulate: `(victim_id, damage_sum, live_attackers)`.
-    temporal_scratch: Vec<(u32, i32, u8)>,
+    temporal_scratch: Vec<(u32, i32, u32)>,
 }
 
 #[derive(Clone, Copy)]
@@ -96,7 +96,7 @@ struct TemporalLink {
 struct TemporalVictim {
     id: u32,
     erase_ticks: i32,
-    attackers: u8,
+    attackers: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -278,7 +278,7 @@ impl Battle {
     }
 
     pub fn is_warped(&self, id: u32) -> bool {
-        self.control.status.temporal_victims.iter().any(|e| e.id == id)
+        self.control.status.temporal_victims.binary_search_by_key(&id, |e| e.id).is_ok()
     }
 
     pub fn has_ivan_charge(&self, id: u32) -> bool {
@@ -515,8 +515,9 @@ impl Battle {
             .binary_search_by_key(&attacker, |l| l.attacker)
         {
             Ok(i) => {
-                self.control.status.temporal_links[i].victim = victim;
+                // Refreshing the same beam changes its strength, not its owner count.
                 self.control.status.temporal_links[i].damage = damage;
+                return true;
             }
             Err(i) => self.control.status.temporal_links.insert(
                 i,
@@ -531,9 +532,7 @@ impl Battle {
             .binary_search_by_key(&victim, |v| v.id)
         {
             Ok(i) => {
-                if self.control.status.temporal_victims[i].attackers < 255 {
-                    self.control.status.temporal_victims[i].attackers += 1;
-                }
+                self.control.status.temporal_victims[i].attackers += 1;
             }
             Err(i) => {
                 self.control.status.temporal_victims.insert(
@@ -547,7 +546,8 @@ impl Battle {
             }
         }
         if first {
-            // FreeAll: release outgoing MC held by the victim (TemporalTrait).
+            self.temporal_release_attacker(victim);
+            // Free the victim's outgoing links before immobilizing it.
             if self.is_controlling(victim) {
                 self.release_owner_links(victim);
             }
@@ -1049,7 +1049,7 @@ impl Battle {
             let Some(ai) = self.index_of(l.attacker) else {
                 continue;
             };
-            if self.units[ai].hp <= 0 {
+            if self.units[ai].hp <= 0 || self.chrono_frozen(ai) {
                 continue;
             }
             let Some(vi) = self.index_of(l.victim) else {
@@ -1127,6 +1127,7 @@ impl Battle {
                 .erase_ticks
                 .saturating_sub(total);
             if self.control.status.temporal_victims[i].erase_ticks <= 0 {
+                self.emit_visual(vi, super::super::CombatVisualKind::WarpAway);
                 let before = self.units[vi].hp;
                 self.units[vi].hp = 0;
                 if before > 0 {
@@ -1794,6 +1795,8 @@ mod tests {
         b.tick_status();
         assert!(b.units[b.index_of(2).unwrap()].hp > 0);
         b.tick_status();
+        assert!(b.combat_visuals().iter().any(|e|
+            e.target == 2 && e.kind == crate::battle::CombatVisualKind::WarpAway));
         assert!(
             b.index_of(2).is_none() || b.units[b.index_of(2).unwrap()].hp == 0,
             "temporal erase should kill"

@@ -127,6 +127,7 @@ pub struct Rules {
     index_keys: Vec<String>,
     /// Ground weapons-factory exit knobs keyed by Techno.index.
     factory_lanes: BTreeMap<u16, FactoryLane>,
+    pub(crate) roof_levels: BTreeMap<u16, u8>,
     refinery_aprons: BTreeSet<u16>,
     barracks: BTreeMap<u16, BarracksDoor>,
     /// Techno.index values with ConsideredAircraft=yes.
@@ -201,6 +202,7 @@ impl Default for Rules {
             proc_alternate: Vec::new(),
             index_keys: Vec::new(),
             factory_lanes: BTreeMap::new(),
+            roof_levels: BTreeMap::new(),
             refinery_aprons: BTreeSet::new(),
             barracks: BTreeMap::new(),
             considered_aircraft_ids: BTreeSet::new(),
@@ -368,6 +370,7 @@ impl Rules {
             proc_alternate: general.proc_alternate.clone(),
             index_keys,
             factory_lanes: factory_tables.lanes,
+            roof_levels: factory_tables.roof_levels,
             refinery_aprons: factory_tables.refinery_aprons,
             barracks: factory_tables.barracks,
             considered_aircraft_ids: factory_tables.considered_aircraft,

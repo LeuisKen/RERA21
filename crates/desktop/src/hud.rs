@@ -694,7 +694,7 @@ impl Hud {
                 c.text(&label, 16, 8, 12, COLOR_GOLD);
             }
             Mode::AttackMove => c.text("ATTACK MOVE", BATTLE_W / 2 - 60, 8, 14, COLOR_GOLD),
-            Mode::Normal | Mode::Support(_) => {}
+            Mode::Normal | Mode::Support(_) | Mode::ChronoTarget { .. } => {}
         }
     }
 

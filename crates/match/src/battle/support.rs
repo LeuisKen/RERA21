@@ -62,6 +62,9 @@ struct WeaponDef {
     kind: PowerKind,
     /// MultiMissile `WeaponType` name (empty otherwise).
     weapon_type: String,
+    /// Authored tactical display parameters only, never part of simulation damage.
+    range: f32,
+    line_multiplier: u32,
     /// ChronoSphere pre-click / ChronoWarp post-click (UI gates; activation uses kind).
     #[allow(dead_code)]
     pre_click: bool,
@@ -543,6 +546,32 @@ impl Support {
         true
     }
 
+    pub(super) fn chrono_preview(&self, key: &str, destination: bool) -> Option<(f32, u32)> {
+        let source = self.catalog.iter().find(|s| {
+            s.kind == PowerKind::ChronoSphere && s.key.eq_ignore_ascii_case(key)
+        })?;
+        let def = if destination {
+            self.chrono_warp_idx.and_then(|i| self.catalog.get(i)).unwrap_or(source)
+        } else {
+            source
+        };
+        Some((def.range, def.line_multiplier))
+    }
+
+    pub(super) fn ready_sphere(&self, key: &str) -> Option<usize> {
+        let &idx = self.by_id.get(&key.to_ascii_lowercase())?;
+        let charge = self.owned.get(&(SIDE_PLAYER, idx))?;
+        (self.catalog[idx].kind == PowerKind::ChronoSphere
+            && charge.ready && !charge.paused && charge.remaining == 0).then_some(idx)
+    }
+
+    pub(super) fn shift_pair(&mut self, idx: usize, source: [i32; 2], target: [i32; 2]) {
+        let [x, y] = source;
+        let [dx, dy] = target;
+        self.pending_chrono = None;
+        self.commit_chrono(SIDE_PLAYER, idx, x, y, dx, dy);
+    }
+
     /// Fire a ready owned support at `(x, y)` for the player side.
     /// ChronoSphere stores the source; ChronoWarp / second ChronoSphere click settles.
     #[allow(clippy::too_many_arguments)]
@@ -848,6 +877,11 @@ impl Support {
         _meta: &HashMap<u32, UnitMeta>,
     ) -> bool {
         let _ = battle;
+        self.commit_chrono(side, idx, x, y, x2, y2);
+        true
+    }
+
+    fn commit_chrono(&mut self, side: u8, idx: usize, x: i32, y: i32, x2: i32, y2: i32) {
         let delay = self.globals.chrono.delay;
         self.powers
             .add_chrono(ChronoEffect::new(side, x, y, x2, y2, delay));
@@ -858,7 +892,6 @@ impl Support {
                 self.reset_charge(side, w);
             }
         }
-        true
     }
 
     /// Stable player-owned views; `None` when empty (caller omits JSON field).
@@ -965,6 +998,10 @@ impl Support {
                 is_powered,
                 kind,
                 weapon_type,
+                range: entry_value(entries, "Range").and_then(|s| s.trim().parse::<f32>().ok())
+                    .filter(|r| r.is_finite() && *r > 0.0).unwrap_or(0.0),
+                line_multiplier: entry_value(entries, "LineMultiplier")
+                    .and_then(|s| s.trim().parse().ok()).unwrap_or(0),
                 pre_click,
                 post_click,
             });
@@ -1008,8 +1045,7 @@ impl Support {
             .and_then(parse_i32_floor)
             .filter(|&v| v >= 0)
             .map(|v| v as u32);
-        let pad = split_csv(entry_value(general, "PadAircraft").unwrap_or(""));
-        self.globals.chrono = ChronoGlobals::from_general(chrono_delay, &pad);
+        self.globals.chrono = ChronoGlobals { delay: chrono_delay.unwrap_or(60) };
 
         self.globals.weather = WeatherGlobals::parse(
             entry_value(general, "LightningDeferment")

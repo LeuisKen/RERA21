@@ -697,6 +697,9 @@ impl Harvest {
         let tick = b.tick_count().saturating_add(1);
         self.scratch_ids.clear();
         self.scratch_ids.extend(self.miners.iter_mut().filter_map(|(&id, m)| {
+            if b.in_chrono_transition(id) {
+                return None;
+            }
             // Mission timers and movement finish in different passes. A timer
             // expiring on the last stride must observe the incoming drive.
             m.driving_at_visit = match (m.phase, m.clock) {
@@ -1126,6 +1129,10 @@ impl Harvest {
             if unit.hp <= 0 || side != miner.side || (side != SIDE_PLAYER && !b.is_combatant(side)) {
                 continue;
             }
+            if b.in_chrono_transition(id) {
+                miner.shovel_time = None;
+                continue;
+            }
             // Even a stationary miner can animate between two mission visits.
             miner.shovel_time = b.advance_worker_animation(id, miner.walk_rate, miner.idle_rate);
             if miner.phase == Phase::Idle {
@@ -1294,7 +1301,7 @@ impl Harvest {
         let Some(unit) = super::unit_by_sorted_id(b.units(), id).copied() else {
             return 0;
         };
-        if unit.hp <= 0 {
+        if unit.hp <= 0 || b.in_chrono_transition(id) {
             return 0;
         }
         // Ownership may change between economy frames; keep cargo, drop dock/ore.

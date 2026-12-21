@@ -50,6 +50,18 @@ impl Relief {
 }
 
 impl Image {
+    pub(crate) fn has_relief(&self) -> bool {
+        self.relief.is_some()
+    }
+
+    pub(crate) fn cache_upright(&mut self) {
+        if self.relief.is_none()
+            && let Some(bottom) = self.shp_bottom
+        {
+            self.cache_relief(0, Some(bottom), |_, y| (y - bottom).div_euclid(3));
+        }
+    }
+
     pub(crate) fn cache_relief(
         &mut self,
         adjust: i32,
@@ -107,11 +119,21 @@ struct Wall {
 pub(crate) struct Walls {
     // A cache eviction during the pass must not invalidate an earlier layer.
     painted: Vec<Wall>,
+    // Horizontal bands in logical canvas coordinates. Edge bands include
+    // offscreen margins so no geometry is dropped during scrolling.
+    bands: [Vec<usize>; 9],
+}
+
+fn band(x: i32) -> usize {
+    x.div_euclid(128).clamp(0, 8) as usize
 }
 
 impl Walls {
     pub(crate) fn register(&mut self, img: &Image, (x, y): (i32, i32), lift: i32) {
         if let Some(relief) = &img.relief {
+            for strip in &mut self.bands[band(x)..=band(x + img.w as i32 - 1)] {
+                strip.push(self.painted.len());
+            }
             self.painted.push(Wall {
                 x,
                 y,
@@ -144,38 +166,47 @@ impl Walls {
         let upright = std::cell::LazyCell::new(|| Upright::new(bottom, lift(), scroll));
         let w = sprite.w;
         let h = sprite.h;
-        for wall in &self.painted {
-            let left = wall.x.max(x);
-            let right = (wall.x + wall.w).min(x + w as i32);
-            let top = wall.y.max(y);
-            let end = (wall.y + wall.h).min(y + h as i32);
-            if left >= right || top >= end {
-                continue;
-            }
-            let base = match wall.relief.upright {
-                None => wall.base,
-                Some(b) => Upright::new(b - wall.base, 0, scroll).seed,
-            };
-            for row in top..end {
-                let span = &wall.relief.spans[(row - wall.y) as usize];
-                let origin = wall.x + span.first;
-                let left = left.max(origin);
-                let right = right.min(origin + span.len);
-                if left >= right {
+        if w == 0 || h == 0 {
+            return;
+        }
+        for column in band(x)..=band(x + w as i32 - 1) {
+            for &wall_id in &self.bands[column] {
+                let wall = &self.painted[wall_id];
+                if band(wall.x.max(x)) != column {
                     continue;
                 }
-                let level = upright.at(row) - base;
-                let start = span.start + (left - origin) as usize;
-                let line = &wall.relief.samples[start..start + (right - left) as usize];
-                let mut alpha = ((row - y) as usize * w + (left - x) as usize) * 4 + 3;
-                for &surface in line {
-                    if surface != CLEAR {
-                        let a = sprite.pixels[alpha];
-                        if a != 0 && (a <= SHADOW_A || level >= i32::from(surface)) {
-                            sprite.to_mut().pixels[alpha] = 0;
-                        }
+                let left = wall.x.max(x);
+                let right = (wall.x + wall.w).min(x + w as i32);
+                let top = wall.y.max(y);
+                let end = (wall.y + wall.h).min(y + h as i32);
+                if left >= right || top >= end {
+                    continue;
+                }
+                let base = match wall.relief.upright {
+                    None => wall.base,
+                    Some(b) => Upright::new(b - wall.base, 0, scroll).seed,
+                };
+                for row in top..end {
+                    let span = &wall.relief.spans[(row - wall.y) as usize];
+                    let origin = wall.x + span.first;
+                    let left = left.max(origin);
+                    let right = right.min(origin + span.len);
+                    if left >= right {
+                        continue;
                     }
-                    alpha += 4;
+                    let level = upright.at(row) - base;
+                    let start = span.start + (left - origin) as usize;
+                    let line = &wall.relief.samples[start..start + (right - left) as usize];
+                    let mut alpha = ((row - y) as usize * w + (left - x) as usize) * 4 + 3;
+                    for &surface in line {
+                        if surface != CLEAR {
+                            let a = sprite.pixels[alpha];
+                            if a != 0 && (a <= SHADOW_A || level >= i32::from(surface)) {
+                                sprite.to_mut().pixels[alpha] = 0;
+                            }
+                        }
+                        alpha += 4;
+                    }
                 }
             }
         }
@@ -185,6 +216,33 @@ impl Walls {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn canopy_cuts_the_rear_sprite_across_bands_but_preserves_front_and_holes() {
+        let mut tree = Image::new(5, 1, vec![255; 20]);
+        tree.shp_bottom = Some(36);
+        tree.pixels[7] = 0;
+        tree.pixels[15] = SHADOW_A;
+        tree.cache_upright();
+        let mut unit = Image::new(5, 1, vec![255; 20]);
+        unit.shp_bottom = Some(1);
+        for x in [-2, 126, 1023, 1300] {
+            let mut walls = Walls::default();
+            walls.register(&tree, (x, 40), 0);
+            let mut rear = Cow::Borrowed(&unit);
+            walls.clip(&mut rear, (x, 40), 40, 0, || 0);
+            assert_eq!(
+                rear.pixels
+                    .chunks_exact(4)
+                    .map(|p| p[3])
+                    .collect::<Vec<_>>(),
+                [0, 255, 0, 255, 0]
+            );
+            let mut front = Cow::Borrowed(&unit);
+            walls.clip(&mut front, (x, 40), 40, 0, || 60);
+            assert!(matches!(front, Cow::Borrowed(_)));
+        }
+    }
 
     #[test]
     fn roof_covers_only_the_overlapping_body_and_cast_shadow_hides_nothing() {

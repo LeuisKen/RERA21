@@ -50,6 +50,7 @@ pub enum Mode {
     Place(String),
     /// Independent support targeting; holds `SupportView.key` as-is (set once on arm).
     Support(String),
+    ChronoTarget { key: String, source: [i32; 2], tick: u32 },
     AttackMove,
 }
 
@@ -420,6 +421,12 @@ impl Input {
                     });
                 }
                 return None;
+            }
+            Mode::ChronoTarget { key, source, .. } => {
+                let (x, y) = cell?;
+                return Some(Request::ChronoShift {
+                    key: key.clone(), source: *source, target: [x, y],
+                });
             }
             Mode::Support(key) => {
                 // One Support request per confirming playable-cell click; key is the armed value.
