@@ -103,6 +103,13 @@ pub struct SightSource {
     pub footprint_h: i32,
 }
 
+impl SightSource {
+    /// A building's foundation affects occupancy, not the number of observers.
+    pub(super) fn observer(x: i32, y: i32, radius: i32) -> Self {
+        Self { x, y, radius, footprint_w: 1, footprint_h: 1 }
+    }
+}
+
 /// Contiguous explored bit plane (row-major, LSB-first within each byte).
 /// Layout matches the wire encoding so DTO encode is a straight base64.
 #[derive(Clone, Debug)]
@@ -394,6 +401,8 @@ pub struct VisionState {
     snapshot: OnceLock<VisionBits>,
 }
 
+mod satellite;
+pub(super) use satellite::SatelliteSight;
 mod screen;
 pub(super) use screen::ScreenSight;
 
@@ -744,7 +753,39 @@ impl VisionState {
     }
 
     fn paint_source(&mut self, source: &SightSource) -> bool {
+        if source.footprint_w == 1 && source.footprint_h == 1 {
+            return self.paint_observer(*source, None);
+        }
         self.paint_footprint(*source, true)
+    }
+
+    /// A live observer projects a single sight pattern from its location.
+    /// Explicit area effects and foundation reveals keep their own geometry.
+    fn paint_observer(&mut self, source: SightSource, mut overlap: Option<&mut ExploredPlane>) -> bool {
+        if self.explored.known_full && overlap.is_none() {
+            return false;
+        }
+        let radius = source.radius.max(0);
+        let mut changed = false;
+        let first = source.y.saturating_sub(radius).max(0);
+        let last = source.y.saturating_add(radius).min(self.height - 1);
+        for y in first..=last {
+            let extent = screen::row_extent(radius, (y - source.y).abs());
+            let left = source.x.saturating_sub(extent).max(0);
+            let right = source.x.saturating_add(extent).min(self.width - 1);
+            if left > right {
+                continue;
+            }
+            let base = y as usize * self.width as usize;
+            let start = base + left as usize;
+            let end = base + right as usize;
+            changed |= if let Some(shared) = overlap.as_deref_mut() {
+                self.reveal_counted(start, end, shared)
+            } else {
+                self.explored.or_span(start, end)
+            };
+        }
+        changed
     }
 
     fn bump(&mut self) {
@@ -871,8 +912,42 @@ pub fn shares_live_sight(side: u8) -> bool {
     side == SIDE_PLAYER || side == SIDE_ALLY
 }
 
-pub fn sight_radius(battle: &super::Battle, id: u32, sight: Option<u16>) -> i32 {
-    i32::from(battle.effective_sight_cells(id, sight.unwrap_or(DEFAULT_SIGHT)))
+/// Direct sight selects a ring after applying experience. This affects neither
+/// the authored unit statistic nor script reveals, detectors or gap fields.
+#[derive(Clone, Copy, Default)]
+pub(super) struct ObserverRings {
+    last_ring: Option<u16>,
+    height_step: u32,
+}
+
+impl ObserverRings {
+    pub(super) fn for_profile(id: &str, height_step: u32) -> Self {
+        use rera21_profiles::classic::{RA2, YURI};
+
+        // Both built-in observation tables end at ring 10 (309 cells).
+        Self {
+            height_step,
+            last_ring: (id == RA2.id || id == YURI.id).then_some(10),
+        }
+    }
+
+    pub(super) fn elevated(self, base: u16, z: i32) -> u16 {
+        if self.height_step == 0 || z <= 0 || (z as u32) < self.height_step {
+            return base;
+        }
+        let levels = z as u32 / self.height_step;
+        let cells = u64::from(base) * (10 + u64::from(levels)) / 10;
+        cells.min(u64::from(u16::MAX)) as u16
+    }
+
+    pub(super) fn radius(self, battle: &super::Battle, id: u32, sight: Option<u16>, z: i32) -> i32 {
+        let cells = battle.effective_sight_cells(id, self.elevated(sight.unwrap_or(DEFAULT_SIGHT), z));
+        self.ring(cells)
+    }
+
+    pub(super) fn ring(self, cells: u16) -> i32 {
+        i32::from(self.last_ring.map_or(cells, |last| cells.min(last)))
+    }
 }
 
 /// STANDARD base64 of an already-packed LSB-first explored plane.
@@ -926,6 +1001,68 @@ mod tests {
 
     fn all_explored(vision: &VisionState, value: bool) -> bool {
         vision.explored.all_eq(value)
+    }
+
+    #[test]
+    fn airport_uses_the_profile_ring_after_reading_the_configured_sight() {
+        for profile in ["ra2", "yuri"] {
+            for (sight, lit) in [(0u16, 0), (6, 121), (10, 309), (11, 309), (13, 309)] {
+                let mut session = BattleSession::new();
+                let start = json!({
+                    "op": "start", "profileId": profile, "shroud": true,
+                    "width": 40, "height": 40, "blocked": [],
+                    "rules": {
+                        "BuildingTypes": [["0", "CAAIRP"]],
+                        "CAAIRP": [["Strength", "800"], ["NeedsEngineer", "yes"],
+                                   ["Sight", sight.to_string()]]
+                    },
+                    "types": {"1": "CAAIRP"},
+                    "units": [
+                        {"id": 1, "side": 0, "kind": 2, "x": 15, "y": 15, "hp": 800},
+                        {"id": 2, "side": 1, "kind": 1, "x": 35, "y": 35, "hp": 240}
+                    ]
+                });
+                let state = handle(&mut session, &start);
+                assert!(matches!(state, BattleResponse::State { .. }), "{state:?}");
+                assert_eq!(session.unit_meta[&1].sight, Some(sight));
+                for layer in [
+                    session.vision.as_ref().unwrap(),
+                    &session.screen_sight.as_ref().unwrap().plane,
+                ] {
+                    let count: u32 = layer.explored_bytes().iter().map(|b| b.count_ones()).sum();
+                    assert_eq!(count, lit, "{profile} sight {sight}");
+                    assert_eq!(layer.is_explored(19, 20), sight > 6);
+                    assert_eq!(layer.is_explored(25, 15), sight >= 10);
+                    assert!(!layer.is_explored(26, 15));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn height_steps_are_applied_before_selecting_the_observation_ring() {
+        let rings = ObserverRings::for_profile("yuri", 2000);
+        assert_eq!(rings.elevated(5, 1999), 5);
+        assert_eq!(rings.elevated(5, 2000), 5);
+        assert_eq!(rings.elevated(5, 4000), 6);
+        assert_eq!(rings.elevated(0, 4000), 0);
+        assert_eq!(rings.ring(rings.elevated(10, 4000)), 10);
+        assert_eq!(ObserverRings::default().elevated(9, 6000), 9);
+    }
+
+    #[test]
+    fn script_reveals_and_other_profiles_can_exceed_the_classic_observation_table() {
+        let battle = super::super::Battle::new(40, 40, vec![], vec![false; 1600]);
+        let rings = ObserverRings::for_profile("custom", 0);
+        assert_eq!(rings.radius(&battle, 1, Some(13), 0), 13);
+        let mut vision = VisionState::new(40, 40);
+        vision.apply_effect(SightEffect::Reveal {
+            x: 15,
+            y: 15,
+            radius: 13,
+        });
+        assert!(vision.is_explored(28, 15));
+        assert!(!vision.is_explored(29, 15));
     }
 
     #[test]

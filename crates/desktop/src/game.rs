@@ -780,6 +780,10 @@ impl Game {
             "beams": beams,
             "shotBeams": shot_beams,
         });
+        if let Some(BattleResponse::State { descents, support, .. }) = self.state.as_ref() {
+            value["descents"] = serde_json::json!(descents);
+            value["support"] = serde_json::json!(support);
+        }
         value["inspected"] = serde_json::json!(self.input.inspected);
         value["surfaces"] = serde_json::json!(surfaces);
         value["mounts"] = serde_json::json!(mounts);
@@ -1354,7 +1358,7 @@ impl Game {
                 let kind = match &intent {
                     Some(Request::Place {..}) => "place",
                     Some(Request::Move {..}) => "move",
-                    Some(Request::Attack {..}) => "attack",
+                    Some(Request::Attack {..} | Request::AttackTerrain {..}) => "attack",
                     Some(Request::Gather {..}) => "gather",
                     Some(Request::Dock {..}) => "dock",
                     Some(Request::PlantCharge {..}) => "charge",
@@ -1365,6 +1369,7 @@ impl Game {
                     Some(Request::EngineerRepair {..}) => "engineer-repair",
                     Some(Request::RepairTarget {..}) => "repair-target",
                     Some(Request::Board {..}) => "board",
+                    Some(Request::GroupTarget {..}) => "group-target",
                     Some(Request::Garrison {..}) => "garrison",
                     Some(Request::Capture {..}) => "capture",
                     Some(Request::Deploy {..}) => "deploy",
@@ -1406,7 +1411,7 @@ impl Game {
     fn dispatch_at(&mut self, request: Request, input_at: Option<Instant>) {
         let tick = self.tick();
         let stepping = matches!(request, Request::Step { .. });
-        let attacking = matches!(request, Request::Attack { .. } | Request::AttackMove { .. });
+        let attacking = matches!(request, Request::Attack { .. } | Request::AttackTerrain { .. } | Request::AttackMove { .. });
         let placing = matches!(request, Request::Place { .. });
         let supporting = matches!(request, Request::Support { .. });
         // Keep the old target for the current tick. The simulation still
@@ -1424,6 +1429,7 @@ impl Game {
         self.target_lines.on_dispatch(&request, tick);
         let clear_trail_ids = match &request {
             Request::Stop { ids }
+            | Request::GroupTarget { ids, .. }
             | Request::Garrison { ids, .. }
             | Request::EnterFacility { ids, .. }
             | Request::RepairTarget { ids, .. }
@@ -1432,6 +1438,7 @@ impl Game {
             | Request::Board { ids, .. }
             | Request::Guard { ids }
             | Request::Attack { ids, .. }
+            | Request::AttackTerrain { ids, .. }
             | Request::AttackMove { ids, .. } => Some(ids.clone()),
             Request::Demolish { id, .. } | Request::Capture { id, .. } | Request::PlantCharge { id, .. }
             | Request::Infiltrate { id, .. } | Request::EngineerRepair { id, .. } => Some(vec![*id]),
@@ -1569,7 +1576,9 @@ impl Game {
         let (wx, wy) = screen_to_world(cam, x, y);
         match land.pick_surface(wx, wy, session) {
             Some((cx,cy)) if land.in_playable(cx,cy) => {
-                if session.can_gather(&self.input.selected, cx, cy) {
+                if session.can_attack_terrain(&self.input.selected, cx, cy, false) {
+                    Icon::Attack
+                } else if session.can_gather(&self.input.selected, cx, cy) {
                     Icon::Gather
                 } else {
                     Icon::Move

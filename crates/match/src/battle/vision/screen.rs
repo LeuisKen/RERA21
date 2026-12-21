@@ -1,5 +1,5 @@
 //! A continuous screen-space shroud, separate from world-cell targeting.
-use super::{SightSource, VisionState};
+use super::{ExploredPlane, SightSource, VisionState};
 use crate::battle::Battle;
 
 pub(in crate::battle) struct ScreenSight {
@@ -11,6 +11,10 @@ pub(in crate::battle) struct ScreenSight {
 }
 
 impl ScreenSight {
+    pub(in crate::battle) fn height_shift(z: i32) -> i32 {
+        ((i64::from(z) * 15 + 52) / 104 / 30) as i32
+    }
+
     pub(in crate::battle) fn new(w: i32, h: i32, by_height: bool) -> Self {
         Self {
             plane: VisionState::new(w, h),
@@ -29,44 +33,81 @@ impl ScreenSight {
             if !reset && self.painted.get(i) == Some(&(source, z)) {
                 continue;
             }
-            let shift = ((i64::from(z) * 15 + 52) / 104 / 30) as i32;
-            let level = z / 104;
-            let cx = source.x - shift;
-            let cy = source.y - shift;
-            let right = cx + source.footprint_w.max(1) - 1;
-            let bottom = cy + source.footprint_h.max(1) - 1;
-            let r = source.radius.max(0);
-            let grid = battle.terrain_grid().filter(|_| self.by_height);
-            for y in (cy - r).max(0)..=(bottom + r).min(plane.height - 1) {
-                let dy = y - y.clamp(cy, bottom);
-                let reach = row_extent(r, dy.abs());
-                let lo = (cx - reach).max(0);
-                let hi = (right + reach).min(plane.width - 1);
-                if lo > hi {
-                    continue;
-                }
-                let row = (y * plane.width) as usize;
-                if let Some(grid) = grid {
-                    for x in lo..=hi {
-                        let index = row + x as usize;
-                        if plane.explored.get(index) {
-                            continue;
-                        }
-                        // Look one compass step toward the source in ground
-                        // space. The two-cell offset projects a four-level cliff.
-                        let dx = x - x.clamp(cx, right);
-                        let ox = x + shift + 2 - inward(dx, dy);
-                        let oy = y + shift + 2 - inward(dy, dx);
-                        if grid.get(ox, oy).is_some_and(|c| i32::from(c.z) > level + 3) {
-                            continue;
-                        }
-                        changed |= plane.explored.set(index, true);
+            changed |= Self::paint(plane, self.by_height, battle, source, z, None);
+        }
+        self.finish(changed);
+    }
+
+    pub(super) fn paint_counted(&mut self, battle: &Battle, i: usize, overlap: &mut ExploredPlane) {
+        let (source, z) = self.sources[i];
+        Self::paint(
+            &mut self.plane,
+            self.by_height,
+            battle,
+            source,
+            z,
+            Some(overlap),
+        );
+    }
+
+    fn paint(
+        plane: &mut VisionState,
+        by_height: bool,
+        battle: &Battle,
+        source: SightSource,
+        z: i32,
+        mut overlap: Option<&mut ExploredPlane>,
+    ) -> bool {
+        let mut changed = false;
+        let shift = Self::height_shift(z);
+        let level = z / 104;
+        let cx = source.x - shift;
+        let cy = source.y - shift;
+        let right = cx + source.footprint_w.max(1) - 1;
+        let bottom = cy + source.footprint_h.max(1) - 1;
+        let r = source.radius.max(0);
+        let grid = battle.terrain_grid().filter(|_| by_height);
+        for y in (cy - r).max(0)..=(bottom + r).min(plane.height - 1) {
+            let dy = y - y.clamp(cy, bottom);
+            let reach = row_extent(r, dy.abs());
+            let lo = (cx - reach).max(0);
+            let hi = (right + reach).min(plane.width - 1);
+            if lo > hi {
+                continue;
+            }
+            let row = (y * plane.width) as usize;
+            if let Some(grid) = grid {
+                for x in lo..=hi {
+                    let index = row + x as usize;
+                    if overlap.is_none() && plane.explored.get(index) {
+                        continue;
                     }
-                } else {
-                    changed |= plane.explored.or_span(row + lo as usize, row + hi as usize);
+                    // Look one compass step toward the source in ground
+                    // space. The two-cell offset projects a four-level cliff.
+                    let dx = x - x.clamp(cx, right);
+                    let ox = x + shift + 2 - inward(dx, dy);
+                    let oy = y + shift + 2 - inward(dy, dx);
+                    if grid.get(ox, oy).is_some_and(|c| i32::from(c.z) > level + 3) {
+                        continue;
+                    }
+                    if let Some(shared) = overlap.as_deref_mut() {
+                        if plane.explored.get(index) {
+                            shared.set(index, true);
+                        }
+                    }
+                    changed |= plane.explored.set(index, true);
                 }
+            } else if let Some(shared) = overlap.as_deref_mut() {
+                changed |= plane.reveal_counted(row + lo as usize, row + hi as usize, shared);
+            } else {
+                changed |= plane.explored.or_span(row + lo as usize, row + hi as usize);
             }
         }
+        changed
+    }
+
+    pub(super) fn finish(&mut self, changed: bool) {
+        let plane = &mut self.plane;
         if changed {
             plane.bump();
         }
@@ -76,8 +117,8 @@ impl ScreenSight {
 }
 
 // Alternating horizontal runs with the corners cut back to the tip.
-fn row_extent(radius: i32, dy: i32) -> i32 {
-    (radius - dy / 2).min(2 * (radius - dy) + 1)
+pub(super) fn row_extent(radius: i32, dy: i32) -> i32 {
+    (radius - dy / 2).min((radius - dy).saturating_mul(2).saturating_add(1))
 }
 
 fn inward(d: i32, other: i32) -> i32 {

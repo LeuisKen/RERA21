@@ -34,7 +34,6 @@ impl Default for SpyGlobals {
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct InfiltrateTarget {
     pub radar: bool,
-    pub spy_sat: bool,
     pub power: i32,
     pub storage: u32,
     /// 0 none, 1 infantry factory, 2 vehicle factory.
@@ -139,8 +138,6 @@ pub(super) fn parse_infiltrate_target(
     for (k, v) in entries {
         if eq_key(k, "Radar") {
             t.radar = parse_bool(v, false);
-        } else if eq_key(k, "SpySat") {
-            t.spy_sat = parse_bool(v, false);
         } else if eq_key(k, "Power") {
             t.power = parse_i32_floor(v).unwrap_or(0);
         } else if eq_key(k, "Storage") {
@@ -198,7 +195,7 @@ pub(super) fn apply_infiltrated(
     };
 
     // Radar infiltrate: reset victim shroud unless they still own a SpySat.
-    if target.radar && !house_has_spy_sat(battle, meta, targets, victim_side) {
+    if target.radar && !battle.spy_sat_active(victim_side) {
         if !effects.shroud_reset.contains(&victim_side) {
             effects.shroud_reset.push(victim_side);
         }
@@ -232,27 +229,6 @@ pub(super) fn apply_infiltrated(
             .veteran_factory
             .push((spy_side, target.factory_kind));
     }
-}
-
-fn house_has_spy_sat(
-    battle: &Battle,
-    meta: &HashMap<u32, UnitMeta>,
-    targets: &HashMap<String, InfiltrateTarget>,
-    side: u8,
-) -> bool {
-    for u in battle.units() {
-        if u.hp <= 0 || u.side != side || u.kind != KIND_BASE {
-            continue;
-        }
-        let Some(tid) = meta.get(&u.id).and_then(|m| m.type_id.as_deref()) else {
-            continue;
-        };
-        let key = tid.to_ascii_lowercase();
-        if targets.get(&key).is_some_and(|t| t.spy_sat) {
-            return true;
-        }
-    }
-    false
 }
 
 fn steal_amount(

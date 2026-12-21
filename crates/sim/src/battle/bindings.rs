@@ -283,6 +283,11 @@ impl Battle {
     /// Call once the unit is indexed and occupancy / parallel rows are warm.
     /// Rejects zero ids (attacker `0` is reserved for unsourced destroy).
     pub(super) fn register_spawned_unit(&mut self, id: u32) -> bool {
+        self.register_arrival(id, None)
+    }
+
+    /// Boarded passengers already own their report voice at disembarkation.
+    pub(super) fn register_arrival(&mut self, id: u32, report: Option<u16>) -> bool {
         if id == 0 {
             return false;
         }
@@ -301,9 +306,7 @@ impl Battle {
         }
         self.activate_object(ui);
         self.agents[ui].scan = super::targeting::PassiveScan::new(self.tick);
-        if self.campaign {
-            self.agents[ui].report_variant = self.scenario_rng.next_u32() as u16;
-        }
+        self.agents[ui].report_variant = report.unwrap_or_else(|| self.allocate_unit_report());
         // Birth: claim a free sub-cell without covering a stayer.
         if kind == KIND_INFANTRY {
             let _ = self.infantry_claim_at(id, x, y, None);

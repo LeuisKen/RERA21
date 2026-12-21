@@ -292,7 +292,7 @@ impl Battle {
                 None => true,
                 Some(hi) => self.units[hi].hp <= 0 || self.units[hi].side != self.units[i].side,
             };
-            if !orphan {
+            if !orphan || self.is_airlift(self.units[i].id) {
                 continue;
             }
             if self.agents[i].naval.crashable {

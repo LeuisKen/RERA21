@@ -4,6 +4,7 @@ mod debris;
 mod detail;
 mod falling;
 mod impacts;
+mod paradrop;
 mod particles;
 mod rounds;
 mod smudges;
@@ -302,6 +303,7 @@ struct OreTwinkles {
 pub(super) struct Effects {
     ore_twinkles: Option<OreTwinkles>,
     debris: debris::Debris,
+    airborne: paradrop::Airborne,
     falling: Vec<falling::Loss>,
     fall_shadow: OnceCell<super::CachedSprite>,
     bursts: impacts::Bursts,
@@ -391,6 +393,7 @@ impl Art {
         self.effects.ground.retain(keep);
         self.effects.active.retain(keep);
         self.effects.wakes.expire(now);
+        self.effects.airborne.expire(now);
         self.expire_strikes(now);
     }
 

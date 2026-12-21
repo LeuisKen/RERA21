@@ -180,6 +180,7 @@ pub(super) struct Detection {
     sensors: Vec<SensorRow>,
     gaps: Vec<GapRow>,
     radars: Vec<RadarRow>,
+    satellites: Vec<u32>,
     psychics: Vec<PsychicRow>,
     /// Latest psychic lines (per-detector refresh; drained by match HUD).
     psychic_lines: Vec<PsychicLine>,
@@ -209,6 +210,7 @@ impl Default for Detection {
             sensors: Vec::new(),
             gaps: Vec::new(),
             radars: Vec::new(),
+            satellites: Vec::new(),
             psychics: Vec::new(),
             psychic_lines: Vec::new(),
             psychic_aims: Vec::new(),
@@ -478,6 +480,33 @@ impl Battle {
         true
     }
 
+    /// Uplinks and radar are separate capabilities. Keep ids, not owners,
+    /// so a captured site changes its beneficiary on the same simulation step.
+    pub fn configure_spy_sat(&mut self, id: u32, enabled: bool) -> bool {
+        let Some(ui) = self.index_of(id) else { return false };
+        if self.units[ui].kind != KIND_BASE {
+            return false;
+        }
+        let sites = &mut self.detection.satellites;
+        match sites.binary_search(&id) {
+            Ok(i) if !enabled => { sites.remove(i); }
+            Err(i) if enabled => sites.insert(i, id),
+            _ => {}
+        }
+        true
+    }
+
+    /// Low grid power switches off radar, but the satellite still reveals terrain.
+    pub fn spy_sat_active(&self, side: u8) -> bool {
+        self.detection.satellites.iter().any(|&id| {
+            self.index_of(id).is_some_and(|ui| {
+                let unit = &self.units[ui];
+                unit.kind == KIND_BASE && unit.side == side && unit.hp > 0
+                    && !self.building_up(ui) && !self.is_warped(id)
+            })
+        })
+    }
+
     /// Mark a living building as a radar provider (`warped` excludes it).
     pub fn configure_radar(&mut self, id: u32, is_radar: bool, warped: bool) -> bool {
         let Some(ui) = self.index_of(id) else {
@@ -577,6 +606,9 @@ impl Battle {
 
     /// Drop detection rows for a culled / reused id (not ability cloak/disguise).
     pub fn detection_forget(&mut self, id: u32) {
+        if let Ok(i) = self.detection.satellites.binary_search(&id) {
+            self.detection.satellites.remove(i);
+        }
         if let Ok(i) = self.detection.sensors.binary_search_by_key(&id, |r| r.id) {
             self.unstamp_sensor_at(i);
             self.detection.sensors.remove(i);
@@ -658,6 +690,35 @@ impl Battle {
         false
     }
 
+    /// Object activation order for a complete shroud rebuild. The indexed
+    /// roster is sorted by id, independent of the scenario's placement order.
+    pub fn sight_visit_order(&self, ui: usize) -> u64 {
+        match self.agents[ui].activation {
+            0 => u64::from(self.units[ui].id),
+            serial => serial,
+        }
+    }
+
+    /// Ready emitters in stable id order. Callers can fold house power
+    /// without scanning every building on maps with no gap generators.
+    pub fn gap_sites(&self) -> impl Iterator<Item = (usize, u16)> + '_ {
+        self.detection.gaps.iter().filter_map(|g| {
+            let ui = self.index_of(g.id)?;
+            self.gap_ready(ui).then_some((ui, g.radius))
+        })
+    }
+
+    /// Online fields, retaining the unit index for the terrain height projection.
+    pub fn active_gap_sites(&self) -> impl Iterator<Item = (usize, u16)> + '_ {
+        self.gap_sites().filter(|&(ui, _)| self.detector_powered(ui, true))
+    }
+
+    fn gap_ready(&self, ui: usize) -> bool {
+        let unit = &self.units[ui];
+        unit.hp > 0 && unit.kind == KIND_BASE && !self.building_up(ui)
+            && !self.is_warped(unit.id)
+    }
+
     /// Living powered gap disks for one owner.
     /// Tuple: `(id, x, y, radius, spy_sat)` — plain so match needs no re-export.
     pub fn list_gap_disks(&self, owner: u8) -> Vec<(u32, i32, i32, u16, bool)> {
@@ -666,7 +727,7 @@ impl Battle {
             let Some(ui) = self.index_of(gap.id) else {
                 continue;
             };
-            if self.units[ui].hp <= 0 || self.units[ui].side != owner {
+            if !self.gap_ready(ui) || self.units[ui].side != owner {
                 continue;
             }
             if !self.detector_powered(ui, true) {
@@ -690,7 +751,7 @@ impl Battle {
             let Some(ui) = self.index_of(gap.id) else {
                 continue;
             };
-            if self.units[ui].hp <= 0 || !self.detector_powered(ui, true) {
+            if !self.gap_ready(ui) || !self.detector_powered(ui, true) {
                 continue;
             }
             out.push((
@@ -850,7 +911,7 @@ impl Battle {
             let Some(ui) = self.index_of(gap.id) else {
                 continue;
             };
-            if self.units[ui].hp <= 0 || self.units[ui].side != owner {
+            if !self.gap_ready(ui) || self.units[ui].side != owner {
                 continue;
             }
             if !self.detector_powered(ui, true) {
@@ -881,6 +942,15 @@ impl Battle {
                         && self.detector_powered(ui, true)
                 })
         })
+    }
+
+    /// Re-applying a terrain disguise does not detach an existing live target.
+    pub(super) fn tracked_target_visible(&self, attacker: usize, target: usize) -> bool {
+        if self.abilities.rows.get(target).is_some_and(|r| r.disguise.has_terrain()) {
+            return !self.is_cloaked(self.units[target].id)
+                || self.cloak_detected_by(self.units[attacker].side, target);
+        }
+        self.auto_target_visible(attacker, target)
     }
 
     /// Auto-acquire / retaliation visibility gate (cloak + disguise).
@@ -1256,7 +1326,8 @@ impl Battle {
             let Some(ui) = self.index_of(id) else {
                 continue;
             };
-            if self.units[ui].hp <= 0 {
+            if !self.gap_ready(ui) {
+                self.detection.gaps[i].refresh = 0;
                 continue;
             }
             if self.detection.gaps[i].refresh > 0 {
@@ -1848,6 +1919,35 @@ mod tests {
         b.tick_detection();
         assert!(b.disguise_detected_by(4, 2));
         assert!(b.disguise_detected_by(SIDE_PLAYER, 2), "ally shares pierce");
+    }
+
+    #[test]
+    fn satellite_tracks_live_ownership_without_granting_the_house_radar() {
+        let mut b = Battle::new(
+            8,
+            2,
+            vec![
+                u(1, SIDE_PLAYER, KIND_BASE, 0, 0),
+                u(2, SIDE_PLAYER, KIND_BASE, 2, 0),
+                u(3, SIDE_ENEMY, KIND_INFANTRY, 7, 0),
+            ],
+            open(8, 2),
+        );
+        b.set_campaign(true);
+        assert!(!b.configure_spy_sat(3, true));
+        assert!(b.configure_spy_sat(2, true));
+        assert!(b.configure_spy_sat(1, true));
+        assert!(b.configure_spy_sat(1, true));
+        assert!(b.detection_set_power(SIDE_PLAYER, false));
+        assert!(b.spy_sat_active(SIDE_PLAYER));
+        assert!(!b.radar_enabled(SIDE_PLAYER));
+        assert_eq!(b.scenario_transfer(&[1], SIDE_ENEMY), vec![1]);
+        assert!(b.spy_sat_active(SIDE_ENEMY));
+        assert!(b.spy_sat_active(SIDE_PLAYER));
+        assert!(b.begin_buildup(2, 3));
+        assert!(!b.spy_sat_active(SIDE_PLAYER));
+        assert!(b.configure_spy_sat(1, false));
+        assert!(!b.spy_sat_active(SIDE_ENEMY));
     }
 
     #[test]

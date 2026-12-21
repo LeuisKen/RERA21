@@ -540,6 +540,7 @@ impl SessionAbilities {
             radar_invisible: profile.radar_invisible,
             organic: profile.organic,
             explodes: profile.explodes,
+            no_retaliation: !profile.can_retaliate,
             fearless: profile.fearless,
             crusher: profile.crusher || profile.omni_crusher,
             c4: profile.elite & veteran_bit::C4 != 0 || profile.veteran & veteran_bit::C4 != 0,
@@ -635,6 +636,9 @@ impl SessionAbilities {
     fn apply_combat_damage(&self, battle: &mut Battle, rules: &Rules) {
         let c = &rules.general.combat;
         battle.set_combat_damage(CombatDamage {
+            player_scatter: c.player_scatter,
+            guard_scatter: c.guard_scatter,
+            guard_retaliate: c.guard_retaliate,
             ivan_timed_delay: c.ivan_timed_delay,
             ivan_damage: c.ivan_damage,
             drain_money_frame_delay: c.drain_money_frame_delay,
@@ -767,7 +771,8 @@ fn globals_from_general(g: &General, rules: &Rules) -> AbilityGlobals {
         .unwrap_or(u16::MAX);
     ag.condition_yellow_1000 = 500;
     ag.condition_red_1000 = 250;
-    ag.disguise_blink_ticks = 0;
+    ag.disguise_blink_ticks = g.infantry_blink_ticks;
+    ag.mirage_len = g.mirage_disguises.len() as u32;
     ag.crew = CrewTables {
         allied_divisor: g.crew.allied_survivor_divisor,
         soviet_divisor: g.crew.soviet_survivor_divisor,

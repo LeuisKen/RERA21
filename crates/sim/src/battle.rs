@@ -24,11 +24,14 @@ mod flow;
 mod formation;
 mod foot_move;
 mod garrison;
+mod group;
+pub use group::MemberAction;
 mod gattling;
 mod bridge_path;
 mod ground_path;
 mod idle;
 mod infantry_scatter;
+mod damage_response;
 mod ingress;
 #[cfg(test)]
 mod movement;
@@ -87,7 +90,7 @@ pub use field::{
 pub use garrison::Quarters;
 pub use gattling::{SpinProfile, SpinStage};
 pub use jumpjet::{InfantryFall, JumpjetProfile};
-pub use airfield::{AirfieldSlot, FixedWingProfile};
+pub use airfield::{AirfieldSlot, AirliftStage, FixedWingProfile};
 pub use motion::loco::{
     ChronoRules, CrushProfile, CrushTarget, HoverRules, LocoStep, LocomotorKind, MoveZone,
     FLAG_BALLOON, FLAG_CRUSHER, FLAG_CRUSH_WALLS, FLAG_LANDABLE, FLAG_OMNI_CRUSHER, FLAG_ON_BRIDGE,
@@ -491,6 +494,9 @@ struct Agent {
     cooldown: u16,
     move_cooldown: u16,
     retaliate: bool,
+    /// Permission for the current explicit attack only. A neutral site never
+    /// becomes eligible for autonomous fire or diplomacy changes.
+    neutral_fire: bool,
     /// Optional real weapon / armor profile. `None` keeps kind defaults.
     spec: Option<UnitSpec>,
     /// Primary / secondary ballistics. Reset when [`Battle::configure`] rebinds weapons.
@@ -585,6 +591,7 @@ fn idle_agent() -> Agent {
         cooldown: 0,
         move_cooldown: 0,
         retaliate: false,
+        neutral_fire: false,
         spec: None,
         ballistics: [Ballistics::default(); 2],
         mobility: MOBILITY_LAND,
@@ -933,9 +940,9 @@ impl Battle {
     fn reveal_wounds_since(&mut self, start: usize) {
         let n = self.combat_wounds().len();
         for i in start..n {
-            let vid = self.combat_wounds()[i].0;
-            if vid != 0 {
-                self.abilities_on_damage_id(vid);
+            let (vid, _, _, _, _, damage) = self.combat_wounds()[i];
+            if vid != 0 && let Some(ui) = self.index_of(vid) {
+                self.abilities_on_wound(ui, damage);
             }
         }
     }
@@ -1180,11 +1187,21 @@ impl Battle {
         }
     }
 
+    /// An airborne passenger enters the active order at release, before
+    /// there is a ground unit row to hold its visit serial. Synchronous
+    /// sessions without a visit pass use zero throughout.
+    pub fn reserve_object_visit(&mut self) -> u64 {
+        let serial = self.order_bank.next_activation;
+        if serial != 0 {
+            self.order_bank.next_activation += 1;
+        }
+        serial
+    }
+
     fn activate_object(&mut self, i: usize) {
-        let serial = &mut self.order_bank.next_activation;
-        if *serial != 0 {
-            self.agents[i].activation = *serial;
-            *serial += 1;
+        let serial = self.reserve_object_visit();
+        if serial != 0 {
+            self.agents[i].activation = serial;
         }
     }
 
@@ -1481,6 +1498,7 @@ impl Battle {
         }
         let agent = &mut self.agents[i];
         agent.order = Order::Attack { target };
+        agent.neutral_fire = false;
         agent.firing_goal = None;
         agent.retaliate = false;
         agent.path_outside = false;
@@ -2112,7 +2130,9 @@ impl Battle {
                         }
                     } else {
                         // Mind-control / team flip: drop chase when the target is no longer hostile.
-                        if !self.hostile(self.units[ui].side, self.units[ti].side) {
+                        if !self.hostile(self.units[ui].side, self.units[ti].side)
+                            && !self.directed_structure_fire(ui, ti)
+                        {
                             self.agents[ui].order = Order::Idle;
                             continue;
                         }
@@ -2436,13 +2456,9 @@ impl Battle {
                 }
                 continue;
             }
-            // Neutrals are never valid fire targets (non-C4 / non-pair orders).
-            if self.units[ti].side == SIDE_NEUTRAL {
-                self.agents[ui].order = Order::Idle;
-                continue;
-            }
-            // Same side / allies blocked unless berserk or AttackFriendlies.
-            if !self.combat_may_target(ui, ti) {
+            // Explicit orders against a neutral structure do not make its
+            // owner a combatant. Stop as soon as the building joins our side.
+            if !self.combat_may_target(ui, ti) && !self.directed_structure_fire(ui, ti) {
                 self.agents[ui].order = Order::Idle;
                 continue;
             }

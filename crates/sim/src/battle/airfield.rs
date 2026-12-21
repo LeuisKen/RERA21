@@ -3,6 +3,7 @@
 use super::{Battle, KIND_BASE, MOBILITY_FLY, Order, turret};
 use alloc::{collections::BTreeMap, vec::Vec};
 
+mod airlift;
 pub(super) mod steering;
 use steering::{Heading, Thrust, bearing, displacement};
 
@@ -68,10 +69,19 @@ struct Airport {
     slots: Vec<Berth>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AirliftStage {
+    Inbound,
+    Releasing,
+    Handoff,
+    Departing,
+}
+
 #[derive(Clone, Copy, Default, Debug, Eq, PartialEq)]
 enum Leg {
     #[default]
     Parked,
+    Airlift(AirliftStage),
     Outbound,
     Approach {
         remaining: u32,
@@ -603,6 +613,12 @@ impl Battle {
         let Some(craft) = self.airfield.aircraft.get(&unit.id) else {
             return false;
         };
+        if let Leg::Airlift(stage) = craft.state.leg {
+            if self.agents[i].naval.crash_left == 0 {
+                self.advance_airlift(i, stage);
+            }
+            return true;
+        }
         let (rule, mut f) = (craft.rule, craft.state);
         f.previous_yaw = f.mount.yaw();
         let px = unit.x * CELL + i32::from(f.offset.0);

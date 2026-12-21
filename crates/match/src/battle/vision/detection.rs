@@ -187,7 +187,8 @@ pub fn sim_unit_visible_to_player(
         Err(_) => return false,
     };
     let cloak_detected = !cloaked || battle.cloak_detected_by(viewer, target_ui);
-    let disguise_detected = !disguised || battle.disguise_detected_by(viewer, unit_id);
+    let disguise_detected = !disguised || battle.disguise_detected_by(viewer, unit_id)
+        || battle.terrain_disguise(unit_id).is_some_and(|d| d.flash_until > battle.tick_count());
     unit_combat_visible(
         true,
         cloaked,
@@ -247,9 +248,8 @@ pub fn apply_friendly_gap_darken(
 
 /// Apply drained gap *refresh* pulses onto a multi-faction bank.
 ///
-/// Matches `GapGeneratorTrait.update` (not spawn darken):
-/// - Powered → unreveal disk on every non-allied layer.
-/// - Unpowered + spy-sat → re-reveal that disk for hostiles.
+/// Only a powered field obscures hostile layers. Restoring satellite view
+/// depends on the viewer's uplink and overlapping fields, never the emitter's.
 /// Friendly darken stays on spawn/despawn via [`apply_friendly_gap_darken`].
 ///
 /// Reuses [`VisionBank`]'s sides scratch — no per-call side-id allocation.
@@ -261,7 +261,7 @@ pub fn apply_gap_pulses(
     let mut sides = bank.take_sides_scratch();
     bank.sides_into(&mut sides);
     let mut changed = false;
-    for &(owner, _id, x, y, radius_u, powered, spy_sat) in pulses {
+    for &(owner, _id, x, y, radius_u, powered, _) in pulses {
         let radius = i32::from(radius_u);
         for &side in sides.iter() {
             if side == owner || battle.allied(side, owner) {
@@ -270,22 +270,8 @@ pub fn apply_gap_pulses(
             let Some(vision) = bank.get_mut(side) else {
                 continue;
             };
-            if powered {
-                if vision.hide_disk(x, y, radius) {
-                    changed = true;
-                }
-            } else if spy_sat {
-                let before = vision.revision();
-                vision.refresh_from(&[super::SightSource {
-                    x,
-                    y,
-                    radius,
-                    footprint_w: 1,
-                    footprint_h: 1,
-                }]);
-                if vision.revision() != before {
-                    changed = true;
-                }
+            if powered && vision.hide_disk(x, y, radius) {
+                changed = true;
             }
         }
     }

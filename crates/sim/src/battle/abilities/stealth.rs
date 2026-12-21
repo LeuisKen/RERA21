@@ -115,11 +115,13 @@ pub struct DisguiseState {
     pub active: bool,
     pub kind: DisguiseKind,
     /// Packed disguise type index (match resolves name → index). 0 = unset.
-    pub as_type: u16,
+    pub as_type: u32,
     /// House side used for default infantry disguise (0=GDI, 1=Nod, 4=Third).
     pub house_side: u8,
-    /// Blink / reveal cooldown (InfantryBlinkDisguiseTime ticks).
-    pub cooldown: u16,
+    /// Absolute deadlines keep weapon appearance independent of logical acquisition.
+    pub acquired_at: u32,
+    pub blocked_until: u32,
+    pub flash_until: u32,
     pub blink_ticks: u16,
 }
 
@@ -146,7 +148,9 @@ impl DisguiseState {
         self.active = false;
         self.kind = DisguiseKind::None;
         self.as_type = 0;
-        self.cooldown = 0;
+        self.acquired_at = 0;
+        self.blocked_until = 0;
+        self.flash_until = 0;
     }
 
     pub fn is_disguised(self) -> bool {
@@ -157,10 +161,9 @@ impl DisguiseState {
         self.active && self.kind == DisguiseKind::Terrain
     }
 
-    /// Reveal and start blink cooldown. Returns true if was active.
+    /// Motion clears the disguise without arming an infantry or damage timer.
     pub fn reveal(&mut self) -> bool {
         let was = self.active;
-        self.cooldown = self.blink_ticks;
         self.active = false;
         // Keep `as_type` / kind for perma re-apply; mirage clears type.
         if self.kind == DisguiseKind::Terrain {
@@ -172,18 +175,18 @@ impl DisguiseState {
 
     /// Apply an infantry disguise (spy / perma default).
     pub fn disguise_infantry(&mut self, type_index: u16) {
-        self.as_type = type_index;
+        self.as_type = u32::from(type_index);
         self.kind = DisguiseKind::Infantry;
         self.active = true;
-        self.cooldown = 0;
+        self.blocked_until = 0;
     }
 
-    /// Apply a mirage terrain disguise.
-    pub fn disguise_terrain(&mut self, type_index: u16) {
+    pub fn acquire_terrain(&mut self, type_index: u32, now: u32) {
         self.as_type = type_index;
+        self.acquired_at = now;
         self.kind = DisguiseKind::Terrain;
         self.active = true;
-        self.cooldown = 0;
+        self.blocked_until = 0;
     }
 
     /// Spawn hook: perma infantry gets default house disguise when type known.
@@ -194,37 +197,6 @@ impl DisguiseState {
         self.disguise_infantry(default_type);
     }
 
-    /// Tick: moving / firing reveals; idle + when_still recloaks as mirage.
-    /// `mirage_type` is a pre-rolled terrain type index (0 = skip engage).
-    pub fn tick(&mut self, idle: bool, just_fired: bool, mirage_type: u16) -> DisguisePulse {
-        if !self.can_disguise || self.perma {
-            return DisguisePulse::None;
-        }
-        if just_fired || !idle {
-            return if self.reveal() {
-                DisguisePulse::Revealed
-            } else {
-                DisguisePulse::None
-            };
-        }
-        if self.cooldown > 0 {
-            self.cooldown = self.cooldown.saturating_sub(1);
-            return DisguisePulse::None;
-        }
-        if !self.active && self.when_still && mirage_type != 0 {
-            self.disguise_terrain(mirage_type);
-            return DisguisePulse::Engaged;
-        }
-        DisguisePulse::None
-    }
-}
-
-/// Disguise change observed this tick.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum DisguisePulse {
-    None,
-    Engaged,
-    Revealed,
 }
 
 /// Sensor / detect-disguise probe result.
@@ -327,13 +299,14 @@ mod tests {
     fn mirage_reveals_on_move_and_recloaks_when_still() {
         let mut d = DisguiseState::default();
         d.bind(true, true, false, 2, 0);
-        assert_eq!(d.tick(true, false, 7), DisguisePulse::Engaged);
+        d.acquire_terrain(7, 15);
         assert!(d.has_terrain());
-        assert_eq!(d.tick(false, false, 0), DisguisePulse::Revealed);
+        assert!(d.reveal());
         assert!(!d.active);
-        assert_eq!(d.tick(true, false, 7), DisguisePulse::None); // blink cooldown
-        assert_eq!(d.tick(true, false, 7), DisguisePulse::None);
-        assert_eq!(d.tick(true, false, 7), DisguisePulse::Engaged);
+        assert_eq!(d.blocked_until, 0);
+        d.acquire_terrain(4, 16);
+        assert_eq!(d.as_type, 4);
+        assert_eq!(d.acquired_at, 16);
         assert!(stealth_combat_visible(false, false, true, false) == false);
         assert!(stealth_combat_visible(false, false, true, true));
     }

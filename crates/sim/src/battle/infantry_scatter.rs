@@ -8,7 +8,7 @@ pub(super) fn scatter_octant(yaw: u16) -> usize {
     usize::from((circle - yaw % circle + step / 2) / step) % 8
 }
 
-fn scatter_delta(start: usize, offset: usize) -> (i32, i32) {
+pub(super) fn scatter_delta(start: usize, offset: usize) -> (i32, i32) {
     const STEPS: [(i32, i32); 8] = [
         (0, -1), (1, -1), (1, 0), (1, 1),
         (0, 1), (-1, 1), (-1, 0), (-1, -1),

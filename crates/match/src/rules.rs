@@ -818,7 +818,7 @@ pub struct Techno {
     pub tick_tank: bool,
     /// Returnable explicit value, else General.ReturnStructures (default false).
     pub returnable: bool,
-    /// NeedsEngineer=yes (also forces Sight=6 while parsing).
+    /// Requires an engineer to take control. Sight is configured independently.
     pub needs_engineer: bool,
     /// Wall=yes.
     pub wall: bool,
@@ -1016,11 +1016,7 @@ fn parse_techno(lookup: &SectionIndex<'_>, id: String, kind: u8, from_aircraft: 
     let sight_raw = parse_number(lookup.value(section, "Sight").unwrap_or(""))
         .map(|n| n.trunc() as i64)
         .unwrap_or(1);
-    let sight = if needs_engineer {
-        6
-    } else {
-        sight_raw.clamp(0, i64::from(u16::MAX)) as u16
-    };
+    let sight = sight_raw.clamp(0, i64::from(u16::MAX)) as u16;
     let cost = parse_u32_clamped(lookup.value(section, "Cost").unwrap_or("")).unwrap_or(0);
     let power = parse_i32_floor(lookup.value(section, "Power").unwrap_or("")).unwrap_or(0);
     let image_raw = lookup.value(section, "Image").unwrap_or("").trim();
@@ -3464,7 +3460,7 @@ mod tests {
         assert_eq!(primary.ballistics.launch_ticks, 0);
 
         let eng = rules.get("ENGINEER").unwrap();
-        assert_eq!(eng.sight, 6);
+        assert_eq!(eng.sight, 99);
         assert!(eng.primary.is_none());
         // NeedsEngineer ≠ Engineer; no special flags without explicit keys.
         assert!(!eng.special.engineer);
@@ -6779,7 +6775,7 @@ mod tests {
 
         let need = rules.get("NEED").unwrap();
         assert!(need.needs_engineer);
-        assert_eq!(need.sight, 6);
+        assert_eq!(need.sight, 2);
         assert!(!need.wall);
 
         assert!(rules.get("TICK").unwrap().tick_tank);

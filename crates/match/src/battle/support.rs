@@ -13,7 +13,7 @@ use rera21_sim::battle::{Battle, KIND_BASE, SIDE_ALLY, SIDE_ENEMY, SIDE_PLAYER};
 use serde::Serialize;
 
 use self::chrono::{ChronoEffect, ChronoGlobals};
-use self::flights::{CargoGroup, Flights};
+use self::flights::Flights;
 use self::powers::{PowerGlobals, PowerKind, Powers};
 use self::strikes::{
     ForceShieldEffect, GeneticEffect, IronCurtainEffect, NukeEffect, PsychicDominatorEffect,
@@ -113,10 +113,8 @@ pub(crate) struct Support {
     gifts: BTreeMap<(u8, usize), bool>,
     /// Lowercased building type → catalog indices from SuperWeapon / SuperWeapon2.
     building_grants: HashMap<String, Vec<usize>>,
-    /// Counted infantry groups for `Type=ParaDrop` (faction squad).
-    squad_faction: Vec<CargoGroup>,
-    /// Counted infantry groups for `Type=AmerParaDrop`.
-    squad_amer: Vec<CargoGroup>,
+    /// A captured airfield supplies the squad of its current owner.
+    squad_faction: HashMap<u8, u8>,
     /// Owned charges keyed by `(side, catalog_index)` (BTree → stable order).
     owned: BTreeMap<(u8, usize), Charge>,
     flights: Flights,
@@ -143,6 +141,39 @@ pub(crate) struct Support {
 }
 
 impl Support {
+    pub(super) fn configure_airspace(&mut self, req: &super::StartRequest, rules: Option<&Rules>) {
+        self.flights.configure(req);
+        let Some(rules) = rules else { return };
+        let faction = |country: &str| {
+            let side = rules.country(country)?.side;
+            (0..=2).find(|&i| crate::rules::faction_side(i) == Some(side))
+        };
+        if let Some(f) = req.player_country.as_deref().and_then(faction) {
+            self.squad_faction.insert(SIDE_PLAYER, f);
+        }
+        for (side, country) in &req.skirmish_countries {
+            if let Some(f) = faction(country) {
+                self.squad_faction.insert(*side, f);
+            }
+        }
+        if let Some(map) = req.scenario.as_ref() {
+            let mut seen = HashSet::new();
+            for u in &req.units {
+                if !seen.insert(u.side) {
+                    continue;
+                }
+                let Some(owner) = req.owners.get(&u.id.to_string()) else {
+                    seen.remove(&u.side);
+                    continue;
+                };
+                let country = super::section_entry(map, owner, "Country").unwrap_or(owner);
+                if let Some(f) = faction(country) {
+                    self.squad_faction.insert(u.side, f);
+                }
+            }
+        }
+    }
+
     pub(super) fn sky_overlay(&self) -> SkyOverlay {
         self.powers.sky_overlay()
     }
@@ -168,8 +199,7 @@ impl Support {
         support.ingest_buildings(&index);
         support.ingest_flags(&index);
         support.ingest_globals(&index);
-        support.squad_faction = expand_faction_squad(&index, faction);
-        support.squad_amer = expand_named_squad(&index, "AmerParaDropInf", "AmerParaDropNum");
+        support.squad_faction.insert(SIDE_PLAYER, faction);
         support.powers.seed_rng(0xC1_50_E5_u32);
         support
     }
@@ -351,7 +381,19 @@ impl Support {
         }
     }
 
-    /// Advance charge when the timer is running, then drive flights + effects.
+    /// Passenger releases and departure visits are unit missions. They precede
+    /// house decisions, while grants and power effects remain after the AI.
+    pub(super) fn visit_transports(
+        &mut self,
+        battle: &mut Battle,
+        rules: &Rules,
+        meta: &mut HashMap<u32, UnitMeta>,
+        next_id: &mut u32,
+    ) {
+        self.flights.tick(battle, rules, meta, next_id);
+    }
+
+    /// Advance charge when the timer is running, then drive effects.
     /// Power-held charges stay paused for HUD, but action 129 can restart the timer.
     pub(super) fn tick(
         &mut self,
@@ -371,7 +413,6 @@ impl Support {
                 charge.ready = true;
             }
         }
-        self.flights.tick(battle, rules, meta, next_id);
         self.powers.tick(
             battle,
             rules,
@@ -570,7 +611,7 @@ impl Support {
         }
 
         let launched = if kind.is_paradrop() {
-            self.launch_paradrop(side, idx, x, y, battle, rules, meta, next_id)
+            self.launch_paradrop(side, idx, x, y, battle, rules, meta, next_id, false)
         } else {
             self.launch_effect(side, idx, kind, x, y, battle, rules, meta, next_id)
         };
@@ -618,7 +659,7 @@ impl Support {
             return true;
         }
         if kind.is_paradrop() {
-            return self.launch_paradrop(side, idx, x, y, battle, rules, meta, next_id);
+            return self.launch_paradrop(side, idx, x, y, battle, rules, meta, next_id, true);
         }
         if kind == PowerKind::PsychicDominator && self.powers.dominator_busy() {
             return false;
@@ -669,14 +710,24 @@ impl Support {
         rules: &Rules,
         meta: &mut HashMap<u32, UnitMeta>,
         next_id: &mut u32,
+        forced: bool,
     ) -> bool {
-        let amer = self.catalog[idx].kind == PowerKind::AmerParaDrop;
-        let infantry = if amer { &self.squad_amer } else { &self.squad_faction };
-        let Some(host) = grant_host(battle, meta, &self.building_grants, idx, side) else {
+        let host = grant_host(battle, meta, &self.building_grants, idx, side);
+        if host.is_none() && !forced && !self.gifts.contains_key(&(side, idx)) {
             return false;
+        }
+        let para = &rules.general.paradrop;
+        let infantry = if self.catalog[idx].kind == PowerKind::AmerParaDrop {
+            &para.amer[..]
+        } else {
+            let Some(&faction) = self.squad_faction.get(&side)
+                .or_else(|| self.squad_faction.get(&SIDE_PLAYER)) else {
+                return false;
+            };
+            para.squad_for_faction(faction)
         };
         self.flights
-            .launch(host, (x, y), infantry, battle, rules, meta, next_id)
+            .launch_for(side, host, (x, y), infantry, battle, rules, meta, next_id)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -847,9 +898,14 @@ impl Support {
         }
     }
 
+    pub(super) fn released_at(&self, tick: u32) -> impl Iterator<Item = (&DescentView, u64)> {
+        self.flights.released_at(tick)
+    }
+
     /// Active player descents; `None` when empty (caller omits JSON field).
-    pub(super) fn descents(&self) -> Option<Box<[DescentView]>> {
-        self.flights.descents()
+    pub(super) fn descents(&self, battle: &Battle, vision: Option<&super::VisionState>) -> Option<Box<[DescentView]>> {
+        self.flights.descents(|d| super::sight_contributor(battle, d.side)
+            || vision.is_none_or(|v| v.is_explored(d.x, d.y)))
     }
 
     fn ingest_weapons(&mut self, index: &HashMap<String, &[(String, String)]>) {
@@ -1253,40 +1309,6 @@ fn entry_value<'a>(entries: &'a [(String, String)], key: &str) -> Option<&'a str
         .map(|(_, v)| v.as_str())
 }
 
-fn expand_faction_squad(index: &HashMap<String, &[(String, String)]>, faction: u8) -> Vec<CargoGroup> {
-    match faction {
-        0 => expand_named_squad(index, "AllyParaDropInf", "AllyParaDropNum"),
-        1 => expand_named_squad(index, "SovParaDropInf", "SovParaDropNum"),
-        2 => expand_named_squad(index, "YuriParaDropInf", "YuriParaDropNum"),
-        _ => Vec::new(),
-    }
-}
-
-fn expand_named_squad(
-    index: &HashMap<String, &[(String, String)]>,
-    inf_key: &str,
-    num_key: &str,
-) -> Vec<CargoGroup> {
-    let Some(general) = index.get("general") else {
-        return Vec::new();
-    };
-    let infs = split_csv(entry_value(general, inf_key).unwrap_or(""));
-    let nums = split_csv(entry_value(general, num_key).unwrap_or(""));
-    let mut out = Vec::new();
-    for (inf, num_raw) in infs.iter().zip(nums.iter()) {
-        let n = match parse_i32_floor(num_raw) {
-            Some(v) if v > 0 => v as u32,
-            _ => continue,
-        };
-        let id = clamp_name(inf);
-        if id.is_empty() {
-            continue;
-        }
-        out.push(CargoGroup { type_id: id, remaining: n });
-    }
-    out
-}
-
 fn split_csv(raw: &str) -> Vec<String> {
     let trimmed = raw.trim().trim_end_matches(',');
     let mut out = Vec::new();
@@ -1421,6 +1443,56 @@ mod tests {
     }
 
     #[test]
+    fn paradrop_uses_the_grantees_country_and_does_not_fire_after_pad_loss() {
+        let mut sections = para_sections("0", "no");
+        sections.insert("Countries".into(), vec![("0".into(), "Home".into()), ("1".into(), "Away".into())]);
+        sections.insert("Home".into(), vec![("Side".into(), "GDI".into())]);
+        sections.insert("Away".into(), vec![("Side".into(), "Nod".into())]);
+        sections.insert("AircraftTypes".into(), vec![("0".into(), "PDPLANE".into())]);
+        sections.insert("PDPLANE".into(), vec![("Strength".into(), "200".into()), ("Speed".into(), "12".into())]);
+        let rules = Rules::new(&sections);
+        let mut support = Support::new(Some(&sections), 0);
+        let req = super::super::StartRequest {
+            skirmish_countries: vec![(SIDE_PLAYER, "Home".into()), (SIDE_ENEMY, "Away".into())],
+            ..Default::default()
+        };
+        support.configure_airspace(&req, Some(&rules));
+        assert_eq!(support.squad_faction[&SIDE_PLAYER], 0);
+        assert_eq!(support.squad_faction[&SIDE_ENEMY], 1);
+        let mut b = open_battle(vec![player_pad(1), foe(2)]);
+        let mut meta = HashMap::new();
+        insert_meta(&mut meta, 1, "GAPAD");
+        let mut next_id = 10;
+        support.sync(&b, &meta, true);
+        support.tick(&mut b, &rules, &mut meta, &mut next_id);
+        assert!(support.view().unwrap()[0].ready);
+        meta.clear();
+        assert!(!support.activate("ParaDrop", 5, 5, &mut b, &rules, &mut meta, &mut next_id));
+        assert!(support.view().unwrap()[0].ready);
+        assert!(support.gift_by_index(SIDE_ENEMY, 0, true));
+        support.sync(&b, &meta, true);
+        assert!(support.activate_for(SIDE_ENEMY, "ParaDrop", 5, 5, &mut b, &rules, &mut meta, &mut next_id));
+        assert!(!support.activate_for(SIDE_ENEMY, "ParaDrop", 5, 5, &mut b, &rules, &mut meta, &mut next_id));
+        assert_eq!(next_id, 11);
+    }
+
+    #[test]
+    fn zero_sight_contributes_no_explored_cells_and_keeps_the_body() {
+        let mut session = super::super::BattleSession::new();
+        session.battle = Some(open_battle(vec![player_pad(1), foe(2)]));
+        session.vision = Some(super::super::VisionState::new(12, 12));
+        insert_meta(&mut session.unit_meta, 1, "GAPAD");
+        session.unit_meta.get_mut(&1).unwrap().sight = Some(0);
+        session.refresh_session_vision();
+        assert!(session.sight_scratch.is_empty());
+        let b = session.battle.as_ref().unwrap();
+        assert!(super::super::unit_visible(&b.units()[0], session.vision.as_ref(), b));
+        session.unit_meta.get_mut(&1).unwrap().sight = Some(1);
+        session.refresh_session_vision();
+        assert_eq!(session.sight_scratch.len(), 1);
+    }
+
+    #[test]
     fn high_index_support_and_large_squad_keep_rule_identity() {
         let mut sections = para_sections("1", "no");
         for i in 1..=129 {
@@ -1437,9 +1509,11 @@ mod tests {
         let mut meta = HashMap::new();
         insert_meta(&mut meta, 1, "GAPAD");
         let mut support = Support::new(Some(&sections), 0);
-        assert_eq!(support.squad_faction.len(), 2);
-        assert_eq!(support.squad_faction[0].remaining, 10_000_000);
-        assert_eq!(support.squad_faction[1].remaining, 2);
+        let rules = Rules::new(&sections);
+        let squad = rules.general.paradrop.squad_for_faction(support.squad_faction[&SIDE_PLAYER]);
+        assert_eq!(squad.len(), 2);
+        assert_eq!(squad[0].count, 10_000_000);
+        assert_eq!(squad[1].count, 2);
         assert!(support.gift_by_index(SIDE_PLAYER, 100, true));
         for _ in 0..2 {
             support.sync(&battle, &meta, true);

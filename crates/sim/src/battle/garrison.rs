@@ -7,13 +7,8 @@
 //! [`Battle::garrison_display_cell`] exposes the shelter interior for UI order lines.
 //! Reuses engineer footprint BFS and transport cargo; no transport-internal access.
 //!
-//! Normal unload walks a shared door ([`door`]) and paces exits on the logical clock;
-//! non-last occupants clear the door for the next rider. Bound movers
-//! (`motion.scale > 0`) land on the shared door and walk the outward cell on the
-//! real move clock; unbound snap off in the same beat. The last stays on the
-//! perimeter (restore owner / re-garrison adjacency). Blocked doors wait — no
-//! alternate dump. Urgent dump (ConditionRed / destroy-style) keeps the instant
-//! perimeter + scatter path.
+//! Normal unload reserves walkable infantry slots around a shared threshold.
+//! All available occupants start a stride together. Urgent exits use the perimeter.
 
 mod door;
 
@@ -46,7 +41,7 @@ pub struct Quarters {
     pub map_garrison: bool,
     /// Side recorded when an empty shelter was first claimed (`CLAIM_UNSET` if none).
     pub claim_side: u8,
-    /// Normal door evacuate armed: next exit at/after this absolute tick (`None` = idle).
+    /// Earliest tick for a pending evacuation, including blocked-door retries.
     pub evac_at: Option<u32>,
     /// Building accepts engineer repair (`Repairable=yes`).
     pub repairable: bool,
@@ -212,22 +207,18 @@ impl Battle {
         self.transport.exits.drain(..)
     }
 
-    /// Start the first exit on the command tick. A repeated order cannot
-    /// accelerate an evacuation or skip a blocked doorway.
+    /// A player command can release the entire garrison on the command tick.
     pub fn begin_shelter_exit(&mut self, id: u32) -> bool {
         if !self.evacuate(id) { return false; }
         if let Some(i) = self.index_of(id) {
             if self.agents[i].quarters.as_ref().and_then(|q| q.evac_at) == Some(self.tick) {
-                self.try_door_exit_one(id);
+                self.release_garrison(id);
             }
         }
         true
     }
 
-    /// Arm normal door evacuate for a loaded player shelter (paced on the logical clock).
-    ///
-    /// Occupants leave one-by-one at the shared door during [`Self::tick_garrisons`];
-    /// blocked doors wait. Returns false when not a loaded player shelter.
+    /// Schedule an evacuation. Only occupants without a legal exit must wait.
     pub fn evacuate(&mut self, id: u32) -> bool {
         if self.winner.is_some() {
             return false;
@@ -247,7 +238,7 @@ impl Battle {
 
     /// Scripted arm of normal door evacuate by id. Campaign only; no-op when ended.
     ///
-    /// Same paced door path as player evacuate. Only living shelters with cargo are
+    /// Same evacuation path as player evacuate. Only living shelters with cargo are
     /// armed; vehicle transports are ignored. Ids are sorted and deduped.
     pub fn scenario_evict(&mut self, ids: &[u32]) -> Vec<u32> {
         if !self.campaign || self.winner.is_some() || ids.is_empty() {
@@ -420,7 +411,7 @@ impl Battle {
             self.evacuate_shelter_burst(id);
         }
 
-        // Paced normal door exits (player / script arm).
+        // Normal door exits (player / script arm).
         self.tick_door_evacuations();
     }
 
@@ -700,6 +691,21 @@ impl Battle {
         }
     }
 
+    /// Check actual seats once per selection. A directed group may send
+    /// more occupants than there are seats. The first arrivals take them.
+    pub(super) fn shelter_open(&self, ti: usize) -> bool {
+        let target = self.units[ti].id;
+        self.shelter_structure_ok(ti)
+            && self.shelter_side_permits(ti, SIDE_PLAYER)
+            && self.shelter_accepts_side(target, SIDE_PLAYER)
+            && self.agents[ti].quarters.as_ref().is_some_and(|q|
+                self.shelter_cargo_count(target) < u32::from(q.capacity))
+    }
+
+    pub(super) fn approach_shelter(&mut self, id: u32, target: u32) -> bool {
+        self.commit_garrison_batch(&[id], target, false)
+    }
+
     /// Shared static admission for [`Self::can_garrison`] / [`Self::garrison`].
     /// Returns sorted unique applicant ids when the whole batch is legal.
     pub(super) fn garrison_admission(&self, ids: &[u32], target: u32) -> Option<Vec<u32>> {
@@ -914,7 +920,7 @@ impl Battle {
     }
 
     /// Player-only occupant gate for [`Self::can_garrison`] / [`Self::garrison`].
-    fn garrison_occupant_ok(&self, ui: usize) -> bool {
+    pub(super) fn garrison_occupant_ok(&self, ui: usize) -> bool {
         if ui >= self.units.len() {
             return false;
         }
@@ -1006,16 +1012,13 @@ impl Battle {
 
     fn arm_door_evacuate(&mut self, ti: usize) {
         if let Some(q) = self.agents[ti].quarters.as_mut() {
-            // Already armed — keep the existing pace clock.
-            // Fresh arm: ready on the current logical tick so the first occupant
-            // leaves on the next `tick_garrisons` (no extra EXIT_GAP delay).
             if q.evac_at.is_none() {
                 q.evac_at = Some(self.tick);
             }
         }
     }
 
-    /// One-per-tick normal exits at the shared door; wait when the door is blocked.
+    /// A blocked exit remains armed until ground space becomes available.
     fn tick_door_evacuations(&mut self) {
         self.order_ids.clear();
         for i in 0..self.units.len() {
@@ -1045,108 +1048,83 @@ impl Battle {
                 self.finish_empty_shelter(ti);
                 continue;
             }
-            self.try_door_exit_one(id);
+            self.release_garrison(id);
         }
+        self.order_ids = batch;
+        self.order_ids.clear();
     }
 
-    fn try_door_exit_one(&mut self, carrier: u32) {
-        self.ensure_occupancy();
-        let Some(ti) = self.index_of(carrier) else {
-            return;
-        };
+    fn release_garrison(&mut self, carrier: u32) {
+        let Some(ti) = self.index_of(carrier) else { return };
         let (bx, by, w, h) = self.shelter_footprint(ti);
-        let Some((dx, dy)) = door::shelter_door(self, bx, by, w, h) else {
-            // No passable door — hold the latch; urgent path can still burst later.
-            return;
-        };
+        let Some((dx, dy)) = door::shelter_door(self, bx, by, w, h) else { return };
+        self.ensure_occupancy();
         if !door::door_clear(self, dx, dy, MOBILITY_LAND) {
-            // 避堵: keep waiting; do not advance the pace clock.
             return;
         }
+        let side = self.units[ti].side;
         let cargo = self.shelter_cargo_count(carrier);
-        if cargo == 0 {
-            return;
-        }
-        // Non-last exits need a free outward cell so the door can clear. Bound
-        // movers walk that cell on the real move clock; unbound snap in-beat.
-        // The last occupant stays on the shared perimeter (re-garrison stays
-        // adjacent; no outward required when blocked).
-        let step_off = if cargo > 1 {
-            match door::outward_step(self, bx, by, w, h, dx, dy, MOBILITY_LAND) {
-                Some(cell) => Some(cell),
-                None => return, // door free but no clear cell — wait, do not arm scatter
-            }
-        } else {
-            None
-        };
-        let Some(pid) = self.peek_passenger_id(carrier) else {
-            return;
-        };
-        // Restore at the door. Every walking passenger crosses the threshold,
-        // including the last one, who has no further movement order.
-        if !self.exit_passenger(carrier, dx, dy) {
-            return;
-        }
-        let (face_x, face_y) = step_off.unwrap_or((dx, dy));
-        self.face_evacuee_outward(pid, bx, by, w, h, face_x, face_y);
-        if let Some(ui) = self.index_of(pid) {
-            self.agents[ui].retaliate = false;
-            self.clear_maneuver(ui);
-            let walking = self.agents[ui].motion.scale > 0;
-            let origin = if walking || step_off.is_none() {
-                (dx.clamp(bx, bx + w - 1), dy.clamp(by, by + h - 1))
-            } else {
-                (dx, dy)
-            };
-            self.transport.exits.push((pid, origin.0, origin.1));
-            if walking {
-                let diagonal = dx != origin.0 && dy != origin.1;
-                self.agents[ui].move_cooldown = self.start_stride_clock(ui, diagonal);
-            }
-            if let Some((ox, oy)) = step_off {
-                if walking {
-                    // Real egress stride: stay on the door until movement commits.
-                    self.agents[ui].order = Order::Move { x: ox, y: oy };
-                } else {
-                    // Legacy unbound: clear the door in the same beat.
-                    self.snap_evacuee_cell(ui, ox, oy);
-                    self.agents[ui].order = Order::Idle;
+        let Some(from) = self.cell_index(dx, dy) else { return };
+        for _ in 0..cargo {
+            let Some(pid) = self.peek_passenger_id(carrier) else { break };
+            // The door is an origin, not a one-unit queue. Each stride claims
+            // its destination immediately, just like ordinary infantry movement.
+            let mut landing = None;
+            if cargo > 1 {
+                let start = self.scenario_rng.range(0..=7) as usize;
+                for step in 0..8 {
+                    let (ox, oy) = super::infantry_scatter::scatter_delta(start, step);
+                    let (x, y) = (dx + ox, dy + oy);
+                    let Some(to) = self.cell_index(x, y) else { continue };
+                    if door::dist_to_rect(x, y, bx, by, w, h) == 0
+                        || !self.cell_playable(x, y)
+                        || !self.terrain_passable(x, y, MOBILITY_LAND)
+                        || !self.ground_edge_ok(from, to, MOBILITY_LAND, pid)
+                        || self.rad_level_at(x, y) > self.rad_level_at(dx, dy)
+                    {
+                        continue;
+                    }
+                    let mark = self.layer_mark(to, MOBILITY_LAND);
+                    if mark != 0 && (!self.mark_is_living_infantry(mark)
+                        || !self.orders_allied(self.units[mark as usize - 1].side, side))
+                    {
+                        continue;
+                    }
+                    if self.infantry_sub_free_at(x, y) {
+                        landing = Some((x, y));
+                        break;
+                    }
                 }
+            }
+            let (x, y) = landing.unwrap_or((dx, dy));
+            if landing.is_none() && !self.infantry_sub_free_at(x, y) {
+                break;
+            }
+            if !self.exit_passenger(carrier, x, y) {
+                break;
+            }
+            let origin = if landing.is_some() {
+                (dx, dy)
             } else {
-                self.agents[ui].order = Order::Idle;
+                (dx.clamp(bx, bx + w - 1), dy.clamp(by, by + h - 1))
+            };
+            self.face_exiting_infantry(pid, x - origin.0, y - origin.1);
+            self.transport.exits.push((pid, origin.0, origin.1));
+            if let Some(ui) = self.index_of(pid) {
+                self.agents[ui].move_cooldown = if self.is_walking_infantry(ui) {
+                    self.walk_from_door(ui, origin)
+                } else if self.agents[ui].motion.scale > 0 {
+                    self.start_stride_clock(ui, x != origin.0 && y != origin.1)
+                } else { 0 };
             }
         }
-        if self.shelter_cargo_count(carrier) == 0 {
-            if let Some(ti) = self.index_of(carrier) {
+        // Restoring a passenger inserts it in id order, invalidating ti.
+        if let Some(ti) = self.index_of(carrier) {
+            if self.shelter_cargo_count(carrier) == 0 {
                 self.finish_empty_shelter(ti);
+            } else if let Some(q) = self.agents[ti].quarters.as_mut() {
+                q.evac_at = Some(self.tick.saturating_add(1));
             }
-        } else if let Some(ti) = self.index_of(carrier) {
-            let next = self.tick.saturating_add(door::EXIT_GAP_TICKS);
-            if let Some(q) = self.agents[ti].quarters.as_mut() {
-                q.evac_at = Some(next);
-            }
-        }
-    }
-
-    /// Same-beat door clear for unbound normal exits (occupancy + infantry slot).
-    fn snap_evacuee_cell(&mut self, ui: usize, x: i32, y: i32) {
-        if ui >= self.units.len() {
-            return;
-        }
-        let id = self.units[ui].id;
-        let kind = self.units[ui].kind;
-        let (ox, oy) = (self.units[ui].x, self.units[ui].y);
-        if ox == x && oy == y {
-            return;
-        }
-        if kind == KIND_INFANTRY {
-            self.infantry_release_at(id, ox, oy);
-        }
-        self.units[ui].x = x;
-        self.units[ui].y = y;
-        self.occ_dirty = true;
-        if kind == KIND_INFANTRY {
-            let _ = self.infantry_claim_at(id, x, y, None);
         }
     }
 
@@ -2437,7 +2415,7 @@ mod tests {
     }
 
     #[test]
-    fn normal_evacuate_paces_shared_door_without_scatter() {
+    fn normal_evacuate_releases_group_at_one_door() {
         let mut b = open_battle(vec![
             Unit {
                 id: 1,
@@ -2471,39 +2449,17 @@ mod tests {
         b.tick_garrisons();
         assert_eq!(b.shelter_cargo_count(1), 2);
         assert!(b.evacuate(1));
-        // First door tick: exactly one leaves through the shared door, then steps off.
-        b.tick = b.tick.saturating_add(1);
-        b.tick_garrisons();
-        assert_eq!(b.shelter_cargo_count(1), 1, "one exit per clock step");
-        let out = if b.is_carried(2) { 3 } else { 2 };
-        let ui = b.index_of(out).unwrap();
-        // Door is (5,5); outward SE clear lands on (6,6).
-        assert_eq!((b.units[ui].x, b.units[ui].y), (6, 6), "steps off the shared door");
-        assert!(
-            matches!(b.agents[ui].maneuver, Maneuver::None),
-            "normal exit must not arm scatter"
-        );
-        // Park a blocker on the shared door — second occupant must wait.
-        b.units[ui].x = 5;
-        b.units[ui].y = 5;
-        b.occ_dirty = true;
-        b.ensure_occupancy();
-        b.tick = b.tick.saturating_add(1);
-        b.tick_garrisons();
-        assert_eq!(
-            b.shelter_cargo_count(1),
-            1,
-            "blocked door holds the second occupant"
-        );
-        // Clear the door and pace the next exit.
-        b.units[ui].x = 6;
-        b.units[ui].y = 6;
-        b.occ_dirty = true;
-        b.ensure_occupancy();
-        b.tick = b.tick.saturating_add(1);
         b.tick_garrisons();
         assert_eq!(b.shelter_cargo_count(1), 0);
         assert_eq!(b.units[b.index_of(1).unwrap()].side, SIDE_NEUTRAL);
+        let exits: Vec<_> = b.drain_shelter_exits().collect();
+        assert_eq!(exits.len(), 2);
+        for (id, x, y) in exits {
+            assert_eq!((x, y), (5, 5));
+            let u = b.units[b.index_of(id).unwrap()];
+            assert_eq!(chebyshev(u.x, u.y, x, y), 1);
+            assert_ne!((u.x, u.y), (4, 4));
+        }
     }
 
     #[test]
@@ -2705,7 +2661,7 @@ mod tests {
     }
 
     #[test]
-    fn last_occupant_stays_on_door_restores_neutral_and_owner_event() {
+    fn group_exit_restores_neutral_once() {
         use crate::battle::CampaignEvent;
         let mut b = open_battle(vec![
             Unit {
@@ -2743,13 +2699,6 @@ mod tests {
         b.clear_campaign_events();
         assert!(b.evacuate(1));
         assert_eq!(b.shelter_cargo_count(1), 2, "arm only — first exit on next door tick");
-        // First ready tick: one leaves and steps off; latch stays armed.
-        b.tick = b.tick.saturating_add(1);
-        b.tick_garrisons();
-        assert_eq!(b.shelter_cargo_count(1), 1);
-        assert!(b.campaign_events().is_empty(), "not empty yet — no OwnerChanged");
-        // Second ready tick: last stays on the shared door and restores civilian.
-        b.tick = b.tick.saturating_add(1);
         b.tick_garrisons();
         assert_eq!(b.shelter_cargo_count(1), 0);
         assert_eq!(b.units[b.index_of(1).unwrap()].side, SIDE_NEUTRAL);
@@ -2758,27 +2707,12 @@ mod tests {
             &[CampaignEvent::OwnerChanged { id: 1 }],
             "last exit restores neutral after occupants left"
         );
-        let last = if b.units[b.index_of(2).unwrap()].x == 5
-            && b.units[b.index_of(2).unwrap()].y == 5
-        {
-            2
-        } else {
-            3
-        };
-        let ui = b.index_of(last).unwrap();
-        assert_eq!(
-            (b.units[ui].x, b.units[ui].y),
-            (5, 5),
-            "last occupant remains on the shared door"
-        );
-        assert!(
-            matches!(b.agents[ui].maneuver, Maneuver::None),
-            "paced exit must not arm scatter"
-        );
+        b.tick_garrisons();
+        assert_eq!(b.campaign_events(), &[CampaignEvent::OwnerChanged { id: 1 }]);
     }
 
     #[test]
-    fn door_block_holds_pace_then_last_exits_when_cleared() {
+    fn blocked_door_retries_the_group_when_cleared() {
         let mut b = open_battle(vec![
             Unit {
                 id: 1,
@@ -2810,33 +2744,19 @@ mod tests {
         assert!(b.configure_quarters(3, quarters_occupier(5, 10)));
         assert!(b.garrison(&[2, 3], 1));
         b.tick_garrisons();
-        assert!(b.evacuate(1));
-        b.tick = b.tick.saturating_add(1);
-        b.tick_garrisons();
-        assert_eq!(b.shelter_cargo_count(1), 1);
-        let out = if b.is_carried(2) { 3 } else { 2 };
-        let ui = b.index_of(out).unwrap();
-        // Block the shared door — pace clock must not skip the waiting occupant.
-        b.units[ui].x = 5;
-        b.units[ui].y = 5;
+        let blocker = b.units.iter().position(|u| u.id != 1).unwrap();
+        let saved = b.units[blocker];
+        b.units[blocker].x = 5;
+        b.units[blocker].y = 5;
         b.occ_dirty = true;
-        b.ensure_occupancy();
-        let blocked_at = b.tick.saturating_add(1);
-        b.tick = blocked_at;
-        b.tick_garrisons();
-        assert_eq!(b.shelter_cargo_count(1), 1, "blocked door waits");
-        // Preferred outward (6,6) occupied: last exit still lands on the door.
-        b.units[ui].x = 6;
-        b.units[ui].y = 6;
+        assert!(b.begin_shelter_exit(1));
+        assert_eq!(b.shelter_cargo_count(1), 2);
+        b.units[blocker] = saved;
         b.occ_dirty = true;
-        b.ensure_occupancy();
-        b.tick = b.tick.saturating_add(1);
+        b.tick += 1;
         b.tick_garrisons();
         assert_eq!(b.shelter_cargo_count(1), 0);
         assert_eq!(b.units[b.index_of(1).unwrap()].side, SIDE_NEUTRAL);
-        let last = if out == 2 { 3 } else { 2 };
-        let li = b.index_of(last).unwrap();
-        assert_eq!((b.units[li].x, b.units[li].y), (5, 5));
     }
 
     #[test]
@@ -3102,9 +3022,6 @@ mod tests {
 
     #[test]
     fn bound_multi_evacuate_walks_door_stride() {
-        // Two bound infantry: first exit lands on the shared door with a real
-        // Move stride to the outward cell (no same-tick teleport). Second waits
-        // until the door clears, then the last stays on the perimeter.
         let mut b = open_battle(vec![
             Unit {
                 id: 1,
@@ -3165,71 +3082,17 @@ mod tests {
             b.tick_garrisons();
         }
         assert_eq!(b.shelter_cargo_count(1), 2, "both must embark before evacuate");
-        assert!(b.evacuate(1));
-        b.tick = b.tick.saturating_add(1);
-        b.tick_garrisons();
-        assert_eq!(b.shelter_cargo_count(1), 1, "one exit per door tick");
-        let out = if b.is_carried(2) { 3 } else { 2 };
-        let ui = b.index_of(out).unwrap();
-        assert_eq!(
-            (b.units[ui].x, b.units[ui].y),
-            (5, 5),
-            "bound exit lands on the shared door, not the outward cell"
-        );
-        assert_eq!(
-            b.agents[ui].order,
-            Order::Move { x: 6, y: 6 },
-            "bound exit arms a real Move off the door"
-        );
-        let first_stride = b.stride_ticks(out);
-        assert!(first_stride > 1, "the threshold needs a real stride");
-        assert_eq!(b.drain_shelter_exits().next(), Some((out, 4, 4)));
-        for _ in 1..first_stride {
-            b.tick();
-            assert_eq!(b.shelter_cargo_count(1), 1, "the door is still occupied");
-            let ui = b.index_of(out).unwrap();
-            assert_eq!((b.units[ui].x, b.units[ui].y), (5, 5));
-        }
-
-        let mut saw_stride = false;
-        let mut reached_outward = false;
-        for _ in 0..64 {
-            b.tick();
-            if b.stride_ticks(out) > 0 {
-                saw_stride = true;
-            }
-            if let Some(ui) = b.index_of(out) {
-                let at = (b.units[ui].x, b.units[ui].y);
-                if at == (6, 6) {
-                    reached_outward = true;
-                    break;
-                }
-                assert_eq!(at, (5, 5), "must stay on the door until the stride lands");
-            }
-        }
-        assert!(saw_stride, "egress must commit a real move stride");
-        assert!(reached_outward, "bound exit must walk to the outward cell");
-
-        for _ in 0..32 {
-            if b.shelter_cargo_count(1) == 0 {
-                break;
-            }
-            b.tick();
-        }
-        assert_eq!(b.shelter_cargo_count(1), 0, "second occupant leaves after door clears");
+        assert!(b.begin_shelter_exit(1));
+        assert_eq!(b.shelter_cargo_count(1), 0);
         assert_eq!(b.units[b.index_of(1).unwrap()].side, SIDE_NEUTRAL);
-        let last = if out == 2 { 3 } else { 2 };
-        let li = b.index_of(last).unwrap();
-        assert_eq!(b.drain_shelter_exits().next(), Some((last, 4, 4)));
-        assert_eq!(b.stride_ticks(last), first_stride, "last rider also walks out");
-        assert_eq!(
-            (b.units[li].x, b.units[li].y),
-            (5, 5),
-            "last occupant remains on the shared door"
-        );
-        assert!(
-            matches!(b.agents[li].maneuver, Maneuver::None),
-            "paced bound exit must not arm scatter"
-        );
+        let exits: Vec<_> = b.drain_shelter_exits().collect();
+        assert_eq!(exits.len(), 2);
+        for (id, dx, dy) in exits {
+            assert_eq!((dx, dy), (5, 5));
+            let ui = b.index_of(id).unwrap();
+            assert!(b.stride_ticks(id) > 1, "each soldier walks from the same threshold");
+            assert_eq!(b.agents[ui].order, Order::Idle);
+            assert_eq!(chebyshev(b.units[ui].x, b.units[ui].y, dx, dy), 1);
+        }
     }
 }

@@ -96,6 +96,7 @@ impl TargetLines {
             request,
             Request::Move { .. }
                 | Request::Attack { .. }
+                | Request::AttackTerrain { .. }
                 | Request::Stop { .. }
                 | Request::AttackMove { .. }
                 | Request::Guard { .. }
@@ -114,6 +115,7 @@ impl TargetLines {
                 | Request::EngineerRepair { .. }
                 | Request::RepairTarget { .. }
                 | Request::Demolish { .. }
+                | Request::GroupTarget { .. }
                 | Request::Garrison { .. }
         ) {
             self.restart(tick);
@@ -241,6 +243,13 @@ impl TargetLines {
                     .or_else(|| trail(&view, id, saved?.cell)),
             };
             let Some(order) = order else {
+                if prior.is_none()
+                    && let Some((x, y, lift)) = view.session.terrain_attack_endpoint(id)
+                    && let Some((x0, y0)) = pose_xy(view.poses, id)
+                {
+                    let (x1, y1) = world_to_screen(view.cam, view.land.world_lifted(x, y, lift));
+                    paint_segment(c, x0, y0, x1, y1, ATTACK_COLOR);
+                }
                 if prior.is_none() && confirmation.is_some() {
                     remove_confirmed(&mut self.confirmed, id);
                 }

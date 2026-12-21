@@ -1,0 +1,321 @@
+//! Object clicks choose one pointer but are interpreted by each selected member.
+use super::{Battle, KIND_BASE, Order, SIDE_NEUTRAL, SIDE_PLAYER};
+use alloc::vec::Vec;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemberAction {
+    Occupy,
+    Capture,
+    Infiltrate,
+    Repair,
+    Demolish,
+    Plant,
+    Disarm,
+    Fire,
+    NoEnter,
+    NoFire,
+}
+
+impl Battle {
+    /// Higher priority wins. Within a class use the nearest center in world
+    /// space, retaining selection order on equal quantized distances.
+    pub(super) fn pointer_member(&self, ids: &[u32], target: u32) -> Option<u32> {
+        let Some(ti) = self.index_of(target) else {
+            return None;
+        };
+        let point = self.object_center_256(ti);
+        ids.iter()
+            .copied()
+            .filter_map(|id| {
+                let ui = self.index_of(id)?;
+                let unit = self.units[ui];
+                if unit.hp <= 0 || unit.side != super::SIDE_PLAYER {
+                    return None;
+                }
+                let spec = self.agents[ui].spec.as_ref();
+                let priority = if self.is_berserk(id) {
+                    0
+                } else if self.is_warped(id) || !self.weapon_powered(ui) {
+                    1
+                } else if !spec.is_some_and(|s| s.targets != 0 || s.secondary.is_some()) {
+                    2
+                } else if unit.kind == KIND_BASE {
+                    3
+                } else if spec.is_some_and(|s| {
+                    s.secondary.as_ref().map_or(s.damage > 0, |second| {
+                        (i64::from(s.damage) + i64::from(second.damage)) / 2 > 0
+                    })
+                }) {
+                    5
+                } else {
+                    4
+                };
+                let origin = self.object_center_256(ui);
+                let square = (0..3)
+                    .map(|axis| u64::from(origin[axis].abs_diff(point[axis])).pow(2))
+                    .sum::<u64>();
+                Some((id, priority, super::range_square(square).isqrt()))
+            })
+            .min_by_key(|&(_, priority, distance)| (core::cmp::Reverse(priority), distance))
+            .map(|(id, _, _)| id)
+    }
+
+    fn neutral_structure(&self, ti: usize) -> bool {
+        let u = self.units[ti];
+        u.side == SIDE_NEUTRAL
+            && u.kind == KIND_BASE
+            && u.hp > 0
+            && (self.is_shelter_unit(ti) || self.agents[ti].special.capturable)
+    }
+
+    pub(super) fn directed_structure_fire(&self, ui: usize, ti: usize) -> bool {
+        self.units[ui].side == SIDE_PLAYER
+            && self.agents[ui].neutral_fire
+            && !self.agents[ui].retaliate
+            && matches!(self.agents[ui].order, Order::Attack { target } if target == self.units[ti].id)
+            && self.neutral_structure(ti)
+    }
+
+    fn member_action(&self, id: u32, ti: usize, open: bool) -> Option<MemberAction> {
+        use MemberAction::*;
+        let ui = self.index_of(id)?;
+        let u = self.units[ui];
+        let tgt = self.units[ti];
+        if ui == ti
+            || u.hp <= 0
+            || u.side != SIDE_PLAYER
+            || self.is_berserk(id)
+            || self.agents[ui].motion.bridge_fall != 0
+        {
+            return None;
+        }
+        let target = tgt.id;
+        if self.can_disarm_charge(id, target) {
+            return Some(Disarm);
+        }
+        if self.can_plant_charge(id, target) {
+            return Some(Plant);
+        }
+        if tgt.kind == KIND_BASE {
+            if let Some(capture) = self.engineer_target(id, target) {
+                if self.visible_ivan_ticks(target).is_none() {
+                    return Some(if capture { Capture } else { Repair });
+                }
+            }
+            if self.can_infiltrate(id, target) {
+                return Some(Infiltrate);
+            }
+            if self.can_demolish(id, target) {
+                return Some(Demolish);
+            }
+            if open && self.garrison_occupant_ok(ui) {
+                return Some(Occupy);
+            }
+            if self.is_player_engineer(id) {
+                return Some(NoEnter);
+            }
+        }
+        if self.hostile(SIDE_PLAYER, tgt.side) || self.neutral_structure(ti) {
+            if self.can_engage_target(ui, ti) || self.c4_pair(ui, ti) {
+                return Some(Fire);
+            }
+            if self.unit_mobile(ui) {
+                return Some(NoFire);
+            }
+        }
+        None
+    }
+
+    /// Hover is read-only and does not run path finding or materialize ids.
+    pub fn group_pointer(&self, ids: &[u32], target: u32) -> Option<MemberAction> {
+        let ti = self.index_of(target)?;
+        if self.winner.is_some() || self.units[ti].hp <= 0 {
+            return None;
+        }
+        let open = self.shelter_open(ti);
+        let owner = self.pointer_member(ids, target)?;
+        let primary = self.member_action(owner, ti, open);
+        // A mobile unit without a suitable weapon still approaches a mobile
+        // target. A denied cursor must not discard the current selection.
+        if primary == Some(MemberAction::NoFire) && self.units[ti].kind != KIND_BASE {
+            return primary;
+        }
+        if matches!(
+            primary,
+            Some(MemberAction::NoEnter | MemberAction::NoFire) | None
+        ) {
+            // A refusal is actionable only if another member can respond.
+            let other = ids
+                .iter()
+                .copied()
+                .filter(|id| *id != owner)
+                .filter_map(|id| self.member_action(id, ti, open))
+                .find(|a| !matches!(a, MemberAction::NoEnter | MemberAction::NoFire))?;
+            return primary.or(Some(other));
+        }
+        primary
+    }
+
+    /// Revalidate on release. Invalid members never consume another member's
+    /// seat, cancel its approach, or turn a neutral house into an enemy.
+    pub fn order_group_target(&mut self, mut ids: Vec<u32>, target: u32) -> Vec<u32> {
+        use MemberAction::*;
+        if self.group_pointer(&ids, target).is_none() {
+            ids.clear();
+            return ids;
+        }
+        let ti = self.index_of(target).expect("validated target");
+        let open = self.shelter_open(ti);
+        let tgt = self.units[ti];
+        ids.sort_unstable();
+        ids.dedup();
+        let mut attacks = Vec::new();
+        let mut approaches = Vec::new();
+        ids.retain(|&id| match self.member_action(id, ti, open) {
+            Some(Capture) => self.capture(id, target),
+            Some(Infiltrate) => self.infiltrate(id, target),
+            Some(Repair) => self.repair_building(id, target),
+            Some(Occupy) => self.approach_shelter(id, target),
+            Some(Demolish) => self.demolish(id, target),
+            Some(Plant) => self.order_place_bomb(&[id], target, false) > 0,
+            Some(Disarm) => !self.order_disarm_charge(&[id], target).is_empty(),
+            Some(Fire) => {
+                attacks.push(id);
+                false
+            }
+            Some(NoFire) if tgt.kind != KIND_BASE => {
+                approaches.push(id);
+                false
+            }
+            _ => false,
+        });
+        if !attacks.is_empty() {
+            if tgt.side == SIDE_NEUTRAL {
+                let accepted = self.order_force_attack(&attacks, target, false);
+                debug_assert_eq!(accepted as usize, attacks.len());
+                ids.extend_from_slice(&attacks);
+            } else {
+                ids.extend_from_slice(self.order_attack_now(&attacks, target));
+            }
+        }
+        if !approaches.is_empty() && self.order_move(&approaches, tgt.x, tgt.y, false) > 0 {
+            ids.extend_from_slice(&approaches);
+        }
+        ids
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::battle::{KIND_INFANTRY, KIND_TANK, Quarters, SIDE_ENEMY, Unit};
+    use alloc::vec;
+
+    fn unit(id: u32, kind: u8, side: u8, x: i32, y: i32) -> Unit {
+        Unit {
+            id,
+            kind,
+            side,
+            x,
+            y,
+            hp: 100,
+        }
+    }
+
+    fn squad(capacity: u8) -> Battle {
+        let mut battle = Battle::new(
+            10,
+            10,
+            vec![
+                unit(1, KIND_TANK, SIDE_PLAYER, 1, 4),
+                unit(2, KIND_INFANTRY, SIDE_PLAYER, 4, 4),
+                unit(3, KIND_INFANTRY, SIDE_PLAYER, 5, 5),
+                unit(4, KIND_BASE, SIDE_NEUTRAL, 5, 4),
+                unit(5, KIND_TANK, SIDE_ENEMY, 9, 9),
+            ],
+            vec![false; 100],
+        );
+        for id in [2, 3] {
+            assert!(battle.configure_quarters(
+                id,
+                Quarters {
+                    occupier: true,
+                    ..Quarters::default()
+                }
+            ));
+        }
+        assert!(battle.configure_quarters(
+            4,
+            Quarters {
+                capacity,
+                ..Quarters::default()
+            }
+        ));
+        battle
+    }
+
+    #[test]
+    fn group_pointer_chooses_nearest_peer_without_forcing_its_order_on_everyone() {
+        let mut b = squad(2);
+        assert_eq!(b.group_pointer(&[1], 4), Some(MemberAction::Fire));
+        assert_eq!(b.group_pointer(&[1, 2, 3], 4), Some(MemberAction::Occupy));
+        assert_eq!(b.group_pointer(&[3, 2, 1], 4), Some(MemberAction::Occupy));
+        let mut accepted = b.order_group_target(vec![1, 2, 2, 3], 4);
+        accepted.sort_unstable();
+        assert_eq!(accepted, [1, 2, 3]);
+        assert_eq!(b.garrison_target_of(2), Some(4));
+        assert_eq!(b.garrison_target_of(3), Some(4));
+        assert!(b.directed_structure_fire(0, 3));
+        assert!(!b.hostile(SIDE_PLAYER, SIDE_NEUTRAL));
+        b.tick_garrisons();
+        assert_eq!(b.shelter_cargo_count(4), 2);
+        assert!(!b.directed_structure_fire(0, b.index_of(4).unwrap()));
+    }
+
+    #[test]
+    fn group_arrival_obeys_seats_and_does_not_eject_the_winner() {
+        let mut b = squad(1);
+        assert_eq!(b.order_group_target(vec![3, 2], 4).len(), 2);
+        b.tick_garrisons();
+        assert_eq!(b.shelter_cargo_count(4), 1);
+        assert!(b.is_carried(2));
+        assert!(!b.is_carried(3));
+        assert_eq!(b.garrison_target_of(3), None);
+        assert_eq!(b.group_pointer(&[3], 4), None);
+        assert!(b.begin_shelter_exit(4));
+        assert_eq!(b.shelter_cargo_count(4), 0);
+        assert_eq!(b.units[b.index_of(4).unwrap()].side, SIDE_NEUTRAL);
+    }
+
+    #[test]
+    fn unarmed_members_approach_a_mobile_contact_without_a_shooter() {
+        for mut ids in [vec![2], vec![3, 2]] {
+            let mut b = squad(1);
+            for &id in &ids {
+                let ui = b.index_of(id).unwrap();
+                b.agents[ui].special.engineer = true;
+            }
+            assert_eq!(b.group_pointer(&ids, 5), Some(MemberAction::NoFire));
+            let mut accepted = b.order_group_target(ids.clone(), 5);
+            accepted.sort_unstable();
+            ids.sort_unstable();
+            assert_eq!(accepted, ids);
+            for id in ids {
+                assert!(matches!(
+                    b.agents[b.index_of(id).unwrap()].order,
+                    Order::Move { .. }
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn group_fire_cannot_make_a_noncombatant_fire() {
+        let mut b = squad(1);
+        b.agents[1].special.engineer = true;
+        assert!(b.order_group_target(vec![2, 1], 5).contains(&1));
+        assert!(matches!(b.agents[0].order, Order::Attack { target: 5 }));
+        assert!(!matches!(b.agents[1].order, Order::Attack { .. }));
+        assert!(b.order_group_target(vec![5], 1).is_empty());
+    }
+}

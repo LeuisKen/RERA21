@@ -97,6 +97,9 @@ impl Default for WarheadHitResult {
 /// Global combat-damage knobs consumed by special warheads / status ticks.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CombatDamage {
+    pub player_scatter: bool,
+    pub guard_scatter: bool,
+    pub guard_retaliate: bool,
     pub ivan_timed_delay: u32,
     pub ivan_damage: i32,
     pub drain_money_frame_delay: u32,
@@ -112,6 +115,9 @@ pub struct CombatDamage {
 impl Default for CombatDamage {
     fn default() -> Self {
         Self {
+            player_scatter: false,
+            guard_scatter: true,
+            guard_retaliate: true,
             ivan_timed_delay: 45,
             ivan_damage: 100,
             drain_money_frame_delay: 0,
@@ -163,6 +169,10 @@ struct BoundEffects {
 }
 
 impl Battle {
+    pub(in crate::battle) fn combat_damage_rules(&self) -> &CombatDamage {
+        &self.control.warheads.combat
+    }
+
     /// Replace battle-wide combat-damage knobs used by Ivan / drain / parasite cull.
     pub fn set_combat_damage(&mut self, combat: CombatDamage) {
         self.control.warheads.combat = combat;

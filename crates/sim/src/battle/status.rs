@@ -959,7 +959,7 @@ impl Battle {
                     let seat = self.wound_firer_side(row.parasite);
                     self.push_combat_wound(row.host, row.parasite, seat, dealt);
                     // Reveal once here; advance_projectiles clears this wound row.
-                    self.abilities_on_damage(hi);
+                    self.abilities_on_wound(hi, dealt);
                 }
                 // Pre-clear: tick_status runs before advance_projectiles wipe.
                 self.push_campaign_health_change_pre_clear(row.host, hi, before, after, true);
@@ -1512,7 +1512,7 @@ impl Battle {
                     // Continuous poison keeps source seat while attacker lives.
                     let seat = self.wound_firer_side(row.attacker);
                     self.push_combat_wound(row.id, row.attacker, seat, dealt);
-                    self.abilities_on_damage(ui);
+                    self.abilities_on_wound(ui, dealt);
                 }
                 self.push_campaign_health_change_pre_clear(row.id, ui, before, after, true);
                 if before > 0 && after == 0 {

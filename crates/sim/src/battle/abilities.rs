@@ -39,6 +39,7 @@
 //! House self-heal stacking (InfantryGainSelfHeal / UnitsGainSelfHeal) stays in
 //! match `facilities`; call [`Battle::heal_mobile`] from there as today.
 
+mod mirage;
 mod mutation;
 mod prism;
 mod repair;
@@ -61,7 +62,7 @@ pub use repair::{
     RepairStatus, SelfHealState,
 };
 pub use stealth::{
-    CloakState, DetectProfile, DisguiseKind, DisguisePulse, DisguiseState, HealthBand,
+    CloakState, DetectProfile, DisguiseKind, DisguiseState, HealthBand,
 };
 pub use veterancy::{
     Q16, VeteranLevel, VeteranRules, VeteranState, fresh_passive_bits, gain_xp, kill_xp,
@@ -117,14 +118,11 @@ pub struct AbilityGlobals {
     pub cloak_delay_ticks: u16,
     /// InfantryBlinkDisguiseTime ticks.
     pub disguise_blink_ticks: u16,
-    /// Default mirage terrain type indices (up to 8); unused slots 0.
-    pub mirage_types: [u16; 8],
-    pub mirage_len: u8,
+    /// Number of ordered terrain entries in the current rules.
+    pub mirage_len: u32,
     /// Default infantry disguise by side: [GDI, Nod, unused, unused, Third].
     pub infantry_disguise: [u16; 5],
     pub crew: CrewTables,
-    /// Deterministic mirage picker seed (advanced each pick).
-    mirage_cursor: u8,
 }
 
 impl Default for AbilityGlobals {
@@ -136,23 +134,10 @@ impl Default for AbilityGlobals {
             condition_red_1000: 250,
             cloak_delay_ticks: 0,
             disguise_blink_ticks: 0,
-            mirage_types: [0; 8],
             mirage_len: 0,
             infantry_disguise: [0; 5],
             crew: CrewTables::default(),
-            mirage_cursor: 0,
         }
-    }
-}
-
-impl AbilityGlobals {
-    fn next_mirage(&mut self) -> u16 {
-        if self.mirage_len == 0 {
-            return 0;
-        }
-        let i = usize::from(self.mirage_cursor % self.mirage_len);
-        self.mirage_cursor = self.mirage_cursor.wrapping_add(1);
-        self.mirage_types[i]
     }
 }
 
@@ -211,6 +196,7 @@ pub struct UnitAbilityBind {
     pub radar_invisible: bool,
     pub organic: bool,
     pub explodes: bool,
+    pub no_retaliation: bool,
     pub fearless: bool,
     pub crusher: bool,
     pub c4: bool,
@@ -268,6 +254,7 @@ pub struct UnitAbility {
     pub powers_key: u16,
     pub organic: bool,
     pub explodes: bool,
+    pub no_retaliation: bool,
     pub fearless: bool,
     pub crusher: bool,
     pub c4: bool,
@@ -305,6 +292,7 @@ impl Default for UnitAbility {
             powers_key: 0,
             organic: false,
             explodes: false,
+            no_retaliation: false,
             fearless: false,
             crusher: false,
             c4: false,
@@ -331,6 +319,8 @@ pub(super) struct Abilities {
     prism_heads: Vec<prism::Head>,
     prism_candidates: Vec<(i64, u32, usize)>,
     pub rows: Vec<UnitAbility>,
+    /// Stable ids survive factory insertions and transport removals later in the step.
+    disguise_visits: Vec<u32>,
     pub globals: AbilityGlobals,
     pub centers: Vec<PowerCenter>,
     pub mutation: MutationQueue,
@@ -483,6 +473,7 @@ impl Battle {
         row.powers_key = bind.powers_key;
         row.organic = bind.organic;
         row.explodes = bind.explodes || row.veteran.has_ability(AbilityBits::EXPLODES);
+        row.no_retaliation = bind.no_retaliation;
         row.fearless = bind.fearless || row.veteran.has_ability(AbilityBits::FEARLESS);
         row.crusher = bind.crusher || row.veteran.has_ability(AbilityBits::CRUSHER);
         row.c4 = bind.c4 || row.veteran.has_ability(AbilityBits::C4);
@@ -718,7 +709,7 @@ impl Battle {
         }
         match kind {
             DisguiseKind::Infantry => self.abilities.rows[ui].disguise.disguise_infantry(type_index),
-            DisguiseKind::Terrain => self.abilities.rows[ui].disguise.disguise_terrain(type_index),
+            DisguiseKind::Terrain => self.abilities.rows[ui].disguise.acquire_terrain(u32::from(type_index), self.tick),
             DisguiseKind::None => return false,
         }
         self.abilities.pulses.push(AbilityPulse::DisguiseChanged {
@@ -1061,7 +1052,7 @@ impl Battle {
         self.abilities.ensure_len(self.units.len());
         self.tick_powered_units();
         self.tick_overpower();
-        self.tick_cloak_disguise();
+        self.tick_cloak();
         self.tick_self_heal();
         self.tick_auto_repair();
         self.tick_dock_repair();
@@ -1211,14 +1202,18 @@ impl Battle {
         self.abilities.scratch_ids.clear();
     }
 
-    fn tick_cloak_disguise(&mut self) {
+    fn tick_cloak(&mut self) {
+        self.abilities.disguise_visits.clear();
         let n = self.units.len().min(self.abilities.rows.len());
-        // Collect mirage picks without holding globals mutably across row borrows.
         for ui in 0..n {
             if self.units[ui].hp <= 0 {
                 continue;
             }
             let id = self.units[ui].id;
+            let state = &self.abilities.rows[ui].disguise;
+            if self.units[ui].kind == KIND_TANK && state.can_disguise && !state.perma {
+                self.abilities.disguise_visits.push(id);
+            }
             // Cloak gate: vehicles that need submerge require naval.underwater.
             let may_cloak = if self.abilities.rows[ui].cloak.needs_submerge {
                 ui < self.agents.len() && self.agents[ui].naval.underwater
@@ -1231,40 +1226,6 @@ impl Battle {
                     id,
                     cloaked: true,
                 });
-            }
-            let idle = ui < self.agents.len()
-                && matches!(self.agents[ui].order, Order::Idle)
-                && self.agents[ui].move_cooldown == 0;
-            // just_fired ≈ weapon cooldown freshly stacked; approximate via cooldown high.
-            let just_fired = ui < self.agents.len() && self.agents[ui].cooldown > 0 && !idle;
-            let mirage = if idle
-                && self.abilities.rows[ui].disguise.can_disguise
-                && self.abilities.rows[ui].disguise.when_still
-                && !self.abilities.rows[ui].disguise.perma
-                && !self.abilities.rows[ui].disguise.active
-                && self.abilities.rows[ui].disguise.cooldown == 0
-            {
-                self.abilities.globals.next_mirage()
-            } else {
-                0
-            };
-            match self.abilities.rows[ui]
-                .disguise
-                .tick(idle, just_fired, mirage)
-            {
-                DisguisePulse::Engaged => {
-                    self.abilities.pulses.push(AbilityPulse::DisguiseChanged {
-                        id,
-                        active: true,
-                    });
-                }
-                DisguisePulse::Revealed => {
-                    self.abilities.pulses.push(AbilityPulse::DisguiseChanged {
-                        id,
-                        active: false,
-                    });
-                }
-                DisguisePulse::None => {}
             }
         }
     }

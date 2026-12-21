@@ -261,6 +261,7 @@ impl Battle {
                 self.next_mission_interval(rate)
             };
             self.agents[i].scan.visit = self.tick.saturating_add(delay);
+            self.visit_guard_disguise(i);
         }
     }
 
@@ -318,7 +319,7 @@ impl Battle {
         let (a, t) = (self.units[ui], self.units[ti]);
         t.hp > 0
             && self.hostile(a.side, t.side)
-            && self.auto_target_visible(ui, ti)
+            && self.tracked_target_visible(ui, ti)
             && self.can_engage_target(ui, ti)
             // Reloading masks a range failure on a guard's contact check.
             // Actual fire still has a separate weapon-range gate.

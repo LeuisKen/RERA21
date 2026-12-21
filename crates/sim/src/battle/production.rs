@@ -212,7 +212,24 @@ impl Battle {
     }
 
     /// Like [`Battle::reinforce`] but places with the given mobility mode (0–3).
-    pub fn reinforce_as(&mut self, mut unit: Unit, mode: u8) -> bool {
+    pub fn reinforce_as(&mut self, unit: Unit, mode: u8) -> bool {
+        self.place_arrival(unit, mode, None)
+    }
+
+    /// Transport creation precedes selecting a map entrance.
+    pub fn allocate_unit_report(&mut self) -> u16 {
+        if self.campaign { self.scenario_rng.next_u32() as u16 } else { 0 }
+    }
+
+    pub fn board_airlift(&mut self, count: u32) -> crate::time::BoardingReports {
+        if self.campaign { self.scenario_rng.board(count) } else { Default::default() }
+    }
+
+    pub fn place_airlift(&mut self, unit: Unit, report: u16) -> bool {
+        self.place_arrival(unit, super::MOBILITY_FLY, Some(report))
+    }
+
+    fn place_arrival(&mut self, mut unit: Unit, mode: u8, report: Option<u16>) -> bool {
         if mode > super::MOBILITY_AMPHIBIOUS {
             return false;
         }
@@ -249,7 +266,7 @@ impl Battle {
         self.agents.insert(pos, agent_with_mobility(mode));
         self.note_spawned_id(id);
         self.occ_note_insert(pos, x, y);
-        let _ = self.register_spawned_unit(id);
+        let _ = self.register_arrival(id, report);
         true
     }
 
@@ -280,16 +297,28 @@ impl Battle {
     /// Place `unit` exactly at its `(x,y)` when open for `mode`. No spiral search.
     /// Same id / cap / bounds gates as [`Battle::reinforce_as`]; leaves reinforce defaults alone.
     pub fn reinforce_exact(&mut self, unit: Unit, mode: u8) -> bool {
-        self.reinforce_at(unit, mode, None)
+        self.reinforce_at(unit, mode, None, None)
+    }
+
+    /// Transfer a descending passenger to a real walkable ground slot.
+    pub fn land_paratrooper(&mut self, unit: Unit, mode: u8, spot: u8, report: u16) -> bool {
+        if unit.kind != KIND_INFANTRY || spot > 4 || !self.cell_playable(unit.x, unit.y)
+            || !self.reinforce_at(unit, mode, None, Some(report))
+        {
+            return false;
+        }
+        self.infantry_release_at(unit.id, unit.x, unit.y);
+        self.infantry_claim_at(unit.id, unit.x, unit.y, Some(spot));
+        true
     }
 
     /// A freshly trained infantryman may take the doorway cell of its own producer.
     /// The first ordinary movement step restores the structure's occupancy.
     pub fn spawn_barracks_infantry(&mut self, unit: Unit, mode: u8, producer: u32) -> bool {
-        self.reinforce_at(unit, mode, Some(producer))
+        self.reinforce_at(unit, mode, Some(producer), None)
     }
 
-    fn reinforce_at(&mut self, unit: Unit, mode: u8, producer: Option<u32>) -> bool {
+    fn reinforce_at(&mut self, unit: Unit, mode: u8, producer: Option<u32>, report: Option<u16>) -> bool {
         if mode > super::MOBILITY_AMPHIBIOUS {
             return false;
         }
@@ -339,7 +368,7 @@ impl Battle {
         } else {
             self.occ_note_insert(pos, x, y);
         }
-        let _ = self.register_spawned_unit(id);
+        let _ = self.register_arrival(id, report);
         true
     }
 

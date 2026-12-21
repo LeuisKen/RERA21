@@ -125,6 +125,9 @@ impl Default for VeteranGlobals {
 /// CombatDamage overlays that bind at rules load (not per-weapon).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CombatGlobals {
+    pub player_scatter: bool,
+    pub guard_scatter: bool,
+    pub guard_retaliate: bool,
     pub c4_delay_ticks: u32,
     pub c4_warhead: String,
     pub occupy_weapon_range_cells: i32,
@@ -154,6 +157,9 @@ pub struct CombatGlobals {
 impl Default for CombatGlobals {
     fn default() -> Self {
         Self {
+            player_scatter: false,
+            guard_scatter: true,
+            guard_retaliate: true,
             c4_delay_ticks: 0,
             c4_warhead: String::new(),
             occupy_weapon_range_cells: DEFAULT_OCCUPY_RANGE_CELLS,
@@ -230,7 +236,7 @@ impl Default for SlaveMinerGlobals {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParadropEntry {
     pub infantry: String,
-    pub count: u16,
+    pub count: u32,
 }
 
 /// Allied / Soviet / Yuri / Amer paradrop tables + plane / radius.
@@ -244,6 +250,8 @@ pub struct ParadropGlobals {
     pub plane: String,
     /// Plane distance to the drop target, in 1/256 cells.
     pub radius_leptons: u32,
+    /// Terminal descent speed in leptons per simulation tick.
+    pub fall_speed: u32,
 }
 
 impl Default for ParadropGlobals {
@@ -255,6 +263,7 @@ impl Default for ParadropGlobals {
             yuri: Vec::new(),
             plane: "PDPLANE".to_string(),
             radius_leptons: 1024,
+            fall_speed: 3,
         }
     }
 }
@@ -654,6 +663,10 @@ pub struct General {
     pub harvester_too_far: u32,
     pub chrono_harv_too_far: u32,
     pub base_units: Vec<String>,
+    /// Ordered terrain ids. Duplicate entries deliberately weight the random draw.
+    pub mirage_disguises: Vec<String>,
+    pub infantry_blink_ticks: u16,
+    pub attack_cursor_on_disguise: bool,
     pub harvesters_per_refinery: [u32; 3],
     pub ai_slave_miner_number: [u32; 3],
     pub proc_alternate: Vec<String>,
@@ -663,6 +676,8 @@ pub struct General {
     /// RefundPercent millipercent clamped 0..=1000; missing → 0.
     pub refund_percent_1000: u16,
     pub flight_level: u16,
+    /// Height per ten percent increase to normal sight. Zero disables the bonus.
+    pub leptons_per_sight_increase: u32,
     pub cloak_delay: u16,
     pub cloaking_stages: u16,
     /// Preserve fractional cell radii for movement, in 1/256 cell units.
@@ -733,6 +748,9 @@ impl Default for General {
             harvester_too_far: DEFAULT_HARVESTER_TOO_FAR,
             chrono_harv_too_far: DEFAULT_CHRONO_HARV_TOO_FAR,
             base_units: default_base_units(),
+            mirage_disguises: Vec::new(),
+            infantry_blink_ticks: 0,
+            attack_cursor_on_disguise: false,
             harvesters_per_refinery: DEFAULT_HARVESTERS_PER_REFINERY,
             ai_slave_miner_number: DEFAULT_AI_SLAVE_MINER_NUMBER,
             proc_alternate: Vec::new(),
@@ -741,6 +759,7 @@ impl Default for General {
             units_unsellable: false,
             refund_percent_1000: 0,
             flight_level: 0,
+            leptons_per_sight_increase: 0,
             cloak_delay: 0,
             cloaking_stages: 9,
             close_enough_256: 576,
@@ -847,6 +866,12 @@ impl General {
         g.harvester_too_far = parse_harvester_too_far(lookup);
         g.chrono_harv_too_far = parse_chrono_harv_too_far(lookup);
         g.base_units = parse_base_units(lookup);
+        g.mirage_disguises = parse_list(lookup.value("General", "DefaultMirageDisguises").unwrap_or(""));
+        g.infantry_blink_ticks = lookup.value("General", "InfantryBlinkDisguiseTime")
+            .and_then(parse_u16_clamped).unwrap_or_default();
+        g.attack_cursor_on_disguise = parse_bool(
+            lookup.value("General", "AttackCursorOnDisguise").unwrap_or(""), false,
+        );
         g.harvesters_per_refinery = parse_difficulty_triple(
             lookup.value("General", "HarvestersPerRefinery"),
             DEFAULT_HARVESTERS_PER_REFINERY,
@@ -870,6 +895,8 @@ impl General {
             0,
             1000,
         );
+        g.leptons_per_sight_increase = lookup.value("General", "LeptonsPerSightIncrease")
+            .and_then(super::parse_u32_clamped).unwrap_or(0);
         g.flight_level = parse_u16_clamped(lookup.value("General", "FlightLevel").unwrap_or(""))
             .unwrap_or(0);
         g.cloak_delay =
@@ -1137,6 +1164,9 @@ fn parse_veteran(lookup: &SectionIndex<'_>) -> VeteranGlobals {
 
 fn parse_combat(lookup: &SectionIndex<'_>) -> CombatGlobals {
     let mut c = CombatGlobals::default();
+    c.player_scatter = parse_bool(lookup.value("CombatDamage", "PlayerScatter").unwrap_or(""), false);
+    c.guard_scatter = parse_bool(lookup.value("Guard", "Scatter").unwrap_or(""), true);
+    c.guard_retaliate = parse_bool(lookup.value("Guard", "Retaliate").unwrap_or(""), true);
     c.c4_delay_ticks =
         parse_nonneg_minutes_ticks_900(lookup.value("CombatDamage", "C4Delay").unwrap_or(""))
             .unwrap_or(0);
@@ -1361,43 +1391,22 @@ fn parse_paradrop(lookup: &SectionIndex<'_>) -> ParadropGlobals {
     if let Some(radius) = lookup.value("General", "ParadropRadius").and_then(super::parse_u32_clamped) {
         p.radius_leptons = radius;
     }
+    if let Some(rate) = lookup.value("General", "ParachuteMaxFallRate").and_then(parse_i32_floor)
+        && rate < 0
+    {
+        p.fall_speed = rate.unsigned_abs();
+    }
     p
 }
 
 fn parse_paradrop_squad(inf_raw: &str, num_raw: &str) -> Vec<ParadropEntry> {
-    let infs = parse_list(inf_raw);
-    let mut nums = Vec::new();
-    for part in num_raw.split(',') {
-        let trimmed = part.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let n = match parse_number(trimmed) {
-            Some(v) if v.is_finite() => {
-                let t = v.trunc() as i64;
-                if t <= 0 {
-                    0
-                } else if t > i64::from(u16::MAX) {
-                    u16::MAX
-                } else {
-                    t as u16
-                }
-            }
-            _ => 0,
-        };
-        nums.push(n);
-    }
-    let mut out = Vec::new();
-    for (inf, &count) in infs.iter().zip(nums.iter()) {
-        if count == 0 {
-            continue;
-        }
-        out.push(ParadropEntry {
-            infantry: inf.clone(),
-            count,
-        });
-    }
-    out
+    // Preserve paired indexes, including empty rows. Never shift a later
+    // passenger count onto an earlier type after a malformed entry.
+    inf_raw.split(',').zip(num_raw.split(',')).filter_map(|(inf, n)| {
+        let infantry = clamp_name(inf.trim());
+        let count = super::parse_u32_clamped(n.trim())?;
+        (!infantry.is_empty() && count > 0).then_some(ParadropEntry { infantry, count })
+    }).collect()
 }
 
 fn parse_prism(lookup: &SectionIndex<'_>) -> PrismGlobals {

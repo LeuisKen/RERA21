@@ -938,6 +938,7 @@ impl Battle {
         };
         self.agents[i].garrison_target = None;
         self.assign_explicit_attack(i, target);
+        self.agents[i].neutral_fire = self.units[ti].side == super::SIDE_NEUTRAL;
         self.agents[i].sleeping = false;
         self.agents[i].hunting = false;
     }

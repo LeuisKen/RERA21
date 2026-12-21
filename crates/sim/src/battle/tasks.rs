@@ -57,6 +57,8 @@ impl Battle {
         // occupied berths, including ticks on which both timers expire.
         self.inspect_airports();
         self.reposition_obscured_vehicles();
+        // Test the actual locomotor after a move or turn commits, not its order.
+        self.visit_disguises();
         // Perception after movers: restamp sensors / gap / psychic to new cells
         // before projectile & combat gates that read cloak / disguise / sensors.
         self.tick_detection();

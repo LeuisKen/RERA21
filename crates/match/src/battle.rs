@@ -2,8 +2,11 @@
 mod abilities;
 pub(crate) mod houses;
 mod actions;
+pub use rera21_sim::battle::MemberAction;
 mod bindings;
 mod construction;
+mod camouflage;
+pub use camouflage::{Camouflage, TerrainImage};
 mod deploy;
 mod effects;
 mod facilities;
@@ -47,7 +50,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use vision::{
     RadarHud, SightSource, VisionDto, VisionState, ally_reveal_applies, ingest_sim_radar,
-    shares_live_sight, sight_radius, sim_unit_visible_to_player, sync_detection_after_tick,
+    shares_live_sight, sim_unit_visible_to_player, sync_detection_after_tick,
 };
 
 use crate::clock::MatchClock;
@@ -329,10 +332,19 @@ pub enum Request {
     Move { ids: Vec<u32>, x: i32, y: i32 },
     #[serde(rename = "gather")]
     Gather { ids: Vec<u32>, x: i32, y: i32 },
+    /// Local object click. Do not expose a generic order through the wire protocol.
+    #[serde(skip)]
+    GroupTarget { ids: Vec<u32>, target: u32 },
     #[serde(rename = "dock")]
     Dock { ids: Vec<u32>, target: u32 },
     #[serde(rename = "attack")]
     Attack { ids: Vec<u32>, target: u32 },
+    #[serde(rename = "attackTerrain")]
+    AttackTerrain {
+        ids: Vec<u32>, x: i32, y: i32,
+        #[serde(default)]
+        force: bool,
+    },
     #[serde(rename = "produce")]
     Produce { kind: u8 },
     #[serde(rename = "cancel")]
@@ -701,6 +713,8 @@ pub struct BattleSession {
     opponents: Vec<opponent::Opponent>,
     vision: Option<VisionState>,
     screen_sight: Option<ScreenSight>,
+    observer_rings: vision::ObserverRings,
+    satellite: vision::SatelliteSight,
     /// Unit ids already passed to `Mission::register_owner`.
     registered_owners: HashSet<u32>,
     /// `Basic.Player` house name for side-0 defaults; campaign only.
@@ -775,6 +789,8 @@ impl Default for BattleSession {
             opponents: Vec::new(),
             vision: None,
             screen_sight: None,
+            observer_rings: vision::ObserverRings::default(),
+            satellite: vision::SatelliteSight::default(),
             registered_owners: HashSet::new(),
             player_house: None,
             wings: wings::Wings::default(),
@@ -1450,6 +1466,18 @@ impl BattleSession {
         self.battle.as_ref().is_some_and(|b| b.is_player_engineer(id))
     }
 
+    /// Friendly structures and neutral shelters use the service cursor even
+    /// when at full health. Other houses use the capture cursor.
+    pub fn engineer_service_site(&self, target: u32) -> bool {
+        self.battle.as_ref().is_some_and(|battle| {
+            unit_by_sorted_id(battle.units(), target).is_some_and(|u| {
+                u.kind == KIND_BASE && u.hp > 0 && unit_visible(u, self.vision.as_ref(), battle)
+                    && (battle.allied(SIDE_PLAYER, u.side)
+                        || (u.side == SIDE_NEUTRAL && battle.is_shelter(target)))
+            })
+        })
+    }
+
     pub fn boarding_approach(&self, ids: &[u32], target: u32) -> bool {
         self.battle.as_ref().is_some_and(|battle|
             ids.iter().any(|&id| battle.boarding_into(id, target)))
@@ -1483,6 +1511,52 @@ impl BattleSession {
             unit_visible(unit, self.vision.as_ref(), battle)
                 && battle.can_player_attack(ids, target)
         })
+    }
+
+    fn group_selection(&self, ids: &[u32], target: u32) -> Option<&Battle> {
+        let battle = self.battle.as_ref()?;
+        let tgt = unit_by_sorted_id(battle.units(), target)?;
+        (valid_ids_len(ids) && tgt.hp > 0 && unit_visible(tgt, self.vision.as_ref(), battle)
+            && player_owned(battle, ids)).then_some(battle)
+    }
+
+    pub fn group_pointer(&self, ids: &[u32], target: u32) -> Option<MemberAction> {
+        self.group_selection(ids, target)?.group_pointer(ids, target)
+    }
+
+    fn group_target(&mut self, ids: Vec<u32>, target: u32) -> BattleResponse {
+        if self.group_selection(&ids, target).is_none() {
+            return BattleResponse::error("invalid_request");
+        }
+        let battle = self.battle.as_mut().expect("validated battle");
+        // The simulation resolves the current pointer and validates each
+        // recipient once, without a second ranking pass on release.
+        let recipients = battle.order_group_target(ids, target);
+        if let Some(&first) = recipients.first() {
+            let tick = battle.tick_count();
+            self.harvest.interrupt(&recipients, tick);
+            if let Some(mission) = self.mission.as_mut() {
+                mission.detach_orders(&recipients);
+            }
+            // Never acknowledge a rejected member. Mixed attacks still have
+            // exactly one voice response, including mind-control weapons.
+            let mut shooters = recipients.iter().copied().filter(|&id| {
+                battle.player_order_target(id) == Some(OrderTarget::Attack { target })
+            });
+            if let Some(unit) = shooters.next() {
+                let control = core::iter::once(unit).chain(shooters).any(|id| {
+                    self.unit_meta.get(&id)
+                        .and_then(|m| m.type_id.as_deref())
+                        .and_then(|tid| self.rules.as_ref().and_then(|r| r.get(tid)))
+                        .is_some_and(|t| t.special.capacity > 0)
+                });
+                self.feedback.record_order(OrderKind::Attack, tick, unit, -1, -1, target, control);
+            } else if battle.player_interaction_target(first) == Some(target) {
+                self.feedback.record_order(OrderKind::Occupy, tick, first, -1, -1, target, false);
+            }
+            self.refresh_session_vision();
+        }
+        self.snapshot_shots(Vec::new(), Vec::new())
     }
 
     /// Resolve a special click using live rules. No path queries or order mutation here.
@@ -1812,7 +1886,8 @@ impl BattleSession {
             Request::Move { ids, x, y } => self.move_units(&ids, x, y),
             Request::Gather { ids, x, y } => self.gather_units(&ids, x, y),
             Request::Dock { ids, target } => self.dock_miners(&ids, target),
-            Request::Attack { ids, target } => self.attack_units(&ids, target),
+            Request::Attack { ids, target } => self.attack_units(&ids, target, false),
+            Request::AttackTerrain { ids, x, y, force } => self.attack_terrain(ids, x, y, force),
             Request::Produce { kind } => self.produce_unit(kind),
             Request::Cancel {} => self.cancel_produce(),
             Request::Repair { id } => self.repair_unit(id),
@@ -1839,6 +1914,7 @@ impl BattleSession {
             Request::PlantCharge { id, target } => self.plant_timed_charge(id, target),
             Request::DisarmCharge { ids, target } => self.disarm_charge(&ids, target),
             Request::Demolish { id, target } => self.demolish_building(id, target),
+            Request::GroupTarget { ids, target } => self.group_target(ids, target),
             Request::Garrison { ids, target } => self.garrison_units(&ids, target),
             Request::Support { key, x, y } => self.activate_support(&key, x, y),
         }
@@ -1888,6 +1964,8 @@ impl BattleSession {
                 Ok(battle) => battle,
                 Err(code) => return BattleResponse::error(code),
             };
+        let mut support = support::Support::new(req.rules.as_ref(), req.faction);
+        support.configure_airspace(&req, rules.as_ref());
         let campaign_houses = houses::initialize(&mut prepared, &req);
         if opening.is_some() {
             prepared.start_object_visits(&req.placement_order);
@@ -2072,7 +2150,6 @@ impl BattleSession {
         }
 
         // Support catalog before tick-0 effects so 129/132/133 can touch owned charges.
-        let mut support = support::Support::new(req.rules.as_ref(), req.faction);
         support.configure_sky(environment.dominator_interval, environment.ambient_step_1000, environment.dominator.ambient);
         support.sync(&prepared, &unit_meta, factory.control_powered());
 
@@ -2260,22 +2337,10 @@ impl BattleSession {
             }
         }
 
-        let mut screen_sight = req.shroud.then(|| ScreenSight::new(req.width, req.height,
+        let screen_sight = req.shroud.then(|| ScreenSight::new(req.width, req.height,
             req.rules.as_ref().and_then(|r| section_entry(r,"General","RevealByHeight"))
                 .is_none_or(|v| !matches!(v.split(';').next().unwrap_or("").trim().to_ascii_lowercase().as_str(),"no"|"false"|"0"))));
-        let vision = if req.shroud {
-            let mut vision = VisionState::new(req.width, req.height);
-            let mut sources = Vec::new();
-            collect_sight_sources(&prepared, &unit_meta, &mut sources, screen_sight.as_mut());
-            vision.refresh_from(&sources);
-            // Scripted effects apply after live sight so reveal/hide can override.
-            if let Some(mission) = mission.as_mut() {
-                apply_sight_effects(&mut vision, screen_sight.as_mut(), &prepared, mission.drain_sight());
-            }
-            Some(vision)
-        } else {
-            None
-        };
+        let vision = req.shroud.then(|| VisionState::new(req.width, req.height));
 
         // After tick-0 mission work; borrow rules sections before `req` ends.
         let mut facilities = facilities::Facilities::new(req.rules.as_ref(), &prepared, &unit_meta);
@@ -2332,6 +2397,10 @@ impl BattleSession {
         self.opponents = opponents;
         self.vision = vision;
         self.screen_sight = screen_sight;
+        self.observer_rings = vision::ObserverRings::for_profile(
+            profile.id, self.rules.as_ref().map_or(0, |r| r.general.leptons_per_sight_increase),
+        );
+        self.satellite = vision::SatelliteSight::default();
         self.registered_owners = registered_owners;
         self.player_house = player_house;
         self.wings = wings::Wings::default();
@@ -2361,6 +2430,15 @@ impl BattleSession {
                     .players_mut()
                     .set_credits(opp.side(), opp.credits());
             }
+        }
+        // Bind tick-zero arrivals before revealing. Mission effects override live sight.
+        if self.vision.is_some() {
+            self.paint_local_vision();
+        }
+        if let (Some(vision), Some(mission), Some(battle)) =
+            (self.vision.as_mut(), self.mission.as_mut(), self.battle.as_ref())
+        {
+            apply_sight_effects(vision, self.screen_sight.as_mut(), battle, mission.drain_sight());
         }
         // Seed shared vision + AllyReveal for seats that already share alliances.
         self.sync_opening_shared_vision();
@@ -2575,6 +2653,7 @@ impl BattleSession {
                 && battle.winner().is_none()
             {
                 self.harvest.visit_missions(battle, rules, &self.unit_meta);
+                self.support.visit_transports(battle, rules, &mut self.unit_meta, &mut self.next_id);
             }
             let sight = self.apply_mission_tick(selected);
             self.sync_campaign_winner();
@@ -3029,7 +3108,7 @@ impl BattleSession {
         self.snapshot_shots(Vec::new(), Vec::new())
     }
 
-    fn attack_units(&mut self, ids: &[u32], target: u32) -> BattleResponse {
+    fn attack_units(&mut self, ids: &[u32], target: u32, terrain: bool) -> BattleResponse {
         if !valid_ids_len(ids) {
             return BattleResponse::error("invalid_request");
         }
@@ -3039,14 +3118,10 @@ impl BattleSession {
         if !player_owned(battle, ids) || !enemy_target(battle, target) {
             return BattleResponse::error("invalid_request");
         }
-        if let Some(vision) = self.vision.as_ref() {
-            let visible = battle
-                .units()
-                .iter()
-                .any(|unit| unit.id == target && unit.hp > 0 && unit_visible(unit, Some(vision), battle));
-            if !visible {
-                return BattleResponse::error("invalid_request");
-            }
+        if !terrain && !unit_by_sorted_id(battle.units(), target)
+            .is_some_and(|u| u.hp > 0 && unit_visible(u, self.vision.as_ref(), battle))
+        {
+            return BattleResponse::error("invalid_request");
         }
         let tick = battle.tick_count();
         // An enemy can be valid while every selected weapon is ineligible.
@@ -3665,6 +3740,7 @@ impl BattleSession {
                     insignificant,
                     false,
                 );
+                self.refresh_session_vision();
                 self.snapshot_shots(Vec::new(), Vec::new())
             }
             Err(code) => BattleResponse::error(code),
@@ -4287,25 +4363,22 @@ impl BattleSession {
         if !reveal_a && !reveal_b {
             return;
         }
-        let mut jobs: Vec<(u8, u32, i32, i32, i32, i32, i32)> = Vec::new();
+        let mut jobs = Vec::new();
         for unit in battle.units() {
             if unit.hp <= 0 || unit.kind != KIND_BASE {
                 continue;
             }
-            let (fw, fh) = battle
-                .structure_size(unit.id)
-                .unwrap_or((1, 1));
-            let radius = sight_radius(battle, unit.id, self.unit_meta.get(&unit.id).and_then(|m| m.sight));
+            let radius = self.observer_rings.radius(battle, unit.id, self.unit_meta.get(&unit.id).and_then(|m| m.sight), observer_floor(battle, unit.x, unit.y));
             if reveal_a && unit.side == b {
-                jobs.push((a, unit.id, unit.x, unit.y, fw, fh, radius));
+                jobs.push((a, unit.x, unit.y, radius));
             }
             if reveal_b && unit.side == a {
-                jobs.push((b, unit.id, unit.x, unit.y, fw, fh, radius));
+                jobs.push((b, unit.x, unit.y, radius));
             }
         }
         drop(battle);
-        for (viewer, _id, x, y, fw, fh, radius) in jobs {
-            self.reveal_building_to(viewer, x, y, fw, fh, radius);
+        for (viewer, x, y, radius) in jobs {
+            self.reveal_building_to(viewer, x, y, radius);
         }
     }
 
@@ -4326,10 +4399,9 @@ impl BattleSession {
             return;
         }
         let owner = unit.side;
-        let (fw, fh) = battle.structure_size(id).unwrap_or((1, 1));
         let x = unit.x;
         let y = unit.y;
-        let radius = sight_radius(battle, id, self.unit_meta.get(&id).and_then(|m| m.sight));
+        let radius = self.observer_rings.radius(battle, id, self.unit_meta.get(&id).and_then(|m| m.sight), observer_floor(battle, unit.x, unit.y));
         let mut viewers: Vec<u8> = Vec::new();
         for side in 0..=SKIRMISH_SIDE_MAX {
             if side == owner || !battle.is_combatant(side) {
@@ -4353,20 +4425,23 @@ impl BattleSession {
         }
         drop(battle);
         for viewer in viewers {
-            self.reveal_building_to(viewer, x, y, fw, fh, radius);
+            self.reveal_building_to(viewer, x, y, radius);
         }
     }
 
-    fn reveal_building_to(&mut self, viewer: u8, x: i32, y: i32, fw: i32, fh: i32, radius: i32) {
-        if let Some(bank) = self.bindings.vision_bank_mut() {
-            let _ = bank.reveal_building_for(viewer, x, y, fw, fh, radius);
+    fn reveal_building_to(&mut self, viewer: u8, x: i32, y: i32, radius: i32) {
+        if radius == 0 {
+            return;
         }
-        if viewer == 0 {
+        if let Some(bank) = self.bindings.vision_bank_mut() {
+            let _ = bank.reveal_building_for(viewer, x, y, 1, 1, radius);
+        }
+        if viewer == SIDE_PLAYER {
             if let Some(vision) = self.vision.as_mut() {
-                vision.reveal_building(x, y, fw, fh, radius);
-                if let (Some(screen),Some(battle)) = (&mut self.screen_sight, &self.battle) {
+                vision.reveal_building(x, y, 1, 1, radius);
+                if let (Some(screen), Some(battle)) = (&mut self.screen_sight, &self.battle) {
                     let dz = ground_sight_shift(battle, x, y);
-                    screen.plane.reveal_building(x-dz, y-dz, fw, fh, radius);
+                    screen.plane.reveal_building(x - dz, y - dz, 1, 1, radius);
                 }
             }
         }
@@ -5004,17 +5079,55 @@ impl BattleSession {
         Some((layer.revision(), layer.explored_bytes()))
     }
 
-    fn refresh_session_vision(&mut self) {
-        {
-            let Some(battle) = self.battle.as_ref() else {
-                return;
+    fn paint_local_vision(&mut self) {
+        let mut order = self.sync_satellite();
+        let Some(battle) = self.battle.as_ref() else {
+            return;
+        };
+        collect_sight_sources(
+            battle, &self.unit_meta, self.observer_rings, &mut self.sight_scratch,
+            self.screen_sight.as_mut(), order.as_mut(),
+        );
+        // Leaving a transport activates the passenger in midair. Its initial
+        // look uses the release height. Falling in place does not sweep a
+        // column of cells; landing resumes ordinary unit observation.
+        for (drop, visit) in self.support.released_at(battle.tick_count()) {
+            if !sight_contributor(battle, drop.side) {
+                continue;
+            }
+            let Some(unit) = self.rules.as_ref().and_then(|r| r.get(&drop.type_id)) else {
+                continue;
             };
-            collect_sight_sources(battle, &self.unit_meta, &mut self.sight_scratch, self.screen_sight.as_mut());
+            if unit.sight == 0 {
+                continue;
+            }
+            let floor = observer_floor(battle, drop.x, drop.y);
+            let z = floor.saturating_add(i32::try_from(drop.height).unwrap_or(i32::MAX));
+            let radius = self.observer_rings.ring(self.observer_rings.elevated(unit.sight, z));
+            let offset = ScreenSight::height_shift(z) - ScreenSight::height_shift(floor);
+            if let Some(visits) = order.as_mut() {
+                visits.push((visit, self.sight_scratch.len()));
+            }
+            self.sight_scratch.push(SightSource::observer(drop.x - offset, drop.y - offset, radius));
+            if let Some(layer) = self.screen_sight.as_mut() {
+                layer.sources.push((SightSource::observer(drop.x, drop.y, radius), z));
+            }
         }
-        if let Some(vision) = self.vision.as_mut() {
-            vision.refresh_from(&self.sight_scratch);
+        if let Some(world) = self.vision.as_mut() {
+            if let (Some(order), Some(screen)) = (order, self.screen_sight.as_mut()) {
+                self.satellite.rebuild(battle, world, screen, &self.sight_scratch, order);
+            } else {
+                world.refresh_from(&self.sight_scratch);
+                if let Some(layer) = self.screen_sight.as_mut() {
+                    layer.refresh(battle);
+                }
+            }
         }
-        // Multi-faction bank: refresh player layer from the same sources.
+    }
+
+    fn refresh_session_vision(&mut self) {
+        self.paint_local_vision();
+        // Multi-faction bank: share ordinary sources, not the private satellite feed.
         if let Some(bank) = self.bindings.vision_bank_mut() {
             bank.refresh_side(0, &self.sight_scratch);
         }
@@ -5100,7 +5213,7 @@ impl BattleSession {
             controls: controls_snapshot(battle, vision),
             deployed: (!deployed.is_empty()).then(|| deployed.into_boxed_slice()),
             support: self.support.view(),
-            descents: self.support.descents(),
+            descents: self.support.descents(battle, vision),
         }
     }
 }
@@ -5275,6 +5388,10 @@ fn controls_snapshot(battle: &Battle, vision: Option<&VisionState>) -> Option<Bo
 
 use vision::ScreenSight;
 
+fn observer_floor(battle: &Battle, x: i32, y: i32) -> i32 {
+    battle.terrain_grid().and_then(|g| g.get(x, y)).map_or(0, |tile| tile.surface_z(false, 0, 0))
+}
+
 fn ground_sight_shift(battle: &Battle, x: i32, y: i32) -> i32 {
     battle.terrain_grid().and_then(|grid| grid.get(x, y)).map_or(0, |c| i32::from(c.z) / 2)
 }
@@ -5300,8 +5417,10 @@ fn apply_sight_effects(vision: &mut VisionState, mut screen: Option<&mut ScreenS
 fn collect_sight_sources(
     battle: &Battle,
     unit_meta: &HashMap<u32, UnitMeta>,
+    rings: vision::ObserverRings,
     out: &mut Vec<SightSource>,
     mut screen: Option<&mut ScreenSight>,
+    mut order: Option<&mut Vec<(u64, usize)>>,
 ) {
     out.clear();
     if let Some(layer) = screen.as_deref_mut() { layer.sources.clear(); }
@@ -5310,25 +5429,24 @@ fn collect_sight_sources(
             continue;
         }
         let meta = unit_meta.get(&unit.id);
-        let type_id = meta.and_then(|m| m.type_id.as_deref()).unwrap_or("");
-        let (fw, fh) = battle
-            .structure_size(unit.id)
-            .unwrap_or_else(|| factory::foundation_of(type_id, unit.kind));
-        let source = SightSource {
-            x: unit.x,
-            y: unit.y,
-            radius: sight_radius(battle, unit.id, meta.and_then(|m| m.sight)),
-            footprint_w: fw,
-            footprint_h: fh,
-        };
+        let sight = meta.and_then(|m| m.sight);
+        if sight == Some(0) {
+            continue;
+        }
+        let Some([x, y, height]) = battle.sight_origin(ui) else { continue };
+        let radius = rings.radius(battle, unit.id, sight, height);
+        if radius == 0 {
+            continue;
+        }
+        let source = SightSource::observer(unit.x, unit.y, radius);
+        if let Some(visits) = order.as_deref_mut() {
+            visits.push((battle.sight_visit_order(ui), out.len()));
+        }
         out.push(source);
-        if let Some(layer) = screen.as_deref_mut()
-            && let Some([x, y, height]) = battle.sight_origin(ui)
-        {
+        if let Some(layer) = screen.as_deref_mut() {
             layer.sources.push((SightSource { x, y, ..source }, height));
         }
     }
-    if let Some(layer) = screen { layer.refresh(battle); }
 }
 
 fn pair_key(a: u8, b: u8) -> (u8, u8) {
@@ -7891,6 +8009,86 @@ mod tests {
         assert_eq!(map_hp(1, 0, 0), 0);
         assert_eq!(map_hp(1, 0, 2), 2);
         assert_eq!(map_hp(KIND_BASE, 128, i32::MAX), i32::MAX / 2);
+    }
+
+    #[test]
+    fn mirage_mixed_group_sends_only_the_right_weapons_to_the_hidden_object() {
+        for force in [false, true] {
+            let mut session = BattleSession::new();
+            let mut body = start_body();
+            body["rules"] = rules_sections();
+            body["rules"]["General"] = json!([
+                ["DefaultMirageDisguises", "BUSH"], ["AttackCursorOnDisguise", "no"]
+            ]);
+            body["rules"]["VehicleTypes"] = json!([["0","HTK"], ["1","MASK"]]);
+            body["rules"]["MASK"] = json!([
+                ["Strength", "300"], ["Speed", "6"], ["Sight", "6"],
+                ["CanDisguise","yes"], ["DisguiseWhenStill","yes"], ["Primary","none"]
+            ]);
+            body["rules"]["M1Carbine"].as_array_mut().unwrap().push(json!(["TerrainFire", "yes"]));
+            body["types"] = json!({"1":"E1", "2":"MASK", "3":"GACNST", "4":"HTK", "5":"MASK"});
+            body["units"][1]["x"] = json!(5);
+            body["units"][1]["y"] = json!(2);
+            body["units"].as_array_mut().unwrap().extend([
+                json!({"id":4, "side":0, "kind":1, "x":2, "y":1, "hp":210}),
+                json!({"id":5, "side":0, "kind":1, "x":2, "y":3, "hp":210}),
+            ]);
+            assert!(matches!(handle(&mut session, &body), BattleResponse::State { .. }));
+            session.step(1, &[]);
+            assert!(!session.can_attack_terrain(&[4, 5], 5, 2, false));
+            assert!(session.can_attack_terrain(&[5, 4, 1], 5, 2, false));
+            assert!(matches!(session.dispatch(Request::AttackTerrain {
+                ids: vec![5, 4, 1], x: 5, y: 2, force,
+            }), BattleResponse::State { .. }));
+            assert_eq!(session.terrain_attack_endpoint(1), Some((5, 2, 0)));
+            assert_eq!(session.terrain_attack_endpoint(4).is_some(), force);
+            assert_eq!(session.terrain_attack_endpoint(5), None);
+            assert!(matches!(session.player_order_target(5), Some(OrderTarget::Move { .. })));
+        }
+    }
+
+    #[test]
+    fn mirage_visible_terrain_has_no_inspection_or_shroud_leak() {
+        for attack in [true, false] {
+            let mut session = BattleSession::new();
+            let mut body = start_body();
+            body["rules"] = rules_sections();
+            body["rules"]["General"] = json!([
+                ["DefaultMirageDisguises", "BUSH,BUSH"],
+                ["InfantryBlinkDisguiseTime", "21"],
+                ["AttackCursorOnDisguise", if attack { "yes" } else { "no" }]
+            ]);
+            body["rules"]["HTK"] = json!([
+                ["Strength", "300"], ["Speed", "6"], ["Sight", "6"],
+                ["CanDisguise","yes"], ["DisguiseWhenStill","yes"], ["Primary","none"]
+            ]);
+            body["types"] = json!({"1":"E1", "2":"HTK", "3":"GACNST"});
+            body["units"][1]["x"] = json!(4);
+            body["units"][1]["y"] = json!(1);
+            assert!(matches!(handle(&mut session, &body), BattleResponse::State { .. }));
+            let BattleResponse::State { units, .. } = session.step(1, &[]) else {
+                panic!("expected live scene")
+            };
+            let battle = session.battle.as_ref().unwrap();
+            assert_eq!(battle.ability_globals().mirage_len, 2);
+            assert_eq!(battle.terrain_disguise(2).unwrap().blink_ticks, 21);
+            assert!(units.iter().all(|u| u.id != 2));
+            assert_eq!(session.terrain_images().next(), Some(TerrainImage {
+                x: 4, y: 1, lift: 0, type_id: "BUSH",
+            }));
+            assert!(!session.can_attack(&[1], 2));
+            assert_eq!(session.can_attack_terrain(&[1], 4, 1, false), attack);
+            assert!(session.can_attack_terrain(&[1], 4, 1, true));
+            assert!(!session.can_attack_terrain(&[1], 5, 1, true));
+            assert!(matches!(session.dispatch(Request::AttackTerrain {
+                ids: vec![1], x: 4, y: 1, force: !attack,
+            }), BattleResponse::State { .. }));
+            assert_eq!(session.terrain_attack_endpoint(1), Some((4, 1, 0)));
+            session.vision = Some(VisionState::new(8, 6));
+            assert!(session.terrain_images().next().is_none());
+            assert!(!session.can_attack_terrain(&[1], 4, 1, true));
+            assert_eq!(session.terrain_attack_endpoint(1), None);
+        }
     }
 
     #[test]
@@ -12972,6 +13170,32 @@ mod tests {
     }
 
     #[test]
+    fn group_target_keeps_all_attackers_and_emits_one_receipt() {
+        let mut units: Vec<_> = (1..=182).map(|id| json!({
+            "id": id, "side": 0, "kind": 1, "hp": 240,
+            "x": (id - 1) % 16, "y": (id - 1) / 16
+        })).collect();
+        units.push(json!({"id": 183, "side": 1, "kind": 1, "hp": 240, "x": 16, "y": 12}));
+        let mut session = BattleSession::new();
+        let start = json!({"op":"start","profileId":"ra2","width":18,"height":14,
+            "blocked":[],"units":units});
+        assert!(matches!(handle(&mut session, &start), BattleResponse::State { .. }));
+        let ids = (1..=182).rev().chain([2, 40, 182]).collect();
+        assert!(matches!(session.dispatch(Request::GroupTarget { ids, target:183 }),
+            BattleResponse::State { .. }));
+        for id in 1..=182 {
+            assert_eq!(session.player_order_target(id), Some(OrderTarget::Attack { target:183 }));
+        }
+        let receipts = session.drain_feedback();
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0].kind, feedback::OrderFeedback::Attack);
+        assert_eq!(receipts[0].target, 183);
+        assert!(matches!(session.dispatch(Request::GroupTarget { ids: vec![1, 183], target:183 }),
+            BattleResponse::Error { .. }));
+        assert!(session.drain_feedback().is_empty());
+    }
+
+    #[test]
     fn local_move_feedback_is_one_object_per_accepted_order_only() {
         let mut start = start_body();
         start["units"].as_array_mut().unwrap().push(
@@ -13954,7 +14178,7 @@ mod tests {
                     ["Factory", "BuildingType"],
                     ["Owner", "British,French,Germans,Americans,Alliance"],
                     ["TechLevel", "-1"],
-                    ["Sight", "4"]
+                    ["Sight", "5"]
                 ],
                 "GAPOWR": [
                     ["Strength", "750"],
@@ -14054,7 +14278,7 @@ mod tests {
         assert_eq!(queues[0].head.type_id, "GAPOWR");
         assert!(queues[0].head.ready);
 
-        // Explored adjacent pad still places (set_playable / can_place unchanged).
+        // The pad extends five cells from the yard anchor. Both columns are explored.
         assert!(session.explored_cell(6, 2));
         assert!(session.explored_cell(7, 3));
         let placed = handle(
@@ -14104,6 +14328,142 @@ mod tests {
                 {"id": 2, "side": 1, "kind": 1, "x": 11, "y": 9, "hp": 240}
             ]
         })
+    }
+
+    #[test]
+    fn yard_sight_does_not_extend_from_each_cell_of_its_foundation() {
+        let mut body = delivery_place_start();
+        body["shroud"] = json!(true);
+        let mut session = BattleSession::new();
+        assert!(matches!(handle(&mut session, &body), BattleResponse::State { .. }));
+        // Sight 4 from (2,2) reaches the near edge of a 2x2 pad but not the far one.
+        assert!(session.explored_cell(6, 2));
+        assert!(!session.explored_cell(7, 3));
+        assert!(!session.placement_explored(6, 2, 2, 2));
+        assert!(session.placement_explored(0, 2, 2, 2));
+    }
+
+    #[test]
+    fn satellite_loss_restores_only_the_yard_observer_on_flat_ground() {
+        let mut body = delivery_place_start();
+        body["shroud"] = json!(true);
+        body["width"] = json!(48);
+        body["height"] = json!(48);
+        body["rules"]["GACNST"][6] = json!(["Sight", "8"]);
+        body["units"][0]["x"] = json!(20);
+        body["units"][0]["y"] = json!(20);
+        body["units"][1]["x"] = json!(43);
+        body["units"][1]["y"] = json!(43);
+        body["rules"]["GAPOWR"].as_array_mut().unwrap().push(json!(["SpySat", "yes"]));
+        body["types"]["3"] = json!("GAPOWR");
+        body["units"].as_array_mut().unwrap().push(json!(
+            {"id":3, "side":0, "kind":2, "x":4, "y":4, "hp":750}
+        ));
+        let mut session = BattleSession::new();
+        assert!(matches!(handle(&mut session, &body), BattleResponse::State { .. }));
+        assert!(session.explored_cell(44, 44));
+        let sold = handle(&mut session, &json!({"op":"sell", "id":3}));
+        assert!(matches!(sold, BattleResponse::State { .. }));
+        for _ in 0..2 {
+            for layer in [session.vision.as_ref().unwrap(), &session.screen_sight.as_ref().unwrap().plane] {
+                for (dy, reach) in [8, 8, 7, 7, 6, 6, 5, 3, 1].into_iter().enumerate() {
+                    let y = 20 + dy as i32;
+                    assert!(layer.is_explored(20 + reach, y));
+                    assert!(!layer.is_explored(21 + reach, y));
+                }
+                assert!(!layer.is_explored(20, 29));
+                assert!(!layer.is_explored(44, 44));
+            }
+            session.refresh_session_vision();
+        }
+    }
+
+    #[test]
+    fn satellite_build_reveals_both_planes_only_after_buildup_and_sell_resets() {
+        let mut session = BattleSession::new();
+        let mut body = delivery_place_start();
+        body["shroud"] = json!(true);
+        body["rules"]["GACNST"][6] = json!(["Sight", "8"]);
+        body["rules"]["General"] = json!([["BuildupTime", "0.01"]]);
+        let site = body["rules"]["GAPOWR"].as_array_mut().unwrap();
+        site[2] = json!(["Power", "-100"]);
+        site.extend([json!(["SpySat", "yes"]), json!(["Radar", "yes"]), json!(["Powered", "yes"])]);
+        let verify = |session: &mut BattleSession, revealed: bool| {
+            assert_eq!(session.explored_cell(11, 9), revealed);
+            assert_eq!(session.screen_sight.as_ref().unwrap().plane.is_explored(11, 9), revealed);
+            assert!(session.explored_cell(2, 2));
+            assert_eq!(session.local_radar_online(), Some(false));
+            let BattleResponse::State { units, .. } = handle(session, &json!({"op":"state"})) else {
+                panic!("lost session");
+            };
+            assert_eq!(units.iter().any(|u| u.id == 2), revealed);
+        };
+        assert!(matches!(handle(&mut session, &body), BattleResponse::State { .. }));
+        verify(&mut session, false);
+        let build = json!({"op":"build", "typeId":"GAPOWR"});
+        assert!(matches!(handle(&mut session, &build), BattleResponse::State { .. }));
+        for _ in 0..2 {
+            handle(&mut session, &json!({"op":"step", "ticks":8}));
+        }
+        let place = json!({"op":"place", "x":6, "y":2, "typeId":"GAPOWR"});
+        assert!(matches!(handle(&mut session, &place), BattleResponse::State { .. }));
+        assert!(session.buildup(3).is_some());
+        for _ in 0..16 {
+            if session.buildup(3).is_none() {
+                break;
+            }
+            verify(&mut session, false);
+            handle(&mut session, &json!({"op":"step", "ticks":1}));
+        }
+        assert!(session.buildup(3).is_none());
+        verify(&mut session, true);
+        let revision = session.projected_shroud().unwrap().0;
+        handle(&mut session, &json!({"op":"step", "ticks":1}));
+        assert_eq!(session.projected_shroud().unwrap().0, revision);
+        let sell = json!({"op":"sell", "id":3});
+        assert!(matches!(handle(&mut session, &sell), BattleResponse::State { .. }));
+        verify(&mut session, false);
+    }
+
+    #[test]
+    fn satellite_opening_limits_coverage_to_owner_and_respects_overlapping_hostile_fields() {
+        let mut session = BattleSession::new();
+        let mut body = delivery_place_start();
+        body["shroud"] = json!(true);
+        body["width"] = json!(40);
+        body["height"] = json!(24);
+        body["rules"]["GACNST"].as_array_mut().unwrap().push(json!(["SpySat", "yes"]));
+        body["rules"]["BuildingTypes"].as_array_mut().unwrap().push(json!(["2", "FIELD"]));
+        body["rules"]["FIELD"] = json!([
+            ["Power", "-75"], ["Strength", "500"], ["Powered", "yes"],
+            ["GapGenerator", "yes"], ["GapRadiusInCells", "3"]
+        ]);
+        for (id, x, name, hp) in [(3, 20, "FIELD", 500), (4, 24, "FIELD", 500), (5, 32, "GAPOWR", 750)] {
+            body["types"][id.to_string()] = json!(name);
+            body["units"].as_array_mut().unwrap().push(json!(
+                {"id":id, "side":1, "kind":2, "x":x, "y":16, "hp":hp}
+            ));
+        }
+        let check = |s: &BattleSession, x: i32, visible: bool| {
+            assert_eq!(s.explored_cell(x, 16), visible);
+            assert_eq!(s.screen_sight.as_ref().unwrap().plane.is_explored(x, 16), visible);
+        };
+        assert!(matches!(handle(&mut session, &body), BattleResponse::State { .. }));
+        check(&session, 16, true);
+        check(&session, 19, false);
+        check(&session, 22, false);
+        assert!(!session.bindings.vision_bank().unwrap().get(0).unwrap().is_explored(16, 16));
+        assert!(session.battle.as_mut().unwrap().power_damage(3, 2000, 1, 0, true) > 0);
+        session.refresh_session_vision();
+        check(&session, 19, true);
+        check(&session, 22, false);
+        assert!(session.battle.as_mut().unwrap().power_damage(5, 2000, 1, 0, true) > 0);
+        session.refresh_session_vision();
+        check(&session, 22, true);
+        // A new session must seed fresh satellite state even if both start online.
+        assert!(matches!(handle(&mut session, &body), BattleResponse::State { .. }));
+        check(&session, 16, true);
+        check(&session, 22, false);
     }
 
     #[test]

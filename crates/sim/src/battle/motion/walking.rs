@@ -129,6 +129,20 @@ impl Battle {
         })
     }
 
+    /// Walking passengers have already reserved their landing slot. Begin
+    /// the real foot trajectory at the shared center of the doorway.
+    pub(in crate::battle) fn walk_from_door(&mut self, ui: usize, door: (i32, i32)) -> u16 {
+        let unit = self.units[ui];
+        let spot = self.unit_sub_cell(unit.id).unwrap_or(0);
+        let (x, y) = offset(spot);
+        let leg = WalkLeg {
+            spot,
+            dx: (unit.x - door.0) * 256 + x,
+            dy: (unit.y - door.1) * 256 + y,
+        };
+        self.commit_walk(ui, leg, false)
+    }
+
     pub(in crate::battle) fn commit_walk(
         &mut self,
         ui: usize,

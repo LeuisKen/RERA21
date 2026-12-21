@@ -53,6 +53,9 @@ pub enum InstantAim {
 /// `beam`: weapon-slot `IsRadBeam` RGB (independent of `RadLevel`); `None` = no beam tracer.
 #[derive(Clone, Copy, Default, Debug, Eq, PartialEq)]
 pub struct Ballistics {
+    /// A committed shot exposes the real body without changing the stored terrain.
+    pub disguise_flash_ticks: u16,
+    pub terrain_fire: bool,
     /// Measure from the firer's cell centre while retaining the target's actual position.
     pub cell_rangefinding: bool,
     /// Ground infantry action frames before a contact weapon is released.
@@ -582,8 +585,9 @@ impl Battle {
         if self.units[ai].hp <= 0 || self.units[ti].hp <= 0 {
             return false;
         }
-        // Cloak / disguise: undetected targets are never fired on (matches targeting).
-        if !self.auto_target_visible(ai, ti) {
+        // Terrain camouflage blocks passive acquisition, not a weapon already
+        // aimed at the object. True cloaking still interrupts the shot.
+        if !self.tracked_target_visible(ai, ti) {
             return false;
         }
         let Some(payload) = self.shot_payload(ai, ti) else {
@@ -1145,6 +1149,12 @@ impl Battle {
 
     /// Update `Agent::burst` / cooldown after a shot that actually fires.
     fn apply_burst_after_fire(&mut self, ai: usize, to_id: u32, ballistics: &Ballistics, rof: u16) {
+        if ballistics.disguise_flash_ticks != 0
+            && let Some(row) = self.abilities.rows.get_mut(ai)
+            && row.disguise.when_still
+        {
+            row.disguise.flash_until = self.tick.saturating_add(u32::from(ballistics.disguise_flash_ticks));
+        }
         // Target switch mid-volley: drop the old commitment before starting anew.
         if self.agents[ai].burst.left > 0 && self.agents[ai].burst.target != to_id {
             self.agents[ai].burst = BurstState::default();
@@ -1477,6 +1487,9 @@ impl Battle {
                     flight.firer_side,
                     before.saturating_sub(after),
                 ));
+                if after > 0 {
+                    self.scatter_on_wound(vi, flight.from_id, flight.firer_side);
+                }
             }
             // Campaign only: real HP drop before cull (incl. splash kills). Non-campaign skips.
             // Combat detonations are always sourced (`is_combat=true`); never confuse with script.
@@ -1495,7 +1508,7 @@ impl Battle {
                 primary_hurt = true;
                 // Friendly fire (affects_allies / allied firer) must not arm player retaliate.
                 if self.units[vi].side == SIDE_PLAYER
-                    && self.hostile(flight.firer_side, self.units[vi].side)
+                    && self.retaliation_source(vi, flight.from_id, flight.firer_side).is_some()
                 {
                     self.agents[vi].retaliate = true;
                 }
@@ -1707,27 +1720,14 @@ impl Battle {
         let Some(ti) = self.index_of(flight.to_id) else {
             return;
         };
-        if self.units[ti].hp <= 0 {
-            return;
-        }
-        // Allied / friendly-fire primaries do not counter; hostile seat 4 does.
-        if !self.hostile(flight.firer_side, self.units[ti].side) {
-            return;
-        }
         let idle = matches!(self.agents[ti].order, Order::Idle);
         if !idle && self.agents[ti].motion.jet == 0 {
             return;
         }
-        if !self.has_weapon(ti) {
-            return;
-        }
-        let Some(ai) = self.index_of(flight.from_id) else {
+        let Some(ai) = self.retaliation_source(ti, flight.from_id, flight.firer_side) else {
             return;
         };
-        if self.units[ai].hp <= 0 {
-            return;
-        }
-        if !self.can_engage_target(ti, ai) {
+        if !self.has_weapon(ti) || !self.can_engage_target(ti, ai) {
             return;
         }
         let attacker_id = flight.from_id;
@@ -3492,10 +3492,12 @@ mod tests {
             hp_far,
             "distant seat 1 stays out of the primary hit"
         );
-        assert!(
-            matches!(b.agents[ai(&b, 2)].order, Order::Idle),
-            "allied friendly-fire must not retaliate"
-        );
+        // An allied computer sentry can leave the impact area but must
+        // neither shoot the ally nor schedule a deferred counterattack.
+        let victim = &b.agents[ai(&b, 2)];
+        assert!(matches!(victim.order, Order::Move { .. }));
+        assert_eq!(victim.maneuver, crate::battle::maneuvers::Maneuver::GuardMove);
+        assert!(!victim.retaliate);
         assert!(!b.agents[ai(&b, 1)].retaliate);
     }
 

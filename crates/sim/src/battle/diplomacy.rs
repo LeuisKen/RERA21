@@ -308,6 +308,17 @@ impl Battle {
         }
     }
 
+    /// Retaliation consults the receiver's declaration only. A change of
+    /// control after launch must not replace the projectile's owner.
+    pub(super) fn hostile_damage_source(&self, victim: usize, source: usize, owner: u8) -> bool {
+        if self.campaign && self.units[source].side == owner
+            && let (Some(a), Some(b)) = (self.controlling_house(victim), self.controlling_house(source))
+        {
+            return a != b && !self.diplomacy.house_links.contains(&(a, b));
+        }
+        self.orders_hostile(self.units[victim].side, owner)
+    }
+
     /// Both participants must accept the other. A tactical ally side alone
     /// does not imply consent from every house represented by that side.
     pub(super) fn mutual_order_partners(&self, i: usize, j: usize) -> bool {

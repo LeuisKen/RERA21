@@ -68,6 +68,9 @@ pub fn accept_effects(
         BattleResponse::Error { .. } => return,
     };
     art.expire_combat_effects(snap.tick);
+    if let Some(BattleResponse::State { descents: Some(drops), tick, .. }) = previous {
+        art.note_landings(lib, drops, *tick, snap.tick);
+    }
     art.expire_infantry_fire(snap.tick, snap.units);
     art.expire_recoil(snap.tick);
     for shot in snap.shots.iter().filter(|s| s.from != 0) {
@@ -168,11 +171,14 @@ pub fn draw(
     // are still pending, so they occlude individual trail pixels naturally.
     art.paint_wakes(c, land, cam, snap.tick, light);
     art.paint_ground_effects(c, land, cam, snap.tick, light);
+    if let BattleResponse::State { descents: Some(drops), .. } = state {
+        art.paint_descent_shadows(c, land, cam, snap.tick, drops);
+    }
     let cargo: &[CargoDto] = match state {
         BattleResponse::State { cargo, .. } => cargo.as_deref().unwrap_or_default(),
         BattleResponse::Error { .. } => &[],
     };
-    let hover = draw_units(c, lib, art, &snap, cargo, input, poses, drawn, session, land, cam, &mut decks);
+    let hover = draw_units(c, lib, art, &snap, cargo, input, poses, drawn, session, land, cam, decor, &mut decks);
     // Living buildings sync lamps here (create / destroy / sell); map posts stay static.
     decor.draw_visible_lights(c, land, cam, Some(state), fog.visible_rows());
     if let Some(session) = session {
@@ -183,6 +189,10 @@ pub fn draw(
     // The thrown pieces are obscured by the hull blast until they clear it.
     art.paint_debris(c, lib, cam);
     art.paint_combat(c, land, cam, snap.tick, light);
+    art.paint_grounded_canopies(c, land, cam, snap.tick);
+    if let BattleResponse::State { descents: Some(drops), .. } = state {
+        art.paint_descents(c, lib, land, cam, snap.tick, drops);
+    }
     // The line pass blends against the current impact and casualty pixels.
     beams::sync_and_draw(c, land, cam, &snap, art);
     if let Some(s) = session {
@@ -282,6 +292,7 @@ fn draw_units(
     session: Option<&BattleSession>,
     land: &Terrain,
     cam: (i32, i32),
+    decor: &Decor,
     decks: &mut Decks<'_>,
 ) -> Option<u32> {
     let light = crate::lighting::FrameLight::new(session);
@@ -348,9 +359,29 @@ fn draw_units(
         selected_ids.binary_search(&id).is_ok()
             || (selected_ids.is_empty() && input.inspected == Some(id))
     };
+    // Unidentified enemy forms participate in ground/deck ordering but
+    // never enter the roster, hover inspection, marquee or pip passes.
+    let mut terrain = Vec::new();
+    if let Some(session) = session {
+        for form in session.terrain_images() {
+            let (x, y) = world_to_screen(cam, land.world_lifted(form.x, form.y, form.lift));
+            if near_view_with_pad(x, y, UNIT_VIEW_PAD) {
+                terrain.push(((form.lift != 0, y, x), form));
+            }
+        }
+    }
+    terrain.sort_unstable_by_key(|&(key, _)| key);
+    let mut terrain = terrain.into_iter().peekable();
     let mut hover = HoverPick::new(input);
     let mut air_pending = true;
     for (index, &(pose, unit)) in order.iter().enumerate() {
+        let key = (index >= first_above, pose.y, pose.x);
+        while let Some(((upper, y, x), form)) = terrain.next_if(|(k, _)| unit.air_height != 0 || *k <= key) {
+            if !decks.is_empty() && decks.paint_before(c, if upper { i32::MAX } else { y }, hover.point) {
+                hover.front = None;
+            }
+            decor.paint_disguise(c, land, light, form, (x, y), 255);
+        }
         if !decks.is_empty() {
             let cutoff = if index >= first_above { i32::MAX } else { pose.y };
             if decks.paint_before(c, cutoff, hover.point) {
@@ -366,6 +397,19 @@ fn draw_units(
         // Product already painted between factory door layers (any depth order).
         if door_skip.contains(&unit.id) {
             continue;
+        }
+
+        let mask = session.filter(|_| unit.kind == KIND_VEHICLE)
+            .and_then(|s| s.camouflage(unit.id));
+        if let Some(rera21_match::battle::Camouflage { terrain: Some(type_id), opacity }) = mask {
+            let lift = session.map_or(0, |s| s.deck_elevation(unit.id, unit.x, unit.y));
+            let form = rera21_match::battle::TerrainImage { x: unit.x, y: unit.y, lift, type_id };
+            if decor.paint_disguise(c, land, light, form, (pose.x, pose.y), opacity) {
+                if hover.point.is_some() && land.in_playable(unit.x, unit.y) {
+                    hover.ground_from(index, &order, (1, 1), drawn.anchor(pose, cam));
+                }
+                continue;
+            }
         }
 
         let type_id = unit_type_id_ref(unit);
@@ -444,7 +488,8 @@ fn draw_units(
                 }
                 // Sprite already embeds soft shadow + real shape for SHP/VXL.
                 // Target-click flash lights body pixels only (shadows untouched).
-                c.blit_gain(img, pose.x + ox, pose.y + oy, light.body_in_shade(land, unit, pose.flash_q8, shade));
+                c.blit_faded(img, pose.x + ox, pose.y + oy,
+                    light.body_in_shade(land, unit, pose.flash_q8, shade), mask.map_or(255, |m| m.opacity));
                 if unit.kind == KIND_VEHICLE
                     && let Some(time) = session.and_then(|s| s.harvest_animation(unit.id))
                 {
@@ -471,6 +516,12 @@ fn draw_units(
         }
     }
 
+    for ((upper, y, x), form) in terrain {
+        if !decks.is_empty() && decks.paint_before(c, if upper { i32::MAX } else { y }, hover.point) {
+            hover.front = None;
+        }
+        decor.paint_disguise(c, land, light, form, (x, y), 255);
+    }
     if decks.paint_before(c, i32::MAX, hover.point) {
         hover.front = None;
     }

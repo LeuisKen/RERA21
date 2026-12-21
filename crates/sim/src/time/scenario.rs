@@ -66,9 +66,69 @@ impl ScenarioRng {
     }
 }
 
+/// Reports assigned when a group boards, delivered in unloading order.
+/// The last state window is sufficient even for large scripted manifests.
+#[derive(Default)]
+pub struct BoardingReports {
+    words: alloc::vec::Vec<u16>,
+    remaining: u32,
+}
+
+impl BoardingReports {
+    pub fn disembark(&mut self) -> Option<u16> {
+        self.remaining = self.remaining.checked_sub(1)?;
+        let index = self.remaining as usize % WORDS;
+        let report = self.words[index];
+        if self.remaining as usize >= WORDS {
+            // Undo the newest update for this slot. XOR is independent
+            // across bits, so report selection needs only the low half.
+            self.words[index] = report ^ self.words[(index + OFFSET) % WORDS];
+        }
+        Some(report)
+    }
+}
+
+impl ScenarioRng {
+    pub(crate) fn board(&mut self, count: u32) -> BoardingReports {
+        let mut words = alloc::vec::Vec::with_capacity((count as usize).min(WORDS));
+        for i in 0..count as usize {
+            let report = self.next_u32() as u16;
+            if i < WORDS {
+                words.push(report);
+            } else {
+                words[i % WORDS] = report;
+            }
+        }
+        BoardingReports {
+            words,
+            remaining: count,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reports_belong_to_the_embarked_crew_and_unload_in_reverse_order() {
+        for n in [0, 1, 8, 250, 251, 750, 2393] {
+            let mut rng = ScenarioRng::new(3);
+            for _ in 0..43 {
+                rng.next_u32();
+            }
+            let mut single = rng.clone();
+            let mut expected: alloc::vec::Vec<_> =
+                (0..n).map(|_| single.next_u32() as u16).collect();
+            let mut boarded = rng.board(n);
+            assert_eq!(rng, single);
+            assert!(boarded.words.len() <= WORDS);
+            while let Some(variant) = expected.pop() {
+                assert_eq!(boarded.disembark(), Some(variant));
+            }
+            assert_eq!(boarded.disembark(), None);
+        }
+    }
 
     #[test]
     fn scenario_seeds_include_zero_and_keep_signed_carries() {

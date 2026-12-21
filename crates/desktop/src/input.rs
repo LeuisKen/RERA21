@@ -81,6 +81,7 @@ impl FieldPress {
 /// Batch requests are materialized only on release where possible.
 pub(crate) enum TargetAction {
     Command(Request),
+    Group(crate::cursor::Icon),
     Attack,
     Sabotage,
     Garrison,
@@ -102,7 +103,7 @@ impl TargetAction {
             Self::Command(Request::EngineerRepair { .. } | Request::RepairTarget { .. }) => Icon::EngineerRepair,
             Self::Command(Request::Unload { .. } | Request::Deploy { .. }) => Icon::Deploy,
             Self::Boarding | Self::Garrison | Self::Command(_) => Icon::Enter,
-            Self::Blocked(icon) => *icon,
+            Self::Group(icon) | Self::Blocked(icon) => *icon,
             Self::Select | Self::Inspect => Icon::Select,
             Self::Ground => Icon::Move,
         }
@@ -397,17 +398,22 @@ impl Input {
             Mode::Normal => {}
         }
 
-        if !shift {
-            self.inspected = None;
-        }
         if let Some(press) = press.filter(|p| p.is_drag(x, y)) {
             if self.box_select(press.origin, (x, y), shift, &world) || shift {
+                if !self.selected.is_empty() {
+                    self.inspected = None;
+                }
                 return None;
             }
         }
 
         self.prune_selection(world.units, world.cargo);
         let intent = self.handle_click(pick(), shift, ctrl, &world, cell);
+        // A miss, including painted terrain, leaves the current inspection
+        // intact. Clear it only on a new selection, cancellation or loss of sight.
+        if !self.selected.is_empty() {
+            self.inspected = None;
+        }
         if intent.is_some() {
             self.last_select = None;
         }
@@ -496,6 +502,23 @@ impl Input {
     ) -> TargetAction {
         let ids = self.selected.as_slice();
         if !ids.is_empty() {
+            if ids.len() > 1 && (t.kind == KIND_BASE || self.is_hostile(t.side))
+                && let Some(action) = session.group_pointer(ids, t.id)
+            {
+                use crate::cursor::Icon;
+                use rera21_match::battle::MemberAction::*;
+                return TargetAction::Group(match action {
+                    Fire => Icon::Attack,
+                    NoFire => Icon::Blocked,
+                    NoEnter if session.engineer_service_site(t.id) => Icon::Repair(false),
+                    NoEnter => Icon::NoEnter,
+                    Repair => Icon::EngineerRepair,
+                    Plant => Icon::Dynamite,
+                    Disarm => Icon::Disarm,
+                    Demolish => Icon::Demolish,
+                    Occupy | Capture | Infiltrate => Icon::Enter,
+                });
+            }
             if let Some(order) = session.contextual_order(ids, t.id) {
                 return TargetAction::Command(order);
             }
@@ -518,6 +541,11 @@ impl Input {
             }
             if t.kind == KIND_BASE && session.can_garrison(ids, t.id) {
                 return TargetAction::Garrison;
+            }
+            if t.side == SIDE_NEUTRAL && t.kind == KIND_BASE
+                && matches!(session.group_pointer(ids, t.id), Some(rera21_match::battle::MemberAction::Fire))
+            {
+                return TargetAction::Group(crate::cursor::Icon::Attack);
             }
             if ids == [t.id] {
                 if t.kind == KIND_VEHICLE && session.cutting_at(t.id, t.x, t.y) {
@@ -544,8 +572,13 @@ impl Input {
                 return TargetAction::Blocked(crate::cursor::Icon::Blocked);
             }
             if let [id] = ids {
+                if t.kind != KIND_BASE && self.is_hostile(t.side)
+                    && session.group_pointer(ids, t.id) == Some(rera21_match::battle::MemberAction::NoFire)
+                {
+                    return TargetAction::Group(crate::cursor::Icon::Blocked);
+                }
                 if t.kind == KIND_BASE && session.is_player_engineer(*id) {
-                    return TargetAction::Blocked(if t.side == SIDE_PLAYER || self.is_skirmish_ally(t.side) {
+                    return TargetAction::Blocked(if session.engineer_service_site(t.id) {
                         crate::cursor::Icon::Repair(false)
                     } else {
                         crate::cursor::Icon::NoEnter
@@ -568,6 +601,12 @@ impl Input {
         cell: Option<(i32, i32)>,
     ) -> Option<Request> {
         let attack_move = ctrl && shift;
+        if target.is_none()
+            && let (Some(session), Some((x, y))) = (world.session, cell)
+            && session.can_attack_terrain(&self.selected, x, y, ctrl)
+        {
+            return Some(Request::AttackTerrain { ids: self.selected.clone(), x, y, force: ctrl });
+        }
         if let Some(t) = target {
             if let Some(session) = world.session {
                 // A direct hostile hit still names the object. Only an area
@@ -577,6 +616,9 @@ impl Input {
                 if (!shift && !ctrl) || directed {
                     match self.target_action(t, session, world.cargo) {
                         TargetAction::Command(req) => return Some(req),
+                        TargetAction::Group(_) => return Some(Request::GroupTarget {
+                            ids: self.selected.clone(), target: t.id,
+                        }),
                         TargetAction::Attack | TargetAction::Sabotage => return Some(Request::Attack {
                             ids: self.selected.clone(), target: t.id,
                         }),
@@ -2699,6 +2741,10 @@ mod tests {
     }
 
     fn session_with_neutral_shelter() -> (BattleSession, BattleResponse) {
+        neutral_shelter_with_health(400)
+    }
+
+    fn neutral_shelter_with_health(hp: i32) -> (BattleSession, BattleResponse) {
         let body = serde_json::json!({
             "op": "start",
             "profileId": "ra2",
@@ -2762,7 +2808,7 @@ mod tests {
             "units": [
                 {"id": 1, "side": 0, "kind": 0, "x": 2, "y": 2, "hp": 100},
                 {"id": 2, "side": 1, "kind": 1, "x": 10, "y": 8, "hp": 240},
-                {"id": 3, "side": 3, "kind": 2, "x": 4, "y": 2, "hp": 400},
+                {"id": 3, "side": 3, "kind": 2, "x": 4, "y": 2, "hp": hp},
                 {"id": 4, "side": 0, "kind": 0, "x": 1, "y": 1, "hp": 100},
                 {"id": 9, "side": 1, "kind": 2, "x": 12, "y": 7, "hp": 1000}
             ]
@@ -2774,6 +2820,41 @@ mod tests {
             "expected state, got {started:?}"
         );
         (session, started)
+    }
+
+    #[test]
+    fn group_click_does_not_require_every_member_to_occupy() {
+        let (mut session, state) = neutral_shelter_with_health(rera21_match::battle::default_map_hp(KIND_BASE, 256));
+        let BattleResponse::State { units, .. } = &state else { unreachable!() };
+        let shelter = units.iter().find(|u| u.id == 3).unwrap();
+        let mut input = Input { selected: vec![4], ..Input::default() };
+        assert_eq!(shelter.max_hp, Some(shelter.hp));
+        assert_eq!(input.target_action(shelter, &session, None).icon(), crate::cursor::Icon::Repair(false));
+        input.selected.push(1);
+        assert_eq!(input.target_action(shelter, &session, None).icon(), crate::cursor::Icon::Enter);
+        assert!(matches!(
+            session.dispatch(Request::GroupTarget { ids: vec![4, 1], target: 3 }),
+            BattleResponse::State { .. }
+        ));
+        assert!(matches!(session.player_order_target(1), Some(rera21_match::battle::OrderTarget::Approach { target: 3 })));
+        assert_eq!(session.player_order_target(4), None);
+        assert!(session.group_pointer(&[1, 2], 3).is_none(), "reject foreign members");
+        assert!(session.group_pointer(&[1, 2], 0).is_none());
+    }
+
+    #[test]
+    fn damaged_shelter_gets_both_the_repair_and_occupy_orders() {
+        use rera21_match::battle::{MemberAction, OrderTarget};
+        let (mut session, _) = session_with_neutral_shelter();
+        assert_eq!(session.group_pointer(&[4], 3), Some(MemberAction::Repair));
+        assert_eq!(session.group_pointer(&[1], 3), Some(MemberAction::Occupy));
+        assert!(matches!(
+            session.dispatch(Request::GroupTarget { ids: vec![1, 4], target: 3 }),
+            BattleResponse::State { .. }
+        ));
+        for id in [1, 4] {
+            assert_eq!(session.player_order_target(id), Some(OrderTarget::Approach { target: 3 }));
+        }
     }
 
     #[test]
@@ -2806,6 +2887,26 @@ mod tests {
                 assert!(input.selected.is_empty() && input.inspected.is_none());
             }
         }
+    }
+
+    #[test]
+    fn mirage_or_empty_ground_preserves_inspection_until_a_new_selection() {
+        let (session, _) = session_with_neutral_shelter();
+        let mut input = Input { inspected: Some(3), ..Default::default() };
+        let st = state(vec![
+            unit(1, SIDE_PLAYER, KIND_VEHICLE, 1, 2),
+            unit(3, SIDE_ENEMY, KIND_VEHICLE, 4, 2),
+        ]);
+        let pos = [pose(1, 100, 100), pose(3, 300, 100)];
+        for (x, y, expected) in [(200, 100, Some(3)), (100, 100, None)] {
+            input.down(x, y);
+            assert!(input.release_gated(
+                x, y, false, false, &st, &pos, Some((2, 2)),
+                Some(&session), &|_, _| true,
+            ).is_none());
+            assert_eq!(input.inspected, expected);
+        }
+        assert_eq!(input.selected, [1]);
     }
 
     #[test]

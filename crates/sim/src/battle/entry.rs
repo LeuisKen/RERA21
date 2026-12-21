@@ -90,6 +90,10 @@ pub(super) struct Entries {
 }
 
 impl Battle {
+    pub(super) fn facility_contact(&self, id: u32) -> bool {
+        self.entries.pending.iter().any(|entry| entry.unit == id)
+    }
+
     /// Read-only pulses since the last clear (infiltrate / recycle / repair / heal).
     pub fn building_pulses(&self) -> &[BuildingPulse] {
         self.entries.pulses.as_slice()

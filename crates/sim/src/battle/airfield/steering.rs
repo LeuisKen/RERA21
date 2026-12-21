@@ -69,6 +69,14 @@ impl Thrust {
             let scaled = u128::from(distance) * u128::from(Self::FULL);
             Self::round((scaled / u128::from(slowdown)) as u64)
         };
+        self.advance_toward(speed, target)
+    }
+
+    pub(super) fn coast(&mut self, speed: i32) -> i32 {
+        self.advance_toward(speed, 0)
+    }
+
+    fn advance_toward(&mut self, speed: i32, target: u64) -> i32 {
         self.0 = Self::round(target.clamp(self.0.saturating_sub(Self::STEP), self.0 + Self::STEP));
         (Self::round(self.0 * speed.clamp(0, 255) as u64) / Self::FULL) as i32
     }

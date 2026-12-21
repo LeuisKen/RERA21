@@ -306,7 +306,7 @@ impl Battle {
         Some(HoverStation { dx, dy, spot, pending: true })
     }
 
-    fn hover_spot(&mut self, x: i32, y: i32) -> Option<u8> {
+    pub(super) fn hover_spot(&mut self, x: i32, y: i32) -> Option<u8> {
         let occupied = self.occ_subs.sub_slots(x, y);
         let start = self.scenario_rng.range(0..=3) as u8;
         (0..4)
@@ -363,6 +363,16 @@ impl Battle {
         if a.motion.jet_leg.redirect_station(offset, spot, profile) {
             a.move_cooldown = 2;
             a.motion.stride = 2;
+        }
+    }
+
+    /// A scatter order is admitted after the movement pass. Reserve its
+    /// subcell now, leaving the first climb to the next locomotor visit.
+    pub(super) fn begin_scatter_flight(&mut self, ui: usize) {
+        let profile = self.jet_profile(ui);
+        if self.prepare_hover_move(ui, profile) {
+            self.agents[ui].motion.parked_guard = false;
+            self.agents[ui].motion.guard_station = None;
         }
     }
 
@@ -1097,6 +1107,30 @@ mod tests {
         b.set_campaign(true);
         assert!(b.configure_motion(1, 100));
         b
+    }
+
+    #[test]
+    fn damage_scatter_reserves_a_jumpjet_spot_before_the_first_climb() {
+        let mut b = runway(KIND_INFANTRY);
+        assert!(b.configure_jumpjet(1, JumpjetProfile {
+            speed: 30, climb: 20, balloon_hover: true, ..craft()
+        }));
+        assert!(b.configure_body_turn(1, 4));
+        b.scenario_jumpjet_guard(1);
+        b.set_combat_damage(crate::battle::CombatDamage {
+            player_scatter: true, ..Default::default()
+        });
+        b.tick = 57;
+        b.scatter_on_wound(0, 0, SIDE_ENEMY);
+        assert_eq!(b.air_height(1), 0);
+        assert!(matches!(b.agents[0].order, Order::Move { .. }));
+        let spot = b.agents[0].motion.jet_leg.to_spot;
+        assert!((2..=4).contains(&spot));
+        let cursor = b.scenario_rng.clone();
+        assert!(b.advance_jumpjet(0));
+        assert_eq!(b.air_height(1), 20);
+        assert_eq!(b.agents[0].motion.jet_leg.to_spot, spot);
+        assert_eq!(b.scenario_rng, cursor);
     }
 
     fn helicopter() -> Battle {

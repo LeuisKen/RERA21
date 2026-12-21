@@ -632,21 +632,16 @@ impl Battle {
                 if cell_in_rect(nx, ny, bx, by, w, h) {
                     continue;
                 }
-                if !self.terrain_passable(nx, ny, mode) {
-                    continue;
-                }
-                let Some(ni) = self.cell_index(nx, ny) else {
-                    continue;
-                };
+                let Some(ni) = self.cell_index(nx, ny) else { continue };
                 if self.bfs_seen[ni] == self.bfs_stamp {
                     continue;
                 }
-                let occ = self.occ[ni];
-                if occ != 0 {
-                    let oi = (occ as usize).saturating_sub(1);
-                    if oi < self.units.len() && self.units[oi].id != self_id {
-                        continue;
-                    }
+                // Match the movement layer. Other infantry can be standing
+                // on the route without owning every spot in their cell.
+                if !self.capture_edge_standable(nx, ny, mode, self_id)
+                    || !self.ground_edge_ok(cur as usize, ni, mode, self_id)
+                {
+                    continue;
                 }
                 self.bfs_seen[ni] = self.bfs_stamp;
                 self.bfs_queue.push_back(ni as i32);
@@ -662,12 +657,7 @@ impl Battle {
         let Some(i) = self.cell_index(x, y) else {
             return false;
         };
-        let occ = self.occ[i];
-        if occ == 0 {
-            return true;
-        }
-        let oi = (occ as usize).saturating_sub(1);
-        oi < self.units.len() && self.units[oi].id == self_id
+        self.layer_mark(i, mode) == 0 || self.passable_for(x, y, self_id)
     }
 
     /// True when the current Move still targets a standable footprint-edge cell.

@@ -168,6 +168,28 @@ impl Canvas {
     }
 
     fn blit_modulated(&mut self, img: &Image, x: i32, y: i32, light: crate::lighting::BodyLight, bias: u32) {
+        self.blit_lit::<false>(img, x, y, light, bias, 255);
+    }
+
+    /// Fade only the body. The cached sprite and ground shadow remain unchanged.
+    pub(crate) fn blit_faded(
+        &mut self, img: &Image, x: i32, y: i32, light: impl Into<crate::lighting::BodyLight>, opacity: u8,
+    ) {
+        if opacity == 255 {
+            self.blit_gain(img, x, y, light);
+        } else {
+            self.blit_lit::<true>(img, x, y, light.into(), 2048, opacity);
+        }
+    }
+
+    fn blit_lit<const FADE: bool>(
+        &mut self, img: &Image, x: i32, y: i32, light: crate::lighting::BodyLight, bias: u32, opacity: u8,
+    ) {
+        let alpha = |value: u8| if FADE {
+            ((u32::from(value) * u32::from(opacity) + 127) / 255) as u8
+        } else {
+            value
+        };
         let gain = light.sprite;
         let sprite_bias = if light.emissive.is_some() { 0 } else { bias };
         let lamps = light.emissive.map_or(gain, |g| [g; 3]);
@@ -211,12 +233,12 @@ impl Canvas {
                         _ => (light.voxel(m), bias),
                     };
                     let rgb=|i:usize| ((u32::from(s[i])*g[i]+bias)>>12).min(255) as u8;
-                    let pixel=[rgb(0),rgb(1),rgb(2),s[3]];
-                    if s[3]==255 { d.copy_from_slice(&pixel); } else { blend_over(d,&pixel); }
+                    let pixel=[rgb(0),rgb(1),rgb(2),alpha(s[3])];
+                    if pixel[3]==255 { d.copy_from_slice(&pixel); } else { blend_over(d,&pixel); }
                 }
                 continue;
             }
-            if gain == [4096; 3] {
+            if !FADE && gain == [4096; 3] {
                 if row_fully_opaque(src_row) {
                     dst_row.copy_from_slice(src_row);
                 } else {
@@ -239,7 +261,7 @@ impl Canvas {
                     ((u32::from(s[0]) * gain[0] + sprite_bias) >> 12).min(255) as u8,
                     ((u32::from(s[1]) * gain[1] + sprite_bias) >> 12).min(255) as u8,
                     ((u32::from(s[2]) * gain[2] + sprite_bias) >> 12).min(255) as u8,
-                    s[3],
+                    alpha(s[3]),
                 ];
                 if lit[3] == 255 {
                     d.copy_from_slice(&lit);
@@ -666,6 +688,20 @@ mod tests {
         assert_eq!(px(&c, 2, 3), [0, 255, 0, 255]);
         assert_eq!(px(&c, 3, 3), [7, 7, 7, 255]);
         assert_eq!(px(&c, 4, 3), [0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn mirage_opacity_preserves_body_lighting_and_cached_pixels() {
+        let mut c = Canvas::new();
+        for img in [
+            Image::new(1, 1, vec![200, 40, 80, 255]),
+            Image::new(1, 1, vec![200, 40, 80, 255]).with_normals(vec![0]),
+        ] {
+            c.clear([0, 0, 0, 255]);
+            c.blit_faded(&img, 0, 0, [2048, 4096, 4096], 128);
+            assert_eq!(px(&c, 0, 0), [50, 20, 40, 255]);
+            assert_eq!(img.pixels, [200, 40, 80, 255]);
+        }
     }
 
     #[test]

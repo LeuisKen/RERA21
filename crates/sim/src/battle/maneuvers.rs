@@ -688,7 +688,7 @@ impl Battle {
         } else {
             self.units[ti].side == SIDE_ENEMY
         };
-        if !foe_ok || (cpu && (!self.auto_candidate(ti) || !self.auto_target_visible(ui, ti))) {
+        if !foe_ok || (cpu && (!self.auto_candidate(ti) || !self.tracked_target_visible(ui, ti))) {
             return false;
         }
         if !self.can_engage_target(ui, ti) {

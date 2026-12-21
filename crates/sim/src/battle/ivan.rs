@@ -14,37 +14,7 @@ impl Battle {
         if self.visible_ivan_ticks(target).is_none() {
             return false;
         }
-        let Some(ti) = self.index_of(target) else { return false };
-        let point = self.object_center_256(ti);
-        let owner = ids.iter().copied().filter_map(|id| {
-            let ui = self.index_of(id)?;
-            let unit = self.units[ui];
-            if unit.hp <= 0 || unit.side != super::SIDE_PLAYER {
-                return None;
-            }
-            let spec = self.agents[ui].spec.as_ref();
-            let priority = if self.is_berserk(id) {
-                0
-            } else if self.is_warped(id) || !self.weapon_powered(ui) {
-                1
-            } else if !spec.is_some_and(|s| s.targets != 0 || s.secondary.is_some()) {
-                2
-            } else if unit.kind == KIND_BASE {
-                3
-            } else if spec.is_some_and(|s| s.secondary.as_ref().map_or(s.damage > 0, |second| {
-                (i64::from(s.damage) + i64::from(second.damage)) / 2 > 0
-            })) {
-                5
-            } else {
-                4
-            };
-            let origin = self.object_center_256(ui);
-            let square = (0..3).map(|axis| {
-                u64::from(origin[axis].abs_diff(point[axis])).pow(2)
-            }).sum::<u64>();
-            Some((id, priority, super::range_square(square).isqrt()))
-        }).min_by_key(|&(_, priority, distance)| (core::cmp::Reverse(priority), distance));
-        owner.is_some_and(|(id, _, _)| self.is_player_engineer(id))
+        self.pointer_member(ids, target).is_some_and(|id| self.is_player_engineer(id))
     }
 
     // Disarming is a directed contact shot. Keep engineers out of passive
@@ -310,7 +280,7 @@ impl Battle {
             let dealt = before.saturating_sub(after);
             if dealt > 0 {
                 self.push_combat_wound(id, attacker, seat, dealt);
-                self.abilities_on_damage(vi);
+                self.abilities_on_wound(vi, dealt);
             }
             self.push_campaign_health_change_pre_clear(id, vi, before, after, true);
             if before > 0 && after == 0 {

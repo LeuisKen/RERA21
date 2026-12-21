@@ -186,10 +186,17 @@ struct LiveLamps {
     alphas: Vec<AlphaSprite>,
 }
 
+struct TerrainSprite {
+    body: usize,
+    shadow: Option<usize>,
+    light: crate::lighting::Mode,
+}
+
 /// Pre-loaded map decor sprites (ore/gems, trees/rocks, neutral buildings).
 #[derive(Default)]
 pub struct Decor {
     items: Vec<DrawItem>,
+    disguises: HashMap<String, TerrainSprite>,
     buckets: HashMap<(i32, i32), Vec<usize>>,
     frames: Vec<Image>,
     bridges: bridges::Sheets,
@@ -373,6 +380,34 @@ impl Decor {
                 light: light_mode_for(&art, &art_rules, Kind::Overlay),
                 deck_elev: 0,
             });
+        }
+
+        // A chosen terrain id need not also occur in the map's static terrain.
+        // Use the theater art resolver and caches shared with authored objects.
+        let mut disguises = HashMap::new();
+        let general = rules_for_placed_type(&rules, ini, "General");
+        if let Some(list) = lighting::rules_get(&general, "DefaultMirageDisguises") {
+            for name in list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                if disguises.contains_key(name) {
+                    continue;
+                }
+                let fields = rules_for_placed_type(&rules, ini, name);
+                let art = resolve_object_art(&art_ini, name, Kind::Terrain, &fields);
+                let Some(shp) = resolve_shp(lib, &art, theater) else { continue };
+                let palette = resolve_palette_name(theater, &unit_pal_name, &art, &fields, Kind::Terrain);
+                let Some(pal) = cached_palette(lib, &palette, &mut palettes) else { continue };
+                let (body, shadow, start) = warm_item(
+                    lib, &shp, 0, if art.has_shadow { -1 } else { 0 }, None, art.has_shadow,
+                    &palette, pal, &mut shp_cache, &mut frame_index, &mut frames,
+                );
+                if body < frames.len() {
+                    disguises.insert(name.to_owned(), TerrainSprite {
+                        body,
+                        shadow: (start > 0 && shadow < frames.len()).then_some(shadow),
+                        light: light_mode_for(&art, &fields, Kind::Terrain),
+                    });
+                }
+            }
         }
 
         let mut alphas = Alphas::default();
@@ -639,6 +674,7 @@ impl Decor {
         let max_z = land_max_z(land);
         Self {
             items,
+            disguises,
             buckets,
             frames,
             bridges,
@@ -652,6 +688,25 @@ impl Decor {
             alphas,
             alpha_recipes,
         }
+    }
+
+    /// Terrain forms are stationary units. Draw at the unit foot, with no
+    /// house remap, and sample the same light as the local theater object.
+    pub(crate) fn paint_disguise(
+        &self, c: &mut Canvas, land: &Terrain, light: crate::lighting::FrameLight<'_>,
+        form: rera21_match::battle::TerrainImage<'_>, (x, y): (i32, i32), opacity: u8,
+    ) -> bool {
+        let Some(sprite) = self.disguises.get(form.type_id) else { return false };
+        let image = &self.frames[sprite.body];
+        let left = x - image.w as i32 / 2;
+        let top = y - image.h as i32 / 2;
+        if let Some(shadow) = sprite.shadow {
+            blit_shadow(c, &self.frames[shadow], left, top, None);
+        }
+        let z = land.z_at(form.x, form.y).saturating_add(form.lift);
+        let gain = light.at(form.x, form.y, z, sprite.light, 0);
+        c.blit_faded(image, left, top, gain, opacity);
+        true
     }
 
     /// A depleted slot stays in its bucket and is reused when ore returns.
@@ -4331,6 +4386,23 @@ ActiveAnim=GAPOLE_A\n\
 
         let lib = Library::open(std::slice::from_ref(&root), "ra2").expect("open");
         (root, lib)
+    }
+
+    #[test]
+    fn mirage_map_list_loads_terrain_without_a_static_instance() {
+        let (root, lib) = fixture_lib();
+        let land = bare_land("TEMPERATE", vec![]);
+        let map = Ini::parse(b"[General]\nDefaultMirageDisguises=TREE01, TREE01,MISSING\n").unwrap();
+        let decor = Decor::load(&lib, "ra2", &land, &map);
+        assert!(decor.items.is_empty());
+        assert_eq!(decor.disguises.len(), 1);
+        let sprite = &decor.disguises["TREE01"];
+        assert!(sprite.body < decor.frames.len());
+        let mut canvas = Canvas::new();
+        let form = rera21_match::battle::TerrainImage { x: 2, y: 2, lift: 0, type_id: "TREE01" };
+        assert!(decor.paint_disguise(&mut canvas, &land, Default::default(), form, (60, 50), 255));
+        assert!(canvas.pixels.chunks_exact(4).any(|pixel| pixel[..3] != [0; 3]));
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

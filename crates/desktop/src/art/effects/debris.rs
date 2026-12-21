@@ -24,7 +24,7 @@ enum Body {
 }
 
 /// A sheet may include extra images beyond the end of the tumbling cycle.
-struct Cycle {
+pub(super) struct Cycle {
     start: u64,
     end: u64,
     count: i32,
@@ -36,7 +36,7 @@ impl Cycle {
         self.frame(u64::from(age.saturating_sub(1) / delay.max(1)))
     }
 
-    fn read(ini: &Ini, name: &str, first: usize, len: usize) -> Self {
+    pub(super) fn read(ini: &Ini, name: &str, first: usize, len: usize) -> Self {
         let offset = |key, fallback| {
             (number(ini, name, key, fallback as f64) as usize).saturating_sub(first)
         };
@@ -48,7 +48,7 @@ impl Cycle {
         }
     }
 
-    fn frame(&self, step: u64) -> usize {
+    pub(super) fn frame(&self, step: u64) -> usize {
         if step < self.end {
             return step as usize;
         }

@@ -139,7 +139,7 @@ impl Battle {
         };
         self.push_combat_wound(id, firer_id, seat, dealt);
         // Immediate cloak / disguise reveal (SW may fire outside projectile drain).
-        self.abilities_on_damage_id(id);
+        self.abilities_on_wound(ui, dealt);
         self.push_campaign_health_change(id, ui, before, after, true);
         if before > 0 && after <= 0 {
             // Living→dead once; missing firer keeps attacker id 0 (source-free).

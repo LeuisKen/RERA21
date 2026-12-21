@@ -589,6 +589,9 @@ pub fn bind_sensors(
         fw,
         fh,
     );
+    if kind == KIND_BASE {
+        let _ = battle.configure_spy_sat(id, profile.spy_sat);
+    }
     if profile.gap_generator && profile.gap_radius_cells > 0 {
         let _ = battle.configure_gap(id, profile.gap_radius_cells, profile.spy_sat);
     }

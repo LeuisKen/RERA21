@@ -2262,6 +2262,28 @@ mod tests {
     }
 
     #[test]
+    fn engineer_capture_does_not_override_the_maps_airport_sight() {
+        let mut base = Sections::new();
+        base.insert("BuildingTypes".into(), vec![("0".into(), "AIRPORT".into())]);
+        base.insert("AIRPORT".into(), vec![
+            ("NeedsEngineer".into(), "yes".into()),
+            ("Strength".into(), "800".into()),
+            ("Sight".into(), "6".into()),
+        ]);
+        let baseline = rera21_match::rules::Rules::new(&base);
+        assert_eq!(baseline.get("AIRPORT").unwrap().sight, 6);
+        for sight in [0u16, 2, 13] {
+            let mut map = Sections::new();
+            map.insert("airport".into(), vec![("sight".into(), sight.to_string())]);
+            let merged = apply_map_rules_overlay(base.clone(), &map);
+            let rules = rera21_match::rules::Rules::new(&merged);
+            let airport = rules.get("AIRPORT").unwrap();
+            assert!(airport.needs_engineer);
+            assert_eq!(airport.sight, sight);
+        }
+    }
+
+    #[test]
     fn map_rules_overlay_merges_existing_and_new_types() {
         let mut base = Sections::new();
         base.insert("BuildingTypes".into(), vec![("0".into(), "GACNST".into())]);

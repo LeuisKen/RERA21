@@ -465,7 +465,6 @@ impl Facilities {
             }
             let target = parse_infiltrate_target(&index, id, &build_tech);
             if target.radar
-                || target.spy_sat
                 || target.power != 0
                 || target.storage > 0
                 || target.factory_kind != 0

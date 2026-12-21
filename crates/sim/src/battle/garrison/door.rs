@@ -1,13 +1,8 @@
 //! Shared garrison exit geometry for normal unload and cancelled ingress.
 //!
 //! Ring order matches south-first RadialTileFinder (bottom → right → top → left).
-//! Normal unload paces one occupant per [`EXIT_GAP_TICKS`] when the door is free;
-//! blocked doors wait (no alternate scatter dump).
 
 use super::super::{Battle, MOBILITY_LAND};
-
-/// Minimum logical ticks between successive normal door exits.
-pub(super) const EXIT_GAP_TICKS: u32 = 1;
 
 /// Preferred common door: first terrain-passable Chebyshev-1 ring cell (occupancy ignored).
 pub(super) fn preferred_door(
@@ -45,58 +40,6 @@ pub(super) fn first_free_ring(
     mode: u8,
 ) -> Option<(i32, i32)> {
     each_ring_cell(bx, by, w, h, |x, y| {
-        if door_clear(battle, x, y, mode) {
-            Some((x, y))
-        } else {
-            None
-        }
-    })
-}
-
-/// One step off the shared door so the next occupant can use it.
-///
-/// Prefers the outward ray from the footprint center, then any other free ring
-/// cell. Never returns the door itself — callers that unload the last occupant
-/// keep them on the door without calling this.
-pub(super) fn outward_step(
-    battle: &Battle,
-    bx: i32,
-    by: i32,
-    w: i32,
-    h: i32,
-    door_x: i32,
-    door_y: i32,
-    mode: u8,
-) -> Option<(i32, i32)> {
-    let cx = bx.saturating_add(w.saturating_sub(1) / 2);
-    let cy = by.saturating_add(h.saturating_sub(1) / 2);
-    let sx = (door_x - cx).signum();
-    let sy = (door_y - cy).signum();
-    let candidates = [
-        (door_x.saturating_add(sx), door_y.saturating_add(sy)),
-        (door_x.saturating_add(sx), door_y),
-        (door_x, door_y.saturating_add(sy)),
-        (door_x.saturating_add(1), door_y),
-        (door_x, door_y.saturating_add(1)),
-        (door_x.saturating_sub(1), door_y),
-        (door_x, door_y.saturating_sub(1)),
-    ];
-    for &(x, y) in &candidates {
-        if (x, y) == (door_x, door_y) {
-            continue;
-        }
-        if dist_to_rect(x, y, bx, by, w, h) == 0 {
-            continue;
-        }
-        if door_clear(battle, x, y, mode) {
-            return Some((x, y));
-        }
-    }
-    // Preferred ray sealed: any other free ring cell still clears the door.
-    each_ring_cell(bx, by, w, h, |x, y| {
-        if (x, y) == (door_x, door_y) {
-            return None;
-        }
         if door_clear(battle, x, y, mode) {
             Some((x, y))
         } else {
