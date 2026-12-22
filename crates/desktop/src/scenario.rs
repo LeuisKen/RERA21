@@ -104,7 +104,7 @@ pub type LoadedScenario = (
 /// native start. `short_game` uses [`resolve_short_game`]. Skirmish fills
 /// `skirmish_seats` from enabled rows; same-team setups with no hostile opponent
 /// are rejected. Campaign paths leave seats empty.
-pub fn load(lib: &Library, cfg: &Config) -> Result<LoadedScenario, String> {
+pub fn load(lib: &mut Library, cfg: &mut Config) -> Result<LoadedScenario, String> {
     let profile = normalize_profile(&cfg.profile);
     let map_name = cfg.map.trim();
     if map_name.is_empty() {
@@ -114,12 +114,19 @@ pub fn load(lib: &Library, cfg: &Config) -> Result<LoadedScenario, String> {
     let map_bytes = lib.read(map_name)?;
     let map = Map::parse(&map_bytes).map_err(|e| format!("{map_name}: {e}"))?;
     let map_ini = Ini::parse(&map_bytes).map_err(|e| format!("{map_name}: {e}"))?;
-    let mut land = Terrain::load(lib, profile, map)?;
-
     let mut rules = load_rules_sections(lib, profile)?;
     let map_sections = ini_to_sections(&map_ini);
     let front_types = selection_front_types(&rules, &map_sections);
     rules = apply_map_rules_overlay(rules, &map_sections);
+    // Resolve once before simulation, sidebar assets, audio and saves diverge.
+    if cfg.campaign && !cfg.faction_pinned
+        && let Some(side) = campaign_faction(&map_ini, &rules, profile)
+        && side != cfg.faction
+    {
+        lib.select_side(side)?;
+        cfg.faction = side;
+    }
+    let mut land = Terrain::load(lib, profile, map)?;
     let cliff_back = section_field(Some(&rules), "General", "CliffBackImpassability")
         .and_then(|s| s.trim().parse::<u8>().ok()).unwrap_or_default();
     land.apply_cliff_back(cliff_back);
@@ -500,6 +507,16 @@ fn normalize_profile(profile: &str) -> &'static str {
     } else {
         "yuri"
     }
+}
+
+fn campaign_faction(map: &Ini, rules: &Sections, profile: &str) -> Option<u8> {
+    let house = map.get("Basic", "Player")?.trim();
+    let country = map.get(house, "Country").map(str::trim).filter(|v| !v.is_empty()).unwrap_or(house);
+    let side = map.get(country, "Side")
+        .or_else(|| section_field(Some(rules), country, "Side"))?.trim();
+    let faction = ["GDI", "Nod", "ThirdSide"].iter()
+        .position(|name| side.eq_ignore_ascii_case(name))? as u8;
+    (faction <= crate::config::max_faction_for_profile(profile)).then_some(faction)
 }
 
 fn clamp_faction(faction: u8) -> u8 {
@@ -2697,6 +2714,19 @@ mod tests {
     }
 
     #[test]
+    fn mission_house_resolves_country_and_profile_before_start() {
+        let rules = ini_to_sections(&Ini::parse(b"[Red]\nSide=Nod\n[Blue]\nSide=GDI\n").unwrap());
+        let map = Ini::parse(b"[Basic]\nPlayer=Home\n[Home]\nCountry=Red\n").unwrap();
+        assert_eq!(campaign_faction(&map, &rules, "ra2"), Some(1));
+        let direct = Ini::parse(b"[Basic]\nPlayer=Blue\n").unwrap();
+        assert_eq!(campaign_faction(&direct, &rules, "yuri"), Some(0));
+        let custom = Ini::parse(b"[Basic]\nPlayer=Red\n[RED]\nSide=thirdside\n").unwrap();
+        assert_eq!(campaign_faction(&custom, &rules, "yuri"), Some(2));
+        assert_eq!(campaign_faction(&custom, &rules, "ra2"), None);
+        assert_eq!(campaign_faction(&Ini::default(), &rules, "yuri"), None);
+    }
+
+    #[test]
     fn country_maps_to_faction_and_player_setup() {
         assert_eq!(faction_for_country(0), 0);
         assert_eq!(faction_for_country(3), 0);
@@ -2722,6 +2752,7 @@ mod tests {
             profile: "yuri".into(),
             map: "seeded.map".into(),
             campaign: false,
+            faction_pinned: false,
             faction: 0,
             speed: 6,
             direct: false,

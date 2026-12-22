@@ -116,7 +116,7 @@ impl LightningEffect {
             }
             self.state = StormState::Manifesting;
             if g.deferment > 0 {
-                battle.detection_set_storm(self.side, true);
+                battle.begin_storm_outage(self.side, self.end_left);
             }
             battle.power_visual(self.side, self.x, self.y, PowerPhase::StormStart);
         }

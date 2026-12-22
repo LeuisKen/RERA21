@@ -185,7 +185,7 @@ pub(super) fn mount_side(lib: &mut Library, faction: u8) -> Result<(), String> {
 }
 
 /// Scenario / session load (includes campaign initial facings; skirmish empty).
-pub(super) fn load_scenario(lib: &Library, cfg: &Config) -> Result<LoadedScenario, String> {
+pub(super) fn load_scenario(lib: &mut Library, cfg: &mut Config) -> Result<LoadedScenario, String> {
     scenario::load(lib, cfg)
 }
 
@@ -274,7 +274,7 @@ fn home_waypoint(campaign: bool, map: &Ini) -> Option<u32> {
 }
 
 /// Run every stage synchronously (`--direct`).
-pub(super) fn prepare_sync(lib: &mut Library, cfg: &Config) -> Result<Parts, String> {
+pub(super) fn prepare_sync(lib: &mut Library, cfg: &mut Config) -> Result<Parts, String> {
     mount_side(lib, cfg.faction)?;
     let (land, session, state, map_ini, hud_rules, initial_facings) = load_scenario(lib, cfg)?;
     let decor = load_decor(lib, cfg, &land, &map_ini, &session);
@@ -308,7 +308,7 @@ pub(super) fn prepare_sync(lib: &mut Library, cfg: &Config) -> Result<Parts, Str
 pub(super) fn advance(
     startup: &mut Startup,
     lib: &mut Library,
-    cfg: &Config,
+    cfg: &mut Config,
     now: Instant,
 ) -> Result<bool, String> {
     // First frame always advances past ShowStart after paint; later stages use 15Hz.

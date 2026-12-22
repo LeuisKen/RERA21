@@ -1,6 +1,6 @@
 //! The absorber releases the most recently boarded passenger on each
 //! unload visit. It keeps both the seat and the mission if the exit is blocked.
-use super::{Battle, BuildingUse, KIND_INFANTRY, MOBILITY_LAND, Order};
+use super::{Battle, BuildingUse, KIND_INFANTRY, MOBILITY_LAND, Order, PendingEnter};
 use crate::battle::{
     CombatVisualKind,
     infantry_scatter::{scatter_delta, scatter_octant},
@@ -14,6 +14,56 @@ pub(super) struct Unload {
 }
 
 impl Battle {
+    pub(super) fn dispatch_absorber(&mut self, ui: usize, ti: usize, entry: PendingEnter) {
+        let mut same = self.entries.pending.iter().enumerate()
+            .filter(|(_, p)| p.building == entry.building);
+        if same.next().is_none() {
+            if self.start_absorber_ingress(ui, ti) {
+                self.entries.pending.push(entry);
+            }
+            return;
+        }
+        // The first contact cannot be preempted. Remaining walkers retry in
+        // live roster order, even when their commands arrived separately.
+        let at = same.find(|(_, p)| p.unit > entry.unit)
+            .map_or(self.entries.pending.len(), |(i, _)| i);
+        self.park_absorber_entrant(ui, ti);
+        self.entries.pending.insert(at, entry);
+    }
+
+    /// Only one approaching passenger holds the building's contact. Other
+    /// reservations keep their destination but walk to nearby open ground
+    /// under the normal Move mission until the contact becomes available.
+    fn park_absorber_entrant(&mut self, ui: usize, ti: usize) {
+        let mode = self.agents[ui].mobility;
+        let facts = self.ground_mover_at(self.units[ui].id, mode, Some(ui));
+        let center = self.entry_goal(ti);
+        let parking = self.nearby_ground_at(ui, Some(center), self.tick, |x, y| {
+            self.move_surface_at(x, y, mode, Some((ui, facts))).map(|(_, deck)| deck)
+        });
+        if let Some((x, y)) = parking {
+            self.agents[ui].order = Order::Move { x, y };
+            self.start_move_maneuver(ui, true);
+        } else {
+            self.agents[ui].order = Order::Idle;
+        }
+    }
+
+    pub(super) fn start_absorber_ingress(&mut self, ui: usize, ti: usize) -> bool {
+        let goal = if self.adjacent_to_capture_target(ui, ti) {
+            Some(self.entry_goal(ti))
+        } else {
+            self.ensure_occupancy();
+            self.ingress_approach_cell(ui, ti)
+        };
+        let Some((x, y)) = goal else { return false };
+        self.clear_maneuver(ui);
+        self.agents[ui].absorber_target = Some(self.units[ti].id);
+        self.begin_ingress(ui);
+        self.agents[ui].order = Order::Move { x, y };
+        true
+    }
+
     pub fn set_unload_ticks(&mut self, ticks: u32) {
         self.unload_ticks = ticks;
     }

@@ -894,7 +894,7 @@ impl Support {
                     side,
                 );
                 if self.globals.weather.deferment == 0 {
-                    battle.detection_set_storm(side, true);
+                    battle.begin_storm_outage(side, self.globals.weather.duration);
                 }
                 true
             }
@@ -2177,41 +2177,37 @@ mod tests {
     }
 
     #[test]
-    fn radar_interference_tracks_each_hostile_storm_until_its_last_cloud() {
-        let mut support = Support::default();
-        support.globals.weather.duration = 1;
-        support.globals.weather.deferment = 0;
-        support.globals.weather.cloud_ticks = vec![2];
-        let rules = Rules::new(&Sections::new());
-        let mut battle = open_battle(vec![player_pad(1), foe(2)]);
-        assert!(battle.set_free_radar(SIDE_PLAYER, true));
-        let mut meta = HashMap::new();
-        let mut next = 3;
-        let launch = |support: &mut Support, battle: &mut Battle, side| {
+    fn storm_outage_starts_on_manifest_and_expires_before_the_last_cloud() {
+        for deferment in [0, 2] {
+            let mut support = Support::default();
+            support.globals.weather.duration = 1;
+            support.globals.weather.deferment = deferment;
+            support.globals.weather.hit_delay = 1;
+            support.globals.weather.cloud_ticks = vec![4];
+            let rules = Rules::new(&Sections::new());
+            let mut battle = open_battle(vec![player_pad(1), foe(2)]);
+            assert!(battle.set_free_radar(SIDE_PLAYER, true));
+            let mut meta = HashMap::new();
+            let mut next = 3;
             assert!(support.launch_effect(
-                side, 0, PowerKind::LightningStorm, 6, 6,
-                battle, &rules, &mut HashMap::new(), &mut 3, true,
+                SIDE_ENEMY, 0, PowerKind::LightningStorm, 6, 6,
+                &mut battle, &rules, &mut meta, &mut next, true,
             ));
-        };
-        launch(&mut support, &mut battle, SIDE_PLAYER);
-        assert!(battle.radar_enabled(SIDE_PLAYER));
-        launch(&mut support, &mut battle, SIDE_ENEMY);
-        assert!(!battle.radar_enabled(SIDE_PLAYER));
-        support.tick(&mut battle, &rules, &mut meta, &mut next);
-        launch(&mut support, &mut battle, SIDE_ENEMY);
-        for _ in 0..2 {
-            battle.tick();
+            assert_eq!(battle.radar_enabled(SIDE_PLAYER), deferment != 0);
+            for _ in 0..deferment {
+                support.tick(&mut battle, &rules, &mut meta, &mut next);
+                assert!(battle.radar_enabled(SIDE_PLAYER));
+                battle.tick();
+            }
             support.tick(&mut battle, &rules, &mut meta, &mut next);
             assert!(!battle.radar_enabled(SIDE_PLAYER));
-        }
-        // Each retiring cloud can defer the following object's visit.
-        for _ in 0..4 {
+            assert!(matches!(support.sky_overlay(), SkyOverlay::Storm));
             battle.tick();
             support.tick(&mut battle, &rules, &mut meta, &mut next);
-            if battle.radar_enabled(SIDE_PLAYER) { break; }
+            assert!(battle.radar_enabled(SIDE_PLAYER));
+            assert!(matches!(support.sky_overlay(), SkyOverlay::Storm));
+            assert_eq!(support.powers.storm_owner(), Some(SIDE_ENEMY));
         }
-        assert!(support.powers.storm_owner().is_none());
-        assert!(battle.radar_enabled(SIDE_PLAYER));
     }
 
     #[test]

@@ -95,6 +95,7 @@ impl Header {
         Config {
             map: self.map.clone(),
             faction: self.faction,
+            faction_pinned: true,
             campaign: self.campaign,
             setup: self.setup.clone(),
             speed: self.speed,
@@ -254,7 +255,7 @@ impl Saves {
     }
 }
 
-fn rebuild(source: Source, cfg: Config, progress: &Progress) -> Result<Box<Restored>, String> {
+fn rebuild(source: Source, mut cfg: Config, progress: &Progress) -> Result<Box<Restored>, String> {
     let update = |value| {
         if progress.cancelled.load(Ordering::Relaxed) {
             return Err(String::from("已取消读取存档。"));
@@ -271,7 +272,7 @@ fn rebuild(source: Source, cfg: Config, progress: &Progress) -> Result<Box<Resto
         return Err("地图或游戏规则已改变，无法恢复此存档。".into());
     }
     update(16)?;
-    let (land, mut session, _, map, rules, facings) = startup::load_scenario(&lib, &cfg)?;
+    let (land, mut session, _, map, rules, facings) = startup::load_scenario(&mut lib, &mut cfg)?;
     let mut decor = startup::load_decor(&lib, &cfg, &land, &map, &session);
     update(24)?;
     let state = journal::restore(&mut body, header.tick, &mut session, &mut decor, |tick| {

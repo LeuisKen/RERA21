@@ -54,7 +54,7 @@ impl Battle {
             return;
         };
         let ([x, y, z], _) = self.surface_position_at(ui);
-        // The animation does not visit a new particle on its creation step.
+        // The first animation frame follows the death step.
         self.field.gas_pending.push(GasPending {
             tick: self.tick.saturating_add(source.delay).saturating_add(1),
             count: source.count,
@@ -81,33 +81,47 @@ impl Battle {
         })
     }
 
-    pub(super) fn tick_gas(&mut self) {
-        if self.field.gas_pending.is_empty() && self.field.gas.is_empty() {
-            return;
+    fn start_gas(&mut self, mut p: GasParticle) {
+        self.field.next_gas_id = self.field.next_gas_id.wrapping_add(1).max(1);
+        p.id = self.field.next_gas_id;
+        if let Some(index) = p.profile {
+            let Some(stage) = self.field.gas_profiles.get(usize::from(index)) else {
+                return;
+            };
+            p.state = stage.start_state;
+            p.damage = stage.damage;
+            p.damage_period = stage.period.max(1);
+            p.lifetime = stage.lifetime.max(1);
+            // MaxEC is the base and the span. Even a span of one takes a draw.
+            let roll = (self.scenario_rng.next_u32() as i32).unsigned_abs();
+            p.remaining = p
+                .lifetime
+                .wrapping_add((roll % u32::from(p.lifetime)) as u16);
         }
+        p.damage_left = p.damage_period;
+        self.field.gas.push(p);
+    }
+
+    fn admit_gas(&mut self, animated: bool) {
         let mut pending = 0;
         for i in 0..self.field.gas_pending.len() {
             let e = self.field.gas_pending[i];
-            if e.tick > self.tick {
+            if e.tick > self.tick || e.profile.is_some() != animated {
                 self.field.gas_pending[pending] = e;
                 pending += 1;
                 continue;
             }
-            let state = e
-                .profile
-                .and_then(|n| self.field.gas_profiles.get(usize::from(n)))
-                .map_or(0, |p| p.start_state);
             self.field.gas.reserve(usize::from(e.count));
             for _ in 0..e.count {
-                self.field.next_gas_id = self.field.next_gas_id.wrapping_add(1).max(1);
-                self.field.gas.push(GasParticle {
-                    id: self.field.next_gas_id,
+                self.start_gas(GasParticle {
+                    id: 0,
                     profile: e.profile,
-                    state,
+                    state: 0,
                     x_lep: e.x_lep,
                     y_lep: e.y_lep,
                     z_lep: e.z_lep,
                     drift_x: 0,
+                    drift_y: 0,
                     drift_z: 0,
                     lifetime: e.lifetime,
                     remaining: e.lifetime,
@@ -118,42 +132,71 @@ impl Battle {
             }
         }
         self.field.gas_pending.truncate(pending);
-        // Stable compaction preserves the order of drift rolls and lethal hits.
-        let mut write = 0;
-        for i in 0..self.field.gas.len() {
+    }
+
+    fn gas_floor(&self, p: &GasParticle) -> i32 {
+        let x = p.x_lep.div_euclid(LEPTONS);
+        let y = p.y_lep.div_euclid(LEPTONS);
+        self.terrain_grid()
+            .and_then(|grid| grid.get(x, y))
+            .map_or(0, |cell| {
+                cell.surface_z(
+                    false,
+                    p.x_lep.rem_euclid(LEPTONS) - LEPTONS / 2,
+                    p.y_lep.rem_euclid(LEPTONS) - LEPTONS / 2,
+                )
+            })
+            + 5
+    }
+
+    pub(super) fn tick_gas(&mut self) {
+        if self.field.gas_pending.is_empty() && self.field.gas.is_empty() {
+            return;
+        }
+        self.admit_gas(false);
+        let count = self.field.gas.len();
+        let steer = self.tick.saturating_sub(1).is_multiple_of(2);
+        // Newest first. Damage samples the old cell before any movement.
+        for i in (0..count).rev() {
             let mut p = self.field.gas[i];
-            let profile = p
-                .profile
-                .and_then(|n| self.field.gas_profiles.get(usize::from(n)))
-                .copied();
-            if self.tick.is_multiple_of(2) {
+            if steer {
                 let mut draw = || (self.scenario_rng.next_u32() as i32).unsigned_abs();
                 if draw() & 7 == 0 {
                     let axis = if draw() & 1 == 0 {
                         &mut p.drift_x
                     } else {
-                        &mut p.drift_z
+                        &mut p.drift_y
                     };
                     *axis = (*axis + (draw() % 3) as i8 - 1).clamp(-2, 2);
                 }
-                p.x_lep = p.x_lep.saturating_add(i32::from(p.drift_x));
-                p.y_lep = p.y_lep.saturating_add(i32::from(p.drift_z));
+                p.drift_z = if p.z_lep > self.gas_floor(&p) {
+                    (p.drift_z - 1).max(-5)
+                } else {
+                    p.drift_z.max(0)
+                };
             }
             p.damage_left -= 1;
             if p.damage_left == 0 {
                 p.damage_left = p.damage_period;
                 if p.damage != 0 {
+                    let profile = p
+                        .profile
+                        .and_then(|n| self.field.gas_profiles.get(usize::from(n)))
+                        .copied();
                     self.gas_damage_cell(p, profile.as_ref());
                 }
             }
-            let advance = u32::from(profile.map_or(1, |v| v.advance).max(1)) + (p.id & 1);
-            if p.id
-                .wrapping_add(u32::from(p.lifetime - p.remaining))
-                .is_multiple_of(advance)
-            {
+            let profile = p
+                .profile
+                .and_then(|n| self.field.gas_profiles.get(usize::from(n)));
+            let advance = i32::from(profile.map_or(1, |v| v.advance).max(1)) + (p.id & 1) as i32;
+            let phase = (p.id as i32)
+                .wrapping_add(i32::from(p.lifetime))
+                .wrapping_sub(i32::from(p.remaining));
+            if phase % advance == 0 {
                 p.state = p.state.wrapping_add(1);
             }
-            p.remaining -= 1;
+            p.remaining = p.remaining.wrapping_sub(1);
             if let Some(config) = profile {
                 if config.end_state != 0 && p.state >= config.end_state {
                     if config.delete_on_limit {
@@ -162,27 +205,47 @@ impl Battle {
                         p.state = 0;
                     }
                 }
-                if p.remaining == 0
-                    && let Some(next) = config.next
-                    && let Some(stage) = self.field.gas_profiles.get(usize::from(next))
-                {
-                    p.profile = Some(next);
-                    p.state = stage.start_state;
-                    p.damage = stage.damage;
-                    p.damage_period = stage.period.max(1);
-                    p.damage_left = p.damage_period;
-                    p.lifetime = stage.lifetime.max(1);
-                    p.remaining = p.lifetime;
+            }
+            self.field.gas[i] = p;
+        }
+        let mut expired = false;
+        for i in (0..count).rev() {
+            let mut p = self.field.gas[i];
+            if !steer {
+                let floor = self.gas_floor(&p);
+                if p.z_lep > floor {
+                    p.z_lep = (p.z_lep - 2).max(floor);
                 }
-            } else {
+                p.x_lep = p.x_lep.saturating_add(i32::from(p.drift_x));
+                p.y_lep = p.y_lep.saturating_add(i32::from(p.drift_y));
+                p.z_lep = p
+                    .z_lep
+                    .saturating_add(i32::from(p.drift_z))
+                    .max(self.gas_floor(&p));
+                self.field.gas[i] = p;
+            }
+            if p.profile.is_none() {
                 self.push_gas_event(&p, p.remaining == 0);
             }
-            if p.remaining != 0 {
-                self.field.gas[write] = p;
-                write += 1;
+            if p.remaining == 0 {
+                expired = true;
+                if let Some(index) = p.profile
+                    && let Some(next) = self
+                        .field
+                        .gas_profiles
+                        .get(usize::from(index))
+                        .and_then(|v| v.next)
+                {
+                    p.profile = Some(next);
+                    self.start_gas(p);
+                }
             }
         }
-        self.field.gas.truncate(write);
+        if expired {
+            self.field.gas.retain(|p| p.remaining != 0);
+        }
+        // Animation births are visible now, but the first AI pass is next step.
+        self.admit_gas(true);
     }
 
     fn gas_damage_cell(&mut self, p: GasParticle, config: Option<&GasProfile>) {

@@ -192,8 +192,6 @@ pub(super) struct Detection {
     /// `(viewer_side, target_id)` sorted; disguise currently pierced for viewer.
     disguise_seen: Vec<(u8, u32)>,
     houses: [HouseDetect; HOUSE_SLOTS],
-    /// Enemy lightning-storm strike counts keyed by storm owner side.
-    storms: Vec<(u8, u16)>,
     events: Vec<RadarPulse>,
     /// Gap refresh pulses for match shroud apply.
     gap_pulses: Vec<GapPulse>,
@@ -219,7 +217,6 @@ impl Default for Detection {
             psychic_aims: Vec::new(),
             disguise_seen: Vec::new(),
             houses: [HouseDetect::default(); HOUSE_SLOTS],
-            storms: Vec::new(),
             events: Vec::new(),
             gap_pulses: Vec::new(),
             sensor_fields: Vec::new(),
@@ -236,7 +233,7 @@ struct HouseDetect {
     powered: bool,
     free_radar: bool,
     radar_on: bool,
-    /// Absolute tick when scenario blackout ends; 0 = inactive.
+    /// End of the current timed radar outage. Zero means no outage.
     blackout_until: u32,
     /// Observer seat: always sees cloaked / disguised.
     observer: bool,
@@ -566,7 +563,7 @@ impl Battle {
         true
     }
 
-    /// Scenario radar blackout lasting `frames` ticks from now.
+    /// Restart the house radar outage for `frames` ticks from now.
     pub fn blackout_radar(&mut self, side: u8, frames: u32) -> bool {
         if frames == 0 {
             return false;
@@ -576,34 +573,28 @@ impl Battle {
             return false;
         };
         h.blackout_until = until;
-        self.refresh_radar_for_side(side);
+        // During the outage no provider can restore service. Only check
+        // providers on expiry, including when the clock has saturated.
+        if until > self.tick {
+            self.record_radar_state(side, false);
+        } else {
+            self.refresh_radar_for_side(side);
+        }
         true
     }
 
-    /// Lightning storm owner gained / lost an active strike.
-    pub fn detection_set_storm(&mut self, owner: u8, active: bool) {
-        let storms = &mut self.detection.storms;
-        match storms.binary_search_by_key(&owner, |e| e.0) {
-            Ok(i) => {
-                if active {
-                    storms[i].1 = storms[i].1.saturating_add(1);
-                } else {
-                    storms[i].1 = storms[i].1.saturating_sub(1);
-                    if storms[i].1 == 0 {
-                        storms.remove(i);
-                    }
-                }
-            }
-            Err(i) => {
-                if active {
-                    storms.insert(i, (owner, 1));
-                }
-            }
-        }
+    /// Take the alliance snapshot at storm onset. A house acquiring its first
+    /// radar mid-storm inherits the remaining outage. Clouds can outlive it.
+    pub fn begin_storm_outage(&mut self, owner: u8, frames: u32) {
         for side in 0..=HOUSE_SIDE_MAX {
-            if self.side_tracks_radar(side) {
-                self.refresh_radar_for_side(side);
+            if (self.skirmish_configured() && !self.is_combatant(side))
+                || self.skirmish_eliminated(side)
+                || self.detection.houses[usize::from(side)].observer
+                || self.allied(owner, side)
+            {
+                continue;
             }
+            self.blackout_radar(side, frames);
         }
     }
 
@@ -833,14 +824,9 @@ impl Battle {
         self.detection_refresh_around();
     }
 
-    /// Alliance graph changed: rebuild shared disguise pierce + radar.
+    /// Existing radar outages survive changes to the alliance graph.
     pub fn detection_refresh_diplomacy(&mut self) {
         self.refresh_all_disguise_detect();
-        for side in 0..=HOUSE_SIDE_MAX {
-            if self.side_tracks_radar(side) {
-                self.refresh_radar_for_side(side);
-            }
-        }
     }
 
     /// Whether house `side` currently has a live radar (HUD / intel).
@@ -857,9 +843,7 @@ impl Battle {
 
     fn radar_available(&self, side: u8, powered: bool, provider: bool) -> bool {
         let house = Detection::house(&self.detection.houses, side);
-        (house.free_radar || (powered && provider))
-            && self.tick >= house.blackout_until
-            && !self.hostile_storm_active(side)
+        (house.free_radar || (powered && provider)) && self.tick >= house.blackout_until
     }
 
     /// Drain pending radar pulses (match HUD). Clears the buffer.
@@ -1581,17 +1565,6 @@ impl Battle {
         })
     }
 
-    fn side_tracks_radar(&self, side: u8) -> bool {
-        let h = Detection::house(&self.detection.houses, side);
-        h.free_radar || h.radar_on || self.side_has_radar_building(side)
-    }
-
-    fn hostile_storm_active(&self, side: u8) -> bool {
-        self.detection.storms.iter().any(|&(owner, count)| {
-            count > 0 && owner != side && !self.allied(owner, side)
-        })
-    }
-
     fn detector_powered(&self, ui: usize, needs_power: bool) -> bool {
         if !needs_power {
             return true;
@@ -2191,8 +2164,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn storm_jams_hostile_radar() {
+    fn storm_battle() -> Battle {
         let mut b = Battle::new(
             8,
             2,
@@ -2202,15 +2174,80 @@ mod tests {
             ],
             open(8, 2),
         );
+        b.set_campaign(true);
+        b
+    }
+
+    #[test]
+    fn storm_snapshots_allies_and_covers_late_radar() {
+        let mut b = storm_battle();
+        assert!(b.set_free_radar(SIDE_ENEMY, true));
+        b.begin_storm_outage(SIDE_ENEMY, 2);
+        assert!(b.radar_enabled(SIDE_ENEMY));
+        b.tick();
         assert!(b.configure_radar(1, true, false));
+        assert!(b.set_campaign_alliance(SIDE_ENEMY, SIDE_PLAYER, true));
+        b.detection_refresh_diplomacy();
+        assert!(b.radar_jammed(SIDE_PLAYER));
+        b.begin_storm_outage(SIDE_ENEMY, 6);
+        b.tick();
+        assert!(b.radar_enabled(SIDE_PLAYER));
+        assert!(b.set_campaign_alliance(SIDE_ENEMY, SIDE_PLAYER, false));
+        b.detection_refresh_diplomacy();
+        assert!(b.radar_enabled(SIDE_PLAYER));
+    }
+
+    #[test]
+    fn storm_exempts_teammates_observers_and_defeated_seats() {
+        let mut b = Battle::new(8, 2, vec![], open(8, 2));
+        let seats = [(SIDE_PLAYER, 1), (SIDE_ENEMY, 2), (4, 1), (5, 2), (6, 2)];
+        assert!(b.set_skirmish_teams(&seats));
+        assert!(b.set_detection_observer(5, true));
+        b.mark_skirmish_eliminated(6);
+        for (side, _) in seats {
+            assert!(b.set_free_radar(side, true));
+        }
+        b.begin_storm_outage(SIDE_PLAYER, 5);
+        for (side, _) in seats {
+            assert_eq!(b.radar_enabled(side), side != SIDE_ENEMY);
+        }
+    }
+
+    #[test]
+    fn storm_restarts_one_outage_without_spurious_radar_edges() {
+        let mut b = storm_battle();
+        assert!(b.configure_radar(1, true, false));
+        b.drain_radar_pulses();
+        assert!(b.blackout_radar(SIDE_PLAYER, 10));
+        b.tick();
+        b.begin_storm_outage(SIDE_ENEMY, 2);
+        b.tick();
+        assert!(b.radar_jammed(SIDE_PLAYER));
+        b.tick();
+        assert!(b.radar_enabled(SIDE_PLAYER));
+        let edges = b.drain_radar_pulses();
+        assert_eq!(edges.len(), 2);
+        assert_eq!(edges[0].kind, RadarEventKind::RadarOff);
+        assert_eq!(edges[1].kind, RadarEventKind::RadarOn);
+    }
+
+    #[test]
+    fn outage_expiry_respects_low_grid_power() {
+        let mut b = storm_battle();
+        assert!(b.configure_radar(1, true, false));
+        b.begin_storm_outage(SIDE_ENEMY, 1);
+        b.detection_set_power(SIDE_PLAYER, false);
+        b.detection_refresh_power(SIDE_PLAYER);
+        b.drain_radar_pulses();
+        b.tick();
+        assert!(b.radar_jammed(SIDE_PLAYER));
+        assert!(b.drain_radar_pulses().is_empty());
         b.detection_set_power(SIDE_PLAYER, true);
         b.detection_refresh_power(SIDE_PLAYER);
         assert!(b.radar_enabled(SIDE_PLAYER));
-        assert!(!b.radar_jammed(SIDE_PLAYER));
-        b.detection_set_storm(SIDE_ENEMY, true);
-        assert!(b.radar_jammed(SIDE_PLAYER));
-        b.detection_set_storm(SIDE_ENEMY, false);
-        assert!(!b.radar_jammed(SIDE_PLAYER));
+        let edges = b.drain_radar_pulses();
+        assert_eq!(edges.len(), 1);
+        assert_eq!(edges[0].kind, RadarEventKind::RadarOn);
     }
 
     #[test]

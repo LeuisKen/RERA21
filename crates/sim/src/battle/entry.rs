@@ -594,16 +594,7 @@ impl Battle {
                 });
                 self.agents[ui].order = Order::Move { x, y };
             } else if kind == BuildingUse::BioReactor && self.is_walking_infantry(ui) {
-                let goal = if self.adjacent_to_capture_target(ui, ti) {
-                    Some(self.entry_goal(ti))
-                } else {
-                    self.ingress_approach_cell(ui, ti)
-                };
-                let Some((x, y)) = goal else { continue };
-                self.agents[ui].absorber_target = Some(target);
-                self.begin_ingress(ui);
-                self.agents[ui].order = Order::Move { x, y };
-                self.entries.pending.push(PendingEnter {
+                self.dispatch_absorber(ui, ti, PendingEnter {
                     unit: id, building: target, kind, side, player, next_service: None, landed: None,
                 });
             } else if self.adjacent_to_capture_target(ui, ti) {
@@ -662,6 +653,22 @@ impl Battle {
             if pending.kind == BuildingUse::Service {
                 if self.tick_service(ui, ti, i) {
                     self.release_entry(i);
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if pending.kind == BuildingUse::BioReactor
+                && self.is_walking_infantry(ui)
+                && self.agents[ui].absorber_target.is_none()
+            {
+                // A seat reservation alone does not admit a walker onto the
+                // foundation. Finish the reserved stride before changing orders.
+                if self.agents[ui].move_cooldown == 0
+                    && !self.entries.pending[..i].iter().any(|p| p.building == pending.building)
+                    && !self.start_absorber_ingress(ui, ti)
+                {
+                    self.clear_pending_at(i);
                 } else {
                     i += 1;
                 }
@@ -1410,6 +1417,97 @@ mod tests {
             "heal pulse fires once even without exit"
         );
         assert_eq!(b.entries.hospital.len(), 1, "job waits for a free cell");
+    }
+
+    fn busy_reactor() -> Battle {
+        use crate::battle::{LocomotorKind, UnitSpec};
+        let mut b = Battle::new(
+            12, 12, vec![
+                u(1, SIDE_PLAYER, KIND_INFANTRY, 2, 6),
+                u(2, SIDE_PLAYER, KIND_INFANTRY, 2, 4),
+                u(3, SIDE_PLAYER, KIND_BASE, 6, 6),
+                u(4, SIDE_ENEMY, KIND_BASE, 11, 11),
+                u(5, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+            ], open(12, 12),
+        );
+        b.set_campaign(true);
+        b.set_ground_move_ticks(14);
+        b.set_ingress_ticks(14, 14);
+        for id in [1, 2, 5] {
+            assert!(b.configure(id, UnitSpec {
+                max_hp: 100, targets: 0, range_256: 0, damage: 0, rof: 0,
+                speed: 4, armor: 0, verses: [1000; 11], secondary: None,
+            }));
+            assert!(b.configure_locomotor(id, LocomotorKind::Foot));
+            assert!(b.configure_motion(id, 100));
+        }
+        b.seed_infantry_spots(&[(1, 0), (2, 0), (5, 0)]);
+        assert!(b.reserve_structure(3, 2, 2));
+        assert!(b.configure_quarters(3, Quarters { infantry_absorb: true, ..Default::default() }));
+        assert!(b.configure_lift(3, 2, 1, 1));
+        b.tick = 32;
+        assert!(b.enter(&[1], 3, BuildingUse::BioReactor));
+        for _ in 0..30 { b.tick(); }
+        let before = b.scenario_rng.clone();
+        assert!(b.enter(&[2], 3, BuildingUse::BioReactor));
+        assert_eq!(b.scenario_rng, before);
+        b
+    }
+
+    #[test]
+    fn busy_reactor_parks_the_next_walker_until_the_contact_is_free() {
+        let mut b = busy_reactor();
+        let i = b.index_of(2).unwrap();
+        assert_eq!(b.agents[i].order, Order::Move { x: 8, y: 6 });
+        assert_eq!(b.agents[i].maneuver, Maneuver::WalkMove);
+        assert_eq!(b.agents[i].absorber_target, None);
+        assert_eq!(b.entry_destination(2), Some(3));
+        assert_eq!(b.facility_room(b.index_of(3).unwrap(), BuildingUse::BioReactor), Some(0));
+        let mut transferred = 0;
+        for _ in 0..300 {
+            b.tick();
+            transferred += b.combat_visuals().iter().filter(|v| {
+                matches!(v.kind, crate::battle::CombatVisualKind::ReactorTransfer { entering: true, .. })
+            }).count();
+            if b.is_carried(2) { break; }
+            let i = b.index_of(2).unwrap();
+            if !b.is_carried(1) {
+                assert_eq!(b.agents[i].absorber_target, None);
+                assert!(!b.on_shelter_footprint(i, b.index_of(3).unwrap()));
+            }
+        }
+        assert_eq!(b.cargo_count(3), 2);
+        assert_eq!(transferred, 2);
+        assert!(b.entries.pending.is_empty());
+    }
+
+    #[test]
+    fn only_waiting_walkers_compete_in_roster_order_for_the_next_contact() {
+        let mut b = busy_reactor();
+        b.cancel_entry(&[1, 2]);
+        assert!(b.configure_lift(3, 3, 1, 1));
+        for id in [2, 5, 1] {
+            assert!(b.enter(&[id], 3, BuildingUse::BioReactor));
+        }
+        assert_eq!(b.agents[b.index_of(2).unwrap()].absorber_target, Some(3));
+        assert!(b.entries.pending.iter().map(|p| p.unit).eq([2, 1, 5]));
+    }
+
+    #[test]
+    fn cancelled_reactor_contact_hands_off_without_interrupting_a_stride() {
+        let mut b = busy_reactor();
+        b.tick();
+        let i = b.index_of(2).unwrap();
+        assert!(b.agents[i].move_cooldown > 0);
+        let arrival = b.agents[i].motion.walk_arrival;
+        b.cancel_entry(&[1]);
+        b.tick_entries();
+        assert_eq!(b.agents[i].absorber_target, None);
+        assert_eq!(b.agents[i].motion.walk_arrival, arrival);
+        for _ in b.tick..arrival { b.tick(); }
+        assert_eq!(b.agents[i].absorber_target, Some(3));
+        assert_eq!(b.agents[i].maneuver, Maneuver::None);
+        assert_eq!(b.cargo_count(3), 0);
     }
 
     #[test]

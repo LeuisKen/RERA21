@@ -414,6 +414,7 @@ mod tests {
                 roots: vec![root.clone()],
                 map: default_map_for_profile(profile).into(),
                 campaign: false,
+                faction_pinned: false,
                 faction: 0,
                 speed: 6,
                 direct: true,

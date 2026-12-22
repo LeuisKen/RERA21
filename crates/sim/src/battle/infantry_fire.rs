@@ -129,6 +129,49 @@ mod tests {
         b
     }
 
+    fn sentry() -> Battle {
+        let mut b = scene();
+        b.set_campaign(true);
+        b.set_passive_search(9, None);
+        b.set_infantry_attack_ticks(14);
+        assert!(b.configure_locomotor(1, crate::battle::LocomotorKind::Foot));
+        assert!(b.configure_motion(1, 100));
+        b.scenario_ground_guard(1, 26);
+        b
+    }
+
+    #[test]
+    fn explicit_kill_returns_a_foot_sentry_to_its_original_search() {
+        let mut b = sentry();
+        b.units[1].hp = 1;
+        b.attack(&[1], 2);
+        let mut hits = alloc::vec::Vec::new();
+        for _ in 0..70 {
+            b.tick();
+            hits.extend(b.shots().iter().filter(|s| s.from == 1).map(|s| s.to));
+        }
+        assert!(hits.starts_with(&[2, 3]), "targets {hits:?}");
+        assert_eq!((b.units[0].x, b.units[0].y), (1, 1));
+    }
+
+    #[test]
+    fn stop_cancels_the_windup_without_disabling_sentry_searches() {
+        let mut b = sentry();
+        b.attack(&[1], 3);
+        b.tick();
+        assert!(b.infantry_fire_pose(1).is_some());
+        b.order_stop(&[1]);
+        for _ in 1..46 {
+            b.tick();
+            assert!(b.shots().is_empty());
+        }
+        // Search deadline is unaffected by the explicit order and stop.
+        assert_eq!(b.infantry_fire_pose(1), Some((0, 0, false)));
+        b.tick();
+        b.tick();
+        assert!(b.shots().iter().any(|s| s.from == 1 && s.to == 2));
+    }
+
     #[test]
     fn ground_infantry_release_matches_the_selected_strip_every_volley() {
         for (id, slot, delay) in [(2, 0, 2), (3, 1, 7)] {

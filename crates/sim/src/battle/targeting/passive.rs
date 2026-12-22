@@ -208,6 +208,7 @@ impl Battle {
         let drive = self.is_ground_drive(i);
         let finishing = self.finishing_drive(i);
         let teleport = self.is_chrono_infantry(i);
+        let foot = teleport || self.is_walking_infantry(i);
         let a = &mut self.agents[i];
         let Some(guard) = &mut a.ground_guard else { return };
         // The walking mission visits next to its own spot reservation.
@@ -257,7 +258,12 @@ impl Battle {
         if !matches!(a.order, Order::Idle | Order::Guard { .. })
             && a.maneuver != Maneuver::GuardMove
         {
-            a.ground_guard = None;
+            // A foot order borrows the mission timer, not the unit's
+            // guard profile. After stop or target loss the next search uses
+            // its existing deadline, independently of weapon reload.
+            if !foot {
+                a.ground_guard = None;
+            }
             return;
         }
         if !a.sleeping && !a.hunting && self.tick >= a.scan.visit {

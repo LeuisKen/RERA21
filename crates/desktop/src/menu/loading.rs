@@ -1008,6 +1008,7 @@ mod tests {
             profile: "yuri".into(),
             map: "load.map".into(),
             campaign: false,
+            faction_pinned: false,
             faction: 0,
             speed: 6,
             direct: false,

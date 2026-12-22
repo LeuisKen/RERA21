@@ -155,7 +155,11 @@ impl Battle {
         let i = self.index_of(id)?;
         let agent = &self.agents[i];
         let clock = agent.sentry_idle?;
-        if (!agent.motion.parked_guard && !self.foot_sentry(i))
+        // Foot orders keep their Guard schedule for later. While an
+        // explicit mission owns the body, its own animation takes precedence.
+        let guarding = matches!(agent.order, Order::Idle | Order::Guard { .. })
+            || agent.maneuver == Maneuver::GuardMove;
+        if (!agent.motion.parked_guard && !(guarding && self.foot_sentry(i)))
             || agent.motion.air_height != 0
             || self.units[i].hp <= 0
         {
@@ -326,6 +330,9 @@ mod tests {
         b.visit_ground_guard(0);
         assert_eq!(b.scenario_rng, at_cursor(34));
         assert_eq!(b.sentry_idle(1), None);
+        assert!(b.foot_sentry(0));
+        b.order_stop(&[1]);
+        assert!(b.sentry_idle(1).is_some());
     }
 
     #[test]

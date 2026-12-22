@@ -938,7 +938,7 @@ impl Game {
     /// `--direct` (and fallback) sync path using the same stage helpers.
     fn begin_battle(&mut self) -> Result<(), String> {
         self.commit_skirmish_countries();
-        match startup::prepare_sync(&mut self.lib, &self.cfg) {
+        match startup::prepare_sync(&mut self.lib, &mut self.cfg) {
             Ok(parts) => {
                 self.deliver_parts(parts);
                 Ok(())
@@ -952,7 +952,11 @@ impl Game {
 
     /// Fill random countries once before loading / direct start; keep lobby picks.
     fn commit_skirmish_countries(&mut self) {
-        if self.cfg.campaign || self.lobby_countries.is_some() {
+        if self.cfg.campaign {
+            self.lobby_faction.get_or_insert(self.cfg.faction);
+            return;
+        }
+        if self.lobby_countries.is_some() {
             return;
         }
         let mut saved = [0u8; 8];
@@ -1101,7 +1105,7 @@ impl Game {
             let Some(startup) = self.startup.as_mut() else {
                 return;
             };
-            startup::advance(startup, &mut self.lib, &self.cfg, now)
+            startup::advance(startup, &mut self.lib, &mut self.cfg, now)
         };
         match result {
             Ok(_) => {}
@@ -3365,6 +3369,7 @@ mod tests {
             profile: "yuri".into(),
             map: "XMP29U2.map".into(),
             campaign: false,
+            faction_pinned: false,
             faction: 0,
             speed: 6,
             direct: false,

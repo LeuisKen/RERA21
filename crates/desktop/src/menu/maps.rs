@@ -1526,6 +1526,7 @@ mod tests {
             profile: "yuri".into(),
             map: String::new(),
             campaign: false,
+            faction_pinned: false,
             faction: 0,
             speed: 6,
             direct: false,

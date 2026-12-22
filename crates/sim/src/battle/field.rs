@@ -137,6 +137,7 @@ struct GasParticle {
     y_lep: i32,
     z_lep: i32,
     drift_x: i8,
+    drift_y: i8,
     drift_z: i8,
     remaining: u16,
     damage_left: u16,
@@ -949,37 +950,80 @@ mod tests {
         b.reseed_infantry_subs();
         b.set_campaign(true);
         b.set_death_gas(vec![GasProfile {
-            advance: 4, end_state: 20, lifetime: 31, damage: 5, period: 30,
-            verses: [1000; 11], poison: true, infantry_death: 8, next: Some(1),
+            advance: 4, end_state: 20, lifetime: 1000, damage: 5, period: 30,
+            verses: [1000; 11], poison: true, infantry_death: 8, next: None,
             ..Default::default()
-        }, GasProfile {
-            lifetime: 3, period: 60, start_frame: 23, ..Default::default()
-        }], vec![GasEmitter { infantry_death: 8, profile: 0, count: 3, delay: 18 }]);
+        }], vec![GasEmitter { infantry_death: 8, profile: 0, count: 3, delay: 17 }]);
         b.tick = 34;
         b.units[0].hp = 0;
         b.combat_fell(0, 8);
         b.units[2].hp = 15;
+        let mut expected = b.scenario_rng.clone();
         for tick in 35..=81 {
             b.tick = tick;
             b.tick_gas();
             assert_eq!(b.units[1].hp, 75);
-            assert_eq!(b.active_gas().count(), if tick < 53 { 0 } else { 3 });
+            assert_eq!(b.active_gas().count(), if tick < 52 { 0 } else { 3 });
+            if tick == 52 {
+                for p in &b.field.gas {
+                    let roll = (expected.next_u32() as i32).unsigned_abs();
+                    assert_eq!(p.remaining, 1000 + (roll % 1000) as u16);
+                    assert_eq!((p.state, p.damage_left), (0, 30));
+                }
+                assert_eq!(b.scenario_rng, expected);
+            } else if tick == 53 {
+                assert!(b.field.gas.iter().all(|p| p.damage_left == 29));
+            }
         }
         b.tick = 82;
         b.tick_gas();
         assert_eq!((b.units[1].hp, b.units[2].hp, b.units[3].hp), (60, 0, 75));
         assert_eq!(b.field.gas_pending.len(), 1);
-        for tick in 83..=101 {
+        for tick in 83..=100 {
             b.tick = tick;
             b.tick_gas();
-            if tick == 83 {
-                assert!(b.active_gas().all(|p| p.frame == 23));
-            } else if tick == 86 {
-                assert_eq!(b.active_gas().count(), 0);
-            }
+            assert_eq!(b.active_gas().count(), if tick < 100 { 3 } else { 6 });
         }
-        assert_eq!(b.active_gas().count(), 3);
+        assert!(b.field.gas_pending.is_empty());
+        assert_eq!(b.field.gas.iter().filter(|p| p.damage_left == 30).count(), 3);
         assert!(b.field.gas_events.is_empty());
+    }
+
+    #[test]
+    fn gas_moves_after_dosing_and_successor_starts_on_the_following_step() {
+        let mut b = Battle::new(2, 1, vec![
+            u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 0),
+            u(2, SIDE_PLAYER, KIND_INFANTRY, 1, 0),
+        ], vec![false; 2]);
+        b.set_campaign(true);
+        b.set_death_gas(vec![GasProfile {
+            lifetime: 1, damage: 5, period: 1, verses: [1000; 11], next: Some(1),
+            ..Default::default()
+        }, GasProfile {
+            lifetime: 1, period: 60, start_frame: 23, ..Default::default()
+        }], vec![]);
+        b.field.gas_pending.push(GasPending {
+            tick: 1, count: 1, profile: Some(0), x_lep: LEPTONS - 1,
+            y_lep: LEPTONS / 2, z_lep: 5, damage: 5, period: 1, lifetime: 1,
+        });
+        let hp = b.units[0].hp;
+        b.tick = 1;
+        b.tick_gas();
+        let parent = b.field.gas[0].id;
+        b.field.gas[0].drift_x = 2;
+        assert_eq!(b.units[0].hp, hp);
+        b.tick = 2;
+        b.tick_gas();
+        assert_eq!((b.units[0].hp, b.units[1].hp), (hp - 5, hp));
+        assert_eq!(b.field.gas.len(), 1);
+        let child = b.field.gas[0];
+        assert_ne!(child.id, parent);
+        assert_eq!((child.x_lep, child.drift_x), (LEPTONS + 1, 2));
+        assert_eq!((child.remaining, child.damage_left), (1, 60));
+        assert_eq!(b.active_gas().next().unwrap().frame, 23);
+        b.tick = 3;
+        b.tick_gas();
+        assert!(b.field.gas.is_empty());
     }
 
     #[test]

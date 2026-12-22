@@ -320,11 +320,7 @@ impl Powers {
         active.retain_mut(|effect| {
             let ended = match effect {
                 Active::Chrono(e) => e.tick(battle, rules, meta, self, missile_spawn),
-                Active::Storm(e) => {
-                    let done = e.tick(battle, rules, globals, self);
-                    if done { battle.detection_set_storm(e.side, false); }
-                    done
-                }
+                Active::Storm(e) => e.tick(battle, rules, globals, self),
                 Active::Nuke(e) => e.tick(battle, rules),
                 Active::Iron(e) => {
                     e.run(battle, rules, meta, globals, missile_spawn, self);

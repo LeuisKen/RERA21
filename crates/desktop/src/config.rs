@@ -298,6 +298,8 @@ pub struct Config {
     pub map: String,
     pub campaign: bool,
     pub faction: u8,
+    /// Explicit start options and restored games take priority over campaign metadata.
+    pub faction_pinned: bool,
     pub speed: u32,
     pub direct: bool,
     pub offscreen: bool,
@@ -339,7 +341,7 @@ fn parse_from(
     let mut profile = DEFAULT_PROFILE.to_string();
     let mut map = None;
     let mut campaign = false;
-    let mut faction = DEFAULT_FACTION;
+    let mut requested_faction = None;
     let mut speed = DEFAULT_SPEED;
     let mut direct = false;
     let mut offscreen = false;
@@ -406,10 +408,10 @@ fn parse_from(
                 let value = args
                     .get(i)
                     .ok_or_else(|| "missing --faction value".to_string())?;
-                faction = parse_faction(value)?;
+                requested_faction = Some(parse_faction(value)?);
             }
             flag if flag.starts_with("--faction=") => {
-                faction = parse_faction(&flag["--faction=".len()..])?;
+                requested_faction = Some(parse_faction(&flag["--faction=".len()..])?);
             }
             "--offscreen" => offscreen = true,
             "--frames" => {
@@ -469,6 +471,7 @@ fn parse_from(
         return Err("--offscreen requires a positive --frames count".into());
     }
     let roots = resolve_roots(&assets, assets_env)?;
+    let faction = requested_faction.unwrap_or(DEFAULT_FACTION);
     let max_faction = max_faction_for_profile(&profile);
     if faction > max_faction {
         return Err(format!(
@@ -485,6 +488,7 @@ fn parse_from(
         map,
         campaign,
         faction,
+        faction_pinned: requested_faction.is_some(),
         speed,
         direct,
         offscreen,
@@ -619,7 +623,7 @@ Options:
   --campaign            Treat map as a campaign mission
   --direct              Skip the menu and start immediately
   --speed N             Playback gear 0..{MAX_SPEED} (default: {DEFAULT_SPEED})
-  --faction N           Player side 0..1 (ra2) or 0..2 (yuri); default {DEFAULT_FACTION}
+  --faction N           Player side 0..1 (ra2) or 0..2 (yuri). Defaults to the campaign side or {DEFAULT_FACTION}
   --frames N            Exit after N presented frames
   --offscreen           Draw without a window (requires --frames). One step per frame by default.
                         Use '0 realtime' in --script for the live clock and submission timestamps.
@@ -748,6 +752,7 @@ mod tests {
         )
         .unwrap();
         assert!(mission.campaign);
+        assert!(!mission.faction_pinned);
         assert_eq!(mission.map, "all01.map");
         // Order: --map before --profile must still keep the explicit path.
         let ordered = parse_from(
@@ -797,6 +802,7 @@ mod tests {
         let root_s = root.to_str().unwrap().to_string();
         let allied = parse_from(args(&["--assets", &root_s, "--faction", "0"]), None).unwrap();
         assert_eq!(allied.faction, 0);
+        assert!(allied.faction_pinned);
         assert_eq!(allied.setup.rows[0].country, 0);
         let soviet = parse_from(args(&["--assets", &root_s, "--faction=1"]), None).unwrap();
         assert_eq!(soviet.faction, 1);
