@@ -18,6 +18,7 @@ use super::Battle;
 impl Battle {
     /// Full simulation step used by [`Battle::tick`] after the ended-gate.
     pub(super) fn run_tick_tasks(&mut self) {
+        self.tick_body_frames();
         self.begin_wound_tick();
         self.tick = self.tick.saturating_add(1);
         self.order_bank.vacated_ground.clear();

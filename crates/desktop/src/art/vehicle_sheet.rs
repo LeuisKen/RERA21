@@ -75,12 +75,33 @@ impl Sheet {
         })
     }
 
+    /// Resume the remaining firing frames at the exit bearing. The
+    /// animation is sampled from the simulation even on the first visible draw.
+    pub(super) fn reentry(self, tick: u32, age: u32, facing: u8) -> Option<Release> {
+        let duration = self.fire as u32 * 2;
+        let elapsed = age.saturating_sub(2);
+        (elapsed < duration).then_some(Release {
+            tick: tick.saturating_sub(elapsed), duration, facing,
+        })
+    }
+
     pub(super) fn frame(
         self,
         face: u8,
         moving: bool,
         tick: u32,
         release: Option<Release>,
+    ) -> usize {
+        self.sample(face, moving, tick, release, None)
+    }
+
+    pub(super) fn sample(
+        self,
+        face: u8,
+        moving: bool,
+        tick: u32,
+        release: Option<Release>,
+        phase: Option<u32>,
     ) -> usize {
         if let Some(shot) = release
             && let Some(age) = tick.checked_sub(shot.tick)
@@ -99,7 +120,7 @@ impl Sheet {
         if rate == 0 {
             self.stand_start + row * self.stand_stride
         } else {
-            self.walk_start + row * self.walk + (tick / rate) as usize % self.walk
+            self.walk_start + row * self.walk + phase.unwrap_or_else(|| tick / rate) as usize % self.walk
         }
     }
 }

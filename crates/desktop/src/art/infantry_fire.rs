@@ -310,6 +310,7 @@ impl Art {
         now: u32,
         pose: SpritePose,
         windup: Option<usize>,
+        animation: rera21_match::battle::VehicleAnimation,
     ) -> Option<(&Image, i32, i32)> {
         if pose.kind == KIND_INFANTRY {
             if let Some(body) = windup.or_else(|| {
@@ -325,7 +326,7 @@ impl Art {
                 return self.cached_pose(lib, tid, pose, Some(body));
             }
         }
-        self.sprite_pose_at(lib, tid, pose, Some((id, now)))
+        self.sprite_pose_at(lib, tid, pose, Some((id, now, animation)))
     }
 }
 

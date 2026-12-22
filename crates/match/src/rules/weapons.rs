@@ -152,6 +152,10 @@ pub struct WeaponIndex {
 }
 
 impl WeaponIndex {
+    pub(crate) fn water_impact_count(&self) -> usize {
+        self.splash.len()
+    }
+
     /// Scan Warheads list plus every Primary/Secondary/Occupy/Death weapon name seen on technos.
     pub(super) fn build(lookup: &SectionIndex<'_>) -> Self {
         let mut index = Self {

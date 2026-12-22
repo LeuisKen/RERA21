@@ -1233,7 +1233,9 @@ impl Battle {
                 self.abilities.disguise_visits.push(id);
             }
             // Cloak gate: vehicles that need submerge require naval.underwater.
-            let may_cloak = if self.abilities.rows[ui].cloak.needs_submerge {
+            let may_cloak = if self.tick < self.agents[ui].disabled_until || self.units[ui].in_parasite_limbo() {
+                false
+            } else if self.abilities.rows[ui].cloak.needs_submerge {
                 ui < self.agents.len() && self.agents[ui].naval.underwater
             } else {
                 true

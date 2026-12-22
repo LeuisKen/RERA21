@@ -320,6 +320,7 @@ pub(super) struct Effects {
     smudges: HashMap<u16, Option<Cel>>,
     wakes: wakes::Wakes,
     clips: HashMap<String, Option<Rc<Clip>>>,
+    grips: HashMap<usize, Option<Rc<Clip>>>,
     vehicle_blasts: Vec<Playing>,
     ground: Vec<Playing>,
     active: Vec<Playing>,
@@ -431,19 +432,25 @@ impl Art {
             .collect()
     }
 
-    pub(crate) fn paint_grapple(&mut self, c: &mut Canvas, lib: &Library, host: u32,
-        facing: u8, at: (i32, i32), age: u32) {
-        const DIRECTIONS: [&str; 8] = ["SQDG_N", "SQDG_NE", "SQDG_E", "SQDG_SE",
-            "SQDG_S", "SQDG_SW", "SQDG_W", "SQDG_NW"];
-        let name = DIRECTIONS[usize::from(facing % 8)];
-        let Some(clip) = self.clip(lib, name) else { return };
-        let field = |key| self.art_ini.get(name, key).and_then(|s| s.trim().parse::<usize>().ok());
-        let start = field("LoopStart").unwrap_or_default().min(clip.frames.len());
-        let end = field("LoopEnd").unwrap_or(clip.frames.len()).min(clip.frames.len());
-        if end <= start { return }
-        let elapsed = (age / steps_per_frame(clip.rate)) as usize;
-        let frame = if elapsed < end {elapsed} else {start + (elapsed-start) % (end-start)};
-        paint(c, &mut self.effects.drawn, &clip, host, frame, at.0, at.1);
+    /// The grapple sheet contains both the attacker and its arms. It has
+    /// three banks of eight hull directions and ten poses per direction.
+    pub(crate) fn paint_grapple(
+        &mut self, c: &mut Canvas, lib: &Library, host: u32, facing: u8, at: (i32, i32),
+        grip: rera21_match::battle::GrapplePose, house: Option<u32>,
+        light: FrameLight<'_>, cell: (i32, i32, u8),
+    ) {
+        let team = self.owner_for_slot(grip.side, house).paint(self).0;
+        let clip = self.effects.grips.entry(team).or_insert_with(|| {
+            let palette = self.house_palettes.get(team)?.clone();
+            let mut clip = Clip::load(lib, &self.art_ini, "SQDG", palette, None)?;
+            if clip.frames.len() < 3 * 8 * 10 { return None; }
+            clip.full_light = flag_yes(self.art_ini.get("SQDG", "UseNormalLight"));
+            Some(Rc::new(clip))
+        });
+        let Some(clip) = clip else { return };
+        let frame = (usize::from(grip.bank) * 8 + usize::from(facing % 8)) * 10
+            + usize::from(grip.stage);
+        paint_at(c, &mut self.effects.drawn, clip, host, frame, at, Some((light, cell)));
     }
 
     fn clip(&mut self, lib: &Library, name: &str) -> Option<Rc<Clip>> {

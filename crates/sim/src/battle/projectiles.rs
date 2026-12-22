@@ -963,11 +963,11 @@ impl Battle {
             self.shot_buf[index].style = 0;
             let round = Flight {
                 damage: i32::from(ballistics.sonic_damage),
-                affects_allies: self.is_berserk(from_id),
+                affects_allies: self.is_berserk(from_id) || self.sonic_rescue(from_id, to_id),
                 contact_point: None,
                 missile: None, shell: None, ..record
             };
-            self.projectiles.waves.push(sonic::Wave { round, age: 0 });
+            self.projectiles.waves.push(sonic::Wave { round, age: 0, released_at: None });
         } else {
             self.projectiles.flights.push(record);
         }

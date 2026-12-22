@@ -654,6 +654,7 @@ impl SessionAbilities {
     /// Push CombatDamage knobs into sim status / warhead clocks.
     fn apply_combat_damage(&self, battle: &mut Battle, rules: &Rules) {
         let c = &rules.general.combat;
+        battle.set_water_impact_count(rules.weapons.water_impact_count());
         battle.set_combat_damage(CombatDamage {
             player_scatter: c.player_scatter,
             guard_scatter: c.guard_scatter,

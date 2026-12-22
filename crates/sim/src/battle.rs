@@ -6,8 +6,12 @@ pub mod smoke;
 pub mod houses;
 mod alert;
 mod bindings;
+mod body_frames;
+pub use body_frames::BodyRates;
 mod buildup;
 mod control;
+#[cfg(test)]
+mod grapple_tests;
 mod demolition;
 mod detection;
 mod diplomacy;
@@ -80,6 +84,7 @@ pub use abilities::{
     VeteranRules, VeteranState,
 };
 pub use bindings::{LocoBind, SensorBind, StatusBind, UnitAssembly};
+pub use control::status::GrapplePose;
 pub use control::{
     CombatDamage, IvanDetonation, Overload, Special, WarheadEffects, WarheadHitResult,
 };
@@ -512,6 +517,11 @@ struct Agent {
     /// Exclusive simulation deadline. Movement resets must not shorten a warp.
     warp_until: u32,
     sphere_recovery: u32,
+    /// A grip holds the hull. A sonic ejection disables the attacker instead.
+    gripped: bool,
+    disabled_until: u32,
+    /// A parasite resumes its interrupted firing sequence on re-entry.
+    reentered: Option<core::num::NonZeroU32>,
     retaliate: bool,
     /// An explicit firing order may name a friendly object. Ownership changes
     /// invalidate that permission. It is never used for autonomous acquisition.
@@ -626,6 +636,9 @@ fn idle_agent() -> Agent {
         move_cooldown: 0,
         warp_until: 0,
         sphere_recovery: 0,
+        gripped: false,
+        disabled_until: 0,
+        reentered: None,
         retaliate: false,
         directed_side: None,
         spec: None,
@@ -764,6 +777,7 @@ pub struct Battle {
     air_occ: BTreeMap<usize, u32>,
     deck_traffic: BTreeMap<usize, bridge_path::DeckCell>,
     hover_fleet: hover::HoverFleet,
+    body_clocks: Vec<body_frames::BodyClock>,
     jumpjet_profiles: Vec<JumpjetProfile>,
     scenario_rng: crate::time::scenario::ScenarioRng,
     guard_aa_ticks: Option<u32>,
@@ -901,6 +915,7 @@ impl Battle {
             air_occ: BTreeMap::new(),
             deck_traffic: BTreeMap::new(),
             hover_fleet: Default::default(),
+            body_clocks: Vec::new(),
             jumpjet_profiles: Vec::new(),
             scenario_rng: crate::time::scenario::ScenarioRng::new(0),
             guard_aa_ticks: None,
@@ -2566,7 +2581,7 @@ impl Battle {
             if self.units[ui].hp <= 0 || self.agents[ui].motion.bridge_fall != 0 {
                 continue;
             }
-            if self.chrono_frozen(ui) {
+            if self.chrono_frozen(ui) || self.grip_blocks_action(ui) {
                 continue;
             }
             if self.agents[ui].motion.jet != 0 && self.changing_deployment(ui) {
@@ -2800,6 +2815,7 @@ impl Battle {
     }
 
     fn cull_dead(&mut self) {
+        self.release_lost_hosts();
         if self.occ_dirty {
             // Dirty grid: compact first, then one full paint (indices may be stale).
             self.prune_dead_structures();
@@ -3319,7 +3335,7 @@ impl Battle {
         if attacker >= self.units.len() || target >= self.units.len() {
             return false;
         }
-        if self.agents[attacker].motion.bridge_fall != 0
+        if self.grip_blocks_action(attacker) || self.agents[attacker].motion.bridge_fall != 0
             || self.carried_by_magnet(self.units[attacker].id)
             || self.agents[target].motion.bridge_fall != 0 || self.factory_delivering(attacker)
         {
@@ -3548,7 +3564,7 @@ impl Battle {
     }
 
     fn unit_mobile(&self, ui: usize) -> bool {
-        if self.agents[ui].motion.bridge_fall != 0 {
+        if self.grip_blocks_action(ui) || self.agents[ui].motion.bridge_fall != 0 {
             return false;
         }
         if self.agents[ui].motion.jet != 0 {

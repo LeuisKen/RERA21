@@ -5,15 +5,24 @@ use rera21_match::battle::WakeSample;
 #[derive(Default)]
 pub(super) struct Wakes {
     clip: Option<Option<Rc<Clip>>>,
+    splashes: Option<Vec<Option<Rc<Clip>>>>,
     live: Vec<WakeSample>,
 }
 
 impl Wakes {
-    pub(super) fn expire(&mut self, now: u32) {
-        if let Some(Some(clip)) = &self.clip {
-            self.live
-                .retain(|w| clip.index(now.saturating_sub(w.tick), false).is_some());
+    fn lookup(&self, sample: &WakeSample) -> Option<&Rc<Clip>> {
+        match sample.splash {
+            Some(i) => self.splashes.as_ref()?.get(i as usize)?.as_ref(),
+            None => self.clip.as_ref()?.as_ref(),
         }
+    }
+
+    pub(super) fn expire(&mut self, now: u32) {
+        let mut live = std::mem::take(&mut self.live);
+        live.retain(|w| self.lookup(w).is_some_and(|clip| {
+            clip.index(now.saturating_sub(w.tick), false).is_some()
+        }));
+        self.live = live;
     }
 }
 
@@ -27,7 +36,13 @@ fn project([x, y, z]: [i32; 3]) -> (i32, i32) {
 
 impl Art {
     pub(crate) fn note_wake(&mut self, lib: &Library, sample: WakeSample) {
-        if self.effects.wakes.clip.is_none() {
+        if sample.splash.is_some() && self.effects.wakes.splashes.is_none() {
+            let list = self.rules.get("CombatDamage", "SplashList").unwrap_or_default().to_owned();
+            let clips = list.split(',').map(str::trim).filter(|s| !s.is_empty())
+                .map(|name| self.clip(lib, name)).collect();
+            self.effects.wakes.splashes = Some(clips);
+        }
+        if sample.splash.is_none() && self.effects.wakes.clip.is_none() {
             let name = self
                 .rules
                 .get("General", "Wake")
@@ -38,7 +53,7 @@ impl Art {
             self.effects.wakes.clip = Some(clip);
         }
         let w = &mut self.effects.wakes;
-        if matches!(w.clip, Some(Some(_))) {
+        if w.lookup(&sample).is_some() {
             w.live.push(sample);
         }
     }
@@ -52,10 +67,8 @@ impl Art {
         light: FrameLight<'_>,
     ) {
         let fx = &mut self.effects;
-        let Some(Some(clip)) = &fx.wakes.clip else {
-            return;
-        };
         for sample in &fx.wakes.live {
+            let Some(clip) = fx.wakes.lookup(sample) else { continue };
             let Some(age) = tick.checked_sub(sample.tick) else {
                 continue;
             };
@@ -91,6 +104,7 @@ mod tests {
         let rules = crate::art::load_ini_chain(&lib, lib.rules_ini_names());
         let mut art = Art::new(&lib, "yuri", "urban", rules);
         let sample = WakeSample {
+            splash: None,
             tick: 17,
             from: 1,
             position: [0, 0, 0],

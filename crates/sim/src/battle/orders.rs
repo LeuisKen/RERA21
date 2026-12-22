@@ -1338,7 +1338,7 @@ impl Battle {
             Some(i) => {
                 let u = self.units[i];
                 u.side == SIDE_PLAYER && u.hp > 0 && self.agents[i].motion.bridge_fall == 0
-                    && !self.carried_by_magnet(id)
+                    && !self.grip_blocks_action(i) && !self.carried_by_magnet(id)
             }
             None => false,
         }

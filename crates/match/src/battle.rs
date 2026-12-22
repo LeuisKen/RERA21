@@ -4,7 +4,7 @@ pub(crate) mod houses;
 mod actions;
 mod plan;
 pub use plan::{PlanBlock, PlannedOrder};
-pub use rera21_sim::battle::MemberAction;
+pub use rera21_sim::battle::{GrapplePose, MemberAction};
 mod bindings;
 mod construction;
 mod camouflage;
@@ -724,6 +724,14 @@ pub struct VehicleAttitude {
     pub mount: Option<(u16, u16)>,
     pub contacts: [u8; 4],
     pub pitch_mrad: i16,
+    pub roll_mrad: i16,
+    pub animation: VehicleAnimation,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VehicleAnimation {
+    pub reentry_age: Option<u32>,
+    pub frame: Option<u32>,
 }
 
 /// One live battle per match instance. Failed `start` keeps the previous fight.
@@ -1179,6 +1187,11 @@ impl BattleSession {
             mount: battle.vehicle_mount(id),
             contacts: battle.vehicle_surfaces_at(i),
             pitch_mrad: battle.vehicle_pitch_mrad_at(i),
+            roll_mrad: battle.grapple_pose(id).map_or(0, |grip| grip.roll_mrad),
+            animation: VehicleAnimation {
+                reentry_age: battle.reentry_age_at(i),
+                frame: battle.body_frame(id),
+            },
         })
     }
 
@@ -1232,8 +1245,13 @@ impl BattleSession {
         (!ids.is_empty()).then_some(Request::ForceAttack { ids, target })
     }
 
-    pub fn grapple_age(&self, id: u32) -> Option<u32> {
-        self.battle.as_ref()?.grapple_age(id)
+    /// A grip is visible on its host even while the attacker's own body
+    /// is absent from the unit list.
+    pub fn grapple_pose(&self, id: u32) -> Option<GrapplePose> {
+        let battle = self.battle.as_ref()?;
+        let grip = battle.grapple_pose(id)?;
+        self.visible_body(id)?;
+        Some(grip)
     }
 
     pub fn underwater_opacity(&self, id: u32) -> u8 {
@@ -5869,7 +5887,7 @@ fn collect_sight_sources(
     out.clear();
     if let Some(layer) = screen.as_deref_mut() { layer.sources.clear(); }
     for (ui,unit) in battle.units().iter().enumerate() {
-        if unit.hp <= 0 || !sight_contributor(battle, unit.side) {
+        if unit.hp <= 0 || unit.in_parasite_limbo() || !sight_contributor(battle, unit.side) {
             continue;
         }
         let meta = unit_meta.get(&unit.id);
@@ -5911,6 +5929,8 @@ fn sight_contributor(battle: &Battle, side: u8) -> bool {
 }
 
 fn unit_visible(unit: &Unit, vision: Option<&VisionState>, battle: &Battle) -> bool {
+    // A parasite has no independent map position until the host releases it.
+    if unit.in_parasite_limbo() { return false; }
     // Local player (side 0) combat visibility: shroud + cloak / disguise pierce.
     // Tick-0 turret / yaw queries use the same gate so fog enemies never leak.
     let contributor = sight_contributor(battle, unit.side);
@@ -6998,6 +7018,7 @@ fn configure_techno(battle:&mut Battle, id:u32, techno:&Techno) -> bool {
         profile.rad_radius_256 = next.map_or(0, |site| site.radius_256);
         if !battle.configure_impact(id,slot,profile) {return false;}
     }
+    battle.configure_body_rates(id, techno.body_rates);
     if !battle.configure_naval(id, techno.naval) {
         return false;
     }
@@ -8740,6 +8761,7 @@ mod tests {
             spin: None,
             quarters: Default::default(),
             naval: NavalProfile::default(),
+            body_rates: None,
             wing: None,
             movement_scale: 0,
             locomotor: None,
@@ -8836,6 +8858,7 @@ mod tests {
             spin: None,
             quarters: Default::default(),
             naval,
+            body_rates: None,
             wing: None,
             movement_scale: 0,
             locomotor: None,

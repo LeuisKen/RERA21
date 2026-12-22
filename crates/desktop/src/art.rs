@@ -635,7 +635,7 @@ impl Art {
         lib: &Library,
         type_id: &str,
         pose: SpritePose,
-        clock: Option<(u32, u32)>,
+        clock: Option<(u32, u32, rera21_match::battle::VehicleAnimation)>,
     ) -> Option<(&Image, i32, i32)> {
         let tid = type_id.trim();
         if tid.is_empty() {
@@ -665,13 +665,15 @@ impl Art {
             self.key_buf.push_str(tid);
             self.key_buf.make_ascii_uppercase();
             append_mount_key(&mut self.key_buf, pose.turret_model);
-            if let Some((id, tick)) = clock {
+            if let Some((id, tick, animation)) = clock {
                 if !self.types.contains_key(&self.key_buf) {
                     self.resolve_mounted_type(lib, tid, pose.kind, pose.turret_model)?;
                 }
                 if let Some(Some(TypeArt { kind: TypeKind::VehicleShp { sheet, .. } })) = self.types.get(&self.key_buf) {
                     let face = pose.chassis_yaw32.map(crate::motion::map_facing_from_yaw32).unwrap_or(pose.facing);
-                    let body = sheet.frame(face, pose.frame != 0, tick, self.vehicle_fire.get(&id).copied());
+                    let resumed = animation.reentry_age.and_then(|age| sheet.reentry(tick, age, face));
+                    let release = self.vehicle_fire.get(&id).copied().or(resumed);
+                    let body = sheet.sample(face, pose.frame != 0, tick, release, animation.frame);
                     let _ = write!(self.key_buf, "|sheet|{}|{body}", pose.owner.sprite_key());
                     return self.cached_pose(lib, tid, pose, Some(body));
                 }
@@ -1367,10 +1369,12 @@ fn rasterize_voxel_parts(
 ) -> Option<voxel_layers::Plane> {
     let light = light_dir_map();
     let transform = match pass {
-        VoxelPass::Airframe(incline) => incline.transform(body_rad, 0),
-        VoxelPass::Vehicle(incline) => {
-            let length = parts.first()?.sections.first()?.size[0];
-            incline.transform(body_rad, length)
+        VoxelPass::Airframe(incline) | VoxelPass::Vehicle(incline) => {
+            let [length, width, _] = parts.first()?.sections.first()?.size;
+            // Airborne aircraft pitch around the origin. A floating hull
+            // with a detached shadow uses the same beam as a surface vessel.
+            let length = if matches!(pass, VoxelPass::Vehicle(_)) { length } else { 0 };
+            incline.transform(body_rad, length, width)
         }
         _ => None,
     };

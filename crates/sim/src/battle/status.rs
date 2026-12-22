@@ -31,7 +31,7 @@ const TEMPORAL_HP_FACTOR: i32 = 10;
 const PARASITE_LIMBO: (i32, i32) = (i32::MIN, i32::MIN);
 
 impl Unit {
-    pub(in crate::battle) fn in_parasite_limbo(&self) -> bool {
+    pub fn in_parasite_limbo(&self) -> bool {
         (self.x, self.y) == PARASITE_LIMBO
     }
 }
@@ -41,6 +41,8 @@ impl Unit {
 pub(super) struct Status {
     berserk: Vec<Berserk>,
     parasites: Vec<Parasite>,
+    splashes: u32,
+    water: Vec<super::super::WakeSample>,
     /// Attacker → current temporal victim.
     temporal_links: Vec<TemporalLink>,
     /// Victims currently warped (erase budget + attacker count).
@@ -76,6 +78,8 @@ struct Berserk {
 #[derive(Clone, Copy)]
 struct Parasite {
     attached: u32,
+    roll: i8,
+    last_roll: i8,
     host: u32,
     parasite: u32,
     damage: u16,
@@ -85,6 +89,40 @@ struct Parasite {
     culling: bool,
     rocker: bool,
     being_boarded: bool,
+}
+
+/// One grip cycle advances from loose tentacles to ten rocking poses.
+/// The final pose stays on screen across each change of direction.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GrapplePose {
+    pub attacker: u32,
+    pub side: u8,
+    pub bank: u8,
+    pub stage: u8,
+    pub roll_mrad: i16,
+}
+
+const GRIP_LEAD: u16 = 1 + 10 * 3;
+
+impl Parasite {
+    fn grip_phase(self, age: u32) -> (u8, u8, i16) {
+        // A release between two draws must never leave a stale arm overlay.
+        let elapsed = age.saturating_sub(u32::from(GRIP_LEAD));
+        let period = u32::from(self.period) + 1;
+        let phase = (elapsed + 1) % period;
+        let stage = (phase * 10 / period) as u8;
+        let retained = if phase == 0 { self.roll } else { self.last_roll };
+        if stage == 0 && retained != 0 {
+            return (if retained < 0 { 1 } else { 2 }, 9, 0);
+        }
+        if self.roll == 0 || stage == 0 {
+            return (0, (age.saturating_sub(1) / 3).min(9) as u8, 0);
+        }
+        // pi/4 * sin(stage*pi/10) in milliradians. No platform math in the clock.
+        let arc = [0, 243, 462, 635, 747, 785, 747, 635, 462, 243];
+        let roll = if self.rocker { arc[stage as usize] * i16::from(self.roll) } else { 0 };
+        (if self.roll < 0 { 1 } else { 2 }, stage, roll)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -304,6 +342,33 @@ impl Battle {
             .is_ok_and(|i| entries[i].ticks_left > 0)
     }
 
+    #[inline]
+    pub(in crate::battle) fn grip_blocks_action(&self, i: usize) -> bool {
+        let a = &self.agents[i];
+        a.gripped || self.tick < a.disabled_until || self.units[i].in_parasite_limbo()
+    }
+
+    pub fn reentry_age_at(&self, i: usize) -> Option<u32> {
+        self.tick.checked_sub(self.agents.get(i)?.reentered?.get())
+    }
+
+    pub fn grapple_pose(&self, host: u32) -> Option<GrapplePose> {
+        let links = &self.control.status.parasites;
+        if links.is_empty() { return None; }
+        let link = &links[links.binary_search_by_key(&host, |e| e.host).ok()?];
+        if !link.paralyzes || link.parasite == 0 { return None; }
+        let attacker = &self.units[self.index_of(link.parasite)?];
+        let age = self.tick.saturating_sub(link.attached);
+        let (bank, stage, roll_mrad) = link.grip_phase(age);
+        Some(GrapplePose {
+            attacker: attacker.id,
+            side: attacker.side,
+            bank,
+            stage,
+            roll_mrad,
+        })
+    }
+
     /// Grapple animations are attached to the hull, never to the hidden attacker.
     pub fn grapple_age(&self, host: u32) -> Option<u32> {
         let links = &self.control.status.parasites;
@@ -521,6 +586,8 @@ impl Battle {
                     i,
                     Parasite {
                         attached: self.tick,
+                        roll: 0,
+                        last_roll: 0,
                         host,
                         parasite: 0,
                         damage: 0,
@@ -558,51 +625,41 @@ impl Battle {
                 return false;
             }
         }
-        if self.status_invulnerable(host) {
+        if self.status_invulnerable(host) || self.units[ai].in_parasite_limbo()
+            || self.control.status.parasites.binary_search_by_key(&host, |e| e.host)
+                .is_ok_and(|j| self.control.status.parasites[j].parasite != 0)
+        {
             return false;
         }
+        self.interrupt_move(parasite);
         clear_orders_at(self, ai);
         self.agents[ai].ignore_auto = true;
+        self.agents[ai].reentered = None;
         (self.units[ai].x, self.units[ai].y) = PARASITE_LIMBO;
         self.occ_dirty = true;
-        let cooldown = if period == 0 { 0 } else { period };
-        match self.control.status.parasites.binary_search_by_key(&host, |e| e.host) {
-            Ok(i) => {
-                self.control.status.parasites[i] = Parasite {
-                    attached: self.tick,
-                    host,
-                    parasite,
-                    damage,
-                    period: period.max(1),
-                    cooldown,
-                    paralyzes,
-                    culling,
-                    rocker,
-                    being_boarded: false,
-                };
-            }
-            Err(i) => {
-                self.control.status.parasites.insert(
-                    i,
-                    Parasite {
-                        attached: self.tick,
-                        host,
-                        parasite,
-                        damage,
-                        period: period.max(1),
-                        cooldown,
-                        paralyzes,
-                        culling,
-                        rocker,
-                        being_boarded: false,
-                    },
-                );
-            }
+        let link = Parasite {
+            attached: self.tick,
+            roll: 0,
+            last_roll: 0,
+            host,
+            parasite,
+            damage,
+            period: period.max(1),
+            cooldown: if paralyzes { period.saturating_add(GRIP_LEAD) } else { period },
+            paralyzes,
+            culling,
+            rocker,
+            being_boarded: false,
+        };
+        let entries = &mut self.control.status.parasites;
+        match entries.binary_search_by_key(&host, |e| e.host) {
+            Ok(i) => entries[i] = link,
+            Err(i) => entries.insert(i, link),
         }
         if paralyzes {
-            // Movement gate: hold in place.
+            self.interrupt_move(host);
             clear_orders_at(self, ti);
-            self.agents[ti].maneuver = crate::battle::maneuvers::Maneuver::Hold;
+            self.agents[ti].gripped = true;
         }
         true
     }
@@ -964,7 +1021,9 @@ impl Battle {
     pub fn status_forget(&mut self, id: u32) {
         self.configure_bomb_sight(id, 0);
         self.control.status.berserk.retain(|e| e.id != id);
-        self.control.status.parasites.retain(|e| e.host != id && e.parasite != id);
+        if let Some(i) = self.control.status.parasites.iter().position(|e| e.host == id || e.parasite == id) {
+            self.uninfest_at(i, false);
+        }
         self.temporal_forget(id);
         // Death / cull of a charged unit: explode before the row is dropped.
         if let Ok(i) = self.control.status.ivan.binary_search_by_key(&id, |e| e.target) {
@@ -1039,7 +1098,54 @@ impl Battle {
         self.control.status.berserk.truncate(w);
     }
 
+    // Evacuate live occupants before indices are compacted, even if their
+    // host was destroyed by another attacker after this tick's status pass.
+    pub(in crate::battle) fn release_lost_hosts(&mut self) {
+        let mut i = 0;
+        while let Some(link) = self.control.status.parasites.get(i) {
+            let dead = |id| self.index_of(id).is_none_or(|j| self.units[j].hp <= 0);
+            if dead(link.host) || (link.parasite != 0 && dead(link.parasite)) {
+                self.uninfest_at(i, false);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    pub fn set_water_impact_count(&mut self, count: usize) {
+        self.control.status.splashes = u32::try_from(count).unwrap_or(u32::MAX);
+    }
+
+    pub(in crate::battle) fn grapple_water(&self) -> &[super::super::WakeSample] {
+        &self.control.status.water
+    }
+
+    // Local displacement rotates with the deck. Draws belong to the battle
+    // stream and are independent of visibility, sound and rendering.
+    fn disturb_water(&mut self, hi: usize, impact: bool) {
+        use super::super::{WakeSample, turret::flight_vector};
+        let count = self.control.status.splashes;
+        if impact && count == 0 { return; }
+        let from = self.units[hi].id;
+        let yaw = self.body_yaw32(from).unwrap_or(0);
+        let [cx, cy, z] = self.surface_position_at(hi).0;
+        for station in -1..=1 {
+            let (along, across, splash) = if impact {
+                let lateral = if self.scenario_rng.range(0..=1) == 0 { 64 } else { -64 };
+                (station * 128, lateral, Some(self.scenario_rng.range(0..=count-1)))
+            } else {
+                (self.scenario_rng.range(0..=360) as i32 - 180,
+                 self.scenario_rng.range(0..=128) as i32 - 64, None)
+            };
+            let (dx, dy) = flight_vector(yaw, along);
+            let (sx, sy) = flight_vector((yaw + 2880) % 11520, across);
+            let position = [cx + dx + sx, cy + dy + sy, z];
+            self.control.status.water.push(WakeSample { tick: self.tick, from, position, splash });
+        }
+    }
+
     fn tick_parasites(&mut self) {
+        self.control.status.water.clear();
         if self.control.status.parasites.is_empty() {
             return;
         }
@@ -1055,7 +1161,7 @@ impl Battle {
                 continue;
             };
             if self.units[hi].hp <= 0 {
-                self.control.status.parasites.remove(i);
+                self.uninfest_at(i, false);
                 continue;
             }
             let Some(pi) = self.index_of(row.parasite) else {
@@ -1063,8 +1169,16 @@ impl Battle {
                 continue;
             };
             if self.units[pi].hp <= 0 {
-                self.uninfest_at(i);
+                self.uninfest_at(i, false);
                 continue;
+            }
+            if row.paralyzes && (row.cooldown == row.period && row.roll == 0 || row.cooldown == 0) {
+                if row.cooldown == 0 { self.disturb_water(hi, true); }
+                let next = if self.scenario_rng.range(0..=1) == 0 { -1 } else { 1 };
+                let link = &mut self.control.status.parasites[i];
+                link.last_roll = link.roll;
+                link.roll = next;
+                self.disturb_water(hi, false);
             }
             if row.cooldown > 0 {
                 self.control.status.parasites[i].cooldown -= 1;
@@ -1125,62 +1239,55 @@ impl Battle {
             }
             self.control.status.parasites[i].cooldown = row.period.max(1);
             if self.units[hi].hp <= 0 {
-                self.uninfest_at(i);
+                self.uninfest_at(i, false);
                 continue;
             }
             i += 1;
         }
     }
 
-    fn uninfest_at(&mut self, index: usize) {
-        if index >= self.control.status.parasites.len() {
+    fn uninfest_at(&mut self, index: usize, sonic: bool) {
+        use super::super::turret::DriveTurn;
+        let link = self.control.status.parasites.remove(index);
+        let Some(hi) = self.index_of(link.host) else { return };
+        self.agents[hi].gripped = false;
+        let Some(pi) = self.index_of(link.parasite) else { return };
+        if self.units[pi].hp <= 0 { return; }
+
+        let heading = DriveTurn::heading(self.body_yaw32(link.host).unwrap_or(0));
+        let octant = (heading.wrapping_add(4096) >> 13) as usize;
+        let side = if octant <= 2 { heading.wrapping_add(16384) } else { heading.wrapping_sub(16384) };
+        let first = (side.wrapping_add(4096) >> 13) as usize;
+        let (x, y) = (self.units[hi].x, self.units[hi].y);
+        self.ensure_occupancy();
+        if self.units[hi].hp <= 0 {
+            // Culling normally frees this cell later in the same step.
+            self.occ_clear_unit_cells(hi);
+        }
+        let free = |(cx, cy)| self.in_bounds(cx, cy) && self.passable_for(cx, cy, link.parasite);
+        const DIR: [(i32, i32); 8] = [
+            (0,-1), (1,-1), (1,0), (1,1), (0,1), (-1,1), (-1,0), (-1,-1),
+        ];
+        let destination = if self.units[hi].hp <= 0 && free((x,y)) {
+            Some((x,y))
+        } else {
+            (0..8).map(|j| DIR[(first + j) % 8])
+                .map(|(dx,dy)| (x+dx,y+dy)).find(|&cell| free(cell))
+                .or_else(|| self.nearest_open_toward(x, y, link.parasite))
+        };
+        let Some(cell) = destination else {
+            self.units[pi].hp = 0;
             return;
-        }
-        let row = self.control.status.parasites.remove(index);
-        if let Some(hi) = self.index_of(row.host) {
-            if row.paralyzes && matches!(self.agents[hi].maneuver, crate::battle::maneuvers::Maneuver::Hold)
-            {
-                self.clear_maneuver(hi);
-            }
-        }
-        // Resurface parasite beside host when possible.
-        if let (Some(hi), Some(pi)) = (self.index_of(row.host), self.index_of(row.parasite)) {
-            if self.units[pi].hp > 0 {
-                self.agents[pi].ignore_auto = false;
-                let (x, y) = (self.units[hi].x, self.units[hi].y);
-                self.ensure_occupancy();
-                let mut placed = false;
-                for (dx, dy) in [
-                    (1, 0),
-                    (-1, 0),
-                    (0, 1),
-                    (0, -1),
-                    (1, 1),
-                    (1, -1),
-                    (-1, 1),
-                    (-1, -1),
-                ] {
-                    let nx = x + dx;
-                    let ny = y + dy;
-                    if self.in_bounds(nx, ny) {
-                        if self.passable_for(nx, ny, row.parasite) {
-                            self.units[pi].x = nx;
-                            self.units[pi].y = ny;
-                            placed = true;
-                            break;
-                        }
-                    }
-                }
-                if !placed {
-                    if let Some((nx, ny)) = self.nearest_open_toward(x, y, row.parasite) {
-                        self.units[pi].x = nx;
-                        self.units[pi].y = ny;
-                    } else {
-                        self.units[pi].hp = 0;
-                    }
-                }
-                self.occ_dirty = true;
-            }
+        };
+        (self.units[pi].x, self.units[pi].y) = cell;
+        self.occ_dirty = true;
+        self.set_rolling_heading(pi, DriveTurn::yaw_from_raw(side));
+        self.agents[pi].ignore_auto = false;
+        self.agents[pi].reentered = core::num::NonZeroU32::new(self.tick);
+        self.emerge(link.parasite);
+        if sonic && link.paralyzes {
+            let rof = self.agents[pi].spec.map_or(0, |spec| spec.rof);
+            self.agents[pi].disabled_until = self.tick.saturating_add(u32::from(rof) * 3);
         }
     }
 
@@ -1761,39 +1868,19 @@ impl Battle {
         self.control.status.parasites.binary_search_by_key(&host, |e| e.host).is_ok()
     }
 
-    pub(in crate::battle) fn status_sonic_hit(&mut self, ai: usize, ti: usize, damage: i32) -> bool {
-        // Sonic ejects parasites from the target then optionally damages the parasite.
-        let host = if ti < self.units.len() {
-            self.units[ti].id
-        } else {
-            return false;
-        };
-        if let Ok(i) = self.control.status.parasites.binary_search_by_key(&host, |e| e.host) {
-            let parasite_id = self.control.status.parasites[i].parasite;
-            self.uninfest_at(i);
-            if damage > 0 {
-                if let Some(pi) = self.index_of(parasite_id) {
-                    let before = self.units[pi].hp;
-                    let after = (before - damage).max(0);
-                    self.units[pi].hp = after;
-                    let firer = if ai < self.units.len() {
-                        self.units[ai].id
-                    } else {
-                        0
-                    };
-                    self.push_campaign_health_change(parasite_id, pi, before, after, true);
-                    if before > 0 && after == 0 {
-                        self.record_campaign_event(super::super::CampaignEvent::Destroyed {
-                            id: parasite_id,
-                            attacker: firer,
-                        });
-                        let _ = self.abilities_note_kill(firer, parasite_id, false);
-                    }
-                }
-            }
-            return true;
+    pub(in crate::battle) fn status_sonic_hit(&mut self, ai: usize, ti: usize) -> bool {
+        let Some(host) = self.units.get(ti).map(|u| u.id) else { return false };
+        let links = &self.control.status.parasites;
+        let Ok(i) = links.binary_search_by_key(&host, |e| e.host) else { return false };
+        if links[i].parasite == 0 { return false; }
+        self.uninfest_at(i, true);
+        if ai < self.agents.len() && matches!(self.agents[ai].order,
+            Order::Attack { target } | Order::Guard { target } if target == host)
+        {
+            clear_orders_at(self, ai);
+            self.agents[ai].directed_side = None;
         }
-        false
+        true
     }
 }
 

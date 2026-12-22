@@ -7,6 +7,7 @@ pub(crate) struct Incline {
     to: u8,
     elapsed: u8,
     pitch_mrad: i16,
+    roll_mrad: i16,
 }
 
 impl Incline {
@@ -24,7 +25,7 @@ impl Incline {
                     from,
                     to,
                     elapsed: elapsed as u8,
-                    pitch_mrad: 0,
+                    ..Self::default()
                 };
             }
         }
@@ -32,7 +33,7 @@ impl Incline {
             from: to,
             to,
             elapsed: 0,
-            pitch_mrad: 0,
+            ..Self::default()
         }
     }
 
@@ -45,20 +46,27 @@ impl Incline {
         self
     }
 
+    /// Positive roll lifts the starboard edge. The hull pivots at its waterline.
+    pub(crate) fn with_roll(mut self, mrad: i16) -> Self {
+        self.roll_mrad = mrad.clamp(-785, 785);
+        self
+    }
+
     pub(super) fn rocking(self) -> bool {
-        self.pitch_mrad != 0
+        self.pitch_mrad != 0 || self.roll_mrad != 0
     }
 
-    pub(super) fn key(self) -> u32 {
-        u32::from(self.from)
-            | (u32::from(self.to) << 5)
-            | (u32::from(self.elapsed) << 10)
-            | (u32::from(self.pitch_mrad as u16) << 12)
+    pub(super) fn key(self) -> u64 {
+        u64::from(self.from)
+            | (u64::from(self.to) << 5)
+            | (u64::from(self.elapsed) << 10)
+            | (u64::from(self.pitch_mrad as u16) << 12)
+            | (u64::from(self.roll_mrad as u16) << 28)
     }
 
-    /// Pitch is local to the chassis, including when the turret faces elsewhere.
-    /// Rotate around its transverse axis in world XY before following the slope.
-    pub(super) fn transform(self, yaw: f32, length: u8) -> Option<Transform> {
+    /// All sections share the first hull section's support edges. Resolve the
+    /// planar shift in chassis space and lift vertically, even on a ramp.
+    pub(super) fn transform(self, yaw: f32, length: u8, width: u8) -> Option<Transform> {
         let (slope, ground) = self.rotations()?;
         if !self.rocking() {
             return Some(Transform {
@@ -67,24 +75,34 @@ impl Incline {
                 offset: [0.; 3],
             });
         }
-        let pitch = f32::from(self.pitch_mrad) * 0.001;
-        let phase = (pitch * (16384. / std::f32::consts::TAU)) as i32;
-        let index = ((phase / 2).rem_euclid(8192) + (phase & 1)).min(8191);
-        let (s, c) = (index as f32 * (std::f32::consts::TAU / 8192.)).sin_cos();
         let (y, x) = yaw.sin_cos();
-        let d = c - 1.;
-        let pitch_axes = Rotation([
-            [1. + d * x * x, d * x * y, s * x],
-            [d * x * y, 1. + d * y * y, s * y],
-            [-s * x, -s * y, c],
-        ]);
-        let body = Rotation(slope.0.map(|row| pitch_axes.inverse(row)));
-        // The first hull section supplies the support length for *all* parts.
-        // Quantize in model space. Lift is vertical even on a ramp.
-        let half = f32::from(length) * 0.5;
-        let shift = (half - (half * c).trunc()).trunc().copysign(pitch);
-        let mut offset = slope.apply([x * shift, y * shift, 0.]);
-        offset[2] += (half * s.abs()).trunc();
+        let mut body = slope;
+        let mut lift = 0.;
+        let mut lateral = 0.;
+        let mut forward = 0.;
+        let support = |mrad: i16, half: f32| {
+            let angle = f32::from(mrad) * 0.001;
+            let phase = (angle * (16384. / std::f32::consts::TAU)) as i32;
+            let index = ((phase / 2).rem_euclid(8192) + (phase & 1)).min(8191);
+            let (s, c) = (index as f32 * (std::f32::consts::TAU / 8192.)).sin_cos();
+            let shift = (half - (half * c).trunc()).trunc().copysign(angle);
+            (s, c, shift, half * s.abs())
+        };
+        if self.roll_mrad != 0 {
+            // Width includes both outer voxel columns. VXL local Y is reversed.
+            let (s, c, shift, rise) = support(self.roll_mrad, (f32::from(width) + 1.) * 0.5);
+            body = body.with_local_rotation(x, y, s, c);
+            lateral = shift;
+            lift += rise;
+        }
+        if self.pitch_mrad != 0 {
+            let (s, c, shift, rise) = support(self.pitch_mrad, f32::from(length) * 0.5);
+            body = body.with_local_rotation(-y, x, s, c);
+            forward = shift;
+            lift += rise;
+        }
+        let mut offset = slope.apply([x * forward + y * lateral, y * forward - x * lateral, 0.]);
+        offset[2] += lift.trunc();
         Some(Transform {
             body,
             ground,
@@ -185,6 +203,18 @@ fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
 }
 
 impl Rotation {
+    /// Compose a rotation about the horizontal unit axis (x, y, 0).
+    fn with_local_rotation(self, x: f32, y: f32, s: f32, c: f32) -> Self {
+        let d = c - 1.;
+        let xy = -d * y * x;
+        let local = Self([
+            [1. + d * y * y, xy, s * y],
+            [xy, 1. + d * x * x, -s * x],
+            [-s * y, s * x, c],
+        ]);
+        Self(self.0.map(|row| local.inverse(row)))
+    }
+
     #[inline]
     pub(super) fn apply(self, v: [f32; 3]) -> [f32; 3] {
         self.0.map(|row| dot(row, v))
@@ -218,6 +248,66 @@ mod tests {
     use super::*;
 
     #[test]
+    fn roll_raises_the_hull_around_its_lower_edge_without_lifting_the_shadow() {
+        let flat = Incline::default();
+        assert!(flat.with_roll(0).transform(0., 40, 31).is_none());
+        assert_ne!(flat.with_roll(785).key(), flat.with_roll(-785).key());
+        assert_eq!(flat.with_roll(785), flat.with_roll(900));
+        assert_eq!(flat.with_roll(-785), flat.with_roll(-900));
+        for heading in 0..32 {
+            let yaw = heading as f32 * std::f32::consts::TAU / 32.;
+            let (y, x) = yaw.sin_cos();
+            let bow = [20. * x, 20. * y, 0.];
+            let starboard = [-y, x, 0.];
+            for roll in [-785, 785] {
+                let t = flat.with_roll(roll).transform(yaw, 40, 31).unwrap();
+                assert_eq!(t.offset[2], 11.);
+                let sign = f32::from(roll.signum());
+                assert!((dot(t.offset, starboard) + sign * 5.).abs() < 1e-4);
+                let lower = starboard.map(|v| v * (-16. * sign));
+                assert!(t.point(lower)[2].abs() < 1.);
+                assert_eq!(t.ground.apply(starboard), starboard);
+                for (a, b) in t.body.apply(bow).into_iter().zip(bow) {
+                    assert!((a - b).abs() < 1e-4);
+                }
+                let edge = t.body.apply(starboard);
+                assert!((edge[2] * sign - std::f32::consts::FRAC_1_SQRT_2).abs() < 0.001);
+                assert!((dot(edge, edge) - 1.).abs() < 1e-5);
+            }
+        }
+    }
+
+    #[test]
+    fn pitch_and_roll_share_one_support_plane_and_one_rounded_lift() {
+        let base = Incline::sample([5, 5, 3, 3]).with_pitch(-275);
+        assert_eq!(base.with_roll(0).key(), base.key());
+        assert_ne!(base.with_roll(275).key(), base.key());
+        assert_ne!(
+            base.with_roll(275).key(),
+            base.with_pitch(275).with_roll(-275).key()
+        );
+        let yaw = 1.2;
+        let pitched = base.transform(yaw, 40, 31).unwrap();
+        let rolled = Incline::default()
+            .with_roll(-450)
+            .transform(yaw, 40, 31)
+            .unwrap();
+        let combined = base.with_roll(-450).transform(yaw, 40, 31).unwrap();
+        let p = [3., -2., 6.];
+        let (slope, _) = base.rotations().unwrap();
+        let planar = slope.inverse(combined.offset);
+        let normal = slope.inverse([0., 0., 1.]);
+        // Both partial lifts are added before truncation.
+        assert!(((planar[2] / normal[2]) - 12.).abs() < 1e-4);
+        assert_ne!(combined.offset, pitched.offset);
+        assert_eq!(combined.ground.apply(p), pitched.ground.apply(p));
+        let expected = slope.apply(rolled.body.apply(slope.inverse(pitched.body.apply(p))));
+        for (a, b) in combined.body.apply(p).into_iter().zip(expected) {
+            assert!((a - b).abs() < 1e-5);
+        }
+    }
+
+    #[test]
     fn pitch_uses_chassis_axes_and_never_lifts_the_shadow() {
         let flat = Incline::default();
         assert_eq!(flat, flat.with_pitch(-4));
@@ -227,7 +317,7 @@ mod tests {
         for heading in 0..32 {
             let yaw = heading as f32 * std::f32::consts::TAU / 32.;
             let (y, x) = yaw.sin_cos();
-            let t = up.transform(yaw, 40).unwrap();
+            let t = up.transform(yaw, 40, 31).unwrap();
             let nose = [20. * x, 20. * y, 0.];
             assert!((10.3..10.6).contains(&t.point(nose)[2]));
             assert!(t.point([-20. * x, -20. * y, 0.])[2].abs() < 1.);
@@ -246,10 +336,10 @@ mod tests {
         let ramp = Incline::sample([2, 2, 0, 0]);
         let (slope, ground) = ramp.rotations().unwrap();
         let tilted = ramp.with_pitch(-200);
-        let combined = tilted.transform(0., 40).unwrap();
+        let combined = tilted.transform(0., 40, 31).unwrap();
         let flat = Incline::default()
             .with_pitch(-200)
-            .transform(0., 40)
+            .transform(0., 40, 31)
             .unwrap();
         assert_ne!(tilted.key(), ramp.key());
         assert_ne!(tilted.key(), Incline::default().with_pitch(-200).key());

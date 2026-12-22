@@ -414,7 +414,7 @@ impl Battle {
         if effects.sonic {
             result.applied_special = true;
             result.detonate_normally = false;
-            let _ = self.status_sonic_hit(ai, ti, damage);
+            let _ = self.status_sonic_hit(ai, ti);
             return result;
         }
 

@@ -282,6 +282,11 @@ impl Battle {
                 continue;
             }
 
+            // A hidden attacker is outside the world. Its dive clock restarts
+            // on re-entry and cannot conceal a disabled swimmer.
+            if self.units[i].in_parasite_limbo() || self.tick < self.agents[i].disabled_until {
+                continue;
+            }
             if self.agents[i].naval.surfacing > 0 {
                 self.agents[i].naval.surfacing -= 1;
                 continue;

@@ -9,6 +9,9 @@ const TAIL_STEPS: i32 = 2;
 pub(super) struct Wave {
     pub(super) round: Flight,
     pub(super) age: u8,
+    // A rescued target ends sustained fire. Keep the actual age so the
+    // front and the displayed wave never jump forward on first contact.
+    pub(super) released_at: Option<u8>,
 }
 
 fn surface_cell([x, y, _]: [i32; 3]) -> (i32, i32) {
@@ -100,13 +103,18 @@ impl Battle {
                         if surface_cell(contact) != cell {
                             continue;
                         }
-                        self.status_sonic_hit(ai, vi, round.damage);
+                        if self.status_sonic_hit(ai, vi) && round.to_id == self.units[vi].id {
+                            // An explicit rescue ends at the third contact with
+                            // the hull. The released swimmer is not the target.
+                            wave.released_at.get_or_insert(wave.age);
+                        }
                         round.contact_point = Some(contact);
                         self.resolve_blast(round, cell, false, false, None);
                     }
                 }
             }
-            if i32::from(wave.age) < FRONT_STEPS + TAIL_STEPS {
+            let end = wave.released_at.map_or(FRONT_STEPS, i32::from);
+            if i32::from(wave.age) < end + TAIL_STEPS {
                 self.projectiles.waves[keep] = wave;
                 keep += 1;
             }

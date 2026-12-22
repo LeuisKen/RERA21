@@ -616,10 +616,15 @@ fn draw_units<'a>(
                     c.blit_faded(img, at.0, at.1, gain, opacity);
                 }
                 if unit.kind == KIND_VEHICLE
-                    && let Some(age) = session.and_then(|s| s.grapple_age(unit.id))
+                    && let Some(game) = session
+                    && let Some(grip) = game.grapple_pose(unit.id)
                 {
-                    let (facing, _) = unit_body_facing(session, unit, pose);
-                    art.paint_grapple(c, lib, unit.id, facing, (pose.x, pose.y), age);
+                    let (face, yaw) = unit_body_facing(session, unit, pose);
+                    let facing = yaw.map(crate::motion::map_facing_from_yaw32).unwrap_or(face);
+                    let owner = game.campaign_unit_house(grip.attacker);
+                    let cell = (unit.x, unit.y, land.z_at(unit.x, unit.y));
+                    art.paint_grapple(c, lib, unit.id, facing, (pose.x, pose.y), grip,
+                        owner, light, cell);
                 }
                 if unit.kind == KIND_VEHICLE
                     && let Some(time) = session.and_then(|s| s.harvest_animation(unit.id))
@@ -1055,7 +1060,7 @@ fn unit_sprite<'a>(
     } else {
         None
     };
-    if unit.air_height > 0 || (unit.kind == KIND_VEHICLE && pose.shadow_drop > 0) {
+    if unit.air_height > 0 {
         let body_tick = rotor.map_or(tick, |(frame, _)| frame);
         return art.flight_sprite(lib, type_id, unit.id, body_tick, flight_pose(art, session, unit, pose), windup, false);
     }
@@ -1068,14 +1073,24 @@ fn unit_sprite<'a>(
             None => art.sprite_pose(lib, type_id, body),
         };
     }
-    // One snapshot drives picking, shadows and the final chassis/arm composite.
-    let (turret_yaw, turret_model, incline) = if unit.kind == KIND_VEHICLE {
+    // A hovercraft projects its shadow separately, but the hull still uses
+    // the vehicle attitude for picking and drawing. Its lift is in the pose.
+    let hovering = unit.kind == KIND_VEHICLE && pose.shadow_drop > 0;
+    let (turret_yaw, turret_model, incline, animation) = if unit.kind == KIND_VEHICLE {
         let state = session.and_then(|s| s.vehicle_attitude(unit.id)).unwrap_or_default();
         let (yaw, model) = state.mount.map_or((None, 0), |(yaw, model)| (Some(yaw), model));
-        let incline = crate::art::Incline::sample(state.contacts).with_pitch(state.pitch_mrad);
-        (yaw, model, incline)
+        let surface = if hovering {
+            crate::art::Incline::default()
+        } else {
+            crate::art::Incline::sample(state.contacts)
+        };
+        let incline = surface.with_pitch(state.pitch_mrad)
+            // The simulation measures list toward port, VXL uses the
+            // opposite handedness for the vehicle's lateral coordinate.
+            .with_roll(-state.roll_mrad);
+        (yaw, model, incline, state.animation)
     } else {
-        (unit_turret_yaw(session, unit), 0, Default::default())
+        (unit_turret_yaw(session, unit), 0, Default::default(), Default::default())
     };
     let (facing, chassis_yaw32) = unit_body_facing(session, unit, pose);
     // Panic only for moving infantry that need it; session already gates shroud.
@@ -1096,26 +1111,31 @@ fn unit_sprite<'a>(
     let empty = (unit.kind == KIND_VEHICLE && !unloading && session.is_some_and(|s| s.empty_launcher(unit.id)))
         .then(|| art.empty_hull(lib, type_id)).flatten();
     let alternate=unloading.then(||art.unloading_class(lib,type_id)).flatten();
+    let body = SpritePose {
+        kind: unit.kind,
+        owner: art.unit_owner(session, unit),
+        facing,
+        frame: pose.frame,
+        turret_yaw32: turret_yaw,
+        turret_model,
+        chassis_yaw32,
+        incline,
+        panicked,
+        stance,
+        idle: (sentry.is_none() && unit.kind == KIND_INFANTRY && pose.frame == 0 && pose.idle_ticks > 0)
+            .then_some((unit.id, pose.idle_ticks)),
+    };
+    if hovering {
+        return art.flight_sprite(lib, type_id, unit.id, tick, body, body_frame, false);
+    }
     art.sprite_for_unit(
         lib,
         alternate.as_deref().or(empty.as_deref()).unwrap_or(type_id),
         unit.id,
         tick,
-        SpritePose {
-            kind: unit.kind,
-            owner: art.unit_owner(session, unit),
-            facing,
-            frame: pose.frame,
-            turret_yaw32: turret_yaw,
-            turret_model,
-            chassis_yaw32,
-            incline,
-            panicked,
-            stance,
-            idle: (sentry.is_none() && unit.kind == KIND_INFANTRY && pose.frame == 0 && pose.idle_ticks > 0)
-                .then_some((unit.id, pose.idle_ticks)),
-        },
+        body,
         body_frame,
+        animation,
     )
 }
 

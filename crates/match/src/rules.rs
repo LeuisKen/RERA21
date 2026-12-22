@@ -795,6 +795,7 @@ pub struct Techno {
     pub quarters: Quarters,
     /// Land / naval weapon-routing flags for sim `configure_naval`.
     pub naval: NavalProfile,
+    pub body_rates: Option<rera21_sim::battle::BodyRates>,
     /// Carrier wing deck when a Spawner launches Spawned (non-missile) aircraft.
     pub wing: Option<WingRules>,
     /// Motion scale from Locomotor: Ship/Vehicle/Chrono=65, other known=100, missing/unknown=0.
@@ -1138,6 +1139,14 @@ fn parse_techno(lookup: &SectionIndex<'_>, id: String, kind: u8, from_aircraft: 
     );
     let special = parse_special(lookup, section);
     let quarters = parse_quarters(lookup, section, kind, &burst_delays);
+    let body_rates = if kind == rera21_sim::battle::KIND_TANK {
+        let walk = lookup.value(section, "WalkRate").and_then(parse_u32_clamped);
+        let idle = lookup.value(section, "IdleRate").and_then(parse_u32_clamped);
+        (walk.is_some() || idle.is_some()).then(|| rera21_sim::battle::BodyRates {
+            walk: walk.unwrap_or(1).max(1),
+            idle: idle.unwrap_or(0),
+        })
+    } else { None };
     let mut naval = parse_naval(lookup, section, &primary, &secondary);
     let motor = lookup.value(section, "Locomotor").unwrap_or("").trim();
     let (movement_scale, locomotor) = parse_locomotor(motor);
@@ -1288,6 +1297,7 @@ fn parse_techno(lookup: &SectionIndex<'_>, id: String, kind: u8, from_aircraft: 
         spin,
         quarters,
         naval,
+        body_rates,
         wing,
         movement_scale,
         locomotor,

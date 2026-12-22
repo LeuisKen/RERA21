@@ -43,6 +43,8 @@ impl TravelSample {
 /// A world-space surface trail detached from its source at emission.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WakeSample {
+    /// Index into the configured splash list, or a regular surface trail.
+    pub splash: Option<u32>,
     pub tick: u32,
     pub from: u32,
     pub position: [i32; 3],
@@ -387,6 +389,7 @@ impl Battle {
     /// The last command can have finished by presentation time. Record water
     /// positions on the simulation clock, before a batched step loses them.
     pub fn visit_wakes(&self, mut emit: impl FnMut(WakeSample)) {
+        self.grapple_water().iter().copied().for_each(&mut emit);
         let Some(frame) = self.tick.checked_sub(1) else { return };
         if !frame.is_multiple_of(8) && !frame.is_multiple_of(10) {
             return;
@@ -408,7 +411,7 @@ impl Battle {
             if deck || grid.get(cx, cy).is_none_or(|c| c.land != crate::map::terrain::LandKind::Water) {
                 continue;
             }
-            emit(WakeSample { tick: self.tick, from: unit.id, position: [x, y, z] });
+            emit(WakeSample { splash: None, tick: self.tick, from: unit.id, position: [x, y, z] });
         }
     }
 

@@ -196,6 +196,7 @@ mod tests {
             spin: None,
             quarters: Quarters::default(),
             naval: NavalProfile::default(),
+            body_rates: None,
             wing: None,
             movement_scale: 0,
             locomotor: None,
