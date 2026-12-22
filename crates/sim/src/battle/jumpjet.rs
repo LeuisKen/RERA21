@@ -1289,6 +1289,67 @@ mod tests {
     }
 
     #[test]
+    fn balloon_leaves_on_door_axis_before_rally_and_respects_redirects() {
+        use super::super::KIND_BASE;
+        for redirect in [false, true] {
+            let mut factory = unit(1, KIND_BASE, 1);
+            factory.y = 1;
+            let mut b = Battle::new(14, 12, vec![factory], vec![false; 168]);
+            b.set_campaign(true);
+            assert!(b.reserve_structure(1, 5, 3));
+            assert!(b.set_factory_apron(1));
+            let mut craft_unit = unit(2, KIND_TANK, 3);
+            craft_unit.side = SIDE_PLAYER;
+            craft_unit.y = 2;
+            assert!(b.spawn_factory_aircraft(craft_unit, 1, 1, 2, (6, 3)));
+            b.configure_motion(2, 100);
+            b.configure_jumpjet(2, JumpjetProfile { balloon_hover: true, ..craft() });
+            b.configure_body_turn(2, 180);
+            b.face_factory_exit(2);
+            for _ in 0..19 {
+                b.tick();
+            }
+            assert_eq!(b.body_yaw32(2), Some(270 * 32));
+            assert!(b.air_height(2) > 0 && b.air_height(2) < craft().height / 2);
+            let destination = if redirect {
+                b.move_to(&[2], 9, 7);
+                (9, 7)
+            } else {
+                (6, 3)
+            };
+            for _ in 0..200 {
+                b.tick();
+            }
+            let u = b.units[b.index_of(2).unwrap()];
+            assert_eq!((u.x, u.y), destination);
+            assert!(!b.factory_roof_open(1));
+        }
+    }
+
+    #[test]
+    fn balloon_reversal_uses_continuous_heading_and_holds_altitude_at_arrival() {
+        let mut b = helicopter();
+        b.configure_jumpjet(1, JumpjetProfile { balloon_hover: true, turn_rate: 2, ..craft() });
+        b.configure_body_turn(1, 90);
+        let mut last = b.body_yaw32(1).unwrap();
+        let mut changes = 0;
+        b.move_to(&[1], 5, 10);
+        for _ in 0..260 {
+            b.tick();
+            let yaw = b.body_yaw32(1).unwrap();
+            let delta = yaw.abs_diff(last);
+            // Whole visits divide the arc. The last visit can absorb a partial step.
+            assert!(delta.min(360 * 32 - delta) <= 2 * 90, "{last} -> {yaw}");
+            changes += usize::from(yaw != last);
+            last = yaw;
+        }
+        assert!(changes > 24);
+        assert_eq!(position(&b), (-7 * 256, 0));
+        assert!(b.air_height(1) > 400);
+        assert_eq!(b.layer_mark(10 * 28 + 5, MOBILITY_FLY), 1);
+    }
+
+    #[test]
     fn reversing_helicopter_turns_during_climb_and_flies_its_bearing() {
         let mut b = helicopter();
         b.move_to(&[1], 5, 10);

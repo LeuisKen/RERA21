@@ -18,6 +18,7 @@ pub(super) struct Rounds {
     flying: Vec<Round>,
     lines: Vec<Segment>,
     contacts: Vec<(u32, u32, u8)>,
+    hulls: HashMap<String, Option<Rc<str>>>,
 }
 
 #[derive(Default)]
@@ -25,10 +26,39 @@ struct Plan {
     flashes: Vec<Option<Rc<Clip>>>,
     offset: Point,
     body: Option<Rc<Clip>>,
+    rocket: Option<RocketArt>,
     rotates: bool,
     shadows: Vec<std::cell::OnceCell<crate::canvas::Image>>,
     smoke: Option<(String, u32)>,
     line: Option<Line>,
+}
+
+struct RocketArt {
+    model: String,
+    ignition: u32,
+    raise_at: Option<u32>,
+    shadow: bool,
+}
+
+impl RocketArt {
+    fn read(rules: &Ini, tid: &str, secondary: bool) -> Option<Self> {
+        let weapon = rules.get(tid, if secondary { "Secondary" } else { "Primary" })?.trim();
+        let model = rules.get(tid, "Spawns").and_then(stem)?;
+        if !flag_yes(rules.get(weapon, "Spawner")) || !flag_yes(rules.get(model, "MissileSpawn")) {
+            return None;
+        }
+        let family = ["V3Rocket", "DMisl", "CMisl"].into_iter().find(|family| {
+            rules.get("General", &format!("{family}Type")).is_some_and(|v| v.trim().eq_ignore_ascii_case(model))
+        })?;
+        let read = |key| rules.get("General", &format!("{family}{key}"))
+            .and_then(|v| v.trim().parse::<u16>().ok()).map(u32::from).unwrap_or(0);
+        (read("Altitude") != 0).then(|| Self {
+            model: model.to_owned(),
+            shadow: !flag_yes(rules.get(model, "NoShadow")),
+            ignition: read("PauseFrames") + read("TiltFrames"),
+            raise_at: (family == "CMisl").then(|| read("PauseFrames")),
+        })
+    }
 }
 
 struct Flash {
@@ -55,6 +85,7 @@ impl Rounds {
 }
 
 struct Round {
+    side: u8,
     slot: u8,
     sampled: bool,
     pending_launch: bool,
@@ -253,7 +284,10 @@ impl Art {
         let (anim, image, casts_shadow) = weapon_parts(&self.rules, tid, secondary, rider);
         let image = image.map(str::to_owned);
         let names = anim.to_owned();
-        let mut plan = Plan::default();
+        let mut plan = Plan {
+            rocket: RocketArt::read(&self.rules, tid, secondary),
+            ..Plan::default()
+        };
         if !names.is_empty() {
             plan.flashes = names
                 .split(',')
@@ -311,13 +345,14 @@ impl Art {
                 at: (x + plan.offset.0, y + plan.offset.1),
             });
         }
-        if shot.flight == 0 || (plan.body.is_none() && plan.smoke.is_none() && plan.line.is_none())
+        if shot.flight == 0 || (plan.rocket.is_none() && plan.body.is_none() && plan.smoke.is_none() && plan.line.is_none())
         {
             return;
         }
         let aim = flight_origin(land, shot.tx, shot.ty, shot.target_lift, shot.target_air_height);
-        let guided = shot.style == 2 && shot.projectile_position.is_some();
+        let guided = (shot.style == 2 || plan.rocket.is_some()) && shot.projectile_position.is_some();
         self.effects.rounds.flying.push(Round {
+            side: unit(units, shot.from).map_or(0, |u| u.side),
             slot: shot.slot,
             sampled: guided,
             pending_launch: !guided,
@@ -389,6 +424,50 @@ impl Art {
         });
         self.effects.rounds.flying = flying;
         self.effects.rounds.contacts = contacts;
+    }
+
+    pub(crate) fn empty_hull(&mut self, lib: &Library, tid: &str) -> Option<Rc<str>> {
+        let hulls = &mut self.effects.rounds.hulls;
+        if let Some(cached) = hulls.get(tid) {
+            return cached.clone();
+        }
+        let name = format!("{tid}WO");
+        let model = lib.has(&format!("{}.vxl", name.to_ascii_lowercase())).then(|| Rc::<str>::from(name));
+        hulls.insert(tid.to_owned(), model.clone());
+        model
+    }
+
+    pub(crate) fn paint_rockets(&mut self, c: &mut Canvas, lib: &Library, land: &Terrain, cam: Point, now: u32) {
+        let flying = std::mem::take(&mut self.effects.rounds.flying);
+        for round in &flying {
+            let Some(model) = round.plan.rocket.as_ref() else { continue };
+            let Some(next) = round.direction.filter(|_| round.has_position_at(now)) else { continue };
+            let (x, y) = project(round.at);
+            let dx = next.0 - round.at.0;
+            let dy = next.2 - round.at.2;
+            let dz = next.1 - round.at.1;
+            let yaw = (-dx.atan2(-dy).to_degrees() * 32.0).round() as i32;
+            let pitch = (-dz.atan2(dx.hypot(dy)) * 1000.0).round() as i16;
+            let pose = super::super::SpritePose {
+                kind: super::super::KIND_VEHICLE,
+                owner: round.side.into(),
+                facing: 0, frame: 0, turret_yaw32: None, turret_model: 0,
+                chassis_yaw32: Some(yaw.rem_euclid(360*32) as u16),
+                incline: super::super::Incline::default().with_pitch(pitch),
+                panicked: false, stance: None, idle: None,
+            };
+            for shadow in [true, false] {
+                if shadow && !model.shadow { continue; }
+                let lift = if shadow {
+                    let Some(lift) = shadow_lift(land, round.at) else { continue };
+                    lift
+                } else { 0 };
+                if let Some((img, ox, oy)) = self.flight_sprite(lib, &model.model, round.id, now, pose, None, shadow) {
+                    c.blit(img, x + 556 - cam.0 + ox, y + 480 - cam.1 + oy + lift);
+                }
+            }
+        }
+        self.effects.rounds.flying = flying;
     }
 
     pub(crate) fn paint_trails(&self, c: &mut Canvas, cam: Point, now: u32) {
@@ -500,6 +579,16 @@ impl Round {
             self.direction = Some((x + dx, z + dz, y + dy));
             if continuous && let Some(line) = self.plan.line {
                 line.connect(previous, self.at, s.tick, now, &mut emit);
+            }
+            if let Some(rocket) = &self.plan.rocket {
+                if age == rocket.ignition || rocket.raise_at.is_some_and(|start| {
+                    age == 0 || (start..rocket.ignition).contains(&age) && (age - start).is_multiple_of(24)
+                }) {
+                    emit(Trail::Smoke("V3TAKOFF", project(self.at), s.tick, self.id));
+                }
+                if age >= rocket.ignition && (age - rocket.ignition) % 3 == 0 {
+                    emit(Trail::Smoke("V3TRAIL", project(self.at), s.tick, self.id));
+                }
             }
             if let Some((kind, delay)) = &self.plan.smoke
                 && age % *delay == 0
@@ -810,6 +899,7 @@ mod tests {
 
     fn flight(gravity: f64) -> Round {
         Round {
+            side: 0,
             slot: 0,
             sampled: false,
             pending_launch: false,

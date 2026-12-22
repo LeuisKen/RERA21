@@ -803,6 +803,8 @@ pub struct Techno {
     pub locomotor: Option<LocomotorKind>,
     pub speed_class: Option<rera21_sim::map::terrain::SpeedClass>,
     pub jumpjet: Option<rera21_sim::battle::JumpjetProfile>,
+    /// Movement controls for a temporary lift on an otherwise grounded machine.
+    pub lift_motion: [u32; 7],
     /// Per-tick acceleration in thousandths, absent for constant-speed vehicles.
     pub drive_acceleration: Option<u16>,
     /// Hidden objects do not consume a marquee. Some visible objects do,
@@ -881,6 +883,8 @@ pub struct RadHitSpec {
 /// Carrier hangar: which gun slots spawn craft, and reload / regen timers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WingRules {
+    /// Designators call in an off-map team. Ordinary hangars keep this empty.
+    pub strike: Option<StrikeTeam>,
     /// Bit0 = primary, bit1 = secondary (after weapon_pair promotion).
     pub slots: u8,
     pub aircraft: String,
@@ -890,6 +894,13 @@ pub struct WingRules {
     pub ammo: u16,
     pub reload: u16,
     pub regen: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StrikeTeam {
+    pub elite_count: u16,
+    pub elite_aircraft: String,
+    pub elite_recharge: u16,
 }
 
 /// Gattling stage ladder: threshold plus ground/air weapon pair per stage.
@@ -949,7 +960,7 @@ impl<'a> SectionIndex<'a> {
             .collect();
         let laser_ids = map
             .iter()
-            .filter(|(_, entries)| entries.iter().rev().find(|(k, _)| eq_key(k, "IsLaser"))
+            .filter(|(_, entries)| entries.iter().rev().find(|(k, _)| eq_key(k, "IsLaser") || eq_key(k, "DiskLaser"))
                 .is_some_and(|(_, raw)| parse_bool(raw, false)))
             .enumerate()
             .map(|(i, (name, _))| (name.clone(), (i + 1) as u32))
@@ -1220,7 +1231,25 @@ fn parse_techno(lookup: &SectionIndex<'_>, id: String, kind: u8, from_aircraft: 
         parse_body_turn_step32(lookup, section, kind, from_aircraft)
     };
 
+    let lift_motion = if kind == rera21_sim::battle::KIND_TANK {
+        let jet = jumpjet_profile(lookup, section, kind);
+        let crash = lookup.value(section, "JumpjetCrash").and_then(parse_u32_clamped)
+            .or_else(|| lookup.value("JumpjetControls", "Crash").and_then(parse_u32_clamped))
+            .unwrap_or(5);
+        let deviation = if parse_bool(lookup.value(section, "JumpjetNoWobbles").unwrap_or(""), false) {
+            0
+        } else {
+            lookup.value(section, "JumpjetDeviation").and_then(parse_u32_clamped)
+                .or_else(|| lookup.value("JumpjetControls", "WobbleDeviation").and_then(parse_u32_clamped))
+                .unwrap_or(40)
+        };
+        let frequency = lookup.value(section, "JumpjetWobbles").and_then(parse_millipercent)
+            .or_else(|| lookup.value("JumpjetControls", "WobblesPerSecond").and_then(parse_millipercent))
+            .unwrap_or(150).max(0) as u32;
+        [jet.height, jet.climb, u32::from(jet.speed), u32::from(jet.acceleration), crash, deviation, frequency]
+    } else { [0; 7] };
     Techno {
+        lift_motion,
         construction: Construction::from_section(lookup, section, kind),
         burst_tail: split_list(lookup.value(section, "BurstDelay").unwrap_or(""))
             .skip(MAX_BURST_DELAYS)
@@ -1356,6 +1385,11 @@ fn parse_returnable(lookup: &SectionIndex<'_>, section: &str) -> bool {
 /// LandTargeting / NavalTargeting and surface flags. Missing keys → default (0 / false).
 /// `promoted` is set when only secondary resolves (lone-secondary elevation).
 /// Naval + Underwater → dynamic dive (baseline SubmergibleTrait); starts surfaced.
+fn cloak_delay_ticks(lookup: &SectionIndex<'_>) -> u16 {
+    let minutes = lookup.value("General", "CloakDelay").and_then(parse_number).unwrap_or_default();
+    (minutes * 900.0).clamp(0.0, f64::from(u16::MAX)) as u16
+}
+
 fn parse_naval(
     lookup: &SectionIndex<'_>,
     section: &str,
@@ -1404,10 +1438,7 @@ fn parse_naval(
             }
             _ => 9,
         };
-        let delay_min =
-            parse_u16_clamped(lookup.value("General", "CloakDelay").unwrap_or("")).unwrap_or(0);
-        let cloak_delay = u16::try_from(u32::from(delay_min).saturating_mul(900).min(u32::from(u16::MAX)))
-            .unwrap_or(u16::MAX);
+        let cloak_delay = cloak_delay_ticks(lookup);
         profile.cloaking_speed = speed;
         profile.cloaking_stages = stages;
         profile.cloak_delay = cloak_delay;
@@ -2476,14 +2507,15 @@ fn parse_c4_delay(lookup: &SectionIndex<'_>, section: &str, kind: u8) -> Option<
     Some(parse_nonneg_minutes_ticks_900(raw).unwrap_or(0))
 }
 
-/// Buildings: CanC4 defaults yes; Wall / InvisibleInGame / Immune=yes → false.
+/// An immune bridge hut routes sabotage to its span. Explicit CanC4 still wins.
 fn parse_can_c4(lookup: &SectionIndex<'_>, section: &str, kind: u8) -> bool {
     if kind != 2 {
         return false;
     }
     if is_explicit_yes(lookup.value(section, "Wall"))
         || is_explicit_yes(lookup.value(section, "InvisibleInGame"))
-        || is_explicit_yes(lookup.value(section, "Immune"))
+        || (is_explicit_yes(lookup.value(section, "Immune"))
+            && !is_explicit_yes(lookup.value(section, "BridgeRepairHut")))
     {
         return false;
     }
@@ -5820,6 +5852,25 @@ mod tests {
         let e1 = rules.get("E1").unwrap();
         assert_eq!(rules.build_limit_of(e1), i32::MAX);
         assert!(rules.meets_stolen_tech(e1, 0));
+    }
+
+    #[test]
+    fn fractional_dive_delay_and_submerged_sonic_weapon_are_bound_together() {
+        let ini = sections(&[
+            ("General", &[("CloakDelay", ".02")]),
+            ("VehicleTypes", &[("0", "SWIM")]),
+            ("SWIM", &[("Strength", "120"), ("Naval", "yes"), ("Underwater", "yes"), ("Primary", "Pulse")]),
+            ("Pulse", &[("Damage", "4"), ("Range", "6"), ("ROF", "120"), ("Warhead", "Wave"),
+                ("AmbientDamage", "10"), ("DecloakToFire", "no"), ("IsSonic", "yes")]),
+            ("Wave", &[("Sonic", "yes"), ("Verses", "100%")]),
+        ]);
+        let rules = Rules::new(&ini);
+        let u = rules.get("SWIM").unwrap();
+        assert_eq!(u.naval.dive_cd, 18);
+        assert_eq!(rules.general.cloak_delay, 18);
+        let gun = u.primary.as_ref().unwrap().ballistics;
+        assert_eq!(gun.sonic_damage, 10);
+        assert!(gun.silent_fire);
     }
 
     #[test]

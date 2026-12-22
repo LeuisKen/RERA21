@@ -272,6 +272,7 @@ impl Battle {
                 self.infantry_release_at(id, x, y);
             }
         }
+        self.retire_launcher(id);
         self.status_forget(id);
         self.field_forget(id);
         self.detection_forget(id);

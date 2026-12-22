@@ -1,13 +1,12 @@
 //! Slave miner masters (YAREFN / SMIN) and crew harvest → deposit cycle.
 //!
 //! Deployed buildings with Enslaves + SlavesNumber>0 drive infantry nodes.
-//! Undeployed SMIN vehicles hunt ore; DeployInto stays on the deploy card.
+//! Mobile masters complete a field search, drive, then unfold through the normal deploy order.
 //! Spawning needs session `UnitMeta` + `next_id` via [`SlaveBridge`].
 //!
-//! Limbo is approximated by a shelved flag + stop (no Battle limbo API yet).
+//! Depositing workers live in depot slots outside the active unit roster.
 //! Master death / sale calls FreeSlaves: stop crew and detach from the yard.
-//! Civilian house flip needs a neutral-capable Battle transfer — combatant
-//! `power_capture` is used when a freed side is supplied.
+//! A living field worker joins the liberating house or becomes neutral.
 //!
 //! Hot path: unit id binary search, slave→master index, radial ore rings
 //! (no per-slave full ore-table walk), type checks without Enslaves clones.
@@ -44,6 +43,7 @@ struct SlaveNode {
     gem_loads: u32,
     capacity: u32,
     harvest_rate: u32,
+    patch: Option<(i32, i32)>,
     shelved: bool,
 }
 
@@ -59,6 +59,8 @@ struct Master {
     initialized: bool,
     kick_left: u32,
     pending_hunt: bool,
+    parking: Option<(i32, i32)>,
+    morph_ready: bool,
 }
 
 /// Mutable session handles required to spawn / register slave infantry.
@@ -97,7 +99,7 @@ impl SlaveYard {
                 }
                 let mut lost = 0u8;
                 master.nodes.retain(|node| {
-                    let ok = matches!(
+                    let ok = (node.shelved && b.is_carried(node.unit_id)) || matches!(
                         unit_by_sorted_id(units, node.unit_id),
                         Some(u) if u.hp > 0
                     );
@@ -116,42 +118,22 @@ impl SlaveYard {
         }
         while let Some(id) = self.scratch_ids.pop() {
             // SlaveManager FreeSlaves: detach crew before dropping the master entry.
-            self.free_slaves(b, id, None);
+            self.free_slaves(b, id);
         }
     }
 
     /// Sale / morph-unspawn path: release living crew from master control.
     pub(super) fn release_master(&mut self, b: &mut Battle, master_id: u32) {
-        self.free_slaves(b, master_id, None);
+        self.free_slaves(b, master_id);
     }
 
     /// FreeSlaves: last node first — stop, clear cargo, drop slaveOwner bookkeeping.
-    /// Ownership flips to `freed_side` when provided and accepted by `power_capture`
-    /// (player / enemy / ally). Civilian (neutral) transfer needs a Battle API —
-    /// until then crew stay on-map but leave the slave yard.
-    fn free_slaves(&mut self, b: &mut Battle, master_id: u32, freed_side: Option<u8>) {
-        let Some(mut master) = self.masters.remove(&master_id) else {
-            return;
-        };
-        master.regen_at.clear();
-        // Baseline walks crew last→first.
+    fn free_slaves(&mut self, b: &mut Battle, master_id: u32) {
+        let Some(mut master) = self.masters.remove(&master_id) else { return };
+        let side = b.retire_worker_depot(master_id);
         while let Some(node) = master.nodes.pop() {
-            let id = node.unit_id;
-            self.slave_of.remove(&id);
-            let Some(su) = unit_by_sorted_id(b.units(), id).copied() else {
-                continue;
-            };
-            if su.hp <= 0 {
-                continue;
-            }
-            b.stop(&[id]);
-            // Ownership flip when a combatant freed_side is provided. Neutral/civilian
-            // house needs a Battle transfer API (power_capture rejects SIDE_NEUTRAL).
-            if let Some(new_side) = freed_side {
-                if su.side != new_side {
-                    let _ = b.power_capture(id, new_side);
-                }
-            }
+            self.slave_of.remove(&node.unit_id);
+            if !node.shelved { b.free_worker(node.unit_id, side); }
         }
     }
 
@@ -180,7 +162,9 @@ impl SlaveYard {
                         regen_at: Vec::new(),
                         initialized: false,
                         kick_left: 0,
-                        pending_hunt: unit.kind == KIND_TANK,
+                        pending_hunt: b.factory_delivery(unit.id).is_some(),
+                        parking: None,
+                        morph_ready: false,
                     });
                 }
                 std::collections::btree_map::Entry::Occupied(mut slot) => {
@@ -206,6 +190,16 @@ impl SlaveYard {
         self.masters.contains_key(&id)
     }
 
+    pub(super) fn animation(&self, id: u32) -> Option<(bool, u32)> {
+        let master = self.masters.get(self.slave_of.get(&id)?)?;
+        let node = master.nodes.iter().find(|n| n.unit_id == id && !n.shelved)?;
+        match node.phase {
+            SlavePhase::Harvesting => Some((false, node.harvest_rate.saturating_sub(node.dig_left))),
+            SlavePhase::Returning if node.cargo > 0 => Some((true, 0)),
+            _ => None,
+        }
+    }
+
     pub(super) fn is_slave_unit(&self, id: u32) -> bool {
         self.slave_of.contains_key(&id)
     }
@@ -216,6 +210,8 @@ impl SlaveYard {
         for &id in ids {
             if let Some(master) = self.masters.get_mut(&id) {
                 master.pending_hunt = false;
+                master.parking = None;
+                master.morph_ready = false;
                 master.kick_left = 0;
             }
             let Some(&master_id) = self.slave_of.get(&id) else {
@@ -231,6 +227,25 @@ impl SlaveYard {
                 node.phase = SlavePhase::Idle;
                 node.dig_left = 0;
             }
+        }
+    }
+
+    /// Commit in unit-id order after harvest visits. A route is a request,
+    /// never a reservation. Occupancy is checked again at the final pivot.
+    pub(super) fn flush_morphs(
+        &mut self,
+        b: &mut Battle,
+        rules: &Rules,
+        factory: &mut super::super::factory::Factory,
+        meta: &mut HashMap<u32, UnitMeta>,
+    ) {
+        for (&id, master) in &mut self.masters {
+            if !std::mem::take(&mut master.morph_ready) { continue; }
+            let packing = unit_by_sorted_id(b.units(), id).is_some_and(|u| u.kind == KIND_BASE);
+            let accepted = super::super::deploy::morph_crew(b, rules, factory, meta, id);
+            master.pending_hunt = packing && accepted;
+            master.parking = None;
+            master.kick_left = 0;
         }
     }
 
@@ -302,7 +317,9 @@ impl SlaveYard {
         }
 
         if unit.kind == KIND_TANK {
-            self.tick_vehicle(b, rules, field, master_id, &unit);
+            let foundation = rules.get(type_id).and_then(|from| rules.get(&from.deploys_into))
+                .map(super::super::factory::techno_foundation);
+            self.tick_vehicle(b, rules, field, income, master_id, &unit, foundation);
             return;
         }
 
@@ -310,22 +327,19 @@ impl SlaveYard {
             return;
         }
 
-        // Relocate probe → pending_hunt for deploy card.
+        let config = &rules.general.slave_miner;
+        let Some(master) = self.masters.get_mut(&master_id) else { return };
+        if !master.nodes.is_empty() && !b.worker_order_active(master_id)
+            && !b.is_controlled(master_id)
+            && rules.get(type_id).is_some_and(|t| !t.undeploys_into.is_empty())
+            && find_ore_in_radius(field, unit.x, unit.y, i32::from(config.short_scan)).is_none()
+            && let Some(ore) = find_ore_in_radius(field, unit.x, unit.y, i32::from(config.long_scan))
+            && let Some(size) = b.structure_size(master_id)
+            && let Some(spot) = parking_cell(b, field, &unit, ore, size, i32::from(config.short_scan))
+            && distance(spot, ore) + i32::from(config.scan_correction) < distance((unit.x, unit.y), ore)
         {
-            let short = i32::from(rules.general.slave_miner.short_scan);
-            let long = i32::from(rules.general.slave_miner.long_scan);
-            let correction = i32::from(rules.general.slave_miner.scan_correction);
-            let has_short = find_ore_in_radius(field, unit.x, unit.y, short).is_some();
-            if !has_short {
-                if let Some((ox, oy)) = find_ore_in_radius(field, unit.x, unit.y, long) {
-                    let to_own = chebyshev(unit.x, unit.y, ox, oy);
-                    if correction < to_own {
-                        if let Some(master) = self.masters.get_mut(&master_id) {
-                            master.pending_hunt = true;
-                        }
-                    }
-                }
-            }
+            master.morph_ready = true;
+            return;
         }
 
         let scan = i32::from(rules.general.slave_miner.slave_scan);
@@ -350,21 +364,23 @@ impl SlaveYard {
         let Some(mu) = unit_by_sorted_id(b.units(), master_id).copied() else {
             return;
         };
+        if mu.kind != KIND_BASE || mu.hp <= 0 || b.buildup(master_id).is_some() {
+            return;
+        }
         // Initial fill — one spawn per borrow so slave_of can update.
         let need_init = self
             .masters
             .get(&master_id)
             .is_some_and(|m| !m.initialized);
         if need_init {
-            if let Some(master) = self.masters.get_mut(&master_id) {
-                master.initialized = true;
-            }
+            b.watch_worker_depot(master_id);
             loop {
                 let spawned = {
                     let Some(master) = self.masters.get_mut(&master_id) else {
                         break;
                     };
-                    if (master.nodes.len() as u8) >= master.slaves_number {
+                    if master.nodes.len() + master.regen_at.len() >= usize::from(master.slaves_number) {
+                        master.initialized = true;
                         break;
                     }
                     spawn_slave(b, rules, bridge, master, &mu)
@@ -375,28 +391,16 @@ impl SlaveYard {
                 self.slave_of.insert(id, master_id);
             }
         }
-        // Regen due — count expired stamps, then spawn without a due Vec.
-        let due_count = {
-            let Some(master) = self.masters.get_mut(&master_id) else {
-                return;
-            };
-            let before = master.regen_at.len();
-            master.regen_at.retain(|&at| tick < at);
-            before.saturating_sub(master.regen_at.len())
-        };
-        for _ in 0..due_count {
-            let spawned = {
-                let Some(master) = self.masters.get_mut(&master_id) else {
-                    break;
-                };
-                if (master.nodes.len() as u8) >= master.slaves_number {
-                    break;
-                }
-                spawn_slave(b, rules, bridge, master, &mu)
-            };
-            let Some(id) = spawned else {
+        // Retain expired regeneration slots while the exit is obstructed.
+        while let Some(master) = self.masters.get_mut(&master_id) {
+            if master.regen_at.first().is_none_or(|&at| tick < at)
+                || master.nodes.len() >= usize::from(master.slaves_number) {
+                break;
+            }
+            let Some(id) = spawn_slave(b, rules, bridge, master, &mu) else {
                 break;
             };
+            master.regen_at.remove(0);
             self.slave_of.insert(id, master_id);
         }
     }
@@ -406,8 +410,10 @@ impl SlaveYard {
         b: &mut Battle,
         rules: &Rules,
         field: &mut OreField,
+        income: &mut [u32; 256],
         master_id: u32,
         unit: &Unit,
+        foundation: Option<(i32, i32)>,
     ) {
         let Some(master) = self.masters.get_mut(&master_id) else {
             return;
@@ -421,34 +427,46 @@ impl SlaveYard {
             let Some(su) = unit_by_sorted_id(b.units(), node.unit_id).copied() else {
                 continue;
             };
-            if chebyshev(su.x, su.y, mx, my) <= 1 {
+            if chebyshev(su.x, su.y, mx, my) <= 1 && b.store_worker(master_id, node.unit_id) {
+                let value = settle_slave_cargo(rules, node.ore_loads, node.gem_loads, node.cargo);
+                credit_side(b, income, unit.side, value);
                 node.cargo = 0;
                 node.ore_loads = 0;
                 node.gem_loads = 0;
                 node.shelved = true;
                 node.phase = SlavePhase::Reloading;
-                node.reload_left = master.reload_rate.max(1);
-                b.stop(&[node.unit_id]);
+                node.reload_left = 0;
                 continue;
             }
             node.phase = SlavePhase::Returning;
-            issue_move(b, unit.side, node.unit_id, mx, my);
+            if !b.worker_move_active(node.unit_id, true) {
+                issue_move(b, unit.side, node.unit_id, mx, my);
+            }
         }
 
-        let kick_delay = u32::from(rules.general.slave_miner.kick_frame_delay);
-        if !master.pending_hunt {
-            if master.kick_left < kick_delay {
-                master.kick_left = master.kick_left.saturating_add(1);
-            }
+        if b.worker_order_active(master_id) || b.factory_delivery(master_id).is_some()
+            || b.is_controlled(master_id) { return; }
+        if let Some(spot) = master.parking.take() {
+            master.morph_ready = (mx, my) == spot;
             return;
         }
-        let long = i32::from(rules.general.slave_miner.long_scan);
-        if let Some((ox, oy)) = find_ore_in_radius(field, unit.x, unit.y, long) {
-            if (unit.x, unit.y) != (ox, oy) {
-                issue_move(b, unit.side, master_id, ox, oy);
-            }
-            master.pending_hunt = false;
-            master.kick_left = 0;
+        let Some(size) = foundation else { return; };
+        let config = &rules.general.slave_miner;
+        let scan = std::mem::take(&mut master.pending_hunt);
+        if !scan && master.kick_left < u32::from(config.kick_frame_delay) {
+            master.kick_left += 1;
+            return;
+        }
+        let short = i32::from(config.short_scan);
+        let radius = if !scan && unit.side == SIDE_PLAYER { short } else { i32::from(config.long_scan) };
+        master.kick_left = 0;
+        let Some(ore) = find_ore_in_radius(field, mx, my, radius) else { return };
+        let Some(spot) = parking_cell(b, field, unit, ore, size, short) else { return };
+        if (mx, my) == spot {
+            master.morph_ready = true;
+        } else {
+            issue_move(b, unit.side, master_id, spot.0, spot.1);
+            master.parking = Some(spot);
         }
     }
 
@@ -497,10 +515,10 @@ impl SlaveYard {
                 return;
             }
             let spawn = find_spawn_cell(b, master_unit.x, master_unit.y, 2, 2);
-            if let Some((sx, sy)) = spawn {
+            if let Some((sx, sy)) = spawn
+                && b.release_worker(master_id, snap.slave_id, sx, sy) {
                 node.shelved = false;
                 node.phase = SlavePhase::Idle;
-                issue_move(b, snap.side, snap.slave_id, sx, sy);
             }
             return;
         }
@@ -521,7 +539,8 @@ impl SlaveYard {
                 }
             }
             SlavePhase::Returning => {
-                if is_at_deposit(master_unit, su.x, su.y) {
+                if is_at_deposit(b, master_unit, su.x, su.y)
+                    && b.store_worker(master_id, snap.slave_id) {
                     let gained =
                         settle_slave_cargo(rules, snap.ore_l, snap.gem_l, snap.cargo);
                     credit_side(b, income, snap.side, gained);
@@ -535,9 +554,8 @@ impl SlaveYard {
                             node.reload_left = snap.reload_rate.max(1);
                         }
                     }
-                    b.stop(&[snap.slave_id]);
-                } else {
-                    let (dx, dy) = deposit_cell(master_unit);
+                } else if !b.worker_move_active(snap.slave_id, true) {
+                    let (dx, dy) = deposit_cell(b, master_unit);
                     issue_move(b, snap.side, snap.slave_id, dx, dy);
                 }
             }
@@ -548,17 +566,37 @@ impl SlaveYard {
                             node.phase = SlavePhase::Returning;
                         }
                     }
-                    let (dx, dy) = deposit_cell(master_unit);
+                    let (dx, dy) = deposit_cell(b, master_unit);
                     issue_move(b, snap.side, snap.slave_id, dx, dy);
                     return;
                 }
-                let Some((ox, oy)) = find_ore_in_radius(field, master_unit.x, master_unit.y, scan)
-                else {
+                if snap.phase == SlavePhase::MovingToOre && b.worker_move_active(snap.slave_id, true) {
+                    return;
+                }
+                let crew = &self.masters[&master_id].nodes;
+                let reserved = |x: i32, y: i32| crew.iter().any(|other| {
+                    other.unit_id != su.id && !other.shelved
+                        && matches!(other.phase, SlavePhase::MovingToOre | SlavePhase::Harvesting)
+                        && other.patch == Some((x, y))
+                });
+                let ore = if field.stock((su.x, su.y)) > 0 && !reserved(su.x, su.y) {
+                    Some((su.x, su.y))
+                } else {
+                    field.scan((master_unit.x, master_unit.y), (scan as u16).saturating_add(1),
+                        Some((master_unit.x, master_unit.y)), |x, y| {
+                            b.mineral_occupant(x, y).is_none() && !reserved(x, y)
+                        })
+                };
+                let Some((ox, oy)) = ore else {
+                    if snap.cargo > 0 && let Some(master) = self.masters.get_mut(&master_id) {
+                        master.nodes[ni].phase = SlavePhase::Returning;
+                    }
                     return;
                 };
                 if su.x == ox && su.y == oy {
                     if let Some(master) = self.masters.get_mut(&master_id) {
                         if let Some(node) = master.nodes.get_mut(ni) {
+                            node.patch = Some((ox, oy));
                             node.phase = SlavePhase::Harvesting;
                             node.dig_left = snap.rate.max(1);
                         }
@@ -566,6 +604,7 @@ impl SlaveYard {
                 } else {
                     if let Some(master) = self.masters.get_mut(&master_id) {
                         if let Some(node) = master.nodes.get_mut(ni) {
+                            node.patch = Some((ox, oy));
                             node.phase = SlavePhase::MovingToOre;
                         }
                     }
@@ -580,7 +619,7 @@ impl SlaveYard {
                             node.dig_left = 0;
                         }
                     }
-                    let (dx, dy) = deposit_cell(master_unit);
+                    let (dx, dy) = deposit_cell(b, master_unit);
                     issue_move(b, snap.side, snap.slave_id, dx, dy);
                     return;
                 }
@@ -670,8 +709,8 @@ fn slave_master_spec(rules: &Rules, index: u16) -> Option<MasterSpec> {
         slave_type: ability.enslaves.clone(),
         slaves_number: ability.slaves_number,
         regen_rate: u32::from(ability.slave_regen_rate),
-        reload_rate: if ability.reload_ticks > 0 {
-            ability.reload_ticks
+        reload_rate: if ability.slave_reload_rate > 0 {
+            u32::from(ability.slave_reload_rate)
         } else {
             DEFAULT_RELOAD
         },
@@ -703,8 +742,7 @@ fn spawn_slave(
     }
     let id = *bridge.next_id;
     let hp = techno.strength.max(1);
-    let (sx, sy) = find_spawn_cell(b, master_unit.x, master_unit.y, 2, 2)
-        .unwrap_or((master_unit.x, master_unit.y));
+    let (sx, sy) = find_spawn_cell(b, master_unit.x, master_unit.y, 2, 2)?;
     let unit = Unit {
         id,
         side: master.side,
@@ -744,12 +782,18 @@ fn spawn_slave(
         gem_loads: 0,
         capacity,
         harvest_rate,
+        patch: None,
         shelved: false,
     });
     Some(id)
 }
 
 fn find_spawn_cell(b: &Battle, ax: i32, ay: i32, fw: i32, fh: i32) -> Option<(i32, i32)> {
+    // Prefer the loading ramp at the near corner. Extra workers fan
+    // out from this exit only while the adjacent cells are occupied.
+    for (x, y) in [(ax + fw, ay + fh), (ax + fw, ay + fh - 1), (ax + fw - 1, ay + fh)] {
+        if b.can_place(x, y, 1, 1) { return Some((x, y)); }
+    }
     for radius in 1i32..=3 {
         for oy in -radius..=radius {
             for ox in -radius..=radius {
@@ -778,64 +822,62 @@ fn find_spawn_cell(b: &Battle, ax: i32, ay: i32, fw: i32, fh: i32) -> Option<(i3
     None
 }
 
-/// Nearest stocked ore within Chebyshev radius; stable by `(dist, x, y)`.
-/// Ring walk with early exit — matches baseline radial finder, no full ore table.
+/// Use the same sparse column index, value comparison and deterministic
+/// ring order as a conventional miner. The slave scan includes its boundary.
 fn find_ore_in_radius(field: &OreField, ox: i32, oy: i32, radius: i32) -> Option<(i32, i32)> {
-    if radius < 0 {
-        return None;
-    }
-    if field.stock((ox, oy)) > 0 {
-        return Some((ox, oy));
-    }
+    field.scan((ox, oy), u16::try_from(radius).ok()?.saturating_add(1), None, |_, _| true)
+}
+
+fn distance(a: (i32, i32), b: (i32, i32)) -> i32 {
+    (i64::from(a.0 - b.0).pow(2) + i64::from(a.1 - b.1).pow(2)).isqrt() as i32
+}
+
+/// Probe the real building footprint, including decorations, minerals and
+/// the mover's connected land. A depot beyond the working radius would
+/// immediately request another relocation.
+fn parking_cell(
+    b: &mut Battle, field: &OreField, mover: &Unit, (ox, oy): (i32, i32),
+    (w, h): (i32, i32), radius: i32,
+) -> Option<(i32, i32)> {
+    let island = b.island_id(mover.x, mover.y, false, mover.id);
     for r in 1..=radius {
-        let mut best: Option<(i32, i32)> = None;
-        for dy in -r..=r {
-            for dx in -r..=r {
-                if dx.abs() != r && dy.abs() != r {
-                    continue;
+        for delta in -r..=r {
+            for (cx, cy) in [(ox + delta, oy - r), (ox + delta, oy + r),
+                (ox - r, oy + delta), (ox + r, oy + delta)] {
+                if cx < 1 || cy < 1 { continue; }
+                let mut clear = true;
+                'rows: for y in cy - 1..cy - 1 + h {
+                    for x in cx - 1..cx - 1 + w {
+                        if field.stock((x, y)) > 0
+                            || !b.placement_cell_clear(x, y, false, |u| u.id != mover.id)
+                            || (island.is_some() && b.island_id(x, y, false, mover.id) != island)
+                        {
+                            clear = false;
+                            break 'rows;
+                        }
+                    }
                 }
-                let x = ox.saturating_add(dx);
-                let y = oy.saturating_add(dy);
-                if field.stock((x, y)) <= 0 {
-                    continue;
-                }
-                match best {
-                    None => best = Some((x, y)),
-                    Some(cur) if (x, y) < cur => best = Some((x, y)),
-                    _ => {}
-                }
+                if clear { return Some((cx, cy)); }
             }
-        }
-        if let Some(cell) = best {
-            return Some(cell);
         }
     }
     None
 }
 
-fn deposit_cell(master: &Unit) -> (i32, i32) {
-    if master.kind == KIND_BASE {
-        (
-            master.x.saturating_add(1),
-            master.y.saturating_add(1),
-        )
-    } else {
-        (master.x, master.y)
-    }
+fn deposit_center(b: &Battle, master: &Unit) -> (i32, i32) {
+    let (w, h) = b.structure_size(master.id).unwrap_or((1, 1));
+    (master.x + w - 1, master.y + h / 2)
 }
 
-fn is_at_deposit(master: &Unit, x: i32, y: i32) -> bool {
-    let (dx, dy) = deposit_cell(master);
-    if x == dx && y == dy {
-        return true;
-    }
-    if master.kind == KIND_BASE {
-        if x == dx && y == dy.saturating_sub(1) {
-            return true;
-        }
-        return (x - dx).abs() + (y - dy).abs() <= 1;
-    }
-    chebyshev(x, y, master.x, master.y) <= 1
+fn deposit_cell(b: &Battle, master: &Unit) -> (i32, i32) {
+    let (x, y) = deposit_center(b, master);
+    [(x,y), (x,y-1), (x+1,y), (x,y+1), (x-1,y)]
+        .into_iter().find(|&(x, y)| b.can_place(x, y, 1, 1)).unwrap_or((x, y))
+}
+
+fn is_at_deposit(b: &Battle, master: &Unit, x: i32, y: i32) -> bool {
+    let (dx, dy) = deposit_center(b, master);
+    x.abs_diff(dx) + y.abs_diff(dy) <= 1
 }
 
 fn settle_slave_cargo(rules: &Rules, ore_loads: u32, gem_loads: u32, cargo: u32) -> u32 {

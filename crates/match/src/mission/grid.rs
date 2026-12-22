@@ -201,6 +201,7 @@ mod tests {
             locomotor: None,
             speed_class: None,
             jumpjet: None,
+            lift_motion: [0; 7],
             drive_acceleration: None,
             marquee: Some(true),
             selectable_combatant: true,

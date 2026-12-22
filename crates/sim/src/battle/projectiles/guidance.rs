@@ -478,6 +478,9 @@ impl Battle {
 
     pub fn missile_samples(&self) -> impl Iterator<Item = MissileSample> + '_ {
         self.projectiles.flights.iter().filter_map(|flight| {
+            if flight.rail != 0 {
+                return self.rocket_sample(flight, flight.rail);
+            }
             if let Some(shell) = flight.shell && let Some(travel) = shell.lead {
                 let [x, y, z, _] = shell.step;
                 return Some(MissileSample {

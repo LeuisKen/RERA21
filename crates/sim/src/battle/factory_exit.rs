@@ -19,6 +19,8 @@ pub(super) struct FactoryExit {
     pub mode: u8,
     pub unload_rate: u32,
     pub visit: u32,
+    /// Initial roof heading. A direct player order cancels this transfer.
+    pub lift_goal: Option<(i32, i32)>,
     /// Optional post-door rally; `i32::MIN` means none.
     pub rally_x: i32,
     pub rally_y: i32,
@@ -175,6 +177,7 @@ impl Battle {
             mode,
             unload_rate,
             visit: 1,
+            lift_goal: None,
             rally_x,
             rally_y,
         };
@@ -260,20 +263,14 @@ impl Battle {
 
     /// Placement hold for apron east columns that are absent from ground `occ`.
     pub(super) fn apron_east_held(&self, x: i32, y: i32, ignore_id: Option<u32>) -> bool {
-        for &id in &self.factory_aprons {
-            if ignore_id == Some(id) {
-                continue;
-            }
-            if self.is_factory_apron_cell(id, x, y) {
-                let Some(ui) = self.index_of(id) else {
-                    continue;
-                };
-                if self.units[ui].hp > 0 {
-                    return true;
-                }
-            }
-        }
-        false
+        self.apron_held_where(x, y, |unit| Some(unit.id) != ignore_id)
+    }
+
+    pub(super) fn apron_held_where(&self, x: i32, y: i32, include: impl Fn(&Unit) -> bool) -> bool {
+        self.factory_aprons.iter().any(|&id| {
+            self.is_factory_apron_cell(id, x, y)
+                && self.index_of(id).is_some_and(|i| include(&self.units[i]))
+        })
     }
 
     pub(super) fn prune_dead_factory_aprons(&mut self) {
@@ -330,6 +327,18 @@ impl Battle {
 
         let elapsed = self.tick.saturating_sub(exit.start_tick);
         if exit.mode == super::MOBILITY_FLY {
+            // Transfer from the door axis to the outbound leg at half
+            // flying height. This happens on a movement step, independently
+            // of the producer's next unload visit.
+            if let Some((x, y)) = exit.lift_goal {
+                let a = &self.agents[vi];
+                if a.order != (Order::Move { x, y }) || a.motion.jet == 0 {
+                    self.factory_exits[slot].lift_goal = None;
+                } else if a.motion.air_height > self.jet_profile(vi).height / 2 {
+                    self.factory_exits[slot].lift_goal = None;
+                    self.move_to(&[exit.vehicle], exit.rally_x, exit.rally_y);
+                }
+            }
             if elapsed < exit.visit {
                 return;
             }
@@ -338,7 +347,19 @@ impl Battle {
             // waits for the craft to gain its normal flying clearance.
             if elapsed >= exit.delay {
                 if self.agents[vi].factory_producer.take().is_some() {
-                    self.move_to(&[exit.vehicle], exit.rally_x, exit.rally_y);
+                    let mut goal = (exit.rally_x, exit.rally_y);
+                    if self.agents[vi].motion.jet != 0 && self.jet_profile(vi).balloon_hover
+                        && let Some(fp) = self.footprint(producer)
+                    {
+                        // Non-landing craft rise along the lane before
+                        // steering. Derive it from the actual apron.
+                        let door = factory_door_x(self.units[pi].x, fp.w, self.has_factory_apron(producer));
+                        if door > exit.start_x {
+                            goal = (door, exit.lane_y);
+                            self.factory_exits[slot].lift_goal = Some(goal);
+                        }
+                    }
+                    self.move_to(&[exit.vehicle], goal.0, goal.1);
                 }
                 let m = &self.agents[vi].motion;
                 let left = (self.units[vi].x, self.units[vi].y) != (exit.start_x, exit.lane_y);

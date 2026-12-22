@@ -135,6 +135,21 @@ impl Battle {
         self.toggle_stance_for(side, id)
     }
 
+    pub fn configure_area_deploy(&mut self, id: u32, slot: Option<u8>) {
+        if let Some(i) = self.index_of(id) {
+            self.agents[i].area_slot = slot.filter(|s| *s < 2);
+            self.agents[i].area_pending = false;
+        }
+    }
+
+    fn area_ready(&self, side: u8, i: usize) -> bool {
+        let u = self.units[i];
+        let a = &self.agents[i];
+        u.hp > 0 && u.side == side && a.area_slot.is_some() && a.cooldown == 0
+            && !a.area_pending && !self.is_controlled(u.id) && !self.is_berserk(u.id)
+            && !self.is_warped(u.id) && !self.factory_delivering(i)
+    }
+
     /// Shared side-aware toggle: brace weapon swap or area-fire rad deploy.
     fn toggle_stance_for(&mut self, side: u8, id: u32) -> bool {
         if self.winner.is_some() {
@@ -146,6 +161,10 @@ impl Battle {
         // Area-fire radiation deployers share Deploy / DeploySelected entry points.
         if self.can_toggle_rad_deploy_for(side, i) {
             return self.toggle_rad_deploy_for(side, id);
+        }
+        if self.area_ready(side, i) {
+            self.agents[i].area_pending = true;
+            return true;
         }
         if !self.toggle_stance_eligible_for(side, i) {
             return false;
@@ -300,7 +319,8 @@ impl Battle {
     pub fn can_toggle_stance(&self, id: u32) -> bool {
         match self.index_of(id) {
             Some(i) => {
-                self.can_toggle_rad_deploy_for(SIDE_PLAYER, i)
+                self.area_ready(SIDE_PLAYER, i)
+                    || self.can_toggle_rad_deploy_for(SIDE_PLAYER, i)
                     || self.toggle_stance_eligible_for(SIDE_PLAYER, i)
             }
             None => false,

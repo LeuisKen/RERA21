@@ -32,6 +32,7 @@ pub struct WarheadEffects {
     pub temporal: bool,
     pub parasite: bool,
     pub psychedelic: bool,
+    pub psychic_damage: bool,
     pub poison: bool,
     pub ivan_bomb: bool,
     pub bomb_disarm: bool,
@@ -104,7 +105,7 @@ pub struct CombatDamage {
     pub ivan_damage: i32,
     pub drain_money_frame_delay: u32,
     pub drain_money_amount: u32,
-    /// Organic parasite damage period (`ROCKING_TICKS + 2` = 36).
+    /// Simulation ticks between consecutive organic grapple pulses.
     pub parasite_organic_period: u16,
     /// ConditionRed millipercent for parasite cull (default 250 = 25%).
     pub condition_red_1000: u16,
@@ -122,7 +123,7 @@ impl Default for CombatDamage {
             ivan_damage: 100,
             drain_money_frame_delay: 0,
             drain_money_amount: 0,
-            parasite_organic_period: 36,
+            parasite_organic_period: 40,
             condition_red_1000: 250,
             condition_yellow_1000: 500,
         }
@@ -344,7 +345,9 @@ impl Battle {
                     ai,
                     ti,
                     damage.max(0) as u16,
-                    if period == 0 { rof } else { period },
+                    // Status stores intervening idle ticks. The pulse
+                    // itself occupies one step of the grapple cycle.
+                    if period == 0 { rof } else { period - 1 },
                     effects.paralyzes > 0,
                     effects.culling,
                     effects.rocker,

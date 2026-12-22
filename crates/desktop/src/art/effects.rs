@@ -124,6 +124,8 @@ impl Clip {
                 .unwrap_or(0);
             let length = ini
                 .get(name, "End")
+                .or_else(|| (ini.get(name, "LoopCount").is_some_and(|v| v.trim() == "-1"))
+                    .then(|| ini.get(name, "LoopEnd")).flatten())
                 .and_then(|v| v.trim().parse::<usize>().ok())
                 .and_then(|end| end.checked_sub(first))
                 .filter(|n| *n > 0);
@@ -325,6 +327,8 @@ pub(super) struct Effects {
     fire_points: HashMap<String, Vec<(i32, i32)>>,
     fires: Option<Vec<Rc<Clip>>>,
     bomb: Option<Option<Rc<Clip>>>,
+    attached: [Option<Option<Rc<Clip>>>; 2],
+    link_frames: Option<u32>,
     flicker: u32,
     chrono_source: Option<Option<(Rc<Clip>, usize, usize)>>,
     chrono_tail: Option<([i32; 2], u32, u32)>,
@@ -425,6 +429,21 @@ impl Art {
             .iter().flatten()
             .map(|d| (d.id, d.clip.name.as_str(), d.frame, d.x, d.y))
             .collect()
+    }
+
+    pub(crate) fn paint_grapple(&mut self, c: &mut Canvas, lib: &Library, host: u32,
+        facing: u8, at: (i32, i32), age: u32) {
+        const DIRECTIONS: [&str; 8] = ["SQDG_N", "SQDG_NE", "SQDG_E", "SQDG_SE",
+            "SQDG_S", "SQDG_SW", "SQDG_W", "SQDG_NW"];
+        let name = DIRECTIONS[usize::from(facing % 8)];
+        let Some(clip) = self.clip(lib, name) else { return };
+        let field = |key| self.art_ini.get(name, key).and_then(|s| s.trim().parse::<usize>().ok());
+        let start = field("LoopStart").unwrap_or_default().min(clip.frames.len());
+        let end = field("LoopEnd").unwrap_or(clip.frames.len()).min(clip.frames.len());
+        if end <= start { return }
+        let elapsed = (age / steps_per_frame(clip.rate)) as usize;
+        let frame = if elapsed < end {elapsed} else {start + (elapsed-start) % (end-start)};
+        paint(c, &mut self.effects.drawn, &clip, host, frame, at.0, at.1);
     }
 
     fn clip(&mut self, lib: &Library, name: &str) -> Option<Rc<Clip>> {
@@ -561,7 +580,7 @@ impl Art {
                 }
                 return;
             }
-            CombatVisualKind::ChargeBlast => tid.and_then(|name| self.clip(lib, name)),
+            CombatVisualKind::BridgeBlast | CombatVisualKind::ChargeBlast => tid.and_then(|name| self.clip(lib, name)),
             CombatVisualKind::VehicleDeath | CombatVisualKind::BuildingDeath => tid.zip(loss).and_then(|(id, plan)| {
                 self.combat_loss_prepared(lib, event, id, plan)
             }),
@@ -668,6 +687,29 @@ impl Art {
             .retain_mut(|loss| loss.paint(c, &mut fx.drawn, land, cam, now, light));
         fx.active
             .retain(|p| p.paint(c, &mut fx.drawn, land, cam, now, light));
+    }
+
+    pub(crate) fn control_flash(&mut self) -> u32 {
+        *self.effects.link_frames.get_or_insert_with(|| {
+            self.rules.get("CombatDamage", "MindControlAttackLineFrames")
+                .and_then(|s| s.trim().parse().ok()).unwrap_or(20)
+        })
+    }
+
+    pub(crate) fn paint_attached(
+        &mut self, c: &mut Canvas, lib: &Library, id: u32, tick: u32, pos: (i32, i32), drain: bool,
+    ) {
+        let index = usize::from(drain);
+        if self.effects.attached[index].is_none() {
+            let key = if drain { "DrainAnimationType" } else { "ControlledAnimationType" };
+            let name = self.rules.get("CombatDamage", key).map(|s| s.trim().to_owned());
+            self.effects.attached[index] = Some(name.and_then(|n| self.clip(lib, &n)));
+        }
+        if let Some(Some(clip)) = &self.effects.attached[index]
+            && let Some(frame) = clip.index(tick, true)
+        {
+            paint(c, &mut self.effects.drawn, clip, id, frame, pos.0, pos.1);
+        }
     }
 
     pub(crate) fn paint_charge(

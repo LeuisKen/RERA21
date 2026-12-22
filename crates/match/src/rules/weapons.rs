@@ -52,6 +52,7 @@ pub struct WarheadProfile {
     pub poison: bool,
     pub radiation: bool,
     pub psychic_damage: bool,
+    pub psychedelic: bool,
     pub wall: bool,
     pub wall_absolute_destroyer: bool,
     pub wood: bool,
@@ -497,6 +498,7 @@ fn parse_warhead(lookup: &SectionIndex<'_>, id: &str) -> WarheadProfile {
         parasite: parse_bool(lookup.value(id, "Parasite").unwrap_or(""), false),
         poison: parse_bool(lookup.value(id, "Poison").unwrap_or(""), false),
         radiation: parse_bool(lookup.value(id, "Radiation").unwrap_or(""), false),
+        psychedelic: parse_bool(lookup.value(id, "Psychedelic").unwrap_or(""), false),
         psychic_damage: parse_bool(lookup.value(id, "PsychicDamage").unwrap_or(""), false),
         wall: parse_bool(lookup.value(id, "Wall").unwrap_or(""), false),
         wall_absolute_destroyer: parse_bool(
@@ -807,6 +809,12 @@ pub(crate) fn parse_ballistics(
     burst_delays: &[u8; MAX_BURST_DELAYS],
 ) -> Ballistics {
     let mut ballistics = Ballistics::default();
+    ballistics.omni_fire = parse_bool(lookup.value(weapon, "OmniFire").unwrap_or(""), false);
+    ballistics.silent_fire = !parse_bool(lookup.value(weapon, "DecloakToFire").unwrap_or("yes"), true);
+    if parse_bool(lookup.value(weapon, "IsSonic").unwrap_or(""), false) {
+        ballistics.sonic_damage = lookup.value(weapon, "AmbientDamage").and_then(parse_u16_clamped).unwrap_or_default();
+    }
+    ballistics.designate = parse_bool(lookup.value(warhead, "Airstrike").unwrap_or(""), false);
     ballistics.disguise_flash_ticks = lookup.value(weapon, "DisguiseFakeBlinkTime")
         .and_then(parse_u16_clamped).unwrap_or_default();
     ballistics.terrain_fire = parse_bool(lookup.value(weapon, "TerrainFire").unwrap_or(""), false);
@@ -894,6 +902,11 @@ pub(crate) fn parse_ballistics(
             .copied().unwrap_or_default();
     }
 
+    if parse_bool(lookup.value(weapon, "IsMagBeam").unwrap_or(""), false) {
+        ballistics.beam = Some(super::general::parse_rgb_triplet(
+            lookup.value("AudioVisual", "MagnaBeamColor").unwrap_or(""), [255, 200, 255],
+        ));
+    }
     // IsRadBeam reads the weapon slot itself — not unit name, not RadLevel.
     if parse_bool(lookup.value(weapon, "IsRadBeam").unwrap_or(""), false) {
         let temporal = !warhead.is_empty()
@@ -1185,6 +1198,28 @@ mod tests {
         let charge = rules.weapons.warhead("Charge").unwrap();
         assert_eq!(charge.infantry_death, 6);
         assert!(charge.impact_anim[..5].eq_ignore_ascii_case(b"FLASH"));
+    }
+
+    #[test]
+    fn area_and_drain_roles_survive_rules_ingestion() {
+        let rules = Rules::new(&sections(&[
+            ("VehicleTypes", &[("0", "Emitter"), ("1", "Siphon")]),
+            ("Emitter", &[("Primary", "Cloud"), ("Deployer", "yes"), ("DeployFire", "yes")]),
+            ("Siphon", &[("Primary", "Beam"), ("Secondary", "Draw")]),
+            ("Warheads", &[("0", "Gas"), ("1", "Pulse")]),
+            ("Gas", &[("Psychedelic", "yes"), ("CellSpread", "3")]),
+            ("Pulse", &[("PsychicDamage", "yes"), ("CellSpread", "3")]),
+            ("Cloud", &[("AreaFire", "yes"), ("Warhead", "Gas"), ("Damage", "10"), ("Range", "3")]),
+            ("Beam", &[("DiskLaser", "yes"), ("Warhead", "Pulse"), ("Damage", "12"), ("Range", "6")]),
+            ("Draw", &[("DrainWeapon", "yes"), ("Warhead", "Pulse"), ("Damage", "1"), ("Range", "2")]),
+        ]));
+        let gas = rules.warhead("Gas").unwrap();
+        let pulse = rules.warhead("Pulse").unwrap();
+        assert!(gas.psychedelic && !gas.psychic_damage);
+        assert!(!pulse.psychedelic && pulse.psychic_damage);
+        assert_eq!(rules.abilities(rules.get("Emitter").unwrap().index).unwrap().area_deploy, Some(0));
+        assert!(rules.weapon_flags("Draw").unwrap().drain_weapon);
+        assert_ne!(rules.get("Siphon").unwrap().primary.as_ref().unwrap().ballistics.laser_id, 0);
     }
 
     #[test]

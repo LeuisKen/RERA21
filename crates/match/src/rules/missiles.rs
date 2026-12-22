@@ -242,6 +242,32 @@ pub(super) fn overlay_spawned_missile(
 
     let cap = spawns_number(lookup, host);
     ballistics.burst = ballistics.burst.min(cap);
+    let prefix = family.type_key().trim_end_matches("Type");
+    let number = |suffix: &str| {
+        lookup.value("General", &format!("{prefix}{suffix}")).and_then(parse_number)
+            .filter(|v| v.is_finite()).unwrap_or(0.0)
+    };
+    let altitude = number("Altitude") as u16;
+    if altitude > 0 && speed_ok && cap != 0 && damage > 0 {
+        let pitch = |key| (number(key).clamp(-1.0, 1.0) * 2048.0).round() as i16;
+        ballistics.rocket = Some(rera21_sim::battle::RocketRules {
+            count: cap, pause, tilt, altitude,
+            initial: pitch("PitchInitial"), final_pitch: pitch("PitchFinal"),
+            turn: (number("TurnRate") * 8192.0 / core::f64::consts::TAU).round() as u16,
+            body: number("BodyLength") as u16,
+            lazy: parse_bool(lookup.value("General", &format!("{prefix}LazyCurve")).unwrap_or(""), false),
+            raise: if family == Family::CMisl { number("RaiseRate") as i16 } else { 0 },
+            regen: lookup.value(host, "SpawnRegenRate").and_then(parse_u16_clamped).unwrap_or(0),
+            alternate: parse_bool(lookup.value(host, "NoSpawnAlt").unwrap_or(""), false),
+        });
+        // Rails launch through the carrier timer, independent of the
+        // weapon's fallback inter-shot jitter.
+        let spacing = if parse_bool(lookup.value(host, "MissileSpawn").unwrap_or(""), false) { 9 } else { 20 };
+        ballistics.burst_delays.fill(spacing);
+        ballistics.inviso = false;
+        ballistics.cluster = None;
+        ballistics.gravity = 0;
+    }
     weapon.ballistics = ballistics;
 
     let regen = parse_u16_clamped(lookup.value(host, "SpawnRegenRate").unwrap_or("")).unwrap_or(0);

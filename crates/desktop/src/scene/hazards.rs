@@ -14,7 +14,52 @@ pub(super) fn draw_charges(
     snap: &Snapshot<'_>,
     poses: &[Pose],
     session: &BattleSession,
+    selected: &[u32],
 ) {
+    for (source, target, age) in session.visible_control_links() {
+        if let Some(pose) = crate::input::pose_by_id(poses, target)
+            && let Some(unit) = unit_by_id(snap.units, target) {
+            let tid = super::unit_type_id_ref(unit);
+            let position = if unit.kind == KIND_BASE {
+                let (w,h,height) = art.building_shape(tid);
+                (pose.x + (w - h) * 15, pose.y + (w + h - 2) * 15 / 2 - 15 * height)
+            } else {
+                (pose.x, art.pips.strip_baseline(pose.y, unit.kind, tid))
+            };
+            if age < art.control_flash() || selected.binary_search(&source).is_ok()
+                || selected.binary_search(&target).is_ok()
+            {
+                if let Some(origin) = crate::input::pose_by_id(poses, source)
+                    && let Some(owner) = unit_by_id(snap.units, source) {
+                    let color = art.beam_house_rgb(owner.side);
+                    super::beams::draw_control(c, (origin.x, origin.y - 15), position, color, age);
+                }
+            }
+            art.paint_attached(c, lib, target, age, position, false);
+        }
+    }
+    for (source, target, slot, color, elapsed) in session.visible_magnets() {
+        let Some(start) = crate::input::pose_by_id(poses, source) else { continue };
+        let Some(end) = crate::input::pose_by_id(poses, target) else { continue };
+        let Some(unit) = unit_by_id(snap.units, source) else { continue };
+        let mount = art.beam_mount(super::unit_type_id_ref(unit));
+        let (f, l, h) = mount.sockets[usize::from(slot)].unwrap_or_default();
+        let gun = rera21_match::battle::GunMount {
+            flh: [f as i16, l as i16, h as i16],
+            pivot: mount.turret as i16,
+            turret_xy: mount.turret_xy,
+            ..Default::default()
+        };
+        let body = session.render_body_yaw32(source).unwrap_or_default();
+        let [dx, dy, z] = gun.offset(session.turret_yaw32(source).unwrap_or(body), body);
+        let (x, y) = crate::art::beam_world3_to_iso(dx.into(), z.into(), dy.into());
+        super::beams::draw_field(c, (start.x+x, start.y+y), (end.x, end.y), color, elapsed);
+    }
+    for (source, _) in session.visible_drains() {
+        if let Some(pose) = crate::input::pose_by_id(poses, source) {
+            art.paint_attached(c, lib, source, snap.tick, (pose.x, pose.y), true);
+        }
+    }
     for pose in poses {
         let Some(left) = session.charge_ticks(pose.id) else {
             continue;

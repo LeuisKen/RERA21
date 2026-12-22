@@ -94,7 +94,6 @@ impl Battle {
             return false;
         };
         if unit.kind == KIND_INFANTRY
-            || profile.balloon_hover
             || profile.speed == 0
             || body.step32 == 0
             || body.scripted
@@ -106,14 +105,14 @@ impl Battle {
         if a.motion.jet_leg.turn.is_some() {
             return true;
         }
-        if body.turning || (x, y) == (unit.x, unit.y) {
+        if (body.turning && !profile.balloon_hover) || (x, y) == (unit.x, unit.y) {
             return false;
         }
         let desired = yaw32_from_delta(x - unit.x, y - unit.y);
         // A surface stride consumes its destination when the last cell is
         // reserved. Over water the flight must retain that destination
         // until the landing check, even if the heading is already aligned.
-        if desired == body.yaw32 && !self.cell_is_water(x, y) {
+        if !profile.balloon_hover && desired == body.yaw32 && !self.cell_is_water(x, y) {
             return false;
         }
         // Near a blocked edge keep the existing pivot and routed stride.
@@ -253,7 +252,7 @@ impl Battle {
             return false;
         }
         self.agents[ui].motion.jet_leg.arrival_yaw = Some(arrival.yaw());
-        if !profile.deploy_to_land && self.cell_is_water(x, y) {
+        if !profile.balloon_hover && !profile.deploy_to_land && self.cell_is_water(x, y) {
             // The landing controller retains this cell independently of
             // the completed order. Queued orders may leave immediately.
             self.agents[ui].motion.jet_leg.landing = Some(super::LandingVisit::Descend);

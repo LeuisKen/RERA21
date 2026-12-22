@@ -102,6 +102,39 @@ pub(super) fn overlay_wing_launcher(
     }
 }
 
+fn strike_team(lookup: &SectionIndex<'_>, host: &str, primary: bool, secondary: bool) -> Option<WingRules> {
+    let field = |key| lookup.value(host, key).and_then(parse_u16_clamped);
+    let count = field("AirstrikeTeam")?;
+    let aircraft = clamp_name(lookup.value(host, "AirstrikeTeamType")?.trim());
+    if count == 0 || !is_valid_wing_aircraft(lookup, &aircraft) {
+        return None;
+    }
+    let flare = |slot| {
+        lookup.value(host, slot)
+            .and_then(|w| lookup.value(w.trim(), "Warhead"))
+            .and_then(|wh| lookup.value(wh.trim(), "Airstrike"))
+            .is_some_and(|v| parse_bool(v, false))
+    };
+    let slots = if primary && flare("Primary") {
+        WING_PRIMARY
+    } else if secondary && flare("Secondary") {
+        if primary { WING_SECONDARY } else { WING_PRIMARY }
+    } else {
+        return None;
+    };
+    let reload = field("AirstrikeRechargeTime").unwrap_or_default();
+    let elite = lookup.value(host, "EliteAirstrikeTeamType").map(str::trim)
+        .filter(|id| is_valid_wing_aircraft(lookup, id)).unwrap_or(&aircraft);
+    Some(WingRules {
+        strike: Some(super::StrikeTeam {
+            elite_count: field("EliteAirstrikeTeam").unwrap_or(count),
+            elite_aircraft: elite.to_owned(),
+            elite_recharge: field("EliteAirstrikeRechargeTime").unwrap_or(reload),
+        }),
+        slots, count, aircraft, reload, ammo: 0, regen: 0,
+    })
+}
+
 /// Build [`WingRules`] when at least one weapon_pair slot is a wing Spawner.
 /// Slots follow promotion: lone secondary occupies the primary bit.
 /// `count` from host `SpawnsNumber`; `ammo` from spawned aircraft `Ammo` (not host).
@@ -113,7 +146,7 @@ pub(super) fn parse_wing(
 ) -> Option<WingRules> {
     let spawns_raw = lookup.value(section, "Spawns").unwrap_or("").trim();
     if spawns_raw.is_empty() || eq_key(spawns_raw, "none") {
-        return None;
+        return strike_team(lookup, section, has_primary, has_secondary);
     }
     let aircraft = clamp_name(spawns_raw);
     if !is_valid_wing_aircraft(lookup, &aircraft) {
@@ -150,6 +183,7 @@ pub(super) fn parse_wing(
         parse_u16_clamped(lookup.value(section, "SpawnRegenRate").unwrap_or("")).unwrap_or(0);
 
     Some(WingRules {
+        strike: None,
         slots,
         aircraft,
         count,
@@ -200,6 +234,30 @@ mod tests {
             );
         }
         map
+    }
+
+    #[test]
+    fn airstrike_flare_calls_the_declared_team_without_replacing_the_primary_gun() {
+        let mut sections = sections(&[
+            ("InfantryTypes", &[("0","Scout")]),
+            ("AircraftTypes", &[("0","Fighter")]),
+            ("Scout", &[("Primary","Gun"),("Secondary","Spot"),("AirstrikeTeam","2"),
+                ("AirstrikeTeamType","Fighter"),("EliteAirstrikeTeam","4"),
+                ("AirstrikeRechargeTime","100"),("EliteAirstrikeRechargeTime","50")]),
+            ("Gun", &[("Damage","20"),("Range","5"),("ROF","10")]),
+            ("Spot", &[("Damage","1"),("Range","10"),("Warhead","Marker")]),
+            ("Marker", &[("Airstrike","yes")]),
+            ("Fighter", &[("Spawned","yes"),("Primary","Gun")]),
+        ]);
+        let r = Rules::new(&sections);
+        let scout = r.get("Scout").unwrap();
+        let wing = scout.wing.as_ref().unwrap();
+        assert_eq!((wing.slots, wing.count, wing.reload), (WING_SECONDARY, 2, 100));
+        assert_eq!(scout.primary.as_ref().unwrap().damage, 20);
+        let e = wing.strike.as_ref().unwrap();
+        assert_eq!((e.elite_count, e.elite_recharge), (4, 50));
+        sections.remove("Marker");
+        assert!(Rules::new(&sections).get("Scout").unwrap().wing.is_none());
     }
 
     #[test]

@@ -86,7 +86,11 @@ const COLOR_TEXT: [u8; 4] = [230, 230, 220, 255];
 /// Cameo clock overlay opacity numerator/denominator (source α × 1/2).
 const CLOCK_ALPHA_NUM: u16 = 1;
 const CLOCK_ALPHA_DEN: u16 = 2;
-const CAMEO_BADGE_SIZE: u32 = 10;
+// One line box for both scripts. The status uses a full ideograph, while
+// the narrower production counter shares its background and vertical centre.
+const CAMEO_STATUS_SIZE: u32 = 16;
+const CAMEO_COUNT_SIZE: u32 = 12;
+const CAMEO_BADGE_LINE: i32 = 17;
 const TIP_FONT_SIZE: u32 = 12;
 const TIP_PAD_X: i32 = 6;
 const TIP_PAD_Y: i32 = 4;
@@ -417,7 +421,6 @@ impl Hud {
             mini,
             land,
             units,
-            &input.selected,
             &self.seat_colors,
             owners,
             vision_snap,
@@ -1300,7 +1303,7 @@ impl Hud {
             let color = if *side == 0 {
                 [255, 255, 0, 255]
             } else {
-                radar::radar_unit_rgba(*side, false, &self.seat_colors)
+                radar::radar_unit_rgba(*side, &self.seat_colors)
             };
             c.rect(0, y, w + 4, 18, [0, 0, 0, 255]);
             font::label(c, message, 2, y, w, 15, false, color);
@@ -1925,7 +1928,7 @@ fn draw_cameo_placeholder(c: &mut Canvas, type_id: &str, x: i32, y: i32, cw: i32
         &truncate_label(type_id, 6),
         x + 2,
         y + ch / 2 - 4,
-        CAMEO_BADGE_SIZE,
+        10,
         COLOR_GOLD,
     );
 }
@@ -1948,37 +1951,59 @@ struct CameoSlot {
 }
 
 impl CameoSlot {
-    fn label_width(&self, label: &str) -> i32 {
-        crate::menu::font::line_width(label, CAMEO_BADGE_SIZE).min((self.w - 4).max(0))
+    fn label_metrics(&self, label: &str, preferred: u32, count_x: Option<i32>) -> (i32, u32) {
+        let max_width = (self.w - 4).max(0);
+        let limit = count_x.map_or(max_width, |x| x - 6);
+        let mut size = preferred;
+        loop {
+            let width = text_width(label, size);
+            if width <= limit || size == 10 {
+                return (width.min(max_width), size);
+            }
+            size -= 1;
+        }
     }
 
     fn badges(&self, c: &mut Canvas, status: Option<&str>, count: Option<usize>) {
         let count_x = count.map(|n| {
-            let label = n.to_string();
-            let width = self.label_width(&label);
+            let mut digits = [0; usize::MAX.ilog10() as usize + 1];
+            let label = queue_digits(n, &mut digits);
+            let (width, size) = self.label_metrics(label, CAMEO_COUNT_SIZE, None);
             let (ox, oy) = quantity_label_offset(self.w, width);
-            self.badge(c, &label, width, ox, oy);
+            self.badge(c, label, width, size, ox, oy);
             ox
         });
         if let Some(label) = status {
-            let width = self.label_width(label);
+            let (width, size) = self.label_metrics(label, CAMEO_STATUS_SIZE, count_x);
             let (ox, oy) =
-                status_label_offset(self.w, self.h, width, CAMEO_BADGE_SIZE as i32, count_x);
+                status_label_offset(self.w, self.h, width, CAMEO_BADGE_LINE, count_x);
             let available = count_x.filter(|_| oy == 1).map_or(width, |x| x - ox - 4);
             if available > 0 {
-                self.badge(c, label, width.min(available), ox, oy);
+                self.badge(c, label, width.min(available), size, ox, oy);
             }
         }
     }
 
-    fn badge(&self, c: &mut Canvas, label: &str, tw: i32, ox: i32, oy: i32) {
+    fn badge(&self, c: &mut Canvas, label: &str, tw: i32, size: u32, ox: i32, oy: i32) {
         let tx = self.x + ox;
-        let ty = self.y + oy;
-        let size = CAMEO_BADGE_SIZE;
+        let ty = self.y + oy + (CAMEO_BADGE_LINE - size as i32) / 2;
         let left = (ox - 2).max(0);
         let right = (ox + tw + 2).min(self.w);
-        c.rect(self.x + left, ty - 1, right - left, size as i32 + 2, [0, 0, 0, 175]);
+        let height = (CAMEO_BADGE_LINE + 2).min(self.h + 1 - oy);
+        c.rect(self.x + left, self.y + oy - 1, right - left, height, [0, 0, 0, 175]);
         crate::menu::font::label(c, label, tx, ty, tw, size, false, sidebar_ink(self.side));
+    }
+}
+
+fn queue_digits(mut count: usize, digits: &mut [u8; usize::MAX.ilog10() as usize + 1]) -> &str {
+    let mut start = digits.len();
+    loop {
+        start -= 1;
+        digits[start] = b'0' + (count % 10) as u8;
+        count /= 10;
+        if count == 0 {
+            return std::str::from_utf8(&digits[start..]).expect("decimal digits are ASCII");
+        }
     }
 }
 
@@ -4151,21 +4176,22 @@ mod tests {
     }
 
     #[test]
-    fn radar_unit_rgba_selection_neutral_seat_and_campaign() {
+    fn radar_unit_rgba_neutral_seat_and_campaign() {
         use radar::radar_unit_rgba;
         let mut seats = [None; 10];
         seats[0] = Some(0);
         seats[1] = Some(1);
         seats[4] = Some(5);
 
+        let rgb = crate::art::PLAYER_COLORS[1];
         assert_eq!(
-            radar_unit_rgba(1, true, &seats),
-            [255, 255, 255, 255],
-            "selection beats seat tint"
+            radar_unit_rgba(1, &seats),
+            [rgb[0], rgb[1], rgb[2], 255],
+            "the seat color also applies while selected"
         );
-        assert_eq!(radar_unit_rgba(3, false, &seats), [200, 200, 200, 255]);
+        assert_eq!(radar_unit_rgba(3, &seats), [200, 200, 200, 255]);
         assert_eq!(
-            radar_unit_rgba(0, false, &seats),
+            radar_unit_rgba(0, &seats),
             [
                 crate::art::PLAYER_COLORS[0][0],
                 crate::art::PLAYER_COLORS[0][1],
@@ -4174,7 +4200,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            radar_unit_rgba(4, false, &seats),
+            radar_unit_rgba(4, &seats),
             [
                 crate::art::PLAYER_COLORS[5][0],
                 crate::art::PLAYER_COLORS[5][1],
@@ -4184,9 +4210,9 @@ mod tests {
         );
 
         let campaign = [None; 10];
-        assert_eq!(radar_unit_rgba(0, false, &campaign), [57, 252, 57, 255]);
-        assert_eq!(radar_unit_rgba(1, false, &campaign), [252, 57, 57, 255]);
-        assert_eq!(radar_unit_rgba(3, false, &campaign), [200, 200, 200, 255]);
+        assert_eq!(radar_unit_rgba(0, &campaign), [57, 252, 57, 255]);
+        assert_eq!(radar_unit_rgba(1, &campaign), [252, 57, 57, 255]);
+        assert_eq!(radar_unit_rgba(3, &campaign), [200, 200, 200, 255]);
     }
 
     #[test]
@@ -4300,16 +4326,18 @@ mod tests {
         assert!(show_cameo_quantity(3, false));
     }
 
-    /// Multi-frame transparent gclock2: each frame i lights only pixel (i, 1)
-    /// (row 1 stays inside the cameo fill, below the 1px outline).
+    // Probe below the localized status plate and the placeholder title.
+    const CLOCK_MARKER_Y: i32 = 40;
+
+    /// Each transparent clock frame lights a single marker in its own column.
     fn write_marker_gclock(root: &std::path::Path, frames: usize) {
         let w = frames.max(1) as i16;
-        let h = 2i16;
+        let h = (CLOCK_MARKER_Y + 1) as i16;
         let mut frame_bufs: Vec<Vec<u8>> = Vec::with_capacity(frames);
         for i in 0..frames {
             let mut px = vec![0u8; (w as usize) * (h as usize)];
             if i < w as usize {
-                px[w as usize + i] = 1; // opaque index 1 at (i, 1); rest α=0
+                px[CLOCK_MARKER_Y as usize * w as usize + i] = 1;
             }
             frame_bufs.push(px);
         }
@@ -4385,12 +4413,12 @@ mod tests {
         let mut canvas = Canvas::new();
         hud.draw(&mut canvas, &lib, &state0, &input, 4, &land, (0, 0));
         let card = find_build_hit(&hud, "GAPOWR");
-        let row = card.y + 1;
+        let row = card.y + CLOCK_MARKER_Y;
         assert_eq!(
             sample_rgba(&canvas, card.x + 1, row),
             expected_half_blend_on_opaque(cameo_fallback, src_rgb)
         );
-        // Frame 1 lights (1,1); hole at (2,1) is α=0 — must keep cameo fill (not outline at x+0).
+        // Frame 1 marks column 1. The next column must keep the cameo fill.
         assert_eq!(
             sample_rgba(&canvas, card.x + 2, row),
             [cameo_fallback[0], cameo_fallback[1], cameo_fallback[2], 255],
@@ -4417,7 +4445,7 @@ mod tests {
         hud.draw(&mut canvas, &lib, &state_mid, &input, 4, &land, (0, 0));
         let card = find_build_hit(&hud, "GAPOWR");
         assert_eq!(
-            sample_rgba(&canvas, card.x + 4, card.y + 1),
+            sample_rgba(&canvas, card.x + 4, card.y + CLOCK_MARKER_Y),
             expected_half_blend_on_opaque(cameo_fallback, src_rgb)
         );
 
@@ -4441,7 +4469,7 @@ mod tests {
         hud.draw(&mut canvas, &lib, &state_near, &input, 4, &land, (0, 0));
         let card = find_build_hit(&hud, "GAPOWR");
         assert_eq!(
-            sample_rgba(&canvas, card.x + 7, card.y + 1),
+            sample_rgba(&canvas, card.x + 7, card.y + CLOCK_MARKER_Y),
             expected_half_blend_on_opaque(cameo_fallback, src_rgb)
         );
 
@@ -4465,7 +4493,7 @@ mod tests {
         hud.draw(&mut canvas, &lib, &state_hold, &input, 4, &land, (0, 0));
         let card = find_build_hit(&hud, "GAPOWR");
         assert_eq!(
-            sample_rgba(&canvas, card.x + 4, card.y + 1),
+            sample_rgba(&canvas, card.x + 4, card.y + CLOCK_MARKER_Y),
             expected_half_blend_on_opaque(cameo_fallback, src_rgb),
             "paused head keeps clock overlay"
         );
@@ -4501,7 +4529,7 @@ mod tests {
         hud.draw(&mut canvas, &lib, &state_ready, &input, 4, &land, (0, 0));
         let card = find_build_hit(&hud, "GAPOWR");
         for dx in 1..8 {
-            let pix = sample_rgba(&canvas, card.x + dx, card.y + 1);
+            let pix = sample_rgba(&canvas, card.x + dx, card.y + CLOCK_MARKER_Y);
             assert_eq!(
                 [pix[0], pix[1], pix[2]],
                 cameo_fallback,
@@ -4546,7 +4574,7 @@ mod tests {
         let card = find_build_hit(&hud_miss, "GAPOWR");
         // Fallback cameo fill only — not a black α=140 progress slab.
         assert_eq!(
-            sample_rgba(&canvas, card.x + card.w / 2, card.y + 1),
+            sample_rgba(&canvas, card.x + card.w / 2, card.y + CLOCK_MARKER_Y),
             [cameo_fallback[0], cameo_fallback[1], cameo_fallback[2], 255]
         );
         assert!(hud_miss.sheet("gclock2.shp").is_none());
@@ -4588,7 +4616,7 @@ mod tests {
         let src_rgb = [252u8, 224, 80];
         let cameo_fallback = [26u8, 26, 24];
         assert_eq!(
-            sample_rgba(&canvas, slot.x + 4, slot.y + 1),
+            sample_rgba(&canvas, slot.x + 4, slot.y + CLOCK_MARKER_Y),
             expected_half_blend_on_opaque(cameo_fallback, src_rgb),
             "support progress shares cameo clock frames"
         );
@@ -4947,6 +4975,33 @@ mod tests {
             };
         }
         state
+    }
+
+    #[test]
+    fn production_plate_uses_full_line_for_status_and_counter() {
+        let mut canvas = Canvas::new();
+        let white = [255; 4];
+        let shaded = [80, 80, 80, 255];
+        canvas.rect(0, 0, 128, 100, white);
+        let cell = CameoSlot { x: 10, y: 10, w: 60, h: 48, side: 0 };
+        let (ox, oy) = status_label_offset(60, 48, 32, CAMEO_BADGE_LINE, None);
+        cell.badge(&mut canvas, "就绪", 32, CAMEO_STATUS_SIZE, ox, oy);
+        for dx in 0..60 {
+            let color = if (12..48).contains(&dx) { shaded } else { white };
+            assert_eq!(sample_rgba(&canvas, 10 + dx, 10), color);
+        }
+        let cell = CameoSlot { y: 60, ..cell };
+        cell.badges(&mut canvas, Some("HOLD"), Some(12));
+        for y in 60..79 {
+            assert_eq!(sample_rgba(&canvas, 10, y), shaded);
+        }
+        assert_eq!(sample_rgba(&canvas, 68, 60), shaded);
+        assert_eq!(sample_rgba(&canvas, 70, 60), white);
+        assert_eq!(sample_rgba(&canvas, 10, 79), white);
+        let mut digits = [0; usize::MAX.ilog10() as usize + 1];
+        for n in [0, 1, 12, 101, usize::MAX] {
+            assert_eq!(queue_digits(n, &mut digits), n.to_string());
+        }
     }
 
     #[test]

@@ -130,6 +130,13 @@ impl Pips {
         }
     }
 
+    pub(crate) fn strip_baseline(&self, foot: i32, kind: u8, type_id: &str) -> i32 {
+        let delta = self.offsets.binary_search_by(|(id, _)| {
+            id.bytes().cmp(type_id.bytes().map(|b| b.to_ascii_uppercase()))
+        }).map(|i| self.offsets[i].1).unwrap_or(0);
+        foot.saturating_sub(if kind == 0 { 25 } else { 26 }).saturating_add(delta)
+    }
+
     /// Infantry (`kind==0`) or vehicle health strip at footpoint. No yellow corner frame.
     ///
     /// Hover (`selected == false`) draws fill only. Selected blits the real `pipbrd.shp`
@@ -160,11 +167,8 @@ impl Pips {
         };
         // The two border frames share a canvas but have different cropped widths.
         // Selection height comes from the logical type, independent of its image alias.
-        let delta = self.offsets.binary_search_by(|(id, _)| {
-            id.bytes().cmp(type_id.bytes().map(|b| b.to_ascii_uppercase()))
-        }).map(|i| self.offsets[i].1).unwrap_or(0);
-        let (border_x, fill_x, rise) = if infantry { (11, -5, 25) } else { (1, -15, 26) };
-        let baseline = at.1.saturating_sub(rise).saturating_add(delta);
+        let (border_x, fill_x) = if infantry { (11, -5) } else { (1, -15) };
+        let baseline = self.strip_baseline(at.1, kind, type_id);
         if selected {
             let origin = (at.0.saturating_add(border_x), baseline);
             blit_centered_crop(c, brd, origin, self.border_size.0, self.border_size.1);

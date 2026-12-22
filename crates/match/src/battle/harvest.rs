@@ -474,6 +474,17 @@ impl Harvest {
         let _ = income[usize::from(SIDE_PLAYER)];
     }
 
+    pub(super) fn worker_animation(&self, id: u32) -> Option<(bool, u32)> {
+        self.slaves.animation(id)
+    }
+
+    pub(super) fn flush_crew_morphs(
+        &mut self, b: &mut Battle, rules: &Rules, factory: &mut super::factory::Factory,
+        meta: &mut HashMap<u32, UnitMeta>,
+    ) {
+        self.slaves.flush_morphs(b, rules, factory, meta);
+    }
+
     /// Full economy tick with slave spawn bridge (UnitMeta + next_id).
     /// Integrator should prefer this over separate `tick` + `tick_opponents` once wired.
     pub(super) fn tick_with_slaves(

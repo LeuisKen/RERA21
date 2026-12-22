@@ -190,6 +190,15 @@ impl Battle {
             .is_some_and(|i| self.agents[i].naval.underwater)
     }
 
+    /// Submerged hulls fade back in over the authored surface transition.
+    pub fn underwater_opacity(&self, id: u32) -> u8 {
+        let Some(i) = self.index_of(id) else { return 255 };
+        let n = &self.agents[i].naval;
+        if n.underwater { 128 } else if n.surfacing != 0 {
+            255 - (127 * u32::from(n.surfacing) / u32::from(n.surfacing_ticks())).min(127) as u8
+        } else { 255 }
+    }
+
     /// Force surface: clear underwater, optional cloak re-submerge delay.
     pub fn emerge(&mut self, id: u32) -> bool {
         let Some(i) = self.index_of(id) else {
@@ -199,7 +208,7 @@ impl Battle {
             return false;
         }
         let n = &mut self.agents[i].naval;
-        if !n.underwater && n.surfacing == 0 {
+        if !n.underwater && n.surfacing == 0 && !n.dive_enabled() {
             return true;
         }
         n.underwater = false;
@@ -207,6 +216,7 @@ impl Battle {
         n.dive_bits &= !DIVE_SURFACED_FOR_WEAPON;
         if n.dive_enabled() {
             n.dive_cd = n.cloak_delay;
+            self.abilities_uncloak(id);
         }
         true
     }
@@ -236,7 +246,8 @@ impl Battle {
         n.surfacing = n.surfacing_ticks();
         n.underwater = false;
         n.dive_cd = n.cloak_delay;
-        n.surfacing > 0
+        self.abilities_uncloak(id);
+        true
     }
 
     /// Advance dive clocks: surfacing countdown, re-submerge when idle / ready.
@@ -253,16 +264,9 @@ impl Battle {
             return;
         }
 
-        // Damage emerge: any wound this tick surfaces the victim (fixed stack, no heap).
-        let mut wounded = [0u32; 64];
-        let mut wn = 0usize;
-        for &(vid, _, _, _, _, _) in self.combat_wounds() {
-            if wn < wounded.len() {
-                wounded[wn] = vid;
-                wn += 1;
-            }
-        }
-        for &id in &wounded[..wn] {
+        // Read one id at a time. Surfacing never mutates the wound log.
+        for i in 0..self.combat_wounds().len() {
+            let id = self.combat_wounds()[i].0;
             let _ = self.emerge(id);
         }
 
@@ -273,7 +277,7 @@ impl Battle {
             if !self.agents[i].naval.dive_enabled() {
                 continue;
             }
-            // Infested / parasite stand-in: not modelled; crash / missile craft skip dive.
+            // A carrier missile or crashing aircraft cannot enter the water.
             if self.agents[i].naval.crash_left > 0 || self.agents[i].naval.missile_spawn {
                 continue;
             }

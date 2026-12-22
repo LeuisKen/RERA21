@@ -231,7 +231,11 @@ impl Battle {
         }
         // Dynamic dive: surface first; block while surfacing.
         let attacker_id = self.units[ai].id;
-        if self.prepare_dive_fire(attacker_id) {
+        if self.agents[ai].naval.dive_enabled()
+            && self.select_engage_weapon(ai, ti)
+                .is_some_and(|(slot, _)| !self.agents[ai].ballistics[usize::from(slot)].silent_fire)
+            && self.prepare_dive_fire(attacker_id)
+        {
             return true;
         }
         let slots = self.agents[ai].wing_slots;

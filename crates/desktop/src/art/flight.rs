@@ -3,7 +3,7 @@
 use super::{
     Art, CachedSprite, Image, Ini, Library, Shp, ShpAnchor, SpritePose, TypeKind, VoxelPass,
     blit_frame_indices, facing8_to_rad, flag_no, flag_yes, load_vxl_vehicle_kit,
-    rasterize_voxel_parts, sequence_frame, shp_sprite_offset, vehicle_shp_facing,
+    rasterize_voxel_parts, sequence_frame, shp_sprite_offset,
     voxel_display_yaw, yaw32_to_rad,
 };
 use std::fmt::Write as _;
@@ -196,7 +196,7 @@ impl Art {
                 let pass = if shadow {
                     VoxelPass::GroundProjection((*shadow_index)?)
                 } else {
-                    VoxelPass::Airframe
+                    VoxelPass::Airframe(pose.incline)
                 };
                 let temporary = if kit.borrow().is_none() {
                     let loaded = load_vxl_vehicle_kit(lib, stem)?;
@@ -213,9 +213,10 @@ impl Art {
                 } else {
                     model.animation_frame(tick as usize)
                 };
+                // Preserve the flight controller's continuous heading. A slow
+                // airframe can traverse several visits within one ground bin.
                 let body = pose
                     .chassis_yaw32
-                    .map(voxel_display_yaw)
                     .map(yaw32_to_rad)
                     .unwrap_or_else(|| facing8_to_rad(pose.facing));
                 let turret = (!shadow && model.parts.len() > 1)
@@ -229,6 +230,9 @@ impl Art {
                     body.to_bits(),
                     turret.unwrap_or(body).to_bits()
                 );
+                if !shadow && pose.incline.rocking() {
+                    let _ = write!(self.key_buf, "|pitch{}", pose.incline.key());
+                }
                 if !self.cache.contains_key(&self.key_buf) {
                     let plane = rasterize_voxel_parts(
                         &model.parts,
@@ -274,16 +278,8 @@ impl Art {
                     ShpAnchor::Infantry,
                 )
             }
-            TypeKind::VehicleShp {
-                shp,
-                shadow_start,
-                start,
-                frames,
-                facings,
-            } => {
-                let row = vehicle_shp_facing(pose.facing, *facings);
-                let length = (*frames).max(1);
-                let frame = start + row * length + tick as usize % length;
+            TypeKind::VehicleShp { shp, shadow_start, sheet } => {
+                let frame = sheet.frame(pose.facing, true, tick, None);
                 let _ = write!(self.key_buf, "|{frame}");
                 self.flight_sheet_part(
                     lib,

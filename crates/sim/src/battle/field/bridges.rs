@@ -778,6 +778,59 @@ impl Battle {
         self.field.bridges.falls = falls;
     }
 
+    // Only low bridges have permanent approach overlays. On a high
+    // crossing the banks are terrain outside the authored span.
+    fn sabotage_span(&self, x: i32, y: i32) -> Option<BridgeSpec> {
+        if !self.bridge_damage_enabled() {
+            return None;
+        }
+        let spans = &self.field.bridges;
+        let spec = spans.closest_spec(x, y, self.terrain_grid())?;
+        let intact = spans.gaps(spec).next().is_none();
+        let extent = spec.end_x.abs_diff(spec.start_x).max(spec.end_y.abs_diff(spec.start_y));
+        (intact && (spec.high || extent > 1)).then_some(spec)
+    }
+
+    pub(in crate::battle) fn can_sabotage_span(&self, x: i32, y: i32) -> bool {
+        self.sabotage_span(x, y).is_some()
+    }
+
+    pub(in crate::battle) fn sabotage_bridge(&mut self, x: i32, y: i32) {
+        let Some(span) = self.sabotage_span(x, y) else { return };
+        let bridges = &mut self.field.bridges;
+        let mut fallen = Vec::new();
+        for (x, y) in span.anchors() {
+            if !span.high && ((x, y) == (span.start_x, span.start_y)
+                || (x, y) == (span.end_x, span.end_y)) {
+                continue;
+            }
+            let Some(i) = bridges.piece_at(x.into(), y.into()) else { continue };
+            let piece = bridges.pieces[i];
+            // Same geometry drives the loss of support and the explosion
+            // front. The retaining edge has no actual roadway above it.
+            for (cx, cy, roadway) in piece.cross_section() {
+                fallen.push((cx as i16, cy as i16));
+                if roadway {
+                    self.combat_visuals.push(crate::battle::CombatVisual {
+                        tick: self.tick,
+                        target: 0,
+                        x: cx,
+                        y: cy,
+                        deck: if span.high { HIGH_DECK_LEVELS } else { 0 },
+                        side: crate::battle::SIDE_NEUTRAL,
+                        footprint: (1, 1),
+                        kind: crate::battle::CombatVisualKind::BridgeBlast,
+                    });
+                }
+            }
+            bridges.pieces[i].hp = 0;
+            bridges.unlink(i);
+        }
+        // All occupants see one topology change. Never re-scan the unit list
+        // or flush navigation caches once per individual section.
+        self.bridge_sync_collapsed_tiles(&fallen);
+    }
+
     fn repairable_span(&self, x: i32, y: i32) -> Option<BridgeSpec> {
         let bridges = &self.field.bridges;
         let spec = bridges.closest_spec(x,y,self.terrain_grid())?;
@@ -1082,6 +1135,20 @@ mod tests {
             b.field_seed_bridges(&[(3,3,94,1), (4,3,74,1), (5,3,92,1)], 1500);
         }
         b
+    }
+
+    #[test]
+    fn low_span_sabotage_leaves_both_ramps_and_can_only_fire_once() {
+        let mut b = crossing(false);
+        b.configure_bridge_damage(true, 1500);
+        assert!(b.can_sabotage_span(1, 3));
+        b.sabotage_bridge(1, 3);
+        assert!(!b.can_sabotage_span(1, 3));
+        assert!(b.field_bridge_overlay(3, 3).unwrap().2);
+        assert!(!b.field_bridge_overlay(4, 3).unwrap().2);
+        assert!(b.field_bridge_overlay(5, 3).unwrap().2);
+        assert_eq!(b.field_repair_bridge(1, 3, 1500), 1);
+        assert!(b.can_sabotage_span(1, 3));
     }
 
     #[test]

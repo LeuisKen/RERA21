@@ -20,6 +20,8 @@ pub(super) struct Sheet {
     tid: String,
     standing: Option<Strip>,
     cheer: Option<Strip>,
+    shovel: Option<Strip>,
+    carry: Option<Strip>,
     secondary: Option<Strip>,
     braced: Option<Strip>,
     wet: Option<Strip>,
@@ -59,6 +61,8 @@ impl Sheet {
             tid: tid.to_owned(),
             standing: read("FireUp"),
             cheer: read("Cheer"),
+            shovel: read("Shovel"),
+            carry: read("Carry"),
             secondary: read("SecondaryFire"),
             braced: read("DeployedFire").or_else(|| read("DeployFire")),
             wet: read("WetAttack"),
@@ -224,6 +228,20 @@ impl Art {
         }
     }
 
+    pub(crate) fn worker_frame(
+        &mut self, lib: &Library, tid: &str, facing: u8, walk: u32, (carrying, age): (bool, u32),
+    ) -> Option<usize> {
+        let sheet = self.infantry_fire_sheet(lib, tid)?;
+        let (strip, phase) = if carrying {
+            (sheet.carry?, walk.saturating_sub(1))
+        } else {
+            (sheet.shovel?, age / TICKS_PER_FRAME)
+        };
+        let seq = strip.seq;
+        let face = strip.locked.map(shp_facing_to_map).unwrap_or(facing);
+        Some(sequence_frame(seq.start, seq.frames, seq.facing_mult, face, phase as usize % seq.frames, 0))
+    }
+
     pub(crate) fn infantry_cheer_frame(
         &mut self,lib:&Library,tid:&str,facing:u8,age:u32
     )->Option<usize>{
@@ -307,7 +325,7 @@ impl Art {
                 return self.cached_pose(lib, tid, pose, Some(body));
             }
         }
-        self.sprite_pose(lib, tid, pose)
+        self.sprite_pose_at(lib, tid, pose, Some((id, now)))
     }
 }
 

@@ -155,7 +155,7 @@ impl Battle {
         }
         if let Some((slot, _)) = self.ground_weapon(ui, x, y)
             && self.turret_slot_ready(ui, slot)
-            && self.body_facing_cell(ui, x, y)
+            && (self.agents[ui].ballistics[usize::from(slot)].omni_fire || self.body_facing_cell(ui, x, y))
         {
             self.collect_shot(ui, 0, x, y);
         }

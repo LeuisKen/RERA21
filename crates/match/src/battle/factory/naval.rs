@@ -80,9 +80,6 @@ pub(super) fn shipyard_anchor(
     rallies: Option<&super::RallyBook>,
 ) -> Option<(i32, i32, u32)> {
     find_preferred_anchor(b, meta, rules, primary.get(P_SHIP), is_shipyard, |u, tid, _| {
-        if b.buildup(u.id).is_some() {
-            return None;
-        }
         let (w, h) = live_foundation(b, u.id, Some(tid));
         b.shipyard_exit(u.x, u.y, w, h, rallies.and_then(|book| book.assigned(u.id)))
     })
@@ -156,7 +153,9 @@ fn find_preferred_anchor(
         let Some(techno) = rules.get(tid) else {
             continue;
         };
-        if !ok(techno) {
+        // A foundation grants its production queue immediately, but
+        // delivery still needs a completed exit.
+        if !ok(techno) || b.buildup(unit.id).is_some() {
             continue;
         }
         let Some((ex, ey)) = exit_at(unit, tid, techno) else {
@@ -228,6 +227,7 @@ mod tests {
             locomotor: None,
             speed_class: None,
             jumpjet: None,
+            lift_motion: [0; 7],
             drive_acceleration: None,
             marquee: Some(true),
             selectable_combatant: true,
@@ -296,6 +296,7 @@ mod tests {
             locomotor: None,
             speed_class: None,
             jumpjet: None,
+            lift_motion: [0; 7],
             drive_acceleration: None,
             marquee: Some(true),
             selectable_combatant: true,

@@ -135,6 +135,8 @@ pub struct AbilityProfile {
     pub elite_occupy_weapon: String,
     /// Primary weapon section name (crew-swap fallback).
     pub primary_weapon: String,
+    /// Active area weapons use their own slot. Radiation has a persistent deploy state.
+    pub area_deploy: Option<u8>,
     /// Secondary weapon section name (FireInTransport rider flags).
     pub secondary_weapon: String,
     pub radar_invisible: bool,
@@ -249,6 +251,7 @@ pub struct AbilityProfile {
     pub enslaves: String,
     pub slaves_number: u8,
     pub slave_regen_rate: u16,
+    pub slave_reload_rate: u16,
     pub harvest_rate: u16,
 }
 
@@ -333,6 +336,7 @@ impl Default for AbilityProfile {
             occupy_weapon: String::new(),
             elite_occupy_weapon: String::new(),
             primary_weapon: String::new(),
+            area_deploy: None,
             secondary_weapon: String::new(),
             radar_invisible: false,
             organic: false,
@@ -434,6 +438,7 @@ impl Default for AbilityProfile {
             enslaves: String::new(),
             slaves_number: 0,
             slave_regen_rate: 0,
+            slave_reload_rate: 0,
             harvest_rate: 0,
         }
     }
@@ -540,6 +545,17 @@ fn parse_abilities(lookup: &SectionIndex<'_>, techno: &Techno) -> AbilityProfile
                 .trim(),
         ),
         primary_weapon: clamp_name(lookup.value(section, "Primary").unwrap_or("").trim()),
+        area_deploy: if parse_bool(lookup.value(section, "Deployer").unwrap_or(""), false)
+            && parse_bool(lookup.value(section, "DeployFire").unwrap_or(""), false)
+        {
+            let requested = lookup.value(section, "DeployFireWeapon").and_then(parse_i32_floor);
+            ["Primary", "Secondary"].iter().enumerate().find_map(|(slot, key)| {
+                let weapon = lookup.value(section, key)?.trim();
+                (requested.is_none_or(|n| n == slot as i32)
+                    && super::weapon_has_area_fire(lookup, weapon)
+                    && super::parse_rad_hit(lookup, weapon).is_none()).then_some(slot as u8)
+            })
+        } else { None },
         secondary_weapon: clamp_name(lookup.value(section, "Secondary").unwrap_or("").trim()),
         radar_invisible: parse_bool(lookup.value(section, "RadarInvisible").unwrap_or(""), false),
         organic: kind == 0 || parse_bool(lookup.value(section, "Organic").unwrap_or(""), false),
@@ -719,6 +735,8 @@ fn parse_abilities(lookup: &SectionIndex<'_>, techno: &Techno) -> AbilityProfile
         slaves_number: parse_u16_clamped(lookup.value(section, "SlavesNumber").unwrap_or(""))
             .unwrap_or(0)
             .min(u16::from(u8::MAX)) as u8,
+        slave_reload_rate: parse_u16_clamped(lookup.value(section, "SlaveReloadRate").unwrap_or(""))
+            .unwrap_or(0),
         slave_regen_rate: parse_u16_clamped(lookup.value(section, "SlaveRegenRate").unwrap_or(""))
             .unwrap_or(0),
         harvest_rate: parse_u16_clamped(lookup.value(section, "HarvestRate").unwrap_or(""))

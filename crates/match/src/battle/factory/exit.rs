@@ -148,7 +148,14 @@ pub(super) fn spawn_via_war_factory(
                 kind: KIND_VEHICLE,
             };
             let admitted = if vertical {
-                let destination = rallies.assigned(id).unwrap_or((cand.end_x + 1, fy));
+                let destination = rallies.assigned(id).unwrap_or_else(|| {
+                    let edge = if product.jumpjet.is_some_and(|profile| profile.balloon_hover) {
+                        cand.far_y
+                    } else {
+                        fy
+                    };
+                    (cand.end_x + 1, edge)
+                });
                 b.spawn_factory_aircraft(unit, id, cand.delay, lane.unload_rate, destination)
             } else {
                 b.spawn_factory_vehicle(unit, product.mobility, id, cand.end_x, cand.delay, None)
@@ -185,6 +192,7 @@ struct Candidate {
     start_x: i32,
     start_y: i32,
     end_x: i32,
+    far_y: i32,
     delay: u32,
 }
 
@@ -231,6 +239,7 @@ fn candidate_from(
         start_x,
         start_y,
         end_x,
+        far_y: fy.checked_add(h - 1)?,
         delay: lane.delay,
     })
 }

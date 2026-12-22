@@ -52,6 +52,7 @@ pub(super) struct Status {
     delay_kills: Vec<DelayKill>,
     drains: Vec<DrainLink>,
     magnets: Vec<MagnetLink>,
+    lift_bindings: Vec<LiftBinding>,
     poison: Vec<Poison>,
     /// Units that refuse psychedelic / temporal / poison when set.
     immunities: Vec<Immunity>,
@@ -74,6 +75,7 @@ struct Berserk {
 
 #[derive(Clone, Copy)]
 struct Parasite {
+    attached: u32,
     host: u32,
     parasite: u32,
     damage: u16,
@@ -129,9 +131,35 @@ struct DrainLink {
 struct MagnetLink {
     attacker: u32,
     victim: u32,
-    /// 0 = climbing / held, 1 = dropping.
-    phase: u8,
-    strength: i32,
+    attached: u32,
+    landing: (i32, i32),
+    dropping: bool,
+    restore_mobility: u8,
+    speed: u32,
+    samples: [(i16, i16); 2],
+}
+
+#[derive(Clone, Copy)]
+struct LiftMotion {
+    cruise: u32,
+    climb: u32,
+    speed: u32,
+    acceleration: u32,
+    crash: u32,
+    deviation: u32,
+    frequency: u32,
+}
+
+impl Default for LiftMotion {
+    fn default() -> Self {
+        Self { cruise: 500, climb: 5, speed: 14, acceleration: 2, crash: 5, deviation: 40, frequency: 150 }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct LiftBinding {
+    id: u32,
+    motion: LiftMotion,
 }
 
 #[derive(Clone, Copy)]
@@ -157,6 +185,8 @@ struct UnitProfile {
     strength: i32,
     parasiteable: bool,
     drainable: bool,
+    refinery: bool,
+    generator: bool,
     warpable: bool,
     bombable: bool,
     organic: bool,
@@ -170,6 +200,8 @@ impl Default for UnitProfile {
             strength: 0,
             parasiteable: true,
             drainable: false,
+            refinery: false,
+            generator: false,
             warpable: true,
             bombable: true,
             organic: false,
@@ -234,6 +266,8 @@ impl Battle {
                 strength,
                 parasiteable,
                 drainable,
+                refinery: false,
+                generator: false,
                 warpable,
                 bombable,
                 organic,
@@ -268,6 +302,13 @@ impl Battle {
         entries
             .binary_search_by_key(&id, |e| e.id)
             .is_ok_and(|i| entries[i].ticks_left > 0)
+    }
+
+    /// Grapple animations are attached to the hull, never to the hidden attacker.
+    pub fn grapple_age(&self, host: u32) -> Option<u32> {
+        let links = &self.control.status.parasites;
+        let link = links.get(links.binary_search_by_key(&host, |e| e.host).ok()?)?;
+        (link.paralyzes && link.parasite != 0).then(|| self.tick.saturating_sub(link.attached))
     }
 
     pub fn is_infested(&self, id: u32) -> bool {
@@ -317,12 +358,97 @@ impl Battle {
             .map(|i| self.control.status.ivan[i].until)
     }
 
+    pub fn configure_drain_target(&mut self, id: u32, refinery: bool, generator: bool) {
+        let profiles = &mut self.control.status.profiles;
+        if let Ok(i) = profiles.binary_search_by_key(&id, |row| row.id) {
+            profiles[i].refinery = refinery;
+            profiles[i].generator = generator;
+        }
+    }
+
+    /// Only an energized field carries a beam. Falling objects no longer have a source.
+    pub fn magnetic_links(&self) -> impl Iterator<Item = (u32, u32, u8, [u8; 3], u32)> + '_ {
+        self.control.status.magnets.iter().filter_map(|row| {
+            if row.dropping { return None; }
+            let source = self.index_of(row.attacker)?;
+            let (slot, color) = self.agents[source].ballistics.iter().enumerate()
+                .find_map(|(slot, gun)| Some((slot as u8, gun.beam?)))?;
+            Some((row.attacker, row.victim, slot, color, self.tick.saturating_sub(row.attached)))
+        })
+    }
+
+    /// Cell-targeted vertical weapons stop at the outer edge of their
+    /// reach. Flying into the foundation instead adds the roof height and
+    /// moves both the craft and the source of the attached effect.
+    pub(in crate::battle) fn drain_station(&self, ai: usize, ti: usize, slot: u8) -> Option<(i32, i32)> {
+        if self.agents[ai].mobility != MOBILITY_FLY || self.units[ti].kind != KIND_BASE
+            || !self.is_drain_weapon(self.units[ai].id, slot) || !self.drainable_target(ti) {
+            return None;
+        }
+        let unit = self.units[ti];
+        let agent = &self.agents[ai];
+        if agent.ballistics[usize::from(slot)].cell_rangefinding
+            && let Some(spec) = agent.spec.as_ref()
+        {
+            let range = if slot == 0 { spec.range_256 } else { spec.secondary.as_ref()?.range_256 };
+            // The upper corner of the foundation projects to the roof.
+            // Resolve the diagonal offset in weapon units, before rounding
+            // to the grid, so shorter-ranged drains can still target the cell.
+            let squared = i64::from(range.max(0)).pow(2);
+            let offset = (squared / 2).isqrt() as i32 / 256;
+            let offset = offset.min(unit.x).min(unit.y);
+            return Some((unit.x - offset, unit.y - offset));
+        }
+        let (w, h) = self.structure_size(unit.id).unwrap_or((1, 1));
+        Some((unit.x + w / 2, unit.y + h / 2))
+    }
+
+    pub fn drain_links(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
+        self.control.status.drains.iter().filter(|d| !d.stopping).map(|d| (d.attacker, d.victim))
+    }
+
+    pub fn grid_drained(&self, side: u8) -> bool {
+        self.control.status.drains.iter().any(|d| !d.stopping
+            && profile_of(&self.control.status.profiles, d.victim).is_some_and(|p| p.generator)
+            && self.index_of(d.victim).is_some_and(|i| self.units[i].hp > 0 && self.units[i].side == side))
+    }
+
+    pub(in crate::battle) fn drainable_target(&self, ti: usize) -> bool {
+        let u = self.units[ti];
+        u.kind == KIND_BASE && profile_of(&self.control.status.profiles, u.id).is_some_and(|p| p.drainable)
+    }
+
     pub fn is_draining(&self, attacker: u32) -> bool {
         self.control.status.drains.iter().any(|e| e.attacker == attacker)
     }
 
     pub fn is_drain_victim(&self, id: u32) -> bool {
         self.control.status.drains.iter().any(|e| e.victim == id)
+    }
+
+    pub fn configure_magnetic_motion(&mut self, id: u32, controls: [u32; 7]) {
+        let [cruise, climb, speed, acceleration, crash, deviation, frequency] = controls;
+        let motion = LiftMotion {
+            cruise, climb: climb.max(1), speed: speed.max(1), acceleration: acceleration.max(1),
+            crash, deviation, frequency,
+        };
+        let rows = &mut self.control.status.lift_bindings;
+        match rows.binary_search_by_key(&id, |r| r.id) {
+            Ok(i) => rows[i].motion = motion,
+            Err(i) => rows.insert(i, LiftBinding { id, motion }),
+        }
+    }
+
+    pub(in crate::battle) fn carried_by_magnet(&self, id: u32) -> bool {
+        self.control.status.magnets.iter().any(|m| m.victim == id)
+    }
+
+    pub(in crate::battle) fn magnet_samples(&self, id: u32) -> Option<[(i16, i16); 2]> {
+        self.control.status.magnets.iter().find(|m| m.victim == id).map(|m| m.samples)
+    }
+
+    pub(in crate::battle) fn holding_magnet(&self, id: u32, victim: u32) -> bool {
+        self.control.status.magnets.iter().any(|m| m.attacker == id && m.victim == victim && !m.dropping)
     }
 
     pub fn is_magnet_lifted(&self, id: u32) -> bool {
@@ -342,7 +468,7 @@ impl Battle {
         }
     }
 
-    pub(super) fn status_immune_psionics(&self, id: u32) -> bool {
+    pub(in crate::battle) fn status_immune_psionics(&self, id: u32) -> bool {
         self.control.status
             .immunities
             .iter()
@@ -357,7 +483,7 @@ impl Battle {
     }
 
     /// Start / refresh berserk. Duration is warhead damage points (baseline).
-    pub(super) fn status_berserk_start(&mut self, ti: usize, duration: u32) -> bool {
+    pub(in crate::battle) fn status_berserk_start(&mut self, ti: usize, duration: u32) -> bool {
         if ti >= self.units.len() || duration == 0 {
             return false;
         }
@@ -394,6 +520,7 @@ impl Battle {
                 self.control.status.parasites.insert(
                     i,
                     Parasite {
+                        attached: self.tick,
                         host,
                         parasite: 0,
                         damage: 0,
@@ -442,6 +569,7 @@ impl Battle {
         match self.control.status.parasites.binary_search_by_key(&host, |e| e.host) {
             Ok(i) => {
                 self.control.status.parasites[i] = Parasite {
+                    attached: self.tick,
                     host,
                     parasite,
                     damage,
@@ -457,6 +585,7 @@ impl Battle {
                 self.control.status.parasites.insert(
                     i,
                     Parasite {
+                        attached: self.tick,
                         host,
                         parasite,
                         damage,
@@ -591,15 +720,22 @@ impl Battle {
         if strength <= size {
             return false;
         }
-        // One target per magnetron.
-        self.control.status.magnets.retain(|m| m.attacker != attacker);
-        clear_orders_at(self, ti);
-        self.agents[ti].mobility = MOBILITY_FLY;
+        // A sustained pull takes the vehicle across the emitter, then
+        // deposits it in the neighboring cell on the far side.
+        let source = self.units[ai];
+        let target = self.units[ti];
+        let dx = source.x - target.x;
+        let dy = source.y - target.y;
+        let major = dx.abs().max(dy.abs()).max(1);
+        let axis = |d: i32| if d.abs() * 2 >= major { d.signum() } else { 0 };
+        let landing = (source.x + axis(dx), source.y + axis(dy));
+        let restore_mobility = self.agents[ti].mobility;
+        if !self.set_mobility(victim, MOBILITY_FLY) {
+            return false;
+        }
+        self.interrupt_move(victim);
         self.control.status.magnets.push(MagnetLink {
-            attacker,
-            victim,
-            phase: 0,
-            strength,
+            attacker, victim, restore_mobility, attached: self.tick, landing, dropping: false, speed: 0, samples: [(0, 0); 2],
         });
         true
     }
@@ -786,6 +922,9 @@ impl Battle {
                 return false;
             }
         }
+        if self.control.status.drains.iter().any(|d| !d.stopping && d.attacker == attacker && d.victim == victim) {
+            return true;
+        }
         // FreeAll: release outgoing MC held by the drain victim.
         if self.is_controlling(victim) {
             self.release_owner_links(victim);
@@ -845,9 +984,14 @@ impl Battle {
         self.control.status
             .drains
             .retain(|e| e.attacker != id && e.victim != id);
-        self.control.status
-            .magnets
-            .retain(|e| e.attacker != id && e.victim != id);
+        self.control.status.magnets.retain(|e| e.victim != id);
+        for row in &mut self.control.status.magnets {
+            if row.attacker == id { row.attacker = 0; }
+        }
+        let slots = &mut self.control.status.lift_bindings;
+        if let Ok(i) = slots.binary_search_by_key(&id, |row| row.id) {
+            slots.remove(i);
+        }
         self.control.status.poison.retain(|e| e.id != id);
         if let Ok(i) = self.control.status.immunities.binary_search_by_key(&id, |e| e.id) {
             self.control.status.immunities.remove(i);
@@ -1004,7 +1148,7 @@ impl Battle {
             if self.units[pi].hp > 0 {
                 self.agents[pi].ignore_auto = false;
                 let (x, y) = (self.units[hi].x, self.units[hi].y);
-                // Try adjacent land cell; else stay and clear orders.
+                self.ensure_occupancy();
                 let mut placed = false;
                 for (dx, dy) in [
                     (1, 0),
@@ -1019,8 +1163,7 @@ impl Battle {
                     let nx = x + dx;
                     let ny = y + dy;
                     if self.in_bounds(nx, ny) {
-                        let cell = (ny as usize).saturating_mul(self.width as usize).saturating_add(nx as usize);
-                        if cell < self.blocked.len() && !self.blocked[cell] {
+                        if self.passable_for(nx, ny, row.parasite) {
                             self.units[pi].x = nx;
                             self.units[pi].y = ny;
                             placed = true;
@@ -1029,8 +1172,14 @@ impl Battle {
                     }
                 }
                 if !placed {
-                    clear_orders_at(self, pi);
+                    if let Some((nx, ny)) = self.nearest_open_toward(x, y, row.parasite) {
+                        self.units[pi].x = nx;
+                        self.units[pi].y = ny;
+                    } else {
+                        self.units[pi].hp = 0;
+                    }
                 }
+                self.occ_dirty = true;
             }
         }
     }
@@ -1350,7 +1499,14 @@ impl Battle {
                             self.units[ti].x,
                             self.units[ti].y,
                         );
-                        dist > row.range
+                        let station = self.drain_station(ai, ti, 1);
+                        if let Some(spot) = station {
+                            spot != (self.units[ai].x, self.units[ai].y)
+                                || !matches!(self.agents[ai].order,
+                                    Order::Attack { target } | Order::Guard { target } if target == row.victim)
+                        } else {
+                            dist > row.range
+                        }
                     }
                     _ => true,
                 };
@@ -1367,7 +1523,7 @@ impl Battle {
                 let ai = self.index_of(row.attacker).unwrap();
                 let ti = self.index_of(row.victim).unwrap();
                 let drainable = profile_of(&self.control.status.profiles, row.victim)
-                    .map(|p| p.drainable)
+                    .map(|p| p.drainable && p.refinery)
                     .unwrap_or(false);
                 if drainable {
                     let as_side = self.units[ai].side;
@@ -1386,88 +1542,129 @@ impl Battle {
     }
 
     fn tick_magnets(&mut self) {
-        if self.control.status.magnets.is_empty() {
-            return;
-        }
         let mut i = 0;
         while i < self.control.status.magnets.len() {
-            let row = self.control.status.magnets[i];
-            let Some(ai) = self.index_of(row.attacker) else {
-                self.magnet_drop_victim(row.victim);
+            let mut row = self.control.status.magnets[i];
+            let Some(vi) = self.index_of(row.victim).filter(|&vi| self.units[vi].hp > 0) else {
                 self.control.status.magnets.remove(i);
                 continue;
             };
-            let Some(vi) = self.index_of(row.victim) else {
-                self.control.status.magnets.remove(i);
-                continue;
-            };
-            if self.units[ai].hp <= 0 || self.units[vi].hp <= 0 {
-                if self.units[vi].hp > 0 {
-                    self.magnet_land(vi);
-                }
-                self.control.status.magnets.remove(i);
-                continue;
-            }
-            if row.phase == 0 {
-                // Pull one Chebyshev step toward attacker each tick.
-                let (ax, ay) = (self.units[ai].x, self.units[ai].y);
-                let (vx, vy) = (self.units[vi].x, self.units[vi].y);
-                let dx = (ax - vx).signum();
-                let dy = (ay - vy).signum();
-                if dx == 0 && dy == 0 {
-                    self.control.status.magnets[i].phase = 1;
-                } else {
-                    let nx = vx + dx;
-                    let ny = vy + dy;
-                    if self.in_bounds(nx, ny) {
-                        self.units[vi].x = nx;
-                        self.units[vi].y = ny;
-                    }
-                    if chebyshev(nx, ny, ax, ay) <= 1 {
-                        self.control.status.magnets[i].phase = 1;
-                    }
-                }
-                // Attacker must keep Attack/Guard on victim.
-                let aiming = matches!(
-                    self.agents[ai].order,
-                    Order::Attack { target } if target == row.victim
-                ) || matches!(
-                    self.agents[ai].order,
-                    Order::Guard { target } if target == row.victim
-                );
-                if !aiming {
-                    self.control.status.magnets[i].phase = 1;
+            let bindings = &self.control.status.lift_bindings;
+            let motion = bindings.binary_search_by_key(&row.victim, |slot| slot.id)
+                .map(|index| bindings[index].motion).unwrap_or_default();
+            row.samples[0] = row.samples[1];
+            if !row.dropping {
+                let source = self.index_of(row.attacker).filter(|&ai|
+                    self.units[ai].hp > 0 && matches!(self.agents[ai].order,
+                        Order::Attack { target } | Order::Guard { target } if target == row.victim));
+                if source.is_none_or(|_| self.pull_magnetic(vi, motion, &mut row)) {
+                    row.dropping = true;
+                    // The first free-fall step includes the ongoing descent.
+                    // Released vehicles accelerate by one lepton per tick,
+                    // independently of projectile gravity.
+                    row.speed = motion.crash.saturating_add(motion.climb);
                 }
             } else {
-                // Drop / land.
-                self.magnet_land(vi);
-                self.control.status.magnets.remove(i);
-                continue;
+                let h = &mut self.agents[vi].motion.air_height;
+                *h = h.saturating_sub(row.speed);
+                row.speed = row.speed.saturating_add(1);
+                if *h == 0 {
+                    self.control.status.magnets.remove(i);
+                    self.magnet_land(vi, row);
+                    continue;
+                }
             }
+            self.control.status.magnets[i] = row;
             i += 1;
         }
     }
 
-    fn magnet_drop_victim(&mut self, victim: u32) {
-        if let Some(vi) = self.index_of(victim) {
-            if self.units[vi].hp > 0 {
-                self.magnet_land(vi);
-            }
+    /// Horizontal acceleration starts after clearing half the cruising
+    /// altitude. Move in leptons and preserve offsets across cell boundaries.
+    fn pull_magnetic(&mut self, vi: usize, motion: LiftMotion, row: &mut MagnetLink) -> bool {
+        let v = self.units[vi];
+        let (ox, oy) = row.samples[1];
+        let dx = (row.landing.0 - v.x) * 256 - i32::from(ox);
+        let dy = (row.landing.1 - v.y) * 256 - i32::from(oy);
+        let distance = (i64::from(dx).pow(2) + i64::from(dy).pow(2)).isqrt();
+        if distance == 0 { return true; }
+        // Only slow down once the remaining straight-line run reaches
+        // stopping distance plus the half-cell approach to the anchor.
+        let braking = i64::from(motion.speed).saturating_pow(2)
+            / (2 * i64::from(motion.acceleration));
+        let approach = distance <= braking + 128;
+        let entered = self.index_of(row.attacker).is_some_and(|i| {
+            let src = self.units[i];
+            (src.x, src.y) == (v.x, v.y)
+        });
+        // Crossing the field source requires clearance above its body.
+        // Do not apply the cruise ceiling to the climb toward that obstacle.
+        let clearance = if entered { crate::battle::LEVEL_HEIGHT / 2 } else if
+            distance <= 2 * 256 + 128 && !approach { crate::battle::LEVEL_HEIGHT } else { 0 };
+        let elapsed = self.tick.saturating_sub(row.attached);
+        let period = u64::from(crate::time::BASE_TICKS_PER_SECOND) * 1000;
+        let phase = (u64::from(elapsed) * u64::from(motion.frequency)) % period;
+        let (wave, _) = crate::battle::projectiles::phase_wave((phase * 8192 / period) as usize);
+        let wobble = wave * i64::from(motion.deviation) / crate::battle::projectiles::WAVE_SCALE;
+        let target = if approach { motion.cruise - motion.cruise / 4 } else {
+            (i64::from(motion.cruise) + i64::from(clearance) + wobble)
+                .clamp(i64::from(motion.cruise / 2), i64::from(u32::MAX)) as u32
+        };
+        let h = &mut self.agents[vi].motion.air_height;
+        *h = if *h < target {
+            h.saturating_add(motion.climb).min(target)
+        } else {
+            h.saturating_sub(motion.climb).max(target)
+        };
+        if *h <= motion.cruise / 2 && row.speed == 0 { return false; }
+        if approach {
+            let half = motion.speed.div_ceil(2);
+            row.speed = if row.speed > half {
+                row.speed.saturating_sub(motion.acceleration.saturating_mul(3).div_ceil(2)).max(1)
+            } else { half };
+        } else {
+            row.speed = row.speed.saturating_add(motion.acceleration).min(motion.speed);
         }
+        let pace = if distance <= i64::from(motion.speed) * 2 {
+            distance
+        } else {
+            i64::from(row.speed).min(distance)
+        };
+        let step = |d: i32| ((i64::from(d.abs()) * pace + distance / 2) / distance) as i32 * d.signum();
+        let x = i32::from(ox) + step(dx);
+        let y = i32::from(oy) + step(dy);
+        let (cx, cy) = ((x + 128).div_euclid(256), (y + 128).div_euclid(256));
+        if (cx, cy) != (0, 0) {
+            let Some(next) = self.cell_index(v.x + cx, v.y + cy) else { return true };
+            if self.layer_mark(next, MOBILITY_FLY) != 0 {
+                return true;
+            }
+            self.occ_clear_unit_cells(vi);
+            self.set_layer_mark(next, MOBILITY_FLY, vi as u32 + 1);
+            self.units[vi].x += cx;
+            self.units[vi].y += cy;
+            self.invalidate_targeting_index();
+        }
+        row.samples = [
+            ((i32::from(ox) - cx * 256) as i16, (i32::from(oy) - cy * 256) as i16),
+            ((x - cx * 256) as i16, (y - cy * 256) as i16),
+        ];
+        pace >= distance
     }
 
-    fn magnet_land(&mut self, vi: usize) {
-        self.agents[vi].mobility = MOBILITY_LAND;
+    fn magnet_land(&mut self, vi: usize, row: MagnetLink) {
         clear_orders_at(self, vi);
         // Crush infantry on the landing cell.
         let (x, y) = (self.units[vi].x, self.units[vi].y);
         self.control.status.crush_scratch.clear();
-        for (ui, u) in self.units.iter().enumerate() {
-            if ui == vi || u.hp <= 0 {
-                continue;
-            }
-            if u.x == x && u.y == y && u.kind == KIND_INFANTRY {
-                self.control.status.crush_scratch.push(u.id);
+        if self.cell_index(x, y).is_some_and(|c| {
+            self.mark_is_living_infantry(self.layer_mark(c, MOBILITY_LAND))
+        }) {
+            for (ui, u) in self.units.iter().enumerate() {
+                if ui != vi && u.hp > 0 && u.x == x && u.y == y && u.kind == KIND_INFANTRY
+                    && self.agents[ui].mobility != MOBILITY_FLY {
+                    self.control.status.crush_scratch.push(u.id);
+                }
             }
         }
         let attacker = self.units[vi].id;
@@ -1478,6 +1675,7 @@ impl Battle {
                 let before = self.units[ti].hp;
                 self.units[ti].hp = 0;
                 if before > 0 {
+                    self.occ_clear_unit_cells(ti);
                     self.push_combat_wound(id, attacker, seat, before);
                     self.abilities_on_damage(ti);
                     self.push_campaign_health_change_pre_clear(id, ti, before, 0, true);
@@ -1491,6 +1689,18 @@ impl Battle {
         }
         ids.clear();
         self.control.status.crush_scratch = ids;
+        let victim = self.units[vi];
+        if !self.set_mobility(victim.id, row.restore_mobility) {
+            self.occ_clear_unit_cells(vi);
+            self.units[vi].hp = 0;
+            let side = self.index_of(row.attacker).map_or(super::super::SIDE_NEUTRAL, |i| self.units[i].side);
+            self.push_combat_wound(victim.id, row.attacker, side, victim.hp);
+            self.push_campaign_health_change_pre_clear(victim.id, vi, victim.hp, 0, true);
+            self.record_campaign_event(super::super::CampaignEvent::Destroyed {
+                id: victim.id, attacker: row.attacker,
+            });
+            self.abilities_note_kill(row.attacker, victim.id, false);
+        }
     }
 
     fn tick_poison(&mut self) {
@@ -1551,7 +1761,7 @@ impl Battle {
         self.control.status.parasites.binary_search_by_key(&host, |e| e.host).is_ok()
     }
 
-    pub(super) fn status_sonic_hit(&mut self, ai: usize, ti: usize, damage: i32) -> bool {
+    pub(in crate::battle) fn status_sonic_hit(&mut self, ai: usize, ti: usize, damage: i32) -> bool {
         // Sonic ejects parasites from the target then optionally damages the parasite.
         let host = if ti < self.units.len() {
             self.units[ti].id
@@ -1647,6 +1857,57 @@ mod tests {
         assert_eq!(b.order_move(&ids, 62, 62, true), 181);
         assert_eq!(b.unit_order_depth(128), 0);
         assert_eq!(b.unit_order_depth(182), 1);
+    }
+
+    #[test]
+    fn magnetic_lift_moves_air_reservation_and_restores_original_drive() {
+        use crate::battle::MOBILITY_AMPHIBIOUS;
+        let mut b = Battle::new(
+            10, 4,
+            vec![u(1, SIDE_ENEMY, KIND_TANK, 1, 1), u(2, SIDE_PLAYER, KIND_TANK, 6, 1)],
+            open(10, 4),
+        );
+        assert!(b.set_mobility(2, MOBILITY_AMPHIBIOUS));
+        b.configure_magnetic_motion(2, [24, 8, 32, 8, 4, 0, 0]);
+        b.agents[0].order = Order::Attack { target: 2 };
+        assert!(b.status_magnetic_acquire(0, 1, 5000));
+        assert_eq!(b.order_move(&[2], 7, 1, false), 0);
+        for _ in 0..3 { b.tick_status(); }
+        assert_eq!(b.air_height(2), 24);
+        assert_eq!(b.units[1].x, 6);
+        for _ in 0..7 { b.tick_status(); }
+        assert_eq!(b.units[1].x, 5);
+        let dest = b.cell_index(5, 1).unwrap();
+        assert_eq!(b.layer_mark(dest, MOBILITY_FLY), 2);
+        assert_eq!(b.layer_mark(dest, MOBILITY_LAND), 0);
+        b.agents[0].order = Order::Idle;
+        for _ in 0..8 { b.tick_status(); }
+        assert_eq!(b.air_height(2), 0);
+        assert_eq!(b.agents[1].mobility, MOBILITY_AMPHIBIOUS);
+        assert_eq!(b.layer_mark(dest, MOBILITY_FLY), 0);
+        assert_eq!(b.layer_mark(dest, MOBILITY_LAND), 2);
+    }
+
+    #[test]
+    fn magnetic_pull_accelerates_while_climbing_and_crosses_the_emitter() {
+        let mut b = Battle::new(
+            10, 4,
+            vec![u(1, SIDE_PLAYER, KIND_TANK, 2, 1), u(2, SIDE_ENEMY, KIND_TANK, 6, 1)],
+            open(10, 4),
+        );
+        b.configure_magnetic_motion(2, [500, 5, 14, 2, 5, 40, 150]);
+        b.agents[0].order = Order::Attack { target: 2 };
+        assert!(b.status_magnetic_acquire(0, 1, 5000));
+        for _ in 0..50 { b.tick_status(); }
+        assert_eq!(b.air_height(2), 250);
+        assert_eq!(b.magnet_samples(2).unwrap()[1], (0, 0));
+        b.tick_status();
+        assert_eq!(b.air_height(2), 255);
+        assert_eq!(b.magnet_samples(2).unwrap()[1], (-2, 0));
+        for _ in 0..180 { b.tick_status(); }
+        assert_eq!((b.units[1].x, b.units[1].y), (1, 1));
+        assert_eq!(b.air_height(2), 0);
+        assert!(!b.is_magnet_lifted(2));
     }
 
     #[test]

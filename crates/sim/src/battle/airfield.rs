@@ -404,7 +404,8 @@ impl Battle {
             .aircraft
             .get(&self.units[i].id)
             .is_none_or(|craft| {
-                craft.state.leg == Leg::Release
+                (craft.state.leg == Leg::Release ||
+                    (craft.state.leg == Leg::Airlift(AirliftStage::Inbound) && craft.rule.ammo != 0))
                     && craft.state.height != 0
                     && (craft.rule.ammo == 0 || craft.state.ammo > 0)
             })
@@ -419,6 +420,9 @@ impl Battle {
         };
         let f = &mut craft.state;
         f.ammo = f.ammo.saturating_sub(1);
+        if matches!(f.leg, Leg::Airlift(_)) {
+            return;
+        }
         // The maneuver waits the primary weapon's base interval. Random
         // rearm variation belongs to the next shot, not the flight path.
         f.leg = Leg::BreakAway {

@@ -40,6 +40,11 @@ impl Battle {
         &mut self, ai: usize, ti: usize,
     ) -> Option<Cell> {
         let t = self.units[ti];
+        if self.agents[ai].mobility == crate::battle::MOBILITY_FLY && t.kind == KIND_BASE
+            && let Some((slot, _)) = self.select_engage_weapon(ai, ti)
+            && let Some(station) = self.drain_station(ai, ti, slot) {
+            return Some(station);
+        }
         if !self.is_ground_drive(ai) || self.agents[ai].worker
             || self.agents[ai].spec.is_none() || self.air_target(ti)
             || self.agents[ti].mobility == crate::battle::MOBILITY_FLY || self.is_water_target(ti)

@@ -530,7 +530,8 @@ pub fn warhead_effects(profile: &WarheadProfile) -> WarheadEffects {
         mind_control: profile.mind_control,
         temporal: profile.temporal,
         parasite: profile.parasite,
-        psychedelic: profile.psychic_damage,
+        psychedelic: profile.psychedelic,
+        psychic_damage: profile.psychic_damage,
         poison: profile.poison,
         ivan_bomb: profile.ivan_bomb,
         bomb_disarm: profile.bomb_disarm,
@@ -549,6 +550,11 @@ pub fn warhead_effects(profile: &WarheadProfile) -> WarheadEffects {
 
 /// Bind primary / secondary warhead specials for one techno.
 pub fn bind_warheads(battle: &mut Battle, rules: &Rules, techno: &Techno, id: u32) {
+    if let Some(profile) = rules.abilities(techno.index) {
+        let drain = |name: &str| rules.weapon_flags(name).is_some_and(|f| f.drain_weapon);
+        battle.configure_drain_weapon(id, drain(&profile.primary_weapon), drain(&profile.secondary_weapon));
+        battle.configure_area_deploy(id, profile.area_deploy);
+    }
     if let Some(weapon) = techno.primary.as_ref() {
         if let Some(profile) = rules.warhead(&weapon.warhead) {
             let _ = battle.configure_warhead(id, 0, warhead_effects(profile));
@@ -621,6 +627,10 @@ pub fn bind_status(battle: &mut Battle, rules: &Rules, techno: &Techno, id: u32)
         profile.immune_to_poison,
     );
     battle.configure_bomb_sight(id, profile.bomb_sight);
+    battle.configure_drain_target(id, techno.refinery, techno.power > 0);
+    if techno.kind == rera21_sim::battle::KIND_TANK {
+        battle.configure_magnetic_motion(id, techno.lift_motion);
+    }
     // Radiation immunity is a field row, not status — bind beside status.
     let _ = battle.field_set_rad_immune(id, profile.immune_to_radiation);
 }

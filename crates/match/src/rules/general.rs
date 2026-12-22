@@ -671,6 +671,7 @@ pub struct General {
     pub base_units: Vec<String>,
     /// Ordered terrain ids. Duplicate entries deliberately weight the random draw.
     pub mirage_disguises: Vec<String>,
+    pub bridge_explosions: Vec<String>,
     pub infantry_blink_ticks: u16,
     pub attack_cursor_on_disguise: bool,
     pub harvesters_per_refinery: [u32; 3],
@@ -684,6 +685,7 @@ pub struct General {
     pub flight_level: u16,
     /// Height per ten percent increase to normal sight. Zero disables the bonus.
     pub leptons_per_sight_increase: u32,
+    /// Simulation ticks, converted once from fractional rule minutes.
     pub cloak_delay: u16,
     pub cloaking_stages: u16,
     /// Preserve fractional cell radii for movement, in 1/256 cell units.
@@ -756,6 +758,7 @@ impl Default for General {
             chrono: ChronoRules::default(),
             base_units: default_base_units(),
             mirage_disguises: Vec::new(),
+            bridge_explosions: Vec::new(),
             infantry_blink_ticks: 0,
             attack_cursor_on_disguise: false,
             harvesters_per_refinery: DEFAULT_HARVESTERS_PER_REFINERY,
@@ -882,6 +885,7 @@ impl General {
         g.chrono.min_delay = lookup.value("General", "ChronoMinimumDelay")
             .and_then(parse_u16_clamped).unwrap_or(g.chrono.min_delay);
         g.base_units = parse_base_units(lookup);
+        g.bridge_explosions = parse_list(lookup.value("General", "BridgeExplosions").unwrap_or(""));
         g.mirage_disguises = parse_list(lookup.value("General", "DefaultMirageDisguises").unwrap_or(""));
         g.infantry_blink_ticks = lookup.value("General", "InfantryBlinkDisguiseTime")
             .and_then(parse_u16_clamped).unwrap_or_default();
@@ -915,8 +919,7 @@ impl General {
             .and_then(super::parse_u32_clamped).unwrap_or(0);
         g.flight_level = parse_u16_clamped(lookup.value("General", "FlightLevel").unwrap_or(""))
             .unwrap_or(0);
-        g.cloak_delay =
-            parse_u16_clamped(lookup.value("General", "CloakDelay").unwrap_or("")).unwrap_or(0);
+        g.cloak_delay = super::cloak_delay_ticks(lookup);
         g.cloaking_stages = parse_u16_clamped(
             lookup
                 .value("General", "CloakingStages")

@@ -189,7 +189,7 @@ impl Flights {
         }
     }
 
-    fn edge(&self, b: &mut Battle, side: u8) -> (i32, i32) {
+    pub(super) fn edge(&self, b: &mut Battle, side: u8) -> (i32, i32) {
         let e = self.edges.get(&side).copied().unwrap_or_default();
         if let Some(map) = self.map {
             let (x, y) = map.edge_cell(b, e);

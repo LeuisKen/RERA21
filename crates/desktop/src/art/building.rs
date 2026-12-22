@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use rera21_assets::ini::Ini;
-use rera21_match::battle::PrismHead;
+use rera21_match::battle::{FacilityPose, PrismHead};
 
 use super::{
     Art, BUILDING_TOP_DY, CachedSprite, MAX_CANVAS, ShpAnchor, TYPE_CACHE_LIMIT, TheaterInfo,
@@ -296,7 +296,7 @@ impl Art {
         occupied: bool,
         mount: Option<(u32, u16, u32)>,
         head: Option<PrismHead>,
-        service: Option<(bool, u32)>,
+        facility: Option<FacilityPose<'_>>,
     ) -> Option<(&Image, i32, i32)> {
         let tid = type_id.trim();
         if tid.is_empty() {
@@ -311,8 +311,11 @@ impl Art {
             buildup.is_none()
                 && (!matches!(phase, PrismHead::Charging(_)) || plan.special.is_some())
         });
-        let arm = service.filter(|_| buildup.is_none())
-            .and_then(|phase| service_layer(&plan, phase, damaged));
+        let facility = facility.filter(|_| buildup.is_none());
+        let arm = match facility {
+            Some(FacilityPose::Repair(active, age)) => service_layer(&plan, (active, age), damaged),
+            _ => None,
+        };
         let clock = OverlayClock { tick, speed: self.animation_speed, head, servicing: arm.is_some() };
         let mut key = composite_key(tid, side, clock, buildup, damaged, delivery, occupied, &plan);
         owner.tag_building(&mut key);
@@ -320,7 +323,50 @@ impl Art {
             use std::fmt::Write;
             let _ = write!(key, "|{}:{frame}", layer.key);
         }
-        let special = arm.or_else(|| head.and_then(|phase| {
+        let mut berth = None;
+        let mut front = None;
+        match facility {
+            Some(FacilityPose::Berth { vehicle, hull, mount, elapsed }) => {
+                use std::fmt::Write;
+                // Two independent authored layers, one on each side of the hull.
+                let choose = |layer: &'_ OverlayLayer| {
+                    let mut timing = timing_of(overlay_variant(layer, damaged));
+                    timing.loop_count = 1;
+                    anim_frame(timing, elapsed)
+                };
+                let rear = plan.working.as_ref().map(choose);
+                let face = plan.special.as_ref().map(choose);
+                let _ = write!(key, "|berth:{vehicle}:{hull}:{mount:?}:{rear:?}:{face:?}");
+                berth = Some((vehicle, super::SpritePose {
+                    kind: super::KIND_VEHICLE,
+                    owner,
+                    facing: crate::motion::map_facing_from_yaw32(hull),
+                    frame: 0,
+                    turret_yaw32: mount.map(|p| p.0),
+                    turret_model: mount.map_or(0, |p| p.1),
+                    chassis_yaw32: Some(hull),
+                    incline: Default::default(),
+                    panicked: false,
+                    stance: None,
+                    idle: None,
+                }, rear));
+                front = plan.special.as_ref().zip(face).map(|(layer, frame)| {
+                    (layer, overlay_variant(layer, damaged), frame)
+                });
+            }
+            Some(FacilityPose::Recycle(elapsed)) => {
+                if let Some(layer) = plan.special.as_ref() {
+                    use std::fmt::Write;
+                    let v = overlay_variant(layer, damaged);
+                    if let Some(frame) = production_frame(timing_of(v), elapsed) {
+                        let _ = write!(key, "|recycle:{frame}");
+                        front = Some((layer, v, frame));
+                    }
+                }
+            }
+            _ => {}
+        }
+        let special = arm.or(front).or_else(|| head.and_then(|phase| {
             use std::fmt::Write;
             let PrismHead::Charging(elapsed) = phase else { return None };
             let layer = plan.special.as_ref()?;
@@ -346,7 +392,7 @@ impl Art {
         });
         if !self.cache.contains_key(&key) {
             let mut rendered = render_building(
-                self, lib, &plan, side, team, clock, buildup, damaged, delivery, occupied, turret, special,
+                self, lib, &plan, side, team, clock, buildup, damaged, delivery, occupied, turret, special, berth,
             )?;
             plan.depth.bake(&mut rendered, self.building_relief.as_ref(), buildup.is_some());
             self.insert_cache(key.clone(), rendered);
@@ -559,6 +605,7 @@ fn render_building(
     occupied: bool,
     turret: Option<(&TurretLayer, TurretPose)>,
     special: Option<(&OverlayLayer, &AnimVariant, usize)>,
+    berth: Option<(&str, super::SpritePose, Option<usize>)>,
 ) -> Option<CachedSprite> {
     // Buildup in progress: only buildup layer; missing art falls back to ready body.
     if let Some((elapsed, total)) = buildup {
@@ -665,6 +712,19 @@ fn render_building(
     // No IdleAnim slot: still draw production above body when delivering.
     if let Some(blit) = prod_pending {
         parts.insert(1.min(parts.len()), blit);
+    }
+    if let Some((vehicle, pose, rear)) = berth {
+        if let Some((layer, frame)) = plan.working.as_ref().zip(rear) {
+            let v = overlay_variant(layer, damaged);
+            if let Some(blit) = cached_layer_blit(
+                art, lib, &v.shp, frame, v.shadow_start, side, team, layer.x, layer.y, v.normal_light,
+            ) {
+                parts.push(blit);
+            }
+        }
+        if let Some((image, ox, oy)) = art.sprite_pose(lib, vehicle, pose) {
+            parts.push(LayerBlit { image: image.clone(), ox, oy: oy + BUILDING_TOP_DY, normal_light: false });
+        }
     }
     if let Some((layer, v, frame)) = special {
         if let Some(blit) = cached_layer_blit(
@@ -1247,13 +1307,14 @@ fn load_named_overlay_layer(
     key: &'static str,
 ) -> Option<OverlayLayer> {
     let name = clean_name(section_get(section, key))?;
-    let normal = load_anim_variant(lib, art_ini, theater, &name, false)?;
+    let intro = matches!(key, "SpecialAnim" | "SpecialAnimTwo");
+    let normal = load_anim_variant(lib, art_ini, theater, &name, intro)?;
     let damaged_name =
         clean_name(section_get(section, &format!("{key}Damaged"))).unwrap_or_default();
     let damaged = if damaged_name.is_empty() {
         None
     } else {
-        load_anim_variant(lib, art_ini, theater, &damaged_name, false)
+        load_anim_variant(lib, art_ini, theater, &damaged_name, intro)
     };
     Some(OverlayLayer {
         key,
@@ -1513,9 +1574,9 @@ fn load_anim_variant(
     art_ini: &Ini,
     theater: &TheaterInfo,
     active_name: &str,
-    default_shadow: bool,
+    include_intro: bool,
 ) -> Option<AnimVariant> {
-    let cfg = resolve_anim_art_config(art_ini, active_name, default_shadow);
+    let cfg = resolve_anim_art_config(art_ini, active_name, false);
     let shp = resolve_shp(lib, &cfg.image_stem, cfg.use_theater, theater)?;
     let bytes = lib.read(&shp).ok()?;
     let parsed = rera21_assets::shp::Shp::parse(&bytes).ok()?;
@@ -1530,7 +1591,13 @@ fn load_anim_variant(
     } else {
         frame_count
     };
-    let range = resolve_anim_frame_range(&cfg, body_count.max(1));
+    let mut range = resolve_anim_frame_range(&cfg, body_count.max(1));
+    // A deployment with a single-frame hold enters at Start, not LoopStart.
+    if include_intro && range.count == 1 && let Some(first) = cfg.start {
+        let start = (first.max(0) as usize).min(range.start);
+        range.count += range.start - start;
+        range.start = start;
+    }
     Some(AnimVariant {
         shp,
         shadow_start,
@@ -3793,6 +3860,7 @@ ActiveAnim=GLOW\n\
         Art {
             effects: Default::default(),
             infantry_fire: Default::default(),
+            vehicle_fire: Default::default(),
             recoil: Default::default(),
             vehicle_layers: Default::default(),
             deployments: Default::default(),

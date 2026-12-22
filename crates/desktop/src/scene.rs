@@ -22,7 +22,9 @@ use crate::fog::Fog;
 use crate::input::{Input, Mode};
 use crate::library::Library;
 use crate::motion::{Pose, air_lift};
-use crate::placement::{PlaceSpec, place_spec};
+use crate::placement::place_spec;
+#[cfg(test)]
+use crate::placement::PlaceSpec;
 use rera21_match::rules::within_build_reach as rects_within;
 use crate::terrain::{SURFACE_LAND, SURFACE_WATER, Terrain};
 
@@ -49,10 +51,10 @@ const WHITE: [u8; 4] = [255, 255, 255, 255];
 const MISSING_LABEL: [u8; 4] = [255, 80, 255, 255];
 #[cfg(test)]
 const TRACER: [u8; 4] = [255, 236, 160, 255];
-const PLACE_OK: [u8; 4] = [80, 220, 120, 200];
+const PLACE_OK: [u8; 4] = [0, 198, 0, 255];
 // Less opaque than the paid origin, so the span is clearly a preview.
 const WALL_LINK: [u8; 4] = [0, 200, 0, 128];
-const PLACE_BAD: [u8; 4] = [220, 70, 70, 200];
+const PLACE_BAD: [u8; 4] = [238, 0, 0, 255];
 
 /// Each successful step delivers a fresh batch. Input-only snapshots and
 /// repeated repaints must never enqueue the same effect a second time.
@@ -75,11 +77,15 @@ pub fn accept_effects(
         art.note_landings(lib, drops, *tick, snap.tick);
     }
     art.expire_infantry_fire(snap.tick, snap.units);
+    art.expire_vehicle_fire(snap.tick, snap.units);
     art.expire_recoil(snap.tick);
     for shot in snap.shots.iter().filter(|s| s.from != 0) {
         let source = unit_by_id(snap.units, shot.from);
         if let Some(unit) = source.filter(|u| u.kind == KIND_BASE && u.hp > 0) {
             art.note_recoil(lib, unit.id, unit_type_id_ref(unit), shot.tick);
+        }
+        if let Some(unit) = source.filter(|u| u.kind == KIND_VEHICLE && u.hp > 0) {
+            art.note_vehicle_fire(lib, unit, shot);
         }
         if let Some(unit) = source.filter(|u| u.kind == KIND_INFANTRY && u.hp > 0) {
             let braced = deployed.binary_search(&unit.id).is_ok();
@@ -181,6 +187,24 @@ pub fn draw(
         BattleResponse::State { cargo, .. } => cargo.as_deref().unwrap_or_default(),
         BattleResponse::Error { .. } => &[],
     };
+    // Both ends must have a visible pose. Use presentation time only for
+    // the line's red/orange pulse, never the synchronized random stream.
+    if let Some(session) = session {
+        for (from, to, age) in session.sonic_waves() {
+            let Some(source) = poses.iter().find(|p| p.id == from) else { continue };
+            let Some(target) = poses.iter().find(|p| p.id == to) else { continue };
+            sonic_ripple(c, (source.x, source.y), (target.x, target.y), i32::from(age));
+        }
+        for (from, to) in session.designated_targets() {
+            let Some(source) = poses.iter().find(|p| p.id == from) else { continue };
+            let Some(target) = poses.iter().find(|p| p.id == to) else { continue };
+            let shade = ((snap.tick.wrapping_mul(37) ^ from) & 63) as u8;
+            let (w,h) = session.structure_size(to).unwrap_or((1,1));
+            let end_x = target.x + (w-h)*15;
+            let end_y = target.y + (w+h-2)*15/2;
+            draw_line(c, source.x, source.y - 15, end_x, end_y, [255-shade,shade,0,255]);
+        }
+    }
     let markers = draw_units(
         c, lib, art, &snap, input, poses, drawn, session, land, cam, decor, &mut decks,
     );
@@ -191,6 +215,7 @@ pub fn draw(
     }
     art.paint_particles(c, land, cam, snap.tick);
     art.paint_rounds(c, land, cam, snap.tick);
+    art.paint_rockets(c, lib, land, cam, snap.tick);
     // The thrown pieces are obscured by the hull blast until they clear it.
     art.paint_debris(c, lib, cam);
     let placement = match &input.mode {
@@ -206,7 +231,7 @@ pub fn draw(
     // The line pass blends against the current impact and casualty pixels.
     beams::sync_and_draw(c, land, cam, &snap, art);
     if let Some(s) = session {
-        hazards::draw_charges(c, lib, art, &snap, poses, s);
+        hazards::draw_charges(c, lib, art, &snap, poses, s, &markers.selected);
     }
     art.paint_hidden(c, lib, snap.tick, &markers.order, &decor.cover);
     finish_world(c, fog, &markers, art, cargo, session);
@@ -523,6 +548,8 @@ fn draw_units<'a>(
             } else {
                 (1, 1)
             };
+            let designation = session.filter(|s| s.designated_targets().any(|(_,target)| target == unit.id))
+                .and_then(|_| art.designation_color());
             if let Some((img, ox, oy)) =
                 unit_sprite(lib, art, unit, pose, snap.tick, session, type_id)
             {
@@ -570,19 +597,29 @@ fn draw_units<'a>(
                 }
                 // Sprite already embeds soft shadow + real shape for SHP/VXL.
                 // Target-click flash lights body pixels only (shadows untouched).
-                let opacity = mask.map_or(255, |m| m.opacity);
+                let mut opacity = mask.map_or(255, |m| m.opacity);
+                if unit.kind == KIND_VEHICLE && let Some(s) = session {
+                    opacity = opacity.min(s.underwater_opacity(unit.id));
+                }
                 let opacity = if session.is_some_and(|s| s.in_chrono_transition(unit.id)) {
                     opacity.div_ceil(2)
                 } else {
                     opacity
                 };
-                let gain = light.body_in_shade(land, unit, pose.flash_q8, shade);
+                let mut gain = light.body_in_shade(land, unit, pose.flash_q8, shade);
+                gain.designation = designation;
                 if unit.kind == KIND_BASE {
                     let lift = i32::from(land.z_at(unit.x, unit.y)) * HALF_H;
                     walls.blit_structure(c, img, at, lift, gain, opacity);
                     walls.register(img, at, lift);
                 } else {
                     c.blit_faded(img, at.0, at.1, gain, opacity);
+                }
+                if unit.kind == KIND_VEHICLE
+                    && let Some(age) = session.and_then(|s| s.grapple_age(unit.id))
+                {
+                    let (facing, _) = unit_body_facing(session, unit, pose);
+                    art.paint_grapple(c, lib, unit.id, facing, (pose.x, pose.y), age);
                 }
                 if unit.kind == KIND_VEHICLE
                     && let Some(time) = session.and_then(|s| s.harvest_animation(unit.id))
@@ -1009,7 +1046,7 @@ fn unit_sprite<'a>(
             lib, type_id, owner, tick, buildup, damaged, delivery, pose.occupied,
             session.and_then(|s| s.turret_pose(unit.id)).map(|(yaw, age)| (unit.id, yaw, age)),
             session.and_then(|s| s.prism_head(unit.id)),
-            session.and_then(|s| s.service_arm(unit.id)),
+            session.and_then(|s| s.facility_pose(unit.id)),
         );
     }
     let windup = infantry_windup(lib, art, session, unit, pose.facing);
@@ -1050,12 +1087,18 @@ fn unit_sprite<'a>(
     } else {
         None
     };
-    let body_frame = windup.or_else(|| art.sentry_idle_frame(lib, type_id, facing, sentry?));
+    let work = if unit.kind == KIND_INFANTRY {
+        session.and_then(|s| s.worker_animation(unit.id))
+            .and_then(|action| art.worker_frame(lib, type_id, facing, pose.frame, action))
+    } else { None };
+    let body_frame = windup.or(work).or_else(|| art.sentry_idle_frame(lib, type_id, facing, sentry?));
     let unloading=unit.kind==KIND_VEHICLE && session.and_then(|s|s.miner_view(unit.id)).is_some_and(|v|v.unloading);
+    let empty = (unit.kind == KIND_VEHICLE && !unloading && session.is_some_and(|s| s.empty_launcher(unit.id)))
+        .then(|| art.empty_hull(lib, type_id)).flatten();
     let alternate=unloading.then(||art.unloading_class(lib,type_id)).flatten();
     art.sprite_for_unit(
         lib,
-        alternate.as_deref().unwrap_or(type_id),
+        alternate.as_deref().or(empty.as_deref()).unwrap_or(type_id),
         unit.id,
         tick,
         SpritePose {
@@ -1194,19 +1237,33 @@ fn draw_cursors(
         Mode::Place(type_id) => {
             let spec = place_spec(state, type_id);
             let (cx, cy) = spec.origin((cx, cy));
-            // Whole footprint is one verdict — never paint a mixed green/red ghost.
-            let ok = place_allowed(land, state, units, cx, cy, &spec, session)
-                && session.is_none_or(|s| !s.is_wall_type(type_id) || s.can_place_wall(cx, cy));
-            if ok && let Some(session) = session {
-                session.wall_preview(type_id, cx, cy, |x, y| {
-                    draw_iso_cell(c, land, cam, x, y, WALL_LINK, false);
-                });
-            }
-            let color = if ok { PLACE_OK } else { PLACE_BAD };
+            let catalog = catalog_slice(state);
+            let shroud = if session.is_none() { vision_shroud(state) } else { None };
+            let adjacent = match session {
+                Some(s) => s.placement_adjacent(cx, cy, spec.w, spec.h, spec.adjacent),
+                None => adjacent_to_own(units, catalog, None, cx, cy, spec.w, spec.h, spec.adjacent),
+            };
+            let wall = session.filter(|s| s.is_wall_type(type_id));
+            let mut all_clear = adjacent;
             for dy in 0..spec.h {
                 for dx in 0..spec.w {
-                    draw_iso_cell(c, land, cam, cx + dx, cy + dy, color, true);
+                    let (x, y) = (cx + dx, cy + dy);
+                    let clear = adjacent && match (wall, session) {
+                        (Some(s), _) => s.can_place_wall(x, y),
+                        (_, Some(s)) => s.placement_cell_clear(x, y, spec.water_bound),
+                        _ => place_terrain_ok(land, x, y, spec.water_bound)
+                            && shroud.as_ref().is_none_or(|v| v.is_explored(x, y))
+                            && !cell_occupied(units, catalog, None, x, y),
+                    };
+                    all_clear &= clear;
+                    let color = if clear { PLACE_OK } else { PLACE_BAD };
+                    draw_iso_cell(c, world_to_screen(cam, land.world(x, y)), color);
                 }
+            }
+            if all_clear && let Some(s) = wall {
+                s.wall_preview(type_id, cx, cy, |x, y| {
+                    draw_iso_cell(c, world_to_screen(cam, land.world(x, y)), WALL_LINK);
+                });
             }
         }
         _ => {}
@@ -1242,51 +1299,6 @@ fn draw_marquee(c: &mut Canvas, drag: Option<(i32, i32, i32, i32)>) {
         return;
     }
     c.outline(x0, y0, w, h, WHITE);
-}
-
-fn place_allowed(
-    land: &Terrain,
-    state: &BattleResponse,
-    units: &[UnitDto],
-    x: i32,
-    y: i32,
-    spec: &PlaceSpec,
-    session: Option<&BattleSession>,
-) -> bool {
-    let catalog = catalog_slice(state);
-    // Live session queries explored bits; decode response shroud only without one.
-    let shroud = if session.is_none() {
-        vision_shroud(state)
-    } else {
-        None
-    };
-    for dy in 0..spec.h {
-        for dx in 0..spec.w {
-            let cx = x + dx;
-            let cy = y + dy;
-            if !place_terrain_ok(land, cx, cy, spec.water_bound) {
-                return false;
-            }
-            if let Some(session) = session {
-                if !session.explored_cell(cx, cy) || session.wall_at(cx, cy) {
-                    return false;
-                }
-            } else if let Some(shroud) = shroud.as_ref() {
-                if !shroud.is_explored(cx, cy) {
-                    return false;
-                }
-            }
-            if cell_occupied(units, catalog, session, cx, cy) {
-                return false;
-            }
-        }
-    }
-    // Live session shares factory BaseNormal / ally-build adjacency; DTO fallback otherwise.
-    if let Some(session) = session {
-        session.placement_adjacent(x, y, spec.w, spec.h, spec.adjacent)
-    } else {
-        adjacent_to_own(units, catalog, None, x, y, spec.w, spec.h, spec.adjacent)
-    }
 }
 
 fn catalog_slice(state: &BattleResponse) -> &[Card] {
@@ -1440,40 +1452,21 @@ fn is_construction_yard(type_id: &str) -> bool {
     )
 }
 
-fn draw_iso_cell(
-    c: &mut Canvas,
-    land: &Terrain,
-    cam: (i32, i32),
-    rx: i32,
-    ry: i32,
-    color: [u8; 4],
-    outline: bool,
-) {
-    // Diamond tips via half-cell world projections (matches terrain HALF_W/HALF_H).
-    let top = cell_frac_to_screen(land, cam, rx as f64 - 0.5, ry as f64 - 0.5);
-    let right = cell_frac_to_screen(land, cam, rx as f64 + 0.5, ry as f64 - 0.5);
-    let bottom = cell_frac_to_screen(land, cam, rx as f64 + 0.5, ry as f64 + 0.5);
-    let left = cell_frac_to_screen(land, cam, rx as f64 - 0.5, ry as f64 + 0.5);
-    fill_quad(c, top, right, bottom, left, color);
-    if !outline {
-        return;
+/// A tile owns its altitude. Use one half-open span per scanline so that
+/// neighbouring tiles meet exactly, including translucent wall connections.
+fn draw_iso_cell(c: &mut Canvas, (cx, cy): (i32, i32), color: [u8; 4]) {
+    for dy in (1 - HALF_H)..HALF_H {
+        let y = cy - 1 + dy;
+        if !(0..VIEW_H).contains(&y) {
+            continue;
+        }
+        let radius = HALF_W - dy.abs() * (HALF_W / HALF_H);
+        let left = (cx - radius).max(0);
+        let right = (cx + radius).min(VIEW_W);
+        if left < right {
+            c.rect(left, y, right - left, 1, color);
+        }
     }
-    draw_line(c, top.0, top.1, right.0, right.1, solid(color));
-    draw_line(c, right.0, right.1, bottom.0, bottom.1, solid(color));
-    draw_line(c, bottom.0, bottom.1, left.0, left.1, solid(color));
-    draw_line(c, left.0, left.1, top.0, top.1, solid(color));
-}
-
-fn cell_frac_to_screen(land: &Terrain, cam: (i32, i32), x: f64, y: f64) -> (i32, i32) {
-    // Use the containing cell's height so diamond tips share one z plane.
-    let cx = x.floor() as i32;
-    let cy = y.floor() as i32;
-    let (_wx, wy) = land.world(cx, cy);
-    // wy = (cx + cy - z) * HALF_H  →  z = cx + cy - wy / HALF_H
-    let z = cx.saturating_add(cy).saturating_sub(wy / HALF_H);
-    let wx = ((x - y) * f64::from(HALF_W)).round() as i32;
-    let wy = ((x + y - f64::from(z)) * f64::from(HALF_H)).round() as i32;
-    world_to_screen(cam, (wx, wy))
 }
 
 fn world_to_screen(cam: (i32, i32), world: (i32, i32)) -> (i32, i32) {
@@ -1543,10 +1536,6 @@ fn note_missing(type_id: &str) {
     }
 }
 
-fn solid(c: [u8; 4]) -> [u8; 4] {
-    [c[0], c[1], c[2], 255]
-}
-
 fn draw_line(c: &mut Canvas, mut x0: i32, mut y0: i32, x1: i32, y1: i32, color: [u8; 4]) {
     let dx = (x1 - x0).abs();
     let sx = if x0 < x1 { 1 } else { -1 };
@@ -1568,50 +1557,6 @@ fn draw_line(c: &mut Canvas, mut x0: i32, mut y0: i32, x1: i32, y1: i32, color: 
             y0 += sy;
         }
     }
-}
-
-fn fill_quad(
-    c: &mut Canvas,
-    a: (i32, i32),
-    b: (i32, i32),
-    d: (i32, i32),
-    e: (i32, i32),
-    color: [u8; 4],
-) {
-    let min_x = a.0.min(b.0).min(d.0).min(e.0);
-    let max_x = a.0.max(b.0).max(d.0).max(e.0);
-    let min_y = a.1.min(b.1).min(d.1).min(e.1);
-    let max_y = a.1.max(b.1).max(d.1).max(e.1);
-    for y in min_y..=max_y {
-        for x in min_x..=max_x {
-            if point_in_quad(x, y, a, b, d, e) {
-                put_battlefield(c, x, y, color);
-            }
-        }
-    }
-}
-
-fn point_in_quad(
-    x: i32,
-    y: i32,
-    a: (i32, i32),
-    b: (i32, i32),
-    d: (i32, i32),
-    e: (i32, i32),
-) -> bool {
-    // Split diamond into two triangles.
-    point_in_tri(x, y, a, b, d) || point_in_tri(x, y, a, d, e)
-}
-
-fn point_in_tri(px: i32, py: i32, a: (i32, i32), b: (i32, i32), c: (i32, i32)) -> bool {
-    let sign = |p1: (i32, i32), p2: (i32, i32), p3: (i32, i32)| -> i64 {
-        i64::from(p1.0 - p3.0) * i64::from(p2.1 - p3.1)
-            - i64::from(p2.0 - p3.0) * i64::from(p1.1 - p3.1)
-    };
-    let b1 = sign((px, py), a, b) < 0;
-    let b2 = sign((px, py), b, c) < 0;
-    let b3 = sign((px, py), c, a) < 0;
-    b1 == b2 && b2 == b3
 }
 
 fn put_battlefield(c: &mut Canvas, x: i32, y: i32, color: [u8; 4]) {
@@ -2586,6 +2531,18 @@ mod tests {
     }
 
     #[test]
+    fn placement_cells_tile_without_writing_over_their_neighbours() {
+        let mut canvas = Canvas::new();
+        let pixels = |c: &Canvas, color: [u8; 4]| {
+            c.pixels.chunks_exact(4).filter(|p| *p == color.as_slice()).count()
+        };
+        draw_iso_cell(&mut canvas, (70, 70), PLACE_BAD);
+        draw_iso_cell(&mut canvas, (70 + HALF_W, 70 + HALF_H), PLACE_OK);
+        assert_eq!(pixels(&canvas, PLACE_BAD), 900);
+        assert_eq!(pixels(&canvas, PLACE_OK), 900);
+    }
+
+    #[test]
     fn orders_do_not_paint_a_placement_cell() {
         let land = crate::terrain::test_terrain_with_map(8, 8, [0, 0, 8, 8], vec![(2, 2, 0, 13)]);
         let state = state_with(vec![], vec![]);
@@ -3069,7 +3026,7 @@ mod tests {
             10,
             8
         ));
-        // Session query path (place_allowed with Some(session)) must match bits.
+        // Live placement queries must respect the same explored bits.
         assert!(session.explored_cell(2, 2));
         assert!(!session.explored_cell(10, 8));
         // Whole-footprint gate: any unexplored cell rejects the ghost.
@@ -3364,5 +3321,23 @@ mod tests {
         assert_eq!(unit_delivery_elapsed(None, &factory), None);
         assert_eq!(door::unit_factory_delivery(None, &factory), None);
         assert_eq!(door::FACTORY_EXIT_FACING, 2);
+    }
+}
+
+/// Displace the surface at the moving front, before drawing hulls and wakes.
+fn sonic_ripple(c: &mut Canvas, (x,y):(i32,i32), (tx,ty):(i32,i32), age:i32) {
+    let (dx,dy)=(tx-x,ty-y);
+    let length=dx.abs().max(dy.abs());
+    if length==0 {return}
+    let norm=length*20;
+    for row in (y.min(ty)-15).max(1)..(y.max(ty)+16).min(c.h as i32-1) {
+        for col in (x.min(tx)-15).max(1)..(x.max(tx)+16).min(c.w as i32-1) {
+            let dist=(col-x)*dx+(row-y)*dy;
+            let phase=(age*(dx*dx+dy*dy)-dist*20)/norm;
+            if !(0..=12).contains(&phase) || ((col-x)*dy-(row-y)*dx).abs()>length*12 {continue}
+            let at=(row as usize*c.w+col as usize)*4;
+            let src=if phase%6<3 { at+c.w*4 } else { at-c.w*4 };
+            c.pixels.copy_within(src..src+4,at);
+        }
     }
 }

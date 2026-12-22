@@ -444,11 +444,12 @@ impl Factory {
         let owned_changed = scan.owned_changed;
         let proc_changed = scan.proc_alt != self.proc_alt;
         let producers_changed = scan.producers != self.producers;
-        let power_changed = scan.power != self.power;
+        let next_power = self.finalize_power(scan.power, b.grid_drained(SIDE_PLAYER));
+        let power_changed = next_power != self.power;
         let air_changed = scan.air_slots != self.air_slots;
         let primary_changed = scan.primary.primary != self.primary.primary
             || scan.primary.counts != self.primary.counts;
-        self.power = self.finalize_power(scan.power);
+        self.power = next_power;
         self.producers = scan.producers;
         self.proc_alt = scan.proc_alt;
         self.air_slots = scan.air_slots;
@@ -499,7 +500,7 @@ impl Factory {
         self.progressive = rules.build_rate.is_some();
         self.sync_pads(b, rules, meta);
         let scan = self.scan_world(b, rules, meta);
-        self.power = self.finalize_power(scan.power);
+        self.power = self.finalize_power(scan.power, b.grid_drained(SIDE_PLAYER));
         self.producers = scan.producers;
         self.proc_alt = scan.proc_alt;
         self.air_slots = scan.air_slots;
@@ -1410,14 +1411,14 @@ impl Factory {
     }
 
     /// Apply ExtraPower bonus then spy blackout (no frame decay — see [`Self::decay_blackout`]).
-    fn finalize_power(&self, mut power: Power) -> Power {
+    fn finalize_power(&self, mut power: Power, drained: bool) -> Power {
         if self.extra_output > 0 {
             power.output = power.output.saturating_add(self.extra_output);
         } else if self.extra_output < 0 {
             // Exotic negative ExtraPower trims rated output (floor at 0).
             power.output = power.output.saturating_add(self.extra_output).max(0);
         }
-        if self.blackout_left > 0 {
+        if drained || self.blackout_left > 0 {
             power.output = 0;
         }
         power
@@ -1473,7 +1474,7 @@ struct WorldScan {
 }
 
 impl Factory {
-    /// Single pass: factories count during buildup; power + tech ownership wait until ready.
+    /// Acquisition grants production capacity, prerequisites and power on the placement tick.
     /// Reuses `owned_idx_scratch`; rebuilds `owned_sig` strings only when the index set changes.
     fn scan_world(
         &mut self,
@@ -1492,9 +1493,8 @@ impl Factory {
             if unit.side != SIDE_PLAYER || unit.hp <= 0 {
                 continue;
             }
-            let Some(tid) = meta.get(&unit.id).and_then(|m| m.type_id.as_ref()) else {
-                continue;
-            };
+            let Some(info) = meta.get(&unit.id) else { continue };
+            let Some(tid) = info.type_id.as_ref() else { continue };
             if unit.kind == KIND_VEHICLE || unit.kind == KIND_INFANTRY {
                 // Alternate vehicles satisfy PROC only; never enter owned building signature.
                 if unit.kind == KIND_VEHICLE && !proc_alt && rules.is_proc_alternate(tid) {
@@ -1529,25 +1529,16 @@ impl Factory {
                 primary.note(slot, unit.id);
                 live_factories.push(unit.id);
             }
-            // Expanding buildings keep footprint but do not unlock tech or contribute power yet.
-            if b.buildup(unit.id).is_some() {
-                continue;
+            // Price modifiers belong to operational facilities. The house
+            // already owns the foundation while its construction art plays.
+            if b.buildup(unit.id).is_none() {
+                prices.consider(rules, techno);
             }
-            prices.consider(rules, techno);
             self.owned_idx_scratch.push(techno.index);
             if techno.power > 0 {
-                // Baseline PowerTrait / GetPowerOutput: trunc(Power × hp / max_hp).
-                let max_hp = meta
-                    .get(&unit.id)
-                    .and_then(|m| m.max_hp)
-                    .filter(|&h| h > 0)
-                    .unwrap_or_else(|| unit.hp.max(1));
-                let scaled = if max_hp > 0 && unit.hp > 0 {
-                    ((i64::from(techno.power) * i64::from(unit.hp)) / i64::from(max_hp)) as i32
-                } else {
-                    0
-                };
-                power.output = power.output.saturating_add(scaled);
+                let max_hp = info.max_hp.filter(|&h| h > 0).unwrap_or(unit.hp);
+                let output = super::facilities::facility_scaled_power(techno.power, 0, unit.hp, max_hp);
+                power.output = power.output.saturating_add(output);
             } else if techno.power < 0 {
                 power.drain = power.drain.saturating_add(techno.power.saturating_neg());
             }
@@ -1983,6 +1974,15 @@ impl super::BattleSession {
     /// Whether ally-build placement anchors are enabled.
     pub fn ally_build(&self) -> bool {
         self.factory.ally_build()
+    }
+
+    /// Per-cell placement marker, without exposing concealed ground occupants.
+    pub fn placement_cell_clear(&self, x: i32, y: i32, water: bool) -> bool {
+        self.explored_cell(x, y) && self.battle.as_ref().is_some_and(|battle| {
+            battle.placement_cell_clear(x, y, water, |u| {
+                super::unit_visible(u, self.vision.as_ref(), battle)
+            })
+        })
     }
 
     /// Shared place/preview adjacency: BaseNormal + optional ally-build eligibility.
@@ -5842,7 +5842,7 @@ mod tests {
     }
 
     #[test]
-    fn place_buildup_gates_power_and_tech_until_ready() {
+    fn placement_grants_power_and_tech_once_before_animation_finishes() {
         let rules = allied_buildup_rules();
         assert_eq!(rules.buildup_ticks, 54);
         // Dual camp at construction: player-only yard auto-wins and late reinforce
@@ -5912,14 +5912,17 @@ mod tests {
         assert_eq!(b.structure_size(power_id), Some((2, 2)));
 
         let (catalog, _, power) = factory.view();
-        assert_eq!(power.output, 0, "power excluded while expanding");
+        assert_eq!(power.output, 200);
         let pile = catalog.iter().find(|c| c.type_id == "GAPILE").unwrap();
-        assert!(!pile.enabled, "POWER tech locked during buildup");
+        assert!(pile.enabled);
+        assert!(factory.build(&mut b, "GAPILE").is_ok(), "new tech can be ordered at once");
+        assert!(factory.cancel(&mut b).is_ok(), "release the construction queue");
 
         for _ in 0..54 {
             b.tick();
             factory.refresh(&b, &rules, &meta);
             assert!(b.buildup(power_id).is_some());
+            assert_eq!(factory.power.output, 200);
         }
         b.tick();
         factory.refresh(&b, &rules, &meta);
@@ -5928,7 +5931,23 @@ mod tests {
         let (catalog, _, power) = factory.view();
         assert_eq!(power.output, 200);
         let pile = catalog.iter().find(|c| c.type_id == "GAPILE").unwrap();
-        assert!(pile.enabled, "POWER unlocks after buildup");
+        assert!(pile.enabled, "POWER remains unlocked after buildup");
+    }
+
+    #[test]
+    fn losing_an_expanding_generator_revokes_both_power_and_prerequisites() {
+        let rules = allied_buildup_rules();
+        let (mut b, mut meta, mut next_id) = yard_battle();
+        seed_building(&mut b, &rules, &mut meta, &mut next_id, 30, "GAPOWR", (6, 2));
+        assert!(b.begin_buildup(30, rules.buildup_ticks));
+        let mut factory = Factory::new(0);
+        factory.refresh(&b, &rules, &meta);
+        assert_eq!(factory.power.output, 200);
+        assert!(factory.view().0.iter().any(|c| c.type_id == "GAPILE" && c.enabled));
+        assert!(b.remove_structure(30));
+        factory.refresh(&b, &rules, &meta);
+        assert_eq!(factory.power.output, 0);
+        assert!(factory.view().0.iter().all(|c| c.type_id != "GAPILE" || !c.enabled));
     }
 
     #[test]
@@ -6972,7 +6991,7 @@ mod tests {
     }
 
     #[test]
-    fn buildup_second_factory_counts_speed_not_power_or_tech() {
+    fn buildup_second_yard_speeds_production_without_granting_generator_tech() {
         let rules = allied_speed_proc_rules("SMIN");
         assert_eq!(rules.buildup_ticks, 54);
         let (mut b, mut meta, mut next_id) = yard_battle();
@@ -7004,7 +7023,7 @@ mod tests {
         assert_eq!(one, 486);
         assert_eq!(factory.producers.building, 1);
 
-        // Spawn a second yard still expanding: speed counts it; tech/power wait.
+        // A second yard contributes capacity immediately and shares the existing prerequisite.
         seed_building(
             &mut b,
             &rules,
@@ -7889,7 +7908,7 @@ mod tests {
 
     #[test]
     fn war_factory_under_construction_keeps_head_no_fallback() {
-        // Case 1: sole war factory already expanding — vehicle gate stays locked.
+        // A new factory accepts orders at placement, but its exit is still closed.
         {
             let rules = war_lane_rules();
             let (mut b, mut meta, mut next_id) = yard_battle();
@@ -7906,16 +7925,28 @@ mod tests {
                     .view()
                     .0
                     .iter()
-                    .any(|c| c.type_id == "MTNK" && !c.enabled),
-                "expanding-only war factory must not unlock MTNK"
+                    .any(|c| c.type_id == "MTNK" && c.enabled && c.unlocked),
+                "placing the war factory grants the vehicle prerequisite"
             );
             let credits_before = b.credits();
-            assert_eq!(factory.build(&mut b, "MTNK"), Err("disabled"));
-            assert_eq!(
-                b.credits(),
-                credits_before,
-                "rejected order must not charge"
-            );
+            let before = b.units().len();
+            assert!(factory.build(&mut b, "MTNK").is_ok());
+            let paid = b.credits();
+            assert!(paid < credits_before);
+            let total = factory.tabs[Q_LAND].head().unwrap().total;
+            // Advance the queue independently, keeping the physical door closed.
+            for _ in 0..total + 3 {
+                factory.tick(&mut b, &rules, &mut meta, &mut next_id);
+                assert!(b.factory_delivery(20).is_none());
+                assert_eq!(b.units().len(), before, "no fallback spawn");
+            }
+            assert_eq!(factory.tabs[Q_LAND].head().unwrap().remaining, 0);
+            assert_eq!(b.credits(), paid);
+            assert!(b.begin_buildup(20, 0));
+            factory.tick(&mut b, &rules, &mut meta, &mut next_id);
+            assert!(b.factory_delivery(20).is_some());
+            assert_eq!(b.units().len(), before + 1);
+            assert_eq!(b.credits(), paid);
             assert!(factory.tabs[Q_LAND].is_empty());
         }
 
@@ -8705,6 +8736,14 @@ mod tests {
         seed_building(&mut b, &rules, &mut meta, &mut next_id, 10, "GAAIRC", (8, 2));
         seed_building(&mut b, &rules, &mut meta, &mut next_id, 20, "GAWEAP", (2, 8));
         seed_building(&mut b, &rules, &mut meta, &mut next_id, 30, "GAWEAP", (8, 8));
+        assert!(b.begin_buildup(10, 20));
+        factory.refresh(&b, &rules, &meta);
+        assert_eq!(factory.power.drain, 50);
+        assert_eq!(factory.air_slots, 4);
+        assert!(factory.view().0.iter().any(|c| c.type_id == "ORCA" && c.enabled));
+        assert!(find_air_pad(&b, &rules, &meta, &factory.primary, &factory.pads).is_none());
+        for _ in 0..21 { b.tick(); }
+        assert_eq!(b.buildup(10), None);
         factory.refresh(&b, &rules, &meta);
         assert_eq!(factory.air_slots, 4);
         assert_eq!(factory.primary_factory(P_AIR), Some(10));

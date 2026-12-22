@@ -68,6 +68,7 @@ pub(super) struct Control {
 
 #[derive(Clone, Copy)]
 struct Link {
+    started: u32,
     owner: u32,
     target: u32,
     original_side: u8,
@@ -113,6 +114,9 @@ impl Battle {
         }
         let u = self.units[ui];
         if u.kind == KIND_BASE {
+            if self.is_drain_victim(u.id) || (self.agents[ui].special.powered && self.grid_drained(u.side)) {
+                return false;
+            }
             let turned = self
                 .abilities
                 .rows
@@ -142,6 +146,10 @@ impl Battle {
         self.control.links.iter().map(|l| (l.owner, l.target))
     }
 
+    pub fn timed_control_links(&self) -> impl Iterator<Item = (u32, u32, u32)> + '_ {
+        self.control.links.iter().map(|l| (l.owner, l.target, self.tick.saturating_sub(l.started)))
+    }
+
     /// Whether `id` is currently under a temporary mind-control link.
     pub fn is_controlled(&self, id: u32) -> bool {
         self.control.links.iter().any(|l| l.target == id)
@@ -162,14 +170,29 @@ impl Battle {
             return false;
         }
         // Player powered towers need the player power grid.
-        if special.powered && attacker.side == SIDE_PLAYER && !self.control.powered {
+        if special.powered && !self.weapon_powered(ai) {
             return false;
         }
         // Nested control: a controlled unit cannot itself acquire.
         if self.is_controlled(attacker.id) {
             return false;
         }
-        if self.control_sides_blocked(attacker.side, target.side) {
+        if !self.valid_control_target(attacker.side, ti) {
+            return false;
+        }
+        if self.agents[ai].spec.is_some() {
+            if !self.primary_can_hit_target(ai, ti) {
+                return false;
+            }
+        } else if target.kind == KIND_BASE {
+            return false;
+        }
+        special.infinite || special.capacity == 1 || self.link_count(attacker.id) < usize::from(special.capacity)
+    }
+
+    fn valid_control_target(&self, side: u8, ti: usize) -> bool {
+        let target = self.units[ti];
+        if target.hp <= 0 || self.control_sides_blocked(side, target.side) {
             return false;
         }
         if self.agents[ti].special.immune {
@@ -184,29 +207,28 @@ impl Battle {
         if self.agents[ti].mobility == MOBILITY_FLY {
             return false;
         }
-        if self.carrier_has_cargo(target.id) {
+        // A loaded vehicle remains a valid target. The occupants are
+        // not independent targets, and do not change house with its hull.
+        if self.status_invulnerable(target.id)
+            || (target.kind == KIND_BASE && self.carrier_has_cargo(target.id)) {
             return false;
         }
         // Unfinished kind-2 (buildup window) cannot be mind-controlled; ready clears the gate.
         if self.building_up(ti) {
             return false;
         }
-        // Configured primary: verses must allow any target. Buildings always need primary.
-        if self.agents[ai].spec.is_some() {
-            if !self.primary_can_hit_target(ai, ti) {
-                return false;
-            }
-        } else if target.kind == KIND_BASE {
-            return false;
-        }
-        // Finite multi-slot: reject when already full (single-slot releases in fire).
-        if !special.infinite && special.capacity > 1 {
-            let held = self.link_count(attacker.id);
-            if held >= usize::from(special.capacity) {
-                return false;
-            }
-        }
         true
+    }
+
+    /// The passenger owns the link, not the vehicle supplying its position.
+    /// Passive acquisition cannot displace an already controlled victim.
+    pub(in crate::battle) fn rider_can_control(&self, id: u32, side: u8, capacity: u8, ti: usize) -> bool {
+        !self.is_controlled(id) && self.link_count(id) < usize::from(capacity)
+            && self.valid_control_target(side, ti)
+    }
+
+    pub(in crate::battle) fn rider_control(&mut self, id: u32, side: u8, ti: usize) {
+        self.transfer_control(id, side, ti);
     }
 
     /// Whether mind-controller `ai` may auto-acquire a new victim.
@@ -235,10 +257,8 @@ impl Battle {
             return false;
         }
         let owner_id = self.units[ai].id;
-        let target_id = self.units[ti].id;
         let special = self.agents[ai].special;
         let new_side = self.units[ai].side;
-        let original_side = self.units[ti].side;
 
         // Single-slot active retarget: free the previous link before taking the new one.
         if !special.infinite && special.capacity == 1 && self.link_count(owner_id) > 0 {
@@ -256,7 +276,24 @@ impl Battle {
             }
         }
 
+        self.transfer_control(owner_id, new_side, ti);
+        // Controller stops the current attack after a successful hit.
+        self.agents[ai].order = Order::Idle;
+        self.agents[ai].retaliate = false;
+        self.clear_maneuver(ai);
+        self.agents[ai].cooldown = self.primary_rof(ai);
+
+        if special.infinite {
+            self.ensure_overload_clock(owner_id);
+        }
+        true
+    }
+
+    fn transfer_control(&mut self, owner_id: u32, new_side: u8, ti: usize) {
+        let target_id = self.units[ti].id;
+        let original_side = self.units[ti].side;
         // Transfer ownership; HP unchanged. Side flip drops sleep / hunt.
+        self.clear_carrier_orders(target_id);
         self.units[ti].side = new_side;
         self.agents[ti].order = Order::Idle;
         self.agents[ti].retaliate = false;
@@ -264,21 +301,12 @@ impl Battle {
         self.agents[ti].hunting = false;
         self.clear_maneuver(ti);
 
-        // Controller stops the current attack after a successful hit.
-        self.agents[ai].order = Order::Idle;
-        self.agents[ai].retaliate = false;
-        self.clear_maneuver(ai);
-        self.agents[ai].cooldown = self.primary_rof(ai);
-
         self.control.links.push(Link {
+            started: self.tick,
             owner: owner_id,
             target: target_id,
             original_side,
         });
-        if special.infinite {
-            self.ensure_overload_clock(owner_id);
-        }
-        true
     }
 
     /// Advance infinite-controller overload clocks and apply table damage.
@@ -383,9 +411,7 @@ impl Battle {
                 Some(ai) if self.units[ai].hp > 0 && !self.is_controlled(link.owner) => {
                     let side = self.units[ai].side;
                     // Power grid only gates player-side powered towers; enemies ignore it.
-                    if side == SIDE_PLAYER
-                        && self.agents[ai].special.powered
-                        && !self.control.powered
+                    if self.agents[ai].special.powered && !self.weapon_powered(ai)
                     {
                         false
                     } else {
@@ -396,6 +422,10 @@ impl Battle {
                         }
                     }
                 }
+                None => self.transport.open_rider(link.owner).is_some_and(|(_, carrier, side)| {
+                    self.index_of(carrier).is_some_and(|i| self.units[i].hp > 0)
+                        && self.index_of(link.target).is_some_and(|i| self.units[i].side == side)
+                }),
                 _ => false,
             };
             let target_alive = self
@@ -487,6 +517,7 @@ impl Battle {
             link.original_side
         };
         // Side restore is also a faction switch; drop sleep / hunt.
+        self.clear_carrier_orders(link.target);
         self.units[ti].side = side;
         self.agents[ti].order = Order::Idle;
         self.agents[ti].retaliate = false;
@@ -834,7 +865,30 @@ mod tests {
     }
 
     #[test]
-    fn cargo_carrier_ineligible_and_empty_control_is_idle() {
+    fn recycling_a_captured_vehicle_refunds_current_owner_and_frees_slot() {
+        use crate::battle::{BuildingUse, Quarters};
+        let mut b = Battle::new(8, 3, vec![
+            u(1, SIDE_PLAYER, KIND_INFANTRY, 0, 1),
+            u(2, SIDE_ENEMY, KIND_TANK, 2, 1),
+            u(3, SIDE_PLAYER, KIND_BASE, 3, 1),
+            u(4, SIDE_ENEMY, KIND_TANK, 7, 1),
+        ], open_map(8, 3));
+        b.set_economy(0);
+        mind_controller(&mut b, 1, 1, false);
+        b.configure_quarters(2, Quarters { refund: 350, ..Quarters::default() });
+        b.configure_quarters(3, Quarters { grinding: true, ..Quarters::default() });
+        assert!(!b.can_enter(&[2], 3, BuildingUse::Grinder));
+        assert!(b.control_fire(0, 1));
+        assert!(b.enter(&[2], 3, BuildingUse::Grinder));
+        b.tick_entries();
+        assert_eq!(b.credits(), 350);
+        assert!(!b.is_controlled(2));
+        assert!(b.control_can_auto_acquire(0));
+        assert_eq!(b.units[b.index_of(2).unwrap()].hp, 0);
+    }
+
+    #[test]
+    fn temporary_control_of_loaded_transport_preserves_passengers_and_their_owner() {
         let mut b = Battle::new(
             6,
             3,
@@ -851,10 +905,15 @@ mod tests {
         mind_controller(&mut b, 8, 1, false);
         let ai = b.index_of(8).unwrap();
         let ti = b.index_of(10).unwrap();
-        assert!(
-            !b.control_eligible(ai, ti),
-            "loaded carrier is not controllable"
-        );
+        assert!(b.control_fire(ai, ti));
+        assert_eq!(b.units[ti].side, SIDE_ENEMY);
+        assert!(b.is_controlled(10));
+        assert!(!b.is_controlled(9));
+        assert!(b.passengers().any(|(hull, u)| hull == 10 && u.id == 9 && u.side == SIDE_PLAYER));
+        b.release_owner_links(8);
+        assert_eq!(b.units[ti].side, SIDE_PLAYER);
+        assert!(b.unload_all(10));
+        assert_eq!(b.units[b.index_of(9).unwrap()].side, SIDE_PLAYER);
     }
 
     #[test]
@@ -1020,6 +1079,7 @@ mod tests {
         }
         // Scenario-shaped nest (fire path forbids this): 2 also holds 3.
         b.control.links.push(super::Link {
+            started: b.tick_count(),
             owner: 2,
             target: 3,
             original_side: SIDE_ENEMY,

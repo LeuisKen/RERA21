@@ -7,6 +7,7 @@ pub(crate) use effects::hidden::Cover;
 mod flight;
 mod house_ramp;
 mod infantry_fire;
+mod vehicle_sheet;
 use house_ramp::Paint;
 pub(crate) use house_ramp::Owner;
 mod mining;
@@ -209,9 +210,7 @@ enum TypeKind {
     VehicleShp {
         shp: String,
         shadow_start: usize,
-        start: usize,
-        frames: usize,
-        facings: usize,
+        sheet: vehicle_sheet::Sheet,
     },
     Building {
         shp: String,
@@ -338,6 +337,7 @@ impl BeamBag {
 pub struct Art {
     effects: effects::Effects,
     infantry_fire: infantry_fire::Tracks,
+    vehicle_fire: HashMap<u32, vehicle_sheet::Release>,
     recoil: building::RecoilTracks,
     vehicle_layers: voxel_layers::Layers,
     deployments: HashMap<String, Rc<flight::Deployment>>,
@@ -382,6 +382,7 @@ impl Art {
         Self {
             effects: Default::default(),
             infantry_fire: Default::default(),
+            vehicle_fire: Default::default(),
             recoil: Default::default(),
             vehicle_layers: Default::default(),
             deployments: HashMap::new(),
@@ -436,6 +437,7 @@ impl Art {
         let mut art = Self {
             effects: Default::default(),
             infantry_fire: Default::default(),
+            vehicle_fire: Default::default(),
             recoil: Default::default(),
             vehicle_layers: Default::default(),
             deployments: HashMap::new(),
@@ -516,6 +518,13 @@ impl Art {
         self.vehicle_layers = Default::default();
         self.order.clear();
         self.cache_bytes = 0;
+    }
+
+    pub(crate) fn designation_color(&self) -> Option<[u8;3]> {
+        let mut values = self.rules.get("ColorAdd", "StrongRed")?.split(',')
+            .map(|v| v.trim().parse::<u16>().ok());
+        Some([(values.next()??.min(31) * 255 / 31) as u8, (values.next()??.min(63) * 255 / 63) as u8,
+            (values.next()??.min(31) * 255 / 31) as u8])
     }
 
     /// Building selection footprint: `(Foundation w, Foundation h, art Height)`.
@@ -618,6 +627,16 @@ impl Art {
         type_id: &str,
         pose: SpritePose,
     ) -> Option<(&Image, i32, i32)> {
+        self.sprite_pose_at(lib, type_id, pose, None)
+    }
+
+    fn sprite_pose_at(
+        &mut self,
+        lib: &Library,
+        type_id: &str,
+        pose: SpritePose,
+        clock: Option<(u32, u32)>,
+    ) -> Option<(&Image, i32, i32)> {
         let tid = type_id.trim();
         if tid.is_empty() {
             return None;
@@ -646,6 +665,17 @@ impl Art {
             self.key_buf.push_str(tid);
             self.key_buf.make_ascii_uppercase();
             append_mount_key(&mut self.key_buf, pose.turret_model);
+            if let Some((id, tick)) = clock {
+                if !self.types.contains_key(&self.key_buf) {
+                    self.resolve_mounted_type(lib, tid, pose.kind, pose.turret_model)?;
+                }
+                if let Some(Some(TypeArt { kind: TypeKind::VehicleShp { sheet, .. } })) = self.types.get(&self.key_buf) {
+                    let face = pose.chassis_yaw32.map(crate::motion::map_facing_from_yaw32).unwrap_or(pose.facing);
+                    let body = sheet.frame(face, pose.frame != 0, tick, self.vehicle_fire.get(&id).copied());
+                    let _ = write!(self.key_buf, "|sheet|{}|{body}", pose.owner.sprite_key());
+                    return self.cached_pose(lib, tid, pose, Some(body));
+                }
+            }
             let resident = match self.types.get(&self.key_buf) {
                 Some(Some(TypeArt { kind: TypeKind::VehicleVxl { kit, .. } })) => Some(kit.borrow()),
                 _ => None,
@@ -787,21 +817,10 @@ impl Art {
                     team,
                 )
             }
-            TypeKind::VehicleShp {
-                shp,
-                shadow_start,
-                start,
-                frames,
-                facings,
-            } => {
-                let facings = facings.max(1);
-                let f = vehicle_shp_facing(pose.facing, facings);
-                let anim = if pose.frame == 0 || frames == 0 {
-                    0
-                } else {
-                    (pose.frame as usize - 1) % frames
-                };
-                let body = start + f * frames.max(1) + anim;
+            TypeKind::VehicleShp { shp, shadow_start, sheet } => {
+                let body = firing_frame.unwrap_or_else(|| {
+                    sheet.frame(pose.facing, pose.frame != 0, pose.frame.saturating_sub(1), None)
+                });
                 self.raster_shp(
                     lib,
                     &shp,
@@ -886,27 +905,13 @@ impl Art {
                 let parsed = Shp::parse(&bytes).ok()?;
                 let frame_count = parsed.frame_count();
                 let has_shadow = !flag_no(self.art_ini.get(&art_name, "Shadow"))
-                    && !flag_no(self.art_ini.get(&art_name, "HasShadow"));
-                let shadow_start = if has_shadow && frame_count >= 2 && frame_count % 2 == 0 {
-                    frame_count / 2
-                } else {
-                    0
-                };
-                let body_count = if shadow_start > 0 {
-                    shadow_start
-                } else {
-                    frame_count
-                };
-                let (start, frames, facings) =
-                    vehicle_shp_sequence(&self.art_ini, &art_name, body_count);
+                    && !flag_no(self.art_ini.get(&art_name, "HasShadow"))
+                    && !flag_yes(self.rules.get(raw, "NoShadow"));
+                let count = if has_shadow && frame_count % 2 == 0 { frame_count / 2 } else { frame_count };
+                let sheet = vehicle_sheet::Sheet::read(&self.art_ini, &self.rules, &art_name, raw, count)?;
+                let shadow_start = if count < frame_count { count } else { 0 };
                 return Some(TypeArt {
-                    kind: TypeKind::VehicleShp {
-                        shp,
-                        shadow_start,
-                        start,
-                        frames,
-                        facings,
-                    },
+                    kind: TypeKind::VehicleShp { shp, shadow_start, sheet },
                 });
             }
             let stem = image_stem.to_ascii_lowercase();
@@ -1348,7 +1353,7 @@ fn rasterize_vxl(
 enum VoxelPass {
     Vehicle(Incline),
     Mount(building::mount::Transform),
-    Airframe,
+    Airframe(Incline),
     GroundProjection(usize),
 }
 
@@ -1362,6 +1367,7 @@ fn rasterize_voxel_parts(
 ) -> Option<voxel_layers::Plane> {
     let light = light_dir_map();
     let transform = match pass {
+        VoxelPass::Airframe(incline) => incline.transform(body_rad, 0),
         VoxelPass::Vehicle(incline) => {
             let length = parts.first()?.sections.first()?.size[0];
             incline.transform(body_rad, length)
@@ -2573,8 +2579,7 @@ fn parse_building_height(text: Option<&str>) -> i32 {
     v.clamp(0, HEIGHT_MAX)
 }
 
-/// SHP footpoint anchor. Infantry and vehicle SHP both used a shared `true` path;
-/// keep vehicle/building offsets, center infantry on the full sheet.
+/// Mobile sheets share a centre anchor; buildings use the first tile vertex.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ShpAnchor {
     Infantry,
@@ -2585,10 +2590,7 @@ pub(super) enum ShpAnchor {
 /// Top-left offset from footpoint for a SHP sheet. Uses canvas size only.
 fn shp_sprite_offset(anchor: ShpAnchor, sheet_w: usize, sheet_h: usize) -> (i32, i32) {
     match anchor {
-        // Standard SHP: whole-canvas center on the footpoint.
-        ShpAnchor::Infantry => (-((sheet_w as i32) / 2), -((sheet_h as i32) / 2)),
-        // Existing vehicle SHP: foot at 3/4 sheet height.
-        ShpAnchor::Vehicle => (-((sheet_w as i32) / 2), -((sheet_h as i32) * 3 / 4)),
+        ShpAnchor::Infantry | ShpAnchor::Vehicle => (-((sheet_w as i32) / 2), -((sheet_h as i32) / 2)),
         ShpAnchor::Building => building_sprite_offset(sheet_w, sheet_h),
     }
 }
@@ -2828,26 +2830,6 @@ fn infantry_sequence(art: &Ini, art_name: &str, body_count: usize) -> InfantrySe
         idle1_facing,
         idle2_facing,
     }
-}
-
-fn vehicle_shp_sequence(art: &Ini, art_name: &str, body_count: usize) -> (usize, usize, usize) {
-    if body_count == 0 {
-        return (0, 0, 0);
-    }
-    let facings_raw = art
-        .get(art_name, "Facings")
-        .or_else(|| art.get(art_name, "facings"))
-        .or_else(|| art.get(art_name, "Rotations"))
-        .and_then(|s| s.trim().parse::<usize>().ok());
-    let mut facings = facings_raw.unwrap_or(if body_count >= 32 { 32 } else { 8 });
-    if facings > body_count {
-        facings = body_count;
-    }
-    if facings < 1 {
-        facings = 1;
-    }
-    let frames = (body_count / facings).max(1);
-    (0, frames, facings)
 }
 
 fn parse_seq(raw: &str) -> Seq {
@@ -4705,6 +4687,7 @@ Idle1=56,15,0,W\nIdle2=71,14,0,E\n",
         Art {
             effects: Default::default(),
             infantry_fire: Default::default(),
+            vehicle_fire: Default::default(),
             recoil: Default::default(),
             vehicle_layers: Default::default(),
             deployments: HashMap::new(),
@@ -5320,15 +5303,15 @@ Idle1=56,15,0,W\nIdle2=71,14,0,E\n",
         assert_eq!(shp_sprite_offset(ShpAnchor::Infantry, 1, 1), (0, 0));
         assert_eq!(shp_sprite_offset(ShpAnchor::Infantry, 33, 41), (-16, -20));
         // Odd sizes use truncating /2 (same as width/height integer center).
-        assert_ne!(
+        assert_eq!(
             shp_sprite_offset(ShpAnchor::Infantry, 40, 48),
             shp_sprite_offset(ShpAnchor::Vehicle, 40, 48)
         );
     }
 
     #[test]
-    fn vehicle_and_building_shp_anchors_unchanged() {
-        assert_eq!(shp_sprite_offset(ShpAnchor::Vehicle, 40, 48), (-20, -36));
+    fn vehicle_sheet_centres_on_ground_and_building_uses_top_vertex() {
+        assert_eq!(shp_sprite_offset(ShpAnchor::Vehicle, 40, 48), (-20, -24));
         assert_eq!(shp_sprite_offset(ShpAnchor::Vehicle, 1, 1), (0, 0));
         assert_eq!(
             shp_sprite_offset(ShpAnchor::Building, 40, 48),

@@ -55,6 +55,8 @@ pub struct Quarters {
     pub hospital: bool,
     /// Grinder / recycle plant (`Grinding=yes`).
     pub grinding: bool,
+    /// Tick of the last successful recycling or vehicle admission.
+    pub facility_start: Option<u32>,
     /// Cloning vat recycle of infantry (`Cloning=yes`).
     pub cloning: bool,
     /// Tank bunker building (`Bunker=yes`).
@@ -89,6 +91,7 @@ impl Default for Quarters {
             spyable: false,
             hospital: false,
             grinding: false,
+            facility_start: None,
             cloning: false,
             bunker: false,
             infantry_absorb: false,
@@ -111,6 +114,9 @@ impl Battle {
             return false;
         }
         if let Some(old) = self.agents[i].quarters.as_ref() {
+            if old.grinding == quarters.grinding && old.bunker == quarters.bunker {
+                quarters.facility_start = old.facility_start;
+            }
             if old.claim_side != CLAIM_UNSET {
                 quarters.claim_side = old.claim_side;
             }
@@ -305,6 +311,52 @@ impl Battle {
             .then_some(ti)
     }
 
+    /// Walking destinations are claimed at stride start; passengers only
+    /// transfer into cargo on landing. Count these claims from the building's
+    /// local spots so interruption, death and retargeting release them without
+    /// a separate reservation table. Distant approaches have no priority.
+    pub(super) fn wait_for_shelter_seat(&self, ui: usize, target: u32) -> bool {
+        let Some(ti) = self.index_of(target) else { return true };
+        if !self.adjacent_to_capture_target(ui, ti) || self.on_shelter_footprint(ui, ti) {
+            return false;
+        }
+        if self.pending_shelter(ui, target).is_none() {
+            return true;
+        }
+        !self.shelter_seat_free(ui, ti)
+    }
+
+    fn shelter_seat_free(&self, ui: usize, ti: usize) -> bool {
+        let Some(quarters) = self.agents[ti].quarters.as_ref() else { return false };
+        let shelter = self.units[ti];
+        let capacity = u32::from(quarters.capacity);
+        let mut taken = self.shelter_cargo_count(shelter.id);
+        if taken >= capacity {
+            return false;
+        }
+        let (x, y, w, h) = self.shelter_footprint(ti);
+        for cy in y..y + h {
+            for cx in x..x + w {
+                let Some(spots) = self.occ_subs.sub_slots(cx, cy) else { continue };
+                for &id in spots.slots() {
+                    if id == 0 { continue; }
+                    let Some(other) = self.index_of(id) else { continue };
+                    let entrant = self.units[other];
+                    if other == ui || entrant.hp <= 0 || (entrant.x, entrant.y) != (cx, cy)
+                        || self.agents[other].garrison_target != Some(shelter.id)
+                    {
+                        continue;
+                    }
+                    taken += 1;
+                    if taken >= capacity || entrant.side != self.units[ui].side {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
     /// Approach / embark pending garrison orders; auto-evacuate TechLevel=-1 at/below red.
     pub(super) fn tick_garrisons(&mut self) {
         let mut ui = 0;
@@ -356,6 +408,12 @@ impl Battle {
             // Scaled ingress: stay visible through the landing stride before embark.
             if inside && self.building_uses_ingress(ui) && self.agents[ui].move_cooldown > 0 {
                 self.agents[ui].order = Order::Idle;
+                ui += 1;
+                continue;
+            }
+            // An unscaled arrival must not take a seat already claimed
+            // by a walker on its final stride.
+            if !inside && !self.shelter_seat_free(ui, ti) {
                 ui += 1;
                 continue;
             }
@@ -2894,6 +2952,43 @@ mod tests {
             (bi as u32).saturating_add(1)
         );
         assert!(!b.occ_covered.contains_key(&c));
+    }
+
+    #[test]
+    fn a_group_contesting_the_last_seat_waits_outside_on_the_near_side() {
+        for capacity in [1, 2] {
+            let mut b = open_battle(vec![
+                Unit { id: 1, side: SIDE_NEUTRAL, kind: KIND_BASE, x: 3, y: 3, hp: 800 },
+                Unit { id: 2, side: SIDE_PLAYER, kind: KIND_INFANTRY, x: 2, y: 3, hp: 100 },
+                Unit { id: 3, side: SIDE_PLAYER, kind: KIND_INFANTRY, x: 2, y: 4, hp: 100 },
+                Unit { id: 4, side: SIDE_PLAYER, kind: KIND_INFANTRY, x: 2, y: 5, hp: 100 },
+            ]);
+            assert!(b.reserve_structure(1, 3, 3));
+            assert!(b.configure_quarters(1, quarters_building(capacity, false, 25)));
+            for id in 2..=4 {
+                assert!(b.configure_quarters(id, quarters_occupier(5, 10)));
+                assert!(b.configure(id, UnitSpec {
+                    max_hp: 100, targets: 0, range_256: 0, damage: 0,
+                    rof: 0, speed: if id == 2 { 4 } else { 8 }, armor: 0,
+                    verses: [1000; 11], secondary: None,
+                }));
+                assert!(b.configure_locomotor(id, crate::battle::LocomotorKind::Foot));
+                assert!(b.configure_motion(id, 100));
+            }
+            assert_eq!(b.order_group_target(vec![4, 3, 2], 1).len(), 3);
+            for _ in 0..96 {
+                b.tick();
+                for id in u32::from(capacity) + 2..=4 {
+                    let u = b.units[b.index_of(id).expect("overflow must remain on the map")];
+                    assert_eq!((u.x, u.y), (2, id as i32 + 1), "waiting walker crossed a wall");
+                }
+                if b.shelter_cargo_count(1) == u32::from(capacity) { break; }
+            }
+            assert_eq!(b.shelter_cargo_count(1), u32::from(capacity));
+            b.tick();
+            assert_eq!(b.garrison_target_of(4), None);
+            assert!(b.is_carried(2));
+        }
     }
 
     #[test]

@@ -684,9 +684,8 @@ pub(super) fn air_slot_capacity(
         if unit.side != SIDE_PLAYER || unit.hp <= 0 || unit.kind != KIND_BUILDING {
             continue;
         }
-        if b.buildup(unit.id).is_some() {
-            continue;
-        }
+        // Order slots are available on placement. Actual docking and
+        // delivery still require a finished pad in find_air_pad.
         let Some(tid) = meta.get(&unit.id).and_then(|m| m.type_id.as_deref()) else {
             continue;
         };

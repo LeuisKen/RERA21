@@ -648,6 +648,7 @@ impl SessionAbilities {
     fn apply_open_topped_combat(&self, battle: &mut Battle, rules: &Rules) {
         let c = &rules.general.combat;
         battle.set_open_topped_combat(c.open_topped_damage_1000, c.open_topped_range_bonus_cells);
+        battle.set_bunker_combat(c.bunker_damage_1000, c.bunker_rof_1000, c.bunker_range_bonus_cells);
     }
 
     /// Push CombatDamage knobs into sim status / warhead clocks.
@@ -661,7 +662,7 @@ impl SessionAbilities {
             ivan_damage: c.ivan_damage,
             drain_money_frame_delay: c.drain_money_frame_delay,
             drain_money_amount: c.drain_money_amount,
-            parasite_organic_period: 36,
+            parasite_organic_period: CombatDamage::default().parasite_organic_period,
             condition_red_1000: 250,
             condition_yellow_1000: 500,
         });
@@ -784,9 +785,7 @@ fn globals_from_general(g: &General, rules: &Rules) -> AbilityGlobals {
     let mut ag = AbilityGlobals::default();
     ag.veteran = veteran_from(g.veteran);
     ag.repair = repair_from(g.repair);
-    // CloakDelay stored as minutes trunc; convert to ticks (×900).
-    ag.cloak_delay_ticks = u16::try_from(u32::from(g.cloak_delay).saturating_mul(900).min(u32::from(u16::MAX)))
-        .unwrap_or(u16::MAX);
+    ag.cloak_delay_ticks = g.cloak_delay;
     ag.condition_yellow_1000 = 500;
     ag.condition_red_1000 = 250;
     ag.disguise_blink_ticks = g.infantry_blink_ticks;

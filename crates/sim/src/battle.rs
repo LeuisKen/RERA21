@@ -104,7 +104,7 @@ pub use motion::loco::{
 pub use naval::NavalProfile;
 pub use sailing::ShipRules;
 pub use orders::{AllianceIntent, OrderBank, OrderEffect, resolve_order_kind};
-pub use projectiles::{Ballistics, FragmentSample, FragmentEffect, ImpactTiming, GunMount, InstantAim, MissileSample, RoundHold};
+pub use projectiles::{Ballistics, RocketRules, FragmentSample, FragmentEffect, ImpactTiming, GunMount, InstantAim, MissileSample, RoundHold};
 pub use sorties::AirLaunch;
 pub use stance::InfantryStance;
 
@@ -157,6 +157,7 @@ pub enum CombatVisualKind {
     VehicleDeath,
     BuildingDeath,
     ChargeBlast,
+    BridgeBlast,
     WarpOut([i32; 3]),
     /// Position takes effect immediately. A direct sphere placement
     /// reaches the arrival-ring phase on the next visit.
@@ -499,6 +500,8 @@ struct Agent {
     /// This moves with the unit, including while it is in transport cargo.
     house: Option<(u32, u8)>,
     scan: targeting::PassiveScan,
+    area_slot: Option<u8>,
+    area_pending: bool,
     report_variant: u16,
     ground_guard: Option<targeting::GroundGuard>,
     /// Shared by stationary infantry and grounded jumpjet infantry on Guard.
@@ -615,6 +618,8 @@ fn idle_agent() -> Agent {
         scan: targeting::PassiveScan::new(0),
         report_variant: 0,
         ground_guard: None,
+        area_slot: None,
+        area_pending: false,
         sentry_idle: None,
         order: Order::Idle,
         cooldown: 0,
@@ -1095,6 +1100,9 @@ impl Battle {
     /// Send each lifecycle change to its mode's observer. Skirmish records
     /// only true destruction, never sales, consumption or ownership changes.
     pub fn record_campaign_event(&mut self, event: CampaignEvent) {
+        if let CampaignEvent::Destroyed { id, attacker } = event {
+            self.note_depot_loss(id, attacker);
+        }
         if self.campaign {
             self.campaign_events.push(event);
         } else if self.skirmish_end_managed
@@ -2330,6 +2338,13 @@ impl Battle {
                 });
                 continue;
             }
+            // The last stride reserves a seat before selecting an interior
+            // spot. A queued walker waits on its own side of the building.
+            if let Some(target) = self.agents[ui].garrison_target
+                && self.wait_for_shelter_seat(ui, target)
+            {
+                continue;
+            }
             // Scaled building ingress: step onto the target footprint without
             // rewriting shared path helpers; ignore only the reserved building's mark.
             let board = self.boarding_step(ui, (gx, gy));
@@ -2572,6 +2587,13 @@ impl Battle {
             } else {
                 (0, 0)
             };
+            if core::mem::take(&mut self.agents[ui].area_pending) {
+                if self.agents[ui].cooldown == 0 && self.agents[ui].area_slot.is_some() {
+                    let u = self.units[ui];
+                    self.collect_shot(ui, u.id, u.x, u.y);
+                }
+                continue;
+            }
             let target = match self.agents[ui].order {
                 Order::AttackGround { x, y } => {
                     self.collect_ground_shot(ui, x, y);
@@ -2586,6 +2608,12 @@ impl Battle {
             };
             if self.units[ti].hp <= 0 {
                 self.agents[ui].order = Order::Idle;
+                continue;
+            }
+            // Sustained actions own one live channel. Re-firing creates duplicate
+            // effects and a second projectile while the first is still tracking.
+            if self.holding_magnet(self.units[ui].id, target)
+                || self.drain_links().any(|link| link == (self.units[ui].id, target)) {
                 continue;
             }
             // Restorative fire has an independent relation and ammunition gate.
@@ -2673,8 +2701,9 @@ impl Battle {
                 let _ = self.control_fire(ui, ti);
                 continue;
             }
-            // No fake tracer when selected weapon cannot deal damage.
-            if self.hit_damage(ui, ti) <= 0 {
+            // A designator requests aircraft. Its marker damage rounds to zero
+            // and never participates in HP resolution.
+            if self.agents[ui].wing_slots == 0 && self.hit_damage(ui, ti) <= 0 {
                 continue;
             }
             if self.units[ui].kind == KIND_BASE && !self.prepare_prism(ui, ti) {
@@ -2708,6 +2737,15 @@ impl Battle {
             let Some(ai) = self.index_of(from_id) else {
                 continue;
             };
+            if to_id == from_id && self.agents[ai].area_slot.is_some() {
+                if self.enqueue_area(s, w, ai) {
+                    if w != s {
+                        self.shot_buf[w] = self.shot_buf[s];
+                    }
+                    w += 1;
+                }
+                continue;
+            }
             if to_id == 0 && matches!(self.agents[ai].order, Order::AttackGround { .. }) {
                 if self.agents[ai].cooldown == 0 && self.enqueue_aim(s, w, ai, None) {
                     self.note_turret_fire(ai);
@@ -2735,11 +2773,8 @@ impl Battle {
             if !self.combat_may_target(ai, ti) && !self.directed_fire(ai, ti) {
                 continue;
             }
-            if self.hit_damage(ai, ti) <= 0 {
-                continue;
-            }
-            // Wing slot: emit AirLaunch + ROF only (after death / side gates above).
-            if self.try_air_launch(ai, ti) {
+            // A valid launch consumes the intent before direct-damage filtering.
+            if self.try_air_launch(ai, ti) || self.hit_damage(ai, ti) <= 0 {
                 continue;
             }
             if self.enqueue_shot(s, w, ai, ti) {
@@ -3285,6 +3320,7 @@ impl Battle {
             return false;
         }
         if self.agents[attacker].motion.bridge_fall != 0
+            || self.carried_by_magnet(self.units[attacker].id)
             || self.agents[target].motion.bridge_fall != 0 || self.factory_delivering(attacker)
         {
             return false;
@@ -3331,9 +3367,15 @@ impl Battle {
         if ti >= self.units.len() {
             return None;
         }
-        let air = self.air_target(ti);
+        let air = self.air_target(ti) && !self.holding_magnet(self.units[ai].id, self.units[ti].id);
         let armor = self.agents[ti].spec.map(|s| s.armor).unwrap_or(0);
-        let pref = self.weapon_preference(ai, ti, air);
+        let pref = if self.units[ti].kind == KIND_BASE && self.agents[ai].ballistics[1].designate {
+            naval::WeaponSlotPref::Secondary
+        } else if self.units[ti].kind == KIND_BASE && self.is_drain_weapon(self.units[ai].id, 1) {
+            if self.drainable_target(ti) { naval::WeaponSlotPref::Secondary } else { naval::WeaponSlotPref::Primary }
+        } else {
+            self.weapon_preference(ai, ti, air)
+        };
         let (slot, weapon) =
             select_weapon_pref(spec, air, armor, pref, self.agents[ai].naval.promoted)?;
         Some((slot, weapon, air))
@@ -3417,6 +3459,9 @@ impl Battle {
             Some(_) => match self.select_engage_weapon(attacker, target) {
                 Some((slot, weapon)) => {
                     let minimum = self.agents[attacker].ballistics[usize::from(slot)].minimum_256;
+                    if let Some(spot) = self.drain_station(attacker, target, slot) {
+                        return spot == (self.units[attacker].x, self.units[attacker].y);
+                    }
                     if self.is_ground_drive(attacker) {
                         let gun = &self.agents[attacker].ballistics[usize::from(slot)];
                         return self.vehicle_reach(attacker, target)

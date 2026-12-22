@@ -508,6 +508,7 @@ impl Battle {
         let n = self.order_ids.len();
         for k in 0..n {
             let id = self.order_ids[k];
+            self.drain_stop(id);
             if let Some(i) = self.index_of(id) {
                 self.agents[i].order = Order::Idle;
                 self.agents[i].retaliate = false;

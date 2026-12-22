@@ -243,6 +243,17 @@ impl Canvas {
             };
             let dst_row = &mut self.pixels[dst_off..dst_off + bytes];
 
+            // Designation applies a packed colour mask only to body pixels.
+            // The depth pass already removed all covered source runs.
+            if let Some(mask) = light.designation {
+                for (s,d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                    if s[3] == 0 {continue;}
+                    if is_ground_shadow(s) {blend_over(d,s);continue;}
+                    let channel = |i:usize| (((u32::from(s[i])*gain[i]+sprite_bias)>>12).min(255) as u8) | mask[i];
+                    blend_over(d, &[channel(0),channel(1),channel(2),alpha(s[3])]);
+                }
+                continue;
+            }
             if !img.material.is_empty() {
                 let material=&img.material[src_off/4 .. src_off/4+bytes/4];
                 for ((s,d),&m) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)).zip(material) {

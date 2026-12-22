@@ -359,7 +359,7 @@ impl Battle {
         if b.hp <= 0 || b.kind != KIND_BASE {
             return false;
         }
-        if self.is_controlled(b.id) {
+        if kind != BuildingUse::Grinder && self.is_controlled(b.id) {
             return false;
         }
         if self.building_up(ti) {
@@ -399,7 +399,9 @@ impl Battle {
         if self.agents[ui].mobility == MOBILITY_FLY || self.agents[ui].motion.bridge_fall != 0 {
             return false;
         }
-        if self.is_controlled(u.id) || self.is_carried(u.id) {
+        // Recycling consumes the unit permanently. The current owner can
+        // recycle a captured unit while the control link is still valid.
+        if (kind != BuildingUse::Grinder && self.is_controlled(u.id)) || self.is_carried(u.id) {
             return false;
         }
         if self.control_links().any(|(c, _)| c == u.id) {
@@ -687,6 +689,7 @@ impl Battle {
                 self.agents[ui].retaliate = false;
                 self.agents[ui].maneuver = Maneuver::None;
                 self.agents[ui].path_outside = false;
+                self.detach_scenario_control(&[unit_id]);
                 self.occ_clear_unit_cells(ui);
                 self.units[ui].hp = 0;
                 if side == SIDE_PLAYER && refund > 0 {
@@ -697,6 +700,9 @@ impl Battle {
                     actor: unit_id,
                 });
                 self.record_campaign_event(super::CampaignEvent::Consumed { id: unit_id });
+                if grinding && let Some(quarters) = self.agents[ti].quarters.as_mut() {
+                    quarters.facility_start = Some(self.tick);
+                }
                 self.push_building_pulse(BuildingPulse::Recycled {
                     actor: unit_id,
                     side,
@@ -720,6 +726,10 @@ impl Battle {
                 };
                 self.agents[ui].path_outside = false;
                 if kind == BuildingUse::TankBunker {
+                    if let Some(quarters) = self.agents[ti].quarters.as_mut() {
+                        quarters.facility_start = Some(self.tick);
+                    }
+                    self.register_bunker_berth(building_id);
                     self.set_rolling_heading(ui, super::turret::YAW_CIRCLE / 2);
                 }
                 self.embark_at(ui, size, building_id, true);
@@ -1035,7 +1045,10 @@ mod tests {
         assert!(b.enter(&[2], 1, BuildingUse::TankBunker));
         b.tick_entries();
         assert!(b.is_carried(2));
+        assert_eq!(b.quarters(1).unwrap().facility_start, Some(b.tick_count()));
+        assert_eq!(b.bunker_vehicle(1).unwrap().0, 2);
         assert!(b.exit_building(1));
+        assert!(b.bunker_vehicle(1).is_none());
         assert!(!b.is_carried(2));
     }
 
@@ -1070,6 +1083,7 @@ mod tests {
         b.tick_entries();
         assert!(b.units().iter().any(|u| u.id == 2 && u.hp <= 0));
         assert_eq!(b.credits(), 1050);
+        assert_eq!(b.quarters(1).unwrap().facility_start, Some(b.tick_count()));
         assert_eq!(
             b.building_pulses(),
             &[BuildingPulse::Recycled {

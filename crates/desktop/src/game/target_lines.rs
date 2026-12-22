@@ -254,6 +254,14 @@ impl TargetLines {
         selected: &[u32],
         mut first_paint: impl FnMut(MoveStamp),
     ) -> bool {
+        if !view.match_over {
+            for (source, x, y) in view.session.psychic_aims() {
+                if let Some((sx, sy)) = pose_xy(view.poses, source) {
+                    let (tx, ty) = world_to_screen(view.cam, view.land.world(x, y));
+                    paint_segment(c, sx, sy, tx, ty, ATTACK_COLOR);
+                }
+            }
+        }
         if !self.begin_frame(view.tick, view.match_over) {
             return false;
         }

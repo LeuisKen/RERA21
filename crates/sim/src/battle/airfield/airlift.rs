@@ -62,6 +62,10 @@ impl Battle {
         f.previous_position = [u.x * CELL, u.y * CELL, f.height as i32];
         f.approach = Some((target.0 * CELL, target.1 * CELL));
         f.course = Heading::default();
+        if profile.ammo != 0 {
+            // An armed pass enters the map already pointing at the designated target.
+            f.course.set(approach_heading(target.0 - u.x, target.1 - u.y), 0);
+        }
         f.mount = f.course;
         self.agents[i].motion.air_height = f.height;
         self.agents[i].order = Order::Idle;
@@ -123,6 +127,22 @@ impl Battle {
             AirliftStage::Handoff,
             (u.x, u.y),
         );
+    }
+
+    /// An airstrike breaks off when its load has been released or the
+    /// designation is lost. It has no runway or pad on the battlefield.
+    pub fn withdraw_airstrike(&mut self, id: u32, exit: (i32, i32)) -> bool {
+        let Some(i) = self.index_of(id) else { return false };
+        let Some(stage) = self.airlift_stage(id) else { return false };
+        self.agents[i].order = Order::Idle;
+        self.airlift_waypoint(id, stage, AirliftStage::Departing, exit);
+        true
+    }
+
+    pub fn airstrike_exited(&self, id: u32) -> bool {
+        self.airfield.aircraft.get(&id).is_some_and(|a| {
+            a.state.leg == Leg::Airlift(AirliftStage::Departing) && a.state.approach.is_none()
+        })
     }
 
     pub fn leave_airlift(&mut self, id: u32, exit: (i32, i32)) {

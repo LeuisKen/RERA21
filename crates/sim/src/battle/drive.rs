@@ -444,7 +444,7 @@ impl Battle {
             return self.jumpjet_samples(i).map(|pair| pair.map(TravelSample::at));
         }
         if a.mobility == super::MOBILITY_FLY {
-            return self.airfield.samples(id).map(|pair| pair.map(TravelSample::at));
+            return self.magnet_samples(id).or_else(|| self.airfield.samples(id)).map(|pair| pair.map(TravelSample::at));
         }
         if self.uses_infantry_spots(i) {
             return Some(self.walk_samples(i).map(TravelSample::at));

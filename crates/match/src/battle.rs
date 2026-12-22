@@ -862,6 +862,14 @@ impl Default for BattleSession {
     }
 }
 
+/// Facility art is driven by successful entries, including units kept off the roster.
+#[derive(Clone, Copy)]
+pub enum FacilityPose<'a> {
+    Repair(bool, u32),
+    Recycle(u32),
+    Berth { vehicle: &'a str, hull: u16, mount: Option<(u16, u16)>, elapsed: u32 },
+}
+
 impl BattleSession {
     pub fn new() -> Self {
         Self::default()
@@ -1213,11 +1221,44 @@ impl BattleSession {
         self.visible_capacity_owner(id)?.aircraft_ammo(id)
     }
 
+    pub fn sonic_waves(&self) -> impl Iterator<Item=(u32,u32,u8)> + '_ {
+        self.battle.iter().flat_map(|b| b.sonic_waves())
+    }
+
+    pub fn sonic_rescue(&self, ids: &[u32], target: u32) -> Option<Request> {
+        let b = self.battle.as_ref()?;
+        if !b.is_infested(target) { return None; }
+        let ids: Vec<_> = ids.iter().copied().filter(|&id| b.sonic_rescue(id,target)).collect();
+        (!ids.is_empty()).then_some(Request::ForceAttack { ids, target })
+    }
+
+    pub fn grapple_age(&self, id: u32) -> Option<u32> {
+        self.battle.as_ref()?.grapple_age(id)
+    }
+
+    pub fn underwater_opacity(&self, id: u32) -> u8 {
+        self.battle.as_ref().map_or(255, |b| b.underwater_opacity(id))
+    }
+
+    pub fn designated_targets(&self) -> impl Iterator<Item = (u32,u32)> + '_ {
+        self.wings.designated_targets()
+    }
+
+    /// Empty launchers can have a different hull model until a replacement is ready.
+    pub fn empty_launcher(&self, id: u32) -> bool {
+        self.battle.as_ref().and_then(|b| b.rocket_rack(id))
+            .is_some_and(|(ready, _, alternate)| alternate && ready == 0)
+    }
+
     /// Docked aircraft occupy berths even while reloading.
     pub fn docked_aircraft(&self, id: u32) -> Option<(usize, usize)> {
-        self.visible_capacity_owner(id)?;
+        let battle = self.visible_capacity_owner(id)?;
+        if let Some((ready, total, _)) = battle.rocket_rack(id) {
+            return Some((ready, total));
+        }
         let host = techno_for(&self.unit_meta, self.rules.as_ref()?, id)?;
-        Some(self.wings.docked(id, host.wing.as_ref()?))
+        let wing = host.wing.as_ref()?;
+        wing.strike.is_none().then(|| self.wings.docked(id, wing))
     }
 
     /// Resolve type, size and vehicle status for passengers in a visible cargo row.
@@ -1372,6 +1413,42 @@ impl BattleSession {
         battle.airframe_yaw32(id).or_else(|| battle.render_body_yaw32(id))
     }
 
+    /// Project only visible bodies. An embarked controller uses its host's
+    /// visible position without exposing a passenger identity.
+    pub fn visible_control_links(&self) -> impl Iterator<Item = (u32, u32, u32)> + '_ {
+        self.battle.iter().flat_map(move |b| b.timed_control_links().filter_map(move |(owner, target, age)| {
+            let source = if unit_by_sorted_id(b.units(), owner).is_some() {
+                owner
+            } else {
+                b.open_transporter(owner)?
+            };
+            self.visible_body(source)?;
+            self.visible_body(target)?;
+            Some((source, target, age))
+        }))
+    }
+
+    pub fn visible_magnets(&self) -> impl Iterator<Item = (u32, u32, u8, [u8; 3], u32)> + '_ {
+        self.battle.iter().flat_map(move |b| b.magnetic_links().filter(move |&(owner, target, ..)| {
+            self.visible_body(owner).is_some() && self.visible_body(target).is_some()
+        }))
+    }
+
+    pub fn visible_drains(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
+        self.battle.iter().flat_map(move |b| b.drain_links().filter(move |&(owner, target)| {
+            self.visible_body(owner).is_some() && self.visible_body(target).is_some()
+        }))
+    }
+
+    pub fn psychic_aims(&self) -> impl Iterator<Item = (u32, i32, i32)> + '_ {
+        self.battle.iter().flat_map(move |b| b.psychic_lines().iter().filter_map(move |line| {
+            let detector = unit_by_sorted_id(b.units(), line.detector)?;
+            if detector.side != 0 || detector.hp <= 0 { return None; }
+            self.visible_body(line.target)?;
+            Some((line.target, line.x, line.y))
+        }))
+    }
+
     fn visible_body(&self, id: u32) -> Option<&Battle> {
         let battle = self.battle.as_ref()?;
         let unit = unit_by_sorted_id(battle.units(), id)?;
@@ -1416,6 +1493,35 @@ impl BattleSession {
 
     pub fn factory_roof_open(&self, id: u32) -> bool {
         self.battle.as_ref().is_some_and(|b| b.factory_roof_open(id))
+    }
+
+    /// Carrying a load or digging, with a deterministic per-action age.
+    pub fn worker_animation(&self, id: u32) -> Option<(bool, u32)> {
+        let phase = self.harvest.worker_animation(id)?;
+        self.visible_body(id)?;
+        Some(phase)
+    }
+
+    pub fn facility_pose(&self, id: u32) -> Option<FacilityPose<'_>> {
+        let battle = self.battle.as_ref()?;
+        if let Some((active, age)) = self.service_arm(id) {
+            return Some(FacilityPose::Repair(active, age));
+        }
+        let q = battle.quarters(id)?;
+        let elapsed = battle.tick_count().saturating_sub(q.facility_start?);
+        let unit = unit_by_sorted_id(battle.units(), id)?;
+        if !unit_visible(unit, self.vision.as_ref(), battle) {
+            return None;
+        }
+        if q.grinding {
+            return Some(FacilityPose::Recycle(elapsed));
+        }
+        if q.bunker {
+            let (passenger, hull, mount) = battle.bunker_vehicle(id)?;
+            let vehicle = self.unit_meta.get(&passenger)?.type_id.as_deref()?;
+            return Some(FacilityPose::Berth { vehicle, hull, mount, elapsed });
+        }
+        None
     }
 
     pub fn service_arm(&self, id: u32) -> Option<(bool, u32)> {
@@ -1816,7 +1922,7 @@ impl BattleSession {
                 if battle.can_infiltrate(id, target) {
                     return Some(Request::Infiltrate { id, target });
                 }
-                if battle.can_demolish(id, target) && battle.is_shelter(target) {
+                if battle.can_demolish(id, target) {
                     return Some(Request::Demolish { id, target });
                 }
             }
@@ -2915,6 +3021,7 @@ impl BattleSession {
             {
                 let battle = self.battle.as_mut().unwrap();
                 // Spawn / recover wing craft from this tick's AirLaunch requests.
+                self.wings.strike_tick(battle, self.rules.as_ref(), &self.support, &mut self.unit_meta, &mut self.next_id);
                 self.wings.tick(
                     battle,
                     self.rules.as_ref(),
@@ -3152,6 +3259,14 @@ impl BattleSession {
                 continue;
             }
             let name = match event.kind {
+                CombatVisualKind::BridgeBlast => self.rules.as_ref().and_then(|rules| {
+                    // Cosmetic variants must not advance the scenario stream.
+                    let clips = &rules.general.bridge_explosions;
+                    let offset = event.x as u32 ^ (event.y as u32).rotate_left(16) ^ event.tick;
+                    let mix = offset.wrapping_mul(2_654_435_761);
+                    let index = (u64::from(mix) * clips.len() as u64) >> 32;
+                    clips.get(index as usize).cloned()
+                }),
                 CombatVisualKind::ChargeBlast => self.charge_animation().map(str::to_owned),
                 CombatVisualKind::InfantryDeath(1 | 2)
                 | CombatVisualKind::AirborneInfantryDeath(_)
@@ -3833,7 +3948,7 @@ impl BattleSession {
             else {
                 return BattleResponse::error("invalid_request");
             };
-            if !battle.is_shelter(target) {
+            if !battle.can_demolish(id, target) {
                 return BattleResponse::error("invalid_request");
             }
             if let Some(vision) = self.vision.as_ref() {
@@ -4280,6 +4395,7 @@ impl BattleSession {
             &mut self.next_id,
             &mut income,
         );
+        self.harvest.flush_crew_morphs(battle, rules, &mut self.factory, &mut self.unit_meta);
         // Facility cash / self-heal / spy settle + stolen-tech catalog updates.
         self.facilities.tick_with_factory(
             battle,
@@ -8629,6 +8745,7 @@ mod tests {
             locomotor: None,
             speed_class: None,
             jumpjet: None,
+            lift_motion: [0; 7],
             drive_acceleration: None,
             marquee: Some(true),
             selectable_combatant: true,
@@ -8724,6 +8841,7 @@ mod tests {
             locomotor: None,
             speed_class: None,
             jumpjet: None,
+            lift_motion: [0; 7],
             drive_acceleration: None,
             marquee: Some(true),
             selectable_combatant: true,

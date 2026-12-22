@@ -56,6 +56,9 @@ impl BattleSession {
     }
 
     pub fn building_ground(&self, id: u32) -> Option<BuildingGround> {
+        if self.miner_morph(id) == Some(true) {
+            return Some(BuildingGround::Relocate);
+        }
         let (techno, _) = self.ready_producer(id)?;
         if techno.construction_yard {
             let rules = self.rules.as_ref()?;
@@ -126,10 +129,10 @@ impl BattleSession {
 
     fn depart_yard(&mut self, order: Packing) {
         let id = order.id;
-        let Some((t, _)) = self.ready_producer(id) else {
+        let Some(t) = self.rules.as_ref().and_then(|r| techno_for(&self.unit_meta, r, id)) else {
             return;
         };
-        if t.index != order.type_index || !t.construction_yard {
+        if t.index != order.type_index || self.building_ground(id) != Some(BuildingGround::Relocate) {
             return;
         }
         let Some(b) = self.battle.as_mut() else {

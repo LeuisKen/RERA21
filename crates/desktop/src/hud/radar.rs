@@ -24,7 +24,6 @@ const VIEW_H: i32 = 960;
 const COLOR_OWN: [u8; 4] = [57, 252, 57, 255];
 const COLOR_ENEMY: [u8; 4] = [252, 57, 57, 255];
 const COLOR_NEUTRAL: [u8; 4] = [200, 200, 200, 255];
-const COLOR_SELECT: [u8; 4] = [255, 255, 255, 255];
 const COLOR_CAMERA: [u8; 4] = [230, 230, 200, 255];
 
 const RADAR_TYPE_IDS: &[&str] = &["GAAIRC", "AMRADR", "GARADR", "NARADR", "NAPSIS", "YARADR"];
@@ -79,11 +78,8 @@ impl RadarSources {
     }
 }
 
-/// Minimap blip: selection first, neutral gray, then skirmish seat RGB, else campaign own/enemy.
-pub fn radar_unit_rgba(side: u8, selected: bool, seat_colors: &[Option<u8>; 10]) -> [u8; 4] {
-    if selected {
-        return COLOR_SELECT;
-    }
+/// Minimap blip: neutral gray, then skirmish seat RGB, else campaign own/enemy.
+pub fn radar_unit_rgba(side: u8, seat_colors: &[Option<u8>; 10]) -> [u8; 4] {
     if side == 3 {
         return COLOR_NEUTRAL;
     }
@@ -101,7 +97,6 @@ pub fn draw_radar_contents(
     mini: (i32, i32, i32, i32),
     land: &Terrain,
     units: &[UnitDto],
-    selected: &[u32],
     seat_colors: &[Option<u8>; 10],
     owners: Option<(&rera21_match::battle::BattleSession, &crate::art::Art)>,
     vision: Option<VisionSnap<'_>>,
@@ -114,11 +109,10 @@ pub fn draw_radar_contents(
         return;
     }
     let unit_color = |unit: &UnitDto| {
-        let selected = selected.contains(&unit.id);
-        if !selected && let Some(color) = owners.and_then(|(session, art)| art.campaign_dot(session, unit)) {
+        if let Some(color) = owners.and_then(|(session, art)| art.campaign_dot(session, unit)) {
             return color;
         }
-        radar_unit_rgba(unit.side, selected, seat_colors)
+        radar_unit_rgba(unit.side, seat_colors)
     };
     let (mx, my, mw, mh) = mini;
     if mw <= 0 || mh <= 0 {
@@ -474,21 +468,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn radar_unit_rgba_selection_neutral_seat_and_campaign() {
+    fn radar_unit_rgba_neutral_seat_and_campaign() {
         let mut seats = [None; 10];
-        assert_eq!(radar_unit_rgba(1, true, &seats), COLOR_SELECT);
-        assert_eq!(radar_unit_rgba(3, false, &seats), COLOR_NEUTRAL);
-        assert_eq!(radar_unit_rgba(0, false, &seats), COLOR_OWN);
+        assert_eq!(radar_unit_rgba(1, &seats), COLOR_ENEMY);
+        assert_eq!(radar_unit_rgba(3, &seats), COLOR_NEUTRAL);
+        assert_eq!(radar_unit_rgba(0, &seats), COLOR_OWN);
         seats[4] = Some(2);
         let rgb = crate::art::PLAYER_COLORS[2];
         assert_eq!(
-            radar_unit_rgba(4, false, &seats),
+            radar_unit_rgba(4, &seats),
             [rgb[0], rgb[1], rgb[2], 255]
         );
         let campaign = [None; 10];
-        assert_eq!(radar_unit_rgba(0, false, &campaign), COLOR_OWN);
-        assert_eq!(radar_unit_rgba(1, false, &campaign), COLOR_ENEMY);
-        assert_eq!(radar_unit_rgba(3, false, &campaign), COLOR_NEUTRAL);
+        assert_eq!(radar_unit_rgba(0, &campaign), COLOR_OWN);
+        assert_eq!(radar_unit_rgba(1, &campaign), COLOR_ENEMY);
+        assert_eq!(radar_unit_rgba(3, &campaign), COLOR_NEUTRAL);
     }
 
     #[test]

@@ -144,6 +144,10 @@ pub(crate) struct Support {
 }
 
 impl Support {
+    pub(super) fn sortie_edge(&self, b: &mut Battle, side: u8) -> (i32, i32) {
+        self.flights.edge(b, side)
+    }
+
     pub(super) fn configure_airspace(&mut self, req: &super::StartRequest, rules: Option<&Rules>) {
         self.flights.configure(req);
         let Some(rules) = rules else { return };

@@ -109,6 +109,7 @@ impl<'a> FrameLight<'a> {
 #[derive(Clone, Copy)]
 pub(crate) struct BodyLight {
     pub(crate) sprite: [u32; 3],
+    pub(crate) designation: Option<[u8; 3]>,
     /// Only unit palettes have an independently lit band at 240..=254.
     pub(crate) emissive: Option<u32>,
     indirect: [i32; 3],
@@ -119,6 +120,7 @@ impl From<[u32; 3]> for BodyLight {
     fn from(sprite: [u32; 3]) -> Self {
         let direct = sprite.map(|v| v.min(65535) as i32);
         Self {
+            designation: None,
             sprite,
             emissive: None,
             direct,
@@ -158,6 +160,7 @@ impl BodyLight {
             })
         };
         Self {
+            designation: None,
             sprite,
             emissive: Some((row * 4096 / 6).min(4096)),
             indirect: coeff(0.8),

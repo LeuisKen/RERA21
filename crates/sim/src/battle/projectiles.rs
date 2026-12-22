@@ -18,6 +18,9 @@ pub use fragments::{FragmentEffect, FragmentSample};
 pub use animation::ImpactTiming;
 mod arc;
 mod guidance;
+mod rocket;
+mod sonic;
+pub use rocket::RocketRules;
 mod lead;
 mod terrain;
 pub(super) use guidance::{bearing as mount_bearing, phase_wave, SCALE as WAVE_SCALE};
@@ -94,6 +97,14 @@ pub struct Ballistics {
     pub burst_delays: [u8; 7],
     pub minimum_256: u32,
     pub launch_ticks: u16,
+    pub rocket: Option<RocketRules>,
+    pub designate: bool,
+    /// This weapon can fire while submerged or cloaked.
+    pub silent_fire: bool,
+    /// No hull alignment required for this particular weapon slot.
+    pub omni_fire: bool,
+    /// Per-cell wave damage. Sonic weapons do not emit a direct-impact projectile.
+    pub sonic_damage: u16,
     pub acceleration_q8: u16,
     /// Fire-tracer RGB when the bound weapon slot has `IsRadBeam`; else `None`.
     pub beam: Option<[u8; 3]>,
@@ -166,6 +177,8 @@ pub(super) struct Projectiles {
     jitter_rearm: bool,
     burst_tails: BTreeMap<u32, BurstTail>,
     flights: Vec<Flight>,
+    waves: Vec<sonic::Wave>,
+    racks: BTreeMap<u32, rocket::Rack>,
     holds: Vec<RoundHold>,
     timings: Vec<ImpactTiming>,
     muzzle_ticks: Vec<alloc::boxed::Box<[Option<u32>]>>,
@@ -216,6 +229,8 @@ struct BoundDrain {
 struct Flight {
     /// Row of a newly launched guided round, valid only during this visit.
     launch_row: Option<usize>,
+    /// One-based rail on the launcher. Zero identifies conventional ordnance.
+    rail: u8,
     inviso: bool,
     cluster: Option<u32>,
     missile: Option<guidance::Missile>,
@@ -389,12 +404,16 @@ impl Battle {
             .binary_search_by_key(&id, |b| b.id)
         {
             Ok(idx) => {
-                self.projectiles.drain_flags[idx].slots = slots;
+                if primary || secondary {
+                    self.projectiles.drain_flags[idx].slots = slots;
+                } else {
+                    self.projectiles.drain_flags.remove(idx);
+                }
             }
             Err(idx) => {
-                self.projectiles
-                    .drain_flags
-                    .insert(idx, BoundDrain { id, slots });
+                if primary || secondary {
+                    self.projectiles.drain_flags.insert(idx, BoundDrain { id, slots });
+                }
             }
         }
         true
@@ -479,6 +498,7 @@ impl Battle {
     /// this pass. Removing a slot moves its successor into the slot just
     /// visited. Keep that successor for the next tick. Compact in one pass.
     pub(super) fn visit_projectiles(&mut self, start: usize) {
+        self.advance_sonic();
         if start == self.projectiles.flights.len() && self.projectiles.animations.is_empty() {
             return;
         }
@@ -542,7 +562,7 @@ impl Battle {
                 flight.due_tick = flight.due_tick.saturating_add(1);
                 guidance::Course::Flying
             } else {
-                self.guide_missile(&mut flight)
+                if flight.rail != 0 { self.fly_rocket(&mut flight) } else { self.guide_missile(&mut flight) }
             };
             let removed = !matches!(course, guidance::Course::Flying);
             skipped += usize::from(removed);
@@ -608,7 +628,29 @@ impl Battle {
         let Some(payload) = self.shot_payload(ai, ti, cell) else {
             return false;
         };
+        if self.agents[ai].area_slot == Some(payload.0) {
+            return self.enqueue_area(index, output, ai);
+        }
         self.launch_payload(index, output, ai, ti, cell, payload, None)
+    }
+
+    /// Area fire targets the firer's own cell. It has no contact to track,
+    /// but shares the normal fire, reload, impact and animation pipeline.
+    pub(super) fn enqueue_area(&mut self, index: usize, output: usize, ai: usize) -> bool {
+        let agent = &self.agents[ai];
+        let (Some(slot), Some(spec)) = (agent.area_slot, agent.spec.as_ref()) else { return false };
+        let weapon = match slot {
+            0 => super::primary_weapon(spec),
+            1 if spec.secondary.is_some() => super::secondary_weapon(spec.secondary.as_ref().unwrap()),
+            _ => return false,
+        };
+        let shooter = self.units[ai];
+        self.shot_buf[index].to = 0;
+        self.shot_buf[index].tx = shooter.x;
+        self.shot_buf[index].ty = shooter.y;
+        let payload = (slot, agent.ballistics[slot as usize], weapon.damage, *weapon.verses,
+            weapon.rof, weapon.targets);
+        self.launch_payload(index, output, ai, None, (shooter.x, shooter.y), payload, None)
     }
 
     /// A passenger fires from its carrier's position. The weapon, cooldown,
@@ -641,6 +683,12 @@ impl Battle {
         let from_y = self.units[ai].y;
         let from_id = rider.map_or(self.units[ai].id, |_| self.shot_buf[index].from);
         let to_id = ti.map_or(0, |i| self.units[i].id);
+        let rail = if let Some(kind) = ballistics.rocket {
+            let Some(index) = self.available_rail(from_id).filter(|&n| n < usize::from(kind.count)) else {
+                return false;
+            };
+            (index + 1) as u8
+        } else { 0 };
         // The stored index names the preceding gap. Mirror the lateral
         // component before rotating this shot, never the bound weapon.
         let passenger = rider.map(|i| self.transport.rider_combat(i));
@@ -684,7 +732,7 @@ impl Battle {
         if let Some(ti) = ti && self.is_drain_weapon(from_id, slot) {
             let range_cells = self
                 .select_engage_weapon(ai, ti)
-                .map(|(_, w)| w.range_256.saturating_div(256))
+                .map(|(_, w)| w.range_256.saturating_add(255).div_euclid(256))
                 .unwrap_or(0);
             self.rearm_weapon(ai, rider, from_id, to_id, &ballistics, rof);
             let _ = self.drain_attach(from_id, to_id, range_cells);
@@ -841,7 +889,29 @@ impl Battle {
             let position = self.shell_origin(ai, ballistics.mount, yaw32, hull_yaw32);
             self.shot_buf[index].effect.projectile_position = Some(position);
         }
+        if let Some(kind) = ballistics.rocket {
+            let mut origin = self.shell_origin(ai, ballistics.mount, yaw32, hull_yaw32);
+            origin[2] = origin[2].saturating_add(10);
+            if kind.raise != 0 {
+                origin[0] = origin[0].saturating_sub(40);
+                origin[1] = origin[1].saturating_sub(40);
+            }
+            let floor = self.missile_target(Some(ai), 0, 0)[2];
+            let mut target = self.missile_target(None, flight_aim_x, flight_aim_y);
+            if collision == ImpactCollision::None && let Some(fp) = self.footprint(to_id) {
+                target[0] = target[0].saturating_add((fp.w - 1).saturating_mul(128));
+                target[1] = target[1].saturating_add((fp.h - 1).saturating_mul(128));
+                flight_aim_x = (target[0] + 128).div_euclid(256);
+                flight_aim_y = (target[1] + 128).div_euclid(256);
+            }
+            if collision == ImpactCollision::OnBridge {
+                target[2] = self.missile_target(ti, flight_aim_x, flight_aim_y)[2];
+            }
+            self.shot_buf[index].effect.projectile_position = Some(origin);
+            self.launch_rocket(from_id, usize::from(rail - 1), kind, ballistics, origin, target, hull_yaw32, floor);
+        }
         let record = Flight {
+            rail,
             launch_row: missile.map(|_| output),
             inviso: ballistics.inviso,
             cluster: ballistics.cluster,
@@ -888,7 +958,19 @@ impl Battle {
             rad_radius_256: impact.rad_radius_256,
         };
 
-        self.projectiles.flights.push(record);
+        if ballistics.sonic_damage != 0 && ti.is_some() {
+            self.shot_buf[index].flight = 0;
+            self.shot_buf[index].style = 0;
+            let round = Flight {
+                damage: i32::from(ballistics.sonic_damage),
+                affects_allies: self.is_berserk(from_id),
+                contact_point: None,
+                missile: None, shell: None, ..record
+            };
+            self.projectiles.waves.push(sonic::Wave { round, age: 0 });
+        } else {
+            self.projectiles.flights.push(record);
+        }
         // This animation follows the round in object order. Its removal can
         // postpone the first visit of a later round, even with no image.
         if let Some(duration) = ballistics.muzzle_id.checked_sub(1)
@@ -1322,6 +1404,13 @@ impl Battle {
             let _ = self.create_rad_site_256(impact_x, impact_y, flight.rad_level, flight.rad_radius_256);
         }
 
+        // The gas payload is a status duration, not damage to a primary
+        // victim. A cell detonation also applies when the centre is empty.
+        if flight.spread_256 != 0 && self.warhead_effects(flight.from_id, flight.slot).psychedelic {
+            self.resolve_blast(&flight, (impact_x, impact_y), homing_alive, false, Some(impact_index));
+            return;
+        }
+
         // Special warhead on the aimed primary before ordinary splash / terrain.
         // Consuming warheads skip HP splash and terrain (baseline detonateNormally=false).
         let mut detonate_normally = true;
@@ -1366,7 +1455,8 @@ impl Battle {
         delay_kill_primary: bool,
         impact_index: Option<usize>,
     ) {
-        if flight.wall || flight.wall_absolute || flight.wood {
+        let effects = self.warhead_effects(flight.from_id, flight.slot);
+        if !effects.psychedelic && (flight.wall || flight.wall_absolute || flight.wood) {
             let damage = if flight.wall_absolute { -1 } else { flight.damage };
             self.wall_blast((impact_x, impact_y), flight.spread_256, damage,
                 !flight.wall && !flight.wall_absolute);
@@ -1426,6 +1516,17 @@ impl Battle {
             );
             if applied == 0 {
                 continue;
+            }
+            if effects.psychedelic || effects.psychic_damage {
+                if self.status_immune_psionics(victim_id) {
+                    continue;
+                }
+                if effects.psychedelic {
+                    if self.units[vi].kind != super::KIND_BASE && applied > 0 {
+                        self.status_berserk_start(vi, applied as u32);
+                    }
+                    continue;
+                }
             }
             // Veteran STRONGER divides received damage (baseline Warhead.computeDamage).
             applied = Self::apply_armor_q16(applied, self.veteran_armor_q16(victim_id));
@@ -1506,7 +1607,9 @@ impl Battle {
 
         // Finish direct and area damage on the original layer. A collapse
         // removes ground victims and detaches actors from the deck.
-        self.apply_terrain_damage(flight, impact_x, impact_y);
+        if !effects.psychedelic && !effects.psychic_damage {
+            self.apply_terrain_damage(flight, impact_x, impact_y);
+        }
         if primary_hurt {
             self.retaliate_from_primary(flight);
         }
@@ -1632,7 +1735,16 @@ impl Battle {
         }
         let id = self.units[ui].id;
         let dist = if let Some(position) = flight.missile.map(|m| m.position).or(flight.contact_point) {
-            let target = self.missile_target(Some(ui), impact_x, impact_y);
+            let mut target = self.missile_target(Some(ui), impact_x, impact_y);
+            if self.units[ui].kind == super::KIND_BASE && let Some(fp) = self.footprint(id) {
+                // Only the part of the blast outside the foundation falls
+                // off. The origin cell is not the whole structure.
+                for (axis, cells) in [fp.w, fp.h].into_iter().enumerate() {
+                    let first = target[axis];
+                    let last = first.saturating_add((cells - 1).saturating_mul(256));
+                    target[axis] = position[axis].clamp(first, last);
+                }
+            }
             let physical = scatter::distance(position, target);
             if flight.contact_point.is_some()
                 && self.agents[ui].motion.air_height >= super::AIR_TARGET_HEIGHT
@@ -1787,6 +1899,10 @@ impl Battle {
         self.projectiles.bridge_strength = Some(if enabled { strength.max(1) } else { 0 });
     }
 
+    pub(super) fn bridge_damage_enabled(&self) -> bool {
+        self.projectiles.bridge_strength != Some(0)
+    }
+
     fn admits_bridge_hit(&mut self, flight: &Flight, x: i32, y: i32) -> bool {
         if !flight.wall || flight.damage <= 0 {
             return false;
@@ -1902,6 +2018,7 @@ impl Battle {
                 launch_row: None,
                 inviso: false,
                 cluster: None,
+                rail: 0,
                 missile: None,
                 shell: None,
                 contact_point: None,
@@ -1974,6 +2091,7 @@ impl Battle {
                 launch_row: None,
                 inviso: false,
                 cluster: None,
+                rail: 0,
                 missile: None,
                 shell: None,
                 contact_point: None,
@@ -2847,6 +2965,48 @@ mod tests {
     }
 
     #[test]
+    fn launched_rail_samples_tilt_then_boost_and_cannot_reload_before_impact() {
+        let mut b = Battle::new(14, 4, vec![
+            u(1, SIDE_PLAYER, KIND_TANK, 1, 1),
+            u(2, SIDE_ENEMY, KIND_BASE, 10, 1),
+        ], open_map(14, 4));
+        assert!(b.reserve_structure(2, 3, 2));
+        let mut gun = gunner(20, 5);
+        gun.range_256 = 12 * 256;
+        assert!(b.configure(1, gun));
+        assert!(b.configure(2, unarmed()));
+        let rules = super::RocketRules {
+            count: 1, pause: 0, tilt: 60, initial: 430, final_pitch: 1024, turn: 65,
+            altitude: 768, body: 256, lazy: true, regen: 40, alternate: true, raise: 0,
+        };
+        let shot = Ballistics { style:1, speed_256:38, acceleration_q8:102,
+            spread_256: 256, edge_1000: 250, launch_ticks:60, rocket:Some(rules), ..Default::default() };
+        assert!(b.configure_ballistics(1,shot, Ballistics::default()));
+        b.attack(&[1],2);
+        b.tick();
+        let start = b.missile_samples().next().unwrap();
+        assert_eq!(b.rocket_rack(1), Some((0,1,true)));
+        let health = hp(&b, 2);
+        for _ in 0..30 { b.tick(); }
+        let tilt = b.missile_samples().next().unwrap();
+        assert_eq!(start.position, tilt.position);
+        assert!(start.velocity[2] < tilt.velocity[2]);
+        let mut high = 0;
+        for _ in 0..300 {
+            b.tick();
+            if !b.impacts().is_empty() {break;}
+            assert!(b.shots().is_empty());
+            high = high.max(b.missile_samples().next().unwrap().position[2]);
+        }
+        assert!(high >= 768);
+        assert_eq!(b.impacts().len(), 1);
+        assert_eq!(hp(&b,2), health - 20);
+        b.order_stop(&[1]);
+        for _ in 0..39 { b.tick(); }
+        assert_eq!(b.rocket_rack(1), Some((0,1,true)));
+    }
+
+    #[test]
     fn missile_pod_prep_plus_flight_hits_after_94_ticks() {
         // Type=Pod Speed=32, distance 8, Pause+Tilt 20+10 → 64 travel + 30 prep = 94.
         // Damage 200 × 50% verses → 100 HP.
@@ -3063,6 +3223,45 @@ mod tests {
             beam: None,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn wave_reaches_intervening_hulls_before_its_target_without_direct_damage() {
+        let mut b = Battle::new(
+            7, 1,
+            vec![u(1,SIDE_PLAYER,KIND_TANK,0,0),u(2,SIDE_ENEMY,KIND_TANK,1,0),
+                 u(3,SIDE_ENEMY,KIND_TANK,4,0),u(4,SIDE_ENEMY,KIND_TANK,6,0)],
+            open_map(7,1),
+        );
+        b.configure(1,gunner(4,120));
+        for id in 2..=4 {b.configure(id,unarmed());}
+        let pulse = Ballistics { sonic_damage:10, silent_fire:true, ..splash_ballistics(26) };
+        b.configure_ballistics(1, pulse, Ballistics::default());
+        let initial = hp(&b,3);
+        b.attack(&[1],3);
+        for _ in 0..7 { b.tick(); }
+        assert_eq!(hp(&b,3),initial);
+        assert!(hp(&b,2)<initial);
+        assert_eq!(b.sonic_waves().count(),1);
+        for _ in 0..20 { b.tick(); }
+        assert!(hp(&b,3)<initial);
+        assert_eq!(hp(&b,4),initial);
+        assert_eq!(b.sonic_waves().count(),0);
+    }
+
+    #[test]
+    fn simultaneous_underwater_wounds_all_trigger_surface() {
+        let units = (1..=80).map(|id| u(id, SIDE_PLAYER, KIND_TANK, id as i32, 0)).collect();
+        let mut b = Battle::new(81,1,units,open_map(81,1));
+        for id in 1..=80 {
+            let profile = super::super::NavalProfile {
+                underwater:true, cloaking_speed:1, cloak_delay:18,..Default::default()
+            };
+            assert!(b.configure_naval(id,profile));
+            b.projectiles.wounds.push((id,SIDE_PLAYER,KIND_TANK,0,SIDE_ENEMY,5));
+        }
+        b.tick_dives();
+        assert!((1..=80).all(|id| !b.is_submerged(id)));
     }
 
     /// Stack enemy ground + flyer on one cell; dual-layer splash must hit both once.
@@ -4188,6 +4387,68 @@ mod tests {
     }
 
     #[test]
+    fn area_discharge_is_centered_on_firer_and_uses_each_victims_armor() {
+        use super::super::control::WarheadEffects;
+        for confusion in [false, true] {
+            let mut b = Battle::new(10, 5, vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 2, 2),
+                u(2, SIDE_ENEMY, KIND_INFANTRY, 1, 2),
+                u(3, SIDE_ENEMY, KIND_TANK, 4, 2),
+                u(4, SIDE_ENEMY, KIND_INFANTRY, 2, 3),
+                u(5, SIDE_ENEMY, KIND_INFANTRY, 7, 2),
+            ], open_map(10, 5));
+            b.configure(1, gunner(10, 45));
+            for id in 2..=5 { b.configure(id, unarmed()); }
+            b.configure_status(4, 1, true, false, true, true, false, true, false);
+            b.configure_warhead(1, 0, WarheadEffects {
+                psychedelic: confusion,
+                psychic_damage: !confusion,
+                ..Default::default()
+            });
+            b.configure_ballistics(1, Ballistics {
+                spread_256: 3 * 256, edge_1000: 1000, ..Default::default()
+            }, Ballistics::default());
+            b.configure_area_deploy(1, Some(0));
+            let before = b.units.clone();
+            assert!(b.toggle_stance(1));
+            assert!(!b.toggle_stance(1));
+            b.tick();
+            assert_eq!(b.shots().len(), 1);
+            assert_eq!((b.shots()[0].tx, b.shots()[0].ty), (2, 2));
+            assert!(!b.can_toggle_stance(1));
+            for unit in before {
+                let near = matches!(unit.id, 2 | 3);
+                assert_eq!(b.is_berserk(unit.id), near && confusion);
+                let loss = if near && !confusion { 10 } else { 0 };
+                assert_eq!(b.units[ai(&b, unit.id)].hp, unit.hp - loss);
+            }
+        }
+    }
+
+    #[test]
+    fn generator_drain_is_not_refinery_income_and_stop_releases_the_grid() {
+        let mut b = Battle::new(6, 3, vec![
+            u(1, SIDE_PLAYER, KIND_TANK, 1, 1),
+            u(2, SIDE_ENEMY, KIND_BASE, 2, 1),
+        ], open_map(6, 3));
+        b.configure_status(2, 1, false, true, false, true, false, false, false);
+        b.configure_drain_target(2, false, true);
+        let initial = b.credits();
+        assert!(b.drain_attach(1, 2, 2));
+        assert!(b.grid_drained(SIDE_ENEMY));
+        assert!(!b.grid_drained(SIDE_PLAYER));
+        for _ in 0..64 {
+            b.tick = b.tick.saturating_add(1);
+            b.tick_status();
+        }
+        assert_eq!(b.credits(), initial);
+        assert!(b.drain_stop(1));
+        b.tick_status();
+        assert!(!b.grid_drained(SIDE_ENEMY));
+        assert!(!b.is_drain_victim(2));
+    }
+
+    #[test]
     fn warhead_hit_consumes_ordinary_splash_hp() {
         use super::super::control::WarheadEffects;
         let mut b = Battle::new(
@@ -4466,6 +4727,7 @@ mod tests {
             launch_row: None,
             inviso: false,
             cluster: None,
+            rail: 0,
             missile: None,
             shell: None,
             contact_point: None,

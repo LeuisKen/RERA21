@@ -174,6 +174,8 @@ pub(super) struct BodyTurn {
     pub turning: bool,
     /// Script actually changed facing; cleared on move / morph / appear.
     pub scripted: bool,
+    /// A standing infantry aim holds until the next stride or scripted turn.
+    aimed: bool,
     drive: DriveTurn,
 }
 
@@ -309,6 +311,7 @@ impl Battle {
                     step32,
                     turning: false,
                     scripted: false,
+                    aimed: false,
                     drive: DriveTurn::default(),
                 });
             }
@@ -393,7 +396,7 @@ impl Battle {
         {
             return self.body_yaw32(id);
         }
-        a.body.filter(|body| body.scripted).map(|body| body.yaw32)
+        a.body.filter(|body| body.scripted || body.aimed).map(|body| body.yaw32)
     }
 
     /// True when the unit has no active scripted body turn (missing / idle).
@@ -453,6 +456,7 @@ impl Battle {
                     step32: 0,
                     turning: false,
                     scripted: false,
+                    aimed: false,
                     drive: DriveTurn::default(),
                 });
             }
@@ -856,7 +860,10 @@ impl Battle {
                 continue;
             }
             let (x, y) = if let Order::AttackGround { x, y } = self.agents[ui].order {
-                if !self.in_ground_range(ui, x, y) {
+                if !self.in_ground_range(ui, x, y)
+                    || self.ground_weapon(ui, x, y).is_some_and(|(slot,_)|
+                        self.agents[ui].ballistics[usize::from(slot)].omni_fire)
+                {
                     continue;
                 }
                 (x, y)
@@ -868,6 +875,9 @@ impl Battle {
                 let Some(ti) = self.index_of(target) else {
                     continue;
                 };
+                if self.hull_free_fire(ui, ti) {
+                    continue;
+                }
                 let contact = matches!(self.agents[ui].order, Order::Attack { .. })
                     && self.charge_weapon_vs(ui, ti);
                 if self.units[ti].hp <= 0
@@ -902,6 +912,11 @@ impl Battle {
                 continue;
             }
             let desired = yaw32_from_delta(dx, dy);
+            if self.units[ui].kind == super::KIND_INFANTRY && self.agents[ui].motion.jet == 0
+                && let Some(hull) = self.agents[ui].body.as_mut()
+            {
+                hull.aimed = true;
+            }
             let step32 = body.step32;
             let yaw_now = body.yaw32;
             if yaw_now == desired {
@@ -989,6 +1004,7 @@ impl Battle {
             body.desired_yaw32 = yaw;
             body.turning = false;
             body.scripted = false;
+            body.aimed = false;
             body.drive = DriveTurn::default();
         }
         self.sync_turret_hull(ui, yaw);
@@ -1020,6 +1036,7 @@ impl Battle {
     pub(super) fn clear_scripted_body(&mut self, ui: usize) {
         if let Some(body) = self.agents[ui].body.as_mut() {
             body.scripted = false;
+            body.aimed = false;
             body.turning = false;
             body.drive = DriveTurn::default();
         }
@@ -1077,10 +1094,17 @@ impl Battle {
         plain_abs_yaw(tur.desired_yaw32, tur.yaw32) < gate
     }
 
+    fn hull_free_fire(&self, ui: usize, ti: usize) -> bool {
+        let guns = &self.agents[ui].ballistics;
+        (guns[0].omni_fire || guns[1].omni_fire)
+            && self.tracked_weapon(ui, ti)
+                .is_some_and(|(slot, _)| guns[usize::from(slot)].omni_fire)
+    }
+
     /// Hull fire gate for units without a turret. Turret / unbound / omni ⇒ allow.
     /// Same plain-abs / ordinary gate as the non-guided turret path; judge before turn.
     pub(super) fn body_may_fire(&self, ui: usize, ti: usize) -> bool {
-        self.body_facing_cell(ui, self.units[ti].x, self.units[ti].y)
+        self.hull_free_fire(ui, ti) || self.body_facing_cell(ui, self.units[ti].x, self.units[ti].y)
     }
 
     pub(super) fn body_facing_cell(&self, ui: usize, x: i32, y: i32) -> bool {
@@ -2563,6 +2587,33 @@ mod tests {
         b.tick();
         let u = b.units().iter().find(|x| x.id == 1).unwrap();
         assert_ne!((u.x, u.y), (1, 1), "unbound advances immediately");
+    }
+
+    #[test]
+    fn infantry_faces_its_last_shot_until_the_next_stride() {
+        let mut b = Battle::new(
+            3, 8,
+            vec![u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1), u(2, SIDE_ENEMY, KIND_INFANTRY, 1, 6)],
+            open_map(3, 8),
+        );
+        b.set_campaign(true);
+        assert!(b.configure(1, armed(6, 1000, 1)));
+        assert!(b.configure(2, unarmed()));
+        assert!(b.configure_body_turn(1, STEP_ROT8));
+        assert!(b.seed_body_yaw(1, 0));
+        b.attack(&[1], 2);
+        for _ in 0..80 {
+            b.tick();
+        }
+        assert!(b.index_of(2).is_none());
+        assert_eq!(b.infantry_body_yaw32(1), Some(180 * 32));
+        assert_eq!(b.scripted_body_yaw32(1), None);
+        b.move_to(&[1], 2, 1);
+        for _ in 0..48 {
+            b.tick();
+        }
+        assert_eq!(b.units[0].x, 2);
+        assert_eq!(b.infantry_body_yaw32(1), None);
     }
 
     #[test]

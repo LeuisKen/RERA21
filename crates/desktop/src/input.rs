@@ -542,6 +542,11 @@ impl Input {
                     Occupy | Capture | Infiltrate => Icon::Enter,
                 });
             }
+            if t.kind == KIND_VEHICLE && !self.is_hostile(t.side)
+                && let Some(order) = session.sonic_rescue(ids, t.id)
+            {
+                return TargetAction::Command(order);
+            }
             if let Some(order) = session.contextual_order(ids, t.id) {
                 return TargetAction::Command(order);
             }
@@ -580,6 +585,13 @@ impl Input {
                 }
                 if t.kind == KIND_VEHICLE && session.cutting_at(t.id, t.x, t.y) {
                     return TargetAction::Blocked(crate::cursor::Icon::Blocked);
+                }
+                if let Some(ready) = session.miner_morph(t.id) {
+                    return if ready {
+                        TargetAction::Command(Request::Deploy { id: t.id })
+                    } else {
+                        TargetAction::Blocked(crate::cursor::Icon::NoDeploy)
+                    };
                 }
                 if is_mcv(t) {
                     return if session.can_deploy_mcv(t.id) {

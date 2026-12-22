@@ -390,6 +390,20 @@ impl Battle {
         true
     }
 
+    /// Pack a completed mobile facility at its own anchor. Its session
+    /// validated the deployment pair, this layer validates the live seat.
+    pub fn pack_ai_base(&mut self, side: u8, id: u32, hp: i32) -> bool {
+        if self.winner.is_some() || hp <= 0 || !self.ai_deploy_seat_ok(side)
+            || self.is_controlled(id) || self.buildup(id).is_some() { return false; }
+        let Some(i) = self.index_of(id) else { return false };
+        let unit = self.units[i];
+        if unit.side != side || unit.hp <= 0 || unit.kind != KIND_BASE { return false; }
+        let (x, y) = (unit.x.saturating_add(1), unit.y.saturating_add(1));
+        if !self.can_place_ignoring(x, y, 1, 1, Some(id)) { return false; }
+        self.commit_morph(i, id, x, y, KIND_TANK, hp, 1, 1);
+        true
+    }
+
     /// Expand a living skirmish-AI vehicle into a kind-2 base at its cell (origin = x−1,y−1).
     ///
     /// Only registered non-player combat seats after [`Battle::set_skirmish_teams`]. Requires an
@@ -863,81 +877,65 @@ impl Battle {
         }
     }
 
+    /// Preview shares the same terrain and occupancy walk as a real placement.
+    /// The caller supplies its visibility gate so hidden units are not disclosed.
+    pub fn placement_cell_clear(
+        &self, x: i32, y: i32, water: bool, visible: impl Fn(&Unit) -> bool,
+    ) -> bool {
+        self.foundation_cell(x, y, water, true) && !self.cell_held_where(x, y, visible)
+    }
+
+    fn foundation_cell(&self, x: i32, y: i32, water: bool, playable_only: bool) -> bool {
+        let surface = if water {
+            self.structure_water_terrain_ok(x, y)
+        } else {
+            self.structure_terrain_ok(x, y)
+        };
+        surface && (!playable_only || self.cell_playable(x, y)) && self.terrain_object_mask(x, y).is_none()
+    }
+
     /// Player / expand placement: terrain plus playable mask.
     fn can_place_ignoring(&self, x: i32, y: i32, w: i32, h: i32, ignore_id: Option<u32>) -> bool {
-        self.can_place_rect(x, y, w, h, ignore_id, |b, cx, cy| {
-            b.structure_terrain_ok(cx, cy) && b.cell_playable(cx, cy)
-        })
+        self.can_place_rect((x, y, w, h), ignore_id, false, true)
     }
 
     fn can_place_water_ignoring(
-        &self,
-        x: i32,
-        y: i32,
-        w: i32,
-        h: i32,
-        ignore_id: Option<u32>,
+        &self, x: i32, y: i32, w: i32, h: i32, ignore_id: Option<u32>,
     ) -> bool {
-        self.can_place_rect(x, y, w, h, ignore_id, |b, cx, cy| {
-            b.structure_water_terrain_ok(cx, cy) && b.cell_playable(cx, cy)
-        })
+        self.can_place_rect((x, y, w, h), ignore_id, true, true)
     }
 
     /// Full-map placement for initial / reserved footprints (no playable gate).
     fn can_place_map_ignoring(
-        &self,
-        x: i32,
-        y: i32,
-        w: i32,
-        h: i32,
-        ignore_id: Option<u32>,
+        &self, x: i32, y: i32, w: i32, h: i32, ignore_id: Option<u32>,
     ) -> bool {
-        self.can_place_rect(x, y, w, h, ignore_id, |b, cx, cy| {
-            b.structure_terrain_ok(cx, cy)
-        })
+        self.can_place_rect((x, y, w, h), ignore_id, false, false)
     }
 
     fn can_place_water_map_ignoring(
-        &self,
-        x: i32,
-        y: i32,
-        w: i32,
-        h: i32,
-        ignore_id: Option<u32>,
+        &self, x: i32, y: i32, w: i32, h: i32, ignore_id: Option<u32>,
     ) -> bool {
-        self.can_place_rect(x, y, w, h, ignore_id, |b, cx, cy| {
-            b.structure_water_terrain_ok(cx, cy)
-        })
+        self.can_place_rect((x, y, w, h), ignore_id, true, false)
     }
 
-    /// Shared bounds + occupancy walk; `terrain_ok` selects land vs water surface rules.
     fn can_place_rect(
         &self,
-        x: i32,
-        y: i32,
-        w: i32,
-        h: i32,
+        (x, y, w, h): (i32, i32, i32, i32),
         ignore_id: Option<u32>,
-        terrain_ok: impl Fn(&Self, i32, i32) -> bool,
+        water: bool,
+        playable_only: bool,
     ) -> bool {
         if !self.rect_extent_ok(x, y, w, h) {
             return false;
         }
-        let mut dy = 0;
-        while dy < h {
-            let mut dx = 0;
-            while dx < w {
-                let cx = x + dx;
-                let cy = y + dy;
-                if !terrain_ok(self, cx, cy) || self.terrain_object_mask(cx, cy).is_some() {
+        for cy in y..y + h {
+            for cx in x..x + w {
+                if !self.foundation_cell(cx, cy, water, playable_only)
+                    || self.cell_held_by_other(cx, cy, ignore_id)
+                {
                     return false;
                 }
-                if self.cell_held_by_other(cx, cy, ignore_id) {
-                    return false;
-                }
-                dx += 1;
             }
-            dy += 1;
         }
         true
     }
@@ -988,45 +986,46 @@ impl Battle {
     /// True when a living ground unit or reserved footprint other than `ignore_id` covers the cell.
     /// Air (`MOBILITY_FLY`) units share the cell with buildings and never block placement/morph.
     fn cell_held_by_other(&self, x: i32, y: i32, ignore_id: Option<u32>) -> bool {
+        self.cell_held_where(x, y, |unit| Some(unit.id) != ignore_id)
+    }
+
+    fn cell_held_where(&self, x: i32, y: i32, include: impl Fn(&Unit) -> bool) -> bool {
         // Fast path when occ is synced: O(1) for unstacked cells. Only the cells that
         // actually appear in `occ_covered` pay the roster walk — a stack elsewhere must
         // not force every placement probe into a full-table scan.
         if !self.occ_dirty {
             if let Some(c) = self.cell_index(x, y) {
                 if self.occ_covered.contains_key(&c) {
-                    return self.cell_held_by_other_scan(x, y, ignore_id);
+                    return self.cell_held_scan(x, y, include);
                 }
                 let mark = self.occ.get(c).copied().unwrap_or(0);
                 if mark == 0 {
                     // Apron east columns are absent from occ but still block placement.
-                    return self.apron_east_held(x, y, ignore_id);
+                    return self.apron_held_where(x, y, include);
                 }
                 let ui = (mark as usize).saturating_sub(1);
                 if let Some(u) = self.units.get(ui) {
                     if u.hp <= 0 {
-                        return self.apron_east_held(x, y, ignore_id);
+                        return self.apron_held_where(x, y, include);
                     }
-                    return ignore_id != Some(u.id);
+                    return include(u) || self.apron_held_where(x, y, include);
                 }
                 // Stale mark index: fall through to the scan.
             } else {
                 return false;
             }
         }
-        self.cell_held_by_other_scan(x, y, ignore_id)
+        self.cell_held_scan(x, y, include)
     }
 
     /// Slow path: walk living units and footprints (dirty occ or this cell is stacked).
-    fn cell_held_by_other_scan(&self, x: i32, y: i32, ignore_id: Option<u32>) -> bool {
+    fn cell_held_scan(&self, x: i32, y: i32, include: impl Fn(&Unit) -> bool) -> bool {
         for (i, u) in self.units.iter().enumerate() {
             if u.hp <= 0 {
                 continue;
             }
-            if ignore_id == Some(u.id) {
-                continue;
-            }
             if let Some(fp) = self.footprint(u.id) {
-                if cell_in_footprint(u, fp, x, y) {
+                if cell_in_footprint(u, fp, x, y) && include(u) {
                     return true;
                 }
             } else if u.x == x && u.y == y {
@@ -1035,10 +1034,9 @@ impl Battle {
                     .get(i)
                     .map(|a| a.mobility)
                     .unwrap_or(MOBILITY_LAND);
-                if mode == MOBILITY_FLY {
-                    continue;
+                if mode != MOBILITY_FLY && include(u) {
+                    return true;
                 }
-                return true;
             }
         }
         false
@@ -1112,6 +1110,30 @@ mod tests {
             ],
             open_map(10, 10),
         )
+    }
+
+    #[test]
+    fn placement_preview_checks_even_partial_terrain_occupation_and_hides_unseen_units() {
+        let mut b = Battle::new(5, 5, vec![u(1, SIDE_ENEMY, KIND_INFANTRY, 1, 2)], open_map(5, 5));
+        let mut grid = crate::map::terrain::Grid::default();
+        grid.resize(5, 5);
+        assert!(grid.set_occupy_bits(3, 2, 1));
+        assert!(grid.set_occupy_bits(3, 3, 0));
+        assert!(b.bind_terrain(grid));
+        for _ in 0..2 {
+            for y in 1..=3 {
+                for x in 1..=3 {
+                    assert_eq!(b.placement_cell_clear(x, y, false, |_| true), b.can_place(x, y, 1, 1));
+                }
+            }
+            assert!(b.placement_cell_clear(1, 2, false, |_| false));
+            assert!(!b.can_place(1, 2, 1, 1));
+            assert!(b.placement_cell_clear(2, 2, false, |_| true));
+            assert!(!b.placement_cell_clear(3, 2, false, |_| true));
+            assert!(!b.placement_cell_clear(3, 3, false, |_| true));
+            assert!(!b.can_place(2, 2, 2, 2));
+            b.rebuild_occupancy();
+        }
     }
 
     #[test]

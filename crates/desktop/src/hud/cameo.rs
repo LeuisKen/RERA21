@@ -473,7 +473,7 @@ pub(super) fn status_label_offset(
     size: i32,
     count_x: Option<i32>,
 ) -> (i32, i32) {
-    let center = (cw - label_w).max(0) / 2;
+    let center = (cw / 2 - label_w / 2).max(0);
     let row = size + 2;
     match count_x {
         None => (center, 1),
@@ -482,9 +482,9 @@ pub(super) fn status_label_offset(
     }
 }
 
-/// Leave the hover rim clear even when text is composited after the canvas.
+/// The number's advance ends at the right edge, with the plate clipped to the slot.
 pub(super) fn quantity_label_offset(cw: i32, label_w: i32) -> (i32, i32) {
-    ((cw - label_w - 2).max(0), 1)
+    ((cw - label_w).max(0), 1)
 }
 
 /// CSF status word with English fallback when the language table omits the key.
@@ -1088,8 +1088,8 @@ mod tests {
         // A long localized word occupies its own row below the count.
         assert_eq!(status_label_offset(60, 48, 50, 10, Some(count_x)), (5, 13));
 
-        assert_eq!(quantity_label_offset(60, 6), (52, 1));
-        assert_eq!(quantity_label_offset(60, 12), (46, 1));
+        assert_eq!(quantity_label_offset(60, 6), (54, 1));
+        assert_eq!(quantity_label_offset(60, 12), (48, 1));
         assert_eq!(quantity_label_offset(10, 20), (0, 1));
 
         // Dual-column cameos live in the sidebar (origin 1134 / 1197); tip pins to

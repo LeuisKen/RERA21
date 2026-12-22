@@ -407,6 +407,11 @@ impl Audio {
     }
     pub fn loss(&mut self, event: CombatVisual, ty: Option<&str>, land: &Terrain, cam: (i32, i32)) {
         match event.kind {
+            CombatVisualKind::BridgeBlast => {
+                let cue = ty.and_then(|key| get(&self.cues.art, key)).copied();
+                self.at(cue, Origin::Cell(event.x, event.y), event.x, event.y, land, cam);
+                return;
+            }
             CombatVisualKind::ChronoSparkle(_) => return,
             CombatVisualKind::WarpOut(_) | CombatVisualKind::WarpArrival { .. }
             | CombatVisualKind::ChronoBlast { .. } | CombatVisualKind::WarpAway => {

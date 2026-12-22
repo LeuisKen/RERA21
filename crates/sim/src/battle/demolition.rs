@@ -53,7 +53,7 @@ impl Battle {
         &self.demolitions
     }
 
-    /// Targeting for a neutral shelter. Hostile structures use normal attack.
+    /// Targeting for a neutral shelter or bridge control hut.
     pub fn can_demolish(&self, id: u32, target: u32) -> bool {
         if self.winner.is_some() {
             return false;
@@ -70,7 +70,7 @@ impl Battle {
         self.units[ti].side == SIDE_NEUTRAL && self.c4_pair(ui, ti) && !self.is_controlled(id)
     }
 
-    /// Explicit player C4 order against a living empty neutral shelter.
+    /// Explicit player C4 order against a neutral shelter or bridge control hut.
     /// Sets [`Order::Attack`]; cancels boarding / garrison / capture / maneuver.
     /// Does not relax ordinary [`Battle::attack`], script attack, or Guard.
     pub fn demolish(&mut self, id: u32, target: u32) -> bool {
@@ -105,6 +105,12 @@ impl Battle {
         }
         if u.kind != KIND_INFANTRY || t.kind != KIND_BASE {
             return false;
+        }
+        if self.is_bridge_hut(ti) {
+            return self.agents[ui].c4_delay.is_some()
+                && self.agents[ti].can_c4
+                && !self.declared_ally(ui, ti)
+                && self.can_sabotage_span(t.x, t.y);
         }
         let sides_ok = if self.skirmish_configured() {
             self.hostile(u.side, t.side)
@@ -376,8 +382,12 @@ impl Battle {
                 w = w.saturating_add(1);
                 continue;
             }
-            // TODO(compat): bridge buildings take cabHutTrait.demolishBridge instead of
-            // DeathType.Demolish when that trait is wired.
+            if self.is_bridge_hut(ti) {
+                let hut = self.units[ti];
+                self.clear_charge_fields(ti);
+                self.sabotage_bridge(hut.x, hut.y);
+                continue;
+            }
             let attacker = self.agents[ti].charge_attacker;
             let owner = self.agents[ti].charge_owner.unwrap_or(self.units[ti].side);
             self.clear_charge_fields(ti);

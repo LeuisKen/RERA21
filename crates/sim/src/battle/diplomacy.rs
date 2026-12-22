@@ -308,6 +308,17 @@ impl Battle {
         }
     }
 
+    /// Explicit orders use the issuing house's declaration. A neutral map
+    /// owner can be an ally without being an active combatant.
+    pub(super) fn declared_ally(&self, actor: usize, target: usize) -> bool {
+        if self.campaign
+            && let (Some(a), Some(b)) = (self.controlling_house(actor), self.controlling_house(target))
+        {
+            return a == b || self.diplomacy.house_links.contains(&(a, b));
+        }
+        self.allied(self.units[actor].side, self.units[target].side)
+    }
+
     /// Retaliation consults the receiver's declaration only. A change of
     /// control after launch must not replace the projectile's owner.
     pub(super) fn hostile_damage_source(&self, victim: usize, source: usize, owner: u8) -> bool {

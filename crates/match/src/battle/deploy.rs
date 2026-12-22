@@ -25,6 +25,20 @@ const ALLOWED_STRUCTURES: &[&str] = &["GACNST", "NACNST", "YACNST", "GAWEAP", "N
 const FALLBACK_CONYARD_IDS: &[&str] = &["GACNST", "NACNST", "YACNST"];
 
 impl super::BattleSession {
+    /// A mobile resource gatherer uses its own deployment pair. The
+    /// construction yard relocation option must not disable harvesting.
+    pub fn miner_morph(&self, id: u32) -> Option<bool> {
+        let rules = self.rules.as_ref()?;
+        let from = super::techno_for(&self.unit_meta, rules, id)?;
+        if !crew_master(from, rules) { return None; }
+        let plan = resolve_pair(from, rules)?;
+        let b = self.battle.as_ref()?;
+        let u = super::unit_by_sorted_id(b.units(), id)?;
+        let ready = u.hp > 0 && u.side == SIDE_PLAYER && !b.is_controlled(id)
+            && b.buildup(id).is_none() && b.winner().is_none();
+        Some(ready && (!plan.deploying || self.can_deploy_mcv(id)))
+    }
+
     /// Use the same rules and live footprint for the cursor and the order.
     pub fn can_deploy_mcv(&self, id: u32) -> bool {
         let (Some(battle), Some(rules)) = (&self.battle, &self.rules) else { return false };
@@ -47,6 +61,34 @@ pub(super) fn try_deploy(
     id: u32,
 ) -> Result<bool, &'static str> {
     deploy_player(battle, rules, factory, meta, id, DeployPhase::Order)
+}
+
+/// An economic mission uses the same validated type pair and final
+/// footprint check as manual deployment, without changing unit ownership.
+pub(super) fn morph_crew(
+    battle: &mut Battle, rules: &Rules, factory: &mut Factory,
+    meta: &mut HashMap<u32, UnitMeta>, id: u32,
+) -> bool {
+    let Some(unit) = super::unit_by_sorted_id(battle.units(), id).copied() else { return false };
+    let Some(from) = super::techno_for(meta, rules, id) else { return false };
+    let Some(plan) = resolve_pair(from, rules) else { return false };
+    if !crew_master(from, rules) || battle.is_controlled(id) || unit.hp <= 0 { return false; }
+    if unit.side == SIDE_PLAYER {
+        return try_deploy(battle, rules, factory, meta, id).is_ok();
+    }
+    if plan.deploying {
+        deploy_ai_vehicle(battle, rules, meta, unit.side, id);
+        return true;
+    }
+    let hp = scale_morph_hp(unit.hp, from.strength.max(1), plan.target.strength.max(1));
+    if !battle.pack_ai_base(unit.side, id, hp) { return false; }
+    meta.insert(id, UnitMeta {
+        type_id: Some(plan.target.id.clone()), max_hp: Some(plan.target.strength.max(1)),
+        sight: Some(plan.target.sight),
+    });
+    let _ = configure_techno(battle, id, plan.target);
+    let _ = battle.set_mobility(id, plan.target.mobility);
+    true
 }
 
 enum DeployPhase {
@@ -84,7 +126,7 @@ fn deploy_player(
         if battle.buildup(id).is_some() {
             return Err("busy");
         }
-        if !rules.mp.mcv_redeploys {
+        if !rules.mp.mcv_redeploys && !crew_master(from, rules) {
             return Err("invalid_request");
         }
     }
@@ -149,7 +191,8 @@ pub(super) fn finish_unfolds(
             if super::unit_by_sorted_id(battle.units(), id).is_some_and(|u| u.kind == KIND_VEHICLE) {
                 let _ = deploy_player(battle, rules, factory, meta, id, DeployPhase::Aligned);
             }
-        } else if !side_has_construction_yard(battle, rules, meta, side) {
+        } else if super::techno_for(meta, rules, id).is_some_and(|t| crew_master(t, rules))
+            || !side_has_construction_yard(battle, rules, meta, side) {
             deploy_ai_vehicle(battle, rules, meta, side, id);
         }
     });
@@ -379,6 +422,22 @@ struct DeployPlan<'a> {
 }
 
 fn resolve_pair<'a>(from: &'a Techno, rules: &'a Rules) -> Option<DeployPlan<'a>> {
+    if crew_master(from, rules) {
+        let deploying = from.kind == KIND_VEHICLE;
+        let (key, kind) = if deploying {
+            (&from.deploys_into, KIND_BUILDING)
+        } else if from.kind == KIND_BUILDING {
+            (&from.undeploys_into, KIND_VEHICLE)
+        } else {
+            return None;
+        };
+        let target = rules.get(key)?;
+        let master = rules.abilities(from.index)?;
+        let peer = rules.abilities(target.index)?;
+        return (target.kind == kind && peer.slaves_number > 0
+            && peer.enslaves.eq_ignore_ascii_case(&master.enslaves))
+            .then_some(DeployPlan { target, deploying });
+    }
     // Expand: known MCV → `DeploysInto` target (no reverse-link required).
     if !from.deploys_into.is_empty() {
         if !is_allowed_mcv(&from.id) || from.kind != KIND_VEHICLE {
@@ -410,12 +469,16 @@ fn resolve_pair<'a>(from: &'a Techno, rules: &'a Rules) -> Option<DeployPlan<'a>
     None
 }
 
+fn crew_master(t: &Techno, rules: &Rules) -> bool {
+    rules.abilities(t.index).is_some_and(|a| !a.enslaves.is_empty() && a.slaves_number != 0)
+}
+
 fn is_allowed_mcv(id: &str) -> bool {
     ALLOWED_MCVS.iter().any(|&v| eq_id(id, v))
 }
 
 pub(super) fn can_pack(from: &Techno, rules: &Rules) -> bool {
-    rules.mp.mcv_redeploys && resolve_pair(from, rules).is_some_and(|p| !p.deploying)
+    (rules.mp.mcv_redeploys || crew_master(from, rules)) && resolve_pair(from, rules).is_some_and(|p| !p.deploying)
 }
 
 fn is_allowed_structure(id: &str) -> bool {
@@ -621,7 +684,7 @@ pub(super) fn can_morph_unit(
     let Some(from) = rules.get(type_id) else {
         return false;
     };
-    resolve_pair(from, rules).is_some_and(|plan| plan.deploying || rules.mp.mcv_redeploys)
+    resolve_pair(from, rules).is_some_and(|plan| plan.deploying || rules.mp.mcv_redeploys || crew_master(from, rules))
 }
 
 /// Split classified DeploySelected rows: passthrough first, then filtered toggles.
@@ -1075,6 +1138,32 @@ mod tests {
             assert!(battle.order_idle(1));
             assert_eq!(session.body_yaw32(1), Some(if obstruct_first { 0 } else { 180 * 32 }));
         }
+    }
+
+    #[test]
+    fn deployable_crew_pair_is_independent_of_yard_relocation() {
+        let mut s = deploy_rules();
+        s.get_mut("VehicleTypes").unwrap().push(("4".into(), "MOBILE".into()));
+        s.get_mut("BuildingTypes").unwrap().push(("3".into(), "DEPOT".into()));
+        for (name, key, partner) in [
+            ("MOBILE", "DeploysInto", "DEPOT"),
+            ("DEPOT", "UndeploysInto", "MOBILE"),
+        ] {
+            s.insert(name.into(), vec![
+                ("Strength".into(), "800".into()),
+                ("Enslaves".into(), "DIGGER".into()),
+                ("SlavesNumber".into(), "5".into()),
+                ("SlaveReloadRate".into(), "25".into()),
+                (key.into(), partner.into()),
+            ]);
+        }
+        let mut rules = Rules::new(&s);
+        rules.mp.mcv_redeploys = false;
+        let vehicle = rules.get("MOBILE").unwrap();
+        assert_eq!(rules.abilities(vehicle.index).unwrap().slave_reload_rate, 25);
+        assert!(resolve_pair(vehicle, &rules).unwrap().deploying);
+        assert!(can_pack(rules.get("DEPOT").unwrap(), &rules));
+        assert!(!can_pack(rules.get("GACNST").unwrap(), &rules));
     }
 
     #[test]

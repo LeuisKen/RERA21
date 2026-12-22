@@ -507,7 +507,7 @@ impl Battle {
                 || self.hut_level_matches(ti, eng.x, eng.y, self.unit_on_bridge(eng.id)))
     }
 
-    fn is_bridge_hut(&self, ti: usize) -> bool {
+    pub(super) fn is_bridge_hut(&self, ti: usize) -> bool {
         self.agents[ti].quarters.as_ref().is_some_and(|q| q.bridge_repair_hut)
     }
 
@@ -820,6 +820,55 @@ mod tests {
     fn mark_capturable(b: &mut Battle, id: u32) {
         let i = b.index_of(id).unwrap();
         b.agents[i].special.capturable = true;
+    }
+
+    #[test]
+    fn sabotage_obeys_house_links_and_the_hut_can_restore_the_entire_span() {
+        let mut b = Battle::new(
+            10, 7,
+            vec![u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 3), u(2, SIDE_NEUTRAL, KIND_BASE, 2, 3)],
+            open_map(10, 7),
+        );
+        b.set_campaign(true);
+        b.configure_c4(1, Some(3), false);
+        b.configure_c4(2, None, true);
+        b.configure_quarters(2, crate::battle::Quarters {
+            bridge_repair_hut: true, ..Default::default()
+        });
+        let mut grid = crate::map::terrain::Grid::default();
+        grid.resize(10, 7);
+        for y in 0..7 {
+            for x in 0..=3 {
+                grid.get_mut(x, y).unwrap().z = 4;
+            }
+        }
+        assert!(b.bind_terrain(grid));
+        b.field_seed_bridges(&[(4, 3, 24, 0), (5, 3, 24, 0), (6, 3, 24, 0)], 1573);
+        b.configure_bridge_damage(false, 1573);
+        assert!(!b.can_demolish(1, 2));
+        b.configure_bridge_damage(true, 1573);
+        b.configure_mission_houses(Some(1), [(1, 2)]);
+        b.assign_mission_house(1, 1);
+        b.assign_mission_house(2, 2);
+        assert!(!b.can_demolish(1, 2));
+        b.set_house_alliance(1, 2, false);
+        assert!(b.demolish(1, 2));
+        let mut blasts = 0;
+        for _ in 0..36 {
+            b.tick();
+            blasts += b.combat_visuals().iter()
+                .filter(|v| matches!(v.kind, crate::battle::CombatVisualKind::BridgeBlast))
+                .count();
+        }
+        assert_eq!(blasts, 9);
+        assert_eq!(b.units[b.index_of(2).unwrap()].hp, default_hp(KIND_BASE));
+        assert!(!b.can_demolish(1, 2));
+        assert!(b.field_bridge_repairable(2, 3));
+        for x in 4..=6 {
+            assert!(b.terrain_grid().unwrap().get(x, 3).unwrap().bridge_land.is_none());
+        }
+        assert_eq!(b.field_repair_bridge(2, 3, 1573), 3);
+        assert!(b.can_demolish(1, 2));
     }
 
     #[test]

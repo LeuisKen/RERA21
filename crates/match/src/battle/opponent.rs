@@ -102,7 +102,7 @@ pub(super) struct Opponent {
     observed_types: Vec<[i32; 3]>,
     owned: Vec<String>,
     prices: super::factory::PriceBook,
-    /// Placed but still expanding — blocks re-queue, does not unlock tech/power.
+    /// Plants still expanding, used only for construction planning.
     expanding: Vec<String>,
     power_out: i32,
     power_drain: i32,
@@ -533,21 +533,21 @@ impl Opponent {
             if unit.side != self.side || unit.hp <= 0 || unit.kind != KIND_BUILDING {
                 continue;
             }
-            let Some(tid) = meta.get(&unit.id).and_then(|m| m.type_id.as_ref()) else {
-                continue;
-            };
+            let Some(info) = meta.get(&unit.id) else { continue };
+            let Some(tid) = info.type_id.as_ref() else { continue };
             if let Some(f) = faction_from_yard(tid) {
                 yard_faction = Some(f);
             }
-            // Expanding buildings keep footprint / faction hints but not power or tech.
-            if b.buildup(unit.id).is_some() {
-                self.expanding.push(tid.clone());
-                continue;
-            }
             if let Some(techno) = rules.get(tid) {
-                self.prices.consider(rules, techno);
+                if b.buildup(unit.id).is_some() {
+                    self.expanding.push(tid.clone());
+                } else {
+                    self.prices.consider(rules, techno);
+                }
                 if techno.power >= 0 {
-                    self.power_out = self.power_out.saturating_add(techno.power);
+                    let max_hp = info.max_hp.filter(|&h| h > 0).unwrap_or(unit.hp);
+                    let output = super::facilities::facility_scaled_power(techno.power, 0, unit.hp, max_hp);
+                    self.power_out = self.power_out.saturating_add(output);
                 } else {
                     self.power_drain = self
                         .power_drain
@@ -555,6 +555,9 @@ impl Opponent {
                 }
             }
             self.owned.push(tid.clone());
+        }
+        if b.grid_drained(self.side) {
+            self.power_out = 0;
         }
         self.owned.sort();
         self.owned.dedup_by(|a, b| eq_id(a, b));
@@ -4861,7 +4864,7 @@ mod tests {
     }
 
     #[test]
-    fn ai_place_starts_buildup_and_gates_prereq_until_ready() {
+    fn ai_placement_acquires_prerequisites_and_power_while_expanding() {
         let rules = allied_buildup_rules();
         assert_eq!(rules.buildup_ticks, 54);
         let (mut b, mut meta, mut next_id) = skirmish_with_yards("GACNST", 1000);
@@ -4891,25 +4894,16 @@ mod tests {
         assert_eq!(b.buildup(power_id), Some((0, 54)));
         assert!(b.structure_size(power_id).is_some(), "footprint retained");
 
-        // While power still expanding, POWER tech stays locked — no barracks yet.
-        // Cap below the 54-tick ready window so this gate is not skipped by clock drift.
-        for _ in 0..40 {
-            b.tick();
-            ai.tick(&mut b, &rules, &mut meta, &mut next_id, 0);
-            assert!(b.buildup(power_id).is_some(), "still inside power buildup");
-            assert!(
-                !enemy_has(&meta, &b, "GAPILE"),
-                "barracks must wait for power buildup"
-            );
-        }
-
+        assert!(ai.owns("GAPOWR"));
+        assert_eq!(ai.power_out, 200);
+        assert!(ai.can_afford(&rules, "GAPILE"));
         while b.buildup(power_id).is_some() {
             b.tick();
             ai.tick(&mut b, &rules, &mut meta, &mut next_id, 0);
         }
         assert_eq!(b.buildup(power_id), None);
 
-        // Chain continues through refinery buildup on the real clock before barracks.
+        // The production chain must still progress after acquiring the generator.
         for _ in 0..2_000 {
             b.tick();
             ai.tick(&mut b, &rules, &mut meta, &mut next_id, 0);
@@ -4919,7 +4913,7 @@ mod tests {
         }
         assert!(
             enemy_has(&meta, &b, "GAPILE"),
-            "barracks unlocks after buildup completes"
+            "AI can continue through to barracks"
         );
     }
 
