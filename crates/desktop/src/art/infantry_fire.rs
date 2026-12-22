@@ -478,6 +478,8 @@ mod tests {
             impact_light: None,
             animation_id: 0,
             rotary_pair: None,
+            gunner_mode: None,
+            elite: false,
             beam: None,
             slot: 0,
             yaw32: 45 * 32,

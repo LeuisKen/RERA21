@@ -241,7 +241,7 @@ impl Battle {
         let step = self.ship_step(i);
         let raw = a.spec.map_or(0, |s| s.speed);
         let base = (raw.min(100) * 256 / 100).min(255);
-        let top = Self::scale_u16_q16(base, self.veteran_speed_q16(self.units[i].id));
+        let top = self.veteran_speed_at(i).apply_u16(base);
         let track = a.motion.track;
         let ground = self.is_ground_drive(i);
         let mode = if ground && matches!(a.order, Order::Idle) {
@@ -436,6 +436,9 @@ mod tests {
             let m = &b.agents[0].motion;
             if m.sail.underway() {
                 assert_eq!(m.sail.ground_speed(10), Some(3));
+                if m.sail.distance > 0 {
+                    assert!(b.locomotion_active(1));
+                }
                 assert!(!m.track_clock);
                 samples += 1;
             }
@@ -443,6 +446,7 @@ mod tests {
         }
         assert!(samples > 1);
         assert_eq!(b.agents[0].motion.sail.ground_speed(10), None);
+        assert!(!b.locomotion_active(1));
     }
 
     #[test]

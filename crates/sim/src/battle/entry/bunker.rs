@@ -63,7 +63,7 @@ impl Battle {
         let offset = self.berth_offset(ui, ti);
         let speed = self.agents[ui].spec.map_or(0, |spec| spec.speed);
         let base = (speed.min(100) * 256 / 100).min(255);
-        let pace = Self::scale_u16_q16(base, self.veteran_speed_q16(self.units[ui].id));
+        let pace = self.veteran_speed_at(ui).apply_u16(base);
         let diagonal = offset.0 != 0 && offset.1 != 0;
         let span = i32::from(offset.0.abs().max(offset.1.abs()));
         // The same seven-unit track samples as a full drive leg, truncated

@@ -18,11 +18,11 @@ pub(super) const DEFAULT_MAX_TECH: i32 = 10;
 
 /// Primary / count slots: Building, Infantry, War, Ship, Aircraft.
 pub(super) const PRIMARY_SLOTS: usize = 5;
-pub(super) const P_BUILDING: usize = 0;
-pub(super) const P_INFANTRY: usize = 1;
-pub(super) const P_WAR: usize = 2;
-pub(super) const P_SHIP: usize = 3;
-pub(super) const P_AIR: usize = 4;
+pub(in crate::battle) const P_BUILDING: usize = 0;
+pub(in crate::battle) const P_INFANTRY: usize = 1;
+pub(in crate::battle) const P_WAR: usize = 2;
+pub(in crate::battle) const P_SHIP: usize = 3;
+pub(in crate::battle) const P_AIR: usize = 4;
 
 /// Sorted sparse rally points keyed by producer building id.
 #[derive(Clone, Default)]
@@ -346,7 +346,7 @@ pub(super) const VET_INFANTRY: u8 = 1 << 0;
 pub(super) const VET_UNIT: u8 = 1 << 1;
 
 /// Map infiltrate `factory_kind` (1 infantry / 2 unit) onto veteran bits.
-pub(super) fn veteran_bit_for_factory_kind(kind: u8) -> Option<u8> {
+pub(in crate::battle) fn veteran_bit_for_factory_kind(kind: u8) -> Option<u8> {
     match kind {
         1 => Some(VET_INFANTRY),
         2 => Some(VET_UNIT),
@@ -354,15 +354,20 @@ pub(super) fn veteran_bit_for_factory_kind(kind: u8) -> Option<u8> {
     }
 }
 
-/// True when house veteran unlock covers this product (trainable gate separate).
-pub(super) fn veteran_covers(veteran_types: u8, rules: &Rules, techno: &Techno) -> bool {
-    match techno.kind {
-        KIND_INFANTRY => veteran_types & VET_INFANTRY != 0,
-        KIND_VEHICLE if is_aircraft_product(rules, techno) => false,
-        KIND_VEHICLE if needs_shipyard(techno) => false,
-        KIND_VEHICLE => veteran_types & VET_UNIT != 0,
+/// The house flag selects art by catalog class. Naval vehicles can use
+/// alternate art even though factory training excludes naval products.
+pub(in crate::battle) fn veteran_cameo(mask: u8, rules: &Rules, t: &Techno) -> bool {
+    let unlocked = match t.kind {
+        KIND_INFANTRY => mask & VET_INFANTRY != 0,
+        KIND_VEHICLE => mask & VET_UNIT != 0 && !rules.aircraft_type(t.index),
+        KIND_BUILDING => mask & VET_UNIT != 0 && !t.undeploys_into.is_empty(),
         _ => false,
-    }
+    };
+    unlocked && rules.abilities(t.index).map_or(t.kind != KIND_BUILDING, |a| a.trainable)
+}
+
+pub(super) fn veteran_covers(mask: u8, rules: &Rules, t: &Techno) -> bool {
+    (t.kind == KIND_INFANTRY || !t.naval.naval) && veteran_cameo(mask, rules, t)
 }
 
 /// True when `techno` is an AircraftTypes product (fly + no hull ROT) or ConsideredAircraft.
@@ -399,7 +404,7 @@ pub(super) fn is_pad_aircraft(rules: &Rules, techno: &Techno) -> bool {
         .is_some_and(|a| a.airport_bound)
 }
 
-pub(super) fn producer_slot(techno: &Techno) -> Option<usize> {
+pub(in crate::battle) fn producer_slot(techno: &Techno) -> Option<usize> {
     if eq_id(&techno.factory, FACTORY_BUILDING) {
         Some(P_BUILDING)
     } else if eq_id(&techno.factory, FACTORY_INFANTRY) {
@@ -415,7 +420,7 @@ pub(super) fn producer_slot(techno: &Techno) -> Option<usize> {
     }
 }
 
-pub(super) fn product_primary_slot(rules: &Rules, techno: &Techno) -> Option<usize> {
+pub(in crate::battle) fn product_primary_slot(rules: &Rules, techno: &Techno) -> Option<usize> {
     match techno.kind {
         KIND_BUILDING => Some(P_BUILDING),
         KIND_INFANTRY => Some(P_INFANTRY),
@@ -794,7 +799,7 @@ pub(super) fn find_air_pad(
             if u.side != SIDE_PLAYER || u.hp <= 0 || u.kind != KIND_BUILDING {
                 continue;
             }
-            if pass == 0 {
+            if pass == 0 && prefer.is_some() {
                 if prefer != Some(u.id) {
                     continue;
                 }

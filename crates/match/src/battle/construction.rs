@@ -9,6 +9,19 @@ pub(super) enum Placement {
     Unfold,
 }
 
+/// Register passable cells and roof height after reserving any building footprint.
+/// The building owner and its production queue do not change the footprint.
+pub(super) fn register_access(b: &mut Battle, id: u32, rules: &Rules, building: &Techno) {
+    if let Some(&levels) = rules.roof_levels.get(&building.index) {
+        b.set_structure_roof(id, levels);
+    }
+    if building.refinery {
+        b.set_refinery_access(id, rules.refinery_apron(building.index));
+    } else if rules.factory_lane(building.index).is_some_and(|lane| lane.apron) {
+        b.set_factory_apron(id);
+    }
+}
+
 impl Placement {
     fn first_visit(self) -> u32 {
         match self {
@@ -22,6 +35,7 @@ impl Placement {
     }
 
     pub(super) fn begin(self, battle: &mut Battle, id: u32, rules: &Rules, building: &Techno) {
+        register_access(battle, id, rules, building);
         if let Some(control) = building.construction {
             let duration = self.first_visit().saturating_add(control.active_ticks());
             battle.begin_buildup_for(id, duration);
@@ -39,8 +53,10 @@ impl BattleSession {
         let control = self.rules.as_ref()
             .and_then(|rules| techno_for(&self.unit_meta, rules, id))
             .and_then(|building| building.construction);
-        let (elapsed, cycle) = control.map_or(progress, |c| c.animation(progress.0, progress.1));
         let selling = self.sale_animation(id);
+        // The final sale visit holds the footprint but has no visible frame.
+        let last_frame = progress.1.saturating_sub(u32::from(selling.is_some()));
+        let (elapsed, cycle) = control.map_or(progress, |c| c.animation(progress.0, last_frame));
         if selling == Some(false) {
             return None;
         }

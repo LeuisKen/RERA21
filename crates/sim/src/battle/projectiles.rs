@@ -36,6 +36,14 @@ use super::{
     TARGETS_ALL, WeaponSpec, kind_stats, mul_millipercent, targets_match,
 };
 
+/// Prepared once per crashable type and rank, independent of artwork.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CrashPayload {
+    pub blast: crate::combat::debris::Blast,
+    pub impact_id: u32,
+    pub anim: [u8; 16],
+}
+
 type ShotPayload = (u8, Ballistics, i32, [i32; 11], u16, u8);
 
 /// Visit the centre first, then the newly exposed rows of each spread
@@ -214,6 +222,22 @@ impl RoundHold {
     }
 }
 
+/// One HP drop for presentation. Attacker identity and position never leave combat.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DamageCue {
+    pub tick: u32,
+    pub target: u32,
+    pub x: i32,
+    pub y: i32,
+    pub previous: i32,
+    pub current: i32,
+    pub strength: i32,
+    pub side: u8,
+    pub kind: u8,
+    pub sourced: bool,
+    pub single_cell: bool,
+}
+
 /// In-flight and per-tick impact / hit buffers. Scratch vecs are reused across detonations.
 #[derive(Default)]
 pub(super) struct Projectiles {
@@ -245,6 +269,8 @@ pub(super) struct Projectiles {
     wounds: Vec<(u32, u8, u8, u32, u8, i32)>,
     combat_start: usize,
     settled_end: usize,
+    damage_cues: Vec<DamageCue>,
+    settled_cues: usize,
     candidates: Vec<BlastReceiver>,
     /// Readable campaign HP drops for the current observe window (`is_combat` flag).
     /// Cleared with [`Battle::hits`] at the start of [`Battle::advance_projectiles`].
@@ -278,6 +304,8 @@ struct BoundDrain {
 struct Flight {
     /// Row of a newly launched guided round, valid only during this visit.
     launch_row: Option<usize>,
+    elite: bool,
+    gunner_mode: Option<u8>,
     /// One-based index into the active rocket pool.
     rocket: u32,
     inviso: bool,
@@ -514,12 +542,25 @@ impl Battle {
     pub(super) fn begin_wound_tick(&mut self) {
         let p = &mut self.projectiles;
         p.wounds.drain(..p.settled_end);
+        p.damage_cues.drain(..p.settled_cues);
+        p.settled_cues = 0;
         p.settled_end = 0;
         p.combat_start = 0;
     }
 
     pub(super) fn finish_wound_tick(&mut self) {
         self.projectiles.settled_end = self.projectiles.wounds.len();
+        self.projectiles.settled_cues = self.projectiles.damage_cues.len();
+    }
+
+    pub fn damage_cues(&self) -> &[DamageCue] {
+        &self.projectiles.damage_cues
+    }
+
+    /// Presentation may consume host damage immediately. AI keeps its own read window.
+    pub fn clear_damage_cues(&mut self) {
+        self.projectiles.damage_cues.clear();
+        self.projectiles.settled_cues = 0;
     }
 
     /// Reset the combat view while keeping earlier damage for this tick's AI update.
@@ -765,12 +806,12 @@ impl Battle {
             ballistics.mount.flh[1] = ballistics.mount.flh[1].saturating_neg();
         }
         let firer_side = self.units[ai].side;
-        // Snapshot FIREPOWER at fire time (baseline Projectile.veteranDamageMult).
-        let fire_q16 = passenger.map_or_else(|| self.veteran_damage_q16(from_id), |(r, _)| {
-            r.veteran.multiplier(super::AbilityBits::FIREPOWER, &self.abilities.globals.veteran)
+        // Snapshot the firing unit’s current modifiers at release, including passengers.
+        let firepower = passenger.map_or_else(|| self.veteran_damage_at(ai), |(r, _)| {
+            r.effective_rate(super::AbilityBits::FIREPOWER, &self.abilities.globals.veteran)
         });
-        if fire_q16 != super::abilities::Q16 {
-            damage = Self::scale_q16(damage, fire_q16);
+        if firepower != super::VeteranRate::ONE {
+            damage = firepower.apply(damage);
             if damage <= 0 {
                 return false;
             }
@@ -781,10 +822,24 @@ impl Battle {
         }
         let rotary_pair = passenger.map_or(&self.agents[ai], |(_, a)| a)
             .spin.as_deref().map(super::gattling::Spin::firing_pair);
+        let elite = passenger.map_or_else(
+            || self.abilities.rows.get(ai).is_some_and(|r| r.veteran.level == super::VeteranLevel::Elite),
+            |(r, _)| r.veteran.level == super::VeteranLevel::Elite,
+        );
+        let shooter = passenger.map_or(&self.agents[ai], |(_, a)| a);
+        let gunner_mode = shooter.gunner_mode();
+        let source = passenger.map_or_else(
+            || self.abilities.rows.get(ai).map_or(0, |row| row.type_key),
+            |(row, _)| row.type_key,
+        );
+        let report = Some((source, shooter.report_variant));
         let laser = self.focus_laser(ai, ballistics.laser_id, slot, &mut damage);
         let effect = ShotEffect {
+            report,
             animation_id: 0,
             rotary_pair,
+            elite,
+            gunner_mode,
             arc: None,
             projectile_position: None,
             laser,
@@ -988,12 +1043,14 @@ impl Battle {
         let record = Flight {
             rocket,
             launch_row: missile.map(|_| output),
+            elite,
+            gunner_mode,
             inviso: ballistics.inviso,
             cluster: ballistics.cluster,
             shell,
             missile,
             contact_point: scattered,
-            optics: laser.map(|_| reflections::Optics { id: ballistics.laser_id, fire_q16 }),
+            optics: laser.map(|_| reflections::Optics { id: ballistics.laser_id, firepower }),
             due_tick: self.tick.saturating_add(u32::from(flight)),
             from_id,
             to_id,
@@ -1132,19 +1189,69 @@ impl Battle {
         let Some(vi) = self.index_of(victim_id) else {
             return;
         };
-        self.fear_on_hit(vi, firer_id != 0);
-        self.projectiles.wounds.push((
-            victim_id,
-            self.units[vi].side,
-            self.units[vi].kind,
-            firer_id,
-            firer_side,
-            damage,
-        ));
+        self.record_wound(vi, firer_id, firer_side, damage);
     }
 
-    /// Record one campaign HP drop. Combat → readable buffer; script → pending.
-    /// Physical damage effects also run outside campaigns.
+    fn record_wound(&mut self, vi: usize, firer_id: u32, firer_side: u8, damage: i32) {
+        self.fear_on_hit(vi, firer_id != 0);
+        let u = self.units[vi];
+        self.projectiles.wounds.push((u.id, u.side, u.kind, firer_id, firer_side, damage));
+    }
+
+    /// A real source, a source-free combat effect (zero), and a scenario change
+    /// (none) have distinct alert and campaign semantics.
+    fn observe_hp_change(
+        &mut self,
+        ui: usize,
+        before: i32,
+        after: i32,
+        source: Option<u32>,
+        pending: bool,
+    ) {
+        self.observe_damage_smoke(ui, before, after);
+        if after >= before || before <= 0 {
+            return;
+        }
+        let u = self.units[ui];
+        let (w, h) = if u.kind == super::KIND_BASE {
+            self.structure_size(u.id).unwrap_or((1, 1))
+        } else {
+            (1, 1)
+        };
+        let strength = self.unit_max_hp(ui);
+        self.projectiles.damage_cues.push(DamageCue {
+            tick: self.tick,
+            target: u.id,
+            x: u.x + w / 2,
+            y: u.y + h / 2,
+            previous: before,
+            current: after,
+            strength,
+            side: u.side,
+            kind: u.kind,
+            sourced: source.is_some_and(|id| id != 0),
+            single_cell: (w, h) == (1, 1),
+        });
+        if self.campaign {
+            let event = (u.id, before.clamp(0, strength), after.clamp(0, strength),
+                strength, source.is_some());
+            if pending {
+                self.projectiles.health_pending.push(event);
+            } else {
+                self.projectiles.health_changes.push(event);
+            }
+        }
+    }
+
+    pub(super) fn observe_hit(&mut self, ui: usize, before: i32, after: i32, attacker: u32) {
+        self.observe_hp_change(ui, before, after, Some(attacker), false);
+    }
+
+    pub(super) fn observe_hit_pre_clear(&mut self, ui: usize, before: i32, after: i32, attacker: u32) {
+        self.observe_hp_change(ui, before, after, Some(attacker), true);
+    }
+
+    /// Source-free damage or a scripted change. Scripts survive the next combat reset.
     pub(super) fn push_campaign_health_change(
         &mut self,
         id: u32,
@@ -1153,30 +1260,11 @@ impl Battle {
         after: i32,
         combat: bool,
     ) {
-        self.observe_damage_smoke(ui, before, after);
-        if !self.campaign || after >= before {
-            return;
-        }
-        let max_hp = self.unit_max_hp(ui).max(0);
-        let ev = (
-            id,
-            before.clamp(0, max_hp),
-            after.clamp(0, max_hp),
-            max_hp,
-            combat,
-        );
-        if combat {
-            self.projectiles.health_changes.push(ev);
-        } else {
-            self.projectiles.health_pending.push(ev);
-        }
+        debug_assert_eq!(id, self.units[ui].id);
+        self.observe_hp_change(ui, before, after, combat.then_some(0), !combat);
     }
 
-    /// Combat (or script) HP drop recorded before [`Self::advance_projectiles`] clears
-    /// the readable buffer. Always stages into `health_pending` so the same-tick
-    /// promote surfaces the event once; `combat` is preserved in the tuple
-    /// (`true` = real combat / any health observe; pure script stays `false`).
-    /// Physical damage effects also run outside campaigns.
+    /// Promote source-free pre-combat changes once when projectile processing begins.
     pub(super) fn push_campaign_health_change_pre_clear(
         &mut self,
         id: u32,
@@ -1185,18 +1273,8 @@ impl Battle {
         after: i32,
         combat: bool,
     ) {
-        self.observe_damage_smoke(ui, before, after);
-        if !self.campaign || after >= before {
-            return;
-        }
-        let max_hp = self.unit_max_hp(ui).max(0);
-        self.projectiles.health_pending.push((
-            id,
-            before.clamp(0, max_hp),
-            after.clamp(0, max_hp),
-            max_hp,
-            combat,
-        ));
+        debug_assert_eq!(id, self.units[ui].id);
+        self.observe_hp_change(ui, before, after, combat.then_some(0), true);
     }
 
     /// Initialize the shared sequence once when loading a scenario. An
@@ -1218,9 +1296,9 @@ impl Battle {
         };
         if let Some(i) = rider {
             let (row, _) = self.transport.rider_combat(i);
-            let delay = Self::scale_u16_q16(base, row.veteran.multiplier(
+            let delay = row.veteran.multiplier(
                 super::AbilityBits::ROF, &self.abilities.globals.veteran,
-            ));
+            ).apply_u16(base);
             self.status_weapon_delay(id, delay)
         } else {
             self.effective_rof_delay(id, base)
@@ -1432,6 +1510,34 @@ impl Battle {
         (facing, facing)
     }
 
+    pub(super) fn detonate_wreck(
+        &mut self, unit: super::Unit, position: [i32; 3], deck: bool, payload: CrashPayload,
+    ) {
+        let blast = payload.blast;
+        self.ensure_occupancy();
+        self.detonate_flight(Flight {
+            from_id: unit.id,
+            firer_side: unit.side,
+            from_x: unit.x, from_y: unit.y,
+            aim_x: unit.x, aim_y: unit.y,
+            contact_point: Some(position),
+            collision: if deck { ImpactCollision::OnBridge } else { ImpactCollision::None },
+            anim: payload.anim,
+            impact_id: payload.impact_id,
+            targets: TARGETS_ALL,
+            damage: blast.damage,
+            verses: blast.verses,
+            spread_256: blast.spread_256,
+            edge_1000: blast.edge_1000,
+            infantry_death: blast.infantry_death,
+            affects_allies: blast.affects_allies,
+            wall: blast.wall,
+            wall_absolute: blast.wall_absolute,
+            wood: blast.wood,
+            ..Flight::default()
+        });
+    }
+
     fn detonate_flight(&mut self, flight: Flight) {
         self.detonate_at(flight, None);
     }
@@ -1471,8 +1577,11 @@ impl Battle {
             style: flight.style,
             anim: flight.anim,
             effect: ShotEffect {
+                report: None,
                 animation_id: 0,
                 rotary_pair: None,
+                elite: flight.elite,
+                gunner_mode: flight.gunner_mode,
                 arc: None,
                 projectile_position: position,
                 laser: None,
@@ -1706,7 +1815,7 @@ impl Battle {
                 continue;
             }
             // Veteran STRONGER divides received damage (baseline Warhead.computeDamage).
-            applied = Self::apply_armor_q16(applied, self.veteran_armor_q16(victim_id));
+            applied = self.veteran_armor_at(vi).absorb(applied);
             if applied == 0 {
                 continue;
             }
@@ -1722,21 +1831,12 @@ impl Battle {
             let after = self.units[vi].hp;
             // All battles: wound packet for skirmish threat (firer seat snapshot).
             if applied > 0 && before > after {
-                self.projectiles.wounds.push((
-                    victim_id,
-                    self.units[vi].side,
-                    self.units[vi].kind,
-                    flight.from_id,
-                    flight.firer_side,
-                    before.saturating_sub(after),
-                ));
                 if after > 0 {
                     self.scatter_on_wound(vi, flight.from_id, flight.firer_side);
                 }
+                self.record_wound(vi, flight.from_id, flight.firer_side, before.saturating_sub(after));
             }
-            // Campaign only: real HP drop before cull (incl. splash kills). Non-campaign skips.
-            // Combat detonations are always sourced (`is_combat=true`); never confuse with script.
-            self.push_campaign_health_change(victim_id, vi, before, after, true);
+            self.observe_hit(vi, before, after, flight.from_id);
             // First living→dead combat kill only; attacker is flight firer (splash included).
             // Mutual exclusion: already-dead victims skipped above; non-lethal skips here.
             if before > 0 && after <= 0 {
@@ -1770,6 +1870,8 @@ impl Battle {
                     target_air_height: self.agents[vi].motion.air_height,
                     ..impact_index.map(|i| self.projectiles.impacts[i].effect).unwrap_or_else(|| ShotEffect {
                         projectile_position: flight.contact_point,
+                        elite: flight.elite,
+                        gunner_mode: flight.gunner_mode,
                         damage: flight.damage,
                         contact: ShotContact::Impact,
                         ..ShotEffect::default()
@@ -2266,6 +2368,8 @@ impl Battle {
             let delayed = flight_t > 0;
             let child = Flight {
                 launch_row: None,
+                elite: parent.elite,
+                gunner_mode: parent.gunner_mode,
                 inviso: false,
                 cluster: None,
                 rocket: 0,
@@ -2339,6 +2443,8 @@ impl Battle {
             };
             let child = Flight {
                 launch_row: None,
+                elite: parent.elite,
+                gunner_mode: parent.gunner_mode,
                 inviso: false,
                 cluster: None,
                 rocket: 0,
@@ -4253,6 +4359,65 @@ mod tests {
     }
 
     #[test]
+    fn pickup_modifiers_affect_live_weapon_damage_and_movement_without_stacking() {
+        use crate::battle::{PowerupKind, PowerupWeight};
+        let mut b = Battle::new(
+            4, 1,
+            vec![u(1, SIDE_PLAYER, KIND_TANK, 0, 0), u(2, SIDE_ENEMY, KIND_TANK, 1, 0)],
+            open_map(4, 1),
+        );
+        assert!(b.configure(1, gunner(30, 8)));
+        assert!(b.configure(2, unarmed()));
+        let hp = b.units[1].hp;
+        let awards = [
+            (PowerupKind::Speed, 1200, 1),
+            (PowerupKind::Firepower, 2000, 1),
+            (PowerupKind::Armor, 1500, 2),
+        ];
+        b.field_set_powerups(&awards.map(|(kind, data, _)| PowerupWeight {
+            kind, data, shares: 1, water_ok: true,
+        }));
+        for (kind, _, id) in awards {
+            assert!(b.field_seed_crate(id as i32 - 1, 0, Some(kind), false, None));
+            assert_eq!(b.field_pickup_crate(id), Some(kind));
+        }
+        assert_eq!(b.veteran_speed_at(0).apply_u16(100), 120);
+        assert_eq!(b.veteran_speed_at(1).apply_u16(100), 100);
+        assert!(b.field_seed_crate(0, 0, Some(PowerupKind::Speed), false, None));
+        assert_eq!(b.field_pickup_crate(1), Some(PowerupKind::Money));
+        assert_eq!(b.veteran_speed_at(0).apply_u16(100), 120);
+        b.attack(&[1], 2);
+        b.tick();
+        assert_eq!(b.units[1].hp, hp - 40);
+    }
+
+    #[test]
+    fn projectile_survivor_takes_cover_unless_fearless() {
+        for fearless in [false, true] {
+            let mut b = Battle::new(
+                4,
+                1,
+                vec![
+                    u(1, SIDE_PLAYER, KIND_TANK, 0, 0),
+                    u(2, SIDE_ENEMY, KIND_INFANTRY, 1, 0),
+                ],
+                open_map(4, 1),
+            );
+            assert!(b.configure(1, gunner(10, 8)));
+            assert!(b.configure(2, unarmed()));
+            b.configure_infantry_posture(2, true, false);
+            let victim = ai(&b, 2);
+            b.abilities.rows[victim].fearless = fearless;
+            b.attack(&[1], 2);
+            b.tick();
+            assert_eq!(b.combat_wounds().len(), 1);
+            assert!(b.units[victim].hp > 0);
+            b.tick();
+            assert_eq!(b.infantry_posture(2).map(|p| p.0), (!fearless).then_some(true));
+        }
+    }
+
+    #[test]
     fn combat_wounds_record_firer_side_even_outside_campaign() {
         let mut b = Battle::new(
             4,
@@ -4481,6 +4646,10 @@ mod tests {
         b.units[far].hp = 70;
         b.push_campaign_health_change(3, far, 90, 70, false);
         assert_eq!(b.projectiles.health_pending.len(), 2);
+        assert_eq!(b.damage_cues().len(), 2);
+        assert!(b.damage_cues().iter().all(|e| !e.sourced));
+        assert_eq!(b.damage_cues()[0].current, 50);
+        assert_eq!(b.damage_cues()[1].current, 70);
 
         b.attack(&[1], 2);
         b.tick();
@@ -5338,6 +5507,8 @@ mod tests {
         // Aim at empty bridge cell via inaccurate? Direct flight aim at bridge.
         let flight = Flight {
             launch_row: None,
+            elite: false,
+            gunner_mode: None,
             inviso: false,
             cluster: None,
             rocket: 0,
@@ -5484,6 +5655,33 @@ mod tests {
     }
 
     /// Two reveal passes over the same wound buffer stay idempotent (instant-after-reveal).
+    #[test]
+    fn damage_cues_record_each_hit_without_consuming_ai_wounds() {
+        let mut b = Battle::new(
+            4, 1,
+            vec![u(1, SIDE_PLAYER, KIND_TANK, 0, 0), u(2, SIDE_ENEMY, KIND_INFANTRY, 1, 0)],
+            open_map(4, 1),
+        );
+        let start = b.units()[1].hp;
+        assert_eq!(b.power_damage(2, 0, 1, SIDE_PLAYER, true), 0);
+        assert_eq!(b.power_damage(2, 3, 1, SIDE_PLAYER, true), 3);
+        b.finish_wound_tick();
+        assert_eq!(b.power_damage(2, 2, 0, SIDE_PLAYER, true), 2);
+        let hits = b.damage_cues();
+        assert_eq!(hits.len(), 2);
+        assert_eq!((hits[0].previous, hits[0].current, hits[0].sourced), (start, start - 3, true));
+        assert_eq!((hits[1].previous, hits[1].current, hits[1].sourced), (start - 3, start - 5, false));
+        b.clear_damage_cues();
+        assert_eq!(b.combat_wounds().len(), 2);
+        b.begin_wound_tick();
+        assert!(b.damage_cues().is_empty());
+        assert_eq!(b.combat_wounds().len(), 1);
+        b.power_damage(2, 1, 1, SIDE_PLAYER, true);
+        b.finish_wound_tick();
+        b.begin_wound_tick();
+        assert!(b.damage_cues().is_empty());
+    }
+
     #[test]
     fn combat_wound_reveal_passes_are_idempotent() {
         use super::super::abilities::UnitAbilityBind;

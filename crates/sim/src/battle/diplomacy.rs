@@ -6,6 +6,13 @@ use super::{
     SIDE_PLAYER, maneuvers,
 };
 
+/// A team keeps its objective while each member navigates to its own free cell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TeamDestination {
+    Gather(i32, i32),
+    Building(u32),
+}
+
 /// Highest owner side (computer seat 160 → side 162).
 const SKIRMISH_SIDE_MAX: u8 = 162;
 const SKIRMISH_SIDE_SLOTS: usize = (SKIRMISH_SIDE_MAX as usize) + 1;
@@ -302,7 +309,7 @@ impl Battle {
         self.controlling_house(self.index_of(id)?)
     }
 
-    fn controlling_house(&self, i: usize) -> Option<u32> {
+    pub(super) fn controlling_house(&self, i: usize) -> Option<u32> {
         let side = self.units[i].side;
         match self.agents[i].house {
             Some((slot, bound)) if bound == side => Some(slot),
@@ -425,6 +432,66 @@ impl Battle {
             return side != SIDE_ALLY && owner != player;
         }
         side == SIDE_ENEMY
+    }
+
+    /// Live house authority is checked again when a team instruction executes.
+    pub fn ai_team_active(&self, side: u8) -> bool {
+        !self.campaign && self.winner.is_none() && self.skirmish_configured()
+            && side != SIDE_PLAYER && self.is_combatant(side)
+            && Diplomacy::slot(side).is_some_and(|s| {
+                self.diplomacy.computer[s] && !self.diplomacy.eliminated[s]
+            })
+    }
+
+    pub fn ai_team_target(&self, side: u8, target: u32) -> bool {
+        let Some(ti) = self.index_of(target) else { return false };
+        let u = self.units[ti];
+        self.ai_team_active(side) && u.hp > 0
+            && self.is_combatant(u.side) && !self.allied(side, u.side)
+            && (!self.is_cloaked(target) || self.cloak_detected_by(side, ti))
+            && (!self.is_disguised(target) || self.disguise_detected_by(side, target))
+    }
+
+    /// Distances use the same interpolated three-dimensional centres as team travel.
+    pub fn response_distance(&self, side: u8, id: u32, target: u32) -> Option<i32> {
+        let i = self.index_of(id)?;
+        let ti = self.index_of(target)?;
+        if !self.can_ai_attack_move(side, id) || !self.can_engage_target(i, ti) {
+            return None;
+        }
+        let a = self.object_center_256(i);
+        let t = self.object_center_256(ti);
+        let mut square = 0u64;
+        for axis in 0..3 {
+            square = square.saturating_add(u64::from(a[axis].abs_diff(t[axis])).pow(2));
+        }
+        Some(square.isqrt().min(i32::MAX as u64) as i32)
+    }
+
+    /// Explicit team attacks use the same per-unit weapon and demolition
+    /// eligibility as campaign teams. A hostile house can change mid-order.
+    pub fn ai_team_attack(&mut self, side: u8, ids: &[u32], target: u32) -> usize {
+        if !self.ai_team_target(side, target) {
+            return 0;
+        }
+        let Some(ti) = self.index_of(target) else { return 0 };
+        self.issue_team_attack(side, ids, target, ti);
+        self.order_ids.len()
+    }
+
+    /// A new guard, movement or unrelated retaliation order cannot hold
+    /// another objective open in the team script.
+    pub fn ai_team_attacking(&self, side: u8, id: u32, target: u32) -> bool {
+        self.index_of(id).is_some_and(|i| {
+            self.units[i].side == side && self.units[i].hp > 0
+                && self.agents[i].order == (Order::Attack { target })
+        })
+    }
+
+    pub fn ai_team_stop(&mut self, side: u8, ids: &[u32]) {
+        if self.ai_team_active(side) {
+            self.issue_team_stop(side, ids);
+        }
     }
 
     /// Whether [`Battle::set_skirmish_teams`] has been applied.
@@ -600,6 +667,89 @@ impl Battle {
         self.agents[ui].engineer_target = None;
         self.agents[ui].sleeping = false;
         self.agents[ui].hunting = false;
+    }
+
+    fn rally_point(&self, x: i32, y: i32) -> [i32; 3] {
+        let height = self.terrain_grid().and_then(|g| g.get(x, y))
+            .map_or(0, |cell| cell.surface_z(cell.has_bridge(), 0, 0));
+        [x * 256, y * 256, height]
+    }
+
+    /// Returns true while a member is travelling. A stopped straggler
+    /// reacquires the objective without replacing the rest of the team's paths.
+    pub fn ai_team_coordinate(
+        &mut self,
+        side: u8,
+        ids: &[u32],
+        destination: TeamDestination,
+        radius: u32,
+        aggressive: bool,
+        first: bool,
+    ) -> bool {
+        if !self.ai_team_active(side) {
+            return false;
+        }
+        let (x, y, goal, allowance) = match destination {
+            TeamDestination::Gather(x, y) if self.in_bounds(x, y) => (x, y, self.rally_point(x, y), 0),
+            TeamDestination::Building(id) => {
+                let Some(i) = self.index_of(id) else { return false };
+                let u = self.units[i];
+                if u.hp <= 0 || u.kind != KIND_BASE { return false; }
+                let (w, h) = self.structure_size(id).unwrap_or((1, 1));
+                (u.x, u.y, self.object_center_256(i), (w as u64 + h as u64) * 64)
+            }
+            _ => return false,
+        };
+        let within = |p: [i32; 3], q: [i32; 3], d: u64| {
+            let sum = (0..3).fold(0u64, |v, axis| {
+                v.saturating_add(u64::from(p[axis].abs_diff(q[axis])).pow(2))
+            });
+            super::range_square(sum) < (d + 1).saturating_pow(2)
+        };
+        self.order_ids.clear();
+        let mut moving = false;
+        for &id in ids {
+            let Some(i) = self.index_of(id) else { continue };
+            let u = self.units[i];
+            if u.hp <= 0 || u.side != side || !self.unit_mobile(i) || self.is_controlled(id) {
+                continue;
+            }
+            let a = &self.agents[i];
+            let in_stride = a.move_cooldown != 0 && a.motion.stride != 0;
+            let aircraft = self.airfield.yaw(id).is_some();
+            let balloon = a.motion.jet != 0 && self.jet_profile(i).balloon_hover;
+            let pos = self.object_center_256(i);
+            let stray = u64::from(radius) * if self.air_target(i) { 2 } else { 1 };
+            let near = within(pos, goal, stray + allowance)
+                && (!aircraft || a.motion.air_height == 0 || (u.x, u.y) == (x, y));
+            if near {
+                if let Order::Move { x: nx, y: ny } = a.order {
+                    if !in_stride && within(pos, self.rally_point(nx, ny), u64::from(self.drive_stop_radius)) {
+                        self.agents[i].order = Order::Idle;
+                        self.agents[i].path_outside = false;
+                        self.clear_maneuver(i);
+                    } else if !(aircraft && (u.x, u.y) == (nx, ny))
+                        && !(balloon && stray > 0 && within(pos, goal, stray + allowance - 1))
+                    {
+                        moving = true;
+                    }
+                } else {
+                    moving |= in_stride && !balloon;
+                }
+                continue;
+            }
+            if aggressive && matches!(a.order, Order::Attack { .. }) {
+                continue;
+            }
+            moving = true;
+            if first || (!in_stride && !matches!(a.order, Order::Move { .. })) {
+                self.order_ids.push(id);
+            }
+        }
+        if !self.order_ids.is_empty() {
+            self.commit_side_move(x, y);
+        }
+        moving
     }
 
     /// Skirmish AI move for living mobile units of `side`.

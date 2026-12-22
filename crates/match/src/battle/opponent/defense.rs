@@ -1,5 +1,5 @@
 //! Base-defense force ratios, site ranking helpers, and RespondToBaseAttack troop picks.
-//! Integer-only stand-in for NativeSkirmishDefense / NativeBaseDefenseResponse.
+use rera21_sim::battle::map_bearing as facing_word;
 
 /// Air / armor / infantry force or coverage totals.
 pub(super) type DefenseValues = [i32; 3];
@@ -13,11 +13,6 @@ const STRONGEST_EMPTY_FALLBACK: [usize; 3] = [ARMOR, INFANTRY, AIR];
 
 /// Default `AI.ComputerBaseDefenseResponse` over-response factor.
 pub(super) const DEFAULT_RESPONSE_FACTOR: i32 = 3;
-
-/// Chebyshev cells from the seat base centre that count as "on the yard" for
-/// RespondToBaseAttack proximity stand-in. Hostiles farther out wait for a
-/// selected rival before wave moves (see `issue_attack` tests).
-pub(super) const YARD_RESPONSE_RADIUS: i32 = 4;
 
 /// Retained six-slot responder list (retail starts with minimum 0).
 pub(super) struct DefenseSelection {
@@ -97,49 +92,18 @@ impl DefenseSelection {
     }
 }
 
-/// Score for one idle combatant answering a base attacker.
-///
-/// `range` / `speed` are lepton-ish integers (range_256, speed×256/100).
-/// `threat` is the member's posed threat (≥1 when eligible).
-pub(super) fn defense_score(
-    attacker: Option<(i32, i32)>,
-    current: (i32, i32),
-    range: i32,
-    speed: i32,
-    threat: i32,
-    targeting_attacker: bool,
-    busy_other_armed: bool,
-    harvest: bool,
-) -> i32 {
-    let Some((ax, ay)) = attacker else {
-        return 0;
-    };
-    if targeting_attacker {
-        return (-threat) | 0;
-    }
-    if busy_other_armed || harvest || threat == 0 {
+/// All distances, ranges and travel speeds use 1/256 of a cell.
+pub(super) fn defense_score(distance: i32, range: i32, speed: i32, threat: i32) -> i32 {
+    if threat <= 0 {
         return 0;
     }
-    let dist = chebyshev_lepton(current, (ax, ay));
-    let remaining = dist.saturating_sub(range);
+    let remaining = distance.saturating_sub(range);
     let score = threat.wrapping_shl(10);
     if remaining <= 0 {
         return score;
     }
-    let travel = if speed <= 1 {
-        remaining
-    } else if speed > 0 {
-        (remaining / speed).max(1)
-    } else {
-        1
-    };
+    let travel = (remaining / speed.max(1)).max(1);
     (score / travel).max(1)
-}
-
-fn chebyshev_lepton(a: (i32, i32), b: (i32, i32)) -> i32 {
-    // Cell coords treated as already-scaled when callers pass cells×256;
-    // for cell-space callers, range/speed should match the same unit.
-    (a.0 - b.0).abs().max((a.1 - b.1).abs())
 }
 
 /// Category for a living mobile: 0 air, 1 armor (vehicle), 2 infantry.
@@ -158,35 +122,26 @@ pub(super) fn accumulate_force(force: &mut DefenseValues, category: usize, cost:
     if category > 2 {
         return;
     }
-    force[category] = force[category].saturating_add(cost as i32);
+    force[category] = force[category].saturating_add(i32::try_from(cost).unwrap_or(i32::MAX));
 }
 
-/// Integer threat ratios in parts-per-1000 (sum ≈ 1000). No enemy → equal thirds.
-pub(super) fn threat_ratios(
+/// Compare shares by cross multiplication so narrow differences survive
+/// and equal weights use the same tie order on all peers.
+fn threat_weights(
     force: Option<DefenseValues>,
     fudge: i32,
     draw: &mut dyn FnMut(i32, i32) -> i32,
-) -> DefenseValues {
-    const THIRD: i32 = 333;
+) -> [i64; 3] {
     let Some(force) = force else {
-        return [THIRD, THIRD, 334];
+        return [1; 3];
     };
-    let mut values = [0i32; 3];
-    for i in 0..3 {
-        let floored = force[i].saturating_add(3000);
-        let range = ((i64::from(fudge) * i64::from(floored)) / 100) as i32;
-        let delta = draw(-range, range);
-        values[i] = floored.saturating_add(delta);
-    }
-    let total = values[0].saturating_add(values[1]).saturating_add(values[2]);
-    if total <= 0 {
-        return [THIRD, THIRD, 334];
-    }
-    [
-        (values[0] * 1000) / total,
-        (values[1] * 1000) / total,
-        (values[2] * 1000) / total,
-    ]
+    let values = force.map(|amount| {
+        let base = amount.saturating_add(3000);
+        let range = (i64::from(fudge) * i64::from(base) / 100)
+            .clamp(0, i64::from(i32::MAX)) as i32;
+        i64::from(base) + i64::from(draw(-range, range))
+    });
+    if values.iter().sum::<i64>() <= 0 { [1; 3] } else { values }
 }
 
 /// Defense building already on the map (cell + anti-air/armor/infantry values).
@@ -194,6 +149,12 @@ pub(super) fn threat_ratios(
 pub(super) struct DefenseBuilding {
     pub cell: (i32, i32),
     pub values: DefenseValues,
+}
+
+impl DefenseBuilding {
+    pub(super) fn new(cell: (i32, i32), values: DefenseValues) -> Option<Self> {
+        (values.map(i64::from).iter().sum::<i64>() > 0).then_some(Self { cell, values })
+    }
 }
 
 /// One plannable defense type.
@@ -245,16 +206,16 @@ pub(super) fn choose_defense(
         }
     }
 
-    let ratios = threat_ratios(enemy, fudge, draw);
-    let mut gap = [0i32; 3];
-    for c in 0..3 {
-        let covered = if least > 0 && quadrant >= 0 {
-            (coverage[quadrant as usize][c] * 1000) / least
+    let weights = threat_weights(enemy, fudge, draw);
+    let total = i128::from(weights.iter().sum::<i64>());
+    let gap: [i128; 3] = core::array::from_fn(|c| {
+        if least > 0 && quadrant >= 0 {
+            i128::from(weights[c]) * i128::from(least)
+                - i128::from(coverage[quadrant as usize][c]) * total
         } else {
-            0
-        };
-        gap[c] = ratios[c].saturating_sub(covered);
-    }
+            i128::from(weights[c])
+        }
+    });
     let preferred = if gap[AIR] > gap[ARMOR] && gap[AIR] > gap[INFANTRY] {
         AIR
     } else if gap[ARMOR] > gap[INFANTRY] {
@@ -321,24 +282,9 @@ fn coverage_at(building: (i32, i32), cell: (i32, i32), value: i32) -> i32 {
     if squared >= 36 {
         return 0;
     }
-    // Integer stand-in for Sqrt_Approx coverage falloff.
-    let distance = int_sqrt(squared.max(1));
-    let denom = (distance - 1).saturating_mul(1).saturating_add(10); // (d-1)*0.1+1 → ×10
-    let numer = value.max(1).saturating_mul(10);
-    numer / denom.max(1)
-}
-
-fn int_sqrt(n: i32) -> i32 {
-    if n <= 1 {
-        return n;
-    }
-    let mut x = n;
-    let mut y = (x + 1) / 2;
-    while y < x {
-        x = y;
-        y = (x + n / x) / 2;
-    }
-    x
+    // Keep the fractional cell distance until the final truncation.
+    let distance = (i64::from(squared.max(1)) << 32).isqrt();
+    ((i64::from(value.max(1)) * 10 << 16) / ((9 << 16) + distance)) as i32
 }
 
 /// Site weight: coverage<<7 plus facing turn toward the weak quadrant.
@@ -349,48 +295,17 @@ pub(super) fn site_weight(
     quadrant: i32,
 ) -> i32 {
     if quadrant == -1 {
-        return coverage.wrapping_shl(7);
+        return coverage.saturating_mul(128);
     }
     let facing = facing_word(cell.0 - center.0, cell.1 - center.1);
     let direction = ((((facing as i32) >> 7) + 1) >> 1) & 255;
     let turn = (quadrant * 2 * 32 - direction).abs();
     let fold = if turn >= 128 { 255 - turn } else { turn };
-    coverage.wrapping_shl(7).saturating_add(fold)
+    coverage.saturating_mul(128).saturating_add(fold)
 }
 
 fn defense_quadrant(dx: i32, dy: i32) -> usize {
     ((((facing_word(dx, dy) as i32) >> 13) + 1) >> 1) as usize & 3
-}
-
-/// Compact facing word (0..65535) from cell delta — integer atan stand-in.
-fn facing_word(dx: i32, dy: i32) -> u16 {
-    // Deterministic octant approximation; enough for quadrant / site ranking.
-    let ax = dx.unsigned_abs();
-    let ay = dy.unsigned_abs();
-    let oct = if ax == 0 && ay == 0 {
-        0u16
-    } else if ay * 2 <= ax {
-        if dx >= 0 {
-            0
-        } else {
-            4
-        }
-    } else if ax * 2 <= ay {
-        if dy >= 0 {
-            2
-        } else {
-            6
-        }
-    } else if dx >= 0 && dy >= 0 {
-        1
-    } else if dx < 0 && dy >= 0 {
-        3
-    } else if dx < 0 && dy < 0 {
-        5
-    } else {
-        7
-    };
-    oct.wrapping_mul(8192)
 }
 
 /// Budget for a base-defense response: posed_threat × over-response factor.
@@ -439,73 +354,24 @@ pub(super) fn posed_threat_proxy(cost: u32, strength: i32) -> i32 {
     }
 }
 
-/// Anti-air / armor / infantry coverage from live weapon targets + base-defense flag.
-///
-/// `targets`: 0 none, 1 ground, 2 air, 3 both. Missing Anti*Value INI fields are
-/// approximated from weapon damage (and cost when only IsBaseDefense is set).
-pub(super) fn defense_weapon_values(
-    cost: u32,
-    is_base_defense: bool,
-    primary: Option<(u8, i32)>,
-    secondary: Option<(u8, i32)>,
-) -> DefenseValues {
-    let mut values = [0i32; 3];
-    let apply = |values: &mut DefenseValues, targets: u8, damage: i32| {
-        let d = damage.max(0);
-        if d == 0 {
-            return;
-        }
-        match targets {
-            2 => values[AIR] = values[AIR].saturating_add(d),
-            1 => {
-                values[ARMOR] = values[ARMOR].saturating_add(d);
-                values[INFANTRY] = values[INFANTRY].saturating_add(d / 2);
-            }
-            3 => {
-                values[AIR] = values[AIR].saturating_add(d);
-                values[ARMOR] = values[ARMOR].saturating_add(d);
-                values[INFANTRY] = values[INFANTRY].saturating_add(d / 2);
-            }
-            _ => {}
-        }
-    };
-    if let Some((t, d)) = primary {
-        apply(&mut values, t, d);
-    }
-    if let Some((t, d)) = secondary {
-        apply(&mut values, t, d);
-    }
-    let sum = values[0].saturating_add(values[1]).saturating_add(values[2]);
-    if sum == 0 && is_base_defense {
-        let c = cost as i32;
-        return [c / 4, c / 2, c / 3];
-    }
-    values
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn defense_score_zero_without_attacker_or_threat() {
-        assert_eq!(defense_score(None, (0, 0), 256, 64, 5, false, false, false), 0);
-        assert_eq!(
-            defense_score(Some((4, 0)), (0, 0), 256, 64, 0, false, false, false),
-            0
-        );
-        assert_eq!(
-            defense_score(Some((4, 0)), (0, 0), 256, 64, 5, false, true, false),
-            0
-        );
+    fn defenders_use_weapon_reach_and_time_to_contact() {
+        assert_eq!(defense_score(256, 256, 64, 0), 0);
+        assert_eq!(defense_score(256, 256, 64, 5), 5120);
+        assert_eq!(defense_score(768, 256, 64, 5), 640);
+        assert_eq!(defense_score(768, 256, 128, 5), 1280);
     }
 
     #[test]
-    fn defense_score_refunds_when_already_on_attacker() {
-        assert_eq!(
-            defense_score(Some((4, 0)), (0, 0), 256, 64, 7, true, false, false),
-            -7
-        );
+    fn defending_fire_reduces_the_uncommitted_budget() {
+        let mut selection = DefenseSelection::new(13);
+        selection.consider(2, -7, false, false);
+        assert_eq!(selection.budget(), 6);
+        assert_eq!(selection.len(), 0);
     }
 
     #[test]
@@ -521,13 +387,15 @@ mod tests {
     }
 
     #[test]
-    fn threat_ratios_equal_without_force() {
-        let mut draw = |lo: i32, hi: i32| {
-            let _ = (lo, hi);
-            0
-        };
-        let r = threat_ratios(None, 10, &mut draw);
-        assert_eq!(r[0] + r[1] + r[2], 1000);
+    fn prediction_uses_one_ordered_draw_per_force_only_for_a_known_enemy() {
+        assert_eq!(threat_weights(None, 10, &mut |_, _| unreachable!()), [1; 3]);
+        let mut limits = Vec::new();
+        let weights = threat_weights(Some([0, 1000, 2000]), 25, &mut |lo, hi| {
+            limits.push((lo, hi));
+            hi
+        });
+        assert_eq!(limits, [(-750, 750), (-1000, 1000), (-1250, 1250)]);
+        assert_eq!(weights, [3750, 5000, 6250]);
     }
 
     #[test]
@@ -575,15 +443,13 @@ mod tests {
     }
 
     #[test]
-    fn defense_weapon_values_split_air_and_ground() {
-        let aa = defense_weapon_values(1000, false, Some((2, 40)), None);
-        assert_eq!(aa[AIR], 40);
-        assert_eq!(aa[ARMOR], 0);
-        let dual = defense_weapon_values(1000, false, Some((3, 20)), Some((2, 50)));
-        assert_eq!(dual[AIR], 70);
-        assert!(dual[ARMOR] > 0);
-        let bare = defense_weapon_values(1200, true, None, None);
-        assert_eq!(bare, [300, 600, 400]);
+    fn coverage_uses_map_bearings_and_fractional_distance() {
+        for (q, (x, y)) in [(0, -6), (6, 0), (0, 6), (-6, 0)].into_iter().enumerate() {
+            assert_eq!(defense_quadrant(x, y), q);
+            assert_eq!(site_weight((x, y), (0, 0), 0, q as i32), 0);
+        }
+        assert_eq!(coverage_at((5, 5), (6, 6), 25), 24);
+        assert_eq!(coverage_at((5, 5), (5, 11), 25), 0);
     }
 
     #[test]

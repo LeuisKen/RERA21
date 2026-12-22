@@ -18,6 +18,8 @@ pub struct NavalProfile {
     /// Target is submerged (static or driven by dynamic dive).
     pub underwater: bool,
     pub organic: bool,
+    /// Resolved from the hull type, independent of the current dive phase.
+    pub sinks_on_water: bool,
     pub unnatural: bool,
     pub naval: bool,
     /// SpeedType = Float (water building / floater).

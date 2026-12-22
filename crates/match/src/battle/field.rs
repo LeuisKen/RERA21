@@ -77,6 +77,96 @@ const CRATE_TYPE_MAP: &[(u32, Option<PowerupKind>)] = &[
     (18, None),
 ];
 
+/// Overlay data is an ordered map slot, independent of the runtime enum.
+pub(super) fn seed_crate_overlays(
+    battle: &mut Battle,
+    rules: &Rules,
+    campaign: bool,
+    overlays: &mut Vec<(i32, i32, u16, u8)>,
+) {
+    use PowerupKind::*;
+    const SLOTS: [PowerupKind; 19] = [
+        Money, Unit, HealBase, Cloak, Explosion, Napalm, Squad, Darkness, Reveal,
+        Armor, Speed, Firepower, Icbm, Invulnerability, Veteran, IonStorm, Gas, Tiberium, Pod,
+    ];
+    if rules.crate_overlays.is_empty() {
+        return;
+    }
+    overlays.retain(|&(x, y, id, data)| {
+        let Some(&(water, solo)) = rules.crate_overlays.get(&id) else { return true };
+        let default_slot = campaign && data == 0;
+        let kind = if default_slot { Some(solo.unwrap_or(Money)) }
+            else { SLOTS.get(usize::from(data)).copied() };
+        let credits = (default_slot && kind == Some(Money) && rules.solo_crate_money > 0)
+            .then_some(rules.solo_crate_money);
+        !battle.field_seed_crate(x, y, kind, water, credits)
+    });
+}
+
+impl super::BattleSession {
+    pub(super) fn credit_pickup(&mut self, side: u8, amount: i32) {
+        if amount <= 0 {
+            return;
+        }
+        let players = self.settlement.players_mut();
+        let balance = if side == 0 {
+            let Some(battle) = &mut self.battle else { return };
+            let value = battle.credits().saturating_add(amount as u32);
+            battle.set_economy(value);
+            value
+        } else if let Some(opp) = self.opponents.iter_mut().find(|o| o.side() == side) {
+            opp.apply_credit_delta(amount);
+            opp.credits()
+        } else {
+            players.seat(side).credits.saturating_add(amount as u32)
+        };
+        players.set_credits(side, balance);
+    }
+
+    fn reward_type(&mut self, grant: CrateGrant) -> Option<u16> {
+        let rules = self.rules.as_ref()?;
+        if let Some(index) = rules.crate_unit {
+            return Some(index);
+        }
+        let battle = self.battle.as_mut()?;
+        let country = self.bindings.abilities().unit_country(battle, grant.picker, grant.side);
+        let owned = |list: &[String]| battle.units().iter().any(|u| {
+            u.side == grant.side && u.hp > 0 && self.unit_meta.get(&u.id)
+                .and_then(|m| m.type_id.as_deref())
+                .is_some_and(|name| list.iter().take(2).any(|id| id.eq_ignore_ascii_case(name)))
+        });
+        if owned(&rules.build_refinery) && !owned(&rules.harvester_units) {
+            if let Some(t) = rules.harvester_units.iter().filter_map(|id| rules.get(id))
+                .find(|t| t.kind == 1 && (t.owner.is_empty()
+                    || country.is_some_and(|c| t.owner.iter().any(|id| id.eq_ignore_ascii_case(c)))))
+            {
+                return Some(t.index);
+            }
+        }
+        let human = self.settlement.players().seat(grant.side).cpu == 0;
+        let pool = rules.crate_candidates.iter().filter(|(_, base)| !*base || human);
+        let last = pool.clone().count().checked_sub(1)?;
+        let slot = battle.next_ai_choice(0..=last as u32);
+        pool.into_iter().nth(slot as usize).map(|&(index, _)| index)
+    }
+
+    pub(super) fn award_crate_vehicle(&mut self, grant: CrateGrant) {
+        let placed = self.reward_type(grant).is_some_and(|index| {
+            let Some(t) = self.rules.as_ref().and_then(|rules| rules.get_by_index(index)) else {
+                return false;
+            };
+            self.place_mobile(
+                grant.side, i32::from(grant.x), i32::from(grant.y), t.id.clone(),
+                t.strength.max(1), t.sight, t.kind, t.mobility,
+            )
+        });
+        if let Some(battle) = &mut self.battle {
+            let credits = battle.field_finish_unit_reward(grant, placed);
+            self.credit_pickup(grant.side, credits);
+        }
+    }
+}
+
 /// Credit / shroud / ore hooks the session supplies each tick.
 ///
 /// All grants are keyed by the **picker side** (`CrateGrant.side`) so rewards and
@@ -657,6 +747,66 @@ mod tests {
             );
         }
         map
+    }
+
+    #[test]
+    fn reward_vehicle_binds_the_named_type_and_pays_the_correct_house() {
+        let rules = Rules::new(&sections(&[
+            ("VehicleTypes", &[("1", "Scout"), ("2", "Heavy")]),
+            ("Scout", &[("Strength", "80"), ("CrateGoodie", "yes")]),
+            ("Heavy", &[("Strength", "410"), ("CrateGoodie", "no")]),
+            ("CrateRules", &[("UnitCrateType", "Heavy")]),
+        ]));
+        let mut session = super::super::BattleSession::new();
+        let picker = Unit { id: 1, x: 3, y: 3, hp: 80, side: SIDE_ENEMY, kind: KIND_INFANTRY };
+        session.battle = Some(Battle::new(7, 7, vec![picker], vec![false; 49]));
+        session.rules = Some(rules);
+        session.next_id = 2;
+        session.opponents.push(super::super::opponent::Opponent::for_side(100, SIDE_ENEMY, 2));
+        session.settlement.players_mut().add_seat(SIDE_ENEMY, 0, 2);
+        let credits = session.battle.as_ref().unwrap().credits();
+        session.credit_pickup(SIDE_ENEMY, 400);
+        assert_eq!(session.opponents[0].credits(), 500);
+        assert_eq!(session.settlement.players().seat(SIDE_ENEMY).credits, 500);
+        assert_eq!(session.battle.as_ref().unwrap().credits(), credits);
+        let grant = CrateGrant { picker: 1, x: 3, y: 3, side: SIDE_ENEMY, kind: PowerupKind::Unit, data: 0 };
+        session.award_crate_vehicle(grant);
+        let b = session.battle.as_ref().unwrap();
+        assert_eq!(b.units().len(), 2);
+        assert_eq!(b.units()[1].hp, 410);
+        assert_eq!(b.units()[1].side, SIDE_ENEMY);
+        assert_eq!(session.unit_meta[&2].type_id.as_deref(), Some("Heavy"));
+        assert_eq!(b.combat_visuals().len(), 1);
+        session.rules.as_mut().unwrap().crate_unit = None;
+        let index = session.reward_type(grant).unwrap();
+        assert_eq!(session.rules.as_ref().unwrap().get_by_index(index).unwrap().id, "Scout");
+    }
+
+    #[test]
+    fn map_crate_slots_resolve_art_and_pay_a_single_fixed_solo_grant() {
+        let rules = Rules::new(&sections(&[
+            ("OverlayTypes", &[("1", "Stone"), ("3", "Chest")]),
+            ("Chest", &[("Crate", "yes")]),
+            ("CrateRules", &[("CrateImg", "Chest"), ("WoodCrateImg", "Chest"),
+                ("SilverCrate", "HealBase"), ("WoodCrate", "Money"), ("SoloCrateMoney", "357")]),
+            ("Powerups", &[("Veteran", "1,Star,yes,1"), ("Money", "1,Coin,yes,1200")]),
+        ]));
+        let unit = Unit { id: 1, x: 0, y: 0, hp: 80, side: SIDE_PLAYER, kind: KIND_INFANTRY };
+        let mut b = Battle::new(4, 1, vec![unit], vec![false; 4]);
+        let _host = FieldHost::bind(&mut b, Some(&rules), 1, false, 3);
+        let mut overlays = vec![(0, 0, 1, 0), (1, 0, 1, 14), (2, 0, 0, 3)];
+        seed_crate_overlays(&mut b, &rules, true, &mut overlays);
+        assert_eq!(overlays, [(2, 0, 0, 3)]);
+        assert_eq!(b.field_peek_crate(1, 0), Some(PowerupKind::Veteran));
+        assert_eq!(rules.pickup_animation(PowerupKind::Veteran), Some("Star"));
+        assert_eq!(b.field_pickup_crate(1), Some(PowerupKind::Money));
+        assert_eq!(b.field_pickup_crate(1), None);
+        let mut grants = Vec::new();
+        b.field_drain_crate_grants(&mut grants);
+        assert_eq!(grants.len(), 1);
+        assert_eq!(grants[0].data, 357);
+        assert_eq!(b.combat_visuals().len(), 1);
+        assert_eq!(b.combat_visuals()[0].kind, crate::battle::CombatVisualKind::CratePickup(PowerupKind::Money));
     }
 
     #[test]

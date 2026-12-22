@@ -168,7 +168,7 @@ impl Battle {
             .as_ref()
             .map_or(0, |v| usize::from(v.armor.min(10)));
         let amount = mul_millipercent(weapon.damage.saturating_neg(), weapon.verses[armor]);
-        let dose = Self::scale_q16(amount, self.veteran_damage_q16(self.units[ui].id));
+        let dose = self.veteran_damage_at(ui).apply(amount);
         let rof = weapon.rof;
         if self.heal_hitpoints(target, dose) {
             self.agents[ui].cooldown = self.full_rearm(self.units[ui].id, None, rof);

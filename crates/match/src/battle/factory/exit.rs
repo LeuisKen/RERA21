@@ -2,39 +2,12 @@
 
 use std::collections::HashMap;
 
-use super::catalog::{P_WAR, PrimaryState};
 use super::naval::{is_shipyard, needs_shipyard};
 use super::{
-    Battle, KIND_BUILDING, KIND_VEHICLE, Rules, SIDE_PLAYER, Techno, Unit, UnitMeta,
+    Battle, KIND_BUILDING, KIND_VEHICLE, Rules, Techno, Unit, UnitMeta,
     advance_next_id, configure_techno, live_foundation,
 };
 use crate::rules::FactoryLane;
-
-/// After a successful `reserve_structure`, mark Bib apron when rules expose one.
-pub(super) fn register_apron_if_needed(
-    b: &mut Battle,
-    rules: &Rules,
-    meta: &HashMap<u32, UnitMeta>,
-    id: u32,
-) {
-    if let Some(levels) = meta.get(&id).and_then(|m| m.type_id.as_deref())
-        .and_then(|name| rules.get(name)).and_then(|t| rules.roof_levels.get(&t.index))
-    {
-        b.set_structure_roof(id, *levels);
-    }
-    if let Some(refinery) = meta.get(&id).and_then(|m| m.type_id.as_deref())
-        .and_then(|name| rules.get(name)).filter(|t| t.refinery)
-    {
-        b.set_refinery_access(id, rules.refinery_apron(refinery.index));
-        return;
-    }
-    let Some(lane) = lane_for_unit(b, rules, meta, id) else {
-        return;
-    };
-    if lane.apron {
-        let _ = b.set_factory_apron(id);
-    }
-}
 
 /// Register aprons for every living building that has a Bib factory lane.
 /// Visible to `crate::battle` so the parent may re-export without E0364.
@@ -43,19 +16,19 @@ pub(in crate::battle) fn register_starting_aprons(
     rules: &Rules,
     meta: &HashMap<u32, UnitMeta>,
 ) {
-    let ids: Vec<u32> = b
-        .units()
-        .iter()
-        .filter(|u| u.hp > 0 && u.kind == KIND_BUILDING)
-        .map(|u| u.id)
-        .collect();
-    for id in ids {
-        register_apron_if_needed(b, rules, meta, id);
+    // Registration updates occupancy but never adds or removes units.
+    for i in 0..b.units().len() {
+        let u = b.units()[i];
+        if u.hp > 0 && u.kind == KIND_BUILDING
+            && let Some(building) = super::super::techno_for(meta, rules, u.id)
+        {
+            super::super::construction::register_access(b, u.id, rules, building);
+        }
     }
 }
 
 /// Outcome of a precise war-factory land exit attempt.
-pub(super) enum WarExit {
+pub(in crate::battle) enum WarExit {
     /// Unit spawned; meta / configure / `next_id` already applied.
     /// `vehicle` / `producer` let the session defer post-door rally until
     /// Delivering clears (baseline ExitFactoryTask: door first, then rally).
@@ -74,14 +47,15 @@ pub(super) enum WarExit {
 /// Sim spawn gets `rally = None`: door parking is the delivery end state.
 /// Callers queue the producer rally into a deferred list and flush after
 /// `factory_delivery` clears so clear-tick observers see `x = factory.x + w - 1`.
-pub(super) fn spawn_via_war_factory(
+pub(in crate::battle) fn spawn_via_war_factory(
     b: &mut Battle,
     rules: &Rules,
     meta: &mut HashMap<u32, UnitMeta>,
     next_id: &mut u32,
     product: &Techno,
-    primary: &PrimaryState,
-    rallies: &super::RallyBook,
+    owner: u8,
+    prefer: Option<u32>,
+    rallies: Option<&super::RallyBook>,
 ) -> WarExit {
     if product.kind != KIND_VEHICLE || needs_shipyard(product) {
         return WarExit::Compat;
@@ -90,7 +64,6 @@ pub(super) fn spawn_via_war_factory(
     // profile determines whether a vehicle actually needs vertical launch.
     let vertical = product.jumpjet.is_some();
 
-    let prefer = primary.get(P_WAR);
     let mut saw_lane = false;
     let n = b.units().len();
 
@@ -101,7 +74,7 @@ pub(super) fn spawn_via_war_factory(
                 let u = &b.units()[i];
                 (u.id, u.x, u.y, u.side, u.hp, u.kind)
             };
-            if side != SIDE_PLAYER || hp <= 0 || kind != KIND_BUILDING {
+            if side != owner || hp <= 0 || kind != KIND_BUILDING {
                 continue;
             }
             if pass == 0 {
@@ -141,14 +114,14 @@ pub(super) fn spawn_via_war_factory(
             let hp = product.strength.max(1);
             let unit = Unit {
                 id: spawn_id,
-                side: SIDE_PLAYER,
+                side,
                 x: cand.start_x,
                 y: cand.start_y,
                 hp,
                 kind: KIND_VEHICLE,
             };
             let admitted = if vertical {
-                let destination = rallies.assigned(id).unwrap_or_else(|| {
+                let destination = rallies.and_then(|book| book.assigned(id)).unwrap_or_else(|| {
                     let edge = if product.jumpjet.is_some_and(|profile| profile.balloon_hover) {
                         cand.far_y
                     } else {
@@ -194,22 +167,6 @@ struct Candidate {
     end_x: i32,
     far_y: i32,
     delay: u32,
-}
-
-fn lane_for_unit(
-    b: &Battle,
-    rules: &Rules,
-    meta: &HashMap<u32, UnitMeta>,
-    id: u32,
-) -> Option<FactoryLane> {
-    let idx = b.units().binary_search_by_key(&id, |u| u.id).ok()?;
-    let unit = &b.units()[idx];
-    if unit.hp <= 0 || unit.kind != KIND_BUILDING {
-        return None;
-    }
-    let tid = meta.get(&id).and_then(|m| m.type_id.as_deref())?;
-    let techno = rules.get(tid)?;
-    rules.factory_lane(techno.index)
 }
 
 fn candidate_from(

@@ -65,7 +65,7 @@ pub use stealth::{
     CloakState, DetectProfile, DisguiseKind, DisguiseState, HealthBand,
 };
 pub use veterancy::{
-    Q16, VeteranLevel, VeteranRules, VeteranState, fresh_passive_bits, gain_xp, kill_xp,
+    Q16, VeteranLevel, VeteranRate, VeteranRules, VeteranState, fresh_passive_bits, gain_xp, kill_xp,
     mark_granted, promote, set_level,
 };
 
@@ -96,7 +96,7 @@ pub enum AbilityPulse {
     DisguiseChanged { id: u32, active: bool },
     RepairStarted { unit: u32, pad: u32 },
     RepairFinished { unit: u32, pad: u32 },
-    PowerOffline { id: u32, offline: bool },
+    PowerOffline { id: u32, offline: bool, from_center: bool },
     OverpowerChanged { id: u32, active: bool },
     /// Match should spawn crew infantry from [`SurvivorPlan`] drained separately.
     SurvivorsQueued { source: u32, count: u8 },
@@ -129,6 +129,8 @@ pub struct AbilityGlobals {
     pub condition_red_1000: u16,
     /// CloakDelay minutes already converted to ticks.
     pub cloak_delay_ticks: u16,
+    /// Scenario fuse for infantry gaining demolition through veterancy.
+    pub c4_delay_ticks: u32,
     /// InfantryBlinkDisguiseTime ticks.
     pub disguise_blink_ticks: u16,
     /// Number of ordered terrain entries in the current rules.
@@ -148,6 +150,7 @@ impl Default for AbilityGlobals {
             condition_yellow_1000: 500,
             condition_red_1000: 250,
             cloak_delay_ticks: 0,
+            c4_delay_ticks: 0,
             disguise_blink_ticks: 0,
             mirage_len: 0,
             infantry_disguise: [0; 5],
@@ -253,6 +256,7 @@ impl UnitAbilityBind {
 /// Dense per-unit ability row (parallel to `Battle::units`).
 #[derive(Clone, Copy, Debug)]
 pub struct UnitAbility {
+    pub(crate) crate_bonus: super::CrateBonuses,
     pub veteran: VeteranState,
     pub self_heal: SelfHealState,
     pub auto_repair: AutoRepairState,
@@ -267,6 +271,7 @@ pub struct UnitAbility {
     pub type_key: u16,
     /// First visit of this building's active animation, including restarts.
     active_since: u32,
+    last_kill_credit: u64,
     pub(super) captured: bool,
     /// Cached at weapon bind time, one bit per slot.
     pub(super) psychedelic_slots: u8,
@@ -299,10 +304,29 @@ pub struct UnitAbility {
     pub elite_weapons_applied: bool,
 }
 
+impl UnitAbility {
+    /// Combine persistent bonuses before converting the final speed or damage to whole units.
+    #[inline]
+    pub(super) fn effective_rate(&self, bit: u16, rules: &VeteranRules) -> VeteranRate {
+        let rank = self.veteran.multiplier(bit, rules);
+        let factor = match bit {
+            AbilityBits::FASTER => self.crate_bonus.speed_1000,
+            AbilityBits::FIREPOWER => self.crate_bonus.firepower_1000,
+            AbilityBits::STRONGER => self.crate_bonus.armor_1000,
+            _ => return rank,
+        };
+        if factor == 1000 {
+            return rank;
+        }
+        VeteranRate::from_parts(rank.parts().saturating_mul(i64::from(factor)) / 1000)
+    }
+}
+
 impl Default for UnitAbility {
     fn default() -> Self {
         Self {
             veteran: VeteranState::default(),
+            crate_bonus: super::CrateBonuses::default(),
             self_heal: SelfHealState::default(),
             auto_repair: AutoRepairState::default(),
             dock: DockRepairState::default(),
@@ -314,6 +338,7 @@ impl Default for UnitAbility {
             purchase: 0,
             type_key: 0,
             active_since: 0,
+            last_kill_credit: u64::MAX,
             captured: false,
             psychedelic_slots: 0,
             entered_cell_at: 0,
@@ -358,6 +383,10 @@ pub(super) struct Abilities {
     disguise_visits: Vec<u32>,
     pub globals: AbilityGlobals,
     pub centers: Vec<PowerCenter>,
+    /// Bound provider ids survive unit compaction. Keys are resolved at type binding.
+    power_sources: Vec<u32>,
+    online_types: Vec<(u8, u16)>,
+    next_online: Vec<(u8, u16)>,
     pub mutation: MutationQueue,
     /// Match / detection may append cloak / disguise pulses.
     pub(super) pulses: Vec<AbilityPulse>,
@@ -365,23 +394,33 @@ pub(super) struct Abilities {
     /// One-pass dock cargo index: `(carrier_id, passenger_id)`.
     scratch_pairs: Vec<(u32, u32)>,
     scratch_mutations: Vec<MutationJob>,
-    crew_houses: Vec<CrewHouse>,
-    mission_crew: alloc::collections::BTreeMap<u32, CrewHouse>,
+    crew_houses: Vec<HouseQuotes>,
+    mission_crew: alloc::collections::BTreeMap<u32, HouseQuotes>,
     crew_types: Vec<Option<CrewType>>,
     crew_arrivals: alloc::collections::VecDeque<CrewArrival>,
     scratch_delayed: Vec<DelayedSpawn>,
-    /// Victim ids already credited for kill XP this cull window (sorted, unique).
-    kill_awarded: Vec<u32>,
+    /// A single generation marks all victims credited before the next cull.
+    kill_epoch: u64,
 }
 
 #[derive(Default)]
-struct CrewHouse {
+struct HouseQuotes {
     faction: u8,
     // Indexed by the same packed type key as UnitAbility.
     quotes: Vec<Option<CrewQuote>>,
+    experience: Vec<Option<u32>>,
 }
 
-impl CrewHouse {
+impl HouseQuotes {
+    fn replace_prices(&mut self, prices: impl IntoIterator<Item = (u16, u32)>) {
+        self.experience.clear();
+        for (key, cost) in prices {
+            let k = usize::from(key);
+            if self.experience.len() <= k { self.experience.resize(k + 1, None); }
+            self.experience[k] = Some(cost);
+        }
+    }
+
     fn replace(&mut self, faction: u8, quotes: impl IntoIterator<Item = (u16, u32, bool)>) {
         self.faction = faction;
         self.quotes.clear();
@@ -487,7 +526,7 @@ impl Battle {
             bind.elite_bits,
             &g.veteran,
         );
-        if bind.initial_level != VeteranLevel::None {
+        if bind.initial_level > row.veteran.level {
             set_level(&mut row.veteran, bind.initial_level, &g.veteran);
         }
         row.purchase = if bind.purchase == 0 {
@@ -495,7 +534,9 @@ impl Battle {
         } else {
             bind.purchase
         };
-        row.self_heal.enabled = bind.self_healing || row.veteran.has_ability(AbilityBits::SELF_HEAL);
+        // Rebuild base flags first. One grant path adds rank effects for newly
+        // promoted, restored, and rebound actors, including inherited abilities.
+        row.self_heal.enabled = bind.self_healing;
         let cloakable = bind.cloakable || row.veteran.has_ability(AbilityBits::CLOAK);
         row.cloak.bind(cloakable, g.cloak_delay_ticks, bind.needs_submerge);
         row.disguise.bind(
@@ -545,24 +586,31 @@ impl Battle {
         row.type_key = bind.type_key;
         row.overpower.bind(bind.overpower && kind == KIND_BASE, true);
         row.detect = DetectProfile {
-            sensors: bind.sensors || row.veteran.has_ability(AbilityBits::SENSORS),
+            sensors: bind.sensors,
             sensor_range: bind.sensor_range,
             detect_disguise: bind.detect_disguise,
             detect_disguise_range: bind.detect_disguise_range,
-            radar_invisible: bind.radar_invisible
-                || row.veteran.has_ability(AbilityBits::RADAR_INVISIBLE),
+            radar_invisible: bind.radar_invisible,
         };
         row.crewed = bind.crewed;
         row.not_human = bind.not_human;
         row.construction_yard = bind.construction_yard;
+        if row.powers_key != bind.powers_key && kind == KIND_BASE {
+            let sources = &mut self.abilities.power_sources;
+            match (sources.binary_search(&id), bind.powers_key) {
+                (Err(pos), key) if key != 0 => sources.insert(pos, id),
+                (Ok(pos), 0) => { sources.remove(pos); }
+                _ => {}
+            }
+        }
         row.powers_key = bind.powers_key;
         row.organic = bind.organic;
-        row.explodes = bind.explodes || row.veteran.has_ability(AbilityBits::EXPLODES);
+        row.explodes = bind.explodes;
         row.no_retaliation = bind.no_retaliation;
-        row.fearless = bind.fearless || row.veteran.has_ability(AbilityBits::FEARLESS);
-        row.crusher = bind.crusher || row.veteran.has_ability(AbilityBits::CRUSHER);
-        row.c4 = bind.c4 || row.veteran.has_ability(AbilityBits::C4);
-        row.guard_area = bind.guard_area || row.veteran.has_ability(AbilityBits::GUARD_AREA);
+        row.fearless = bind.fearless;
+        row.crusher = bind.crusher;
+        row.c4 = bind.c4;
+        row.guard_area = bind.guard_area;
         row.attack_friendlies = bind.attack_friendlies;
         self.agents[ui].opportunity_fire = bind.opportunity_fire;
         if !bind.opportunity_fire {
@@ -609,6 +657,11 @@ impl Battle {
     fn equip_elite(row: &mut UnitAbility, agent: &mut super::Agent) -> bool {
         if row.elite_weapons_applied {
             return false;
+        }
+        if let Some(mode) = agent.gunner_mode() {
+            let changed = agent.install_gunner(mode, true);
+            row.elite_weapons_applied = true;
+            return changed;
         }
         let Some(pack) = row.elite_weapons else {
             return false;
@@ -746,37 +799,89 @@ impl Battle {
         self.abilities.rows.get(ui).map(|r| r.veteran.level)
     }
 
+    /// Merge a scenario percentage with the country's starting rank, silently.
+    /// Call once for an authored spawn after binding its ability profile.
+    pub fn seed_veterancy(&mut self, id: u32, percent: u32) -> bool {
+        let Some(ui) = self.index_of(id) else { return false };
+        if self.units[ui].hp <= 0 { return false; }
+        let Some(row) = self.abilities.rows.get_mut(ui) else { return false };
+        row.veteran.seed(percent, &self.abilities.globals.veteran);
+        self.apply_veteran_passives(ui);
+        if self.abilities.rows[ui].veteran.is_elite() {
+            self.apply_elite_weapons(ui);
+        }
+        true
+    }
+
+    /// Rank, earned elite flash origin and organic type flag in a single lookup.
+    /// The owner supplies separate infantry and vehicle healing bonuses.
+    pub fn rank_display(&self, id: u32) -> Option<(VeteranLevel, Option<u32>, bool)> {
+        let row = self.abilities.rows.get(self.index_of(id)?)?;
+        Some((row.veteran.level, row.veteran.elite_at, row.organic))
+    }
+
+    /// Presentation clock origin for an earned elite rank. Starting ranks have none.
+    pub fn elite_promotion_tick(&self, id: u32) -> Option<u32> {
+        self.abilities.rows.get(self.index_of(id)?)?.veteran.elite_at
+    }
+
     /// Q16 combat multiplier from FIREPOWER veteran ability (1.0 = [`Q16`]).
     pub fn veteran_damage_q16(&self, id: u32) -> i64 {
-        self.veteran_mult(id, AbilityBits::FIREPOWER)
+        self.veteran_mult(id, AbilityBits::FIREPOWER).q16()
     }
 
     /// Q16 armor multiplier from STRONGER.
     pub fn veteran_armor_q16(&self, id: u32) -> i64 {
-        self.veteran_mult(id, AbilityBits::STRONGER)
+        self.veteran_mult(id, AbilityBits::STRONGER).q16()
     }
 
     /// Q16 speed multiplier from FASTER.
     pub fn veteran_speed_q16(&self, id: u32) -> i64 {
-        self.veteran_mult(id, AbilityBits::FASTER)
+        self.veteran_mult(id, AbilityBits::FASTER).q16()
     }
 
     /// Q16 ROF multiplier from ROF (lower is faster fire in baseline).
     pub fn veteran_rof_q16(&self, id: u32) -> i64 {
-        self.veteran_mult(id, AbilityBits::ROF)
+        self.veteran_mult(id, AbilityBits::ROF).q16()
     }
 
     /// Q16 sight multiplier from SIGHT.
     pub fn veteran_sight_q16(&self, id: u32) -> i64 {
-        self.veteran_mult(id, AbilityBits::SIGHT)
+        self.veteran_mult(id, AbilityBits::SIGHT).q16()
     }
 
-    fn veteran_mult(&self, id: u32, bit: u16) -> i64 {
+    fn veteran_mult(&self, id: u32, bit: u16) -> VeteranRate {
         let Some(ui) = self.index_of(id) else {
-            return Q16;
+            return VeteranRate::ONE;
         };
+        self.veteran_mult_at(ui, bit)
+    }
+
+    #[inline]
+    pub(super) fn veteran_speed_at(&self, ui: usize) -> VeteranRate {
+        self.abilities.rows.get(ui).map_or(VeteranRate::ONE, |row| {
+            row.effective_rate(AbilityBits::FASTER, &self.abilities.globals.veteran)
+        })
+    }
+
+    #[inline]
+    pub(super) fn veteran_damage_at(&self, ui: usize) -> VeteranRate {
+        self.abilities.rows.get(ui).map_or(VeteranRate::ONE, |row| {
+            row.effective_rate(AbilityBits::FIREPOWER, &self.abilities.globals.veteran)
+        })
+    }
+
+    #[inline]
+    pub(super) fn veteran_armor_at(&self, ui: usize) -> VeteranRate {
+        self.abilities.rows.get(ui).map_or(VeteranRate::ONE, |row| {
+            row.effective_rate(AbilityBits::STRONGER, &self.abilities.globals.veteran)
+        })
+    }
+
+    #[inline]
+    pub(super) fn veteran_mult_at(&self, ui: usize, bit: u16) -> VeteranRate {
         let Some(row) = self.abilities.rows.get(ui) else {
-            return Q16;
+            return VeteranRate::ONE;
         };
         row.veteran.multiplier(bit, &self.abilities.globals.veteran)
     }
@@ -841,54 +946,18 @@ impl Battle {
         true
     }
 
-    /// Scale an integer by a Q16 multiplier (trunc toward zero).
-    #[inline]
-    pub fn scale_q16(value: i32, mult_q16: i64) -> i32 {
-        if value == 0 || mult_q16 == Q16 {
-            return value;
-        }
-        ((i64::from(value).saturating_mul(mult_q16)) / Q16) as i32
-    }
-
-    /// Scale an unsigned quantity by Q16 (trunc toward zero).
-    #[inline]
-    pub fn scale_u16_q16(value: u16, mult_q16: i64) -> u16 {
-        if value == 0 || mult_q16 == Q16 {
-            return value;
-        }
-        let scaled = (i64::from(value).saturating_mul(mult_q16)) / Q16;
-        if scaled <= 0 {
-            0
-        } else if scaled >= i64::from(u16::MAX) {
-            u16::MAX
-        } else {
-            scaled as u16
-        }
-    }
-
-    /// Divide damage by a Q16 armor multiplier (baseline `damage / veteranArmor`).
-    #[inline]
-    pub fn apply_armor_q16(damage: i32, armor_q16: i64) -> i32 {
-        if damage <= 0 {
-            return 0;
-        }
-        if armor_q16 <= 0 || armor_q16 == Q16 {
-            return damage;
-        }
-        ((i64::from(damage).saturating_mul(Q16)) / armor_q16) as i32
-    }
-
     /// Effective radius in cells. Visibility consumers clip it to the map.
     pub fn effective_sight_cells(&self, id: u32, base: u16) -> u16 {
-        if self.abilities.globals.veteran.sight_q16 == Q16 {
+        if self.abilities.globals.veteran.sight == VeteranRate::ONE {
             return base;
         }
-        Self::scale_u16_q16(base, self.veteran_sight_q16(id))
+        self.veteran_mult(id, AbilityBits::SIGHT).apply_u16(base)
     }
 
     /// Effective weapon ROF delay after veteran ROF and berserk (/2).
     pub fn effective_rof_delay(&self, id: u32, base: u16) -> u16 {
-        self.status_weapon_delay(id, Self::scale_u16_q16(base, self.veteran_rof_q16(id)))
+        let delay = self.veteran_mult(id, AbilityBits::ROF).apply_u16(base);
+        self.status_weapon_delay(id, delay)
     }
 
     /// Frenzy affects the final weapon delay, including gaps within a volley.
@@ -920,20 +989,18 @@ impl Battle {
     }
 
     /// Note a combat kill for organic XP. Credits each victim at most once until cull.
-    /// `special` covers temporal / parasite-organic kills that may score through friendlies.
-    pub fn abilities_note_kill(&mut self, killer: u32, victim: u32, special: bool) -> bool {
+    /// The damage path does not override the alliance check for experience.
+    pub fn abilities_note_kill(&mut self, killer: u32, victim: u32, _special: bool) -> bool {
         if killer == 0 || victim == 0 || killer == victim {
             return false;
         }
-        match self
-            .abilities
-            .kill_awarded
-            .binary_search(&victim)
-        {
-            Ok(_) => return false,
-            Err(i) => self.abilities.kill_awarded.insert(i, victim),
+        let Some(vi) = self.index_of(victim) else { return false };
+        let Some(row) = self.abilities.rows.get_mut(vi) else { return false };
+        if row.dont_score || row.last_kill_credit == self.abilities.kill_epoch {
+            return false;
         }
-        self.abilities_award_kill_inner(killer, victim, special)
+        row.last_kill_credit = self.abilities.kill_epoch;
+        self.abilities_award_kill_inner(killer, vi)
     }
 
     /// Award kill XP to `killer` for destroying `victim`. Returns true on promotion.
@@ -941,65 +1008,77 @@ impl Battle {
         self.abilities_note_kill(killer, victim, false)
     }
 
-    fn abilities_award_kill_inner(&mut self, killer: u32, victim: u32, special: bool) -> bool {
-        let Some(vi) = self.index_of(victim) else { return false };
-        let Some(&victim_row) = self.abilities.rows.get(vi) else { return false };
-        if victim_row.dont_score || victim_row.insignificant {
-            return false;
-        }
-        // Resolve the firing unit at impact, including a passenger that has
-        // boarded or unloaded during flight. The projectile keeps its own ID.
-        let actor = self.index_of(killer);
-        let passenger = if actor.is_none() { self.transport.open_rider(killer) } else { None };
-        let side = if let Some(i) = actor {
-            if self.units[i].hp <= 0 { return false; }
-            self.units[i].side
-        } else if let Some((_, _, side)) = passenger {
-            side
+    fn abilities_award_kill_inner(&mut self, killer: u32, vi: usize) -> bool {
+        let victim_row = &self.abilities.rows[vi];
+        let house = self.controlling_house(vi)
+            .and_then(|slot| self.abilities.mission_crew.get(&slot))
+            .or_else(|| self.abilities.crew_houses.get(usize::from(self.units[vi].side)));
+        let cost_of = |row: &UnitAbility| {
+            house.and_then(|h| h.experience.get(usize::from(row.type_key)))
+                .copied().flatten().unwrap_or(row.veteran.cost)
+        };
+        let amount = kill_xp(cost_of(victim_row), victim_row.veteran.level);
+        if amount == 0 { return false; }
+
+        // Resolve source ownership and the live recipient at impact. A passenger
+        // may have boarded or unloaded while its projectile was in flight.
+        enum Recipient { Active(usize), Rider(usize), Occupant(usize) }
+        let recipient = if let Some(i) = self.index_of(killer) {
+            if self.units[i].hp <= 0 || self.declared_ally(i, vi) { return false; }
+            let Some(source) = self.abilities.rows.get(i) else { return false };
+            if source.veteran.trainable {
+                Recipient::Active(i)
+            } else if self.agents[i].naval.missile_spawn {
+                let Some(owner) = self.index_of(self.agents[i].sortie_home) else { return false };
+                Recipient::Active(owner)
+            } else if self.is_shelter_unit(i)
+                && self.agents[i].quarters.as_deref().is_some_and(|q| q.can_fire)
+            {
+                // The firing queue advances on launch, not on impact.
+                let Some(slot) = self.transport.firing_occupant(killer) else { return false };
+                Recipient::Occupant(slot)
+            } else {
+                return false;
+            }
+        } else if let Some((slot, carrier, side)) = self.transport.open_rider(killer) {
+            if self.allied(side, self.units[vi].side) { return false; }
+            let Some(host) = self.index_of(carrier) else { return false };
+            if self.units[host].hp <= 0 { return false; }
+            let Some(source) = self.abilities.rows.get(host) else { return false };
+            // A trainable transport keeps the award even after reaching the cap.
+            if source.veteran.trainable {
+                Recipient::Active(host)
+            } else {
+                Recipient::Rider(slot)
+            }
         } else {
             return false;
         };
-        if !special && (side == self.units[vi].side || self.allied(side, self.units[vi].side)) {
-            return false;
-        }
-        let cost = victim_row.veteran.cost;
-        let tlevel = victim_row.veteran.level;
-        let amount = kill_xp(cost, tlevel);
-        if amount == 0 {
-            return false;
-        }
-        // A trainable open transport receives the kill even when already
-        // elite. Only an untrainable host lets its passenger earn the XP.
-        let host = passenger.and_then(|(_, id, _)| self.index_of(id)).filter(|&i| {
-            self.abilities.rows.get(i).is_some_and(|r| r.veteran.trainable)
-        });
-        let (id, row, agent) = if let Some(i) = actor.or(host) {
-            if self.units[i].hp <= 0 { return false; }
-            let Some(row) = self.abilities.rows.get_mut(i) else { return false };
-            (self.units[i].id, row, &mut self.agents[i])
-        } else if let Some((slot, _, _)) = passenger {
-            let (row, agent) = self.transport.rider_combat_mut(slot);
-            (killer, row, agent)
-        } else {
-            return false;
+        let rules = &self.abilities.globals.veteran;
+        let (row, agent, occupant) = match recipient {
+            Recipient::Active(i) => {
+                if self.units[i].hp <= 0 { return false; }
+                let Some(row) = self.abilities.rows.get_mut(i) else { return false };
+                (row, &mut self.agents[i], false)
+            }
+            Recipient::Rider(slot) | Recipient::Occupant(slot) => {
+                let (row, agent) = self.transport.rider_combat_mut(slot);
+                (row, agent, matches!(recipient, Recipient::Occupant(_)))
+            }
         };
-        if gain_xp(&mut row.veteran, amount, &self.abilities.globals.veteran) == 0 {
-            return false;
-        }
+        let cost = cost_of(row);
+        let gained = gain_xp(&mut row.veteran, amount, cost, occupant, rules);
+        if gained == 0 { return false; }
         Self::grant_passives(row, &self.abilities.globals);
         if row.veteran.is_elite() {
             Self::equip_elite(row, agent);
         }
-        let level = row.veteran.level;
-        self.abilities
-            .pulses
-            .push(AbilityPulse::Promoted { id, level });
         true
     }
 
     /// Drop kill-credit marks after cull so the next death of a recycled id can score.
     pub(super) fn abilities_clear_kill_awards(&mut self) {
-        self.abilities.kill_awarded.clear();
+        self.abilities.kill_epoch = self.abilities.kill_epoch.wrapping_add(1);
     }
 
     /// Script / crate promote by steps.
@@ -1019,10 +1098,6 @@ impl Battle {
         if self.abilities.rows[ui].veteran.is_elite() {
             self.apply_elite_weapons(ui);
         }
-        let level = self.abilities.rows[ui].veteran.level;
-        self.abilities
-            .pulses
-            .push(AbilityPulse::Promoted { id, level });
         true
     }
 
@@ -1110,13 +1185,30 @@ impl Battle {
         }
     }
 
+    /// Prices for both sides of the experience fraction come from the
+    /// victim's house. Update only on a change of country or production costs.
+    pub fn set_experience_prices(
+        &mut self, side: u8, prices: impl IntoIterator<Item = (u16, u32)>,
+    ) {
+        let houses = &mut self.abilities.crew_houses;
+        let i = usize::from(side);
+        if houses.len() <= i { houses.resize_with(i + 1, HouseQuotes::default); }
+        houses[i].replace_prices(prices);
+    }
+
+    pub fn set_mission_experience_prices(
+        &mut self, slot: u32, prices: impl IntoIterator<Item = (u16, u32)>,
+    ) {
+        self.abilities.mission_crew.entry(slot).or_default().replace_prices(prices);
+    }
+
     /// Refresh one house when its country or production discounts change.
     pub fn set_crew_quotes(
         &mut self, side: u8, faction: u8, quotes: impl IntoIterator<Item = (u16, u32, bool)>,
     ) {
         let houses = &mut self.abilities.crew_houses;
         let i = usize::from(side);
-        if houses.len() <= i { houses.resize_with(i + 1, CrewHouse::default); }
+        if houses.len() <= i { houses.resize_with(i + 1, HouseQuotes::default); }
         houses[i].replace(faction, quotes);
     }
 
@@ -1133,7 +1225,7 @@ impl Battle {
     pub(super) fn record_crew_site(&mut self, index: usize, demolition: bool) {
         let Some(row) = self.abilities.rows.get(index).filter(|r| r.crewed) else { return };
         let unit = self.units[index];
-        let owner = self.mission_house(unit.id);
+        let owner = self.controlling_house(index);
         let Some(house) = owner.and_then(|slot| self.abilities.mission_crew.get(&slot))
             .or_else(|| self.abilities.crew_houses.get(usize::from(unit.side))) else { return };
         let Some(&Some(quote)) = house.quotes.get(usize::from(row.type_key)) else { return };
@@ -1289,7 +1381,7 @@ impl Battle {
         self.abilities.ensure_len(self.units.len());
         self.tick_powered_units();
         self.tick_overpower();
-        self.tick_cloak();
+        self.tick_unit_abilities();
         self.tick_self_heal();
         self.tick_auto_repair();
         self.tick_dock_repair();
@@ -1319,7 +1411,7 @@ impl Battle {
         if fresh & AbilityBits::SELF_HEAL != 0 {
             row.self_heal.enabled = true;
         }
-        if fresh & AbilityBits::CLOAK != 0 {
+        if fresh & AbilityBits::CLOAK != 0 && !row.cloak.enabled {
             let delay = globals.cloak_delay_ticks;
             let sub = row.cloak.needs_submerge;
             row.cloak.bind(true, delay, sub);
@@ -1349,38 +1441,98 @@ impl Battle {
         mark_granted(&mut row.veteran, fresh);
     }
 
+    pub fn power_source_sides(&self) -> impl Iterator<Item = u8> + '_ {
+        self.abilities.power_sources.iter().filter_map(|&id| {
+            let unit = self.units.get(self.index_of(id)?)?;
+            (unit.kind == KIND_BASE && unit.hp > 0).then_some(unit.side)
+        })
+    }
+
+    pub(super) fn offline_at(&self, ui: usize) -> bool {
+        self.abilities.rows.get(ui).is_some_and(|row| row.powered.offline)
+    }
+
     fn tick_powered_units(&mut self) {
-        let n = self.units.len().min(self.abilities.rows.len());
-        for ui in 0..n {
-            if !self.abilities.rows[ui].powered.enabled || self.units[ui].hp <= 0 {
-                continue;
+        let mut online = core::mem::take(&mut self.abilities.next_online);
+        online.clear();
+        let mut sources = core::mem::take(&mut self.abilities.power_sources);
+        sources.retain(|&id| {
+            let Some(ui) = self.index_of(id) else { return false };
+            let unit = self.units[ui];
+            let key = self.abilities.rows[ui].powers_key;
+            if unit.hp <= 0 || unit.kind != KIND_BASE || key == 0 {
+                return false;
             }
-            let key = self.abilities.rows[ui].powered.type_key;
-            let side = self.units[ui].side;
-            let online = self.abilities.centers.iter().any(|c| {
-                c.powers_key == key
-                    && c.operational()
-                    && self
-                        .index_of(c.building)
-                        .map(|bi| self.units[bi].hp > 0 && self.units[bi].side == side)
-                        .unwrap_or(false)
-            });
-            let offline = !online;
-            if self.abilities.rows[ui].powered.set_offline(offline) {
-                let id = self.units[ui].id;
-                if offline {
-                    // Clear orders when going offline (baseline PoweredUnitTrait).
-                    if ui < self.agents.len() {
-                        self.agents[ui].order = Order::Idle;
-                        self.agents[ui].maneuver = super::maneuvers::Maneuver::None;
-                    }
-                }
-                self.abilities.pulses.push(AbilityPulse::PowerOffline {
-                    id,
-                    offline,
-                });
+            if self.buildup(id).is_none() && self.is_building_turned_on(id)
+                && !self.is_warped(id) && !self.is_drain_victim(id)
+                && self.detector_powered(ui, true) && !self.grid_drained(unit.side)
+            {
+                online.push((unit.side, key));
+            }
+            true
+        });
+        self.abilities.power_sources = sources;
+        // Hosts can also supply a typed list for centers outside the rules binding.
+        for center in &self.abilities.centers {
+            if center.operational() && let Some(i) = self.index_of(center.building)
+                && self.units[i].hp > 0
+            {
+                online.push((self.units[i].side, center.powers_key));
             }
         }
+        online.sort_unstable();
+        online.dedup();
+        if online != self.abilities.online_types {
+            // Only the first operational center or the last loss switches a fleet.
+            // A preplaced vehicle with no center checks its supply at cell entry.
+            let previous = core::mem::replace(&mut self.abilities.online_types, online);
+            for ui in (0..self.units.len()).rev() {
+                let state = self.abilities.rows[ui].powered;
+                if !state.enabled || self.units[ui].hp <= 0 {
+                    continue;
+                }
+                let key = (self.units[ui].side, state.type_key);
+                let supplied = self.abilities.online_types.binary_search(&key).is_ok();
+                if supplied != previous.binary_search(&key).is_ok() {
+                    self.switch_unit_power(ui, !supplied, true);
+                }
+            }
+            self.abilities.next_online = previous;
+        } else {
+            self.abilities.next_online = online;
+        }
+    }
+
+    pub(super) fn check_cell_power(&mut self, ui: usize, cell: (i32, i32)) {
+        let Some(row) = self.abilities.rows.get(ui) else { return };
+        let state = row.powered;
+        if !state.enabled || state.offline || self.units[ui].hp <= 0 {
+            return;
+        }
+        let key = (self.units[ui].side, state.type_key);
+        if self.abilities.online_types.binary_search(&key).is_err()
+            && !self.structure_on_cell(cell.0, cell.1)
+        {
+            self.switch_unit_power(ui, true, false);
+        }
+    }
+
+    fn switch_unit_power(&mut self, ui: usize, offline: bool, from_center: bool) {
+        if !self.abilities.rows[ui].powered.set_offline(offline) {
+            return;
+        }
+        let id = self.units[ui].id;
+        if offline {
+            // The current stride has already reserved its head. Cancel future
+            // destinations without snapping the hull back to its old cell.
+            self.cancel_unit_orders(&[id]);
+            let agent = &mut self.agents[ui];
+            agent.order = Order::Idle;
+            agent.maneuver = super::maneuvers::Maneuver::None;
+            agent.retaliate = false;
+            agent.scan.clear_opportunity();
+        }
+        self.abilities.pulses.push(AbilityPulse::PowerOffline { id, offline, from_center });
     }
 
     fn tick_overpower(&mut self) {
@@ -1442,13 +1594,32 @@ impl Battle {
         self.abilities.scratch_ids.clear();
     }
 
-    fn tick_cloak(&mut self) {
+    /// Rank effects apply at award time. Present the final rank once on the
+    /// next active visit, including passengers rejoining the roster on unload.
+    fn sample_promotion(&mut self, ui: usize) {
+        let veteran = &mut self.abilities.rows[ui].veteran;
+        let level = veteran.level;
+        if level == veteran.announced || self.units[ui].in_parasite_limbo() {
+            return;
+        }
+        let previous = core::mem::replace(&mut veteran.announced, level);
+        if level <= previous { return; }
+        let elite = veteran.is_elite();
+        if elite {
+            veteran.elite_at = Some(self.tick);
+        }
+        self.abilities.pulses.push(AbilityPulse::Promoted { id: self.units[ui].id, level });
+        self.emit_visual(ui, super::CombatVisualKind::Promoted { elite });
+    }
+
+    fn tick_unit_abilities(&mut self) {
         self.abilities.disguise_visits.clear();
         let n = self.units.len().min(self.abilities.rows.len());
         for ui in 0..n {
             if self.units[ui].hp <= 0 {
                 continue;
             }
+            self.sample_promotion(ui);
             let id = self.units[ui].id;
             let state = &self.abilities.rows[ui].disguise;
             if self.units[ui].kind == KIND_TANK && state.can_disguise && !state.perma {
@@ -1716,6 +1887,186 @@ mod tests {
     }
 
     #[test]
+    fn control_centers_follow_type_owner_and_supply_without_replaying_orders() {
+        let units = (1..=6).map(|id| Unit {
+            id,
+            side: if id == 2 || id == 5 { SIDE_ENEMY } else { SIDE_PLAYER },
+            x: id as i32,
+            y: 1,
+            hp: 150,
+            kind: if id <= 2 { KIND_TANK } else { KIND_BASE },
+        }).collect();
+        let mut b = Battle::new(12, 8, units, open_map(12, 8));
+        for id in 1..=6 {
+            assert!(b.configure_abilities(id, UnitAbilityBind {
+                powered_unit: id <= 2,
+                type_key: if id <= 2 { 10 } else { 11 },
+                powers_key: match id { 3..=5 => 10, 6 => 20, _ => 0 },
+                ..UnitAbilityBind::default()
+            }));
+        }
+        b.detection_set_power(SIDE_PLAYER, true);
+        b.detection_set_power(SIDE_ENEMY, false);
+        b.tick_abilities();
+        assert!(!b.is_power_offline(1) && !b.is_power_offline(2));
+        b.on_cell_entered(1, (2, 2), (2, 1));
+        assert!(b.is_power_offline(2));
+        assert_eq!(b.ability_pulses(), &[AbilityPulse::PowerOffline { id: 2, offline: true, from_center: false }]);
+        assert_eq!(b.order_move(&[1], 3, 6, false), 1);
+        assert_eq!(b.order_move(&[1], 8, 7, true), 1);
+        assert!(b.set_building_turned_on(3, false));
+        b.clear_ability_pulses();
+        b.tick_abilities();
+        assert!(!b.is_power_offline(1));
+        assert!(b.set_building_turned_on(4, false));
+        b.tick_abilities();
+        assert_eq!(b.ability_pulses(), &[AbilityPulse::PowerOffline { id: 1, offline: true, from_center: true }]);
+        assert_eq!(b.order_move(&[1], 3, 6, false), 0);
+        assert_eq!(b.order_attack(&[1], 2, false), 0);
+        b.clear_ability_pulses();
+        b.tick_abilities();
+        assert!(b.ability_pulses().is_empty());
+        b.detection_set_power(SIDE_ENEMY, true);
+        b.tick_abilities();
+        assert!(b.is_power_offline(1) && !b.is_power_offline(2));
+        assert!(b.set_building_turned_on(4, true));
+        b.tick_abilities();
+        assert!(!b.is_power_offline(1));
+        assert!(matches!(b.agents[0].order, Order::Idle));
+        assert_eq!(b.order_move(&[1], 3, 6, false), 1);
+        b.detection_set_power(SIDE_PLAYER, false);
+        b.tick_abilities();
+        assert!(b.is_power_offline(1) && !b.is_power_offline(2));
+    }
+
+    fn promotion_battle() -> Battle {
+        let units = (1..=5)
+            .map(|id| Unit {
+                id,
+                side: if id <= 2 { SIDE_PLAYER } else { SIDE_ENEMY },
+                x: id as i32 - 1,
+                y: 0,
+                hp: default_hp(KIND_TANK),
+                kind: KIND_TANK,
+            })
+            .collect();
+        let mut b = Battle::new(6, 1, units, open_map(6, 1));
+        for (id, cost) in [(1, 100), (2, 300), (3, 150), (4, 300), (5, 600)] {
+            assert!(b.configure_abilities(id, UnitAbilityBind {
+                cost, trainable: id != 2, ..UnitAbilityBind::default()
+            }));
+        }
+        b
+    }
+
+    #[test]
+    fn starting_rank_is_silent_and_earned_promotions_share_one_tick() {
+        use crate::battle::CombatVisualKind;
+        let mut b = promotion_battle();
+        assert!(b.seed_veterancy(1, 50));
+        assert!(b.seed_veterancy(2, 200));
+        b.tick_abilities();
+        assert_eq!(b.veteran_level(2), Some(VeteranLevel::Elite));
+        assert_eq!(b.elite_promotion_tick(2), None);
+        assert!(b.ability_pulses().is_empty());
+        assert!(b.combat_visuals().is_empty());
+
+        assert!(b.abilities_award_kill(1, 3));
+        assert_eq!(b.veteran_level(1), Some(VeteranLevel::Veteran));
+        assert!(!b.abilities_award_kill(1, 3));
+        assert!(b.abilities_award_kill(1, 4));
+        assert_eq!(b.veteran_level(1), Some(VeteranLevel::Elite));
+        assert_eq!(b.elite_promotion_tick(1), None);
+        b.tick = 31;
+        b.tick_abilities();
+        assert_eq!(b.elite_promotion_tick(1), Some(31));
+        assert_eq!(b.ability_pulses(), &[AbilityPulse::Promoted { id: 1, level: VeteranLevel::Elite }]);
+        assert_eq!(b.combat_visuals().len(), 1);
+        let event = b.combat_visuals()[0];
+        assert_eq!((event.target, event.tick, event.kind), (1, 31, CombatVisualKind::Promoted { elite: true }));
+
+        b.clear_ability_pulses();
+        assert!(b.configure_abilities(1, UnitAbilityBind {
+            cost: 100, trainable: true, initial_level: VeteranLevel::Veteran, ..Default::default()
+        }));
+        b.tick = 32;
+        b.tick_abilities();
+        assert_eq!(b.veteran_level(1), Some(VeteranLevel::Elite));
+        assert_eq!(b.elite_promotion_tick(1), Some(31));
+        assert!(b.ability_pulses().is_empty());
+    }
+
+    #[test]
+    fn elite_rebind_rebuilds_inherited_passives_and_reports_organic() {
+        let mut b = promotion_battle();
+        let mut bind = UnitAbilityBind {
+            cost: 100, trainable: true, organic: true,
+            veteran_bits: AbilityBits::C4 | AbilityBits::SENSORS | AbilityBits::SELF_HEAL,
+            elite_bits: AbilityBits::RADAR_INVISIBLE | AbilityBits::CRUSHER,
+            ..Default::default()
+        };
+        assert!(b.configure_abilities(1, bind));
+        assert!(!b.abilities.rows[0].c4);
+        assert!(b.seed_veterancy(1, 200));
+        assert_eq!(b.rank_display(1), Some((VeteranLevel::Elite, None, true)));
+        for expected in [true, false, true] {
+            if !expected {
+                bind.veteran_bits = 0;
+            } else {
+                bind.veteran_bits = AbilityBits::C4 | AbilityBits::SENSORS | AbilityBits::SELF_HEAL;
+            }
+            assert!(b.configure_abilities(1, bind));
+            let row = &b.abilities.rows[0];
+            assert_eq!(row.c4, expected);
+            assert_eq!(row.detect.sensors, expected);
+            assert_eq!(row.self_heal.enabled, expected);
+            assert!(row.detect.radar_invisible && row.radar_invisible && row.crusher);
+        }
+    }
+
+    #[test]
+    fn mission_house_quotes_and_directed_alliances_precede_tactical_side() {
+        let mut b = promotion_battle();
+        b.set_campaign(true);
+        b.configure_mission_houses(Some(11), [(11, 13)]);
+        for id in [1, 3, 4, 5] {
+            b.assign_mission_house(id, 10 + id);
+            assert!(b.configure_abilities(id, UnitAbilityBind {
+                type_key: id as u16, trainable: true, cost: 100, ..Default::default()
+            }));
+        }
+        b.set_experience_prices(SIDE_ENEMY, [(1, 100), (3, 300), (4, 300), (5, 300)]);
+        b.set_mission_experience_prices(14, [(1, 50), (4, 75)]);
+        b.set_mission_experience_prices(15, [(1, 200), (5, 300)]);
+        assert!(!b.abilities_award_kill(1, 3));
+        assert!(!b.abilities_award_kill(1, 4));
+        assert_eq!(b.abilities.rows[0].veteran.xp, 150);
+        assert!(b.abilities_award_kill(1, 5));
+        assert_eq!(b.veteran_level(1), Some(VeteranLevel::Veteran));
+        assert_eq!(b.abilities.rows[0].veteran.xp, 0);
+    }
+
+    #[test]
+    fn missile_owner_gets_credit_but_allied_and_excluded_kills_never_train() {
+        let mut b = promotion_battle();
+        let missile = b.index_of(2).unwrap();
+        b.agents[missile].naval.missile_spawn = true;
+        b.agents[missile].sortie_home = 1;
+        assert!(b.configure_abilities(5, UnitAbilityBind {
+            cost: 600, dont_score: true, ..Default::default()
+        }));
+        assert!(!b.abilities_note_kill(1, 2, true));
+        assert!(!b.abilities_award_kill(2, 5));
+        assert_eq!(b.veteran_level(1), Some(VeteranLevel::None));
+        assert!(b.abilities_award_kill(2, 4));
+        assert_eq!(b.veteran_level(1), Some(VeteranLevel::Veteran));
+        assert_eq!(b.veteran_level(2), Some(VeteranLevel::None));
+        b.tick_abilities();
+        assert_eq!(b.ability_pulses(), &[AbilityPulse::Promoted { id: 1, level: VeteranLevel::Veteran }]);
+        assert_eq!(b.elite_promotion_tick(1), None);
+    }
+
+    #[test]
     fn innate_and_promoted_self_healers_share_one_scenario_clock() {
         let hp = default_hp(KIND_TANK);
         let units = (1..=5)
@@ -1778,7 +2129,7 @@ mod tests {
             assert_eq!(b.effective_sight_cells(1, sight), sight);
         }
         let mut globals = AbilityGlobals::default();
-        globals.veteran.sight_q16 = Q16 * 2;
+        globals.veteran.sight = VeteranRate::from_parts(2 * VeteranRate::SCALE);
         b.set_ability_globals(globals);
         assert!(b.configure_abilities(1, UnitAbilityBind {
             trainable: true,

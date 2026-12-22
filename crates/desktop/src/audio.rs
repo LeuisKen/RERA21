@@ -88,6 +88,8 @@ enum Origin {
     Actor(u32),
     Cell(i32, i32),
     Ambient(u32),
+    Activity(u32),
+    Falling(u32),
     Rotary(u32),
     Charge(u32),
 }

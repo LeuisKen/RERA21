@@ -36,6 +36,7 @@ pub(super) struct InfiltrateTarget {
     pub radar: bool,
     pub power: i32,
     pub storage: u32,
+    pub super_weapon: Option<u32>,
     /// 0 none, 1 infantry factory, 2 vehicle factory.
     pub factory_kind: u8,
     /// Listed in `[AI] BuildTech=`.
@@ -44,11 +45,37 @@ pub(super) struct InfiltrateTarget {
     pub planning_side: u8,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InfiltrationKind {
+    Radar,
+    Power,
+    Technology,
+    SuperWeapon(u32),
+    Cash,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InfiltrationCue {
+    pub tick: u32,
+    pub x: i32,
+    pub y: i32,
+    pub spy: u8,
+    pub victim: u8,
+    pub kind: InfiltrationKind,
+}
+
+impl InfiltrationCue {
+    pub fn victim_is_local(self) -> bool {
+        self.victim == SIDE_PLAYER
+    }
+}
+
 /// Pending match-layer ops produced while settling infiltrate pulses.
 #[derive(Clone, Debug)]
 pub(crate) struct InfiltrateEffects {
     /// Victim sides that need shroud reset (radar infiltrate, no SpySat).
     pub shroud_reset: Vec<u8>,
+    pub cues: Vec<InfiltrationCue>,
     /// `(victim_side, frames)` power blackouts.
     pub power_blackout: Vec<(u8, u32)>,
     /// `(spy_side, planning_side)` for [`super::super::factory::Factory::add_stolen_tech`].
@@ -64,6 +91,7 @@ impl Default for InfiltrateEffects {
     fn default() -> Self {
         Self {
             shroud_reset: Vec::new(),
+            cues: Vec::new(),
             power_blackout: Vec::new(),
             stolen_tech: Vec::new(),
             veteran_factory: Vec::new(),
@@ -75,6 +103,7 @@ impl Default for InfiltrateEffects {
 impl InfiltrateEffects {
     pub(super) fn clear(&mut self) {
         self.shroud_reset.clear();
+        self.cues.clear();
         self.power_blackout.clear();
         self.stolen_tech.clear();
         self.veteran_factory.clear();
@@ -84,6 +113,7 @@ impl InfiltrateEffects {
     pub(super) fn take(&mut self) -> Self {
         let out = Self {
             shroud_reset: core::mem::take(&mut self.shroud_reset),
+            cues: core::mem::take(&mut self.cues),
             power_blackout: core::mem::take(&mut self.power_blackout),
             stolen_tech: core::mem::take(&mut self.stolen_tech),
             veteran_factory: core::mem::take(&mut self.veteran_factory),
@@ -129,6 +159,7 @@ pub(super) fn parse_infiltrate_target(
     index: &HashMap<String, &[(String, String)]>,
     type_id_lower: &str,
     build_tech: &[String],
+    powers: &HashMap<String, u32>,
 ) -> InfiltrateTarget {
     let Some(entries) = index.get(type_id_lower).copied() else {
         return InfiltrateTarget::default();
@@ -140,6 +171,8 @@ pub(super) fn parse_infiltrate_target(
             t.radar = parse_bool(v, false);
         } else if eq_key(k, "Power") {
             t.power = parse_i32_floor(v).unwrap_or(0);
+        } else if eq_key(k, "SuperWeapon") {
+            t.super_weapon = powers.get(&v.trim().to_ascii_lowercase()).copied();
         } else if eq_key(k, "Storage") {
             t.storage = clamp_u32_trunc(v, 0, u32::MAX);
         } else if eq_key(k, "Factory") {
@@ -157,7 +190,7 @@ pub(super) fn parse_infiltrate_target(
     t
 }
 
-/// Apply newly observed [`BuildingPulse::Infiltrated`] rows (watermarked by caller).
+/// Apply newly observed [`BuildingPulse::Infiltrated`] rows.
 /// `side_purse` supplies non-player credit balances for money-steal (player uses ledger).
 pub(super) fn apply_infiltrated(
     battle: &mut Battle,
@@ -176,59 +209,54 @@ pub(super) fn apply_infiltrated(
     else {
         return;
     };
-    let Some(bi) = battle.units().iter().position(|u| u.id == building) else {
+    let Ok(bi) = battle.units().binary_search_by_key(&building, |u| u.id) else {
         return;
     };
-    let victim_side = battle.units()[bi].side;
-    if battle.units()[bi].kind != KIND_BASE || battle.units()[bi].hp <= 0 {
+    let unit = &battle.units()[bi];
+    let victim = unit.side;
+    if unit.kind != KIND_BASE || unit.hp <= 0 || victim == spy_side {
         return;
     }
-    let tid = meta
-        .get(&building)
+    let Some(target) = meta.get(&building)
         .and_then(|m| m.type_id.as_deref())
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
-    let target = if tid.is_empty() {
-        InfiltrateTarget::default()
-    } else {
-        targets.get(&tid).copied().unwrap_or_default()
+        .and_then(|id| super::Facilities::lookup_mark(targets, id))
+    else {
+        return;
     };
-
-    // Radar infiltrate: reset victim shroud unless they still own a SpySat.
-    if target.radar && !battle.spy_sat_active(victim_side) {
-        if !effects.shroud_reset.contains(&victim_side) {
-            effects.shroud_reset.push(victim_side);
+    let (x, y) = (unit.x, unit.y);
+    // A multi-function building resolves one effect. Radar takes precedence
+    // over airfield training and support powers even with satellite coverage.
+    let kind = if target.radar {
+        if battle.spy_sat_active(victim) { return; }
+        if !effects.shroud_reset.contains(&victim) {
+            effects.shroud_reset.push(victim);
         }
-    }
-
-    // Positive Power plant → timed house blackout.
-    if target.power > 0 && spy.blackout_frames > 0 {
-        effects
-            .power_blackout
-            .push((victim_side, spy.blackout_frames));
-    }
-
-    // Storage > 0 → steal a share of victim credits into the spy house.
-    if target.storage > 0 && spy.steal_1000 > 0 {
-        let stolen = steal_amount(battle, victim_side, spy.steal_1000, side_purse);
+        InfiltrationKind::Radar
+    } else if target.power > 0 {
+        if spy.blackout_frames > 0 {
+            effects.power_blackout.push((victim, spy.blackout_frames));
+        }
+        InfiltrationKind::Power
+    } else if target.build_tech {
+        effects.stolen_tech.push((spy_side, target.planning_side));
+        InfiltrationKind::Technology
+    } else if let Some(rule) = target.super_weapon {
+        InfiltrationKind::SuperWeapon(rule)
+    } else if target.storage > 0 {
+        let stolen = steal_amount(battle, victim, spy.steal_1000, side_purse);
         if stolen > 0 {
-            credit_spy(battle, effects, spy_side, victim_side, stolen, side_purse);
+            credit_spy(battle, effects, spy_side, victim, stolen, side_purse);
         }
-    }
-
-    // BuildTech lab → stolen-tech bit on the *spy* house for the lab's planning side.
-    if target.build_tech {
-        effects
-            .stolen_tech
-            .push((spy_side, target.planning_side));
-    }
-
-    // Infantry / vehicle factory → veteran production unlock for the spy house.
-    if target.factory_kind == 1 || target.factory_kind == 2 {
-        effects
-            .veteran_factory
-            .push((spy_side, target.factory_kind));
-    }
+        InfiltrationKind::Cash
+    } else if matches!(target.factory_kind, 1 | 2) {
+        effects.veteran_factory.push((spy_side, target.factory_kind));
+        InfiltrationKind::Technology
+    } else {
+        return;
+    };
+    effects.cues.push(InfiltrationCue {
+        tick: battle.tick_count(), x, y, spy: spy_side, victim, kind,
+    });
 }
 
 fn steal_amount(

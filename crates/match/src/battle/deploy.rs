@@ -222,7 +222,7 @@ pub(super) fn deploy_idle_ai(
     }
 }
 
-fn deploy_ai_vehicle(
+pub(super) fn deploy_ai_vehicle(
     b: &mut Battle,
     rules: &Rules,
     meta: &mut HashMap<u32, UnitMeta>,

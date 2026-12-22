@@ -372,7 +372,7 @@ pub(super) struct Harvest {
     /// Active miner state by unit id (sorted iteration). All sides share this
     /// map; player / computer tick paths each advance only their miners once.
     miners: BTreeMap<u32, Miner>,
-    /// Reused miner-id scratch (player / computer tick lists, reap, transfer).
+    /// The filtered BTreeMap traversal preserves id order for dock priority.
     scratch_ids: Vec<u32>,
     /// Stale dock reservations collected before clearing the corresponding miners.
     scratch_sync: Vec<(u32, i32, i32, u8)>,
@@ -461,9 +461,6 @@ impl Harvest {
                 .filter(|(_, m)| m.side == SIDE_PLAYER)
                 .map(|(&id, _)| id),
         );
-        // BTreeMap is already id-ordered; keep an explicit sort so congestion
-        // (lower id holds first) stays deterministic if the map type changes.
-        self.scratch_ids.sort_unstable();
         for i in 0..self.scratch_ids.len() {
             let id = self.scratch_ids[i];
             let _ = self.tick_miner(b, rules, meta, id, tick);
@@ -506,7 +503,6 @@ impl Harvest {
                 .filter(|(_, m)| m.side == SIDE_PLAYER)
                 .map(|(&id, _)| id),
         );
-        self.scratch_ids.sort_unstable();
         for i in 0..self.scratch_ids.len() {
             let id = self.scratch_ids[i];
             let _ = self.tick_miner(b, rules, meta, id, tick);
@@ -519,7 +515,6 @@ impl Harvest {
                 .filter(|(_, m)| m.side != SIDE_PLAYER && b.is_combatant(m.side))
                 .map(|(&id, _)| id),
         );
-        self.scratch_ids.sort_unstable();
         for i in 0..self.scratch_ids.len() {
             let id = self.scratch_ids[i];
             let gained = self.tick_miner(b, rules, meta, id, tick);
@@ -556,7 +551,6 @@ impl Harvest {
                 .filter(|(_, m)| m.side != SIDE_PLAYER && b.is_combatant(m.side))
                 .map(|(&id, _)| id),
         );
-        self.scratch_ids.sort_unstable();
         for i in 0..self.scratch_ids.len() {
             let id = self.scratch_ids[i];
             let gained = self.tick_miner(b, rules, meta, id, tick);

@@ -1,0 +1,304 @@
+//! Compile construction and prerequisite tables once, retaining INI list order.
+use super::general::parse_difficulty_triple;
+use super::{
+    PrereqCategory, SectionIndex, Techno, map_get_normalized, parse_bool, parse_i32_floor,
+};
+use std::collections::BTreeMap;
+
+const GROUPS: [(&str, &str, &str); 6] = [
+    ("POWER", "BuildPower", "PrerequisitePower"),
+    ("FACTORY", "BuildWeapons", "PrerequisiteFactory"),
+    ("BARRACKS", "BuildBarracks", "PrerequisiteBarracks"),
+    ("RADAR", "BuildRadar", "PrerequisiteRadar"),
+    ("TECH", "BuildTech", "PrerequisiteTech"),
+    ("PROC", "BuildRefinery", "PrerequisiteProc"),
+];
+
+#[derive(Clone, Debug)]
+enum Requirement {
+    Type(u16),
+    Group(usize),
+    Missing,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Entry {
+    side: Option<u8>,
+    defense: [i32; 3],
+    extra_border: bool,
+    mobile_base: bool,
+    base_override: Option<bool>,
+    prerequisites: Vec<Requirement>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PlanRules {
+    entries: Vec<Entry>,
+    pub(crate) programs: Programs,
+    groups: [Vec<u16>; 6],
+    production: [Option<Vec<u16>>; 6],
+    pub(crate) ordered: Vec<u16>,
+    pub(crate) yards: Vec<u16>,
+    pub(crate) defenses: [Vec<u16>; 3],
+    pub(crate) prediction_fudge: [i32; 3],
+    pub(crate) defense_counts: [[u32; 3]; 3],
+    pub(crate) extra_refineries: [u32; 3],
+    pub(crate) generators: [Option<u16>; 3],
+    pub(crate) advanced_power: Option<u16>,
+    pub(crate) surplus: i32,
+    pub(crate) spacing: i32,
+}
+
+impl PlanRules {
+    pub(super) fn read(
+        lookup: &SectionIndex<'_>,
+        types: &BTreeMap<String, Techno>,
+    ) -> Option<Self> {
+        let buildings = lookup.get("BuildingTypes")?;
+        if lookup.value("AI", "BuildConst").is_none()
+            && lookup.value("AI", "BuildPower").is_none()
+            && !buildings
+                .iter()
+                .any(|(_, id)| lookup.value(id.trim(), "AIBuildThis").is_some())
+        {
+            return None;
+        }
+        let index = |id: &str| map_get_normalized(types, id.trim()).map(|t| t.index);
+        let list = |raw: &str| raw.split(',').filter_map(index).collect::<Vec<_>>();
+        let ai = |key: &str| list(lookup.value("AI", key).unwrap_or_default());
+        let generator = |key: &str| lookup.value("General", key).and_then(index);
+        let mut entries = vec![Entry::default(); types.len()];
+        for t in types.values() {
+            let e = &mut entries[usize::from(t.index)];
+            e.defense = ["AntiAirValue", "AntiArmorValue", "AntiInfantryValue"]
+                .map(|key| lookup.value(&t.id, key).and_then(parse_i32_floor).unwrap_or(0));
+            e.side = lookup
+                .value(&t.id, "AIBasePlanningSide")
+                .and_then(parse_i32_floor)
+                .and_then(|v| u8::try_from(v).ok());
+            e.base_override = lookup.value(&t.id, "AIBaseNormal").map(|v| parse_bool(v, true));
+            e.mobile_base = lookup.value(&t.id, "UndeploysInto").and_then(index).is_some();
+            e.extra_border = ["ProtectWithWall", "WantsExtraSpace"].iter().any(|key| {
+                lookup
+                    .value(&t.id, key)
+                    .is_some_and(|value| parse_bool(value, false))
+            });
+            e.prerequisites = t
+                .prerequisites
+                .iter()
+                .map(|name| {
+                    if let Some(group) = GROUPS
+                        .iter()
+                        .position(|(key, _, _)| key.eq_ignore_ascii_case(name))
+                    {
+                        Requirement::Group(group)
+                    } else {
+                        index(name).map_or(Requirement::Missing, Requirement::Type)
+                    }
+                })
+                .collect();
+        }
+        let mut ordered = Vec::new();
+        let mut seen = vec![false; entries.len()];
+        for (_, id) in buildings {
+            let Some(i) = index(id) else { continue };
+            if !seen[usize::from(i)]
+                && lookup
+                    .value(id.trim(), "AIBuildThis")
+                    .is_some_and(|v| parse_bool(v, false))
+            {
+                ordered.push(i);
+                seen[usize::from(i)] = true;
+            }
+        }
+        Some(Self {
+            entries,
+            programs: Programs::read(lookup, types),
+            ordered,
+            groups: GROUPS.map(|(_, key, _)| ai(key)),
+            production: GROUPS.map(|(_, _, key)| lookup.value("General", key).map(list)),
+            yards: ai("BuildConst"),
+            defenses: [
+                "AlliedBaseDefenses",
+                "SovietBaseDefenses",
+                "ThirdBaseDefenses",
+            ]
+            .map(ai),
+            prediction_fudge: parse_difficulty_triple(
+                lookup.value("AI", "AIForcePredictionFudge"),
+                [0; 3],
+            ).map(|v| i32::try_from(v).unwrap_or(i32::MAX)),
+            defense_counts: [
+                "AlliedBaseDefenseCounts",
+                "SovietBaseDefenseCounts",
+                "ThirdBaseDefenseCounts",
+            ]
+            .map(|key| parse_difficulty_triple(lookup.value("General", key), [0; 3])),
+            extra_refineries: parse_difficulty_triple(
+                lookup.value("General", "AIExtraRefineries"),
+                [2, 1, 0],
+            ),
+            generators: ["GDIPowerPlant", "NodRegularPower", "ThirdPowerPlant"].map(generator),
+            advanced_power: generator("NodAdvancedPower"),
+            spacing: lookup
+                .value("AI", "AIBaseSpacing")
+                .and_then(parse_i32_floor)
+                .unwrap_or(1)
+                .max(0),
+            surplus: lookup
+                .value("AI", "PowerSurplus")
+                .and_then(parse_i32_floor)
+                .unwrap_or(0),
+        })
+    }
+
+    pub(crate) fn reserves_base(&self, index: u16, one_cell: bool, gatherer: bool) -> bool {
+        self.entries.get(usize::from(index)).is_some_and(|entry| {
+            entry.base_override.unwrap_or(!(entry.mobile_base && (one_cell || gatherer)))
+        })
+    }
+
+    /// Air, armor and infantry coverage in the same order as the threat ledger.
+    pub(crate) fn defense(&self, index: u16) -> [i32; 3] {
+        self.entries[usize::from(index)].defense
+    }
+
+    pub(crate) fn extra_border(&self, index: u16) -> bool {
+        self.entries
+            .get(usize::from(index))
+            .is_some_and(|e| e.extra_border)
+    }
+
+    pub(crate) fn group(&self, category: PrereqCategory) -> &[u16] {
+        &self.groups[category as usize]
+    }
+
+    pub(crate) fn allows(&self, id: u16, faction: u8) -> bool {
+        self.entries[usize::from(id)].side.is_none_or(|side| side == faction)
+    }
+
+    /// Planning only considers the house's own progression. Production may
+    /// also use captured factories and alternate power sources.
+    pub(crate) fn prerequisites(
+        &self,
+        id: u16,
+        planning: bool,
+        mut has: impl FnMut(u16) -> bool,
+    ) -> bool {
+        self.entries[usize::from(id)]
+            .prerequisites
+            .iter()
+            .all(|req| match *req {
+                Requirement::Missing => false,
+                Requirement::Type(id) => has(id),
+                Requirement::Group(group) => {
+                    let members = if planning {
+                        &self.groups[group]
+                    } else {
+                        self.production[group]
+                            .as_ref()
+                            .unwrap_or(&self.groups[group])
+                    };
+                    members.iter().copied().any(&mut has)
+                }
+            })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct TeamRecipe {
+    pub script: Option<usize>,
+    pub members: Vec<super::SkirmishMember>,
+    pub house: Option<String>,
+    pub max: i32,
+    pub tech: i32,
+    pub defending: bool,
+    pub aggressive: bool,
+}
+
+/// Numerical change-script and change-team arguments address directory slots.
+/// Keep the positions even if an individual body cannot be resolved.
+#[derive(Clone, Debug)]
+pub(crate) struct Programs {
+    pub actions: Vec<Vec<crate::mission::TeamAction>>,
+    pub teams: Vec<TeamRecipe>,
+    ids: BTreeMap<String, usize>,
+    pub buildings: Vec<Option<u16>>,
+    pub safe_distance: u32,
+    pub stray_256: u32,
+    pub relaxed_stray_256: u32,
+    pub dissolve_delay: u32,
+}
+
+impl Programs {
+    fn read(lookup: &SectionIndex<'_>, types: &BTreeMap<String, Techno>) -> Self {
+        let mut actions = Vec::new();
+        let mut scripts = BTreeMap::new();
+        for (_, id) in lookup.get("ScriptTypes").unwrap_or_default() {
+            scripts
+                .entry(super::normalize_key(id))
+                .or_insert(actions.len());
+            actions.push(
+                lookup
+                    .get(id.trim())
+                    .map(crate::mission::read_script_actions)
+                    .unwrap_or_default(),
+            );
+        }
+        let mut teams = Vec::new();
+        let mut ids = BTreeMap::new();
+        for (_, id) in lookup.get("TeamTypes").unwrap_or_default() {
+            let name = id.trim();
+            let key = |field: &str| lookup.value(name, field).map(str::trim);
+            ids.entry(super::normalize_key(name)).or_insert(teams.len());
+            teams.push(TeamRecipe {
+                script: key("Script")
+                    .and_then(|id| map_get_normalized(&scripts, id))
+                    .copied()
+                    .filter(|&i| !actions[i].is_empty()),
+                members: key("TaskForce")
+                    .and_then(|tf| super::teams::task_members(lookup, types, tf))
+                    .unwrap_or_default(),
+                house: key("House")
+                    .filter(|id| {
+                        !id.is_empty()
+                            && !id.eq_ignore_ascii_case("<none>")
+                            && !id.eq_ignore_ascii_case("<all>")
+                    })
+                    .map(str::to_owned),
+                max: key("Max").and_then(parse_i32_floor).unwrap_or(-1),
+                tech: key("TechLevel").and_then(parse_i32_floor).unwrap_or(0),
+                aggressive: key("Aggressive").is_some_and(|v| parse_bool(v, false)),
+                defending: key("IsBaseDefense").is_some_and(|v| parse_bool(v, false)),
+            });
+        }
+        let radius = |field, default| {
+            let cells = lookup.value("General", field).and_then(super::parse_number).unwrap_or(default);
+            (cells * 256.0).clamp(0.0, u32::MAX as f64) as u32
+        };
+        Self {
+            stray_256: radius("Stray", 2.0),
+            relaxed_stray_256: radius("RelaxedStray", 3.0),
+            actions,
+            teams,
+            ids,
+            buildings: lookup
+                .get("BuildingTypes")
+                .unwrap_or_default()
+                .iter()
+                .map(|(_, id)| map_get_normalized(types, id).map(|t| t.index))
+                .collect(),
+            safe_distance: lookup
+                .value("General", "AISafeDistance")
+                .and_then(super::parse_u32_clamped)
+                .unwrap_or(0),
+            dissolve_delay: lookup
+                .value("General", "DissolveUnfilledTeamDelay")
+                .and_then(super::parse_u32_clamped)
+                .unwrap_or(0),
+        }
+    }
+    pub(crate) fn team(&self, id: &str) -> Option<usize> {
+        map_get_normalized(&self.ids, id).copied()
+    }
+}

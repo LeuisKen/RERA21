@@ -19,6 +19,14 @@ impl Battle {
     /// Full simulation step used by [`Battle::tick`] after the ended-gate.
     pub(super) fn run_tick_tasks(&mut self, apply: impl FnOnce(&mut Self)) {
         self.tick_body_frames();
+        if self.settled_deployments != 0 {
+            self.deployment_cues.drain(..self.settled_deployments);
+            self.settled_deployments = 0;
+        }
+        if self.settled_garrisons != 0 {
+            self.garrison_cues.drain(..self.settled_garrisons);
+            self.settled_garrisons = 0;
+        }
         self.begin_wound_tick();
         self.tick = self.tick.saturating_add(1);
         self.order_bank.vacated_ground.clear();
@@ -75,6 +83,7 @@ impl Battle {
         self.tick_bursts();
         self.tick_spin();
         self.advance_projectiles();
+        self.advance_wrecks();
         self.tick_open_topped();
         // Units commit their shots before the ordered projectile visit.
         self.aim_turrets();
@@ -100,6 +109,8 @@ impl Battle {
         self.cull_sorties();
         self.production_tick();
         self.refresh_winner();
+        self.settled_deployments = self.deployment_cues.len();
+        self.settled_garrisons = self.garrison_cues.len();
         self.finish_wound_tick();
     }
 }

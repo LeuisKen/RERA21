@@ -33,6 +33,7 @@
 
 mod corridor;
 mod idle;
+mod regions;
 mod smoothing;
 use super::Order;
 use super::{
@@ -103,6 +104,7 @@ pub(super) struct Scratch {
     crush_walls: bool,
     /// Per-speed-class island planes (Foot / Amphibious / … share no single buffer).
     islands: IslandBank,
+    regions: regions::SurfaceRegions,
     /// Deck flag of the last successful [`Battle::ground_step`] arrival.
     last_arrive_bridge: bool,
     /// Second cell of a legal ground bend from the latest search, if any.
@@ -132,6 +134,7 @@ impl Scratch {
         self.next_floor = None;
         self.routes.clear();
         self.islands.invalidate();
+        self.regions.clear();
         // Drop fact generation so a later search cannot read pre-edit standability.
         self.fact_gen = self.fact_gen.wrapping_add(1);
         if self.fact_gen == 0 {
@@ -357,6 +360,7 @@ impl Battle {
 
     /// Borrow the bound terrain grid mutably (wall / bridge edits).
     pub fn terrain_grid_mut(&mut self) -> Option<&mut TerrainGrid> {
+        self.ground_path.regions.clear();
         self.ground_path.terrain.as_mut()
     }
 
@@ -914,6 +918,10 @@ impl Battle {
             return None;
         }
 
+        if self.no_surface_progress(start_i, goal_i, mover, best_effort) {
+            return None;
+        }
+
         // Tiny sealed pockets: prove unreachable before A* on medium+ maps.
         if self.ground_goal_sealed(start_i, start_bridge, goal_i, mover, dual) {
             if !best_effort {
@@ -1113,6 +1121,9 @@ impl Battle {
             // Live blockers can seal the entire corridor. Search the full
             // terrain graph before considering a best-effort destination.
             return self.ground_astar_step(start, goal, mover, best_effort, None);
+        }
+        if !found {
+            self.label_surface(start_i, mover);
         }
         let end_node = if found {
             found_node

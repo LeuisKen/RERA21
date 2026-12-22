@@ -1,6 +1,8 @@
 //! Compact techno rules index over pre-parsed INI sections.
 
 mod abilities;
+pub(crate) mod ai_plan;
+mod power_access;
 mod build_rate;
 mod construction;
 mod factory_lane;
@@ -91,6 +93,7 @@ pub(crate) struct SkirmishMember {
 /// Indexed techno types from Infantry / Vehicle / Aircraft / Building lists.
 #[derive(Debug)]
 pub struct Rules {
+    pub(crate) powered_dim_256: u16,
     /// Lowercased id → techno.
     by_id: BTreeMap<String, Techno>,
     /// CombatDamage Overload*= tables (Mastermind).
@@ -101,6 +104,10 @@ pub struct Rules {
     miners: BTreeMap<String, MinerDefinition>,
     /// Zero-based map overlay slots. Non-wall overlays carry no blocking HP.
     pub(crate) overlay_walls: Vec<WallMaterial>,
+    pub(crate) crate_overlays: BTreeMap<u16, (bool, Option<PowerupKind>)>,
+    pub(crate) solo_crate_money: i32,
+    pub(crate) crate_unit: Option<u16>,
+    pub(crate) crate_candidates: Vec<(u16, bool)>,
     /// Wall building index → ToOverlay slot, resolved once at load.
     wall_links: BTreeMap<u16, u16>,
     /// Riparius.Value credits per ore unit (default 25).
@@ -119,6 +126,7 @@ pub struct Rules {
     pub(crate) skirmish_teams: Vec<SkirmishTeam>,
     /// An explicit empty AITriggerTypes section disables default teams.
     pub(crate) has_skirmish_teams: bool,
+    pub(crate) ai_plan: Option<ai_plan::PlanRules>,
     /// General.BuildupTime minutes → floor(minutes × 900) blocking ticks (default 0).
     pub buildup_ticks: u32,
     /// Production charge cadence when General.BuildSpeed > 0; else None (legacy entry).
@@ -142,9 +150,9 @@ pub struct Rules {
     /// ResourceDestination / ResourceGatherer keyed by Techno.index.
     resource_flags: BTreeMap<u16, ResourceFlags>,
     /// General.HarvesterUnit ordered names (standard miner candidates).
-    harvester_units: Vec<String>,
+    pub(crate) harvester_units: Vec<String>,
     /// AI.BuildRefinery ordered names (plannable ore pad candidates).
-    build_refinery: Vec<String>,
+    pub(crate) build_refinery: Vec<String>,
     /// Miner `Dock=` allow-lists keyed by miner `Techno.index`.
     /// Absent = unrestricted. Present (even empty) = restricted to listed building indices.
     dock_allows: BTreeMap<u16, Vec<u16>>,
@@ -159,6 +167,7 @@ pub struct Rules {
     pub(crate) land_speeds: rera21_sim::map::terrain::LandSpeeds,
     /// Pre-indexed warhead / weapon-flag tables.
     pub weapons: WeaponIndex,
+    pub(crate) crash_payloads: BTreeMap<u16, [Option<rera21_sim::battle::CrashPayload>; 2]>,
     /// Per-techno ability overlays keyed by `Techno.index`.
     abilities: BTreeMap<u16, AbilityProfile>,
     /// Lowercased country id → binding.
@@ -177,20 +186,25 @@ pub struct Rules {
     pub crates: CrateRules,
     /// `[Powerups]` weighted rows (unsupported kinds retained for inspection).
     powerups: Vec<PowerupWeight>,
-    /// Powerups ICBM anim / type name (e.g. `CHEMISLE`); empty when unset.
-    icbm_type: String,
+    pickup_art: Vec<Option<String>>,
     /// `[MultiplayerDialogSettings]` lobby defaults.
     pub mp: MpDialog,
+    pub(crate) power_access: power_access::PowerAccess,
 }
 
 impl Default for Rules {
     fn default() -> Self {
         Self {
+            powered_dim_256: 128,
             by_id: BTreeMap::new(),
             overload: Overload::default(),
             queue_capacity: DEFAULT_QUEUE_CAPACITY,
             miners: BTreeMap::new(),
             overlay_walls: Vec::new(),
+            crate_overlays: BTreeMap::new(),
+            solo_crate_money: 0,
+            crate_unit: None,
+            crate_candidates: Vec::new(),
             wall_links: BTreeMap::new(),
             ore_value: DEFAULT_ORE_VALUE,
             gem_value: DEFAULT_GEM_VALUE,
@@ -200,6 +214,7 @@ impl Default for Rules {
             ai_slave_miner_number: DEFAULT_AI_SLAVE_MINER_NUMBER,
             skirmish_teams: Vec::new(),
             has_skirmish_teams: false,
+            ai_plan: None,
             buildup_ticks: 0,
             build_rate: None,
             proc_alternate: Vec::new(),
@@ -221,6 +236,7 @@ impl Default for Rules {
             general: General::default(),
             land_speeds: Default::default(),
             weapons: WeaponIndex::default(),
+            crash_payloads: BTreeMap::new(),
             abilities: BTreeMap::new(),
             countries: BTreeMap::new(),
             country_order: Vec::new(),
@@ -230,8 +246,9 @@ impl Default for Rules {
             rad_deploys: BTreeMap::new(),
             crates: CrateRules::default(),
             powerups: Vec::new(),
-            icbm_type: String::new(),
+            pickup_art: Vec::new(),
             mp: MpDialog::default(),
+            power_access: Default::default(),
         }
     }
 }
@@ -282,7 +299,7 @@ impl Default for MpDialog {
             game_speed: 0,
             mcv_redeploys: true,
             short_game: true,
-            super_weapons: false,
+            super_weapons: true,
             tech_level: 10,
             allies_allowed: false,
             ally_change_allowed: true,
@@ -313,7 +330,13 @@ pub struct ProdGate {
 impl Rules {
     /// Build an index from INI-like sections. Malformed or oversized input is skipped or clamped.
     pub fn new(sections: &Sections) -> Self {
+        Self::for_session(sections, false, false)
+    }
+
+    pub(crate) fn for_session(sections: &Sections, campaign: bool, base_game: bool) -> Self {
         let lookup = SectionIndex::build(sections);
+        let mut mp = parse_mp_dialog(&lookup);
+        mp.super_weapons |= campaign;
         let general = General::new(&lookup);
         let weapons = WeaponIndex::build(&lookup);
         let mut by_id = BTreeMap::new();
@@ -330,6 +353,10 @@ impl Rules {
             techno.index = idx;
             index_keys.push(key.clone());
         }
+        let crash_payloads = by_id.values()
+            .filter(|unit| unit.kind == 1 && unit.naval.crashable)
+            .map(|unit| (unit.index, weapons::crash_payloads(&lookup, &weapons, unit)))
+            .collect();
         let factory_tables = factory_lane::build_tables(&lookup, &by_id);
         let ally_anchors = collect_ally_anchors(&lookup, &by_id);
         let resource_tables = resource_economy::build_tables(&lookup, &by_id);
@@ -345,18 +372,40 @@ impl Rules {
         } else {
             general.harvester_units.clone()
         };
-        let (powerups, icbm_type) = parse_powerups(&lookup);
+        let (powerups, pickup_art) = parse_powerups(&lookup);
         let radiation = general.radiation.to_rules();
         let rad_deploys = collect_rad_deploys(&lookup, &by_id);
-        let (overlay_walls, wall_links) = parse_overlay_walls(&lookup, &by_id);
+        let vehicle = |id: &str| map_get_normalized(&by_id, id.trim())
+            .filter(|t| t.kind == 1).map(|t| t.index);
+        let crate_unit = lookup.value("CrateRules", "UnitCrateType").and_then(vehicle);
+        let mut seen = BTreeSet::new();
+        let crate_candidates = lookup.get("VehicleTypes").unwrap_or_default().iter()
+            .filter_map(|(_, name)| {
+                let index = vehicle(name)?;
+                if !seen.insert(index) || !is_explicit_yes(lookup.value(name.trim(), "CrateGoodie")) {
+                    return None;
+                }
+                let base = general.base_units.iter().any(|id| eq_key(id, name.trim()));
+                Some((index, base))
+            }).collect();
+        let (overlay_walls, wall_links, crate_overlays) = parse_overlays(&lookup, &by_id);
         Self {
             skirmish_teams: teams::load(&lookup, &by_id),
             has_skirmish_teams: lookup.get("AITriggerTypes").is_some(),
+            ai_plan: ai_plan::PlanRules::read(&lookup, &by_id),
+            power_access: power_access::PowerAccess::read(&lookup, &by_id, mp.super_weapons, base_game),
             by_id,
+            powered_dim_256: (lookup.value("AudioVisual", "DeactivateDimPowered")
+                .and_then(parse_number).unwrap_or(0.5).clamp(0.0, 1.0) * 256.0).round() as u16,
             overload: parse_overload(&lookup),
             queue_capacity: general.queue_capacity,
             miners: parse_miner_profiles(&lookup, general.chrono_harv_too_far),
             overlay_walls,
+            crate_overlays,
+            crate_unit,
+            crate_candidates,
+            solo_crate_money: lookup.value("CrateRules", "SoloCrateMoney")
+                .and_then(parse_i32_floor).unwrap_or_default().max(0),
             wall_links,
             ore_value: parse_ore_gem_value(
                 lookup.value("Riparius", "Value").unwrap_or(""),
@@ -391,6 +440,7 @@ impl Rules {
             general,
             land_speeds: land::read(&lookup),
             weapons,
+            crash_payloads,
             abilities: ability_tables.by_index,
             countries: ability_tables.countries,
             country_order: ability_tables.country_order,
@@ -400,8 +450,8 @@ impl Rules {
             rad_deploys,
             crates: parse_crate_rules(&lookup),
             powerups,
-            icbm_type,
-            mp: parse_mp_dialog(&lookup),
+            pickup_art,
+            mp,
         }
     }
 
@@ -422,9 +472,11 @@ impl Rules {
 
     /// Techno at stable `Techno.index` (Rules build order by lowercased id).
     pub fn get_by_index(&self, index: u16) -> Option<&Techno> {
-        self.index_keys
-            .get(usize::from(index))
-            .and_then(|key| self.by_id.get(key))
+        self.by_id.get(self.key_by_index(index)?)
+    }
+
+    pub(crate) fn key_by_index(&self, index: u16) -> Option<&str> {
+        self.index_keys.get(usize::from(index)).map(String::as_str)
     }
 
     /// Session TechLevel write for an existing indexed techno (action 106).
@@ -471,6 +523,10 @@ impl Rules {
     /// Ground weapons-factory exit lane for `Techno.index`, if any.
     pub(crate) fn factory_lane(&self, index: u16) -> Option<FactoryLane> {
         self.factory_lanes.get(&index).copied()
+    }
+
+    pub(crate) fn aircraft_type(&self, index: u16) -> bool {
+        self.aircraft_ids.contains(&index)
     }
 
     /// True when the techno at `index` has ConsideredAircraft=yes.
@@ -538,9 +594,12 @@ impl Rules {
         self.prod_gates.get(&index)
     }
 
-    /// RequiredHouses / ForbiddenHouses check for an optional country id.
+    /// Match options and RequiredHouses / ForbiddenHouses for an optional country id.
     /// Missing country → only ForbiddenHouses can refuse (RequiredHouses skipped).
     pub fn available_to_country(&self, techno: &Techno, country_id: Option<&str>) -> bool {
+        if techno.kind == 2 && !self.power_access.buildable(techno.index) {
+            return false;
+        }
         let Some(gate) = self.prod_gates.get(&techno.index) else {
             return true;
         };
@@ -648,7 +707,11 @@ impl Rules {
 
     /// ICBM crate type / anim name from `[Powerups]` (e.g. `CHEMISLE`).
     pub fn icbm_type(&self) -> &str {
-        self.icbm_type.as_str()
+        self.pickup_animation(PowerupKind::Icbm).unwrap_or_default()
+    }
+
+    pub(crate) fn pickup_animation(&self, kind: PowerupKind) -> Option<&str> {
+        self.pickup_art.get(kind as usize)?.as_deref()
     }
 
     /// AudioVisual AllyReveal — seed for intel-share party links.
@@ -817,6 +880,7 @@ pub struct Techno {
     pub selectable_combatant: bool,
     /// Skip for automatic acquisition (LegalTarget=no / Insignificant / low ThreatPosed).
     pub ignore_auto: bool,
+    pub threat_posed: Option<i32>,
     /// A legal structure filtered by its threat score alone.
     pub low_threat_structure: bool,
     /// Player sell refused when true (Unsellable=yes).
@@ -1170,6 +1234,7 @@ fn parse_techno(lookup: &SectionIndex<'_>, id: String, kind: u8, from_aircraft: 
         })
     } else { None };
     let mut naval = parse_naval(lookup, section, &primary, &secondary);
+    naval.crashable = parse_bool(lookup.value(section, "Crashable").unwrap_or(""), from_aircraft);
     let motor = lookup.value(section, "Locomotor").unwrap_or("").trim();
     let (movement_scale, locomotor) = parse_locomotor(motor);
     // A miner's teleport is a refinery recall. Its normal travel uses
@@ -1225,6 +1290,7 @@ fn parse_techno(lookup: &SectionIndex<'_>, id: String, kind: u8, from_aircraft: 
         .then(|| parse_bool(lookup.value(section, "Selectable").unwrap_or(""), true));
     let forbidden = is_explicit_no(lookup.value(section, "LegalTarget"))
         || is_explicit_yes(lookup.value(section, "Insignificant"));
+    let threat_posed = lookup.value(section, "ThreatPosed").and_then(parse_i32_floor);
     let ignore_auto = forbidden || low_auto_threat(lookup, section, kind, from_aircraft, harvester);
     let low_threat_structure = kind == 2 && ignore_auto && !forbidden && marquee.is_some()
         && !is_explicit_yes(lookup.value(section, "Immune"))
@@ -1329,6 +1395,7 @@ fn parse_techno(lookup: &SectionIndex<'_>, id: String, kind: u8, from_aircraft: 
         marquee,
         selectable_combatant,
         ignore_auto,
+        threat_posed,
         low_threat_structure,
         unsellable,
         c4_delay,
@@ -1450,6 +1517,14 @@ fn parse_naval(
     profile.organic = parse_bool(lookup.value(section, "Organic").unwrap_or(""), false);
     profile.unnatural = parse_bool(lookup.value(section, "Unnatural").unwrap_or(""), false);
     profile.naval = naval;
+    if naval && !underwater_type && !profile.organic {
+        let weight = |section: &str, key: &str, default| {
+            lookup.value(section, key).and_then(parse_number)
+                .filter(|n| n.is_finite()).unwrap_or(default)
+        };
+        profile.sinks_on_water = weight(section, "Weight", 1.0)
+            >= weight("General", "ShipSinkingWeight", 3.0);
+    }
     profile.floats = eq_key(speed_type, "Float");
     profile.spawned = parse_bool(lookup.value(section, "Spawned").unwrap_or(""), false);
     profile.promoted = primary.is_none() && secondary.is_some();
@@ -1826,12 +1901,12 @@ fn parse_crate_rules(lookup: &SectionIndex<'_>) -> CrateRules {
     c
 }
 
-/// `[Powerups]` rows + ICBM anim name. Format: `shares,anim,water[,data]`.
-fn parse_powerups(lookup: &SectionIndex<'_>) -> (Vec<PowerupWeight>, String) {
+/// `[Powerups]` rows and pickup animation names. Format: `shares,anim,water[,data]`.
+fn parse_powerups(lookup: &SectionIndex<'_>) -> (Vec<PowerupWeight>, Vec<Option<String>>) {
     let mut out = Vec::new();
-    let mut icbm = String::new();
+    let mut art = Vec::new();
     let Some(entries) = lookup.get("Powerups") else {
-        return (out, icbm);
+        return (out, art);
     };
     for (key, raw) in entries {
         let Some(kind) = powerup_kind_from_name(key) else {
@@ -1854,12 +1929,12 @@ fn parse_powerups(lookup: &SectionIndex<'_>) -> (Vec<PowerupWeight>, String) {
             .map(|w| parse_bool(w, false))
             .unwrap_or(false);
         let data = parts.get(3).map(|d| parse_powerup_data(d)).unwrap_or(0);
-        if kind == PowerupKind::Icbm {
-            let name = clamp_name(anim);
-            if !name.is_empty() && !eq_key(&name, "<none>") {
-                icbm = name;
-            }
+        let name = clamp_name(anim);
+        let slot = kind as usize;
+        if slot >= art.len() {
+            art.resize(slot + 1, None);
         }
+        art[slot] = (!name.is_empty() && !eq_key(&name, "<none>")).then_some(name);
         out.push(PowerupWeight {
             kind,
             shares,
@@ -1867,7 +1942,7 @@ fn parse_powerups(lookup: &SectionIndex<'_>) -> (Vec<PowerupWeight>, String) {
             data,
         });
     }
-    (out, icbm)
+    (out, art)
 }
 
 fn powerup_kind_from_name(name: &str) -> Option<PowerupKind> {
@@ -1956,7 +2031,7 @@ fn parse_mp_dialog(lookup: &SectionIndex<'_>) -> MpDialog {
     );
     m.short_game = parse_bool(lookup.value(section, "ShortGame").unwrap_or("yes"), true);
     m.super_weapons =
-        parse_bool(lookup.value(section, "SuperWeapons").unwrap_or(""), false);
+        parse_bool(lookup.value(section, "SuperWeapons").unwrap_or(""), m.super_weapons);
     m.tech_level = parse_i32_floor(lookup.value(section, "TechLevel").unwrap_or(""))
         .unwrap_or(i32::from(m.tech_level))
         .clamp(0, 10) as i8;
@@ -2149,15 +2224,16 @@ fn parse_ore_gem_value(raw: &str, default: u32) -> u32 {
 
 /// Map IDs index the ordered, case-insensitively deduplicated type list.
 /// Numeric keys in the INI are labels and can start at one or have gaps.
-fn parse_overlay_walls(
+fn parse_overlays(
     lookup: &SectionIndex<'_>,
     by_id: &BTreeMap<String, Techno>,
-) -> (Vec<WallMaterial>, BTreeMap<u16, u16>) {
+) -> (Vec<WallMaterial>, BTreeMap<u16, u16>, BTreeMap<u16, (bool, Option<PowerupKind>)>) {
     let Some(types) = lookup.get("OverlayTypes") else {
         return Default::default();
     };
     let mut seen = BTreeSet::new();
     let mut walls = Vec::with_capacity(types.len());
+    let mut crates = BTreeMap::new();
     let mut slots = BTreeMap::new();
     for (key, raw) in types {
         let name = raw.trim();
@@ -2172,6 +2248,18 @@ fn parse_overlay_walls(
             0
         };
         let Ok(overlay) = u16::try_from(walls.len()) else { break };
+        if is_explicit_yes(lookup.value(name, "Crate")) {
+            let water = lookup.value(name, "Land").is_some_and(|v| eq_key(v, "Water"));
+            // Wood and silver can share an image. The later matching entry wins.
+            let mut solo = None;
+            for (image, key) in [("CrateImg", "SilverCrate"), ("WoodCrateImg", "WoodCrate"),
+                ("WaterCrateImg", "WaterCrate")] {
+                if lookup.value("CrateRules", image).is_some_and(|v| eq_key(v.trim(), name)) {
+                    solo = lookup.value("CrateRules", key).and_then(powerup_kind_from_name);
+                }
+            }
+            crates.insert(overlay, (water, solo));
+        }
         if hp != 0 {
             slots.insert(name.to_ascii_lowercase(), overlay);
         }
@@ -2201,7 +2289,7 @@ fn parse_overlay_walls(
             }
         }
     }
-    (walls, links)
+    (walls, links, crates)
 }
 
 /// VehicleTypes-only miners: Harvester=yes or id CMIN/HARV, non-flying, Storage 1..=65535.
@@ -3304,6 +3392,33 @@ mod tests {
             assert_eq!(unit.jumpjet.unwrap().turn_rate, expected, "{name}");
             assert_eq!(unit.body_turn, Some(expected * 45), "{name}");
         }
+    }
+
+    #[test]
+    fn crash_payload_is_resolved_once_with_explicit_primary_and_unarmed_cases() {
+        let rules = Rules::new(&sections(&[
+            ("AircraftTypes", &[("0", "A"), ("1", "B"), ("2", "C"), ("3", "D")]),
+            ("CombatDamage", &[("DeathWeapon", "DefaultLoss")]),
+            ("A", &[("Primary", "Cannon"), ("ElitePrimary", "Heavy"), ("DeathWeapon", "Burst"),
+                ("DeathWeaponDamageModifier", ".1")]),
+            ("B", &[("Primary", "Cannon"), ("ElitePrimary", "Heavy")]),
+            ("C", &[("Strength", "300")]),
+            ("D", &[("Crashable", "no")]),
+            ("Cannon", &[("Damage", "75"), ("Warhead", "HE")]),
+            ("Heavy", &[("Damage", "105"), ("Warhead", "HE")]),
+            ("Burst", &[("Damage", "250"), ("Warhead", "HE")]),
+            ("DefaultLoss", &[("Warhead", "HE")]),
+            ("HE", &[("CellSpread", "1.5"), ("Verses", "100%,100%,100%")]),
+        ]));
+        for (name, damages) in [("A", [25, 25]), ("B", [75, 105]), ("C", [150, 150])] {
+            let index = rules.get(name).unwrap().index;
+            let payloads = rules.crash_payloads[&index];
+            assert_eq!(payloads.map(|v| v.unwrap().blast.damage), damages);
+            assert_eq!(payloads[0].unwrap().blast.spread_256, 384);
+        }
+        let grounded = rules.get("D").unwrap();
+        assert!(!grounded.naval.crashable);
+        assert!(!rules.crash_payloads.contains_key(&grounded.index));
     }
 
     #[test]
@@ -5934,6 +6049,24 @@ mod tests {
         let gun = u.primary.as_ref().unwrap().ballistics;
         assert_eq!(gun.sonic_damage, 10);
         assert!(gun.silent_fire);
+    }
+
+    #[test]
+    fn sinking_uses_type_and_weight_even_when_a_submarine_surfaces() {
+        let ini = sections(&[
+            ("General", &[("ShipSinkingWeight", "2.75")]),
+            ("VehicleTypes", &[("0", "HULL"), ("1", "LIGHT"), ("2", "DIVER"), ("3", "ANIMAL")]),
+            ("HULL", &[("Naval", "yes"), ("Weight", "2.75")]),
+            ("LIGHT", &[("Naval", "yes"), ("Weight", "2.74")]),
+            ("DIVER", &[("Naval", "yes"), ("Weight", "4"), ("Underwater", "yes")]),
+            ("ANIMAL", &[("Naval", "yes"), ("Weight", "4"), ("Organic", "yes")]),
+        ]);
+        let rules = Rules::new(&ini);
+        assert!(rules.get("HULL").unwrap().naval.sinks_on_water);
+        assert!(!rules.get("DIVER").unwrap().naval.underwater);
+        for id in ["LIGHT", "DIVER", "ANIMAL"] {
+            assert!(!rules.get(id).unwrap().naval.sinks_on_water, "{id}");
+        }
     }
 
     #[test]

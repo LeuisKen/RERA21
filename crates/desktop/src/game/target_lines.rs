@@ -24,6 +24,7 @@ const ATTACK_COLOR: [u8; 4] = [173, 0, 0, 255];
 ///
 /// Assembled by the parent `game` module so `draw` stays under the arg limit.
 pub(super) struct DrawView<'a> {
+    pub(super) art: Option<&'a crate::art::Art>,
     pub(super) land: &'a Terrain,
     pub(super) cam: (i32, i32),
     pub(super) poses: &'a [Pose],
@@ -255,6 +256,20 @@ impl TargetLines {
         mut first_paint: impl FnMut(MoveStamp),
     ) -> bool {
         if !view.match_over {
+            if let Some(art) = view.art {
+                for &id in selected {
+                    if let Some((x, y, lift)) = view.session.rally_destination(id)
+                        && let Ok(i) = view.poses.binary_search_by_key(&id, |p| p.id)
+                        && let Some((w, h)) = view.session.structure_size(id)
+                        && let Some(unit) = unit_by_id(view.units, id)
+                        && let Some(color) = art.group_color(Some(view.session), unit)
+                    {
+                        let start = crate::input::building_art_center(&view.poses[i], w, h);
+                        let end = world_to_screen(view.cam, view.land.world_lifted(x, y, lift));
+                        draw_rally(c, start, end, view.tick, color);
+                    }
+                }
+            }
             for (source, x, y) in view.session.psychic_aims() {
                 if let Some((sx, sy)) = pose_xy(view.poses, source) {
                     let (tx, ty) = world_to_screen(view.cam, view.land.world(x, y));
@@ -481,15 +496,33 @@ fn paint_head(c: &mut Canvas, cx: i32, cy: i32, color: [u8; 4]) -> bool {
     painted
 }
 
-pub(super) fn draw_line(c: &mut Canvas, mut x0: i32, mut y0: i32, x1: i32, y1: i32, color: [u8; 4]) -> bool {
+fn draw_rally(c: &mut Canvas, start: (i32, i32), end: (i32, i32), tick: u32, color: [u8; 4]) {
+    let phase = (i32::MAX.wrapping_sub(tick as i32) % 15) as u32;
+    for (row, ink) in [(2, [0, 0, 0, 255]), (1, color), (0, color)] {
+        let mut dash = phase;
+        walk_line(start.0, start.1 + row, end.0, end.1 + row, |x, y| {
+            if dash & 7 < 5 {
+                put_field(c, x, y, ink);
+            }
+            dash = dash.wrapping_add(1);
+        });
+    }
+}
+
+pub(super) fn draw_line(c: &mut Canvas, x0: i32, y0: i32, x1: i32, y1: i32, color: [u8; 4]) -> bool {
     let mut painted = false;
+    walk_line(x0, y0, x1, y1, |x, y| painted |= put_field(c, x, y, color));
+    painted
+}
+
+fn walk_line(mut x0: i32, mut y0: i32, x1: i32, y1: i32, mut visit: impl FnMut(i32, i32)) {
     let dx = (x1 - x0).abs();
     let sx = if x0 < x1 { 1 } else { -1 };
     let dy = -(y1 - y0).abs();
     let sy = if y0 < y1 { 1 } else { -1 };
     let mut err = dx + dy;
     loop {
-        painted |= put_field(c, x0, y0, color);
+        visit(x0, y0);
         if x0 == x1 && y0 == y1 {
             break;
         }
@@ -503,7 +536,6 @@ pub(super) fn draw_line(c: &mut Canvas, mut x0: i32, mut y0: i32, x1: i32, y1: i
             y0 += sy;
         }
     }
-    painted
 }
 
 pub(super) fn put_field(c: &mut Canvas, x: i32, y: i32, color: [u8; 4]) -> bool {
@@ -618,6 +650,31 @@ mod tests {
         assert_eq!(pixel(&c, 101, 201), MOVE_COLOR);
         assert_eq!(pixel(&c, 98, 200), [0, 0, 0, 255]);
         assert_eq!(pixel(&c, 100, 198), [0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn rally_dashes_move_with_simulation_and_use_the_house_ink() {
+        let mut c = Canvas::new();
+        let bg = [17, 17, 17, 255];
+        for color in [[23, 140, 15, 255], [240, 30, 20, 255]] {
+            let mut previous = None;
+            for tick in [31, 32, 46] {
+                c.clear(bg);
+                draw_rally(&mut c, (1096, 120), (1150, 120), tick, color);
+                let row = (1096..1112).map(|x| pixel(&c, x, 120)).collect::<Vec<_>>();
+                assert_eq!(row.iter().filter(|&&p| p == color).count(), 10);
+                for (x, &ink) in (1096..1112).zip(&row) {
+                    assert_eq!(pixel(&c, x, 121), ink);
+                    assert_eq!(pixel(&c, x, 122), if ink == color { [0, 0, 0, 255] } else { bg });
+                }
+                assert_eq!(pixel(&c, 1112, 120), bg);
+                if let Some(first) = &previous {
+                    assert_eq!(&row == first, tick == 46);
+                } else {
+                    previous = Some(row);
+                }
+            }
+        }
     }
 
     #[test]
@@ -752,6 +809,7 @@ mod tests {
             self.lines.draw(
                 &mut self.canvas,
                 DrawView {
+                    art: None,
                     land: &self.land,
                     cam: self.cam,
                     poses: &poses,

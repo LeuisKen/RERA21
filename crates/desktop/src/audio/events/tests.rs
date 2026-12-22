@@ -1,0 +1,481 @@
+use super::*;
+use crate::audio::{Settings, mix, output};
+use rera21_match::battle::debris::BuildingBurst;
+use std::{fs, path::PathBuf, sync::atomic::AtomicUsize};
+
+fn actor(id: u32, name: &str) -> UnitDto {
+    UnitDto {
+        id,
+        side: 0,
+        kind: 1,
+        x: 3,
+        y: 3,
+        hp: 100,
+        type_id: Some(name.into()),
+        max_hp: Some(100),
+        sight: None,
+        sortie: false,
+        stride: 0,
+        stride_age: 0,
+        air_height: 0,
+        flash_until: 0,
+    }
+}
+
+fn hit(u: &UnitDto, previous: i32, tick: u32) -> DamageCue {
+    DamageCue {
+        tick,
+        target: u.id,
+        x: u.x,
+        y: u.y,
+        previous,
+        current: u.hp,
+        strength: u.max_hp.unwrap(),
+        side: u.side,
+        kind: u.kind,
+        sourced: true,
+        single_cell: false,
+    }
+}
+
+fn table() -> Cues {
+    let mut catalog = Catalog::default();
+    for (id, name) in ["gun", "upgraded", "hurt", "engine", "injured", "metal"]
+        .into_iter()
+        .enumerate()
+    {
+        catalog.names.insert(name.into(), id);
+    }
+    let rules = Ini::parse(
+        b"[AudioVisual]
+BuildingDamageSound=Hurt
+ConditionRed=20%
+[Basic]
+Report=Gun
+[Elite]
+Report=Upgraded
+[Vehicle]
+Primary=Basic
+ElitePrimary=Elite
+Secondary=Basic
+MoveSound=Engine
+WorkingSound=Engine
+NotWorkingSound=Hurt
+VoiceFeedback=Injured
+Explosion=Silent,Blast
+[Drone]
+PoweredUnit=yes
+VoiceSelect=Gun
+VoiceSelectDeactivated=Metal
+ActivateSound=Engine
+DeactivateSound=Hurt
+AuxSound1=Upgraded
+AuxSound2=Injured
+[GunnerUnit]
+Gunner=yes
+WeaponCount=3
+Weapon1=Basic
+Weapon2=SilentWeapon
+Weapon3=Elite
+EliteWeapon3=Basic
+[Mixed]
+Report=Gun,Missing,Upgraded
+[MixedGun]
+Primary=Mixed
+Gunner=yes
+WeaponCount=1
+Weapon1=Mixed
+[Other]
+Weapon1=Basic
+EliteWeapon1=SilentWeapon
+DamageSound=Metal
+",
+    )
+    .unwrap();
+    let mut cues = Cues::default();
+    cues.art.insert("blast".into(), 7);
+    cues.bind(&catalog, &rules);
+    cues
+}
+
+#[test]
+fn binding_keeps_silent_slots_and_explicit_elite_weapons() {
+    let cues = table();
+    let a = cues.actor(&actor(1, "Vehicle"));
+    let b = cues.actor(&actor(2, "VEHICLE"));
+    assert!(Arc::ptr_eq(&a.sounds, &b.sounds));
+    for slot in [0, 1] {
+        assert_eq!(a.report(slot, false, None, 0), Some(0));
+        assert_eq!(a.report(slot, true, None, 0), Some(usize::from(slot == 0)));
+    }
+    assert_eq!(cues.units["other"].report(0, false, None, 0), Some(0));
+    assert_eq!(cues.units["other"].report(0, true, None, 0), None);
+    let gunner = &cues.units["gunnerunit"];
+    assert_eq!(gunner.report(0, false, Some(0), 0), Some(0));
+    assert_eq!(gunner.report(0, false, Some(1), 0), None);
+    assert_eq!(gunner.report(0, false, Some(2), 0), Some(1));
+    assert_eq!(gunner.report(0, true, Some(2), 0), Some(0));
+    assert_eq!(gunner.report(0, true, Some(3), 0), None);
+    assert_eq!(&*cues.explosions["vehicle"], &[None, Some(7)]);
+}
+
+#[test]
+fn report_variant_belongs_to_the_shooter_and_keeps_silent_slots() {
+    let cues = table();
+    let gun = &cues.units["mixedgun"];
+    for variant in [0u16, 1, 2, 3, 4, 5, 65535] {
+        let expected = [Some(0), None, Some(1)][usize::from(variant) % 3];
+        for mode in [None, Some(0)] {
+            assert_eq!(gun.report(0, false, mode, variant), expected);
+            assert_eq!(gun.report(0, true, mode, variant), expected);
+        }
+    }
+}
+
+#[test]
+fn state_edges_skip_first_sighting_and_repeated_snapshots() {
+    let mut drone = table().actor(&actor(3, "drone"));
+    assert!(drone.powered_unit);
+    assert_eq!(drone.power_edge(true), None);
+    assert_eq!(drone.selection(), Some(5));
+    assert_eq!(drone.power_edge(false), Some(false));
+    assert_eq!(drone.selection(), Some(0));
+    assert_eq!(drone.power_edge(false), None);
+    assert_eq!(drone.power_edge(true), Some(true));
+    assert_eq!(drone.activate, Some(3));
+    assert_eq!(drone.deactivate, Some(2));
+    assert_eq!(drone.flight_edge(true), None);
+    assert_eq!(drone.flight_edge(false), Some(4));
+    assert_eq!(drone.flight_edge(false), None);
+    assert_eq!(drone.flight_edge(true), Some(1));
+    assert_eq!(drone.flight_edge(true), None);
+}
+
+#[test]
+fn movement_keeps_its_handle_across_a_short_gap_then_releases_once() {
+    let mut a = table().actor(&actor(1, "Vehicle"));
+    assert_eq!(a.motion_edge(true, 1), Some(Activity::Start(3)));
+    for tick in 1..=4 {
+        assert_eq!(a.motion_edge(false, tick), None);
+    }
+    assert_eq!(a.motion_edge(true, 5), None);
+    assert_eq!(a.motion_edge(false, 9), Some(Activity::Stop));
+    assert_eq!(a.motion_edge(false, 10), None);
+    assert_eq!(a.motion_edge(true, 11), Some(Activity::Start(3)));
+}
+
+#[test]
+fn working_changes_once_and_a_missing_off_cue_releases_the_loop() {
+    let mut a = table().actor(&actor(1, "Vehicle"));
+    assert_eq!(a.working_edge(false), None);
+    assert_eq!(a.working_edge(true), Some(Activity::Start(3)));
+    assert_eq!(a.working_edge(true), None);
+    assert_eq!(a.working_edge(false), Some(Activity::Start(2)));
+    let mut silent = table().actor(&actor(2, "Other"));
+    silent.operational = true;
+    assert_eq!(silent.working_edge(false), Some(Activity::Stop));
+    assert_eq!(silent.working_edge(false), None);
+}
+
+#[test]
+fn damage_crossings_respect_the_type_and_the_rules_threshold() {
+    let mut cues = table();
+    let mut u = actor(1, "Building");
+    u.kind = 2;
+    cues.actors.insert(1, cues.actor(&u));
+    for (old, new, expected) in [
+        (100, 51, None),
+        (51, 50, None),
+        (50, 49, Some(2)),
+        (49, 21, None),
+        (21, 20, None),
+        (20, 19, None),
+        (21, 19, Some(2)),
+        (100, 10, Some(2)),
+        (100, 0, None),
+        (20, 51, None),
+    ] {
+        u.hp = new;
+        assert_eq!(cues.damage_cues(hit(&u, old, 1)), [None, expected]);
+    }
+    u.type_id = Some("Other".into());
+    cues.actors.insert(1, cues.actor(&u));
+    u.hp = 90;
+    assert_eq!(cues.damage_cues(hit(&u, 100, 1)), [Some(5); 2]);
+    u.hp = 40;
+    assert_eq!(cues.damage_cues(hit(&u, 100, 1)), [None; 2]);
+    let mut u = actor(2, "Vehicle");
+    cues.actors.insert(2, cues.actor(&u));
+    u.hp = 40;
+    let tick = (0..1000)
+        .find(|&t| cues.damage_cues(hit(&u, 100, t))[0] == Some(4))
+        .unwrap();
+    assert_eq!(cues.damage_cues(hit(&u, 100, tick)), [Some(4), None]);
+    u.side = 1;
+    assert_eq!(cues.damage_cues(hit(&u, 100, tick)), [None; 2]);
+    u.side = 0;
+    u.hp = 10;
+    assert_eq!(cues.damage_cues(hit(&u, 100, tick)), [None; 2]);
+}
+
+#[test]
+#[ignore = "requires standard Yuri audio archives in RERA21_ASSETS"]
+fn mounted_promotion_bursts_and_transfers_reach_the_silent_mixer() {
+    let root = PathBuf::from(std::env::var_os("RERA21_ASSETS").unwrap());
+    let lib = Library::open(&[root], "yuri").unwrap();
+    let dir = std::env::temp_dir().join(format!("rera21-events-mix-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let settings = Settings::default();
+    let (catalog, bank) = Catalog::load(&lib, "yuri");
+    let current = Arc::new(AtomicUsize::new(usize::MAX));
+    let mixer = mix::Mixer::new(44100, catalog.clone(), bank, settings, current.clone());
+    let mut cues = Cues::new(&catalog, &lib);
+    cues.bind(&catalog, &ini(&lib, lib.rules_ini_names()));
+    let drone = &cues.units["robo"];
+    assert!(drone.powered_unit);
+    for (slot, name) in [
+        (drone.offline_select, "RobotTankSelectDeactivated"),
+        (drone.activate, "RobotTankOnline"),
+        (drone.deactivate, "RobotTankOffline"),
+        (cues.units["orca"].takeoff, "IntruderTakeOff"),
+        (cues.units["orca"].landing, "IntruderLanding"),
+        (cues.general.get("spysatactivationsound").copied(), "SpyUplinkOn"),
+        (cues.general.get("spysatdeactivationsound").copied(), "SpyUplinkOff"),
+    ] {
+        assert_eq!(slot, Some(catalog.sound(name).unwrap()), "{name}");
+    }
+    for key in ["eva_robottanksoffline", "eva_robottanksbackonline"] {
+        assert!(catalog.eva[key].iter().all(Option::is_some), "{key}");
+    }
+    let gunner = &cues.units["fv"];
+    assert_eq!(gunner.gunner.len(), 17);
+    for (mode, name) in [
+        (1, "IFVRepair"),
+        (2, "IFVAttackGround"),
+        (5, "SniperAttack"),
+        (16, "GuardianGIDeployedAttack"),
+    ] {
+        let report = catalog.sound(name).unwrap();
+        for elite in [false, true] {
+            assert_eq!(gunner.report(0, elite, Some(mode), 0), Some(report));
+        }
+    }
+    let mut audio = Audio {
+        settings,
+        current,
+        cues,
+        catalog,
+        path: None,
+        music_enabled: false,
+        out: output::Output::new(mixer, None, Some(&dir)),
+    };
+    let land = crate::terrain::test_terrain_with_map(4, 4, [0, 0, 4, 4], vec![(3, 3, 0, 0)]);
+    let cam = (0, 0);
+    let mut hud = Hud::default();
+    let mut event = CombatVisual {
+        tick: 1,
+        target: 1,
+        x: 3,
+        y: 3,
+        deck: 0,
+        side: 0,
+        footprint: (1, 1),
+        kind: CombatVisualKind::Promoted { elite: false },
+    };
+    for (side, elite) in [(0, false), (0, true), (1, true)] {
+        event.side = side;
+        event.kind = CombatVisualKind::Promoted { elite };
+        audio.loss(&mut hud, event, None, None, &land, cam);
+        audio.advance(2000.);
+    }
+    let position = [3 * 256, 3 * 256, 0];
+    let plan = Loss {
+        bursts: vec![
+            BuildingBurst {
+                position,
+                index: 0,
+                delay: 2,
+                animation_id: 5,
+            },
+            BuildingBurst {
+                position,
+                index: 1,
+                delay: 2,
+                animation_id: 6,
+            },
+        ],
+        ..Loss::default()
+    };
+    event.kind = CombatVisualKind::BuildingDeath;
+    audio.loss(&mut hud, event, Some("GAPOWR"), Some(&plan), &land, cam);
+    assert_eq!(audio.cues.pending.len(), 2);
+    audio.sync_impact_sounds(|id| (id == 5).then_some(1), &land, cam);
+    assert_eq!(audio.cues.pending.len(), 1);
+    audio.advance(2000.);
+    audio.sync_impact_sounds(|_| Some(2), &land, cam);
+    audio.sync_impact_sounds(|_| Some(3), &land, cam);
+    assert!(audio.cues.pending.is_empty());
+    audio.advance(2000.);
+    let mut name = [0u8; 16];
+    name[..8].copy_from_slice(b"S_BANG48");
+    audio.fragment_effect(
+        &FragmentEffect {
+            target: 1,
+            tick: 3,
+            position,
+            animation_id: 7,
+            name,
+            on_ground: true,
+        },
+        &land,
+        cam,
+    );
+    audio.advance(2000.);
+    let before = [actor(1, "BFRT"), actor(2, "E1")];
+    let cargo = [CargoDto {
+        carrier: 1,
+        passengers: vec![2],
+        used: 1,
+    }];
+    let carrier = audio.cues.actor(&before[0]);
+    audio.cues.actors.insert(1, carrier);
+    audio.transport_sounds(&[], &cargo, &before, &before[..1], &land, cam);
+    audio.transport_sounds(&cargo, &cargo, &before[..1], &before[..1], &land, cam);
+    audio.advance(2000.);
+    audio.transport_sounds(&cargo, &[], &before[..1], &before, &land, cam);
+    audio.advance(2000.);
+    event.kind = CombatVisualKind::Crushed;
+    audio.loss(&mut hud, event, Some("E1"), None, &land, cam);
+    audio.advance(2000.);
+    let mut base = actor(10, "GAPOWR");
+    base.hp -= 1;
+    base.kind = 2;
+    let mut miner = actor(11, "CMIN");
+    miner.hp -= 1;
+    for u in [&base, &miner] {
+        audio.cues.actors.insert(u.id, audio.cues.actor(u));
+    }
+    let base_hit = hit(&base, 100, 10);
+    let miner_hit = DamageCue {
+        sourced: false,
+        ..hit(&miner, 100, 11)
+    };
+    for cue in [base_hit, miner_hit] {
+        audio.damage(cue, &mut hud, true, &land, cam);
+        audio.damage(DamageCue { side: 1, ..cue }, &mut hud, false, &land, cam);
+    }
+    audio.damage(
+        DamageCue {
+            sourced: false,
+            ..base_hit
+        },
+        &mut hud,
+        false,
+        &land,
+        cam,
+    );
+    audio.advance(2000.);
+    for cue in [base_hit, miner_hit] {
+        for _ in 0..2 {
+            audio.damage(cue, &mut hud, false, &land, cam);
+        }
+        audio.advance(2000.);
+    }
+    event.side = 1;
+    for (ty, kind) in [
+        ("DEST", CombatVisualKind::ShipSinking),
+        ("SUB", CombatVisualKind::VehicleDeath),
+        ("HORNET", CombatVisualKind::CrashStarted),
+        ("HORNET", CombatVisualKind::CrashImpact),
+        ("ZEP", CombatVisualKind::AirLoss { type_key: 7 }),
+        ("ZEP", CombatVisualKind::WreckImpact { type_key: 7 }),
+    ] {
+        event.kind = kind;
+        audio.loss(&mut hud, event, Some(ty), None, &land, cam);
+        audio.advance(2000.);
+    }
+    use rera21_match::battle::{DeploymentChange, DeploymentCue};
+    for (source, change) in [
+        ("AMCV", DeploymentChange::Unfold),
+        ("SMIN", DeploymentChange::Unfold),
+        ("YAREFN", DeploymentChange::Pack),
+        ("E1", DeploymentChange::Stance(true)),
+        ("E1", DeploymentChange::Stance(false)),
+    ] {
+        audio.deployment(DeploymentCue {
+            tick: 12, id: 1, side: 0, x: 3, y: 3, source: 1, change,
+        }, source, &land, cam);
+        audio.advance(2000.);
+    }
+    use rera21_match::battle::PowerupKind::*;
+    let pickups = [
+        (Armor, "CrateArmor"), (Firepower, "CrateFirePower"), (HealBase, "HealCrate"),
+        (Money, "CrateMoney"), (Reveal, "CrateReveal"), (Speed, "CrateSpeed"),
+        (Veteran, "CratePromoted"), (Unit, "CrateFreeUnit"),
+    ];
+    for (kind, _) in pickups {
+        event.kind = CombatVisualKind::CratePickup(kind);
+        event.side = 0;
+        audio.loss(&mut hud, event, None, None, &land, cam);
+        audio.advance(2000.);
+        event.side = 1;
+        audio.loss(&mut hud, event, None, None, &land, cam);
+        audio.advance(2000.);
+    }
+    drop(audio);
+
+    let log = fs::read_to_string(dir.join("events.tsv")).unwrap();
+    let pcm = fs::read(dir.join("mix.s16le")).unwrap();
+    fs::remove_dir_all(&dir).unwrap();
+    let times = |sound: &str| -> Vec<usize> {
+        log.lines()
+            .filter_map(|line| {
+                let mut fields = line.split_whitespace();
+                let when = fields.next()?.parse().ok()?;
+                fields.next()?.eq_ignore_ascii_case(sound).then_some(when)
+            })
+            .collect()
+    };
+    let span = 2 * 44100;
+    assert_eq!(times("UpgradeVeteran"), [17640]);
+    assert_eq!(times("UpgradeElite"), [span + 17640]);
+    assert_eq!(times("EVA_UnitPromoted"), [0, span]);
+    assert!(times("EVA_UnitLost").is_empty());
+    assert_eq!(times("PowerPlantDie"), [3 * span]);
+    assert_eq!(times("Explosion09"), [4 * span]);
+    assert_eq!(times("Explosion11"), [5 * span]);
+    assert_eq!(times("EnterTransport").len(), 1);
+    assert_eq!(times("ExitTransport").len(), 1);
+    assert_eq!(times("InfantrySquish"), [8 * span]);
+    assert_eq!(times("BaseUnderAttackSiren"), [10 * span]);
+    assert_eq!(times("EVA_OurBaseIsUnderAttack"), [10 * span]);
+    assert_eq!(times("EVA_OreMinerUnderAttack"), [11 * span]);
+    for (name, block) in [
+        ("GenLargeWaterDie", 12), ("GenSmallWaterDie", 13),
+        ("HornetDie", 14), ("GenAircraftCrash", 15), ("KirovDie", 16),
+        ("KirovCrash", 17), ("PlaceBuilding", 18), ("SlaveMinerDeploy", 19),
+        ("SlaveMinerUndeploy", 20), ("GIDeploy", 21), ("GIUndeploy", 22),
+    ] {
+        let starts = times(name);
+        assert_eq!(starts.len(), 1, "{name}: {log}");
+        assert_eq!(starts[0] / span, block, "{name}: {log}");
+    }
+    assert!(times("KirovVoiceDie").is_empty());
+    for (slot, (kind, name)) in pickups.iter().enumerate() {
+        let first = 23 + 2 * slot;
+        let blocks = times(name).into_iter().map(|t| t / span).collect::<Vec<_>>();
+        if *kind == Reveal {
+            assert_eq!(blocks, [first, first + 1], "{name}");
+        } else {
+            assert_eq!(blocks, [first], "{name}");
+        }
+    }
+    assert_eq!(pcm.len(), (23 + 2 * pickups.len()) * span * 4);
+    for (i, block) in pcm.chunks_exact(span * 4).enumerate() {
+        assert_eq!(
+            block.iter().any(|&b| b != 0),
+            !matches!(i, 2 | 9) && (i < 23 || i % 2 == 1 || pickups[(i - 23) / 2].0 == Reveal),
+            "capture interval {i}"
+        );
+    }
+}

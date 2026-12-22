@@ -1350,7 +1350,7 @@ impl Battle {
             Some(i) => {
                 let u = self.units[i];
                 u.side == SIDE_PLAYER && u.hp > 0 && self.agents[i].motion.bridge_fall == 0
-                    && !self.grip_blocks_action(i) && !self.carried_by_magnet(id)
+                    && !self.offline_at(i) && !self.grip_blocks_action(i) && !self.carried_by_magnet(id)
             }
             None => false,
         }
@@ -1365,6 +1365,12 @@ impl Battle {
             .map(|(u, a)| (a.activation, u.id)));
         active.sort_unstable();
         active
+    }
+
+    /// Consume one synchronized choice for a house decision. Only call from
+    /// the ordered simulation update, never from presentation or previews.
+    pub fn next_ai_choice(&mut self, range: core::ops::RangeInclusive<u32>) -> u32 {
+        self.scenario_rng.range(range)
     }
 
     /// A mission visit schedules one simulation deadline. Draw only when

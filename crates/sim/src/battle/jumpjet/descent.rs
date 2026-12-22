@@ -90,6 +90,8 @@ impl Drift {
     pub(super) fn new(leg: FlightLeg, jet: JumpjetProfile, yaw: u16) -> Self {
         let (heading, demand) = if leg.station_heading().is_some() {
             leg.station.flight_state()
+        } else if let Some(turn) = leg.turn {
+            (turn.heading, leg.cruise)
         } else {
             (JetHeading::new(DriveTurn::heading(yaw)), leg.cruise)
         };
@@ -117,7 +119,18 @@ impl InfantryFall {
     /// current body yaw. Repainting the same step never repeats a movement.
     pub fn advance_to(&mut self, age: u32) -> (i32, i32, u16) {
         let touchdown = self.touchdown();
-        let d = &mut self.drift;
+        let (x, y, yaw) = self.drift.advance_to(age, touchdown);
+        (
+            x.saturating_add(i32::from(self.offset.0)),
+            y.saturating_add(i32::from(self.offset.1)),
+            yaw,
+        )
+    }
+}
+
+impl Drift {
+    pub(super) fn advance_to(&mut self, age: u32, touchdown: u32) -> (i32, i32, u16) {
+        let d = self;
         while d.elapsed < age {
             d.elapsed += 1;
             let heading = d.heading.advance_turn();
@@ -137,10 +150,6 @@ impl InfantryFall {
                 d.elapsed = age;
             }
         }
-        (
-            d.x.saturating_add(i32::from(self.offset.0)),
-            d.y.saturating_add(i32::from(self.offset.1)),
-            d.yaw,
-        )
+        (d.x, d.y, d.yaw)
     }
 }

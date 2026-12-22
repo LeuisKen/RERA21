@@ -65,6 +65,14 @@ impl Battle {
             if self.units[i].hp <= 0 || a.motion.kind != LocomotorKind::Hover as u8 {
                 return false;
             }
+            if self.offline_at(i) {
+                body.speed_q16 = body.speed_q16.min(0) - self.hover_fleet.gravity * ONE;
+                body.clearance = (i64::from(body.clearance) + body.speed_q16 / ONE).max(0) as i32;
+                if body.clearance == 0 {
+                    body.speed_q16 = 0;
+                }
+                return true;
+            }
             let climbing = a.move_cooldown != 0
                 && self.terrain_grid().is_some_and(|grid| {
                     let m = &a.motion;

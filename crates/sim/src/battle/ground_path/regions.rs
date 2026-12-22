@@ -1,0 +1,297 @@
+//! Static connectivity of the movement masks, independent of local traffic.
+//! The surface graph is a superset of legal paths. It merges both bridge
+//! floors, permits diagonals and ignores buildings, slopes and transient units.
+//! Only a separation, never membership, proves anything about a live route.
+use super::{Battle, MOBILITY_AMPHIBIOUS, MOBILITY_WATER, MoverFacts, NEIGH8, SpeedClass};
+use alloc::vec::Vec;
+
+#[derive(Clone, Copy)]
+struct Bounds {
+    left: i32,
+    right: i32,
+    top: i32,
+    bottom: i32,
+}
+
+#[derive(Default)]
+struct Plane {
+    labels: Vec<u32>,
+    bounds: Vec<Bounds>,
+}
+
+#[derive(Default)]
+pub(super) struct SurfaceRegions {
+    // Land, amphibious, naval and beach-capable naval. Scripts can bypass
+    // the playable mask; their searches must not reuse restricted labels.
+    planes: [[Plane; 4]; 2],
+}
+
+impl SurfaceRegions {
+    pub(super) fn clear(&mut self) {
+        for plane in self.planes.iter_mut().flatten() {
+            plane.labels.clear();
+            plane.bounds.clear();
+        }
+    }
+}
+
+impl Battle {
+    fn surface_class(mover: &MoverFacts) -> usize {
+        match mover.mode {
+            MOBILITY_WATER if mover.speed == SpeedClass::FloatBeach => 3,
+            MOBILITY_WATER => 2,
+            MOBILITY_AMPHIBIOUS => 1,
+            _ => 0,
+        }
+    }
+
+    fn potential_surface(&self, cell: usize, mover: &MoverFacts) -> bool {
+        self.ground_surface_allows(cell, mover.mode, mover.speed)
+            || (self.deck_allowed(cell, mover.mode)
+                && self
+                    .terrain_grid()
+                    .is_some_and(|grid| grid.cells()[cell].has_bridge()))
+    }
+
+    /// Strict orders require the target itself. Move can settle at any
+    /// strictly nearer node, so test the intersection of that open disk
+    /// with this region. Live occupancy is deliberately never cached.
+    pub(super) fn no_surface_progress(
+        &mut self,
+        start: usize,
+        goal: usize,
+        mover: &MoverFacts,
+        best_effort: bool,
+    ) -> bool {
+        let gate = self.path_playable_gate as usize;
+        let class = Self::surface_class(mover);
+        let plane = &self.ground_path.regions.planes[gate][class];
+        let labels = &plane.labels;
+        // An invalid origin can have legal exits into multiple components.
+        if labels.is_empty() || labels[start] == 0 || labels[start] == labels[goal] {
+            return false;
+        }
+        if !best_effort {
+            return true;
+        }
+        let region = labels[start];
+        let bounds = plane.bounds[region as usize - 1];
+        let (sx, sy) = self.cell_xy(start);
+        let (gx, gy) = self.cell_xy(goal);
+        let square = |a: i32, b: i32| u64::from(a.abs_diff(b)).pow(2);
+        let radius2 = square(sx, gx) + square(sy, gy);
+        let nx = gx.clamp(bounds.left, bounds.right);
+        let ny = gy.clamp(bounds.top, bounds.bottom);
+        let dx2 = square(nx, gx);
+        if dx2 + square(ny, gy) >= radius2 {
+            return true;
+        }
+        let limit = radius2 - 1;
+        let dy = (limit - dx2).isqrt() as i32;
+        let top = bounds.top.max(gy.saturating_sub(dy));
+        let bottom = bounds.bottom.min(gy.saturating_add(dy));
+        for y in top..=bottom {
+            let dx = (limit - square(y, gy)).isqrt() as i32;
+            let left = bounds.left.max(gx.saturating_sub(dx));
+            let right = bounds.right.min(gx.saturating_add(dx));
+            for x in left..=right {
+                let cell = y as usize * self.width as usize + x as usize;
+                if self.ground_path.regions.planes[gate][class].labels[cell] != region
+                    || !self.ground_goal_standable(cell, mover)
+                {
+                    continue;
+                }
+                // An open cell can be enclosed by a formation. Test its
+                // incoming edges with this search's occupancy. Any unresolved
+                // probe falls through to the full pathfinder.
+                let deck = self.unit_on_bridge(mover.id);
+                if !self.ground_fact_standable(start, deck, mover)
+                    || !self.ground_goal_sealed(
+                        start,
+                        deck,
+                        cell,
+                        mover,
+                        self.terrain_grid().is_some(),
+                    )
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Pay for a plane only after a failed search. Each connected
+    /// component is visited once between terrain edits, shared by all movers.
+    pub(super) fn label_surface(&mut self, start: usize, mover: &MoverFacts) {
+        let gate = self.path_playable_gate as usize;
+        let class = Self::surface_class(mover);
+        let plane = &self.ground_path.regions.planes[gate][class];
+        if (!plane.labels.is_empty() && plane.labels[start] != 0)
+            || !self.potential_surface(start, mover)
+        {
+            return;
+        }
+        let mut plane = core::mem::take(&mut self.ground_path.regions.planes[gate][class]);
+        let labels = &mut plane.labels;
+        labels.resize(self.cell_count(), 0);
+        let label = plane.bounds.len() as u32 + 1;
+        let (left, top) = self.cell_xy(start);
+        let mut area = Bounds {
+            left,
+            right: left,
+            top,
+            bottom: top,
+        };
+        labels[start] = label;
+        self.bfs_queue.clear();
+        self.bfs_queue.push_back(start as i32);
+        while let Some(index) = self.bfs_queue.pop_front() {
+            let (x, y) = self.cell_xy(index as usize);
+            area.left = area.left.min(x);
+            area.right = area.right.max(x);
+            area.top = area.top.min(y);
+            area.bottom = area.bottom.max(y);
+            for (dx, dy) in NEIGH8 {
+                let Some(next) = self.cell_index(x + dx, y + dy) else {
+                    continue;
+                };
+                if labels[next] == 0 && self.potential_surface(next, mover) {
+                    labels[next] = label;
+                    self.bfs_queue.push_back(next as i32);
+                }
+            }
+        }
+        plane.bounds.push(area);
+        self.ground_path.regions.planes[gate][class] = plane;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::battle::{KIND_TANK, MOBILITY_LAND, Order, SIDE_PLAYER, Unit};
+    use crate::map::terrain::{BridgeDeck, Grid, LandKind};
+    use alloc::vec;
+
+    fn tank(id: u32, x: i32) -> Unit {
+        Unit {
+            id,
+            kind: KIND_TANK,
+            x,
+            y: 0,
+            hp: 100,
+            side: SIDE_PLAYER,
+        }
+    }
+
+    #[test]
+    fn strict_pursuit_shares_failure_across_movers_but_move_still_approaches() {
+        let mut cells = vec![false; 96 * 96];
+        cells[49 * 96..50 * 96].fill(true);
+        let mut battle = Battle::new(96, 96, vec![tank(1, 0), tank(2, 5)], cells);
+        for id in [1, 2] {
+            assert!(battle.set_mobility(id, MOBILITY_AMPHIBIOUS));
+        }
+        assert_eq!(battle.ground_step((0, 0), (61, 60), 1), None);
+        let stamp = battle.bfs_stamp;
+        assert_eq!(battle.ground_step((5, 0), (71, 83), 2), None);
+        assert_eq!(battle.bfs_stamp, stamp);
+        battle.agents[0].order = Order::Move { x: 61, y: 60 };
+        assert!(battle.ground_step((0, 0), (61, 60), 1).is_some());
+    }
+
+    #[test]
+    fn transient_occupants_do_not_split_a_driveway() {
+        let mut battle = Battle::new(5, 1, vec![tank(1, 0), tank(2, 2)], vec![false; 5]);
+        battle.rebuild_occupancy();
+        assert_eq!(battle.ground_step((0, 0), (4, 0), 1), None);
+        battle.units[1].hp = 0;
+        battle.rebuild_occupancy();
+        assert_eq!(battle.ground_step((0, 0), (4, 0), 1), Some((1, 0)));
+    }
+
+    #[test]
+    fn restricted_routes_do_not_poison_scripts_or_other_surface_classes() {
+        let mut battle = Battle::new(5, 1, vec![tank(1, 0)], vec![false; 5]);
+        let barrier = vec![false, false, true, false, false];
+        assert!(battle.set_playable(barrier.iter().map(|v| !v).collect()));
+        let step = |b: &mut Battle| b.ground_step((0, 0), (4, 0), 1);
+        assert_eq!(battle.with_path_playable_gate(true, step), None);
+        assert_eq!(battle.with_path_playable_gate(false, step), Some((1, 0)));
+        battle.set_surfaces(barrier, vec![]);
+        assert_eq!(step(&mut battle), None);
+        assert!(battle.set_mobility(1, MOBILITY_AMPHIBIOUS));
+        assert_eq!(step(&mut battle), Some((1, 0)));
+        assert!(battle.set_mobility(1, MOBILITY_LAND));
+        assert_eq!(step(&mut battle), None);
+        battle.set_surfaces(vec![], vec![]);
+        assert_eq!(step(&mut battle), Some((1, 0)));
+    }
+
+    #[test]
+    fn a_new_deck_joins_disconnected_masks_until_it_collapses() {
+        let mut battle = Battle::new(
+            5,
+            1,
+            vec![tank(1, 0)],
+            vec![false, false, true, false, false],
+        );
+        let mut grid = Grid::default();
+        grid.resize(5, 1);
+        assert!(battle.bind_terrain(grid));
+        let step = |b: &mut Battle| b.ground_step((0, 0), (4, 0), 1);
+        assert_eq!(step(&mut battle), None);
+        assert!(battle.set_terrain_bridge(2, 0, BridgeDeck::Low, 0, Some(LandKind::Road)));
+        assert_eq!(step(&mut battle), Some((1, 0)));
+        assert!(battle.destroy_terrain_bridge(2, 0));
+        assert_eq!(step(&mut battle), None);
+    }
+
+    #[test]
+    fn closest_available_cell_rechecks_traffic_before_resuming() {
+        let mut b = Battle::new(
+            5,
+            3,
+            vec![tank(1, 1), tank(2, 2)],
+            vec![
+                false, false, false, false, false, true, true, true, true, true, false, false,
+                false, false, false,
+            ],
+        );
+        b.rebuild_occupancy();
+        b.agents[0].order = Order::Move { x: 2, y: 2 };
+        let step = |b: &mut Battle| b.ground_step((1, 0), (2, 2), 1);
+        assert_eq!(step(&mut b), None);
+        let stamp = b.bfs_stamp;
+        assert_eq!(step(&mut b), None);
+        assert_eq!(b.bfs_stamp, stamp);
+        b.units[1].hp = 0;
+        b.rebuild_occupancy();
+        assert_eq!(step(&mut b), Some((2, 0)));
+        assert_eq!(b.ground_step((2, 0), (2, 2), 1), None);
+    }
+
+    #[test]
+    fn a_better_cell_behind_a_formation_is_reconsidered_when_an_exit_opens() {
+        let mut cells = vec![false; 64 * 64];
+        cells[31 * 64..32 * 64].fill(true);
+        let mut units = vec![tank(1, 15)];
+        units[0].y = 30;
+        for (x, y) in [(16, 30), (16, 29), (17, 29), (18, 29), (18, 30)] {
+            let mut u = tank(units.len() as u32 + 1, x);
+            u.y = y;
+            units.push(u);
+        }
+        let mut b = Battle::new(64, 64, units, cells);
+        b.rebuild_occupancy();
+        b.agents[0].order = Order::Move { x: 17, y: 32 };
+        let step = |b: &mut Battle| b.ground_step((15, 30), (17, 32), 1);
+        assert_eq!(step(&mut b), None);
+        let mover = b.ground_mover_facts(1, MOBILITY_LAND);
+        assert!(b.no_surface_progress(30 * 64 + 15, 32 * 64 + 17, &mover, true));
+        b.units[1].hp = 0;
+        b.rebuild_occupancy();
+        assert_eq!(step(&mut b), Some((16, 30)));
+    }
+}

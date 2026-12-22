@@ -174,8 +174,8 @@ impl Battle {
     ) -> u16 {
         let agent = &self.agents[ui];
         let speed = agent.spec.map_or(0, |spec| spec.speed);
-        let veteran = self.veteran_speed_q16(self.units[ui].id);
-        let speed = Self::scale_u16_q16(speed, veteran);
+        let veteran = self.veteran_speed_at(ui);
+        let speed = veteran.apply_u16(speed);
         let speed = if agent.motion.panic {
             speed.saturating_mul(2)
         } else if agent.motion.posture.prone {

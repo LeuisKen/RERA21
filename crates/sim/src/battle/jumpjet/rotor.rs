@@ -1,6 +1,5 @@
 //! Rotorcraft mission visits and the final approach to a reserved cell.
-use super::{Battle, FlightLeg, JumpjetProfile, Order};
-use crate::battle::KIND_TANK;
+use super::{FlightLeg, JumpjetProfile};
 
 /// A rotor receives a destination on land before its first vertical step.
 /// Reaching cruise altitude switches to hover, then to forward flight. The
@@ -77,52 +76,5 @@ impl FlightLeg {
         if self.remaining < 20 {
             self.remaining = 0;
         }
-    }
-}
-
-impl Battle {
-    /// An unconfigured battle keeps its existing scenario acquisition policy.
-    pub fn set_rotor_hunt_ticks(&mut self, ticks: u32) {
-        self.rotor_hunt_ticks = Some(ticks);
-    }
-
-    pub(in crate::battle) fn rotor_hunt_rate(&self, i: usize) -> Option<u32> {
-        if self.units[i].kind == KIND_TANK
-            && self.agents[i].motion.jet != 0
-            && !self.jet_profile(i).balloon_hover
-        {
-            self.rotor_hunt_ticks
-        } else {
-            None
-        }
-    }
-
-    pub(in crate::battle) fn visit_rotor_hunt(&mut self, i: usize, rate: u32) {
-        let a = &self.agents[i];
-        if a.sleeping || a.worker || self.tick < a.scan.visit {
-            return;
-        }
-        // Mission acquisition refreshes the passive search deadline even
-        // when the current target is retained. Only a lost lock needs a scan.
-        self.agents[i]
-            .scan
-            .schedule(self.tick, self.targeting_delay, &mut self.scenario_rng);
-        let held = match self.agents[i].order {
-            Order::Attack { target } => self.index_of(target).is_some_and(|ti| {
-                self.units[ti].hp > 0
-                    && self.hostile(self.units[i].side, self.units[ti].side)
-                    && self.can_engage_target(i, ti)
-                    && self.auto_target_visible(i, ti)
-            }),
-            _ => false,
-        };
-        if !held {
-            self.agents[i].order = self
-                .hunt_nearest_foe(i)
-                .map_or(Order::Idle, |target| Order::Attack { target });
-            self.agents[i].retaliate = false;
-        }
-        let delay = rate.saturating_add(self.scenario_rng.range(0..=2)).max(1);
-        self.agents[i].scan.visit = self.tick.saturating_add(delay);
     }
 }

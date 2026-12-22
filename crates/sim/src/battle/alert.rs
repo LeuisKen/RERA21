@@ -26,6 +26,11 @@ impl Battle {
         self.approach_reset = multiplier;
     }
 
+    /// The Hunt clock is independent of takeoff, hovering and landing.
+    pub fn set_rotor_hunt_ticks(&mut self, ticks: u32) {
+        self.rotor_hunt_ticks = Some(ticks);
+    }
+
     /// Set the mission rate independently of Guard, Attack and weapon reload.
     pub fn configure_ground_hunt(
         &mut self, rate: u32, reset: u32, placements: &[(u32, u8)],
@@ -33,12 +38,23 @@ impl Battle {
         // Formation ids reflect placement priority, not mission visitation.
         // Preserve the authored interleaving of vehicles and foot soldiers
         // only if the ordinary id pass would visit them out of order.
-        let ground = placements.iter().map(|&(id, _)| id).filter(|&id| {
-            self.index_of(id).is_some_and(|i| self.is_ground_drive(i) || self.is_walking_infantry(i))
+        let mobile = placements.iter().map(|&(id, _)| id).filter(|&id| {
+            self.index_of(id).is_some_and(|i| {
+                self.agents[i].motion.jet != 0 || self.is_ground_drive(i) || self.is_walking_infantry(i)
+            })
         });
-        let placement = if ground.clone().is_sorted() { Vec::new() } else { ground.collect() };
+        let placement = if mobile.clone().is_sorted() { Vec::new() } else { mobile.collect() };
         self.set_approach_reset(reset);
         self.ground_hunt = Some(GroundHunt { rate, placement, dispatched: Vec::new() });
+    }
+
+    pub(super) fn timed_jet_hunter(&self, i: usize) -> bool {
+        let a = &self.agents[i];
+        a.hunting && a.motion.jet != 0 && self.campaign && self.rotor_hunt_ticks.is_some()
+    }
+
+    pub(super) fn timed_hunter(&self, i: usize) -> bool {
+        self.timed_ground_hunter(i) || self.timed_jet_hunter(i)
     }
 
     pub(super) fn timed_ground_hunter(&self, i: usize) -> bool {
@@ -46,13 +62,14 @@ impl Battle {
         // Skirmish has no campaign hunt pass. Its mobile units must continue
         // to visit Hunt after berserk clears. Engineers have a capture search.
         a.hunting && !a.special.engineer && a.mobility != super::MOBILITY_FLY
+            && !self.timed_jet_hunter(i)
             && (!self.campaign || self.is_berserk(self.units[i].id)
                 || (self.ground_hunt.is_some() && a.spec.is_some() && self.is_ground_drive(i)))
     }
 
     /// The active mission owns the object's turn in the scenario sequence.
     /// Changing from Guard to Capture must not move it behind the other guards.
-    fn visit_placed_ground(&mut self) {
+    fn visit_placed_mobile(&mut self) {
         let Some(config) = &mut self.ground_hunt else { return };
         config.dispatched.clear();
         if config.placement.is_empty() { return; }
@@ -118,7 +135,7 @@ impl Battle {
 
     /// Cancel orders / board / garrison / capture and begin map-wide hunt.
     /// Side 0↔1 only; skips workers, unarmed units, and buildings.
-    /// Drives and rotorcraft with a bound mission rate acquire on their
+    /// Drives and jumpjets with a bound mission rate acquire on their
     /// first visit. Other units acquire immediately and stagger idle retries.
     pub fn scenario_hunt(&mut self, ids: &[u32]) {
         if !self.campaign || self.winner.is_some() || ids.is_empty() {
@@ -161,7 +178,7 @@ impl Battle {
             self.agents[i].firing_goal = None;
             self.agents[i].retaliate = false;
             self.agents[i].maneuver = Maneuver::None;
-            if self.rotor_hunt_rate(i).is_some() || self.timed_ground_hunter(i) {
+            if self.timed_hunter(i) {
                 self.agents[i].scan.visit = self.tick.saturating_add(1);
                 self.agents[i].order = Order::Idle;
                 continue;
@@ -174,7 +191,7 @@ impl Battle {
         }
     }
 
-    /// Keep a valid target. Ground missions share the mobile turn with Guard.
+    /// Keep a valid target. Timed missions share the mobile turn with Guard.
     pub(super) fn tick_hunters(&mut self) {
         if !self.campaign || self.winner.is_some() {
             return;
@@ -192,11 +209,7 @@ impl Battle {
                 self.agents[ui].hunting = false;
                 continue;
             }
-            if let Some(rate) = self.rotor_hunt_rate(ui) {
-                self.visit_rotor_hunt(ui, rate);
-                continue;
-            }
-            if self.timed_ground_hunter(ui) {
+            if self.timed_hunter(ui) {
                 continue;
             }
             if let Order::Attack { target } = self.agents[ui].order {
@@ -223,19 +236,22 @@ impl Battle {
                 self.agents[ui].maneuver = Maneuver::None;
             }
         }
-        self.visit_placed_ground();
+        self.visit_placed_mobile();
     }
 
-    pub(super) fn visit_ground_hunt(&mut self, ui: usize) {
+    pub(super) fn visit_hunt(&mut self, ui: usize) {
         let a = &self.agents[ui];
         if a.sleeping || a.worker || self.tick < a.scan.visit
             || !matches!(a.order, Order::Attack { .. } | Order::Idle)
         {
             return;
         }
-        let rate = self.ground_hunt.as_ref().map(|config| config.rate)
-            .or(self.abilities.globals.hunt_ticks).unwrap_or(HUNT_RETRY_PERIOD);
-        let reset = self.approach_reset;
+        let flying = self.timed_jet_hunter(ui);
+        let rate = if flying {
+            self.rotor_hunt_ticks
+        } else {
+            self.ground_hunt.as_ref().map(|config| config.rate)
+        }.or(self.abilities.globals.hunt_ticks).unwrap_or(HUNT_RETRY_PERIOD);
         // Refresh the search deadline even when retaining a live contact.
         // The next mission interval is drawn only after the approach visit.
         self.agents[ui].scan.schedule(self.tick, self.targeting_delay, &mut self.scenario_rng);
@@ -254,13 +270,17 @@ impl Battle {
             let previous = held.and(self.agents[ui].firing_goal);
             self.agents[ui].order = Order::Attack { target };
             self.agents[ui].retaliate = false;
-            self.ensure_occupancy();
-            self.agents[ui].firing_goal = self.hunt_approach(ui, ti, previous, reset);
+            // Flight owns its approach throughout climb and cruise. Only a
+            // surface vehicle reserves a firing cell during the mission visit.
+            if !flying {
+                self.ensure_occupancy();
+                self.agents[ui].firing_goal = self.hunt_approach(ui, ti, previous, self.approach_reset);
+            }
         } else {
             self.agents[ui].order = Order::Idle;
             self.agents[ui].firing_goal = None;
         }
-        let interval = rate.saturating_add(self.scenario_rng.range(0..=2)).max(1);
+        let interval = self.next_mission_interval(rate);
         self.agents[ui].scan.visit = self.tick.saturating_add(interval);
     }
 

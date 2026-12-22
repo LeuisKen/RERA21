@@ -320,7 +320,7 @@ impl Battle {
                 if before > 0 {
                     self.push_combat_wound(target.id, firer_id, self.units[ai].side, before);
                     self.abilities_on_damage(ti);
-                    self.push_campaign_health_change(target.id, ti, before, 0, true);
+                    self.observe_hit(ti, before, 0, firer_id);
                     self.record_campaign_event(super::super::CampaignEvent::Destroyed {
                         id: target.id,
                         attacker: firer_id,

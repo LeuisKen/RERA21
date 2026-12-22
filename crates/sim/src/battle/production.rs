@@ -300,6 +300,20 @@ impl Battle {
         }
     }
 
+    /// A trainee walks off its producer, so allied foot traffic may share
+    /// the landing cell. The door itself still requires exclusive admission.
+    pub fn barracks_step_open(&mut self, x: i32, y: i32, mode: u8, side: u8) -> bool {
+        let Some(cell) = self.cell_index(x, y) else { return false };
+        if mode == super::MOBILITY_FLY || mode > super::MOBILITY_AMPHIBIOUS
+            || !self.cell_playable(x, y) || !self.terrain_passable(x, y, mode)
+        {
+            return false;
+        }
+        self.ensure_occupancy();
+        // No occupant or reservation belongs to this pending recruit.
+        self.walk_cell_open(cell, false, 0, side)
+    }
+
     /// Place `unit` exactly at its `(x,y)` when open for `mode`. No spiral search.
     /// Same id / cap / bounds gates as [`Battle::reinforce_as`]; leaves reinforce defaults alone.
     pub fn reinforce_exact(&mut self, unit: Unit, mode: u8) -> bool {

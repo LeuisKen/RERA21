@@ -92,6 +92,11 @@ impl<'a> FrameLight<'a> {
     }
 
     /// The actor can leave the live unit list before its last airborne frame.
+    pub(crate) fn falling_vehicle(&self, cell: (i32, i32, u8), aircraft: bool) -> BodyLight {
+        let Some(s) = self.state else { return [4096; 3].into() };
+        self.sample_body(s, cell, if aircraft { s.extra_air } else { s.extra_vehicle }, 0)
+    }
+
     pub(crate) fn falling_infantry(&self, cell: (i32, i32, u8)) -> BodyLight {
         let Some(s) = self.state else { return [4096; 3].into() };
         self.sample_body(s, cell, s.extra_infantry, 0)
@@ -168,7 +173,7 @@ impl BodyLight {
         }
     }
 
-    pub(crate) fn curtain(&mut self, intensity: u16) {
+    pub(crate) fn modulate(&mut self, intensity: u16) {
         let scale = i32::from(intensity);
         let scaled = |v: i32| ((v * scale) >> 8).min(8192);
         self.sprite = self.sprite.map(|v| scaled(v as i32) as u32);

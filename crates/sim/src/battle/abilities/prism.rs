@@ -346,6 +346,7 @@ impl Battle {
                 style: 0,
                 anim: [0; 16],
                 effect: ShotEffect {
+                    report: Some((self.abilities.rows[i].type_key, self.agents[i].report_variant)),
                     laser: Some(support),
                     ..ShotEffect::default()
                 },

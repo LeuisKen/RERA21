@@ -15,6 +15,34 @@ use super::{
 };
 
 impl Battle {
+    pub fn support_location(&self, ui: usize) -> Option<(i32, i32)> {
+        let u = self.units.get(ui)?;
+        if u.hp <= 0 || u.in_parasite_limbo() || self.air_target(ui) {
+            return None;
+        }
+        let cell = if u.kind == super::KIND_BASE && let Some(rect) = self.footprint(u.id) {
+            (u.x + rect.w / 2, u.y + rect.h / 2)
+        } else {
+            (u.x, u.y)
+        };
+        Some(cell)
+    }
+
+    pub fn support_ground_distance_sq(&self, a: (i32, i32), b: (i32, i32)) -> i64 {
+        let level = |(x, y)| self.cell_index(x, y)
+            .and_then(|cell| self.ground_levels.get(cell)).copied().unwrap_or_default();
+        let dx = i64::from(a.0 - b.0) * 256;
+        let dy = i64::from(a.1 - b.1) * 256;
+        let dz = i64::from(level(a).abs_diff(level(b))) * i64::from(super::LEVEL_HEIGHT);
+        dx * dx + dy * dy + dz * dz
+    }
+
+    pub fn support_quarry(&self, side: u8, origin: (i32, i32)) -> Option<(i32, i32)> {
+        let id = self.nearest_hostile_living(side, origin.0, origin.1, None)?;
+        let u = &self.units[self.index_of(id)?];
+        Some((u.x, u.y))
+    }
+
     pub(super) fn can_mutate_infantry(&self, ui: usize) -> bool {
         let u = self.units[ui];
         if self.abilities.rows.get(ui).is_some_and(|row| row.not_human)
@@ -185,7 +213,7 @@ impl Battle {
         self.push_combat_wound(id, firer_id, seat, dealt);
         // Immediate cloak / disguise reveal (SW may fire outside projectile drain).
         self.abilities_on_wound(ui, dealt);
-        self.push_campaign_health_change(id, ui, before, after, true);
+        self.observe_hit(ui, before, after, firer_id);
         if before > 0 && after <= 0 {
             // Living→dead once; missing firer keeps attacker id 0 (source-free).
             self.record_combat_loss(id, firer_id, (firer_id != 0).then_some(seat));
@@ -314,7 +342,7 @@ impl Battle {
         let seat = self.wound_firer_side(firer_id);
         self.push_combat_wound(id, firer_id, seat, before);
         self.abilities_on_damage_id(id);
-        self.push_campaign_health_change(id, ui, before, 0, true);
+        self.observe_hit(ui, before, 0, firer_id);
         self.combat_fell(ui, 1);
         self.record_combat_loss(id, firer_id, (firer_id != 0).then_some(seat));
         let _ = self.abilities_note_kill(firer_id, id, false);

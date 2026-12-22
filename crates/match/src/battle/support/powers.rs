@@ -19,7 +19,7 @@ use crate::rules::Rules;
 /// Superweapon type discriminant aligned with baseline `SuperWeaponType`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
-pub(super) enum PowerKind {
+pub enum PowerKind {
     MultiMissile = 0,
     IronCurtain = 1,
     LightningStorm = 2,
@@ -497,7 +497,7 @@ pub(super) const CAPTURE_BAND_COUNTS: [usize; 11] =
     [1, 9, 21, 37, 61, 89, 121, 161, 205, 253, 309];
 
 /// Native cell-spread offsets (first 309 entries; band 10).
-const NATIVE_SPREAD: [(i32, i32); 309] = include_spread();
+pub(super) const NATIVE_SPREAD: [(i32, i32); 309] = include_spread();
 
 /// Reverse lookup avoids rescanning the entire roster for every cell.
 pub(super) fn capture_rank(dx: i32, dy: i32) -> usize {

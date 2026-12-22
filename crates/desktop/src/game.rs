@@ -1400,6 +1400,9 @@ impl Game {
                 &mut self.cam,
             )
         };
+        if self.hud.take_target_prompt() {
+            self.audio.eva("eva_selecttarget");
+        }
         if self.hud.active_tab != before_tab {
             self.audio.general("guitabsound");
         }
@@ -1606,7 +1609,28 @@ impl Game {
                     for cue in session.drain_sale_cues() {
                         self.audio.sale(cue, land, self.cam);
                     }
-                    self.audio.updates(&resp, self.state.as_ref(), session, land, self.cam);
+                    let observer = session.local_is_observer();
+                    for cue in session.drain_infiltration_cues() {
+                        self.audio.infiltration(cue, &mut self.hud, observer);
+                    }
+                    for cue in session.drain_garrison_cues() {
+                        self.audio.garrison(cue, &mut self.hud, observer, land, self.cam);
+                    }
+                    for (cue, source) in session.drain_deployment_cues() {
+                        self.audio.deployment(cue, source, land, self.cam);
+                    }
+                    for hit in session.drain_damage_cues() {
+                        self.audio.damage(hit, &mut self.hud, observer, land, self.cam);
+                    }
+                    self.audio.updates(&mut self.hud, &resp, self.state.as_ref(), session, land, self.cam);
+                    for cue in session.drain_power_cues() {
+                        if !observer {
+                            self.audio.power_notice(cue);
+                        }
+                    }
+                    for event in session.drain_deck_events() {
+                        self.audio.deck(event, &resp, land, self.cam);
+                    }
                     for cue in session.drain_bridge_repairs() {
                         let announce = self.hud.bridge_repair_alert(cue);
                         self.audio.bridge_repaired(cue.hut, announce, land, self.cam);
@@ -1625,6 +1649,11 @@ impl Game {
                     }
                     apply_support_outcome(&mut self.input.mode, true);
                 }
+                if stepping && !self.input.selected.is_empty() {
+                    for id in session.newly_deactivated() {
+                        self.input.deselect_actor(id);
+                    }
+                }
                 sync_selection_after_state(&mut self.input, &resp);
                 sync_support_mode_after_state(&mut self.input, &resp);
                 self.motion.note_doorway_births(session.drain_doorway_births());
@@ -1632,7 +1661,9 @@ impl Game {
                 // Fast-forward may replace state several times before draw — retain beams now.
                 if let (Some(art), Some(land)) = (self.art.as_mut(), self.land.as_ref()) {
                     if stepping {
-                        scene::accept_effects(art, &self.lib, land, &resp, self.state.as_ref(), session.round_batch());
+                        let batch = session.round_batch();
+                        self.audio.shots(self.state.as_ref(), &batch, land, self.cam);
+                        scene::accept_effects(art, &self.lib, land, &resp, self.state.as_ref(), batch);
                     } else {
                         scene::retain_combat_beams(art, land, &resp);
                     }
@@ -1646,15 +1677,18 @@ impl Game {
                         if let rera21_match::battle::CombatVisualKind::Power(phase) = event.kind {
                             self.hud.power_notice(phase, art);
                         }
-                        self.audio.loss(event, tid.as_deref(), land, self.cam);
+                        self.audio.loss(&mut self.hud, event, tid.as_deref(), loss.as_ref(), land, self.cam);
                         art.note_combat_effect(&self.lib, event, tid.as_deref(), loss.as_ref(), Some(land));
                     }
                     if stepping {
                         for effect in session.drain_fragment_effects() {
+                            self.audio.fragment_effect(&effect, land, self.cam);
                             art.note_fragment_effect(&self.lib, land, effect);
                         }
+                        self.audio.sync_wrecks(session, land, self.cam);
                         art.sync_fragments(|id| session.fragment_sample(id));
                         art.sync_impact_clocks(|id| session.impact_age(id));
+                        self.audio.sync_impact_sounds(|id| session.impact_age(id), land, self.cam);
                     }
                 }
                 if matches!(&resp, BattleResponse::State { winner: Some(_), .. }) {
@@ -1922,6 +1956,7 @@ impl Game {
             self.target_lines.draw(
                 c,
                 DrawView {
+                    art: self.art.as_ref(),
                     land,
                     cam,
                     poses,
@@ -3164,6 +3199,8 @@ mod tests {
                 impact_light: None,
                 animation_id: 0,
                 rotary_pair: None,
+                gunner_mode: None,
+                elite: false,
                 source_air_height: 0,
                 target_air_height: 0,
                 arc: None,
@@ -3190,6 +3227,8 @@ mod tests {
                 impact_light: None,
                 animation_id: 0,
                 rotary_pair: None,
+                gunner_mode: None,
+                elite: false,
                 source_air_height: 0,
                 target_air_height: 0,
                 arc: None,

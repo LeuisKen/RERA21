@@ -20,6 +20,7 @@ mod losses;
 mod recruit;
 mod script_rng;
 mod scripts;
+pub(crate) use scripts::{Action as TeamAction, read_script_actions};
 mod world;
 
 pub(crate) use construction::{BaseNode, BasePlan, UnitProdJob};

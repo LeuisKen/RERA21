@@ -62,7 +62,9 @@ impl BattleSession {
         let battle = self.battle.as_mut().unwrap();
         if let Some(control) = sequence {
             let duration = REVERSE_VISIT.saturating_add(control.active_ticks());
-            if !battle.begin_buildup_for(id, duration) {
+            // Removal runs after the simulation visit. The site must stay
+            // unavailable through that visit, including its power and weapons.
+            if !battle.begin_buildup(id, duration) {
                 return BattleResponse::error("invalid_target");
             }
             let now = battle.tick_count();
@@ -123,7 +125,7 @@ impl BattleSession {
                     let pending = &mut self.sales[i];
                     pending.reverse_at = pending.reverse_at.saturating_add(1);
                     pending.finish_at = pending.finish_at.saturating_add(1);
-                    b.begin_buildup_for(id, pending.finish_at.saturating_sub(tick));
+                    b.begin_buildup(id, pending.finish_at.saturating_sub(tick));
                 }
                 i += 1;
                 continue;

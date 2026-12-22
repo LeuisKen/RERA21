@@ -325,14 +325,6 @@ pub(super) fn repair_latch_range(delay_factor: u32) -> (u32, u32) {
     (lo, hi.max(lo))
 }
 
-/// Deterministic strategy gap: 105 + (1..=7) from side+tick (same family as threat roll).
-pub(super) fn strategy_gap(side: u8, tick: u32) -> u32 {
-    let mut x = u32::from(side).wrapping_mul(33).wrapping_add(tick);
-    x ^= x >> 16;
-    x = x.wrapping_mul(33);
-    105 + 1 + (x % 7)
-}
-
 /// Repair step cost stand-in: max(1, trunc((cost / steps) × percent/100)).
 pub(super) fn repair_cost(strength: i32, repair_step: i32, cost: u32, repair_percent: u32) -> u32 {
     let steps = if repair_step > 0 {
@@ -371,6 +363,7 @@ pub(super) struct AiRuleKit {
     pub prefers_nearest: bool,
     pub fill_earliest: [i32; 3],
     pub defense_response: i32,
+    pub defense_delay: u32,
     pub credit_cutoff: u32,
     pub credit_reserve: u32,
     pub threat_per_occupant: i32,
@@ -389,6 +382,7 @@ impl Default for AiRuleKit {
             prefers_nearest: false,
             fill_earliest: DEFAULT_FILL_EARLIEST,
             defense_response: 3,
+            defense_delay: 225,
             credit_cutoff: DEFAULT_CREDIT_CUTOFF,
             credit_reserve: 1000,
             threat_per_occupant: 10,
@@ -462,6 +456,7 @@ impl AiRuleKit {
         self.prefers_nearest = ai.nearest_enemy.unwrap_or(fallback.prefers_nearest);
         self.credit_reserve = ai.credit_reserve.unwrap_or(fallback.credit_reserve);
         self.defense_response = ai.defense_response.unwrap_or(fallback.defense_response);
+        self.defense_delay = ai.defense_delay.unwrap_or(fallback.defense_delay);
         self.threat_per_occupant = ai.threat_per_occupant.unwrap_or(fallback.threat_per_occupant);
         self.iq_harvester = ai.iq_harvester.unwrap_or(fallback.iq_harvester);
         self.iq_repair_sell = ai.iq_repair_sell.unwrap_or(fallback.iq_repair_sell);

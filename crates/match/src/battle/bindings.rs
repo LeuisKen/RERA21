@@ -65,7 +65,7 @@ pub struct SessionBindings {
     /// Building id → (wall, insignificant); stamped at bind (no per-tick rules string lookup).
     building_marks: HashMap<u32, (bool, bool)>,
     /// Reused crate-grant drain buffer (Battle::tick already ran `tick_field`).
-    grant_scratch: Vec<CrateGrant>,
+    pub(super) grant_scratch: Vec<CrateGrant>,
     /// Reused gas-event drain (clears sim buffer; presentation optional).
     gas_scratch: Vec<GasParticleView>,
     /// ICBM crate sides pending Support gift (drained once per tick).
@@ -217,7 +217,7 @@ impl SessionBindings {
         if !self.live {
             return false;
         }
-        let Some(unit) = battle.units().iter().find(|u| u.id == id && u.hp > 0).copied() else {
+        let Some(unit) = super::unit_by_sorted_id(battle.units(), id).filter(|u| u.hp > 0).copied() else {
             self.building_marks.remove(&id);
             return false;
         };
@@ -321,13 +321,10 @@ impl SessionBindings {
         }
         let power_flipped = self.ctx.grid_powered != grid_powered;
         self.ctx.grid_powered = grid_powered;
-        // Player house detection / radar buildings follow the same grid bit.
-        let _ = battle.detection_set_power(0, grid_powered);
+        self.abilities.prepare_tick(battle, meta, rules, grid_powered);
         if power_flipped {
             battle.detection_refresh_power(0);
         }
-        self.abilities
-            .prepare_tick(battle, meta, rules, grid_powered);
     }
 
     /// After [`Battle::tick`]: drain field grants / gas once and capture ability
@@ -388,7 +385,7 @@ impl SessionBindings {
         // Grants were produced by the single `tick_field` inside Battle::tick.
         self.grant_scratch.clear();
         battle.field_drain_crate_grants(&mut self.grant_scratch);
-        for g in self.grant_scratch.drain(..) {
+        for &g in &self.grant_scratch {
             apply_crate_grant(sink, &mut self.icbm_pending, g);
         }
         // Clear gas pulses so the sim buffer cannot grow unbounded.
@@ -506,8 +503,8 @@ fn apply_crate_grant(sink: &mut FieldSink<'_>, icbm: &mut Vec<u8>, g: CrateGrant
                 icbm.push(g.side);
             }
         }
-        PowerupKind::Unit
-        | PowerupKind::Veteran
+        PowerupKind::Unit => {} // Placement follows the field drain, before frame collection.
+        PowerupKind::Veteran
         | PowerupKind::Cloak
         | PowerupKind::Invulnerability
         | PowerupKind::HealBase

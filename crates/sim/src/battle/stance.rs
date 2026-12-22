@@ -11,6 +11,45 @@ use super::{
     maneuvers::Maneuver,
 };
 
+/// A stance swap keeps its type. Conversion uses the outgoing type and
+/// position, including when a yard packs up into a mobile unit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeploymentChange {
+    Stance(bool),
+    Unfold,
+    Pack,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeploymentCue {
+    pub tick: u32,
+    pub id: u32,
+    pub side: u8,
+    pub x: i32,
+    pub y: i32,
+    pub source: u16,
+    pub change: DeploymentChange,
+}
+
+impl Battle {
+    pub(in crate::battle) fn record_deployment(&mut self, i: usize, change: DeploymentChange) {
+        let Some(source) = self.agents[i].catalog_index else { return };
+        let u = self.units[i];
+        self.deployment_cues.push(DeploymentCue {
+            tick: self.tick, id: u.id, side: u.side, x: u.x, y: u.y, source, change,
+        });
+    }
+
+    pub fn deployment_cues(&self) -> &[DeploymentCue] {
+        &self.deployment_cues
+    }
+
+    pub fn clear_deployment_cues(&mut self) {
+        self.deployment_cues.clear();
+        self.settled_deployments = 0;
+    }
+}
+
 /// Strongly typed infantry deploy / undeploy age for native render consumers.
 ///
 /// `elapsed` is whole sim ticks since the last successful stance swap (0 on that tick).
@@ -433,7 +472,9 @@ impl Battle {
         stance.switched_at = Some(tick);
         // Stance change cancels a committed burst; fire cooldown stays (caller / toggle).
         agent.burst = Default::default();
+        let deployed = stance.deployed;
         agent.stance = Some(stance);
+        self.record_deployment(i, DeploymentChange::Stance(deployed));
     }
 }
 

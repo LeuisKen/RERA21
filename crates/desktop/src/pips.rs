@@ -7,7 +7,7 @@ use rera21_assets::pal::Palette;
 use rera21_assets::shp::Shp;
 
 use crate::canvas::{Canvas, Image};
-use crate::library::Library;
+use crate::library::{Library, ProfileId};
 
 const WHITE: [u8; 4] = [255, 255, 255, 255];
 const PAD: i32 = 1;
@@ -21,8 +21,10 @@ pub struct Pips {
     border_size: (i32, i32),
     offsets: Vec<(String, i32)>,
     mobile: mobile::Mobile,
-    resource: Vec<Crop>,
-    building_sheet: Vec<Crop>,
+    resource: Vec<Option<Crop>>,
+    building_sheet: Vec<Option<Crop>>,
+    layout: PipLayout,
+    elite_flash_ticks: u32,
     infantry_brd: Option<Crop>,
     unit_green: Option<Crop>,
     unit_yellow: Option<Crop>,
@@ -53,6 +55,8 @@ impl Default for Pips {
             mobile: mobile::Mobile::default(),
             resource: Vec::new(),
             building_sheet: Vec::new(),
+            layout: PipLayout::for_profile(ProfileId::Ra2),
+            elite_flash_ticks: 0,
             infantry_brd: None,
             unit_green: None,
             unit_yellow: None,
@@ -99,14 +103,15 @@ impl Pips {
         };
 
         let brd = load_shp_crops(lib, "pipbrd.shp", &pal);
-        let vehicle_brd = brd.frames.first().cloned();
-        let infantry_brd = brd.frames.get(1).cloned();
+        let vehicle_brd = brd.frames.first().cloned().flatten();
+        let infantry_brd = brd.frames.get(1).cloned().flatten();
 
         let pips = load_shp_crops(lib, "pips.shp", &pal);
-        let (g, y, r) = unit_pip_indices(&pips);
-        let unit_green = pips.frames.get(g).cloned();
-        let unit_yellow = pips.frames.get(y).cloned();
-        let unit_red = pips.frames.get(r).cloned();
+        let layout = PipLayout::for_profile(lib.profile());
+        let [g, y, r] = layout.health;
+        let unit_green = pips.frames.get(g).cloned().flatten();
+        let unit_yellow = pips.frames.get(y).cloned().flatten();
+        let unit_red = pips.frames.get(r).cloned().flatten();
 
         Self {
             vehicle_brd,
@@ -118,15 +123,52 @@ impl Pips {
             unit_green,
             unit_yellow,
             unit_red,
-            bld_empty: pips.frames.first().cloned(),
-            bld_green: pips.frames.get(1).cloned(),
-            bld_yellow: pips.frames.get(2).cloned(),
-            bld_red: pips.frames.get(4).cloned(),
+            bld_empty: pips.frames.first().cloned().flatten(),
+            bld_green: pips.frames.get(1).cloned().flatten(),
+            bld_yellow: pips.frames.get(2).cloned().flatten(),
+            bld_red: pips.frames.get(4).cloned().flatten(),
             building_sheet: pips.frames,
+            layout,
+            elite_flash_ticks: rules.get("AudioVisual", "EliteFlashTimer")
+                .and_then(|v| v.trim().parse().ok()).unwrap_or(0),
             sheet_w: pips.sheet_w,
             sheet_h: pips.sheet_h,
             yellow,
             red,
+        }
+    }
+
+    pub(crate) fn highlight(&self, age: Option<u32>) -> u8 {
+        let remaining = age.map_or(0, |elapsed| self.elite_flash_ticks.saturating_sub(elapsed));
+        if remaining & 2 != 0 { 128 } else { 0 }
+    }
+
+    pub(crate) fn draw_rank(
+        &self, c: &mut Canvas, (x, y): (i32, i32), infantry: bool,
+        rank: u8,
+    ) {
+        if matches!(rank, 1 | 2)
+            && let Some(Some(frame)) = self.building_sheet.get(self.layout.ranks[usize::from(rank - 1)])
+        {
+            let center = if infantry { (x + 5, y + 2) } else { (x + 10, y + 6) };
+            blit_centered_crop(c, frame, center, self.sheet_w, self.sheet_h);
+        }
+    }
+
+    pub(crate) fn draw_repair(
+        &self, c: &mut Canvas, (x, y): (i32, i32), infantry: bool, organic: bool, dim: bool,
+    ) {
+        let slot = if organic { Some(self.layout.heal) } else { self.layout.repair };
+        if let Some(frame) = slot.and_then(|i| self.building_sheet.get(i)?.as_ref())
+        {
+            let (dx, dy) = if infantry { (15, -25) } else { (23, -22) };
+            let left = x + dx + frame.x - self.sheet_w / 2;
+            let top = y + dy + frame.y - self.sheet_h / 2;
+            if dim {
+                c.blit_faded(&frame.img, left, top, [4096u32; 3], 128);
+            } else {
+                c.blit(&frame.img, left, top);
+            }
         }
     }
 
@@ -455,17 +497,41 @@ fn draw_line(c: &mut Canvas, mut x0: i32, mut y0: i32, x1: i32, y1: i32, color: 
     }
 }
 
-fn unit_pip_indices(pips: &ShpCrops) -> (usize, usize, usize) {
-    // Yuri: frame 15 is a tall occupy pip (h≈13) → health colors at 16/17/18.
-    // RA2: health colors at 15/16/17.
-    let yuri = pips.frames.get(15).map(|f| f.img.h == 13).unwrap_or(false);
-    if yuri { (16, 17, 18) } else { (15, 16, 17) }
+/// Both sheets insert a purple passenger before the edition-specific symbols.
+#[derive(Clone, Copy, Debug)]
+struct PipLayout {
+    health: [usize; 3],
+    ranks: [usize; 2],
+    heal: usize,
+    repair: Option<usize>,
+    round: usize,
+}
+
+impl PipLayout {
+    const fn for_profile(profile: ProfileId) -> Self {
+        match profile {
+            ProfileId::Ra2 => Self {
+                health: [15, 16, 17],
+                ranks: [13, 14],
+                heal: 12,
+                repair: None,
+                round: 12,
+            },
+            ProfileId::Yuri => Self {
+                health: [16, 17, 18],
+                ranks: [14, 15],
+                heal: 13,
+                repair: Some(20),
+                round: 13,
+            },
+        }
+    }
 }
 
 struct ShpCrops {
     sheet_w: i32,
     sheet_h: i32,
-    frames: Vec<Crop>,
+    frames: Vec<Option<Crop>>,
 }
 
 fn load_shp_crops(lib: &Library, name: &str, pal: &Palette) -> ShpCrops {
@@ -490,13 +556,10 @@ fn load_shp_crops(lib: &Library, name: &str, pal: &Palette) -> ShpCrops {
             frames: Vec::new(),
         };
     };
-    let mut frames = Vec::with_capacity(shp.frame_count());
-    for i in 0..shp.frame_count() {
-        let Ok(fr) = shp.frame(i) else {
-            continue;
-        };
-        frames.push(frame_to_crop(&fr, pal));
-    }
+    // Preserve slot numbers even if a single image cannot be decoded.
+    let frames = (0..shp.frame_count())
+        .map(|i| shp.frame(i).ok().map(|fr| frame_to_crop(&fr, pal)))
+        .collect();
     ShpCrops {
         sheet_w: shp.width as i32,
         sheet_h: shp.height as i32,
@@ -950,7 +1013,39 @@ mod tests {
     }
 
     #[test]
-    fn yuri_frame15_height_13_selects_16_based_colors() {
+    #[ignore = "requires standard archives in RERA21_ASSETS"]
+    fn mounted_profile_badges_and_health() {
+        let root = std::path::PathBuf::from(std::env::var_os("RERA21_ASSETS").unwrap());
+        let load = |profile| {
+            let lib = Library::open(std::slice::from_ref(&root), profile).unwrap();
+            Pips::load(&lib, &Ini::default())
+        };
+        let classic = load("ra2");
+        let expanded = load("yuri");
+        let symbols = |p: &Pips| {
+            let sheet = &p.building_sheet;
+            let pl = p.layout;
+            let image = |s: &Option<Crop>| {
+                let img = &s.as_ref().unwrap().img;
+                assert!(img.pixels.chunks_exact(4).any(|p| p[3] != 0));
+                (img.w, img.h, img.pixels.clone())
+            };
+            [
+                image(&sheet[pl.ranks[0]]), image(&sheet[pl.ranks[1]]),
+                image(&sheet[pl.heal]), image(&p.resource[pl.round]),
+                image(&p.unit_green), image(&p.unit_yellow), image(&p.unit_red),
+            ]
+        };
+        let a = symbols(&classic);
+        assert_eq!(a, symbols(&expanded));
+        assert_ne!(a[0], a[1]);
+        assert_ne!(a[4], a[6]);
+        assert!(classic.layout.repair.is_none());
+        assert!(expanded.building_sheet[expanded.layout.repair.unwrap()].is_some());
+    }
+
+    #[test]
+    fn profile_uses_fixed_slots_even_with_resized_or_broken_art() {
         let root = temp_root("yuri");
         write_bytes(&root.join("palette.pal"), &solid_pal());
         let mut frames: Vec<(i16, i16, i16, i16, Vec<u8>)> = Vec::new();
@@ -958,8 +1053,8 @@ mod tests {
         for _ in 0..15 {
             frames.push((0, 0, 2, 2, pad.clone()));
         }
-        // frame 15: tall occupy pip → Yuri
-        frames.push((0, 0, 2, 13, vec![1u8; 2 * 13]));
+        // Custom elite symbol, deliberately not the stock dimensions.
+        frames.push((0, 0, 2, 10, vec![1u8; 2 * 10]));
         let g = vec![1u8; 4];
         let y = vec![2u8; 4];
         let r = vec![3u8; 4];
@@ -976,12 +1071,29 @@ mod tests {
             &root.join("pipbrd.shp"),
             &cropped_shp(36, 4, &[(0, 0, 36, 4, brd.as_slice())]),
         );
-        let lib = open_ra2(&root);
+        let mut sheet = cropped_shp(16, 16, &refs);
+        sheet[8 + 10 * 24 + 8] = 99; // unsupported compression in a passenger slot
+        write_bytes(&root.join("pips.shp"), &sheet);
+        let classic = Pips::load(&open_ra2(&root), &Ini::default());
+        assert_eq!(classic.unit_green.as_ref().unwrap().img.h, 10);
+        for name in ["langmd.mix", "ra2md.mix", "multimd.mix"] {
+            write_bytes(&root.join(name), &td_mix(&[("m.ini", b"1")]));
+        }
+        let lib = Library::open(std::slice::from_ref(&root), "yuri").unwrap();
         let pips = Pips::load(&lib, &Ini::default());
-        assert_eq!(pips.unit_green.as_ref().unwrap().img.h, 2);
-        // Ensure index 16 was chosen (not the tall frame 15)
-        assert_ne!(pips.unit_green.as_ref().unwrap().img.h, 13);
+        assert!(pips.building_sheet[10].is_none());
+        assert_eq!(pips.building_sheet[15].as_ref().unwrap().img.h, 10);
+        assert_eq!(&pips.unit_green.as_ref().unwrap().img.pixels[..4], &[0, 252, 0, 255]);
+        assert_eq!(&pips.unit_red.as_ref().unwrap().img.pixels[..4], &[252, 0, 0, 255]);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn elite_pulse_uses_the_remaining_scenario_clock_only() {
+        let pips = Pips { elite_flash_ticks: 6, ..Default::default() };
+        assert_eq!(pips.highlight(None), 0);
+        assert_eq!((0..8).map(|t| pips.highlight(Some(t))).collect::<Vec<_>>(),
+            [128, 0, 0, 128, 128, 0, 0, 0]);
     }
 
     #[test]

@@ -112,7 +112,7 @@ impl Battle {
     /// Player buildings with `special.powered` also require [`Control::powered`].
     /// Invalid index is false.
     pub(super) fn weapon_powered(&self, ui: usize) -> bool {
-        if ui >= self.units.len() || ui >= self.agents.len() {
+        if ui >= self.units.len() || ui >= self.agents.len() || self.offline_at(ui) {
             return false;
         }
         let u = self.units[ui];

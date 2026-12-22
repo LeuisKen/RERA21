@@ -13,7 +13,7 @@ const CELL: i32 = 256;
 pub(super) struct RotorTurn {
     offset: (i16, i16),
     delta: (i16, i16),
-    heading: JetHeading,
+    pub(super) heading: JetHeading,
     destination: (i32, i32),
 }
 
@@ -69,7 +69,7 @@ impl Battle {
             JetHeading::new(16_384)
         };
         let Some(spot) = self.hover_spot(x, y) else { return false };
-        let cruise = Self::scale_u16_q16(profile.speed, self.veteran_speed_q16(unit.id)).max(1);
+        let cruise = self.veteran_speed_at(ui).apply_u16(profile.speed).max(1);
         let a = &mut self.agents[ui];
         a.move_cooldown = 0;
         a.motion.stride = 0;
@@ -86,10 +86,34 @@ impl Battle {
         true
     }
 
+    /// Sustained hover uses the same flight path to approach a weapon target
+    /// and to move. The combat order stays live when the craft reaches range.
+    fn rotor_goal(&self, ui: usize, profile: JumpjetProfile) -> Option<(i32, i32)> {
+        match self.agents[ui].order {
+            Order::Move { x, y } => Some((x, y)),
+            Order::Attack { target } if profile.balloon_hover => {
+                let ti = self.index_of(target)?;
+                let (a, t) = (self.units[ui], self.units[ti]);
+                let distance = crate::battle::chebyshev(a.x, a.y, t.x, t.y);
+                if t.hp <= 0
+                    || (!self.combat_may_target(ui, ti) && !self.directed_fire(ui, ti))
+                    || !self.can_engage_target(ui, ti)
+                    || self.in_attack_range(ui, ti, distance)
+                    || self.below_weapon_minimum(ui, ti, distance)
+                {
+                    return None;
+                }
+                let (slot, _) = self.select_engage_weapon(ui, ti)?;
+                Some(self.drain_station(ui, ti, slot).unwrap_or((t.x, t.y)))
+            }
+            _ => None,
+        }
+    }
+
     pub(super) fn prepare_rotor_turn(&mut self, ui: usize, profile: JumpjetProfile) -> bool {
         let unit = self.units[ui];
         let a = &self.agents[ui];
-        let (Order::Move { x, y }, Some(body)) = (a.order, a.body) else {
+        let Some(body) = a.body else {
             self.agents[ui].motion.jet_leg.turn = None;
             return false;
         };
@@ -103,8 +127,15 @@ impl Battle {
             return false;
         }
         if a.motion.jet_leg.turn.is_some() {
-            return true;
+            if matches!(a.order, Order::Move { .. })
+                || (profile.balloon_hover && matches!(a.order, Order::Idle | Order::Attack { .. }))
+            {
+                return true;
+            }
+            self.agents[ui].motion.jet_leg.turn = None;
+            return false;
         }
+        let Some((x, y)) = self.rotor_goal(ui, profile) else { return false };
         if (body.turning && !profile.balloon_hover) || (x, y) == (unit.x, unit.y) {
             return false;
         }
@@ -124,6 +155,13 @@ impl Battle {
             return false;
         }
         let offset = self.jumpjet_samples(ui).map_or((0, 0), |s| s[0]);
+        // At lift-off the controller owns an eastward bearing independent
+        // of the parked hull. Retargeting in flight retains the live heading.
+        let heading = if profile.balloon_hover && a.motion.air_height == 0 {
+            JetHeading::new(DriveTurn::heading(270 * 32))
+        } else {
+            JetHeading::new(DriveTurn::heading(body.yaw32))
+        };
         let a = &mut self.agents[ui];
         let velocity = if a.move_cooldown == 0 {
             a.motion.pace
@@ -138,7 +176,7 @@ impl Battle {
             turn: Some(RotorTurn {
                 offset,
                 delta: (0, 0),
-                heading: JetHeading::new(DriveTurn::heading(body.yaw32)),
+                heading,
                 destination: (x, y),
             }),
             velocity,
@@ -149,8 +187,8 @@ impl Battle {
 
     fn rotor_approach(&self, ui: usize, profile: JumpjetProfile, distance: i32) -> FlightLeg {
         let mut leg = self.agents[ui].motion.jet_leg;
-        let speed = self.veteran_speed_q16(self.units[ui].id);
-        leg.cruise = Self::scale_u16_q16(profile.speed, speed).max(1);
+        let speed = self.veteran_speed_at(ui);
+        leg.cruise = speed.apply_u16(profile.speed).max(1);
         leg.remaining = u16::try_from(distance).unwrap_or(u16::MAX);
         leg.braking = true;
         leg
@@ -178,12 +216,22 @@ impl Battle {
         if a.motion.jet_leg.landing.is_some() {
             return true;
         }
-        let (Order::Move { x, y }, Some(_), Some(mut turn)) =
-            (a.order, a.body, a.motion.jet_leg.turn)
-        else {
+        let Some(mut turn) = a.motion.jet_leg.turn else { return false };
+        let profile = self.jet_profile(ui);
+        let Some((x, y)) = self.rotor_goal(ui, profile) else {
+            // Hold the physical offset. Snapping back to cell centre would
+            // move both the aim point of an incoming shot and the shadow.
+            if profile.balloon_hover && self.units[ui].kind != KIND_INFANTRY {
+                let motion = &mut self.agents[ui].motion;
+                turn.delta = (0, 0);
+                motion.jet_leg.turn = Some(turn);
+                motion.jet_leg.velocity = 0;
+                motion.pace = 0;
+                // Let the order processor retire a lost or converted target.
+                return self.agents[ui].order == Order::Idle;
+            }
             return false;
         };
-        let profile = self.jet_profile(ui);
         if profile.deploy_to_land && self.changing_deployment(ui) {
             return true;
         }
@@ -206,8 +254,12 @@ impl Battle {
         // The turn already in progress finishes its visit before the new
         // destination takes over. Translation still uses the current order.
         let (tx, ty) = core::mem::replace(&mut turn.destination, (x, y));
-        if height != profile.height && height.saturating_sub(profile.climb) <= profile.height / 4 {
+        let gate = if profile.balloon_hover { profile.height / 2 } else { profile.height / 4 };
+        if height != profile.height && height.saturating_sub(profile.climb) <= gate {
             self.agents[ui].motion.jet_leg.turn = Some(turn);
+            if profile.balloon_hover {
+                self.set_rolling_heading(ui, turn.heading.yaw());
+            }
             return true;
         }
         let (hx, hy) = (dx + (tx - x) * CELL, dy + (ty - y) * CELL);
@@ -226,6 +278,7 @@ impl Battle {
         }
         let mut leg = self.rotor_approach(ui, profile, distance);
         leg.brake_rotor(profile);
+        self.agents[ui].motion.jet_leg.cruise = leg.cruise;
         let speed = leg.velocity;
         // Slow down on tight reversals so the flight radius can shrink
         // inside the remaining distance instead of orbiting the target.
@@ -287,14 +340,17 @@ impl Battle {
             self.on_cell_entered(ui, (unit.x, unit.y), (nx, ny));
         }
         if arrived {
-            self.agents[ui].order = Order::Idle;
+            let moving = matches!(self.agents[ui].order, Order::Move { .. });
+            if moving {
+                self.agents[ui].order = Order::Idle;
+                self.clear_maneuver(ui);
+            }
             if unit.kind == KIND_INFANTRY {
                 self.agents[ui].motion.jet_leg.turn = None;
             } else {
                 self.agents[ui].motion.jet_leg = FlightLeg::default();
             }
             self.agents[ui].motion.pace = 0;
-            self.clear_maneuver(ui);
         } else {
             turn.offset = ((px - nx * CELL) as i16, (py - ny * CELL) as i16);
             turn.delta = (vx as i16, vy as i16);

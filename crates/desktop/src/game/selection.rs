@@ -58,7 +58,7 @@ impl Game {
                     && (0..BAR_Y0).contains(&(y - self.cam.1 + CAM_ORIGIN_Y))
             })
         };
-        let candidates = || eligible(units, cargo.as_deref());
+        let candidates = || eligible(units, cargo.as_deref()).filter(|u| !session.unit_offline(u.id));
         match cmd {
             Command::NextObject | Command::PreviousObject => {
                 let current = self.input.selected.first().copied();

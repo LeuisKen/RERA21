@@ -79,7 +79,7 @@ pub(super) fn shipyard_anchor(
     primary: &PrimaryState,
     rallies: Option<&super::RallyBook>,
 ) -> Option<(i32, i32, u32)> {
-    find_preferred_anchor(b, meta, rules, primary.get(P_SHIP), is_shipyard, |u, tid, _| {
+    find_preferred_anchor(b, meta, rules, SIDE_PLAYER, primary.get(P_SHIP), is_shipyard, |u, tid, _| {
         let (w, h) = live_foundation(b, u.id, Some(tid));
         b.shipyard_exit(u.x, u.y, w, h, rallies.and_then(|book| book.assigned(u.id)))
     })
@@ -100,6 +100,7 @@ pub(super) fn find_factory_anchor(
             b,
             meta,
             rules,
+            SIDE_PLAYER,
             primary.get(P_INFANTRY),
             |t| eq_id(&t.factory, FACTORY_INFANTRY),
             |u, _, _| Some((u.x, u.y)),
@@ -108,6 +109,7 @@ pub(super) fn find_factory_anchor(
             b,
             meta,
             rules,
+            SIDE_PLAYER,
             primary.get(P_AIR),
             is_aircraft_factory,
             |u, _, _| Some((u.x, u.y)),
@@ -117,6 +119,7 @@ pub(super) fn find_factory_anchor(
             b,
             meta,
             rules,
+            SIDE_PLAYER,
             primary.get(P_WAR),
             is_war_factory,
             |u, _, _| Some((u.x, u.y)),
@@ -125,6 +128,7 @@ pub(super) fn find_factory_anchor(
             b,
             meta,
             rules,
+            SIDE_PLAYER,
             primary.get(P_BUILDING),
             |t| eq_id(&t.factory, FACTORY_BUILDING),
             |u, _, _| Some((u.x, u.y)),
@@ -133,10 +137,11 @@ pub(super) fn find_factory_anchor(
     }
 }
 
-fn find_preferred_anchor(
+pub(super) fn find_preferred_anchor(
     b: &Battle,
     meta: &HashMap<u32, UnitMeta>,
     rules: &Rules,
+    side: u8,
     prefer: Option<u32>,
     ok: impl Fn(&Techno) -> bool,
     exit_at: impl Fn(&Unit, &str, &Techno) -> Option<(i32, i32)>,
@@ -144,7 +149,7 @@ fn find_preferred_anchor(
     let mut best: Option<(u32, i32, i32)> = None;
     let mut preferred: Option<(u32, i32, i32)> = None;
     for unit in b.units() {
-        if unit.side != SIDE_PLAYER || unit.hp <= 0 || unit.kind != KIND_BUILDING {
+        if unit.side != side || unit.hp <= 0 || unit.kind != KIND_BUILDING {
             continue;
         }
         let Some(tid) = meta.get(&unit.id).and_then(|m| m.type_id.as_deref()) else {
@@ -233,6 +238,7 @@ mod tests {
             marquee: Some(true),
             selectable_combatant: true,
             ignore_auto: false,
+            threat_posed: None,
             low_threat_structure: false,
             unsellable: false,
             c4_delay: None,
@@ -303,6 +309,7 @@ mod tests {
             marquee: Some(true),
             selectable_combatant: true,
             ignore_auto: false,
+            threat_posed: None,
             low_threat_structure: false,
             unsellable: false,
             c4_delay: None,

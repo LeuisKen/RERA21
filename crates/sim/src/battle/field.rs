@@ -344,7 +344,6 @@ impl Battle {
     /// Drop per-unit field rows when a unit leaves the battle.
     pub fn field_forget(&mut self, id: u32) {
         self.field.radiation.forget_unit(id);
-        self.field.crates.forget_unit(id);
         self.forget_burst_tail(id);
         self.airfield.forget(id);
     }

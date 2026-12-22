@@ -1,4 +1,6 @@
+mod speech;
 use super::catalog::{Bank, Bus, Catalog, Spec};
+use speech::Speech;
 use super::source::{Music, Pcm};
 use super::{Command, Origin, Play, Settings, TrackMode};
 use std::{
@@ -52,6 +54,14 @@ impl Random {
     }
 }
 
+/// Use an event-local audio draw. Voice or music playback on one client
+/// must not change the battle stream or another unit's feedback decision.
+pub(super) fn feedback_choice(actor: u32, tick: u32, count: usize) -> Option<usize> {
+    let key = (u64::from(tick) << 32) | u64::from(actor);
+    let mut rng = Random(key.wrapping_add(1));
+    (count != 0 && rng.index(100) < 30).then(|| rng.index(count))
+}
+
 struct Playing {
     play: Play,
     group: Vec<usize>,
@@ -96,7 +106,7 @@ pub(super) struct Mixer {
     bank: Bank,
     settings: Settings,
     active: Vec<Playing>,
-    speech: VecDeque<Play>,
+    speech: Speech,
     random: Random,
     music: Option<Music>,
     mode: TrackMode,
@@ -118,12 +128,12 @@ impl Mixer {
     ) -> Self {
         Self {
             rate,
+            speech: Speech::new(catalog.specs.len()),
             catalog,
             bank,
             settings,
             current,
             active: Vec::new(),
-            speech: VecDeque::new(),
             random: Random(37817220239),
             music: None,
             mode: TrackMode::Stop,
@@ -156,6 +166,7 @@ impl Mixer {
         i: usize,
         cycles: usize,
         ending: bool,
+        offset: usize,
     ) -> Option<Playing> {
         let index = group[i];
         let spec = &self.catalog.specs[play.id];
@@ -188,7 +199,7 @@ impl Mixer {
         } else {
             0
         };
-        let wait = (delay * u64::from(self.rate) / 1000) as usize;
+        let wait = offset + (delay * u64::from(self.rate) / 1000) as usize;
         if let Some(log) = &mut self.log {
             let _ = writeln!(
                 log,
@@ -218,25 +229,26 @@ impl Mixer {
             ending,
         })
     }
+    fn dispatch_speech(&mut self, frames: usize) -> bool {
+        while let Some((play, offset)) = self.speech.take(self.clock, frames) {
+            let group = Self::order(&mut self.random, &self.catalog.specs[play.id]);
+            if let Some(voice) = self.voice(play, group, 0, 0, false, offset) {
+                self.speech.started(play.id);
+                self.active.push(voice);
+                return true;
+            }
+        }
+        false
+    }
+
     fn start(&mut self, play: Play) {
         let spec = &self.catalog.specs[play.id];
         if spec.bus == Bus::Speech {
-            if let Some(current) = self
-                .active
-                .iter()
-                .find(|x| self.catalog.specs[x.play.id].bus == Bus::Speech)
-            {
-                if current.play.id == play.id || self.speech.iter().any(|x| x.id == play.id) {
-                    return;
-                }
-                let pos = self
-                    .speech
-                    .iter()
-                    .position(|p| self.catalog.specs[p.id].priority < spec.priority)
-                    .unwrap_or(self.speech.len());
-                self.speech.insert(pos, play);
-                return;
+            if self.speech.submit(play, spec.utterance, spec.priority, self.clock) {
+                self.active.retain(|v| self.catalog.specs[v.play.id].bus != Bus::Speech);
             }
+            self.dispatch_speech(1);
+            return;
         }
         // A new response can overlap an earlier, different command.
         // Do not restart a still-playing response to the same command.
@@ -267,7 +279,7 @@ impl Mixer {
             }
         }
         let group = Self::order(&mut self.random, spec);
-        if let Some(voice) = self.voice(play, group, 0, 0, false) {
+        if let Some(voice) = self.voice(play, group, 0, 0, false, 0) {
             self.active.push(voice);
         }
     }
@@ -294,7 +306,7 @@ impl Mixer {
                 return None;
             }
         }
-        self.voice(v.play, group, i, cycles, ending)
+        self.voice(v.play, group, i, cycles, ending, 0)
     }
     fn stop_origin(&mut self, origin: Origin) {
         let mut i = self.active.len();
@@ -304,11 +316,14 @@ impl Mixer {
                 continue;
             }
             let v = self.active.swap_remove(i);
+            if self.catalog.specs[v.play.id].bus == Bus::Speech {
+                self.speech.ended(self.clock, self.rate);
+            }
             let last = v.group.len() - 1;
             if !v.ending
                 && self.catalog.specs[v.play.id].decay
                 && last > v.current
-                && let Some(mut end) = self.voice(v.play, v.group, last, 0, true)
+                && let Some(mut end) = self.voice(v.play, v.group, last, 0, true, 0)
             {
                 end.wait = 0;
                 self.active.push(end);
@@ -436,7 +451,7 @@ impl Mixer {
             }
         }
         let mut i = 0;
-        while i < self.active.len() {
+        while i < self.active.len() || self.dispatch_speech(out.len()) {
             let mut n = 0;
             loop {
                 n += self.active[i].mix(&mut out[n..]);
@@ -445,23 +460,18 @@ impl Mixer {
                     break;
                 }
                 let v = self.active.swap_remove(i);
+                let speech = self.catalog.specs[v.play.id].bus == Bus::Speech;
                 if let Some(next) = self.next(v) {
                     self.active.push(next);
                     let j = self.active.len() - 1;
                     self.active.swap(i, j);
                 } else {
+                    if speech {
+                        self.speech.ended(self.clock + n as u64, self.rate);
+                    }
                     break;
                 }
             }
-        }
-        if !self.speech.is_empty()
-            && !self
-                .active
-                .iter()
-                .any(|v| self.catalog.specs[v.play.id].bus == Bus::Speech)
-            && let Some(next) = self.speech.pop_front()
-        {
-            self.start(next);
         }
         self.clock += out.len() as u64;
         for frame in out.iter_mut() {

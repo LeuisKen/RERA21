@@ -16,7 +16,8 @@ use super::{Battle, KIND_INFANTRY, KIND_TANK, MOBILITY_LAND};
 
 use super::projectiles::{WAVE_SCALE, mount_bearing, phase_wave};
 
-pub(in crate::battle) fn bearing(dx: i32, dy: i32) -> u16 {
+/// Clockwise full-turn word from a map delta, with north at zero.
+pub fn bearing(dx: i32, dy: i32) -> u16 {
     mount_bearing(-i64::from(dy), i64::from(dx)) as u16
 }
 
@@ -198,6 +199,34 @@ impl Battle {
         }
     }
 
+    /// True while the unit's locomotor is active. A path reservation alone
+    /// does not start the engine and a continuous flight has no cell stride.
+    pub fn locomotion_active(&self, id: u32) -> bool {
+        let Some(i) = self.index_of(id) else { return false };
+        let a = &self.agents[i];
+        if self.units[i].hp <= 0 {
+            return false;
+        }
+        if a.motion.jet != 0 {
+            return self.jumpjet_in_motion(i);
+        }
+        if a.mobility == super::MOBILITY_FLY && self.aircraft_airborne(id) {
+            return true;
+        }
+        (a.motion.kind == super::LocomotorKind::Drive as u8
+            && a.body.is_some_and(|body| body.turning))
+            || self.ground_motion_active(i)
+    }
+
+    fn ground_motion_active(&self, i: usize) -> bool {
+        let a = &self.agents[i];
+        if self.is_ship_drive(i) {
+            a.motion.sail.animation_active()
+        } else {
+            a.move_cooldown != 0 && a.motion.stride != 0
+        }
+    }
+
     /// Visit a ground worker once after locomotion. The visible pose belongs
     /// to the step just processed, before this visit advances the body clock.
     /// Turning counts as movement even when the hull stays on one spot.
@@ -209,12 +238,7 @@ impl Battle {
         {
             return None;
         }
-        let moving = agent.body.is_some_and(|body| body.turning)
-            || if self.is_ship_drive(i) {
-                agent.motion.sail.animation_active()
-            } else {
-                agent.move_cooldown != 0 && agent.motion.stride != 0
-            };
+        let moving = agent.body.is_some_and(|body| body.turning) || self.ground_motion_active(i);
         let step = self.tick.saturating_sub(1);
         let frame = agent.motion.rotor_frame;
         let rate = if moving { walk_rate.max(1) } else { idle_rate };
@@ -499,7 +523,7 @@ impl Battle {
             // Convert the type speed first. Rank and terrain act on the
             // resulting per-tick value, never on a rounded cell interval.
             let base = (raw_speed.min(100) * 256 / 100).min(255);
-            let veteran = Self::scale_u16_q16(base, self.veteran_speed_q16(self.units[ui].id));
+            let veteran = self.veteran_speed_at(ui).apply_u16(base);
             let pace = self.drive_track_pace(ui, veteran);
             let motion = &mut self.agents[ui].motion;
             // A successful admission spends the current tick immediately,
@@ -542,11 +566,7 @@ impl Battle {
             let mut speed = raw_speed;
             // Veteran FASTER multiplies tile speed (baseline MoveTrait).
             if speed > 0 {
-                let id = self.units[ui].id;
-                let sq = self.veteran_speed_q16(id);
-                if sq != super::abilities::Q16 {
-                    speed = Self::scale_u16_q16(speed, sq);
-                }
+                speed = self.veteran_speed_at(ui).apply_u16(speed);
             }
             if self.agents[ui].motion.panic {
                 speed = speed.saturating_mul(2);
@@ -608,11 +628,7 @@ impl Battle {
             None => 0,
         };
         if base > 0 {
-            let id = self.units[ui].id;
-            let sq = self.veteran_speed_q16(id);
-            if sq != super::abilities::Q16 {
-                base = Self::scale_u16_q16(base, sq);
-            }
+            base = self.veteran_speed_at(ui).apply_u16(base);
         }
         if self.agents[ui].motion.panic {
             base = base.saturating_mul(2);
@@ -916,13 +932,13 @@ mod tests {
             b.tick();
             assert_eq!(b.surface_position_at(0).0[0], 256);
             assert!(b.index_of(2).is_none());
-            assert_eq!(b.abilities.rows[0].veteran.xp, 19);
+            assert_eq!(b.abilities.rows[0].veteran.xp, 20);
             assert_eq!(b.deck_mark(1, false), 1);
             assert!(b.occ_covered.is_empty());
             assert_eq!(b.vehicle_pitch_mrad_at(0), 0);
             b.tick();
             assert_eq!(b.vehicle_pitch_mrad_at(0), -50);
-            assert_eq!(b.abilities.rows[0].veteran.xp, 19);
+            assert_eq!(b.abilities.rows[0].veteran.xp, 20);
         }
     }
 

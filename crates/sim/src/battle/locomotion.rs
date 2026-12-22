@@ -624,6 +624,10 @@ impl Battle {
             // Direct entries and reserved steps must agree on the physical slot.
             let _ = self.infantry_claim_at(id, to.0, to.1, self.unit_sub_cell(id));
         }
+        // A hover checks its departure cell before taking the reserved head.
+        // Wheeled and tracked locomotors check the newly occupied cell.
+        let cell = if self.agents[ui].motion.kind == LocomotorKind::Hover as u8 { from } else { to };
+        self.check_cell_power(ui, cell);
         // Drive/Hover carry-over leptons are owned by inertia commit — do not clear here.
     }
 
@@ -1000,8 +1004,11 @@ impl Battle {
             if ti == usize::MAX { break; }
             let victim = self.units[ti];
             self.units[ti].hp = 0;
-            self.push_campaign_health_change(victim.id, ti, victim.hp, 0, true);
+            self.observe_hit(ti, victim.hp, 0, attacker.id);
             self.combat_fell(ti, 0);
+            if victim.kind == KIND_INFANTRY {
+                self.emit_visual(ti, CombatVisualKind::Crushed);
+            }
             self.record_combat_loss(victim.id, attacker.id, Some(attacker.side));
             self.abilities_note_kill(attacker.id, victim.id, false);
             if victim.kind == KIND_TANK {
@@ -1372,7 +1379,7 @@ mod tests {
             assert!(b.index_of(2).is_none());
             assert_eq!(b.units()[0].x, 1);
             assert_eq!(b.veteran_level(1), Some(VeteranLevel::Veteran));
-            assert_eq!(b.abilities.rows[0].veteran.xp, 19);
+            assert_eq!(b.abilities.rows[0].veteran.xp, 20);
             assert_eq!(b.vehicle_pitch_mrad_at(0), 0);
             // The vehicle has arrived. The remaining motion is independent
             // of its move order and of how often it is drawn.
@@ -1429,6 +1436,13 @@ mod tests {
         let i = b.index_of(1).unwrap();
         b.on_cell_entered(i, (0, 0), (1, 0));
         assert_eq!(b.units().iter().find(|u| u.id == 2).unwrap().hp, 0);
+        let events = b.combat_visuals();
+        assert_eq!(events.len(), 1);
+        let event = events[0];
+        assert_eq!(event.kind, CombatVisualKind::Crushed);
+        assert_eq!((event.target, event.side, event.x, event.y), (2, SIDE_ENEMY, 1, 0));
+        b.on_cell_entered(i, (0, 0), (1, 0));
+        assert_eq!(b.combat_visuals().len(), 1);
         assert_eq!(b.agents[i].motion.rock, Default::default());
     }
 

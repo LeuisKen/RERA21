@@ -744,7 +744,7 @@ mod tests {
         b.configure_ground_hunt(21, 1, &[]);
         assert!(b.status_berserk_start(0, 600));
         b.tick = 2;
-        b.visit_ground_hunt(0);
+        b.visit_hunt(0);
         assert_eq!(b.agents[0].order, Order::Attack { target: 2 });
 
         b.tick = b.agents[0].scan.visit;

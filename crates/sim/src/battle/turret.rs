@@ -242,6 +242,7 @@ impl Battle {
                 });
             }
         }
+        self.agents[i].refresh_gunner_aim();
         true
     }
 

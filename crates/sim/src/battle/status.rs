@@ -11,7 +11,7 @@
 //!
 //! DoT / fuse HP drops settle wound + reveal once here, keep the firer seat
 //! (`wound_firer_side` / Ivan `owner`), and stage campaign health through
-//! [`Battle::push_campaign_health_change_pre_clear`] so
+//! [`Battle::observe_hit_pre_clear`] so
 //! [`Battle::advance_projectiles`] can clear prior wound rows without losing
 //! the readable health event.
 
@@ -1008,7 +1008,7 @@ impl Battle {
         if self.units[ti].hp > 1 {
             let before = self.units[ti].hp;
             self.units[ti].hp = 1;
-            self.push_campaign_health_change(id, ti, before, 1, true);
+            self.observe_hit(ti, before, 1, attacker);
         }
         let until = self.tick.saturating_add(u32::from(frames));
         match self.control.status.delay_kills.binary_search_by_key(&id, |e| e.id) {
@@ -1283,10 +1283,8 @@ impl Battle {
             }
             let mut dmg = i32::from(row.damage);
             // Veteran FIREPOWER scales parasite weapon damage (baseline VeteranTrait).
-            let fire_q16 = self.veteran_damage_q16(row.parasite);
-            if fire_q16 != super::super::abilities::Q16 && dmg > 0 {
-                dmg = ((i64::from(dmg).saturating_mul(fire_q16)) / super::super::abilities::Q16)
-                    as i32;
+            if dmg > 0 {
+                dmg = self.veteran_damage_at(pi).apply(dmg);
             }
             if row.culling {
                 let max_hp = self.unit_max_hp(hi).max(1);
@@ -1321,7 +1319,7 @@ impl Battle {
                     self.abilities_on_wound(hi, dealt);
                 }
                 // Pre-clear: tick_status runs before advance_projectiles wipe.
-                self.push_campaign_health_change_pre_clear(row.host, hi, before, after, true);
+                self.observe_hit_pre_clear(hi, before, after, row.parasite);
                 if before > 0 && after == 0 {
                     self.record_campaign_event(super::super::CampaignEvent::Destroyed {
                         id: row.host,
@@ -1494,7 +1492,7 @@ impl Battle {
                     let seat = self.wound_firer_side(attacker);
                     self.push_combat_wound(victim_id, attacker, seat, before);
                     self.abilities_on_damage(vi);
-                    self.push_campaign_health_change_pre_clear(victim_id, vi, before, 0, true);
+                    self.observe_hit_pre_clear(vi, before, 0, attacker);
                     self.record_campaign_event(super::super::CampaignEvent::Destroyed {
                         id: victim_id,
                         attacker,
@@ -1672,7 +1670,7 @@ impl Battle {
                 let seat = self.wound_firer_side(row.attacker);
                 self.push_combat_wound(row.id, row.attacker, seat, before);
                 self.abilities_on_damage(ti);
-                self.push_campaign_health_change_pre_clear(row.id, ti, before, 0, true);
+                self.observe_hit_pre_clear(ti, before, 0, row.attacker);
                 self.record_campaign_event(super::super::CampaignEvent::Destroyed {
                     id: row.id,
                     attacker: row.attacker,
@@ -1881,7 +1879,7 @@ impl Battle {
                     self.occ_clear_unit_cells(ti);
                     self.push_combat_wound(id, attacker, seat, before);
                     self.abilities_on_damage(ti);
-                    self.push_campaign_health_change_pre_clear(id, ti, before, 0, true);
+                    self.observe_hit_pre_clear(ti, before, 0, attacker);
                     self.record_campaign_event(super::super::CampaignEvent::Destroyed {
                         id,
                         attacker,
@@ -1898,7 +1896,7 @@ impl Battle {
             self.units[vi].hp = 0;
             let side = self.index_of(row.attacker).map_or(super::super::SIDE_NEUTRAL, |i| self.units[i].side);
             self.push_combat_wound(victim.id, row.attacker, side, victim.hp);
-            self.push_campaign_health_change_pre_clear(victim.id, vi, victim.hp, 0, true);
+            self.observe_hit_pre_clear(vi, victim.hp, 0, row.attacker);
             self.record_campaign_event(super::super::CampaignEvent::Destroyed {
                 id: victim.id, attacker: row.attacker,
             });
@@ -1933,7 +1931,7 @@ impl Battle {
                     self.push_combat_wound(row.id, row.attacker, seat, dealt);
                     self.abilities_on_wound(ui, dealt);
                 }
-                self.push_campaign_health_change_pre_clear(row.id, ui, before, after, true);
+                self.observe_hit_pre_clear(ui, before, after, row.attacker);
                 if before > 0 && after == 0 {
                     self.record_campaign_event(super::super::CampaignEvent::Destroyed {
                         id: row.id,

@@ -125,32 +125,7 @@ fn resolve(
     if weight_min > weight_max {
         return None;
     }
-    let mut slots = BTreeMap::new();
-    for (key, value) in lookup.get(task_force)? {
-        let Ok(slot) = key.trim().parse::<u32>() else {
-            continue;
-        };
-        let (count, name) = value.split_once(',')?;
-        let count = count.trim().parse::<i32>().ok()?;
-        if count <= 0 {
-            continue;
-        }
-        let Some(type_id) = reference(name) else {
-            continue;
-        };
-        slots.insert(
-            slot,
-            SkirmishMember {
-                slot,
-                count: count as u32,
-                type_id: type_id.to_owned(),
-                index: map_get_normalized(technos, type_id).map(|t| t.index),
-            },
-        );
-    }
-    if slots.is_empty() {
-        return None;
-    }
+    let members = task_members(lookup, technos, task_force)?;
     Some(SkirmishTeam {
         id: id.to_owned(),
         name: fields[0].to_owned(),
@@ -184,8 +159,42 @@ fn resolve(
         autocreate: team_flag("Autocreate"),
         script: team_value("Script").and_then(reference).map(str::to_owned),
         task_force: task_force.to_owned(),
-        members: slots.into_values().collect(),
+        members,
     })
+}
+
+pub(super) fn task_members(
+    lookup: &SectionIndex<'_>,
+    technos: &BTreeMap<String, Techno>,
+    task_force: &str,
+) -> Option<Vec<SkirmishMember>> {
+    let mut slots = BTreeMap::new();
+    for (key, value) in lookup.get(task_force)? {
+        let Ok(slot) = key.trim().parse::<u32>() else {
+            continue;
+        };
+        let (count, name) = value.split_once(',')?;
+        let count = count.trim().parse::<i32>().ok()?;
+        if count <= 0 {
+            continue;
+        }
+        let Some(type_id) = reference(name) else {
+            continue;
+        };
+        slots.insert(
+            slot,
+            SkirmishMember {
+                slot,
+                count: count as u32,
+                type_id: type_id.to_owned(),
+                index: map_get_normalized(technos, type_id).map(|t| t.index),
+            },
+        );
+    }
+    if slots.is_empty() {
+        return None;
+    }
+    Some(slots.into_values().collect())
 }
 
 #[cfg(test)]

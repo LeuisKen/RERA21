@@ -43,6 +43,21 @@ impl Battle {
         if !self.campaign || self.winner.is_some() || side == SIDE_NEUTRAL {
             return;
         }
+        self.issue_mission(side, ids, mission, Self::script_foe_side(side));
+    }
+
+    pub fn ai_team_assign(&mut self, side: u8, ids: &[u32], mission: i32, enemy: Option<u8>) {
+        if self.ai_team_active(side) {
+            let foe = enemy.filter(|&owner| self.is_combatant(owner) && !self.allied(side, owner));
+            self.issue_mission(side, ids, mission, foe);
+        }
+    }
+
+    pub fn ai_area_guard(&mut self, side: u8, id: u32) {
+        self.ai_team_assign(side, &[id], MISSION_AREA_GUARD, None);
+    }
+
+    fn issue_mission(&mut self, side: u8, ids: &[u32], mission: i32, foe: Option<u8>) {
         for &id in ids {
             let Some(i) = self.index_of(id) else {
                 continue;
@@ -54,7 +69,7 @@ impl Battle {
             if !matches!(self.agents[i].order, Order::Idle) {
                 continue;
             }
-            self.assign_mission_at(i, mission);
+            self.assign_mission_at(i, mission, foe);
         }
     }
 
@@ -526,7 +541,7 @@ impl Battle {
         self.script_facility_approach(side, unit, building)
     }
 
-    fn assign_mission_at(&mut self, ui: usize, mission: i32) {
+    fn assign_mission_at(&mut self, ui: usize, mission: i32, foe: Option<u8>) {
         match mission {
             MISSION_SLEEP | MISSION_WAIT | MISSION_STOP => {
                 self.agents[ui].order = Order::Idle;
@@ -536,7 +551,7 @@ impl Battle {
             MISSION_GUARD => {
                 self.agents[ui].maneuver = Maneuver::None;
                 self.agents[ui].retaliate = false;
-                if let Some(target) = self.script_local_foe(ui) {
+                if let Some(target) = self.script_local_foe(ui, foe) {
                     self.agents[ui].order = Order::Guard { target };
                 } else {
                     self.agents[ui].order = Order::Idle;
@@ -546,7 +561,7 @@ impl Battle {
                 self.agents[ui].maneuver = Maneuver::None;
                 self.agents[ui].retaliate = false;
                 // In-range acquire as Attack so brief chase is allowed; outer layer reassigns.
-                if let Some(target) = self.script_local_foe(ui) {
+                if let Some(target) = self.script_local_foe(ui, foe) {
                     self.agents[ui].order = Order::Attack { target };
                 } else {
                     self.agents[ui].order = Order::Idle;
@@ -555,7 +570,7 @@ impl Battle {
             MISSION_ATTACK | MISSION_HUNT | MISSION_AMBUSH | MISSION_ATTACK_MOVE => {
                 self.agents[ui].maneuver = Maneuver::None;
                 self.agents[ui].retaliate = false;
-                if let Some(target) = self.script_hunt_foe(ui) {
+                if let Some(target) = self.script_hunt_foe(ui, foe) {
                     self.agents[ui].order = Order::Attack { target };
                 } else {
                     self.agents[ui].order = Order::Idle;
@@ -576,11 +591,11 @@ impl Battle {
     }
 
     /// Nearest engageable foe already inside weapon range (uses targeting when available).
-    fn script_local_foe(&mut self, ui: usize) -> Option<u32> {
+    fn script_local_foe(&mut self, ui: usize, foe: Option<u8>) -> Option<u32> {
         if !self.has_weapon(ui) {
             return None;
         }
-        let foe = Self::script_foe_side(self.units[ui].side)?;
+        let foe = foe?;
         let target = self.nearest_living_in_weapon_range(ui, foe)?;
         let ti = self.index_of(target)?;
         if !self.can_engage_target(ui, ti) {
@@ -590,11 +605,11 @@ impl Battle {
     }
 
     /// Nearest engageable foe anywhere on the map (Hunt / Attack).
-    fn script_hunt_foe(&mut self, ui: usize) -> Option<u32> {
+    fn script_hunt_foe(&mut self, ui: usize, foe: Option<u8>) -> Option<u32> {
         if !self.has_weapon(ui) {
             return None;
         }
-        let foe = Self::script_foe_side(self.units[ui].side)?;
+        let foe = foe?;
         let ux = self.units[ui].x;
         let uy = self.units[ui].y;
         // Prefer an in-range quarry via the spatial index before a full nearest scan.

@@ -85,6 +85,27 @@ fn card_visible(card: &Card, tab: u8, queues: &[QueueView], current: Option<&Cur
             })
 }
 
+/// Compare the two type-sorted production catalogs, including inactive tabs.
+/// A queued product can retain its button when a prerequisite is lost.
+pub(crate) fn new_construction_options(
+    old: &[Card],
+    old_queues: &[QueueView],
+    old_head: Option<&Current>,
+    current: &[Card],
+) -> bool {
+    let mut prior = old.iter().peekable();
+    for card in current.iter().filter(|card| card.unlocked) {
+        while prior.next_if(|p| p.type_id < card.type_id).is_some() {}
+        let Some(prev) = prior.next_if(|p| p.type_id == card.type_id) else {
+            return true;
+        };
+        if !card_visible(prev, sidebar_tab(prev.tab), old_queues, old_head) {
+            return true;
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 /// One-shot strip from an empty owner (tests / callers without retained state).
 pub(super) fn collect_catalog_items<'a>(
@@ -671,6 +692,12 @@ pub(super) fn resolve_cameo_shp_name(
     rules_ini: &Ini,
     type_id: &str,
 ) -> Option<String> {
+    resolve_cameo_field(art_ini, rules_ini, type_id, "Cameo")
+}
+
+pub(super) fn resolve_cameo_field(
+    art_ini: &Ini, rules_ini: &Ini, type_id: &str, field: &str,
+) -> Option<String> {
     let id = normalize_type_id(type_id);
     if id.is_empty() {
         return None;
@@ -705,12 +732,12 @@ pub(super) fn resolve_cameo_shp_name(
     }
 
     let cameo = art_ini
-        .get(&image, "Cameo")
-        .or_else(|| alias.as_ref().and_then(|a| art_ini.get(a, "Cameo")))
-        .or_else(|| art_ini.get(&id, "Cameo"))
+        .get(&image, field)
+        .or_else(|| alias.as_ref().and_then(|a| art_ini.get(a, field)))
+        .or_else(|| art_ini.get(&id, field))
         .unwrap_or("")
         .trim();
-    if cameo.is_empty() || cameo.eq_ignore_ascii_case("none") || cameo.eq_ignore_ascii_case("null")
+    if cameo.is_empty() || cameo.eq_ignore_ascii_case("<none>") || cameo.eq_ignore_ascii_case("none") || cameo.eq_ignore_ascii_case("null")
     {
         return None;
     }
@@ -926,6 +953,24 @@ mod tests {
             "灰熊坦克\n$700"
         );
         assert!(!build_cameo_title(&cache["MTNK"].name, 700, true, false, "READY").contains("MTNK"));
+    }
+
+    #[test]
+    fn new_options_follow_insertion_across_tabs_and_ignore_busy_or_retained_cards() {
+        let prior = [card("A", TAB_VEHICLE, true), card("B", TAB_AIRCRAFT, false)];
+        let mut next = prior.clone();
+        next[0].enabled = !next[0].enabled;
+        assert!(!new_construction_options(&prior, &[], None, &next));
+        next[1].unlocked = true;
+        assert!(new_construction_options(&prior, &[], None, &next));
+        assert!(!new_construction_options(&next, &[], None, &prior));
+        let held = [QueueView {
+            tab: TAB_AIRCRAFT, head: head("B", 4, 20, false),
+            paused: true, items: vec!["B".into()],
+        }];
+        assert!(!new_construction_options(&prior, &held, None, &next));
+        assert!(new_construction_options(&prior, &[], None, &[card("C", TAB_VEHICLE, true)]));
+        assert!(!new_construction_options(&next, &[], None, &next));
     }
 
     #[test]
@@ -1154,6 +1199,15 @@ mod tests {
         csf.insert("txt_hold".into(), String::new());
         assert_eq!(cameo_status_word(Some(&csf), "TXT_READY", "READY"), "就绪");
         assert_eq!(cameo_status_word(Some(&csf), "TXT_HOLD", "HOLD"), "HOLD");
+    }
+
+    #[test]
+    fn alternate_cameo_uses_the_redirected_art_and_never_guesses_an_upgrade() {
+        let art = Ini::parse(b"[Body]\nCameo=common\nAltCameo=trained.SHP\n[Basic]\nCameo=unit\n").unwrap();
+        let rules = Ini::parse(b"[Mover]\nImage=Body\n").unwrap();
+        assert_eq!(resolve_cameo_field(&art, &rules, "Mover", "AltCameo").as_deref(), Some("trained.shp"));
+        assert_eq!(resolve_cameo_shp_name(&art, &rules, "Mover").as_deref(), Some("common.shp"));
+        assert_eq!(resolve_cameo_field(&art, &rules, "Basic", "AltCameo"), None);
     }
 
     #[test]

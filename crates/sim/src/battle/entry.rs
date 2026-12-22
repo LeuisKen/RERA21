@@ -303,6 +303,68 @@ impl Battle {
         self.tick_hospital_jobs();
     }
 
+    /// Reserve an appropriate building for a single squad member. The roster
+    /// supplies candidates, while ownership and free slots are checked live.
+    pub fn ai_team_enter(
+        &mut self,
+        side: u8,
+        id: u32,
+        kind: BuildingUse,
+        buildings: impl Iterator<Item = u32>,
+    ) -> bool {
+        if !self.ai_team_active(side)
+            || !matches!(kind, BuildingUse::TankBunker | BuildingUse::BioReactor
+                | BuildingUse::BattleBunker | BuildingUse::Grinder)
+        {
+            return false;
+        }
+        let Some(ui) = self.index_of(id) else { return false };
+        if self.units[ui].side != side || self.units[ui].hp <= 0 {
+            return false;
+        }
+        let from = self.object_center_256(ui);
+        let mut best = None;
+        for target in buildings {
+            let Some(ti) = self.index_of(target) else { continue };
+            if self.units[ti].side != side || !self.facility_structure_ok(ti, kind) {
+                continue;
+            }
+            if kind == BuildingUse::Grinder
+                && !self.agents[ti].quarters.as_ref().is_some_and(|q| q.grinding)
+            {
+                continue;
+            }
+            let to = self.object_center_256(ti);
+            let square = (0..3).fold(0u64, |sum, axis| {
+                sum.saturating_add(u64::from(from[axis].abs_diff(to[axis])).pow(2))
+            });
+            // Equal distances prefer the more recently activated facility.
+            let key = (super::range_square(square).isqrt(),
+                core::cmp::Reverse(self.sight_visit_order(ti)), core::cmp::Reverse(target));
+            if best.is_some_and(|prior| key >= prior) {
+                continue;
+            }
+            if kind == BuildingUse::BattleBunker {
+                if !self.script_garrison_ok(id, target) {
+                    continue;
+                }
+            } else if !self.can_request_entry(ui, ti, kind, true)
+                || self.facility_room(ti, kind)
+                    .is_some_and(|room| room < u32::from(self.entry_cost(ui, kind)))
+                || (kind == BuildingUse::TankBunker && !self.bunker_lane_open(ui, ti))
+            {
+                continue;
+            }
+            best = Some(key);
+        }
+        let Some((_, _, core::cmp::Reverse(target))) = best else { return false };
+        if kind == BuildingUse::BattleBunker {
+            self.commit_garrison_batch(&[id], target, false)
+        } else {
+            self.commit_enter_batch(&[id], target, kind, side, true)
+        }
+    }
+
     fn enter_admission(
         &self,
         ids: &[u32],
@@ -359,8 +421,8 @@ impl Battle {
         }
     }
 
-    fn can_request_entry(&self, ui: usize, ti: usize, kind: BuildingUse, player: bool) -> bool {
-        self.facility_unit_ok(ui, ti, kind, true) && (!player || kind != BuildingUse::Grinder
+    fn can_request_entry(&self, ui: usize, ti: usize, kind: BuildingUse, playable: bool) -> bool {
+        self.facility_unit_ok(ui, ti, kind, true) && (!playable || kind != BuildingUse::Grinder
             || (self.agents[ui].quarters.as_ref().is_some_and(|q| q.refund > 0)
                 && self.locomotor_of(self.units[ui].id) != super::LocomotorKind::Chrono))
     }
@@ -519,14 +581,21 @@ impl Battle {
         Some(self.facility_capacity(ti, kind).saturating_sub(n))
     }
 
+    fn bunker_lane_open(&self, ui: usize, ti: usize) -> bool {
+        let (x, y) = self.bunker_goal(ui, ti);
+        self.cell_index(x, y)
+            .is_some_and(|cell| self.vehicle_lane(ti, cell, self.units[ui].id))
+    }
+
     fn commit_enter_batch(
         &mut self,
         batch: &[u32],
         target: u32,
         kind: BuildingUse,
         side: u8,
-        player: bool,
+        playable: bool,
     ) -> bool {
+        let player = playable && side == SIDE_PLAYER;
         if matches!(kind, BuildingUse::Garrison | BuildingUse::BattleBunker) {
             return if player {
                 self.garrison(batch, target)
@@ -545,18 +614,13 @@ impl Battle {
             let Some(ti) = self.index_of(target) else {
                 return false;
             };
-            if kind == BuildingUse::TankBunker {
-                let (x,y) = self.bunker_goal(ui,ti);
-                if !self.cell_index(x,y).is_some_and(|c|self.vehicle_lane(ti,c,id)) {
-                    return false;
-                }
-            } else if kind == BuildingUse::Service {
-                if self.service_goal(ui, ti).is_none() {
-                    return false;
-                }
-            } else if !self.adjacent_to_capture_target(ui, ti)
-                && self.capture_approach_cell(ui, ti).is_none()
-            {
+            let open = match kind {
+                BuildingUse::TankBunker => self.bunker_lane_open(ui, ti),
+                BuildingUse::Service => self.service_goal(ui, ti).is_some(),
+                _ => self.adjacent_to_capture_target(ui, ti)
+                    || self.capture_approach_cell(ui, ti).is_some(),
+            };
+            if !open {
                 return false;
             }
         }
@@ -576,7 +640,7 @@ impl Battle {
             self.leave_stance(ui);
             self.clear_maneuver(ui);
             self.agents[ui].retaliate = false;
-            self.agents[ui].path_outside = !player;
+            self.agents[ui].path_outside = !playable;
             self.agents[ui].engineer_target = None;
             self.agents[ui].garrison_target = None;
 

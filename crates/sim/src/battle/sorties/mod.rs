@@ -283,7 +283,6 @@ impl Battle {
         }
 
         let mut killed = false;
-        let mut crash_ids = alloc::vec::Vec::new();
         for i in 0..self.units.len() {
             let home = self.agents[i].sortie_home;
             if home == 0 || self.units[i].hp <= 0 {
@@ -299,17 +298,12 @@ impl Battle {
             if !orphan || self.is_airlift(self.units[i].id) {
                 continue;
             }
-            if self.agents[i].naval.crashable {
-                crash_ids.push(self.units[i].id);
-            } else {
+            if !self.detach_sortie_wreck(i) {
                 self.agents[i].sortie_home = 0;
                 self.agents[i].order = Order::Idle;
                 self.units[i].hp = 0;
-                killed = true;
             }
-        }
-        for id in crash_ids {
-            let _ = self.begin_crash(id, 0);
+            killed = true;
         }
         if killed {
             self.cull_dead();

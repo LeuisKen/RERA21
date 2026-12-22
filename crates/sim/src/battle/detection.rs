@@ -1565,7 +1565,7 @@ impl Battle {
         })
     }
 
-    fn detector_powered(&self, ui: usize, needs_power: bool) -> bool {
+    pub(super) fn detector_powered(&self, ui: usize, needs_power: bool) -> bool {
         if !needs_power {
             return true;
         }

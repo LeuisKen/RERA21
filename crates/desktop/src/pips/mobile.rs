@@ -8,7 +8,6 @@ const YELLOW: usize = 2;
 const WHITE: usize = 3;
 const BLUE: usize = 5;
 const BINS: usize = 5;
-const ROUND: usize = 13;
 const VACANT: usize = 6;
 const PERSON_GREEN: usize = 7;
 
@@ -238,7 +237,7 @@ impl Pips {
     ) {
         for (seat, frame) in frames.enumerate() {
             let seat = seat as i32;
-            if let Some(pip) = self.building_sheet.get(frame) {
+            if frame < self.layout.heal && let Some(Some(pip)) = self.building_sheet.get(frame) {
                 let anchor = (left.0 + 6 + seat * 4, left.1 - 2 + seat * 2);
                 super::blit_centered_crop(canvas, pip, anchor, self.sheet_w, self.sheet_h);
             }
@@ -308,17 +307,13 @@ impl Pips {
         capacity: u16,
         wrap: u16,
     ) {
-        let (Some(empty), Some(border)) = (self.resource.first(), self.vehicle_brd.as_ref()) else {
+        let (Some(empty), Some(border)) = (self.resource.first().and_then(Option::as_ref), self.vehicle_brd.as_ref()) else {
             return;
         };
         // The bullet inset is two pixels higher than the square capacity row.
         let x = at.0 - border.img.w as i32 / 2 - empty.x;
         let y = at.1 + 4 - empty.y;
-        // Older sheets omit the purple passenger. The first bullet occupies
-        // that frame instead, followed by the same wrapped clip sequence.
-        let compact = self.resource.get(ROUND - 1)
-            .is_some_and(|crop| crop.img.w == empty.img.w && crop.img.h == 9);
-        let round = ROUND - usize::from(compact);
+        let round = self.layout.round;
         let rounds = loaded.min(capacity);
         let columns = if wrap == 0 { rounds } else { wrap };
         for col in 0..columns {
@@ -333,7 +328,7 @@ impl Pips {
                 let level = rounds.saturating_sub(col).div_ceil(wrap).min(capacity / wrap);
                 round + 1 + usize::from(level)
             };
-            if let Some(pip) = self.resource.get(frame) {
+            if let Some(Some(pip)) = self.resource.get(frame) {
                 canvas.blit(&pip.img, column + pip.x, y + pip.y);
             }
         }
@@ -346,13 +341,13 @@ impl Pips {
         slots: usize,
         filled: impl Iterator<Item = usize>,
     ) {
-        let (Some(empty), Some(border)) = (self.resource.first(), self.vehicle_brd.as_ref()) else {
+        let (Some(empty), Some(border)) = (self.resource.first().and_then(Option::as_ref), self.vehicle_brd.as_ref()) else {
             return;
         };
         let left = at.0 - border.img.w as i32 / 2;
         let row = filled.chain(std::iter::repeat(EMPTY)).take(slots);
         for (i, frame) in row.enumerate() {
-            if let Some(pip) = self.resource.get(frame) {
+            if frame < self.layout.round && let Some(Some(pip)) = self.resource.get(frame) {
                 let x = left + i as i32 * empty.img.w as i32 + pip.x - empty.x;
                 let y = at.1 + 6 + pip.y - empty.y;
                 canvas.blit(&pip.img, x, y);
@@ -388,7 +383,7 @@ mod tests {
         };
         let pips = Pips {
             vehicle_brd: Some(crop(36, 30)),
-            resource: vec![crop(4, 10), crop(4, 20)],
+            resource: vec![crop(4, 10), crop(4, 20)].into_iter().map(Some).collect(),
             ..Pips::default()
         };
         let mut c = Canvas::new();
@@ -422,7 +417,7 @@ mod tests {
         };
         let pips = Pips {
             vehicle_brd: Some(tile(0, 0, 36, 4, 30)),
-            resource: vec![tile(1, 4, 4, 4, 10), tile(0, 0, 6, 13, 20)],
+            resource: vec![tile(1, 4, 4, 4, 10), tile(0, 0, 6, 13, 20)].into_iter().map(Some).collect(),
             ..Pips::default()
         };
         let mut c = Canvas::new();
@@ -483,7 +478,7 @@ mod tests {
             sheet_h: 16,
             building_sheet: (0..=12u8).map(|index| {
                 let (w, h) = if index == 6 { (7, 14) } else { (6, 13) };
-                Crop { img: Image::new(w, h, [index, 0, 0, 255].repeat(w * h)), x: 5, y: 1 }
+                Some(Crop { img: Image::new(w, h, [index, 0, 0, 255].repeat(w * h)), x: 5, y: 1 })
             }).collect(),
             ..Pips::default()
         };
@@ -508,13 +503,16 @@ mod tests {
             x,
             y,
         };
-        let mut resource = vec![tile(1, 4, 4, 4, 10); ROUND];
-        for frame in ROUND..=16 {
+        use super::super::{PipLayout, ProfileId};
+        let layout = PipLayout::for_profile(ProfileId::Yuri);
+        let mut resource = vec![tile(1, 4, 4, 4, 10); layout.round];
+        for frame in layout.round..=16 {
             resource.push(tile(2, 2, 4, 9, frame as u8));
         }
         let mut pips = Pips {
             vehicle_brd: Some(tile(0, 0, 36, 4, 30)),
-            resource,
+            layout,
+            resource: resource.into_iter().map(Some).collect(),
             ..Pips::default()
         };
         let mut canvas = Canvas::new();
@@ -522,7 +520,8 @@ mod tests {
         pips.draw_ammo(&mut canvas, (60, 60), 1, 3, 0);
         pips.draw_ammo(&mut canvas, (60, 80), 0, 3, 0);
         pips.draw_ammo(&mut canvas, (60, 100), 4, 6, 3);
-        pips.resource.remove(ROUND - 1);
+        pips.resource.remove(layout.round - 1);
+        pips.layout = PipLayout::for_profile(ProfileId::Ra2);
         pips.draw_ammo(&mut canvas, (60, 120), 1, 3, 0);
         pips.draw_ammo(&mut canvas, (60, 140), 1, 6, 3);
         let red = |x: usize, y: usize| canvas.pixels[4 * (y * canvas.w + x)];

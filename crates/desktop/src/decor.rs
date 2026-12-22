@@ -205,6 +205,7 @@ pub struct Decor {
     pub(crate) cover: crate::art::Cover,
     items: Vec<DrawItem>,
     disguises: HashMap<String, TerrainSprite>,
+    crates: [Option<TerrainSprite>; 2],
     buckets: HashMap<(i32, i32), Vec<usize>>,
     frames: Vec<Image>,
     bridges: bridges::Sheets,
@@ -331,6 +332,24 @@ impl Decor {
                 });
             }
         }
+        let crate_rules = rules_for_placed_type(&rules, ini, "CrateRules");
+        let crates = ["CrateImg", "WaterCrateImg"].map(|key| {
+            let name = lighting::rules_get(&crate_rules, key)?.trim();
+            let fields = rules_for_placed_type(&rules, ini, name);
+            let art = resolve_object_art(&art_ini, name, Kind::Overlay, &fields);
+            let shp = resolve_shp(lib, &art, theater)?;
+            let palette = resolve_palette_name(theater, &unit_pal_name, &art, &fields, Kind::Overlay);
+            let pal = cached_palette(lib, &palette, &mut palettes)?;
+            let (body, shadow, start) = warm_item(
+                lib, &shp, 0, if art.has_shadow { -1 } else { 0 }, art.has_shadow,
+                &palette, pal, &mut shp_cache, &mut frame_index, &mut frames,
+            );
+            (body != usize::MAX).then_some(TerrainSprite {
+                body,
+                shadow: (start > 0 && shadow < frames.len()).then_some(shadow),
+                light: light_mode_for(&art, &fields, Kind::Overlay),
+            })
+        });
         let authored = land.map.overlays.iter().map(|overlay| (overlay, true));
         for (overlay, authored) in authored.chain(gaps.iter().map(|overlay| (overlay, false))) {
             let rx = overlay.rx;
@@ -680,6 +699,7 @@ impl Decor {
             cover,
             items,
             disguises,
+            crates,
             buckets,
             frames,
             bridges,
@@ -693,6 +713,25 @@ impl Decor {
             live_lamps: RefCell::new(LiveLamps::default()),
             alphas,
             alpha_recipes,
+        }
+    }
+
+    pub(crate) fn paint_crates(
+        &self, c: &mut Canvas, land: &Terrain, cam: (i32, i32), session: &BattleSession,
+        light: crate::lighting::FrameLight<'_>,
+    ) {
+        for row in session.live_crates() {
+            let Some(sprite) = &self.crates[usize::from(row.water)] else { continue };
+            let (x, y) = (i32::from(row.x), i32::from(row.y));
+            let (wx, wy) = land.world_lifted(x, y, 0);
+            let image = &self.frames[sprite.body];
+            let left = 556 + wx - cam.0 - image.w as i32 / 2;
+            let top = 480 + wy - cam.1 - image.h as i32 / 2;
+            if let Some(shadow) = sprite.shadow {
+                blit_shadow(c, &self.frames[shadow], left, top, None);
+            }
+            let gain = light.at(x, y, land.z_at(x, y), sprite.light, 0);
+            c.blit_faded(image, left, top, gain, 255);
         }
     }
 

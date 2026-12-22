@@ -73,7 +73,7 @@ const TERRAIN_NESTED_YURI: &[&str] = &[
 const RA2_BASE: &[&str] = &["language.mix", "ra2.mix", "multi.mix"];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ProfileId {
+pub(crate) enum ProfileId {
     Ra2,
     Yuri,
 }
@@ -435,6 +435,14 @@ impl Library {
     /// Art INI priority for this library's profile (RA2: classic first; Yuri: md first).
     pub fn art_ini_names(&self) -> &'static [&'static str] {
         self.profile.art_ini_names()
+    }
+
+    pub(crate) fn profile(&self) -> ProfileId {
+        self.profile
+    }
+
+    pub(crate) fn uses_building_drop_for_unfold(&self) -> bool {
+        self.profile == ProfileId::Ra2
     }
 
     /// Whether HUD radar cues use Yuri zero-based Action 55 indexing.

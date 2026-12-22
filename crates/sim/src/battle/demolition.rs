@@ -27,6 +27,15 @@ impl Battle {
         true
     }
 
+    /// An innate fuse may be configured per unit. An earned ability uses
+    /// the current scenario fuse without overwriting type data on promotion.
+    #[inline]
+    pub(super) fn demolition_delay(&self, ui: usize) -> Option<u32> {
+        self.agents[ui].c4_delay.or_else(|| {
+            self.abilities.rows.get(ui)?.c4.then_some(self.abilities.globals.c4_delay_ticks)
+        })
+    }
+
     /// Whether `id` currently holds a planted C4 charge (`setCharge` / `hasCharge`).
     /// `Some(_)` including `Some(0)` is armed — unlike Timer `activeTicks > 0` only.
     pub fn charged(&self, id: u32) -> bool {
@@ -107,7 +116,7 @@ impl Battle {
             return false;
         }
         if self.is_bridge_hut(ti) {
-            return self.agents[ui].c4_delay.is_some()
+            return self.demolition_delay(ui).is_some()
                 && self.agents[ti].can_c4
                 && !self.declared_ally(ui, ti)
                 && self.can_sabotage_span(t.x, t.y);
@@ -131,7 +140,7 @@ impl Battle {
         if !sides_ok && !neutral_ok {
             return false;
         }
-        if self.agents[ui].c4_delay.is_none() {
+        if self.demolition_delay(ui).is_none() {
             return false;
         }
         self.agents[ti].can_c4
@@ -145,7 +154,7 @@ impl Battle {
         u.side == SIDE_PLAYER
             && u.hp > 0
             && u.kind == KIND_INFANTRY
-            && self.agents[ui].c4_delay.is_some()
+            && self.demolition_delay(ui).is_some()
     }
 
     /// The first footprint landing plants the charge. The mission may
@@ -202,7 +211,7 @@ impl Battle {
             self.rearm_after_sabotage(ui);
         }
         let armed = self.agents[ti].charge_until.is_some();
-        let delay = self.agents[ui].c4_delay.unwrap_or(0);
+        let Some(delay) = self.demolition_delay(ui) else { return };
         if !armed && delay != 0 {
             let target = self.units[ti].id;
             // A foot landing counts as the first update of the fuse.
@@ -404,10 +413,8 @@ impl Battle {
             });
             if before > 0 {
                 if let Some(attacker_id) = attacker {
-                    self.record_campaign_event(super::CampaignEvent::Destroyed {
-                        id,
-                        attacker: attacker_id,
-                    });
+                    self.record_combat_loss(id, attacker_id, Some(owner));
+                    self.abilities_award_kill(attacker_id, id);
                 }
             }
         }
@@ -532,6 +539,42 @@ mod tests {
         assert!(b.configure_c4(2, None, true));
         b.attack(&[1], 2);
         b
+    }
+
+    #[test]
+    fn promoted_infantry_uses_scenario_fuse_and_receives_demolition_credit() {
+        use crate::battle::{UnitAbilityBind, VeteranLevel};
+        let mut b = walking_planter(27);
+        assert!(b.configure_c4(1, None, false));
+        let mut globals = *b.ability_globals();
+        globals.c4_delay_ticks = 27;
+        b.set_ability_globals(globals);
+        let infantry = UnitAbilityBind {
+            cost: 100, trainable: true, veteran_bits: super::super::AbilityBits::C4,
+            ..Default::default()
+        };
+        assert!(b.configure_abilities(1, infantry));
+        assert!(b.configure_abilities(2, UnitAbilityBind { cost: 300, ..Default::default() }));
+        assert!(!b.c4_pair(0, 1));
+        assert!(b.abilities_promote(1, 1));
+        assert!(b.configure_abilities(1, infantry));
+        assert!(b.c4_pair(0, 1));
+        b.attack(&[1], 2);
+        let mut planted = false;
+        for _ in 0..120 {
+            b.tick();
+            if b.charged(2) {
+                let target = b.index_of(2).unwrap();
+                if !planted {
+                    assert_eq!(b.agents[target].charge_until, Some(b.tick + 26));
+                    planted = true;
+                }
+            }
+            if b.index_of(2).is_none() { break; }
+        }
+        assert!(planted && b.index_of(2).is_none());
+        assert_eq!(b.veteran_level(1), Some(VeteranLevel::Elite));
+        assert_eq!(b.demolition_delay(0), Some(27));
     }
 
     #[test]

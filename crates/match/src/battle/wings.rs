@@ -14,13 +14,23 @@ use crate::rules::{Rules, WingRules};
 
 /// Re-issue `sortie_attack` toward the carrier target this often while outbound.
 const TARGET_REFRESH: u32 = 8;
+/// A deck transition is recorded only after the corresponding berth changes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DeckEvent {
+    Launch(u32),
+    Recovery(u32),
+}
+
 /// Per-session wing lifecycle. Caller runs this immediately after each `Battle::tick`.
 #[derive(Default)]
 pub(super) struct Wings {
     /// Living carriers keyed by host id (BTree for stable launch / scan order).
     carriers: BTreeMap<u32, Carrier>,
     strikes: BTreeMap<u32, Strike>,
-    /// Craft mid crash descent after host loss; meta cleared when they die.
+    /// Successful launches, in spawn order. Drained before the next sim step.
+    pub(super) launched: Vec<u32>,
+    pub(super) deck: Vec<DeckEvent>,
+    /// Explicit scripted removals can outlive the carrier.
     crashing: Vec<u32>,
     /// Test-only launch injection (combat `air_launches` remain the production path).
     #[cfg(test)]
@@ -149,7 +159,8 @@ impl Wings {
                     meta.remove(&id);
                     break;
                 }
-                battle.configure_craft(id, 1, 1, true);
+                battle.configure_craft(id, 1, 1, plane.naval.crashable);
+                self.launched.push(id);
                 planes.push(AttackRun { id, rounds, departing:false });
             }
             if !planes.is_empty() {
@@ -182,6 +193,7 @@ impl Wings {
         let has_launch = !battle.air_launches().is_empty() || !self.test_launches.is_empty();
         #[cfg(not(test))]
         let has_launch = !battle.air_launches().is_empty();
+        self.deck.clear();
         if !has_launch && self.carriers.is_empty() && self.crashing.is_empty() {
             return;
         }
@@ -205,7 +217,7 @@ impl Wings {
             if carrier.next_launch.is_some_and(|due| tick >= due) {
                 let target = carrier.target;
                 carrier.next_launch = None;
-                Self::dispatch(carrier, battle, rules, meta, next_id, AirLaunch { host, target }, tick);
+                Self::dispatch(carrier, &mut self.launched, &mut self.deck, battle, rules, meta, next_id, AirLaunch { host, target }, tick);
             }
         }
         self.drive_airborne(battle, meta, tick);
@@ -252,15 +264,13 @@ impl Wings {
         if self.crashing.is_empty() {
             return;
         }
-        let mut keep = Vec::new();
-        for id in self.crashing.drain(..) {
-            if unit_alive(battle, id) {
-                keep.push(id);
-            } else {
+        self.crashing.retain(|&id| {
+            let keep = unit_alive(battle, id);
+            if !keep {
                 meta.remove(&id);
             }
-        }
-        self.crashing = keep;
+            keep
+        });
     }
 
     fn reap_hosts(&mut self, battle: &mut Battle, meta: &mut HashMap<u32, UnitMeta>) {
@@ -282,7 +292,7 @@ impl Wings {
                     continue;
                 }
                 if battle.begin_crash(craft, 0) {
-                    self.crashing.push(craft);
+                    meta.remove(&craft);
                     continue;
                 }
                 dock.push(craft);
@@ -327,12 +337,14 @@ impl Wings {
         };
         carrier.target = launch.target;
         if carrier.next_launch.is_none() && (carrier.flight_level == 0 || carrier.air.is_empty()) {
-            Self::dispatch(carrier, battle, rules, meta, next_id, launch, tick);
+            Self::dispatch(carrier, &mut self.launched, &mut self.deck, battle, rules, meta, next_id, launch, tick);
         }
     }
 
     fn dispatch(
         carrier: &mut Carrier,
+        launched: &mut Vec<u32>,
+        deck: &mut Vec<DeckEvent>,
         battle: &mut Battle,
         rules: Option<&Rules>,
         meta: &mut HashMap<u32, UnitMeta>,
@@ -355,13 +367,14 @@ impl Wings {
         };
         let aircraft = &carrier.aircraft;
         let ammo_max = carrier.ammo_max;
-        carrier.flight_level = rules.and_then(|r| r.get(aircraft).map(|t| r.flight_level_of(t)))
-            .map_or(0, u32::from);
+        let Some((catalog, plane)) = rules.and_then(|r| r.get(aircraft).map(|t| (r, t))) else {
+            return;
+        };
+        carrier.flight_level = u32::from(catalog.flight_level_of(plane));
 
         // Low-turn aircraft projectiles strafe. One ammo buys a pass,
         // not a single depth charge. Guided anti-ship missiles fire once.
-        let pass_size = rules.and_then(|r| r.get(aircraft))
-            .and_then(|t| t.primary.as_ref())
+        let pass_size = plane.primary.as_ref()
             .map_or(1, |gun| if gun.ballistics.turn == 1 { 5 } else { 1 });
 
         // Commit the head only after a successful launch. Retrying a rejected
@@ -377,8 +390,7 @@ impl Wings {
                 break;
             }
             let pad_ammo = ammo.clamp(1, ammo_max);
-            // Crashable wingmen + sim ammo overlay (return / takeoff gates).
-            let _ = battle.configure_craft(craft, pad_ammo, ammo_max, true);
+            let _ = battle.configure_craft(craft, pad_ammo, ammo_max, plane.naval.crashable);
             // MissileSpawn craft: pause → tilt → optional raise before Attack.
             let staging = if let Some((pause, tilt, raise)) =
                 rules.and_then(|r| r.missile_staging_for(&aircraft))
@@ -403,6 +415,10 @@ impl Wings {
                 break;
             }
             carrier.hangar.pop_front();
+            launched.push(craft);
+            if !staging {
+                deck.push(DeckEvent::Launch(launch.host));
+            }
             carrier.air.push(Airborne {
                 craft,
                 ammo: pad_ammo,
@@ -556,6 +572,7 @@ impl Wings {
                             dock_ids.push(craft_id);
                             clear_meta.push(craft_id);
                             carrier.hangar.push_back(slot.ammo);
+                            self.deck.push(DeckEvent::Recovery(host));
                             continue;
                         }
                         // No remote docking or replacement of a living aircraft.
@@ -906,6 +923,7 @@ mod tests {
             battle.sortie_home(9).is_none(),
             "docked craft must leave sortie state"
         );
+        assert_eq!(wings.deck, [DeckEvent::Recovery(1)]);
         assert!(!meta.contains_key(&9), "dock must clear unit meta");
         assert_eq!(hangar_ammos(wings.carriers.get(&1).unwrap()), vec![0]);
         assert_eq!(wings.carriers.get(&1).unwrap().air.len(), 0);
@@ -1287,28 +1305,26 @@ mod tests {
             ));
         }
 
+        assert!(battle.configure_craft(9, 1, 1, true));
+        assert!(battle.set_air_height(9, 15));
         battle.scenario_destroy(&[1]);
         wings.tick(&mut battle, None, &mut meta, &mut next_id);
         assert!(
             !wings.carriers.contains_key(&1),
             "dead host must drop carrier record"
         );
-        assert!(
-            battle.is_crashing(9),
-            "orphan wingman must enter crash descent"
-        );
-        assert!(meta.contains_key(&9), "meta stays until crash finishes");
-        // Drain crash via sim tick (cull_sorties → tick_crashes).
-        for _ in 0..40 {
+        assert!(!unit_alive(&battle, 9));
+        assert!(!meta.contains_key(&9));
+        let floor = battle.wreck_poses().next().unwrap().floor;
+        for height in [15, 14, 12, 9, 5] {
+            let wreck = battle.wreck_poses().next().unwrap();
+            assert_eq!((wreck.id, wreck.position[2] - floor), (9, height));
             battle.tick();
             wings.tick(&mut battle, None, &mut meta, &mut next_id);
-            if battle.units().iter().all(|u| u.id != 9) {
-                break;
-            }
         }
-        assert!(battle.units().iter().all(|u| u.id != 9));
-        assert!(!meta.contains_key(&9));
-        let _ = next_id;
+        assert_eq!(battle.wreck_poses().count(), 0);
+        assert!(battle.combat_visuals().iter().any(|event| event.target == 9
+            && matches!(event.kind, rera21_sim::battle::CombatVisualKind::WreckImpact { .. })));
     }
 
     #[test]
@@ -1436,6 +1452,12 @@ mod tests {
 
         wings.tick(&mut battle, Some(&rules), &mut meta, &mut next_id);
 
+        assert!(wings.launched.iter().copied().eq(wings.carriers[&1].air.iter().map(|s| s.craft)));
+        assert_eq!(wings.deck.len(), wings.launched.len());
+        assert!(wings.deck.iter().all(|event| *event == DeckEvent::Launch(1)));
+        for &craft in &wings.launched {
+            assert_eq!(battle.craft_load(craft), Some((301, 301)));
+        }
         assert_eq!(
             wings.carriers[&1].air.len(), 21,
             "one launch must empty all ready pads"

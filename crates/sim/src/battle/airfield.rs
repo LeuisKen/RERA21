@@ -415,6 +415,34 @@ impl Battle {
         f.reload = None;
     }
 
+    fn berth_open(&self, spot: Berth, occupant: Option<usize>) -> bool {
+        let mark = self.layer_mark(spot.cell, MOBILITY_FLY);
+        if mark != 0 && Some(mark as usize - 1) != occupant {
+            return false;
+        }
+        let own = occupant.map(|i| self.units[i].id);
+        !self.airfield.aircraft.iter().any(|(&other, a)| {
+            Some(other) != own
+                && matches!(a.state.leg, Leg::Returning | Leg::Landing { .. })
+                && a.state.home == Some(spot)
+        })
+    }
+
+    /// Operational, unoccupied departures in producer id and authored slot order.
+    /// Inbound aircraft keep their reservation through touchdown.
+    pub fn open_airfield_slots(&self, side: u8) -> impl Iterator<Item = (u32, u16, u8, (i32, i32))> + '_ {
+        self.airfield.airports.iter().filter(move |&(&id, _)| {
+            self.index_of(id).is_some_and(|i| {
+                self.units[i].side == side && self.units[i].hp > 0 && !self.building_up(i)
+            })
+        }).flat_map(move |(&id, pad)| {
+            pad.slots.iter().filter_map(move |&spot| {
+                self.berth_open(spot, None)
+                    .then(|| (id, pad.kind, spot.slot, self.cell_xy(spot.cell)))
+            })
+        })
+    }
+
     fn available_berth(&self, i: usize, px: i32, py: i32, old: Option<Berth>) -> Option<Berth> {
         let unit = self.units[i];
         let profile = self.airfield.aircraft.get(&unit.id)?;
@@ -433,15 +461,7 @@ impl Battle {
                 continue;
             }
             for &spot in &pad.slots {
-                let mark = self.layer_mark(spot.cell, MOBILITY_FLY);
-                if mark != 0 && mark != i as u32 + 1 {
-                    continue;
-                }
-                if self.airfield.aircraft.iter().any(|(&other, a)| {
-                    other != unit.id
-                        && matches!(a.state.leg, Leg::Returning | Leg::Landing { .. })
-                        && a.state.home == Some(spot)
-                }) {
+                if !self.berth_open(spot, Some(i)) {
                     continue;
                 }
                 if old == Some(spot) {
@@ -958,6 +978,26 @@ mod tests {
     }
 
     #[test]
+    fn production_rejects_occupied_pads_and_respects_inbound_flights() {
+        let mut b = battle(6);
+        b.seed_scenario(166);
+        b.tick();
+        assert_eq!(b.open_airfield_slots(SIDE_PLAYER).count(), 0);
+        b.attack(&[2], 3);
+        let mut inbound = false;
+        for _ in 0..240 {
+            b.tick();
+            let state = &b.airfield.aircraft[&2].state;
+            if matches!(state.leg, Leg::Returning | Leg::Landing { .. }) && state.home.is_some() {
+                inbound = true;
+                assert_eq!(b.open_airfield_slots(SIDE_PLAYER).count(), 0);
+            }
+            assert_eq!(b.open_airfield_slots(SIDE_ENEMY).count(), 0);
+        }
+        assert!(inbound);
+    }
+
+    #[test]
     fn pad_fighter_waits_for_orders_then_returns_and_reloads_at_its_slot() {
         // Exercise both the alternate approach and an initially out-of-range
         // direct approach that has to retry before it can release.
@@ -1198,6 +1238,7 @@ mod tests {
         for _ in 0..260 {
             b.tick();
             assert!(b.aircraft_airborne(2));
+            assert!(b.locomotion_active(2));
             assert_eq!(b.aircraft_ammo(2), Some((0, 1)));
             assert!(b.shots().is_empty());
         }

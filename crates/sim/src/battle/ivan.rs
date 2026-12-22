@@ -282,7 +282,7 @@ impl Battle {
                 self.push_combat_wound(id, attacker, seat, dealt);
                 self.abilities_on_wound(vi, dealt);
             }
-            self.push_campaign_health_change_pre_clear(id, vi, before, after, true);
+            self.observe_hit_pre_clear(vi, before, after, attacker);
             if before > 0 && after == 0 {
                 self.combat_fell(vi, self.charge_death);
                 self.record_campaign_event(super::CampaignEvent::Destroyed { id, attacker });

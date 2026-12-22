@@ -198,6 +198,7 @@ impl BaseIndex {
 pub(super) struct HitPacket {
     pub victim_id: u32,
     pub victim_kind: u8,
+    pub firer_id: u32,
     pub firer_side: u8,
     pub damage: i32,
 }
@@ -293,7 +294,7 @@ impl FactionHits {
             cursor[i] = self.offsets[i];
         }
         // Pass 2: place in wound order so relative order inside a side is stable.
-        for &(victim_id, victim_side, victim_kind, _firer_id, firer_side, damage) in wounds {
+        for &(victim_id, victim_side, victim_kind, firer_id, firer_side, damage) in wounds {
             if damage <= 0 || !side_ok(victim_side) {
                 continue;
             }
@@ -303,6 +304,7 @@ impl FactionHits {
             self.packets[at] = HitPacket {
                 victim_id,
                 victim_kind,
+                firer_id,
                 firer_side,
                 damage,
             };
@@ -595,6 +597,7 @@ impl ThreatState {
         self.next_strategy_tick = tick;
     }
 
+    #[cfg(test)]
     pub(super) fn is_strategy_tick(&self, tick: u32) -> bool {
         self.last_strategy_tick == Some(tick)
     }
@@ -711,13 +714,7 @@ impl ThreatState {
         }
     }
 
-    /// Advance anger decay + strategy clock on the real battle tick.
-    ///
-    /// `level`: 1 easy / 2 medium / 3 hard (same row mapping as production quotas).
-    /// `roll_gap`: deterministic 1..=7 stand-in for house PRNG; caller supplies it
-    /// **only when the strategy gate is open** (preserve random consumption).
-    /// `bases`: optional shared index for nearest-enemy distances; falls back to
-    /// the seat-local [`Self::base_cell`] / live scan.
+    #[cfg(test)]
     pub(super) fn advance(
         &mut self,
         b: &Battle,
@@ -727,23 +724,23 @@ impl ThreatState {
         roll_gap: u32,
         has_base: bool,
     ) {
-        self.advance_with_bases(b, owner, level, tick, roll_gap, has_base, None);
+        if self.begin_strategy(b, owner, level, tick, has_base, None) {
+            self.schedule(tick, roll_gap);
+        }
     }
 
-    pub(super) fn advance_with_bases(
+    pub(super) fn begin_strategy(
         &mut self,
         b: &Battle,
         owner: u8,
         level: u8,
         tick: u32,
-        roll_gap: u32,
         has_base: bool,
         bases: Option<&BaseIndex>,
-    ) {
+    ) -> bool {
         self.age_anger(tick);
-
         if tick < self.next_strategy_tick {
-            return;
+            return false;
         }
         self.last_strategy_tick = Some(tick);
 
@@ -761,7 +758,10 @@ impl ThreatState {
             }
         }
         self.rescan_indexed(b, owner, bases);
+        true
+    }
 
+    pub(super) fn schedule(&mut self, tick: u32, roll_gap: u32) {
         let gap = 105u32.saturating_add(roll_gap.clamp(1, 7));
         self.next_strategy_tick = tick.saturating_add(gap);
     }
@@ -871,14 +871,6 @@ impl ThreatState {
     fn hate_delay(&self, level: u8) -> u32 {
         self.hate_delays[AiRuleKit::row(level)]
     }
-}
-
-/// Deterministic 1..=7 gap from side + strategy tick (PRNG stand-in).
-pub(super) fn strategy_roll(side: u8, tick: u32) -> u32 {
-    let mut x = u32::from(side).wrapping_mul(33).wrapping_add(tick);
-    x ^= x >> 16;
-    x = x.wrapping_mul(33);
-    1 + (x % 7)
 }
 
 /// Living construction yard, else lowest-id building, else lowest-id unit.
@@ -1121,7 +1113,7 @@ mod tests {
         let side1 = hits.for_side(1);
         assert_eq!(side1.len(), 3);
         assert_eq!(side1[0].victim_id, 10);
-        assert_eq!(side1[1].victim_id, 12);
+        assert_eq!((side1[1].victim_id, side1[1].firer_id), (12, 97));
         assert_eq!(side1[2].victim_id, 13);
         assert_eq!(hits.for_side(0).len(), 1);
         assert_eq!(hits.for_side(0)[0].victim_id, 11);

@@ -21,6 +21,25 @@ use super::{
     maneuvers::Maneuver,
 };
 
+/// First arrival or last departure. Preserve the owning house before a
+/// civilian building reverts and the position before an infantryman embarks.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GarrisonCue {
+    pub tick: u32,
+    pub building: u32,
+    pub side: u8,
+    pub entering: bool,
+    pub x: i32,
+    pub y: i32,
+}
+
+impl Battle {
+    pub fn drain_garrison_cues(&mut self) -> impl Iterator<Item = GarrisonCue> + '_ {
+        self.settled_garrisons = 0;
+        self.garrison_cues.drain(..)
+    }
+}
+
 /// Sentinel: shelter has not recorded a claim-side yet.
 const CLAIM_UNSET: u8 = 0xFF;
 
@@ -437,6 +456,7 @@ impl Battle {
             let was_empty = self.shelter_cargo_count(target) == 0;
             let prior_side = self.units[ti].side;
             // Real garrison embark (not Full preload) — Enter once per occupant.
+            let arriving = self.units[ui];
             self.embark_at(ui, 1, target, true);
             // Roster shrank at `ui`; re-resolve building by id.
             if let Some(bi) = self.index_of(target) {
@@ -447,6 +467,10 @@ impl Battle {
                         }
                     }
                     self.units[bi].side = occ_side;
+                    self.garrison_cues.push(GarrisonCue {
+                        tick: self.tick, building: target, side: occ_side, entering: true,
+                        x: arriving.x, y: arriving.y,
+                    });
                     // Permanent house flip only — same-owner first claim is silent.
                     if prior_side != occ_side {
                         self.record_campaign_event(super::CampaignEvent::OwnerChanged {
@@ -509,7 +533,7 @@ impl Battle {
         if ui >= self.units.len() {
             return;
         }
-        if !self.is_shelter_unit(ui) || self.units[ui].side != SIDE_PLAYER {
+        if !self.is_shelter_unit(ui) {
             return;
         }
         if !self.agents[ui]
@@ -562,7 +586,7 @@ impl Battle {
             let Order::Attack { target } = a.order else {
                 return None;
             };
-            (a.c4_delay.is_some() && self.is_walking_infantry(ui)
+            (self.demolition_delay(ui).is_some() && self.is_walking_infantry(ui)
                 && self.index_of(target).is_some_and(|ti| self.c4_pair(ui, ti)))
                 .then_some(target)
         })
@@ -864,7 +888,7 @@ impl Battle {
     }
 
     /// Commit approach / adjacent idle for a pre-validated batch (stable id order).
-    fn commit_garrison_batch(&mut self, batch: &[u32], target: u32, path_outside: bool) -> bool {
+    pub(super) fn commit_garrison_batch(&mut self, batch: &[u32], target: u32, path_outside: bool) -> bool {
         self.ensure_occupancy();
         for &id in batch {
             let Some(ui) = self.index_of(id) else {
@@ -1010,7 +1034,7 @@ impl Battle {
             return false;
         }
         let u = self.units[ui];
-        if !matches!(u.side, SIDE_PLAYER | SIDE_ENEMY | SIDE_ALLY) {
+        if !matches!(u.side, SIDE_PLAYER | SIDE_ENEMY | SIDE_ALLY) && !self.ai_team_active(u.side) {
             return false;
         }
         if u.hp <= 0 || u.kind != KIND_INFANTRY {
@@ -1279,6 +1303,12 @@ impl Battle {
         let new_side = if revert { SIDE_NEUTRAL } else { claim };
         let id = self.units[ti].id;
         let prior_side = self.units[ti].side;
+        if prior_side != SIDE_NEUTRAL && claim != CLAIM_UNSET {
+            self.garrison_cues.push(GarrisonCue {
+                tick: self.tick, building: id, side: prior_side, entering: false,
+                x: self.units[ti].x, y: self.units[ti].y,
+            });
+        }
         self.units[ti].side = new_side;
         // Last occupant left and house restored — permanent OwnerChanged only.
         if prior_side != new_side {
@@ -1594,6 +1624,27 @@ mod tests {
     }
 
     #[test]
+    fn several_occupants_generate_one_claim_and_one_departure() {
+        let mut b = open_battle(vec![
+            Unit { id: 1, side: SIDE_NEUTRAL, x: 4, y: 4, hp: 800, kind: KIND_BASE },
+            Unit { id: 2, side: SIDE_PLAYER, x: 3, y: 4, hp: 100, kind: KIND_INFANTRY },
+            Unit { id: 3, side: SIDE_PLAYER, x: 4, y: 3, hp: 100, kind: KIND_INFANTRY },
+        ]);
+        assert!(b.configure_quarters(1, quarters_building(3, true, 25)));
+        for id in [2, 3] {
+            assert!(b.configure_quarters(id, quarters_occupier(5, 15)));
+            assert!(b.garrison(&[id], 1));
+            b.tick_garrisons();
+        }
+        assert_eq!(b.shelter_cargo_count(1), 2);
+        assert!(b.evacuate(1));
+        drain_door_evac(&mut b, 1, 8);
+        let changes = b.drain_garrison_cues().map(|c| (c.side, c.entering)).collect::<Vec<_>>();
+        assert_eq!(changes, [(SIDE_PLAYER, true), (SIDE_PLAYER, false)]);
+        assert!(b.drain_garrison_cues().next().is_none());
+    }
+
+    #[test]
     fn evacuate_restores_neutral_when_space() {
         let mut b = open_battle(vec![
             Unit {
@@ -1617,12 +1668,18 @@ mod tests {
         assert!(b.configure_quarters(2, quarters_occupier(5, 10)));
         assert!(b.garrison(&[2], 1));
         b.tick_garrisons();
+        let first = b.drain_garrison_cues().collect::<Vec<_>>();
+        assert_eq!(first, [GarrisonCue { tick: 0, building: 1, side: SIDE_PLAYER, entering: true, x: 3, y: 4 }]);
         assert!(b.evacuate(1));
+        assert!(b.drain_garrison_cues().next().is_none());
         assert!(b.is_carried(2), "normal evacuate arms; exit on tick");
         drain_door_evac(&mut b, 1, 8);
         let bi = b.index_of(1).unwrap();
         assert_eq!(b.units[bi].side, SIDE_NEUTRAL);
         assert!(!b.is_carried(2));
+        let exit = b.drain_garrison_cues().collect::<Vec<_>>();
+        assert_eq!(exit, [GarrisonCue { tick: b.tick_count(), building: 1, side: SIDE_PLAYER, entering: false, x: 4, y: 4 }]);
+        assert!(b.drain_garrison_cues().next().is_none());
         assert_eq!(b.units[b.index_of(2).unwrap()].side, SIDE_PLAYER);
     }
 
@@ -3097,6 +3154,41 @@ mod tests {
         b.cull_dead();
         b.tick_garrisons();
         assert!(b.garrison_target_of(3).is_none());
+    }
+
+    #[test]
+    fn garrison_award_uses_the_current_fire_slot_and_announces_on_exit() {
+        use crate::battle::{AbilityPulse, UnitAbilityBind, VeteranLevel};
+        let mut b = open_battle(vec![
+            Unit { id: 1, side: SIDE_NEUTRAL, x: 4, y: 4, hp: 800, kind: KIND_BASE },
+            Unit { id: 2, side: SIDE_PLAYER, x: 3, y: 4, hp: 100, kind: KIND_INFANTRY },
+            Unit { id: 3, side: SIDE_PLAYER, x: 4, y: 3, hp: 100, kind: KIND_INFANTRY },
+            Unit { id: 4, side: SIDE_ENEMY, x: 7, y: 7, hp: 100, kind: KIND_TANK },
+        ]);
+        assert!(b.configure_quarters(1, quarters_building(3, true, 25)));
+        for (id, cost) in [(1, 500), (2, 100), (3, 100), (4, 300)] {
+            assert!(b.configure_abilities(id, UnitAbilityBind {
+                cost, trainable: false, ..Default::default()
+            }));
+        }
+        for id in [2, 3] {
+            assert!(b.configure_quarters(id, quarters_occupier(5, 10)));
+            assert!(b.garrison(&[id], 1));
+            b.tick_garrisons();
+            assert!(b.is_carried(id));
+        }
+        let shelter = b.index_of(1).unwrap();
+        b.rotate_garrison(shelter);
+        assert!(b.abilities_award_kill(1, 4));
+        assert_eq!(b.veteran_level(1), Some(VeteranLevel::None));
+        b.tick_abilities();
+        assert!(!b.ability_pulses().iter().any(|p| matches!(p, AbilityPulse::Promoted { .. })));
+        assert!(b.evacuate(1));
+        drain_door_evac(&mut b, 1, 8);
+        assert_eq!(b.veteran_level(2), Some(VeteranLevel::None));
+        assert_eq!(b.veteran_level(3), Some(VeteranLevel::Veteran));
+        b.tick_abilities();
+        assert!(b.ability_pulses().contains(&AbilityPulse::Promoted { id: 3, level: VeteranLevel::Veteran }));
     }
 
     #[test]

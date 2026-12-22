@@ -83,17 +83,8 @@ impl Fragment {
         }
         // A part thrown below a span can travel underneath it. Test the
         // live deck on each crossing, including after a bridge collapses.
-        let mut deck = false;
-        self.floor = if let Some(grid) = battle.terrain_grid() {
-            let Some(cell) = grid.get(x, y) else {
-                return true;
-            };
-            let (dx, dy) = (wx - x * 256, wy - y * 256);
-            deck = cell.has_bridge() && previous >= cell.surface_z(true, dx, dy);
-            cell.surface_z(deck, dx, dy)
-        } else {
-            0
-        };
+        let Some((floor, deck)) = battle.fall_surface(wx, wy, previous) else { return true };
+        self.floor = floor;
         let wet = !deck && battle.cell_is_water(x, y);
         if expired || self.flight.below(self.floor) {
             // Lossless rebounds without an expiry can cycle forever on a
@@ -150,6 +141,16 @@ impl Fragment {
 }
 
 impl Battle {
+    pub(in crate::battle) fn fall_surface(&self, wx: i32, wy: i32, previous: i32) -> Option<(i32, bool)> {
+        let (x, y) = ((wx + 128).div_euclid(256), (wy + 128).div_euclid(256));
+        if !self.in_bounds(x, y) { return None; }
+        let Some(grid) = self.terrain_grid() else { return Some((0, false)) };
+        let cell = grid.get(x, y)?;
+        let (dx, dy) = (wx - x * 256, wy - y * 256);
+        let deck = cell.has_bridge() && previous >= cell.surface_z(true, dx, dy);
+        Some((cell.surface_z(deck, dx, dy), deck))
+    }
+
     pub fn fragment_sample(&self, id: u64) -> Option<FragmentSample> {
         let rows = &self.projectiles.fragments;
         let index = rows.binary_search_by_key(&id, |row| row.id).ok()?;
@@ -258,15 +259,14 @@ impl Battle {
     }
 
     pub(in crate::battle) fn admit_combat_loss(&mut self, ui: usize) {
-        let Some(key) = self.abilities.rows.get(ui).map(|row| row.type_key) else {
-            return;
-        };
-        let Some(profile) = self.loss_profiles.get(&key) else {
-            return;
-        };
-        let target = self.units[ui].id;
-        let (mut origin, _) = self.surface_position_at(ui);
-        let structure = self.units[ui].kind == crate::battle::KIND_BASE;
+        let Some(row) = self.abilities.rows.get(ui) else { return };
+        self.admit_loss_at(row.type_key, self.units[ui], self.surface_position_at(ui).0);
+    }
+
+    pub(in crate::battle) fn admit_loss_at(&mut self, key: u16, unit: crate::battle::Unit, mut origin: [i32; 3]) {
+        let Some(profile) = self.loss_profiles.get(&key) else { return };
+        let target = unit.id;
+        let structure = unit.kind == crate::battle::KIND_BASE;
         let mut next = || self.scenario_rng.next_u32();
         let mut loss = if structure {
             profile.roll_pieces(&mut next)
@@ -285,7 +285,6 @@ impl Battle {
                 let burn = self.scenario_rng.range(0..=99) < 50;
                 // The foundation claims its cells and selects the variant
                 // before any of the per-cell blast positions are rolled.
-                let unit = self.units[ui];
                 if !self.unit_on_bridge(target) {
                     self.field_resolve_mark(unit.x, unit.y, burn, true, true);
                 }
@@ -323,7 +322,7 @@ impl Battle {
                 .get(index)
                 .copied()
                 .unwrap_or_default();
-            let id = self.launch_fragment(target, self.units[ui].side, origin, motion, material);
+            let id = self.launch_fragment(target, unit.side, origin, motion, material);
             if loss.first_piece_id == 0 {
                 loss.first_piece_id = id;
             }

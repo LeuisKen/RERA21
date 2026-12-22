@@ -1,7 +1,7 @@
 //! Observations used only when a house has an opportunity to form a team.
 
 use super::{Battle, Opponent, Rules, SIDE_NEUTRAL, StrategyShare, TriggerObs, UnitMeta};
-use super::{FACTORY_INFANTRY, FACTORY_UNIT, KIND_INFANTRY, KIND_VEHICLE};
+use super::{P_INFANTRY, P_WAR, P_SHIP, P_AIR, Techno, product_primary_slot};
 use super::{legal_produce_with, meets_prerequisites, techno_armed};
 use std::collections::HashMap;
 
@@ -56,7 +56,7 @@ impl Opponent {
     #[cfg(test)]
     pub(super) fn advance_triggers(
         &mut self,
-        b: &Battle,
+        b: &mut Battle,
         rules: &Rules,
         meta: &HashMap<u32, UnitMeta>,
     ) {
@@ -65,7 +65,7 @@ impl Opponent {
 
     pub(super) fn recruit(
         &mut self,
-        b: &Battle,
+        b: &mut Battle,
         rules: &Rules,
         meta: &HashMap<u32, UnitMeta>,
         share: &StrategyShare,
@@ -114,22 +114,46 @@ impl Opponent {
         if !self.triggers.due(tick) {
             return;
         }
-        let ratio_roll = {
-            let mut x = u32::from(self.side).wrapping_mul(53).wrapping_add(tick);
-            x ^= x >> 11;
-            1 + (x % 100)
+        let ratio_roll = self.triggers.ratio_roll(b);
+        let infantry = self.factory_count(rules, P_INFANTRY) != 0;
+        let land = self.factory_count(rules, P_WAR) != 0;
+        let water = self.factory_count(rules, P_SHIP) != 0;
+        let air = self.factory_count(rules, P_AIR) != 0;
+        self.air_slots.clear();
+        if air {
+            self.air_slots.extend(b.open_airfield_slots(self.side).map(|(_, kind, _, _)| kind));
+        }
+        let slots = &mut self.air_slots;
+        let mut available = |t: &Techno, count: u32, used: &mut usize| {
+            match product_primary_slot(rules, t) {
+                Some(P_INFANTRY) => infantry,
+                Some(P_WAR) => land,
+                Some(P_SHIP) => water,
+                Some(P_AIR) => {
+                    let allowed = rules.dock_allow_list(&t.id);
+                    for _ in 0..count {
+                        let Some(offset) = slots[*used..].iter().position(|k|
+                            allowed.is_none_or(|list| list.contains(k))) else {
+                            return false;
+                        };
+                        slots.swap(*used, *used + offset);
+                        *used += 1;
+                    }
+                    true
+                }
+                _ => false,
+            }
         };
-        let factory_inf = self.has_factory(rules, FACTORY_INFANTRY);
-        let factory_veh = self.has_factory(rules, FACTORY_UNIT);
         let counts = &mut self.observed_types;
         let mut counted = false;
         let choose = self.triggers.tick_observed(
+            b,
             tick,
             self.level,
             obs,
             enemy.is_some(),
             ratio_roll,
-            |idx, live, o| {
+            |idx, live, o, b| {
                 let team = &rules.skirmish_teams[idx];
                 if team.max > 0 && live >= team.max as usize
                     || team.tech_level > self.kit.max_tech
@@ -140,6 +164,7 @@ impl Opponent {
                 // Do not strand the production queue on an unavailable factory
                 // or an unbuildable member. Each row is checked as a whole.
                 let mut armed = false;
+                let mut used = 0;
                 for m in &team.members {
                     let Some(t) = m.index.and_then(|i| rules.get_by_index(i)) else {
                         return false;
@@ -148,16 +173,17 @@ impl Opponent {
                         || !legal_produce_with(&self.kit, t)
                         || !rules.faction_owns(self.faction, t)
                         || !rules.meets_stolen_tech(t, self.stolen_mask)
-                        || !meets_prerequisites(&self.owned, t)
-                        || !(match t.kind {
-                            KIND_INFANTRY => factory_inf,
-                            KIND_VEHICLE => factory_veh && !t.naval.naval && t.wing.is_none(),
-                            _ => false,
-                        })
+                        || !rules.available_to_country(t, self.country.as_deref())
+                        || !rules.ai_plan.as_ref().map_or_else(
+                            || meets_prerequisites(&self.owned, t),
+                            |plan| plan.prerequisites(t.index, false, |i| self.build_plan.count(i) != 0),
+                        )
+                        || !available(t, m.count, &mut used)
                     {
                         return false;
                     }
-                    armed |= !t.special.engineer && !t.no_passive && techno_armed(t);
+                    // Passive acquisition does not restrict an explicit script attack.
+                    armed |= !t.special.engineer && (techno_armed(t) || t.wing.is_some());
                 }
                 if !armed && !team.team_base_defense && !team.base_defense {
                     return false;
@@ -204,7 +230,20 @@ impl Opponent {
                 true
             },
         );
-        if choose.is_some() {
+        if let Some(pick) = choose {
+            let mut reserved = 0;
+            self.triggers.emit_needs(&mut |need| {
+                if let Some(t) = need.type_id().and_then(|name| rules.get(name)) {
+                    available(t, need.count as u32, &mut reserved);
+                }
+            });
+            self.triggers.request_support(pick.trigger_slot, tick, rules, self.country.as_deref(),
+                self.faction, self.level, self.kit.max_tech, |t, count| {
+                    rules.meets_stolen_tech(t, self.stolen_mask)
+                        && rules.ai_plan.as_ref().is_some_and(|plan|
+                            plan.prerequisites(t.index, false, |i| self.build_plan.count(i) != 0))
+                        && available(t, count, &mut reserved)
+                });
             self.refresh_recruit_needs();
         }
     }

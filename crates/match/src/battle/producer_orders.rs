@@ -67,6 +67,20 @@ impl BattleSession {
         self.factory.rally_of(id).map(|_| BuildingGround::Rally)
     }
 
+    /// Only explicit destinations of live local producers have a visible line.
+    /// Automatic exit cells continue to guide deliveries without a marker.
+    pub fn rally_destination(&self, id: u32) -> Option<(i32, i32, u8)> {
+        let (x, y) = self.factory.assigned_rally(id)?;
+        if self.building_ground(id) != Some(BuildingGround::Rally) {
+            return None;
+        }
+        let lift = self.battle.as_ref()?.terrain_grid()
+            .and_then(|grid| grid.get(x, y))
+            .filter(|cell| cell.has_bridge())
+            .map_or(0, |cell| cell.bridge_elev);
+        Some((x, y, lift))
+    }
+
     pub(super) fn apply_building_ground(&mut self, id: u32, x: i32, y: i32) {
         if !self.battle.as_ref().is_some_and(|b| b.cell_playable(x, y)) {
             return;

@@ -322,6 +322,27 @@ impl Battle {
         if !self.campaign || self.winner.is_some() {
             return false;
         }
+        self.scatter_team_member(side, id, &mut |_, count| pick(count))
+    }
+
+    /// Consume the simulation stream only for valid scattering members.
+    pub fn ai_team_scatter(&mut self, side: u8, ids: &[u32]) {
+        if !self.ai_team_active(side) {
+            return;
+        }
+        for &id in ids {
+            self.scatter_team_member(side, id, &mut |b, count| {
+                b.next_ai_choice(0..=count - 1)
+            });
+        }
+    }
+
+    fn scatter_team_member(
+        &mut self,
+        side: u8,
+        id: u32,
+        pick: &mut impl FnMut(&mut Battle, u32) -> u32,
+    ) -> bool {
         let Some(i) = self.index_of(id) else {
             return false;
         };
@@ -381,12 +402,12 @@ impl Battle {
     /// draw. Unplayable / off-map draws still consume a pick and never become
     /// destinations (path gate may be off for other script moves).
     fn script_scatter_pick_cell(
-        &self,
+        &mut self,
         ux: i32,
         uy: i32,
         mode: u8,
         self_id: u32,
-        pick: &mut impl FnMut(u32) -> u32,
+        pick: &mut impl FnMut(&mut Battle, u32) -> u32,
     ) -> Option<(i32, i32)> {
         // Fixed stack order: offset 0..8 row-major over [-1,+1]² (center = 4).
         let mut pool = [0u8, 1, 2, 3, 4, 5, 6, 7, 8];
@@ -399,14 +420,14 @@ impl Battle {
             let index = if len == 1 {
                 0
             } else {
-                let mut index = pick(len);
+                let mut index = pick(self, len);
                 while index >= len {
                     if empty_budget == 0 {
                         // Exhausted safe retries: stop drawing; keep best so far.
                         return selected;
                     }
                     empty_budget -= 1;
-                    index = pick(len);
+                    index = pick(self, len);
                 }
                 index
             };
@@ -526,8 +547,8 @@ impl Battle {
             return;
         }
         let hunting = self.timed_ground_hunter(ui);
-        if hunting {
-            self.visit_ground_hunt(ui);
+        if hunting || self.timed_jet_hunter(ui) {
+            self.visit_hunt(ui);
         } else if a.motion.parked_guard {
             self.poll_jumpjet_guard(ui);
         } else if a.ground_guard.is_some() {

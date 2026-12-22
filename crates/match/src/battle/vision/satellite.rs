@@ -21,13 +21,17 @@ struct Gap {
 }
 
 impl BattleSession {
+    pub fn satellite_online(&self) -> bool {
+        self.satellite.online
+    }
+
     /// Called before painting local sight. A unit in direct view can reveal
     /// terrain inside a gap, even when it masks the rest of the satellite feed.
     pub(in crate::battle) fn sync_satellite(&mut self) -> Option<Vec<(u64, usize)>> {
         if self.vision.is_none() || self.local_is_observer() {
             return None;
         }
-        self.sync_gap_power();
+        self.sync_foreign_grid(false);
         let (Some(battle), Some(world), Some(screen)) = (
             self.battle.as_ref(),
             self.vision.as_mut(),
@@ -47,20 +51,35 @@ impl BattleSession {
 
     /// Campaign houses need not have a factory controller. Only fold grids
     /// belonging to active foreign generators. Skip the roster on ordinary maps.
-    fn sync_gap_power(&mut self) {
+    pub(in crate::battle) fn sync_foreign_grid(&mut self, centers: bool) {
         let (Some(battle), Some(rules)) = (self.battle.as_mut(), self.rules.as_ref()) else {
             return;
         };
         let mut owners = [false; 256];
         let mut found = false;
-        for (ui, _) in battle.gap_sites() {
-            let side = battle.units()[ui].side;
+        let mut register = |side: u8| {
             if side != SIDE_PLAYER {
                 owners[usize::from(side)] = true;
                 found = true;
             }
+        };
+        if centers {
+            battle.power_source_sides().for_each(register);
+        } else {
+            for (ui, _) in battle.gap_sites() {
+                register(battle.units()[ui].side);
+            }
         }
         if !found {
+            return;
+        }
+        for opponent in &self.opponents {
+            let side = opponent.side();
+            if core::mem::take(&mut owners[usize::from(side)]) {
+                battle.detection_set_power(side, opponent.grid_online());
+            }
+        }
+        if !owners.contains(&true) {
             return;
         }
         let mut balance = [0i64; 256];

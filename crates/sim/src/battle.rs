@@ -16,6 +16,7 @@ mod grapple_tests;
 mod demolition;
 mod detection;
 mod diplomacy;
+pub use diplomacy::TeamDestination;
 mod drive;
 pub use drive::WakeSample;
 mod drive_stop;
@@ -48,6 +49,7 @@ mod lift;
 mod maneuvers;
 mod mining;
 mod motion;
+pub use motion::bearing as map_bearing;
 mod jumpjet;
 
 /// Height in leptons at which a climbing airframe becomes an air target.
@@ -83,7 +85,7 @@ pub use abilities::{
     AbilityBits, AbilityGlobals, ThreatGlobals, AbilityPulse, CloakState, CrewTables, DelayedSpawn, DetectProfile,
     DisguiseKind, DisguiseState, HealthBand, MutationJob, OverpowerState, PowerCenter,
     PoweredUnitState, Q16, RepairGlobals, RepairStatus, SurvivorPlan, UnitAbilityBind, VeteranLevel,
-    VeteranRules, VeteranState,
+    VeteranRate, VeteranRules, VeteranState,
 };
 pub use bindings::{LocoBind, SensorBind, StatusBind, UnitAssembly};
 pub use control::status::GrapplePose;
@@ -99,9 +101,11 @@ pub use field::{
     FieldCrate, FieldGlobals, FieldOverlay, FieldSmudge, GasEmitter, GasParticleView, GasProfile, GasSample, GroundEffect, LightingState, WallMaterial,
     PowerupKind, PowerupWeight, RadSite, RadiationRules, overlay_ids,
 };
-pub use garrison::Quarters;
+pub use garrison::{GarrisonCue, Quarters};
+pub use transport::GunnerMode;
 pub use gattling::{SpinProfile, SpinStage};
-pub use jumpjet::{InfantryFall, JumpjetProfile};
+pub use jumpjet::{InfantryFall, JumpjetProfile, WreckPose};
+pub use projectiles::CrashPayload;
 pub use airfield::{AirfieldSlot, AirliftStage, FixedWingProfile};
 pub use motion::loco::{
     ChronoRules, CrushProfile, CrushTarget, HoverRules, LocoStep, LocomotorKind, MoveZone,
@@ -112,9 +116,9 @@ pub use motion::loco::{
 pub use naval::NavalProfile;
 pub use sailing::ShipRules;
 pub use orders::{AllianceIntent, OrderBank, OrderEffect, resolve_order_kind};
-pub use projectiles::{Ballistics, RocketRules, FragmentSample, FragmentEffect, ImpactTiming, GunMount, InstantAim, MissileSample, RoundHold};
+pub use projectiles::{DamageCue, Ballistics, RocketRules, FragmentSample, FragmentEffect, ImpactTiming, GunMount, InstantAim, MissileSample, RoundHold};
 pub use sorties::AirLaunch;
-pub use stance::InfantryStance;
+pub use stance::{DeploymentChange, DeploymentCue, InfantryStance};
 
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
@@ -160,12 +164,26 @@ pub const TARGETS_ALL: u8 = 3;
 /// One-shot visuals preserve the position at which the event occurred.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CombatVisualKind {
+    /// Resolved pickup, after eligibility and award selection.
+    CratePickup(PowerupKind),
+    /// Announced when a live unit first observes its earned rank.
+    Promoted { elite: bool },
+    /// A hull made lethal contact without a weapon death sequence.
+    Crushed,
     InfantryDeath(u8),
     InfantryDeathClip { code: u8, animation: u64, position: [i32; 3], sequence: DeathSequence },
     /// The victim and the animation's future infantry can have different owners.
     InfantryMutation { owner: u8, animation: u64, position: [i32; 3] },
     AirborneInfantryDeath(InfantryFall),
     VehicleDeath,
+    ShipSinking,
+    /// A disabled craft still in flight. Its descent owns the impact tick.
+    CrashStarted,
+    CrashImpact,
+    /// The wreck outlives its selection, mission and roster entry.
+    AirLoss { type_key: u16 },
+    /// Touchdown after the combatant and its metadata have been retired.
+    WreckImpact { type_key: u16 },
     /// A projectile can eject fragments without destroying its target.
     ImpactDebris,
     BuildingDeath,
@@ -408,8 +426,14 @@ impl ShotContact {
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ShotEffect {
+    /// Firing type and lifetime sound variant. A secondary visual, such as
+    /// a reflected beam, has no independent weapon release.
+    pub report: Option<(u16, u16)>,
     /// Local clock handle for this contact animation. Zero means no timer.
     pub animation_id: u64,
+    pub elite: bool,
+    /// Zero-based passenger weapon selection, sampled on release.
+    pub gunner_mode: Option<u8>,
     /// Zero-based weapon pair and rank captured at release, not at draw time.
     pub rotary_pair: Option<(u8, bool)>,
     /// Per-tick lepton displacement before gravity, and gravity per tick.
@@ -537,6 +561,9 @@ struct Agent {
     area_slot: Option<u8>,
     area_pending: bool,
     report_variant: u16,
+    catalog_index: Option<u16>,
+    gunner: Option<transport::GunnerBind>,
+    rider: transport::RiderBind,
     ground_guard: Option<targeting::GroundGuard>,
     building_guard: Option<bindings::BuildingGuard>,
     /// Shared by stationary infantry and grounded jumpjet infantry on Guard.
@@ -664,6 +691,9 @@ fn idle_agent() -> Agent {
         house: None,
         scan: targeting::PassiveScan::new(0),
         report_variant: 0,
+        catalog_index: None,
+        gunner: None,
+        rider: transport::RiderBind::default(),
         ground_guard: None,
         building_guard: None,
         area_slot: None,
@@ -859,6 +889,12 @@ pub struct Battle {
     shot_buf: Vec<Shot>,
     // Presentation data only. Never consumed by targeting or random streams.
     combat_visuals: Vec<CombatVisual>,
+    wrecks: Vec<jumpjet::Wreck>,
+    crash_payloads: BTreeMap<u16, [Option<CrashPayload>; 2]>,
+    deployment_cues: Vec<DeploymentCue>,
+    settled_deployments: usize,
+    garrison_cues: Vec<GarrisonCue>,
+    settled_garrisons: usize,
     flash_start: Option<u32>,
     loss_profiles: BTreeMap<u16, crate::combat::debris::Profile>,
     losses: BTreeMap<u32, crate::combat::debris::Loss>,
@@ -991,6 +1027,12 @@ impl Battle {
             formation: Vec::new(),
             shot_buf: Vec::new(),
             combat_visuals: Vec::new(),
+            wrecks: Vec::new(),
+            crash_payloads: BTreeMap::new(),
+            deployment_cues: Vec::new(),
+            settled_deployments: 0,
+            garrison_cues: Vec::new(),
+            settled_garrisons: 0,
             flash_start: None,
             loss_profiles: BTreeMap::new(),
             losses: BTreeMap::new(),
@@ -1074,7 +1116,7 @@ impl Battle {
         self.voids = voids;
         self.voids.resize(cells, false);
         self.surfaces = true;
-        self.flow.invalidate();
+        self.invalidate_path_caches();
     }
 
     /// Set movement mode for a living unit. `mode`: 0 land, 1 water, 2 fly, 3 amphibious.
@@ -1222,7 +1264,12 @@ impl Battle {
     }
 
     /// Bind weapon / armor / movement overrides to a living unit. Does not change current HP.
-    pub fn configure(&mut self, id: u32, mut spec: UnitSpec) -> bool {
+    pub fn configure(&mut self, id: u32, spec: UnitSpec) -> bool {
+        self.configure_catalog_unit(id, None, spec)
+    }
+
+    /// Preserve the originating type across a committed form change.
+    pub fn configure_catalog_unit(&mut self, id: u32, index: Option<u16>, mut spec: UnitSpec) -> bool {
         let Some(i) = self.index_of(id) else {
             return false;
         };
@@ -1231,6 +1278,9 @@ impl Battle {
         }
         if spec.armor > 10 {
             spec.armor = 10;
+        }
+        if index.is_some() {
+            self.agents[i].catalog_index = index;
         }
         self.agents[i].spec = Some(spec);
         // Rebinding weapons drops prior ballistics until configure_ballistics.
@@ -1348,6 +1398,21 @@ impl Battle {
         usize::from(self.agents[self.index_of(id)?].report_variant).checked_rem(variants)
     }
 
+    /// Operational state of a living building. Powered weapons and working
+    /// effects share the grid, drain, scenario switch and charger gates.
+    pub fn building_operational(&self, id: u32, needs_engineer: bool) -> Option<bool> {
+        let i = self.index_of(id)?;
+        let unit = self.units[i];
+        if unit.kind != KIND_BASE || unit.hp <= 0 {
+            return None;
+        }
+        Some(
+            (!needs_engineer || unit.side != SIDE_NEUTRAL)
+                && !self.building_up(i)
+                && self.weapon_powered(i),
+        )
+    }
+
     pub fn units(&self) -> &[Unit] {
         &self.units
     }
@@ -1440,12 +1505,38 @@ impl Battle {
                 };
                 self.emit_surface_loss(ui, kind, position, deck);
             }
-            KIND_TANK if !matches!(self.agents[ui].mobility, MOBILITY_FLY | MOBILITY_WATER) => {
+            KIND_TANK => {
+                let agent = &self.agents[ui];
+                if agent.mobility == MOBILITY_FLY {
+                    if agent.naval.missile_spawn {
+                        return;
+                    }
+                    if agent.naval.crash_left != 0 {
+                        self.emit_visual(ui, CombatVisualKind::CrashImpact);
+                        return;
+                    }
+                    if agent.naval.crashable && agent.motion.air_height > 0 {
+                        self.release_wreck(ui, true);
+                        return;
+                    }
+                }
+                let (position, deck) = self.surface_position_at(ui);
+                if agent.naval.sinks_on_water && !deck && agent.warp_until <= self.tick {
+                    let [x, y, _] = position;
+                    let (x, y) = ((x + 128).div_euclid(256), (y + 128).div_euclid(256));
+                    let water = match self.terrain_grid().and_then(|grid| grid.get(x, y)) {
+                        Some(cell) => cell.land == crate::map::terrain::LandKind::Water,
+                        None => self.cell_is_water(x, y),
+                    };
+                    if water {
+                        self.emit_surface_loss(ui, CombatVisualKind::ShipSinking, position, false);
+                        return;
+                    }
+                }
                 // Resolve the whole loss before visibility filtering. Drawing the
                 // wreck, skipping a frame or observing another house cannot
                 // change the next combat roll.
                 self.admit_combat_loss(ui);
-                let (position, deck) = self.surface_position_at(ui);
                 self.emit_surface_loss(ui, CombatVisualKind::VehicleDeath, position, deck);
             }
             KIND_BASE => {
@@ -1819,6 +1910,10 @@ impl Battle {
                 }
             }
         }
+        self.commit_side_move(x, y);
+    }
+
+    fn commit_side_move(&mut self, x: i32, y: i32) {
         self.order_ids.sort_unstable();
         self.order_ids.dedup();
         if self.order_ids.is_empty() {
@@ -1868,6 +1963,10 @@ impl Battle {
         if !allowed {
             return;
         }
+        self.issue_team_attack(side, ids, target, ti);
+    }
+
+    fn issue_team_attack(&mut self, side: u8, ids: &[u32], target: u32, ti: usize) {
         self.order_ids.clear();
         for &id in ids {
             if let Some(i) = self.index_of(id) {
@@ -1905,6 +2004,10 @@ impl Battle {
         if !self.campaign || self.winner.is_some() {
             return;
         }
+        self.issue_team_stop(side, ids);
+    }
+
+    fn issue_team_stop(&mut self, side: u8, ids: &[u32]) {
         self.order_ids.clear();
         for &id in ids {
             if let Some(i) = self.index_of(id) {
@@ -2072,7 +2175,7 @@ impl Battle {
             if self.units[ui].hp <= 0 || self.agents[ui].worker {
                 continue;
             }
-            if self.agents[ui].sleeping || self.timed_ground_hunter(ui) {
+            if self.agents[ui].sleeping || self.timed_hunter(ui) {
                 continue;
             }
             if !matches!(self.agents[ui].order, Order::Idle) {
@@ -2151,7 +2254,7 @@ impl Battle {
                 if self.units[ei].side != SIDE_ENEMY || self.units[ei].hp <= 0 {
                     continue;
                 }
-                if self.agents[ei].sleeping || self.timed_ground_hunter(ei) {
+                if self.agents[ei].sleeping || self.timed_hunter(ei) {
                     continue;
                 }
                 if !matches!(self.agents[ei].order, Order::Idle) {
@@ -2283,7 +2386,7 @@ impl Battle {
     fn resolve_movers(&mut self, movers: core::ops::Range<usize>, immediate: bool) {
         for ui in movers {
             if core::mem::take(&mut self.agents[ui].walk_visited)
-                || self.units[ui].hp <= 0 || self.chrono_frozen(ui)
+                || self.units[ui].hp <= 0 || self.offline_at(ui) || self.chrono_frozen(ui)
                 || self.missed_contact_visit(self.units[ui].id)
             {
                 continue;
@@ -2510,6 +2613,11 @@ impl Battle {
                     && self.last_path_on_bridge()
                     && self.terrain_grid().and_then(|g| g.get(nx, ny)).is_some_and(|c| c.has_bridge()));
                 let ordinary = !entering && exit.is_none() && station.is_none() && boarding_deck.is_none();
+                if ordinary && !on_bridge && self.agents[ui].mobility != MOBILITY_FLY
+                    && self.reserve_vehicle_reward(ui, nx, ny)
+                {
+                    continue;
+                }
                 let wall_leg = self.prepare_wall_leg(ui, (nx, ny), ordinary && !on_bridge);
                 if !entering && exit.is_none() && !wall_leg {
                     self.admit_drive_bend(ui, (nx, ny));
@@ -2721,7 +2829,7 @@ impl Battle {
         if self.units[ui].hp <= 0 || self.agents[ui].motion.bridge_fall != 0 {
             return;
         }
-        if self.chrono_frozen(ui) || self.grip_blocks_action(ui) {
+        if self.offline_at(ui) || self.chrono_frozen(ui) || self.grip_blocks_action(ui) {
             return;
         }
         if self.agents[ui].motion.jet != 0 && self.changing_deployment(ui) {
@@ -3072,11 +3180,7 @@ impl Battle {
         self.ensure_occupancy();
         // Ground claims stamp bfs_seen. Fly uses one exclusive cursor, which walks
         // cells monotonically without repeats, so no sparse air_claimed list.
-        self.bfs_stamp = self.bfs_stamp.wrapping_add(1);
-        if self.bfs_stamp == 0 {
-            self.bfs_seen.fill(0);
-            self.bfs_stamp = 1;
-        }
+        self.begin_cell_search();
         let stamp = self.bfs_stamp;
         // No allocation for formations that never claim elevated cells.
         let mut upper_claims = alloc::collections::BTreeSet::new();
@@ -3175,6 +3279,24 @@ impl Battle {
         self.order_ids.binary_search(&self.units[oi].id).is_err()
     }
 
+    fn begin_cell_search(&mut self) {
+        self.bfs_stamp = self.bfs_stamp.wrapping_add(1);
+        if self.bfs_stamp == 0 {
+            self.bfs_seen.fill(0);
+            self.bfs_stamp = 1;
+        }
+    }
+
+    /// Both a displacement request and its eventual movement must agree
+    /// on whether a diagonal edge is a valid first step.
+    fn uses_ground_edges(&self, ui: usize, x: i32, y: i32) -> bool {
+        let agent = &self.agents[ui];
+        agent.mobility != MOBILITY_FLY && (agent.motion.scale > 0
+            || self.terrain_grid().is_some()
+            || (self.units[ui].kind == KIND_INFANTRY
+                && self.cell_index(x, y).is_some_and(|c| self.occ_covered.contains_key(&c))))
+    }
+
     fn next_step_ungated(
         &mut self,
         sx: i32,
@@ -3195,17 +3317,8 @@ impl Battle {
         if sx == goal.0 && sy == goal.1 {
             return None;
         }
-        // Detailed terrain always requires edge checks, including unscaled
-        // movers. Legacy flat maps can still use the four-neighbour shortcuts.
-        if let Some(ui) = self.index_of(self_id) {
-            // A trainee can step diagonally off the doorway when the apron is busy.
-            // Keep its authored speed and normal routing once it clears the footprint.
-            let exiting=self.agents[ui].motion.scale==0 && self.units[ui].kind==KIND_INFANTRY &&
-                self.cell_index(sx,sy).is_some_and(|c|self.occ_covered.contains_key(&c));
-            if (exiting || self.agents[ui].motion.scale > 0 || self.terrain_grid().is_some())
-                && self.agents[ui].mobility != MOBILITY_FLY {
-                return self.ground_step((sx, sy), goal, self_id);
-            }
+        if let Some(ui) = self.index_of(self_id) && self.uses_ground_edges(ui, sx, sy) {
+            return self.ground_step((sx, sy), goal, self_id);
         }
         let manh = (goal.0 - sx).abs() + (goal.1 - sy).abs();
         if manh >= 8 {
@@ -3224,11 +3337,7 @@ impl Battle {
         if self.cell_count() >= 4096 && self.sealed_goal(start, goal_i, self_id) {
             return self.greedy_step(sx, sy, goal.0, goal.1, self_id);
         }
-        self.bfs_stamp = self.bfs_stamp.wrapping_add(1);
-        if self.bfs_stamp == 0 {
-            self.bfs_seen.fill(0);
-            self.bfs_stamp = 1;
-        }
+        self.begin_cell_search();
         self.bfs_queue.clear();
         self.bfs_seen[start] = self.bfs_stamp;
         self.bfs_parent[start] = -1;
@@ -3704,11 +3813,11 @@ impl Battle {
             return (slot, 0);
         }
         // Fire gate uses firer FIREPOWER only; STRONGER applies at detonation.
-        (slot, Self::scale_q16(raw, self.veteran_damage_q16(self.units[ai].id)))
+        (slot, self.veteran_damage_at(ai).apply(raw))
     }
 
     fn unit_mobile(&self, ui: usize) -> bool {
-        if self.grip_blocks_action(ui) || self.agents[ui].motion.bridge_fall != 0
+        if self.offline_at(ui) || self.grip_blocks_action(ui) || self.agents[ui].motion.bridge_fall != 0
             || self.bunker_vehicle_link(ui).is_some()
         {
             return false;
@@ -3727,10 +3836,7 @@ impl Battle {
             Some(spec) => {
                 let mut speed = spec.speed;
                 if speed > 0 {
-                    let sq = self.veteran_speed_q16(self.units[ui].id);
-                    if sq != Q16 {
-                        speed = Self::scale_u16_q16(speed, sq);
-                    }
+                    speed = self.veteran_speed_at(ui).apply_u16(speed);
                 }
                 20u16.checked_div(speed).map(|p| p.max(1)).unwrap_or(0)
             }
@@ -4296,6 +4402,35 @@ mod tests {
         cells.sort();
         cells.dedup();
         assert_eq!(cells.len(), 3);
+    }
+
+    #[test]
+    fn lethal_vehicle_contact_uses_the_surface_and_flight_state() {
+        use CombatVisualKind::{AirLoss, ShipSinking, VehicleDeath};
+        for (mode, water, weighted, warping, height, expected) in [
+            (MOBILITY_WATER, true, true, false, 0, ShipSinking),
+            (MOBILITY_WATER, true, false, false, 0, VehicleDeath),
+            (MOBILITY_WATER, true, true, true, 0, VehicleDeath),
+            (MOBILITY_AMPHIBIOUS, false, true, false, 0, VehicleDeath),
+            (MOBILITY_FLY, true, false, false, 300, AirLoss { type_key: 0 }),
+            (MOBILITY_FLY, false, false, false, 0, VehicleDeath),
+        ] {
+            let mut b = Battle::new(2, 1, vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 0, 0),
+                u(2, SIDE_ENEMY, KIND_TANK, 1, 0),
+            ], open_map(2, 1));
+            b.set_surfaces(vec![water, false], vec![]);
+            assert!(b.set_mobility(1, mode));
+            assert!(b.set_air_height(1, height));
+            b.agents[0].naval.sinks_on_water = weighted;
+            b.agents[0].naval.crashable = mode == MOBILITY_FLY;
+            b.agents[0].warp_until = u32::from(warping);
+            b.units[0].hp = 0;
+            b.combat_fell(0, 1);
+            b.cull_dead();
+            assert_eq!(b.combat_visuals().len(), 1);
+            assert_eq!(b.combat_visuals()[0].kind, expected, "mode={mode}");
+        }
     }
 
     #[test]

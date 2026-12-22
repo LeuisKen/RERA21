@@ -40,8 +40,7 @@ struct RocketArt {
 }
 
 impl RocketArt {
-    fn read(rules: &Ini, tid: &str, secondary: bool) -> Option<Self> {
-        let weapon = rules.get(tid, if secondary { "Secondary" } else { "Primary" })?.trim();
+    fn read(rules: &Ini, tid: &str, weapon: &str) -> Option<Self> {
         let model = rules.get(tid, "Spawns").and_then(stem)?;
         if !flag_yes(rules.get(weapon, "Spawner")) || !flag_yes(rules.get(model, "MissileSpawn")) {
             return None;
@@ -157,23 +156,49 @@ fn stem(raw: &str) -> Option<&str> {
     .then_some(name)
 }
 
-fn weapon_parts<'a>(
-    rules: &'a Ini,
-    tid: &str,
+#[derive(Clone, Copy)]
+struct LaunchWeapon {
     secondary: bool,
-    rider: bool,
-    rotary_pair: Option<(u8, bool)>,
+    elite: bool,
+    numbered: Option<u16>,
+}
+
+impl LaunchWeapon {
+    fn new(secondary: bool, rotary: Option<(u8, bool)>, gunner: Option<u8>, elite: bool) -> Self {
+        let numbered = rotary.map(|(stage, _)| 2 * u16::from(stage) + u16::from(secondary))
+            .or_else(|| gunner.map(u16::from));
+        Self { secondary, elite: rotary.map_or(elite, |(_, promoted)| promoted), numbered }
+    }
+
+    fn slot(self, rider: bool) -> usize {
+        let index = self.numbered.map_or(usize::from(self.secondary), |i| 2 + usize::from(i));
+        4 * index + 2 * usize::from(self.elite) + usize::from(rider)
+    }
+
+    fn name<'a>(self, rules: &'a Ini, tid: &str) -> Option<&'a str> {
+        if let Some(index) = self.numbered {
+            let n = index + 1;
+            if self.elite && let Some(name) = rules.get(tid, &format!("EliteWeapon{n}")).and_then(stem) {
+                return Some(name);
+            }
+            return rules.get(tid, &format!("Weapon{n}")).and_then(stem);
+        }
+        let (base, indexed, elite, alternate) = if self.secondary {
+            ("Secondary", "Weapon2", "EliteSecondary", "EliteWeapon2")
+        } else {
+            ("Primary", "Weapon1", "ElitePrimary", "EliteWeapon1")
+        };
+        if self.elite && let Some(name) = rules.get(tid, elite).or_else(|| rules.get(tid, alternate)).and_then(stem) {
+            return Some(name);
+        }
+        rules.get(tid, base).or_else(|| rules.get(tid, indexed)).and_then(stem)
+    }
+}
+
+fn weapon_parts<'a>(
+    rules: &'a Ini, selected: Option<&str>, rider: bool,
 ) -> (&'a str, Option<&'a str>, bool) {
-    let selected = if let Some((pair, elite)) = rotary_pair {
-        let index = usize::from(pair) * 2 + 1 + usize::from(secondary);
-        elite.then(|| rules.get(tid, &format!("EliteWeapon{index}"))).flatten()
-            .or_else(|| rules.get(tid, &format!("Weapon{index}")))
-    } else {
-        let slot = if secondary { "Secondary" } else { "Primary" };
-        let indexed = if secondary { "Weapon2" } else { "Weapon1" };
-        rules.get(tid, slot).or_else(|| rules.get(tid, indexed))
-    };
-    let Some(weapon) = selected.and_then(stem) else {
+    let Some(weapon) = selected else {
         return ("", None, false);
     };
     let flashes = if flag_yes(rules.get(weapon, "LimboLaunch")) {
@@ -277,11 +302,10 @@ impl Art {
     }
 
     fn round_plan(
-        &mut self, lib: &Library, tid: &str, secondary: bool, rider: bool,
-        rotary_pair: Option<(u8, bool)>,
+        &mut self, lib: &Library, tid: &str, rider: bool, weapon: LaunchWeapon,
     ) -> Rc<Plan> {
-        let pair = rotary_pair.map_or(0, |(stage, elite)| 1 + 2 * usize::from(stage) + usize::from(elite));
-        let slot = usize::from(secondary) + usize::from(rider) * 2 + pair * 4;
+        let slot = weapon.slot(rider);
+        let secondary = weapon.secondary;
         if let Some(plan) = self
             .effects
             .rounds
@@ -291,11 +315,12 @@ impl Art {
         {
             return Rc::clone(plan);
         }
-        let (anim, image, casts_shadow) = weapon_parts(&self.rules, tid, secondary, rider, rotary_pair);
+        let name = weapon.name(&self.rules, tid);
+        let (anim, image, casts_shadow) = weapon_parts(&self.rules, name, rider);
         let image = image.map(str::to_owned);
         let names = anim.to_owned();
         let mut plan = Plan {
-            rocket: RocketArt::read(&self.rules, tid, secondary),
+            rocket: name.and_then(|w| RocketArt::read(&self.rules, tid, w)),
             ..Plan::default()
         };
         if !names.is_empty() {
@@ -340,7 +365,8 @@ impl Art {
         let Some(tid) = rider.or_else(|| unit(units, shot.from).and_then(|u| u.type_id.as_deref())) else {
             return;
         };
-        let plan = self.round_plan(lib, tid.trim(), shot.slot != 0, rider.is_some(), shot.rotary_pair);
+        let weapon = LaunchWeapon::new(shot.slot != 0, shot.rotary_pair, shot.gunner_mode, shot.elite);
+        let plan = self.round_plan(lib, tid.trim(), rider.is_some(), weapon);
         let at = if let Some([x, y, z]) = shot.projectile_position {
             (f64::from(x), f64::from(z), f64::from(y))
         } else {
@@ -893,14 +919,40 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            weapon_parts(&rules, "Unit", false, false, None),
+            weapon_parts(&rules, LaunchWeapon::new(false, None, None, false).name(&rules, "Unit"), false),
             ("Flash", Some("Body"), true)
         );
         assert_eq!(
-            weapon_parts(&rules, "Unit", true, false, None),
+            weapon_parts(&rules, LaunchWeapon::new(true, None, None, false).name(&rules, "Unit"), false),
             ("N,NE,E,SE,S,SW,W,NW", None, false)
         );
-        assert_eq!(weapon_parts(&rules, "Missing", false, false, None), ("", None, false));
+        assert_eq!(weapon_parts(&rules, LaunchWeapon::new(false, None, None, false).name(&rules, "Missing"), false), ("", None, false));
+    }
+
+    #[test]
+    fn launch_rank_controls_ordinary_weapons_independently_per_slot() {
+        let rules = Ini::parse(
+            b"[Unit]\nPrimary=A\nSecondary=B\nElitePrimary=C\n[A]\nAnim=One\n[B]\nAnim=Two\n[C]\nAnim=Three",
+        ).unwrap();
+        assert_eq!(weapon_parts(&rules, LaunchWeapon::new(false, None, None, false).name(&rules, "Unit"), false).0, "One");
+        assert_eq!(weapon_parts(&rules, LaunchWeapon::new(false, None, None, true).name(&rules, "Unit"), false).0, "Three");
+        assert_eq!(weapon_parts(&rules, LaunchWeapon::new(true, None, None, true).name(&rules, "Unit"), false).0, "Two");
+    }
+
+    #[test]
+    fn numbered_loadouts_do_not_reuse_the_default_muzzle() {
+        let rules = Ini::parse(b"[Car]\nPrimary=A\nWeapon1=B\nWeapon7=C\nEliteWeapon7=D").unwrap();
+        let names = [
+            (None, false, "A"), (Some(0), true, "B"),
+            (Some(6), false, "C"), (Some(6), true, "D"),
+        ];
+        let mut keys = std::collections::HashSet::new();
+        for (mode, elite, expected) in names {
+            let weapon = LaunchWeapon::new(false, None, mode, elite);
+            assert_eq!(weapon.name(&rules, "Car"), Some(expected));
+            assert!(keys.insert(weapon.slot(false)));
+            assert!(keys.insert(weapon.slot(true)));
+        }
     }
 
     #[test]
@@ -908,9 +960,9 @@ mod tests {
         let rules = Ini::parse(
             b"[Unit]\nPrimary=A\nWeapon3=B\nWeapon4=C\nEliteWeapon4=D\n[A]\nAnim=Spin1\n[B]\nAnim=Spin2\n[C]\nAnim=Air2\n[D]\nAnim=EliteAir2",
         ).unwrap();
-        assert_eq!(weapon_parts(&rules, "Unit", false, false, Some((1,false))).0, "Spin2");
-        assert_eq!(weapon_parts(&rules, "Unit", true, false, Some((1,false))).0, "Air2");
-        assert_eq!(weapon_parts(&rules, "Unit", true, false, Some((1,true))).0, "EliteAir2");
+        assert_eq!(weapon_parts(&rules, LaunchWeapon::new(false, Some((1,false)), None, false).name(&rules, "Unit"), false).0, "Spin2");
+        assert_eq!(weapon_parts(&rules, LaunchWeapon::new(true, Some((1,false)), None, false).name(&rules, "Unit"), false).0, "Air2");
+        assert_eq!(weapon_parts(&rules, LaunchWeapon::new(true, Some((1,true)), None, false).name(&rules, "Unit"), false).0, "EliteAir2");
     }
 
     #[test]

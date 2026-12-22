@@ -661,6 +661,48 @@ pub fn crew_occupy_weapon_name(
 }
 
 /// Resolve a weapon name into combat payload; applies missile / wing host overlays.
+pub(super) fn crash_payloads(
+    lookup: &SectionIndex<'_>,
+    index: &WeaponIndex,
+    unit: &super::Techno,
+) -> [Option<rera21_sim::battle::CrashPayload>; 2] {
+    let name = &unit.id;
+    let modifier = lookup.value(name, "DeathWeaponDamageModifier")
+        .and_then(parse_number).unwrap_or(1.0) as f32;
+    let resolve = |weapon: &str| resolve_weapon(lookup, weapon, &[0; MAX_BURST_DELAYS], None);
+    let specific = lookup.value(name, "DeathWeapon").and_then(resolve);
+    let elite = lookup.value(name, "ElitePrimary").and_then(resolve);
+    let default = lookup.value("CombatDamage", "DeathWeapon").and_then(resolve);
+    [false, true].map(|promoted| {
+        let active = specific.as_ref()
+            .or_else(|| elite.as_ref().filter(|_| promoted))
+            .or(unit.primary.as_ref());
+        let weapon = active.or(default.as_ref())?;
+        let damage = if active.is_some() {
+            (f64::from(weapon.damage) * f64::from(modifier)) as i32
+        } else {
+            unit.strength / 2
+        };
+        let wh = index.warhead(&weapon.warhead)?;
+        let travel = &weapon.ballistics;
+        Some(rera21_sim::battle::CrashPayload {
+            impact_id: travel.impact_id,
+            anim: travel.anim,
+            blast: rera21_sim::combat::debris::Blast {
+                damage,
+                verses: weapon_to_spec(weapon).verses,
+                spread_256: travel.spread_256,
+                edge_1000: travel.edge_1000,
+                infantry_death: wh.infantry_death,
+                affects_allies: travel.affects_allies,
+                wall: travel.wall,
+                wall_absolute: travel.wall_absolute,
+                wood: wh.wood,
+            },
+        })
+    })
+}
+
 pub(crate) fn resolve_weapon(
     lookup: &SectionIndex<'_>,
     raw: &str,

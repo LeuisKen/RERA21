@@ -2,10 +2,7 @@
 //! State lives on [`NavalProfile`] craft fields; parent [`super`] owns bind /
 //! return / dock / orphan cull. Match [`Wings`] mirrors ammo and drives dock.
 
-use super::super::{Battle, Order, MOBILITY_FLY, maneuvers::Maneuver};
-
-/// Default crash descent length when rules omit a flight level (grid ticks).
-const DEFAULT_CRASH_TICKS: u16 = 30;
+use super::super::{Battle, CombatVisualKind, Order, MOBILITY_FLY, maneuvers::Maneuver};
 
 impl Battle {
     /// Bind craft ammo + crashability on a living flyer. Does not change orders.
@@ -27,6 +24,11 @@ impl Battle {
         naval.ammo_max = max;
         naval.crashable = crashable;
         true
+    }
+
+    pub fn craft_load(&self, id: u32) -> Option<(u16, u16)> {
+        let naval = &self.agents[self.index_of(id)?].naval;
+        (naval.ammo_max != 0).then_some((naval.ammo, naval.ammo_max))
     }
 
     /// Remaining craft ammo, or `None` when missing / not a craft overlay.
@@ -72,8 +74,24 @@ impl Battle {
             .is_some_and(|i| self.agents[i].naval.crash_left > 0)
     }
 
-    /// Start crash descent on a living flyer. Clears orders; keeps `sortie_home`.
-    /// `ticks == 0` uses [`DEFAULT_CRASH_TICKS`]. Returns `false` when missing / dead / not fly.
+    /// Detach the physical wreck before the owner and its hangar disappear.
+    /// The caller compacts the roster after processing all affected craft.
+    pub(super) fn detach_sortie_wreck(&mut self, i: usize) -> bool {
+        let agent = &self.agents[i];
+        if !agent.naval.crashable || agent.naval.missile_spawn
+            || agent.mobility != MOBILITY_FLY || agent.motion.air_height == 0
+            || self.units[i].kind != crate::battle::KIND_TANK
+        {
+            return false;
+        }
+        self.expire_combat_target(self.units[i].id);
+        self.units[i].hp = 0;
+        self.release_wreck(i, false);
+        true
+    }
+
+    /// A positive duration schedules an explicit scripted removal. Ordinary
+    /// sortie losses use physical descent and retire the combatant immediately.
     pub fn begin_crash(&mut self, id: u32, ticks: u16) -> bool {
         let Some(i) = self.index_of(id) else {
             return false;
@@ -84,12 +102,18 @@ impl Battle {
         if self.agents[i].mobility != MOBILITY_FLY {
             return false;
         }
-        let left = if ticks == 0 {
-            DEFAULT_CRASH_TICKS
-        } else {
-            ticks
-        };
-        self.agents[i].naval.crash_left = left;
+        if self.agents[i].naval.crash_left > 0 {
+            return true;
+        }
+        if ticks == 0 {
+            if !self.detach_sortie_wreck(i) {
+                return false;
+            }
+            self.cull_dead();
+            return true;
+        }
+        self.emit_visual(i, CombatVisualKind::CrashStarted);
+        self.agents[i].naval.crash_left = ticks;
         self.agents[i].naval.crashable = true;
         self.agents[i].order = Order::Idle;
         self.agents[i].retaliate = false;
@@ -181,6 +205,7 @@ impl Battle {
             self.agents[i].order = Order::Idle;
             self.agents[i].retaliate = false;
             if left <= 1 {
+                self.emit_visual(i, CombatVisualKind::CrashImpact);
                 self.agents[i].naval.crash_left = 0;
                 self.agents[i].sortie_home = 0;
                 self.units[i].hp = 0;
@@ -259,6 +284,42 @@ mod tests {
     }
 
     #[test]
+    fn losing_a_host_retires_the_whole_wing_and_only_airborne_craft_fall() {
+        let mut b = Battle::new(
+            7, 1,
+            vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 0, 0),
+                u(2, SIDE_PLAYER, KIND_TANK, 1, 0),
+                u(3, SIDE_PLAYER, KIND_TANK, 2, 0),
+                u(4, SIDE_PLAYER, KIND_TANK, 3, 0),
+                u(5, SIDE_PLAYER, KIND_TANK, 4, 0),
+                u(6, SIDE_ENEMY, KIND_TANK, 6, 0),
+            ],
+            open(7, 1),
+        );
+        for (id, height, crashable) in [(2, 15, true), (3, 0, true), (4, 6, true), (5, 15, false)] {
+            assert!(b.set_mobility(id, MOBILITY_FLY));
+            assert!(b.bind_sortie(id, 1));
+            assert!(b.configure_craft(id, 1, 1, crashable));
+            assert!(b.set_air_height(id, height));
+        }
+        b.units[0].hp = 0;
+        b.cull_dead();
+        b.cull_sorties();
+        assert_eq!(b.units().len(), 1);
+        assert_eq!(b.wreck_poses().map(|p| p.id).collect::<alloc::vec::Vec<_>>(), [2, 4]);
+        for tick in 1..=5 {
+            b.tick = tick;
+            b.advance_wrecks();
+            assert_eq!(b.wreck_poses().count(), match tick { 1 | 2 => 2, 3 | 4 => 1, _ => 0 });
+        }
+        let impacts: alloc::vec::Vec<_> = b.combat_visuals().iter()
+            .filter(|e| matches!(e.kind, CombatVisualKind::WreckImpact { .. }))
+            .map(|e| (e.target, e.tick)).collect();
+        assert_eq!(impacts, [(4, 3), (2, 5)]);
+    }
+
+    #[test]
     fn crash_descent_kills_after_ticks() {
         let mut b = Battle::new(
             4,
@@ -274,6 +335,9 @@ mod tests {
         assert!(b.set_mobility(2, MOBILITY_FLY));
         assert!(b.sortie_attack(2, 1, 9));
         assert!(b.begin_crash(2, 241));
+        assert!(b.begin_crash(2, 30));
+        assert_eq!(b.combat_visuals().len(), 1);
+        assert_eq!(b.combat_visuals()[0].kind, CombatVisualKind::CrashStarted);
         assert!(b.is_crashing(2));
         for _ in 0..240 {
             b.tick_crashes();
@@ -282,6 +346,8 @@ mod tests {
         assert_eq!(b.agents[b.index_of(2).unwrap()].naval.crash_left, 1);
         b.tick_crashes();
         assert!(b.units().iter().all(|x| x.id != 2), "crash must remove craft");
+        assert_eq!(b.combat_visuals().len(), 2);
+        assert_eq!(b.combat_visuals()[1].kind, CombatVisualKind::CrashImpact);
     }
 
     #[test]

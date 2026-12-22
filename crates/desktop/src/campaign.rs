@@ -125,6 +125,7 @@ where
             false,
             fields.get(11).is_some_and(|v| parse_i32(v) != 0),
             fields[5].parse::<u8>().ok().filter(|&spot| spot <= 4),
+            fields.get(9).and_then(|s| s.trim().parse().ok()).unwrap_or(0),
             fields.get(8).map(String::as_str).unwrap_or(""),
             fields.get(6).map(String::as_str).unwrap_or(""),
             &player_keys,
@@ -153,6 +154,7 @@ where
             false,
             fields.get(10).is_some_and(|v| parse_i32(v) != 0),
             None,
+            fields.get(8).and_then(|s| s.trim().parse().ok()).unwrap_or(0),
             fields.get(7).map(String::as_str).unwrap_or(""),
             fields.get(6).map(String::as_str).unwrap_or(""),
             &player_keys,
@@ -181,6 +183,7 @@ where
             true,
             false,
             None,
+            fields.get(8).and_then(|s| s.trim().parse().ok()).unwrap_or(0),
             fields.get(7).map(String::as_str).unwrap_or(""),
             fields.get(6).map(String::as_str).unwrap_or(""),
             &player_keys,
@@ -211,6 +214,7 @@ where
             true,
             false,
             None,
+            0,
             fields.get(6).map(String::as_str).unwrap_or(""),
             "",
             &player_keys,
@@ -229,6 +233,7 @@ where
     let mut occupied_deck = HashSet::new();
     let mut bridge_units = Vec::new();
     let mut map_health = HashMap::new();
+    let mut map_veterancy = Vec::new();
     let mut placements = Vec::with_capacity(candidates.len());
     let mut occupied_air: HashSet<(i32, i32)> = HashSet::new();
     let mut units: Vec<UnitDto> = Vec::new();
@@ -351,6 +356,9 @@ where
             flash_until: 0,
         });
         placements.push((c.section, c.order, id, c.facing));
+        if c.experience != 0 {
+            map_veterancy.push((id, c.experience));
+        }
         if c.health < 256 {
             map_health.insert(id, c.health);
         }
@@ -401,6 +409,7 @@ where
     req.infantry_spots = infantry_spots;
     req.bridge_units = bridge_units;
     req.map_health = map_health;
+    req.map_veterancy = map_veterancy;
     req.foundations = foundations;
     req.skirmish_ai = false;
     if req.difficulty.trim().is_empty() {
@@ -417,6 +426,7 @@ struct Candidate {
     rx: i32,
     ry: i32,
     health: u16,
+    experience: u32,
     type_id: String,
     owner: String,
     ignore_blocked: bool,
@@ -455,6 +465,7 @@ fn consider(
     ignore_blocked: bool,
     on_bridge: bool,
     infantry_spot: Option<u8>,
+    experience: u32,
     tag_raw: &str,
     mission_raw: &str,
     player_keys: &HashSet<String>,
@@ -522,6 +533,7 @@ fn consider(
             _ => u8::from(ignore_blocked),
         },
         order: seq,
+        experience,
         tag: resolve_object_tag(tag_raw, known_tags),
         mission: match mission_raw.trim() {
             v if is_sleep_or_harmless(v) => PlacedMission::Sleep,
@@ -1422,10 +1434,10 @@ Player=Greece
 [Greece]
 Allies=
 [Infantry]
-0=Greece,E1,256,2,2,0,Guard,64,None
+0=Greece,E1,256,2,2,0,Guard,64,None,100,-1,0,1,0
 1=Greece,E1,256,3,2,0,Guard,200,None
 [Units]
-0=Greece,MTNK,256,4,2,32,Guard,None,0,-1,0,0
+0=Greece,MTNK,256,4,2,32,Guard,None,200,-1,0,0
 [Structures]
 0=Greece,GAPOWR,256,6,6,90,None,0,0,0,0,0,0,0,0,0,0
 "#);
@@ -1469,6 +1481,9 @@ Allies=
         // Buildings are placed but never enter the facing map.
         assert!(!facings.contains_key(&base.id));
         assert_eq!(facings.len(), 3);
+        assert!(req.map_veterancy.contains(&(e1_a.id, 100)));
+        assert!(req.map_veterancy.contains(&(tank.id, 200)));
+        assert_eq!(req.map_veterancy.len(), 2);
     }
 
     #[test]

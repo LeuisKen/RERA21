@@ -153,6 +153,9 @@ pub fn load(lib: &mut Library, cfg: &mut Config) -> Result<LoadedScenario, Strin
     } else {
         Some(resolved_skirmish_setup(cfg))
     };
+    if let Some(setup) = &skirmish_setup {
+        apply_skirmish_switches(&mut rules, setup);
+    }
     let faction = if cfg.campaign {
         clamp_faction(cfg.faction)
     } else {
@@ -552,6 +555,18 @@ fn clamp_faction(faction: u8) -> u8 {
 /// Non-numeric identifiers use the same CRC32 path as the game PRNG factory.
 fn local_simulation_seed(map_name: &str) -> u32 {
     crc32fast::hash(map_name.as_bytes())
+}
+
+fn apply_skirmish_switches(rules: &mut Sections, setup: &Setup) {
+    let section = "MultiplayerDialogSettings";
+    let name = rules.keys().find(|key| key.eq_ignore_ascii_case(section))
+        .cloned().unwrap_or_else(|| section.to_owned());
+    let settings = rules.entry(name).or_default();
+    let switches = [("Crates", setup.flags[2]), ("SuperWeapons", setup.flags[3])];
+    settings.retain(|(key, _)| !switches.iter().any(|(name, _)| key.eq_ignore_ascii_case(name)));
+    settings.extend(switches.map(|(key, enabled)| {
+        (key.to_owned(), if enabled { "yes" } else { "no" }.to_owned())
+    }));
 }
 
 /// Clone setup and fill `RANDOM_COUNTRY` once from the match seed.
@@ -2050,6 +2065,29 @@ fn skirmish_units_with_sites(
 mod tests {
     use super::*;
     use rera21_assets::map::MapTile;
+
+    #[test]
+    fn skirmish_switches_replace_overlays_without_duplicate_settings() {
+        let mut sections = Sections::new();
+        let id = "multiplayerdialogsettings";
+        sections.insert(id.into(), vec![
+            ("sUpeRWeapons".into(), "yes".into()), ("SuperWeapons".into(), "no".into()),
+            ("CRATES".into(), "yes".into()), ("Money".into(), "5000".into()),
+        ]);
+        let mut setup = Setup::default();
+        for on in [false, true] {
+            setup.flags[2] = !on;
+            setup.flags[3] = on;
+            apply_skirmish_switches(&mut sections, &setup);
+            assert_eq!(sections.len(), 1);
+            let rows = &sections[id];
+            assert_eq!(rows.len(), 3);
+            assert_eq!(rows[0].1, "5000");
+            for (key, yes) in [("Crates", !on), ("SuperWeapons", on)] {
+                assert_eq!(rows.iter().find(|(k, _)| k == key).unwrap().1, if yes { "yes" } else { "no" });
+            }
+        }
+    }
 
     fn empty_map() -> Map {
         Map {

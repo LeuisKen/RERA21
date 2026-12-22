@@ -15,20 +15,41 @@
 use std::collections::HashMap;
 
 use rera21_sim::battle::{
-    AbilityGlobals, AbilityPulse, Ballistics, Battle, CombatDamage, CrewTables, DelayedSpawn,
-    KIND_BASE, KIND_INFANTRY, KIND_TANK, MutationJob, PowerCenter, RepairGlobals as SimRepairGlobals,
-    SurvivorPlan, UnitAbilityBind, VeteranLevel, VeteranRules, WeaponSpec, Q16,
+    AbilityGlobals, AbilityPulse, Battle, CombatDamage, CrewTables, DelayedSpawn,
+    KIND_BASE, KIND_INFANTRY, KIND_TANK, MutationJob, RepairGlobals as SimRepairGlobals,
+    GunnerMode, SurvivorPlan, UnitAbilityBind, VeteranLevel,
 };
 
 use super::UnitMeta;
 use crate::rules::{
-    AbilityProfile, CountrySide, General, RepairGlobals, Rules, Techno, VeteranGlobals, veteran_bit,
+    AbilityProfile, CountrySide, General, RepairGlobals, Rules, Techno,
 };
 
-/// Initial reserve for the reusable gunner scratch vector.
-const GUNNER_RESERVE: usize = 16;
-
 impl super::BattleSession {
+    pub fn inactive_brightness(&self, id: u32) -> Option<u16> {
+        if !self.unit_offline(id) {
+            return None;
+        }
+        Some(self.rules.as_ref()?.powered_dim_256)
+    }
+
+    pub fn lost_player_control_center(&self) -> bool {
+        self.bindings.abilities().pulses().iter().any(|pulse| {
+            if let AbilityPulse::PowerOffline { id, offline: true, from_center: true } = *pulse {
+                return self.battle.as_ref().and_then(|battle| super::unit_by_sorted_id(battle.units(), id))
+                    .is_some_and(|u| u.side == super::SIDE_PLAYER);
+            }
+            false
+        })
+    }
+
+    pub fn newly_deactivated(&self) -> impl Iterator<Item = u32> + '_ {
+        self.bindings.abilities().pulses().iter().filter_map(|pulse| match *pulse {
+            AbilityPulse::PowerOffline { id, offline: true, .. } => Some(id),
+            _ => None,
+        })
+    }
+
     /// A placed sentry's current idle sequence and simulation age. Slot zero
     /// means Ready; None leaves other infantry on their own animation path.
     pub fn sentry_idle(&self, id: u32) -> Option<(u8, u32)> {
@@ -52,8 +73,6 @@ pub(super) struct SessionAbilities {
     powers_lookup: HashMap<String, u16>,
     globals: AbilityGlobals,
     crew_prices: Vec<Option<(super::factory::PriceBook, u8)>>,
-    /// Reused center rebuild buffer.
-    centers: Vec<PowerCenter>,
     /// Scratch drains.
     mutations: Vec<MutationJob>,
     survivors: Vec<SurvivorPlan>,
@@ -64,14 +83,14 @@ pub(super) struct SessionAbilities {
     player_faction: u8,
     /// Optional `[Countries]` id for side-0 CountrySide resolution.
     player_country: Option<String>,
+    seat_countries: Vec<(u8, String)>,
+    mission_countries: Vec<(u32, String)>,
     /// House power grid online (from Factory::control_powered).
     grid_powered: bool,
     /// Bound mutation infantry type index + 1 (0 = unset).
     mutation_type: u16,
     /// Bound mutation animation duration in ticks (0 = gated off).
     mutation_duration: u32,
-    /// Reused IFV mode buffer for configure_gunner (no per-bind heap churn beyond reserve).
-    gunner_scratch: Vec<(WeaponSpec, WeaponSpec, Ballistics, Ballistics)>,
 }
 
 impl SessionAbilities {
@@ -140,12 +159,12 @@ impl SessionAbilities {
         }
         battle.set_ability_globals(session.globals);
         session.rebind_roster(battle, meta, rules);
-        session.sync_power_centers(battle, meta, rules);
+        battle.detection_set_power(super::SIDE_PLAYER, grid_powered);
         session
     }
 
-    /// Use the sale quote for each owner. Only a changed price book or
-    /// faction requires revisiting the building catalog.
+    /// Cache sale and experience quotes together. Only a changed price
+    /// book or faction requires revisiting the production catalog.
     pub(super) fn sync_crew_prices(
         &mut self, battle: &mut Battle, rules: &Rules, factory: &super::factory::Factory,
         opponents: &[super::opponent::Opponent],
@@ -171,19 +190,50 @@ impl SessionAbilities {
         if self.crew_prices[seat] == Some((prices, house)) { return; }
         self.crew_prices[seat] = Some((prices, house));
         battle.set_crew_quotes(side, house, self.crew_quotes(rules, prices));
+        battle.set_experience_prices(side, self.experience_prices(rules, prices));
+    }
+
+    pub(super) fn set_seat_countries(&mut self, countries: &[(u8, String)]) {
+        self.seat_countries = countries.to_vec();
+    }
+
+    pub(super) fn unit_country(&self, battle: &Battle, id: u32, side: u8) -> Option<&str> {
+        if let Some(house) = battle.mission_house(id)
+            && let Some((_, country)) = self.mission_countries.iter().find(|(slot, _)| *slot == house)
+        {
+            return Some(country);
+        }
+        if side == 0 {
+            self.player_country.as_deref()
+        } else {
+            self.seat_countries.iter().find(|(seat, _)| *seat == side).map(|(_, id)| id.as_str())
+        }
     }
 
     pub(super) fn bind_campaign_crew(
-        &self, battle: &mut Battle, rules: &Rules, mission: &super::Mission, player: Option<&str>,
+        &mut self, battle: &mut Battle, rules: &Rules, mission: &super::Mission, player: Option<&str>,
     ) {
         // The active player uses live factory quotes, including plant discounts.
         let local = player.and_then(|name| mission.house_slot(name));
+        self.mission_countries.clear();
         for (name, country) in mission.houses.countries() {
-            let Some(slot) = mission.house_slot(name).filter(|slot| Some(*slot) != local) else { continue };
+            let Some(slot) = mission.house_slot(name) else { continue };
+            self.mission_countries.push((slot, country.to_string()));
+            if Some(slot) == local { continue; }
             let Some(profile) = rules.country(country) else { continue };
             let book = super::factory::PriceBook::for_country(rules, Some(country));
             battle.set_mission_crew_quotes(slot, profile.side as u8, self.crew_quotes(rules, book));
+            battle.set_mission_experience_prices(slot, self.experience_prices(rules, book));
         }
+    }
+
+    fn experience_prices<'a>(
+        &'a self, rules: &'a Rules, prices: super::factory::PriceBook,
+    ) -> impl Iterator<Item = (u16, u32)> + 'a {
+        rules.iter().filter_map(move |t| {
+            let key = *self.type_keys.get(&t.index)?;
+            Some((key, prices.price(rules, t)))
+        })
     }
 
     fn crew_quotes<'a>(
@@ -258,7 +308,20 @@ impl SessionAbilities {
             };
             &fallback
         };
-        let bind = self.make_bind(rules, techno, profile, side);
+        let mut bind = self.make_bind(rules, techno, profile, side);
+        if profile.trainable && let Some(country) = self.unit_country(battle, id, side)
+            && let Some(profile) = rules.country(country)
+        {
+            let list: &[String] = match techno.kind {
+                KIND_INFANTRY => &profile.veteran_infantry,
+                KIND_TANK if rules.aircraft_type(techno.index) => &profile.veteran_aircraft,
+                KIND_TANK => &profile.veteran_units,
+                _ => &[][..],
+            };
+            if list.iter().any(|name| name.trim().eq_ignore_ascii_case(&techno.id)) {
+                bind.initial_level = VeteranLevel::Veteran;
+            }
+        }
         if !battle.configure_abilities(id, bind) {
             return false;
         }
@@ -312,48 +375,33 @@ impl SessionAbilities {
         true
     }
 
-    /// Rebuild PowersUnit centers before [`Battle::tick`] so the sim ability
-    /// pass sees the current grid. Does **not** advance ability clocks.
+    /// The simulation owns the typed provider list. Only the grid can change
+    /// independently of an actor bind, capture, sale or destruction.
     pub(super) fn prepare_tick(
         &mut self,
         battle: &mut Battle,
-        meta: &HashMap<u32, UnitMeta>,
-        rules: Option<&Rules>,
+        _meta: &HashMap<u32, UnitMeta>,
+        _rules: Option<&Rules>,
         grid_powered: bool,
     ) {
         self.grid_powered = grid_powered;
-        self.sync_power_centers(battle, meta, rules);
+        battle.detection_set_power(super::SIDE_PLAYER, grid_powered);
     }
 
     /// After [`Battle::tick`]: capture ability pulses once. Does **not** call
     /// `tick_abilities` (already settled inside the sim task order).
-    /// On Elite promotion, rebinds Gunner IFV tables to EliteWeaponN (no string scan).
+    /// The simulator has already switched ranked loadouts before publishing.
     pub(super) fn settle_after_sim(
         &mut self,
         battle: &mut Battle,
-        meta: &HashMap<u32, UnitMeta>,
-        rules: Option<&Rules>,
+        _meta: &HashMap<u32, UnitMeta>,
+        _rules: Option<&Rules>,
         grid_powered: bool,
     ) {
         self.grid_powered = grid_powered;
         self.pulses.clear();
         self.pulses.extend_from_slice(battle.ability_pulses());
         battle.clear_ability_pulses();
-        if let Some(rules) = rules {
-            // Index walk: copy one Copy pulse per step (short borrow). Never
-            // hold `&self.pulses` across `rebind_gunner_for_elite` (E0502).
-            let n = self.pulses.len();
-            for i in 0..n {
-                let pulse = self.pulses[i];
-                if let AbilityPulse::Promoted {
-                    id,
-                    level: VeteranLevel::Elite,
-                } = pulse
-                {
-                    self.rebind_gunner_for_elite(battle, meta, rules, id);
-                }
-            }
-        }
     }
 
     /// Legacy name: prepare centers only. Prefer [`Self::prepare_tick`] before
@@ -585,7 +633,6 @@ impl SessionAbilities {
             self.player_country.as_deref(),
         );
         let cost = techno.cost;
-        let initial_level = initial_veteran_level(rules, techno, profile);
         let overpower = techno.kind == KIND_BASE && profile.overpowerable;
         let mut bind = UnitAbilityBind {
             cost,
@@ -619,16 +666,15 @@ impl SessionAbilities {
             no_retaliation: !profile.can_retaliate,
             fearless: profile.fearless,
             crusher: profile.crusher || profile.omni_crusher,
-            c4: profile.elite & veteran_bit::C4 != 0 || profile.veteran & veteran_bit::C4 != 0,
-            guard_area: profile.elite & veteran_bit::GUARD_AREA != 0
-                || profile.veteran & veteran_bit::GUARD_AREA != 0,
+            c4: techno.c4_delay.is_some(),
+            guard_area: false,
             attack_friendlies: profile.attack_friendlies,
             opportunity_fire: profile.opportunity_fire,
             berserk_friendly: profile.berserk_friendly,
             special_threat_q16: profile.special_threat_q16,
             dont_score: profile.dont_score,
             insignificant: techno.insignificant,
-            initial_level,
+            initial_level: VeteranLevel::None,
             elite_weapons: None,
         };
         if let Some((primary, secondary, pb, sb)) =
@@ -655,10 +701,12 @@ impl SessionAbilities {
             }
         }
         if profile.gunner && !profile.gunner_modes.is_empty() {
-            let elite = battle
-                .veteran_level(id)
-                .is_some_and(|l| l == VeteranLevel::Elite);
-            self.bind_gunner_modes(battle, id, profile, elite);
+            let modes = |elite| profile.gunner_table(elite).iter().map(|mode| GunnerMode {
+                primary_aim: Some((mode.guided, mode.omni, mode.turret_model)),
+                weapons: [mode.primary, mode.secondary],
+                ballistics: [mode.primary_ballistics, mode.secondary_ballistics],
+            });
+            battle.configure_gunner_loadout(id, modes(false), modes(true));
         }
         // Rider IFV / open-transport fire (infantry + vehicles that board).
         if techno.kind == KIND_INFANTRY || techno.kind == KIND_TANK {
@@ -671,41 +719,6 @@ impl SessionAbilities {
                 fire_secondary,
             );
         }
-    }
-
-    fn rebind_gunner_for_elite(
-        &mut self,
-        battle: &mut Battle,
-        meta: &HashMap<u32, UnitMeta>,
-        rules: &Rules,
-        id: u32,
-    ) {
-        let Some(type_id) = meta.get(&id).and_then(|m| m.type_id.as_deref()) else {
-            return;
-        };
-        let Some(techno) = rules.get(type_id) else {
-            return;
-        };
-        let Some(profile) = rules.abilities(techno.index) else {
-            return;
-        };
-        if !profile.gunner || profile.gunner_elite_modes.is_empty() {
-            return;
-        }
-        self.bind_gunner_modes(battle, id, profile, true);
-    }
-
-    fn bind_gunner_modes(&mut self, battle: &mut Battle, id: u32, profile: &AbilityProfile, elite: bool) {
-        self.push_gunner_modes(profile, elite);
-        let aim = profile.gunner_table(elite).iter().map(|mode| (mode.guided, mode.omni, mode.turret_model));
-        let _ = battle.configure_gunner_aim(id, &self.gunner_scratch, aim);
-    }
-
-    fn push_gunner_modes(&mut self, profile: &AbilityProfile, elite: bool) {
-        if self.gunner_scratch.capacity() < GUNNER_RESERVE {
-            self.gunner_scratch.reserve(GUNNER_RESERVE);
-        }
-        profile.gunner_mode_rows(elite, &mut self.gunner_scratch);
     }
 
     fn apply_open_topped_combat(&self, battle: &mut Battle, rules: &Rules) {
@@ -766,63 +779,17 @@ impl SessionAbilities {
         battle.set_mutation_animation(self.mutation_type, self.mutation_duration);
     }
 
-    fn sync_power_centers(
-        &mut self,
-        battle: &mut Battle,
-        meta: &HashMap<u32, UnitMeta>,
-        rules: Option<&Rules>,
-    ) {
-        self.centers.clear();
-        let Some(rules) = rules else {
-            battle.set_power_centers(&[]);
-            return;
-        };
-        let grid = self.grid_powered;
-        for unit in battle.units() {
-            if unit.hp <= 0 || unit.kind != KIND_BASE {
-                continue;
-            }
-            let Some(tid) = meta.get(&unit.id).and_then(|m| m.type_id.as_deref()) else {
-                continue;
-            };
-            let Some(techno) = rules.get(tid) else {
-                continue;
-            };
-            let Some(profile) = rules.abilities(techno.index) else {
-                continue;
-            };
-            let name = profile.powers_unit.trim().to_ascii_lowercase();
-            if name.is_empty() {
-                continue;
-            }
-            let Some(&powers_key) = self.powers_lookup.get(&name) else {
-                continue;
-            };
-            if powers_key == 0 {
-                continue;
-            }
-            let ready = battle.buildup(unit.id).is_none();
-            // House grid + per-unit powered-offline latch (Tesla / gap siblings).
-            let powered = grid && !battle.is_power_offline(unit.id);
-            self.centers.push(PowerCenter {
-                building: unit.id,
-                powers_key,
-                ready,
-                powered,
-                warped: false,
-            });
-        }
-        battle.set_power_centers(&self.centers);
-    }
+
 }
 
 fn globals_from_general(g: &General, rules: &Rules) -> AbilityGlobals {
     let mut ag = AbilityGlobals::default();
-    ag.veteran = veteran_from(g.veteran);
+    ag.veteran = g.veteran.effects;
     ag.threat = g.threat;
     ag.hunt_ticks = Some(g.hunt_ticks);
     ag.repair = repair_from(g.repair);
     ag.cloak_delay_ticks = g.cloak_delay;
+    ag.c4_delay_ticks = g.combat.c4_delay_ticks;
     ag.condition_yellow_1000 = 500;
     ag.condition_red_1000 = 250;
     ag.disguise_blink_ticks = g.infantry_blink_ticks;
@@ -838,18 +805,6 @@ fn globals_from_general(g: &General, rules: &Rules) -> AbilityGlobals {
         technician: type_index_of(rules, &g.technician_type),
     };
     ag
-}
-
-fn veteran_from(v: VeteranGlobals) -> VeteranRules {
-    VeteranRules {
-        ratio_q16: v.ratio_q16,
-        combat_q16: v.combat_q16,
-        speed_q16: v.speed_q16,
-        sight_q16: v.sight_q16.max(Q16),
-        armor_q16: v.armor_q16,
-        rof_q16: v.rof_q16,
-        cap: v.cap,
-    }
 }
 
 fn repair_from(r: RepairGlobals) -> SimRepairGlobals {
@@ -904,36 +859,6 @@ fn country_side_for_battle_side(
     }
     // Remaining combatants use Third (Yuri) crew tables when present.
     CountrySide::Third as u8
-}
-
-fn initial_veteran_level(
-    rules: &Rules,
-    techno: &Techno,
-    profile: &AbilityProfile,
-) -> VeteranLevel {
-    if rules.general.veteran.initial_veteran {
-        return VeteranLevel::Veteran;
-    }
-    // Country VeteranInfantry / VeteranUnits / VeteranAircraft lists.
-    let id = techno.id.as_str();
-    for country in rules.countries() {
-        let listed = match techno.kind {
-            KIND_INFANTRY => country.veteran_infantry.iter().any(|n| eq_type(n, id)),
-            KIND_TANK => {
-                country.veteran_units.iter().any(|n| eq_type(n, id))
-                    || country.veteran_aircraft.iter().any(|n| eq_type(n, id))
-            }
-            _ => false,
-        };
-        if listed && profile.trainable {
-            return VeteranLevel::Veteran;
-        }
-    }
-    VeteranLevel::None
-}
-
-fn eq_type(a: &str, b: &str) -> bool {
-    a.trim().eq_ignore_ascii_case(b.trim())
 }
 
 /// Public re-exports for session / HUD consumers.
@@ -1018,6 +943,38 @@ mod tests {
             armor: 0,
             verses: [1000; 11],
             secondary: None,
+        }
+    }
+
+    #[test]
+    fn experience_uses_victim_prices_and_truncates_each_type_before_dividing() {
+        use crate::rules::CostBonus;
+        use crate::battle::factory::PriceBook;
+        let rules = Rules::new(&sections(&[
+            ("General", &[("VeteranRatio", "3")]),
+            ("VehicleTypes", &[("0", "A")]),
+            ("InfantryTypes", &[("0", "B")]),
+            ("A", &[("Cost", "101"), ("Strength", "100"), ("Trainable", "yes")]),
+            ("B", &[("Cost", "150"), ("Strength", "100")]),
+        ]));
+        let metadata = HashMap::from([meta(1, "A"), meta(2, "B")]);
+        let units = vec![
+            Unit { id: 1, kind: KIND_TANK, side: SIDE_PLAYER, x: 0, y: 0, hp: 100 },
+            Unit { id: 2, kind: KIND_INFANTRY, side: SIDE_ENEMY, x: 1, y: 0, hp: 100 },
+        ];
+        for (infantry_1000, promoted) in [(1000, true), (500, false), (0, false)] {
+            let mut b = Battle::new(2, 1, units.clone(), open_map(2, 1));
+            let mut session = SessionAbilities::new(Some(&rules), &mut b, &metadata);
+            let mut own = PriceBook::default();
+            own.add_plant(CostBonus { units_1000: 250, ..Default::default() });
+            session.bind_crew_prices(&mut b, &rules, SIDE_PLAYER, 0, own);
+            session.bind_crew_prices(&mut b, &rules, SIDE_ENEMY, 1, PriceBook::default());
+            let mut victim = PriceBook::default();
+            victim.add_plant(CostBonus { infantry_1000, units_1000: 500, ..Default::default() });
+            session.bind_crew_prices(&mut b, &rules, SIDE_ENEMY, 1, victim);
+            // Victim's book prices A at floor(101 / 2) = 50, even though
+            // the attacker's own book prices the same vehicle at 25.
+            assert_eq!(b.abilities_award_kill(1, 2), promoted);
         }
     }
 
@@ -1290,7 +1247,10 @@ mod tests {
         for _ in 0..48 {
             battle.tick();
             assert!(!battle.shots().iter().any(|s| s.from == 5));
-            mg_launched |= battle.shots().iter().any(|s| s.from == 3 && s.to == 9);
+            if let Some(s) = battle.shots().iter().find(|s| s.from == 3 && s.to == 9) {
+                assert_eq!(s.effect.gunner_mode, Some(1));
+                mg_launched = true;
+            }
             if let Some(hit) = battle.combat_wounds().iter().find(|w| w.3 == 3 && w.0 == 9) {
                 mg_hit = Some(hit.5);
                 break;
@@ -1338,8 +1298,9 @@ mod tests {
             "DontScore victim must not grant XP"
         );
 
-        // Elite IFV mode table rebind after host promote.
+        // The occupied mode survives promotion without a second rules bind.
         assert!(battle.abilities_promote(3, 2));
+        assert_eq!(battle.gunner_mode(3), Some(1));
         session.settle_after_sim(&mut battle, &meta_map, Some(&rules), true);
         assert!(battle.is_gunner(3));
     }

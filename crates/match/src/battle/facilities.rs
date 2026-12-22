@@ -6,6 +6,7 @@
 
 mod energy;
 mod infiltration;
+pub use infiltration::{InfiltrationCue, InfiltrationKind};
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -147,8 +148,6 @@ pub(super) struct Facilities {
     energy_buf: Vec<EnergyBonus>,
     /// Reused carrier → cargo heads (one passenger pass per economy tick).
     cargo_heads: HashMap<u32, CargoHeads>,
-    /// Watermark into `battle.building_pulses()` for infiltrate / recycle settle.
-    pulse_cursor: usize,
     spy: SpyGlobals,
     pending: InfiltrateEffects,
     /// Per-side GetPowerOutput delta vs HP-scaled `Power=` scan (ExtraPower buildings).
@@ -156,10 +155,12 @@ pub(super) struct Facilities {
     /// Non-player credit balances for spy money-steal (session snapshots each tick).
     side_purse: [u32; 256],
     heal: HealRules,
+    healing: [[u32; 2]; 256],
+    active_healing: bool,
     any_cash: bool,
     any_heal: bool,
     any_facility: bool,
-    /// Bumped on well sync / heal-only prune; stamps wells / resolved for O(n) retain.
+    /// Shared epoch for facility coverage, wells and cached unit types.
     sync_epoch: u32,
 }
 
@@ -175,12 +176,13 @@ impl Default for Facilities {
             heal_targets: Vec::new(),
             energy_buf: Vec::new(),
             cargo_heads: HashMap::new(),
-            pulse_cursor: 0,
             spy: SpyGlobals::default(),
             pending: InfiltrateEffects::default(),
             extra_power_by_side: [0; 256],
             side_purse: [0; 256],
             heal: HealRules::default(),
+            healing: [[0; 2]; 256],
+            active_healing: false,
             any_cash: false,
             any_heal: false,
             any_facility: false,
@@ -237,8 +239,8 @@ impl Facilities {
         let tick = battle.tick_count();
         let oil = self.any_cash;
         let heal = self.heal_due(tick);
+        self.sync_wells(battle, meta);
         if oil {
-            self.sync_wells(battle, meta);
             self.tick_wells(battle, income);
         }
         if heal {
@@ -422,6 +424,9 @@ impl Facilities {
         self.heal = parse_heal_rules_indexed(&index);
         self.spy = parse_spy_globals(&index);
         let build_tech = parse_build_tech(&index);
+        let powers: HashMap<String, u32> = super::support::weapon_ids(
+            index.get("superweapontypes").copied().unwrap_or_default()
+        ).map(|(idx, _, lower)| (lower, idx)).collect();
         let refund_1000 = parse_refund_percent_1000(&index);
 
         let mut building_ids: Vec<String> = Vec::new();
@@ -471,11 +476,12 @@ impl Facilities {
                 self.any_facility = true;
                 self.facilities.insert(id.clone(), marks);
             }
-            let target = parse_infiltrate_target(&index, id, &build_tech);
+            let target = parse_infiltrate_target(&index, id, &build_tech, &powers);
             if target.radar
                 || target.power != 0
                 || target.storage > 0
                 || target.factory_kind != 0
+                || target.super_weapon.is_some()
                 || target.build_tech
             {
                 self.infiltrate_targets.insert(id.clone(), target);
@@ -502,22 +508,26 @@ impl Facilities {
     }
 
     fn lookup_facility(&self, type_id: &str) -> Option<FacilityMarks> {
-        if self.facilities.is_empty() {
+        Self::lookup_mark(&self.facilities, type_id)
+    }
+
+    fn lookup_mark<T: Copy>(table: &HashMap<String, T>, type_id: &str) -> Option<T> {
+        if table.is_empty() {
             return None;
         }
         // Metadata normally keeps the authored casing. This lookup is made
         // for every changing type in the active roster, every economy step.
         if !type_id.bytes().any(|b| b.is_ascii_uppercase()) {
-            return self.facilities.get(type_id).copied();
+            return table.get(type_id).copied();
         }
         if type_id.len() > crate::rules::MAX_NAME {
-            return self.facilities.get(&type_id.to_ascii_lowercase()).copied();
+            return table.get(&type_id.to_ascii_lowercase()).copied();
         }
         let mut buf = [0; crate::rules::MAX_NAME];
         let key = &mut buf[..type_id.len()];
         key.copy_from_slice(type_id.as_bytes());
         key.make_ascii_lowercase();
-        self.facilities.get(std::str::from_utf8(key).ok()?).copied()
+        table.get(std::str::from_utf8(key).ok()?).copied()
     }
 
     /// Merge rules facility marks into live sim Quarters (preserves shelter / claim).
@@ -560,21 +570,11 @@ impl Facilities {
         meta: &HashMap<u32, UnitMeta>,
         income: &mut [u32; 256],
     ) {
-        let pulses = battle.building_pulses();
-        if pulses.len() < self.pulse_cursor {
-            self.pulse_cursor = 0;
-        }
-        if self.pulse_cursor >= pulses.len() {
-            return;
-        }
-        let start = self.pulse_cursor;
-        let end = pulses.len();
-        // Copy so apply_infiltrated can mutably borrow battle (spend / grant / radar).
-        let mut batch = Vec::with_capacity(end.saturating_sub(start));
-        batch.extend_from_slice(&pulses[start..end]);
-        self.pulse_cursor = end;
-
-        for pulse in batch {
+        // Each pulse is Copy. Economy changes cannot append to this buffer.
+        let end = battle.building_pulses().len();
+        if end == 0 { return; }
+        for index in 0..end {
+            let pulse = battle.building_pulses()[index];
             match pulse {
                 BuildingPulse::Infiltrated { .. } => {
                     apply_infiltrated(
@@ -604,6 +604,8 @@ impl Facilities {
                 BuildingPulse::Repaired { .. } | BuildingPulse::Healed { .. } => {}
             }
         }
+        debug_assert_eq!(battle.building_pulses().len(), end);
+        battle.clear_building_pulses();
         // Fold spy credit *gains* into this-frame income. Victim *losses* stay in
         // `pending.side_credits` for [`Self::take_infiltrate_effects`] so the session
         // can debit opponent purses (income alone cannot represent a full wallet).
@@ -775,11 +777,24 @@ impl Facilities {
         ResolvedView { bonus, mobile }
     }
 
-    /// Align well map with living buildings; handle spawn / capture / loss / death.
+    pub(super) fn healing_period(&self, side: u8, organic: bool) -> Option<u32> {
+        let column = usize::from(!organic);
+        if self.healing[usize::from(side)][column] == 0 {
+            return None;
+        }
+        Some(if organic { self.heal.infantry_frames } else { self.heal.unit_frames })
+    }
+
+    /// Map ownership and readiness once for both healing and resource income.
     fn sync_wells(&mut self, battle: &Battle, meta: &HashMap<u32, UnitMeta>) {
-        if !self.any_cash {
+        if !self.any_cash && !self.any_heal {
             return;
         }
+        if self.active_healing {
+            self.healing.fill([0; 2]);
+            self.active_healing = false;
+        }
+        let prune = self.any_cash || self.heal_due(battle.tick_count());
         let epoch = self.sync_epoch.wrapping_add(1);
         self.sync_epoch = epoch;
 
@@ -790,13 +805,21 @@ impl Facilities {
                 continue;
             }
             if unit.kind != KIND_BASE {
-                if let Some(entry) = self.resolved.get_mut(&unit.id) {
+                if prune && let Some(entry) = self.resolved.get_mut(&unit.id) {
                     entry.epoch = epoch;
                 }
                 continue;
             }
             let tid = meta.get(&unit.id).and_then(|m| m.type_id.as_deref());
             let bonus = self.resolve(unit.id, tid).bonus;
+            if (bonus.infantry_gain > 0 || bonus.units_gain > 0)
+                && battle.is_combatant(unit.side) && battle.buildup(unit.id).is_none()
+            {
+                let counts = &mut self.healing[usize::from(unit.side)];
+                counts[0] = counts[0].saturating_add(bonus.infantry_gain);
+                counts[1] = counts[1].saturating_add(bonus.units_gain);
+                self.active_healing = true;
+            }
             let Some(rules) = bonus.cash else {
                 continue;
             };
@@ -851,7 +874,9 @@ impl Facilities {
             }
         }
         self.wells.retain(|_, w| w.epoch == epoch);
-        self.resolved.retain(|_, e| e.epoch == epoch);
+        if prune {
+            self.resolved.retain(|_, e| e.epoch == epoch);
+        }
     }
 
     fn tick_wells(&mut self, battle: &mut Battle, income: &mut [u32; 256]) {
@@ -905,46 +930,7 @@ impl Facilities {
             return;
         }
 
-        // Heal-only sessions never enter sync_wells; prune dead/missing rows on the
-        // same roster passes below (no extra collection scan per tick).
-        let prune = !self.any_cash;
-        if prune {
-            self.sync_epoch = self.sync_epoch.wrapping_add(1);
-        }
-        let epoch = self.sync_epoch;
-
-        // Living, Ready (no buildup), owned combatant buildings only — stack gains per side.
-        let mut infantry_gain = [0u32; 256];
-        let mut units_gain = [0u32; 256];
-        let mut any_gain = false;
-        for unit in battle.units() {
-            if unit.hp <= 0 || unit.kind != KIND_BASE {
-                continue;
-            }
-            if !battle.is_combatant(unit.side) {
-                continue;
-            }
-            let tid = meta.get(&unit.id).and_then(|m| m.type_id.as_deref());
-            // Resolve before Ready gate so heal-only prune keeps living buildup rows.
-            let bonus = self.resolve(unit.id, tid).bonus;
-            // BuildStatus.Ready ↔ no in-progress buildup window.
-            if battle.buildup(unit.id).is_some() {
-                continue;
-            }
-            let si = usize::from(unit.side);
-            if bonus.infantry_gain > 0 {
-                infantry_gain[si] = infantry_gain[si].saturating_add(bonus.infantry_gain);
-                any_gain = true;
-            }
-            if bonus.units_gain > 0 {
-                units_gain[si] = units_gain[si].saturating_add(bonus.units_gain);
-                any_gain = true;
-            }
-        }
-        if !any_gain {
-            if prune {
-                self.resolved.retain(|_, e| e.epoch == epoch);
-            }
+        if !self.active_healing {
             return;
         }
 
@@ -959,8 +945,8 @@ impl Facilities {
             }
             let si = usize::from(unit.side);
             let amount = match unit.kind {
-                KIND_INFANTRY if heal_inf && infantry_gain[si] > 0 => {
-                    h.infantry_amount.saturating_mul(i32::try_from(infantry_gain[si]).unwrap_or(i32::MAX))
+                KIND_INFANTRY if heal_inf && self.healing[si][0] > 0 => {
+                    h.infantry_amount.saturating_mul(i32::try_from(self.healing[si][0]).unwrap_or(i32::MAX))
                 }
                 KIND_TANK => {
                     let tid = meta.get(&unit.id).and_then(|m| m.type_id.as_deref());
@@ -970,13 +956,13 @@ impl Facilities {
                         0
                     } else if mobile.organic {
                         // Organic vehicles share the infantry arm / interval / amount.
-                        if heal_inf && infantry_gain[si] > 0 {
-                            h.infantry_amount.saturating_mul(i32::try_from(infantry_gain[si]).unwrap_or(i32::MAX))
+                        if heal_inf && self.healing[si][0] > 0 {
+                            h.infantry_amount.saturating_mul(i32::try_from(self.healing[si][0]).unwrap_or(i32::MAX))
                         } else {
                             0
                         }
-                    } else if heal_unt && units_gain[si] > 0 {
-                        h.unit_amount.saturating_mul(i32::try_from(units_gain[si]).unwrap_or(i32::MAX))
+                    } else if heal_unt && self.healing[si][1] > 0 {
+                        h.unit_amount.saturating_mul(i32::try_from(self.healing[si][1]).unwrap_or(i32::MAX))
                     } else {
                         0
                     }
@@ -993,9 +979,6 @@ impl Facilities {
             let _ = battle.heal_mobile(id, amount);
         }
         self.heal_targets.clear();
-        if prune {
-            self.resolved.retain(|_, e| e.epoch == epoch);
-        }
     }
 }
 
@@ -2148,12 +2131,17 @@ mod tests {
         let _ = fac.tick(&mut b, &meta);
         b.tick(); // 2 due
         let _ = fac.tick(&mut b, &meta);
+        assert_eq!(fac.healing_period(SIDE_PLAYER, true), Some(2));
+        assert_eq!(fac.healing_period(SIDE_PLAYER, false), None);
+        assert_eq!(fac.healing_period(SIDE_ENEMY, true), None);
         assert_eq!(hp_of(&b, 2), 43, "own infantry healed");
         assert_eq!(hp_of(&b, 3), 40, "foreign infantry untouched");
 
         assert!(!b.scenario_transfer(&[1], SIDE_ENEMY).is_empty());
         b.tick(); // 3
         let _ = fac.tick(&mut b, &meta);
+        assert_eq!(fac.healing_period(SIDE_PLAYER, true), None);
+        assert_eq!(fac.healing_period(SIDE_ENEMY, true), Some(2));
         b.tick(); // 4 due
         let _ = fac.tick(&mut b, &meta);
         assert!(b.shots().is_empty(), "unarmed hospital must not fire");
@@ -2833,6 +2821,13 @@ mod tests {
         fac.tick_by_side(&mut b, &meta, &mut income);
         let effects = fac.take_infiltrate_effects();
         assert_eq!(effects.power_blackout, &[(SIDE_ENEMY, 120)]);
+        assert_eq!(effects.cues, [InfiltrationCue {
+            tick: b.tick_count(), x: 3, y: 1, spy: SIDE_PLAYER, victim: SIDE_ENEMY,
+            kind: InfiltrationKind::Power,
+        }]);
+        assert!(b.building_pulses().is_empty());
+        fac.tick_by_side(&mut b, &meta, &mut income);
+        assert!(fac.take_infiltrate_effects().cues.is_empty());
     }
 
     #[test]

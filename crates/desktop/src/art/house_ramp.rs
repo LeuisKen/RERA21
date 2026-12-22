@@ -118,7 +118,7 @@ impl Art {
         }
     }
 
-    pub(super) fn owner_for_slot(&self, side: u8, slot: Option<u32>) -> Owner {
+    pub(crate) fn owner_for_slot(&self, side: u8, slot: Option<u32>) -> Owner {
         let campaign = slot.and_then(|s| self.campaign_paints.get(s as usize)).copied().flatten();
         Owner { side, campaign }
     }

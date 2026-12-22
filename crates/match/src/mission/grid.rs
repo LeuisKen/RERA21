@@ -207,6 +207,7 @@ mod tests {
             marquee: Some(true),
             selectable_combatant: true,
             ignore_auto: false,
+            threat_posed: None,
             low_threat_structure: false,
             unsellable: false,
             c4_delay: None,

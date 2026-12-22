@@ -6,7 +6,7 @@ use crate::battle::{KIND_BASE, LaserSplit};
 #[derive(Clone, Copy)]
 pub(super) struct Optics {
     pub id: u32,
-    pub fire_q16: i64,
+    pub firepower: crate::battle::VeteranRate,
 }
 
 impl Battle {
@@ -107,7 +107,7 @@ impl Battle {
                 collision = ImpactCollision::Wall;
             }
         }
-        let damage = Self::scale_q16(split.weapon.damage, optics.fire_q16);
+        let damage = optics.firepower.apply(split.weapon.damage);
         let from_air_height = self.air_height(parent.to_id);
         self.shot_buf.push(Shot {
             from: parent.from_id,
@@ -126,6 +126,8 @@ impl Battle {
             hull_yaw32: 0,
             effect: ShotEffect {
                 laser: Some(trace),
+                elite: parent.elite,
+                gunner_mode: parent.gunner_mode,
                 source_air_height: from_air_height,
                 target_air_height: self.air_height(to),
                 damage,
@@ -135,6 +137,8 @@ impl Battle {
         });
         let child = Flight {
             launch_row: None,
+            elite: parent.elite,
+            gunner_mode: parent.gunner_mode,
             inviso: split.inviso,
             cluster: split.cluster,
             rocket: 0,

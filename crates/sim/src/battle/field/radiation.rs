@@ -18,7 +18,7 @@
 
 use alloc::vec::Vec;
 
-use super::super::{Battle, KIND_BASE, MOBILITY_FLY, Q16};
+use super::super::{Battle, KIND_BASE, MOBILITY_FLY, VeteranRate};
 
 /// Soft reserve for simultaneous rad sites (grows past this; not a hard cap).
 const SITE_RESERVE: usize = 512;
@@ -484,7 +484,7 @@ fn rad_dose_hp(
     capped_level: u16,
     level_factor: u16,
     verse: i32,
-    veteran_armor_q16: i64,
+    veteran_armor: VeteranRate,
     crate_armor_1000: u16,
 ) -> i32 {
     if capped_level == 0 || level_factor == 0 || verse <= 0 {
@@ -493,12 +493,12 @@ fn rad_dose_hp(
     // Only modified armor needs the wider product. Keep the full fractional
     // damage through both denominators even with modded values.
     let raw = i64::from(capped_level) * i64::from(level_factor) * i64::from(verse);
-    if (veteran_armor_q16 <= 0 || veteran_armor_q16 == Q16) && crate_armor_1000 == 1000 {
+    if (veteran_armor.parts() <= 0 || veteran_armor == VeteranRate::ONE) && crate_armor_1000 == 1000 {
         return (raw / 1_000_000).min(i64::from(i32::MAX)) as i32;
     }
-    let veteran = if veteran_armor_q16 > 0 { veteran_armor_q16 } else { Q16 };
+    let veteran = if veteran_armor.parts() > 0 { veteran_armor.parts() } else { VeteranRate::SCALE };
     let denom = 1_000 * i128::from(veteran) * i128::from(crate_armor_1000.max(1));
-    ((i128::from(raw) * i128::from(Q16)) / denom).min(i128::from(i32::MAX)) as i32
+    ((i128::from(raw) * i128::from(VeteranRate::SCALE)) / denom).min(i128::from(i32::MAX)) as i32
 }
 
 /// Coalesce sorted pending rows with the same key (sum, clamp).
@@ -757,6 +757,7 @@ impl Battle {
             row.auto_left = None;
         }
         self.agents[ui].burst = Default::default();
+        self.record_deployment(ui, crate::battle::DeploymentChange::Stance(deployed));
     }
 
     fn tick_rad_deployers(&mut self) {
@@ -896,8 +897,8 @@ impl Battle {
                     .map(|s| usize::from(s.armor.min(10)))
                     .unwrap_or(0);
                 let verse = site_verses.get(armor).copied().unwrap_or(1000).max(0);
-                let vet = self.veteran_armor_q16(id);
-                let crate_armor = self.field_crate_bonuses(id).armor_1000;
+                let vet = self.veteran_mult_at(ui, crate::battle::AbilityBits::STRONGER);
+                let crate_armor = self.abilities.rows.get(ui).map_or(1000, |row| row.crate_bonus.armor_1000);
                 let applied = rad_dose_hp(capped, factor, verse, vet, crate_armor);
                 if applied <= 0 {
                     continue;
@@ -931,7 +932,7 @@ fn unpack_xy(key: u32) -> Option<(i32, i32)> {
 mod tests {
     use super::*;
     use crate::battle::{
-        AbilityBits, AbilityGlobals, KIND_BASE, KIND_INFANTRY, KIND_TANK, PowerupKind, Q16,
+        AbilityBits, AbilityGlobals, KIND_BASE, KIND_INFANTRY, KIND_TANK, PowerupKind, VeteranRate,
         SIDE_ENEMY, SIDE_PLAYER, Unit, UnitAbilityBind, UnitSpec, VeteranLevel,
         default_hp,
     };
@@ -1664,21 +1665,21 @@ mod tests {
     #[test]
     fn dose_keeps_fraction_until_verses_veteran_and_crate() {
         // Early floor(7×0.2)=1 then ×1.5 → 1; shared trunc yields 2.
-        assert_eq!(rad_dose_hp(7, 200, 1500, Q16, 1000), 2);
+        assert_eq!(rad_dose_hp(7, 200, 1500, VeteranRate::ONE, 1000), 2);
         assert_eq!(
-            rad_dose_hp(7, 200, 1000, Q16, 1000),
+            rad_dose_hp(7, 200, 1000, VeteranRate::ONE, 1000),
             1,
             "plain milliscale still floors once"
         );
         // 20 × 0.5 / 1.5 / 1.5 → trunc 4.
-        let vet = Q16 + Q16 / 2;
+        let vet = VeteranRate::from_parts(1_500_000_000);
         assert_eq!(rad_dose_hp(100, 200, 500, vet, 1500), 4);
         // Zero verse / factor / level skip without negative.
-        assert_eq!(rad_dose_hp(100, 200, 0, Q16, 1000), 0);
-        assert_eq!(rad_dose_hp(0, 200, 1000, Q16, 1000), 0);
+        assert_eq!(rad_dose_hp(100, 200, 0, VeteranRate::ONE, 1000), 0);
+        assert_eq!(rad_dose_hp(0, 200, 1000, VeteranRate::ONE, 1000), 0);
         // Probe may be 0 while a high verse still deals 1 after shared trunc.
-        assert_eq!(rad_dose_hp(3, 200, 1000, Q16, 1000), 0);
-        assert_eq!(rad_dose_hp(3, 200, 2000, Q16, 1000), 1);
+        assert_eq!(rad_dose_hp(3, 200, 1000, VeteranRate::ONE, 1000), 0);
+        assert_eq!(rad_dose_hp(3, 200, 2000, VeteranRate::ONE, 1000), 1);
     }
 
     #[test]
@@ -1695,7 +1696,7 @@ mod tests {
             open_map(6, 4),
         );
         let mut abilities = AbilityGlobals::default();
-        abilities.veteran.armor_q16 = Q16 + Q16 / 2;
+        abilities.veteran.armor = VeteranRate::from_parts(1_500_000_000);
         b.set_ability_globals(abilities);
         let mut verses = [1000i32; 11];
         verses[0] = 1500;
@@ -1776,7 +1777,7 @@ mod tests {
         b.tick_field();
         assert_eq!(
             hp1 - b.units[b.index_of(1).unwrap()].hp,
-            rad_dose_hp(5, 200, 1500, Q16, 1000),
+            rad_dose_hp(5, 200, 1500, VeteranRate::ONE, 1000),
             "post-decay dose matches shared trunc"
         );
 

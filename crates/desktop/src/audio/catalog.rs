@@ -10,7 +10,17 @@ pub(super) enum Bus {
     Voice,
     Speech,
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Utterance {
+    #[default]
+    Standard,
+    Queue,
+    Interrupt,
+    QueuedInterrupt,
+}
+
 pub(super) struct Spec {
+    pub utterance: Utterance,
     pub name: String,
     pub clips: Vec<usize>,
     pub bus: Bus,
@@ -74,6 +84,15 @@ impl Spec {
             range: number("Range", 10).max(1) as f32,
             priority,
             limit: number("Limit", 0).max(0) as usize,
+            utterance: if kind("queue") {
+                Utterance::Queue
+            } else if kind("interrupt") {
+                Utterance::Interrupt
+            } else if kind("queued_interrupt") {
+                Utterance::QueuedInterrupt
+            } else {
+                Utterance::Standard
+            },
             global: kind("global"),
             local: kind("local"),
             shroud: kind("shroud"),

@@ -51,6 +51,35 @@ impl Battle {
         self.can_place_water_ignoring(x, y, w, h, None)
     }
 
+    /// Script gathering needs a clear 3x3 area for the leader's locomotor.
+    /// Search in rings without changing the simulation random stream.
+    pub fn team_assembly_cell(&self, leader: u32, x: i32, y: i32) -> Option<(i32, i32)> {
+        if !self.in_bounds(x, y) || self.width < 3 || self.height < 3 {
+            return None;
+        }
+        let mode = self.agents[self.index_of(leader)?].mobility;
+        let open = |&(cx, cy): &(i32, i32)| {
+            (cy - 1..=cy + 1).all(|ty| (cx - 1..=cx + 1).all(|tx| {
+                self.cell_index(tx, ty).is_some_and(|cell| {
+                    self.cell_playable(tx, ty)
+                        && self.terrain_passable_at(cell, mode)
+                        && self.layer_mark(cell, mode) == 0
+                })
+            }))
+        };
+        if open(&(x, y)) {
+            return Some((x, y));
+        }
+        for r in 1..self.width.max(self.height) {
+            let mut options = launch_ring(x, y, r).filter(open);
+            let count = options.clone().count();
+            if count != 0 {
+                return options.nth(self.tick.saturating_sub(1) as usize % count);
+            }
+        }
+        None
+    }
+
     /// Initial naval rendezvous is the centre of a clear five-cell-wide
     /// launch area. A preplaced yard opens before painting its own footprint.
     pub fn shipyard_rendezvous(&self, producer: u32, x: i32, y: i32) -> Option<(i32, i32)> {
@@ -645,6 +674,14 @@ impl Battle {
         let old_x = self.units[ui].x;
         let old_y = self.units[ui].y;
         let local = self.morph_occ_local_ok(ui, (old_x, old_y), (x, y), kind, (w, h));
+        if kind != self.units[ui].kind {
+            self.record_deployment(ui, if kind == KIND_BASE {
+                super::DeploymentChange::Unfold
+            } else {
+                super::DeploymentChange::Pack
+            });
+            self.agents[ui].catalog_index = None;
+        }
 
         self.units[ui].x = x;
         self.units[ui].y = y;
@@ -981,6 +1018,10 @@ impl Battle {
 
     /// True when a living ground unit or reserved footprint other than `ignore_id` covers the cell.
     /// Air (`MOBILITY_FLY`) units share the cell with buildings and never block placement/morph.
+    pub(super) fn structure_on_cell(&self, x: i32, y: i32) -> bool {
+        self.cell_held_where(x, y, |u| u.kind == KIND_BASE)
+    }
+
     fn cell_held_by_other(&self, x: i32, y: i32, ignore_id: Option<u32>) -> bool {
         self.cell_held_where(x, y, |unit| Some(unit.id) != ignore_id)
     }
@@ -1731,6 +1772,22 @@ mod tests {
         b.set_surfaces(water_rect(10, 10, 2, 2, 5, 5), open_map(10, 10));
         assert!(b.set_mobility(1, MOBILITY_WATER));
         b
+    }
+
+    #[test]
+    fn assembly_uses_leader_surface_and_rejects_landlocked_ships() {
+        let mut b = Battle::new(
+            10, 10,
+            vec![u(1, SIDE_PLAYER, crate::battle::KIND_TANK, 2, 2), u(2, SIDE_PLAYER, KIND_INFANTRY, 9, 9)],
+            open_map(10, 10),
+        );
+        b.set_surfaces(water_rect(10, 10, 2, 2, 4, 4), open_map(10, 10));
+        assert!(b.set_mobility(1, MOBILITY_WATER));
+        assert_eq!(b.team_assembly_cell(1, 7, 7), Some((4, 4)));
+        assert_eq!(b.team_assembly_cell(2, 7, 7), Some((7, 7)));
+        b.set_surfaces(open_map(10, 10), open_map(10, 10));
+        assert_eq!(b.team_assembly_cell(1, 7, 7), None);
+        assert_eq!(b.team_assembly_cell(99, 7, 7), None);
     }
 
     #[test]

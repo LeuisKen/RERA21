@@ -182,6 +182,9 @@ pub fn draw(
 
     // Bridge shadows have darkened the water. Solid deck pixels and hulls
     // are still pending, so they occlude individual trail pixels naturally.
+    if let Some(session) = session {
+        decor.paint_crates(c, land, cam, session, light);
+    }
     art.paint_wakes(c, land, cam, snap.tick, light);
     art.paint_ground_effects(c, land, cam, snap.tick, light);
     if let BattleResponse::State { descents: Some(drops), .. } = state {
@@ -346,7 +349,14 @@ fn selection_index(ids: &[u32]) -> Cow<'_, [u32]> {
 
 /// Only the current visibility-filtered snapshot contributes markers. Keep its
 /// depth order through compositing, even when an elevated bar projects over fog.
+struct UnitMark {
+    at: (i32, i32),
+    infantry: bool,
+    rank: u8,
+}
+
 struct UnitMarkers<'a> {
+    status: Vec<UnitMark>,
     order: Vec<(&'a Pose, &'a UnitDto)>,
     selected: Cow<'a, [u32]>,
     groups: Vec<Option<u8>>,
@@ -426,6 +436,7 @@ fn draw_units<'a>(
 
     // Detached shadows are painted onto the surface, never on top of a body.
     art.paint_falling_shadows(c, land, cam, snap.tick);
+    paint_wrecks(c, lib, art, session, cam, snap.tick, light, true);
     let hover_shadows = session.into_iter().flat_map(|s| s.visible_hover_clearances())
         .filter_map(|(id, _)| {
             let unit = unit_by_id(snap.units, id)?;
@@ -455,6 +466,7 @@ fn draw_units<'a>(
     // also drives the visible front edges and the health strip in pass 2.
     let selected = selection_index(&input.selected);
     let mut markers = UnitMarkers {
+        status: Vec::new(),
         order,
         groups: groups::selected_slots(&selected, &input.groups),
         selected,
@@ -501,6 +513,19 @@ fn draw_units<'a>(
         if air_pending && unit.air_height != 0 {
             art.paint_air_impacts(c, cam, snap.tick, light);
             air_pending = false;
+        }
+        let mut flash = pose.flash_q8;
+        if unit.kind != KIND_BASE
+            && let Some(session) = session
+            && let Some((rank, age)) = session.rank_insignia(unit)
+            && !session.camouflage(unit.id).is_some_and(|form| form.terrain.is_some())
+        {
+            flash = flash.max(art.pips.highlight(age));
+            markers.status.push(UnitMark {
+                at: (pose.x, pose.y),
+                infantry: unit.kind == KIND_INFANTRY,
+                rank,
+            });
         }
         // Product already painted between factory door layers (any depth order).
         if door_skip.contains(&unit.id) {
@@ -634,9 +659,14 @@ fn draw_units<'a>(
                 } else {
                     opacity
                 };
-                let mut gain = light.body_in_shade(land, unit, pose.flash_q8, shade);
+                let mut gain = light.body_in_shade(land, unit, flash, shade);
+                if unit.kind == KIND_VEHICLE
+                    && let Some(dim) = session.and_then(|s| s.inactive_brightness(unit.id))
+                {
+                    gain.modulate(dim);
+                }
                 if let Some((_, intensity)) = curtain {
-                    gain.curtain(intensity);
+                    gain.modulate(intensity);
                 }
                 gain.designation = designation.filter(|mask| *mask != [0; 3]);
                 if unit.kind == KIND_BASE {
@@ -696,6 +726,7 @@ fn draw_units<'a>(
     if air_pending {
         art.paint_air_impacts(c, cam, snap.tick, light);
     }
+    paint_wrecks(c, lib, art, session, cam, snap.tick, light, false);
     markers.hover = hover.resolve(order, &door_plans, &door_skip, |pose, unit, (x, y)| {
         let tid = unit_type_id_ref(unit);
         !tid.is_empty()
@@ -706,6 +737,41 @@ fn draw_units<'a>(
     markers
 }
 
+fn paint_wrecks(
+    c: &mut Canvas, lib: &Library, art: &mut Art, session: Option<&BattleSession>,
+    cam: (i32, i32), tick: u32, light: crate::lighting::FrameLight<'_>, shadow: bool,
+) {
+    let Some(session) = session else { return };
+    for (body, tid) in session.visible_wrecks() {
+        let [x, y, z] = body.position;
+        let lift = if shadow { body.floor } else { z };
+        let at = world_to_screen(cam, crate::motion::project_leptons(x.into(), y.into(), lift.into()));
+        if !unit_near_view(at.0, at.1) { continue; }
+        let pose = SpritePose {
+            kind: KIND_VEHICLE,
+            owner: art.owner_for_slot(body.side, body.house),
+            facing: crate::motion::map_facing_from_yaw32(body.yaw),
+            frame: tick,
+            chassis_yaw32: Some(body.yaw),
+            turret_yaw32: body.turret,
+            turret_model: 0,
+            incline: crate::art::Incline::default().with_roll(-body.roll_mrad).with_pitch(body.pitch_mrad),
+            panicked: false,
+            stance: None,
+            idle: None,
+        };
+        if let Some((image, ox, oy)) = art.flight_sprite(lib, tid, body.id, tick, pose, None, shadow) {
+            if shadow {
+                c.blit(image, at.0 + ox, at.1 + oy);
+            } else {
+                let cell = ((x + 128).div_euclid(256), (y + 128).div_euclid(256),
+                    (body.floor / 104).clamp(0, 255) as u8);
+                c.blit_gain(image, at.0 + ox, at.1 + oy, light.falling_vehicle(cell, body.aircraft));
+            }
+        }
+    }
+}
+
 fn finish_world(
     c: &mut Canvas,
     markers: &UnitMarkers<'_>,
@@ -713,6 +779,9 @@ fn finish_world(
     cargo: &[CargoDto],
     session: Option<&BattleSession>,
 ) {
+    for mark in &markers.status {
+        art.pips.draw_rank(c, mark.at, mark.infantry, mark.rank);
+    }
     if markers.selected.is_empty() && markers.inspected.is_none() && markers.hover.is_none() {
         return;
     }
@@ -737,6 +806,9 @@ fn finish_world(
             art.pips.draw_unit(
                 c, (pose.x, pose.y), unit.kind, unit_type_id_ref(unit), health, selected, badge,
             );
+            if let Some((organic, dim)) = session.and_then(|s| s.repair_indicator(unit)) {
+                art.pips.draw_repair(c, (pose.x, pose.y), unit.kind == KIND_INFANTRY, organic, dim);
+            }
             if let (KIND_VEHICLE, Some(session)) = (unit.kind, session) {
                 art.pips.draw_capacity(c, (pose.x, pose.y), unit, cargo, session);
             }
@@ -1163,7 +1235,7 @@ fn unit_sprite<'a>(
         if swimming || posture.is_some_and(|(prone, _)| prone) { None }
         else { art.sentry_idle_frame(lib, type_id, facing, sentry?) }
     });
-    let unloading=unit.kind==KIND_VEHICLE && session.and_then(|s|s.miner_view(unit.id)).is_some_and(|v|v.unloading);
+    let unloading = unit.kind == KIND_VEHICLE && session.is_some_and(|s| s.miner_unloading(unit.id));
     let empty = (unit.kind == KIND_VEHICLE && !unloading && session.is_some_and(|s| s.empty_launcher(unit.id)))
         .then(|| art.empty_hull(lib, type_id)).flatten();
     let alternate=unloading.then(||art.unloading_class(lib,type_id)).flatten();
@@ -2398,6 +2470,7 @@ mod tests {
         let poses = [pick_pose(2, ORIGIN_X, y), pick_pose(3, ORIGIN_X + 120, y)];
         let (order, _) = visible_order(&poses, snap.units, &art, |_| false);
         let mut markers = UnitMarkers {
+            status: Vec::new(),
             order,
             selected: Cow::Borrowed(&[3]),
             groups: Vec::new(),
@@ -2677,6 +2750,8 @@ mod tests {
             impact_light: None,
             animation_id: 0,
             rotary_pair: None,
+            gunner_mode: None,
+            elite: false,
             source_air_height: 0,
             target_air_height: 0,
             arc: None,
@@ -2785,6 +2860,8 @@ mod tests {
                 impact_light: None,
                 animation_id: 0,
                 rotary_pair: None,
+                gunner_mode: None,
+                elite: false,
                 source_air_height: 0,
                 target_air_height: 0,
                 arc: None,
@@ -2814,6 +2891,8 @@ mod tests {
                 impact_light: None,
                 animation_id: 0,
                 rotary_pair: None,
+                gunner_mode: None,
+                elite: false,
                 source_air_height: 0,
                 target_air_height: 0,
                 arc: None,
@@ -2879,6 +2958,8 @@ mod tests {
             impact_light: None,
             animation_id: 0,
             rotary_pair: None,
+            gunner_mode: None,
+            elite: false,
             source_air_height: 0,
             target_air_height: 0,
             arc: None,
@@ -2905,6 +2986,8 @@ mod tests {
             impact_light: None,
             animation_id: 0,
             rotary_pair: None,
+            gunner_mode: None,
+            elite: false,
             source_air_height: 0,
             target_air_height: 0,
             arc: None,

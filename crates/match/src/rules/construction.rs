@@ -19,7 +19,7 @@ impl Construction {
         if frames < 2 || minutes < 0.0 {
             return None;
         }
-        let interval = body_ticks(minutes) / u32::from(frames);
+        let interval = minute_ticks(minutes) / u32::from(frames);
         Some(Self { frames, interval })
     }
 
@@ -41,7 +41,7 @@ impl Construction {
 /// Truncate the product of the stored binary minutes and 900 before
 /// distributing ticks. For example, .06 is stored just below 6/100; a
 /// rounded multiplication alone would incorrectly promote its budget to 54.
-fn body_ticks(minutes: f64) -> u32 {
+pub(super) fn minute_ticks(minutes: f64) -> u32 {
     let rounded = minutes * 900.0;
     if rounded >= f64::from(u32::MAX) {
         return u32::MAX;
@@ -60,12 +60,12 @@ mod tests {
 
     #[test]
     fn body_intervals_truncate_before_advancing() {
-        assert_eq!(body_ticks(0.06), 53);
-        assert_eq!(body_ticks(0.05), 45);
-        assert_eq!(body_ticks(0.25), 225);
-        assert_eq!(body_ticks(0.0), 0);
+        assert_eq!(minute_ticks(0.06), 53);
+        assert_eq!(minute_ticks(0.05), 45);
+        assert_eq!(minute_ticks(0.25), 225);
+        assert_eq!(minute_ticks(0.0), 0);
         for (frames, interval) in [(18, 2), (25, 2), (26, 2), (27, 1), (29, 1), (31, 1), (54, 0)] {
-            assert_eq!(body_ticks(0.06) / frames, interval);
+            assert_eq!(minute_ticks(0.06) / frames, interval);
         }
     }
 }

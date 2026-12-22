@@ -39,7 +39,7 @@ impl Battle {
         // reserved long before arrival, when next-leg momentum is already zero.
         let pace = if m.sail.underway() {
             let base = (a.spec?.speed.min(100) * 256 / 100).min(255);
-            m.sail.ground_speed(Self::scale_u16_q16(base, self.veteran_speed_q16(self.units[i].id)))
+            m.sail.ground_speed(self.veteran_speed_at(i).apply_u16(base))
         } else if m.track_clock && a.move_cooldown != 0 {
             Some(m.track.speed())
         } else if m.pace != 0 {
@@ -99,7 +99,7 @@ impl Battle {
             // Pivoting between strides resets the track budget, but does
             // not cancel the drive or change the vehicle's rated speed.
             let base = (self.agents[ti].spec?.speed.min(100) * 256 / 100).min(255);
-            Self::scale_u16_q16(base, self.veteran_speed_q16(target.id))
+            self.veteran_speed_at(ti).apply_u16(base)
         };
         let centre = self.surface_position_at(ai).0;
         let origin = self.shell_origin(ai, gun.mount, yaw, hull);

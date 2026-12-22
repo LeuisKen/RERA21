@@ -240,6 +240,8 @@ impl Playing {
                 _ => 0,
             };
             (0, -lift)
+        } else if matches!(e.kind, CombatVisualKind::CratePickup(_)) {
+            (0, -crate::motion::height_pixels(200.0))
         } else if e.kind == CombatVisualKind::BuildingDeath && self.origin.is_some() {
             // Each blast has its own simulated world position.
             (0, 0)
@@ -782,6 +784,11 @@ impl Art {
             CombatVisualKind::WarpAway => self.chrono_clip(lib, "WarpAway"),
             CombatVisualKind::ReactorTransfer { .. }
             | CombatVisualKind::RotaryReport { .. }
+            | CombatVisualKind::Crushed
+            | CombatVisualKind::ShipSinking
+            | CombatVisualKind::CrashStarted
+            | CombatVisualKind::CrashImpact
+            | CombatVisualKind::Promoted { .. }
             | CombatVisualKind::BunkerWalls { .. } => return,
             CombatVisualKind::ChronoSparkle(_) => self.chrono_clip(lib, "ChronoSparkle1"),
             CombatVisualKind::ChronoBlast { destination } =>
@@ -795,12 +802,14 @@ impl Art {
                 }
                 return;
             }
-            CombatVisualKind::BridgeBlast | CombatVisualKind::ChargeBlast => tid.and_then(|name| self.clip(lib, name)),
+            CombatVisualKind::BridgeBlast | CombatVisualKind::ChargeBlast
+            | CombatVisualKind::CratePickup(_) => tid.and_then(|name| self.clip(lib, name)),
             CombatVisualKind::ImpactDebris if tid.is_none() => {
                 if let Some(loss) = loss { self.note_metallic(lib, event, loss); }
                 return;
             }
-            CombatVisualKind::ImpactDebris | CombatVisualKind::VehicleDeath
+            CombatVisualKind::AirLoss { .. } | CombatVisualKind::WreckImpact { .. }
+            | CombatVisualKind::ImpactDebris | CombatVisualKind::VehicleDeath
             | CombatVisualKind::BuildingDeath => tid.zip(loss).and_then(|(id, plan)| {
                 self.combat_loss_prepared(lib, event, id, plan)
             }),
@@ -842,7 +851,8 @@ impl Art {
                 delay: 0,
             };
             match event.kind {
-                CombatVisualKind::VehicleDeath | CombatVisualKind::BuildingDeath => {
+                CombatVisualKind::AirLoss { .. } | CombatVisualKind::WreckImpact { .. }
+                | CombatVisualKind::VehicleDeath | CombatVisualKind::BuildingDeath => {
                     self.effects.vehicle_blasts.push(playing);
                 }
                 CombatVisualKind::WarpOut(_) | CombatVisualKind::WarpArrival { .. } | CombatVisualKind::WarpAway =>

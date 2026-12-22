@@ -1,6 +1,7 @@
 //! Support / superweapon catalog: charge, grant, activate, and effect drive.
 //! Paradrop flights stay in [`flights`]; other SW effects live under powers/*.
 
+mod automatic;
 mod chrono;
 mod flights;
 mod powers;
@@ -16,7 +17,14 @@ use serde::Serialize;
 
 use self::chrono::{ChronoEffect, ChronoGlobals};
 use self::flights::Flights;
-use self::powers::{PowerGlobals, PowerKind, Powers};
+use self::powers::{PowerGlobals, Powers};
+pub use powers::PowerKind;
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum PowerCue {
+    Ready(PowerKind),
+    Detected { list_index: u32 },
+}
 use self::strikes::{
     ForceShieldEffect, GeneticEffect, IronCurtainEffect, NukeEffect, PsychicDominatorEffect,
     PsychicRevealEffect, SpyPlaneEffect, StrikeGlobals,
@@ -60,6 +68,9 @@ struct WeaponDef {
     /// Sequential index in `SuperWeaponTypes` (gaps from skipped names still count).
     rules_index: u32,
     is_powered: bool,
+    auxiliary: Option<String>,
+    alert_defenders: bool,
+    show_timer: bool,
     kind: PowerKind,
     missile: Option<std::sync::Arc<nuclear::MissileRules>>,
     /// Authored tactical display parameters only, never part of simulation damage.
@@ -74,6 +85,7 @@ struct WeaponDef {
 
 #[derive(Clone, Debug)]
 struct Charge {
+    order: u64,
     remaining: u32,
     ready: bool,
     paused: bool,
@@ -81,7 +93,7 @@ struct Charge {
     timer: bool,
 }
 
-/// Team script superweapon step (mirrors baseline getTeamSuperStep).
+/// Result of a team requesting one of its own support powers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum TeamSuperStep {
     Fired,
@@ -146,7 +158,13 @@ pub(crate) struct Support {
     /// Lowercased type id → MissileSpawn.
     missile_spawn: HashMap<String, bool>,
     warhead_intro_ticks: u32,
-    super_limits: HashMap<String, (usize, u32)>,
+    primary_hosts: HashMap<String, (usize, Option<u32>)>,
+    completed_hosts: HashSet<u32>,
+    live_hosts: HashSet<u32>,
+    initialized: bool,
+    strategy: automatic::Strategy,
+    grant_order: u64,
+    pub(super) cues: Vec<PowerCue>,
     housings: BTreeMap<u32, Housing>,
     /// ChronoSphere source pending a ChronoWarp / second click: (catalog_idx, x, y, side).
     pending_chrono: Option<(usize, i32, i32, u8)>,
@@ -160,7 +178,39 @@ pub(crate) struct Support {
     iron_frames: u32,
 }
 
+/// Public tactical clocks. A hidden ability never exposes its cooldown.
+pub struct TacticalClock<'a> {
+    pub side: u8,
+    pub order: u64,
+    pub weapon: Option<&'a str>,
+    pub remaining: u32,
+}
+
 impl super::BattleSession {
+    pub fn tactical_clocks(&self) -> impl Iterator<Item = TacticalClock<'_>> {
+        let support = &self.support;
+        let powers = support.owned.iter().filter_map(move |(&(side, idx), charge)| {
+            let def = &support.catalog[idx];
+            if !def.show_timer || (self.mission.is_some() && charge.paused
+                && charge.remaining == support.full_total(side, idx)) {
+                return None;
+            }
+            Some(TacticalClock { side, order: charge.order, weapon: Some(&def.key),
+                remaining: charge.remaining })
+        });
+        let outages = std::iter::once((SIDE_PLAYER, self.factory.blackout_frames()))
+            .chain(self.opponents.iter().map(|o| (o.side(), o.blackout_frames())))
+            .filter(|&(_, remaining)| remaining > 0)
+            .map(|(side, remaining)| TacticalClock {
+                side, order: u64::MAX, weapon: None, remaining,
+            });
+        powers.chain(outages)
+    }
+
+    pub fn drain_power_cues(&mut self) -> impl Iterator<Item = PowerCue> + '_ {
+        self.support.cues.drain(..)
+    }
+
     /// Bind weather artwork, impact materials and animation lifetimes at scenario load.
     pub fn configure_lightning(
         &mut self, bolts: Vec<u32>, explosion: &str, duration: u32,
@@ -183,6 +233,18 @@ impl super::BattleSession {
             })
         })
     }
+}
+
+/// Number unique entries in rules order, including names without a loaded section.
+pub(super) fn weapon_ids(list: &[(String, String)]) -> impl Iterator<Item = (u32, &str, String)> {
+    let mut seen = HashSet::with_capacity(list.len());
+    list.iter().filter_map(move |(_, name)| {
+        let id = name.trim();
+        if id.is_empty() { return None; }
+        let lower = id.to_ascii_lowercase();
+        let idx = seen.len() as u32;
+        seen.insert(lower.clone()).then_some((idx, id, lower))
+    })
 }
 
 impl Support {
@@ -259,8 +321,13 @@ impl Support {
         sky.dominator_ambient_1000=ambient;
     }
 
-    /// Parse `SuperWeaponTypes` / building mounts / General lists once.
+    #[cfg(test)]
     pub(crate) fn new(sections: Option<&Sections>, faction: u8) -> Self {
+        Self::for_session(sections, faction, None)
+    }
+
+    /// Keep rule indices stable even when the lobby removes a power.
+    pub(super) fn for_session(sections: Option<&Sections>, faction: u8, rules: Option<&Rules>) -> Self {
         let mut support = Self::default();
         support.minor_super_ready_1000 = 120;
         support.iron_frames = 750;
@@ -268,8 +335,11 @@ impl Support {
             return support;
         };
         let index = section_index(sections);
-        support.ingest_weapons(&index);
+        support.ingest_weapons(&index, rules);
         support.ingest_buildings(&index);
+        if !support.catalog.is_empty() {
+            support.strategy = automatic::Strategy::load(&index);
+        }
         support.ingest_flags(&index);
         support.ingest_globals(&index);
         support.squad_faction.insert(SIDE_PLAYER, faction);
@@ -312,7 +382,7 @@ impl Support {
         } else {
             // charge/recharge ≤ 1 − aiMinorSuperReadyPercent
             let threshold_1000 = 1000u32.saturating_sub(self.minor_super_ready_1000);
-            charge.remaining.saturating_mul(1000) / total.max(1) <= threshold_1000
+            u64::from(charge.remaining) * 1000 <= u64::from(total) * u64::from(threshold_1000)
         };
         TeamSuperGate {
             present: true,
@@ -368,16 +438,10 @@ impl Support {
             let Some(idx) = self.team_weapon_idx(side, PowerKind::ChronoSphere) else {
                 return TeamSuperStep::Skipped;
             };
-            let delay = self.globals.chrono.delay;
-            self.powers
-                .add_chrono(ChronoEffect::new(side, sx, sy, dx, dy, delay));
-            self.reset_charge(side, idx);
-            if let Some(w) = self.chrono_warp_idx {
-                if self.owned.contains_key(&(side, w)) {
-                    self.reset_charge(side, w);
-                }
+            self.commit_chrono(side, idx, sx, sy, dx, dy);
+            if self.pending_chrono.is_some_and(|(_, _, _, owner)| owner == side) {
+                self.pending_chrono = None;
             }
-            self.pending_chrono = None;
             return TeamSuperStep::Fired;
         }
         if gate.nearly {
@@ -404,6 +468,7 @@ impl Support {
         for shell in self.housings.values_mut() {
             shell.present = false;
         }
+        self.live_hosts.clear();
         let mut lower_buf = [0u8; GRANT_KEY_CAP];
         for unit in battle.units() {
             if unit.hp <= 0 || unit.kind != KIND_BASE {
@@ -415,9 +480,6 @@ impl Support {
             if !side_ok {
                 continue;
             }
-            if battle.is_controlled(unit.id) {
-                continue;
-            }
             let Some(type_id) = meta.get(&unit.id).and_then(|m| m.type_id.as_deref()) else {
                 continue;
             };
@@ -425,8 +487,31 @@ impl Support {
             else {
                 continue;
             };
+            let primary = lookup_type(&self.primary_hosts, type_id, &mut lower_buf).copied();
+            if let Some((idx, _)) = primary
+                && battle.buildup(unit.id).is_none()
+            {
+                self.live_hosts.insert(unit.id);
+                if self.initialized && !self.completed_hosts.contains(&unit.id)
+                    && battle.skirmish_configured() && !battle.skirmish_eliminated(SIDE_PLAYER)
+                    && unit.side != SIDE_PLAYER && !battle.orders_allied(unit.side, SIDE_PLAYER)
+                    && !battle.is_controlled(unit.id)
+                {
+                    let def = &self.catalog[idx];
+                    if def.auxiliary.as_ref().is_none_or(|aux| battle.units().iter().any(|other| {
+                        other.kind == KIND_BASE && other.hp > 0 && other.side == unit.side
+                            && meta.get(&other.id).and_then(|m| m.type_id.as_deref())
+                                .is_some_and(|id| id.eq_ignore_ascii_case(aux))
+                    })) {
+                        self.cues.push(PowerCue::Detected { list_index: def.rules_index });
+                    }
+                }
+            }
+            if battle.is_controlled(unit.id) {
+                continue;
+            }
             self.sync_granted.extend(indices.iter().map(|&idx| (unit.side, idx)));
-            if let Some(&(idx, limit)) = lookup_type(&self.super_limits, type_id, &mut lower_buf) {
+            if let Some((idx, Some(limit))) = primary {
                 let key = (unit.side, idx);
                 let shell = self.housings.entry(unit.id).or_insert_with(|| Housing {
                     key,
@@ -440,6 +525,8 @@ impl Support {
                 shell.present = true;
             }
         }
+        std::mem::swap(&mut self.live_hosts, &mut self.completed_hosts);
+        self.initialized = true;
         self.housings.retain(|_, shell| shell.present);
         self.sync_granted.extend(self.gifts.keys().copied());
         self.sync_granted.sort_unstable();
@@ -459,7 +546,9 @@ impl Support {
             match self.owned.get_mut(&key) {
                 Some(charge) => apply_power(charge, is_powered, side_powered),
                 None => {
+                    self.grant_order += 1;
                     let mut charge = Charge {
+                        order: self.grant_order,
                         remaining: if gift_ready { 0 } else { total },
                         ready: gift_ready,
                         paused: false,
@@ -493,7 +582,7 @@ impl Support {
         meta: &mut HashMap<u32, UnitMeta>,
         next_id: &mut u32,
     ) {
-        for charge in self.owned.values_mut() {
+        for (&(side, idx), charge) in &mut self.owned {
             if !charge.timer {
                 continue;
             }
@@ -502,6 +591,9 @@ impl Support {
             }
             if !charge.paused && !charge.ready && charge.remaining == 0 {
                 charge.ready = true;
+                if side == SIDE_PLAYER {
+                    self.cues.push(PowerCue::Ready(self.catalog[idx].kind));
+                }
             }
         }
         for shell in self.housings.values_mut() {
@@ -615,6 +707,9 @@ impl Support {
         let remaining = remaining_from_percent(total, percent as u32);
         charge.remaining = remaining;
         if remaining == 0 {
+            if !charge.ready && side == SIDE_PLAYER && !charge.paused {
+                self.cues.push(PowerCue::Ready(self.catalog[idx].kind));
+            }
             charge.ready = true;
         }
         // Sticky ready: baseline uses `isReady ||= remaining === 0` only.
@@ -638,6 +733,9 @@ impl Support {
         self.gifts.insert((side, idx), one_time);
         let total = self.full_total(side, idx);
         let key = (side, idx);
+        if one_time && side == SIDE_PLAYER && self.owned.get(&key).is_none_or(|c| !c.ready) {
+            self.cues.push(PowerCue::Ready(self.catalog[idx].kind));
+        }
         match self.owned.get_mut(&key) {
             Some(charge) if one_time => {
                 charge.remaining = 0;
@@ -646,9 +744,11 @@ impl Support {
             }
             Some(_) => {}
             None => {
+                self.grant_order += 1;
                 self.owned.insert(
                     key,
                     Charge {
+                        order: self.grant_order,
                         remaining: if one_time { 0 } else { total },
                         ready: one_time,
                         paused: false,
@@ -718,6 +818,14 @@ impl Support {
         let Some(&idx) = self.by_id.get(&key.to_ascii_lowercase()) else {
             return false;
         };
+        self.activate_index(side, idx, x, y, battle, rules, meta, next_id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn activate_index(
+        &mut self, side: u8, idx: usize, x: i32, y: i32,
+        battle: &mut Battle, rules: &Rules, meta: &mut HashMap<u32, UnitMeta>, next_id: &mut u32,
+    ) -> bool {
         let kind = self.catalog[idx].kind;
 
         // ChronoWarp post-click completes a pending ChronoSphere source.
@@ -762,6 +870,9 @@ impl Support {
         };
         if !launched {
             return false;
+        }
+        if self.catalog[idx].alert_defenders {
+            self.strategy.alert(battle, meta, (x, y));
         }
         self.reset_charge(side, idx);
         true
@@ -833,12 +944,22 @@ impl Support {
         self.force_activate(side, &key, x, y, battle, rules, meta, next_id)
     }
 
-    fn reset_charge(&mut self, side: u8, idx: usize) {
+    pub(super) fn sabotage(&mut self, side: u8, rule: u32) {
+        if let Some(&idx) = self.by_rule.get(&rule) {
+            self.restart_charge(side, idx);
+        }
+    }
+
+    fn restart_charge(&mut self, side: u8, idx: usize) {
         let total = self.full_total(side, idx);
         if let Some(charge) = self.owned.get_mut(&(side, idx)) {
             charge.remaining = total;
             charge.ready = false;
         }
+    }
+
+    fn reset_charge(&mut self, side: u8, idx: usize) {
+        self.restart_charge(side, idx);
         // One-time gifts drop after fire (baseline remove + re-add from building).
         if self.gifts.get(&(side, idx)).copied().unwrap_or(false) {
             self.gifts.remove(&(side, idx));
@@ -1036,7 +1157,7 @@ impl Support {
         }
     }
 
-    /// Ready owned keys for `side` (AI / campaign planners).
+    #[cfg(test)]
     pub(super) fn ready_keys(&self, side: u8, out: &mut Vec<String>) {
         out.clear();
         for (&(s, idx), charge) in &self.owned {
@@ -1057,28 +1178,17 @@ impl Support {
             || vision.is_none_or(|v| v.is_explored(d.x, d.y)))
     }
 
-    fn ingest_weapons(&mut self, index: &HashMap<String, &[(String, String)]>) {
+    fn ingest_weapons(&mut self, index: &HashMap<String, &[(String, String)]>, rules: Option<&Rules>) {
         let Some(list) = index.get("superweapontypes") else {
             return;
         };
-        // Mirror baseline SuperWeaponTypes indexing: unique names get sequential ids;
-        // only entries with a rules section are actionable for 129/132/133.
-        let mut rules_index = 0u32;
-        let mut seen = HashSet::new();
-        for (_k, name) in *list {
-            let id = name.trim();
-            if id.is_empty() {
-                continue;
-            }
-            let lower = id.to_ascii_lowercase();
-            if !seen.insert(lower.clone()) {
-                continue;
-            }
-            let idx = rules_index;
-            rules_index = rules_index.saturating_add(1);
+        for (idx, id, lower) in weapon_ids(list) {
             let Some(entries) = index.get(lower.as_str()) else {
                 continue;
             };
+            if rules.is_some_and(|r| !r.power_access.granted(&lower)) {
+                continue;
+            }
             self.known_rules.insert(idx);
             let type_raw = entry_value(entries, "Type").unwrap_or("");
             let Some(kind) = PowerKind::parse(type_raw) else {
@@ -1110,6 +1220,11 @@ impl Support {
                 icon,
                 total,
                 rules_index: idx,
+                show_timer: entry_value(entries, "ShowTimer").is_some_and(|v| parse_bool(v, false)),
+                alert_defenders: entry_value(entries, "AIDefendAgainst").is_some_and(|v| parse_bool(v, false)),
+                auxiliary: entry_value(entries, "AuxBuilding").map(str::trim)
+                    .filter(|id| !id.is_empty() && !id.eq_ignore_ascii_case("<none>") && !id.eq_ignore_ascii_case("none"))
+                    .map(str::to_owned),
                 is_powered,
                 kind,
                 missile,
@@ -1303,11 +1418,10 @@ impl Support {
                 let Some(idx) = weapon_name_index(&self.by_id, raw) else {
                     continue;
                 };
-                if field == "SuperWeapon"
-                    && let Some(limit) = entry_value(entries, "ChargedAnimTime").and_then(minutes_to_ticks)
-                    && limit <= 990 * TICKS_PER_MINUTE
-                {
-                    self.super_limits.insert(lower.clone(), (idx, limit));
+                if field == "SuperWeapon" {
+                    let limit = entry_value(entries, "ChargedAnimTime").and_then(minutes_to_ticks)
+                        .filter(|&ticks| ticks <= 990 * TICKS_PER_MINUTE);
+                    self.primary_hosts.insert(lower.clone(), (idx, limit));
                 }
                 if !granted.contains(&idx) {
                     granted.push(idx);
@@ -1793,6 +1907,27 @@ mod tests {
     }
 
     #[test]
+    fn sabotage_restarts_only_the_affected_house_and_keeps_the_grant() {
+        let sections = para_sections("2", "no");
+        let mut support = Support::new(Some(&sections), 0);
+        let b = open_battle(vec![player_pad(1), foe(9)]);
+        let mut meta = HashMap::new();
+        insert_meta(&mut meta, 1, "GAPAD");
+        support.sync(&b, &meta, true);
+        let idx = support.owned.keys().next().unwrap().1;
+        let id = *support.by_rule.iter().find(|(_, i)| **i == idx).unwrap().0;
+        let charge = support.owned.get_mut(&(SIDE_PLAYER, idx)).unwrap();
+        charge.remaining = 0;
+        charge.ready = true;
+        support.sabotage(SIDE_ENEMY, id);
+        assert!(support.view().unwrap()[0].ready);
+        support.sabotage(SIDE_PLAYER, id);
+        let view = support.view().unwrap();
+        assert!(!view[0].ready);
+        assert_eq!(view[0].remaining, 1800);
+    }
+
+    #[test]
     fn regrant_after_loss_restarts_full_charge() {
         let sections = para_sections("2", "no");
         let units = vec![player_pad(1), foe(9)];
@@ -2059,6 +2194,28 @@ mod tests {
         support.sync(&b, &meta, true);
         assert_eq!(support.view().unwrap()[0].remaining, 4500);
         assert_eq!(support.view().unwrap()[0].total, 4500);
+    }
+
+    #[test]
+    fn team_charge_has_a_precise_boundary_and_does_not_consume_another_source() {
+        let mut sections = iron_sections();
+        let fields = sections.get_mut("IronCurtainSpecial").unwrap();
+        fields[0].1 = "ChronoSphere".into();
+        fields[1].1 = "4".into();
+        sections.insert("General".into(), vec![("AIMinorSuperReadyPercent".into(), ".7".into())]);
+        let mut support = Support::new(Some(&sections), 0);
+        assert!(support.gift_by_index(0, 0, true));
+        assert!(support.gift_by_index(4, 0, false));
+        let source = Some((0, 3, 4, 0));
+        support.pending_chrono = source;
+        support.owned.get_mut(&(4, 0)).unwrap().remaining = 1081;
+        assert!(!support.team_super_gate(4, false).nearly);
+        support.owned.get_mut(&(4, 0)).unwrap().remaining = 1080;
+        assert!(support.team_super_gate(4, false).nearly);
+        assert!(support.gift_by_index(4, 0, true));
+        assert_eq!(support.team_chronoshift(4, 1, 1, 9, 9), TeamSuperStep::Fired);
+        assert_eq!(support.pending_chrono, source);
+        assert!(support.team_super_gate(0, false).ready);
     }
 
     fn iron_sections() -> Sections {

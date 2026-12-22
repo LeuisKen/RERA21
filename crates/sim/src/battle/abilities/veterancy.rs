@@ -1,6 +1,6 @@
 //! Veterancy ranks, XP, promotion effects, and combat multipliers.
-//! Mirrors baseline `VeteranTrait` / `VeteranAbility` / `VeteranLevel` without
-//! script objects: packed bits, Q16 multipliers, deterministic promotion.
+//! Rank progress is accumulated with integer arithmetic and rounded once
+//! per award, independently of the host's floating-point environment.
 
 use super::AbilityBits;
 
@@ -30,16 +30,62 @@ impl VeteranLevel {
     }
 }
 
-/// Battle-wide veteran multipliers (Q16; 1.0 = [`Q16`]).
+/// Decimal rule multiplier. Apply the scale only after multiplication so
+/// exact integer boundaries survive parsing, including short reload timers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct VeteranRate(i64);
+
+impl VeteranRate {
+    pub const SCALE: i64 = 1_000_000_000;
+    pub const ONE: Self = Self(Self::SCALE);
+
+    pub const fn from_parts(parts: i64) -> Self {
+        Self(parts)
+    }
+
+    pub const fn parts(self) -> i64 {
+        self.0
+    }
+
+    /// Q16 is a projection for observers, never an intermediate combat value.
+    pub fn q16(self) -> i64 {
+        (i128::from(self.0) * i128::from(Q16) / i128::from(Self::SCALE)) as i64
+    }
+
+    #[inline]
+    pub fn apply(self, value: i32) -> i32 {
+        if self == Self::ONE { return value; }
+        let scaled = i64::from(value).saturating_mul(self.0) / Self::SCALE;
+        scaled.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+    }
+
+    #[inline]
+    pub fn apply_u16(self, value: u16) -> u16 {
+        if self == Self::ONE { return value; }
+        self.apply(i32::from(value)).clamp(0, i32::from(u16::MAX)) as u16
+    }
+
+    /// A positive incoming hit retains a one-point minimum after armor.
+    #[inline]
+    pub fn absorb(self, damage: i32) -> i32 {
+        if damage <= 0 { return 0; }
+        if self == Self::ONE { return damage; }
+        if self.0 <= 0 { return 1; }
+        let scaled = i64::from(damage) * Self::SCALE / self.0;
+        scaled.clamp(1, i64::from(i32::MAX)) as i32
+    }
+}
+
+/// Battle-wide veteran multipliers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct VeteranRules {
-    /// Cost × ratio + 1 → promotion threshold.
-    pub ratio_q16: i64,
-    pub combat_q16: i64,
-    pub speed_q16: i64,
-    pub sight_q16: i64,
-    pub armor_q16: i64,
-    pub rof_q16: i64,
+    /// Victim value needed for one full rank, relative to the recipient cost.
+    pub ratio: VeteranRate,
+    pub combat: VeteranRate,
+    pub speed: VeteranRate,
+    pub sight: VeteranRate,
+    pub armor: VeteranRate,
+    pub rof: VeteranRate,
     /// Max rank (usually 2 = Elite).
     pub cap: u8,
 }
@@ -50,12 +96,12 @@ pub const Q16: i64 = 1 << 16;
 impl Default for VeteranRules {
     fn default() -> Self {
         Self {
-            ratio_q16: 3 * Q16,
-            combat_q16: Q16,
-            speed_q16: Q16,
-            sight_q16: Q16,
-            armor_q16: Q16,
-            rof_q16: Q16,
+            ratio: VeteranRate(3 * VeteranRate::SCALE),
+            combat: VeteranRate::ONE,
+            speed: VeteranRate::ONE,
+            sight: VeteranRate::ONE,
+            armor: VeteranRate::ONE,
+            rof: VeteranRate::ONE,
             cap: 2,
         }
     }
@@ -65,17 +111,21 @@ impl Default for VeteranRules {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct VeteranState {
     pub level: VeteranLevel,
-    /// Banked XP toward the next promotion threshold.
+    /// Normalized progress, including the earned ranks. The cost can
+    /// change when deploying, while the fraction of a rank must survive.
+    progress: u64,
+    /// Whole-credit projections for observers, never used as the rank clock.
     pub xp: u32,
-    /// Threshold = cost × ratio_q16 / Q16 + 1 (cached at bind).
     pub thresh: u32,
+    pub(super) announced: VeteranLevel,
+    pub(super) elite_at: Option<u32>,
     /// Unit purchase / type cost used for XP awards and thresholds.
     pub cost: u32,
     /// False blocks organic / crate XP; scenario ranks still apply.
     pub trainable: bool,
     /// Type veteran ability bits (rank ≥ Veteran).
     pub veteran_bits: u16,
-    /// Type elite ability bits (rank ≥ Elite); usually supersets veteran.
+    /// Additional abilities at elite rank. Veteran effects remain active.
     pub elite_bits: u16,
     /// Applied passive bits after the last promotion (SELF_HEAL, CLOAK, …).
     pub granted: u16,
@@ -95,79 +145,97 @@ impl VeteranState {
         self.trainable = trainable;
         self.veteran_bits = veteran_bits;
         self.elite_bits = elite_bits;
-        self.thresh = promotion_thresh(cost, rules.ratio_q16);
+        self.granted = 0;
+        self.thresh = promotion_thresh(cost, rules.ratio);
+        self.xp = self.banked_credits();
     }
 
     #[inline]
-    pub fn is_elite(self) -> bool {
+    pub fn is_elite(&self) -> bool {
         self.level == VeteranLevel::Elite
     }
 
     #[inline]
-    pub fn is_max(self, rules: &VeteranRules) -> bool {
+    pub fn is_max(&self, rules: &VeteranRules) -> bool {
         self.level.as_u8() >= rules.cap.min(VeteranLevel::Elite.as_u8())
     }
 
     /// Whether organic kill XP may accumulate.
-    pub fn can_gain(self, rules: &VeteranRules) -> bool {
+    pub fn can_gain(&self, rules: &VeteranRules) -> bool {
         self.trainable && !self.is_max(rules) && self.level < VeteranLevel::Elite
     }
 
     /// Active ability bit mask for the current rank.
-    pub fn active_bits(self) -> u16 {
+    pub fn active_bits(&self) -> u16 {
         match self.level {
             VeteranLevel::None => 0,
             VeteranLevel::Veteran => self.veteran_bits,
-            VeteranLevel::Elite => self.elite_bits,
+            VeteranLevel::Elite => self.veteran_bits | self.elite_bits,
         }
     }
 
     /// Whether the current rank grants `bit`.
-    pub fn has_ability(self, bit: u16) -> bool {
+    pub fn has_ability(&self, bit: u16) -> bool {
         self.active_bits() & bit != 0
     }
 
     /// Multiplier for a numeric veteran ability (FASTER / STRONGER / …).
-    pub fn multiplier(self, bit: u16, rules: &VeteranRules) -> i64 {
+    pub fn multiplier(&self, bit: u16, rules: &VeteranRules) -> VeteranRate {
         if !self.has_ability(bit) {
-            return Q16;
+            return VeteranRate::ONE;
         }
         match bit {
-            AbilityBits::FASTER => rules.speed_q16,
-            AbilityBits::STRONGER => rules.armor_q16,
-            AbilityBits::FIREPOWER => rules.combat_q16,
-            AbilityBits::ROF => rules.rof_q16,
-            AbilityBits::SIGHT => rules.sight_q16,
-            _ => Q16,
+            AbilityBits::FASTER => rules.speed,
+            AbilityBits::STRONGER => rules.armor,
+            AbilityBits::FIREPOWER => rules.combat,
+            AbilityBits::ROF => rules.rof,
+            AbilityBits::SIGHT => rules.sight,
+            _ => VeteranRate::ONE,
         }
     }
 
-    /// Experience rank including banked XP (garrison / limbo preview).
-    pub fn experience_rank(self, rules: &VeteranRules) -> VeteranLevel {
-        if self.thresh == 0 || self.xp < self.thresh {
-            return self.level;
-        }
-        let gained = self.xp / self.thresh;
-        let next = u32::from(self.level.as_u8()).saturating_add(gained);
-        let cap = u32::from(rules.cap.min(VeteranLevel::Elite.as_u8()));
-        VeteranLevel::from_u8(next.min(cap) as u8)
+    /// The authored percentage is a starting bonus, not an earned rank.
+    pub(super) fn seed(&mut self, percent: u32, rules: &VeteranRules) {
+        let requested = (u128::from(percent.min(200)) * u128::from(ONE)) / 100;
+        self.store(self.progress.max(requested as u64), rules);
+        self.announced = self.level;
+    }
+
+    fn banked_credits(&self) -> u32 {
+        let fraction = self.progress % ONE;
+        let scaled = u128::from(fraction) * u128::from(self.thresh);
+        ((scaled + u128::from(ONE / 2)) / u128::from(ONE)) as u32
+    }
+
+    fn store(&mut self, raw: u64, rules: &VeteranRules) -> u8 {
+        let before = self.level.as_u8();
+        let cap = u64::from(rules.cap.min(2)) * ONE;
+        self.progress = rounded_progress(raw.min(cap));
+        self.level = VeteranLevel::from_u8((self.progress / ONE) as u8);
+        self.xp = self.banked_credits();
+        self.level.as_u8().saturating_sub(before)
     }
 }
 
-/// Promotion threshold: `floor(cost × ratio) + 1`.
-pub fn promotion_thresh(cost: u32, ratio_q16: i64) -> u32 {
-    if cost == 0 {
-        return 1;
+// Two whole ranks fit in this fixed-point accumulator. Snap each positive
+// sample to 24 significant bits, resolving halfway results to an even digit.
+const ONE: u64 = 1 << 62;
+fn rounded_progress(raw: u64) -> u64 {
+    let discard = (u64::BITS - raw.leading_zeros()).saturating_sub(24);
+    if discard == 0 {
+        return raw;
     }
-    let scaled = (i64::from(cost).saturating_mul(ratio_q16)) / Q16;
-    let base = if scaled < 0 {
-        0u32
-    } else if scaled > i64::from(u32::MAX - 1) {
-        u32::MAX - 1
-    } else {
-        scaled as u32
-    };
-    base.saturating_add(1)
+    let unit = 1_u64 << discard;
+    let integral = raw >> discard;
+    let residue = raw % unit;
+    let up = residue > unit / 2 || (residue == unit / 2 && integral % 2 != 0);
+    (integral + u64::from(up)) << discard
+}
+
+/// Minimum whole target value required to cross one rank in one award.
+pub fn promotion_thresh(cost: u32, ratio: VeteranRate) -> u32 {
+    let product = u128::from(cost) * (ratio.0.max(0) as u128);
+    product.div_ceil(VeteranRate::SCALE as u128).min(u128::from(u32::MAX)) as u32
 }
 
 /// XP awarded for destroying a target of `cost` at `target_level`.
@@ -175,60 +243,38 @@ pub fn kill_xp(cost: u32, target_level: VeteranLevel) -> u32 {
     cost.saturating_mul(u32::from(target_level.as_u8()).saturating_add(1))
 }
 
-/// Apply XP; returns how many ranks were gained (0 if none / blocked).
-pub fn gain_xp(state: &mut VeteranState, amount: u32, rules: &VeteranRules) -> u8 {
-    if amount == 0 || !state.can_gain(rules) {
+/// Accumulate one fraction of a rank at the current house's quoted cost.
+/// Occupied structures pay the designated infantryman independently of the
+/// infantry type's Trainable flag. The rank cap still applies.
+pub fn gain_xp(
+    state: &mut VeteranState,
+    amount: u32,
+    cost: u32,
+    occupant: bool,
+    rules: &VeteranRules,
+) -> u8 {
+    if amount == 0 || cost == 0 || rules.ratio.0 <= 0 || state.is_max(rules)
+        || (!occupant && !state.trainable)
+    {
         return 0;
     }
-    state.xp = state.xp.saturating_add(amount);
-    promote_from_bank(state, rules)
+    let divisor = u128::from(cost) * rules.ratio.0 as u128;
+    let increment = (u128::from(amount) * (VeteranRate::SCALE as u128) * u128::from(ONE)) / divisor;
+    let next = u128::from(state.progress) + increment;
+    state.store(next.min(u128::from(2 * ONE)) as u64, rules)
 }
 
-/// Scenario / map relative XP (ignores trainable gate).
-pub fn gain_xp_unchecked(state: &mut VeteranState, amount: u32, rules: &VeteranRules) -> u8 {
-    if amount == 0 || state.is_max(rules) {
-        return 0;
-    }
-    state.xp = state.xp.saturating_add(amount);
-    promote_from_bank(state, rules)
-}
-
-/// Promote by `steps` ranks (crate / script). Returns actual ranks gained.
+/// Promote by whole ranks while preserving any fractional credit.
 pub fn promote(state: &mut VeteranState, steps: u8, rules: &VeteranRules) -> u8 {
     if steps == 0 || !state.can_gain(rules) {
         return 0;
     }
-    let cap = rules.cap.min(VeteranLevel::Elite.as_u8());
-    let before = state.level.as_u8();
-    let next = before.saturating_add(steps).min(cap);
-    let gained = next.saturating_sub(before);
-    if gained == 0 {
-        return 0;
-    }
-    state.level = VeteranLevel::from_u8(next);
-    gained
+    state.store(state.progress.saturating_add(u64::from(steps.min(2)) * ONE), rules)
 }
 
-/// Set an absolute rank (transfer / scenario). Does not spend XP.
 pub fn set_level(state: &mut VeteranState, level: VeteranLevel, rules: &VeteranRules) {
-    let cap = rules.cap.min(VeteranLevel::Elite.as_u8());
-    state.level = VeteranLevel::from_u8(level.as_u8().min(cap));
-}
-
-fn promote_from_bank(state: &mut VeteranState, rules: &VeteranRules) -> u8 {
-    if state.thresh == 0 {
-        return 0;
-    }
-    let next = state.experience_rank(rules);
-    let gained = next.as_u8().saturating_sub(state.level.as_u8());
-    if gained == 0 {
-        return 0;
-    }
-    state.xp = state
-        .xp
-        .saturating_sub(u32::from(gained).saturating_mul(state.thresh));
-    state.level = next;
-    gained
+    state.store(u64::from(level.as_u8()) * ONE, rules);
+    state.announced = state.level;
 }
 
 /// Bits newly granted by promotion that need side effects (SELF_HEAL / CLOAK / …).
@@ -266,16 +312,42 @@ mod tests {
     fn promotion_consumes_threshold_batches() {
         let rules = VeteranRules::default();
         let mut s = VeteranState::default();
-        s.bind(100, true, AbilityBits::FASTER, AbilityBits::FASTER | AbilityBits::SELF_HEAL, &rules);
-        // thresh = 100*3+1 = 301
-        assert_eq!(s.thresh, 301);
-        assert_eq!(gain_xp(&mut s, 301, &rules), 1);
+        s.bind(100, true, AbilityBits::FASTER, AbilityBits::SELF_HEAL, &rules);
+        assert_eq!(s.thresh, 300);
+        assert_eq!(gain_xp(&mut s, 300, 100, false, &rules), 1);
         assert_eq!(s.level, VeteranLevel::Veteran);
         assert_eq!(s.xp, 0);
         assert!(s.has_ability(AbilityBits::FASTER));
         assert!(!s.has_ability(AbilityBits::SELF_HEAL));
-        assert_eq!(gain_xp(&mut s, 301, &rules), 1);
+        assert_eq!(gain_xp(&mut s, 300, 100, false, &rules), 1);
         assert_eq!(s.level, VeteranLevel::Elite);
+        assert!(s.has_ability(AbilityBits::FASTER));
         assert!(s.has_ability(AbilityBits::SELF_HEAL));
+    }
+
+    #[test]
+    fn a_third_is_stored_each_time_and_exact_thresholds_promote() {
+        let rules = VeteranRules::default();
+        let mut s = VeteranState::default();
+        s.bind(100, true, 0, 0, &rules);
+        for i in 1..=6 {
+            let gained = gain_xp(&mut s, 100, 100, false, &rules);
+            assert_eq!(gained, u8::from(i == 3 || i == 6));
+        }
+        assert_eq!(s.level, VeteranLevel::Elite);
+        assert_eq!(gain_xp(&mut s, u32::MAX, 100, false, &rules), 0);
+    }
+
+    #[test]
+    fn fractional_bonus_and_rebind_keep_the_earned_portion() {
+        let rules = VeteranRules { ratio: VeteranRate(1_500_000_000), ..Default::default() };
+        let mut s = VeteranState::default();
+        s.bind(101, true, 0, 0, &rules);
+        assert_eq!(s.thresh, 152);
+        s.seed(75, &rules);
+        s.bind(200, true, 0, 0, &rules);
+        assert_eq!(gain_xp(&mut s, 74, 200, false, &rules), 0);
+        assert_eq!(gain_xp(&mut s, 1, 200, false, &rules), 1);
+        assert_eq!(s.level, VeteranLevel::Veteran);
     }
 }

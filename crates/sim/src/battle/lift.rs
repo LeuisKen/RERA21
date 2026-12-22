@@ -68,6 +68,21 @@ impl Battle {
         !ids.iter().any(|&id| self.lift_carrier_has_cargo(id))
     }
 
+    /// Team boarding always approaches in play. Instant preload belongs to
+    /// reinforcements and is not available through the house command path.
+    pub fn ai_team_cargo(&mut self, side: u8, ids: &[u32], unload: bool) -> bool {
+        if !self.ai_team_active(side) {
+            return false;
+        }
+        if !unload {
+            return self.script_load_approach(side, ids);
+        }
+        for &id in ids {
+            let _ = self.scenario_unload_one(side, id);
+        }
+        !ids.iter().any(|&id| self.lift_carrier_has_cargo(id))
+    }
+
     /// Campaign script gate: active campaign, no winner, side in {0,1,2}.
     fn lift_script_ok(&self, side: u8) -> bool {
         self.campaign

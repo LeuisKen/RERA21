@@ -2,7 +2,7 @@
 //! capture, cloak, and bunker overlays. Flat `Rules` fields stay for existing
 //! callers; new consumers should prefer [`General`].
 
-use rera21_sim::battle::{ChronoRules, RadiationRules};
+use rera21_sim::battle::{ChronoRules, RadiationRules, VeteranRate, VeteranRules};
 
 use super::{
     SectionIndex, clamp_name, parse_bool, parse_i32_floor, parse_list, parse_millipercent,
@@ -22,7 +22,6 @@ const DEFAULT_OCCUPY_RANGE_CELLS: i32 = 5;
 const DEFAULT_MUTATION_DURATION_TICKS: u32 = 15;
 /// Classic TiberiumGrowthTrait pulse when Riparius.Growth / GrowthRate unset.
 const DEFAULT_MINERAL_PULSE_TICKS: u32 = 300;
-const Q16: i64 = 1 << 16;
 
 /// Prerequisite category ids matching reference `PrereqCategory` order.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -96,34 +95,11 @@ impl Default for RepairGlobals {
     }
 }
 
-/// Veteran combat multipliers as Q16 fixed (1.0 = [`Q16`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Veteran combat multipliers and initial deployment options.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct VeteranGlobals {
-    /// Q16 ratio of XP to next rank; default 3.0.
-    pub ratio_q16: i64,
-    pub combat_q16: i64,
-    pub speed_q16: i64,
-    pub sight_q16: i64,
-    pub armor_q16: i64,
-    pub rof_q16: i64,
-    /// Max veteran rank; default 2.
-    pub cap: u8,
+    pub effects: VeteranRules,
     pub initial_veteran: bool,
-}
-
-impl Default for VeteranGlobals {
-    fn default() -> Self {
-        Self {
-            ratio_q16: 3 * Q16,
-            combat_q16: Q16,
-            speed_q16: Q16,
-            sight_q16: Q16,
-            armor_q16: Q16,
-            rof_q16: Q16,
-            cap: 2,
-            initial_veteran: false,
-        }
-    }
 }
 
 /// CombatDamage overlays that bind at rules load (not per-weapon).
@@ -599,6 +575,7 @@ pub struct SkirmishAiRules {
     pub credit_reserve: Option<u32>,
     pub threat_per_occupant: Option<i32>,
     pub defense_response: Option<i32>,
+    pub defense_delay: Option<u32>,
     pub iq_harvester: Option<u8>,
     pub iq_production: Option<u8>,
     pub iq_repair_sell: Option<u8>,
@@ -633,6 +610,9 @@ impl SkirmishAiRules {
             credit_reserve: lookup.value("AI", "CreditReserve").and_then(super::parse_u32_clamped),
             threat_per_occupant: general("ThreatPerOccupant").and_then(parse_i32_floor),
             defense_response: lookup.value("AI", "ComputerBaseDefenseResponse").and_then(parse_i32_floor),
+            defense_delay: general("BaseDefenseDelay").and_then(parse_number)
+                .filter(|&minutes| minutes >= 0.0)
+                .map(super::construction::minute_ticks),
             iq_harvester: iq("Harvester"),
             iq_production: iq("Production"),
             iq_repair_sell: iq("RepairSell"),
@@ -1073,7 +1053,7 @@ fn parse_base_units(lookup: &SectionIndex<'_>) -> Vec<String> {
     }
 }
 
-fn parse_difficulty_triple(raw: Option<&str>, defaults: [u32; 3]) -> [u32; 3] {
+pub(super) fn parse_difficulty_triple(raw: Option<&str>, defaults: [u32; 3]) -> [u32; 3] {
     let Some(raw) = raw else {
         return defaults;
     };
@@ -1154,13 +1134,22 @@ fn parse_repair(lookup: &SectionIndex<'_>) -> RepairGlobals {
 
 fn parse_veteran(lookup: &SectionIndex<'_>) -> VeteranGlobals {
     let mut v = VeteranGlobals::default();
-    v.ratio_q16 = parse_q16(lookup.value("General", "VeteranRatio").unwrap_or(""), 3 * Q16);
-    v.combat_q16 = parse_q16(lookup.value("General", "VeteranCombat").unwrap_or(""), Q16);
-    v.speed_q16 = parse_q16(lookup.value("General", "VeteranSpeed").unwrap_or(""), Q16);
-    v.sight_q16 = parse_q16(lookup.value("General", "VeteranSight").unwrap_or(""), Q16).max(Q16);
-    v.armor_q16 = parse_q16(lookup.value("General", "VeteranArmor").unwrap_or(""), Q16);
-    v.rof_q16 = parse_q16(lookup.value("General", "VeteranROF").unwrap_or(""), Q16);
-    v.cap = parse_u16_clamped(lookup.value("General", "VeteranCap").unwrap_or("2"))
+    let rate = |key: &str, default: VeteranRate| {
+        parse_number(lookup.value("General", key).unwrap_or(""))
+            .map(|n| VeteranRate::from_parts((n * VeteranRate::SCALE as f64).round() as i64))
+            .unwrap_or(default)
+    };
+    let effects = &mut v.effects;
+    effects.ratio = rate("VeteranRatio", effects.ratio);
+    effects.combat = rate("VeteranCombat", effects.combat);
+    effects.speed = rate("VeteranSpeed", effects.speed);
+    effects.sight = rate("VeteranSight", effects.sight);
+    if effects.sight.parts() == 0 {
+        effects.sight = VeteranRate::ONE;
+    }
+    effects.armor = rate("VeteranArmor", effects.armor);
+    effects.rof = rate("VeteranROF", effects.rof);
+    effects.cap = parse_u16_clamped(lookup.value("General", "VeteranCap").unwrap_or("2"))
         .unwrap_or(2)
         .min(u16::from(u8::MAX)) as u8;
     v.initial_veteran =
@@ -1862,7 +1851,7 @@ fn trunc_i32_clamped(raw: &str, default: i32, max: i32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::super::{Rules, Sections};
-    use super::{General, PrereqCategory};
+    use super::{General, PrereqCategory, VeteranRate};
 
     #[test]
     fn general_animation_slots_follow_encoded_size_not_object_count() {
@@ -1910,6 +1899,7 @@ mod tests {
                 ("AITriggerTrackRecordCoefficient", "2"),
                 ("AINearestEnemy", "yes"),
                 ("ThreatPerOccupant", "15"),
+                ("BaseDefenseDelay", ".06"),
                 ("AIAlternateProductionCreditCutoff", "333"),
             ]),
             ("AI", &[("CreditReserve", "34"), ("ComputerBaseDefenseResponse", "6")]),
@@ -1931,10 +1921,33 @@ mod tests {
         assert_eq!(ai.credit_cutoff, Some(333));
         assert_eq!(ai.credit_reserve, Some(34));
         assert_eq!(ai.defense_response, Some(6));
+        assert_eq!(ai.defense_delay, Some(53));
         assert_eq!(ai.iq_harvester, Some(1));
         assert_eq!(ai.iq_repair_sell, Some(2));
         assert_eq!(ai.iq_production, Some(4));
         assert_eq!(Rules::new(&Sections::new()).general.skirmish_ai, Default::default());
+    }
+
+    #[test]
+    fn veteran_rates_keep_decimal_boundaries_and_truncate_the_final_result() {
+        let rates = |sight: &str| Rules::new(&sections(&[("General", &[
+            ("VeteranRatio", "1.5"), ("VeteranCombat", "110%"),
+            ("VeteranSpeed", "1.2"), ("VeteranSight", sight),
+            ("VeteranROF", ".6"), ("VeteranArmor", "1.5"),
+        ])])).general.veteran.effects;
+        let r = rates("0");
+        assert_eq!(r.ratio.parts(), 1_500_000_000);
+        assert_eq!(r.rof.apply_u16(50), 30);
+        assert_eq!(r.rof.apply_u16(51), 30);
+        assert_eq!(r.combat.apply(50), 55);
+        assert_eq!(r.combat.apply(-51), -56);
+        assert_eq!(r.speed.apply_u16(15), 18);
+        assert_eq!(r.sight.apply_u16(11), 11);
+        assert_eq!(r.armor.absorb(100), 66);
+        assert_eq!(r.armor.absorb(1), 1);
+        assert_eq!(r.armor.absorb(0), 0);
+        assert_eq!(rates(".5").sight.apply_u16(11), 5);
+        assert_eq!(rates("-0.5").sight.apply_u16(11), 0);
     }
 
     #[test]
@@ -1944,7 +1957,7 @@ mod tests {
         assert_eq!(empty.harvester_too_far, 5);
         assert_eq!(empty.repair.self_heal_infantry_frames, 1000);
         assert_eq!(empty.repair.repair_ticks, 14);
-        assert_eq!(empty.veteran.cap, 2);
+        assert_eq!(empty.veteran.effects.cap, 2);
         assert_eq!(empty.combat.occupy_weapon_range_cells, 5);
         assert_eq!(empty.engineer.capture_level_1000, 250);
         assert_eq!(empty.slave_miner.short_scan, 8);
@@ -2012,7 +2025,7 @@ mod tests {
         assert_eq!(g.prereq_list(PrereqCategory::Power), &["GAPOWR", "NAPOWR"]);
         assert_eq!(g.engineer.capture_level_1000, 500);
         assert_eq!(g.purifier_bonus_1000, 300);
-        assert_eq!(g.veteran.ratio_q16, 2 * (1 << 16));
+        assert_eq!(g.veteran.effects.ratio.parts(), 2 * VeteranRate::SCALE);
         assert_eq!(g.cloaking_stages, 5);
         assert_eq!(g.combat.occupy_weapon_range_cells, 7);
         assert_eq!(g.combat.bunker_damage_1000, 1500);

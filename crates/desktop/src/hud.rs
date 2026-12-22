@@ -1,7 +1,9 @@
 //! Native right-side battlefield HUD: sidebar chrome, production, radar, menu.
 
 mod cameo;
+pub(crate) use cameo::new_construction_options;
 mod counter;
+mod clocks;
 mod indicators;
 mod notices;
 mod panel;
@@ -70,7 +72,6 @@ const PAGE_BUTTON_X: i32 = 38;
 const PAGE_BUTTON_Y: i32 = 7;
 const RADAR_INSET_LEFT: i32 = 13;
 const RADAR_INSET_RIGHT: i32 = 15;
-const CAMEO_CACHE_CAP: usize = 96;
 const CAMEO_FALLBACK_W: i32 = 60;
 const CAMEO_FALLBACK_H: i32 = 48;
 const CREDITS_TEXT_LEFT: i32 = 15;
@@ -140,6 +141,17 @@ impl SidebarReadout {
     }
 }
 
+#[repr(u8)]
+#[derive(Clone, Copy)]
+pub(crate) enum BattleAlert {
+    Base = 3,
+    Harvester = 4,
+    UnitLost = 7,
+    Infiltration = 9,
+    BuildingCaptured = 10,
+    StructureAbandoned = 15,
+}
+
 /// Right-side HUD with pause / menu overlays and production controls.
 #[derive(Default)]
 pub struct Hud {
@@ -188,6 +200,8 @@ pub struct Hud {
     radar_events: RadarEventState,
     /// Support list keys cached only when the live list identity changes.
     support_keys: Vec<String>,
+    target_prompt: bool,
+    tactical_timers: clocks::Panel,
     support_order: Vec<usize>,
     /// Retained production strip order per sidebar tab (survivors keep seats).
     cameo_strips: CameoStripOrder,
@@ -263,8 +277,9 @@ struct HudAssets {
     cameo_pal: Option<Palette>,
     unavailable: Option<Image>,
     sheets: HashMap<String, ShpArt>,
-    cameos: HashMap<String, Option<Image>>,
-    cameo_order: Vec<String>,
+    // Each variant is loaded at first use, including negative lookups.
+    cameos: [HashMap<String, Option<Image>>; 2],
+    cameo_size: Option<(i32, i32)>,
     art_ini: Ini,
     rules_ini: Ini,
     /// Lowercase CSF keys → localized strings (UIName / Name:… for cameos).
@@ -601,7 +616,7 @@ impl Hud {
         let (cw, ch) = self.cameo_cell_size();
         self.draw_catalog_cameos(
             c, lib, card_ox, card_oy, slots, cw, ch, catalog, queues.as_deref(),
-            current.as_deref(), support_list, *tick,
+            current.as_deref(), support_list, *tick, owners.map(|(session, _)| session),
         );
 
         let can_page = has_catalog || (has_support && self.active_tab == TAB_DEFENSE);
@@ -670,6 +685,9 @@ impl Hud {
             catch_all: true,
         });
 
+        if let Some((session, _)) = owners {
+            self.draw_tactical_timers(c, session);
+        }
         self.draw_mission_texts(c, mission.as_deref());
         if self.paused && !self.menu {
             c.text("PAUSED", 24, 24, 18, COLOR_GOLD);
@@ -749,6 +767,10 @@ impl Hud {
             !hit.catch_all && std::mem::discriminant(&hit.kind) == press.kind
                 && tip_hover_matches(&press.identity, hit)
         })
+    }
+
+    pub(crate) fn take_target_prompt(&mut self) -> bool {
+        std::mem::take(&mut self.target_prompt)
     }
 
     /// Handle a left click on HUD / menu. May mutate modes, camera, speed, flags.
@@ -966,6 +988,7 @@ impl Hud {
                 if !(item.ready && !item.paused && item.remaining == 0) {
                     return None;
                 }
+                self.target_prompt = true;
                 input.mode = Mode::Support(item.key.clone());
                 None
             }
@@ -1247,6 +1270,7 @@ impl Hud {
     }
 
     pub(crate) fn load_assets(&mut self, lib: &Library, rules_ini: Ini) {
+        self.tactical_timers = clocks::Panel::default();
         self.radar_cover = RadarCover::default();
         self.radar_events.clear();
         self.radar_sources = RadarSources::default();
@@ -1290,8 +1314,8 @@ impl Hud {
             cameo_pal,
             unavailable: load_slot_mask(lib),
             sheets,
-            cameos: HashMap::new(),
-            cameo_order: Vec::new(),
+            cameos: Default::default(),
+            cameo_size: None,
             art_ini,
             rules_ini,
             csf,
@@ -1392,14 +1416,8 @@ impl Hud {
     }
 
     fn cameo_cell_size(&self) -> (i32, i32) {
-        if let Some(img) = self
-            .assets
-            .as_ref()
-            .and_then(|assets| assets.cameos.values().flatten().next())
-        {
-            return (img.w as i32, img.h as i32);
-        }
-        (CAMEO_FALLBACK_W, CAMEO_FALLBACK_H)
+        self.assets.as_ref().and_then(|assets| assets.cameo_size)
+            .unwrap_or((CAMEO_FALLBACK_W, CAMEO_FALLBACK_H))
     }
 
     fn sync_active_tab(&mut self, has_catalog: bool, has_support: bool) {
@@ -1588,6 +1606,7 @@ impl Hud {
         current: Option<&Current>,
         support: &[SupportView],
         tick: u32,
+        session: Option<&rera21_match::battle::BattleSession>,
     ) {
         let support_items: &[SupportView] = if self.active_tab == TAB_DEFENSE {
             support
@@ -1648,7 +1667,8 @@ impl Hud {
                 continue;
             };
             let type_id = item.type_id.clone();
-            self.blit_cameo_or_label(c, lib, &type_id, x, y, cw, ch);
+            let alternate = session.is_some_and(|s| s.veteran_cameo(&type_id));
+            self.blit_cameo_or_label(c, lib, &type_id, alternate, x, y, cw, ch);
             if icon_flash_active(&mut self.icon_flashes, &type_id, tick) {
                 let flash = if tick & 4 == 0 {
                     [255, 240, 160, 110]
@@ -1712,7 +1732,7 @@ impl Hud {
         item: &SupportView,
     ) {
         let CameoSlot { x, y, w: cw, h: ch, .. } = cell;
-        self.blit_cameo_or_label(c, lib, &item.icon, x, y, cw, ch);
+        self.blit_cameo_or_label(c, lib, &item.icon, false, x, y, cw, ch);
         if !item.ready {
             self.blit_cameo_clock(c, x, y, item.remaining, item.total);
         }
@@ -1765,68 +1785,34 @@ impl Hud {
 
     #[allow(clippy::too_many_arguments)]
     fn blit_cameo_or_label(
-        &mut self,
-        c: &mut Canvas,
-        lib: &Library,
-        type_id: &str,
-        x: i32,
-        y: i32,
-        cw: i32,
-        ch: i32,
+        &mut self, c: &mut Canvas, lib: &Library, type_id: &str, alternate: bool,
+        x: i32, y: i32, cw: i32, ch: i32,
     ) {
-        let key = normalize_type_id(type_id);
-        if key.is_empty() {
-            draw_cameo_placeholder(c, type_id, x, y, cw, ch);
-            return;
-        }
-        self.ensure_cameo_cached(lib, &key);
-        if let Some(img) = self
-            .assets
-            .as_ref()
-            .and_then(|a| a.cameos.get(&key))
-            .and_then(|slot| slot.as_ref())
-        {
-            c.blit(img, x, y);
-            return;
-        }
-        draw_cameo_placeholder(c, type_id, x, y, cw, ch);
-    }
-
-    /// Decode a cameo once into the sheet cache; draw path blits by reference (no per-frame clone).
-    fn ensure_cameo_cached(&mut self, lib: &Library, key: &str) {
-        if key.is_empty() {
-            return;
-        }
-        if self
-            .assets
-            .as_ref()
-            .is_some_and(|a| a.cameos.contains_key(key))
-        {
-            return;
-        }
-        let resolved = self.assets.as_ref().and_then(|assets| {
-            resolve_cameo_shp_name(&assets.art_ini, &assets.rules_ini, key)
-                .or_else(|| guess_cameo_shp(key))
-                .map(|name| (name, assets.cameo_pal.clone()))
-        });
-        let Some((shp_name, pal)) = resolved else {
-            if let Some(assets) = self.assets.as_mut() {
-                assets.cameos.insert(key.to_string(), None);
-            }
-            return;
-        };
-        let img =
-            load_shp_art(lib, &shp_name, pal.as_ref()).and_then(|a| a.frames.into_iter().next());
-        if let Some(assets) = self.assets.as_mut() {
-            if assets.cameo_order.len() >= CAMEO_CACHE_CAP {
-                if let Some(old) = assets.cameo_order.first().cloned() {
-                    assets.cameos.remove(&old);
-                    assets.cameo_order.remove(0);
+        let key = type_id.trim();
+        if let Some(assets) = self.assets.as_mut().filter(|_| !key.is_empty()) {
+            for variant in (0..=usize::from(alternate)).rev() {
+                let cache = &mut assets.cameos[variant];
+                let image = if let Some(slot) = cache.get(key) {
+                    slot
+                } else {
+                    let name = if variant == 1 {
+                        cameo::resolve_cameo_field(&assets.art_ini, &assets.rules_ini, key, "AltCameo")
+                    } else {
+                        resolve_cameo_shp_name(&assets.art_ini, &assets.rules_ini, key)
+                            .or_else(|| guess_cameo_shp(key))
+                    };
+                    let decoded = name.and_then(|file| load_shp_art(lib, &file, assets.cameo_pal.as_ref()))
+                        .and_then(|sheet| sheet.frames.into_iter().next());
+                    cache.entry(key.to_owned()).or_insert(decoded)
+                };
+                if let Some(img) = image {
+                    assets.cameo_size.get_or_insert((img.w as i32, img.h as i32));
+                    c.blit(img, x, y);
+                    return;
                 }
             }
-            assets.cameo_order.push(key.to_string());
-            assets.cameos.insert(key.to_string(), img);
         }
+        draw_cameo_placeholder(c, type_id, x, y, cw, ch);
     }
 
     fn draw_mission_texts(&self, c: &mut Canvas, mission: Option<&MissionStatus>) {
@@ -1860,6 +1846,10 @@ impl Hud {
         if let Some(clock) = timer {
             crate::menu::font::label_wrap(c, &clock, 16, y, text_w, timer_height, 12, COLOR_GOLD);
         }
+    }
+
+    pub(crate) fn battle_alert(&mut self, kind: BattleAlert, x: i32, y: i32, tick: u32) -> bool {
+        self.radar_events.notify(kind as u8, x, y, tick)
     }
 
     pub(crate) fn bridge_repair_alert(&mut self, cue: BridgeRepairCue) -> bool {
@@ -4798,11 +4788,13 @@ mod tests {
             charging.x, charging.y, &state, &mut input, &mut speed, &land, &mut cam,
         );
         assert_eq!(input.mode, Mode::Normal, "charging must not arm");
+        assert!(!hud.take_target_prompt());
 
         let _ = hud.click(
             paused.x, paused.y, &state, &mut input, &mut speed, &land, &mut cam,
         );
         assert_eq!(input.mode, Mode::Normal, "paused must not arm");
+        assert!(!hud.take_target_prompt());
 
         let _ = hud.click(
             ready.x, ready.y, &state, &mut input, &mut speed, &land, &mut cam,
@@ -4813,6 +4805,8 @@ mod tests {
             "ready hit arms with live key"
         );
 
+        assert!(hud.take_target_prompt());
+        assert!(!hud.take_target_prompt());
         // Same-screen second ready power keeps its own key (no name guess).
         if let BattleResponse::State { support, .. } = &mut state {
             *support = Some(

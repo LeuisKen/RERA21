@@ -144,10 +144,10 @@ struct ScriptDef {
     actions: Vec<Action>,
 }
 
-#[derive(Clone, Copy)]
-struct Action {
-    kind: u32,
-    param: i32,
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Action {
+    pub(crate) kind: u32,
+    pub(crate) param: i32,
 }
 
 #[derive(Clone)]
@@ -2797,7 +2797,7 @@ fn read_scripts(index: &SectionIndex<'_>) -> (Vec<ScriptDef>, HashMap<String, us
     (scripts, ids)
 }
 
-fn read_script_actions(entries: &[(String, String)]) -> Vec<Action> {
+pub(crate) fn read_script_actions(entries: &[(String, String)]) -> Vec<Action> {
     let mut out = Vec::new();
     for slot in 0..MAX_SCRIPT_SLOTS {
         let Some(raw) = entry(entries, &slot.to_string()) else {

@@ -277,6 +277,16 @@ pub(super) struct PsychicDominatorEffect {
     fade_age: u32,
 }
 
+pub(super) fn controllable(
+    battle: &Battle, rules: &Rules, meta: &HashMap<u32, UnitMeta>, powers: &Powers, id: u32,
+) -> bool {
+    if !powers.allows_damage(battle, id) { return false; }
+    let Some(techno) = meta.get(&id).and_then(|m| m.type_id.as_deref())
+        .and_then(|id| rules.get(id)) else { return false };
+    !techno.special.immune && !rules.abilities(techno.index)
+        .is_some_and(|a| a.immune || a.balloon_hover)
+}
+
 impl PsychicDominatorEffect {
     pub(super) fn new(side: u8, x: i32, y: i32) -> Self {
         Self {
@@ -394,11 +404,7 @@ impl PsychicDominatorEffect {
         for u in battle.units() {
             if u.kind == KIND_BASE || u.hp <= 0 { continue; }
             let rank = capture_rank(u.x - self.x, u.y - self.y);
-            if rank >= count || !powers.allows_damage(battle, u.id) { continue; }
-            let Some(techno) = meta.get(&u.id).and_then(|m| m.type_id.as_deref())
-                .and_then(|id| rules.get(id)) else { continue };
-            if techno.special.immune || rules.abilities(techno.index)
-                .is_some_and(|a| a.immune || a.balloon_hover) { continue; }
+            if rank >= count || !controllable(battle, rules, meta, powers, u.id) { continue; }
             powers.capture_order.push((rank as u16, u.id));
         }
         powers.capture_order.sort_unstable();

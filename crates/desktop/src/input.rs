@@ -1011,11 +1011,15 @@ impl Input {
     }
 
     pub(crate) fn park_vehicle(&mut self, vehicle: u32) {
-        self.selected.retain(|&id| id != vehicle);
+        self.deselect_actor(vehicle);
         for group in &mut self.groups {
             group.retain(|&id| id != vehicle);
         }
-        if self.last_select == Some(vehicle) {
+    }
+
+    pub(crate) fn deselect_actor(&mut self, actor: u32) {
+        self.selected.retain(|&id| id != actor);
+        if self.last_select == Some(actor) {
             self.last_select = None;
         }
     }
