@@ -232,6 +232,11 @@ impl MoveInputs {
 }
 
 impl Game {
+    #[cfg(target_os = "macos")]
+    pub(crate) fn classic_application_icon(&self) -> Option<Vec<u8>> {
+        self.lib.read("ra2.ico").ok()
+    }
+
     /// Open assets; `--direct` starts a battle immediately or fails clearly.
     pub fn new(cfg: Config) -> Result<Self, String> {
         let mut lib = Library::open(&cfg.roots, &cfg.profile)?;

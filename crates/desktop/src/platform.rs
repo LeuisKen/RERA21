@@ -1,5 +1,7 @@
 //! Native OS window loop: winit ApplicationHandler, wgpu present, scripted input.
 
+#[cfg(target_os = "macos")]
+mod branding;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -852,6 +854,8 @@ impl ApplicationHandler for App {
             }
         };
 
+        #[cfg(target_os = "macos")]
+        branding::install(&window, &self.game);
         let inner = window.inner_size();
         self.surface_w = inner.width;
         self.surface_h = inner.height;
