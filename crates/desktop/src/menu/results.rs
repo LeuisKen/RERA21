@@ -73,17 +73,11 @@ impl Results {
             2 => "mpyscrn",
             _ => "mpascrn",
         };
-        let colors = cfg.setup.resolved_colors();
         let lines = standings
             .iter()
             .map(|r| Line {
                 player: hud.skirmish_player_name(r.side).to_owned(),
-                color: colors
-                    .get(usize::from(r.side))
-                    .copied()
-                    .flatten()
-                    .and_then(|n| setup::COLORS.get(usize::from(n)).copied())
-                    .unwrap_or(YELLOW),
+                color: hud.seat_ink(r.side).unwrap_or(YELLOW),
                 fields: [r.killed, r.lost, r.built, r.score].map(|n| n.to_string()),
             })
             .collect();

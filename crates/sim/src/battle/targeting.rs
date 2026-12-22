@@ -22,10 +22,30 @@ use super::{Battle, chebyshev, kind_stats};
 #[cfg(test)]
 use super::Unit;
 
+/// Stable traversal across index buckets: air first, then expanding ground
+/// rings. Each row pair is interleaved north/south, then west/east columns.
+#[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
+struct CellKey {
+    ground: bool,
+    ring: i32,
+    column: bool,
+    offset: i32,
+    far_edge: bool,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
+struct Contact {
+    cell: CellKey,
+    below_deck: bool,
+    entered: core::cmp::Reverse<u32>,
+    index: core::cmp::Reverse<usize>,
+}
+
 /// Reusable spatial targeting buffers owned by [`Battle`].
 pub(super) struct TargetingState {
     grid: SpatialIndex,
     points: Vec<Point>,
+    contacts: Vec<Contact>,
     /// True only after a successful rebuild in the current auto-target phase.
     ready: bool,
     /// Largest offset from a building's indexed anchor to its far side.
@@ -40,6 +60,7 @@ impl TargetingState {
         Some(Self {
             grid,
             points: Vec::new(),
+            contacts: Vec::new(),
             ready: false,
             structure_span: 0,
         })
@@ -169,116 +190,129 @@ impl Battle {
         self.targeting_side_ok(attacker, self.units[candidate].side, side_filter)
     }
 
-    /// Full-scan reference used as fallback and by consistency tests.
-    pub(super) fn nearest_living_in_weapon_range_scan(
-        &self,
-        attacker: usize,
-        side: u8,
-    ) -> Option<u32> {
-        if self.refuses_passive_acquire(attacker) {
-            return None;
+    /// The engine reserves the next cell while the body is still crossing.
+    /// Use the body's location for the walk and keep the index conservative.
+    fn guard_cell(&self, i: usize) -> (i32, i32) {
+        let u = self.units[i];
+        if self.agents[i].move_cooldown == 0 {
+            return (u.x, u.y);
         }
-        let ax = self.units[attacker].x;
-        let ay = self.units[attacker].y;
-        let mut best: Option<(i32, u32)> = None;
-        for (ui, u) in self.units.iter().enumerate() {
-            if !self.targeting_candidate_ok(attacker, ui, side) {
-                continue;
-            }
-            if !self.local_guard_candidate(attacker, ui) {
-                continue;
-            }
-            if !self.can_engage_target(attacker, ui) {
-                continue;
-            }
-            // Cloak / disguise visibility must match engage gates (detection module).
-            if !self.auto_target_visible(attacker, ui) {
-                continue;
-            }
-            let d = chebyshev(ax, ay, u.x, u.y);
-            if !self.within_auto_guard(attacker, ui, d) {
-                continue;
-            }
-            if !self.in_attack_range(attacker, ui, d) {
-                continue;
-            }
-            let better = match best {
-                None => true,
-                Some((bd, bid)) => d < bd || (d == bd && u.id < bid),
-            };
-            if better {
-                best = Some((d, u.id));
-            }
-        }
-        best.map(|(_, id)| id)
+        let ([x, y, _], _) = self.surface_position_at(i);
+        ((x + 128).div_euclid(256), (y + 128).div_euclid(256))
     }
 
-    /// Spatial query when the phase index is ready; `None` means “cannot answer”.
-    fn try_nearest_living_in_weapon_range_spatial(
-        &self,
-        attacker: usize,
-        side: u8,
+    fn scan_guard_contacts(
+        &self, attacker: usize, side: u8, contacts: &mut Vec<Contact>, indexed: bool,
     ) -> Option<Option<u32>> {
+        use core::cmp::Reverse;
         if self.refuses_passive_acquire(attacker) {
             return Some(None);
         }
-        let state = self.targeting.as_ref()?;
-        if !state.ready {
-            return None;
-        }
-        let ax_i = self.units[attacker].x;
-        let ay_i = self.units[attacker].y;
-        if ax_i < 0 || ay_i < 0 || ax_i >= self.width || ay_i >= self.height {
-            return None;
-        }
-        let ax = u16::try_from(ax_i).ok()?;
-        let ay = u16::try_from(ay_i).ok()?;
-        let mut radius = self.attack_range_query_radius(attacker)?;
-        if self.is_ground_drive(attacker) {
-            // Index entries use reserved cells. Either endpoint can still
-            // occupy its previous cell. A building is indexed by one corner.
-            radius = radius.saturating_add(1).saturating_add(state.structure_span.max(1));
-        }
-
-        let mut best: Option<(i32, u32)> = None;
-        for p in state.grid.candidates(ax, ay, radius) {
-            let ui = p.id as usize;
-            if ui >= self.units.len() {
-                // Stale / dirty index entry.
+        contacts.clear();
+        let origin = self.units[attacker];
+        let (ax, ay) = self.guard_cell(attacker);
+        let radius = self.attack_range_query_radius(attacker);
+        let mut collect = |i: usize| {
+            let u = self.units[i];
+            if u.in_parasite_limbo() || !self.targeting_candidate_ok(attacker, i, side) {
+                return;
+            }
+            let ground = !self.air_target(i);
+            let (x, y) = self.guard_cell(i);
+            let (dx, dy) = (x - ax, y - ay);
+            let ring = dx.abs().max(dy.abs());
+            let column = dy.abs() != ring;
+            contacts.push(Contact {
+                cell: CellKey {
+                    ground,
+                    ring: if ground { ring } else { 0 },
+                    column: ground && column,
+                    offset: if !ground { 0 } else if column { dy } else { dx },
+                    far_edge: ground && if column { dx > 0 } else { dy > 0 },
+                },
+                below_deck: self.agents[i].motion.flags & super::FLAG_ON_BRIDGE == 0,
+                entered: Reverse(self.abilities.rows[i].entered_cell_at),
+                index: Reverse(i),
+            });
+        };
+        if indexed {
+            let state = self.targeting.as_ref().filter(|s| s.ready)?;
+            if origin.x < 0 || origin.y < 0 || origin.x >= self.width || origin.y >= self.height {
                 return None;
             }
-            let u = &self.units[ui];
-            if u.x != i32::from(p.x) || u.y != i32::from(p.y) {
-                return None;
+            let mut bound = radius?;
+            if self.is_ground_drive(attacker) {
+                bound = bound.saturating_add(1).saturating_add(state.structure_span.max(1));
             }
-            if !self.targeting_candidate_ok(attacker, ui, side) {
+            for p in state.grid.candidates(origin.x as u16, origin.y as u16, bound) {
+                let i = p.id as usize;
+                let u = self.units.get(i)?;
+                if u.x != i32::from(p.x) || u.y != i32::from(p.y) {
+                    return None;
+                }
+                collect(i);
+            }
+        } else {
+            for i in 0..self.units.len() {
+                collect(i);
+            }
+        }
+        if contacts.is_empty() {
+            return Some(None);
+        }
+        contacts.sort_unstable();
+        let guard = self.agents[attacker].guard_range;
+        let rings = if guard == 0 {
+            i32::from(radius.unwrap_or(u16::MAX)) + 1
+        } else {
+            i32::from(guard)
+        };
+        let center = self.object_center_256(attacker);
+        let mut best = None;
+        let mut previous = None;
+        let mut boundary = rings / 4;
+        for contact in contacts.iter() {
+            let cell = contact.cell;
+            if cell.ring > boundary {
+                if best.is_some() {
+                    break;
+                }
+                boundary = if cell.ring <= rings / 2 { rings / 2 } else { i32::MAX };
+            }
+            // Each ground cell offers its most recent non-allied occupant.
+            // Airborne objects are searched individually even when stacked.
+            if cell.ground && previous.replace(cell) == Some(cell) {
                 continue;
             }
-            if !self.local_guard_candidate(attacker, ui) {
+            let i = contact.index.0;
+            let u = self.units[i];
+            let d = chebyshev(origin.x, origin.y, u.x, u.y);
+            if !self.local_guard_candidate(attacker, i)
+                || !self.can_engage_target(attacker, i)
+                || !self.auto_target_visible(attacker, i)
+                || !self.within_auto_guard(attacker, i, d)
+                || !self.in_attack_range(attacker, i, d)
+            {
                 continue;
             }
-            if !self.can_engage_target(attacker, ui) {
-                continue;
-            }
-            if !self.auto_target_visible(attacker, ui) {
-                continue;
-            }
-            let d = chebyshev(ax_i, ay_i, u.x, u.y);
-            if !self.within_auto_guard(attacker, ui, d) {
-                continue;
-            }
-            if !self.in_attack_range(attacker, ui, d) {
-                continue;
-            }
-            let better = match best {
-                None => true,
-                Some((bd, bid)) => d < bd || (d == bd && u.id < bid),
-            };
-            if better {
-                best = Some((d, u.id));
+            let score = self.threat_score(attacker, i, self.threat_distance(center, i) / 256);
+            if best.is_none_or(|(s, _)| score > s) {
+                best = Some((score, u.id));
             }
         }
         Some(best.map(|(_, id)| id))
+    }
+
+    #[cfg(test)]
+    fn nearest_living_in_weapon_range_scan(&self, attacker: usize, side: u8) -> Option<u32> {
+        self.scan_guard_contacts(attacker, side, &mut Vec::new(), false).flatten()
+    }
+
+    #[cfg(test)]
+    fn try_nearest_living_in_weapon_range_spatial(
+        &self, attacker: usize, side: u8,
+    ) -> Option<Option<u32>> {
+        self.scan_guard_contacts(attacker, side, &mut Vec::new(), true)
     }
 
     /// Keep the best eligible contact, including its chosen weapon. Indexed
@@ -396,7 +430,19 @@ impl Battle {
     }
 }
 
-/// Public entry used by aggro / retaliation: spatial when ready, else scan.
+/// Reuse the allocation across attackers, including on a stale index retry.
+pub(super) fn acquire_in_range(battle: &mut Battle, attacker: usize, side: u8) -> Option<u32> {
+    let mut contacts = battle.targeting.as_mut()
+        .map(|s| core::mem::take(&mut s.contacts)).unwrap_or_default();
+    let found = battle.scan_guard_contacts(attacker, side, &mut contacts, true)
+        .or_else(|| battle.scan_guard_contacts(attacker, side, &mut contacts, false));
+    if let Some(state) = battle.targeting.as_mut() {
+        state.contacts = contacts;
+    }
+    found.flatten()
+}
+
+#[cfg(test)]
 pub(super) fn nearest_living_in_weapon_range(
     battle: &Battle,
     attacker: usize,
@@ -426,6 +472,7 @@ impl Battle {
     fn test_insert_unit(&mut self, unit: Unit) {
         let pos = self.units.partition_point(|u| u.id < unit.id);
         self.agents.insert(pos, super::idle_agent());
+        self.abilities.rows.insert(pos, Default::default());
         self.units.insert(pos, unit);
     }
 
@@ -654,7 +701,44 @@ mod tests {
     }
 
     #[test]
-    fn equal_chebyshev_picks_smaller_real_id() {
+    fn guard_offers_one_ground_unit_per_cell_in_entry_order() {
+        let mut b = Battle::new(12, 9, vec![
+            u(1, SIDE_PLAYER, KIND_INFANTRY, 2, 4),
+            u(2, SIDE_ENEMY, KIND_INFANTRY, 7, 4),
+            u(3, SIDE_ENEMY, KIND_INFANTRY, 7, 4),
+            u(4, SIDE_ENEMY, KIND_INFANTRY, 7, 4),
+        ], open_map(12, 9));
+        assert!(b.configure(1, range_spec(9)));
+        b.prepare_targeting_index();
+        for (arrived, expected) in [(None, 4), (Some(1), 2)] {
+            if let Some(i) = arrived {
+                b.abilities.rows[i].entered_cell_at = 10;
+            }
+            assert_eq!(acquire_in_range(&mut b, 0, SIDE_ENEMY), Some(expected));
+            assert_eq!(b.nearest_living_in_weapon_range_scan(0, SIDE_ENEMY), Some(expected));
+        }
+    }
+
+    #[test]
+    fn guard_scores_health_inside_a_band_and_stops_after_a_near_contact() {
+        let mut b = Battle::new(12, 9, vec![
+            u(1, SIDE_PLAYER, KIND_INFANTRY, 2, 4),
+            u(2, SIDE_ENEMY, KIND_INFANTRY, 6, 4),
+            u(3, SIDE_ENEMY, KIND_INFANTRY, 7, 4),
+        ], open_map(12, 9));
+        assert!(b.configure(1, range_spec(9)));
+        b.abilities.globals.threat.target_strength_q16 = -200 << 16;
+        b.units[2].hp = 1;
+        for (x, expected) in [(6, 3), (3, 2)] {
+            b.test_set_unit_xy(2, x, 4);
+            b.prepare_targeting_index();
+            assert_eq!(acquire_in_range(&mut b, 0, SIDE_ENEMY), Some(expected));
+            assert_eq!(b.nearest_living_in_weapon_range_scan(0, SIDE_ENEMY), Some(expected));
+        }
+    }
+
+    #[test]
+    fn tied_side_contacts_offer_west_before_east() {
         let mut b = Battle::new(
             7,
             3,
@@ -671,7 +755,7 @@ mod tests {
         let ei = b.index_of(7).unwrap();
         let spatial = nearest_living_in_weapon_range(&b, ei, SIDE_PLAYER);
         let scan = b.nearest_living_in_weapon_range_scan(ei, SIDE_PLAYER);
-        assert_eq!(spatial, Some(3));
+        assert_eq!(spatial, Some(10));
         assert_eq!(spatial, scan);
     }
 
@@ -782,10 +866,10 @@ mod tests {
         b.warhead_hit(3, 2, 300, 0, Some(hit));
         assert!(b.is_infested(3));
         b.prepare_targeting_index();
-        // Equal distances across a bucket boundary. The smaller id is
-        // visited second. A full-scan fallback would mask a broken index.
-        assert_eq!(b.try_nearest_living_in_weapon_range_spatial(2, SIDE_PLAYER), Some(Some(1)));
-        assert_eq!(b.nearest_living_in_weapon_range_scan(2, SIDE_PLAYER), Some(1));
+        // Equal distances across a bucket boundary. West comes first
+        // regardless of entity id. Require a successful indexed answer.
+        assert_eq!(b.try_nearest_living_in_weapon_range_spatial(2, SIDE_PLAYER), Some(Some(2)));
+        assert_eq!(b.nearest_living_in_weapon_range_scan(2, SIDE_PLAYER), Some(2));
         assert_eq!(b.nearest_living_in_weapon_range_scan(3, SIDE_ENEMY), None);
         assert_eq!(b.try_nearest_living_in_weapon_range_spatial(3, SIDE_ENEMY), Some(None));
         for _ in 0..=range_spec(5).rof {

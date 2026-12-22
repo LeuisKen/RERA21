@@ -39,9 +39,12 @@ impl Battle {
     }
 
     pub(super) fn timed_ground_hunter(&self, i: usize) -> bool {
-        self.agents[i].hunting
-            && ((self.ground_hunt.is_some() && self.agents[i].spec.is_some() && self.is_ground_drive(i))
-                || (self.agents[i].mobility != super::MOBILITY_FLY && self.is_berserk(self.units[i].id)))
+        let a = &self.agents[i];
+        // Skirmish has no campaign hunt pass. Its mobile units must continue
+        // to visit Hunt after berserk clears. Engineers have a capture search.
+        a.hunting && !a.special.engineer && a.mobility != super::MOBILITY_FLY
+            && (!self.campaign || self.is_berserk(self.units[i].id)
+                || (self.ground_hunt.is_some() && a.spec.is_some() && self.is_ground_drive(i)))
     }
 
     /// A guard and a hunter scheduled on the same frame share the scenario
@@ -269,16 +272,11 @@ impl Battle {
         if self.is_berserk(self.units[ui].id) {
             return self.berserk_hunt_target(ui);
         }
-        let foe = match self.units[ui].side {
-            SIDE_PLAYER => SIDE_ENEMY,
-            SIDE_ENEMY => SIDE_PLAYER,
-            _ => return None,
-        };
         let ux = self.units[ui].x;
         let uy = self.units[ui].y;
         let mut best: Option<(i32, u32)> = None;
         for (ti, u) in self.units.iter().enumerate() {
-            if u.side != foe || u.hp <= 0 {
+            if u.hp <= 0 || !self.combat_may_target(ui, ti) {
                 continue;
             }
             if !self.can_engage_target(ui, ti) {
@@ -373,6 +371,31 @@ mod tests {
         b.tick = b.agents[1].scan.visit;
         b.update_maneuvers();
         assert_eq!(b.agents[1].order, Order::Attack { target: 3 });
+    }
+
+    #[test]
+    fn recovering_skirmish_hunter_drops_friendly_contact_and_seeks_a_hostile_seat() {
+        use crate::battle::KIND_TANK;
+        for kind in [KIND_TANK, KIND_INFANTRY] {
+            let mut b = Battle::new(7, 3, vec![
+                u(1, SIDE_PLAYER, KIND_TANK, 1, 1),
+                u(2, SIDE_ENEMY, KIND_TANK, 4, 1),
+                u(3, 4, kind, 5, 1),
+            ], open_map(7, 3));
+            assert!(b.set_skirmish_seats([(SIDE_PLAYER, 1, false), (SIDE_ENEMY, 2, false), (4, 2, true)]));
+            for id in 1..=3 {
+                assert!(b.configure(id, gun(5, 6)));
+            }
+            assert!(b.status_berserk_start(2, 1));
+            b.agents[2].order = Order::Attack { target: 2 };
+            b.tick += 1;
+            b.tick_status();
+            assert!(!b.is_berserk(3));
+            assert!(b.timed_ground_hunter(2));
+            b.update_maneuvers();
+            assert_eq!(b.agents[2].order, Order::Attack { target: 1 });
+            assert!(b.agents[2].scan.visit > b.tick);
+        }
     }
 
     #[test]

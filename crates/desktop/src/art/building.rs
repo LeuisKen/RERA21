@@ -77,8 +77,27 @@ struct AnimVariant {
     rate: u32,
     reverse: bool,
     loop_count: i32,
+    /// Playback is owned by the selected animation, even on a shared image.
+    normalized: bool,
     /// Art `UseNormalLight` → composite marks those body pixels unlit.
     normal_light: bool,
+}
+
+impl AnimVariant {
+    fn normalized_step(&self, age: u32, speed: u32) -> u32 {
+        // The first visits install the slot and its timer. Quantize the
+        // authored delay before scaling it to the current game speed.
+        age.saturating_sub(2) / normalized_interval(self.rate, speed)
+    }
+
+    fn attachment_frame(&self, age: u32, speed: u32) -> usize {
+        let timing = timing_of(self);
+        if self.normalized {
+            frame_at_step(timing, self.normalized_step(age, speed))
+        } else {
+            anim_frame(timing, age)
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -223,7 +242,6 @@ pub(super) struct BuildingPlan {
     buildup: Option<AnimVariant>,
     /// Construction-yard delivery crane; absent when art omits ProductionAnim.
     production: Option<OverlayLayer>,
-    normalized_production: [bool; 2],
     special: Option<OverlayLayer>,
     working: Option<OverlayLayer>,
     retract: Option<OverlayLayer>,
@@ -274,7 +292,13 @@ impl OverlayClock {
                 return None;
             }
             let age = overlay_anim_tick(layer, powered, elapsed.unwrap_or(self.tick));
-            return Some(anim_frame(timing_of(v), age));
+            // A replacement starts on its installation visit. Only layers
+            // present at map startup wait for the initial timer setup.
+            return Some(if elapsed.is_some() && v.normalized {
+                frame_at_step(timing_of(v), age / normalized_interval(v.rate, self.speed))
+            } else {
+                v.attachment_frame(age, self.speed)
+            });
         }
         if layer.key == "IdleAnim" && self.servicing {
             return None;
@@ -289,7 +313,7 @@ impl OverlayClock {
                 None => {}
             }
         }
-        Some(anim_frame(timing_of(v), overlay_anim_tick(layer, powered, self.tick)))
+        Some(v.attachment_frame(overlay_anim_tick(layer, powered, self.tick), self.speed))
     }
 }
 
@@ -541,7 +565,7 @@ impl Art {
         let plan = self.building_plan(lib, tid)?;
         let doors = if roof { &plan.roof } else { &plan.door }.as_ref()?;
 
-        let time = (tick, elapsed);
+        let time = DoorClock { tick, elapsed, speed: self.animation_speed };
         let mut under_key = factory_door_cache_key(tid, side, damaged, false, time, &plan, roof)?;
         let mut front_key = factory_door_cache_key(tid, side, damaged, true, time, &plan, roof)?;
         owner.tag_building(&mut under_key);
@@ -1117,10 +1141,6 @@ fn load_building_plan(
     let gate = flag_yes(rules.get(raw, "Gate"));
     let buildup = resolve_buildup_variant(lib, art_ini, theater, section, gate);
     let production = load_named_overlay_layer(lib, art_ini, theater, section, "ProductionAnim");
-    let normalized_production = ["ProductionAnim", "ProductionAnimDamaged"].map(|key| {
-        clean_name(section_get(section, key))
-            .is_some_and(|name| flag_yes(art_ini.get(&name, "Normalized")))
-    });
     let door = load_factory_door_layers(lib, art_ini, theater, section);
     let roof = load_factory_layers(lib, art_ini, theater, section, "UnderRoofDoorAnim", "RoofDeployingAnim");
 
@@ -1161,7 +1181,6 @@ fn load_building_plan(
         bib,
         buildup,
         production,
-        normalized_production,
         special: load_named_overlay_layer(lib, art_ini, theater, section, "SpecialAnim"),
         working: load_named_overlay_layer(lib, art_ini, theater, section, "SpecialAnimTwo"),
         retract: load_named_overlay_layer(lib, art_ini, theater, section, "SpecialAnimThree"),
@@ -1471,18 +1490,26 @@ fn overlay_variant(layer: &OverlayLayer, damaged: bool) -> &AnimVariant {
     }
 }
 
+/// Active attachments keep their regular clock when drawn over the door.
+#[derive(Clone, Copy)]
+struct DoorClock {
+    tick: u32,
+    elapsed: u32,
+    speed: u32,
+}
+
 /// Cache key for one factory-door canvas: visible frames only — never raw tick/elapsed.
 fn factory_door_cache_key(
     type_id: &str,
     side: u8,
     damaged: bool,
     front: bool,
-    time: (u32, u32),
+    time: DoorClock,
     plan: &BuildingPlan,
     roof: bool,
 ) -> Option<String> {
     let doors = if roof { &plan.roof } else { &plan.door }.as_ref()?;
-    let (tick, elapsed) = time;
+    let DoorClock { tick, elapsed, speed } = time;
     let mut key = format!(
         "fd|{}|{}|{}|{}",
         normalize_id(type_id),
@@ -1498,7 +1525,7 @@ fn factory_door_cache_key(
                 continue;
             }
             let v = overlay_variant(layer, damaged);
-            let frame = anim_frame(timing_of(v), tick);
+            let frame = v.attachment_frame(tick, speed);
             key.push_str(&format!("|{}:{frame}", layer.key));
         }
     } else {
@@ -1542,11 +1569,11 @@ fn render_factory_door_front(
     side: u8,
     team: super::Paint,
     damaged: bool,
-    time: (u32, u32),
+    time: DoorClock,
     roof: bool,
 ) -> Option<CachedSprite> {
     let doors = if roof { &plan.roof } else { &plan.door }.as_ref()?;
-    let (tick, elapsed) = time;
+    let DoorClock { tick, elapsed, speed } = time;
     let mut parts: Vec<LayerBlit> = Vec::new();
     let layer = &doors.deploying;
     let v = overlay_variant(layer, damaged);
@@ -1570,7 +1597,7 @@ fn render_factory_door_front(
             continue;
         }
         let av = overlay_variant(overlay, damaged);
-        let aframe = anim_frame(timing_of(av), tick);
+        let aframe = av.attachment_frame(tick, speed);
         if let Some(blit) = cached_layer_blit(
             art,
             lib,
@@ -1599,16 +1626,9 @@ fn playing_production_frame(
 ) -> Option<usize> {
     let elapsed = delivery?;
     let layer = plan.production.as_ref()?;
-    let v = if damaged {
-        layer.damaged.as_ref().unwrap_or(&layer.normal)
-    } else {
-        &layer.normal
-    };
-    if plan.normalized_production[usize::from(damaged && layer.damaged.is_some())] {
-        let interval = normalized_interval(v.rate, speed);
-        // The initial visit installs a timer. The last cel is visible
-        // through its final visit before the idle slot takes over.
-        production_step(timing_of(v), elapsed.saturating_sub(2) / interval)
+    let v = overlay_variant(layer, damaged);
+    if v.normalized {
+        production_step(timing_of(v), v.normalized_step(elapsed, speed))
     } else {
         production_frame(timing_of(v), elapsed)
     }
@@ -1667,6 +1687,7 @@ fn resolve_buildup_variant(
         rate: cfg.rate,
         reverse: false,
         loop_count: 1,
+        normalized: flag_yes(art_ini.get(&name, "Normalized")),
         normal_light: cfg.use_normal_light,
     })
 }
@@ -1708,6 +1729,7 @@ fn load_anim_variant(
         rate: cfg.rate,
         reverse: cfg.reverse,
         loop_count: cfg.loop_count,
+        normalized: flag_yes(art_ini.get(active_name, "Normalized")),
         normal_light: cfg.use_normal_light,
     })
 }
@@ -2146,6 +2168,10 @@ mod tests {
     use std::io::Write;
     use std::path::{Path, PathBuf};
 
+    fn door_clock(tick: u32, elapsed: u32) -> DoorClock {
+        DoorClock { tick, elapsed, speed: 3 }
+    }
+
     fn building_cache_key(
         type_id: &str,
         side: u8,
@@ -2428,6 +2454,59 @@ mod tests {
         assert_eq!(draw(21, true, Some(0)), [2, 5, 6]);
         assert_eq!(draw(22, true, Some(1)), [3, 4, 6]);
         assert_eq!(draw(25, false, Some(0)), [0, 5, 6]);
+    }
+
+    #[test]
+    fn normalized_slots_keep_separate_clocks_and_use_the_selected_variant() {
+        let px = [1u8; 16];
+        let sheet = raw_shp(4, 4, &[px.as_slice(); 16]);
+        let (_root, lib) = bib_fixture_lib(&[
+            ("plant.shp", &raw_shp(4, 4, &[&px])),
+            ("empty.shp", &sheet),
+            ("full.shp", &sheet),
+            ("lamp.shp", &sheet),
+        ]);
+        let art_ini = Ini::parse(
+            b"[PLANT]\nShadow=no\nIdleAnim=LAMP\nIdleAnimDamaged=DIM\n\
+              ActiveAnim=EMPTY\nActiveAnimDamaged=EMPTYD\n\
+              ActiveAnimTwo=FULL\nActiveAnimTwoDamaged=FULLD\nActiveAnimTwoGarrisoned=PAINT\n\
+              [EMPTY]\nNormalized=yes\nRate=220\nLoopStart=1\nLoopEnd=8\n\
+              [EMPTYD]\nImage=EMPTY\nNormalized=yes\nLoopStart=9\nLoopEnd=16\n\
+              [FULL]\nNormalized=yes\nRate=220\nLoopStart=1\nLoopEnd=8\n\
+              [FULLD]\nImage=FULL\nNormalized=yes\nLoopStart=9\nLoopEnd=16\n\
+              [PAINT]\nImage=FULL\nNormalized=no\nLoopStart=9\nLoopEnd=16\n\
+              [LAMP]\nNormalized=yes\nRate=175\nLoopStart=0\nLoopEnd=5\n\
+              [DIM]\nImage=LAMP\nNormalized=yes\nLoopStart=6\nLoopEnd=10\n",
+        ).unwrap();
+        let mut art = test_art_with_palette(Ini::parse(b"[PLANT]\n").unwrap(), art_ini);
+        let plan = art.building_plan(&lib, "PLANT").unwrap();
+        let frames = |tick, loaded, elapsed, damaged| {
+            let clock = OverlayClock {
+                tick, speed: 4, head: None, servicing: false,
+                absorber: Some((loaded, elapsed)), housing: None,
+            };
+            plan.overlays.iter().filter_map(|layer| {
+                let variant = overlay_variant(layer, damaged);
+                clock.frame(layer, true, variant).map(|frame| (layer.key, frame))
+            }).collect::<Vec<_>>()
+        };
+        // Seven fluid frames at five visits each. The lamp advances every thirteen.
+        assert_eq!(frames(6, false, None, false), [("IdleAnim", 0), ("ActiveAnim", 1)]);
+        assert_eq!(frames(7, false, None, false), [("IdleAnim", 0), ("ActiveAnim", 2)]);
+        assert_eq!(frames(77, false, None, false), [("IdleAnim", 0), ("ActiveAnim", 2)]);
+        assert_eq!(frames(107, false, None, false), [("IdleAnim", 3), ("ActiveAnim", 1)]);
+        assert_eq!(frames(140, true, Some(0), false), [("IdleAnim", 0), ("ActiveAnimTwo", 1)]);
+        assert_eq!(frames(144, true, Some(4), false), [("IdleAnim", 0), ("ActiveAnimTwo", 1)]);
+        assert_eq!(frames(145, true, Some(5), false), [("IdleAnim", 1), ("ActiveAnimTwo", 2)]);
+        assert_eq!(frames(147, true, Some(7), false), [("IdleAnim", 1), ("ActiveAnimTwo", 2)]);
+        assert_eq!(frames(187, true, Some(47), false), [("IdleAnim", 4), ("ActiveAnimTwo", 3)]);
+        // A damaged replacement has its own rate and starts without the
+        // two startup visits. The independent lamp keeps its original age.
+        assert_eq!(frames(200, true, Some(60), true), [("IdleAnim", 9), ("ActiveAnimTwo", 14)]);
+        assert_eq!(frames(309, false, Some(0), true), [("IdleAnim", 9), ("ActiveAnim", 9)]);
+        let full = plan.overlays.iter().find(|layer| layer.key == "ActiveAnimTwo").unwrap();
+        assert_eq!(overlay_draw_variant(full, true, false).attachment_frame(6, 4), 9);
+        assert_eq!(overlay_draw_variant(full, false, true).attachment_frame(6, 4), 10);
     }
 
     #[test]
@@ -2805,10 +2884,10 @@ ActiveAnim=GLOW\n\
                 rate: DEFAULT_RATE,
                 reverse: false,
                 loop_count: 1,
+                normalized: false,
                 normal_light: false,
             }),
             production: None,
-            normalized_production: [false; 2],
             special: None,
             working: None,
             retract: None,
@@ -2827,6 +2906,7 @@ ActiveAnim=GLOW\n\
                     rate,
                     reverse: false,
                     loop_count: -1,
+                    normalized: false,
                     normal_light: false,
                 },
                 damaged: None,
@@ -2851,6 +2931,7 @@ ActiveAnim=GLOW\n\
                     rate,
                     reverse: false,
                     loop_count: -1,
+                    normalized: false,
                     normal_light: false,
                 },
                 damaged: Some(AnimVariant {
@@ -2861,6 +2942,7 @@ ActiveAnim=GLOW\n\
                     rate,
                     reverse: false,
                     loop_count: -1,
+                    normalized: false,
                     normal_light: false,
                 }),
                 garrisoned: None,
@@ -2879,6 +2961,7 @@ ActiveAnim=GLOW\n\
                     rate,
                     reverse: false,
                     loop_count: -1,
+                    normalized: false,
                     normal_light: false,
                 },
                 damaged: Some(AnimVariant {
@@ -2889,6 +2972,7 @@ ActiveAnim=GLOW\n\
                     rate,
                     reverse: false,
                     loop_count: -1,
+                    normalized: false,
                     normal_light: false,
                 }),
                 garrisoned: None,
@@ -2912,6 +2996,7 @@ ActiveAnim=GLOW\n\
                 rate,
                 reverse: false,
                 loop_count,
+                normalized: false,
                 normal_light: false,
             },
             damaged: None,
@@ -2932,6 +3017,7 @@ ActiveAnim=GLOW\n\
                 rate: DEFAULT_RATE,
                 reverse: false,
                 loop_count: -1,
+                normalized: false,
                 normal_light: false,
             },
             damaged: None,
@@ -2987,7 +3073,7 @@ ActiveAnim=GLOW\n\
     #[test]
     fn normalized_production_releases_idle_at_the_end_of_the_authored_clip() {
         let mut plan = sample_plan_with_production(200, 41, 1);
-        plan.normalized_production = [true; 2];
+        plan.production.as_mut().unwrap().normal.normalized = true;
         let frame = |age, speed| playing_production_frame(&plan, false, Some(age), speed);
         assert_eq!(frame(0, 3), Some(0));
         assert_eq!(frame(15, 3), Some(3));
@@ -3143,6 +3229,7 @@ ActiveAnim=GLOW\n\
                 rate: DEFAULT_RATE,
                 reverse: false,
                 loop_count: -1,
+                normalized: false,
                 normal_light: false,
             },
             damaged: Some(AnimVariant {
@@ -3153,6 +3240,7 @@ ActiveAnim=GLOW\n\
                 rate: DEFAULT_RATE,
                 reverse: false,
                 loop_count: -1,
+                normalized: false,
                 normal_light: false,
             }),
             garrisoned: Some(AnimVariant {
@@ -3163,6 +3251,7 @@ ActiveAnim=GLOW\n\
                 rate: DEFAULT_RATE,
                 reverse: false,
                 loop_count: -1,
+                normalized: false,
                 normal_light: false,
             }),
             pause_unpowered: true,
@@ -3189,6 +3278,7 @@ ActiveAnim=GLOW\n\
             rate: DEFAULT_RATE,
             reverse: false,
             loop_count: -1,
+            normalized: false,
             normal_light: false,
         });
         let empty = building_cache_key("HUT", 0, 3, None, false, None, false, &plan);
@@ -3217,6 +3307,7 @@ ActiveAnim=GLOW\n\
                 rate: DEFAULT_RATE,
                 reverse: false,
                 loop_count: -1,
+                normalized: false,
                 normal_light: false,
             },
             damaged: None,
@@ -3236,6 +3327,7 @@ ActiveAnim=GLOW\n\
                 rate: DEFAULT_RATE,
                 reverse: false,
                 loop_count: -1,
+                normalized: false,
                 normal_light: false,
             },
             damaged: None,
@@ -3280,6 +3372,7 @@ ActiveAnim=GLOW\n\
                 rate: DEFAULT_RATE,
                 reverse: false,
                 loop_count: -1,
+                normalized: false,
                 normal_light: false,
             },
             damaged: None,
@@ -3299,6 +3392,7 @@ ActiveAnim=GLOW\n\
                 rate: DEFAULT_RATE,
                 reverse: false,
                 loop_count: -1,
+                normalized: false,
                 normal_light: false,
             },
             damaged: None,
@@ -3777,6 +3871,7 @@ ActiveAnim=GLOW\n\
                 rate: 450,
                 reverse: false,
                 loop_count: -1,
+                normalized: false,
                 normal_light: false,
             },
             damaged: None,
@@ -3787,18 +3882,18 @@ ActiveAnim=GLOW\n\
 
         // rate 450 → ticks/elapsed 0 and 1 share visible frame 0.
         let under_a =
-            factory_door_cache_key("GAWEAP", 0, false, false, (0, 0), &plan, false).expect("under");
+            factory_door_cache_key("GAWEAP", 0, false, false, door_clock(0, 0), &plan, false).expect("under");
         let under_b =
-            factory_door_cache_key("GAWEAP", 0, false, false, (99, 1), &plan, false).expect("under");
+            factory_door_cache_key("GAWEAP", 0, false, false, door_clock(99, 1), &plan, false).expect("under");
         assert_eq!(under_a, under_b);
         assert!(under_a.contains("UnderDoorAnim:0"));
         assert!(!under_a.contains("|99"));
         assert!(!under_a.contains("ActiveAnim:"));
 
         let front_a =
-            factory_door_cache_key("GAWEAP", 0, false, true, (0, 0), &plan, false).expect("front");
+            factory_door_cache_key("GAWEAP", 0, false, true, door_clock(0, 0), &plan, false).expect("front");
         let front_b =
-            factory_door_cache_key("GAWEAP", 0, false, true, (1, 1), &plan, false).expect("front");
+            factory_door_cache_key("GAWEAP", 0, false, true, door_clock(1, 1), &plan, false).expect("front");
         assert_eq!(front_a, front_b);
         assert!(front_a.contains("DeployingAnim:0"));
         assert!(front_a.contains("ActiveAnim:0"));
@@ -3806,14 +3901,31 @@ ActiveAnim=GLOW\n\
 
         // Frame advance on door elapsed changes under key; tick alone does not.
         let under_next =
-            factory_door_cache_key("GAWEAP", 0, false, false, (0, 2), &plan, false).expect("under");
+            factory_door_cache_key("GAWEAP", 0, false, false, door_clock(0, 2), &plan, false).expect("under");
         assert_ne!(under_a, under_next);
         assert!(under_next.contains("UnderDoorAnim:1"));
 
         // Damaged selects damaged door sheets in the key identity via damaged flag.
-        let dmg = factory_door_cache_key("GAWEAP", 0, true, false, (0, 0), &plan, false).expect("dmg");
+        let dmg = factory_door_cache_key("GAWEAP", 0, true, false, door_clock(0, 0), &plan, false).expect("dmg");
         assert_ne!(under_a, dmg);
         assert!(dmg.contains("|1|0|"));
+
+        // A factory reuses the body attachment's clock while drawing the
+        // front sheet. Door elapsed and animation speed are independent.
+        let active = &mut plan.overlays.last_mut().unwrap().normal;
+        active.normalized = true;
+        active.rate = 220;
+        for (speed, expected) in [(3, "ActiveAnim:1"), (4, "ActiveAnim:0")] {
+            let time = DoorClock { tick: 6, elapsed: 2, speed };
+            let key = factory_door_cache_key("GAWEAP", 0, false, true, time, &plan, false).unwrap();
+            assert!(key.contains(expected));
+            assert!(key.contains("DeployingAnim:1"));
+            let clock = OverlayClock {
+                tick: time.tick, speed, head: None, servicing: false, absorber: None, housing: None,
+            };
+            let body = composite_key("GAWEAP", 0, clock, None, false, None, false, &plan);
+            assert!(body.contains(expected));
+        }
     }
 
     #[test]
@@ -3844,7 +3956,7 @@ ActiveAnim=GLOW\n\
         plan.roof = load_factory_layers(&lib, &roof, &theater, roof.section("MOCKWEAP"),
             "UnderRoofDoorAnim", "RoofDeployingAnim");
         for front in [false, true] {
-            let key = |roof| factory_door_cache_key("MOCKWEAP", 0, false, front, (0, 0), &plan, roof).unwrap();
+            let key = |roof| factory_door_cache_key("MOCKWEAP", 0, false, front, door_clock(0, 0), &plan, roof).unwrap();
             assert_ne!(key(false), key(true));
         }
 
@@ -3978,15 +4090,15 @@ ActiveAnim=GLOW\n\
 
         // Door frame advances with delivery elapsed (rate 900 → 1 frame/tick).
         let plan = art.building_plan(&lib, "MOCKWEAP").unwrap();
-        let key0 = factory_door_cache_key("MOCKWEAP", 0, false, false, (10, 0), &plan, false).unwrap();
-        let key1 = factory_door_cache_key("MOCKWEAP", 0, false, false, (10, 1), &plan, false).unwrap();
+        let key0 = factory_door_cache_key("MOCKWEAP", 0, false, false, door_clock(10, 0), &plan, false).unwrap();
+        let key1 = factory_door_cache_key("MOCKWEAP", 0, false, false, door_clock(10, 1), &plan, false).unwrap();
         assert_ne!(key0, key1);
         assert!(key0.contains("UnderDoorAnim:0"));
         assert!(key1.contains("UnderDoorAnim:1"));
 
         // Front Active advances with tick; Deploying stays on elapsed frame 0 (rate 450).
-        let f0 = factory_door_cache_key("MOCKWEAP", 0, false, true, (0, 0), &plan, false).unwrap();
-        let f1 = factory_door_cache_key("MOCKWEAP", 0, false, true, (1, 0), &plan, false).unwrap();
+        let f0 = factory_door_cache_key("MOCKWEAP", 0, false, true, door_clock(0, 0), &plan, false).unwrap();
+        let f1 = factory_door_cache_key("MOCKWEAP", 0, false, true, door_clock(1, 0), &plan, false).unwrap();
         assert_ne!(f0, f1);
         assert!(f0.contains("ActiveAnim:0"));
         assert!(f1.contains("ActiveAnim:1"));
@@ -4040,6 +4152,7 @@ ActiveAnim=GLOW\n\
             vehicle_layers: Default::default(),
             deployments: Default::default(),
             campaign_paints: Vec::new(),
+            local_house: None,
             house_palettes: super::super::house_ramp::palettes(palette.as_ref(), &rules, neutral_rgb),
             voxel_pages: None,
             beams: Default::default(),

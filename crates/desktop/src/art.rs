@@ -10,7 +10,7 @@ mod house_ramp;
 mod infantry_fire;
 mod vehicle_sheet;
 use house_ramp::Paint;
-pub(crate) use house_ramp::Owner;
+pub(crate) use house_ramp::{Owner, SeatPalette};
 mod mining;
 mod incline;
 pub(crate) use incline::Incline;
@@ -50,7 +50,7 @@ const IDLE_ACTION_FREQ_MILLI_DEFAULT: u32 = 150;
 const SHADOW_A: u8 = 96;
 /// Source DirectionalLight position in world (X, Y-up, Z).
 const LIGHT_WORLD: [f32; 3] = [-87.012, 204.338, 195.409];
-/// Seat color RGB from `menu/setup.rs` COLORS; index 0 is the human default blue.
+/// Missing-rule defaults. The persisted seat order starts with blue.
 pub(crate) const PLAYER_COLORS: [[u8; 3]; 8] = [
     [40, 100, 255],
     [220, 40, 40],
@@ -62,7 +62,7 @@ pub(crate) const PLAYER_COLORS: [[u8; 3]; 8] = [
     [255, 110, 180],
 ];
 pub(crate) const HOUSE_COLORS: [&str; 8] = [
-    "DarkBlue", "DarkRed", "Green", "Gold", "Orange", "Purple", "LightBlue", "Magenta",
+    "DarkBlue", "DarkRed", "DarkGreen", "Gold", "Orange", "Purple", "DarkSky", "Magenta",
 ];
 
 const HALF_W: f32 = 30.0;
@@ -305,7 +305,7 @@ pub(crate) struct BeamBag {
 /// unit's shaded paint. Approximate the measured full-strength pulse with
 /// one exposure curve across the palette, including custom color entries.
 fn house_light(hsv: &str) -> Option<[u8; 3]> {
-    let mut fields = hsv.split(',').map(|s| s.trim().parse::<u8>().ok());
+    let mut fields = hsv.split(';').next()?.split(',').map(|s| s.trim().parse::<u8>().ok());
     let h = f64::from(fields.next()??) * 6.0 / 256.0;
     let s = f64::from(fields.next()??) / 255.0;
     if fields.next()?? == 0 {
@@ -345,6 +345,8 @@ pub struct Art {
     voxel_pages: Option<VoxelPages>,
     house_palettes: Vec<Palette>,
     campaign_paints: Vec<Option<Paint>>,
+    /// Mission paint and emitted light for previews without a unit id.
+    local_house: Option<(Paint, [u8; 3])>,
     /// Pulsed combat beams for the active battle (isolated per `Art`).
     pub(crate) beams: BeamBag,
     theater: TheaterInfo,
@@ -388,6 +390,7 @@ impl Art {
             vehicle_layers: Default::default(),
             deployments: HashMap::new(),
             campaign_paints: Vec::new(),
+            local_house: None,
             house_palettes: Vec::new(),
             voxel_pages: None,
             beams: BeamBag::default(),
@@ -443,6 +446,7 @@ impl Art {
             vehicle_layers: Default::default(),
             deployments: HashMap::new(),
             campaign_paints: Vec::new(),
+            local_house: None,
             house_palettes: house_ramp::palettes(palette.as_ref(), &rules, neutral_rgb),
             voxel_pages: lib.read("voxels.vpl").ok().and_then(|data| VoxelPages::read(&data)),
             beams: BeamBag::default(),
@@ -477,6 +481,11 @@ impl Art {
     }
 
     pub(crate) fn beam_house_rgb(&mut self, side: u8) -> [u8; 3] {
+        if side == 0 && self.seat_colors[0].is_none()
+            && let Some((_, light)) = self.local_house
+        {
+            return light;
+        }
         let index = self.seat_colors.get(side as usize).copied().flatten()
             .or_else(|| match side {
                 0 => Some(self.player_color),
@@ -4702,6 +4711,7 @@ Idle1=56,15,0,W\nIdle2=71,14,0,E\n",
             vehicle_layers: Default::default(),
             deployments: HashMap::new(),
             campaign_paints: Vec::new(),
+            local_house: None,
             house_palettes: Vec::new(),
             voxel_pages: None,
             beams: BeamBag::default(),

@@ -617,6 +617,8 @@ struct Agent {
     air_range_bonus_256: i32,
     /// When true, refuse passive auto-acquire of new targets.
     no_passive: bool,
+    /// Type rule, independent of contact timers and navigation.
+    opportunity_fire: bool,
     /// Independent turret aim (`None` = no facing gate). See [`turret`].
     turret: Option<turret::Turret>,
     /// Hull facing / scripted body turn (`None` = no body-turn binding). See [`turret`].
@@ -701,6 +703,7 @@ fn idle_agent() -> Agent {
         guard_range: 0,
         air_range_bonus_256: 0,
         no_passive: false,
+        opportunity_fire: false,
         turret: None,
         body: None,
         buildup: None,
@@ -2655,8 +2658,10 @@ impl Battle {
             if self.agents[ui].motion.jet != 0 && self.changing_deployment(ui) {
                 continue;
             }
-            // Passive allies and neutrals never fire.
-            if self.units[ui].side == SIDE_ALLY || self.units[ui].side == SIDE_NEUTRAL {
+            // Frenzy overrides passive house orders for its duration.
+            if matches!(self.units[ui].side, SIDE_ALLY | SIDE_NEUTRAL)
+                && !self.is_berserk(self.units[ui].id)
+            {
                 continue;
             }
             // Delivering factory products skip opportunity / ordered fire.
@@ -2671,7 +2676,7 @@ impl Battle {
                 }
                 continue;
             }
-            let target = match self.agents[ui].order {
+            let target = match self.weapon_order(ui) {
                 Order::AttackGround { x, y } => {
                     self.collect_ground_shot(ui, x, y);
                     continue;
@@ -2680,11 +2685,11 @@ impl Battle {
                 _ => continue,
             };
             let Some(ti) = self.index_of(target) else {
-                self.agents[ui].order = Order::Idle;
+                self.release_weapon_contact(ui);
                 continue;
             };
             if self.units[ti].hp <= 0 {
-                self.agents[ui].order = Order::Idle;
+                self.release_weapon_contact(ui);
                 continue;
             }
             // Sustained actions own one live channel. Re-firing creates duplicate
@@ -2709,7 +2714,7 @@ impl Battle {
             if matches!(self.agents[ui].order, Order::Attack { .. }) && self.charge_weapon_vs(ui, ti) {
                 if !self.charge_action_ready(ui, ti) {
                     self.clear_maneuver(ui);
-                    self.agents[ui].order = Order::Idle;
+                    self.release_weapon_contact(ui);
                 } else if self.agents[ui].cooldown == 0 && self.ivan_in_range(ui, ti)
                     && self.turret_may_fire(ui, ti) && self.body_may_fire(ui, ti)
                 {
@@ -2723,7 +2728,7 @@ impl Battle {
                         }
                         self.warhead_hit(ui, ti, 0, slot, None);
                         if self.agents[ui].special.engineer {
-                            self.agents[ui].order = Order::Idle;
+                            self.release_weapon_contact(ui);
                             self.clear_maneuver(ui);
                         }
                         self.agents[ui].cooldown = rof;
@@ -2734,12 +2739,12 @@ impl Battle {
             // Explicit orders against a neutral structure do not make its
             // owner a combatant. Stop as soon as the building joins our side.
             if !self.combat_may_target(ui, ti) && !self.directed_fire(ui, ti) {
-                self.agents[ui].order = Order::Idle;
+                self.release_weapon_contact(ui);
                 continue;
             }
             // Timed charge: refuse a second plant on an already-armed target.
             if self.ivan_weapon_vs(ui, ti) && self.has_ivan_charge(self.units[ti].id) {
-                self.agents[ui].order = Order::Idle;
+                self.release_weapon_contact(ui);
                 continue;
             }
             if !self.has_weapon(ui) {
@@ -2752,7 +2757,7 @@ impl Battle {
                 continue;
             }
             if !self.can_engage_target(ui, ti) {
-                self.agents[ui].order = Order::Idle;
+                self.release_weapon_contact(ui);
                 continue;
             }
             let in_range = if self.ivan_weapon_vs(ui, ti) {
@@ -3346,34 +3351,13 @@ impl Battle {
         best.map(|(_, id)| id)
     }
 
-    fn nearest_living_in_weapon_range(&self, attacker: usize, side: u8) -> Option<u32> {
+    fn nearest_living_in_weapon_range(&mut self, attacker: usize, side: u8) -> Option<u32> {
         if attacker >= self.agents.len() {
             return None;
         }
-        // Passive acquire off (berserk override lives in targeting::refuses_passive_acquire).
-        if self.agents[attacker].no_passive
-            && !(attacker < self.units.len() && self.is_berserk(self.units[attacker].id))
-        {
-            return None;
-        }
-        let target = targeting::nearest_living_in_weapon_range(self, attacker, side)?;
-        let guard = self.agents[attacker].guard_range;
-        // 0 → keep full weapon-range auto detect; never expands beyond weapon range.
-        if guard == 0 {
-            return Some(target);
-        }
-        let ti = self.index_of(target)?;
-        let d = chebyshev(
-            self.units[attacker].x,
-            self.units[attacker].y,
-            self.units[ti].x,
-            self.units[ti].y,
-        );
-        if d <= i32::from(guard) {
-            Some(target)
-        } else {
-            None
-        }
+        // The shared resolver checks eligibility and guard reach against
+        // physical positions. Do not retest against reserved path cells.
+        targeting::acquire_in_range(self, attacker, side)
     }
 
     fn has_weapon(&self, ui: usize) -> bool {
@@ -3458,6 +3442,11 @@ impl Battle {
     /// Air keeps the legacy AA primary→secondary path; land/sea prefs otherwise.
     fn select_engage_weapon(&self, ai: usize, ti: usize) -> Option<(u8, WeaponRef<'_>)> {
         let (slot, mut weapon, air) = self.select_base_weapon(ai, ti)?;
+        if self.abilities.rows[ai].psychedelic_slots & (1 << slot) != 0
+            && self.status_immune_psionics(self.units[ti].id)
+        {
+            return None;
+        }
         weapon.range_256 = self.agents[ai].target_range(weapon.range_256, air);
         self.bunker_weapon(ai, &mut weapon).then_some((slot, weapon))
     }

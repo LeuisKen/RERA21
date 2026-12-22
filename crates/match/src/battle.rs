@@ -1601,7 +1601,13 @@ impl BattleSession {
                 return None;
             }
             let loaded = self.facilities.absorber_loaded(id, &self.unit_meta)?;
-            let elapsed = q.facility_start.map(|start| battle.tick_count().saturating_sub(start));
+            let now = battle.tick_count();
+            let (loaded, started) = match q.empty_layer_at {
+                Some(visit) if !loaded && now >= visit => (false, Some(visit)),
+                Some(_) => (true, q.facility_start),
+                None => (loaded, q.facility_start),
+            };
+            let elapsed = started.map(|start| now.saturating_sub(start));
             return Some(FacilityPose::Absorber { loaded, elapsed });
         }
         let elapsed = battle.tick_count().saturating_sub(q.facility_start?);
@@ -11064,7 +11070,7 @@ mod tests {
     }
 
     #[test]
-    fn absorber_uses_live_headcount_for_power_and_active_layer_in_the_same_visit() {
+    fn absorber_settles_power_before_the_next_empty_layer_visit() {
         // The session accepts building health on an 800-point scale.
         for (baseline, bonus) in [(800, 100), (400, 50)] {
             let mut session = contextual_fixture_with_health(0, json!([
@@ -11083,7 +11089,9 @@ mod tests {
             session.dispatch(command);
             session.step(1, &[]);
             assert_eq!(session.facilities.extra_power(0), 0);
-            assert!(matches!(session.facility_pose(3), Some(FacilityPose::Absorber { loaded: false, elapsed: Some(_) })));
+            assert!(matches!(session.facility_pose(3), Some(FacilityPose::Absorber { loaded: true, .. })));
+            session.step(1, &[]);
+            assert!(matches!(session.facility_pose(3), Some(FacilityPose::Absorber { loaded: false, elapsed: Some(0) })));
         }
     }
 

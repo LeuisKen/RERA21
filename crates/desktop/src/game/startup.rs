@@ -196,15 +196,6 @@ pub(super) fn load_decor(
     Decor::load_with_session(lib, &cfg.profile, land, map_ini, Some(session))
 }
 
-/// A mission's local house has its own remap, independent of skirmish seats.
-fn player_remap(map: &Ini) -> Option<u8> {
-    let player = map.get("Basic", "Player")?.trim();
-    let color = map.get(player, "Color")?.trim();
-    crate::art::HOUSE_COLORS.iter()
-        .position(|name| name.eq_ignore_ascii_case(color))
-        .map(|i| i as u8)
-}
-
 /// Art, map lighting, fog, motion, HUD, and bottom bar.
 pub(super) fn load_art_hud(
     lib: &Library,
@@ -237,13 +228,8 @@ pub(super) fn load_art_hud(
     hud.set_side(cfg.faction);
     hud.load_assets(lib, hud_rules);
     if cfg.campaign {
-        art.bind_campaign_colors(map, session);
-        if let Some(index) = player_remap(map) {
-            let mut colors = [None; 10];
-            colors[0] = Some(index);
-            art.set_player_color(index);
-            art.set_seat_colors(colors);
-            hud.set_seat_colors(colors);
+        if let Some(ink) = art.bind_campaign_colors(map, session) {
+            hud.set_campaign_ink(ink);
         }
     } else {
         let colors = cfg.setup.resolved_colors();
@@ -399,15 +385,6 @@ pub(super) fn advance(
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn campaign_remap_follows_local_house() {
-        let map = super::Ini::parse(
-            b"[Basic]\nPlayer=BlueTeam\n[Other]\nColor=DarkRed\n[BlueTeam]\nColor=Green\n",
-        ).unwrap();
-        assert_eq!(super::player_remap(&map), Some(2));
-        assert_eq!(super::player_remap(&super::Ini::default()), None);
-    }
-
     use super::*;
 
     #[test]

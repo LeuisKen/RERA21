@@ -111,17 +111,6 @@ const STOCK_LOAD_TEXT: [(&str, &str); 10] = [
     ("Name:YURI", "LoadBrief:YuriCountry"),
 ];
 
-const SEAT_COLORS: [[u8; 4]; 8] = [
-    [40, 100, 255, 255],
-    [220, 40, 40, 255],
-    [40, 200, 60, 255],
-    [240, 220, 40, 255],
-    [255, 140, 30, 255],
-    [160, 60, 220, 255],
-    [40, 220, 220, 255],
-    [255, 110, 180, 255],
-];
-
 const CPU_LABELS: [&str; 4] = ["開放", "簡單的敵人", "中等", "困難"];
 
 #[derive(Clone, Debug)]
@@ -180,7 +169,7 @@ impl LoadingScreen {
             return Self::build_campaign(lib, cfg, logic, &csf, map_label, preview);
         }
         let players = menu.maps.players(false).clamp(2, 8);
-        Self::build_skirmish(lib, cfg, logic, &csf, map_label, preview, players)
+        Self::build_skirmish(lib, cfg, logic, &csf, map_label, preview, players, &menu.panel.palette)
     }
 
     /// A save can be opened from a different map or directly from the battle.
@@ -198,7 +187,9 @@ impl LoadingScreen {
         if cfg.campaign {
             Self::build_campaign(lib, cfg, logic, &csf, label, preview)
         } else {
-            Self::build_skirmish(lib, cfg, logic, &csf, label, preview, seats.clamp(2, 8))
+            let rules = super::setup::profile_rules(lib).unwrap_or_default();
+            let palette = crate::art::SeatPalette::resolve(&rules);
+            Self::build_skirmish(lib, cfg, logic, &csf, label, preview, seats.clamp(2, 8), &palette)
         }
     }
 
@@ -226,6 +217,7 @@ impl LoadingScreen {
         map_label: String,
         preview: Option<Image>,
         players: usize,
+        palette: &crate::art::SeatPalette,
     ) -> Self {
         let countries = skirmish_countries(cfg);
         let local_country = countries[0];
@@ -243,7 +235,7 @@ impl LoadingScreen {
         .unwrap_or_else(|| COUNTRY_LABELS[local_country as usize].to_string());
         let loading_text = lookup_csf(csf, "GUI:LoadingEx").unwrap_or_else(|| "加载中...".into());
 
-        let seats = collect_seats(cfg, csf, players);
+        let seats = collect_seats(cfg, csf, players, palette);
         Self {
             campaign: false,
             logic,
@@ -463,7 +455,7 @@ fn paint_seat_row(c: &mut Canvas, seat: &SeatLine, x: i32, y: i32, load: u8) {
     super::font::label(c, &seat.name, cx, y, 200, 12, false, seat.color);
 }
 
-fn collect_seats(cfg: &Config, csf: &HashMap<String, String>, players: usize) -> Vec<SeatLine> {
+fn collect_seats(cfg: &Config, csf: &HashMap<String, String>, players: usize, palette: &crate::art::SeatPalette) -> Vec<SeatLine> {
     let n = players.clamp(2, 8);
     let colors = cfg.setup.resolved_colors();
     let mut out = Vec::new();
@@ -477,7 +469,7 @@ fn collect_seats(cfg: &Config, csf: &HashMap<String, String>, players: usize) ->
             .copied()
             .flatten()
             .unwrap_or(seat.color.min(7)) as usize
-            % SEAT_COLORS.len();
+            % palette.0.len();
         let name = if row == 0 {
             "[New Player]".to_string()
         } else {
@@ -507,7 +499,7 @@ fn collect_seats(cfg: &Config, csf: &HashMap<String, String>, players: usize) ->
         };
         out.push(SeatLine {
             name,
-            color: SEAT_COLORS[color_idx],
+            color: palette.0[color_idx],
             team,
             start,
             local: row == 0,
@@ -1109,7 +1101,7 @@ mod tests {
             accent: ALLIED_ACCENT,
             seats: vec![SeatLine {
                 name: "[New Player]".into(),
-                color: SEAT_COLORS[0],
+                color: crate::art::SeatPalette::default().0[0],
                 team: "小队: --".into(),
                 start: "位置: --".into(),
                 local: true,

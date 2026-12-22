@@ -104,6 +104,7 @@ pub(super) struct Motion {
     pub scale: u8,
     /// Script Panic flag (fills scale padding; no heap). Cleared on configure.
     pub panic: bool,
+    pub(super) posture: super::infantry_fire::Posture,
     /// Bresenham remainder (`u16::MAX` = not primed since configure).
     pub rem: u16,
     /// Last successful step interval while cooling down.
@@ -299,6 +300,7 @@ impl Battle {
             mining_approach: 0,
             scale,
             panic: false,
+            posture: self.agents[i].motion.posture,
             rem,
             stride: 0,
             walk_arrival: 0,
@@ -464,6 +466,7 @@ impl Battle {
     }
 
     fn finish_cell_step(&mut self, ui: usize) {
+        self.abilities.rows[ui].entered_cell_at = self.tick;
         // Crush / sub-cell / drive carry — real resolve_movement entry.
         let to = (self.units[ui].x, self.units[ui].y);
         let from = if self.agents[ui].motion.flags & loco::FLAG_STEP_PENDING != 0 {

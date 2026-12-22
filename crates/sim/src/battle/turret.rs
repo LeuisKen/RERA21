@@ -760,7 +760,7 @@ impl Battle {
                 } else {
                     Some(turret.body_yaw32)
                 };
-                let next = match self.agents[ui].order {
+                let next = match self.weapon_order(ui) {
                     Order::Attack { target } | Order::Guard { target } | Order::Repair { target } => match self.index_of(target) {
                         Some(ti)
                             if self.units[ti].hp > 0

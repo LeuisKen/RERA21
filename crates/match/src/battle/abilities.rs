@@ -203,6 +203,7 @@ impl SessionAbilities {
             return false;
         }
         if techno.kind == KIND_INFANTRY {
+            battle.configure_infantry_posture(id, profile.crawls, profile.fraidycat);
             battle.configure_infantry_idle(
                 id,
                 rules.general.audio_visual.idle_period_q16,
@@ -560,6 +561,7 @@ impl SessionAbilities {
             guard_area: profile.elite & veteran_bit::GUARD_AREA != 0
                 || profile.veteran & veteran_bit::GUARD_AREA != 0,
             attack_friendlies: profile.attack_friendlies,
+            opportunity_fire: profile.opportunity_fire,
             berserk_friendly: profile.berserk_friendly,
             special_threat_q16: profile.special_threat_q16,
             dont_score: profile.dont_score,

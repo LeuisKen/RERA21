@@ -37,27 +37,59 @@ impl Owner {
     }
 }
 
+/// Resolved once per profile or battle. Seat numbers are also used in saves.
+#[derive(Clone, Copy)]
+pub(crate) struct SeatPalette(pub(crate) [[u8; 4]; HOUSE_COLORS.len()]);
+
+impl Default for SeatPalette {
+    fn default() -> Self {
+        Self(PLAYER_COLORS.map(|[r, g, b]| [r, g, b, 255]))
+    }
+}
+
+impl SeatPalette {
+    pub(crate) fn resolve(rules: &Ini) -> Self {
+        let mut colors = Self::default();
+        for (i, name) in HOUSE_COLORS.iter().enumerate() {
+            if let Some(shades) = rules.get("Colors", name).and_then(ramp) {
+                let [r, g, b] = shades[0];
+                colors.0[i] = [r, g, b, 255];
+            }
+        }
+        colors
+    }
+}
+
 const NEUTRAL: usize = HOUSE_COLORS.len();
 const OTHER: usize = NEUTRAL + 1;
 
 impl Art {
-    pub(crate) fn bind_campaign_colors(&mut self, map: &Ini, session: &BattleSession) {
+    pub(crate) fn bind_campaign_colors(&mut self, map: &Ini, session: &BattleSession) -> Option<[u8; 4]> {
         self.bind_house_palettes(map, |name| session.campaign_house_slot(name));
+        let (paint, _) = self.local_house?;
+        let [r, g, b] = self.house_palettes[paint.0].colors[16];
+        Some([r, g, b, 255])
     }
 
     pub(super) fn bind_house_palettes(&mut self, map: &Ini, slot: impl Fn(&str) -> Option<u32>) {
         self.campaign_paints.clear();
+        self.local_house = None;
         let Some(base) = self.palette.as_ref() else { return };
+        let player = map.get("Basic", "Player").map(str::trim).filter(|s| !s.is_empty());
         let named = map.section("Houses").unwrap_or_default().iter().map(|(_, name)| name.trim());
         let extra = map.sections().filter_map(|(name, fields)| {
             fields.iter().any(|(k, _)| k.eq_ignore_ascii_case("Country")).then_some(name)
         });
-        for name in named.chain(extra).chain(map.get("Basic", "Player").map(str::trim)) {
-            let Some(slot) = slot(name).map(|slot| slot as usize) else { continue };
-            if self.campaign_paints.get(slot).is_some_and(Option::is_some) {
+        for name in player.into_iter().chain(named).chain(extra) {
+            let local = player.is_some_and(|id| id.eq_ignore_ascii_case(name));
+            let slot = slot(name).map(|id| id as usize);
+            if slot.is_none() && !local {
                 continue;
             }
-            let Some(shades) = campaign_ramp(map, &self.rules, name) else { continue };
+            if slot.is_some_and(|i| self.campaign_paints.get(i).is_some_and(Option::is_some)) {
+                continue;
+            }
+            let Some((hsv, shades)) = campaign_color(map, &self.rules, name) else { continue };
             let idx = self.house_palettes.iter().position(|p| p.colors[16..32] == shades)
                 .unwrap_or_else(|| {
                     let mut pal = base.clone();
@@ -65,6 +97,10 @@ impl Art {
                     self.house_palettes.push(pal);
                     self.house_palettes.len() - 1
                 });
+            if local {
+                self.local_house = super::house_light(hsv).map(|light| (Paint(idx), light));
+            }
+            let Some(slot) = slot else { continue };
             if self.campaign_paints.len() <= slot {
                 self.campaign_paints.resize(slot + 1, None);
             }
@@ -100,6 +136,9 @@ impl Art {
 
     pub(super) fn paint(&self, side: u8) -> Paint {
         let seat = self.seat_colors.get(usize::from(side)).copied().flatten();
+        if side == 0 && seat.is_none() && let Some((paint, _)) = self.local_house {
+            return paint;
+        }
         Paint(match seat {
             Some(color) => usize::from(color) % HOUSE_COLORS.len(),
             None => match side {
@@ -115,8 +154,11 @@ impl Art {
 /// The scenario rules pass has already applied country overrides. A map
 /// house without Country inherits the first registered country, even
 /// when the house itself is named after another registered country.
-fn campaign_ramp(map: &Ini, rules: &Ini, house: &str) -> Option<[[u8; 3]; 16]> {
-    let lookup = |name: &str| rules.get("Colors", name.trim()).and_then(ramp);
+fn campaign_color<'a>(map: &Ini, rules: &'a Ini, house: &str) -> Option<(&'a str, [[u8; 3]; 16])> {
+    let lookup = |name: &str| {
+        let hsv = rules.get("Colors", name.trim())?;
+        Some((hsv, ramp(hsv)?))
+    };
     if let Some(shades) = map.get(house, "Color").and_then(lookup) {
         return Some(shades);
     }
@@ -231,10 +273,10 @@ mod tests {
               [Americans]\nColor=Green\n[Guest]\nCountry=Neutral\nColor=Unknown\n\
               [Other]\nCountry=Unknown\n[Custom]\nCountry=Neutral\nColor=iCe\n",
         ).unwrap();
-        assert_eq!(campaign_ramp(&map, &rules, "Neutral"), ramp("104,241,195"));
-        assert_eq!(campaign_ramp(&map, &rules, "Guest"), ramp("0,0,131"));
-        assert_eq!(campaign_ramp(&map, &rules, "Custom"), ramp("119,143,255"));
-        assert_eq!(campaign_ramp(&map, &rules, "Other"), None);
+        assert_eq!(campaign_color(&map, &rules, "Neutral").map(|(_, shades)| shades), ramp("104,241,195"));
+        assert_eq!(campaign_color(&map, &rules, "Guest").map(|(_, shades)| shades), ramp("0,0,131"));
+        assert_eq!(campaign_color(&map, &rules, "Custom").map(|(_, shades)| shades), ramp("119,143,255"));
+        assert_eq!(campaign_color(&map, &rules, "Other").map(|(_, shades)| shades), None);
     }
 
     #[test]
@@ -242,7 +284,7 @@ mod tests {
         let base = Palette {
             colors: [[24, 28, 32]; 256],
         };
-        let rules = Ini::parse(b"[Colors]\nGreen=104,241,195\nLightGrey=0,0,180\n").unwrap();
+        let rules = Ini::parse(b"[Colors]\nDarkGreen=104,241,195\nLightGrey=0,0,180\n").unwrap();
         let table = palettes(Some(&base), &rules, [240; 3]);
         let mut art = Art::bare_beams_host();
         let mut seats = [None; 10];
@@ -262,6 +304,48 @@ mod tests {
         art.set_seat_colors(seats);
         assert_ne!(art.paint(0), art.paint(4));
         assert_eq!(art.paint(1), art.paint(4));
+    }
+
+    #[test]
+    fn seat_highlights_use_multiplayer_names_and_respect_rule_overrides() {
+        let rules = Ini::parse(b"[Colors]\nGreen=104,241,195\nDarkGreen=81,200,210\nLightBlue=119,143,255\nDarkSky=131,200,230\n").unwrap();
+        let base = Palette { colors: [[0; 3]; 256] };
+        let table = palettes(Some(&base), &rules, [0; 3]);
+        let seats = SeatPalette::resolve(&rules);
+        for (seat, expected) in [(2, "81,200,210"), (6, "131,200,230")] {
+            let ink = ramp(expected).unwrap()[0];
+            assert_eq!(table[seat].colors[16], ink);
+            assert_eq!(seats.0[seat][..3], ink);
+        }
+        let mut art = Art::bare_beams_host();
+        art.rules = rules;
+        art.house_palettes = table;
+        art.palette = Some(base);
+        let map = Ini::parse(b"[Basic]\nPlayer=BlueTeam\n[Other]\nColor=DarkGreen\n[BlueTeam]\nColor=Green\n").unwrap();
+        art.bind_house_palettes(&map, |_| None);
+        let explicit = art.house_palettes[art.paint(0).0].colors[16];
+        assert_eq!(explicit, ramp("104,241,195").unwrap()[0]);
+        assert_ne!(explicit, seats.0[2][..3]);
+        let custom = Ini::parse(b"[Colors]\nDarkGreen=0,0,100\n").unwrap();
+        assert_eq!(SeatPalette::resolve(&custom).0[2][..3], ramp("0,0,100").unwrap()[0]);
+    }
+
+    #[test]
+    fn campaign_preview_uses_the_same_country_as_the_registered_house() {
+        let mut art = Art::bare_beams_host();
+        art.rules = Ini::parse(b"[Countries]\n0=A\n1=B\n[A]\nColor=DarkBlue\n[B]\nColor=Custom\n[Colors]\nDarkBlue=160,240,200\nCustom=104,241,195 ; test\n").unwrap();
+        art.palette = Some(Palette { colors: [[0; 3]; 256] });
+        art.house_palettes = palettes(art.palette.as_ref(), &art.rules, [0; 3]);
+        let blue = art.house_palettes[0].colors[16];
+        let map = Ini::parse(b"[Basic]\nPlayer=Guest\n[Guest]\nCountry=B\n").unwrap();
+        art.bind_house_palettes(&map, |name| (name == "Guest").then_some(3));
+        let house = art.owner_for_slot(0, Some(3)).campaign.unwrap();
+        assert_eq!(art.paint(0), house);
+        assert_eq!(art.house_palettes[house.0].colors[16], [53, 191, 115]);
+        assert_eq!(art.beam_house_rgb(0), super::super::house_light("104,241,195").unwrap());
+        assert_eq!(art.house_palettes[0].colors[16], blue);
+        art.bind_house_palettes(&Ini::default(), |_| None);
+        assert_eq!(art.paint(0), Paint(0));
     }
 
     #[test]

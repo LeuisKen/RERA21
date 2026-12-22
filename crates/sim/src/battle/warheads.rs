@@ -28,6 +28,8 @@ use super::super::{
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct WarheadEffects {
     pub infantry_death: u8,
+    /// Positive raw damage multiplier against prone infantry, in thousandths.
+    pub prone_damage_1000: Option<u16>,
     pub mind_control: bool,
     pub temporal: bool,
     pub parasite: bool,
@@ -218,6 +220,8 @@ impl Battle {
             return false;
         }
         let slot = usize::from(slot);
+        let flags = &mut self.abilities.rows[i].psychedelic_slots;
+        *flags = (*flags & !(1 << slot)) | (u8::from(effects.psychedelic) << slot);
         match self.control.warheads.bindings.binary_search_by_key(&id, |b| b.id) {
             Ok(idx) => {
                 self.control.warheads.bindings[idx].slots[slot] = effects;
@@ -391,7 +395,8 @@ impl Battle {
         if effects.psychedelic {
             result.applied_special = true;
             result.detonate_normally = false;
-            self.psychedelic_hit(self.units[ai].side, ti, damage);
+            let raw = self.infantry_raw_damage(ti, damage, effects.prone_damage_1000);
+            self.psychedelic_hit(self.units[ai].side, Some(ai), ti, raw);
             return result;
         }
 
@@ -441,6 +446,9 @@ impl Battle {
     pub(super) fn warheads_forget(&mut self, id: u32) {
         if let Ok(idx) = self.control.warheads.bindings.binary_search_by_key(&id, |b| b.id) {
             self.control.warheads.bindings.remove(idx);
+            if let Some(i) = self.index_of(id) {
+                self.abilities.rows[i].psychedelic_slots = 0;
+            }
         }
     }
 }
@@ -527,6 +535,26 @@ mod tests {
         assert!(r.applied_special);
         assert_eq!(b.units[ti].side, SIDE_PLAYER);
         assert!(b.is_controlled(2));
+    }
+
+    #[test]
+    fn psychic_immunity_applies_to_the_selected_slot_and_tracks_rebinding() {
+        let mut b = Battle::new(6, 4, vec![
+            u(1, SIDE_PLAYER, KIND_INFANTRY, 1, 1),
+            u(2, SIDE_ENEMY, KIND_TANK, 2, 1),
+        ], open(6, 4));
+        assert!(b.configure(1, UnitSpec {
+            max_hp: 100, targets: 1, range_256: 1280, damage: 10, rof: 12,
+            speed: 4, armor: 0, verses: [1000; 11], secondary: None,
+        }));
+        let gas = WarheadEffects { psychedelic: true, ..Default::default() };
+        assert!(b.configure_status(2, 1, false, false, true, true, false, true, false));
+        assert!(b.configure_warhead(1, 1, gas));
+        assert!(b.select_engage_weapon(0, 1).is_some());
+        assert!(b.configure_warhead(1, 0, gas));
+        assert!(b.select_engage_weapon(0, 1).is_none());
+        assert!(b.configure_warhead(1, 0, Default::default()));
+        assert!(b.select_engage_weapon(0, 1).is_some());
     }
 
     #[test]

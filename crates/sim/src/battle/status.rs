@@ -604,26 +604,35 @@ impl Battle {
         }
     }
 
+    fn status_immunity(&self, id: u32) -> Option<&Immunity> {
+        let rows = &self.control.status.immunities;
+        rows.binary_search_by_key(&id, |e| e.id).ok().map(|i| &rows[i])
+    }
+
     pub(in crate::battle) fn status_immune_psionics(&self, id: u32) -> bool {
-        self.control.status
-            .immunities
-            .iter()
-            .any(|e| e.id == id && e.psionics)
+        self.status_immunity(id).is_some_and(|e| e.psionics)
     }
 
     pub(in crate::battle) fn status_immune_poison(&self, id: u32) -> bool {
-        self.control.status
-            .immunities
-            .iter()
-            .any(|e| e.id == id && e.poison)
+        self.status_immunity(id).is_some_and(|e| e.poison)
     }
 
-    pub(in crate::battle) fn psychedelic_hit(&mut self, side: u8, ti: usize, duration: i32) {
+    pub(in crate::battle) fn psychedelic_hit(
+        &mut self, side: u8, source: Option<usize>, ti: usize, duration: i32,
+    ) {
         let unit = self.units[ti];
-        if duration > 0 && unit.kind != crate::battle::KIND_BASE
-            && !self.allied(side, unit.side) && !self.status_immune_psionics(unit.id)
-        {
+        if duration <= 0 || unit.kind == KIND_BASE {
+            return;
+        }
+        // A receiver checks its own declaration. Distinct map houses can
+        // share a side, and passive owners need not be allied to the firer.
+        let allied = match source {
+            Some(i) if self.campaign && self.units[i].side == side => self.declared_ally(ti, i),
+            _ => self.allied(unit.side, side),
+        };
+        if !allied && !self.status_immune_psionics(unit.id) {
             self.status_berserk_start(ti, duration as u32);
+            self.fear_on_hit(ti, source.is_some());
         }
     }
 
@@ -633,9 +642,12 @@ impl Battle {
             return false;
         }
         let id = self.units[ti].id;
-        let was = self.is_berserk(id);
         match self.control.status.berserk.binary_search_by_key(&id, |e| e.id) {
-            Ok(i) => self.control.status.berserk[i].ticks_left = duration,
+            Ok(i) => {
+                // A second dose resets only the timer, preserving the current hunt.
+                self.control.status.berserk[i].ticks_left = duration;
+                return true;
+            }
             Err(i) => self.control.status.berserk.insert(
                 i,
                 Berserk {
@@ -644,14 +656,12 @@ impl Battle {
                 },
             ),
         }
-        if !was {
-            // Start searching on the next visit. A pending guard contact
-            // belongs to the old allegiance and cannot survive the switch.
-            clear_orders_at(self, ti);
-            self.agents[ti].scan.retarget(self.tick.saturating_add(1));
-            self.agents[ti].firing_goal = None;
-            self.agents[ti].hunting = self.has_weapon(ti) && !self.agents[ti].worker;
-        }
+        // Start searching on the next visit. A pending guard contact
+        // belongs to the old allegiance and cannot survive the switch.
+        clear_orders_at(self, ti);
+        self.agents[ti].scan.retarget(self.tick.saturating_add(1));
+        self.agents[ti].firing_goal = None;
+        self.agents[ti].hunting = self.has_weapon(ti) && !self.agents[ti].worker;
         true
     }
 
@@ -1168,9 +1178,11 @@ impl Battle {
                     clear_orders_at(self, ui);
                     self.agents[ui].firing_goal = None;
                     self.agents[ui].scan.retarget(self.tick);
-                    if ui < self.agents.len() && self.units[ui].side != SIDE_PLAYER {
-                        self.agents[ui].maneuver = crate::battle::maneuvers::Maneuver::Hold;
-                    }
+                    // Human units return to Guard. Resolve the current controller
+                    // at expiry, as ownership can change while a dose is active.
+                    self.agents[ui].hunting = self.computer_controlled(ui)
+                        && !self.agents[ui].worker
+                        && (self.agents[ui].special.engineer || self.has_weapon(ui));
                 }
                 continue;
             }
@@ -2108,14 +2120,76 @@ mod tests {
         b.tick_status();
         b.tick_status();
         assert!(b.is_berserk(2));
+        b.agents[ti].order = Order::Attack { target: 1 };
+        b.agents[ti].scan.firing_at_id = 1;
         b.tick_status();
         assert!(!b.is_berserk(2));
-        assert!(!b.agents[ti].hunting);
-        // AI seat keeps Hold after expiry (baseline guardMode = isAi).
-        assert!(matches!(
-            b.agents[ti].maneuver,
-            crate::battle::maneuvers::Maneuver::Hold
-        ));
+        assert!(b.agents[ti].hunting);
+        assert_eq!(b.agents[ti].order, Order::Idle);
+        assert_eq!(b.agents[ti].scan.firing_at_id, 0);
+        assert_eq!(b.agents[ti].scan.visit, b.tick);
+        assert!(matches!(b.agents[ti].maneuver, crate::battle::maneuvers::Maneuver::None));
+    }
+
+    #[test]
+    fn repeated_gas_refreshes_time_and_expiry_consults_the_current_controller() {
+        use crate::battle::SIDE_NEUTRAL;
+        let mut b = Battle::new(5, 1, vec![
+            u(1, SIDE_PLAYER, KIND_TANK, 0, 0),
+            u(2, SIDE_ENEMY, KIND_INFANTRY, 1, 0),
+            u(3, 4, KIND_TANK, 2, 0),
+            u(4, SIDE_NEUTRAL, KIND_INFANTRY, 3, 0),
+            u(5, 4, KIND_TANK, 4, 0),
+        ], open(5, 1));
+        assert!(b.set_skirmish_seats([(SIDE_PLAYER, 1, false), (SIDE_ENEMY, 2, false), (4, 2, true)]));
+        for i in 1..5 {
+            b.psychedelic_hit(SIDE_PLAYER, Some(0), i, 2);
+            assert!(b.is_berserk(b.units[i].id));
+        }
+        b.tick_status();
+        b.agents[1].order = Order::Attack { target: 3 };
+        b.agents[1].scan.visit = 27;
+        b.psychedelic_hit(SIDE_PLAYER, Some(0), 1, 3);
+        assert_eq!(b.agents[1].order, Order::Attack { target: 3 });
+        assert_eq!(b.agents[1].scan.visit, 27);
+        b.units[4].side = SIDE_ENEMY;
+        b.tick_status();
+        assert!(b.agents[2].hunting, "computer seat resumes Hunt");
+        assert!(!b.agents[3].hunting, "passive map owner");
+        assert!(!b.agents[4].hunting, "transferred to a human");
+        b.tick_status();
+        assert!(b.is_berserk(2));
+        b.tick_status();
+        assert!(!b.is_berserk(2));
+        assert!(!b.agents[1].hunting, "remote human returns to Guard");
+        assert_eq!(b.agents[1].order, Order::Idle);
+    }
+
+    #[test]
+    fn gas_receiver_checks_its_own_house_link_and_immunity() {
+        use crate::battle::SIDE_NEUTRAL;
+        let mut b = Battle::new(7, 1, vec![
+            u(1, SIDE_PLAYER, KIND_TANK, 0, 0),
+            u(2, SIDE_NEUTRAL, KIND_INFANTRY, 1, 0),
+            u(3, SIDE_NEUTRAL, KIND_INFANTRY, 2, 0),
+            u(4, SIDE_ENEMY, KIND_BASE, 3, 0),
+            u(5, SIDE_ENEMY, KIND_TANK, 4, 0),
+            u(6, SIDE_PLAYER, KIND_TANK, 5, 0),
+            u(7, SIDE_ENEMY, KIND_TANK, 6, 0),
+        ], open(7, 1));
+        b.set_campaign(true);
+        b.configure_mission_houses(Some(10), [(20, 10), (10, 30)]);
+        b.assign_mission_house(2, 20);
+        b.assign_mission_house(3, 30);
+        assert!(b.configure_status(5, 1, true, false, true, true, false, true, false));
+        for i in 0..7 {
+            b.psychedelic_hit(SIDE_PLAYER, Some(0), i, 300);
+            assert_eq!(b.is_berserk(b.units[i].id), matches!(i, 2 | 6), "receiver {i}");
+        }
+        // The vehicle that fired has since changed sides.
+        b.units[0].side = SIDE_ENEMY;
+        b.psychedelic_hit(SIDE_PLAYER, Some(0), 5, 300);
+        assert!(!b.is_berserk(6));
     }
 
     #[test]

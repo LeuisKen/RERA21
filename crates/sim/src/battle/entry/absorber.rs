@@ -83,7 +83,14 @@ impl Battle {
         if self.cargo_count(carrier) == usize::from(entering)
             && let Some(q) = self.agents[i].quarters.as_mut()
         {
-            q.facility_start = Some(self.tick);
+            // Boarding precedes the building visit. Its own unload mission
+            // runs after that visit. Power always follows the live headcount.
+            if entering {
+                q.facility_start = Some(self.tick);
+                q.empty_layer_at = None;
+            } else {
+                q.empty_layer_at = Some(self.tick.saturating_add(1));
+            }
         }
         let (x, y) = boarding.unwrap_or_else(|| self.entry_goal(i));
         self.emit_visual(i, CombatVisualKind::ReactorTransfer { entering, x, y });

@@ -668,7 +668,7 @@ impl Battle {
 
     /// Nearest living hostile already inside weapon range.
     /// Delegates to the spatial / scan path with a legacy opposite-side hint.
-    pub(super) fn nearest_hostile_in_weapon_range(&self, attacker: usize) -> Option<u32> {
+    pub(super) fn nearest_hostile_in_weapon_range(&mut self, attacker: usize) -> Option<u32> {
         if attacker >= self.units.len() {
             return None;
         }

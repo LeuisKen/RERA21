@@ -25,6 +25,10 @@ pub(super) struct Sheet {
     secondary: Option<Strip>,
     prone: Option<Strip>,
     secondary_prone: Option<Strip>,
+    down: Option<Strip>,
+    lying: Option<Strip>,
+    crawl: Option<Strip>,
+    up: Option<Strip>,
     braced: Option<Strip>,
     wet: Option<Strip>,
     tread: Option<Strip>,
@@ -71,6 +75,10 @@ impl Sheet {
             secondary: read("SecondaryFire"),
             prone: read("FireProne"),
             secondary_prone: read("SecondaryProne"),
+            down: read("Down"),
+            lying: read("Prone"),
+            crawl: read("Crawl"),
+            up: read("Up"),
             braced: read("DeployedFire").or_else(|| read("DeployFire")),
             wet: read("WetAttack"),
             tread: read("Tread"),
@@ -126,6 +134,26 @@ impl Sheet {
             }
         }
         Some(sample(self.tread?, (still / TICKS_PER_FRAME) as usize))
+    }
+
+    fn posture_frame(&self, facing: u8, walk: u32, (prone, age): (bool, u32)) -> Option<usize> {
+        let sample = |strip: Strip, stage| {
+            let seq = strip.seq;
+            let face = strip.locked.map(shp_facing_to_map).unwrap_or(facing);
+            sequence_frame(seq.start, seq.frames, seq.facing_mult, face, stage, 0)
+        };
+        let transition = if prone { self.down } else { self.up };
+        if let Some(transition) = transition
+            && (age as usize) < transition.seq.frames
+        {
+            return Some(sample(transition, age as usize));
+        }
+        if !prone { return None; }
+        let elapsed = age.saturating_sub(self.down.map_or(0, |s| s.seq.frames as u32));
+        if walk != 0 && let Some(strip) = self.crawl {
+            return Some(sample(strip, elapsed as usize));
+        }
+        Some(sample(self.lying?, (elapsed / 6) as usize))
     }
 
     fn ground_strip(&self, slot: u8, prone: bool) -> Option<Strip> {
@@ -372,13 +400,18 @@ impl Art {
         pose: SpritePose,
         windup: Option<usize>,
         water: Option<(Option<(u8, u32)>, u32)>,
+        posture: Option<(bool, u32)>,
         animation: rera21_match::battle::VehicleAnimation,
     ) -> Option<(&Image, i32, i32)> {
         if pose.kind == KIND_INFANTRY {
             if let Some(body) = windup.or_else(|| {
                 self.infantry_fire.0.get(&id)
                     .filter(|play| play.sheet.tid.eq_ignore_ascii_case(tid.trim()))
+                    .filter(|play| posture.is_none_or(|(_, age)| now.saturating_sub(play.tick) <= age))
                     .and_then(|play| play.body(now, pose.stance))
+            }).or_else(|| {
+                let action = posture?;
+                self.infantry_fire_sheet(lib, tid)?.posture_frame(pose.facing, pose.frame, action)
             }).or_else(|| {
                 let (sentry, still) = water?;
                 self.infantry_fire_sheet(lib, tid)?.water_frame(pose.facing, pose.frame, sentry, still)
@@ -544,6 +577,33 @@ mod tests {
         fired.from = 0;
         tracks.note(&sheet, &fired, false, false, None);
         assert!(!tracks.0.contains_key(&0));
+    }
+
+    #[test]
+    fn prone_pose_and_release_follow_their_authored_body_strips() {
+        let art = Ini::parse(
+            b"[Sprite]\nSequence=Actions\nFireUp=6\n\
+              [Actions]\nDown=30,2,0\nUp=40,2,0\nProne=50,1,0\nCrawl=60,3,0\n\
+              FireUp=70,6,0\nFireProne=80,6,0\nSecondaryProne=90,3,0\n",
+        ).unwrap();
+        let sheet = Rc::new(Sheet::read(
+            &Ini::default(), &art, "Unit", "Sprite", 100,
+            super::super::infantry_sequence(&art, "Sprite", 100),
+        ));
+        assert_eq!(sheet.posture_frame(0, 0, (true, 0)), Some(30));
+        assert_eq!(sheet.posture_frame(0, 0, (true, 1)), Some(31));
+        assert_eq!(sheet.posture_frame(0, 0, (true, 2)), Some(50));
+        assert_eq!(sheet.posture_frame(0, 1, (true, 3)), Some(61));
+        assert_eq!(sheet.posture_frame(0, 0, (false, 0)), Some(40));
+        assert_eq!(sheet.posture_frame(0, 0, (false, 2)), None);
+        assert_eq!(sheet.ground_frame(0, (1, 1, true)), Some(91));
+        let fired = shot();
+        let mut tracks = Tracks::default();
+        tracks.note(&sheet, &fired, false, false, Some((0, 0, true)));
+        let play = &tracks.0[&fired.from];
+        assert_eq!(play.body(fired.tick, None), Some(80));
+        assert_eq!(play.body(fired.tick + 5, None), Some(85));
+        assert_eq!(play.body(fired.tick + 6, None), None);
     }
 
     #[test]

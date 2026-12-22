@@ -1,7 +1,7 @@
 //! Turn the local player's accepted commands and filtered battle events into
 //! sound requests. Nothing in this module writes back to the simulation.
 use super::{
-    Audio, Command, Origin, Play, TrackMode,
+    AnimationKey, Audio, Command, Origin, Play, TrackMode,
     catalog::{Catalog, Id, ini, tokens, value},
 };
 use crate::{library::Library, terrain::Terrain};
@@ -9,7 +9,7 @@ use rera21_assets::ini::Ini;
 use rera21_match::battle::{
     BattleResponse, CombatVisual, CombatVisualKind, OrderFeedback, Request, UnitDto,
 };
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 #[derive(Clone, Copy, Default)]
 struct UnitSounds {
@@ -42,6 +42,14 @@ struct UnitSounds {
     tank_berth: bool,
 }
 #[derive(Default)]
+struct AnimationVoice {
+    start: Option<Id>,
+    stop: Option<Id>,
+    playing: Option<Play>,
+    seen: bool,
+}
+
+#[derive(Default)]
 pub(super) struct Cues {
     pub general: HashMap<String, Id>,
     credit_ticks: [Option<Id>; 2],
@@ -49,6 +57,8 @@ pub(super) struct Cues {
     units: HashMap<String, UnitSounds>,
     rotary: Vec<Vec<[Option<Id>; 2]>>,
     art: HashMap<String, Id>,
+    art_stops: HashMap<String, Id>,
+    animations: BTreeMap<AnimationKey, AnimationVoice>,
     actors: HashMap<u32, UnitSounds>,
     loops: HashMap<u32, Play>,
     charges: HashMap<u32, Option<Play>>,
@@ -76,6 +86,9 @@ impl Cues {
                 .and_then(|v| c.sound(v))
             {
                 me.art.insert(name.to_ascii_lowercase(), id);
+            }
+            if let Some(id) = value(props, "StopSound").and_then(|v| c.sound(v)) {
+                me.art_stops.insert(name.to_ascii_lowercase(), id);
             }
         }
         me.general(c, &ini(lib, lib.rules_ini_names()));
@@ -220,8 +233,13 @@ pub(crate) struct Receipt {
     general: Option<&'static str>,
 }
 impl Audio {
-    pub fn battle(&mut self, lib: &Library, rules: Option<&Ini>, side: u8, state: &BattleResponse) {
+    pub(super) fn clear_battle_audio(&mut self) {
+        self.cues.animations.clear();
         self.send(Command::Clear);
+    }
+
+    pub fn battle(&mut self, lib: &Library, rules: Option<&Ini>, side: u8, state: &BattleResponse) {
+        self.clear_battle_audio();
         let c = &mut self.cues;
         c.actors.clear();
         c.loops.clear();
@@ -426,10 +444,12 @@ impl Audio {
         land: &Terrain,
         cam: (i32, i32),
     ) -> Option<Play> {
-        let s = &self.catalog.specs[id];
         let (x, y) = land.world(cell.0, cell.1);
-        let dx = x - cam.0;
-        let dy = y - cam.1;
+        self.projected(id, origin, (x - cam.0, y - cam.1))
+    }
+
+    fn projected(&self, id: Id, origin: Origin, (dx, dy): (i32, i32)) -> Option<Play> {
+        let s = &self.catalog.specs[id];
         let outside_x = (dx.abs() - 556).max(0) as f32 / 30.;
         let outside_y = (dy.abs() - 480).max(0) as f32 / 15.;
         let outside = (0.5 * (outside_x * outside_x + outside_y * outside_y)).sqrt();
@@ -830,6 +850,54 @@ impl Audio {
             }
         }
     }
+    /// Reconcile only authored animation sources, in render order. A camera
+    /// move updates an existing voice without restarting its attack sample.
+    pub fn animation_sounds<'a>(
+        &mut self,
+        sources: impl IntoIterator<Item = (AnimationKey, &'a str, (i32, i32))>,
+    ) {
+        use std::collections::btree_map::Entry;
+        let mut active = std::mem::take(&mut self.cues.animations);
+        for (key, name, (x, y)) in sources {
+            let origin = Origin::Animation(key);
+            let (voice, new) = match active.entry(key) {
+                Entry::Vacant(entry) => (entry.insert(AnimationVoice {
+                    start: get(&self.cues.art, name).copied(),
+                    stop: get(&self.cues.art_stops, name).copied(),
+                    ..Default::default()
+                }), true),
+                Entry::Occupied(entry) => (entry.into_mut(), false),
+            };
+            voice.seen = true;
+            let Some(id) = voice.start else { continue };
+            let looping = self.catalog.specs[id].repeat;
+            if !new && !looping { continue; }
+            let play = self.projected(id, origin, (x - 556, y - 480));
+            match (voice.playing, play) {
+                (None, Some(p)) => self.send(Command::Play(p)),
+                (Some(_), None) => self.send(Command::StopAt(origin)),
+                (Some(a), Some(b)) if a.pan != b.pan || a.gain != b.gain => {
+                    self.send(Command::Position(b));
+                }
+                _ => {}
+            }
+            voice.playing = play;
+        }
+        active.retain(|_, voice| {
+            if std::mem::take(&mut voice.seen) { return true; }
+            if let Some(p) = voice.playing {
+                if self.catalog.specs[p.id].repeat {
+                    self.send(Command::StopAt(p.origin));
+                }
+                if let Some(id) = voice.stop {
+                    self.send(Command::Play(Play { id, ..p }));
+                }
+            }
+            false
+        });
+        self.cues.animations = active;
+    }
+
     pub fn charges(
         &mut self,
         session: &rera21_match::battle::BattleSession,

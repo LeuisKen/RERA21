@@ -30,6 +30,8 @@ pub(in crate::battle) struct PassiveScan {
     next: u32,
     pub(in crate::battle) visit: u32,
     pending: u32,
+    /// A weapon contact never takes the place of a navigation order.
+    opportunity: u32,
     pub(in crate::battle) fire_at: u32,
     pub(in crate::battle) firing_at_id: u32,
     /// Bound only for an ordinary ground infantry firing action.
@@ -45,6 +47,7 @@ impl PassiveScan {
             next: first.saturating_add(INITIAL_DELAY),
             visit: first,
             pending: 0,
+            opportunity: 0,
             fire_at: 0,
             firing_at_id: 0,
             discharge_slot: None,
@@ -59,8 +62,13 @@ impl PassiveScan {
         self.visit = now;
     }
 
+    pub(in crate::battle) fn clear_opportunity(&mut self) {
+        self.opportunity = 0;
+    }
+
     pub(in crate::battle) fn ordered(&mut self) {
         self.pending = 0;
+        self.opportunity = 0;
         self.fire_at = 0;
         self.firing_at_id = 0;
         self.discharge_slot = None;
@@ -84,6 +92,7 @@ impl PassiveScan {
         match order {
             Order::Attack { target } | Order::Guard { target } => Some(target),
             Order::Idle if self.pending != 0 => Some(self.pending),
+            Order::Idle | Order::Move { .. } if self.opportunity != 0 => Some(self.opportunity),
             _ => None,
         }
     }
@@ -115,7 +124,10 @@ impl Battle {
             let Some(i) = self.index_of(observer) else { continue };
             let a = &mut self.agents[i];
             if self.units[i].hp > 0 && a.scan.tracking(a.order) == Some(target) {
-                a.order = Order::Idle;
+                // Only a dedicated combat order ends with the target.
+                if matches!(a.order, Order::Attack { .. } | Order::Guard { .. }) {
+                    a.order = Order::Idle;
+                }
                 a.scan.lost(self.tick, &mut self.scenario_rng);
             }
         }
@@ -348,6 +360,55 @@ impl Battle {
                 || self.in_attack_range(ui, ti, chebyshev(a.x, a.y, t.x, t.y)))
     }
 
+    /// Workers keep their harvest job, and a moving gun keeps its destination.
+    /// The weapon uses the normal search deadline, detection and reload gates.
+    pub(in crate::battle) fn visit_opportunity(&mut self, ui: usize) {
+        let agent = &self.agents[ui];
+        let eligible = agent.opportunity_fire && !agent.sleeping
+            && !agent.hunting && !agent.special.engineer && self.units[ui].kind != KIND_BASE
+            && !self.refuses_passive_acquire(ui)
+            && !self.factory_delivering(ui) && !self.chrono_frozen(ui)
+            && (matches!(agent.order, Order::Move { .. })
+                || (agent.order == Order::Idle && (agent.worker || agent.move_cooldown != 0
+                    || agent.scan.opportunity != 0)));
+        if !eligible || !self.has_weapon(ui) {
+            self.agents[ui].scan.opportunity = 0;
+            return;
+        }
+        let old = agent.scan.opportunity;
+        let keep = old != 0 && self.passive_contact_valid(ui, old);
+        let due = self.tick >= agent.scan.next;
+        if !keep && old != 0 {
+            self.agents[ui].scan.opportunity = 0;
+        }
+        if !due {
+            return;
+        }
+        self.agents[ui].scan.schedule(self.tick, self.targeting_delay, &mut self.scenario_rng);
+        if !keep {
+            let id = self.nearest_hostile_in_weapon_range(ui).unwrap_or(0);
+            self.agents[ui].scan.opportunity = id;
+        }
+    }
+
+    pub(in crate::battle) fn weapon_order(&self, ui: usize) -> Order {
+        let a = &self.agents[ui];
+        match a.order {
+            Order::Idle | Order::Move { .. } if a.opportunity_fire && a.scan.opportunity != 0 =>
+                Order::Guard { target: a.scan.opportunity },
+            order => order,
+        }
+    }
+
+    pub(in crate::battle) fn release_weapon_contact(&mut self, ui: usize) {
+        let a = &mut self.agents[ui];
+        if a.scan.opportunity != 0 && matches!(a.order, Order::Idle | Order::Move { .. }) {
+            a.scan.opportunity = 0;
+        } else {
+            a.order = Order::Idle;
+        }
+    }
+
     /// Mobile guard visits and their searches precede building visits.
     /// An active building attack, a direct order or a flight mission owns
     /// its own target and does not refresh the passive guard clock.
@@ -514,6 +575,36 @@ mod tests {
         );
         b.set_passive_search(27, guard);
         b
+    }
+
+    #[test]
+    fn opportunity_fire_keeps_navigation_and_respects_search_deadlines() {
+        for enabled in [false, true] {
+            let mut b = scene(None);
+            b.set_worker(2, true);
+            let route = Order::Move { x: 6, y: 1 };
+            b.agents[1].order = route;
+            assert!(b.configure_abilities(2, crate::battle::UnitAbilityBind {
+                opportunity_fire: enabled,
+                ..Default::default()
+            }));
+            b.agents[1].scan = PassiveScan::new(10);
+            b.tick = b.agents[1].scan.next - 1;
+            b.visit_opportunity(1);
+            assert_eq!(b.weapon_order(1), route);
+            b.tick += 1;
+            b.visit_opportunity(1);
+            assert_eq!(b.weapon_order(1), if enabled { Order::Guard { target: 1 } } else { route });
+            b.resolve_combat();
+            assert_eq!(b.shots().iter().any(|s| s.from == 2 && s.to == 1), enabled);
+            assert_eq!(b.agents[1].order, route);
+            b.units[0].hp = 0;
+            b.expire_combat_target(1);
+            assert_eq!(b.weapon_order(1), route);
+            assert_eq!(b.agents[1].order, route);
+            b.visit_opportunity(1);
+            assert_eq!(b.weapon_order(1), route);
+        }
     }
 
     #[test]

@@ -527,6 +527,7 @@ fn apply_crate_grant(sink: &mut FieldSink<'_>, icbm: &mut Vec<u8>, g: CrateGrant
 pub fn warhead_effects(profile: &WarheadProfile) -> WarheadEffects {
     WarheadEffects {
         infantry_death: profile.infantry_death,
+        prone_damage_1000: Some(profile.prone_damage_1000),
         mind_control: profile.mind_control,
         temporal: profile.temporal,
         parasite: profile.parasite,

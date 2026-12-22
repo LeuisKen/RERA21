@@ -101,18 +101,6 @@ const VALUE_SIZE: u32 = 12;
 const HEADER_SIZE: u32 = 14;
 const DROP_ITEM_H: i32 = 18;
 
-/// Classic skirmish palette; index 0 is the human default blue.
-pub(super) const COLORS: [[u8; 4]; 8] = [
-    [40, 100, 255, 255],
-    [220, 40, 40, 255],
-    [40, 200, 60, 255],
-    [240, 220, 40, 255],
-    [255, 140, 30, 255],
-    [160, 60, 220, 255],
-    [40, 220, 220, 255],
-    [255, 110, 180, 255],
-];
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Field {
     Cpu,
@@ -137,14 +125,13 @@ pub(super) struct OpenDrop {
 
 const DIALOG: &str = "MultiplayerDialogSettings";
 
-fn profile_dialog(lib: &Library) -> Option<Vec<(String, String)>> {
+pub(super) fn profile_rules(lib: &Library) -> Option<Ini> {
     // Use the first usable rules file for this profile, even if it omits the dialog.
-    let ini = lib.rules_ini_names().iter().find_map(|name| {
+    lib.rules_ini_names().iter().find_map(|name| {
         let ini = Ini::parse(&lib.read(name).ok()?).ok()?;
         let populated = ini.names().next().is_some();
         populated.then_some(ini)
-    })?;
-    Some(ini.section(DIALOG)?.to_vec())
+    })
 }
 
 pub(super) fn map_dialog(bytes: &[u8]) -> Option<Vec<(String, String)>> {
@@ -191,6 +178,7 @@ pub struct Panel {
     pub(super) open: Option<OpenDrop>,
     pub(super) drag: Option<SliderKind>,
     base_dialog: Option<Vec<(String, String)>>,
+    pub(super) palette: crate::art::SeatPalette,
     dialog: MpDialog,
 }
 
@@ -205,8 +193,10 @@ impl Panel {
             .or_else(|| load_shp_frame(lib, "dnarrow.shp", "shell.pal", 0))
             .or_else(|| Some(make_red_arrow()));
         let arrow_press = load_pcx(lib, "dnarrowp.pcx").or_else(|| arrow.clone());
-        let base_dialog = profile_dialog(lib);
+        let rules = profile_rules(lib).unwrap_or_default();
+        let base_dialog = rules.section(DIALOG).map(<[_]>::to_vec);
         Self {
+            palette: crate::art::SeatPalette::resolve(&rules),
             dialog: dialog_rules(base_dialog.as_deref(), &[]),
             base_dialog,
             flags,
@@ -332,7 +322,7 @@ impl Panel {
             if active {
                 fill_if_hot(c, COL_COLOR, y, hover, self.open_is(row, Field::Color));
                 draw_color_swatch(
-                    c,
+                    c, &self.palette,
                     seat.color,
                     COL_COLOR.0 + 4,
                     y + 5,
@@ -682,7 +672,7 @@ impl Panel {
                             YELLOW,
                         );
                     } else {
-                        draw_color_swatch(c, i as u8, x0 + 6, iy + 3, 28, DROP_ITEM_H - 6);
+                        draw_color_swatch(c, &self.palette, i as u8, x0 + 6, iy + 3, 28, DROP_ITEM_H - 6);
                     }
                 }
                 Field::Start => {
@@ -800,17 +790,17 @@ fn fill_if_hot(c: &mut Canvas, col: (i32, i32), y: i32, hover: (i32, i32), open:
     }
 }
 
-fn draw_color_swatch(c: &mut Canvas, color: u8, x: i32, y: i32, w: i32, h: i32) {
+fn draw_color_swatch(c: &mut Canvas, palette: &crate::art::SeatPalette, color: u8, x: i32, y: i32, w: i32, h: i32) {
     if color >= 8 {
         // Random: striped hint.
         for i in 0..4 {
             let slice = w / 4;
-            c.rect(x + i * slice, y, slice.max(1), h, COLORS[i as usize]);
+            c.rect(x + i * slice, y, slice.max(1), h, palette.0[i as usize]);
         }
         c.outline(x, y, w, h, BORDER);
         return;
     }
-    c.rect(x, y, w, h, COLORS[color as usize]);
+    c.rect(x, y, w, h, palette.0[color as usize]);
     c.outline(x, y, w, h, BORDER);
 }
 

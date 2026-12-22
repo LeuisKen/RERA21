@@ -79,15 +79,21 @@ impl RadarSources {
 }
 
 /// Minimap blip: neutral gray, then skirmish seat RGB, else campaign own/enemy.
+#[cfg(test)]
 pub fn radar_unit_rgba(side: u8, seat_colors: &[Option<u8>; 10]) -> [u8; 4] {
+    seat_rgba(side, seat_colors, &crate::art::SeatPalette::default(), None)
+}
+
+pub(super) fn seat_rgba(
+    side: u8, seat_colors: &[Option<u8>; 10], palette: &crate::art::SeatPalette, local: Option<[u8; 4]>,
+) -> [u8; 4] {
     if side == 3 {
         return COLOR_NEUTRAL;
     }
     if let Some(idx) = seat_colors.get(usize::from(side)).copied().flatten() {
-        let rgb = crate::art::PLAYER_COLORS[usize::from(idx) % crate::art::PLAYER_COLORS.len()];
-        return [rgb[0], rgb[1], rgb[2], 255];
+        return palette.0[usize::from(idx) % palette.0.len()];
     }
-    if side == 0 { COLOR_OWN } else { COLOR_ENEMY }
+    if side == 0 { local.unwrap_or(COLOR_OWN) } else { COLOR_ENEMY }
 }
 
 /// Draw terrain (optionally shrouded), buildings, mobile units, and the camera frame.
@@ -98,6 +104,8 @@ pub fn draw_radar_contents(
     land: &Terrain,
     units: &[UnitDto],
     seat_colors: &[Option<u8>; 10],
+    palette: &crate::art::SeatPalette,
+    local: Option<[u8; 4]>,
     owners: Option<(&rera21_match::battle::BattleSession, &crate::art::Art)>,
     vision: Option<VisionSnap<'_>>,
     cam: (i32, i32),
@@ -112,7 +120,7 @@ pub fn draw_radar_contents(
         if let Some(color) = owners.and_then(|(session, art)| art.campaign_dot(session, unit)) {
             return color;
         }
-        radar_unit_rgba(unit.side, seat_colors)
+        seat_rgba(unit.side, seat_colors, palette, local)
     };
     let (mx, my, mw, mh) = mini;
     if mw <= 0 || mh <= 0 {
@@ -466,6 +474,21 @@ impl ExploredBits {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn seat_radar_uses_the_resolved_rule_and_preserves_named_mission_paint() {
+        let rules = Ini::parse(b"[Colors]\nDarkGreen=81,200,210\nDarkSky=131,200,230\n").unwrap();
+        let palette = crate::art::SeatPalette::resolve(&rules);
+        let mut seats = [None; 10];
+        let local = [53, 191, 115, 255];
+        assert_eq!(seat_rgba(0, &seats, &palette, Some(local)), local);
+        seats[0] = Some(2);
+        seats[4] = Some(6);
+        assert_eq!(seat_rgba(0, &seats, &palette, None), palette.0[2]);
+        assert_ne!(seat_rgba(0, &seats, &palette, None), local);
+        assert_eq!(seat_rgba(4, &seats, &palette, None), palette.0[6]);
+        assert_eq!(seat_rgba(3, &seats, &palette, None), COLOR_NEUTRAL);
+    }
 
     #[test]
     fn radar_unit_rgba_neutral_seat_and_campaign() {

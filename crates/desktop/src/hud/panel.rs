@@ -730,7 +730,7 @@ impl Hud {
                     if let Some(Some(icon)) = gfx.flags.get(usize::from(seat.country)) {
                         c.blit(icon, 344, y);
                     }
-                    let color = radar::radar_unit_rgba(seat.side, &self.seat_colors);
+                    let color = radar::seat_rgba(seat.side, &self.seat_colors, &self.seat_palette, self.campaign_ink);
                     let name = self.skirmish_player_name(seat.side);
                     font::label(c, name, 405, y + 2, 165, 16, false, color);
                     if let Some(session) = session {

@@ -576,7 +576,7 @@ impl Battle {
     }
 
     /// Nearest engageable foe already inside weapon range (uses targeting when available).
-    fn script_local_foe(&self, ui: usize) -> Option<u32> {
+    fn script_local_foe(&mut self, ui: usize) -> Option<u32> {
         if !self.has_weapon(ui) {
             return None;
         }
@@ -590,7 +590,7 @@ impl Battle {
     }
 
     /// Nearest engageable foe anywhere on the map (Hunt / Attack).
-    fn script_hunt_foe(&self, ui: usize) -> Option<u32> {
+    fn script_hunt_foe(&mut self, ui: usize) -> Option<u32> {
         if !self.has_weapon(ui) {
             return None;
         }

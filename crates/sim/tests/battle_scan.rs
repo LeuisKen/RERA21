@@ -1,5 +1,5 @@
 //! Auto-acquire regression for [`rera21_sim::battle::Battle`] via public shots.
-//! A local Chebyshev full-scan oracle locks target choice across 32-cell bucket edges.
+//! Walk the cells directly to verify indexed selection across 32-cell bucket edges.
 
 use rera21_sim::battle::{
     Battle, KIND_BASE, KIND_INFANTRY, MOBILITY_FLY, SIDE_ALLY, SIDE_ENEMY, SIDE_PLAYER, Unit,
@@ -10,23 +10,23 @@ fn chebyshev(ax: i32, ay: i32, bx: i32, by: i32) -> i32 {
     (ax - bx).abs().max((ay - by).abs())
 }
 
-/// Safe full-scan reference: living candidates in Chebyshev range, min id on ties.
+/// These fixtures have identical targets and no threat coefficients. Walk
+/// each ring in order, independently of the spatial index and entity ids.
 fn scan_nearest(ax: i32, ay: i32, range: i32, candidates: &[(u32, i32, i32)]) -> Option<u32> {
-    let mut best: Option<(i32, u32)> = None;
-    for &(id, x, y) in candidates {
-        let d = chebyshev(ax, ay, x, y);
-        if d > range {
-            continue;
+    let at = |x, y| candidates.iter().find(|&&(_, a, b)| (x, y) == (a, b)).map(|t| t.0);
+    for r in 0..=range {
+        for x in ax - r..=ax + r {
+            if let Some(id) = at(x, ay - r).or_else(|| at(x, ay + r)) {
+                return Some(id);
+            }
         }
-        let better = match best {
-            None => true,
-            Some((bd, bid)) => d < bd || (d == bd && id < bid),
-        };
-        if better {
-            best = Some((d, id));
+        for y in ay - r + 1..ay + r {
+            if let Some(id) = at(ax - r, y).or_else(|| at(ax + r, y)) {
+                return Some(id);
+            }
         }
     }
-    best.map(|(_, id)| id)
+    None
 }
 
 fn unit(id: u32, side: u8, kind: u8, x: i32, y: i32) -> Unit {
@@ -228,8 +228,8 @@ fn chebyshev_diagonal_range_includes_corner_and_rejects_beyond() {
 }
 
 #[test]
-fn equal_chebyshev_distance_picks_minimum_id() {
-    // Same distance on axis and diagonal; smaller id must win.
+fn equal_threat_visits_rows_before_columns() {
+    // South is visited before east despite the lower id on the east.
     // (23,23) is Chebyshev 3 from (20,20); (22,22) would be only 2.
     let enemy = 50u32;
     let players = [
@@ -241,7 +241,7 @@ fn equal_chebyshev_distance_picks_minimum_id() {
         assert_eq!(chebyshev(20, 20, x, y), 3, "id={id}");
     }
     let expected = scan_nearest(20, 20, BASE_RANGE, &players);
-    assert_eq!(expected, Some(3));
+    assert_eq!(expected, Some(7));
 
     let mut b = campaign_with(
         vec![
@@ -255,7 +255,7 @@ fn equal_chebyshev_distance_picks_minimum_id() {
     );
     assert!(b.configure(enemy, armed_base(BASE_RANGE)));
     b.tick();
-    assert_eq!(shot_targets_from(&b, enemy), vec![3]);
+    assert_eq!(shot_targets_from(&b, enemy), vec![7]);
 }
 
 #[test]

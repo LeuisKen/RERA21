@@ -708,6 +708,13 @@ impl super::BattleSession {
             .then_some(stage)
     }
 
+    pub fn infantry_posture(&self, id: u32) -> Option<(bool, u32)> {
+        let battle = self.battle.as_ref()?;
+        let posture = battle.infantry_posture(id)?;
+        let unit = super::unit_by_sorted_id(battle.units(), id)?;
+        super::unit_visible(unit, self.vision.as_ref(), battle).then_some(posture)
+    }
+
     /// Rotor and landing transitions use the same visibility gate as other unit poses.
     pub fn rotor_pose(&self, id: u32) -> Option<(u32, Option<(bool, u32)>)> {
         let battle = self.battle.as_ref()?;

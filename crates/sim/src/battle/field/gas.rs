@@ -16,6 +16,7 @@ pub struct GasProfile {
     pub period: u16,
     pub verses: [i32; 11],
     pub poison: bool,
+    pub prone_damage_1000: Option<u16>,
     pub infantry_death: u8,
     pub next: Option<u16>,
 }
@@ -306,7 +307,8 @@ impl Battle {
                 continue;
             }
             let verses = config.map_or(&[][..], |v| &v.verses[..]);
-            let dealt = self.power_damage_versed(id, i32::from(p.damage), 0, 0, verses);
+            let raw = self.infantry_raw_damage(ui, i32::from(p.damage), config.and_then(|v| v.prone_damage_1000));
+            let dealt = self.power_damage_versed(id, raw, 0, 0, verses);
             if dealt <= 0 {
                 continue;
             }

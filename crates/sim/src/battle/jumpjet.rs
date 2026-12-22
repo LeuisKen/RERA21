@@ -595,16 +595,17 @@ impl Battle {
         {
             return None;
         }
+        let prone = a.motion.posture.prone && a.scan.discharge_slot.is_some();
         let (slot, delay) = if a.motion.jet != 0 {
             (0, self.jet_profile(ui).ground_fire_up)
         } else if let Some(slot) = a.scan.discharge_slot {
-            (slot, u16::try_from(a.ballistics[usize::from(slot)].infantry_discharge[0]).ok()?)
+            (slot, u16::try_from(a.ballistics[usize::from(slot)].infantry_discharge[usize::from(prone)]).ok()?)
         } else {
             let ti = self.index_of(a.scan.firing_at_id)?;
             let (slot, _) = self.select_engage_weapon(ui, ti)?;
             (slot, a.ballistics[usize::from(slot)].contact_fire_up)
         };
-        Some((delay.saturating_sub((a.scan.fire_at - self.tick) as u16), slot, false))
+        Some((delay.saturating_sub((a.scan.fire_at - self.tick) as u16), slot, prone))
     }
 
     /// Reached only after the usual range, aim and target tests. The caller

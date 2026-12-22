@@ -219,6 +219,7 @@ pub struct UnitAbilityBind {
     pub guard_area: bool,
     /// AttackFriendlies: auto / ordered fire ignores alliance.
     pub attack_friendlies: bool,
+    pub opportunity_fire: bool,
     /// BerserkFriendly: immune to berserk auto / fire targeting.
     pub berserk_friendly: bool,
     pub special_threat_q16: i32,
@@ -267,6 +268,9 @@ pub struct UnitAbility {
     /// First visit of this building's active animation, including restarts.
     active_since: u32,
     pub(super) captured: bool,
+    /// Cached at weapon bind time, one bit per slot.
+    pub(super) psychedelic_slots: u8,
+    pub(super) entered_cell_at: u32,
     pub crewed: bool,
     pub not_human: bool,
     pub construction_yard: bool,
@@ -311,6 +315,8 @@ impl Default for UnitAbility {
             type_key: 0,
             active_since: 0,
             captured: false,
+            psychedelic_slots: 0,
+            entered_cell_at: 0,
             crewed: false,
             not_human: false,
             construction_yard: false,
@@ -519,6 +525,10 @@ impl Battle {
         row.c4 = bind.c4 || row.veteran.has_ability(AbilityBits::C4);
         row.guard_area = bind.guard_area || row.veteran.has_ability(AbilityBits::GUARD_AREA);
         row.attack_friendlies = bind.attack_friendlies;
+        self.agents[ui].opportunity_fire = bind.opportunity_fire;
+        if !bind.opportunity_fire {
+            self.agents[ui].scan.clear_opportunity();
+        }
         row.berserk_friendly = bind.berserk_friendly;
         row.special_threat_q16 = bind.special_threat_q16;
         row.dont_score = bind.dont_score;

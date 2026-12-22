@@ -178,6 +178,8 @@ impl Battle {
         let speed = Self::scale_u16_q16(speed, veteran);
         let speed = if agent.motion.panic {
             speed.saturating_mul(2)
+        } else if agent.motion.posture.prone {
+            (u32::from(speed) * 2).div_ceil(3) as u16
         } else {
             speed
         };

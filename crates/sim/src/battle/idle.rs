@@ -107,6 +107,7 @@ impl Battle {
             && !a.sleeping
             && !a.hunting
             && a.scan.firing_at_id == 0
+            && !a.motion.posture.prone
             && !self.is_braced(i)
             && !self.changing_deployment(i)
             && a.motion.bridge_fall == 0

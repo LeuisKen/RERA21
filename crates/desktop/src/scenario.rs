@@ -1379,6 +1379,11 @@ fn merge_weapon_mounts(rules: &mut Sections, art: &Sections) {
                 .filter(|name| !matches!(name.as_str(), "" | "null" | "none"))
                 .and_then(|name| art.get(name.trim_end_matches(".shp").trim_end_matches(".vxl")))
                 .unwrap_or(fields);
+            if !entries.iter().any(|(k, _)| k.eq_ignore_ascii_case("Crawls"))
+                && let Some((_, value)) = body.iter().find(|(k, _)| k.eq_ignore_ascii_case("Crawls"))
+            {
+                entries.push(("Crawls".into(), value.clone()));
+            }
             for action in ["FireUp", "FireProne", "SecondaryFire", "SecondaryProne"] {
                 if !entries.iter().any(|(k, _)| k.eq_ignore_ascii_case(action))
                     && let Some((_, value)) = body.iter().find(|(k, _)| k.eq_ignore_ascii_case(action))
@@ -2501,6 +2506,7 @@ mod tests {
         art.insert("BODY".into(), vec![
             ("Sequence".into(), "Actions".into()), ("FireUp".into(), "6".into()),
             ("FireProne".into(), "3".into()), ("SecondaryFire".into(), "7".into()),
+            ("Crawls".into(), "no".into()),
         ]);
         art.insert("Actions".into(), vec![
             ("FireUp".into(), "116,10,10".into()), ("SecondaryFire".into(), "196,10,10".into()),
@@ -2510,6 +2516,7 @@ mod tests {
             merge_weapon_mounts(&mut sections, art);
             let data = rera21_match::rules::Rules::new(&sections);
             let unit = data.get("GUARD").unwrap();
+            assert!(!data.abilities(unit.index).unwrap().crawls);
             let elite = data.abilities(unit.index).unwrap().elite_secondary_weapon.as_ref().unwrap();
             let primary = unit.primary.as_ref().unwrap().ballistics.infantry_discharge;
             let secondary = unit.secondary.as_ref().unwrap().ballistics.infantry_discharge;

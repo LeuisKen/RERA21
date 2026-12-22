@@ -653,13 +653,18 @@ impl Battle {
             1 if spec.secondary.is_some() => super::secondary_weapon(spec.secondary.as_ref().unwrap()),
             _ => return false,
         };
-        let shooter = self.units[ai];
+        // A moving unit may already own the next cell. Resolve AreaFire
+        // from the body at discharge, not its movement reservation.
+        let ([px, py, _], _) = self.surface_position_at(ai);
+        let cell = ((px + 128).div_euclid(256), (py + 128).div_euclid(256));
         self.shot_buf[index].to = 0;
-        self.shot_buf[index].tx = shooter.x;
-        self.shot_buf[index].ty = shooter.y;
+        self.shot_buf[index].x = cell.0;
+        self.shot_buf[index].y = cell.1;
+        self.shot_buf[index].tx = cell.0;
+        self.shot_buf[index].ty = cell.1;
         let payload = (slot, agent.ballistics[slot as usize], weapon.damage, *weapon.verses,
             weapon.rof, weapon.targets);
-        self.launch_payload(index, output, ai, None, (shooter.x, shooter.y), payload, None)
+        self.launch_payload(index, output, ai, None, cell, payload, None)
     }
 
     /// A passenger fires from its carrier's position. The weapon, cooldown,
@@ -688,8 +693,9 @@ impl Battle {
             return false;
         }
 
-        let from_x = self.units[ai].x;
-        let from_y = self.units[ai].y;
+        // Use the recorded origin for both the launch and the impact.
+        let from_x = self.shot_buf[index].x;
+        let from_y = self.shot_buf[index].y;
         let from_id = rider.map_or(self.units[ai].id, |_| self.shot_buf[index].from);
         let to_id = ti.map_or(0, |i| self.units[i].id);
         let rail = if let Some(kind) = ballistics.rocket {
@@ -1077,6 +1083,7 @@ impl Battle {
         let Some(vi) = self.index_of(victim_id) else {
             return;
         };
+        self.fear_on_hit(vi, firer_id != 0);
         self.projectiles.wounds.push((
             victim_id,
             self.units[vi].side,
@@ -1535,6 +1542,11 @@ impl Battle {
         power: Option<super::WarheadEffects>,
     ) {
         let effects = power.unwrap_or_else(|| self.warhead_effects(flight.from_id, flight.slot));
+        let source = if effects.psychedelic {
+            self.index_of(flight.from_id)
+        } else {
+            None
+        };
         if !effects.psychedelic && (flight.wall || flight.wall_absolute || flight.wood) {
             let damage = if flight.wall_absolute { -1 } else { flight.damage };
             self.wall_blast((impact_x, impact_y), flight.spread_256, damage,
@@ -1574,7 +1586,7 @@ impl Battle {
             if self.units[vi].hp <= 0 {
                 continue;
             }
-            if !self.splash_eligible(flight, vi) {
+            if !self.splash_eligible(flight, vi, effects.psychedelic) {
                 continue;
             }
             // Iron curtain / temporal warp: no ordinary HP from this detonation.
@@ -1586,14 +1598,20 @@ impl Battle {
             }
             let armor = self.agents[vi].spec.map(|s| s.armor.min(10)).unwrap_or(0);
             let verse = flight.verses[usize::from(armor)];
-            let mut applied = scatter::damage(
-                flight.damage, dist_256, flight.spread_256, flight.edge_1000, verse,
-            );
-            if applied == 0 {
+            let raw = self.infantry_raw_damage(vi, flight.damage, effects.prone_damage_1000);
+            // Distance gates inclusion in the cloud. Once admitted, the
+            // timer uses the centre damage for this armour class.
+            if effects.psychedelic {
+                let duration = scatter::damage(
+                    raw, 0, flight.spread_256, flight.edge_1000, verse,
+                );
+                self.psychedelic_hit(flight.firer_side, source, vi, duration);
                 continue;
             }
-            if effects.psychedelic {
-                self.psychedelic_hit(flight.firer_side, vi, applied);
+            let mut applied = scatter::damage(
+                raw, dist_256, flight.spread_256, flight.edge_1000, verse,
+            );
+            if applied == 0 {
                 continue;
             }
             if effects.psychic_damage && self.status_immune_psionics(victim_id) {
@@ -1891,7 +1909,7 @@ impl Battle {
         }
     }
 
-    fn splash_eligible(&self, flight: &Flight, vi: usize) -> bool {
+    fn splash_eligible(&self, flight: &Flight, vi: usize, psychedelic: bool) -> bool {
         let victim = self.units[vi];
         if victim.id == flight.from_id {
             return false;
@@ -1899,7 +1917,8 @@ impl Battle {
         // Fire-time firer_side + Battle::allied: no FF unless affects_allies
         // (also set when the firer was berserk at launch).
         // Snapshot side ignores later control / death of the firer unit.
-        if !flight.affects_allies && self.allied(flight.firer_side, victim.side) {
+        // A psychedelic receiver checks its own house declaration below.
+        if !psychedelic && !flight.affects_allies && self.allied(flight.firer_side, victim.side) {
             return false;
         }
         let air = self.air_target(vi);
@@ -4644,6 +4663,68 @@ mod tests {
                 assert_eq!(b.units[ai(&b, unit.id)].hp, unit.hp - loss);
             }
         }
+    }
+
+    #[test]
+    fn moving_area_fire_shares_the_body_cell_across_shot_impact_and_receivers() {
+        use super::super::control::WarheadEffects;
+        let mut b = crossing_vehicle(2, 1);
+        assert_eq!((b.units[0].x, b.units[0].y), (2, 2));
+        assert!(b.configure(1, UnitSpec { speed: 6, ..gunner(600, 45) }));
+        assert!(b.configure_warhead(1, 0, WarheadEffects { psychedelic: true, ..Default::default() }));
+        // (3,5) is inside this radius from the reserved cell but outside
+        // from the cell under the body.
+        assert!(b.configure_ballistics(1, Ballistics {
+            spread_256: 3 * 256 + 100, edge_1000: 1000, omni_fire: true, ..Default::default()
+        }, Ballistics::default()));
+        b.configure_area_deploy(1, Some(0));
+        assert!(b.toggle_stance(1));
+        b.tick();
+        let ([x, y, _], _) = b.surface_position_at(0);
+        assert_eq!(((x + 128) / 256, (y + 128) / 256), (1, 2));
+        assert_eq!(b.shots().len(), 1);
+        assert_eq!(b.impacts().len(), 1);
+        for event in [&b.shots()[0], &b.impacts()[0]] {
+            assert_eq!((event.x, event.y), (1, 2));
+            assert_eq!((event.tx, event.ty), (1, 2));
+            assert_eq!(event.tick, b.tick);
+        }
+        assert!(!b.is_berserk(2));
+    }
+
+    #[test]
+    fn gas_spread_gates_range_but_duration_uses_full_armour_adjusted_dose() {
+        use super::super::control::WarheadEffects;
+        let mut b = Battle::new(10, 5, vec![
+            u(1, SIDE_PLAYER, KIND_TANK, 4, 2),
+            u(2, SIDE_ENEMY, KIND_TANK, 7, 2),
+            u(3, SIDE_ENEMY, KIND_INFANTRY, 5, 2),
+            u(4, SIDE_ENEMY, KIND_TANK, 3, 2),
+            u(5, SIDE_ENEMY, KIND_TANK, 8, 2),
+        ], open_map(10, 5));
+        let mut gun = gunner(600, 45);
+        gun.verses[1] = 500;
+        assert!(b.configure(1, gun));
+        for id in 2..=5 {
+            assert!(b.configure(id, UnitSpec { armor: u8::from(id != 3), ..unarmed() }));
+        }
+        assert!(b.configure_status(4, 1, true, false, true, true, false, true, false));
+        assert!(b.configure_warhead(1, 0, WarheadEffects { psychedelic: true, ..Default::default() }));
+        assert!(b.configure_ballistics(1, Ballistics {
+            spread_256: 3 * 256, edge_1000: 0, omni_fire: true, ..Default::default()
+        }, Ballistics::default()));
+        b.configure_area_deploy(1, Some(0));
+        assert!(b.toggle_stance(1));
+        b.tick();
+        assert!(!b.is_berserk(4) && !b.is_berserk(5));
+        for _ in 0..299 { b.tick_status(); }
+        assert!(b.is_berserk(2) && b.is_berserk(3));
+        b.tick_status();
+        assert!(!b.is_berserk(2) && b.is_berserk(3));
+        for _ in 0..299 { b.tick_status(); }
+        assert!(b.is_berserk(3));
+        b.tick_status();
+        assert!(!b.is_berserk(3));
     }
 
     #[test]

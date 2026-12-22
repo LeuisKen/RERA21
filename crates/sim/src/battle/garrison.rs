@@ -57,6 +57,8 @@ pub struct Quarters {
     pub grinding: bool,
     /// Start tick of the recycling, wall lift or wall retraction animation.
     pub facility_start: Option<u32>,
+    /// When the building can observe the last unload for its active layer.
+    pub empty_layer_at: Option<u32>,
     /// Cloning vat recycle of infantry (`Cloning=yes`).
     pub cloning: bool,
     /// Tank bunker building (`Bunker=yes`).
@@ -96,6 +98,7 @@ impl Default for Quarters {
             hospital: false,
             grinding: false,
             facility_start: None,
+            empty_layer_at: None,
             cloning: false,
             bunker: false,
             berth_partner: None,
@@ -120,7 +123,12 @@ impl Battle {
             return false;
         }
         if let Some(old) = self.agents[i].quarters.as_ref() {
-            if old.grinding == quarters.grinding && old.bunker == quarters.bunker {
+            if old.infantry_absorb == quarters.infantry_absorb {
+                quarters.empty_layer_at = old.empty_layer_at;
+            }
+            if old.grinding == quarters.grinding && old.bunker == quarters.bunker
+                && old.infantry_absorb == quarters.infantry_absorb
+            {
                 quarters.facility_start = old.facility_start;
                 quarters.berth_partner = old.berth_partner;
                 quarters.raising_with = old.raising_with;

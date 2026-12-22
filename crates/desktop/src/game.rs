@@ -235,7 +235,7 @@ impl Game {
     /// Open assets; `--direct` starts a battle immediately or fails clearly.
     pub fn new(cfg: Config) -> Result<Self, String> {
         let mut lib = Library::open(&cfg.roots, &cfg.profile)?;
-        let audio = crate::audio::Audio::open(&mut lib,&cfg.profile,cfg.offscreen);
+        let mut audio = crate::audio::Audio::open(&mut lib,&cfg.profile,cfg.offscreen);
         if !cfg.direct {audio.screen("intro");}
         let direct = cfg.direct;
         // Direct mode never builds a Menu (avoids starting the backdrop decoder).
@@ -549,6 +549,9 @@ impl Game {
             }
         }
         let new_move = self.draw_battle(c);
+        if !self.hud.menu && let Some(art) = &self.art {
+            self.audio.animation_sounds(art.animation_sources());
+        }
         if self.pending_order_tick.is_some_and(|issued| issued != self.tick()) {
             self.pending_order_tick = None;
         }
@@ -1534,7 +1537,9 @@ impl Game {
         if let Request::Support { key, x, y } = &request
             && self.session.as_ref().is_some_and(|s| s.can_place_chrono_source(key, [*x, *y]))
         {
-            self.audio.general("chronoplacement");
+            if let Some(art) = &mut self.art {
+                art.begin_chrono_source([*x, *y], tick);
+            }
             self.input.mode = Mode::ChronoTarget {
                 key: key.clone(), source: [*x, *y], tick,
             };
@@ -1605,10 +1610,10 @@ impl Game {
                 }
                 // Successful Support exits targeting; reject keeps Mode::Support for retry.
                 if supporting {
-                    if let Mode::ChronoTarget { source, tick: start, .. } = &self.input.mode
+                    if matches!(self.input.mode, Mode::ChronoTarget { .. })
                         && let Some(art) = &mut self.art
                     {
-                        art.release_chrono_source(*source, *start, tick);
+                        art.release_chrono_source(tick);
                     }
                     apply_support_outcome(&mut self.input.mode, true);
                 }

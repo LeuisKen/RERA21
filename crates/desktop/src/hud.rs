@@ -173,6 +173,8 @@ pub struct Hud {
     /// Skirmish seat color index `0..7` by raw unit `side`; empty seats stay `None`.
     /// Absent / all-`None` keeps campaign radar greens and reds.
     seat_colors: [Option<u8>; 10],
+    seat_palette: crate::art::SeatPalette,
+    campaign_ink: Option<[u8; 4]>,
     /// Shrouded radar plate cache (keyed by vision revision).
     radar_shroud: RadarShroudCache,
     radar_signal: Option<bool>,
@@ -294,9 +296,19 @@ impl Hud {
         }
     }
 
+    pub(crate) fn set_campaign_ink(&mut self, ink: [u8; 4]) {
+        self.campaign_ink = Some(ink);
+    }
+
+    pub(crate) fn seat_ink(&self, side: u8) -> Option<[u8; 4]> {
+        let index = self.seat_colors.get(usize::from(side)).copied().flatten()?;
+        self.seat_palette.0.get(usize::from(index)).copied()
+    }
+
     /// Bind minimap ownership colors by raw side for skirmish.
     /// Index is the unit `side` (`0..9`); value is palette index `0..7`; empty seats are `None`.
     pub fn set_seat_colors(&mut self, colors: [Option<u8>; 10]) {
+        self.campaign_ink = None;
         let mut out = [None; 10];
         for (i, slot) in colors.into_iter().enumerate() {
             out[i] = slot.map(|c| c % (crate::art::PLAYER_COLORS.len() as u8));
@@ -428,6 +440,8 @@ impl Hud {
             land,
             units,
             &self.seat_colors,
+            &self.seat_palette,
+            self.campaign_ink,
             owners,
             vision_snap,
             cam,
@@ -1267,6 +1281,7 @@ impl Hud {
         if let Some(art) = load_shp_art(lib, "grfxtxt.shp", load_pal(lib, "grfxtxt.pal").as_ref()) {
             sheets.insert("grfxtxt.shp".into(), art);
         }
+        self.seat_palette = crate::art::SeatPalette::resolve(&rules_ini);
         self.assets = Some(HudAssets {
             game_font: lib.read("game.fnt").ok()
                 .and_then(|font| counter::GameFont::decode(font, sidebar_ink(self.side))),
@@ -1307,7 +1322,7 @@ impl Hud {
             let color = if *side == 0 {
                 [255, 255, 0, 255]
             } else {
-                radar::radar_unit_rgba(*side, &self.seat_colors)
+                radar::seat_rgba(*side, &self.seat_colors, &self.seat_palette, self.campaign_ink)
             };
             c.rect(0, y, w + 4, 18, [0, 0, 0, 255]);
             font::label(c, message, 2, y, w, 15, false, color);

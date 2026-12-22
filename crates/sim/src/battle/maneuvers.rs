@@ -520,6 +520,12 @@ impl Battle {
             if self.units[ui].hp <= 0 {
                 continue;
             }
+            if self.units[ui].kind == super::KIND_INFANTRY {
+                self.visit_infantry_posture(ui);
+            }
+            if self.agents[ui].opportunity_fire {
+                self.visit_opportunity(ui);
+            }
             if self.agents[ui].worker {
                 continue;
             }

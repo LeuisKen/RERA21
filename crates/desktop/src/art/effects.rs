@@ -17,6 +17,7 @@ use super::{
     Art, flag_yes, parse_seq, resolve_art_section, resolve_image_stem, resolve_rules_image,
     resolve_shp,
 };
+use crate::audio::AnimationKey;
 use crate::canvas::{Canvas, Image};
 use crate::library::Library;
 use crate::lighting::FrameLight;
@@ -111,6 +112,24 @@ impl Clip {
         pal: Palette,
         sequence: Option<(&str, usize, usize)>,
     ) -> Option<Self> {
+        let end = ini.get(name, "End").or_else(|| {
+            if ini.get(name, "LoopCount").is_some_and(|v| v.trim() == "-1") {
+                ini.get(name, "LoopEnd")
+            } else {
+                None
+            }
+        });
+        Self::load_range(lib, ini, name, pal, sequence, end)
+    }
+
+    fn load_range(
+        lib: &Library,
+        ini: &Ini,
+        name: &str,
+        pal: Palette,
+        sequence: Option<(&str, usize, usize)>,
+        end: Option<&str>,
+    ) -> Option<Self> {
         let (file, first, length, rate) = if let Some((file, start, count)) = sequence {
             (file.to_owned(), start, Some(count), 900)
         } else {
@@ -125,10 +144,7 @@ impl Clip {
                 .get(name, "Start")
                 .and_then(|v| v.trim().parse::<usize>().ok())
                 .unwrap_or(0);
-            let length = ini
-                .get(name, "End")
-                .or_else(|| (ini.get(name, "LoopCount").is_some_and(|v| v.trim() == "-1"))
-                    .then(|| ini.get(name, "LoopEnd")).flatten())
+            let length = end
                 .and_then(|v| v.trim().parse::<usize>().ok())
                 .and_then(|end| end.checked_sub(first))
                 .filter(|n| *n > 0);
@@ -327,6 +343,52 @@ pub(crate) enum Attachment {
     Permanent,
 }
 
+/// Separate holds can overlap while an earlier instance plays its exit frames.
+#[derive(Clone, Copy)]
+struct Placement {
+    key: AnimationKey,
+    cell: [i32; 2],
+    began: u32,
+    released: Option<u32>,
+}
+
+#[derive(Default)]
+struct Placements {
+    serial: u32,
+    instances: Vec<Placement>,
+}
+
+impl Placements {
+    fn begin(&mut self, cell: [i32; 2], now: u32) {
+        self.release(now);
+        self.serial = self.serial.wrapping_add(1);
+        self.instances.push(Placement {
+            key: AnimationKey::Placement(self.serial),
+            cell,
+            began: now,
+            released: None,
+        });
+    }
+
+    fn release(&mut self, now: u32) {
+        if let Some(last) = self.instances.last_mut() {
+            last.released.get_or_insert(now);
+        }
+    }
+
+    /// Input can leave targeting via cancel, loss of charge, or a new tool.
+    fn sync(&mut self, held: Option<([i32; 2], u32)>, now: u32) {
+        let current = self.instances.last().filter(|p| p.released.is_none())
+            .map(|p| (p.cell, p.began));
+        if current != held {
+            self.release(now);
+            if let Some((cell, began)) = held {
+                self.begin(cell, began);
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Effects {
     hidden: hidden::Hidden,
@@ -358,7 +420,9 @@ pub(super) struct Effects {
     link_frames: Option<u32>,
     flicker: u32,
     chrono_source: Option<Option<(Rc<Clip>, usize, usize)>>,
-    chrono_tail: Option<([i32; 2], u32, u32)>,
+    placements: Placements,
+    sounds: Vec<(AnimationKey, Rc<Clip>, (i32, i32))>,
+    audible_attachments: [bool; 3],
 }
 
 // Once confirmed, finish the current pass through the authored loop and
@@ -424,7 +488,14 @@ impl Art {
         self.effects.drawn.get_or_insert_with(Vec::new);
     }
 
+    pub(crate) fn animation_sources(
+        &self,
+    ) -> impl Iterator<Item = (AnimationKey, &str, (i32, i32))> {
+        self.effects.sounds.iter().map(|(key, clip, pos)| (*key, clip.name.as_str(), *pos))
+    }
+
     pub(crate) fn reset_effect_report(&mut self) {
+        self.effects.sounds.clear();
         if let Some(drawn) = &mut self.effects.drawn {
             drawn.clear();
         }
@@ -528,12 +599,8 @@ impl Art {
         self.clip(lib, &name.to_owned())
     }
 
-    fn clip(&mut self, lib: &Library, name: &str) -> Option<Rc<Clip>> {
-        let key = name.trim();
-        if let Some(cached) = self.effects.clips.get(key) {
-            return cached.clone();
-        }
-        let palette = if flag_yes(self.art_ini.get(key, "AltPalette")) {
+    fn clip_palette(&self, lib: &Library, key: &str) -> Option<Palette> {
+        if flag_yes(self.art_ini.get(key, "AltPalette")) {
             self.palette.clone()
         } else {
             let name = if key.eq_ignore_ascii_case("BOMBCURS") {
@@ -542,8 +609,15 @@ impl Art {
                 "anim.pal"
             };
             lib.read(name).ok().and_then(|p| Palette::parse(&p).ok())
-        };
-        let clip = palette
+        }
+    }
+
+    fn clip(&mut self, lib: &Library, name: &str) -> Option<Rc<Clip>> {
+        let key = name.trim();
+        if let Some(cached) = self.effects.clips.get(key) {
+            return cached.clone();
+        }
+        let clip = self.clip_palette(lib, key)
             .and_then(|p| Clip::load(lib, &self.art_ini, key, p, None))
             .map(Rc::new);
         self.effects.clips.insert(key.to_owned(), clip.clone());
@@ -602,8 +676,31 @@ impl Art {
         self.clip(lib, &name.to_owned())
     }
 
-    pub(crate) fn release_chrono_source(&mut self, source: [i32; 2], start: u32, now: u32) {
-        self.effects.chrono_tail = Some((source, start, now));
+    /// Releasing a held animation plays the frames following LoopEnd.
+    /// Only End or the SHP frame count bounds the full sequence.
+    fn held_clip(&self, lib: &Library, field: &str) -> Option<(Rc<Clip>, usize, usize)> {
+        let name = self.rules.get("General", field)?.trim();
+        if name.is_empty() || name.eq_ignore_ascii_case("none") {
+            return None;
+        }
+        let palette = self.clip_palette(lib, name)?;
+        let clip = Clip::load_range(
+            lib, &self.art_ini, name, palette, None, self.art_ini.get(name, "End"),
+        )?;
+        let index = |key| self.art_ini.get(name, key)
+            .and_then(|v| v.trim().parse::<usize>().ok());
+        let n = clip.frames.len();
+        let start = index("LoopStart").unwrap_or(0).saturating_sub(clip.first).min(n - 1);
+        let end = index("LoopEnd").map_or(n, |v| v.saturating_sub(clip.first)).clamp(start + 1, n);
+        Some((Rc::new(clip), start, end))
+    }
+
+    pub(crate) fn begin_chrono_source(&mut self, cell: [i32; 2], now: u32) {
+        self.effects.placements.begin(cell, now);
+    }
+
+    pub(crate) fn release_chrono_source(&mut self, now: u32) {
+        self.effects.placements.release(now);
     }
 
     /// An active placement loops until confirmation. Its exit sequence
@@ -612,43 +709,32 @@ impl Art {
         &mut self, c: &mut Canvas, lib: &Library, land: &Terrain,
         cam: (i32, i32), placement: Option<([i32; 2], u32)>, now: u32,
     ) {
-        if placement.is_none() && self.effects.chrono_tail.is_none() {
+        self.effects.placements.sync(placement, now);
+        if self.effects.placements.instances.is_empty() {
             return;
         }
         if self.effects.chrono_source.is_none() {
-            self.effects.chrono_source = Some(self.chrono_clip(lib, "ChronoPlacement").map(|clip| {
-                let index = |key| self.art_ini.get(&clip.name, key)
-                    .and_then(|v| v.trim().parse::<usize>().ok());
-                let n = clip.frames.len();
-                let start = index("LoopStart").unwrap_or(0).saturating_sub(clip.first).min(n - 1);
-                let end = index("LoopEnd").map_or(n, |v| v.saturating_sub(clip.first)).clamp(start + 1, n);
-                (clip, start, end)
-            }));
+            self.effects.chrono_source = Some(self.held_clip(lib, "ChronoPlacement"));
         }
-        let Some(Some((clip, start, end))) = &self.effects.chrono_source else {
-            self.effects.chrono_tail = None;
+        let fx = &mut self.effects;
+        let Some(Some((clip, start, end))) = &fx.chrono_source else {
+            fx.placements.instances.clear();
             return;
         };
         let span = steps_per_frame(clip.rate);
-        let mut draw = |[x, y]: [i32; 2], began, released: Option<u32>| {
-            let step = (now.saturating_sub(began) / span) as usize;
-            let stop = released.map(|t| (t.saturating_sub(began) / span) as usize);
+        fx.placements.instances.retain(|p| {
+            let step = (now.saturating_sub(p.began) / span) as usize;
+            let stop = p.released.map(|t| (t.saturating_sub(p.began) / span) as usize);
             let frame = source_frame(step, stop, *start, *end);
             if frame >= clip.frames.len() {
                 return false;
             }
-            let (wx, wy) = land.world(x, y);
-            paint(c, &mut self.effects.drawn, clip, 0, frame, 556 + wx - cam.0, 480 + wy - cam.1);
+            let (wx, wy) = land.world(p.cell[0], p.cell[1]);
+            let pos = (556 + wx - cam.0, 480 + wy - cam.1);
+            fx.sounds.push((p.key, Rc::clone(clip), pos));
+            paint(c, &mut fx.drawn, clip, 0, frame, pos.0, pos.1);
             true
-        };
-        if let Some((source, began, released)) = self.effects.chrono_tail
-            && !draw(source, began, Some(released))
-        {
-            self.effects.chrono_tail = None;
-        }
-        if let Some((source, began)) = placement {
-            draw(source, began, None);
-        }
+        });
     }
 
     pub(crate) fn note_combat_effect(
@@ -826,11 +912,17 @@ impl Art {
                 Attachment::Permanent => "PermaControlledAnimationType",
             };
             let name = self.rules.get("CombatDamage", key).map(|s| s.trim().to_owned());
+            self.effects.audible_attachments[index] = name.as_ref().is_some_and(|name| {
+                ["StartSound", "Report", "StopSound"].iter().any(|key| self.art_ini.get(name, key).is_some())
+            });
             self.effects.attached[index] = Some(name.and_then(|n| self.clip(lib, &n)));
         }
         if let Some(Some(clip)) = &self.effects.attached[index]
             && let Some(frame) = clip.index(tick, true)
         {
+            if self.effects.audible_attachments[index] {
+                self.effects.sounds.push((AnimationKey::Attachment(id, index as u8), Rc::clone(clip), pos));
+            }
             paint(c, &mut self.effects.drawn, clip, id, frame, pos.0, pos.1);
         }
     }
@@ -899,15 +991,9 @@ impl Art {
             // A stable visual choice does not consume simulation randomness.
             let clip = &fires[(id as usize + i) % fires.len()];
             if let Some(frame) = clip.index(tick, true) {
-                paint(
-                    c,
-                    &mut fx.drawn,
-                    clip,
-                    id,
-                    frame,
-                    pos.0 + dx,
-                    pos.1 - 15 + dy,
-                );
+                let at = (pos.0 + dx, pos.1 - 15 + dy);
+                fx.sounds.push((AnimationKey::Fire(id, i as u32), Rc::clone(clip), at));
+                paint(c, &mut fx.drawn, clip, id, frame, at.0, at.1);
             }
         }
     }
@@ -924,6 +1010,11 @@ mod tests {
         let lib = Library::open(&[root], "yuri").unwrap();
         let rules = crate::art::load_ini_chain(&lib, lib.rules_ini_names());
         let mut art = Art::new(&lib, "yuri", "urban", rules);
+        let (placement, start, end) = art.held_clip(&lib, "ChronoPlacement").unwrap();
+        assert_eq!((start, end), (11, 17));
+        let bytes = lib.read("chronoar.shp").unwrap();
+        assert_eq!(placement.frames.len(), Shp::parse(&bytes).unwrap().frame_count());
+        assert!(placement.frames.len() > end);
         let cloud = art.clip(&lib, "WCCLOUD1").unwrap();
         assert_eq!(&cloud.palette, art.palette.as_ref().unwrap());
         assert!(cloud.full_light);
@@ -932,6 +1023,29 @@ mod tests {
         let wake = art.clip(&lib, "WAKE1").unwrap();
         assert!(!wake.full_light);
         assert_eq!(wake.palette, Palette::parse(&lib.read("anim.pal").unwrap()).unwrap());
+    }
+
+    #[test]
+    fn placement_cancel_reselect_and_confirm_preserve_independent_tails() {
+        let mut active = Placements::default();
+        active.begin([8, 4], 30);
+        let first = active.instances[0].key;
+        active.sync(Some(([8, 4], 30)), 62);
+        assert_eq!(active.instances.len(), 1);
+        assert_eq!(active.instances[0].released, None);
+        active.sync(None, 64);
+        active.sync(None, 65);
+        assert_eq!(active.instances[0].released, Some(64));
+        active.begin([8, 4], 65);
+        active.begin([9, 7], 65);
+        assert_eq!(active.instances.len(), 3);
+        assert_ne!(first, active.instances[1].key);
+        assert_ne!(active.instances[1].key, active.instances[2].key);
+        assert_eq!(active.instances[1].released, Some(65));
+        assert_eq!(active.instances[2].released, None);
+        active.release(72);
+        active.sync(None, 73);
+        assert_eq!(active.instances[2].released, Some(72));
     }
 
     #[test]

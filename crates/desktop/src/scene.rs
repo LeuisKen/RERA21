@@ -1155,8 +1155,12 @@ fn unit_sprite<'a>(
             .and_then(|action| art.worker_frame(lib, type_id, facing, pose.frame, action))
     } else { None };
     let swimming = unit.kind == KIND_INFANTRY && session.is_some_and(|s| s.swimming(unit.id));
+    let posture = if unit.kind == KIND_INFANTRY && !swimming && stance.is_none() {
+        session.and_then(|s| s.infantry_posture(unit.id))
+    } else { None };
     let body_frame = windup.or(work).or_else(|| {
-        if swimming { None } else { art.sentry_idle_frame(lib, type_id, facing, sentry?) }
+        if swimming || posture.is_some_and(|(prone, _)| prone) { None }
+        else { art.sentry_idle_frame(lib, type_id, facing, sentry?) }
     });
     let unloading=unit.kind==KIND_VEHICLE && session.and_then(|s|s.miner_view(unit.id)).is_some_and(|v|v.unloading);
     let empty = (unit.kind == KIND_VEHICLE && !unloading && session.is_some_and(|s| s.empty_launcher(unit.id)))
@@ -1187,6 +1191,7 @@ fn unit_sprite<'a>(
         body,
         body_frame,
         swimming.then_some((sentry, pose.idle_ticks)),
+        posture,
         animation,
     )
 }

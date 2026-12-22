@@ -72,8 +72,18 @@ impl Settings {
     }
 }
 
+/// Identity follows the visual instance. Overlapping animations may share
+/// both an authored sound and a location without owning each other's voices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) enum AnimationKey {
+    Placement(u32),
+    Attachment(u32, u8),
+    Fire(u32, u32),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Origin {
+    Animation(AnimationKey),
     Ui,
     Actor(u32),
     Cell(i32, i32),
@@ -235,8 +245,8 @@ impl Audio {
             self.send(Command::Music(TrackMode::List(i)));
         }
     }
-    pub fn screen(&self, key: &str) {
-        self.send(Command::Clear);
+    pub fn screen(&mut self, key: &str) {
+        self.clear_battle_audio();
         if let Some(&idx) = self.catalog.tracks.get(key) {
             self.send(Command::Music(TrackMode::Screen(idx)));
         }
@@ -312,6 +322,64 @@ mod tests {
         for block in pcm.chunks_exact(44100 * 2 * 4) {
             assert!(block.iter().any(|&byte| byte != 0));
         }
+    }
+
+    #[test]
+    #[ignore = "requires standard Yuri audio archives in RERA21_ASSETS"]
+    fn mounted_placement_loop_releases_only_its_own_voice() {
+        use std::fs;
+        let root = PathBuf::from(std::env::var_os("RERA21_ASSETS").unwrap());
+        let lib = Library::open(&[root], "yuri").unwrap();
+        let dir = std::env::temp_dir().join(format!("rera21-anim-mix-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let settings = Settings::default();
+        let (catalog, bank) = Catalog::load(&lib, "yuri");
+        let current = Arc::new(AtomicUsize::new(usize::MAX));
+        let mixer = mix::Mixer::new(44100, catalog.clone(), bank, settings, current.clone());
+        let mut audio = Audio {
+            settings,
+            current,
+            cues: events::Cues::new(&catalog, &lib),
+            catalog,
+            path: None,
+            music_enabled: false,
+            out: output::Output::new(mixer, None, Some(&dir)),
+        };
+        let first = (AnimationKey::Placement(1), "CHRONOAR", (410, 450));
+        let second = (AnimationKey::Placement(2), "CHRONOAR", (430, 450));
+        audio.general("chronoplacement");
+        audio.animation_sounds([first]);
+        audio.advance(100.);
+        audio.animation_sounds([first, second]);
+        audio.advance(100.);
+        audio.animation_sounds([second]);
+        audio.advance(2100.);
+        audio.animation_sounds([]);
+        audio.advance(100.);
+        audio.screen("no-music");
+        audio.animation_sounds([first]);
+        audio.advance(100.);
+        audio.animation_sounds([]);
+        audio.advance(100.);
+        drop(audio);
+
+        let log = fs::read_to_string(dir.join("events.tsv")).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        let clips = |source: &str| log.lines()
+            .filter(|s| s.ends_with(source))
+            .filter_map(|s| s.split_whitespace().nth(2))
+            .collect::<Vec<_>>();
+        assert_eq!(clips("Animation(Placement(1))"), [
+            "schrlo1.wav", "schrlo3.wav", "schrlo1.wav", "schrlo3.wav",
+        ]);
+        let holding = clips("Animation(Placement(2))");
+        assert_eq!(holding[0], "schrlo1.wav");
+        assert!(holding[1].starts_with("schrlo2"));
+        assert_eq!(holding.last().copied(), Some("schrlo3.wav"));
+        let ui = clips(" Ui");
+        assert_eq!(ui[0], "schrlo1.wav");
+        assert!(ui[1].starts_with("schrlo2"));
+        assert!(!ui.contains(&"schrlo3.wav"));
     }
 
     #[test]
