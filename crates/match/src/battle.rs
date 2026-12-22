@@ -6524,8 +6524,7 @@ fn apply_skirmish_teams(battle: &mut Battle, seats: &[SkirmishSeat]) -> Result<(
             return Err("invalid_request");
         }
     }
-    let pairs: Vec<(u8, u8)> = seats.iter().map(|seat| (seat.side, seat.team)).collect();
-    if !battle.set_skirmish_teams(&pairs) {
+    if !battle.set_skirmish_seats(seats.iter().map(|s| (s.side, s.team, s.cpu != 0))) {
         return Err("invalid_request");
     }
     Ok(())

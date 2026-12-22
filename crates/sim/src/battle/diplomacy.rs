@@ -34,6 +34,8 @@ pub(super) struct Diplomacy {
     configured: bool,
     /// Registered combatant sides.
     combatant: [bool; SKIRMISH_SIDE_SLOTS],
+    /// Seat controller, independent of alliance, visibility and local input.
+    computer: [bool; SKIRMISH_SIDE_SLOTS],
     /// Team id per side; meaningful only when `combatant[side]`.
     team: [u8; SKIRMISH_SIDE_SLOTS],
     /// Sticky eliminated owners; cleared only on a successful new seat config.
@@ -64,6 +66,7 @@ impl Default for Diplomacy {
         Self {
             configured: false,
             combatant: [false; SKIRMISH_SIDE_SLOTS],
+            computer: [false; SKIRMISH_SIDE_SLOTS],
             team: [0; SKIRMISH_SIDE_SLOTS],
             eliminated: [false; SKIRMISH_SIDE_SLOTS],
             allies: BTreeSet::new(),
@@ -349,6 +352,13 @@ impl Battle {
     /// seat, and every existing non-neutral unit side covered. Failures leave
     /// prior tables untouched; success rebuilds winner. Campaign overlays reset.
     pub fn set_skirmish_teams(&mut self, seats: &[(u8, u8)]) -> bool {
+        // Legacy solo callers supply the local seat and its computer opponents.
+        self.set_skirmish_seats(seats.iter().map(|&(side, team)| (side, team, side != SIDE_PLAYER)))
+    }
+
+    /// Register (side, team, computer) together, so a remote human has the
+    /// same mission policy on every participant's simulation.
+    pub fn set_skirmish_seats(&mut self, seats: impl IntoIterator<Item = (u8, u8, bool)>) -> bool {
         if self.tick != 0 || self.campaign {
             return false;
         }
@@ -357,7 +367,7 @@ impl Battle {
             ..Default::default()
         };
         let mut player_seats = 0u8;
-        for &(side, team) in seats {
+        for (side, team, computer) in seats {
             // Reserved campaign / neutral owner ids stay out of skirmish seats.
             if side == SIDE_ALLY || side == SIDE_NEUTRAL || side > SKIRMISH_SIDE_MAX {
                 return false;
@@ -371,6 +381,7 @@ impl Battle {
             }
             next.combatant[i] = true;
             next.team[i] = team;
+            next.computer[i] = computer;
             if side == SIDE_PLAYER {
                 player_seats = player_seats.saturating_add(1);
             }
@@ -379,9 +390,7 @@ impl Battle {
             return false;
         }
         // At least one registered seat must be hostile to the player (reject all-allied).
-        let has_hostile = seats
-            .iter()
-            .any(|&(side, _)| side != SIDE_PLAYER && next.hostile(SIDE_PLAYER, side));
+        let has_hostile = (0..=SKIRMISH_SIDE_MAX).any(|side| next.hostile(SIDE_PLAYER, side));
         if !has_hostile {
             return false;
         }
@@ -396,6 +405,26 @@ impl Battle {
         self.diplomacy = next;
         self.refresh_winner();
         true
+    }
+
+    /// Read current control after capture or a transfer. Passive map owners
+    /// have no independent computer mission controller.
+    pub(super) fn computer_controlled(&self, i: usize) -> bool {
+        let side = self.units[i].side;
+        if side == SIDE_NEUTRAL {
+            return false;
+        }
+        if self.diplomacy.configured {
+            return Diplomacy::slot(side).is_some_and(|slot| {
+                self.diplomacy.computer[slot] && !self.diplomacy.eliminated[slot]
+            });
+        }
+        if self.campaign
+            && let (Some(player), Some(owner)) = (self.diplomacy.player_house, self.controlling_house(i))
+        {
+            return side != SIDE_ALLY && owner != player;
+        }
+        side == SIDE_ENEMY
     }
 
     /// Whether [`Battle::set_skirmish_teams`] has been applied.
@@ -695,6 +724,36 @@ mod tests {
         b.assign_mission_house(1, 10);
         assert_eq!(b.mission_house(1), Some(10));
         assert_eq!(b.mission_house(2), Some(7));
+    }
+
+    #[test]
+    fn computer_control_follows_the_current_seat_or_mission_house() {
+        let mut b = Battle::new(4, 1, vec![
+            u(1, SIDE_PLAYER, 0, 0), u(2, SIDE_ENEMY, 1, 0),
+            u(3, 4, 2, 0), u(4, SIDE_NEUTRAL, 3, 0),
+        ], open(4, 1));
+        assert!(b.set_skirmish_seats([(0, 1, false), (1, 2, false), (4, 1, true)]));
+        assert!(!b.computer_controlled(0));
+        assert!(!b.computer_controlled(1));
+        assert!(b.computer_controlled(2));
+        assert!(!b.computer_controlled(3));
+        b.units[2].side = SIDE_ENEMY;
+        assert!(!b.computer_controlled(2));
+        b.units[2].side = 4;
+        b.mark_skirmish_eliminated(4);
+        assert!(!b.computer_controlled(2));
+
+        let mut b = Battle::new(2, 1, vec![u(1, SIDE_ENEMY, 0, 0), u(2, SIDE_NEUTRAL, 1, 0)], open(2, 1));
+        b.set_campaign(true);
+        b.configure_mission_houses(Some(5), []);
+        b.assign_mission_house(1, 5);
+        assert!(!b.computer_controlled(0));
+        b.assign_mission_house(1, 8);
+        assert!(b.computer_controlled(0));
+        b.units[0].side = SIDE_PLAYER;
+        assert!(!b.computer_controlled(0));
+        b.assign_mission_house(2, 8);
+        assert!(!b.computer_controlled(1));
     }
 
     #[test]

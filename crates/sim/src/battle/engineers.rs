@@ -17,6 +17,7 @@ const ATTACK_EDGE_BFS_RANGE: i32 = 8;
 
 #[derive(Clone, Copy)]
 enum EngineerMode {
+    Guard,
     Capture,
     Repair,
     Infiltrate,
@@ -34,7 +35,7 @@ impl Battle {
         if self.winner.is_some() || !self.capture_engineer_ok(ui) {
             return None;
         }
-        if self.capture_building_ok(ti) {
+        if self.engineer_can_claim(ui, ti) {
             Some(true)
         } else if self.repair_building_ok(ui, ti) {
             Some(false)
@@ -61,7 +62,7 @@ impl Battle {
         let Some(ti) = self.index_of(target) else {
             return false;
         };
-        if !self.capture_building_ok(ti) {
+        if !self.engineer_can_claim(ui, ti) {
             return false;
         }
 
@@ -122,12 +123,21 @@ impl Battle {
         if self.infiltrate_spy_ok(ui) && self.infiltrate_building_ok(ui, ti) {
             return Some((ti, EngineerMode::Infiltrate));
         }
-        if !self.capture_engineer_ok(ui) {
+        if self.computer_controlled(ui) {
+            let mode = if self.agents[ui].scan.guard_approach {
+                EngineerMode::Guard
+            } else {
+                EngineerMode::Capture
+            };
+            return (self.engineer_side_ok(ui, self.units[ui].side)
+                && self.engineer_can_claim(ui, ti)).then_some((ti, mode));
+        }
+        if self.agents[ui].scan.guard_approach || !self.capture_engineer_ok(ui) {
             return None;
         }
         if self.repair_building_ok(ui, ti) {
             Some((ti, EngineerMode::Repair))
-        } else if self.capture_building_ok(ti) {
+        } else if self.engineer_can_claim(ui, ti) {
             Some((ti, EngineerMode::Capture))
         } else {
             None
@@ -182,6 +192,7 @@ impl Battle {
                 }
             }
             match mode {
+                EngineerMode::Guard => self.leave_guard_contact(ui, ti),
                 EngineerMode::Capture => self.apply_capture(ui, ti),
                 EngineerMode::Repair => self.apply_repair(ui, ti),
                 EngineerMode::Infiltrate => self.apply_infiltrate(ui, ti),
@@ -243,6 +254,7 @@ impl Battle {
         };
         self.clear_maneuver(ui);
         self.agents[ui].engineer_target = Some(target);
+        self.agents[ui].scan.guard_approach = false;
         self.begin_ingress(ui);
         self.agents[ui].retaliate = false;
         match approach {
@@ -254,6 +266,47 @@ impl Battle {
             }
         }
         true
+    }
+
+    /// A computer guard may navigate onto its target's foundation. Only
+    /// an actual Capture mission can complete the transfer on arrival.
+    pub(super) fn begin_engineer_contact(&mut self, ui: usize, ti: usize, hunt: bool) -> bool {
+        let (id, target) = (self.units[ui].id, self.units[ti].id);
+        if !self.engineer_side_ok(ui, self.units[ui].side)
+            || !self.commit_engineer_approach(id, target, ui, ti)
+        {
+            return false;
+        }
+        let a = &mut self.agents[ui];
+        a.hunting = false;
+        if !hunt {
+            a.scan.guard_approach = true;
+            a.ingress_visit = 0;
+            a.maneuver = Maneuver::GuardMove;
+        }
+        true
+    }
+
+    fn leave_guard_contact(&mut self, ui: usize, ti: usize) {
+        use super::infantry_scatter::Scatter;
+        let Some(step) = self.undirected_scatter(ui, Some(ti)) else { return };
+        self.agents[ui].engineer_target = None;
+        self.agents[ui].scan.guard_approach = false;
+        match step {
+            Scatter::Nearby(x, y) => {
+                let a = &mut self.agents[ui];
+                a.maneuver = Maneuver::GuardMove;
+                a.order = Order::Move { x, y };
+                // This arrival handler has consumed the last stride. Claim
+                // the outward spot now, spending no second movement update.
+                a.motion.walk_arrival = 0;
+                self.resolve_movers(ui..ui + 1, false);
+            }
+            Scatter::Move(x, y) => {
+                self.agents[ui].order = Order::Move { x, y };
+                self.start_move_maneuver(ui, true);
+            }
+        }
     }
 
     /// Clear `engineer_target` (and idle) only for the given unit ids.
@@ -466,7 +519,7 @@ impl Battle {
         });
     }
 
-    fn capture_building_ok(&self, ti: usize) -> bool {
+    pub(super) fn engineer_can_claim(&self, ui: usize, ti: usize) -> bool {
         if ti >= self.units.len() {
             return false;
         }
@@ -491,10 +544,7 @@ impl Battle {
                     .unwrap_or(0);
                 capacity == 0
             }
-            // Player engineers only reach here; configured skirmish uses hostile (#4 ok).
-            side if self.skirmish_configured() => self.hostile(SIDE_PLAYER, side),
-            SIDE_ENEMY => true,
-            _ => false,
+            side => self.hostile(self.units[ui].side, side) && !self.declared_ally(ui, ti),
         }
     }
 
@@ -714,6 +764,7 @@ impl Battle {
             return;
         }
         self.agents[ui].ingress_visit = 0;
+        self.agents[ui].scan.guard_approach = false;
         if let Some(ti) = self.agents[ui].engineer_target.take().and_then(|id| self.index_of(id)) {
             if self.on_shelter_footprint(ui, ti) {
                 self.eject_ingress_to_door(ui, ti);
@@ -728,12 +779,16 @@ impl Battle {
         let building_id = self.units[building_ui].id;
         let eng_id = self.units[eng_ui].id;
         let prior_side = self.units[building_ui].side;
+        let new_side = self.units[eng_ui].side;
+        let house = self.mission_house(eng_id);
         // Flip ownership; keep hp / id / footprint.
-        self.units[building_ui].side = SIDE_PLAYER;
+        self.detach_scenario_control(&[building_id]);
+        self.clear_entries_for_building(building_id);
+        self.clear_scenario_orders(building_ui);
+        self.units[building_ui].side = new_side;
+        self.agents[building_ui].house = house.map(|slot| (slot, new_side));
+        self.agents[building_ui].scan.retarget(self.tick);
         if let Some(row) = self.abilities.rows.get_mut(building_ui) { row.captured = true; }
-        self.agents[building_ui].order = Order::Idle;
-        self.agents[building_ui].retaliate = false;
-        self.agents[building_ui].engineer_target = None;
         self.clear_maneuver(building_ui);
 
         // Consume engineer this tick; cull_dead removes the corpse later.
@@ -750,7 +805,7 @@ impl Battle {
             actor: eng_id,
         });
         self.record_campaign_event(super::CampaignEvent::Consumed { id: eng_id });
-        if prior_side != SIDE_PLAYER {
+        if prior_side != new_side {
             self.record_campaign_event(super::CampaignEvent::OwnerChanged { id: building_id });
         }
 
@@ -758,7 +813,9 @@ impl Battle {
         let n = self.agents.len();
         let mut i = 0;
         while i < n {
-            if self.agents[i].engineer_target == Some(building_id) {
+            if self.agents[i].engineer_target == Some(building_id)
+                && self.declared_ally(i, building_ui)
+            {
                 self.clear_capture_at(i);
             }
             i = i.saturating_add(1);
@@ -821,6 +878,114 @@ mod tests {
     fn mark_capturable(b: &mut Battle, id: u32) {
         let i = b.index_of(id).unwrap();
         b.agents[i].special.capturable = true;
+    }
+
+    fn guarded_engineer(x: i32) -> Battle {
+        use crate::battle::{LocomotorKind, UnitSpec, WeaponSpec};
+        let mut b = Battle::new(18, 18, vec![
+            u(1, SIDE_ENEMY, KIND_INFANTRY, x, 8),
+            u(2, SIDE_PLAYER, KIND_BASE, 6, 6),
+            u(3, SIDE_ENEMY, KIND_BASE, 15, 15),
+        ], open_map(18, 18));
+        b.set_campaign(true);
+        b.configure_mission_houses(Some(10), []);
+        b.assign_mission_house(1, 20);
+        b.assign_mission_house(2, 10);
+        b.set_passive_search(27, None);
+        b.set_ingress_ticks(14, 14);
+        b.set_ground_move_ticks(14);
+        mark_engineer(&mut b, 1);
+        mark_capturable(&mut b, 2);
+        assert!(b.reserve_structure(2, 2, 2));
+        assert!(b.configure(1, UnitSpec {
+            max_hp: 75, targets: 1, range_256: 384, damage: 1, rof: 20, speed: 4,
+            armor: 0, verses: [1000; 11],
+            secondary: Some(WeaponSpec {
+                targets: 1, range_256: 5 * 256, damage: 1, rof: 0, verses: [1000; 11],
+            }),
+        }));
+        for id in [2, 3] {
+            assert!(b.configure(id, UnitSpec {
+                max_hp: 750, targets: 0, range_256: 0, damage: 0, rof: 0, speed: 0,
+                armor: 0, verses: [1000; 11], secondary: None,
+            }));
+        }
+        assert!(b.configure_locomotor(1, LocomotorKind::Foot));
+        assert!(b.configure_motion(1, 100));
+        b.seed_infantry_spots(&[(1, 2)]);
+        b.scenario_ground_guard(1, 26);
+        b
+    }
+
+    #[test]
+    fn engineer_guard_scans_on_first_passive_deadline_and_leaves_without_claiming() {
+        let mut b = guarded_engineer(7);
+        let hp = b.units[1].hp;
+        for _ in 0..45 { b.tick(); }
+        assert_eq!(b.agents[0].engineer_target, None);
+        let start = b.surface_position(1).unwrap().0;
+        b.tick();
+        assert_eq!(b.agents[0].engineer_target, Some(2));
+        assert!(b.agents[0].scan.guard_approach);
+        assert_eq!(b.agents[0].ingress_visit, 0);
+        assert_eq!(b.surface_position(1).unwrap().0, start);
+        let arrival = b.agents[0].motion.walk_arrival;
+        b.tick();
+        assert_ne!(b.surface_position(1).unwrap().0, start);
+        for _ in b.tick..arrival { b.tick(); }
+        assert_eq!(b.agents[0].engineer_target, None);
+        assert!(!b.agents[0].scan.guard_approach);
+        assert!(!b.on_shelter_footprint(0, 1));
+        assert_eq!(b.mission_house(2), Some(10));
+        assert_eq!(b.units[1].hp, hp);
+    }
+
+    #[test]
+    fn engineer_scanner_respects_range_alliances_and_player_control() {
+        for (x, allied, human, expected) in [
+            (11, false, false, Some(2)), (14, false, false, None),
+            (11, true, false, None), (11, false, true, None),
+        ] {
+            let mut b = guarded_engineer(x);
+            if allied { b.set_house_alliance(20, 10, true); }
+            if human {
+                b.units[0].side = SIDE_PLAYER;
+                b.units[1].side = SIDE_ENEMY;
+                b.assign_mission_house(1, 10);
+                b.assign_mission_house(2, 20);
+            }
+            for _ in 0..46 { b.tick(); }
+            assert_eq!(b.agents[0].engineer_target, expected);
+        }
+    }
+
+    #[test]
+    fn engineer_hunt_promotes_a_guard_stride_and_transfers_the_actual_house() {
+        let mut b = guarded_engineer(7);
+        for _ in 0..46 { b.tick(); }
+        let arrival = b.agents[0].motion.walk_arrival;
+        b.agents[0].hunting = true;
+        b.agents[0].scan.visit = b.tick + 1;
+        b.tick();
+        assert_eq!(b.agents[0].motion.walk_arrival, arrival);
+        assert!(!b.agents[0].scan.guard_approach);
+        assert_eq!(b.agents[0].engineer_target, Some(2));
+        assert_eq!(b.mission_house(2), Some(10));
+        for _ in b.tick..arrival { b.tick(); }
+        assert_eq!(b.mission_house(2), Some(20));
+        assert_eq!(b.units[b.index_of(2).unwrap()].side, SIDE_ENEMY);
+        assert!(b.index_of(1).is_none());
+        assert!(b.campaign_events().contains(&CampaignEvent::OwnerChanged { id: 2 }));
+    }
+
+    #[test]
+    fn engineer_hunt_seeks_a_capturable_foundation_beyond_passive_scanner_reach() {
+        let mut b = guarded_engineer(14);
+        b.agents[0].hunting = true;
+        b.tick();
+        assert_eq!(b.agents[0].engineer_target, Some(2));
+        assert!(!b.agents[0].scan.guard_approach);
+        assert!(!b.agents[0].hunting);
     }
 
     #[test]

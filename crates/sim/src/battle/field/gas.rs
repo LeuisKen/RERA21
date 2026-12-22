@@ -248,19 +248,58 @@ impl Battle {
         self.admit_gas(true);
     }
 
+    fn gas_receiver_cell(&self, i: usize) -> (i32, i32) {
+        let unit = self.units[i];
+        if self.agents[i].move_cooldown == 0 || !self.is_walking_infantry(i) {
+            return (unit.x, unit.y);
+        }
+        let (dx, dy) = self.walk_samples(i)[0];
+        (
+            unit.x + (i32::from(dx) + LEPTONS / 2).div_euclid(LEPTONS),
+            unit.y + (i32::from(dy) + LEPTONS / 2).div_euclid(LEPTONS),
+        )
+    }
+
     fn gas_damage_cell(&mut self, p: GasParticle, config: Option<&GasProfile>) {
         let x = p.x_lep.div_euclid(LEPTONS);
         let y = p.y_lep.div_euclid(LEPTONS);
         let mut ids = core::mem::take(&mut self.field.cell_scratch);
         self.collect_ground_at_cell(x, y, &mut ids);
-        for &id in &ids {
+        // A walking reservation may be one cell ahead of the body. Inspect
+        // only adjoining infantry slots, even on a very large battlefield.
+        let initial = ids.len();
+        for cy in y - 1..=y + 1 {
+            for cx in x - 1..=x + 1 {
+                if (cx, cy) == (x, y) {
+                    continue;
+                }
+                let Some(slots) = self.occ_subs.sub_slots(cx, cy) else {
+                    continue;
+                };
+                for &id in slots.slots() {
+                    if id != 0
+                        && let Some(i) = self.index_of(id)
+                        && self.agents[i].move_cooldown != 0
+                        && self.is_walking_infantry(i)
+                    {
+                        ids.push(id);
+                    }
+                }
+            }
+        }
+        if ids.len() != initial {
+            ids.sort_unstable();
+            ids.dedup();
+        }
+        // Later spawns at the same location are visited first. Reserving a
+        // spot during a callback affects the next receiver's choice.
+        for &id in ids.iter().rev() {
             let Some(ui) = self.index_of(id) else {
                 continue;
             };
             let target = self.units[ui];
             if target.hp <= 0
-                || target.x != x
-                || target.y != y
+                || self.gas_receiver_cell(ui) != (x, y)
                 || self.agents[ui].mobility == crate::battle::MOBILITY_FLY
                 || (config.is_some_and(|v| v.poison) && self.status_immune_poison(id))
             {

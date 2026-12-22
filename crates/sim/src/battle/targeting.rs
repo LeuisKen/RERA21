@@ -315,6 +315,48 @@ impl Battle {
         best
     }
 
+    /// Guard considers nearby foundations in the ordinary spatial index.
+    /// Hunt can acquire beyond scanner range and visits registered structures
+    /// only. Both paths rank from the walker's actual position, not its next
+    /// reserved cell, and use the stable building id to break ties.
+    fn engineer_contact(&self, ui: usize, hunt: bool) -> Option<usize> {
+        let mut best = None;
+        let mut consider = |ti: usize, limit: Option<i32>| {
+            if !self.engineer_can_claim(ui, ti) || !self.auto_target_visible(ui, ti) {
+                return;
+            }
+            let reach = self.vehicle_reach(ui, ti);
+            if limit.is_some_and(|range| !reach.allows(range, 0, false)) {
+                return;
+            }
+            let candidate = (reach.planar_squared(), self.units[ti].id, ti);
+            if best.is_none_or(|current| candidate < current) {
+                best = Some(candidate);
+            }
+        };
+        if hunt {
+            for building in &self.structures {
+                if let Some(ti) = self.index_of(building.id) {
+                    consider(ti, None);
+                }
+            }
+        } else {
+            let spec = self.agents[ui].spec?;
+            let range = spec.range_256.max(spec.secondary.map_or(0, |s| s.range_256));
+            if range <= 0 {
+                return None;
+            }
+            let state = self.targeting.as_ref().filter(|s| s.ready)?;
+            let radius = u16::try_from(range / 256).unwrap_or(u16::MAX)
+                .saturating_add(state.structure_span).saturating_add(1);
+            let from = self.units[ui];
+            for point in state.grid.candidates(from.x as u16, from.y as u16, radius) {
+                consider(point.id as usize, Some(range));
+            }
+        }
+        best.map(|(_, _, ti)| ti)
+    }
+
     /// Inclusive Chebyshev query radius in cells for the spatial candidate square.
     /// Covers the larger of primary and secondary weapon ranges.
     /// When `guard_range != 0`, tightens to `min(weapon, guard)`; `0` leaves weapon radius unchanged.

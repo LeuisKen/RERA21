@@ -1,9 +1,9 @@
 //! A stationary sentry that cannot answer a wound can still seek cover.
-//! This is a navigation request. It retains Guard and does not issue a
-//! player command, advance the locomotor twice, or replace an active route.
+//! A nearby scatter reserves the first footstep during hit resolution.
+//! The unit's next mission visit may change its goal without snapping that stride.
 
 use super::{
-    Battle, KIND_INFANTRY, KIND_TANK, MOBILITY_FLY, Order, SIDE_PLAYER, abilities::AbilityBits,
+    Battle, KIND_INFANTRY, KIND_TANK, MOBILITY_FLY, Order, abilities::AbilityBits,
     infantry_scatter::Scatter, maneuvers::Maneuver, motion::loco::LocomotorKind,
 };
 
@@ -34,6 +34,33 @@ impl Battle {
     pub(super) fn scatter_on_wound(&mut self, i: usize, source: u32, source_side: u8) {
         let u = self.units[i];
         let a = &self.agents[i];
+        // A surviving computer engineer queues Hunt from Guard or Area
+        // Guard, even when the weapon has no live shooter or scatter fails.
+        // Remember the mission before changing the locomotor destination.
+        let hunt = u.hp > 0
+            && u.kind == KIND_INFANTRY
+            && a.special.engineer
+            && !a.sleeping
+            && !a.hunting
+            && (if a.engineer_target.is_some() {
+                a.scan.guard_approach
+            } else {
+                matches!(a.order, Order::Idle | Order::Guard { .. })
+                    && matches!(a.maneuver, Maneuver::None | Maneuver::Hold)
+                    || a.maneuver == Maneuver::GuardMove
+            })
+            && self.computer_controlled(i);
+        self.scatter_sentry(i, source, source_side);
+        if hunt {
+            let a = &mut self.agents[i];
+            a.hunting = true;
+            a.scan.visit = self.tick.saturating_add(1);
+        }
+    }
+
+    fn scatter_sentry(&mut self, i: usize, source: u32, source_side: u8) {
+        let u = self.units[i];
+        let a = &self.agents[i];
         let rules = self.combat_damage_rules();
         if u.hp <= 0
             || !matches!(u.kind, KIND_INFANTRY | KIND_TANK)
@@ -55,7 +82,7 @@ impl Battle {
             rank.has_ability(AbilityBits::SCATTER)
                 || (rank.is_elite() && rank.veteran_bits & AbilityBits::SCATTER != 0)
         });
-        if u.side == SIDE_PLAYER && !rules.player_scatter && !trained {
+        if !rules.player_scatter && !trained && !self.computer_controlled(i) {
             return;
         }
         // An available counter takes priority over evasion. Existing fire
@@ -98,6 +125,11 @@ impl Battle {
         agent.path_outside = false;
         if u.kind == KIND_INFANTRY && agent.motion.jet != 0 {
             self.begin_scatter_flight(i);
+        } else if maneuver == Maneuver::GuardMove && self.is_walking_infantry(i) {
+            // Damage runs after the ordinary movement turn. Reserve the
+            // destination now, but do not spend next turn's walking update.
+            self.resolve_movers(i..i + 1, false);
+            self.invalidate_targeting_index();
         }
     }
 }
@@ -105,7 +137,9 @@ impl Battle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::battle::{CombatDamage, SIDE_ENEMY, Unit, UnitAbilityBind, VeteranLevel};
+    use crate::battle::{
+        CombatDamage, SIDE_ENEMY, SIDE_PLAYER, Unit, UnitAbilityBind, VeteranLevel,
+    };
     use alloc::vec;
 
     fn sentry(side: u8) -> Battle {
@@ -135,6 +169,102 @@ mod tests {
         b.scenario_ground_guard(1, 26);
         b.tick = 6;
         b
+    }
+
+    fn engineer_pair() -> Battle {
+        use crate::battle::UnitSpec;
+        let infantry = |id, x| Unit {
+            id,
+            x,
+            y: 4,
+            hp: 75,
+            kind: KIND_INFANTRY,
+            side: SIDE_ENEMY,
+        };
+        let mut b = Battle::new(
+            9,
+            9,
+            vec![infantry(1, 4), infantry(2, 4), infantry(3, 5)],
+            vec![false; 81],
+        );
+        b.set_campaign(true);
+        b.set_combat_damage(CombatDamage {
+            guard_scatter: true,
+            ..Default::default()
+        });
+        for id in 1..=2 {
+            assert!(b.configure(
+                id,
+                UnitSpec {
+                    max_hp: 75,
+                    targets: 0,
+                    range_256: 0,
+                    damage: 0,
+                    rof: 0,
+                    speed: 4,
+                    armor: 0,
+                    verses: [1000; 11],
+                    secondary: None,
+                }
+            ));
+            assert!(b.configure_locomotor(id, LocomotorKind::Foot));
+            assert!(b.configure_motion(id, 100));
+            b.scenario_ground_guard(id, 26);
+            b.agents[id as usize - 1].special.engineer = true;
+        }
+        b.seed_infantry_spots(&[(1, 2), (2, 3)]);
+        b
+    }
+
+    #[test]
+    fn simultaneous_puffs_hit_bodies_while_scatter_reserves_distinct_steps() {
+        for (tick, second) in [(82, (5, 3)), (99, (3, 3))] {
+            let mut b = engineer_pair();
+            b.tick = tick;
+            let before = [b.surface_position_at(0), b.surface_position_at(1)];
+            assert!(b.field_spawn_gas(4, 4, 0, 3, 0, 5, 1, 1));
+            b.tick_field();
+            assert_eq!((b.units[0].hp, b.units[1].hp, b.units[2].hp), (60, 60, 75));
+            assert_eq!((b.units[1].x, b.units[1].y), second);
+            assert_eq!((b.units[0].x, b.units[0].y), (4, 5));
+            for (i, pose) in before.into_iter().enumerate() {
+                assert_eq!(b.surface_position_at(i), pose);
+                assert!(b.agents[i].move_cooldown > 0);
+                assert!(b.agents[i].hunting);
+                assert_eq!(b.agents[i].scan.visit, tick + 1);
+            }
+            // A pulse over the reserved spot cannot hit the departing body.
+            assert!(b.field_spawn_gas(second.0, second.1, 0, 1, 0, 5, 1, 1));
+            b.tick += 1;
+            b.tick_cooldowns();
+            b.tick_field();
+            assert_eq!(b.units[1].hp, 60);
+            assert_ne!(b.surface_position_at(1), before[1]);
+        }
+    }
+
+    #[test]
+    fn engineer_hunt_admission_is_independent_of_scatter_and_damage_source() {
+        for source in [0, 3] {
+            let mut b = engineer_pair();
+            b.set_combat_damage(CombatDamage {
+                guard_scatter: false,
+                ..Default::default()
+            });
+            b.tick = 7;
+            b.agents[1].order = Order::Move { x: 1, y: 1 };
+            b.scatter_on_wound(0, source, SIDE_ENEMY);
+            b.scatter_on_wound(1, source, SIDE_ENEMY);
+            assert!(b.agents[0].hunting);
+            assert_eq!(b.agents[0].scan.visit, 8);
+            assert_eq!(b.agents[0].move_cooldown, 0);
+            assert!(!b.agents[1].hunting);
+            assert_eq!(b.agents[1].order, Order::Move { x: 1, y: 1 });
+            b.agents[1].order = Order::Idle;
+            b.units[1].side = SIDE_PLAYER;
+            b.scatter_on_wound(1, source, SIDE_ENEMY);
+            assert!(!b.agents[1].hunting);
+        }
     }
 
     #[test]

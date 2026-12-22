@@ -10,6 +10,10 @@ pub(in crate::battle) struct VehicleReach {
 }
 
 impl VehicleReach {
+    pub(super) fn planar_squared(self) -> u64 {
+        self.planar
+    }
+
     fn between(from: [i32; 3], target: [i32; 3], size: Option<(i32, i32)>) -> Self {
         let (mut dx, mut dy) = (
             i64::from(target[0]) - i64::from(from[0]),

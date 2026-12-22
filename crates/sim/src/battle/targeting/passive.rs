@@ -34,6 +34,8 @@ pub(in crate::battle) struct PassiveScan {
     pub(in crate::battle) firing_at_id: u32,
     /// Bound only for an ordinary ground infantry firing action.
     pub(in crate::battle) discharge_slot: Option<u8>,
+    /// An engineer may approach a building on Guard without a Capture order.
+    pub(in crate::battle) guard_approach: bool,
 }
 
 impl PassiveScan {
@@ -46,6 +48,7 @@ impl PassiveScan {
             fire_at: 0,
             firing_at_id: 0,
             discharge_slot: None,
+            guard_approach: false,
         }
     }
 
@@ -349,6 +352,10 @@ impl Battle {
     /// An active building attack, a direct order or a flight mission owns
     /// its own target and does not refresh the passive guard clock.
     pub(in crate::battle) fn visit_mobile_search(&mut self, ui: usize) {
+        if self.agents[ui].special.engineer {
+            self.visit_engineer_search(ui);
+            return;
+        }
         if self.agents[ui].motion.jet != 0 {
             if self.changing_deployment(ui) {
                 return;
@@ -382,6 +389,46 @@ impl Battle {
         }
         self.agents[ui].order = self.nearest_hostile_in_weapon_range(ui)
             .map_or(Order::Idle, |target| Order::Guard { target });
+    }
+
+    /// Keep the weapon trigger closed for disarm tools. Only the computer
+    /// uses an engineer's scanner to acquire a building on its own.
+    fn visit_engineer_search(&mut self, ui: usize) {
+        use super::super::maneuvers::Maneuver;
+        let a = &self.agents[ui];
+        let hunt = a.hunting;
+        let promoting = hunt && a.engineer_target.is_some() && a.scan.guard_approach;
+        if a.sleeping || a.garrison_target.is_some() || (a.engineer_target.is_some() && !promoting)
+            || !(promoting || matches!(a.order, Order::Idle | Order::Guard { .. })
+                || a.maneuver == Maneuver::GuardMove) {
+            return;
+        }
+        if hunt {
+            if self.tick < a.scan.visit { return; }
+        } else if self.targeting_delay == 0 || self.tick < a.scan.next
+            || a.ground_guard.is_none() || a.no_passive {
+            return;
+        }
+        if !self.computer_controlled(ui) || !self.is_walking_infantry(ui)
+            || self.is_controlled(self.units[ui].id)
+            || self.is_berserk(self.units[ui].id)
+            || self.facility_contact(self.units[ui].id)
+            || self.scenario_pending(self.units[ui].id)
+        {
+            return;
+        }
+        let held = a.engineer_target.and_then(|id| self.index_of(id))
+            .filter(|&ti| self.engineer_can_claim(ui, ti));
+        self.agents[ui].scan.schedule(self.tick, self.targeting_delay, &mut self.scenario_rng);
+        if let Some(ti) = held.or_else(|| self.engineer_contact(ui, hunt))
+            && self.begin_engineer_contact(ui, ti, hunt)
+        {
+            return;
+        }
+        if hunt && let Some(rate) = self.abilities.globals.hunt_ticks {
+            let interval = self.next_mission_interval(rate);
+            self.agents[ui].scan.visit = self.tick.saturating_add(interval);
+        }
     }
 
     pub(in crate::battle) fn passive_target(&mut self, ui: usize) -> Option<u32> {
